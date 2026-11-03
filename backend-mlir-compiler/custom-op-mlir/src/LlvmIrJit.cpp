@@ -486,7 +486,9 @@ bool installSearchGenerators(llvm::orc::LLJIT &jit) {
 #ifdef _WIN32
       {"hipblaslt.dll", "libhipblaslt.dll"},
 #else
-      {"libhipblaslt.so"},
+      // The unversioned name is an SDK symlink; wheels (TheRock rocm-sdk,
+      // PyTorch) ship only the soname.
+      {"libhipblaslt.so", "libhipblaslt.so.1"},
 #endif
   };
   for (const std::vector<const char *> &names : rocm_libs) {
