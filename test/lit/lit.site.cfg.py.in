@@ -38,6 +38,15 @@ config.hip_ggml = @HIPDNN_GGML_LIT_FEATURE@
 if "@HIP_EP_RING_ENABLED@" == "1":
     config.available_features.add("ring-gqa")
 
+# BUILD_HIP_MLIR_PYTHON builds the hip_mlir Python package under this
+# directory.
+config.hip_python = @HIP_PYTHON_LIT_FEATURE@
+config.hip_python_packages_dir = r"@HIP_PYTHON_PACKAGES_DIR@"
+
+# The build uses the real HIP runtime rather than the mock runtime. lit.cfg.py
+# turns this into the `hip_gpu` feature when HIPDNN_EP_LIT_GPU=1 is set.
+config.hip_gpu_build = @HIP_GPU_BUILD_LIT_FEATURE@
+
 lit.llvm.initialize(lit_config, config)
 
 # Resolve %(build_mode)s for VS multi-config generators. No-op for single-config.

@@ -33,6 +33,7 @@ The generated model ABI uses `inference_compute(state, inputs)`. Graph outputs a
 | Runtime | `lib/Runtime/` |
 | Custom HIP kernels | `lib/Runtime/Kernels/` |
 | ONNX Runtime / MorphiZen integration | `backend-mlir-compiler/`, `morphizen/` |
+| MLIR Python bindings (C API, extensions) | `include/hip-c/`, `lib/CAPI/`, `python/hip_mlir/` |
 | Command-line tools | `tools/` |
 | Compiler tests | `test/lit/`, `test/e2e/`, `test/runtime/` |
 | Numeric and model tests | `test/numeric/`, `test/python/` |
@@ -64,6 +65,7 @@ Common `build.py` options:
 | `--clean` | Remove the selected build and install trees, then exit |
 | `--skip_tests` | Skip the post-install test run |
 | `--hip_arch <gfx-arch>` | Override GPU architecture detection |
+| `--enable_python_bindings` | Build the `hip_mlir` Python package: the MLIR Python bindings with the HIP dialect and TableGen HIP op classes (`-DBUILD_HIP_MLIR_PYTHON=ON`) |
 
 The default layout is:
 

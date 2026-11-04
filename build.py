@@ -32,6 +32,7 @@ Usage:
     python build.py --hip_arch gfx1151    # explicit GPU arch
     python build.py --cmake_prefix_path "/x/llvm-install;/x/ort-install"
     python build.py --clean               # remove build/ + install/
+    python build.py --enable_python_bindings  # build the hip_mlir Python package
 """
 
 import argparse
@@ -285,6 +286,8 @@ def generate_build_tree(args, build_dir, prefix_paths, hip_arch, mock):
             "-DCMAKE_CXX_COMPILER_LAUNCHER=sccache",
         ]
     cmd.append(f"-DPython3_EXECUTABLE={sys.executable}")
+    if args.enable_python_bindings:
+        cmd.append("-DBUILD_HIP_MLIR_PYTHON=ON")
     # Arbitrary -D escape hatch (ORT-style --cmake_extra_defines KEY=VALUE).
     for define in args.cmake_extra_defines:
         cmd.append(f"-D{define}")
@@ -457,6 +460,13 @@ def parse_arguments():
         "--skip_wheel",
         action="store_true",
         help="do not build the Python wheel (built by default on real Windows builds)",
+    )
+    p.add_argument(
+        "--enable_python_bindings",
+        action="store_true",
+        help="build the hip_mlir Python package: the MLIR Python bindings with "
+        "the HIP dialect (-DBUILD_HIP_MLIR_PYTHON=ON). Independent of "
+        "MorphiZen's embedded CPython and of the onnxruntime_ep_hip wheel.",
     )
     p.add_argument(
         "--skip_tests",

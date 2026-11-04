@@ -120,6 +120,12 @@ option(BUILD_HIP_UNIT_TESTS "Build and register LIT and E2E tests with CTest" ON
 option(BUILD_HIP_KERNEL_UNIT_TESTS
   "Build the standalone GPU kernel unit-test executables (Windows, real runtime)" ON)
 option(BUILD_PYTHON_WHEEL "Configure the 'wheel' target that packages the EP as a Python wheel" OFF)
+# Builds the hip_mlir Python package (MLIR Python bindings plus the HIP dialect).
+# Independent of MorphiZen's embedded CPython (BUILD_PYTHON) and of
+# BUILD_PYTHON_WHEEL, which only packages the EP for ONNX Runtime. Off by
+# default. build.py --enable_python_bindings sets it.
+option(BUILD_HIP_MLIR_PYTHON
+  "Build the hip_mlir Python package (MLIR Python bindings with the HIP dialect)" OFF)
 # Native .dll/.so artifacts (DLLLinker + in-process lld on Windows). Off by
 # default so hipgpu does not carry the native linker. artifact_format=NATIVE
 # throws at runtime unless this is ON. Declared before deps.cmake so a
@@ -266,6 +272,14 @@ endif()
 
 # Executable targets
 add_subdirectory(tools)
+
+# The hip_mlir Python package (MLIR Python bindings plus the HIP dialect).
+# MLIR's Python sources are declared in deps.cmake. test/lit reads
+# HIP_PYTHON_PACKAGES_DIR to put the package on PYTHONPATH.
+if(BUILD_HIP_MLIR_PYTHON)
+  set(HIP_PYTHON_PACKAGES_DIR "${CMAKE_BINARY_DIR}/python_packages")
+  add_subdirectory(python/hip_mlir)
+endif()
 
 # ==============================================================================
 # HIP Unit Tests (LIT + E2E)

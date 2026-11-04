@@ -351,6 +351,12 @@ else()
   set(CMAKE_CXX_VISIBILITY_PRESET hidden)
   set(CMAKE_C_VISIBILITY_PRESET hidden)
   set(CMAKE_VISIBILITY_INLINES_HIDDEN ON)
+  # The hidden visibility above is what the hip_mlir Python bindings need; see
+  # cmake/HipMlirPython.cmake.
+  if(BUILD_HIP_MLIR_PYTHON)
+    include(${CMAKE_CURRENT_LIST_DIR}/HipMlirPython.cmake)
+    hip_configure_mlir_python_bindings()
+  endif()
   FetchContent_MakeAvailable(llvm-project)
   # Restore. unset() when the original was empty -- CMake rejects an empty
   # string as a *_VISIBILITY_PRESET value ("unsupported value \"\"").

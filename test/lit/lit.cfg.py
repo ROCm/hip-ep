@@ -30,7 +30,10 @@ import lit.llvm
 
 config.name = "MorphizenMLIR"
 config.test_format = lit.formats.ShTest(execute_external=False)
-config.suffixes = [".mlir"]
+config.suffixes = [".mlir", ".py"]
+# Helper scripts under Inputs/ are invoked by .mlir tests. They are not tests,
+# and neither is this config file, which the .py suffix would otherwise match.
+config.excludes = ["Inputs", "lit.cfg.py"]
 config.test_source_root = os.path.dirname(__file__)
 config.test_exec_root = config.test_source_root
 
@@ -108,3 +111,21 @@ if getattr(config, "hip_ggml", False):
     llvm_config.add_tool_substitutions(
         ["llvm-dis", "ggml-analyses"], hip_tools_dirs + [config.llvm_tools_dir]
     )
+
+# `hip_python` gates test/lit/Python, which imports hip_mlir.
+# - PYTHONPATH gets the package from hip_python_packages_dir.
+# - The interpreter that configured the build (python3xx.dll) must be on PATH.
+if getattr(config, "hip_python", False):
+    config.available_features.add("hip_python")
+    llvm_config.with_environment(
+        "PYTHONPATH", config.hip_python_packages_dir, append_path=True
+    )
+
+# `hip_gpu` gates tests that run a compiled model on the GPU.
+# - Set only on a real-runtime build with HIPDNN_EP_LIT_GPU=1, so the default
+#   run needs no GPU.
+# - The GPU must match HIP_ARCHITECTURES, and the HIP runtime must be on PATH.
+if getattr(config, "hip_gpu_build", False) and os.environ.get(
+    "HIPDNN_EP_LIT_GPU", "0"
+) not in ("", "0"):
+    config.available_features.add("hip_gpu")

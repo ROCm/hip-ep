@@ -80,6 +80,7 @@ As of 2026-11-30: `main` ([`af84c96`](https://github.com/ROCm/hip-ep/commit/af84
 | Run on AMD Instinct MI350X (gfx950, CDNA4) | [MI350X quick start](docs/quick_start_mi350.md) |
 | Understand artifact formats | [LLVM IR vs native artifacts](docs/native-vs-ir-comparison.md) |
 | Extend the pipeline with a plugin | [Plugin authoring guide](docs/plugin_authoring.md) |
+| Build, compile, and run HIP IR from Python | [`hip_mlir` Python package](docs/python_bindings.md) |
 | Contribute to the project | [Contributing guide](CONTRIBUTING.md) |
 
 ## How it works

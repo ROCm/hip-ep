@@ -18,6 +18,7 @@ test/lit/
 │   ├── hip-to-tosa/     # HIP → TOSA lowering tests
 │   └── hipsr-to-llvm/   # HIPSR → LLVM lowering tests (opt-in path)
 ├── Dialect/             # Dialect verifiers, folders, shape inference
+├── Python/              # Python scripts that build and check HIP IR
 ├── Transforms/          # MLIR transformation passes
 │   ├── AssignOpStateSlots/   # Op-state slot assignment
 │   ├── GenerateInterface/    # C-ABI wrapper generation
@@ -29,6 +30,43 @@ test/lit/
 └── Inputs/              # Shared inputs for split/included tests
 ```
 
+### Python tests
+
+`Python/` scripts use `hip_mlir` (see [docs/python_bindings.md](../../docs/python_bindings.md)),
+built from `python/hip_mlir/`. Without it they are reported unsupported.
+
+- **Gating.** The `hip_python` lit feature is present only when the build was
+  configured with `--enable_python_bindings`. lit puts
+  `<build_dir>/python_packages` on `PYTHONPATH`.
+- **Setup.** Importing `hip_mlir.ir` loads the HIP dialect and passes through
+  `hip_mlir._mlir_libs._site_initialize_0`, so every new `Context` already has
+  HIP. The same initializer sets `disable_multithreading`; a `Context` has no
+  thread pool unless it calls `enable_multithreading(True)`.
+- **Layout.** The scripts follow upstream `mlir/test/python`: a `run(f)`
+  decorator opens a `Context` and `Location`, runs the case, and prints
+  `TEST: <name>`. One file holds several cases under a single `RUN` line, each
+  starting with `CHECK-LABEL: TEST: <name>` and its CHECKs placed next to the
+  code.
+- **Types.** Use `hip_mlir.extras.types` (`T.memref(3, 4, T.bool(),
+  memory_space=1)`). A rank-0 memref still needs `MemRefType.get`, because
+  `T.memref` without sizes builds an unranked memref.
+- **Shared graphs.** `Python/Inputs/hip_graphs.py` builds tensor-level HIP
+  graphs with numpy references for their outputs; lit does not collect
+  `Inputs/`. `build_mlp(batch=None)` gives the graph a dynamic batch extent.
+- **GPU-free graph tests.** `tensor_graph.py` checks that the graphs' metadata
+  matches what `convert-onnx-to-hip` records, lowers them with
+  `hip-tensor-to-llvm-pipeline` and `hipdnn-pipeline`, and compiles them with
+  `hip_mlir.compiler`.
+- **GPU tests.** `run_graph.py` also runs the compiled artifacts with
+  `hip_mlir.runtime`, including one dynamic-batch model on several batch sizes,
+  and compares them with numpy. It requires the `hip_gpu` feature, present only
+  on a build with the real HIP runtime and only when `HIPDNN_EP_LIT_GPU=1` is
+  set, so the default run stays GPU-free. The GPU must match
+  `HIP_ARCHITECTURES`, and the HIP runtime has to be on `PATH`:
+
+```bash
+HIPDNN_EP_LIT_GPU=1 llvm-lit -v $BUILD/test/lit/ --filter Python/
+```
 ## How LIT Config Works
 
 LIT uses a two-file pattern. Understanding this matters when paths go wrong.
@@ -37,7 +75,7 @@ LIT uses a two-file pattern. Understanding this matters when paths go wrong.
 SOURCE tree                         BUILD tree
 ─────────────────────────────────   ──────────────────────────────────────
 test/lit/lit.cfg.py   ← static      test/lit/lit.site.cfg.py  ← generated
-test/lit/**/*.mlir    ← tests                by CMake from lit.site.cfg.py.in
+test/lit/**/*.{mlir,py} ← tests             by CMake from lit.site.cfg.py.in
 ```
 
 **Load order (lit's perspective):**

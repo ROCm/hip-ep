@@ -573,6 +573,18 @@ void mlir::hip::buildHipdnnPipeline(OpPassManager &pm,
   buildHipToLLVMPipeline(pm, llvmOpts);
 }
 
+void mlir::hip::buildHipTensorToLLVMPipeline(
+    OpPassManager &pm, const HipdnnPipelineOptions &options) {
+  OnnxToHipPipelineOptions tailOpts;
+  tailOpts.externalizeOutputDir = options.constantsDir;
+  tailOpts.externalizeMinNumElements = options.externalizeMinNumElements;
+  buildOnnxToHipPipelineTail(pm, tailOpts);
+
+  HipToLLVMPipelineOptions llvmOpts;
+  llvmOpts.constantsFile = options.constantsFile;
+  buildHipToLLVMPipeline(pm, llvmOpts);
+}
+
 void mlir::hip::buildRocMlirPipeline(
     OpPassManager &pm, const mlir::hip::RocMlirPipelineOptions &options) {
   // rocMLIR has no transposed-convolution anchor, so split conv_transpose into
@@ -636,6 +648,12 @@ void mlir::hip::registerHipPipelines() {
   PassPipelineRegistration<HipdnnPipelineOptions>(
       "hipdnn-pipeline", "Complete HIPDNN ONNX→HIP→LLVM→Interface pipeline",
       buildHipdnnPipeline);
+
+  PassPipelineRegistration<HipdnnPipelineOptions>(
+      "hip-tensor-to-llvm-pipeline",
+      "Lower HIP tensor IR written without ONNX ops to LLVM dialect and "
+      "generate the C interface",
+      buildHipTensorToLLVMPipeline);
 
   PassPipelineRegistration<RocMlirPipelineOptions>(
       "rocmlir-pipeline", "RocMLIR pipeline", buildRocMlirPipeline);

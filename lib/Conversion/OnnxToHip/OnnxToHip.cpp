@@ -20,6 +20,7 @@
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/Format.h"
 #include "llvm/Support/FormatVariadic.h"
+#include "llvm/Support/MathExtras.h"
 #include "llvm/Support/raw_ostream.h"
 
 #include <limits>
@@ -407,7 +408,9 @@ dropUnreadMainGraphInputs(mlir::func::FuncOp mainFunc) {
 }
 
 /// Generate module metadata attributes required by GenerateInterfacePass.
-/// Must be called BEFORE patterns transform function signatures.
+/// Must be called BEFORE patterns transform function signatures. Element
+/// sizes round up to whole bytes, because an i1 element still occupies one
+/// byte in a runtime buffer.
 static mlir::LogicalResult generateModuleMetadata(mlir::ModuleOp module) {
   auto mainFunc = module.lookupSymbol<mlir::func::FuncOp>("main_graph");
   if (!mainFunc) {
@@ -439,7 +442,8 @@ static mlir::LogicalResult generateModuleMetadata(mlir::ModuleOp module) {
       llvm::SmallVector<int64_t> shape(tensorType.getShape().begin(),
                                        tensorType.getShape().end());
       inputShapes.push_back(builder.getDenseI64ArrayAttr(shape));
-      inputElementSizes.push_back(elemType.getIntOrFloatBitWidth() / 8);
+      inputElementSizes.push_back(
+          llvm::divideCeil(elemType.getIntOrFloatBitWidth(), 8));
     } else {
       mainFunc.emitError("non-tensor input type in @main_graph: ") << inputType;
       return mlir::failure();
@@ -461,7 +465,8 @@ static mlir::LogicalResult generateModuleMetadata(mlir::ModuleOp module) {
       llvm::SmallVector<int64_t> shape(tensorType.getShape().begin(),
                                        tensorType.getShape().end());
       outputShapes.push_back(builder.getDenseI64ArrayAttr(shape));
-      outputElementSizes.push_back(elemType.getIntOrFloatBitWidth() / 8);
+      outputElementSizes.push_back(
+          llvm::divideCeil(elemType.getIntOrFloatBitWidth(), 8));
     } else {
       mainFunc.emitError("non-tensor output type in @main_graph: ")
           << resultType;

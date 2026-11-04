@@ -207,6 +207,21 @@ struct RocMlirFusionPipelineOptions
 void buildRocMlirFusionPipeline(OpPassManager &pm,
                                 const RocMlirFusionPipelineOptions &options);
 
+/// Builds the pipeline for HIP tensor IR written directly, without ONNX ops:
+/// the ONNX-to-HIP tail, then the HIP-to-LLVM lowering.
+///
+/// - The input is a @main_graph that takes !hip.context first and holds HIP
+///   DPS ops on tensors.
+/// - The ONNX head and its plugin slots do not run, so nothing records the
+///   graph I/O metadata. The module must carry
+///   hipdnn.{input,output}_{count,shapes,element_sizes}, as
+///   convert-onnx-to-hip records it for ONNX input.
+///
+/// Without the metadata, generate-interface fails with an error naming the
+/// missing attribute.
+void buildHipTensorToLLVMPipeline(OpPassManager &pm,
+                                  const HipdnnPipelineOptions &options);
+
 struct RocMlirPipelineOptions : PassPipelineOptions<RocMlirPipelineOptions> {};
 
 /// Build rocmlirTriton pipeline

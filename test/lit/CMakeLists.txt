@@ -67,6 +67,20 @@ if(HIPDNN_EP_BUILD_GGML)
 else()
     set(HIPDNN_GGML_LIT_FEATURE "False")
 endif()
+# test/lit/Python needs the hip_mlir package (BUILD_HIP_MLIR_PYTHON). Without
+# it those tests are UNSUPPORTED (skipped).
+if(BUILD_HIP_MLIR_PYTHON)
+    set(HIP_PYTHON_LIT_FEATURE "True")
+else()
+    set(HIP_PYTHON_LIT_FEATURE "False")
+endif()
+# Tests that run a compiled model need the real runtime. lit.cfg.py also
+# requires HIPDNN_EP_LIT_GPU=1, so the default LIT run stays GPU-free.
+if(HIPDNN_EP_LINK_HIP_HOST)
+    set(HIP_GPU_BUILD_LIT_FEATURE "True")
+else()
+    set(HIP_GPU_BUILD_LIT_FEATURE "False")
+endif()
 if(CMAKE_CONFIGURATION_TYPES)
     # Multi-config (MSVC): mark the mode as a Python format placeholder so
     # lit.site.cfg.py resolves it at runtime from --param build_mode=<cfg>.
@@ -96,6 +110,9 @@ set(LIT_ARGS "-sv" CACHE STRING "Extra arguments passed to lit (e.g. -j4 --no-pr
 set(_lit_deps hip-mlir-opt hip-compiler)
 if(HIPDNN_EP_BUILD_GGML)
     list(APPEND _lit_deps ggml-analyses)
+endif()
+if(TARGET HipPythonModules)
+    list(APPEND _lit_deps HipPythonModules)
 endif()
 foreach(_lit_tool FileCheck not count split-file)
     if(TARGET ${_lit_tool})

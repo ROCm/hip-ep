@@ -504,6 +504,20 @@ private:
       return failure();
     }
 
+    // Check the metadata first. convert-hip-to-llvm leaves @main_graph
+    // unwrapped without it, so the signature check below would blame the wrong
+    // thing.
+    for (StringRef attr : {"hipdnn.input_count", "hipdnn.input_shapes",
+                           "hipdnn.output_count", "hipdnn.output_shapes"}) {
+      if (!module->getAttr(attr)) {
+        return module.emitError()
+               << "[GenerateInterface] module attribute '" << attr
+               << "' is missing. convert-onnx-to-hip records the graph I/O "
+                  "metadata; for HIP tensor IR written without it, call "
+                  "hip_mlir.compiler.record_graph_io_metadata";
+      }
+    }
+
     // After convert-hip-to-llvm, @main_graph is the (ctx, inputs) -> i32
     // wrapper (no outputs param -- outputs are allocated in-graph). Both params
     // are opaque pointers.
@@ -518,15 +532,6 @@ private:
       llvm::errs() << "[GenerateInterface] @main_graph has wrong signature.\n"
                    << "Expected: (ptr, ptr) -> i32\n";
       return failure();
-    }
-
-    for (StringRef attr : {"hipdnn.input_count", "hipdnn.input_shapes",
-                           "hipdnn.output_count", "hipdnn.output_shapes"}) {
-      if (!module->getAttr(attr)) {
-        llvm::errs() << "[GenerateInterface] " << attr
-                     << " attribute missing\n";
-        return failure();
-      }
     }
 
     return success();

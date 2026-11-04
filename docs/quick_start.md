@@ -186,7 +186,14 @@ python build.py --install_dir "$LOCAL_DIR" --cmake_prefix_path "$LOCAL_DIR"
 #   --config RelWithDebInfo   build type (default Release)
 #   --skip_tests              skip the LIT tests (run by default after install)
 #   --clean                   remove build/ and install/
+#   --enable_python_bindings  build the hip_mlir Python package (-DBUILD_HIP_MLIR_PYTHON=ON)
 ```
+
+`--enable_python_bindings` also builds `hip_mlir`, the Python package of the MLIR
+bindings with the HIP dialect (off by default). It needs `nanobind` and a few
+other pip packages installed first. Put `<install_dir>/python_packages` on
+`PYTHONPATH` to use it. See [hip_mlir Python package](python_bindings.md) for the
+prerequisites and the compile/run API.
 
 `--cmake_prefix_path "$LOCAL_DIR"` lets the build reuse an ONNX Runtime you
 installed in step 1; omit it and ORT is auto-downloaded. The hipgpu EP, HIP
