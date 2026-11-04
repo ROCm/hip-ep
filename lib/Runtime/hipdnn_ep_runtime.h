@@ -1004,6 +1004,17 @@ int wrap_group_query_attention_v5(
     int64_t past_key_width, int64_t past_value_width, int64_t present_key_width,
     int64_t present_value_width, int32_t fp16_tensors);
 
+// hip.kv_attention: causal fp16 attention of query [B, seq_len_q,
+// num_heads * key_dim] over BNSH key [B, kv_num_heads, kv_rows, key_dim] and
+// value [B, kv_num_heads, kv_rows, value_dim] into output [B, seq_len_q,
+// num_heads * value_dim]. kv_seqlen (nullable, int64 [B]) is the number of
+// valid rows; without it all kv_rows rows are valid.
+int wrap_kv_attention(RuntimeState *state, void *query, void *key, void *value,
+                      void *kv_seqlen, void *output, int64_t num_heads,
+                      int64_t kv_num_heads, float scale, int64_t batch,
+                      int64_t seq_len_q, int64_t kv_rows, int64_t key_dim,
+                      int64_t value_dim);
+
 int wrap_group_query_attention_ring_f16(
     RuntimeState *state, int op_state_slot,
     // Inputs 1-7 (core GQA)
