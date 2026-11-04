@@ -144,6 +144,8 @@ registerHipBufferizableOpInterfaceModels(DialectRegistry &registry) {
     GqaOp::attachInterface<HipDstBufferizableModel<GqaOp>>(*ctx);
     PagedAttentionOp::attachInterface<
         HipDstBufferizableModel<PagedAttentionOp>>(*ctx);
+    MlaAttentionOp::attachInterface<HipDstBufferizableModel<MlaAttentionOp>>(
+        *ctx);
     KvAttentionOp::attachInterface<HipDstBufferizableModel<KvAttentionOp>>(
         *ctx);
     CastOp::attachInterface<HipDstBufferizableModel<CastOp>>(*ctx);
