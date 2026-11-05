@@ -466,10 +466,31 @@ bool installSearchGenerators(llvm::orc::LLJIT &jit) {
 #endif
 
   std::string last_load_error;
+  // A copy shipped next to the EP (a wheel's own) comes first: Windows does
+  // not search the EP's directory for a bare name, and PATH may hold another
+  // ROCm. Then the bare name, through the loader's search (RUNPATH on Linux).
+#ifdef _WIN32
+  const char dir_sep = '\\';
+#else
+  const char dir_sep = '/';
+#endif
+  const std::string ep_dir = thisModuleDirectory();
   auto loadFirst = [&](llvm::ArrayRef<const char *> names) {
+    // Every alias next to the EP before any bare name: a bare name reaches
+    // whatever the loader finds first (an installed ROCm on Windows' PATH),
+    // which must not win over a later alias the wheel itself ships.
+    std::vector<std::string> candidates;
+    if (!ep_dir.empty()) {
+      for (const char *lib : names) {
+        candidates.push_back(ep_dir + dir_sep + lib);
+      }
+    }
     for (const char *lib : names) {
-      auto gen =
-          llvm::orc::DynamicLibrarySearchGenerator::Load(lib, global_prefix);
+      candidates.emplace_back(lib);
+    }
+    for (const std::string &candidate : candidates) {
+      auto gen = llvm::orc::DynamicLibrarySearchGenerator::Load(
+          candidate.c_str(), global_prefix);
       if (!gen) {
         last_load_error = llvm::toString(gen.takeError());
         continue;
