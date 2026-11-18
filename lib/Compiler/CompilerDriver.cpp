@@ -540,7 +540,8 @@ bool CompilerDriver::runMLIRPasses(
 
     {
       mlir::PassManager headPm(module.getContext());
-      mlir::hip::buildOnnxToHipPipelineHead(headPm);
+      mlir::hip::buildOnnxToHipPipelineHead(headPm,
+                                            /*convIntegerQuantConv=*/true);
       // rocMLIR has no transposed-convolution anchor, so split
       // conv_transpose into plain convolutions before anything tries to
       // outline a kernel around it.

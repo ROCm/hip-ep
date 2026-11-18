@@ -397,7 +397,8 @@ void mlir::hip::buildGgmlToHipPipeline(OpPassManager &pm,
 }
 #endif
 
-void mlir::hip::buildOnnxToHipPipelineHead(OpPassManager &pm) {
+void mlir::hip::buildOnnxToHipPipelineHead(OpPassManager &pm,
+                                           bool convIntegerQuantConv) {
   // Pre-lowering ONNX-dialect simplifications (currently: CastLike -> Cast
   // + drop dead type-donor function arguments). Pure ONNX dialect; runs
   // BEFORE hip-add-context-arg so it operates in the original ONNX
@@ -452,7 +453,13 @@ void mlir::hip::buildOnnxToHipPipelineHead(OpPassManager &pm) {
   addPluginPassesForSlot(pm,
                          ::hip::compiler::PipelineSlot::AfterOnnxLoopOutline);
 
-  pm.addPass(createConvertOnnxToHipPass());
+  if (convIntegerQuantConv) {
+    ConvertOnnxToHipPassOptions options;
+    options.convIntegerQuantConv = true;
+    pm.addPass(createConvertOnnxToHipPass(options));
+  } else {
+    pm.addPass(createConvertOnnxToHipPass());
+  }
 
   // Fold constant-parameter BatchNorm into the producing convolutions while
   // the conv -> add -> batch_norm chain is still as converted: this head is
