@@ -122,6 +122,10 @@ int64_t resolveRocMlirNumCU();
 // (rock.enable_splitk_for_tuning). Off unless HIPDNN_EP_ROCMLIR_SPLITK is on.
 bool rocMlirSplitKTuningEnabled();
 
+// The L2 cache size of queryRocMlirDevice() in bytes, or 0 when there is no
+// runtime or device to ask.
+int64_t resolveRocMlirL2CacheBytes();
+
 // The gemm element types, printed as in IR (f16, bf16, ...), that `arch`
 // runs on matrix cores, for the rocMLIR fusion's gemm-gemm-accel-types option.
 std::vector<std::string> getRocMlirGemmAccelTypes(MLIRContext &context,

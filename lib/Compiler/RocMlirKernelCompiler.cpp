@@ -288,6 +288,7 @@ std::optional<RocMlirDevice> queryHipDevice() {
   if (auto colon = found.arch.find(':'); colon != std::string::npos)
     found.arch.resize(colon); // "gfx1100:xnack-" -> "gfx1100"
   found.numCU = prop.multiProcessorCount > 0 ? prop.multiProcessorCount : 0;
+  found.l2CacheBytes = prop.l2CacheSize > 0 ? prop.l2CacheSize : 0;
   // Empty gcnArchName has been seen on some Windows TheRock builds; without an
   // arch the CU count cannot be attributed to a target either.
   if (!found.arch.empty())
@@ -437,6 +438,11 @@ int64_t resolveRocMlirNumCU() {
 
 bool rocMlirSplitKTuningEnabled() {
   return hip_env_is_on("HIPDNN_EP_ROCMLIR_SPLITK");
+}
+
+int64_t resolveRocMlirL2CacheBytes() {
+  std::optional<RocMlirDevice> device = queryRocMlirDevice();
+  return device ? device->l2CacheBytes : 0;
 }
 
 std::vector<std::string> getRocMlirGemmAccelTypes(MLIRContext &context,
