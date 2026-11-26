@@ -142,6 +142,28 @@ class TestMatMul:
         assert actual[0].shape == (rows, 1, n)
         compare_outputs(actual, expected, atol=1e-3)
 
+    @pytest.mark.parametrize(
+        "input_shape,weight_shape",
+        [
+            ([1, 1, 2048], [2048, 256]),  # Laguna-XS router
+            ([1, 1, 3072], [3072, 256]),  # Laguna-S router
+            ([1, 1, 4096], [4096, 128]),  # Mistral-Small-4 router
+            ([1, 1, 4096], [4096, 288]),  # Step-3.5-Flash router
+            ([1, 520], [520, 4]),
+            ([1, 1, 2048], [2048, 516]),  # above the one-row GEMV N cap
+            ([1, 8200], [8200, 128]),  # above the one-row GEMV K cap
+        ],
+    )
+    def test_matmul_one_row_f32(self, model_runner, input_shape, weight_shape):
+        """One-row fp32 MatMul with a narrow weight, an fp32 MoE router's shape."""
+        model = _make_matmul_model(input_shape, weight_shape, np.float32)
+
+        rng = np.random.default_rng(42)
+        x = rng.uniform(-1, 1, input_shape).astype(np.float32)
+
+        actual, expected = model_runner.run_sample(model, [x], reference="cpu")
+        compare_outputs(actual, expected, atol=1e-4)
+
     @pytest.mark.parametrize("seq_len", SEQ_LENS)
     def test_matmul_qo_proj_llama_shape(self, model_runner, seq_len):
         """Llama Q/O projection: [1, S, 4096] @ [4096, 4096] -> [1, S, 4096]."""
