@@ -96,11 +96,12 @@ struct VisionAttentionFusion
                   mlir::PatternRewriter &rewriter) const override {
     mlir::Value ctx = out.getCtx();
     if (out->getNumResults() != 1 || !hasPerm(out, kSwapLeading))
-      return rewriter.notifyMatchFailure(out, "not a [1, 0, 2] tensor transpose");
+      return rewriter.notifyMatchFailure(out,
+                                         "not a [1, 0, 2] tensor transpose");
     auto pv = out.getInput().getDefiningOp<mlir::hip::MatmulOp>();
-    if (!pv || pv.getCtx() != ctx || pv.getTransA() != 0 ||
-        pv.getTransB() != 0)
-      return rewriter.notifyMatchFailure(out, "input is not a plain hip.matmul");
+    if (!pv || pv.getCtx() != ctx || pv.getTransA() != 0 || pv.getTransB() != 0)
+      return rewriter.notifyMatchFailure(out,
+                                         "input is not a plain hip.matmul");
     auto softmax = pv.getA().getDefiningOp<mlir::hip::ScaledMaskedSoftmaxOp>();
     if (!softmax || softmax.getCtx() != ctx)
       return rewriter.notifyMatchFailure(
@@ -111,8 +112,9 @@ struct VisionAttentionFusion
 
     mlir::Value q = sequenceMajorSource(qk.getA(), kSwapLeading, ctx);
     mlir::Value k = sequenceMajorSource(
-        qk.getB(), qk.getTransB() != 0 ? llvm::ArrayRef<int64_t>(kSwapLeading)
-                                       : llvm::ArrayRef<int64_t>(kHeadsKeysLast),
+        qk.getB(),
+        qk.getTransB() != 0 ? llvm::ArrayRef<int64_t>(kSwapLeading)
+                            : llvm::ArrayRef<int64_t>(kHeadsKeysLast),
         ctx);
     mlir::Value v = sequenceMajorSource(pv.getB(), kSwapLeading, ctx);
     if (!q || !k || !v)
@@ -140,8 +142,8 @@ struct VisionAttentionFusion
         !hasSingleValueUse(pv->getResult(0), out))
       return rewriter.notifyMatchFailure(
           out, "scores, probabilities and context must have one value use");
-    for (mlir::Operation *op : {qk.getOperation(), softmax.getOperation(),
-                                pv.getOperation()})
+    for (mlir::Operation *op :
+         {qk.getOperation(), softmax.getOperation(), pv.getOperation()})
       for (mlir::Operation *user : op->getResult(0).getUsers())
         if (auto dim = mlir::dyn_cast<mlir::tensor::DimOp>(user);
             dim && !dim.getConstantIndex())
@@ -159,8 +161,8 @@ struct VisionAttentionFusion
     mlir::Type f16 = qType.getElementType();
     const int64_t hidden = heads * headDim;
     auto toBatchSeqHidden = [&](mlir::Value x) -> mlir::Value {
-      const int64_t seq = mlir::cast<mlir::RankedTensorType>(x.getType())
-                              .getDimSize(0);
+      const int64_t seq =
+          mlir::cast<mlir::RankedTensorType>(x.getType()).getDimSize(0);
       mlir::Value flat = mlir::tensor::CollapseShapeOp::create(
           rewriter, loc, mlir::RankedTensorType::get({seq, hidden}, f16), x,
           llvm::ArrayRef<mlir::ReassociationIndices>{{0}, {1, 2}});
@@ -189,9 +191,8 @@ struct VisionAttentionFusion
         /*cache_indirection=*/mlir::Value(), /*row_ids=*/ids,
         /*col_ids=*/ids, init, /*present_key=*/mlir::Value(),
         /*present_value=*/mlir::Value(), /*qk=*/mlir::Value(),
-        rewriter.getI64IntegerAttr(heads),
-        rewriter.getF32FloatAttr(-1.0e4f), softmax.getScaleAttr(),
-        rewriter.getI64IntegerAttr(0));
+        rewriter.getI64IntegerAttr(heads), rewriter.getF32FloatAttr(-1.0e4f),
+        softmax.getScaleAttr(), rewriter.getI64IntegerAttr(0));
 
     mlir::Value flat = mlir::tensor::CollapseShapeOp::create(
         rewriter, loc, mlir::RankedTensorType::get({seqQ, hidden}, f16),
