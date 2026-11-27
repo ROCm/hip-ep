@@ -445,9 +445,29 @@ int64_t resolveRocMlirL2CacheBytes() {
   return device ? device->l2CacheBytes : 0;
 }
 
+int64_t resolveRocMlirAttentionF32MinScoreBytes(StringRef arch) {
+  std::string env =
+      hip_get_env("HIPDNN_EP_ROCMLIR_ATTENTION_F32_MIN_SCORE_BYTES");
+  if (!env.empty()) {
+    int64_t bytes = 0;
+    if (!StringRef(env).getAsInteger(10, bytes) && bytes >= 0)
+      return bytes;
+    llvm::errs() << "warning: ignoring "
+                    "HIPDNN_EP_ROCMLIR_ATTENTION_F32_MIN_SCORE_BYTES='"
+                 << env << "' (expected a byte count)\n";
+  }
+  // Another chip's cache says nothing about the target's. Compare the
+  // processor only: ROCK_ARCH may carry target features.
+  std::optional<RocMlirDevice> device = queryRocMlirDevice();
+  if (!device || device->arch != arch.split(':').first)
+    return 0;
+  return device->l2CacheBytes;
+}
+
 void setRocMlirAttentionOptions(FuseRocMlirAnchorPassOptions &options) {
   options.attention = !hip_env_is_on("HIPDNN_EP_ROCMLIR_NO_ATTENTION");
-  options.attentionF32MinScoreBytes = resolveRocMlirL2CacheBytes();
+  options.attentionF32MinScoreBytes =
+      resolveRocMlirAttentionF32MinScoreBytes(options.arch);
 }
 
 std::vector<std::string> getRocMlirGemmAccelTypes(MLIRContext &context,
