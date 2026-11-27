@@ -26513,6 +26513,13 @@
       "k": 512
     },
     {
+      "problem": "gfx1151\t2\t1\t-t f32 -out_datatype f32 -transA false -transB true -transO false -g 1 -m 16384 -n 16384 -k 512 -outputFusions=mulf -supportsSplitK true",
+      "config": 530,
+      "m": 16384,
+      "n": 16384,
+      "k": 512
+    },
+    {
       "problem": "gfx1151\t2\t1\t-t f32 -out_datatype f32 -transA false -transB true -transO false -g 1 -m 16384 -n 16384 -k 512 -outputFusions=mulf,addf -supportsSplitK true",
       "config": 623,
       "m": 16384,
