@@ -406,6 +406,11 @@ struct RuntimeState {
   // layers: the per-Compute seqlens_k cache is keyed on it.
   void *kv_seqlens;
   int64_t kv_seqlens_cap;
+  // QMoE expert slot cache (real/qmoe_expert_cache.cpp), created by the first
+  // wrap_qmoe_offload. Cleanup calls the destroy hook it installs, before the
+  // transient arena and the disk-resident views go away.
+  void *qmoe_expert_cache;
+  void (*qmoe_expert_cache_destroy)(RuntimeState *state);
 };
 
 // Every session-owned device transient (pools, workspace, op scratch) must be
