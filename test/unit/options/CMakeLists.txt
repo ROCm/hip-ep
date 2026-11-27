@@ -32,3 +32,40 @@ if(Python3_Interpreter_FOUND)
             ${CMAKE_SOURCE_DIR}/lib/Options/data
   )
 endif()
+
+# --- Boundaries ----------------------------------------------------------------
+# The orchestrator sees options and nothing else. Each probe is code placed
+# where the orchestrator sits (it links HipCompilerOrchestrator, exactly as
+# the orchestrator does) that tries to reach across a boundary, and it must
+# fail to compile for the expected reason. A probe is built only by its own
+# test; the regular expression is the compiler's "header not found" or
+# "private member" diagnostic (MSVC, GCC, Clang). The probes build in the
+# shared tree, so they run serially.
+function(hip_options_boundary_probe probe reason)
+  add_library(probe_${probe} OBJECT EXCLUDE_FROM_ALL boundary/${probe}.cpp)
+  target_link_libraries(probe_${probe} PRIVATE HipCompilerOrchestrator)
+  add_test(NAME OptionsBoundary_${probe}
+    COMMAND ${CMAKE_COMMAND} --build ${CMAKE_BINARY_DIR}
+            --config $<CONFIG> --target probe_${probe})
+  set_tests_properties(OptionsBoundary_${probe} PROPERTIES
+    PASS_REGULAR_EXPRESSION "${reason}" RUN_SERIAL TRUE)
+endfunction()
+set(hip_options_missing_header "C1083|No such file|file not found")
+set(hip_options_private_member
+    "C2248|is private|private within|private constructor|inaccessible")
+hip_options_boundary_probe(orchestrator_includes_resolver
+                           "${hip_options_missing_header}")
+hip_options_boundary_probe(orchestrator_includes_tables
+                           "${hip_options_missing_header}")
+hip_options_boundary_probe(orchestrator_constructs_option_set
+                           "${hip_options_private_member}")
+
+# Passes, conversions, targets and the orchestrator read no environment:
+# hardware and options reach a pass only as parameters.
+if(Python3_Interpreter_FOUND)
+  add_test(NAME OptionsNoEnvironmentReads
+    COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/test_no_environment_reads.py
+            ${CMAKE_SOURCE_DIR}
+  )
+endif()
