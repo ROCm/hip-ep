@@ -472,6 +472,12 @@ bool CompilerDriver::runMLIRPasses(
       // outline a kernel around it.
       headPm.addNestedPass<mlir::func::FuncOp>(
           mlir::hip::createDecomposeConvTransposePass());
+      // An add of zeros or a mul by ones would otherwise become a kernel
+      // epilogue that reads the whole constant.
+      mlir::hip::FoldIdentityElementwisePassOptions foldOpts;
+      foldOpts.readMemoryConstants = options.read_memory_constants;
+      headPm.addNestedPass<mlir::func::FuncOp>(
+          mlir::hip::createFoldIdentityElementwisePass(foldOpts));
       headPm.addPass(mlir::createCanonicalizerPass());
       mlir::hip::FuseRocMlirAnchorPassOptions fuseOpts;
       fuseOpts.arch = mlir::hip::resolveRocMlirArch();
@@ -570,6 +576,7 @@ bool CompilerDriver::runMLIRPasses(
     tailOpts.externalizeMinNumElements =
         mlir::hip::kDefaultExternalizeMinNumElements;
     tailOpts.skipConstantData = options.skip_constant_data;
+    tailOpts.readMemoryConstants = options.read_memory_constants;
     mlir::hip::buildOnnxToHipPipelineTail(pm, tailOpts, fileSystem_);
 
     mlir::hip::HipToLLVMPipelineOptions rocMlirLlvmOpts;
@@ -583,6 +590,7 @@ bool CompilerDriver::runMLIRPasses(
     onnxToHipOpts.externalizeMinNumElements =
         mlir::hip::kDefaultExternalizeMinNumElements;
     onnxToHipOpts.skipConstantData = options.skip_constant_data;
+    onnxToHipOpts.readMemoryConstants = options.read_memory_constants;
 
     if (hipdnnHandle_) {
       compiledGraphs_ =

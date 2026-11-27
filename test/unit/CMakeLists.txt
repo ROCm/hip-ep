@@ -58,6 +58,29 @@ set_target_properties(test-hipsr-externalize-constants PROPERTIES
   FOLDER "mlir/Test/Dialect/Hipsr"
 )
 
+add_executable(test-fold-identity-elementwise test_fold_identity_elementwise.cpp)
+target_compile_features(test-fold-identity-elementwise PRIVATE cxx_std_17)
+target_include_directories(test-fold-identity-elementwise PRIVATE
+  ${CMAKE_SOURCE_DIR}/include
+  ${CMAKE_BINARY_DIR}/include
+  ${MLIR_INCLUDE_DIRS}
+  ${LLVM_INCLUDE_DIRS}
+)
+target_link_libraries(test-fold-identity-elementwise PRIVATE
+  HipDialectTransforms
+  HipDialectIR
+  MLIRIR
+  MLIRParser
+  MLIRPass
+  MLIRSupport
+)
+add_test(NAME FoldIdentityElementwiseUnit
+  COMMAND test-fold-identity-elementwise
+)
+set_target_properties(test-fold-identity-elementwise PROPERTIES
+  FOLDER "mlir/Test/Dialect"
+)
+
 #=============================================================================
 # ONNX-dtype -> MLIR-type mapping unit test (GPU-free).
 #=============================================================================

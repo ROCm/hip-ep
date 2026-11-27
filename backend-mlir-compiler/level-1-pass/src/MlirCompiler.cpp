@@ -48,6 +48,9 @@ std::string build_compiler_options_json(const CompilationConfig &config) {
   json << "\"opt_level\": " << config.optLevel;
   json << ", \"skip_constant_data\": "
        << (config.skipConstantData ? "true" : "false");
+  // The memory_address constants point into ORT initializers, which outlive
+  // this in-process compile.
+  json << ", \"read_memory_constants\": true";
   // output_mode maps to the flatbuffers OutputMode enum
   // (schemas/compilation_options.fbs). The flatbuffers JSON parser accepts
   // the enum value name.

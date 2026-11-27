@@ -119,6 +119,16 @@ void mlir::hip::buildOnnxToHipPipelineTail(
   // The rocMLIR path runs the same pass in its separate pre-fusion head.
   pm.addNestedPass<func::FuncOp>(mlir::hip::createDecomposeConvTransposePass());
 
+  // 1a. Drop x + 0, x - 0, x * 1 and x / 1 against splat constants while
+  //     their payloads are still readable. The rocMLIR path also runs it in
+  //     its head, before the fusion takes such an op into a kernel.
+  {
+    mlir::hip::FoldIdentityElementwisePassOptions foldOptions;
+    foldOptions.readMemoryConstants = options.readMemoryConstants;
+    pm.addNestedPass<func::FuncOp>(
+        mlir::hip::createFoldIdentityElementwisePass(foldOptions));
+  }
+
   // 1a*. Resolve constant-index `tensor.extract` of assembled constant
   //      vectors (ONNX shape vectors) to the scalar they read, so 1b sees
   //      them as constants and no host readback is left for them. Reads

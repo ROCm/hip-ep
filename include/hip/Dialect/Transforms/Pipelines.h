@@ -65,6 +65,12 @@ struct OnnxToHipPipelineOptions
       llvm::cl::desc("Skip writing constant data to constants.bin (metadata "
                      "only). Used for ORT EP live-compile path."),
       llvm::cl::init(false)};
+  Option<bool> readMemoryConstants{
+      *this, "read-memory-constants",
+      llvm::cl::desc("Let compile-time folds read memory_address constants. "
+                     "Only valid while their producer owns that memory, as "
+                     "in the ORT EP live compile."),
+      llvm::cl::init(false)};
 };
 
 /// Pipeline options for the HIP-to-LLVM lowering pipeline.

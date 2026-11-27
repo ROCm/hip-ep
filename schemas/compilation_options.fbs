@@ -14,6 +14,9 @@ table CompilationOptions {
   verbose: bool = false;
   constants_file: string = "constants.bin";
   skip_constant_data: bool = false;
+  // Compile-time folds may read memory_address constants. Only the in-process
+  // EP compile, whose ORT initializers outlive it, may set this.
+  read_memory_constants: bool = false;
 }
 
 root_type CompilationOptions;

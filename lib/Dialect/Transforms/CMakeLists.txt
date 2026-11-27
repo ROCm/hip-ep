@@ -39,6 +39,7 @@ add_library(HipDialectTransforms STATIC
   FixLoopAccumulatorOffset.cpp
   FoldBatchNorm.cpp
   FoldConstantExtracts.cpp
+  FoldIdentityElementwise.cpp
   ForwardConcatSlots.cpp
   FuseRocMlirAnchor.cpp
   FuseROCMlirReport.cpp

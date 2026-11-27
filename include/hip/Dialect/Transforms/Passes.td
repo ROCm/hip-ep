@@ -1020,6 +1020,45 @@ def ResolveExternConstantsPass
   ];
 }
 
+def FoldIdentityElementwisePass
+    : Pass<"hip-fold-identity-elementwise", "mlir::func::FuncOp"> {
+  let summary = "Drop x + 0, x - 0, x * 1 and x / 1 against a splat constant";
+  let description = [{
+    Replaces a `hip.add` or `hip.sub` whose other operand is a constant of
+    zeros, and a `hip.mul` or `hip.div` whose other operand is a constant of
+    ones, with its first operand. Add and mul take the constant on either
+    side; sub and div only on the right. The op is dropped only when it would
+    return that operand unchanged: the constant has its element type and
+    broadcasts into it without growing it, and the result has its type.
+    x + (+0) is exact except that it turns -0 into +0.
+
+    Exporters leave these behind when a coefficient folds to its identity,
+    for example `torch.baddbmm` with `beta = 0` adds a constant-folded zero
+    tensor as large as the attention scores. Every kernel the add fuses into
+    then reads that tensor, and the session uploads it.
+
+    Inline `hip.constant` payloads are read as is. ONNX Runtime hands large
+    initializers over as `memory_address` carriers; with
+    `read-memory-constants` their bytes are scanned too, stopping at the
+    first element that is not the identity. Set it only while the producer
+    owns that memory: textual and offline pipelines carry addresses that are
+    no longer valid.
+
+    Pipeline placement: before the rocMLIR fusion, which would otherwise fuse
+    the op into a kernel epilogue, and before `--hip-externalize-constants`,
+    which replaces the payloads read here.
+  }];
+  let options = [
+    Option<"readMemoryConstants", "read-memory-constants", "bool",
+           /*default=*/"false",
+           "Read memory_address hip.constant carriers; only valid while their "
+           "producer owns that memory">
+  ];
+  let dependentDialects = [
+    "mlir::hip::HipDialect"
+  ];
+}
+
 def ExternalizeConstantsPass
     : Pass<"hip-externalize-constants", "mlir::ModuleOp"> {
   let summary = "Apply storage policy to hip.constant carriers";
