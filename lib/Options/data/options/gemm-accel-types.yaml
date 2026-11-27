@@ -1,0 +1,15 @@
+##
+## Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+## Licensed under the MIT License.
+##
+
+# The element types the gemm anchors of the rocMLIR fusion may use matrix
+# acceleration for. Values per chip family follow the matrix-instruction
+# tables of the Triton backend, restricted to the candidates the driver
+# queries.
+name: gemm-accel-types
+kind: capability
+type: list[str]
+narrowing: subset
+consumer: rocMLIR fusion pass option gemm-gemm-accel-types
+description: Element types with matrix acceleration for gemm.

@@ -1,0 +1,13 @@
+##
+## Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+## Licensed under the MIT License.
+##
+
+# Read by code generation. A setting, not an option: there is no "LLVM
+# optimisation off" distinct from 0, and the LLVM backend accepts 0..3.
+name: llvm-opt-level
+kind: setting
+type: int
+default_value: 2
+range: [0, 3]
+description: LLVM optimisation level (0-3) applied to the generated code.

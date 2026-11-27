@@ -1,0 +1,101 @@
+##
+## Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+## Licensed under the MIT License.
+##
+
+# Hardware targets and optimisation levels.
+#
+# Every entry is written like a request: +option, option.param=value,
+# setting=value, capability=value.
+#   is         what the hardware target is: its capabilities, and defaults
+#              for parameters and settings. Never turns an option on.
+#   level k    what optimisation level k adds. Levels are cumulative.
+#
+# Sources:
+#   chip -> family          Triton TargetFeatures.cpp computeISAFamily
+#   gemm-accel-types        Triton WmmaGroup.cpp / MfmaGroup.cpp, restricted to
+#                           the candidates the compiler driver queries
+#   generic members         Kernels/CMakeLists.txt _lut_arch_members
+#
+# No level turns an option on: every option is opt-in today.
+
+families:
+  rdna3:
+    description: RDNA3 / RDNA3.5 (gfx110x, gfx115x), WMMA v1 with the gfx11 encoding.
+    chips: [gfx1100, gfx1101, gfx1102, gfx1103, gfx1150, gfx1151, gfx1152, gfx1153]
+    is: gemm-accel-types=f16,bf16,i8  rocmlir-codegen=true
+    level 0: llvm-opt-level=0
+    level 1: llvm-opt-level=1
+    level 2: llvm-opt-level=2
+    level 3: llvm-opt-level=3
+
+  rdna4m:
+    description: RDNA4m (gfx117x), numbered gfx11 but WMMA v2 with the gfx12 encoding.
+    chips: [gfx1170, gfx1171, gfx1172]
+    is: gemm-accel-types=f16,bf16,i8,f8E4M3FN,f8E5M2  rocmlir-codegen=true
+    level 0: llvm-opt-level=0
+    level 1: llvm-opt-level=1
+    level 2: llvm-opt-level=2
+    level 3: llvm-opt-level=3
+
+  rdna4:
+    description: RDNA4 (gfx120x), WMMA v2 with OCP fp8.
+    chips: [gfx1200, gfx1201]
+    is: gemm-accel-types=f16,bf16,i8,f8E4M3FN,f8E5M2  rocmlir-codegen=true
+    level 0: llvm-opt-level=0
+    level 1: llvm-opt-level=1
+    level 2: llvm-opt-level=2
+    level 3: llvm-opt-level=3
+
+  # OCP fp8 is listed for CDNA3 too: the driver's query
+  # (rock::getMatrixAccelKind) reports it, because Triton emulates it with f16
+  # MFMA up to v3.
+  cdna3:
+    description: CDNA3 (gfx942), MFMA v3 with native AMD (FNUZ) fp8.
+    chips: [gfx942]
+    is: gemm-accel-types=f32,f16,bf16,i8,f8E4M3FN,f8E5M2,f8E4M3FNUZ,f8E5M2FNUZ
+        rocmlir-codegen=true
+    level 0: llvm-opt-level=0
+    level 1: llvm-opt-level=1
+    level 2: llvm-opt-level=2
+    level 3: llvm-opt-level=3
+
+  cdna4:
+    description: CDNA4 (gfx950), MFMA v4 with OCP fp8.
+    chips: [gfx950]
+    is: gemm-accel-types=f32,f16,bf16,i8,f8E4M3FN,f8E5M2  rocmlir-codegen=true
+    level 0: llvm-opt-level=0
+    level 1: llvm-opt-level=1
+    level 2: llvm-opt-level=2
+    level 3: llvm-opt-level=3
+
+# A generic target gets the capabilities all its members share, and its
+# family's defaults and optimisation levels. rocMLIR cannot compile for
+# generic targets, so they state rocmlir-codegen=false.
+generic targets:
+  gfx11-generic:
+    family: rdna3
+    is: rocmlir-codegen=false
+
+  gfx11-7-generic:
+    family: rdna4m
+    is: rocmlir-codegen=false
+
+  gfx12-generic:
+    family: rdna4
+    is: rocmlir-codegen=false
+
+  gfx9-4-generic:
+    family: cdna3
+    members: [cdna3, cdna4]
+    is: rocmlir-codegen=false
+
+# What a compile gets when no hardware target is named and none is needed. It
+# has no ISA and no matrix acceleration, and rocMLIR cannot generate code for
+# it.
+default:
+  is: gemm-accel-types= rocmlir-codegen=false
+  level 0: llvm-opt-level=0
+  level 1: llvm-opt-level=1
+  level 2: llvm-opt-level=2
+  level 3: llvm-opt-level=3

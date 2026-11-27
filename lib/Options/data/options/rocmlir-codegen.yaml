@@ -1,0 +1,15 @@
+##
+## Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+## Licensed under the MIT License.
+##
+
+# rocMLIR maps a chip to an ISA family and treats an unknown family as fatal,
+# which includes every gfx*-generic target and the default hardware target. A
+# property of target and toolchain, not of the silicon, so those state it
+# explicitly.
+name: rocmlir-codegen
+kind: capability
+type: bool
+narrowing: to-false
+consumer: rocmlir-fusion (requires)
+description: rocMLIR can generate code for this hardware target.

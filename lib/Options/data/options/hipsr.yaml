@@ -1,0 +1,10 @@
+##
+## Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+## Licensed under the MIT License.
+##
+
+# The hipsr pipeline variant. Wins over rocmlir-fusion: the driver follows
+# the hipsr pipeline when both are requested.
+name: hipsr
+kind: option
+description: Use the hipsr pipeline variant.

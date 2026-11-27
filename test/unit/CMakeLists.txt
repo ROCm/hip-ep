@@ -197,3 +197,6 @@ add_test(NAME NearestConvTuneUnit COMMAND test-nearest-conv-tune)
 set_target_properties(test-nearest-conv-tune PROPERTIES
   FOLDER "mlir/Test/Dialect/Hipsr"
 )
+
+# Option tables, resolver and legacy-environment translation.
+add_subdirectory(options)

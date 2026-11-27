@@ -3,6 +3,7 @@
 # ** Licensed under the MIT License.
 ##
 
+add_subdirectory(option-gen)
 add_subdirectory(hip-mlir-opt)
 add_subdirectory(hip-compiler)
 # hip-rocmlir-compiler links the rocMLIR (rocmlirTriton) C++ API directly, so it

@@ -4,6 +4,7 @@
 ##
 
 add_subdirectory(Support)
+add_subdirectory(Options)
 add_subdirectory(Dialect)
 option(BUILD_HIPDNN_GRAPH "Build hipDNN fused-graph support" OFF)
 set(HIPDNN_AVAILABLE OFF)

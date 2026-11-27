@@ -1,0 +1,16 @@
+##
+## Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+## Licensed under the MIT License.
+##
+
+# Outlines and fuses kernels for rocMLIR; each kernel is then compiled and
+# embedded by code generation.
+name: rocmlir-fusion
+kind: option
+requires: [rocmlir-codegen]
+params:
+  - name: standalone-elementwise
+    type: bool
+    default_value: "true"
+    description: Compile elementwise modules no anchor takes as standalone rocMLIR kernels instead of running them as HIP ops.
+description: Outline and fuse kernels for rocMLIR.

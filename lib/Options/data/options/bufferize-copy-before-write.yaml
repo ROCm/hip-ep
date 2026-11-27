@@ -1,0 +1,10 @@
+##
+## Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+## Licensed under the MIT License.
+##
+
+# Trades runtime performance for compile time on very large single-function
+# graphs.
+name: bufferize-copy-before-write
+kind: option
+description: Skip one-shot bufferize RaW analysis by copying before writes.

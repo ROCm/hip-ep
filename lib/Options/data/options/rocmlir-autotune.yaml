@@ -1,0 +1,27 @@
+##
+## Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+## Licensed under the MIT License.
+##
+
+# Benchmarks rocMLIR perfConfigs at compile time instead of taking the
+# default one. Autotuning only exists inside the rocMLIR variant.
+name: rocmlir-autotune
+kind: option
+implies: [rocmlir-fusion]
+params:
+  - name: space
+    type: str
+    default_value: quick
+    allowed_values: [quick, full, exhaustive]
+    description: Size of the perfConfig search space.
+  - name: benchmark
+    type: str
+    default_value: adaptive
+    allowed_values: [adaptive, simple]
+    description: How candidates are timed.
+  - name: compile-jobs
+    type: int
+    default_value: "0"
+    range: [0, 4096]
+    description: Parallel perfConfig compiles; 0 means one job per hardware thread.
+description: Autotune rocMLIR kernels at compile time.
