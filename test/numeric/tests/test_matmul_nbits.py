@@ -780,3 +780,78 @@ class TestMatMulNBits:
 
         actual, expected = model_runner.run_sample(model, [x])
         compare_outputs(actual, expected, atol=3e-1, rtol=1e-2, cos_threshold=0.9995)
+
+
+class TestMatMulNBitsSlicedOutput:
+    """MatMulNBits read only through last-axis Slices (Flash-Next qkv_z).
+
+    hip-fusion-transform splits it into one GEMM per slice, each reading its
+    rows of the shared weights through row_offset.
+    """
+
+    @pytest.mark.parametrize("seq_len", [1, 7, 2048])
+    def test_split_slices(self, model_runner, seq_len):
+        K, N0, N1, block_size = 256, 1024, 512, 32
+        N = N0 + N1
+        n_blocks = K // block_size
+        rng = np.random.default_rng(44)
+        weight = numpy_helper.from_array(
+            rng.integers(0, 256, [N, n_blocks, block_size // 2], dtype=np.uint8),
+            name="weight_Q4",
+        )
+        scales = numpy_helper.from_array(
+            rng.uniform(-0.05, 0.05, [N, n_blocks]).astype(np.float16),
+            name="weight_scales",
+        )
+        zero_points = numpy_helper.from_array(
+            rng.integers(0, 256, [N * (n_blocks // 2)], dtype=np.uint8),
+            name="weight_zp",
+        )
+
+        def const(name, values):
+            return numpy_helper.from_array(np.array(values, dtype=np.int64), name)
+
+        nodes = [
+            helper.make_node(
+                "MatMulNBits",
+                ["X", "weight_Q4", "weight_scales", "weight_zp"],
+                ["Y"],
+                domain="com.microsoft",
+                K=K,
+                N=N,
+                bits=4,
+                block_size=block_size,
+                accuracy_level=4,
+            ),
+            helper.make_node("Slice", ["Y", "s0", "e0", "axes"], ["Q"]),
+            helper.make_node("Slice", ["Y", "s1", "e1", "axes"], ["Z"]),
+        ]
+        model = make_model_from_nodes(
+            nodes,
+            [helper.make_tensor_value_info("X", TensorProto.FLOAT16, [1, seq_len, K])],
+            [
+                helper.make_tensor_value_info(
+                    "Q", TensorProto.FLOAT16, [1, seq_len, N0]
+                ),
+                helper.make_tensor_value_info(
+                    "Z", TensorProto.FLOAT16, [1, seq_len, N1]
+                ),
+            ],
+            initializers=[
+                weight,
+                scales,
+                zero_points,
+                const("s0", [0]),
+                const("e0", [N0]),
+                const("s1", [N0]),
+                const("e1", [N]),
+                const("axes", [2]),
+            ],
+            opset=21,
+            extra_opsets=[helper.make_opsetid("com.microsoft", 1)],
+        )
+        x = rng.uniform(-1, 1, [1, seq_len, K]).astype(np.float16)
+        actual, expected = model_runner.run_sample(model, [x])
+        # At 2048 rows the fp16 WMMA path differs from the reference by up to
+        # 0.04 on outputs near 10, split or not.
+        compare_outputs(actual, expected, atol=5e-2, rtol=1e-2, cos_threshold=0.999)

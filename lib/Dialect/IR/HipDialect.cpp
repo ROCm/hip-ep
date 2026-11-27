@@ -3413,6 +3413,34 @@ void MatMulNBitsOp::getEffects(
   emitDpsMemoryEffects(getDpsInputOperands(), getDpsInitsMutable(), effects);
 }
 
+// The lowering offsets each weight pointer by row_offset whole rows. B's first
+// axis is the row count; scales and zero_points may be flattened
+// ([rows * blocks]), so their row size is their element count over B's rows.
+LogicalResult MatMulNBitsOp::verify() {
+  auto rowOffset = static_cast<int64_t>(getRowOffset());
+  if (rowOffset < 0)
+    return emitOpError("row_offset must be non-negative");
+  if (rowOffset == 0)
+    return success();
+  if (getGIdx())
+    return emitOpError("row_offset is not supported with g_idx");
+  auto bType = dyn_cast<ShapedType>(getB().getType());
+  if (!bType || !bType.hasStaticShape() || bType.getRank() < 1 ||
+      bType.getDimSize(0) < rowOffset + static_cast<int64_t>(getN()))
+    return emitOpError(
+        "row_offset needs a static B with at least row_offset + N rows");
+  int64_t rows = bType.getDimSize(0);
+  for (Value weight : {getScales(), getZeroPoints(), getBias()}) {
+    if (!weight)
+      continue;
+    auto type = dyn_cast<ShapedType>(weight.getType());
+    if (!type || !type.hasStaticShape() || type.getNumElements() % rows != 0)
+      return emitOpError("row_offset needs static scales, zero_points and "
+                         "bias holding a whole number of elements per B row");
+  }
+  return success();
+}
+
 MutableOperandRange UnpackInt4Op::getDpsInitsMutable() {
   return getOutputMutable();
 }
