@@ -1174,7 +1174,11 @@
 "_ZN12_GLOBAL__N_132hip_hc_post_mix_norm_wide_kernelIfLi1ELb0EEEvPKT_S3_S3_S3_S3_PS1_S4_xxxiifPaPf":[12,0,0,16,528,2,8],
 "_ZN12_GLOBAL__N_132hip_hc_post_mix_norm_wide_kernelIfLi2ELb0EEEvPKT_S3_S3_S3_S3_PS1_S4_xxxiifPaPf":[15,0,0,16,677,2,8],
 "_ZN12_GLOBAL__N_132hip_hc_post_mix_norm_wide_kernelIfLi3ELb0EEEvPKT_S3_S3_S3_S3_PS1_S4_xxxiifPaPf":[18,0,0,16,817,2,8],
-"_ZN12_GLOBAL__N_132hip_hc_post_mix_norm_wide_kernelIfLi4ELb0EEEvPKT_S3_S3_S3_S3_PS1_S4_xxxiifPaPf":[21,0,0,16,957,2,8]
+"_ZN12_GLOBAL__N_132hip_hc_post_mix_norm_wide_kernelIfLi4ELb0EEEvPKT_S3_S3_S3_S3_PS1_S4_xxxiifPaPf":[21,0,0,16,957,2,8],
+"_ZN12_GLOBAL__N_131hip_hc_post_mix_norm_row_kernelI6__halfLi1EEEvPKT_S4_S4_S4_PS2_S5_xixif":[53,0,0,16,877,5,20],
+"_ZN12_GLOBAL__N_131hip_hc_post_mix_norm_row_kernelI6__halfLi2EEEvPKT_S4_S4_S4_PS2_S5_xixif":[85,0,0,16,1274,9,36],
+"_ZN12_GLOBAL__N_131hip_hc_post_mix_norm_row_kernelIfLi1EEEvPKT_S3_S3_S3_PS1_S4_xixif":[31,0,0,16,721,5,20],
+"_ZN12_GLOBAL__N_131hip_hc_post_mix_norm_row_kernelIfLi2EEEvPKT_S3_S3_S3_PS1_S4_xixif":[48,0,0,16,1000,9,36]
 },
 "instance_norm_kernel":{
 "_Z24hip_instance_norm_kernelI14__hip_bfloat16EvPKT_S3_S3_PS1_xxxf":[21,0,0,16,512,10,52],

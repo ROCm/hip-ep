@@ -248,10 +248,18 @@ def _post_norm_model(streams, gate, mix, branches, dtype, activate):
         # 2 * sigmoid(x / 4), branch gate, no stream mix.
         (["batch", "seq", 32], ["batch", "seq", 4], None, 4, np.float16, True),
         ([2, 3, 20], [2, 3, 4], None, 4, np.float32, True),
-        # Decode shape (one 1024-thread block per branch) and a prefill-sized
-        # call (more (row, branch) pairs than the wide kernel takes).
+        # Decode uses one wide block per branch.
         ([1, 1, 10240], [1, 1, 4], None, 4, np.float16, True),
+        # Flash-Next shape: one 16-byte chunk per thread, 320 threads per row.
         ([1, 64, 10240], [1, 64, 4], None, 4, np.float16, True),
+        (["batch", "seq", 10240], ["batch", "seq", 4], None, 4, np.float16, True),
+        ([1, 16, 10240], [1, 16, 4], None, 4, np.float32, True),
+        # 1500 chunks: two per thread, last wave partly idle.
+        ([1, 8, 48000], [1, 8, 4], None, 4, np.float16, True),
+        # 40 chunks, fewer branches than the register arrays hold.
+        ([1, 8, 640], [1, 8, 2], None, 2, np.float16, True),
+        # Feature gate keeps the per-branch kernel at the same shape.
+        ([1, 8, 10240], [1, 8, 4, 2560], None, 4, np.float16, True),
         # Gate already applied, plus stream mix.
         (
             ["batch", "seq", 32],
