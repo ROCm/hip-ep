@@ -5088,6 +5088,13 @@ def Hip_MultiHeadAttentionOp : Hip_DpsOp_AutoReify<"multi_head_attention", [Attr
       9. past_sequence_length  (optional, M) - used with buffer sharing
      10. cache_indirection     (optional, M) - beam-search cache routing
 
+    Optional id mask (not in the MS spec; produced by the vision attention
+    fusion from a frame-masked softmax):
+      row_ids, col_ids (i64, rank 1, both or neither) - query q keeps key k
+          only when row_ids[q] == col_ids[k]; each vector is as long as the
+          axis it indexes, or 1 to broadcast. Printed as
+          `ids(%row_ids, %col_ids : type, type)` after `ins(...)`.
+
     DPS output buffers (1-4):
       output         (required, T) - (batch, seq_q, v_hidden)
       present_key    (optional, T) - present KV cache for key
@@ -5146,6 +5153,10 @@ def Hip_MultiHeadAttentionOp : Hip_DpsOp_AutoReify<"multi_head_attention", [Attr
     // Input 10: cache_indirection (optional - beam-search cache routing)
     Optional<Hip_TensorOrMemRef>:$cache_indirection,
 
+    // Optional id mask (both or neither)
+    Optional<Hip_TensorOrMemRef>:$row_ids,
+    Optional<Hip_TensorOrMemRef>:$col_ids,
+
     // === DPS output buffers (1-4) ===
     Hip_TensorOrMemRef:$output,
     Optional<Hip_TensorOrMemRef>:$present_key,
@@ -5183,6 +5194,8 @@ def Hip_MultiHeadAttentionOp : Hip_DpsOp_AutoReify<"multi_head_attention", [Attr
         ( `,` type($past_sequence_length)^ )?
         ( `,` type($cache_indirection)^ )?
     `)`
+    ( `ids` `(` $row_ids^ `,` $col_ids `:` type($row_ids) `,` type($col_ids)
+      `)` )?
     `outs` `(`
         $output
         ( `,` $present_key^ )?
@@ -5196,6 +5209,8 @@ def Hip_MultiHeadAttentionOp : Hip_DpsOp_AutoReify<"multi_head_attention", [Attr
     `)`
     attr-dict (`:` type($result_tensors)^)?
   }];
+
+  let hasVerifier = 1;
 
   // OpStateOpInterface: construct this MHA instance's per-session hipBLASLt
   // GEMM descriptor/algo cache (MhaState). No compile-time params — the cache

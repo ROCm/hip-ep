@@ -1392,11 +1392,24 @@ HIP_KERNEL_API int hip_gqa_flash_prefill_v3_configured(
  * staged in LDS; score/value GEMMs on the RDNA3.5 WMMA unit. Head dim d need
  * not be a multiple of 16 (padded to next multiple, tail tile masked-loaded).
  * Layout: Q [B,sq,N,d] (BSND); K/V cache [B,N,max_seq,d] (BNSD); O [B,sq,N,d].
- * fp16 only, bidirectional (non-causal), past_len == 0. Returns 0 on success,
- * -1 if the (padded) head dim is unsupported (> 256). */
+ * fp16 only, bidirectional (non-causal), past_len == 0. Optional id mask:
+ * query q keeps key k only when row_ids[q] == col_ids[k] (int64; length sq /
+ * skv, or 1 to broadcast); pass null ids for no mask. Returns 0 on success,
+ * -1 if the (padded) head dim is unsupported (> 256) or an id length is wrong.
+ */
 HIP_KERNEL_API int hip_mha_flash_prefill(
     void* stream, const void* Q, const void* Kcache, const void* Vcache,
-    void* O, int B, int N, int sq, int skv, int d, int max_seq, float scale);
+    void* O, int B, int N, int sq, int skv, int d, int max_seq, float scale,
+    const void* row_ids, const void* col_ids, int row_ids_len,
+    int col_ids_len);
+
+/* hip_mha_id_mask_f32: the same id mask on a materialized fp32 score matrix
+ * S [heads, sq, skv]: S[h,q,k] = -inf where row_ids[q] != col_ids[k]. Used by
+ * the decomposed MultiHeadAttention path. Returns 0 on success. */
+HIP_KERNEL_API int hip_mha_id_mask_f32(void* stream, void* S, int heads, int sq,
+                                       int skv, const void* row_ids,
+                                       const void* col_ids, int row_ids_len,
+                                       int col_ids_len);
 
 /* FA-2 split-K GQA decode (sq == 1, d in {64, 96, 128, 256},
  * HPG=H/G in {1,2,3,4,5,6,8,16}, and HPG=9 at d == 128):

@@ -38,6 +38,7 @@
 #include "scaled_masked_softmax_fusion.hpp"
 #include "swiglu_fusion.hpp"
 #include "transpose_removal/transpose_removal.hpp"
+#include "vision_attention_fusion.hpp"
 
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/PDL/IR/PDL.h"
@@ -863,6 +864,11 @@ constexpr unsigned kLinearAttentionGroupFoldBenefit = 1;
 /// The only pattern rooted at `hip.miopen.softmax`.
 constexpr unsigned kScaledMaskedSoftmaxFusionBenefit = 1;
 
+/// The only pattern rooted at `hip.transpose`. It consumes the
+/// `hip.scaled_masked_softmax` the pattern above produces; the greedy driver
+/// revisits the chain once that exists.
+constexpr unsigned kVisionAttentionFusionBenefit = 1;
+
 /// apply this directory's patterns to every function body in module, failure
 /// means the embedded PDLL patterns will not parse or the driver failed
 ///
@@ -885,6 +891,8 @@ inline mlir::LogicalResult run(mlir::ModuleOp module,
       patterns, mlir::PatternBenefit(kLinearAttentionGroupFoldBenefit));
   populateScaledMaskedSoftmaxFusionPattern(
       patterns, mlir::PatternBenefit(kScaledMaskedSoftmaxFusionBenefit));
+  populateVisionAttentionFusionPattern(
+      patterns, mlir::PatternBenefit(kVisionAttentionFusionBenefit));
 
   // pdl patterns here
   if (pdlBuffer.getBufferSize() != 0) {

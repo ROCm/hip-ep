@@ -1053,6 +1053,9 @@ int wrap_group_query_attention_ring_f16(
 //   seq_len_kv      = key.shape[1] when key is provided else 0
 //                     (self-attention: == seq_len_q at runtime)
 //   v_hidden        = value.shape[2] when value is provided else 0
+//   row_ids_len / col_ids_len = lengths of the optional i64 id mask (query q
+//                     keeps key k only when row_ids[q] == col_ids[k]; a length
+//                     of 1 broadcasts); 0 with null ids when there is no mask
 int wrap_multi_head_attention(
     RuntimeState *state,
     int op_state_slot, // per-instance op-state slot (GEMM descriptor cache)
@@ -1060,16 +1063,19 @@ int wrap_multi_head_attention(
     void *query, void *key, void *value, void *bias, void *key_padding_mask,
     void *attention_bias, void *past_key, void *past_value,
     void *past_sequence_length, void *cache_indirection,
+    // Optional id mask (both nullptr or both set)
+    void *row_ids, void *col_ids,
     // Outputs 1-4 (last 3 may be nullptr)
     void *output, void *present_key, void *present_value, void *qk,
     // Attributes (4)
     int64_t num_heads, float mask_filter_value, float scale,
     int64_t unidirectional,
-    // Shape info (8: batch, seq_q, seq_kv, query_hidden, v_hidden, head_size,
-    //              query_rank, element_size_bytes)
+    // Shape info (10: batch, seq_q, seq_kv, query_hidden, v_hidden, head_size,
+    //              query_rank, element_size_bytes, row_ids_len, col_ids_len)
     int64_t batch_size, int64_t seq_len_q, int64_t seq_len_kv,
     int64_t query_hidden, int64_t v_hidden, int64_t head_size,
-    int64_t query_rank, int64_t element_size_bytes);
+    int64_t query_rank, int64_t element_size_bytes, int64_t row_ids_len,
+    int64_t col_ids_len);
 
 // PagedAttention (com.microsoft), fp16 only. The caches are updated in
 // key_cache_out / value_cache_out. An output that is the input buffer is

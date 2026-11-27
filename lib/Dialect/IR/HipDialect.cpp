@@ -4587,6 +4587,10 @@ MutableOperandRange MultiHeadAttentionOp::getDpsInitsMutable() {
     ++numInputs;
   if (getCacheIndirection())
     ++numInputs;
+  if (getRowIds())
+    ++numInputs;
+  if (getColIds())
+    ++numInputs;
 
   // DPS inits: output (always), [present_key, present_value, qk] (optional)
   unsigned numInits = 1;
@@ -4604,6 +4608,21 @@ void MultiHeadAttentionOp::getEffects(
     SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>>
         &effects) {
   emitDpsMemoryEffects(getDpsInputOperands(), getDpsInitsMutable(), effects);
+}
+
+LogicalResult MultiHeadAttentionOp::verify() {
+  if (!getRowIds() && !getColIds())
+    return success();
+  if (!getRowIds() || !getColIds())
+    return emitOpError("row_ids and col_ids must be given together");
+  for (Value ids : {getRowIds(), getColIds()}) {
+    auto type = dyn_cast<ShapedType>(ids.getType());
+    if (!type || !type.hasRank() || type.getRank() != 1 ||
+        !type.getElementType().isInteger(64))
+      return emitOpError("id mask vectors must be rank-1 i64, got ")
+             << ids.getType();
+  }
+  return success();
 }
 
 //===----------------------------------------------------------------------===//

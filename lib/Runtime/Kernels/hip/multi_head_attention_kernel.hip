@@ -31,10 +31,18 @@
 //   Kcache : [B, N, max_seq, H]  fp16   (BNSD, transposed from BSND)
 //   Vcache : [B, N, max_seq, H]  fp16   (BNSD)
 //   O      : [B, Sq,  N, H]   fp16   (BSND, no transpose needed)
+//
+// Optional id mask (the frame mask of Qwen-VL vision encoders): query q keeps
+// key k only when row_ids[q] == col_ids[k]; a length-1 id vector broadcasts.
+// Frames are contiguous runs of patches, so a block whose rows share one id
+// classifies each KV tile once: every key matches (no per-element work), none
+// does (the tile is skipped), or mixed (the block builds a per-key row bitmask
+// in LDS and the softmax tests one bit per score).
 //===----------------------------------------------------------------------===//
 
 #include <hip/hip_runtime.h>
 #include <hip/hip_fp16.h>
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -113,8 +121,9 @@ __device__ __forceinline__ half16_t mha_load_frag(const _Float16 *row, int dt,
 // The softmax state (Q fragments, O accumulators, per-row m/l) must stay
 // register-resident; an explicit occupancy target stops the backend from buying
 // extra waves with scratch traffic. The bound tracks register demand, which
-// grows with the D_PAD / kWmmaTile tile count.
-template <int NW, int BKV, int D_PAD, int MT>
+// grows with the D_PAD / kWmmaTile tile count. MASKED is a template parameter
+// so the unmasked kernel carries none of the id-mask state.
+template <int NW, int BKV, int D_PAD, int MT, bool MASKED>
 __global__ void __launch_bounds__(NW * 32)
 __attribute__((amdgpu_waves_per_eu(D_PAD <= 32 ? 9 : (D_PAD <= 48 ? 7 : 6))))
 mha_flash_prefill_kernel(
@@ -122,12 +131,20 @@ mha_flash_prefill_kernel(
     const _Float16 *__restrict__ Kcache,  // [B, N, max_seq, d]
     const _Float16 *__restrict__ Vcache,  // [B, N, max_seq, d]
     _Float16 *__restrict__ O,             // [B, sq, N, d]
-    int N, int sq, int skv, int d, int max_seq, float scale) {
+    int N, int sq, int skv, int d, int max_seq, float scale,
+    const int64_t *__restrict__ row_ids,  // [sq] or [1]; MASKED only
+    const int64_t *__restrict__ col_ids,  // [skv] or [1]; MASKED only
+    int row_ids_len, int col_ids_len) {
   constexpr int ROWS = NW * MT * kWmmaTile;   // query rows per block
   constexpr int S_TILES_J = BKV / kWmmaTile;  // key-tiles per KV block
   constexpr int D_TILES = D_PAD / kWmmaTile;  // padded head-dim tiles
   constexpr int P_STR = BKV + 2;              // P_lds row stride (bank pad)
   constexpr int KV_STR = D_PAD + 2;           // V_lds row stride (bank pad)
+  static_assert(ROWS <= NW * 32 && BKV <= NW * 32,
+                "one thread stages each row id and each key id");
+  static_assert(ROWS % 32 == 0 && kWmmaTile <= 32,
+                "row masks are 32-bit words; an M-tile sits in one word");
+  constexpr int MASK_WORDS = ROWS / 32;
 
   const int num_q_tiles = (sq + ROWS - 1) / ROWS;
   const int q_tile_idx = __builtin_amdgcn_readfirstlane(blockIdx.x % num_q_tiles);
@@ -152,6 +169,12 @@ mha_flash_prefill_kernel(
   _Float16 *V_lds = reinterpret_cast<_Float16 *>(smem_mha);
   _Float16 *P_lds =
       reinterpret_cast<_Float16 *>(smem_mha + (size_t)BKV * KV_STR * sizeof(_Float16));
+  int64_t *rid_lds = reinterpret_cast<int64_t *>(
+      smem_mha + (size_t)BKV * KV_STR * sizeof(_Float16) +
+      (size_t)ROWS * P_STR * sizeof(_Float16));
+  int64_t *cid_lds = rid_lds + ROWS;
+  // kmask_lds[w * BKV + j]: bit r set when row w*32+r keeps key j of the tile.
+  uint32_t *kmask_lds = reinterpret_cast<uint32_t *>(cid_lds + BKV);
 
   // KV base for this (batch, head): Kcache/Vcache are BNSD.
   const size_t kv_base =
@@ -183,11 +206,60 @@ mha_flash_prefill_kernel(
       l_reg[mt][e] = 0.0f;
     }
 
-  // Non-causal: every query attends to all keys [0, skv).
+  // Non-causal: every query attends to all keys [0, skv), less the id mask.
   const int num_tiles = (skv + BKV - 1) / BKV;
+  constexpr bool masked = MASKED;
+  auto row_id_at = [&](int q) {
+    return row_ids[row_ids_len == 1 ? 0 : min(q, sq - 1)];
+  };
+  auto col_id_at = [&](int k) { return col_ids[col_ids_len == 1 ? 0 : k]; };
+
+  // r0 is the block's first row id; row_uniform says every row shares it.
+  // match_count counts the next tile's in-range keys whose id equals r0.
+  int64_t r0 = 0;
+  bool row_uniform = true;
+  int match_count = 0;
+  if (masked) {
+    r0 = row_id_at(q_start);
+    bool same = true;
+    if (tid < ROWS) {
+      const int64_t r = row_id_at(q_start + tid);
+      rid_lds[tid] = r;
+      same = r == r0;
+    }
+    row_uniform = __syncthreads_and(same);
+    bool hit = false;
+    if (tid < BKV && tid < skv) {
+      const int64_t c = col_id_at(tid);
+      cid_lds[tid] = c;
+      hit = c == r0;
+    }
+    match_count = __syncthreads_count(hit);
+  }
 
   for (int t = 0; t < num_tiles; ++t) {
     const int kv0 = t * BKV;
+    const int tile_keys = min(BKV, skv - kv0);
+    const bool skip_tile = masked && row_uniform && match_count == 0;
+    const bool mixed_tile =
+        masked && !(row_uniform && match_count == tile_keys);
+
+    if (!skip_tile) {
+    // Mixed tiles only: turn the ids into one row bitmask per key, so the
+    // softmax tests a bit instead of holding 64-bit ids in registers.
+    if (mixed_tile) {
+      for (int i = tid; i < MASK_WORDS * BKV; i += NW * 32) {
+        const int j = i % BKV;
+        const int w = i / BKV;
+        const int64_t c = cid_lds[j];
+        uint32_t bits = 0;
+#pragma unroll 8
+        for (int r = 0; r < 32; ++r)
+          bits |= (uint32_t)(rid_lds[w * 32 + r] == c) << r;
+        kmask_lds[i] = bits;
+      }
+      __syncthreads();
+    }
 
     // ---- cooperative V staging into LDS (K streams from global) ----
     for (int i = tid; i < BKV * D_TILES; i += NW * 32) {
@@ -234,14 +306,26 @@ mha_flash_prefill_kernel(
     // ---- online softmax (per M-tile, intra-wave); fold corr into O_h ----
 #pragma unroll
     for (int mt = 0; mt < MT; ++mt) {
+      // keep[sj] bit r: this M-tile's row r keeps this lane's key of key-tile
+      // sj (all ones outside mixed tiles).
+      const int mrow = pbase + mt * kWmmaTile;
+      uint32_t keep[S_TILES_J];
+#pragma unroll
+      for (int sj = 0; sj < S_TILES_J; ++sj)
+        keep[sj] = mixed_tile ? kmask_lds[(mrow / 32) * BKV + sj * kWmmaTile +
+                                          wmma_lane] >>
+                                    (mrow % 32)
+                              : ~0u;
       float corr_e[8];
 #pragma unroll
       for (int e = 0; e < 8; ++e) {
+        const int row = hipdnn_wmma_acc_row(pair, e);
         float rmax = -INFINITY;
 #pragma unroll
         for (int sj = 0; sj < S_TILES_J; ++sj) {
           const int kv_pos = kv0 + sj * kWmmaTile + wmma_lane;
-          if (kv_pos >= skv) S_reg[mt][sj][e] = -INFINITY;
+          if (kv_pos >= skv || !((keep[sj] >> row) & 1u))
+            S_reg[mt][sj][e] = -INFINITY;
           rmax = fmaxf(rmax, S_reg[mt][sj][e]);
         }
         rmax = fmaxf(rmax, __shfl_xor(rmax, 1));
@@ -249,16 +333,18 @@ mha_flash_prefill_kernel(
         rmax = fmaxf(rmax, __shfl_xor(rmax, 4));
         rmax = fmaxf(rmax, __shfl_xor(rmax, 8));
 
+        // A row with no kept key so far keeps m = -inf; exponentiate against 0
+        // there so its p and corr come out 0 instead of NaN.
         const float m_old = m_reg[mt][e];
         const float m_new = fmaxf(m_old, rmax);
-        const float corr = exp2f(m_old - m_new);
+        const float m_ref = (masked && m_new == -INFINITY) ? 0.0f : m_new;
+        const float corr = exp2f(m_old - m_ref);
         corr_e[e] = corr;
 
-        const int row = hipdnn_wmma_acc_row(pair, e);
         float rsum = 0.0f;
 #pragma unroll
         for (int sj = 0; sj < S_TILES_J; ++sj) {
-          const float p = exp2f(S_reg[mt][sj][e] - m_new);
+          const float p = exp2f(S_reg[mt][sj][e] - m_ref);
           rsum += p;
           P_lds[(pbase + mt * kWmmaTile + row) * P_STR + sj * kWmmaTile +
                 wmma_lane] = static_cast<_Float16>(p);
@@ -309,7 +395,22 @@ mha_flash_prefill_kernel(
         for (int e = 0; e < 8; ++e)
           O_h[mt][tj][e] = static_cast<_Float16>(Of[mt][e]);
     }
-    __syncthreads();  // WAR: V_lds reused next tile
+    }  // !skip_tile
+
+    // WAR: V_lds and cid_lds are reused by the next tile. With a mask, the
+    // barrier also counts the next tile's keys in the block's frame.
+    if (masked) {
+      const int nk0 = kv0 + BKV;
+      bool hit = false;
+      if (tid < BKV && nk0 + tid < skv) {
+        const int64_t c = col_id_at(nk0 + tid);
+        cid_lds[tid] = c;
+        hit = c == r0;
+      }
+      match_count = __syncthreads_count(hit);
+    } else {
+      __syncthreads();
+    }
   }
 
   // ---- Epilogue: O / l, write only valid head-dim columns ----
@@ -331,10 +432,15 @@ mha_flash_prefill_kernel(
       }
 }
 
-static inline size_t mha_prefill_smem_bytes(int nw, int bkv, int d_pad, int mt) {
+static inline size_t mha_prefill_smem_bytes(int nw, int bkv, int d_pad, int mt,
+                                            bool masked) {
   const size_t v_lds = (size_t)bkv * (d_pad + 2) * sizeof(_Float16);
   const size_t p_lds = (size_t)(nw * mt * 16) * (bkv + 2) * sizeof(_Float16);
-  return v_lds + p_lds;
+  if (!masked)
+    return v_lds + p_lds;
+  const size_t id_lds = (size_t)(nw * mt * 16 + bkv) * sizeof(int64_t);
+  const size_t mask_lds = (size_t)(nw * mt * 16 / 32) * bkv * sizeof(uint32_t);
+  return v_lds + p_lds + id_lds + mask_lds;
 }
 
 // Default launch config (correctness-first; autotune can be layered later).
@@ -347,44 +453,106 @@ template <int D_PAD>
 static inline int launch_mha_prefill(hipStream_t stream, const _Float16 *Q,
                                      const _Float16 *K, const _Float16 *V,
                                      _Float16 *O, int B, int N, int sq, int skv,
-                                     int d, int max_seq, float scale) {
+                                     int d, int max_seq, float scale,
+                                     const int64_t *row_ids,
+                                     const int64_t *col_ids, int row_ids_len,
+                                     int col_ids_len) {
   const int rows = kMhaNW * kMhaMT * 16;
   const int num_q_tiles = (sq + rows - 1) / rows;
   dim3 grid(num_q_tiles * B, N);
-  const size_t smem = mha_prefill_smem_bytes(kMhaNW, kMhaBKV, D_PAD, kMhaMT);
+  const bool masked = row_ids != nullptr;
+  const size_t smem =
+      mha_prefill_smem_bytes(kMhaNW, kMhaBKV, D_PAD, kMhaMT, masked);
   (void)hipGetLastError();
-  mha_flash_prefill_kernel<kMhaNW, kMhaBKV, D_PAD, kMhaMT>
-      <<<grid, kMhaNW * 32, smem, stream>>>(Q, K, V, O, N, sq, skv, d, max_seq,
-                                            scale);
+  if (masked)
+    mha_flash_prefill_kernel<kMhaNW, kMhaBKV, D_PAD, kMhaMT, true>
+        <<<grid, kMhaNW * 32, smem, stream>>>(Q, K, V, O, N, sq, skv, d,
+                                              max_seq, scale, row_ids, col_ids,
+                                              row_ids_len, col_ids_len);
+  else
+    mha_flash_prefill_kernel<kMhaNW, kMhaBKV, D_PAD, kMhaMT, false>
+        <<<grid, kMhaNW * 32, smem, stream>>>(Q, K, V, O, N, sq, skv, d,
+                                              max_seq, scale, nullptr, nullptr,
+                                              0, 0);
   return (hipGetLastError() == hipSuccess) ? 0 : -1;
+}
+
+// S [heads, sq, skv] fp32: S[h,q,k] = -inf where row_ids[q] != col_ids[k].
+__global__ void mha_id_mask_f32_kernel(float *__restrict__ S, int heads, int sq,
+                                       int skv, const int64_t *__restrict__ row_ids,
+                                       const int64_t *__restrict__ col_ids,
+                                       int row_ids_len, int col_ids_len) {
+  const int64_t total = (int64_t)heads * sq * skv;
+  for (int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; i < total;
+       i += (int64_t)gridDim.x * blockDim.x) {
+    const int k = (int)(i % skv);
+    const int q = (int)((i / skv) % sq);
+    if (row_ids[row_ids_len == 1 ? 0 : q] != col_ids[col_ids_len == 1 ? 0 : k])
+      S[i] = -INFINITY;
+  }
 }
 
 }  // namespace
 
+extern "C" int hip_mha_id_mask_f32(void *stream, void *S, int heads, int sq,
+                                   int skv, const void *row_ids,
+                                   const void *col_ids, int row_ids_len,
+                                   int col_ids_len) {
+  const int64_t total = (int64_t)heads * sq * skv;
+  if (total <= 0) return 0;
+  const int block = 256;
+  const int grid = (int)std::min<int64_t>((total + block - 1) / block, 65535);
+  (void)hipGetLastError();
+  mha_id_mask_f32_kernel<<<grid, block, 0, reinterpret_cast<hipStream_t>(stream)>>>(
+      reinterpret_cast<float *>(S), heads, sq, skv,
+      reinterpret_cast<const int64_t *>(row_ids),
+      reinterpret_cast<const int64_t *>(col_ids), row_ids_len, col_ids_len);
+  return (hipGetLastError() == hipSuccess) ? 0 : -1;
+}
+
 // hip_mha_flash_prefill: fused non-causal FA-2 prefill for MultiHeadAttention.
-// Q [B,sq,N,d], K/V [B,N,max_seq,d] (BNSD), O [B,sq,N,d]; fp16. Returns 0 on
-// success, -1 if the head dim is unsupported (d_pad > 256).
+// Q [B,sq,N,d], K/V [B,N,max_seq,d] (BNSD), O [B,sq,N,d]; fp16. row_ids /
+// col_ids (i64, length sq / skv or 1) are an optional id mask; pass null for
+// none. Returns 0 on success, -1 if the head dim is unsupported (d_pad > 256)
+// or an id vector has the wrong length.
 extern "C" int hip_mha_flash_prefill(void *stream, const void *Q,
                                      const void *Kcache, const void *Vcache,
                                      void *O, int B, int N, int sq, int skv,
-                                     int d, int max_seq, float scale) {
+                                     int d, int max_seq, float scale,
+                                     const void *row_ids, const void *col_ids,
+                                     int row_ids_len, int col_ids_len) {
   hipStream_t s = reinterpret_cast<hipStream_t>(stream);
   const _Float16 *q = reinterpret_cast<const _Float16 *>(Q);
   const _Float16 *k = reinterpret_cast<const _Float16 *>(Kcache);
   const _Float16 *v = reinterpret_cast<const _Float16 *>(Vcache);
   _Float16 *o = reinterpret_cast<_Float16 *>(O);
+  const int64_t *rid = reinterpret_cast<const int64_t *>(row_ids);
+  const int64_t *cid = reinterpret_cast<const int64_t *>(col_ids);
   const int d_pad = ((d + 15) / 16) * 16;
+  if ((rid == nullptr) != (cid == nullptr) ||
+      (rid && ((row_ids_len != 1 && row_ids_len != sq) ||
+               (col_ids_len != 1 && col_ids_len != skv)))) {
+    fprintf(stderr,
+            "[hip_mha_flash_prefill] bad id mask: row_ids=%p len %d (sq %d), "
+            "col_ids=%p len %d (skv %d)\n",
+            row_ids, row_ids_len, sq, col_ids, col_ids_len, skv);
+    return -1;
+  }
 
+#define MHA_LAUNCH(DP)                                                         \
+  launch_mha_prefill<DP>(s, q, k, v, o, B, N, sq, skv, d, max_seq, scale, rid, \
+                         cid, row_ids_len, col_ids_len)
   switch (d_pad) {
-  case 16:  return launch_mha_prefill<16>(s, q, k, v, o, B, N, sq, skv, d, max_seq, scale);
-  case 32:  return launch_mha_prefill<32>(s, q, k, v, o, B, N, sq, skv, d, max_seq, scale);
-  case 48:  return launch_mha_prefill<48>(s, q, k, v, o, B, N, sq, skv, d, max_seq, scale);
-  case 64:  return launch_mha_prefill<64>(s, q, k, v, o, B, N, sq, skv, d, max_seq, scale);
-  case 80:  return launch_mha_prefill<80>(s, q, k, v, o, B, N, sq, skv, d, max_seq, scale);
-  case 96:  return launch_mha_prefill<96>(s, q, k, v, o, B, N, sq, skv, d, max_seq, scale);
-  case 112: return launch_mha_prefill<112>(s, q, k, v, o, B, N, sq, skv, d, max_seq, scale);
-  case 128: return launch_mha_prefill<128>(s, q, k, v, o, B, N, sq, skv, d, max_seq, scale);
-  case 256: return launch_mha_prefill<256>(s, q, k, v, o, B, N, sq, skv, d, max_seq, scale);
+  case 16:  return MHA_LAUNCH(16);
+  case 32:  return MHA_LAUNCH(32);
+  case 48:  return MHA_LAUNCH(48);
+  case 64:  return MHA_LAUNCH(64);
+  case 80:  return MHA_LAUNCH(80);
+  case 96:  return MHA_LAUNCH(96);
+  case 112: return MHA_LAUNCH(112);
+  case 128: return MHA_LAUNCH(128);
+  case 256: return MHA_LAUNCH(256);
+#undef MHA_LAUNCH
   default:
     fprintf(stderr, "[hip_mha_flash_prefill] unsupported head dim d=%d (d_pad=%d)\n",
             d, d_pad);

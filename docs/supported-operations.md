@@ -32,6 +32,7 @@ The conversion registrations in `lib/Conversion/OnnxToHip/OnnxToHip.cpp` and the
 | ScaledSiLU (`com.microsoft`) | Constant `alpha`: one Swish kernel (alpha 1, `input_scale` = `alpha`), any rank. `scale` tensor input: Mul + Swish, rank <= 4. f16/f32 |
 | GatedAdd (`com.microsoft`) | Decomposed to Mul + Add. f16/f32, rank 1-4 |
 | SwiGLU (`hip.sigmoid` followed by two `hip.mul`) | Fused by `hip-fusion-transform` into one custom HIP kernel when the tensors are identical f16/f32/bf16/f64, each dynamic axis traces to the same runtime extent, and the intermediates have no other value uses |
+| Frame-masked vision attention (head-major `Transpose` of f16 Q/K/V `[S, H, D]`, `MatMul`, scale, `Where(Equal(ids, ids^T))` mask, `Softmax`, `MatMul`, `Transpose` back) | Fused by `hip-fusion-transform` into `hip.multi_head_attention` with an id mask, which runs the flash prefill kernel and never writes the `[H, S, S]` scores. Needs one id vector for both axes, a mask fill at or below the f16 minimum, H and D static, and no other value uses of the scores, probabilities and context. Scores and probabilities are fp32 in the kernel where the decomposed chain rounds them to fp16 |
 | BiasGelu (`com.microsoft`) | Custom HIP kernel |
 | FastGelu (`com.microsoft`) | Custom HIP kernel |
 | Reciprocal | Custom HIP kernel |
