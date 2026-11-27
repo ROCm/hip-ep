@@ -2167,6 +2167,34 @@ int wrap_matmul_nbits(RuntimeState *state, int op_state_slot, const void *A,
   return 0;
 }
 
+int wrap_matmul_nbits_hc_pre_mix(RuntimeState *state, int op_state_slot,
+                                 const void *A, const void *B,
+                                 const void *scales, const void *streams,
+                                 void *output, int64_t rows, int64_t N,
+                                 int64_t K, int64_t bits, int64_t block_size,
+                                 int64_t elem_size, int64_t scale_elem_size,
+                                 int64_t branches, int64_t hidden,
+                                 float reduction_scale) {
+  (void)op_state_slot;
+  (void)A;
+  (void)B;
+  (void)scales;
+  (void)streams;
+  (void)output;
+  if (!state) {
+    fprintf(stderr, "Invalid state in wrap_matmul_nbits_hc_pre_mix\n");
+    return -1;
+  }
+  MOCK_PRINT(
+      "[MOCK] wrap_matmul_nbits_hc_pre_mix(rows=%lld, N=%lld, K=%lld, "
+      "bits=%lld, block_size=%lld, elem_size=%lld, scale_elem_size=%lld, "
+      "branches=%lld, hidden=%lld, scale=%f)\n",
+      (long long)rows, (long long)N, (long long)K, (long long)bits,
+      (long long)block_size, (long long)elem_size, (long long)scale_elem_size,
+      (long long)branches, (long long)hidden, (double)reduction_scale);
+  return 0;
+}
+
 int wrap_dequant_bnb4(RuntimeState *state, void *packed, void *absmax,
                       void *output, int64_t n, int64_t k, int64_t block_size,
                       int64_t quant_type) {

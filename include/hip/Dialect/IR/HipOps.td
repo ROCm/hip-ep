@@ -981,6 +981,73 @@ def Hip_MatMulNBitsOp : Hip_DpsOp_WithInfer<"matmul_nbits", "Output", [AttrSized
   }];
 }
 
+def Hip_MatMulNBitsHcPreMixOp : Hip_DpsOp_AutoReifyInfer<
+    "matmul_nbits_hc_pre_mix", "Output", [OpStateOpInterface]> {
+  let summary = "hip.matmul_nbits feeding the feature gate of hip.hyper_connection_pre_mix";
+  let description = [{
+    A `hip.matmul_nbits` without zero points, g_idx or bias whose only user
+    is a flattened `hip.hyper_connection_pre_mix` with `gate_layout =
+    "feature"` and `gate_sigmoid = 1`, as one op. With G = A @ dequant(B)^T
+    of shape [..., N] and N = branches * hidden:
+
+      output[r, h] = reduction_scale *
+                     sum_c streams[r, c * hidden + h] * sigmoid(G[r, c * hidden + h])
+
+    G and sigmoid(G) are rounded to the element type, as the unfused pair
+    stores them. `streams` is [..., branches * hidden] and `output` is
+    [..., hidden]. At prefill the runtime keeps G in registers (one WMMA
+    kernel); otherwise it runs the two ops through a scratch buffer, so the
+    op state is the `hip.matmul_nbits` one.
+
+    Example:
+    ```mlir
+    hip.matmul_nbits_hc_pre_mix(%handle)
+        ins(%A, %B, %scales, %streams : memref<1x64x320xf16, 1>,
+            memref<10240x10x16xui8, 1>, memref<10240x10xf16, 1>,
+            memref<1x64x10240xf16, 1>)
+        outs(%output : memref<1x64x2560xf16, 1>)
+        {K = 320 : i64, N = 10240 : i64, bits = 4 : i64, block_size = 32 : i64,
+         branches = 4 : i64, hidden = 2560 : i64,
+         reduction_scale = 2.500000e-01 : f32}
+    ```
+  }];
+
+  let arguments = (ins
+    Hip_ContextType:$handle,
+    Hip_TensorOrMemRef:$A,
+    Hip_TensorOrMemRef:$B,
+    Hip_TensorOrMemRef:$scales,
+    Hip_TensorOrMemRef:$streams,
+    Hip_TensorOrMemRef:$output,
+    I64Attr:$K,
+    I64Attr:$N,
+    I64Attr:$bits,
+    I64Attr:$block_size,
+    DefaultValuedAttr<I64Attr, "2">:$scale_elem_size,
+    I64Attr:$branches,
+    I64Attr:$hidden,
+    F32Attr:$reduction_scale
+  );
+
+  let assemblyFormat = [{
+    `(` $handle `)` `ins` `(` $A `,` $B `,` $scales `,` $streams `:`
+    type($A) `,` type($B) `,` type($scales) `,` type($streams) `)`
+    `outs` `(` $output `:` type($output) `)`
+    attr-dict (`:` type($result_tensors)^)?
+  }];
+  let hasVerifier = 1;
+
+  let extraClassDeclaration = [{
+    ::mlir::Value generateOpStateInit(::mlir::OpBuilder &builder,
+                                      ::mlir::Location loc,
+                                      ::mlir::Value statePtr, int32_t slot) {
+      return ::mlir::hip::emitOpStateConstruct(
+          builder, loc, statePtr, slot,
+          "hipdnn_ep_op_state_construct_matmul_nbits", {});
+    }
+  }];
+}
+
 // ONNX MatMulNBits nibble order: low nibble is the first value, high nibble
 // the second. The last dimension doubles and every other dimension stays.
 // Bitsandbytes packing is the opposite order and is not this op.

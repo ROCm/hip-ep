@@ -103,7 +103,7 @@ The conversion registrations in `lib/Conversion/OnnxToHip/OnnxToHip.cpp` and the
 | BranchwiseRMSNorm (`com.microsoft`) | Lowered to RMSNormalization over the branch axis. f16/f32; the scale input is required |
 | GatedRMSNorm (`com.microsoft`) | Custom HIP kernel; silu, swish or sigmoid gate. f16/f32 |
 | EngramGate (`com.microsoft`) | Custom HIP kernel, including the optional `gated_value_normed` output. f16/f32 |
-| HyperConnectionPreMix (`com.microsoft`) | Custom HIP kernel; folds a preceding Sigmoid. f16/f32. Feeding a grouped MatMulNBits, one f16 row also writes the group's int8 copy, as SkipSimplifiedLayerNormalization does |
+| HyperConnectionPreMix (`com.microsoft`) | Custom HIP kernel; folds a preceding Sigmoid. A 4-bit MatMulNBits producing that sigmoid gate is fused into its WMMA epilogue at prefill (f16, 4 branches, 1024+ rows). f16/f32. Feeding a grouped MatMulNBits, one f16 row also writes the group's int8 copy, as SkipSimplifiedLayerNormalization does |
 | HyperConnectionPostMix (`com.microsoft`) | Custom HIP kernel; optional stream mix, fused with a following BranchwiseRMSNorm. f16/f32. With the norm fused and feeding a grouped MatMulNBits, one f16 row also writes the group's int8 copy of the flattened branches |
 | LpNormalization | Decomposed to Mul / ReduceSum / Sqrt / Div |
 | RotaryEmbedding (`com.microsoft`) | Custom HIP kernel |

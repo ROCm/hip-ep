@@ -439,6 +439,12 @@ void *hipdnn_ep_state_get_paged_attention_scratch(RuntimeState *state);
 int hipdnn_ep_state_ensure_paged_attention_scratch(RuntimeState *state,
                                                    size_t needed_size);
 
+// Per-session gate buffer for wrap_matmul_nbits_hc_pre_mix's unfused path
+// (same never-shrink policy as la_scratch, freed in hipdnn_ep_state_cleanup).
+void *hipdnn_ep_state_get_hc_gate_scratch(RuntimeState *state);
+int hipdnn_ep_state_ensure_hc_gate_scratch(RuntimeState *state,
+                                           size_t needed_size);
+
 // Per-op state slots (see docs/design/op-state-slots-design.md). The generated
 // @hipdnn_ep_op_states_init_fn (built by --generate-op-state-init) calls
 // _alloc once, then per stateful op calls its construct symbol; each construct
@@ -1818,6 +1824,23 @@ int wrap_matmul_nbits(
     int64_t elem_size,       // element size in bytes
     int64_t zp_elem_size,    // zero_points element size: 1=uint8 packed, 2=fp16
     int64_t scale_elem_size); // scales element size in bytes: 2=fp16, 4=fp32
+
+// MatMulNBits (no zero points / g_idx / bias) whose [rows, branches * hidden]
+// output is the sigmoid feature gate of a HyperConnectionPreMix, fused:
+//   output[r, h] = reduction_scale *
+//                  sum_c streams[r, c, h] * sigmoid((A @ dequant(B)^T)[r,
+//                  c*H+h])
+// A: [rows, K], streams: [rows, branches * hidden], output: [rows, hidden].
+// Prefill-sized int4 fp16 calls run one WMMA kernel; everything else runs
+// wrap_matmul_nbits into a session scratch, then the pre_mix kernel.
+int wrap_matmul_nbits_hc_pre_mix(RuntimeState *state, int op_state_slot,
+                                 const void *A, const void *B,
+                                 const void *scales, const void *streams,
+                                 void *output, int64_t rows, int64_t N,
+                                 int64_t K, int64_t bits, int64_t block_size,
+                                 int64_t elem_size, int64_t scale_elem_size,
+                                 int64_t branches, int64_t hidden,
+                                 float reduction_scale);
 
 // Bitsandbytes FP4/NF4 weight dequant. Writes row-major [N, K] f32.
 // quant_type 0 is FP4 and 1 is NF4. Even indices read the high nibble.

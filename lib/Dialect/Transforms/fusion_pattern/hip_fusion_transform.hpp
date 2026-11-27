@@ -32,6 +32,7 @@
 
 #include "fusion_utils.hpp"
 #include "gelu_fusion.hpp"
+#include "hc_pre_mix_gemm_fusion.hpp"
 #include "linear_attention_group_fold.hpp"
 #include "matmul_nbits_group.hpp"
 #include "patch_embed_conv_to_gemm.hpp"
@@ -869,6 +870,9 @@ constexpr unsigned kScaledMaskedSoftmaxFusionBenefit = 1;
 /// revisits the chain once that exists.
 constexpr unsigned kVisionAttentionFusionBenefit = 1;
 
+/// The only pattern rooted at `hip.hyper_connection_pre_mix`.
+constexpr unsigned kHcPreMixGemmFusionBenefit = 1;
+
 /// apply this directory's patterns to every function body in module, failure
 /// means the embedded PDLL patterns will not parse or the driver failed
 ///
@@ -893,6 +897,8 @@ inline mlir::LogicalResult run(mlir::ModuleOp module,
       patterns, mlir::PatternBenefit(kScaledMaskedSoftmaxFusionBenefit));
   populateVisionAttentionFusionPattern(
       patterns, mlir::PatternBenefit(kVisionAttentionFusionBenefit));
+  populateHcPreMixGemmFusionPattern(
+      patterns, mlir::PatternBenefit(kHcPreMixGemmFusionBenefit));
 
   // pdl patterns here
   if (pdlBuffer.getBufferSize() != 0) {

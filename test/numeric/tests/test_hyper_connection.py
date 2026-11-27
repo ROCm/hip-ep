@@ -184,6 +184,77 @@ def test_hyper_connection_pre_mix_sigmoid(
     _compare(actual, expected, dtype)
 
 
+@pytest.mark.parametrize(
+    "lead, dtype, hidden",
+    [
+        # Below the fused kernel's 1024-row threshold: GEMM, then pre_mix.
+        ([1, 1], np.float16, 2560),
+        ([1, 7], np.float16, 2560),
+        (["batch", "seq"], np.float16, 2560),
+        ([2, 100], np.float16, 2560),
+        # Fused WMMA kernel; 1200 rows ends inside a 128-row tile.
+        ([2, 600], np.float16, 2560),
+        ([1, 2048], np.float16, 2560),
+        # The last block covers 8 of its 32 hidden columns.
+        ([1, 1100], np.float16, 200),
+        # f32 always takes the two-op path.
+        ([1, 16], np.float32, 2560),
+    ],
+)
+def test_hyper_connection_pre_mix_gemm(model_runner, lead, dtype, hidden):
+    """Flash-Next pre_mix gate: MatMulNBits(K=320, N=4*hidden) -> Sigmoid."""
+    k, branches, block_size = 320, 4, 32
+    n = branches * hidden
+    n_blocks = k // block_size
+    rng = np.random.default_rng(43)
+    weight = numpy_helper.from_array(
+        rng.integers(0, 256, [n, n_blocks, block_size // 2], dtype=np.uint8),
+        name="weight_Q4",
+    )
+    scales = numpy_helper.from_array(
+        rng.uniform(-0.05, 0.05, [n, n_blocks]).astype(dtype), name="weight_scales"
+    )
+    nodes = [
+        helper.make_node(
+            "MatMulNBits",
+            ["x", "weight_Q4", "weight_scales"],
+            ["pre_mix"],
+            domain="com.microsoft",
+            K=k,
+            N=n,
+            bits=4,
+            block_size=block_size,
+            accuracy_level=4,
+        ),
+        helper.make_node("Sigmoid", ["pre_mix"], ["gate"]),
+        helper.make_node(
+            "HyperConnectionPreMix",
+            ["streams", "gate"],
+            ["out"],
+            domain="com.microsoft",
+            num_branches=branches,
+            reduction_scale=0.25,
+        ),
+    ]
+    model = _model(
+        nodes,
+        [_vi("x", dtype, lead + [k]), _vi("streams", dtype, lead + [n])],
+        [_vi("out", dtype, lead + [hidden])],
+        initializers=[weight, scales],
+    )
+    run_lead = _run_shape(lead)
+    actual, expected = model_runner.run_sample(
+        model,
+        [
+            rng.uniform(-1, 1, run_lead + [k]).astype(dtype),
+            rng.uniform(-1, 1, run_lead + [n]).astype(dtype),
+        ],
+    )
+    # The gate is a 320-term GEMM with fp16 compute (accuracy_level 4) whose
+    # accumulation order differs from the reference, for f32 I/O as well.
+    compare_outputs(actual, expected, atol=5e-3, rtol=1e-2)
+
+
 def _post_norm_model(streams, gate, mix, branches, dtype, activate):
     hidden = streams[-1] // branches if branches else streams[-1]
     block = list(streams[: -1 if branches else -2]) + [hidden]

@@ -3162,6 +3162,24 @@ HIP_KERNEL_API int hip_matmul_nbits_u4_wmma_padrow(
     const void* A, int lda, const void* B, const void* scales,
     const void* zeros, void* C, int ldc);
 
+/* hip_matmul_nbits_u4_hc_pre_mix: int4 MatMulNBits without zero points whose
+ *   [M, 4 * hidden] output is the feature gate of a HyperConnectionPreMix,
+ *   fused into one WMMA kernel. Writes
+ *     output[m, h] = reduction_scale *
+ *                    sum_c streams[m, c, h] * sigmoid(A @ W^T)[m, c*hidden + h]
+ *   for c in 0..3, with the gate and the sigmoid rounded to fp16 as the
+ *   unfused pair stores them. A [M, K], streams [M, 4 * hidden] and output
+ *   [M, hidden] are contiguous fp16; B / scales are the MatMulNBits weight,
+ *   dequantized into the shared dq+GEMM scratch before the GEMM.
+ *   Returns -1 without launching when the shape or device does not fit (wave64,
+ *   K % 32 != 0, group_size % 8 != 0, 4 * hidden above the dequant grid limit)
+ *   or the scratch cannot be allocated, in which case the caller runs the
+ *   unfused pair. */
+HIP_KERNEL_API int hip_matmul_nbits_u4_hc_pre_mix(
+    void* stream, int M, int hidden, int K, int group_size, const void* A,
+    const void* B, const void* scales, const void* streams, void* output,
+    float reduction_scale);
+
 /* =========================================================================
  * GatherBlockQuantized (com.microsoft)
  * =========================================================================

@@ -3413,6 +3413,50 @@ void MatMulNBitsOp::getEffects(
   emitDpsMemoryEffects(getDpsInputOperands(), getDpsInitsMutable(), effects);
 }
 
+MutableOperandRange MatMulNBitsHcPreMixOp::getDpsInitsMutable() {
+  return getOutputMutable();
+}
+
+void MatMulNBitsHcPreMixOp::getEffects(
+    SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>>
+        &effects) {
+  emitDpsMemoryEffects(getDpsInputOperands(), getDpsInitsMutable(), effects);
+}
+
+LogicalResult MatMulNBitsHcPreMixOp::verify() {
+  if (failed(verifyDpsComputeOp(
+          *this, {getA(), getB(), getScales(), getStreams(), getOutput()},
+          /*numInits=*/1)))
+    return failure();
+  auto branches = static_cast<int64_t>(getBranches());
+  auto hidden = static_cast<int64_t>(getHidden());
+  if (branches <= 0 || hidden <= 0)
+    return emitOpError("branches and hidden must be positive");
+  if (static_cast<int64_t>(getN()) != branches * hidden)
+    return emitOpError("N must be branches * hidden");
+  auto a = dyn_cast<ShapedType>(getA().getType());
+  auto streams = dyn_cast<ShapedType>(getStreams().getType());
+  auto output = dyn_cast<ShapedType>(getOutput().getType());
+  if (!a || !streams || !output || !a.hasRank() || !streams.hasRank() ||
+      !output.hasRank() || a.getRank() < 1 ||
+      streams.getRank() != a.getRank() || output.getRank() != a.getRank())
+    return emitOpError("A, streams and output must be ranked with equal rank");
+  Type elem = a.getElementType();
+  if (streams.getElementType() != elem || output.getElementType() != elem)
+    return emitOpError("A, streams and output must share an element type");
+  int64_t last = a.getRank() - 1;
+  if (!extentsAgree(a.getDimSize(last), getK()) ||
+      !extentsAgree(streams.getDimSize(last), getN()) ||
+      !extentsAgree(output.getDimSize(last), hidden))
+    return emitOpError("expected A [..., K], streams [..., N] and output "
+                       "[..., hidden]");
+  for (int64_t d = 0; d < last; ++d)
+    if (!extentsAgree(a.getDimSize(d), streams.getDimSize(d)) ||
+        !extentsAgree(a.getDimSize(d), output.getDimSize(d)))
+      return emitOpError("A, streams and output must share leading dims");
+  return success();
+}
+
 MutableOperandRange UnpackInt4Op::getDpsInitsMutable() {
   return getOutputMutable();
 }
