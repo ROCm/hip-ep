@@ -551,21 +551,14 @@ struct RocMlirAutotuner::Impl {
   }
 
   // Width of the perfConfig compile pool. Every config is queued; this only
-  // bounds how many rocMLIR backend compiles run at once. Unset uses one job
+  // bounds how many rocMLIR backend compiles run at once. Zero uses one job
   // per hardware thread. GPU benchmarking stays serial either way.
   unsigned compileJobs(unsigned numConfigs) const {
-    unsigned jobs = std::thread::hardware_concurrency();
+    unsigned jobs = options.compileJobs;
+    if (jobs == 0)
+      jobs = std::thread::hardware_concurrency();
     if (jobs == 0)
       jobs = 1;
-    std::string env = hip_get_env("HIP_ROCMLIR_COMPILE_JOBS");
-    if (!env.empty()) {
-      unsigned parsed = 0;
-      if (!StringRef(env).getAsInteger(10, parsed) && parsed > 0)
-        jobs = parsed;
-      else
-        llvm::errs() << "warning: ignoring invalid HIP_ROCMLIR_COMPILE_JOBS='"
-                     << env << "'\n";
-    }
     return std::max(1u, std::min(jobs, numConfigs));
   }
 

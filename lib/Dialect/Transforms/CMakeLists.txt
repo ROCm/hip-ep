@@ -56,6 +56,7 @@ add_library(HipDialectTransforms STATIC
   HoistPointwiseOverViews.cpp
   MaterializeHostScalars.cpp
   OptimizeMemRefs.cpp
+  PipelineRegistration.cpp
   Pipelines.cpp
   PoolAllocs.cpp
   PromoteStridedHipOperands.cpp

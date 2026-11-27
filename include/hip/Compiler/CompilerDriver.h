@@ -30,6 +30,8 @@ class FileSystem;
 
 namespace hip::compiler {
 
+struct Resolution; // lib/Compiler/OptionResolution.h, internal
+
 /// End-to-end compilation driver for MLIR → per-model artifact.
 ///
 /// Orchestrates the complete compilation pipeline:
@@ -79,11 +81,11 @@ public:
 private:
   bool compileImpl(mlir::ModuleOp module, const std::string &output_path,
                    const mlir::hip::CompilationOptionsT &options,
-                   std::string &error_message);
+                   const Resolution &resolution, std::string &error_message);
 
   bool runMLIRPasses(mlir::ModuleOp module,
                      const mlir::hip::CompilationOptionsT &options,
-                     std::string &error_message);
+                     const Resolution &resolution, std::string &error_message);
 
   std::unique_ptr<llvm::Module>
   translateToLLVMIR(mlir::ModuleOp module, llvm::LLVMContext &llvmContext,

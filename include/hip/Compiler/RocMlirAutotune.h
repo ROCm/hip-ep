@@ -86,6 +86,10 @@ struct AutotuneOptions {
   // gets the same stability from bundling launches instead.
   unsigned warmupRuns = 20;
   unsigned measuredRuns = 100;
+  // Width of the perfConfig compile pool, which is also capped by the number
+  // of configs. 0 means one job per hardware thread. The caller decides: the
+  // autotuner reads no environment for it.
+  unsigned compileJobs = 0;
   // Where the compile-pool progress lines go. Null keeps the search silent,
   // which is what the EP wants: its compiles happen inside ORT session
   // creation.

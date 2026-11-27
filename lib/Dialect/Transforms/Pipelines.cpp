@@ -9,7 +9,6 @@
 #include "hip/Conversion/OnnxToHipDNN/Passes.h"
 #include "hip/Dialect/IR/HipDialect.h"
 #include "hip/Dialect/Transforms/Passes.h"
-#include "hip/debug_log.h"
 
 #include "mlir/Conversion/AffineToStandard/AffineToStandard.h"
 #include "mlir/Conversion/BufferizationToMemRef/BufferizationToMemRef.h"
@@ -239,13 +238,13 @@ void mlir::hip::buildOnnxToHipPipelineTail(
   // the sole hotspot on very large single-function graphs) by copying before
   // every write instead of proving in-place safety. Gated because those extra
   // copies cost runtime performance, so default OFF keeps the optimal in-place
-  // path; set HIPDNN_EP_BUFFERIZE_COPY_BEFORE_WRITE=1 to trade that for compile
-  // time on huge models.
+  // path; the bufferize-copy-before-write option trades that for compile time
+  // on huge models.
   // TODO: revisit the known upstream super-linear scaling in One-Shot's
   // RaW/alias analysis for a real fix -- e.g. memoize the aliasing
   // read/write-set construction -- so large models keep the in-place path
   // without this fallback.
-  if (!hip_get_env("HIPDNN_EP_BUFFERIZE_COPY_BEFORE_WRITE").empty())
+  if (options.bufferizeCopyBeforeWrite)
     bufferizeOpts.copyBeforeWrite = true;
   pm.addPass(bufferization::createOneShotBufferizePass(bufferizeOpts));
 
@@ -550,6 +549,7 @@ void mlir::hip::buildHipdnnPipeline(OpPassManager &pm,
   OnnxToHipPipelineOptions onnxOpts;
   onnxOpts.externalizeOutputDir = options.constantsDir;
   onnxOpts.externalizeMinNumElements = options.externalizeMinNumElements;
+  onnxOpts.bufferizeCopyBeforeWrite = options.bufferizeCopyBeforeWrite;
   buildOnnxToHipPipeline(pm, onnxOpts);
 
   HipToLLVMPipelineOptions llvmOpts;
@@ -591,31 +591,4 @@ void mlir::hip::buildRocMlirFusionPipeline(
   fuseOptions.standaloneElementwise = options.standaloneElementwise;
   fuseOptions.int4Weights = options.int4Weights;
   addRocMlirFusionPasses(pm, fuseOptions, options.report);
-}
-
-void mlir::hip::registerHipPipelines() {
-  PassPipelineRegistration<OnnxToHipPipelineOptions>(
-      "onnx-to-hip-pipeline",
-      "Lower ONNX IR to bufferized HIP memref IR with optional constant "
-      "externalization",
-      [](OpPassManager &pm, const OnnxToHipPipelineOptions &opts) {
-        buildOnnxToHipPipeline(pm, opts);
-      });
-
-  PassPipelineRegistration<HipToLLVMPipelineOptions>(
-      "hip-to-llvm-pipeline",
-      "Lower HIP memref IR to LLVM dialect and generate C interface",
-      buildHipToLLVMPipeline);
-
-  PassPipelineRegistration<HipdnnPipelineOptions>(
-      "hipdnn-pipeline", "Complete HIPDNN ONNX→HIP→LLVM→Interface pipeline",
-      buildHipdnnPipeline);
-
-  PassPipelineRegistration<RocMlirPipelineOptions>(
-      "rocmlir-pipeline", "RocMLIR pipeline", buildRocMlirPipeline);
-
-  PassPipelineRegistration<RocMlirFusionPipelineOptions>(
-      "hip-rocmlir-fusion",
-      "Fuse main_graph into rocMLIR kernels and merge duplicate kernels",
-      buildRocMlirFusionPipeline);
 }

@@ -4,6 +4,8 @@
  */
 
 #include "hip/Compiler/CompilerDriver.h"
+#include "OptionResolution.h"
+#include "hip/Compiler/Orchestrator.h"
 #include "hip/Compiler/PluginRegistry.h"
 #include "hip/Compiler/RocMlirArtifactTarget.h"
 #include "hip/Dialect/Hipsr/IR/HipsrDialect.h"
@@ -56,6 +58,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <memory>
+#include <optional>
 #include <sstream>
 
 namespace hip::compiler {
@@ -65,25 +68,6 @@ bool fileExists(const std::string &path) {
   llvm::sys::fs::file_status status;
   std::error_code EC = llvm::sys::fs::status(path, status);
   return !EC && llvm::sys::fs::exists(status);
-}
-
-bool hipsrPipelineRequested() {
-  return !hip_get_env("HIPDNN_EP_HIPSR").empty();
-}
-
-// Offload eligible subgraphs to rocMLIR instead of the hipBLASLt/hipDNN
-// library path. Opt-in because it compiles GPU kernels during session
-// creation: a graph with many outlined kernels pays that serially, once per
-// session. hip_env_is_on, not std::getenv -- this code is linked into the
-// static-CRT EP DLL, which cannot see host-process env vars otherwise. It also
-// honours HIPDNN_EP_ROCMLIR=0 as off, so a run can be forced back onto the
-// library path without unsetting the variable.
-bool rocMlirPipelineRequested() {
-#ifdef ENABLE_ROCMLIRTRITON
-  return hip_env_is_on("HIPDNN_EP_ROCMLIR");
-#else
-  return false;
-#endif
 }
 
 #ifdef ENABLE_ROCMLIRTRITON
@@ -122,36 +106,18 @@ void dumpPreFusionIR(mlir::ModuleOp module,
 }
 #endif
 
-OnnxDialectKind onnxDialectKind() {
-  return hipsrPipelineRequested() ? OnnxDialectKind::Modeled
-                                  : OnnxDialectKind::Stub;
+OnnxDialectKind onnxDialectKind(bool hipsr) {
+  return hipsr ? OnnxDialectKind::Modeled : OnnxDialectKind::Stub;
 }
 } // namespace
 
 std::string rocMlirArtifactTarget() {
 #ifdef ENABLE_ROCMLIRTRITON
-  // Mirror the dispatch order in compileImpl: HIPDNN_EP_PIPELINE and
-  // HIPDNN_EP_HIPSR take precedence, so the rocMLIR arm (and its HSACO) is
-  // not reached under either.
-  if (hip_get_env("HIPDNN_EP_PIPELINE").empty() && !hipsrPipelineRequested() &&
-      rocMlirPipelineRequested()) {
-    std::string target = mlir::hip::resolveRocMlirArch();
-    // Which perfConfig each kernel was tuned to is baked into the embedded
-    // HSACO. Autotune runs unless HIP_ROCMLIR_SKIP_BENCHMARKING is set, so
-    // the target string records the space. There is no +lut= suffix. An
-    // artifact
-    // built with another space must not be reused: the cache is keyed on the
-    // graph alone.
-    mlir::hip::AutotuneSpace space;
-    if (!target.empty() && mlir::hip::rocMlirAutotuneFromEnv(space))
-      target += std::string("+autotune=") + mlir::hip::autotuneSpaceName(space);
-    // The same holds for the kernel plan: without standalone elementwise
-    // kernels the leftover modules run as HIP ops, a different artifact.
-    if (!target.empty() &&
-        hip_env_is_on("HIPDNN_EP_ROCMLIR_NO_STANDALONE_ELEMENTWISE"))
-      target += "+no-standalone-ew";
-    return target;
-  }
+  std::string error;
+  std::optional<Resolution> resolution = resolveFromEnvironment(
+      hip::options::CompileRequest().optimisationLevel, error);
+  if (resolution)
+    return artifactTarget(*resolution);
 #endif
   return "";
 }
@@ -167,8 +133,17 @@ bool CompilerDriver::compile(llvm::StringRef input_mlir,
   // run, otherwise their slot lookups will silently miss.
   hip::compiler::dispatchPluginRegistrationsOnce();
 
+  // Resolve before the dialects load: whether the hipsr variant runs decides
+  // which ONNX dialect is needed to parse the input.
+  std::optional<Resolution> resolution =
+      resolveFromEnvironment(options.opt_level, error_message);
+  if (!resolution)
+    return false;
+
   mlir::MLIRContext context;
-  hip::compiler::loadAllDialects(context, onnxDialectKind());
+  hip::compiler::loadAllDialects(
+      context, onnxDialectKind(pipelineVariant(resolution->options()) ==
+                               PipelineVariant::Hipsr));
   mlir::registerLLVMDialectTranslation(context);
 
   COMPILER_DEBUG_LOG("[CompilerDriver::compile] Input size: "
@@ -196,7 +171,8 @@ bool CompilerDriver::compile(llvm::StringRef input_mlir,
     return false;
   }
 
-  return compileImpl(*module, output_path, options, error_message);
+  return compileImpl(*module, output_path, options, *resolution,
+                     error_message);
 }
 
 bool CompilerDriver::compileFromModule(
@@ -204,13 +180,20 @@ bool CompilerDriver::compileFromModule(
     const mlir::hip::CompilationOptionsT &options, std::string &error_message) {
   hip::compiler::registerAllPasses();
   hip::compiler::dispatchPluginRegistrationsOnce();
-  return compileImpl(module, output_path, options, error_message);
+  std::optional<Resolution> resolution =
+      resolveFromEnvironment(options.opt_level, error_message);
+  if (!resolution)
+    return false;
+  return compileImpl(module, output_path, options, *resolution, error_message);
 }
 
 bool CompilerDriver::validate(llvm::StringRef input_mlir,
                               std::string &error_message) {
+  // Only the dialect is decided here, so skip the full resolution: with
+  // rocMLIR requested it would ask a GPU which chip it is, which validating
+  // never did.
   mlir::MLIRContext context;
-  hip::compiler::loadAllDialects(context, onnxDialectKind());
+  hip::compiler::loadAllDialects(context, onnxDialectKind(hipsrRequested()));
 
   auto memBuffer = llvm::MemoryBuffer::getMemBuffer(input_mlir, "", false);
   llvm::SourceMgr sourceMgr;
@@ -230,6 +213,7 @@ bool CompilerDriver::validate(llvm::StringRef input_mlir,
 bool CompilerDriver::compileImpl(mlir::ModuleOp module,
                                  const std::string &output_path,
                                  const mlir::hip::CompilationOptionsT &options,
+                                 const Resolution &resolution,
                                  std::string &error_message) {
   const bool timing = hipdnn_ep_timing_enabled();
   auto phaseStart = timing_now();
@@ -245,7 +229,7 @@ bool CompilerDriver::compileImpl(mlir::ModuleOp module,
   if (timing)
     llvm::errs() << "[CompilerDriver] === Compilation phases ===\n";
 
-  if (!runMLIRPasses(module, options, error_message))
+  if (!runMLIRPasses(module, options, resolution, error_message))
     return false;
   logPhase("runMLIRPasses");
 
@@ -271,7 +255,7 @@ bool CompilerDriver::compileImpl(mlir::ModuleOp module,
     logPhase("linkRuntime");
   }
 
-  optimizeLLVMIR(llvmModule.get(), options.opt_level);
+  optimizeLLVMIR(llvmModule.get(), resolution.codegenOptLevel);
   logPhase("optimizeLLVMIR");
 
   if (!native) {
@@ -342,7 +326,7 @@ bool CompilerDriver::compileImpl(mlir::ModuleOp module,
 
 bool CompilerDriver::runMLIRPasses(
     mlir::ModuleOp module, const mlir::hip::CompilationOptionsT &options,
-    std::string &error_message) {
+    const Resolution &resolution, std::string &error_message) {
   mlir::PassManager pm(module.getContext());
 
   if (hipdnn_ep_timing_enabled())
@@ -417,7 +401,7 @@ bool CompilerDriver::runMLIRPasses(
              "injections do NOT run. Name the plugin pass directly in the "
              "HIPDNN_EP_PIPELINE string to run it under the override.\n";
     }
-  } else if (hipsrPipelineRequested()) {
+  } else if (pipelineVariant(resolution.options()) == PipelineVariant::Hipsr) {
     // hip-compiler does not call setFileSystem. Fall back to cwd so the
     // constants file is still written.
     morphizen::FileSystem *fs = fileSystem_;
@@ -438,8 +422,10 @@ bool CompilerDriver::runMLIRPasses(
     mlir::hipsr::buildHipsrPipeline(pm, hipsrOpts);
 
     COMPILER_DEBUG_LOG("[CompilerDriver] HIPDNN_EP_HIPSR set\n");
-  } else if (rocMlirPipelineRequested()) {
+  } else if (pipelineVariant(resolution.options()) ==
+             PipelineVariant::RocMlir) {
 #ifdef ENABLE_ROCMLIRTRITON
+    const RocMlirPlan plan = rocMlirPlan(resolution.options());
     // rocMLIR sits between the ONNX->HIP head and its tail: the rocMLIR fusion
     // needs tensor-level HIP IR, and each kernel's compiled binary has to be
     // embedded in its hip.rocmlir dispatch before the tail bufferizes that op
@@ -474,18 +460,15 @@ bool CompilerDriver::runMLIRPasses(
           mlir::hip::createDecomposeConvTransposePass());
       headPm.addPass(mlir::createCanonicalizerPass());
       mlir::hip::FuseRocMlirAnchorPassOptions fuseOpts;
-      fuseOpts.arch = mlir::hip::resolveRocMlirArch();
-      std::vector<std::string> accelTypes = mlir::hip::getRocMlirGemmAccelTypes(
-          *module.getContext(), fuseOpts.arch);
-      fuseOpts.gemmGemmAccelTypes.assign(accelTypes.begin(), accelTypes.end());
-      // HIPDNN_EP_ROCMLIR_NO_STANDALONE_ELEMENTWISE=1 runs every elementwise
-      // module that no anchor takes as HIP ops, to compare the two paths.
-      fuseOpts.standaloneElementwise =
-          !hip_env_is_on("HIPDNN_EP_ROCMLIR_NO_STANDALONE_ELEMENTWISE");
+      fuseOpts.arch = resolution.chip();
+      fuseOpts.gemmGemmAccelTypes.assign(plan.gemmAccelTypes.begin(),
+                                         plan.gemmAccelTypes.end());
+      // Without standalone elementwise kernels every elementwise module that
+      // no anchor takes runs as HIP ops, to compare the two paths.
+      fuseOpts.standaloneElementwise = plan.standaloneElementwise;
       // Autotuning skips the perfConfigs under which rocMLIR cannot pack an
       // i4 filter; the default perfConfig is one of them for f32.
-      mlir::hip::AutotuneSpace int4Space;
-      fuseOpts.int4Weights = mlir::hip::rocMlirAutotuneFromEnv(int4Space);
+      fuseOpts.int4Weights = plan.int4Weights;
       if (mlir::failed(headPm.run(module))) {
         error_message = "ONNX->HIP passes before the rocMLIR fusion failed";
         return false;
@@ -503,7 +486,7 @@ bool CompilerDriver::runMLIRPasses(
     }
 
     mlir::hip::RocMlirEmbedOptions embedOpts;
-    embedOpts.arch = mlir::hip::resolveRocMlirArch();
+    embedOpts.arch = resolution.chip();
     if (hip_env_is_on("HIPDNN_EP_ROCMLIR_VERBOSE")) {
       embedOpts.log = &llvm::errs();
       embedOpts.logPrefix = "[CompilerDriver/rocmlir]";
@@ -532,17 +515,17 @@ bool CompilerDriver::runMLIRPasses(
     // fails the compile. Declared in this scope because embedOpts only holds
     // function_refs into it.
     std::optional<mlir::hip::RocMlirAutotuner> autotuner;
-    mlir::hip::AutotuneSpace autotuneSpace;
-    if (mlir::hip::rocMlirAutotuneFromEnv(autotuneSpace)) {
+    if (plan.autotune) {
       mlir::hip::AutotuneOptions autotuneOpts;
-      autotuneOpts.space = autotuneSpace;
-      mlir::hip::rocMlirAutotuneBenchmarkFromEnv(autotuneOpts.benchmark);
+      // The resolver checked both names against their declared values.
+      mlir::hip::parseAutotuneSpace(plan.space, autotuneOpts.space);
+      mlir::hip::parseAutotuneBenchmark(plan.benchmark, autotuneOpts.benchmark);
+      autotuneOpts.compileJobs = plan.compileJobs;
       autotuneOpts.log = embedOpts.log;
       autotuneOpts.logPrefix = "[CompilerDriver/rocmlir-autotune]";
       // problemCachePath stays empty here. The shipped LUT is skipped only
-      // when HIPDNN_EP_ROCMLIR_AUTOTUNE is set explicitly.
-      autotuneOpts.tuningTypeProvided =
-          !hip_get_env("HIPDNN_EP_ROCMLIR_AUTOTUNE").empty();
+      // when the tuning space was named explicitly.
+      autotuneOpts.tuningTypeProvided = !plan.shippedLut;
       autotuner.emplace(embedOpts.arch, autotuneOpts);
       // Refuse rather than fall back to the default perfConfig. By this point
       // rocMlirArtifactTarget() has already stamped +autotune=<space> into the
@@ -570,6 +553,8 @@ bool CompilerDriver::runMLIRPasses(
     tailOpts.externalizeMinNumElements =
         mlir::hip::kDefaultExternalizeMinNumElements;
     tailOpts.skipConstantData = options.skip_constant_data;
+    tailOpts.bufferizeCopyBeforeWrite =
+        bufferizeCopyBeforeWrite(resolution.options());
     mlir::hip::buildOnnxToHipPipelineTail(pm, tailOpts, fileSystem_);
 
     mlir::hip::HipToLLVMPipelineOptions rocMlirLlvmOpts;
@@ -583,6 +568,8 @@ bool CompilerDriver::runMLIRPasses(
     onnxToHipOpts.externalizeMinNumElements =
         mlir::hip::kDefaultExternalizeMinNumElements;
     onnxToHipOpts.skipConstantData = options.skip_constant_data;
+    onnxToHipOpts.bufferizeCopyBeforeWrite =
+        bufferizeCopyBeforeWrite(resolution.options());
 
     if (hipdnnHandle_) {
       compiledGraphs_ =

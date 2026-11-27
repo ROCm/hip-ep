@@ -46,6 +46,7 @@ void declaredDefaults() {
   CHECK(o.get(keys::RocmlirAutotuneSpace) == "quick");
   CHECK(o.get(keys::RocmlirAutotuneBenchmark) == "adaptive");
   CHECK(o.get(keys::RocmlirAutotuneCompileJobs) == 0);
+  CHECK(o.get(keys::RocmlirAutotuneShippedLut));
   CHECK(o.get(keys::RocmlirFusionStandaloneElementwise));
 }
 

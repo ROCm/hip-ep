@@ -10,6 +10,7 @@
 #include "LegacyEnvironment.h"
 
 #include <map>
+#include <optional>
 
 using namespace hip::options;
 using namespace hip::options::test;
@@ -140,6 +141,7 @@ void autotuneSpace() {
     LegacyTranslation t = legacy(
         {{"HIPDNN_EP_ROCMLIR", "1"}, {"HIPDNN_EP_ROCMLIR_AUTOTUNE", space}});
     CHECK(has(tokens(t), std::string("rocmlir-autotune.space=") + space));
+    CHECK(has(tokens(t), "rocmlir-autotune.shipped-lut=false"));
     CHECK(t.warnings.empty());
   }
   // Empty is the default, with no warning.
@@ -147,11 +149,16 @@ void autotuneSpace() {
       legacy({{"HIPDNN_EP_ROCMLIR", "1"}, {"HIPDNN_EP_ROCMLIR_AUTOTUNE", ""}});
   CHECK(tokens(empty) == "+rocmlir-fusion +rocmlir-autotune ");
   CHECK(empty.warnings.empty());
+  // Nothing named: the shipped table stays on.
+  CHECK(!has(tokens(legacy({{"HIPDNN_EP_ROCMLIR", "1"}})), "shipped-lut"));
   // Unknown: quick, with today's warning. "0" and "off" are unknown here.
   for (const char *bad : {"bogus", "0", "off"}) {
     LegacyTranslation t = legacy(
         {{"HIPDNN_EP_ROCMLIR", "1"}, {"HIPDNN_EP_ROCMLIR_AUTOTUNE", bad}});
-    CHECK(tokens(t) == "+rocmlir-fusion +rocmlir-autotune ");
+    // Naming a tuning space, even an unknown one, skips the shipped table.
+    CHECK(tokens(t) ==
+          "+rocmlir-fusion +rocmlir-autotune "
+          "rocmlir-autotune.shipped-lut=false ");
     CHECK(t.warnings.size() == 1);
     CHECK(t.warnings.front() ==
           std::string("warning: unknown HIPDNN_EP_ROCMLIR_AUTOTUNE='") + bad +
@@ -249,6 +256,31 @@ void rawPipelineStaysOutsideTheModel() {
   CHECK(!legacy({{"HIPDNN_EP_PIPELINE", ""}}).rawPipeline);
 }
 
+void rawPipelineNeverRequestsTheRocMlirVariant() {
+  // HIPDNN_EP_PIPELINE replaces the built-in pipeline, so the rocMLIR variant
+  // is never reached under it. Asking for it anyway would make the resolver
+  // look up a chip, and fail on one the tables do not list, for a compile
+  // that never uses it.
+  LegacyTranslation t = legacy({{"HIPDNN_EP_PIPELINE", "builtin.module()"},
+                                {"HIPDNN_EP_ROCMLIR", "1"},
+                                {"HIPDNN_EP_ROCMLIR_AUTOTUNE", "full"}});
+  CHECK(t.rawPipeline);
+  CHECK(t.request.settings.empty());
+  CHECK(has(joined(t.notes), "HIPDNN_EP_ROCMLIR ignored"));
+  bool detected = false;
+  CHECK(resolve(t.request, [&]() -> std::optional<std::string> {
+    detected = true;
+    return std::string("gfx1100");
+  }));
+  CHECK(!detected);
+
+  // HIPDNN_EP_HIPSR still counts: it decides which ONNX dialect parses the
+  // input, with or without an override.
+  CHECK(tokens(legacy({{"HIPDNN_EP_PIPELINE", "builtin.module()"},
+                       {"HIPDNN_EP_HIPSR", "1"},
+                       {"HIPDNN_EP_ROCMLIR", "1"}})) == "+hipsr ");
+}
+
 void everyTranslatedRequestResolves() {
   // A request built from the environment resolves on hardware with rocMLIR
   // and, when it needs no capability, with no hardware at all.
@@ -290,6 +322,8 @@ int main() {
       {"bufferizeCopyBeforeWriteCountsWhenNonEmpty",
        bufferizeCopyBeforeWriteCountsWhenNonEmpty},
       {"rawPipelineStaysOutsideTheModel", rawPipelineStaysOutsideTheModel},
+      {"rawPipelineNeverRequestsTheRocMlirVariant",
+       rawPipelineNeverRequestsTheRocMlirVariant},
       {"everyTranslatedRequestResolves", everyTranslatedRequestResolves},
   });
 }

@@ -24,4 +24,8 @@ params:
     default_value: "0"
     range: [0, 4096]
     description: Parallel perfConfig compiles; 0 means one job per hardware thread.
+  - name: shipped-lut
+    type: bool
+    default_value: "true"
+    description: Use the tuning table shipped with the compiler. False when the user named the tuning space.
 description: Autotune rocMLIR kernels at compile time.

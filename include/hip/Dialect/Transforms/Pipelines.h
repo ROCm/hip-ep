@@ -65,6 +65,12 @@ struct OnnxToHipPipelineOptions
       llvm::cl::desc("Skip writing constant data to constants.bin (metadata "
                      "only). Used for ORT EP live-compile path."),
       llvm::cl::init(false)};
+  Option<bool> bufferizeCopyBeforeWrite{
+      *this, "bufferize-copy-before-write",
+      llvm::cl::desc("Skip one-shot bufferize's conflict analysis by copying "
+                     "before writes, trading runtime performance for compile "
+                     "time on very large graphs"),
+      llvm::cl::init(false)};
 };
 
 /// Pipeline options for the HIP-to-LLVM lowering pipeline.
@@ -151,6 +157,11 @@ struct HipdnnPipelineOptions
       llvm::cl::desc(
           "Minimum number of tensor elements to externalize (0 = disabled)"),
       llvm::cl::init(0)};
+  Option<bool> bufferizeCopyBeforeWrite{
+      *this, "bufferize-copy-before-write",
+      llvm::cl::desc("Skip one-shot bufferize's conflict analysis by copying "
+                     "before writes"),
+      llvm::cl::init(false)};
 };
 
 /// Build the complete HIPDNN pipeline: ONNX→HIP→LLVM→Interface.
@@ -206,7 +217,10 @@ void buildRocMlirPipeline(OpPassManager &pm,
 
 /// Register all pipelines with MLIR's global pass registry so they appear
 /// in hip-mlir-opt --help and are usable as single-flag invocations.
-/// Follows the torch-mlir PassPipelineRegistration pattern.
+/// Follows the torch-mlir PassPipelineRegistration pattern. The builders
+/// above read no environment; registry-built pipelines, which have no driver
+/// in front of them, still honour HIPDNN_EP_BUFFERIZE_COPY_BEFORE_WRITE
+/// (see PipelineRegistration.cpp).
 void registerHipPipelines();
 
 } // namespace hip

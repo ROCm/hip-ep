@@ -5,9 +5,16 @@
 
 message(STATUS "Building Compiler Library")
 
+# The orchestrator's decisions. Links HipOptions only, so it can name options
+# but not hardware targets or optimisation levels.
+add_library(HipCompilerOrchestrator STATIC Orchestrator.cpp)
+target_link_libraries(HipCompilerOrchestrator PUBLIC HipOptions)
+set_target_properties(HipCompilerOrchestrator PROPERTIES FOLDER "mlir/Compiler")
+
 # Create compiler library
 add_library(LibHipCompiler STATIC
   CompilerDriver.cpp
+  OptionResolution.cpp
   PluginRegistry.cpp
   # Static compiler-plugin dispatch. Includes the CMake-generated
   # ${CMAKE_BINARY_DIR}/include/hip/Compiler/StaticLinkedPlugins.inc (see
@@ -216,6 +223,13 @@ endif()
 if(HIPDNN_EP_DISABLE_VENDOR_BLAS)
   target_compile_definitions(LibHipCompiler PRIVATE HIPDNN_EP_DISABLE_VENDOR_BLAS)
 endif()
+
+# Resolution is the driver's business only; nothing that includes
+# CompilerDriver.h needs the resolver's headers.
+target_link_libraries(LibHipCompiler PRIVATE
+  HipCompilerOrchestrator
+  HipOptionsResolver
+)
 
 # Link against required libraries
 target_link_libraries(LibHipCompiler PUBLIC

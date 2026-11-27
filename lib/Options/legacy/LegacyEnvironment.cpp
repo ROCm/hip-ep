@@ -83,6 +83,16 @@ LegacyTranslation requestFromLegacyEnvironment(const Environment &env,
          "behaviour)");
     rocmlir = false;
   }
+  // HIPDNN_EP_PIPELINE replaces the built-in pipeline, so the rocMLIR variant
+  // is never reached under it: asking for it would only make the resolver
+  // look up a chip that nothing uses. HIPDNN_EP_HIPSR still counts, because
+  // it also decides which ONNX dialect parses the input.
+  out.rawPipeline = nonEmpty(env, "HIPDNN_EP_PIPELINE");
+  if (rocmlir && out.rawPipeline) {
+    note("HIPDNN_EP_ROCMLIR ignored: HIPDNN_EP_PIPELINE replaces the "
+         "built-in pipeline (legacy behaviour)");
+    rocmlir = false;
+  }
   if (hipsr) {
     tokens.push_back("+hipsr");
     if (rocmlir)
@@ -112,6 +122,10 @@ LegacyTranslation requestFromLegacyEnvironment(const Environment &env,
       tokens.push_back("+rocmlir-autotune");
 
       std::string space = env.get("HIPDNN_EP_ROCMLIR_AUTOTUNE");
+      // CompilerDriver passes tuningTypeProvided for any non-empty value, an
+      // invalid one included: naming a tuning space skips the shipped table.
+      if (!space.empty())
+        tokens.push_back("rocmlir-autotune.shipped-lut=false");
       if (space == "quick" || space == "full" || space == "exhaustive") {
         tokens.push_back("rocmlir-autotune.space=" + space);
       } else if (!space.empty()) {
@@ -170,7 +184,6 @@ LegacyTranslation requestFromLegacyEnvironment(const Environment &env,
            "any non-empty value)");
   }
 
-  out.rawPipeline = nonEmpty(env, "HIPDNN_EP_PIPELINE");
   if (out.rawPipeline)
     note("HIPDNN_EP_PIPELINE is set: the driver runs that raw pipeline and "
          "the option set is not used for the hip IR pipeline");

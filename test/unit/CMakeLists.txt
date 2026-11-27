@@ -200,3 +200,16 @@ set_target_properties(test-nearest-conv-tune PROPERTIES
 
 # Option tables, resolver and legacy-environment translation.
 add_subdirectory(options)
+
+# The orchestrator's decisions, checked against what the driver computed from
+# the environment before. The test resolves option sets, so it links the
+# resolver; the orchestrator library itself does not.
+add_executable(test-orchestrator orchestrator_test.cpp)
+target_include_directories(test-orchestrator PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/options  # Harness.h
+)
+target_link_libraries(test-orchestrator PRIVATE
+  HipCompilerOrchestrator
+  HipOptionsResolver
+)
+add_test(NAME OrchestratorUnit COMMAND test-orchestrator)

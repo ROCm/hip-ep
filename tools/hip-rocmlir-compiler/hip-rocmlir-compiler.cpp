@@ -142,6 +142,24 @@ static void dumpModule(mlir::ModuleOp mod, llvm::StringRef label,
                << path << "\n";
 }
 
+// HIP_ROCMLIR_COMPILE_JOBS: width of the perfConfig compile pool. The
+// autotuner takes it as an option and reads no environment, so this tool, which
+// has always honoured the variable, passes it on. Unset or invalid keeps one
+// job per hardware thread, and an invalid value warns.
+#if HIP_ROCMLIR_AUTOTUNE
+static unsigned compileJobsFromEnv() {
+  std::string env = hip_get_env("HIP_ROCMLIR_COMPILE_JOBS");
+  if (env.empty())
+    return 0;
+  unsigned jobs = 0;
+  if (!llvm::StringRef(env).getAsInteger(10, jobs) && jobs > 0)
+    return jobs;
+  llvm::errs() << "warning: ignoring invalid HIP_ROCMLIR_COMPILE_JOBS='" << env
+               << "'\n";
+  return 0;
+}
+#endif
+
 int main(int argc, char **argv) {
   hip::install_crash_handlers("hip-rocmlir-compiler");
 
@@ -494,6 +512,7 @@ int main(int argc, char **argv) {
   std::optional<mlir::hip::RocMlirAutotuner> autotuner;
 #if HIP_ROCMLIR_AUTOTUNE
   if (autotuneEnabled) {
+    autotune.compileJobs = compileJobsFromEnv();
     autotuner.emplace(arch, autotune);
     if (!autotuner->isUsable()) {
       llvm::errs() << "error: autotune could not reach a HIP device\n";
@@ -545,6 +564,10 @@ int main(int argc, char **argv) {
     tailOpts.externalizeMinNumElements =
         mlir::hip::kDefaultExternalizeMinNumElements;
     tailOpts.skipConstantData = true;
+    // The pipeline builder reads no environment, so carry the escape hatch
+    // over as before: any non-empty value turns it on.
+    tailOpts.bufferizeCopyBeforeWrite =
+        !hip_get_env("HIPDNN_EP_BUFFERIZE_COPY_BEFORE_WRITE").empty();
     mlir::PassManager tailPm(module->getContext());
     mlir::hip::buildOnnxToHipPipelineTail(tailPm, tailOpts, &fs);
     if (mlir::failed(tailPm.run(*module))) {
