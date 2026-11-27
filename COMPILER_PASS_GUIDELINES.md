@@ -95,6 +95,18 @@ Keep examples and comments focused on IR patterns and invariants, not the
 model that exposed the issue. A successful run of one model does not prove
 that a transformation is correct in general.
 
+## 6. Take settings as parameters
+
+A pass takes everything it needs as pass options. It does not read the
+environment, the hardware target or the optimisation level itself. Those are
+the easiest shortcuts to write and the hardest to remove later: each one makes
+the pass depend on something nobody handed it, and every other place that
+decides the same fact must then agree.
+
+If a pass needs a setting or a hardware fact, add it as an option or a
+capability and let the orchestrator set the pass option. See
+[docs/design/compiler-option-resolution.md](docs/design/compiler-option-resolution.md).
+
 ## Questions for code review
 
 - Does the decision follow IR semantics, or depend on frontend assumptions or
@@ -102,6 +114,8 @@ that a transformation is correct in general.
 - Can an existing IR interface or analysis provide the required facts?
 - Would another frontend or target require changes to the generic algorithm?
 - Do later passes preserve the same guarantees?
+- Does the pass take its settings as options, rather than reading the
+  environment, the hardware target or the optimisation level?
 
 ## References
 

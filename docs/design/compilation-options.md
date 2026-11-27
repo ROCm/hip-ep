@@ -34,6 +34,13 @@ Callers may pass `NULL` for `options_json` to accept all defaults when using the
 | `constants_file` | `string` | `"constants.bin"` | Filename (relative to the `FileSystem` root) where constant weight data is written during compilation and read back at `inference_init` time. See [constant-handling-design.md](constant-handling-design.md). |
 | `output_mode` | `OutputMode` enum | `LLVM_IR` | Per-model artifact format. `LLVM_IR` (default) emits OS-portable LLVM IR (serialized as `.bc`), JIT-loaded in-process by `LlvmIrJit`. `NATIVE` emits a per-OS native `.dll`/`.so` (runtime merged at producer time, linked via `DLLLinker`) loaded via `morphizen::Plugin` (`LoadLibrary`/`dlopen`). `NATIVE` requires the CMake option `HIPDNN_EP_ENABLE_NATIVE_ARTIFACTS` (default `OFF`). See [native-vs-ir-comparison.md](../native-vs-ir-comparison.md). |
 
+`opt_level` is the compiler's optimisation level. It selects what the
+hardware tables turn on and sets the `llvm-opt-level` setting that LLVM code
+generation reads; see [compiler-option-resolution.md](compiler-option-resolution.md).
+The other compile-time settings, such as the rocMLIR variant and the
+bufferize escape hatch, are options resolved there and not fields of this
+structure.
+
 The default `LLVM_IR` format produces a single OS-portable `.bc` consumed by
 `LlvmIrJit`. The opt-in `NATIVE` format is per-OS and is intended for
 internal benchmarking/dev (the signed-DLL policy keeps it out of production).

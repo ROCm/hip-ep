@@ -30,6 +30,7 @@ The generated model ABI uses `inference_compute(state, inputs)`. Graph outputs a
 | HIP dialect | `include/hip/Dialect/`, `lib/Dialect/` |
 | HIP-to-LLVM lowering | `lib/Conversion/HipToLLVM/` |
 | Compiler pipeline and driver | `lib/Dialect/Transforms/Pipelines.cpp`, `lib/Compiler/` |
+| Compile-time options, hardware targets, optimisation levels | `lib/Options/`, `include/hip/Options/`, `tools/option-gen/` |
 | Runtime | `lib/Runtime/` |
 | Custom HIP kernels | `lib/Runtime/Kernels/` |
 | ONNX Runtime / MorphiZen integration | `backend-mlir-compiler/`, `morphizen/` |
@@ -110,11 +111,19 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for PR, formatting, AI-disclosure, and co
 - Memory planning: [docs/design/pool-allocs-memory-planning.md](docs/design/pool-allocs-memory-planning.md)
 - Constant handling: [docs/design/constant-handling-design.md](docs/design/constant-handling-design.md)
 - Compilation options and artifact format: [docs/design/compilation-options.md](docs/design/compilation-options.md)
+- Compile-time options, hardware targets, optimisation levels: [docs/design/compiler-option-resolution.md](docs/design/compiler-option-resolution.md)
 - Plugin design and authoring: [docs/design/plugin-interface.md](docs/design/plugin-interface.md), [docs/plugin_authoring.md](docs/plugin_authoring.md)
 - Windows and Linux setup: [docs/quick_start.md](docs/quick_start.md), [docs/quick_start_linux.md](docs/quick_start_linux.md)
 - Remote workflow: [docs/remote-dev-workflow.md](docs/remote-dev-workflow.md)
 
 ## Non-negotiable invariants
+
+### Options and the environment
+
+- A pass, conversion or target reads no environment variable, hardware target or optimisation level. It takes everything it needs as a pass option, set by the orchestrator from the resolved `OptionSet`. A test fails the build if one reads the environment.
+- Add a compile-time option by declaring it under `lib/Options/data` and reading its generated key in `lib/Compiler/Orchestrator.cpp`; do not add a `getenv`. If a pass needs a new hardware fact, add a capability to the hardware table instead of passing the chip.
+- Names and values in `lib/Options/data` describe behaviour or capability, never a chip.
+- See [docs/design/compiler-option-resolution.md](docs/design/compiler-option-resolution.md), which also has the step-by-step guide.
 
 ### GPU targeting
 
