@@ -8,8 +8,9 @@ message(STATUS "Building Options Library")
 # Hardware targets, optimisation levels and options. Strict layers:
 #   - passes know only their parameters;
 #   - the orchestrator knows only the OptionSet (HipOptions);
-#   - a resolver turns a hardware target, an optimisation level and a user
-#     request into one OptionSet and a separate CodegenTarget.
+#   - the resolver (HipOptionsResolver) turns a hardware target, an
+#     optimisation level and a user request into one OptionSet and a separate
+#     CodegenTarget.
 # The tables are YAML (data/); the option-gen tool checks them and generates
 # the C++ at build time, so a broken table fails the build at its line.
 
@@ -61,3 +62,24 @@ target_include_directories(HipOptions PUBLIC
   ${CMAKE_BINARY_DIR}/include   # hip/Options/Keys.h
 )
 add_dependencies(HipOptions HipOptionsGen)
+
+# --- HipOptionsResolver: knows hardware targets, optimisation levels, input --
+# Linked by the driver and by front ends only. Resolver.h and the legacy
+# translation are public to those; the table model and generated data stay
+# private, so no consumer can reach hardware or optimisation levels through
+# them.
+add_library(HipOptionsResolver STATIC
+  resolver/Resolver.cpp
+  resolver/TablePrinter.cpp
+  legacy/LegacyEnvironment.cpp
+)
+target_include_directories(HipOptionsResolver
+  PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/resolver
+    ${CMAKE_CURRENT_SOURCE_DIR}/legacy
+  PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/tables
+    ${CMAKE_CURRENT_BINARY_DIR}   # TablesData.inc
+)
+target_link_libraries(HipOptionsResolver PUBLIC HipOptions)
+add_dependencies(HipOptionsResolver HipOptionsGen)
