@@ -456,8 +456,8 @@ int64_t resolveRocMlirAttentionF32MinScoreBytes(StringRef arch) {
                     "HIPDNN_EP_ROCMLIR_ATTENTION_F32_MIN_SCORE_BYTES='"
                  << env << "' (expected a byte count)\n";
   }
-  // Another chip's cache says nothing about the target's. Compare the
-  // processor only: ROCK_ARCH may carry target features.
+  // Another chip's cache says nothing about the target's. Compare chips only:
+  // a ROCK_ARCH such as "gfx1100:xnack-" still targets the device's gfx1100.
   std::optional<RocMlirDevice> device = queryRocMlirDevice();
   if (!device || device->arch != arch.split(':').first)
     return 0;
