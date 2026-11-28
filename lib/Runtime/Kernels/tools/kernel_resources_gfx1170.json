@@ -280,6 +280,7 @@
 "_ZN12_GLOBAL__N_117qgemm_gemv_kernelIthtLi64ELi8ELi8ELi16ELi64EEEvPKT_PKhPT1_PxxxxNS_12QGemmRequantEibbb":"kernel not changed by this PR: qgemm GEMV 1024-thread config, 128-VGPR hard cap; autotune candidate (rocm716 C1c / C4c); 280 B/lane under ROCm 7.16, 104 under 7.14 (origin/main); known 7.16 regression, see README",
 "_ZN12_GLOBAL__N_124mha_flash_prefill_kernelILi4ELi64ELi256ELi1ELb0EEEvPKDF16_S2_S2_PDF16_iiiiifPKxS5_":"kernel not changed by this PR: MHA prefill tile at the register limit (pre-7.16); 324 B/lane under ROCm 7.16, 320 under 7.14 (origin/main); known 7.16 regression, see README",
 "_ZN12_GLOBAL__N_124mha_flash_prefill_kernelILi8ELi64ELi80ELi1ELb1EEEvPKDF16_S2_S2_PDF16_iiiiifPKxS5_":"segment-masked vision prefill (SEG=true) at the lowered wave target; 20 B/lane on this arch, none on gfx11-generic / gfx1151 where it ships",
+"_ZN12_GLOBAL__N_126mha_flash_prefill_t_kernelILi8ELi80ELb1ELi5EEEvPKDF16_S2_S2_PDF16_iiiiifPKxS5_":"transposed segment-masked vision prefill (S^T = K Q^T), d_pad 80 at 5 waves: 8 B/lane (one VGPR); measured 9.9 ms/layer for Qwen3.8-Flash-Next d72 vs 18.1 for the untransposed kernel",
 "_ZN12_GLOBAL__N_140qmoe_ragged_matmul_nbits_adaptive_kernelILNS_17RaggedQueuePolicyE0EEEvPKDF16_PKiS5_S5_PjPKhS3_S8_S3_PDF16_xxxxxii":"QMoE ragged-MM persistent tile; pre-7.16 (unchanged by 7.16); 936 B/lane under ROCm 7.16, 976 under 7.14 (origin/main)",
 "_ZN12_GLOBAL__N_140qmoe_ragged_matmul_nbits_adaptive_kernelILNS_17RaggedQueuePolicyE1EEEvPKDF16_PKiS5_S5_PjPKhS3_S8_S3_PDF16_xxxxxii":"QMoE ragged-MM persistent tile; pre-7.16 (unchanged by 7.16); 936 B/lane under ROCm 7.16, 976 under 7.14 (origin/main)",
 "_ZN12_GLOBAL__N_140qmoe_ragged_matmul_nbits_adaptive_kernelILNS_17RaggedQueuePolicyE2EEEvPKDF16_PKiS5_S5_PjPKhS3_S8_S3_PDF16_xxxxxii":"QMoE ragged-MM persistent tile; pre-7.16 (unchanged by 7.16); 936 B/lane under ROCm 7.16, 976 under 7.14 (origin/main)",
@@ -1796,7 +1797,11 @@
 "_ZN12_GLOBAL__N_124mha_flash_prefill_kernelILi4ELi64ELi80ELi1ELb0EEEvPKDF16_S2_S2_PDF16_iiiiifPKxS5_":[115,0,0,8,5616,164,384],
 "_ZN12_GLOBAL__N_124mha_flash_prefill_kernelILi4ELi64ELi96ELi1ELb0EEEvPKDF16_S2_S2_PDF16_iiiiifPKxS5_":[128,0,0,8,6467,196,448],
 "_ZN12_GLOBAL__N_124mha_flash_prefill_kernelILi8ELi64ELi64ELi1ELb1EEEvPKDF16_S2_S2_PDF16_iiiiifPKxS5_":[165,0,0,5,4943,164,576],
-"_ZN12_GLOBAL__N_124mha_flash_prefill_kernelILi8ELi64ELi80ELi1ELb1EEEvPKDF16_S2_S2_PDF16_iiiiifPKxS5_":[189,20,28,5,5822,196,640]
+"_ZN12_GLOBAL__N_124mha_flash_prefill_kernelILi8ELi64ELi80ELi1ELb1EEEvPKDF16_S2_S2_PDF16_iiiiifPKxS5_":[189,20,28,5,5822,196,640],
+"_ZN12_GLOBAL__N_126mha_flash_prefill_t_kernelILi8ELi64ELb0ELi5EEEvPKDF16_S2_S2_PDF16_iiiiifPKxS5_":[117,0,0,8,1830,32,512],
+"_ZN12_GLOBAL__N_126mha_flash_prefill_t_kernelILi8ELi64ELb1ELi5EEEvPKDF16_S2_S2_PDF16_iiiiifPKxS5_":[170,0,0,5,2282,67,792],
+"_ZN12_GLOBAL__N_126mha_flash_prefill_t_kernelILi8ELi80ELb0ELi5EEEvPKDF16_S2_S2_PDF16_iiiiifPKxS5_":[165,0,0,5,2321,40,640],
+"_ZN12_GLOBAL__N_126mha_flash_prefill_t_kernelILi8ELi80ELb1ELi5EEEvPKDF16_S2_S2_PDF16_iiiiifPKxS5_":[192,8,1,5,2542,75,920]
 },
 "ngram_hash_mapping_kernel":{
 "_ZN12_GLOBAL__N_117ngram_hash_kernelIiEEvPKT_S3_S3_S3_S3_S3_PKiPS1_xxxxS1_b":[25,0,0,16,523,0,0],

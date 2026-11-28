@@ -177,6 +177,25 @@ class TestMultiHeadAttention:
         actual, expected = model_runner.run_sample(model, [q, k, v])
         compare_outputs(actual, expected, atol=1e-2, rtol=1e-2, cos_threshold=0.999)
 
+    @pytest.mark.parametrize(
+        "batch,seq_q,seq_kv,num_heads,head_dim",
+        [
+            (1, 300, 300, 4, 72),  # vision head dim, length not a tile multiple
+            (2, 130, 130, 2, 64),  # batch > 1
+            (1, 96, 200, 2, 80),  # cross-attention, Sq != Skv
+            (1, 1024, 1024, 16, 72),  # Qwen-VL vision head shape
+            (1, 100, 100, 2, 68),  # d % 8 != 0 keeps the untransposed kernel
+        ],
+    )
+    def test_vision_head_dims(
+        self, model_runner, batch, seq_q, seq_kv, num_heads, head_dim
+    ):
+        """Head dims 64..80, which the flash prefill runs transposed (S^T = K Q^T)."""
+        model = _make_mha_model(batch, seq_q, seq_kv, num_heads, head_dim)
+        q, k, v = _qkv_inputs(batch, seq_q, seq_kv, num_heads, head_dim)
+        actual, expected = model_runner.run_sample(model, [q, k, v])
+        compare_outputs(actual, expected, atol=1e-2, rtol=1e-2, cos_threshold=0.999)
+
     def test_self_attention_llama_shape(self, model_runner):
         """Self-attention at the Llama-style shape used in the LIT e2e test.
 
