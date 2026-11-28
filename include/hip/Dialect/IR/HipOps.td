@@ -3205,6 +3205,58 @@ def Hip_ScaledMaskedSoftmaxOp : Hip_DpsOp_AutoReify<"scaled_masked_softmax"> {
   let hasVerifier = 1;
 }
 
+def Hip_SegmentAttentionOp : Hip_DpsOp_AutoReify<"segment_attention"> {
+  let summary = "Segment-masked self-attention (fused flash prefill)";
+  let description = [{
+    Bidirectional multi-head attention where a query attends only to the keys
+    of its own segment:
+
+      output[q, h, :] = sum_k softmax_k(q_ids[q] == k_ids[k]
+                                          ? scale * <query[q, h], key[h, k]>
+                                          : -inf) * value[h, k, :]
+
+    query and output are [Sq, H, D]; key and value are [H, Skv, D]; q_ids and
+    k_ids are [Sq] and [Skv] i64. f16 only.
+
+    Produced by hip-fusion-transform from the decomposed attention of Qwen-VL
+    style vision encoders: transpose -> matmul -> scaled_masked_softmax ->
+    matmul -> transpose, where the mask keeps attention inside a video frame.
+    The fusion only fires when that rewrite is exact: q_ids and k_ids are the
+    same vector (every query sees at least itself) and the masked fill is low
+    enough to underflow to an exact zero. It runs as one flash-attention
+    kernel that never writes the [H, Sq, Skv] score matrix.
+
+    Example:
+    ```mlir
+    hip.segment_attention(%ctx) ins(%q, %k, %v, %ids, %ids :
+        memref<?x16x72xf16>, memref<16x?x72xf16>, memref<16x?x72xf16>,
+        memref<?xi64>, memref<?xi64>)
+        outs(%out : memref<?x16x72xf16>) {scale = 0.1178 : f32}
+    ```
+  }];
+
+  let arguments = (ins
+    Hip_ContextType:$ctx,
+    Hip_TensorOrMemRef:$query,
+    Hip_TensorOrMemRef:$key,
+    Hip_TensorOrMemRef:$value,
+    Hip_TensorOrMemRef:$q_ids,
+    Hip_TensorOrMemRef:$k_ids,
+    Hip_TensorOrMemRef:$output,
+    F32Attr:$scale
+  );
+
+  let assemblyFormat = [{
+    `(` $ctx `)` `ins` `(` $query `,` $key `,` $value `,` $q_ids `,` $k_ids
+    `:` type($query) `,` type($key) `,` type($value) `,` type($q_ids) `,`
+    type($k_ids) `)`
+    `outs` `(` $output `:` type($output) `)`
+    attr-dict (`:` type($result_tensors)^)?
+  }];
+
+  let hasVerifier = 1;
+}
+
 def Hip_ReciprocalOp : Hip_DpsOp_AutoReifyInfer<"reciprocal", "Y"> {
   let summary = "Element-wise reciprocal: y = 1/x";
   let description = [{

@@ -775,3 +775,60 @@ extern "C" int wrap_multi_head_attention(
 cleanup:
   return result;
 }
+
+//===----------------------------------------------------------------------===//
+// hip.segment_attention runtime
+//===----------------------------------------------------------------------===//
+//
+//   query, output : [Sq, H, D]   fp16 (BSND with B = 1)
+//   key, value    : [H, Skv, D]  fp16 (BNSD with B = 1)
+//   q_ids, k_ids  : [Sq], [Skv]  int64, on the device
+//
+// One flash-prefill launch; query q attends to the keys k with q_ids[q] ==
+// k_ids[k]. hip-fusion-transform already laid key and value out head-major,
+// so no workspace or transpose is needed here and nothing reads device memory.
+extern "C" int hip_segment_attention(void *state, const void *query,
+                                     const void *key, const void *value,
+                                     const void *q_ids, const void *k_ids,
+                                     void *output, int64_t sq, int64_t skv,
+                                     int64_t heads, int64_t head_dim,
+                                     int64_t q_ids_len, int64_t k_ids_len,
+                                     float scale) {
+  RuntimeState *st = static_cast<RuntimeState *>(state);
+  OP_PROFILE(
+      "segment_attention",
+      [&] {
+        char b[64];
+        snprintf(b, sizeof(b), "sq=%lld,skv=%lld,n=%lld,h=%lld", (long long)sq,
+                 (long long)skv, (long long)heads, (long long)head_dim);
+        return std::string(b);
+      },
+      st);
+  if (!state || !query || !key || !value || !q_ids || !k_ids || !output) {
+    fprintf(stderr, "[REAL] hip_segment_attention: null argument\n");
+    return -1;
+  }
+  if (q_ids_len != sq || k_ids_len != skv) {
+    fprintf(stderr,
+            "[REAL] hip_segment_attention: id lengths %lld / %lld do not match "
+            "sq=%lld / skv=%lld\n",
+            (long long)q_ids_len, (long long)k_ids_len, (long long)sq,
+            (long long)skv);
+    return -1;
+  }
+  if (sq == 0 || heads == 0)
+    return 0;
+  OP_ROCTX_MARK("hip_ep.op.segment_attention.flash_prefill");
+  int rc = hip_mha_flash_prefill_seg(
+      hipdnn_ep_state_get_stream(st), query, key, value, output, /*B=*/1,
+      static_cast<int>(heads), static_cast<int>(sq), static_cast<int>(skv),
+      static_cast<int>(head_dim), /*max_seq=*/static_cast<int>(skv), scale,
+      static_cast<const int64_t *>(q_ids), static_cast<const int64_t *>(k_ids));
+  if (rc != 0)
+    fprintf(stderr,
+            "[REAL] hip_segment_attention: flash prefill rejected sq=%lld "
+            "skv=%lld heads=%lld head_dim=%lld\n",
+            (long long)sq, (long long)skv, (long long)heads,
+            (long long)head_dim);
+  return rc;
+}

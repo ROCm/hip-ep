@@ -1389,6 +1389,16 @@ HIP_KERNEL_API int hip_mha_flash_prefill(
     void* stream, const void* Q, const void* Kcache, const void* Vcache,
     void* O, int B, int N, int sq, int skv, int d, int max_seq, float scale);
 
+/* hip_mha_flash_prefill_seg: hip_mha_flash_prefill with a segment mask, query
+ * q attending only to the keys k with q_seg[q] == k_seg[k] (the per-frame
+ * mask of Qwen-VL style vision encoders). q_seg [sq] and k_seg [skv] are device
+ * int64 vectors, required. Same layouts; padded head dim up to 128. Returns 0
+ * on success, -1 for a null segment vector or an unsupported head dim. */
+HIP_KERNEL_API int hip_mha_flash_prefill_seg(
+    void* stream, const void* Q, const void* Kcache, const void* Vcache,
+    void* O, int B, int N, int sq, int skv, int d, int max_seq, float scale,
+    const int64_t* q_seg, const int64_t* k_seg);
+
 /* FA-2 split-K GQA decode (sq == 1, d in {64, 96, 128, 256},
  * HPG=H/G in {1,2,3,4,5,6,8,16}, and HPG=9 at d == 128):
  * GQA-aware kernel that loads K/V tiles into LDS once and reuses them

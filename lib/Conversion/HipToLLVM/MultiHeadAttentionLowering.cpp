@@ -217,11 +217,73 @@ struct MultiHeadAttentionOpLowering
   }
 };
 
+// hip.segment_attention(ctx, query, key, value, q_ids, k_ids, output)
+//   -> hip_segment_attention(state, query, key, value, q_ids, k_ids, output,
+//                            sq, skv, heads, head_dim, q_ids_len, k_ids_len,
+//                            scale)
+// query / output are [Sq, H, D], key / value [H, Skv, D].
+struct SegmentAttentionOpLowering
+    : public ConvertOpToLLVMPattern<SegmentAttentionOp> {
+  using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
+
+  LogicalResult
+  matchAndRewrite(SegmentAttentionOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Location loc = op.getLoc();
+    ModuleOp module = op->getParentOfType<ModuleOp>();
+    Type ptrType = getPtrType();
+    Type indexType = getIndexType();
+    Type f32Type = rewriter.getF32Type();
+
+    SmallVector<Type> paramTypes = {ptrType,   ptrType,   ptrType,   ptrType,
+                                    ptrType,   ptrType,   ptrType,   indexType,
+                                    indexType, indexType, indexType, indexType,
+                                    indexType, f32Type};
+    FailureOr<LLVM::LLVMFuncOp> funcOp = LLVM::lookupOrCreateFn(
+        rewriter, module, kSegmentAttention, paramTypes, getVoidType());
+    if (failed(funcOp))
+      return failure();
+
+    MemRefDescriptor queryDesc(adaptor.getQuery());
+    MemRefDescriptor keyDesc(adaptor.getKey());
+    Value sq = queryDesc.size(rewriter, loc, 0);
+    Value heads = queryDesc.size(rewriter, loc, 1);
+    Value headDim = queryDesc.size(rewriter, loc, 2);
+    Value skv = keyDesc.size(rewriter, loc, 1);
+    Value qIdsLen = MemRefDescriptor(adaptor.getQIds()).size(rewriter, loc, 0);
+    Value kIdsLen = MemRefDescriptor(adaptor.getKIds()).size(rewriter, loc, 0);
+    Value scale = LLVM::ConstantOp::create(
+        rewriter, loc, f32Type,
+        rewriter.getF32FloatAttr(op.getScale().convertToFloat()));
+
+    SmallVector<Value> args = {
+        adaptor.getCtx(),
+        extractContiguousMemRefPtr(adaptor.getQuery(), rewriter, loc),
+        extractContiguousMemRefPtr(adaptor.getKey(), rewriter, loc),
+        extractContiguousMemRefPtr(adaptor.getValue(), rewriter, loc),
+        extractContiguousMemRefPtr(adaptor.getQIds(), rewriter, loc),
+        extractContiguousMemRefPtr(adaptor.getKIds(), rewriter, loc),
+        extractContiguousMemRefPtr(adaptor.getOutput(), rewriter, loc),
+        sq,
+        skv,
+        heads,
+        headDim,
+        qIdsLen,
+        kIdsLen,
+        scale};
+
+    LLVM::CallOp::create(rewriter, loc, *funcOp, args);
+    rewriter.eraseOp(op);
+    return success();
+  }
+};
+
 } // namespace
 
 void populateMultiHeadAttentionLoweringPatterns(
     const LLVMTypeConverter &converter, RewritePatternSet &patterns) {
-  patterns.add<MultiHeadAttentionOpLowering>(converter);
+  patterns.add<MultiHeadAttentionOpLowering, SegmentAttentionOpLowering>(
+      converter);
 }
 
 } // namespace hip

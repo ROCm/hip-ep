@@ -130,7 +130,7 @@
 "_ZN12_GLOBAL__N_117conv_tiled_kernelI12hip_bfloat16Li128ELi128ELi16ELi8ELi8EEEvPKT_S4_S4_PS2_NS_10ConvParamsE":"kernel not changed by this PR: conv_tiled epilogue keeps a register array in private memory (data-dependent break, rocm716 C3); 260 B/lane under ROCm 7.16, 0 under 7.14 (origin/main); known 7.16 regression, see README",
 "_ZN12_GLOBAL__N_117conv_tiled_kernelI6__halfLi128ELi128ELi16ELi8ELi8EEEvPKT_S4_S4_PS2_NS_10ConvParamsE":"kernel not changed by this PR: conv_tiled epilogue keeps a register array in private memory (data-dependent break, rocm716 C3); 260 B/lane under ROCm 7.16, 0 under 7.14 (origin/main); known 7.16 regression, see README",
 "_ZN12_GLOBAL__N_117conv_tiled_kernelIfLi128ELi128ELi16ELi8ELi8EEEvPKT_S3_S3_PS1_NS_10ConvParamsE":"kernel not changed by this PR: conv_tiled epilogue keeps a register array in private memory (data-dependent break, rocm716 C3); 260 B/lane under ROCm 7.16, 0 under 7.14 (origin/main); known 7.16 regression, see README",
-"_ZN12_GLOBAL__N_124mha_flash_prefill_kernelILi4ELi64ELi256ELi1EEEvPKDF16_S2_S2_PDF16_iiiiif":"kernel not changed by this PR: MHA prefill tile at the register limit (pre-7.16); 320 B/lane under ROCm 7.16, 324 under 7.14 (origin/main)",
+"_ZN12_GLOBAL__N_124mha_flash_prefill_kernelILi4ELi64ELi256ELi1ELb0EEEvPKDF16_S2_S2_PDF16_iiiiifPKxS5_":"kernel not changed by this PR: MHA prefill tile at the register limit (pre-7.16); 320 B/lane under ROCm 7.16, 324 under 7.14 (origin/main)",
 "_ZN12_GLOBAL__N_140qmoe_ragged_matmul_nbits_adaptive_kernelILNS_17RaggedQueuePolicyE0EEEvPKDF16_PKiS5_S5_PjPKhS3_S8_S3_PDF16_xxxxxii":"QMoE ragged-MM persistent tile; pre-7.16 (unchanged by 7.16); 936 B/lane under ROCm 7.16, 1092 under 7.14 (origin/main)",
 "_ZN12_GLOBAL__N_140qmoe_ragged_matmul_nbits_adaptive_kernelILNS_17RaggedQueuePolicyE1EEEvPKDF16_PKiS5_S5_PjPKhS3_S8_S3_PDF16_xxxxxii":"QMoE ragged-MM persistent tile; pre-7.16 (unchanged by 7.16); 936 B/lane under ROCm 7.16, 1092 under 7.14 (origin/main)",
 "_ZN12_GLOBAL__N_140qmoe_ragged_matmul_nbits_adaptive_kernelILNS_17RaggedQueuePolicyE2EEEvPKDF16_PKiS5_S5_PjPKhS3_S8_S3_PDF16_xxxxxii":"QMoE ragged-MM persistent tile; pre-7.16 (unchanged by 7.16); 936 B/lane under ROCm 7.16, 1092 under 7.14 (origin/main)",
@@ -1630,15 +1630,20 @@
 "_Z32matmul_nbits_quant_act_i8_kernelILi128EEvPK6__halfPaPfxxx":[12,0,0,16,205,2,20]
 },
 "multi_head_attention_kernel":{
-"_ZN12_GLOBAL__N_124mha_flash_prefill_kernelILi4ELi64ELi112ELi1EEEvPKDF16_S2_S2_PDF16_iiiiif":[176,0,0,8,9131,456,1024],
-"_ZN12_GLOBAL__N_124mha_flash_prefill_kernelILi4ELi64ELi128ELi1EEEvPKDF16_S2_S2_PDF16_iiiiif":[198,0,0,7,10311,520,1152],
-"_ZN12_GLOBAL__N_124mha_flash_prefill_kernelILi4ELi64ELi16ELi1EEEvPKDF16_S2_S2_PDF16_iiiiif":[97,0,0,12,2233,72,256],
-"_ZN12_GLOBAL__N_124mha_flash_prefill_kernelILi4ELi64ELi256ELi1EEEvPKDF16_S2_S2_PDF16_iiiiif":[240,320,463,6,19956,1032,2176],
-"_ZN12_GLOBAL__N_124mha_flash_prefill_kernelILi4ELi64ELi32ELi1EEEvPKDF16_S2_S2_PDF16_iiiiif":[165,0,0,9,3349,136,384],
-"_ZN12_GLOBAL__N_124mha_flash_prefill_kernelILi4ELi64ELi48ELi1EEEvPKDF16_S2_S2_PDF16_iiiiif":[204,0,0,7,4435,200,512],
-"_ZN12_GLOBAL__N_124mha_flash_prefill_kernelILi4ELi64ELi64ELi1EEEvPKDF16_S2_S2_PDF16_iiiiif":[225,0,0,6,5604,264,640],
-"_ZN12_GLOBAL__N_124mha_flash_prefill_kernelILi4ELi64ELi80ELi1EEEvPKDF16_S2_S2_PDF16_iiiiif":[152,0,0,9,6796,328,768],
-"_ZN12_GLOBAL__N_124mha_flash_prefill_kernelILi4ELi64ELi96ELi1EEEvPKDF16_S2_S2_PDF16_iiiiif":[162,0,0,9,7956,392,896]
+"_ZN12_GLOBAL__N_124mha_flash_prefill_kernelILi4ELi64ELi112ELi1ELb0EEEvPKDF16_S2_S2_PDF16_iiiiifPKxS5_":[176,0,0,8,9131,456,1024],
+"_ZN12_GLOBAL__N_124mha_flash_prefill_kernelILi4ELi64ELi128ELi1ELb0EEEvPKDF16_S2_S2_PDF16_iiiiifPKxS5_":[198,0,0,7,10311,520,1152],
+"_ZN12_GLOBAL__N_124mha_flash_prefill_kernelILi4ELi64ELi16ELi1ELb0EEEvPKDF16_S2_S2_PDF16_iiiiifPKxS5_":[97,0,0,12,2233,72,256],
+"_ZN12_GLOBAL__N_124mha_flash_prefill_kernelILi4ELi64ELi16ELi1ELb1EEEvPKDF16_S2_S2_PDF16_iiiiifPKxS5_":[135,0,0,10,2619,104,512],
+"_ZN12_GLOBAL__N_124mha_flash_prefill_kernelILi4ELi64ELi256ELi1ELb0EEEvPKDF16_S2_S2_PDF16_iiiiifPKxS5_":[240,320,463,6,19956,1032,2176],
+"_ZN12_GLOBAL__N_124mha_flash_prefill_kernelILi4ELi64ELi32ELi1ELb0EEEvPKDF16_S2_S2_PDF16_iiiiifPKxS5_":[165,0,0,9,3349,136,384],
+"_ZN12_GLOBAL__N_124mha_flash_prefill_kernelILi4ELi64ELi32ELi1ELb1EEEvPKDF16_S2_S2_PDF16_iiiiifPKxS5_":[147,0,0,9,3720,168,640],
+"_ZN12_GLOBAL__N_124mha_flash_prefill_kernelILi4ELi64ELi48ELi1ELb0EEEvPKDF16_S2_S2_PDF16_iiiiifPKxS5_":[204,0,0,7,4435,200,512],
+"_ZN12_GLOBAL__N_124mha_flash_prefill_kernelILi4ELi64ELi48ELi1ELb1EEEvPKDF16_S2_S2_PDF16_iiiiifPKxS5_":[193,0,0,7,4805,232,768],
+"_ZN12_GLOBAL__N_124mha_flash_prefill_kernelILi4ELi64ELi64ELi1ELb0EEEvPKDF16_S2_S2_PDF16_iiiiifPKxS5_":[225,0,0,6,5604,264,640],
+"_ZN12_GLOBAL__N_124mha_flash_prefill_kernelILi4ELi64ELi64ELi1ELb1EEEvPKDF16_S2_S2_PDF16_iiiiifPKxS5_":[220,0,0,6,5879,296,896],
+"_ZN12_GLOBAL__N_124mha_flash_prefill_kernelILi4ELi64ELi80ELi1ELb0EEEvPKDF16_S2_S2_PDF16_iiiiifPKxS5_":[152,0,0,9,6796,328,768],
+"_ZN12_GLOBAL__N_124mha_flash_prefill_kernelILi4ELi64ELi80ELi1ELb1EEEvPKDF16_S2_S2_PDF16_iiiiifPKxS5_":[242,0,0,5,7005,360,1024],
+"_ZN12_GLOBAL__N_124mha_flash_prefill_kernelILi4ELi64ELi96ELi1ELb0EEEvPKDF16_S2_S2_PDF16_iiiiifPKxS5_":[162,0,0,9,7956,392,896]
 },
 "nonzero_kernel":{
 "_Z22nonzero_ordered_kernelI6__halfEvPKT_PxPixix11NonZeroDims":[30,0,0,16,405,9,68],

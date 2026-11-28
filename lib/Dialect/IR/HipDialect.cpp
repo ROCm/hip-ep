@@ -2901,6 +2901,62 @@ LogicalResult ScaledMaskedSoftmaxOp::verify() {
 }
 
 //===----------------------------------------------------------------------===//
+// SegmentAttentionOp: ins(query, key, value, q_ids, k_ids), outs(output)
+//===----------------------------------------------------------------------===//
+
+MutableOperandRange SegmentAttentionOp::getDpsInitsMutable() {
+  return getOutputMutable();
+}
+
+void SegmentAttentionOp::getEffects(
+    SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>>
+        &effects) {
+  emitDpsMemoryEffects(getDpsInputOperands(), getDpsInitsMutable(), effects);
+}
+
+LogicalResult SegmentAttentionOp::verify() {
+  if (failed(verifyDpsComputeOp(
+          *this,
+          {getQuery(), getKey(), getValue(), getQIds(), getKIds(), getOutput()},
+          /*numInits=*/1)))
+    return failure();
+  auto rank3F16 = [](Value v) -> ShapedType {
+    auto t = dyn_cast<ShapedType>(v.getType());
+    return t && t.hasRank() && t.getRank() == 3 && t.getElementType().isF16()
+               ? t
+               : ShapedType();
+  };
+  ShapedType q = rank3F16(getQuery()), k = rank3F16(getKey()),
+             v = rank3F16(getValue()), o = rank3F16(getOutput());
+  if (!q || !k || !v || !o)
+    return emitOpError("query, key, value and output must be rank-3 f16");
+  // query / output [Sq, H, D]; key / value [H, Skv, D].
+  if (failed(verifyCompatibleShape(q.getShape(), o.getShape())))
+    return emitOpError("output must match the query shape");
+  if (failed(verifyCompatibleShape(k.getShape(), v.getShape())))
+    return emitOpError("key and value must have the same shape");
+  auto sameDim = [](int64_t a, int64_t b) {
+    return ShapedType::isDynamic(a) || ShapedType::isDynamic(b) || a == b;
+  };
+  if (!sameDim(q.getDimSize(1), k.getDimSize(0)))
+    return emitOpError("query heads (axis 1) must match key heads (axis 0)");
+  if (!sameDim(q.getDimSize(2), k.getDimSize(2)))
+    return emitOpError("query and key head dims (axis 2) must match");
+  for (auto [ids, extent] : {std::pair(getQIds(), q.getDimSize(0)),
+                             std::pair(getKIds(), k.getDimSize(1))}) {
+    auto idsType = dyn_cast<ShapedType>(ids.getType());
+    if (!idsType || !idsType.hasRank() || idsType.getRank() != 1 ||
+        !idsType.getElementType().isInteger(64))
+      return emitOpError("q_ids and k_ids must be rank-1 i64");
+    if (!sameDim(idsType.getDimSize(0), extent))
+      return emitOpError("id vector of length ")
+             << idsType.getDimSize(0) << " does not match its sequence of "
+             << extent;
+  }
+  return success();
+}
+
+//===----------------------------------------------------------------------===//
 // PoolOp: ins(input), outs([output] or [output, indices])
 //===----------------------------------------------------------------------===//
 
