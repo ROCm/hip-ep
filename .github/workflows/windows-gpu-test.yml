@@ -529,6 +529,8 @@ jobs:
         timeout-minutes: 10
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Continue'
+          $PSNativeCommandUseErrorActionPreference = $false
           $bin = "$PWD\gpu-test-package\bin"
           $models = "$PWD\gpu-test-package\models"
           if (-not (Test-Path "$bin\hipep_migraphx.dll")) {
