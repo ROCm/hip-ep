@@ -236,9 +236,9 @@ namespace {
 // on each side, and its edge vector loads read up to 2 bytes before and 4
 // bytes after the input tensor. The compiler only gives it pooled inputs
 // (hip-winograd-guard-inputs), so the slack keeps those loads inside
-// allocated memory even for a buffer at either end of a pool. Inside the pool such a load reads a neighbouring buffer,
-// which is harmless: the kernel masks the out-of-bounds columns. 256 bytes
-// keeps the pool base 256-byte aligned.
+// allocated memory even for a buffer at either end of a pool. Inside the pool
+// such a load reads a neighbouring buffer, which is harmless: the kernel masks
+// the out-of-bounds columns. 256 bytes keeps the pool base 256-byte aligned.
 constexpr size_t kPoolGuard = 256;
 static_assert(kPoolGuard >=
                   static_cast<size_t>(hipdnn::abi::kWinogradInputGuardBytes),
