@@ -386,6 +386,11 @@ static inline size_t mha_prefill_smem_bytes(int nw, int bkv, int d_pad, int mt,
 constexpr int kMhaNW = 4;
 constexpr int kMhaBKV = 64;
 constexpr int kMhaMT = 1;
+// SEG blocks from d_pad 64 run 8 waves (128 rows): V staging is shared by
+// twice the rows. gfx11-generic, 7292 x 16 x d72 vision attention: 18.1 ms vs
+// 20.7 ms at 4 waves, 18.7 ms at 16. Narrower heads stay at 4 (d48 spills at 8).
+constexpr int kMhaSegNW = 8;
+constexpr int kMhaSegWideMinDPad = 64;
 
 template <int D_PAD, bool SEG = false>
 static inline int launch_mha_prefill(hipStream_t stream, const _Float16 *Q,
@@ -394,15 +399,15 @@ static inline int launch_mha_prefill(hipStream_t stream, const _Float16 *Q,
                                      int d, int max_seq, float scale,
                                      const int64_t *q_seg = nullptr,
                                      const int64_t *k_seg = nullptr) {
-  const int rows = kMhaNW * kMhaMT * 16;
+  constexpr int NW = SEG && D_PAD >= kMhaSegWideMinDPad ? kMhaSegNW : kMhaNW;
+  const int rows = NW * kMhaMT * 16;
   const int num_q_tiles = (sq + rows - 1) / rows;
   dim3 grid(num_q_tiles * B, N);
-  const size_t smem =
-      mha_prefill_smem_bytes(kMhaNW, kMhaBKV, D_PAD, kMhaMT, SEG);
+  const size_t smem = mha_prefill_smem_bytes(NW, kMhaBKV, D_PAD, kMhaMT, SEG);
   (void)hipGetLastError();
-  mha_flash_prefill_kernel<kMhaNW, kMhaBKV, D_PAD, kMhaMT, SEG>
-      <<<grid, kMhaNW * 32, smem, stream>>>(Q, K, V, O, N, sq, skv, d,
-                                            max_seq, scale, q_seg, k_seg);
+  mha_flash_prefill_kernel<NW, kMhaBKV, D_PAD, kMhaMT, SEG>
+      <<<grid, NW * 32, smem, stream>>>(Q, K, V, O, N, sq, skv, d, max_seq,
+                                        scale, q_seg, k_seg);
   return (hipGetLastError() == hipSuccess) ? 0 : -1;
 }
 
