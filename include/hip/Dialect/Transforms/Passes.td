@@ -447,7 +447,7 @@ def FoldLayerNormPass
     it into hip.skip_layer_norm, which also writes the sum for later users.
 
     Only f16 and f32 chains with a static last dimension and a scalar constant
-    epsilon fold; the chain's intermediates must have no other users. It runs
+    epsilon fold; an intermediate with other users stays for them. It runs
     in the shared ONNX->HIP head right after hip-fold-batchnorm, so any
     frontend that emits these HIP ops gets the fold, and on the rocMLIR path
     it runs before the fusion outlines the chain into elementwise kernels or

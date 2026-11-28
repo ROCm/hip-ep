@@ -1984,7 +1984,7 @@ def Hip_SkipLayerNormOp :
     The adds run in fp32 in that order. Without `round_sum` the fp32 sum is
     normalized, as ORT's SkipLayerNormalization does. With `round_sum` it is
     first rounded to the element type, as a separate add would round it;
-    hip-fusion-transform sets it. input_skip_bias_sum is the sum rounded to
+    hip-fold-layer-norm sets it. input_skip_bias_sum is the sum rounded to
     the element type either way.
 
     Inputs:

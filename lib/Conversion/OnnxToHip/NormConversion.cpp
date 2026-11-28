@@ -726,7 +726,7 @@ mlir::LogicalResult SkipSimplifiedLayerNormToHip::matchAndRewrite(
 }
 
 // Helpers for hip.skip_layer_norm. A same-shape residual Add in
-// front of LayerNormalization is folded later by hip-fusion-transform.
+// front of LayerNormalization is folded later by hip-fold-layer-norm.
 //===----------------------------------------------------------------------===//
 
 /// True when hip.skip_layer_norm can take these operands: f16 or f32

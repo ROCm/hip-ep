@@ -227,3 +227,62 @@ func.func @pack_restore_swaps_dynamic_extents(%ctx: !hip.context,
        : tensor<?x4x5x8xf32> into tensor<?x?x4x5x8xf32>
   return %n : tensor<?x?x4x5x8xf32>
 }
+
+// -----
+
+// A residual Add packed for rank > 4 whose restore regroups the dynamic
+// extents ([B, S] restored as [S, B]) is not an lhs-shaped sum: no fold.
+// CHECK-LABEL: func.func @residual_pack_restore_swaps_dynamic_extents
+// CHECK-NOT: hip.skip_layer_norm
+// CHECK: hip.layer_norm
+func.func @residual_pack_restore_swaps_dynamic_extents(
+    %ctx: !hip.context, %x: tensor<?x?x4x5x8xf32>, %g: tensor<8xf32>)
+    -> tensor<?x?x4x5x8xf32> {
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  %b = tensor.dim %x, %c0 : tensor<?x?x4x5x8xf32>
+  %s = tensor.dim %x, %c1 : tensor<?x?x4x5x8xf32>
+  %xp = tensor.collapse_shape %x [[0, 1], [2], [3], [4]]
+        : tensor<?x?x4x5x8xf32> into tensor<?x4x5x8xf32>
+  %bs = arith.muli %b, %s : index
+  %e0 = tensor.empty(%bs) : tensor<?x4x5x8xf32>
+  %sp = hip.add(%ctx) ins(%xp, %xp : tensor<?x4x5x8xf32>, tensor<?x4x5x8xf32>)
+        outs(%e0 : tensor<?x4x5x8xf32>) -> tensor<?x4x5x8xf32>
+  %sum = tensor.expand_shape %sp [[0, 1], [2], [3], [4]] output_shape [%s, %b, 4, 5, 8]
+         : tensor<?x4x5x8xf32> into tensor<?x?x4x5x8xf32>
+  %e1 = tensor.empty(%s, %b) : tensor<?x?x4x5x8xf32>
+  %y = hip.layer_norm(%ctx) ins(%sum, %g : tensor<?x?x4x5x8xf32>, tensor<8xf32>)
+       outs(%e1 : tensor<?x?x4x5x8xf32>)
+       {axis = -1 : i64, epsilon = 9.99999974e-06 : f32, stash_type = 1 : i64}
+       : tensor<?x?x4x5x8xf32>
+  return %y : tensor<?x?x4x5x8xf32>
+}
+
+// -----
+
+// The same packed residual Add restored to its own extents folds.
+// CHECK-LABEL: func.func @residual_pack_restore_keeps_dynamic_extents
+// CHECK-NOT: hip.add
+// CHECK: hip.skip_layer_norm
+func.func @residual_pack_restore_keeps_dynamic_extents(
+    %ctx: !hip.context, %x: tensor<?x?x4x5x8xf32>, %g: tensor<8xf32>)
+    -> tensor<?x?x4x5x8xf32> {
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  %b = tensor.dim %x, %c0 : tensor<?x?x4x5x8xf32>
+  %s = tensor.dim %x, %c1 : tensor<?x?x4x5x8xf32>
+  %xp = tensor.collapse_shape %x [[0, 1], [2], [3], [4]]
+        : tensor<?x?x4x5x8xf32> into tensor<?x4x5x8xf32>
+  %bs = arith.muli %b, %s : index
+  %e0 = tensor.empty(%bs) : tensor<?x4x5x8xf32>
+  %sp = hip.add(%ctx) ins(%xp, %xp : tensor<?x4x5x8xf32>, tensor<?x4x5x8xf32>)
+        outs(%e0 : tensor<?x4x5x8xf32>) -> tensor<?x4x5x8xf32>
+  %sum = tensor.expand_shape %sp [[0, 1], [2], [3], [4]] output_shape [%b, %s, 4, 5, 8]
+         : tensor<?x4x5x8xf32> into tensor<?x?x4x5x8xf32>
+  %e1 = tensor.empty(%b, %s) : tensor<?x?x4x5x8xf32>
+  %y = hip.layer_norm(%ctx) ins(%sum, %g : tensor<?x?x4x5x8xf32>, tensor<8xf32>)
+       outs(%e1 : tensor<?x?x4x5x8xf32>)
+       {axis = -1 : i64, epsilon = 9.99999974e-06 : f32, stash_type = 1 : i64}
+       : tensor<?x?x4x5x8xf32>
+  return %y : tensor<?x?x4x5x8xf32>
+}

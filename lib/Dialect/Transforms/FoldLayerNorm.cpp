@@ -703,6 +703,10 @@ struct ResidualLayerNormFusion
     if (!canUseSkip(lhs, rhs, ln.getScale(), ln.getBias(), resultType))
       return rewriter.notifyMatchFailure(
           ln, "unsupported types, or dynamic extents not known to match");
+    // The fused op reads lhs-shaped rows and its sum replaces the restored
+    // value, so every peeled reshape must be a pack of an lhs-shaped value.
+    if (!reshapesArePacks(pack, lhs))
+      return rewriter.notifyMatchFailure(ln, "reshape regroups rows");
 
     bool withSum = false;
     for (mlir::OpOperand &use : sumValue.getUses()) {

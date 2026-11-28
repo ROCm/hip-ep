@@ -73,7 +73,7 @@ existing `--convert-hip-to-llvm` pipeline.
 | `RMSNormalization` | `hip.rms_norm` | `rms_norm_kernel.hip` |
 | `SimplifiedLayerNormalization` | `hip.rms_norm` | `rms_norm_kernel.hip` |
 | `GridSample` | `hip.grid_sample` | custom HIP kernel |
-| `SkipLayerNormalization` | `hip.skip_layer_norm` | `layer_norm_kernel.hip`, including the optional input bias; a broadcasting skip falls back to `hip.add` + `hip.layer_norm` |
+| `SkipLayerNormalization` | `hip.skip_layer_norm` | `layer_norm_kernel.hip`, including the optional input bias; a skip of whole trailing rows (`[S, H]` or `[1, S, H]` against `[B, S, H]`) is fused too, any other broadcasting skip falls back to `hip.add` + `hip.layer_norm` |
 | residual `Add` + `LayerNormalization` (fused) | `hip.skip_layer_norm` | `layer_norm_kernel.hip` |
 | primitive LayerNorm chain (fused) | `hip.layer_norm` | `layer_norm_kernel.hip` |
 | `SkipSimplifiedLayerNormalization` | `hip.skip_rms_norm` | `skip_rms_norm_kernel.hip` |

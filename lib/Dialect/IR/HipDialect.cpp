@@ -1623,7 +1623,7 @@ LogicalResult SkipLayerNormOp::verify() {
         return emitOpError("expected the outputs to have the input shape");
     }
   }
-  if (inputType.getRank() >= 1) {
+  if (inputType.hasRank() && inputType.getRank() >= 1) {
     int64_t hidden = inputType.getDimSize(inputType.getRank() - 1);
     for (Value v : {getGamma(), getBeta(), getBias()}) {
       if (!v)

@@ -138,19 +138,29 @@ int wrap_skip_layer_norm(RuntimeState *state, void *input, void *skip,
       },
       state);
 
+  // The generated graph drops this return value, so a nonzero status also
+  // goes to the device error flag, which inference_compute reads after the
+  // stream sync. Otherwise a rejected call leaves the output unwritten and
+  // the inference reports success.
+  auto finish = [&](int status) {
+    if (status != 0)
+      hipdnn_ep_state_set_error_flag(state, status);
+    return status;
+  };
+
   // A zero-size buffer may be null, so an empty input returns first.
   if (input_num_elements == 0)
     return 0;
   if (!state || !input || !skip || !gamma || !output) {
     RUNTIME_DEBUG_LOG("[REAL] wrap_skip_layer_norm: null required arg\n");
-    return -1;
+    return finish(-1);
   }
   if (gamma_num_elements <= 0 || input_num_elements % gamma_num_elements != 0) {
     fprintf(stderr,
             "[REAL] wrap_skip_layer_norm: input_num(%lld) not a multiple of "
             "gamma_num(%lld)\n",
             (long long)input_num_elements, (long long)gamma_num_elements);
-    return -1;
+    return finish(-1);
   }
   int hip_dtype;
   if (element_size_bytes == 2) {
@@ -162,7 +172,7 @@ int wrap_skip_layer_norm(RuntimeState *state, void *input, void *skip,
             "[REAL] wrap_skip_layer_norm: unsupported element_size=%lld "
             "(supported: 2=fp16, 4=fp32)\n",
             (long long)element_size_bytes);
-    return -1;
+    return finish(-1);
   }
 
   if (skip_num_elements <= 0 || skip_num_elements % gamma_num_elements != 0 ||
@@ -172,7 +182,7 @@ int wrap_skip_layer_norm(RuntimeState *state, void *input, void *skip,
             "input_num(%lld) in rows of %lld\n",
             (long long)skip_num_elements, (long long)input_num_elements,
             (long long)gamma_num_elements);
-    return -1;
+    return finish(-1);
   }
 
   int64_t outer = input_num_elements / gamma_num_elements;
@@ -186,7 +196,7 @@ int wrap_skip_layer_norm(RuntimeState *state, void *input, void *skip,
       bias ? "yes" : "null", input_skip_bias_sum ? "yes" : "null");
 
   void *stream = hipdnn_ep_state_get_stream(state);
-  return hip_skip_layer_norm(stream, input, skip, gamma, beta, bias, output,
+  return finish(hip_skip_layer_norm(stream, input, skip, gamma, beta, bias, output,
                              input_skip_bias_sum, outer, skip_rows,
-                             gamma_num_elements, epsilon, round_sum, hip_dtype);
+                             gamma_num_elements, epsilon, round_sum, hip_dtype));
 }
