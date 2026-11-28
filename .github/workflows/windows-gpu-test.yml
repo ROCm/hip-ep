@@ -518,6 +518,58 @@ jobs:
           exit $failed
 
       # -----------------------------------------------------------------------
+      # MIGraphX backend smoke test (docs/design/migraphx-backend.md): each
+      # model must route to the hipep_migraphx plugin (asserted from the
+      # "hip-ep backend=" log line) and run with CPU fallback disabled; the
+      # outputs are then compared with ORT CPU. elu_two_io uses the default
+      # gpu_backend=auto: HIP has no Elu converter, so auto must pick MIGraphX.
+      # -----------------------------------------------------------------------
+      - name: Run MIGraphX backend smoke test (GPU)
+        if: ${{ !inputs.docs_only && always() }}
+        timeout-minutes: 10
+        shell: pwsh
+        run: |
+          $bin = "$PWD\gpu-test-package\bin"
+          $models = "$PWD\gpu-test-package\models"
+          if (-not (Test-Path "$bin\hipep_migraphx.dll")) {
+            Write-Host "[SKIP] hipep_migraphx.dll not in gpu-test-package"
+            exit 0
+          }
+          $env:PATH = "$bin;$env:PATH"
+          $env:MORPHIZEN_EP_LIB = "$bin\hipgpu.dll"
+          $cases = @(
+            @{ Model = 'two_layer_conv'; Backend = 'migraphx' },
+            @{ Model = 'elu_two_io'; Backend = 'auto' }
+          )
+          $failed = 0
+          Push-Location $bin
+          foreach ($c in $cases) {
+            $name = $c.Model
+            Write-Host "=== MIGraphX smoke: $name gpu_backend=$($c.Backend) ==="
+            Remove-Item -Recurse -Force "${name}_o_dump", "${name}_cpu_o_dump" -ErrorAction SilentlyContinue
+            $log = & .\hip-onnx-runner.exe -m "$models\$name.onnx" -d 2 -s 42 --log-level 1 `
+              --provider-options "gpu_backend=$($c.Backend)" 2>&1 | Out-String
+            $ep_rc = $LASTEXITCODE
+            $route = $log -split "`n" | Select-String 'hip-ep backend=' | Select-Object -First 1
+            Write-Host "routing: $route"
+            if ($ep_rc -ne 0 -or "$route" -notmatch 'backend=migraphx ') {
+              Write-Host $log
+              Write-Host "[ERROR] $name did not run on the MIGraphX backend (exit $ep_rc)"
+              $failed = 1
+              continue
+            }
+            & .\hip-onnx-runner.exe -m "$models\$name.onnx" -d 2 -s 42 -n | Out-Null
+            if ($LASTEXITCODE -ne 0) {
+              Write-Host "[ERROR] $name CPU reference run failed"
+              $failed = 1
+              continue
+            }
+            & .\hip-onnx-runner.exe -L "${name}_o_dump,${name}_cpu_o_dump"
+          }
+          Pop-Location
+          exit $failed
+
+      # -----------------------------------------------------------------------
       # L2 accuracy test: compare MorphiZen EP vs CPU output for each model
       # in l2-test-models/. Skipped gracefully when directory does not exist.
       # -----------------------------------------------------------------------

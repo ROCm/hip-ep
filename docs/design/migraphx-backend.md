@@ -127,6 +127,10 @@ python build.py ... --cmake_extra_defines HIPDNN_EP_ENABLE_MIGRAPHX=ON \
 needs `find_package(migraphx)`. With the option off nothing about the build
 changes; `libhipgpu` never links MIGraphX either way.
 
+Windows CI (`windows-build-real.yml`) builds the plugin against the
+`migraphx_windows` SDK from `cmake/deps.txt`, the same SDK the amdgpu-ep build
+uses, so the MIGraphX runtime DLLs already in `gpu-test-package` match it.
+
 ## 6. Decisions and deviations from the execution plan
 
 | Topic | Decision | Reason |
@@ -150,8 +154,9 @@ changes; `libhipgpu` never links MIGraphX either way.
 - **Accuracy and performance gates** (planned: cosine ≥ 0.999 and
   `allclose(atol=1e-3, rtol=1e-3)` against ORT CPU; MIGraphX path P50 within 5%
   of standalone MIGraphX). Not enforced by tests yet.
-- **Packaging and CI**: shipping the plugin and MIGraphX runtime libraries in
-  the wheel; a CI job with `HIPDNN_EP_ENABLE_MIGRAPHX=ON`.
+- **Packaging**: shipping the plugin and MIGraphX runtime libraries in the
+  wheel, and a Linux CI build with `HIPDNN_EP_ENABLE_MIGRAPHX=ON` (Windows CI
+  builds and smoke-tests it; see section 8).
 - **Coexistence** of the HIP and MIGraphX runtimes (LLVM, COMGR) in one process
   must be checked on hardware.
 
@@ -163,6 +168,7 @@ changes; `libhipgpu` never links MIGraphX either way.
 | `MlirE2ETest.InvalidGpuBackendFailsSession` | No (mock) | A misspelt value fails session creation and names `gpu_backend` |
 | `MlirE2ETest.MigraphxWithoutPluginClaimsNothing` | No (mock) | `gpu_backend=migraphx` never falls back to HIP |
 | `MlirE2ETest.TwoLayerConvSession` | No (mock) | Default `auto` still routes a HIP-supported graph to HIP |
+| CI step "Run MIGraphX backend smoke test (GPU)" (`windows-gpu-test.yml`) | Yes (Strix Halo runner) | Plugin loads and runs on real hardware: `two_layer_conv` with `gpu_backend=migraphx` and `elu_two_io` with `auto` must log `backend=migraphx`; outputs are compared with ORT CPU (L2 printed, not gated) |
 | `MigraphxMockE2ETest` (`backend-mlir-compiler/test/test_e2e_migraphx_mock.cpp`) | No (mock runtime + mock plugin) | Whole-graph claim and input/output binding; `auto` picks MIGraphX only when HIP fails; `hip` never uses MIGraphX; each eligibility rule on a real ORT graph; in-memory sessions; CPU fallback unchanged; compile failure, output-count mismatch, run failure, EPContext rejection |
 
 `MigraphxMockE2ETest` loads `mock_migraphx_plugin.cpp`, which implements the
