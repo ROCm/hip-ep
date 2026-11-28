@@ -196,7 +196,7 @@ int wrap_skip_layer_norm(RuntimeState *state, void *input, void *skip,
       bias ? "yes" : "null", input_skip_bias_sum ? "yes" : "null");
 
   void *stream = hipdnn_ep_state_get_stream(state);
-  return finish(hip_skip_layer_norm(stream, input, skip, gamma, beta, bias, output,
-                             input_skip_bias_sum, outer, skip_rows,
-                             gamma_num_elements, epsilon, round_sum, hip_dtype));
+  return finish(hip_skip_layer_norm(
+      stream, input, skip, gamma, beta, bias, output, input_skip_bias_sum,
+      outer, skip_rows, gamma_num_elements, epsilon, round_sum, hip_dtype));
 }
