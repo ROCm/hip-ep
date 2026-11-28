@@ -2273,6 +2273,11 @@ int wrap_cumsum(RuntimeState *state, void *x, void *axis, void *y,
                 const int64_t *data_shape, int64_t data_rank,
                 int64_t num_elements, int64_t data_type, int64_t axis_dtype,
                 int64_t exclusive, int64_t reverse);
+// wrap_cumsum with a compile-time axis passed by value: no readback.
+int wrap_cumsum_static(RuntimeState *state, void *x, void *y,
+                       const int64_t *data_shape, int64_t data_rank,
+                       int64_t num_elements, int64_t data_type, int64_t axis,
+                       int64_t exclusive, int64_t reverse);
 
 // Pad operation wrapper (constant / reflect / edge / wrap modes).
 // pads:           int64 1-D tensor [2 * num_axes]

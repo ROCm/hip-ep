@@ -2992,6 +2992,22 @@ int wrap_cumsum(RuntimeState *state, void *x, void *axis, void *y,
   return 0;
 }
 
+int wrap_cumsum_static(RuntimeState *state, void *x, void *y,
+                       const int64_t *data_shape, int64_t data_rank,
+                       int64_t num_elements, int64_t data_type, int64_t axis,
+                       int64_t exclusive, int64_t reverse) {
+  if (!state) {
+    fprintf(stderr, "Invalid state in wrap_cumsum_static\n");
+    return -1;
+  }
+  MOCK_PRINT("[MOCK] wrap_cumsum_static(data_rank=%lld, num_elements=%lld, "
+             "data_type=%s(%lld), axis=%lld, exclusive=%lld, reverse=%lld)\n",
+             (long long)data_rank, (long long)num_elements,
+             hipdnn_ep_datatype_name(data_type), (long long)data_type,
+             (long long)axis, (long long)exclusive, (long long)reverse);
+  return 0;
+}
+
 int wrap_pad(RuntimeState *state, void *data, void *pads, void *constant_value,
              void *axes, void *output, const int64_t *data_shape,
              int64_t data_rank, const int64_t *output_shape,

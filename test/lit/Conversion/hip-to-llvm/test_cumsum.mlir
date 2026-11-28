@@ -63,4 +63,24 @@ module {
     // CHECK: llvm.call @wrap_cumsum({{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64, i64) -> i32
     return
   }
+
+  // A compile-time axis is passed by value to wrap_cumsum_static, which
+  // takes no axis pointer, so the runtime never reads `axis` back:
+  //   (state, x, y, x_shape_ptr, x_rank, num_elements, data_type, axis,
+  //    exclusive, reverse) -> i32.
+  func.func @cumsum_static_axis(
+      %ctx: !hip.context,
+      %x: memref<?xi32, 1>,
+      %axis: memref<i64, 1>,
+      %y: memref<?xi32, 1>) {
+    // CHECK-LABEL: llvm.func @cumsum_static_axis
+
+    hip.cumsum(%ctx) ins(%x, %axis : memref<?xi32, 1>, memref<i64, 1>)
+                     outs(%y : memref<?xi32, 1>) {static_axis = 0 : i64}
+
+    // CHECK: %[[AXIS:.*]] = llvm.mlir.constant(0 : i64) : i64
+    // CHECK: llvm.call @wrap_cumsum_static({{.*}}, %[[AXIS]], {{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64, i64) -> i32
+    // CHECK-NOT: llvm.call @wrap_cumsum(
+    return
+  }
 }
