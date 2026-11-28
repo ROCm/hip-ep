@@ -105,7 +105,8 @@ refuses to load an artifact whose recorded value differs from the current one;
 delete the cache and recompile after changing GPUs, or toggling
 `HIPDNN_EP_ROCMLIR`, `HIP_ROCMLIR_SKIP_BENCHMARKING`,
 `HIPDNN_EP_ROCMLIR_AUTOTUNE`, `HIPDNN_EP_ROCMLIR_NO_ATTENTION`, or
-`HIPDNN_EP_ROCMLIR_ATTENTION_F32_MIN_SCORE_BYTES`. Compilation
+`HIPDNN_EP_ROCMLIR_ATTENTION_F32_MIN_SCORE_BYTES`, or
+`HIPDNN_EP_MHA_DECOMPOSE_PREFILL_MIN_SCORES`. Compilation
 fails outright if autotune is on but no HIP device could be reached, so the
 suffix never claims tuning that did not happen.
 

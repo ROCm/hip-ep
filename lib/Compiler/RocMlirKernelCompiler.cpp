@@ -419,6 +419,24 @@ int64_t resolveRocMlirAttentionF32MinScoreBytes(StringRef arch) {
   return resolveRocMlirL2CacheBytes();
 }
 
+int64_t resolveRocMlirMhaPrefillMinScores() {
+  // Without the attention merge the split would write the whole score matrix
+  // to memory, which the runtime flash kernel avoids.
+  if (hip_env_is_on("HIPDNN_EP_ROCMLIR_NO_ATTENTION"))
+    return 0;
+  std::string env = hip_get_env("HIPDNN_EP_MHA_DECOMPOSE_PREFILL_MIN_SCORES");
+  if (!env.empty()) {
+    int64_t scores = 0;
+    if (!StringRef(env).getAsInteger(10, scores) && scores >= 0)
+      return scores;
+    llvm::errs() << "warning: ignoring "
+                    "HIPDNN_EP_MHA_DECOMPOSE_PREFILL_MIN_SCORES='"
+                 << env << "' (expected a score count)\n";
+  }
+  // 4096 x 4096 scores per head.
+  return int64_t(1) << 24;
+}
+
 void setRocMlirAttentionOptions(FuseRocMlirAnchorPassOptions &options) {
   options.attention = !hip_env_is_on("HIPDNN_EP_ROCMLIR_NO_ATTENTION");
   options.attentionF32MinScoreBytes =

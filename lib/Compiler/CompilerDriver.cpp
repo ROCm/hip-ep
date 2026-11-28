@@ -162,6 +162,10 @@ std::string rocMlirArtifactTarget() {
               mlir::hip::resolveRocMlirAttentionF32MinScoreBytes(
                   mlir::hip::resolveRocMlirArch()))
         target += "-f32=" + std::to_string(f32MinBytes);
+      // Which f16 prefills were split into this attention kernel instead of
+      // the runtime flash kernel.
+      if (int64_t mhaMinScores = mlir::hip::resolveRocMlirMhaPrefillMinScores())
+        target += "-mha=" + std::to_string(mhaMinScores);
     }
     return target;
   }
@@ -487,9 +491,12 @@ bool CompilerDriver::runMLIRPasses(
           mlir::hip::createDecomposeConvTransposePass());
       // rocMLIR never sees hip.multi_head_attention: HipToTosa's converter
       // runs only inside an outlined kernel, and this op is not an anchor.
-      // Split the static separate-QKV form into matmuls first.
+      // Split the static separate-QKV form into matmuls first. A large f16
+      // prefill is split too, so it becomes one rocMLIR attention kernel.
+      mlir::hip::DecomposeMultiHeadAttentionPassOptions mhaOpts;
+      mhaOpts.prefillMinScores = mlir::hip::resolveRocMlirMhaPrefillMinScores();
       headPm.addNestedPass<mlir::func::FuncOp>(
-          mlir::hip::createDecomposeMultiHeadAttentionPass());
+          mlir::hip::createDecomposeMultiHeadAttentionPass(mhaOpts));
       headPm.addPass(mlir::createCanonicalizerPass());
       mlir::hip::FuseRocMlirAnchorPassOptions fuseOpts;
       fuseOpts.arch = mlir::hip::resolveRocMlirArch();

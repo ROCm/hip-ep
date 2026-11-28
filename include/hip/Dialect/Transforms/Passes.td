@@ -398,10 +398,22 @@ def DecomposeMultiHeadAttentionPass
     only a byte size and would read bf16 as f16. An f16
     prefill (query sequence longer than one, value head dim matching query,
     padded head dim at most 256) stays on hip.multi_head_attention: wave32
-    runs it as flash attention and this pass cannot see the device. Packed
+    runs it as flash attention and this pass cannot see the device. The
+    prefill-min-scores option lifts that for a large score matrix: an f16
+    prefill whose query sequence times key sequence reaches the option is
+    split too, so the fusion can merge it into one rocMLIR attention kernel
+    instead of the runtime flash kernel. Packed
     QKV, bias, masks, past key or value, causal masking, dynamic shapes, and
     any other float type stay on that runtime kernel too.
   }];
+  let options = [
+    Option<"prefillMinScores", "prefill-min-scores", "int64_t",
+           /*default=*/"0",
+           "An f16 prefill (query sequence longer than one, padded head dim at "
+           "most 256) is decomposed when its query sequence times its key "
+           "sequence is at least this many scores per head. 0 keeps every "
+           "f16 prefill on the runtime flash kernel.">
+  ];
   let dependentDialects = [
     "mlir::hip::HipDialect",
     "mlir::tensor::TensorDialect"

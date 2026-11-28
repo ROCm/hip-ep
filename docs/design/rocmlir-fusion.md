@@ -447,6 +447,18 @@ a lower bound and not a tuned threshold.
 A target that accelerates f32 lists it in `gemm-gemm-accel-types` and never
 reaches the cutoff. f16 and bf16 merge at every score size.
 
+An f16 `hip.multi_head_attention` with a query sequence above 1 normally stays
+on the runtime flash kernel, so it never reaches this merge.
+`hip-decompose-multi-head-attention` has a `prefill-min-scores` option: a static
+f16 prefill (value head dim equal to the query's, padded head dim at most 256)
+whose query sequence times key sequence is at least that many scores per head
+is split into the two matmuls and the softmax, and then merges here. The EP
+sets it to `HIPDNN_EP_MHA_DECOMPOSE_PREFILL_MIN_SCORES`, else 2^24 (4096 x
+4096). `0` keeps every f16 prefill on the runtime kernel, and so does
+`HIPDNN_EP_ROCMLIR_NO_ATTENTION=1`, since a split without the merge would write
+the score matrix to memory. The artifact target records the value as `-mha=<n>`
+after `+attention`.
+
 ## Options
 
 `arch`, `gemm-gemm-accel-types` and `attention-f32-min-score-bytes` describe

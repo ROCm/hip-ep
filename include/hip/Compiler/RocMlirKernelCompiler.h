@@ -103,6 +103,15 @@ int64_t resolveRocMlirL2CacheBytes();
 // records the value.
 int64_t resolveRocMlirAttentionF32MinScoreBytes(StringRef arch);
 
+// The prefill-min-scores option of hip-decompose-multi-head-attention: an f16
+// prefill whose query sequence times key sequence reaches it is split so the
+// fusion forms one rocMLIR attention kernel instead of the runtime flash
+// kernel. HIPDNN_EP_MHA_DECOMPOSE_PREFILL_MIN_SCORES overrides the default
+// (1 << 24); 0 keeps every f16 prefill on the runtime kernel, which is also
+// the result under HIPDNN_EP_ROCMLIR_NO_ATTENTION. rocMlirArtifactTarget
+// records the value.
+int64_t resolveRocMlirMhaPrefillMinScores();
+
 // The attention options of the rocMLIR fusion, shared by CompilerDriver and
 // hip-rocmlir-compiler so both form the same kernels for the same target:
 // HIPDNN_EP_ROCMLIR_NO_ATTENTION=1 keeps attention as two gemm kernels and a

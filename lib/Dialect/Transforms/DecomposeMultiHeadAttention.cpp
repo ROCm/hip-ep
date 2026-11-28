@@ -60,7 +60,11 @@ Value transposeTensor(PatternRewriter &rewriter, Location loc, Value ctx,
 class DecomposeMultiHeadAttention
     : public OpRewritePattern<MultiHeadAttentionOp> {
 public:
-  using OpRewritePattern::OpRewritePattern;
+  // prefillMinScores: an f16 prefill whose query sequence times key sequence
+  // reaches it is decomposed instead of staying on the runtime flash kernel.
+  // 0 keeps every f16 prefill on the runtime kernel.
+  DecomposeMultiHeadAttention(MLIRContext *ctx, int64_t prefillMinScores)
+      : OpRewritePattern(ctx), prefillMinScores(prefillMinScores) {}
 
   LogicalResult matchAndRewrite(MultiHeadAttentionOp op,
                                 PatternRewriter &rewriter) const override {
@@ -124,12 +128,19 @@ public:
     // multiple of 16 (the kernel rejects a padded dim above 256). Wave32 takes
     // that kernel and never writes the score matrix; wave64 keeps the runtime
     // score GEMM. This pass cannot see the device, so decomposing those shapes
-    // would drop the flash path. Decode and a wider head stay eligible.
+    // would drop the flash path. Decode and a wider head stay eligible, and
+    // so does a prefill whose score matrix is large enough (prefillMinScores):
+    // there the fusion keeps the scores on chip in one rocMLIR attention
+    // kernel, which beats the runtime flash kernel.
     int64_t paddedHeadDim = ((headDim + 15) / 16) * 16;
     if (elementType.isF16() && seqQ > 1 && headDimV == headDim &&
-        paddedHeadDim <= 256)
-      return rewriter.notifyMatchFailure(
-          op, "f16 prefill stays on the runtime flash path");
+        paddedHeadDim <= 256) {
+      bool largeScores = prefillMinScores > 0 && seqKv > 0 &&
+                         seqQ >= (prefillMinScores + seqKv - 1) / seqKv;
+      if (!largeScores)
+        return rewriter.notifyMatchFailure(
+            op, "f16 prefill stays on the runtime flash path");
+    }
 
     Location loc = op.getLoc();
     Value ctx = op.getCtx();
@@ -192,6 +203,9 @@ public:
     rewriter.replaceOp(op, output);
     return success();
   }
+
+private:
+  int64_t prefillMinScores;
 };
 
 static bool isBf16(Type type) {
@@ -223,9 +237,12 @@ static bool rejectBf16Attention(Operation *root) {
 struct DecomposeMultiHeadAttentionPass
     : public impl::DecomposeMultiHeadAttentionPassBase<
           DecomposeMultiHeadAttentionPass> {
+  using impl::DecomposeMultiHeadAttentionPassBase<
+      DecomposeMultiHeadAttentionPass>::DecomposeMultiHeadAttentionPassBase;
+
   void runOnOperation() override {
     RewritePatternSet patterns(&getContext());
-    patterns.add<DecomposeMultiHeadAttention>(&getContext());
+    patterns.add<DecomposeMultiHeadAttention>(&getContext(), prefillMinScores);
     if (failed(applyPatternsGreedily(getOperation(), std::move(patterns))) ||
         rejectBf16Attention(getOperation()))
       signalPassFailure();
