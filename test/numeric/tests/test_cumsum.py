@@ -95,6 +95,19 @@ class TestCumSum:
         actual, expected = model_runner.run_sample(model, [x])
         compare_outputs(actual, expected, atol=0)
 
+    @pytest.mark.parametrize("axis_type", [np.int32, np.int64])
+    def test_cumsum_runtime_axis(self, model_runner, axis_type):
+        x_type = np_to_onnx_type(np.int64)
+        X = helper.make_tensor_value_info("X", x_type, [2, 3])
+        axis = helper.make_tensor_value_info("axis", np_to_onnx_type(axis_type), [])
+        Y = helper.make_tensor_value_info("Y", x_type, [2, 3])
+        node = helper.make_node("CumSum", ["X", "axis"], ["Y"], exclusive=1, reverse=1)
+        model = make_model_from_nodes([node], [X, axis], [Y])
+        x = np.arange(6, dtype=np.int64).reshape(2, 3)
+        for axis_value in (0, -1):
+            actual, expected = model_runner.run_sample(model, [x, np.array(axis_value, dtype=axis_type)])
+            compare_outputs(actual, expected, atol=0)
+
     @pytest.mark.parametrize("exclusive", [0, 1])
     @pytest.mark.parametrize("reverse", [0, 1])
     @pytest.mark.parametrize(
