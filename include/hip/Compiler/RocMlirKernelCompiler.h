@@ -97,7 +97,7 @@ struct RocMlirEmbedOptions {
 // The GPU the kernels run on: the calling thread's current HIP device, which
 // is the one the runtime dispatches to.
 struct RocMlirDevice {
-  std::string arch;  // gcnArchName without target features ("gfx1151")
+  std::string arch;         // gcnArchName without target features ("gfx1151")
   int64_t numCU = 0;        // multiProcessorCount (WGPs on RDNA)
   int64_t l2CacheBytes = 0; // l2CacheSize
 };
