@@ -15,8 +15,8 @@ The files are byte-identical to upstream except for one local patch,
 `include/migraphx/kernels/winograd_conv.hpp`:
 
 - `MIGRAPHX_WINOGRAD_X_GUARD_BYTES` (default 0, which keeps the upstream
-  behaviour) is defined before `winograd_conv_f23_wmma`, with a `static_assert`
-  that it is a multiple of 16.
+  behaviour) is defined above the doc comment of `winograd_conv_f23_wmma`,
+  with a `static_assert` that it is 0, or even and at least 4.
 - `x_data` starts that many bytes before `x.data()` and `x_byte_count` adds
   twice that many, so the input buffer descriptor covers a guard on each side.
 - `hw_off` adds the guard, so every in-bounds input offset moves with the base.
@@ -24,6 +24,8 @@ The files are byte-identical to upstream except for one local patch,
 hip-ep's generated kernel source defines the guard as 16 bytes, so the vector
 loads at the first and last tile rows, which reach up to 2 bytes before and 4
 bytes after the input, stay inside the descriptor range instead of returning 0.
+Any even guard of at least 4 bytes would do (load addresses do not change with
+it); 16 is a round margin.
 The memory around the input must be readable; see "Guard bytes" in
 `docs/design/winograd-conv.md`.
 

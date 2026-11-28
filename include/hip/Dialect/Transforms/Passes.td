@@ -557,6 +557,10 @@ def WinogradGuardInputsPass
     memref.dealloc %tmp
     ```
 
+    Convs that read the same input value share one copy (made before the
+    first, freed after the last) unless an op between them may write that
+    buffer, in which case the later conv gets its own copy.
+
     A guarded conv outside the entry block is an error (hip-pool-allocs only
     pools the entry block); the pass checks all convs before rewriting any.
     Ops with `input_guard_bytes = 0` are untouched.

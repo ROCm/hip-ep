@@ -23,6 +23,7 @@
 #include "hip/Dialect/IR/HipConstantData.h"
 #include "hip/Dialect/IR/HipDialect.h"
 #include "hip/Dialect/Transforms/Passes.h"
+#include "hip/artifact_abi.h"
 
 #include <mlir/Dialect/Func/IR/FuncOps.h>
 #include <mlir/Dialect/Tensor/IR/Tensor.h>
@@ -115,8 +116,9 @@ bool isEligible(ConvOp conv) {
   if (!func || conv->getBlock() != &func.getBody().front())
     return false;
   // The kernel addresses its input with 32-bit byte offsets, and the
-  // descriptor range includes 16 guard bytes on each side.
-  if (input.getNumElements() * 2 + 2 * 16 >= (int64_t{1} << 31))
+  // descriptor range includes the guard bytes on each side.
+  if (input.getNumElements() * 2 + 2 * hipdnn::abi::kWinogradInputGuardBytes >=
+      (int64_t{1} << 31))
     return false;
   ArrayRef<int64_t> x = input.getShape(), w = weights.getShape();
   return isProfitable(x[1], w[0], x[2], x[3]);

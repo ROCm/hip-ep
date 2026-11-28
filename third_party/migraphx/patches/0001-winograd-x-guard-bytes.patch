@@ -1,11 +1,11 @@
 diff --git a/src/targets/gpu/kernels/include/migraphx/kernels/winograd_conv.hpp b/src/targets/gpu/kernels/include/migraphx/kernels/winograd_conv.hpp
-index fbcce6e45..2f93583d6 100644
+index fbcce6e45..4f4d91900 100644
 --- a/src/targets/gpu/kernels/include/migraphx/kernels/winograd_conv.hpp
 +++ b/src/targets/gpu/kernels/include/migraphx/kernels/winograd_conv.hpp
-@@ -310,6 +310,18 @@ __device__ inline void winograd_input_transform_f23_vec(const array<T, 16>& d, a
- // codegen passes that wider type here so we feed `f` the fp32 accumulator
- // directly instead of round-tripping it through half. The final store still
- // uses the actual output type (`f` converts to it).
+@@ -288,6 +288,21 @@ __device__ inline void winograd_input_transform_f23_vec(const array<T, 16>& d, a
+     });
+ }
+ 
 +// Guard bytes around the X buffer descriptor. The F(2x2, 3x3) tiles start at
 +// (h, w) = (-1, -1), so the first tile's vector loads begin up to 2 bytes
 +// before x.data(), and the last tile's loads end up to 4 bytes past the
@@ -13,26 +13,28 @@ index fbcce6e45..2f93583d6 100644
 +// for all lanes instead of only the masked out-of-bounds columns. A non-zero
 +// value widens the descriptor by this many bytes on both sides so every
 +// in-bounds load stays inside it; the caller must then make sure that much
-+// memory around X is readable. 0 keeps the upstream behaviour.
++// memory around X is readable. 0 keeps the upstream behaviour. The base moves
++// back and every offset forward by the same amount, so load addresses (and
++// their alignment) do not change; a non-zero value only has to cover the
++// 4-byte overrun and be whole halves.
 +#ifndef MIGRAPHX_WINOGRAD_X_GUARD_BYTES
 +#define MIGRAPHX_WINOGRAD_X_GUARD_BYTES 0
 +#endif
 +
- template <index_int NW,
-           index_int CB,
-           index_int KW,
-@@ -328,6 +340,10 @@ __device__ void winograd_conv_f23_wmma(F f, Output output, Input x, Weights u, I
+ // WMMA-based winograd F(2x2, 3x3) kernel for gfx12 wave32.
+ //
+ // Per WMMA call (16x16x16 fp16 -> fp32):
+@@ -328,6 +343,9 @@ __device__ void winograd_conv_f23_wmma(F f, Output output, Input x, Weights u, I
  {
      static_assert(CB % 16 == 0, "CB must be a multiple of WMMA K (16)");
      static_assert(KW >= 1, "KW must be >= 1");
 +    constexpr int32_t x_guard = MIGRAPHX_WINOGRAD_X_GUARD_BYTES;
-+    // A multiple of 16 keeps the NHWC b128 loads aligned.
-+    static_assert(x_guard >= 0 and x_guard % 16 == 0,
-+                  "MIGRAPHX_WINOGRAD_X_GUARD_BYTES must be a non-negative multiple of 16");
++    static_assert(x_guard == 0 or (x_guard >= 4 and x_guard % 2 == 0),
++                  "MIGRAPHX_WINOGRAD_X_GUARD_BYTES must be 0, or even and at least 4");
      static_assert(SK >= 1 and SK <= NW and (NW % SK) == 0, "SK must divide NW evenly");
      // FE = fold-at-end: all 16 M_wp accumulators stay live across the cb loop
      // (128 VGPRs), so the y budget for KW > 1 cannot also fit.
-@@ -458,8 +474,9 @@ __device__ void winograd_conv_f23_wmma(F f, Output output, Input x, Weights u, I
+@@ -458,8 +476,9 @@ __device__ void winograd_conv_f23_wmma(F f, Output output, Input x, Weights u, I
      // Buffer descriptors for X (input) and U (weights). raw_buffer_load
      // returns 0 for OOB byte offsets so we don't need explicit bounds checks.
      const auto x_sh             = x_shape.strides;
@@ -44,7 +46,7 @@ index fbcce6e45..2f93583d6 100644
      auto x_rsrc                 = make_oob_buffer_rsrc(x_data, x_byte_count);
  
      const auto* u_data = u.data();
-@@ -507,7 +524,7 @@ __device__ void winograd_conv_f23_wmma(F f, Output output, Input x, Weights u, I
+@@ -507,7 +526,7 @@ __device__ void winograd_conv_f23_wmma(F f, Output output, Input x, Weights u, I
      const int v_i1       = static_cast<int>(in_h) - h0;
      const int v_j0       = -w0;
      const int v_j1       = static_cast<int>(in_w) - w0;

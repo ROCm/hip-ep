@@ -23,6 +23,11 @@
 //   hip.winograd_conv(%ctx) ins(%tmp, ...) ...
 //   memref.dealloc %tmp
 //
+// Convs that read the same input value share one copy, made before the first
+// of them and freed after the last, as long as nothing between them may write
+// that buffer; otherwise a later conv gets a fresh copy so it never reads
+// stale data.
+//
 // Run after hip-promote-strided-operands (whose copies are already pooled
 // allocs) and before hip-pool-allocs, so the copy becomes a pool view.
 // HipToLLVM rejects a guarded input that is not a pool view, so a missed case
@@ -36,7 +41,10 @@
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/IR/BuiltinTypes.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/Interfaces/ViewLikeInterface.h"
+
+#include "llvm/ADT/DenseMap.h"
 
 #include "llvm/ADT/Statistic.h"
 #include "llvm/Support/Debug.h"
@@ -73,6 +81,36 @@ bool isPoolBacked(Value value, Block &entry) {
   return alloc && alloc->getBlock() == &entry;
 }
 
+/// True when an op strictly between \p from and \p to (both in one block,
+/// \p from first) may write the buffer rooted at \p root. An op with unknown
+/// effects, or a write that names no value, counts as a write, so sharing a
+/// copy is only ever skipped, never wrong.
+bool mayWriteBetween(Operation *from, Operation *to, Value root) {
+  for (Operation *op = from->getNextNode(); op != to; op = op->getNextNode()) {
+    if (isMemoryEffectFree(op))
+      continue;
+    auto effects = dyn_cast<MemoryEffectOpInterface>(op);
+    if (!effects)
+      return true;
+    SmallVector<MemoryEffects::EffectInstance> instances;
+    effects.getEffects(instances);
+    for (const MemoryEffects::EffectInstance &instance : instances) {
+      if (!isa<MemoryEffects::Write>(instance.getEffect()))
+        continue;
+      Value written = instance.getValue();
+      if (!written || viewRoot(written) == root)
+        return true;
+    }
+  }
+  return false;
+}
+
+/// Guarded convs that read one input value and share one pooled copy of it.
+struct CopyGroup {
+  Value source;
+  SmallVector<WinogradConvOp> convs;
+};
+
 struct WinogradGuardInputsPass
     : public impl::WinogradGuardInputsPassBase<WinogradGuardInputsPass> {
   void runOnOperation() override;
@@ -105,31 +143,56 @@ void WinogradGuardInputsPass::runOnOperation() {
   if (misplaced)
     return signalPassFailure();
 
+  // Group the convs to copy before rewriting anything. A conv joins the open
+  // group of its input value when nothing since that group's last conv may
+  // have written the buffer; otherwise it opens a new group. Keying on the
+  // conv's input value (not its view root) keeps the copy's shape and
+  // contents exactly what each conv reads.
+  SmallVector<CopyGroup> groups;
+  llvm::DenseMap<Value, size_t> openGroup;
   for (WinogradConvOp op : convs) {
-    OpOperand &input = op.getInputMutable();
-    if (isPoolBacked(input.get(), entry))
+    Value source = op.getInput();
+    if (isPoolBacked(source, entry))
       continue;
-    Value source = input.get();
+    auto it = openGroup.find(source);
+    if (it != openGroup.end() &&
+        !mayWriteBetween(groups[it->second].convs.back(), op,
+                         viewRoot(source))) {
+      groups[it->second].convs.push_back(op);
+      continue;
+    }
+    openGroup[source] = groups.size();
+    groups.push_back({source, {op}});
+  }
+
+  for (CopyGroup &group : groups) {
+    WinogradConvOp first = group.convs.front();
+    Value source = group.source;
     auto sourceType = cast<MemRefType>(source.getType());
     // The lowering passes the aligned pointer only, so the copy has identity
     // layout regardless of the source's.
     auto copyType = MemRefType::get(
         sourceType.getShape(), sourceType.getElementType(),
         MemRefLayoutAttrInterface{}, sourceType.getMemorySpace());
-    OpBuilder builder(op);
-    Location loc = op.getLoc();
+    // All convs are in the entry block, so a copy before the first dominates
+    // every later one.
+    OpBuilder builder(first);
+    Location loc = first.getLoc();
     SmallVector<Value> dynSizes;
     for (int64_t i : llvm::seq<int64_t>(sourceType.getRank()))
       if (sourceType.isDynamicDim(i))
         dynSizes.push_back(memref::DimOp::create(builder, loc, source, i));
     auto alloc = memref::AllocOp::create(builder, loc, copyType, dynSizes);
     memref::CopyOp::create(builder, loc, source, alloc.getResult());
-    input.set(alloc.getResult());
-    builder.setInsertionPointAfter(op);
+    for (WinogradConvOp op : group.convs)
+      op.getInputMutable().set(alloc.getResult());
+    builder.setInsertionPointAfter(group.convs.back());
     memref::DeallocOp::create(builder, loc, alloc.getResult());
     ++NumInputsCopied;
-    LLVM_DEBUG(llvm::dbgs() << "  copied " << sourceType << " input of "
-                            << op.getKernelName() << " into a pooled buffer\n");
+    LLVM_DEBUG(llvm::dbgs()
+               << "  copied " << sourceType << " input of "
+               << group.convs.size()
+               << " hip.winograd_conv op(s) into a pooled buffer\n");
   }
 }
 

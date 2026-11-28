@@ -52,9 +52,12 @@ Instead the vendored header has one local patch
 widens the input buffer descriptor by G bytes on each side and shifts every
 input offset by G, so those loads stay in range and the kernel's existing
 column masks zero the padding. The default 0 is the upstream behaviour; the
-generated source defines G = 16 (`kWinogradInputGuardBytes`), which covers the
-2 and 4 byte overruns and keeps the 16-byte vector loads of the NHWC path
-aligned. Out-of-bounds sentinel offsets still equal the end of the widened
+generated source defines G = 16 (`kWinogradInputGuardBytes`, in
+`include/hip/artifact_abi.h` so the runtime can check its pool slack against
+it). Because the base moves back by G and every offset forward by G, load
+addresses, and so their alignment, do not depend on G; it only has to cover
+the 2 and 4 byte overruns and be whole halves, so G >= 4 suffices and 16 is a
+round margin. Out-of-bounds sentinel offsets still equal the end of the widened
 range and read 0.
 
 The kernel may therefore read up to 16 bytes before and after its input, so
@@ -71,8 +74,9 @@ that memory must be mapped:
   it; unless that is a `memref.alloc` in the function's entry block, it copies
   the input into a fresh alloc, which pooling turns into a pool view. That
   covers graph inputs and loop-body arguments (func arguments), graph outputs
-  (`hip.alloc_output`), globals and host scratch; each such conv pays one
-  device copy of its input.
+  (`hip.alloc_output`), globals and host scratch. Convs that read the same
+  input value share one device copy, unless an op between them may write
+  that buffer.
 - `hip-winograd-conv` only rewrites convs in the function's entry block,
   since pooling only covers that block.
 - The HIP-to-LLVM lowering fails the compile when a conv with

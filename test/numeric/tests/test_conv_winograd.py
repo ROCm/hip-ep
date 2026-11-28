@@ -11,21 +11,24 @@ that alone consumes it, runs as one hip.winograd_conv kernel built for its
 shape. These cases cover each epilogue (bias + LeakyRelu, ReLU without a bias,
 bias alone), odd spatial sizes (partial 2x2 output tiles), a batch of two, an
 input channel count that is not a multiple of 16, and small images whose
-output has few tiles. The reference is the ORT
-CPU EP.
+output has few tiles. The reference is the ORT CPU EP.
 
 The kernel reads a few bytes before and after its input (guard bytes), so its
 input must live in a runtime memory pool. A graph input reaches the conv
 through a pooled copy; the pooled cases feed the conv from a Relu or an Add
 instead, so the conv reads a buffer the pool planner placed, possibly at
 either end of a pool. Those cases also check the corner output tiles, the
-ones a lost edge load would corrupt, element by element. One case also
-returns the conv input as a graph output (a runtime-owned buffer, copied). Winograd accumulates in fp32 through WMMA but transforms the input in
-fp16, so the tolerance is that of an fp16 conv.
+ones a lost edge load would corrupt, element by element, and that the conv
+was built as exactly one Winograd kernel. One case also returns the conv
+input as a graph output (a runtime-owned buffer, copied).
+
+Winograd accumulates in fp32 through WMMA but transforms the input in fp16,
+so the tolerance is that of an fp16 conv.
 """
 
 import itertools
 import os
+import re
 
 import numpy as np
 import pytest
@@ -148,6 +151,27 @@ def _make_pooled_model(n, in_c, out_c, h, w, pre, input_is_output=False, seed=11
     return make_model_from_nodes(nodes, [x], outputs, initializers=inits)
 
 
+# compileWinogradKernels logs one line per kernel it builds when
+# HIPDNN_EP_ROCMLIR_VERBOSE=1 (lib/Compiler/WinogradKernel.cpp). Without this
+# check a conv the gate rejected would run as an ordinary rocMLIR conv and the
+# guard-byte cases would pass without exercising the guard path.
+_WINOGRAD_BUILT = re.compile(r"\[winograd\] built hip_winograd_conv_\S+ for ")
+
+
+def _run_expecting_one_winograd(model_runner, monkeypatch, capfd, model, x):
+    """Run the sample with the verbose compiler log on and assert that exactly
+    one Winograd kernel was built for the model."""
+    monkeypatch.setenv("HIPDNN_EP_ROCMLIR_VERBOSE", "1")
+    capfd.readouterr()
+    actual, expected = model_runner.run_sample(model, [x])
+    out, err = capfd.readouterr()
+    built = _WINOGRAD_BUILT.findall(out + err)
+    assert len(built) == 1, (
+        f"expected one Winograd kernel build, the compiler log has {len(built)}"
+    )
+    return actual, expected
+
+
 def _check_corner_tiles(actual, expected, n, h, w, atol=2e-2):
     """Per-element check of the top-left 2x2 tile of image 0 and the
     bottom-right tiles of image n-1: the outputs whose input rows start
@@ -182,21 +206,27 @@ _POOLED_CASES = [
 
 class TestConvWinogradPooledInput:
     @pytest.mark.parametrize("n,in_c,h,w,pre", _POOLED_CASES)
-    def test_pooled_input(self, model_runner, n, in_c, h, w, pre):
+    def test_pooled_input(self, model_runner, monkeypatch, capfd, n, in_c, h, w, pre):
         out_c = 32
         model = _make_pooled_model(n, in_c, out_c, h, w, pre)
         rng = np.random.default_rng(321)
         x = rng.uniform(-1.0, 1.0, [n, in_c, h, w]).astype(np.float16)
-        actual, expected = model_runner.run_sample(model, [x])
+        actual, expected = _run_expecting_one_winograd(
+            model_runner, monkeypatch, capfd, model, x
+        )
         compare_outputs(actual, expected, atol=2e-2, rtol=2e-2, cos_threshold=0.999)
         _check_corner_tiles(actual[0], expected[0], n, h, w)
 
     @pytest.mark.parametrize("n,in_c,h,w", [(1, 24, 17, 19), (2, 16, 16, 16)])
-    def test_input_is_graph_output(self, model_runner, n, in_c, h, w):
+    def test_input_is_graph_output(
+        self, model_runner, monkeypatch, capfd, n, in_c, h, w
+    ):
         out_c = 32
         model = _make_pooled_model(n, in_c, out_c, h, w, "relu", input_is_output=True)
         rng = np.random.default_rng(654)
         x = rng.uniform(-1.0, 1.0, [n, in_c, h, w]).astype(np.float16)
-        actual, expected = model_runner.run_sample(model, [x])
+        actual, expected = _run_expecting_one_winograd(
+            model_runner, monkeypatch, capfd, model, x
+        )
         compare_outputs(actual, expected, atol=2e-2, rtol=2e-2, cos_threshold=0.999)
         _check_corner_tiles(actual[0], expected[0], n, h, w)

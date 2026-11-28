@@ -3,6 +3,7 @@
  * Licensed under the MIT License.
  */
 #include "debug_log.h"
+#include "hip/artifact_abi.h"
 #include "hip/init_config_abi.h"
 #include "hip/timing.h"
 #include "hip_cleanup.h"
@@ -231,14 +232,17 @@ hipError_t hipdnn_ep_state_device_free(RuntimeState *state, void *ptr) {
 namespace {
 // Readable slack before and after every memory-pool allocation. The Winograd
 // conv kernel (third_party/migraphx, MIGRAPHX_WINOGRAD_X_GUARD_BYTES) widens
-// its input buffer descriptor by 16 bytes on each side, and its edge vector
-// loads read up to 2 bytes before and 4 bytes after the input tensor. The
-// compiler only gives it pooled inputs (hip-winograd-guard-inputs), so the
-// slack keeps those loads inside allocated memory even for a buffer at either
-// end of a pool. Inside the pool such a load reads a neighbouring buffer,
+// its input buffer descriptor by hipdnn::abi::kWinogradInputGuardBytes (16)
+// on each side, and its edge vector loads read up to 2 bytes before and 4
+// bytes after the input tensor. The compiler only gives it pooled inputs
+// (hip-winograd-guard-inputs), so the slack keeps those loads inside
+// allocated memory even for a buffer at either end of a pool. Inside the pool such a load reads a neighbouring buffer,
 // which is harmless: the kernel masks the out-of-bounds columns. 256 bytes
 // keeps the pool base 256-byte aligned.
 constexpr size_t kPoolGuard = 256;
+static_assert(kPoolGuard >=
+                  static_cast<size_t>(hipdnn::abi::kWinogradInputGuardBytes),
+              "pool slack must cover the Winograd kernel's input guard bytes");
 
 // Allocates a pool of `size` usable bytes and returns its base, kPoolGuard
 // bytes past the start of the device allocation.

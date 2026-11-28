@@ -15,6 +15,8 @@
 #ifndef HIP_COMPILER_WINOGRADKERNEL_H
 #define HIP_COMPILER_WINOGRADKERNEL_H
 
+#include "hip/artifact_abi.h"
+
 #include <mlir/IR/BuiltinOps.h>
 #include <mlir/Support/LogicalResult.h>
 
@@ -42,11 +44,14 @@ struct WinogradConfig {
 
 /// Bytes before and after the input that the generated kernel may read
 /// (MIGRAPHX_WINOGRAD_X_GUARD_BYTES in its source). The kernel's edge loads
-/// reach at most 2 bytes before and 4 bytes after the input; 16 keeps its
-/// 16-byte vector loads aligned. compileWinogradKernels stores it as the
-/// op's input_guard_bytes. It must not exceed the runtime's pool slack
-/// (kPoolGuard in lib/Runtime/hipdnn_ep_runtime_state.cpp).
-inline constexpr int64_t kWinogradInputGuardBytes = 16;
+/// reach at most 2 bytes before and 4 bytes after the input, so it must be
+/// at least 4; 16 is a round margin. The guard only shifts the descriptor
+/// base and every offset by the same amount, so load alignment does not
+/// depend on it. compileWinogradKernels stores it as the op's
+/// input_guard_bytes. The value lives in hip/artifact_abi.h so the runtime
+/// can check its pool slack against it.
+inline constexpr int64_t kWinogradInputGuardBytes =
+    hipdnn::abi::kWinogradInputGuardBytes;
 
 /// The configuration used for an [N, C, H, W] -> [N, K, H, W] conv.
 WinogradConfig chooseWinogradConfig(int64_t n, int64_t c, int64_t h, int64_t w,
