@@ -107,6 +107,17 @@ bool isEligible(ConvOp conv) {
   }
   if (isAbsorbedView(conv.getInput()))
     return false;
+  // The kernel reads a few bytes around its input, so the input must sit in
+  // a runtime pool (hip-winograd-guard-inputs). hip-pool-allocs only pools
+  // allocations in the function's entry block, so a conv in a nested region
+  // could not get a pooled copy of its input.
+  auto func = conv->getParentOfType<func::FuncOp>();
+  if (!func || conv->getBlock() != &func.getBody().front())
+    return false;
+  // The kernel addresses its input with 32-bit byte offsets, and the
+  // descriptor range includes 16 guard bytes on each side.
+  if (input.getNumElements() * 2 + 2 * 16 >= (int64_t{1} << 31))
+    return false;
   ArrayRef<int64_t> x = input.getShape(), w = weights.getShape();
   return isProfitable(x[1], w[0], x[2], x[3]);
 }

@@ -25,8 +25,10 @@
 // built on the first call and kept in the op state for the session.
 //
 // Kernel arguments, in order: input, filter store, bias (when present),
-// output; each a data pointer. Each call launches the conv kernel and then
-// `<name>_fixup` from the same code object, on the session stream.
+// output; each a data pointer. Each call launches the conv kernel on the
+// session stream. The kernel reads up to 16 bytes around the input; the
+// compiler only passes pooled inputs, and the runtime allocates every pool
+// with slack at both ends (kPoolGuard in hipdnn_ep_runtime_state.cpp).
 
 namespace {
 
@@ -35,7 +37,6 @@ struct WinogradConvState : OpStateT<WinogradConvState> {
   void *store = nullptr;
   hipModule_t module = nullptr;
   hipFunction_t main = nullptr;
-  hipFunction_t fixup = nullptr;
   ~WinogradConvState() {
     if (store)
       (void)hipdnn_ep_state_device_free(owner, store);
@@ -116,9 +117,6 @@ int wrap_winograd_conv(RuntimeState *state, int32_t op_state_slot,
     ws->store = store;
   }
 
-  // The code object holds the conv kernel and `<func_name>_fixup`, which
-  // recomputes the corner outputs the conv kernel's edge loads miss; see
-  // lib/Compiler/WinogradKernel.cpp.
   if (!ws->module) {
     hipModule_t module = nullptr;
     hipError_t err = hipModuleLoadData(&module, kernel_binary);
@@ -128,10 +126,7 @@ int wrap_winograd_conv(RuntimeState *state, int32_t op_state_slot,
               hipGetErrorString(err));
       return finish(-1);
     }
-    std::string fixupName = std::string(func_name) + "_fixup";
-    if (hipModuleGetFunction(&ws->main, module, func_name) != hipSuccess ||
-        hipModuleGetFunction(&ws->fixup, module, fixupName.c_str()) !=
-            hipSuccess) {
+    if (hipModuleGetFunction(&ws->main, module, func_name) != hipSuccess) {
       fprintf(stderr, "[REAL] wrap_winograd_conv: kernel '%s' not found\n",
               func_name);
       (void)hipModuleUnload(module);
@@ -155,13 +150,6 @@ int wrap_winograd_conv(RuntimeState *state, int32_t op_state_slot,
   const size_t size = n * sizeof(void *);
   hipError_t err =
       launch(ws->main, grid_size, block_size, kernargs, size, stream);
-  if (err == hipSuccess) {
-    // kFixupChannels output channels per 256-thread block; must match
-    // kFixupChannels in include/hip/Compiler/WinogradKernel.h.
-    constexpr int64_t kFixupBlock = 256, kFixupChannels = 16;
-    const int64_t fixupGrid = (K + kFixupChannels - 1) / kFixupChannels;
-    err = launch(ws->fixup, fixupGrid, kFixupBlock, kernargs, size, stream);
-  }
   if (err != hipSuccess) {
     fprintf(stderr, "[REAL] wrap_winograd_conv: launch of '%s' failed: %s\n",
             func_name, hipGetErrorString(err));

@@ -18,6 +18,8 @@
 // 8. big_small      - 512 -> 512 channels at 16x16 is gated out
 // 9. view_input     - a conv that reads a transpose is left to rocMLIR
 // 10. computed_filter - a filter that is not a constant is not eligible
+// 11. nested_region - a conv inside scf.if is not eligible (its input could
+//     not be pooled for the kernel's guard bytes)
 // ============================================================================
 
 // RUN: hip-mlir-opt %s --split-input-file --hip-winograd-conv | FileCheck %s
@@ -198,4 +200,26 @@ func.func @computed_filter(%ctx: !hip.context, %x: tensor<1x48x32x32xf16>,
       {kernel_shape = [3, 3], strides = [1, 1], pads = [1, 1, 1, 1],
        dilations = [1, 1], group = 1 : i64} : tensor<1x48x32x32xf16>
   return %c : tensor<1x48x32x32xf16>
+}
+
+// -----
+
+// CHECK-LABEL: func.func @nested_region
+// CHECK-NOT: hip.winograd_conv
+// CHECK: scf.if
+// CHECK: hip.conv
+func.func @nested_region(%ctx: !hip.context, %cond: i1,
+                         %x: tensor<1x48x32x32xf16>) -> tensor<1x48x32x32xf16> {
+  %w = hip.constant {value = dense<0.5> : tensor<48x48x3x3xf16>} : tensor<48x48x3x3xf16>
+  %r = scf.if %cond -> (tensor<1x48x32x32xf16>) {
+    %i0 = tensor.empty() : tensor<1x48x32x32xf16>
+    %c = hip.conv(%ctx) ins(%x, %w : tensor<1x48x32x32xf16>,
+        tensor<48x48x3x3xf16>) outs(%i0 : tensor<1x48x32x32xf16>)
+        {kernel_shape = [3, 3], strides = [1, 1], pads = [1, 1, 1, 1],
+         dilations = [1, 1], group = 1 : i64} : tensor<1x48x32x32xf16>
+    scf.yield %c : tensor<1x48x32x32xf16>
+  } else {
+    scf.yield %x : tensor<1x48x32x32xf16>
+  }
+  return %r : tensor<1x48x32x32xf16>
 }

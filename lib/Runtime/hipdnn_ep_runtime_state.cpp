@@ -229,6 +229,37 @@ hipError_t hipdnn_ep_state_device_free(RuntimeState *state, void *ptr) {
 }
 
 namespace {
+// Readable slack before and after every memory-pool allocation. The Winograd
+// conv kernel (third_party/migraphx, MIGRAPHX_WINOGRAD_X_GUARD_BYTES) widens
+// its input buffer descriptor by 16 bytes on each side, and its edge vector
+// loads read up to 2 bytes before and 4 bytes after the input tensor. The
+// compiler only gives it pooled inputs (hip-winograd-guard-inputs), so the
+// slack keeps those loads inside allocated memory even for a buffer at either
+// end of a pool. Inside the pool such a load reads a neighbouring buffer,
+// which is harmless: the kernel masks the out-of-bounds columns. 256 bytes
+// keeps the pool base 256-byte aligned.
+constexpr size_t kPoolGuard = 256;
+
+// Allocates a pool of `size` usable bytes and returns its base, kPoolGuard
+// bytes past the start of the device allocation.
+hipError_t pool_alloc(RuntimeState *state, void **base, size_t size) {
+  void *raw = nullptr;
+  const hipError_t err =
+      hipdnn_ep_state_device_alloc(state, &raw, size + 2 * kPoolGuard);
+  *base = err == hipSuccess ? static_cast<char *>(raw) + kPoolGuard : nullptr;
+  return err;
+}
+
+// Frees a pool base returned by pool_alloc.
+hipError_t pool_free(RuntimeState *state, void *base) {
+  if (!base)
+    return hipSuccess;
+  return hipdnn_ep_state_device_free(state,
+                                     static_cast<char *>(base) - kPoolGuard);
+}
+} // namespace
+
+namespace {
 void unmap_file(void *view, size_t size) {
 #ifdef _WIN32
   (void)size;
@@ -1216,7 +1247,7 @@ int hipdnn_ep_state_cleanup(RuntimeState *state) {
   if (state->pool_base) {
     for (int i = 0; i < state->num_pool_domains; ++i) {
       if (state->pool_base[i]) {
-        HIP_CLEANUP(hipdnn_ep_state_device_free(state, state->pool_base[i]));
+        HIP_CLEANUP(pool_free(state, state->pool_base[i]));
       }
     }
     free(state->pool_base);
@@ -1230,8 +1261,7 @@ int hipdnn_ep_state_cleanup(RuntimeState *state) {
   if (state->scan_pool_base) {
     for (int i = 0; i < state->num_scan_pool_domains; ++i) {
       if (state->scan_pool_base[i]) {
-        HIP_CLEANUP(
-            hipdnn_ep_state_device_free(state, state->scan_pool_base[i]));
+        HIP_CLEANUP(pool_free(state, state->scan_pool_base[i]));
       }
     }
     free(state->scan_pool_base);
@@ -1559,8 +1589,7 @@ int hipdnn_ep_pool_init(RuntimeState *state, size_t pool_size,
   // time. Multi-domain functions leave domains 1..N empty here; those are grown
   // on first hip.get_pool call (lazy init).
   if (pool_size > 0) {
-    if (hipdnn_ep_state_device_alloc(state, &state->pool_base[0], pool_size) !=
-        hipSuccess) {
+    if (pool_alloc(state, &state->pool_base[0], pool_size) != hipSuccess) {
       fprintf(stderr, "Failed to allocate memory pool of size %zu bytes\n",
               pool_size);
       return 2; // Pool allocation failed
@@ -1579,7 +1608,7 @@ int hipdnn_ep_pool_init(RuntimeState *state, size_t pool_size,
     if (!state->buffer_offsets) {
       fprintf(stderr, "Failed to allocate buffer offsets array\n");
       if (state->pool_base[0]) {
-        HIP_CLEANUP(hipdnn_ep_state_device_free(state, state->pool_base[0]));
+        HIP_CLEANUP(pool_free(state, state->pool_base[0]));
         state->pool_base[0] = nullptr;
       }
       return 1; // Allocation failed
@@ -1663,12 +1692,10 @@ void *hipdnn_ep_get_pool_base(RuntimeState *state, int domain_id,
           "hipdnn_ep_get_pool_base: growing pool[%d] %zu -> %zu bytes "
           "(rare; first time this large input shape was seen)\n",
           domain_id, state->pool_size[domain_id], needed_size);
-      HIP_CLEANUP(
-          hipdnn_ep_state_device_free(state, state->pool_base[domain_id]));
+      HIP_CLEANUP(pool_free(state, state->pool_base[domain_id]));
     }
     void *new_base = nullptr;
-    if (hipdnn_ep_state_device_alloc(state, &new_base, needed_size) !=
-        hipSuccess) {
+    if (pool_alloc(state, &new_base, needed_size) != hipSuccess) {
       fprintf(stderr,
               "hipdnn_ep_get_pool_base: hipMalloc failed for pool[%d] grow "
               "(%zu -> %zu bytes)\n",

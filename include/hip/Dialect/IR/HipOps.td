@@ -839,6 +839,13 @@ def Hip_WinogradConvOp : Hip_DpsOp_AutoReify<
     `block_size`; `full_transform` records which filter store that kernel
     reads. The runtime builds that store from `weights` once per op state.
 
+    `input_guard_bytes` is the number of bytes before and after `input` that
+    the kernel may read (its buffer descriptor is widened by that much so the
+    edge tiles' vector loads stay in range). When it is non-zero the input
+    must live in a runtime memory pool, which has slack at both ends:
+    `hip-winograd-guard-inputs` copies any other input into a pooled buffer,
+    and the lowering rejects an input that is not a view of `hip.get_pool`.
+
     Attributes:
     - activation: "none", "relu" or "leaky_relu"
     - alpha: the LeakyRelu slope (unused otherwise)
@@ -864,7 +871,8 @@ def Hip_WinogradConvOp : Hip_DpsOp_AutoReify<
     DefaultValuedAttr<StrAttr, "\"\"">:$kernel_binary,
     DefaultValuedAttr<I64Attr, "0">:$grid_size,
     DefaultValuedAttr<I64Attr, "0">:$block_size,
-    DefaultValuedAttr<BoolAttr, "false">:$full_transform
+    DefaultValuedAttr<BoolAttr, "false">:$full_transform,
+    DefaultValuedAttr<I64Attr, "0">:$input_guard_bytes
   );
 
   let assemblyFormat = [{

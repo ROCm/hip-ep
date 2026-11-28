@@ -169,6 +169,7 @@ the selected perfConfig string are printed only with `--verbose`.
 | `hip-forward-concat-slots` | func.func | Retarget the writer and every reader of a private buffer at an identity view of its packed concat slot, and drop that input's `memref.copy`. A chained concat buffer becomes a prefix view of the outer buffer, and a dense block's concats share one buffer. A slot off a 16-byte boundary keeps its copy. Runs after `hip-materialize-host-scalars`. |
 | `hip-optimize-memrefs` | func.func | HIP-specific buffer reuse / subview folding. |
 | `hip-promote-strided-operands` | func.func | Materialize identity-layout temporaries for non-identity-layout DPS-input memrefs. |
+| `hip-winograd-guard-inputs` | func.func | Copy the input of a `hip.winograd_conv` with `input_guard_bytes > 0` into a fresh alloc unless it is already backed by an entry-block `memref.alloc`, so the kernel's guard-byte reads land in a runtime pool. Runs after `hip-promote-strided-operands` and before the pool-allocs preconditions; see [winograd-conv.md](design/winograd-conv.md#guard-bytes). |
 | `hip-materialize-host-scalars` | func.func | Redirect tiny host-fed scalar allocs to runtime-owned host-mapped scratch (away from the GPU pool). |
 | `hip-resolve-memref-dims` | func.func | Fold post-bufferization `memref.dim` through view/reshape chains before pool planning. |
 | `hip-hoist-alloc-size-arith` | func.func | Hoist pure size producers before the earliest allocation their dependencies permit (PoolAllocs precondition). |
@@ -301,6 +302,7 @@ ONNX → HIP  (buildOnnxToHipPipeline)
   func.func(hip-materialize-host-scalars)
   func.func(hip-optimize-memrefs)
   func.func(hip-promote-strided-operands)
+  func.func(hip-winograd-guard-inputs)
   func.func(hip-resolve-memref-dims)
   func.func(cse)
   func.func(canonicalize)

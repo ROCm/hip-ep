@@ -12,10 +12,19 @@ shape. These cases cover each epilogue (bias + LeakyRelu, ReLU without a bias,
 bias alone), odd spatial sizes (partial 2x2 output tiles), a batch of two, an
 input channel count that is not a multiple of 16, and small images whose
 output has few tiles. The reference is the ORT
-CPU EP. Winograd accumulates in fp32 through WMMA but transforms the input in
+CPU EP.
+
+The kernel reads a few bytes before and after its input (guard bytes), so its
+input must live in a runtime memory pool. A graph input reaches the conv
+through a pooled copy; the pooled cases feed the conv from a Relu or an Add
+instead, so the conv reads a buffer the pool planner placed, possibly at
+either end of a pool. Those cases also check the corner output tiles, the
+ones a lost edge load would corrupt, element by element. One case also
+returns the conv input as a graph output (a runtime-owned buffer, copied). Winograd accumulates in fp32 through WMMA but transforms the input in
 fp16, so the tolerance is that of an fp16 conv.
 """
 
+import itertools
 import os
 
 import numpy as np
@@ -92,3 +101,102 @@ class TestConvWinograd:
         x = rng.uniform(-1.0, 1.0, [n, in_c, h, w]).astype(np.float16)
         actual, expected = model_runner.run_sample(model, [x])
         compare_outputs(actual, expected, atol=2e-2, rtol=2e-2, cos_threshold=0.999)
+
+
+def _make_pooled_model(n, in_c, out_c, h, w, pre, input_is_output=False, seed=11):
+    """x -> Relu or Add(const) -> fp16 Conv 3x3 + bias, so the conv input is a
+    pooled intermediate rather than a graph input. With input_is_output the
+    Relu result is also a graph output."""
+    x = helper.make_tensor_value_info("x", TensorProto.FLOAT16, [n, in_c, h, w])
+    y = helper.make_tensor_value_info("y", TensorProto.FLOAT16, [n, out_c, h, w])
+    rng = np.random.default_rng(seed)
+    scale = 1.0 / np.sqrt(9.0 * in_c)
+    inits = [
+        numpy_helper.from_array(
+            rng.uniform(-scale, scale, [out_c, in_c, 3, 3]).astype(np.float16), "w"
+        ),
+        numpy_helper.from_array(
+            rng.uniform(-0.5, 0.5, [out_c]).astype(np.float16), "b"
+        ),
+    ]
+    if pre == "relu":
+        nodes = [helper.make_node("Relu", ["x"], ["p"])]
+    else:
+        inits.append(
+            numpy_helper.from_array(
+                rng.uniform(-0.5, 0.5, [1, in_c, 1, 1]).astype(np.float16), "a"
+            )
+        )
+        nodes = [helper.make_node("Add", ["x", "a"], ["p"])]
+    nodes.append(
+        helper.make_node(
+            "Conv",
+            ["p", "w", "b"],
+            ["y"],
+            kernel_shape=[3, 3],
+            strides=[1, 1],
+            pads=[1, 1, 1, 1],
+            dilations=[1, 1],
+            group=1,
+        )
+    )
+    outputs = [y]
+    if input_is_output:
+        outputs.append(
+            helper.make_tensor_value_info("p", TensorProto.FLOAT16, [n, in_c, h, w])
+        )
+    return make_model_from_nodes(nodes, [x], outputs, initializers=inits)
+
+
+def _check_corner_tiles(actual, expected, n, h, w, atol=2e-2):
+    """Per-element check of the top-left 2x2 tile of image 0 and the
+    bottom-right tiles of image n-1: the outputs whose input rows start
+    before or end after the input tensor."""
+    a = np.asarray(actual, dtype=np.float32)
+    e = np.asarray(expected, dtype=np.float32)
+    corners = [
+        (a[0, :, 0:2, 0:2], e[0, :, 0:2, 0:2]),
+        (
+            a[n - 1, :, max(h - 4, 0) :, max(w - 2, 0) :],
+            e[n - 1, :, max(h - 4, 0) :, max(w - 2, 0) :],
+        ),
+    ]
+    for got, want in corners:
+        err = float(np.max(np.abs(got - want)))
+        assert err <= atol, f"corner tile max abs error {err} > {atol}"
+
+
+# Odd, even and tiny spatial sizes, and channel counts that are a multiple of
+# 16, not one, and large; Relu and Add alternate as the producer.
+_POOLED_CASES = [
+    (n, in_c, h, w, ("relu", "add")[i % 2])
+    for i, (n, (h, w), in_c) in enumerate(
+        itertools.product(
+            (1, 2, 3),
+            ((17, 19), (16, 16), (33, 45), (12, 21), (2, 2), (3, 3)),
+            (16, 24, 112),
+        )
+    )
+]
+
+
+class TestConvWinogradPooledInput:
+    @pytest.mark.parametrize("n,in_c,h,w,pre", _POOLED_CASES)
+    def test_pooled_input(self, model_runner, n, in_c, h, w, pre):
+        out_c = 32
+        model = _make_pooled_model(n, in_c, out_c, h, w, pre)
+        rng = np.random.default_rng(321)
+        x = rng.uniform(-1.0, 1.0, [n, in_c, h, w]).astype(np.float16)
+        actual, expected = model_runner.run_sample(model, [x])
+        compare_outputs(actual, expected, atol=2e-2, rtol=2e-2, cos_threshold=0.999)
+        _check_corner_tiles(actual[0], expected[0], n, h, w)
+
+    @pytest.mark.parametrize("n,in_c,h,w", [(1, 24, 17, 19), (2, 16, 16, 16)])
+    def test_input_is_graph_output(self, model_runner, n, in_c, h, w):
+        out_c = 32
+        model = _make_pooled_model(n, in_c, out_c, h, w, "relu", input_is_output=True)
+        rng = np.random.default_rng(654)
+        x = rng.uniform(-1.0, 1.0, [n, in_c, h, w]).astype(np.float16)
+        actual, expected = model_runner.run_sample(model, [x])
+        compare_outputs(actual, expected, atol=2e-2, rtol=2e-2, cos_threshold=0.999)
+        _check_corner_tiles(actual[0], expected[0], n, h, w)

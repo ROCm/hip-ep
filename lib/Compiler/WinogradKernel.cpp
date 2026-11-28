@@ -161,169 +161,18 @@ buildWinogradKernelSource(int64_t n, int64_t c, int64_t h, int64_t w, int64_t k,
     args += (i ? ", " : "") + std::string("p") + std::to_string(i);
   }
 
-  // The kernel loads each input row of a tile with one 4-wide vector load
-  // that starts at column -1. Two such loads cross an end of the input
-  // buffer: row 0 of image 0, channel 0 (it starts before the buffer) and
-  // the last row of the last image and channel (it ends after it). A buffer
-  // load that crosses the range reads 0 in all its lanes, so the outputs that
-  // use those rows lose their in-range values: the top-left 2x2 tile of image
-  // 0 and the bottom-right tiles of the last image. A per-element load
-  // instead spills registers and halves the speed, so `<name>_fixup`
-  // recomputes those at most 12 positions per output channel directly, with
-  // the same epilogue, after the main kernel. The filter comes from the
-  // store: g, or T = G g with g0 = T0, g1 = T1 - T2, g2 = T3.
-  //
-  // The 12 positions read at most 24 distinct input pixels per channel. Each
-  // block takes kFixupChannels output channels for all 12 positions: it
-  // stages those pixels for a chunk of input channels in LDS, and each wave
-  // streams the filter of one output channel once, contiguously, and
-  // accumulates all 12 positions. Reading the filter per position instead
-  // costs as much as the conv kernel on small images.
-  struct Pos {
-    int64_t n, h, w;
-  };
-  std::vector<Pos> positions;
-  for (int p = 0; p < 12; ++p)
-    positions.push_back(
-        p < 4 ? Pos{0, p / 2, p % 2}
-              : Pos{n - 1, h - 4 + (p - 4) / 2, w - 2 + (p - 4) % 2});
-  std::vector<int64_t> pixels;
-  std::string taps, outs;
-  for (const Pos &pos : positions) {
-    bool valid = pos.h >= 0 && pos.h < h && pos.w >= 0 && pos.w < w;
-    outs += (outs.empty() ? "" : ", ") +
-            std::to_string(valid ? (pos.n * k * h + pos.h) * w + pos.w : -1);
-    std::string row;
-    for (int t = 0; t < 9; ++t) {
-      int64_t ih = pos.h + t / 3 - 1, iw = pos.w + t % 3 - 1;
-      int64_t index = -1;
-      if (valid && ih >= 0 && ih < h && iw >= 0 && iw < w) {
-        int64_t offset = (pos.n * c * h + ih) * w + iw;
-        auto it = llvm::find(pixels, offset);
-        index = it - pixels.begin();
-        if (it == pixels.end())
-          pixels.push_back(offset);
-      }
-      row += (t ? ", " : "") + std::to_string(index);
-    }
-    taps += (taps.empty() ? "{" : ", {") + row + "}";
-  }
-  std::string pixelList;
-  for (int64_t offset : pixels)
-    pixelList += (pixelList.empty() ? "" : ", ") + std::to_string(offset);
-
-  std::string fixupCall = hasBias                ? "winograd_post{}(v, b[k])"
-                          : activation != "none" ? "winograd_post{}(v)"
-                                                 : "v";
-  std::string filterTap = config.fullTransform
-                              ? "at(r, s, c)"
-                              : "r == 0 ? at(0, s, c) : r == 2 ? at(3, s, c) : "
-                                "at(1, s, c) - at(2, s, c)";
-  std::string fixup =
-      R"(__global__ void __launch_bounds__(256) @NAME@_fixup(@PARAMS@) {
-  constexpr int C = @C@, K = @K@, NP = @NP@;
-  constexpr long HW = @HW@;
-  constexpr long PIX[NP > 0 ? NP : 1] = {@PIX@};
-  constexpr signed char TAP[12][9] = {@TAP@};
-  constexpr long OUT[12] = {@OUT@};
-  constexpr int KPB = @KPB@, CCH = C < 256 ? C : 256, SLOTS = KPB / 4;
-  __shared__ float patch[(NP > 0 ? NP : 1) * CCH];
-  const half* x = static_cast<const half*>(p0);
-  const half* u = static_cast<const half*>(p1);
-  @BIAS@half* y = static_cast<half*>(p@OUTARG@);
-  const int waves = blockDim.x / warpSize, wave = threadIdx.x / warpSize;
-  const int lane = threadIdx.x % warpSize, k0 = blockIdx.x * KPB;
-  float acc[SLOTS][12] = {};
-  for (int c0 = 0; c0 < C; c0 += CCH) {
-    const int cn = C - c0 < CCH ? C - c0 : CCH;
-    // Issue every load of the chunk before the first store: the pixels sit
-    // in C different channel planes, so one dependent load at a time costs
-    // a full memory latency each.
-    constexpr int PER = (NP * CCH + 255) / 256;
-    float staged[PER > 0 ? PER : 1];
-#pragma unroll
-    for (int j = 0; j < PER; ++j) {
-      const int i = threadIdx.x + j * 256;
-      staged[j] = i < NP * cn
-          ? static_cast<float>(x[PIX[i % NP] + (c0 + i / NP) * HW]) : 0.f;
-    }
-    __syncthreads();
-#pragma unroll
-    for (int j = 0; j < PER; ++j) {
-      const int i = threadIdx.x + j * 256;
-      if (i < NP * cn) patch[(i % NP) * CCH + i / NP] = staged[j];
-    }
-    __syncthreads();
-#pragma unroll
-    for (int sl = 0; sl < SLOTS; ++sl) {
-      const int kl = wave + sl * waves, k = k0 + kl;
-      if (kl >= KPB || k >= K) break;
-      auto at = [&](int i, int j, int ch) {
-        return static_cast<float>(u[((i * 3 + j) * K + k) * static_cast<long>(C) + ch]);
-      };
-      for (int cl = lane; cl < cn; cl += warpSize) {
-        const int c = c0 + cl;
-        float g[9];
-#pragma unroll
-        for (int r = 0; r < 3; ++r)
-#pragma unroll
-          for (int s = 0; s < 3; ++s)
-            g[r * 3 + s] = @FILTER@;
-#pragma unroll
-        for (int p = 0; p < 12; ++p) {
-          if (OUT[p] < 0) continue;
-          float a = 0.f;
-#pragma unroll
-          for (int t = 0; t < 9; ++t)
-            if (TAP[p][t] >= 0) a += g[t] * patch[TAP[p][t] * CCH + cl];
-          acc[sl][p] += a;
-        }
-      }
-    }
-  }
-#pragma unroll
-  for (int sl = 0; sl < SLOTS; ++sl) {
-    const int kl = wave + sl * waves, k = k0 + kl;
-    if (kl >= KPB || k >= K) break;
-#pragma unroll
-    for (int p = 0; p < 12; ++p) {
-      if (OUT[p] < 0) continue;
-      float sum = acc[sl][p];
-      for (int off = warpSize / 2; off > 0; off /= 2)
-        sum += __shfl_down(sum, off);
-      if (lane == 0) {
-        const half v = static_cast<half>(sum);
-        y[OUT[p] + k * HW] = @CALL@;
-      }
-    }
-  }
-}
-)";
-  auto fill = [&](llvm::StringRef key, const std::string &value) {
-    for (size_t at; (at = fixup.find(key.str())) != std::string::npos;)
-      fixup.replace(at, key.size(), value);
-  };
-  fill("@PARAMS@", params);
-  fill("@C@", std::to_string(c));
-  fill("@K@", std::to_string(k));
-  fill("@NP@", std::to_string(pixels.size()));
-  fill("@HW@", std::to_string(h * w));
-  fill("@PIX@", pixelList.empty() ? "0" : pixelList);
-  fill("@TAP@", taps);
-  fill("@OUT@", outs);
-  fill("@KPB@", std::to_string(kFixupChannels));
-  fill("@BIAS@",
-       hasBias ? "const half* b = static_cast<const half*>(p2);\n  " : "");
-  fill("@OUTARG@", std::to_string(nargs - 1));
-  fill("@FILTER@", filterTap);
-  fill("@CALL@", fixupCall);
-
   WinogradKernelSource out;
   out.name = "hip_winograd_conv_" + activation.str() + (hasBias ? "_bias" : "");
-  for (size_t at; (at = fixup.find("@NAME@")) != std::string::npos;)
-    fixup.replace(at, 6, out.name);
+  // The kernel's first and last tile rows load up to 2 bytes before and 4
+  // bytes after the input; 16 guard bytes keep those loads inside its buffer
+  // descriptor so they read the in-bounds columns instead of 0. The input
+  // must therefore have 16 readable bytes on each side: the op carries
+  // input_guard_bytes, hip-winograd-guard-inputs gives it a pooled input and
+  // the runtime pads every pool. See "Guard bytes" in
+  // docs/design/winograd-conv.md.
   out.source =
-      llvm::formatv("#include <migraphx/kernels/winograd_conv.hpp>\n"
+      llvm::formatv("#define MIGRAPHX_WINOGRAD_X_GUARD_BYTES {12}\n"
+                    "#include <migraphx/kernels/winograd_conv.hpp>\n"
                     "#include <migraphx/kernels/integral_constant.hpp>\n"
                     "#include <migraphx/kernels/generic_constant.hpp>\n"
                     "#include <migraphx/kernels/ops.hpp>\n"
@@ -338,11 +187,12 @@ buildWinogradKernelSource(int64_t n, int64_t c, int64_t h, int64_t w, int64_t k,
                     "        winograd_conv_f23_wmma<{5}, {6}, {7}, {8}, {9}, "
                     "{10}, false, half>(\n"
                     "            {11}, output, x, u, inputs...);\n"
-                    "      });\n}\n{12}}\n} // namespace migraphx\n",
+                    "      });\n}\n}\n} // namespace migraphx\n",
                     tensors, postDef, out.name, params, args, config.waves,
                     config.channelBlock, config.outBlocks, config.channelSplit,
                     config.foldAtEnd ? "true" : "false",
-                    config.fullTransform ? "true" : "false", post, fixup)
+                    config.fullTransform ? "true" : "false", post,
+                    kWinogradInputGuardBytes)
           .str();
 
   // Launch geometry, as in winograd_conv_compiler::compile_op.
@@ -617,8 +467,11 @@ LogicalResult compileWinogradKernels(ModuleOp module, llvm::StringRef arch,
       if (tr.hasBias)
         bytes.push_back(static_cast<size_t>(tr.k * 2));
       bytes.push_back(static_cast<size_t>(tr.n * tr.k * tr.h * tr.w * 2));
-      std::optional<double> ms = benchmarkKernel(
-          tr.binary, tr.src.name, tr.src.gridSize, tr.src.blockSize, bytes);
+      // The input (buffer 0) needs the guard bytes the kernel may read.
+      const size_t guards[] = {static_cast<size_t>(kWinogradInputGuardBytes)};
+      std::optional<double> ms =
+          benchmarkKernel(tr.binary, tr.src.name, tr.src.gridSize,
+                          tr.src.blockSize, bytes, guards);
       size_t s = trialShape[i];
       if (log)
         *log << "[winograd] tune " << tr.n << "x" << tr.c << "x" << tr.h << "x"
@@ -668,6 +521,8 @@ LogicalResult compileWinogradKernels(ModuleOp module, llvm::StringRef arch,
     conv.setBlockSizeAttr(
         IntegerAttr::get(IntegerType::get(ctx, 64), kn.src.blockSize));
     conv.setFullTransformAttr(BoolAttr::get(ctx, kn.config.fullTransform));
+    conv.setInputGuardBytesAttr(
+        IntegerAttr::get(IntegerType::get(ctx, 64), kWinogradInputGuardBytes));
   }
   return success();
 }

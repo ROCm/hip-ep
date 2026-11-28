@@ -424,6 +424,11 @@ def WinogradConvPass : Pass<"hip-winograd-conv", "mlir::func::FuncOp"> {
     transpose, reshape or slice is left alone: a rocMLIR conv reads those as
     views.
 
+    Only convs in the function's entry block are rewritten: the kernel reads
+    a few bytes around its input, which must therefore be pooled
+    (`hip-winograd-guard-inputs`), and `hip-pool-allocs` only pools the
+    entry block.
+
     A `hip.leaky_relu`, or a `hip.max` with a zero constant (ReLU), that is the
     only user of the conv result moves into the op as its `activation`.
 
@@ -521,6 +526,45 @@ def PromoteStridedHipOperandsPass
 
     This placement ensures the new transient allocations are routed through
     the HIP memory pool instead of producing extra hipMalloc calls.
+  }];
+  let dependentDialects = [
+    "mlir::memref::MemRefDialect"
+  ];
+}
+
+def WinogradGuardInputsPass
+    : Pass<"hip-winograd-guard-inputs", "mlir::func::FuncOp"> {
+  let summary = "Copy hip.winograd_conv inputs that no memory pool backs into "
+                "a pooled buffer";
+  let description = [{
+    The Winograd kernel reads up to `input_guard_bytes` before and after its
+    input (its buffer descriptor is widened so the edge tiles' vector loads
+    stay in range). The runtime allocates every memory pool with slack at
+    both ends, so any pooled buffer can be read that far out; memory the
+    compiler does not own (func arguments such as graph inputs and loop-body
+    arguments, `hip.alloc_output` graph outputs, globals, host scratch) may
+    not be.
+
+    For each `hip.winograd_conv` with `input_guard_bytes > 0`, the pass
+    follows the input through view-like ops to the buffer that owns it. If
+    that is not a `memref.alloc` in the function's entry block (or a
+    `hip.get_pool`), it inserts before the op:
+
+    ```mlir
+    %tmp = memref.alloc() : memref<...identity...>
+    memref.copy %x, %tmp
+    // hip.winograd_conv now reads %tmp
+    memref.dealloc %tmp
+    ```
+
+    A guarded conv outside the entry block is an error (hip-pool-allocs only
+    pools the entry block); the pass checks all convs before rewriting any.
+    Ops with `input_guard_bytes = 0` are untouched.
+
+    Pipeline position: after `hip-promote-strided-operands` and before the
+    pool-allocs shape preconditions and `hip-pool-allocs`, so the copies are
+    pooled. The HIP-to-LLVM lowering rejects a guarded input that is not a
+    view of `hip.get_pool`.
   }];
   let dependentDialects = [
     "mlir::memref::MemRefDialect"

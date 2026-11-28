@@ -70,3 +70,46 @@ module {
     return
   }
 }
+
+// -----
+
+module {
+  // A guarded conv whose input is a view of hip.get_pool lowers normally:
+  // the pool has slack at both ends for the kernel's guard-byte reads.
+  // CHECK-LABEL: llvm.func @winograd_guard_pool
+  // CHECK: llvm.call @hipdnn_ep_get_pool_base
+  // CHECK: llvm.call @wrap_winograd_conv
+  func.func @winograd_guard_pool(%ctx: !hip.context,
+                                 %w: memref<32x16x3x3xf16>,
+                                 %y: memref<1x32x8x8xf16>) {
+    %size = arith.constant 2048 : index
+    %off = arith.constant 0 : index
+    %pool = hip.get_pool(%ctx, %size) : memref<?xi8>
+    %x = memref.view %pool[%off][] : memref<?xi8> to memref<1x16x8x8xf16>
+    hip.winograd_conv(%ctx) ins(%x, %w : memref<1x16x8x8xf16>,
+                                memref<32x16x3x3xf16>)
+        outs(%y : memref<1x32x8x8xf16>)
+        {block_size = 128 : i64, grid_size = 9 : i64, kernel_binary = "ELF",
+         kernel_name = "hip_winograd_conv_none", input_guard_bytes = 16 : i64}
+    return
+  }
+}
+
+// -----
+
+module {
+  // A guarded conv whose input is not pooled (here a function argument)
+  // could read unmapped memory, so the lowering rejects it.
+  func.func @winograd_guard_unpooled(%ctx: !hip.context,
+                                     %x: memref<1x16x8x8xf16>,
+                                     %w: memref<32x16x3x3xf16>,
+                                     %y: memref<1x32x8x8xf16>) {
+    // expected-error @+1 {{must be a view of hip.get_pool}}
+    hip.winograd_conv(%ctx) ins(%x, %w : memref<1x16x8x8xf16>,
+                                memref<32x16x3x3xf16>)
+        outs(%y : memref<1x32x8x8xf16>)
+        {block_size = 128 : i64, grid_size = 9 : i64, kernel_binary = "ELF",
+         kernel_name = "hip_winograd_conv_none", input_guard_bytes = 16 : i64}
+    return
+  }
+}

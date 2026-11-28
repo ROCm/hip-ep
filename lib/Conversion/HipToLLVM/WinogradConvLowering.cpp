@@ -6,6 +6,7 @@
 #include "HipToLLVMUtils.h"
 
 #include "mlir/IR/SymbolTable.h"
+#include "mlir/Interfaces/ViewLikeInterface.h"
 
 namespace mlir {
 namespace hip {
@@ -101,6 +102,26 @@ struct WinogradConvOpLowering : public ConvertOpToLLVMPattern<WinogradConvOp> {
 };
 
 } // namespace
+
+// The kernel reads input_guard_bytes before and after its input. Only the
+// runtime pools are allocated with that slack (kPoolGuard in
+// lib/Runtime/hipdnn_ep_runtime_state.cpp), and hip-winograd-guard-inputs
+// copies every other input into one. Anything else here is a pipeline bug
+// that could read unmapped memory, so fail the compile.
+LogicalResult verifyWinogradConvInputGuard(WinogradConvOp op) {
+  if (op.getInputGuardBytes() <= 0)
+    return success();
+  Value root = op.getInput();
+  while (auto view = root.getDefiningOp<ViewLikeOpInterface>())
+    root = view.getViewSource();
+  if (root.getDefiningOp<GetPoolOp>())
+    return success();
+  return op.emitError("hip.winograd_conv reads ")
+         << op.getInputGuardBytes()
+         << " guard bytes around its input, which must be a view of "
+            "hip.get_pool (run hip-winograd-guard-inputs before "
+            "hip-pool-allocs)";
+}
 
 void populateWinogradConvLoweringPatterns(const LLVMTypeConverter &converter,
                                           RewritePatternSet &patterns) {

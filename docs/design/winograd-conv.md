@@ -24,33 +24,61 @@ the MIGraphX JIT does, instead of shipping a few precompiled kernels:
    (`lib/Compiler/WinogradKernel.cpp`) writes the kernel source for each
    distinct (shape, bias, activation): an `args.hpp` with the extents, the
    kernel template with one configuration, and the epilogue. hiprtc compiles it
-   against the embedded headers, and the code object, symbol and launch
-   geometry are stored on the op.
-3. `hip.winograd_conv` lowers to `wrap_winograd_conv`. On its first call the
+   against the embedded headers, and the code object, symbol, launch
+   geometry and `input_guard_bytes` (16) are stored on the op.
+3. After bufferization, `hip-winograd-guard-inputs` makes sure each conv's
+   input lives in a runtime memory pool (see "Guard bytes").
+4. `hip.winograd_conv` lowers to `wrap_winograd_conv`. On its first call the
    runtime rewrites the constant filter into the kernel's store (C innermost:
    `T = G g` as `[4, 3, K, C]`, or the raw `g` as `[3, 3, K, C]`) and loads the
    code object, both kept in the op state. Each call then launches the conv
-   kernel and its fixup kernel with (input, store, bias, output).
+   kernel with (input, store, bias, output).
 
-## Edge fixup
+## Guard bytes
 
 The kernel loads each input row of a 2x2 output tile with one 4-wide vector
 load that starts at column -1, and relies on the buffer range check to read
-zeros for the padding. Two of those loads cross an end of the input buffer:
-row 0 of image 0, channel 0, starts before it, and the last row of the last
-image and channel ends after it. A buffer load that crosses the range returns
-0 in every lane, so the in-range columns are lost too: the top-left 2x2 tile
-of image 0 and the bottom-right tiles of the last image come out wrong.
-Loading those rows per element inside the kernel spills registers (the kernel
-already uses 256 VGPRs) and halves its speed. Instead, the generated code
-object also holds `<name>_fixup`, which recomputes those at most 12 positions
-per output channel as a direct convolution from the filter store, with the
-same epilogue, and the runtime launches it right after the conv kernel. The
-12 positions read at most 24 distinct input pixels per channel; each block of
-the fixup takes 16 output channels for all 12 positions, stages those pixels
-for a chunk of input channels in LDS, and streams each output channel's filter
-once. Reading the filter once per position instead costs as much as the conv
-kernel on small images. The vendored headers stay byte-identical to upstream.
+zeros for the padding. Two of those loads cross an end of the input tensor:
+row 0 of image 0, channel 0, starts 2 bytes before it, and the last row of the
+last image and channel ends up to 4 bytes after it. The range check applies
+to a whole load, so such a load returns 0 in every lane and the in-range
+columns are lost too: unpatched, the top-left 2x2 tile of image 0 and the
+bottom-right tiles of the last image come out wrong. Loading those rows per
+element inside the kernel spills registers (the kernel already uses 256
+VGPRs) and halves its speed.
+
+Instead the vendored header has one local patch
+(`third_party/migraphx/patches/`): `MIGRAPHX_WINOGRAD_X_GUARD_BYTES` = G
+widens the input buffer descriptor by G bytes on each side and shifts every
+input offset by G, so those loads stay in range and the kernel's existing
+column masks zero the padding. The default 0 is the upstream behaviour; the
+generated source defines G = 16 (`kWinogradInputGuardBytes`), which covers the
+2 and 4 byte overruns and keeps the 16-byte vector loads of the NHWC path
+aligned. Out-of-bounds sentinel offsets still equal the end of the widened
+range and read 0.
+
+The kernel may therefore read up to 16 bytes before and after its input, so
+that memory must be mapped:
+
+- The runtime allocates every memory pool (`hipdnn_ep_pool_init`,
+  `hipdnn_ep_get_pool_base`, and the Scan-body pools) with 256 bytes of slack
+  before and after it (`kPoolGuard` in
+  `lib/Runtime/hipdnn_ep_runtime_state.cpp`). A read that lands in a
+  neighbouring pooled buffer is harmless: the kernel masks those columns.
+- `compileWinogradKernels` sets `input_guard_bytes = 16` on each op.
+  `hip-winograd-guard-inputs` (after `hip-promote-strided-operands`, before
+  `hip-pool-allocs`) follows the input through views to the buffer that owns
+  it; unless that is a `memref.alloc` in the function's entry block, it copies
+  the input into a fresh alloc, which pooling turns into a pool view. That
+  covers graph inputs and loop-body arguments (func arguments), graph outputs
+  (`hip.alloc_output`), globals and host scratch; each such conv pays one
+  device copy of its input.
+- `hip-winograd-conv` only rewrites convs in the function's entry block,
+  since pooling only covers that block.
+- The HIP-to-LLVM lowering fails the compile when a conv with
+  `input_guard_bytes > 0` has an input that is not a view of `hip.get_pool`.
+- Autotuning times each candidate on an input buffer padded by 16 zeroed
+  bytes on each side (`benchmarkKernel` guard bytes).
 
 hiprtc is resolved at call time, like the HIP runtime in
 `RocMlirKernelCompiler.cpp`, so it adds no load-time dependency. The headers
@@ -60,8 +88,9 @@ are embedded as byte arrays by `lib/Compiler/CMakeLists.txt`.
 
 A conv qualifies when it is fp16, NCHW, rank 4 with static shapes, a 3x3 filter
 that is a model constant, stride 1, dilation 1, padding 1 on every side and
-group 1. It is left to rocMLIR when its input is an upsample, transpose,
-reshape or slice, which the rocMLIR conv reads as a view.
+group 1, in the function's entry block. It is left to rocMLIR when its input
+is an upsample, transpose, reshape or slice, which the rocMLIR conv reads as a
+view.
 
 The gate is MIGraphX's NCHW fp16 heuristic (`winograd_f23_profitable`), minus
 the band where hip-ep's tuned rocMLIR conv is faster: both channel counts at

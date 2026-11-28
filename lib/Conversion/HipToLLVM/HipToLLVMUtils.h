@@ -491,6 +491,10 @@ void populateRocMlirLoweringPatterns(const LLVMTypeConverter &converter,
                                      RewritePatternSet &patterns);
 void populateWinogradConvLoweringPatterns(const LLVMTypeConverter &converter,
                                           RewritePatternSet &patterns);
+/// Fails, with an error on \p op, when it has input_guard_bytes > 0 and its
+/// input is not a view of a hip.get_pool result. Run on the unconverted IR,
+/// before the dialect conversion.
+LogicalResult verifyWinogradConvInputGuard(WinogradConvOp op);
 void populateElementwiseLoweringPatterns(const LLVMTypeConverter &converter,
                                          RewritePatternSet &patterns);
 void populatePowerLoweringPatterns(const LLVMTypeConverter &converter,

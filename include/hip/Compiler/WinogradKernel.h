@@ -40,10 +40,13 @@ struct WinogradConfig {
   bool fullTransform = false; // FT: read the raw filter g, not T = G g
 };
 
-/// Output channels per 256-thread block of the generated `<name>_fixup`
-/// kernel. wrap_winograd_conv (lib/Runtime/real/winograd_conv.cpp) launches
-/// ceil(K / this) blocks and must use the same value.
-inline constexpr int64_t kFixupChannels = 16;
+/// Bytes before and after the input that the generated kernel may read
+/// (MIGRAPHX_WINOGRAD_X_GUARD_BYTES in its source). The kernel's edge loads
+/// reach at most 2 bytes before and 4 bytes after the input; 16 keeps its
+/// 16-byte vector loads aligned. compileWinogradKernels stores it as the
+/// op's input_guard_bytes. It must not exceed the runtime's pool slack
+/// (kPoolGuard in lib/Runtime/hipdnn_ep_runtime_state.cpp).
+inline constexpr int64_t kWinogradInputGuardBytes = 16;
 
 /// The configuration used for an [N, C, H, W] -> [N, K, H, W] conv.
 WinogradConfig chooseWinogradConfig(int64_t n, int64_t c, int64_t h, int64_t w,

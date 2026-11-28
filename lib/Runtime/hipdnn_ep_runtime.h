@@ -886,9 +886,9 @@ int wrap_rocmlir(RuntimeState *state, const char *kernel_binary,
 
 // Winograd F(2x2, 3x3) conv dispatch (hip.winograd_conv). The compiler embeds
 // one code object per conv shape and epilogue; this entry builds the filter
-// store from `weights` once per op state, then launches the conv kernel and
-// its `<func_name>_fixup` (the edge outputs) with (input, store, bias if
-// non-null, output).
+// store from `weights` once per op state, then launches the conv kernel with
+// (input, store, bias if non-null, output). `input` must point into a runtime
+// memory pool: the kernel reads up to 16 bytes before and after it.
 //   kernel_binary : embedded code object (ELF)
 //   func_name     : NUL-terminated kernel symbol
 //   block_size    : threads per block
