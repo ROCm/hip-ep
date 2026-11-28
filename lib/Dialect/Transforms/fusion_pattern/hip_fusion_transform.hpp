@@ -36,6 +36,7 @@
 #include "scaled_masked_softmax_fusion.hpp"
 #include "segment_attention_fusion.hpp"
 #include "swiglu_fusion.hpp"
+#include "vision_rotary_fusion.hpp"
 
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/PDL/IR/PDL.h"
@@ -876,6 +877,10 @@ constexpr unsigned kScaledMaskedSoftmaxFusionBenefit = 1;
 /// driver provides by iterating to a fixed point.
 constexpr unsigned kSegmentAttentionFusionBenefit = 1;
 
+/// The only native pattern rooted at `hip.add` (HipQAdd roots at the
+/// `hip.quantize_linear` after its add).
+constexpr unsigned kVisionRotaryFusionBenefit = 1;
+
 /// apply this directory's patterns to every function body in module, failure
 /// means the embedded PDLL patterns will not parse or the driver failed
 ///
@@ -898,6 +903,8 @@ inline mlir::LogicalResult run(mlir::ModuleOp module,
       patterns, mlir::PatternBenefit(kScaledMaskedSoftmaxFusionBenefit));
   populateSegmentAttentionFusionPattern(
       patterns, mlir::PatternBenefit(kSegmentAttentionFusionBenefit));
+  populateVisionRotaryFusionPattern(
+      patterns, mlir::PatternBenefit(kVisionRotaryFusionBenefit));
 
   // pdl patterns here
   if (pdlBuffer.getBufferSize() != 0) {
