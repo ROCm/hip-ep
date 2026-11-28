@@ -32,6 +32,7 @@
 #include <mutex>
 #include <optional>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 // Environment parameters (global scope, before namespace)
@@ -297,9 +298,10 @@ customop::ArtifactKind determine_artifact_kind(const std::string &format_str) {
 // The cache / EPContext identity is derived from the graph only, so a cached
 // artifact is reused regardless of GPU or HIPDNN_EP_ROCMLIR. One that embeds
 // rocMLIR code objects for another chip would load and then fail at the first
-// dispatch, and one built with the opposite HIPDNN_EP_ROCMLIR or
-// HIPDNN_EP_ROCMLIR_AUTOTUNE setting silently ignores the switch. Refuse all of
-// them instead of running a stale artifact.
+// dispatch, and one built with another HIPDNN_EP_ROCMLIR,
+// HIPDNN_EP_ROCMLIR_AUTOTUNE, HIPDNN_EP_ROCMLIR_NO_ATTENTION or f32 attention
+// cutoff silently ignores the switch. Refuse all of them instead of running a
+// stale artifact.
 void check_rocmlir_arch(const std::string &recorded) {
   const std::string current = hip::compiler::rocMlirArtifactTarget();
   if (recorded == current)
@@ -309,9 +311,11 @@ void check_rocmlir_arch(const std::string &recorded) {
   };
   LOG(FATAL) << "Cached MLIR artifact was compiled with " << describe(recorded)
              << ", but this session requests " << describe(current)
-             << " (HIPDNN_EP_ROCMLIR / HIPDNN_EP_ROCMLIR_AUTOTUNE / ROCK_ARCH "
-                "/ active GPU). Delete the model cache or EPContext model and "
-                "recompile.";
+             << " (HIPDNN_EP_ROCMLIR / HIPDNN_EP_ROCMLIR_AUTOTUNE / "
+                "HIPDNN_EP_ROCMLIR_NO_ATTENTION / "
+                "HIPDNN_EP_ROCMLIR_ATTENTION_F32_MIN_SCORE_BYTES / ROCK_ARCH / "
+                "active GPU). "
+                "Delete the model cache or EPContext model and recompile.";
 }
 } // anonymous namespace
 
@@ -803,7 +807,11 @@ void MlirCustomOp::compute_with_output_allocator(
   inference_state_->set_output_allocator(nullptr);
 
   if (ret != 0) {
-    LOG(ERROR) << "inference_compute (allocator) failed with code: " << ret;
+    // Do not copy or publish outputs after a runtime admission/kernel failure.
+    // The EP Compute callback converts this exception to an OrtStatus.
+    throw std::runtime_error(
+        "inference_compute (allocator) failed with code: " +
+        std::to_string(ret));
   }
 
   // Output-completeness guard. Every declared output must be produced in-graph

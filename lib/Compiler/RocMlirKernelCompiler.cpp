@@ -17,6 +17,7 @@
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinTypes.h"
+#include "mlir/IR/Diagnostics.h"
 #include "mlir/IR/Dominance.h"
 #include "mlir/IR/IRMapping.h"
 #include "mlir/Pass/PassManager.h"
@@ -348,6 +349,23 @@ bool hasRocMlirComputation(ModuleOp kernelModule) {
   return found.wasInterrupted();
 }
 
+// The arch of device 0 without target features, or "" when there is no HIP
+// runtime or device to ask.
+static std::string queryDeviceArch() {
+#if defined(HIPDNN_EP_LINK_HIP_HOST) && defined(HIPDNN_HIP_RUNTIME_LIB)
+  static HipGetDevicePropsFn getProps = loadHipGetDeviceProperties();
+  hipDeviceProp_t prop{};
+  if (getProps && getProps(&prop, 0) == hipSuccess) {
+    // Empty gcnArchName has been seen on some Windows TheRock builds.
+    std::string deviceArch = prop.gcnArchName;
+    if (auto colon = deviceArch.find(':'); colon != std::string::npos)
+      deviceArch.resize(colon); // "gfx1100:xnack-" -> "gfx1100"
+    return deviceArch;
+  }
+#endif
+  return "";
+}
+
 std::string resolveRocMlirArch() {
   // hip_get_env, not std::getenv: this runs inside the static-CRT EP DLL when
   // called from CompilerDriver, and std::getenv there cannot see env vars set
@@ -356,24 +374,13 @@ std::string resolveRocMlirArch() {
   if (!arch.empty())
     return arch;
 
-#if defined(HIPDNN_EP_LINK_HIP_HOST) && defined(HIPDNN_HIP_RUNTIME_LIB)
   // Ask the GPU we are about to run on. Guessing here is not a harmless
   // default: a code object built for the wrong chip loads with "no kernel
   // image is available for execution on the device" at the first dispatch.
   // Mirrors LlvmIrJit::detectCustomKernelArch. A machine with no HIP runtime
   // (or no device) just falls through to the build's target below.
-  static HipGetDevicePropsFn getProps = loadHipGetDeviceProperties();
-  hipDeviceProp_t prop{};
-  if (getProps && getProps(&prop, 0) == hipSuccess) {
-    std::string deviceArch = prop.gcnArchName;
-    // Empty gcnArchName has been seen on some Windows TheRock builds.
-    if (!deviceArch.empty()) {
-      if (auto colon = deviceArch.find(':'); colon != std::string::npos)
-        deviceArch.resize(colon); // "gfx1100:xnack-" -> "gfx1100"
-      return deviceArch;
-    }
-  }
-#endif
+  if (std::string deviceArch = queryDeviceArch(); !deviceArch.empty())
+    return deviceArch;
 
   // Whatever this build was configured for (HIP_ARCHITECTURES), which at
   // least matches the kernels shipped beside it.
@@ -382,6 +389,40 @@ std::string resolveRocMlirArch() {
 #else
   return "gfx1151";
 #endif
+}
+
+int64_t resolveRocMlirL2CacheBytes() {
+#if defined(HIPDNN_EP_LINK_HIP_HOST) && defined(HIPDNN_HIP_RUNTIME_LIB)
+  static HipGetDevicePropsFn getProps = loadHipGetDeviceProperties();
+  hipDeviceProp_t prop{};
+  if (getProps && getProps(&prop, 0) == hipSuccess && prop.l2CacheSize > 0)
+    return prop.l2CacheSize;
+#endif
+  return 0;
+}
+
+int64_t resolveRocMlirAttentionF32MinScoreBytes(StringRef arch) {
+  std::string env =
+      hip_get_env("HIPDNN_EP_ROCMLIR_ATTENTION_F32_MIN_SCORE_BYTES");
+  if (!env.empty()) {
+    int64_t bytes = 0;
+    if (!StringRef(env).getAsInteger(10, bytes) && bytes >= 0)
+      return bytes;
+    llvm::errs() << "warning: ignoring "
+                    "HIPDNN_EP_ROCMLIR_ATTENTION_F32_MIN_SCORE_BYTES='"
+                 << env << "' (expected a byte count)\n";
+  }
+  // Another chip's cache says nothing about the target's. Compare chips only:
+  // a ROCK_ARCH such as "gfx1100:xnack-" still targets device 0's gfx1100.
+  if (queryDeviceArch() != arch.split(':').first)
+    return 0;
+  return resolveRocMlirL2CacheBytes();
+}
+
+void setRocMlirAttentionOptions(FuseRocMlirAnchorPassOptions &options) {
+  options.attention = !hip_env_is_on("HIPDNN_EP_ROCMLIR_NO_ATTENTION");
+  options.attentionF32MinScoreBytes =
+      resolveRocMlirAttentionF32MinScoreBytes(options.arch);
 }
 
 std::vector<std::string> getRocMlirGemmAccelTypes(MLIRContext &context,
@@ -511,23 +552,83 @@ bool compileRocMlirDefaultPerfConfig(ModuleOp kernelModule, StringRef arch,
     return compileRocMlirBackend(kernelModule, arch, /*perfConfig=*/"", out);
   }
 
-  // Affix a perfConfig to the gemm op (the `perf_config` string attr). Take
-  // the first entry enumerated from the tuning search space; autotuning
-  // callers substitute their own compileOne instead, which is why this is not
-  // folded into the backend call.
-  llvm::SmallString<1024> perfConfig; // ROCMLIR_TUNING_PARAM_STRING_BUFSZ
+  // Affix a perfConfig to the gemm op (the `perf_config` string attr), taking
+  // entries of the tuning search space in order; autotuning callers substitute
+  // their own compileOne instead, which is why this is not folded into the
+  // backend call. Entry 0 is conservatively applicable for most problems but
+  // not all: a very large GEMM can give it a launch over the dispatch packet's
+  // work-item limit. rocMLIR marks such a config `rock.not_applicable`, so try
+  // the next one; any other failure is a real lowering error and stops here.
+  // Every failed config gets a warning on stderr.
   std::unique_ptr<rock::TuningParamSet> space(rock::createTunableParamSpace(
       kernelModule, rock::TuningParamSetKind::Full));
   if (!space || space->tuningRange.empty())
     return false;
-  rock::ParamEntry entry;
-  if (!rock::tuningGetParam(space.get(), /*pos=*/0, &entry))
-    return false;
-  entry.param.getPerfConfigStr(perfConfig);
-  if (!rock::tuningSetStr(kernelModule, perfConfig))
-    return false;
 
-  return compileRocMlirBackend(kernelModule, arch, perfConfig, out);
+  StringRef kernelName = "<unnamed>";
+  for (auto func : kernelModule.getOps<func::FuncOp>()) {
+    kernelName = func.getSymName();
+    break;
+  }
+
+  // A rejected config's diagnostics would read as a failed compile even when a
+  // later config succeeds, so hold each attempt's back and replay only those of
+  // the attempt that decides the outcome; a skipped config's warning carries
+  // its first error instead. Whole diagnostics are kept so the replay carries
+  // their notes (e.g. the failing op) and severity unchanged; a Diagnostic owns
+  // its strings, and everything else it refers to lives in the context.
+  MLIRContext *ctx = kernelModule.getContext();
+  SmallVector<Diagnostic> captured;
+  auto replayCaptured = [&] {
+    for (Diagnostic &diag : captured)
+      ctx->getDiagEngine().emit(std::move(diag));
+    captured.clear();
+  };
+
+  const size_t numConfigs = space->tuningRange.size();
+  for (auto [index, tuningAttr] : llvm::enumerate(space->tuningRange)) {
+    llvm::SmallString<1024> perfConfig; // ROCMLIR_TUNING_PARAM_STRING_BUFSZ
+    tuningAttr.getPerfConfigStr(perfConfig);
+
+    // The backend pipeline rewrites the module in place, so each attempt
+    // needs an untouched copy of the rock-form kernel.
+    OwningOpRef<ModuleOp> attempt = kernelModule.clone();
+    ModuleOp attemptOp = attempt.get();
+    captured.clear();
+    bool compiled;
+    {
+      ScopedDiagnosticHandler capture(ctx, [&](Diagnostic &diag) {
+        captured.push_back(std::move(diag));
+        return success();
+      });
+      compiled = rock::tuningSetStr(attemptOp, perfConfig) &&
+                 compileRocMlirBackend(attemptOp, arch, perfConfig, out);
+    }
+    if (compiled) {
+      replayCaptured();
+      return true;
+    }
+
+    bool notApplicable =
+        attemptOp->hasAttr(rock::NotApplicableAttr::getMnemonic());
+    bool tryNext = notApplicable && index + 1 < numConfigs;
+    llvm::errs() << "warning: rocMLIR perfConfig '" << perfConfig
+                 << "' failed to compile for '" << kernelName << "' ("
+                 << (index + 1) << " of " << numConfigs << ")";
+    if (tryNext) {
+      auto firstError = llvm::find_if(captured, [](const Diagnostic &diag) {
+        return diag.getSeverity() == DiagnosticSeverity::Error;
+      });
+      if (firstError != captured.end())
+        llvm::errs() << ": " << firstError->str();
+      llvm::errs() << "; trying the next perfConfig\n";
+      continue;
+    }
+    llvm::errs() << "\n";
+    replayCaptured();
+    return false;
+  }
+  return false;
 }
 
 bool runRocMlirOnKernel(ModuleOp kernelModule, StringRef arch,

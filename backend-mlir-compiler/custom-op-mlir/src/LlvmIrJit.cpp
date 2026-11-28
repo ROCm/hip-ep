@@ -178,6 +178,20 @@ llvm::orc::LLJITBuilder makeLLJITBuilder() {
   }
 
   builder.setObjectLinkingLayerCreator(ReservingObjectLayerCreator{});
+#else
+  // JITLink maps each linked object on its own, so an object's code can land
+  // more than 2 GB from a symbol another object defines -- LLJIT's
+  // __dso_handle, which runtime.bc's static constructors take the address
+  // of. With the small code model that reference is a 32-bit PC-relative
+  // fixup, and linking fails ("out of range of Delta32 fixup") once a process
+  // has mapped enough: many JIT instances, or a large model's memory. The
+  // large code model addresses data with 64-bit absolutes, at any distance.
+  if (auto jtmb = llvm::orc::JITTargetMachineBuilder::detectHost()) {
+    jtmb->setCodeModel(llvm::CodeModel::Large);
+    builder.setJITTargetMachineBuilder(std::move(*jtmb));
+  } else {
+    llvm::consumeError(jtmb.takeError());
+  }
 #endif
 
   return builder;
@@ -435,6 +449,21 @@ bool isSharedLibraryFile(llvm::StringRef path) {
 bool installSearchGenerators(llvm::orc::LLJIT &jit) {
   auto &jd = jit.getMainJITDylib();
   const char global_prefix = jit.getDataLayout().getGlobalPrefix();
+
+#ifdef _WIN32
+  // Experimental local memory profiling. The sidecar intercepts four HIP
+  // allocation APIs; absent this explicit environment variable, no change.
+  if (const char *counter = std::getenv("HIP_EP_PROFILE_ALLOCATOR_DLL")) {
+    auto gen =
+        llvm::orc::DynamicLibrarySearchGenerator::Load(counter, global_prefix);
+    if (!gen) {
+      LOG(ERROR) << "Allocation profiler load failed: "
+                 << llvm::toString(gen.takeError());
+      return false;
+    }
+    jd.addGenerator(std::move(*gen));
+  }
+#endif
 
   std::string last_load_error;
   auto loadFirst = [&](llvm::ArrayRef<const char *> names) {

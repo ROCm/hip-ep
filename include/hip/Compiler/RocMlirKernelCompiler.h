@@ -36,6 +36,8 @@
 namespace mlir {
 namespace hip {
 
+struct FuseRocMlirAnchorPassOptions;
+
 // One compiled kernel: the ELF blob plus the launch geometry rocMLIR picked.
 // A kernel argument that rocMLIR needs filled before every launch
 // (`rock.prefill`), such as the output of a split-K kernel, which the kernel
@@ -91,6 +93,24 @@ struct RocMlirEmbedOptions {
 // ROCK_ARCH wins, else a default the rock backend can parse.
 std::string resolveRocMlirArch();
 
+// The L2 cache size of device 0 in bytes, as the HIP runtime reports it, or 0
+// when there is no runtime or device to ask.
+int64_t resolveRocMlirL2CacheBytes();
+
+// The attention-f32-min-score-bytes option for `arch`:
+// HIPDNN_EP_ROCMLIR_ATTENTION_F32_MIN_SCORE_BYTES when set, else the L2 size
+// of device 0 when that device is `arch`, else 0. rocMlirArtifactTarget
+// records the value.
+int64_t resolveRocMlirAttentionF32MinScoreBytes(StringRef arch);
+
+// The attention options of the rocMLIR fusion, shared by CompilerDriver and
+// hip-rocmlir-compiler so both form the same kernels for the same target:
+// HIPDNN_EP_ROCMLIR_NO_ATTENTION=1 keeps attention as two gemm kernels and a
+// softmax, and non-accelerated f32 attention merges only above
+// resolveRocMlirAttentionF32MinScoreBytes(options.arch). Set options.arch
+// first.
+void setRocMlirAttentionOptions(FuseRocMlirAnchorPassOptions &options);
+
 // The gemm element types, printed as in IR (f16, bf16, ...), that `arch`
 // runs on matrix cores, for the rocMLIR fusion's gemm-gemm-accel-types option.
 std::vector<std::string> getRocMlirGemmAccelTypes(MLIRContext &context,
@@ -143,10 +163,14 @@ bool isRocMlirElementwiseKernelModule(ModuleOp kernelModule);
 // tuning-space path.
 bool hasRocMlirComputation(ModuleOp kernelModule);
 
-// Pick the first perfConfig out of the tuning search space and compile with
-// it, or compile an elementwise kernel with no perfConfig. Expects
-// `kernelModule` to already be in rock form. This is what a caller gets when
-// it supplies no `compileOne`.
+// Compile an elementwise kernel with no perfConfig, or a conv or gemm with
+// the first perfConfig of the tuning search space that rocMLIR does not
+// reject as not applicable (for example a launch over the dispatch work-item
+// limit), without benchmarking. Each config that fails gets a warning on
+// stderr. Expects `kernelModule` to already be in rock form. Each config is
+// tried on a copy, so a conv or gemm module is left unmodified; an
+// elementwise kernel compiles in place. This is what a caller gets when it
+// supplies no `compileOne`.
 bool compileRocMlirDefaultPerfConfig(ModuleOp kernelModule, StringRef arch,
                                      CompiledKernel &out);
 

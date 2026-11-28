@@ -30,6 +30,7 @@
 #include "hip/InitAllPasses.h"
 #include "hip/Support/DiskFileSystem.h"
 #include "hip/Target/LLVM/LLVMBackend.h"
+#include "hip/debug_log.h"
 
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Func/Transforms/Passes.h"
@@ -57,6 +58,7 @@
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/StringMap.h"
+
 #include "llvm/ADT/StringRef.h"
 #include "llvm/ADT/StringSet.h"
 #include "llvm/IR/LLVMContext.h"
@@ -67,6 +69,7 @@
 #include "llvm/Support/ThreadPool.h"
 #include "llvm/Support/Threading.h"
 #include "llvm/Support/raw_ostream.h"
+#include <optional>
 
 #include "CrashHandler.h"
 
@@ -74,7 +77,6 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
-#include <cstring>
 #include <limits>
 #include <memory>
 #include <numeric>
@@ -82,14 +84,6 @@
 #include <string>
 #include <thread>
 #include <vector>
-
-// Same convention as MIGraphX `enabled(MIGRAPHX_SKIP_BENCHMARKING)`: unset or
-// "0" is off; any other value skips GPU benchmarking and affixes the first
-// enumerated perfConfig.
-static bool skipBenchmarking() {
-  const char *env = std::getenv("HIP_ROCMLIR_SKIP_BENCHMARKING");
-  return env && std::strcmp(env, "0") != 0;
-}
 
 using mlir::hip::CompiledKernel;
 
@@ -158,6 +152,7 @@ int main(int argc, char **argv) {
   std::string dumpHipPath;
   std::string dumpTosaPath;
   bool dumpHighLevel = false;
+  std::optional<int64_t> attentionF32MinScoreBytes;
   bool autotuneFlagSeen = false;
   // On unless HIP_ROCMLIR_SKIP_BENCHMARKING says otherwise: benchmarking is
   // the reason this tool exists, unlike the EP, which opts in.
@@ -181,10 +176,12 @@ int main(int argc, char **argv) {
     } else if (arg == "--autotune") {
       autotuneFlagSeen = true;
       autotuneEnabled = true;
+      autotune.tuningTypeProvided = true;
       autotune.space = mlir::hip::AutotuneSpace::Quick;
     } else if (llvm::StringRef(arg).starts_with("--autotune=")) {
       autotuneFlagSeen = true;
       autotuneEnabled = true;
+      autotune.tuningTypeProvided = true;
       llvm::StringRef kind = llvm::StringRef(arg).drop_front(11);
       if (!mlir::hip::parseAutotuneSpace(kind, autotune.space)) {
         llvm::errs() << "error: unknown autotune space '" << kind
@@ -203,25 +200,51 @@ int main(int argc, char **argv) {
         llvm::errs() << "error: invalid --autotune-warmup value\n";
         return 1;
       }
+    } else if (arg == "--problem-cache" && i + 1 < argc) {
+      autotune.problemCachePath = argv[++i];
+    } else if (arg == "--dump-problem-cache" && i + 1 < argc) {
+      autotune.problemCacheDumpPath = argv[++i];
     } else if (arg == "--autotune-runs" && i + 1 < argc) {
       if (llvm::StringRef(argv[++i]).getAsInteger(10, autotune.measuredRuns) ||
           autotune.measuredRuns == 0) {
         llvm::errs() << "error: --autotune-runs must be greater than zero\n";
         return 1;
       }
+    } else if (arg == "--attention-f32-min-score-bytes" && i + 1 < argc) {
+      int64_t bytes = 0;
+      if (llvm::StringRef(argv[++i]).getAsInteger(10, bytes) || bytes < 0) {
+        llvm::errs()
+            << "error: invalid --attention-f32-min-score-bytes value\n";
+        return 1;
+      }
+      attentionF32MinScoreBytes = bytes;
     } else if (argv[i][0] != '-') {
       inputFilename = argv[i];
     }
   }
-  if (skipBenchmarking())
+  if (autotune.problemCachePath.empty()) {
+    if (const char *env = std::getenv("HIP_ROCMLIR_PROBLEM_CACHE"))
+      autotune.problemCachePath = env;
+  }
+  if (mlir::hip::rocMlirSkipBenchmarking())
     autotuneEnabled = false;
 #if !HIP_ROCMLIR_AUTOTUNE
-  if (autotuneFlagSeen && autotuneEnabled) {
+  if ((autotuneFlagSeen && autotuneEnabled) ||
+      !autotune.problemCacheDumpPath.empty()) {
     llvm::errs() << "error: autotune requires a real HIP build\n";
     return 1;
   }
   autotuneEnabled = false;
 #endif
+  // After the stub override. A HIP_ROCMLIR_AUTOTUNE=0 build leaves
+  // autotuneEnabled true until that block, and --problem-cache without
+  // --autotune would otherwise be ignored with no warning.
+  if (!autotune.problemCachePath.empty() && !autotuneEnabled)
+    llvm::errs() << "warning: problem cache ignored because autotune is off\n";
+  if (!autotune.problemCacheDumpPath.empty() && !autotuneEnabled) {
+    llvm::errs() << "error: --dump-problem-cache requires autotune\n";
+    return 1;
+  }
   if (inputFilename.empty() || outputPath.empty()) {
     llvm::errs()
         << "Usage: " << argv[0]
@@ -237,7 +260,11 @@ int main(int argc, char **argv) {
         << "  --autotune[=quick|full|exhaustive]\n"
         << "                       Override the default quick autotune space "
            "and\n"
-        << "                       embed the fastest GPU candidate.\n"
+        << "                       embed the fastest GPU candidate. A given\n"
+        << "                       tuning type skips the shipped "
+           "problem-cache\n"
+        << "                       LUT. --problem-cache is still consulted "
+           "first.\n"
         << "  --autotune-bench=adaptive|simple\n"
         << "                       How candidates are timed (default: "
            "adaptive, or\n"
@@ -259,6 +286,22 @@ int main(int argc, char **argv) {
         << "                       measured 4.2e-02 to 7.5e-02 ms, wider than "
            "the\n"
         << "                       differences being searched for.\n"
+        << "  --problem-cache <file.fb>\n"
+        << "                       Takes priority over the search. Use this\n"
+        << "                       LUT FlatBuffer instead of the shipped\n"
+        << "                       table. An identical problem string is\n"
+        << "                       compiled as stored. HIP_ROCMLIR_PROBLEM_"
+           "CACHE\n"
+        << "                       sets the same path. A conv miss requires\n"
+        << "                       matching arch, dtype, -F, layouts, stride,\n"
+        << "                       dilation, and fusions, then the nearest\n"
+        << "                       M/N/K tile (weights 1) that fits. A tile\n"
+        << "                       that fails to compile is skipped for the\n"
+        << "                       next nearest; otherwise the search runs.\n"
+        << "  --dump-problem-cache <file.json>\n"
+        << "                       After autotune, write the LUT JSON\n"
+        << "                       (configs, points, fallbacks). Compile it\n"
+        << "                       to a .fb with problem_cache_to_fb.py.\n"
         << "  --verbose            Print per-config compile/benchmark lines "
            "and the\n"
         << "                       selected perfConfig.\n"
@@ -273,6 +316,17 @@ int main(int argc, char **argv) {
         << "                       write the rock MLIR (text) to <output> "
            "instead of\n"
         << "                       the compiled bitcode.\n"
+        << "  --attention-f32-min-score-bytes <n>\n"
+        << "                       f32 attention without matrix acceleration\n"
+        << "                       merges only above n bytes of scores; 0 "
+           "turns\n"
+        << "                       that off. Default: "
+           "HIPDNN_EP_ROCMLIR_ATTENTION_\n"
+        << "                       F32_MIN_SCORE_BYTES, else the L2 size of "
+           "device 0\n"
+        << "                       when it is the target arch, else 0. Pass "
+           "the\n"
+        << "                       EP's value when compiling for another GPU.\n"
         << "  Set ROCK_ARCH to override the target GPU arch (default: "
         << mlir::hip::resolveRocMlirArch() << ").\n"
         << "  Set HIP_ROCMLIR_SKIP_BENCHMARKING=1 to skip autotune and affix "
@@ -368,6 +422,16 @@ int main(int argc, char **argv) {
   std::vector<std::string> accelTypes =
       mlir::hip::getRocMlirGemmAccelTypes(*module->getContext(), arch);
   fuseOpts.gemmGemmAccelTypes.assign(accelTypes.begin(), accelTypes.end());
+  fuseOpts.standaloneElementwise =
+      !hip_env_is_on("HIPDNN_EP_ROCMLIR_NO_STANDALONE_ELEMENTWISE");
+  // As in CompilerDriver: an i4 filter compiles only under some perfConfigs,
+  // which autotuning finds.
+  fuseOpts.int4Weights = autotuneEnabled && HIP_ROCMLIR_AUTOTUNE;
+  mlir::hip::setRocMlirAttentionOptions(fuseOpts);
+  if (attentionF32MinScoreBytes)
+    fuseOpts.attentionF32MinScoreBytes = *attentionF32MinScoreBytes;
+  llvm::errs() << "[hip-rocmlir-compiler] attention-f32-min-score-bytes="
+               << fuseOpts.attentionF32MinScoreBytes << "\n";
   mlir::hip::addRocMlirFusionPasses(pm, fuseOpts);
 
   if (mlir::failed(pm.run(*module))) {
@@ -479,13 +543,18 @@ int main(int argc, char **argv) {
   bool embedOk =
       mlir::hip::compileAndEmbedRocMlirKernels(*module, embedOpts).succeeded();
   // Whether or not the embed succeeded: the pool and benchmark figures explain
-  // where a slow or failed compile spent its time.
+  // where a slow or failed compile spent its time. The LUT is written only
+  // after a successful embed, so a failed compile does not replace a good table
+  // with a partial one.
   if (autotuner) {
     compilePhaseTimes.perfConfigCompileMs +=
         autotuner->phaseTimes().perfConfigCompileMs;
     compilePhaseTimes.benchmarkMs += autotuner->phaseTimes().benchmarkMs;
   }
   if (!embedOk)
+    return 1;
+  if (autotuner && !autotune.problemCacheDumpPath.empty() &&
+      !autotuner->dumpProblemCache(autotune.problemCacheDumpPath))
     return 1;
 
   // Stage 4: run the standard ONNX-to-HIP tail (shape inference, constant

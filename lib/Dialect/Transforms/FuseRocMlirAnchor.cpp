@@ -38,19 +38,103 @@ namespace mlir::hip {
 
 namespace {
 
-enum class Decomposition { None, QLinearConv, QLinearMatMul, DequantizedConv };
+enum class Decomposition {
+  None,
+  QLinearConv,
+  QLinearMatMul,
+  DequantizedConv,
+  Int4Weights
+};
 
 void sortByBlockOrder(SmallVectorImpl<Operation *> &ops) {
   llvm::sort(ops,
              [](Operation *a, Operation *b) { return a->isBeforeInBlock(b); });
 }
 
+bool allEqual(ArrayAttr values, int64_t expected) {
+  return llvm::all_of(values, [&](Attribute a) {
+    return cast<IntegerAttr>(a).getInt() == expected;
+  });
+}
+
+// The weights operand that an anchor's kernel can read as packed int4: the
+// filter of a 1x1 convolution, or the B operand [K, N] of a matmul or gemm
+// that does not transpose it.
+OpOperand *getWeightOperand(Operation *anchor) {
+  if (auto conv = dyn_cast<ConvOp>(anchor)) {
+    if (conv.getGroup() != 1 || !allEqual(conv.getKernelShape(), 1) ||
+        !allEqual(conv.getStrides(), 1) || !allEqual(conv.getPads(), 0) ||
+        !allEqual(conv.getDilations(), 1))
+      return nullptr;
+    return &conv.getWeightsMutable();
+  }
+  if (auto matmul = dyn_cast<MatmulOp>(anchor))
+    return matmul.getTransB() == 0 ? &matmul.getBMutable() : nullptr;
+  if (auto gemm = dyn_cast<GemmOp>(anchor))
+    return gemm.getTransB() == 0 ? &gemm.getInputBMutable() : nullptr;
+  return nullptr;
+}
+
+// The weights dequantize that the kernel can read as 4-bit values: packed
+// INT4 (signless i8 storage) or UINT4 (ui8 storage) of a constant or an
+// argument. Its scale and zero point are per tensor, per output channel (a
+// filter's axis 0, B's axis 1), or, for B, per block of K along axis 0. Two
+// nibbles share a byte along the innermost dimension, so that extent is even.
+DequantizeLinearOp getInt4Weights(Operation *anchor) {
+  OpOperand *operand = getWeightOperand(anchor);
+  if (!operand)
+    return nullptr;
+  auto dq = operand->get().getDefiningOp<DequantizeLinearOp>();
+  if (!dq || !dq->hasOneUse() || !dq.getPackedInt4())
+    return nullptr;
+  bool filter = isa<ConvOp>(anchor);
+  auto weightType = dyn_cast<RankedTensorType>(dq.getResult(0).getType());
+  auto inputType = dyn_cast<RankedTensorType>(dq.getInput().getType());
+  if (!weightType || !inputType || !weightType.hasStaticShape() ||
+      weightType.getRank() != (filter ? 4 : 2) ||
+      weightType.getDimSize(1) % 2 != 0 ||
+      !isa<FloatType>(weightType.getElementType()))
+    return nullptr;
+  Type storage = inputType.getElementType();
+  if (!storage.isSignlessInteger(8) && !storage.isUnsignedInteger(8))
+    return nullptr;
+  int64_t channelAxis = filter ? 0 : 1;
+  int64_t channels = weightType.getDimSize(channelAxis);
+  int64_t blockSize = dq.getBlockSize();
+  SmallVector<int64_t> blockedShape;
+  if (blockSize != 0) {
+    int64_t depth = weightType.getDimSize(0);
+    if (filter || dq.getAxis() != 0 || blockSize < 0 || depth % blockSize != 0)
+      return nullptr;
+    blockedShape = {depth / blockSize, channels};
+  }
+  auto isParam = [&](Value value, Type elementType) {
+    auto type = dyn_cast<RankedTensorType>(value.getType());
+    if (!type || !type.hasStaticShape() || type.getElementType() != elementType)
+      return false;
+    if (blockSize != 0)
+      return type.getShape() == ArrayRef<int64_t>(blockedShape);
+    return type.getNumElements() == 1 ||
+           (type.getRank() == 1 && type.getDimSize(0) == channels &&
+            dq.getAxis() == channelAxis);
+  };
+  if (!isParam(dq.getScale(), weightType.getElementType()))
+    return nullptr;
+  if (Value zp = dq.getZeroPoint(); zp && !isParam(zp, storage))
+    return nullptr;
+  Value weights = dq.getInput();
+  if (!weights.getDefiningOp<ConstantOp>() && !isa<BlockArgument>(weights))
+    return nullptr;
+  return dq;
+}
+
 // The anchors and how each becomes the op that rocMLIR compiles. An i32
 // matmul or convolution has an exact HIP kernel; outlining it asks rocMLIR to
 // compile a non-quantized integer tosa op, which this pipeline does not
 // establish. The i32 accumulator of a quantized anchor is its init, not an
-// input.
-std::optional<Decomposition> getAnchorKind(Operation *op) {
+// input. With `int4Weights`, a float convolution, matmul or gemm of packed-int4
+// weights takes their dequantize into its kernel.
+std::optional<Decomposition> getAnchorKind(Operation *op, bool int4Weights) {
   if (auto conv = dyn_cast<QLinearConvOp>(op))
     return conv->getNumResults() == 1 && planQLinearConv(conv)
                ? std::optional(Decomposition::QLinearConv)
@@ -83,6 +167,8 @@ std::optional<Decomposition> getAnchorKind(Operation *op) {
     if (auto type = dyn_cast<TensorType>(operand.getType());
         type && !type.hasStaticShape())
       return std::nullopt;
+  if (int4Weights && getInt4Weights(op))
+    return Decomposition::Int4Weights;
   return Decomposition::None;
 }
 
@@ -131,53 +217,6 @@ int64_t estimateActivationReloads(Operation *anchor) {
 // that a prologue may cost before a separate kernel computing it once wins.
 constexpr int64_t kMaxPrologueLoads = 9;
 
-// A float gemm with a few output columns and a long reduction has too few
-// output tiles to fill the GPU; rocMLIR then splits the reduction across
-// workgroups that atomically add partial sums (split-K). It offers split-K
-// only when every epilogue op is linear and the result is a float type with
-// atomic add, so such an anchor takes no quantize, clamp or other nonlinear
-// epilogue op: one would cost it every split-K configuration.
-constexpr int64_t kSplitKMaxColumns = 64;
-constexpr int64_t kSplitKMinDepthPerColumn = 16;
-
-bool reliesOnSplitK(Operation *anchor) {
-  Value a;
-  bool transA = false;
-  if (auto matmul = dyn_cast<MatmulOp>(anchor)) {
-    a = matmul.getA();
-    transA = matmul.getTransA() != 0;
-  } else if (auto gemm = dyn_cast<GemmOp>(anchor)) {
-    a = gemm.getInputA();
-    transA = gemm.getTransA() != 0;
-  } else {
-    return false;
-  }
-  auto aType = dyn_cast<ShapedType>(a.getType());
-  auto result = dyn_cast<ShapedType>(anchor->getResult(0).getType());
-  if (!aType || !aType.hasStaticShape() || aType.getRank() < 2 || !result ||
-      !result.hasStaticShape() || !isa<FloatType>(result.getElementType()))
-    return false;
-  int64_t depth = aType.getDimSize(aType.getRank() - (transA ? 2 : 1));
-  int64_t columns = result.getShape().back();
-  return columns <= kSplitKMaxColumns &&
-         depth >= kSplitKMinDepthPerColumn * columns;
-}
-
-// The epilogue ops that rocMLIR keeps under split-K, where each split applies
-// them to its partial sum: an add or subtract, a negate, a float-to-float
-// cast, and a multiply or divide that reads the kernel value once.
-bool isSplitKEpilogueOp(Operation &op, const DenseSet<Value> &fromKernel) {
-  if (isa<AddOp, SubOp, NegOp>(op))
-    return true;
-  if (isa<MulOp, DivOp>(op))
-    return llvm::count_if(op.getOperands(),
-                          [&](Value v) { return fromKernel.contains(v); }) == 1;
-  if (auto cast = dyn_cast<CastOp>(op))
-    return isa<FloatType>(getElementTypeOrSelf(cast.getInput().getType())) &&
-           isa<FloatType>(getElementTypeOrSelf(cast->getResult(0).getType()));
-  return false;
-}
-
 // Whether every op of `module` keeps an unsigned value's meaning when
 // HipToTosa relabels the kernel to signless. Otherwise rocMLIR rejects the
 // kernel; an elementwise kernel then runs as HIP ops, but a conv or gemm
@@ -192,6 +231,116 @@ bool holdsQdq(RocMlirElementwiseOp module) {
   return llvm::any_of(module.getBody().front(), [](Operation &op) {
     return isa<DequantizeLinearOp, QuantizeLinearOp>(op);
   });
+}
+
+// A static integer nearest upsample is a repeated read of the input: with
+// asymmetric coordinates and floor rounding, output o copies input o / scale.
+// round_prefer_floor matches that repeat only for scales 1 and 2, because a
+// larger scale rounds some samples in the block to the next input pixel.
+// rocMLIR convolution is 2D or 3D, and only spatial axes may grow. ResizeLayout
+// rejects a resized N, and a resized C on a 5-D input, so a growth there must
+// keep failing in hip.resize rather than start working through this view.
+bool isNearestRepeatResize(ResizeOp resize) {
+  if (!resize.getRuntimeScales().empty())
+    return false;
+  if (resize.getMode() != 0 || resize.getCoordTransform() != 1)
+    return false;
+  int64_t nearest = resize.getNearestMode();
+  if (nearest != 0 && nearest != 2)
+    return false;
+
+  auto inType = dyn_cast<RankedTensorType>(resize.getInput().getType());
+  auto outType = dyn_cast<RankedTensorType>(resize.getResult(0).getType());
+  if (!inType || !outType || !inType.hasStaticShape() ||
+      !outType.hasStaticShape() || inType.getRank() != outType.getRank())
+    return false;
+  if (inType.getRank() != 4 && inType.getRank() != 5)
+    return false;
+
+  bool grew = false;
+  SmallVector<int64_t> ratios;
+  ratios.reserve(inType.getRank());
+  for (auto [axis, dims] :
+       llvm::enumerate(llvm::zip(inType.getShape(), outType.getShape()))) {
+    auto [inDim, outDim] = dims;
+    if (inDim <= 0 || outDim < inDim || outDim % inDim != 0)
+      return false;
+    int64_t ratio = outDim / inDim;
+    if (axis < 2 && ratio != 1)
+      return false;
+    if (ratio > 1)
+      grew = true;
+    if (nearest == 0 && ratio > 2)
+      return false;
+    ratios.push_back(ratio);
+  }
+  if (!grew)
+    return false;
+
+  // The runtime samples with the attribute scale, not out/in. A near-integer
+  // value such as 2.0000004 for an 8 -> 16 resize still grows by 2, but
+  // floor(o / scale) disagrees with the repeat view's o / 2, so reject it.
+  if (ArrayAttr scales = resize.getScalesAttr()) {
+    if (static_cast<int64_t>(scales.size()) != inType.getRank())
+      return false;
+    for (auto [attr, ratio] : llvm::zip(scales.getValue(), ratios)) {
+      double scale = cast<FloatAttr>(attr).getValueAsDouble();
+      if (scale != static_cast<double>(ratio))
+        return false;
+    }
+  }
+  return true;
+}
+
+// [N, C, H, W] -> [N, C, H, 1, W, 1] -> broadcast the new axes to the integer
+// scale -> [N, C, H*scale, W*scale]. Axes with scale 1 are left unchanged.
+Value buildNearestRepeatView(RewriterBase &rewriter, Location loc,
+                             Value context, Value input, Type resultType) {
+  auto inType = cast<RankedTensorType>(input.getType());
+  auto outType = cast<RankedTensorType>(resultType);
+  ArrayRef<int64_t> inShape = inType.getShape();
+  ArrayRef<int64_t> outShape = outType.getShape();
+
+  SmallVector<int64_t> splitShape;
+  SmallVector<int64_t> broadcastShape;
+  SmallVector<ReassociationIndices> reassoc;
+  int64_t axis = 0;
+  for (int64_t i = 0, rank = inType.getRank(); i < rank; ++i) {
+    int64_t scale = outShape[i] / inShape[i];
+    ReassociationIndices group;
+    group.push_back(axis++);
+    splitShape.push_back(inShape[i]);
+    broadcastShape.push_back(inShape[i]);
+    if (scale > 1) {
+      group.push_back(axis++);
+      splitShape.push_back(1);
+      broadcastShape.push_back(scale);
+    }
+    reassoc.push_back(std::move(group));
+  }
+
+  Type elemType = inType.getElementType();
+  auto splitType = RankedTensorType::get(splitShape, elemType);
+  SmallVector<OpFoldResult> splitFolds;
+  for (int64_t dim : splitShape)
+    splitFolds.push_back(rewriter.getIndexAttr(dim));
+  Value split = tensor::ExpandShapeOp::create(rewriter, loc, splitType, input,
+                                              reassoc, splitFolds);
+
+  if (splitShape == broadcastShape)
+    return tensor::CollapseShapeOp::create(rewriter, loc, outType, split,
+                                           reassoc);
+
+  auto shapeType = RankedTensorType::get(
+      {static_cast<int64_t>(broadcastShape.size())}, rewriter.getI64Type());
+  Value shape = arith::ConstantOp::create(
+      rewriter, loc, shapeType,
+      DenseIntElementsAttr::get(shapeType, broadcastShape));
+  Value init = tensor::EmptyOp::create(rewriter, loc, broadcastShape, elemType);
+  Value expanded = ExpandOp::create(rewriter, loc, context, split, shape, init)
+                       ->getResult(0);
+  return tensor::CollapseShapeOp::create(rewriter, loc, outType, expanded,
+                                         reassoc);
 }
 
 // One kernel: an anchor and the modules it takes.
@@ -222,6 +371,7 @@ public:
   Value getContext() const { return context; }
   SetVector<Value> &getOperands() { return operands; }
   SetVector<Operation *> &getOps() { return ops; }
+  ArrayRef<ResizeOp> getNearestUpsamples() const { return nearestUpsamples; }
 
   void setChain(ArrayRef<Operation *> chain);
   // Returns why the region cannot be outlined, or null when it can; `moved`
@@ -234,6 +384,7 @@ private:
   void cloneInlineScalars();
   void absorbInt4Weights();
   void absorbInputProducers(ArrayRef<std::pair<Value, bool>> roots);
+  void absorbNearestUpsamples();
   void absorbOperandFreeProducers();
   void collectRemainingOperands();
   std::optional<SmallVector<Operation *>> readersToMove() const;
@@ -250,6 +401,9 @@ private:
   SetVector<Operation *> ops;
   // What the epilogue reads from outside: the residuals, biases, and scales.
   SmallVector<Value> epilogueInputs;
+  // Nearest upsamples rebuilt as a view inside the kernel. Their results stay
+  // operands of the anchor in main_graph and are mapped at clone time.
+  SmallVector<ResizeOp> nearestUpsamples;
 };
 
 // Each chain value read outside becomes a kernel result, in chain order.
@@ -422,6 +576,36 @@ void KernelRegion::absorbInputProducers(
   operands = std::move(ordered);
 }
 
+// A nearest integer upsample in front of this convolution is a view of the
+// smaller tensor. Pass that tensor in and rebuild the view inside the kernel;
+// leaving hip.resize outside would still write the expanded copy. Only the
+// convolution input is absorbed, and only when that resize has no other user.
+void KernelRegion::absorbNearestUpsamples() {
+  auto conv = dyn_cast<ConvOp>(anchor);
+  if (!conv)
+    return;
+  Value input = conv.getInput();
+  if (!operands.contains(input))
+    return;
+  auto resize = input.getDefiningOp<ResizeOp>();
+  if (!resize || !resize->hasOneUse() || !isNearestRepeatResize(resize))
+    return;
+  if (!llvm::all_of(resize->getUsers(),
+                    [&](Operation *user) { return ops.contains(user); }))
+    return;
+  Value root = resize.getInput();
+  if (!isStaticTensor(root) || !isKernelIOValue(root))
+    return;
+
+  SmallVector<Value> ordered(operands.begin(), operands.end());
+  for (Value &operand : ordered)
+    if (operand == input)
+      operand = root;
+  operands.clear();
+  operands.insert_range(ordered);
+  nearestUpsamples.push_back(resize);
+}
+
 // `ops` is cloned into an IsolatedFromAbove func, so every value it reads has
 // to resolve inside that func: a materialised destination, such as the
 // reshape of an empty that widens a 1-D convolution, travels with the ops that
@@ -445,9 +629,13 @@ void KernelRegion::absorbOperandFreeProducers() {
 }
 
 void KernelRegion::collectRemainingOperands() {
+  DenseSet<Value> rewritten;
+  for (ResizeOp resize : nearestUpsamples)
+    rewritten.insert(resize.getResult(0));
   for (Operation *op : ops)
     for (Value operand : op->getOperands())
-      if (operand != context && !ops.contains(operand.getDefiningOp()))
+      if (operand != context && !rewritten.contains(operand) &&
+          !ops.contains(operand.getDefiningOp()))
         operands.insert(operand);
   // Cloning follows this order, so a producer has to come before its reader.
   ops = topologicalSort(ops);
@@ -500,6 +688,7 @@ const char *KernelRegion::complete(ArrayRef<std::pair<Value, bool>> roots,
   cloneInlineScalars();
   absorbInt4Weights();
   absorbInputProducers(roots);
+  absorbNearestUpsamples();
   absorbOperandFreeProducers();
   collectRemainingOperands();
   if (!llvm::all_of(operands, isKernelIOValue) ||
@@ -552,6 +741,7 @@ struct KernelParts {
   const SetVector<Operation *> &ops;
   ArrayRef<Value> results;
   ArrayRef<Operation *> moved;
+  ArrayRef<ResizeOp> nearestUpsamples;
 };
 
 // `rankOneShape` is the shape operand of every rank-0 promotion in the block,
@@ -592,6 +782,12 @@ RocMlirOp outline(const KernelParts &parts, bool elementwise,
                 ub::PoisonOp::create(rewriter, loc, context.getType()));
     for (auto [index, operand] : llvm::enumerate(operands))
       mapping.map(operand, body->getArgument(index));
+    for (ResizeOp resize : parts.nearestUpsamples) {
+      Value viewed = buildNearestRepeatView(
+          rewriter, resize.getLoc(), mapping.lookup(context),
+          mapping.lookup(resize.getInput()), resize.getResult(0).getType());
+      mapping.map(resize.getResult(0), viewed);
+    }
     for (Operation *op : ops)
       rewriter.clone(*op, mapping);
     func::ReturnOp::create(rewriter, loc,
@@ -659,18 +855,32 @@ RocMlirOp outline(const KernelParts &parts, bool elementwise,
   for (Operation *op : llvm::reverse(ops))
     if (op->use_empty() && (!isa<ConstantOp>(op) || isOpTriviallyDead(op)))
       rewriter.eraseOp(op);
+  // A pointwise epilogue replaces the module, not the convolution. Drop those
+  // intermediates first so an absorbed resize is use_empty. Only a
+  // tensor.empty destination is safe to drop: a side-effecting producer of
+  // the outs() buffer must stay even when its result is unused.
+  for (ResizeOp resize : parts.nearestUpsamples) {
+    if (!resize->use_empty())
+      continue;
+    Value init = resize.getOutput();
+    rewriter.eraseOp(resize);
+    if (auto empty = init.getDefiningOp<tensor::EmptyOp>();
+        empty && empty->use_empty())
+      rewriter.eraseOp(empty);
+  }
   rewriteQuantizedBinaryOps(kernel);
   return dispatch;
 }
 
 class AnchorPlanner {
 public:
-  explicit AnchorPlanner(Block &block) : block(block) {}
+  AnchorPlanner(Block &block, bool int4Weights)
+      : block(block), int4Weights(int4Weights) {}
 
   SmallVector<KernelPlan> plan() {
     SmallVector<KernelPlan> plans;
     for (Operation &op : block)
-      if (std::optional<Decomposition> kind = getAnchorKind(&op))
+      if (std::optional<Decomposition> kind = getAnchorKind(&op, int4Weights))
         plans.push_back({&op, *kind, {}, {}});
     for (KernelPlan &plan : plans)
       planEpilogue(plan);
@@ -898,6 +1108,7 @@ private:
   }
 
   Block &block;
+  bool int4Weights;
   DenseSet<Operation *> taken;
 };
 
@@ -908,6 +1119,108 @@ SmallVector<Operation *> getChain(Operation *anchor,
   SmallVector<Operation *> chain = {anchor};
   llvm::append_range(chain, epilogue);
   return chain;
+}
+
+// Splits the packed-int4 weights dequantize of a planned anchor into the ops
+// its kernel takes, which read the 4-bit weights, and returns them:
+//
+//   (dequantize(w, 1) - dequantize(zp, 1)) * scale
+//
+// The zero point is dequantized outside the kernel, once per inference: it is
+// broadcast over the weights, and rocMLIR cannot pack an i4 value that a
+// broadcast reads. Both differences are of small integers, so the result is
+// exactly the one rounding of (w - zp) * scale. Blocked weights [K, N] are
+// viewed as [K / bs, bs, N] for the broadcast of the [K / bs, N] parameters
+// and viewed back; the dequantize itself is per element.
+SmallVector<Operation *> rewriteInt4Weights(Operation *anchor,
+                                            RewriterBase &rewriter) {
+  DequantizeLinearOp dq = getInt4Weights(anchor);
+  OpOperand *operand = getWeightOperand(anchor);
+  Location loc = dq.getLoc();
+  Value ctx = anchor->getOperand(0);
+  auto weightType = cast<RankedTensorType>(dq.getResult(0).getType());
+  Type elementType = weightType.getElementType();
+  bool filter = isa<ConvOp>(anchor);
+  int64_t blockSize = dq.getBlockSize();
+  int64_t channels = weightType.getDimSize(filter ? 0 : 1);
+  rewriter.setInsertionPoint(dq);
+  auto scalarType = RankedTensorType::get({}, elementType);
+  Value one =
+      emitConstant(rewriter, loc,
+                   DenseElementsAttr::get(
+                       scalarType, rewriter.getFloatAttr(elementType, 1.0)));
+  auto dequantize = [&](Value input, RankedTensorType type) {
+    auto op = DequantizeLinearOp::create(
+        rewriter, loc, TypeRange{type}, ctx, input, one, Value(),
+        emitTensorEmpty(rewriter, loc, type), dq.getAxisAttr(),
+        rewriter.getI64IntegerAttr(0));
+    op.setPackedInt4(true);
+    return op;
+  };
+
+  // The shape the arithmetic runs in, and how a parameter broadcasts into
+  // it: a filter's [C] as [C, 1, 1, 1], B's [N] as [1, N], and B's blocked
+  // [K / bs, N] as [K / bs, 1, N].
+  RankedTensorType computeType = weightType;
+  if (blockSize != 0) {
+    int64_t depth = weightType.getDimSize(0);
+    computeType = RankedTensorType::get(
+        {depth / blockSize, blockSize, channels}, elementType);
+  }
+  auto broadcastable = [&](Value value) -> Value {
+    auto type = cast<RankedTensorType>(value.getType());
+    if (blockSize != 0) {
+      auto expanded = RankedTensorType::get({type.getDimSize(0), 1, channels},
+                                            type.getElementType());
+      return tensor::ExpandShapeOp::create(
+          rewriter, loc, expanded, value,
+          SmallVector<ReassociationIndices>{{0}, {1, 2}});
+    }
+    if (type.getRank() != 1 || type.getDimSize(0) != channels || channels == 1)
+      return value;
+    SmallVector<int64_t> shape(computeType.getRank(), 1);
+    shape[filter ? 0 : 1] = channels;
+    SmallVector<ReassociationIndices> groups = {
+        llvm::to_vector(llvm::seq<int64_t>(computeType.getRank()))};
+    return tensor::ExpandShapeOp::create(
+        rewriter, loc, RankedTensorType::get(shape, type.getElementType()),
+        value, groups);
+  };
+  SmallVector<ReassociationIndices> blockGroups = {{0, 1}, {2}};
+
+  SmallVector<Operation *> kernelOps;
+  DequantizeLinearOp weights = dequantize(dq.getInput(), weightType);
+  kernelOps.push_back(weights);
+  Value value = weights.getResult(0);
+  if (blockSize != 0) {
+    auto view = tensor::ExpandShapeOp::create(rewriter, loc, computeType, value,
+                                              blockGroups);
+    kernelOps.push_back(view);
+    value = view.getResult();
+  }
+  if (Value zp = dq.getZeroPoint()) {
+    auto zpType = cast<RankedTensorType>(zp.getType()).clone(elementType);
+    Value zpFloat = dequantize(zp, zpType).getResult(0);
+    auto sub = SubOp::create(rewriter, loc, TypeRange{computeType}, ctx, value,
+                             broadcastable(zpFloat),
+                             emitTensorEmpty(rewriter, loc, computeType));
+    kernelOps.push_back(sub);
+    value = sub.getResult(0);
+  }
+  auto mul = MulOp::create(rewriter, loc, TypeRange{computeType}, ctx, value,
+                           broadcastable(dq.getScale()),
+                           emitTensorEmpty(rewriter, loc, computeType));
+  kernelOps.push_back(mul);
+  value = mul.getResult(0);
+  if (blockSize != 0) {
+    auto back = tensor::CollapseShapeOp::create(rewriter, loc, weightType,
+                                                value, blockGroups);
+    kernelOps.push_back(back);
+    value = back.getResult();
+  }
+  rewriter.modifyOpInPlace(anchor, [&] { operand->set(value); });
+  rewriter.eraseOp(dq);
+  return kernelOps;
 }
 
 // Replaces a planned QLinear op or convolution of dequantizes with the integer
@@ -989,7 +1302,7 @@ public:
     if (funcOp.getSymName() != "main_graph" || funcOp.isExternal())
       return;
     Block &block = funcOp.getBody().front();
-    AnchorPlanner planner(block);
+    AnchorPlanner planner(block, int4Weights);
     SmallVector<KernelPlan> plans = planner.plan();
     claimed = &planner.getTaken();
     rankOneShape = Value();
@@ -1018,8 +1331,16 @@ public:
         block.getOps<RocMlirElementwiseOp>());
     for (RocMlirElementwiseOp module : leftover) {
       if (outlinesAlone(module)) {
-        outlineElementwise(module, rewriter, counter);
-        continue;
+        module = peelBoundaryTransposes(module, rewriter);
+        if (!module)
+          continue;
+        module = absorbInputViews(module, rewriter);
+        if (!module)
+          continue;
+        if (outlinesAlone(module)) {
+          outlineElementwise(module, rewriter, counter);
+          continue;
+        }
       }
       rewriter.setInsertionPoint(module);
       inlineRocMlirElementwise(module, rewriter);
@@ -1037,15 +1358,19 @@ public:
     });
     if (remaining.wasInterrupted())
       return signalPassFailure();
+    if (attention)
+      fuseAttentionKernels(funcOp, counter, gemmGemmAccelTypes,
+                           attentionF32MinScoreBytes);
     fuseGemmGemmKernels(funcOp, counter, gemmGemmAccelTypes);
   }
 
 private:
   // A plan is checked on the IR as it is when its turn comes, since an
   // earlier kernel may have moved its readers. A QLinear op or a convolution
-  // of dequantizes is decomposed only after that check passes, so a declined
-  // op keeps its HIP kernel. Without the prologue modules a plan may still
-  // outline; they are then inlined back with the other leftovers.
+  // of dequantizes is decomposed, and int4 weights split, only after that
+  // check passes, so a declined op keeps its HIP kernels. Without the prologue
+  // modules a plan may still outline; they are then inlined back with the other
+  // leftovers.
   LogicalResult outlinePlan(KernelPlan &plan, IRRewriter &rewriter,
                             int &counter) {
     bool keepQdqOut =
@@ -1071,7 +1396,10 @@ private:
     }
 
     SmallVector<Operation *> chain;
-    if (plan.kind == Decomposition::None) {
+    if (plan.kind == Decomposition::Int4Weights) {
+      plan.prologue.insert_range(rewriteInt4Weights(plan.anchor, rewriter));
+      chain = getChain(plan.anchor, plan.epilogue);
+    } else if (plan.kind == Decomposition::None) {
       chain = getChain(plan.anchor, plan.epilogue);
     } else {
       chain = decompose(plan, rewriter);
@@ -1087,7 +1415,8 @@ private:
                  "its kernel cannot be outlined: ")
              << reason;
     outline({region.getEnd(), region.getContext(), region.getOperands(),
-             region.getOps(), region.getResults(), moved},
+             region.getOps(), region.getResults(), moved,
+             region.getNearestUpsamples()},
             /*elementwise=*/false, rewriter, counter, arch, rankOneShape);
     return success();
   }
@@ -1100,6 +1429,8 @@ private:
   // cannot store a result that only transposes a kernel argument (through
   // reshapes) next to other results; such a module stays on the host.
   bool outlinesAlone(RocMlirElementwiseOp module) const {
+    if (!standaloneElementwise)
+      return false;
     Block &body = module.getBody().front();
     int launches = 0;
     for (Operation &op : body.without_terminator()) {
@@ -1107,7 +1438,8 @@ private:
       // as HIP ops either way.
       if (!isSignlessSafeUnderUnsigned(&op))
         return false;
-      if (isa<tensor::EmptyOp>(op) || isTosaLowerableReshape(&op))
+      if (isa<tensor::EmptyOp>(op) || isTosaLowerableReshape(&op) ||
+          isLowerableSlice(&op))
         continue;
       if (!isTosaLowerableInKernel(&op) && !isTosaLowerableQdq(&op))
         return false;
@@ -1132,6 +1464,249 @@ private:
            llvm::none_of(yield.getValues(), movesArgument);
   }
 
+  // rocMLIR tiles an elementwise kernel over its flattened output, so a
+  // transpose that moves the innermost dimension makes one side of the kernel
+  // access memory with a stride. Such a transpose at the edge of a module
+  // runs as a HIP transpose instead, and the kernel keeps the layout that it
+  // computes in. A peeled result transpose (with the reshapes around it) is
+  // one that only the module results read; a peeled input transpose reads a
+  // module input through reshapes. Returns the module that remains, or null
+  // when its ops could not form one again and stay as HIP ops.
+  RocMlirElementwiseOp peelBoundaryTransposes(RocMlirElementwiseOp module,
+                                              IRRewriter &rewriter) {
+    Block &body = module.getBody().front();
+    Operation *yield = body.getTerminator();
+    DenseSet<Value> yielded(yield->operand_begin(), yield->operand_end());
+    // When the innermost dimension of the input or of the output is small,
+    // the tile still reads or writes a few contiguous streams, and the kernel
+    // beats a separate HIP transpose. The crossover goes with the element
+    // count, the same for f16, f32 and i8.
+    auto innermostAtLeast = [](Value value, int64_t elements) {
+      int64_t size = cast<ShapedType>(value.getType()).getShape().back();
+      return !ShapedType::isDynamic(size) && size >= elements;
+    };
+    auto movesInnermost = [&](TransposeOp transpose) {
+      ArrayAttr perm = transpose.getPerm();
+      int64_t last = static_cast<int64_t>(perm.size()) - 1;
+      if (last <= 0 || cast<IntegerAttr>(perm[last]).getInt() == last)
+        return false;
+      // hip_transpose handles at most eight dimensions; a longer permutation
+      // stays in the kernel.
+      if (static_cast<int64_t>(perm.size()) > 8)
+        return false;
+      // The HIP transpose copies whole bytes, so a sub-byte element (an i1
+      // mask) stays in the kernel.
+      if (getElementTypeOrSelf(transpose.getInput().getType())
+              .getIntOrFloatBitWidth() < 8)
+        return false;
+      return innermostAtLeast(transpose.getInput(), peelMinInputElements) &&
+             innermostAtLeast(transpose->getResult(0), peelMinOutputElements);
+    };
+    auto storable = [&](Value value) {
+      auto type = dyn_cast<RankedTensorType>(value.getType());
+      if (!type || !type.hasStaticShape() || type.getRank() == 0)
+        return false;
+      if (auto intType = dyn_cast<IntegerType>(type.getElementType());
+          intType && intType.getWidth() > 32)
+        return false;
+      return yielded.contains(value) ||
+             isa_and_nonnull<DestinationStyleOpInterface>(
+                 value.getDefiningOp());
+    };
+
+    DenseSet<Operation *> peel;
+    for (TransposeOp transpose :
+         llvm::make_early_inc_range(body.getOps<TransposeOp>())) {
+      if (!movesInnermost(transpose))
+        continue;
+      // The reshapes between the transpose and what it reads.
+      SmallVector<Operation *> above;
+      Value source = transpose.getInput();
+      while (Operation *def = source.getDefiningOp()) {
+        if (!isTosaLowerableReshape(def))
+          break;
+        above.push_back(def);
+        source = def->getOperand(0);
+      }
+      bool readsInput = isa<BlockArgument>(source);
+
+      // The reshapes between the transpose and the yield, when only the yield
+      // reads the chain.
+      SmallVector<Operation *> below;
+      bool onlyYielded = true;
+      for (Operation *op = transpose;;) {
+        if (!op->use_empty() && llvm::all_of(op->getUsers(), [&](Operation *u) {
+              return u == yield;
+            }))
+          break;
+        if (!op->hasOneUse() ||
+            !isTosaLowerableReshape(*op->getUsers().begin())) {
+          onlyYielded = false;
+          break;
+        }
+        op = *op->getUsers().begin();
+        below.push_back(op);
+      }
+
+      bool peelsResult = onlyYielded && (readsInput || storable(source));
+      if (!peelsResult && !readsInput)
+        continue;
+      // A reshape that another module op also reads stays in the module, so
+      // the transpose gets its own copy of the reshapes it reads through.
+      if (llvm::any_of(above, [](Operation *op) { return !op->hasOneUse(); })) {
+        rewriter.setInsertionPoint(transpose);
+        Value copy = source;
+        SmallVector<Operation *> copies;
+        for (Operation *reshape : llvm::reverse(above)) {
+          IRMapping mapping;
+          mapping.map(reshape->getOperand(0), copy);
+          Operation *clone = rewriter.clone(*reshape, mapping);
+          copies.push_back(clone);
+          copy = clone->getResult(0);
+        }
+        rewriter.modifyOpInPlace(
+            transpose, [&] { transpose.getInputMutable().assign(copy); });
+        above = std::move(copies);
+      }
+      peel.insert(transpose);
+      peel.insert_range(above);
+      if (peelsResult)
+        peel.insert_range(below);
+    }
+    if (peel.empty())
+      return module;
+
+    // The remainder may end up inlined as HIP ops: when it saves no launch,
+    // or when, regrouped, it no longer outlines alone (a peeled transpose can
+    // become a result that only moves an argument). The HIP elementwise
+    // kernels cover f16 and f32 up to rank 4 (the broadcast ABI), and hip.silu
+    // has no HIP runtime entry, so a module whose remainder falls outside that
+    // keeps its transposes instead.
+    auto hipElementType = [](Type type) {
+      auto shaped = dyn_cast<ShapedType>(type);
+      return !shaped || ((shaped.getElementType().isF16() ||
+                          shaped.getElementType().isF32()) &&
+                         shaped.hasRank() && shaped.getRank() <= 4);
+    };
+    SmallVector<Operation *> kept;
+    bool computes = false;
+    bool hipTypes = true;
+    int launches = 0;
+    for (Operation &op : body.without_terminator()) {
+      if (isa<tensor::EmptyOp>(op) || peel.contains(&op))
+        continue;
+      kept.push_back(&op);
+      if (isTosaLowerableReshape(&op) || isLowerableSlice(&op))
+        continue;
+      ++launches;
+      computes |= !isa<TransposeOp>(op);
+      hipTypes &= !isa<SiluOp>(op) &&
+                  llvm::all_of(op.getOperandTypes(), hipElementType) &&
+                  llvm::all_of(op.getResultTypes(), hipElementType);
+    }
+    if (!computes || !hipTypes)
+      return module;
+
+    rewriter.setInsertionPoint(module);
+    inlineRocMlirElementwise(module, rewriter);
+    return groupIntoRocMlirElementwise(kept, rewriter);
+  }
+
+  static bool isLowerableSlice(Operation *op) {
+    auto slice = dyn_cast<tensor::ExtractSliceOp>(op);
+    return slice && isTosaLowerableSlice(slice);
+  }
+
+  // A slice that a module reads would run as a strided copy before the kernel.
+  // rocMLIR folds a static slice into the kernel's loads, so each module input
+  // that comes from a chain of such slices and static reshapes gets its own
+  // copy of that chain in the module, which then reads the chain's source.
+  // Another reader of the slice keeps the original. Returns the module that
+  // remains, or null when its ops could not form one again and stay as HIP
+  // ops.
+  RocMlirElementwiseOp absorbInputViews(RocMlirElementwiseOp module,
+                                        IRRewriter &rewriter) {
+    auto loadable = [](Value value) {
+      auto type = dyn_cast<RankedTensorType>(value.getType());
+      if (!type || !type.hasStaticShape() || type.getRank() == 0)
+        return false;
+      auto intType = dyn_cast<IntegerType>(type.getElementType());
+      return !intType || intType.getWidth() <= 32;
+    };
+    // A slice with SSA offsets, sizes or strides would read them as block
+    // arguments in the module, where they are no longer constants.
+    auto staticSlice = [](Operation *op) {
+      auto slice = dyn_cast<tensor::ExtractSliceOp>(op);
+      return slice && isTosaLowerableSlice(slice) &&
+             slice.getOffsets().empty() && slice.getSizes().empty() &&
+             slice.getStrides().empty();
+    };
+    // getKernelArgumentType views a ui8 Where condition that is a kernel
+    // argument as i8; behind an absorbed view the condition stays ui8, which
+    // rocMLIR's signless arithmetic rejects.
+    auto feedsCondition = [&](unsigned index) {
+      BlockArgument argument = module.getBody().front().getArgument(index + 1);
+      return llvm::any_of(argument.getUsers(), [&](Operation *user) {
+        auto where = dyn_cast<WhereOp>(user);
+        return where && where.getCondition() == argument;
+      });
+    };
+    // A chain whose uncropped source is also passed as a Where condition would
+    // merge with that input, which outlining narrows to i8 while the absorbed
+    // view still yields ui8.
+    DenseSet<Value> conditionInputs;
+    for (auto [index, input] : llvm::enumerate(module.getInputs()))
+      if (feedsCondition(index))
+        conditionInputs.insert(input);
+    SmallVector<std::pair<Value, SmallVector<Operation *>>> chains;
+    for (auto [index, input] : llvm::enumerate(module.getInputs())) {
+      if (conditionInputs.contains(input))
+        continue;
+      SmallVector<Operation *> chain;
+      bool slices = false;
+      Value source = input;
+      while (Operation *def = source.getDefiningOp()) {
+        if (staticSlice(def))
+          slices = true;
+        else if (!isTosaLowerableReshape(def))
+          break;
+        chain.push_back(def);
+        source = def->getOperand(0);
+      }
+      if (slices && loadable(source) && !conditionInputs.contains(source))
+        chains.push_back({input, std::move(chain)});
+    }
+    if (chains.empty())
+      return module;
+
+    Block &body = module.getBody().front();
+    SmallVector<Operation *> ops;
+    for (Operation &op : body.without_terminator())
+      if (!isa<tensor::EmptyOp>(op))
+        ops.push_back(&op);
+    DenseSet<Operation *> inBody(ops.begin(), ops.end());
+
+    rewriter.setInsertionPoint(module);
+    SmallVector<std::pair<Value, Value>> replacements;
+    for (auto &[input, chain] : chains) {
+      Value copy = chain.back()->getOperand(0);
+      for (Operation *view : llvm::reverse(chain)) {
+        IRMapping mapping;
+        mapping.map(view->getOperand(0), copy);
+        Operation *clone = rewriter.clone(*view, mapping);
+        ops.push_back(clone);
+        copy = clone->getResult(0);
+      }
+      replacements.push_back({input, copy});
+    }
+    inlineRocMlirElementwise(module, rewriter);
+    for (auto [input, copy] : replacements)
+      rewriter.replaceUsesWithIf(input, copy, [&](OpOperand &use) {
+        return inBody.contains(use.getOwner());
+      });
+    return groupIntoRocMlirElementwise(ops, rewriter);
+  }
+
   void outlineElementwise(RocMlirElementwiseOp module, IRRewriter &rewriter,
                           int &counter) {
     SetVector<Operation *> ops;
@@ -1144,7 +1719,7 @@ private:
     }
     ops.insert(module);
     SmallVector<Value> results(module.getResults());
-    outline({module, module.getCtx(), operands, ops, results, {}},
+    outline({module, module.getCtx(), operands, ops, results, {}, {}},
             /*elementwise=*/true, rewriter, counter, arch, rankOneShape);
   }
 
