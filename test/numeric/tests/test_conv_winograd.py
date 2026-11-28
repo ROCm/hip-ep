@@ -26,7 +26,6 @@ Winograd accumulates in fp32 through WMMA but transforms the input in fp16,
 so the tolerance is that of an fp16 conv.
 """
 
-import itertools
 import os
 import re
 
@@ -190,17 +189,22 @@ def _check_corner_tiles(actual, expected, n, h, w, atol=2e-2):
         assert err <= atol, f"corner tile max abs error {err} > {atol}"
 
 
-# Odd, even and tiny spatial sizes, and channel counts that are a multiple of
-# 16, not one, and large; Relu and Add alternate as the producer.
+# A covering set rather than the full product (each case is a hiprtc build):
+# every batch size (the bad tiles are image 0's top-left and image n-1's
+# bottom-right), odd/even/mixed and tiny spatial sizes (odd widths overrun the
+# end by two elements, even widths by one), channel counts that are a multiple
+# of 16, not one (partial last block), and large, and both producers.
 _POOLED_CASES = [
-    (n, in_c, h, w, ("relu", "add")[i % 2])
-    for i, (n, (h, w), in_c) in enumerate(
-        itertools.product(
-            (1, 2, 3),
-            ((17, 19), (16, 16), (33, 45), (12, 21), (2, 2), (3, 3)),
-            (16, 24, 112),
-        )
-    )
+    (1, 16, 16, 16, "relu"),
+    (1, 24, 17, 19, "add"),
+    (1, 112, 33, 45, "relu"),
+    (2, 16, 12, 21, "add"),
+    (2, 24, 2, 2, "relu"),
+    (2, 112, 16, 16, "add"),
+    (3, 16, 3, 3, "add"),
+    (3, 24, 33, 45, "relu"),
+    (3, 112, 17, 19, "add"),
+    (3, 24, 12, 21, "relu"),
 ]
 
 
