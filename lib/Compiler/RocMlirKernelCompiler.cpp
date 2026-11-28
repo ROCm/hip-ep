@@ -382,9 +382,9 @@ std::string resolveRocMlirArch() {
   if (std::string deviceArch = queryDeviceArch(); !deviceArch.empty())
     return deviceArch;
 
+#ifdef HIPDNN_ROCMLIR_DEFAULT_ARCH
   // Whatever this build was configured for (HIP_ARCHITECTURES), which at
   // least matches the kernels shipped beside it.
-#ifdef HIPDNN_ROCMLIR_DEFAULT_ARCH
   return HIPDNN_ROCMLIR_DEFAULT_ARCH;
 #else
   return "gfx1151";
