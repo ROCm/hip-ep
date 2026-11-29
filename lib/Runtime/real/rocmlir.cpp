@@ -186,15 +186,6 @@ int wrap_rocmlir(RuntimeState *state, const char *kernel_binary,
   // only this dispatch.
   (void)hipGetLastError();
 
-  const char *dump_env = std::getenv("HIP_EP_RMT_DUMP");
-  if (dump_env && dump_env[0] == '1') {
-    std::fprintf(stderr,
-                 "[RMT-DUMP] kernel=%s grid=%lld block=%lld "
-                 "kernargs_size=%zu\n",
-                 func_name ? func_name : "(null)",
-                 static_cast<long long>(grid_size),
-                 static_cast<long long>(block_size), size);
-  }
 
   hipError_t err = hipModuleLaunchKernel(
       kernel->func, static_cast<unsigned>(grid_size), 1, 1,
@@ -401,6 +392,14 @@ int wrap_rocmlir_debug(RuntimeState *state, const char *kernel_binary,
   if (!dir || !*dir)
     return wrap_rocmlir(state, kernel_binary, func_name, block_size,
                         grid_size, kernargs, size);
+  // HIP_EP_RMT_DUMP_DIR is the ONLY RMT dump switch. If enabled, both the
+  // kernel launch log and input/output tensor dumps are produced here.
+  std::fprintf(stderr,
+               "[RMT-DUMP] kernel=%s grid=%lld block=%lld "
+               "kernargs_size=%zu\n",
+               func_name ? func_name : "(null)",
+               static_cast<long long>(grid_size),
+               static_cast<long long>(block_size), size);
 
   FILE *index = nullptr;
   auto finish = [&](int rc, const char *why) -> int {

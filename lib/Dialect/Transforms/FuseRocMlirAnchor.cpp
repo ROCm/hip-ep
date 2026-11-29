@@ -742,9 +742,31 @@ static std::pair<std::string, std::string> rmtSourceIdentity(Value v) {
           return {name.getValue().str(), "propagated_attr"};
       }
     }
+    // Single-result ONNX ops use NameLoc; multi-result ops use an ordered
+    // FusedLoc containing exactly one NameLoc per original result. Guard by
+    // result count so a conversion that changes arity cannot silently attach
+    // an unrelated ONNX output name to the wrong buffer.
     if (def->getNumResults() == 1) {
       if (auto loc = dyn_cast<NameLoc>(def->getLoc()))
         return {loc.getName().str(), "name_location"};
+    } else if (auto fused = dyn_cast<FusedLoc>(def->getLoc())) {
+      auto locations = fused.getLocations();
+      if (locations.size() == def->getNumResults() && idx < locations.size()) {
+        // The original importer stores all children as NameLoc. Reject mixed
+        // locations to avoid mistaking an arbitrary fused debug location for
+        // ordered ONNX per-result provenance.
+        bool allNamed = true;
+        for (Location child : locations) {
+          if (!isa<NameLoc>(child)) {
+            allNamed = false;
+            break;
+          }
+        }
+        if (allNamed) {
+          auto named = cast<NameLoc>(locations[idx]);
+          return {named.getName().str(), "multi_result_location"};
+        }
+      }
     }
   } else if (auto arg = dyn_cast<BlockArgument>(v)) {
     if (auto loc = dyn_cast<NameLoc>(arg.getLoc()))
