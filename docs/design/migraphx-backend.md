@@ -6,7 +6,7 @@ Licensed under the MIT License.
 
 **Date:** 2026-11-26
 **Document Type:** Design
-**Status:** Draft (compile-checked; not yet run on a GPU)
+**Status:** Draft (validated on Windows Strix Halo; see section 7)
 
 ---
 
@@ -121,6 +121,12 @@ libhipgpu.so (EP)                                  hipep_migraphx.so (plugin)
   index; `eval`; then `finish()` on the MIGraphX context, because hip-ep is not
   stream-aware and ORT reads outputs as soon as `Compute` returns. A mutex
   serializes runs of one compiled program. Errors return an `OrtStatus`.
+- **Strided outputs**: MIGraphX may give an output parameter a non-standard
+  layout (simplebev's `raw_feat`, `feat` and `instance_offset` come out in
+  H,C,W memory order). ORT tensors are row-major, so for each such output the
+  plugin compiles a one-op `contiguous` program, binds a device scratch buffer
+  (`hipMalloc`, hence the plugin's `hip::host` link) as the main program's
+  output, and copies into the ORT buffer after `eval`.
 
 ## 5. Build
 
@@ -151,20 +157,32 @@ uses, so the MIGraphX runtime DLLs already in `gpu-test-package` match it.
 
 ## 7. Not in this change (open items)
 
-- **GPU validation.** Not yet run on gfx1151 or MI300. The plugin has been
-  compiled against MIGraphX headers (AMDMIGraphX `20bdaa7`) and its imports
-  resolve against `libmigraphx_c.so.3` from the `migraphx_libs 2.18.0+rocm10.1.0`
-  wheel, which matches hip-ep's TheRock 10.1.0.
+- **GPU validation.** Windows Strix Halo (gfx1151) only, through CI (section
+  8) and the Jenkins `daily_hip_ep_onnx` vision models run with
+  `HIPDNN_EP_GPU_BACKEND=migraphx`. Linux and MI300 are not yet run on a GPU;
+  the Linux plugin builds against `migraphx_libs 2.18.0+rocm10.1.0`, which
+  shares TheRock 10.1.0's `libamdhip64.so.7` with hip-ep.
+- **MIGraphX compile failures.** Three of the Jenkins vision models do not
+  compile in MIGraphX itself (`bevformer-tiny-temporal-sim`: `simplify_reshapes:
+  vector too long`; the two 8x Swin-v2 models: `BROADCAST: (target rank 6 -
+  axis 1) is less than input rank 6`). Under `auto` they stay on HIP.
+- **Session memory.** Repeated MIGraphX session create/destroy changes process
+  memory by up to about 200 MiB between iterations, with the same pattern for
+  the umbrella EP's standalone MIGraphX; the HIP path stays flat. Not yet shown
+  to be bounded over a long soak.
 - **Device selection.** Both backends still use HIP device 0.
 - **Dynamic shapes**, quantization options, `.mxr` caching.
-- **Accuracy and performance gates** (planned: cosine ≥ 0.999 and
-  `allclose(atol=1e-3, rtol=1e-3)` against ORT CPU; MIGraphX path P50 within 5%
-  of standalone MIGraphX). Not enforced by tests yet.
+- **Accuracy and performance gates.** CI gates MIGraphX cosine >= 0.999
+  against ORT CPU on its CNNs; the planned `allclose(atol=1e-3, rtol=1e-3)` and
+  the 5% P50 target against standalone MIGraphX are reported, not enforced.
 - **Packaging**: shipping the plugin and MIGraphX runtime libraries in the
   wheel, and a Linux CI build with `HIPDNN_EP_ENABLE_MIGRAPHX=ON` (Windows CI
   builds and smoke-tests it; see section 8).
 - **Coexistence** of the HIP and MIGraphX runtimes (LLVM, COMGR) in one process
   is checked on Windows by the CI step in section 8; Linux is not yet checked.
+- **Unbound outputs.** When MIGraphX creates no `#output_N` parameter for an
+  output, the compile is rejected (output count mismatch) instead of copying
+  the returned argument as the umbrella EP does.
 
 ## 8. Tests
 
