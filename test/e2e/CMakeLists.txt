@@ -71,6 +71,26 @@ endforeach()
 list(LENGTH MLIR_E2E_TESTS num_tests)
 message(STATUS "Configured ${num_tests} E2E test(s)")
 
+if(NOT HIPDNN_EP_ENABLE_NATIVE_ARTIFACTS)
+    set_tests_properties(E2E_Compile_test_add_model PROPERTIES
+        FIXTURES_SETUP jit_codegen_artifact
+    )
+    foreach(level 0 1 2 3 invalid)
+        add_test(NAME E2E_JitCodegen_${level}
+            COMMAND ${CMAKE_COMMAND}
+                "-DTOOL=$<TARGET_FILE:hip-test>"
+                "-DARTIFACT=${CMAKE_CURRENT_BINARY_DIR}/test_add_model/test_add_model.bc"
+                "-DLEVEL=${level}"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/check_jit_codegen.cmake"
+            WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/test_add_model"
+        )
+        set_tests_properties(E2E_JitCodegen_${level} PROPERTIES
+            FIXTURES_REQUIRED jit_codegen_artifact
+            RUN_SERIAL TRUE
+        )
+    endforeach()
+endif()
+
 #=============================================================================
 # hipsr pipeline
 #=============================================================================

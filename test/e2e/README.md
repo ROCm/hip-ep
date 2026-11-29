@@ -52,6 +52,16 @@ For each `.mlir` file in `test/lit/e2e/`, two CTest tests are created:
 
 No CMake editing required - tests are auto-discovered.
 
+When native artifacts are disabled, `E2E_JitCodegen_*` executes the same saved
+Add bitcode at each host JIT code generation level and with an invalid setting.
+These checks require successful inference, finite outputs, and the expected
+configuration diagnostic. They do not compare numerical results to a reference.
+The compile fixture runs automatically when these tests are selected alone.
+
+```bash
+ctest --test-dir ../build/hip-ep -R '^E2E_JitCodegen_' --verbose
+```
+
 ## Test Files
 
 Test `.mlir` files are located in `test/lit/e2e/` and serve dual purposes:
