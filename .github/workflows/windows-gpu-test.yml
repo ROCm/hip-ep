@@ -523,7 +523,9 @@ jobs:
       # two_layer_conv forces MIGraphX; elu_two_io uses gpu_backend=auto (HIP
       # has no Elu converter, so auto must pick MIGraphX). The ONNX Model Zoo
       # CNNs run on MIGraphX and on HIP, each compared with ORT CPU (cosine,
-      # max |diff|, top-1) plus P50 latency. Fails if MIGraphX cosine < 0.999.
+      # max |diff|, top-1) plus P50 latency, next to the umbrella EP's own
+      # MIGraphX profile as the standalone baseline. Fails if MIGraphX
+      # cosine < 0.999.
       # -----------------------------------------------------------------------
       - name: Run MIGraphX backend smoke test (GPU)
         if: ${{ !inputs.docs_only && always() }}
@@ -584,9 +586,17 @@ jobs:
           }
 
           # P50 latency in ms from onnxruntime_perf_test (random inputs).
-          function Measure-P50($name, $backend) {
-            $out = & .\onnxruntime_perf_test.exe --plugin_ep_libs "hipgpu|hipgpu.dll" --plugin_eps "hipgpu" `
-              --plugin_ep_options "config_file|..\morphizen_config.json gpu_backend|$backend" `
+          # $ep: hip-ep gpu_backend value, or 'standalone' for the umbrella
+          # EP's own MIGraphX profile (the baseline for the 5% target).
+          function Measure-P50($name, $ep) {
+            $epArgs = if ($ep -eq 'standalone') {
+              @('--plugin_ep_libs', 'AMDGPUExecutionProvider|amdgpu-ep.dll', '--plugin_eps', 'AMDGPUExecutionProvider',
+                '--plugin_ep_options', 'profile|migraphx')
+            } else {
+              @('--plugin_ep_libs', 'hipgpu|hipgpu.dll', '--plugin_eps', 'hipgpu',
+                '--plugin_ep_options', "config_file|..\morphizen_config.json gpu_backend|$ep")
+            }
+            $out = & .\onnxruntime_perf_test.exe @epArgs `
               -C "session.disable_cpu_ep_fallback|1" -t 10 -c 1 -s -I "$models\$name.onnx" 2>&1 | Out-String
             $m = [regex]::Match($out, 'P50 Latency:\s*([0-9.eE+-]+)\s*s')
             if ($LASTEXITCODE -ne 0 -or -not $m.Success) { Write-Host $out; return 'failed' }
@@ -622,6 +632,7 @@ jobs:
               $rows += [pscustomobject]@{ Model = $name; Backend = $backend; Cosine = $r.Cos; MaxAbs = $r.MaxAbs; Top1 = $r.Top1; P50ms = (Measure-P50 $name $backend) }
               if ($backend -eq 'migraphx' -and $r.Cos -lt 0.999) { Write-Host "[ERROR] $name MIGraphX cosine $($r.Cos) < 0.999"; $failed = 1 }
             }
+            $rows += [pscustomobject]@{ Model = $name; Backend = 'standalone MIGraphX (amdgpu-ep)'; Cosine = ''; MaxAbs = ''; Top1 = ''; P50ms = (Measure-P50 $name 'standalone') }
           }
           Pop-Location
           Write-Host "=== MIGraphX backend results (vs ORT CPU; gate: MIGraphX cosine >= 0.999) ==="
