@@ -330,6 +330,12 @@ int wrap_hc_dynamic_mix(RuntimeState *state, void *streams, void *w_down,
   if (hip_hc_dynamic_mix_split(stream, d, s, gate, rows, mix, branches,
                                silu_scale) != 0)
     return -1;
+  // The fused up projection + pre-mix never writes u; -1 means the device or
+  // shape does not fit it.
+  if (hip_hc_dynamic_mix_up_premix(stream, s, w_up, s_up, streams, mixed, rows,
+                                   branches, hidden, mix, block_size,
+                                   reduction_scale) == 0)
+    return 0;
   if (wrap_matmul_nbits(state, /*op_state_slot=*/-1, s, w_up, s_up, nullptr,
                         nullptr, nullptr, u, rows, width, mix,
                         /*batch_count=*/1, kBits, block_size, kFp16,

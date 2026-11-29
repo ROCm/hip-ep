@@ -8,6 +8,7 @@
  * that layout with no extra transpose.
  */
 
+#include "hip_arch_compat.h"
 #include "hip_custom_kernels.h"
 
 #include <hip/hip_fp16.h>
@@ -596,6 +597,114 @@ hcdm_up_premix_kernel(const __half *__restrict__ s,
   }
 }
 
+// Prefill up projection fused with the sigmoid feature gate and the pre-mix
+// sum, so u = s W_up^T is never written: a wave computes 16 rows x 16 hidden
+// positions of u for all four branches with WMMA (fp16 A rows of s, B
+// columns of W_up dequantized to fp16 in registers, fp32 accumulators) and
+// writes the mixed rows directly. W_up is 1.6 MB and s a few MB, so both are
+// read from cache; the kernel streams the normed streams once. Each step
+// rounds as the separate ops do.
+constexpr int kHcdmWmmaWaves = 8;     // row groups per block
+constexpr int kHcdmWmmaRowTiles = 4;  // row tiles of 16 per wave
+constexpr int kHcdmWmmaMaxK = 320;    // W_up columns staged in LDS
+constexpr int kHcdmWmmaKStr = kHcdmWmmaMaxK + 8;
+
+#if HIPDNN_HAS_WMMA
+typedef _Float16 hcdm_frag __attribute__((ext_vector_type(HIPDNN_WMMA_FRAG_ELEMS)));
+typedef float hcdm_acc __attribute__((ext_vector_type(8)));
+#endif
+
+// A block owns 16 hidden positions; its waves split the rows,
+// kHcdmWmmaRowTiles * 16 each. The block's W_up rows (four branches x 16
+// positions x K) are dequantized into LDS once and read by every wave.
+__global__ void __launch_bounds__(kHcdmWmmaWaves * 32)
+hcdm_up_premix_wmma_kernel(const __half *__restrict__ s,
+                           const uint8_t *__restrict__ w,
+                           const __half *__restrict__ scales,
+                           const __half *__restrict__ x,
+                           __half *__restrict__ mixed, int64_t rows,
+                           int hidden, int K, float reduction_scale) {
+#if HIPDNN_HAS_WMMA
+  constexpr int kFrag = HIPDNN_WMMA_FRAG_ELEMS;
+  __shared__ __align__(16) _Float16 wb[kHcdmUpBranches * 16][kHcdmWmmaKStr];
+  const int lane = threadIdx.x % 32;
+  const int wave = threadIdx.x / 32;
+  const int ln = lane % 16;
+  const int pr = lane / 16;
+  const int k_off = hipdnn_wmma_k_off(pr);
+  const int h0 = blockIdx.x * 16;
+  const int64_t m0 =
+      (static_cast<int64_t>(blockIdx.y) * kHcdmWmmaWaves + wave) * 16 *
+      kHcdmWmmaRowTiles;
+  const int kb = K / 32;
+  // Stage: thread t dequantizes 8 weights (one byte quartet) at a time.
+  for (int i = threadIdx.x; i < kHcdmUpBranches * 16 * (K / 8);
+       i += kHcdmWmmaWaves * 32) {
+    const int r = i / (K / 8);
+    const int k8 = (i % (K / 8)) * 8;
+    const int c = r / 16;
+    const int col = r % 16;
+    const int64_t n = static_cast<int64_t>(c) * hidden +
+                      (h0 + col < hidden ? h0 + col : 0);
+    const _Float16 sc =
+        static_cast<_Float16>(__half2float(scales[n * kb + k8 / 32]));
+    const uint32_t q = *reinterpret_cast<const uint32_t *>(w + n * (K / 2) + k8 / 2);
+#pragma unroll
+    for (int e = 0; e < 8; ++e)
+      wb[r][k8 + e] =
+          static_cast<_Float16>(static_cast<int>((q >> (4 * e)) & 15) - 8) * sc;
+  }
+  __syncthreads();
+  if (m0 >= rows)
+    return;
+  hcdm_acc acc[kHcdmWmmaRowTiles][kHcdmUpBranches] = {};
+  for (int k0 = 0; k0 < K; k0 += 16) {
+    const int k = k0 + k_off;
+    hcdm_frag b[kHcdmUpBranches];
+#pragma unroll
+    for (int c = 0; c < kHcdmUpBranches; ++c)
+      __builtin_memcpy(&b[c], &wb[c * 16 + ln][k], sizeof(hcdm_frag));
+#pragma unroll
+    for (int t = 0; t < kHcdmWmmaRowTiles; ++t) {
+      const int64_t a_row = m0 + t * 16 + ln;
+      hcdm_frag a = {};
+      if (a_row < rows)
+        __builtin_memcpy(&a, s + a_row * K + k, sizeof(a));
+#pragma unroll
+      for (int c = 0; c < kHcdmUpBranches; ++c)
+        acc[t][c] = HIPDNN_WMMA_F32_16X16X16_F16(a, b[c], acc[t][c]);
+    }
+  }
+  const int h = h0 + ln;
+#pragma unroll
+  for (int t = 0; t < kHcdmWmmaRowTiles; ++t) {
+#pragma unroll
+    for (int e = 0; e < 8; ++e) {
+      const int64_t row = m0 + t * 16 + hipdnn_wmma_acc_row(pr, e);
+      if (row >= rows || h >= hidden)
+        continue;
+      const __half *xr = x + row * kHcdmUpBranches * hidden;
+      float sum = 0.f;
+#pragma unroll
+      for (int c = 0; c < kHcdmUpBranches; ++c)
+        sum += __half2float(xr[c * hidden + h]) *
+               hc_sigmoid<__half>(hc_round<__half>(acc[t][c][e]));
+      mixed[row * hidden + h] = __float2half(sum * reduction_scale);
+    }
+  }
+#else
+  (void)s;
+  (void)w;
+  (void)scales;
+  (void)x;
+  (void)mixed;
+  (void)rows;
+  (void)hidden;
+  (void)K;
+  (void)reduction_scale;
+#endif
+}
+
 // Prefill: split the down projection's rows into the ScaledSiLU input of the
 // up projection and the raw branch gate.
 __global__ void hcdm_split_kernel(const __half *__restrict__ d,
@@ -664,6 +773,36 @@ extern "C" int hip_hc_dynamic_mix_decode(
   hipError_t err = hipGetLastError();
   if (err != hipSuccess)
     fprintf(stderr, "[custom_kernels] hip_hc_dynamic_mix_decode failed: %s\n",
+            hipGetErrorString(err));
+  return static_cast<int>(err);
+}
+
+extern "C" int hip_hc_dynamic_mix_up_premix(
+    void *stream, const void *s, const void *w_up, const void *s_up,
+    const void *streams, void *mixed, int64_t rows, int64_t branches,
+    int64_t hidden, int64_t mix, int64_t block_size, float reduction_scale) {
+  if (hipdnn_device_is_wave64() || branches != kHcdmUpBranches ||
+      block_size != 32 || mix % 32 != 0 || mix > kHcdmWmmaMaxK ||
+      hidden % 16 != 0 || rows < 0 || !s || !w_up || !s_up || !streams ||
+      !mixed)
+    return -1;
+  if (rows == 0)
+    return 0;
+  constexpr int64_t kBlockRows = 16 * kHcdmWmmaRowTiles * kHcdmWmmaWaves;
+  (void)hipGetLastError();
+  hipLaunchKernelGGL(
+      hcdm_up_premix_wmma_kernel,
+      dim3(static_cast<unsigned>(hidden / 16),
+           static_cast<unsigned>((rows + kBlockRows - 1) / kBlockRows)),
+      dim3(kHcdmWmmaWaves * 32), 0, static_cast<hipStream_t>(stream),
+      static_cast<const __half *>(s), static_cast<const uint8_t *>(w_up),
+      static_cast<const __half *>(s_up), static_cast<const __half *>(streams),
+      static_cast<__half *>(mixed), rows, static_cast<int>(hidden),
+      static_cast<int>(mix), reduction_scale);
+  hipError_t err = hipGetLastError();
+  if (err != hipSuccess)
+    fprintf(stderr,
+            "[custom_kernels] hip_hc_dynamic_mix_up_premix failed: %s\n",
             hipGetErrorString(err));
   return static_cast<int>(err);
 }

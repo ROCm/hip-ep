@@ -1077,6 +1077,7 @@
 "_ZN12_GLOBAL__N_122hip_hc_post_mix_kernelIfEEvPKT_S3_S3_S3_PS1_xxxi":[16,0,0,16,458,0,0],
 "_ZN12_GLOBAL__N_125hip_hc_pre_mix_vec_kernelI6__halfEEvPKT_S4_PS2_xxxiif":[38,0,0,16,711,0,0],
 "_ZN12_GLOBAL__N_125hip_hc_pre_mix_vec_kernelIfEEvPKT_S3_PS1_xxxiif":[27,0,0,16,498,0,0],
+"_ZN12_GLOBAL__N_126hcdm_up_premix_wmma_kernelEPK6__halfPKhS2_S2_PS0_xiif":[164,0,0,5,6696,4,64],
 "_ZN12_GLOBAL__N_127hip_hc_post_mix_norm_kernelI6__halfEEvPKT_S4_S4_S4_S4_PS2_S5_xxxiif":[18,0,0,16,596,4,16],
 "_ZN12_GLOBAL__N_127hip_hc_post_mix_norm_kernelIfEEvPKT_S3_S3_S3_S3_PS1_S4_xxxiif":[18,0,0,16,576,4,16],
 "_ZN12_GLOBAL__N_131hip_hc_post_mix_norm_vec_kernelI6__halfEEvPKT_S4_S4_S4_PS2_S5_xxxif":[49,0,0,16,711,2,32],

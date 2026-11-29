@@ -2553,6 +2553,15 @@ HIP_KERNEL_API int hip_hc_dynamic_mix_decode(
     void* gate, int64_t branches, int64_t hidden, int64_t mix,
     float silu_scale, float reduction_scale);
 
+/* Prefill up projection fused with the pre-mix for many rows: from
+ * s [rows, mix], mixed = reduction_scale * sum_c streams[c, h] *
+ * sigmoid(s W_up^T)[c, h], without writing the [rows, branches * hidden]
+ * product. WMMA (RDNA) only; -1 when the device or shape does not fit. */
+HIP_KERNEL_API int hip_hc_dynamic_mix_up_premix(
+    void* stream, const void* s, const void* w_up, const void* s_up,
+    const void* streams, void* mixed, int64_t rows, int64_t branches,
+    int64_t hidden, int64_t mix, int64_t block_size, float reduction_scale);
+
 /* Prefill half of the above: split d [rows, mix + branches] into
  * s = ScaledSiLU(d[:, :mix]) [rows, mix] and gate = d[:, mix:]. fp16. */
 HIP_KERNEL_API int hip_hc_dynamic_mix_split(void* stream, const void* d,
