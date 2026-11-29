@@ -548,6 +548,7 @@ static int initialize_state_handles(RuntimeState **out_state) {
   state->matmul_b_fp16_scratch_size = 0;
   state->hc_mix_scratch = nullptr;
   state->hc_mix_scratch_size = 0;
+  state->compute_epoch = 0;
   state->la_scratch = nullptr;
   state->la_scratch_size = 0;
   state->gqa_fp32_adapter_scratch = nullptr;
@@ -1464,6 +1465,7 @@ extern "C"
   state->seqlens_k_cached_ptr = nullptr;
   state->sai_past_len_cached_valid = false;
   state->sai_past_len_cached_ptr = nullptr;
+  ++state->compute_epoch;
   // Publish the session stream for ABI-fixed helpers (memrefCopy) that run
   // before/within main_graph and otherwise default to stream 0.
   hipdnn_ep_set_current_stream(static_cast<void *>(state->stream));

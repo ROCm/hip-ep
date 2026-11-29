@@ -215,6 +215,11 @@ struct RuntimeState {
   void *hc_mix_scratch;
   size_t hc_mix_scratch_size;
 
+  // Incremented by hipdnn_ep_runtime_begin_compute. Results an op caches for
+  // the rest of one forward pass (matmul_nbits' shared activation
+  // quantization) are tagged with it, so a later pass never reads them.
+  uint64_t compute_epoch;
+
   // Per-session scratch for the linear-attention chunk-parallel gated_delta
   // prefill (hip_linear_attention_prefill_chunked). One contiguous device
   // buffer holding the per-(head,chunk) Uloc/W/rlast/alast tiles and the

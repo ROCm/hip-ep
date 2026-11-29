@@ -84,6 +84,13 @@ inline constexpr const char *kWrapEngramGate = "wrap_engram_gate";
 inline constexpr const char *kWrapHyperConnectionPreMix =
     "wrap_hyper_connection_pre_mix";
 inline constexpr const char *kWrapHcDynamicMix = "wrap_hc_dynamic_mix";
+inline constexpr const char *kWrapMatMulNBitsQ = "wrap_matmul_nbits_q";
+// Slot of the first matmul_nbits of a group over one activation; see
+// annotateSharedActivationQuant.
+inline constexpr const char *kActQuantLeaderSlotAttr =
+    "hip.act_quant_leader_slot";
+
+void annotateSharedActivationQuant(ModuleOp module);
 inline constexpr const char *kWrapHyperConnectionPostMix =
     "wrap_hyper_connection_post_mix";
 inline constexpr const char *kWrapHyperConnectionPostMixNorm =

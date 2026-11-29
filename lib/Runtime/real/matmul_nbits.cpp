@@ -225,7 +225,27 @@ struct MatmulNbitsState : OpStateT<MatmulNbitsState> {
   std::mutex scale_mu;
   std::unordered_map<const void *, std::pair<void *, size_t>> scale_fp16;
 
+  // Shared activation quantization (dp4a path). The first of several
+  // matmul_nbits over one activation keeps its int8 quantization here, and
+  // the others read it within the same forward pass instead of quantizing
+  // again. Valid only for the recorded pass, activation and shape.
+  void *aq_buf = nullptr;
+  size_t aq_size = 0;
+  size_t aq_scale_off = 0;
+  uint64_t aq_epoch = 0;
+  const void *aq_A = nullptr;
+  int64_t aq_M = 0, aq_K = 0, aq_bs = 0;
+  bool aq_valid = false;
+
+  bool aq_matches(uint64_t epoch, const void *A, int64_t M, int64_t K,
+                  int64_t bs) const {
+    return aq_valid && aq_epoch == epoch && aq_A == A && aq_M == M &&
+           aq_K == K && aq_bs == bs;
+  }
+
   ~MatmulNbitsState() {
+    if (aq_buf)
+      hipFree(aq_buf);
     for (auto &[k, v] : b_fp16)
       hipFree(v.first);
     for (auto &[k, v] : scale_fp16)
@@ -586,6 +606,20 @@ int wrap_matmul_nbits(RuntimeState *state, int op_state_slot, const void *A,
                       int64_t K, int64_t batch_count, int64_t bits,
                       int64_t block_size, int64_t elem_size,
                       int64_t zp_elem_size, int64_t scale_elem_size) {
+  return wrap_matmul_nbits_q(state, op_state_slot, /*act_quant_leader_slot=*/-1,
+                             A, B, scales, zero_points, g_idx, bias, output, M,
+                             N, K, batch_count, bits, block_size, elem_size,
+                             zp_elem_size, scale_elem_size);
+}
+
+int wrap_matmul_nbits_q(RuntimeState *state, int op_state_slot,
+                        int act_quant_leader_slot, const void *A,
+                        const void *B, const void *scales,
+                        const void *zero_points, const void *g_idx,
+                        const void *bias, void *output, int64_t M, int64_t N,
+                        int64_t K, int64_t batch_count, int64_t bits,
+                        int64_t block_size, int64_t elem_size,
+                        int64_t zp_elem_size, int64_t scale_elem_size) {
   OP_PROFILE(
       "matmul_nbits",
       [&] {
@@ -746,6 +780,64 @@ int wrap_matmul_nbits(RuntimeState *state, int op_state_slot, const void *A,
     const size_t scale_off = (a_qb_bytes + 63) & ~static_cast<size_t>(63);
     const size_t need =
         scale_off + static_cast<size_t>(M) * k_blocks * sizeof(float);
+    // Shared activation quantization: the group leader keeps its quantized
+    // activation in its own op state, later members of the group read it
+    // when it was made from this activation and shape in this forward pass.
+    MatmulNbitsState *aq_own =
+        act_quant_leader_slot >= 0
+            ? MatmulNbitsState::get_op_state(state, op_state_slot)
+            : nullptr;
+    MatmulNbitsState *aq_leader =
+        act_quant_leader_slot >= 0
+            ? MatmulNbitsState::get_op_state(state, act_quant_leader_slot)
+            : nullptr;
+    const uint64_t epoch = state->compute_epoch;
+    if (aq_leader && aq_leader != aq_own &&
+        aq_leader->aq_matches(epoch, A, M, K, block_size)) {
+      int rc = hip_matmul_nbits_dp4a_gemv(
+          stream, aq_leader->aq_buf,
+          static_cast<char *>(aq_leader->aq_buf) + aq_leader->aq_scale_off, B,
+          scales, pre_zp_u8, bias, output, M, N, K, block_size);
+      if (rc == 0) {
+        result = 0;
+        goto cleanup;
+      }
+    }
+    if (aq_leader && aq_leader == aq_own) {
+      aq_own->aq_valid = false;
+      if (aq_own->aq_size < need) {
+        if (aq_own->aq_buf) {
+          // A queued GEMV may still read the old buffer.
+          hipStreamSynchronize(static_cast<hipStream_t>(stream));
+          hipFree(aq_own->aq_buf);
+        }
+        aq_own->aq_buf = nullptr;
+        aq_own->aq_size = 0;
+        if (hipMalloc(&aq_own->aq_buf, need) == hipSuccess)
+          aq_own->aq_size = need;
+      }
+      if (aq_own->aq_buf) {
+        void *a_qb = aq_own->aq_buf;
+        void *a_scale = static_cast<char *>(aq_own->aq_buf) + scale_off;
+        if (hip_matmul_nbits_dp4a_quant(stream, A, a_qb, a_scale, M, K,
+                                        block_size) == 0) {
+          aq_own->aq_scale_off = scale_off;
+          aq_own->aq_epoch = epoch;
+          aq_own->aq_A = A;
+          aq_own->aq_M = M;
+          aq_own->aq_K = K;
+          aq_own->aq_bs = block_size;
+          aq_own->aq_valid = true;
+          if (hip_matmul_nbits_dp4a_gemv(stream, a_qb, a_scale, B, scales,
+                                         pre_zp_u8, bias, output, M, N, K,
+                                         block_size) == 0) {
+            result = 0;
+            goto cleanup;
+          }
+          aq_own->aq_valid = false;
+        }
+      }
+    }
     if (hipdnn_ep_state_ensure_matmul_dp4a_scratch(state, need) == 0) {
       char *base =
           static_cast<char *>(hipdnn_ep_state_get_matmul_dp4a_scratch(state));

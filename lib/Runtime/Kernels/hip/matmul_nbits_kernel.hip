@@ -3071,32 +3071,59 @@ extern "C" int hip_matmul_nbits_dp4a(
     int64_t M, int64_t N, int64_t K, int64_t block_size,
     void* a_qb_scratch, void* a_scale_scratch)
 {
+    const int rc = hip_matmul_nbits_dp4a_quant(stream_v, A, a_qb_scratch,
+                                               a_scale_scratch, M, K,
+                                               block_size);
+    if (rc != 0)
+        return rc;
+    return hip_matmul_nbits_dp4a_gemv(stream_v, a_qb_scratch, a_scale_scratch,
+                                      B, scales, zp_u8, bias, out, M, N, K,
+                                      block_size);
+}
+
+// Step 1 of hip_matmul_nbits_dp4a: dynamic per-group int8 quantization of the
+// activations into a_qb / a_scale. One block per (K-group, row), fixed 128
+// threads (bs in {32,64,128,256}).
+extern "C" int hip_matmul_nbits_dp4a_quant(
+    void* stream_v, const void* A, void* a_qb_scratch, void* a_scale_scratch,
+    int64_t M, int64_t K, int64_t block_size)
+{
+    if (K % 32 != 0) return hipErrorInvalidValue;
+    if (M < 1) return hipErrorInvalidValue;
+    const int64_t k_blocks = (K + block_size - 1) / block_size;
+    (void)hipGetLastError();
+    hipLaunchKernelGGL(HIP_KERNEL_NAME(matmul_nbits_quant_act_i8_kernel<128>),
+                       dim3(static_cast<unsigned>(k_blocks),
+                            static_cast<unsigned>(M)),
+                       dim3(128), 0, static_cast<hipStream_t>(stream_v),
+                       static_cast<const __half*>(A),
+                       static_cast<int8_t*>(a_qb_scratch),
+                       static_cast<float*>(a_scale_scratch), K, block_size,
+                       k_blocks);
+    return hipGetLastError();
+}
+
+// Step 2 of hip_matmul_nbits_dp4a: the dp4a GEMV over activations quantized
+// by hip_matmul_nbits_dp4a_quant, so several GEMVs over one activation row can
+// share one quantization.
+extern "C" int hip_matmul_nbits_dp4a_gemv(
+    void* stream_v, const void* a_qb_v, const void* a_scale_v, const void* B,
+    const void* scales, const void* zp_u8, const void* bias, void* out,
+    int64_t M, int64_t N, int64_t K, int64_t block_size)
+{
     if (K % 32 != 0) return hipErrorInvalidValue;
     if (M < 1) return hipErrorInvalidValue;
     hipStream_t stream = static_cast<hipStream_t>(stream_v);
-
-    const __half*  Ah   = static_cast<const __half*>(A);
+    const int8_t*  a_qb = static_cast<const int8_t*>(a_qb_v);
+    const float*   a_sc = static_cast<const float*>(a_scale_v);
     const uint8_t* Bp   = static_cast<const uint8_t*>(B);
     const __half*  sc   = static_cast<const __half*>(scales);
     const uint8_t* zp   = static_cast<const uint8_t*>(zp_u8);
     const __half*  bi   = static_cast<const __half*>(bias);
     __half*        outp = static_cast<__half*>(out);
-    int8_t*        a_qb = static_cast<int8_t*>(a_qb_scratch);
-    float*         a_sc = static_cast<float*>(a_scale_scratch);
 
-    const int64_t k_blocks = (K + block_size - 1) / block_size;
-
-    // Step 1: dynamic per-group int8 quantization of the activations.
-    // One block per (K-group, row), fixed 128 threads (bs in {32,64,128,256}).
-    (void)hipGetLastError();
-    hipLaunchKernelGGL(HIP_KERNEL_NAME(matmul_nbits_quant_act_i8_kernel<128>),
-                       dim3(static_cast<unsigned>(k_blocks),
-                            static_cast<unsigned>(M)),
-                       dim3(128), 0,
-                       stream, Ah, a_qb, a_sc, K, block_size, k_blocks);
-
-    // Step 2: dp4a GEMV (autotuned config). M == 1 keeps the single-row
-    // launcher and its own tune cache, which has more history behind it.
+    // dp4a GEMV (autotuned config). M == 1 keeps the single-row launcher and
+    // its own tune cache, which has more history behind it.
     if (M == 1) {
         int cfg = getOrTuneDp4aConfig(stream, a_qb, a_sc, Bp, sc, zp, bi, outp,
                                       N, K, block_size);

@@ -2951,6 +2951,17 @@ HIP_KERNEL_API int hip_matmul_nbits_dp4a(
     int64_t M, int64_t N, int64_t K, int64_t block_size,
     void* a_qb_scratch, void* a_scale_scratch);
 
+/* The two steps of hip_matmul_nbits_dp4a, so several GEMVs over one
+ * activation can share its quantization: _quant writes the per-group int8
+ * activation (M*K bytes) and scales (M*k_blocks floats); _gemv reads them. */
+HIP_KERNEL_API int hip_matmul_nbits_dp4a_quant(
+    void* stream, const void* A, void* a_qb_scratch, void* a_scale_scratch,
+    int64_t M, int64_t K, int64_t block_size);
+HIP_KERNEL_API int hip_matmul_nbits_dp4a_gemv(
+    void* stream, const void* a_qb, const void* a_scale, const void* B,
+    const void* scales, const void* zp_u8, const void* bias, void* out,
+    int64_t M, int64_t N, int64_t K, int64_t block_size);
+
 /* Stand-alone launchers for the zero_points unpack/convert kernels, used by
  * the asym matmul_nbits cache in lib/Runtime/real/matmul_nbits.cpp.
  *

@@ -219,7 +219,63 @@ def _make_matmul_nbits_model(
     )
 
 
+def _make_shared_input_model(seq_len: int, K: int, widths, seed: int = 7):
+    """MatMulNBits over one input X (widths[i] outputs each) plus one over a
+    second input Z, as a Flash-Next MoE layer feeds its router, shared expert
+    and shared-expert gate from one hidden state. Symmetric int4, block 32."""
+    block_size, n_blocks = 32, K // 32
+    rng = np.random.default_rng(seed)
+    initializers, nodes, outputs = [], [], []
+    for i, (src, n) in enumerate([("X", w) for w in widths] + [("Z", widths[0])]):
+        w = rng.integers(0, 256, [n, n_blocks, block_size // 2], dtype=np.uint8)
+        s = rng.uniform(-0.03, 0.03, [n, n_blocks]).astype(np.float16)
+        initializers += [
+            numpy_helper.from_array(w, name=f"w{i}"),
+            numpy_helper.from_array(s, name=f"s{i}"),
+        ]
+        nodes.append(
+            helper.make_node(
+                "MatMulNBits",
+                [src, f"w{i}", f"s{i}"],
+                [f"Y{i}"],
+                domain="com.microsoft",
+                K=K,
+                N=n,
+                bits=4,
+                block_size=block_size,
+                accuracy_level=4,
+            )
+        )
+        outputs.append(
+            helper.make_tensor_value_info(f"Y{i}", TensorProto.FLOAT16, [1, seq_len, n])
+        )
+    inputs = [
+        helper.make_tensor_value_info(name, TensorProto.FLOAT16, [1, seq_len, K])
+        for name in ("X", "Z")
+    ]
+    return make_model_from_nodes(
+        nodes,
+        inputs,
+        outputs,
+        initializers=initializers,
+        opset=21,
+        extra_opsets=[helper.make_opsetid("com.microsoft", 1)],
+    )
+
+
 class TestMatMulNBits:
+    @pytest.mark.parametrize("seq_len", [1, 37])
+    def test_matmul_nbits_shared_input(self, model_runner, seq_len):
+        """Projections over one input share its dp4a quantization at seq_len 1
+        (wrap_matmul_nbits_q); each must still match its own reference, and
+        the projection over the other input must not pick the shared one up."""
+        model = _make_shared_input_model(seq_len, 2560, [512, 640, 1])
+        rng = np.random.default_rng(3)
+        x = rng.uniform(-0.5, 0.5, [1, seq_len, 2560]).astype(np.float16)
+        z = rng.uniform(-0.5, 0.5, [1, seq_len, 2560]).astype(np.float16)
+        actual, expected = model_runner.run_sample(model, [x, z])
+        compare_outputs(actual, expected, atol=2e-2, rtol=1e-2, cos_threshold=0.999)
+
     @pytest.mark.parametrize(
         "K,N",
         [
