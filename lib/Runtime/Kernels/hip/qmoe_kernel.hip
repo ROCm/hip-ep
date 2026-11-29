@@ -760,8 +760,8 @@ extern "C" int hip_qmoe_topk_routing(
     return -1;
   }
   (void)hipGetLastError();
-  if (num_experts <= 256 && k <= num_experts) {
-    // One 32-lane group per token, up to 8 experts per lane. With
+  if (num_experts <= 512 && k <= num_experts) {
+    // One 32-lane group per token, up to 16 experts per lane. With
     // k > num_experts the argmax would pick padding lanes, whose indices lie
     // past num_experts; the block kernel keeps every index in range.
     const auto* probs = static_cast<const __half*>(router_probs);
@@ -780,8 +780,11 @@ extern "C" int hip_qmoe_topk_routing(
     else if (num_experts <= 128)
       hipLaunchKernelGGL(HIP_KERNEL_NAME(topk_routing_wave_kernel<4>), grid,
                          block, 0, s, probs, rw, idx, w, ne, ik, nz);
-    else
+    else if (num_experts <= 256)
       hipLaunchKernelGGL(HIP_KERNEL_NAME(topk_routing_wave_kernel<8>), grid,
+                         block, 0, s, probs, rw, idx, w, ne, ik, nz);
+    else
+      hipLaunchKernelGGL(HIP_KERNEL_NAME(topk_routing_wave_kernel<16>), grid,
                          block, 0, s, probs, rw, idx, w, ne, ik, nz);
   } else {
     // One block per token, kRoutingBlock threads cooperating over experts.
