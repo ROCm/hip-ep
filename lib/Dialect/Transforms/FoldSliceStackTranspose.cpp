@@ -237,10 +237,13 @@ struct FoldSliceStackConcat : public OpRewritePattern<tensor::InsertSliceOp> {
     if (!stackedType || !stackedType.hasStaticShape() ||
         !op.getResult().hasOneUse())
       return rewriter.notifyMatchFailure(op, "expected a single-use stack");
+    // The stack must be the transpose's input. As a destination (outs) it only
+    // provides the result buffer, and a rewrite there would not compose with
+    // the transpose's own input.
     auto consumer = dyn_cast<TransposeOp>(*op.getResult().user_begin());
-    if (!consumer)
-      return rewriter.notifyMatchFailure(op,
-                                         "stack is not read by hip.transpose");
+    if (!consumer || consumer.getInput() != op.getResult())
+      return rewriter.notifyMatchFailure(
+          op, "stack is not the input of hip.transpose");
 
     std::optional<SliceStack> stack = matchSliceStack(op.getResult());
     if (!stack)

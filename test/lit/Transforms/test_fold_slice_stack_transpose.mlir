@@ -115,6 +115,37 @@ module {
   }
 
   // --------------------------------------------------------------------------
+  // Negative: the stack is only the destination (outs) of the transpose. Its
+  // input is another value, so the stack is not something the transpose reads
+  // and the pattern must not fire.
+  // --------------------------------------------------------------------------
+  // KEEP-LABEL: func.func @keep_stack_as_destination
+  // KEEP:         tensor.insert_slice
+  // KEEP:         hip.transpose({{.*}}) ins(%arg2
+  func.func @keep_stack_as_destination(%ctx: !hip.context,
+                                       %y: tensor<1x6x4x5xf32>,
+                                       %other: tensor<1x2x3x4x5xf32>)
+      -> tensor<1x3x2x4x5xf32> {
+    %p0 = tensor.extract_slice %y[0, 0, 0, 0] [1, 3, 4, 5] [1, 1, 1, 1]
+        : tensor<1x6x4x5xf32> to tensor<1x3x4x5xf32>
+    %e0 = tensor.expand_shape %p0 [[0], [1], [2, 3], [4]] output_shape [1, 3, 1, 4, 5]
+        : tensor<1x3x4x5xf32> into tensor<1x3x1x4x5xf32>
+    %p1 = tensor.extract_slice %y[0, 3, 0, 0] [1, 3, 4, 5] [1, 1, 1, 1]
+        : tensor<1x6x4x5xf32> to tensor<1x3x4x5xf32>
+    %e1 = tensor.expand_shape %p1 [[0], [1], [2, 3], [4]] output_shape [1, 3, 1, 4, 5]
+        : tensor<1x3x4x5xf32> into tensor<1x3x1x4x5xf32>
+    %stack = tensor.empty() : tensor<1x3x2x4x5xf32>
+    %s0 = tensor.insert_slice %e0 into %stack[0, 0, 0, 0, 0] [1, 3, 1, 4, 5] [1, 1, 1, 1, 1]
+        : tensor<1x3x1x4x5xf32> into tensor<1x3x2x4x5xf32>
+    %s1 = tensor.insert_slice %e1 into %s0[0, 0, 1, 0, 0] [1, 3, 1, 4, 5] [1, 1, 1, 1, 1]
+        : tensor<1x3x1x4x5xf32> into tensor<1x3x2x4x5xf32>
+    %t = hip.transpose(%ctx) ins(%other : tensor<1x2x3x4x5xf32>)
+                             outs(%s1 : tensor<1x3x2x4x5xf32>)
+                             {perm = [0, 2, 1, 3, 4]} : tensor<1x3x2x4x5xf32>
+    return %t : tensor<1x3x2x4x5xf32>
+  }
+
+  // --------------------------------------------------------------------------
   // Negative: piece 0 reads the second chunk and piece 1 reads the first. The
   // slices do not tile the source in piece order, so the stack is not a view.
   // --------------------------------------------------------------------------
