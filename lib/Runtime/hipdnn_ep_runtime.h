@@ -415,6 +415,13 @@ void *hipdnn_ep_state_get_matmul_dp4a_scratch(RuntimeState *state);
 int hipdnn_ep_state_ensure_matmul_dp4a_scratch(RuntimeState *state,
                                                size_t needed_size);
 
+// Per-session scratch holding the fp16 [N, K] dequant of one int4 weight for
+// the RDNA matmul_nbits prefill hipBLASLt path. Same grow-on-demand /
+// never-shrink policy as the dp4a scratch.
+void *hipdnn_ep_state_get_matmul_b_fp16_scratch(RuntimeState *state);
+int hipdnn_ep_state_ensure_matmul_b_fp16_scratch(RuntimeState *state,
+                                                 size_t needed_size);
+
 // Per-session scratch for the linear-attention chunk-parallel gated_delta
 // prefill (hip_linear_attention_prefill_chunked). Lazily grown via
 // hipdnn_ep_state_ensure_la_scratch (same policy as conv_scratch: never

@@ -16,9 +16,12 @@
 #include <hip/hip_runtime.h>
 #include <hipblaslt/hipblaslt-ext.hpp>
 
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <map>
 #include <mutex>
+#include <tuple>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -213,18 +216,6 @@ struct MatmulNbitsState : OpStateT<MatmulNbitsState> {
   std::mutex b_mu;
   std::unordered_map<const void *, std::pair<void *, size_t>> b_fp16;
 
-  // Per-shape hipBLASLt algo cache for the prefill GEMM. hipBLASLt's default
-  // internal kernel (algo=nullptr) is pathologically slow for some transposed
-  // small-N shapes, so we enumerate + cache a concrete supported algo per
-  // (M,N,K) -- mirrors the gemm.cpp algo selection.
-  struct PrefillAlgo {
-    hipblasLtMatmulAlgo_t algo;
-    size_t ws;
-    bool has_algo; // false => fall back to default algo (nullptr)
-  };
-  std::mutex algo_mu;
-  std::unordered_map<uint64_t, PrefillAlgo> prefill_algos;
-
   // fp32 -> fp16 cast of the `scales` buffer, keyed by the packed-scales
   // device pointer (stable for the model's lifetime, like `b_fp16` above).
   // ONNX MatMulNBits allows scales to be fp16 or fp32 independent of the
@@ -359,10 +350,28 @@ const void *lookup_or_convert_scale_fp16(MatmulNbitsState *mst, void *stream,
   return dst;
 }
 
-uint64_t prefill_shape_key(int64_t M, int64_t N, int64_t K) {
-  return ((static_cast<uint64_t>(M) & 0xFFFFF) << 44) |
-         ((static_cast<uint64_t>(N) & 0x3FFFFF) << 22) |
-         (static_cast<uint64_t>(K) & 0x3FFFFF);
+// hipBLASLt algos for the prefill GEMM, shared by every matmul_nbits instance
+// in the process. hipBLASLt's default internal kernel (algo=nullptr) is
+// pathologically slow for some transposed small-N shapes, so a concrete
+// supported algo is benchmarked once per (device, M bucket, N, K, bias) --
+// mirrors the gemm.cpp algo selection. M is bucketed to the next power of two
+// so a new prompt length does not benchmark again, and the dozens of layers
+// sharing a shape benchmark once between them; a cached algo is re-checked
+// against the exact shape before use.
+struct PrefillAlgo {
+  hipblasLtMatmulAlgo_t algo;
+  size_t ws;
+  bool has_algo; // false => fall back to default algo (nullptr)
+};
+using PrefillAlgoKey = std::tuple<int, int64_t, int64_t, int64_t, bool>;
+std::mutex g_prefill_algo_mu;
+std::map<PrefillAlgoKey, PrefillAlgo> g_prefill_algos;
+
+int64_t prefill_m_bucket(int64_t M) {
+  int64_t b = 1;
+  while (b < M)
+    b <<= 1;
+  return b;
 }
 
 // Y[M,N] (row-major, fp16) = A[M,K] @ Bfp16[N,K]^T + (bias[N]).
@@ -374,10 +383,9 @@ uint64_t prefill_shape_key(int64_t M, int64_t N, int64_t K) {
 //   D           : col-major [N,M] ld=N == row-major Y[M,N]
 // clang-format on
 // A per-output-channel bias[N] is the per-row vector of D -> BIAS epilogue.
-int matmul_nbits_prefill_hipblaslt(MatmulNbitsState *mst, RuntimeState *state,
-                                   const void *A, const void *Bfp16,
-                                   const void *bias, void *Y, int64_t M,
-                                   int64_t N, int64_t K) {
+int matmul_nbits_prefill_hipblaslt(RuntimeState *state, const void *A,
+                                   const void *Bfp16, const void *bias,
+                                   void *Y, int64_t M, int64_t N, int64_t K) {
   hipblasLtHandle_t handle =
       static_cast<hipblasLtHandle_t>(hipdnn_ep_state_get_hipblas_handle(state));
   hipStream_t stream =
@@ -397,8 +405,10 @@ int matmul_nbits_prefill_hipblaslt(MatmulNbitsState *mst, RuntimeState *state,
   float alpha = 1.0f, beta = 0.0f;
   void *ws = nullptr;
   size_t ws_size = 0;
-  uint64_t key = prefill_shape_key(M, N, K);
-  MatmulNbitsState::PrefillAlgo chosen{};
+  int device = 0;
+  hipGetDevice(&device);
+  const PrefillAlgoKey key{device, prefill_m_bucket(M), N, K, bias != nullptr};
+  PrefillAlgo chosen{};
   bool have_algo = false;
   int result = 0;
 
@@ -424,11 +434,16 @@ int matmul_nbits_prefill_hipblaslt(MatmulNbitsState *mst, RuntimeState *state,
 
   // Look up (or select + cache) a concrete algo for this shape.
   {
-    std::lock_guard<std::mutex> lock(mst->algo_mu);
-    auto it = mst->prefill_algos.find(key);
-    if (it != mst->prefill_algos.end()) {
+    std::lock_guard<std::mutex> lock(g_prefill_algo_mu);
+    auto it = g_prefill_algos.find(key);
+    if (it != g_prefill_algos.end()) {
       chosen = it->second;
-      have_algo = chosen.has_algo;
+      size_t need = 0;
+      have_algo = chosen.has_algo &&
+                  hipblaslt_ext::matmulIsAlgoSupported(
+                      handle, desc, &alpha, matA, matB, &beta, matD, matD,
+                      chosen.algo, need) == HIPBLAS_STATUS_SUCCESS;
+      chosen.ws = need;
     } else {
       // Cold miss: collect candidates (perf-ranked heuristic first, then the
       // full enumeration as a fallback) and benchmark them into a scratch
@@ -488,11 +503,11 @@ int matmul_nbits_prefill_hipblaslt(MatmulNbitsState *mst, RuntimeState *state,
       void *bench_out = nullptr;
       size_t bench_bytes =
           static_cast<size_t>(M) * static_cast<size_t>(N) * sizeof(__fp16);
-      hipEvent_t bs = nullptr, be = nullptr;
       double best_ms = 1e30;
-      if (bench_bytes > 0 && hipMalloc(&bench_out, bench_bytes) == hipSuccess &&
-          hipEventCreate(&bs) == hipSuccess &&
-          hipEventCreate(&be) == hipSuccess) {
+      // Wall clock around a synchronized repeat: hipEventElapsedTime returns
+      // wrong (even negative) times on gfx1151 under Windows, and these GEMMs
+      // run long enough that the launch cost does not matter.
+      if (bench_bytes > 0 && hipMalloc(&bench_out, bench_bytes) == hipSuccess) {
         // Candidate index -1 == the default internal kernel (algo=nullptr).
         for (int i = -1; i < static_cast<int>(cands.size()); ++i) {
           size_t wss = (i < 0) ? 0 : cands[i].workspaceSize;
@@ -505,19 +520,17 @@ int matmul_nbits_prefill_hipblaslt(MatmulNbitsState *mst, RuntimeState *state,
                                    &beta, bench_out, matD, bench_out, matD, ap,
                                    wsp, wss, stream);
           };
-          if (run() != HIPBLAS_STATUS_SUCCESS)
+          if (run() != HIPBLAS_STATUS_SUCCESS ||
+              hipStreamSynchronize(stream) != hipSuccess)
             continue;
-          if (hipEventRecord(bs, stream) != hipSuccess)
-            continue;
+          const auto t0 = std::chrono::steady_clock::now();
           for (int r = 0; r < 3; ++r)
             run();
-          if (hipEventRecord(be, stream) != hipSuccess)
+          if (hipStreamSynchronize(stream) != hipSuccess)
             continue;
-          if (hipEventSynchronize(be) != hipSuccess)
-            continue;
-          float ms = 0.0f;
-          if (hipEventElapsedTime(&ms, bs, be) != hipSuccess)
-            continue;
+          const double ms = std::chrono::duration<double, std::milli>(
+                                std::chrono::steady_clock::now() - t0)
+                                .count();
           if (ms < best_ms) {
             best_ms = ms;
             if (i < 0) {
@@ -530,15 +543,11 @@ int matmul_nbits_prefill_hipblaslt(MatmulNbitsState *mst, RuntimeState *state,
           }
         }
       }
-      if (bs)
-        hipEventDestroy(bs);
-      if (be)
-        hipEventDestroy(be);
       if (bench_out)
         hipFree(bench_out);
 
       chosen.has_algo = have_algo;
-      mst->prefill_algos.emplace(key, chosen);
+      g_prefill_algos.emplace(key, chosen);
     }
   }
 
@@ -782,7 +791,7 @@ int wrap_matmul_nbits(RuntimeState *state, int op_state_slot, const void *A,
             mst, stream, B, scales, zeros_fp16, static_cast<int>(N),
             static_cast<int>(K), static_cast<int>(block_size));
         if (b_fp16) {
-          result = matmul_nbits_prefill_hipblaslt(mst, state, A, b_fp16, bias,
+          result = matmul_nbits_prefill_hipblaslt(state, A, b_fp16, bias,
                                                   output, M, N, K);
           goto cleanup;
         }
@@ -790,6 +799,45 @@ int wrap_matmul_nbits(RuntimeState *state, int op_state_slot, const void *A,
     }
     // Any miss (no op-state, alloc failure, unsupported zp) falls through to
     // the general kernel dispatch below.
+  }
+
+  // RDNA int4 prefill at mid-size M: dequantize B into a session scratch on
+  // every call and run a hipBLASLt fp16 GEMM. In Qwen3.8-Flash-Next text
+  // prefill at M=2116 the tuned fused WMMA kernels reach 16-37 TFLOPS (the
+  // large tiles spill) and hipBLASLt 29-45, with the dequant (0.48 ms for a
+  // 16384x2560 weight) small next to the GEMM. Below the range the fused
+  // kernels win, reading the int4 weight once instead of writing and reading
+  // an fp16 copy; at M=8192 the tuned path is already dequant + fp16 GEMM at
+  // the same ~38 TFLOPS. The copy is not kept: every dense weight in fp16
+  // would cost 4x its int4 size.
+  if (!hipdnn_device_is_wave64() && bits == 4 && batch_count == 1 &&
+      (K % 32 == 0) && M >= hipdnn_ep_matmul_prefill_hipblaslt_min_m() &&
+      M <= hipdnn_ep_matmul_prefill_hipblaslt_max_m() && elem_size == 2 &&
+      block_size > 0) {
+    const void *zeros_fp16 = nullptr;
+    bool zeros_ok = true;
+    if (zero_points) {
+      if (zp_elem_size == 2)
+        zeros_fp16 = zero_points;
+      else if (pre_zp_fp16)
+        zeros_fp16 = pre_zp_fp16;
+      else
+        zeros_ok = false;
+    }
+    const size_t b_bytes =
+        static_cast<size_t>(N) * static_cast<size_t>(K) * sizeof(__fp16);
+    if (zeros_ok &&
+        hipdnn_ep_state_ensure_matmul_b_fp16_scratch(state, b_bytes) == 0) {
+      void *b_fp16 = hipdnn_ep_state_get_matmul_b_fp16_scratch(state);
+      hip_matmul_nbits_dequant_b_fp16(stream, B, scales, zeros_fp16, b_fp16,
+                                      static_cast<int>(N), static_cast<int>(K),
+                                      static_cast<int>(block_size));
+      if (matmul_nbits_prefill_hipblaslt(state, A, b_fp16, bias, output, M, N,
+                                         K) == 0)
+        goto cleanup;
+      RUNTIME_DEBUG_LOG(
+          "[REAL] matmul_nbits prefill hipBLASLt failed, falling back\n");
+    }
   }
 
   // RDNA int4 WMMA prefill against a row-padded B, for the K values where the

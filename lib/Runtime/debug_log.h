@@ -7,6 +7,7 @@
 // Runtime debug logging gated on HIPDNN_EP_DEBUG env var (default: off)
 // Set HIPDNN_EP_DEBUG=1 to enable all [Runtime DEBUG] output.
 // Set HIPDNN_EP_PERF=1 to enable only [PERF] timing breakdown per inference.
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
@@ -88,6 +89,34 @@ inline int hipdnn_ep_matmul_dp4a_max_m() {
       return 7;
     const int parsed = atoi(v.c_str());
     return (parsed >= 1 && parsed <= 64) ? parsed : 7;
+  }();
+  return m;
+}
+
+// M range in which RDNA int4 matmul_nbits prefill dequantizes the weight into
+// scratch and runs a hipBLASLt fp16 GEMM instead of the tuned fused kernels.
+// HIPDNN_EP_MATMUL_PREFILL_HIPBLASLT_MIN_M=0 disables the path;
+// HIPDNN_EP_MATMUL_PREFILL_HIPBLASLT_MAX_M=0 removes the upper bound.
+inline int64_t hipdnn_ep_matmul_prefill_hipblaslt_min_m() {
+  static const int64_t m = [] {
+    const std::string v =
+        hipdnn_ep::env_string("HIPDNN_EP_MATMUL_PREFILL_HIPBLASLT_MIN_M");
+    if (v.empty())
+      return int64_t{1024};
+    const long long parsed = atoll(v.c_str());
+    return parsed > 0 ? static_cast<int64_t>(parsed) : INT64_MAX;
+  }();
+  return m;
+}
+
+inline int64_t hipdnn_ep_matmul_prefill_hipblaslt_max_m() {
+  static const int64_t m = [] {
+    const std::string v =
+        hipdnn_ep::env_string("HIPDNN_EP_MATMUL_PREFILL_HIPBLASLT_MAX_M");
+    if (v.empty())
+      return int64_t{4096};
+    const long long parsed = atoll(v.c_str());
+    return parsed > 0 ? static_cast<int64_t>(parsed) : INT64_MAX;
   }();
   return m;
 }
