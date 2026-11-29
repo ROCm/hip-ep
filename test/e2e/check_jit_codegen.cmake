@@ -1,6 +1,6 @@
 ##
-# Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
-# Licensed under the MIT License.
+# ** Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+# ** Licensed under the MIT License.
 ##
 
 set(ENV{HIPDNN_EP_JIT_CODEGEN_OPT_LEVEL} "${LEVEL}")
