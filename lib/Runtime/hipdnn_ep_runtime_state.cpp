@@ -773,14 +773,23 @@ static int bulk_load_constants(RuntimeState *state, morphizen::FileSystem *fs,
 struct FrefCache {
   char path[1024];
   std::FILE *fp;
+  void *view;
+  size_t view_size;
 };
 
 static void fref_cache_init(FrefCache *c) {
   c->path[0] = '\0';
   c->fp = nullptr;
+  c->view = nullptr;
+  c->view_size = 0;
 }
 
 static void fref_cache_release(FrefCache *c) {
+  if (c->view) {
+    unmap_file(c->view, c->view_size);
+    c->view = nullptr;
+    c->view_size = 0;
+  }
   if (c->fp) {
     std::fclose(c->fp);
     c->fp = nullptr;
@@ -790,7 +799,7 @@ static void fref_cache_release(FrefCache *c) {
 // Ensure c->fp points at `path` (null-terminated C string; flatbuffer
 // String::c_str() is guaranteed null-terminated). Returns true on success.
 static bool fref_cache_open(FrefCache *c, const char *path) {
-  if (c->fp && std::strcmp(c->path, path) == 0) {
+  if ((c->view || c->fp) && std::strcmp(c->path, path) == 0) {
     return true; // same path, reuse
   }
   fref_cache_release(c);
@@ -800,6 +809,10 @@ static bool fref_cache_open(FrefCache *c, const char *path) {
     return false;
   }
   memcpy(c->path, path, path_len + 1);
+  c->view = map_file_readonly(c->path, &c->view_size);
+  if (c->view) {
+    return true;
+  }
   c->fp = std::fopen(c->path, "rb");
   if (!c->fp) {
     fprintf(stderr, "Failed to open file-ref source: %s\n", c->path);
@@ -808,9 +821,31 @@ static bool fref_cache_open(FrefCache *c, const char *path) {
   return true;
 }
 
+static const uint8_t *fref_mapped_ptr(FrefCache *c, int64_t file_offset,
+                                      size_t size) {
+  if (!c->view || file_offset < 0) {
+    return nullptr;
+  }
+  uint64_t offset = static_cast<uint64_t>(file_offset);
+  if (offset > static_cast<uint64_t>(c->view_size) ||
+      static_cast<uint64_t>(size) >
+          static_cast<uint64_t>(c->view_size) - offset) {
+    return nullptr;
+  }
+  return static_cast<const uint8_t *>(c->view) + offset;
+}
+
 // Copy `size` bytes at `file_offset` from cached FILE* into `staging`.
 static int fref_fetch(FrefCache *c, int64_t file_offset, size_t size,
                       void *staging) {
+  if (const uint8_t *mapped = fref_mapped_ptr(c, file_offset, size)) {
+    memcpy(staging, mapped, size);
+    return 0;
+  }
+  if (!c->fp) {
+    fprintf(stderr, "fref_fetch: no file handle for fallback path\n");
+    return 1;
+  }
 #ifdef _WIN32
   if (_fseeki64(c->fp, file_offset, SEEK_SET) != 0) {
     fprintf(stderr, "fref_fetch: fseek64 to %lld failed\n",
@@ -1041,12 +1076,17 @@ static int per_entry_load_constants(RuntimeState *state,
         fref_cache_release(&fcache);
         return 1;
       }
-      if (fref_fetch(&fcache, file_offset, sz, staging) != 0) {
-        free(staging);
-        fref_cache_release(&fcache);
-        return 1;
+      const uint8_t *mapped = fref_mapped_ptr(&fcache, file_offset, sz);
+      const void *src = mapped;
+      if (!src) {
+        if (fref_fetch(&fcache, file_offset, sz, staging) != 0) {
+          free(staging);
+          fref_cache_release(&fcache);
+          return 1;
+        }
+        src = staging;
       }
-      if (hipMemcpy(dst, staging, sz, hipMemcpyHostToDevice) != hipSuccess) {
+      if (hipMemcpy(dst, src, sz, hipMemcpyHostToDevice) != hipSuccess) {
         fprintf(stderr, "per_entry: hipMemcpy failed for file-ref entry %lld\n",
                 (long long)i);
         free(staging);
