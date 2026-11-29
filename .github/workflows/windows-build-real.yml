@@ -266,6 +266,7 @@ jobs:
             --output-dir staging/models
           python backend-mlir-compiler/test/fetch_migraphx_cnn_models.py \
             --output-dir staging/models
+          cp backend-mlir-compiler/test/migraphx_coexistence_check.py staging/models/
 
           # ---------------------------------------------------------------
           # Package MSVC/WinSDK release CRT import libraries for lld-link.

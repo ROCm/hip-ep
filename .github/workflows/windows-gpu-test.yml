@@ -460,6 +460,39 @@ jobs:
             2>&1 | Tee-Object -FilePath "oga-smoke-results\Llama-3.1-8B-awq-g128-int4-asym-fp16-onnx-dml.txt"
           exit $LASTEXITCODE
 
+      # HIP and MIGraphX sessions of one model in one process, run alternately,
+      # then repeated MIGraphX session create/run/destroy with the process
+      # memory reported (backend-mlir-compiler/test/migraphx_coexistence_check.py).
+      - name: Run MIGraphX + HIP coexistence check (Python)
+        if: ${{ !inputs.docs_only && always() }}
+        timeout-minutes: 30
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $pkgRoot = "$PWD\gpu-test-package"
+          $bin = "$pkgRoot\bin"
+          if (-not (Test-Path "$bin\hipep_migraphx.dll")) {
+            Write-Host "[SKIP] hipep_migraphx.dll not in gpu-test-package"
+            exit 0
+          }
+          $venv = "$PWD\mgx-coexist-venv"
+          if (Test-Path $venv) { Remove-Item $venv -Recurse -Force }
+          python -m venv $venv
+          $py = "$venv\Scripts\python.exe"
+          Push-Location "$PWD\wheelpkg\wheels"
+          & $py -m pip install --quiet (Get-Item onnxruntime_directml-*.whl).Name numpy psutil
+          $rc = $LASTEXITCODE
+          Pop-Location
+          if ($rc -ne 0) { Write-Host "[ERROR] wheel install failed"; exit 1 }
+          $env:PATH = "$bin;$env:PATH"
+          Push-Location $bin
+          & $py "$pkgRoot\models\migraphx_coexistence_check.py" --ep-lib "$bin\hipgpu.dll" `
+            --config "$pkgRoot\morphizen_config.json" --model "$pkgRoot\models\resnet50.onnx" --iterations 5
+          $rc = $LASTEXITCODE
+          Pop-Location
+          exit $rc
+
       - name: Run VLM benchmark (Python + C++ bin)
         if: ${{ !inputs.docs_only && always() }}
         timeout-minutes: 40
@@ -579,7 +612,7 @@ jobs:
                 if ($x[$i] -gt $x[$ix]) { $ix = $i }; if ($y[$i] -gt $y[$iy]) { $iy = $i }
               }
               $cos = if ($nx -gt 0 -and $ny -gt 0) { $dot / [Math]::Sqrt($nx * $ny) } else { [double]($nx -eq $ny) }
-              if ($cos -lt $worst) { $worst = $cos }
+              if ([double]::IsNaN($cos) -or $cos -lt $worst) { $worst = $cos }  # keep NaN
               if ($n -eq 1000) { $top1 = "$($ix -eq $iy)" }
             }
             return [pscustomobject]@{ Cos = $worst; MaxAbs = $maxAbs; Top1 = $top1 }
@@ -614,7 +647,7 @@ jobs:
             & .\hip-onnx-runner.exe -m "$models\$name.onnx" -d 2 -s 42 -n | Out-Null
             $r = Compare-Dump "${name}_$($c[1])_o_dump" "${name}_cpu_o_dump"
             $rows += [pscustomobject]@{ Model = $name; Backend = "migraphx ($($c[1]))"; Cosine = $r.Cos; MaxAbs = $r.MaxAbs; Top1 = $r.Top1; P50ms = '' }
-            if ($r.Cos -lt 0.999) { Write-Host "[ERROR] $name MIGraphX cosine $($r.Cos) < 0.999"; $failed = 1 }
+            if (-not ($r.Cos -ge 0.999)) { Write-Host "[ERROR] $name MIGraphX cosine $($r.Cos) < 0.999"; $failed = 1 }
           }
           # Real CNNs (ONNX Model Zoo, batch 1): MIGraphX vs HIP vs CPU.
           foreach ($name in 'resnet50', 'mobilenetv2', 'squeezenet1.1', 'efficientnet-lite4') {
@@ -630,7 +663,7 @@ jobs:
               }
               $r = Compare-Dump "${name}_${backend}_o_dump" "${name}_cpu_o_dump"
               $rows += [pscustomobject]@{ Model = $name; Backend = $backend; Cosine = $r.Cos; MaxAbs = $r.MaxAbs; Top1 = $r.Top1; P50ms = (Measure-P50 $name $backend) }
-              if ($backend -eq 'migraphx' -and $r.Cos -lt 0.999) { Write-Host "[ERROR] $name MIGraphX cosine $($r.Cos) < 0.999"; $failed = 1 }
+              if ($backend -eq 'migraphx' -and -not ($r.Cos -ge 0.999)) { Write-Host "[ERROR] $name MIGraphX cosine $($r.Cos) < 0.999"; $failed = 1 }
             }
             $rows += [pscustomobject]@{ Model = $name; Backend = 'standalone MIGraphX (amdgpu-ep)'; Cosine = ''; MaxAbs = ''; Top1 = ''; P50ms = (Measure-P50 $name 'standalone') }
           }
