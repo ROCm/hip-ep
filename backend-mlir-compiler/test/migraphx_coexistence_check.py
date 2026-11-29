@@ -62,6 +62,11 @@ def main():
         "from the EP's",
     )
     p.add_argument(
+        "--hip-lib",
+        help="HIP runtime library; with --plugin-lib, also run each program "
+        "once on hipMalloc'd buffers (fp32 models) before releasing it",
+    )
+    p.add_argument(
         "--accuracy-models",
         default="",
         help="comma-separated models checked on migraphx and hip",
@@ -163,6 +168,41 @@ def main():
         names = (ctypes.c_char_p * 1)(linp.name.encode())
         ranks = (ctypes.c_size_t * 1)(len(linp.shape))
         err = ctypes.create_string_buffer(1024)
+        hip = ctypes.CDLL(args.hip_lib) if args.hip_lib else None
+
+        def run_once(prog):
+            # One eval on device buffers (contents irrelevant), as Compute does.
+            lib.hipep_mgx_num_outputs.restype = ctypes.c_size_t
+            n_out = lib.hipep_mgx_num_outputs(prog)
+            sizes = [int(np.prod(linp.shape)) * 4]
+            for j in range(n_out):
+                d = (ctypes.c_size_t * 16)()
+                r = ctypes.c_size_t()
+                lib.hipep_mgx_output_shape(
+                    prog, ctypes.c_size_t(j), d, ctypes.c_size_t(16), ctypes.byref(r)
+                )
+                sizes.append(int(np.prod(list(d)[: r.value])) * 4)
+            bufs = [ctypes.c_void_p() for _ in sizes]
+            for b, n in zip(bufs, sizes):
+                hip.hipMalloc(ctypes.byref(b), ctypes.c_size_t(n))
+            ins = (ctypes.c_void_p * 1)(bufs[0])
+            outs = (ctypes.c_void_p * n_out)(*bufs[1:])
+            rc = lib.hipep_mgx_run(
+                prog,
+                ctypes.c_size_t(1),
+                names,
+                ins,
+                ctypes.c_size_t(n_out),
+                outs,
+                err,
+                ctypes.c_size_t(len(err)),
+            )
+            for b in bufs:
+                hip.hipFree(b)
+            if rc != 0:
+                print("plugin run failed:", err.value.decode())
+            return rc == 0
+
         mem = []
         for i in range(args.iterations):
             prog = ctypes.c_void_p()
@@ -178,6 +218,9 @@ def main():
             )
             if rc != 0:
                 print("plugin compile failed:", err.value.decode())
+                failed = True
+                break
+            if hip is not None and not run_once(prog):
                 failed = True
                 break
             lib.hipep_mgx_release(prog)
