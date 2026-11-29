@@ -19,18 +19,20 @@ struct SoftmaxToHip : public mlir::RewritePattern {
                   mlir::PatternRewriter &rewriter) const override;
 };
 
-// hip.miopen.softmax normalizes over the last dimension only. A normalized
-// `axis` of rank-1 means exactly that under both the opset < 13 rule (flatten
-// from `axis`) and the opset >= 13 rule (one axis), so it is the only value
-// accepted. A missing `axis` defaults to 1 before opset 13 and to -1 from it;
-// the two agree only for rank 2 (for rank 1, the old default flattens to
-// [N, 1] and gives all ones), and the op carries no opset, so a missing `axis`
-// on any other rank is rejected rather than guessed.
+// hip.miopen.softmax normalizes over the last dimension only. Collapsing
+// static trailing singleton dimensions makes an explicit axis the last one.
+// This preserves both the opset < 13 flatten-from-axis rule and the opset >= 13
+// single-axis rule. For schema 13 and later, transpose other axes to the last
+// position and back. The importer records the schema version; without it,
+// accept only cases whose meaning agrees across versions.
 //
 // Before: %y = "onnx.Softmax"(%x) {axis = 2 : si64}
-//              : (tensor<2x8x64xf16>) -> tensor<2x8x64xf16>
-// After:  %y = hip.miopen.softmax(%ctx) ins(%x) outs(%init)
-// Not matched: axis = 1 on the same input (falls back to another provider).
+//              : (tensor<?x?x2x1xf32>) -> tensor<?x?x2x1xf32>
+// After:  %flat = tensor.collapse_shape %x [[0], [1], [2, 3]]
+//         %p = hip.miopen.softmax(%ctx) ins(%flat) outs(%init)
+//         %y = tensor.expand_shape %p [[0], [1], [2, 3]]
+// With onnx.since_version >= 13, axis = 1 on tensor<2x8x64xf32> instead
+// transposes to tensor<2x64x8xf32>, normalizes, and transposes back.
 mlir::LogicalResult
 SoftmaxToHip::matchAndRewrite(mlir::Operation *op,
                               mlir::PatternRewriter &rewriter) const {
@@ -39,15 +41,27 @@ SoftmaxToHip::matchAndRewrite(mlir::Operation *op,
   if (!inputType || inputType.getRank() < 1)
     return rewriter.notifyMatchFailure(op, "softmax.unranked_or_scalar");
   const int64_t rank = inputType.getRank();
+  auto version = op->getAttrOfType<mlir::IntegerAttr>("onnx.since_version");
+  bool singleAxis = version && version.getInt() >= 13;
+  int64_t axis = version && !singleAxis ? 1 : rank - 1;
   if (auto axisAttr = op->getAttrOfType<mlir::IntegerAttr>("axis")) {
-    int64_t axis = axisAttr.getSInt();
+    axis = axisAttr.getSInt();
     if (axis < 0)
       axis += rank;
-    if (axis != rank - 1)
-      return rewriter.notifyMatchFailure(op, "softmax.axis_not_last");
-  } else if (rank != 2) {
+  } else if (!version && rank != 2) {
     return rewriter.notifyMatchFailure(op, "softmax.default_axis_ambiguous");
   }
+  if (axis < 0 || axis >= rank)
+    return rewriter.notifyMatchFailure(op, "softmax.axis_out_of_range");
+  bool trailingSingletons =
+      llvm::all_of(inputType.getShape().drop_front(axis + 1),
+                   [](int64_t dim) { return dim == 1; });
+  if (!trailingSingletons && !singleAxis)
+    return rewriter.notifyMatchFailure(op, "softmax.nonunit_trailing_dim");
+  // hip.transpose's runtime descriptor supports at most eight dimensions.
+  if (!trailingSingletons && rank > 8)
+    return rewriter.notifyMatchFailure(op,
+                                       "softmax.transpose_rank_unsupported");
   mlir::Type elemType = inputType.getElementType();
   if (!elemType.isF16() && !elemType.isBF16() && !elemType.isF32())
     return rewriter.notifyMatchFailure(op, "softmax.unsupported_dtype");
@@ -61,12 +75,57 @@ SoftmaxToHip::matchAndRewrite(mlir::Operation *op,
   mlir::Value input = op->getOperand(0);
   auto resultType =
       mlir::cast<mlir::RankedTensorType>(op->getResult(0).getType());
-  mlir::Value init = createEmptyTensor(rewriter, loc, resultType, input);
-  // Result type inferred from `init` via InferTypeOpInterface — DPS contract:
-  // result type == outs operand type.
-  auto hipOp =
-      mlir::hip::MiopenSoftmaxOp::create(rewriter, loc, context, input, init);
-  rewriter.replaceOp(op, hipOp->getResult(0));
+  if (!trailingSingletons) {
+    llvm::SmallVector<int64_t> perm;
+    for (int64_t dim : llvm::seq<int64_t>(rank))
+      perm.push_back(dim);
+    std::swap(perm[axis], perm.back());
+    llvm::SmallVector<int64_t> shape(inputType.getShape());
+    std::swap(shape[axis], shape.back());
+    auto transposedType = mlir::RankedTensorType::get(shape, elemType);
+    auto transpose = [&](mlir::Value value, mlir::RankedTensorType type) {
+      llvm::SmallVector<mlir::Value> dynSizes;
+      for (int64_t dim : llvm::seq<int64_t>(rank)) {
+        if (type.isDynamicDim(dim))
+          dynSizes.push_back(
+              mlir::tensor::DimOp::create(rewriter, loc, value, perm[dim]));
+      }
+      mlir::Value init = mlir::tensor::EmptyOp::create(
+          rewriter, loc, type.getShape(), elemType, dynSizes);
+      return mlir::hip::TransposeOp::create(rewriter, loc, context, value, init,
+                                            rewriter.getI64ArrayAttr(perm))
+          ->getResult(0);
+    };
+    input = transpose(input, transposedType);
+    mlir::Value init = createEmptyTensor(rewriter, loc, transposedType, input);
+    mlir::Value result =
+        mlir::hip::MiopenSoftmaxOp::create(rewriter, loc, context, input, init)
+            ->getResult(0);
+    rewriter.replaceOp(op, transpose(result, resultType));
+    return mlir::success();
+  }
+  llvm::SmallVector<mlir::ReassociationIndices> reassociation;
+  auto softmaxType = resultType;
+  if (axis != rank - 1) {
+    for (int64_t dim : llvm::seq<int64_t>(axis + 1))
+      reassociation.push_back({dim});
+    for (int64_t dim : llvm::seq<int64_t>(axis + 1, rank))
+      reassociation.back().push_back(dim);
+    auto collapsedType = mlir::RankedTensorType::get(
+        inputType.getShape().take_front(axis + 1), elemType);
+    input = mlir::tensor::CollapseShapeOp::create(rewriter, loc, collapsedType,
+                                                  input, reassociation);
+    softmaxType = mlir::RankedTensorType::get(
+        resultType.getShape().take_front(axis + 1), elemType);
+  }
+  mlir::Value init = createEmptyTensor(rewriter, loc, softmaxType, input);
+  mlir::Value result =
+      mlir::hip::MiopenSoftmaxOp::create(rewriter, loc, context, input, init)
+          ->getResult(0);
+  if (!reassociation.empty())
+    result = mlir::tensor::ExpandShapeOp::create(rewriter, loc, resultType,
+                                                 result, reassociation);
+  rewriter.replaceOp(op, result);
   return mlir::success();
 }
 

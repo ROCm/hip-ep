@@ -23,7 +23,7 @@ The conversion registrations in `lib/Conversion/OnnxToHip/OnnxToHip.cpp` and the
 | Add | Custom HIP kernel |
 | ImageScaler | Decomposed to `hip.mul`, or `hip.add` then `hip.mul` when the per-channel bias is non-zero. NCHW only; bias broadcasts as `1xCx1x1`. |
 | Sum | Decomposed to Add. Variadic elementwise sum with NumPy broadcast; same rank and dtype limits as Add |
-| Softmax | Custom HIP kernel. Last axis only; a missing `axis` is accepted for rank 2. f16/f32; the kernel also takes bf16, but the MorphiZen importer maps ONNX BFLOAT16 to f32 today |
+| Softmax | Custom HIP kernel. Any axis for imported schema 13+ at rank 8 or below; the last-axis and trailing-singleton cases do not need transposes and have no rank limit. Older or unknown schemas support the last axis and explicit axes followed only by static singleton dimensions. Unknown-schema default axes require rank 2. f16/f32; the kernel also takes bf16, but the MorphiZen importer maps ONNX BFLOAT16 to f32 today |
 | LogSoftmax | Decomposed to ReduceMax / Sub / Exp / ReduceSum / Log / Sub (`x - max - log(sum(exp(x - max)))`), which stays in range where `Log(Softmax(x))` would underflow; an f16 row longer than 32768 (or of unknown length) is summed in f32. Last axis only; a missing `axis` is accepted for rank 2 |
 | Sigmoid | Custom HIP kernel |
 | Tanh | Custom HIP kernel |
