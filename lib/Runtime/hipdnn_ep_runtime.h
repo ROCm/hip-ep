@@ -1642,6 +1642,18 @@ int wrap_layer_normalization(RuntimeState *state, void *input, void *scale,
                              int64_t element_size_bytes, int64_t axis,
                              float epsilon, int64_t stash_type);
 
+// Residual add fused with LayerNormalization over the last axis
+// (hip.skip_layer_norm). beta, bias and input_skip_bias_sum may be nullptr.
+// A skip with fewer elements than input holds the trailing rows and repeats
+// over the input ([1, S, H] or [S, H] against [B, S, H]). A non-zero
+// round_sum rounds the sum to the element type before normalizing.
+int wrap_skip_layer_norm(RuntimeState *state, void *input, void *skip,
+                         void *gamma, void *beta, void *bias, void *output,
+                         void *input_skip_bias_sum, int64_t input_num_elements,
+                         int64_t skip_num_elements, int64_t gamma_num_elements,
+                         int64_t element_size_bytes, float epsilon,
+                         int32_t round_sum);
+
 // InstanceNormalization: y = scale * (x - mean) / sqrt(var + epsilon) + B
 // with mean/var over spatial axes of each (N, C) slice. Input is (N,C,D1..Dn).
 int wrap_instance_normalization(RuntimeState *state, void *input, void *scale,
@@ -1886,8 +1898,8 @@ int wrap_dequantize_linear(
 // routing_type: SOFTMAX routes by softmax(router_probs) (or router_weights);
 // SIGMOID_BIAS reads fp32 logits in router_probs, selects the top-k of
 // sigmoid + correction_bias, and weights by the selected sigmoid scores,
-// normalized over k when normalize_routing_weights, times
-// routed_scaling_factor.
+// divided by their sum plus routing_norm_eps when normalize_routing_weights,
+// times routed_scaling_factor.
 #define HIPDNN_EP_QMOE_ROUTING_SOFTMAX 0
 #define HIPDNN_EP_QMOE_ROUTING_SIGMOID_BIAS 1
 
@@ -1918,7 +1930,7 @@ int wrap_qmoe(
     int64_t normalize_routing_weights, int64_t elem_size,
     const void *correction_bias, // (nullable) [num_experts] fp32
     int64_t routing_type,        // HIPDNN_EP_QMOE_ROUTING_*
-    float routed_scaling_factor);
+    float routed_scaling_factor, float routing_norm_eps);
 
 // com.amd QMoE operation wrapper (LatentMoE).
 //
@@ -2250,6 +2262,11 @@ int wrap_sigmoid(RuntimeState *state, void *input, void *output,
                  int64_t num_elements, int64_t data_type);
 int wrap_tanh(RuntimeState *state, void *input, void *output,
               int64_t num_elements, int64_t data_type);
+
+// Row-wise softmax over a contiguous [rows, cols] buffer (last axis).
+// data_type: HIPDNN_EP_DATATYPE_* (supports FLOAT, HALF, BFLOAT16)
+int hip_softmax_typed(RuntimeState *state, const void *input, void *output,
+                      int64_t rows, int64_t cols, int64_t data_type);
 
 int wrap_log(RuntimeState *state, void *input, void *output,
              int64_t num_elements, int64_t data_type);
