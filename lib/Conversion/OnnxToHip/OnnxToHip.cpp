@@ -287,6 +287,7 @@ static mlir::LogicalResult convertComputeOps(mlir::func::FuncOp funcOp,
   populateMultiHeadAttentionConversionPatterns(patterns, ctx);
   populateAttentionConversionPatterns(patterns, ctx);
   populateOnnxAttentionConversionPatterns(patterns, ctx);
+  populatePagedMropeAttentionConversionPatterns(patterns, ctx);
   populatePagedAttentionConversionPatterns(patterns, ctx);
   populateMatMulNBitsConversionPatterns(patterns, ctx);
   populateMatMulBnb4ConversionPatterns(patterns, ctx);
@@ -695,6 +696,18 @@ void ConvertOnnxToHipPass::runOnOperation() {
     if (mlir::failed(lowerOnnxConstants(funcOp, constantOrder)))
       return signalPassFailure();
     lowerOnnxReturns(funcOp);
+    // The compute driver visits existing operations only. Build the fused
+    // Page marker first so that it is part of the subsequent conversion
+    // worklist, while the ONNX rotary/view chains are still recognizable.
+    {
+      mlir::RewritePatternSet fusionPatterns(ctx);
+      populatePagedMropeFusionPatterns(fusionPatterns, ctx);
+      mlir::GreedyRewriteConfig fusionConfig;
+      fusionConfig.setStrictness(mlir::GreedyRewriteStrictness::ExistingOps);
+      if (mlir::failed(mlir::applyPatternsGreedily(
+              funcOp, std::move(fusionPatterns), fusionConfig)))
+        return signalPassFailure();
+    }
     if (mlir::failed(convertComputeOps(funcOp, ctx)))
       return signalPassFailure();
     // Phase 2: lower any `onnx.Constant` ops SYNTHESIZED during

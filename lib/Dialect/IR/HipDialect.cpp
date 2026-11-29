@@ -4799,6 +4799,11 @@ void PagedAttentionOp::getEffects(
 }
 
 LogicalResult PagedAttentionOp::verify() {
+  if (!getKey() && !getValue())
+    return emitOpError("requires separate Q/K/V; packed QKV is unsupported");
+  if (getDoRotary() != 0 || getRotaryInterleaved() != 0)
+    return emitOpError("embedded rotary is unsupported; use the MRoPE fusion");
+
   if (static_cast<bool>(getKey()) != static_cast<bool>(getValue())) {
     return emitOpError("key and value must be both given or both absent");
   }
@@ -4819,6 +4824,11 @@ LogicalResult PagedAttentionOp::verify() {
   if (failed(verifyDpsComputeOp(*this, data, /*numInits=*/3))) {
     return failure();
   }
+
+  for (Value value : data)
+    if (auto type = dyn_cast<MemRefType>(value.getType()))
+      if (!type.getLayout().isIdentity())
+        return emitOpError("requires contiguous row-major compute memrefs");
 
   const int64_t numHeads = getNumHeads();
   const int64_t kvNumHeads = getKvNumHeads();
@@ -4854,6 +4864,8 @@ LogicalResult PagedAttentionOp::verify() {
            << (packed ? "num_heads + 2 * kv_num_heads" : "num_heads");
   }
   const int64_t headSize = queryType.getDimSize(1) / queryHeads;
+  if (headSize != 64 && headSize != 96 && headSize != 128 && headSize != 256)
+    return emitOpError("unsupported Page head size");
   const int64_t tokens = queryType.getDimSize(0);
 
   auto check = [&](Value v, StringRef name, Type expectedElem,
@@ -4915,6 +4927,119 @@ LogicalResult PagedAttentionOp::verify() {
     return failure();
   }
   return success();
+}
+
+static LogicalResult verifyPagedMropeAttention(PagedMropeAttentionOp op) {
+  constexpr bool Mrope = true;
+  SmallVector<Value> data = {
+      op.getQuery(),       op.getKey(),
+      op.getValue(),       op.getCumulativeSequenceLength(),
+      op.getPastSeqlens(), op.getBlockTable(),
+      op.getKeyCache(),    op.getValueCache()};
+  for (Value v : {op.getCosCache(), op.getSinCache()})
+    if (v)
+      data.push_back(v);
+  if constexpr (Mrope)
+    data.push_back(op.getPositionIds());
+  data.append({op.getOutput(), op.getKeyCacheOut(), op.getValueCacheOut()});
+  if (failed(verifyDpsComputeOp(op, data, 3)))
+    return failure();
+  for (Value value : data)
+    if (auto type = dyn_cast<MemRefType>(value.getType()))
+      if (!type.getLayout().isIdentity())
+        return op.emitOpError("requires contiguous row-major memrefs");
+  auto q = cast<ShapedType>(op.getQuery().getType());
+  auto pool = cast<ShapedType>(op.getKeyCache().getType());
+  auto past = cast<ShapedType>(op.getPastSeqlens().getType());
+  if (q.getRank() != 2 || pool.getRank() != 4 || past.getRank() != 1 ||
+      q.isDynamicDim(1) || pool.isDynamicDim(2) || pool.isDynamicDim(3))
+    return op.emitOpError(
+        "requires Q [T,H*D], PSHD pools with static H,D, and past [B]");
+  int64_t h = op.getNumHeads(), kv = op.getKvNumHeads(), d = pool.getDimSize(3);
+  if (h < 1 || kv < 1 || h > INT32_MAX || kv > INT32_MAX || h % kv ||
+      (d != 64 && d != 96 && d != 128 && d != 256) ||
+      (!pool.isDynamicDim(1) &&
+       (pool.getDimSize(1) < 1 || pool.getDimSize(1) > INT32_MAX)) ||
+      pool.getDimSize(2) != kv)
+    return op.emitOpError("unsupported head/page geometry");
+  // The generated I64Attr getter zero-extends; -1 disables the window.
+  int64_t window = op.getLocalWindowSizeAttr().getInt();
+  int64_t doRotary = 0, interleaved = 0;
+  if ((doRotary != 0 && doRotary != 1) || interleaved != 0 || window < -1 ||
+      window > INT32_MAX || !std::isfinite(op.getScale().convertToFloat()) ||
+      op.getScale().convertToFloat() < 0)
+    return op.emitOpError("unsupported rotary/window/scale options");
+  constexpr int64_t any = ShapedType::kDynamic;
+  auto matches = [&](Value v, Type elem, ArrayRef<int64_t> dims) {
+    auto t = cast<ShapedType>(v.getType());
+    if (t.getElementType() != elem ||
+        t.getRank() != static_cast<int64_t>(dims.size()))
+      return false;
+    for (auto [i, dim] : llvm::enumerate(dims))
+      if (dim != any && t.getDimSize(i) != dim)
+        return false;
+    return true;
+  };
+  Type f16 = Float16Type::get(op.getContext()),
+       i32 = IntegerType::get(op.getContext(), 32);
+  int64_t b = past.getDimSize(0), t = q.getDimSize(0);
+  Type sourceElement = Mrope ? Type(Float32Type::get(op.getContext())) : f16;
+  if (!matches(op.getQuery(), sourceElement, {t, h * d}) ||
+      !matches(op.getKey(), sourceElement, {t, kv * d}) ||
+      !matches(op.getValue(), f16, {t, kv * d}) ||
+      !matches(op.getOutput(), f16, {t, h * d}) ||
+      !matches(op.getKeyCache(), f16, pool.getShape()) ||
+      !matches(op.getValueCache(), f16, pool.getShape()) ||
+      !matches(op.getKeyCacheOut(), f16, pool.getShape()) ||
+      !matches(op.getValueCacheOut(), f16, pool.getShape()) ||
+      !matches(op.getPastSeqlens(), i32, {b}) ||
+      !matches(op.getCumulativeSequenceLength(), i32,
+               {b == any ? any : b + 1}) ||
+      !matches(op.getBlockTable(), i32, {b, any}))
+    return op.emitOpError(
+        "inconsistent Q/K/V/cache/request shapes or element types");
+  if constexpr (Mrope) {
+    const int64_t rotary = op.getRotaryDimAttr().getInt();
+    auto sections = op.getMropeSection();
+    if (rotary <= 0 || (rotary & 1) || rotary > d || sections.size() != 3 ||
+        (op.getMropeLayout() != 0 && op.getMropeLayout() != 1) ||
+        !std::isfinite(op.getMropeScale().convertToFloat()))
+      return op.emitOpError("invalid MRoPE dimension/layout/scale");
+    int64_t sum = 0;
+    for (Attribute attr : sections) {
+      int64_t n = cast<IntegerAttr>(attr).getInt();
+      if (n < 0 || n > rotary / 2)
+        return op.emitOpError("invalid MRoPE section");
+      sum += n;
+    }
+    if (sum != rotary / 2)
+      return op.emitOpError("MRoPE sections must sum to rotary_dim/2");
+    Type f32 = Float32Type::get(op.getContext());
+    auto c = cast<ShapedType>(op.getCosCache().getType());
+    auto positions = cast<ShapedType>(op.getPositionIds().getType());
+    if (c.getRank() != 2 ||
+        !matches(op.getCosCache(), f32, {any, rotary / 2}) ||
+        !matches(op.getSinCache(), f32, c.getShape()))
+      return op.emitOpError("MRoPE tables must be matching f32[P,R/2]");
+    Type i64 = IntegerType::get(op.getContext(), 64);
+    if (!((positions.getRank() == 2 &&
+           matches(op.getPositionIds(), i64, {3, t})) ||
+          (positions.getRank() == 3 &&
+           matches(op.getPositionIds(), i64, {3, 1, t}))))
+      return op.emitOpError("MRoPE positions must be i64[3,T] or i64[3,1,T]");
+  }
+  return success();
+}
+MutableOperandRange PagedMropeAttentionOp::getDpsInitsMutable() {
+  return MutableOperandRange(*this, getOutputMutable().getOperandNumber(), 3);
+}
+void PagedMropeAttentionOp::getEffects(
+    SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>>
+        &effects) {
+  emitDpsMemoryEffects(getDpsInputOperands(), getDpsInitsMutable(), effects);
+}
+LogicalResult PagedMropeAttentionOp::verify() {
+  return verifyPagedMropeAttention(*this);
 }
 
 //===----------------------------------------------------------------------===//

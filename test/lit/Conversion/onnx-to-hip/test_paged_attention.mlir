@@ -5,15 +5,15 @@
 
 module {
   func.func @main_graph(
-      %query: tensor<4x64xf16>,
-      %key: tensor<4x32xf16>,
-      %value: tensor<4x32xf16>,
-      %key_cache: tensor<8x16x2x16xf16>,
-      %value_cache: tensor<8x16x2x16xf16>,
+      %query: tensor<4x256xf16>,
+      %key: tensor<4x128xf16>,
+      %value: tensor<4x128xf16>,
+      %key_cache: tensor<8x16x2x64xf16>,
+      %value_cache: tensor<8x16x2x64xf16>,
       %cum_seq: tensor<2xi32>,
       %past_seqlens: tensor<1xi32>,
       %block_table: tensor<1x8xi32>)
-      -> (tensor<4x64xf16>, tensor<8x16x2x16xf16>, tensor<8x16x2x16xf16>) {
+      -> (tensor<4x256xf16>, tensor<8x16x2x64xf16>, tensor<8x16x2x64xf16>) {
 
     // CHECK-LABEL: func.func @main_graph
     // CHECK-SAME: (%[[CTX:.*]]: !hip.context,
@@ -32,15 +32,15 @@ module {
          k_cache_dtype = "\00",
          v_cache_dtype = "\00",
          kv_cache_layout = "SEPARATE"}
-        : (tensor<4x64xf16>, tensor<4x32xf16>, tensor<4x32xf16>,
-           tensor<8x16x2x16xf16>, tensor<8x16x2x16xf16>, tensor<2xi32>,
+        : (tensor<4x256xf16>, tensor<4x128xf16>, tensor<4x128xf16>,
+           tensor<8x16x2x64xf16>, tensor<8x16x2x64xf16>, tensor<2xi32>,
            tensor<1xi32>, tensor<1x8xi32>)
-        -> (tensor<4x64xf16>, tensor<8x16x2x16xf16>, tensor<8x16x2x16xf16>)
+        -> (tensor<4x256xf16>, tensor<8x16x2x64xf16>, tensor<8x16x2x64xf16>)
 
     // The present caches are fresh outputs, not the past cache values.
-    // CHECK: tensor.empty() : tensor<4x64xf16>
-    // CHECK: %[[KCO:.*]] = tensor.empty() : tensor<8x16x2x16xf16>
-    // CHECK: %[[VCO:.*]] = tensor.empty() : tensor<8x16x2x16xf16>
+    // CHECK: tensor.empty() : tensor<4x256xf16>
+    // CHECK: %[[KCO:.*]] = tensor.empty() : tensor<8x16x2x64xf16>
+    // CHECK: %[[VCO:.*]] = tensor.empty() : tensor<8x16x2x64xf16>
     // CHECK: hip.paged_attention(%[[CTX]])
     // CHECK-SAME: key(
     // CHECK-SAME: value(
@@ -52,20 +52,20 @@ module {
     // CHECK-NOT: onnx.Custom
 
     return %0#0, %0#1, %0#2
-        : tensor<4x64xf16>, tensor<8x16x2x16xf16>, tensor<8x16x2x16xf16>
+        : tensor<4x256xf16>, tensor<8x16x2x64xf16>, tensor<8x16x2x64xf16>
   }
 
   func.func @test_attention_metadata(
-      %query: tensor<?x64xf16>,
-      %key: tensor<?x32xf16>,
-      %value: tensor<?x32xf16>,
-      %key_cache: tensor<8x16x2x16xf16>,
-      %value_cache: tensor<8x16x2x16xf16>,
+      %query: tensor<?x256xf16>,
+      %key: tensor<?x128xf16>,
+      %value: tensor<?x128xf16>,
+      %key_cache: tensor<8x16x2x64xf16>,
+      %value_cache: tensor<8x16x2x64xf16>,
       %cum_seq: tensor<?xi32>,
       %past_seqlens: tensor<?xi32>,
       %block_table: tensor<?x8xi32>,
       %metadata: tensor<3xi32>)
-      -> (tensor<?x64xf16>, tensor<8x16x2x16xf16>, tensor<8x16x2x16xf16>) {
+      -> (tensor<?x256xf16>, tensor<8x16x2x64xf16>, tensor<8x16x2x64xf16>) {
 
     %none = "onnx.NoValue"() {value} : () -> none
 
@@ -78,30 +78,30 @@ module {
         {domain_name = "com.microsoft",
          num_heads = 4 : si64,
          kv_num_heads = 2 : si64}
-        : (tensor<?x64xf16>, tensor<?x32xf16>, tensor<?x32xf16>,
-           tensor<8x16x2x16xf16>, tensor<8x16x2x16xf16>, tensor<?xi32>,
+        : (tensor<?x256xf16>, tensor<?x128xf16>, tensor<?x128xf16>,
+           tensor<8x16x2x64xf16>, tensor<8x16x2x64xf16>, tensor<?xi32>,
            tensor<?xi32>, tensor<?x8xi32>, none, none, none, none, none,
            none, none, none, tensor<3xi32>)
-        -> (tensor<?x64xf16>, tensor<8x16x2x16xf16>, tensor<8x16x2x16xf16>)
+        -> (tensor<?x256xf16>, tensor<8x16x2x64xf16>, tensor<8x16x2x64xf16>)
 
-    // CHECK: tensor.empty(%{{.*}}) : tensor<?x64xf16>
-    // CHECK: %[[KCO:.*]] = tensor.empty() : tensor<8x16x2x16xf16>
-    // CHECK: %[[VCO:.*]] = tensor.empty() : tensor<8x16x2x16xf16>
+    // CHECK: tensor.empty(%{{.*}}) : tensor<?x256xf16>
+    // CHECK: %[[KCO:.*]] = tensor.empty() : tensor<8x16x2x64xf16>
+    // CHECK: %[[VCO:.*]] = tensor.empty() : tensor<8x16x2x64xf16>
     // CHECK: hip.paged_attention(%{{.*}}) ins({{.*}}) key({{.*}}) value({{.*}}) metadata(%{{.*}} : tensor<3xi32>) outs(%{{.*}}, %[[KCO]], %[[VCO]] :
     // CHECK-NOT: onnx.Custom
 
     return %0#0, %0#1, %0#2
-        : tensor<?x64xf16>, tensor<8x16x2x16xf16>, tensor<8x16x2x16xf16>
+        : tensor<?x256xf16>, tensor<8x16x2x64xf16>, tensor<8x16x2x64xf16>
   }
 
   func.func @test_dynamic_packed(
-      %query: tensor<?x128xf16>,
-      %key_cache: tensor<8x16x2x16xf16>,
-      %value_cache: tensor<8x16x2x16xf16>,
+      %query: tensor<?x512xf16>,
+      %key_cache: tensor<8x16x2x64xf16>,
+      %value_cache: tensor<8x16x2x64xf16>,
       %cum_seq: tensor<2xi32>,
       %past_seqlens: tensor<1xi32>,
       %block_table: tensor<1x8xi32>)
-      -> (tensor<?x64xf16>, tensor<8x16x2x16xf16>, tensor<8x16x2x16xf16>) {
+      -> (tensor<?x256xf16>, tensor<8x16x2x64xf16>, tensor<8x16x2x64xf16>) {
 
     %none = "onnx.NoValue"() {value} : () -> none
 
@@ -112,32 +112,31 @@ module {
         {domain_name = "com.microsoft",
          num_heads = 4 : si64,
          kv_num_heads = 2 : si64}
-        : (tensor<?x128xf16>, none, none, tensor<8x16x2x16xf16>,
-           tensor<8x16x2x16xf16>, tensor<2xi32>, tensor<1xi32>,
+        : (tensor<?x512xf16>, none, none, tensor<8x16x2x64xf16>,
+           tensor<8x16x2x64xf16>, tensor<2xi32>, tensor<1xi32>,
            tensor<1x8xi32>)
-        -> (tensor<?x64xf16>, tensor<8x16x2x16xf16>, tensor<8x16x2x16xf16>)
+        -> (tensor<?x256xf16>, tensor<8x16x2x64xf16>, tensor<8x16x2x64xf16>)
 
-    // Absent key and value stay absent on the HIP op.
-    // CHECK: hip.paged_attention(%{{.*}}) ins({{.*}}) outs(
-    // CHECK-NOT: key(
-    // CHECK-NOT: onnx.Custom
+    // Unsupported packed inputs stay on the original side of conversion.
+    // CHECK: "onnx.Custom"
+    // CHECK-NOT: hip.paged_attention
 
     return %0#0, %0#1, %0#2
-        : tensor<?x64xf16>, tensor<8x16x2x16xf16>, tensor<8x16x2x16xf16>
+        : tensor<?x256xf16>, tensor<8x16x2x64xf16>, tensor<8x16x2x64xf16>
   }
 
   func.func @test_rotary_passthrough(
-      %query: tensor<4x64xf16>,
-      %key: tensor<4x32xf16>,
-      %value: tensor<4x32xf16>,
-      %key_cache: tensor<8x16x2x16xf16>,
-      %value_cache: tensor<8x16x2x16xf16>,
+      %query: tensor<4x256xf16>,
+      %key: tensor<4x128xf16>,
+      %value: tensor<4x128xf16>,
+      %key_cache: tensor<8x16x2x64xf16>,
+      %value_cache: tensor<8x16x2x64xf16>,
       %cum_seq: tensor<2xi32>,
       %past_seqlens: tensor<1xi32>,
       %block_table: tensor<1x8xi32>,
-      %cos: tensor<16x8xf16>,
-      %sin: tensor<16x8xf16>)
-      -> (tensor<4x64xf16>, tensor<8x16x2x16xf16>, tensor<8x16x2x16xf16>) {
+      %cos: tensor<16x32xf16>,
+      %sin: tensor<16x32xf16>)
+      -> (tensor<4x256xf16>, tensor<8x16x2x64xf16>, tensor<8x16x2x64xf16>) {
 
     // CHECK-LABEL: func.func @test_rotary_passthrough
     %0:3 = "onnx.Custom"(%query, %key, %value, %key_cache, %value_cache,
@@ -148,32 +147,30 @@ module {
          kv_num_heads = 2 : si64,
          do_rotary = 1 : si64,
          rotary_interleaved = 1 : si64}
-        : (tensor<4x64xf16>, tensor<4x32xf16>, tensor<4x32xf16>,
-           tensor<8x16x2x16xf16>, tensor<8x16x2x16xf16>, tensor<2xi32>,
-           tensor<1xi32>, tensor<1x8xi32>, tensor<16x8xf16>,
-           tensor<16x8xf16>)
-        -> (tensor<4x64xf16>, tensor<8x16x2x16xf16>, tensor<8x16x2x16xf16>)
+        : (tensor<4x256xf16>, tensor<4x128xf16>, tensor<4x128xf16>,
+           tensor<8x16x2x64xf16>, tensor<8x16x2x64xf16>, tensor<2xi32>,
+           tensor<1xi32>, tensor<1x8xi32>, tensor<16x32xf16>,
+           tensor<16x32xf16>)
+        -> (tensor<4x256xf16>, tensor<8x16x2x64xf16>, tensor<8x16x2x64xf16>)
 
-    // The rotary tables and attributes reach the HIP op unchanged.
-    // CHECK: hip.paged_attention(%{{.*}}) ins({{.*}}) key({{.*}}) value({{.*}}) cos(%{{.*}} : tensor<16x8xf16>) sin(%{{.*}} : tensor<16x8xf16>) outs(
-    // CHECK-SAME: do_rotary = 1
-    // CHECK-SAME: rotary_interleaved = 1
-    // CHECK-NOT: onnx.Custom
+    // Embedded rotary is not the upstream MRoPE fusion.
+    // CHECK: "onnx.Custom"
+    // CHECK-NOT: hip.paged_attention
 
     return %0#0, %0#1, %0#2
-        : tensor<4x64xf16>, tensor<8x16x2x16xf16>, tensor<8x16x2x16xf16>
+        : tensor<4x256xf16>, tensor<8x16x2x64xf16>, tensor<8x16x2x64xf16>
   }
 
   func.func @test_local_window_passthrough(
-      %query: tensor<4x64xf16>,
-      %key: tensor<4x32xf16>,
-      %value: tensor<4x32xf16>,
-      %key_cache: tensor<8x16x2x16xf16>,
-      %value_cache: tensor<8x16x2x16xf16>,
+      %query: tensor<4x256xf16>,
+      %key: tensor<4x128xf16>,
+      %value: tensor<4x128xf16>,
+      %key_cache: tensor<8x16x2x64xf16>,
+      %value_cache: tensor<8x16x2x64xf16>,
       %cum_seq: tensor<2xi32>,
       %past_seqlens: tensor<1xi32>,
       %block_table: tensor<1x8xi32>)
-      -> (tensor<4x64xf16>, tensor<8x16x2x16xf16>, tensor<8x16x2x16xf16>) {
+      -> (tensor<4x256xf16>, tensor<8x16x2x64xf16>, tensor<8x16x2x64xf16>) {
 
     // CHECK-LABEL: func.func @test_local_window_passthrough
     %0:3 = "onnx.Custom"(%query, %key, %value, %key_cache, %value_cache,
@@ -183,29 +180,29 @@ module {
          num_heads = 4 : si64,
          kv_num_heads = 2 : si64,
          local_window_size = 8 : si64}
-        : (tensor<4x64xf16>, tensor<4x32xf16>, tensor<4x32xf16>,
-           tensor<8x16x2x16xf16>, tensor<8x16x2x16xf16>, tensor<2xi32>,
+        : (tensor<4x256xf16>, tensor<4x128xf16>, tensor<4x128xf16>,
+           tensor<8x16x2x64xf16>, tensor<8x16x2x64xf16>, tensor<2xi32>,
            tensor<1xi32>, tensor<1x8xi32>)
-        -> (tensor<4x64xf16>, tensor<8x16x2x16xf16>, tensor<8x16x2x16xf16>)
+        -> (tensor<4x256xf16>, tensor<8x16x2x64xf16>, tensor<8x16x2x64xf16>)
 
     // CHECK: hip.paged_attention(%{{.*}})
     // CHECK-SAME: local_window_size = 8
     // CHECK-NOT: onnx.Custom
 
     return %0#0, %0#1, %0#2
-        : tensor<4x64xf16>, tensor<8x16x2x16xf16>, tensor<8x16x2x16xf16>
+        : tensor<4x256xf16>, tensor<8x16x2x64xf16>, tensor<8x16x2x64xf16>
   }
 
   // A node without the cache outputs is outside the supported subset.
   func.func @test_unsupported_no_cache_outputs(
-      %query: tensor<4x64xf16>,
-      %key: tensor<4x32xf16>,
-      %value: tensor<4x32xf16>,
-      %key_cache: tensor<8x16x2x16xf16>,
-      %value_cache: tensor<8x16x2x16xf16>,
+      %query: tensor<4x256xf16>,
+      %key: tensor<4x128xf16>,
+      %value: tensor<4x128xf16>,
+      %key_cache: tensor<8x16x2x64xf16>,
+      %value_cache: tensor<8x16x2x64xf16>,
       %cum_seq: tensor<2xi32>,
       %past_seqlens: tensor<1xi32>,
-      %block_table: tensor<1x8xi32>) -> tensor<4x64xf16> {
+      %block_table: tensor<1x8xi32>) -> tensor<4x256xf16> {
 
     // CHECK-LABEL: func.func @test_unsupported_no_cache_outputs
     %0 = "onnx.Custom"(%query, %key, %value, %key_cache, %value_cache,
@@ -214,27 +211,27 @@ module {
         {domain_name = "com.microsoft",
          num_heads = 4 : si64,
          kv_num_heads = 2 : si64}
-        : (tensor<4x64xf16>, tensor<4x32xf16>, tensor<4x32xf16>,
-           tensor<8x16x2x16xf16>, tensor<8x16x2x16xf16>, tensor<2xi32>,
+        : (tensor<4x256xf16>, tensor<4x128xf16>, tensor<4x128xf16>,
+           tensor<8x16x2x64xf16>, tensor<8x16x2x64xf16>, tensor<2xi32>,
            tensor<1xi32>, tensor<1x8xi32>)
-        -> tensor<4x64xf16>
+        -> tensor<4x256xf16>
 
     // CHECK: onnx.Custom
     // CHECK-NOT: hip.paged_attention
 
-    return %0 : tensor<4x64xf16>
+    return %0 : tensor<4x256xf16>
   }
 
   func.func @test_unsupported_softcap(
-      %query: tensor<4x64xf16>,
-      %key: tensor<4x32xf16>,
-      %value: tensor<4x32xf16>,
-      %key_cache: tensor<8x16x2x16xf16>,
-      %value_cache: tensor<8x16x2x16xf16>,
+      %query: tensor<4x256xf16>,
+      %key: tensor<4x128xf16>,
+      %value: tensor<4x128xf16>,
+      %key_cache: tensor<8x16x2x64xf16>,
+      %value_cache: tensor<8x16x2x64xf16>,
       %cum_seq: tensor<2xi32>,
       %past_seqlens: tensor<1xi32>,
       %block_table: tensor<1x8xi32>)
-      -> (tensor<4x64xf16>, tensor<8x16x2x16xf16>, tensor<8x16x2x16xf16>) {
+      -> (tensor<4x256xf16>, tensor<8x16x2x64xf16>, tensor<8x16x2x64xf16>) {
 
     // CHECK-LABEL: func.func @test_unsupported_softcap
     %0:3 = "onnx.Custom"(%query, %key, %value, %key_cache, %value_cache,
@@ -244,28 +241,28 @@ module {
          num_heads = 4 : si64,
          kv_num_heads = 2 : si64,
          softcap = 1.000000e+01 : f32}
-        : (tensor<4x64xf16>, tensor<4x32xf16>, tensor<4x32xf16>,
-           tensor<8x16x2x16xf16>, tensor<8x16x2x16xf16>, tensor<2xi32>,
+        : (tensor<4x256xf16>, tensor<4x128xf16>, tensor<4x128xf16>,
+           tensor<8x16x2x64xf16>, tensor<8x16x2x64xf16>, tensor<2xi32>,
            tensor<1xi32>, tensor<1x8xi32>)
-        -> (tensor<4x64xf16>, tensor<8x16x2x16xf16>, tensor<8x16x2x16xf16>)
+        -> (tensor<4x256xf16>, tensor<8x16x2x64xf16>, tensor<8x16x2x64xf16>)
 
     // CHECK: onnx.Custom
     // CHECK-NOT: hip.paged_attention
 
     return %0#0, %0#1, %0#2
-        : tensor<4x64xf16>, tensor<8x16x2x16xf16>, tensor<8x16x2x16xf16>
+        : tensor<4x256xf16>, tensor<8x16x2x64xf16>, tensor<8x16x2x64xf16>
   }
 
   func.func @test_unsupported_non_causal(
-      %query: tensor<4x64xf16>,
-      %key: tensor<4x32xf16>,
-      %value: tensor<4x32xf16>,
-      %key_cache: tensor<8x16x2x16xf16>,
-      %value_cache: tensor<8x16x2x16xf16>,
+      %query: tensor<4x256xf16>,
+      %key: tensor<4x128xf16>,
+      %value: tensor<4x128xf16>,
+      %key_cache: tensor<8x16x2x64xf16>,
+      %value_cache: tensor<8x16x2x64xf16>,
       %cum_seq: tensor<2xi32>,
       %past_seqlens: tensor<1xi32>,
       %block_table: tensor<1x8xi32>)
-      -> (tensor<4x64xf16>, tensor<8x16x2x16xf16>, tensor<8x16x2x16xf16>) {
+      -> (tensor<4x256xf16>, tensor<8x16x2x64xf16>, tensor<8x16x2x64xf16>) {
 
     // CHECK-LABEL: func.func @test_unsupported_non_causal
     %0:3 = "onnx.Custom"(%query, %key, %value, %key_cache, %value_cache,
@@ -275,28 +272,28 @@ module {
          num_heads = 4 : si64,
          kv_num_heads = 2 : si64,
          is_causal = 0 : si64}
-        : (tensor<4x64xf16>, tensor<4x32xf16>, tensor<4x32xf16>,
-           tensor<8x16x2x16xf16>, tensor<8x16x2x16xf16>, tensor<2xi32>,
+        : (tensor<4x256xf16>, tensor<4x128xf16>, tensor<4x128xf16>,
+           tensor<8x16x2x64xf16>, tensor<8x16x2x64xf16>, tensor<2xi32>,
            tensor<1xi32>, tensor<1x8xi32>)
-        -> (tensor<4x64xf16>, tensor<8x16x2x16xf16>, tensor<8x16x2x16xf16>)
+        -> (tensor<4x256xf16>, tensor<8x16x2x64xf16>, tensor<8x16x2x64xf16>)
 
     // CHECK: onnx.Custom
     // CHECK-NOT: hip.paged_attention
 
     return %0#0, %0#1, %0#2
-        : tensor<4x64xf16>, tensor<8x16x2x16xf16>, tensor<8x16x2x16xf16>
+        : tensor<4x256xf16>, tensor<8x16x2x64xf16>, tensor<8x16x2x64xf16>
   }
 
   func.func @test_unsupported_quantized_cache(
-      %query: tensor<4x64xf16>,
-      %key: tensor<4x32xf16>,
-      %value: tensor<4x32xf16>,
-      %key_cache: tensor<8x16x2x16xf16>,
-      %value_cache: tensor<8x16x2x16xf16>,
+      %query: tensor<4x256xf16>,
+      %key: tensor<4x128xf16>,
+      %value: tensor<4x128xf16>,
+      %key_cache: tensor<8x16x2x64xf16>,
+      %value_cache: tensor<8x16x2x64xf16>,
       %cum_seq: tensor<2xi32>,
       %past_seqlens: tensor<1xi32>,
       %block_table: tensor<1x8xi32>)
-      -> (tensor<4x64xf16>, tensor<8x16x2x16xf16>, tensor<8x16x2x16xf16>) {
+      -> (tensor<4x256xf16>, tensor<8x16x2x64xf16>, tensor<8x16x2x64xf16>) {
 
     // CHECK-LABEL: func.func @test_unsupported_quantized_cache
     %0:3 = "onnx.Custom"(%query, %key, %value, %key_cache, %value_cache,
@@ -306,28 +303,28 @@ module {
          num_heads = 4 : si64,
          kv_num_heads = 2 : si64,
          k_quant_type = "PER_TENSOR"}
-        : (tensor<4x64xf16>, tensor<4x32xf16>, tensor<4x32xf16>,
-           tensor<8x16x2x16xf16>, tensor<8x16x2x16xf16>, tensor<2xi32>,
+        : (tensor<4x256xf16>, tensor<4x128xf16>, tensor<4x128xf16>,
+           tensor<8x16x2x64xf16>, tensor<8x16x2x64xf16>, tensor<2xi32>,
            tensor<1xi32>, tensor<1x8xi32>)
-        -> (tensor<4x64xf16>, tensor<8x16x2x16xf16>, tensor<8x16x2x16xf16>)
+        -> (tensor<4x256xf16>, tensor<8x16x2x64xf16>, tensor<8x16x2x64xf16>)
 
     // CHECK: onnx.Custom
     // CHECK-NOT: hip.paged_attention
 
     return %0#0, %0#1, %0#2
-        : tensor<4x64xf16>, tensor<8x16x2x16xf16>, tensor<8x16x2x16xf16>
+        : tensor<4x256xf16>, tensor<8x16x2x64xf16>, tensor<8x16x2x64xf16>
   }
 
   func.func @test_unsupported_bf16(
-      %query: tensor<4x64xbf16>,
-      %key: tensor<4x32xbf16>,
-      %value: tensor<4x32xbf16>,
-      %key_cache: tensor<8x16x2x16xbf16>,
-      %value_cache: tensor<8x16x2x16xbf16>,
+      %query: tensor<4x256xbf16>,
+      %key: tensor<4x128xbf16>,
+      %value: tensor<4x128xbf16>,
+      %key_cache: tensor<8x16x2x64xbf16>,
+      %value_cache: tensor<8x16x2x64xbf16>,
       %cum_seq: tensor<2xi32>,
       %past_seqlens: tensor<1xi32>,
       %block_table: tensor<1x8xi32>)
-      -> (tensor<4x64xbf16>, tensor<8x16x2x16xbf16>, tensor<8x16x2x16xbf16>) {
+      -> (tensor<4x256xbf16>, tensor<8x16x2x64xbf16>, tensor<8x16x2x64xbf16>) {
 
     // CHECK-LABEL: func.func @test_unsupported_bf16
     %0:3 = "onnx.Custom"(%query, %key, %value, %key_cache, %value_cache,
@@ -336,16 +333,16 @@ module {
         {domain_name = "com.microsoft",
          num_heads = 4 : si64,
          kv_num_heads = 2 : si64}
-        : (tensor<4x64xbf16>, tensor<4x32xbf16>, tensor<4x32xbf16>,
-           tensor<8x16x2x16xbf16>, tensor<8x16x2x16xbf16>, tensor<2xi32>,
+        : (tensor<4x256xbf16>, tensor<4x128xbf16>, tensor<4x128xbf16>,
+           tensor<8x16x2x64xbf16>, tensor<8x16x2x64xbf16>, tensor<2xi32>,
            tensor<1xi32>, tensor<1x8xi32>)
-        -> (tensor<4x64xbf16>, tensor<8x16x2x16xbf16>, tensor<8x16x2x16xbf16>)
+        -> (tensor<4x256xbf16>, tensor<8x16x2x64xbf16>, tensor<8x16x2x64xbf16>)
 
     // Only f16 is supported. The node stays unconverted.
     // CHECK: onnx.Custom
     // CHECK-NOT: hip.paged_attention
 
     return %0#0, %0#1, %0#2
-        : tensor<4x64xbf16>, tensor<8x16x2x16xbf16>, tensor<8x16x2x16xbf16>
+        : tensor<4x256xbf16>, tensor<8x16x2x64xbf16>, tensor<8x16x2x64xbf16>
   }
 }

@@ -11,16 +11,17 @@ namespace mlir {
 namespace hip {
 namespace {
 
-struct PagedAttentionOpLowering
-    : public ConvertOpToLLVMPattern<PagedAttentionOp> {
-  using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
+template <typename PageOp, bool Mrope = false>
+struct PagedAttentionOpLowering : public ConvertOpToLLVMPattern<PageOp> {
+  using ConvertOpToLLVMPattern<PageOp>::ConvertOpToLLVMPattern;
+  using OpAdaptor = typename PageOp::Adaptor;
 
   LogicalResult
-  matchAndRewrite(PagedAttentionOp op, OpAdaptor adaptor,
+  matchAndRewrite(PageOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
     Location loc = op.getLoc();
-    ModuleOp module = op->getParentOfType<ModuleOp>();
-    Type ptrType = getPtrType();
+    ModuleOp module = op->template getParentOfType<ModuleOp>();
+    Type ptrType = this->getPtrType();
     Type i64Type = rewriter.getI64Type();
     Type i32Type = rewriter.getI32Type();
     Type f32Type = rewriter.getF32Type();
@@ -65,9 +66,15 @@ struct PagedAttentionOpLowering
 
     Value numHeads = createI64Const(op.getNumHeads());
     Value kvNumHeads = createI64Const(op.getKvNumHeads());
-    Value doRotary = createI64Const(op.getDoRotary());
-    Value rotaryInterleaved = createI64Const(op.getRotaryInterleaved());
-    Value localWindowSize = createI64Const(op.getLocalWindowSize());
+    int64_t rotary = 0, interleaved = 0;
+    if constexpr (!Mrope) {
+      rotary = op.getDoRotary();
+      interleaved = op.getRotaryInterleaved();
+    }
+    Value doRotary = createI64Const(rotary);
+    Value rotaryInterleaved = createI64Const(interleaved);
+    Value localWindowSize =
+        createI64Const(op.getLocalWindowSizeAttr().getInt());
 
     MemRefDescriptor qDesc(adaptor.getQuery());
     Value numTokens = queryTy.isDynamicDim(0)
@@ -97,6 +104,69 @@ struct PagedAttentionOpLowering
     Value headSize = dimAt(cacheTy, cacheDesc, 3);
     Value maxBlocks = dimAt(tableTy, tableDesc, 1);
 
+    auto dim = [&](Value original, Value converted, unsigned index) {
+      return dimAt(cast<MemRefType>(original.getType()),
+                   MemRefDescriptor(converted), index);
+    };
+    Value valid;
+    auto equal = [&](Value left, Value right) {
+      Value comparison = LLVM::ICmpOp::create(
+          rewriter, loc, LLVM::ICmpPredicate::eq, left, right);
+      valid = valid ? LLVM::AndOp::create(rewriter, loc, valid, comparison)
+                          .getResult()
+                    : comparison;
+    };
+    // The compact upstream ABI carries the common dimensions once. Check
+    // every independent live extent before passing it, including graph output
+    // buffers. A mismatch reaches the ordinary runtime error path before any
+    // cache copy or kernel write; the session consumes that error at
+    // completion.
+    const Value queryWidth =
+        LLVM::MulOp::create(rewriter, loc, numHeads, headSize);
+    const Value kvWidth =
+        LLVM::MulOp::create(rewriter, loc, kvNumHeads, headSize);
+    equal(queryDim1, queryWidth);
+    for (auto pair : {std::make_pair(op.getKey(), adaptor.getKey()),
+                      std::make_pair(op.getValue(), adaptor.getValue())}) {
+      equal(dim(pair.first, pair.second, 0), numTokens);
+      equal(dim(pair.first, pair.second, 1), kvWidth);
+    }
+    equal(dim(op.getOutput(), adaptor.getOutput(), 0), numTokens);
+    equal(dim(op.getOutput(), adaptor.getOutput(), 1), queryWidth);
+    equal(dim(op.getKeyCache(), adaptor.getKeyCache(), 2), kvNumHeads);
+    for (auto pair :
+         {std::make_pair(op.getValueCache(), adaptor.getValueCache()),
+          std::make_pair(op.getKeyCacheOut(), adaptor.getKeyCacheOut()),
+          std::make_pair(op.getValueCacheOut(), adaptor.getValueCacheOut())}) {
+      equal(dim(pair.first, pair.second, 0), numBlocks);
+      equal(dim(pair.first, pair.second, 1), blockSize);
+      equal(dim(pair.first, pair.second, 2), kvNumHeads);
+      equal(dim(pair.first, pair.second, 3), headSize);
+    }
+    equal(dim(op.getBlockTable(), adaptor.getBlockTable(), 0), batch);
+    equal(dim(op.getCumulativeSequenceLength(),
+              adaptor.getCumulativeSequenceLength(), 0),
+          LLVM::AddOp::create(rewriter, loc, batch, createI64Const(1)));
+    if constexpr (Mrope) {
+      auto positions = cast<MemRefType>(op.getPositionIds().getType());
+      equal(dim(op.getPositionIds(), adaptor.getPositionIds(),
+                positions.getRank() - 1),
+            numTokens);
+      equal(dim(op.getPositionIds(), adaptor.getPositionIds(), 0),
+            createI64Const(3));
+      if (positions.getRank() == 3)
+        equal(dim(op.getPositionIds(), adaptor.getPositionIds(), 1),
+              createI64Const(1));
+      equal(dim(op.getCosCache(), adaptor.getCosCache(), 0),
+            dim(op.getSinCache(), adaptor.getSinCache(), 0));
+      equal(dim(op.getCosCache(), adaptor.getCosCache(), 1),
+            createI64Const(op.getRotaryDim() / 2));
+      equal(dim(op.getSinCache(), adaptor.getSinCache(), 1),
+            createI64Const(op.getRotaryDim() / 2));
+    }
+    numTokens = LLVM::SelectOp::create(rewriter, loc, valid, numTokens,
+                                       createI64Const(-1));
+
     // scale == 0 selects 1 / sqrt(head_size). Fold it when head_size is
     // static. Otherwise the runtime resolves it from the actual head size.
     float scaleValue = op.getScale().convertToFloat();
@@ -118,11 +188,6 @@ struct PagedAttentionOpLowering
                                                     // head, cols
     };
 
-    FailureOr<LLVM::LLVMFuncOp> funcOp = LLVM::lookupOrCreateFn(
-        rewriter, module, kWrapPagedAttention, paramTypes, i32Type);
-    if (failed(funcOp))
-      return failure();
-
     SmallVector<Value, 32> args = {
         statePtr,        queryPtr,
         keyPtr,          valuePtr,
@@ -140,6 +205,51 @@ struct PagedAttentionOpLowering
         headSize,        maxBlocks,
     };
 
+    StringRef wrapper = kWrapPagedAttention;
+    if constexpr (Mrope) {
+      wrapper = "wrap_paged_attention_mrope_v3";
+      Value positions =
+          extractContiguousMemRefPtr(adaptor.getPositionIds(), rewriter, loc);
+      args = {statePtr,
+              queryPtr,
+              keyPtr,
+              valuePtr,
+              keyCachePtr,
+              valueCachePtr,
+              cumSeqPtr,
+              pastSeqlensPtr,
+              blockTablePtr,
+              cosPtr,
+              sinPtr,
+              positions,
+              outputPtr,
+              keyCacheOutPtr,
+              valueCacheOutPtr,
+              numHeads,
+              kvNumHeads,
+              localWindowSize,
+              scale,
+              numTokens,
+              queryDim1,
+              batch,
+              numBlocks,
+              blockSize,
+              headSize,
+              maxBlocks,
+              dim(op.getCosCache(), adaptor.getCosCache(), 0),
+              createI64Const(op.getRotaryDim())};
+      for (Attribute section : op.getMropeSection())
+        args.push_back(createI64Const(cast<IntegerAttr>(section).getInt()));
+      args.push_back(createI64Const(op.getMropeLayout()));
+      args.push_back(createF32Const(op.getMropeScale().convertToFloat()));
+      paramTypes.clear();
+      for (Value argument : args)
+        paramTypes.push_back(argument.getType());
+    }
+    FailureOr<LLVM::LLVMFuncOp> funcOp =
+        LLVM::lookupOrCreateFn(rewriter, module, wrapper, paramTypes, i32Type);
+    if (failed(funcOp))
+      return failure();
     LLVM::CallOp::create(rewriter, loc, *funcOp, args);
     rewriter.eraseOp(op);
     return success();
@@ -150,7 +260,9 @@ struct PagedAttentionOpLowering
 
 void populatePagedAttentionLoweringPatterns(const LLVMTypeConverter &converter,
                                             RewritePatternSet &patterns) {
-  patterns.add<PagedAttentionOpLowering>(converter);
+  patterns.add<PagedAttentionOpLowering<PagedAttentionOp>,
+               PagedAttentionOpLowering<PagedMropeAttentionOp, true>>(
+      converter);
 }
 
 } // namespace hip

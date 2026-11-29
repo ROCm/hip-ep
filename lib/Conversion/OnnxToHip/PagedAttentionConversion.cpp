@@ -4,9 +4,89 @@
  */
 
 #include "OnnxToHipUtils.h"
+#include <climits>
+#include <cmath>
 
 namespace mlir {
 namespace hip {
+bool isSupportedPagedAttentionVariant(Operation *op, bool fused) {
+  const unsigned count = op->getNumOperands();
+  if (count < 8 || count > (fused ? 18u : 17u) || (fused && count != 18) ||
+      op->getNumResults() != 3)
+    return false;
+  auto present = [&](unsigned i) {
+    return i < count && !isa<NoneType>(op->getOperand(i).getType());
+  };
+  for (unsigned i = 0; i < 8; ++i)
+    if (!present(i) || !isa<RankedTensorType>(op->getOperand(i).getType()))
+      return false;
+  for (unsigned i = 10; i < 16; ++i)
+    if (present(i))
+      return false;
+  auto intIs = [&](StringRef name, int64_t value) {
+    Attribute attr = op->getAttr(name);
+    auto integer = dyn_cast_or_null<IntegerAttr>(attr);
+    return !attr || (integer && integer.getInt() == value);
+  };
+  auto floatIs = [&](StringRef name, double value) {
+    Attribute attr = op->getAttr(name);
+    auto number = dyn_cast_or_null<FloatAttr>(attr);
+    return !attr || (number && number.getValueAsDouble() == value);
+  };
+  auto stringIs = [&](StringRef name, StringRef value) {
+    Attribute attr = op->getAttr(name);
+    auto string = dyn_cast_or_null<StringAttr>(attr);
+    return !attr || (string && string.getValue().rtrim('\0') == value);
+  };
+  if (!intIs("do_rotary", 0) || !intIs("rotary_interleaved", 0) ||
+      !intIs("rotary_offset", 0) || !intIs("is_causal", 1) ||
+      !intIs("v_head_size", 0) || !floatIs("softcap", 0.0) ||
+      !floatIs("qk_norm_epsilon", static_cast<double>(1e-6f)) ||
+      !stringIs("k_quant_type", "NONE") || !stringIs("v_quant_type", "NONE") ||
+      !stringIs("k_cache_dtype", "") || !stringIs("v_cache_dtype", "") ||
+      !stringIs("kv_cache_layout", "SEPARATE"))
+    return false;
+  auto h = op->getAttrOfType<IntegerAttr>("num_heads");
+  auto g = op->getAttrOfType<IntegerAttr>("kv_num_heads");
+  if (!h || !g || h.getInt() < 1 || g.getInt() < 1 || h.getInt() > INT32_MAX ||
+      g.getInt() > INT32_MAX || h.getInt() % g.getInt())
+    return false;
+  auto query = cast<RankedTensorType>(op->getOperand(0).getType());
+  auto cache = cast<RankedTensorType>(op->getOperand(3).getType());
+  auto past = cast<RankedTensorType>(op->getOperand(6).getType());
+  if (query.getRank() != 2 || query.isDynamicDim(1) ||
+      query.getDimSize(1) < 1 || query.getDimSize(1) % h.getInt() ||
+      cache.getRank() != 4 || past.getRank() != 1)
+    return false;
+  const int64_t d = query.getDimSize(1) / h.getInt();
+  if ((d != 64 && d != 96 && d != 128 && d != 256) ||
+      (!cache.isDynamicDim(3) && cache.getDimSize(3) != d))
+    return false;
+  auto window = op->getAttrOfType<IntegerAttr>("local_window_size");
+  const int64_t w = window ? window.getInt() : -1;
+  if (w < -1 || w > INT32_MAX)
+    return false;
+  if (auto scale = op->getAttrOfType<FloatAttr>("scale"))
+    if (!std::isfinite(scale.getValueAsDouble()) ||
+        scale.getValueAsDouble() < 0)
+      return false;
+  // Without a query-length operand on host, dynamic/ragged requests may
+  // select either phase. Admit a restricted geometry only when types prove
+  // that every valid invocation belongs to its supported phase.
+  const int64_t tokens = query.getDimSize(0), batch = past.getDimSize(0);
+  if (d == 256 && w > 0 && tokens != 1)
+    return false;
+  const int64_t hpg = h.getInt() / g.getInt();
+  const bool decode = hpg == 1 || hpg == 2 || hpg == 3 || hpg == 4 ||
+                      hpg == 5 || hpg == 6 || hpg == 8 || hpg == 16 ||
+                      (hpg == 9 && d == 128);
+  if (!decode && tokens != 0 &&
+      (ShapedType::isDynamic(tokens) || ShapedType::isDynamic(batch) ||
+       tokens <= batch))
+    return false;
+  return true;
+}
+
 namespace {
 
 /// onnx.Custom(PagedAttention, com.microsoft) -> hip.paged_attention
@@ -30,6 +110,10 @@ PagedAttentionToHip::matchAndRewrite(mlir::Operation *op,
   if (!domainAttr || domainAttr.getValue() != "com.microsoft")
     return rewriter.notifyMatchFailure(
         op, "domain must be com.microsoft for PagedAttention");
+
+  if (!isSupportedPagedAttentionVariant(op))
+    return rewriter.notifyMatchFailure(
+        op, "PagedAttention variant is not supported by the native entry");
 
   auto ctxOrFailure = getContextArg(op, rewriter);
   if (mlir::failed(ctxOrFailure))
@@ -68,6 +152,16 @@ PagedAttentionToHip::matchAndRewrite(mlir::Operation *op,
   mlir::Value query = op->getOperand(0);
   mlir::Value key = getOptionalOperand(1);
   mlir::Value value = getOptionalOperand(2);
+  if (!key || !value)
+    return rewriter.notifyMatchFailure(op, "packed QKV is not implemented");
+  for (const char *name :
+       {"do_rotary", "rotary_interleaved", "rotary_offset"}) {
+    if (auto attr = op->getAttrOfType<mlir::IntegerAttr>(name))
+      if (attr.getInt() != 0)
+        return rewriter.notifyMatchFailure(
+            op,
+            "embedded rotary is unsupported; use the upstream MRoPE fusion");
+  }
   mlir::Value keyCache = op->getOperand(3);
   mlir::Value valueCache = op->getOperand(4);
   mlir::Value cumSeq = op->getOperand(5);

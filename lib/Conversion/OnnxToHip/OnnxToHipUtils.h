@@ -454,6 +454,11 @@ void populateAttentionConversionPatterns(RewritePatternSet &patterns,
                                          MLIRContext *ctx);
 void populateOnnxAttentionConversionPatterns(RewritePatternSet &patterns,
                                              MLIRContext *ctx);
+bool isSupportedPagedAttentionVariant(Operation *op, bool fused = false);
+void populatePagedMropeFusionPatterns(RewritePatternSet &patterns,
+                                      MLIRContext *ctx);
+void populatePagedMropeAttentionConversionPatterns(RewritePatternSet &patterns,
+                                                   MLIRContext *ctx);
 void populatePagedAttentionConversionPatterns(RewritePatternSet &patterns,
                                               MLIRContext *ctx);
 void populateGatherConversionPatterns(RewritePatternSet &patterns,

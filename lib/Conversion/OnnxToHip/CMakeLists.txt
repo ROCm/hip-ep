@@ -42,6 +42,8 @@ add_library(OnnxToHip STATIC
   OnnxAttentionConversion.cpp
   HipGqaBuilder.cpp
   PagedAttentionConversion.cpp
+  PagedMropeFusion.cpp
+  PagedMropeAttentionConversion.cpp
   GatherConversion.cpp
   GatherElementsConversion.cpp
   TopKConversion.cpp
