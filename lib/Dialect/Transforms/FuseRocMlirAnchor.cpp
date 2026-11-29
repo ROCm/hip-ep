@@ -721,6 +721,38 @@ Type getKernelArgumentType(Value operand, const SetVector<Operation *> &ops) {
   return type;
 }
 
+// Source-value breadcrumbs for PR #1704's RMT tensor dumping.
+// Prefer per-result ONNX names attached to the defining op; when only a
+// NameLoc survives, label it as location-derived, not confirmed exact identity.
+static std::pair<std::string, std::string> rmtSourceIdentity(Value v) {
+  if (auto result = dyn_cast<OpResult>(v)) {
+    Operation *def = result.getOwner();
+    unsigned idx = result.getResultNumber();
+    if (auto names = def->getAttrOfType<ArrayAttr>("node.outputs")) {
+      if (idx < names.size()) {
+        if (auto name = dyn_cast<StringAttr>(names[idx]);
+            name && !name.getValue().empty())
+          return {name.getValue().str(), "node_outputs_attr"};
+      }
+    }
+    if (auto names = def->getAttrOfType<ArrayAttr>("rmt.onnx.output_names")) {
+      if (idx < names.size()) {
+        if (auto name = dyn_cast<StringAttr>(names[idx]);
+            name && !name.getValue().empty())
+          return {name.getValue().str(), "propagated_attr"};
+      }
+    }
+    if (def->getNumResults() == 1) {
+      if (auto loc = dyn_cast<NameLoc>(def->getLoc()))
+        return {loc.getName().str(), "name_location"};
+    }
+  } else if (auto arg = dyn_cast<BlockArgument>(v)) {
+    if (auto loc = dyn_cast<NameLoc>(arg.getLoc()))
+      return {loc.getName().str(), "arg_name_location"};
+  }
+  return {"UNKNOWN", "unresolved"};
+}
+
 // The ops of one kernel, as the outline takes them: `ops` in clone order, the
 // dispatch at `end`, and `moved` the outside readers to put below it.
 struct KernelParts {
@@ -834,9 +866,27 @@ RocMlirOp outline(const KernelParts &parts, bool elementwise,
     inits.push_back(tensor::EmptyOp::create(rewriter, loc, type.getShape(),
                                             type.getElementType()));
   }
+  // Capture provenance from ORIGINAL values before the fuse replaces their
+  // uses and erases the operations. Ordering is exactly hip.rocmlir `ins`
+  // followed by `outs`; promotion reshapes do not alter that ordering.
+  SmallVector<Attribute> inputNames, inputSources, outputNames, outputSources;
+  for (Value v : operands) {
+    auto identity = rmtSourceIdentity(v);
+    inputNames.push_back(rewriter.getStringAttr(identity.first));
+    inputSources.push_back(rewriter.getStringAttr(identity.second));
+  }
+  for (Value v : results) {
+    auto identity = rmtSourceIdentity(v);
+    outputNames.push_back(rewriter.getStringAttr(identity.first));
+    outputSources.push_back(rewriter.getStringAttr(identity.second));
+  }
   auto dispatch =
       RocMlirOp::create(rewriter, loc, resultTypes, SymbolRefAttr::get(kernel),
                         context, dispatchOperands, inits);
+  dispatch->setAttr("rmt.dump.input_names", rewriter.getArrayAttr(inputNames));
+  dispatch->setAttr("rmt.dump.input_sources", rewriter.getArrayAttr(inputSources));
+  dispatch->setAttr("rmt.dump.output_names", rewriter.getArrayAttr(outputNames));
+  dispatch->setAttr("rmt.dump.output_sources", rewriter.getArrayAttr(outputSources));
   for (auto [value, replacement] : llvm::zip(results, dispatch.getResults()))
     rewriter.replaceUsesWithIf(value, replacement, [&](OpOperand &use) {
       return !ops.contains(use.getOwner());

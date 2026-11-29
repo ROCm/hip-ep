@@ -244,6 +244,8 @@ struct DebugTensor {
   std::string dtype;
   size_t bytes = 0;
   std::string dims;
+  std::string onnx_name = "UNKNOWN";
+  std::string provenance = "unresolved";
 };
 
 std::atomic<uint64_t> g_rmt_debug_call_id{0};
@@ -309,7 +311,22 @@ bool parse_debug_spec(const char *spec, std::vector<DebugTensor> &out) {
       d.arg = static_cast<size_t>(std::strtoull(bar[0] + 1, nullptr, 10));
       d.dtype.assign(bar[1] + 1, bar[2]);
       d.bytes = static_cast<size_t>(std::strtoull(bar[2] + 1, nullptr, 10));
-      d.dims.assign(bar[3] + 1, eol);
+      // Accept PR #1704's original 5 fields and the new 7-field spec.
+      // Avoid std::string::find because runtime.bc is JIT-linked on Windows.
+      const char *next = bar[3] + 1;
+      while (next < eol && *next != '|')
+        ++next;
+      d.dims.assign(bar[3] + 1, next);
+      if (next < eol) {
+        const char *sourceBar = next + 1;
+        while (sourceBar < eol && *sourceBar != '|')
+          ++sourceBar;
+        d.onnx_name.assign(next + 1, sourceBar);
+        if (sourceBar < eol)
+          d.provenance.assign(sourceBar + 1, eol);
+        if (d.onnx_name.empty())
+          d.onnx_name = "UNKNOWN";
+      }
       out.push_back(std::move(d));
     }
     if (!*eol)
@@ -366,10 +383,11 @@ bool dump_rmt_stage(const char *dir, const char *prefix, char stage,
       ok = false;
     if (!ok)
       return false;
-    std::fprintf(index, "%c\t%llu\t%s\t%s\t%llu\t%s\n", stage,
-                 static_cast<unsigned long long>(d.arg), d.dtype.c_str(),
-                 d.dims.c_str(), static_cast<unsigned long long>(d.bytes),
-                 filename.c_str());
+    std::fprintf(index, "%c\t%llu\t%s\t%s\t%llu\t%s\t%s\t%s\n",
+                  stage, static_cast<unsigned long long>(d.arg),
+                  d.dtype.c_str(), d.dims.c_str(),
+                  static_cast<unsigned long long>(d.bytes), filename.c_str(),
+                  d.onnx_name.c_str(), d.provenance.c_str());
   }
   return true;
 }
@@ -417,7 +435,8 @@ int wrap_rocmlir_debug(RuntimeState *state, const char *kernel_binary,
     return finish(-1, "cannot create metadata file (does the directory in "
                       "HIP_EP_RMT_DUMP_DIR exist?)");
   }
-  std::fputs("role\targ_index\tdtype\tdims\tbytes\tfile\n", index);
+  std::fputs("role\targ_index\tdtype\tdims\tbytes\tfile\t"
+             "onnx_name\tprovenance\n", index);
 
   hipStream_t stream =
       static_cast<hipStream_t>(hipdnn_ep_state_get_stream(state));

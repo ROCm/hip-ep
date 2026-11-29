@@ -109,12 +109,35 @@ struct RocMlirOpLowering : public ConvertOpToLLVMPattern<RocMlirOp> {
       argPtrs.push_back(outPtr);
     }
 
+    // Read names preserved on the fused operation, not names guessed from
+    // its generated kernel symbol. Tensor descriptors keep argument order.
+    auto nameFor = [&](char role, size_t localIndex) -> std::pair<std::string, std::string> {
+      StringRef namesKey = role == 'I' ? "rmt.dump.input_names" : "rmt.dump.output_names";
+      StringRef sourcesKey = role == 'I' ? "rmt.dump.input_sources" : "rmt.dump.output_sources";
+      auto names = op->getAttrOfType<ArrayAttr>(namesKey);
+      auto sources = op->getAttrOfType<ArrayAttr>(sourcesKey);
+      if (!names || !sources || localIndex >= names.size() ||
+          localIndex >= sources.size())
+        return {"UNKNOWN", "unresolved"};
+      auto name = dyn_cast<StringAttr>(names[localIndex]);
+      auto source = dyn_cast<StringAttr>(sources[localIndex]);
+      if (!name || !source)
+        return {"UNKNOWN", "unresolved"};
+      return {name.getValue().str(), source.getValue().str()};
+    };
+    auto safeField = [](std::string s) {
+      for (char &c : s)
+        if (c == '|' || c == '\n' || c == '\r' || c == '\t')
+          c = '_';
+      return s;
+    };
     // Tensor description for wrap_rocmlir_debug (RMT boundary dump), one line
     // per operand: <I|O>|<kernel arg index>|<element type>|<bytes>|<dims>.
     // Only static, byte-aligned memrefs are described; any other operand is
     // left out (so it is not dumped) rather than failing the lowering.
     std::string tensorSpec;
-    auto addSpec = [&](Value operand, char role, size_t index) -> LogicalResult {
+    auto addSpec = [&](Value operand, char role, size_t index,
+                       size_t localIndex) -> LogicalResult {
       auto mt = dyn_cast<MemRefType>(operand.getType());
       if (!mt || !mt.hasStaticShape())
         return failure();
@@ -138,13 +161,16 @@ struct RocMlirOpLowering : public ConvertOpToLLVMPattern<RocMlirOp> {
           tensorSpec += ",";
         tensorSpec += std::to_string(mt.getDimSize(i));
       }
+      auto identity = nameFor(role, localIndex);
+      tensorSpec += "|" + safeField(identity.first) + "|" +
+                    safeField(identity.second);
       tensorSpec += "\n";
       return success();
     };
     for (auto [i, value] : llvm::enumerate(op.getInputs()))
-      (void)addSpec(value, 'I', i); // unsupported tensor omitted
+      (void)addSpec(value, 'I', i, i); // unsupported tensor omitted
     for (auto [i, value] : llvm::enumerate(op.getOutputs()))
-      (void)addSpec(value, 'O', op.getInputs().size() + i); // omitted if unsupported
+      (void)addSpec(value, 'O', op.getInputs().size() + i, i); // omitted if unsupported
 
     // alloc(kernargs, size): stack buffer of N pointer slots.
     int64_t numArgs = static_cast<int64_t>(argPtrs.size());
