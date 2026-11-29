@@ -440,14 +440,15 @@ def FoldSliceStackTransposePass
     unit-expanded chunk of one source tensor along one axis and the chunks tile
     that axis in order, is a view of the source with the axis split into
     `{count, chunk}`, permuted so the count sits at the stack dimension. When
-    the stack is read by a `hip.transpose`, the stack is replaced by
-    `expand_shape` of the source followed by a `hip.transpose`. The transpose
-    canonicalization then composes it with the consumer, and the slices,
-    expansions and inserts are removed when unused.
+    the stack is replaced by `expand_shape` of the source followed by a
+    `hip.transpose`. When the user is a `hip.transpose`, the transpose
+    canonicalization composes the two; for other users the new transpose
+    replaces the per-piece copies of the stack. The slices, expansions and
+    inserts are removed when unused.
 
-    The stack must have no readers other than the next insert, and it must be
-    read by a `hip.transpose`. Stacks from several sources, unequal chunks,
-    non-unit strides, and dynamic shapes are left unchanged.
+    The stack must have a single user, which must not be its destination
+    (outs). Stacks from several sources, unequal chunks, non-unit strides, and
+    dynamic shapes are left unchanged.
   }];
 }
 

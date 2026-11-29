@@ -37,9 +37,11 @@
 //
 // The rewrite is valid only when every piece reads the same source, the pieces
 // tile its chunk axis in order, every piece has the same unit-expanded shape,
-// and the insert chain has no readers besides the next link. The stack must be
-// read by a hip.transpose; otherwise the insert chain is kept, because the
-// layout view would add a transpose kernel without a transpose to fold it into.
+// and the insert chain has no readers besides the next link. The stack may be
+// read by any single user except as that user's destination (outs). A
+// hip.transpose user composes with the new transpose through the
+// canonicalization above; for other users the chain's per-piece copies become
+// one transpose.
 
 #include "hip/Dialect/IR/HipDialect.h"
 #include "hip/Dialect/Transforms/Passes.h"
@@ -48,6 +50,7 @@
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/Dialect/Utils/ReshapeOpsUtils.h"
 #include "mlir/IR/PatternMatch.h"
+#include "mlir/Interfaces/DestinationStyleOpInterface.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 
 #include "llvm/ADT/STLExtras.h"
@@ -225,9 +228,8 @@ std::optional<SliceStack> matchSliceStack(Value stacked) {
   return stack;
 }
 
-// Replaces a concat-as-insert-chain that is read by a hip.transpose with a view
-// of its source followed by one hip.transpose. The transpose consumer then
-// composes with it through the TransposeOp canonicalization.
+// Replaces a concat-as-insert-chain with a view of its source followed by one
+// hip.transpose, placed at the stack's user.
 struct FoldSliceStackConcat : public OpRewritePattern<tensor::InsertSliceOp> {
   using OpRewritePattern::OpRewritePattern;
 
@@ -237,18 +239,34 @@ struct FoldSliceStackConcat : public OpRewritePattern<tensor::InsertSliceOp> {
     if (!stackedType || !stackedType.hasStaticShape() ||
         !op.getResult().hasOneUse())
       return rewriter.notifyMatchFailure(op, "expected a single-use stack");
-    // The stack must be the transpose's input. As a destination (outs) it only
-    // provides the result buffer, and a rewrite there would not compose with
-    // the transpose's own input.
-    auto consumer = dyn_cast<TransposeOp>(*op.getResult().user_begin());
-    if (!consumer || consumer.getInput() != op.getResult())
+    // As a destination (outs) the stack only provides its user's result buffer;
+    // replacing it with a transposed value would drop that buffer.
+    OpOperand &use = *op.getResult().use_begin();
+    Operation *user = use.getOwner();
+    if (auto dps = dyn_cast<DestinationStyleOpInterface>(user);
+        dps && dps.isDpsInit(&use))
       return rewriter.notifyMatchFailure(
-          op, "stack is not the input of hip.transpose");
+          op, "stack is the destination of its user");
 
     std::optional<SliceStack> stack = matchSliceStack(op.getResult());
     if (!stack)
       return rewriter.notifyMatchFailure(
           op, "input is not a stack of slices of one tensor");
+
+    // A hip.transpose user already names the context its transpose runs in.
+    // Otherwise the transpose needs the function's context argument, which
+    // dominates every operation in the function.
+    Value ctx;
+    if (auto consumer = dyn_cast<TransposeOp>(user)) {
+      ctx = consumer.getCtx();
+    } else {
+      auto funcOp = op->getParentOfType<func::FuncOp>();
+      if (!funcOp || funcOp.getNumArguments() == 0 ||
+          !isa<ContextType>(funcOp.getArgument(0).getType()))
+        return rewriter.notifyMatchFailure(
+            op, "no context available for the transpose");
+      ctx = funcOp.getArgument(0);
+    }
 
     // Stacked dimension p is split dimension splitIndex(p) of the source after
     // the chunk axis is split into {count, chunk} with count first.
@@ -286,18 +304,18 @@ struct FoldSliceStackConcat : public OpRewritePattern<tensor::InsertSliceOp> {
     Location loc = op.getLoc();
     auto splitType =
         RankedTensorType::get(splitShape, sourceType.getElementType());
-    // Insert before the consumer, not the stack: its context may be defined
-    // between the inserts and the transpose, and the consumer is the only
-    // place that is guaranteed to dominate both the context and the source.
-    rewriter.setInsertionPoint(consumer);
+    // Insert before the user, not the stack: a transpose context may be defined
+    // between the inserts and the user, and the user is the only place that is
+    // guaranteed to dominate both the context and the source.
+    rewriter.setInsertionPoint(user);
     Value split = rewriter.create<tensor::ExpandShapeOp>(
         loc, splitType, stack->source, reassociation);
     Value init = rewriter.create<tensor::EmptyOp>(loc, stackedType.getShape(),
                                                   stackedType.getElementType());
     Value moved =
         rewriter
-            .create<TransposeOp>(loc, TypeRange{stackedType}, consumer.getCtx(),
-                                 split, init, rewriter.getI64ArrayAttr(perm))
+            .create<TransposeOp>(loc, TypeRange{stackedType}, ctx, split, init,
+                                 rewriter.getI64ArrayAttr(perm))
             ->getResult(0);
     rewriter.replaceOp(op, moved);
     return success();

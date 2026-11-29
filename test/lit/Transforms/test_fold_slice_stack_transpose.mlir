@@ -174,4 +174,66 @@ module {
                              {perm = [0, 3, 4, 2, 1]} : tensor<1x4x5x2x3xf32>
     return %t : tensor<1x4x5x2x3xf32>
   }
+
+  // --------------------------------------------------------------------------
+  // Positive: no transpose reads the stack. It is returned directly, so the
+  // rewrite places the new transpose at the return, using the function's
+  // context argument. The permutation is the split permutation alone.
+  // --------------------------------------------------------------------------
+  // FOLD-LABEL: func.func @fold_stack_returned
+  // FOLD-NOT:     tensor.insert_slice
+  // FOLD:         %[[X:.*]] = tensor.expand_shape %arg1 {{\[\[0\], \[1, 2\], \[3\], \[4\]\]}} output_shape [1, 2, 3, 4, 5] : tensor<1x6x4x5xf32> into tensor<1x2x3x4x5xf32>
+  // FOLD:         %[[T:.*]] = hip.transpose(%arg0) ins(%[[X]] : tensor<1x2x3x4x5xf32>)
+  // FOLD-SAME:    {perm = [0, 2, 1, 3, 4]}
+  // FOLD:         return %[[T]] : tensor<1x3x2x4x5xf32>
+  func.func @fold_stack_returned(%ctx: !hip.context,
+                                 %y: tensor<1x6x4x5xf32>)
+      -> tensor<1x3x2x4x5xf32> {
+    %p0 = tensor.extract_slice %y[0, 0, 0, 0] [1, 3, 4, 5] [1, 1, 1, 1]
+        : tensor<1x6x4x5xf32> to tensor<1x3x4x5xf32>
+    %e0 = tensor.expand_shape %p0 [[0], [1], [2, 3], [4]] output_shape [1, 3, 1, 4, 5]
+        : tensor<1x3x4x5xf32> into tensor<1x3x1x4x5xf32>
+    %p1 = tensor.extract_slice %y[0, 3, 0, 0] [1, 3, 4, 5] [1, 1, 1, 1]
+        : tensor<1x6x4x5xf32> to tensor<1x3x4x5xf32>
+    %e1 = tensor.expand_shape %p1 [[0], [1], [2, 3], [4]] output_shape [1, 3, 1, 4, 5]
+        : tensor<1x3x4x5xf32> into tensor<1x3x1x4x5xf32>
+    %stack = tensor.empty() : tensor<1x3x2x4x5xf32>
+    %s0 = tensor.insert_slice %e0 into %stack[0, 0, 0, 0, 0] [1, 3, 1, 4, 5] [1, 1, 1, 1, 1]
+        : tensor<1x3x1x4x5xf32> into tensor<1x3x2x4x5xf32>
+    %s1 = tensor.insert_slice %e1 into %s0[0, 0, 1, 0, 0] [1, 3, 1, 4, 5] [1, 1, 1, 1, 1]
+        : tensor<1x3x1x4x5xf32> into tensor<1x3x2x4x5xf32>
+    return %s1 : tensor<1x3x2x4x5xf32>
+  }
+
+  // --------------------------------------------------------------------------
+  // Negative: the stack has two users (a transpose and the return). Rewriting
+  // would have to keep the insert chain for the second user, so the pattern
+  // requires a single use and leaves the stack alone.
+  // --------------------------------------------------------------------------
+  // KEEP-LABEL: func.func @keep_stack_with_two_users
+  // KEEP:         tensor.insert_slice
+  // KEEP:         hip.transpose
+  // KEEP:         return
+  func.func @keep_stack_with_two_users(%ctx: !hip.context,
+                                       %y: tensor<1x6x4x5xf32>)
+      -> (tensor<1x4x5x2x3xf32>, tensor<1x3x2x4x5xf32>) {
+    %p0 = tensor.extract_slice %y[0, 0, 0, 0] [1, 3, 4, 5] [1, 1, 1, 1]
+        : tensor<1x6x4x5xf32> to tensor<1x3x4x5xf32>
+    %e0 = tensor.expand_shape %p0 [[0], [1], [2, 3], [4]] output_shape [1, 3, 1, 4, 5]
+        : tensor<1x3x4x5xf32> into tensor<1x3x1x4x5xf32>
+    %p1 = tensor.extract_slice %y[0, 3, 0, 0] [1, 3, 4, 5] [1, 1, 1, 1]
+        : tensor<1x6x4x5xf32> to tensor<1x3x4x5xf32>
+    %e1 = tensor.expand_shape %p1 [[0], [1], [2, 3], [4]] output_shape [1, 3, 1, 4, 5]
+        : tensor<1x3x4x5xf32> into tensor<1x3x1x4x5xf32>
+    %stack = tensor.empty() : tensor<1x3x2x4x5xf32>
+    %s0 = tensor.insert_slice %e0 into %stack[0, 0, 0, 0, 0] [1, 3, 1, 4, 5] [1, 1, 1, 1, 1]
+        : tensor<1x3x1x4x5xf32> into tensor<1x3x2x4x5xf32>
+    %s1 = tensor.insert_slice %e1 into %s0[0, 0, 1, 0, 0] [1, 3, 1, 4, 5] [1, 1, 1, 1, 1]
+        : tensor<1x3x1x4x5xf32> into tensor<1x3x2x4x5xf32>
+    %out = tensor.empty() : tensor<1x4x5x2x3xf32>
+    %t = hip.transpose(%ctx) ins(%s1 : tensor<1x3x2x4x5xf32>)
+                             outs(%out : tensor<1x4x5x2x3xf32>)
+                             {perm = [0, 3, 4, 2, 1]} : tensor<1x4x5x2x3xf32>
+    return %t, %s1 : tensor<1x4x5x2x3xf32>, tensor<1x3x2x4x5xf32>
+  }
 }
