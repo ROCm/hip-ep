@@ -47,6 +47,12 @@ Values are exact and case-sensitive. Any other value makes EP creation fail
 with `invalid provider option gpu_backend='<value>'; expected hip, migraphx or
 auto`.
 
+When the provider option is absent, the environment variable
+`HIPDNN_EP_GPU_BACKEND` (same values) is used, read when each session creates
+the EP. It is for harnesses that cannot pass provider options, such as
+`onnxruntime_perf_test` through the umbrella EP or CI jobs. An invalid value
+fails the same way and names `HIPDNN_EP_GPU_BACKEND`.
+
 `migraphx` never falls back to HIP: it is the switch used to measure the
 MIGraphX path on its own. `auto` behaves exactly like `hip` when HIP compiles
 the graph, so the default is unchanged for every graph HIP supports today.
@@ -168,8 +174,8 @@ uses, so the MIGraphX runtime DLLs already in `gpu-test-package` match it.
 | `MlirE2ETest.InvalidGpuBackendFailsSession` | No (mock) | A misspelt value fails session creation and names `gpu_backend` |
 | `MlirE2ETest.MigraphxWithoutPluginClaimsNothing` | No (mock) | `gpu_backend=migraphx` never falls back to HIP |
 | `MlirE2ETest.TwoLayerConvSession` | No (mock) | Default `auto` still routes a HIP-supported graph to HIP |
-| CI step "Run MIGraphX backend smoke test (GPU)" (`windows-gpu-test.yml`) | Yes (Strix Halo runner) | Plugin loads and runs on real hardware: `two_layer_conv` with `gpu_backend=migraphx` and `elu_two_io` with `auto` must log `backend=migraphx`; outputs are compared with ORT CPU (L2 printed, not gated) |
-| `MigraphxMockE2ETest` (`backend-mlir-compiler/test/test_e2e_migraphx_mock.cpp`) | No (mock runtime + mock plugin) | Whole-graph claim and input/output binding; `auto` picks MIGraphX only when HIP fails; `hip` never uses MIGraphX; each eligibility rule on a real ORT graph; in-memory sessions; CPU fallback unchanged; compile failure, output-count mismatch, run failure, EPContext rejection |
+| CI step "Run MIGraphX backend smoke test (GPU)" (`windows-gpu-test.yml`) | Yes (Strix Halo runner) | `two_layer_conv` (`gpu_backend=migraphx`) and `elu_two_io` (`auto`) must log `backend=migraphx`; ONNX Model Zoo ResNet-50, MobileNetV2, SqueezeNet 1.1 and EfficientNet-Lite4 (batch fixed to 1 by `fetch_migraphx_cnn_models.py`) run on MIGraphX and on HIP. Each is compared with ORT CPU (cosine, max abs, top-1) and timed (P50). Fails when a MIGraphX cosine is below 0.999 |
+| `MigraphxMockE2ETest` (`backend-mlir-compiler/test/test_e2e_migraphx_mock.cpp`) | No (mock runtime + mock plugin) | `HIPDNN_EP_GPU_BACKEND` selection, override by the provider option, invalid value; whole-graph claim and input/output binding; `auto` picks MIGraphX only when HIP fails; `hip` never uses MIGraphX; each eligibility rule on a real ORT graph; in-memory sessions; CPU fallback unchanged; compile failure, output-count mismatch, run failure, EPContext rejection |
 
 `MigraphxMockE2ETest` loads `mock_migraphx_plugin.cpp`, which implements the
 plugin ABI without MIGraphX and writes

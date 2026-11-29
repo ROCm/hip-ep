@@ -15,6 +15,7 @@
 #include "morphizen/onnxruntime_morphizen_ep.hpp"
 #include <algorithm>
 #include <cctype>
+#include <cstdlib>
 #include <filesystem>
 #include <google/protobuf/util/json_util.h>
 #include <optional>
@@ -114,12 +115,25 @@ MorphiZenEP::MorphiZenEP(ApiPtrs apis, const std::string &name,
       session_options, "ep.context_enable", "0", ep_context_enable));
   enable_ep_context_ = ep_context_enable == "1";
 
+  // The provider option wins; HIPDNN_EP_GPU_BACKEND lets harnesses that cannot
+  // pass provider options (onnxruntime_perf_test via the umbrella EP, CI
+  // jobs) pick the backend. Read per session, not cached at load time.
+  const char *backend_source = nullptr;
+  std::string backend_value;
   if (auto it = provider_options_.find(kGpuBackendOption);
       it != provider_options_.end()) {
-    auto backend = parse_gpu_backend(it->second);
+    backend_source = "provider option gpu_backend";
+    backend_value = it->second;
+  } else if (const char *env = std::getenv("HIPDNN_EP_GPU_BACKEND");
+             env != nullptr && *env != '\0') {
+    backend_source = "HIPDNN_EP_GPU_BACKEND";
+    backend_value = env;
+  }
+  if (backend_source != nullptr) {
+    auto backend = parse_gpu_backend(backend_value);
     if (!backend) {
-      throw std::invalid_argument("invalid provider option gpu_backend='" +
-                                  it->second +
+      throw std::invalid_argument(std::string("invalid ") + backend_source +
+                                  "='" + backend_value +
                                   "'; expected hip, migraphx or auto");
     }
     gpu_backend_ = *backend;

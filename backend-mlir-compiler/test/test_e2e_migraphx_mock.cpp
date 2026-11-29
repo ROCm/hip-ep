@@ -202,6 +202,40 @@ TEST_F(MigraphxMockE2ETest, HipNeverUsesMigraphx) {
       << RoutingLog();
 }
 
+/// HIPDNN_EP_GPU_BACKEND picks the backend when no provider option is given,
+/// so harnesses that cannot pass provider options can still select MIGraphX.
+TEST_F(MigraphxMockE2ETest, EnvVarSelectsBackend) {
+  ScopedEnv backend("HIPDNN_EP_GPU_BACKEND", "migraphx");
+  ScopedEnv outputs("MOCK_MGX_NUM_OUTPUTS", "1");
+  auto session = Open(model("two_layer_conv.onnx"), Options(nullptr));
+  EXPECT_NE(RoutingLog().find("backend=migraphx policy_version=1 "
+                              "requested=migraphx"),
+            std::string::npos)
+      << RoutingLog();
+}
+
+/// An explicit provider option overrides HIPDNN_EP_GPU_BACKEND.
+TEST_F(MigraphxMockE2ETest, ProviderOptionOverridesEnvVar) {
+  ScopedEnv backend("HIPDNN_EP_GPU_BACKEND", "migraphx");
+  auto session = Open(model("two_layer_conv.onnx"), Options("hip"));
+  EXPECT_NE(RoutingLog().find("backend=hip policy_version=1 requested=hip"),
+            std::string::npos)
+      << RoutingLog();
+}
+
+/// A misspelt HIPDNN_EP_GPU_BACKEND fails loudly and names the variable.
+TEST_F(MigraphxMockE2ETest, InvalidEnvVarFailsSession) {
+  ScopedEnv backend("HIPDNN_EP_GPU_BACKEND", "MIGraphX");
+  try {
+    Open(model("two_layer_conv.onnx"), Options(nullptr));
+    FAIL() << "session creation succeeded with HIPDNN_EP_GPU_BACKEND=MIGraphX";
+  } catch (const Ort::Exception &e) {
+    EXPECT_NE(std::string(e.what()).find("HIPDNN_EP_GPU_BACKEND"),
+              std::string::npos)
+        << e.what();
+  }
+}
+
 /// Each v1 eligibility rule rejects the graph through the real ORT graph.
 TEST_F(MigraphxMockE2ETest, IneligibleGraphsAreNotClaimed) {
   struct Case {
