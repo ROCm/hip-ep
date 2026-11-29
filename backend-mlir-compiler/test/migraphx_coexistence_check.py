@@ -27,6 +27,7 @@ Usage:
 """
 
 import argparse
+import ctypes
 import os
 import sys
 
@@ -54,6 +55,12 @@ def main():
         "(default: --model); a small one keeps the soak short",
     )
     p.add_argument("--standalone-lib", help="amdgpu-ep library for 'standalone'")
+    p.add_argument(
+        "--plugin-lib",
+        help="hipep_migraphx library: also loop compile/release through its C "
+        "ABI directly (no ORT, no EP) to split MIGraphX's own memory growth "
+        "from the EP's",
+    )
     p.add_argument(
         "--accuracy-models",
         default="",
@@ -144,6 +151,45 @@ def main():
             f"{backend}: memory {mem[0]:.0f} -> {mem[-1]:.0f} MiB, "
             f"{per_iter:+.1f} MiB per create/destroy after the first"
         )
+
+    if args.plugin_lib:
+        if hasattr(os, "add_dll_directory"):
+            os.add_dll_directory(os.path.dirname(os.path.abspath(args.plugin_lib)))
+        lib = ctypes.CDLL(args.plugin_lib)
+        lib.hipep_mgx_compile.restype = ctypes.c_int
+        lib.hipep_mgx_release.argtypes = [ctypes.c_void_p]
+        dims = (ctypes.c_size_t * len(linp.shape))(*linp.shape)
+        dims_ptr = (ctypes.POINTER(ctypes.c_size_t) * 1)(dims)
+        names = (ctypes.c_char_p * 1)(linp.name.encode())
+        ranks = (ctypes.c_size_t * 1)(len(linp.shape))
+        err = ctypes.create_string_buffer(1024)
+        mem = []
+        for i in range(args.iterations):
+            prog = ctypes.c_void_p()
+            rc = lib.hipep_mgx_compile(
+                loop_model.encode(),
+                ctypes.c_size_t(1),
+                names,
+                dims_ptr,
+                ranks,
+                ctypes.byref(prog),
+                err,
+                ctypes.c_size_t(len(err)),
+            )
+            if rc != 0:
+                print("plugin compile failed:", err.value.decode())
+                failed = True
+                break
+            lib.hipep_mgx_release(prog)
+            info = proc.memory_info()
+            mem.append(getattr(info, "private", info.rss) / 2**20)
+            print(f"plugin-only compile/release {i}: mem={mem[-1]:.0f} MiB")
+        if mem:
+            print(
+                f"plugin-only: memory {mem[0]:.0f} -> {mem[-1]:.0f} MiB, "
+                f"{(mem[-1] - mem[0]) / max(1, len(mem) - 1):+.1f} MiB per "
+                "compile/release after the first"
+            )
 
     print("FAILED" if failed else "PASSED")
     sys.exit(1 if failed else 0)
