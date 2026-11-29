@@ -465,7 +465,7 @@ jobs:
       # memory reported (backend-mlir-compiler/test/migraphx_coexistence_check.py).
       - name: Run MIGraphX + HIP coexistence check (Python)
         if: ${{ !inputs.docs_only && always() }}
-        timeout-minutes: 45
+        timeout-minutes: 60
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Continue'
@@ -487,8 +487,9 @@ jobs:
           if ($rc -ne 0) { Write-Host "[ERROR] wheel install failed"; exit 1 }
           $env:PATH = "$bin;$env:PATH"
           Push-Location $bin
-          & $py "$pkgRoot\models\migraphx_coexistence_check.py" --ep-lib "$bin\hipgpu.dll" `
-            --config "$pkgRoot\morphizen_config.json" --model "$pkgRoot\models\resnet50.onnx" --iterations 15 `
+          & $py -u "$pkgRoot\models\migraphx_coexistence_check.py" --ep-lib "$bin\hipgpu.dll" `
+            --config "$pkgRoot\morphizen_config.json" --model "$pkgRoot\models\resnet50.onnx" `
+            --loop-model "$pkgRoot\models\squeezenet1.1.onnx" --iterations 15 `
             --loop migraphx,hip,standalone --standalone-lib "$bin\amdgpu-ep.dll"
           $rc = $LASTEXITCODE
           Pop-Location

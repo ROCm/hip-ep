@@ -44,6 +44,11 @@ def main():
     p.add_argument("--model", required=True)
     p.add_argument("--iterations", type=int, default=10)
     p.add_argument("--loop", default="migraphx", help="comma-separated backends")
+    p.add_argument(
+        "--loop-model",
+        help="model for the create/destroy loop "
+        "(default: --model); a small one keeps the soak short",
+    )
     p.add_argument("--standalone-lib", help="amdgpu-ep library for 'standalone'")
     args = p.parse_args()
 
@@ -65,7 +70,7 @@ def main():
         standalone = [d for d in ort.get_ep_devices() if d.ep_name not in known_names]
         print("standalone EP devices:", [d.ep_name for d in standalone])
 
-    def session(backend):
+    def session(backend, model=args.model):
         so = ort.SessionOptions()
         so.add_session_config_entry("session.disable_cpu_ep_fallback", "1")
         if backend == "standalone":
@@ -74,7 +79,7 @@ def main():
             so.add_provider_for_devices(
                 devices, {"config_file": args.config, "gpu_backend": backend}
             )
-        return ort.InferenceSession(args.model, sess_options=so)
+        return ort.InferenceSession(model, sess_options=so)
 
     cpu = ort.InferenceSession(args.model, providers=["CPUExecutionProvider"])
     inp = cpu.get_inputs()[0]
@@ -90,6 +95,11 @@ def main():
             failed |= not c >= 0.999  # also catches NaN
     del hip, mgx
 
+    loop_model = args.loop_model or args.model
+    lcpu = ort.InferenceSession(loop_model, providers=["CPUExecutionProvider"])
+    linp = lcpu.get_inputs()[0]
+    lx = np.random.default_rng(7).standard_normal(linp.shape).astype(np.float32)
+    lref = lcpu.run(None, {linp.name: lx})[0]
     proc = psutil.Process()
     for backend in args.loop.split(","):
         if backend == "standalone" and not standalone:
@@ -97,8 +107,8 @@ def main():
             continue
         mem = []
         for i in range(args.iterations):
-            s = session(backend)
-            c = cosine(s.run(None, {inp.name: x})[0], ref)
+            s = session(backend, loop_model)
+            c = cosine(s.run(None, {linp.name: lx})[0], lref)
             del s
             info = proc.memory_info()  # "private" is Windows-only
             mem.append(getattr(info, "private", info.rss) / 2**20)
