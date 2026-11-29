@@ -59,10 +59,11 @@ def main():
 
     standalone = []
     if args.standalone_lib:
+        # Devices that appear once the umbrella EP is registered.
+        known_names = {d.ep_name for d in ort.get_ep_devices()}
         ort.register_execution_provider_library("amdgpu", args.standalone_lib)
-        standalone = [
-            d for d in ort.get_ep_devices() if d.ep_name == "AMDGPUExecutionProvider"
-        ]
+        standalone = [d for d in ort.get_ep_devices() if d.ep_name not in known_names]
+        print("standalone EP devices:", [d.ep_name for d in standalone])
 
     def session(backend):
         so = ort.SessionOptions()
@@ -91,6 +92,9 @@ def main():
 
     proc = psutil.Process()
     for backend in args.loop.split(","):
+        if backend == "standalone" and not standalone:
+            print("[SKIP] standalone: no umbrella EP device")
+            continue
         mem = []
         for i in range(args.iterations):
             s = session(backend)
