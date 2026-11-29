@@ -415,6 +415,19 @@ void *hipdnn_ep_state_get_matmul_dp4a_scratch(RuntimeState *state);
 int hipdnn_ep_state_ensure_matmul_dp4a_scratch(RuntimeState *state,
                                                size_t needed_size);
 
+// Per-session scratch holding the fp16 [N, K] dequant of one int4 weight for
+// the RDNA matmul_nbits prefill hipBLASLt path. Same grow-on-demand /
+// never-shrink policy as the dp4a scratch.
+void *hipdnn_ep_state_get_matmul_b_fp16_scratch(RuntimeState *state);
+int hipdnn_ep_state_ensure_matmul_b_fp16_scratch(RuntimeState *state,
+                                                 size_t needed_size);
+
+// Per-session scratch for the intermediates of wrap_hc_dynamic_mix. Same
+// grow-on-demand / never-shrink policy.
+void *hipdnn_ep_state_get_hc_mix_scratch(RuntimeState *state);
+int hipdnn_ep_state_ensure_hc_mix_scratch(RuntimeState *state,
+                                          size_t needed_size);
+
 // Per-session scratch for the linear-attention chunk-parallel gated_delta
 // prefill (hip_linear_attention_prefill_chunked). Lazily grown via
 // hipdnn_ep_state_ensure_la_scratch (same policy as conv_scratch: never
@@ -1686,6 +1699,17 @@ int wrap_hyper_connection_pre_mix(RuntimeState *state, void *streams,
                                   int64_t element_size_bytes,
                                   float reduction_scale);
 
+// hip.hc_dynamic_mix: the dynamic mix weights of one hyper-connection from
+// fp16 streams [rows, branches * hidden]. Symmetric int4 weights in
+// block_size blocks with fp16 scales: w_down [mix + branches, branches *
+// hidden], w_up [branches * hidden, mix]. mixed is [rows, hidden], gate
+// [rows, branches].
+int wrap_hc_dynamic_mix(RuntimeState *state, void *streams, void *w_down,
+                        void *s_down, void *w_up, void *s_up, void *mixed,
+                        void *gate, int64_t rows, int64_t branches,
+                        int64_t hidden, int64_t mix, int64_t block_size,
+                        float silu_scale, float reduction_scale);
+
 // com.microsoft HyperConnectionPostMix. stream_mix may be null (identity).
 int wrap_hyper_connection_post_mix(RuntimeState *state, void *streams,
                                    void *block_output, void *post_mix,
@@ -1750,6 +1774,18 @@ int wrap_matmul_nbits(
     int64_t elem_size,       // element size in bytes
     int64_t zp_elem_size,    // zero_points element size: 1=uint8 packed, 2=fp16
     int64_t scale_elem_size); // scales element size in bytes: 2=fp16, 4=fp32
+
+// wrap_matmul_nbits for one of several matmul_nbits over the same activation.
+// act_quant_leader_slot names the group's first member: on the dp4a path it
+// keeps its int8 activation in its op state and the others read it instead of
+// quantizing again. -1 is wrap_matmul_nbits.
+int wrap_matmul_nbits_q(RuntimeState *state, int op_state_slot,
+                        int act_quant_leader_slot, const void *A, const void *B,
+                        const void *scales, const void *zero_points,
+                        const void *g_idx, const void *bias, void *output,
+                        int64_t M, int64_t N, int64_t K, int64_t batch_count,
+                        int64_t bits, int64_t block_size, int64_t elem_size,
+                        int64_t zp_elem_size, int64_t scale_elem_size);
 
 // Bitsandbytes FP4/NF4 weight dequant. Writes row-major [N, K] f32.
 // quant_type 0 is FP4 and 1 is NF4. Even indices read the high nibble.
@@ -2273,6 +2309,11 @@ int wrap_cumsum(RuntimeState *state, void *x, void *axis, void *y,
                 const int64_t *data_shape, int64_t data_rank,
                 int64_t num_elements, int64_t data_type, int64_t axis_dtype,
                 int64_t exclusive, int64_t reverse);
+// wrap_cumsum with a compile-time axis passed by value: no readback.
+int wrap_cumsum_static(RuntimeState *state, void *x, void *y,
+                       const int64_t *data_shape, int64_t data_rank,
+                       int64_t num_elements, int64_t data_type, int64_t axis,
+                       int64_t exclusive, int64_t reverse);
 
 // Pad operation wrapper (constant / reflect / edge / wrap modes).
 // pads:           int64 1-D tensor [2 * num_axes]

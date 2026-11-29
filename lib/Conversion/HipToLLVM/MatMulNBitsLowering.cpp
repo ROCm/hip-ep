@@ -87,13 +87,20 @@ struct MatMulNBitsOpLowering : public ConvertOpToLLVMPattern<MatMulNBitsOp> {
         i64Type  // scale_elem_size
     };
 
+    // A member of a shared-activation group (kActQuantLeaderSlotAttr, set by
+    // annotateSharedActivationQuant) calls wrap_matmul_nbits_q with the
+    // group leader's slot after its own.
+    auto leader = op->getAttrOfType<IntegerAttr>(kActQuantLeaderSlotAttr);
+    if (leader)
+      paramTypes.insert(paramTypes.begin() + 2, i32Type);
     FailureOr<LLVM::LLVMFuncOp> funcOp = LLVM::lookupOrCreateFn(
-        rewriter, module, kWrapMatMulNBits, paramTypes, i32Type);
+        rewriter, module, leader ? kWrapMatMulNBitsQ : kWrapMatMulNBits,
+        paramTypes, i32Type);
     if (failed(funcOp)) {
       return failure();
     }
 
-    SmallVector<Value, 18> args = {statePtr,
+    SmallVector<Value, 19> args = {statePtr,
                                    getOpStateSlotValue(op, rewriter, loc),
                                    APtr,
                                    BPtr,
@@ -111,6 +118,12 @@ struct MatMulNBitsOpLowering : public ConvertOpToLLVMPattern<MatMulNBitsOp> {
                                    elemSizeVal,
                                    zpElemSizeVal,
                                    scaleElemSizeVal};
+    if (leader)
+      args.insert(
+          args.begin() + 2,
+          LLVM::ConstantOp::create(rewriter, loc, i32Type,
+                                   rewriter.getI32IntegerAttr(
+                                       static_cast<int32_t>(leader.getInt()))));
 
     LLVM::CallOp::create(rewriter, loc, *funcOp, args);
     rewriter.eraseOp(op);
@@ -123,6 +136,33 @@ struct MatMulNBitsOpLowering : public ConvertOpToLLVMPattern<MatMulNBitsOp> {
 void populateMatMulNBitsLoweringPatterns(const LLVMTypeConverter &converter,
                                          RewritePatternSet &patterns) {
   patterns.add<MatMulNBitsOpLowering>(converter);
+}
+
+// Several int4 fp16 matmul_nbits in one block reading the same activation
+// with the same K and block size quantize it identically on the dp4a path.
+// Each member records the slot of the first one, which keeps its
+// quantization for the others (wrap_matmul_nbits_q). Block order is
+// execution order, and the activation stays live, unmodified, until the last
+// member has run.
+void annotateSharedActivationQuant(ModuleOp module) {
+  module.walk([](Block *block) {
+    llvm::DenseMap<std::tuple<Value, int64_t, int64_t>, MatMulNBitsOp> leaders;
+    for (auto op : block->getOps<MatMulNBitsOp>()) {
+      auto slot = op->getAttrOfType<IntegerAttr>("hip.op_state_slot");
+      auto aType = dyn_cast<MemRefType>(op.getA().getType());
+      if (!slot || !aType || !aType.getElementType().isF16() ||
+          op.getBits() != 4)
+        continue;
+      auto key = std::make_tuple(op.getA(), op.getK(), op.getBlockSize());
+      auto [it, inserted] = leaders.try_emplace(key, op);
+      if (inserted)
+        continue;
+      auto leaderSlot =
+          it->second->getAttrOfType<IntegerAttr>("hip.op_state_slot");
+      it->second->setAttr(kActQuantLeaderSlotAttr, leaderSlot);
+      op->setAttr(kActQuantLeaderSlotAttr, leaderSlot);
+    }
+  });
 }
 
 } // namespace hip

@@ -1840,6 +1840,50 @@ def Hip_HyperConnectionPostMixOp :
   let hasVerifier = 1;
 }
 
+def Hip_HcDynamicMixOp : Hip_DpsOp_AutoReify<"hc_dynamic_mix"> {
+  let summary = "Dynamic mix weights and pre-mix of one hyper-connection";
+  let description = [{
+    Fuses the dynamic weight chain of a Qwen3.8-Flash-Next hyper-connection,
+    matched by the hip-fusion-transform pattern HcDynamicMixFusion:
+
+      d      = matmul_nbits(streams, w_down)        (..., mix + branches)
+      s      = swish(d[..., :mix] * silu_scale)
+      u      = matmul_nbits(s, w_up)                (..., branches * hidden)
+      mixed  = hyper_connection_pre_mix(streams, u) (sigmoid feature gate)
+      gate   = d[..., mix:]                         (..., branches), raw
+
+    Weights are symmetric int4 (no zero points) with fp16 scales in
+    `block_size` blocks. `outputs` is [mixed, gate]. Each elementwise step
+    rounds to the element type as the separate ops do. fp16 only.
+  }];
+
+  let arguments = (ins
+    Hip_ContextType:$ctx,
+    Hip_TensorOrMemRef:$streams,
+    Hip_TensorOrMemRef:$w_down,
+    Hip_TensorOrMemRef:$s_down,
+    Hip_TensorOrMemRef:$w_up,
+    Hip_TensorOrMemRef:$s_up,
+    Variadic<Hip_TensorOrMemRef>:$outputs,
+    I64Attr:$branches,
+    I64Attr:$hidden,
+    I64Attr:$mix,
+    I64Attr:$block_size,
+    F32Attr:$silu_scale,
+    F32Attr:$reduction_scale
+  );
+
+  let assemblyFormat = [{
+    `(` $ctx `)` `ins` `(`
+        $streams `,` $w_down `,` $s_down `,` $w_up `,` $s_up
+        `:` type($streams) `,` type($w_down) `,` type($s_down) `,`
+        type($w_up) `,` type($s_up)
+    `)`
+    `outs` `(` $outputs `:` type($outputs) `)`
+    attr-dict (`:` type($result_tensors)^)?
+  }];
+}
+
 def Hip_HyperConnectionPostMixNormOp : Hip_DpsOp_AutoReify<
     "hyper_connection_post_mix_norm", [AttrSizedOperandSegments]> {
   let summary = "HyperConnectionPostMix fused with the following BranchwiseRMSNorm";
@@ -3198,6 +3242,58 @@ def Hip_ScaledMaskedSoftmaxOp : Hip_DpsOp_AutoReify<"scaled_masked_softmax"> {
   let assemblyFormat = [{
     `(` $ctx `)` `ins` `(` $input `,` $row_ids `,` $col_ids `:` type($input)
     `,` type($row_ids) `,` type($col_ids) `)`
+    `outs` `(` $output `:` type($output) `)`
+    attr-dict (`:` type($result_tensors)^)?
+  }];
+
+  let hasVerifier = 1;
+}
+
+def Hip_SegmentAttentionOp : Hip_DpsOp_AutoReify<"segment_attention"> {
+  let summary = "Segment-masked self-attention (fused flash prefill)";
+  let description = [{
+    Bidirectional multi-head attention where a query attends only to the keys
+    of its own segment:
+
+      output[q, h, :] = sum_k softmax_k(q_ids[q] == k_ids[k]
+                                          ? scale * <query[q, h], key[h, k]>
+                                          : -inf) * value[h, k, :]
+
+    query and output are [Sq, H, D]; key and value are [H, Skv, D]; q_ids and
+    k_ids are [Sq] and [Skv] i64. f16 only.
+
+    Produced by hip-fusion-transform from the decomposed attention of Qwen-VL
+    style vision encoders: transpose -> matmul -> scaled_masked_softmax ->
+    matmul -> transpose, where the mask keeps attention inside a video frame.
+    The fusion only fires when that rewrite is exact: q_ids and k_ids are the
+    same vector (every query sees at least itself) and the masked fill is low
+    enough to underflow to an exact zero. It runs as one flash-attention
+    kernel that never writes the [H, Sq, Skv] score matrix.
+
+    Example:
+    ```mlir
+    hip.segment_attention(%ctx) ins(%q, %k, %v, %ids, %ids :
+        memref<?x16x72xf16>, memref<16x?x72xf16>, memref<16x?x72xf16>,
+        memref<?xi64>, memref<?xi64>)
+        outs(%out : memref<?x16x72xf16>) {scale = 0.1178 : f32}
+    ```
+  }];
+
+  let arguments = (ins
+    Hip_ContextType:$ctx,
+    Hip_TensorOrMemRef:$query,
+    Hip_TensorOrMemRef:$key,
+    Hip_TensorOrMemRef:$value,
+    Hip_TensorOrMemRef:$q_ids,
+    Hip_TensorOrMemRef:$k_ids,
+    Hip_TensorOrMemRef:$output,
+    F32Attr:$scale
+  );
+
+  let assemblyFormat = [{
+    `(` $ctx `)` `ins` `(` $query `,` $key `,` $value `,` $q_ids `,` $k_ids
+    `:` type($query) `,` type($key) `,` type($value) `,` type($q_ids) `,`
+    type($k_ids) `)`
     `outs` `(` $output `:` type($output) `)`
     attr-dict (`:` type($result_tensors)^)?
   }];
@@ -5300,6 +5396,10 @@ def Hip_CumSumOp : Hip_DpsOp_AutoReifyInfer<"cumsum", "Y"> {
     `exclusive` attribute (0 / 1) toggles inclusive vs exclusive accumulation,
     and `reverse` (0 / 1) reverses the accumulation direction along the axis.
 
+    `static_axis`, when present, is the compile-time value of `axis`. The
+    runtime then takes it by value instead of copying `axis` to the host,
+    which synchronizes the stream.
+
     Uses destination-passing style: output buffer is provided as argument.
 
     Example:
@@ -5316,7 +5416,8 @@ def Hip_CumSumOp : Hip_DpsOp_AutoReifyInfer<"cumsum", "Y"> {
     Hip_TensorOrMemRef:$axis,
     Hip_TensorOrMemRef:$y,
     DefaultValuedAttr<I64Attr, "0">:$exclusive,
-    DefaultValuedAttr<I64Attr, "0">:$reverse
+    DefaultValuedAttr<I64Attr, "0">:$reverse,
+    OptionalAttr<I64Attr>:$static_axis
   );
 
   let assemblyFormat = [{

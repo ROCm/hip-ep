@@ -424,21 +424,27 @@ static int writeBroadcastC(RuntimeState *state, const void *C, void *output,
 // =============================================================================
 
 // Fill `heurs` with up to `maxCandidates` supported algorithm candidates for
-// this problem, fast-first. Primary source is full solution enumeration via
-// the ext API (getAllAlgos), ordered by estimated time: it exposes the fast
-// (~4 ms) solution hipblaslt-bench uses, whereas
-// hipblasLtMatmulAlgoGetHeuristic alone returns only a curated subset and can
-// put a ~104 ms algo at [0] for the small-N vision/proj shapes (e.g. M=7296
-// N=1152 K=4304). We copy the first supported candidates (filling workspaceSize
-// via matmulIsAlgoSupported) and the benchmark below picks the measured
-// fastest.
+// this problem; the benchmark below picks the measured fastest. Two sources,
+// deduplicated by the algo's opaque bytes:
+//   1. hipblasLtMatmulAlgoGetHeuristic's top `maxCandidates / 2` (256 MB
+//      workspace). Deterministic and ranked by predicted time; its [0] can be
+//      a ~104 ms algo for small-N vision/proj shapes (e.g. M=7296 N=1152
+//      K=4304), which is why it is benchmarked rather than taken as is.
+//   2. Full solution enumeration via the ext API (getAllAlgos), the first
+//      supported entries up to `maxCandidates` (workspaceSize filled via
+//      matmulIsAlgoSupported). It reaches solutions the heuristic leaves out,
+//      but its order differs from process to process: as the only source, the
+//      Qwen3.8-Flash-Next vision GEMMs drew a different 16 each run and their
+//      winners ranged from 1.8 to 3.9 ms per M=7296 N=1152 call (vision 238 vs
+//      450 ms of GEMM). The heuristic half keeps every run's pick at least as
+//      good as its deterministic set.
 //
 // Falls back to hipblasLtMatmulAlgoGetHeuristic with an escalating
-// (workspace_limit, request_count) ladder when enumeration is unavailable or
-// empty -- outlier shapes such as the gpt-oss-120b MoE router (M=128 N=128
-// K=2880) and lm_head (M=128 N=201088 K=2880) get HIPBLAS_STATUS_INVALID_VALUE
-// from the default (256MB, 1) on gfx1151's Tensile library because no tiled
-// algorithm satisfies the leading-dimension / small-N constraints:
+// (workspace_limit, request_count) ladder when both are empty -- outlier
+// shapes such as the gpt-oss-120b MoE router (M=128 N=128 K=2880) and lm_head
+// (M=128 N=201088 K=2880) get HIPBLAS_STATUS_INVALID_VALUE from the default
+// (256MB, 1) on gfx1151's Tensile library because no tiled algorithm
+// satisfies the leading-dimension / small-N constraints:
 //   1. (2GB,   16)   broad candidate sweep, large workspace
 //   2. (256MB, 16)   original workspace, broad sweep
 //   3. (0,     16)   force non-workspace algo (often unblocks narrow N / huge
@@ -469,6 +475,14 @@ static int enumerateGemmAlgos(
     return st == HIPBLAS_STATUS_SUCCESS && returned > 0;
   };
 
+  try_heuristic(256ULL << 20, maxCandidates / 2);
+  auto listed = [&](const hipblasLtMatmulAlgo_t &algo) {
+    for (int i = 0; i < returned; ++i)
+      if (std::memcmp(heurs[i].algo.data, algo.data, sizeof(algo.data)) == 0)
+        return true;
+    return false;
+  };
+
   {
     std::vector<hipblasLtMatmulHeuristicResult_t> all_algos;
     hipblasOperation_t ga_opA = transB ? HIPBLAS_OP_T : HIPBLAS_OP_N;
@@ -481,6 +495,8 @@ static int enumerateGemmAlgos(
       for (auto &r : all_algos) {
         if (returned >= maxCandidates)
           break;
+        if (listed(r.algo))
+          continue;
         size_t need = 0;
         if (hipblaslt_ext::matmulIsAlgoSupported(
                 handle, matmul_desc, &alpha, matA_layout, matB_layout,
@@ -495,7 +511,7 @@ static int enumerateGemmAlgos(
   }
 
   bool ok = returned > 0;
-  // Fallback to the heuristic API if enumeration is unavailable/empty.
+  // Fallback ladder when neither source produced a candidate.
   if (!ok) {
     ok = try_heuristic(2ULL << 30, maxCandidates) ||
          try_heuristic(256ULL << 20, maxCandidates) ||
@@ -591,7 +607,7 @@ static GemmCacheEntry selectGemmAlgo(
     const void *A, const void *B, float alpha, int64_t M, int64_t N, int64_t K,
     int64_t transA, int64_t transB, int64_t typeCode, hipDataType dataType,
     hipblasComputeType_t computeType, hipStream_t stream) {
-  constexpr int kMaxCandidates = 16;
+  constexpr int kMaxCandidates = 32;
   hipblasLtMatmulHeuristicResult_t heurs[kMaxCandidates];
 
   int returned = enumerateGemmAlgos(

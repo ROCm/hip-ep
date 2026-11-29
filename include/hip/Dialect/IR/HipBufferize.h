@@ -156,6 +156,8 @@ registerHipBufferizableOpInterfaceModels(DialectRegistry &registry) {
     SwigluOp::attachInterface<HipDstBufferizableModel<SwigluOp>>(*ctx);
     ScaledMaskedSoftmaxOp::attachInterface<
         HipDstBufferizableModel<ScaledMaskedSoftmaxOp>>(*ctx);
+    SegmentAttentionOp::attachInterface<
+        HipDstBufferizableModel<SegmentAttentionOp>>(*ctx);
     ResizeOp::attachInterface<HipDstBufferizableModel<ResizeOp>>(*ctx);
     GridSampleOp::attachInterface<HipDstBufferizableModel<GridSampleOp>>(*ctx);
     RoiAlignOp::attachInterface<HipDstBufferizableModel<RoiAlignOp>>(*ctx);
@@ -211,6 +213,8 @@ registerHipBufferizableOpInterfaceModels(DialectRegistry &registry) {
         HipDstBufferizableModel<HyperConnectionPostMixOp>>(*ctx);
     HyperConnectionPostMixNormOp::attachInterface<
         HipDstBufferizableModel<HyperConnectionPostMixNormOp>>(*ctx);
+    HcDynamicMixOp::attachInterface<HipDstBufferizableModel<HcDynamicMixOp>>(
+        *ctx);
     MinOp::attachInterface<HipDstBufferizableModel<MinOp>>(*ctx);
     MaxOp::attachInterface<HipDstBufferizableModel<MaxOp>>(*ctx);
     AbsOp::attachInterface<HipDstBufferizableModel<AbsOp>>(*ctx);

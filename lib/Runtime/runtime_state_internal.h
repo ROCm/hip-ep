@@ -202,6 +202,24 @@ struct RuntimeState {
   void *matmul_dp4a_scratch;
   size_t matmul_dp4a_scratch_size;
 
+  // Per-session scratch for the RDNA int4 matmul_nbits prefill that
+  // dequantizes the weight to fp16 [N, K] on every call and runs hipBLASLt.
+  // Sized to the largest weight seen, same grow-on-demand / never-shrink
+  // policy; reuse is safe because the stream is serialised.
+  void *matmul_b_fp16_scratch;
+  size_t matmul_b_fp16_scratch_size;
+
+  // Per-session scratch for the intermediates of hc_dynamic_mix (the down
+  // projection, its ScaledSiLU half and the up projection). Separate from the
+  // shared workspace because the matmul_nbits calls in between may use that.
+  void *hc_mix_scratch;
+  size_t hc_mix_scratch_size;
+
+  // Incremented by hipdnn_ep_runtime_begin_compute. Results an op caches for
+  // the rest of one forward pass (matmul_nbits' shared activation
+  // quantization) are tagged with it, so a later pass never reads them.
+  uint64_t compute_epoch;
+
   // Per-session scratch for the linear-attention chunk-parallel gated_delta
   // prefill (hip_linear_attention_prefill_chunked). One contiguous device
   // buffer holding the per-(head,chunk) Uloc/W/rlast/alast tiles and the

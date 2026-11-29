@@ -1389,6 +1389,16 @@ HIP_KERNEL_API int hip_mha_flash_prefill(
     void* stream, const void* Q, const void* Kcache, const void* Vcache,
     void* O, int B, int N, int sq, int skv, int d, int max_seq, float scale);
 
+/* hip_mha_flash_prefill_seg: hip_mha_flash_prefill with a segment mask, query
+ * q attending only to the keys k with q_seg[q] == k_seg[k] (the per-frame
+ * mask of Qwen-VL style vision encoders). q_seg [sq] and k_seg [skv] are device
+ * int64 vectors, required. Same layouts; padded head dim up to 128. Returns 0
+ * on success, -1 for a null segment vector or an unsupported head dim. */
+HIP_KERNEL_API int hip_mha_flash_prefill_seg(
+    void* stream, const void* Q, const void* Kcache, const void* Vcache,
+    void* O, int B, int N, int sq, int skv, int d, int max_seq, float scale,
+    const int64_t* q_seg, const int64_t* k_seg);
+
 /* FA-2 split-K GQA decode (sq == 1, d in {64, 96, 128, 256},
  * HPG=H/G in {1,2,3,4,5,6,8,16}, and HPG=9 at d == 128):
  * GQA-aware kernel that loads K/V tiles into LDS once and reuses them
@@ -2524,6 +2534,41 @@ HIP_KERNEL_API int hip_hyper_connection_pre_mix(
     float reduction_scale,
     int hip_dtype);
 
+/* Dynamic mix weights of one hyper-connection for a single token (decode):
+ *   d     = streams W_down^T          W_down [mix + branches, branches * hidden]
+ *   s     = ScaledSiLU(d[:mix], silu_scale)  (Mul then Swish, fp16 rounding)
+ *   gate  = d[mix:]                   [branches], raw
+ *   mixed = reduction_scale * sum_c streams[c, h] * sigmoid(u[c, h]),
+ *           u = s W_up^T              W_up [branches * hidden, mix]
+ * Symmetric int4 weights (zero point 8), 32-wide blocks, fp16 scales, rows of
+ * K/2 bytes; fp16 activations. s_scratch holds mix fp16 values.
+ * hip_hc_dynamic_mix_decode_supported reports whether the shape fits. */
+HIP_KERNEL_API int hip_hc_dynamic_mix_decode_supported(int64_t branches,
+                                                       int64_t hidden,
+                                                       int64_t mix,
+                                                       int64_t block_size);
+HIP_KERNEL_API int hip_hc_dynamic_mix_decode(
+    void* stream, const void* streams, const void* w_down, const void* s_down,
+    const void* w_up, const void* s_up, void* s_scratch, void* mixed,
+    void* gate, int64_t branches, int64_t hidden, int64_t mix,
+    float silu_scale, float reduction_scale);
+
+/* Prefill up projection fused with the pre-mix for many rows: from
+ * s [rows, mix], mixed = reduction_scale * sum_c streams[c, h] *
+ * sigmoid(s W_up^T)[c, h], without writing the [rows, branches * hidden]
+ * product. WMMA (RDNA) only; -1 when the device or shape does not fit. */
+HIP_KERNEL_API int hip_hc_dynamic_mix_up_premix(
+    void* stream, const void* s, const void* w_up, const void* s_up,
+    const void* streams, void* mixed, int64_t rows, int64_t branches,
+    int64_t hidden, int64_t mix, int64_t block_size, float reduction_scale);
+
+/* Prefill half of the above: split d [rows, mix + branches] into
+ * s = ScaledSiLU(d[:, :mix]) [rows, mix] and gate = d[:, mix:]. fp16. */
+HIP_KERNEL_API int hip_hc_dynamic_mix_split(void* stream, const void* d,
+                                            void* s, void* gate, int64_t rows,
+                                            int64_t mix, int64_t branches,
+                                            float silu_scale);
+
 HIP_KERNEL_API int hip_hyper_connection_post_mix(
     void* stream,
     const void* streams,
@@ -2914,6 +2959,17 @@ HIP_KERNEL_API int hip_matmul_nbits_dp4a(
     const void* bias, void* out,
     int64_t M, int64_t N, int64_t K, int64_t block_size,
     void* a_qb_scratch, void* a_scale_scratch);
+
+/* The two steps of hip_matmul_nbits_dp4a, so several GEMVs over one
+ * activation can share its quantization: _quant writes the per-group int8
+ * activation (M*K bytes) and scales (M*k_blocks floats); _gemv reads them. */
+HIP_KERNEL_API int hip_matmul_nbits_dp4a_quant(
+    void* stream, const void* A, void* a_qb_scratch, void* a_scale_scratch,
+    int64_t M, int64_t K, int64_t block_size);
+HIP_KERNEL_API int hip_matmul_nbits_dp4a_gemv(
+    void* stream, const void* a_qb, const void* a_scale, const void* B,
+    const void* scales, const void* zp_u8, const void* bias, void* out,
+    int64_t M, int64_t N, int64_t K, int64_t block_size);
 
 /* Stand-alone launchers for the zero_points unpack/convert kernels, used by
  * the asym matmul_nbits cache in lib/Runtime/real/matmul_nbits.cpp.

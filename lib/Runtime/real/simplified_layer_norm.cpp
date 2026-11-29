@@ -274,6 +274,79 @@ int wrap_hyper_connection_pre_mix(RuntimeState *state, void *streams,
       reduction_scale, hip_dtype);
 }
 
+// One token takes the two fused kernels. More rows run the down projection,
+// the ScaledSiLU split, the up projection and the pre-mix as separate steps
+// through the regular matmul_nbits dispatch. These weights have fp16 scales
+// and no zero points, which is all matmul_nbits keeps per-instance state for,
+// so it runs without an op-state slot.
+int wrap_hc_dynamic_mix(RuntimeState *state, void *streams, void *w_down,
+                        void *s_down, void *w_up, void *s_up, void *mixed,
+                        void *gate, int64_t rows, int64_t branches,
+                        int64_t hidden, int64_t mix, int64_t block_size,
+                        float silu_scale, float reduction_scale) {
+  OP_PROFILE(
+      "hc_dynamic_mix",
+      [&] {
+        char b[64];
+        snprintf(b, sizeof(b), "rows=%lld %lldx%lld mix=%lld", (long long)rows,
+                 (long long)branches, (long long)hidden, (long long)mix);
+        return std::string(b);
+      },
+      state);
+  if (!state || !streams || !w_down || !s_down || !w_up || !s_up || !mixed ||
+      !gate || rows < 0 || branches <= 0 || hidden <= 0 || mix <= 0) {
+    fprintf(stderr, "Invalid arguments to wrap_hc_dynamic_mix\n");
+    return -1;
+  }
+  if (rows == 0)
+    return 0;
+  void *stream = hipdnn_ep_state_get_stream(state);
+  const int64_t down_n = mix + branches;
+  const int64_t width = branches * hidden;
+  auto align64 = [](size_t b) { return (b + 63) & ~size_t(63); };
+  const size_t d_bytes = align64(static_cast<size_t>(rows * down_n) * 2);
+  const size_t s_bytes = align64(static_cast<size_t>(rows * mix) * 2);
+  const size_t u_bytes = rows == 1 ? 0 : static_cast<size_t>(rows * width) * 2;
+  if (hipdnn_ep_state_ensure_hc_mix_scratch(state,
+                                            d_bytes + s_bytes + u_bytes) != 0)
+    return -1;
+  char *scratch =
+      static_cast<char *>(hipdnn_ep_state_get_hc_mix_scratch(state));
+  void *d = scratch;
+  void *s = scratch + d_bytes;
+  void *u = scratch + d_bytes + s_bytes;
+
+  if (rows == 1 &&
+      hip_hc_dynamic_mix_decode_supported(branches, hidden, mix, block_size))
+    return hip_hc_dynamic_mix_decode(stream, streams, w_down, s_down, w_up,
+                                     s_up, s, mixed, gate, branches, hidden,
+                                     mix, silu_scale, reduction_scale);
+
+  constexpr int64_t kFp16 = 2, kBits = 4;
+  if (wrap_matmul_nbits(state, /*op_state_slot=*/-1, streams, w_down, s_down,
+                        nullptr, nullptr, nullptr, d, rows, down_n, width,
+                        /*batch_count=*/1, kBits, block_size, kFp16,
+                        /*zp_elem_size=*/kFp16, /*scale_elem_size=*/kFp16) != 0)
+    return -1;
+  if (hip_hc_dynamic_mix_split(stream, d, s, gate, rows, mix, branches,
+                               silu_scale) != 0)
+    return -1;
+  // The fused up projection + pre-mix never writes u; -1 means the device or
+  // shape does not fit it.
+  if (hip_hc_dynamic_mix_up_premix(stream, s, w_up, s_up, streams, mixed, rows,
+                                   branches, hidden, mix, block_size,
+                                   reduction_scale) == 0)
+    return 0;
+  if (wrap_matmul_nbits(state, /*op_state_slot=*/-1, s, w_up, s_up, nullptr,
+                        nullptr, nullptr, u, rows, width, mix,
+                        /*batch_count=*/1, kBits, block_size, kFp16,
+                        /*zp_elem_size=*/kFp16, /*scale_elem_size=*/kFp16) != 0)
+    return -1;
+  return hip_hyper_connection_pre_mix(
+      stream, streams, u, mixed, rows, branches, hidden, /*feature_gate=*/1,
+      /*gate_sigmoid=*/1, reduction_scale, HIP_DTYPE_FLOAT16);
+}
+
 int wrap_hyper_connection_post_mix(RuntimeState *state, void *streams,
                                    void *block_output, void *post_mix,
                                    void *stream_mix, void *output,

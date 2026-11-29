@@ -164,10 +164,10 @@ module {
   }
 
   // Test 7: SliceDecompose bails when a sliced axis has a dynamic
-  // input dim (ONNX clamping rules need the static dim size); falls
-  // through to hip.slice. The output extent is still the slice length --
-  // clamp(end) - clamp(start) -- not the data dim, which is only an upper
-  // bound and would be handed to every consumer as the shape.
+  // input dim (ONNX clamping rules need the static dim size). The bounds are
+  // constants, so SliceToHip applies the clamping in host arithmetic and the
+  // slice is a view whose extent is clamp(end) - clamp(start) -- not the data
+  // dim, which is only an upper bound -- and no hip.slice runs.
   func.func @test_slice_native_dyn_axis(%input: tensor<?xf32>) -> tensor<?xf32> {
     // CHECK-LABEL: func.func @test_slice_native_dyn_axis
     %starts = arith.constant dense<[1]> : tensor<1xi64>
@@ -178,30 +178,26 @@ module {
         : (tensor<?xf32>, tensor<1xi64>, tensor<1xi64>,
            tensor<1xi64>, tensor<1xi64>) -> tensor<?xf32>
 
-    // CHECK-NOT: tensor.extract_slice
-    // CHECK-DAG: %[[C1:.*]] = arith.constant 1 : index
-    // CHECK-DAG: %[[C3:.*]] = arith.constant 3 : index
-    // CHECK-DAG: %[[DIM:.*]] = tensor.dim %{{.*}} : tensor<?xf32>
+    // CHECK-NOT: hip.slice
+    // CHECK: %[[DIM:.*]] = tensor.dim %arg1, %{{.*}} : tensor<?xf32>
     // CHECK: %[[LO:.*]] = arith.minsi %{{.*}}, %[[DIM]] : index
     // CHECK: %[[HI:.*]] = arith.minsi %{{.*}}, %[[DIM]] : index
     // CHECK: %[[LEN:.*]] = arith.subi %[[HI]], %[[LO]] : index
     // CHECK: %[[EXT:.*]] = arith.maxsi %[[LEN]], %{{.*}} : index
-    // A length of zero would allocate nothing, so the capacity falls back to
-    // the data dim; here the bounds are 1 and 3, so the select never fires.
     // CHECK: %[[EMPTY:.*]] = arith.cmpi eq, %[[EXT]], %{{.*}} : index
-    // CHECK: %[[CAP:.*]] = arith.select %[[EMPTY]], %[[DIM]], %[[EXT]] : index
-    // CHECK: tensor.empty(%[[CAP]]) : tensor<?xf32>
-    // CHECK: hip.slice({{.*}}) ins({{.*}}, {{.*}}, {{.*}} : tensor<?xf32>, tensor<1xi64>, tensor<1xi64>)
+    // CHECK: %[[OFF:.*]] = arith.select %[[EMPTY]], %{{.*}}, %{{.*}} : index
+    // CHECK: tensor.extract_slice %arg1[%[[OFF]]] [%[[EXT]]] [1]
+    // CHECK-NOT: hip.slice
     return %r : tensor<?xf32>
   }
 
   // Test 8: the decode-mask idiom from Gemma-4 26B-A4B. `starts` is
   // Shape(attn)[1] - Shape(ids)[1] and `ends` is Shape(attn)[1], so the slice
   // keeps the current query positions only -- one row during decode. Both
-  // bounds are host arithmetic over onnx.Shape, so the extent is computable
-  // with no device readback, and the resulting empty must NOT be sized by the
-  // data dim: that is what inflated the causal mask to [1, S, S] and cost 60%
-  // of a decode step.
+  // bounds are host arithmetic over onnx.Shape, so the slice is a view with
+  // the exact extent and no hip.slice runs: neither a device readback nor the
+  // data dim, which inflated the causal mask to [1, S, S] and cost 60% of a
+  // decode step.
   func.func @test_slice_native_shape_sub_extent(
       %data: tensor<?x?xi64>, %ids: tensor<?x?xi64>, %attn: tensor<?x?xi64>)
       -> tensor<?x?xi64> {
@@ -223,6 +219,7 @@ module {
     // Gemma-4 takes in the real pipeline, so this is the production path; test
     // 10 covers the post-conversion spelling, which the same walk accepts
     // because the greedy driver does not guarantee either order.
+    // CHECK-NOT: hip.slice
     // CHECK: %[[D0:.*]] = tensor.dim %arg1, %{{.*}} : tensor<?x?xi64>
     // CHECK: %[[D1:.*]] = tensor.dim %arg1, %{{.*}} : tensor<?x?xi64>
     // CHECK: arith.subi %{{.*}}, %{{.*}} : index
@@ -230,13 +227,10 @@ module {
     // CHECK: %[[HI:.*]] = arith.minsi %{{.*}}, %[[D1]] : index
     // CHECK: %[[LEN:.*]] = arith.subi %[[HI]], %[[LO]] : index
     // CHECK: %[[EXT:.*]] = arith.maxsi %[[LEN]], %{{.*}} : index
-    // Gemma-4's length is 1 at decode and S at prefill, never 0, so the
-    // capacity select is dead weight here -- it exists for the seed slices in
-    // test 11.
     // CHECK: %[[EMPTY:.*]] = arith.cmpi eq, %[[EXT]], %{{.*}} : index
-    // CHECK: %[[CAP:.*]] = arith.select %[[EMPTY]], %[[D1]], %[[EXT]] : index
-    // CHECK: tensor.empty(%[[D0]], %[[CAP]]) : tensor<?x?xi64>
-    // CHECK: hip.slice
+    // CHECK: %[[OFF:.*]] = arith.select %[[EMPTY]], %{{.*}}, %{{.*}} : index
+    // CHECK: tensor.extract_slice %arg1[0, %[[OFF]]] [%[[D0]], %[[EXT]]] [1, 1]
+    // CHECK-NOT: hip.slice
     return %r : tensor<?x?xi64>
   }
 
@@ -297,8 +291,9 @@ module {
 
     // The bounds resolve to the two dims the from_elements were packed from,
     // with the index_cast unwrapped, so `starts` is an index-domain subi of
-    // them; the extent is then the clamped end minus the clamped start, not the
-    // data dim.
+    // them; the view's extent is then the clamped end minus the clamped start,
+    // not the data dim.
+    // CHECK-NOT: hip.slice
     // CHECK: %[[D0:.*]] = tensor.dim %arg1, %{{.*}} : tensor<?x?xi64>
     // CHECK: %[[D1:.*]] = tensor.dim %arg1, %{{.*}} : tensor<?x?xi64>
     // CHECK: arith.subi %{{.*}}, %{{.*}} : index
@@ -307,9 +302,9 @@ module {
     // CHECK: %[[LEN:.*]] = arith.subi %[[HI]], %[[LO]] : index
     // CHECK: %[[EXT:.*]] = arith.maxsi %[[LEN]], %{{.*}} : index
     // CHECK: %[[EMPTY:.*]] = arith.cmpi eq, %[[EXT]], %{{.*}} : index
-    // CHECK: %[[CAP:.*]] = arith.select %[[EMPTY]], %[[D1]], %[[EXT]] : index
-    // CHECK: tensor.empty(%[[D0]], %[[CAP]]) : tensor<?x?xi64>
-    // CHECK: hip.slice
+    // CHECK: %[[OFF:.*]] = arith.select %[[EMPTY]], %{{.*}}, %{{.*}} : index
+    // CHECK: tensor.extract_slice %arg1[0, %[[OFF]]] [%[[D0]], %[[EXT]]] [1, 1]
+    // CHECK-NOT: hip.slice
     return %r : tensor<?x?xi64>
   }
 
@@ -439,7 +434,9 @@ module {
 
   // Test 17: keep the last Shape(ids)[1] positions of the mask,
   // Slice(attn, -Shape(ids)[1], INT64_MAX). At decode that is 1 of
-  // Shape(attn)[1] columns.
+  // Shape(attn)[1] columns. Flash-Next's EngramGate runs it once per decode
+  // step; both bounds are host arithmetic, so it is a view, not a hip.slice
+  // whose runtime would copy the bounds back and synchronize the stream.
   func.func @test_slice_native_neg_shape_start(
       %attn: tensor<?x?xi64>, %ids: tensor<?x?xi64>) -> tensor<?x?xi64> {
     // CHECK-LABEL: func.func @test_slice_native_neg_shape_start
@@ -452,14 +449,20 @@ module {
         : (tensor<?x?xi64>, tensor<1xi64>, tensor<1xi64>,
            tensor<1xi64>) -> tensor<?x?xi64>
 
+    // CHECK-NOT: hip.slice
     // CHECK: %[[D0:.*]] = tensor.dim %arg1, %{{.*}} : tensor<?x?xi64>
     // CHECK: %[[D1:.*]] = tensor.dim %arg1, %{{.*}} : tensor<?x?xi64>
     // CHECK: %[[IDS:.*]] = tensor.dim %arg2, %{{.*}} : tensor<?x?xi64>
     // CHECK: %[[NEG:.*]] = arith.subi %{{.*}}, %[[IDS]] : index
     // CHECK: arith.addi %[[NEG]], %[[D1]] : index
-    // CHECK: %[[CAP:.*]] = arith.select %{{.*}}, %[[D1]], %{{.*}} : index
-    // CHECK: tensor.empty(%[[D0]], %[[CAP]]) : tensor<?x?xi64>
-    // CHECK: hip.slice
+    // CHECK: %[[LO:.*]] = arith.minsi %{{.*}}, %[[D1]] : index
+    // CHECK: %[[HI:.*]] = arith.minsi %{{.*}}, %[[D1]] : index
+    // CHECK: %[[LEN:.*]] = arith.subi %[[HI]], %[[LO]] : index
+    // CHECK: %[[EXT:.*]] = arith.maxsi %[[LEN]], %{{.*}} : index
+    // CHECK: %[[EMPTY:.*]] = arith.cmpi eq, %[[EXT]], %{{.*}} : index
+    // CHECK: %[[OFF:.*]] = arith.select %[[EMPTY]], %{{.*}}, %{{.*}} : index
+    // CHECK: tensor.extract_slice %arg1[0, %[[OFF]]] [%[[D0]], %[[EXT]]] [1, 1]
+    // CHECK-NOT: hip.slice
     return %r : tensor<?x?xi64>
   }
 
@@ -482,14 +485,20 @@ module {
         : (tensor<?x?xi64>, tensor<1xi64>, tensor<1xi64>,
            tensor<1xi64>) -> tensor<?x?xi64>
 
+    // CHECK-NOT: hip.slice
     // CHECK: %[[IDS:.*]] = tensor.dim %arg2, %{{.*}} : tensor<?x?xi64>
     // CHECK: %[[D0:.*]] = tensor.dim %arg1, %{{.*}} : tensor<?x?xi64>
     // CHECK: %[[D1:.*]] = tensor.dim %arg1, %{{.*}} : tensor<?x?xi64>
     // CHECK: %[[NEG:.*]] = arith.subi %{{.*}}, %[[IDS]] : index
     // CHECK: arith.addi %[[NEG]], %[[D1]] : index
-    // CHECK: %[[CAP:.*]] = arith.select %{{.*}}, %[[D1]], %{{.*}} : index
-    // CHECK: tensor.empty(%[[D0]], %[[CAP]]) : tensor<?x?xi64>
-    // CHECK: hip.slice
+    // CHECK: %[[LO:.*]] = arith.minsi %{{.*}}, %[[D1]] : index
+    // CHECK: %[[HI:.*]] = arith.minsi %{{.*}}, %[[D1]] : index
+    // CHECK: %[[LEN:.*]] = arith.subi %[[HI]], %[[LO]] : index
+    // CHECK: %[[EXT:.*]] = arith.maxsi %[[LEN]], %{{.*}} : index
+    // CHECK: %[[EMPTY:.*]] = arith.cmpi eq, %[[EXT]], %{{.*}} : index
+    // CHECK: %[[OFF:.*]] = arith.select %[[EMPTY]], %{{.*}}, %{{.*}} : index
+    // CHECK: tensor.extract_slice %arg1[0, %[[OFF]]] [%[[D0]], %[[EXT]]] [1, 1]
+    // CHECK-NOT: hip.slice
     return %r : tensor<?x?xi64>
   }
 
@@ -512,8 +521,8 @@ module {
   }
 
   // Test 20: a dynamic Slice end of Shape(data)[last] / 2. The divisor is
-  // the non-zero constant 2, so integer Div resolves and the native Slice
-  // is allocated at half the source width. A zero or non-constant divisor
+  // the non-zero constant 2, so integer Div resolves and the Slice is a view
+  // of half the source width. A zero or non-constant divisor
   // stays unresolved and the Slice keeps the source extent.
   func.func @test_slice_native_shape_div_extent(%input: tensor<?x2560xf32>)
       -> tensor<?x?xf32> {
@@ -529,9 +538,10 @@ module {
         : (tensor<?x2560xf32>, tensor<1xi64>, tensor<1xi64>,
            tensor<1xi64>) -> tensor<?x?xf32>
 
+    // CHECK-NOT: hip.slice
     // CHECK: arith.divsi %{{.*}}, %{{.*}} : index
-    // CHECK: tensor.empty(%{{.*}}, %{{.*}}) : tensor<?x?xf32>
-    // CHECK: hip.slice
+    // CHECK: tensor.extract_slice %arg1[0, %{{.*}}] [%{{.*}}, %{{.*}}] [1, 1]
+    // CHECK-NOT: hip.slice
     return %r : tensor<?x?xf32>
   }
 

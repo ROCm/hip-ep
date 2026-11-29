@@ -9,6 +9,23 @@ namespace mlir {
 namespace hip {
 namespace {
 
+/// The value of a single-element integer constant \p v (arith.constant or an
+/// ONNX constant carrying `value`), or std::nullopt.
+static std::optional<int64_t> getConstantScalar(mlir::Value v) {
+  mlir::Operation *def = v.getDefiningOp();
+  if (!def)
+    return std::nullopt;
+  mlir::DenseElementsAttr dense;
+  if (auto cst = mlir::dyn_cast<mlir::arith::ConstantOp>(def))
+    dense = mlir::dyn_cast<mlir::DenseElementsAttr>(cst.getValue());
+  else if (auto attr = def->getAttr("value"))
+    dense = mlir::dyn_cast<mlir::DenseElementsAttr>(attr);
+  if (!dense || dense.getNumElements() != 1 ||
+      !dense.getElementType().isInteger())
+    return std::nullopt;
+  return (*dense.getValues<mlir::APInt>().begin()).getSExtValue();
+}
+
 /// onnx.CumSum -> hip.cumsum
 struct CumSumToHip : public mlir::RewritePattern {
   CumSumToHip(mlir::MLIRContext *ctx)
@@ -38,10 +55,13 @@ struct CumSumToHip : public mlir::RewritePattern {
     if (auto attr = op->getAttrOfType<mlir::IntegerAttr>("reverse"))
       reverse = attr.getValue().getSExtValue();
 
-    auto hipOp =
-        mlir::hip::CumSumOp::create(rewriter, loc, context, x, axis, init,
-                                    rewriter.getI64IntegerAttr(exclusive),
-                                    rewriter.getI64IntegerAttr(reverse));
+    std::optional<int64_t> staticAxis = getConstantScalar(axis);
+    auto hipOp = mlir::hip::CumSumOp::create(
+        rewriter, loc, context, x, axis, init,
+        rewriter.getI64IntegerAttr(exclusive),
+        rewriter.getI64IntegerAttr(reverse),
+        staticAxis ? rewriter.getI64IntegerAttr(*staticAxis)
+                   : mlir::IntegerAttr());
     rewriter.replaceOp(op, hipOp->getResult(0));
     return mlir::success();
   }

@@ -364,6 +364,25 @@ static mlir::Value resolveHostIndex(mlir::OpBuilder &b, mlir::Location loc,
                             elemTy);
 }
 
+/// A runtime Slice bound \p v on an axis of extent \p dim, resolved for a
+/// positive step: a negative bound counts from the end, then the result is
+/// clamped to [0, dim]. The sign is not known until run time, so both forms
+/// are computed and selected between. Neither sentinel exporters use needs
+/// special handling: INT64_MAX ("to the end") stays positive, so `v + dim`
+/// overflows but is never selected, and the clamp returns `dim`; INT64_MIN
+/// ("from the beginning") cannot overflow, since adding a non-negative `dim`
+/// only moves it toward zero.
+static mlir::Value normalizeSliceBound(mlir::OpBuilder &b, mlir::Location loc,
+                                       mlir::Value v, mlir::Value dim) {
+  mlir::Value zero = mlir::arith::ConstantIndexOp::create(b, loc, 0);
+  mlir::Value shifted = mlir::arith::AddIOp::create(b, loc, v, dim);
+  mlir::Value isNeg = mlir::arith::CmpIOp::create(
+      b, loc, mlir::arith::CmpIPredicate::slt, v, zero);
+  mlir::Value picked = mlir::arith::SelectOp::create(b, loc, isNeg, shifted, v);
+  picked = mlir::arith::MaxSIOp::create(b, loc, picked, zero);
+  return mlir::arith::MinSIOp::create(b, loc, picked, dim);
+}
+
 /// Emit the number of elements ONNX Slice produces on one axis, given runtime
 /// `start`/`end` bounds and a positive compile-time \p step. Mirrors the
 /// compile-time arithmetic in SliceDecompose; `arith` ops are needed here only
@@ -372,23 +391,9 @@ static mlir::Value buildSliceExtent(mlir::OpBuilder &b, mlir::Location loc,
                                     mlir::Value dim, mlir::Value start,
                                     mlir::Value end, int64_t step) {
   mlir::Value zero = mlir::arith::ConstantIndexOp::create(b, loc, 0);
-  // A negative bound counts from the end, and the sign is not known until run
-  // time, so both forms are computed and selected between. Neither sentinel
-  // exporters use needs special handling: INT64_MAX ("to the end") stays
-  // positive, so `v + dim` overflows but is never selected, and the clamp
-  // returns `dim`; INT64_MIN ("from the beginning") cannot overflow, since
-  // adding a non-negative `dim` only moves it toward zero.
-  auto normalize = [&](mlir::Value v) -> mlir::Value {
-    mlir::Value shifted = mlir::arith::AddIOp::create(b, loc, v, dim);
-    mlir::Value isNeg = mlir::arith::CmpIOp::create(
-        b, loc, mlir::arith::CmpIPredicate::slt, v, zero);
-    mlir::Value picked =
-        mlir::arith::SelectOp::create(b, loc, isNeg, shifted, v);
-    picked = mlir::arith::MaxSIOp::create(b, loc, picked, zero);
-    return mlir::arith::MinSIOp::create(b, loc, picked, dim);
-  };
-  mlir::Value len =
-      mlir::arith::SubIOp::create(b, loc, normalize(end), normalize(start));
+  mlir::Value lo = normalizeSliceBound(b, loc, start, dim);
+  mlir::Value hi = normalizeSliceBound(b, loc, end, dim);
+  mlir::Value len = mlir::arith::SubIOp::create(b, loc, hi, lo);
   len = mlir::arith::MaxSIOp::create(b, loc, len, zero);
   if (step == 1)
     return len;
@@ -716,6 +721,72 @@ resolveStaticSlice(mlir::RankedTensorType dataType,
   return std::make_pair(std::move(starts), std::move(steps));
 }
 
+/// The Slice as a `tensor.extract_slice` view when every bound is host
+/// arithmetic, or null. Offsets and sizes are then index values: no hip.slice
+/// runs and nothing is read back, where `wrap_slice` would copy the bounds to
+/// the host and synchronize the stream. Flash-Next's EngramGate takes
+/// `Slice(attention_mask, -Shape(input_ids)[1], INT64_MAX)` once per decode
+/// step that way. Each sliced axis must be dynamic in \p resultType, and every
+/// other axis must keep the data extent, so the view's type is the result
+/// type.
+static mlir::Value buildHostBoundView(mlir::PatternRewriter &rewriter,
+                                      mlir::Location loc, mlir::Value data,
+                                      mlir::RankedTensorType dataType,
+                                      mlir::RankedTensorType resultType,
+                                      mlir::Value starts, mlir::Value ends,
+                                      llvm::ArrayRef<int64_t> axesVec,
+                                      llvm::ArrayRef<int64_t> stepsVec) {
+  const int64_t rank = dataType.getRank();
+  if (resultType.getRank() != rank)
+    return {};
+  llvm::SmallVector<int64_t> sliceAt(rank, -1);
+  for (auto [k, a] : llvm::enumerate(axesVec)) {
+    int64_t axis = a < 0 ? a + rank : a;
+    if (axis < 0 || axis >= rank || sliceAt[axis] >= 0 ||
+        !resultType.isDynamicDim(axis))
+      return {};
+    sliceAt[axis] = static_cast<int64_t>(k);
+  }
+  llvm::SmallVector<mlir::OpFoldResult> offsets, sizes, strides;
+  for (int64_t i : llvm::seq<int64_t>(rank)) {
+    mlir::Value dim =
+        dataType.isDynamicDim(i)
+            ? mlir::tensor::DimOp::create(rewriter, loc, data, i).getResult()
+            : mlir::arith::ConstantIndexOp::create(rewriter, loc,
+                                                   dataType.getDimSize(i))
+                  .getResult();
+    if (sliceAt[i] < 0) {
+      if (resultType.getDimSize(i) != dataType.getDimSize(i))
+        return {};
+      offsets.push_back(rewriter.getIndexAttr(0));
+      sizes.push_back(dataType.isDynamicDim(i)
+                          ? mlir::OpFoldResult(dim)
+                          : rewriter.getIndexAttr(dataType.getDimSize(i)));
+      strides.push_back(rewriter.getIndexAttr(1));
+      continue;
+    }
+    const int64_t k = sliceAt[i];
+    mlir::Value s = resolveHostIndex(rewriter, loc, starts, k, 0);
+    mlir::Value e = resolveHostIndex(rewriter, loc, ends, k, 0);
+    if (!s || !e)
+      return {};
+    mlir::Value len = buildSliceExtent(rewriter, loc, dim, s, e, stepsVec[k]);
+    // An empty view at offset `dim` would point one past the axis; any
+    // in-range offset holds the same zero elements.
+    mlir::Value zero = mlir::arith::ConstantIndexOp::create(rewriter, loc, 0);
+    mlir::Value isEmpty = mlir::arith::CmpIOp::create(
+        rewriter, loc, mlir::arith::CmpIPredicate::eq, len, zero);
+    mlir::Value offset = mlir::arith::SelectOp::create(
+        rewriter, loc, isEmpty, zero,
+        normalizeSliceBound(rewriter, loc, s, dim));
+    offsets.push_back(offset);
+    sizes.push_back(len);
+    strides.push_back(rewriter.getIndexAttr(stepsVec[k]));
+  }
+  return mlir::tensor::ExtractSliceOp::create(rewriter, loc, resultType, data,
+                                              offsets, sizes, strides);
+}
+
 struct SliceToHip : public mlir::RewritePattern {
   SliceToHip(mlir::MLIRContext *ctx)
       : RewritePattern("onnx.Slice", /*benefit=*/1, ctx) {}
@@ -828,6 +899,25 @@ struct SliceToHip : public mlir::RewritePattern {
                                                   dataType.getDimSize(i))
           .getResult();
     };
+
+    // Bounds that host arithmetic resolves need no hip.slice at all. A loop
+    // accumulator seed must keep its full-capacity allocation rather than
+    // become a view: one `Value` for both bounds is the seed spelling, and a
+    // result feeding a region op or a call may be one whose bounds are equal
+    // only at run time.
+    bool mayBeSeed = starts == ends ||
+                     llvm::any_of(op->getResult(0).getUsers(), [](auto *user) {
+                       return user->getNumRegions() != 0 ||
+                              mlir::isa<mlir::CallOpInterface>(user);
+                     });
+    if (haveAxes && positiveSteps && !mayBeSeed && isBoundVector(starts) &&
+        isBoundVector(ends))
+      if (mlir::Value view =
+              buildHostBoundView(rewriter, loc, data, dataType, resultType,
+                                 starts, ends, axesVec, stepsVec)) {
+        rewriter.replaceOp(op, view);
+        return mlir::success();
+      }
 
     // With one `Value` for both bounds and positive steps, every sliced axis
     // is empty at compile time. There is nothing to copy, so the result is a

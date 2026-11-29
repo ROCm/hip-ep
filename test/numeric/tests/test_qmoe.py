@@ -816,7 +816,9 @@ class TestQMoERelu2:
         actual, expected = _run_relu2(model_runner, cfg)
         compare_outputs(actual, expected, atol=5e-2, rtol=1e-2, cos_threshold=0.999)
 
-    @pytest.mark.parametrize("num_experts,top_k", [(512, 22), (64, 32)])
+    # Up to 512 experts route with one wave per token, 640 with the block
+    # kernel.
+    @pytest.mark.parametrize("num_experts,top_k", [(512, 22), (640, 16), (64, 32)])
     @pytest.mark.parametrize("seq_len", [1, 37])
     def test_qmoe_relu2_top_k_above_16(self, model_runner, seq_len, num_experts, top_k):
         cfg = Relu2Config(

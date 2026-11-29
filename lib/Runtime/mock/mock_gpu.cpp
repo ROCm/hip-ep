@@ -1727,6 +1727,32 @@ extern "C" int hip_scaled_masked_softmax(
   return 0;
 }
 
+// Signature must match lib/Runtime/real/multi_head_attention.cpp.
+extern "C" int hip_segment_attention(RuntimeState *state, const void *query,
+                                     const void *key, const void *value,
+                                     const void *q_ids, const void *k_ids,
+                                     void *output, int64_t sq, int64_t skv,
+                                     int64_t heads, int64_t head_dim,
+                                     int64_t q_ids_len, int64_t k_ids_len,
+                                     float scale) {
+  if (!state) {
+    fprintf(stderr, "Invalid state in hip_segment_attention\n");
+    return -1;
+  }
+  (void)query;
+  (void)key;
+  (void)value;
+  (void)q_ids;
+  (void)k_ids;
+  (void)output;
+  MOCK_PRINT("[MOCK] hip_segment_attention(sq=%lld, skv=%lld, heads=%lld, "
+             "head_dim=%lld, q_ids=%lld, k_ids=%lld, scale=%g)\n",
+             (long long)sq, (long long)skv, (long long)heads,
+             (long long)head_dim, (long long)q_ids_len, (long long)k_ids_len,
+             (double)scale);
+  return 0;
+}
+
 int wrap_rotary_embedding(RuntimeState *state, void *input, void *position_ids,
                           void *cos_cache, void *sin_cache, void *output,
                           int64_t interleaved, int64_t batch_size,
@@ -1832,6 +1858,31 @@ int wrap_engram_gate(RuntimeState *state, void *key, void *query, void *value,
              normed ? "yes" : "no", (long long)element_size_bytes,
              (double)epsilon);
 
+  return 0;
+}
+
+int wrap_hc_dynamic_mix(RuntimeState *state, void *streams, void *w_down,
+                        void *s_down, void *w_up, void *s_up, void *mixed,
+                        void *gate, int64_t rows, int64_t branches,
+                        int64_t hidden, int64_t mix, int64_t block_size,
+                        float silu_scale, float reduction_scale) {
+  (void)streams;
+  (void)w_down;
+  (void)s_down;
+  (void)w_up;
+  (void)s_up;
+  (void)mixed;
+  (void)gate;
+  if (!state) {
+    fprintf(stderr, "Invalid state in wrap_hc_dynamic_mix\n");
+    return -1;
+  }
+  MOCK_PRINT("[MOCK] wrap_hc_dynamic_mix(rows=%lld, branches=%lld, "
+             "hidden=%lld, mix=%lld, block_size=%lld, silu_scale=%f, "
+             "scale=%f)\n",
+             (long long)rows, (long long)branches, (long long)hidden,
+             (long long)mix, (long long)block_size, (double)silu_scale,
+             (double)reduction_scale);
   return 0;
 }
 
@@ -1953,6 +2004,20 @@ int wrap_skip_simplified_layer_norm_mixed(
              input_skip_bias_sum ? "yes" : "no");
 
   return 0;
+}
+
+int wrap_matmul_nbits_q(RuntimeState *state, int op_state_slot,
+                        int act_quant_leader_slot, const void *A, const void *B,
+                        const void *scales, const void *zero_points,
+                        const void *g_idx, const void *bias, void *output,
+                        int64_t M, int64_t N, int64_t K, int64_t batch_count,
+                        int64_t bits, int64_t block_size, int64_t elem_size,
+                        int64_t zp_elem_size, int64_t scale_elem_size) {
+  (void)act_quant_leader_slot;
+  return wrap_matmul_nbits(state, op_state_slot, A, B, scales, zero_points,
+                           g_idx, bias, output, M, N, K, batch_count, bits,
+                           block_size, elem_size, zp_elem_size,
+                           scale_elem_size);
 }
 
 int wrap_matmul_nbits(RuntimeState *state, int op_state_slot, const void *A,
@@ -2963,6 +3028,22 @@ int wrap_cumsum(RuntimeState *state, void *x, void *axis, void *y,
              hipdnn_ep_datatype_name(data_type), (long long)data_type,
              hipdnn_ep_datatype_name(axis_dtype), (long long)axis_dtype,
              (long long)exclusive, (long long)reverse);
+  return 0;
+}
+
+int wrap_cumsum_static(RuntimeState *state, void *x, void *y,
+                       const int64_t *data_shape, int64_t data_rank,
+                       int64_t num_elements, int64_t data_type, int64_t axis,
+                       int64_t exclusive, int64_t reverse) {
+  if (!state) {
+    fprintf(stderr, "Invalid state in wrap_cumsum_static\n");
+    return -1;
+  }
+  MOCK_PRINT("[MOCK] wrap_cumsum_static(data_rank=%lld, num_elements=%lld, "
+             "data_type=%s(%lld), axis=%lld, exclusive=%lld, reverse=%lld)\n",
+             (long long)data_rank, (long long)num_elements,
+             hipdnn_ep_datatype_name(data_type), (long long)data_type,
+             (long long)axis, (long long)exclusive, (long long)reverse);
   return 0;
 }
 

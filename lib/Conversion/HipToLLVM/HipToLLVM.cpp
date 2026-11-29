@@ -342,6 +342,7 @@ static void populateDialectLowerings(Dialect *dialect,
 void ConvertHipToLLVMPass::runOnOperation() {
   ModuleOp module = getOperation();
   MLIRContext *ctx = module.getContext();
+  annotateSharedActivationQuant(module);
   LLVMTypeConverter typeConverter(ctx);
   // Scratch placement and the runtime memref ABI both use 64-bit indices.
   if (typeConverter.getIndexTypeBitwidth() != 64) {

@@ -83,6 +83,14 @@ inline constexpr const char *kWrapGatedRmsNorm = "wrap_gated_rms_norm";
 inline constexpr const char *kWrapEngramGate = "wrap_engram_gate";
 inline constexpr const char *kWrapHyperConnectionPreMix =
     "wrap_hyper_connection_pre_mix";
+inline constexpr const char *kWrapHcDynamicMix = "wrap_hc_dynamic_mix";
+inline constexpr const char *kWrapMatMulNBitsQ = "wrap_matmul_nbits_q";
+// Slot of the first matmul_nbits of a group over one activation; see
+// annotateSharedActivationQuant.
+inline constexpr const char *kActQuantLeaderSlotAttr =
+    "hip.act_quant_leader_slot";
+
+void annotateSharedActivationQuant(ModuleOp module);
 inline constexpr const char *kWrapHyperConnectionPostMix =
     "wrap_hyper_connection_post_mix";
 inline constexpr const char *kWrapHyperConnectionPostMixNorm =
@@ -91,6 +99,7 @@ inline constexpr const char *kMiopenAdd = "hip_miopen_add";
 inline constexpr const char *kMiopenMul = "hip_miopen_mul";
 inline constexpr const char *kSoftmaxTyped = "hip_softmax_typed";
 inline constexpr const char *kScaledMaskedSoftmax = "hip_scaled_masked_softmax";
+inline constexpr const char *kSegmentAttention = "hip_segment_attention";
 inline constexpr const char *kWrapTranspose = "wrap_transpose";
 inline constexpr const char *kWrapGather = "wrap_gather";
 inline constexpr const char *kWrapGatherFromFile = "wrap_gather_from_file";
@@ -178,6 +187,7 @@ inline constexpr const char *kWrapTanh = "wrap_tanh";
 inline constexpr const char *kWrapLog = "wrap_log";
 inline constexpr const char *kWrapDiv = "wrap_div";
 inline constexpr const char *kWrapCumSum = "wrap_cumsum";
+inline constexpr const char *kWrapCumSumStatic = "wrap_cumsum_static";
 inline constexpr const char *kWrapPad = "wrap_pad";
 inline constexpr const char *kWrapPadStatic = "wrap_pad_static";
 inline constexpr const char *kWrapTile = "wrap_tile";
