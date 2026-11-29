@@ -12,6 +12,7 @@
 #include "llvm/ADT/STLFunctionalExtras.h"
 
 #include <cmath>
+#include <optional>
 
 namespace mlir {
 namespace hip {
@@ -116,8 +117,9 @@ struct OnnxAttentionToHip : public mlir::RewritePattern {
 /// nonpad[b], which is hip.kv_attention's causal contract. Rank-3 K/V
 /// [B, T, G * d] are reshaped to [B, T, G, d] and transposed to BNSH; rank-4
 /// K/V are BNSH already. A rank-4 query is flattened to BSHD and the output
-/// mapped back. Masks, past inputs, is_causal = 0, softcap and present
-/// outputs with uses are not part of this contract and are rejected.
+/// mapped back. Masks, past inputs, is_causal = 0, softcap, present outputs
+/// with uses and K/V head dims that differ are not part of this contract and
+/// are rejected.
 mlir::LogicalResult lowerNonpadAttention(
     mlir::Operation *op, mlir::PatternRewriter &rewriter, mlir::Value context,
     mlir::Value kvSeqlen, int64_t qNumHeads, int64_t kvNumHeads,
@@ -148,26 +150,30 @@ mlir::LogicalResult lowerNonpadAttention(
   mlir::Value query = op->getOperand(0);
   auto queryType = mlir::cast<mlir::RankedTensorType>(query.getType());
   const bool rank4 = queryType.getRank() == 4;
+  auto resultType =
+      mlir::cast<mlir::RankedTensorType>(op->getResult(0).getType());
+  if (rank4 && (resultType.isDynamicDim(1) || resultType.isDynamicDim(3)))
+    return rewriter.notifyMatchFailure(
+        op, "rank-4 attention requires static num_heads and head_dim");
 
-  // [B, T, G * d] -> [B, G, T, d]; rank-4 K/V pass through.
-  auto toBnsh = [&](mlir::Value v) -> mlir::FailureOr<mlir::Value> {
+  // Head dim of rank-3 [B, T, G * d] or rank-4 [B, G, T, d] K/V.
+  auto headDim = [&](mlir::Value v) -> std::optional<int64_t> {
     auto t = mlir::cast<mlir::RankedTensorType>(v.getType());
-    if (rank4)
-      return t.isDynamicDim(3) ? mlir::FailureOr<mlir::Value>(mlir::failure())
-                               : mlir::FailureOr<mlir::Value>(v);
-    if (t.isDynamicDim(2) || t.getDimSize(2) % kvNumHeads != 0)
-      return mlir::failure();
-    auto bnsh = mlir::RankedTensorType::get({t.getDimSize(0), kvNumHeads,
-                                             t.getDimSize(1),
-                                             t.getDimSize(2) / kvNumHeads},
-                                            t.getElementType());
-    return bshdToBnsd(v, bnsh);
+    const unsigned dim = rank4 ? 3 : 2;
+    if (t.isDynamicDim(dim) || (!rank4 && t.getDimSize(dim) % kvNumHeads != 0))
+      return std::nullopt;
+    return rank4 ? t.getDimSize(dim) : t.getDimSize(dim) / kvNumHeads;
   };
-  mlir::FailureOr<mlir::Value> key = toBnsh(op->getOperand(1));
-  mlir::FailureOr<mlir::Value> value = toBnsh(op->getOperand(2));
-  if (mlir::failed(key) || mlir::failed(value))
+  const std::optional<int64_t> dk = headDim(op->getOperand(1));
+  const std::optional<int64_t> dv = headDim(op->getOperand(2));
+  if (!dk || !dv)
     return rewriter.notifyMatchFailure(op, "K/V head dims must be static and "
                                            "split into kv_num_heads");
+  if (*dk != *dv)
+    return rewriter.notifyMatchFailure(
+        op, "nonpad_kv_seqlen with different K and V head dims not supported");
+
+  // Everything above only inspects; IR changes start here.
   mlir::Value q3 = query;
   if (rank4) {
     mlir::FailureOr<mlir::Value> flat = bnsdToBshd(query);
@@ -175,29 +181,32 @@ mlir::LogicalResult lowerNonpadAttention(
       return mlir::failure();
     q3 = *flat;
   }
+  // [B, T, G * d] -> [B, G, T, d]; rank-4 K/V pass through.
+  auto toBnsh = [&](mlir::Value v, int64_t d) -> mlir::Value {
+    if (rank4)
+      return v;
+    auto t = mlir::cast<mlir::RankedTensorType>(v.getType());
+    auto bnsh = mlir::RankedTensorType::get(
+        {t.getDimSize(0), kvNumHeads, t.getDimSize(1), d}, t.getElementType());
+    return bshdToBnsd(v, bnsh);
+  };
+  mlir::Value key = toBnsh(op->getOperand(1), *dk);
+  mlir::Value value = toBnsh(op->getOperand(2), *dv);
 
-  const int64_t dk =
-      mlir::cast<mlir::RankedTensorType>(key->getType()).getDimSize(3);
-  float scale = 1.0f / std::sqrt(static_cast<float>(dk));
+  float scale = 1.0f / std::sqrt(static_cast<float>(*dk));
   if (auto attr = op->getAttrOfType<mlir::FloatAttr>("scale"))
     if (attr.getValueAsDouble() != 0.0)
       scale = static_cast<float>(attr.getValueAsDouble());
 
-  auto resultType =
-      mlir::cast<mlir::RankedTensorType>(op->getResult(0).getType());
   mlir::RankedTensorType outType = resultType;
-  if (rank4) {
-    if (resultType.isDynamicDim(1) || resultType.isDynamicDim(3))
-      return rewriter.notifyMatchFailure(
-          op, "rank-4 attention requires static num_heads and head_dim");
+  if (rank4)
     outType = mlir::RankedTensorType::get(
         {resultType.getDimSize(0), resultType.getDimSize(2),
          resultType.getDimSize(1) * resultType.getDimSize(3)},
         resultType.getElementType());
-  }
   mlir::Value init = createEmptyTensor(rewriter, loc, outType, q3);
   auto attn = mlir::hip::KvAttentionOp::create(
-      rewriter, loc, context, q3, *key, *value, kvSeqlen, init,
+      rewriter, loc, context, q3, key, value, kvSeqlen, init,
       rewriter.getI64IntegerAttr(qNumHeads),
       rewriter.getI64IntegerAttr(kvNumHeads), rewriter.getF32FloatAttr(scale));
   mlir::Value out = attn->getResult(0);

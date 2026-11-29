@@ -14,7 +14,9 @@
 // not express it:
 //   - is_causal = 0,
 //   - an attn_mask next to nonpad_kv_seqlen,
-//   - a past_key / past_value with used present outputs.
+//   - a past_key / past_value with used present outputs,
+//   - K and V head dims that differ (the runtime attends with one head dim);
+//     the declined match leaves no K/V transposes behind.
 // ============================================================================
 
 // RUN: hip-mlir-opt %s --hip-add-context-arg --convert-onnx-to-hip --split-input-file | FileCheck %s
@@ -127,5 +129,26 @@ module {
         : (tensor<1x?x1024xf16>, tensor<1x?x256xf16>, tensor<1x?x256xf16>, none, tensor<1x2x?x128xf16>, tensor<1x2x?x128xf16>, tensor<1xi64>)
         -> (tensor<1x?x1024xf16>, tensor<1x2x?x128xf16>, tensor<1x2x?x128xf16>)
     return %y, %prk, %prv : tensor<1x?x1024xf16>, tensor<1x2x?x128xf16>, tensor<1x2x?x128xf16>
+  }
+}
+
+// -----
+
+// ===== Negative: K head dim 192, V head dim 128 =====
+module {
+  func.func @main_graph(%q: tensor<1x?x1536xf16>, %k: tensor<1x256x384xf16>,
+                        %v: tensor<1x256x256xf16>, %len: tensor<1xi64>)
+      -> tensor<1x?x1024xf16> {
+    // CHECK-LABEL: func.func @main_graph
+    // CHECK-NOT: hip.transpose
+    // CHECK-NOT: hip.kv_attention
+    // CHECK: onnx.Attention
+    // CHECK-NOT: hip.kv_attention
+    %none = "onnx.NoValue"() {value} : () -> none
+    %y = "onnx.Attention"(%q, %k, %v, %none, %none, %none, %len)
+        {is_causal = 1 : si64, kv_num_heads = 2 : si64, q_num_heads = 8 : si64}
+        : (tensor<1x?x1536xf16>, tensor<1x256x384xf16>, tensor<1x256x256xf16>, none, none, none, tensor<1xi64>)
+        -> tensor<1x?x1024xf16>
+    return %y : tensor<1x?x1024xf16>
   }
 }
