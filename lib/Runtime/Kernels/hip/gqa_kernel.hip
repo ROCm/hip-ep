@@ -4561,7 +4561,7 @@ __device__ __forceinline__ void gqa_flash_prefill_v6x_body(
 // M_TILES=2 with BKV=64 is built only for the gfx1170 WMMA encoding and not
 // as a 2-wave block (prefillV6xMt2Bkv64Built). Elsewhere no launcher picks it,
 // and the stub keeps its spilling body out of the code object.
-template <int M_TILES, int BKV, int D, bool HAS_WINDOW, int HB, int QW, bool HAS_KB, bool PAGED = false>
+template <int M_TILES, int BKV, int D, bool HAS_WINDOW, int HB, int QW, bool HAS_KB>
 __global__ void __launch_bounds__(32 * HB * QW)
 gqa_flash_prefill_v6x_kernel(
     const _Float16* __restrict__ Q, const _Float16* __restrict__ Kcache,
@@ -4569,12 +4569,32 @@ gqa_flash_prefill_v6x_kernel(
     int B_count, int Hq, int G, int sq, int skv, int max_seq, int past_len,
     float scale, const _Float16* __restrict__ head_sink, int num_heads,
     int smooth_softmax, int local_window_size,
-    const _Float16* __restrict__ key_bias, int key_bias_stride, GqaPagedArgs pg = {})
+    const _Float16* __restrict__ key_bias, int key_bias_stride)
 {
     if constexpr (M_TILES == 2 && BKV == 64 && (HIPDNN_WMMA_FRAG_ELEMS != 8 || HB * QW == 2))
         __builtin_trap();
     else
-        gqa_flash_prefill_v6x_body<M_TILES, BKV, D, HAS_WINDOW, HB, QW, HAS_KB, PAGED>(
+        gqa_flash_prefill_v6x_body<M_TILES, BKV, D, HAS_WINDOW, HB, QW, HAS_KB, false>(
+            Q, Kcache, Vcache, O, B_count, Hq, G, sq, skv, max_seq, past_len,
+            scale, head_sink, num_heads, smooth_softmax, local_window_size,
+            key_bias, key_bias_stride);
+}
+
+// Page carries its own launch payload; the device math remains shared.
+template <int M_TILES, int BKV, int D, bool HAS_WINDOW, int HB, int QW, bool HAS_KB>
+__global__ void __launch_bounds__(32 * HB * QW)
+gqa_paged_flash_prefill_v6x_kernel(
+    const _Float16* __restrict__ Q, const _Float16* __restrict__ Kcache,
+    const _Float16* __restrict__ Vcache, _Float16* __restrict__ O,
+    int B_count, int Hq, int G, int sq, int skv, int max_seq, int past_len,
+    float scale, const _Float16* __restrict__ head_sink, int num_heads,
+    int smooth_softmax, int local_window_size,
+    const _Float16* __restrict__ key_bias, int key_bias_stride, GqaPagedArgs pg)
+{
+    if constexpr (M_TILES == 2 && BKV == 64 && (HIPDNN_WMMA_FRAG_ELEMS != 8 || HB * QW == 2))
+        __builtin_trap();
+    else
+        gqa_flash_prefill_v6x_body<M_TILES, BKV, D, HAS_WINDOW, HB, QW, HAS_KB, true>(
             Q, Kcache, Vcache, O, B_count, Hq, G, sq, skv, max_seq, past_len,
             scale, head_sink, num_heads, smooth_softmax, local_window_size,
             key_bias, key_bias_stride, pg);
@@ -4920,7 +4940,7 @@ __device__ __forceinline__ void gqa_flash_prefill_v8x_body(
 }
 
 
-template <int BKV, int ND, int HB, int D = 256, bool PAGED = false>
+template <int BKV, int ND, int HB, int D = 256>
 __global__ void __launch_bounds__(32 * ND * HB)
 gqa_flash_prefill_v8x_kernel(
     const _Float16* __restrict__ Q,       // [B, sq, Hq, D]
@@ -4930,9 +4950,26 @@ gqa_flash_prefill_v8x_kernel(
     int B_count, int Hq, int G, int sq, int skv, int max_seq, int past_len,
     float scale,
     const _Float16* __restrict__ head_sink,  // [num_heads] or null
-    int num_heads, int smooth_softmax, GqaPagedArgs pg = {})
+    int num_heads, int smooth_softmax)
 {
-  gqa_flash_prefill_v8x_body<BKV, ND, HB, D, PAGED>(Q,Kcache,Vcache,O,B_count,Hq,G,
+  gqa_flash_prefill_v8x_body<BKV, ND, HB, D, false>(Q,Kcache,Vcache,O,B_count,Hq,G,
+      sq,skv,max_seq,past_len,scale,head_sink,num_heads,smooth_softmax);
+}
+
+// Page carries its own launch payload; the device math remains shared.
+template <int BKV, int ND, int HB, int D = 256>
+__global__ void __launch_bounds__(32 * ND * HB)
+gqa_paged_flash_prefill_v8x_kernel(
+    const _Float16* __restrict__ Q,       // [B, sq, Hq, D]
+    const _Float16* __restrict__ Kcache,  // [B, G, max_seq, D]
+    const _Float16* __restrict__ Vcache,  // [B, G, max_seq, D]
+    _Float16* __restrict__ O,             // [B, sq, Hq, D]
+    int B_count, int Hq, int G, int sq, int skv, int max_seq, int past_len,
+    float scale,
+    const _Float16* __restrict__ head_sink,  // [num_heads] or null
+    int num_heads, int smooth_softmax, GqaPagedArgs pg)
+{
+  gqa_flash_prefill_v8x_body<BKV, ND, HB, D, true>(Q,Kcache,Vcache,O,B_count,Hq,G,
       sq,skv,max_seq,past_len,scale,head_sink,num_heads,smooth_softmax,pg);
 }
 
@@ -5039,11 +5076,21 @@ static inline void dispatchPrefillV6x(
                         (nw > 1 && key_bias ? (size_t)cfg.bkv * sizeof(float) : 0);
     // Only d128 builds a key-bias variant; the entries decline the others.
     #define LAUNCH_V6X_KB(MT_, BKV_, D_, HW_, HB_, QW_, KB_)                   \
-        gqa_flash_prefill_v6x_kernel<MT_, BKV_, D_, HW_, HB_, QW_, KB_, PAGED>         \
-            <<<grid, 32 * HB_ * QW_, smem, stream>>>(                           \
-                Q, Kcache, Vcache, O, B, Hq, G, sq, skv, max_seq, past_len,     \
-                scale, head_sink, num_heads, smooth_softmax, local_window_size, \
-                key_bias, key_bias_stride, pg)
+            do { \
+                if constexpr (PAGED) { \
+                    gqa_paged_flash_prefill_v6x_kernel<MT_, BKV_, D_, HW_, HB_, QW_, KB_> \
+                    <<<grid, 32 * HB_ * QW_, smem, stream>>>( \
+                    Q, Kcache, Vcache, O, B, Hq, G, sq, skv, max_seq, past_len, \
+                    scale, head_sink, num_heads, smooth_softmax, local_window_size, \
+                    key_bias, key_bias_stride, pg); \
+                } else { \
+                    gqa_flash_prefill_v6x_kernel<MT_, BKV_, D_, HW_, HB_, QW_, KB_> \
+                    <<<grid, 32 * HB_ * QW_, smem, stream>>>( \
+                    Q, Kcache, Vcache, O, B, Hq, G, sq, skv, max_seq, past_len, \
+                    scale, head_sink, num_heads, smooth_softmax, local_window_size, \
+                    key_bias, key_bias_stride); \
+                } \
+            } while (0)
     #define LAUNCH_V6X(MT_, BKV_, D_, HW_, HB_, QW_)                           \
         do {                                                                    \
             if (key_bias) LAUNCH_V6X_KB(MT_, BKV_, D_, HW_, HB_, QW_, (D_ == 128)); \
@@ -5169,10 +5216,19 @@ static inline void dispatchPrefillV8x(
     const size_t smem = size_t(D)*(cfg.bkv+8)*sizeof(_Float16)+size_t(cfg.bkv)*(D+8)*sizeof(_Float16)+size_t(cfg.hb)*cfg.nd*cfg.bkv*16*sizeof(float);
     const int layout = cfg.nd * 10 + cfg.hb;
     #define LAUNCH_V8X(BKV_, ND_, HB_)                                          \
-        gqa_flash_prefill_v8x_kernel<BKV_, ND_, HB_, D, PAGED>                            \
-            <<<grid, 32 * ND_ * HB_, smem, stream>>>(                           \
-                Q, Kcache, Vcache, O, B, Hq, G, sq, skv, max_seq, past_len,     \
-                scale, head_sink, num_heads, smooth_softmax, pg)
+            do { \
+                if constexpr (PAGED) { \
+                    gqa_paged_flash_prefill_v8x_kernel<BKV_, ND_, HB_, D> \
+                    <<<grid, 32 * ND_ * HB_, smem, stream>>>( \
+                    Q, Kcache, Vcache, O, B, Hq, G, sq, skv, max_seq, past_len, \
+                    scale, head_sink, num_heads, smooth_softmax, pg); \
+                } else { \
+                    gqa_flash_prefill_v8x_kernel<BKV_, ND_, HB_, D> \
+                    <<<grid, 32 * ND_ * HB_, smem, stream>>>( \
+                    Q, Kcache, Vcache, O, B, Hq, G, sq, skv, max_seq, past_len, \
+                    scale, head_sink, num_heads, smooth_softmax); \
+                } \
+            } while (0)
     #define V8X_LAYOUT(BKV_)                                                    \
         do {                                                                    \
             if      (layout == 22) LAUNCH_V8X(BKV_, 2, 2);                      \
