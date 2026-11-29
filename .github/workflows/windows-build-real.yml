@@ -264,6 +264,8 @@ jobs:
             --output staging/models/two_layer_conv.onnx
           python backend-mlir-compiler/test/gen_migraphx_routing_models.py \
             --output-dir staging/models
+          python backend-mlir-compiler/test/fetch_migraphx_cnn_models.py \
+            --output-dir staging/models
 
           # ---------------------------------------------------------------
           # Package MSVC/WinSDK release CRT import libraries for lld-link.

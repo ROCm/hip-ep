@@ -518,15 +518,16 @@ jobs:
           exit $failed
 
       # -----------------------------------------------------------------------
-      # MIGraphX backend smoke test (docs/design/migraphx-backend.md): each
-      # model must route to the hipep_migraphx plugin (asserted from the
-      # "hip-ep backend=" log line) and run with CPU fallback disabled; the
-      # outputs are then compared with ORT CPU. elu_two_io uses the default
-      # gpu_backend=auto: HIP has no Elu converter, so auto must pick MIGraphX.
+      # MIGraphX backend test (docs/design/migraphx-backend.md). Every run has
+      # CPU fallback disabled and must log the expected "hip-ep backend=".
+      # two_layer_conv forces MIGraphX; elu_two_io uses gpu_backend=auto (HIP
+      # has no Elu converter, so auto must pick MIGraphX). The ONNX Model Zoo
+      # CNNs run on MIGraphX and on HIP, each compared with ORT CPU (cosine,
+      # max |diff|, top-1) plus P50 latency. Fails if MIGraphX cosine < 0.999.
       # -----------------------------------------------------------------------
       - name: Run MIGraphX backend smoke test (GPU)
         if: ${{ !inputs.docs_only && always() }}
-        timeout-minutes: 10
+        timeout-minutes: 45
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Continue'
@@ -539,36 +540,92 @@ jobs:
           }
           $env:PATH = "$bin;$env:PATH"
           $env:MORPHIZEN_EP_LIB = "$bin\hipgpu.dll"
-          $cases = @(
-            @{ Model = 'two_layer_conv'; Backend = 'migraphx' },
-            @{ Model = 'elu_two_io'; Backend = 'auto' }
-          )
-          $failed = 0
-          Push-Location $bin
-          foreach ($c in $cases) {
-            $name = $c.Model
-            Write-Host "=== MIGraphX smoke: $name gpu_backend=$($c.Backend) ==="
-            Remove-Item -Recurse -Force "${name}_o_dump", "${name}_cpu_o_dump" -ErrorAction SilentlyContinue
+
+          # Runs $name on the EP with gpu_backend=$backend; returns $true when
+          # it succeeded and the routing log names $expect. Dumps outputs to
+          # <name>_<backend>_o_dump.
+          function Invoke-Ep($name, $backend, $expect) {
+            Remove-Item -Recurse -Force "${name}_o_dump", "${name}_${backend}_o_dump" -ErrorAction SilentlyContinue
             $log = & .\hip-onnx-runner.exe -m "$models\$name.onnx" -d 2 -s 42 --log-level 1 `
-              --provider-options "gpu_backend=$($c.Backend)" 2>&1 | Out-String
-            $ep_rc = $LASTEXITCODE
+              --provider-options "gpu_backend=$backend" 2>&1 | Out-String
+            $rc = $LASTEXITCODE
             $route = $log -split "`n" | Select-String 'hip-ep backend=' | Select-Object -First 1
-            Write-Host "routing: $route"
-            if ($ep_rc -ne 0 -or "$route" -notmatch 'backend=migraphx ') {
+            Write-Host "[$name gpu_backend=$backend] routing: $route"
+            if ($rc -ne 0 -or "$route" -notmatch "backend=$expect ") {
               Write-Host $log
-              Write-Host "[ERROR] $name did not run on the MIGraphX backend (exit $ep_rc)"
-              $failed = 1
-              continue
+              Write-Host "[ERROR] $name did not run on backend=$expect (exit $rc)"
+              return $false
             }
+            Rename-Item "${name}_o_dump" "${name}_${backend}_o_dump"
+            return $true
+          }
+
+          # Cosine, max |diff| and (for 1000-class outputs) top-1 agreement of
+          # every fp32 output in $epDir against the CPU dump.
+          function Compare-Dump($epDir, $cpuDir) {
+            $worst = 1.0; $maxAbs = 0.0; $top1 = 'n/a'
+            foreach ($f in Get-ChildItem "$cpuDir\*_fp32.bin") {
+              $a = [IO.File]::ReadAllBytes("$epDir\$($f.Name)")
+              $b = [IO.File]::ReadAllBytes($f.FullName)
+              $n = $b.Length / 4
+              $x = New-Object float[] $n; [Buffer]::BlockCopy($a, 0, $x, 0, $a.Length)
+              $y = New-Object float[] $n; [Buffer]::BlockCopy($b, 0, $y, 0, $b.Length)
+              $dot = 0.0; $nx = 0.0; $ny = 0.0; $ix = 0; $iy = 0
+              for ($i = 0; $i -lt $n; $i++) {
+                $dot += $x[$i] * $y[$i]; $nx += $x[$i] * $x[$i]; $ny += $y[$i] * $y[$i]
+                $d = [Math]::Abs($x[$i] - $y[$i]); if ($d -gt $maxAbs) { $maxAbs = $d }
+                if ($x[$i] -gt $x[$ix]) { $ix = $i }; if ($y[$i] -gt $y[$iy]) { $iy = $i }
+              }
+              $cos = if ($nx -gt 0 -and $ny -gt 0) { $dot / [Math]::Sqrt($nx * $ny) } else { [double]($nx -eq $ny) }
+              if ($cos -lt $worst) { $worst = $cos }
+              if ($n -eq 1000) { $top1 = "$($ix -eq $iy)" }
+            }
+            return [pscustomobject]@{ Cos = $worst; MaxAbs = $maxAbs; Top1 = $top1 }
+          }
+
+          # P50 latency in ms from onnxruntime_perf_test (random inputs).
+          function Measure-P50($name, $backend) {
+            $out = & .\onnxruntime_perf_test.exe --plugin_ep_libs "hipgpu|hipgpu.dll" --plugin_eps "hipgpu" `
+              --plugin_ep_options "config_file|..\morphizen_config.json gpu_backend|$backend" `
+              -C "session.disable_cpu_ep_fallback|1" -t 10 -c 1 -s -I "$models\$name.onnx" 2>&1 | Out-String
+            $m = [regex]::Match($out, 'P50 Latency:\s*([0-9.eE+-]+)\s*s')
+            if ($LASTEXITCODE -ne 0 -or -not $m.Success) { Write-Host $out; return 'failed' }
+            return '{0:N2}' -f ([double]$m.Groups[1].Value * 1000)
+          }
+
+          $failed = 0
+          $rows = @()
+          Push-Location $bin
+          # Plumbing: forced MIGraphX, and auto falling back to MIGraphX
+          # (HIP has no Elu converter).
+          foreach ($c in @(@('two_layer_conv', 'migraphx'), @('elu_two_io', 'auto'))) {
+            $name = $c[0]
+            if (-not (Invoke-Ep $name $c[1] 'migraphx')) { $failed = 1; continue }
             & .\hip-onnx-runner.exe -m "$models\$name.onnx" -d 2 -s 42 -n | Out-Null
-            if ($LASTEXITCODE -ne 0) {
-              Write-Host "[ERROR] $name CPU reference run failed"
-              $failed = 1
-              continue
+            $r = Compare-Dump "${name}_$($c[1])_o_dump" "${name}_cpu_o_dump"
+            $rows += [pscustomobject]@{ Model = $name; Backend = "migraphx ($($c[1]))"; Cosine = $r.Cos; MaxAbs = $r.MaxAbs; Top1 = $r.Top1; P50ms = '' }
+            if ($r.Cos -lt 0.999) { Write-Host "[ERROR] $name MIGraphX cosine $($r.Cos) < 0.999"; $failed = 1 }
+          }
+          # Real CNNs (ONNX Model Zoo, batch 1): MIGraphX vs HIP vs CPU.
+          foreach ($name in 'resnet50', 'mobilenetv2', 'squeezenet1.1', 'efficientnet-lite4') {
+            if (-not (Test-Path "$models\$name.onnx")) { Write-Host "[ERROR] $name.onnx missing"; $failed = 1; continue }
+            Remove-Item -Recurse -Force "${name}_cpu_o_dump" -ErrorAction SilentlyContinue
+            & .\hip-onnx-runner.exe -m "$models\$name.onnx" -d 2 -s 42 -n | Out-Null
+            if ($LASTEXITCODE -ne 0) { Write-Host "[ERROR] $name CPU reference run failed"; $failed = 1; continue }
+            foreach ($backend in 'migraphx', 'hip') {
+              if (-not (Invoke-Ep $name $backend $backend)) {
+                $rows += [pscustomobject]@{ Model = $name; Backend = $backend; Cosine = 'failed'; MaxAbs = ''; Top1 = ''; P50ms = '' }
+                if ($backend -eq 'migraphx') { $failed = 1 }
+                continue
+              }
+              $r = Compare-Dump "${name}_${backend}_o_dump" "${name}_cpu_o_dump"
+              $rows += [pscustomobject]@{ Model = $name; Backend = $backend; Cosine = $r.Cos; MaxAbs = $r.MaxAbs; Top1 = $r.Top1; P50ms = (Measure-P50 $name $backend) }
+              if ($backend -eq 'migraphx' -and $r.Cos -lt 0.999) { Write-Host "[ERROR] $name MIGraphX cosine $($r.Cos) < 0.999"; $failed = 1 }
             }
-            & .\hip-onnx-runner.exe -L "${name}_o_dump,${name}_cpu_o_dump"
           }
           Pop-Location
+          Write-Host "=== MIGraphX backend results (vs ORT CPU; gate: MIGraphX cosine >= 0.999) ==="
+          $rows | Format-Table -AutoSize | Out-String -Width 200 | Write-Host
           exit $failed
 
       # -----------------------------------------------------------------------
