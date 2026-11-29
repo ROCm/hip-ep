@@ -82,6 +82,39 @@ module {
   }
 
   // --------------------------------------------------------------------------
+  // Positive: the context is produced by a call between the stack's inserts and
+  // the transpose. The folded transpose must come after that call, so the
+  // replacement is placed at the consumer rather than at the stack.
+  // --------------------------------------------------------------------------
+  // FOLD-LABEL: func.func @fold_ctx_defined_after_stack
+  // FOLD:         %[[C:.*]] = call @make_ctx
+  // FOLD:         tensor.expand_shape
+  // FOLD:         hip.transpose(%[[C]])
+  func.func private @make_ctx() -> !hip.context
+  func.func @fold_ctx_defined_after_stack(%y: tensor<1x6x4x5xf32>)
+      -> tensor<1x4x5x2x3xf32> {
+    %p0 = tensor.extract_slice %y[0, 0, 0, 0] [1, 3, 4, 5] [1, 1, 1, 1]
+        : tensor<1x6x4x5xf32> to tensor<1x3x4x5xf32>
+    %e0 = tensor.expand_shape %p0 [[0], [1], [2, 3], [4]] output_shape [1, 3, 1, 4, 5]
+        : tensor<1x3x4x5xf32> into tensor<1x3x1x4x5xf32>
+    %p1 = tensor.extract_slice %y[0, 3, 0, 0] [1, 3, 4, 5] [1, 1, 1, 1]
+        : tensor<1x6x4x5xf32> to tensor<1x3x4x5xf32>
+    %e1 = tensor.expand_shape %p1 [[0], [1], [2, 3], [4]] output_shape [1, 3, 1, 4, 5]
+        : tensor<1x3x4x5xf32> into tensor<1x3x1x4x5xf32>
+    %stack = tensor.empty() : tensor<1x3x2x4x5xf32>
+    %s0 = tensor.insert_slice %e0 into %stack[0, 0, 0, 0, 0] [1, 3, 1, 4, 5] [1, 1, 1, 1, 1]
+        : tensor<1x3x1x4x5xf32> into tensor<1x3x2x4x5xf32>
+    %s1 = tensor.insert_slice %e1 into %s0[0, 0, 1, 0, 0] [1, 3, 1, 4, 5] [1, 1, 1, 1, 1]
+        : tensor<1x3x1x4x5xf32> into tensor<1x3x2x4x5xf32>
+    %ctx = func.call @make_ctx() : () -> !hip.context
+    %out = tensor.empty() : tensor<1x4x5x2x3xf32>
+    %t = hip.transpose(%ctx) ins(%s1 : tensor<1x3x2x4x5xf32>)
+                             outs(%out : tensor<1x4x5x2x3xf32>)
+                             {perm = [0, 3, 4, 2, 1]} : tensor<1x4x5x2x3xf32>
+    return %t : tensor<1x4x5x2x3xf32>
+  }
+
+  // --------------------------------------------------------------------------
   // Negative: piece 0 reads the second chunk and piece 1 reads the first. The
   // slices do not tile the source in piece order, so the stack is not a view.
   // --------------------------------------------------------------------------

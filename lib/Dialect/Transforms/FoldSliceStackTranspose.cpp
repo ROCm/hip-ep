@@ -283,7 +283,10 @@ struct FoldSliceStackConcat : public OpRewritePattern<tensor::InsertSliceOp> {
     Location loc = op.getLoc();
     auto splitType =
         RankedTensorType::get(splitShape, sourceType.getElementType());
-    rewriter.setInsertionPoint(op);
+    // Insert before the consumer, not the stack: its context may be defined
+    // between the inserts and the transpose, and the consumer is the only
+    // place that is guaranteed to dominate both the context and the source.
+    rewriter.setInsertionPoint(consumer);
     Value split = rewriter.create<tensor::ExpandShapeOp>(
         loc, splitType, stack->source, reassociation);
     Value init = rewriter.create<tensor::EmptyOp>(loc, stackedType.getShape(),
