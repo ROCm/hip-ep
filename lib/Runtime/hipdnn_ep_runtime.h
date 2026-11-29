@@ -1022,12 +1022,13 @@ int wrap_mla_attention(RuntimeState *state, int op_state_slot, void *query,
 // num_heads * key_dim] over BNSH key [B, kv_num_heads, kv_rows, key_dim] and
 // value [B, kv_num_heads, kv_rows, value_dim] into output [B, seq_len_q,
 // num_heads * value_dim]. kv_seqlen (nullable, int64 [B]) is the number of
-// valid rows; without it all kv_rows rows are valid.
-int wrap_kv_attention(RuntimeState *state, void *query, void *key, void *value,
-                      void *kv_seqlen, void *output, int64_t num_heads,
-                      int64_t kv_num_heads, float scale, int64_t batch,
-                      int64_t seq_len_q, int64_t kv_rows, int64_t key_dim,
-                      int64_t value_dim);
+// valid rows; without it all kv_rows rows are valid. The op-state slot holds a
+// GqaState, the descriptor cache of the decomposed path.
+int wrap_kv_attention(RuntimeState *state, int op_state_slot, void *query,
+                      void *key, void *value, void *kv_seqlen, void *output,
+                      int64_t num_heads, int64_t kv_num_heads, float scale,
+                      int64_t batch, int64_t seq_len_q, int64_t kv_rows,
+                      int64_t key_dim, int64_t value_dim);
 
 int wrap_group_query_attention_ring_f16(
     RuntimeState *state, int op_state_slot,

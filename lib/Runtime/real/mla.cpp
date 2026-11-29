@@ -90,8 +90,10 @@ struct MlaState : OpStateT<MlaState> {
   void *identity = nullptr;                // fp16 [R, R]
   WeightView wk, wv;
   std::unordered_map<GemmKey, GemmEntry, GemmKeyHash, GemmKeyEq> gemms;
+  GqaGemmCache *attend_cache = gqa_gemm_cache_create();
 
   ~MlaState() {
+    gqa_gemm_cache_destroy(attend_cache);
     for (auto &[key, e] : gemms) {
       if (e.a)
         hipblasLtMatrixLayoutDestroy(e.a);
@@ -104,7 +106,7 @@ struct MlaState : OpStateT<MlaState> {
     }
     for (void *p : {k_deq, v_deq, identity})
       if (p)
-        hipFree(p);
+        (void)hipFree(p);
   }
 };
 
@@ -295,7 +297,7 @@ int prepare_weights(MlaState *ms, hipStream_t stream, const void *k_b,
     for (auto [src, sc, dst, n] : {std::make_tuple(k_b, k_s, &ms->k_deq, dn),
                                    std::make_tuple(v_b, v_s, &ms->v_deq, dv)}) {
       if (*dst)
-        hipFree(*dst);
+        (void)hipFree(*dst);
       *dst = nullptr;
       if (hipMalloc(dst, static_cast<size_t>(H * n * L) * 2) != hipSuccess)
         return -1;
@@ -398,8 +400,8 @@ int wrap_mla_attention(RuntimeState *state, int op_state_slot, void *query,
                          2 * R, B * H, hipMemcpyDeviceToDevice,
                          stream) != hipSuccess)
       return -1;
-    if (gqa_fused_attend_past(state, stream, q_lat, cache, cache, seqlens,
-                              o_lat, B, 1, T, H, 1, dl, scale) != 0)
+    if (gqa_attend_past(state, stream, q_lat, cache, cache, seqlens, o_lat, B,
+                        1, T, H, 1, dl, scale, ms->attend_cache) != 0)
       return -1;
     return project_out(state, ms, stream, ms->wv, B, dv, L, o_lat, H * dl, dl,
                        output, H * dv, dv, H);
@@ -443,6 +445,6 @@ int wrap_mla_attention(RuntimeState *state, int op_state_slot, void *query,
   RUNTIME_DEBUG_LOG("[REAL] mla_attention prefill: B=%lld S=%lld T=%lld "
                     "Tv=%lld\n",
                     (long long)B, (long long)S, (long long)T, (long long)Tv);
-  return gqa_fused_attend_past(state, stream, query, K, V, nullptr, output, B,
-                               S, Tv, H, H, dq, scale);
+  return gqa_attend_past(state, stream, query, K, V, nullptr, output, B, S, Tv,
+                         H, H, dq, scale, ms->attend_cache);
 }

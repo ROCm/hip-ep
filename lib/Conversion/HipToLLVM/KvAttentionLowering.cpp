@@ -10,13 +10,12 @@ namespace hip {
 namespace {
 
 // hip.kv_attention(%ctx) ins(%q, %k, %v) [kv_seqlen(..)] outs(%out) {attrs}
-// -> wrap_kv_attention(state, q, k, v, kv_seqlen, out, num_heads,
+// -> wrap_kv_attention(state, slot, q, k, v, kv_seqlen, out, num_heads,
 //                      kv_num_heads, scale, batch, seq_len_q, kv_rows,
 //                      key_dim, value_dim)
 //
-// The runtime is the fused fp16 attention, which needs one head dim for keys
-// and values; anything else is a compile error here rather than a failed
-// call later.
+// The runtime is fp16 attention with one head dim for keys and values;
+// anything else is a compile error here rather than a failed call later.
 struct KvAttentionOpLowering : public ConvertOpToLLVMPattern<KvAttentionOp> {
   using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
 
@@ -54,6 +53,7 @@ struct KvAttentionOpLowering : public ConvertOpToLLVMPattern<KvAttentionOp> {
 
     SmallVector<Value> args = {
         adaptor.getCtx(),
+        getOpStateSlotValue(op, rewriter, loc),
         ptrOrNull(adaptor.getQuery()),
         ptrOrNull(adaptor.getKey()),
         ptrOrNull(adaptor.getValue()),
@@ -70,7 +70,7 @@ struct KvAttentionOpLowering : public ConvertOpToLLVMPattern<KvAttentionOp> {
         i64Const(keyDim),
         i64Const(valueDim)};
 
-    SmallVector<Type> paramTypes = {ptrType};
+    SmallVector<Type> paramTypes = {ptrType, i32Type};
     paramTypes.append(5, ptrType);
     paramTypes.append(2, i64Type);
     paramTypes.push_back(f32Type);

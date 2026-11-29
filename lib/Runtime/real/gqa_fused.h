@@ -10,19 +10,28 @@
 #include <cstdint>
 
 struct RuntimeState;
+struct GqaGemmCache;
 
-// Fused causal fp16 attention of `sq` BSHD queries [B, sq, H, d] over a given
-// BNSD cache [B, G, past_buf_seq, d] (the queries are its last sq rows) into
-// a BSHD output [B, sq, H, d]. seqlens_k (int32 [B], total - 1) may be null:
-// then all past_buf_seq rows are valid. Passing the same buffer as past_key
-// and past_value lets decode read V from the K cache. Returns 0 on success,
-// -1 on failure or a geometry/device the fused kernels do not cover.
-int gqa_fused_attend_past(RuntimeState *state, hipStream_t stream,
-                          const void *query, const void *past_key,
-                          const void *past_value, const void *seqlens_k,
-                          void *output, int64_t B, int64_t sq,
-                          int64_t past_buf_seq, int64_t H, int64_t G, int64_t d,
-                          float scale);
+// hipBLASLt descriptor cache for the decomposed path of gqa_attend_past,
+// owned by one op instance: either the GqaState in its op-state slot, or one
+// it creates and destroys itself.
+GqaGemmCache *gqa_gemm_cache_create();
+void gqa_gemm_cache_destroy(GqaGemmCache *cache);
+GqaGemmCache *gqa_gemm_cache_for_slot(RuntimeState *state, int op_state_slot);
+
+// Causal fp16 attention of `sq` BSHD queries [B, sq, H, d] over a given BNSD
+// cache [B, G, past_buf_seq, d] (the queries are its last sq rows) into a BSHD
+// output [B, sq, H, d]. seqlens_k (int32 [B], total - 1) may be null: then all
+// past_buf_seq rows are valid. Passing the same buffer as past_key and
+// past_value lets decode read V from the K cache. Runs the fused kernels where
+// they apply, else (wave64, other head dims) the decomposed hipBLASLt
+// pipeline, which needs gemm_cache and one valid length for every batch
+// entry. Returns 0 on success, -1 on failure.
+int gqa_attend_past(RuntimeState *state, hipStream_t stream, const void *query,
+                    const void *past_key, const void *past_value,
+                    const void *seqlens_k, void *output, int64_t B, int64_t sq,
+                    int64_t past_buf_seq, int64_t H, int64_t G, int64_t d,
+                    float scale, GqaGemmCache *gemm_cache);
 
 // int32 seqlens_k (kv_seqlen[b] - 1) from int64 kv_seqlen [B], written to the
 // state-wide buffer so every layer passes the same pointer (the per-Compute

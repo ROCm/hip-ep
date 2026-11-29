@@ -646,11 +646,11 @@ int wrap_mla_attention(RuntimeState *state, int op_state_slot, void *query,
   return 0;
 }
 
-int wrap_kv_attention(RuntimeState *state, void *query, void *key, void *value,
-                      void *kv_seqlen, void *output, int64_t num_heads,
-                      int64_t kv_num_heads, float scale, int64_t batch,
-                      int64_t seq_len_q, int64_t kv_rows, int64_t key_dim,
-                      int64_t value_dim) {
+int wrap_kv_attention(RuntimeState *state, int op_state_slot, void *query,
+                      void *key, void *value, void *kv_seqlen, void *output,
+                      int64_t num_heads, int64_t kv_num_heads, float scale,
+                      int64_t batch, int64_t seq_len_q, int64_t kv_rows,
+                      int64_t key_dim, int64_t value_dim) {
   if (!state || !query || !key || !value || !output) {
     fprintf(stderr, "Invalid argument in wrap_kv_attention\n");
     return -1;

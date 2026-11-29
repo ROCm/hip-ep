@@ -4933,8 +4933,8 @@ def Hip_MlaAttentionOp : Hip_DpsOp_AutoReifyInfer<"mla_attention", "Output",
     `cache` is [B, 1, T, kv_lora_rank + qk_rope_dim] and holds exactly T
     valid rows unless `kv_seqlen` ([B] int64) is given: then the cache is a
     buffer whose first Tv = kv_seqlen[b] rows are valid (ONNX Attention's
-    nonpad_kv_seqlen) and T below means Tv. Prefill needs the same Tv for
-    every batch.
+    nonpad_kv_seqlen) and T below means Tv. Prefill, and on wave64 devices
+    also decode, needs the same Tv for every batch.
 
     Query row i attends to cache rows 0 .. T - S + i.
 
@@ -5000,7 +5000,8 @@ def Hip_MlaAttentionOp : Hip_DpsOp_AutoReifyInfer<"mla_attention", "Output",
 
 // ===== Attention over a key/value buffer =====================================
 
-def Hip_KvAttentionOp : Hip_DpsOp_AutoReifyInfer<"kv_attention", "Output"> {
+def Hip_KvAttentionOp : Hip_DpsOp_AutoReifyInfer<"kv_attention", "Output",
+    [OpStateOpInterface]> {
   let summary = "Causal attention over a key/value buffer";
   let description = [{
     Causal scaled dot-product attention of `query` [B, S, num_heads * dk]
@@ -5012,7 +5013,9 @@ def Hip_KvAttentionOp : Hip_DpsOp_AutoReifyInfer<"kv_attention", "Output"> {
     the first Tv = kv_seqlen[b] rows of batch b are valid and the remaining
     rows are not read; S <= Tv <= T. Query row i attends to rows
     0 .. Tv - S + i, so the queries are the last S of the Tv valid positions.
-    This is ONNX Attention with is_causal = 1 and nonpad_kv_seqlen.
+    This is ONNX Attention with is_causal = 1 and nonpad_kv_seqlen. Where no
+    fused kernel applies (wave64 devices, other head dims) every batch needs
+    the same Tv.
 
     Result per head: softmax(scale * Q_h K_h^T + causal mask) V_h.
 
@@ -5044,6 +5047,17 @@ def Hip_KvAttentionOp : Hip_DpsOp_AutoReifyInfer<"kv_attention", "Output"> {
     (`kv_seqlen` `(` $kv_seqlen^ `:` type($kv_seqlen) `)`)?
     `outs` `(` $output `:` type($output) `)`
     attr-dict (`:` type($result_tensors)^)?
+  }];
+
+  // OpStateOpInterface: a GqaState, whose GEMM descriptor cache serves the
+  // decomposed path taken where no fused kernel applies.
+  let extraClassDeclaration = [{
+    ::mlir::Value generateOpStateInit(::mlir::OpBuilder &builder,
+                                      ::mlir::Location loc,
+                                      ::mlir::Value statePtr, int32_t slot) {
+      return ::mlir::hip::emitOpStateConstruct(
+          builder, loc, statePtr, slot, "hipdnn_ep_op_state_construct_gqa", {});
+    }
   }];
 
   let hasVerifier = 1;

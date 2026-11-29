@@ -4,6 +4,7 @@
 // ============================================================================
 // TEST PURPOSE:
 // Verify hip.kv_attention lowers to a wrap_kv_attention call:
+// - the op's own op-state slot (its GEMM descriptor cache)
 // - 5 pointers (query, key, value, kv_seqlen, output), null without kv_seqlen
 // - num_heads, kv_num_heads and scale as constants
 // - batch and query length from query dims 0/1, buffer rows from key dim 2,
@@ -11,7 +12,7 @@
 // - key/value head dims that differ, or non-fp16 tensors, are compile errors
 // ============================================================================
 
-// RUN: hip-mlir-opt --convert-hip-to-llvm --split-input-file --verify-diagnostics %s | FileCheck %s
+// RUN: hip-mlir-opt --assign-op-state-slots --convert-hip-to-llvm --split-input-file --verify-diagnostics %s | FileCheck %s
 
 module {
   // ===== GQA heads, valid-row count, dynamic lengths =====
@@ -31,13 +32,14 @@ module {
   }
 
   // CHECK-LABEL: llvm.func @kv_lengths
+  // CHECK: %[[SLOT:.*]] = llvm.mlir.constant(0 : i32) : i32
   // CHECK: %[[H:.*]] = llvm.mlir.constant(8 : i64) : i64
   // CHECK-NEXT: %[[G:.*]] = llvm.mlir.constant(2 : i64) : i64
   // CHECK-NEXT: %[[SCALE:.*]] = llvm.mlir.constant(6.250000e-02 : f32) : f32
   // CHECK: %[[DK:.*]] = llvm.mlir.constant(128 : i64) : i64
   // CHECK-NEXT: %[[DV:.*]] = llvm.mlir.constant(128 : i64) : i64
-  // CHECK-NEXT: llvm.call @wrap_kv_attention(%{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %[[H]], %[[G]], %[[SCALE]], %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %[[DK]], %[[DV]])
-  // CHECK-SAME: (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, f32, i64, i64, i64, i64, i64) -> i32
+  // CHECK-NEXT: llvm.call @wrap_kv_attention(%{{[^,]*}}, %[[SLOT]], %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %[[H]], %[[G]], %[[SCALE]], %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %[[DK]], %[[DV]])
+  // CHECK-SAME: (!llvm.ptr, i32, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, f32, i64, i64, i64, i64, i64) -> i32
 
   // ===== no kv_seqlen: null pointer, static geometry =====
   func.func @all_rows(%ctx: !hip.context,
@@ -55,10 +57,11 @@ module {
 
   // CHECK-LABEL: llvm.func @all_rows
   // CHECK: %[[NULL:.*]] = llvm.mlir.zero : !llvm.ptr
+  // CHECK-NEXT: %[[SLOT1:.*]] = llvm.mlir.constant(1 : i32) : i32
   // CHECK: %[[B:.*]] = llvm.mlir.constant(2 : i64) : i64
   // CHECK-NEXT: %[[S:.*]] = llvm.mlir.constant(1 : i64) : i64
   // CHECK-NEXT: %[[T:.*]] = llvm.mlir.constant(77 : i64) : i64
-  // CHECK: llvm.call @wrap_kv_attention(%{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %[[NULL]], %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %[[B]], %[[S]], %[[T]], %{{[^,]*}}, %{{[^,)]*}})
+  // CHECK: llvm.call @wrap_kv_attention(%{{[^,]*}}, %[[SLOT1]], %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %[[NULL]], %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %[[B]], %[[S]], %[[T]], %{{[^,]*}}, %{{[^,)]*}})
 }
 
 // -----
