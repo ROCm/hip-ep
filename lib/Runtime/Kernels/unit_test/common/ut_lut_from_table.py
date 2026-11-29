@@ -142,7 +142,10 @@ def paged_config(shape, text):
     if fields not in ({'splits','bkv'},{'splits','bkv','hb','qw','mt','nd'}):
         raise ValueError('Page config must contain legacy or versioned final geometry')
     if d['phase']=='decode':
-        legal=c['bkv']==0 and (0 if len(c)==6 else 1)<=c['splits']<=64 and all(c.get(k,0)==0 for k in ('hb','qw','mt','nd'))
+        hb=c.get('hb',0)
+        grouped=d['D']==256 and hb in (1,2,3) and (d['H']//d['G'])%hb==0
+        legal=c['bkv']==0 and (0 if len(c)==6 else 1)<=c['splits']<=64
+        legal=legal and (hb==0 or grouped) and all(c.get(k,0)==0 for k in ('qw','mt','nd'))
     else:
         legal=c['splits']==0 and c['bkv'] in ((16,32) if d['D']==256 else (16,32,64))
         if len(c)==6:

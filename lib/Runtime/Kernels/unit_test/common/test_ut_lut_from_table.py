@@ -94,6 +94,63 @@ class TableTests(unittest.TestCase):
                         ('_rope0_','_rope1_'),('_idsout-of-cache','_idsunknown')]:
             with self.assertRaises(ValueError):table.paged_shape(shapes[0].replace(old,new))
 
+    def test_paged_grouped_decode_import_and_runtime_aliases(self):
+        shape=('decode_B1_H24_G4_D256_P515_S16_M512_q1_past8191'
+               '_rope0_rD0_inter0_pos4096_scale0_win-1_cap0_mappermuted_shared0_seed1119_errnone')
+        old='splits=16;bkv=0;hb=0;qw=0;mt=0;nd=0'
+        for hb in (1,2,3):
+            for splits in (0,1,16,64):
+                text=f'splits={splits};bkv=0;hb={hb};qw=0;mt=0;nd=0'
+                self.assertEqual(table.paged_config(shape,text)['hb'],hb)
+        for invalid_shape,text in [
+            (shape.replace('_D256_','_D128_'),'splits=4;bkv=0;hb=1;qw=0;mt=0;nd=0'),
+            (shape.replace('_H24_','_H20_'),'splits=4;bkv=0;hb=2;qw=0;mt=0;nd=0'),
+            (shape,'splits=4;bkv=0;hb=4;qw=0;mt=0;nd=0'),
+            (shape,'splits=4;bkv=32;hb=2;qw=0;mt=0;nd=0'),
+            (shape,'splits=4;bkv=0;hb=2;qw=1;mt=0;nd=0'),
+            (shape,'splits=4;bkv=0;hb=2;qw=0;mt=1;nd=0'),
+            (shape,'splits=4;bkv=0;hb=2;qw=0;mt=0;nd=2'),
+        ]:
+            with self.assertRaises(ValueError):table.paged_config(invalid_shape,text)
+        self.assertEqual(table.paged_config(shape,'splits=16;bkv=0'),dict(splits=16,bkv=0))
+
+        doc=table.read_table(AUTOTUNE/'paged_attention/lut/empty.json')
+        doc['gpu_arch']='gfx1151'
+        doc['configs_v2']=[table.config_values(old)]
+        doc['fallbacks_v2']=[table.config_values(old)]
+        mrope=shape.replace('_rD0_','_rD256_')+'_mr1_sec43+43+42_rs1_idsdistinct'
+        doc['points']=[dict(phase='decode',shape=s,config=0) for s in (shape,mrope)]
+        points,skipped=table.inventory('paged_attention',doc)
+        self.assertFalse(skipped)
+        records=[]
+        for point,hb in zip(points,(2,3)):
+            winner=dict(point,old_config=f'splits=4;bkv=0;hb={hb};qw=0;mt=0;nd=0')
+            record=synthetic(winner)
+            record['candidates'][0]['config']=old
+            records.append(record)
+        source=self.root/'grouped-base.json';source.write_text(json.dumps(doc))
+        log=self.root/'grouped.log';log.write_text(''.join('UT_RANK '+json.dumps(r)+'\n'for r in records))
+        output=self.root/'grouped.json'
+        self.cli('paged_attention','rank-build','--base',source,'--rank-log',log,
+                 '--runtime-aliases','--out',output)
+        deployed=json.loads(output.read_text())
+        self.assertEqual(deployed['configs_v2'][0],doc['configs_v2'][0])
+        self.assertEqual(deployed['fallbacks_v2'],doc['fallbacks_v2'])
+        self.assertEqual(deployed['configs'],doc['configs'])
+        self.assertEqual(deployed['fallbacks'],doc['fallbacks'])
+        self.assertEqual([deployed['configs_v2'][p['config']]['hb']for p in deployed['points']],[2,3])
+        self.assertEqual(len(table.validate_paged_runtime_aliases(deployed)),2)
+        seed=self.root/'grouped.csv'
+        self.cli('paged_attention','rank-seed','--from-lut',output,'--out',seed)
+        self.cli('paged_attention','rank-report','--from-lut',output,'--rank-log',log,
+                 '--out',self.root/'grouped-report.csv')
+        points,skipped=table.inventory('paged_attention',deployed)
+        self.assertFalse(skipped)
+        log.write_text(''.join('UT_RANK '+json.dumps(synthetic(p,singleton=True))+'\n'for p in points))
+        again=self.root/'grouped-again.json'
+        self.cli('paged_attention','rank-build','--base',output,'--rank-log',log,'--out',again)
+        self.assertEqual(json.loads(again.read_text()),deployed)
+
     def test_paged_deployable_runtime_aliases(self):
         doc=table.read_table(AUTOTUNE/'paged_attention/lut/empty.json')
         doc['gpu_arch']='gfx1151'
