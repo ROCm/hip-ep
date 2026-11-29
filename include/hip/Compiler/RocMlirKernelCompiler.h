@@ -36,6 +36,8 @@
 namespace mlir {
 namespace hip {
 
+struct FuseRocMlirAnchorPassOptions;
+
 // One compiled kernel: the ELF blob plus the launch geometry rocMLIR picked.
 // A kernel argument that rocMLIR needs filled before every launch
 // (`rock.prefill`), such as the output of a split-K kernel, which the kernel
@@ -90,6 +92,33 @@ struct RocMlirEmbedOptions {
 
 // ROCK_ARCH wins, else a default the rock backend can parse.
 std::string resolveRocMlirArch();
+
+// The L2 cache size of device 0 in bytes, as the HIP runtime reports it, or 0
+// when there is no runtime or device to ask.
+int64_t resolveRocMlirL2CacheBytes();
+
+// The attention-f32-min-score-bytes option for `arch`:
+// HIPDNN_EP_ROCMLIR_ATTENTION_F32_MIN_SCORE_BYTES when set, else the L2 size
+// of device 0 when that device is `arch`, else 0. rocMlirArtifactTarget
+// records the value.
+int64_t resolveRocMlirAttentionF32MinScoreBytes(StringRef arch);
+
+// The prefill-min-scores option of hip-decompose-multi-head-attention: an f16
+// prefill whose query sequence times key sequence reaches it is split so the
+// fusion forms one rocMLIR attention kernel instead of the runtime flash
+// kernel. HIPDNN_EP_MHA_DECOMPOSE_PREFILL_MIN_SCORES overrides the default
+// (1 << 24); 0 keeps every f16 prefill on the runtime kernel, which is also
+// the result under HIPDNN_EP_ROCMLIR_NO_ATTENTION. rocMlirArtifactTarget
+// records the value.
+int64_t resolveRocMlirMhaPrefillMinScores();
+
+// The attention options of the rocMLIR fusion, shared by CompilerDriver and
+// hip-rocmlir-compiler so both form the same kernels for the same target:
+// HIPDNN_EP_ROCMLIR_NO_ATTENTION=1 keeps attention as two gemm kernels and a
+// softmax, and non-accelerated f32 attention merges only above
+// resolveRocMlirAttentionF32MinScoreBytes(options.arch). Set options.arch
+// first.
+void setRocMlirAttentionOptions(FuseRocMlirAnchorPassOptions &options);
 
 // The gemm element types, printed as in IR (f16, bf16, ...), that `arch`
 // runs on matrix cores, for the rocMLIR fusion's gemm-gemm-accel-types option.
