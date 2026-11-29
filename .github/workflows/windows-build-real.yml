@@ -258,7 +258,7 @@ jobs:
           # MIGraphX backend plugin + tiny models for its GPU smoke test. The
           # checkout skips LFS, so the .onnx files are generated here.
           test -f staging/bin/hipep_migraphx.dll
-          python -m pip install -q onnx numpy
+          python -m pip install -q onnx numpy onnxconverter-common
           mkdir -p staging/models
           python backend-mlir-compiler/test/gen_two_layer_conv_model.py \
             --output staging/models/two_layer_conv.onnx

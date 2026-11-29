@@ -7,6 +7,8 @@
 Download public ONNX Model Zoo CNNs for the MIGraphX backend GPU smoke test and
 make every graph input/output dimension static (batch 1). The MIGraphX backend
 only claims graphs with static shapes (docs/design/migraphx-backend.md).
+ResNet-50 and MobileNetV2 are also written as fp16 (<name>_fp16.onnx, fp32
+inputs/outputs) for the fp16 accuracy check.
 
 Usage:
     python fetch_migraphx_cnn_models.py --output-dir models
@@ -15,8 +17,10 @@ Usage:
 import argparse
 import os
 import urllib.request
+import warnings
 
 import onnx
+from onnxconverter_common import float16
 
 ZOO = "https://media.githubusercontent.com/media/onnx/models/main/validated/vision/classification"
 MODELS = {
@@ -25,6 +29,7 @@ MODELS = {
     "squeezenet1.1": f"{ZOO}/squeezenet/model/squeezenet1.1-7.onnx",
     "efficientnet-lite4": f"{ZOO}/efficientnet-lite4/model/efficientnet-lite4-11.onnx",
 }
+FP16 = ("resnet50", "mobilenetv2")
 
 
 def make_static(model):
@@ -49,6 +54,11 @@ def main():
         make_static(model)
         onnx.checker.check_model(model)
         onnx.save(model, path)
+        if name in FP16:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")  # tiny weights clamp to fp16
+                m16 = float16.convert_float_to_float16(model, keep_io_types=True)
+            onnx.save(m16, os.path.join(args.output_dir, f"{name}_fp16.onnx"))
 
 
 if __name__ == "__main__":

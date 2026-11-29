@@ -10,7 +10,10 @@ GPU check for the MIGraphX backend (docs/design/migraphx-backend.md):
    of the same model live in one process and run alternately; both must match
    ORT CPU (cosine >= 0.999). Both backends load their own LLVM/COMGR-based
    runtimes, so this is where symbol or runtime clashes would show.
-2. Repeated create/run/destroy of sessions for each backend in --loop
+2. Accuracy of each --accuracy-models model (e.g. fp16 CNNs) on MIGraphX and
+   HIP against ORT CPU, with standard-normal inputs; MIGraphX must reach
+   cosine >= 0.999.
+3. Repeated create/run/destroy of sessions for each backend in --loop
    (hip-ep "migraphx" and "hip", and "standalone" = the umbrella EP's own
    MIGraphX profile when --standalone-lib is given); reports process memory
    growth per iteration after the first, so growth inside MIGraphX itself can
@@ -24,6 +27,7 @@ Usage:
 """
 
 import argparse
+import os
 import sys
 
 import numpy as np
@@ -50,6 +54,11 @@ def main():
         "(default: --model); a small one keeps the soak short",
     )
     p.add_argument("--standalone-lib", help="amdgpu-ep library for 'standalone'")
+    p.add_argument(
+        "--accuracy-models",
+        default="",
+        help="comma-separated models checked on migraphx and hip",
+    )
     args = p.parse_args()
 
     ort.register_execution_provider_library("hipgpu", args.ep_lib)
@@ -94,6 +103,22 @@ def main():
             print(f"coexistence run {i} {name}: cosine={c:.6f}")
             failed |= not c >= 0.999  # also catches NaN
     del hip, mgx
+
+    for model in filter(None, args.accuracy_models.split(",")):
+        mcpu = ort.InferenceSession(model, providers=["CPUExecutionProvider"])
+        mi = mcpu.get_inputs()[0]
+        mx = np.random.default_rng(11).standard_normal(mi.shape).astype(np.float32)
+        mref = mcpu.run(None, {mi.name: mx})[0]
+        for backend in ("migraphx", "hip"):
+            out = session(backend, model).run(None, {mi.name: mx})[0]
+            c = cosine(out, mref)
+            top1 = int(np.argmax(out)) == int(np.argmax(mref))
+            print(
+                f"accuracy {os.path.basename(model)} {backend}: cosine={c:.6f} "
+                f"max|diff|={np.max(np.abs(out - mref)):.4g} top1={top1}"
+            )
+            if backend == "migraphx":
+                failed |= not c >= 0.999
 
     loop_model = args.loop_model or args.model
     lcpu = ort.InferenceSession(loop_model, providers=["CPUExecutionProvider"])

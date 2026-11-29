@@ -490,6 +490,7 @@ jobs:
           & $py -u "$pkgRoot\models\migraphx_coexistence_check.py" --ep-lib "$bin\hipgpu.dll" `
             --config "$pkgRoot\morphizen_config.json" --model "$pkgRoot\models\resnet50.onnx" `
             --loop-model "$pkgRoot\models\squeezenet1.1.onnx" --iterations 15 `
+            --accuracy-models "$pkgRoot\models\resnet50_fp16.onnx,$pkgRoot\models\mobilenetv2_fp16.onnx" `
             --loop migraphx,hip,standalone --standalone-lib "$bin\amdgpu-ep.dll"
           $rc = $LASTEXITCODE
           Pop-Location
