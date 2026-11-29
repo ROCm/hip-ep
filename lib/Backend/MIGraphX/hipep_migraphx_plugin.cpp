@@ -7,11 +7,13 @@
 // Only this library links MIGraphX; the EP loads it at run time.
 #include "migraphx-plugin-abi.hpp"
 
+#include <hip/hip_runtime_api.h>
 #include <migraphx/migraphx.hpp>
 
 #include <algorithm>
 #include <cstring>
 #include <exception>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -22,6 +24,17 @@
 #define HIPEP_MGX_EXPORT __attribute__((visibility("default")))
 #endif
 
+// An output whose parameter shape MIGraphX left non-standard (strided, e.g.
+// H,C,W memory order): ORT tensors are row-major, so the program writes into
+// `scratch` and a one-op `contiguous` program copies it into the ORT buffer.
+struct strided_output {
+  size_t index;
+  migraphx::program to_standard;
+  std::string to_standard_output; // its "#output_" parameter name
+  migraphx::shape standard_shape;
+  void *scratch = nullptr;
+};
+
 struct hipep_mgx_program {
   migraphx::program program;
   // With offload_copy=false every graph output becomes a program parameter
@@ -29,6 +42,12 @@ struct hipep_mgx_program {
   std::vector<std::string> output_params;
   std::vector<migraphx::shape> output_shapes;
   migraphx::program_parameter_shapes param_shapes;
+  std::vector<strided_output> strided;
+
+  ~hipep_mgx_program() {
+    for (auto &s : strided)
+      (void)hipFree(s.scratch);
+  }
 };
 
 namespace {
@@ -68,6 +87,38 @@ long output_index(const std::string &name) {
   return std::stol(digits);
 }
 
+migraphx::compile_options gpu_options() {
+  migraphx::compile_options options;
+  // Bind ORT's device buffers directly; no host round trip.
+  options.set_offload_copy(false);
+  // Match the numerics of ORT's MIGraphX EP.
+  options.set_fast_math(false);
+  return options;
+}
+
+// Builds the copy from a strided output shape to its standard layout.
+void add_strided_output(hipep_mgx_program &p, size_t index) {
+  strided_output out{index, {}, {}, {}, nullptr};
+  auto mm = out.to_standard.get_main_module();
+  auto x = mm.add_parameter("x", p.output_shapes[index]);
+  auto y = mm.add_instruction(migraphx::operation("contiguous"),
+                              migraphx::instructions(x));
+  mm.add_return(migraphx::instructions(y));
+  out.to_standard.compile(migraphx::target("gpu"), gpu_options());
+  auto shapes = out.to_standard.get_parameter_shapes();
+  for (const char *name : shapes.names()) {
+    if (std::strstr(name, "#output_") != nullptr) {
+      out.to_standard_output = name;
+      out.standard_shape = shapes[name];
+    }
+  }
+  if (out.to_standard_output.empty())
+    throw std::runtime_error("contiguous program has no output parameter");
+  if (hipMalloc(&out.scratch, p.output_shapes[index].bytes()) != hipSuccess)
+    throw std::runtime_error("hipMalloc failed for a strided output");
+  p.strided.push_back(std::move(out));
+}
+
 } // namespace
 
 extern "C" {
@@ -91,14 +142,9 @@ hipep_mgx_compile(const char *model_path, size_t num_inputs,
     }
     auto program = migraphx::parse_onnx(model_path, onnx_options);
 
-    migraphx::compile_options compile_options;
-    // Bind ORT's device buffers directly; no host round trip.
-    compile_options.set_offload_copy(false);
-    // Match the numerics of ORT's MIGraphX EP.
-    compile_options.set_fast_math(false);
-    program.compile(migraphx::target("gpu"), compile_options);
+    program.compile(migraphx::target("gpu"), gpu_options());
 
-    auto result = new hipep_mgx_program{std::move(program), {}, {}, {}};
+    auto result = new hipep_mgx_program{std::move(program), {}, {}, {}, {}};
     result->param_shapes = result->program.get_parameter_shapes();
     std::vector<std::pair<long, std::string>> outputs;
     for (const char *name : result->param_shapes.names()) {
@@ -117,6 +163,15 @@ hipep_mgx_compile(const char *model_path, size_t num_inputs,
       result->output_params.push_back(outputs[i].second);
       result->output_shapes.push_back(
           result->param_shapes[outputs[i].second.c_str()]);
+    }
+    try {
+      for (size_t i = 0; i < result->output_shapes.size(); ++i) {
+        if (!result->output_shapes[i].standard())
+          add_strided_output(*result, i);
+      }
+    } catch (...) {
+      delete result;
+      throw;
     }
     *out_program = result;
     return 0;
@@ -168,14 +223,27 @@ HIPEP_MGX_EXPORT int hipep_mgx_run(hipep_mgx_program *program,
                  migraphx::argument(program->param_shapes[input_names[i]],
                                     input_data[i]));
     }
+    std::vector<void *> buffers(output_data, output_data + num_outputs);
+    for (const auto &s : program->strided)
+      buffers[s.index] = s.scratch;
     for (size_t i = 0; i < num_outputs; ++i) {
       params.add(program->output_params[i].c_str(),
-                 migraphx::argument(program->output_shapes[i], output_data[i]));
+                 migraphx::argument(program->output_shapes[i], buffers[i]));
     }
     program->program.eval(params);
     // eval() only enqueues on MIGraphX's own queue; the EP is not stream-aware,
-    // so ORT reads the outputs as soon as Compute returns.
+    // so ORT reads the outputs as soon as Compute returns. Each program has its
+    // own queue, so finish before the strided copies read the scratch buffers.
     program->program.experimental_get_context().finish();
+    for (auto &s : program->strided) {
+      migraphx::program_parameters copy;
+      copy.add("x",
+               migraphx::argument(program->output_shapes[s.index], s.scratch));
+      copy.add(s.to_standard_output.c_str(),
+               migraphx::argument(s.standard_shape, output_data[s.index]));
+      s.to_standard.eval(copy);
+      s.to_standard.experimental_get_context().finish();
+    }
     return 0;
   } catch (...) {
     set_error(err, err_size, describe_current_exception("MIGraphX run"));
