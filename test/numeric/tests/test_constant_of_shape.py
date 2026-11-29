@@ -6,11 +6,11 @@
 """Numeric checks for onnx.ConstantOfShape against the ORT CPU reference."""
 
 import numpy as np
+import onnxruntime as ort
 import pytest
-from onnx import TensorProto, helper, numpy_helper
-
 from framework.comparator import compare_outputs
 from framework.onnx_utils import make_model_from_nodes, np_to_onnx_type
+from onnx import TensorProto, helper, numpy_helper
 
 _FLT_MIN = float(np.finfo(np.float32).min)
 
@@ -25,6 +25,31 @@ def _fill_node(value, dtype):
 
 
 class TestConstantOfShape:
+    def test_dynamic_int64_fill_cumsum_repeated_shapes(self, model_runner):
+        """Fill an internal dynamic buffer before scanning it on each run."""
+        x = helper.make_tensor_value_info("X", TensorProto.INT64, ["B", "S"])
+        y = helper.make_tensor_value_info("Y", TensorProto.INT64, ["B", "S"])
+        axis = numpy_helper.from_array(np.array(1, dtype=np.int64), "axis")
+        nodes = [
+            helper.make_node("Shape", ["X"], ["shape"]),
+            _fill_node(1, np.int64),
+            helper.make_node("CumSum", ["fill", "axis"], ["Y"]),
+        ]
+        model = make_model_from_nodes(nodes, [x], [y], initializers=[axis])
+        model.ir_version = 9
+        path = model_runner._next_subdir() / "model.onnx"
+        path.write_bytes(model.SerializeToString())
+        session = model_runner.backend.create_session(str(path))
+        reference = ort.InferenceSession(str(path), providers=["CPUExecutionProvider"])
+
+        for sequence_length in (16, 17):
+            feed = {"X": np.zeros((1, sequence_length), dtype=np.int64)}
+            actual = session.run(None, feed)[0]
+            expected = np.arange(1, sequence_length + 1, dtype=np.int64)[None, :]
+            np.testing.assert_array_equal(reference.run(None, feed)[0], expected)
+            np.testing.assert_array_equal(actual, expected)
+            assert actual.dtype == np.int64
+
     @pytest.mark.parametrize("value", [2.5, _FLT_MIN])
     def test_dynamic_shape_add(self, model_runner, value):
         """A runtime-shaped fill consumed by a non-Where op.
