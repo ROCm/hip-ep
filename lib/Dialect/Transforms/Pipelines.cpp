@@ -453,6 +453,11 @@ void mlir::hip::buildOnnxToHipPipelineHead(OpPassManager &pm,
   // outlining there.
   pm.addNestedPass<func::FuncOp>(createFoldBatchNormPass());
 
+  // Concat lowering builds a channel stack with insert_slice. A transpose that
+  // reads such a stack composes with a view of its source. Runs in the same
+  // head, before any rocMLIR fusion sees the transpose.
+  pm.addNestedPass<func::FuncOp>(createFoldSliceStackTransposePass());
+
   // Plugin slot: AfterConvertOnnxToHip. The most common slot for
   // vendor lowerings of `onnx.Custom` ops or vendor-specific hip.*
   // canonicalisations. This is the supported plugin boundary for emitting

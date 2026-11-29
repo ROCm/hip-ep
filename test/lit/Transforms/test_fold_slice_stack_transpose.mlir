@@ -1,0 +1,113 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+// Licensed under the MIT License.
+
+// RUN: hip-mlir-opt %s --hip-fold-slice-stack-transpose --canonicalize | FileCheck %s --check-prefix=FOLD
+// RUN: hip-mlir-opt %s --hip-fold-slice-stack-transpose | FileCheck %s --check-prefix=KEEP
+
+// What this file tests
+// --------------------
+// hip-fold-slice-stack-transpose: a hip.transpose of an insert_slice stack of
+// unit-expanded chunks of one source becomes one hip.transpose of the source,
+// with the chunk axis split into {count, chunk} and the permutation composed.
+// See lib/Dialect/Transforms/FoldSliceStackTranspose.cpp.
+
+module {
+  // --------------------------------------------------------------------------
+  // Positive: two chunks of 3 channels taken from a 6-channel source, stacked
+  // at dim 2. The stacked tensor is [1,3,2,4,5]. Permutation [0,3,4,2,1] gives
+  // [1,4,5,2,3]. Splitting the channel axis into {2,3} and composing the
+  // permutation gives [0,3,4,1,2] on [1,2,3,4,5]. The slices, expansions and
+  // inserts are dead afterwards.
+  // --------------------------------------------------------------------------
+  // FOLD-LABEL: func.func @fold_channel_stack
+  // FOLD-NOT:     tensor.insert_slice
+  // FOLD-NOT:     tensor.extract_slice
+  // FOLD:         %[[X:.*]] = tensor.expand_shape %arg1 {{\[\[0\], \[1, 2\], \[3\], \[4\]\]}} output_shape [1, 2, 3, 4, 5] : tensor<1x6x4x5xf32> into tensor<1x2x3x4x5xf32>
+  // FOLD:         hip.transpose(%arg0) ins(%[[X]] : tensor<1x2x3x4x5xf32>)
+  // FOLD-SAME:    {perm = [0, 3, 4, 1, 2]}
+  // FOLD-NOT:     hip.transpose
+  // FOLD:         return
+  func.func @fold_channel_stack(%ctx: !hip.context,
+                                %y: tensor<1x6x4x5xf32>)
+      -> tensor<1x4x5x2x3xf32> {
+    %p0 = tensor.extract_slice %y[0, 0, 0, 0] [1, 3, 4, 5] [1, 1, 1, 1]
+        : tensor<1x6x4x5xf32> to tensor<1x3x4x5xf32>
+    %e0 = tensor.expand_shape %p0 [[0], [1], [2, 3], [4]] output_shape [1, 3, 1, 4, 5]
+        : tensor<1x3x4x5xf32> into tensor<1x3x1x4x5xf32>
+    %p1 = tensor.extract_slice %y[0, 3, 0, 0] [1, 3, 4, 5] [1, 1, 1, 1]
+        : tensor<1x6x4x5xf32> to tensor<1x3x4x5xf32>
+    %e1 = tensor.expand_shape %p1 [[0], [1], [2, 3], [4]] output_shape [1, 3, 1, 4, 5]
+        : tensor<1x3x4x5xf32> into tensor<1x3x1x4x5xf32>
+    %stack = tensor.empty() : tensor<1x3x2x4x5xf32>
+    %s0 = tensor.insert_slice %e0 into %stack[0, 0, 0, 0, 0] [1, 3, 1, 4, 5] [1, 1, 1, 1, 1]
+        : tensor<1x3x1x4x5xf32> into tensor<1x3x2x4x5xf32>
+    %s1 = tensor.insert_slice %e1 into %s0[0, 0, 1, 0, 0] [1, 3, 1, 4, 5] [1, 1, 1, 1, 1]
+        : tensor<1x3x1x4x5xf32> into tensor<1x3x2x4x5xf32>
+    %out = tensor.empty() : tensor<1x4x5x2x3xf32>
+    %t = hip.transpose(%ctx) ins(%s1 : tensor<1x3x2x4x5xf32>)
+                             outs(%out : tensor<1x4x5x2x3xf32>)
+                             {perm = [0, 3, 4, 2, 1]} : tensor<1x4x5x2x3xf32>
+    return %t : tensor<1x4x5x2x3xf32>
+  }
+
+  // --------------------------------------------------------------------------
+  // Negative: the two pieces come from different tensors. The stack is not a
+  // view of one source, so the pattern must not fire.
+  // --------------------------------------------------------------------------
+  // KEEP-LABEL: func.func @keep_two_sources
+  // KEEP:         tensor.insert_slice
+  // KEEP:         hip.transpose
+  func.func @keep_two_sources(%ctx: !hip.context,
+                              %y: tensor<1x6x4x5xf32>,
+                              %z: tensor<1x6x4x5xf32>)
+      -> tensor<1x4x5x2x3xf32> {
+    %p0 = tensor.extract_slice %y[0, 0, 0, 0] [1, 3, 4, 5] [1, 1, 1, 1]
+        : tensor<1x6x4x5xf32> to tensor<1x3x4x5xf32>
+    %e0 = tensor.expand_shape %p0 [[0], [1], [2, 3], [4]] output_shape [1, 3, 1, 4, 5]
+        : tensor<1x3x4x5xf32> into tensor<1x3x1x4x5xf32>
+    %p1 = tensor.extract_slice %z[0, 3, 0, 0] [1, 3, 4, 5] [1, 1, 1, 1]
+        : tensor<1x6x4x5xf32> to tensor<1x3x4x5xf32>
+    %e1 = tensor.expand_shape %p1 [[0], [1], [2, 3], [4]] output_shape [1, 3, 1, 4, 5]
+        : tensor<1x3x4x5xf32> into tensor<1x3x1x4x5xf32>
+    %stack = tensor.empty() : tensor<1x3x2x4x5xf32>
+    %s0 = tensor.insert_slice %e0 into %stack[0, 0, 0, 0, 0] [1, 3, 1, 4, 5] [1, 1, 1, 1, 1]
+        : tensor<1x3x1x4x5xf32> into tensor<1x3x2x4x5xf32>
+    %s1 = tensor.insert_slice %e1 into %s0[0, 0, 1, 0, 0] [1, 3, 1, 4, 5] [1, 1, 1, 1, 1]
+        : tensor<1x3x1x4x5xf32> into tensor<1x3x2x4x5xf32>
+    %out = tensor.empty() : tensor<1x4x5x2x3xf32>
+    %t = hip.transpose(%ctx) ins(%s1 : tensor<1x3x2x4x5xf32>)
+                             outs(%out : tensor<1x4x5x2x3xf32>)
+                             {perm = [0, 3, 4, 2, 1]} : tensor<1x4x5x2x3xf32>
+    return %t : tensor<1x4x5x2x3xf32>
+  }
+
+  // --------------------------------------------------------------------------
+  // Negative: piece 0 reads the second chunk and piece 1 reads the first. The
+  // slices do not tile the source in piece order, so the stack is not a view.
+  // --------------------------------------------------------------------------
+  // KEEP-LABEL: func.func @keep_reordered_chunks
+  // KEEP:         tensor.insert_slice
+  // KEEP:         hip.transpose
+  func.func @keep_reordered_chunks(%ctx: !hip.context,
+                                   %y: tensor<1x6x4x5xf32>)
+      -> tensor<1x4x5x2x3xf32> {
+    %p0 = tensor.extract_slice %y[0, 3, 0, 0] [1, 3, 4, 5] [1, 1, 1, 1]
+        : tensor<1x6x4x5xf32> to tensor<1x3x4x5xf32>
+    %e0 = tensor.expand_shape %p0 [[0], [1], [2, 3], [4]] output_shape [1, 3, 1, 4, 5]
+        : tensor<1x3x4x5xf32> into tensor<1x3x1x4x5xf32>
+    %p1 = tensor.extract_slice %y[0, 0, 0, 0] [1, 3, 4, 5] [1, 1, 1, 1]
+        : tensor<1x6x4x5xf32> to tensor<1x3x4x5xf32>
+    %e1 = tensor.expand_shape %p1 [[0], [1], [2, 3], [4]] output_shape [1, 3, 1, 4, 5]
+        : tensor<1x3x4x5xf32> into tensor<1x3x1x4x5xf32>
+    %stack = tensor.empty() : tensor<1x3x2x4x5xf32>
+    %s0 = tensor.insert_slice %e0 into %stack[0, 0, 0, 0, 0] [1, 3, 1, 4, 5] [1, 1, 1, 1, 1]
+        : tensor<1x3x1x4x5xf32> into tensor<1x3x2x4x5xf32>
+    %s1 = tensor.insert_slice %e1 into %s0[0, 0, 1, 0, 0] [1, 3, 1, 4, 5] [1, 1, 1, 1, 1]
+        : tensor<1x3x1x4x5xf32> into tensor<1x3x2x4x5xf32>
+    %out = tensor.empty() : tensor<1x4x5x2x3xf32>
+    %t = hip.transpose(%ctx) ins(%s1 : tensor<1x3x2x4x5xf32>)
+                             outs(%out : tensor<1x4x5x2x3xf32>)
+                             {perm = [0, 3, 4, 2, 1]} : tensor<1x4x5x2x3xf32>
+    return %t : tensor<1x4x5x2x3xf32>
+  }
+}

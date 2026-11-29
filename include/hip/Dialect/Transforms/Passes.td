@@ -432,6 +432,25 @@ def FoldBatchNormPass
   }];
 }
 
+def FoldSliceStackTransposePass
+    : Pass<"hip-fold-slice-stack-transpose", "mlir::func::FuncOp"> {
+  let summary = "Express a concat of slices of one tensor as a transpose of a view of that tensor";
+  let description = [{
+    A stack built by a `tensor.insert_slice` chain, where every piece is a
+    unit-expanded chunk of one source tensor along one axis and the chunks tile
+    that axis in order, is a view of the source with the axis split into
+    `{count, chunk}`, permuted so the count sits at the stack dimension. When
+    the stack is read by a `hip.transpose`, the stack is replaced by
+    `expand_shape` of the source followed by a `hip.transpose`. The transpose
+    canonicalization then composes it with the consumer, and the slices,
+    expansions and inserts are removed when unused.
+
+    The stack must have no readers other than the next insert, and it must be
+    read by a `hip.transpose`. Stacks from several sources, unequal chunks,
+    non-unit strides, and dynamic shapes are left unchanged.
+  }];
+}
+
 def ForwardConcatSlotsPass : Pass<"hip-forward-concat-slots", "mlir::func::FuncOp"> {
   let summary = "Write a packed concat slot in place and share it with its readers";
   let description = [{
