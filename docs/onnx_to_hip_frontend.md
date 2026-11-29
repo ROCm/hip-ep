@@ -161,7 +161,7 @@ runtime coverage.
 
 | ONNX | HIP | Backend |
 |---|---|---|
-| `Softmax` | `hip.miopen.softmax` | `hip_softmax_typed`, custom HIP kernel. Last axis only (normalized `axis == rank-1`); a missing `axis` is accepted for rank 2 only, where the opset defaults agree. f16/f32; the kernel also takes bf16, but the MorphiZen importer maps ONNX BFLOAT16 to f32 today |
+| `Softmax` | `hip.miopen.softmax` | `hip_softmax_typed`, custom HIP kernel. Any axis for imported schema 13+ at rank 8 or below; the last-axis and trailing-singleton cases do not need transposes and have no rank limit. The ORT bridge records `onnx.since_version` and materializes the schema-specific default axis. The converter swaps a non-last axis with the last dimension before Softmax and swaps back afterward. Static trailing singleton dimensions instead use collapse/expand reshapes, which also preserve older flatten-from-axis semantics. Dynamic dimensions are supported. Other non-last axes remain unsupported for older or unknown schemas; a missing axis with unknown schema requires rank 2. f16/f32; the kernel also takes bf16, but the MorphiZen importer maps ONNX BFLOAT16 to f32 today |
 
 ### Element-wise Tensor Ops
 

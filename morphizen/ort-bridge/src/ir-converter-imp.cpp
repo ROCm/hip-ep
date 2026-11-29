@@ -657,6 +657,7 @@ OrtStatus *IRConverterImp::convert_graph_nodes(morphizen::Graph &graph) const {
                                               api_node_attributes.size()));
 
     bool has_coordinate_transformation_mode = false;
+    bool has_axis = false;
     for (const OrtOpAttr *attr : api_node_attributes) {
       const char *attr_name = nullptr;
       OrtOpAttrType attr_type = OrtOpAttrType::ORT_OP_ATTR_UNDEFINED;
@@ -664,6 +665,8 @@ OrtStatus *IRConverterImp::convert_graph_nodes(morphizen::Graph &graph) const {
       throw_if_error(ort_api.OpAttr_GetType(attr, &attr_type));
       if (std::string_view(attr_name) == "coordinate_transformation_mode")
         has_coordinate_transformation_mode = true;
+      if (std::string_view(attr_name) == "axis")
+        has_axis = true;
       MY_LOG(3) << "Processing attribute: " << attr_name
                 << " with type: " << static_cast<int>(attr_type);
       switch (attr_type) {
@@ -743,6 +746,18 @@ OrtStatus *IRConverterImp::convert_graph_nodes(morphizen::Graph &graph) const {
             "Unsupported attribute type encountered during conversion");
       }
       }
+    }
+
+    // Softmax-13 normalizes one axis; older schemas flatten from that axis.
+    // Preserve the schema version so the compiler can distinguish them.
+    if (std::string_view(op_type) == "Softmax" &&
+        (domain == nullptr || domain[0] == '\0' ||
+         std::string_view(domain) == "ai.onnx")) {
+      int since_version = 0;
+      throw_if_error(ort_api.Node_GetSinceVersion(node, &since_version));
+      attrs_builder.add("onnx.since_version", int64_t(since_version));
+      if (!has_axis)
+        attrs_builder.add("axis", int64_t(since_version >= 13 ? -1 : 1));
     }
 
     // RoiAlign-10 has no coordinate_transformation_mode and samples like
