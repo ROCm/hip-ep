@@ -597,10 +597,18 @@ jobs:
 
           # Cosine, max |diff| and (for 1000-class outputs) top-1 agreement of
           # every fp32 output in $epDir against the CPU dump.
+          # .NET resolves relative paths against the process directory, not
+          # Push-Location, so build absolute paths.
           function Compare-Dump($epDir, $cpuDir) {
+            $epDir = Join-Path (Get-Location).Path $epDir
+            $cpuDir = Join-Path (Get-Location).Path $cpuDir
             $worst = 1.0; $maxAbs = 0.0; $top1 = 'n/a'
-            foreach ($f in Get-ChildItem "$cpuDir\*_fp32.bin") {
-              $a = [IO.File]::ReadAllBytes("$epDir\$($f.Name)")
+            $files = @(Get-ChildItem "$cpuDir\*_fp32.bin")
+            if ($files.Count -eq 0) { Write-Host "[ERROR] no fp32 outputs in $cpuDir"; $worst = [double]::NaN }
+            foreach ($f in $files) {
+              $epFile = Join-Path $epDir $f.Name
+              if (-not (Test-Path $epFile)) { Write-Host "[ERROR] missing $epFile"; $worst = [double]::NaN; continue }
+              $a = [IO.File]::ReadAllBytes($epFile)
               $b = [IO.File]::ReadAllBytes($f.FullName)
               $n = $b.Length / 4
               $x = New-Object float[] $n; [Buffer]::BlockCopy($a, 0, $x, 0, $a.Length)
@@ -612,6 +620,7 @@ jobs:
                 if ($x[$i] -gt $x[$ix]) { $ix = $i }; if ($y[$i] -gt $y[$iy]) { $iy = $i }
               }
               $cos = if ($nx -gt 0 -and $ny -gt 0) { $dot / [Math]::Sqrt($nx * $ny) } else { [double]($nx -eq $ny) }
+              Write-Host ("  {0}: {1} values, cosine={2:F6}, max|diff|={3:G4}" -f $f.Name, $n, $cos, $maxAbs)
               if ([double]::IsNaN($cos) -or $cos -lt $worst) { $worst = $cos }  # keep NaN
               if ($n -eq 1000) { $top1 = "$($ix -eq $iy)" }
             }
