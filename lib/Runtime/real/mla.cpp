@@ -32,6 +32,7 @@
 #include <hip/hip_runtime.h>
 #include <hipblaslt/hipblaslt.h>
 
+#include <algorithm>
 #include <array>
 #include <cstdio>
 #include <mutex>
@@ -260,31 +261,22 @@ int ensure_scratch(RuntimeState *state, size_t bytes) {
   return 0;
 }
 
-// Valid cache rows for prefill, which needs them on the host. One length
-// for all batches, as the fused prefill requires.
-int64_t valid_rows(RuntimeState *state, hipStream_t stream,
-                   const void *kv_seqlen, const void *seqlens, int64_t B) {
-  const int32_t pre = gqa_read_seqlens_k(state, stream, seqlens, B);
-  if (pre >= 0)
-    return static_cast<int64_t>(pre) + 1;
-  if (B == 1)
-    return -1;
-  std::vector<int64_t> lengths(static_cast<size_t>(B));
-  if (hipMemcpyAsync(lengths.data(), kv_seqlen, lengths.size() * 8,
+// Valid cache rows of each batch for prefill, which expands them on the host.
+int valid_rows(RuntimeState *state, hipStream_t stream, const void *kv_seqlen,
+               const void *seqlens, int64_t B, std::vector<int64_t> &rows) {
+  rows.assign(static_cast<size_t>(B), 0);
+  if (B == 1) {
+    const int32_t pre = gqa_read_seqlens_k(state, stream, seqlens, B);
+    if (pre < 0)
+      return -1;
+    rows[0] = static_cast<int64_t>(pre) + 1;
+    return 0;
+  }
+  if (hipMemcpyAsync(rows.data(), kv_seqlen, rows.size() * sizeof(int64_t),
                      hipMemcpyDeviceToHost, stream) != hipSuccess ||
       hipStreamSynchronize(stream) != hipSuccess)
     return -1;
-  for (int64_t b = 1; b < B; ++b) {
-    if (lengths[static_cast<size_t>(b)] != lengths[0]) {
-      fprintf(stderr,
-              "wrap_mla_attention: prefill needs one kv_seqlen for all "
-              "batches (batch %lld has %lld, batch 0 has %lld)\n",
-              (long long)b, (long long)lengths[static_cast<size_t>(b)],
-              (long long)lengths[0]);
-      return -1;
-    }
-  }
-  return lengths[0];
+  return 0;
 }
 
 int prepare_weights(MlaState *ms, hipStream_t stream, const void *k_b,
@@ -407,7 +399,7 @@ int wrap_mla_attention(RuntimeState *state, int op_state_slot, void *query,
                        output, H * dv, dv, H);
   }
 
-  // Prefill: K [B, H, T, dn + R] and V [B, H, T, dv] in scratch.
+  // Prefill: K [B, H, Tv, dn + R] and V [B, H, Tv, dv] in scratch.
   if (dv != dq) {
     fprintf(stderr,
             "wrap_mla_attention: prefill needs v_dim == qk_nope_dim + "
@@ -416,35 +408,54 @@ int wrap_mla_attention(RuntimeState *state, int op_state_slot, void *query,
     return -1;
   }
   // Only the first Tv rows of a cache buffer are expanded.
-  const int64_t Tv =
-      seqlens ? valid_rows(state, stream, kv_seqlen, seqlens, B) : T;
-  if (Tv < S || Tv > T) {
-    fprintf(stderr,
-            "wrap_mla_attention: %lld valid cache rows for %lld queries in a "
-            "%lld-row cache\n",
-            (long long)Tv, (long long)S, (long long)T);
+  std::vector<int64_t> rows(static_cast<size_t>(B), T);
+  if (seqlens && valid_rows(state, stream, kv_seqlen, seqlens, B, rows) != 0)
     return -1;
+  int64_t max_rows = 0;
+  bool uniform = true;
+  for (int64_t b = 0; b < B; ++b) {
+    const int64_t Tv = rows[static_cast<size_t>(b)];
+    if (Tv < S || Tv > T) {
+      fprintf(stderr,
+              "wrap_mla_attention: %lld valid cache rows for %lld queries in "
+              "a %lld-row cache (batch %lld)\n",
+              (long long)Tv, (long long)S, (long long)T, (long long)b);
+      return -1;
+    }
+    max_rows = std::max(max_rows, Tv);
+    uniform = uniform && Tv == rows[0];
   }
-  const size_t k_bytes = static_cast<size_t>(B * H * Tv * dq) * 2;
+  // Batches attend together when they share Tv, else one at a time over the
+  // same scratch (the stream orders the reuse).
+  const int64_t group = uniform ? B : 1;
+  const size_t k_bytes = static_cast<size_t>(group * H * max_rows * dq) * 2;
   if (ensure_scratch(state, 2 * k_bytes) != 0)
     return -1;
   char *K = static_cast<char *>(state->mla_scratch);
   char *V = K + k_bytes;
-  for (int64_t b = 0; b < B; ++b) {
-    const char *c_b = cache_c + 2 * b * T * dl;
-    char *K_b = K + 2 * b * H * Tv * dq;
-    char *V_b = V + 2 * b * H * Tv * dv;
-    if (project_out(state, ms, stream, ms->wk, Tv, dn, L, c_b, dl, 0, K_b, dq,
-                    Tv * dq, H) != 0 ||
-        gemm(state, ms, stream, Tv, R, R, c_b + 2 * L, dl, 0, ms->identity, R,
-             0, false, K_b + 2 * dn, dq, Tv * dq, H) != 0 ||
-        project_out(state, ms, stream, ms->wv, Tv, dv, L, c_b, dl, 0, V_b, dv,
-                    Tv * dv, H) != 0)
+  for (int64_t b0 = 0; b0 < B; b0 += group) {
+    const int64_t Tv = rows[static_cast<size_t>(b0)];
+    for (int64_t i = 0; i < group; ++i) {
+      const char *c_b = cache_c + 2 * (b0 + i) * T * dl;
+      char *K_b = K + 2 * i * H * Tv * dq;
+      char *V_b = V + 2 * i * H * Tv * dv;
+      if (project_out(state, ms, stream, ms->wk, Tv, dn, L, c_b, dl, 0, K_b, dq,
+                      Tv * dq, H) != 0 ||
+          gemm(state, ms, stream, Tv, R, R, c_b + 2 * L, dl, 0, ms->identity, R,
+               0, false, K_b + 2 * dn, dq, Tv * dq, H) != 0 ||
+          project_out(state, ms, stream, ms->wv, Tv, dv, L, c_b, dl, 0, V_b, dv,
+                      Tv * dv, H) != 0)
+        return -1;
+    }
+    RUNTIME_DEBUG_LOG("[REAL] mla_attention prefill: B=%lld/%lld S=%lld "
+                      "T=%lld Tv=%lld\n",
+                      (long long)group, (long long)B, (long long)S,
+                      (long long)T, (long long)Tv);
+    const char *q_b = static_cast<const char *>(query) + 2 * b0 * S * H * dq;
+    char *o_b = static_cast<char *>(output) + 2 * b0 * S * H * dv;
+    if (gqa_attend_past(state, stream, q_b, K, V, nullptr, o_b, group, S, Tv, H,
+                        H, dq, scale, ms->attend_cache) != 0)
       return -1;
   }
-  RUNTIME_DEBUG_LOG("[REAL] mla_attention prefill: B=%lld S=%lld T=%lld "
-                    "Tv=%lld\n",
-                    (long long)B, (long long)S, (long long)T, (long long)Tv);
-  return gqa_attend_past(state, stream, query, K, V, nullptr, output, B, S, Tv,
-                         H, H, dq, scale, ms->attend_cache);
+  return 0;
 }

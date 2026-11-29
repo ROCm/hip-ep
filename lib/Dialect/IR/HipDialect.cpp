@@ -4918,6 +4918,9 @@ LogicalResult MlaAttentionOp::verify() {
   const int64_t block = getBlockSize();
   if (heads <= 0 || lat <= 0 || nope <= 0 || rope <= 0 || dv <= 0)
     return emitOpError("num_heads and every head dim must be positive");
+  if (dv != nope + rope)
+    return emitOpError("v_dim must equal qk_nope_dim + qk_rope_dim (prefill "
+                       "attends with one head dim)");
   if (block < 0 || (block > 0 && lat % block != 0))
     return emitOpError("block_size must be 0 or divide kv_lora_rank");
 

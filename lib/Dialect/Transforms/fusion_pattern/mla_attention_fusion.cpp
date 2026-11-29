@@ -238,6 +238,10 @@ struct MlaAttentionFusion
       return rewriter.notifyMatchFailure(attn, "query/output not fp16");
     const int64_t dq = kType.getDimSize(3);
     const int64_t dv = vType.getDimSize(3);
+    // Prefill attends over the expanded keys and values with one head dim.
+    if (dv != dq)
+      return rewriter.notifyMatchFailure(attn, "needs v_dim == qk_nope_dim + "
+                                               "qk_rope_dim");
 
     // K = insert_slice(rope part, insert_slice(nope part, tensor.empty)).
     Value k4 = bshdOf(attn.getKey());

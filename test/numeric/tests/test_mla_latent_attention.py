@@ -12,7 +12,8 @@ broadcast over heads) and runs a causal onnx.Attention bounded by
 nonpad_kv_seqlen. hip-ep rewrites that into hip.mla_attention, which expands
 for prefill and moves the query into the latent space for decode, so the
 cases cover a first prefill, a chunked prefill over a past, and decode
-steps at short and long cache lengths.
+steps at short and long cache lengths, plus a batch of two sequences with
+different valid lengths.
 
 Geometry: H = 32, kv_lora_rank = 256, qk_rope = 64, qk_nope = 64, v = 128;
 up-projections as int4 MatMulNBits (block 128) or fp16 MatMul.
@@ -46,7 +47,7 @@ def _quantize_int4(w):
     return packed, scales.reshape(-1).astype(np.float16), deq
 
 
-def _make_model(rng, dense):
+def _make_model(rng, dense, batch=1):
     """One latent-cache attention layer: (q, c_norm, k_pe, past_k, mask) ->
     (o, present_k). The new rows go into the fixed past_k buffer at
     nonpad - S, nonpad = ReduceSum(mask), and the causal Attention reads the
@@ -118,16 +119,17 @@ def _make_model(rng, dense):
     ]
 
     f16 = TensorProto.FLOAT16
+    B = batch
     inputs = [
-        helper.make_tensor_value_info("q", f16, [1, "S", H * (NOPE + ROPE)]),
-        helper.make_tensor_value_info("c_norm", f16, [1, "S", LAT]),
-        helper.make_tensor_value_info("k_pe", f16, [1, "S", ROPE]),
-        helper.make_tensor_value_info("past_k", f16, [1, 1, "P", LAT + ROPE]),
-        helper.make_tensor_value_info("attention_mask", TensorProto.INT64, [1, "T"]),
+        helper.make_tensor_value_info("q", f16, [B, "S", H * (NOPE + ROPE)]),
+        helper.make_tensor_value_info("c_norm", f16, [B, "S", LAT]),
+        helper.make_tensor_value_info("k_pe", f16, [B, "S", ROPE]),
+        helper.make_tensor_value_info("past_k", f16, [B, 1, "P", LAT + ROPE]),
+        helper.make_tensor_value_info("attention_mask", TensorProto.INT64, [B, "T"]),
     ]
     outputs = [
-        helper.make_tensor_value_info("o", f16, [1, "S", H * DV]),
-        helper.make_tensor_value_info("present_k", f16, [1, 1, "P", LAT + ROPE]),
+        helper.make_tensor_value_info("o", f16, [B, "S", H * DV]),
+        helper.make_tensor_value_info("present_k", f16, [B, 1, "P", LAT + ROPE]),
     ]
     model = make_model_from_nodes(
         nodes,
@@ -168,6 +170,31 @@ class TestMlaLatentAttention:
         past_k[:, :, past:] *= 8
         past_k = past_k.astype(np.float16)
         mask = np.ones((1, past + seq), np.int64)
+        actual, expected = model_runner.run_sample(
+            model, [q, c_norm, k_pe, past_k, mask]
+        )
+        compare_outputs(actual, expected, atol=1e-2, rtol=1e-2, cos_threshold=0.999)
+
+    @pytest.mark.parametrize(
+        "pasts,seq,rows",
+        [((0, 96), 128, 384), ((200, 64), 37, 400), ((300, 511), 1, 700)],
+        ids=["prefill", "chunk", "decode"],
+    )
+    def test_ragged_batch(self, model_runner, pasts, seq, rows):
+        """Two sequences with their own valid lengths: prefill expands and
+        attends each over its own rows, decode reads per-batch lengths on the
+        device."""
+        rng = np.random.default_rng(7303)
+        model = _make_model(rng, dense=False, batch=2)
+        q = (rng.standard_normal((2, seq, H * (NOPE + ROPE))) * 0.5).astype(np.float16)
+        c_norm = rng.standard_normal((2, seq, LAT)).astype(np.float16)
+        k_pe = rng.standard_normal((2, seq, ROPE)).astype(np.float16)
+        past_k = rng.standard_normal((2, 1, rows, LAT + ROPE))
+        mask = np.zeros((2, max(pasts) + seq), np.int64)
+        for b, past in enumerate(pasts):
+            past_k[b, :, past:] *= 8
+            mask[b, : past + seq] = 1
+        past_k = past_k.astype(np.float16)
         actual, expected = model_runner.run_sample(
             model, [q, c_norm, k_pe, past_k, mask]
         )

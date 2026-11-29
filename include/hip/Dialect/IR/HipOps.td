@@ -4928,13 +4928,15 @@ def Hip_MlaAttentionOp : Hip_DpsOp_AutoReifyInfer<"mla_attention", "Output",
     K/V once and runs head_dim (qk_nope_dim + qk_rope_dim) attention, S == 1
     multiplies the queries into the latent space, attends over the cache
     directly (one KV head, head_dim kv_lora_rank + qk_rope_dim) and applies
-    v_b afterwards. Both orders compute the same function.
+    v_b afterwards. Both orders compute the same function. The expanded
+    attention uses one head dim, so v_dim must equal qk_nope_dim +
+    qk_rope_dim.
 
     `cache` is [B, 1, T, kv_lora_rank + qk_rope_dim] and holds exactly T
     valid rows unless `kv_seqlen` ([B] int64) is given: then the cache is a
     buffer whose first Tv = kv_seqlen[b] rows are valid (ONNX Attention's
-    nonpad_kv_seqlen) and T below means Tv. Prefill, and on wave64 devices
-    also decode, needs the same Tv for every batch.
+    nonpad_kv_seqlen) and T below means Tv. On wave64 devices decode needs
+    the same Tv for every batch.
 
     Query row i attends to cache rows 0 .. T - S + i.
 
