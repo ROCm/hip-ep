@@ -465,7 +465,7 @@ jobs:
       # memory reported (backend-mlir-compiler/test/migraphx_coexistence_check.py).
       - name: Run MIGraphX + HIP coexistence check (Python)
         if: ${{ !inputs.docs_only && always() }}
-        timeout-minutes: 30
+        timeout-minutes: 45
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Continue'
@@ -488,7 +488,8 @@ jobs:
           $env:PATH = "$bin;$env:PATH"
           Push-Location $bin
           & $py "$pkgRoot\models\migraphx_coexistence_check.py" --ep-lib "$bin\hipgpu.dll" `
-            --config "$pkgRoot\morphizen_config.json" --model "$pkgRoot\models\resnet50.onnx" --iterations 5
+            --config "$pkgRoot\morphizen_config.json" --model "$pkgRoot\models\resnet50.onnx" --iterations 6 `
+            --loop migraphx,hip,standalone --standalone-lib "$bin\amdgpu-ep.dll"
           $rc = $LASTEXITCODE
           Pop-Location
           exit $rc

@@ -10,8 +10,11 @@ GPU check for the MIGraphX backend (docs/design/migraphx-backend.md):
    of the same model live in one process and run alternately; both must match
    ORT CPU (cosine >= 0.999). Both backends load their own LLVM/COMGR-based
    runtimes, so this is where symbol or runtime clashes would show.
-2. Repeated create/run/destroy of MIGraphX sessions; reports the change in
-   process private memory between the first and last iteration.
+2. Repeated create/run/destroy of sessions for each backend in --loop
+   (hip-ep "migraphx" and "hip", and "standalone" = the umbrella EP's own
+   MIGraphX profile when --standalone-lib is given); reports process memory
+   growth per iteration after the first, so growth inside MIGraphX itself can
+   be told apart from growth in hip-ep.
 
 CPU fallback is disabled for every EP session.
 
@@ -40,6 +43,8 @@ def main():
     p.add_argument("--config", required=True)
     p.add_argument("--model", required=True)
     p.add_argument("--iterations", type=int, default=10)
+    p.add_argument("--loop", default="migraphx", help="comma-separated backends")
+    p.add_argument("--standalone-lib", help="amdgpu-ep library for 'standalone'")
     args = p.parse_args()
 
     ort.register_execution_provider_library("hipgpu", args.ep_lib)
@@ -52,12 +57,22 @@ def main():
     if not devices:
         sys.exit("no hip-ep device found")
 
+    standalone = []
+    if args.standalone_lib:
+        ort.register_execution_provider_library("amdgpu", args.standalone_lib)
+        standalone = [
+            d for d in ort.get_ep_devices() if d.ep_name == "AMDGPUExecutionProvider"
+        ]
+
     def session(backend):
         so = ort.SessionOptions()
         so.add_session_config_entry("session.disable_cpu_ep_fallback", "1")
-        so.add_provider_for_devices(
-            devices, {"config_file": args.config, "gpu_backend": backend}
-        )
+        if backend == "standalone":
+            so.add_provider_for_devices(standalone, {"profile": "migraphx"})
+        else:
+            so.add_provider_for_devices(
+                devices, {"config_file": args.config, "gpu_backend": backend}
+            )
         return ort.InferenceSession(args.model, sess_options=so)
 
     cpu = ort.InferenceSession(args.model, providers=["CPUExecutionProvider"])
@@ -75,19 +90,21 @@ def main():
     del hip, mgx
 
     proc = psutil.Process()
-    mem = []
-    for i in range(args.iterations):
-        s = session("migraphx")
-        c = cosine(s.run(None, {inp.name: x})[0], ref)
-        del s
-        info = proc.memory_info()  # "private" is Windows-only
-        mem.append(getattr(info, "private", info.rss) / 2**20)
-        print(f"create/destroy {i}: cosine={c:.6f} private={mem[-1]:.0f} MiB")
-        failed |= not c >= 0.999
-    print(
-        f"private memory growth {mem[0]:.0f} -> {mem[-1]:.0f} MiB "
-        f"({mem[-1] - mem[0]:+.0f} MiB over {args.iterations - 1} iterations)"
-    )
+    for backend in args.loop.split(","):
+        mem = []
+        for i in range(args.iterations):
+            s = session(backend)
+            c = cosine(s.run(None, {inp.name: x})[0], ref)
+            del s
+            info = proc.memory_info()  # "private" is Windows-only
+            mem.append(getattr(info, "private", info.rss) / 2**20)
+            print(f"{backend} create/destroy {i}: cosine={c:.6f} mem={mem[-1]:.0f} MiB")
+            failed |= not c >= 0.999
+        per_iter = (mem[-1] - mem[0]) / max(1, len(mem) - 1)
+        print(
+            f"{backend}: memory {mem[0]:.0f} -> {mem[-1]:.0f} MiB, "
+            f"{per_iter:+.1f} MiB per create/destroy after the first"
+        )
 
     print("FAILED" if failed else "PASSED")
     sys.exit(1 if failed else 0)
