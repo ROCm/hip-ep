@@ -119,11 +119,11 @@ struct MatMulNBitsOpLowering : public ConvertOpToLLVMPattern<MatMulNBitsOp> {
                                    zpElemSizeVal,
                                    scaleElemSizeVal};
     if (leader)
-      args.insert(args.begin() + 2,
-                  LLVM::ConstantOp::create(
-                      rewriter, loc, i32Type,
-                      rewriter.getI32IntegerAttr(
-                          static_cast<int32_t>(leader.getInt()))));
+      args.insert(
+          args.begin() + 2,
+          LLVM::ConstantOp::create(rewriter, loc, i32Type,
+                                   rewriter.getI32IntegerAttr(
+                                       static_cast<int32_t>(leader.getInt()))));
 
     LLVM::CallOp::create(rewriter, loc, *funcOp, args);
     rewriter.eraseOp(op);

@@ -31,13 +31,13 @@
 #include "hip/Dialect/IR/HipDialect.h"
 
 #include "gelu_fusion.hpp"
+#include "hc_dynamic_mix_fusion.hpp"
 #include "linear_attention_group_fold.hpp"
 #include "patch_embed_conv_to_gemm.hpp"
 #include "scaled_masked_softmax_fusion.hpp"
 #include "segment_attention_fusion.hpp"
 #include "swiglu_fusion.hpp"
 #include "vision_rotary_fusion.hpp"
-#include "hc_dynamic_mix_fusion.hpp"
 
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/PDL/IR/PDL.h"

@@ -1780,12 +1780,11 @@ int wrap_matmul_nbits(
 // keeps its int8 activation in its op state and the others read it instead of
 // quantizing again. -1 is wrap_matmul_nbits.
 int wrap_matmul_nbits_q(RuntimeState *state, int op_state_slot,
-                        int act_quant_leader_slot, const void *A,
-                        const void *B, const void *scales,
-                        const void *zero_points, const void *g_idx,
-                        const void *bias, void *output, int64_t M, int64_t N,
-                        int64_t K, int64_t batch_count, int64_t bits,
-                        int64_t block_size, int64_t elem_size,
+                        int act_quant_leader_slot, const void *A, const void *B,
+                        const void *scales, const void *zero_points,
+                        const void *g_idx, const void *bias, void *output,
+                        int64_t M, int64_t N, int64_t K, int64_t batch_count,
+                        int64_t bits, int64_t block_size, int64_t elem_size,
                         int64_t zp_elem_size, int64_t scale_elem_size);
 
 // Bitsandbytes FP4/NF4 weight dequant. Writes row-major [N, K] f32.

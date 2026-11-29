@@ -86,7 +86,8 @@ bool isLastAxisBand(mlir::tensor::ExtractSliceOp slice, mlir::Value src,
         return false;
       continue;
     }
-    auto dim = mlir::cast<mlir::Value>(sizes[a]).getDefiningOp<mlir::tensor::DimOp>();
+    auto dim =
+        mlir::cast<mlir::Value>(sizes[a]).getDefiningOp<mlir::tensor::DimOp>();
     if (!dim || dim.getSource() != src || dim.getConstantIndex() != a)
       return false;
   }
@@ -97,7 +98,8 @@ bool isLastAxisBand(mlir::tensor::ExtractSliceOp slice, mlir::Value src,
 /// which the rewrite re-reads from the streams; the dims go to `dims`.
 bool onlyUsedBy(mlir::Value v, mlir::Operation *user,
                 llvm::SmallVectorImpl<mlir::tensor::DimOp> &dims) {
-  const int64_t rank = mlir::cast<mlir::RankedTensorType>(v.getType()).getRank();
+  const int64_t rank =
+      mlir::cast<mlir::RankedTensorType>(v.getType()).getRank();
   bool seen = false;
   for (mlir::Operation *u : v.getUsers()) {
     if (u == user) {
@@ -135,7 +137,8 @@ struct HcDynamicMixFusion
     auto up = pre.getPreMix().getDefiningOp<mlir::hip::MatMulNBitsOp>();
     if (!isPlainInt4(up) || up.getN() != branches * hidden ||
         !onlyUsedBy(up->getResult(0), pre, dims))
-      return rewriter.notifyMatchFailure(pre, "gate is not an int4 up projection");
+      return rewriter.notifyMatchFailure(pre,
+                                         "gate is not an int4 up projection");
     const int64_t mix = up.getK(), blockSize = up.getBlockSize();
     auto swish = up.getA().getDefiningOp<mlir::hip::SwishOp>();
     if (!swish || swish.getAlpha().convertToDouble() != 1.0 ||
@@ -143,7 +146,8 @@ struct HcDynamicMixFusion
       return rewriter.notifyMatchFailure(pre, "up input is not swish");
     auto mul = swish.getInput().getDefiningOp<mlir::hip::MulOp>();
     if (!mul || !onlyUsedBy(mul->getResult(0), swish, dims))
-      return rewriter.notifyMatchFailure(pre, "swish input is not a scaling mul");
+      return rewriter.notifyMatchFailure(pre,
+                                         "swish input is not a scaling mul");
     mlir::Value scaled = mul.getLhs();
     std::optional<float> siluScale = scalarConstant(mul.getRhs());
     if (!siluScale) {
@@ -160,12 +164,14 @@ struct HcDynamicMixFusion
     if (!isPlainInt4(down) || down.getA() != x ||
         down.getN() != mix + branches || down.getK() != branches * hidden ||
         down.getBlockSize() != blockSize)
-      return rewriter.notifyMatchFailure(pre, "slice is not the down projection");
+      return rewriter.notifyMatchFailure(pre,
+                                         "slice is not the down projection");
     if (!isLastAxisBand(act, d, 0, mix))
       return rewriter.notifyMatchFailure(pre, "activation slice is not [:mix]");
     // The down projection may otherwise feed only the gate slice and dims.
     mlir::tensor::ExtractSliceOp gate;
-    const int64_t dRank = mlir::cast<mlir::RankedTensorType>(d.getType()).getRank();
+    const int64_t dRank =
+        mlir::cast<mlir::RankedTensorType>(d.getType()).getRank();
     for (mlir::Operation *user : d.getUsers()) {
       if (user == act)
         continue;
@@ -178,7 +184,8 @@ struct HcDynamicMixFusion
       }
       auto slice = mlir::dyn_cast<mlir::tensor::ExtractSliceOp>(user);
       if (!slice || gate || !isLastAxisBand(slice, d, mix, branches))
-        return rewriter.notifyMatchFailure(pre, "down projection has other users");
+        return rewriter.notifyMatchFailure(pre,
+                                           "down projection has other users");
       gate = slice;
     }
     if (!gate)
@@ -203,11 +210,12 @@ struct HcDynamicMixFusion
     auto initOf = [&](int64_t last) {
       llvm::SmallVector<mlir::OpFoldResult> sizes;
       for (int64_t a = 0; a + 1 < xType.getRank(); ++a)
-        sizes.push_back(
-            xType.isDynamicDim(a)
-                ? mlir::OpFoldResult(
-                      mlir::tensor::DimOp::create(rewriter, loc, x, a).getResult())
-                : mlir::OpFoldResult(rewriter.getIndexAttr(xType.getDimSize(a))));
+        sizes.push_back(xType.isDynamicDim(a)
+                            ? mlir::OpFoldResult(mlir::tensor::DimOp::create(
+                                                     rewriter, loc, x, a)
+                                                     .getResult())
+                            : mlir::OpFoldResult(
+                                  rewriter.getIndexAttr(xType.getDimSize(a))));
       sizes.push_back(rewriter.getIndexAttr(last));
       return mlir::tensor::EmptyOp::create(rewriter, loc, sizes,
                                            xType.getElementType())
@@ -219,16 +227,19 @@ struct HcDynamicMixFusion
         rewriter, loc, mlir::TypeRange{mixedInit.getType(), gateInit.getType()},
         pre->getOperand(0), x, down.getB(), down.getScales(), up.getB(),
         up.getScales(), mlir::ValueRange{mixedInit, gateInit},
-        rewriter.getI64IntegerAttr(branches), rewriter.getI64IntegerAttr(hidden),
-        rewriter.getI64IntegerAttr(mix), rewriter.getI64IntegerAttr(blockSize),
+        rewriter.getI64IntegerAttr(branches),
+        rewriter.getI64IntegerAttr(hidden), rewriter.getI64IntegerAttr(mix),
+        rewriter.getI64IntegerAttr(blockSize),
         rewriter.getF32FloatAttr(*siluScale), pre.getReductionScaleAttr());
     auto castTo = [&](mlir::Value v, mlir::Type t) -> mlir::Value {
       return v.getType() == t
                  ? v
-                 : mlir::tensor::CastOp::create(rewriter, loc, t, v).getResult();
+                 : mlir::tensor::CastOp::create(rewriter, loc, t, v)
+                       .getResult();
     };
     mlir::Value gateOut = castTo(fused->getResult(1), gate.getType());
-    mlir::Value mixedOut = castTo(fused->getResult(0), pre.getResult(0).getType());
+    mlir::Value mixedOut =
+        castTo(fused->getResult(0), pre.getResult(0).getType());
     rewriter.replaceOp(gate, gateOut);
     rewriter.replaceOp(pre, mixedOut);
     // The intermediates' leading extents are the streams' (both projections

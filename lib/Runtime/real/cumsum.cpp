@@ -38,10 +38,9 @@ static int cumsum_hipdnn_to_hip_dtype(int64_t hipdnn_type) {
 
 // Everything after the axis is known: normalize it, split the shape into
 // outer / axis / inner, launch.
-static int run_cumsum(void *stream, void *x, void *y,
-                      const int64_t *data_shape, int64_t data_rank,
-                      int64_t data_type, int64_t axis_value, int64_t exclusive,
-                      int64_t reverse) {
+static int run_cumsum(void *stream, void *x, void *y, const int64_t *data_shape,
+                      int64_t data_rank, int64_t data_type, int64_t axis_value,
+                      int64_t exclusive, int64_t reverse) {
   int hip_dtype = cumsum_hipdnn_to_hip_dtype(data_type);
   if (hip_dtype < 0) {
     fprintf(stderr,

@@ -307,10 +307,11 @@ int wrap_hc_dynamic_mix(RuntimeState *state, void *streams, void *w_down,
   const size_t d_bytes = align64(static_cast<size_t>(rows * down_n) * 2);
   const size_t s_bytes = align64(static_cast<size_t>(rows * mix) * 2);
   const size_t u_bytes = rows == 1 ? 0 : static_cast<size_t>(rows * width) * 2;
-  if (hipdnn_ep_state_ensure_hc_mix_scratch(state, d_bytes + s_bytes +
-                                                       u_bytes) != 0)
+  if (hipdnn_ep_state_ensure_hc_mix_scratch(state,
+                                            d_bytes + s_bytes + u_bytes) != 0)
     return -1;
-  char *scratch = static_cast<char *>(hipdnn_ep_state_get_hc_mix_scratch(state));
+  char *scratch =
+      static_cast<char *>(hipdnn_ep_state_get_hc_mix_scratch(state));
   void *d = scratch;
   void *s = scratch + d_bytes;
   void *u = scratch + d_bytes + s_bytes;
@@ -341,10 +342,9 @@ int wrap_hc_dynamic_mix(RuntimeState *state, void *streams, void *w_down,
                         /*batch_count=*/1, kBits, block_size, kFp16,
                         /*zp_elem_size=*/kFp16, /*scale_elem_size=*/kFp16) != 0)
     return -1;
-  return hip_hyper_connection_pre_mix(stream, streams, u, mixed, rows, branches,
-                                      hidden, /*feature_gate=*/1,
-                                      /*gate_sigmoid=*/1, reduction_scale,
-                                      HIP_DTYPE_FLOAT16);
+  return hip_hyper_connection_pre_mix(
+      stream, streams, u, mixed, rows, branches, hidden, /*feature_gate=*/1,
+      /*gate_sigmoid=*/1, reduction_scale, HIP_DTYPE_FLOAT16);
 }
 
 int wrap_hyper_connection_post_mix(RuntimeState *state, void *streams,

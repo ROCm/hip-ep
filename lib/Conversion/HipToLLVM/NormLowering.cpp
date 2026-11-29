@@ -992,12 +992,10 @@ struct HcDynamicMixOpLowering : public ConvertOpToLLVMPattern<HcDynamicMixOp> {
                                       rewriter.getI64IntegerAttr(v));
     };
     SmallVector<Type> paramTypes = {
-        ptrType, ptrType, ptrType, ptrType, ptrType, ptrType, ptrType,
-        ptrType, i64Type, i64Type, i64Type, i64Type, i64Type, f32Type,
-        f32Type};
-    FailureOr<LLVM::LLVMFuncOp> funcOp =
-        LLVM::lookupOrCreateFn(rewriter, module, kWrapHcDynamicMix, paramTypes,
-                               rewriter.getI32Type());
+        ptrType, ptrType, ptrType, ptrType, ptrType, ptrType, ptrType, ptrType,
+        i64Type, i64Type, i64Type, i64Type, i64Type, f32Type, f32Type};
+    FailureOr<LLVM::LLVMFuncOp> funcOp = LLVM::lookupOrCreateFn(
+        rewriter, module, kWrapHcDynamicMix, paramTypes, rewriter.getI32Type());
     if (failed(funcOp))
       return failure();
     Value rows = LLVM::UDivOp::create(

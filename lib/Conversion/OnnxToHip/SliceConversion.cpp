@@ -777,7 +777,8 @@ static mlir::Value buildHostBoundView(mlir::PatternRewriter &rewriter,
     mlir::Value isEmpty = mlir::arith::CmpIOp::create(
         rewriter, loc, mlir::arith::CmpIPredicate::eq, len, zero);
     mlir::Value offset = mlir::arith::SelectOp::create(
-        rewriter, loc, isEmpty, zero, normalizeSliceBound(rewriter, loc, s, dim));
+        rewriter, loc, isEmpty, zero,
+        normalizeSliceBound(rewriter, loc, s, dim));
     offsets.push_back(offset);
     sizes.push_back(len);
     strides.push_back(rewriter.getIndexAttr(stepsVec[k]));

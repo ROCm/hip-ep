@@ -404,8 +404,8 @@ int64_t prefill_m_bucket(int64_t M) {
 // clang-format on
 // A per-output-channel bias[N] is the per-row vector of D -> BIAS epilogue.
 int matmul_nbits_prefill_hipblaslt(RuntimeState *state, const void *A,
-                                   const void *Bfp16, const void *bias,
-                                   void *Y, int64_t M, int64_t N, int64_t K) {
+                                   const void *Bfp16, const void *bias, void *Y,
+                                   int64_t M, int64_t N, int64_t K) {
   hipblasLtHandle_t handle =
       static_cast<hipblasLtHandle_t>(hipdnn_ep_state_get_hipblas_handle(state));
   hipStream_t stream =
@@ -613,12 +613,11 @@ int wrap_matmul_nbits(RuntimeState *state, int op_state_slot, const void *A,
 }
 
 int wrap_matmul_nbits_q(RuntimeState *state, int op_state_slot,
-                        int act_quant_leader_slot, const void *A,
-                        const void *B, const void *scales,
-                        const void *zero_points, const void *g_idx,
-                        const void *bias, void *output, int64_t M, int64_t N,
-                        int64_t K, int64_t batch_count, int64_t bits,
-                        int64_t block_size, int64_t elem_size,
+                        int act_quant_leader_slot, const void *A, const void *B,
+                        const void *scales, const void *zero_points,
+                        const void *g_idx, const void *bias, void *output,
+                        int64_t M, int64_t N, int64_t K, int64_t batch_count,
+                        int64_t bits, int64_t block_size, int64_t elem_size,
                         int64_t zp_elem_size, int64_t scale_elem_size) {
   OP_PROFILE(
       "matmul_nbits",
