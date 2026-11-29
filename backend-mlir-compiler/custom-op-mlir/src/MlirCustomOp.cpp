@@ -687,25 +687,6 @@ MlirCustomOp::MlirCustomOp(
   // Precompute index mappings (compiler order -> ORT kernel context order)
   input_index_map_ = build_input_index_map(*meta_def);
   output_index_map_ = build_output_index_map(metadata_.outputs(), *meta_def);
-
-  std::cout << "\n[HIP-EP PARTITION]\n";
-
-for (int i = 0; i < meta_def->inputs_size(); ++i) {
-    std::cout
-        << " INPUT compiler_index=" << i
-        << " ort_index=" << input_index_map_.at(i)
-        << " name=" << meta_def->inputs(i)
-        << "\n";
-}
-
-for (int i = 0; i < metadata_.outputs().size(); ++i) {
-    std::cout
-        << " OUTPUT compiler_index=" << i
-        << " ort_index=" << output_index_map_.at(i)
-        << " name=" << metadata_.outputs(i).name()
-        << "\n";
-}
-
   // Get FileSystem from PassContext for constants file resolution.
   // const_cast follows the established morphizen pattern (custom_op_imp.hpp).
   auto fs =
