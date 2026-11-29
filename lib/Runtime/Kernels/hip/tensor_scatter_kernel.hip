@@ -9,6 +9,10 @@
 // (circular). The write positions are read on the device so a decode step
 // needs no host sync. Copying past into present is the caller's job and is
 // skipped when the two share a buffer.
+//
+// ONNX requires linear-mode positions inside [0, max_seq). The kernel skips
+// rows outside it instead of writing past the buffer; checking on the host
+// would cost the sync the device-side read avoids.
 
 #include <hip/hip_runtime.h>
 #include <cstdint>

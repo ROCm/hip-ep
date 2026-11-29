@@ -61,8 +61,13 @@ int wrap_tensor_scatter(RuntimeState *state, void *past, void *update,
     fprintf(stderr, "[REAL] wrap_tensor_scatter: past copy failed\n");
     return -1;
   }
-  if (seq == 0 || !update)
+  if (seq == 0)
     return 0;
+  if (!update) {
+    fprintf(stderr, "[REAL] wrap_tensor_scatter: null update for %lld rows\n",
+            (long long)seq);
+    return -1;
+  }
 
   RUNTIME_DEBUG_LOG("[REAL] wrap_tensor_scatter: b=%lld outer=%lld "
                     "max_seq=%lld seq=%lld inner=%lld in_place=%d\n",
