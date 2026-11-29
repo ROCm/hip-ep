@@ -546,6 +546,8 @@ static int initialize_state_handles(RuntimeState **out_state) {
   state->matmul_dp4a_scratch_size = 0;
   state->matmul_b_fp16_scratch = nullptr;
   state->matmul_b_fp16_scratch_size = 0;
+  state->hc_mix_scratch = nullptr;
+  state->hc_mix_scratch_size = 0;
   state->la_scratch = nullptr;
   state->la_scratch_size = 0;
   state->gqa_fp32_adapter_scratch = nullptr;
@@ -1164,6 +1166,9 @@ int hipdnn_ep_state_cleanup(RuntimeState *state) {
   if (state->matmul_b_fp16_scratch) {
     HIP_CLEANUP(
         hipdnn_ep_state_device_free(state, state->matmul_b_fp16_scratch));
+  }
+  if (state->hc_mix_scratch) {
+    HIP_CLEANUP(hipdnn_ep_state_device_free(state, state->hc_mix_scratch));
   }
 
   // Free the linear-attention chunk-parallel prefill scratch (if allocated).
@@ -2199,6 +2204,37 @@ int hipdnn_ep_state_ensure_matmul_b_fp16_scratch(RuntimeState *state,
     return -1;
   }
   state->matmul_b_fp16_scratch_size = needed_size;
+  return 0;
+}
+
+void *hipdnn_ep_state_get_hc_mix_scratch(RuntimeState *state) {
+  return state ? state->hc_mix_scratch : nullptr;
+}
+
+int hipdnn_ep_state_ensure_hc_mix_scratch(RuntimeState *state,
+                                          size_t needed_size) {
+  if (!state)
+    return -1;
+  if (needed_size == 0 || state->hc_mix_scratch_size >= needed_size)
+    return 0;
+  if (state->hc_mix_scratch) {
+    // Kernels queued on the stream may still use the old buffer.
+    if (state->stream) {
+      hipStreamSynchronize(state->stream);
+    }
+    HIP_CLEANUP(hipdnn_ep_state_device_free(state, state->hc_mix_scratch));
+    state->hc_mix_scratch = nullptr;
+    state->hc_mix_scratch_size = 0;
+  }
+  if (hipdnn_ep_state_device_alloc(state, &state->hc_mix_scratch,
+                                   needed_size) != hipSuccess) {
+    fprintf(stderr,
+            "hipdnn_ep_state_ensure_hc_mix_scratch: hipMalloc failed for %zu "
+            "bytes\n",
+            needed_size);
+    return -1;
+  }
+  state->hc_mix_scratch_size = needed_size;
   return 0;
 }
 

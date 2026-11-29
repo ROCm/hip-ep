@@ -2121,6 +2121,20 @@ LogicalResult HyperConnectionPostMixOp::verify() {
 }
 
 //===----------------------------------------------------------------------===//
+// HcDynamicMixOp: ins(streams, w_down, s_down, w_up, s_up) outs(mixed, gate)
+//===----------------------------------------------------------------------===//
+
+MutableOperandRange HcDynamicMixOp::getDpsInitsMutable() {
+  return getOutputsMutable();
+}
+
+void HcDynamicMixOp::getEffects(
+    SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>>
+        &effects) {
+  emitDpsMemoryEffects(getDpsInputOperands(), getDpsInitsMutable(), effects);
+}
+
+//===----------------------------------------------------------------------===//
 // HyperConnectionPostMixNormOp:
 //   ins(streams, block_output, gate, norm_scale, [stream_mix])
 //   outs(residual, normed)

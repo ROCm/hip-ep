@@ -1861,6 +1861,31 @@ int wrap_engram_gate(RuntimeState *state, void *key, void *query, void *value,
   return 0;
 }
 
+int wrap_hc_dynamic_mix(RuntimeState *state, void *streams, void *w_down,
+                        void *s_down, void *w_up, void *s_up, void *mixed,
+                        void *gate, int64_t rows, int64_t branches,
+                        int64_t hidden, int64_t mix, int64_t block_size,
+                        float silu_scale, float reduction_scale) {
+  (void)streams;
+  (void)w_down;
+  (void)s_down;
+  (void)w_up;
+  (void)s_up;
+  (void)mixed;
+  (void)gate;
+  if (!state) {
+    fprintf(stderr, "Invalid state in wrap_hc_dynamic_mix\n");
+    return -1;
+  }
+  MOCK_PRINT("[MOCK] wrap_hc_dynamic_mix(rows=%lld, branches=%lld, "
+             "hidden=%lld, mix=%lld, block_size=%lld, silu_scale=%f, "
+             "scale=%f)\n",
+             (long long)rows, (long long)branches, (long long)hidden,
+             (long long)mix, (long long)block_size, (double)silu_scale,
+             (double)reduction_scale);
+  return 0;
+}
+
 int wrap_hyper_connection_pre_mix(RuntimeState *state, void *streams,
                                   void *pre_mix, void *output,
                                   int64_t stream_num_elements, int64_t branches,

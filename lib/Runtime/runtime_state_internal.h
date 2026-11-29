@@ -209,6 +209,12 @@ struct RuntimeState {
   void *matmul_b_fp16_scratch;
   size_t matmul_b_fp16_scratch_size;
 
+  // Per-session scratch for the intermediates of hc_dynamic_mix (the down
+  // projection, its ScaledSiLU half and the up projection). Separate from the
+  // shared workspace because the matmul_nbits calls in between may use that.
+  void *hc_mix_scratch;
+  size_t hc_mix_scratch_size;
+
   // Per-session scratch for the linear-attention chunk-parallel gated_delta
   // prefill (hip_linear_attention_prefill_chunked). One contiguous device
   // buffer holding the per-(head,chunk) Uloc/W/rlast/alast tiles and the

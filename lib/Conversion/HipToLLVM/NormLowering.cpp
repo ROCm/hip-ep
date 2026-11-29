@@ -969,6 +969,64 @@ struct HyperConnectionPostMixNormOpLowering
   }
 };
 
+// hip.hc_dynamic_mix -> wrap_hc_dynamic_mix(state, streams, w_down, s_down,
+//   w_up, s_up, mixed, gate, rows, branches, hidden, mix, block_size,
+//   silu_scale, reduction_scale)
+struct HcDynamicMixOpLowering : public ConvertOpToLLVMPattern<HcDynamicMixOp> {
+  using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
+
+  LogicalResult
+  matchAndRewrite(HcDynamicMixOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Location loc = op.getLoc();
+    ModuleOp module = op->getParentOfType<ModuleOp>();
+    Type ptrType = getPtrType();
+    Type i64Type = rewriter.getI64Type();
+    Type f32Type = rewriter.getF32Type();
+    auto streamsType = cast<MemRefType>(op.getStreams().getType());
+    auto outputs = adaptor.getOutputs();
+    if (outputs.size() != 2)
+      return failure();
+    auto i64Const = [&](int64_t v) {
+      return LLVM::ConstantOp::create(rewriter, loc, i64Type,
+                                      rewriter.getI64IntegerAttr(v));
+    };
+    SmallVector<Type> paramTypes = {
+        ptrType, ptrType, ptrType, ptrType, ptrType, ptrType, ptrType,
+        ptrType, i64Type, i64Type, i64Type, i64Type, i64Type, f32Type,
+        f32Type};
+    FailureOr<LLVM::LLVMFuncOp> funcOp =
+        LLVM::lookupOrCreateFn(rewriter, module, kWrapHcDynamicMix, paramTypes,
+                               rewriter.getI32Type());
+    if (failed(funcOp))
+      return failure();
+    Value rows = LLVM::UDivOp::create(
+        rewriter, loc,
+        computeNumElements(streamsType, adaptor.getStreams(), rewriter, loc),
+        i64Const(op.getBranches() * op.getHidden()));
+    SmallVector<Value> args = {
+        adaptor.getCtx(),
+        extractContiguousMemRefPtr(adaptor.getStreams(), rewriter, loc),
+        extractContiguousMemRefPtr(adaptor.getWDown(), rewriter, loc),
+        extractContiguousMemRefPtr(adaptor.getSDown(), rewriter, loc),
+        extractContiguousMemRefPtr(adaptor.getWUp(), rewriter, loc),
+        extractContiguousMemRefPtr(adaptor.getSUp(), rewriter, loc),
+        extractContiguousMemRefPtr(outputs[0], rewriter, loc),
+        extractContiguousMemRefPtr(outputs[1], rewriter, loc),
+        rows,
+        i64Const(op.getBranches()),
+        i64Const(op.getHidden()),
+        i64Const(op.getMix()),
+        i64Const(op.getBlockSize()),
+        LLVM::ConstantOp::create(rewriter, loc, f32Type, op.getSiluScaleAttr()),
+        LLVM::ConstantOp::create(rewriter, loc, f32Type,
+                                 op.getReductionScaleAttr())};
+    LLVM::CallOp::create(rewriter, loc, *funcOp, args);
+    rewriter.eraseOp(op);
+    return success();
+  }
+};
+
 } // namespace
 
 void populateNormLoweringPatterns(const LLVMTypeConverter &converter,
@@ -978,7 +1036,8 @@ void populateNormLoweringPatterns(const LLVMTypeConverter &converter,
            SkipLayerNormOpLowering, InstanceNormOpLowering, BatchNormOpLowering,
            GroupNormOpLowering, GatedRmsNormOpLowering, EngramGateOpLowering,
            HyperConnectionPreMixOpLowering, HyperConnectionPostMixOpLowering,
-           HyperConnectionPostMixNormOpLowering>(converter);
+           HyperConnectionPostMixNormOpLowering, HcDynamicMixOpLowering>(
+          converter);
 }
 
 } // namespace hip

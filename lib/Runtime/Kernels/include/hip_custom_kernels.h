@@ -2534,6 +2534,32 @@ HIP_KERNEL_API int hip_hyper_connection_pre_mix(
     float reduction_scale,
     int hip_dtype);
 
+/* Dynamic mix weights of one hyper-connection for a single token (decode):
+ *   d     = streams W_down^T          W_down [mix + branches, branches * hidden]
+ *   s     = ScaledSiLU(d[:mix], silu_scale)  (Mul then Swish, fp16 rounding)
+ *   gate  = d[mix:]                   [branches], raw
+ *   mixed = reduction_scale * sum_c streams[c, h] * sigmoid(u[c, h]),
+ *           u = s W_up^T              W_up [branches * hidden, mix]
+ * Symmetric int4 weights (zero point 8), 32-wide blocks, fp16 scales, rows of
+ * K/2 bytes; fp16 activations. s_scratch holds mix fp16 values.
+ * hip_hc_dynamic_mix_decode_supported reports whether the shape fits. */
+HIP_KERNEL_API int hip_hc_dynamic_mix_decode_supported(int64_t branches,
+                                                       int64_t hidden,
+                                                       int64_t mix,
+                                                       int64_t block_size);
+HIP_KERNEL_API int hip_hc_dynamic_mix_decode(
+    void* stream, const void* streams, const void* w_down, const void* s_down,
+    const void* w_up, const void* s_up, void* s_scratch, void* mixed,
+    void* gate, int64_t branches, int64_t hidden, int64_t mix,
+    float silu_scale, float reduction_scale);
+
+/* Prefill half of the above: split d [rows, mix + branches] into
+ * s = ScaledSiLU(d[:, :mix]) [rows, mix] and gate = d[:, mix:]. fp16. */
+HIP_KERNEL_API int hip_hc_dynamic_mix_split(void* stream, const void* d,
+                                            void* s, void* gate, int64_t rows,
+                                            int64_t mix, int64_t branches,
+                                            float silu_scale);
+
 HIP_KERNEL_API int hip_hyper_connection_post_mix(
     void* stream,
     const void* streams,

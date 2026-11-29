@@ -422,6 +422,12 @@ void *hipdnn_ep_state_get_matmul_b_fp16_scratch(RuntimeState *state);
 int hipdnn_ep_state_ensure_matmul_b_fp16_scratch(RuntimeState *state,
                                                  size_t needed_size);
 
+// Per-session scratch for the intermediates of wrap_hc_dynamic_mix. Same
+// grow-on-demand / never-shrink policy.
+void *hipdnn_ep_state_get_hc_mix_scratch(RuntimeState *state);
+int hipdnn_ep_state_ensure_hc_mix_scratch(RuntimeState *state,
+                                          size_t needed_size);
+
 // Per-session scratch for the linear-attention chunk-parallel gated_delta
 // prefill (hip_linear_attention_prefill_chunked). Lazily grown via
 // hipdnn_ep_state_ensure_la_scratch (same policy as conv_scratch: never
@@ -1692,6 +1698,17 @@ int wrap_hyper_connection_pre_mix(RuntimeState *state, void *streams,
                                   int64_t gate_sigmoid,
                                   int64_t element_size_bytes,
                                   float reduction_scale);
+
+// hip.hc_dynamic_mix: the dynamic mix weights of one hyper-connection from
+// fp16 streams [rows, branches * hidden]. Symmetric int4 weights in
+// block_size blocks with fp16 scales: w_down [mix + branches, branches *
+// hidden], w_up [branches * hidden, mix]. mixed is [rows, hidden], gate
+// [rows, branches].
+int wrap_hc_dynamic_mix(RuntimeState *state, void *streams, void *w_down,
+                        void *s_down, void *w_up, void *s_up, void *mixed,
+                        void *gate, int64_t rows, int64_t branches,
+                        int64_t hidden, int64_t mix, int64_t block_size,
+                        float silu_scale, float reduction_scale);
 
 // com.microsoft HyperConnectionPostMix. stream_mix may be null (identity).
 int wrap_hyper_connection_post_mix(RuntimeState *state, void *streams,

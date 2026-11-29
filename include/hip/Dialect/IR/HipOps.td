@@ -1840,6 +1840,50 @@ def Hip_HyperConnectionPostMixOp :
   let hasVerifier = 1;
 }
 
+def Hip_HcDynamicMixOp : Hip_DpsOp_AutoReify<"hc_dynamic_mix"> {
+  let summary = "Dynamic mix weights and pre-mix of one hyper-connection";
+  let description = [{
+    Fuses the dynamic weight chain of a Qwen3.8-Flash-Next hyper-connection,
+    matched by the hip-fusion-transform pattern HcDynamicMixFusion:
+
+      d      = matmul_nbits(streams, w_down)        (..., mix + branches)
+      s      = swish(d[..., :mix] * silu_scale)
+      u      = matmul_nbits(s, w_up)                (..., branches * hidden)
+      mixed  = hyper_connection_pre_mix(streams, u) (sigmoid feature gate)
+      gate   = d[..., mix:]                         (..., branches), raw
+
+    Weights are symmetric int4 (no zero points) with fp16 scales in
+    `block_size` blocks. `outputs` is [mixed, gate]. Each elementwise step
+    rounds to the element type as the separate ops do. fp16 only.
+  }];
+
+  let arguments = (ins
+    Hip_ContextType:$ctx,
+    Hip_TensorOrMemRef:$streams,
+    Hip_TensorOrMemRef:$w_down,
+    Hip_TensorOrMemRef:$s_down,
+    Hip_TensorOrMemRef:$w_up,
+    Hip_TensorOrMemRef:$s_up,
+    Variadic<Hip_TensorOrMemRef>:$outputs,
+    I64Attr:$branches,
+    I64Attr:$hidden,
+    I64Attr:$mix,
+    I64Attr:$block_size,
+    F32Attr:$silu_scale,
+    F32Attr:$reduction_scale
+  );
+
+  let assemblyFormat = [{
+    `(` $ctx `)` `ins` `(`
+        $streams `,` $w_down `,` $s_down `,` $w_up `,` $s_up
+        `:` type($streams) `,` type($w_down) `,` type($s_down) `,`
+        type($w_up) `,` type($s_up)
+    `)`
+    `outs` `(` $outputs `:` type($outputs) `)`
+    attr-dict (`:` type($result_tensors)^)?
+  }];
+}
+
 def Hip_HyperConnectionPostMixNormOp : Hip_DpsOp_AutoReify<
     "hyper_connection_post_mix_norm", [AttrSizedOperandSegments]> {
   let summary = "HyperConnectionPostMix fused with the following BranchwiseRMSNorm";

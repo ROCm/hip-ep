@@ -83,6 +83,7 @@ inline constexpr const char *kWrapGatedRmsNorm = "wrap_gated_rms_norm";
 inline constexpr const char *kWrapEngramGate = "wrap_engram_gate";
 inline constexpr const char *kWrapHyperConnectionPreMix =
     "wrap_hyper_connection_pre_mix";
+inline constexpr const char *kWrapHcDynamicMix = "wrap_hc_dynamic_mix";
 inline constexpr const char *kWrapHyperConnectionPostMix =
     "wrap_hyper_connection_post_mix";
 inline constexpr const char *kWrapHyperConnectionPostMixNorm =

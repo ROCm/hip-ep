@@ -914,6 +914,9 @@
 "_ZN12_GLOBAL__N_18gn_fusedIfEEvPKT_S3_S3_PS1_xxxiif":[24,0,0,16,1503,6,24]
 },
 "hyper_connection_kernel":{
+"_ZN12_GLOBAL__N_116hcdm_down_kernelEPK6__halfPKhS2_PS0_S5_iiif":[43,0,0,16,713,21,328],
+"_ZN12_GLOBAL__N_117hcdm_split_kernelEPK6__halfPS0_S3_xiif":[13,0,0,16,284,0,0],
+"_ZN12_GLOBAL__N_121hcdm_up_premix_kernelEPK6__halfPKhS2_S2_PS0_iif":[48,0,0,16,695,22,336],
 "_ZN12_GLOBAL__N_121hip_hc_pre_mix_kernelI6__halfEEvPKT_S4_PS2_xxxiif":[15,0,0,16,299,0,0],
 "_ZN12_GLOBAL__N_121hip_hc_pre_mix_kernelIfEEvPKT_S3_PS1_xxxiif":[15,0,0,16,295,0,0],
 "_ZN12_GLOBAL__N_122hip_hc_post_mix_kernelI6__halfEEvPKT_S4_S4_S4_PS2_xxxi":[16,0,0,16,460,0,0],
