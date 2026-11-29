@@ -10,9 +10,15 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <mutex>
 #include <string>
 #include <unordered_map>
+
+// RMT tensor-dump wrapper (wrap_rocmlir_debug): header-only STL only, see below.
+#include <atomic>
+#include <cstring>
+#include <vector>
 
 #include <hip/hip_runtime.h>
 
@@ -174,9 +180,22 @@ int wrap_rocmlir(RuntimeState *state, const char *kernel_binary,
   void *config[] = {HIP_LAUNCH_PARAM_BUFFER_POINTER, kernargs,
                     HIP_LAUNCH_PARAM_BUFFER_SIZE, &size, HIP_LAUNCH_PARAM_END};
 
+                      
+
   // Clear any stale last-error before launch so the post-launch check reflects
   // only this dispatch.
   (void)hipGetLastError();
+
+  const char *dump_env = std::getenv("HIP_EP_RMT_DUMP");
+  if (dump_env && dump_env[0] == '1') {
+    std::fprintf(stderr,
+                 "[RMT-DUMP] kernel=%s grid=%lld block=%lld "
+                 "kernargs_size=%zu\n",
+                 func_name ? func_name : "(null)",
+                 static_cast<long long>(grid_size),
+                 static_cast<long long>(block_size), size);
+  }
+
   hipError_t err = hipModuleLaunchKernel(
       kernel->func, static_cast<unsigned>(grid_size), 1, 1,
       static_cast<unsigned>(block_size), 1, 1, /*sharedMemBytes=*/0, stream,
@@ -193,4 +212,228 @@ int wrap_rocmlir(RuntimeState *state, const char *kernel_binary,
     return finish(-1);
   }
   return 0;
+}
+
+// ---------------------------------------------------------------------------
+// RMT kernel-boundary tensor dump (diagnostics only).
+//
+// IMPORTANT: this file is compiled to bitcode (runtime.bc) and JIT-loaded with
+// every model, so it may only use what the JIT can resolve: C stdio, snprintf,
+// header-only containers (std::string / std::vector / std::atomic) and HIP
+// calls. Do NOT use std::filesystem, iostreams / stringstreams, exceptions,
+// std::string::find or <algorithm> searches here: they need the MSVC STL
+// import library (__std_fs_*, _Facet_Register, __std_system_error_*,
+// __std_find_trivial_*), which the JIT cannot find, and then the model fails
+// to load ("JIT session error: Symbols not found").
+//
+// wrap_rocmlir_debug wraps wrap_rocmlir. With HIP_EP_RMT_DUMP_DIR unset it is
+// a plain forward. With it set (the directory must already exist) each launch
+// writes these files into that directory:
+//   call_<8-digit id>_<kernel>_input_<arg>.bin    operands before the launch
+//   call_<8-digit id>_<kernel>_output_<arg>.bin   operands after the launch
+//   call_<8-digit id>_<kernel>_tensors.tsv        role, arg_index, dtype,
+//                                                 dims, bytes, file
+// <arg> is the kernel-arg index (inputs first, then outputs), so with 2 inputs
+// and 1 output the logical output 0 is output_2.bin.
+// ---------------------------------------------------------------------------
+namespace {
+
+struct DebugTensor {
+  char role = 'I';
+  size_t arg = 0;
+  std::string dtype;
+  size_t bytes = 0;
+  std::string dims;
+};
+
+std::atomic<uint64_t> g_rmt_debug_call_id{0};
+
+// getenv once, without a function-local static (a dynamically initialised
+// static would need the CRT's thread-safe-init helpers in the JIT).
+const char *rmt_dump_dir() {
+  static std::atomic<int> ready{0};
+  static const char *dir = nullptr;
+  if (!ready.load(std::memory_order_acquire)) {
+    dir = std::getenv("HIP_EP_RMT_DUMP_DIR");
+    ready.store(1, std::memory_order_release);
+  }
+  return dir;
+}
+
+std::string join_dump_path(const char *dir, const std::string &name) {
+  std::string p(dir);
+  if (!p.empty() && p.back() != '/' && p.back() != '\\')
+    p += '/';
+  return p + name;
+}
+
+void sanitize_debug_name(const char *in, char *out, size_t cap) {
+  if (!in)
+    in = "unnamed";
+  size_t i = 0;
+  for (; in[i] && i + 1 < cap; ++i) {
+    char c = in[i];
+    bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+              (c >= '0' && c <= '9') || c == '_' || c == '-';
+    out[i] = ok ? c : '_';
+  }
+  out[i] = '\0';
+}
+
+// One operand per line: <I|O>|<arg>|<dtype>|<bytes>|<dims>. Returns false if a
+// line is malformed.
+bool parse_debug_spec(const char *spec, std::vector<DebugTensor> &out) {
+  // Plain character loops: std::string::find / std::find use the STL's
+  // vectorized helpers (__std_find_trivial_*), which the JIT cannot resolve.
+  if (!spec)
+    return true;
+  const char *p = spec;
+  while (*p) {
+    const char *eol = p;
+    while (*eol && *eol != '\n')
+      ++eol;
+    if (eol != p) {
+      const char *bar[4];
+      const char *q = p;
+      for (int n = 0; n < 4; ++n) {
+        while (q < eol && *q != '|')
+          ++q;
+        if (q == eol)
+          return false;
+        bar[n] = q++;
+      }
+      DebugTensor d;
+      if (bar[0] != p + 1 || (*p != 'I' && *p != 'O'))
+        return false;
+      d.role = *p;
+      d.arg = static_cast<size_t>(std::strtoull(bar[0] + 1, nullptr, 10));
+      d.dtype.assign(bar[1] + 1, bar[2]);
+      d.bytes = static_cast<size_t>(std::strtoull(bar[2] + 1, nullptr, 10));
+      d.dims.assign(bar[3] + 1, eol);
+      out.push_back(std::move(d));
+    }
+    if (!*eol)
+      break;
+    p = eol + 1;
+  }
+  return true;
+}
+
+bool dump_rmt_stage(const char *dir, const char *prefix, char stage,
+                    void *kernargs, size_t packed_size,
+                    const std::vector<DebugTensor> &descs, FILE *index) {
+  if (packed_size % sizeof(void *) != 0 || (!kernargs && packed_size != 0))
+    return false;
+  const size_t n_args = packed_size / sizeof(void *);
+  for (const auto &d : descs) {
+    if (d.role != stage)
+      continue;
+    if (d.arg >= n_args)
+      return false;
+    void *device = nullptr;
+    std::memcpy(&device,
+                static_cast<const unsigned char *>(kernargs) +
+                    d.arg * sizeof(void *),
+                sizeof(void *));
+    if (d.bytes && !device)
+      return false;
+    std::vector<unsigned char> host(d.bytes);
+    if (d.bytes) {
+      // The stream must already have been synchronized by the caller.
+      hipError_t e =
+          hipMemcpy(host.data(), device, d.bytes, hipMemcpyDeviceToHost);
+      if (e != hipSuccess) {
+        std::fprintf(stderr, "RMT debug hipMemcpy failed: %s\n",
+                     hipGetErrorString(e));
+        return false;
+      }
+    }
+    char tail[48];
+    std::snprintf(tail, sizeof(tail), "_%s_%llu.bin",
+                  stage == 'I' ? "input" : "output",
+                  static_cast<unsigned long long>(d.arg));
+    const std::string filename = std::string(prefix) + tail;
+    const std::string path = join_dump_path(dir, filename);
+    FILE *f = std::fopen(path.c_str(), "wb");
+    if (!f) {
+      std::fprintf(stderr, "RMT debug: cannot open %s\n", path.c_str());
+      return false;
+    }
+    bool ok = true;
+    if (d.bytes)
+      ok = std::fwrite(host.data(), 1, d.bytes, f) == d.bytes;
+    if (std::fclose(f) != 0)
+      ok = false;
+    if (!ok)
+      return false;
+    std::fprintf(index, "%c\t%llu\t%s\t%s\t%llu\t%s\n", stage,
+                 static_cast<unsigned long long>(d.arg), d.dtype.c_str(),
+                 d.dims.c_str(), static_cast<unsigned long long>(d.bytes),
+                 filename.c_str());
+  }
+  return true;
+}
+
+} // namespace
+
+int wrap_rocmlir_debug(RuntimeState *state, const char *kernel_binary,
+                       char *func_name, int64_t block_size, int64_t grid_size,
+                       void *kernargs, size_t size, const char *tensor_spec) {
+  const char *dir = rmt_dump_dir();
+  if (!dir || !*dir)
+    return wrap_rocmlir(state, kernel_binary, func_name, block_size,
+                        grid_size, kernargs, size);
+
+  FILE *index = nullptr;
+  auto finish = [&](int rc, const char *why) -> int {
+    if (index)
+      std::fclose(index);
+    if (rc != 0 && why) {
+      std::fprintf(stderr, "RMT tensor dump failed: %s\n", why);
+      if (state)
+        hipdnn_ep_state_set_error_flag(state, -1);
+    }
+    return rc;
+  };
+  if (!state)
+    return finish(-1, "null state");
+
+  std::vector<DebugTensor> descs;
+  if (!parse_debug_spec(tensor_spec, descs))
+    return finish(-1, "malformed tensor spec");
+
+  const uint64_t call_id = g_rmt_debug_call_id.fetch_add(1);
+  char kname[96];
+  sanitize_debug_name(func_name, kname, sizeof(kname));
+  char prefix[160];
+  std::snprintf(prefix, sizeof(prefix), "call_%08llu_%s",
+                static_cast<unsigned long long>(call_id), kname);
+
+  const std::string index_path =
+      join_dump_path(dir, std::string(prefix) + "_tensors.tsv");
+  index = std::fopen(index_path.c_str(), "w");
+  if (!index) {
+    std::fprintf(stderr, "RMT debug: cannot open %s\n", index_path.c_str());
+    return finish(-1, "cannot create metadata file (does the directory in "
+                      "HIP_EP_RMT_DUMP_DIR exist?)");
+  }
+  std::fputs("role\targ_index\tdtype\tdims\tbytes\tfile\n", index);
+
+  hipStream_t stream =
+      static_cast<hipStream_t>(hipdnn_ep_state_get_stream(state));
+  // Stream sync also completes upstream producers and any RMT prefill calls.
+  if (hipStreamSynchronize(stream) != hipSuccess)
+    return finish(-1, "input stream synchronization");
+  if (!dump_rmt_stage(dir, prefix, 'I', kernargs, size, descs, index))
+    return finish(-1, "input copy/write");
+
+  int ret = wrap_rocmlir(state, kernel_binary, func_name, block_size,
+                         grid_size, kernargs, size);
+  if (ret != 0)
+    return finish(ret, nullptr);
+  if (hipStreamSynchronize(stream) != hipSuccess)
+    return finish(-1, "output stream synchronization");
+  if (!dump_rmt_stage(dir, prefix, 'O', kernargs, size, descs, index))
+    return finish(-1, "output copy/write");
+  return finish(0, nullptr);
 }

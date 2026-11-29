@@ -27,7 +27,8 @@ module {
     // CHECK: llvm.store %[[P3]], %{{.*}} : !llvm.ptr, !llvm.ptr
     // CHECK-NOT: llvm.store
     // CHECK: %[[SIZE:.*]] = llvm.mlir.constant(32 : i64) : i64
-    // CHECK: llvm.call @wrap_rocmlir(%[[CTX]], %{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}, %[[ARGS]], %[[SIZE]])
+    // The last argument is the tensor-spec string for the RMT dump.
+    // CHECK: llvm.call @wrap_rocmlir_debug(%[[CTX]], %{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}, %[[ARGS]], %[[SIZE]], %{{.*}})
     hip.rocmlir(%ctx) @rocMlir0 ins(%x, %w : memref<1x8x4x4xf16, 1>,
                                              memref<16x8x3x3xf16, 1>)
         outs(%y, %z : memref<1x16x4x4xf16, 1>, memref<1x16x4x4xf16, 1>)
@@ -53,7 +54,7 @@ module {
     // CHECK-DAG: %[[ZERO:.*]] = llvm.mlir.constant(0 : i64) : i64
     // CHECK: llvm.call @wrap_rocmlir_prefill(%[[CTX]], %[[OUT]], %[[COUNT]], %[[BYTES]], %[[ZERO]])
     // CHECK-NOT: llvm.call
-    // CHECK: llvm.call @wrap_rocmlir(
+    // CHECK: llvm.call @wrap_rocmlir_debug(
     hip.rocmlir(%ctx) @rocMlir1 ins(%x, %w : memref<1x8x4x4xi8, 1>,
                                              memref<4x8x3x3xi8, 1>)
         outs(%y : memref<1x4x4x4xi32, 1>)

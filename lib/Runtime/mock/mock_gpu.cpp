@@ -520,6 +520,16 @@ int wrap_rocmlir(RuntimeState *state, const char *kernel_binary,
   return 0;
 }
 
+// RMT tensor-dump variant of wrap_rocmlir. The mock has no device memory to
+// dump, so it just forwards.
+int wrap_rocmlir_debug(RuntimeState *state, const char *kernel_binary,
+                       char *func_name, int64_t block_size, int64_t grid_size,
+                       void *kernargs, size_t size, const char *tensor_spec) {
+  (void)tensor_spec;
+  return wrap_rocmlir(state, kernel_binary, func_name, block_size, grid_size,
+                      kernargs, size);
+}
+
 int wrap_group_query_attention_host_length(
     RuntimeState *state, int op_state_slot,
     // Inputs 1-7 (core GQA)

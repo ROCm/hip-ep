@@ -892,6 +892,18 @@ int wrap_rocmlir(RuntimeState *state, const char *kernel_binary,
 int wrap_rocmlir_prefill(RuntimeState *state, void *buffer, int64_t count,
                          int64_t element_bytes, uint64_t pattern);
 
+// Diagnostic variant of wrap_rocmlir (RMT kernel-boundary tensor dump). The
+// generated IR calls this instead of wrap_rocmlir and passes `tensor_spec`, a
+// NUL-terminated text table with one line per dumpable operand:
+//   <I|O>|<kernel arg index>|<MLIR element type>|<byte size>|<d0,d1,...>
+// When HIP_EP_RMT_DUMP_DIR is unset it forwards to wrap_rocmlir unchanged.
+// Otherwise it synchronizes the stream, copies each listed operand to
+// <dir>/call_<n>_<kernel>/{input,output}_<arg>.bin before/after the launch and
+// writes tensors.tsv next to them. Diagnostics only: it serializes the stream.
+int wrap_rocmlir_debug(RuntimeState *state, const char *kernel_binary,
+                       char *func_name, int64_t block_size, int64_t grid_size,
+                       void *kernargs, size_t size, const char *tensor_spec);
+
 // GroupQueryAttention operation wrapper (Full MS spec)
 // Called by generated IR for onnx.Custom(GroupQueryAttention) lowering
 // GQA runtime wrapper following the complete Microsoft ONNX Runtime

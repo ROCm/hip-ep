@@ -6,6 +6,10 @@
 #include "HipToLLVMUtils.h"
 
 #include "mlir/IR/SymbolTable.h"
+#include "llvm/Support/raw_ostream.h"
+
+#include <limits>
+#include <string>
 
 namespace mlir {
 namespace hip {
@@ -19,8 +23,11 @@ namespace {
 //   ...
 //   store outK_ptr, kernargs[N-1]
 //   wrap_rocmlir_prefill(state, arg_ptr, count, bytes, pattern)  (per prefill)
-//   wrap_rocmlir(state, kernel_binary_str, func_name_str,
-//                block_size, grid_size, kernargs, N * sizeof(void*))
+//   wrap_rocmlir_debug(state, kernel_binary_str, func_name_str,
+//                      block_size, grid_size, kernargs, N * sizeof(void*),
+//                      tensor_spec_str)
+//   (wrap_rocmlir_debug forwards to wrap_rocmlir; with HIP_EP_RMT_DUMP_DIR set
+//    it also dumps the operands described by tensor_spec_str.)
 //
 // The compiled GPU kernel (embedded in `kernel_binary`) takes the operand data
 // pointers positionally: inputs in order, then one output per kernel result,
@@ -102,6 +109,43 @@ struct RocMlirOpLowering : public ConvertOpToLLVMPattern<RocMlirOp> {
       argPtrs.push_back(outPtr);
     }
 
+    // Tensor description for wrap_rocmlir_debug (RMT boundary dump), one line
+    // per operand: <I|O>|<kernel arg index>|<element type>|<bytes>|<dims>.
+    // Only static, byte-aligned memrefs are described; any other operand is
+    // left out (so it is not dumped) rather than failing the lowering.
+    std::string tensorSpec;
+    auto addSpec = [&](Value operand, char role, size_t index) -> LogicalResult {
+      auto mt = dyn_cast<MemRefType>(operand.getType());
+      if (!mt || !mt.hasStaticShape())
+        return failure();
+      Type et = mt.getElementType();
+      if (!et.isIntOrFloat() || et.getIntOrFloatBitWidth() % 8 != 0)
+        return failure();
+      const int64_t n = mt.getNumElements();
+      const int64_t elemBytes = et.getIntOrFloatBitWidth() / 8;
+      if (n < 0 || elemBytes <= 0 ||
+          n > std::numeric_limits<int64_t>::max() / elemBytes)
+        return failure();
+      std::string dtype;
+      llvm::raw_string_ostream os(dtype);
+      et.print(os);
+      os.flush();
+      tensorSpec += role;
+      tensorSpec += "|" + std::to_string(index) + "|" + dtype + "|" +
+                    std::to_string(n * elemBytes) + "|";
+      for (int64_t i = 0; i < mt.getRank(); ++i) {
+        if (i != 0)
+          tensorSpec += ",";
+        tensorSpec += std::to_string(mt.getDimSize(i));
+      }
+      tensorSpec += "\n";
+      return success();
+    };
+    for (auto [i, value] : llvm::enumerate(op.getInputs()))
+      (void)addSpec(value, 'I', i); // unsupported tensor omitted
+    for (auto [i, value] : llvm::enumerate(op.getOutputs()))
+      (void)addSpec(value, 'O', op.getInputs().size() + i); // omitted if unsupported
+
     // alloc(kernargs, size): stack buffer of N pointer slots.
     int64_t numArgs = static_cast<int64_t>(argPtrs.size());
     auto arrayTy = LLVM::LLVMArrayType::get(ptrType, numArgs);
@@ -140,23 +184,31 @@ struct RocMlirOpLowering : public ConvertOpToLLVMPattern<RocMlirOp> {
       }
     }
 
-    // wrap_rocmlir(RuntimeState* state, const char* kernel_binary,
-    //              char* func_name, int64_t block_size, int64_t grid_size,
-    //              void* kernargs, size_t size)
-    SmallVector<Type, 7> paramTypes = {ptrType, ptrType, ptrType, i64Type,
-                                       i64Type, ptrType, i64Type};
+    // wrap_rocmlir_debug(RuntimeState* state, const char* kernel_binary,
+    //                    char* func_name, int64_t block_size,
+    //                    int64_t grid_size, void* kernargs, size_t size,
+    //                    const char* tensor_spec)
+    // Behaves exactly like wrap_rocmlir unless HIP_EP_RMT_DUMP_DIR is set at
+    // run time, in which case it also dumps the operands listed in tensor_spec.
+    std::string specWithNul = tensorSpec;
+    specWithNul.push_back('\0');
+    Value specPtr = globalString(module, rewriter, loc,
+                                 (callee + "_tensor_spec").str(), specWithNul);
+    SmallVector<Type, 8> paramTypes = {ptrType, ptrType, ptrType, i64Type,
+                                       i64Type, ptrType, i64Type, ptrType};
     FailureOr<LLVM::LLVMFuncOp> funcOp = LLVM::lookupOrCreateFn(
-        rewriter, module, kWrapRocMlir, paramTypes, i32Type);
+        rewriter, module, kWrapRocMlirDebug, paramTypes, i32Type);
     if (failed(funcOp))
       return failure();
 
-    SmallVector<Value, 7> args = {statePtr,
+    SmallVector<Value, 8> args = {statePtr,
                                   kernelBinary,
                                   funcName,
                                   i64Const(op.getBlockSize()),
                                   i64Const(op.getGridSize()),
                                   kernargs,
-                                  kernargsSize};
+                                  kernargsSize,
+                                  specPtr};
     LLVM::CallOp::create(rewriter, loc, *funcOp, args);
     rewriter.eraseOp(op);
     return success();
