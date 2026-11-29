@@ -74,6 +74,7 @@ inline int resolveCoverageTier(int argc, char** argv, int default_tier = 3) {
 struct CsvRow {
   std::string shape, config;
   double time_ms = 0.0;
+  uint64_t timing_record_id = 0;
   double rel_l2 = 0.0;
   std::string verdict;
 };
@@ -97,7 +98,8 @@ class CsvWriter {
   }
   ~CsvWriter() { if (f_) std::fclose(f_); }
   void write(const CsvRow& r) {
-    timing::emitCsvBinding(r.shape, r.config, r.verdict, r.rel_l2, r.time_ms);
+    timing::emitCsvBinding(r.shape, r.config, r.verdict, r.rel_l2, r.time_ms,
+                           r.timing_record_id);
     if (!f_) return;
     std::fprintf(f_, "%s,%s,%s,%s,%s,%s,%.6f,%.6e,%s\n",
                  env_or("HIPDNN_RESULTS_OP", "unknown"),
@@ -970,7 +972,9 @@ static int run_case(const Case& c, int iters, unsigned seed, bool verbose, const
     return ms;
   };
 
+  const hipdnn_ep_test::timing::ResultCapture auto_capture;
   double ms_auto = timed(MODE_AUTO, O_auto, &launched_cfg);
+  const uint64_t auto_record_id = auto_capture.recordId(ms_auto);
   double ms_base = 0.0, ms_wmma = 0.0, ms_scalar = 0.0;
   double l2_base = 0.0, l2_wmma = 0.0, l2_scalar = 0.0, l2_ab = 0.0;
   if (!g_prod_only) {
@@ -1027,10 +1031,12 @@ static int run_case(const Case& c, int iters, unsigned seed, bool verbose, const
     // The resolver hands back the config and where it came from, so both are
     // read from it directly. Configuration logging stays disabled while
     // the lookup entry is timed.
+    const timing::ResultCapture lut_capture;
     captureLogLines(nullptr, "", [&]() {
       ms_lut = run_kernel_lut(c, scale, dQ, dK, dV, dO, dPart, dSeq, dSink,
                               dKb, iters, kv, O_lut, src, lut_cfg);
     });
+    const uint64_t lut_record_id = lut_capture.recordId(ms_lut);
     char lut_config[96];
     std::snprintf(lut_config, sizeof(lut_config),
                   "lookup:impl=%s splits=%d bkv=%d (%s)",
@@ -1049,6 +1055,7 @@ static int run_case(const Case& c, int iters, unsigned seed, bool verbose, const
     row.shape = csv_shape;
     row.config = lut_config;
     row.time_ms = ms_lut;
+    row.timing_record_id = lut_record_id;
     row.rel_l2 = l2_lut;
     row.verdict = lut_ok ? "PASS" : "FAIL";
     csv.write(row);
@@ -1059,6 +1066,7 @@ static int run_case(const Case& c, int iters, unsigned seed, bool verbose, const
     row.shape = csv_shape;
     row.config = launched_cfg.empty() ? "unlogged" : "autotune:" + launched_cfg;
     row.time_ms = ms_auto;
+    row.timing_record_id = auto_record_id;
     row.rel_l2 = l2_auto;
     row.verdict = ok ? "PASS" : "FAIL";
     csv.write(row);
@@ -1071,6 +1079,7 @@ static int run_case(const Case& c, int iters, unsigned seed, bool verbose, const
     row.shape = csv_shape;
     row.config = launched_cfg.empty() ? "unlogged" : "autotune:" + launched_cfg;
     row.time_ms = ms_auto;
+    row.timing_record_id = auto_record_id;
     row.rel_l2 = l2_auto;
     row.verdict = ok ? "PASS" : "FAIL";
     csv.write(row);

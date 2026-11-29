@@ -446,5 +446,35 @@ int main() {
     assert(jsonString("\"a\\b\n") == "\"\\\"a\\\\b\\n\"");
   }
   assert(completedRecords.empty() && currentCase.leaf.empty());
+  {
+    CaseScope scope("test/leaf", "shape", "complete_entry");
+    ResultCapture capture;
+    auto intended = rememberResult(0.5);
+    const auto captured = capture.recordId(0.5);
+    assert(captured == intended);
+    auto other = rememberResult(0.5);
+    // Equal medians still reject implicit binding; explicit identity selects
+    // the intended invocation even after another implementation is timed.
+    try { emitCsvBinding("shape", "cfg", "PASS", 0.0, 0.5); assert(false); }
+    catch (const std::runtime_error&) {}
+    emitCsvBinding("shape", "cfg", "PASS", 0.0, 0.5, captured);
+    assert(completedRecords[0].bound && !completedRecords[1].bound);
+    try { emitCsvBinding("shape", "cfg", "PASS", 0.0, 0.5, captured); assert(false); }
+    catch (const std::runtime_error&) {}
+    try { emitCsvBinding("shape", "cfg", "PASS", 0.0, 0.25, other); assert(false); }
+    catch (const std::runtime_error&) {}
+    try { emitCsvBinding("foreign", "cfg", "PASS", 0.0, 0.5, other); assert(false); }
+    catch (const std::runtime_error&) {}
+    try { emitCsvBinding("shape", "cfg", "PASS", 0.0, 0.5, nextRecordId); assert(false); }
+    catch (const std::runtime_error&) {}
+    try { (void)capture.recordId(0.5); assert(false); }
+    catch (const std::runtime_error&) {}
+    ResultCapture empty;
+    try { (void)empty.recordId(0.5); assert(false); }
+    catch (const std::runtime_error&) {}
+    emitCsvBinding("shape", "cfg", "PASS", 0.0, 0.5, other);
+    assert(completedRecords[1].bound);
+  }
+  assert(completedRecords.empty() && currentCase.leaf.empty());
   std::cout << "UT adaptive timing policy: PASS\n";
 }

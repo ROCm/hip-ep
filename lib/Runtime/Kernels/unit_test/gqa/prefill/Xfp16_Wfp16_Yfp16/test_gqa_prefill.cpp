@@ -74,6 +74,7 @@ inline int resolveCoverageTier(int argc, char** argv, int default_tier = 3) {
 struct CsvRow {
   std::string shape, config;
   double time_ms = 0.0;
+  uint64_t timing_record_id = 0;
   double rel_l2 = 0.0;
   std::string verdict;
 };
@@ -97,7 +98,8 @@ class CsvWriter {
   }
   ~CsvWriter() { if (f_) std::fclose(f_); }
   void write(const CsvRow& r) {
-    timing::emitCsvBinding(r.shape, r.config, r.verdict, r.rel_l2, r.time_ms);
+    timing::emitCsvBinding(r.shape, r.config, r.verdict, r.rel_l2, r.time_ms,
+                           r.timing_record_id);
     if (!f_) return;
     std::fprintf(f_, "%s,%s,%s,%s,%s,%s,%.6f,%.6e,%s\n",
                  env_or("HIPDNN_RESULTS_OP", "unknown"),
@@ -841,6 +843,7 @@ static bool run_case(const Case& c, int iters, const hipdnn_ep_test::timing::Ran
   // The rows a launch reads: from the window's start below the first query
   // when there is a window, else every key.
   double ms = 0.0;
+  const hipdnn_ep_test::timing::ResultCapture timing_capture;
   hipdnn_ep_test::GpuExecutionScope gpu_timing([] { HIP_CHECK(hipDeviceSynchronize()); });
   gpu_phase.begin();
   {
@@ -865,6 +868,7 @@ static bool run_case(const Case& c, int iters, const hipdnn_ep_test::timing::Ran
   gpu_phase.finish(true);
   gpu_timing.finish();
 
+  const uint64_t timing_record_id = timing_capture.recordId(ms);
   if (c.nd > 0) {
     launched_cfg = "pin:nd=" + std::to_string(c.nd) + " hb=" + std::to_string(c.hb) + " bkv=" + std::to_string(c.bkv);
   }
@@ -892,6 +896,7 @@ static bool run_case(const Case& c, int iters, const hipdnn_ep_test::timing::Ran
           launched_cfg.empty() ? "unlogged" : "autotune:" + launched_cfg;
     }
     row.time_ms = ms;
+    row.timing_record_id = timing_record_id;
     row.rel_l2 = err;
     row.verdict = pass ? "PASS" : "FAIL";
     csv.write(row);
@@ -900,6 +905,7 @@ static bool run_case(const Case& c, int iters, const hipdnn_ep_test::timing::Ran
     row.shape = case_shape(c);
     row.config = launched_cfg.empty() ? "unlogged" : "autotune:" + launched_cfg;
     row.time_ms = ms;
+    row.timing_record_id = timing_record_id;
     row.rel_l2 = err;
     row.verdict = pass ? "PASS" : "FAIL";
     csv.write(row);

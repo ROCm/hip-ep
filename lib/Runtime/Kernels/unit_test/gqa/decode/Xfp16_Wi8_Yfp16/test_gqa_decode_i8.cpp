@@ -64,6 +64,7 @@ inline int resolveCoverageTier(int argc, char** argv, int default_tier = 3) {
 struct CsvRow {
   std::string shape, config;
   double time_ms = 0.0;
+  uint64_t timing_record_id = 0;
   double rel_l2 = 0.0;
   std::string verdict;
 };
@@ -87,7 +88,8 @@ class CsvWriter {
   }
   ~CsvWriter() { if (f_) std::fclose(f_); }
   void write(const CsvRow& r) {
-    timing::emitCsvBinding(r.shape, r.config, r.verdict, r.rel_l2, r.time_ms);
+    timing::emitCsvBinding(r.shape, r.config, r.verdict, r.rel_l2, r.time_ms,
+                           r.timing_record_id);
     if (!f_) return;
     std::fprintf(f_, "%s,%s,%s,%s,%s,%s,%.6f,%.6e,%s\n",
                  env_or("HIPDNN_RESULTS_OP", "gqa"),
@@ -759,6 +761,7 @@ static Result run_case(const Case& c, int iters, unsigned seed, const hipdnn_ep_
 
   double ms_int8 = 0.0, ms_fp16 = 0.0;
   std::string launched_cfg;
+  uint64_t int8_record_id = 0;
   {
     // Each launch reads every key of its cache (no window here).
     const hipdnn_ep_test::ColdKvCopies kv8(dK8, dV8, B * G, max_seq,
@@ -776,6 +779,7 @@ static Result run_case(const Case& c, int iters, unsigned seed, const hipdnn_ep_
     // Use the config captured above; neither timed bench enables logging.
 
     {
+      const hipdnn_ep_test::timing::ResultCapture int8_capture;
       hipdnn_ep_test::captureLogLines(
           nullptr, "", [&]() {
             ms_int8 = bench(kv8, [&](int i) {
@@ -783,6 +787,7 @@ static Result run_case(const Case& c, int iters, unsigned seed, const hipdnn_ep_
             }, lookup_config.empty() ? "hip_gqa_flash_decode"
                                      : "hip_gqa_flash_decode_configured");
           });
+      int8_record_id = int8_capture.recordId(ms_int8);
       for (const std::string& line : cfg_lines) {
         const size_t knobs = line.find("-> ");
         if (line.find("[gqa-cfg]") != std::string::npos &&
@@ -831,6 +836,7 @@ static Result run_case(const Case& c, int iters, unsigned seed, const hipdnn_ep_
     // The int8-KV path is what this leaf covers; the fp16 run above is only a
     // reference point, and its time is in the stdout line.
     row.time_ms = ms_int8;
+    row.timing_record_id = int8_record_id;
     row.rel_l2 = r.relL2_kernel_vs_i8ref;
     row.verdict = r.pass ? "PASS" : "FAIL";
     csv.write(row);

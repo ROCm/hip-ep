@@ -116,7 +116,11 @@ alone do not certify any GPU architecture.
 
 `UT_TIMING_BINDING` ties a CPU-checked CSV shape/config to its exact timing ID
 and returned median. Multiple implementations in a case retain separate IDs;
-unbound comparison timings are not the leaf result. An evidence-binding token
+unbound comparison timings are not the leaf result. Multi-implementation GQA
+leaves use `ResultCapture` around the intended measured invocation and pass its
+record ID to `emitCsvBinding`, so equal medians remain distinguishable. Capture
+requires exactly one new result; explicit binding still validates case, median
+and single use. Implicit duration-only bindings continue to reject ambiguity. An evidence-binding token
 supplied by a consumer binds immutable source, SDK/compiler and executable
 identities to that invocation. Untimed batch scratch preparation (ragged queue
 heads) is bounded and included in wall accounting, not in GPU group totals.

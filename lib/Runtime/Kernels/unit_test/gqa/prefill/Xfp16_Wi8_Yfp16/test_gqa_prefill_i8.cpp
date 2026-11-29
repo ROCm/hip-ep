@@ -70,6 +70,7 @@ inline int resolveCoverageTier(int argc, char** argv, int default_tier = 3) {
 struct CsvRow {
   std::string shape, config;
   double time_ms = 0.0;
+  uint64_t timing_record_id = 0;
   double rel_l2 = 0.0;
   std::string verdict;
 };
@@ -93,7 +94,8 @@ class CsvWriter {
   }
   ~CsvWriter() { if (f_) std::fclose(f_); }
   void write(const CsvRow& r) {
-    timing::emitCsvBinding(r.shape, r.config, r.verdict, r.rel_l2, r.time_ms);
+    timing::emitCsvBinding(r.shape, r.config, r.verdict, r.rel_l2, r.time_ms,
+                           r.timing_record_id);
     if (!f_) return;
     std::fprintf(f_, "%s,%s,%s,%s,%s,%s,%.6f,%.6e,%s\n",
                  env_or("HIPDNN_RESULTS_OP", "gqa"),
@@ -795,6 +797,7 @@ static Result run_case(const Case& c, int iters, unsigned seed, const hipdnn_ep_
 
   double ms_int8 = 0.0, ms_fp16 = 0.0, ms_deq = 0.0;
   std::string launched_cfg;
+  uint64_t int8_record_id = 0;
   {
     // Each launch reads every key of its cache (no window here). The int8 path
     // reads the int8 cache cold and the fp16 scratch it dequantized into warm, as
@@ -813,6 +816,7 @@ static Result run_case(const Case& c, int iters, unsigned seed, const hipdnn_ep_
     // Use the config captured above; neither timed bench enables logging.
 
     {
+      const hipdnn_ep_test::timing::ResultCapture int8_capture;
       hipdnn_ep_test::captureLogLines(
           nullptr, "",
           [&]() {
@@ -823,6 +827,7 @@ static Result run_case(const Case& c, int iters, unsigned seed, const hipdnn_ep_
                           : "dequant_KV+hip_gqa_flash_prefill_v2")
                    : "dequant_KV+hip_gqa_flash_prefill_v3_configured");
           });
+      int8_record_id = int8_capture.recordId(ms_int8);
       for (const std::string& line : cfg_lines) {
         const size_t knobs = line.find("-> ");
         if (line.find("[gqa-cfg]") != std::string::npos &&
@@ -887,6 +892,7 @@ static Result run_case(const Case& c, int iters, unsigned seed, const hipdnn_ep_
     // The int8-KV path is what this leaf covers (dequant + fp16 prefill); the
     // fp16-only and dequant-only times are in the stdout line.
     row.time_ms = ms_int8;
+    row.timing_record_id = int8_record_id;
     row.rel_l2 = r.relL2_path_vs_i8ref;
     row.verdict = r.pass ? "PASS" : "FAIL";
     csv.write(row);
