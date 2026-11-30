@@ -583,6 +583,85 @@ func.func @batch_norm_normalization_has_other_use(%ctx: !hip.context, %x: !full,
   return %y, %n : !full, !full
 }
 
+// The scaled result is also returned, so the bias add cannot join the chain.
+// The add does not match, so it does not claim the scale multiply: the batch
+// normalization fuses with a zero bias and the add stays.
+
+// CHECK-LABEL: func.func @batch_norm_scaled_has_other_use
+// CHECK-SAME:  (%[[CTX:.*]]: !hip.context, %[[X:.*]]: tensor<1x4x2x2xf32>, %[[MEAN:.*]]: tensor<4xf32>, %[[VAR:.*]]: tensor<4xf32>, %[[SCALE:.*]]: tensor<4xf32>, %[[BIAS:.*]]: tensor<4xf32>)
+// CHECK:         %[[BIAS_V:.*]] = tensor.expand_shape %[[BIAS]]
+// CHECK:         %[[ZEROS:.*]] = hip.constant {{.*}}dense<0.000000e+00> : tensor<4xf32>
+// CHECK:         %[[BN:.*]] = hip.batch_norm(%[[CTX]]) ins(%[[X]], %[[SCALE]], %[[ZEROS]], %[[MEAN]], %[[VAR]] :
+// CHECK:         %[[Y:.*]] = hip.add(%[[CTX]]) ins(%[[BN]], %[[BIAS_V]] :
+// CHECK-NOT:     hip.{{sub|mul}}
+// CHECK:         return %[[Y]], %[[BN]]
+func.func @batch_norm_scaled_has_other_use(%ctx: !hip.context, %x: !full,
+                                           %mean: !vec, %var: !vec,
+                                           %scale: !vec, %bias: !vec)
+    -> (!full, !full) {
+  %eps = hip.constant {value = dense<1.0e-5> : tensor<f32>} : tensor<f32>
+  %e0 = tensor.empty() : !vec
+  %vpe = hip.add(%ctx) ins(%var, %eps : !vec, tensor<f32>) outs(%e0 : !vec) -> !vec
+  %e1 = tensor.empty() : !vec
+  %sd = hip.sqrt(%ctx) ins(%vpe : !vec) outs(%e1 : !vec) : !vec
+  %e2 = tensor.empty() : !vec
+  %inv = hip.reciprocal(%ctx) ins(%sd : !vec) outs(%e2 : !vec) : !vec
+
+  %mean_v = tensor.expand_shape %mean [[0, 1, 2]] output_shape [4, 1, 1] : !vec into !view
+  %inv_v = tensor.expand_shape %inv [[0, 1, 2]] output_shape [4, 1, 1] : !vec into !view
+  %scale_v = tensor.expand_shape %scale [[0, 1, 2]] output_shape [4, 1, 1] : !vec into !view
+  %bias_v = tensor.expand_shape %bias [[0, 1, 2]] output_shape [4, 1, 1] : !vec into !view
+
+  %e3 = tensor.empty() : !full
+  %c = hip.sub(%ctx) ins(%x, %mean_v : !full, !view) outs(%e3 : !full) : !full
+  %e4 = tensor.empty() : !full
+  %n = hip.mul(%ctx) ins(%c, %inv_v : !full, !view) outs(%e4 : !full) -> !full
+  %e5 = tensor.empty() : !full
+  %s = hip.mul(%ctx) ins(%n, %scale_v : !full, !view) outs(%e5 : !full) -> !full
+  %e6 = tensor.empty() : !full
+  %y = hip.add(%ctx) ins(%s, %bias_v : !full, !view) outs(%e6 : !full) -> !full
+  return %y, %s : !full, !full
+}
+
+// A multiply by a vector that is itself a reciprocal square root, then a
+// division by another standard deviation. Both ops match a chain of their own.
+// The division ends the longer one, which takes the multiplier as its scale.
+
+// CHECK-LABEL: func.func @batch_norm_multiply_then_divide
+// CHECK-SAME:  (%[[CTX:.*]]: !hip.context, %[[X:.*]]: tensor<1x4x2x2xf32>, %[[MEAN:.*]]: tensor<4xf32>, %[[VAR_A:.*]]: tensor<4xf32>, %[[VAR_B:.*]]: tensor<4xf32>)
+// CHECK:         %[[INV:.*]] = hip.reciprocal
+// CHECK:         %[[ZEROS:.*]] = hip.constant {{.*}}dense<0.000000e+00> : tensor<4xf32>
+// CHECK:         hip.batch_norm(%[[CTX]]) ins(%[[X]], %[[INV]], %[[ZEROS]], %[[MEAN]], %[[VAR_B]] :
+// CHECK-NOT:     hip.{{sub|mul|div}}
+// CHECK:         return
+func.func @batch_norm_multiply_then_divide(%ctx: !hip.context, %x: !full,
+                                           %mean: !vec, %var_a: !vec,
+                                           %var_b: !vec) -> !full {
+  %eps = hip.constant {value = dense<1.0e-5> : tensor<f32>} : tensor<f32>
+  %e0 = tensor.empty() : !vec
+  %vpe_a = hip.add(%ctx) ins(%var_a, %eps : !vec, tensor<f32>) outs(%e0 : !vec) -> !vec
+  %e1 = tensor.empty() : !vec
+  %sd_a = hip.sqrt(%ctx) ins(%vpe_a : !vec) outs(%e1 : !vec) : !vec
+  %e2 = tensor.empty() : !vec
+  %inv = hip.reciprocal(%ctx) ins(%sd_a : !vec) outs(%e2 : !vec) : !vec
+  %e3 = tensor.empty() : !vec
+  %vpe_b = hip.add(%ctx) ins(%var_b, %eps : !vec, tensor<f32>) outs(%e3 : !vec) -> !vec
+  %e4 = tensor.empty() : !vec
+  %sd_b = hip.sqrt(%ctx) ins(%vpe_b : !vec) outs(%e4 : !vec) : !vec
+
+  %mean_v = tensor.expand_shape %mean [[0, 1, 2]] output_shape [4, 1, 1] : !vec into !view
+  %inv_v = tensor.expand_shape %inv [[0, 1, 2]] output_shape [4, 1, 1] : !vec into !view
+  %sd_v = tensor.expand_shape %sd_b [[0, 1, 2]] output_shape [4, 1, 1] : !vec into !view
+
+  %e5 = tensor.empty() : !full
+  %c = hip.sub(%ctx) ins(%x, %mean_v : !full, !view) outs(%e5 : !full) : !full
+  %e6 = tensor.empty() : !full
+  %m = hip.mul(%ctx) ins(%c, %inv_v : !full, !view) outs(%e6 : !full) -> !full
+  %e7 = tensor.empty() : !full
+  %y = hip.div(%ctx) ins(%m, %sd_v : !full, !view) outs(%e7 : !full) : !full
+  return %y : !full
+}
+
 // Cases that must not fuse.
 
 // A view on another dimension than the channel dimension, although it has C
