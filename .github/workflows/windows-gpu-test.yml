@@ -6,8 +6,8 @@ name: Windows GPU Test
 
 # Runs the perf / smoke / OGA suites (job test, on StrixHalo) and the GenAI
 # accuracy suite (job genai_accuracy, on the runners in its matrix, currently
-# Strix) on the self-hosted AMD GPU boxes against the gpu-test-package and
-# hip-python-package artifacts of the same run.
+# Strix and StrixHalo) on the self-hosted AMD GPU boxes against the
+# gpu-test-package and hip-python-package artifacts of the same run.
 #
 # docs_only still runs the test job, on a hosted runner, and skips the suites;
 # genai_accuracy is skipped.
@@ -1092,7 +1092,8 @@ jobs:
 
   # GenAI accuracy on each self-hosted GPU runner in parallel, gated per runner
   # against that runner's latest main results. To add a runner, add a matrix
-  # entry with its label and a unique artifact name.
+  # entry with its label, a unique artifact name, and the models (space
+  # separated) that fit in its GPU memory.
   # See test/genai_accuracy/README.md.
   genai_accuracy:
     if: ${{ !inputs.docs_only }}
@@ -1102,6 +1103,17 @@ jobs:
         include:
           - runner: Strix
             artifact_name: genai-accuracy-results-strix
+            models: >-
+              gpt-oss-20b-webgpu-int4-rtn-block-32
+              Llama-3.1-8B-awq-g128-int4-asym-fp16-onnx-dml
+              gemma-4-E4B-it-fp16-int4-kquant-prune-logits
+              Qwen3.8-27B-fp16-ve-fp16-int4-k_quant-gs128-text-dml-onnx
+          # Qwen3.8-Flash-Next's text weights (~66 GiB, one allocation) do not
+          # fit on Strix.
+          - runner: StrixHalo
+            artifact_name: genai-accuracy-results-strixhalo
+            models: >-
+              Qwen3.8-Flash-Next
     runs-on: ${{ matrix.runner }}
     # Never cancel an in-progress accuracy run: queue newer runs of the same
     # ref on the same runner behind it.
@@ -1142,8 +1154,8 @@ jobs:
           path: gpu-test-package
 
       # -----------------------------------------------------------------------
-      # GenAI accuracy: hipdnn-accuracy-test on each model listed in the steps
-      # below (PPL_VLM for VLMs, PPL for LLMs) through the AMDGPU (HIP) EP, gated
+      # GenAI accuracy: hipdnn-accuracy-test on each model in matrix.models
+      # (PPL_VLM for VLMs, PPL for LLMs) through the AMDGPU (HIP) EP, gated
       # against the latest main run. The framework, venv and HF cache persist under
       # runner.workspace/genai-accuracy. Qwen3.8-Flash-Next is downloaded from
       # Hugging Face into runner.workspace/genai-accuracy/models; the others are
@@ -1165,13 +1177,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Continue"
-          $models = @(
-            "Qwen3.8-Flash-Next",
-            "gpt-oss-20b-webgpu-int4-rtn-block-32",
-            "Llama-3.1-8B-awq-g128-int4-asym-fp16-onnx-dml",
-            "gemma-4-E4B-it-fp16-int4-kquant-prune-logits",
-            "Qwen3.8-27B-fp16-ve-fp16-int4-k_quant-gs128-text-dml-onnx"
-          )
+          $models = @("${{ matrix.models }}" -split "\s+" | Where-Object { $_ })
           # Sets up the framework, venv and wheels once, then makes each model
           # available: in the models root, else downloaded from Hugging Face,
           # else the staged OGA / VLM benchmark copy; a model found nowhere is
@@ -1192,13 +1198,7 @@ jobs:
         run: |
           $ErrorActionPreference = "Continue"
           $failed = 0
-          $models = @(
-            "Qwen3.8-Flash-Next",
-            "gpt-oss-20b-webgpu-int4-rtn-block-32",
-            "Llama-3.1-8B-awq-g128-int4-asym-fp16-onnx-dml",
-            "gemma-4-E4B-it-fp16-int4-kquant-prune-logits",
-            "Qwen3.8-27B-fp16-ve-fp16-int4-k_quant-gs128-text-dml-onnx"
-          )
+          $models = @("${{ matrix.models }}" -split "\s+" | Where-Object { $_ })
           foreach ($model in $models) {
             python hip-ep-src\test\genai_accuracy\run_genai_accuracy.py run `
               --model $model `
@@ -1234,13 +1234,7 @@ jobs:
           $repo = "${{ github.repository }}"
           $eventName = "${{ github.event_name }}"
           $prNumber = "${{ github.event.pull_request.number }}"
-          $models = @(
-            "Qwen3.8-Flash-Next",
-            "gpt-oss-20b-webgpu-int4-rtn-block-32",
-            "Llama-3.1-8B-awq-g128-int4-asym-fp16-onnx-dml",
-            "gemma-4-E4B-it-fp16-int4-kquant-prune-logits",
-            "Qwen3.8-27B-fp16-ve-fp16-int4-k_quant-gs128-text-dml-onnx"
-          )
+          $models = @("${{ matrix.models }}" -split "\s+" | Where-Object { $_ })
           $artifactName = "${{ matrix.artifact_name }}"
           $baselineDir = "genai-accuracy-baseline"
           if (Test-Path -LiteralPath $baselineDir) {

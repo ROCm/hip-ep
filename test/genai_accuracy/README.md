@@ -13,19 +13,25 @@ flow (`TEST_MODE=accuracy`, `GENAI_ACCURACY_TESTS=PPL`, `LLM_RUN_EPS=hip`).
 
 The `genai_accuracy` job of the `Windows GPU Test` workflow
 (`.github/workflows/windows-gpu-test.yml`) runs it on every PR, merge group,
-and push, as a matrix with one leg per self-hosted GPU runner. It currently
-runs on one runner:
+and push, as a matrix with one leg per self-hosted GPU runner. Each leg runs
+only the models listed in its `models` matrix field, the ones that fit in that
+runner's GPU memory:
 
-| Runner label | Results artifact |
-|--------------|------------------|
-| `Strix` | `genai-accuracy-results-strix` |
+| Runner label | Results artifact | Models |
+|--------------|------------------|--------|
+| `Strix` | `genai-accuracy-results-strix` | every model below except `Qwen3.8-Flash-Next` |
+| `StrixHalo` | `genai-accuracy-results-strixhalo` | `Qwen3.8-Flash-Next` |
+
+`Qwen3.8-Flash-Next` loads about 66 GiB of text-model weights in one GPU
+allocation, which fails on `Strix`.
 
 Each runner is gated and reported on its own. To add a runner, add a matrix
-entry with its label and a unique artifact name; the legs run in parallel.
+entry with its label, a unique artifact name, and its space-separated model
+list; the legs run in parallel.
 
 ## What runs
 
-The workflow runs these models in order, each through the same steps. The test
+Each leg runs its models in matrix order, each through the same steps. The test
 follows the modelzoo profile, as in the Jenkins flow:
 
 | Model | Test | Source |
@@ -39,8 +45,8 @@ follows the modelzoo profile, as in the Jenkins flow:
 The staged models are the same ones the `Run OGA benchmark` and `Run VLM
 benchmark` steps use: `<runner.workspace>/amdgpu-oga-models/<model>` or
 `<runner.workspace>/amdgpu-vlm-models/<model>`, looked up by directory name.
-They are used in place, not copied, and must be staged on every runner the job
-runs on.
+They are used in place, not copied, and must be staged on every runner whose
+model list includes them.
 
 - `PPL_VLM` (VLM profile): conditional perplexity of `lmms-lab/flickr30k` test
   captions given the image. Parameters come from the framework's
@@ -110,7 +116,8 @@ framework, venv and wheels once, then for each model:
 One model failing to download does not stop the others; `prepare` then exits
 non-zero.
 
-Each run hard-links the model into its work dir, because `run_accuracy.py`
+Each run hard-links the model, subdirectories included (e.g. a
+`vision_encoder/` component), into its work dir, because `run_accuracy.py`
 overwrites `genai_config.json` in the model directory; the metadata files are
 copied, so a staged model is never modified. The work dir must be on the same
 volume as the model store and the staged models.

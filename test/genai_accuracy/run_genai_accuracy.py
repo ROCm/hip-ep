@@ -456,25 +456,34 @@ def _mirror_model(source: Path, target: Path) -> None:
 
     run_accuracy.py switches configs by overwriting genai_config.json in the
     model dir, so it must not run on the shared download. Hard links keep the
-    weights out of a second copy; metadata files are copied.
+    weights out of a second copy; metadata files are copied. Subdirectories
+    are mirrored too: some models keep a component (e.g. vision_encoder/) in
+    its own directory referenced from genai_config.json.
     """
     if target.exists():
         shutil.rmtree(target)
     target.mkdir(parents=True)
-    for entry in source.iterdir():
-        if entry.name.startswith(".") or not entry.is_file():
-            continue
-        destination = target / entry.name
-        if entry.suffix == ".json":
-            shutil.copy2(entry, destination)
-            continue
-        try:
-            os.link(entry, destination)
-        except OSError as exc:
-            raise SystemExit(
-                f"Cannot hard-link {entry} into {target} ({exc}); keep the work "
-                "dir on the same volume as the model store"
-            ) from None
+    # followlinks: the model dir and its subdirectories may be links into the
+    # store or the staged benchmark copy.
+    for root, dirs, files in os.walk(source, followlinks=True):
+        dirs[:] = [d for d in dirs if not d.startswith(".")]
+        target_root = target / Path(root).relative_to(source)
+        target_root.mkdir(parents=True, exist_ok=True)
+        for name in files:
+            if name.startswith("."):
+                continue
+            entry = Path(root) / name
+            destination = target_root / name
+            if entry.suffix == ".json":
+                shutil.copy2(entry, destination)
+                continue
+            try:
+                os.link(entry, destination)
+            except OSError as exc:
+                raise SystemExit(
+                    f"Cannot hard-link {entry} into {target} ({exc}); keep the "
+                    "work dir on the same volume as the model store"
+                ) from None
 
 
 def _rewrite_sessions(node, provider_options: list) -> None:
