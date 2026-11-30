@@ -265,6 +265,12 @@ struct FoldSliceStackConcat : public OpRewritePattern<tensor::InsertSliceOp> {
         dps && dps.isDpsInit(&use))
       return rewriter.notifyMatchFailure(
           op, "stack is the destination of its user");
+    // The replacement runs where the user is. In another block, such as a loop
+    // body, that can run more often than the stack was built, so the single
+    // stack copy would become a transpose per iteration. Keep the chain then.
+    if (user->getBlock() != op->getBlock())
+      return rewriter.notifyMatchFailure(op,
+                                         "stack is used in a different block");
 
     std::optional<SliceStack> stack = matchSliceStack(op.getResult());
     if (!stack)

@@ -290,4 +290,38 @@ module {
         : tensor<1x3x1x4x5xi1> into tensor<1x3x2x4x5xi1>
     return %s1 : tensor<1x3x2x4x5xi1>
   }
+
+  // --------------------------------------------------------------------------
+  // Negative: the stack is built once, outside an scf.for, and its only user is
+  // inside the loop body. Replacing the stack at that user would run the
+  // transpose on every iteration, so the insert chain is kept.
+  // --------------------------------------------------------------------------
+  func.func private @consume_stack(tensor<1x3x2x4x5xf32>)
+  // KEEP-LABEL: func.func @keep_stack_used_in_loop
+  // KEEP:         tensor.insert_slice
+  // KEEP:         scf.for
+  // KEEP-NOT:     hip.transpose
+  func.func @keep_stack_used_in_loop(%ctx: !hip.context,
+                                     %y: tensor<1x6x4x5xf32>) {
+    %p0 = tensor.extract_slice %y[0, 0, 0, 0] [1, 3, 4, 5] [1, 1, 1, 1]
+        : tensor<1x6x4x5xf32> to tensor<1x3x4x5xf32>
+    %e0 = tensor.expand_shape %p0 [[0], [1], [2, 3], [4]] output_shape [1, 3, 1, 4, 5]
+        : tensor<1x3x4x5xf32> into tensor<1x3x1x4x5xf32>
+    %p1 = tensor.extract_slice %y[0, 3, 0, 0] [1, 3, 4, 5] [1, 1, 1, 1]
+        : tensor<1x6x4x5xf32> to tensor<1x3x4x5xf32>
+    %e1 = tensor.expand_shape %p1 [[0], [1], [2, 3], [4]] output_shape [1, 3, 1, 4, 5]
+        : tensor<1x3x4x5xf32> into tensor<1x3x1x4x5xf32>
+    %stack = tensor.empty() : tensor<1x3x2x4x5xf32>
+    %s0 = tensor.insert_slice %e0 into %stack[0, 0, 0, 0, 0] [1, 3, 1, 4, 5] [1, 1, 1, 1, 1]
+        : tensor<1x3x1x4x5xf32> into tensor<1x3x2x4x5xf32>
+    %s1 = tensor.insert_slice %e1 into %s0[0, 0, 1, 0, 0] [1, 3, 1, 4, 5] [1, 1, 1, 1, 1]
+        : tensor<1x3x1x4x5xf32> into tensor<1x3x2x4x5xf32>
+    %c0 = arith.constant 0 : index
+    %c4 = arith.constant 4 : index
+    %c1 = arith.constant 1 : index
+    scf.for %i = %c0 to %c4 step %c1 {
+      func.call @consume_stack(%s1) : (tensor<1x3x2x4x5xf32>) -> ()
+    }
+    return
+  }
 }
