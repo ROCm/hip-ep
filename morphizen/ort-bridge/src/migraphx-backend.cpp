@@ -56,11 +56,16 @@ const MigraphxPlugin *load_plugin(std::string &error) {
     // Resolve the plugin's MIGraphX DLLs from its own directory: in a wheel
     // install python.exe is elsewhere, so the plain LoadLibraryW inside
     // Plugin::get would not find migraphx_c.dll. The module stays loaded and
-    // Plugin::get then finds it by path.
-    (void)LoadLibraryExW((std::filesystem::u8path(
-                              std::string(path.begin(), path.end())) += ".dll")
-                             .c_str(),
-                         nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+    // Plugin::get then finds it by path. MIGraphX also loads its GPU target
+    // by bare name at compile time (dynamic_loader), so preload that too.
+    const auto plugin_path =
+        std::filesystem::u8path(std::string(path.begin(), path.end()));
+    (void)LoadLibraryExW(
+        (plugin_path.parent_path() / L"migraphx_gpu.dll").c_str(), nullptr,
+        LOAD_WITH_ALTERED_SEARCH_PATH);
+    (void)LoadLibraryExW(
+        std::filesystem::path(plugin_path).concat(L".dll").c_str(), nullptr,
+        LOAD_WITH_ALTERED_SEARCH_PATH);
 #endif
     auto *handle = Plugin::get(std::string(path.begin(), path.end()));
     if (handle == nullptr) {
