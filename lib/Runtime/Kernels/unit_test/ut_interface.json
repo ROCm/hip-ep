@@ -568,7 +568,7 @@
       "source": "test_qmoe_ragged_mm_u2.cpp",
       "capabilities": {
         "coverage": false,
-        "timing": "none",
+        "timing": "shared",
         "mode": "label_only",
         "rank": false
       },
@@ -580,7 +580,7 @@
       "examples": [
         {"name": "suite_tier1", "coverage": 1}
       ],
-      "gaps": ["custom_shape", "coverage", "shared_timer", "results_csv", "make_api"]
+      "gaps": ["custom_shape", "coverage", "make_api"]
     },
     {
       "leaf": "gather_block_quantized/Xi64_Wu4_Yfp16",
