@@ -12,6 +12,7 @@ add_library(HipToLLVM STATIC
   ConvTransposeLowering.cpp
   MatmulLowering.cpp
   RocMlirLowering.cpp
+  DumpTensorLowering.cpp
   ElementwiseLowering.cpp
   PowerLowering.cpp
   ActivationLowering.cpp

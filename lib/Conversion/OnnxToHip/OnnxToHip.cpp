@@ -13,6 +13,7 @@
 
 #include "OnnxToHipUtils.h"
 
+#include "hip/Compiler/TensorDump.h"
 #include "hip/debug_log.h"
 #include "hip/timing.h"
 
@@ -551,6 +552,32 @@ void ConvertOnnxToHipPass::runOnOperation() {
        llvm::make_early_inc_range(module.getOps<mlir::func::FuncOp>())) {
     if (funcOp.isDeclaration())
       continue;
+    // Tensor dumps name each value by its ONNX output. Conversion patterns
+    // copy op locations more reliably than attributes, so keep the names as
+    // locations too. Off unless HIP_EP_TENSOR_DUMP_DIR is set, so normal builds
+    // keep their IR unchanged.
+    if (::hip::compiler::tensorDumpRequestedAtCompile())
+      funcOp.walk([&](mlir::Operation *onnxOp) {
+        if (!onnxOp->getName().getStringRef().starts_with("onnx."))
+          return;
+        auto outputs = onnxOp->getAttrOfType<mlir::ArrayAttr>("node.outputs");
+        if (!outputs || outputs.size() != onnxOp->getNumResults() ||
+            outputs.empty())
+          return;
+        mlir::SmallVector<mlir::Location> resultLocs;
+        resultLocs.reserve(outputs.size());
+        for (mlir::Attribute output : outputs) {
+          auto name = mlir::dyn_cast<mlir::StringAttr>(output);
+          if (!name || name.getValue().empty())
+            return; // A partial list would misnumber the results.
+          resultLocs.push_back(mlir::NameLoc::get(name, onnxOp->getLoc()));
+        }
+        if (resultLocs.size() == 1)
+          onnxOp->setLoc(resultLocs.front());
+        else
+          onnxOp->setLoc(
+              mlir::FusedLoc::get(onnxOp->getContext(), resultLocs));
+      });
     // Pre-lowering ONNX rewrites that must run BEFORE constants become
     // hip.constant carriers:
     //   * Gather(Shape(x), const_idx) -> tensor.from_elements(tensor.dim),

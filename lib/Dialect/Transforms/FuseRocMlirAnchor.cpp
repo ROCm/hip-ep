@@ -12,6 +12,7 @@
 
 #include "hip/Dialect/IR/HipDialect.h"
 #include "hip/Dialect/Transforms/Passes.h"
+#include "hip/Dialect/Transforms/TensorDumpNames.h"
 
 #include <llvm/ADT/SmallVectorExtras.h>
 #include <llvm/Support/Debug.h>
@@ -837,6 +838,9 @@ RocMlirOp outline(const KernelParts &parts, bool elementwise,
   auto dispatch =
       RocMlirOp::create(rewriter, loc, resultTypes, SymbolRefAttr::get(kernel),
                         context, dispatchOperands, inits);
+  // The originals still have their defining ops here. Their ONNX names are
+  // what the tensor dump reports, once the replacement below detaches them.
+  recordRmtDumpNames(dispatch, operands.getArrayRef(), results);
   for (auto [value, replacement] : llvm::zip(results, dispatch.getResults()))
     rewriter.replaceUsesWithIf(value, replacement, [&](OpOperand &use) {
       return !ops.contains(use.getOwner());
