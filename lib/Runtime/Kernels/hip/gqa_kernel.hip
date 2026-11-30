@@ -6,6 +6,7 @@
 #include <hip/hip_runtime.h>
 #include <hip/hip_fp16.h>
 #include <cstdint>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <algorithm>
@@ -5244,63 +5245,146 @@ static inline void dispatchPrefillV8x(
     #undef LAUNCH_V8X
 }
 
-// Online autotune: kWarmup launches cycling the candidates, one timed probe
-// launch per candidate, then kRounds timed batches per candidate, min over
-// rounds. A batch is kIters launches, cut down for long kernels to about
-// kBatchMs of work: a long prompt has up to 36 candidates and would otherwise
-// spend minutes tuning, while a short one keeps the full batch the event timer
-// needs. Returns the index of the fastest. Callers launch without the sink: it
-// is one FMA per row in the epilogue, so it cannot change the winner. The
-// window is passed through, because it changes how many KV tiles a block
-// walks.
+// A short kernel can finish before the host has submitted the next launch.
+// Queue each timed batch behind the same bounded coherent hold used by the
+// native timing path, then release it before waiting for the stop event. This
+// excludes host submission gaps without changing the candidate set/statistic.
+__global__ void prefill_tune_hold(const volatile int* release) {
+  for (int spin = 0; spin < (1 << 16) && *release == 0; ++spin)
+    __builtin_amdgcn_s_sleep(127);
+}
+
+class PrefillTuneBatchGate {
+ public:
+  explicit PrefillTuneBatchGate(hipStream_t stream) : stream_(stream) {
+    void* host = nullptr;
+    if (hipHostMalloc(&host, sizeof(int),
+                      hipHostMallocMapped | hipHostMallocCoherent) != hipSuccess)
+      return;
+    void* device = nullptr;
+    if (hipHostGetDevicePointer(&device, host, 0) != hipSuccess) {
+      (void)hipHostFree(host);
+      return;
+    }
+    host_ = static_cast<int*>(host);
+    device_ = static_cast<const int*>(device);
+    *host_ = 1;
+  }
+  ~PrefillTuneBatchGate() {
+    if (!host_) return;
+    open();
+    (void)hipStreamSynchronize(stream_);
+    (void)hipHostFree(const_cast<int*>(host_));
+  }
+  PrefillTuneBatchGate(const PrefillTuneBatchGate&) = delete;
+  PrefillTuneBatchGate& operator=(const PrefillTuneBatchGate&) = delete;
+  void close() {
+    if (!host_) return;
+    *host_ = 0;
+    prefill_tune_hold<<<1, 1, 0, stream_>>>(device_);
+  }
+  void open() { if (host_) *host_ = 1; }
+  bool available() const { return host_ != nullptr; }
+ private:
+  hipStream_t stream_;
+  volatile int* host_ = nullptr;
+  const int* device_ = nullptr;
+};
+
+// Queue bounded timed batches before releasing the stream hold. A lone
+// positive low timestamp can still understate a short batch, so compare the
+// median of four complete rounds instead of its minimum. Keep every valid
+// sample, including slow ones. Nonpositive/nonfinite event durations require
+// fresh event resources, as in the native timing path; retries are bounded.
 template <typename LaunchFn, typename NameFn>
 static int tunePrefillCandidates(hipStream_t stream, int nc, LaunchFn&& launch,
                                  NameFn&& name, int d, int sq, int skv)
 {
     if (nc <= 1) return 0;
     constexpr int kWarmup = 30, kRounds = 4, kIters = 30;
+    constexpr int kInvalidRetries = 2;
     constexpr float kBatchMs = 25.0f;
     for (int w = 0; w < kWarmup; ++w) launch(w % nc);
     (void)hipDeviceSynchronize();
 
-    hipEvent_t ev0, ev1;
-    (void)hipEventCreate(&ev0);
-    (void)hipEventCreate(&ev1);
+    hipEvent_t ev0 = nullptr, ev1 = nullptr;
+    auto destroyEvents = [&]() {
+        if (ev0) (void)hipEventDestroy(ev0);
+        if (ev1) (void)hipEventDestroy(ev1);
+        ev0 = ev1 = nullptr;
+    };
+    auto renewEvents = [&]() {
+        destroyEvents();
+        if (hipEventCreate(&ev0) != hipSuccess ||
+            hipEventCreate(&ev1) != hipSuccess) {
+            destroyEvents();
+            return false;
+        }
+        return true;
+    };
+    if (!renewEvents()) return -1;
+    PrefillTuneBatchGate gate(stream);
+    int invalid = 0;
+    auto measure = [&](int idx, int count, float& ms) {
+        for (int retry = 0; retry <= kInvalidRetries; ++retry) {
+            if (!ev0 || !ev1) return false;
+            gate.close();
+            const hipError_t start = hipEventRecord(ev0, stream);
+            for (int i = 0; i < count; ++i) launch(idx);
+            const hipError_t stop = hipEventRecord(ev1, stream);
+            gate.open();
+            const hipError_t waited = hipEventSynchronize(ev1);
+            const hipError_t elapsed = hipEventElapsedTime(&ms, ev0, ev1);
+            if (start != hipSuccess || stop != hipSuccess ||
+                waited != hipSuccess || elapsed != hipSuccess) return false;
+            if (ms > 0.0f && std::isfinite(ms)) return true;
+            ++invalid;
+            (void)hipStreamSynchronize(stream);
+            if (!renewEvents()) return false;
+        }
+        return false;
+    };
     std::vector<int> iters(nc, kIters);
     for (int idx = 0; idx < nc; ++idx) {
-        (void)hipEventRecord(ev0, stream);
-        launch(idx);
-        (void)hipEventRecord(ev1, stream);
-        (void)hipEventSynchronize(ev1);
         float ms = 0.0f;
-        (void)hipEventElapsedTime(&ms, ev0, ev1);
-        if (ms > 0.0f)
+        if (measure(idx, 1, ms))
             iters[idx] = std::max(1, std::min(kIters, static_cast<int>(kBatchMs / ms)));
     }
-    std::vector<float> best_ms(nc, 1.0e30f);
+    std::vector<std::vector<float>> samples(nc);
+    for (auto& row : samples) row.reserve(kRounds);
     for (int r = 0; r < kRounds; ++r) {
         for (int idx = 0; idx < nc; ++idx) {
             launch(idx);
-            (void)hipEventRecord(ev0, stream);
-            for (int i = 0; i < iters[idx]; ++i) launch(idx);
-            (void)hipEventRecord(ev1, stream);
-            (void)hipEventSynchronize(ev1);
             float ms = 0.0f;
-            (void)hipEventElapsedTime(&ms, ev0, ev1);
-            ms /= iters[idx];
-            if (ms < best_ms[idx]) best_ms[idx] = ms;
+            if (measure(idx, iters[idx], ms)) samples[idx].push_back(ms / iters[idx]);
         }
     }
-    (void)hipEventDestroy(ev0);
-    (void)hipEventDestroy(ev1);
+    destroyEvents();
 
-    if (envPrefillTuneDebug()) {
-        for (int i = 0; i < nc; ++i)
-            fprintf(stderr, "[prefill-tune] d=%d sq=%d skv=%d %-26s : %.5f ms/call\n",
-                    d, sq, skv, name(i).c_str(), best_ms[i]);
+    std::vector<float> median_ms(nc, 1.0e30f);
+    for (int idx = 0; idx < nc; ++idx) {
+        // Incomplete timing cannot become a cached winner. The caller retains
+        // its existing fallback if no candidate has four valid rounds.
+        if (samples[idx].size() != kRounds) continue;
+        auto sorted = samples[idx];
+        std::sort(sorted.begin(), sorted.end());
+        median_ms[idx] = sorted[kRounds / 2];
     }
-    int best = 0;
-    for (int i = 1; i < nc; ++i) if (best_ms[i] < best_ms[best]) best = i;
+    if (envPrefillTuneDebug()) {
+        fprintf(stderr, "[prefill-tune] submission=%s statistic=median invalid=%d\n",
+                gate.available() ? "queued" : "direct", invalid);
+        for (int idx = 0; idx < nc; ++idx) {
+            fprintf(stderr, "[prefill-tune] d=%d sq=%d skv=%d %-26s : %.9g ms/call rounds=",
+                    d, sq, skv, name(idx).c_str(), median_ms[idx]);
+            for (size_t r = 0; r < samples[idx].size(); ++r)
+                fprintf(stderr, "%s%.9g", r ? "," : "", samples[idx][r]);
+            fprintf(stderr, "\n");
+        }
+    }
+    int best = -1;
+    for (int idx = 0; idx < nc; ++idx)
+        if (median_ms[idx] < 1.0e30f &&
+            (best < 0 || median_ms[idx] < median_ms[best])) best = idx;
     return best;
 }
 
@@ -5367,6 +5451,7 @@ static int prefillTunedRun(
                                            nullptr, Hq, 0, false);
                     },
                     [&](int i) { return prefillV8xName(cands[i]); }, d, sq, skv);
+                if (best < 0) return -1;
                 cfg = cands[best];
                 g_v8x_cfg_cache[key] = cfg;
             }
@@ -5393,6 +5478,7 @@ static int prefillTunedRun(
                                        local_window_size, key_bias, key_bias_stride, false);
                 },
                 [&](int i) { return prefillV6xName(cands[i]); }, d, sq, skv);
+            if (best < 0) return -1;
             cfg = cands[best];
             g_v6x_cfg_cache[key] = cfg;
         }
