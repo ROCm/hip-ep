@@ -351,6 +351,13 @@ void mlir::hip::buildOnnxToHipPipelineTail(
   pm.addNestedPass<func::FuncOp>(
       mlir::hip::createPromoteStridedHipOperandsPass());
 
+  // 6b. Correctness: the Winograd kernel reads a few bytes around its input,
+  //     which is only safe inside a runtime pool (allocated with slack at
+  //     both ends). Copy any other input into a fresh alloc, which
+  //     hip-pool-allocs then pools. After promote-strided, whose copies are
+  //     already pooled allocs.
+  pm.addNestedPass<func::FuncOp>(mlir::hip::createWinogradGuardInputsPass());
+
   // 6c. Pool quality: normalize dynamic allocation sizes after all view and
   //     allocation rewrites, immediately before hip-pool-allocs.
   addPoolAllocsShapePreconditionPasses(pm);
@@ -579,7 +586,9 @@ void mlir::hip::buildRocMlirPipeline(
 
 void mlir::hip::addRocMlirFusionPasses(
     OpPassManager &pm, const FuseRocMlirAnchorPassOptions &fuseOptions,
-    llvm::StringRef reportPath) {
+    llvm::StringRef reportPath, bool winograd) {
+  if (winograd)
+    pm.addNestedPass<func::FuncOp>(createWinogradConvPass());
   pm.addNestedPass<func::FuncOp>(createHoistPointwiseOverViewsPass());
   pm.addNestedPass<func::FuncOp>(createRocMlirPrepareQuantPass());
   pm.addNestedPass<func::FuncOp>(createFuseRocMlirElementwisePass());

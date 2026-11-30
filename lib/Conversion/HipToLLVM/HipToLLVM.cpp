@@ -232,6 +232,7 @@ populateLoweringPatterns(LLVMTypeConverter &typeConverter,
   populateConvTransposeLoweringPatterns(typeConverter, patterns);
   populateMatmulLoweringPatterns(typeConverter, patterns);
   populateRocMlirLoweringPatterns(typeConverter, patterns);
+  populateWinogradConvLoweringPatterns(typeConverter, patterns);
   populateElementwiseLoweringPatterns(typeConverter, patterns);
   populatePowerLoweringPatterns(typeConverter, patterns);
   populateActivationLoweringPatterns(typeConverter, patterns);
@@ -365,7 +366,12 @@ void ConvertHipToLLVMPass::runOnOperation() {
   DenseSet<Dialect *> seenDialects;
   SmallVector<Operation *> mappedInputOps;
   SmallVector<Value> scratches;
+  bool badWinogradInput = false;
   module.walk([&](Operation *op) {
+    // Checked on the unconverted IR: the pattern cannot see the producer of
+    // its input once that has been lowered.
+    if (auto conv = dyn_cast<WinogradConvOp>(op))
+      badWinogradInput |= failed(verifyWinogradConvInputGuard(conv));
     Dialect *dialect = op->getDialect();
     if (seenDialects.insert(dialect).second)
       populateDialectLowerings(dialect, typeConverter, alternatives, target);
@@ -375,6 +381,8 @@ void ConvertHipToLLVMPass::runOnOperation() {
       if (access.supportsHostMappedInputs())
         mappedInputOps.push_back(op);
   });
+  if (badWinogradInput)
+    return signalPassFailure();
 
   RuntimeAccessOverrides overrides(alternatives);
   llvm::erase_if(mappedInputOps, [&](Operation *op) {
