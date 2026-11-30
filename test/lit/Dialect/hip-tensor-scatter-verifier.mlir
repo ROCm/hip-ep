@@ -35,3 +35,16 @@ func.func @write_indices_type(%ctx: !hip.context, %past: memref<1x16x8xf16, 1>,
       outs(%out : memref<1x16x8xf16, 1>) {axis = 1 : i64}
   return
 }
+
+// -----
+
+func.func @write_indices_batch(%ctx: !hip.context,
+    %past: memref<2x16x8xf16, 1>, %update: memref<2x2x8xf16, 1>,
+    %wi: memref<1xi64, 1>, %out: memref<2x16x8xf16, 1>) {
+  // expected-error @+1 {{write_indices must be [B] int64}}
+  hip.tensor_scatter(%ctx) ins(%past, %update : memref<2x16x8xf16, 1>,
+                               memref<2x2x8xf16, 1>)
+      write_indices(%wi : memref<1xi64, 1>)
+      outs(%out : memref<2x16x8xf16, 1>) {axis = 1 : i64}
+  return
+}

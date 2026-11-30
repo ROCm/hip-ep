@@ -4950,7 +4950,10 @@ LogicalResult MlaAttentionOp::verify() {
     return emitOpError("query, cache, output and scales must be fp16");
   if (Value lengths = getKvSeqlen()) {
     auto t = cast<ShapedType>(lengths.getType());
-    if (t.getRank() != 1 || !t.getElementType().isInteger(64))
+    auto q = cast<ShapedType>(getQuery().getType());
+    if (t.getRank() != 1 || !t.getElementType().isInteger(64) ||
+        (!t.isDynamicDim(0) && !q.isDynamicDim(0) &&
+         t.getDimSize(0) != q.getDimSize(0)))
       return emitOpError("kv_seqlen must be [B] int64");
   }
 
@@ -5034,7 +5037,9 @@ LogicalResult KvAttentionOp::verify() {
     return emitOpError("key and value must have the same number of rows");
   if (Value lengths = getKvSeqlen()) {
     auto t = cast<ShapedType>(lengths.getType());
-    if (t.getRank() != 1 || !t.getElementType().isInteger(64))
+    if (t.getRank() != 1 || !t.getElementType().isInteger(64) ||
+        (!t.isDynamicDim(0) && !q.isDynamicDim(0) &&
+         t.getDimSize(0) != q.getDimSize(0)))
       return emitOpError("kv_seqlen must be [B] int64");
   }
   return success();
@@ -5466,7 +5471,9 @@ LogicalResult TensorScatterOp::verify() {
   }
   if (Value wi = getWriteIndices()) {
     auto t = cast<ShapedType>(wi.getType());
-    if (t.getRank() != 1 || !t.getElementType().isInteger(64))
+    if (t.getRank() != 1 || !t.getElementType().isInteger(64) ||
+        (!t.isDynamicDim(0) && !past.isDynamicDim(0) &&
+         t.getDimSize(0) != past.getDimSize(0)))
       return emitOpError("write_indices must be [B] int64");
   }
   return success();
