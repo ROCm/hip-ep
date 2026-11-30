@@ -30,6 +30,7 @@
 #include "llvm/Support/raw_ostream.h"
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -91,11 +92,30 @@ struct RocMlirEmbedOptions {
       nullptr;
 };
 
-// ROCK_ARCH wins, else a default the rock backend can parse.
+// The GPU the kernels run on: the calling thread's current HIP device, which
+// is the one the runtime dispatches to.
+struct RocMlirDevice {
+  std::string arch;  // gcnArchName without target features ("gfx1151")
+  int64_t numCU = 0; // multiProcessorCount (WGPs on RDNA)
+};
+
+// Empty when no HIP runtime or device answers. Each device is queried once.
+std::optional<RocMlirDevice> queryRocMlirDevice();
+
+// ROCK_ARCH wins, else the device's arch, else the build's default arch.
 std::string resolveRocMlirArch();
 
-// The compute-unit count rocMLIR should tune for: the device's
-// multiProcessorCount (WGPs on RDNA), or 0 when no device answers.
+// The compute-unit count to stamp as rock.num_cu when compiling for
+// `targetArch`: `overrideCU` when positive; else the device's count, but only
+// when the device is a `targetArch` part (a count read from another chip would
+// tune for, and key the problem cache with, the wrong hardware); else 0, which
+// leaves rock.num_cu unset so rocMLIR assumes the arch's minimum. Pure, so the
+// policy is testable without a GPU.
+int64_t selectRocMlirNumCU(int64_t overrideCU, StringRef targetArch,
+                           const std::optional<RocMlirDevice> &device);
+
+// selectRocMlirNumCU for resolveRocMlirArch(), with HIPDNN_EP_ROCMLIR_NUM_CU as
+// the override and queryRocMlirDevice() as the device.
 int64_t resolveRocMlirNumCU();
 
 // Whether full and exhaustive tuning may add split-K variants of every tile

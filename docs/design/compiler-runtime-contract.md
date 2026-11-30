@@ -90,10 +90,17 @@ values; anything else warns and stays on quick.
 That tool writes LLVM bitcode; it does not stamp `Metadata.rocmlir_arch`.
 The perfConfig a kernel was tuned to is baked into its code object, so a tuned
 and an untuned artifact are not interchangeable even on the same GPU.
-Every rocMLIR kernel carries `rock.num_cu`, the device's `multiProcessorCount`
-(WGPs on RDNA; `hip-rocmlir-compiler --num-cu <n>` sets it for offline compiles). It changes the
-tile grouping and which split-K variants the tuning space holds, so a known
-count adds a `+cu=<n>` suffix (`gfx1151+autotune=quick+cu=20`). Full and
+Every rocMLIR kernel carries `rock.num_cu` when a compute-unit count is known.
+The arch and the count come from the same device: the calling thread's current
+HIP device, the one the runtime dispatches to (`multiProcessorCount`, WGPs on
+RDNA). `HIPDNN_EP_ROCMLIR_NUM_CU=<n>` (or `hip-rocmlir-compiler --num-cu <n>`,
+which wins) sets the count explicitly. Without it, the device's count is used
+only when the device is the target arch; with `ROCK_ARCH` naming another chip
+the count stays unset and rocMLIR assumes the arch's minimum, so a count read
+from one chip never tunes, or keys the problem cache for, another. The count
+changes the tile grouping and which split-K variants the tuning space holds,
+and it is the second field of every problem-cache key, so a known count adds a
+`+cu=<n>` suffix (`gfx1151+autotune=quick+cu=20`). Full and
 exhaustive tuning add split-K variants of every tile
 (`rock.enable_splitk_for_tuning`) only with `HIPDNN_EP_ROCMLIR_SPLITK=1`, which
 adds `+splitk` to those spaces; quick tuning always searches the quick list as
