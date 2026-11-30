@@ -4936,6 +4936,12 @@ LogicalResult MlaAttentionOp::verify() {
     return emitOpError("cache must be [B, 1, T, kv_lora_rank + qk_rope_dim]");
   if (!lastDimIs(getOutput(), 3, heads * dv))
     return emitOpError("output must be [B, S, num_heads * v_dim]");
+  auto isF16 = [](Value v) {
+    return !v || cast<ShapedType>(v.getType()).getElementType().isF16();
+  };
+  if (!isF16(getQuery()) || !isF16(getCache()) || !isF16(getOutput()) ||
+      !isF16(getKBScales()) || !isF16(getVBScales()))
+    return emitOpError("query, cache, output and scales must be fp16");
   if (Value lengths = getKvSeqlen()) {
     auto t = cast<ShapedType>(lengths.getType());
     if (t.getRank() != 1 || !t.getElementType().isInteger(64))
