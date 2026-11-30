@@ -1107,13 +1107,15 @@ jobs:
               gpt-oss-20b-webgpu-int4-rtn-block-32
               Llama-3.1-8B-awq-g128-int4-asym-fp16-onnx-dml
               gemma-4-E4B-it-fp16-int4-kquant-prune-logits
-              Qwen3.8-27B-fp16-ve-fp16-int4-k_quant-gs128-text-dml-onnx
-          # Qwen3.8-Flash-Next's text weights (~66 GiB, one allocation) do not
-          # fit on Strix.
+          # The large models run on StrixHalo: Qwen3.8-Flash-Next's text
+          # weights (~66 GiB, one allocation) do not fit on Strix, and
+          # Qwen3.8-27B fails there with a GPU fault (hip error 719) while
+          # loading its weights.
           - runner: StrixHalo
             artifact_name: genai-accuracy-results-strixhalo
             models: >-
               Qwen3.8-Flash-Next
+              Qwen3.8-27B-fp16-ve-fp16-int4-k_quant-gs128-text-dml-onnx
     runs-on: ${{ matrix.runner }}
     # Never cancel an in-progress accuracy run: queue newer runs of the same
     # ref on the same runner behind it.

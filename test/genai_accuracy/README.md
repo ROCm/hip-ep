@@ -19,11 +19,12 @@ runner's GPU memory:
 
 | Runner label | Results artifact | Models |
 |--------------|------------------|--------|
-| `Strix` | `genai-accuracy-results-strix` | every model below except `Qwen3.8-Flash-Next` |
-| `StrixHalo` | `genai-accuracy-results-strixhalo` | `Qwen3.8-Flash-Next` |
+| `Strix` | `genai-accuracy-results-strix` | every model below except the two Qwen3.8 models |
+| `StrixHalo` | `genai-accuracy-results-strixhalo` | `Qwen3.8-Flash-Next`, `Qwen3.8-27B-fp16-ve-fp16-int4-k_quant-gs128-text-dml-onnx` |
 
 `Qwen3.8-Flash-Next` loads about 66 GiB of text-model weights in one GPU
-allocation, which fails on `Strix`.
+allocation, which fails on `Strix`. `Qwen3.8-27B-fp16-ve-fp16-int4-k_quant-gs128-text-dml-onnx`
+fails on `Strix` with a GPU fault (hip error 719) while uploading its weights.
 
 Each runner is gated and reported on its own. To add a runner, add a matrix
 entry with its label, a unique artifact name, and its space-separated model
