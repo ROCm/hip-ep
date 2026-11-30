@@ -4921,6 +4921,9 @@ LogicalResult MlaAttentionOp::verify() {
   if (dv != nope + rope)
     return emitOpError("v_dim must equal qk_nope_dim + qk_rope_dim (prefill "
                        "attends with one head dim)");
+  const double scale = getScaleAttr().getValueAsDouble();
+  if (!(scale > 0.0) || !std::isfinite(scale))
+    return emitOpError("scale must be positive");
   if (block < 0 ||
       (block > 0 &&
        (block < 16 || !llvm::isPowerOf2_64(static_cast<uint64_t>(block)) ||
@@ -5009,6 +5012,9 @@ LogicalResult KvAttentionOp::verify() {
   if (heads <= 0 || kvHeads <= 0 || heads % kvHeads != 0)
     return emitOpError("num_heads must be a positive multiple of "
                        "kv_num_heads");
+  const double scale = getScaleAttr().getValueAsDouble();
+  if (!(scale > 0.0) || !std::isfinite(scale))
+    return emitOpError("scale must be positive");
 
   auto q = cast<ShapedType>(getQuery().getType());
   auto k = cast<ShapedType>(getKey().getType());

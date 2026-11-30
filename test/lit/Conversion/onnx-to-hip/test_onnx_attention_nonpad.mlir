@@ -9,11 +9,11 @@
 //   - rank-3 K/V [B, T, G * d] are split into heads and transposed to BNSH,
 //   - rank-4 K/V pass through; a rank-4 Q is flattened to [B, S, H * d] and
 //     the output mapped back,
-//   - without a scale attribute the scale is 1 / sqrt(d); an explicit 0 is
-//     kept.
+//   - without a scale attribute the scale is 1 / sqrt(d).
 // Each negative case keeps the onnx.Attention, since hip.kv_attention can
 // not express it:
 //   - is_causal = 0,
+//   - a scale that is not positive (ORT rejects it),
 //   - an attn_mask next to nonpad_kv_seqlen,
 //   - a past_key / past_value with used present outputs,
 //   - K and V head dims that differ (the runtime attends with one head dim);
@@ -73,14 +73,15 @@ module {
 
 // -----
 
-// ===== an explicit scale = 0 is kept =====
+// ===== Negative: scale = 0 (ORT requires a positive scale) =====
 module {
   func.func @main_graph(%q: tensor<1x8x?x128xf16>, %k: tensor<1x2x256x128xf16>,
                         %v: tensor<1x2x256x128xf16>, %len: tensor<1xi64>)
       -> tensor<1x8x?x128xf16> {
     // CHECK-LABEL: func.func @main_graph
-    // CHECK: hip.kv_attention
-    // CHECK-SAME: {kv_num_heads = 2 : i64, num_heads = 8 : i64, scale = 0.000000e+00 : f32}
+    // CHECK-NOT: hip.kv_attention
+    // CHECK: onnx.Attention
+    // CHECK-NOT: hip.kv_attention
     %none = "onnx.NoValue"() {value} : () -> none
     %y = "onnx.Attention"(%q, %k, %v, %none, %none, %none, %len)
         {is_causal = 1 : si64, scale = 0.000000e+00 : f32}

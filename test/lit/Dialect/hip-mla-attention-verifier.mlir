@@ -172,6 +172,23 @@ func.func @kv_seqlen_type(%ctx: !hip.context,
 
 // -----
 
+func.func @zero_scale(%ctx: !hip.context,
+    %q: memref<1x1x4096xf16, 1>, %cache: memref<1x1x8x320xf16, 1>,
+    %kb: memref<256x2048xf16, 1>, %vb: memref<256x4096xf16, 1>,
+    %out: memref<1x1x4096xf16, 1>) {
+  // expected-error @+1 {{scale must be positive}}
+  hip.mla_attention(%ctx)
+      ins(%q, %cache, %kb, %vb : memref<1x1x4096xf16, 1>,
+          memref<1x1x8x320xf16, 1>, memref<256x2048xf16, 1>,
+          memref<256x4096xf16, 1>)
+      outs(%out : memref<1x1x4096xf16, 1>)
+      {num_heads = 32 : i64, kv_lora_rank = 256 : i64, qk_nope_dim = 64 : i64,
+       qk_rope_dim = 64 : i64, v_dim = 128 : i64, scale = 0.0 : f32}
+  return
+}
+
+// -----
+
 func.func @kv_seqlen_batch(%ctx: !hip.context,
     %q: memref<2x1x4096xf16, 1>, %cache: memref<2x1x8x320xf16, 1>,
     %kb: memref<256x2048xf16, 1>, %vb: memref<256x4096xf16, 1>,

@@ -88,6 +88,20 @@ func.func @kv_seqlen_type(%ctx: !hip.context, %q: memref<1x4x512xf16, 1>,
 
 // -----
 
+func.func @zero_scale(%ctx: !hip.context, %q: memref<1x4x512xf16, 1>,
+    %k: memref<1x2x16x64xf16, 1>, %v: memref<1x2x16x64xf16, 1>,
+    %out: memref<1x4x512xf16, 1>) {
+  // expected-error @+1 {{scale must be positive}}
+  hip.kv_attention(%ctx)
+      ins(%q, %k, %v : memref<1x4x512xf16, 1>, memref<1x2x16x64xf16, 1>,
+          memref<1x2x16x64xf16, 1>)
+      outs(%out : memref<1x4x512xf16, 1>)
+      {num_heads = 8 : i64, kv_num_heads = 2 : i64, scale = 0.0 : f32}
+  return
+}
+
+// -----
+
 func.func @kv_seqlen_batch(%ctx: !hip.context, %q: memref<2x4x512xf16, 1>,
     %k: memref<2x2x16x64xf16, 1>, %v: memref<2x2x16x64xf16, 1>,
     %lengths: memref<1xi64, 1>, %out: memref<2x4x512xf16, 1>) {
