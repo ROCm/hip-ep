@@ -105,10 +105,9 @@ and an untuned artifact are not interchangeable even on the same GPU.
 Every rocMLIR kernel carries `rock.num_cu` when a compute-unit count is known.
 The arch and the count come from the same device: the calling thread's current
 HIP device, the one the runtime dispatches to (`multiProcessorCount`, WGPs on
-RDNA). `HIPDNN_EP_ROCMLIR_NUM_CU=<n>` (or `hip-rocmlir-compiler --num-cu <n>`,
-which wins) sets the count explicitly. Without it, the device's count is used
-only when the device is the target arch; with `ROCK_ARCH` naming another chip
-the count stays unset and rocMLIR assumes the arch's minimum, so a count read
+RDNA). There is no override: the device's count is used only when the device
+is the target arch; with `ROCK_ARCH` naming another chip (or no device) the
+count is not set (0) and rocMLIR assumes the arch's minimum, so a count read
 from one chip never tunes, or keys the problem cache for, another. The count
 changes the tile grouping and which split-K variants the tuning space holds,
 and it is the second field of every problem-cache key, so a known count adds a

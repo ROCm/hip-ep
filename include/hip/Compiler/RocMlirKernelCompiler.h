@@ -106,16 +106,16 @@ std::optional<RocMlirDevice> queryRocMlirDevice();
 std::string resolveRocMlirArch();
 
 // The compute-unit count to stamp as rock.num_cu when compiling for
-// `targetArch`: `overrideCU` when positive; else the device's count, but only
-// when the device is a `targetArch` part (a count read from another chip would
-// tune for, and key the problem cache with, the wrong hardware); else 0, which
-// leaves rock.num_cu unset so rocMLIR assumes the arch's minimum. Pure, so the
-// policy is testable without a GPU.
-int64_t selectRocMlirNumCU(int64_t overrideCU, StringRef targetArch,
+// `targetArch`: the device's multiProcessorCount when the device is a
+// `targetArch` part (target features are ignored); else 0, which leaves
+// rock.num_cu unset so rocMLIR assumes the arch's minimum. A count read from
+// another chip would tune for, and key the problem cache with, the wrong
+// hardware. There is no user override. Pure, so the policy is testable without
+// a GPU.
+int64_t selectRocMlirNumCU(StringRef targetArch,
                            const std::optional<RocMlirDevice> &device);
 
-// selectRocMlirNumCU for resolveRocMlirArch(), with HIPDNN_EP_ROCMLIR_NUM_CU as
-// the override and queryRocMlirDevice() as the device.
+// selectRocMlirNumCU for resolveRocMlirArch() and queryRocMlirDevice().
 int64_t resolveRocMlirNumCU();
 
 // Whether full and exhaustive tuning may add split-K variants of every tile

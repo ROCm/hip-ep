@@ -58,40 +58,31 @@ void testSelectNumCU() {
   using mlir::hip::selectRocMlirNumCU;
   const std::optional<RocMlirDevice> device = RocMlirDevice{"gfx1151", 20};
 
-  check(selectRocMlirNumCU(0, "gfx1151", device) == 20,
+  check(selectRocMlirNumCU("gfx1151", device) == 20,
         "device count used when the device is the target arch");
-  check(selectRocMlirNumCU(0, "gfx1151:xnack-", device) == 20,
+  check(selectRocMlirNumCU("gfx1151:xnack-", device) == 20,
         "target features ignored when matching the device");
-  check(selectRocMlirNumCU(0, "gfx1150", device) == 0,
+  check(selectRocMlirNumCU("gfx1150", device) == 0,
         "device count not used for another target arch");
-  check(selectRocMlirNumCU(16, "gfx1150", device) == 16,
-        "explicit count used for another target arch");
-  check(selectRocMlirNumCU(16, "gfx1151", device) == 16,
-        "explicit count wins over the device's");
-  check(selectRocMlirNumCU(0, "gfx1151", std::nullopt) == 0,
-        "no device and no explicit count leaves rock.num_cu unset");
-  check(selectRocMlirNumCU(0, "gfx1151", RocMlirDevice{"gfx1151", 0}) == 0,
+  check(selectRocMlirNumCU("gfx1151", std::nullopt) == 0,
+        "no device leaves rock.num_cu unset");
+  check(selectRocMlirNumCU("gfx1151", RocMlirDevice{"gfx1151", 0}) == 0,
         "a device without a count leaves rock.num_cu unset");
 }
 
 void testResolveNumCU() {
   setEnv("ROCK_ARCH", "gfx9999");
-  setEnv("HIPDNN_EP_ROCMLIR_NUM_CU", nullptr);
   check(mlir::hip::resolveRocMlirNumCU() == 0,
         "ROCK_ARCH for another chip leaves rock.num_cu unset");
-  setEnv("HIPDNN_EP_ROCMLIR_NUM_CU", "24");
-  check(mlir::hip::resolveRocMlirNumCU() == 24,
-        "HIPDNN_EP_ROCMLIR_NUM_CU sets the count");
-  setEnv("HIPDNN_EP_ROCMLIR_NUM_CU", "zero");
-  check(mlir::hip::resolveRocMlirNumCU() == 0,
-        "a malformed HIPDNN_EP_ROCMLIR_NUM_CU is ignored");
-  setEnv("HIPDNN_EP_ROCMLIR_NUM_CU", "-4");
-  check(mlir::hip::resolveRocMlirNumCU() == 0,
-        "a non-positive HIPDNN_EP_ROCMLIR_NUM_CU is ignored");
 }
+
+// Stands in for the device's multiProcessorCount, so the key is GPU-free.
+int64_t noCU() { return 0; }
+int64_t twentyCU() { return 20; }
 
 void testArtifactTarget() {
   using hip::compiler::rocMlirArtifactTarget;
+  using hip::compiler::rocMlirArtifactTargetFor;
   setEnv("HIPDNN_EP_PIPELINE", nullptr);
   setEnv("HIPDNN_EP_HIPSR", nullptr);
   setEnv("HIPDNN_EP_ROCMLIR_NO_STANDALONE_ELEMENTWISE", nullptr);
@@ -99,35 +90,39 @@ void testArtifactTarget() {
   setEnv("ROCK_ARCH", "gfx9999");
   setEnv("HIPDNN_EP_ROCMLIR", "1");
 
-  setEnv("HIPDNN_EP_ROCMLIR_NUM_CU", nullptr);
   setEnv("HIPDNN_EP_ROCMLIR_AUTOTUNE", nullptr);
   setEnv("HIPDNN_EP_ROCMLIR_SPLITK", nullptr);
   expectEq(rocMlirArtifactTarget(), "gfx9999+autotune=quick",
+           "no +cu= suffix when ROCK_ARCH is not the device");
+  expectEq(rocMlirArtifactTargetFor(&noCU), "gfx9999+autotune=quick",
            "no +cu= suffix without a known count");
 
-  setEnv("HIPDNN_EP_ROCMLIR_NUM_CU", "20");
-  expectEq(rocMlirArtifactTarget(), "gfx9999+autotune=quick+cu=20",
+  expectEq(rocMlirArtifactTargetFor(&twentyCU), "gfx9999+autotune=quick+cu=20",
            "+cu= suffix carries the count");
 
   setEnv("HIPDNN_EP_ROCMLIR_SPLITK", "1");
-  expectEq(rocMlirArtifactTarget(), "gfx9999+autotune=quick+cu=20",
+  expectEq(rocMlirArtifactTargetFor(&twentyCU), "gfx9999+autotune=quick+cu=20",
            "quick tuning has no +splitk suffix");
 
   setEnv("HIPDNN_EP_ROCMLIR_AUTOTUNE", "exhaustive");
   expectEq(
-      rocMlirArtifactTarget(), "gfx9999+autotune=exhaustive+cu=20+splitk",
+      rocMlirArtifactTargetFor(&twentyCU),
+      "gfx9999+autotune=exhaustive+cu=20+splitk",
       "+splitk suffix for exhaustive tuning with HIPDNN_EP_ROCMLIR_SPLITK");
 
   setEnv("HIPDNN_EP_ROCMLIR_SPLITK", nullptr);
-  expectEq(rocMlirArtifactTarget(), "gfx9999+autotune=exhaustive+cu=20",
+  expectEq(rocMlirArtifactTargetFor(&twentyCU),
+           "gfx9999+autotune=exhaustive+cu=20",
            "no +splitk suffix without HIPDNN_EP_ROCMLIR_SPLITK");
 
   setEnv("HIP_ROCMLIR_SKIP_BENCHMARKING", "1");
-  expectEq(rocMlirArtifactTarget(), "gfx9999+cu=20",
+  expectEq(rocMlirArtifactTargetFor(&twentyCU), "gfx9999+cu=20",
            "an untuned artifact still records the count");
 
   setEnv("HIPDNN_EP_ROCMLIR", nullptr);
   expectEq(rocMlirArtifactTarget(), "", "empty target with rocMLIR off");
+  expectEq(rocMlirArtifactTargetFor(&twentyCU), "",
+           "empty target with rocMLIR off, whatever the count");
 }
 
 } // namespace
