@@ -43,10 +43,18 @@ struct hipep_mgx_program {
   std::vector<migraphx::shape> output_shapes;
   migraphx::program_parameter_shapes param_shapes;
   std::vector<strided_output> strided;
+  // Runs go through run_async on this stream and end with a stream sync.
+  // eval() + experimental_get_context().finish() is not usable: the C API
+  // returns a heap copy of the program's context on every
+  // experimental_get_context() call and has no destroy, so each run leaked
+  // one (~15 MiB per run on Strix Halo).
+  hipStream_t stream = nullptr;
 
   ~hipep_mgx_program() {
     for (auto &s : strided)
       (void)hipFree(s.scratch);
+    if (stream != nullptr)
+      (void)hipStreamDestroy(stream);
   }
 };
 
@@ -144,7 +152,13 @@ hipep_mgx_compile(const char *model_path, size_t num_inputs,
 
     program.compile(migraphx::target("gpu"), gpu_options());
 
-    auto result = new hipep_mgx_program{std::move(program), {}, {}, {}, {}};
+    auto result =
+        new hipep_mgx_program{std::move(program), {}, {}, {}, {}, nullptr};
+    if (hipStreamCreate(&result->stream) != hipSuccess) {
+      delete result;
+      set_error(err, err_size, "hipStreamCreate failed");
+      return 1;
+    }
     result->param_shapes = result->program.get_parameter_shapes();
     std::vector<std::pair<long, std::string>> outputs;
     for (const char *name : result->param_shapes.names()) {
@@ -230,19 +244,21 @@ HIPEP_MGX_EXPORT int hipep_mgx_run(hipep_mgx_program *program,
       params.add(program->output_params[i].c_str(),
                  migraphx::argument(program->output_shapes[i], buffers[i]));
     }
-    program->program.eval(params);
-    // eval() only enqueues on MIGraphX's own queue; the EP is not stream-aware,
-    // so ORT reads the outputs as soon as Compute returns. Each program has its
-    // own queue, so finish before the strided copies read the scratch buffers.
-    program->program.experimental_get_context().finish();
+    program->program.run_async(params, program->stream);
+    // The strided copies run on the same stream, so they see the outputs.
     for (auto &s : program->strided) {
       migraphx::program_parameters copy;
       copy.add("x",
                migraphx::argument(program->output_shapes[s.index], s.scratch));
       copy.add(s.to_standard_output.c_str(),
                migraphx::argument(s.standard_shape, output_data[s.index]));
-      s.to_standard.eval(copy);
-      s.to_standard.experimental_get_context().finish();
+      s.to_standard.run_async(copy, program->stream);
+    }
+    // The EP is not stream-aware: ORT reads the outputs as soon as Compute
+    // returns.
+    if (hipStreamSynchronize(program->stream) != hipSuccess) {
+      set_error(err, err_size, "MIGraphX run: hipStreamSynchronize failed");
+      return 1;
     }
     return 0;
   } catch (...) {
