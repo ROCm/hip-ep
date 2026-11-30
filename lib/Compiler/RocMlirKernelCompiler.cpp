@@ -422,10 +422,8 @@ std::string resolveRocMlirArch() {
 #endif
 }
 
-int64_t selectRocMlirNumCU(int64_t overrideCU, StringRef targetArch,
+int64_t selectRocMlirNumCU(StringRef targetArch,
                            const std::optional<RocMlirDevice> &device) {
-  if (overrideCU > 0)
-    return overrideCU;
   if (!device || device->numCU <= 0)
     return 0;
   // Compare the processor only: ROCK_ARCH may carry target features.
@@ -434,21 +432,7 @@ int64_t selectRocMlirNumCU(int64_t overrideCU, StringRef targetArch,
 }
 
 int64_t resolveRocMlirNumCU() {
-  // An explicit count, for compiling ahead of time for a part this machine is
-  // not (with ROCK_ARCH), or for another SKU of the same arch.
-  int64_t overrideCU = 0;
-  std::string text = hip_get_env("HIPDNN_EP_ROCMLIR_NUM_CU");
-  if (!text.empty() && (StringRef(text).trim().getAsInteger(10, overrideCU) ||
-                        overrideCU <= 0)) {
-    static std::once_flag warned;
-    std::call_once(warned, [&] {
-      llvm::errs() << "warning: ignoring HIPDNN_EP_ROCMLIR_NUM_CU='" << text
-                   << "' (expected a positive integer)\n";
-    });
-    overrideCU = 0;
-  }
-  return selectRocMlirNumCU(overrideCU, resolveRocMlirArch(),
-                            queryRocMlirDevice());
+  return selectRocMlirNumCU(resolveRocMlirArch(), queryRocMlirDevice());
 }
 
 bool rocMlirSplitKTuningEnabled() {

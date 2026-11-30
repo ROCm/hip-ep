@@ -128,7 +128,7 @@ OnnxDialectKind onnxDialectKind() {
 }
 } // namespace
 
-std::string rocMlirArtifactTarget() {
+std::string rocMlirArtifactTargetFor(int64_t (*numCU)()) {
 #ifdef ENABLE_ROCMLIRTRITON
   // Mirror the dispatch order in compileImpl: HIPDNN_EP_PIPELINE and
   // HIPDNN_EP_HIPSR take precedence, so the rocMLIR arm (and its HSACO) is
@@ -150,9 +150,8 @@ std::string rocMlirArtifactTarget() {
     // rock.num_cu changes tile grouping and which split-K variants exist, and
     // split-K variants enter only the full and exhaustive spaces, so an
     // artifact tuned for another CU count or split-K setting is not reused.
-    if (int64_t numCU = mlir::hip::resolveRocMlirNumCU();
-        !target.empty() && numCU > 0)
-      target += "+cu=" + std::to_string(numCU);
+    if (int64_t cu = target.empty() ? 0 : numCU(); cu > 0)
+      target += "+cu=" + std::to_string(cu);
     if (autotune && space != mlir::hip::AutotuneSpace::Quick &&
         mlir::hip::rocMlirSplitKTuningEnabled())
       target += "+splitk";
@@ -163,8 +162,18 @@ std::string rocMlirArtifactTarget() {
       target += "+no-standalone-ew";
     return target;
   }
+#else
+  (void)numCU;
 #endif
   return "";
+}
+
+std::string rocMlirArtifactTarget() {
+#ifdef ENABLE_ROCMLIRTRITON
+  return rocMlirArtifactTargetFor(&mlir::hip::resolveRocMlirNumCU);
+#else
+  return rocMlirArtifactTargetFor(nullptr);
+#endif
 }
 
 bool CompilerDriver::compile(llvm::StringRef input_mlir,

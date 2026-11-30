@@ -150,7 +150,6 @@ int main(int argc, char **argv) {
   std::string dumpHipPath;
   std::string dumpTosaPath;
   bool dumpHighLevel = false;
-  int64_t numCUFlag = 0;
   bool autotuneFlagSeen = false;
   // On unless HIP_ROCMLIR_SKIP_BENCHMARKING says otherwise: benchmarking is
   // the reason this tool exists, unlike the EP, which opts in.
@@ -200,12 +199,6 @@ int main(int argc, char **argv) {
       }
     } else if (arg == "--problem-cache" && i + 1 < argc) {
       autotune.problemCachePath = argv[++i];
-    } else if (arg == "--num-cu" && i + 1 < argc) {
-      if (llvm::StringRef(argv[++i]).getAsInteger(10, numCUFlag) ||
-          numCUFlag <= 0) {
-        llvm::errs() << "error: --num-cu must be a positive integer\n";
-        return 1;
-      }
     } else if (arg == "--dump-problem-cache" && i + 1 < argc) {
       autotune.problemCacheDumpPath = argv[++i];
     } else if (arg == "--autotune-runs" && i + 1 < argc) {
@@ -294,11 +287,6 @@ int main(int argc, char **argv) {
         << "                       M/N/K tile (weights 1) that fits. A tile\n"
         << "                       that fails to compile is skipped for the\n"
         << "                       next nearest; otherwise the search runs.\n"
-        << "  --num-cu <n>         Compute-unit count stamped as rock.num_cu\n"
-        << "                       (default: HIPDNN_EP_ROCMLIR_NUM_CU, else "
-           "the\n"
-        << "                       current device's multiProcessorCount when\n"
-        << "                       it is the target arch, else unset).\n"
         << "  --dump-problem-cache <file.json>\n"
         << "                       After autotune, write the LUT JSON\n"
         << "                       (configs, points, fallbacks). Compile it\n"
@@ -408,8 +396,7 @@ int main(int argc, char **argv) {
   // The same arch and gemm accelerated types as CompilerDriver, so an offline
   // compile forms the same kernels (gemm-elementwise-gemm needs the types).
   const std::string arch = mlir::hip::resolveRocMlirArch();
-  const int64_t numCU =
-      numCUFlag > 0 ? numCUFlag : mlir::hip::resolveRocMlirNumCU();
+  const int64_t numCU = mlir::hip::resolveRocMlirNumCU();
   mlir::hip::FuseRocMlirAnchorPassOptions fuseOpts;
   fuseOpts.arch = arch;
   std::vector<std::string> accelTypes =
