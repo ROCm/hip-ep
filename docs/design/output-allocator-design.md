@@ -58,6 +58,13 @@ graph TD
 
 `hip-use-output-allocator` rewrites each returned `memref.alloc` → `hip.alloc_output`. `convert-hip-to-llvm` and `generate-interface` always emit the 2-arg ABI.
 
+An allocation with direct `memref.load` or `memref.store` users, including users
+of its aliases, retains its staging allocation. Those accesses do not establish
+that the EP output buffer supports direct access. The pass copies the returned
+value into an EP-owned output instead. For tiny integer shape buffers, the later
+`hip-materialize-host-scalars` pass places staging storage in host-mapped scratch.
+The existing host-placement eligibility and size limits still apply.
+
 ```
 one-shot-bufferize
 hip-use-output-allocator         ← memref.alloc → hip.alloc_output
