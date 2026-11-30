@@ -52,9 +52,9 @@ __device__ __forceinline__ float softplus(float x) {
 // the threads that own it, so an initial_state aliasing final_state is safe.
 //
 // Blocks are small so that a decode step, which is one pass over the fp32
-// state, spreads over every CU: at 256 threads Qwen3.8-Flash-Next's 48 heads
-// (dk = dv = 128) were 48 blocks on 40 CUs. 64 threads (192 blocks): 44.3 vs
-// 40.7 us per call with the state cold; every row's arithmetic is unchanged.
+// state, spreads over more CUs: a 256-thread block covers a whole dv = 128
+// head, so the grid had only one block per head. Every row's arithmetic is
+// unchanged.
 constexpr int kRecurrentBlockSize = 64;
 
 template <typename T, int DK>

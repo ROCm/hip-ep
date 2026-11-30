@@ -51,4 +51,32 @@ module {
     } : (tensor<2x8xf16>, tensor<f16>) -> tensor<2x8xf16>
     return %y : tensor<2x8xf16>
   }
+
+  // A constant scale needs no hip.mul, so rank > 4 converts.
+  // CHECK-LABEL: func.func @scaled_silu_alpha_rank5
+  // CHECK-NOT: onnx.Custom
+  // CHECK-NOT: hip.mul
+  // CHECK: hip.swish({{.*}}) ins({{.*}} : tensor<1x2x3x4x32xf16>) outs({{.*}}) {input_scale = 2.500000e-01 : f64}
+  func.func @scaled_silu_alpha_rank5(%x: tensor<1x2x3x4x32xf16>) -> tensor<1x2x3x4x32xf16> {
+    %y = "onnx.Custom"(%x) {
+      function_name = "ScaledSiLU",
+      domain_name = "com.microsoft",
+      alpha = 2.500000e-01 : f32
+    } : (tensor<1x2x3x4x32xf16>) -> tensor<1x2x3x4x32xf16>
+    return %y : tensor<1x2x3x4x32xf16>
+  }
+
+  // A scale tensor still goes through hip.mul, which stops at rank 4, so the
+  // op is left unconverted.
+  // CHECK-LABEL: func.func @scaled_silu_scale_input_rank5
+  // CHECK-NOT: hip.swish
+  // CHECK: onnx.Custom
+  // CHECK-NOT: hip.swish
+  func.func @scaled_silu_scale_input_rank5(%x: tensor<1x2x3x4x32xf16>, %s: tensor<f16>) -> tensor<1x2x3x4x32xf16> {
+    %y = "onnx.Custom"(%x, %s) {
+      function_name = "ScaledSiLU",
+      domain_name = "com.microsoft"
+    } : (tensor<1x2x3x4x32xf16>, tensor<f16>) -> tensor<1x2x3x4x32xf16>
+    return %y : tensor<1x2x3x4x32xf16>
+  }
 }
