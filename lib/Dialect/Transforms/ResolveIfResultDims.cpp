@@ -2,7 +2,7 @@
  * Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
  * Licensed under the MIT License.
  */
-//===- IfResultDims.cpp - Size dynamic hip.if outputs on the host ---------===//
+//===- ResolveIfResultDims.cpp - Size dynamic hip.if outputs on the host --===//
 //
 // `onnx-if-outline` sizes each `?` dimension of a hip.if o_init with a
 // `hip.if_result_dim` placeholder, because the branch bodies are still ONNX
@@ -29,21 +29,18 @@
 //
 //===----------------------------------------------------------------------===//
 
-#include "hip/Conversion/OnnxToHip/Passes.h"
 #include "hip/Dialect/IR/HipConstantData.h"
 #include "hip/Dialect/IR/HipDialect.h"
+#include "hip/Dialect/Transforms/Passes.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
-#include "mlir/Dialect/Bufferization/IR/Bufferization.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
-#include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/Dialect/Utils/StaticValueUtils.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/IRMapping.h"
 #include "mlir/IR/Matchers.h"
-#include "mlir/IR/SymbolTable.h"
 #include "mlir/Interfaces/DestinationStyleOpInterface.h"
 #include "mlir/Interfaces/InferTypeOpInterface.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
@@ -56,6 +53,9 @@
 
 namespace mlir {
 namespace hip {
+#define GEN_PASS_DEF_RESOLVEIFRESULTDIMSPASS
+#include "hip/Dialect/Transforms/Passes.h.inc"
+
 namespace {
 
 constexpr unsigned kMaxDepth = 512;
@@ -298,19 +298,6 @@ private:
     return result;
   }
 
-  /// Initial value of a small constant hip-externalize-constants left inline
-  /// as a `memref.global`. Globals backed by external data have no value here.
-  DenseElementsAttr externalizedConstant(Value buffer) {
-    auto get = buffer.getDefiningOp<memref::GetGlobalOp>();
-    if (!get)
-      return {};
-    auto global = SymbolTable::lookupNearestSymbolFrom<memref::GlobalOp>(
-        get, get.getNameAttr());
-    if (!global || !global.getConstant())
-      return {};
-    return dyn_cast_or_null<DenseElementsAttr>(global.getConstantInitValue());
-  }
-
   /// 1 if `index` value `v` is non-zero, else 0.
   Value asBool(Value v) {
     Location loc = branch.getLoc();
@@ -435,8 +422,6 @@ private:
       if (failed(data))
         return failure();
       dense = *data;
-    } else if (auto toTensor = dyn_cast<bufferization::ToTensorOp>(def)) {
-      dense = externalizedConstant(toTensor.getBuffer());
     }
     if (dense) {
       auto intTy = dyn_cast<IntegerType>(dense.getElementType());
@@ -718,22 +703,7 @@ static FailureOr<Value> resolveBranchDim(OpBuilder &b, IfResultDimOp op,
 }
 
 struct ResolveIfResultDimsPass
-    : public PassWrapper<ResolveIfResultDimsPass, OperationPass<ModuleOp>> {
-  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(ResolveIfResultDimsPass)
-
-  StringRef getArgument() const override {
-    return "hip-resolve-if-result-dims";
-  }
-
-  StringRef getDescription() const override {
-    return "Replace hip.if_result_dim with host size arithmetic selected "
-           "between the then and else branches";
-  }
-
-  void getDependentDialects(DialectRegistry &registry) const override {
-    registry.insert<arith::ArithDialect, tensor::TensorDialect>();
-  }
-
+    : public impl::ResolveIfResultDimsPassBase<ResolveIfResultDimsPass> {
   void runOnOperation() override {
     ModuleOp module = getOperation();
     SmallVector<IfResultDimOp> ops;
@@ -770,10 +740,5 @@ struct ResolveIfResultDimsPass
 };
 
 } // namespace
-
-std::unique_ptr<Pass> createResolveIfResultDimsPass() {
-  return std::make_unique<ResolveIfResultDimsPass>();
-}
-
 } // namespace hip
 } // namespace mlir

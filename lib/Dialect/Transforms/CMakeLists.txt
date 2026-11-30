@@ -67,6 +67,7 @@ add_library(HipDialectTransforms STATIC
   RelaxMultiDynExpandShape.cpp
   RocMlirPrepareQuant.cpp
   ResolveExternConstants.cpp
+  ResolveIfResultDims.cpp
   ResolveMemRefDims.cpp
   ResolveTensorDims.cpp
   SinkQuantize.cpp
