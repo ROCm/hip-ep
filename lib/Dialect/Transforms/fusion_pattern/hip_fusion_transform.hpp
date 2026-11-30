@@ -269,7 +269,7 @@ canTakeMatmulBias(mlir::PatternRewriter &, mlir::PDLResultList &,
 }
 
 /// the non-quantized values share one element type; quantized ones may differ
-/// (each carries its own scale)
+/// (each carries its own scale), so mixed float/quantized chains also fuse
 inline mlir::LogicalResult
 hasOneFloatElementType(mlir::PatternRewriter &, mlir::PDLResultList &,
                        llvm::ArrayRef<mlir::PDLValue> args) {
