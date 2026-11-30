@@ -45,6 +45,24 @@ def _make_model(cache_shape, update_shape, dtype, with_indices, **attrs):
     return model
 
 
+def _ep_session(model_runner, model, path):
+    """A session on the HIP EP alone, for runs that need I/O binding or must
+    fail on the EP."""
+    import onnx
+    import onnxruntime as ort
+
+    backend = model_runner.backend
+    if not hasattr(backend, "_ep_device"):
+        pytest.skip("requires the ORT EP backend and its GPU allocator")
+    onnx.save(model, path)
+    options = ort.SessionOptions()
+    options.add_session_config_entry("session.disable_cpu_ep_fallback", "1")
+    options.add_provider_for_devices(
+        [backend._ep_device], dict(backend._provider_options)
+    )
+    return ort.InferenceSession(str(path), sess_options=options)
+
+
 class TestTensorScatter:
     @pytest.mark.parametrize("dtype", [np.float16, np.float32])
     def test_kv_cache_default_axis(self, model_runner, dtype):
@@ -98,21 +116,15 @@ class TestTensorScatter:
         Decode binds the cache this way. Each step must write its rows in
         place and leave every other row as it was.
         """
-        import onnx
         import onnxruntime as ort
 
-        backend = model_runner.backend
-        if not hasattr(backend, "_ep_device"):
-            pytest.skip("requires the ORT EP backend and its GPU allocator")
         cache_shape, update_shape = [2, 4, 16, 8], [2, 4, 2, 8]
-        path = tmp_path / "tensor_scatter_shared.onnx"
-        onnx.save(_make_model(cache_shape, update_shape, np.float16, True), path)
-        options = ort.SessionOptions()
-        options.add_session_config_entry("session.disable_cpu_ep_fallback", "1")
-        options.add_provider_for_devices(
-            [backend._ep_device], dict(backend._provider_options)
+        session = _ep_session(
+            model_runner,
+            _make_model(cache_shape, update_shape, np.float16, True),
+            tmp_path / "tensor_scatter_shared.onnx",
         )
-        session = ort.InferenceSession(str(path), sess_options=options)
+        backend = model_runner.backend
         memory_info = backend._ep_device.memory_info(ort.OrtDeviceMemoryType.DEFAULT)
         assert memory_info is not None, "requires the HIP EP's GPU allocator"
         rng = np.random.default_rng(615)
@@ -134,3 +146,21 @@ class TestTensorScatter:
             for b, w in enumerate(positions):
                 expected[b, :, w : w + update_shape[2]] = update[b]
             np.testing.assert_array_equal(io.copy_outputs_to_cpu()[0], expected)
+
+    def test_linear_position_out_of_range(self, model_runner, tmp_path):
+        """A linear write past the cache fails the run, as on ORT's CPU EP;
+        an in-range run on the same session still succeeds."""
+        cache_shape, update_shape = [2, 4, 16, 8], [2, 4, 2, 8]
+        session = _ep_session(
+            model_runner,
+            _make_model(cache_shape, update_shape, np.float16, True),
+            tmp_path / "tensor_scatter_range.onnx",
+        )
+        rng = np.random.default_rng(616)
+        feeds = {
+            "past": rng.standard_normal(cache_shape).astype(np.float16),
+            "update": rng.standard_normal(update_shape).astype(np.float16),
+        }
+        with pytest.raises(Exception):
+            session.run(None, {**feeds, "write_indices": np.array([0, 15], np.int64)})
+        session.run(None, {**feeds, "write_indices": np.array([0, 14], np.int64)})

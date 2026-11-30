@@ -5475,6 +5475,10 @@ LogicalResult TensorScatterOp::verify() {
       return emitOpError("update and output must match past outside axis, "
                          "output everywhere");
   }
+  if (!update.isDynamicDim(axis) && !past.isDynamicDim(axis) &&
+      update.getDimSize(axis) > past.getDimSize(axis))
+    return emitOpError("update must have at most as many rows along axis as "
+                       "past");
   if (Value wi = getWriteIndices()) {
     auto t = cast<ShapedType>(wi.getType());
     if (t.getRank() != 1 || !t.getElementType().isInteger(64) ||

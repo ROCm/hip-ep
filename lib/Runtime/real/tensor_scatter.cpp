@@ -52,7 +52,9 @@ int wrap_tensor_scatter(RuntimeState *state, void *past, void *update,
     fprintf(stderr, "[REAL] wrap_tensor_scatter: null past or output\n");
     return finish(-1);
   }
-  if (!circular && seq > max_seq) {
+  // Also in circular mode: more rows than the cache would write some cache
+  // rows twice, in no defined order.
+  if (seq > max_seq) {
     fprintf(stderr,
             "[REAL] wrap_tensor_scatter: %lld update rows exceed the %lld-row "
             "cache\n",
@@ -83,5 +85,6 @@ int wrap_tensor_scatter(RuntimeState *state, void *past, void *update,
   return finish(hip_tensor_scatter(
       stream, output, update, static_cast<const int64_t *>(write_indices),
       batch, outer, max_seq, seq, inner * elem_bytes,
-      static_cast<int>(circular)));
+      static_cast<int>(circular),
+      static_cast<int *>(hipdnn_ep_state_get_error_flag_device_ptr(state))));
 }
