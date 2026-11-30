@@ -236,4 +236,58 @@ module {
                              {perm = [0, 3, 4, 2, 1]} : tensor<1x4x5x2x3xf32>
     return %t, %s1 : tensor<1x4x5x2x3xf32>, tensor<1x3x2x4x5xf32>
   }
+
+  // --------------------------------------------------------------------------
+  // Negative: the stack has rank 9. The transpose runtime accepts rank 8 at
+  // most, and its generated call discards the status, so an out-of-range
+  // transpose would leave its output unwritten. The insert chain is kept.
+  // --------------------------------------------------------------------------
+  // KEEP-LABEL: func.func @keep_rank9_returned_stack
+  // KEEP:         tensor.insert_slice
+  // KEEP-NOT:     hip.transpose
+  func.func @keep_rank9_returned_stack(%ctx: !hip.context,
+                                       %y: tensor<1x6x2x2x2x2x2x2xf32>)
+      -> tensor<1x3x2x2x2x2x2x2x2xf32> {
+    %p0 = tensor.extract_slice %y[0, 0, 0, 0, 0, 0, 0, 0] [1, 3, 2, 2, 2, 2, 2, 2] [1, 1, 1, 1, 1, 1, 1, 1]
+        : tensor<1x6x2x2x2x2x2x2xf32> to tensor<1x3x2x2x2x2x2x2xf32>
+    %e0 = tensor.expand_shape %p0 [[0], [1], [2, 3], [4], [5], [6], [7], [8]] output_shape [1, 3, 1, 2, 2, 2, 2, 2, 2]
+        : tensor<1x3x2x2x2x2x2x2xf32> into tensor<1x3x1x2x2x2x2x2x2xf32>
+    %p1 = tensor.extract_slice %y[0, 3, 0, 0, 0, 0, 0, 0] [1, 3, 2, 2, 2, 2, 2, 2] [1, 1, 1, 1, 1, 1, 1, 1]
+        : tensor<1x6x2x2x2x2x2x2xf32> to tensor<1x3x2x2x2x2x2x2xf32>
+    %e1 = tensor.expand_shape %p1 [[0], [1], [2, 3], [4], [5], [6], [7], [8]] output_shape [1, 3, 1, 2, 2, 2, 2, 2, 2]
+        : tensor<1x3x2x2x2x2x2x2xf32> into tensor<1x3x1x2x2x2x2x2x2xf32>
+    %stack = tensor.empty() : tensor<1x3x2x2x2x2x2x2x2xf32>
+    %s0 = tensor.insert_slice %e0 into %stack[0, 0, 0, 0, 0, 0, 0, 0, 0] [1, 3, 1, 2, 2, 2, 2, 2, 2] [1, 1, 1, 1, 1, 1, 1, 1, 1]
+        : tensor<1x3x1x2x2x2x2x2x2xf32> into tensor<1x3x2x2x2x2x2x2x2xf32>
+    %s1 = tensor.insert_slice %e1 into %s0[0, 0, 1, 0, 0, 0, 0, 0, 0] [1, 3, 1, 2, 2, 2, 2, 2, 2] [1, 1, 1, 1, 1, 1, 1, 1, 1]
+        : tensor<1x3x1x2x2x2x2x2x2xf32> into tensor<1x3x2x2x2x2x2x2x2xf32>
+    return %s1 : tensor<1x3x2x2x2x2x2x2x2xf32>
+  }
+
+  // --------------------------------------------------------------------------
+  // Negative: the elements are i1. The transpose runtime has copy kernels only
+  // for 8, 16, 32 and 64-bit elements, and an i1 transpose fails lowering, so
+  // the insert chain is kept.
+  // --------------------------------------------------------------------------
+  // KEEP-LABEL: func.func @keep_i1_returned_stack
+  // KEEP:         tensor.insert_slice
+  // KEEP-NOT:     hip.transpose
+  func.func @keep_i1_returned_stack(%ctx: !hip.context,
+                                    %y: tensor<1x6x4x5xi1>)
+      -> tensor<1x3x2x4x5xi1> {
+    %p0 = tensor.extract_slice %y[0, 0, 0, 0] [1, 3, 4, 5] [1, 1, 1, 1]
+        : tensor<1x6x4x5xi1> to tensor<1x3x4x5xi1>
+    %e0 = tensor.expand_shape %p0 [[0], [1], [2, 3], [4]] output_shape [1, 3, 1, 4, 5]
+        : tensor<1x3x4x5xi1> into tensor<1x3x1x4x5xi1>
+    %p1 = tensor.extract_slice %y[0, 3, 0, 0] [1, 3, 4, 5] [1, 1, 1, 1]
+        : tensor<1x6x4x5xi1> to tensor<1x3x4x5xi1>
+    %e1 = tensor.expand_shape %p1 [[0], [1], [2, 3], [4]] output_shape [1, 3, 1, 4, 5]
+        : tensor<1x3x4x5xi1> into tensor<1x3x1x4x5xi1>
+    %stack = tensor.empty() : tensor<1x3x2x4x5xi1>
+    %s0 = tensor.insert_slice %e0 into %stack[0, 0, 0, 0, 0] [1, 3, 1, 4, 5] [1, 1, 1, 1, 1]
+        : tensor<1x3x1x4x5xi1> into tensor<1x3x2x4x5xi1>
+    %s1 = tensor.insert_slice %e1 into %s0[0, 0, 1, 0, 0] [1, 3, 1, 4, 5] [1, 1, 1, 1, 1]
+        : tensor<1x3x1x4x5xi1> into tensor<1x3x2x4x5xi1>
+    return %s1 : tensor<1x3x2x4x5xi1>
+  }
 }

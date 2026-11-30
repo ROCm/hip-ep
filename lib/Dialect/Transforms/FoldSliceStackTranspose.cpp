@@ -64,6 +64,10 @@ namespace mlir::hip {
 
 namespace {
 
+// Highest rank the transpose runtime accepts (kTransposeMaxRank in
+// lib/Runtime/Kernels/hip/transpose_kernel.hip).
+constexpr int64_t kMaxTransposeRank = 8;
+
 // The stack built by an insert_slice chain.
 struct SliceStack {
   Value source;      // The tensor every piece is a chunk of.
@@ -239,6 +243,20 @@ struct FoldSliceStackConcat : public OpRewritePattern<tensor::InsertSliceOp> {
     if (!stackedType || !stackedType.hasStaticShape() ||
         !op.getResult().hasOneUse())
       return rewriter.notifyMatchFailure(op, "expected a single-use stack");
+    // The new transpose must be one the runtime lowers and runs correctly. The
+    // transpose runtime accepts rank 1..8 (kTransposeMaxRank), and its
+    // generated call discards the status, so an out-of-range transpose would
+    // leave the output unwritten. It also has copy kernels only for 8, 16, 32
+    // and 64-bit elements. The insert chain handles both cases, so keep it.
+    if (stackedType.getRank() > kMaxTransposeRank)
+      return rewriter.notifyMatchFailure(
+          op, "stack rank exceeds the transpose runtime's limit");
+    Type elemType = stackedType.getElementType();
+    if (!elemType.isIntOrFloat() ||
+        !llvm::is_contained({8, 16, 32, 64}, elemType.getIntOrFloatBitWidth()))
+      return rewriter.notifyMatchFailure(
+          op, "element type has no transpose copy kernel");
+
     // As a destination (outs) the stack only provides its user's result buffer;
     // replacing it with a transposed value would drop that buffer.
     OpOperand &use = *op.getResult().use_begin();
