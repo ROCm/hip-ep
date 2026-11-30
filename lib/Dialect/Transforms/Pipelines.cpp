@@ -457,6 +457,9 @@ void mlir::hip::buildOnnxToHipPipelineHead(OpPassManager &pm,
   // shared with the rocMLIR flow, so it runs before any conv rewrite or kernel
   // outlining there.
   pm.addNestedPass<func::FuncOp>(createFoldBatchNormPass());
+  // Fold primitive LayerNorm chains here too: in the tail, the rocMLIR flow
+  // has already outlined their elementwise ops into kernels.
+  pm.addNestedPass<func::FuncOp>(createFoldLayerNormPass());
 
   // Plugin slot: AfterConvertOnnxToHip. The most common slot for
   // vendor lowerings of `onnx.Custom` ops or vendor-specific hip.*
@@ -575,6 +578,7 @@ void mlir::hip::buildRocMlirPipeline(
 void mlir::hip::addRocMlirFusionPasses(
     OpPassManager &pm, const FuseRocMlirAnchorPassOptions &fuseOptions,
     llvm::StringRef reportPath) {
+  pm.addNestedPass<func::FuncOp>(createHoistPointwiseOverViewsPass());
   pm.addNestedPass<func::FuncOp>(createRocMlirPrepareQuantPass());
   pm.addNestedPass<func::FuncOp>(createFuseRocMlirElementwisePass());
   pm.addNestedPass<func::FuncOp>(createFuseRocMlirAnchorPass(fuseOptions));
@@ -592,6 +596,8 @@ void mlir::hip::buildRocMlirFusionPipeline(
   fuseOptions.arch = options.arch;
   fuseOptions.gemmGemmAccelTypes.assign(options.gemmGemmAccelTypes.begin(),
                                         options.gemmGemmAccelTypes.end());
+  fuseOptions.standaloneElementwise = options.standaloneElementwise;
+  fuseOptions.int4Weights = options.int4Weights;
   addRocMlirFusionPasses(pm, fuseOptions, options.report);
 }
 

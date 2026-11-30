@@ -1487,6 +1487,14 @@ int wrap_swiglu(RuntimeState *state, void *gate, void *up, void *output,
 int wrap_swiglu_promoted(RuntimeState *state, void *gate, void *up,
                          void *output, int64_t num_elements, int64_t data_type);
 
+// Clamped SwiGLU (hip.swiglu with activation_alpha / activation_beta /
+// swiglu_limit): g = min(gate, limit), u = clamp(up, -limit, limit),
+// output = g / (1 + exp(-alpha * g)) * (u + beta), in FP32. limit may be
+// +inf. FLOAT, HALF and BFLOAT16.
+int wrap_swiglu_clamped(RuntimeState *state, void *gate, void *up, void *output,
+                        int64_t num_elements, int64_t data_type, float alpha,
+                        float beta, float limit);
+
 // Window-pool wrapper (uses custom HIP kernel).
 // Generic ONNX MaxPool / AveragePool / LpPool over (N, C, D_1[, D_2[, D_3]])
 // input with row-major output layout.  `pool_mode` (HIPDNN_EP_POOL_*) selects
@@ -1616,6 +1624,18 @@ int wrap_layer_normalization(RuntimeState *state, void *input, void *scale,
                              int64_t scale_num_elements,
                              int64_t element_size_bytes, int64_t axis,
                              float epsilon, int64_t stash_type);
+
+// Residual add fused with LayerNormalization over the last axis
+// (hip.skip_layer_norm). beta, bias and input_skip_bias_sum may be nullptr.
+// A skip with fewer elements than input holds the trailing rows and repeats
+// over the input ([1, S, H] or [S, H] against [B, S, H]). A non-zero
+// round_sum rounds the sum to the element type before normalizing.
+int wrap_skip_layer_norm(RuntimeState *state, void *input, void *skip,
+                         void *gamma, void *beta, void *bias, void *output,
+                         void *input_skip_bias_sum, int64_t input_num_elements,
+                         int64_t skip_num_elements, int64_t gamma_num_elements,
+                         int64_t element_size_bytes, float epsilon,
+                         int32_t round_sum);
 
 // InstanceNormalization: y = scale * (x - mean) / sqrt(var + epsilon) + B
 // with mean/var over spatial axes of each (N, C) slice. Input is (N,C,D1..Dn).
@@ -1861,8 +1881,8 @@ int wrap_dequantize_linear(
 // routing_type: SOFTMAX routes by softmax(router_probs) (or router_weights);
 // SIGMOID_BIAS reads fp32 logits in router_probs, selects the top-k of
 // sigmoid + correction_bias, and weights by the selected sigmoid scores,
-// normalized over k when normalize_routing_weights, times
-// routed_scaling_factor.
+// divided by their sum plus routing_norm_eps when normalize_routing_weights,
+// times routed_scaling_factor.
 #define HIPDNN_EP_QMOE_ROUTING_SOFTMAX 0
 #define HIPDNN_EP_QMOE_ROUTING_SIGMOID_BIAS 1
 
@@ -1893,7 +1913,7 @@ int wrap_qmoe(
     int64_t normalize_routing_weights, int64_t elem_size,
     const void *correction_bias, // (nullable) [num_experts] fp32
     int64_t routing_type,        // HIPDNN_EP_QMOE_ROUTING_*
-    float routed_scaling_factor);
+    float routed_scaling_factor, float routing_norm_eps);
 
 // com.amd QMoE operation wrapper (LatentMoE).
 //
@@ -2032,6 +2052,65 @@ int wrap_gated_delta_net(RuntimeState *state, const void *qkv,
                          int64_t num_heads_v, int64_t head_size_qk,
                          int64_t head_size_v, float scale,
                          int64_t element_size_bytes);
+
+//===----------------------------------------------------------------------===//
+// K-quant projections and token-major GQA (hip.quantize_q8_1,
+// hip.skip_rms_norm_q8_1, hip.kquant_*, hip.token_major_gqa)
+//===----------------------------------------------------------------------===//
+//
+// format_id is hip/kquant_abi.h's HIP_KQUANT_FORMAT_*. Activations are
+// [batch_count, M, K]; packed weights [N, K].
+// Each returns non-zero, before any launch, when the extents disagree.
+
+int wrap_quantize_q8_1(RuntimeState *state, const float *activation,
+                       void *quantized_activation, int64_t M, int64_t K,
+                       int64_t batch_count);
+
+// The leading three extents of each operand, which must agree.
+int wrap_skip_rms_norm_q8_1(RuntimeState *state, const float *input,
+                            const float *skip, const float *gamma, float *sum,
+                            void *quantized_activation, int64_t input_dim0,
+                            int64_t input_dim1, int64_t input_dim2,
+                            int64_t skip_dim0, int64_t skip_dim1,
+                            int64_t skip_dim2, int64_t gamma_elements,
+                            int64_t sum_dim0, int64_t sum_dim1,
+                            int64_t sum_dim2, int64_t quantized_dim0,
+                            int64_t quantized_dim1, int64_t quantized_dim2,
+                            int64_t K, float epsilon);
+
+int wrap_kquant_matmul(RuntimeState *state, const float *activation,
+                       const void *packed_weights, float *output, int64_t M,
+                       int64_t N, int64_t K, int64_t batch_count,
+                       int64_t format_id);
+
+int wrap_kquant_matmul_q8_1(RuntimeState *state,
+                            const void *quantized_activation,
+                            const void *packed_weights, float *output,
+                            int64_t M, int64_t N, int64_t K,
+                            int64_t batch_count, int64_t format_id);
+
+int wrap_kquant_swiglu_q8_1(RuntimeState *state,
+                            const void *quantized_activation,
+                            const void *gate_weights, const void *up_weights,
+                            float *output, int64_t q8_dim0, int64_t q8_dim1,
+                            int64_t q8_dim2, int64_t gate_weight_bytes,
+                            int64_t up_weight_bytes, int64_t output_dim0,
+                            int64_t output_dim1, int64_t output_dim2, int64_t K,
+                            int64_t N, int64_t gate_format_id,
+                            int64_t up_format_id);
+
+// query and output [B, S, H, D] f32; caches [B, C, G, D] f16; mask
+// [1|B, 1, S, C] f16. written_rows (nullable) holds written_row_count i64
+// cache rows.
+int wrap_token_major_gqa(RuntimeState *state, const float *query,
+                         const void *key_cache, const void *value_cache,
+                         const void *mask, float *output, int64_t batch_count,
+                         int64_t query_tokens, int64_t query_heads,
+                         int64_t kv_heads, int64_t cache_capacity,
+                         int64_t head_dimension, int64_t mask_batch_count,
+                         int64_t mask_query_tokens, int64_t output_query_tokens,
+                         float scale, const void *written_rows,
+                         int64_t written_row_count);
 
 // fp16 only. past_* may alias present_*. head_size is query width / num_heads
 // (/ (num_heads + 2 * kv_num_heads) for a packed query, when key and value
@@ -2225,6 +2304,11 @@ int wrap_sigmoid(RuntimeState *state, void *input, void *output,
                  int64_t num_elements, int64_t data_type);
 int wrap_tanh(RuntimeState *state, void *input, void *output,
               int64_t num_elements, int64_t data_type);
+
+// Row-wise softmax over a contiguous [rows, cols] buffer (last axis).
+// data_type: HIPDNN_EP_DATATYPE_* (supports FLOAT, HALF, BFLOAT16)
+int hip_softmax_typed(RuntimeState *state, const void *input, void *output,
+                      int64_t rows, int64_t cols, int64_t data_type);
 
 int wrap_log(RuntimeState *state, void *input, void *output,
              int64_t num_elements, int64_t data_type);
