@@ -40,7 +40,9 @@ python3 build.py --cmake_extra_defines HIPDNN_EP_BUILD_GGML=ON
 The install has `lib/libhipep_backend.so` (it exports `hipep_backend_*`
 alone and depends only on HIP), `include/hipep_backend.h`, the CMake package
 `lib/cmake/hipep_backend`, and beside it the kernel library the compiled
-code links against, `libcustom_kernels_<arch>.so`.
+code links against, `libcustom_kernels_<arch>.so`. On Windows they are
+`bin/hipep_backend.dll` with its import library `lib/hipep_backend.lib`, and
+`bin/custom_kernels_<arch>.dll`.
 
 hip-ep needs neither llama.cpp nor ggml to build: a split arrives as plain C
 (`hipep_backend.h`), and the few facts of ggml's the frontend needs - its
