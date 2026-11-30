@@ -587,6 +587,39 @@ def _test_params(framework_dir: Path, spec: dict) -> dict:
     return params
 
 
+# Per-file tail printed to the CI log on failure; the full logs stay in the
+# results artifact.
+FAILURE_LOG_TAIL_LINES = 200
+
+
+def _print_failure_logs(model: str, case_dir: Path) -> None:
+    """Print the tail of every framework log so the root cause of a failed
+    run is visible in the CI log without downloading the artifact."""
+    logs_dir = case_dir / "logs"
+    files = (
+        sorted(p for p in logs_dir.rglob("*") if p.is_file())
+        if logs_dir.is_dir()
+        else []
+    )
+    if not files:
+        _log(f"[ERROR] {model}: no framework logs under {logs_dir}")
+        return
+    for path in files:
+        try:
+            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError as exc:
+            _log(f"[ERROR] could not read {path}: {exc}")
+            continue
+        shown = lines[-FAILURE_LOG_TAIL_LINES:]
+        omitted = len(lines) - len(shown)
+        _log(f"::group::{model} framework log: {path.relative_to(case_dir)}")
+        if omitted:
+            _log(f"... {omitted} earlier lines omitted (full log in artifact) ...")
+        for line in shown:
+            _log(line)
+        _log("::endgroup::")
+
+
 def _write_skipped_result(args, spec: dict, results_dir: Path, reason: str) -> None:
     result = {
         "model": args.model,
@@ -739,6 +772,8 @@ def cmd_run(args) -> int:
             shutil.copy2(source, results_dir / name)
     shutil.copy2(model_dir / AMDGPU_GENAI_CONFIG, results_dir / AMDGPU_GENAI_CONFIG)
 
+    if not success:
+        _print_failure_logs(args.model, case_dir)
     _log(json.dumps(result, indent=2))
     return 0 if success else 1
 

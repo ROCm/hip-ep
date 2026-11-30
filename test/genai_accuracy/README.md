@@ -77,7 +77,9 @@ marked `<!-- morphizen-<artifact name> -->`: one table with a row per model
 skipped, failed, or non-comparable models. Each
 results artifact has one subdirectory per model
 (`<model>/result.json`, the framework logs, and the generated
-`genai_config_AMDGPU.json`).
+`genai_config_AMDGPU.json`). When a model's run fails, `run` also prints the
+last 200 lines of each framework log file to the CI log, one collapsible group
+per file, so the root cause is visible without downloading the artifact.
 
 ## Runner layout
 
