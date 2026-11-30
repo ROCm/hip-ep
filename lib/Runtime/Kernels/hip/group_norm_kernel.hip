@@ -106,6 +106,37 @@ template <> struct GroupNormTraits<double> {
   __device__ static inline Compute exp_fn(Compute v) { return exp(v); }
 };
 
+// An element H whose epilogue stands for a separate Add or LeakyRelu. Those
+// ops read their operand from a tensor of H, so the epilogue rounds to H
+// where that tensor was (see applyAffine). It is a type of its own, with H's
+// layout, so these epilogues get their own kernel instantiations and the
+// kernels of every other norm are the code they were without them.
+template <typename H> struct RoundedEpilogue {
+  H v;
+};
+
+template <typename H> struct GroupNormTraits<RoundedEpilogue<H>> {
+  using Base = GroupNormTraits<H>;
+  using Compute = typename Base::Compute;
+  __device__ static inline Compute load(RoundedEpilogue<H> e) {
+    return Base::load(e.v);
+  }
+  __device__ static inline RoundedEpilogue<H> store(Compute v) {
+    return RoundedEpilogue<H>{Base::store(v)};
+  }
+  __device__ static inline Compute round(Compute v) {
+    return Base::load(Base::store(v));
+  }
+  __device__ static inline Compute rsqrt_fn(Compute v) {
+    return Base::rsqrt_fn(v);
+  }
+  __device__ static inline Compute exp_fn(Compute v) { return Base::exp_fn(v); }
+};
+
+template <typename Tr> constexpr bool kRoundsEpilogue = false;
+template <typename H>
+constexpr bool kRoundsEpilogue<GroupNormTraits<RoundedEpilogue<H>>> = true;
+
 template <typename T, int V> struct alignas(sizeof(T) * V) GnVec {
   T v[V];
 };
@@ -119,22 +150,39 @@ template <typename T> struct Epilogue {
 // `d` is x - mean. Folding the mean into the bias instead (x * a + b) cancels
 // two terms of size |mean| * a, which costs accuracy when |mean| >> stddev.
 // `r` is the residual element (0 when there is none).
+//
+// A RoundedEpilogue element rounds the norm before the residual is added and
+// the sum before the LeakyRelu slope, which is where the separate ops read a
+// stored tensor. Without it a residual that cancels the norm leaves the bits
+// the element cannot hold (fp16: 1000.082 + -1000 gives 0.082, not the 0 of
+// the two ops). Relu commutes with the rounding.
 template <typename Tr>
 __device__ inline typename Tr::Compute
 applyAffine(typename Tr::Compute d, typename Tr::Compute a,
             typename Tr::Compute b, typename Tr::Compute r, int activation,
             float alpha) {
   using A = typename Tr::Compute;
-  A y = d * a + b + r;
-  switch (activation) {
-  case HIP_GROUP_NORM_ACT_SILU:
-    return y / (A(1) + Tr::exp_fn(-y));
-  case HIP_GROUP_NORM_ACT_RELU:
-    return y < A(0) ? A(0) : y;
-  case HIP_GROUP_NORM_ACT_LEAKY_RELU:
-    return y < A(0) ? A(alpha) * y : y;
-  default:
+  if constexpr (kRoundsEpilogue<Tr>) {
+    A y = Tr::round(d * a + b) + r;
+    if (activation == HIP_GROUP_NORM_ACT_RELU)
+      return y < A(0) ? A(0) : y;
+    if (activation == HIP_GROUP_NORM_ACT_LEAKY_RELU) {
+      y = Tr::round(y);
+      return y < A(0) ? A(alpha) * y : y;
+    }
     return y;
+  } else {
+    A y = d * a + b + r;
+    switch (activation) {
+    case HIP_GROUP_NORM_ACT_SILU:
+      return y / (A(1) + Tr::exp_fn(-y));
+    case HIP_GROUP_NORM_ACT_RELU:
+      return y < A(0) ? A(0) : y;
+    case HIP_GROUP_NORM_ACT_LEAKY_RELU:
+      return y < A(0) ? A(alpha) * y : y;
+    default:
+      return y;
+    }
   }
 }
 
@@ -1300,13 +1348,30 @@ extern "C" int hip_group_norm_ex(void *stream, const void *input,
 
   hipStream_t hip_stream = static_cast<hipStream_t>(stream);
   (void)hipGetLastError();
+  // A residual and a LeakyRelu stand for separate ops over stored tensors
+  // (see RoundedEpilogue). SiLU belongs to the norm op and is not rounded.
+  // For float and double the rounding is the identity.
+  const bool rounded = activation == HIP_GROUP_NORM_ACT_LEAKY_RELU ||
+                       (residual && activation != HIP_GROUP_NORM_ACT_SILU);
   switch (hip_dtype) {
   case HIP_DTYPE_FLOAT16:
+    if (rounded) {
+      launchGroupNorm<RoundedEpilogue<__half>>(
+          hip_stream, input, scale, bias, residual, output, n, c, spatial,
+          groups, channels_last, activation, alpha, epsilon, plan, workspace);
+      break;
+    }
     launchGroupNorm<__half>(hip_stream, input, scale, bias, residual, output,
                             n, c, spatial, groups, channels_last, activation,
                             alpha, epsilon, plan, workspace);
     break;
   case HIP_DTYPE_BFLOAT16:
+    if (rounded) {
+      launchGroupNorm<RoundedEpilogue<__hip_bfloat16>>(
+          hip_stream, input, scale, bias, residual, output, n, c, spatial,
+          groups, channels_last, activation, alpha, epsilon, plan, workspace);
+      break;
+    }
     launchGroupNorm<__hip_bfloat16>(hip_stream, input, scale, bias, residual,
                                     output, n, c, spatial, groups,
                                     channels_last, activation, alpha, epsilon,

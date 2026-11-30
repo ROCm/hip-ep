@@ -1698,8 +1698,14 @@ def Hip_GroupNormOp : Hip_DpsOp_AutoReifyInfer<"group_norm"> {
     and length C. `channels_last` 0 is NCHW (channel axis 1); 1 is NHWC
     (channel axis rank-1).
 
-    `residual`, when present, has the type of `input`. `activation` 0 is
-    none, 1 SiLU, 2 ReLU, 3 LeakyReLU with slope `alpha`.
+    `residual`, when present, has the type and the runtime shape of `input`;
+    it is read with the output's offsets. `activation` 0 is none, 1 SiLU,
+    2 ReLU, 3 LeakyReLU with slope `alpha`.
+
+    A residual and a LeakyReLU stand for a separate Add and LeakyRelu, so the
+    value is rounded to the element type where those ops read a stored
+    tensor: the norm before the residual is added, and the sum before the
+    LeakyReLU slope.
 
     Example:
     ```mlir

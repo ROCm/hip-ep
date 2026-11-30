@@ -2408,7 +2408,10 @@ HIP_KERNEL_API int hip_batch_norm(
  * hip_group_norm_ex adds an epilogue:
  *   y = act(scale[c] * (x - mean) * rsqrt(var + epsilon) + bias[c] + r)
  * where r is `residual` (same shape and layout as input; null for none) and
- * act is HIP_GROUP_NORM_ACT_*; `alpha` is the LeakyReLU slope.
+ * act is HIP_GROUP_NORM_ACT_*; `alpha` is the LeakyReLU slope. The residual
+ * and the LeakyReLU stand for a separate Add and LeakyRelu over stored
+ * tensors, so for FLOAT16 and BFLOAT16 the norm is rounded to that type
+ * before r is added, and the sum before the LeakyReLU slope.
  */
 #define HIP_GROUP_NORM_ACT_NONE 0
 #define HIP_GROUP_NORM_ACT_SILU 1

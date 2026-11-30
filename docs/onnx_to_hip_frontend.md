@@ -95,7 +95,21 @@ the Add when folded, must have no other user, the norm must not already apply
 an activation, and `r` must have exactly the norm's type (no broadcasting).
 The pattern outranks the plain Relu, LeakyRelu and Add conversions, so the
 consumer never becomes a separate elementwise kernel. A fused
-InstanceNormalization becomes `hip.group_norm` with `groups = C`.
+InstanceNormalization becomes `hip.group_norm` with `groups = C`, which needs
+a static C of at least 1.
+
+The conversion folds a residual only when that type is static. Equal dynamic
+types do not prove equal shapes (`[4, C, H, W]` and `[1, C, H, W]` are both
+`tensor<?xCx?x?>`, and the Add broadcasts), and the kernel reads `r` with the
+output's offsets. `hip-fold-norm-epilogue` runs right after the conversion
+and folds `hip.add(norm, r)` of a dynamic type when every dynamic axis of `r`
+traces to the norm's extent, then a following Relu or LeakyRelu. The trace
+follows destination sizes through constant offsets, so a residual block whose
+branch pads by 1 and convolves with a 3-wide stride-1 window is proven.
+
+In fp16 and bf16 the kernel rounds the norm to the element type before it
+adds the residual, and the sum before a LeakyRelu slope, so the result is
+that of the separate ops. The statistics still accumulate in fp32.
 
 `SkipSimplifiedLayerNormalization` fuses Add + RMSNorm into one kernel:
 `residual = x + skip [+ bias]; output = RMSNorm(residual) * weight`.
