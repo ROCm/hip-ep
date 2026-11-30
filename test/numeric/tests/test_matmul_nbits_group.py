@@ -584,15 +584,23 @@ class TestGroupQuantCopyExact:
         "kind,C,H",
         [
             ("pre_mix", FLASH_NEXT_BRANCHES, FLASH_NEXT_HIDDEN),
-            # 1024-thread wide kernel with 3, 2 and 4 elements per thread.
+            # 1024-thread wide kernel with 3, 2, 4 and 1 elements per thread.
             ("post_norm", FLASH_NEXT_BRANCHES, FLASH_NEXT_HIDDEN),
             ("post_norm", 4, 2048),
             ("post_norm", 2, 4096),
+            ("post_norm", 4, 1024),
             # Branches off the 32-element group boundary: plain kernel plus
             # the standalone quantizer over the flattened row.
             ("post_norm", 8, 20),
         ],
-        ids=["pre_mix", "post_norm_it3", "post_norm_it2", "post_norm_it4", "hidden20"],
+        ids=[
+            "pre_mix",
+            "post_norm_it3",
+            "post_norm_it2",
+            "post_norm_it4",
+            "post_norm_it1",
+            "hidden20",
+        ],
     )
     def test_hyper_connection(self, model_runner, kind, C, H):
         rng = np.random.default_rng(47)

@@ -325,10 +325,10 @@ __global__ void hip_hc_post_mix_norm_kernel(
 // hip_hc_post_mix_norm_kernel for a few (row, branch) pairs, as at decode: a
 // 1024-thread block per pair, thread t owning h = t + 1024 j (j < IT) in
 // registers through the reduction, the scale loaded with the inputs. With
-// 256 threads, decode's 4 blocks run 10 dependent load rounds per thread;
-// at 1 row, 4 branches, hidden 2560 with the inputs in L2 this is 2.2 vs
-// 5.5 us (3.3 vs 7.7 with QUANT). The sum of squares is reduced in another
-// order, so normed may differ from the 256-thread kernel by an fp16 ulp.
+// 256 threads, a decode call's few blocks run 10 dependent load rounds per
+// thread at hidden 2560. The sum of squares is reduced in another order, so
+// normed may differ from the 256-thread kernel's by one fp16 ulp or a few
+// fp32 ulps, so its value depends on the call's row count. residual does not.
 constexpr int kPostNormWideThreads = 1024;
 constexpr int64_t kPostNormWideMaxBlocks = 64;
 
