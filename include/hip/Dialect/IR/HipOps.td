@@ -853,6 +853,11 @@ def Hip_MatmulOp : Hip_DpsOp_WithInfer<"matmul", "Output", [OpStateOpInterface]>
     unset they default to 0 (standard onnx.MatMul layout: A [...,M,K],
     B [...,K,N]).
 
+    The optional `bias` is a rank-1 `[N]` row bias added to every row of the
+    result (`output = A @ B + bias`). It requires a rank-2 B, and transA = 0
+    when A has rank > 2 (the leading dims then fold into the rows). A matmul
+    with a bias lowers to `wrap_gemm`, the call `hip.gemm` uses.
+
     Example (2D):
     ```mlir
     hip.matmul(%ctx) ins(%A, %B : memref<128x4096xf32, 1>,
@@ -872,29 +877,43 @@ def Hip_MatmulOp : Hip_DpsOp_WithInfer<"matmul", "Output", [OpStateOpInterface]>
     Hip_ContextType:$ctx,
     Hip_TensorOrMemRef:$A,
     Hip_TensorOrMemRef:$B,
+    Optional<Hip_TensorOrMemRef>:$bias,
     Hip_TensorOrMemRef:$output,
     DefaultValuedAttr<I64Attr, "0">:$transA,
     DefaultValuedAttr<I64Attr, "0">:$transB
   );
 
+  // Builders without a bias, as before the operand existed.
+  let builders = [
+    OpBuilder<(ins "::mlir::TypeRange":$result_tensors, "::mlir::Value":$ctx,
+                   "::mlir::Value":$A, "::mlir::Value":$B,
+                   "::mlir::Value":$output), [{
+      build($_builder, $_state, result_tensors, ctx, A, B, ::mlir::Value(),
+            output, ::mlir::IntegerAttr(), ::mlir::IntegerAttr());
+    }]>,
+    OpBuilder<(ins "::mlir::Value":$ctx, "::mlir::Value":$A,
+                   "::mlir::Value":$B, "::mlir::Value":$output), [{
+      build($_builder, $_state, ctx, A, B, ::mlir::Value(), output,
+            ::mlir::IntegerAttr(), ::mlir::IntegerAttr());
+    }]>
+  ];
+
   let assemblyFormat = [{
-    `(` $ctx `)` `ins` `(` $A `,` $B `:` type($A) `,` type($B) `)`
+    `(` $ctx `)` `ins` `(` $A `,` $B (`,` $bias^)?
+        `:` type($A) `,` type($B) (`,` type($bias)^)? `)`
     `outs` `(` $output `:` type($output) `)`
     attr-dict (`:` type($result_tensors)^)?
   }];
 
-  // OpStateOpInterface: construct this matmul instance's per-session state
-  // (MatmulState), which holds a shared_ptr to the device-wide hipBLASLt algo
-  // table. No compile-time params — the table fills lazily per call. The
-  // construct fn stores the state into op_states[slot] itself.
+  // OpStateOpInterface: construct this matmul instance's per-session state,
+  // which holds a shared_ptr to the device-wide hipBLASLt algo table. No
+  // compile-time params — the table fills lazily per call. A matmul with a
+  // bias lowers to wrap_gemm and so needs a GemmState instead of a
+  // MatmulState (HipDialect.cpp).
   let extraClassDeclaration = [{
     ::mlir::Value generateOpStateInit(::mlir::OpBuilder &builder,
                                       ::mlir::Location loc,
-                                      ::mlir::Value statePtr, int32_t slot) {
-      return ::mlir::hip::emitOpStateConstruct(
-          builder, loc, statePtr, slot, "hipdnn_ep_op_state_construct_matmul",
-          {});
-    }
+                                      ::mlir::Value statePtr, int32_t slot);
   }];
 
   let hasVerifier = 1;
