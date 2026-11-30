@@ -63,4 +63,14 @@ module {
         outs(%output : memref<2x10x2xi1, 1>) {axis = 1 : i64}
     return
   }
+
+  // CHECK-LABEL: llvm.func @transpose_i1
+  // CHECK: %[[ONE:.*]] = llvm.mlir.constant(1 : i64) : i64
+  // CHECK: llvm.call @wrap_transpose({{.*}}, %[[ONE]]) :
+  func.func @transpose_i1(%ctx: !hip.context, %input: memref<3x5xi1, 1>,
+                          %output: memref<5x3xi1, 1>) {
+    hip.transpose(%ctx) ins(%input : memref<3x5xi1, 1>)
+                        outs(%output : memref<5x3xi1, 1>) {perm = [1, 0]}
+    return
+  }
 }

@@ -101,7 +101,9 @@ module {
     hip.cast(%ctx) ins(%input : memref<8xi1, 1>)
                    outs(%output : memref<8xi1, 1>) {to = 9 : i64}
 
-    // CHECK: llvm.call @wrap_cast({{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64) -> i32
+    // CHECK: %[[SRC:.*]] = llvm.mlir.constant(7 : i64) : i64
+    // CHECK: %[[DST:.*]] = llvm.mlir.constant(7 : i64) : i64
+    // CHECK: llvm.call @wrap_cast({{.*}}, %[[SRC]], %[[DST]]) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64) -> i32
 
     return
   }
@@ -115,7 +117,9 @@ module {
     hip.cast(%ctx) ins(%input : memref<8xi1, 1>)
                    outs(%output : memref<8xui8, 1>) {to = 9 : i64}
 
-    // CHECK: llvm.call @wrap_cast({{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64) -> i32
+    // CHECK: %[[SRC:.*]] = llvm.mlir.constant(7 : i64) : i64
+    // CHECK: %[[DST:.*]] = llvm.mlir.constant(7 : i64) : i64
+    // CHECK: llvm.call @wrap_cast({{.*}}, %[[SRC]], %[[DST]]) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64) -> i32
 
     return
   }

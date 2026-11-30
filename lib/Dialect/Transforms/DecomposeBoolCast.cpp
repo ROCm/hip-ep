@@ -139,6 +139,13 @@ struct DecomposeBoolCast : public OpRewritePattern<CastOp> {
         rewriter.replaceOp(op, mask);
         return success();
       }
+      // expand_shape cannot produce rank 0; collapsing tensor<1xi1> with no
+      // reassociation groups can.
+      if (outputType.getRank() == 0) {
+        rewriter.replaceOpWithNewOp<tensor::CollapseShapeOp>(
+            op, outputType, mask, ArrayRef<ReassociationIndices>{});
+        return success();
+      }
       ReassociationIndices all;
       for (int64_t dim : llvm::seq<int64_t>(outputType.getRank()))
         all.push_back(dim);

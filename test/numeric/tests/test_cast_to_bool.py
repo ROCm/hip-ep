@@ -14,6 +14,7 @@ in it shows up in the output.
 
 from __future__ import annotations
 
+import ml_dtypes
 import numpy as np
 import pytest
 from onnx import TensorProto, helper
@@ -130,4 +131,37 @@ class TestCastToBool:
             [x.reshape(shape), a, -a],
             name="cast_to_bool_rank5",
         )
+        compare_outputs(actual, expected, atol=0, rtol=0)
+
+    # A skip, not an xfail: with bf16 typed as f32 the kernels read twice the
+    # input buffer, which can fault or corrupt other allocations.
+    @pytest.mark.skip(
+        reason="the MorphiZen importer maps ONNX BFLOAT16 to f32 "
+        "(onnxElementTypeToMlirElementType), so bf16 data is read as f32",
+    )
+    def test_cast_where_bf16(self, model_runner):
+        # The pass widens a bf16 source to f32 before hip.equal. ORT's Python
+        # binding has no numpy bf16 type, so x is passed as raw 16-bit bits
+        # through IO binding, and the reference is computed in numpy.
+        import onnxruntime as ort
+
+        x = _CASES["float32"][1].astype(ml_dtypes.bfloat16)
+        a = np.arange(1, _N + 1, dtype=np.float32)
+        b = -a
+        model_path = model_runner._next_subdir() / "model.onnx"
+        model_path.write_bytes(_cast_where(TensorProto.BFLOAT16).SerializeToString())
+        sess = model_runner.backend.create_session(str(model_path))
+        binding = sess.io_binding()
+        binding.bind_ortvalue_input(
+            "x",
+            ort.OrtValue.ortvalue_from_numpy_with_onnx_type(
+                x.view(np.uint16), TensorProto.BFLOAT16
+            ),
+        )
+        binding.bind_cpu_input("a", a)
+        binding.bind_cpu_input("b", b)
+        binding.bind_output("y")
+        sess.run_with_iobinding(binding)
+        actual = binding.copy_outputs_to_cpu()
+        expected = [np.where(x.astype(np.float32) != 0, a, b)]
         compare_outputs(actual, expected, atol=0, rtol=0)

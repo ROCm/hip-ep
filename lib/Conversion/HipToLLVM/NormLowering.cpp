@@ -89,7 +89,7 @@ struct RmsNormOpLowering : public ConvertOpToLLVMPattern<RmsNormOp> {
 
     // Compute element_size_bytes based on element type
     Type elementType = inputType.getElementType();
-    unsigned elementSizeBytes = elementType.getIntOrFloatBitWidth() / 8;
+    unsigned elementSizeBytes = getElementSizeBytes(elementType);
     Value elementSizeBytesVal = LLVM::ConstantOp::create(
         rewriter, loc, i64Type, rewriter.getI64IntegerAttr(elementSizeBytes));
 
@@ -171,7 +171,7 @@ struct SkipRmsNormOpLowering : public ConvertOpToLLVMPattern<SkipRmsNormOp> {
 
     // Compute element_size_bytes based on element type
     Type elementType = inputType.getElementType();
-    unsigned elementSizeBytes = elementType.getIntOrFloatBitWidth() / 8;
+    unsigned elementSizeBytes = getElementSizeBytes(elementType);
     Value elementSizeBytesVal = LLVM::ConstantOp::create(
         rewriter, loc, i64Type, rewriter.getI64IntegerAttr(elementSizeBytes));
 
@@ -183,7 +183,8 @@ struct SkipRmsNormOpLowering : public ConvertOpToLLVMPattern<SkipRmsNormOp> {
     // and output (the Casts around the norm folded away), which takes the
     // _mixed runtime entry. Bias shares skip's type.
     auto elemBytes = [](Value v) -> unsigned {
-      return cast<MemRefType>(v.getType()).getElementTypeBitWidth() / 8;
+      return getElementSizeBytes(
+          cast<MemRefType>(v.getType()).getElementType());
     };
     const unsigned skipBytes = elemBytes(op.getSkip());
     const unsigned gammaBytes = elemBytes(op.getGamma());
@@ -316,7 +317,7 @@ struct LayerNormOpLowering : public ConvertOpToLLVMPattern<LayerNormOp> {
 
     // element_size_bytes derived from input element type.
     Type elementType = inputType.getElementType();
-    unsigned elementSizeBytes = elementType.getIntOrFloatBitWidth() / 8;
+    unsigned elementSizeBytes = getElementSizeBytes(elementType);
     Value elementSizeBytesVal = LLVM::ConstantOp::create(
         rewriter, loc, i64Type, rewriter.getI64IntegerAttr(elementSizeBytes));
 
@@ -389,7 +390,7 @@ struct SkipLayerNormOpLowering
     auto inputType = cast<MemRefType>(op.getInput().getType());
     auto skipType = cast<MemRefType>(op.getSkip().getType());
     auto gammaType = cast<MemRefType>(op.getGamma().getType());
-    unsigned elementSizeBytes = inputType.getElementTypeBitWidth() / 8;
+    unsigned elementSizeBytes = getElementSizeBytes(inputType.getElementType());
 
     SmallVector<Type> paramTypes = {
         ptrType, // state
@@ -722,7 +723,7 @@ struct GatedRmsNormOpLowering : public ConvertOpToLLVMPattern<GatedRmsNormOp> {
                                       rewriter.getI64IntegerAttr(v));
     };
     Value elementSize =
-        i64Const(inputType.getElementType().getIntOrFloatBitWidth() / 8);
+        i64Const(getElementSizeBytes(inputType.getElementType()));
     Value activation = i64Const(op.getActivation() == "silu" ? 1 : 0);
     Value epsilon =
         LLVM::ConstantOp::create(rewriter, loc, f32Type, op.getEpsilonAttr());
@@ -780,10 +781,10 @@ struct EngramGateOpLowering : public ConvertOpToLLVMPattern<EngramGateOp> {
     Value hc = getMemRefDimSize(keyType, 2, adaptor.getKey(), rewriter, loc);
     Value hidden =
         getMemRefDimSize(keyType, 3, adaptor.getKey(), rewriter, loc);
-    Value elementSize = LLVM::ConstantOp::create(
-        rewriter, loc, i64Type,
-        rewriter.getI64IntegerAttr(
-            keyType.getElementType().getIntOrFloatBitWidth() / 8));
+    Value elementSize =
+        LLVM::ConstantOp::create(rewriter, loc, i64Type,
+                                 rewriter.getI64IntegerAttr(getElementSizeBytes(
+                                     keyType.getElementType())));
     Value epsilon =
         LLVM::ConstantOp::create(rewriter, loc, f32Type, op.getEpsilonAttr());
 
@@ -841,7 +842,7 @@ struct HyperConnectionPreMixOpLowering
     };
 
     Value elementSize =
-        i64Const(streamsType.getElementType().getIntOrFloatBitWidth() / 8);
+        i64Const(getElementSizeBytes(streamsType.getElementType()));
     Value featureGate = i64Const(op.getGateLayout() == "feature" ? 1 : 0);
     Value gateSigmoid = i64Const(op.getGateSigmoid());
     Value scale = LLVM::ConstantOp::create(rewriter, loc, f32Type,
@@ -910,7 +911,7 @@ struct HyperConnectionPostMixOpLowering
         i64Const(op.getBranches()),
         i64Const(op.getHidden()),
         i64Const(op.getGateLayout() == "feature" ? 1 : 0),
-        i64Const(streamsType.getElementType().getIntOrFloatBitWidth() / 8)};
+        i64Const(getElementSizeBytes(streamsType.getElementType()))};
     LLVM::CallOp::create(rewriter, loc, *funcOp, args);
     rewriter.eraseOp(op);
     return success();
@@ -961,7 +962,7 @@ struct HyperConnectionPostMixNormOpLowering
         i64Const(op.getHidden()),
         i64Const(op.getGateLayout() == "feature" ? 1 : 0),
         i64Const(op.getGateActivation()),
-        i64Const(streamsType.getElementType().getIntOrFloatBitWidth() / 8),
+        i64Const(getElementSizeBytes(streamsType.getElementType())),
         epsilon};
     LLVM::CallOp::create(rewriter, loc, *funcOp, args);
     rewriter.eraseOp(op);

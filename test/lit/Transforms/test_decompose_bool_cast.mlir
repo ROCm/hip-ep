@@ -27,6 +27,7 @@
 // 16. reshape_dyn  - reshaping cast with a dynamic dim
 // 17. rank5        - static rank 5 is flattened around the rewrite
 // 18. rank5_dyn    - dynamic rank 5 survives
+// 19. rank5_to_scalar - static rank 5 to a rank-0 result collapses the mask
 // ============================================================================
 
 // RUN: hip-mlir-opt %s --pass-pipeline='builtin.module(func.func(hip-decompose-bool-cast))' | FileCheck %s
@@ -235,5 +236,21 @@ module {
     %e = tensor.empty(%n) : tensor<?x3x1x2x2xui8>
     %y = hip.cast(%ctx) ins(%x : tensor<?x3x1x2x2xi64>) outs(%e : tensor<?x3x1x2x2xui8>) {to = 9 : i64} : tensor<?x3x1x2x2xui8>
     return %y : tensor<?x3x1x2x2xui8>
+  }
+
+  // A rank-5 single-element cast to a rank-0 result collapses the flat mask,
+  // because tensor.expand_shape cannot produce rank 0.
+  // CHECK-LABEL: func.func @rank5_to_scalar
+  // CHECK: %[[FLAT:.*]] = tensor.collapse_shape %{{.*}} {{\[\[0, 1, 2, 3, 4\]\]}} : tensor<1x1x1x1x1xi64> into tensor<1xi64>
+  // CHECK: %[[EQ:.*]] = hip.equal({{.*}}) ins(%[[FLAT]], %{{.*}} : tensor<1xi64>, tensor<i64>) outs(%{{.*}} : tensor<1xi1>)
+  // CHECK: %[[NOT:.*]] = hip.not({{.*}}) ins(%[[EQ]] : tensor<1xi1>) outs(%{{.*}} : tensor<1xi1>)
+  // CHECK: %[[OUT:.*]] = tensor.collapse_shape %[[NOT]] [] : tensor<1xi1> into tensor<i1>
+  // CHECK-NOT: tensor.expand_shape
+  // CHECK-NOT: hip.cast
+  // CHECK: return %[[OUT]]
+  func.func @rank5_to_scalar(%ctx: !hip.context, %x: tensor<1x1x1x1x1xi64>) -> tensor<i1> {
+    %e = tensor.empty() : tensor<i1>
+    %y = hip.cast(%ctx) ins(%x : tensor<1x1x1x1x1xi64>) outs(%e : tensor<i1>) {to = 9 : i64} : tensor<i1>
+    return %y : tensor<i1>
   }
 }
