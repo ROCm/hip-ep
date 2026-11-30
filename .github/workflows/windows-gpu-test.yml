@@ -1289,7 +1289,12 @@ jobs:
             $regressions = @(Get-Content -LiteralPath "genai-accuracy-regressions.txt")
           }
 
-          $summary = "**Runner:** ``${{ matrix.runner }}``" + "`n`n" + (Get-Content -LiteralPath "genai-accuracy-report.md" -Raw)
+          # On a PR, github.sha is the temporary merge commit; show the PR head.
+          $sha = "${{ github.event.pull_request.head.sha || github.sha }}"
+          $commitUrl = "${{ github.server_url }}/$repo/commit/$sha"
+          $runUrl = "${{ github.server_url }}/$repo/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}"
+          $header = "**Runner:** ``${{ matrix.runner }}`` - **Commit:** [``$($sha.Substring(0, 7))``]($commitUrl) - **Run:** [${{ github.run_id }}]($runUrl)"
+          $summary = $header + "`n`n" + (Get-Content -LiteralPath "genai-accuracy-report.md" -Raw)
           Set-Content -LiteralPath "genai-accuracy-summary.md" -Value $summary -Encoding utf8
           Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value $summary
 

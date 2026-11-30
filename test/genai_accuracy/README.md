@@ -79,7 +79,9 @@ would fall back to the CPU EP. A passing run therefore measured the GPU path.
    gated.
 
 Results appear in the job summary and, on PRs, in one comment per runner
-marked `<!-- morphizen-<artifact name> -->`: one table with a row per model
+marked `<!-- morphizen-<artifact name> -->` and updated in place by later runs.
+It starts with the runner, the tested commit (the PR head on pull requests), and
+a link to the workflow run, followed by one table with a row per model
 (perplexity, main baseline, delta, samples, time, status), followed by notes for
 skipped, failed, or non-comparable models. Each
 results artifact has one subdirectory per model
