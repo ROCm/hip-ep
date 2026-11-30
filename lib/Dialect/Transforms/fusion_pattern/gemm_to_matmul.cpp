@@ -12,7 +12,9 @@
 //     %y = hip.matmul(%ctx) ins(%a, %w, %c : ...) outs(%e : tensor<64x32xT>)
 //                           {transB = 1 : i64}
 //
-// A gemm fed by a DQ keeps hip.gemm for QGemmFusion.pdll.
+// Type-agnostic: float and quant-typed gemms convert alike. A gemm still fed by
+// a DQ keeps hip.gemm for QGemmFusion.pdll; in the pipeline the quant-type
+// fold runs first, so only Q/DQ it leaves (per-channel, packed 4-bit) get here.
 //===----------------------------------------------------------------------===//
 
 #include "gemm_to_matmul.hpp"
@@ -65,10 +67,10 @@ struct GemmToMatmul : public OpRewritePattern<GemmOp> {
             SmallVector<ReassociationIndices>{{0, 1}});
     }
 
-    auto matmul = MatmulOp::create(rewriter, gemm.getLoc(), TypeRange{yType},
-                                   gemm.getCtx(), gemm.getInputA(),
-                                   gemm.getInputB(), bias, gemm.getOutput(),
-                                   gemm.getTransAAttr(), gemm.getTransBAttr());
+    auto matmul = MatmulOp::create(
+        rewriter, gemm.getLoc(), TypeRange{yType}, gemm.getCtx(),
+        gemm.getInputA(), gemm.getInputB(), bias, gemm.getOutput(),
+        gemm.getTransAAttr(), gemm.getTransBAttr(), gemm.getQuantTypesAttr());
     rewriter.replaceOp(gemm, matmul->getResults());
     return success();
   }

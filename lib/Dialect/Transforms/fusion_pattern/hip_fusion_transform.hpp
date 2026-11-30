@@ -29,7 +29,9 @@
 #pragma once
 
 #include "hip/Dialect/IR/HipDialect.h"
+#include "hip/Dialect/IR/HipQuantTypes.h"
 
+#include "../HipQdqUtils.h"
 #include "gelu_fusion.hpp"
 #include "gemm_to_matmul.hpp"
 #include "linear_attention_group_fold.hpp"
@@ -41,6 +43,7 @@
 #include "mlir/Dialect/PDL/IR/PDL.h"
 #include "mlir/Dialect/PDL/IR/PDLOps.h"
 #include "mlir/Dialect/PDLInterp/IR/PDLInterp.h"
+#include "mlir/Dialect/Quant/IR/QuantTypes.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinOps.h"
@@ -61,87 +64,6 @@
 
 namespace hip {
 namespace fusion_transform {
-
-//===----------------------------------------------------------------------===//
-// IR readers
-//===----------------------------------------------------------------------===//
-
-/// value is const op and return value as DenseElementsAttr, if not return {}
-inline mlir::DenseElementsAttr tryHipConstantPayload(mlir::Value value) {
-  if (!value)
-    return {};
-  auto constOp =
-      mlir::dyn_cast_or_null<mlir::hip::ConstantOp>(value.getDefiningOp());
-  if (!constOp)
-    return {};
-  return mlir::dyn_cast_or_null<mlir::DenseElementsAttr>(
-      constOp->getAttr("value"));
-}
-
-/// value is a splat float constant and return it as float, if not return
-/// nullopt
-inline std::optional<float> tryHipSplatScale(mlir::Value value) {
-  mlir::DenseElementsAttr payload = tryHipConstantPayload(value);
-  // A non-splat scale is per-axis and has no single scalar equivalent.
-  if (!payload || !payload.isSplat())
-    return std::nullopt;
-  // getSplatValue<FloatAttr> asserts on a non-float payload, so the element
-  // type is what guards the read rather than a dyn_cast on its result.
-  if (!mlir::isa<mlir::FloatType>(payload.getElementType()))
-    return std::nullopt;
-  return static_cast<float>(
-      payload.getSplatValue<mlir::FloatAttr>().getValueAsDouble());
-}
-
-inline mlir::Value getQdqZeroPoint(mlir::Operation *op) {
-  // Read through the ODS accessor, not an operand index: the zero point is
-  // optional, and an absent one shifts the DPS init operand into its slot.
-  if (auto quantOp = mlir::dyn_cast_or_null<mlir::hip::QuantizeLinearOp>(op))
-    return quantOp.getZeroPoint();
-  if (auto dequantOp =
-          mlir::dyn_cast_or_null<mlir::hip::DequantizeLinearOp>(op))
-    return dequantOp.getZeroPoint();
-  return {};
-}
-
-inline mlir::IntegerType getQdqQuantizedElementType(mlir::Operation *op) {
-  mlir::Type type;
-  if (auto quantOp = mlir::dyn_cast_or_null<mlir::hip::QuantizeLinearOp>(op))
-    type = quantOp.getOutput().getType();
-  else if (auto dequantOp =
-               mlir::dyn_cast_or_null<mlir::hip::DequantizeLinearOp>(op))
-    type = dequantOp.getInput().getType();
-  auto shaped = mlir::dyn_cast_or_null<mlir::ShapedType>(type);
-  if (!shaped)
-    return {};
-  return mlir::dyn_cast<mlir::IntegerType>(shaped.getElementType());
-}
-
-/// op is a Q/DQ whose zero point is a splat constant and return it as int64,
-/// an absent operand returns absentValue, anything else nullopt
-inline std::optional<int64_t> tryHipQdqZeropoint(mlir::Operation *op,
-                                                 int64_t absentValue) {
-  if (!op)
-    return std::nullopt;
-  mlir::Value zeroPoint = getQdqZeroPoint(op);
-  // ONNX makes the operand optional and defines its absence as zero.
-  if (!zeroPoint)
-    return absentValue;
-  mlir::DenseElementsAttr payload = tryHipConstantPayload(zeroPoint);
-  if (!payload || !payload.isSplat())
-    return std::nullopt;
-  if (!mlir::isa<mlir::IntegerType>(payload.getElementType()))
-    return std::nullopt;
-  // The payload's own element type carries no signedness for the signless
-  // integers the importer produces, so the stored type of the quantized side
-  // is what decides how the raw bits are read.
-  auto intType = getQdqQuantizedElementType(op);
-  if (!intType)
-    return std::nullopt;
-  llvm::APInt raw = payload.getSplatValue<llvm::APInt>();
-  return intType.isUnsigned() ? static_cast<int64_t>(raw.getZExtValue())
-                              : raw.getSExtValue();
-}
 
 /// op's `name` attribute as a signed int64, absentValue when it is missing,
 /// nullopt when it is present but not a 64-bit integer
@@ -346,19 +268,22 @@ canTakeMatmulBias(mlir::PatternRewriter &, mlir::PDLResultList &,
                        (a.getRank() == 2 || matmul.getTransA() == 0));
 }
 
-/// all values share one element type: a bias of another precision has no
-/// single meaning on the fused op
+/// the non-quantized values share one element type; quantized ones may differ
+/// (each carries its own scale)
 inline mlir::LogicalResult
 hasOneFloatElementType(mlir::PatternRewriter &, mlir::PDLResultList &,
                        llvm::ArrayRef<mlir::PDLValue> args) {
-  if (args.empty())
-    return mlir::failure();
-  mlir::Type first =
-      mlir::getElementTypeOrSelf(args.front().cast<mlir::Value>().getType());
-  return mlir::success(llvm::all_of(args, [&](const mlir::PDLValue &arg) {
-    return mlir::getElementTypeOrSelf(arg.cast<mlir::Value>().getType()) ==
-           first;
-  }));
+  mlir::Type floatType;
+  for (const mlir::PDLValue &arg : args) {
+    mlir::Type type =
+        mlir::getElementTypeOrSelf(arg.cast<mlir::Value>().getType());
+    if (mlir::hip::isQuantized(type))
+      continue;
+    if (floatType && type != floatType)
+      return mlir::failure();
+    floatType = type;
+  }
+  return mlir::success();
 }
 
 /// rms computes an L2 normalization over the trailing axis
@@ -690,24 +615,6 @@ hasHipIntAttrEqual(mlir::PatternRewriter &, mlir::PDLResultList &,
 // Rewrite helpers
 //===----------------------------------------------------------------------===//
 
-/// a tensor.empty of resultType whose dynamic dims are read off shapeSource
-/// a tensor.empty of initType, sizing each dynamic dim from shapeSource
-inline mlir::Value buildInitValue(mlir::PatternRewriter &rewriter,
-                                  mlir::RankedTensorType initType,
-                                  mlir::Value shapeSource) {
-  mlir::Location loc = shapeSource.getLoc();
-
-  llvm::SmallVector<mlir::Value> dynSizes;
-  for (int64_t dim : llvm::seq<int64_t>(initType.getRank()))
-    if (initType.isDynamicDim(dim))
-      dynSizes.push_back(
-          mlir::tensor::DimOp::create(rewriter, loc, shapeSource, dim));
-
-  return mlir::tensor::EmptyOp::create(rewriter, loc, initType.getShape(),
-                                       initType.getElementType(), dynSizes)
-      .getResult();
-}
-
 inline mlir::LogicalResult buildInit(mlir::PatternRewriter &rewriter,
                                      mlir::PDLResultList &results,
                                      llvm::ArrayRef<mlir::PDLValue> args) {
@@ -979,10 +886,10 @@ inline mlir::LogicalResult run(mlir::ModuleOp module,
   // add c++ patterns here
   populatePatchEmbedConvToGemmPattern(
       patterns, mlir::PatternBenefit(kPatchEmbedConvToGemmBenefit));
-  populateGemmToMatmulPattern(patterns,
-                              mlir::PatternBenefit(kGemmToMatmulBenefit));
   populateSwigluFusionPattern(patterns,
                               mlir::PatternBenefit(kSwigluFusionBenefit));
+  populateGemmToMatmulPattern(patterns,
+                              mlir::PatternBenefit(kGemmToMatmulBenefit));
   populateGeluFusionPattern(patterns, mlir::PatternBenefit(kGeluFusionBenefit));
   populateLinearAttentionGroupFoldPattern(
       patterns, mlir::PatternBenefit(kLinearAttentionGroupFoldBenefit));

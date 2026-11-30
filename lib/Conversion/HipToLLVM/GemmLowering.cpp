@@ -5,11 +5,13 @@
 
 #include "HipToLLVMUtils.h"
 
+#include "hip/Dialect/IR/HipQuantTypes.h"
+
 namespace mlir {
 namespace hip {
 namespace {
 
-// Everything wrap_gemm needs, from hip.gemm or a hip.matmul with a bias.
+// Everything wrap_gemm needs, from hip.gemm or a float hip.matmul with a bias.
 struct GemmSpec {
   Value a, b, c, y;               // converted operands; c may be null
   MemRefType aType, bType, cType; // cType null without C
@@ -21,6 +23,8 @@ struct GemmSpec {
 };
 
 static std::optional<GemmSpec> getSpec(GemmOp op, GemmOp::Adaptor adaptor) {
+  if (isQuantizedOp(op))
+    return std::nullopt; // wrap_qgemm (QGemmLowering.cpp)
   GemmSpec spec;
   spec.a = adaptor.getInputA();
   spec.b = adaptor.getInputB();
@@ -37,11 +41,11 @@ static std::optional<GemmSpec> getSpec(GemmOp op, GemmOp::Adaptor adaptor) {
   return spec;
 }
 
-// A hip.matmul with a row bias is a gemm over [rows, K] x [K, N] + [N].
+// A float hip.matmul with a row bias is a gemm over [rows, K] x [K, N] + [N].
 // Its op state is a GemmState for the same reason (MatmulOp's
 // generateOpStateInit).
 static std::optional<GemmSpec> getSpec(MatmulOp op, MatmulOp::Adaptor adaptor) {
-  if (!op.getBias())
+  if (!op.getBias() || isQuantizedOp(op))
     return std::nullopt;
   GemmSpec spec;
   spec.a = adaptor.getA();
@@ -68,7 +72,7 @@ struct GemmLowering : public ConvertOpToLLVMPattern<OpTy> {
                   ConversionPatternRewriter &rewriter) const override {
     std::optional<GemmSpec> spec = getSpec(op, adaptor);
     if (!spec)
-      return rewriter.notifyMatchFailure(op, "not a gemm");
+      return rewriter.notifyMatchFailure(op, "not a float gemm");
 
     Location loc = op.getLoc();
     ModuleOp module = op->template getParentOfType<ModuleOp>();

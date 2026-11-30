@@ -6,7 +6,7 @@
 //
 // A gemm that is a plain matmul plus a row bias (alpha = 1; no C, or beta = 1
 // with a [N] / [1, N] C) becomes hip.matmul with the bias operand, so fusions
-// are written against one op. Other gemms stay hip.gemm.
+// and quant types are written against one op. Other gemms stay hip.gemm.
 //
 // Before/After IR: gemm_to_matmul.cpp.
 //===----------------------------------------------------------------------===//
