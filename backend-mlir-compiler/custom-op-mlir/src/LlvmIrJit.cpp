@@ -53,8 +53,7 @@ extern "C" const std::size_t runtime_bc_data_size;
 #include <vector>
 
 #ifdef _WIN32
-#define WIN32_LEAN_AND_MEAN
-#include <windows.h>
+#include "hip/Support/WindowsModulePath.h"
 #else
 #include <dlfcn.h>
 #endif
@@ -337,20 +336,9 @@ void installAtexitShims(llvm::orc::LLJIT &jit) {
 // on the loader's search path. Empty string on failure.
 std::string thisModuleDirectory() {
 #ifdef _WIN32
-  HMODULE mod = nullptr;
-  if (!::GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
-                                GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                            reinterpret_cast<LPCSTR>(&installAtexitShims),
-                            &mod)) {
-    return {};
-  }
-  char buf[MAX_PATH] = {};
-  DWORD n = ::GetModuleFileNameA(mod, buf, sizeof(buf));
-  if (n == 0 || n >= sizeof(buf))
-    return {};
-  std::string path(buf, n);
-  auto slash = path.find_last_of("\\/");
-  return (slash == std::string::npos) ? std::string{} : path.substr(0, slash);
+  const auto path = hip_support::windowsModulePath(
+      reinterpret_cast<const void *>(&installAtexitShims));
+  return path.parent_path().u8string();
 #else
   ::Dl_info info{};
   if (!::dladdr(reinterpret_cast<void *>(&installAtexitShims), &info) ||

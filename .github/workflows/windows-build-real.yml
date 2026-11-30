@@ -371,6 +371,22 @@ jobs:
           path: wheelpkg/
           retention-days: ${{ (github.ref == 'refs/heads/main' || contains(github.ref, 'release')) && 90 || 3 }}
 
+      - name: Build and consume the Windows GGML backend
+        shell: bash
+        run: |
+          build="../build/$(basename "$PWD")"
+          temp=$(cygpath -u "$RUNNER_TEMP")
+          prefix="$temp/hipep-install"
+          consumer="$temp/hipep-consumer"
+          cmake -S . -B "$build" -DHIPDNN_EP_BUILD_GGML=ON
+          cmake --build "$build" --target hipep_backend
+          cmake --install "$build/lib/HipepBackend" --prefix "$prefix"
+          cmake -S test/hipep_backend_package -B "$consumer" -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release "-DCMAKE_PREFIX_PATH=$(cygpath -m "$prefix")"
+          cmake --build "$consumer"
+          PATH="$prefix/bin:$build/_therock/bin:$PATH" \
+            "$consumer/check-hipep-package.exe"
+
       - name: Save sccache directory
         if: always() && github.ref_name == 'main'
         continue-on-error: true

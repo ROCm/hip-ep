@@ -34,13 +34,7 @@
 #include <unordered_map>
 
 #ifdef _WIN32
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
+#include "hip/Support/WindowsModulePath.h"
 #include <process.h>
 #else
 #include <dlfcn.h>
@@ -69,23 +63,17 @@ bool logging() {
 }
 
 /// This library's file.
-const std::string &libraryPath() {
-  static const std::string path = [] {
+const fs::path &libraryPath() {
+  static const fs::path path = []() -> fs::path {
 #ifdef _WIN32
-    HMODULE module = nullptr;
-    wchar_t name[MAX_PATH] = {};
-    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
-                                GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                            reinterpret_cast<LPCWSTR>(&libraryPath), &module) ||
-        GetModuleFileNameW(module, name, MAX_PATH) == 0)
-      return std::string();
-    return fs::absolute(fs::path(name)).string();
+    return hip_support::windowsModulePath(
+        reinterpret_cast<const void *>(&libraryPath));
 #else
     Dl_info info{};
     if (dladdr(reinterpret_cast<const void *>(&libraryPath), &info) == 0 ||
         !info.dli_fname)
-      return std::string();
-    return fs::absolute(info.dli_fname).string();
+      return {};
+    return fs::absolute(info.dli_fname);
 #endif
   }();
   return path;
@@ -95,10 +83,10 @@ const std::string &libraryPath() {
 const std::string &compilerIdentity() {
   static const std::string identity = [] {
     std::error_code ec;
-    const fs::path path(libraryPath());
+    const fs::path &path = libraryPath();
     const auto size = fs::file_size(path, ec);
     const auto time = fs::last_write_time(path, ec).time_since_epoch().count();
-    return path.string() + ":" + std::to_string(size) + ":" +
+    return path.u8string() + ":" + std::to_string(size) + ":" +
            std::to_string(time);
   }();
   return identity;
