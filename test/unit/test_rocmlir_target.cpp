@@ -114,8 +114,9 @@ void testArtifactTarget() {
            "quick tuning has no +splitk suffix");
 
   setEnv("HIPDNN_EP_ROCMLIR_AUTOTUNE", "exhaustive");
-  expectEq(rocMlirArtifactTarget(), "gfx9999+autotune=exhaustive+cu=20+splitk",
-           "+splitk suffix for exhaustive tuning with HIPDNN_EP_ROCMLIR_SPLITK");
+  expectEq(
+      rocMlirArtifactTarget(), "gfx9999+autotune=exhaustive+cu=20+splitk",
+      "+splitk suffix for exhaustive tuning with HIPDNN_EP_ROCMLIR_SPLITK");
 
   setEnv("HIPDNN_EP_ROCMLIR_SPLITK", nullptr);
   expectEq(rocMlirArtifactTarget(), "gfx9999+autotune=exhaustive+cu=20",

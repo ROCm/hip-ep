@@ -409,8 +409,9 @@ std::string resolveRocMlirArch() {
   // image is available for execution on the device" at the first dispatch.
   // Mirrors LlvmIrJit::detectCustomKernelArch. A machine with no HIP runtime
   // (or no device) just falls through to the build's target below.
-  if (std::optional<RocMlirDevice> device = queryRocMlirDevice())
+  if (std::optional<RocMlirDevice> device = queryRocMlirDevice()) {
     return device->arch;
+  }
 
   // Whatever this build was configured for (HIP_ARCHITECTURES), which at
   // least matches the kernels shipped beside it.
@@ -437,8 +438,8 @@ int64_t resolveRocMlirNumCU() {
   // not (with ROCK_ARCH), or for another SKU of the same arch.
   int64_t overrideCU = 0;
   std::string text = hip_get_env("HIPDNN_EP_ROCMLIR_NUM_CU");
-  if (!text.empty() &&
-      (StringRef(text).trim().getAsInteger(10, overrideCU) || overrideCU <= 0)) {
+  if (!text.empty() && (StringRef(text).trim().getAsInteger(10, overrideCU) ||
+                        overrideCU <= 0)) {
     static std::once_flag warned;
     std::call_once(warned, [&] {
       llvm::errs() << "warning: ignoring HIPDNN_EP_ROCMLIR_NUM_CU='" << text
