@@ -136,7 +136,9 @@ HIP_KERNEL_API int hip_paged_attention_f16_configured(
     const hip_paged_attention_f16_config* config);
 
 /* Versioned geometry. Decode splits=0 selects device-length adaptive dispatch;
- * positive splits retain explicit power-of-two geometry. D128 full-history Page uses the
+ * positive splits retain explicit power-of-two geometry. Decode hb=0 retains
+ * scalar GQA; D256 hb=1/2/3 groups that many heads and must divide Hq/Hkv.
+ * Other decode geometry fields remain zero. D128 full-history Page uses the
  * shared ND2/ND4 geometry (qw=0, mt=1, bkv=16/32); D256 keeps that layout.
  * The original two-int configured ABI above
  * keeps its fixed legacy layout. Size is checked before reading this config. */

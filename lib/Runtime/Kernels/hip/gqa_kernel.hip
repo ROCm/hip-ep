@@ -5739,6 +5739,118 @@ extern "C" int hip_gqa_fused_decode(
   GQA_RETURN_LAUNCH_STATUS();
 }
 
+// Large heads have a long scalar softmax dependency chain. Split keys over
+// sixteen independent 16-lane groups and reuse each register K/V row across
+// HB query heads. The usual GQA partial layout/reducer, page view and guard
+// stay shared; the dense entries and the original Page scalar configs remain.
+template <int D>
+__device__ __forceinline__ void gqa_decode_load_dims(const __half *src,
+                                                   float (&out)[D / 16]) {
+  constexpr int words = D / 32;
+  const auto *vectors = reinterpret_cast<const uint4 *>(src);
+#pragma unroll
+  for (int block = 0; block < words / 4; ++block) {
+    const uint4 v = vectors[block];
+    const uint32_t packed[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const float2 f = __half22float2(__builtin_bit_cast(__half2, packed[j]));
+      out[block * 8 + 2 * j] = f.x;
+      out[block * 8 + 2 * j + 1] = f.y;
+    }
+  }
+}
+
+template <int D, int HB>
+__global__ void __launch_bounds__(256) gqa_paged_decode_grouped_kernel(
+    const __half *q, const __half *k, const __half *v, float *partial,
+    int H, int G, float scale, int window, int splits, GqaPagedArgs pg) {
+  static_assert(D == 256, "grouped decode uses one output element per thread");
+  constexpr int lanes = 16, groups = 16, dims = D / lanes;
+  const int blocks_per_kv = (H / G) / HB;
+  const int blocks_per_batch = G * blocks_per_kv;
+  const int batch = __builtin_amdgcn_readfirstlane(blockIdx.x / blocks_per_batch);
+  const int head_block = __builtin_amdgcn_readfirstlane(blockIdx.x % blocks_per_batch);
+  const int kv_head = head_block / blocks_per_kv;
+  const int head0 = kv_head * (H / G) + (head_block % blocks_per_kv) * HB;
+  if (!pg.active(batch)) return;
+  const int split = __builtin_amdgcn_readfirstlane(blockIdx.y);
+  const int stride = splits;
+  const int length = __builtin_amdgcn_readfirstlane(pg.post[batch]);
+  const int lo = window > 0 && length > window ? length - window : 0;
+  if (pg.adaptive_decode) {
+    splits = GqaPagedArgs::effective_splits(length - lo, 0, stride, pg.decode_min_splits);
+    if (split >= splits) return;
+  }
+  const int64_t chunk = (int64_t(length - lo) + splits - 1) / splits;
+  const int64_t first = int64_t(lo) + chunk * split;
+  const int64_t end = first + chunk < int64_t(length) ? first + chunk : int64_t(length);
+  const int tid = threadIdx.x, lane = tid % lanes, group = tid / lanes;
+  const int dim0 = lane * dims;
+  float query[HB][dims], acc[HB][dims], maximum[HB], denominator[HB];
+#pragma unroll
+  for (int h = 0; h < HB; ++h) {
+    gqa_decode_load_dims<D>(q + (size_t(pg.cum[batch]) * H + head0 + h) * D + dim0, query[h]);
+#pragma unroll
+    for (int i = 0; i < dims; ++i) acc[h][i] = 0.f;
+    maximum[h] = -INFINITY; denominator[h] = 0.f;
+  }
+  const float scale_log2e = scale * LOG2E;
+  for (int64_t pos = first + group; pos < end; pos += groups) {
+    const size_t row = pg.offset(batch, int(pos), kv_head, D) + dim0;
+    float key[dims], value[dims];
+    gqa_decode_load_dims<D>(k + row, key);
+    gqa_decode_load_dims<D>(v + row, value);
+#pragma unroll
+    for (int h = 0; h < HB; ++h) {
+      float score = 0.f;
+#pragma unroll
+      for (int i = 0; i < dims; i += 2)
+        score += query[h][i] * key[i] + query[h][i + 1] * key[i + 1];
+#pragma unroll
+      for (int offset = lanes / 2; offset; offset /= 2)
+        score += __shfl_xor(score, offset, lanes);
+      score *= scale_log2e;
+      const float next = fmaxf(maximum[h], score);
+      const float correction = exp2f(maximum[h] - next);
+      const float weight = exp2f(score - next);
+      denominator[h] = correction * denominator[h] + weight;
+#pragma unroll
+      for (int i = 0; i < dims; ++i)
+        acc[h][i] = correction * acc[h][i] + weight * value[i];
+      maximum[h] = next;
+    }
+  }
+  __shared__ float values[HB * groups * D];
+  __shared__ float maxima[HB * groups], denominators[HB * groups];
+#pragma unroll
+  for (int h = 0; h < HB; ++h) {
+#pragma unroll
+    for (int i = 0; i < dims; ++i)
+      values[(h * groups + group) * D + dim0 + i] = acc[h][i];
+    if (!lane) {maxima[h * groups + group] = maximum[h]; denominators[h * groups + group] = denominator[h];}
+  }
+  __syncthreads();
+#pragma unroll
+  for (int h = 0; h < HB; ++h) {
+    float m = -INFINITY, l = 0.f, value = 0.f;
+    for (int g = 0; g < groups; ++g) m = fmaxf(m, maxima[h * groups + g]);
+    if (isfinite(m)) {
+      for (int g = 0; g < groups; ++g) {
+        const float gm = maxima[h * groups + g];
+        if (isfinite(gm)) {
+          const float correction = exp2f(gm - m);
+          l += correction * denominators[h * groups + g];
+          value += correction * values[(h * groups + g) * D + tid];
+        }
+      }
+    }
+    float *dst = partial + flash_decode_partial_offset(batch, head0 + h, split, H, stride, D);
+    if (!tid) {dst[0] = m; dst[1] = l;}
+    dst[2 + tid] = value;
+  }
+}
+
 // Paged launch adapters instantiate the same bodies as the dense kernels.
 // The public entry has already validated metadata and appended K/V on stream.
 template <int D>
@@ -5797,6 +5909,10 @@ static int pagedConfigs(const hip_paged_attention_f16_desc& d,GqaPagedConfig* ou
   int n=0;
   if(d.phase==HIP_PAGED_ATTENTION_DECODE) {
     for(int splits:{0,1,2,4,8,16,32,64}) out[n++]={splits,0,0,0,0,0};
+    if (d.head_dim == 256) {
+      for (int hb : {1, 2, 3}) if ((d.num_heads / d.kv_num_heads) % hb == 0)
+        for (int splits : {0, 1, 2, 4, 8, 16, 32, 64}) out[n++] = {splits, 0, hb, 0, 0, 0};
+    }
   } else if(d.head_dim==256) {
     PrefillV8xCfg configs[kPrefillV8xMaxCandidates];
     const int count=prefillV8xCandidates(d.head_dim,d.num_heads,d.kv_num_heads,configs);
@@ -5817,7 +5933,11 @@ static int pagedConfigs(const hip_paged_attention_f16_desc& d,GqaPagedConfig* ou
   return n;
 }
 GqaPagedConfig gqa_paged_default(const hip_paged_attention_f16_desc& d) {
-  if(d.phase==HIP_PAGED_ATTENTION_DECODE) return {0,0,0,0,0,0};
+  if(d.phase==HIP_PAGED_ATTENTION_DECODE) {
+    const int hpg = d.num_heads / std::max(1, d.kv_num_heads);
+    const int hb = d.head_dim == 256 ? (hpg % 3 == 0 ? 3 : hpg % 2 == 0 ? 2 : 1) : 0;
+    return {0,0,hb,0,0,0};
+  }
   const int hpg=d.kv_num_heads>0?d.num_heads/d.kv_num_heads:1;
   int hb=hpg%4==0?4:hpg%2==0?2:1;
   if(d.head_dim==256) return {0,32,hb,0,1,2};
@@ -5857,6 +5977,16 @@ int gqa_paged_attention_f16_launch(void* stream_ptr, const hip_paged_attention_f
       while(floor<64 && waves_per_split*floor<target)floor*=2;
       pg.decode_min_splits=floor;
       config.splits=GqaPagedArgs::effective_splits(INT32_MAX,d.local_window_size,64,floor);
+    }
+    if (config.hb > 0) {
+      const dim3 grid(d.batch * (d.num_heads / config.hb), config.splits);
+#define PAGED_GROUPED(HB_) gqa_paged_decode_grouped_kernel<256, HB_><<<grid, 256, 0, stream>>>(static_cast<const __half*>(q), static_cast<const __half*>(d.k_pool), static_cast<const __half*>(d.v_pool), partial, d.num_heads, d.kv_num_heads, scale, d.local_window_size, config.splits, pg)
+      if (config.hb == 3) PAGED_GROUPED(3);
+      else if (config.hb == 2) PAGED_GROUPED(2);
+      else PAGED_GROUPED(1);
+#undef PAGED_GROUPED
+      paged_decode_reduce<256><<<d.batch*d.num_heads,256,0,stream>>>(partial,static_cast<__half*>(d.o),d.num_heads,config.splits,pg);
+      return hipGetLastError();
     }
     switch (d.head_dim) {
       case 64: dispatchPagedDecode<64>(stream,d,q,partial,scale,pg,config.splits); break;
