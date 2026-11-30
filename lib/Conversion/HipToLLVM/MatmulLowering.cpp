@@ -20,6 +20,9 @@ struct MatmulOpLowering : public ConvertOpToLLVMPattern<MatmulOp> {
   LogicalResult
   matchAndRewrite(MatmulOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
+    // A bias lowers to wrap_gemm (GemmLowering.cpp).
+    if (op.getBias())
+      return rewriter.notifyMatchFailure(op, "bias; lowered as a gemm");
     Location loc = op.getLoc();
     ModuleOp module = op->getParentOfType<ModuleOp>();
     Type ptrType = getPtrType();
