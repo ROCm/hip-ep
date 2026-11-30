@@ -3,6 +3,10 @@
 ## Licensed under the MIT License.
 ##
 
+# Helpers for the MIGraphX GPU steps in .github/workflows/windows-gpu-test.yml.
+# Dot-source after setting $models (model directory) and changing into the
+# gpu-test-package bin directory.
+
 # Runs $name on the EP with gpu_backend=$backend; returns $true when
 # it succeeded and the routing log names $expect (a regex). Dumps outputs to
 # <name>_<backend>_o_dump; the routing line is left in $lastRoute.
