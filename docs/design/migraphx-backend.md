@@ -118,9 +118,13 @@ libhipgpu.so (EP)                                  hipep_migraphx.so (plugin)
   `drop_constant_initializers=true` (MIGraphX reads weights from the file).
 - **Compute**: check each input shape equals the compiled shape; allocate
   outputs with `KernelContext_GetOutput`; bind inputs by name and outputs by
-  index; `eval`; then `finish()` on the MIGraphX context, because hip-ep is not
-  stream-aware and ORT reads outputs as soon as `Compute` returns. A mutex
-  serializes runs of one compiled program. Errors return an `OrtStatus`.
+  index; `run_async` on a HIP stream the plugin owns per compiled program,
+  then `hipStreamSynchronize`, because hip-ep is not stream-aware and ORT reads
+  outputs as soon as `Compute` returns. A mutex serializes runs of one compiled
+  program. Errors return an `OrtStatus`. Do not use
+  `program::experimental_get_context()`: the C API returns a heap copy of the
+  context on every call and has no destroy, so calling it per run leaks a GPU
+  context each time (about 15 MiB per run on Strix Halo).
 - **Strided outputs**: MIGraphX may give an output parameter a non-standard
   layout (simplebev's `raw_feat`, `feat` and `instance_offset` come out in
   H,C,W memory order). ORT tensors are row-major, so for each such output the
@@ -151,7 +155,7 @@ uses, so the MIGraphX runtime DLLs already in `gpu-test-package` match it.
 | Default | `auto` | Same result as `hip` for every graph HIP compiles |
 | Linking | Separate plugin, loaded at run time | `libhipgpu` builds and runs where MIGraphX is absent; keeps MIGraphX's LLVM/COMGR out of the EP's link |
 | Policy storage | Constant in code (`kRoutingPolicyVersion`) | No benchmark data exists yet for a data-driven table |
-| Execution | Synchronous `eval` + `finish` | hip-ep is not stream-aware; `run_async` on an EP stream comes with stream support |
+| Execution | `run_async` on a plugin-owned stream + stream sync | hip-ep is not stream-aware; running on ORT's stream comes with stream support |
 | HIP path | Not moved behind a backend interface | One `if` in `GetCapability`/`Compile` is enough for two backends |
 | EPContext | Not supported on the MIGraphX path (`ORT_NOT_IMPLEMENTED`) | Needs an `.mxr` save/load design |
 
@@ -166,10 +170,13 @@ uses, so the MIGraphX runtime DLLs already in `gpu-test-package` match it.
   compile in MIGraphX itself (`bevformer-tiny-temporal-sim`: `simplify_reshapes:
   vector too long`; the two 8x Swin-v2 models: `BROADCAST: (target rank 6 -
   axis 1) is less than input rank 6`). Under `auto` they stay on HIP.
-- **Session memory.** Repeated MIGraphX session create/destroy changes process
-  memory by up to about 200 MiB between iterations, with the same pattern for
-  the umbrella EP's standalone MIGraphX; the HIP path stays flat. Not yet shown
-  to be bounded over a long soak.
+- **Session memory.** After the stream fix, 15 SqueezeNet MIGraphX session
+  create/run/destroy cycles stay within about 1870-1990 MiB of process memory
+  with no upward trend, like the umbrella EP's standalone MIGraphX; plugin-only
+  compile/run/release is flat. A longer soak has not been run.
+- **fp16 precision.** On fp16 CNNs MIGraphX is less precise than HIP against
+  ORT CPU (ResNet-50 fp16 cosine 0.999902 vs 1.000000), still above the 0.999
+  gate.
 - **Device selection.** Both backends still use HIP device 0.
 - **Dynamic shapes**, quantization options, `.mxr` caching.
 - **Accuracy and performance gates.** CI gates MIGraphX cosine >= 0.999
