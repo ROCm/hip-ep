@@ -5,14 +5,17 @@ Licensed under the MIT License.
 # llama.cpp's ggml graphs: compiled splits
 
 llama.cpp stays the host: model loading, KV cache, batching, sampling and the
-server are its own. A ggml backend in its tree, `ggml-hipep`, takes the
-operations hip-ep compiles; the ggml scheduler hands it each run of them as a
-split, and the split runs as code hip-ep compiled for it. Everything of
-hip-ep the backend needs is one library, `libhipep_backend.so`, behind one C
-header, `hipep_backend.h`.
+server are its own. Its ROCm backend, ggml-hip, built with `GGML_HIP_HIPEP`,
+cuts each split the ggml scheduler hands it into runs: what hip-ep compiles
+runs as code hip-ep compiled for it, the rest - and a run whose code is not
+ready or fails - by ggml-hip's own kernels. A run the library refuses to
+compile is ggml-hip's for good, and a split left with no run to compile runs
+as ggml-hip alone runs it, HIP graphs and all. The device is still ROCm0.
+Everything of hip-ep ggml-hip needs is one library, `libhipep_backend.so`,
+behind one C header, `hipep_backend.h`.
 
 ```
-llama.cpp ── ggml ── ggml-hipep (llama.cpp's tree: ggml/src/ggml-hipep)
+llama.cpp ── ggml ── ggml-hip (llama.cpp's tree: ggml/src/ggml-cuda/hipep)
                           │  hipep_backend.h: descriptions in, code out
                           ▼
                   libhipep_backend.so (lib/HipepBackend)
@@ -52,20 +55,14 @@ library with `find_package(hipep_backend)` and includes `hipep_backend.h`
 alone:
 
 ```bash
-cmake -B build -DGGML_HIPEP=ON \
+cmake -B build -DGGML_HIP=ON -DGGML_HIP_HIPEP=ON \
   -Dhipep_backend_DIR=<hip-ep-install>/lib/cmake/hipep_backend
-llama-cli -m model.gguf --device HIPEP0 -ngl 99 -fa on
+llama-cli -m model.gguf -ngl 99 -fa on
 ```
 
-HIPEP0 is a device over ROCm0: the layers llama.cpp gives it are its, and it
-takes every operation of them ggml-hip runs. Each split the scheduler hands it
-is cut into runs: what the library compiles runs by compiled code, the rest
-by ggml-hip on the same device, in the same memory.
-
-| Which layers | |
-|---|---|
-| all of them | `--device HIPEP0` |
-| the last ones (here a quarter), ggml-hip the others | `--device ROCm0,HIPEP0 -ts 3,1` |
+Nothing else changes for llama.cpp's tools: the device is ROCm0, and every
+option means what it meant. `GGML_HIP_HIPEP=0` in the environment runs every
+split by ggml-hip alone.
 
 ## What it takes
 
@@ -87,8 +84,8 @@ Whatever it does not compile, ggml-hip runs
 | `hipep_backend_abi_version()` | the header's `HIPEP_BACKEND_ABI_VERSION`, or the backend registers no device |
 | `hipep_backend_open(device, cache_dir)` | a context per HIP device; the cache: `cache_dir`, else `HIPEP_BACKEND_CACHE`, else `~/.cache/hipep` |
 | `hipep_backend_supports(ctx, node)` | whether it compiles an operation, its sources and what it views |
-| `hipep_backend_find(ctx, split)` | code compiled already, here or in the cache, for the split's sizes or with dynamic shapes that fit it; null otherwise |
-| `hipep_backend_compile(ctx, split, wait)` | the split compiled on this thread (`wait`) or in the background; a split refused is not tried again |
+| `hipep_backend_find(ctx, split, status)` | code compiled already, here or in the cache, for the split's sizes or with dynamic shapes that fit it; null otherwise, `status` saying why: being compiled (`HIPEP_BACKEND_STATUS_COMPILING`), not compiled (`_NOT_COMPILED`), never from this context (`_REFUSED`), or a description it does not read (`_INVALID`) |
+| `hipep_backend_compile(ctx, split, wait, status)` | the split compiled on this thread (`wait`) or in the background; a split the compiler refused is not tried again, here or in a later process; one whose code could not be made or loaded (the disk, the device's memory) not in this process; find and compile say so (`status`) |
 | `hipep_backend_run(code, data, NULL)` | the code on the split's tensors' memory, `data[i]` tensor `i`'s |
 | `hipep_backend_close(ctx)` | waits for a compile under way |
 | `hipep_backend_last_error(ctx)` | why the last call on this thread returned nothing |
@@ -98,7 +95,7 @@ A split is described in plain C (`hipep_backend_split_desc`, an array of
 name, type, extents, strides, sources, view and `op_params`, and what ggml's
 tensor does not say of itself - its role (a weight, a cache, an input),
 whether the split computes it, whether it is read after the split
-(`HIPEP_BACKEND_ABI_VERSION` 5). The library rebuilds the description as ggml tensors of its own
+(`HIPEP_BACKEND_ABI_VERSION` 6). The library rebuilds the description as ggml tensors of its own
 (`lib/HipepBackend/Graph.cpp`, metadata only). A description is the
 caller's, valid during the call: a compile in the background works on a copy.
 
@@ -120,8 +117,12 @@ what it views, depth first), then the node -, and the library checks it;
    with: a split no code fits is compiled with the symbols derived at its
    sizes, where a size of one is no symbol (a decode step's code is for one
    token). A split that could be compiled neither with dynamic shapes nor
-   with its own (`d<dynamic signature>.failed`) refuses its structure: a
-   split of it at another size runs on ggml-hip without a compile. A view
+   with its own refuses its structure: a split of it at another size runs
+   on ggml-hip without a compile. The cache keeps only what the compiler
+   refused (`<signature>.failed`, `d<dynamic signature>.failed`,
+   `d<dynamic signature>.refused.json`), for the library that refused it; a
+   split whose code could not be made or loaded otherwise - the disk, memory,
+   the device - is refused in this process alone. A view
    of storage the split does not compute (a cache's window another backend
    attends over) is not handed out: ggml points it at that storage. A split
    whose last nodes have no
@@ -169,9 +170,10 @@ split, means anything to it. For Llama that is
 two symbols - the step's tokens and the KV cells it attends -, so prefill of
 any length is one dynamic-shape code and decode another (llama.cpp's reserved
 graphs compile both while the context is made). The llama.cpp side is the
-`ggml-hipep` branch: the backend, the scheduler marking each split's
-outputs (`GGML_TENSOR_FLAG_SPLIT_OUTPUT`) for the backends that ask for them,
-and the reserved graphs' splits compiled while the context is made.
+`ggml-hipep` branch: ggml-hip's use of the library
+(`ggml/src/ggml-cuda/hipep`), the scheduler marking each split's outputs
+(`GGML_TENSOR_FLAG_SPLIT_OUTPUT`) for the backends that ask for them, and the
+reserved graphs' splits compiled while the context is made.
 
 ## Layout
 
@@ -218,7 +220,8 @@ with every split run by compiled code.
 | Environment | |
 |---|---|
 | `HIPEP_BACKEND_LOG=1` | each split (compiled or ggml-hip, and why), each compile, and a summary |
-| `HIPEP_BACKEND_WAIT=1` | compiles on the calling thread (ggml-hipep) |
+| `GGML_HIP_HIPEP=0` | ggml-hip runs every split alone |
+| `HIPEP_BACKEND_WAIT=1` | compiles on the calling thread (ggml-hip) |
 | `HIPEP_BACKEND_OPS=MUL_MAT,ADD` | only these operations (bisecting) |
-| `HIPEP_BACKEND_PROFILE=1` | where the time went (ggml-hipep) |
+| `HIPEP_BACKEND_PROFILE=1` | where the time went (ggml-hip) |
 | `HIPEP_BACKEND_COMPILE=0` | code from the cache only |
