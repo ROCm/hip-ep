@@ -482,7 +482,22 @@ bool installSearchGenerators(llvm::orc::LLJIT &jit) {
   };
   auto loadFirst = [&](llvm::ArrayRef<const char *> names) {
     for (const char *lib : names) {
-      if (!ep_dir.empty() && tryLoad(ep_dir + "/" + lib))
+#ifdef _WIN32
+      // LOAD_WITH_ALTERED_SEARCH_PATH needs backslashes.
+      const std::string local = ep_dir + "\\" + lib;
+      // A plain LoadLibrary of a full path still resolves the DLL's own
+      // imports (hipblaslt -> tensilelite-host) from the default search path,
+      // not from its directory. Load it with the altered search path first;
+      // the Load below then gets the already-loaded module.
+      if (!ep_dir.empty() &&
+          ::LoadLibraryExA(local.c_str(), nullptr,
+                           LOAD_WITH_ALTERED_SEARCH_PATH) == nullptr)
+        last_load_error =
+            local + ": LoadLibraryEx error " + std::to_string(::GetLastError());
+#else
+      const std::string local = ep_dir + "/" + lib;
+#endif
+      if (!ep_dir.empty() && tryLoad(local))
         return true;
       if (tryLoad(lib))
         return true;
