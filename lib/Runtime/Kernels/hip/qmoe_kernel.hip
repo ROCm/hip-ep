@@ -2778,9 +2778,13 @@ extern "C" int hip_qmoe_decode_fused_dp4a(
   // FC2 + reduce kernel (128, 2, 32), the fastest or tied for fastest
   // in-model on the shapes measured. They skip the online tuner, which times
   // one call per sample and in-model locked FC1/FC2 configs that were slower
-  // in steady state. Multi-token calls keep the online tuner. When k is not a
-  // multiple of the 4 FC2 segments, 2 segments of a 64-thread block split the
-  // slots evenly instead (k=10: 5/5 rather than 3/3/2/2).
+  // in steady state. Multi-token calls keep the online tuner.
+  //
+  // For even k that is not a multiple of 4, 4 segments leave some idle for
+  // the last slot (k=10: 3/3/2/2 of 12) where 2 segments of a 64-thread block
+  // keep every lane busy (5/5), at the cost of a longer per-segment chain (5
+  // slots vs 3). Fewer idle lanes win while each slot's K walk is short; from
+  // inter 1024 up the shorter chain of the 128-thread block wins at k=6 and 10.
   const bool single = (T == 1);
 
   // FC1 + SwiGLU (dp4a). N=fusion_inter, K=hidden.
@@ -2834,7 +2838,7 @@ extern "C" int hip_qmoe_decode_fused_dp4a(
   }
 
   if (single) {
-    auto fc2 = k % 4 != 0 && k % 2 == 0
+    auto fc2 = k % 4 != 0 && k % 2 == 0 && inter_size <= 768
                    ? &launch_qmoe_fc2_reduce_dp4a<64, 2, 32>
                    : &launch_qmoe_fc2_reduce_dp4a<128, 2, 32>;
     hipError_t e = fc2(
