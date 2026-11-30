@@ -91,3 +91,46 @@ class TestTensorScatter:
         update = rng.standard_normal(update_shape).astype(np.float16)
         actual, expected = model_runner.run_sample(model, [past, update])
         compare_outputs(actual, expected, atol=0)
+
+    def test_shared_past_present(self, model_runner, tmp_path):
+        """One GPU buffer bound as past and present, updated step by step.
+
+        Decode binds the cache this way. Each step must write its rows in
+        place and leave every other row as it was.
+        """
+        import onnx
+        import onnxruntime as ort
+
+        backend = model_runner.backend
+        if not hasattr(backend, "_ep_device"):
+            pytest.skip("requires the ORT EP backend and its GPU allocator")
+        cache_shape, update_shape = [2, 4, 16, 8], [2, 4, 2, 8]
+        path = tmp_path / "tensor_scatter_shared.onnx"
+        onnx.save(_make_model(cache_shape, update_shape, np.float16, True), path)
+        options = ort.SessionOptions()
+        options.add_session_config_entry("session.disable_cpu_ep_fallback", "1")
+        options.add_provider_for_devices(
+            [backend._ep_device], dict(backend._provider_options)
+        )
+        session = ort.InferenceSession(str(path), sess_options=options)
+        memory_info = backend._ep_device.memory_info(ort.OrtDeviceMemoryType.DEFAULT)
+        assert memory_info is not None, "requires the HIP EP's GPU allocator"
+        rng = np.random.default_rng(615)
+        expected = rng.standard_normal(cache_shape).astype(np.float16)
+        cache = ort.OrtValue.ortvalue_from_shape_and_type(
+            cache_shape, np.float16, memory_info=memory_info
+        )
+        cache.update_inplace(expected)
+        for positions in ([0, 5], [2, 7], [4, 14]):
+            update = rng.standard_normal(update_shape).astype(np.float16)
+            io = session.io_binding()
+            io.bind_cpu_input("update", update)
+            io.bind_cpu_input("write_indices", np.array(positions, np.int64))
+            io.bind_ortvalue_input("past", cache)
+            io.bind_ortvalue_output("present", cache)
+            session.run_with_iobinding(io)
+            io.synchronize_outputs()
+            assert io.get_outputs()[0].data_ptr() == cache.data_ptr()
+            for b, w in enumerate(positions):
+                expected[b, :, w : w + update_shape[2]] = update[b]
+            np.testing.assert_array_equal(io.copy_outputs_to_cpu()[0], expected)
