@@ -345,6 +345,10 @@ static void populateDialectLowerings(Dialect *dialect,
 void ConvertHipToLLVMPass::runOnOperation() {
   ModuleOp module = getOperation();
   MLIRContext *ctx = module.getContext();
+  // Experimental: HIPDNN_EP_ROCMLIR_ANY_ORDER=1 launches rocMLIR kernels that
+  // do not depend on the kernels just before them with hipExtAnyOrderLaunch.
+  if (hip_get_env("HIPDNN_EP_ROCMLIR_ANY_ORDER") == "1")
+    annotateRocMlirAnyOrderLaunches(module);
   LLVMTypeConverter typeConverter(ctx);
   // Scratch placement and the runtime memref ABI both use 64-bit indices.
   if (typeConverter.getIndexTypeBitwidth() != 64) {

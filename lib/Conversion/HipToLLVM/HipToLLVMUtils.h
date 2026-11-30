@@ -66,6 +66,15 @@ inline constexpr const char *kWrapHipblasltMatmul = "wrap_hipblasLtMatmul";
 inline constexpr const char *kWrapMatmulI32 = "wrap_matmul_i32";
 inline constexpr const char *kWrapRocMlir = "wrap_rocmlir";
 inline constexpr const char *kWrapRocMlirPrefill = "wrap_rocmlir_prefill";
+inline constexpr const char *kWrapRocMlirAnyOrder = "wrap_rocmlir_any_order";
+// Unit attribute annotateRocMlirAnyOrderLaunches puts on a hip.rocmlir that
+// may be launched with wrap_rocmlir_any_order.
+inline constexpr const char *kRocMlirAnyOrderAttr = "hip.any_order";
+
+// Marks hip.rocmlir ops that can overlap the launches since the last ordinary
+// one (see RocMlirLowering.cpp). Runs on the bufferized module, before the
+// HIP-to-LLVM conversion.
+void annotateRocMlirAnyOrderLaunches(ModuleOp module);
 inline constexpr const char *kWrapRmsNorm = "wrap_rms_norm";
 inline constexpr const char *kWrapSkipSimplifiedLayerNorm =
     "wrap_skip_simplified_layer_norm";
