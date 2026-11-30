@@ -319,12 +319,6 @@ int main(int argc, char **argv) {
     } else if (arg == "--enable-problem-cache-rw" && i + 1 < argc &&
                argv[i + 1][0] != '-') {
       autotune.problemCachePath = argv[++i];
-    } else if (arg == "--num-cu" && i + 1 < argc) {
-      if (llvm::StringRef(argv[++i]).getAsInteger(10, numCUFlag) ||
-          numCUFlag <= 0) {
-        llvm::errs() << "error: --num-cu must be a positive integer\n";
-        return 1;
-      }
       autotune.problemCacheRewrite = true;
     } else if (arg == "--enable-problem-cache-rw") {
       // No value, or the next argument is an option:
@@ -335,6 +329,12 @@ int main(int argc, char **argv) {
       return 1;
     } else if (arg == "--enable-nearest-config") {
       autotune.nearestConfig = true;
+    } else if (arg == "--num-cu" && i + 1 < argc) {
+      if (llvm::StringRef(argv[++i]).getAsInteger(10, numCUFlag) ||
+          numCUFlag <= 0) {
+        llvm::errs() << "error: --num-cu must be a positive integer\n";
+        return 1;
+      }
     } else if (arg == "--autotune-runs" && i + 1 < argc) {
       if (llvm::StringRef(argv[++i]).getAsInteger(10, autotune.measuredRuns) ||
           autotune.measuredRuns == 0) {
