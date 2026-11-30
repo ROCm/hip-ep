@@ -66,6 +66,12 @@ def compare(paths):
         if not (d["target"] == tgt).all():
             sys.exit("error: the runs used different reference text")
         ok &= np.isfinite(d["logits"]).all(1)
+    if not ok.any():
+        print(f"no row is finite in every run of {len(ok)}; no quality metrics")
+        for p, d in zip(paths, runs):
+            bad = int((~np.isfinite(d["logits"]).all(1)).sum())
+            print(f"{p[-40:]:40s} {bad:8d} bad rows")
+        return
     lb = logsoftmax(runs[0]["logits"][ok])
     pb = np.exp(lb)
     tgt = tgt[ok]
