@@ -2889,14 +2889,13 @@ extern "C" int hip_qmoe_decode_fused_dp4a(
 // W2A8 dp4a fused decode for 2-bit experts.
 //
 // The fp fused kernels spend ~16 ALU ops per packed 2-bit byte (four
-// shift/mask/convert/fma chains), which caps them at 135-150 GB/s. Here the
-// activations are int8 in the 2-bit weight order, so one packed word is four
-// masks and four sudot4.
+// shift/mask/convert/fma chains), which leaves them ALU-bound below memory
+// bandwidth. Here the activations are int8 in the 2-bit weight order, so one
+// packed word is four masks and four sudot4.
 //
 // A weight row is shared by LPR lanes, each taking every LPR-th 64-element
 // chunk (16 packed bytes), and a 32-lane group holds 32/LPR rows. fc2 rows are
-// only inter/4 bytes (320 at Step's 1280), which one-row-per-block layouts
-// leave mostly idle.
+// only inter/4 bytes, which one-row-per-block layouts leave mostly idle.
 // ===========================================================================
 
 // int8 activations in the 2-bit weight order: inside every 16 elements,

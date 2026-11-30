@@ -41,10 +41,7 @@ static_assert(kMaxTopK <= 32, "qmoe_reduce_sorted_pairs_kernel tracks used "
                               "slots in a uint32_t mask");
 constexpr int kGemvTileN = 16;
 // 2-bit groups above this many rows take the WMMA16 tile: the GEMV decodes
-// the weights once per row, the tile once per group. Step-3.5-Flash experts
-// (fc1 2560x4096, fc2 4096x1280, block 64) on gfx1151, fc1+fc2 per layer:
-// 122 tokens (3.5 rows/expert) 22.0 ms at 7 rows, 15.8 ms at 2; 512 tokens
-// (14.2 rows/expert) 22.3 vs 21.6 ms.
+// the weights once per row, the tile once per group.
 constexpr int kU2GemvMaxRows = 2;
 constexpr int64_t kTwoWindowMinRows = 512;
 
