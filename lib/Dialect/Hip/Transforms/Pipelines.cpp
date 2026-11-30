@@ -486,6 +486,11 @@ void mlir::hip::buildOnnxToHipPipelineHead(OpPassManager &pm) {
   // from the part it reads, before either flow fuses around the concatenation.
   pm.addNestedPass<func::FuncOp>(createFoldExtractSlicesPass());
 
+  // Fold a residual add of a dynamic type into the norm that feeds it, once
+  // its extents are proven equal. Here for the same reason: the rocMLIR flow
+  // outlines the add into an elementwise kernel.
+  pm.addNestedPass<func::FuncOp>(createFoldNormEpiloguePass());
+
   // Concat lowering builds a channel stack with insert_slice. A transpose that
   // reads such a stack composes with a view of its source. Runs in the same
   // head, before any rocMLIR fusion sees the transpose.

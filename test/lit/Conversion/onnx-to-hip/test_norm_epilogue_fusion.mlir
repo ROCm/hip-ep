@@ -23,6 +23,8 @@
 // 9. Residual of a different type           -> no fusion
 // 10. GroupNorm that already applies SiLU   -> no fusion
 // 11. Dynamic channel count                 -> no fusion
+// 12. No channels (groups would be 0)       -> no fusion
+// 13. Residual of the norm's dynamic type   -> no fusion in the conversion
 // ============================================================================
 
 // RUN: hip-mlir-opt --hip-add-context-arg --convert-onnx-to-hip %s | FileCheck %s
@@ -197,4 +199,38 @@ module {
   // CHECK-NOT: hip.group_norm
   // CHECK: hip.instance_norm
   // CHECK: hip.max
+
+  // --- Case 12: no channels ---
+  // hip.group_norm needs at least one group.
+  func.func @zero_channels(%X: tensor<1x0x16x16xf32>, %S: tensor<0xf32>, %B: tensor<0xf32>) -> tensor<1x0x16x16xf32> {
+    %n = "onnx.InstanceNormalization"(%X, %S, %B) {epsilon = 1.000000e-05 : f32} : (tensor<1x0x16x16xf32>, tensor<0xf32>, tensor<0xf32>) -> tensor<1x0x16x16xf32>
+    %y = "onnx.Relu"(%n) : (tensor<1x0x16x16xf32>) -> tensor<1x0x16x16xf32>
+    return %y : tensor<1x0x16x16xf32>
+  }
+
+  // CHECK-LABEL: func.func @zero_channels
+  // CHECK-NOT: hip.group_norm
+  // CHECK: hip.instance_norm
+  // CHECK: hip.max
+  // CHECK-NOT: hip.group_norm
+  // CHECK: return
+
+  // --- Case 13: residual of the norm's dynamic type ---
+  // [4, 8, H, W] and [1, 8, H, W] both have this type, so the types do not
+  // prove the Add is not a broadcast. hip-fold-norm-epilogue folds it when
+  // the extents are proven (test/lit/Transforms/fold-norm-epilogue.mlir).
+  func.func @dynamic_residual(%X: tensor<?x8x?x?xf32>, %S: tensor<8xf32>, %B: tensor<8xf32>, %R: tensor<?x8x?x?xf32>) -> tensor<?x8x?x?xf32> {
+    %n = "onnx.InstanceNormalization"(%X, %S, %B) {epsilon = 1.000000e-05 : f32} : (tensor<?x8x?x?xf32>, tensor<8xf32>, tensor<8xf32>) -> tensor<?x8x?x?xf32>
+    %a = "onnx.Add"(%n, %R) : (tensor<?x8x?x?xf32>, tensor<?x8x?x?xf32>) -> tensor<?x8x?x?xf32>
+    %y = "onnx.Relu"(%a) : (tensor<?x8x?x?xf32>) -> tensor<?x8x?x?xf32>
+    return %y : tensor<?x8x?x?xf32>
+  }
+
+  // CHECK-LABEL: func.func @dynamic_residual
+  // CHECK-NOT: hip.group_norm
+  // CHECK: hip.instance_norm
+  // CHECK: hip.add
+  // CHECK: hip.max
+  // CHECK-NOT: hip.group_norm
+  // CHECK: return
 }

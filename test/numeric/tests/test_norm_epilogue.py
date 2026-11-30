@@ -6,15 +6,18 @@
 """Tests for a Relu, LeakyRelu or residual Add fused into a norm's epilogue.
 
 InstanceNormalization, GroupNormalization and com.microsoft GroupNorm
-followed by Relu, LeakyRelu, Add(norm, r), Add(r, norm) or Relu(Add(norm, r))
-compile to one hip.group_norm that applies y = act(norm + r) in its output
-pass. The shapes reach each kernel path: register-resident rows (small and
-large groups), the split reduction, the scalar fallback for rows that are not
-16-byte multiples, and channels-last.
+followed by Relu, LeakyRelu, Add(norm, r), Add(r, norm), Relu(Add(norm, r)) or
+LeakyRelu(Add(norm, r)) compile to one hip.group_norm that applies
+y = act(norm + r) in its output pass. The shapes reach each kernel path:
+register-resident rows (small and large groups), the split reduction, the
+scalar fallback for rows that are not 16-byte multiples, and channels-last.
 
 The reference runs on ORT CPU in fp32 (fp16 inputs and parameters are cast up,
-the output cast back). ORT CPU has no GroupNorm kernel, so GroupNorm is spelled
-as Reshape + InstanceNormalization + affine there.
+the output cast back). The norm itself accumulates in fp32 on both sides, but
+the graph under test stores the norm result and the Add's sum as fp16 tensors,
+so the reference rounds each of them to fp16 before the next op reads it.
+ORT CPU has no GroupNorm kernel, so GroupNorm is spelled as Reshape +
+InstanceNormalization + affine there.
 """
 
 import zlib
@@ -104,20 +107,38 @@ def _reference_norm(kind, groups, shape, x, out):
     return nodes, inits
 
 
-def _epilogue_nodes(epilogue, n, out):
-    """epilogue: "relu", "leaky", "add", "add_swapped" or "add_relu"."""
-    if epilogue == "relu":
-        return [helper.make_node("Relu", [n], [out])]
-    if epilogue == "leaky":
-        return [helper.make_node("LeakyRelu", [n], [out], alpha=_LEAKY_ALPHA)]
-    if epilogue == "add":
-        return [helper.make_node("Add", [n, "R"], [out])]
-    if epilogue == "add_swapped":
-        return [helper.make_node("Add", ["R", n], [out])]
-    return [
-        helper.make_node("Add", [n, "R"], ["sum"]),
-        helper.make_node("Relu", ["sum"], [out]),
-    ]
+def _epilogue_nodes(epilogue, n, out, stored_as=None):
+    """epilogue: "relu", "leaky", "add", "add_swapped", "add_relu" or
+    "add_leaky".
+
+    stored_as is the fp16 TensorProto type of the graph under test when these
+    are the fp32 reference nodes. The norm result and the Add's sum are then
+    cast to it and back before the next op reads them, which is the rounding
+    of the tensor the graph under test stores there."""
+    nodes = []
+
+    def stored(name):
+        if stored_as is None:
+            return name
+        nodes.append(helper.make_node("Cast", [name], [name + "_t"], to=stored_as))
+        nodes.append(
+            helper.make_node("Cast", [name + "_t"], [name + "_r"], to=TensorProto.FLOAT)
+        )
+        return name + "_r"
+
+    cur = stored(n)
+    if _uses_residual(epilogue):
+        last = epilogue in ("add", "add_swapped")
+        operands = ["R", cur] if epilogue == "add_swapped" else [cur, "R"]
+        nodes.append(helper.make_node("Add", operands, [out if last else "sum"]))
+        if last:
+            return nodes
+        cur = stored("sum")
+    if epilogue.endswith("relu"):
+        nodes.append(helper.make_node("Relu", [cur], [out]))
+    else:
+        nodes.append(helper.make_node("LeakyRelu", [cur], [out], alpha=_LEAKY_ALPHA))
+    return nodes
 
 
 def _uses_residual(epilogue):
@@ -132,11 +153,25 @@ def _params(shape, kind, dtype, seed):
     return scale, bias
 
 
-def _model(shape, kind, groups, epilogue, dtype, seed, reference=False):
+def _model(
+    shape,
+    kind,
+    groups,
+    epilogue,
+    dtype,
+    seed,
+    reference=False,
+    params=None,
+    dynamic=False,
+):
     """The fused graph in *dtype*, or (reference=True) the same graph computed
-    in fp32 between casts."""
+    in fp32 between casts. params is (scale, bias), random when None.
+
+    dynamic declares N and the spatial axes of an NCHW graph as symbols and
+    makes X itself the residual: with dynamic types only a residual whose
+    extents are proven to be the norm's may fold, and X is the norm's input."""
     tp = _TENSOR_PROTO[dtype]
-    scale, bias = _params(shape, kind, dtype, seed)
+    scale, bias = params or _params(shape, kind, dtype, seed)
     nodes = []
     x, r = "X", "R"
     if not reference:
@@ -160,7 +195,7 @@ def _model(shape, kind, groups, epilogue, dtype, seed, reference=False):
         if dtype != np.float32:
             nodes.append(helper.make_node("Cast", ["X"], ["xf"], to=TensorProto.FLOAT))
             x = "xf"
-            if _uses_residual(epilogue):
+            if _uses_residual(epilogue) and not dynamic:
                 nodes.append(
                     helper.make_node("Cast", ["R"], ["rf"], to=TensorProto.FLOAT)
                 )
@@ -168,16 +203,21 @@ def _model(shape, kind, groups, epilogue, dtype, seed, reference=False):
         norm_nodes, norm_inits = _reference_norm(kind, groups, shape, x, "n")
         nodes += norm_nodes
         inits += norm_inits
+    if dynamic:
+        r = x
     cast_out = reference and dtype != np.float32
-    epi = _epilogue_nodes(epilogue, "n", "yf" if cast_out else "Y")
+    epi = _epilogue_nodes(
+        epilogue, "n", "yf" if cast_out else "Y", stored_as=tp if cast_out else None
+    )
     for node in epi:
         node.input[:] = [r if name == "R" else name for name in node.input]
     nodes += epi
     if cast_out:
         nodes.append(helper.make_node("Cast", ["yf"], ["Y"], to=tp))
 
-    inputs = [helper.make_tensor_value_info("X", tp, shape)]
-    if _uses_residual(epilogue):
+    io_shape = ["N", shape[1], *("HWD"[: len(shape) - 2])] if dynamic else shape
+    inputs = [helper.make_tensor_value_info("X", tp, io_shape)]
+    if _uses_residual(epilogue) and not dynamic:
         inputs.append(helper.make_tensor_value_info("R", tp, shape))
     extra = (
         [helper.make_opsetid("com.microsoft", 1)]
@@ -187,7 +227,7 @@ def _model(shape, kind, groups, epilogue, dtype, seed, reference=False):
     return make_model_from_nodes(
         nodes,
         inputs,
-        [helper.make_tensor_value_info("Y", tp, shape)],
+        [helper.make_tensor_value_info("Y", tp, io_shape)],
         initializers=inits,
         opset=21,
         extra_opsets=extra,
@@ -201,6 +241,7 @@ _CASES = [
     ([2, 16, 32, 32], "in", 16, "add", np.float16),
     ([1, 32, 64, 64], "in", 32, "add_relu", np.float32),
     ([2, 64, 32, 32], "gn", 8, "leaky", np.float16),
+    ([2, 16, 32, 32], "gn", 4, "add_leaky", np.float16),
     # register-resident rows at the split size (16K elements, many rows)
     ([1, 128, 128, 128], "in", 128, "relu", np.float32),
     ([1, 128, 128, 128], "in", 128, "add_swapped", np.float32),
@@ -244,5 +285,51 @@ class TestNormEpilogue:
         actual, expected = model_runner.run_sample(
             model, inputs, reference_model=reference
         )
+        atol, rtol = _TOLERANCE[dtype]
+        compare_outputs(actual, expected, atol=atol, rtol=rtol)
+
+    @pytest.mark.parametrize(
+        "epilogue,dtype",
+        [("add", np.float32), ("add_relu", np.float16), ("add_leaky", np.float32)],
+        ids=["float32-add", "float16-add_relu", "float32-add_leaky"],
+    )
+    def test_dynamic_shape_residual(self, model_runner, epilogue, dtype):
+        """Add(InstanceNormalization(x), x) with symbolic N, H and W. The
+        residual is the norm's own input, so its extents are the norm's."""
+        shape, kind, groups = [2, 16, 32, 32], "in", 16
+        seed = zlib.crc32(f"dynamic-{epilogue}".encode())
+        model = _model(shape, kind, groups, epilogue, dtype, seed, dynamic=True)
+        reference = _model(
+            shape, kind, groups, epilogue, dtype, seed, reference=True, dynamic=True
+        )
+        rng = np.random.default_rng(seed)
+        offset = rng.uniform(-3, 3, [shape[1], 1, 1])
+        inputs = [(rng.uniform(-1, 1, shape) + offset).astype(dtype)]
+        actual, expected = model_runner.run_sample(
+            model, inputs, reference_model=reference
+        )
+        atol, rtol = _TOLERANCE[dtype]
+        compare_outputs(actual, expected, atol=atol, rtol=rtol)
+
+    def test_residual_cancels_rounded_norm(self, model_runner):
+        """fp16 Add(norm, r) where r cancels the norm as the fp16 tensor holds
+        it. The norm is 1000 + 0.1 * z with |z| < 2, which fp16 (spacing 0.5
+        at 1000) stores as exactly 1000, so the sum with r = -1000 is 0. An
+        epilogue that adds r to the unrounded norm returns 0.1 * z instead."""
+        shape, kind, groups, dtype = [2, 16, 32, 32], "in", 16, np.float16
+        params = (np.full([16], 0.1, dtype), np.full([16], 1000.0, dtype))
+        model = _model(shape, kind, groups, "add", dtype, 0, params=params)
+        reference = _model(
+            shape, kind, groups, "add", dtype, 0, reference=True, params=params
+        )
+        rng = np.random.default_rng(1593)
+        inputs = [
+            rng.uniform(-1, 1, shape).astype(dtype),
+            np.full(shape, -1000.0, dtype),
+        ]
+        actual, expected = model_runner.run_sample(
+            model, inputs, reference_model=reference
+        )
+        assert not np.any(expected[0]), "the reference must cancel exactly"
         atol, rtol = _TOLERANCE[dtype]
         compare_outputs(actual, expected, atol=atol, rtol=rtol)

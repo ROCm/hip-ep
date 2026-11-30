@@ -1903,13 +1903,15 @@ struct GroupNormalizationToHip : public mlir::RewritePattern {
 //===----------------------------------------------------------------------===//
 
 /// InstanceNormalization is GroupNorm with one channel per group. Only a
-/// static C can become `groups`.
+/// static C can become `groups`, and hip.group_norm needs at least one group,
+/// so an empty channel axis stays an InstanceNormalization.
 mlir::LogicalResult matchInstanceNormAsGroupNorm(mlir::Value input,
                                                  mlir::Value scale,
                                                  mlir::Value bias,
                                                  GroupNormParams &p) {
   auto inputType = mlir::dyn_cast<mlir::RankedTensorType>(input.getType());
-  if (!inputType || inputType.getRank() < 3 || inputType.isDynamicDim(1))
+  if (!inputType || inputType.getRank() < 3 || inputType.isDynamicDim(1) ||
+      inputType.getDimSize(1) < 1)
     return mlir::failure();
   for (mlir::Value v : {scale, bias}) {
     auto type = mlir::dyn_cast<mlir::RankedTensorType>(v.getType());
@@ -1985,8 +1987,9 @@ mlir::LogicalResult matchNormProducer(mlir::Value value, GroupNormParams &p) {
 ///   Relu(Add(norm, r))    residual r and activation ReLU
 ///
 /// The norm (and the Add, when folded) must have no other user, the norm must
-/// not already carry an activation, and r must have exactly the norm's type
-/// (no broadcasting). The norm may still be in ONNX form or already be
+/// not already carry an activation, and r must have exactly the norm's type,
+/// which must be static (no broadcasting). hip-fold-norm-epilogue folds a
+/// residual of a dynamic type. The norm may still be in ONNX form or already be
 /// hip.instance_norm / hip.group_norm, because the greedy driver can visit
 /// either first. InstanceNormalization becomes hip.group_norm with
 /// groups = C.
@@ -2074,13 +2077,19 @@ private:
     return value.getDefiningOp();
   }
 
-  /// Add(norm, r) or Add(r, norm) with r of the norm's type: fills
+  /// Add(norm, r) or Add(r, norm) with r of the norm's static type: fills
   /// p.residual and returns the norm.
+  ///
+  /// The kernel reads r with the output's offsets. Equal dynamic types do not
+  /// prove equal extents: [4, C, H, W] and [1, C, H, W] are both
+  /// tensor<?xCx?x?>, and the Add would broadcast. A dynamic residual is
+  /// left to hip-fold-norm-epilogue, which proves the extents first.
   static mlir::Operation *matchResidualAdd(mlir::Operation *add,
                                            mlir::RankedTensorType resultType,
                                            GroupNormParams &p) {
     if (add->getNumOperands() != 2 || add->getNumResults() != 1 ||
-        add->getResult(0).getType() != resultType)
+        add->getResult(0).getType() != resultType ||
+        !resultType.hasStaticShape())
       return nullptr;
     for (unsigned i : {0u, 1u}) {
       mlir::Value normValue = add->getOperand(i);
