@@ -10,7 +10,7 @@ through the AMDGPU (HIP) EP from a gpu-test-package, and compares the result
 with the latest main run. See test/genai_accuracy/README.md.
 
 Subcommands:
-  prepare  Clone the pinned framework, build or reuse the Python venv, install
+  prepare  Update the framework to its main branch, build or reuse the Python venv, install
            the package's ORT/OGA wheels, and make each model available: in the
            model store, else downloaded from Hugging Face, else the copy staged
            for the OGA/VLM benchmarks used in place. A model found nowhere is
@@ -34,12 +34,14 @@ import shutil
 import subprocess
 import sys
 import time
+import zipfile
 from pathlib import Path
 
 ACCURACY_REPO_URL = "https://github.com/AMDmoore/hipdnn-accuracy-test.git"
-# Pinned so a perplexity change is attributable to the package under test, not
-# to a framework update. Bump together with the main baseline.
-ACCURACY_REPO_COMMIT = "6274c2b6b131f8d9cca9a443a24f7a6439e680b5"
+# Tracks the framework's main branch. Each result records the commit actually
+# checked out, so a baseline from another framework commit is reported as not
+# comparable instead of being gated against.
+ACCURACY_REPO_REF = "main"
 VLM_TEMPLATE_CONFIG = "test_config_vlm.json"
 TEXT_TEMPLATE_CONFIG = "test_config.json"
 
@@ -221,12 +223,27 @@ def _sync_framework(framework_dir: Path) -> None:
             "--depth",
             "1",
             "origin",
-            ACCURACY_REPO_COMMIT,
+            ACCURACY_REPO_REF,
         ]
     )
     _run(["git", "-C", framework_dir, "checkout", "-q", "--force", "FETCH_HEAD"])
     # Drops EP DLLs and caches a previous run left in the checkout.
     _run(["git", "-C", framework_dir, "clean", "-q", "-fdx"])
+    _log(f"Framework {ACCURACY_REPO_REF} at {_framework_commit(framework_dir)}")
+
+
+def _framework_commit(framework_dir: Path) -> str:
+    """The framework commit prepare checked out, or "unknown" without one."""
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(framework_dir), "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+    except (OSError, subprocess.CalledProcessError):
+        return "unknown"
+    return result.stdout.strip()
 
 
 def _venv_manifest() -> dict:
@@ -292,23 +309,49 @@ def _package_wheels(package_dir: Path) -> list:
     return wheels
 
 
-def _install_package_wheels(venv_python: Path, package_dir: Path) -> None:
+def _check_wheels(wheels: list) -> None:
+    """Fail with a clear message when a package wheel is not a valid archive,
+    which means the gpu-test-package download was corrupted."""
+    for wheel in wheels:
+        try:
+            with zipfile.ZipFile(wheel) as archive:
+                bad = archive.testzip()
+        except (OSError, zipfile.BadZipFile) as exc:
+            bad = str(exc)
+        if bad is not None:
+            raise SystemExit(
+                f"{wheel} is corrupt ({bad}): the gpu-test-package download is "
+                "damaged; re-run the job"
+            )
+
+
+def _install_package_wheels(
+    venv_python: Path, venv_dir: Path, package_dir: Path
+) -> None:
     wheels = _package_wheels(package_dir)
-    # The wheel version does not change between builds, so force the reinstall
-    # to pick up this package. Dependencies are reinstalled too, as the Jenkins
-    # flow does for the dynamic modelzoo; that resolves numpy to the latest
-    # release the ORT wheel accepts, overriding the pin above.
-    _run(
-        [
-            venv_python,
-            "-m",
-            "pip",
-            "install",
-            "--disable-pip-version-check",
-            "--force-reinstall",
-            *wheels,
-        ]
-    )
+    try:
+        _check_wheels(wheels)
+        # The wheel version does not change between builds, so force the
+        # reinstall to pick up this package. Dependencies are reinstalled too,
+        # as the Jenkins flow does for the dynamic modelzoo; that resolves numpy
+        # to the latest release the ORT wheel accepts, overriding the pin above.
+        _run(
+            [
+                venv_python,
+                "-m",
+                "pip",
+                "install",
+                "--disable-pip-version-check",
+                "--force-reinstall",
+                *wheels,
+            ]
+        )
+    except (SystemExit, subprocess.CalledProcessError):
+        # The venv still holds the previous run's wheels. Remove it so run
+        # stops with "Run the prepare subcommand first" instead of measuring
+        # a stale package; the next prepare rebuilds it.
+        shutil.rmtree(venv_dir, ignore_errors=True)
+        raise
 
 
 # Present while a download into the model store is in progress, so an
@@ -429,7 +472,7 @@ def cmd_prepare(args) -> int:
     _sync_framework(first["framework"])
     venv_python = _ensure_venv(first["venv"])
     staged_root = Path(args.staged_root).resolve() if args.staged_root else None
-    _install_package_wheels(venv_python, package_dir)
+    _install_package_wheels(venv_python, first["venv"], package_dir)
     failed = []
     for name in args.model:
         try:
@@ -634,7 +677,9 @@ def _write_skipped_result(args, spec: dict, results_dir: Path, reason: str) -> N
         "model": args.model,
         "hf_repo": spec["hf_repo"] or STAGED_SOURCE,
         "revision": spec["revision"] or STAGED_SOURCE,
-        "framework_commit": ACCURACY_REPO_COMMIT,
+        "framework_commit": _framework_commit(
+            _paths(args, args.model)["framework"]
+        ),
         "test": spec["test"],
         "ep": "hip",
         "variant": str(_sweep_entry(spec)),
@@ -760,7 +805,7 @@ def cmd_run(args) -> int:
         "model": args.model,
         "hf_repo": spec["hf_repo"] or STAGED_SOURCE,
         "revision": spec["revision"] or STAGED_SOURCE,
-        "framework_commit": ACCURACY_REPO_COMMIT,
+        "framework_commit": _framework_commit(paths["framework"]),
         "test": test,
         "ep": "hip",
         "variant": str(sweep),

@@ -58,7 +58,7 @@ model list includes them.
 | Item | Value |
 |------|-------|
 | EP | `AMDGPU` with `profile: hip` in every session, `session.disable_cpu_ep_fallback=1`, `search.chunk_size=512` (`gemma-4-E4B-it-fp16-int4-kquant-prune-logits` sets no chunk size and uses `enable_graph_capture=0`; a staged model whose `genai_config.json` already selects `AMDGPU` keeps its provider options) |
-| Framework | hipdnn-accuracy-test at a pinned commit |
+| Framework | hipdnn-accuracy-test, `main` branch at the time `prepare` runs; `result.json` records the commit |
 | Python | 3.14 venv with the package's `onnxruntime_directml` and `onnxruntime_genai_directml` wheels |
 
 `session.disable_cpu_ep_fallback=1` makes session creation fail if any node
@@ -92,7 +92,7 @@ per file, so the root cause is visible without downloading the artifact.
 `--cache-root` (`<runner.workspace>/genai-accuracy` in CI) persists across runs:
 
 ```text
-hipdnn-accuracy-test/   framework checkout at the pinned commit
+hipdnn-accuracy-test/   framework checkout, updated to main by prepare
 genai-accuracy-venv/    venv, rebuilt when the Python or pinned packages change
 hf-home/                Hugging Face cache (datasets)
 genai-models/<model>    link to the model in the model store
@@ -115,6 +115,12 @@ framework, venv and wheels once, then for each model:
 
 One model failing to download does not stop the others; `prepare` then exits
 non-zero.
+
+`prepare` checks that the package's ORT/OGA wheels are valid archives before
+installing them. A corrupt wheel means the `gpu-test-package` download was
+damaged; re-run the job. If the check or the install fails, `prepare` deletes
+the venv, so every `run` stops with "Run the prepare subcommand first" instead
+of measuring the previous run's wheels.
 
 Each run hard-links the model, subdirectories included (e.g. a
 `vision_encoder/` component), into its work dir, because `run_accuracy.py`
@@ -153,7 +159,11 @@ python test/genai_accuracy/run_genai_accuracy.py report \
 
 ## Changing the pins
 
-Changing `ACCURACY_REPO_COMMIT`, a model `revision`, a model's test parameters, or
-the framework's `PPL`/`PPL_VLM` parameters makes the main baseline non-comparable
-for the affected models. The first PR after such a change runs ungated for them.
-Gating resumes once that change has a successful run on `main`.
+The framework is not pinned: `ACCURACY_REPO_REF` is `main`, and every run
+records the framework commit it used. A new framework commit, a model
+`revision` change, a change to a model's test parameters, or a change to the
+framework's `PPL`/`PPL_VLM` parameters makes the main baseline non-comparable
+for the affected models. PRs then run ungated for them until such a change has
+a successful run on `main`. Because the framework follows its `main`, every
+framework update suspends gating this way; set `ACCURACY_REPO_REF` to a commit
+to pin it again.
