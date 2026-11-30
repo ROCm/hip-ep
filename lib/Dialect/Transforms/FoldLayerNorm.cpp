@@ -43,6 +43,7 @@
 
 #include "hip/Dialect/IR/HipDialect.h"
 #include "hip/Dialect/Transforms/Passes.h"
+#include "hip/Dialect/Transforms/TensorDumpNames.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -759,6 +760,12 @@ struct ResidualLayerNormFusion
         rewriter.getDenseI32ArrayAttr(
             {1, 1, 1, 1, ln.getBias() ? 1 : 0, 0, withSum ? 2 : 1}));
     Operation *skip = rewriter.create(state);
+    // A peeled pack leaves the sum behind an unnamed reshape; the add itself
+    // still carries the ONNX name.
+    Value namedSum = sumValue;
+    if (mlir::hip::tensorSourceIdentity(sumValue).second == "unresolved")
+      namedSum = add->getResult(0);
+    mlir::hip::recordResultNames(skip, {ln->getResult(0), namedSum});
 
     retargetShapeQueries(rewriter, sumValue, lhs);
     rewriter.replaceOp(ln, skip->getResult(0));

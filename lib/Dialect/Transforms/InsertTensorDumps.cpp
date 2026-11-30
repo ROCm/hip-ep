@@ -14,8 +14,8 @@
 #include "hip/Dialect/Transforms/TensorDumpNames.h"
 
 #include "mlir/Dialect/Func/IR/FuncOps.h"
-#include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/Builders.h"
+#include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/Interfaces/DestinationStyleOpInterface.h"
 
@@ -56,8 +56,7 @@ bool isDumpableTensor(Type type) {
   if (!tensor)
     return false;
   Type element = tensor.getElementType();
-  if (element.isF16() || element.isBF16() || element.isF32() ||
-      element.isF64())
+  if (element.isF16() || element.isBF16() || element.isF32() || element.isF64())
     return true;
   if (auto integer = dyn_cast<IntegerType>(element)) {
     unsigned width = integer.getWidth();
@@ -65,6 +64,12 @@ bool isDumpableTensor(Type type) {
            width == 64;
   }
   return false;
+}
+
+bool isConstantValue(Value value) {
+  Operation *def = value.getDefiningOp();
+  return def &&
+         (isa<ConstantOp>(def) || def->hasTrait<OpTrait::ConstantLike>());
 }
 
 // The !hip.context operand, which the snapshot needs for its stream.
@@ -81,6 +86,20 @@ std::pair<std::string, std::string> nameOf(Value value) {
   if (auto result = dyn_cast<OpResult>(value)) {
     Operation *def = result.getOwner();
     unsigned index = result.getResultNumber();
+    // A rocMLIR dispatch is built with an unknown location, so its results
+    // are named only by the identities the fusion recorded on it.
+    if (isa<RocMlirOp>(def)) {
+      auto names = def->getAttrOfType<ArrayAttr>(kRmtDumpOutputNames);
+      auto sources = def->getAttrOfType<ArrayAttr>(kRmtDumpOutputSources);
+      if (names && sources && index < names.size() && index < sources.size()) {
+        auto name = dyn_cast<StringAttr>(names[index]);
+        auto source = dyn_cast<StringAttr>(sources[index]);
+        if (name && source && name.getValue() != "UNKNOWN")
+          return {name.getValue().str(),
+                  ("rmt_result:" + source.getValue()).str()};
+      }
+      return {"UNKNOWN", "unresolved"};
+    }
     if (auto names = def->getAttrOfType<ArrayAttr>("node.outputs"))
       if (names.size() == def->getNumResults() && index < names.size())
         if (auto name = dyn_cast<StringAttr>(names[index]);
@@ -98,9 +117,14 @@ std::pair<std::string, std::string> nameOf(Value value) {
         return {cast<NameLoc>(locations[index]).getName().str(),
                 "multi_result_location"};
     }
+    if (auto names = def->getAttrOfType<ArrayAttr>(kDumpResultNames))
+      if (names.size() == def->getNumResults())
+        if (auto name = dyn_cast<StringAttr>(names[index]);
+            name && !name.getValue().empty())
+          return {name.getValue().str(), "replaced_result"};
   } else if (auto arg = dyn_cast<BlockArgument>(value)) {
-    if (auto func = dyn_cast_or_null<func::FuncOp>(
-            arg.getOwner()->getParentOp()))
+    if (auto func =
+            dyn_cast_or_null<func::FuncOp>(arg.getOwner()->getParentOp()))
       if (auto name = func.getArgAttrOfType<StringAttr>(arg.getArgNumber(),
                                                         "onnx.name"))
         if (!name.getValue().empty())
@@ -160,14 +184,13 @@ struct InsertTensorDumpsPass
       const std::string kind = isRmt ? "RMT" : "CUSTOM";
       // A custom kernel carries its op name, so a dump of one kernel kind
       // (hip.softmax, hip.matmul_nbits, ...) can be found by name.
-      std::string kernelId =
-          (func.getSymName() + "_" + Twine(ordinal++)).str();
+      std::string kernelId = (func.getSymName() + "_" + Twine(ordinal++)).str();
       if (!isRmt)
         kernelId += "_" + op->getName().stripDialect().str();
 
       // RMT keeps every operand: its name arrays are recorded per operand, so
-      // dropping one would misalign them. Custom kernels are filtered to the
-      // element types the lowering supports.
+      // dropping one would misalign them. Its unsupported element types are
+      // skipped when the dumps are created. Custom kernels are filtered here.
       SmallVector<Value> inputs;
       if (auto rocmlir = dyn_cast<RocMlirOp>(op)) {
         llvm::append_range(inputs, rocmlir.getInputs());
@@ -199,20 +222,27 @@ struct InsertTensorDumpsPass
       // Inputs are snapshotted before the dispatch, so an in-place kernel
       // cannot be seen to change them. Outputs are snapshotted after it.
       OpBuilder builder(op);
-      for (auto [index, input] : llvm::enumerate(inputs))
+      for (auto [index, input] : llvm::enumerate(inputs)) {
+        // An unnamed constant (reduction axes, a shape) has no CPU tensor to
+        // compare with. Skipped without renumbering the other inputs.
+        if (inputNames[index].second == "unresolved" && isConstantValue(input))
+          continue;
+        if (!isDumpableTensor(input.getType()))
+          continue;
         DumpTensorOp::create(builder, op->getLoc(), ctx, input, "input", kind,
                              kernelId, static_cast<int64_t>(index),
-                             inputNames[index].first,
-                             inputNames[index].second);
+                             inputNames[index].first, inputNames[index].second);
+      }
 
       Operation *last = op;
       for (auto [index, output] : llvm::enumerate(outputs)) {
+        if (!isDumpableTensor(output.getType()))
+          continue;
         builder.setInsertionPointAfter(last);
-        last = DumpTensorOp::create(builder, op->getLoc(), ctx, output,
-                                    "output", kind, kernelId,
-                                    static_cast<int64_t>(index),
-                                    outputNames[index].first,
-                                    outputNames[index].second);
+        last = DumpTensorOp::create(
+            builder, op->getLoc(), ctx, output, "output", kind, kernelId,
+            static_cast<int64_t>(index), outputNames[index].first,
+            outputNames[index].second);
       }
     }
   }
@@ -246,6 +276,21 @@ void recordRmtDumpNames(Operation *dispatch, ArrayRef<Value> inputs,
   dispatch->setAttr(kRmtDumpOutputSources, ArrayAttr::get(ctx, outSources));
 }
 
+void recordResultNames(Operation *op, ArrayRef<Value> replaced) {
+  if (!::hip::compiler::tensorDumpRequestedAtCompile())
+    return;
+  MLIRContext *ctx = op->getContext();
+  SmallVector<Attribute> names(op->getNumResults(), StringAttr::get(ctx, ""));
+  for (auto [index, value] : llvm::enumerate(replaced)) {
+    if (index >= names.size() || !value)
+      break;
+    auto identity = nameOf(value);
+    if (identity.second != "unresolved")
+      names[index] = StringAttr::get(ctx, identity.first);
+  }
+  op->setAttr(kDumpResultNames, ArrayAttr::get(ctx, names));
+}
+
 void mergeRmtDumpNames(Operation *first, Operation *second,
                        unsigned secondInputIndex, Operation *merged) {
   if (!::hip::compiler::tensorDumpRequestedAtCompile())
@@ -259,8 +304,8 @@ void mergeRmtDumpNames(Operation *first, Operation *second,
   ArrayAttr secondInSources = get(second, kRmtDumpInputSources);
   ArrayAttr secondOutNames = get(second, kRmtDumpOutputNames);
   ArrayAttr secondOutSources = get(second, kRmtDumpOutputSources);
-  if (!firstInNames || !firstInSources || !secondInNames ||
-      !secondInSources || !secondOutNames || !secondOutSources)
+  if (!firstInNames || !firstInSources || !secondInNames || !secondInSources ||
+      !secondOutNames || !secondOutSources)
     return;
   if (secondInputIndex >= secondInNames.size() ||
       secondInputIndex >= secondInSources.size())

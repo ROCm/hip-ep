@@ -1142,10 +1142,11 @@ def InsertTensorDumpsPass
 
     For each dispatch it inserts one `hip.dump_tensor` per data input before
     the dispatch and one per result after it. The dispatches are every
-    `hip.rocmlir` (kind RMT) and each op of the custom-kernel allowlist (kind
-    CUSTOM). Context operands, DPS init buffers that are not results, and
-    scalars are never dumped. Each snapshot carries the ONNX name and the
-    provenance of its value, when the value has one.
+    `hip.rocmlir` (kind RMT) and every other hip destination-style op outside
+    a kernel region (kind CUSTOM). Context operands, DPS init buffers that
+    are not results, scalars, and constant inputs without an ONNX name are
+    never dumped. Each snapshot carries the ONNX name and the provenance of
+    its value, when the value has one.
 
     Run after the last fusion and before One-Shot Bufferize. Functions that
     are rock kernels are skipped.

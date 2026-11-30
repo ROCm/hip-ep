@@ -3,16 +3,17 @@
  * Licensed under the MIT License.
  */
 
+#include "../tensor_dump_io.h"
 #include "hipdnn_ep_runtime.h"
 #include "runtime_types.h"
-#include "../tensor_dump_io.h"
 
 #include <cstdio>
 #include <cstring>
 #include <vector>
 
 // Mock hip.dump_tensor. Mock "device" memory is host memory, so the copy is a
-// memcpy. The file format matches the real runtime (lib/Runtime/real/tensor_dump.cpp).
+// memcpy. The file format matches the real runtime
+// (lib/Runtime/real/tensor_dump.cpp).
 extern "C" int hipdnn_ep_dump_tensor(
     RuntimeState *state, const void *data, int64_t rank, const int64_t *shape,
     const int64_t *strides, int64_t elem_bytes, const char *dtype,
@@ -46,8 +47,7 @@ extern "C" int hipdnn_ep_dump_tensor(
   std::vector<unsigned char> logical(
       static_cast<size_t>(hipdnn_ep::tensor_dump::elementCount(rank, shape)) *
       static_cast<size_t>(elem_bytes));
-  hipdnn_ep::tensor_dump::gather(static_cast<const unsigned char *>(data),
-                                 rank, shape, strides, elem_bytes,
-                                 logical.data());
+  hipdnn_ep::tensor_dump::gather(static_cast<const unsigned char *>(data), rank,
+                                 shape, strides, elem_bytes, logical.data());
   return hipdnn_ep::tensor_dump::write(snap, logical.data(), logical.size());
 }

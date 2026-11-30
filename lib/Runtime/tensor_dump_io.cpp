@@ -57,8 +57,8 @@ std::string joinDims(const std::vector<int64_t> &dims) {
 
 std::string directory() {
   char buf[4096];
-  unsigned long n = hipdnn_ep::read_env("HIP_EP_TENSOR_DUMP_DIR", buf,
-                                        sizeof(buf));
+  unsigned long n =
+      hipdnn_ep::read_env("HIP_EP_TENSOR_DUMP_DIR", buf, sizeof(buf));
   return n ? std::string(buf, n) : std::string();
 }
 
@@ -119,12 +119,11 @@ int write(const Snapshot &snap, const unsigned char *bytes, size_t nbytes) {
   const int64_t sequence = gSequence++;
 
   char name[512];
-  std::snprintf(name, sizeof(name), "%010lld_%s_%s_%s_%lld.bin",
-                static_cast<long long>(sequence),
-                sanitize(snap.kernelKind, 16).c_str(),
-                sanitize(snap.kernelId, 96).c_str(),
-                sanitize(snap.stage, 16).c_str(),
-                static_cast<long long>(snap.tensorIndex));
+  std::snprintf(
+      name, sizeof(name), "%010lld_%s_%s_%s_%lld.bin",
+      static_cast<long long>(sequence), sanitize(snap.kernelKind, 16).c_str(),
+      sanitize(snap.kernelId, 96).c_str(), sanitize(snap.stage, 16).c_str(),
+      static_cast<long long>(snap.tensorIndex));
   std::string binPath = dir + "/" + name;
 
   FILE *bin = std::fopen(binPath.c_str(), "wb");
@@ -144,16 +143,18 @@ int write(const Snapshot &snap, const unsigned char *bytes, size_t nbytes) {
     std::fputs("sequence\tkernel_kind\tkernel_id\tstage\tindex\tdtype\tdims"
                "\tbytes\tfile\tonnx_name\tprovenance\n",
                tsv);
-  std::string row = std::to_string(sequence) + '\t' +
-                    manifestField(snap.kernelKind) + '\t' +
-                    manifestField(snap.kernelId) + '\t' +
-                    manifestField(snap.stage) + '\t' +
-                    std::to_string(snap.tensorIndex) + '\t' +
-                    manifestField(snap.dtype) + '\t' +
-                    manifestField(joinDims(snap.dims)) + '\t' +
-                    std::to_string(nbytes) + '\t' + name + '\t' +
-                    manifestField(snap.onnxName) + '\t' +
-                    manifestField(snap.provenance) + '\n';
+  std::string row =
+      std::to_string(sequence) + '\t' + manifestField(snap.kernelKind) + '\t' +
+      manifestField(snap.kernelId) + '\t' + manifestField(snap.stage) + '\t' +
+      std::to_string(snap.tensorIndex) + '\t' + manifestField(snap.dtype) +
+      '\t' +
+      // Empty for a rank-0 tensor. Not manifestField: that would
+      // turn the empty field into "UNKNOWN", which no reader can
+      // tell from a failed shape. Digits and commas only, so
+      // nothing here needs tab escaping.
+      joinDims(snap.dims) + '\t' + std::to_string(nbytes) + '\t' + name + '\t' +
+      manifestField(snap.onnxName) + '\t' + manifestField(snap.provenance) +
+      '\n';
   bool tsvOk = std::fputs(row.c_str(), tsv) >= 0;
   if (std::fclose(tsv) != 0 || !tsvOk)
     return -8;

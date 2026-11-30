@@ -4,8 +4,8 @@
  */
 
 #include "../hipdnn_ep_runtime.h"
-#include "runtime_types.h"
 #include "../tensor_dump_io.h"
+#include "runtime_types.h"
 
 #include <cstdio>
 #include <vector>
@@ -38,7 +38,8 @@ extern "C" int hipdnn_ep_dump_tensor(
     }
     return 0;
   }
-  if (!state || rank < 0 || elem_bytes <= 0 || (rank > 0 && (!shape || !strides)))
+  if (!state || rank < 0 || elem_bytes <= 0 ||
+      (rank > 0 && (!shape || !strides)))
     return finish(-1);
 
   hipdnn_ep::tensor_dump::Snapshot snap;
@@ -66,8 +67,8 @@ extern "C" int hipdnn_ep_dump_tensor(
       static_cast<hipStream_t>(hipdnn_ep_state_get_stream(state));
   std::vector<unsigned char> host(span);
   (void)hipGetLastError();
-  hipError_t err = hipMemcpyAsync(host.data(), data, span,
-                                  hipMemcpyDefault, stream);
+  hipError_t err =
+      hipMemcpyAsync(host.data(), data, span, hipMemcpyDefault, stream);
   if (err != hipSuccess) {
     std::fprintf(stderr, "hip.dump_tensor: copy failed: %s\n",
                  hipGetErrorString(err));

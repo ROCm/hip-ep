@@ -34,6 +34,12 @@ inline constexpr llvm::StringRef kRmtDumpOutputNames = "rmt.dump.output_names";
 inline constexpr llvm::StringRef kRmtDumpOutputSources =
     "rmt.dump.output_sources";
 
+// Per-result ONNX names of an op that replaced an ONNX op whose results it does
+// not mirror one to one (optional outputs dropped, results reordered). One
+// entry per result; an empty entry has no recorded name. Written during
+// ONNX-to-HIP conversion, only when HIP_EP_TENSOR_DUMP_DIR is set.
+inline constexpr llvm::StringRef kDumpResultNames = "dump.result_names";
+
 // The ONNX name of `value` and how it was found. Returns {"UNKNOWN",
 // "unresolved"} when nothing in the IR still names it.
 std::pair<std::string, std::string> tensorSourceIdentity(Value value);
@@ -43,6 +49,12 @@ std::pair<std::string, std::string> tensorSourceIdentity(Value value);
 // they must still be live. No-op unless the tensor dump is requested.
 void recordRmtDumpNames(Operation *dispatch, ArrayRef<Value> inputs,
                         ArrayRef<Value> results);
+
+// Records kDumpResultNames on `op`: result i takes the source identity of
+// `replaced[i]`, the value it is about to replace. For fusions whose new op
+// has several results and a single location. No-op unless the tensor dump is
+// requested.
+void recordResultNames(Operation *op, ArrayRef<Value> replaced);
 
 // Name arrays for a gemm-gemm merge. The merged dispatch takes the first
 // dispatch's inputs, then the second's inputs except `secondInputIndex` (the

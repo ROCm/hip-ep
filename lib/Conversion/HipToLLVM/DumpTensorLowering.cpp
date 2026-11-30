@@ -117,8 +117,8 @@ struct DumpTensorOpLowering : public ConvertOpToLLVMPattern<DumpTensorOp> {
                                            rewriter.getI32IntegerAttr(i));
       Value dimSlot =
           LLVM::GEPOp::create(rewriter, loc, ptrType, i64Type, dims, idx);
-      Value size = getMemRefDimSize(memrefType, i, adaptor.getTensor(),
-                                    rewriter, loc);
+      Value size =
+          getMemRefDimSize(memrefType, i, adaptor.getTensor(), rewriter, loc);
       LLVM::StoreOp::create(rewriter, loc, size, dimSlot);
 
       Value strideSlot =
@@ -127,8 +127,8 @@ struct DumpTensorOpLowering : public ConvertOpToLLVMPattern<DumpTensorOp> {
       LLVM::StoreOp::create(rewriter, loc, stride, strideSlot);
     }
 
-    Value dtype = stringConstant(module, rewriter, loc,
-                                 "hip_tensor_dump_dtype", element->name);
+    Value dtype = stringConstant(module, rewriter, loc, "hip_tensor_dump_dtype",
+                                 element->name);
     Value onnxName = stringConstant(module, rewriter, loc,
                                     "hip_tensor_dump_name", op.getOnnxName());
     Value provenance =
@@ -136,11 +136,10 @@ struct DumpTensorOpLowering : public ConvertOpToLLVMPattern<DumpTensorOp> {
                        op.getProvenance());
     Value kind = stringConstant(module, rewriter, loc, "hip_tensor_dump_kind",
                                 op.getKernelKind());
-    Value kernelId = stringConstant(module, rewriter, loc,
-                                    "hip_tensor_dump_kernel_id",
-                                    op.getKernelId());
-    Value stage = stringConstant(module, rewriter, loc,
-                                 "hip_tensor_dump_stage", op.getStage());
+    Value kernelId = stringConstant(
+        module, rewriter, loc, "hip_tensor_dump_kernel_id", op.getKernelId());
+    Value stage = stringConstant(module, rewriter, loc, "hip_tensor_dump_stage",
+                                 op.getStage());
 
     // int hipdnn_ep_dump_tensor(RuntimeState*, const void* data, int64_t rank,
     //     const int64_t* shape, const int64_t* strides, int64_t elem_bytes,
@@ -149,20 +148,25 @@ struct DumpTensorOpLowering : public ConvertOpToLLVMPattern<DumpTensorOp> {
     //     int64_t tensor_index)
     SmallVector<Type, 13> paramTypes = {
         ptrType, ptrType, i64Type, ptrType, ptrType, i64Type, ptrType,
-        ptrType, ptrType, ptrType,  ptrType, ptrType, i64Type};
+        ptrType, ptrType, ptrType, ptrType, ptrType, i64Type};
     FailureOr<LLVM::LLVMFuncOp> dumpFn = LLVM::lookupOrCreateFn(
         rewriter, module, kHipDumpTensor, paramTypes, i32Type);
     if (failed(dumpFn))
       return failure();
 
-    SmallVector<Value, 13> args = {
-        adaptor.getCtx(), dataPtr,
-        i64Const(rank),   dims,
-        strides,          i64Const(element->bytes),
-        dtype,            onnxName,
-        provenance,       kind,
-        kernelId,         stage,
-        i64Const(op.getTensorIndex())};
+    SmallVector<Value, 13> args = {adaptor.getCtx(),
+                                   dataPtr,
+                                   i64Const(rank),
+                                   dims,
+                                   strides,
+                                   i64Const(element->bytes),
+                                   dtype,
+                                   onnxName,
+                                   provenance,
+                                   kind,
+                                   kernelId,
+                                   stage,
+                                   i64Const(op.getTensorIndex())};
     LLVM::CallOp::create(rewriter, loc, *dumpFn, args);
     rewriter.eraseOp(op);
     return success();

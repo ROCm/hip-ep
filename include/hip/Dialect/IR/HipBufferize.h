@@ -129,9 +129,7 @@ struct HipDumpTensorBufferizableModel
         getBuffer(rewriter, dump.getTensor(), options, state);
     if (failed(buffer))
       return failure();
-    rewriter.modifyOpInPlace(op, [&] {
-      op->getOpOperand(1).set(*buffer);
-    });
+    rewriter.modifyOpInPlace(op, [&] { op->getOpOperand(1).set(*buffer); });
     return success();
   }
 };
