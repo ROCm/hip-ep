@@ -97,3 +97,31 @@ def test_stage_selects_public_asset_without_private_handoff(
 
     monkeypatch.setattr(run_stage, "get_selector_asset", lambda selected: selected)
     assert run_stage.selector_for_command(command) == (model, key)
+
+
+@pytest.mark.parametrize("include_private", [False, True])
+def test_default_download_all_preserves_public_access(
+    include_private, monkeypatch, capsys
+):
+    import selector_assets
+
+    called = []
+
+    class Asset:
+        def receipt(self):
+            return {}
+
+    def fake_asset(key, **kwargs):
+        called.append(key)
+        return Asset()
+
+    monkeypatch.setattr(selector_assets, "get_selector_asset", fake_asset)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["selector_assets.py"] + (["--include-private"] if include_private else []),
+    )
+    selector_assets.main()
+    capsys.readouterr()
+    assert set(GOLDEN).issubset(called)
+    assert ("llama-eight" in called) == include_private

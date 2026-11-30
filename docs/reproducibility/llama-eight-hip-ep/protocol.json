@@ -1,0 +1,77 @@
+{
+  "state": "complete_audited",
+  "model": "meta-llama/Llama-3.1-8B-Instruct",
+  "revision": "0e9e39f249a16976918f6564b8830bc894c89659",
+  "layers": [
+    12,
+    17,
+    18,
+    19,
+    23,
+    26,
+    28,
+    29
+  ],
+  "backbone": "native RTN W4A16 group128; FP16 activation/KV and FP16 output head",
+  "selector": "unchanged BF16; input cast FP16 to BF16; FP32 accumulation/reductions; ordinary RMS eps1e-6; raw-key block mean rounded BF16 before k_norm; full128 native FP32 Llama RoPE",
+  "support": {
+    "historical_blocks": 512,
+    "block_tokens": 4,
+    "current_block_excluded_from_ranking": true,
+    "first_pruning_position_zero_based": 2052,
+    "full_kv_retained": true
+  },
+  "contexts": [
+    {
+      "prefix": 4096,
+      "decode": 64,
+      "capacity": 4160
+    },
+    {
+      "prefix": 16384,
+      "decode": 64,
+      "capacity": 16448
+    },
+    {
+      "prefix": 32768,
+      "decode": 64,
+      "capacity": 32832
+    },
+    {
+      "prefix": 65472,
+      "decode": 64,
+      "capacity": 65536
+    }
+  ],
+  "warmups_per_variant_per_exact_shape": 1,
+  "measured_pairs_per_shape": 3,
+  "starting_variant_alternates_by_shape": true,
+  "request_order": "Alternating Original/Eight and Eight/Original pairs; odd pair count retained explicitly",
+  "aggregate": "median phase seconds and token_count/median_seconds; retain all raw requests",
+  "timers": "independent synchronized CPU wall: one full-session prefill and 64 common teacher-forced decode calls; cold load and binding/allocation excluded",
+  "controls": {
+    "original_reference_relative_rms_max": 0.03,
+    "sparse_attention_reference_relative_rms_max": 0.003,
+    "selector_features_relative_rms_max": 0.01,
+    "full_vs_cached_logits_relative_rms_max": 0.03,
+    "full_support_original_eight_bit_exact": true,
+    "exact_replay": true,
+    "finite_outputs": true,
+    "one_ep_dispatch_per_forward": true,
+    "frozen_tensor_identities": true,
+    "stable_cache_pointers": true
+  },
+  "limits": {
+    "max_capacity": 65536,
+    "available_ram_guard_gib": 4,
+    "unrelated_jobs_never_terminated": true,
+    "existing_models_preserved": true
+  },
+  "source_numerical_discrepancy": {
+    "relative_rms": 0.241799548,
+    "state": "unresolved MI355X cached HIP-versus-training comparison; destination controls do not resolve source discrepancy"
+  },
+  "accuracy_campaign_authorized": false,
+  "next_deliverable_after_performance": "Estimate shared 30-case CoT Original/Eight time with native prompt lengths, realized source completion lengths, cold overhead and capacity/final-answer-cache limits; do not launch quality",
+  "predeclared_protocol_sha256": "671254d5d107d600e2f623064e964064979214dee36914f141e7fbf11ff32c58"
+}

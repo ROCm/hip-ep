@@ -150,8 +150,21 @@ def main():
     parser.add_argument("--variant", choices=[*ASSETS, "all"], default="all")
     parser.add_argument("--cache-root", type=Path)
     parser.add_argument("--offline", action="store_true")
+    parser.add_argument(
+        "--include-private",
+        action="store_true",
+        help="Include private assets when --variant=all",
+    )
     args = parser.parse_args()
-    selected = list(ASSETS) if args.variant == "all" else [args.variant]
+    selected = (
+        [
+            key
+            for key, spec in ASSETS.items()
+            if args.include_private or not spec.get("private_repository", False)
+        ]
+        if args.variant == "all"
+        else [args.variant]
+    )
     print(
         json.dumps(
             {

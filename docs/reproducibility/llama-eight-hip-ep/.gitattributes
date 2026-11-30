@@ -1,0 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+# Licensed under the MIT License.
+# Byte-preserve evidence so SHA256 identities survive checkout on Windows.
+* -text whitespace=cr-at-eol
+raw/** linguist-generated=true
+cohort-source-statistics.json linguist-generated=true

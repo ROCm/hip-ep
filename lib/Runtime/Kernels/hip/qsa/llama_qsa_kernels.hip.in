@@ -1,0 +1,6 @@
+/* Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+ * Licensed under the MIT License. */
+// Llama source SHA256: @LLAMA_QSA_PORT_SHA@
+// Llama ABI SHA256: @LLAMA_QSA_HEADER_SHA@
+#pragma clang fp contract(off)
+#include "@LLAMA_QSA_PORT_PATH@"

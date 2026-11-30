@@ -255,6 +255,7 @@ populateLoweringPatterns(LLVMTypeConverter &typeConverter,
   populateGqaLoweringPatterns(typeConverter, patterns, hostScalars);
   populateQsaGqaLoweringPatterns(typeConverter, patterns);
   populateQwenQsaGqaLoweringPatterns(typeConverter, patterns);
+  populateLlamaQsaGqaLoweringPatterns(typeConverter, patterns);
   populateMultiHeadAttentionLoweringPatterns(typeConverter, patterns);
   populateMatMulNBitsLoweringPatterns(typeConverter, patterns);
   populateDequantBnb4LoweringPatterns(typeConverter, patterns);

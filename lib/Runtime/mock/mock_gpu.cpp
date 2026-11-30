@@ -19,6 +19,17 @@ extern "C" int wrap_qwen_qsa_group_query_attention(
   return -1;
 }
 
+extern "C" int wrap_llama_qsa_group_query_attention(
+    RuntimeState *state, int, void *, void *, void *, void *, void *, void *,
+    void *, void *, void *, void *, void *, void *, void *, void *, void *,
+    void *, void *, int64_t, int64_t, int64_t, int64_t) {
+  fprintf(stderr,
+          "LlamaQsaGroupQueryAttention requires the real HIP runtime\n");
+  if (void *flag = hipdnn_ep_state_get_error_flag_device_ptr(state))
+    *static_cast<int *>(flag) = -1;
+  return -1;
+}
+
 int wrap_qsa_group_query_attention(RuntimeState *state, int, void *, void *,
                                    void *, void *, void *, void *, void *,
                                    void *, void *, void *, void *, void *,

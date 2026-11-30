@@ -10,15 +10,17 @@ The repository requires an approved prefix, so the requested `rajeevp/qsa` name
 uses the compliant `users/rajeevp/qsa` namespace. The older local branches
 preserve historical work and are not separate PRs.
 
-All three configurations use [published Hugging Face selectors](qsa-selector-assets.md)
-with pinned revisions and file/per-tensor verification. Native exports do not
-require private selector checkpoint files.
+All four configurations use [Hugging Face selectors](qsa-selector-assets.md)
+with pinned revisions and file/per-tensor verification. OLMo/Qwen assets are public;
+Llama Eight requires access to its private Hub repository and the gated Instruct base.
+Native exports do not require sibling-project selector checkpoint files.
 
 | Model | Frozen selector configuration | Native operation | Export entry point |
 |---|---|---|---|
 | `allenai/Olmo-3-1025-7B` | Four: zero-based 7, 11, 15, 23 | `com.amd::QsaGroupQueryAttention` | `scripts/qsa/export_native_gqa.py` |
 | `Qwen/Qwen3.8-27B` | Four: zero-based 27, 31, 35, 39 | `com.amd::QwenQsaGroupQueryAttention` | `scripts/qwen_qsa/export_native_gqa.py` |
 | `Qwen/Qwen3.8-27B` | Eight: zero-based 3, 7, 23, 27, 31, 35, 39, 63 | Same Qwen operation at all eight selected nodes | `scripts/qwen_qsa/export_eight.py` |
+| `meta-llama/Llama-3.1-8B-Instruct` | Eight: zero-based 12, 17, 18, 19, 23, 26, 28, 29 | `com.amd::LlamaQsaGroupQueryAttention` | `scripts/llama_qsa/export_eight.py` |
 
 OLMo eight-selector export and weights are not implemented. The Qwen Eight
 export uses all eight updated checkpoint-640 weights, including the overlapping
@@ -33,6 +35,15 @@ FP32 recurrent state and all 48 Gated DeltaNet blocks. OLMo's pooling, rotary,
 geometry and support rules remain separate from Qwen's. Full KV storage remains
 allocated; sparse attention does not imply KV-memory savings.
 
+Llama uses ordinary RMS selector scales, full 128-dimensional native Llama3.1
+RoPE, and FP32 means of four raw selector keys rounded to BF16 before key RMS/RoPE.
+It selects 512 strictly historical blocks plus the causal current block; first
+pruning is position2,052 (zero-based). Its independent operator preserves the
+original 32-layer W4A16 backbone, Q32/KV8/head128 geometry and full native KV.
+The [fresh Llama performance packet](../reproducibility/llama-eight-hip-ep/README.md)
+keeps implementation validation separate from the unresolved MI355X source
+cached-logit discrepancy and from any future task-accuracy campaign.
+
 OLMo's native contract is batch one. Qwen's measured full-model performance is
 batch one at 4K, 16K and 32K; primitive/batched checks do not qualify other
 full-model workloads. No valid Qwen64K timing is available. Cache history must be
@@ -42,8 +53,10 @@ continuous batching, rollback and arbitrary model geometries are not covered.
 See the [OLMo contract](olmo-qsa-native-gqa.md), [OLMo native results](../experiments/olmo-qsa-native-gqa-results.md),
 [Qwen contract](qwen-qsa-native-gqa.md), [four-selector evidence](../reproducibility/qwen-hip-ep/README.md)
 and [four/eight data coverage](../reproducibility/qwen-eight-hip-ep/README.md).
-The Eight BFCL50 pilot is complete; Eight GSM8K, native PPL and application-memory
-comparisons are unmeasured. The source Eight checkpoint still misses its fixed
+The Qwen Eight BFCL50 pilot is complete; its GSM8K, native PPL and application-memory
+comparisons are unmeasured. The source Qwen Eight checkpoint still misses its fixed
 32K PPL gate. Neither support nor the task pilot implies accepted long-context
 quality. Historical measurements identify their measured binaries separately
 from the final PR source.
+Llama Eight has destination numerical controls and controlled performance only;
+its prospective shared 30-case CoT evaluation is not started.

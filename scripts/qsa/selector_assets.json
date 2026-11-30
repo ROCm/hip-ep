@@ -116,6 +116,46 @@
         "39": "34517fcb812f418592a8cc03696a5a5cd9bb907254829646451aafda3c2d6205",
         "63": "c1bed6b83e75bc6bd0c1514006ae2583fdd58351718a1c63f5dd0ef677c16f86"
       }
+    },
+    "llama-eight": {
+      "repo_id": "rajeevp/llama-3.1-8b-qsa-8-selectors",
+      "revision": "89ecc3f405116f1113b8bd798acd261d84c2dfe9",
+      "base_model": "meta-llama/Llama-3.1-8B-Instruct",
+      "base_model_revision": "0e9e39f249a16976918f6564b8830bc894c89659",
+      "layers": [
+        12,
+        17,
+        18,
+        19,
+        23,
+        26,
+        28,
+        29
+      ],
+      "tensor_shapes_per_layer": {
+        "projection.weight": [
+          640,
+          4096
+        ],
+        "q_norm.weight": [
+          128
+        ],
+        "k_norm.weight": [
+          128
+        ]
+      },
+      "compatibility_sha256": "42127f2abbdf0735eec3e1f793cc1c2b9d336715e1de05e6e280d8da756719e4",
+      "source_export_sha256": "42127f2abbdf0735eec3e1f793cc1c2b9d336715e1de05e6e280d8da756719e4",
+      "source_checkpoint_sha256": "976020f7b3bfad4d28f20e6f4522441455aa96c7c0002dd6bf3d1407d45d7345",
+      "files": {
+        "selector_config.json": "60beb5189ec0c0a59ca75036c67b16391338a38247a93691337eeb30a20ee630",
+        "provenance.json": "63d5a2b9720cbe9079ca8bc5e5f5794db7bb3e3775d2ec84753e3c46f8f1e163",
+        "selectors.safetensors": "3fbd660bb39c7ec6b53e78bba159673658b35e138ccce441af76e70e8cb1cd78",
+        "LICENSE": "bf2eac60b81e5c5f779fc3b4849d3bfacfd63f97f3eb68b44e9c6868c5801712",
+        "NOTICE": "b44b10a4cdd2439cffc97817474158b055873d3d487078ebafe39252a95c14b7"
+      },
+      "license": "llama3.1",
+      "private_repository": true
     }
   }
 }

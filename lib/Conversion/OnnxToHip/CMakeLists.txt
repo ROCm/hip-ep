@@ -39,6 +39,7 @@ add_library(OnnxToHip STATIC
   GqaConversion.cpp
   QsaGqaConversion.cpp
   QwenQsaGqaConversion.cpp
+  LlamaQsaGqaConversion.cpp
   MultiHeadAttentionConversion.cpp
   AttentionConversion.cpp
   OnnxAttentionConversion.cpp

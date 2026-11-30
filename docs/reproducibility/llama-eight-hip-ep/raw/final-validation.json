@@ -1,0 +1,21 @@
+{
+  "state": "passed",
+  "compiler_tests": {
+    "passed": 780,
+    "unsupported": 9,
+    "failed": 0,
+    "log_sha256": "d7a3af04d4cfc94a7d091302e2d26483779c172176361232b90baa3941ce9956"
+  },
+  "cpu_selector_export_tests": {
+    "passed": 22,
+    "skipped": 0,
+    "failed": 0,
+    "junit_sha256": "0b2f7c2e1cffca419d8f81feaf8ce0a2fc321dc936e0d9575c8bca31a3b798b3"
+  },
+  "format_license_checks": {
+    "state": "passed",
+    "log_sha256": "307c7b89a1375ec8ab7bc035e1ec09c7c70ad3eba70eff85834bdd9b0618a8fa"
+  },
+  "compiled_native_source_unchanged_after_hooks": true,
+  "accuracy_campaign_started": false
+}

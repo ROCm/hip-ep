@@ -1,0 +1,152 @@
+{
+  "status": "passed",
+  "selector_asset": {
+    "repo_id": "rajeevp/llama-3.1-8b-qsa-8-selectors",
+    "revision": "89ecc3f405116f1113b8bd798acd261d84c2dfe9",
+    "filename": "selectors.safetensors",
+    "sha256": "3fbd660bb39c7ec6b53e78bba159673658b35e138ccce441af76e70e8cb1cd78",
+    "metadata_sha256": {
+      "selector_config.json": "60beb5189ec0c0a59ca75036c67b16391338a38247a93691337eeb30a20ee630",
+      "provenance.json": "63d5a2b9720cbe9079ca8bc5e5f5794db7bb3e3775d2ec84753e3c46f8f1e163",
+      "LICENSE": "bf2eac60b81e5c5f779fc3b4849d3bfacfd63f97f3eb68b44e9c6868c5801712",
+      "NOTICE": "b44b10a4cdd2439cffc97817474158b055873d3d487078ebafe39252a95c14b7"
+    },
+    "historical_export_identity_sha256": "42127f2abbdf0735eec3e1f793cc1c2b9d336715e1de05e6e280d8da756719e4",
+    "tensor_count": 24
+  },
+  "kernel_sha256": "e648d5f2a31eaebb6ad131a7f93399f33f8b3162882f92f8f80356be69563123",
+  "gates": {
+    "features_relative_rms": 0.01,
+    "attention_relative_rms": 0.003
+  },
+  "controls": {
+    "12": {
+      "query_rms": 1.721647277008742e-05,
+      "incremental_query_rms": 0.0,
+      "pool_rms": 1.481875096942531e-05,
+      "decode_projection_rms": 4.895847723673796e-06,
+      "incremental_steps": 137
+    },
+    "17": {
+      "query_rms": 9.563827916281298e-06,
+      "incremental_query_rms": 0.0,
+      "pool_rms": 3.7058198358863592e-06,
+      "decode_projection_rms": 0.0003161965578328818,
+      "incremental_steps": 137
+    },
+    "18": {
+      "query_rms": 1.847408748290036e-05,
+      "incremental_query_rms": 1.4811999790254049e-05,
+      "pool_rms": 0.0,
+      "decode_projection_rms": 7.500535139115527e-05,
+      "incremental_steps": 137
+    },
+    "19": {
+      "query_rms": 9.56238977778412e-07,
+      "incremental_query_rms": 1.4808555533818435e-05,
+      "pool_rms": 0.0,
+      "decode_projection_rms": 3.911150633939542e-05,
+      "incremental_steps": 137
+    },
+    "23": {
+      "query_rms": 0.0,
+      "incremental_query_rms": 0.0,
+      "pool_rms": 0.0,
+      "decode_projection_rms": 9.269790098187514e-06,
+      "incremental_steps": 137
+    },
+    "26": {
+      "query_rms": 4.877058472629869e-06,
+      "incremental_query_rms": 1.48099743455532e-05,
+      "pool_rms": 0.0,
+      "decode_projection_rms": 0.0003047219361178577,
+      "incremental_steps": 137
+    },
+    "28": {
+      "query_rms": 1.098412940336857e-05,
+      "incremental_query_rms": 2.9608858312712982e-05,
+      "pool_rms": 0.0,
+      "decode_projection_rms": 4.61625724312853e-08,
+      "incremental_steps": 137
+    },
+    "29": {
+      "query_rms": 9.559128102409886e-07,
+      "incremental_query_rms": 0.0,
+      "pool_rms": 0.0,
+      "decode_projection_rms": 2.9065148510198924e-07,
+      "incremental_steps": 137
+    }
+  },
+  "stable_rank_controls": [
+    {
+      "position": 0,
+      "historical": 0,
+      "selected_groups": 1,
+      "exact_stable_indices": true
+    },
+    {
+      "position": 2052,
+      "historical": 513,
+      "selected_groups": 513,
+      "exact_stable_indices": true
+    },
+    {
+      "position": 2053,
+      "historical": 513,
+      "selected_groups": 513,
+      "exact_stable_indices": true
+    },
+    {
+      "position": 2055,
+      "historical": 513,
+      "selected_groups": 513,
+      "exact_stable_indices": true
+    },
+    {
+      "position": 4097,
+      "historical": 1024,
+      "selected_groups": 513,
+      "exact_stable_indices": true
+    },
+    {
+      "position": 65535,
+      "historical": 16383,
+      "selected_groups": 513,
+      "exact_stable_indices": true
+    }
+  ],
+  "selected_attention_controls": [
+    {
+      "position": 0,
+      "slots": 1,
+      "relative_rms": 0.0
+    },
+    {
+      "position": 2052,
+      "slots": 2049,
+      "relative_rms": 2.043525455519557e-05
+    },
+    {
+      "position": 2053,
+      "slots": 2050,
+      "relative_rms": 1.3335111361811869e-05
+    },
+    {
+      "position": 2055,
+      "slots": 2052,
+      "relative_rms": 1.61286152433604e-05
+    },
+    {
+      "position": 4097,
+      "slots": 2050,
+      "relative_rms": 1.6917452740017325e-05
+    },
+    {
+      "position": 65535,
+      "slots": 2052,
+      "relative_rms": 1.551142668176908e-05
+    }
+  ],
+  "gpu": "Radeon gfx1151",
+  "training_updates": 0
+}

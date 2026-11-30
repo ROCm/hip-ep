@@ -87,6 +87,7 @@ constexpr SchemaOnlyOpSpec kSchemaOnlyOps[] = {
     {"com.amd", "QMoE", PropagatePrimaryInputOutput},
     {"com.amd", "QsaGroupQueryAttention", InferQsaGqa},
     {"com.amd", "QwenQsaGroupQueryAttention", InferQsaGqa},
+    {"com.amd", "LlamaQsaGroupQueryAttention", InferQsaGqa},
     // {"domain", "OpName", MyShapeInferFn},
 };
 

@@ -219,7 +219,7 @@ def update_documents():
     root_readme = ROOT / "README.md"
     put_block(
         root_readme,
-        f"- [QSA support: OLMo four and Qwen four/eight selectors]({link(root_readme, ROOT / 'docs/design/qsa-support.md')})\n- [Published QSA selectors: pinned Hugging Face assets]({link(root_readme, ROOT / 'docs/design/qsa-selector-assets.md')})\n- [Qwen eight-selector QSA: latest 4K/16K/32K performance]({link(root_readme, REPORT)})\n- [Qwen eight-selector paper packet and raw measurements]({link(root_readme, eight_readme)})",
+        f"- [QSA support: OLMo four, Qwen four/eight and Llama eight selectors]({link(root_readme, ROOT / 'docs/design/qsa-support.md')})\n- [Llama eight-selector fresh paired performance and CoT runtime estimate]({link(root_readme, ROOT / 'docs/reproducibility/llama-eight-hip-ep/README.md')})\n- [Published QSA selectors: pinned Hugging Face assets]({link(root_readme, ROOT / 'docs/design/qsa-selector-assets.md')})\n- [Qwen eight-selector QSA: latest 4K/16K/32K performance]({link(root_readme, REPORT)})\n- [Qwen eight-selector paper packet and raw measurements]({link(root_readme, eight_readme)})",
         "- [Qwen isolated default/QSA memory-only matrix]",
     )
     changed.append(root_readme)

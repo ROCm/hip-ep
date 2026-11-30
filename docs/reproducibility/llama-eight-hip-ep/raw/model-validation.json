@@ -1,0 +1,41 @@
+{
+  "state": "passed",
+  "timing_fixture_sha256": "fe24a0f978916b2fc5f1a8dde0729b7248add6d76a7a9403a91222e6eccefdc9",
+  "controls": {
+    "Original_replay_bitexact": true,
+    "full_support_bitexact_positions_0_through_2051": true,
+    "Eight_pruning_active_replay_bitexact": true,
+    "Original_cached_2052_to_2056_relative_rms": 0.0008675825665704906,
+    "Original_cached_4092_to_4096_relative_rms": 0.0015200013294816017,
+    "Eight_cached_2052_to_2056_relative_rms": 0.00100809580180794,
+    "Eight_cached_4092_to_4096_relative_rms": 0.0018144514178857207,
+    "shared_KV_pointers_stable": true,
+    "Original_independent_Torch_16_relative_rms": 0.0014026622520759702,
+    "Original_independent_Torch_4096_relative_rms": 0.001870998297818005,
+    "Eight_independent_Torch_4096_relative_rms": 0.0015107265207916498
+  },
+  "source_cached_logit_discrepancy_relative_rms": 0.241799548,
+  "source_discrepancy_resolved": false,
+  "Original_cold_load_seconds": 8.215905699995346,
+  "Eight_cold_load_seconds": 6.837088499974925,
+  "profiles": {
+    "Original": {
+      "path": "C:\\Users\\rajeevp\\claude-projects\\hip-ep\\_local\\llama-qsa\\validation-profiles\\Original-original_2026-11-30_13-59-01_317.json",
+      "sha256": "589c75c13f9a793db4ab816a90444d894c32c63009cc8a3868f403094f6ebe30",
+      "kernel_names": [
+        "OLMoHipEP_OLMoHipEP_17486721613698491110_0_0_kernel_time"
+      ],
+      "cpu_fallback": false
+    },
+    "Eight": {
+      "path": "C:\\Users\\rajeevp\\claude-projects\\hip-ep\\_local\\llama-qsa\\validation-profiles\\Eight-original_2026-11-30_13-59-18_876.json",
+      "sha256": "95a06a017945ce169d4b1d388ec8ee8d47f703da531d598e7392661377b2eca8",
+      "kernel_names": [
+        "OLMoHipEP_OLMoHipEP_7635463602286390906_0_0_kernel_time"
+      ],
+      "cpu_fallback": false
+    }
+  },
+  "elapsed_seconds": 58.0366015000036,
+  "task_accuracy_measured": false
+}

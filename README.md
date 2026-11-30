@@ -138,7 +138,8 @@ Tool availability depends on the build configuration; see the platform quick-sta
 - [OLMo native GSM8K and agent benchmark accuracy](docs/experiments/olmo-qsa-agent-accuracy.md)
 - [Qwen trained-selector port and native default evidence](docs/experiments/qwen-qsa-native-gqa-results.md)
 <!-- QWEN_EIGHT_PERFORMANCE_BEGIN -->
-- [QSA support: OLMo four and Qwen four/eight selectors](docs/design/qsa-support.md)
+- [QSA support: OLMo four, Qwen four/eight and Llama eight selectors](docs/design/qsa-support.md)
+- [Llama eight-selector fresh paired performance and CoT runtime estimate](docs/reproducibility/llama-eight-hip-ep/README.md)
 - [Published QSA selectors: pinned Hugging Face assets](docs/design/qsa-selector-assets.md)
 - [Qwen eight-selector QSA: latest 4K/16K/32K performance](docs/experiments/qwen-qsa-eight-selector-results.md)
 - [Qwen eight-selector paper packet and raw measurements](docs/reproducibility/qwen-eight-hip-ep/README.md)

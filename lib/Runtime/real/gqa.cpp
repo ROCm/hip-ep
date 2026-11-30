@@ -3087,6 +3087,36 @@ extern "C" int hipdnn_ep_qwen_qsa_dense_attention(
       &static_cast<GqaState *>(dense_state)->cache);
 }
 
+// Llama owns a separate child cache; the ordinary GQA path is unchanged.
+extern "C" OpState *hipdnn_ep_llama_qsa_create_dense_state() {
+  return GqaState::create().release();
+}
+
+extern "C" int hipdnn_ep_llama_qsa_dense_attention(
+    RuntimeState *state, OpState *dense_state, void *query, void *key,
+    void *value, void *past_key, void *past_value, void *seqlens_k,
+    void *output, void *present_key, void *present_value, int64_t B, int64_t S,
+    int64_t C) {
+  if (!state || !dense_state)
+    return -1;
+  auto stream = static_cast<hipStream_t>(hipdnn_ep_state_get_stream(state));
+  if (S != 1 || flash_decode_geometry_ok(32, 8, 128))
+    return gqa_forward_fused(state, stream, query, key, value, past_key,
+                             past_value, seqlens_k, nullptr, nullptr, output,
+                             present_key, present_value, B, S, C, C, 32, 8, 128,
+                             0.08838834764831844f, 0);
+  auto handle =
+      static_cast<hipblasLtHandle_t>(hipdnn_ep_state_get_hipblas_handle(state));
+  if (!handle)
+    return -1;
+  return gqa_forward_hipblaslt(
+      state, stream, handle, query, key, value, past_key, past_value, seqlens_k,
+      nullptr, nullptr, nullptr, false, nullptr, 0, 0, output, present_key,
+      present_value, B, S, C, C, 32, 8, 128, 0.08838834764831844f, 0, -1, false,
+      2, -1, false, false, std::nullopt, 0, 0, 0,
+      &static_cast<GqaState *>(dense_state)->cache);
+}
+
 // A proven host length avoids the readback only for batch one. Otherwise,
 // retain the existing readback and per-element validation.
 //===----------------------------------------------------------------------===//

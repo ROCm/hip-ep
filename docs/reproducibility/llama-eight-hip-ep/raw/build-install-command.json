@@ -1,0 +1,7 @@
+[
+  "C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\Common7\\IDE\\CommonExtensions\\Microsoft\\CMake\\CMake\\bin\\cmake.exe",
+  "--install",
+  "C:\\Users\\rajeevp\\claude-projects\\hip-ep\\_local\\qwen-qsa\\pr-candidate\\native-gqa\\build",
+  "--prefix",
+  "C:\\Users\\rajeevp\\claude-projects\\hip-ep\\_local\\llama-qsa\\install"
+]
