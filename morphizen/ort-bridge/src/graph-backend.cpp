@@ -1,0 +1,185 @@
+/*
+ * Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+ * Licensed under the MIT License.
+ */
+#include "./graph-backend.hpp"
+#include "./morphizen-ep.hpp"
+#include "./ort-api-version.hpp"
+#include "./ort-graph-wrapper.hpp"
+#include <algorithm>
+#include <filesystem>
+#include <optional>
+#include <stdexcept>
+
+namespace morphizen {
+
+RoutingGraph summarize_graph(const OrtGraphWrapper &graph_viewer) {
+  Ort::ConstGraph graph{&graph_viewer.get()};
+  RoutingGraph out;
+  const std::filesystem::path model_path{graph.GetModelPath()};
+  out.model_path = model_path.u8string();
+  out.summary.has_model_path = !model_path.empty();
+  for (const auto &node : graph.GetNodes())
+    ++out.summary.op_counts[node.GetOperatorType()];
+  // Static shape of each tensor; nullopt when not a tensor or a dim is unknown.
+  auto static_shape =
+      [](const Ort::ConstValueInfo &vi) -> std::optional<std::vector<int64_t>> {
+    auto type_info = vi.TypeInfo();
+    if (type_info.GetONNXType() != ONNX_TYPE_TENSOR)
+      return std::nullopt;
+    auto shape = type_info.GetTensorTypeAndShapeInfo().GetShape();
+    if (std::any_of(shape.begin(), shape.end(),
+                    [](int64_t d) { return d < 0; }))
+      return std::nullopt;
+    return shape;
+  };
+  for (const auto &vi : graph.GetInputs()) {
+    if (vi.IsConstantInitializer())
+      continue;
+    out.input_names.push_back(vi.GetName());
+    if (auto shape = static_shape(vi))
+      out.input_dims.push_back(*shape);
+    else
+      out.summary.static_inputs = false;
+  }
+  out.summary.input_names = out.input_names;
+  for (const auto &vi : graph.GetOutputs()) {
+    out.output_names.push_back(vi.GetName());
+    if (!static_shape(vi))
+      out.summary.static_outputs = false;
+  }
+  return out;
+}
+
+std::string MigraphxGraphBackend::analyze(const RoutingGraph &graph) const {
+  return migraphx_eligibility(graph.summary).reason;
+}
+
+OrtStatus *MigraphxGraphBackend::claim(OrtGraphWrapper &graph_viewer,
+                                       const RoutingGraph &graph,
+                                       OrtEpGraphSupportInfo &support,
+                                       bool &claimed, std::string &why_not) {
+  // ORT may call GetCapability more than once per session; compile once.
+  if (!program_ || program_->model_path() != graph.model_path ||
+      program_->input_names() != graph.input_names ||
+      program_->input_dims() != graph.input_dims) {
+    std::string error;
+    program_ = MigraphxProgram::compile(graph.model_path, graph.input_names,
+                                        graph.input_dims, error);
+    if (!program_) {
+      why_not = "unavailable: " + error;
+      return nullptr;
+    }
+  }
+  if (program_->output_dims().size() != graph.output_names.size()) {
+    why_not = "program has " + std::to_string(program_->output_dims().size()) +
+              " outputs, graph has " +
+              std::to_string(graph.output_names.size());
+    program_.reset();
+    return nullptr;
+  }
+  output_names_ = graph.output_names;
+
+  OrtNodeFusionOptions node_fusion_options = {};
+  node_fusion_options.ort_version_supported = NegotiatedOrtApiVersion();
+  // MIGraphX reads the weights from the model file itself.
+  node_fusion_options.drop_constant_initializers = true;
+  auto nodes = graph_viewer.nodes();
+  auto *status = ep_api.EpGraphSupportInfo_AddNodesToFuse(
+      &support, nodes.data(), nodes.size(), &node_fusion_options);
+  if (status != nullptr) {
+    program_.reset();
+    return status;
+  }
+  claimed = true;
+  return nullptr;
+}
+
+OrtStatus *MigraphxGraphBackend::compile(
+    const OrtGraph ** /*graphs*/, const OrtNode **fused_nodes, size_t count,
+    OrtNodeComputeInfo **node_compute_infos, OrtNode ** /*ep_context_nodes*/) {
+  if (count != 1) {
+    return ort_api.CreateStatus(
+        ORT_EP_FAIL, "MIGraphX path expects one whole-graph fused node");
+  }
+  if (ep_context_) {
+    return ort_api.CreateStatus(
+        ORT_NOT_IMPLEMENTED,
+        "ep.context_enable=1 is not supported when hip-ep routes the graph "
+        "to the MIGraphX backend; use gpu_backend=hip");
+  }
+  auto info = std::make_unique<MorphiZenEP_ComputeInfo>();
+  info->ort_version_supported = NegotiatedOrtApiVersion();
+  info->mgx_program = program_;
+
+  Ort::ConstNode node{fused_nodes[0]};
+  const auto &program_inputs = program_->input_names();
+  for (const auto &vi : node.GetInputs()) {
+    const auto it =
+        std::find(program_inputs.begin(), program_inputs.end(), vi.GetName());
+    if (it == program_inputs.end()) {
+      return ort_api.CreateStatus(ORT_EP_FAIL,
+                                  ("MIGraphX: fused-node input '" +
+                                   vi.GetName() + "' is not a graph input")
+                                      .c_str());
+    }
+    info->mgx_inputs.push_back(
+        static_cast<size_t>(it - program_inputs.begin()));
+  }
+  for (const auto &vi : node.GetOutputs()) {
+    const auto it =
+        std::find(output_names_.begin(), output_names_.end(), vi.GetName());
+    if (it == output_names_.end()) {
+      return ort_api.CreateStatus(ORT_EP_FAIL,
+                                  ("MIGraphX: fused-node output '" +
+                                   vi.GetName() + "' is not a graph output")
+                                      .c_str());
+    }
+    info->mgx_outputs.push_back(
+        static_cast<size_t>(it - output_names_.begin()));
+  }
+
+  // The compiled program is shared and stateless across runs.
+  info->CreateState = [](OrtNodeComputeInfo *, OrtNodeComputeContext *,
+                         void **compute_state) -> OrtStatus * {
+    *compute_state = nullptr;
+    return nullptr;
+  };
+  info->ReleaseState = [](OrtNodeComputeInfo *, void *) {};
+  info->Compute = [](OrtNodeComputeInfo *this_ptr, void * /*compute_state*/,
+                     OrtKernelContext *kernel_context) -> OrtStatus * {
+    auto self = static_cast<MorphiZenEP_ComputeInfo *>(this_ptr);
+    try {
+      auto &program = *self->mgx_program;
+      Ort::KernelContext ctx{kernel_context};
+      std::vector<void *> inputs(program.input_names().size(), nullptr);
+      for (size_t k = 0; k < self->mgx_inputs.size(); ++k) {
+        const size_t p = self->mgx_inputs[k];
+        auto value = ctx.GetInput(k);
+        if (value.GetTensorTypeAndShapeInfo().GetShape() !=
+            program.input_dims()[p]) {
+          throw std::runtime_error(
+              "input '" + program.input_names()[p] +
+              "' shape differs from the compiled static shape");
+        }
+        inputs[p] = const_cast<void *>(value.GetTensorRawData());
+      }
+      std::vector<void *> outputs(program.output_dims().size(), nullptr);
+      for (size_t k = 0; k < self->mgx_outputs.size(); ++k) {
+        const size_t j = self->mgx_outputs[k];
+        const auto &dims = program.output_dims()[j];
+        auto value = ctx.GetOutput(k, dims.data(), dims.size());
+        outputs[j] = value.GetTensorMutableRawData();
+      }
+      program.run(inputs, outputs);
+      return nullptr;
+    } catch (...) {
+      return status_from_current_exception(Ort::GetApi(),
+                                           "MorphiZenEP::Compute (MIGraphX)");
+    }
+  };
+  node_compute_infos[0] = info.release();
+  return nullptr;
+}
+
+} // namespace morphizen

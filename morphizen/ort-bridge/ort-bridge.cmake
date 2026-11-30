@@ -23,6 +23,8 @@ set(_ORT_BRIDGE_SOURCES
   src/roctx-range.hpp
   src/backend-routing.hpp
   src/backend-routing.cpp
+  src/graph-backend.hpp
+  src/graph-backend.cpp
   src/migraphx-plugin-abi.hpp
   src/migraphx-backend.hpp
   src/migraphx-backend.cpp

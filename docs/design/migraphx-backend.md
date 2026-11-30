@@ -118,13 +118,42 @@ Any change to these rules bumps `kRoutingPolicyVersion` and updates
 ## 4. Components and contracts
 
 ```
-libhipgpu.so (EP)                                  hipep_migraphx.so (plugin)
-  morphizen-ep.cpp                                   lib/Backend/MIGraphX/
-    GetCapability ─ backend-routing ─┐                 hipep_migraphx_plugin.cpp
-    Compile / Compute                │                   links migraphx::c
-  migraphx-backend.cpp ──────────────┴── dlopen ──►    implements migraphx-plugin-abi.hpp
-    MigraphxProgram                     (C ABI v1)
+libhipgpu.so (EP)                                      hipep_migraphx.so (plugin)
+  morphizen-ep.cpp                                       lib/Backend/MIGraphX/
+    GetCapability: summarize_graph ─► plan_backends        hipep_migraphx_plugin.cpp
+      ─► for each backend in order: analyze, claim           links migraphx::c
+    Compile ─► selected backend's compile()                implements migraphx-plugin-abi.hpp
+  graph-backend.{hpp,cpp}  (GraphBackend interface)
+    HipGraphBackend      ─► MorphiZen/MLIR compile (unchanged)
+    MigraphxGraphBackend ─► migraphx-backend.cpp ── dlopen (C ABI v1) ──►
+                              MigraphxProgram
 ```
+
+- **Backend interface** (`GraphBackend` in
+  `morphizen/ort-bridge/src/graph-backend.hpp`). Every whole-graph backend
+  implements:
+
+  | Method | Contract |
+  |---|---|
+  | `id()` | The `GpuBackend` value routing uses |
+  | `analyze(RoutingGraph)` | Why the backend cannot run the graph, or empty. No compilation |
+  | `claim(graph, facts, support, claimed, why_not)` | Compile the whole graph and add its nodes to fuse. Hard ORT errors return a status; a graph the backend cannot compile sets `why_not` so the next backend can try |
+  | `compile(...)` | ORT `Compile` for the claimed nodes |
+  | `reset()` | Drop compiled state; called on every backend before each claim round |
+
+  `GetCapability` runs `plan_backends`, then asks each backend in plan order.
+  The first that claims becomes the selected backend, and `Compile` goes to it
+  only. The HIP backend is an adapter over the existing MorphiZen compile
+  (`TryClaimHip`, `CompileHip`); its code and the generated
+  `inference_compute(state, inputs)` ABI are unchanged. `MigraphxGraphBackend`
+  owns the compiled MIGraphX program and output mapping.
+
+  A new backend is a `GpuBackend` value, a `GraphBackend` implementation and one
+  `backends_.push_back` in the `MorphiZenEP` constructor; a routing rule that
+  prefers it is a row in `kAutoRules`. Not in the interface yet:
+  `serialize`/`compatibility` (needed for a backend-aware EPContext manifest)
+  and per-run `prepare(shapes)` (needed for dynamic shapes). They are added
+  with those features.
 
 - **Only the plugin links MIGraphX.** `libhipgpu` loads
   `hipep_migraphx.so` / `hipep_migraphx.dll` from its own directory on first
@@ -185,7 +214,7 @@ uses, so the MIGraphX runtime DLLs already in `gpu-test-package` match it.
 | Linking | Separate plugin, loaded at run time | `libhipgpu` builds and runs where MIGraphX is absent; keeps MIGraphX's LLVM/COMGR out of the EP's link |
 | Policy storage | Rule table in code (`kAutoRules`, `kRoutingPolicyVersion`) | Rules are op-count predicates; a data file adds parsing and versioning for a handful of rows |
 | Execution | `run_async` on a plugin-owned stream + stream sync | hip-ep is not stream-aware; running on ORT's stream comes with stream support |
-| HIP path | Not moved behind a backend interface | One `if` in `GetCapability`/`Compile` is enough for two backends |
+| Backend interface | `GraphBackend` (`analyze`/`claim`/`compile`/`reset`); HIP as an adapter over the existing compile | Matches the proposal's `BackendCompiler`/`BackendExecutable` roles; routing and `Compile` have no backend-specific branches. `serialize`/`compatibility`/`prepare` are deferred to EPContext and dynamic-shape work |
 | EPContext | Not supported on the MIGraphX path (`ORT_NOT_IMPLEMENTED`) | Needs an `.mxr` save/load design |
 
 ## 7. Not in this change (open items)

@@ -4,9 +4,8 @@
  */
 #pragma once
 #include "./api-ptrs.hpp"
-#include "./backend-routing.hpp"
+#include "./graph-backend.hpp"
 #include "./ir-converter.hpp"
-#include "./migraphx-backend.hpp"
 #include "morphizen/custom_op.h" // in onnxruntime/core/providers/morphizen/include
 #include "morphizen/morphizen-ort-api-ext.hpp"
 #include <map>
@@ -100,27 +99,16 @@ private:
                                  /*out*/ std::string &config_val);
   void update_input_output_argument_indice(morphizen::ExecutionProvider &ep,
                                            const OrtNode *fused_node);
-  // Whole-graph backend routing (docs/design/migraphx-backend.md).
-  // Graph facts gathered once per GetCapability call.
-  struct RoutingGraph {
-    GraphSummary summary;
-    std::string model_path;
-    std::vector<std::string> input_names;
-    std::vector<std::vector<int64_t>> input_dims; // static inputs only
-    std::vector<std::string> output_names;
-  };
-  RoutingGraph SummarizeGraph(OrtGraphWrapper &graph_wrapper) const;
-  // Each returns a status only for hard errors; otherwise sets `claimed`, or
-  // `why_not` when the backend did not take the graph.
+  // Whole-graph backend routing (docs/design/migraphx-backend.md). The HIP
+  // backend is the MorphiZen compile below, adapted to GraphBackend by
+  // HipGraphBackend.
+  class HipGraphBackend;
   OrtStatus *TryClaimHip(OrtGraphWrapper &graph_wrapper,
                          OrtEpGraphSupportInfo &graph_support_info,
                          bool &claimed, std::string &why_not);
-  OrtStatus *TryClaimMigraphx(OrtGraphWrapper &graph_wrapper,
-                              OrtEpGraphSupportInfo &graph_support_info,
-                              const RoutingGraph &graph, bool &claimed,
-                              std::string &why_not);
-  OrtStatus *CompileMigraphx(const OrtNode *fused_node,
-                             OrtNodeComputeInfo *&node_compute_info);
+  OrtStatus *CompileHip(const OrtGraph **graphs, const OrtNode **fused_nodes,
+                        size_t count, OrtNodeComputeInfo **node_compute_infos,
+                        OrtNode **ep_context_nodes);
   void log_routing(const char *backend, const BackendPlan &plan,
                    const std::string &tried) const;
 
@@ -140,10 +128,9 @@ private:
   std::map<std::string, std::string> session_configs_;
   bool enable_ep_context_;
   GpuBackend gpu_backend_ = GpuBackend::Auto;
-  // Set when the graph was routed to MIGraphX; execution_providers_ is then
-  // null. Graph output names in graph order, matching the program outputs.
-  std::shared_ptr<MigraphxProgram> mgx_program_;
-  std::vector<std::string> mgx_output_names_;
+  std::vector<std::unique_ptr<GraphBackend>> backends_;
+  // Backend that claimed the graph in the last GetCapability; null if none.
+  GraphBackend *selected_ = nullptr;
 };
 struct MorphiZenEP_ComputeInfo : public OrtNodeComputeInfo {
   morphizen::ExecutionProvider *morphizen_ep =
