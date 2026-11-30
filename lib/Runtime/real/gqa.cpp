@@ -688,14 +688,6 @@ static int gqa_forward_fused(
     {
       char *ws = static_cast<char *>(hipdnn_ep_state_get_workspace(state));
       void *partials = ws + off_partials;
-      // One tensor feeding both key and value (absorbed latent attention)
-      // fills both caches with the same rows, so decode can read V from the
-      // K cache; the kernels take Vcache == Kcache as that signal. Rope or a
-      // quantized cache would make the two caches differ.
-      const void *decode_v_cache =
-          (key != nullptr && key == value && !need_rope && !kv_quantized)
-              ? present_key
-              : present_value;
       // Decode is bandwidth-bound: a quantized cache is read directly (e.g.
       // int8 halves the DRAM traffic). One entry serves every format --
       // kv_dtype selects the code path inside the kernel; scales feed dequant.
@@ -721,7 +713,7 @@ static int gqa_forward_fused(
                           static_cast<int>(key_bias != nullptr));
       } else if (online_tune) {
         drc = hip_gqa_flash_decode(
-            stream, qSrc, present_key, decode_v_cache, output, partials,
+            stream, qSrc, present_key, present_value, output, partials,
             static_cast<int>(B), static_cast<int>(H), static_cast<int>(G),
             static_cast<int>(d), static_cast<int>(skv),
             static_cast<int>(present_seq), kFlashDecodeMaxSplits, scale,
@@ -751,7 +743,7 @@ static int gqa_forward_fused(
         hip_gqa_autotune_resolve_decode(state->gqa_autotune_policy, &request,
                                         &selected);
         drc = hip_gqa_flash_decode_configured(
-            stream, qSrc, present_key, decode_v_cache, output, partials,
+            stream, qSrc, present_key, present_value, output, partials,
             static_cast<int>(B), static_cast<int>(H), static_cast<int>(G),
             static_cast<int>(d), effective_skv, static_cast<int>(present_seq),
             kFlashDecodeMaxSplits, scale, seqlens_k_ptr,
@@ -3268,9 +3260,10 @@ int wrap_group_query_attention_host_length(
   // supported geometry; prefill implements it at D64, D96 and D128.
   const bool window_ok = is_decode || local_window_size <= 0 ||
                          head_dim == 64 || head_dim == 96 || head_dim == 128;
-  // The per-key bias is applied by every decode kernel and by v6x prefill,
-  // which builds it at D128 only.
-  const bool key_bias_ok = key_bias == nullptr || is_decode || head_dim == 128;
+  // The per-key bias is applied by every decode kernel except the wide one
+  // (D320), and by v6x prefill, which builds it at D128 only.
+  const bool key_bias_ok =
+      key_bias == nullptr || (is_decode && head_dim != 320) || head_dim == 128;
   // The whole fused path (gqa_forward_fused, including the sink and windowed
   // prefill kernels above) is built on the RDNA-only WMMA intrinsics, which
   // trap on CDNA (wave64, e.g. MI350). Route wave64 to the decomposed hipBLASLt

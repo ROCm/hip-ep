@@ -3812,6 +3812,11 @@ static int runGqaFlashDecode(
               d, hpg);
       return -1;
     }
+    if (key_bias) {
+      fprintf(stderr, "hip_gqa_flash_decode: d=%d HPG=%d has no key_bias\n", d,
+              hpg);
+      return -1;
+    }
     int cap = max_splits < kFlashDecodeMaxSplits ? max_splits : kFlashDecodeMaxSplits;
     if (cap < 1) cap = 1;
     return runGqaFlashDecodeWide(
