@@ -65,6 +65,17 @@ foreach(_arch IN LISTS HIP_ARCHITECTURES)
   endif()
 endforeach()
 
+# MIGraphX backend plugin (HIPDNN_EP_ENABLE_MIGRAPHX): ship it with the MIGraphX
+# runtime from the SDK it was built against, so a wheel install can use
+# gpu_backend=migraphx|auto without a separate MIGraphX install.
+set(_mgx_args)
+if(TARGET hipep_migraphx)
+  get_filename_component(_mgx_root "${migraphx_DIR}/../../.." ABSOLUTE)
+  list(APPEND _dll_args "--dll" "$<TARGET_FILE:hipep_migraphx>")
+  list(APPEND _mgx_args "--migraphx-dist" "${_mgx_root}")
+  list(APPEND _wheel_deps hipep_migraphx)
+endif()
+
 add_custom_target(wheel ALL
   # 1. Stage the package sources into the build dir (keep source tree clean).
   COMMAND ${CMAKE_COMMAND} -E copy_directory
@@ -83,6 +94,7 @@ add_custom_target(wheel ALL
           --dest "${_libs_dir}"
           --rocm-dist "${THEROCK_DIST}"
           ${_rocm_arch_args}
+          ${_mgx_args}
           --with-crt
   # 3. Build the wheel (PEP 517). Drop setuptools' build cache + egg-info first:
   #    they linger across runs and would re-pack stale (e.g. removed) artifacts.

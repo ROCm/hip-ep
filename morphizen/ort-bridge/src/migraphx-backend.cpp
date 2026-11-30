@@ -12,6 +12,16 @@
 #include <filesystem>
 #include <stdexcept>
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 // Directory holding the plugin; empty means the EP library's directory.
 DEF_ENV_PARAM_2(HIPDNN_EP_MIGRAPHX_PLUGIN_DIR, "", std::string)
 
@@ -42,6 +52,16 @@ const MigraphxPlugin *load_plugin(std::string &error) {
                                     : std::filesystem::u8path(dir)) /
                        "hipep_migraphx")
                           .u8string();
+#ifdef _WIN32
+    // Resolve the plugin's MIGraphX DLLs from its own directory: in a wheel
+    // install python.exe is elsewhere, so the plain LoadLibraryW inside
+    // Plugin::get would not find migraphx_c.dll. The module stays loaded and
+    // Plugin::get then finds it by path.
+    (void)LoadLibraryExW((std::filesystem::u8path(
+                              std::string(path.begin(), path.end())) += ".dll")
+                             .c_str(),
+                         nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+#endif
     auto *handle = Plugin::get(std::string(path.begin(), path.end()));
     if (handle == nullptr) {
       load_error = "MIGraphX backend plugin not found or not loadable at " +

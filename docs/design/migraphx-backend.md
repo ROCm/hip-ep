@@ -182,9 +182,10 @@ uses, so the MIGraphX runtime DLLs already in `gpu-test-package` match it.
 - **Accuracy and performance gates.** CI gates MIGraphX cosine >= 0.999
   against ORT CPU on its CNNs; the planned `allclose(atol=1e-3, rtol=1e-3)` and
   the 5% P50 target against standalone MIGraphX are reported, not enforced.
-- **Packaging**: shipping the plugin and MIGraphX runtime libraries in the
-  wheel, and a Linux CI build with `HIPDNN_EP_ENABLE_MIGRAPHX=ON` (Windows CI
-  builds and smoke-tests it; see section 8).
+- **Packaging**: the Windows wheel bundles `hipep_migraphx.dll` and the
+  MIGraphX runtime (`migraphx*.dll`, `migraphx-hiprtc-driver.exe`) from the SDK
+  the plugin was built against, next to `hipgpu.dll`; CI checks a wheel-only
+  install. The Linux wheel and a Linux CI build of the plugin are not done.
 - **Coexistence** of the HIP and MIGraphX runtimes (LLVM, COMGR) in one process
   is checked on Windows by the CI step in section 8; Linux is not yet checked.
 - **Unbound outputs.** When MIGraphX creates no `#output_N` parameter for an

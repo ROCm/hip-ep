@@ -498,6 +498,43 @@ jobs:
           Pop-Location
           exit $rc
 
+      # The hip-ep wheel alone must run the MIGraphX backend: it bundles
+      # hipep_migraphx.dll and the MIGraphX runtime next to hipgpu.dll. The
+      # gpu-test-package bin dir is deliberately not on PATH here.
+      - name: Run MIGraphX from the Python wheel
+        if: ${{ !inputs.docs_only && always() }}
+        timeout-minutes: 30
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $pkgRoot = "$PWD\gpu-test-package"
+          if (-not (Test-Path "$pkgRoot\bin\hipep_migraphx.dll")) {
+            Write-Host "[SKIP] MIGraphX plugin not built"
+            exit 0
+          }
+          $venv = "$PWD\mgx-wheel-venv"
+          if (Test-Path $venv) { Remove-Item $venv -Recurse -Force }
+          python -m venv $venv
+          $py = "$venv\Scripts\python.exe"
+          Push-Location "$PWD\wheelpkg\wheels"
+          & $py -m pip install --quiet (Get-Item onnxruntime_directml-*.whl).Name `
+            (Get-Item onnxruntime_ep_hip-*.whl).Name numpy psutil
+          $rc = $LASTEXITCODE
+          Pop-Location
+          if ($rc -ne 0) { Write-Host "[ERROR] wheel install failed"; exit 1 }
+          $libs = & $py -c "import onnxruntime_ep_amdgpu as p; print(list(p.__path__)[0])"
+          Write-Host "wheel libs: $libs"
+          foreach ($f in 'hipgpu.dll', 'hipep_migraphx.dll', 'migraphx_c.dll') {
+            if (-not (Test-Path "$libs\$f")) { Write-Host "[ERROR] $f missing from the wheel"; exit 1 }
+          }
+          Get-ChildItem "$libs\*migraphx*" | ForEach-Object { Write-Host "  $($_.Name)" }
+          & $py -u "$pkgRoot\models\migraphx_coexistence_check.py" --ep-lib "$libs\hipgpu.dll" `
+            --config "$pkgRoot\morphizen_config.json" --model "$pkgRoot\models\resnet50.onnx" `
+            --iterations 2 --loop migraphx `
+            --accuracy-models "$pkgRoot\models\resnet50_fp16.onnx"
+          exit $LASTEXITCODE
+
       - name: Run VLM benchmark (Python + C++ bin)
         if: ${{ !inputs.docs_only && always() }}
         timeout-minutes: 40
