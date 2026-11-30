@@ -41,8 +41,11 @@ static_assert(kMaxTopK <= 32, "qmoe_reduce_sorted_pairs_kernel tracks used "
                               "slots in a uint32_t mask");
 constexpr int kGemvTileN = 16;
 // 2-bit groups above this many rows take the WMMA16 tile: the GEMV decodes
-// the weights once per row, the tile once per group.
+// the weights once per row, the tile once per group. Where the tile overtakes
+// the GEMV depends on K: from 3 rows at short K, from 4 at K >= kU2LongK.
 constexpr int kU2GemvMaxRows = 2;
+constexpr int kU2GemvMaxRowsLongK = 3;
+constexpr int64_t kU2LongK = 2048;
 constexpr int64_t kTwoWindowMinRows = 512;
 
 constexpr int kGridBlockCandidates[] = {20, 40, 80, 160, 320, 640, 4096};
@@ -680,9 +683,11 @@ hipError_t get_ragged_resident_blocks(RaggedQueuePolicy policy,
   return hipErrorInvalidValue;
 }
 
-int ragged_gemv_max_rows(const RaggedTaskPolicyConfig& policy, int64_t bits) {
-  return bits == 2 ? std::min(policy.gemv_max_rows, kU2GemvMaxRows)
-                   : policy.gemv_max_rows;
+int ragged_gemv_max_rows(const RaggedTaskPolicyConfig& policy, int64_t bits,
+                         int64_t K) {
+  if (bits != 2) return policy.gemv_max_rows;
+  return std::min(policy.gemv_max_rows,
+                  K >= kU2LongK ? kU2GemvMaxRowsLongK : kU2GemvMaxRows);
 }
 
 hipError_t get_ragged_launch_config(int64_t total_rows, int64_t N,
@@ -934,9 +939,9 @@ extern "C" int hip_qmoe_ragged_matmul_nbits_get_launch_config(
 }
 
 extern "C" int hip_qmoe_ragged_matmul_nbits_get_task_kind(
-    int64_t is_fc1, int64_t bits, int64_t row_count, int32_t* policy_id,
-    int32_t* task_kind) {
-  if ((is_fc1 != 0 && is_fc1 != 1) || (bits != 2 && bits != 4) ||
+    int64_t is_fc1, int64_t bits, int64_t K, int64_t row_count,
+    int32_t* policy_id, int32_t* task_kind) {
+  if ((is_fc1 != 0 && is_fc1 != 1) || (bits != 2 && bits != 4) || K <= 0 ||
       row_count <= 0 || row_count > kRowsPerLargeGroup || !policy_id ||
       !task_kind) {
     return -1;
@@ -945,7 +950,7 @@ extern "C" int hip_qmoe_ragged_matmul_nbits_get_task_kind(
       is_fc1 ? get_ragged_fc1_task_policy() : get_ragged_fc2_task_policy();
   *policy_id = static_cast<int32_t>(policy.policy);
   *task_kind = select_ragged_task_kind(static_cast<int>(row_count),
-                                       ragged_gemv_max_rows(policy, bits),
+                                       ragged_gemv_max_rows(policy, bits, K),
                                        policy.wmma16_max_rows);
   return static_cast<int>(hipSuccess);
 }
@@ -1006,7 +1011,7 @@ extern "C" int hip_qmoe_ragged_matmul_nbits(
   const RaggedTaskPolicyConfig& task_policy = input_row_ids
                                                    ? get_ragged_fc1_task_policy()
                                                    : get_ragged_fc2_task_policy();
-  const int gemv_max_rows = ragged_gemv_max_rows(task_policy, bits);
+  const int gemv_max_rows = ragged_gemv_max_rows(task_policy, bits, K);
   err = bits == 2
             ? launch_ragged_by_policy<2>(
                   config.queue_policy, hip_stream, input, input_row_ids,

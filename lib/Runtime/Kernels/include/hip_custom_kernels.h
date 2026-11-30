@@ -3409,14 +3409,15 @@ HIP_KERNEL_API int hip_qmoe_ragged_matmul_nbits_get_launch_config(
 
 /* Query the process-latched stage policy's task kind for a row group.
  * is_fc1=1 selects the gather/FC1 policy and is_fc1=0 the contiguous/FC2
- * policy; bits (2 or 4) applies the 2-bit GEMV row limit. policy_id is P0..P3
- * and task_kind is GEMV=0, WMMA16=1, WMMA64=2. This internal query keeps the
- * standalone boundary/fallback test aligned with the exact selector used by
- * the production kernel.
+ * policy; bits (2 or 4) and K apply the 2-bit GEMV row limit, which depends on
+ * K. policy_id is P0..P3 and task_kind is GEMV=0, WMMA16=1, WMMA64=2. This
+ * internal query keeps the standalone boundary/fallback test aligned with the
+ * exact selector used by the production kernel.
  */
 HIP_KERNEL_API int hip_qmoe_ragged_matmul_nbits_get_task_kind(
     int64_t is_fc1,
     int64_t bits,
+    int64_t K,
     int64_t row_count,
     int32_t* policy_id,
     int32_t* task_kind);

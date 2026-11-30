@@ -538,11 +538,14 @@ const char* task_policy_name(int32_t policy_id) {
   return "unknown";
 }
 
+// Any K: the 4-bit task selector does not read it.
+constexpr int64_t kSelectorK = 64;
+
 std::string stage_policy_name(bool fc1) {
   int32_t policy_id = -1;
   int32_t task_kind = -1;
-  hip_qmoe_ragged_matmul_nbits_get_task_kind(fc1 ? 1 : 0, 4, 1, &policy_id,
-                                             &task_kind);
+  hip_qmoe_ragged_matmul_nbits_get_task_kind(fc1 ? 1 : 0, 4, kSelectorK, 1,
+                                             &policy_id, &task_kind);
   return task_policy_name(policy_id);
 }
 
@@ -551,14 +554,14 @@ std::string stage_policy_name(bool fc1) {
 // read back through the production selectors: the stage's task policy, the
 // queue policy, the grid, and the task kinds its row groups map to.
 std::string ragged_config(bool fc1, const std::vector<int32_t>& groups,
-                          int64_t total_rows, int64_t n) {
+                          int64_t total_rows, int64_t n, int64_t k) {
   static const char* const kKindNames[] = {"gemv", "wmma16", "wmma64"};
   bool used[3] = {false, false, false};
   for (size_t group = 0; group < groups.size() / 4; ++group) {
     int32_t policy_id = -1;
     int32_t task_kind = -1;
     if (hip_qmoe_ragged_matmul_nbits_get_task_kind(
-            fc1 ? 1 : 0, 4, groups[group * 4 + 2], &policy_id, &task_kind) ==
+            fc1 ? 1 : 0, 4, k, groups[group * 4 + 2], &policy_id, &task_kind) ==
             static_cast<int>(hipSuccess) &&
         task_kind >= kTaskGemv && task_kind <= kTaskWmma64) {
       used[task_kind] = true;
@@ -608,7 +611,7 @@ bool run_case(const Shape& shape, Routing routing, bool gather, bool use_bias,
               << " routing=" << routing_name(routing) << '\n';
     return false;
   }
-  result.row.config = ragged_config(gather, groups, shape.rows, shape.n);
+  result.row.config = ragged_config(gather, groups, shape.rows, shape.n, shape.k);
 
   const int input_rows = gather ? std::max(2, shape.rows / 2) : shape.rows;
   std::vector<__half> input(static_cast<size_t>(input_rows) * shape.k);
@@ -914,7 +917,7 @@ bool run_task_policy_case(bool fc1) {
     int32_t policy_id = -1;
     int32_t task_kind = -1;
     const int status = hip_qmoe_ragged_matmul_nbits_get_task_kind(
-        fc1 ? 1 : 0, 4, rows, &policy_id, &task_kind);
+        fc1 ? 1 : 0, 4, kSelectorK, rows, &policy_id, &task_kind);
     const int expected_kind =
         rows <= expected.gemv_max_rows
             ? kTaskGemv

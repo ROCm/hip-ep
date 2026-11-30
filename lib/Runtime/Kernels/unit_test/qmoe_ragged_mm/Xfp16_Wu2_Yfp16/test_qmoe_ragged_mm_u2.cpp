@@ -37,8 +37,9 @@ uint8_t packedValue(const std::vector<uint8_t> &weights, int kK, int expert,
 }
 
 // kRows covers each task of the ragged kernel for 2-bit groups: up to 2 rows
-// run the GEMV, up to 31 the 16-row WMMA tile (20 rows take two of them), more
-// the 64-row tile. A kK that is not a multiple of 32 exercises the K tail.
+// (3 at K >= 2048) run the GEMV, up to 31 the 16-row WMMA tile (20 rows take
+// two of them), more the 64-row tile. A kK that is not a multiple of 32
+// exercises the K tail.
 bool runCase(int kRows, int kK, bool gather, bool withZeroPoints) {
   const int kBlocks = (kK + kBlockSize - 1) / kBlockSize;
   const int rowBytes = (kK + 3) / 4;
@@ -154,8 +155,8 @@ bool runCase(int kRows, int kK, bool gather, bool withZeroPoints) {
 
 int main() {
   bool ok = true;
-  for (int rows : {2, 3, 20, 64})
-    for (int k : {96, 80})
+  for (int rows : {2, 3, 4, 20, 64})
+    for (int k : {96, 80, 2048})
       for (bool gather : {false, true})
         for (bool zeroPoints : {false, true})
           ok = runCase(rows, k, gather, zeroPoints) && ok;
