@@ -541,7 +541,7 @@ const char* task_policy_name(int32_t policy_id) {
 std::string stage_policy_name(bool fc1) {
   int32_t policy_id = -1;
   int32_t task_kind = -1;
-  hip_qmoe_ragged_matmul_nbits_get_task_kind(fc1 ? 1 : 0, 1, &policy_id,
+  hip_qmoe_ragged_matmul_nbits_get_task_kind(fc1 ? 1 : 0, 4, 1, &policy_id,
                                              &task_kind);
   return task_policy_name(policy_id);
 }
@@ -558,7 +558,7 @@ std::string ragged_config(bool fc1, const std::vector<int32_t>& groups,
     int32_t policy_id = -1;
     int32_t task_kind = -1;
     if (hip_qmoe_ragged_matmul_nbits_get_task_kind(
-            fc1 ? 1 : 0, groups[group * 4 + 2], &policy_id, &task_kind) ==
+            fc1 ? 1 : 0, 4, groups[group * 4 + 2], &policy_id, &task_kind) ==
             static_cast<int>(hipSuccess) &&
         task_kind >= kTaskGemv && task_kind <= kTaskWmma64) {
       used[task_kind] = true;
@@ -575,7 +575,7 @@ std::string ragged_config(bool fc1, const std::vector<int32_t>& groups,
   int32_t grid_blocks = 0;
   int64_t upper_tasks = 0;
   hip_qmoe_ragged_matmul_nbits_get_launch_config(
-      total_rows, n, &cu_count, &resident_blocks, &grid_blocks, &upper_tasks);
+      total_rows, n, 4, &cu_count, &resident_blocks, &grid_blocks, &upper_tasks);
   return "fixed:" + stage_policy_name(fc1) +
          " queue=" + expected_queue_policy().name +
          " grid=" + std::to_string(grid_blocks) + " tasks=" + tasks;
@@ -914,7 +914,7 @@ bool run_task_policy_case(bool fc1) {
     int32_t policy_id = -1;
     int32_t task_kind = -1;
     const int status = hip_qmoe_ragged_matmul_nbits_get_task_kind(
-        fc1 ? 1 : 0, rows, &policy_id, &task_kind);
+        fc1 ? 1 : 0, 4, rows, &policy_id, &task_kind);
     const int expected_kind =
         rows <= expected.gemv_max_rows
             ? kTaskGemv
@@ -990,7 +990,7 @@ bool run_launcher_grid_case() {
     int32_t grid_blocks = 0;
     int64_t upper_tasks = 0;
     const int status = hip_qmoe_ragged_matmul_nbits_get_launch_config(
-        shape.rows, shape.n, &cu_count, &resident_blocks, &grid_blocks,
+        shape.rows, shape.n, 4, &cu_count, &resident_blocks, &grid_blocks,
         &upper_tasks);
     const int64_t expected_tasks = shape.rows * ((shape.n + 63) / 64);
     const int64_t resident_capacity =

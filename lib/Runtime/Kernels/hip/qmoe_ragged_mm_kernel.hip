@@ -680,9 +680,14 @@ hipError_t get_ragged_resident_blocks(RaggedQueuePolicy policy,
   return hipErrorInvalidValue;
 }
 
+int ragged_gemv_max_rows(const RaggedTaskPolicyConfig& policy, int64_t bits) {
+  return bits == 2 ? std::min(policy.gemv_max_rows, kU2GemvMaxRows)
+                   : policy.gemv_max_rows;
+}
+
 hipError_t get_ragged_launch_config(int64_t total_rows, int64_t N,
-                                    RaggedLaunchConfig* config,
-                                    int64_t bits = 4) {
+                                    int64_t bits,
+                                    RaggedLaunchConfig* config) {
   if (!config || total_rows <= 0 || N <= 0) {
     return hipErrorInvalidValue;
   }
@@ -908,15 +913,16 @@ __global__ void __launch_bounds__(kReduceBlock) qmoe_reduce_sorted_pairs_kernel(
 } // namespace
 
 extern "C" int hip_qmoe_ragged_matmul_nbits_get_launch_config(
-    int64_t total_rows, int64_t N, int32_t* device_cu_count,
+    int64_t total_rows, int64_t N, int64_t bits, int32_t* device_cu_count,
     int32_t* resident_blocks_per_cu, int32_t* grid_blocks,
     int64_t* upper_tasks) {
-  if (!device_cu_count || !resident_blocks_per_cu || !grid_blocks ||
-      !upper_tasks) {
+  if ((bits != 2 && bits != 4) || !device_cu_count ||
+      !resident_blocks_per_cu || !grid_blocks || !upper_tasks) {
     return -1;
   }
   RaggedLaunchConfig config{};
-  const hipError_t err = get_ragged_launch_config(total_rows, N, &config);
+  const hipError_t err =
+      get_ragged_launch_config(total_rows, N, bits, &config);
   if (err != hipSuccess) {
     return static_cast<int>(err);
   }
@@ -928,18 +934,19 @@ extern "C" int hip_qmoe_ragged_matmul_nbits_get_launch_config(
 }
 
 extern "C" int hip_qmoe_ragged_matmul_nbits_get_task_kind(
-    int64_t is_fc1, int64_t row_count, int32_t* policy_id,
+    int64_t is_fc1, int64_t bits, int64_t row_count, int32_t* policy_id,
     int32_t* task_kind) {
-  if ((is_fc1 != 0 && is_fc1 != 1) || row_count <= 0 ||
-      row_count > kRowsPerLargeGroup || !policy_id || !task_kind) {
+  if ((is_fc1 != 0 && is_fc1 != 1) || (bits != 2 && bits != 4) ||
+      row_count <= 0 || row_count > kRowsPerLargeGroup || !policy_id ||
+      !task_kind) {
     return -1;
   }
   const RaggedTaskPolicyConfig& policy =
       is_fc1 ? get_ragged_fc1_task_policy() : get_ragged_fc2_task_policy();
   *policy_id = static_cast<int32_t>(policy.policy);
-  *task_kind = select_ragged_task_kind(
-      static_cast<int>(row_count), policy.gemv_max_rows,
-      policy.wmma16_max_rows);
+  *task_kind = select_ragged_task_kind(static_cast<int>(row_count),
+                                       ragged_gemv_max_rows(policy, bits),
+                                       policy.wmma16_max_rows);
   return static_cast<int>(hipSuccess);
 }
 
@@ -987,7 +994,7 @@ extern "C" int hip_qmoe_ragged_matmul_nbits(
   }
 
   RaggedLaunchConfig config{};
-  hipError_t err = get_ragged_launch_config(total_rows, N, &config, bits);
+  hipError_t err = get_ragged_launch_config(total_rows, N, bits, &config);
   if (err != hipSuccess) {
     fprintf(stderr,
             "[custom_kernels] hip_qmoe_ragged_matmul_nbits launch config "
@@ -999,19 +1006,19 @@ extern "C" int hip_qmoe_ragged_matmul_nbits(
   const RaggedTaskPolicyConfig& task_policy = input_row_ids
                                                    ? get_ragged_fc1_task_policy()
                                                    : get_ragged_fc2_task_policy();
+  const int gemv_max_rows = ragged_gemv_max_rows(task_policy, bits);
   err = bits == 2
             ? launch_ragged_by_policy<2>(
                   config.queue_policy, hip_stream, input, input_row_ids,
                   row_groups, row_group_count, queue_head, weights, scales,
                   zero_points_u8, bias, output, total_rows, num_experts, N, K,
-                  block_size, config.grid_blocks,
-                  std::min(task_policy.gemv_max_rows, kU2GemvMaxRows),
+                  block_size, config.grid_blocks, gemv_max_rows,
                   task_policy.wmma16_max_rows)
             : launch_ragged_by_policy<4>(
                   config.queue_policy, hip_stream, input, input_row_ids,
                   row_groups, row_group_count, queue_head, weights, scales,
                   zero_points_u8, bias, output, total_rows, num_experts, N, K,
-                  block_size, config.grid_blocks, task_policy.gemv_max_rows,
+                  block_size, config.grid_blocks, gemv_max_rows,
                   task_policy.wmma16_max_rows);
   if (err != hipSuccess) {
     fprintf(stderr,
