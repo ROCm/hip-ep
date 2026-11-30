@@ -229,11 +229,12 @@ TEST_F(MigraphxMockE2ETest, AutoKeepsHipForNonConvGraph) {
 /// MIGraphX, even for a convolution graph.
 TEST_F(MigraphxMockE2ETest, AutoWithEpContextStaysOnHip) {
   ScopedEnv outputs("MOCK_MGX_NUM_OUTPUTS", "1");
+  // ORT refuses to overwrite an existing context file, before GetCapability.
+  const fs::path ctx = fs::temp_directory_path() / "mgx_mock_auto_ctx.onnx";
+  fs::remove(ctx);
   auto options = Options("auto");
   options.AddConfigEntry("ep.context_enable", "1");
-  options.AddConfigEntry(
-      "ep.context_file_path",
-      (fs::temp_directory_path() / "mgx_mock_auto_ctx.onnx").string().c_str());
+  options.AddConfigEntry("ep.context_file_path", ctx.string().c_str());
   try {
     Open(model("two_layer_conv.onnx"), options);
   } catch (const Ort::Exception &) {

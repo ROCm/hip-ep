@@ -466,16 +466,26 @@ bool installSearchGenerators(llvm::orc::LLJIT &jit) {
 #endif
 
   std::string last_load_error;
+  // Try each name next to the EP first: in a pip install the libraries sit in
+  // the package directory, which is not on the loader's search path for a
+  // bare name. Then fall back to the bare name (PATH, LD_LIBRARY_PATH, rpath).
+  const std::string ep_dir = thisModuleDirectory();
+  auto tryLoad = [&](const std::string &lib) {
+    auto gen = llvm::orc::DynamicLibrarySearchGenerator::Load(lib.c_str(),
+                                                              global_prefix);
+    if (!gen) {
+      last_load_error = llvm::toString(gen.takeError());
+      return false;
+    }
+    jd.addGenerator(std::move(*gen));
+    return true;
+  };
   auto loadFirst = [&](llvm::ArrayRef<const char *> names) {
     for (const char *lib : names) {
-      auto gen =
-          llvm::orc::DynamicLibrarySearchGenerator::Load(lib, global_prefix);
-      if (!gen) {
-        last_load_error = llvm::toString(gen.takeError());
-        continue;
-      }
-      jd.addGenerator(std::move(*gen));
-      return true;
+      if (!ep_dir.empty() && tryLoad(ep_dir + "/" + lib))
+        return true;
+      if (tryLoad(lib))
+        return true;
     }
     return false;
   };
