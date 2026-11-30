@@ -4935,8 +4935,7 @@ def Hip_MlaAttentionOp : Hip_DpsOp_AutoReifyInfer<"mla_attention", "Output",
     `cache` is [B, 1, T, kv_lora_rank + qk_rope_dim] and holds exactly T
     valid rows unless `kv_seqlen` ([B] int64) is given: then the cache is a
     buffer whose first Tv = kv_seqlen[b] rows are valid (ONNX Attention's
-    nonpad_kv_seqlen) and T below means Tv. On wave64 devices decode needs
-    the same Tv for every batch.
+    nonpad_kv_seqlen) and T below means Tv.
 
     Query row i attends to cache rows 0 .. T - S + i.
 
@@ -5015,9 +5014,7 @@ def Hip_KvAttentionOp : Hip_DpsOp_AutoReifyInfer<"kv_attention", "Output",
     the first Tv = kv_seqlen[b] rows of batch b are valid and the remaining
     rows are not read; S <= Tv <= T. Query row i attends to rows
     0 .. Tv - S + i, so the queries are the last S of the Tv valid positions.
-    This is ONNX Attention with is_causal = 1 and nonpad_kv_seqlen. Where no
-    fused kernel applies (wave64 devices, other head dims) every batch needs
-    the same Tv.
+    This is ONNX Attention with is_causal = 1 and nonpad_kv_seqlen.
 
     Result per head: softmax(scale * Q_h K_h^T + causal mask) V_h.
 

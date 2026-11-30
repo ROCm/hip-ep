@@ -3434,32 +3434,27 @@ static bool attend_past_decomposed_forced() {
   return forced;
 }
 
-int gqa_attend_past(RuntimeState *state, hipStream_t stream, const void *query,
-                    const void *past_key, const void *past_value,
-                    const void *seqlens_k, void *output, int64_t B, int64_t sq,
-                    int64_t past_buf_seq, int64_t H, int64_t G, int64_t d,
-                    float scale, GqaGemmCache *gemm_cache) {
-  if (sq > past_buf_seq) {
-    fprintf(stderr, "gqa_attend_past: %lld queries exceed the %lld-row cache\n",
-            (long long)sq, (long long)past_buf_seq);
-    return -1;
-  }
-  const bool geometry_ok = sq == 1
-                               ? flash_decode_geometry_ok(H, G, d)
-                               : (d == 64 || d == 96 || d == 128 || d == 256);
-  if (geometry_ok && !hipdnn_device_is_wave64() &&
-      !attend_past_decomposed_forced())
+// One gqa_attend_past call on the fused kernels or the decomposed pipeline.
+// host_length is seqlens_k[0] when the caller has already read it (B == 1).
+static int attend_past_once(RuntimeState *state, hipStream_t stream, bool fused,
+                            const void *query, const void *past_key,
+                            const void *past_value, const void *seqlens_k,
+                            void *output, int64_t B, int64_t sq,
+                            int64_t past_buf_seq, int64_t H, int64_t G,
+                            int64_t d, float scale, GqaGemmCache *gemm_cache,
+                            std::optional<int32_t> host_length) {
+  if (fused)
     return gqa_forward_fused(
         state, stream, query, nullptr, nullptr, past_key, past_value, seqlens_k,
         nullptr, nullptr, output, nullptr, nullptr, B, sq, /*skv=*/0,
         past_buf_seq, H, G, d, scale, /*do_rotary=*/0, nullptr, nullptr,
-        KvCacheFormat::Fp16, nullptr, false, -1,
-        /*host_length=*/std::nullopt, /*key_bias=*/nullptr,
-        /*key_bias_batch=*/0, /*key_bias_len=*/0, /*reuse_past_kv=*/true);
+        KvCacheFormat::Fp16, nullptr, false, -1, host_length,
+        /*key_bias=*/nullptr, /*key_bias_batch=*/0, /*key_bias_len=*/0,
+        /*reuse_past_kv=*/true);
 
   // The fused kernels use RDNA-only WMMA intrinsics and cover fixed head
   // dims. The decomposed hipBLASLt pipeline reads the same cache in place on
-  // either wave size, with one valid length for the whole batch.
+  // either wave size.
   auto ltHandle =
       static_cast<hipblasLtHandle_t>(hipdnn_ep_state_get_hipblas_handle(state));
   if (!ltHandle || !gemm_cache) {
@@ -3480,9 +3475,60 @@ int gqa_attend_past(RuntimeState *state, hipStream_t stream, const void *query,
       past_buf_seq, H, G, d, scale, /*do_rotary=*/0,
       /*local_window_size=*/-1, /*no_causal=*/false,
       /*element_size_bytes=*/2, /*op_state_slot=*/-1, /*kv_bnsd=*/true,
-      /*reuse_past_kv=*/true, /*host_length=*/std::nullopt,
+      /*reuse_past_kv=*/true, host_length,
       /*attn_bias_sq=*/0, /*attn_bias_total=*/0, /*attn_bias_elem=*/0,
       gemm_cache);
+}
+
+int gqa_attend_past(RuntimeState *state, hipStream_t stream, const void *query,
+                    const void *past_key, const void *past_value,
+                    const void *seqlens_k, void *output, int64_t B, int64_t sq,
+                    int64_t past_buf_seq, int64_t H, int64_t G, int64_t d,
+                    float scale, GqaGemmCache *gemm_cache) {
+  if (sq > past_buf_seq) {
+    fprintf(stderr, "gqa_attend_past: %lld queries exceed the %lld-row cache\n",
+            (long long)sq, (long long)past_buf_seq);
+    return -1;
+  }
+  const bool geometry_ok = sq == 1
+                               ? flash_decode_geometry_ok(H, G, d)
+                               : (d == 64 || d == 96 || d == 128 || d == 256);
+  const bool fused = geometry_ok && !hipdnn_device_is_wave64() &&
+                     !attend_past_decomposed_forced();
+
+  // Fused decode reads each batch entry's length on the device. Fused prefill
+  // and the decomposed pipeline take one length per call, so a batch whose
+  // lengths differ attends one entry at a time.
+  if (B == 1 || !seqlens_k || (fused && sq == 1))
+    return attend_past_once(state, stream, fused, query, past_key, past_value,
+                            seqlens_k, output, B, sq, past_buf_seq, H, G, d,
+                            scale, gemm_cache, std::nullopt);
+  std::vector<int32_t> lens(static_cast<size_t>(B));
+  if (hipMemcpyAsync(lens.data(), seqlens_k, lens.size() * sizeof(int32_t),
+                     hipMemcpyDeviceToHost, stream) != hipSuccess ||
+      hipStreamSynchronize(stream) != hipSuccess) {
+    fprintf(stderr, "gqa_attend_past: could not read seqlens_k\n");
+    return -1;
+  }
+  if (std::all_of(lens.begin(), lens.end(),
+                  [&](int32_t len) { return len == lens[0]; }))
+    return attend_past_once(state, stream, fused, query, past_key, past_value,
+                            seqlens_k, output, B, sq, past_buf_seq, H, G, d,
+                            scale, gemm_cache, std::nullopt);
+  const size_t q_row = static_cast<size_t>(sq * H * d) * 2;
+  const size_t kv_row = static_cast<size_t>(G * past_buf_seq * d) * 2;
+  for (int64_t b = 0; b < B; ++b) {
+    const int rc = attend_past_once(
+        state, stream, fused, static_cast<const char *>(query) + b * q_row,
+        static_cast<const char *>(past_key) + b * kv_row,
+        static_cast<const char *>(past_value) + b * kv_row,
+        static_cast<const int32_t *>(seqlens_k) + b,
+        static_cast<char *>(output) + b * q_row, /*B=*/1, sq, past_buf_seq, H,
+        G, d, scale, gemm_cache, lens[static_cast<size_t>(b)]);
+    if (rc != 0)
+      return rc;
+  }
+  return 0;
 }
 
 int32_t gqa_read_seqlens_k(RuntimeState *state, hipStream_t stream,
@@ -3527,9 +3573,16 @@ int wrap_kv_attention(RuntimeState *state, int op_state_slot, void *query,
         return std::string(b);
       },
       state);
+  // main_graph drops this return value; inference_compute reports the device
+  // error flag after the stream sync instead.
+  auto finish = [&](int status) {
+    if (status != 0)
+      hipdnn_ep_state_set_error_flag(state, status);
+    return status;
+  };
   if (!state || !query || !key || !value || !output) {
     fprintf(stderr, "wrap_kv_attention: null state or argument\n");
-    return -1;
+    return finish(-1);
   }
   if (batch <= 0 || seq_len_q <= 0)
     return 0;
@@ -3538,21 +3591,21 @@ int wrap_kv_attention(RuntimeState *state, int op_state_slot, void *query,
             "wrap_kv_attention: key and value head dims differ (%lld vs "
             "%lld); the attention kernels need one head dim\n",
             (long long)key_dim, (long long)value_dim);
-    return -1;
+    return finish(-1);
   }
   auto stream = static_cast<hipStream_t>(hipdnn_ep_state_get_stream(state));
   if (!stream)
-    return -1;
+    return finish(-1);
   const void *seqlens = nullptr;
   if (kv_seqlen) {
     seqlens = gqa_seqlens_from_lengths(state, stream, kv_seqlen, batch);
     if (!seqlens)
-      return -1;
+      return finish(-1);
   }
-  return gqa_attend_past(state, stream, query, key, value, seqlens, output,
-                         batch, seq_len_q, kv_rows, num_heads, kv_num_heads,
-                         key_dim, scale,
-                         gqa_gemm_cache_for_slot(state, op_state_slot));
+  return finish(gqa_attend_past(state, stream, query, key, value, seqlens,
+                                output, batch, seq_len_q, kv_rows, num_heads,
+                                kv_num_heads, key_dim, scale,
+                                gqa_gemm_cache_for_slot(state, op_state_slot)));
 }
 
 // The pointer ABI does not encode dtype: only compiler-proven FP16 operands

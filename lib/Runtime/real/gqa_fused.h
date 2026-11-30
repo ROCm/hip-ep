@@ -25,8 +25,9 @@ GqaGemmCache *gqa_gemm_cache_for_slot(RuntimeState *state, int op_state_slot);
 // past_buf_seq rows are valid. Passing the same buffer as past_key and
 // past_value lets decode read V from the K cache. Runs the fused kernels where
 // they apply, else (wave64, other head dims) the decomposed hipBLASLt
-// pipeline, which needs gemm_cache and one valid length for every batch
-// entry. Returns 0 on success, -1 on failure.
+// pipeline, which needs gemm_cache. Batch entries with different lengths
+// attend one at a time, except in fused decode. Returns 0 on success, nonzero
+// on failure.
 int gqa_attend_past(RuntimeState *state, hipStream_t stream, const void *query,
                     const void *past_key, const void *past_value,
                     const void *seqlens_k, void *output, int64_t B, int64_t sq,

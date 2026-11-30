@@ -325,22 +325,13 @@ hipdnn_ep_op_state_construct_mla_attention(RuntimeState *state, int32_t slot) {
   return 0;
 }
 
-int wrap_mla_attention(RuntimeState *state, int op_state_slot, void *query,
-                       void *cache, void *k_b, void *v_b, void *k_b_scales,
-                       void *v_b_scales, void *kv_seqlen, void *output,
-                       int64_t num_heads, int64_t kv_lora_rank,
-                       int64_t qk_nope_dim, int64_t qk_rope_dim, int64_t v_dim,
-                       float scale, int64_t block_size, int64_t batch,
-                       int64_t seq_len_q, int64_t cache_seq) {
-  OP_PROFILE(
-      "mla",
-      [&] {
-        char b[64];
-        snprintf(b, sizeof(b), "b=%lld,sq=%lld,t=%lld", (long long)batch,
-                 (long long)seq_len_q, (long long)cache_seq);
-        return std::string(b);
-      },
-      state);
+static int mla_attention(RuntimeState *state, int op_state_slot, void *query,
+                         void *cache, void *k_b, void *v_b, void *k_b_scales,
+                         void *v_b_scales, void *kv_seqlen, void *output,
+                         int64_t num_heads, int64_t kv_lora_rank,
+                         int64_t qk_nope_dim, int64_t qk_rope_dim,
+                         int64_t v_dim, float scale, int64_t block_size,
+                         int64_t batch, int64_t seq_len_q, int64_t cache_seq) {
   const int64_t H = num_heads, L = kv_lora_rank, dn = qk_nope_dim,
                 R = qk_rope_dim, dv = v_dim, B = batch, S = seq_len_q,
                 T = cache_seq;
@@ -458,4 +449,31 @@ int wrap_mla_attention(RuntimeState *state, int op_state_slot, void *query,
       return -1;
   }
   return 0;
+}
+
+int wrap_mla_attention(RuntimeState *state, int op_state_slot, void *query,
+                       void *cache, void *k_b, void *v_b, void *k_b_scales,
+                       void *v_b_scales, void *kv_seqlen, void *output,
+                       int64_t num_heads, int64_t kv_lora_rank,
+                       int64_t qk_nope_dim, int64_t qk_rope_dim, int64_t v_dim,
+                       float scale, int64_t block_size, int64_t batch,
+                       int64_t seq_len_q, int64_t cache_seq) {
+  OP_PROFILE(
+      "mla",
+      [&] {
+        char b[64];
+        snprintf(b, sizeof(b), "b=%lld,sq=%lld,t=%lld", (long long)batch,
+                 (long long)seq_len_q, (long long)cache_seq);
+        return std::string(b);
+      },
+      state);
+  // main_graph drops this return value; inference_compute reports the device
+  // error flag after the stream sync instead.
+  const int status = mla_attention(
+      state, op_state_slot, query, cache, k_b, v_b, k_b_scales, v_b_scales,
+      kv_seqlen, output, num_heads, kv_lora_rank, qk_nope_dim, qk_rope_dim,
+      v_dim, scale, block_size, batch, seq_len_q, cache_seq);
+  if (status != 0)
+    hipdnn_ep_state_set_error_flag(state, status);
+  return status;
 }

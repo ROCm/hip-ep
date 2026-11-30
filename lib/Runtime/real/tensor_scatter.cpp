@@ -31,11 +31,18 @@ int wrap_tensor_scatter(RuntimeState *state, void *past, void *update,
         return std::string(b);
       },
       state);
+  // main_graph drops this return value; inference_compute reports the device
+  // error flag after the stream sync instead.
+  auto finish = [&](int status) {
+    if (status != 0)
+      hipdnn_ep_state_set_error_flag(state, status);
+    return status;
+  };
 
   if (!state || elem_bytes <= 0 || batch < 0 || outer < 0 || max_seq < 0 ||
       seq < 0 || inner < 0) {
     fprintf(stderr, "[REAL] wrap_tensor_scatter: invalid arguments\n");
-    return -1;
+    return finish(-1);
   }
   const size_t total_bytes = static_cast<size_t>(batch) * outer * max_seq *
                              inner * static_cast<size_t>(elem_bytes);
@@ -43,14 +50,14 @@ int wrap_tensor_scatter(RuntimeState *state, void *past, void *update,
     return 0;
   if (!past || !output) {
     fprintf(stderr, "[REAL] wrap_tensor_scatter: null past or output\n");
-    return -1;
+    return finish(-1);
   }
   if (!circular && seq > max_seq) {
     fprintf(stderr,
             "[REAL] wrap_tensor_scatter: %lld update rows exceed the %lld-row "
             "cache\n",
             (long long)seq, (long long)max_seq);
-    return -1;
+    return finish(-1);
   }
 
   hipStream_t stream =
@@ -59,22 +66,22 @@ int wrap_tensor_scatter(RuntimeState *state, void *past, void *update,
       hipMemcpyAsync(output, past, total_bytes, hipMemcpyDeviceToDevice,
                      stream) != hipSuccess) {
     fprintf(stderr, "[REAL] wrap_tensor_scatter: past copy failed\n");
-    return -1;
+    return finish(-1);
   }
   if (seq == 0)
     return 0;
   if (!update) {
     fprintf(stderr, "[REAL] wrap_tensor_scatter: null update for %lld rows\n",
             (long long)seq);
-    return -1;
+    return finish(-1);
   }
 
   RUNTIME_DEBUG_LOG("[REAL] wrap_tensor_scatter: b=%lld outer=%lld "
                     "max_seq=%lld seq=%lld inner=%lld in_place=%d\n",
                     (long long)batch, (long long)outer, (long long)max_seq,
                     (long long)seq, (long long)inner, past == output);
-  return hip_tensor_scatter(stream, output, update,
-                            static_cast<const int64_t *>(write_indices), batch,
-                            outer, max_seq, seq, inner * elem_bytes,
-                            static_cast<int>(circular));
+  return finish(hip_tensor_scatter(
+      stream, output, update, static_cast<const int64_t *>(write_indices),
+      batch, outer, max_seq, seq, inner * elem_bytes,
+      static_cast<int>(circular)));
 }
