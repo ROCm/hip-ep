@@ -211,10 +211,14 @@ uses, so the MIGraphX runtime DLLs already in `gpu-test-package` match it.
 - **Accuracy and performance gates.** CI gates MIGraphX cosine >= 0.999
   against ORT CPU on its CNNs; the planned `allclose(atol=1e-3, rtol=1e-3)` and
   the 5% P50 target against standalone MIGraphX are reported, not enforced.
-- **Packaging**: the Windows wheel bundles `hipep_migraphx.dll` and the
-  MIGraphX runtime (`migraphx*.dll`, `migraphx-hiprtc-driver.exe`) from the SDK
-  the plugin was built against, next to `hipgpu.dll`; CI checks a wheel-only
-  install. The Linux wheel and a Linux CI build of the plugin are not done.
+- **Packaging**: the Windows `onnxruntime_ep_hip` wheel ships
+  `hipep_migraphx.dll` next to `hipgpu.dll`, but not the MIGraphX runtime. The
+  runtime (`migraphx*.dll`) comes from the `onnxruntime_ep_amdgpu` umbrella
+  wheel, which installs into the same directory and is built from the same
+  MIGraphX SDK (`cmake/deps.txt`). With only the hip-ep wheel the plugin fails
+  to load: `auto` stays on HIP and `migraphx` claims nothing. CI checks the
+  two-wheel install. The Linux wheel and a Linux CI build of the plugin are
+  not done.
 - **Coexistence** of the HIP and MIGraphX runtimes (LLVM, COMGR) in one process
   is checked on Windows by the CI step in section 8; Linux is not yet checked.
 - **Unbound outputs.** When MIGraphX creates no `#output_N` parameter for an

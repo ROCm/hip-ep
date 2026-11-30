@@ -146,26 +146,6 @@ def _copy_rocm_runtime(dist: Path, archs: list, dest: Path) -> int:
     return 0
 
 
-# MIGraphX runtime the hipep_migraphx plugin loads from its own directory.
-MIGRAPHX_PATTERNS = ["migraphx*.dll", "migraphx-hiprtc-driver.exe"]
-
-
-def _copy_migraphx_runtime(dist: Path, dest: Path) -> int:
-    bin_dir = dist / "bin"
-    hits = sorted(
-        {p for pat in MIGRAPHX_PATTERNS for p in bin_dir.glob(pat) if p.is_file()}
-    )
-    if not any(p.name == "migraphx_c.dll" for p in hits):
-        print(
-            f"ERROR: --migraphx-dist has no bin/migraphx_c.dll: {dist}", file=sys.stderr
-        )
-        return 1
-    for p in hits:
-        shutil.copy2(p, dest / p.name)
-        print(f"  packaged MIGraphX runtime: {p.name}")
-    return 0
-
-
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument(
@@ -206,12 +186,6 @@ def main():
         "hip_custom_kernels.lib.",
     )
     ap.add_argument(
-        "--migraphx-dist",
-        metavar="PATH",
-        help="MIGraphX SDK the hipep_migraphx plugin was built against; its "
-        "runtime libraries are bundled next to the plugin.",
-    )
-    ap.add_argument(
         "--with-crt",
         action="store_true",
         help="Also copy MSVC/WinSDK CRT import libs (Windows).",
@@ -240,11 +214,6 @@ def main():
     rc = _copy_rocm_runtime(Path(args.rocm_dist), args.rocm_arch, dest)
     if rc:
         return rc
-
-    if args.migraphx_dist:
-        rc = _copy_migraphx_runtime(Path(args.migraphx_dist), dest)
-        if rc:
-            return rc
 
     if args.with_crt:
         _copy_crt_libs(dest)
