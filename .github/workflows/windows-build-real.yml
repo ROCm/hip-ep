@@ -268,7 +268,8 @@ jobs:
             --output-dir staging/models
           cp backend-mlir-compiler/test/migraphx_coexistence_check.py \
              backend-mlir-compiler/test/migraphx_ci_helpers.ps1 \
-             backend-mlir-compiler/test/fetch_physical_ai_standins.py staging/models/
+             backend-mlir-compiler/test/fetch_physical_ai_standins.py \
+             backend-mlir-compiler/test/compare_detections.py staging/models/
 
           # ---------------------------------------------------------------
           # Package MSVC/WinSDK release CRT import libraries for lld-link.

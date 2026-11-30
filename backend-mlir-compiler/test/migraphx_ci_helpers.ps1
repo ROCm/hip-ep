@@ -7,12 +7,19 @@
 # Dot-source after setting $models (model directory) and changing into the
 # gpu-test-package bin directory.
 
+# hip-onnx-runner input arguments: the files in $models\<name>_inputs when
+# present, otherwise random inputs with a fixed seed.
+function Get-RunnerInputs($name) {
+  if (Test-Path "$models\${name}_inputs") { return @('-i', "$models\${name}_inputs") }
+  return @('-s', '42')
+}
+
 # Runs $name on the EP with gpu_backend=$backend; returns $true when
 # it succeeded and the routing log names $expect (a regex). Dumps outputs to
 # <name>_<backend>_o_dump; the routing line is left in $lastRoute.
 function Invoke-Ep($name, $backend, $expect) {
   Remove-Item -Recurse -Force "${name}_o_dump", "${name}_${backend}_o_dump" -ErrorAction SilentlyContinue
-  $log = & .\hip-onnx-runner.exe -m "$models\$name.onnx" -d 2 -s 42 --log-level 1 `
+  $log = & .\hip-onnx-runner.exe -m "$models\$name.onnx" -d 2 @(Get-RunnerInputs $name) --log-level 1 `
     --provider-options "gpu_backend=$backend" 2>&1 | Out-String
   $rc = $LASTEXITCODE
   $route = $log -split "`n" | Select-String 'hip-ep backend=' | Select-Object -First 1

@@ -22,6 +22,10 @@ CenterPoint and DeepSORT have no public ONNX export. Output shapes were read
 from an ORT CPU run at the fixed input shape. Files already present are kept,
 so a persistent --output-dir acts as a cache.
 
+yolov10n also gets a real image input (<name>_inputs/, hip-onnx-runner -i):
+with random pixels its top-300 scores are near-ties and the row order of the
+output is arbitrary, so it is compared by detections (compare_detections.py).
+
 Usage:
     python fetch_physical_ai_standins.py --output-dir pai-models
 """
@@ -81,6 +85,26 @@ MODELS = {
 }
 
 
+# name: (input name, square side) for models fed a real image.
+IMAGE = "https://raw.githubusercontent.com/ultralytics/ultralytics/main/ultralytics/assets/bus.jpg"
+IMAGE_INPUTS = {"yolov10n": ("images", 640)}
+
+
+def write_image_input(out_dir, name, input_name, side):
+    import numpy as np
+    from PIL import Image
+
+    img_path = os.path.join(out_dir, "bus.jpg")
+    download(IMAGE, img_path)
+    img = Image.open(img_path).convert("RGB").resize((side, side))
+    x = (np.asarray(img, dtype=np.float32) / 255.0).transpose(2, 0, 1)[None]
+    in_dir = os.path.join(out_dir, f"{name}_inputs")
+    os.makedirs(in_dir, exist_ok=True)
+    np.ascontiguousarray(x).tofile(
+        os.path.join(in_dir, f"input_0_{input_name}_fp32.bin")
+    )
+
+
 def download(url, path):
     if os.path.exists(path):
         return
@@ -108,6 +132,8 @@ def main():
     os.makedirs(args.output_dir, exist_ok=True)
     for name, (url, in_shape, out_shapes, extra) in MODELS.items():
         path = os.path.join(args.output_dir, f"{name}.onnx")
+        if name in IMAGE_INPUTS:
+            write_image_input(args.output_dir, name, *IMAGE_INPUTS[name])
         if os.path.exists(path):
             print(f"[{name}] cached")
             continue

@@ -683,7 +683,7 @@ jobs:
           }
           $venv = "$PWD\pai-venv"
           if (-not (Test-Path "$venv\Scripts\python.exe")) { python -m venv $venv }
-          & "$venv\Scripts\python.exe" -m pip install --quiet onnx
+          & "$venv\Scripts\python.exe" -m pip install --quiet onnx numpy pillow
           $models = "${{ runner.workspace }}\pai-models"
           & "$venv\Scripts\python.exe" -u "$pkgRoot\models\fetch_physical_ai_standins.py" --output-dir $models
           if ($LASTEXITCODE -ne 0) { Write-Host "[ERROR] model download failed"; exit 1 }
@@ -696,7 +696,7 @@ jobs:
           $rows = @()
           foreach ($name in 'effnetv2_s', 'hrnet_w64', 'yolov10n', 'clip_vit_b16_vision', 'deeplabv3_mobilevit_s', 'sam2_hiera_tiny_encoder') {
             Remove-Item -Recurse -Force "${name}_cpu_o_dump" -ErrorAction SilentlyContinue
-            & .\hip-onnx-runner.exe -m "$models\$name.onnx" -d 2 -s 42 -n | Out-Null
+            & .\hip-onnx-runner.exe -m "$models\$name.onnx" -d 2 @(Get-RunnerInputs $name) -n | Out-Null
             if ($LASTEXITCODE -ne 0) { Write-Host "[ERROR] $name CPU reference run failed"; $failed = 1; continue }
             foreach ($backend in 'auto', 'migraphx', 'hip') {
               $expect = if ($backend -eq 'auto') { '(hip|migraphx)' } else { $backend }
@@ -707,13 +707,22 @@ jobs:
               }
               $ran = [regex]::Match($lastRoute, 'backend=(\S+)').Groups[1].Value
               $rule = [regex]::Match($lastRoute, 'rule=(\S+)').Groups[1].Value
-              $r = Compare-Dump "${name}_${backend}_o_dump" "${name}_cpu_o_dump"
+              if ($name -eq 'yolov10n') {
+                # Detector output rows are ordered by score; compare detections.
+                $det = & "$venv\Scripts\python.exe" "$pkgRoot\models\compare_detections.py" "${name}_${backend}_o_dump" "${name}_cpu_o_dump"
+                $ok = $LASTEXITCODE -eq 0
+                Write-Host "  $name ${backend}: $det"
+                $r = [pscustomobject]@{ Cos = $(if ($ok) { 'detections match' } else { 'detections differ' }); MaxAbs = '' }
+              } else {
+                $r = Compare-Dump "${name}_${backend}_o_dump" "${name}_cpu_o_dump"
+                $ok = $r.Cos -ge 0.999
+              }
               $rows += [pscustomobject]@{ Model = $name; Requested = $backend; Ran = $ran; Rule = $rule; Cosine = $r.Cos; MaxAbs = $r.MaxAbs; P50ms = (Measure-P50 $name $backend) }
-              if ($backend -eq 'auto' -and -not ($r.Cos -ge 0.999)) { Write-Host "[ERROR] $name auto cosine $($r.Cos) < 0.999"; $failed = 1 }
+              if ($backend -eq 'auto' -and -not $ok) { Write-Host "[ERROR] $name auto output does not match ORT CPU"; $failed = 1 }
             }
           }
           Pop-Location
-          Write-Host "=== Physical AI stand-ins (vs ORT CPU; gate: auto runs with cosine >= 0.999) ==="
+          Write-Host "=== Physical AI stand-ins (vs ORT CPU; gate: auto runs and matches: cosine >= 0.999, detections for yolov10n) ==="
           $rows | Format-Table -AutoSize | Out-String -Width 220 | Write-Host
           exit $failed
 
