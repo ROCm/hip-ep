@@ -193,10 +193,11 @@ mlir::LogicalResult lowerNonpadAttention(
   mlir::Value key = toBnsh(op->getOperand(1), *dk);
   mlir::Value value = toBnsh(op->getOperand(2), *dv);
 
+  // ONNX's scale has no default value: only an absent attribute means
+  // 1/sqrt(dk), an explicit 0 zeroes the scores.
   float scale = 1.0f / std::sqrt(static_cast<float>(*dk));
   if (auto attr = op->getAttrOfType<mlir::FloatAttr>("scale"))
-    if (attr.getValueAsDouble() != 0.0)
-      scale = static_cast<float>(attr.getValueAsDouble());
+    scale = static_cast<float>(attr.getValueAsDouble());
 
   mlir::RankedTensorType outType = resultType;
   if (rank4)

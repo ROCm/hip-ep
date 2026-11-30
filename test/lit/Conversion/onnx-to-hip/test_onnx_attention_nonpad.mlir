@@ -9,7 +9,8 @@
 //   - rank-3 K/V [B, T, G * d] are split into heads and transposed to BNSH,
 //   - rank-4 K/V pass through; a rank-4 Q is flattened to [B, S, H * d] and
 //     the output mapped back,
-//   - without a scale attribute the scale is 1 / sqrt(d).
+//   - without a scale attribute the scale is 1 / sqrt(d); an explicit 0 is
+//     kept.
 // Each negative case keeps the onnx.Attention, since hip.kv_attention can
 // not express it:
 //   - is_causal = 0,
@@ -64,6 +65,25 @@ module {
     %none = "onnx.NoValue"() {value} : () -> none
     %y = "onnx.Attention"(%q, %k, %v, %none, %none, %none, %len)
         {is_causal = 1 : si64, scale = 1.250000e-01 : f32}
+        : (tensor<1x8x?x128xf16>, tensor<1x2x256x128xf16>, tensor<1x2x256x128xf16>, none, none, none, tensor<1xi64>)
+        -> tensor<1x8x?x128xf16>
+    return %y : tensor<1x8x?x128xf16>
+  }
+}
+
+// -----
+
+// ===== an explicit scale = 0 is kept =====
+module {
+  func.func @main_graph(%q: tensor<1x8x?x128xf16>, %k: tensor<1x2x256x128xf16>,
+                        %v: tensor<1x2x256x128xf16>, %len: tensor<1xi64>)
+      -> tensor<1x8x?x128xf16> {
+    // CHECK-LABEL: func.func @main_graph
+    // CHECK: hip.kv_attention
+    // CHECK-SAME: {kv_num_heads = 2 : i64, num_heads = 8 : i64, scale = 0.000000e+00 : f32}
+    %none = "onnx.NoValue"() {value} : () -> none
+    %y = "onnx.Attention"(%q, %k, %v, %none, %none, %none, %len)
+        {is_causal = 1 : si64, scale = 0.000000e+00 : f32}
         : (tensor<1x8x?x128xf16>, tensor<1x2x256x128xf16>, tensor<1x2x256x128xf16>, none, none, none, tensor<1xi64>)
         -> tensor<1x8x?x128xf16>
     return %y : tensor<1x8x?x128xf16>
