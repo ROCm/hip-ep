@@ -365,13 +365,23 @@ int wrap_qmoe(RuntimeState *state, const void *input, const void *router_probs,
         hidden_size % block_size == 0 && inter_size % block_size == 0;
     if (dp4a_u2) {
       OP_ROCTX_MARK("hip_ep.op.qmoe.decode.dp4a_u2");
-      HIP_CHECK(hip_qmoe_decode_fused_dp4a_u2(
-          stream, input, d_expert_indices, d_expert_weights, fc1_weights,
-          fc1_scales, fc1_zero_points, fc1_bias, fc2_weights, fc2_scales,
-          fc2_zero_points, fc2_bias, d_fc2_buf, d_act_buf, output, d_a_qb_in,
-          d_a_scale_in, d_a_sum_in, d_a_qb_mid, d_a_scale_mid, d_a_sum_mid,
-          hidden_size, inter_size, k, block_size, activation_alpha,
-          activation_beta, swiglu_limit, num_tokens));
+      // HIPDNN_EP_QMOE_BURST=0 gives each token its own launches, as on the
+      // 4-bit path.
+      const int64_t step = hipdnn_ep_qmoe_burst_enabled() ? num_tokens : 1;
+      for (int64_t t = 0; t < num_tokens; t += step) {
+        HIP_CHECK(hip_qmoe_decode_fused_dp4a_u2(
+            stream,
+            static_cast<const char *>(input) + t * hidden_size * elem_size,
+            static_cast<const char *>(d_expert_indices) +
+                t * k * sizeof(int32_t),
+            static_cast<const char *>(d_expert_weights) + t * k * elem_size,
+            fc1_weights, fc1_scales, fc1_zero_points, fc1_bias, fc2_weights,
+            fc2_scales, fc2_zero_points, fc2_bias, d_fc2_buf, d_act_buf,
+            static_cast<char *>(output) + t * hidden_size * elem_size,
+            d_a_qb_in, d_a_scale_in, d_a_sum_in, d_a_qb_mid, d_a_scale_mid,
+            d_a_sum_mid, hidden_size, inter_size, k, block_size,
+            activation_alpha, activation_beta, swiglu_limit, step));
+      }
       return 0;
     }
     // W4A8 dp4a decode variant (env-gated). Requires fp16 and 32-aligned
