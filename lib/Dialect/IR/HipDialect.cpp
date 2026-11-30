@@ -4921,8 +4921,12 @@ LogicalResult MlaAttentionOp::verify() {
   if (dv != nope + rope)
     return emitOpError("v_dim must equal qk_nope_dim + qk_rope_dim (prefill "
                        "attends with one head dim)");
-  if (block < 0 || (block > 0 && lat % block != 0))
-    return emitOpError("block_size must be 0 or divide kv_lora_rank");
+  if (block < 0 ||
+      (block > 0 &&
+       (block < 16 || !llvm::isPowerOf2_64(static_cast<uint64_t>(block)) ||
+        lat % block != 0)))
+    return emitOpError("block_size must be 0 or a power of two >= 16 that "
+                       "divides kv_lora_rank");
 
   auto lastDimIs = [](Value v, int64_t rank, int64_t want) {
     auto t = cast<ShapedType>(v.getType());
@@ -4932,7 +4936,9 @@ LogicalResult MlaAttentionOp::verify() {
   if (!lastDimIs(getQuery(), 3, heads * (nope + rope)))
     return emitOpError("query must be [B, S, num_heads * (qk_nope_dim + "
                        "qk_rope_dim)]");
-  if (!lastDimIs(getCache(), 4, lat + rope))
+  auto cacheType = cast<ShapedType>(getCache().getType());
+  if (!lastDimIs(getCache(), 4, lat + rope) || cacheType.isDynamicDim(1) ||
+      cacheType.getDimSize(1) != 1)
     return emitOpError("cache must be [B, 1, T, kv_lora_rank + qk_rope_dim]");
   if (!lastDimIs(getOutput(), 3, heads * dv))
     return emitOpError("output must be [B, S, num_heads * v_dim]");
@@ -4968,6 +4974,15 @@ LogicalResult MlaAttentionOp::verify() {
     return emitOpError("k_b/v_b must be fp16 [kv_lora_rank, num_heads * dim] "
                        "or int4-packed [num_heads * dim, kv_lora_rank / "
                        "block_size, block_size / 2]");
+  auto scalesOk = [&](Value s, int64_t n) {
+    auto t = cast<ShapedType>(s.getType());
+    return t.hasStaticShape() &&
+           t.getNumElements() == heads * n * (lat / block);
+  };
+  if (quantized &&
+      (!scalesOk(getKBScales(), nope) || !scalesOk(getVBScales(), dv)))
+    return emitOpError("k_b_scales/v_b_scales must hold num_heads * dim * "
+                       "(kv_lora_rank / block_size) elements");
   return success();
 }
 

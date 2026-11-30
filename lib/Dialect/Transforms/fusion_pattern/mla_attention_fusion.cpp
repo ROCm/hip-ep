@@ -205,7 +205,8 @@ std::optional<Projection> matchProjection(Value out, Value c, int64_t lat,
   const auto block = static_cast<int64_t>(nbits.getBlockSize());
   if (static_cast<int64_t>(nbits.getK()) != lat ||
       static_cast<int64_t>(nbits.getN()) != n || nbits.getBits() != 4 ||
-      nbits.getScaleElemSize() != 2 || block < 16 || lat % block != 0)
+      nbits.getScaleElemSize() != 2 || block < 16 ||
+      !llvm::isPowerOf2_64(static_cast<uint64_t>(block)) || lat % block != 0)
     return std::nullopt;
   Value w = nbits.getB(), s = nbits.getScales();
   RankedTensorType wt = rankedType(w), st = rankedType(s);
