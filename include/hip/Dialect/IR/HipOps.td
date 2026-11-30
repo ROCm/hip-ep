@@ -1993,7 +1993,8 @@ def Hip_HyperConnectionPostMixNormOp : Hip_DpsOp_AutoReify<
     Calls with at most 64 (row, branch) pairs and hidden <= 4096, as at
     decode, reduce the sum of squares in a 1024-thread block; larger calls
     use 256 threads. The reduction order differs, so `normed` for a given
-    row may differ by one fp16 ulp depending on how many rows the call has.
+    row may differ by one fp16 ulp (fp32: a few ulps) depending on how many
+    rows the call has. `residual` does not depend on it.
 
     Optional quantized copy of `normed` over its flattened (branches * hidden)
     row (0 or 2 buffers in `quant_outputs`), with the layout and contract of

@@ -1763,8 +1763,8 @@ __global__ void gemv_evict_read_kernel(const uint4* __restrict__ buf, size_t n,
 
 // Eviction by reading: the cache is left holding clean lines, so the timed
 // launch's misses do not first write back the dirty lines a memset leaves.
-// Memset eviction misranked grouped configs: Phi-4's q/k/v timed a config 13%
-// faster than its seed that then ran 46% slower inside the model.
+// With memset eviction a grouped config could time faster than its seed and
+// then run slower inside the model.
 static void* gemvEvictReadAlloc(hipStream_t stream) {
     void* p = gemvEvictAlloc();
     if (p) (void)hipMemsetAsync(p, 0, kGemvEvictBytes, stream);
@@ -3170,9 +3170,8 @@ extern "C" int hip_matmul_nbits_dp4a(
  *
  * The launch config is timed on the grouped kernel itself, per group shape
  * (getOrTuneDp4aGroupConfig). Borrowing a segment's single-weight config is
- * not safe: DeepSeek-R1-Distill-Llama-70B's gate/up (N=28672, K=8192) inherits
- * 1024x8, whose SiLU form (4 columns of each weight per block) ran its 80
- * layers ~6 ms per token slower than the two separate GEMVs on gfx1151.
+ * not safe: the SiLU form of a wide config computes columns of both weights
+ * per block and can run slower than the two separate GEMVs it replaces.
  * ----------------------------------------------------------------------- */
 
 struct Dp4aGroupArgs {
@@ -3415,9 +3414,10 @@ static void launchDp4aGroup(int config_id, int epilogue, hipStream_t stream,
             config_id, stream, a_qb, a_sc, g, K, bs);
 }
 
-// {epilogue, has_zp, N0, N1, N2 (0 when absent), K, block_size}. A model has a
-// few group shapes, and the lookup runs on every grouped launch, so this is a
-// linear scan over trivially comparable keys rather than a string-keyed map.
+// {epilogue, has_zp, N0, N1, N2, N3 (0 when absent), K, block_size}. A model
+// has a few group shapes, and the lookup runs on every grouped launch, so this
+// is a linear scan over trivially comparable keys rather than a string-keyed
+// map.
 using Dp4aGroupKey = std::array<int64_t, 8>;
 static std::vector<std::pair<Dp4aGroupKey, int>> dp4a_group_cache;
 static std::mutex dp4a_group_tune_mutex;
@@ -3435,21 +3435,21 @@ static const int* findDp4aGroupConfig(const Dp4aGroupKey& key) {
 // group shapes, and decode measured slower on the seed alone than on the timed
 // pick. Another config replaces the seed only when at least 5% faster, so a
 // shape whose candidates time within noise keeps the same config, and the same
-// summation order, from run to run. Segment order follows the graph, and
-// seeding from a narrow k_proj left Llama-3.1-8B's q/k/v (1024+4096+1024) on
-// 32x2 at 0.0997 ms, under the tuning floor, where the q_proj config 128x2
-// runs it in 0.054 ms.
+// summation order, from run to run. Segment order follows the graph, so the
+// seed is the widest segment's rather than the first's: a narrow first
+// segment's config can leave the whole group slow yet under the 0.1 ms
+// floor below, where no candidate is timed.
 //
 // How it times matters more than what it times; each rule below was a
 // misranking measured in the model:
 //  - Cold, as at decode, but evicted by reading (gemvEvictRead), not memset.
 //  - Interleaved: every round times each candidate once from a rotating start,
 //    and a candidate scores its median round. Timed in back-to-back sweeps,
-//    one kernel came out 9% apart under two config ids.
+//    one kernel ranked differently under two config ids.
 //  - Configs that compile to the same kernel are timed once (the SiLU form
 //    halves tile_n, so tile_n 1 and 2 coincide).
 //  - On a private stream: recording timing events on the inference stream
-//    slowed every later decode step of Phi-3.5-mini by ~1%.
+//    slowed every later decode step.
 //  - Groups whose seed runs under 0.1 ms keep it: there the Windows event
 //    timer's noise is comparable to the differences being ranked.
 static int getOrTuneDp4aGroupConfig(hipStream_t stream, const int8_t* a_qb,
