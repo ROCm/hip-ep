@@ -677,9 +677,7 @@ def _write_skipped_result(args, spec: dict, results_dir: Path, reason: str) -> N
         "model": args.model,
         "hf_repo": spec["hf_repo"] or STAGED_SOURCE,
         "revision": spec["revision"] or STAGED_SOURCE,
-        "framework_commit": _framework_commit(
-            _paths(args, args.model)["framework"]
-        ),
+        "framework_commit": _framework_commit(_paths(args, args.model)["framework"]),
         "test": spec["test"],
         "ep": "hip",
         "variant": str(_sweep_entry(spec)),
