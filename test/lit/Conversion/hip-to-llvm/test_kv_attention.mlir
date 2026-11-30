@@ -168,6 +168,71 @@ func.func @pool_lengths(%ctx: !hip.context, %q: memref<1x4x384xf16, 1>,
 
 // -----
 
+// Calls that may run more than once per Compute get no key (-1): those in a
+// function something references and those in a loop.
+func.func private @body(%ctx: !hip.context, %q: memref<1x4x384xf16, 1>,
+    %k: memref<1x2x64x96xf16, 1>, %v: memref<1x2x64x96xf16, 1>,
+    %l: memref<1xi64, 1>, %out: memref<1x4x384xf16, 1>) {
+  hip.kv_attention(%ctx)
+      ins(%q, %k, %v : memref<1x4x384xf16, 1>, memref<1x2x64x96xf16, 1>,
+          memref<1x2x64x96xf16, 1>)
+      kv_seqlen(%l : memref<1xi64, 1>) outs(%out : memref<1x4x384xf16, 1>)
+      {num_heads = 4 : i64, kv_num_heads = 2 : i64, scale = 0.102 : f32}
+  return
+}
+
+func.func @caller(%ctx: !hip.context, %q: memref<1x4x384xf16, 1>,
+    %k: memref<1x2x64x96xf16, 1>, %v: memref<1x2x64x96xf16, 1>,
+    %l: memref<1xi64, 1>, %out: memref<1x4x384xf16, 1>) {
+  hip.kv_attention(%ctx)
+      ins(%q, %k, %v : memref<1x4x384xf16, 1>, memref<1x2x64x96xf16, 1>,
+          memref<1x2x64x96xf16, 1>)
+      kv_seqlen(%l : memref<1xi64, 1>) outs(%out : memref<1x4x384xf16, 1>)
+      {num_heads = 4 : i64, kv_num_heads = 2 : i64, scale = 0.102 : f32}
+  func.call @body(%ctx, %q, %k, %v, %l, %out)
+      : (!hip.context, memref<1x4x384xf16, 1>, memref<1x2x64x96xf16, 1>,
+         memref<1x2x64x96xf16, 1>, memref<1xi64, 1>,
+         memref<1x4x384xf16, 1>) -> ()
+  return
+}
+
+func.func @looped(%ctx: !hip.context, %q: memref<1x4x384xf16, 1>,
+    %k: memref<1x2x64x96xf16, 1>, %v: memref<1x2x64x96xf16, 1>,
+    %l: memref<1xi64, 1>, %out: memref<1x4x384xf16, 1>, %n: index) {
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  cf.br ^loop(%c0 : index)
+^loop(%i: index):
+  hip.kv_attention(%ctx)
+      ins(%q, %k, %v : memref<1x4x384xf16, 1>, memref<1x2x64x96xf16, 1>,
+          memref<1x2x64x96xf16, 1>)
+      kv_seqlen(%l : memref<1xi64, 1>) outs(%out : memref<1x4x384xf16, 1>)
+      {num_heads = 4 : i64, kv_num_heads = 2 : i64, scale = 0.102 : f32}
+  %next = arith.addi %i, %c1 : index
+  %done = arith.cmpi eq, %next, %n : index
+  cf.cond_br %done, ^exit, ^loop(%next : index)
+^exit:
+  return
+}
+
+// CHECK-LABEL: @body(
+// CHECK: llvm.mlir.constant(96 : i64) : i64
+// CHECK-NEXT: llvm.mlir.constant(96 : i64) : i64
+// CHECK-NEXT: llvm.mlir.constant(-1 : i32) : i32
+// CHECK-NEXT: llvm.call @wrap_kv_attention
+// CHECK-LABEL: llvm.func @caller(
+// CHECK: llvm.mlir.constant(96 : i64) : i64
+// CHECK-NEXT: llvm.mlir.constant(96 : i64) : i64
+// CHECK-NEXT: llvm.mlir.constant(0 : i32) : i32
+// CHECK-NEXT: llvm.call @wrap_kv_attention
+// CHECK-LABEL: llvm.func @looped(
+// CHECK: llvm.mlir.constant(96 : i64) : i64
+// CHECK-NEXT: llvm.mlir.constant(96 : i64) : i64
+// CHECK-NEXT: llvm.mlir.constant(-1 : i32) : i32
+// CHECK-NEXT: llvm.call @wrap_kv_attention
+
+// -----
+
 func.func @split_head_dims(%ctx: !hip.context, %q: memref<1x1x1536xf16, 1>,
     %k: memref<1x8x16x192xf16, 1>, %v: memref<1x8x16x128xf16, 1>,
     %out: memref<1x1x1024xf16, 1>) {

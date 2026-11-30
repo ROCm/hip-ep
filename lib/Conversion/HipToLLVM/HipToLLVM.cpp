@@ -12,6 +12,7 @@
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/Dialect.h"
+#include "mlir/IR/SymbolTable.h"
 #include "mlir/Interfaces/FunctionInterfaces.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/Interfaces/ViewLikeInterface.h"
@@ -232,7 +233,9 @@ private:
 // between may write it, so the runtime can reuse the lengths it read on the
 // host for the first call. The runtime cannot tell this from the address:
 // memory planning may put a later length tensor where an earlier one was.
-// Calls inside regions get a key of their own.
+// Only straight-line code of a function nothing references runs once per
+// Compute; calls in loops, other regions and outlined Loop, Scan or If
+// bodies get no key, so the runtime reads their lengths every time.
 static DenseMap<Operation *, int32_t> collectKvSeqlenKeys(ModuleOp module) {
   auto lengthsOf = [](Operation *op) -> Value {
     if (auto kv = dyn_cast<KvAttentionOp>(op))
@@ -275,25 +278,22 @@ static DenseMap<Operation *, int32_t> collectKvSeqlenKeys(ModuleOp module) {
         .wasInterrupted();
   };
   module.walk([&](FunctionOpInterface func) {
-    for (Block &block : func.getFunctionBody()) {
-      // Lengths read since their last possible write, with their key.
-      llvm::MapVector<Value, std::pair<int32_t, DenseSet<Value>>> live;
-      for (Operation &op : block) {
-        for (Region &region : op.getRegions())
-          region.walk([&](Operation *inner) {
-            if (lengthsOf(inner))
-              keys[inner] = next++;
-          });
-        if (Value lengths = lengthsOf(&op)) {
-          auto it = live.find(lengths);
-          if (it == live.end())
-            it = live.insert({lengths, {next++, viewsOf(lengths)}}).first;
-          keys[&op] = it->second.first;
-        }
-        live.remove_if([&](const auto &entry) {
-          return mayWrite(&op, entry.second.second);
-        });
+    Region &body = func.getFunctionBody();
+    if (!body.hasOneBlock() ||
+        !SymbolTable::symbolKnownUseEmpty(func.getOperation(), module))
+      return;
+    // Lengths read since their last possible write, with their key.
+    llvm::MapVector<Value, std::pair<int32_t, DenseSet<Value>>> live;
+    for (Operation &op : body.front()) {
+      if (Value lengths = lengthsOf(&op)) {
+        auto it = live.find(lengths);
+        if (it == live.end())
+          it = live.insert({lengths, {next++, viewsOf(lengths)}}).first;
+        keys[&op] = it->second.first;
       }
+      live.remove_if([&](const auto &entry) {
+        return mayWrite(&op, entry.second.second);
+      });
     }
   });
   return keys;
