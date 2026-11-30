@@ -415,6 +415,18 @@ inline Value getOpStateSlotValue(Operation *op,
                                   rewriter.getI32IntegerAttr(slot));
 }
 
+// The kv_seqlen key of a hip.kv_attention / hip.mla_attention (see
+// collectKvSeqlenKeys in HipToLLVM.cpp) as an i32 constant; -1 when it has
+// none, which the runtime treats as lengths it has not read before.
+inline Value getKvSeqlenKey(Operation *op,
+                            const DenseMap<Operation *, int32_t> &keys,
+                            ConversionPatternRewriter &rewriter, Location loc) {
+  auto it = keys.find(op);
+  return LLVM::ConstantOp::create(
+      rewriter, loc, rewriter.getI32Type(),
+      rewriter.getI32IntegerAttr(it == keys.end() ? -1 : it->second));
+}
+
 // Helper: get a single memref dimension as an i64 Value, using a compile-time
 // constant for static dims and extracting from the descriptor for dynamic dims.
 inline Value getMemRefDimSize(MemRefType type, unsigned dimIdx,
@@ -553,10 +565,12 @@ void populateRopeLoweringPatterns(const LLVMTypeConverter &converter,
 void populateGqaLoweringPatterns(
     const LLVMTypeConverter &converter, RewritePatternSet &patterns,
     const DenseMap<Operation *, Value> &hostScalars);
-void populateMlaAttentionLoweringPatterns(const LLVMTypeConverter &converter,
-                                          RewritePatternSet &patterns);
-void populateKvAttentionLoweringPatterns(const LLVMTypeConverter &converter,
-                                         RewritePatternSet &patterns);
+void populateMlaAttentionLoweringPatterns(
+    const LLVMTypeConverter &converter, RewritePatternSet &patterns,
+    const DenseMap<Operation *, int32_t> &kvSeqlenKeys);
+void populateKvAttentionLoweringPatterns(
+    const LLVMTypeConverter &converter, RewritePatternSet &patterns,
+    const DenseMap<Operation *, int32_t> &kvSeqlenKeys);
 void populateMultiHeadAttentionLoweringPatterns(
     const LLVMTypeConverter &converter, RewritePatternSet &patterns);
 void populatePagedAttentionLoweringPatterns(const LLVMTypeConverter &converter,

@@ -556,6 +556,7 @@ static int initialize_state_handles(RuntimeState **out_state) {
   state->mla_scratch_size = 0;
   state->kv_seqlens = nullptr;
   state->kv_seqlens_cap = 0;
+  state->kv_seqlens_key = -1;
   state->zp_unpack_cache = nullptr;
   state->op_profile = hipdnn_ep_perf_enabled() ? op_profile_create() : nullptr;
   state->gqa_autotune_policy = nullptr;
@@ -1475,6 +1476,7 @@ extern "C"
   }
   state->seqlens_k_cached_valid = false;
   state->seqlens_k_cached_ptr = nullptr;
+  state->kv_seqlens_key = -1;
   state->sai_past_len_cached_valid = false;
   state->sai_past_len_cached_ptr = nullptr;
   // Publish the session stream for ABI-fixed helpers (memrefCopy) that run

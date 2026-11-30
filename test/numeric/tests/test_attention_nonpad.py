@@ -11,7 +11,8 @@ hip.kv_attention, which reads the buffer in place. Rows past the valid prefix
 hold large noise, so reading any of them shows up in the output. The cases
 cover a first prefill, a chunked prefill over a past, and decode steps, for
 BNSH (rank-4) and BSD (rank-3) Q/K/V with 8 query heads over 2 KV heads, plus
-a batch of two sequences with different valid lengths.
+a batch of two sequences with different valid lengths, geometries without a
+fused kernel, and two Attention nodes with different masks in one run.
 """
 
 import numpy as np
@@ -25,33 +26,38 @@ H = 8
 G = 2
 
 
-def _make_model(d, bnsh, batch=1):
-    """(q, k, v, mask) -> o with nonpad = ReduceSum(mask)."""
+def _make_model(d, bnsh, batch=1, h=H, g=G, masks=1):
+    """(q, k, v, mask_0 ..) -> (o_0 ..): one Attention per mask, each with
+    nonpad = ReduceSum(mask_i)."""
     inits = [numpy_helper.from_array(np.array([1], np.int64), "axis1")]
-    nodes = [
-        helper.make_node(
-            "ReduceSum", ["attention_mask", "axis1"], ["nonpad"], keepdims=0
-        ),
-        helper.make_node(
-            "Attention",
-            ["q", "k", "v", "", "", "", "nonpad"],
-            ["o"],
-            q_num_heads=H,
-            kv_num_heads=G,
-            is_causal=1,
-        ),
-    ]
     f16 = TensorProto.FLOAT16
     B = batch
-    q_shape = [B, H, "S", d] if bnsh else [B, "S", H * d]
-    kv_shape = [B, G, "P", d] if bnsh else [B, "P", G * d]
+    q_shape = [B, h, "S", d] if bnsh else [B, "S", h * d]
+    kv_shape = [B, g, "P", d] if bnsh else [B, "P", g * d]
     inputs = [
         helper.make_tensor_value_info("q", f16, q_shape),
         helper.make_tensor_value_info("k", f16, kv_shape),
         helper.make_tensor_value_info("v", f16, kv_shape),
-        helper.make_tensor_value_info("attention_mask", TensorProto.INT64, [B, "T"]),
     ]
-    outputs = [helper.make_tensor_value_info("o", f16, q_shape)]
+    nodes, outputs = [], []
+    for i in range(masks):
+        nodes += [
+            helper.make_node(
+                "ReduceSum", [f"mask_{i}", "axis1"], [f"nonpad_{i}"], keepdims=0
+            ),
+            helper.make_node(
+                "Attention",
+                ["q", "k", "v", "", "", "", f"nonpad_{i}"],
+                [f"o_{i}"],
+                q_num_heads=h,
+                kv_num_heads=g,
+                is_causal=1,
+            ),
+        ]
+        inputs.append(
+            helper.make_tensor_value_info(f"mask_{i}", TensorProto.INT64, [B, f"T{i}"])
+        )
+        outputs.append(helper.make_tensor_value_info(f"o_{i}", f16, q_shape))
     model = make_model_from_nodes(nodes, inputs, outputs, initializers=inits, opset=24)
     # Opset 24 needs IR 11; newer onnx packages stamp a version ORT may not
     # load yet.
@@ -106,4 +112,43 @@ class TestAttentionNonpad:
         for b, past in enumerate(pasts):
             mask[b, : past + seq] = 1
         actual, expected = model_runner.run_sample(model, [q, *kv, mask])
+        compare_outputs(actual, expected, atol=1e-2, rtol=1e-2, cos_threshold=0.999)
+
+    @pytest.mark.parametrize("d,h,g", [(32, 8, 2), (64, 12, 1)], ids=["d32", "hpg12"])
+    @pytest.mark.parametrize(
+        "past,seq,rows", [(100, 37, 200), (511, 1, 700)], ids=["chunk", "decode"]
+    )
+    def test_fallback_geometry(self, model_runner, d, h, g, past, seq, rows):
+        """Head dims and head ratios without a fused kernel (BNSH)."""
+        rng = np.random.default_rng(6011)
+        model = _make_model(d, bnsh=True, h=h, g=g)
+        q = (rng.standard_normal((1, h, seq, d)) * 0.5).astype(np.float16)
+        kv = []
+        for _ in range(2):
+            x = rng.standard_normal((1, g, rows, d))
+            x[:, :, past + seq :] *= 8
+            kv.append(x.astype(np.float16))
+        mask = np.ones((1, past + seq), np.int64)
+        actual, expected = model_runner.run_sample(model, [q, *kv, mask])
+        compare_outputs(actual, expected, atol=1e-2, rtol=1e-2, cos_threshold=0.999)
+
+    @pytest.mark.parametrize(
+        "pasts,seq,rows",
+        [((0, 96), 128, 384), ((200, 64), 37, 400), ((300, 511), 1, 700)],
+        ids=["prefill", "chunk", "decode"],
+    )
+    def test_two_masks(self, model_runner, pasts, seq, rows):
+        """Two Attention nodes over one buffer with different valid lengths in
+        the same run (batch 1, BNSH, d 128)."""
+        d = 128
+        rng = np.random.default_rng(6917)
+        model = _make_model(d, bnsh=True, masks=2)
+        q = (rng.standard_normal((1, H, seq, d)) * 0.5).astype(np.float16)
+        kv = []
+        for _ in range(2):
+            x = rng.standard_normal((1, G, rows, d))
+            x[:, :, max(pasts) + seq :] *= 8
+            kv.append(x.astype(np.float16))
+        masks = [np.ones((1, past + seq), np.int64) for past in pasts]
+        actual, expected = model_runner.run_sample(model, [q, *kv, *masks])
         compare_outputs(actual, expected, atol=1e-2, rtol=1e-2, cos_threshold=0.999)
