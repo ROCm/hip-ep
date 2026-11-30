@@ -29,9 +29,10 @@ ORT GetCapability(graph)
    │
    ├─ gpu_backend=hip ───► HIP compile ──► claimed by HIP / claim none
    │
-   └─ gpu_backend=auto ──► HIP compile ──► claimed by HIP
+   └─ gpu_backend=auto ──► plan_backends(graph summary) ──► ordered list, e.g. [MIGraphX, HIP]
           (default)             │
-                                └─ HIP claimed nothing ─► MIGraphX: eligible? compiled? ─► claim all / claim none
+                                └─ try each backend in order; the first that compiles claims all
+                                   nodes; if none compiles ─► claim none
 ```
 
 "Claim none" leaves the nodes to the next EP (normally ORT's CPU EP). With
@@ -53,18 +54,44 @@ the EP. It is for harnesses that cannot pass provider options, such as
 `onnxruntime_perf_test` through the umbrella EP or CI jobs. An invalid value
 fails the same way and names `HIPDNN_EP_GPU_BACKEND`.
 
-`migraphx` never falls back to HIP: it is the switch used to measure the
-MIGraphX path on its own. `auto` behaves exactly like `hip` when HIP compiles
-the graph, so the default is unchanged for every graph HIP supports today.
+`migraphx` never falls back to HIP and `hip` never uses MIGraphX: they are the
+switches used to measure one path on its own. `auto` follows the routing policy
+in section 3. Without the plugin, `auto` gives the same result as `hip`.
 
-## 3. Routing policy v1
+## 3. Routing policy v2
 
 Source: `morphizen/ort-bridge/src/backend-routing.{hpp,cpp}`
-(`kRoutingPolicyVersion = 1`).
+(`kRoutingPolicyVersion = 2`).
 
-1. HIP first. If HIP compiles the graph, HIP runs it.
-2. Otherwise MIGraphX, if the graph is **eligible** and MIGraphX compiles it.
-3. Otherwise no claim.
+`GetCapability` builds a `GraphSummary` (op counts, input names, model path,
+static input/output dims) and calls `plan_backends(requested, summary,
+ep_context)`. It returns a `BackendPlan`: an ordered backend list, the rule
+that produced it and a reason. `GetCapability` tries each backend in order and
+the first one that compiles the whole graph claims it. A backend that fails
+(HIP compile failure, MIGraphX ineligible or compile error, output-count
+mismatch) only moves the session to the next backend in the list.
+
+Fixed outcomes, checked before the rule table:
+
+| Condition | Order | Rule name |
+|---|---|---|
+| `gpu_backend=hip` | HIP | `requested` |
+| `gpu_backend=migraphx` | MIGraphX | `requested` |
+| `auto`, graph not MIGraphX-eligible (table below) | HIP | `migraphx-ineligible` |
+| `auto`, `ep.context_enable=1` | HIP | `ep-context` |
+
+`auto` rule table (`kAutoRules`, first match wins):
+
+| Rule | Applies when | Order | Why |
+|---|---|---|---|
+| `quantized` | Any `QuantizeLinear`, `DequantizeLinear`, `DynamicQuantizeLinear`, `QLinearConv`, `QLinearMatMul`, `MatMulInteger`, `ConvInteger`, `MatMulNBits` | HIP, MIGraphX | hip-ep has tuned INT8/INT4 paths; MIGraphX quantized accuracy is not validated here |
+| `hip-preferred-op` | Any `GridSample` | HIP, MIGraphX | simplebev (GridSample) ran 0.52x of HIP on MIGraphX |
+| `convolution-dominated` | `Conv` + `ConvTranspose` > 0 and >= `MatMul` + `Gemm` + `Einsum` | MIGraphX, HIP | CNNs measured 1.4x-5x faster on MIGraphX (section 8) |
+| `default` | Everything else | HIP, MIGraphX | Transformers and other graphs stay on HIP when HIP compiles them |
+
+A new rule is one row in `kAutoRules` (name, predicate on `GraphSummary`,
+order, reason); a new backend is one `GpuBackend` value and one `TryClaim*`
+function.
 
 MIGraphX eligibility (`migraphx_eligibility`):
 
@@ -76,11 +103,13 @@ MIGraphX eligibility (`migraphx_eligibility`):
 | No `GroupQueryAttention`, `PagedAttention`, `SparseAttention`, `LSTM`, `GRU`, `RNN` | State that persists across runs stays with HIP, which owns KV caches today |
 | No graph input whose name starts with `past_` | Same: a KV-cache input |
 
-Every decision is logged at ORT INFO level and through `MY_LOG(1)`:
+Every decision is logged at ORT INFO level and through `MY_LOG(1)`. `tried`
+lists the backends that failed before the chosen one:
 
 ```
-hip-ep backend=migraphx policy_version=1 requested=auto reason=HIP did not compile the graph
-hip-ep backend=none policy_version=1 requested=migraphx reason=MIGraphX unavailable: <error>
+hip-ep backend=migraphx policy_version=2 requested=auto rule=convolution-dominated reason=convolution-dominated graph
+hip-ep backend=hip policy_version=2 requested=auto rule=convolution-dominated reason=convolution-dominated graph tried=[migraphx: unavailable: <error>]
+hip-ep backend=none policy_version=2 requested=migraphx rule=requested reason=gpu_backend=migraphx tried=[migraphx: ineligible: <reason>]
 ```
 
 Any change to these rules bumps `kRoutingPolicyVersion` and updates
@@ -152,9 +181,9 @@ uses, so the MIGraphX runtime DLLs already in `gpu-test-package` match it.
 | Topic | Decision | Reason |
 |---|---|---|
 | ONNX source | Model file path (plan option B) | No protobuf export; follows the "no raw ONNX protobuf" rule. Sessions from bytes are ineligible |
-| Default | `auto` | Same result as `hip` for every graph HIP compiles |
+| Default | `auto` | Uses MIGraphX only where it was measured faster (convolution graphs), HIP elsewhere; any failure falls back to the other backend |
 | Linking | Separate plugin, loaded at run time | `libhipgpu` builds and runs where MIGraphX is absent; keeps MIGraphX's LLVM/COMGR out of the EP's link |
-| Policy storage | Constant in code (`kRoutingPolicyVersion`) | No benchmark data exists yet for a data-driven table |
+| Policy storage | Rule table in code (`kAutoRules`, `kRoutingPolicyVersion`) | Rules are op-count predicates; a data file adds parsing and versioning for a handful of rows |
 | Execution | `run_async` on a plugin-owned stream + stream sync | hip-ep is not stream-aware; running on ORT's stream comes with stream support |
 | HIP path | Not moved behind a backend interface | One `if` in `GetCapability`/`Compile` is enough for two backends |
 | EPContext | Not supported on the MIGraphX path (`ORT_NOT_IMPLEMENTED`) | Needs an `.mxr` save/load design |
@@ -196,13 +225,13 @@ uses, so the MIGraphX runtime DLLs already in `gpu-test-package` match it.
 
 | Test | Needs GPU | Checks |
 |---|---|---|
-| `BackendRoutingUnitTest` (`test/runtime/test_backend_routing.cpp`) | No | Option parsing; every eligibility rule |
+| `BackendRoutingUnitTest` (`test/runtime/test_backend_routing.cpp`) | No | Option parsing; every eligibility rule; every policy v2 rule and fixed outcome on op mixes of real models (ResNet, Swin, DETR, QDQ, MatMulNBits, GridSample) |
 | `MlirE2ETest.InvalidGpuBackendFailsSession` | No (mock) | A misspelt value fails session creation and names `gpu_backend` |
 | `MlirE2ETest.MigraphxWithoutPluginClaimsNothing` | No (mock) | `gpu_backend=migraphx` never falls back to HIP |
-| `MlirE2ETest.TwoLayerConvSession` | No (mock) | Default `auto` still routes a HIP-supported graph to HIP |
+| `MlirE2ETest.TwoLayerConvSession` | No (mock) | Default `auto` without the plugin still runs a convolution graph on HIP |
 | CI step "Run MIGraphX backend smoke test (GPU)" (`windows-gpu-test.yml`) | Yes (Strix Halo runner) | `two_layer_conv` (`gpu_backend=migraphx`) and `elu_two_io` (`auto`) must log `backend=migraphx`; ONNX Model Zoo ResNet-50, MobileNetV2, SqueezeNet 1.1 and EfficientNet-Lite4 (batch fixed to 1 by `fetch_migraphx_cnn_models.py`) run on MIGraphX and on HIP. Each is compared with ORT CPU (cosine, max abs, top-1) and timed (P50). Fails when a MIGraphX cosine is below 0.999 |
 | CI step "Run MIGraphX + HIP coexistence check (Python)" (`migraphx_coexistence_check.py`) | Yes (Strix Halo runner) | A `hip` and a `migraphx` session of ResNet-50 in one process, run alternately, both cosine >= 0.999 against ORT CPU; repeated MIGraphX session create/run/destroy with process memory reported |
-| `MigraphxMockE2ETest` (`backend-mlir-compiler/test/test_e2e_migraphx_mock.cpp`) | No (mock runtime + mock plugin) | `HIPDNN_EP_GPU_BACKEND` selection, override by the provider option, invalid value; whole-graph claim and input/output binding; `auto` picks MIGraphX only when HIP fails; `hip` never uses MIGraphX; each eligibility rule on a real ORT graph; in-memory sessions; CPU fallback unchanged; compile failure, output-count mismatch, run failure, EPContext rejection |
+| `MigraphxMockE2ETest` (`backend-mlir-compiler/test/test_e2e_migraphx_mock.cpp`) | No (mock runtime + mock plugin) | `HIPDNN_EP_GPU_BACKEND` selection, override by the provider option, invalid value; whole-graph claim and input/output binding; `auto` sends a convolution graph to MIGraphX first and falls back to HIP when MIGraphX fails, keeps other graphs on HIP and uses MIGraphX when HIP fails, stays on HIP with EPContext; `hip` never uses MIGraphX; each eligibility rule on a real ORT graph; in-memory sessions; CPU fallback unchanged; compile failure, output-count mismatch, run failure, EPContext rejection |
 
 `MigraphxMockE2ETest` loads `mock_migraphx_plugin.cpp`, which implements the
 plugin ABI without MIGraphX and writes

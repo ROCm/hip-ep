@@ -166,30 +166,83 @@ protected:
 TEST_F(MigraphxMockE2ETest, MigraphxRunsWholeGraph) {
   ScopedEnv outputs("MOCK_MGX_NUM_OUTPUTS", "2");
   auto session = Open(model("elu_two_io.onnx"), Options("migraphx"));
-  EXPECT_NE(RoutingLog().find("backend=migraphx policy_version=1 "
-                              "requested=migraphx reason=gpu_backend=migraphx"),
+  EXPECT_NE(RoutingLog().find("backend=migraphx policy_version=2 "
+                              "requested=migraphx rule=requested "
+                              "reason=gpu_backend=migraphx"),
             std::string::npos)
       << RoutingLog();
   ExpectMockTwoIoOutputs(session);
 }
 
-/// auto (the default) uses MIGraphX when HIP claims nothing (Elu has no HIP
-/// converter).
+/// auto (the default) on a graph without convolutions tries HIP first and
+/// uses MIGraphX when HIP claims nothing (Elu has no HIP converter).
 TEST_F(MigraphxMockE2ETest, AutoUsesMigraphxWhenHipFails) {
   ScopedEnv outputs("MOCK_MGX_NUM_OUTPUTS", "2");
   auto session = Open(model("elu_two_io.onnx"), Options(nullptr));
-  EXPECT_NE(RoutingLog().find("backend=migraphx policy_version=1 "
-                              "requested=auto reason=HIP did not compile"),
+  EXPECT_NE(RoutingLog().find("backend=migraphx policy_version=2 "
+                              "requested=auto rule=default"),
+            std::string::npos)
+      << RoutingLog();
+  EXPECT_NE(RoutingLog().find("tried=[hip: HIP did not compile the graph]"),
             std::string::npos)
       << RoutingLog();
   ExpectMockTwoIoOutputs(session);
 }
 
-/// auto keeps HIP for a graph HIP compiles, even with the plugin available.
-TEST_F(MigraphxMockE2ETest, AutoKeepsHipWhenHipCompiles) {
+/// Policy v2: a convolution-dominated graph goes to MIGraphX first, without
+/// compiling it for HIP.
+TEST_F(MigraphxMockE2ETest, AutoPrefersMigraphxForConvGraphs) {
+  ScopedEnv outputs("MOCK_MGX_NUM_OUTPUTS", "1");
   auto session = Open(model("two_layer_conv.onnx"), Options("auto"));
-  EXPECT_NE(RoutingLog().find("backend=hip policy_version=1 requested=auto"),
+  EXPECT_NE(RoutingLog().find("backend=migraphx policy_version=2 "
+                              "requested=auto rule=convolution-dominated"),
             std::string::npos)
+      << RoutingLog();
+  EXPECT_EQ(RoutingLog().find("tried="), std::string::npos) << RoutingLog();
+}
+
+/// When MIGraphX cannot compile a convolution graph, HIP takes it.
+TEST_F(MigraphxMockE2ETest, AutoFallsBackToHipWhenMigraphxFails) {
+  ScopedEnv fail("MOCK_MGX_FAIL", "compile");
+  auto session = Open(model("two_layer_conv.onnx"), Options("auto"));
+  EXPECT_NE(RoutingLog().find("backend=hip policy_version=2 requested=auto "
+                              "rule=convolution-dominated"),
+            std::string::npos)
+      << RoutingLog();
+  EXPECT_NE(
+      RoutingLog().find("tried=[migraphx: unavailable: mock compile failure"),
+      std::string::npos)
+      << RoutingLog();
+}
+
+/// A graph without convolutions that HIP compiles stays on HIP.
+TEST_F(MigraphxMockE2ETest, AutoKeepsHipForNonConvGraph) {
+  ScopedEnv outputs("MOCK_MGX_NUM_OUTPUTS", "1");
+  auto session = Open(model("add_relu.onnx"), Options("auto"));
+  EXPECT_NE(RoutingLog().find("backend=hip policy_version=2 requested=auto "
+                              "rule=default"),
+            std::string::npos)
+      << RoutingLog();
+}
+
+/// EPContext export needs HIP, so auto never routes such a session to
+/// MIGraphX, even for a convolution graph.
+TEST_F(MigraphxMockE2ETest, AutoWithEpContextStaysOnHip) {
+  ScopedEnv outputs("MOCK_MGX_NUM_OUTPUTS", "1");
+  auto options = Options("auto");
+  options.AddConfigEntry("ep.context_enable", "1");
+  options.AddConfigEntry(
+      "ep.context_file_path",
+      (fs::temp_directory_path() / "mgx_mock_auto_ctx.onnx").string().c_str());
+  try {
+    Open(model("two_layer_conv.onnx"), options);
+  } catch (const Ort::Exception &) {
+    // EPContext export itself is outside this test; routing is what matters.
+  }
+  EXPECT_NE(RoutingLog().find("requested=auto rule=ep-context"),
+            std::string::npos)
+      << RoutingLog();
+  EXPECT_EQ(RoutingLog().find("backend=migraphx"), std::string::npos)
       << RoutingLog();
 }
 
@@ -197,7 +250,8 @@ TEST_F(MigraphxMockE2ETest, AutoKeepsHipWhenHipCompiles) {
 TEST_F(MigraphxMockE2ETest, HipNeverUsesMigraphx) {
   ScopedEnv outputs("MOCK_MGX_NUM_OUTPUTS", "2");
   EXPECT_THROW(Open(model("elu_two_io.onnx"), Options("hip")), Ort::Exception);
-  EXPECT_NE(RoutingLog().find("backend=none policy_version=1 requested=hip"),
+  EXPECT_NE(RoutingLog().find("backend=none policy_version=2 requested=hip "
+                              "rule=requested"),
             std::string::npos)
       << RoutingLog();
 }
@@ -208,7 +262,7 @@ TEST_F(MigraphxMockE2ETest, EnvVarSelectsBackend) {
   ScopedEnv backend("HIPDNN_EP_GPU_BACKEND", "migraphx");
   ScopedEnv outputs("MOCK_MGX_NUM_OUTPUTS", "1");
   auto session = Open(model("two_layer_conv.onnx"), Options(nullptr));
-  EXPECT_NE(RoutingLog().find("backend=migraphx policy_version=1 "
+  EXPECT_NE(RoutingLog().find("backend=migraphx policy_version=2 "
                               "requested=migraphx"),
             std::string::npos)
       << RoutingLog();
@@ -218,7 +272,7 @@ TEST_F(MigraphxMockE2ETest, EnvVarSelectsBackend) {
 TEST_F(MigraphxMockE2ETest, ProviderOptionOverridesEnvVar) {
   ScopedEnv backend("HIPDNN_EP_GPU_BACKEND", "migraphx");
   auto session = Open(model("two_layer_conv.onnx"), Options("hip"));
-  EXPECT_NE(RoutingLog().find("backend=hip policy_version=1 requested=hip"),
+  EXPECT_NE(RoutingLog().find("backend=hip policy_version=2 requested=hip"),
             std::string::npos)
       << RoutingLog();
 }
@@ -236,7 +290,7 @@ TEST_F(MigraphxMockE2ETest, InvalidEnvVarFailsSession) {
   }
 }
 
-/// Each v1 eligibility rule rejects the graph through the real ORT graph.
+/// Each eligibility rule rejects the graph through the real ORT graph.
 TEST_F(MigraphxMockE2ETest, IneligibleGraphsAreNotClaimed) {
   struct Case {
     const char *model;
@@ -250,9 +304,10 @@ TEST_F(MigraphxMockE2ETest, IneligibleGraphsAreNotClaimed) {
     SetUp();
     EXPECT_THROW(Open(model(c.model), Options("migraphx")), Ort::Exception)
         << c.model;
-    EXPECT_NE(RoutingLog().find(std::string("backend=none policy_version=1 "
-                                            "requested=migraphx reason="
-                                            "MIGraphX ineligible: ") +
+    EXPECT_NE(RoutingLog().find(std::string("backend=none policy_version=2 "
+                                            "requested=migraphx rule=requested "
+                                            "reason=gpu_backend=migraphx "
+                                            "tried=[migraphx: ineligible: ") +
                                 c.reason),
               std::string::npos)
         << c.model << ": " << RoutingLog();
@@ -277,8 +332,9 @@ TEST_F(MigraphxMockE2ETest, InMemoryModelIsNotClaimed) {
 TEST_F(MigraphxMockE2ETest, AutoIneligibleFallsBackToCpu) {
   auto session = Open(model("elu_dynamic.onnx"),
                       Options("auto", /*disable_cpu_fallback=*/false));
-  EXPECT_NE(RoutingLog().find("backend=none policy_version=1 requested=auto "
-                              "reason=MIGraphX ineligible"),
+  EXPECT_NE(RoutingLog().find("backend=none policy_version=2 requested=auto "
+                              "rule=migraphx-ineligible reason=MIGraphX "
+                              "ineligible"),
             std::string::npos)
       << RoutingLog();
   std::vector<float> x = {-1, 0, 1, 2, -2, 3, -3, 4};
@@ -299,7 +355,7 @@ TEST_F(MigraphxMockE2ETest, CompileFailureIsNotClaimed) {
   ScopedEnv fail("MOCK_MGX_FAIL", "compile");
   EXPECT_THROW(Open(model("elu_two_io.onnx"), Options("migraphx")),
                Ort::Exception);
-  EXPECT_NE(RoutingLog().find("reason=MIGraphX unavailable: mock compile "
+  EXPECT_NE(RoutingLog().find("tried=[migraphx: unavailable: mock compile "
                               "failure"),
             std::string::npos)
       << RoutingLog();
@@ -310,7 +366,7 @@ TEST_F(MigraphxMockE2ETest, OutputCountMismatchIsNotClaimed) {
   ScopedEnv outputs("MOCK_MGX_NUM_OUTPUTS", "1");
   EXPECT_THROW(Open(model("elu_two_io.onnx"), Options("migraphx")),
                Ort::Exception);
-  EXPECT_NE(RoutingLog().find("MIGraphX program has 1 outputs, graph has 2"),
+  EXPECT_NE(RoutingLog().find("program has 1 outputs, graph has 2"),
             std::string::npos)
       << RoutingLog();
 }

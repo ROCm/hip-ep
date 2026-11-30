@@ -13,6 +13,8 @@ and gpu_backend=auto falls through to the MIGraphX eligibility rules.
 - elu_dynamic.onnx: x [N,4] -> Elu -> y            (symbolic input dim)
 - elu_past.onnx:    past_key [1,4] -> Elu -> y     (KV-cache input name)
 - lstm.onnx:        X [1,1,2] -> LSTM(hidden=1) -> Y_h [1,1,1]
+- add_relu.onnx:    x [1,4] -> Relu(x + x) -> y  (no convolution; HIP compiles
+                    it, so policy v2 keeps it on HIP)
 
 Usage:
     python gen_migraphx_routing_models.py --output-dir models
@@ -82,6 +84,19 @@ def lstm():
     )
 
 
+def add_relu():
+    f = TensorProto.FLOAT
+    return helper.make_graph(
+        [
+            helper.make_node("Add", ["x", "x"], ["s"]),
+            helper.make_node("Relu", ["s"], ["y"]),
+        ],
+        "add_relu",
+        [helper.make_tensor_value_info("x", f, [1, 4])],
+        [helper.make_tensor_value_info("y", f, [1, 4])],
+    )
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output-dir", default="models")
@@ -94,6 +109,7 @@ def main():
     )
     save(elu_single("elu_past", "past_key", [1, 4]), os.path.join(out, "elu_past.onnx"))
     save(lstm(), os.path.join(out, "lstm.onnx"))
+    save(add_relu(), os.path.join(out, "add_relu.onnx"))
 
 
 if __name__ == "__main__":

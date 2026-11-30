@@ -6,6 +6,7 @@
 // Whole-graph backend selection between the HIP compiler and the MIGraphX
 // library (docs/design/migraphx-backend.md). Pure logic with no ORT or HIP
 // dependency, so it is unit-tested without a GPU.
+#include <map>
 #include <optional>
 #include <string>
 #include <vector>
@@ -18,22 +19,30 @@ enum class GpuBackend { Hip, MIGraphX, Auto };
 inline constexpr const char *kGpuBackendOption = "gpu_backend";
 
 // Bumped whenever the automatic choice changes, so a logged decision can be
-// reproduced. v1: use HIP when it compiles the whole graph; otherwise use
-// MIGraphX when it is eligible. No performance rules yet.
-inline constexpr int kRoutingPolicyVersion = 1;
+// reproduced. v2: a rule table (backend-routing.cpp) orders the eligible
+// backends per graph class; the first backend that compiles the whole graph
+// wins. Convolution-dominated graphs try MIGraphX first, everything else HIP
+// first.
+inline constexpr int kRoutingPolicyVersion = 2;
 
 // Accepts "hip", "migraphx" and "auto"; anything else is nullopt.
 std::optional<GpuBackend> parse_gpu_backend(const std::string &value);
 const char *to_string(GpuBackend backend);
 
-// What the MIGraphX eligibility check needs to know about the ORT graph.
+// What routing needs to know about the ORT graph.
 struct GraphSummary {
-  std::vector<std::string> op_types;
+  // Node count per ONNX op type (top-level graph).
+  std::map<std::string, size_t> op_counts;
   std::vector<std::string> input_names;
   bool has_model_path = false;
   // Every graph input/output is a tensor whose dims are all known.
   bool static_inputs = true;
   bool static_outputs = true;
+
+  size_t count(const char *op) const {
+    auto it = op_counts.find(op);
+    return it == op_counts.end() ? 0 : it->second;
+  }
 };
 
 struct Eligibility {
@@ -41,9 +50,23 @@ struct Eligibility {
   std::string reason; // why not, when !eligible
 };
 
-// v1 rules for MIGraphX: the model file must be on disk (the plugin parses
+// MIGraphX eligibility: the model file must be on disk (the plugin parses
 // it), every input and output shape must be static (no in-graph output
 // allocation), and the graph must not carry KV-cache or recurrent state.
 Eligibility migraphx_eligibility(const GraphSummary &graph);
+
+// Ordered backends to try for one session; the EP takes the first that
+// compiles the whole graph.
+struct BackendPlan {
+  std::vector<GpuBackend> order; // Hip / MIGraphX only
+  std::string rule;              // rule that produced the order
+  std::string reason;            // why, including ineligibility
+};
+
+// `requested` is the gpu_backend option. hip/migraphx force one backend;
+// auto applies the policy rules. `ep_context` (ep.context_enable=1) removes
+// MIGraphX, which cannot export an EPContext model.
+BackendPlan plan_backends(GpuBackend requested, const GraphSummary &graph,
+                          bool ep_context);
 
 } // namespace morphizen

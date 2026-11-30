@@ -418,10 +418,34 @@ MorphiZenEP::GetCapability(OrtGraphWrapper &graph_viewer,
                  "the body via LoopOutline.";
     return nullptr;
   }
-  if (gpu_backend_ == GpuBackend::MIGraphX) {
-    return ClaimForMigraphx(graph_viewer, graph_support_info,
-                            "gpu_backend=migraphx");
+  const RoutingGraph routing = SummarizeGraph(graph_viewer);
+  const BackendPlan plan =
+      plan_backends(gpu_backend_, routing.summary, enable_ep_context_);
+  std::string tried;
+  for (GpuBackend backend : plan.order) {
+    bool claimed = false;
+    std::string why_not;
+    OrtStatus *status =
+        backend == GpuBackend::Hip
+            ? TryClaimHip(graph_viewer, graph_support_info, claimed, why_not)
+            : TryClaimMigraphx(graph_viewer, graph_support_info, routing,
+                               claimed, why_not);
+    if (status != nullptr)
+      return status;
+    if (claimed) {
+      log_routing(to_string(backend), plan, tried);
+      return nullptr;
+    }
+    tried += (tried.empty() ? "" : "; ") + std::string(to_string(backend)) +
+             ": " + why_not;
   }
+  log_routing("none", plan, tried);
+  return nullptr;
+}
+
+OrtStatus *MorphiZenEP::TryClaimHip(OrtGraphWrapper &graph_viewer,
+                                    OrtEpGraphSupportInfo &graph_support_info,
+                                    bool &claimed, std::string &why_not) {
   mgx_program_.reset();
   // setup API environment
   // Use compile-time default backend, but allow override via environment
@@ -472,11 +496,7 @@ MorphiZenEP::GetCapability(OrtGraphWrapper &graph_viewer,
 
   if (!execution_providers_ || (*execution_providers_)->empty()) {
     MY_LOG(1) << "Failed to compile ONNX model to MorphiZen EP.";
-    if (gpu_backend_ == GpuBackend::Auto) {
-      return ClaimForMigraphx(graph_viewer, graph_support_info,
-                              "HIP did not compile the graph");
-    }
-    log_routing("none", "HIP did not compile the graph");
+    why_not = "HIP did not compile the graph";
     return nullptr;
   }
   // iterator over the execution providers and set the graph support info
@@ -498,16 +518,18 @@ MorphiZenEP::GetCapability(OrtGraphWrapper &graph_viewer,
       return status1;
     }
   }
-  log_routing("hip", "HIP compiled the graph");
+  claimed = true;
   return nullptr;
 }
 
-void MorphiZenEP::log_routing(const char *backend,
-                              const std::string &reason) const {
-  const std::string msg =
-      std::string("hip-ep backend=") + backend +
-      " policy_version=" + std::to_string(kRoutingPolicyVersion) +
-      " requested=" + to_string(gpu_backend_) + " reason=" + reason;
+void MorphiZenEP::log_routing(const char *backend, const BackendPlan &plan,
+                              const std::string &tried) const {
+  std::string msg = std::string("hip-ep backend=") + backend +
+                    " policy_version=" + std::to_string(kRoutingPolicyVersion) +
+                    " requested=" + to_string(gpu_backend_) +
+                    " rule=" + plan.rule + " reason=" + plan.reason;
+  if (!tried.empty())
+    msg += " tried=[" + tried + "]";
   MY_LOG(1) << msg;
   auto *status = ort_api.Logger_LogMessage(
       &logger_, OrtLoggingLevel::ORT_LOGGING_LEVEL_INFO, msg.c_str(), ORT_FILE,
@@ -516,18 +538,15 @@ void MorphiZenEP::log_routing(const char *backend,
     ort_api.ReleaseStatus(status);
 }
 
-OrtStatus *
-MorphiZenEP::ClaimForMigraphx(OrtGraphWrapper &graph_viewer,
-                              OrtEpGraphSupportInfo &graph_support_info,
-                              const std::string &why) {
-  execution_providers_.reset();
+MorphiZenEP::RoutingGraph
+MorphiZenEP::SummarizeGraph(OrtGraphWrapper &graph_viewer) const {
   Ort::ConstGraph graph{&graph_viewer.get()};
-
-  GraphSummary summary;
+  RoutingGraph out;
   const std::filesystem::path model_path{graph.GetModelPath()};
-  summary.has_model_path = !model_path.empty();
+  out.model_path = model_path.u8string();
+  out.summary.has_model_path = !model_path.empty();
   for (const auto &node : graph.GetNodes())
-    summary.op_types.push_back(node.GetOperatorType());
+    ++out.summary.op_counts[node.GetOperatorType()];
   // Static shape of each tensor; nullopt when not a tensor or a dim is unknown.
   auto static_shape =
       [](const Ort::ConstValueInfo &vi) -> std::optional<std::vector<int64_t>> {
@@ -540,53 +559,53 @@ MorphiZenEP::ClaimForMigraphx(OrtGraphWrapper &graph_viewer,
       return std::nullopt;
     return shape;
   };
-  std::vector<std::string> input_names;
-  std::vector<std::vector<int64_t>> input_dims;
   for (const auto &vi : graph.GetInputs()) {
     if (vi.IsConstantInitializer())
       continue;
-    input_names.push_back(vi.GetName());
+    out.input_names.push_back(vi.GetName());
     if (auto shape = static_shape(vi))
-      input_dims.push_back(*shape);
+      out.input_dims.push_back(*shape);
     else
-      summary.static_inputs = false;
+      out.summary.static_inputs = false;
   }
-  summary.input_names = input_names;
-  std::vector<std::string> output_names;
+  out.summary.input_names = out.input_names;
   for (const auto &vi : graph.GetOutputs()) {
-    output_names.push_back(vi.GetName());
+    out.output_names.push_back(vi.GetName());
     if (!static_shape(vi))
-      summary.static_outputs = false;
+      out.summary.static_outputs = false;
   }
+  return out;
+}
 
-  const auto eligibility = migraphx_eligibility(summary);
+OrtStatus *MorphiZenEP::TryClaimMigraphx(
+    OrtGraphWrapper &graph_viewer, OrtEpGraphSupportInfo &graph_support_info,
+    const RoutingGraph &graph, bool &claimed, std::string &why_not) {
+  execution_providers_.reset();
+  const auto eligibility = migraphx_eligibility(graph.summary);
   if (!eligibility.eligible) {
-    log_routing("none", "MIGraphX ineligible: " + eligibility.reason);
+    why_not = "ineligible: " + eligibility.reason;
     return nullptr;
   }
-
-  const std::string path = model_path.u8string();
   // ORT may call GetCapability more than once per session; compile once.
-  if (!mgx_program_ || mgx_program_->model_path() != path ||
-      mgx_program_->input_names() != input_names ||
-      mgx_program_->input_dims() != input_dims) {
+  if (!mgx_program_ || mgx_program_->model_path() != graph.model_path ||
+      mgx_program_->input_names() != graph.input_names ||
+      mgx_program_->input_dims() != graph.input_dims) {
     std::string error;
-    mgx_program_ =
-        MigraphxProgram::compile(path, input_names, input_dims, error);
+    mgx_program_ = MigraphxProgram::compile(graph.model_path, graph.input_names,
+                                            graph.input_dims, error);
     if (!mgx_program_) {
-      log_routing("none", "MIGraphX unavailable: " + error);
+      why_not = "unavailable: " + error;
       return nullptr;
     }
   }
-  if (mgx_program_->output_dims().size() != output_names.size()) {
-    log_routing("none", "MIGraphX program has " +
-                            std::to_string(mgx_program_->output_dims().size()) +
-                            " outputs, graph has " +
-                            std::to_string(output_names.size()));
+  if (mgx_program_->output_dims().size() != graph.output_names.size()) {
+    why_not =
+        "program has " + std::to_string(mgx_program_->output_dims().size()) +
+        " outputs, graph has " + std::to_string(graph.output_names.size());
     mgx_program_.reset();
     return nullptr;
   }
-  mgx_output_names_ = output_names;
+  mgx_output_names_ = graph.output_names;
 
   OrtNodeFusionOptions node_fusion_options = {};
   node_fusion_options.ort_version_supported = NegotiatedOrtApiVersion();
@@ -599,7 +618,7 @@ MorphiZenEP::ClaimForMigraphx(OrtGraphWrapper &graph_viewer,
     mgx_program_.reset();
     return status;
   }
-  log_routing("migraphx", why);
+  claimed = true;
   return nullptr;
 }
 

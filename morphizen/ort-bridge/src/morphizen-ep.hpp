@@ -100,13 +100,29 @@ private:
                                  /*out*/ std::string &config_val);
   void update_input_output_argument_indice(morphizen::ExecutionProvider &ep,
                                            const OrtNode *fused_node);
-  // Whole-graph MIGraphX path (docs/design/migraphx-backend.md).
-  OrtStatus *ClaimForMigraphx(OrtGraphWrapper &graph_wrapper,
+  // Whole-graph backend routing (docs/design/migraphx-backend.md).
+  // Graph facts gathered once per GetCapability call.
+  struct RoutingGraph {
+    GraphSummary summary;
+    std::string model_path;
+    std::vector<std::string> input_names;
+    std::vector<std::vector<int64_t>> input_dims; // static inputs only
+    std::vector<std::string> output_names;
+  };
+  RoutingGraph SummarizeGraph(OrtGraphWrapper &graph_wrapper) const;
+  // Each returns a status only for hard errors; otherwise sets `claimed`, or
+  // `why_not` when the backend did not take the graph.
+  OrtStatus *TryClaimHip(OrtGraphWrapper &graph_wrapper,
+                         OrtEpGraphSupportInfo &graph_support_info,
+                         bool &claimed, std::string &why_not);
+  OrtStatus *TryClaimMigraphx(OrtGraphWrapper &graph_wrapper,
                               OrtEpGraphSupportInfo &graph_support_info,
-                              const std::string &why);
+                              const RoutingGraph &graph, bool &claimed,
+                              std::string &why_not);
   OrtStatus *CompileMigraphx(const OrtNode *fused_node,
                              OrtNodeComputeInfo *&node_compute_info);
-  void log_routing(const char *backend, const std::string &reason) const;
+  void log_routing(const char *backend, const BackendPlan &plan,
+                   const std::string &tried) const;
 
 private:
   std::string name_;
