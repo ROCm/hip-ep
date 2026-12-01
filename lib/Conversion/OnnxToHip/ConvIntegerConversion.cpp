@@ -300,10 +300,11 @@ static constexpr int64_t kMaxZeroPointCorrectionElements = int64_t{1} << 20;
 ///
 /// exact in int32 like the four-convolution form it replaces. w8 and D are
 /// folded at compile time, B is a one-output-channel hip.quant_conv, and zx8
-/// stays a runtime value. The four-convolution form also materialized each
-/// zero point as a full tensor and re-rebased the constant weights on every
-/// run. D is per output channel without padding; with padding it varies at
-/// the borders and is stored per output element, up to
+/// stays a runtime value unless it is known (then zx8 * D is one constant).
+/// A ui8 input goes to hip.quant_conv as is. The four-convolution form also
+/// materialized each zero point as a full tensor and re-rebased the constant
+/// weights on every run. D is per output channel without padding; with
+/// padding it varies at the borders and is stored per output element, up to
 /// kMaxZeroPointCorrectionElements. Other cases fail, and the caller uses the
 /// four-convolution form.
 static mlir::LogicalResult tryLowerQuantConvConstantWeights(
@@ -350,9 +351,16 @@ static mlir::LogicalResult tryLowerQuantConvConstantWeights(
   }
 
   // An omitted int8 zero point is 0; an omitted uint8 one rebases to -128.
+  // zx8 is known at compile time for a constant zero point, and for the zero
+  // point of a DynamicQuantizeLinear of non-negative values (always 0).
   const bool xUnsigned = inputType.getElementType().isUnsignedInteger(8);
   const int64_t xRebase = xUnsigned ? 128 : 0;
-  const bool xZpIsZero = xZp ? rebasedZeroPointIsZero(xZp) : !xUnsigned;
+  std::optional<int64_t> zx8Known;
+  if (!xZp)
+    zx8Known = -xRebase;
+  else if (std::optional<int64_t> zx = knownZeroPointValue(xZp))
+    zx8Known = *zx - xRebase;
+  const bool xZpIsZero = zx8Known && *zx8Known == 0;
 
   // Valid taps per output row / column of the zero-padded window.
   const int64_t h = inputType.getDimSize(2), w = inputType.getDimSize(3);
@@ -397,7 +405,10 @@ static mlir::LogicalResult tryLowerQuantConvConstantWeights(
   mlir::Value w8Value = mlir::hip::ConstantOp::create(
       rewriter, loc, w8Type,
       mlir::DenseElementsAttr::get(w8Type, llvm::ArrayRef<int8_t>(w8)));
-  mlir::Value x8 = toSigned8(rewriter, loc, context, input);
+  // hip.quant_conv reads a ui8 input as x - 128, which is x8. Passing the
+  // bytes as they are needs no rebase kernel, and lets RebiasUnsignedQuantize
+  // make a quantize with a constant zero point write signed bytes directly.
+  mlir::Value x8 = xUnsigned ? input : toSigned8(rewriter, loc, context, input);
   if (!x8)
     return mlir::failure();
 
@@ -466,8 +477,20 @@ static mlir::LogicalResult tryLowerQuantConvConstantWeights(
             d.push_back(static_cast<int32_t>(sum));
           }
     }
-    mlir::Value dValue = createInt32Constant(rewriter, loc, dShape, d);
     auto dType = mlir::RankedTensorType::get(dShape, rewriter.getI32Type());
+    if (zx8Known) {
+      // zx8 * D folds to one constant, wrapping like the int32 product it
+      // replaces.
+      llvm::SmallVector<int32_t> correction(d.size());
+      for (auto [i, v] : llvm::enumerate(d))
+        correction[i] = static_cast<int32_t>(*zx8Known *int64_t{v});
+      mlir::Value correctionValue =
+          createInt32Constant(rewriter, loc, dShape, correction);
+      acc = binary(mlir::hip::SubOp{}, acc, correctionValue, resultType);
+      rewriter.replaceOp(op, acc);
+      return mlir::success();
+    }
+    mlir::Value dValue = createInt32Constant(rewriter, loc, dShape, d);
 
     // zx8 as a one-element int32 vector, so the ops that rebase it can join
     // the kernel that produced the zero point.

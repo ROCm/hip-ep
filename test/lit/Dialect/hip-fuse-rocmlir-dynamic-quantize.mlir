@@ -5,23 +5,26 @@
 
 // The DynamicQuantizeLinear decomposition keeps its scale / zero-point math on
 // one-element vectors (rank-0 ops never join a rocMLIR module). The chain from
-// the range to the zero point then becomes one elementwise kernel together
-// with the quantize that reads it, instead of a HIP launch per op. Only
-// max(x_max, 0) stays out: the module grows from min(x_min, 0), and the max
-// feeds it from outside.
+// the range to the zero point then becomes one elementwise kernel instead of a
+// HIP launch per op. Only max(x_max, 0) stays out: the module grows from
+// min(x_min, 0), and the max feeds it from outside. The quantize carries
+// hip.exact_quantize, so it stays on the HIP kernel (which divides by the
+// scale) and reads the scale and zero point from the kernel.
 
-// CHECK-LABEL: func.func @mlir_min_sub_div_equal_where_sub_div_round_min_max_cast_cast_quantize_linear_{{[0-9]+}}
-// CHECK-SAME: -> (tensor<1xf32>, tensor<1xui8>, tensor<1x8x6x6xui8>)
+// CHECK-LABEL: func.func @mlir_min_sub_div_equal_where_sub_div_round_min_max_cast_cast_{{[0-9]+}}
+// CHECK-SAME: -> (tensor<1xf32>, tensor<1xui8>)
 // CHECK-SAME: attributes {rock.elementwise, rock.kernel}
-// CHECK: hip.quantize_linear
+// CHECK-NOT: hip.quantize_linear
+// CHECK: return
 // CHECK-LABEL: func.func @main_graph
 // CHECK-COUNT-3: hip.reduce_min
 // CHECK-COUNT-3: hip.reduce_max
 // CHECK: hip.max
 // CHECK-NOT: hip.min
-// CHECK-NOT: hip.quantize_linear
-// CHECK: %[[K:.*]]:3 = hip.rocmlir({{.*}}) @mlir_min_sub_div_equal_where_sub_div_round_min_max_cast_cast_quantize_linear_{{[0-9]+}}
-// CHECK: return %[[K]]#2, %[[K]]#0, %[[K]]#1
+// CHECK: %[[K:.*]]:2 = hip.rocmlir({{.*}}) @mlir_min_sub_div_equal_where_sub_div_round_min_max_cast_cast_{{[0-9]+}}
+// CHECK: %[[Y:.*]] = hip.quantize_linear(%{{.*}}) ins(%{{.*}}, %[[K]]#0 : tensor<1x8x6x6xf32>, tensor<1xf32>) zero_point(%[[K]]#1 : tensor<1xui8>)
+// CHECK-SAME: hip.exact_quantize
+// CHECK: return %[[Y]], %[[K]]#0, %[[K]]#1
 
 func.func @main_graph(%ctx: !hip.context, %x: tensor<1x8x6x6xf32>)
     -> (tensor<1x8x6x6xui8>, tensor<1xf32>, tensor<1xui8>) {
@@ -70,6 +73,6 @@ func.func @main_graph(%ctx: !hip.context, %x: tensor<1x8x6x6xf32>)
   %g12 = tensor.empty() : tensor<1xui8>
   %zu = hip.cast(%ctx) ins(%zi : tensor<1xi32>) outs(%g12 : tensor<1xui8>) {to = 2 : i64} : tensor<1xui8>
   %ye = tensor.empty() : tensor<1x8x6x6xui8>
-  %y = hip.quantize_linear(%ctx) ins(%x, %scale : tensor<1x8x6x6xf32>, tensor<1xf32>) zero_point(%zu : tensor<1xui8>) outs(%ye : tensor<1x8x6x6xui8>) {axis = 0 : i64, block_size = 0 : i64, precision = 0 : i64, saturate = 1 : i64} : tensor<1x8x6x6xui8>
+  %y = hip.quantize_linear(%ctx) ins(%x, %scale : tensor<1x8x6x6xf32>, tensor<1xf32>) zero_point(%zu : tensor<1xui8>) outs(%ye : tensor<1x8x6x6xui8>) {axis = 0 : i64, block_size = 0 : i64, hip.exact_quantize, precision = 0 : i64, saturate = 1 : i64} : tensor<1x8x6x6xui8>
   return %y, %scale, %zu : tensor<1x8x6x6xui8>, tensor<1xf32>, tensor<1xui8>
 }

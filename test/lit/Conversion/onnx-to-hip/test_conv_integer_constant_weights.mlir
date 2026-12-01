@@ -102,3 +102,42 @@ module {
     return %y : tensor<1x2x2x2xi32>
   }
 }
+
+// -----
+
+// The input zero point comes from a DynamicQuantizeLinear of a Relu output,
+// so it is 0 (rebased -128) at compile time: zx8 * D folds to one constant,
+// -128 * [60, -30] = [-7680, 3840], with no zero-point cast or multiply. The
+// quantized bytes reach both quant_convs unchanged (hip.quant_conv reads ui8
+// as x - 128), so no rebase op sits between the quantize and the convs.
+
+// CHECK-LABEL: func.func @main_graph
+// CHECK: %[[Y:.*]] = hip.quantize_linear
+// CHECK-NOT: hip.cast
+// CHECK: hip.quant_conv({{.*}}) ins(%[[Y]], %{{.*}} : tensor<1x3x2x2xui8>, tensor<2x3x1x1xi8>)
+// CHECK: hip.quant_conv({{.*}}) ins(%[[Y]], %{{.*}} : tensor<1x3x2x2xui8>, tensor<1x3x1x1xi8>)
+// CHECK: hip.constant {{.*}}dense<{{\[\[\[\[}}-7680]], {{\[\[}}3840]]]]> : tensor<1x2x1x1xi32>
+// CHECK-NOT: hip.cast
+// CHECK-NOT: hip.mul{{.*}}tensor<1x2x1x1xi32>
+// CHECK: hip.sub
+// CHECK: return
+
+module {
+  func.func @main_graph(%a: tensor<1x3x2x2xf32>) -> tensor<1x2x2x2xi32> {
+    %x = "onnx.Relu"(%a) : (tensor<1x3x2x2xf32>) -> tensor<1x3x2x2xf32>
+    %q, %s, %z = "onnx.DynamicQuantizeLinear"(%x)
+        : (tensor<1x3x2x2xf32>)
+          -> (tensor<1x3x2x2xui8>, tensor<f32>, tensor<ui8>)
+    %w = "onnx.Constant"() {value = dense<[[[[130]], [[140]], [[150]]],
+                                           [[[100]], [[110]], [[120]]]]>
+        : tensor<2x3x1x1xui8>} : () -> tensor<2x3x1x1xui8>
+    %wzp = "onnx.Constant"() {value = dense<120> : tensor<ui8>}
+        : () -> tensor<ui8>
+    %y = "onnx.ConvInteger"(%q, %w, %z, %wzp) {
+      kernel_shape = [1, 1], strides = [1, 1], dilations = [1, 1],
+      group = 1 : i64, auto_pad = "NOTSET"
+    } : (tensor<1x3x2x2xui8>, tensor<2x3x1x1xui8>, tensor<ui8>, tensor<ui8>)
+        -> tensor<1x2x2x2xi32>
+    return %y : tensor<1x2x2x2xi32>
+  }
+}

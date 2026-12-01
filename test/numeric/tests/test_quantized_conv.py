@@ -120,6 +120,66 @@ class TestDynamicQuantizeLinear:
         assert int(np.asarray(actual[2]).reshape(-1)[0]) == 0
         assert np.all(np.asarray(actual[0]) == 0)
 
+    # Activation-sized inputs. The scale must be (max - min) / 255 rounded once
+    # and y must be round(x / scale) exactly as the reference computes them: a
+    # multiply by the reciprocal moves some elements to the neighbouring step,
+    # and in a quantized network every such step feeds the next layer.
+    @staticmethod
+    def _check_exact(model_runner, x, relu=False):
+        x_info = helper.make_tensor_value_info("x", TensorProto.FLOAT, list(x.shape))
+        outputs = [
+            helper.make_tensor_value_info("y", TensorProto.UINT8, list(x.shape)),
+            helper.make_tensor_value_info("y_scale", TensorProto.FLOAT, []),
+            helper.make_tensor_value_info("y_zero_point", TensorProto.UINT8, []),
+        ]
+        nodes = []
+        src = "x"
+        if relu:
+            nodes.append(helper.make_node("Relu", ["x"], ["r"]))
+            src = "r"
+        nodes.append(
+            helper.make_node(
+                "DynamicQuantizeLinear", [src], ["y", "y_scale", "y_zero_point"]
+            )
+        )
+        model = make_model_from_nodes(nodes, [x_info], outputs, opset=13)
+        actual, expected = model_runner.run_sample(model, [x])
+        scale = np.asarray(actual[1]).reshape(-1)[0]
+        assert scale == np.asarray(expected[1]).reshape(-1)[0]
+        assert int(np.asarray(actual[2]).reshape(-1)[0]) == int(
+            np.asarray(expected[2]).reshape(-1)[0]
+        )
+        diff = np.asarray(actual[0]).astype(np.int32) - np.asarray(expected[0]).astype(
+            np.int32
+        )
+        assert np.count_nonzero(diff) == 0, (
+            f"{np.count_nonzero(diff)} of {diff.size} elements differ"
+        )
+
+    def test_exact_range_through_zero(self, model_runner):
+        rng = np.random.default_rng(1301)
+        x = (rng.standard_normal((1, 64, 35, 35)) * 3.0 + 1.0).astype(np.float32)
+        self._check_exact(model_runner, x)
+
+    def test_exact_zero_point_above_127(self, model_runner):
+        rng = np.random.default_rng(1302)
+        x = rng.uniform(-3.0, 1.0, (1, 32, 17, 17)).astype(np.float32)
+        self._check_exact(model_runner, x)
+
+    def test_exact_after_relu(self, model_runner):
+        # A Relu output takes the non-negative lowering: no min reduction and a
+        # constant zero point.
+        rng = np.random.default_rng(1303)
+        x = (rng.standard_normal((1, 192, 35, 35)) * 2.5).astype(np.float32)
+        self._check_exact(model_runner, x, relu=True)
+
+    def test_exact_after_relu_many_spans(self, model_runner):
+        # Spans whose quotient by 255 rounds differently from span * (1 / 255).
+        for seed, amp in ((7, 6.37), (8, 0.913), (9, 41.3)):
+            rng = np.random.default_rng(seed)
+            x = (rng.standard_normal((1, 16, 33, 33)) * amp).astype(np.float32)
+            self._check_exact(model_runner, x, relu=True)
+
 
 class TestConvInteger:
     def test_1d(self, model_runner):
@@ -280,6 +340,57 @@ class TestConvInteger:
         ]
         model = make_model_from_nodes(
             nodes, [x_info], [y_info], initializers=inits, opset=13
+        )
+        actual, expected = model_runner.run_sample(model, [x])
+        compare_outputs(actual, expected, atol=0, rtol=0)
+
+    def test_relu_dynamic_quantize_then_convs(self, model_runner):
+        # A Relu output quantized by DynamicQuantizeLinear has zero point 0:
+        # the input zero-point correction is a compile-time constant, the
+        # quantized bytes feed both convolutions unchanged, and the integer
+        # results must match the reference exactly. The two convs (padded 3x3
+        # and 1x1) share the quantized input, as parallel branches do.
+        rng = np.random.default_rng(1310)
+        x = (rng.standard_normal((1, 24, 13, 13)) * 2.0).astype(np.float32)
+        w3 = self._pattern((16, 24, 3, 3), 251, 37, 11, 5, 3)
+        w1 = self._pattern((8, 24, 1, 1), 239, 13, 29, 0, 0)
+        x_info = helper.make_tensor_value_info("x", TensorProto.FLOAT, list(x.shape))
+        outputs = [
+            helper.make_tensor_value_info("y3", TensorProto.INT32, [1, 16, 13, 13]),
+            helper.make_tensor_value_info("y1", TensorProto.INT32, [1, 8, 13, 13]),
+        ]
+        nodes = [
+            helper.make_node("Relu", ["x"], ["r"]),
+            helper.make_node("DynamicQuantizeLinear", ["r"], ["q", "s", "zp"]),
+            helper.make_node(
+                "ConvInteger",
+                ["q", "w3", "zp", "w3_zp"],
+                ["y3"],
+                kernel_shape=[3, 3],
+                strides=[1, 1],
+                pads=[1, 1, 1, 1],
+                dilations=[1, 1],
+                group=1,
+            ),
+            helper.make_node(
+                "ConvInteger",
+                ["q", "w1", "zp", "w1_zp"],
+                ["y1"],
+                kernel_shape=[1, 1],
+                strides=[1, 1],
+                pads=[0, 0, 0, 0],
+                dilations=[1, 1],
+                group=1,
+            ),
+        ]
+        inits = [
+            numpy_helper.from_array(w3, "w3"),
+            numpy_helper.from_array(np.asarray(109, dtype=np.uint8), "w3_zp"),
+            numpy_helper.from_array(w1, "w1"),
+            numpy_helper.from_array(np.asarray(141, dtype=np.uint8), "w1_zp"),
+        ]
+        model = make_model_from_nodes(
+            nodes, [x_info], outputs, initializers=inits, opset=13
         )
         actual, expected = model_runner.run_sample(model, [x])
         compare_outputs(actual, expected, atol=0, rtol=0)
