@@ -5,6 +5,8 @@
 #ifndef HIP_ARTIFACT_ABI_H
 #define HIP_ARTIFACT_ABI_H
 
+#include <cstdint>
+
 // Single source of truth for the per-model artifact's C-ABI symbol names and
 // the embedded-metadata global names. These names form the contract between
 // the producer (GenerateInterface emits the functions / globals; CompilerDriver
@@ -53,6 +55,13 @@ inline constexpr const char *kOpStateSet = "hipdnn_ep_op_state_set";
 //                        inference_get_metadata_json for the tools.
 inline constexpr const char *kMetadataBlobGlobal = "__metadata_blob";
 inline constexpr const char *kMetadataJsonGlobal = "__metadata_json";
+
+// Bytes before and after its input that a compiled Winograd conv kernel may
+// read (hip.winograd_conv input_guard_bytes). Defined here because both sides
+// depend on it: the compiler builds the kernel with it, and the runtime's
+// pool slack (kPoolGuard in lib/Runtime/hipdnn_ep_runtime_state.cpp) must
+// cover it. See kWinogradInputGuardBytes in hip/Compiler/WinogradKernel.h.
+inline constexpr int64_t kWinogradInputGuardBytes = 16;
 
 } // namespace hipdnn::abi
 
