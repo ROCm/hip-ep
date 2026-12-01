@@ -159,7 +159,9 @@ shape strings are the native leaves' strings: MatMulNBits `M_N_K_gs` with an
 optional `_noz`; GQA `B_H_G_D_len` for decode or `B_H_G_D_sq` for prefill. FP16
 GQA also accepts its native window/sink/smooth fields. FP16 prefill requires
 `_past<length>`, including `_past0`; INT8 prefill has no past suffix. Ranking
-currently excludes padding cases. M-blocked MatMulNBits has no `tile_m` in the
+supports padded FP16/W4 with the suffix `_padrow_p<K/2+128>` (after `_noz`
+when symmetric). It uses the complete repack wrapper and the separate padded
+cache key; other leaves retain their arrival entries. M-blocked MatMulNBits has no `tile_m` in the
 existing LUT schema and therefore participates as a default singleton.
 
 Every candidate must pass the owning leaf's CPU reference first. Screen all

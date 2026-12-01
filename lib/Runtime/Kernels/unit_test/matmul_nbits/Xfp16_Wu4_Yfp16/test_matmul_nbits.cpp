@@ -89,6 +89,11 @@ extern "C" const size_t               kMatmulNbitsLutBlobCount    = 1;
 #include <thread>
 #include <tuple>
 #include <vector>
+#ifdef _WIN32
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
 
 // ---- Tiny inline coverage-tier resolver + CSV writer (replaces
 // unit_test/common/coverage.h + csv_writer.h) ----
@@ -291,7 +296,7 @@ static std::string beside_exe(const char* name) {
 // handle this process started with, so freopen() here would not move it.
 // hipdnn-kernel-ut.exe starts each leaf with stderr on the file named in
 // HIPDNN_KERNEL_UT_STDERR, and this reads back what `fn` appended. Started any
-// other way, the leaf falls back to freopen(), which captures the kernels only
+// other way, the leaf redirects its descriptor, which captures the kernels only
 // when they are linked into this executable (the local make build).
 template <typename Fn>
 static std::vector<std::string> capture_stderr(Fn&& fn) {
@@ -301,20 +306,62 @@ static std::vector<std::string> capture_stderr(Fn&& fn) {
   const bool redirect = !leaf_stderr || !leaf_stderr[0];
   const char* path = redirect ? kCapture : leaf_stderr;
   std::streamoff start = 0;
+  int saved_stderr = -1;
   std::fflush(stderr);
   if (redirect) {
-    if (!std::freopen(kCapture, "w", stderr)) {
-      std::freopen("CON", "w", stderr);  // the failed freopen closed it
-      fn();
-      return {};
+#ifdef _WIN32
+    saved_stderr = _dup(_fileno(stderr));
+#else
+    saved_stderr = dup(fileno(stderr));
+#endif
+    if (saved_stderr < 0) throw std::runtime_error("UT capture: cannot save stderr");
+    FILE* capture_file = std::fopen(kCapture, "w");
+    if (!capture_file) {
+#ifdef _WIN32
+      _close(saved_stderr);
+#else
+      close(saved_stderr);
+#endif
+      throw std::runtime_error("UT capture: cannot open capture file");
+    }
+#ifdef _WIN32
+    const int redirected = _dup2(_fileno(capture_file), _fileno(stderr));
+#else
+    const int redirected = dup2(fileno(capture_file), fileno(stderr));
+#endif
+    std::fclose(capture_file);
+    if (redirected < 0) {
+#ifdef _WIN32
+      _close(saved_stderr);
+#else
+      close(saved_stderr);
+#endif
+      throw std::runtime_error("UT capture: cannot redirect stderr");
     }
   } else {
     std::ifstream log(path, std::ios::binary | std::ios::ate);
     if (log) start = log.tellg();
   }
-  fn();
-  std::fflush(stderr);
-  if (redirect) std::freopen("CON", "w", stderr);
+  auto restore_stderr = [&]() {
+    std::fflush(stderr);
+    if (saved_stderr >= 0) {
+#ifdef _WIN32
+      _dup2(saved_stderr, _fileno(stderr));
+      _close(saved_stderr);
+#else
+      dup2(saved_stderr, fileno(stderr));
+      close(saved_stderr);
+#endif
+      saved_stderr = -1;
+    }
+  };
+  try {
+    fn();
+  } catch (...) {
+    restore_stderr();
+    throw;
+  }
+  restore_stderr();
 
   std::vector<std::string> lines;
   {
@@ -493,6 +540,22 @@ static void genCase(int M, int K, int N, int gs, bool zero, bool fp32,
     for (size_t i = 0; i < zerosF.size(); ++i) out.zeros[i] = float_to_half(zerosF[i]);
   }
 
+  // Reference the values supplied to the kernel, after dtype conversion.
+  // Preserve random draw order, nibble packing and all device input bytes.
+  if (fp32) {
+    out.A32 = A;
+  } else {
+    out.A16.resize(A.size());
+    for (size_t i = 0; i < A.size(); ++i) {
+      out.A16[i] = float_to_half(A[i]);
+      A[i] = half_to_float(out.A16[i]);
+    }
+  }
+  for (size_t i = 0; i < scalesF.size(); ++i)
+    scalesF[i] = half_to_float(out.scales[i]);
+  for (size_t i = 0; i < zerosF.size(); ++i)
+    zerosF[i] = half_to_float(out.zeros[i]);
+
   // fp32 reference: C[m,n] = sum_k A[m,k] * (Bq[n,k] - zp) * scale. Threaded
   // over N (each output column is independent, no cross-column state) so the
   // wider M/K/N shapes in the coverage sweep (buildCases() below) stay
@@ -536,12 +599,8 @@ static void genCase(int M, int K, int N, int gs, bool zero, bool fp32,
   }
 
   if (fp32) {
-    out.A32.resize(A.size());
-    for (size_t i = 0; i < A.size(); ++i) out.A32[i] = A[i];
     out.Cref32 = std::move(Cref);
   } else {
-    out.A16.resize(A.size());
-    for (size_t i = 0; i < A.size(); ++i) out.A16[i] = float_to_half(A[i]);
     out.Cref16.resize(Cref.size());
     for (size_t i = 0; i < Cref.size(); ++i) out.Cref16[i] = float_to_half(Cref[i]);
   }
@@ -627,7 +686,7 @@ static bool runOne(const Case& c, int idx, const hipdnn_ep_test::timing::RankRow
   const char* entry = c.route == 1 ? "hip_matmul_nbits_dp4a" :
       c.route == 2 ? "hip_matmul_nbits_u4_wmma_padrow" : "hip_matmul_nbits";
   hipdnn_ep_test::timing::CaseScope timing_case("matmul_nbits/Xfp16_Wu4_Yfp16", timing_shape, entry);
-  const UtNbitsShape rank_shape{c.M, c.N, c.K, 4, c.gs, c.zero ? 1 : 0, 2};
+  const UtNbitsShape rank_shape{c.M, c.N, c.K, 4, c.gs, c.zero ? 1 : 0, 2, c.b_row_bytes};
   if (rank_row && std::getenv("HIPDNN_UT_RANK_CATALOG")) {
 #ifdef HIPDNN_UT_RANK_NBITS_ADAPTER
     hipdnn_ep_test::timing::printNbitsCatalog(rank_shape);
@@ -636,7 +695,7 @@ static bool runOne(const Case& c, int idx, const hipdnn_ep_test::timing::RankRow
     throw std::runtime_error("UT rank: MatMulNBits catalog requires standalone RANK=1 build");
 #endif
   }
-  if (rank_row && (c.route || c.zp_u8))
+  if (rank_row && (c.route == 1 || c.zp_u8))
     throw std::invalid_argument("UT ranking does not represent custom route/zero-point inputs");
   std::string pinned_config;
   const char* pin = std::getenv((c.route == 1) ? "HIPDNN_EP_MATMUL_DP4A_CFG" : "HIPDNN_MATMUL_NBITS_WMMA_CFG");
@@ -780,11 +839,8 @@ static bool runOne(const Case& c, int idx, const hipdnn_ep_test::timing::RankRow
     };
     const auto options = hipdnn_ep_test::timing::nbitsRankOptions(rank_shape, *rank_row, validate);
     hipdnn_ep_test::rotatedMeanMs(stream, 0, weights, [&](int i) {
-      return hip_matmul_nbits(stream, dA, weights.part(i, 0), weights.part(i, 1),
-                       c.zero ? weights.part(i, 2) : nullptr, nullptr, dC, c.M,
-                       c.N, c.K, /*batch_count=*/1, /*bits=*/4, c.gs,
-                       static_cast<int>(elem), /*zp_elem_size=*/2, nullptr,
-                       nullptr);
+      return invoke(weights.part(i, 0), weights.part(i, 1),
+                    c.zero ? weights.part(i, 2) : nullptr);
     }, &options);
     }
     hipFree(dA); hipFree(dB); hipFree(dS); if (dZ) hipFree(dZ); hipFree(dC);
@@ -1022,11 +1078,22 @@ static int runMain(int argc, char* argv[]) {
       for (size_t i = 0; i < rows.size(); ++i) {
         int m = 0, n = 0, k = 0, gs = 0, end = 0;
         if (std::sscanf(rows[i].shape.c_str(), "M%d_N%d_K%d_gs%d%n", &m, &n, &k, &gs, &end) != 4 ||
-            m <= 0 || n <= 0 || k <= 0 || gs <= 0 ||
-            (rows[i].shape.substr(end) != "" && rows[i].shape.substr(end) != "_noz"))
+            m <= 0 || n <= 0 || k <= 0 || gs <= 0)
           throw std::invalid_argument("UT rank: malformed MatMulNBits shape");
-        if (!sweep::runOne({m, k, n, gs, rows[i].shape.substr(end).empty(), sweep::kFp32},
-                           static_cast<int>(i), &rows[i])) return 1;
+        std::string suffix = rows[i].shape.substr(end);
+        const bool no_zeros = suffix.rfind("_noz", 0) == 0;
+        if (no_zeros) suffix.erase(0, 4);
+        sweep::Case c{m, k, n, gs, !no_zeros, sweep::kFp32};
+        if (!suffix.empty()) {
+          int pitch = 0, used = 0;
+          if (std::sscanf(suffix.c_str(), "_padrow_p%d%n", &pitch, &used) != 1 ||
+              used != static_cast<int>(suffix.size()) || m < 8 || k % gs ||
+              pitch != k / 2 + 128)
+            throw std::invalid_argument("UT rank: malformed padded MatMulNBits shape");
+          c.route = 2;
+          c.b_row_bytes = pitch;
+        }
+        if (!sweep::runOne(c, static_cast<int>(i), &rows[i])) return 1;
       }
       HIP_CHECK(hipDeviceSynchronize());
       return 0;
