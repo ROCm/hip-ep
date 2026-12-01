@@ -39,20 +39,20 @@ See the [HIP EP website](https://rocm.github.io/hip-ep/) for documentation and b
 
 ## Performance
 
-Latest `main` ([`632722c`](https://github.com/ROCm/hip-ep/commit/632722c), 2026-11-27) on Strix Halo. See the [benchmarks page](https://rocm.github.io/hip-ep/docs/benchmarks/) for more models and prompt lengths.
+Latest `main` ([`af84c96`](https://github.com/ROCm/hip-ep/commit/af84c96), 2026-11-30) on Strix Halo. See the [benchmarks page](https://rocm.github.io/hip-ep/docs/benchmarks/) for more models and prompt lengths.
 
 | Model | Input (tokens) | TTFT (s) | Decode TPS |
 |---|---|--:|--:|
-| Qwen3.8-Flash-Next | 16K text + 1.8K image | 14.76 | 33.39 |
-| Qwen3.8-27B | 16K text + 1.8K image | 39.13 | 13.53 |
-| Qwen3.5-122B-A10B | 16K text + 1.8K image | 21.44 | 28.46 |
-| Nemotron-3-Super-120B-A12B | 16K text | 25.07 | 22.07 |
-| Nemotron-3.5-Lightning-30B-A3B | 16K text | 6.65 | 67.03 |
-| Laguna-S-2.1 (118B) | 16K text | 12.63 | 27.81 |
-| Laguna-XS-2.1 | 16K text | 5.80 | 48.93 |
-| Mistral-Small-4-119B-2603 | 16K text + 2.4K image | 14.45 | 12.88 |
-| Gemma 4 26B-A4B | 16K text + 0.25K image | 9.95 | 42.04 |
-| Step-3.5-Flash | 16K text | 229.80 | 17.17 |
+| Qwen3.8-Flash-Next | 16K text + 1.8K image | 14.57 | 35.37 |
+| Qwen3.8-27B | 16K text + 1.8K image | 39.63 | 13.98 |
+| Qwen3.5-122B-A10B | 16K text + 1.8K image | 21.58 | 29.14 |
+| Nemotron-3-Super-120B-A12B | 16K text | 25.23 | 22.80 |
+| Nemotron-3.5-Lightning-30B-A3B | 16K text | 6.56 | 70.01 |
+| Laguna-S-2.1 (118B) | 16K text | 12.64 | 32.02 |
+| Laguna-XS-2.1 | 16K text | 5.70 | 59.66 |
+| Mistral-Small-4-119B-2603 | 16K text + 2.4K image | 15.20 | 12.94 |
+| Gemma 4 26B-A4B | 16K text + 0.25K image | 9.75 | 42.61 |
+| Step-3.5-Flash | 16K text | 225.78 | 27.25 |
 | OptiMind-RL (new) | 16K text | 4.68 | 77.47 |
 
 ## Key features
