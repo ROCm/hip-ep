@@ -62,6 +62,28 @@ zero-points combo. At startup the exe prints `coverage=N -> running
 <n> matmul_nbits cases`. No human edits a shape list -- there is no
 `shapes.csv` or `gen_data.py` in this leaf.
 
+After the sweep, every tier also runs the `group` namespace (untimed, no
+`results.csv` rows): the grouped dp4a GEMV `hip_matmul_nbits_dp4a_group` and
+the kernels that hand it an int8 copy of its activation row.
+
+- `hip_skip_rms_norm_quant`, `hip_hyper_connection_pre_mix_quant` and
+  `hip_hyper_connection_post_mix_norm_quant`: the copy must equal
+  `hip_matmul_nbits_quant_act_i8` on the producer's fp16 output byte for
+  byte, and the fp16 outputs must equal the plain entry point's. The cases
+  reach every body: the norm's row, packed two-pass and unaligned fallback;
+  post-mix hidden sizes off a 32-group boundary, on the 1024-thread kernel,
+  and on the 256-thread kernel.
+- `hip_matmul_nbits_dp4a_group`: concat groups of 1 to 4 segments, including
+  widths that end mid-tile, and SiLU gate/up pairs, at group sizes 32 and 128
+  with and without zero points, against the CPU reference. A run from a
+  prefilled copy (`quantize_a = 0`), including the norm's copy, must give the
+  same bytes as the group's own quantization. Unsupported groups must be
+  refused.
+- `hip_hyper_connection_post_mix_norm` at 1, 7 and 16 rows (1024-thread
+  kernel) against 17 rows (256-thread kernel, 68 pairs): residual identical,
+  normed within 1 fp16 ulp or 8 fp32 ulps.
+- `hip_matmul_nbits_silu_mul`, in place and not, against the CPU.
+
 `MODE=lookup` (default) -- resolves from `hip/autotune/matmul_nbits/lut/<arch>.fb`
 if it exists for the arch in `OFFLOAD`, else falls back to `autotune` with a
 warning. `MODE=autotune` always sweeps, ignoring any `.fb`. `MODE=lookup`
