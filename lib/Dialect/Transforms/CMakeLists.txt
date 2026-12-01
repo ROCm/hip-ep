@@ -72,6 +72,7 @@ add_library(HipDialectTransforms STATIC
   RebiasUnsignedQuantize.cpp
   RelaxMultiDynExpandShape.cpp
   RocMlirPreFusion.cpp
+  RocMlirPrepareElementwise.cpp
   RocMlirPrepareQuant.cpp
   ResolveExternConstants.cpp
   ResolveMemRefDims.cpp

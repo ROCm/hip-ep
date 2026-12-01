@@ -613,6 +613,7 @@ void mlir::hip::addRocMlirFusionPasses(
   // splits hip.matmul_nbits into the chain the anchor fusion outlines: the
   // merged op is split the same way.
   pm.addNestedPass<func::FuncOp>(createMergeSiblingMatmulsPass());
+  pm.addNestedPass<func::FuncOp>(createRocMlirPrepareElementwisePass());
   pm.addNestedPass<func::FuncOp>(createHoistPointwiseOverViewsPass());
   pm.addNestedPass<func::FuncOp>(createRocMlirPrepareQuantPass());
   pm.addNestedPass<func::FuncOp>(createFuseRocMlirElementwisePass());

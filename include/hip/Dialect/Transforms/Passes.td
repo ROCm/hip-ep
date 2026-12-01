@@ -205,6 +205,28 @@ def HoistPointwiseOverViewsPass
   let dependentDialects = ["mlir::tensor::TensorDialect"];
 }
 
+def RocMlirPrepareElementwisePass
+    : Pass<"hip-rocmlir-prepare-elementwise", "mlir::func::FuncOp"> {
+  let summary = "Rewrite ops with no rocMLIR lowering into pointwise ops";
+  let description = [{
+    Runs on the rocMLIR path before hip-fuse-rocmlir-elementwise, on the
+    top-level block of main_graph:
+
+    - A hip.batch_norm with constant parameters (one that
+      hip-fold-batch-norm could not move into a convolution) becomes
+      x * s + t with the per-channel s and t folded at compile time and
+      broadcast as [1, C, 1, ...]. The mul and add join a neighbouring
+      kernel, or one elementwise kernel of their own, instead of the batch
+      norm's HIP kernel.
+    - A hip.reduce_sum or hip.reduce_mean over one static axis of extent 2
+      to 4 becomes the sum of that axis's slices (times 1/n for a mean) when
+      its result reaches a gemm or convolution through single-use pointwise
+      ops and views. The slices are views the kernel reads in place, so the reduce
+      launch goes away.
+  }];
+  let dependentDialects = ["mlir::tensor::TensorDialect"];
+}
+
 def RocMlirPreFusionPass
     : Pass<"hip-rocmlir-pre-fusion", "mlir::func::FuncOp"> {
   let summary = "Rewrite main_graph into forms the rocMLIR fusion can take";
