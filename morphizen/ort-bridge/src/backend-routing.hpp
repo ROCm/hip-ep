@@ -19,11 +19,11 @@ enum class GpuBackend { Hip, MIGraphX, Auto };
 inline constexpr const char *kGpuBackendOption = "gpu_backend";
 
 // Bumped whenever the automatic choice changes, so a logged decision can be
-// reproduced. v2: a rule table (backend-routing.cpp) orders the eligible
+// reproduced. A rule table (backend-routing.cpp) orders the eligible
 // backends per graph class; the first backend that compiles the whole graph
-// wins. Convolution-dominated graphs try MIGraphX first, everything else HIP
-// first.
-inline constexpr int kRoutingPolicyVersion = 2;
+// wins. v3: quantized graphs try HIP first, every other eligible graph
+// MIGraphX first (v2 sent only convolution-dominated graphs to MIGraphX).
+inline constexpr int kRoutingPolicyVersion = 3;
 
 // Accepts "hip", "migraphx" and "auto"; anything else is nullopt.
 std::optional<GpuBackend> parse_gpu_backend(const std::string &value);

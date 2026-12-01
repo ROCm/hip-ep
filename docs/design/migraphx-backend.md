@@ -58,10 +58,10 @@ fails the same way and names `HIPDNN_EP_GPU_BACKEND`.
 switches used to measure one path on its own. `auto` follows the routing policy
 in section 3. Without the plugin, `auto` gives the same result as `hip`.
 
-## 3. Routing policy v2
+## 3. Routing policy v3
 
 Source: `morphizen/ort-bridge/src/backend-routing.{hpp,cpp}`
-(`kRoutingPolicyVersion = 2`).
+(`kRoutingPolicyVersion = 3`).
 
 `GetCapability` builds a `GraphSummary` (op counts, input names, model path,
 static input/output dims) and calls `plan_backends(requested, summary,
@@ -85,9 +85,24 @@ Fixed outcomes, checked before the rule table:
 | Rule | Applies when | Order | Why |
 |---|---|---|---|
 | `quantized` | Any `QuantizeLinear`, `DequantizeLinear`, `DynamicQuantizeLinear`, `QLinearConv`, `QLinearMatMul`, `MatMulInteger`, `ConvInteger`, `MatMulNBits` | HIP, MIGraphX | hip-ep has tuned INT8/INT4 paths; MIGraphX quantized accuracy is not validated here |
-| `hip-preferred-op` | Any `GridSample` | HIP, MIGraphX | simplebev (GridSample) ran 0.52x of HIP on MIGraphX |
-| `convolution-dominated` | `Conv` + `ConvTranspose` > 0 and >= `MatMul` + `Gemm` + `Einsum` | MIGraphX, HIP | CNNs measured 1.4x-5x faster on MIGraphX (section 8) |
-| `default` | Everything else | HIP, MIGraphX | Transformers and other graphs stay on HIP when HIP compiles them |
+| `default` | Everything else | MIGraphX, HIP | MIGraphX measured faster at equal accuracy (below) |
+
+Evidence (Strix Halo gfx1151, Windows and Linux, cosine against ORT CPU equal
+on both backends): MIGraphX was faster on every CNN (2x-5x: ResNet-50,
+MobileNetV2, EfficientNet, HRNet, YOLO, DeepLabV3, SSD, BEVFormer), every
+transformer-style graph (CLIP 1.15x, SAM2 encoder 1.3x and decoder 2.5x,
+DETR 2.5x, Swin/SwinV2 1.4x-2.7x) and CenterPoint (3.3x, which has
+`GridSample`); HIP was faster only on simplebev (MIGraphX 0.6x). Policy v2
+sent only convolution-dominated graphs to MIGraphX and kept `GridSample`
+graphs on HIP.
+
+Costs of trying MIGraphX first:
+- Session creation is longer: MIGraphX compiles in 10-95 s on these models
+  against 2-22 s for HIP.
+- A graph MIGraphX cannot compile spends that time failing before HIP takes
+  it, up to 30-40 min for the 8x-batch SwinV2 models and DeepSORT. Bounding
+  the compile time needs a MIGraphX option or a fast pre-check; neither
+  exists in the C API used here.
 
 A new rule is one row in `kAutoRules` (name, predicate on `GraphSummary`,
 order, reason); a new backend is one `GpuBackend` value and one `TryClaim*`
@@ -107,9 +122,9 @@ Every decision is logged at ORT INFO level and through `MY_LOG(1)`. `tried`
 lists the backends that failed before the chosen one:
 
 ```
-hip-ep backend=migraphx policy_version=2 requested=auto rule=convolution-dominated reason=convolution-dominated graph
-hip-ep backend=hip policy_version=2 requested=auto rule=convolution-dominated reason=convolution-dominated graph tried=[migraphx: unavailable: <error>]
-hip-ep backend=none policy_version=2 requested=migraphx rule=requested reason=gpu_backend=migraphx tried=[migraphx: ineligible: <reason>]
+hip-ep backend=migraphx policy_version=3 requested=auto rule=default reason=MIGraphX measured faster on non-quantized graphs
+hip-ep backend=hip policy_version=3 requested=auto rule=default reason=MIGraphX measured faster on non-quantized graphs tried=[migraphx: unavailable: <error>]
+hip-ep backend=none policy_version=3 requested=migraphx rule=requested reason=gpu_backend=migraphx tried=[migraphx: ineligible: <reason>]
 ```
 
 The first run of each compiled graph also logs, at ORT INFO level, the
@@ -219,7 +234,7 @@ uses, so the MIGraphX runtime DLLs already in `gpu-test-package` match it.
 | Topic | Decision | Reason |
 |---|---|---|
 | ONNX source | Model file path (plan option B) | No protobuf export; follows the "no raw ONNX protobuf" rule. Sessions from bytes are ineligible |
-| Default | `auto` | Uses MIGraphX only where it was measured faster (convolution graphs), HIP elsewhere; any failure falls back to the other backend |
+| Default | `auto` | MIGraphX first except for quantized graphs (measured faster on all but one of the models above); any compile failure falls back to the other backend |
 | Linking | Separate plugin, loaded at run time | `libhipgpu` builds and runs where MIGraphX is absent; keeps MIGraphX's LLVM/COMGR out of the EP's link |
 | Policy storage | Rule table in code (`kAutoRules`, `kRoutingPolicyVersion`) | Rules are op-count predicates; a data file adds parsing and versioning for a handful of rows |
 | Execution | `run_async` on a plugin-owned stream + stream sync | hip-ep is not stream-aware; running on ORT's stream comes with stream support |
@@ -228,15 +243,20 @@ uses, so the MIGraphX runtime DLLs already in `gpu-test-package` match it.
 
 ## 7. Not in this change (open items)
 
-- **GPU validation.** Windows Strix Halo (gfx1151) only, through CI (section
-  8) and the Jenkins `daily_hip_ep_onnx` vision models run with
-  `HIPDNN_EP_GPU_BACKEND=migraphx`. Linux and MI300 are not yet run on a GPU;
-  the Linux plugin builds against `migraphx_libs 2.18.0+rocm10.1.0`, which
-  shares TheRock 10.1.0's `libamdhip64.so.7` with hip-ep.
+- **GPU validation.** Strix Halo (gfx1151) only: Windows through CI (section
+  8) and Jenkins `daily_hip_ep_onnx`; Linux through Jenkins and direct runs on
+  the team's Strix Halo hosts (the Linux plugin builds against
+  `migraphx_libs 2.18.0+rocm10.1.0`, which shares TheRock 10.1.0's
+  `libamdhip64.so.7` with hip-ep). MI300 and multi-GPU are not run.
 - **MIGraphX compile failures.** Three of the Jenkins vision models do not
   compile in MIGraphX itself (`bevformer-tiny-temporal-sim`: `simplify_reshapes:
   vector too long`; the two 8x Swin-v2 models: `BROADCAST: (target rank 6 -
-  axis 1) is less than input rank 6`). Under `auto` they stay on HIP.
+  axis 1) is less than input rank 6`), nor does DeepSORT (TopK inside a Loop:
+  `adaptive_topk_benchmark: all candidates failed to run`). Under `auto` the
+  first three fall back to HIP after the failed compile; DeepSORT runs on
+  neither backend (HIP has no Elu/Loop support).
+- **MIGraphX error text.** The C API reports only "Failed to call function";
+  MIGraphX prints the cause to stderr, which the plugin does not capture.
 - **Session memory.** After the stream fix, 15 SqueezeNet MIGraphX session
   create/run/destroy cycles stay within about 1870-1990 MiB of process memory
   with no upward trend, like the umbrella EP's standalone MIGraphX; plugin-only
@@ -267,14 +287,14 @@ uses, so the MIGraphX runtime DLLs already in `gpu-test-package` match it.
 
 | Test | Needs GPU | Checks |
 |---|---|---|
-| `BackendRoutingUnitTest` (`test/runtime/test_backend_routing.cpp`) | No | Option parsing; every eligibility rule; every policy v2 rule and fixed outcome on op mixes of real models (ResNet, Swin, DETR, QDQ, MatMulNBits, GridSample) |
+| `BackendRoutingUnitTest` (`test/runtime/test_backend_routing.cpp`) | No | Option parsing; every eligibility rule; every policy v3 rule and fixed outcome on op mixes of real models (ResNet, Swin, QDQ, MatMulNBits, GridSample) |
 | `MlirE2ETest.InvalidGpuBackendFailsSession` | No (mock) | A misspelt value fails session creation and names `gpu_backend` |
 | `MlirE2ETest.MigraphxWithoutPluginClaimsNothing` | No (mock) | `gpu_backend=migraphx` never falls back to HIP |
 | `MlirE2ETest.TwoLayerConvSession` | No (mock) | Default `auto` without the plugin still runs a convolution graph on HIP |
 | CI step "Run MIGraphX backend smoke test (GPU)" (`windows-gpu-test.yml`) | Yes (Strix Halo runner) | `two_layer_conv` (`gpu_backend=migraphx`) and `elu_two_io` (`auto`) must log `backend=migraphx`; ONNX Model Zoo ResNet-50, MobileNetV2, SqueezeNet 1.1 and EfficientNet-Lite4 (batch fixed to 1 by `fetch_migraphx_cnn_models.py`) run on MIGraphX and on HIP. Each is compared with ORT CPU (cosine, max abs, top-1) and timed (P50). Fails when a MIGraphX cosine is below 0.999 |
 | CI step "Run Physical AI stand-in models (GPU)" (`fetch_physical_ai_standins.py`, cached in the runner workspace) | Yes (Strix Halo runner) | Public stand-ins for the AIESW-51526 list (EfficientNetV2-S, HRNet-W64, YOLOv10n, CLIP ViT-B/16 vision, DeepLabV3-MobileViT, SAM2.1 hiera-tiny encoder with external `.onnx_data` weights) with `auto`, `migraphx` and `hip` against ORT CPU; reports the rule, backend, cosine and P50. YOLOv10n gets a real image (`bus.jpg`) and is compared by detections (`compare_detections.py`: same class, IoU >= 0.9, score within 0.01), because its top-300 output rows are score-ordered and near-tied rows reorder under any rounding difference (CPU against CPU with 1e-6 input noise: raw cosine 0.954). Gate: `auto` runs and matches ORT CPU; the step does not fail the job |
 | CI step "Run MIGraphX + HIP coexistence check (Python)" (`migraphx_coexistence_check.py`) | Yes (Strix Halo runner) | A `hip` and a `migraphx` session of ResNet-50 in one process, run alternately, both cosine >= 0.999 against ORT CPU; repeated MIGraphX session create/run/destroy with process memory reported |
-| `MigraphxMockE2ETest` (`backend-mlir-compiler/test/test_e2e_migraphx_mock.cpp`) | No (mock runtime + mock plugin) | `HIPDNN_EP_GPU_BACKEND` selection, override by the provider option, invalid value; whole-graph claim and input/output binding; `auto` sends a convolution graph to MIGraphX first and falls back to HIP when MIGraphX fails, keeps other graphs on HIP and uses MIGraphX when HIP fails, stays on HIP with EPContext; `hip` never uses MIGraphX; each eligibility rule on a real ORT graph; in-memory sessions; CPU fallback unchanged; compile failure, output-count mismatch, run failure, EPContext rejection |
+| `MigraphxMockE2ETest` (`backend-mlir-compiler/test/test_e2e_migraphx_mock.cpp`) | No (mock runtime + mock plugin) | `HIPDNN_EP_GPU_BACKEND` selection, override by the provider option, invalid value; whole-graph claim and input/output binding; `auto` sends non-quantized graphs to MIGraphX first and falls back to HIP when MIGraphX fails, keeps a quantized graph on HIP and uses MIGraphX when HIP cannot compile it, stays on HIP with EPContext; the first-run log names the backend; `hip` never uses MIGraphX; each eligibility rule on a real ORT graph; in-memory sessions; CPU fallback unchanged; compile failure, output-count mismatch, run failure, EPContext rejection |
 
 `MigraphxMockE2ETest` loads `mock_migraphx_plugin.cpp`, which implements the
 plugin ABI without MIGraphX and writes

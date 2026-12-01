@@ -100,48 +100,45 @@ static bool order_is(const BackendPlan &p, std::vector<GpuBackend> want) {
 }
 
 // Policy v2 on the op mixes of models measured on Strix Halo.
-static void testPolicyV2() {
+static void testPolicyV3() {
   const auto H = GpuBackend::Hip, M = GpuBackend::MIGraphX;
   const auto A = GpuBackend::Auto;
 
   auto p = plan_backends(A, cnn(), false);
-  CHECK(order_is(p, {M, H}) && p.rule == "convolution-dominated",
+  CHECK(order_is(p, {M, H}) && p.rule == "default",
         "CNN (ResNet-50 mix): MIGraphX first, HIP fallback");
 
-  // Swin-tiny: Conv 1, MatMul 27, Gemm 49 -> transformer, HIP first.
+  // Swin-tiny (Conv 1, MatMul 27, Gemm 49): MIGraphX measured 1.36x faster.
   p = plan_backends(A,
                     graph({{"Conv", 1},
                            {"MatMul", 27},
                            {"Gemm", 49},
                            {"LayerNormalization", 25}}),
                     false);
-  CHECK(order_is(p, {H, M}) && p.rule == "default",
-        "vision transformer: HIP first");
+  CHECK(order_is(p, {M, H}) && p.rule == "default",
+        "vision transformer: MIGraphX first");
 
-  // DETR-R50: Conv 54, MatMul 34, Gemm 95 -> matmul-dominated, HIP first.
-  p = plan_backends(A, graph({{"Conv", 54}, {"MatMul", 34}, {"Gemm", 95}}),
-                    false);
-  CHECK(order_is(p, {H, M}), "DETR: HIP first");
-
-  // simplebev: Conv 124 but GridSample (MIGraphX 0.52x) -> HIP first.
+  // CenterPoint has GridSample and runs 3.3x faster on MIGraphX; v2's
+  // GridSample rule is gone.
   p = plan_backends(A, graph({{"Conv", 124}, {"MatMul", 4}, {"GridSample", 3}}),
                     false);
-  CHECK(order_is(p, {H, M}) && p.rule == "hip-preferred-op",
-        "GridSample graph: HIP first");
+  CHECK(order_is(p, {M, H}) && p.rule == "default",
+        "GridSample graph: MIGraphX first");
 
-  // Quantized CNN: QDQ wins over convolution-dominated.
+  // Quantized graphs stay HIP first, also when convolutions dominate.
   p = plan_backends(
       A,
       graph({{"Conv", 26}, {"QuantizeLinear", 30}, {"DequantizeLinear", 30}}),
       false);
   CHECK(order_is(p, {H, M}) && p.rule == "quantized",
-        "quantized graph: HIP first");
+        "quantized graph: HIP first, MIGraphX fallback");
   p = plan_backends(A, graph({{"MatMulNBits", 32}}), false);
-  CHECK(p.rule == "quantized", "MatMulNBits counts as quantized");
+  CHECK(order_is(p, {H, M}) && p.rule == "quantized",
+        "MatMulNBits counts as quantized");
 
-  // No convolution at all (e.g. Elu/Add graph): HIP first, as policy v1.
+  // No convolution at all (Elu/Add graph): MIGraphX first.
   p = plan_backends(A, graph({{"Add", 1}, {"Elu", 2}}), false);
-  CHECK(order_is(p, {H, M}) && p.rule == "default", "no conv: HIP first");
+  CHECK(order_is(p, {M, H}) && p.rule == "default", "no conv: MIGraphX first");
 
   // Ineligible graphs never try MIGraphX.
   auto g = cnn();
@@ -165,7 +162,7 @@ int main() {
   testParseGpuBackend();
   testStaticCnnIsEligible();
   testRejections();
-  testPolicyV2();
+  testPolicyV3();
   if (failures) {
     std::fprintf(stderr, "%d failure(s)\n", failures);
     return 1;

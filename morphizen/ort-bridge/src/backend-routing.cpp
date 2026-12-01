@@ -78,23 +78,6 @@ bool is_quantized(const GraphSummary &g) {
                        "MatMulInteger", "ConvInteger", "MatMulNBits"}) > 0;
 }
 
-// Ops whose graphs measured slower on MIGraphX than on HIP (simplebev with
-// GridSample: 0.52x on Strix Halo).
-bool has_hip_preferred_op(const GraphSummary &g) {
-  return count_any(g, {"GridSample"}) > 0;
-}
-
-// Convolutions at least as frequent as matrix multiplies: ResNet, MobileNet,
-// EfficientNet, SqueezeNet, SSD, YOLO, BEVFormer backbone, DeepLab (MIGraphX
-// 1.0x-5.2x faster, cosine 1.000000 fp32 / >= 0.9999 fp16 on Strix Halo).
-// Transformer-style graphs (Swin, DETR) stay HIP-first: three of them failed
-// to compile in MIGraphX, one only after ~30 minutes.
-bool is_convolution_dominated(const GraphSummary &g) {
-  const size_t conv = count_any(g, {"Conv", "ConvTranspose"});
-  const size_t matmul = count_any(g, {"MatMul", "Gemm", "Einsum"});
-  return conv > 0 && conv >= matmul;
-}
-
 bool always(const GraphSummary &) { return true; }
 
 struct Rule {
@@ -105,17 +88,20 @@ struct Rule {
   const char *reason;
 };
 
-// Policy v2, first match wins. Add a rule by adding a row; bump
+// Policy v3, first match wins. Add a rule by adding a row; bump
 // kRoutingPolicyVersion and cover it in test_backend_routing.cpp.
+//
+// Evidence (Strix Halo gfx1151, Windows and Linux, equal accuracy against ORT
+// CPU): MIGraphX was faster on every CNN (2x-5x), every transformer-style
+// graph (CLIP 1.15x, SAM2 1.3x-2.5x, DETR/Swin 1.4x-2.7x) and CenterPoint
+// (3.3x); HIP was faster only on simplebev (MIGraphX 0.6x). Cost: MIGraphX
+// session creation takes longer (10-95 s against 2-22 s), and a graph
+// MIGraphX cannot compile can spend 30-40 min failing before HIP takes it.
 constexpr Rule kAutoRules[] = {
     {"quantized", is_quantized, GpuBackend::Hip, GpuBackend::MIGraphX,
      "quantized ops; MIGraphX INT8 accuracy not validated"},
-    {"hip-preferred-op", has_hip_preferred_op, GpuBackend::Hip,
-     GpuBackend::MIGraphX, "contains an op measured slower on MIGraphX"},
-    {"convolution-dominated", is_convolution_dominated, GpuBackend::MIGraphX,
-     GpuBackend::Hip, "convolution-dominated graph"},
-    {"default", always, GpuBackend::Hip, GpuBackend::MIGraphX,
-     "no rule prefers MIGraphX"},
+    {"default", always, GpuBackend::MIGraphX, GpuBackend::Hip,
+     "MIGraphX measured faster on non-quantized graphs"},
 };
 
 } // namespace

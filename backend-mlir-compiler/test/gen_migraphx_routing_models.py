@@ -13,8 +13,10 @@ and gpu_backend=auto falls through to the MIGraphX eligibility rules.
 - elu_dynamic.onnx: x [N,4] -> Elu -> y            (symbolic input dim)
 - elu_past.onnx:    past_key [1,4] -> Elu -> y     (KV-cache input name)
 - lstm.onnx:        X [1,1,2] -> LSTM(hidden=1) -> Y_h [1,1,1]
-- add_relu.onnx:    x [1,4] -> Relu(x + x) -> y  (no convolution; HIP compiles
-                    it, so policy v2 keeps it on HIP)
+- qdq_relu.onnx:    x [1,4] -> QuantizeLinear -> DequantizeLinear -> Relu -> y
+                    (quantized and HIP compiles it, so policy v3 keeps it on HIP)
+- qdq_elu.onnx:     same with Elu: quantized, so HIP is tried first and fails,
+                    then MIGraphX takes it
 
 Usage:
     python gen_migraphx_routing_models.py --output-dir models
@@ -84,16 +86,21 @@ def lstm():
     )
 
 
-def add_relu():
+def qdq(name, act):
     f = TensorProto.FLOAT
     return helper.make_graph(
         [
-            helper.make_node("Add", ["x", "x"], ["s"]),
-            helper.make_node("Relu", ["s"], ["y"]),
+            helper.make_node("QuantizeLinear", ["x", "scale", "zp"], ["q"]),
+            helper.make_node("DequantizeLinear", ["q", "scale", "zp"], ["dq"]),
+            helper.make_node(act, ["dq"], ["y"]),
         ],
-        "add_relu",
+        name,
         [helper.make_tensor_value_info("x", f, [1, 4])],
         [helper.make_tensor_value_info("y", f, [1, 4])],
+        [
+            helper.make_tensor("scale", f, [], [0.05]),
+            helper.make_tensor("zp", TensorProto.UINT8, [], [128]),
+        ],
     )
 
 
@@ -109,7 +116,8 @@ def main():
     )
     save(elu_single("elu_past", "past_key", [1, 4]), os.path.join(out, "elu_past.onnx"))
     save(lstm(), os.path.join(out, "lstm.onnx"))
-    save(add_relu(), os.path.join(out, "add_relu.onnx"))
+    save(qdq("qdq_relu", "Relu"), os.path.join(out, "qdq_relu.onnx"))
+    save(qdq("qdq_elu", "Elu"), os.path.join(out, "qdq_elu.onnx"))
 
 
 if __name__ == "__main__":
