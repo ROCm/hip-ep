@@ -22,7 +22,6 @@ from protocol import (
     DEV,
     CORE,
     GENAI,
-    REFERENCE,
     MEMORY_COUNTER,
     MEMORY_SCOPE,
     load,
@@ -59,7 +58,7 @@ class Engine:
         sys.path.insert(0, str(ROOT / "tools/turboquant/benchmark"))
         from windows_memory import Memory
 
-        self.memory = Memory(REFERENCE, self.hip, self.ep)
+        self.memory = Memory(WORK, self.hip, self.ep)
         self.og = load_oga()
         config = prepare_model(variant, directory / "model", capacity, install)
         self.eos = set(config["model"]["eos_token_id"])

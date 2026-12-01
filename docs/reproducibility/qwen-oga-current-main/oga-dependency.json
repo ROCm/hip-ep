@@ -1,0 +1,22 @@
+{
+  "state": "downloaded_verified_extracted",
+  "directory": "C:\\Users\\rajeevp\\claude-projects\\hip-ep\\_local\\qwen-oga-current-main\\deps\\oga",
+  "archive_sha256": "a387d842e98262e019e2a66709f3cfb263b1af966dbe902150d1521b7c1c0fbd",
+  "source": {
+    "id": 15479040179,
+    "name": "windows-oga-0.19.0-pr-ort1.31.0-ortpr",
+    "size_in_bytes": 6532701,
+    "archive_download_url": "https://api.github.com/repos/ROCm/hip-ep/actions/artifacts/15479040179/zip",
+    "expired": false,
+    "digest": "sha256:a387d842e98262e019e2a66709f3cfb263b1af966dbe902150d1521b7c1c0fbd",
+    "created_at": "2026-12-01T10:35:14Z",
+    "expires_at": "2026-12-02T10:35:13Z",
+    "workflow_run": {
+      "id": 46627867289,
+      "repository_id": 1134561571,
+      "head_repository_id": 1134561571,
+      "head_branch": "users/rajeevp/qsa",
+      "head_sha": "e61143f2e931620c665d15b74d9d3d4d2a454ffb"
+    }
+  }
+}

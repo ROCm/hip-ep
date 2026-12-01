@@ -10,6 +10,13 @@ evidence for the forthcoming current-main build. The [current integration status
 tracks that work. Native OGA quality has not started, and the preceding performance
 matrix is incomplete. Existing rows and loaded installations remain preserved.
 
+The queue has now stopped at a clean worker boundary. `superseded-stop.json`
+records supervisor PID 8220 and worker PID 40428; no unrelated process stopped.
+`preceding-performance.json` retains all 14 measured requests and six warmups.
+Only 16K and 32K completed three pairs; 65,408 has one measured pair and no
+completed-shape median. No quality ran. The [current-main progress packet](../qwen-oga-current-main/README.md)
+tracks the replacement build and its fresh controls.
+
 The pinned AMD release is `amd/Qwen3.8-27B_gpuep_1.0_gpu_128` at
 `9b37cf56a001720ba7ce98ff80ea651b02e5931b`. `export.json` binds all 15 original
 files, unchanged learned backbone/ordinary IO/non-selected nodes, and all 32

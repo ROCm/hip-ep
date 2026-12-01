@@ -17,8 +17,8 @@ import onnx
 from onnx import TensorProto, helper
 
 ROOT = Path(__file__).resolve().parents[2]
-WORK = ROOT / "_local/qwen-oga-qsa"
-RELEASE = ROOT.parent / "hip-ep-turboquant/models/qwen-original"
+WORK = Path(os.environ.get("QSA_OGA_WORK_DIR", ROOT / "_local/qwen-oga-current-main"))
+RELEASE = Path(os.environ.get("QSA_OGA_RELEASE_ROOT", WORK / "release"))
 REVISION = "9b37cf56a001720ba7ce98ff80ea651b02e5931b"
 LAYERS = [3, 7, 23, 27, 31, 35, 39, 63]
 
@@ -70,7 +70,7 @@ def verify_release(folder):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--release", type=Path, default=RELEASE)
-    parser.add_argument("--label", default="release-v3")
+    parser.add_argument("--label", default="release-v1")
     args = parser.parse_args()
     assert args.label == Path(args.label).name and args.label not in [".", ".."]
     files = verify_release(args.release)

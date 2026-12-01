@@ -1,0 +1,80 @@
+{
+  "state": "source_and_methodology_audited",
+  "main_sha": "fb920e3822f7782c630ab45ebf8ff6ca53f528f5",
+  "historical_turboquant_pr": {
+    "url": "https://github.com/ROCm/hip-ep/pull/1402",
+    "state": "closed",
+    "head": "af3b8c27b8cbf6a694632cf93e35db163d0ba9a6"
+  },
+  "exercised_turboquant_source": "d8006b9f25c8b585f74f2be4ca8aa816e6bf223a",
+  "role": "Deployment/measurement methodology only",
+  "code_baseline": "Current HIP-EP main, not the historical PR or exercised TurboQuant build",
+  "generic_sources": [
+    {
+      "file": "lib/Runtime/Kernels/hip/matmul_nbits_kernel.hip",
+      "current_main_normalized_lf_sha256": "e73c322c89467b42dfdb0dc30719555cd8311ef4636359387463a0987438747e",
+      "exercised_turboquant_normalized_lf_sha256": "644c10d613a52ad3402fb7d2115cc0ba958a06db93513beeed51446ae4c26424",
+      "unchanged_from_main": true,
+      "qsa_child_dense_adapter_only": false,
+      "same_as_exercised_turboquant": false
+    },
+    {
+      "file": "lib/Runtime/real/matmul_nbits.cpp",
+      "current_main_normalized_lf_sha256": "087f51902ebb683f71beb6c798326bd8a7abf23b049aa91f97a200e07285acd0",
+      "exercised_turboquant_normalized_lf_sha256": "087f51902ebb683f71beb6c798326bd8a7abf23b049aa91f97a200e07285acd0",
+      "unchanged_from_main": true,
+      "qsa_child_dense_adapter_only": false,
+      "same_as_exercised_turboquant": true
+    },
+    {
+      "file": "lib/Runtime/Kernels/hip/linear_attention_kernel.hip",
+      "current_main_normalized_lf_sha256": "5ad02eadc876deaf5cb4a73a7ff3658f4cbf39fd3585cd48b5a10255e9947ab1",
+      "exercised_turboquant_normalized_lf_sha256": "34a7564b3dc1ed5d68f4a3b6f7f7f46a3e7769a34f1cfbaf37c533afefca74af",
+      "unchanged_from_main": true,
+      "qsa_child_dense_adapter_only": false,
+      "same_as_exercised_turboquant": false
+    },
+    {
+      "file": "lib/Runtime/real/linear_attention.cpp",
+      "current_main_normalized_lf_sha256": "0e97fd5a8a3ad317a1fc90dbaa99f73d005db3121588a1979a2d8cc3042c75fa",
+      "exercised_turboquant_normalized_lf_sha256": "0e97fd5a8a3ad317a1fc90dbaa99f73d005db3121588a1979a2d8cc3042c75fa",
+      "unchanged_from_main": true,
+      "qsa_child_dense_adapter_only": false,
+      "same_as_exercised_turboquant": true
+    },
+    {
+      "file": "lib/Runtime/real/gqa.cpp",
+      "current_main_normalized_lf_sha256": "4ee29e26b639b436d9fbf935d9621f6dd3af23240b544b5fd2a76bf8b51863ba",
+      "exercised_turboquant_normalized_lf_sha256": "159702bbf8995d86f535d9d518f2abf4a1d5aaae5d32d5973f2d54bfb4b278ff",
+      "unchanged_from_main": false,
+      "qsa_child_dense_adapter_only": true,
+      "same_as_exercised_turboquant": false
+    }
+  ],
+  "third_party_source_caches": [
+    {
+      "source_cache": "C:\\Users\\rajeevp\\claude-projects\\hip-ep-turboquant\\deps\\protobuf-v34",
+      "tag": "v34.0",
+      "commit": "6a6cd88c262ffdb1738167a47d5fcc7a3eb4edac",
+      "clean": true,
+      "role": "Unchanged third-party source cache at main pin; rebuilt, not an older generic-kernel binary"
+    },
+    {
+      "source_cache": "C:\\Users\\rajeevp\\claude-projects\\hip-ep-turboquant\\deps\\flatbuffers-v25",
+      "tag": "v25.12.19",
+      "commit": "7e163021e59cca4f8e1e35a7c828b5c6b7915953",
+      "clean": true,
+      "role": "Unchanged third-party source cache at main pin; rebuilt, not an older generic-kernel binary"
+    }
+  ],
+  "gqa_adapter_scope": "Only optional child-cache override/default-null lookup and Qwen/Llama child dense-state wrappers differ from main. Original numeric GQA code remains main; full-support equivalence must be requalified on this build.",
+  "no_old_generic_kernels_transplanted": true,
+  "matched_qsa_turboquant_performance": false,
+  "matched_qsa_turboquant_semantic_accuracy": false,
+  "comparison_limits": [
+    "Different generic kernels/revisions and warmup/aggregation protocols",
+    "Both arms use actual OGA ownership, independent synchronized CPU phase timers and explicit allocation scopes",
+    "Native Original capture-fixup and host-length QSA indexer request differences remain timed",
+    "QSA retains full native KV; this is not a cache-codec or TurboQuant experiment"
+  ]
+}

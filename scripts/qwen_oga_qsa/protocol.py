@@ -13,17 +13,15 @@ from pathlib import Path
 import sys
 
 ROOT = Path(__file__).resolve().parents[2]
-WORK = ROOT / "_local/qwen-oga-qsa"
+WORK = Path(os.environ.get("QSA_OGA_WORK_DIR", ROOT / "_local/qwen-oga-current-main"))
 INSTALL = Path(os.environ.get("QSA_OGA_HIP_EP_INSTALL", WORK / "install"))
-MODELS = Path(os.environ.get("QSA_OGA_MODEL_ROOT", WORK / "models/release-v3"))
-REFERENCE = Path(
-    os.environ.get("QSA_OGA_REFERENCE_ROOT", ROOT.parent / "hip-ep-turboquant")
+MODELS = Path(os.environ.get("QSA_OGA_MODEL_ROOT", WORK / "models/release-v1"))
+GENAI = Path(
+    os.environ.get("QSA_OGA_GENAI_PATH", Path(sys.prefix) / "Lib/site-packages")
 )
-GENAI = Path(os.environ.get("QSA_OGA_GENAI_PATH", REFERENCE / "install/genai019_ci131"))
-SDK = Path(sys.base_prefix) / "Lib/site-packages"
-DEV, CORE = SDK / "_rocm_sdk_devel", SDK / "_rocm_sdk_core"
+DEV = CORE = Path(os.environ.get("QSA_OGA_ROCM_ROOT", WORK / "deps/therock/rocm"))
 SEALED = ROOT / "_local/common-longbench"
-MEMORY_COUNTER = REFERENCE / "build/windows_memory_counter.dll"
+MEMORY_COUNTER = WORK / "build/windows_memory_counter.dll"
 LAYERS = [3, 7, 23, 27, 31, 35, 39, 63]
 MEMORY_SCOPE = (
     "Live requested HIP device plus mapped-host allocation bytes through the "
@@ -127,6 +125,9 @@ def load_oga():
     import onnxruntime_genai as og
 
     assert og.__version__ == "0.19.0"
+    assert og.__commit__ == "5431cbd3129c60a882a1e19c942159735f10d287", (
+        "Use the resolved GenAI fork revision from the current-main baseline"
+    )
     assert Path(og.__file__).resolve().parent == (GENAI / "onnxruntime_genai").resolve()
     return og
 

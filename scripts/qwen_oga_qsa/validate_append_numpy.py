@@ -1,0 +1,325 @@
+#
+# Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+# Licensed under the MIT License.
+#
+"""Frozen CPU BF16 oracles and native HIP controls without Torch/older HIP."""
+
+import ctypes as c
+import hashlib
+import os
+
+import ml_dtypes
+import numpy as np
+import onnx
+
+from protocol import CORE, DEV, INSTALL, MODELS, WORK, load, save, sha
+
+BF = ml_dtypes.bfloat16
+
+
+def norm(value, weight):
+    floating = value.astype(np.float32)
+    inverse = 1 / np.sqrt(np.mean(floating * floating, axis=-1, keepdims=True) + 1e-6)
+    return (floating * inverse * (1 + weight.astype(np.float32))).astype(BF)
+
+
+def rotate(value, cos, sin):
+    result = value.copy()
+    first = value[..., :64].astype(np.float32)
+    swapped = np.concatenate([-first[..., 32:], first[..., :32]], axis=-1)
+    result[..., :64] = (first * cos + swapped * sin).astype(BF)
+    return result
+
+
+def select(query, pool, position):
+    """Source's 16-lane reduction, nonnegative heads and stable index ties."""
+    historical = position // 4
+    partial = np.zeros((historical, 4, 16), np.float32)
+    for first in range(0, 128, 16):
+        partial += pool[:historical, None, first : first + 16].astype(
+            np.float32
+        ) * query[None, :, first : first + 16].astype(np.float32)
+    for offset in [8, 4, 2, 1]:
+        partial[:, :, :offset] += partial[:, :, offset : 2 * offset]
+    scores = np.zeros(historical, np.float32)
+    for head in range(4):
+        scores += np.maximum(partial[:, head, 0], 0)
+    scores *= np.float32(0.08838834764831845)
+    chosen = np.sort(np.argsort(-scores, stable=True)[:512]).astype(np.int32)
+    return np.concatenate([chosen, np.array([historical], np.int32)])
+
+
+def relative(actual, expected):
+    a, b = actual.astype(np.float32), expected.astype(np.float32)
+    return float(np.sqrt(np.mean((a - b) ** 2)) / max(np.sqrt(np.mean(b * b)), 1e-12))
+
+
+def main():
+    handles = [
+        os.add_dll_directory(str(p))
+        for p in {CORE / "bin", DEV / "bin", INSTALL / "bin"}
+    ]
+    hip = c.CDLL(str(CORE / "bin/amdhip64_7.dll"))
+    hip.hipMalloc.argtypes = [c.POINTER(c.c_void_p), c.c_size_t]
+    hip.hipFree.argtypes = [c.c_void_p]
+    hip.hipMemcpy.argtypes = [c.c_void_p, c.c_void_p, c.c_size_t, c.c_int]
+    version = c.c_int()
+    assert hip.hipRuntimeGetVersion(c.byref(version)) == 0
+    assert version.value // 100000 == 716, version.value
+    dllpath = INSTALL / "bin/custom_kernels_gfx1151.dll"
+    dll = c.CDLL(str(dllpath))
+
+    class Device:
+        def __init__(self, array, owner=None, offset=0, shape=None):
+            self.owner, self.closed = owner, False
+            if owner is not None:
+                self.shape, self.dtype = shape, owner.dtype
+                self.ptr = c.c_void_p(owner.ptr.value + offset)
+            else:
+                array = np.ascontiguousarray(array)
+                self.shape, self.dtype = array.shape, array.dtype
+                self.ptr = c.c_void_p()
+                assert hip.hipMalloc(c.byref(self.ptr), array.nbytes) == 0
+                assert (
+                    hip.hipMemcpy(
+                        self.ptr, c.c_void_p(array.ctypes.data), array.nbytes, 1
+                    )
+                    == 0
+                )
+
+        def get(self):
+            result = np.empty(self.shape, self.dtype)
+            assert (
+                hip.hipMemcpy(
+                    c.c_void_p(result.ctypes.data), self.ptr, result.nbytes, 2
+                )
+                == 0
+            )
+            return result
+
+        def close(self):
+            if not self.closed and self.owner is None:
+                assert hip.hipFree(self.ptr) == 0
+                self.closed = True
+
+        def __del__(self):
+            self.close()
+
+    def call(name, pointers, numbers):
+        function = getattr(dll, name)
+        function.argtypes = [c.c_void_p] * (1 + len(pointers)) + [c.c_int] * len(
+            numbers
+        )
+        function.restype = c.c_int
+        assert function(None, *[x.ptr for x in pointers], *numbers) == 0
+        assert hip.hipDeviceSynchronize() == 0
+
+    export = load(MODELS / "export.json")
+    payload = (MODELS / "Eight/qsa.selectors.bin").read_bytes()
+    assert hashlib.sha256(payload).hexdigest() == export["selector_data_sha256"]
+    weights = {}
+    for name, spec in export["selector_tensors"].items():
+        raw = payload[spec["offset"] : spec["offset"] + spec["bytes"]]
+        assert hashlib.sha256(raw).hexdigest() == spec["sha256"]
+        weights[name] = np.frombuffer(raw, dtype=BF).reshape(spec["shape"])
+    graph = onnx.load(MODELS / "Original/text.onnx", load_external_data=False)
+    tables = {}
+    for kind in ["cos", "sin"]:
+        tensor = next(
+            t
+            for t in graph.graph.initializer
+            if t.name == f"model.rotary_emb.{kind}_cache"
+        )
+        tables[kind] = np.array(
+            onnx.numpy_helper.to_array(tensor, base_dir=str(MODELS / "Original")),
+            copy=True,
+        )
+    cos, sin = [Device(tables[k]) for k in ["cos", "sin"]]
+    rng = np.random.default_rng(20261130)
+    result = dict(
+        state="running",
+        rows=[],
+        projection_rows=[],
+        causal_ranking_rows=[],
+        kernel_sha256=sha(dllpath),
+        hip_sha256=sha(CORE / "bin/amdhip64_7.dll"),
+        actual_hip_runtime_version=version.value,
+        validator_sha256=sha(__file__),
+        export_sha256=sha(MODELS / "export.json"),
+        numerical_oracle="Independent NumPy/CPU frozen BF16 features and stable ranking; exact full/chunked GPU state; native HIP7.16 without Torch/older HIP",
+    )
+    path = WORK / "append-validation.json"
+    save(path, result)
+    for layer in export["layers"]:
+        hidden = rng.standard_normal((1, 1, 5120), dtype=np.float32).astype(np.float16)
+        projection = weights[f"selectors.{layer}.projection.weight"]
+        inputs = [
+            Device(hidden),
+            Device(projection),
+            Device(np.zeros((3, 1, 1), np.int64)),
+            Device(np.empty((1, 1, 640), BF)),
+            Device(np.zeros(1, np.int32)),
+        ]
+        call("hip_qwen_qsa_project_decode", inputs, [1, 0])
+        expected = (
+            hidden.astype(BF).astype(np.float32) @ projection.astype(np.float32).T
+        ).astype(BF)
+        error = relative(inputs[3].get(), expected)
+        assert error < 0.002 and inputs[4].get().item() == 0, error
+        result["projection_rows"].append(dict(layer=layer, relative_rms=error))
+        for tensor in inputs:
+            tensor.close()
+        norms = [
+            weights[f"selectors.{layer}.{name}.weight"]
+            for name in ["q_norm", "token_k_norm", "pool_k_norm"]
+        ]
+        gpu_norms = [Device(x) for x in norms]
+        for capacity, length, prefixes in [
+            (62473, 2071, [1, 2, 3, 4, 2048, 2049, 2050, 2051]),
+            (65536, 65535, [65517, 65518, 65519, 65520]),
+        ]:
+            if length > 2071 and layer != 3:
+                continue
+            raw = rng.standard_normal((1, length, 640), dtype=np.float32).astype(BF)
+            projected = Device(raw)
+            reference_pool = Device(np.full((1, capacity, 128), np.nan, BF))
+            tail = Device(
+                None,
+                owner=reference_pool,
+                offset=(capacity // 4) * 128 * 2,
+                shape=(1, 4, 128),
+            )
+            queries = Device(np.empty((1, length, 512), BF))
+            call(
+                "hip_qwen_qsa_features",
+                [projected, *gpu_norms, cos, sin, queries, reference_pool, tail],
+                [1, length, 0, (capacity + 3) // 4],
+            )
+            actual_pool, actual_q, normalized = (
+                reference_pool.get(),
+                queries.get(),
+                projected.get(),
+            )
+            keys = norm(raw[..., 512:], norms[1])
+            groups = length // 4
+            pooled = (
+                keys[:, : groups * 4]
+                .astype(np.float32)
+                .reshape(1, groups, 4, 128)
+                .mean(2)
+                .astype(BF)
+            )
+            pooled = norm(pooled, norms[2])
+            tc = np.concatenate([tables["cos"][: groups * 4 : 4]] * 2, -1)[None]
+            ts = np.concatenate([tables["sin"][: groups * 4 : 4]] * 2, -1)[None]
+            oracle_error = relative(actual_pool[:, :groups], rotate(pooled, tc, ts))
+            assert oracle_error < 0.002, oracle_error
+            if length == 2071:
+                position = 2052
+                poisoned = actual_pool.copy()
+                poisoned[:, position // 4 :] = np.nan
+                ranking = [
+                    Device(poisoned),
+                    Device(np.empty((1, 1, (capacity + 3) // 4), np.float32)),
+                    Device(np.empty((1, 1, 513), np.int32)),
+                ]
+                call(
+                    "hip_qwen_qsa_select",
+                    [queries, *ranking],
+                    [1, length, 0, position, 1, (capacity + 3) // 4],
+                )
+                expected = select(
+                    actual_q[0, position].reshape(4, 128),
+                    actual_pool[0, : position // 4],
+                    position,
+                )
+                assert np.array_equal(ranking[-1].get()[0, 0], expected)
+                assert (
+                    expected[-1] == position // 4
+                    and (expected[:512] < position // 4).all()
+                )
+                result["causal_ranking_rows"].append(
+                    dict(
+                        layer=layer,
+                        position=position,
+                        exact_cpu_indices=True,
+                        current_and_future_pooled_keys_poisoned=True,
+                    )
+                )
+                for tensor in ranking:
+                    tensor.close()
+            for prefix in prefixes:
+                count = min(7, length - prefix)
+                state = Device(np.full((1, capacity, 128), np.nan, BF))
+                state_tail = Device(
+                    None,
+                    owner=state,
+                    offset=(capacity // 4) * 128 * 2,
+                    shape=(1, 4, 128),
+                )
+                initial, initial_q = (
+                    Device(raw[:, :prefix]),
+                    Device(np.empty((1, prefix, 512), BF)),
+                )
+                call(
+                    "hip_qwen_qsa_features",
+                    [initial, *gpu_norms, cos, sin, initial_q, state, state_tail],
+                    [1, prefix, 0, (capacity + 3) // 4],
+                )
+                chunk, chunk_q = (
+                    Device(raw[:, prefix : prefix + count]),
+                    Device(np.empty((1, count, 512), BF)),
+                )
+                call(
+                    "hip_qwen_oga_qsa_features_append",
+                    [chunk, *gpu_norms, cos, sin, chunk_q, state, state_tail],
+                    [1, count, prefix, (capacity + 3) // 4],
+                )
+                end = prefix + count
+                actual = state.get()
+                assert np.array_equal(
+                    chunk_q.get().view(np.uint16),
+                    actual_q[:, prefix:end].view(np.uint16),
+                )
+                assert np.array_equal(
+                    actual[:, : end // 4].view(np.uint16),
+                    actual_pool[:, : end // 4].view(np.uint16),
+                )
+                if end % 4:
+                    assert np.array_equal(
+                        state_tail.get()[:, : end % 4].view(np.uint16),
+                        normalized[:, end // 4 * 4 : end, 512:].view(np.uint16),
+                    )
+                assert np.isnan(
+                    actual[:, (capacity + 3) // 4 + 4 :].astype(np.float32)
+                ).all()
+                result["rows"].append(
+                    dict(
+                        layer=layer,
+                        capacity=capacity,
+                        prefix=prefix,
+                        append_tokens=count,
+                        pooled_rows=end // 4,
+                        tail_rows=end % 4,
+                        bit_exact_gpu_append=True,
+                        pooled_cpu_relative_rms=oracle_error,
+                    )
+                )
+                save(path, result)
+                for tensor in [state, initial, initial_q, chunk, chunk_q]:
+                    tensor.close()
+            for tensor in [projected, reference_pool, queries]:
+                tensor.close()
+        for tensor in gpu_norms:
+            tensor.close()
+    assert hip.hipDeviceSynchronize() == 0
+    result["state"] = "passed"
+    save(path, result)
+    assert handles
+    print(
+        f"Passed {len(result['rows'])} BF16 native HIP7.16 append controls", flush=True
+    )
+
+
+if __name__ == "__main__":
+    main()

@@ -4,15 +4,22 @@ Licensed under the MIT License.
 -->
 # Qwen Eight on the AMD release through OGA
 
-**Baseline correction:** the user requires current HIP-EP main, fetched as
-`fb920e3822f7782c630ab45ebf8ff6ca53f528f5` on 2026-12-01. The validation below
-belongs to the preceding build and is preserved as revision-specific evidence.
-That performance queue is stopping at its active worker boundary; quality has
-not started. Current-main integration, dependency alignment, rebuild and fresh
-paired measurements are pending. TurboQuant is a methodology reference only.
+**Current baseline:** HIP-EP main
+`fb920e3822f7782c630ab45ebf8ff6ca53f528f5`, fetched on 2026-12-01, is merged in
+`e61143f2e931620c665d15b74d9d3d4d2a454ffb` and pushed to draft PR #1650. The
+isolated rebuild uses main's LLVM 24 pin, ROCm 7.16, ORT 1.31.0 and GenAI fork
+commit `5431cbd3129c60a882a1e19c942159735f10d287`, with no additional patches.
+Configuration and the native-driver CPU tests passed; compilation is running.
+All 36 native prompt checks passed. GPU requalification and fresh paired
+performance/quality are pending. See [setup](../../scripts/qwen_oga_qsa/SETUP.md)
+and the [current-main progress/provenance packet](../reproducibility/qwen-oga-current-main/README.md).
+TurboQuant is a methodology reference only. Only Qwen Eight has this native OGA
+integration; OLMo/Llama retain their historical direct-ORT paths.
 
-Native integration and short GPU controls passed. The fresh paired performance
-matrix is running; there are no fully audited OGA/QSA performance or quality
+The validation details below belong to the preceding build, preserved in the
+[revision-specific audit](../reproducibility/qwen-oga-integration-audit/README.md).
+Its queue stopped after the active worker finished cleanly; no quality ran on
+that superseded build. There are no current-main OGA/QSA performance or quality
 results yet. The existing [shared CoT packet](../reproducibility/common-longbench-hip-ep/README.md)
 uses direct ORT and custom RTN W4A16 exports. Those results remain valid for that
 stack and are separate from this AMD-release comparison.

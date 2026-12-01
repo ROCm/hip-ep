@@ -9,7 +9,7 @@ import gc
 from pathlib import Path
 import time
 
-from protocol import INSTALL, REFERENCE, save, sha
+from protocol import save, sha
 from engine import Engine
 
 
@@ -17,21 +17,12 @@ def main():
     import numpy as np
 
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "--variant", choices=["Reference", "Original", "Eight"], required=True
-    )
+    parser.add_argument("--variant", choices=["Original", "Eight"], required=True)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=False)
-    reference = args.variant == "Reference"
-    engine = Engine(
-        "Original" if reference else args.variant,
-        args.output,
-        8192,
-        REFERENCE / "install/turboquant" if reference else INSTALL,
-    )
-    if not reference:
-        engine.audit(True, reset=True)
+    engine = Engine(args.variant, args.output, 8192)
+    engine.audit(True, reset=True)
     rng = np.random.default_rng(20261130)
     tokens = rng.integers(100, 20000, 4096, dtype=np.int32)
     tensors, rows = {}, []
@@ -59,10 +50,9 @@ def main():
         rows.append(dict(control="full_support", prompt_tokens=length, finite=True))
         del gen
         gc.collect()
-    if not reference:
-        counts = engine.audit(True)
-        assert counts["pruned_query_rows"] == 0, counts
-        result["full_support_dispatch"] = counts
+    counts = engine.audit(True)
+    assert counts["pruned_query_rows"] == 0, counts
+    result["full_support_dispatch"] = counts
     for prefix in [1, 2, 3, 4, 2048, 2049, 2050, 2051]:
         parts = [tokens[:prefix], tokens[prefix : prefix + 7]]
         gen = fresh(parts)
@@ -164,13 +154,12 @@ def main():
     del gen
     gc.collect()
     engine.sync()
-    if not reference:
-        result["dispatch_counts"] = engine.audit(False)
-        assert (result["dispatch_counts"]["pruned_query_rows"] > 0) == (
-            args.variant == "Eight"
-        )
-        if args.variant == "Eight":
-            assert result["dispatch_counts"]["multi_token_append_calls"] > 0
+    result["dispatch_counts"] = engine.audit(False)
+    assert (result["dispatch_counts"]["pruned_query_rows"] > 0) == (
+        args.variant == "Eight"
+    )
+    if args.variant == "Eight":
+        assert result["dispatch_counts"]["multi_token_append_calls"] > 0
     np.savez(args.output / "control-logits.npz", **tensors)
     result.update(
         state="passed_pending_cross_arm_comparison",

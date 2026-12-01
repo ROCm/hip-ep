@@ -445,7 +445,7 @@ def main():
             final_stage="Fresh native OGA Generator, own-variant reasoning, upstream document-omitting answer template",
         ),
     )
-    for variant in ["Reference", "Original", "Eight"]:
+    for variant in ["Original", "Eight"]:
         for filename in ["engine.json", "qualification.json"]:
             copy_receipt(
                 WORK / "qualification" / variant / filename,

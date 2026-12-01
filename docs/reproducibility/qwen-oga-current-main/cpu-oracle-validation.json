@@ -1,0 +1,56 @@
+{
+  "state": "passed",
+  "rows": [
+    {
+      "seed": 0,
+      "causal_indices_exact": true,
+      "norm_relative_rms": 1.177106150862528e-05,
+      "rotation_exact": true
+    },
+    {
+      "seed": 1,
+      "causal_indices_exact": true,
+      "norm_relative_rms": 0.0,
+      "rotation_exact": true
+    },
+    {
+      "seed": 2,
+      "causal_indices_exact": true,
+      "norm_relative_rms": 0.0,
+      "rotation_exact": true
+    },
+    {
+      "seed": 3,
+      "causal_indices_exact": true,
+      "norm_relative_rms": 0.0,
+      "rotation_exact": true
+    },
+    {
+      "seed": 4,
+      "causal_indices_exact": true,
+      "norm_relative_rms": 0.0,
+      "rotation_exact": true
+    },
+    {
+      "seed": 5,
+      "causal_indices_exact": true,
+      "norm_relative_rms": 0.0,
+      "rotation_exact": true
+    },
+    {
+      "seed": 6,
+      "causal_indices_exact": true,
+      "norm_relative_rms": 0.0,
+      "rotation_exact": true
+    },
+    {
+      "seed": 7,
+      "causal_indices_exact": true,
+      "norm_relative_rms": 0.0,
+      "rotation_exact": true
+    }
+  ],
+  "gpu_initialized": false,
+  "validator_sha256": "39eaac9a5f5cce8d3b04d0997ff5f3686a978657104c3d18c98ee929a4f4ef8a",
+  "source_reference_sha256": "e12e37ce7c7e9d5c46b6f375de81a402ec21a998d52c6d446e68ccf4fddfffd0"
+}

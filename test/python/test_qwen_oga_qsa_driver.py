@@ -2,7 +2,7 @@
 # Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
 # Licensed under the MIT License.
 #
-"""Native pending-token contract: no passive-read forward or hidden extra step."""
+"""Logical native steps: passive reads and EOS never advance a pending token."""
 
 import importlib.util
 from pathlib import Path
@@ -105,7 +105,7 @@ def test_native_eos_and_caps_without_extra_forward(tokens, limit, expected):
     )
 
 
-def test_perf_128_emissions_are_127_native_decode_forwards(monkeypatch):
+def test_perf_128_emissions_are_127_logical_decode_steps(monkeypatch):
     instance, gen = engine([3] * 128, prompt_length=16)
     instance.memory = SimpleNamespace(
         read=lambda reset: dict(peak=0, unknown_frees=0, failures=0)

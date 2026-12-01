@@ -5,11 +5,12 @@
 """Record isolated compiler/runtime identities after CPU build/lit checks."""
 
 import os
+import hashlib
 import platform
 import subprocess
 import sys
 
-from protocol import ROOT, WORK, INSTALL, load, save, sha
+from protocol import ROOT, WORK, INSTALL, MEMORY_COUNTER, load, save, sha
 
 
 def git(*arguments, cwd=ROOT):
@@ -23,7 +24,7 @@ def git(*arguments, cwd=ROOT):
 def main():
     states = {
         name: load(WORK / f"build-{name}-status.json")
-        for name in ["configure", "native", "install", "lit"]
+        for name in ["configure", "native", "install", "lit", "counter"]
     }
     assert all(row["state"] == "passed" for row in states.values())
     names = git(
@@ -66,11 +67,27 @@ def main():
             "morphizen_ONNXRUNTIME_MORPHIZEN_EP_TARGET",
         ] or key.startswith("FETCHCONTENT_SOURCE_DIR_"):
             cache[key] = rest.split("=", 1)[1]
-    genai = load(WORK / "genai-source.json")
+    alignment = load(WORK / "main-alignment.json")
+    git("merge-base", "--is-ancestor", alignment["main_sha"], "HEAD")
     result = dict(
         state="compiled_cpu_checked_not_oga_qualified",
         source_head=git("rev-parse", "HEAD"),
         source_files_sha256=sources,
+        source_files_normalized_lf_sha256={
+            name: hashlib.sha256(
+                (ROOT / name).read_bytes().replace(b"\r\n", b"\n")
+            ).hexdigest()
+            for name in sources
+        },
+        main_alignment=alignment,
+        dependency_receipts={
+            name: load(WORK / (name + "-dependency.json"))
+            for name in ["llvm", "oga", "ort", "therock"]
+        },
+        allocation_counter_sha256=sha(MEMORY_COUNTER),
+        allocation_counter_source_sha256=sha(
+            ROOT / "tools/turboquant/benchmark/windows_memory_counter.cpp"
+        ),
         uncommitted_build_source_files=git(
             "diff",
             "--name-only",
@@ -80,9 +97,9 @@ def main():
             "lib",
             "backend-mlir-compiler",
         ).splitlines(),
-        morphizen_head=git("rev-parse", "HEAD", cwd=ROOT / "morphizen"),
+        morphizen_vendored_tree=git("rev-parse", "HEAD:morphizen"),
         morphizen_dirty=git(
-            "status", "--porcelain", "--untracked-files=no", cwd=ROOT / "morphizen"
+            "status", "--porcelain", "--untracked-files=no", "--", "morphizen"
         ),
         binaries_sha256=libraries,
         cmake=cache,
@@ -90,8 +107,10 @@ def main():
         commands={name: load(WORK / f"build-{name}-command.json") for name in states},
         logs_sha256={name: sha(WORK / f"build-{name}.log") for name in states},
         genai_source=dict(
-            base=genai["base"],
-            baseline_dependency_patch_sha256=genai["baseline_patch_sha256"],
+            repository=alignment["genai_repository"],
+            base=alignment["genai_sha"],
+            ref=alignment["genai_ref"],
+            additional_patches=[],
             qsa_patch_applied=False,
             decoder="MultiModalLanguageModel/DecoderState, existing native IndexerCache",
         ),

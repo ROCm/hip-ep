@@ -1,0 +1,49 @@
+{
+  "state": "source_audited",
+  "scope": "Current-main source audit of native dispatch; both fresh arms preserve the same deployment options",
+  "genai_source_sha256": {
+    "src/config.cpp": "d6ab9365ca39484959c73658a452f14327cad8094e3df759150be70772053d8a",
+    "src/ep/amdgpu/session_options.cpp": "41ee10dee1777d8b060a64be70eece181db4ec30a125da0512f8cb958702f63d",
+    "src/models/multi_modal.cpp": "4b8c5ad9b734883e3dc0c07f9d1d763a01d138ba25d63ee56240174ae219727e",
+    "src/models/model.cpp": "a27e2d16c53ed59b3eda0e710826ea86ed959cb76a16cc94ffc712739089ff6d",
+    "src/models/io/indexer_cache.cpp": "367997cd6b34c83c8aec7407aeaf625a61a00a1cd95440e86e39ef8802349749",
+    "src/models/io/recurrent_state.cpp": "34d9a7f6a539b6b42a6093765c73413b70aee327f217a3679249971875a11bcc",
+    "src/models/io/recurrent_state.h": "6a0e2ca937ed1a6daba3bbbee67f7180aa77cd1f9076b8da8e625eb126b5b2e0"
+  },
+  "provider_options_identical": true,
+  "native_default": "AMDGPU enables graph-capture requests by default; no override in either arm",
+  "original": "Native GenAI assigns a positive gpu_graph_id on single-token decode. RecurrentState saves shared state, performs one extra decoder session Run, restores state and marks that graph id fixed up per fresh Generator.",
+  "eight": "Native IndexerCache host past-length scalar forces graph_capture_this_run=false and gpu_graph_id=-1, skipping recurrent capture fixup. Native warning is retained.",
+  "hip_ep_source_search": {
+    "command": [
+      "rg",
+      "-n",
+      "gpu_graph_id|hipGraphLaunch|hipStreamBeginCapture",
+      "lib",
+      "include",
+      "morphizen",
+      "backend-mlir-compiler",
+      "-g",
+      "*.cpp",
+      "-g",
+      "*.h",
+      "-g",
+      "*.hip"
+    ],
+    "returncode": 1,
+    "matches": [],
+    "conclusion": "No HIP graph capture/replay or gpu_graph_id consumer in searched HIP-EP execution/compiler source"
+  },
+  "raw_field_correction": "decode_model_forwards in original receipts counts logical sequence-advancing forwards, not physical decoder session Run calls; raw receipts are preserved",
+  "fixed_performance": {
+    "emissions": 128,
+    "generate_next_token_calls": 128,
+    "logical_decode_forwards": 127,
+    "source_derived_original_decoder_session_runs": 128,
+    "source_derived_eight_decoder_session_runs": 127,
+    "counts_exclude_prefill": true
+  },
+  "quality_rule": "For a fresh Generator with N emitted tokens: max(0,N-1) logical decode forwards. Original adds one source-derived capture-fixup decoder Run if N>=2; Eight adds none. Prefill itself is separate.",
+  "timing": "All native dispatch/fixup and state-copy overhead remains inside the measured phases. This is an end-to-end shipping-options comparison, not identical physical call counts or a kernel-only speedup.",
+  "main_sha": "fb920e3822f7782c630ab45ebf8ff6ca53f528f5"
+}

@@ -13,7 +13,7 @@ import time
 
 import psutil
 
-from protocol import ROOT, WORK, REFERENCE, load, save, sha, environment, power
+from protocol import ROOT, WORK, load, save, sha, environment, power
 
 
 def stop_owned(process):
@@ -66,13 +66,13 @@ def main():
             "protocol.py",
             "engine.py",
             "qualify.py",
-            "validate_append.py",
+            "validate_append_numpy.py",
             "worker.py",
         ]
     }
     try:
 
-        def execute(name, command, output, timeout=6 * 3600, reference=False):
+        def execute(name, command, output, timeout=6 * 3600):
             prior = campaign["stages"].get(name)
             if prior and prior["state"] == "complete":
                 assert sha(prior["receipt_path"]) == prior["receipt_sha256"]
@@ -105,10 +105,6 @@ def main():
             )
             assert observed["available_ram_bytes"] >= 4 * 2**30
             child_env = env.copy()
-            if reference:
-                child_env["AMDGPU_EP_PATH"] = str(
-                    REFERENCE / "install/turboquant/bin/hipgpu.dll"
-                )
             command = [str(x) for x in command]
             start = time.time()
             with output.with_name(output.name + ".log").open(
@@ -187,12 +183,12 @@ def main():
 
         execute(
             "append-kernel",
-            [sys.executable, driver / "validate_append.py"],
+            [sys.executable, driver / "validate_append_numpy.py"],
             WORK / "append-validation.json",
             timeout=900,
         )
         controls = {}
-        for variant in ["Reference", "Original", "Eight"]:
+        for variant in ["Original", "Eight"]:
             output = WORK / "qualification" / variant
             controls[variant] = execute(
                 "qual-" + variant,
@@ -206,7 +202,6 @@ def main():
                 ],
                 output,
                 timeout=1800,
-                reference=variant == "Reference",
             )
         import numpy as np
 
@@ -215,30 +210,29 @@ def main():
             for variant in controls
         }
         comparisons = []
-        for key in arrays["Reference"].files:
-            before, after = arrays["Reference"][key], arrays["Original"][key]
-            # The release graph/weights are byte-identical, but the older
-            # exercised EP has different generic GEMM/recurrent kernels. It is
-            # a version-transfer diagnostic, never a reused timing baseline.
-            # QSA equivalence is gated against this build's fresh Original.
+        for key in arrays["Original"].files:
+            before, after = arrays["Original"][key], arrays["Eight"][key]
             relative = float(
                 np.sqrt(np.mean((before - after) ** 2))
                 / max(np.sqrt(np.mean(before**2)), 1e-12)
             )
-            if key.startswith("full_"):
-                assert np.array_equal(after, arrays["Eight"][key]), (
+            full_support = key.startswith("full_") or (
+                key.startswith("append_") and int(key.split("_")[1]) + 7 <= 2052
+            )
+            if full_support:
+                assert np.array_equal(before, after), (
                     f"Full-support QSA disagrees on {key}"
                 )
             comparisons.append(
                 dict(
                     control=key,
-                    reference_vs_original_bit_exact=bool(np.array_equal(before, after)),
-                    reference_vs_original_relative_rms=relative,
-                    reference_vs_original_argmax_equal=bool(
+                    original_vs_eight_bit_exact=bool(np.array_equal(before, after)),
+                    original_vs_eight_relative_rms=relative,
+                    original_vs_eight_argmax_equal=bool(
                         np.argmax(before) == np.argmax(after)
                     ),
                     original_vs_eight_full_support_bit_exact=True
-                    if key.startswith("full_")
+                    if full_support
                     else None,
                 )
             )
@@ -253,10 +247,7 @@ def main():
                 },
                 append_oracle_sha256=sha(WORK / "append-validation.json"),
                 build_proof_sha256=sha(WORK / "build-proof.json"),
-                reference_role="Older EP binary version-transfer diagnostic only; no historical timing/accuracy reused",
-                reference_source_comparison=load(
-                    WORK / "reference-source-comparison.json"
-                ),
+                main_alignment=load(WORK / "main-alignment.json"),
                 full_support_gate="Exact equality of fresh same-build Original and Eight on every full-support shape",
                 backbone_identity="Immutable released learned graph/constants; fresh pair uses identical generic kernels and options",
                 shipping_runtime_activation_policy="FP16 graph I/O; default-on native DP4A may internally pack eligible GEMV activations to INT8; no override",

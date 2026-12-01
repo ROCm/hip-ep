@@ -48,12 +48,12 @@
       "normalized_utf8_bytes": 4882
     },
     "docs/design/qsa-support.md": {
-      "normalized_lf_sha256": "cf82f3e1b2b348d3ac9063632e964a049cc4e526e6c10cacde9b73c2d521cec4",
-      "normalized_utf8_bytes": 5335
+      "normalized_lf_sha256": "ea7b9d8d719c3caca22a4c6b76745fc0534a6cbd956b7e092be496b804638795",
+      "normalized_utf8_bytes": 5816
     },
     "docs/design/qwen-qsa-native-oga.md": {
-      "normalized_lf_sha256": "6b52798a4fcdc6a6605c3dbf17adbedaca98e73ced698e598e69379d25c6002b",
-      "normalized_utf8_bytes": 8420
+      "normalized_lf_sha256": "4d4cf143d81b165109e8016327463157b39698381f0aca941cbc9b5b4a4f4a31",
+      "normalized_utf8_bytes": 8947
     },
     "docs/design/qsa-selector-assets.md": {
       "normalized_lf_sha256": "af7f52e20d9b58e450c4f629baeff19fa09ed49b1d3908a52d76efefbc797f24",

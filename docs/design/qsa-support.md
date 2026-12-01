@@ -18,24 +18,27 @@ its current-main rebuild, performance and quality comparisons are pending.
 Only Qwen Eight has this native OGA integration; OLMo and Llama retain their
 historical direct-ORT/custom-RTN paths.
 
-All four configurations use [Hugging Face selectors](qsa-selector-assets.md)
+All selector configurations use [Hugging Face assets](qsa-selector-assets.md)
 with pinned revisions and file/per-tensor verification. OLMo/Qwen assets are public;
 Llama Eight requires access to its private Hub repository and the gated Instruct base.
 Native exports do not require sibling-project selector checkpoint files.
 
-| Model | Frozen selector configuration | Native operation | Export entry point |
-|---|---|---|---|
-| `allenai/Olmo-3-1025-7B` | Four: zero-based 7, 11, 15, 23 | `com.amd::QsaGroupQueryAttention` | `scripts/qsa/export_native_gqa.py` |
-| `Qwen/Qwen3.8-27B` | Four: zero-based 27, 31, 35, 39 | `com.amd::QwenQsaGroupQueryAttention` | `scripts/qwen_qsa/export_native_gqa.py` |
-| `Qwen/Qwen3.8-27B` | Eight: zero-based 3, 7, 23, 27, 31, 35, 39, 63 | Same Qwen operation at all eight selected nodes | `scripts/qwen_qsa/export_eight.py` |
-| `meta-llama/Llama-3.1-8B-Instruct` | Eight: zero-based 12, 17, 18, 19, 23, 26, 28, 29 | `com.amd::LlamaQsaGroupQueryAttention` | `scripts/llama_qsa/export_eight.py` |
+| Model | Frozen selectors (zero-based) | Execution stack | Native operation | Export entry point |
+|---|---|---|---|---|
+| `allenai/Olmo-3-1025-7B` | Four: 7, 11, 15, 23 | Historical direct ORT / custom RTN | `com.amd::QsaGroupQueryAttention` | `scripts/qsa/export_native_gqa.py` |
+| `Qwen/Qwen3.8-27B` | Four: 27, 31, 35, 39 | Historical direct ORT / custom RTN | `com.amd::QwenQsaGroupQueryAttention` | `scripts/qwen_qsa/export_native_gqa.py` |
+| `Qwen/Qwen3.8-27B` | Eight: 3, 7, 23, 27, 31, 35, 39, 63 | Historical direct ORT / custom RTN | Same Qwen operation at eight nodes | `scripts/qwen_qsa/export_eight.py` |
+| `meta-llama/Llama-3.1-8B-Instruct` | Eight: 12, 17, 18, 19, 23, 26, 28, 29 | Historical direct ORT / custom RTN | `com.amd::LlamaQsaGroupQueryAttention` | `scripts/llama_qsa/export_eight.py` |
+| `amd/Qwen3.8-27B_gpuep_1.0_gpu_128` | Eight: 3, 7, 23, 27, 31, 35, 39, 63 | Native OGA; current-main GPU qualification pending | `com.amd::QwenOgaQsaGroupQueryAttention` | `scripts/qwen_oga_qsa/prepare.py` |
 
 OLMo eight-selector export and weights are not implemented. The Qwen Eight
 export uses all eight updated checkpoint-640 weights, including the overlapping
 four positions; it does not combine the two checkpoints. Selector count is a
-graph-export choice, not a compiler flag or a runtime switch. Both prefill and
-decode use the selected model's QSA contract inside the original full-model
-session, with one EP dispatch per forward. There is no training or calibration.
+graph-export choice, not a compiler flag or a runtime switch. In historical
+direct-ORT exports, prefill/decode use QSA inside the original full-model session,
+with one EP dispatch per forward. The AMD-release OGA path preserves its native
+embedding/decoder sessions and Model/Generator lifecycle; it does not create
+per-attention ORT sessions. There is no training or calibration.
 
 These are pinned model specializations qualified on gfx1151/wave32, with native
 W4A16 group128 backbones, FP16 activations/KV and BF16 selectors. Qwen retains
@@ -54,7 +57,7 @@ cached-logit discrepancy. The subsequent [shared LongBench v2 CoT packet](../rep
 records fresh Original comparisons for the final Llama Eight, OLMo Four and Qwen
 Eight variants, with per-model completion and capacity status.
 
-OLMo's native contract is batch one. Qwen's measured full-model performance is
+OLMo's native contract is batch one. Historical direct-ORT Qwen full-model performance is
 batch one at 4K, 16K and 32K; primitive/batched checks do not qualify other
 full-model workloads. No valid Qwen64K timing is available. Cache history must be
 contiguous, with prefill followed by single-token decode and in-place KV;

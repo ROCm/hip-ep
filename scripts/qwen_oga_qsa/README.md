@@ -4,12 +4,14 @@ Licensed under the MIT License.
 -->
 # Qwen Eight through native OGA
 
-Current work is aligning this implementation with HIP-EP main
-`fb920e3822f7782c630ab45ebf8ff6ca53f528f5`. The older installation and controls
+This branch merges HIP-EP main
+`fb920e3822f7782c630ab45ebf8ff6ca53f528f5`; its isolated rebuild is running.
+See the [complete current-main setup](SETUP.md). The older installation and controls
 below are preserved in the [revision-specific audit](../../docs/reproducibility/qwen-oga-integration-audit/README.md).
 Do not launch quality or reuse its timings as current-main results. Main's
 `.github/workflows/windows-deps.yml` and `cmake/deps.txt` govern dependency versions:
-ORT 1.31.0, the `pschlan-amd/onnxruntime-genai` v0.19.0 fork with no additional PRs,
+ORT 1.31.0, the `pschlan-amd/onnxruntime-genai` v0.19.0 branch resolved at
+`5431cbd3129c60a882a1e19c942159735f10d287` with no additional PRs,
 its current LLVM pin and ROCm 7.16 Windows package. Only Qwen Eight uses native
 OGA here; other model paths remain historical direct-ORT implementations.
 
@@ -23,8 +25,7 @@ asset in the [selector registry](../qsa/selector_assets.json).
 The implementation targets text-only B1 on gfx1151/wave32, GenAI 0.19.0 and
 ORT 1.31.0. GenAI's existing `IndexerCache` owns the selector history separately
 for each Generator. No QSA-specific GenAI patch is required. Use the matching
-core/Python GenAI build with HIP-EP's PR2875 dependency update, as in the exercised
-OGA stack. Preserve any existing measured installation and build into a new
+core/Python GenAI fork build specified by main's CI. Preserve any existing measured installation and build into a new
 directory. The [design](../../docs/design/qwen-qsa-native-oga.md) records scope
 and qualification status.
 
@@ -33,7 +34,7 @@ and qualification status.
 Download the complete AMD snapshot at the immutable revision, then run:
 
 ```powershell
-python scripts/qwen_oga_qsa/prepare.py --release <snapshot-directory> --label release-v3
+python scripts/qwen_oga_qsa/prepare.py --release <snapshot-directory> --label release-v1
 ```
 
 This is CPU-only. The exporter fetches the immutable HF file manifest if needed,
@@ -43,7 +44,7 @@ unchanged. Original is a byte-preserving release copy. Eight replaces eight
 nodes with `com.amd::QwenOgaQsaGroupQueryAttention` and appends its native auxiliary
 cache IO. It adds only the selector data file and required cache configuration.
 
-Output is `_local/qwen-oga-qsa/models/release-v3/{Original,Eight}` plus
+Output is `_local/qwen-oga-current-main/models/release-v1/{Original,Eight}` plus
 `export.json`. External weight files are immutable hard links, requiring the
 same volume as the snapshot. Never edit linked data or the shipping snapshot.
 The exporter refuses to overwrite an existing output label.
@@ -59,8 +60,9 @@ even where whitespace segmentation differs from Transformers; actual prompt
 counts and token hashes are stored.
 
 Local path overrides are `QSA_OGA_HIP_EP_INSTALL`, `QSA_OGA_MODEL_ROOT`,
-`QSA_OGA_GENAI_PATH` and `QSA_OGA_REFERENCE_ROOT`. The defaults select the isolated
-installation/model directory and the previously exercised GenAI/reference build.
+`QSA_OGA_GENAI_PATH`, `QSA_OGA_WORK_DIR` and `QSA_OGA_ROCM_ROOT`. The defaults select
+the isolated current-main installation/model directory and active Python
+environment's matching GenAI package. There is no old-reference runtime default.
 The local protocol, immutable file verification, build/lit proof and sealed
 input qualification must exist before launching the experiment.
 
@@ -79,10 +81,10 @@ AC power, a shared GPU lock, no competing observed model job and the unchanged
 4-GiB available-RAM guard. It can stop only its own children. Finish the existing
 direct-ORT campaign before running this OGA campaign.
 
-Qualification records the released Original against the previously exercised
-native build as a version diagnostic. Those binaries have different generic
-kernels, so exact full-support gating uses the fresh same-build Original versus
-Eight. It also checks BF16 pooling against a CPU
+Qualification uses only fresh same-build Original versus Eight. Older binary
+version diagnostics remain in the revision-specific archive and are not rerun.
+The current validator uses NumPy/CPU BF16 oracles and native HIP 7.16 allocations,
+with no Torch or older HIP dependency. It checks BF16 pooling against a CPU
 oracle, multi-token append boundaries, independent interleaved Generators,
 pending-token flush, native rewind zero/EOS, finite outputs and pruning dispatch.
 Strict GPU-only offload applies to the executed text embedding/decoder sessions;
