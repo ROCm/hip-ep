@@ -38,6 +38,7 @@ message(STATUS "[custom_kernels] Using HIP_ARCHITECTURES: ${HIP_ARCHITECTURES}")
 set(_kernel_sources
     hip/rope_kernel.hip
     hip/gqa_kernel.hip
+    hip/paged_attention_kernel.hip
     hip/multi_head_attention_kernel.hip
     hip/gemm_wmma_kernel.hip
     hip/elementwise_sub_kernel.hip
@@ -108,14 +109,27 @@ set(_kernel_sources
     hip/sparse_attention_indexer_kernel.hip
     hip/transpose_kernel.hip
     hip/causal_conv_step_kernel.hip
+    hip/varlen_causal_conv_kernel.hip
     hip/slice_kernel.hip
     hip/scatter_nd_kernel.hip
     hip/gather_block_quantized_kernel.hip
     hip/qdq_kernel.hip
     hip/softmax_kernel.hip
+    hip/scaled_masked_softmax_kernel.hip
     hip/nonzero_kernel.hip
     hip/strided_copy_kernel.hip
+    hip/concat_kernel.hip
 )
+# The kernels of llama.cpp's ggml path, built with it (HIPDNN_EP_BUILD_GGML).
+set(_ggml_kernel_sources
+    hip/kquant/kquant_matmul_kernel.hip
+    hip/kquant/kquant_mmq_kernel.hip
+    hip/token_major_gqa/token_major_gqa_kernel.hip
+    hip/token_major_gqa/token_major_gqa_tile.hip
+)
+if(HIPDNN_EP_BUILD_GGML)
+    list(APPEND _kernel_sources ${_ggml_kernel_sources})
+endif()
 
 # MatMulNBits offline autotune table.
 #
@@ -282,6 +296,19 @@ foreach(_arch IN LISTS HIP_ARCHITECTURES)
             -DHIP_EP_KV_PARETO_ENABLED=${HIP_EP_KV_PARETO_ENABLED}
             -DHIP_EP_KV_PARETO_DEVICE_ENABLED=${_kv_pareto_device_enabled})
     endif()
+    set(_compile_options ${_ring_compile_options})
+    if(HIPDNN_EP_BUILD_GGML)
+        # MMQ runs on gfx1151 only, from either slice a gfx1151 loads: its own
+        # or the gfx11-generic release one. kquant_mmq_device.h generates the
+        # device code, and the launcher reports MMQ supported, only where this
+        # is 1, so the two cannot disagree.
+        set(_kquant_mmq_device_enabled 0)
+        if(_arch STREQUAL "gfx1151" OR _arch STREQUAL "gfx11-generic")
+            set(_kquant_mmq_device_enabled 1)
+        endif()
+        list(APPEND _compile_options
+            -DHIP_KQUANT_MMQ_DEVICE_ENABLED=${_kquant_mmq_device_enabled})
+    endif()
     set(_target custom_kernels_${_arch})
     _matmul_nbits_lut_data_source(${_arch} _matmul_lut_src)
     _gqa_lut_data_source(${_arch} _gqa_lut_src)
@@ -292,18 +319,20 @@ foreach(_arch IN LISTS HIP_ARCHITECTURES)
             ${_gqa_lut_src}
         INCLUDE_DIRECTORIES
             ${CMAKE_CURRENT_SOURCE_DIR}/include
+            # hip/kquant_abi.h, shared with the compiler.
+            ${PROJECT_SOURCE_DIR}/include
             # matmul_nbits_autotune_generated.h and gqa_autotune_generated.h;
             # flatbuffers is header-only for reading, so no link library needed.
             ${CMAKE_BINARY_DIR}/schemas
             $<TARGET_PROPERTY:flatbuffers::flatbuffers,INTERFACE_INCLUDE_DIRECTORIES>
-        COMPILE_OPTIONS ${_ring_compile_options} ${_kv_pareto_compile_options}
+        COMPILE_OPTIONS ${_compile_options} ${_kv_pareto_compile_options}
         OFFLOAD_ARCHS
             ${_arch}
         DEPENDS
             HipSchemas
     )
     if(NOT WIN32)
-        target_compile_options(${_target} PRIVATE ${_ring_compile_options})
+        target_compile_options(${_target} PRIVATE ${_compile_options})
     endif()
     if(HIP_EP_KV_PARETO_ENABLED AND NOT WIN32)
         target_compile_options(${_target} PRIVATE ${_kv_pareto_compile_options})
