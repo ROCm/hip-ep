@@ -870,33 +870,40 @@ struct ReshapeConversion final : OpConversionPattern<mlir::ggml::ReshapeOp> {
   }
 };
 
-/// Whether a view of fewer elements than its input reads the input's leading
-/// rows whole: every dimension it shortens has only whole dimensions inside it.
+/// Whether the input's leading elements, as many as a view of fewer reads one
+/// after another, are the slice of the input the view's extents make: the
+/// view takes every dimension inside the innermost one it shortens whole, and
+/// one of each dimension outside it (the first rows of the input's first
+/// plane). The first elements of every row, or the first rows of every plane,
+/// do not lie one after another.
 static bool readsContiguousLeadingBlock(RankedTensorType inputType,
                                         RankedTensorType resultType) {
   if (inputType.getRank() != resultType.getRank()) {
     return false;
   }
-  for (int64_t dimension = 0; dimension < inputType.getRank(); ++dimension) {
-    const int64_t inputExtent = inputType.getDimSize(dimension);
-    const int64_t resultExtent = resultType.getDimSize(dimension);
-    if (ShapedType::isDynamic(inputExtent) ||
-        ShapedType::isDynamic(resultExtent) || resultExtent == inputExtent) {
-      continue;
+  // MLIR reverses GGML's dimension order, so inner dimensions follow outer
+  // ones. Two dynamic extents are the caller's to have proved equivalent; a
+  // static and a dynamic one are not the same.
+  int64_t shortened = -1;
+  for (int64_t dimension = inputType.getRank() - 1; dimension >= 0;
+       --dimension) {
+    if (inputType.getDimSize(dimension) != resultType.getDimSize(dimension)) {
+      shortened = dimension;
+      break;
     }
-    // MLIR reverses GGML's dimension order, so inner dimensions follow this
-    // one.
-    for (int64_t inner = dimension + 1; inner < inputType.getRank(); ++inner) {
-      if (inputType.getDimSize(inner) != resultType.getDimSize(inner)) {
-        return false;
-      }
+  }
+  for (int64_t outer = 0; outer < shortened; ++outer) {
+    if (resultType.getDimSize(outer) != 1) {
+      return false;
     }
   }
   return true;
 }
 
-/// A view from the input's first element, walking the input's own strides
-/// (a sort's first k indices of each row): a slice of the input from zero.
+/// A view from the input's first element that is a slice of the input from
+/// zero: one walking the input's own strides (a sort's first k indices of
+/// each row), or one reading the input's leading elements one after another
+/// where those are a slice (readsContiguousLeadingBlock).
 static Value tryLowerPrefixSlice(mlir::ggml::ViewOp op, Value input,
                                  RankedTensorType inputType,
                                  RankedTensorType resultType,
