@@ -31,6 +31,7 @@ The conversion registrations in `lib/Conversion/OnnxToHip/OnnxToHip.cpp` and the
 | Swish | Custom HIP kernel; `com.microsoft` QuickGelu is this formula with alpha default 1.702 |
 | ScaledSiLU (`com.microsoft`) | Decomposed to Mul + Swish (alpha 1). f16/f32 |
 | GatedAdd (`com.microsoft`) | Decomposed to Mul + Add. f16/f32, rank 1-4 |
+| MatMul + bias Add (`hip.matmul` followed by a row-bias `hip.add`) | Fused by `hip-fusion-transform` into `hip.matmul` with a `bias` operand when A, B, bias and result share one element type, B is rank 2, and a rank > 2 A has transA = 0. Runs through hipBLASLt (`wrap_gemm`, bias epilogue). ONNX Gemm with alpha = 1 and no C, or beta = 1 with a row C, becomes the same op. |
 | SwiGLU (`hip.sigmoid` followed by two `hip.mul`) | Fused by `hip-fusion-transform` into one custom HIP kernel when the tensors are identical f16/f32/bf16/f64, each dynamic axis traces to the same runtime extent, and the intermediates have no other value uses |
 | BiasGelu (`com.microsoft`) | Custom HIP kernel |
 | FastGelu (`com.microsoft`) | Custom HIP kernel |
