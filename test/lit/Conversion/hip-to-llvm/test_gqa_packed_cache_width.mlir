@@ -87,11 +87,11 @@ module {
 // CHECK-NEXT: %[[W2:.*]] = llvm.mlir.constant(140 : i64) : i64
 // CHECK-NEXT: %[[W3:.*]] = llvm.mlir.constant(140 : i64) : i64
 // CHECK-NEXT: %[[FP16:.*]] = llvm.mlir.constant(1 : i32) : i32
-// CHECK-NEXT: llvm.call @wrap_group_query_attention_v5({{.*}}, %[[W0]], %[[W1]], %[[W2]], %[[W3]], %[[FP16]]) : (!llvm.ptr, i32, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, f32, i64, i64, f32, i64, i64, i64, i64, i64, i64, i32, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i32, i32, !llvm.ptr, i64, i64, i64, i64, i64, i64, i32) -> i32
+// CHECK-NEXT: llvm.call @wrap_group_query_attention_v5({{.*}}, %[[W0]], %[[W1]], %[[W2]], %[[W3]], %[[FP16]]) : (!llvm.ptr, i32, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, f32, i64, i64, i64, f32, i64, i64, i64, i64, i64, i64, i32, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i32, i32, !llvm.ptr, i64, i64, i64, i64, i64, i64, i32) -> i32
 // CHECK-NOT: llvm.call @wrap_group_query_attention(
 
 // CHECK-LABEL: llvm.func @dense_width
-// CHECK: llvm.call @wrap_group_query_attention{{(_host_length|_ring_f16)}}({{.*}}) : (!llvm.ptr, i32, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, f32, i64, i64, f32, i64, i64, i64, i64, i64, i64, i32, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i32, i32, !llvm.ptr, i64, i64) -> i32
+// CHECK: llvm.call @wrap_group_query_attention{{(_host_length|_ring_f16)}}({{.*}}) : (!llvm.ptr, i32, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, f32, i64, i64, i64, f32, i64, i64, i64, i64, i64, i64, i32, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i32, i32, !llvm.ptr, i64, i64) -> i32
 // CHECK-NOT: wrap_group_query_attention_v5
 
 // CHECK-LABEL: llvm.func @packed_host_length
