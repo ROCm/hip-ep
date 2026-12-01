@@ -2,6 +2,8 @@
 // Licensed under the MIT License.
 
 // RUN: hip-mlir-opt %s --hip-add-context-arg --convert-onnx-to-hip=conv-integer-quant-conv --split-input-file | FileCheck %s
+// RUN: hip-mlir-opt %s --hip-add-context-arg --convert-onnx-to-hip=conv-integer-quant-conv --split-input-file \
+// RUN:   | FileCheck %s --check-prefix=SHARE --implicit-check-not="dense<1> : tensor<1x3x3x3xi8>"
 
 // Constant uint8 weights with a constant weight zero point and a runtime input
 // zero point. w8 = w - 128 is folded; the weight zero point (120, rebased -8)
@@ -139,5 +141,50 @@ module {
     } : (tensor<1x3x2x2xui8>, tensor<2x3x1x1xui8>, tensor<ui8>, tensor<ui8>)
         -> tensor<1x2x2x2xi32>
     return %y : tensor<1x2x2x2xi32>
+  }
+}
+
+// -----
+
+// Two convolutions read one input through the same 3x3 window with different
+// weight zero points: they share one window-sum quant_conv, each scaling it by
+// its own rebased zero point (-28 and +2). A 1x1 convolution of the same input
+// has a different window and gets its own.
+
+// CHECK-LABEL: func.func @main_graph
+// CHECK-DAG: dense<1> : tensor<1x3x1x1xi8>
+// CHECK-DAG: dense<-28> : tensor<1x1x1x1xi32>
+// CHECK-DAG: dense<2> : tensor<1x1x1x1xi32>
+// CHECK: return
+// SHARE: dense<1> : tensor<1x3x3x3xi8>
+
+module {
+  func.func @main_graph(%x: tensor<1x3x4x4xui8>)
+      -> (tensor<1x2x4x4xi32>, tensor<1x2x4x4xi32>, tensor<1x2x4x4xi32>) {
+    %w = "onnx.Constant"() {value = dense<7> : tensor<2x3x3x3xui8>}
+        : () -> tensor<2x3x3x3xui8>
+    %w1 = "onnx.Constant"() {value = dense<9> : tensor<2x3x1x1xui8>}
+        : () -> tensor<2x3x1x1xui8>
+    %z = "onnx.Constant"() {value = dense<0> : tensor<ui8>} : () -> tensor<ui8>
+    %wzp0 = "onnx.Constant"() {value = dense<100> : tensor<ui8>}
+        : () -> tensor<ui8>
+    %wzp1 = "onnx.Constant"() {value = dense<130> : tensor<ui8>}
+        : () -> tensor<ui8>
+    %a = "onnx.ConvInteger"(%x, %w, %z, %wzp0) {
+      kernel_shape = [3, 3], strides = [1, 1], dilations = [1, 1],
+      pads = [1, 1, 1, 1], group = 1 : i64, auto_pad = "NOTSET"
+    } : (tensor<1x3x4x4xui8>, tensor<2x3x3x3xui8>, tensor<ui8>, tensor<ui8>)
+        -> tensor<1x2x4x4xi32>
+    %b = "onnx.ConvInteger"(%x, %w, %z, %wzp1) {
+      kernel_shape = [3, 3], strides = [1, 1], dilations = [1, 1],
+      pads = [1, 1, 1, 1], group = 1 : i64, auto_pad = "NOTSET"
+    } : (tensor<1x3x4x4xui8>, tensor<2x3x3x3xui8>, tensor<ui8>, tensor<ui8>)
+        -> tensor<1x2x4x4xi32>
+    %c = "onnx.ConvInteger"(%x, %w1, %z, %wzp0) {
+      kernel_shape = [1, 1], strides = [1, 1], dilations = [1, 1],
+      group = 1 : i64, auto_pad = "NOTSET"
+    } : (tensor<1x3x4x4xui8>, tensor<2x3x1x1xui8>, tensor<ui8>, tensor<ui8>)
+        -> tensor<1x2x4x4xi32>
+    return %a, %b, %c : tensor<1x2x4x4xi32>, tensor<1x2x4x4xi32>, tensor<1x2x4x4xi32>
   }
 }

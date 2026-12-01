@@ -307,6 +307,54 @@ static constexpr int64_t kMaxZeroPointCorrectionElements = int64_t{1} << 20;
 /// padding it varies at the borders and is stored per output element, up to
 /// kMaxZeroPointCorrectionElements. Other cases fail, and the caller uses the
 /// four-convolution form.
+/// A window sum B = conv(x8, 1) that another convolution of the same input
+/// already emitted in this block, for the same window and result type. The
+/// patterns run in no fixed order, so one emitted after `op` is moved, with
+/// its operands, to just before it.
+static mlir::Value findWindowSum(mlir::PatternRewriter &rewriter,
+                                 mlir::Operation *op, mlir::Value x8,
+                                 mlir::RankedTensorType bType,
+                                 llvm::ArrayRef<int64_t> kernelShape,
+                                 llvm::ArrayRef<int64_t> strides,
+                                 llvm::ArrayRef<int64_t> pads,
+                                 llvm::ArrayRef<int64_t> dilations) {
+  mlir::Builder b(op->getContext());
+  for (mlir::Operation *user : x8.getUsers()) {
+    auto qc = mlir::dyn_cast<mlir::hip::QuantConvOp>(user);
+    if (!qc || qc.getInput() != x8 || qc->getNumResults() != 1 ||
+        qc->getResult(0).getType() != bType ||
+        qc->getBlock() != op->getBlock() || qc.getGroup() != 1 ||
+        qc.getKernelShapeAttr() != b.getI64ArrayAttr(kernelShape) ||
+        qc.getStridesAttr() != b.getI64ArrayAttr(strides) ||
+        qc.getPadsAttr() != b.getI64ArrayAttr(pads) ||
+        qc.getDilationsAttr() != b.getI64ArrayAttr(dilations))
+      continue;
+    auto ones = qc.getWeights().getDefiningOp<mlir::hip::ConstantOp>();
+    auto value =
+        ones ? ones->getAttrOfType<mlir::DenseElementsAttr>("value") : nullptr;
+    if (!value || !value.isSplat() ||
+        !value.getElementType().isSignlessInteger(8) ||
+        value.getSplatValue<llvm::APInt>().getSExtValue() != 1)
+      continue;
+    if (!qc->isBeforeInBlock(op)) {
+      // Its other operands are the context, x8 (which `op` reads) and
+      // operand-free constants and empties, so they move with it.
+      for (mlir::Value operand : qc->getOperands()) {
+        mlir::Operation *def = operand.getDefiningOp();
+        if (def && def != x8.getDefiningOp() &&
+            def->getBlock() == op->getBlock() && !def->isBeforeInBlock(op)) {
+          if (def->getNumOperands() != 0)
+            return nullptr;
+          rewriter.moveOpBefore(def, op);
+        }
+      }
+      rewriter.moveOpBefore(qc, op);
+    }
+    return qc->getResult(0);
+  }
+  return nullptr;
+}
+
 static mlir::LogicalResult tryLowerQuantConvConstantWeights(
     mlir::PatternRewriter &rewriter, mlir::Operation *op, mlir::Value context,
     mlir::Location loc, mlir::RankedTensorType inputType,
@@ -433,15 +481,20 @@ static mlir::LogicalResult tryLowerQuantConvConstantWeights(
 
   mlir::Value acc = quant(x8, w8Value, resultType);
 
-  // - zw8 * B, with the multiply in B's epilogue.
+  // - zw8 * B. B depends only on the input and the window, so convolutions
+  // that read one input through the same window share it.
   if (zw8 != 0) {
-    auto onesType = mlir::RankedTensorType::get({1, c, kh, kw}, i8Type);
-    mlir::Value ones = mlir::hip::ConstantOp::create(
-        rewriter, loc, onesType,
-        mlir::DenseElementsAttr::get(onesType, rewriter.getI8IntegerAttr(1)));
     auto bType = mlir::RankedTensorType::get(
         {resultType.getDimSize(0), 1, ho, wo}, rewriter.getI32Type());
-    mlir::Value b = quant(x8, ones, bType);
+    mlir::Value b = findWindowSum(rewriter, op, x8, bType, kernelShape, strides,
+                                  pads, dilations);
+    if (!b) {
+      auto onesType = mlir::RankedTensorType::get({1, c, kh, kw}, i8Type);
+      mlir::Value ones = mlir::hip::ConstantOp::create(
+          rewriter, loc, onesType,
+          mlir::DenseElementsAttr::get(onesType, rewriter.getI8IntegerAttr(1)));
+      b = quant(x8, ones, bType);
+    }
     mlir::Value zwValue = createInt32Constant(rewriter, loc, {1, 1, 1, 1},
                                               {static_cast<int32_t>(zw8)});
     mlir::Value scaled = binary(mlir::hip::MulOp{}, b, zwValue, bType);
