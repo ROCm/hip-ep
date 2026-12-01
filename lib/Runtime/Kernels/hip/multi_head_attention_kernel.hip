@@ -519,7 +519,7 @@ mha_flash_bsnd_kernel(const _Float16 *__restrict__ Q,
                       const _Float16 *__restrict__ K,
                       const _Float16 *__restrict__ V,
                       _Float16 *__restrict__ O, int N, int sq, int skv, int d,
-                      float scale_log2, int kvBnsd) {
+                      float scale_log2, int qBnsd, int kvBnsd) {
   constexpr int kTile = 16;
   constexpr int D_TILES = D_PAD / kTile;
   constexpr int S_TILES = BKV / kTile;
@@ -557,9 +557,12 @@ mha_flash_bsnd_kernel(const _Float16 *__restrict__ Q,
 
   const int q = (blockIdx.x * NW + wave) * kTile + col;
   const bool qValid = q < sq;
+  // Q is [B, sq, N, d] like O, or [B, N, sq, d] like per-head K/V.
+  const size_t qPos = qValid ? q : 0;
   const _Float16 *qRow =
-      Q + (static_cast<size_t>(batch) * sq + (qValid ? q : 0)) * rowStride +
-      head * d;
+      qBnsd ? Q + ((static_cast<size_t>(batch) * N + head) * sq + qPos) * d
+            : Q + (static_cast<size_t>(batch) * sq + qPos) * rowStride +
+                  head * d;
 
   // Q^T as the B operand of S^T = K Q^T: column = this lane's query.
   half16_t Qf[D_TILES];
@@ -842,19 +845,20 @@ mha_flash_bsnd_kernel(const _Float16 *__restrict__ Q,
 template <int D_PAD, int NW, int BKV>
 int launchMhaBsnd(hipStream_t stream, const _Float16 *q, const _Float16 *k,
                   const _Float16 *v, _Float16 *o, int B, int N, int sq, int skv,
-                  int d, float scale, int kvBnsd) {
+                  int d, float scale, int qBnsd, int kvBnsd) {
   constexpr float kLog2eF = 1.4426950408889634f;
   const dim3 grid((sq + NW * 16 - 1) / (NW * 16), N, B);
   (void)hipGetLastError();
   mha_flash_bsnd_kernel<D_PAD, NW, BKV><<<grid, NW * 32, 0, stream>>>(
-      q, k, v, o, N, sq, skv, d, scale * kLog2eF, kvBnsd);
+      q, k, v, o, N, sq, skv, d, scale * kLog2eF, qBnsd, kvBnsd);
   return hipGetLastError() == hipSuccess ? 0 : -1;
 }
 
-// Both entry points: kvBnsd is 0 for K/V [B,skv,N,d], 1 for [B,N,skv,d].
+// Every entry point: qBnsd is 0 for Q [B,sq,N,d] and 1 for [B,N,sq,d];
+// kvBnsd is 0 for K/V [B,skv,N,d] and 1 for [B,N,skv,d]. O is [B,sq,N,d].
 int mhaFlashBsnd(void *stream, const void *Q, const void *K, const void *V,
                  void *O, int B, int N, int sq, int skv, int d, float scale,
-                 int kvBnsd) {
+                 int qBnsd, int kvBnsd) {
   auto aligned16 = [](const void *p) {
     return (reinterpret_cast<uintptr_t>(p) & 15u) == 0;
   };
@@ -876,27 +880,27 @@ int mhaFlashBsnd(void *stream, const void *Q, const void *K, const void *V,
   // and from d80 on the 64-key tile no longer fits in registers.
   const bool shortKeys = skv <= 128;
   if (d_pad <= 16)
-    return shortKeys ? launchMhaBsnd<16, 4, 32>(s, q, k, v, o, B, N, sq, skv, d, scale, kvBnsd)
-                     : launchMhaBsnd<16, 4, 64>(s, q, k, v, o, B, N, sq, skv, d, scale, kvBnsd);
+    return shortKeys ? launchMhaBsnd<16, 4, 32>(s, q, k, v, o, B, N, sq, skv, d, scale, qBnsd, kvBnsd)
+                     : launchMhaBsnd<16, 4, 64>(s, q, k, v, o, B, N, sq, skv, d, scale, qBnsd, kvBnsd);
   if (d_pad <= 32)
-    return shortKeys ? launchMhaBsnd<32, 4, 32>(s, q, k, v, o, B, N, sq, skv, d, scale, kvBnsd)
-                     : launchMhaBsnd<32, 4, 64>(s, q, k, v, o, B, N, sq, skv, d, scale, kvBnsd);
+    return shortKeys ? launchMhaBsnd<32, 4, 32>(s, q, k, v, o, B, N, sq, skv, d, scale, qBnsd, kvBnsd)
+                     : launchMhaBsnd<32, 4, 64>(s, q, k, v, o, B, N, sq, skv, d, scale, qBnsd, kvBnsd);
   if (d_pad <= 48)
-    return shortKeys ? launchMhaBsnd<48, 4, 32>(s, q, k, v, o, B, N, sq, skv, d, scale, kvBnsd)
-                     : launchMhaBsnd<48, 4, 64>(s, q, k, v, o, B, N, sq, skv, d, scale, kvBnsd);
+    return shortKeys ? launchMhaBsnd<48, 4, 32>(s, q, k, v, o, B, N, sq, skv, d, scale, qBnsd, kvBnsd)
+                     : launchMhaBsnd<48, 4, 64>(s, q, k, v, o, B, N, sq, skv, d, scale, qBnsd, kvBnsd);
   if (d_pad <= 64)
-    return shortKeys ? launchMhaBsnd<64, 4, 32>(s, q, k, v, o, B, N, sq, skv, d, scale, kvBnsd)
-                     : launchMhaBsnd<64, 4, 64>(s, q, k, v, o, B, N, sq, skv, d, scale, kvBnsd);
-  if (d_pad <= 80) return launchMhaBsnd<80, 4, 32>(s, q, k, v, o, B, N, sq, skv, d, scale, kvBnsd);
-  if (d_pad <= 96) return launchMhaBsnd<96, 4, 32>(s, q, k, v, o, B, N, sq, skv, d, scale, kvBnsd);
+    return shortKeys ? launchMhaBsnd<64, 4, 32>(s, q, k, v, o, B, N, sq, skv, d, scale, qBnsd, kvBnsd)
+                     : launchMhaBsnd<64, 4, 64>(s, q, k, v, o, B, N, sq, skv, d, scale, qBnsd, kvBnsd);
+  if (d_pad <= 80) return launchMhaBsnd<80, 4, 32>(s, q, k, v, o, B, N, sq, skv, d, scale, qBnsd, kvBnsd);
+  if (d_pad <= 96) return launchMhaBsnd<96, 4, 32>(s, q, k, v, o, B, N, sq, skv, d, scale, qBnsd, kvBnsd);
   // d128: a long query range takes 8-wave blocks with 64-key tiles, which
   // halve the K/V staging per query and the barriers per key; below 2048
   // queries the 128-row blocks waste too much of the last row tile.
   if (d_pad <= 128)
     return sq >= 2048
-               ? launchMhaBsnd<128, 8, 64>(s, q, k, v, o, B, N, sq, skv, d, scale, kvBnsd)
-               : launchMhaBsnd<128, 4, 32>(s, q, k, v, o, B, N, sq, skv, d, scale, kvBnsd);
-  return launchMhaBsnd<160, 8, 32>(s, q, k, v, o, B, N, sq, skv, d, scale, kvBnsd);
+               ? launchMhaBsnd<128, 8, 64>(s, q, k, v, o, B, N, sq, skv, d, scale, qBnsd, kvBnsd)
+               : launchMhaBsnd<128, 4, 32>(s, q, k, v, o, B, N, sq, skv, d, scale, qBnsd, kvBnsd);
+  return launchMhaBsnd<160, 8, 32>(s, q, k, v, o, B, N, sq, skv, d, scale, qBnsd, kvBnsd);
 }
 
 } // namespace
@@ -909,7 +913,7 @@ extern "C" int hip_mha_flash_prefill_bsnd(void *stream, const void *Q,
                                           const void *K, const void *V, void *O,
                                           int B, int N, int sq, int skv, int d,
                                           float scale) {
-  return mhaFlashBsnd(stream, Q, K, V, O, B, N, sq, skv, d, scale, 0);
+  return mhaFlashBsnd(stream, Q, K, V, O, B, N, sq, skv, d, scale, 0, 0);
 }
 
 // The same kernel on K/V transposed to [B,N,skv,d], the layout
@@ -921,5 +925,15 @@ extern "C" int hip_mha_flash_prefill_bsnd_kv(void *stream, const void *Q,
                                              const void *K, const void *V,
                                              void *O, int B, int N, int sq,
                                              int skv, int d, float scale) {
-  return mhaFlashBsnd(stream, Q, K, V, O, B, N, sq, skv, d, scale, 1);
+  return mhaFlashBsnd(stream, Q, K, V, O, B, N, sq, skv, d, scale, 0, 1);
+}
+
+// The same kernel with Q also [B,N,sq,d], as the heads-major form of the
+// decomposed-attention fusion hands it over (a RoPE or a norm after the head
+// split, as in FLUX.1); O stays [B,sq,N,d].
+extern "C" int hip_mha_flash_prefill_bnsd(void *stream, const void *Q,
+                                          const void *K, const void *V, void *O,
+                                          int B, int N, int sq, int skv, int d,
+                                          float scale) {
+  return mhaFlashBsnd(stream, Q, K, V, O, B, N, sq, skv, d, scale, 1, 1);
 }

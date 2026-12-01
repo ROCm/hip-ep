@@ -82,6 +82,45 @@ module {
     return %o : tensor<1x4x32x16xf16>
   }
 
+  // FLUX.1 style: an op after the head split (here a Mul standing in for the
+  // norm and RoPE) leaves Q and K with no BSNH tensor behind them, and K^T is
+  // Transpose(BNSH, [0, 1, 3, 2]). All three go in as [B, N, S, H], V
+  // transposed from its BSNH projection; the output Transpose is dropped.
+  // CHECK-LABEL: func.func @heads_major_after_head_split
+  // CHECK-NOT: hip.miopen.softmax
+  // CHECK: hip.multi_head_attention
+  // CHECK-SAME: tensor<1x2x64x16xf16>, tensor<1x2x64x16xf16>, tensor<1x2x64x16xf16>
+  // CHECK-SAME: num_heads = 2
+  // CHECK-SAME: scale = 2.500000e-01
+  // CHECK-NOT: hip.miopen.softmax
+  // CHECK: return
+  func.func @heads_major_after_head_split(%q: tensor<1x64x32xf16>,
+                                          %k: tensor<1x64x32xf16>,
+                                          %v: tensor<1x64x32xf16>,
+                                          %rope: tensor<1x1x64x16xf16>)
+      -> tensor<1x64x32xf16> {
+    %shape = "onnx.Constant"() {value = dense<[1, 64, 2, 16]> : tensor<4xi64>} : () -> tensor<4xi64>
+    %merge = "onnx.Constant"() {value = dense<[1, 64, 32]> : tensor<3xi64>} : () -> tensor<3xi64>
+    %c = "onnx.Constant"() {value = dense<0.5> : tensor<1xf16>} : () -> tensor<1xf16>
+    %qr = "onnx.Reshape"(%q, %shape) {allowzero = 0 : si64} : (tensor<1x64x32xf16>, tensor<4xi64>) -> tensor<1x64x2x16xf16>
+    %qt = "onnx.Transpose"(%qr) {perm = [0, 2, 1, 3]} : (tensor<1x64x2x16xf16>) -> tensor<1x2x64x16xf16>
+    %qe = "onnx.Mul"(%qt, %rope) : (tensor<1x2x64x16xf16>, tensor<1x1x64x16xf16>) -> tensor<1x2x64x16xf16>
+    %qs = "onnx.Mul"(%qe, %c) : (tensor<1x2x64x16xf16>, tensor<1xf16>) -> tensor<1x2x64x16xf16>
+    %kr = "onnx.Reshape"(%k, %shape) {allowzero = 0 : si64} : (tensor<1x64x32xf16>, tensor<4xi64>) -> tensor<1x64x2x16xf16>
+    %kt = "onnx.Transpose"(%kr) {perm = [0, 2, 1, 3]} : (tensor<1x64x2x16xf16>) -> tensor<1x2x64x16xf16>
+    %ke = "onnx.Mul"(%kt, %rope) : (tensor<1x2x64x16xf16>, tensor<1x1x64x16xf16>) -> tensor<1x2x64x16xf16>
+    %kT = "onnx.Transpose"(%ke) {perm = [0, 1, 3, 2]} : (tensor<1x2x64x16xf16>) -> tensor<1x2x16x64xf16>
+    %ks = "onnx.Mul"(%kT, %c) : (tensor<1x2x16x64xf16>, tensor<1xf16>) -> tensor<1x2x16x64xf16>
+    %vr = "onnx.Reshape"(%v, %shape) {allowzero = 0 : si64} : (tensor<1x64x32xf16>, tensor<4xi64>) -> tensor<1x64x2x16xf16>
+    %vt = "onnx.Transpose"(%vr) {perm = [0, 2, 1, 3]} : (tensor<1x64x2x16xf16>) -> tensor<1x2x64x16xf16>
+    %s = "onnx.MatMul"(%qs, %ks) : (tensor<1x2x64x16xf16>, tensor<1x2x16x64xf16>) -> tensor<1x2x64x64xf16>
+    %p = "onnx.Softmax"(%s) {axis = -1 : si64} : (tensor<1x2x64x64xf16>) -> tensor<1x2x64x64xf16>
+    %o = "onnx.MatMul"(%p, %vt) : (tensor<1x2x64x64xf16>, tensor<1x2x64x16xf16>) -> tensor<1x2x64x16xf16>
+    %ot = "onnx.Transpose"(%o) {perm = [0, 2, 1, 3]} : (tensor<1x2x64x16xf16>) -> tensor<1x64x2x16xf16>
+    %out = "onnx.Reshape"(%ot, %merge) {allowzero = 0 : si64} : (tensor<1x64x2x16xf16>, tensor<3xi64>) -> tensor<1x64x32xf16>
+    return %out : tensor<1x64x32xf16>
+  }
+
   // A softmax over another axis is not attention. It is not fused, and it
   // stays onnx.Softmax: hip.miopen.softmax only normalizes over the last axis.
   // CHECK-LABEL: func.func @softmax_not_last_axis
