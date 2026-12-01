@@ -14,6 +14,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "Graph.h"
+#include "Layout.h"
 #include "Ops.h"
 
 #include "hip/Frontend/Ggml/GgmlTensor.h"
@@ -665,6 +666,45 @@ void testCompiledShapesFit() {
   check(fitted.fits(unit), "a stride of a dimension of one says nothing");
 }
 
+/// A router's choice as llama.cpp hands it to the experts
+/// (ggml_argsort_top_k): the first `selected` of each token's sorted experts,
+/// a view of the sort. The code writes it `selected` by `selected`; a step of
+/// one token lies so already, a prompt's tokens lie a sorted row apart.
+void testStridedOutputLayout() {
+  constexpr int64_t experts = 8, selected = 2, tokens = 5;
+  const auto chosen = [&](int64_t rows) {
+    capture::SplitDescription::Tensor t = leafTensor({selected, rows});
+    t.type = kI32;
+    t.nb[0] = 4;
+    t.nb[1] = 4 * experts;
+    t.nb[2] = t.nb[3] = static_cast<size_t>(4 * experts * rows);
+    return t;
+  };
+  check(hipep_backend::isDense(chosen(1)), "one token's choice is dense");
+  const capture::SplitDescription::Tensor prompt = chosen(tokens);
+  check(!hipep_backend::isDense(prompt), "a prompt's is not");
+  check(hipep_backend::denseBytes(prompt) ==
+            static_cast<size_t>(4 * selected * tokens),
+        "the code writes it selected by selected");
+  const std::optional<hipep_backend::RowCopy> copy =
+      hipep_backend::rowCopy(prompt);
+  check(copy && copy->rowBytes == static_cast<size_t>(4 * selected) &&
+            copy->pitch == static_cast<size_t>(4 * experts) &&
+            copy->rows == tokens && copy->planes[0] == 1 &&
+            copy->planes[1] == 1,
+        "copied a row per token, a sorted row apart");
+  // A transposed view's rows do not lie one after another.
+  capture::SplitDescription::Tensor transposed = leafTensor({tokens, selected});
+  transposed.type = kI32;
+  transposed.nb[0] = static_cast<size_t>(4 * selected);
+  transposed.nb[1] = 4;
+  transposed.nb[2] = transposed.nb[3] =
+      static_cast<size_t>(4 * selected * tokens);
+  check(!hipep_backend::isDense(transposed) &&
+            !hipep_backend::rowCopy(transposed),
+        "a transposed view is not copied row by row");
+}
+
 void testSupportedOps() {
   Context c;
   Tensor *a = c.tensor(kQ4K, {256, 8});
@@ -727,6 +767,7 @@ int main() {
   testDescriptionOrder();
   testDynamicSignature();
   testCompiledShapesFit();
+  testStridedOutputLayout();
   testSupportedOps();
   testTypeTable();
   if (failures != 0) {

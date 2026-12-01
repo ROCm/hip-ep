@@ -20,6 +20,7 @@ endif()
 # without a device.
 add_library(hipep_backend_graph STATIC
   Graph.cpp
+  Layout.cpp
   Ops.cpp
   ${PROJECT_SOURCE_DIR}/lib/Frontend/Ggml/SplitCompiler.cpp)
 add_dependencies(hipep_backend_graph HipSchemas)

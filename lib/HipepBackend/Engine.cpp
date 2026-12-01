@@ -6,6 +6,7 @@
 #include "Engine.h"
 
 #include "Graph.h"
+#include "Layout.h"
 
 #include "LlvmIrJit.h"
 #include "custom_op_mlir.hpp"
@@ -1031,6 +1032,32 @@ bool overlaps(const void *a, size_t aBytes, const void *b, size_t bBytes) {
   return x < y + bBytes && y < x + aBytes;
 }
 
+/// Copies an output the code wrote aside, its elements one after another, to
+/// its tensor's memory: at once, or row by row where its rows do not lie one
+/// after another.
+bool copyOutput(void *target, const void *written, size_t bytes,
+                const SplitDescription::Tensor &t) {
+  if (isDense(t))
+    return hipMemcpy(target, written, bytes, hipMemcpyDeviceToDevice) ==
+           hipSuccess;
+  const std::optional<RowCopy> copy = rowCopy(t);
+  if (!copy)
+    return false;
+  const auto *from = static_cast<const char *>(written);
+  for (int64_t i3 = 0; i3 < copy->planes[1]; ++i3)
+    for (int64_t i2 = 0; i2 < copy->planes[0]; ++i2) {
+      char *to = static_cast<char *>(target) +
+                 static_cast<size_t>(i2) * copy->planeStride[0] +
+                 static_cast<size_t>(i3) * copy->planeStride[1];
+      if (hipMemcpy2D(to, copy->pitch, from, copy->rowBytes, copy->rowBytes,
+                      static_cast<size_t>(copy->rows),
+                      hipMemcpyDeviceToDevice) != hipSuccess)
+        return false;
+      from += copy->rowBytes * static_cast<size_t>(copy->rows);
+    }
+  return true;
+}
+
 } // namespace
 
 bool Engine::run(const hipep_backend_code &handle, void *const *data,
@@ -1088,7 +1115,12 @@ bool Engine::run(const hipep_backend_code &handle, void *const *data,
   code.staging.resize(code.outputs.size());
   for (size_t o = 0; o < code.outputs.size(); ++o) {
     void *target = data[code.outputs[o]];
-    const size_t size = bytesOf(tensor(code.outputs[o]));
+    const SplitDescription::Tensor &described = tensor(code.outputs[o]);
+    // The code writes an output's elements one after another: a view of
+    // other strides (a sort's first k of each row, a prompt's tokens a sorted
+    // row apart) is written aside and copied to its rows.
+    const bool dense = isDense(described);
+    const size_t size = dense ? bytesOf(described) : denseBytes(described);
     bytes.push_back(size);
     Compiled::Staging &buffer = code.staging[o];
     const auto stage = [&]() {
@@ -1107,10 +1139,22 @@ bool Engine::run(const hipep_backend_code &handle, void *const *data,
     };
     // A node dynamic-shape code hands out but this split does not, or one of
     // no elements: ggml may have put another tensor over it. Written aside.
-    if (!tensor(code.outputs[o]).output || isPadded(code.outputs[o])) {
+    if (!described.output || isPadded(code.outputs[o])) {
       if (!stage())
         return false;
       targets.push_back(buffer.data);
+      continue;
+    }
+    if (!dense) {
+      if (!rowCopy(described)) {
+        error = "output " + std::to_string(o) +
+                ": a view whose rows' elements do not lie one after another";
+        return false;
+      }
+      if (!stage())
+        return false;
+      targets.push_back(buffer.data);
+      staged.push_back(o);
       continue;
     }
     if (const int from = code.donatedFrom[o]; from >= 0) {
@@ -1152,8 +1196,8 @@ bool Engine::run(const hipep_backend_code &handle, void *const *data,
   }
   // inference_compute returns with its stream synchronized.
   for (size_t o : staged)
-    if (hipMemcpy(data[code.outputs[o]], targets[o], bytes[o],
-                  hipMemcpyDeviceToDevice) != hipSuccess) {
+    if (!copyOutput(data[code.outputs[o]], targets[o], bytes[o],
+                    tensor(code.outputs[o]))) {
       error = "cannot copy output " + std::to_string(o);
       return false;
     }

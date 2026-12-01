@@ -146,7 +146,12 @@ what it views, depth first), then the node -, and the library checks it;
    through the artifact ABI (`inference_init`, `inference_compute`, the output
    allocator) on the split's tensors where ggml put them - inputs read in
    place, outputs written to their tensors' memory (first to a buffer of the
-   library's when ggml put an output over one of the inputs). A cache updated
+   library's when ggml put an output over one of the inputs). The code writes
+   an output's elements one after another; a view of other strides - the
+   router's choice of experts, the first k of each token's sorted row - is
+   written to a buffer of the library's and copied to its rows
+   (`lib/HipepBackend/Layout.h`), and one whose rows are not one after another
+   (a transposed view) fails the run. A cache updated
    in place is handed its memory, and only its new rows are written. A packed
    weight is a `u8` input of its blocks, which the K-quant kernels read
    where llama.cpp loaded them.
