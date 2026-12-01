@@ -161,6 +161,7 @@ the selected perfConfig string are printed only with `--verbose`.
 | `convert-ggml-to-hip` | module | `ggml` dialect → HIP dialect (K-quant projections, Q8_1 activations, token-major GQA). Built with `HIPDNN_EP_BUILD_GGML`. |
 | `hip-fold-batchnorm` | func.func | Fold an inference `hip.batch_norm` with constant parameters into the filter and bias of the `hip.conv` producing it, directly or through a `hip.add` of two convs (the shift goes into one bias). Every intermediate result must have the batch norm as its only consumer. Reads inline and file-backed constants only; a batch norm over memory-address-backed weights is left in place. |
 | `hip-fold-layer-norm` | func.func | Fold a LayerNorm written as primitive HIP ops over the last axis (ReduceMean, Sub, a square, ReduceMean, an epsilon Add, a square root or its reciprocal, and an optional per-channel Mul and Add) into one `hip.layer_norm`, which accumulates in fp32, and a same-shape residual `hip.add` in front of a `hip.layer_norm` into `hip.skip_layer_norm`. f16 and f32 with a static last dimension and a scalar constant epsilon; an intermediate with other users stays for them. Runs right after `hip-fold-batchnorm` in the shared head, so any frontend that emits these ops gets it, and on the rocMLIR path it runs before the fusion outlines the chain. |
+| `hip-decompose-bool-cast` | func.func | Rewrite a tensor-form `hip.cast` to bool (an i1 result, or `to = 9` on the ui8 storage the ONNX importer uses for BOOL) from a non-i1 type as `hip.not(hip.equal(x, 0))`: ONNX Cast and torch `to(bool)` mean x != 0, and the cast kernels convert by value. A bf16 source is widened to f32 first; a reshaping cast builds the mask in the input shape and keeps a 0/1 cast; a static cast of rank above 4 is flattened to rank 1 around the rewrite (`hip.equal` takes at most four dimensions) and a dynamic one is left alone; f64 is left unchanged, and `convert-hip-to-llvm` rejects a cast to bool from any non-i1 type it leaves. Also runs first in the rocMLIR fusion passes, so a fused float -> bool cast is not lowered as a by-value TOSA cast. Emits a `hip.constant` zero, so it runs before `hip-externalize-constants`. |
 | `hip-externalize-constants` | module | Validate explicit serialization order, append unordered carriers deterministically, plan/serialize, then replace `hip.constant` using the existing inline/full/streaming/hybrid metadata contract. Direct threshold default: 0. |
 | `hip-fold-constant-extracts` | func.func | Resolve constant-index `tensor.extract` of vectors assembled with `tensor.insert_slice` (ONNX shape vectors) to the `from_elements` operand or integer constant element they read. |
 | `hip-infer-shapes` | module | Refine `?` dims on HIP DPS result types via `ReifyRankedShapedTypeOpInterface`. |
@@ -213,6 +214,7 @@ on those modules. The registered pipeline runs
 
 ```
 func.func(hip-decompose-conv-transpose)
+func.func(hip-decompose-bool-cast)
 func.func(hip-hoist-pointwise-over-views)
 func.func(hip-rocmlir-prepare-quant)
 func.func(hip-fuse-rocmlir-elementwise)
@@ -286,6 +288,7 @@ ONNX → HIP  (buildOnnxToHipPipeline)
   func.func(hip-decompose-conv-transpose)  (rank-3 -> rank-4 hip.conv before
                                            the MIOpen lowering; rocmlir-pipeline
                                            runs the same pass in its own head)
+  func.func(hip-decompose-bool-cast)  (non-bool -> bool hip.cast as x != 0)
   func.func(hip-fold-constant-extracts)
   hip-infer-shapes
   hip-fusion-transform               (must precede externalization: its patterns
