@@ -39,7 +39,7 @@ bool checkHip(hipError_t error, const char *operation) {
 }
 
 // This staged reference deliberately uses the same F32 per-thread accumulation
-// and block-reduction order as the fused kernel. It materializes normalized,
+// and wave-then-block reduction as the fused kernel. It materializes normalized,
 // then calls the independently tested public Q8_1 preparation entry point.
 // Therefore byte equality below proves that fusion did not change the Q8_1
 // rounding contract by removing the normalized intermediate.
@@ -61,15 +61,23 @@ __global__ void referenceAddRmsNorm(const float *__restrict__ lhs,
     residual[index] = value;
     localSumSquares += value * value;
   }
-  reduction[threadIdx.x] = localSumSquares;
+  const auto waveSum = [](float value) {
+    for (int offset = warpSize / 2; offset > 0; offset >>= 1)
+      value += __shfl_down(value, offset);
+    return value;
+  };
+  const int lane = threadIdx.x % warpSize;
+  const int wave = threadIdx.x / warpSize;
+  const float waveSumSquares = waveSum(localSumSquares);
+  if (lane == 0)
+    reduction[wave] = waveSumSquares;
   __syncthreads();
-  for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
-    if (threadIdx.x < stride)
-      reduction[threadIdx.x] += reduction[threadIdx.x + stride];
-    __syncthreads();
-  }
-  if (threadIdx.x == 0) {
-    inverseRms = rsqrtf(reduction[0] / static_cast<float>(K) + epsilon);
+  if (wave == 0) {
+    const float sumSquares = waveSum(
+        lane < static_cast<int>(blockDim.x / warpSize) ? reduction[lane]
+                                                        : 0.0f);
+    if (lane == 0)
+      inverseRms = rsqrtf(sumSquares / static_cast<float>(K) + epsilon);
   }
   __syncthreads();
   for (int64_t column = threadIdx.x; column < K; column += blockDim.x) {
