@@ -14,7 +14,9 @@ Existing measured QSA exports use direct ORT with custom RTN W4A16 backbones.
 They do not qualify native OGA or the AMD released quantized model. The separate
 [AMD-release Qwen OGA integration](qwen-qsa-native-oga.md) preserves the shipping
 backbone and gives OGA ownership of generation and selector-cache lifecycle;
-its current-main rebuild, performance and quality comparisons are pending.
+its current-main build and native OGA qualification passed. Fresh performance
+is [complete and audited](../reproducibility/qwen-oga-eight-hip-ep/README.md);
+native OGA quality remains pending.
 Only Qwen Eight has this native OGA integration; OLMo and Llama retain their
 historical direct-ORT/custom-RTN paths.
 
@@ -29,7 +31,7 @@ Native exports do not require sibling-project selector checkpoint files.
 | `Qwen/Qwen3.8-27B` | Four: 27, 31, 35, 39 | Historical direct ORT / custom RTN | `com.amd::QwenQsaGroupQueryAttention` | `scripts/qwen_qsa/export_native_gqa.py` |
 | `Qwen/Qwen3.8-27B` | Eight: 3, 7, 23, 27, 31, 35, 39, 63 | Historical direct ORT / custom RTN | Same Qwen operation at eight nodes | `scripts/qwen_qsa/export_eight.py` |
 | `meta-llama/Llama-3.1-8B-Instruct` | Eight: 12, 17, 18, 19, 23, 26, 28, 29 | Historical direct ORT / custom RTN | `com.amd::LlamaQsaGroupQueryAttention` | `scripts/llama_qsa/export_eight.py` |
-| `amd/Qwen3.8-27B_gpuep_1.0_gpu_128` | Eight: 3, 7, 23, 27, 31, 35, 39, 63 | Native OGA; current-main GPU qualification pending | `com.amd::QwenOgaQsaGroupQueryAttention` | `scripts/qwen_oga_qsa/prepare.py` |
+| `amd/Qwen3.8-27B_gpuep_1.0_gpu_128` | Eight: 3, 7, 23, 27, 31, 35, 39, 63 | Native OGA; current-main controls/performance passed, quality pending | `com.amd::QwenOgaQsaGroupQueryAttention` | `scripts/qwen_oga_qsa/prepare.py` |
 
 OLMo eight-selector export and weights are not implemented. The Qwen Eight
 export uses all eight updated checkpoint-640 weights, including the overlapping

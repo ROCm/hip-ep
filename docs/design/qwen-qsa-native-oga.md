@@ -9,9 +9,13 @@ Licensed under the MIT License.
 `e61143f2e931620c665d15b74d9d3d4d2a454ffb` and pushed to draft PR #1650. The
 isolated rebuild uses main's LLVM 24 pin, ROCm 7.16, ORT 1.31.0 and GenAI fork
 commit `5431cbd3129c60a882a1e19c942159735f10d287`, with no additional patches.
-Configuration and the native-driver CPU tests passed; compilation is running.
-All 36 native prompt checks passed. GPU requalification and fresh paired
-performance/quality are pending. See [setup](../../scripts/qwen_oga_qsa/SETUP.md)
+The build/install, 792 compiler tests (19 unsupported), CPU driver/oracle tests
+and all 36 native prompt checks passed. Current-main native OGA qualification
+passed for Original and Eight, including full-support equality, native lifecycle,
+cache/EOS, active pruning and 68 append/eight projection/eight ranking controls.
+Fresh paired performance is complete and audited at 16K, 32K and 65,408 input
+tokens; native OGA CoT is pending. See the [current-main results](../reproducibility/qwen-oga-eight-hip-ep/README.md),
+[setup](../../scripts/qwen_oga_qsa/SETUP.md)
 and the [current-main progress/provenance packet](../reproducibility/qwen-oga-current-main/README.md).
 TurboQuant is a methodology reference only. Only Qwen Eight has this native OGA
 integration; OLMo/Llama retain their historical direct-ORT paths.
@@ -19,8 +23,8 @@ integration; OLMo/Llama retain their historical direct-ORT paths.
 The validation details below belong to the preceding build, preserved in the
 [revision-specific audit](../reproducibility/qwen-oga-integration-audit/README.md).
 Its queue stopped after the active worker finished cleanly; no quality ran on
-that superseded build. There are no current-main OGA/QSA performance or quality
-results yet. The existing [shared CoT packet](../reproducibility/common-longbench-hip-ep/README.md)
+that superseded build. No preceding-build timing is a current-main control.
+The existing [shared CoT packet](../reproducibility/common-longbench-hip-ep/README.md)
 uses direct ORT and custom RTN W4A16 exports. Those results remain valid for that
 stack and are separate from this AMD-release comparison.
 

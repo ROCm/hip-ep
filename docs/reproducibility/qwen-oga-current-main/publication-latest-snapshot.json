@@ -1,12 +1,15 @@
 {
   "state": "pushed_and_draft_pr_updated",
-  "head": "e61143f2e931620c665d15b74d9d3d4d2a454ffb",
+  "head": "062f277295881908d156cff2481dc2480f4ff906",
   "main": "fb920e3822f7782c630ab45ebf8ff6ca53f528f5",
   "main_is_ancestor": true,
   "local_remote_pr_head_equal": true,
   "url": "https://github.com/ROCm/hip-ep/pull/1650",
   "draft": true,
-  "body_sha256": "eccbe0ff9454a1db6dae64b759465e66d278ff783d914c5119b560d50ffc6cdd",
-  "current_main_build_and_measurements": "pending",
-  "preceding_campaign": "stopped_at_clean_worker_boundary"
+  "body_sha256": "120dd3a5ac31ea3f2dcc63a75c76a2ca731aeae49963300a6fc952bfe13a42ec",
+  "preceding_campaign": "stopped_at_clean_worker_boundary",
+  "current_main_build": "passed",
+  "native_oga_qualification": "passed",
+  "performance": "running",
+  "quality": "not_started"
 }

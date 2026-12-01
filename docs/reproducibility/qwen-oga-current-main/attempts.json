@@ -1,0 +1,16 @@
+{
+  "first_attempt": {
+    "stage": "append-kernel",
+    "condition": "ONNX1.23Python external-data reader rejected intentional frozen hardlinks before any Model/timing",
+    "archive_manifest": {
+      "condition": "ONNX1.23generic external-data reader rejects verified hardlinks; no Model/timing executed",
+      "files_sha256": {
+        "append-validation.json-preflight.json": "20c2bb0079761f6dc9986db6ddbb3b5b4180f8fc39dd3c83862efd605dccb2fe",
+        "append-validation.json.log": "c2b322c5075672cf4446de548f1924429cfb3884ac34fae43aeb1375868e6156",
+        "campaign.json": "b9aeb8a248183518ebfedd6c725696f0ba6f6c8c37abfb8734ceea2c57f7e29f"
+      }
+    },
+    "resolution": "Bounded explicit RoPE slice reader validates immutable graph, exact table dtype/shape/path/offset/length and finite values; no global policy or guard changed"
+  },
+  "current_gpu_controls": "passed"
+}

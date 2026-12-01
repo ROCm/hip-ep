@@ -11,13 +11,25 @@ that dated snapshot. New driver/setup work follows on the same branch.
 
 The isolated build uses main's LLVM 24 pin, ROCm 7.16.26375, ORT 1.31.0 and
 GenAI fork revision `5431cbd3129c60a882a1e19c942159735f10d287`, without extra
-patches. Current status is **compiling**. Configuration, five native-driver CPU
-tests, three historical-driver CPU tests, eight independent CPU-oracle fixtures
-and all 36 native prompt/token checks passed. GPU qualification, fresh paired
-performance and native OGA CoT have not started. These CPU checks are not GPU
-or quality acceptance. `status.json` records the snapshot and process identity.
+patches. The build/install and compiler suite passed: **792 passed, 19 unsupported**.
+Five native-driver CPU tests, three historical-driver CPU tests, eight independent
+CPU-oracle fixtures and all 36 native prompt/token checks also passed.
+Native OGA qualification passed for both Original and Eight, with exact full-support
+logits, lifecycle/cache/EOS checks and active pruning. The independent native HIP
+7.16 controls passed 68 append, eight projection and eight causal-ranking cases.
+Fresh paired performance is complete and independently audited: 18 measured
+requests and six warmups across 16K, 32K and 65,408 inputs. The separate
+[native OGA results packet](../qwen-oga-eight-hip-ep/README.md) retains all raw
+scalar rows, three-trial medians, phase timers, scoped memory and six additional
+FP64-reference attention controls. Native OGA CoT is pending. Performance and
+implementation qualification do not establish long-context quality.
+`status.json` records the dated snapshot.
 The four `*-dependency.json` receipts retain the current-main CI artifact IDs,
 workflow heads and verified archive SHA256 values, including the pinned SDK.
+`build-proof.json`, `qualification.json` and the per-arm control receipts bind
+these checks to the actual source/binaries. `attempts.json` preserves the initial
+ONNX Python hard-link reader failure and the bounded reader fix; no Model or
+timing ran during that failed attempt.
 
 Only Qwen Eight is integrated with the unchanged AMD released model through
 native OGA. The [setup instructions](../../../scripts/qwen_oga_qsa/SETUP.md)

@@ -190,6 +190,15 @@ def performance():
         campaign_sha256=sha(WORK / "campaign.json"),
         qualified_controls_sha256=sha(WORK / "qualification/summary.json"),
     )
+    attention_path = WORK / "attention-validation.json"
+    if attention_path.exists():
+        attention = load(attention_path)
+        assert (
+            attention["state"] == "passed"
+            and attention["build_proof_sha256"] == result["build_proof_sha256"]
+            and len(attention["rows"]) == 6
+        )
+        result["additional_attention_controls_sha256"] = sha(attention_path)
     save(PACKET / "performance.json", result)
     return result
 
@@ -409,7 +418,28 @@ def main():
         ("graph-capture-policy.json", WORK / "graph-capture-policy.json"),
     ]:
         copy_receipt(source, PACKET / filename)
-    copy_receipt(WORK / "release-api.json", PACKET / "release-file-manifest.json")
+    for filename in [
+        "attention-validation.json",
+        "attention-control-boundary.json",
+        "native-graph-default-environment.json",
+    ]:
+        source = WORK / filename
+        if source.exists():
+            copy_receipt(source, PACKET / filename)
+    if (WORK / "validate_attention.py").exists():
+        copy_receipt(
+            WORK / "validate_attention.py", PACKET / "attention-control-source.py.txt"
+        )
+    release_raw = (WORK / "release-api.json").read_bytes()
+    save(PACKET / "release-file-manifest.json", json.loads(release_raw))
+    save(
+        PACKET / "release-file-manifest-source.json",
+        dict(
+            source_sha256=sha(WORK / "release-api.json"),
+            source_utf8=release_raw.decode("utf-8"),
+            transformation="Canonical display JSON; original UTF-8 bytes retained verbatim in this receipt",
+        ),
+    )
     copy_receipt(WORK / "campaign.json", PACKET / "campaign-receipt.json")
     for source in WORK.rglob("*-preflight.json"):
         copy_receipt(source, PACKET / "preflights" / source.relative_to(WORK))
@@ -429,6 +459,13 @@ def main():
             decode_model_forwards_scope="Logical sequence-advancing forwards; raw receipts retain this historical field name. See graph-capture-policy.json for the native Original fixup Run.",
             initial_warmups_per_arm_shape=1,
             measured_requests_per_arm_shape=3,
+            performance_input_construction=dict(
+                rng="NumPy default_rng",
+                seed=20261014,
+                token_id_interval="[100, 20000)",
+                common_prefix_base_tokens=65536,
+                decode="Native greedy history per arm; not teacher-forced",
+            ),
             pair_orders=[
                 ["Original", "Eight"],
                 ["Eight", "Original"],
@@ -504,6 +541,8 @@ def main():
         "",
         "One exact-shape warmup per arm/shape and three balanced paired measured requests. Each phase is timed independently with synchronized CPU wall timers. Each request emits 128 tokens: first selection uses prefill logits, followed by 127 logical sequence-advancing decode forwards. Load/JIT and Generator setup are excluded; deferred inference allocations remain included. One arm is resident at a time, reloaded at each paired visit. Warmup is on the first visit only.",
         "",
+        "Performance prompts are identical synthetic token prefixes from NumPy default_rng seed 20261014, IDs in [100, 20000). Decode follows each arm's native greedy history. This differs from the historical direct-ORT teacher-forced protocol.",
+        "",
         "Both arms use identical native provider/search options. GenAI requests graph capture by default for AMDGPU; its host-length IndexerCache forces Eight's decoder request eager. HIP-EP has no graph-replay implementation for these requests. Original nevertheless executes GenAI's one-time recurrent-state save/extra decoder Run/restore fixup per fresh Generator, while Eight skips it. That work remains included in the native decode timing. Thus 127 denotes logical forwards, not identical physical decoder session call counts. This is a shipping API constraint, not a kernel-only comparison; see [graph-capture-policy.json](graph-capture-policy.json).",
         "",
         "| Input tokens | Original prefill s | Eight prefill s | Prefill ratio | Original decode tok/s | Eight decode tok/s | Decode ratio |",
@@ -539,6 +578,8 @@ def main():
         "## Verification and provenance",
         "",
         "Immutable release revision `9b37cf56a001720ba7ce98ff80ea651b02e5931b`; every released file checked against HF LFS SHA256/Git blob identity. Eight node replacements and 32 BF16 selector tensors are verified; other learned initializers/nodes and ordinary graph IO remain unchanged. Native GenAI IndexerCache owns per-Generator BF16 selector history. Native cache reset, append, pending-token flush, EOS, interleaved Generators, full-support comparison and pruning controls are pinned in the qualification receipts.",
+        "",
+        "Six additional sparse-attention numerical controls compare the measured build with an independent NumPy FP64 causal softmax reference, including the pruning boundary, 64K cache and multi-token append. They ran at an idle request boundary with the supervisor paused; measured calls were unchanged. Receipts and the exact control source are included when available.",
         "",
         "The released vision graph is retained and unused; strict GPU-only offload applies to executed text embedding/decoder sessions. Source/build/binary identities, API counts, runtime options and local raw hashes are retained in the JSON receipts. See the [integration design](../../design/qwen-qsa-native-oga.md) and [driver](../../../scripts/qwen_oga_qsa/README.md).",
         "",

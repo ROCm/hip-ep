@@ -1,0 +1,14 @@
+{
+  "state": "passed_resumed_supervisor",
+  "parent_pid": 50052,
+  "worker_pid": 31388,
+  "stage": "perf-65408-0-Original",
+  "paused_unix": 1796127190.2697692,
+  "guard_bytes": 4294967296,
+  "unchanged_timed_calls": true,
+  "no_unrelated_processes_stopped": true,
+  "worker_finished_unix": 1796127321.3744333,
+  "worker_returncode": 0,
+  "finished_unix": 1796127328.2336318,
+  "control_sha256": "c1b9d3aec8b468ee17d6f16e10243d6e8b189f590618918b123d454ff8a88347"
+}

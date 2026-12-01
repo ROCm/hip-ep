@@ -70,9 +70,14 @@ def main():
     assert len(export["selector_tensors"]) == 32 and set(export["boundaries"]) == set(
         map(str, layers)
     )
+    release_source = load(packet / "release-file-manifest-source.json")
     assert (
-        digest(packet / "release-file-manifest.json")
+        hashlib.sha256(release_source["source_utf8"].encode("utf-8")).hexdigest()
+        == release_source["source_sha256"]
         == export["release_manifest_sha256"]
+    )
+    assert json.loads(release_source["source_utf8"]) == load(
+        packet / "release-file-manifest.json"
     )
     assert export["genai_qsa_patch_required"] is False
     qualification = load(packet / "qualification.json")
@@ -89,6 +94,23 @@ def main():
     )
     assert not set(protocol["question_ids"]) & set(protocol["excluded_pilot_ids"])
     perf = load(packet / "performance.json")
+    if "additional_attention_controls_sha256" in perf:
+        attention_path = packet / "attention-validation.json"
+        assert digest(attention_path) == perf["additional_attention_controls_sha256"]
+        attention = load(attention_path)
+        assert attention["state"] == "passed" and len(attention["rows"]) == 6
+        assert attention["build_proof_sha256"] == perf["build_proof_sha256"]
+        assert (
+            digest(packet / "attention-control-source.py.txt")
+            == attention["source_sha256"]
+        )
+        assert all(
+            r["finite"]
+            and r["future_kv_poisoned"]
+            and r["relative_rms"] < 0.003
+            and r["max_abs"] < 0.005
+            for r in attention["rows"]
+        )
     assert perf["graph_capture_policy_sha256"] == digest(
         packet / "graph-capture-policy.json"
     )

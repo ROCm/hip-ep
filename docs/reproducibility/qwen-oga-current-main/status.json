@@ -1,6 +1,6 @@
 {
-  "state": "building_no_current_main_gpu_measurements",
-  "observed_utc": "2026-12-01T11:14:07.977525+00:00",
+  "state": "performance_complete_quality_not_started",
+  "observed_utc": "2026-12-01T12:44:53.459440+00:00",
   "main_sha": "fb920e3822f7782c630ab45ebf8ff6ca53f528f5",
   "merge_head": "e61143f2e931620c665d15b74d9d3d4d2a454ffb",
   "configure": {
@@ -9,16 +9,18 @@
     "elapsed_seconds": 102.05613994598389
   },
   "build": {
-    "state": "running",
-    "pid": 28492,
-    "started_unix": 1796121906.5695076
+    "state": "passed",
+    "returncode": 0,
+    "elapsed_seconds": 2213.0589787960052
   },
   "native_driver_cpu_tests_passed": 5,
   "historical_driver_cpu_tests_passed": 3,
+  "compiler_lit_passed": 792,
+  "compiler_lit_unsupported": 19,
   "independent_cpu_oracle_fixtures_passed": 8,
   "native_prompts_qualified": 36,
-  "gpu_qualification": "not_started",
-  "performance": "not_started",
+  "gpu_qualification": "passed",
+  "performance": "complete",
   "quality": "not_started",
   "old_results_are_current_main_controls": false
 }

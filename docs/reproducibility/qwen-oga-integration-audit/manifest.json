@@ -1,5 +1,5 @@
 {
-  "state": "preceding_revision_qualified_current_main_pending",
+  "state": "preceding_revision_archive",
   "files_sha256": {
     "append-validation.json": "c088cc569d197c66f4f275b9ff82b9fc40424a2e942309adc980e9eff3ea07fb",
     "build-proof.json": "b21fed7e0d8fbf17526a47451ace2c03b002bac9e615165ed9f1681cfcfa32e6",
