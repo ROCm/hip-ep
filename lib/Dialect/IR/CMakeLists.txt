@@ -9,6 +9,7 @@ add_library(HipDialectIR STATIC
   HipConstantData.cpp
   HipDialect.cpp
   HipDpsOpInterface.cpp
+  HipMulCanonicalize.cpp
   HipElementMoveInterface.cpp
   HipKQuantOps.cpp
   HipOpStateInterface.cpp
