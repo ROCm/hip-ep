@@ -7097,7 +7097,7 @@ def Hip_MoeRouteOp : Hip_DpsOp_AutoReify<"moe_route"> {
     `[..., k]`: divided by `max(sum, denominator_floor)` when the floor is
     positive (with `additive_floor`, by `sum + denominator_floor`), or a
     softmax over them (`delayed_softmax`, gate "none"), times `scale`. `E` is
-    at most 576 and `k` at most 16 (`include/hip/moe_route_abi.h`).
+    at most 256 and `k` at most 32 (`include/hip/moe_route_abi.h`).
 
     Example:
     ```mlir

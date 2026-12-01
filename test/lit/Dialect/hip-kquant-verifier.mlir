@@ -169,10 +169,10 @@ func.func @routing(%ctx: !hip.context, %logits: tensor<1x1x?x128xf32>,
 
 // -----
 
-func.func @too_many_experts(%ctx: !hip.context, %l: tensor<4x577xf32>,
+func.func @too_many_experts(%ctx: !hip.context, %l: tensor<4x257xf32>,
                             %w: tensor<4x8xf32>, %ids: tensor<4x8xi32>) {
-  // expected-error @+1 {{requires a static count of at most 576 experts}}
-  %r:2 = hip.moe_route(%ctx) ins(%l : tensor<4x577xf32>)
+  // expected-error @+1 {{requires a static count of at most 256 experts}}
+  %r:2 = hip.moe_route(%ctx) ins(%l : tensor<4x257xf32>)
     outs(%w, %ids : tensor<4x8xf32>, tensor<4x8xi32>)
     {k = 8 : i64, gate = "softmax", denominator_floor = 0.0 : f32}
       : tensor<4x8xf32>, tensor<4x8xi32>
@@ -183,7 +183,7 @@ func.func @too_many_experts(%ctx: !hip.context, %l: tensor<4x577xf32>,
 
 func.func @too_many_selected(%ctx: !hip.context, %l: tensor<4x8xf32>,
                              %w: tensor<4x9xf32>, %ids: tensor<4x9xi32>) {
-  // expected-error @+1 {{requires k in [1, min(16, experts)]}}
+  // expected-error @+1 {{requires k in [1, min(32, experts)]}}
   %r:2 = hip.moe_route(%ctx) ins(%l : tensor<4x8xf32>)
     outs(%w, %ids : tensor<4x9xf32>, tensor<4x9xi32>)
     {k = 9 : i64, gate = "softmax", denominator_floor = 0.0 : f32}

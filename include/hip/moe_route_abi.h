@@ -13,8 +13,10 @@
 #define HIP_MOE_ROUTE_GATE_SOFTMAX 0
 #define HIP_MOE_ROUTE_GATE_NONE 2
 
-// The most experts a row routes over, and the most it selects.
-#define HIP_MOE_ROUTE_MAX_EXPERTS 576
-#define HIP_MOE_ROUTE_MAX_SELECTED 16
+// The most experts a row routes over, and the most it selects: hip_moe_route
+// runs on QMoE's one-wave routing (qmoe_kernel.hip), which holds up to eight
+// experts in each of 32 lanes and the i-th selection in lane i.
+#define HIP_MOE_ROUTE_MAX_EXPERTS 256
+#define HIP_MOE_ROUTE_MAX_SELECTED 32
 
 #endif // HIP_MOE_ROUTE_ABI_H
