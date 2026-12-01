@@ -6,6 +6,7 @@
 // Set HIPDNN_EP_DEBUG=1 to enable all [custom_kernels] diagnostic output.
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 
 #ifdef _WIN32
 // Static CRT (/MT) DLLs have their own CRT env — _dupenv_s can't see env vars
@@ -14,8 +15,39 @@ extern "C" __declspec(dllimport) unsigned long __stdcall
     GetEnvironmentVariableA(const char*, char*, unsigned long);
 #endif
 
+#ifndef HIPDNN_GEMM_LOG_DEFAULT
+#define HIPDNN_GEMM_LOG_DEFAULT 0
+#endif
+
+// A separate dense-GEMM switch avoids enabling every kernel's debug output.
+// The environment overrides the CMake default. Read once before dispatch.
+inline bool gemm_dispatch_log_enabled() {
+    static const bool enabled = [] {
+        bool result = HIPDNN_GEMM_LOG_DEFAULT != 0;
+#ifdef _WIN32
+        char buf[8] = {};
+        const unsigned long n =
+            GetEnvironmentVariableA("HIPDNN_GEMM_LOG", buf, sizeof(buf));
+        if (n > 0)
+            result = n == 1 && buf[0] == '1';
+#else
+        const char* v = getenv("HIPDNN_GEMM_LOG");
+        if (v && v[0])
+            result = std::strcmp(v, "1") == 0;
+#endif
+        if (result)
+            fprintf(stderr, "[gemm-log] enabled=1 protocol=1 compiled_default=%d\n",
+                    HIPDNN_GEMM_LOG_DEFAULT);
+        return result;
+    }();
+    return enabled;
+}
+
 inline bool custom_kernels_debug_enabled() {
     static const bool enabled = [] {
+        // Arm the GEMM log at a normal kernel diagnostic check even when a
+        // model has no dense GEMM. Missing this marker makes a zero inconclusive.
+        (void)gemm_dispatch_log_enabled();
 #ifdef _WIN32
         char buf[8];
         unsigned long n = GetEnvironmentVariableA("HIPDNN_EP_DEBUG", buf, sizeof(buf));
@@ -30,6 +62,12 @@ inline bool custom_kernels_debug_enabled() {
 
 #define CUSTOM_KERNELS_DEBUG_LOG(fmt, ...) \
     do { if (custom_kernels_debug_enabled()) fprintf(stderr, fmt, ##__VA_ARGS__); } while (0)
+
+#define GEMM_DISPATCH_LOG(fmt, ...)                                             \
+    do {                                                                       \
+        if (gemm_dispatch_log_enabled() || custom_kernels_debug_enabled())       \
+            fprintf(stderr, fmt, ##__VA_ARGS__);                               \
+    } while (0)
 
 // GQA autotune logging, gated on its own HIPDNN_GQA_AUTOTUNE_LOG so the
 // launched-config diagnostics (in both lookup and online modes) can be captured

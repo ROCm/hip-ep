@@ -992,6 +992,11 @@ extern "C" int hip_gemm_strided_batched(void*stream,const void*a,const void*b,co
       (c!=y||crows!=m||ccols!=n||sc!=sy)) ||
      (required&&(overlaps(workspace,required,a,abytes)||overlaps(workspace,required,b,bbytes)||
       overlaps(workspace,required,c,cbytes)||overlaps(workspace,required,y,ybytes))))return -1;
+  GEMM_DISPATCH_LOG(
+      "[gemm] dispatch entry=strided_batched M=%d N=%d K=%d ta=%d tb=%d "
+      "in=%d out=%d batch=%d ag=%d bg=%d alpha=%g beta=%g c=%d "
+      "c_rows=%d c_cols=%d\n",
+      m,n,k,ta,tb,in,out,batches,ag,bg,alpha,beta,c?1:0,crows,ccols);
   if(k&&in==out) {
 #ifndef HIPDNN_UT_RANK_GEMM_ADAPTER
     const GemmBatchKey gkey=gemmBatchCacheKey(m,n,k,ta,tb,in,out,batches,ag,bg,crows,ccols,
