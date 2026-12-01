@@ -7,6 +7,7 @@
 
 #include "Graph.h"
 
+#include "hip/Dialect/IR/HipKQuant.h"
 #include "hip/Frontend/Ggml/GgmlTensor.h"
 
 #include <cstdlib>
@@ -23,10 +24,11 @@ bool isDenseType(int32_t type) {
   return name == "f32" || name == "f16" || name == "i32" || name == "i64";
 }
 
-/// A weight the native K-quant kernels multiply by as llama.cpp stored it.
+/// A weight the native packed-weight kernels multiply by as llama.cpp stored
+/// it.
 bool isKQuantType(int32_t type) {
-  const std::string name = hip::ggml::typeName(type).value_or("");
-  return name == "q4_K" || name == "q5_K" || name == "q6_K";
+  const std::optional<std::string> name = hip::ggml::typeName(type);
+  return name && mlir::hip::kquant::parseGgmlTypeName(*name).has_value();
 }
 
 bool isView(const std::string &op) {
