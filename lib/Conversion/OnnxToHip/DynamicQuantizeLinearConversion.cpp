@@ -168,6 +168,18 @@ mlir::LogicalResult DynamicQuantizeLinearToHip::matchAndRewrite(
       mlir::dyn_cast<mlir::RankedTensorType>(op->getResult(1).getType());
   auto zpType =
       mlir::dyn_cast<mlir::RankedTensorType>(op->getResult(2).getType());
+  // The importer types a scale or zero point that nothing reads as `none`.
+  // Such a result is computed at its ONNX type and dropped.
+  auto droppedResult = [&](unsigned index) {
+    return mlir::isa<mlir::NoneType>(op->getResult(index).getType()) &&
+           op->getResult(index).use_empty();
+  };
+  if (!scaleType && droppedResult(1))
+    scaleType = mlir::RankedTensorType::get({}, rewriter.getF32Type());
+  if (!zpType && droppedResult(2))
+    zpType = mlir::RankedTensorType::get(
+        {}, mlir::IntegerType::get(rewriter.getContext(), 8,
+                                   mlir::IntegerType::Unsigned));
   if (!inputType || !yType || !scaleType || !zpType)
     return rewriter.notifyMatchFailure(
         op, "DynamicQuantizeLinear requires ranked tensors");
@@ -272,9 +284,13 @@ mlir::LogicalResult DynamicQuantizeLinearToHip::matchAndRewrite(
       rewriter.getI64IntegerAttr(/*precision=*/0),
       rewriter.getI64IntegerAttr(/*saturate=*/1));
 
-  mlir::Value scaleOut = reshapeTo(rewriter, loc, scale, scaleType);
-  mlir::Value zpOut = reshapeTo(rewriter, loc, zpUi8, zpType);
-  rewriter.replaceOp(op, {quantized->getResult(0), scaleOut, zpOut});
+  mlir::Value results[] = {quantized->getResult(0),
+                           reshapeTo(rewriter, loc, scale, scaleType),
+                           reshapeTo(rewriter, loc, zpUi8, zpType)};
+  for (auto [index, value] : llvm::enumerate(results))
+    if (!droppedResult(index))
+      rewriter.replaceAllUsesWith(op->getResult(index), value);
+  rewriter.eraseOp(op);
   return mlir::success();
 }
 

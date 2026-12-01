@@ -37,6 +37,21 @@ module {
   // CHECK: tensor.reshape %{{.*}} : (tensor<1xui8>, tensor<0xindex>) -> tensor<ui8>
   // CHECK-NOT: onnx.DynamicQuantizeLinear
 
+  // The importer types a scale that nothing reads as none (no value_info).
+  // The op still lowers; the dropped result is not replaced. It used to stay
+  // an onnx op, and one-shot-bufferize then failed on it.
+  func.func @dql_none_scale(%x: tensor<1x3x9x9xf32>)
+      -> (tensor<1x3x9x9xui8>, tensor<ui8>) {
+    %y, %scale, %zp = "onnx.DynamicQuantizeLinear"(%x)
+        : (tensor<1x3x9x9xf32>) -> (tensor<1x3x9x9xui8>, none, tensor<ui8>)
+    return %y, %zp : tensor<1x3x9x9xui8>, tensor<ui8>
+  }
+
+  // CHECK-LABEL: func.func @dql_none_scale
+  // CHECK: hip.quantize_linear
+  // CHECK-NOT: onnx.DynamicQuantizeLinear
+  // CHECK: return
+  // A degenerate `tensor<1xf32>` scale is reshaped from the rank-0 math.
   func.func @dql_rank1_scale(%x: tensor<1x1x2x2xf32>)
       -> (tensor<1x1x2x2xui8>, tensor<1xf32>, tensor<1xui8>) {
     %y, %scale, %zp = "onnx.DynamicQuantizeLinear"(%x)
