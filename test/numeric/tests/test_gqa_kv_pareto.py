@@ -108,7 +108,7 @@ def bf(x):
 def quantize(x):
     """Reference codec for FP16 values [4, L, 256] (BF16 intermediates)."""
     groups = np.asarray(x, np.float16).astype(np.float32).reshape(4, -1, 8, 32)
-    lo, hi = groups.min(-1), groups.max(-1)
+    lo, hi = np.minimum(groups.min(-1), 0), np.maximum(groups.max(-1), 0)
     scale = bf(np.maximum(bf(hi - lo), bf(1e-6)) / 255)
     zero = np.clip(-128 - np.rint(bf(lo / scale)), -128, 127).astype(np.int8)
     payload = np.clip(
@@ -290,3 +290,57 @@ def test_codec_rejections(device, tmp_path):
         with pytest.raises(Exception, match="inference_compute"):
             shared.run(*zeros, 3, present)
         del shared
+
+
+RECONSTRUCTION_CASES = {
+    "positive_constant": np.full(32, 0.25),
+    "negative_constant": np.full(32, -0.25),
+    "zero": np.zeros(32),
+    "positive_range": np.linspace(1, 2, 32),
+    "negative_range": np.linspace(-2, -1, 32),
+    "small_constant": np.full(32, 1e-4),
+}
+
+
+@pytest.mark.parametrize("name", RECONSTRUCTION_CASES)
+def test_quantizer_reconstruction(name):
+    """Independent value bound, rather than agreement with the same encoder."""
+    x = np.tile(RECONSTRUCTION_CASES[name], (4, 1, 8)).astype(np.float16)
+    restored = quantize(x)[0]
+    error = np.max(np.abs(restored - x.astype(np.float32)))
+    assert error <= 0.01 * np.max(np.abs(x.astype(np.float32))) + 2e-6
+
+
+@requires_kv_pareto
+@pytest.mark.parametrize("heads", [16, 24])
+@pytest.mark.parametrize("name", RECONSTRUCTION_CASES)
+def test_one_sided_attention_against_original_fp16(device, tmp_path, heads, name):
+    """Zero queries give equal weights: lossy constant history cannot hide."""
+    capacity = 16
+    path = tmp_path / "one_sided.onnx"
+    model(path, capacity, WIDTH, heads)
+    shared = Shared(session(path, device, CODEC), device, capacity)
+    value = np.tile(RECONSTRUCTION_CASES[name], (4, 8)).astype(np.float16)
+    history_k = np.zeros((4, 0, 256), np.float16)
+    history_v = np.zeros_like(history_k)
+    for n in (2, 1, 2):  # initial prefill, packed-history decode, then append
+        q = np.zeros((1, n, heads * 256), np.float16)
+        k = np.zeros((1, n, 1024), np.float16)
+        v = np.tile(value.reshape(1, 1, 1024), (1, n, 1))
+        output, _, _ = shared.run(q, k, v, history_k.shape[1] + n - 1)
+        original = oracle(
+            q.reshape(n, heads, 256),
+            history_k,
+            history_v,
+            k.reshape(n, 4, 256),
+            v.reshape(n, 4, 256),
+            heads,
+        )
+        limit = 0.01 * np.max(np.abs(original)) + 2e-6
+        assert np.max(np.abs(output.astype(np.float64) - original)) <= limit
+        history_k = np.concatenate(
+            (history_k, k.reshape(n, 4, 256).transpose(1, 0, 2)), 1
+        )
+        history_v = np.concatenate(
+            (history_v, v.reshape(n, 4, 256).transpose(1, 0, 2)), 1
+        )

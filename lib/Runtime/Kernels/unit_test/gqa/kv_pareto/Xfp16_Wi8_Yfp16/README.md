@@ -93,3 +93,9 @@ When `HIPDNN_RESULTS_CSV` is set, each case appends a result row. The packaged
 controller supplies that path and adds the suite summary. The standalone
 Makefile resets `out/results.csv` and captures stderr in
 `out/kernel.stderr.log`.
+
+The encoder cases independently bound reconstruction error against the original
+FP16 values for positive/negative constants, zero, positive/negative one-sided
+ranges and a small constant. The bound is 1% of the group's maximum absolute
+value plus 2e-6. This complements byte agreement with the reference quantizer
+and catches interval collapse even if both encoders implement the same bug.

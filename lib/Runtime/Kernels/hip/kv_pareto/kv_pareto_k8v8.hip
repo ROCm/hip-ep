@@ -35,8 +35,9 @@
 // Asymmetric INT8 per token, KV head and 32-channel group, with BF16-rounded
 // scale intermediates (the kernel unit test checks the encoder bit for bit
 // against a host implementation of these formulas):
-//   scale = bf16(max(bf16(max - min), bf16(1e-6)) / 255)
-//   zero  = clamp(-128 - rint(bf16(min / scale)), -128, 127)
+//   lo = min(min(x), 0); hi = max(max(x), 0)
+//   scale = bf16(max(bf16(hi - lo), bf16(1e-6)) / 255)
+//   zero  = clamp(-128 - rint(bf16(lo / scale)), -128, 127)
 //   code  = clamp(rint(bf16(x / scale)) + zero, -128, 127)
 //   x'    = (code - zero) * scale          (FP32, no further rounding)
 
@@ -98,6 +99,10 @@ __device__ __forceinline__ void encode_group(float x, int lane, size_t row,
     lo = fminf(lo, __shfl_xor(lo, off, 32));
     hi = fmaxf(hi, __shfl_xor(hi, off, 32));
   }
+  // Include zero so the INT8 zero point represents the observed interval.
+  // Without this, constant and one-sided groups saturate around zero.
+  lo = fminf(lo, 0.0f);
+  hi = fmaxf(hi, 0.0f);
   const float range = fmaxf(bf(hi - lo), bf(1e-6f));
   const uint16_t scale_bits = to_bf16(range / 255.0f);
   const float scale = from_bf16(scale_bits);

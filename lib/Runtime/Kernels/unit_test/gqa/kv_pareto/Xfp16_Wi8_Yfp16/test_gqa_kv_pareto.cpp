@@ -35,6 +35,7 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#include <utility>
 
 namespace {
 namespace timing = hipdnn_ep_test::timing;
@@ -105,6 +106,8 @@ struct HostCache {
         lo = std::min(lo, v);
         hi = std::max(hi, v);
       }
+      lo = std::min(lo, 0.0f);
+      hi = std::max(hi, 0.0f);
       const float range = std::max(bf(hi - lo), bf(1e-6f));
       const uint16_t scale_bits = to_bf16(range / 255.0f);
       const float scale = from_bf16(scale_bits);
@@ -259,8 +262,16 @@ bool encode_case(int count, int start, int capacity) {
   std::vector<__half> k(size_t(count) * G * D), v(k.size());
   for (auto* t : {&k, &v})
     for (auto& x : *t) x = __float2half(normal(rng));
-  // One constant group exercises the minimum range.
-  std::fill(k.begin(), k.begin() + 32, __float2half(0.25f));
+  // Independent reconstruction checks cover constants and one-sided ranges.
+  for (auto* tensor : {&k, &v})
+    for (int i = 0; i < 32; ++i) {
+      (*tensor)[i] = __float2half(0.25f);
+      (*tensor)[32 + i] = __float2half(-0.25f);
+      (*tensor)[64 + i] = __float2half(0.f);
+      (*tensor)[96 + i] = __float2half(1.f + i / 31.f);
+      (*tensor)[128 + i] = __float2half(-2.f + i / 31.f);
+      (*tensor)[160 + i] = __float2half(0.0001f);
+    }
   HostCache want_k(capacity), want_v(capacity);
   const size_t cache_bytes = want_k.bytes.size();
   Buffer dk(k.size() * 2), dv(v.size() * 2), kc(cache_bytes), vc(cache_bytes);
@@ -292,9 +303,26 @@ bool encode_case(int count, int start, int capacity) {
   bad += mismatches(got, want_k.bytes);
   check(hipMemcpy(got.data(), vc.data, cache_bytes, hipMemcpyDeviceToHost));
   bad += mismatches(got, want_v.bytes);
+  double reconstruction_error = 0;
+  for (auto pair : {std::make_pair(kc.data, &k), std::make_pair(vc.data, &v)}) {
+    HostCache actual(capacity);
+    check(hipMemcpy(actual.bytes.data(), pair.first, cache_bytes, hipMemcpyDeviceToHost));
+    for (int group = 0; group < 6; ++group) {
+      float maximum = 0, error = 0;
+      for (int i = 0; i < 32; ++i) {
+        const float original = __half2float((*pair.second)[group * 32 + i]);
+        maximum = std::max(maximum, std::abs(original));
+        error = std::max(error, std::abs(actual.dequant(0, start, group * 32 + i) - original));
+      }
+      reconstruction_error = std::max(reconstruction_error, double(error));
+      if (error > 0.01f * maximum + 2e-6f)
+        throw std::runtime_error("constant/one-sided encoder reconstruction exceeds 1% plus 2e-6");
+    }
+  }
   const bool passed = bad == 0;
   std::printf("KV-Pareto %s: %s (%zu mismatched bytes)\n", shape.c_str(),
               passed ? "PASS" : "FAIL", bad);
+  std::printf("Encoder reconstruction max_abs=%.6e (1%% plus 2e-6 bound)\n", reconstruction_error);
   record(shape, ms, double(bad), passed);
   return passed;
 }

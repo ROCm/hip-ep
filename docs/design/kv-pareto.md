@@ -10,6 +10,33 @@ This implements its **per-token** K8V8 codec, `k8v8_g32_planar_v1`: INT8 K and
 V with one BF16 scale and one INT8 zero point per token, KV head and group of 32
 channels. The **per-block** variant is work in progress.
 
+## Relationship to the paper
+
+This is an initial native per-token K8V8, group-32 configuration. Group 32 and
+eight bits were chosen as a first implementation with fixed metadata and WMMA
+decode; they are not established as Qwen3.8-27B's Pareto optimum. The paper's
+reported accuracy and memory frontier do not transfer automatically to this
+precision path or model export.
+
+| Paper feature | Scope in this implementation |
+| --- | --- |
+| RTN/QDQ, Appendix C, equations (1)–(4) | Asymmetric per-token groups; BF16 scale intermediates and stored INT8 zero points, with a zero-inclusive range. |
+| KV precisions, Section 4.2 | K8V8 only; other precisions are deferred. |
+| Group/granularity ablations, Appendix D, Table 3 | Group 32 only; other sizes and per-block grouping are deferred. |
+| K-smoothing, Section 4.2 and Appendix E | Sequence-mean smoothing is deferred. |
+| Prefill chunking, Section 4.1 | No codec-specific chunking policy; caller append is supported. |
+| Task accuracy/memory frontier, Section 5.1 | Model-specific Pareto-optimality is unevaluated; bounded qualification is separate from synthetic timing. |
+
+Section 4 describes QDQ during prefill and decode. Here, each call attends to
+new K/V directly in FP16 and to previously retained K/V after dequantization,
+then stores the new rows compressed for future calls. Thus the first prefill
+uses direct FP16 attention, and splitting a prompt into appends changes which
+rows are quantized during attention. This distinction needs its own quality
+validation, including append.
+
+References: [KV Pareto, arXiv:2512.01953v1](https://arxiv.org/pdf/2512.01953),
+Sections 4–6 and Appendices C–F.
+
 ## Enabling
 
 KV-Pareto is compiled by default (`HIP_EP_ENABLE_KV_PARETO=ON`), but inference
@@ -42,8 +69,7 @@ Calls without `kv_cache_codec` are unchanged. A codec request is rejected with a
 `OrtStatus`, never redirected, when the flag is unset, KV-Pareto is not built or
 the device is unsupported. The application allocates the 140-wide caches.
 
-GenAI 0.19 contains the AMDGPU decoding and pending-token append lifecycle
-fixes. The unmodified 0.19 wheel with ORT 1.31 is qualified for this codec using
+GenAI 0.19 with ORT 1.31 is qualified for this codec using
 **static physical cache metadata plus HIP-EP custom configuration**:
 
 - Declare dimension 3 of each past/present cache as **140**, retaining symbolic
@@ -57,7 +83,9 @@ fixes. The unmodified 0.19 wheel with ORT 1.31 is qualified for this codec using
 - Start the process with `HIPDNN_EP_USE_KV_PARETO=1`. Create a separate model
   configuration/cache for dense attention, with width 256 and no codec defaults.
 
-No GenAI width or lifecycle patch is required for this route. The GQA operator,
+This route reuses GenAI cache shape discovery without a codec-specific width
+patch. The current qualification uses CI-built GenAI 0.19 from the temporary
+fork, including PR 2875; exact dependency revisions accompany the receipts. The GQA operator,
 attention geometry, weights and codec bytes are unchanged; only cache shape
 metadata and configuration differ between modes. Directly putting eight-bit
 options in GenAI's provider options still allocates width 130. TurboQuant in
@@ -79,11 +107,24 @@ Each cache tensor is one planar block of `4 * C * 280` bytes:
 | INT8 zero points | `[4][C][8]` | 8 |
 
 ```text
-scale = bf16(max(bf16(max - min), bf16(1e-6)) / 255)
-zero  = clamp(-128 - rint(bf16(min / scale)), -128, 127)
+lo = min(min(x), 0); hi = max(max(x), 0)
+scale = bf16(max(bf16(hi - lo), bf16(1e-6)) / 255)
+zero  = clamp(-128 - rint(bf16(lo / scale)), -128, 127)
 code  = clamp(rint(bf16(x / scale)) + zero, -128, 127)
 x'    = (code - zero) * scale
 ```
+
+The observed range includes zero because the stored zero point is INT8. This
+keeps positive/negative constants and one-sided ranges inside the representable
+interval. BF16 rounding and INT8 rounding/clipping still introduce bounded
+quantization error. The zero-inclusive range and retained BF16/INT8 metadata
+are implementation choices, not a literal copy of Appendix C's equations.
+
+This corrects a bug in the unmerged experimental `k8v8_g32_planar_v1` encoder;
+the codec identity, width, byte layout and dequantization rule are unchanged.
+Previously encoded buffers remain readable, but values lost by the old encoder
+cannot be recovered. Recreate inference caches after upgrading; do not reuse
+old cache contents as evidence for the corrected encoder.
 
 That is 45% less KV memory than FP16 (280 instead of 512 bytes per token and KV
 head). Rows are not self-contained, so beam reordering and row trimming are
