@@ -551,6 +551,36 @@ void ConvertOnnxToHipPass::runOnOperation() {
        llvm::make_early_inc_range(module.getOps<mlir::func::FuncOp>())) {
     if (funcOp.isDeclaration())
       continue;
+    // Preserve original ONNX output names as location breadcrumbs for RMT
+    // diagnostics. Operation locations are commonly copied by conversion
+    // patterns; operation attributes (such as node.outputs) often are not.
+    //
+    // For a single result, NameLoc is sufficient. For multiple results, encode
+    // *one named location per result*, in result-index order, as FusedLoc.
+    // The RMT fusion pass interprets this only if the lowered operation has the
+    // exact same result count. Rewrites may still repurpose locations: this is
+    // provenance evidence, NOT proof of exact ONNX numerical identity.
+    funcOp.walk([&](mlir::Operation *onnxOp) {
+      if (!onnxOp->getName().getStringRef().starts_with("onnx."))
+        return;
+      auto outputs = onnxOp->getAttrOfType<mlir::ArrayAttr>("node.outputs");
+      if (!outputs || outputs.size() != onnxOp->getNumResults() ||
+          outputs.empty())
+        return;
+
+      mlir::SmallVector<mlir::Location> resultLocs;
+      resultLocs.reserve(outputs.size());
+      for (mlir::Attribute output : outputs) {
+        auto name = mlir::dyn_cast<mlir::StringAttr>(output);
+        if (!name || name.getValue().empty())
+          return; // Do not create a partially indexed provenance list.
+        resultLocs.push_back(mlir::NameLoc::get(name, onnxOp->getLoc()));
+      }
+      if (resultLocs.size() == 1)
+        onnxOp->setLoc(resultLocs.front());
+      else
+        onnxOp->setLoc(mlir::FusedLoc::get(onnxOp->getContext(), resultLocs));
+    });
     // Pre-lowering ONNX rewrites that must run BEFORE constants become
     // hip.constant carriers:
     //   * Gather(Shape(x), const_idx) -> tensor.from_elements(tensor.dim),
