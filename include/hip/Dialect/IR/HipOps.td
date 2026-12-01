@@ -2438,6 +2438,10 @@ def Hip_GatherOp : Hip_DpsOp_WithInfer<"gather"> {
     `outs` `(` $output `:` type($output) `)`
     attr-dict (`:` type($result_tensors)^)?
   }];
+
+  // Gathers the rows of a hip.layer_norm before normalizing them. See
+  // lib/Dialect/IR/HipGatherCanonicalize.cpp.
+  let hasCanonicalizer = 1;
 }
 
 def Hip_OneHotOp : Hip_DpsOp_WithInfer<"one_hot"> {
