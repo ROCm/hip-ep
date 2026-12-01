@@ -149,7 +149,8 @@ void mlir::hip::buildOnnxToHipPipelineTail(
   //        now lowered, so each size is host arithmetic on the captures.
   //        Runs before hip-externalize-constants, which moves the shape
   //        constants that arithmetic reads out of the IR.
-  pm.addPass(mlir::hip::createResolveIfResultDimsPass());
+  pm.addPass(mlir::hip::createResolveIfResultDimsPass(
+      options.allowMemoryShapeConstants));
 
   // 1b*. HIP-to-HIP pattern rewriting, Such as Q/DQ fusion
   pm.addPass(mlir::hip::createHipFusionTransformPass());

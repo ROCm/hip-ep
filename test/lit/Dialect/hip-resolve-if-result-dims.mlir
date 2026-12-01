@@ -532,3 +532,146 @@ module {
 // CHECK: %[[SIZE:.*]] = arith.select %[[COND]], %{{.*}}, %{{.*}} : index
 // CHECK: tensor.empty(%[[SIZE]]) : tensor<?x8x64xf32>
 // CHECK-NOT: hip.if_result_dim
+
+// -----
+
+// A collapse_shape branch result reifies its size as an affine.apply over the
+// collapsed dims, which is rebuilt in the caller.
+module {
+  func.func @collapse_result(%ctx: !hip.context, %c: i1, %x: tensor<?x?xf32>)
+      -> tensor<?xf32> {
+    %d0 = hip.if_result_dim(%c) captures(%x : tensor<?x?xf32>)
+        then @collapse_then else @collapse_else {result_index = 0 : i32, dim = 0 : i64}
+    %init = tensor.empty(%d0) : tensor<?xf32>
+    %r = hip.if(%ctx, %c) outs(%init : tensor<?xf32>)
+        captures(%x : tensor<?x?xf32>) -> (tensor<?xf32>)
+        then @collapse_then else @collapse_else {num_outputs = 1 : i32}
+    return %r : tensor<?xf32>
+  }
+
+  func.func private @collapse_then(%ctx: !hip.context, %x: tensor<?x?xf32>)
+      -> tensor<?xf32> {
+    %y = tensor.collapse_shape %x [[0, 1]] : tensor<?x?xf32> into tensor<?xf32>
+    return %y : tensor<?xf32>
+  }
+
+  func.func private @collapse_else(%ctx: !hip.context, %x: tensor<?x?xf32>)
+      -> tensor<?xf32> {
+    %shape = arith.constant dense<16> : tensor<1xi64>
+    %y = tensor.reshape %x(%shape)
+        : (tensor<?x?xf32>, tensor<1xi64>) -> tensor<?xf32>
+    return %y : tensor<?xf32>
+  }
+}
+
+// CHECK-LABEL: func.func @collapse_result(
+// CHECK-SAME: %{{.*}}: !hip.context, %[[COND:.*]]: i1, %[[X:.*]]: tensor<?x?xf32>)
+// CHECK-DAG: tensor.dim %[[X]], %{{.*}} : tensor<?x?xf32>
+// CHECK: %[[THEN:.*]] = affine.apply
+// CHECK: %[[SIZE:.*]] = arith.select %[[COND]], %[[THEN]], %{{.*}} : index
+// CHECK: tensor.empty(%[[SIZE]]) : tensor<?xf32>
+// CHECK-NOT: hip.if_result_dim
+
+// -----
+
+// The Reshape target is computed before the If by a hip op on the caller's
+// dims and captured as an i32 shape tensor: the caller's arithmetic is
+// followed through the capture.
+module {
+  func.func @caller_computed_shape(%ctx: !hip.context, %c: i1,
+                                   %x: tensor<?x?xf32>) -> tensor<?x8x64xf32> {
+    %c0 = arith.constant 0 : index
+    %n = tensor.dim %x, %c0 : tensor<?x?xf32>
+    %n32 = arith.index_cast %n : index to i32
+    %c8 = arith.constant 8 : i32
+    %c64 = arith.constant 64 : i32
+    %base = tensor.from_elements %n32, %c8, %c64 : tensor<3xi32>
+    %delta = arith.constant dense<[2, 0, 0]> : tensor<3xi32>
+    %add_init = tensor.empty() : tensor<3xi32>
+    %shape = hip.add(%ctx) ins(%base, %delta : tensor<3xi32>, tensor<3xi32>)
+        outs(%add_init : tensor<3xi32>) -> tensor<3xi32>
+    %d0 = hip.if_result_dim(%c) captures(%x, %shape : tensor<?x?xf32>, tensor<3xi32>)
+        then @captured_then else @captured_else {result_index = 0 : i32, dim = 0 : i64}
+    %init = tensor.empty(%d0) : tensor<?x8x64xf32>
+    %r = hip.if(%ctx, %c) outs(%init : tensor<?x8x64xf32>)
+        captures(%x, %shape : tensor<?x?xf32>, tensor<3xi32>) -> (tensor<?x8x64xf32>)
+        then @captured_then else @captured_else {num_outputs = 1 : i32}
+    return %r : tensor<?x8x64xf32>
+  }
+
+  func.func private @captured_then(%ctx: !hip.context, %x: tensor<?x?xf32>,
+                                   %shape: tensor<3xi32>) -> tensor<?x8x64xf32> {
+    %y = tensor.reshape %x(%shape)
+        : (tensor<?x?xf32>, tensor<3xi32>) -> tensor<?x8x64xf32>
+    return %y : tensor<?x8x64xf32>
+  }
+
+  func.func private @captured_else(%ctx: !hip.context, %x: tensor<?x?xf32>,
+                                   %shape: tensor<3xi32>) -> tensor<?x8x64xf32> {
+    %target = arith.constant dense<[4, 8, 64]> : tensor<3xi64>
+    %y = tensor.reshape %x(%target)
+        : (tensor<?x?xf32>, tensor<3xi64>) -> tensor<?x8x64xf32>
+    return %y : tensor<?x8x64xf32>
+  }
+}
+
+// CHECK-LABEL: func.func @caller_computed_shape(
+// CHECK-SAME: %{{.*}}: !hip.context, %[[COND:.*]]: i1, %[[X:.*]]: tensor<?x?xf32>)
+// CHECK: hip.add
+// CHECK-NOT: hip.readback
+// CHECK: arith.addi
+// CHECK: %[[SIZE:.*]] = arith.select %[[COND]], %{{.*}}, %{{.*}} : index
+// CHECK: tensor.empty(%[[SIZE]]) : tensor<?x8x64xf32>
+// CHECK-NOT: hip.if_result_dim
+
+// -----
+
+// A constant positive stride: element i of the slice is element
+// offset + i * stride of the source.
+module {
+  func.func @strided_slice(%ctx: !hip.context, %c: i1, %x: tensor<?x?xf32>)
+      -> tensor<?x?xf32> {
+    %d0 = hip.if_result_dim(%c) captures(%x : tensor<?x?xf32>)
+        then @strided_then else @strided_else {result_index = 0 : i32, dim = 0 : i64}
+    %d1 = hip.if_result_dim(%c) captures(%x : tensor<?x?xf32>)
+        then @strided_then else @strided_else {result_index = 0 : i32, dim = 1 : i64}
+    %init = tensor.empty(%d0, %d1) : tensor<?x?xf32>
+    %r = hip.if(%ctx, %c) outs(%init : tensor<?x?xf32>)
+        captures(%x : tensor<?x?xf32>) -> (tensor<?x?xf32>)
+        then @strided_then else @strided_else {num_outputs = 1 : i32}
+    return %r : tensor<?x?xf32>
+  }
+
+  func.func private @strided_then(%ctx: !hip.context, %x: tensor<?x?xf32>)
+      -> tensor<?x?xf32> {
+    %c0 = arith.constant 0 : index
+    %n = tensor.dim %x, %c0 : tensor<?x?xf32>
+    %n64 = arith.index_cast %n : index to i64
+    %c99 = arith.constant 99 : i64
+    %c8 = arith.constant 8 : i64
+    %packed = tensor.from_elements %n64, %c99, %c8, %c99 : tensor<4xi64>
+    %shape = tensor.extract_slice %packed[0] [2] [2]
+        : tensor<4xi64> to tensor<2xi64>
+    %y = tensor.reshape %x(%shape)
+        : (tensor<?x?xf32>, tensor<2xi64>) -> tensor<?x?xf32>
+    return %y : tensor<?x?xf32>
+  }
+
+  func.func private @strided_else(%ctx: !hip.context, %x: tensor<?x?xf32>)
+      -> tensor<?x?xf32> {
+    %shape = arith.constant dense<[4, 16]> : tensor<2xi64>
+    %y = tensor.reshape %x(%shape)
+        : (tensor<?x?xf32>, tensor<2xi64>) -> tensor<?x?xf32>
+    return %y : tensor<?x?xf32>
+  }
+}
+
+// CHECK-LABEL: func.func @strided_slice(
+// CHECK-SAME: %{{.*}}: !hip.context, %[[COND:.*]]: i1, %[[X:.*]]: tensor<?x?xf32>)
+// CHECK: %[[N:.*]] = tensor.dim %[[X]], %{{.*}} : tensor<?x?xf32>
+// CHECK: %[[S0:.*]] = arith.select %[[COND]], %[[N]], %{{.*}} : index
+// CHECK-DAG: %[[C8:.*]] = arith.constant 8 : index
+// CHECK-DAG: %[[C16:.*]] = arith.constant 16 : index
+// CHECK: %[[S1:.*]] = arith.select %[[COND]], %[[C8]], %[[C16]] : index
+// CHECK: tensor.empty(%[[S0]], %[[S1]]) : tensor<?x?xf32>
+// CHECK-NOT: hip.if_result_dim

@@ -33,6 +33,7 @@
 #include "hip/Dialect/IR/HipDialect.h"
 #include "hip/Dialect/Transforms/Passes.h"
 
+#include "mlir/Dialect/Affine/IR/AffineOps.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
@@ -66,17 +67,29 @@ constexpr unsigned kMaxDepth = 512;
 class BranchDimResolver {
 public:
   BranchDimResolver(OpBuilder &callerBuilder, func::FuncOp branch,
-                    ValueRange captures)
-      : b(callerBuilder), branch(branch), captures(captures) {}
+                    ValueRange captures, bool allowMemorySources)
+      : b(callerBuilder), branch(branch), captures(captures),
+        allowMemorySources(allowMemorySources) {}
 
   FailureOr<Value> dim(Value t, int64_t d, unsigned depth = 0) {
-    auto ty = dyn_cast<RankedTensorType>(t.getType());
-    if (!ty || d < 0 || d >= ty.getRank() || depth > kMaxDepth)
+    if (depth > kMaxDepth)
       return failure();
-    if (!ty.isDynamicDim(d))
-      return constant(ty.getDimSize(d));
-    if (!inBranch(t))
-      return b.createOrFold<tensor::DimOp>(branch.getLoc(), t, d);
+    // Links that pass a size through unchanged are followed in a loop rather
+    // than by recursion, so a long shape-preserving chain (e.g. many
+    // elementwise ops) does not spend the depth budget.
+    while (true) {
+      auto ty = dyn_cast<RankedTensorType>(t.getType());
+      if (!ty || d < 0 || d >= ty.getRank())
+        return failure();
+      if (!ty.isDynamicDim(d))
+        return constant(ty.getDimSize(d));
+      if (!inBranch(t))
+        return b.createOrFold<tensor::DimOp>(branch.getLoc(), t, d);
+      std::optional<std::pair<Value, int64_t>> next = forwardDim(t, d);
+      if (!next)
+        break;
+      std::tie(t, d) = *next;
+    }
 
     auto key = std::make_pair(t, d);
     if (auto it = dims.find(key); it != dims.end())
@@ -98,6 +111,28 @@ public:
   Operation *blocker = nullptr;
 
 private:
+  /// The value and dim whose size dim `d` of `t` equals, when the op that
+  /// defines `t` passes that size through unchanged: a cast, a DPS result
+  /// (its init's size), or a `tensor.empty` sized by a constant-index
+  /// `tensor.dim`.
+  static std::optional<std::pair<Value, int64_t>> forwardDim(Value t,
+                                                             int64_t d) {
+    auto res = dyn_cast<OpResult>(t);
+    if (!res)
+      return std::nullopt;
+    Operation *def = res.getOwner();
+    if (auto castOp = dyn_cast<tensor::CastOp>(def))
+      return std::make_pair(castOp.getSource(), d);
+    if (auto dps = dyn_cast<DestinationStyleOpInterface>(def))
+      if (dps.hasPureTensorSemantics())
+        return std::make_pair(dps.getTiedOpOperand(res)->get(), d);
+    if (auto empty = dyn_cast<tensor::EmptyOp>(def))
+      if (auto dimOp = empty.getDynamicSize(d).getDefiningOp<tensor::DimOp>())
+        if (std::optional<int64_t> idx = dimOp.getConstantIndex())
+          return std::make_pair(dimOp.getSource(), *idx);
+    return std::nullopt;
+  }
+
   /// Values outside the branch are caller values that dominate the hip.if
   /// (they reach it as captures), so the rebuilt arithmetic uses them as is.
   bool inBranch(Value v) {
@@ -143,17 +178,11 @@ private:
 
     if (auto empty = dyn_cast<tensor::EmptyOp>(def))
       return scalar(empty.getDynamicSize(d), depth + 1);
-    if (auto castOp = dyn_cast<tensor::CastOp>(def))
-      return dim(castOp.getSource(), d, depth + 1);
     if (auto reshape = dyn_cast<tensor::ReshapeOp>(def)) {
       FailureOr<Value> e = element(reshape.getShape(), d, depth + 1);
       if (failed(e))
         return failure();
       return castIndex(*e, b.getIndexType());
-    }
-    if (auto dps = dyn_cast<DestinationStyleOpInterface>(def)) {
-      if (dps.hasPureTensorSemantics())
-        return dim(dps.getTiedOpOperand(res)->get(), d, depth + 1);
     }
 
     // Upstream tensor ops (expand_shape, collapse_shape, extract_slice, pad,
@@ -418,7 +447,9 @@ private:
       dense = dyn_cast<DenseElementsAttr>(cst.getValue());
     } else if (auto carrier = dyn_cast<ConstantOp>(def)) {
       // Inline or file-backed; an external initializer keeps its file range.
-      FailureOr<DenseElementsAttr> data = readConstantData(carrier, ty);
+      // A memory-backed initializer is read only on the trusted path.
+      FailureOr<DenseElementsAttr> data =
+          readConstantData(carrier, ty, allowMemorySources);
       if (failed(data))
         return failure();
       dense = *data;
@@ -504,9 +535,11 @@ private:
             getConstantIntValue(slice.getMixedOffsets()[d]);
         std::optional<int64_t> stride =
             getConstantIntValue(slice.getMixedStrides()[d]);
-        if (!off || stride != std::optional<int64_t>(1))
+        if (!off || !stride || *stride < 1)
           return failure();
-        int64_t p = *off + (dropped.test(d) ? 0 : pos[resultDim++]);
+        int64_t p = *off + (dropped.test(d) ? 0 : pos[resultDim++] * *stride);
+        if (p < 0 || p >= srcTy.getDimSize(d))
+          return failure();
         srcLinear = srcLinear * srcTy.getDimSize(d) + p;
       }
       return element(slice.getSource(), srcLinear, depth + 1);
@@ -644,6 +677,7 @@ private:
   OpBuilder &b;
   func::FuncOp branch;
   ValueRange captures;
+  bool allowMemorySources;
   llvm::DenseMap<std::pair<Value, int64_t>, Value> dims;
   llvm::DenseMap<Value, Value> scalars;
   llvm::DenseMap<std::pair<Value, int64_t>, Value> elements;
@@ -654,7 +688,8 @@ private:
 };
 
 static FailureOr<Value> resolveBranchDim(OpBuilder &b, IfResultDimOp op,
-                                         func::FuncOp branch) {
+                                         func::FuncOp branch,
+                                         bool allowMemorySources) {
   // hip.if_result_dim does not verify that its branch symbols are defined.
   if (branch.isExternal()) {
     op.emitOpError("cannot size If output ")
@@ -666,7 +701,7 @@ static FailureOr<Value> resolveBranchDim(OpBuilder &b, IfResultDimOp op,
   unsigned resultIdx = op.getResultIndex();
   if (!ret || resultIdx >= ret.getNumOperands())
     return failure();
-  BranchDimResolver resolver(b, branch, op.getCaptures());
+  BranchDimResolver resolver(b, branch, op.getCaptures(), allowMemorySources);
   FailureOr<Value> size = resolver.dim(ret.getOperand(resultIdx), op.getDim());
   if (failed(size)) {
     Operation *blocker = resolver.blocker;
@@ -704,6 +739,10 @@ static FailureOr<Value> resolveBranchDim(OpBuilder &b, IfResultDimOp op,
 
 struct ResolveIfResultDimsPass
     : public impl::ResolveIfResultDimsPassBase<ResolveIfResultDimsPass> {
+  ResolveIfResultDimsPass() = default;
+  explicit ResolveIfResultDimsPass(bool allowMemorySources)
+      : allowMemorySources(allowMemorySources) {}
+
   void runOnOperation() override {
     ModuleOp module = getOperation();
     SmallVector<IfResultDimOp> ops;
@@ -720,8 +759,10 @@ struct ResolveIfResultDimsPass
       }
 
       OpBuilder b(op);
-      FailureOr<Value> thenSize = resolveBranchDim(b, op, thenFn);
-      FailureOr<Value> elseSize = resolveBranchDim(b, op, elseFn);
+      FailureOr<Value> thenSize =
+          resolveBranchDim(b, op, thenFn, allowMemorySources);
+      FailureOr<Value> elseSize =
+          resolveBranchDim(b, op, elseFn, allowMemorySources);
       if (failed(thenSize) || failed(elseSize)) {
         failedAny = true;
         continue;
@@ -737,8 +778,17 @@ struct ResolveIfResultDimsPass
     if (failedAny)
       signalPassFailure();
   }
+
+  /// Set only by the in-process production pipeline; see
+  /// createResolveIfResultDimsPass(bool).
+  bool allowMemorySources = false;
 };
 
 } // namespace
+
+std::unique_ptr<Pass> createResolveIfResultDimsPass(bool allowMemorySources) {
+  return std::make_unique<ResolveIfResultDimsPass>(allowMemorySources);
+}
+
 } // namespace hip
 } // namespace mlir

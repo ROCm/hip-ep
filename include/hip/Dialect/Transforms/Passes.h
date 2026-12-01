@@ -43,6 +43,13 @@ createExternalizeConstantsPass(morphizen::FileSystem *fs,
                                int64_t minNumElements,
                                bool skipConstantData = false);
 
+/// Creates hip-resolve-if-result-dims for the production EP path. Setting
+/// \p allowMemorySources lets it read shape tensors held by process-local
+/// memory-address carriers, which is valid only while the importer's storage
+/// is live. The generated no-arg overload rejects them.
+std::unique_ptr<mlir::Pass>
+createResolveIfResultDimsPass(bool allowMemorySources);
+
 #define GEN_PASS_REGISTRATION
 #include "hip/Dialect/Transforms/Passes.h.inc"
 

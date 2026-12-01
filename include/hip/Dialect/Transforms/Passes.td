@@ -951,9 +951,16 @@ def ResolveIfResultDimsPass
 
     Runs after `convert-onnx-to-hip` and before
     `hip-externalize-constants`, which moves the shape constants the
-    arithmetic reads out of the IR.
+    arithmetic reads out of the IR. The rocMLIR flow also runs it before
+    the rocMLIR fusion, which would otherwise hide caller-side shape
+    arithmetic inside opaque `hip.rocmlir` kernels.
+
+    Memory-address shape carriers are rejected here; only the in-process
+    production pipeline, which owns the importer's storage, creates the
+    pass with them enabled.
   }];
   let dependentDialects = [
+    "mlir::affine::AffineDialect",
     "mlir::arith::ArithDialect",
     "mlir::tensor::TensorDialect"
   ];
