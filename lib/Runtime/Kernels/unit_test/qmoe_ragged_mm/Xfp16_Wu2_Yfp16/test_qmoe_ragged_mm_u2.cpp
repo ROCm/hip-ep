@@ -385,9 +385,7 @@ bool runCase(int kRows, int kK, bool gather, bool withZeroPoints,
   return pass;
 }
 
-} // namespace
-
-int main() {
+int runMain() {
   hipdnn_ep_test::timing::printTimingMode();
   hipStream_t stream = nullptr;
   if (hipStreamCreate(&stream) != hipSuccess) {
@@ -402,4 +400,15 @@ int main() {
           ok = runCase(rows, k, gather, zeroPoints, stream) && ok;
   hipStreamDestroy(stream);
   return ok ? 0 : 1;
+}
+
+} // namespace
+
+int main() {
+  try {
+    return runMain();
+  } catch (const std::exception& error) {
+    std::cerr << "qmoe_ragged_mm: " << error.what() << '\n';
+    return 1;
+  }
 }
