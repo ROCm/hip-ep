@@ -5,13 +5,14 @@
 #
 """GenAI end-to-end accuracy gate for the Windows GPU workflow.
 
-Runs the hipdnn-accuracy-test framework (run_accuracy.py) on a GenAI model
-through the AMDGPU (HIP) EP from a gpu-test-package, and compares the result
-with the latest main run. See test/genai_accuracy/README.md.
+Runs the accuracy test framework vendored in test/genai_accuracy/framework/
+(run_accuracy.py) on a GenAI model through the AMDGPU (HIP) EP from a
+gpu-test-package, and compares the result with the latest main run. See
+test/genai_accuracy/README.md.
 
 Subcommands:
-  prepare  Update the framework to its main branch, build or reuse the Python venv, install
-           the package's ORT/OGA wheels, and make each model available: in the
+  prepare  Copy the vendored framework into the cache root, build or reuse the
+           Python venv, install the package's ORT/OGA wheels, and make each model available: in the
            model store, else downloaded from Hugging Face, else the copy staged
            for the OGA/VLM benchmarks used in place. A model found nowhere is
            skipped by run.
@@ -28,6 +29,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import hashlib
 import json
 import os
 import shutil
@@ -37,11 +39,11 @@ import time
 import zipfile
 from pathlib import Path
 
-ACCURACY_REPO_URL = "https://github.com/AMDmoore/hipdnn-accuracy-test.git"
-# Tracks the framework's main branch. Each result records the commit actually
-# checked out, so a baseline from another framework commit is reported as not
-# comparable instead of being gated against.
-ACCURACY_REPO_REF = "main"
+# The framework is vendored next to this script (see framework/README.md and
+# README.md for its upstream origin). Each result records a hash of its
+# contents, so a baseline taken with different framework sources is reported
+# as not comparable instead of being gated against.
+FRAMEWORK_SOURCE_DIR = Path(__file__).resolve().parent / "framework"
 VLM_TEMPLATE_CONFIG = "test_config_vlm.json"
 TEXT_TEMPLATE_CONFIG = "test_config.json"
 
@@ -185,7 +187,10 @@ def _paths(args, model: str) -> dict:
     cache_root = Path(args.cache_root).resolve()
     models_root = Path(args.models_root).resolve()
     return {
-        "framework": cache_root / "hipdnn-accuracy-test",
+        # A per-prepare copy of the vendored framework: run drops the EP DLL
+        # into it and run_accuracy.py runs from it, so the source tree is
+        # never written to.
+        "framework": cache_root / "accuracy-framework",
         "venv": cache_root / "genai-accuracy-venv",
         "hf_home": cache_root / "hf-home",
         # The model lives in the model store (models_root; CI puts it under the
@@ -206,44 +211,43 @@ def _sweep_entry(spec: dict):
 # ---------------------------------------------------------------------------
 
 
+def _ignore_pycache(_directory: str, names: list[str]) -> set[str]:
+    return {n for n in names if n == "__pycache__" or n.endswith((".pyc", ".pyo"))}
+
+
 def _sync_framework(framework_dir: Path) -> None:
-    if not (framework_dir / ".git").is_dir():
-        if framework_dir.exists():
-            shutil.rmtree(framework_dir)
-        framework_dir.parent.mkdir(parents=True, exist_ok=True)
-        _run(["git", "init", "-q", framework_dir])
-        _run(["git", "-C", framework_dir, "remote", "add", "origin", ACCURACY_REPO_URL])
-    _run(
-        [
-            "git",
-            "-C",
-            framework_dir,
-            "fetch",
-            "-q",
-            "--depth",
-            "1",
-            "origin",
-            ACCURACY_REPO_REF,
-        ]
+    """Replace the cached framework copy with the vendored sources.
+
+    A fresh copy also drops EP DLLs and caches a previous run left in it.
+    """
+    if not (FRAMEWORK_SOURCE_DIR / "run_accuracy.py").is_file():
+        raise SystemExit(f"Vendored framework not found: {FRAMEWORK_SOURCE_DIR}")
+    if framework_dir.exists():
+        shutil.rmtree(framework_dir)
+    framework_dir.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copytree(FRAMEWORK_SOURCE_DIR, framework_dir, ignore=_ignore_pycache)
+    _log(f"Framework copied from {FRAMEWORK_SOURCE_DIR}, hash {_framework_hash()}")
+
+
+def _framework_hash() -> str:
+    """SHA-256 over the vendored framework's relative paths and contents.
+
+    Hashes the source tree, not the cached copy, so the EP DLL that run adds
+    to the copy does not change it. Line endings are normalized so a checkout
+    with core.autocrlf yields the same hash as one without.
+    """
+    digest = hashlib.sha256()
+    files = sorted(
+        p
+        for p in FRAMEWORK_SOURCE_DIR.rglob("*")
+        if p.is_file() and "__pycache__" not in p.parts and p.suffix != ".pyc"
     )
-    _run(["git", "-C", framework_dir, "checkout", "-q", "--force", "FETCH_HEAD"])
-    # Drops EP DLLs and caches a previous run left in the checkout.
-    _run(["git", "-C", framework_dir, "clean", "-q", "-fdx"])
-    _log(f"Framework {ACCURACY_REPO_REF} at {_framework_commit(framework_dir)}")
-
-
-def _framework_commit(framework_dir: Path) -> str:
-    """The framework commit prepare checked out, or "unknown" without one."""
-    try:
-        result = subprocess.run(
-            ["git", "-C", str(framework_dir), "rev-parse", "HEAD"],
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-    except (OSError, subprocess.CalledProcessError):
-        return "unknown"
-    return result.stdout.strip()
+    for path in files:
+        digest.update(path.relative_to(FRAMEWORK_SOURCE_DIR).as_posix().encode())
+        digest.update(b"\0")
+        digest.update(path.read_bytes().replace(b"\r\n", b"\n"))
+        digest.update(b"\0")
+    return digest.hexdigest()
 
 
 def _venv_manifest() -> dict:
@@ -677,7 +681,7 @@ def _write_skipped_result(args, spec: dict, results_dir: Path, reason: str) -> N
         "model": args.model,
         "hf_repo": spec["hf_repo"] or STAGED_SOURCE,
         "revision": spec["revision"] or STAGED_SOURCE,
-        "framework_commit": _framework_commit(_paths(args, args.model)["framework"]),
+        "framework_hash": _framework_hash(),
         "test": spec["test"],
         "ep": "hip",
         "variant": str(_sweep_entry(spec)),
@@ -803,7 +807,7 @@ def cmd_run(args) -> int:
         "model": args.model,
         "hf_repo": spec["hf_repo"] or STAGED_SOURCE,
         "revision": spec["revision"] or STAGED_SOURCE,
-        "framework_commit": _framework_commit(paths["framework"]),
+        "framework_hash": _framework_hash(),
         "test": test,
         "ep": "hip",
         "variant": str(sweep),
@@ -834,7 +838,7 @@ def cmd_run(args) -> int:
 # report
 # ---------------------------------------------------------------------------
 
-COMPARABLE_KEYS = ("model", "revision", "framework_commit", "test", "ep", "params")
+COMPARABLE_KEYS = ("model", "revision", "framework_hash", "test", "ep", "params")
 
 
 def _load_result(path: str | None) -> dict | None:
@@ -883,7 +887,7 @@ def _report_row(model: str, current: dict | None, baseline: dict | None, toleran
         if baseline is not None and not comparable:
             note = (
                 f"`{model}`: the main baseline used a different model revision, "
-                "framework commit or test parameters, so it was not compared."
+                "framework sources or test parameters, so it was not compared."
             )
     else:
         delta = (cur - base) / base
@@ -927,7 +931,7 @@ def cmd_report(args) -> int:
         if regression:
             regressions.append(regression)
         if current and not framework:
-            framework = current.get("framework_commit")
+            framework = current.get("framework_hash")
 
     lines = [
         "## GenAI Accuracy Results (HIP EP)",
@@ -969,7 +973,7 @@ def main() -> int:
         p.add_argument(
             "--cache-root",
             required=True,
-            help="Persistent dir for the framework, venv, HF cache and model link",
+            help="Persistent dir for the framework copy, venv, HF cache and model link",
         )
         p.add_argument(
             "--models-root",

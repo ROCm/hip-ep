@@ -31,6 +31,9 @@ exclude_patterns = [
     # Drop this entry to bring the kernels under clang-format/ruff once their
     # permanent home is settled.
     'lib/Runtime/Kernels/**',
+    # Vendored upstream accuracy test framework, kept diffable against
+    # upstream; see test/genai_accuracy/README.md.
+    'test/genai_accuracy/framework/**',
 ]
 command = [
     'python',
@@ -51,6 +54,8 @@ include_patterns = [
 exclude_patterns = [
     # First-party GPU kernels, kept formatter-exempt; see the RUFF block above.
     'lib/Runtime/Kernels/**',
+    # Vendored accuracy test framework; see the RUFF block above.
+    'test/genai_accuracy/framework/**',
 ]
 command = [
     'python',

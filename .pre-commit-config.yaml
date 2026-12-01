@@ -38,10 +38,11 @@ repos:
         # -x excludes paths from license-header insertion. morphizen/* (the
         # vendored subtree) keeps its own upstream copyright headers, and
         # lib/Runtime/Kernels/* (the hand-written GPU kernels) keeps its existing
-        # headers untouched. Jekyll pages under site/ require YAML front matter
+        # headers untouched. test/genai_accuracy/framework/* is a vendored copy
+        # of an upstream test framework, kept diffable against it. Jekyll pages under site/ require YAML front matter
         # on the first line, so prepending a license comment would stop them
         # from rendering as pages.
-        args: [-t,./LICENSES/license.txt,-x,morphizen/*,lib/Runtime/Kernels/*,site/*,-s,./LICENSES/settings.json,-f]
+        args: [-t,./LICENSES/license.txt,-x,morphizen/*,lib/Runtime/Kernels/*,test/genai_accuracy/framework/*,site/*,-s,./LICENSES/settings.json,-f]
         language: python
         additional_dependencies: [licenseheaders==0.8.8]
         types: [file]
