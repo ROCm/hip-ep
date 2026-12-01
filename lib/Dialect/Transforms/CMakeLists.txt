@@ -28,6 +28,7 @@ add_library(HipDialectTransforms STATIC
   fusion_pattern/linear_attention_group_fold.cpp
   fusion_pattern/patch_embed_conv_to_gemm.cpp
   fusion_pattern/gelu_fusion.cpp
+  fusion_pattern/runtime_shape.cpp
   fusion_pattern/swiglu_fusion.cpp
   fusion_pattern/scaled_masked_softmax_fusion.cpp
   AddHipContextArg.cpp
@@ -38,6 +39,7 @@ add_library(HipDialectTransforms STATIC
   ExternalizeConstants.cpp
   FixLoopAccumulatorOffset.cpp
   FoldBatchNorm.cpp
+  FoldLayerNorm.cpp
   FoldConstantExtracts.cpp
   ForwardConcatSlots.cpp
   FuseRocMlirAnchor.cpp
@@ -121,3 +123,8 @@ target_link_libraries(HipDialectTransforms PUBLIC
   MLIRParser
   flatbuffers::flatbuffers
 )
+
+# The ggml-to-hip pipeline (HIPDNN_EP_BUILD_GGML).
+if(HIPDNN_EP_BUILD_GGML)
+  target_link_libraries(HipDialectTransforms PUBLIC GgmlToHip)
+endif()

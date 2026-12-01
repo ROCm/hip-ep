@@ -128,6 +128,14 @@ option(HIPDNN_EP_ENABLE_NATIVE_ARTIFACTS
   "Build the opt-in native .dll/.so artifact path (lld). When OFF, artifact_format=NATIVE throws."
   OFF)
 
+# llama.cpp's ggml graphs (docs/design/ggml-backend.md): the K-quant, Q8_1
+# and token-major GQA kernels and their runtime wrappers, the ggml dialect, its
+# conversion to HIP and the ggml-to-hip pipeline, the split frontend and
+# libhipep_backend.
+option(HIPDNN_EP_BUILD_GGML
+  "Build the ggml-to-hip pipeline, its kernels and libhipep_backend for llama.cpp's ggml-hip (GGML_HIP_HIPEP)"
+  OFF)
+
 # Build rocMLIR/Triton (rocmlirTriton) in-tree as a subdirectory, reusing the
 # same LLVM/MLIR this project already resolves (see cmake/deps.cmake). When ON,
 # the in-tree LLVM is built as a superset (adds the AMDGPU target and matching
@@ -145,6 +153,11 @@ option(ENABLE_ROCMLIRTRITON "Build rocmlirTriton (rocMLIR/Triton) in-tree, reusi
 # Centralized dependency resolution (LLVM/MLIR/LLD, flatbuffers, cpptrace,
 # TheRock, morphizen, ONNX Runtime, protobuf).
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/deps.cmake)
+
+# After the dependencies, so toggling the ggml path rebuilds none of them.
+if(HIPDNN_EP_BUILD_GGML)
+  add_compile_definitions(HIPDNN_EP_BUILD_GGML)
+endif()
 
 option(HIPDNN_EP_LINK_HIP_HOST
        "Link hip::host into the EP DLL (enables HIP host APIs in EP code)" ON)
@@ -246,6 +259,9 @@ add_subdirectory(backend-mlir-compiler)
 # Define the library before configuring tools so the target is linked by name.
 if(BUILD_HIP_UNIT_TESTS)
   add_subdirectory(test/lib/Dialect/Hip)
+  if(HIPDNN_EP_BUILD_GGML)
+    add_subdirectory(test/lib/Dialect/Ggml)
+  endif()
 endif()
 
 # Executable targets
@@ -289,6 +305,14 @@ endif()
 # Out-of-tree plugin dirs (HIPDNN_EP_COMPILER_PLUGIN_PATHS): add each so it can
 # register its plugin. Must run before finalize (below).
 hipdnn_ep_add_external_plugins()
+
+# The split frontend and libhipep_backend, the library llama.cpp's ggml-hip
+# backend compiles and runs its splits with; after the compiler and the EP's
+# JIT (backend-mlir-compiler) they build on.
+if(HIPDNN_EP_BUILD_GGML)
+  add_subdirectory(lib/Frontend/Ggml)
+  add_subdirectory(lib/HipepBackend)
+endif()
 
 # Finalize static compiler plugins: generate the registrar include and link
 # the selected plugin static libs into LibHipCompiler. Must run after every
