@@ -6,6 +6,7 @@
 add_library(HipDialectIR STATIC
   HipCastCanonicalize.cpp
   HipCausalConvCanonicalize.cpp
+  HipGatherCanonicalize.cpp
   HipConstantData.cpp
   HipDialect.cpp
   HipDpsOpInterface.cpp
