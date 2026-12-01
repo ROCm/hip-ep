@@ -712,6 +712,14 @@ void populateAttentionWindowFoldPatterns(RewritePatternSet &patterns,
 void populateDecomposedAttentionFusionPatterns(RewritePatternSet &patterns,
                                                MLIRContext *ctx);
 
+/// Pre-lowering pattern set: rewrite an interleaved RoPE spelled as
+/// primitives (Reshape / Split / Neg / Concat / Reshape, then x * cos +
+/// rot * sin) on a [B, N, S, D] tensor to `onnx.RotaryEmbedding` with
+/// interleaved = 1, when the cos and sin tables provably repeat each angle at
+/// 2i and 2i + 1. See DecomposedRotaryEmbeddingFusion.cpp.
+void populateDecomposedRotaryEmbeddingFusionPatterns(
+    RewritePatternSet &patterns, MLIRContext *ctx);
+
 /// Pre-lowering pattern set: fold a sigmoid + correction-bias router built
 /// outside a com.microsoft QMoE (TopK, GatherElements, ReduceSum and two
 /// ScatterElements feeding router_probs / router_weights) into
