@@ -61,8 +61,9 @@ const std::set<std::string> &supportedOps() {
         "DIV",
         "SCALE",
         "CLAMP",
-        // Its experts' products.
+        // Its experts' products, and their biases.
         "MUL_MAT_ID",
+        "ADD_ID",
     };
     const char *filter = std::getenv("HIPEP_BACKEND_OPS");
     if (filter == nullptr || *filter == 0)

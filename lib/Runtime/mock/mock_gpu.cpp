@@ -925,8 +925,9 @@ int wrap_kquant_mul_mat_id_q8_1(RuntimeState *state,
                                 const int32_t *expert_ids, float *output,
                                 int64_t token_count, int64_t activation_routes,
                                 int64_t selected_experts, int64_t expert_count,
-                                int64_t N, int64_t K, int64_t format_id) {
-  (void)activation_routes, (void)expert_count;
+                                int64_t N, int64_t K, int64_t format_id,
+                                const void *bias) {
+  (void)activation_routes, (void)expert_count, (void)bias;
   if (!state || !quantized_activations || !packed_weights || !expert_ids ||
       !output)
     return -1;
@@ -942,9 +943,11 @@ int wrap_kquant_mul_mat_id_swiglu_q8_1(
     const void *gate_weights, const void *up_weights, const int32_t *expert_ids,
     float *output, int64_t token_count, int64_t activation_routes,
     int64_t selected_experts, int64_t expert_count, int64_t N, int64_t K,
-    int64_t gate_format_id, int64_t up_format_id) {
+    int64_t gate_format_id, int64_t up_format_id, const void *gate_bias,
+    const void *up_bias, float alpha, float beta, float limit) {
   (void)activation_routes, (void)expert_count, (void)gate_format_id;
-  (void)up_format_id;
+  (void)up_format_id, (void)gate_bias, (void)up_bias, (void)alpha, (void)beta;
+  (void)limit;
   if (!state || !quantized_activations || !gate_weights || !up_weights ||
       !expert_ids || !output)
     return -1;
@@ -960,8 +963,8 @@ int wrap_kquant_mul_mat_id_weighted_sum_q8_1(
     const void *packed_weights, const int32_t *expert_ids,
     const float *route_weights, float *output, int64_t token_count,
     int64_t selected_experts, int64_t expert_count, int64_t N, int64_t K,
-    int64_t format_id) {
-  (void)expert_count, (void)format_id;
+    int64_t format_id, const void *bias) {
+  (void)expert_count, (void)format_id, (void)bias;
   if (!state || !quantized_activations || !packed_weights || !expert_ids ||
       !route_weights || !output)
     return -1;
@@ -1014,9 +1017,9 @@ int wrap_token_major_gqa(RuntimeState *state, const float *query,
                          int64_t head_dimension, int64_t mask_batch_count,
                          int64_t mask_query_tokens, int64_t output_query_tokens,
                          float scale, const void *written_rows,
-                         int64_t written_row_count) {
+                         int64_t written_row_count, const void *sinks) {
   (void)mask_batch_count, (void)mask_query_tokens, (void)output_query_tokens;
-  (void)scale, (void)written_rows, (void)written_row_count;
+  (void)scale, (void)written_rows, (void)written_row_count, (void)sinks;
   if (!state || !query || !key_cache || !value_cache || !mask || !output)
     return -1;
   MOCK_PRINT(

@@ -4622,29 +4622,37 @@ HIP_KERNEL_API int hip_kquant_swiglu_q8_1(
 /* A mixture of experts' products (GGML's MUL_MAT_ID). Packed weights are
  * [E, N, K]: expert_count matrices one after another. expert_ids [T, S] chose
  * an expert per route; route s of token t reads Q8_1 activation row
- * (t, s % activation_routes) of [T, R, K]. Expert ids out of range set
- * `device_error_flag` (an int on the device) and write NaN. */
+ * (t, s % activation_routes) of [T, R, K]. `bias`, when not null, holds a row
+ * [E, N] per expert added to its products (GGML's ADD_ID). Expert ids out of
+ * range set `device_error_flag` (an int on the device) and write NaN. */
 HIP_KERNEL_API int hip_kquant_mul_mat_id_q8_1(
     void *stream, const void *quantized_activations, const void *packed_weights,
-    const int32_t *expert_ids, float *output, int64_t token_count,
-    int64_t activation_routes, int64_t selected_experts, int64_t expert_count,
-    int64_t N, int64_t K, int format_id, void *device_error_flag);
+    const int32_t *expert_ids, const float *bias, float *output,
+    int64_t token_count, int64_t activation_routes, int64_t selected_experts,
+    int64_t expert_count, int64_t N, int64_t K, int format_id,
+    void *device_error_flag);
 
-/* SiLU(gate projection) * up projection of each route, output [T, S, N]. */
+/* The GLU of each route's gate and up projections, each with its expert's
+ * bias row [E, N] when not null: SiLU(gate) * up, or with a positive `limit`
+ * GGML's SWIGLU_OAI as hip_swiglu_clamped computes it (alpha, beta, limit).
+ * Output [T, S, N]. */
 HIP_KERNEL_API int hip_kquant_mul_mat_id_swiglu_q8_1(
     void *stream, const void *quantized_activations, const void *gate_weights,
     const void *up_weights, const int32_t *expert_ids, float *output,
     int64_t token_count, int64_t activation_routes, int64_t selected_experts,
     int64_t expert_count, int64_t N, int64_t K, int gate_format_id,
-    int up_format_id, void *device_error_flag);
+    int up_format_id, const float *gate_bias, const float *up_bias,
+    float alpha, float beta, float limit, void *device_error_flag);
 
-/* Each token's S routes (activations [T, S, K]) by their experts, each times
- * route_weights [T, S], added in route order: output [T, N]. */
+/* Each token's S routes (activations [T, S, K]) by their experts, plus the
+ * expert's `bias` row [E, N] when not null, each times route_weights [T, S],
+ * added in route order: output [T, N]. */
 HIP_KERNEL_API int hip_kquant_mul_mat_id_weighted_sum_q8_1(
     void *stream, const void *quantized_activations, const void *packed_weights,
-    const int32_t *expert_ids, const float *route_weights, float *output,
-    int64_t token_count, int64_t selected_experts, int64_t expert_count,
-    int64_t N, int64_t K, int format_id, void *device_error_flag);
+    const int32_t *expert_ids, const float *route_weights, const float *bias,
+    float *output, int64_t token_count, int64_t selected_experts,
+    int64_t expert_count, int64_t N, int64_t K, int format_id,
+    void *device_error_flag);
 
 /* A mixture of experts' products by MMQ (gfx1151, many tokens): the routed
  * rows sorted by expert into `workspace` (hip_kquant_mmq_moe_workspace_bytes
@@ -4686,12 +4694,29 @@ HIP_KERNEL_API int hip_kquant_tail_q8_1(
     int64_t K, int64_t first_k, int64_t expert_count,
     int64_t max_rows_per_expert, int format_id);
 
-/* projected [T, S, N] times route_weights [T, S], added in route order. */
+/* projected [T, S, N], plus each route's expert's `bias` row [E, N] when not
+ * null, times route_weights [T, S], added in route order. */
 HIP_KERNEL_API int hip_kquant_moe_weighted_sum_f32(
     void *stream, const float *projected, const int32_t *expert_ids,
-    const float *route_weights, float *output, int64_t tokens,
-    int64_t selected_experts, int64_t N, int64_t expert_count,
+    const float *route_weights, const float *bias, float *output,
+    int64_t tokens, int64_t selected_experts, int64_t N, int64_t expert_count,
     void *device_error_flag);
+
+/* The routed GLU of `gate` and `up` rows [rows, N] (`output` may be `up`),
+ * as hip_kquant_mul_mat_id_swiglu_q8_1 ends: each with its row's expert's
+ * bias when not null. */
+HIP_KERNEL_API int hip_kquant_moe_glu_f32(
+    void *stream, const float *gate, const float *up, float *output,
+    const int32_t *expert_ids, const float *gate_bias, const float *up_bias,
+    int64_t rows, int64_t N, int64_t expert_count, float alpha, float beta,
+    float limit, void *device_error_flag);
+
+/* Each routed row of `output` [rows, N] plus its expert's `bias` row [E, N]. */
+HIP_KERNEL_API int hip_kquant_moe_bias_f32(void *stream, float *output,
+                                           const int32_t *expert_ids,
+                                           const float *bias, int64_t rows,
+                                           int64_t N, int64_t expert_count,
+                                           void *device_error_flag);
 
 /* The F32 activation is quantized into `q8_1_scratch` on the way. */
 HIP_KERNEL_API int hip_kquant_matmul(
@@ -4744,16 +4769,18 @@ HIP_KERNEL_API int hip_kquant_mmq_f32(void *stream, const float *activation,
  * [B, capacity, G, D] under an additive F16 `mask` [1|B, T, capacity], into
  * F32 `output` [B, T, H, D], on llama.cpp's tile kernel. `written_rows`, when
  * not null, are the `written_row_count` cache rows just written: rows past
- * the largest are not read. `scratch` of `scratch_size` bytes holds partial
- * results; hip_token_major_gqa_scratch_size bytes are what the shape wants, and
- * less runs with fewer parallel blocks, down to two. */
+ * the largest are not read. `sinks`, when not null, are a logit per query
+ * head [H] that joins each query's softmax and attends to nothing. `scratch`
+ * of `scratch_size` bytes holds partial results;
+ * hip_token_major_gqa_scratch_size bytes are what the shape wants, and less
+ * runs with fewer parallel blocks, down to two. */
 HIP_KERNEL_API int hip_token_major_gqa(
     void *stream, const float *query, const void *key_cache,
     const void *value_cache, const void *mask, float *output,
     int64_t batch_count, int64_t query_tokens, int64_t query_heads,
     int64_t kv_heads, int64_t cache_capacity, const int64_t *written_rows,
     int64_t written_row_count, int64_t head_dim, int64_t mask_batch_count,
-    float scale, void *scratch, size_t scratch_size);
+    float scale, const float *sinks, void *scratch, size_t scratch_size);
 
 /* Head dimensions hip_token_major_gqa has a tile kernel for. */
 static inline int hip_token_major_gqa_head_dimension_valid(int64_t head_dim) {

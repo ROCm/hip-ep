@@ -54,6 +54,21 @@ std::pair<Value, Value> getRowsAndBatch(MemRefType type, Value descriptor,
   return {rows, batch};
 }
 
+/// An optional operand's data pointer, or null.
+Value optionalPointer(Value operand, Value converted,
+                      ConversionPatternRewriter &rewriter, Location loc) {
+  if (operand)
+    return extractContiguousMemRefPtr(converted, rewriter, loc);
+  return LLVM::ZeroOp::create(rewriter, loc,
+                              LLVM::LLVMPointerType::get(rewriter.getContext()))
+      .getResult();
+}
+
+Value f32Constant(FloatAttr value, ConversionPatternRewriter &rewriter,
+                  Location loc) {
+  return LLVM::ConstantOp::create(rewriter, loc, rewriter.getF32Type(), value);
+}
+
 /// Calls `name`, which takes the runtime state, `pointers` operands' data and
 /// then `scalars`; a failure leaves the graph when the module asks for it.
 LogicalResult callWrapper(Operation *op, StringRef name, Value ctx,
@@ -234,10 +249,12 @@ struct KQuantMulMatIdQ8_1OpLowering
     SmallVector<Value> scalars = getRoutedExtents(
         op.getQuantizedActivation(), adaptor.getQuantizedActivation(),
         op.getExpertIds(), adaptor.getExpertIds(), rewriter, loc);
-    scalars.append({createI64(rewriter, loc, op.getExpertCount()),
-                    createI64(rewriter, loc, op.getN()),
-                    createI64(rewriter, loc, op.getK()),
-                    createFormatId(rewriter, loc, op.getFormat())});
+    scalars.append(
+        {createI64(rewriter, loc, op.getExpertCount()),
+         createI64(rewriter, loc, op.getN()),
+         createI64(rewriter, loc, op.getK()),
+         createFormatId(rewriter, loc, op.getFormat()),
+         optionalPointer(op.getBias(), adaptor.getBias(), rewriter, loc)});
     return callWrapper(op, kWrapKQuantMulMatIdQ8_1, adaptor.getCtx(),
                        {adaptor.getQuantizedActivation(),
                         adaptor.getPackedWeights(), adaptor.getExpertIds(),
@@ -257,11 +274,18 @@ struct KQuantMulMatIdSwigluQ8_1OpLowering
     SmallVector<Value> scalars = getRoutedExtents(
         op.getQuantizedActivation(), adaptor.getQuantizedActivation(),
         op.getExpertIds(), adaptor.getExpertIds(), rewriter, loc);
-    scalars.append({createI64(rewriter, loc, op.getExpertCount()),
-                    createI64(rewriter, loc, op.getN()),
-                    createI64(rewriter, loc, op.getK()),
-                    createFormatId(rewriter, loc, op.getGateFormat()),
-                    createFormatId(rewriter, loc, op.getUpFormat())});
+    scalars.append(
+        {createI64(rewriter, loc, op.getExpertCount()),
+         createI64(rewriter, loc, op.getN()),
+         createI64(rewriter, loc, op.getK()),
+         createFormatId(rewriter, loc, op.getGateFormat()),
+         createFormatId(rewriter, loc, op.getUpFormat()),
+         optionalPointer(op.getGateBias(), adaptor.getGateBias(), rewriter,
+                         loc),
+         optionalPointer(op.getUpBias(), adaptor.getUpBias(), rewriter, loc),
+         f32Constant(op.getActivationAlphaAttr(), rewriter, loc),
+         f32Constant(op.getActivationBetaAttr(), rewriter, loc),
+         f32Constant(op.getSwigluLimitAttr(), rewriter, loc)});
     return callWrapper(op, kWrapKQuantMulMatIdSwigluQ8_1, adaptor.getCtx(),
                        {adaptor.getQuantizedActivation(),
                         adaptor.getGateWeights(), adaptor.getUpWeights(),
@@ -293,7 +317,8 @@ struct KQuantMulMatIdWeightedSumQ8_1OpLowering
          createI64(rewriter, loc, op.getExpertCount()),
          createI64(rewriter, loc, op.getN()),
          createI64(rewriter, loc, op.getK()),
-         createFormatId(rewriter, loc, op.getFormat())},
+         createFormatId(rewriter, loc, op.getFormat()),
+         optionalPointer(op.getBias(), adaptor.getBias(), rewriter, loc)},
         rewriter);
   }
 };
@@ -324,6 +349,10 @@ struct TokenMajorGqaOpLowering
             ? getMemRefDimSize(cast<MemRefType>(writtenRows.getType()), 3,
                                adaptor.getWrittenRows(), rewriter, loc)
             : createI64(rewriter, loc, 0);
+    Value sinksPointer =
+        op.getSinks()
+            ? extractContiguousMemRefPtr(adaptor.getSinks(), rewriter, loc)
+            : LLVM::ZeroOp::create(rewriter, loc, getPtrType()).getResult();
     auto dim = [&](MemRefType type, unsigned dimension, Value descriptor) {
       return getMemRefDimSize(type, dimension, descriptor, rewriter, loc);
     };
@@ -342,7 +371,7 @@ struct TokenMajorGqaOpLowering
          dim(outputType, 1, adaptor.getOutput()),
          LLVM::ConstantOp::create(rewriter, loc, rewriter.getF32Type(),
                                   op.getScaleAttr()),
-         writtenRowsPointer, writtenRowCount},
+         writtenRowsPointer, writtenRowCount, sinksPointer},
         rewriter);
   }
 };

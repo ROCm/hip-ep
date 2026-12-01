@@ -30,7 +30,7 @@ int wrap_token_major_gqa(RuntimeState *state, const float *query,
                          int64_t headDimension, int64_t maskBatchCount,
                          int64_t maskQueryTokens, int64_t outputQueryTokens,
                          float scale, const void *writtenRows,
-                         int64_t writtenRowCount) {
+                         int64_t writtenRowCount, const void *sinks) {
   return flagFailure(state, [&]() -> int {
     if (!state || !query || !keyCache || !valueCache || !mask || !output ||
         (writtenRows == nullptr) != (writtenRowCount == 0)) {
@@ -92,6 +92,7 @@ int wrap_token_major_gqa(RuntimeState *state, const float *query,
         stream, query, keyCache, valueCache, mask, output, batchCount,
         queryTokens, queryHeads, kvHeads, cacheCapacity,
         static_cast<const int64_t *>(writtenRows), writtenRowCount,
-        headDimension, maskBatchCount, scale, scratch, scratchBytes);
+        headDimension, maskBatchCount, scale, static_cast<const float *>(sinks),
+        scratch, scratchBytes);
   }());
 }
