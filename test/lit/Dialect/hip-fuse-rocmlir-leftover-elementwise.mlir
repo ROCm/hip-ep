@@ -409,6 +409,75 @@ func.func @main_graph(%ctx: !hip.context, %x: tensor<1x4x32x32xf16>)
 
 // -----
 
+// An interior transpose, which reads a value the module computes and which
+// other module ops read, runs as a HIP transpose between two kernels: the ops
+// before it and the ops after it.
+
+// CHECK-LABEL: func.func @mlir_{{[a-z0-9_]+}}
+// CHECK-SAME: attributes {rock.elementwise, rock.kernel}
+// CHECK-NOT: hip.transpose
+// CHECK: return
+// CHECK-LABEL: func.func @mlir_{{[a-z0-9_]+}}
+// CHECK-SAME: attributes {rock.elementwise, rock.kernel}
+// CHECK-NOT: hip.transpose
+// CHECK: return
+// CHECK-LABEL: func.func @main_graph
+// CHECK: %[[A:.*]] = hip.rocmlir({{.*}}) @mlir_{{[a-z0-9_]+}}
+// CHECK-SAME: : tensor<1x64x8x8xf16>
+// CHECK: %[[T:.*]] = hip.transpose({{.*}}) ins(%[[A]] :
+// CHECK: %[[B:.*]] = hip.rocmlir({{.*}}) @mlir_{{[a-z0-9_]+}} ins(%[[T]] :
+// CHECK: return %[[B]]
+
+func.func @main_graph(%ctx: !hip.context, %x: tensor<1x64x8x8xf16>,
+                      %y: tensor<1x64x8x8xf16>) -> tensor<1x8x8x64xf16> {
+  %ae = tensor.empty() : tensor<1x64x8x8xf16>
+  %a = hip.add(%ctx) ins(%x, %y : tensor<1x64x8x8xf16>, tensor<1x64x8x8xf16>)
+      outs(%ae : tensor<1x64x8x8xf16>) -> tensor<1x64x8x8xf16>
+  %ne = tensor.empty() : tensor<1x64x8x8xf16>
+  %n = hip.neg(%ctx) ins(%a : tensor<1x64x8x8xf16>)
+      outs(%ne : tensor<1x64x8x8xf16>) : tensor<1x64x8x8xf16>
+  %te = tensor.empty() : tensor<1x8x8x64xf16>
+  %t = hip.transpose(%ctx) ins(%n : tensor<1x64x8x8xf16>)
+      outs(%te : tensor<1x8x8x64xf16>) {perm = [0, 2, 3, 1]} : tensor<1x8x8x64xf16>
+  %me = tensor.empty() : tensor<1x8x8x64xf16>
+  %m = hip.mul(%ctx) ins(%t, %t : tensor<1x8x8x64xf16>, tensor<1x8x8x64xf16>)
+      outs(%me : tensor<1x8x8x64xf16>) -> tensor<1x8x8x64xf16>
+  %qe = tensor.empty() : tensor<1x8x8x64xf16>
+  %q = hip.neg(%ctx) ins(%m : tensor<1x8x8x64xf16>)
+      outs(%qe : tensor<1x8x8x64xf16>) : tensor<1x8x8x64xf16>
+  return %q : tensor<1x8x8x64xf16>
+}
+
+// -----
+
+// A normalization prologue: a mean subtract over NCHW, a transpose to NHWC
+// that the graph also reads, and its square. Each side of the interior
+// transpose is one op that saves no launch, so all three run as HIP ops.
+
+// CHECK-LABEL: func.func @main_graph
+// CHECK-NOT: hip.rocmlir
+// CHECK: %[[S:.*]] = hip.sub({{.*}}) ins(%{{.*}}, %{{.*}} : tensor<1x64x8x8xf16>, tensor<1x1x8x8xf16>)
+// CHECK: %[[T:.*]] = hip.transpose({{.*}}) ins(%[[S]] :
+// CHECK: %[[M:.*]] = hip.mul({{.*}}) ins(%[[T]], %[[T]] :
+// CHECK: return %[[T]], %[[M]]
+
+func.func @main_graph(%ctx: !hip.context, %x: tensor<1x64x8x8xf16>,
+                      %mean: tensor<1x1x8x8xf16>)
+    -> (tensor<1x8x8x64xf16>, tensor<1x8x8x64xf16>) {
+  %se = tensor.empty() : tensor<1x64x8x8xf16>
+  %s = hip.sub(%ctx) ins(%x, %mean : tensor<1x64x8x8xf16>, tensor<1x1x8x8xf16>)
+      outs(%se : tensor<1x64x8x8xf16>) : tensor<1x64x8x8xf16>
+  %te = tensor.empty() : tensor<1x8x8x64xf16>
+  %t = hip.transpose(%ctx) ins(%s : tensor<1x64x8x8xf16>)
+      outs(%te : tensor<1x8x8x64xf16>) {perm = [0, 2, 3, 1]} : tensor<1x8x8x64xf16>
+  %me = tensor.empty() : tensor<1x8x8x64xf16>
+  %m = hip.mul(%ctx) ins(%t, %t : tensor<1x8x8x64xf16>, tensor<1x8x8x64xf16>)
+      outs(%me : tensor<1x8x8x64xf16>) -> tensor<1x8x8x64xf16>
+  return %t, %m : tensor<1x8x8x64xf16>, tensor<1x8x8x64xf16>
+}
+
+// -----
+
 // The transpose reads a reshape that another module op also reads. It leaves
 // the kernel with its own copy of the reshape, and the kernel keeps the other.
 
