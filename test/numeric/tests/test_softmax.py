@@ -21,10 +21,9 @@ from __future__ import annotations
 import ml_dtypes
 import numpy as np
 import pytest
-from onnx import helper
-
 from framework.comparator import compare_outputs
 from framework.onnx_utils import make_model_from_nodes, np_to_onnx_type
+from onnx import helper
 
 # (atol, rtol) per storage type; outputs are probabilities in [0, 1].
 TOLERANCE = {
@@ -65,13 +64,13 @@ BOUNDARY_COLS = [
 ]
 
 
-def _make_softmax_model(shape, dtype, axis=None):
+def _make_softmax_model(shape, dtype, axis=None, opset=17):
     onnx_type = np_to_onnx_type(dtype)
     x_info = helper.make_tensor_value_info("x", onnx_type, shape)
     y_info = helper.make_tensor_value_info("y", onnx_type, shape)
     attrs = {} if axis is None else {"axis": axis}
     node = helper.make_node("Softmax", ["x"], ["y"], **attrs)
-    return make_model_from_nodes([node], [x_info], [y_info], opset=17)
+    return make_model_from_nodes([node], [x_info], [y_info], opset=opset)
 
 
 def _softmax_ref(x, axis=-1):
@@ -224,6 +223,79 @@ class TestSoftmax:
         x = _random_input(shape, np.float16, seed=len(shape))
         _run_and_compare(model_runner, x, model_axis=axis)
 
+    @pytest.mark.parametrize("opset", [11, 13, 24])
+    @pytest.mark.parametrize("dtype", [np.float16, np.float32])
+    @pytest.mark.parametrize(
+        "shape,axis",
+        [([2, 3, 2, 1], 2), ([2, 3, 2, 1], -2), ([7, 1, 1], 0)],
+    )
+    def test_trailing_singletons(self, model_runner, shape, axis, dtype, opset):
+        x = _random_input(shape, dtype, seed=opset)
+        model = _make_softmax_model(shape, dtype, axis, opset)
+        actual = model_runner.backend.run(_persist(model_runner, model), [x])[0]
+        assert actual.shape == x.shape
+        assert actual.dtype == x.dtype
+        atol, rtol = TOLERANCE[dtype]
+        compare_outputs(
+            [actual.astype(np.float32)],
+            [_softmax_ref(x, axis).astype(np.float32)],
+            atol=atol,
+            rtol=rtol,
+        )
+
+    @pytest.mark.parametrize("opset", [11, 13, 24])
+    def test_trailing_singletons_repeated_dynamic_shapes(self, model_runner, opset):
+        model = _make_softmax_model(["B", "S", "N", 1], np.float32, 2, opset)
+        session = model_runner.backend.create_session(_persist(model_runner, model))
+        for seed, shape in enumerate([(1, 16, 2, 1), (2, 17, 3, 1), (1, 16, 2, 1)]):
+            x = _random_input(shape, np.float32, seed=seed)
+            actual = session.run(None, {"x": x})[0]
+            assert actual.shape == x.shape
+            assert actual.dtype == x.dtype
+            compare_outputs(
+                [actual], [_softmax_ref(x, 2).astype(np.float32)], atol=1e-6, rtol=1e-4
+            )
+
+    @pytest.mark.parametrize("opset", [11, 13, 24])
+    def test_schema_default_axis(self, model_runner, opset):
+        x = _random_input([2, 3, 1], np.float32, seed=opset)
+        model = _make_softmax_model(list(x.shape), np.float32, opset=opset)
+        actual = model_runner.backend.run(_persist(model_runner, model), [x])[0]
+        axis = 1 if opset < 13 else -1
+        compare_outputs(
+            [actual], [_softmax_ref(x, axis).astype(np.float32)], atol=1e-6, rtol=1e-4
+        )
+
+    @pytest.mark.parametrize("opset", [13, 24])
+    @pytest.mark.parametrize("axis", [2, -2])
+    @pytest.mark.parametrize("dtype", [np.float16, np.float32])
+    def test_non_last_axis_repeated_dynamic_shapes(
+        self, model_runner, opset, axis, dtype
+    ):
+        model = _make_softmax_model(["B", "S", "C", "D"], dtype, axis, opset)
+        session = model_runner.backend.create_session(_persist(model_runner, model))
+        for seed, shape in enumerate([(1, 16, 2, 4), (2, 17, 3, 3), (1, 16, 2, 4)]):
+            x = _random_input(shape, dtype, seed=seed)
+            actual = session.run(None, {"x": x})[0]
+            assert actual.shape == x.shape
+            assert actual.dtype == x.dtype
+            atol, rtol = TOLERANCE[dtype]
+            compare_outputs(
+                [actual.astype(np.float32)],
+                [_softmax_ref(x, axis).astype(np.float32)],
+                atol=atol,
+                rtol=rtol,
+            )
+
+    @pytest.mark.parametrize("opset", [13, 24])
+    def test_non_last_axis_zero(self, model_runner, opset):
+        x = _random_input([3, 4, 5], np.float32, seed=opset)
+        model = _make_softmax_model(list(x.shape), np.float32, 0, opset)
+        actual = model_runner.backend.run(_persist(model_runner, model), [x])[0]
+        compare_outputs(
+            [actual], [_softmax_ref(x, 0).astype(np.float32)], atol=1e-6, rtol=1e-4
+        )
+
     def test_fully_masked_row(self, model_runner):
         # A row of -inf has no defined softmax; the result is NaN, the same as
         # an fp32 reference. The other rows must be unaffected.
@@ -235,14 +307,14 @@ class TestSoftmax:
         ref = _softmax_ref(x[[0, 2]]).astype(np.float32)
         compare_outputs([y[[0, 2]]], [ref], atol=1e-6, rtol=1e-4)
 
-    def test_non_last_axis_not_claimed(self, model_runner, monkeypatch):
-        # The kernel normalizes the last axis only. A non-last axis must not
-        # compile for the GPU; with CPU fallback disabled the session then
+    def test_old_non_last_axis_not_claimed(self, model_runner, monkeypatch):
+        # Older schemas flatten from axis. They must not use the newer
+        # single-axis transpose path; with CPU fallback disabled the session
         # fails instead of returning a last-axis softmax. Strict mode would
         # abort the process on that compile failure, so it is cleared here.
         monkeypatch.delenv("HIPDNN_EP_STRICT", raising=False)
         x = _random_input([2, 3, 64], np.float32, seed=11)
-        model = _make_softmax_model(list(x.shape), np.float32, 1)
+        model = _make_softmax_model(list(x.shape), np.float32, 1, opset=11)
         with pytest.raises(
             Exception, match="(?i)fallback|no execution provider|assign"
         ):
