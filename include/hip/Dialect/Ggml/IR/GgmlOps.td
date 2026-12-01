@@ -130,6 +130,28 @@ def Ggml_MulMatOp : Ggml_Op<"mul_mat", [Pure]> {
   ];
 }
 
+def Ggml_MulMatIdOp : Ggml_Op<"mul_mat_id", [Pure]> {
+  let summary = "Indirect matrix multiplication selected by expert IDs";
+  let description = [{
+    A mixture of experts' products: each route of each token by the matrix of
+    the expert `expert_ids` chose for it (weights [K, N, experts],
+    activations [K, routes, tokens], ids [selected, tokens] in GGML's order).
+  }];
+  let arguments = (ins
+    AnyRankedTensor:$weights,
+    AnyRankedTensor:$activations,
+    AnyRankedTensor:$expert_ids
+  );
+  let results = (outs AnyRankedTensor:$result);
+  // What GGML asserts of its operands, said where the two were captured
+  // equal.
+  let extraClassDeclaration = [{
+    void constrainOperands(::mlir::ggml::ShapeConstraints &constraints);
+  }];
+
+  let ggmlOperation = "MUL_MAT_ID";
+}
+
 def Ggml_AddOp : Ggml_BinaryTensorOp<"add"> {
   let summary = "Add tensors using GGML repeat semantics";
 
