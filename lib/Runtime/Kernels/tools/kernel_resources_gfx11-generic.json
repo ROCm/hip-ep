@@ -1022,6 +1022,10 @@
 "gemm_wmma_kernel":{
 "_Z21gemm_wmma_fp16_kernelILi2ELi4EEvPKDF16_S1_PDF16_iii":[146,0,0,6,1538,0,0]
 },
+"gemv_f32_kernel":{
+"_Z18gemv_f32_nk_kernelILb0EEvPKfS1_Pfi":[9,0,0,16,118,2,32],
+"_Z18gemv_f32_nk_kernelILb1EEvPKfS1_Pfi":[15,0,0,16,129,2,32]
+},
 "global_pool_kernel":{
 "_ZN12_GLOBAL__N_118global_pool_kernelI12hip_bfloat16Li0EEEvPKT_PS2_xxi":[7,0,0,16,138,3,12],
 "_ZN12_GLOBAL__N_118global_pool_kernelI12hip_bfloat16Li1EEEvPKT_PS2_xxi":[7,0,0,16,117,3,12],
