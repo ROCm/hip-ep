@@ -146,6 +146,7 @@ add_library(OnnxToHip STATIC
   ClipConversion.cpp
   HardSigmoidConversion.cpp
   EluConversion.cpp
+  SoftmaxAxisConversion.cpp
 )
 
 add_dependencies(OnnxToHip
