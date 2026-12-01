@@ -1,6 +1,6 @@
 {
   "state": "performance_complete_quality_not_started",
-  "observed_utc": "2026-12-01T12:44:53.459440+00:00",
+  "observed_utc": "2026-12-01T13:05:03.581974+00:00",
   "main_sha": "fb920e3822f7782c630ab45ebf8ff6ca53f528f5",
   "merge_head": "e61143f2e931620c665d15b74d9d3d4d2a454ffb",
   "configure": {
@@ -13,7 +13,7 @@
     "returncode": 0,
     "elapsed_seconds": 2213.0589787960052
   },
-  "native_driver_cpu_tests_passed": 5,
+  "native_driver_cpu_tests_passed": 9,
   "historical_driver_cpu_tests_passed": 3,
   "compiler_lit_passed": 792,
   "compiler_lit_unsupported": 19,

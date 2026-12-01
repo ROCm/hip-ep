@@ -324,7 +324,13 @@ class Engine:
         decode = time.perf_counter() - decode_begin
         sequence = np.asarray(gen.get_sequence(0)).copy()
         assert np.array_equal(sequence[: len(ids)], ids)
-        assert sequence[len(ids) :].tolist() == tokens
+        # Native AMDGPU uses CPU greedy search, which does not append the EOS
+        # that marks the entire batch done. GetNextTokens still exposes it.
+        assert sequence[len(ids) :].tolist() == tokens or (
+            tokens[-1] in self.eos
+            and gen.is_done()
+            and sequence[len(ids) :].tolist() == tokens[:-1]
+        )
         result = dict(
             prompt_sha256=text_sha(prompt),
             prompt_tokens=len(ids),

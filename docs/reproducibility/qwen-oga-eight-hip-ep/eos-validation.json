@@ -1,0 +1,89 @@
+{
+  "state": "passed",
+  "arms": {
+    "Original": {
+      "receipt": {
+        "state": "passed",
+        "variant": "Original",
+        "rows": [
+          {
+            "control": "forced_native_eos_readback",
+            "eos_token_id": 248044,
+            "prompt_tokens": 4,
+            "emitted_tokens": 1,
+            "native_sequence_tokens": 4,
+            "terminal_eos_omitted_from_sequence": true,
+            "passed": true
+          },
+          {
+            "control": "forced_native_eos_readback",
+            "eos_token_id": 248046,
+            "prompt_tokens": 4,
+            "emitted_tokens": 1,
+            "native_sequence_tokens": 4,
+            "terminal_eos_omitted_from_sequence": true,
+            "passed": true
+          },
+          {
+            "control": "failed_pilot_final_replay",
+            "id": "66f0ed5a821e116aacb265ab",
+            "reasoning_source_sha256": "0070e441752bb12736d69b214e187e96e6b8a0ab9ffa1b596489755828add66c",
+            "prompt_sha256": "09471c18c895a699abbcdc8cc23d0ba59977b42c9f1f55fbd9375cebb9e707ee",
+            "prompt_tokens": 4462,
+            "output_tokens": 8,
+            "stopped_on_eos": true,
+            "passed": true,
+            "local_row_sha256": "7c948195e135ffdeec61b9a5ed54dc8c07ec6bc783fc308f89376629c944dd46"
+          }
+        ],
+        "build_proof_sha256": "2f103eb6d2c02b4565a306a6406babffd803154f8aa6de6f12d40d69dc236c7b",
+        "engine_source_sha256": "676b34860e34f0a2a0c2f245875524718917d5ad8ff1a1d16628ef6e140d4b84",
+        "control_source_sha256": "1d24352f2680306517d7bcbc91a081292e9d7d9c9735014c9a0bd0c6a707606f",
+        "source_contract": "Pinned GenAI AMDGPU CreateGreedy delegates to CPU; SelectTop skips sequence append after SetNextToken marks batch done",
+        "model_and_runtime_unchanged": true
+      },
+      "receipt_sha256": "e39c6058640ae906ccf077abf3450ed238083f7212d016fb9f0bbe2e0c49279e",
+      "preflight_sha256": "5c13e96fa116030eb0e2f6be88c1c8358bba4e0fafd0bbf0025370e147fc046b",
+      "elapsed_seconds": 38.067609786987305
+    },
+    "Eight": {
+      "receipt": {
+        "state": "passed",
+        "variant": "Eight",
+        "rows": [
+          {
+            "control": "forced_native_eos_readback",
+            "eos_token_id": 248044,
+            "prompt_tokens": 4,
+            "emitted_tokens": 1,
+            "native_sequence_tokens": 4,
+            "terminal_eos_omitted_from_sequence": true,
+            "passed": true
+          },
+          {
+            "control": "forced_native_eos_readback",
+            "eos_token_id": 248046,
+            "prompt_tokens": 4,
+            "emitted_tokens": 1,
+            "native_sequence_tokens": 4,
+            "terminal_eos_omitted_from_sequence": true,
+            "passed": true
+          }
+        ],
+        "build_proof_sha256": "2f103eb6d2c02b4565a306a6406babffd803154f8aa6de6f12d40d69dc236c7b",
+        "engine_source_sha256": "676b34860e34f0a2a0c2f245875524718917d5ad8ff1a1d16628ef6e140d4b84",
+        "control_source_sha256": "1d24352f2680306517d7bcbc91a081292e9d7d9c9735014c9a0bd0c6a707606f",
+        "source_contract": "Pinned GenAI AMDGPU CreateGreedy delegates to CPU; SelectTop skips sequence append after SetNextToken marks batch done",
+        "model_and_runtime_unchanged": true
+      },
+      "receipt_sha256": "54a28c4d905be42d6eb26ddb81b68c9c4ce0b3a4d3e7388c0e5010f0fea7067c",
+      "preflight_sha256": "55725e4e39f6f218c6e1d233f8f410178886516ee64f156f50f41a6260604d09",
+      "elapsed_seconds": 27.055761098861694
+    }
+  },
+  "build_proof_sha256": "2f103eb6d2c02b4565a306a6406babffd803154f8aa6de6f12d40d69dc236c7b",
+  "source_contract_files_sha256": {
+    "search.cpp": "8ac861aaf4c27f6deae11f6322c6a3afd2a36fa5c4e74e7c92014bee1c63037d",
+    "ep/amdgpu/interface.cpp": "80719a5ab2dd0a2878b59296a82737442cc912574edfff7bd6b5541769853126"
+  }
+}

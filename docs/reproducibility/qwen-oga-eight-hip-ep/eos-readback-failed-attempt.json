@@ -1,0 +1,25 @@
+{
+  "state": "preserved_before_readback_validation_fix",
+  "source_engine_sha256": "8e9b6f963d9b318a01c5e377baa17a5691dfbfb43d5d25c80a3fc969646b3f49",
+  "condition": "Terminal EOS may be emitted by GetNextTokens without entering GetSequence in native AMDGPU CPU greedy search",
+  "scored_cases_started": false,
+  "performance_unchanged": true,
+  "files_sha256": {
+    "campaign.json": "6cd1eff73c2a7a35211a68bf6ec4ce5d8e710be6352607967362fb29cf01b199",
+    "current.json": "91fd1c19c6cbdfb1547f1002c0c23641ad3b47e98087ee15467a1f2c349861c6",
+    "Original-preflight.json": "1d496b31799134d5a2c7371ca1bc553f9fb0993252dadeca38c4d116b326ac6c",
+    "Original.log": "ff70b5f6283b3410077f331345dbf235a76f20cf0b3488cdcd923f41c4001eb3",
+    "results/Original/pilot/66f0ed5a821e116aacb265ab/reasoning.json": "0070e441752bb12736d69b214e187e96e6b8a0ab9ffa1b596489755828add66c",
+    "pilots/Original/engine.json": "6aff3500e776fe441e81dfa8d6b940abab47808faefbc2bd848656d4f385dd5a",
+    "pilots/Original/receipt.json": "f0f861680b651b5999eadb84a84b4524ebac62dbc469bb31df096bf9178c9c53",
+    "pilots/Original/model/.gitattributes": "f53736fecc0397177c0df9d0e655a4f2ecd51b4df280dc9b6995663c341ffe3a",
+    "pilots/Original/model/chat_template.jinja": "27dd380a2dd2cd6d7c9645609395c886aa8fcce4ac08c6d1c943c209ba5701bc",
+    "pilots/Original/model/config.json": "bbfc9a2934e1cae485e88789748ae5d8ecfe2e0cb88b4e5ffdfab99f806b6aba",
+    "pilots/Original/model/genai_config.json": "ef24cc19fca67dc96a6ba7bc32fa06b2e8f77ef3f8e196b88d6bff3ef0c1f859",
+    "pilots/Original/model/generation_config.json": "b3efcd7b58f605fc7f42fcb69d26dbcfa31e6858b90ce8078f2597524d463a63",
+    "pilots/Original/model/processor_config.json": "1a234febb152d8efb9ee1489d562f72ed5af6b451213111cc2f0ed695f425169",
+    "pilots/Original/model/README.md": "7d9e93bd2522e1d76cc2556c63a3b75a4d5f5c4856699c1da16f7c3d0859804f",
+    "pilots/Original/model/tokenizer.json": "6f57b7081304082fec953d5087f68107c261685f3d73f816233acffb088f8268",
+    "pilots/Original/model/tokenizer_config.json": "3248af4991a821494d21aa4edaec4a858d16f0839c24c852a570833f23f6f714"
+  }
+}

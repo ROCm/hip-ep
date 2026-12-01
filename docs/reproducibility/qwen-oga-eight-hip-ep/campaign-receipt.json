@@ -729,11 +729,70 @@
       "elapsed_seconds": 219.31186151504517,
       "receipt_path": "C:\\Users\\rajeevp\\claude-projects\\hip-ep\\_local\\qwen-oga-current-main\\capacity\\Original\\receipt.json",
       "receipt_sha256": "69e74409684494e32a764f72782e80a873423e46d2d86933ee07cfa5398815e8"
+    },
+    "capacity-Eight": {
+      "state": "complete",
+      "pid": 51312,
+      "command": [
+        "C:\\Users\\rajeevp\\claude-projects\\hip-ep\\_local\\qwen-oga-current-main\\venv\\Scripts\\python.exe",
+        "C:\\Users\\rajeevp\\claude-projects\\hip-ep\\scripts\\qwen_oga_qsa\\worker.py",
+        "--kind",
+        "capacity",
+        "--variant",
+        "Eight",
+        "--output",
+        "C:\\Users\\rajeevp\\claude-projects\\hip-ep\\_local\\qwen-oga-current-main\\capacity\\Eight"
+      ],
+      "output": "C:\\Users\\rajeevp\\claude-projects\\hip-ep\\_local\\qwen-oga-current-main\\capacity\\Eight",
+      "started_unix": 1796129052.2651346,
+      "preflight_sha256": "df8b4748d695e84d32f1062ae61e2fc95deac5a44080df7f460043102256dc22",
+      "minimum_available_ram_bytes": 4294967296,
+      "build_proof_sha256": "2f103eb6d2c02b4565a306a6406babffd803154f8aa6de6f12d40d69dc236c7b",
+      "critical_source_sha256": {
+        "protocol.py": "c1441125d9b6901d27cafd16466e377ede557a86d9671e0d77ddda326aeec859",
+        "engine.py": "8e9b6f963d9b318a01c5e377baa17a5691dfbfb43d5d25c80a3fc969646b3f49",
+        "qualify.py": "099e9cff95543b3e270077a1538ef131a76374bcda44e703232f14c94fa79983",
+        "validate_append_numpy.py": "6744e514408ab4af0eaf4f8daf37480c7a60f029731232db7af30f3f43163ba1",
+        "worker.py": "0f79c763df6af2b29ff9928c4309c96c4e4985f214dfc5aea337b77d47d3641f"
+      },
+      "returncode": 0,
+      "elapsed_seconds": 228.30338954925537,
+      "receipt_path": "C:\\Users\\rajeevp\\claude-projects\\hip-ep\\_local\\qwen-oga-current-main\\capacity\\Eight\\receipt.json",
+      "receipt_sha256": "fc7405fb6a0f8f88e095354124307e6633f68c45dee5f7527eb6d57b36b42d92"
+    },
+    "pilot-Original": {
+      "state": "failed",
+      "pid": 13724,
+      "command": [
+        "C:\\Users\\rajeevp\\claude-projects\\hip-ep\\_local\\qwen-oga-current-main\\venv\\Scripts\\python.exe",
+        "C:\\Users\\rajeevp\\claude-projects\\hip-ep\\scripts\\qwen_oga_qsa\\worker.py",
+        "--kind",
+        "pilot",
+        "--variant",
+        "Original",
+        "--output",
+        "C:\\Users\\rajeevp\\claude-projects\\hip-ep\\_local\\qwen-oga-current-main\\pilots\\Original"
+      ],
+      "output": "C:\\Users\\rajeevp\\claude-projects\\hip-ep\\_local\\qwen-oga-current-main\\pilots\\Original",
+      "started_unix": 1796129286.4657388,
+      "preflight_sha256": "1d496b31799134d5a2c7371ca1bc553f9fb0993252dadeca38c4d116b326ac6c",
+      "minimum_available_ram_bytes": 4294967296,
+      "build_proof_sha256": "2f103eb6d2c02b4565a306a6406babffd803154f8aa6de6f12d40d69dc236c7b",
+      "critical_source_sha256": {
+        "protocol.py": "c1441125d9b6901d27cafd16466e377ede557a86d9671e0d77ddda326aeec859",
+        "engine.py": "8e9b6f963d9b318a01c5e377baa17a5691dfbfb43d5d25c80a3fc969646b3f49",
+        "qualify.py": "099e9cff95543b3e270077a1538ef131a76374bcda44e703232f14c94fa79983",
+        "validate_append_numpy.py": "6744e514408ab4af0eaf4f8daf37480c7a60f029731232db7af30f3f43163ba1",
+        "worker.py": "0f79c763df6af2b29ff9928c4309c96c4e4985f214dfc5aea337b77d47d3641f"
+      },
+      "returncode": 1,
+      "elapsed_seconds": 446.670556306839
     }
   },
-  "updated_unix": 1796124682.3633115,
+  "updated_unix": 1796129733.1451905,
   "prior_conditions": [
-    "append-kernel exited 1; preserved C:\\Users\\rajeevp\\claude-projects\\hip-ep\\_local\\qwen-oga-current-main\\append-validation.json"
+    "append-kernel exited 1; preserved C:\\Users\\rajeevp\\claude-projects\\hip-ep\\_local\\qwen-oga-current-main\\append-validation.json",
+    "pilot-Original exited 1; preserved C:\\Users\\rajeevp\\claude-projects\\hip-ep\\_local\\qwen-oga-current-main\\pilots\\Original"
   ],
   "performance_finished_unix": 1796128806.7128234
 }

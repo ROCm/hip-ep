@@ -59,7 +59,10 @@ class Generator:
 
     def get_sequence(self, index):
         assert index == 0
-        return np.asarray(self.prompt + self.tokens, np.int32)
+        tokens = self.tokens
+        if getattr(self, "omit_terminal_eos", False) and self.is_done():
+            tokens = tokens[:-1]
+        return np.asarray(self.prompt + tokens, np.int32)
 
     def get_output(self, name):
         assert name == "logits"
@@ -93,8 +96,12 @@ def engine(sequence, prompt_length=2053):
     "tokens,limit,expected",
     [([3, 2, 7], 3, [3, 2]), ([3, 4, 5], 3, [3, 4, 5]), ([2, 9], 2, [2])],
 )
-def test_native_eos_and_caps_without_extra_forward(tokens, limit, expected):
+@pytest.mark.parametrize("omit_terminal_eos", [False, True])
+def test_native_eos_and_caps_without_extra_forward(
+    tokens, limit, expected, omit_terminal_eos
+):
     instance, gen = engine(tokens)
+    gen.omit_terminal_eos = omit_terminal_eos
     row = instance.generate("fixture", limit)
     assert row["output_token_ids"] == expected
     assert gen.forwards == row["decode_model_forwards"] == len(expected) - 1
@@ -103,6 +110,13 @@ def test_native_eos_and_caps_without_extra_forward(tokens, limit, expected):
     assert (
         row["pruning_exposure"]["decode_forward_query_positions"] == len(expected) - 1
     )
+
+
+def test_missing_non_eos_token_is_still_rejected():
+    instance, gen = engine([3, 4])
+    gen.get_sequence = lambda index: np.asarray(gen.prompt + gen.tokens[:-1], np.int32)
+    with pytest.raises(AssertionError):
+        instance.generate("fixture", 2)
 
 
 def test_perf_128_emissions_are_127_logical_decode_steps(monkeypatch):

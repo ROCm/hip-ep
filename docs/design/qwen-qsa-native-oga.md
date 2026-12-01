@@ -20,6 +20,16 @@ and the [current-main progress/provenance packet](../reproducibility/qwen-oga-cu
 TurboQuant is a methodology reference only. Only Qwen Eight has this native OGA
 integration; OLMo/Llama retain their historical direct-ORT paths.
 
+The first unscored CoT final stage exposed native EOS readback behavior: the
+AMDGPU CPU greedy sampler exposes terminal EOS through `GetNextTokens` but
+omits it from `GetSequence`. The driver now accepts only that exact terminal-EOS
+omission. Nine CPU regressions, both EOS IDs in both native arms and a replay of
+the failed natural final stage passed. An AST audit proves that this changes
+only the post-generation assertion, leaving the measured performance path,
+shipping model, kernels and native lifecycle unchanged. The failed attempt and
+both source snapshots are retained in the results packet. No scored cases had
+started; the corrected pilots restart with one driver identity.
+
 The validation details below belong to the preceding build, preserved in the
 [revision-specific audit](../reproducibility/qwen-oga-integration-audit/README.md).
 Its queue stopped after the active worker finished cleanly; no quality ran on

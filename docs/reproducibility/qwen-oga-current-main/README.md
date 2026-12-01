@@ -12,7 +12,7 @@ that dated snapshot. New driver/setup work follows on the same branch.
 The isolated build uses main's LLVM 24 pin, ROCm 7.16.26375, ORT 1.31.0 and
 GenAI fork revision `5431cbd3129c60a882a1e19c942159735f10d287`, without extra
 patches. The build/install and compiler suite passed: **792 passed, 19 unsupported**.
-Five native-driver CPU tests, three historical-driver CPU tests, eight independent
+Nine native-driver CPU tests, three historical-driver CPU tests, eight independent
 CPU-oracle fixtures and all 36 native prompt/token checks also passed.
 Native OGA qualification passed for both Original and Eight, with exact full-support
 logits, lifecycle/cache/EOS checks and active pruning. The independent native HIP

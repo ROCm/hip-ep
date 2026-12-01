@@ -85,9 +85,26 @@ def main():
                 assert prior["build_proof_sha256"] == sha(WORK / "build-proof.json"), (
                     "Preserve prior results after a build change; start an isolated campaign"
                 )
-                assert prior["critical_source_sha256"] == critical_sources, (
-                    "Generation source changed; preserve prior campaign"
-                )
+                if prior["critical_source_sha256"] != critical_sources:
+                    fix = load(WORK / "generation-readback-fix.json")
+                    old_sources = prior["critical_source_sha256"]
+                    assert (
+                        fix["state"] == "passed"
+                        and fix["only_post_generation_sequence_assertion_changed"]
+                        and fix["build_proof_sha256"] == sha(WORK / "build-proof.json")
+                        and fix["old_engine_sha256"] == old_sources["engine.py"]
+                        and fix["new_engine_sha256"] == critical_sources["engine.py"]
+                        and all(
+                            old_sources[k] == v
+                            for k, v in critical_sources.items()
+                            if k != "engine.py"
+                        )
+                        and fix["eos_control_sha256"]
+                        == sha(WORK / "eos-validation.json")
+                        and load(WORK / "eos-validation.json")["state"] == "passed"
+                    ), (
+                        "Generation changed beyond the independently qualified EOS readback assertion"
+                    )
                 return load(prior["receipt_path"])
             assert not output.exists(), (
                 f"Preserve failed attempt {output}; choose a fresh attempt after investigating"
@@ -293,7 +310,7 @@ def main():
                         output,
                         timeout=1800,
                     )
-        campaign["performance_finished_unix"] = time.time()
+        campaign.setdefault("performance_finished_unix", time.time())
         save(WORK / "campaign.json", campaign)
         subprocess.run(
             [sys.executable, driver / "report.py", "--performance-only"],

@@ -1,0 +1,14 @@
+{
+  "state": "passed",
+  "only_post_generation_sequence_assertion_changed": true,
+  "old_engine_sha256": "8e9b6f963d9b318a01c5e377baa17a5691dfbfb43d5d25c80a3fc969646b3f49",
+  "new_engine_sha256": "676b34860e34f0a2a0c2f245875524718917d5ad8ff1a1d16628ef6e140d4b84",
+  "build_proof_sha256": "2f103eb6d2c02b4565a306a6406babffd803154f8aa6de6f12d40d69dc236c7b",
+  "eos_control_sha256": "914acaea356aec830490b15a5c8e72a8e5204049d69b2dec25f313f283e3bedf",
+  "ast_validation": "Entire engine module equal after replacing exactly the known old/new terminal sequence assertions with True; no other executable change",
+  "performance_method_unchanged": true,
+  "model_weights_kernels_options_unchanged": true,
+  "failed_attempt": "attempts/eos-sequence-01",
+  "scored_results_discarded": 0,
+  "prior_unscored_reasoning_preserved_but_repeated_for_one_driver_identity": true
+}

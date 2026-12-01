@@ -422,10 +422,26 @@ def main():
         "attention-validation.json",
         "attention-control-boundary.json",
         "native-graph-default-environment.json",
+        "eos-validation.json",
+        "generation-readback-fix.json",
     ]:
         source = WORK / filename
         if source.exists():
             copy_receipt(source, PACKET / filename)
+    frozen_sources = WORK / "frozen-performance-source"
+    if frozen_sources.exists():
+        for source in frozen_sources.glob("*.py"):
+            copy_receipt(
+                source, PACKET / "performance-driver-source" / (source.name + ".txt")
+            )
+    if (WORK / "generation-readback-fix.json").exists():
+        copy_receipt(
+            WORK / "run_eos_controls.py", PACKET / "eos-control-runner-source.py.txt"
+        )
+        copy_receipt(
+            WORK / "attempts/eos-sequence-01/manifest.json",
+            PACKET / "eos-readback-failed-attempt.json",
+        )
     if (WORK / "validate_attention.py").exists():
         copy_receipt(
             WORK / "validate_attention.py", PACKET / "attention-control-source.py.txt"
@@ -580,6 +596,8 @@ def main():
         "Immutable release revision `9b37cf56a001720ba7ce98ff80ea651b02e5931b`; every released file checked against HF LFS SHA256/Git blob identity. Eight node replacements and 32 BF16 selector tensors are verified; other learned initializers/nodes and ordinary graph IO remain unchanged. Native GenAI IndexerCache owns per-Generator BF16 selector history. Native cache reset, append, pending-token flush, EOS, interleaved Generators, full-support comparison and pruning controls are pinned in the qualification receipts.",
         "",
         "Six additional sparse-attention numerical controls compare the measured build with an independent NumPy FP64 causal softmax reference, including the pruning boundary, 64K cache and multi-token append. They ran at an idle request boundary with the supervisor paused; measured calls were unchanged. Receipts and the exact control source are included when available.",
+        "",
+        "Native AMDGPU uses GenAI's CPU greedy sampler: terminal EOS is exposed by GetNextTokens but can be absent from GetSequence. The first unscored final-stage pilot exposed an overly strict driver assertion. Its output is preserved; the corrected assertion accepts only that terminal-EOS omission. Both EOS IDs in both arms and the failed natural final stage were requalified. An AST comparison proves the entire engine is unchanged apart from this post-generation assertion, including the performance path. Performance and quality source snapshots remain separate; no scored outcomes were discarded.",
         "",
         "The released vision graph is retained and unused; strict GPU-only offload applies to executed text embedding/decoder sessions. Source/build/binary identities, API counts, runtime options and local raw hashes are retained in the JSON receipts. See the [integration design](../../design/qwen-qsa-native-oga.md) and [driver](../../../scripts/qwen_oga_qsa/README.md).",
         "",

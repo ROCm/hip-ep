@@ -5,6 +5,7 @@
 """Recompute portable native-OGA aggregates without models, data or GPU access."""
 
 import argparse
+import ast
 import hashlib
 import json
 from pathlib import Path
@@ -94,6 +95,58 @@ def main():
     )
     assert not set(protocol["question_ids"]) & set(protocol["excluded_pilot_ids"])
     perf = load(packet / "performance.json")
+    if (packet / "generation-readback-fix.json").exists():
+        fix = load(packet / "generation-readback-fix.json")
+        eos = load(packet / "eos-validation.json")
+        assert fix["state"] == eos["state"] == "passed"
+        assert fix["only_post_generation_sequence_assertion_changed"]
+        assert (
+            fix["build_proof_sha256"]
+            == eos["build_proof_sha256"]
+            == perf["build_proof_sha256"]
+        )
+        assert fix["eos_control_sha256"] == digest(packet / "eos-validation.json")
+        old_path = packet / "performance-driver-source/engine.py.txt"
+        new_path = packet / "driver-source/engine.py.txt"
+        assert digest(old_path) == fix["old_engine_sha256"]
+        assert digest(new_path) == fix["new_engine_sha256"]
+        tests = [
+            "assert sequence[len(ids):].tolist() == tokens",
+            "assert sequence[len(ids):].tolist() == tokens or (tokens[-1] in self.eos and gen.is_done() and sequence[len(ids):].tolist() == tokens[:-1])",
+        ]
+
+        class NormalizeReadbackAssertion(ast.NodeTransformer):
+            def __init__(self, test):
+                self.expected = ast.dump(ast.parse(test).body[0].test)
+                self.count = 0
+
+            def visit_Assert(self, node):
+                if ast.dump(node.test) == self.expected:
+                    self.count += 1
+                    return ast.Assert(test=ast.Constant(True), msg=None)
+                return self.generic_visit(node)
+
+        normalized = []
+        for path, test in zip([old_path, new_path], tests):
+            normalizer = NormalizeReadbackAssertion(test)
+            normalized.append(
+                ast.dump(normalizer.visit(ast.parse(path.read_text(encoding="utf-8"))))
+            )
+            assert normalizer.count == 1
+        assert normalized[0] == normalized[1]
+        for arm in ["Original", "Eight"]:
+            control = eos["arms"][arm]["receipt"]
+            assert control["state"] == "passed"
+            assert control["engine_source_sha256"] == fix["new_engine_sha256"]
+            forced = [
+                r
+                for r in control["rows"]
+                if r["control"] == "forced_native_eos_readback"
+            ]
+            assert {r["eos_token_id"] for r in forced} == {248044, 248046}
+            assert all(
+                r["passed"] and r["terminal_eos_omitted_from_sequence"] for r in forced
+            )
     if "additional_attention_controls_sha256" in perf:
         attention_path = packet / "attention-validation.json"
         assert digest(attention_path) == perf["additional_attention_controls_sha256"]
