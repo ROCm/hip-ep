@@ -394,3 +394,44 @@ class TestConvInteger:
         )
         actual, expected = model_runner.run_sample(model, [x])
         compare_outputs(actual, expected, atol=0, rtol=0)
+
+    def test_dequant_epilogue_rounds_like_cpu(self, model_runner):
+        # ConvInteger -> Cast -> Mul(scale) -> Add(bias) -> Relu, as a quantized
+        # network dequantizes every layer. Mul and Add each round (ONNX); an FMA
+        # of the two rounds about a quarter of these outputs to the neighbouring
+        # float, which a following DynamicQuantizeLinear can turn into a
+        # different step. The rocMLIR kernel must not contract them.
+        rng = np.random.default_rng(1320)
+        x = rng.integers(0, 256, (1, 64, 17, 17), dtype=np.uint8)
+        w = rng.integers(0, 256, (96, 64, 3, 3), dtype=np.uint8)
+        bias = (rng.standard_normal((1, 96, 1, 1)) * 3).astype(np.float32)
+        nodes = [
+            helper.make_node(
+                "ConvInteger",
+                ["x", "w", "x_zp", "w_zp"],
+                ["c"],
+                kernel_shape=[3, 3],
+                strides=[1, 1],
+                pads=[1, 1, 1, 1],
+                dilations=[1, 1],
+                group=1,
+            ),
+            helper.make_node("Cast", ["c"], ["f"], to=TensorProto.FLOAT),
+            helper.make_node("Mul", ["f", "s"], ["m"]),
+            helper.make_node("Add", ["m", "b"], ["a"]),
+            helper.make_node("Relu", ["a"], ["y"]),
+        ]
+        inits = [
+            numpy_helper.from_array(w, "w"),
+            numpy_helper.from_array(np.asarray(0, dtype=np.uint8), "x_zp"),
+            numpy_helper.from_array(np.asarray(117, dtype=np.uint8), "w_zp"),
+            numpy_helper.from_array(np.asarray(0.00731, dtype=np.float32), "s"),
+            numpy_helper.from_array(bias, "b"),
+        ]
+        x_info = helper.make_tensor_value_info("x", TensorProto.UINT8, list(x.shape))
+        y_info = helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 96, 17, 17])
+        model = make_model_from_nodes(
+            nodes, [x_info], [y_info], initializers=inits, opset=13
+        )
+        actual, expected = model_runner.run_sample(model, [x])
+        compare_outputs(actual, expected, atol=0, rtol=0)

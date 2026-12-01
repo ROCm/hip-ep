@@ -37,6 +37,12 @@ bool isTosaLowerableExpand(ExpandOp op);
 inline constexpr llvm::StringLiteral kExactQuantizeAttrName =
     "hip.exact_quantize";
 
+// Unit attribute on an outlined rocMLIR kernel func that must compile with
+// IEEE rounding (no fast-math flags, no FP-op fusion): one that computes the
+// scale or zero point of a kExactQuantizeAttrName quantize.
+inline constexpr llvm::StringLiteral kStrictFloatKernelAttrName =
+    "hip.strict_float";
+
 // A static per-tensor or per-axis hip.quantize_linear (saturating, without
 // kExactQuantizeAttrName) or hip.dequantize_linear. False for any other op.
 bool isTosaLowerableQdq(Operation *op);

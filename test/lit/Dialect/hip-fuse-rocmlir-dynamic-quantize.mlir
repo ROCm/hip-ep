@@ -9,11 +9,12 @@
 // HIP launch per op. Only max(x_max, 0) stays out: the module grows from
 // min(x_min, 0), and the max feeds it from outside. The quantize carries
 // hip.exact_quantize, so it stays on the HIP kernel (which divides by the
-// scale) and reads the scale and zero point from the kernel.
+// scale) and reads the scale and zero point from the kernel, which is marked
+// hip.strict_float (compiled without fast math).
 
 // CHECK-LABEL: func.func @mlir_min_sub_div_equal_where_sub_div_round_min_max_cast_cast_{{[0-9]+}}
 // CHECK-SAME: -> (tensor<1xf32>, tensor<1xui8>)
-// CHECK-SAME: attributes {rock.elementwise, rock.kernel}
+// CHECK-SAME: attributes {hip.strict_float, rock.elementwise, rock.kernel}
 // CHECK-NOT: hip.quantize_linear
 // CHECK: return
 // CHECK-LABEL: func.func @main_graph

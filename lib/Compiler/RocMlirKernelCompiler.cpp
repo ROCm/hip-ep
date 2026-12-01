@@ -8,6 +8,7 @@
 
 #include "hip/Compiler/RocMlirKernelCompiler.h"
 
+#include "hip/Conversion/HipToTosa/HipToTosaLegality.h"
 #include "hip/Dialect/IR/HipDialect.h"
 #include "hip/Dialect/Transforms/Passes.h"
 #include "hip/debug_log.h"
@@ -110,12 +111,14 @@ int64_t perfConfigField(StringRef perf, StringRef name, int64_t fallback) {
 // its arch default. An elementwise kernel has no perfConfig, so it gets the
 // defaults throughout.
 bool buildBackendPipelineFor(OpPassManager &pm, StringRef arch,
-                             StringRef perfConfig, bool elementwise) {
+                             StringRef perfConfig, bool elementwise,
+                             bool strictFloat) {
   RocmDeviceName devName;
   if (arch.empty() || failed(devName.parse(arch)))
     return false;
 
   rock::KernelOptions kOpts;
+  kOpts.disableFastMath = strictFloat;
   if (elementwise)
     rock::buildElementwisePipeline(pm, kOpts);
   else
@@ -151,6 +154,9 @@ bool buildBackendPipelineFor(OpPassManager &pm, StringRef arch,
   bOpts.numCTAs = tOpts.numCTAs;
   bOpts.wavesPerEU =
       static_cast<int>(perfConfigField(perfConfig, "wavesPerEU", 0));
+  // The fast-math flags are one source of mul+add fusion; the backend's own
+  // FP-op fusion (llvm AllowFPOpFusion=Fast) is the other.
+  bOpts.enableFpFusion = !strictFloat;
   rock::buildBackendPipeline(pm, bOpts);
   return true;
 }
@@ -579,13 +585,63 @@ OwningOpRef<ModuleOp> takeRocMlirKernelModule(ModuleOp kernelsModule,
   return single;
 }
 
+// A rock-form kernel that compiles with IEEE rounding instead of rocMLIR's
+// fast-math flags (contract, reassoc, arcp, afn):
+//  - an 8-bit integer convolution or matmul. Its accumulator is exact, and the
+//    f32 epilogue (dequantize multiply, bias add) is re-quantized by the next
+//    layer: an FMA of the multiply and the add rounds about a quarter of the
+//    outputs to the neighbouring float, and some of those flip a quantization
+//    step, which then spreads through the network;
+//  - a kernel the fusion marked kStrictFloatKernelAttrName: it computes the
+//    scale or zero point of an exact (DynamicQuantizeLinear) quantize, which
+//    must divide and round as the reference does.
+static bool detectStrictFloat(ModuleOp kernelModule);
+
+// HIPDNN_EP_ROCMLIR_STRICT_FLOAT=1 / 0 forces strict / fast float for every
+// kernel (diagnosis); unset picks per kernel. HIPDNN_EP_ROCMLIR_VERBOSE logs
+// each strict kernel.
+static bool needsStrictFloat(ModuleOp kernelModule) {
+  std::string force = hip_get_env("HIPDNN_EP_ROCMLIR_STRICT_FLOAT");
+  bool strict = force.empty() ? detectStrictFloat(kernelModule) : force != "0";
+  if (strict && !hip_get_env("HIPDNN_EP_ROCMLIR_VERBOSE").empty())
+    for (auto f : kernelModule.getOps<func::FuncOp>())
+      if (f->hasAttr("rock.kernel"))
+        llvm::errs() << "[rocmlir] strict float: " << f.getSymName() << "\n";
+  return strict;
+}
+
+static bool detectStrictFloat(ModuleOp kernelModule) {
+  auto hasElement = [](unsigned width) {
+    return [width](Type type) {
+      auto shaped = dyn_cast<ShapedType>(type);
+      return shaped && shaped.getElementType().isInteger(width);
+    };
+  };
+  // i8 operands and an i32 accumulator: a weight-only quantized (dequantize
+  // in the prologue) gemm has a float accumulator and keeps fast math.
+  // The accumulator is a result in tensor form and an operand once bufferized.
+  WalkResult integerAnchor = kernelModule.walk([&](Operation *op) {
+    if (isa<rock::RockGemmWrapperInterface>(op) &&
+        llvm::any_of(op->getOperandTypes(), hasElement(8)) &&
+        (llvm::any_of(op->getResultTypes(), hasElement(32)) ||
+         llvm::any_of(op->getOperandTypes(), hasElement(32))))
+      return WalkResult::interrupt();
+    return WalkResult::advance();
+  });
+  if (integerAnchor.wasInterrupted())
+    return true;
+  return llvm::any_of(kernelModule.getOps<func::FuncOp>(), [](func::FuncOp f) {
+    return f->hasAttr("rock.kernel") && f->hasAttr(kStrictFloatKernelAttrName);
+  });
+}
+
 bool compileRocMlirBackend(ModuleOp kernelModule, StringRef arch,
                            StringRef perfConfig, CompiledKernel &out) {
   PassManager pm(kernelModule.getContext());
   pm.setNesting(PassManager::Nesting::Implicit);
-  if (!buildBackendPipelineFor(
-          pm, arch, perfConfig,
-          isRocMlirElementwiseKernelModule(kernelModule)) ||
+  if (!buildBackendPipelineFor(pm, arch, perfConfig,
+                               isRocMlirElementwiseKernelModule(kernelModule),
+                               needsStrictFloat(kernelModule)) ||
       failed(pm.run(kernelModule)))
     return false;
   return extractCompiledKernel(kernelModule, out);
