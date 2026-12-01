@@ -2,48 +2,32 @@
 # Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
 # Licensed under the MIT License.
 #
-"""Convert a pre-folded Mistral-Small-4 OGA model to its latent-cache (MLA) form.
+"""Convert the Mistral-Small-4 OGA export to its latent-cache (MLA) form.
 
-Three independent graph rewrites of decoder/model.onnx, applied in this order:
+Every GroupQueryAttention layer of decoder/model.onnx is rewritten so the KV
+cache holds the 320-wide latent row [kv_a_layernorm(c) (256), roped k_pe (64)]
+instead of 32 heads of expanded K/V. The cache is a fixed
+[B, 1, max_length, 320] buffer shared between past and present (genai
+past_present_share_buffer):
+  nonpad      = ReduceSum(attention_mask)
+  present.key = TensorScatter(past.key, latent, nonpad - S, axis 2)
+  K, V        = expand(present.key) with the k_nope / v rows of kv_b_proj
+  out         = Attention(q, K, V, nonpad_kv_seqlen = nonpad), causal
+hip-ep's hip-fusion-transform recognizes this expansion and runs it as one
+hip.mla_attention op that decodes over the latent cache directly. genai pairs
+every key cache with a value cache of the same shape, so the value cache is a
+copy of the key cache that the graph never reads.
 
-1. Residual scaling (--residual-scale, default 8). The BOS row's layer-32 MLP
-   output (~1.5e5) overflows fp16, and the resulting inf becomes NaN logits
-   for every prompt that starts with BOS. RMSNorm is scale invariant, so the
-   residual stream is carried divided by a power of two s: inputs_embeds is
-   multiplied by 1/s, every residual contribution is scaled by 1/s through
-   its weight scales (o_proj, shared-expert up_proj, the up rows of the QMoE
-   fc1 scales), and every skip-norm epsilon becomes eps / s^2. All touched
-   scales stay fp16-normal, so the rescale is exact.
-
-2. int8 lm_head (--lm-head-bits, default 8). The fp16 lm_head MatMul becomes
-   a symmetric RTN MatMulNBits (block 128), halving the largest decode GEMV.
-
-3. Static latent KV cache (on unless --no-mla). Every GroupQueryAttention
-   layer is rewritten so the cache holds the 320-wide latent row
-   [kv_a_layernorm(c) (256), roped k_pe (64)] instead of 32 heads of expanded
-   K/V. The cache is a fixed [B, 1, max_length, 320] buffer shared between
-   past and present (genai past_present_share_buffer):
-     nonpad      = ReduceSum(attention_mask)
-     present.key = TensorScatter(past.key, latent, nonpad - S, axis 2)
-     K, V        = expand(present.key) with the k_nope / v rows of kv_b_proj
-     out         = Attention(q, K, V, nonpad_kv_seqlen = nonpad), causal
-   hip-ep's hip-fusion-transform recognizes this expansion and runs it as one
-   hip.mla_attention op that decodes over the latent cache directly. genai
-   pairs every key cache with a value cache of the same shape, so the value
-   cache is a copy of the key cache that the graph never reads.
-
---no-mla keeps GroupQueryAttention, which gives the matching baseline (same
-residual scaling and lm_head) for A/B comparisons.
+The source must be an export with a residual-scaled decoder (the fix for the
+fp16 overflow on the BOS token); the unconverted export is the baseline for
+comparisons.
 
 The destination symlinks every top-level entry except decoder/ and the
 genai_config*.json files, hard-links the decoder's external data (ORT rejects
 external data that resolves outside the model directory) and writes the new
-tensors to decoder/res.data, decoder/lmhead_q<bits>.data and
-decoder/mla_latent.data.
+tensors to decoder/mla_latent.data.
 
-  convert_mistral_mla.py <src model dir> <dst model dir>
-      [--residual-scale 8] [--lm-head-bits 8] [--no-mla] [--chunk-size N]
-      [--copy-data]
+  convert_mistral_mla.py <src model dir> <dst model dir> [--copy-data]
 """
 
 import argparse
@@ -67,7 +51,6 @@ D_QK = D_LAT + D_ROPE  # latent cache row
 N_LAYERS = 36
 
 F16 = TensorProto.FLOAT16
-LM_HEAD_BLOCK = 128
 
 
 def fail(msg):
@@ -133,7 +116,7 @@ def link_or_copy(src, dst, copy):
             fail(
                 f"cannot hard-link {src} into {os.path.dirname(dst)}: different "
                 "filesystems. Put the destination on the source's filesystem, or "
-                "pass --copy-data to copy the decoder data (~100 GB)."
+                "pass --copy-data to copy the decoder data (~62 GB)."
             )
         raise
 
@@ -161,7 +144,7 @@ def prepare_dst(src, dst, copy):
             )
 
 
-def write_genai_configs(src, dst, mla, chunk_size):
+def write_genai_configs(src, dst):
     names = [
         n
         for n in os.listdir(src)
@@ -172,203 +155,15 @@ def write_genai_configs(src, dst, mla, chunk_size):
     for name in names:
         with open(os.path.join(src, name)) as f:
             cfg = json.load(f)
-        if mla:
-            cfg["model"]["decoder"]["num_key_value_heads"] = 1
-            cfg["model"]["decoder"]["head_size"] = D_QK
-            cfg["search"]["past_present_share_buffer"] = True
-        if chunk_size:
-            cfg["search"]["chunk_size"] = chunk_size
+        cfg["model"]["decoder"]["num_key_value_heads"] = 1
+        cfg["model"]["decoder"]["head_size"] = D_QK
+        cfg["search"]["past_present_share_buffer"] = True
         with open(os.path.join(dst, name), "w") as f:
             json.dump(cfg, f, indent=4)
 
 
 # ---------------------------------------------------------------------------
-# 1. Residual scaling
-# ---------------------------------------------------------------------------
-
-
-def scale_residual(g, sdec, ddir, s):
-    init = {t.name: t for t in g.initializer}
-    cons = {}
-    for n in g.node:
-        for i in n.input:
-            cons.setdefault(i, []).append(n)
-
-    norms = [n for n in g.node if n.op_type == "SkipSimplifiedLayerNormalization"]
-    if len(norms) != 2 * N_LAYERS or norms[0].input[0] != "inputs_embeds":
-        fail(
-            f"expected {2 * N_LAYERS} skip norms with inputs_embeds first; is this "
-            "the Mistral-Small-4 decoder, and not already residual-scaled?"
-        )
-
-    out = new_data_file(os.path.join(ddir, "res.data"))
-
-    def rewrite(name, fn):
-        t = init.get(name)
-        if t is None:
-            fail(
-                f"{name} is not an initializer. The QMoE fc1 scales must be "
-                "pre-folded (offline Reshape/Transpose folding of the QMoE "
-                "weights); this tool expects the pre-folded model."
-            )
-        if len(cons[name]) != 1:
-            fail(f"{name} is shared by several nodes")
-        if t.data_type != F16:
-            fail(f"{name} is not fp16")
-        ext = ext_info(t)
-        v = np.memmap(
-            os.path.join(sdec, ext["location"]),
-            dtype=np.float16,
-            mode="r",
-            offset=int(ext["offset"]),
-            shape=tuple(t.dims),
-        )
-        v = fn(np.asarray(v, dtype=np.float32))
-        q = v.astype(np.float16)
-        if not np.array_equal(q.astype(np.float32), v):
-            fail(f"{name}: rescale by 1/{s:g} is not exact in fp16")
-        off = out.tell()
-        pad = (-off) % 4096
-        out.write(b"\0" * pad)
-        off += pad
-        out.write(q.tobytes())
-        set_external(t, "res.data", off, q.nbytes)
-
-    def up_rows(v):
-        v = v.copy()
-        v[:, 1::2] /= s  # swiglu_fusion=1 interleaves gate/up rows
-        return v
-
-    n_scaled = 0
-    for n in g.node:
-        if n.op_type == "QMoE":
-            rewrite(n.input[3], up_rows)
-            n_scaled += 1
-        elif n.op_type == "MatMulNBits" and (
-            "/o_proj/" in n.name or "/shared_experts/up_proj/" in n.name
-        ):
-            rewrite(n.input[2], lambda v: v / s)
-            n_scaled += 1
-    out.close()
-    if n_scaled != 3 * N_LAYERS:
-        fail(f"rescaled {n_scaled} scale tensors, expected {3 * N_LAYERS}")
-
-    for n in norms:
-        for at in n.attribute:
-            if at.name == "epsilon":
-                at.f = at.f / (s * s)
-    g.initializer.append(
-        numpy_helper.from_array(np.array(1.0 / s, np.float16), "res16/inv_scale")
-    )
-    mul = helper.make_node(
-        "Mul",
-        ["inputs_embeds", "res16/inv_scale"],
-        ["inputs_embeds__res"],
-        name="res16/embeds_scale",
-    )
-    norms[0].input[0] = "inputs_embeds__res"
-    nodes = list(g.node)
-    nodes.insert(nodes.index(norms[0]), mul)
-    del g.node[:]
-    g.node.extend(nodes)
-    print(
-        f"residual scale 1/{s:g}: {n_scaled} scale tensors rescaled, "
-        f"{len(norms)} norm epsilons divided by {s * s:g}"
-    )
-
-
-# ---------------------------------------------------------------------------
-# 2. Quantized lm_head
-# ---------------------------------------------------------------------------
-
-
-def quantize_lm_head(g, sdec, ddir, bits):
-    node = next(
-        (n for n in g.node if n.op_type == "MatMul" and n.output[0] == "logits"), None
-    )
-    if node is None:
-        fail("no fp16 MatMul produces logits; is the lm_head already quantized?")
-    w_init = next(t for t in g.initializer if t.name == node.input[1])
-    K, N = w_init.dims
-    ext = ext_info(w_init)
-    w = np.memmap(
-        os.path.join(sdec, ext["location"]),
-        dtype=np.float16,
-        mode="r",
-        offset=int(ext["offset"]),
-        shape=(K, N),
-    )
-    nb = K // LM_HEAD_BLOCK
-    blob = LM_HEAD_BLOCK * bits // 8
-    q_all = np.empty((N, nb, blob), dtype=np.uint8)
-    s_all = np.empty((N, nb), dtype=np.float16)
-    err2 = ref2 = 0.0
-    for n0 in range(0, N, 8192):
-        wt = np.asarray(w[:, n0 : n0 + 8192], dtype=np.float32).T.reshape(
-            -1, nb, LM_HEAD_BLOCK
-        )
-        if bits == 4:
-            # MatMulNBits' default zero point 8: dequant = (q - 8) * scale. The
-            # signed extreme maps to -8, so the full [-8, 7] range is used.
-            idx = np.abs(wt).argmax(axis=2)[..., None]
-            vmax = np.take_along_axis(wt, idx, axis=2)
-            scale = (vmax / -8.0).astype(np.float16).astype(np.float32)
-            zp = 8
-        else:
-            scale = (
-                (np.abs(wt).max(axis=2, keepdims=True) / 127.0)
-                .astype(np.float16)
-                .astype(np.float32)
-            )
-            zp = 128
-        safe = np.where(scale == 0, 1.0, scale)
-        q = np.clip(np.rint(wt / safe) + zp, 0, 2**bits - 1).astype(np.uint8)
-        deq = (q.astype(np.float32) - zp) * scale
-        err2 += float(((deq - wt) ** 2).sum())
-        ref2 += float((wt**2).sum())
-        if bits == 4:
-            q = q[..., 0::2] | (q[..., 1::2] << 4)
-        q_all[n0 : n0 + 8192] = q
-        s_all[n0 : n0 + 8192] = scale[..., 0].astype(np.float16)
-
-    data = f"lmhead_q{bits}.data"
-    with new_data_file(os.path.join(ddir, data)) as f:
-        f.write(q_all.tobytes())
-        s_off = f.tell()
-        f.write(s_all.tobytes())
-    qname, sname = "decoder.lm_head.qweight", "decoder.lm_head.scales"
-    g.initializer.remove(w_init)
-    g.initializer.extend(
-        [
-            external_tensor(
-                qname, [N, nb, blob], TensorProto.UINT8, data, 0, q_all.nbytes
-            ),
-            external_tensor(sname, [N, nb], F16, data, s_off, s_all.nbytes),
-        ]
-    )
-    new = helper.make_node(
-        "MatMulNBits",
-        [node.input[0], qname, sname],
-        list(node.output),
-        name="decoder/lm_head/MatMulNBits",
-        domain="com.microsoft",
-        K=K,
-        N=N,
-        bits=bits,
-        block_size=LM_HEAD_BLOCK,
-        accuracy_level=4,
-    )
-    pos = list(g.node).index(node)
-    g.node.remove(node)
-    g.node.insert(pos, new)
-    print(
-        f"lm_head [{K}x{N}] int{bits} block {LM_HEAD_BLOCK}: relative weight RMS error "
-        f"{np.sqrt(err2 / ref2):.4%}"
-    )
-
-
-# ---------------------------------------------------------------------------
-# 3. Static latent (MLA) cache
+# Static latent (MLA) cache
 # ---------------------------------------------------------------------------
 
 
@@ -625,33 +420,20 @@ def to_latent_cache(g, sdec, ddir):
     )
 
 
-def precheck(g, scale, lm_head_bits, mla):
+def precheck(g):
     """Reject an unsuitable source before anything is written."""
-    init = {t.name for t in g.initializer}
     norms = [n for n in g.node if n.op_type == "SkipSimplifiedLayerNormalization"]
-    qmoe = [n for n in g.node if n.op_type == "QMoE"]
-    if len(norms) != 2 * N_LAYERS or len(qmoe) != N_LAYERS:
+    if len(norms) != 2 * N_LAYERS:
         fail(
-            f"expected {N_LAYERS} decoder layers (QMoE + 2 skip norms each); is "
-            "this the Mistral-Small-4 decoder?"
+            f"expected {N_LAYERS} decoder layers (2 skip norms each); is this the "
+            "Mistral-Small-4 decoder?"
         )
-    if scale > 1:
-        if norms[0].input[0] != "inputs_embeds":
-            fail("the residual stream is already scaled; pass --residual-scale 1")
-        if any(n.input[3] not in init for n in qmoe):
-            fail(
-                "the QMoE fc1 scales are not initializers. This tool expects the "
-                "pre-folded model (QMoE weight Reshape/Transpose chains folded "
-                "offline)."
-            )
-    if lm_head_bits and not any(
-        n.op_type == "MatMul" and n.output[0] == "logits" for n in g.node
-    ):
+    if norms[0].input[0] == "inputs_embeds":
         fail(
-            "no fp16 MatMul produces logits; the lm_head is already quantized "
-            "(pass --lm-head-bits 0)"
+            "the decoder's residual stream is not scaled, so prompts that start "
+            "with BOS overflow fp16 and give NaN logits; use a current export"
         )
-    if mla and sum(n.op_type == "GroupQueryAttention" for n in g.node) != N_LAYERS:
+    if sum(n.op_type == "GroupQueryAttention" for n in g.node) != N_LAYERS:
         fail(
             f"expected {N_LAYERS} GroupQueryAttention layers; is the model already "
             "converted?"
@@ -660,41 +442,14 @@ def precheck(g, scale, lm_head_bits, mla):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("src", help="pre-folded Mistral-Small-4 OGA model directory")
+    ap.add_argument("src", help="Mistral-Small-4 OGA model directory")
     ap.add_argument("dst", help="new model directory (same filesystem as src)")
-    ap.add_argument(
-        "--residual-scale",
-        type=float,
-        default=8.0,
-        help="power of two the residual stream is divided by; 1 disables",
-    )
-    ap.add_argument(
-        "--lm-head-bits",
-        type=int,
-        default=8,
-        choices=(0, 4, 8),
-        help="lm_head quantization; 0 keeps the fp16 MatMul",
-    )
-    ap.add_argument(
-        "--no-mla",
-        action="store_true",
-        help="keep GroupQueryAttention (baseline with the same other rewrites)",
-    )
-    ap.add_argument(
-        "--chunk-size",
-        type=int,
-        default=0,
-        help="override search.chunk_size (prefill chunk) in genai_config",
-    )
     ap.add_argument(
         "--copy-data",
         action="store_true",
         help="copy the decoder's external data instead of hard-linking it",
     )
     a = ap.parse_args()
-    s = a.residual_scale
-    if s < 1 or not float(np.log2(s)).is_integer():
-        fail("--residual-scale must be a power of two >= 1")
 
     src, dst = os.path.abspath(a.src), os.path.abspath(a.dst)
     sdec = os.path.join(src, "decoder")
@@ -702,17 +457,11 @@ def main():
         fail("src and dst must differ")
     m = onnx.load(os.path.join(sdec, "model.onnx"), load_external_data=False)
     g = m.graph
-    precheck(g, s, a.lm_head_bits, not a.no_mla)
+    precheck(g)
     prepare_dst(src, dst, a.copy_data)
-    ddir = os.path.join(dst, "decoder")
-    if s > 1:
-        scale_residual(g, sdec, ddir, s)
-    if a.lm_head_bits:
-        quantize_lm_head(g, sdec, ddir, a.lm_head_bits)
-    if not a.no_mla:
-        to_latent_cache(g, sdec, ddir)
-    onnx.save(m, os.path.join(ddir, "model.onnx"))
-    write_genai_configs(src, dst, not a.no_mla, a.chunk_size)
+    to_latent_cache(g, sdec, os.path.join(dst, "decoder"))
+    onnx.save(m, os.path.join(dst, "decoder", "model.onnx"))
+    write_genai_configs(src, dst)
     print(f"wrote {dst} ({len(g.node)} decoder nodes)")
 
 
