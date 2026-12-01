@@ -234,3 +234,54 @@ class TestConvWinogradPooledInput:
         )
         compare_outputs(actual, expected, atol=2e-2, rtol=2e-2, cos_threshold=0.999)
         _check_corner_tiles(actual[0], expected[0], n, h, w)
+
+
+
+def _make_exact_model(c, k, h, w, activation, seed=17):
+    """A 3x3 conv whose Winograd arithmetic is exact: integer inputs (passed
+    in by the caller) and dyadic weights keep every fp16 transform and every
+    fp32 product and sum exact, so the kernel's accumulator equals the true
+    sum. The centre tap of channel 0 is 64 and the bias -256: outputs are
+    small values next to an accumulator in [64, 512], where fp16 cannot hold
+    the 1/8 steps the other taps add. Adding the bias in fp16 after rounding
+    the accumulator loses them; adding it to the fp32 accumulator does not."""
+    rng = np.random.default_rng(seed)
+    wt = (0.125 * rng.integers(-1, 2, (k, c, 3, 3))).astype(np.float16)
+    wt[:, 0, 1, 1] = 64.0
+    nodes = [
+        helper.make_node(
+            "Conv", ["x", "w", "b"], ["c" if activation != "none" else "y"],
+            kernel_shape=[3, 3], strides=[1, 1], pads=[1, 1, 1, 1],
+        )
+    ]
+    if activation == "leaky_relu":
+        nodes.append(helper.make_node("LeakyRelu", ["c"], ["y"], alpha=0.1))
+    return make_model_from_nodes(
+        nodes,
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT16, [1, c, h, w])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT16, [1, k, h, w])],
+        initializers=[
+            numpy_helper.from_array(wt, "w"),
+            numpy_helper.from_array(np.full((k,), -256.0, np.float16), "b"),
+        ],
+    )
+
+
+class TestConvWinogradRounding:
+    """The fused epilogue adds the bias to the fp32 accumulator and scales
+    LeakyRelu by its fp32 alpha, rounding once, as the CPU EP does."""
+
+    @pytest.mark.parametrize("activation", ["none", "leaky_relu"])
+    def test_epilogue_rounds_once(self, model_runner, monkeypatch, capfd, activation):
+        c, k, h, w = 16, 32, 20, 24
+        model = _make_exact_model(c, k, h, w, activation)
+        x = np.random.default_rng(5).integers(1, 9, (1, c, h, w)).astype(np.float16)
+        actual, expected = _run_expecting_one_winograd(
+            model_runner, monkeypatch, capfd, model, x
+        )
+        # Exact up to the final rounding. Rounding the accumulator first is
+        # off by 1/8 on about half the outputs; alpha rounded to fp16 moves
+        # about a third of the negative ones by an ulp.
+        compare_outputs(actual, expected, atol=1e-3, rtol=1e-3, cos_threshold=0.999)
+        mismatch = float(np.mean(actual[0].astype(np.float16) != expected[0]))
+        assert mismatch < 0.01, f"{mismatch:.3f} of the outputs differ from the CPU EP"

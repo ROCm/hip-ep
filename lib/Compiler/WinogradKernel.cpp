@@ -134,20 +134,25 @@ buildWinogradKernelSource(int64_t n, int64_t c, int64_t h, int64_t w, int64_t k,
     tensors += makeTensor(nargs++, y, {0, 1, 0, 0});
   tensors += makeTensor(nargs++, y, packedStrides(y));
 
-  // The epilogue runs on a half or on a vec<half, 8>, so it is written with
-  // operations that both support. max(s, s * a) is LeakyRelu for 0 <= a <= 1
-  // and ReLU for a = 0.
-  std::string value = hasBias ? "v + b" : "v";
-  std::string post = "op::id{}", postDef;
+  // With an epilogue the kernel hands it the f32 accumulator (PostInput =
+  // float): ONNX adds the bias to the accumulator and scales LeakyRelu by its
+  // f32 alpha, rounding once at the store. A half PostInput rounded the
+  // accumulator before the bias add and scaled by alpha rounded to half.
+  // `v` is a float or a vec<float, N> and the bias a half or a vec<half, N>, so
+  // the body is written with operations both support. max(s, s * a) is
+  // LeakyRelu for 0 <= a <= 1 and ReLU for a = 0.
+  std::string value = hasBias ? "v + migraphx::convert<float>(b)" : "v";
+  std::string post = "op::id{}", postDef, postInput = "half";
   if (hasBias || activation != "none") {
     std::string body = "auto s = " + value + "; ";
     if (activation == "relu")
-      body += "return migraphx::max(s, s * static_cast<half>(0.0f));";
+      body += "return migraphx::convert<half>(migraphx::max(s, s * 0.0f));";
     else if (activation == "leaky_relu")
-      body += "return migraphx::max(s, s * static_cast<half>(" +
+      body += "return migraphx::convert<half>(migraphx::max(s, s * " +
               llvm::formatv("{0:e9}", alpha).str() + "f));";
     else
-      body += "return s;";
+      body += "return migraphx::convert<half>(s);";
+    postInput = "float";
     postDef = std::string("struct winograd_post {\n  template <class T") +
               (hasBias ? ", class B" : "") +
               "> __device__ auto operator()(T v" + (hasBias ? ", B b" : "") +
@@ -185,14 +190,14 @@ buildWinogradKernelSource(int64_t n, int64_t c, int64_t h, int64_t w, int64_t k,
                     "  transform_args(make_tensors(), rotate_last())({4})(\n"
                     "      [](auto output, auto x, auto u, auto... inputs) {{\n"
                     "        winograd_conv_f23_wmma<{5}, {6}, {7}, {8}, {9}, "
-                    "{10}, false, half>(\n"
+                    "{10}, false, {13}>(\n"
                     "            {11}, output, x, u, inputs...);\n"
                     "      });\n}\n}\n} // namespace migraphx\n",
                     tensors, postDef, out.name, params, args, config.waves,
                     config.channelBlock, config.outBlocks, config.channelSplit,
                     config.foldAtEnd ? "true" : "false",
                     config.fullTransform ? "true" : "false", post,
-                    kWinogradInputGuardBytes)
+                    kWinogradInputGuardBytes, postInput)
           .str();
 
   // Launch geometry, as in winograd_conv_compiler::compile_op.
