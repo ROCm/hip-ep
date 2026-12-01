@@ -6,6 +6,7 @@
 //===- BasicConversion.cpp - Basic direct GGML-to-HIP patterns -----------===//
 
 #include "GgmlToHipUtils.h"
+#include "mlir/Dialect/Arith/IR/Arith.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/MathExtras.h"
 
@@ -160,6 +161,48 @@ getGetRowsDynamicSizes(ggml::GetRowsOp op, PatternRewriter &rewriter,
   return dynamicSizes;
 }
 
+static bool hasSharedGetRowsIndexVector(RankedTensorType dataType,
+                                        RankedTensorType indicesType,
+                                        RankedTensorType resultType) {
+  return dataType.getDimSize(0) == 1 && dataType.getDimSize(1) == 1 &&
+         indicesType.getDimSize(0) == 1 && indicesType.getDimSize(1) == 1 &&
+         indicesType.getDimSize(2) == 1 && resultType.getDimSize(0) == 1 &&
+         resultType.getDimSize(1) == 1;
+}
+
+/// Move GGML's leading singleton index-carrier dimension to the innermost
+/// position: [1, B1, B0, selected_rows] -> [B1, B0, selected_rows, 1].
+static Value reshapeGetRowsIndices(ggml::GetRowsOp op,
+                                   RankedTensorType indicesType,
+                                   RankedTensorType resultType,
+                                   PatternRewriter &rewriter) {
+  SmallVector<int64_t> shape = {resultType.getDimSize(0),
+                                resultType.getDimSize(1),
+                                resultType.getDimSize(2), 1};
+  auto reshapedType = RankedTensorType::get(shape, indicesType.getElementType(),
+                                            indicesType.getEncoding());
+
+  SmallVector<Value> dimensions;
+  dimensions.reserve(4);
+  for (int64_t dimension = 0; dimension < 4; ++dimension) {
+    Value extent;
+    if (ShapedType::isDynamic(shape[dimension])) {
+      extent = tensor::DimOp::create(rewriter, op.getLoc(), op.getIndices(),
+                                     dimension + 1);
+    } else {
+      extent = arith::ConstantIndexOp::create(rewriter, op.getLoc(),
+                                              shape[dimension]);
+    }
+    dimensions.push_back(arith::IndexCastOp::create(
+        rewriter, op.getLoc(), rewriter.getI64Type(), extent));
+  }
+  auto shapeType = RankedTensorType::get({4}, rewriter.getI64Type());
+  Value shapeValue = tensor::FromElementsOp::create(rewriter, op.getLoc(),
+                                                    shapeType, dimensions);
+  return tensor::ReshapeOp::create(rewriter, op.getLoc(), reshapedType,
+                                   op.getIndices(), shapeValue);
+}
+
 struct GetRowsToHip final : OpRewritePattern<ggml::GetRowsOp> {
   using OpRewritePattern::OpRewritePattern;
 
@@ -187,10 +230,45 @@ struct GetRowsToHip final : OpRewritePattern<ggml::GetRowsOp> {
     if (failed(dynamicSizes)) {
       return failure();
     }
-    if (dataType.getDimSize(0) != 1 || dataType.getDimSize(1) != 1 ||
-        indicesType.getDimSize(1) != 1 || indicesType.getDimSize(2) != 1) {
-      return rewriter.notifyMatchFailure(
-          op, "supports only one row table and one index vector");
+    if (!hasSharedGetRowsIndexVector(dataType, indicesType, resultType)) {
+      // GGML indexes a different row table for each [B1, B0] coordinate (a
+      // token's routing weights among its experts'). Convert its
+      // [1, B1, B0, selected_rows] carrier to [B1, B0, selected_rows, width],
+      // then gather each element along the row axis while keeping its batch
+      // and feature coordinates unchanged.
+      Value elementIndices =
+          reshapeGetRowsIndices(op, indicesType, resultType, rewriter);
+      const int64_t width = dataType.getDimSize(3);
+      if (ShapedType::isDynamic(width) || width <= 0) {
+        return op.emitOpError(
+            "batched HIP lowering requires a static positive row width");
+      }
+      if (width != 1) {
+        auto expandedIndicesType = RankedTensorType::get(
+            resultType.getShape(), indicesType.getElementType(),
+            indicesType.getEncoding());
+        auto repeatsType = RankedTensorType::get({4}, rewriter.getI64Type());
+        Value repeats = arith::ConstantOp::create(
+            rewriter, op.getLoc(), repeatsType,
+            DenseIntElementsAttr::get(repeatsType,
+                                      ArrayRef<int64_t>{1, 1, 1, width}));
+        Value indicesInit = tensor::EmptyOp::create(
+            rewriter, op.getLoc(), expandedIndicesType.getShape(),
+            indicesType.getElementType(), *dynamicSizes);
+        elementIndices =
+            hip::TileOp::create(rewriter, op.getLoc(), *context, elementIndices,
+                                repeats, indicesInit)
+                .getResultTensors()
+                .front();
+      }
+      Value gatherInit =
+          tensor::EmptyOp::create(rewriter, op.getLoc(), resultType.getShape(),
+                                  resultType.getElementType(), *dynamicSizes);
+      auto gathered = hip::GatherElementsOp::create(
+          rewriter, op.getLoc(), *context, op.getData(), elementIndices,
+          gatherInit, rewriter.getI64IntegerAttr(/*axis=*/2));
+      rewriter.replaceOp(op, gathered.getResultTensors());
+      return success();
     }
 
     // hip.gather applies one flattened index vector to each outer data slice,

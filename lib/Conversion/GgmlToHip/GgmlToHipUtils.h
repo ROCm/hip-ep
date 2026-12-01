@@ -421,6 +421,7 @@ inline bool haveEquivalentGgmlDynamicExtent(Operation *op, Value input,
 
 void populateGgmlBasicConversionPatterns(RewritePatternSet &patterns);
 void populateGgmlFusionPatterns(RewritePatternSet &patterns);
+void populateGgmlArgsortPrefixFusionPatterns(RewritePatternSet &patterns);
 void populateGgmlRmsNormScaleFusionPatterns(RewritePatternSet &patterns);
 void populateHipAddRmsNormQ8FusionPatterns(RewritePatternSet &patterns);
 void populateHipKQuantSwiGluFusionPatterns(RewritePatternSet &patterns);

@@ -870,6 +870,31 @@ struct ReshapeConversion final : OpConversionPattern<mlir::ggml::ReshapeOp> {
   }
 };
 
+/// Whether a view of fewer elements than its input reads the input's leading
+/// rows whole: every dimension it shortens has only whole dimensions inside it.
+static bool readsContiguousLeadingBlock(RankedTensorType inputType,
+                                        RankedTensorType resultType) {
+  if (inputType.getRank() != resultType.getRank()) {
+    return false;
+  }
+  for (int64_t dimension = 0; dimension < inputType.getRank(); ++dimension) {
+    const int64_t inputExtent = inputType.getDimSize(dimension);
+    const int64_t resultExtent = resultType.getDimSize(dimension);
+    if (ShapedType::isDynamic(inputExtent) ||
+        ShapedType::isDynamic(resultExtent) || resultExtent == inputExtent) {
+      continue;
+    }
+    // MLIR reverses GGML's dimension order, so inner dimensions follow this
+    // one.
+    for (int64_t inner = dimension + 1; inner < inputType.getRank(); ++inner) {
+      if (inputType.getDimSize(inner) != resultType.getDimSize(inner)) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
 struct ViewConversion final : OpConversionPattern<mlir::ggml::ViewOp> {
   using OpConversionPattern::OpConversionPattern;
 

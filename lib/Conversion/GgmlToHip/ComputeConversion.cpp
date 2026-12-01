@@ -110,6 +110,162 @@ static hip::TopKOp createStaticTopK(OpBuilder &builder, Location loc,
       builder.getBoolAttr(true));
 }
 
+struct SumRowsToHip final : OpRewritePattern<ggml::SumRowsOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(ggml::SumRowsOp op,
+                                PatternRewriter &rewriter) const override {
+    auto inputType = dyn_cast<RankedTensorType>(op.getInput().getType());
+    auto resultType = dyn_cast<RankedTensorType>(op.getResult().getType());
+    if (!inputType || !resultType || inputType.getRank() == 0 ||
+        inputType.getRank() != resultType.getRank() ||
+        !inputType.getElementType().isF32() ||
+        resultType.getElementType() != inputType.getElementType()) {
+      return op.emitOpError(
+          "HIP lowering requires matching nonzero-rank f32 tensors");
+    }
+    for (int64_t dimension = 0; dimension + 1 < inputType.getRank();
+         ++dimension) {
+      if (!haveEquivalentGgmlDimensionExtent(op.getInput(), dimension,
+                                             op.getResult(), dimension)) {
+        return op.emitOpError()
+               << "cannot prove shape-preserving non-reduced GGML dimension "
+               << dimension;
+      }
+    }
+    FailureOr<Value> context = getHipContext(op, rewriter);
+    if (failed(context)) {
+      return failure();
+    }
+
+    const int64_t axis = inputType.getRank() - 1;
+    auto axesType = RankedTensorType::get({1}, rewriter.getI64Type());
+    auto axesData =
+        DenseIntElementsAttr::get(axesType, ArrayRef<int64_t>{axis});
+    Value axes =
+        arith::ConstantOp::create(rewriter, op.getLoc(), axesType, axesData);
+    Value init =
+        createGgmlEmptyTensor(rewriter, op.getLoc(), resultType, op.getInput());
+    if (!init) {
+      return failure();
+    }
+    auto reduced = hip::ReduceSumOp::create(
+        rewriter, op.getLoc(), *context, op.getInput(), axes, init,
+        rewriter.getI64IntegerAttr(1), rewriter.getI64IntegerAttr(0),
+        /*reduced_axes=*/DenseI64ArrayAttr());
+    rewriter.replaceOp(op, reduced.getResultTensors());
+    return success();
+  }
+};
+
+struct ClampToHip final : OpRewritePattern<ggml::ClampOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(ggml::ClampOp op,
+                                PatternRewriter &rewriter) const override {
+    auto resultType = dyn_cast<RankedTensorType>(op.getResult().getType());
+    if (!resultType || !resultType.getElementType().isF32()) {
+      return op.emitOpError("HIP lowering currently requires an f32 tensor");
+    }
+    if (failed(
+            verifyShapePreservingExtents(op, op.getInput(), op.getResult()))) {
+      return failure();
+    }
+    FailureOr<Value> context = getHipContext(op, rewriter);
+    if (failed(context)) {
+      return failure();
+    }
+
+    Value current = op.getInput();
+    const APFloat minimum = op.getMinimum();
+    const APFloat maximum = op.getMaximum();
+    const bool skipMinimum = minimum.isInfinity() && minimum.isNegative();
+    const bool skipMaximum = maximum.isInfinity() && !maximum.isNegative();
+    const SmallVector<int64_t> scalarShape(resultType.getRank(), 1);
+    // Match GGML's MAX(MIN(x, maximum), minimum) evaluation order. The order
+    // is observable for unusual bounds where minimum is greater than maximum.
+    if (!skipMaximum) {
+      Value upper = denseF32Splat(rewriter, op.getLoc(), scalarShape,
+                                  maximum.convertToFloat());
+      Value init =
+          createGgmlEmptyTensor(rewriter, op.getLoc(), resultType, current);
+      if (!init) {
+        return failure();
+      }
+      current = hip::MinOp::create(rewriter, op.getLoc(), resultType, *context,
+                                   current, upper, init)
+                    .getResultTensors()
+                    .front();
+    }
+    if (!skipMinimum) {
+      Value lower = denseF32Splat(rewriter, op.getLoc(), scalarShape,
+                                  minimum.convertToFloat());
+      Value init =
+          createGgmlEmptyTensor(rewriter, op.getLoc(), resultType, current);
+      if (!init) {
+        return failure();
+      }
+      current = hip::MaxOp::create(rewriter, op.getLoc(), resultType, *context,
+                                   current, lower, init)
+                    .getResultTensors()
+                    .front();
+    }
+    rewriter.replaceOp(op, current);
+    return success();
+  }
+};
+
+struct ScaleToHip final : OpRewritePattern<ggml::ScaleOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(ggml::ScaleOp op,
+                                PatternRewriter &rewriter) const override {
+    auto resultType = dyn_cast<RankedTensorType>(op.getResult().getType());
+    if (!resultType || !resultType.getElementType().isF32()) {
+      return op.emitOpError("HIP lowering currently requires an f32 tensor");
+    }
+    if (failed(
+            verifyShapePreservingExtents(op, op.getInput(), op.getResult()))) {
+      return failure();
+    }
+    FailureOr<Value> context = getHipContext(op, rewriter);
+    if (failed(context)) {
+      return failure();
+    }
+
+    const SmallVector<int64_t> scalarShape(resultType.getRank(), 1);
+    Value current = op.getInput();
+    if (op.getScale().convertToDouble() != 1.0) {
+      Value scale = denseF32Splat(rewriter, op.getLoc(), scalarShape,
+                                  op.getScale().convertToFloat());
+      Value init =
+          createGgmlEmptyTensor(rewriter, op.getLoc(), resultType, current);
+      if (!init) {
+        return failure();
+      }
+      current = hip::MulOp::create(rewriter, op.getLoc(), *context, current,
+                                   scale, init)
+                    .getResultTensors()
+                    .front();
+    }
+    if (op.getBias().convertToDouble() != 0.0) {
+      Value bias = denseF32Splat(rewriter, op.getLoc(), scalarShape,
+                                 op.getBias().convertToFloat());
+      Value init =
+          createGgmlEmptyTensor(rewriter, op.getLoc(), resultType, current);
+      if (!init) {
+        return failure();
+      }
+      current = hip::AddOp::create(rewriter, op.getLoc(), *context, current,
+                                   bias, init)
+                    .getResultTensors()
+                    .front();
+    }
+    rewriter.replaceOp(op, current);
+    return success();
+  }
+};
+
 struct SoftMaxToHip final : OpRewritePattern<ggml::SoftMaxOp> {
   using OpRewritePattern::OpRewritePattern;
 
@@ -161,6 +317,68 @@ struct SoftMaxToHip final : OpRewritePattern<ggml::SoftMaxOp> {
   }
 };
 
+/// GGML's sort of each row as hip-ep's top-k of the whole row, which hands
+/// back the indices in the order asked; a router reads the first k of them.
+struct ArgsortToHip final : OpRewritePattern<ggml::ArgsortOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(ggml::ArgsortOp op,
+                                PatternRewriter &rewriter) const override {
+    auto inputType = dyn_cast<RankedTensorType>(op.getInput().getType());
+    auto resultType = dyn_cast<RankedTensorType>(op.getResult().getType());
+    if (!inputType || !resultType || inputType.getRank() == 0 ||
+        inputType.getShape() != resultType.getShape() ||
+        !inputType.getElementType().isF32() ||
+        !resultType.getElementType().isInteger(32)) {
+      return op.emitOpError(
+          "HIP lowering requires same-shape f32 input and i32 result");
+    }
+    if (failed(
+            verifyShapePreservingExtents(op, op.getInput(), op.getResult()))) {
+      return failure();
+    }
+    const int64_t axis = inputType.getRank() - 1;
+    const int64_t count = inputType.getDimSize(axis);
+    if (ShapedType::isDynamic(count) || count <= 0 || count > 256) {
+      return op.emitOpError(
+          "HIP top-k fallback requires a static row length in [1, 256]");
+    }
+    FailureOr<Value> context = getHipContext(op, rewriter);
+    if (failed(context)) {
+      return failure();
+    }
+
+    Value valuesInit =
+        createGgmlEmptyTensor(rewriter, op.getLoc(), inputType, op.getInput());
+    if (!valuesInit) {
+      return failure();
+    }
+    auto i64ResultType =
+        RankedTensorType::get(resultType.getShape(), rewriter.getI64Type());
+    Value indicesInit = createGgmlEmptyTensor(rewriter, op.getLoc(),
+                                              i64ResultType, op.getInput());
+    if (!indicesInit) {
+      return failure();
+    }
+    auto topK = createStaticTopK(
+        rewriter, op.getLoc(), TypeRange{inputType, i64ResultType}, *context,
+        op.getInput(), valuesInit, indicesInit, count, axis,
+        op.getOrder() == ggml::SortOrder::Descending);
+
+    Value topKIndices = topK.getResultTensors()[1];
+    Value castInit =
+        createGgmlEmptyTensor(rewriter, op.getLoc(), resultType, topKIndices);
+    if (!castInit) {
+      return failure();
+    }
+    auto cast =
+        hip::CastOp::create(rewriter, op.getLoc(), *context, topKIndices,
+                            castInit, rewriter.getI64IntegerAttr(6));
+    rewriter.replaceOp(op, cast.getResultTensors());
+    return success();
+  }
+};
+
 /// GGML's top-k as hip-ep's, which orders what it selects (GGML does not:
 /// the indices are a set either way).
 struct TopKToHip final : OpRewritePattern<ggml::TopKOp> {
@@ -206,6 +424,108 @@ struct TopKToHip final : OpRewritePattern<ggml::TopKOp> {
                                     topK.getResultTensors()[1], castInit,
                                     rewriter.getI64IntegerAttr(6));
     rewriter.replaceOp(op, cast.getResultTensors());
+    return success();
+  }
+};
+
+/// Replace the only observed use of a complete GGML argsort when that use is
+/// an offset-zero prefix view. MoE routing asks GGML for a complete ordering,
+/// then keeps only the selected-expert prefix. Materializing the complete
+/// ordering makes the generic TopK runtime do work quadratic in that full K;
+/// selecting the prefix directly preserves every observable result.
+struct FuseArgsortPrefix final : OpRewritePattern<ggml::ArgsortOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(ggml::ArgsortOp op,
+                                PatternRewriter &rewriter) const override {
+    if (!op->hasOneUse())
+      return rewriter.notifyMatchFailure(op, "requires one prefix-view use");
+    auto view = dyn_cast<ggml::ViewOp>(*op->getUsers().begin());
+    if (!view || view.getInput() != op.getResult())
+      return rewriter.notifyMatchFailure(op, "requires a direct view use");
+
+    auto inputType = dyn_cast<RankedTensorType>(op.getInput().getType());
+    auto sortedType = dyn_cast<RankedTensorType>(op.getResult().getType());
+    auto prefixType = dyn_cast<RankedTensorType>(view.getResult().getType());
+    if (!inputType || !sortedType || !prefixType || inputType.getRank() == 0 ||
+        inputType.getRank() != sortedType.getRank() ||
+        sortedType.getRank() != prefixType.getRank() ||
+        inputType.getShape() != sortedType.getShape() ||
+        !inputType.getElementType().isF32() ||
+        !sortedType.getElementType().isInteger(32) ||
+        prefixType.getElementType() != sortedType.getElementType()) {
+      return rewriter.notifyMatchFailure(
+          op,
+          "requires compatible ranked f32 input and i32 sort/prefix results");
+    }
+
+    const int64_t axis = inputType.getRank() - 1;
+    const int64_t count = inputType.getDimSize(axis);
+    const int64_t prefix = prefixType.getDimSize(axis);
+    Attribute offset = getConvertedGgmlOffset(view.getResult());
+    if (!offset)
+      offset = view.getByteOffsetAttr();
+    auto byteOffset = dyn_cast_or_null<IntegerAttr>(offset);
+    ArrayRef<Attribute> viewByteStrides =
+        getConvertedGgmlStrides(view.getResult());
+    if (viewByteStrides.empty() && view.getByteStrides())
+      viewByteStrides = view.getByteStrides()->getValue();
+    const ArrayRef<Attribute> inputByteStrides =
+        getConvertedGgmlStrides(op.getResult());
+    if (!byteOffset || byteOffset.getInt() != 0 || inputByteStrides.empty() ||
+        inputByteStrides != viewByteStrides || !hasDenseOutputEvidence(op) ||
+        ShapedType::isDynamic(count) || ShapedType::isDynamic(prefix) ||
+        prefix <= 0 || prefix >= count || prefix > 256) {
+      // The selection kernel bounds how many it selects, not how many it
+      // selects from, so a row of 288 experts is as good as one of 128.
+      return rewriter.notifyMatchFailure(
+          op, "requires a proper offset-zero last-axis prefix of at most 256 "
+              "with unchanged source strides");
+    }
+    for (int64_t dimension = 0; dimension < axis; ++dimension) {
+      if (!haveEquivalentGgmlDimensionExtent(op.getResult(), dimension,
+                                             view.getResult(), dimension)) {
+        return rewriter.notifyMatchFailure(
+            op,
+            "requires every non-axis prefix extent to match the sort result");
+      }
+    }
+
+    FailureOr<Value> context = getHipContext(op, rewriter);
+    if (failed(context))
+      return failure();
+
+    auto valuesType = RankedTensorType::get(prefixType.getShape(),
+                                            inputType.getElementType());
+    auto indicesType =
+        RankedTensorType::get(prefixType.getShape(), rewriter.getI64Type());
+    Value valuesInit =
+        createGgmlEmptyTensor(rewriter, op.getLoc(), valuesType, op.getInput());
+    Value indicesInit = createGgmlEmptyTensor(rewriter, op.getLoc(),
+                                              indicesType, op.getInput());
+    if (!valuesInit || !indicesInit)
+      return failure();
+
+    auto topK = createStaticTopK(
+        rewriter, op.getLoc(), TypeRange{valuesType, indicesType}, *context,
+        op.getInput(), valuesInit, indicesInit, prefix, axis,
+        op.getOrder() == ggml::SortOrder::Descending);
+    Value castInit = createGgmlEmptyTensor(rewriter, op.getLoc(), prefixType,
+                                           topK.getResultTensors()[1]);
+    if (!castInit)
+      return failure();
+    auto cast = hip::CastOp::create(rewriter, op.getLoc(), *context,
+                                    topK.getResultTensors()[1], castInit,
+                                    rewriter.getI64IntegerAttr(6));
+
+    // The new result is compact rather than an alias of the full sort buffer.
+    // Retain only the logical shape provenance needed by later GGML users.
+    if (Attribute ne = view->getAttr("ggml.ne"))
+      cast->setAttr("ggml.ne", ne);
+    cast->setAttr("ggml.contiguous", rewriter.getBoolAttr(true));
+
+    rewriter.replaceOp(view, cast.getResultTensors().front());
+    rewriter.eraseOp(op);
     return success();
   }
 };
@@ -636,8 +956,13 @@ struct RopeToHip final : OpRewritePattern<ggml::RopeOp> {
 
 } // namespace
 
+void populateGgmlArgsortPrefixFusionPatterns(RewritePatternSet &patterns) {
+  patterns.add<FuseArgsortPrefix>(patterns.getContext());
+}
+
 void populateGgmlComputeConversionPatterns(RewritePatternSet &patterns) {
-  patterns.add<SoftMaxToHip, TopKToHip, GluToHip, SetRowsToHip, RopeToHip>(
+  patterns.add<SumRowsToHip, ClampToHip, ScaleToHip, SoftMaxToHip, ArgsortToHip,
+               TopKToHip, GluToHip, SetRowsToHip, RopeToHip>(
       patterns.getContext());
 }
 
