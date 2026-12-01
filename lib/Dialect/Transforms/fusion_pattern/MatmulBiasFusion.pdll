@@ -23,8 +23,8 @@ Constraint CanFuseMatmulBias(matmul: Op, bias: Value, add: Op) {
   // The add must not broadcast the matmul result.
   HasSameShape(matmul.0, add.0);
   IsRowBias(bias, add.0);
-  // Float values share one element type; quantized ones each carry their
-  // own scale.
+  // Float values share one element type; quantized ones (mixed included)
+  // each carry their own scale.
   HasOneFloatElementType(matmul.0, bias, add.0);
 }
 
