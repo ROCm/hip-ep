@@ -217,12 +217,21 @@ potentially multi-gigabyte weights throughout shape inference.
 
 Passes that fold weight values at compile time read a carrier's payload through
 `readConstantData` (`include/hip/Dialect/IR/HipConstantData.h`), which handles
-inline values and file-backed ranges and declines memory-address carriers.
+inline values and file-backed ranges and declines memory-address carriers
+unless its caller vouches for the storage. External bool data is one byte per
+element, so it normalizes i1 bytes to one-bit values.
 `hip-fold-batchnorm`, `hip-decompose-conv-transpose`, and the NhwcConv
 conversion all use it, so they fold only weights at or below the importer's
 inline threshold (raise `XLNX_ABI_2_0_CLONE_EXTERNAL_DATA_THRESHOLD` to bring
 all initializers inline). A fold emits its result as a new inline carrier, so
-only the rewritten weights are copied.
+only the rewritten weights are copied. `hip-resolve-if-result-dims` also reads
+shape tensors through it, so an If branch whose Reshape target, Where mask or
+Gather index is an external initializer is still sized on the host. The
+in-process EP compile, which injects a `FileSystem` and keeps ORT's storage
+live, creates that pass with memory-address reads enabled
+(`OnnxToHipPipelineOptions::allowMemoryShapeConstants`), so a larger outer
+initializer captured as a shape tensor is sized too; the textual pass still
+rejects memory-address carriers.
 
 For externalized constants, the pass writes raw bytes to the configured
 constants file via `fs`, and emits the existing module attributes:
