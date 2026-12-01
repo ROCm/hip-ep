@@ -623,6 +623,8 @@ void ConvertOnnxToHipPass::runOnOperation() {
         populatePackBroadcastTo4DPatterns(preLoweringPatterns, ctx);
         populateAttentionWindowFoldPatterns(preLoweringPatterns, ctx);
         populateDecomposedAttentionFusionPatterns(preLoweringPatterns, ctx);
+        populateDecomposedRotaryEmbeddingFusionPatterns(preLoweringPatterns,
+                                                        ctx);
         populateQMoESigmoidRoutingFoldPatterns(preLoweringPatterns, ctx);
         populateIndexerRotaryFoldPatterns(preLoweringPatterns, ctx);
         populateIndexerCountsFoldPatterns(preLoweringPatterns, ctx);

@@ -32,6 +32,23 @@ func.func @mha_self(%ctx: !hip.context, %q: tensor<1x4x16xf16>,
   return %r : tensor<1x4x16xf16>
 }
 
+// Heads-major form: query, key and value all [B, N, S, H].
+// CHECK-LABEL: func.func @mha_heads_major
+// CHECK: tosa.matmul
+// CHECK: tosa.reduce_max
+// CHECK: tosa.matmul
+// CHECK-NOT: hip.multi_head_attention
+func.func @mha_heads_major(%ctx: !hip.context, %q: tensor<1x2x4x8xf16>,
+                           %k: tensor<1x2x6x8xf16>, %v: tensor<1x2x6x8xf16>,
+                           %o: tensor<1x4x16xf16>) -> tensor<1x4x16xf16>
+    attributes {rock.kernel} {
+  %r = hip.multi_head_attention(%ctx) ins(%q, %k, %v : tensor<1x2x4x8xf16>, tensor<1x2x6x8xf16>, tensor<1x2x6x8xf16>)
+      outs(%o : tensor<1x4x16xf16>)
+      {num_heads = 2 : i64, scale = 3.53553391e-01 : f32}
+      : tensor<1x4x16xf16>
+  return %r : tensor<1x4x16xf16>
+}
+
 // CHECK-LABEL: func.func @mha_cross
 // CHECK: tosa.matmul
 // CHECK-NOT: hip.multi_head_attention

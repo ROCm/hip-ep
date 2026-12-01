@@ -58,6 +58,7 @@ add_library(OnnxToHip STATIC
   PackBroadcastTo4D.cpp
   AttentionWindowFold.cpp
   DecomposedAttentionFusion.cpp
+  DecomposedRotaryEmbeddingFusion.cpp
   ShapeConversion.cpp
   ReshapeConversion.cpp
   CausalConvWithStateConversion.cpp

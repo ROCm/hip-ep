@@ -7669,8 +7669,30 @@ struct MhaConverter final : public OpConversionPattern<MultiHeadAttentionOp> {
           return rewriter.notifyMatchFailure(op, "unsupported key rank");
         }
       }
+    } else if (qInTy.getRank() == 4) {
+      // Heads-major: query, key and value all [B, N, S, H].
+      auto kTy = adaptor.getKey()
+                     ? dyn_cast<RankedTensorType>(adaptor.getKey().getType())
+                     : nullptr;
+      auto vTy = adaptor.getValue()
+                     ? dyn_cast<RankedTensorType>(adaptor.getValue().getType())
+                     : nullptr;
+      if (qInTy.getDimSize(1) != numHeads || !kTy || !vTy ||
+          !kTy.hasStaticShape() || !vTy.hasStaticShape() ||
+          kTy.getRank() != 4 || vTy.getRank() != 4 ||
+          kTy.getDimSize(1) != numHeads || vTy.getDimSize(1) != numHeads ||
+          kTy.getDimSize(3) != qInTy.getDimSize(3))
+        return rewriter.notifyMatchFailure(
+            op, "heads-major query needs [B,N,S,H] query, key and value");
+      seqQ = qInTy.getDimSize(2);
+      headDim = qInTy.getDimSize(3);
+      seqKv = kTy.getDimSize(2);
+      headDimV = vTy.getDimSize(3);
+      qBshd = transposePerm(query, {0, 2, 1, 3}, rewriter, loc);
+      kBshd = transposePerm(adaptor.getKey(), {0, 2, 1, 3}, rewriter, loc);
+      vBshd = transposePerm(adaptor.getValue(), {0, 2, 1, 3}, rewriter, loc);
     } else {
-      return rewriter.notifyMatchFailure(op, "query must be rank 3 or 5");
+      return rewriter.notifyMatchFailure(op, "query must be rank 3, 4 or 5");
     }
 
     if (adaptor.getBias()) {

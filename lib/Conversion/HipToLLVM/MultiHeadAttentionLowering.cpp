@@ -79,21 +79,34 @@ struct MultiHeadAttentionOpLowering
     // Runtime distinguishes by query rank (3 vs 5) and key/value presence.
     auto queryType = cast<MemRefType>(op.getQuery().getType());
     int64_t queryRank = queryType.getRank();
+    // Rank 4: query, key and value are all [batch, num_heads, seq, head_size],
+    // the heads-major form of the decomposed-attention fusion.
+    const bool headsMajor = queryRank == 4;
+    // dims[a] * dims[b] of a memref operand.
+    auto dimProduct = [&](Value converted, MemRefType type, int a,
+                          int b) -> Value {
+      return LLVM::MulOp::create(
+          rewriter, loc, getMemRefDimSize(type, a, converted, rewriter, loc),
+          getMemRefDimSize(type, b, converted, rewriter, loc));
+    };
 
     // Batch size = query dim 0 (always).
     Value batchSize = getMemRefDimSize(queryType, /*dimIdx=*/0,
                                        adaptor.getQuery(), rewriter, loc);
 
-    // Sequence length of query = query dim 1.
-    Value seqLenQ = getMemRefDimSize(queryType, /*dimIdx=*/1,
+    // Sequence length of query = query dim 1 (dim 2 heads-major).
+    Value seqLenQ = getMemRefDimSize(queryType, /*dimIdx=*/headsMajor ? 2 : 1,
                                      adaptor.getQuery(), rewriter, loc);
 
     // Hidden / packed-QKV-related fields are extracted from the right dim.
     // Rank 3 standard: query[..., 2] = hidden_size.
+    // Rank 4 heads-major: hidden_size = query[1] * query[3].
     // Rank 5 packed:  query[..., 2] = num_heads, [..., 4] = head_size,
     //                                 hidden_size = num_heads * head_size.
     Value queryHidden;
-    if (queryRank >= 3) {
+    if (headsMajor) {
+      queryHidden = dimProduct(adaptor.getQuery(), queryType, 1, 3);
+    } else if (queryRank >= 3) {
       queryHidden = getMemRefDimSize(queryType, /*dimIdx=*/2,
                                      adaptor.getQuery(), rewriter, loc);
     } else {
@@ -109,9 +122,9 @@ struct MultiHeadAttentionOpLowering
     // raw values forwarded.
     Value headSize;
     bool packedQkvRank5 = (queryRank == 5);
-    if (packedQkvRank5) {
-      headSize = getMemRefDimSize(queryType, /*dimIdx=*/4, adaptor.getQuery(),
-                                  rewriter, loc);
+    if (packedQkvRank5 || headsMajor) {
+      headSize = getMemRefDimSize(queryType, /*dimIdx=*/queryRank - 1,
+                                  adaptor.getQuery(), rewriter, loc);
     } else {
       // Sentinel 0 -- runtime derives head_size from hidden / num_heads.
       headSize = createI64Const(0);
@@ -124,7 +137,10 @@ struct MultiHeadAttentionOpLowering
     Value seqLenKV;
     if (op.getKey()) {
       auto keyType = cast<MemRefType>(op.getKey().getType());
-      if (keyType.getRank() >= 2)
+      if (headsMajor)
+        seqLenKV = getMemRefDimSize(keyType, /*dimIdx=*/2, adaptor.getKey(),
+                                    rewriter, loc);
+      else if (keyType.getRank() >= 2)
         seqLenKV = getMemRefDimSize(keyType, /*dimIdx=*/1, adaptor.getKey(),
                                     rewriter, loc);
       else
@@ -133,11 +149,14 @@ struct MultiHeadAttentionOpLowering
       seqLenKV = createI64Const(0);
     }
 
-    // v_hidden derived from value (rank-3 [B, seq_kv, v_hidden]) when present.
+    // v_hidden derived from value (rank-3 [B, seq_kv, v_hidden], or
+    // heads-major [B, N, seq_kv, head]) when present.
     Value vHidden;
     if (op.getValue()) {
       auto valueType = cast<MemRefType>(op.getValue().getType());
-      if (valueType.getRank() >= 3)
+      if (headsMajor)
+        vHidden = dimProduct(adaptor.getValue(), valueType, 1, 3);
+      else if (valueType.getRank() >= 3)
         vHidden = getMemRefDimSize(valueType, /*dimIdx=*/2, adaptor.getValue(),
                                    rewriter, loc);
       else
