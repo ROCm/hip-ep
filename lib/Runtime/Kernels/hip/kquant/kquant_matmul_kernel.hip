@@ -1362,6 +1362,243 @@ template <int Lanes> __device__ __forceinline__ float laneGroupSum(float value) 
   return value;
 }
 
+/// output [T, S, N]: route s of token t by expert ids[t, s]'s matrix, of
+/// activation row (t, s % R).
+template <typename Block,
+          float (*Dot)(const Block &, int, const int *, float, float),
+          int Lanes>
+__global__ void kquantMulMatIdQ8Kernel(
+    const Q8_1Block *__restrict__ activations,
+    const Block *__restrict__ packedWeights,
+    const int32_t *__restrict__ expertIds, float *__restrict__ output,
+    int64_t activationRoutes, int64_t selectedExperts, int64_t expertCount,
+    int64_t N, int64_t K, int64_t taskCount, int *deviceErrorFlag) {
+  const int lanes = Lanes ? Lanes : warpSize;
+  const int lane = threadIdx.x % lanes;
+  const int64_t task =
+      static_cast<int64_t>(blockIdx.x) * (blockDim.x / lanes) +
+      threadIdx.x / lanes;
+  if (task >= taskCount)
+    return;
+
+  const int64_t outputColumn = task % N;
+  const int64_t routeAndToken = task / N;
+  const int64_t selectedRoute = routeAndToken % selectedExperts;
+  const int64_t token = routeAndToken / selectedExperts;
+  const int expert = expertIds[token * selectedExperts + selectedRoute];
+  if (expert < 0 || expert >= expertCount) {
+    if (lane == 0) {
+      atomicCAS(deviceErrorFlag, 0, -1);
+      output[task] = __int_as_float(0x7fc00000);
+    }
+    return;
+  }
+
+  const int64_t activationRoute = selectedRoute % activationRoutes;
+  const int64_t activationBlocksPerRow = K / kQ8BlockElements;
+  constexpr int64_t groupsPerWeightBlock = kQ8GroupsPerWeightBlock<Block>;
+  const int64_t weightBlocksPerRow = K / kWeightBlockElements<Block>;
+  const Q8_1Block *activation =
+      activations +
+      (token * activationRoutes + activationRoute) * activationBlocksPerRow;
+  const Block *weight =
+      packedWeights +
+      (static_cast<int64_t>(expert) * N + outputColumn) * weightBlocksPerRow;
+
+  float sum = 0.0f;
+  for (int64_t group = lane; group < activationBlocksPerRow; group += lanes) {
+    int activationWords[8];
+    float activationScale;
+    float activationSum;
+    loadQ8_1(activation[group], activationWords, activationScale,
+             activationSum);
+    sum +=
+        Dot(weight[group / groupsPerWeightBlock], group % groupsPerWeightBlock,
+            activationWords, activationScale, activationSum);
+  }
+  sum = laneGroupSum<Lanes>(sum);
+  if (lane == 0)
+    output[task] = sum;
+}
+
+/// The gate and up products of each route, by its expert's two matrices,
+/// and their SwiGLU: output [T, S, N]. `TileN` output columns a lane group.
+template <typename GateBlock, typename UpBlock,
+          float (*GateDot)(const GateBlock &, int, const int *, float, float),
+          float (*UpDot)(const UpBlock &, int, const int *, float, float),
+          int TileN, int Lanes>
+__global__ void kquantMulMatIdSwiGluQ8Kernel(
+    const Q8_1Block *__restrict__ activations,
+    const GateBlock *__restrict__ gateWeights,
+    const UpBlock *__restrict__ upWeights,
+    const int32_t *__restrict__ expertIds, float *__restrict__ output,
+    int64_t activationRoutes, int64_t selectedExperts, int64_t expertCount,
+    int64_t N, int64_t K, int64_t taskCount, int *deviceErrorFlag) {
+  const int lanes = Lanes ? Lanes : warpSize;
+  const int lane = threadIdx.x % lanes;
+  const int64_t task =
+      static_cast<int64_t>(blockIdx.x) * (blockDim.x / lanes) +
+      threadIdx.x / lanes;
+  if (task >= taskCount)
+    return;
+
+  const int64_t outputTileCount = N / TileN + (N % TileN != 0);
+  const int64_t outputTile = task % outputTileCount;
+  const int64_t routeAndToken = task / outputTileCount;
+  const int64_t selectedRoute = routeAndToken % selectedExperts;
+  const int64_t token = routeAndToken / selectedExperts;
+  const int64_t outputColumnBase = outputTile * TileN;
+  float *routeOutput = output + (token * selectedExperts + selectedRoute) * N;
+  const int expert = expertIds[token * selectedExperts + selectedRoute];
+  if (expert < 0 || expert >= expertCount) {
+    if (lane == 0) {
+      atomicCAS(deviceErrorFlag, 0, -1);
+#pragma unroll
+      for (int column = 0; column < TileN; ++column)
+        if (outputColumnBase + column < N)
+          routeOutput[outputColumnBase + column] = __int_as_float(0x7fc00000);
+    }
+    return;
+  }
+
+  const int64_t activationRoute = selectedRoute % activationRoutes;
+  const int64_t activationBlocksPerRow = K / kQ8BlockElements;
+  constexpr int64_t gateGroupsPerBlock = kQ8GroupsPerWeightBlock<GateBlock>;
+  constexpr int64_t upGroupsPerBlock = kQ8GroupsPerWeightBlock<UpBlock>;
+  const int64_t gateBlocksPerRow = K / kWeightBlockElements<GateBlock>;
+  const int64_t upBlocksPerRow = K / kWeightBlockElements<UpBlock>;
+  const Q8_1Block *activation =
+      activations +
+      (token * activationRoutes + activationRoute) * activationBlocksPerRow;
+
+  float gateSums[TileN] = {};
+  float upSums[TileN] = {};
+  for (int64_t group = lane; group < activationBlocksPerRow; group += lanes) {
+    int activationWords[8];
+    float activationScale;
+    float activationSum;
+    loadQ8_1(activation[group], activationWords, activationScale,
+             activationSum);
+#pragma unroll
+    for (int column = 0; column < TileN; ++column) {
+      const int64_t outputColumn = outputColumnBase + column;
+      if (outputColumn < N) {
+        const int64_t expertRow =
+            static_cast<int64_t>(expert) * N + outputColumn;
+        const GateBlock *gate = gateWeights + expertRow * gateBlocksPerRow;
+        const UpBlock *up = upWeights + expertRow * upBlocksPerRow;
+        gateSums[column] += GateDot(gate[group / gateGroupsPerBlock],
+                                    group % gateGroupsPerBlock, activationWords,
+                                    activationScale, activationSum);
+        upSums[column] +=
+            UpDot(up[group / upGroupsPerBlock], group % upGroupsPerBlock,
+                  activationWords, activationScale, activationSum);
+      }
+    }
+  }
+#pragma unroll
+  for (int column = 0; column < TileN; ++column) {
+    gateSums[column] = laneGroupSum<Lanes>(gateSums[column]);
+    upSums[column] = laneGroupSum<Lanes>(upSums[column]);
+  }
+  if (lane == 0) {
+#pragma unroll
+    for (int column = 0; column < TileN; ++column)
+      if (outputColumnBase + column < N)
+        routeOutput[outputColumnBase + column] =
+            kquant_swiglu_value(gateSums[column], upSums[column]);
+  }
+}
+
+/// Each token's routes by their experts' matrices, each times its routing
+/// weight, added in route order: output [T, N].
+template <typename Block,
+          float (*Dot)(const Block &, int, const int *, float, float),
+          int TileN, int Lanes>
+__global__ void kquantMulMatIdWeightedSumQ8Kernel(
+    const Q8_1Block *__restrict__ activations,
+    const Block *__restrict__ packedWeights,
+    const int32_t *__restrict__ expertIds,
+    const float *__restrict__ routeWeights, float *__restrict__ output,
+    int64_t selectedExperts, int64_t expertCount, int64_t N, int64_t K,
+    int64_t taskCount, int *deviceErrorFlag) {
+  const int lanes = Lanes ? Lanes : warpSize;
+  const int lane = threadIdx.x % lanes;
+  const int64_t task =
+      static_cast<int64_t>(blockIdx.x) * (blockDim.x / lanes) +
+      threadIdx.x / lanes;
+  if (task >= taskCount)
+    return;
+
+  const int64_t outputTileCount = N / TileN + (N % TileN != 0);
+  const int64_t outputTile = task % outputTileCount;
+  const int64_t token = task / outputTileCount;
+  const int64_t outputColumnBase = outputTile * TileN;
+  const int64_t activationBlocksPerRow = K / kQ8BlockElements;
+  constexpr int64_t groupsPerWeightBlock = kQ8GroupsPerWeightBlock<Block>;
+  const int64_t weightBlocksPerRow = K / kWeightBlockElements<Block>;
+  float weightedSums[TileN] = {};
+
+  for (int64_t route = 0; route < selectedExperts; ++route) {
+    const int expert = expertIds[token * selectedExperts + route];
+    if (expert < 0 || expert >= expertCount) {
+      if (lane == 0) {
+        atomicCAS(deviceErrorFlag, 0, -1);
+#pragma unroll
+        for (int column = 0; column < TileN; ++column)
+          if (outputColumnBase + column < N)
+            output[token * N + outputColumnBase + column] =
+                __int_as_float(0x7fc00000);
+      }
+      return;
+    }
+
+    const Q8_1Block *activation =
+        activations + (token * selectedExperts + route) * activationBlocksPerRow;
+    float sums[TileN] = {};
+    for (int64_t group = lane; group < activationBlocksPerRow; group += lanes) {
+      int activationWords[8];
+      float activationScale;
+      float activationSum;
+      loadQ8_1(activation[group], activationWords, activationScale,
+               activationSum);
+#pragma unroll
+      for (int column = 0; column < TileN; ++column) {
+        const int64_t outputColumn = outputColumnBase + column;
+        if (outputColumn < N) {
+          const Block *weight =
+              packedWeights +
+              (static_cast<int64_t>(expert) * N + outputColumn) *
+                  weightBlocksPerRow;
+          sums[column] += Dot(weight[group / groupsPerWeightBlock],
+                              group % groupsPerWeightBlock, activationWords,
+                              activationScale, activationSum);
+        }
+      }
+    }
+#pragma unroll
+    for (int column = 0; column < TileN; ++column)
+      sums[column] = laneGroupSum<Lanes>(sums[column]);
+    if (lane == 0) {
+#pragma unroll
+      for (int column = 0; column < TileN; ++column) {
+        // GGML multiplies each route by its weight and adds the routes in
+        // order, rounding each step: so does this.
+        const float weighted = __fmul_rn(
+            sums[column], routeWeights[token * selectedExperts + route]);
+        weightedSums[column] =
+            route == 0 ? weighted : __fadd_rn(weightedSums[column], weighted);
+      }
+    }
+  }
+  if (lane == 0) {
+#pragma unroll
+    for (int column = 0; column < TileN; ++column)
+      if (outputColumnBase + column < N)
+        output[token * N + outputColumnBase + column] = weightedSums[column];
+  }
+}
+
 // Lanes per output column for routed rows: the whole wave (0), 16 or 8,
 // whichever leaves the fewest lane slots idle over K's Q8_1 groups, preferring
 // the wider split. It depends on K alone, so the routed kernels agree.
@@ -1404,12 +1641,85 @@ int64_t laneGroupGrid(int64_t taskCount, int threads, int lanes, int waveSize) {
              : grid;
 }
 
+template <typename Block,
+          float (*Dot)(const Block &, int, const int *, float, float)>
+int launchMulMatIdQ8(void *stream, const void *quantizedActivations,
+                     const void *packedWeights, const int32_t *expertIds,
+                     float *output, int64_t tokenCount,
+                     int64_t activationRoutes, int64_t selectedExperts,
+                     int64_t expertCount, int64_t N, int64_t K,
+                     int *deviceErrorFlag, const DeviceLaunchInfo &device) {
+  const int threads =
+      validatedMmvqThreads(device.waveSize, device.defaultMmvqThreads);
+  if (threads <= 0)
+    return -1;
+  const int lanes = mulMatIdLanes(K, device.waveSize);
+  const int64_t taskCount = tokenCount * selectedExperts * N;
+  const int64_t grid = laneGroupGrid(taskCount, threads, lanes, device.waveSize);
+  if (grid == 0)
+    return -1;
+  return withMulMatIdLanes(lanes, [&](auto lanesConstant) {
+    (void)hipGetLastError();
+    hipLaunchKernelGGL(
+        (kquantMulMatIdQ8Kernel<Block, Dot, decltype(lanesConstant)::value>),
+        dim3(static_cast<unsigned>(grid)), dim3(threads), 0,
+        static_cast<hipStream_t>(stream),
+        static_cast<const Q8_1Block *>(quantizedActivations),
+        static_cast<const Block *>(packedWeights), expertIds, output,
+        activationRoutes, selectedExperts, expertCount, N, K, taskCount,
+        deviceErrorFlag);
+    return static_cast<int>(hipGetLastError());
+  });
+}
+
 /// Many tokens (a prompt's) give each lane group two output columns, which
 /// reads each activation block once for both.
 bool useWideExpertOutputTile(int64_t tokenCount, int64_t N,
                              const DeviceLaunchInfo &device) {
   return tokenCount >= 128 && N >= 2 && device.waveSize == 32 &&
          device.defaultMmvqThreads == kGfx1151MmvqThreads;
+}
+
+template <typename GateBlock, typename UpBlock,
+          float (*GateDot)(const GateBlock &, int, const int *, float, float),
+          float (*UpDot)(const UpBlock &, int, const int *, float, float),
+          int TileN>
+int launchMulMatIdSwiGluQ8(void *stream, const void *quantizedActivations,
+                           const void *gateWeights, const void *upWeights,
+                           const int32_t *expertIds, float *output,
+                           int64_t tokenCount, int64_t activationRoutes,
+                           int64_t selectedExperts, int64_t expertCount,
+                           int64_t N, int64_t K, int *deviceErrorFlag,
+                           const DeviceLaunchInfo &device) {
+  const int threads =
+      validatedMmvqThreads(device.waveSize, device.defaultMmvqThreads);
+  if (threads <= 0)
+    return -1;
+  // Wide output tiles keep whole waves; single columns split them.
+  const int lanes = TileN == 1 ? mulMatIdLanes(K, device.waveSize) : 0;
+  const int64_t outputTileCount = N / TileN + (N % TileN != 0);
+  const int64_t taskCount = tokenCount * selectedExperts * outputTileCount;
+  const int64_t grid = laneGroupGrid(taskCount, threads, lanes, device.waveSize);
+  if (grid == 0)
+    return -1;
+  const auto launch = [&](auto lanesConstant) {
+    (void)hipGetLastError();
+    hipLaunchKernelGGL(
+        (kquantMulMatIdSwiGluQ8Kernel<GateBlock, UpBlock, GateDot, UpDot, TileN,
+                                      decltype(lanesConstant)::value>),
+        dim3(static_cast<unsigned>(grid)), dim3(threads), 0,
+        static_cast<hipStream_t>(stream),
+        static_cast<const Q8_1Block *>(quantizedActivations),
+        static_cast<const GateBlock *>(gateWeights),
+        static_cast<const UpBlock *>(upWeights), expertIds, output,
+        activationRoutes, selectedExperts, expertCount, N, K, taskCount,
+        deviceErrorFlag);
+    return static_cast<int>(hipGetLastError());
+  };
+  if constexpr (TileN == 1)
+    return withMulMatIdLanes(lanes, launch);
+  else
+    return launch(std::integral_constant<int, 0>{});
 }
 
 /// Whether `pointer` is aligned for `formatId`'s blocks.
