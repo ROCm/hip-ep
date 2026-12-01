@@ -14,4 +14,17 @@ __device__ __forceinline__ float kquant_swiglu_value(float gate, float up) {
   return gate * sigmoid * up;
 }
 
+// SwiGLU, or with a positive `limit` GGML's SWIGLU_OAI (gpt-oss's) as
+// hip_swiglu_clamped computes it: the gate clamped from above, the up
+// projection on both sides, g / (1 + exp(-alpha * g)) * (u + beta).
+__device__ __forceinline__ float kquant_glu_value(float gate, float up,
+                                                  float alpha, float beta,
+                                                  float limit) {
+  if (limit <= 0.0f)
+    return kquant_swiglu_value(gate, up);
+  const float g = fminf(gate, limit);
+  const float u = fminf(fmaxf(up, -limit), limit);
+  return g / (1.0f + expf(alpha * -g)) * (u + beta);
+}
+
 #endif // HIP_KQUANT_SWIGLU_DEVICE_H

@@ -6,12 +6,12 @@
 // The routed K-quant products (hip_kquant_mul_mat_id_*: a mixture of
 // experts' MUL_MAT_ID) against the host's Q8_1 dot products: each route by
 // its expert's matrix, their SwiGLU, and the routes' weighted sum, for every
-// format and SwiGLU format pair the entry points dispatch. One token and one
-// route (integer Q8_1 sums), a few tokens, and a prompt's 130 (two output
-// columns a lane group, and the expert-sorted MMQ path, also with duplicate
-// expert ids: one expert taking more rows than there are tokens); an expert
-// id out of range sets the error flag and makes its route NaN, on either
-// path.
+// format and SwiGLU format pair the entry points dispatch, also with the
+// experts' biases and SWIGLU_OAI (gpt-oss's). One token and one route (integer
+// Q8_1 sums), a few tokens, and a prompt's 130 (two output columns a lane
+// group, and the expert-sorted MMQ path, also with duplicate expert ids: one
+// expert taking more rows than there are tokens); an expert id out of range
+// sets the error flag and makes its route NaN, on either path.
 
 #include "KQuantTestSupport.h"
 #include "HipTestSupport.h"
@@ -98,6 +98,33 @@ bool close(float actual, float expected) {
          2e-3f * std::fmax(1.0f, std::fabs(expected));
 }
 
+/// A bias row [kExperts, kN] per expert, or none.
+std::vector<float> makeBias(bool present, float phase) {
+  std::vector<float> bias;
+  if (present) {
+    bias.resize(static_cast<size_t>(kExperts * kN));
+    for (size_t i = 0; i < bias.size(); ++i)
+      bias[i] = 0.3f * std::sin(static_cast<float>(i) * 0.37f + phase);
+  }
+  return bias;
+}
+
+float biasOf(const std::vector<float> &bias, int32_t expert, int64_t column) {
+  return bias.empty() ? 0.0f : bias[static_cast<size_t>(expert * kN + column)];
+}
+
+/// A device copy of `host`, or a null pointer for an empty one.
+struct OptionalDevice {
+  DeviceBuffer buffer;
+  bool ok;
+  explicit OptionalDevice(const std::vector<float> &host)
+      : buffer(std::max<size_t>(host.size(), 1) * sizeof(float)),
+        ok(host.empty() || upload(buffer, host)) {}
+  const float *pointer(const std::vector<float> &host) const {
+    return host.empty() ? nullptr : static_cast<const float *>(buffer.get());
+  }
+};
+
 template <typename Block>
 float routeDot(const std::vector<Block> &weights, int32_t expert,
                int64_t column, const Q8_1Block *activation, bool integerSum) {
@@ -122,7 +149,7 @@ struct ErrorFlag {
 
 template <typename Block>
 bool mulMatId(hipStream_t stream, int format, int64_t tokens, int64_t routes,
-              const char *name) {
+              const char *name, bool withBias = false) {
   const std::vector<Block> weights =
       makeKQuantWeights<Block>(kExperts * kN * kBlocksPerRow, 11);
   Activations activations(stream, tokens * routes);
@@ -131,15 +158,19 @@ bool mulMatId(hipStream_t stream, int format, int64_t tokens, int64_t routes,
   DeviceBuffer weightDevice(weights.size() * sizeof(Block));
   DeviceBuffer idDevice(ids.size() * sizeof(int32_t));
   DeviceBuffer outputDevice(actual.size() * sizeof(float));
+  const std::vector<float> bias = makeBias(withBias, 0.5f);
+  OptionalDevice biasDevice(bias);
   ErrorFlag flag;
   if (activations.host.empty() || !upload(weightDevice, weights) ||
-      !upload(idDevice, ids) || !outputDevice.get() || !flag.clear())
+      !upload(idDevice, ids) || !outputDevice.get() || !biasDevice.ok ||
+      !flag.clear())
     return false;
   if (hip_kquant_mul_mat_id_q8_1(
           stream, activations.device.get(), weightDevice.get(),
           static_cast<const int32_t *>(idDevice.get()),
-          static_cast<float *>(outputDevice.get()), tokens, routes, kSelected,
-          kExperts, kN, kK, format, flag.device.get()) != 0 ||
+          biasDevice.pointer(bias), static_cast<float *>(outputDevice.get()),
+          tokens, routes, kSelected, kExperts, kN, kK, format,
+          flag.device.get()) != 0 ||
       !checkHip(hipStreamSynchronize(stream), "mul_mat_id") ||
       !download(actual, outputDevice) || flag.read() != 0) {
     std::fprintf(stderr, "%s: %s did not run\n", kTestName, name);
@@ -151,8 +182,9 @@ bool mulMatId(hipStream_t stream, int format, int64_t tokens, int64_t routes,
       for (int64_t n = 0; n < kN; ++n) {
         const Q8_1Block *row =
             activations.host.data() + (t * routes + s % routes) * kGroupsPerRow;
-        const float expected =
-            routeDot(weights, ids[t * kSelected + s], n, row, integerSum);
+        const int32_t expert = ids[t * kSelected + s];
+        const float expected = routeDot(weights, expert, n, row, integerSum) +
+                               biasOf(bias, expert, n);
         const float got = actual[(t * kSelected + s) * kN + n];
         if (!close(got, expected)) {
           std::fprintf(stderr, "%s: %s [%lld,%lld,%lld] = %g, expected %g\n",
@@ -164,9 +196,10 @@ bool mulMatId(hipStream_t stream, int format, int64_t tokens, int64_t routes,
   return true;
 }
 
+/// With `oai`, gpt-oss's: the projections' biases and SWIGLU_OAI.
 template <typename GateBlock, typename UpBlock>
 bool swiglu(hipStream_t stream, int gateFormat, int upFormat, int64_t tokens,
-            const char *name) {
+            const char *name, bool oai = false) {
   const std::vector<GateBlock> gate =
       makeKQuantWeights<GateBlock>(kExperts * kN * kBlocksPerRow, 5);
   const std::vector<UpBlock> up =
@@ -178,16 +211,26 @@ bool swiglu(hipStream_t stream, int gateFormat, int upFormat, int64_t tokens,
   DeviceBuffer upDevice(up.size() * sizeof(UpBlock));
   DeviceBuffer idDevice(ids.size() * sizeof(int32_t));
   DeviceBuffer outputDevice(actual.size() * sizeof(float));
+  const std::vector<float> gateBias = makeBias(oai, 0.1f);
+  const std::vector<float> upBias = makeBias(oai, 1.3f);
+  OptionalDevice gateBiasDevice(gateBias);
+  OptionalDevice upBiasDevice(upBias);
+  const float alpha = oai ? 1.702f : 1.0f;
+  const float beta = oai ? 1.0f : 0.0f;
+  // A limit the projections reach, so both clamps take effect.
+  const float limit = oai ? 0.5f : 0.0f;
   ErrorFlag flag;
   if (activations.host.empty() || !upload(gateDevice, gate) ||
       !upload(upDevice, up) || !upload(idDevice, ids) || !outputDevice.get() ||
-      !flag.clear())
+      !gateBiasDevice.ok || !upBiasDevice.ok || !flag.clear())
     return false;
   if (hip_kquant_mul_mat_id_swiglu_q8_1(
           stream, activations.device.get(), gateDevice.get(), upDevice.get(),
           static_cast<const int32_t *>(idDevice.get()),
           static_cast<float *>(outputDevice.get()), tokens, 1, kSelected,
-          kExperts, kN, kK, gateFormat, upFormat, flag.device.get()) != 0 ||
+          kExperts, kN, kK, gateFormat, upFormat,
+          gateBiasDevice.pointer(gateBias), upBiasDevice.pointer(upBias),
+          alpha, beta, limit, flag.device.get()) != 0 ||
       !checkHip(hipStreamSynchronize(stream), "mul_mat_id_swiglu") ||
       !download(actual, outputDevice) || flag.read() != 0) {
     std::fprintf(stderr, "%s: %s did not run\n", kTestName, name);
@@ -199,9 +242,15 @@ bool swiglu(hipStream_t stream, int gateFormat, int upFormat, int64_t tokens,
       for (int64_t n = 0; n < kN; ++n) {
         const Q8_1Block *row = activations.host.data() + t * kGroupsPerRow;
         const int32_t expert = ids[t * kSelected + s];
-        const float g = routeDot(gate, expert, n, row, integerSum);
-        const float u = routeDot(up, expert, n, row, integerSum);
-        const float expected = g / (1.0f + std::exp(-g)) * u;
+        float g = routeDot(gate, expert, n, row, integerSum) +
+                  biasOf(gateBias, expert, n);
+        float u = routeDot(up, expert, n, row, integerSum) +
+                  biasOf(upBias, expert, n);
+        if (oai) {
+          g = std::fmin(g, limit);
+          u = std::fmin(std::fmax(u, -limit), limit);
+        }
+        const float expected = g / (1.0f + std::exp(-alpha * g)) * (u + beta);
         const float got = actual[(t * kSelected + s) * kN + n];
         if (!close(got, expected)) {
           std::fprintf(stderr, "%s: %s [%lld,%lld,%lld] = %g, expected %g\n",
@@ -215,7 +264,7 @@ bool swiglu(hipStream_t stream, int gateFormat, int upFormat, int64_t tokens,
 
 template <typename Block>
 bool weightedSum(hipStream_t stream, int format, int64_t tokens,
-                 int64_t selected, const char *name) {
+                 int64_t selected, const char *name, bool withBias = false) {
   const std::vector<Block> weights =
       makeKQuantWeights<Block>(kExperts * kN * kBlocksPerRow, 23);
   Activations activations(stream, tokens * selected);
@@ -228,17 +277,20 @@ bool weightedSum(hipStream_t stream, int format, int64_t tokens,
   DeviceBuffer idDevice(ids.size() * sizeof(int32_t));
   DeviceBuffer routeWeightDevice(routeWeights.size() * sizeof(float));
   DeviceBuffer outputDevice(actual.size() * sizeof(float));
+  const std::vector<float> bias = makeBias(withBias, 2.1f);
+  OptionalDevice biasDevice(bias);
   ErrorFlag flag;
   if (activations.host.empty() || !upload(weightDevice, weights) ||
       !upload(idDevice, ids) || !upload(routeWeightDevice, routeWeights) ||
-      !outputDevice.get() || !flag.clear())
+      !outputDevice.get() || !biasDevice.ok || !flag.clear())
     return false;
   if (hip_kquant_mul_mat_id_weighted_sum_q8_1(
           stream, activations.device.get(), weightDevice.get(),
           static_cast<const int32_t *>(idDevice.get()),
           static_cast<const float *>(routeWeightDevice.get()),
-          static_cast<float *>(outputDevice.get()), tokens, selected, kExperts,
-          kN, kK, format, flag.device.get()) != 0 ||
+          biasDevice.pointer(bias), static_cast<float *>(outputDevice.get()),
+          tokens, selected, kExperts, kN, kK, format,
+          flag.device.get()) != 0 ||
       !checkHip(hipStreamSynchronize(stream), "mul_mat_id_weighted_sum") ||
       !download(actual, outputDevice) || flag.read() != 0) {
     std::fprintf(stderr, "%s: %s did not run\n", kTestName, name);
@@ -251,9 +303,10 @@ bool weightedSum(hipStream_t stream, int format, int64_t tokens,
       for (int64_t s = 0; s < selected; ++s) {
         const Q8_1Block *row =
             activations.host.data() + (t * selected + s) * kGroupsPerRow;
-        expected +=
-            routeWeights[t * selected + s] *
-            routeDot(weights, ids[t * selected + s], n, row, integerSum);
+        const int32_t expert = ids[t * selected + s];
+        expected += routeWeights[t * selected + s] *
+                    (routeDot(weights, expert, n, row, integerSum) +
+                     biasOf(bias, expert, n));
       }
       const float got = actual[t * kN + n];
       if (!close(got, expected)) {
@@ -425,7 +478,7 @@ bool outOfRange(hipStream_t stream) {
     return false;
   if (hip_kquant_mul_mat_id_q8_1(
           stream, activations.device.get(), weightDevice.get(),
-          static_cast<const int32_t *>(idDevice.get()),
+          static_cast<const int32_t *>(idDevice.get()), /*bias=*/nullptr,
           static_cast<float *>(outputDevice.get()), 1, 1, kSelected, kExperts,
           kN, kK, HIP_KQUANT_FORMAT_Q4_K, flag.device.get()) != 0 ||
       !checkHip(hipStreamSynchronize(stream), "out of range") ||
@@ -495,6 +548,16 @@ int main() {
                                     kSelected, "weighted sum Q5_K");
     passed &= weightedSum<Q6KBlock>(stream, HIP_KQUANT_FORMAT_Q6_K, tokens,
                                     kSelected, "weighted sum Q6_K");
+    // gpt-oss's: the experts' biases (GGML's ADD_ID), and SWIGLU_OAI.
+    passed &= mulMatId<Q4KBlock>(stream, HIP_KQUANT_FORMAT_Q4_K, tokens, 1,
+                                 "Q4_K with a bias", /*withBias=*/true);
+    passed &= swiglu<Q4KBlock, Q4KBlock>(stream, HIP_KQUANT_FORMAT_Q4_K,
+                                         HIP_KQUANT_FORMAT_Q4_K, tokens,
+                                         "SwiGLU OAI with biases",
+                                         /*oai=*/true);
+    passed &= weightedSum<Q4KBlock>(stream, HIP_KQUANT_FORMAT_Q4_K, tokens,
+                                    kSelected, "weighted sum with a bias",
+                                    /*withBias=*/true);
   }
   // One token on one route: the weighted sum's integer Q8_1 sums.
   passed &= weightedSum<Q4KBlock>(stream, HIP_KQUANT_FORMAT_Q4_K, 1, 1,
