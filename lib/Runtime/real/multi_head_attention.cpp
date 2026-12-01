@@ -372,11 +372,14 @@ extern "C" int wrap_multi_head_attention(
             (long long)element_size_bytes);
     return -1;
   }
-  if (query_rank != 3) {
+  // Rank 4: query, key and value all [B, N, S, H] (the heads-major form of
+  // the decomposed-attention fusion); the output is [B, Sq, N*H] either way.
+  const bool heads_major = query_rank == 4;
+  if (query_rank != 3 && !heads_major) {
     fprintf(stderr,
-            "[multi_head_attention] ERROR: only rank-3 query [B,S,N*H] is "
-            "supported (got rank=%lld - packed QKV / BSN3H not yet "
-            "implemented)\n",
+            "[multi_head_attention] ERROR: only a rank-3 query [B,S,N*H] or "
+            "rank-4 [B,N,S,H] Q/K/V is supported (got rank=%lld - packed QKV "
+            "/ BSN3H not yet implemented)\n",
             (long long)query_rank);
     return -1;
   }
@@ -523,6 +526,52 @@ extern "C" int wrap_multi_head_attention(
       }
       return bsnd_rc;
     };
+    if (heads_major) {
+      // Q/K/V already per head: the BSND kernel reads all three in place.
+      OP_ROCTX_MARK("hip_ep.op.multi_head_attention.attn.flash_bnsd");
+      const int bnsd_rc = bsnd_result(
+          hip_mha_flash_prefill_bnsd(
+              stream, query, key, value, output, static_cast<int>(B),
+              static_cast<int>(N), static_cast<int>(Sq), static_cast<int>(Skv),
+              static_cast<int>(H), scale),
+          "per-head Q and");
+      if (bnsd_rc <= 0)
+        return bnsd_rc;
+      // Declined: the transposing kernel reads these K/V as they are and
+      // takes Q as [B, Sq, N, H].
+      const size_t sz_q = ((size_t)B * N * Sq * H * 2 + 63) & ~size_t{63};
+      if (hipdnn_ep_state_ensure_workspace(state, sz_q) != 0) {
+        fprintf(stderr,
+                "[multi_head_attention] ERROR: flash path failed to ensure "
+                "workspace of %zu bytes\n",
+                sz_q);
+        return -1;
+      }
+      void *d_Qbsnd = hipdnn_ep_state_get_workspace(state);
+      OP_ROCTX_MARK("hip_ep.op.multi_head_attention.prep.transpose");
+      if (!d_Qbsnd ||
+          hip_gqa_transpose_mid_dims(
+              stream, query, d_Qbsnd, static_cast<int>(B), static_cast<int>(N),
+              static_cast<int>(Sq), static_cast<int>(H), 2) != 0) {
+        fprintf(
+            stderr,
+            "[multi_head_attention] ERROR: flash path Q transpose failed\n");
+        return -1;
+      }
+      OP_ROCTX_MARK("hip_ep.op.multi_head_attention.attn.flash_prefill");
+      if (hip_mha_flash_prefill(
+              stream, d_Qbsnd, key, value, output, static_cast<int>(B),
+              static_cast<int>(N), static_cast<int>(Sq), static_cast<int>(Skv),
+              static_cast<int>(H), static_cast<int>(Skv), scale) != 0) {
+        fprintf(stderr,
+                "[multi_head_attention] ERROR: hip_mha_flash_prefill failed "
+                "for per-head Q/K/V B=%lld N=%lld Sq=%lld Skv=%lld H=%lld\n",
+                (long long)B, (long long)N, (long long)Sq, (long long)Skv,
+                (long long)H);
+        return -1;
+      }
+      return 0;
+    }
     if (!kv_contig) {
       OP_ROCTX_MARK("hip_ep.op.multi_head_attention.attn.flash_bsnd");
       const int bsnd_rc = bsnd_result(
@@ -622,8 +671,9 @@ extern "C" int wrap_multi_head_attention(
   // order), so we can point straight at the input buffer instead of copying.
   const size_t align = 64;
   auto align_up = [&](size_t v) { return (v + align - 1) & ~(align - 1); };
-  const bool need_q_trans = (Sq > 1);
-  const bool need_kv_trans = (Skv > 1);
+  // Heads-major Q/K/V are BNSH already; only O goes back to BSHD.
+  const bool need_q_trans = (Sq > 1) && !heads_major;
+  const bool need_kv_trans = (Skv > 1) && !heads_major;
   const bool need_o_trans = (Sq > 1);
   const size_t sz_q_bnsh = need_q_trans ? align_up(B * N * Sq * H * 2) : 0;
   const size_t sz_k_bnsh = need_kv_trans ? align_up(B * N * Skv * H * 2) : 0;

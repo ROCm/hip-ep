@@ -33,6 +33,11 @@
 // Every Reshape here is between two row-major views of the same bytes, so the
 // projections feed MultiHeadAttention without a copy.
 //
+// When an op between the head split and the MatMuls (a RoPE or a norm, as in
+// FLUX.1) leaves Q, K or V with no BSNH tensor behind it, the node takes all
+// three as rank-4 [B, N, S, H] instead, transposing a BSNH base to match; the
+// runtime reads that layout per head without a copy.
+//
 // Only shapes the flash path runs are taken (fp16, static, head dim <= 256,
 // Sq > 1); anything else keeps its primitive lowering. Rooted on onnx.Softmax
 // and run in the pre-lowering set, before convertComputeOps rewrites the
@@ -321,12 +326,30 @@ struct DecomposedAttentionToMultiHeadAttention : public mlir::RewritePattern {
     TracedOperand q = traceOperand(qk->getOperand(0), 4);
     TracedOperand k = traceOperand(qk->getOperand(1), 4);
     TracedOperand v = traceOperand(pv->getOperand(1), 4);
-    // Q and V must be BNSH views of BSNH bases; K^T a BNHS view, or a BNSH
-    // view when the score MatMul already carries the transpose.
+    // Each base is either a BSNH projection, which Q and V view as BNSH, or
+    // already BNSH: a RoPE or a norm after the head split (FLUX.1) leaves no
+    // BSNH tensor to read. K^T is the BNHS view of either, or the BNSH one
+    // when the score MatMul already carries the transpose.
+    const llvm::SmallVector<int64_t> identity = {0, 1, 2, 3};
     const llvm::SmallVector<int64_t> bsnhToBnsh = {0, 2, 1, 3};
     const llvm::SmallVector<int64_t> bsnhToBnhs = {0, 2, 3, 1};
-    if (!isPerm(q.perm, bsnhToBnsh) || !isPerm(v.perm, bsnhToBnsh) ||
-        !isPerm(k.perm, kTransposed ? bsnhToBnsh : bsnhToBnhs))
+    const llvm::SmallVector<int64_t> bnshToBnhs = {0, 1, 3, 2};
+    // Whether the base is heads-major, or std::nullopt for another layout.
+    auto headsMajor =
+        [&](llvm::ArrayRef<int64_t> perm, llvm::ArrayRef<int64_t> fromBsnh,
+            llvm::ArrayRef<int64_t> fromBnsh) -> std::optional<bool> {
+      if (isPerm(perm, fromBsnh))
+        return false;
+      if (isPerm(perm, fromBnsh))
+        return true;
+      return std::nullopt;
+    };
+    const std::optional<bool> qBnsh = headsMajor(q.perm, bsnhToBnsh, identity);
+    const std::optional<bool> kBnsh =
+        kTransposed ? headsMajor(k.perm, bsnhToBnsh, identity)
+                    : headsMajor(k.perm, bsnhToBnhs, bnshToBnhs);
+    const std::optional<bool> vBnsh = headsMajor(v.perm, bsnhToBnsh, identity);
+    if (!qBnsh || !kBnsh || !vBnsh)
       return rewriter.notifyMatchFailure(softmax, "qkv.layout");
     if (v.scale != 1.0)
       return rewriter.notifyMatchFailure(softmax, "value.scaled");
@@ -337,14 +360,24 @@ struct DecomposedAttentionToMultiHeadAttention : public mlir::RewritePattern {
     auto vType = staticF16Rank4(v.base);
     if (!qType || !kType || !vType)
       return rewriter.notifyMatchFailure(softmax, "qkv.not_static_f16_4d");
+    // A base's sequence and head dims, by its layout.
+    auto seqDim = [](mlir::RankedTensorType t, bool bnsh) {
+      return t.getDimSize(bnsh ? 2 : 1);
+    };
+    auto headsDim = [](mlir::RankedTensorType t, bool bnsh) {
+      return t.getDimSize(bnsh ? 1 : 2);
+    };
     const int64_t batch = qType.getDimSize(0);
-    const int64_t sq = qType.getDimSize(1);
-    const int64_t heads = qType.getDimSize(2);
+    const int64_t sq = seqDim(qType, *qBnsh);
+    const int64_t heads = headsDim(qType, *qBnsh);
     const int64_t headDim = qType.getDimSize(3);
-    const int64_t skv = kType.getDimSize(1);
-    if (kType.getShape() != vType.getShape() || kType.getDimSize(0) != batch ||
-        kType.getDimSize(2) != heads || kType.getDimSize(3) != headDim)
-      return rewriter.notifyMatchFailure(softmax, "qkv.shape_mismatch");
+    const int64_t skv = seqDim(kType, *kBnsh);
+    for (auto [type, bnsh] :
+         {std::make_pair(kType, *kBnsh), std::make_pair(vType, *vBnsh)}) {
+      if (type.getDimSize(0) != batch || seqDim(type, bnsh) != skv ||
+          headsDim(type, bnsh) != heads || type.getDimSize(3) != headDim)
+        return rewriter.notifyMatchFailure(softmax, "qkv.shape_mismatch");
+    }
     if (scoresType.getShape() !=
         llvm::ArrayRef<int64_t>({batch, heads, sq, skv}))
       return rewriter.notifyMatchFailure(softmax, "scores.shape_mismatch");
@@ -375,13 +408,40 @@ struct DecomposedAttentionToMultiHeadAttention : public mlir::RewritePattern {
     mlir::MLIRContext *ctx = rewriter.getContext();
     rewriter.setInsertionPoint(pv);
     const int64_t hidden = heads * headDim;
-    mlir::Value q3 = reshapeTo(rewriter, loc, q.base, {batch, sq, hidden});
-    mlir::Value k3 = reshapeTo(rewriter, loc, k.base, {batch, skv, hidden});
-    mlir::Value v3 = reshapeTo(rewriter, loc, v.base, {batch, skv, hidden});
+    // With every base BSNH the node takes its [B, S, N*H] views. With any
+    // base heads-major it takes all three as [B, N, S, H] (a BSNH base
+    // transposed), which the runtime reads per head in place.
+    const bool headsMajorForm = *qBnsh || *kBnsh || *vBnsh;
+    auto asBnsh = [&](mlir::Value base, bool bnsh) -> mlir::Value {
+      if (bnsh)
+        return base;
+      auto type = mlir::cast<mlir::RankedTensorType>(base.getType());
+      auto target =
+          mlir::RankedTensorType::get({type.getDimSize(0), type.getDimSize(2),
+                                       type.getDimSize(1), type.getDimSize(3)},
+                                      type.getElementType());
+      mlir::OperationState trState(loc, "onnx.Transpose");
+      trState.addOperands(base);
+      trState.addTypes(target);
+      trState.addAttribute("perm", rewriter.getI64ArrayAttr(bsnhToBnsh));
+      return rewriter.create(trState)->getResult(0);
+    };
+    mlir::Value qIn, kIn, vIn;
+    if (headsMajorForm) {
+      qIn = asBnsh(q.base, *qBnsh);
+      kIn = asBnsh(k.base, *kBnsh);
+      vIn = asBnsh(v.base, *vBnsh);
+    } else {
+      qIn = reshapeTo(rewriter, loc, q.base, {batch, sq, hidden});
+      kIn = reshapeTo(rewriter, loc, k.base, {batch, skv, hidden});
+      vIn = reshapeTo(rewriter, loc, v.base, {batch, skv, hidden});
+    }
 
     // Everything between the replacement's inputs and the output, collected
     // before any of it is touched.
-    const mlir::Value stops[] = {q3, k3, v3};
+    llvm::SmallVector<mlir::Value, 3> stops = {qIn, kIn, vIn};
+    if (headsMajorForm)
+      stops = {q.base, k.base, v.base};
     llvm::SmallVector<mlir::Operation *> chain = {pv};
     collectChain(probs, stops, chain);
     collectChain(qk->getOperand(1), stops, chain);
@@ -390,7 +450,7 @@ struct DecomposedAttentionToMultiHeadAttention : public mlir::RewritePattern {
     auto mhaType =
         mlir::RankedTensorType::get({batch, sq, hidden}, rewriter.getF16Type());
     mlir::OperationState mhaState(loc, "onnx.Custom");
-    mhaState.addOperands({q3, k3, v3});
+    mhaState.addOperands({qIn, kIn, vIn});
     mhaState.addTypes(mhaType);
     mhaState.addAttribute("function_name",
                           rewriter.getStringAttr("MultiHeadAttention"));
@@ -419,7 +479,8 @@ struct DecomposedAttentionToMultiHeadAttention : public mlir::RewritePattern {
 
     LLVM_DEBUG(llvm::dbgs() << "[" DEBUG_TYPE "] fused B=" << batch
                             << " N=" << heads << " Sq=" << sq << " Skv=" << skv
-                            << " H=" << headDim << " scale=" << scale << "\n");
+                            << " H=" << headDim << " scale=" << scale
+                            << (headsMajorForm ? " BNSH" : " BSNH") << "\n");
     ++NumDecomposedAttentionFused;
     return mlir::success();
   }

@@ -1007,14 +1007,16 @@ int wrap_group_query_attention_ring_f16(
 //
 // Optional pointer args: pass nullptr if the corresponding input/output is
 // absent. Shape parameters describe the query layout the compiler observed:
-//   query_rank      = 3 (standard [B, S, hidden]) or
-//                     5 (packed QKV [B, S_kv, num_heads, 3, head_size])
-//   query_hidden    = query.shape[2] when rank==3 (else 0)
-//   head_size       = query.shape[-1] when rank==5 (else 0; runtime derives
-//                                                   from hidden / num_heads)
-//   seq_len_kv      = key.shape[1] when key is provided else 0
+//   query_rank      = 3 (standard [B, S, hidden]),
+//                     4 (query, key and value all [B, num_heads, S, head_size])
+//                     or 5 (packed QKV [B, S_kv, num_heads, 3, head_size])
+//   query_hidden    = query.shape[2] when rank==3, num_heads * head_size when
+//                     rank==4 (else 0)
+//   head_size       = query.shape[-1] when rank==4 or 5 (else 0; runtime
+//                                       derives from hidden / num_heads)
+//   seq_len_kv      = key's sequence dim when key is provided else 0
 //                     (self-attention: == seq_len_q at runtime)
-//   v_hidden        = value.shape[2] when value is provided else 0
+//   v_hidden        = value's hidden size when value is provided else 0
 int wrap_multi_head_attention(
     RuntimeState *state,
     int op_state_slot, // per-instance op-state slot (GEMM descriptor cache)

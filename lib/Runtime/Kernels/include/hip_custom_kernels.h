@@ -1409,6 +1409,14 @@ HIP_KERNEL_API int hip_mha_flash_prefill_bsnd_kv(
     void* stream, const void* Q, const void* K, const void* V, void* O,
     int B, int N, int sq, int skv, int d, float scale);
 
+/* hip_mha_flash_prefill_bnsd: hip_mha_flash_prefill_bsnd with Q, K and V all
+ * [B, N, S, d] (the heads-major form of the decomposed-attention fusion: a
+ * RoPE or a norm after the head split); O stays [B, sq, N, d]. Same limits
+ * and return values. */
+HIP_KERNEL_API int hip_mha_flash_prefill_bnsd(
+    void* stream, const void* Q, const void* K, const void* V, void* O,
+    int B, int N, int sq, int skv, int d, float scale);
+
 /* FA-2 split-K GQA decode (sq == 1, d in {64, 96, 128, 256},
  * HPG=H/G in {1,2,3,4,5,6,8,16}, and HPG=9 at d == 128):
  * GQA-aware kernel that loads K/V tiles into LDS once and reuses them

@@ -75,3 +75,37 @@ module {
 // CHECK: llvm.extractvalue {{.*}}[3, 2]
 // CHECK: llvm.call @wrap_multi_head_attention
 // CHECK-SAME: -> i32
+
+// =============================================================================
+// Heads-major form: query, key and value all [B, N, S, H]. seq_len_q and
+// seq_len_kv come from dim 2, query_hidden and v_hidden are dim 1 * dim 3,
+// head_size is dim 3, and query_rank is 4.
+// =============================================================================
+module {
+  func.func @test_multi_head_attention_heads_major(
+      %ctx: !hip.context,
+      %query: memref<1x2x64x16xf16, 1>,
+      %key: memref<1x2x48x16xf16, 1>,
+      %value: memref<1x2x48x16xf16, 1>,
+      %output: memref<1x64x32xf16, 1>) {
+    hip.multi_head_attention(%ctx)
+        ins(%query, %key, %value :
+            memref<1x2x64x16xf16, 1>, memref<1x2x48x16xf16, 1>,
+            memref<1x2x48x16xf16, 1>)
+        outs(%output : memref<1x64x32xf16, 1>)
+        {num_heads = 2 : i64,
+         mask_filter_value = -1.000000e+04 : f32,
+         scale = 2.500000e-01 : f32,
+         unidirectional = 0 : i64}
+    return
+  }
+}
+
+// CHECK-LABEL: llvm.func @test_multi_head_attention_heads_major
+// CHECK: %[[SQ:.+]] = llvm.mlir.constant(64 : i64) : i64
+// CHECK: %[[QH:.+]] = llvm.mul
+// CHECK: %[[HEAD:.+]] = llvm.mlir.constant(16 : i64) : i64
+// CHECK: %[[SKV:.+]] = llvm.mlir.constant(48 : i64) : i64
+// CHECK: %[[VH:.+]] = llvm.mul
+// CHECK: %[[RANK:.+]] = llvm.mlir.constant(4 : i64) : i64
+// CHECK: llvm.call @wrap_multi_head_attention({{(%[^,]+, ){20}%[^,]+, }}%[[SQ]], %[[SKV]], %[[QH]], %[[VH]], %[[HEAD]], %[[RANK]], %{{[^)]+}})
