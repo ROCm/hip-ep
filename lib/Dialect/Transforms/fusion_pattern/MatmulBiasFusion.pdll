@@ -7,8 +7,9 @@
 //   ->
 //   %y = hip.matmul(%ctx) ins(%a, %w, %bias) outs(%e1)
 //
-// Structure only: shapes, a row bias and one element type; whether a kernel
-// exists is not checked.
+// Structure only: float and quant-typed chains fuse alike, and whether a kernel
+// exists is not checked. For quantized types the matmul result's own
+// quantization is dropped; the fused op quantizes once.
 //
 // Included by HipFusionTransformPatterns.pdll, which declares the native
 // helpers used below. Not compilable on its own.
@@ -22,7 +23,8 @@ Constraint CanFuseMatmulBias(matmul: Op, bias: Value, add: Op) {
   // The add must not broadcast the matmul result.
   HasSameShape(matmul.0, add.0);
   IsRowBias(bias, add.0);
-  // One element type: a bias of another precision has no single meaning.
+  // Float values share one element type; quantized ones each carry their
+  // own scale.
   HasOneFloatElementType(matmul.0, bias, add.0);
 }
 

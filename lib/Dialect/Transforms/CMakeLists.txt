@@ -39,6 +39,7 @@ add_library(HipDialectTransforms STATIC
   DecomposeMatMulNBits.cpp
   ExternalizeConstants.cpp
   FixLoopAccumulatorOffset.cpp
+  FoldQdqToQuantTypes.cpp
   FoldBatchNorm.cpp
   FoldLayerNorm.cpp
   FoldConstantExtracts.cpp
@@ -54,6 +55,7 @@ add_library(HipDialectTransforms STATIC
   InferLoopBodyShapesPass.cpp
   InferShapesPass.cpp
   KernelOutline.cpp
+  LegalizeQuantTypes.cpp
   LoopBodyToOutParams.cpp
   LowerAllocs.cpp
   HoistPointwiseOverViews.cpp
