@@ -35,9 +35,6 @@ int64_t mlir::hipsr::getHipdnnDataType(Type elemType) {
   if (elemType.isInteger(64)) {
     return HIPDNN_EP_DATATYPE_INT64;
   }
-  // A bool shares the unsigned-byte slot. The runtime gives every element its
-  // own byte and reads a mask as 0 or 1, so an i1 tensor and a ui8 one have the
-  // same representation.
   if (elemType.isUnsignedInteger(8) || elemType.isInteger(1)) {
     return HIPDNN_EP_DATATYPE_UINT8;
   }

@@ -83,15 +83,14 @@ module {
     hip.cast(%ctx) ins(%input : memref<8xi1, 1>)
                    outs(%output : memref<8xi64, 1>) {to = 7 : i64}
 
-    // CHECK-DAG: llvm.mlir.constant(7 : i64) : i64
-    // CHECK-DAG: llvm.mlir.constant(4 : i64) : i64
-    // CHECK: llvm.call @wrap_cast({{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64) -> i32
+    // CHECK: %[[SRC:.*]] = llvm.mlir.constant(11 : i64) : i64
+    // CHECK: %[[DST:.*]] = llvm.mlir.constant(4 : i64) : i64
+    // CHECK: llvm.call @wrap_cast({{.*}}, %[[SRC]], %[[DST]]) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64) -> i32
 
     return
   }
 
-  // Test 5: an i1 source is already a 0/1 byte, so i1 -> i1 and i1 -> ui8 with
-  // `to = 9` (ONNX BOOL) are plain UINT8 -> UINT8 copies.
+  // Test 5: bool casts use the dedicated BOOL datatype.
   func.func @cast_i1_to_i1(
       %ctx: !hip.context,
       %input: memref<8xi1, 1>,
@@ -101,8 +100,8 @@ module {
     hip.cast(%ctx) ins(%input : memref<8xi1, 1>)
                    outs(%output : memref<8xi1, 1>) {to = 9 : i64}
 
-    // CHECK: %[[SRC:.*]] = llvm.mlir.constant(7 : i64) : i64
-    // CHECK: %[[DST:.*]] = llvm.mlir.constant(7 : i64) : i64
+    // CHECK: %[[SRC:.*]] = llvm.mlir.constant(11 : i64) : i64
+    // CHECK: %[[DST:.*]] = llvm.mlir.constant(11 : i64) : i64
     // CHECK: llvm.call @wrap_cast({{.*}}, %[[SRC]], %[[DST]]) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64) -> i32
 
     return
@@ -117,8 +116,8 @@ module {
     hip.cast(%ctx) ins(%input : memref<8xi1, 1>)
                    outs(%output : memref<8xui8, 1>) {to = 9 : i64}
 
-    // CHECK: %[[SRC:.*]] = llvm.mlir.constant(7 : i64) : i64
-    // CHECK: %[[DST:.*]] = llvm.mlir.constant(7 : i64) : i64
+    // CHECK: %[[SRC:.*]] = llvm.mlir.constant(11 : i64) : i64
+    // CHECK: %[[DST:.*]] = llvm.mlir.constant(11 : i64) : i64
     // CHECK: llvm.call @wrap_cast({{.*}}, %[[SRC]], %[[DST]]) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64) -> i32
 
     return
