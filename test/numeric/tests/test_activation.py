@@ -229,6 +229,31 @@ class TestElu:
         compare_outputs(actual, expected, atol=atol)
 
 
+class TestSoftmaxNonLastAxis:
+    """Softmax over a non-last axis (YOLOv8-v12 DFL head: axis 1 of [1, 16, 4, A]).
+
+    The importer stamps the opset >= 13 schema version, and the compiler moves
+    the axis to the end with a Transpose on each side.
+    """
+
+    @pytest.mark.parametrize(
+        "dtype,shape,axis,atol",
+        [
+            (np.float32, [1, 16, 4, 840], 1, 1e-5),
+            (np.float32, [2, 8, 64], -2, 1e-5),
+            (np.float16, [1, 16, 4, 840], 1, 2e-3),
+        ],
+    )
+    def test_softmax_axis(self, model_runner, dtype, shape, axis, atol):
+        model = _make_unary_model("Softmax", dtype, shape, axis=axis)
+
+        rng = np.random.default_rng(42)
+        x = rng.uniform(-6, 6, shape).astype(dtype)
+
+        actual, expected = model_runner.run_sample(model, [x])
+        compare_outputs(actual, expected, atol=atol)
+
+
 class TestSwish:
     """Swish(x) = x * sigmoid(alpha * x), introduced in ONNX opset 24."""
 
