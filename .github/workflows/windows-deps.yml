@@ -690,6 +690,22 @@ jobs:
             }
           }
 
+      - name: Redirect OGA extensions dependency
+        if: steps.cache-oga.outputs.cache-hit != 'true'
+        shell: pwsh
+        working-directory: ${{ github.workspace }}\source-oga
+        run: |
+          $path = "cmake/deps.txt"
+          $oldUrl = "https://github.com/microsoft/onnxruntime-extensions.git"
+          $newUrl = "https://github.com/cliu1003/onnxruntime_extensions-bak.git"
+          $content = Get-Content -Raw $path
+          if (-not $content.Contains($oldUrl)) {
+            throw "Expected OGA extensions dependency URL was not found in $path"
+          }
+          $content = $content.Replace($oldUrl, $newUrl)
+          Set-Content -Path $path -Value $content -NoNewline
+          Write-Host "Using OGA extensions dependency: $newUrl"
+
       - name: Prepare ORT_HOME for OGA
         if: steps.cache-oga.outputs.cache-hit != 'true'
         shell: bash
