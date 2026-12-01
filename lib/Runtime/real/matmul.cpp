@@ -501,9 +501,9 @@ int wrap_hipblasLtMatmul(RuntimeState *state, int op_state_slot, const void *A,
 
   // One fp32 row against a transposed B (a mixture of experts' f32 router
   // gate): a dot product per output beats hipBLASLt's algorithms for one row
-  // and saves its host time.
+  // and saves its host time. N and K above 16384 are unmeasured.
   if (elem_size == 4 && M == 1 && batch_count == 1 && transB && N > 0 &&
-      N <= INT32_MAX && K > 0 && K <= INT32_MAX) {
+      N <= 16384 && K > 0 && K <= 16384) {
     RUNTIME_DEBUG_LOG("[REAL] wrap_hipblasLtMatmul: f32 GEMV N=%lld K=%lld\n",
                       (long long)N, (long long)K);
     OP_ROCTX_MARK("hip_ep.op.matmul.run.gemv");
