@@ -4,10 +4,13 @@
  */
 
 // The gate and up K-quant projections of one Q8_1 activation feeding
-// hip.swiglu, as hip.kquant_swiglu_q8_1, and the experts' gate and up
-// projections of one routed activation, as hip.kquant_mul_mat_id_swiglu_q8_1.
+// hip.swiglu, or hip.gelu and hip.mul (GEGLU), as hip.kquant_swiglu_q8_1, and
+// the experts' gate and up projections of one routed activation, as
+// hip.kquant_mul_mat_id_swiglu_q8_1; a projection read in column ranges as a
+// projection of each range's rows, which those fusions then see.
 
 #include "GgmlToHipUtils.h"
+#include "mlir/Dialect/Utils/ReshapeOpsUtils.h"
 #include "mlir/Dialect/Utils/StaticValueUtils.h"
 #include "llvm/Support/MathExtras.h"
 
@@ -15,8 +18,10 @@ namespace mlir {
 namespace hip {
 namespace {
 
+/// Whether `value` holds whole rows of K values in `format`, rows
+/// `rowOffset` to `rowOffset + n` among them.
 static bool hasSupportedPackedWeight(Value value, int64_t n, int64_t k,
-                                     StringRef format) {
+                                     StringRef format, int64_t rowOffset = 0) {
   auto type = dyn_cast<RankedTensorType>(value.getType());
   if (!type || type.getRank() != 1 || !type.hasStaticShape() ||
       !type.getElementType().isUnsignedInteger(8))
@@ -24,7 +29,11 @@ static bool hasSupportedPackedWeight(Value value, int64_t n, int64_t k,
   std::optional<kquant::Format> packedFormat = kquant::parseFormat(format);
   std::optional<int64_t> bytes =
       packedFormat ? kquant::getPackedBytes(*packedFormat, n, k) : std::nullopt;
-  return bytes && type.getNumElements() == *bytes;
+  if (!bytes)
+    return false;
+  const int64_t rowBytes = *bytes / n;
+  return rowOffset >= 0 && type.getNumElements() % rowBytes == 0 &&
+         type.getNumElements() / rowBytes >= rowOffset + n;
 }
 
 /// Whether the projections' formats have a fused kernel.
@@ -77,6 +86,275 @@ static void retargetShapeUses(PatternRewriter &rewriter,
   }
 }
 
+/// Whether `size`, a slice's extent of `source`'s `dimension`, is all of it.
+static bool spansDimension(OpFoldResult size, Value source, int64_t dimension) {
+  auto type = cast<RankedTensorType>(source.getType());
+  if (std::optional<int64_t> extent = getConstantIntValue(size))
+    return !type.isDynamicDim(dimension) &&
+           *extent == type.getDimSize(dimension);
+  auto dim = dyn_cast_or_null<tensor::DimOp>(
+      dyn_cast<Value>(size) ? dyn_cast<Value>(size).getDefiningOp() : nullptr);
+  return dim && dim.getSource() == source &&
+         getConstantIntValue(dim.getIndex()) == dimension;
+}
+
+/// Whether `product` ([D0, D1, M, n]) is read only in static column ranges
+/// of whole rows, other than by its extents: `slices` those ranges.
+static bool readInColumnSlices(Value product, int64_t n,
+                               SmallVectorImpl<tensor::ExtractSliceOp> &slices,
+                               SmallVectorImpl<tensor::DimOp> &shapeUses) {
+  for (OpOperand &use : product.getUses()) {
+    if (auto dim = dyn_cast<tensor::DimOp>(use.getOwner())) {
+      std::optional<int64_t> index = getConstantIntValue(dim.getIndex());
+      if (!index || *index < 0 || *index >= 4)
+        return false;
+      shapeUses.push_back(dim);
+      continue;
+    }
+    auto slice = dyn_cast<tensor::ExtractSliceOp>(use.getOwner());
+    // A slice may drop unit dimensions, but not the columns.
+    if (!slice || slice.getSourceType().getRank() != 4 ||
+        !slice.hasUnitStride() || slice.getDroppedDims().test(3))
+      return false;
+    SmallVector<OpFoldResult> offsets = slice.getMixedOffsets();
+    SmallVector<OpFoldResult> sizes = slice.getMixedSizes();
+    for (int64_t dimension = 0; dimension < 3; ++dimension) {
+      if (getConstantIntValue(offsets[dimension]) != 0 ||
+          !spansDimension(sizes[dimension], product, dimension))
+        return false;
+    }
+    std::optional<int64_t> offset = getConstantIntValue(offsets[3]);
+    std::optional<int64_t> size = getConstantIntValue(sizes[3]);
+    if (!offset || !size || *offset < 0 || *size <= 0 || *offset + *size > n ||
+        *size == n)
+      return false;
+    slices.push_back(slice);
+  }
+  return !slices.empty();
+}
+
+/// A packed projection of an F32 activation read only in column ranges, as a
+/// projection of its Q8_1 blocks, which SliceKQuantProjection then splits.
+struct PrepareSlicedKQuantProjection final : OpRewritePattern<KQuantMatmulOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(KQuantMatmulOp matmul,
+                                PatternRewriter &rewriter) const override {
+    if (matmul.getResultTensors().size() != 1)
+      return rewriter.notifyMatchFailure(matmul, "requires one result");
+    Value result = matmul.getResultTensors().front();
+    auto activationType =
+        dyn_cast<RankedTensorType>(matmul.getActivation().getType());
+    const int64_t k = matmul.getK();
+    int64_t q8RowBytes = 0;
+    SmallVector<tensor::ExtractSliceOp> slices;
+    SmallVector<tensor::DimOp> shapeUses;
+    if (!activationType || activationType.getRank() != 4 ||
+        !activationType.getElementType().isF32() || k <= 0 ||
+        k % kquant::kQ8_1BlockElements != 0 ||
+        llvm::MulOverflow(k / kquant::kQ8_1BlockElements,
+                          kquant::kQ8_1BlockBytes, q8RowBytes) ||
+        !readInColumnSlices(result, matmul.getN(), slices, shapeUses))
+      return rewriter.notifyMatchFailure(
+          matmul, "requires an F32 activation and column slices of the "
+                  "product");
+
+    SmallVector<int64_t> q8Shape(activationType.getShape());
+    q8Shape.back() = q8RowBytes;
+    auto q8Type = RankedTensorType::get(
+        q8Shape, rewriter.getIntegerType(8, /*isSigned=*/false));
+    Value q8Init = createGgmlEmptyTensor(rewriter, matmul.getLoc(), q8Type,
+                                         matmul.getActivation());
+    if (!q8Init)
+      return failure();
+    Value quantized = QuantizeQ8_1Op::create(
+                          rewriter, matmul.getLoc(), matmul.getCtx(),
+                          matmul.getActivation(), q8Init, matmul.getKAttr())
+                          .getResultTensors()
+                          .front();
+    auto prepared = KQuantMatmulQ8_1Op::create(
+        rewriter, matmul.getLoc(), matmul.getCtx(), quantized,
+        matmul.getPackedWeights(), matmul.getOutput(), matmul.getKAttr(),
+        matmul.getNAttr(), matmul.getFormatAttr());
+    rewriter.replaceOp(matmul, prepared.getResultTensors());
+    return success();
+  }
+};
+
+/// A packed projection read only in column ranges (a fused QKV or gate-up
+/// projection's parts) as a projection of each range's weight rows: the rows
+/// are the weight's bytes in order, so each part reads its slice of them in
+/// place and no part of the product is copied out.
+struct SliceKQuantProjection final : OpRewritePattern<KQuantMatmulQ8_1Op> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(KQuantMatmulQ8_1Op matmul,
+                                PatternRewriter &rewriter) const override {
+    if (matmul.getResultTensors().size() != 1)
+      return rewriter.notifyMatchFailure(matmul, "requires one result");
+    Value result = matmul.getResultTensors().front();
+    auto resultType = dyn_cast<RankedTensorType>(result.getType());
+    auto weightType =
+        dyn_cast<RankedTensorType>(matmul.getPackedWeights().getType());
+    std::optional<kquant::Format> format =
+        kquant::parseFormat(matmul.getFormat());
+    const int64_t n = matmul.getN();
+    std::optional<int64_t> rowBytes =
+        format ? kquant::getPackedBytes(*format, 1, matmul.getK())
+               : std::nullopt;
+    if (!resultType || resultType.getRank() != 4 || !weightType ||
+        weightType.getRank() != 1 || !weightType.hasStaticShape() || !rowBytes)
+      return rewriter.notifyMatchFailure(
+          matmul, "requires a rank-4 product of a packed weight");
+
+    SmallVector<tensor::ExtractSliceOp> slices;
+    SmallVector<tensor::DimOp> shapeUses;
+    if (!readInColumnSlices(result, n, slices, shapeUses))
+      return rewriter.notifyMatchFailure(
+          matmul, "requires every use to be a static slice of columns");
+
+    Value activation = matmul.getQuantizedActivation();
+    for (tensor::ExtractSliceOp slice : slices) {
+      const int64_t offset = *getConstantIntValue(slice.getMixedOffsets()[3]);
+      const int64_t size = *getConstantIntValue(slice.getMixedSizes()[3]);
+      rewriter.setInsertionPoint(slice);
+      SmallVector<int64_t> partShape(resultType.getShape());
+      partShape.back() = size;
+      auto partType = RankedTensorType::get(partShape, rewriter.getF32Type());
+      Value init =
+          createGgmlEmptyTensor(rewriter, slice.getLoc(), partType, activation);
+      if (!init)
+        return failure();
+      Value part =
+          KQuantMatmulQ8_1Op::create(
+              rewriter, slice.getLoc(), matmul.getCtx(), activation,
+              matmul.getPackedWeights(), init, matmul.getKAttr(),
+              rewriter.getI64IntegerAttr(size), matmul.getFormatAttr(),
+              rewriter.getI64IntegerAttr(matmul.getRowOffset() + offset))
+              .getResultTensors()
+              .front();
+      if (slice.getType() != partType) {
+        std::optional<SmallVector<ReassociationIndices>> reassociation =
+            getReassociationIndicesForCollapse(partType.getShape(),
+                                               slice.getType().getShape());
+        if (!reassociation)
+          return failure();
+        part = tensor::CollapseShapeOp::create(
+            rewriter, slice.getLoc(), slice.getType(), part, *reassociation);
+      }
+      rewriter.replaceOp(slice, part);
+    }
+    retargetShapeUses(rewriter, shapeUses, activation, n);
+    rewriter.eraseOp(matmul);
+    return success();
+  }
+};
+
+/// Fuse two packed projections of one prepared Q8_1 activation, the gate's
+/// through `activation`, into hip.kquant_swiglu_q8_1 replacing `root`. The
+/// gate product feeds `gateUser` (the root, or the activation op `activated`
+/// whose result the root multiplies) and the up product the root.
+static LogicalResult fuseGatedProjections(
+    PatternRewriter &rewriter, Operation *root, Value ctx, Value gateProduct,
+    Operation *gateUser, unsigned gateUserOperand, Value upProduct,
+    unsigned upOperand, Value output, StringRef activation,
+    Operation *activated = nullptr, unsigned activatedOperand = 0) {
+  auto gate = gateProduct.getDefiningOp<KQuantMatmulQ8_1Op>();
+  auto up = upProduct.getDefiningOp<KQuantMatmulQ8_1Op>();
+  if (!gate || !up || gate == up || gate.getResultTensors().size() != 1 ||
+      up.getResultTensors().size() != 1) {
+    return rewriter.notifyMatchFailure(
+        root, "requires two distinct prepared-Q8 matmul producers");
+  }
+  if (gate.getCtx() != ctx || up.getCtx() != ctx ||
+      gate.getQuantizedActivation() != up.getQuantizedActivation()) {
+    return rewriter.notifyMatchFailure(
+        root, "requires one context and prepared-Q8 value");
+  }
+  if (gate.getK() != up.getK() || gate.getN() != up.getN()) {
+    return rewriter.notifyMatchFailure(
+        root, "requires matching K and N projection dimensions");
+  }
+
+  Value gateResult = gate.getResultTensors().front();
+  Value upResult = up.getResultTensors().front();
+  auto q8Type =
+      dyn_cast<RankedTensorType>(gate.getQuantizedActivation().getType());
+  auto gateType = dyn_cast<RankedTensorType>(gateResult.getType());
+  auto upType = dyn_cast<RankedTensorType>(upResult.getType());
+  auto outputType = dyn_cast<RankedTensorType>(root->getResult(0).getType());
+  if (!q8Type || !gateType || !upType || !outputType || q8Type.getRank() != 4 ||
+      gateType.getRank() != 4 ||
+      !q8Type.getElementType().isUnsignedInteger(8) ||
+      !gateType.getElementType().isF32() || upType != gateType ||
+      outputType != gateType ||
+      (activated && activated->getResult(0).getType() != gateType)) {
+    return rewriter.notifyMatchFailure(
+        root, "requires matching rank-4 f32 projection and output shapes");
+  }
+
+  const int64_t k = gate.getK();
+  const int64_t n = gate.getN();
+  int64_t q8RowBytes = 0;
+  if (k <= 0 || k % kquant::kQ8_1BlockElements != 0 || n <= 0 ||
+      llvm::MulOverflow(k / kquant::kQ8_1BlockElements, kquant::kQ8_1BlockBytes,
+                        q8RowBytes) ||
+      q8Type.getDimSize(3) != q8RowBytes || gateType.getDimSize(3) != n) {
+    return rewriter.notifyMatchFailure(
+        root, "requires valid Q8_1 and projection dimensions");
+  }
+  for (int64_t dimension = 0; dimension < 3; ++dimension) {
+    if (q8Type.getDimSize(dimension) != gateType.getDimSize(dimension)) {
+      return rewriter.notifyMatchFailure(
+          root, "requires matching prepared-Q8 and output prefixes");
+    }
+  }
+  if (!isSupportedFormatPair(gate.getFormat(), up.getFormat()) ||
+      !hasSupportedPackedWeight(gate.getPackedWeights(), n, k, gate.getFormat(),
+                                gate.getRowOffset()) ||
+      !hasSupportedPackedWeight(up.getPackedWeights(), n, k, up.getFormat(),
+                                up.getRowOffset())) {
+    return rewriter.notifyMatchFailure(
+        root, "requires supported packed formats and exact byte counts");
+  }
+  if (gate.getOutput().getType() != gateType ||
+      up.getOutput().getType() != upType || output.getType() != outputType ||
+      output == gateResult || output == upResult ||
+      (activated && output == activated->getResult(0))) {
+    return rewriter.notifyMatchFailure(
+        root, "requires output init types to match their results");
+  }
+
+  SmallVector<tensor::DimOp> shapeUses;
+  if (failed(collectShapeOnlyUses(gateResult, gateUser, shapeUses,
+                                  gateUserOperand, rewriter)) ||
+      failed(collectShapeOnlyUses(upResult, root, shapeUses, upOperand,
+                                  rewriter)) ||
+      (activated &&
+       failed(collectShapeOnlyUses(activated->getResult(0), root, shapeUses,
+                                   activatedOperand, rewriter))))
+    return failure();
+
+  auto fused = KQuantSwigluQ8_1Op::create(
+      rewriter, root->getLoc(), ctx, gate.getQuantizedActivation(),
+      gate.getPackedWeights(), up.getPackedWeights(), output, gate.getKAttr(),
+      gate.getNAttr(), gate.getFormatAttr(), up.getFormatAttr(),
+      rewriter.getStringAttr(activation), gate.getRowOffsetAttr(),
+      up.getRowOffsetAttr());
+  for (NamedAttribute attribute : root->getAttrs()) {
+    if (attribute.getName().getValue().starts_with("ggml."))
+      fused->setAttr(attribute.getName(), attribute.getValue());
+  }
+
+  retargetShapeUses(rewriter, shapeUses, gate.getQuantizedActivation(), n);
+  rewriter.replaceOp(root, fused.getResultTensors());
+  if (activated)
+    rewriter.eraseOp(activated);
+  rewriter.eraseOp(gate);
+  rewriter.eraseOp(up);
+  return success();
+}
+
 /// Fuse two packed projections feeding a plain F32 hip.swiglu. This runs
 /// after GGML conversion, when shared Q8 preparation is explicit in SSA.
 struct FuseKQuantSwiGlu final : OpRewritePattern<SwigluOp> {
@@ -88,98 +366,32 @@ struct FuseKQuantSwiGlu final : OpRewritePattern<SwigluOp> {
         swiglu.getPromoteActivation())
       return rewriter.notifyMatchFailure(swiglu,
                                          "requires one plain SwiGLU result");
+    return fuseGatedProjections(
+        rewriter, swiglu, swiglu.getCtx(), swiglu.getGate(), swiglu,
+        swiglu.getGateMutable().getOperandNumber(), swiglu.getUp(),
+        swiglu.getUpMutable().getOperandNumber(), swiglu.getOutput(), "silu");
+  }
+};
 
-    auto gate = swiglu.getGate().getDefiningOp<KQuantMatmulQ8_1Op>();
-    auto up = swiglu.getUp().getDefiningOp<KQuantMatmulQ8_1Op>();
-    if (!gate || !up || gate == up || gate.getResultTensors().size() != 1 ||
-        up.getResultTensors().size() != 1) {
-      return rewriter.notifyMatchFailure(
-          swiglu, "requires two distinct prepared-Q8 matmul producers");
-    }
-    if (gate.getCtx() != swiglu.getCtx() || up.getCtx() != swiglu.getCtx() ||
-        gate.getQuantizedActivation() != up.getQuantizedActivation()) {
-      return rewriter.notifyMatchFailure(
-          swiglu, "requires one context and prepared-Q8 value");
-    }
-    if (gate.getK() != up.getK() || gate.getN() != up.getN()) {
-      return rewriter.notifyMatchFailure(
-          swiglu, "requires matching K and N projection dimensions");
-    }
+/// GEGLU: hip.gelu's tanh form of one packed projection times another, as
+/// GGML's GEGLU converts.
+struct FuseKQuantGeGlu final : OpRewritePattern<hip::MulOp> {
+  using OpRewritePattern::OpRewritePattern;
 
-    Value gateResult = gate.getResultTensors().front();
-    Value upResult = up.getResultTensors().front();
-    auto q8Type =
-        dyn_cast<RankedTensorType>(gate.getQuantizedActivation().getType());
-    auto gateType = dyn_cast<RankedTensorType>(gateResult.getType());
-    auto upType = dyn_cast<RankedTensorType>(upResult.getType());
-    auto outputType =
-        dyn_cast<RankedTensorType>(swiglu.getResultTensors().front().getType());
-    if (!q8Type || !gateType || !upType || !outputType ||
-        q8Type.getRank() != 4 || gateType.getRank() != 4 ||
-        !q8Type.getElementType().isUnsignedInteger(8) ||
-        !gateType.getElementType().isF32() || upType != gateType ||
-        outputType != gateType) {
+  LogicalResult matchAndRewrite(hip::MulOp mul,
+                                PatternRewriter &rewriter) const override {
+    if (mul.getResultTensors().size() != 1)
+      return rewriter.notifyMatchFailure(mul, "requires one result");
+    auto gelu = mul.getLhs().getDefiningOp<GeluOp>();
+    if (!gelu || gelu.getResultTensors().size() != 1 ||
+        gelu.getApproximate() != "tanh" || gelu.getCtx() != mul.getCtx())
       return rewriter.notifyMatchFailure(
-          swiglu, "requires matching rank-4 f32 projection and output shapes");
-    }
-
-    const int64_t k = gate.getK();
-    const int64_t n = gate.getN();
-    int64_t q8RowBytes = 0;
-    if (k <= 0 || k % kquant::kQ8_1BlockElements != 0 || n <= 0 ||
-        llvm::MulOverflow(k / kquant::kQ8_1BlockElements,
-                          kquant::kQ8_1BlockBytes, q8RowBytes) ||
-        q8Type.getDimSize(3) != q8RowBytes || gateType.getDimSize(3) != n) {
-      return rewriter.notifyMatchFailure(
-          swiglu, "requires valid Q8_1 and projection dimensions");
-    }
-    for (int64_t dimension = 0; dimension < 3; ++dimension) {
-      if (q8Type.getDimSize(dimension) != gateType.getDimSize(dimension)) {
-        return rewriter.notifyMatchFailure(
-            swiglu, "requires matching prepared-Q8 and output prefixes");
-      }
-    }
-    if (!isSupportedFormatPair(gate.getFormat(), up.getFormat()) ||
-        !hasSupportedPackedWeight(gate.getPackedWeights(), n, k,
-                                  gate.getFormat()) ||
-        !hasSupportedPackedWeight(up.getPackedWeights(), n, k,
-                                  up.getFormat())) {
-      return rewriter.notifyMatchFailure(
-          swiglu, "requires supported packed formats and exact byte counts");
-    }
-    if (gate.getOutput().getType() != gateType ||
-        up.getOutput().getType() != upType ||
-        swiglu.getOutput().getType() != outputType ||
-        swiglu.getOutput() == gateResult || swiglu.getOutput() == upResult) {
-      return rewriter.notifyMatchFailure(
-          swiglu, "requires output init types to match their results");
-    }
-
-    SmallVector<tensor::DimOp> gateShapeUses;
-    SmallVector<tensor::DimOp> upShapeUses;
-    if (failed(collectShapeOnlyUses(gateResult, swiglu, gateShapeUses,
-                                    /*swigluInputNumber=*/1, rewriter)) ||
-        failed(collectShapeOnlyUses(upResult, swiglu, upShapeUses,
-                                    /*swigluInputNumber=*/2, rewriter)))
-      return failure();
-
-    auto fused = KQuantSwigluQ8_1Op::create(
-        rewriter, swiglu.getLoc(), swiglu.getCtx(),
-        gate.getQuantizedActivation(), gate.getPackedWeights(),
-        up.getPackedWeights(), swiglu.getOutput(), gate.getKAttr(),
-        gate.getNAttr(), gate.getFormatAttr(), up.getFormatAttr());
-    for (NamedAttribute attribute : swiglu->getAttrs()) {
-      if (attribute.getName().getValue().starts_with("ggml."))
-        fused->setAttr(attribute.getName(), attribute.getValue());
-    }
-
-    retargetShapeUses(rewriter, gateShapeUses, gate.getQuantizedActivation(),
-                      n);
-    retargetShapeUses(rewriter, upShapeUses, gate.getQuantizedActivation(), n);
-    rewriter.replaceOp(swiglu, fused.getResultTensors());
-    rewriter.eraseOp(gate);
-    rewriter.eraseOp(up);
-    return success();
+          mul, "requires the tanh GELU of a projection as the left operand");
+    return fuseGatedProjections(
+        rewriter, mul, mul.getCtx(), gelu.getInput(), gelu,
+        gelu.getInputMutable().getOperandNumber(), mul.getRhs(),
+        mul.getRhsMutable().getOperandNumber(), mul.getOutput(), "gelu_tanh",
+        gelu, mul.getLhsMutable().getOperandNumber());
   }
 };
 
@@ -289,7 +501,8 @@ struct FuseKQuantMulMatIdSwiGlu final : OpRewritePattern<SwigluOp> {
 } // namespace
 
 void populateHipKQuantSwiGluFusionPatterns(RewritePatternSet &patterns) {
-  patterns.add<FuseKQuantSwiGlu, FuseKQuantMulMatIdSwiGlu>(
+  patterns.add<PrepareSlicedKQuantProjection, SliceKQuantProjection,
+               FuseKQuantSwiGlu, FuseKQuantGeGlu, FuseKQuantMulMatIdSwiGlu>(
       patterns.getContext());
 }
 
