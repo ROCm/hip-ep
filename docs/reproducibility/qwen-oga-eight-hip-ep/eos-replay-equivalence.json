@@ -1,0 +1,10 @@
+{
+  "state": "passed",
+  "id": "66f0ed5a821e116aacb265ab",
+  "prompt_sha256": "aee0e4c3bb4e96e36aeb3762232af36834ff6941b535b611943b7d3d22f503c0",
+  "output_tokens": 4096,
+  "all_emitted_tokens_identical": true,
+  "before_raw_sha256": "0070e441752bb12736d69b214e187e96e6b8a0ab9ffa1b596489755828add66c",
+  "after_raw_sha256": "29ed314010dd354dc825abff3ac30855830c78c56a66bcd295895a211d71a541",
+  "scope": "Unscored repeated pilot; post-generation assertion correction only"
+}

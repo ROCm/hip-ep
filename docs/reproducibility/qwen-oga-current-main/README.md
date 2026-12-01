@@ -7,7 +7,8 @@ Licensed under the MIT License.
 HIP-EP main `fb920e3822f7782c630ab45ebf8ff6ca53f528f5` was merged and pushed
 in `e61143f2e931620c665d15b74d9d3d4d2a454ffb`. The draft PR and remote head
 were verified equal at that publication; `publication-at-main-merge.json` is
-that dated snapshot. New driver/setup work follows on the same branch.
+that dated snapshot. Later driver and results commits retain that main revision
+as an ancestor on the same branch.
 
 The isolated build uses main's LLVM 24 pin, ROCm 7.16.26375, ORT 1.31.0 and
 GenAI fork revision `5431cbd3129c60a882a1e19c942159735f10d287`, without extra
@@ -21,8 +22,13 @@ Fresh paired performance is complete and independently audited: 18 measured
 requests and six warmups across 16K, 32K and 65,408 inputs. The separate
 [native OGA results packet](../qwen-oga-eight-hip-ep/README.md) retains all raw
 scalar rows, three-trial medians, phase timers, scoped memory and six additional
-FP64-reference attention controls. Native OGA CoT is pending. Performance and
-implementation qualification do not establish long-context quality.
+FP64-reference attention controls. Native OGA CoT is complete and audited:
+**19/30 Original versus 15/30 Eight**, four losses and no gains. All 12 excluded
+pilots and 60 scored model-case evaluations completed. Scored client wall time
+was 117.30 min Original and 125.93 min Eight, about 4.05 h total. Losses occur
+in every native reasoning bin (1/1/2 across 10/9/11 cases). These small-subset
+results do not establish accepted general long-context quality; checkpoint 640
+still misses its fixed 32K PPL gate.
 `status.json` records the dated snapshot.
 The four `*-dependency.json` receipts retain the current-main CI artifact IDs,
 workflow heads and verified archive SHA256 values, including the pinned SDK.

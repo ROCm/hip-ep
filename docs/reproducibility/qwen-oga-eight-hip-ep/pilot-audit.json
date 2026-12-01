@@ -1,0 +1,18 @@
+{
+  "state": "passed",
+  "all_twelve_cases_complete": true,
+  "arms": {
+    "Original": {
+      "cases": 6,
+      "stage_count": 12,
+      "receipt_sha256": "9a86f36d7f19ebe219bd7991a335f70dd0d401f20feab2e7336e0953ff20bdac"
+    },
+    "Eight": {
+      "cases": 6,
+      "stage_count": 12,
+      "receipt_sha256": "c31c6a9fcd477dcb1de1adde1df7d1e2204ad0bab3fff389699906d7f82b9f16"
+    }
+  },
+  "scorer_sha256": "2807cfec4fc4d41e7c7fe576a5970faf72460b53df8321165858a1564339b62e",
+  "controls_sha256": "4110bdd9b7d3fbfd860a3d20b5b8b24729fae7355dfb1273333726e297fc1436"
+}

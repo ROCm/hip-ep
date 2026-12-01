@@ -1,6 +1,6 @@
 {
-  "state": "performance_complete_quality_not_started",
-  "observed_utc": "2026-12-01T13:05:03.581974+00:00",
+  "state": "complete_audited",
+  "observed_utc": "2026-12-01T18:11:16.254968+00:00",
   "main_sha": "fb920e3822f7782c630ab45ebf8ff6ca53f528f5",
   "merge_head": "e61143f2e931620c665d15b74d9d3d4d2a454ffb",
   "configure": {
@@ -21,6 +21,6 @@
   "native_prompts_qualified": 36,
   "gpu_qualification": "passed",
   "performance": "complete",
-  "quality": "not_started",
+  "quality": "complete",
   "old_results_are_current_main_controls": false
 }

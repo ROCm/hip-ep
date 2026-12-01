@@ -357,6 +357,31 @@ def quality():
         str(edge): score([r for r in outcomes if r["shared_bin"] == edge])
         for edge in [16384, 32768, 65536]
     }
+
+    def distribution(values):
+        return dict(
+            minimum=min(values),
+            median=statistics.median(values),
+            maximum=max(values),
+            total=sum(values),
+        )
+
+    generation = {}
+    for arm in ["Original", "Eight"]:
+        generation[arm] = {}
+        for phase in ["reasoning", "final"]:
+            rows = [r for r in scalars if r["variant"] == arm and r["stage"] == phase]
+            assert len(rows) == 30
+            generation[arm][phase] = dict(
+                cases=len(rows),
+                input_tokens=distribution([r["prompt_tokens"] for r in rows]),
+                output_tokens=distribution([r["output_tokens"] for r in rows]),
+                native_eos_stops=sum(r["stopped_on_eos"] for r in rows),
+                token_caps=sum(r["hit_token_cap"] for r in rows),
+                pruning_active_stages=sum(
+                    r["dispatch_counts"]["pruned_query_rows"] > 0 for r in rows
+                ),
+            )
     result = dict(
         state="complete_audited",
         model="amd/Qwen3.8-27B_gpuep_1.0_gpu_128",
@@ -371,6 +396,36 @@ def quality():
         ],
         question_outcomes=outcomes,
         scores=score(outcomes),
+        generation_summary=generation,
+        final_parse_counts={
+            arm: dict(
+                parsed=sum(not r["arms"][arm]["unparseable"] for r in outcomes),
+                unparseable=sum(r["arms"][arm]["unparseable"] for r in outcomes),
+            )
+            for arm in ["Original", "Eight"]
+        },
+        loss_failure_modes={
+            "unparseable_final": sum(
+                r["arms"]["Eight"]["unparseable"]
+                for r in outcomes
+                if r["Original_correct"] and not r["Changed_correct"]
+            ),
+            "parsed_incorrect_final": sum(
+                not r["arms"]["Eight"]["unparseable"]
+                for r in outcomes
+                if r["Original_correct"] and not r["Changed_correct"]
+            ),
+            "final_cap": sum(
+                r["arms"]["Eight"]["final_cap"]
+                for r in outcomes
+                if r["Original_correct"] and not r["Changed_correct"]
+            ),
+            "reasoning_cap": sum(
+                r["arms"]["Eight"]["reasoning_cap"]
+                for r in outcomes
+                if r["Original_correct"] and not r["Changed_correct"]
+            ),
+        },
         native_oga_reasoning_bins=bins,
         shared_cohort_bins=shared,
         bucket_note="Native bins use actual OGA reasoning-stage tokens; shared bins are selected by maximum native direct-prompt length across source models, not by OGA tokens",
@@ -424,6 +479,7 @@ def main():
         "native-graph-default-environment.json",
         "eos-validation.json",
         "generation-readback-fix.json",
+        "eos-replay-equivalence.json",
     ]:
         source = WORK / filename
         if source.exists():
@@ -457,7 +513,23 @@ def main():
         ),
     )
     copy_receipt(WORK / "campaign.json", PACKET / "campaign-receipt.json")
-    for source in WORK.rglob("*-preflight.json"):
+    # Export execution receipts, not copies created by isolated packet audits.
+    # Recursing through WORK would re-import those copies on later reports.
+    preflights = set(WORK.glob("*-preflight.json"))
+    for stage in load(WORK / "campaign.json")["stages"].values():
+        output = Path(stage["output"])
+        assert output.resolve().is_relative_to(WORK.resolve())
+        preflights.add(output.with_name(output.name + "-preflight.json"))
+    preflights.update((WORK / "eos-control").glob("*-preflight.json"))
+    for relative in [
+        "attempts/append-reader-01/append-validation.json-preflight.json",
+        "attempts/eos-sequence-01/Original-preflight.json",
+        "attempts/eos-control-hardlink-01/preflight.json",
+    ]:
+        preflights.add(WORK / relative)
+    for source in sorted(preflights):
+        if not source.exists():
+            continue
         copy_receipt(source, PACKET / "preflights" / source.relative_to(WORK))
     proof = load(WORK / "input-qualification.json")
     save(
@@ -586,6 +658,42 @@ def main():
             "Greedy native EOS, 4096 reasoning and 128 final caps. Every final stage uses a fresh native Generator, that arm's reasoning and the upstream document-omitting prompt. Caps and unparseable outputs remain included. Software/capacity failures are not scored incorrect. This is the shared 30-case CoT subset, not a full-benchmark or general long-context acceptance claim; checkpoint 640 still misses the fixed 32K PPL gate.",
             "",
             "[quality.json](quality.json) preserves identical question IDs, paired correctness, native prompt hashes/lengths, losses/gains and both native-stage/shared-cohort buckets. [stage-scalars.json](stage-scalars.json) retains both stages' actual input/output counts, EOS/cap state and measured pruning dispatch. Raw generations and model data stay local.",
+            "",
+            "| Native reasoning input tokens | Cases | Original correct | Eight correct | Lost | Gained |",
+            "|---|---:|---:|---:|---:|---:|",
+        ]
+        for edge in [16384, 32768, 65536]:
+            bucket = qual["native_oga_reasoning_bins"][str(edge)]
+            lower = 0 if edge == 16384 else edge // 2
+            lines.append(
+                f"| [{lower:,}, {edge:,}) | {bucket['cases']} | {bucket['Original']} | {bucket['Eight']} | {bucket['lost']} | {bucket['gained']} |"
+            )
+        lines += [
+            "",
+            "Native reasoning bins contain 10/9/11 cases; the shared source-cohort bins contain 10/10/10. They are distinct definitions. Losses occur in every native bin (1/1/2); this small subset does not establish a context-length trend.",
+            "",
+            "The two long-bin losses coincide with capped, unparseable final responses at 58,385 and 60,181 native reasoning input tokens; the latter also hits the reasoning cap. The other two losses are parsed incorrect responses at 16,274 and 29,864 tokens. All four remain incorrect in the prescribed denominator; no cap was extended after seeing results.",
+            "",
+            "| Arm / stage | Input tokens min / median / max | Output tokens min / median / max | EOS stops | Caps | Pruning-active stages |",
+            "|---|---|---|---:|---:|---:|",
+        ]
+        for arm in ["Original", "Eight"]:
+            for phase in ["reasoning", "final"]:
+                row = qual["generation_summary"][arm][phase]
+
+                def token_range(values):
+                    return " / ".join(
+                        f"{values[k]:,}" for k in ["minimum", "median", "maximum"]
+                    )
+
+                lines.append(
+                    f"| {arm} / {phase} | {token_range(row['input_tokens'])} | {token_range(row['output_tokens'])} | {row['native_eos_stops']} | {row['token_caps']} | {row['pruning_active_stages']} |"
+                )
+        durations = qual["realized_client_wall_seconds"]
+        parse = qual["final_parse_counts"]
+        lines += [
+            "",
+            f"Scored client wall time, including model startup/teardown: Original {durations['Original'] / 60:.2f} min; Eight {durations['Eight'] / 60:.2f} min; total {sum(durations.values()) / 3600:.2f} h. Unparseable final outputs: Original {parse['Original']['unparseable']}; Eight {parse['Eight']['unparseable']}. Generation trajectories differ, so these durations are descriptive rather than a controlled speed comparison.",
         ]
     else:
         lines += ["Quality is pending; no accuracy inference from these timings."]

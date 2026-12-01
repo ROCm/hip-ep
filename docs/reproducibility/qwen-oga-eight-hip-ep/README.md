@@ -28,7 +28,30 @@ Live requested HIP device plus mapped-host allocation bytes through the measured
 
 ## Shared LongBench v2 CoT
 
-Quality is pending; no accuracy inference from these timings.
+Original **19/30**; Eight **15/30**. Lost 4, gained 0, both correct 15, both wrong 11.
+
+Greedy native EOS, 4096 reasoning and 128 final caps. Every final stage uses a fresh native Generator, that arm's reasoning and the upstream document-omitting prompt. Caps and unparseable outputs remain included. Software/capacity failures are not scored incorrect. This is the shared 30-case CoT subset, not a full-benchmark or general long-context acceptance claim; checkpoint 640 still misses the fixed 32K PPL gate.
+
+[quality.json](quality.json) preserves identical question IDs, paired correctness, native prompt hashes/lengths, losses/gains and both native-stage/shared-cohort buckets. [stage-scalars.json](stage-scalars.json) retains both stages' actual input/output counts, EOS/cap state and measured pruning dispatch. Raw generations and model data stay local.
+
+| Native reasoning input tokens | Cases | Original correct | Eight correct | Lost | Gained |
+|---|---:|---:|---:|---:|---:|
+| [0, 16,384) | 10 | 4 | 3 | 1 | 0 |
+| [16,384, 32,768) | 9 | 5 | 4 | 1 | 0 |
+| [32,768, 65,536) | 11 | 10 | 8 | 2 | 0 |
+
+Native reasoning bins contain 10/9/11 cases; the shared source-cohort bins contain 10/10/10. They are distinct definitions. Losses occur in every native bin (1/1/2); this small subset does not establish a context-length trend.
+
+The two long-bin losses coincide with capped, unparseable final responses at 58,385 and 60,181 native reasoning input tokens; the latter also hits the reasoning cap. The other two losses are parsed incorrect responses at 16,274 and 29,864 tokens. All four remain incorrect in the prescribed denominator; no cap was extended after seeing results.
+
+| Arm / stage | Input tokens min / median / max | Output tokens min / median / max | EOS stops | Caps | Pruning-active stages |
+|---|---|---|---:|---:|---:|
+| Original / reasoning | 11,188 / 26,412.0 / 60,181 | 268 / 1,432.5 / 4,096 | 26 | 4 | 0 |
+| Original / final | 443 / 1,676.0 / 4,617 | 8 / 8.0 / 128 | 26 | 4 | 0 |
+| Eight / reasoning | 11,188 / 26,412.0 / 60,181 | 406 / 1,559.0 / 4,096 | 25 | 5 | 30 |
+| Eight / final | 583 / 1,886.5 / 4,808 | 8 / 8.0 / 128 | 24 | 6 | 12 |
+
+Scored client wall time, including model startup/teardown: Original 117.30 min; Eight 125.93 min; total 4.05 h. Unparseable final outputs: Original 4; Eight 6. Generation trajectories differ, so these durations are descriptive rather than a controlled speed comparison.
 
 ## Verification and provenance
 

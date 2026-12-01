@@ -5,10 +5,13 @@ Licensed under the MIT License.
 # Qwen Eight through native OGA
 
 This branch merges HIP-EP main
-`fb920e3822f7782c630ab45ebf8ff6ca53f528f5`; its isolated rebuild is running.
-See the [complete current-main setup](SETUP.md). The older installation and controls
-below are preserved in the [revision-specific audit](../../docs/reproducibility/qwen-oga-integration-audit/README.md).
-Do not launch quality or reuse its timings as current-main results. Main's
+`fb920e3822f7782c630ab45ebf8ff6ca53f528f5`. Its isolated build, qualification,
+paired 16K/32K/65,408 performance and shared 30-case CoT are complete and audited.
+CoT scored **19/30 Original versus 15/30 Eight** (four losses, no gains).
+See the [current-main results](../../docs/reproducibility/qwen-oga-eight-hip-ep/README.md)
+and [complete setup](SETUP.md). The older installation and controls remain in the
+[revision-specific audit](../../docs/reproducibility/qwen-oga-integration-audit/README.md)
+and are not current-main controls. Main's
 `.github/workflows/windows-deps.yml` and `cmake/deps.txt` govern dependency versions:
 ORT 1.31.0, the `pschlan-amd/onnxruntime-genai` v0.19.0 branch resolved at
 `5431cbd3129c60a882a1e19c942159735f10d287` with no additional PRs,

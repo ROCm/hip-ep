@@ -14,7 +14,10 @@ and all 36 native prompt checks passed. Current-main native OGA qualification
 passed for Original and Eight, including full-support equality, native lifecycle,
 cache/EOS, active pruning and 68 append/eight projection/eight ranking controls.
 Fresh paired performance is complete and audited at 16K, 32K and 65,408 input
-tokens; native OGA CoT is pending. See the [current-main results](../reproducibility/qwen-oga-eight-hip-ep/README.md),
+tokens. The audited shared 30-case CoT scores are **19/30 Original and 15/30
+Eight**, with four losses and no gains. Losses occur in all three native context
+bins (1/1/2); this small subset does not establish a context-length trend or
+accepted long-context accuracy. See the [current-main results](../reproducibility/qwen-oga-eight-hip-ep/README.md),
 [setup](../../scripts/qwen_oga_qsa/SETUP.md)
 and the [current-main progress/provenance packet](../reproducibility/qwen-oga-current-main/README.md).
 TurboQuant is a methodology reference only. Only Qwen Eight has this native OGA
@@ -28,9 +31,10 @@ the failed natural final stage passed. An AST audit proves that this changes
 only the post-generation assertion, leaving the measured performance path,
 shipping model, kernels and native lifecycle unchanged. The failed attempt and
 both source snapshots are retained in the results packet. No scored cases had
-started; the corrected pilots restart with one driver identity.
+started; all 12 corrected pilots and all 60 scored model-case evaluations then
+completed with one corrected driver identity.
 
-The validation details below belong to the preceding build, preserved in the
+The earlier cross-version diagnostics are preserved in the
 [revision-specific audit](../reproducibility/qwen-oga-integration-audit/README.md).
 Its queue stopped after the active worker finished cleanly; no quality ran on
 that superseded build. No preceding-build timing is a current-main control.
@@ -73,7 +77,7 @@ nodes and the native indexer manager's past-length scalar. The ordinary
 KV inputs/outputs remain unchanged. The compiler/runtime must bind the external
 selector state, preserve fresh-cache behavior and complete pooled blocks across
 multi-token appends. The bridge, build and GPU qualification controls have
-passed; performance and quality measurements are pending. Existing direct-ORT graphs and measured binaries remain
+passed, and the paired performance and quality campaigns are complete. Existing direct-ORT graphs and measured binaries remain
 separate. The three text-position planes must agree with native text positions;
 the existing selector kernels already validate all three planes.
 
@@ -128,13 +132,12 @@ Original. Raw receipts retain the field name `decode_model_forwards` for logical
 steps; the portable packet includes an explicit clarification receipt. This is
 an end-to-end native deployment comparison, not identical physical call counts.
 
-## Authorized measurements after qualification
+## Completed measurement protocol
 
-Finish the isolated direct-ORT common CoT campaign first. Serialize all GPU
-work and keep loaded installations unchanged. CPU graph/integration preparation
-can run while that campaign finishes; do not start another custom-export campaign.
+The isolated direct-ORT common CoT campaign finished first. All GPU work was
+serialized, with one resident variant and unchanged loaded installations.
 
-Then measure fresh AMD-release Original versus Eight at B1 with 16,384, 32,768
+Fresh AMD-release Original versus Eight was measured at B1 with 16,384, 32,768
 and 65,408 input tokens and the fixed 128-token decode workload. Use one initial
 exact-shape warmup per arm, three balanced paired trials and medians. Record
 CPU TTFT, prefill, decode excluding prefill, load/JIT, exact native API step/token
@@ -148,6 +151,7 @@ actual prompt/output lengths, hashes, caps, failures and context-bin lost/gained
 pairs. Software/capacity failures are missing outcomes. Record wrapper/token-ID
 differences from MI355X. No TurboQuant experiment is authorized in this step.
 
-Local protocol, immutable release verification and CPU export receipts live in
-`_local/qwen-oga-qsa/`. Raw models and generations stay outside Git. The source
+Current local protocol, immutable release verification and run receipts live in
+`_local/qwen-oga-current-main/`; `_local/qwen-oga-qsa/` preserves the preceding
+build. Raw models and generations stay outside Git. The source
 protocol in the sibling sparse-attn project is read-only from this project.

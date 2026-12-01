@@ -268,6 +268,20 @@ def main():
             + scores["gained"]
             == 30
         )
+        lost = [
+            r for r in outcomes if r["Original_correct"] and not r["Changed_correct"]
+        ]
+        modes = quality["loss_failure_modes"]
+        assert modes["unparseable_final"] == sum(
+            r["arms"]["Eight"]["unparseable"] for r in lost
+        )
+        assert modes["parsed_incorrect_final"] == sum(
+            not r["arms"]["Eight"]["unparseable"] for r in lost
+        )
+        assert modes["final_cap"] == sum(r["arms"]["Eight"]["final_cap"] for r in lost)
+        assert modes["reasoning_cap"] == sum(
+            r["arms"]["Eight"]["reasoning_cap"] for r in lost
+        )
         stages = load(packet / "stage-scalars.json")["records"]
         assert len(stages) == 120
         assert len({(r["id"], r["variant"], r["stage"]) for r in stages}) == 120
@@ -307,6 +321,61 @@ def main():
             10,
             10,
         ]
+        for arm in ["Original", "Eight"]:
+            parse = quality["final_parse_counts"][arm]
+            assert parse["parsed"] + parse["unparseable"] == 30
+            assert parse["unparseable"] == sum(
+                r["arms"][arm]["unparseable"] for r in outcomes
+            )
+            for phase in ["reasoning", "final"]:
+                rows = [
+                    r for r in stages if r["variant"] == arm and r["stage"] == phase
+                ]
+                summary = quality["generation_summary"][arm][phase]
+                assert summary["cases"] == len(rows) == 30
+                for name, key in [
+                    ("input_tokens", "prompt_tokens"),
+                    ("output_tokens", "output_tokens"),
+                ]:
+                    values = [r[key] for r in rows]
+                    assert summary[name] == dict(
+                        minimum=min(values),
+                        median=statistics.median(values),
+                        maximum=max(values),
+                        total=sum(values),
+                    )
+                assert summary["native_eos_stops"] == sum(
+                    r["stopped_on_eos"] for r in rows
+                )
+                assert summary["token_caps"] == sum(r["hit_token_cap"] for r in rows)
+                assert summary["native_eos_stops"] + summary["token_caps"] == 30
+                assert summary["pruning_active_stages"] == sum(
+                    r["dispatch_counts"]["pruned_query_rows"] > 0 for r in rows
+                )
+        for edge in [16384, 32768, 65536]:
+            lower = 0 if edge == 16384 else edge // 2
+            for group, selected in [
+                (
+                    "native_oga_reasoning_bins",
+                    [r for r in outcomes if lower <= r["native_prompt_tokens"] < edge],
+                ),
+                (
+                    "shared_cohort_bins",
+                    [r for r in outcomes if r["shared_bin"] == edge],
+                ),
+            ]:
+                bucket = quality[group][str(edge)]
+                assert bucket["cases"] == len(selected)
+                assert bucket["Original"] == sum(
+                    r["Original_correct"] for r in selected
+                )
+                assert bucket["Eight"] == sum(r["Changed_correct"] for r in selected)
+                assert bucket["lost"] == sum(
+                    r["Original_correct"] and not r["Changed_correct"] for r in selected
+                )
+                assert bucket["gained"] == sum(
+                    r["Changed_correct"] and not r["Original_correct"] for r in selected
+                )
     # These forbidden payload fields must never reach the portable packet.
     forbidden = {"text", "prompt", "token_ids", "output_token_ids", "answer_template"}
 

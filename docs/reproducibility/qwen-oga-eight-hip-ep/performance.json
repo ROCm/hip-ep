@@ -1594,7 +1594,7 @@
   "build_proof_sha256": "2f103eb6d2c02b4565a306a6406babffd803154f8aa6de6f12d40d69dc236c7b",
   "runtime_fingerprint_sha256": "cdb123cbc8761422ba6e53cf78323606a7e180f5b30386ffe1cc97e7bd77714e",
   "activation_policy": "FP16 graph I/O; default-on native DP4A may internally pack eligible GEMV activations to INT8; no override",
-  "campaign_sha256": "0d9a239d31052dd9021d0d123083a2e41b3656e1f1257dddc9aa746603ebf7da",
+  "campaign_sha256": "c9610223b03f96c8c3d45332036105a27dbbaa73a200839b3dc5d86174bc795b",
   "qualified_controls_sha256": "4110bdd9b7d3fbfd860a3d20b5b8b24729fae7355dfb1273333726e297fc1436",
   "additional_attention_controls_sha256": "c1b9d3aec8b468ee17d6f16e10243d6e8b189f590618918b123d454ff8a88347"
 }

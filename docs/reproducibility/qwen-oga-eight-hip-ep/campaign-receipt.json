@@ -1,5 +1,5 @@
 {
-  "state": "running",
+  "state": "generation_finished_pending_audit",
   "started_unix": 1796124672.4190938,
   "stages": {
     "append-kernel": {
@@ -761,8 +761,8 @@
       "receipt_sha256": "fc7405fb6a0f8f88e095354124307e6633f68c45dee5f7527eb6d57b36b42d92"
     },
     "pilot-Original": {
-      "state": "failed",
-      "pid": 13724,
+      "state": "complete",
+      "pid": 46916,
       "command": [
         "C:\\Users\\rajeevp\\claude-projects\\hip-ep\\_local\\qwen-oga-current-main\\venv\\Scripts\\python.exe",
         "C:\\Users\\rajeevp\\claude-projects\\hip-ep\\scripts\\qwen_oga_qsa\\worker.py",
@@ -774,19 +774,111 @@
         "C:\\Users\\rajeevp\\claude-projects\\hip-ep\\_local\\qwen-oga-current-main\\pilots\\Original"
       ],
       "output": "C:\\Users\\rajeevp\\claude-projects\\hip-ep\\_local\\qwen-oga-current-main\\pilots\\Original",
-      "started_unix": 1796129286.4657388,
-      "preflight_sha256": "1d496b31799134d5a2c7371ca1bc553f9fb0993252dadeca38c4d116b326ac6c",
+      "started_unix": 1796130204.5290244,
+      "preflight_sha256": "2e4852027d48e01fd962ae1a2d606e18f4c6e113b423969b26b961fffe632806",
       "minimum_available_ram_bytes": 4294967296,
       "build_proof_sha256": "2f103eb6d2c02b4565a306a6406babffd803154f8aa6de6f12d40d69dc236c7b",
       "critical_source_sha256": {
         "protocol.py": "c1441125d9b6901d27cafd16466e377ede557a86d9671e0d77ddda326aeec859",
-        "engine.py": "8e9b6f963d9b318a01c5e377baa17a5691dfbfb43d5d25c80a3fc969646b3f49",
+        "engine.py": "676b34860e34f0a2a0c2f245875524718917d5ad8ff1a1d16628ef6e140d4b84",
         "qualify.py": "099e9cff95543b3e270077a1538ef131a76374bcda44e703232f14c94fa79983",
         "validate_append_numpy.py": "6744e514408ab4af0eaf4f8daf37480c7a60f029731232db7af30f3f43163ba1",
         "worker.py": "0f79c763df6af2b29ff9928c4309c96c4e4985f214dfc5aea337b77d47d3641f"
       },
-      "returncode": 1,
-      "elapsed_seconds": 446.670556306839
+      "returncode": 0,
+      "elapsed_seconds": 1192.7027566432953,
+      "receipt_path": "C:\\Users\\rajeevp\\claude-projects\\hip-ep\\_local\\qwen-oga-current-main\\pilots\\Original\\receipt.json",
+      "receipt_sha256": "9a86f36d7f19ebe219bd7991a335f70dd0d401f20feab2e7336e0953ff20bdac"
+    },
+    "pilot-Eight": {
+      "state": "complete",
+      "pid": 52044,
+      "command": [
+        "C:\\Users\\rajeevp\\claude-projects\\hip-ep\\_local\\qwen-oga-current-main\\venv\\Scripts\\python.exe",
+        "C:\\Users\\rajeevp\\claude-projects\\hip-ep\\scripts\\qwen_oga_qsa\\worker.py",
+        "--kind",
+        "pilot",
+        "--variant",
+        "Eight",
+        "--output",
+        "C:\\Users\\rajeevp\\claude-projects\\hip-ep\\_local\\qwen-oga-current-main\\pilots\\Eight"
+      ],
+      "output": "C:\\Users\\rajeevp\\claude-projects\\hip-ep\\_local\\qwen-oga-current-main\\pilots\\Eight",
+      "started_unix": 1796131402.9544153,
+      "preflight_sha256": "5559656338101154f7d92cf47281cb9f55a70120829ce78e5f587747a30a955c",
+      "minimum_available_ram_bytes": 4294967296,
+      "build_proof_sha256": "2f103eb6d2c02b4565a306a6406babffd803154f8aa6de6f12d40d69dc236c7b",
+      "critical_source_sha256": {
+        "protocol.py": "c1441125d9b6901d27cafd16466e377ede557a86d9671e0d77ddda326aeec859",
+        "engine.py": "676b34860e34f0a2a0c2f245875524718917d5ad8ff1a1d16628ef6e140d4b84",
+        "qualify.py": "099e9cff95543b3e270077a1538ef131a76374bcda44e703232f14c94fa79983",
+        "validate_append_numpy.py": "6744e514408ab4af0eaf4f8daf37480c7a60f029731232db7af30f3f43163ba1",
+        "worker.py": "0f79c763df6af2b29ff9928c4309c96c4e4985f214dfc5aea337b77d47d3641f"
+      },
+      "returncode": 0,
+      "elapsed_seconds": 1290.7680912017822,
+      "receipt_path": "C:\\Users\\rajeevp\\claude-projects\\hip-ep\\_local\\qwen-oga-current-main\\pilots\\Eight\\receipt.json",
+      "receipt_sha256": "c31c6a9fcd477dcb1de1adde1df7d1e2204ad0bab3fff389699906d7f82b9f16"
+    },
+    "quality-Original": {
+      "state": "complete",
+      "pid": 41268,
+      "command": [
+        "C:\\Users\\rajeevp\\claude-projects\\hip-ep\\_local\\qwen-oga-current-main\\venv\\Scripts\\python.exe",
+        "C:\\Users\\rajeevp\\claude-projects\\hip-ep\\scripts\\qwen_oga_qsa\\worker.py",
+        "--kind",
+        "quality",
+        "--variant",
+        "Original",
+        "--output",
+        "C:\\Users\\rajeevp\\claude-projects\\hip-ep\\_local\\qwen-oga-current-main\\quality\\Original"
+      ],
+      "output": "C:\\Users\\rajeevp\\claude-projects\\hip-ep\\_local\\qwen-oga-current-main\\quality\\Original",
+      "started_unix": 1796132699.5184097,
+      "preflight_sha256": "b72a118f0da617e0fcef4f290a1670a2a82d71ca5d05dab56a2ebe1f51d4157c",
+      "minimum_available_ram_bytes": 4294967296,
+      "build_proof_sha256": "2f103eb6d2c02b4565a306a6406babffd803154f8aa6de6f12d40d69dc236c7b",
+      "critical_source_sha256": {
+        "protocol.py": "c1441125d9b6901d27cafd16466e377ede557a86d9671e0d77ddda326aeec859",
+        "engine.py": "676b34860e34f0a2a0c2f245875524718917d5ad8ff1a1d16628ef6e140d4b84",
+        "qualify.py": "099e9cff95543b3e270077a1538ef131a76374bcda44e703232f14c94fa79983",
+        "validate_append_numpy.py": "6744e514408ab4af0eaf4f8daf37480c7a60f029731232db7af30f3f43163ba1",
+        "worker.py": "0f79c763df6af2b29ff9928c4309c96c4e4985f214dfc5aea337b77d47d3641f"
+      },
+      "returncode": 0,
+      "elapsed_seconds": 7037.917716026306,
+      "receipt_path": "C:\\Users\\rajeevp\\claude-projects\\hip-ep\\_local\\qwen-oga-current-main\\quality\\Original\\receipt.json",
+      "receipt_sha256": "1cf7983c49f41e2a9e498094368258b34ab2413f9ff6e1fb4d0dfe7657a4ac14"
+    },
+    "quality-Eight": {
+      "state": "complete",
+      "pid": 568,
+      "command": [
+        "C:\\Users\\rajeevp\\claude-projects\\hip-ep\\_local\\qwen-oga-current-main\\venv\\Scripts\\python.exe",
+        "C:\\Users\\rajeevp\\claude-projects\\hip-ep\\scripts\\qwen_oga_qsa\\worker.py",
+        "--kind",
+        "quality",
+        "--variant",
+        "Eight",
+        "--output",
+        "C:\\Users\\rajeevp\\claude-projects\\hip-ep\\_local\\qwen-oga-current-main\\quality\\Eight"
+      ],
+      "output": "C:\\Users\\rajeevp\\claude-projects\\hip-ep\\_local\\qwen-oga-current-main\\quality\\Eight",
+      "started_unix": 1796139743.3650532,
+      "preflight_sha256": "59fede6226f088cc1f37cf1fec3795688b63adcab4bcae49f491c7d745d59294",
+      "minimum_available_ram_bytes": 4294967296,
+      "build_proof_sha256": "2f103eb6d2c02b4565a306a6406babffd803154f8aa6de6f12d40d69dc236c7b",
+      "critical_source_sha256": {
+        "protocol.py": "c1441125d9b6901d27cafd16466e377ede557a86d9671e0d77ddda326aeec859",
+        "engine.py": "676b34860e34f0a2a0c2f245875524718917d5ad8ff1a1d16628ef6e140d4b84",
+        "qualify.py": "099e9cff95543b3e270077a1538ef131a76374bcda44e703232f14c94fa79983",
+        "validate_append_numpy.py": "6744e514408ab4af0eaf4f8daf37480c7a60f029731232db7af30f3f43163ba1",
+        "worker.py": "0f79c763df6af2b29ff9928c4309c96c4e4985f214dfc5aea337b77d47d3641f"
+      },
+      "returncode": 0,
+      "elapsed_seconds": 7555.856869220734,
+      "receipt_path": "C:\\Users\\rajeevp\\claude-projects\\hip-ep\\_local\\qwen-oga-current-main\\quality\\Eight\\receipt.json",
+      "receipt_sha256": "73e07add741b4e2b46757f57b921b388295f37a1a9abe874ac6ef171a119c5f4"
     }
   },
   "updated_unix": 1796129733.1451905,
@@ -794,5 +886,6 @@
     "append-kernel exited 1; preserved C:\\Users\\rajeevp\\claude-projects\\hip-ep\\_local\\qwen-oga-current-main\\append-validation.json",
     "pilot-Original exited 1; preserved C:\\Users\\rajeevp\\claude-projects\\hip-ep\\_local\\qwen-oga-current-main\\pilots\\Original"
   ],
-  "performance_finished_unix": 1796128806.7128234
+  "performance_finished_unix": 1796128806.7128234,
+  "finished_unix": 1796147299.2423656
 }
