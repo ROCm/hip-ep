@@ -255,7 +255,11 @@ consumers occupy a runner while waiting for publication.
 The publisher checks out the default branch and fetches source directly from
 ROCm/llvm-project. It accepts the reviewed pin, published upstream branch tips,
 and commits reachable from upstream amd-staging or rmt-core branches. PRs that
-change the recipe build a run-local preview until the recipe lands. This also
+change the recipe cache a private preview by package identity and full Git ref.
+Later builds of the same PR can restore it. Shared consumers accept only the
+default-branch publisher’s artifact. Linux and Windows compiler-object caches
+restore the current ref’s snapshot first, then the default branch’s baseline.
+Each build saves under its own ref. This also
 allows a PR introducing the publisher to test packaging before its workflow is
 available on the default branch.
 

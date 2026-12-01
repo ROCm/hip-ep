@@ -97,9 +97,10 @@ jobs:
         uses: actions/cache/restore@9255dc7a253b0ccc959486e2bca901246202afeb # v5.0.1
         with:
           path: ${{ runner.workspace }}/sccache-dir
-          key: sccache-windows-mock-${{ env.SCCACHE_KEY_DATE }}
+          key: sccache-windows-mock-${{ github.ref }}:${{ env.SCCACHE_KEY_DATE }}
           restore-keys: |
-            sccache-windows-mock-
+            sccache-windows-mock-${{ github.ref }}:
+            sccache-windows-mock-refs/heads/${{ github.event.repository.default_branch }}:
 
       - name: Setup sccache
         uses: mozilla-actions/sccache-action@v0.0.9
@@ -136,9 +137,9 @@ jobs:
           ctest --test-dir "$BUILD" -C Release -R StaticPlugins --output-on-failure
 
       - name: Save sccache directory
-        if: always() && github.ref_name == 'main'
+        if: always()
         continue-on-error: true
         uses: actions/cache/save@9255dc7a253b0ccc959486e2bca901246202afeb # v5.0.1
         with:
           path: ${{ runner.workspace }}/sccache-dir
-          key: sccache-windows-mock-${{ env.SCCACHE_KEY_DATE }}
+          key: sccache-windows-mock-${{ github.ref }}:${{ env.SCCACHE_KEY_DATE }}

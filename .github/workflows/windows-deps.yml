@@ -125,9 +125,10 @@ jobs:
         uses: actions/cache/restore@9255dc7a253b0ccc959486e2bca901246202afeb # v5.0.1
         with:
           path: ${{ runner.workspace }}/sccache-dir
-          key: sccache-windows-deps-llvm-${{ env.SCCACHE_KEY_DATE }}
+          key: sccache-windows-deps-llvm-${{ github.ref }}:${{ env.SCCACHE_KEY_DATE }}
           restore-keys: |
-            sccache-windows-deps-llvm-
+            sccache-windows-deps-llvm-${{ github.ref }}:
+            sccache-windows-deps-llvm-refs/heads/${{ github.event.repository.default_branch }}:
 
       - name: Setup sccache
         if: steps.cache-llvm.outputs.cache-hit != 'true'
@@ -190,12 +191,12 @@ jobs:
           retention-days: 1
 
       - name: Save sccache directory
-        if: always() && steps.cache-llvm.outputs.cache-hit != 'true' && github.ref_name == 'main'
+        if: always() && steps.cache-llvm.outputs.cache-hit != 'true'
         continue-on-error: true
         uses: actions/cache/save@9255dc7a253b0ccc959486e2bca901246202afeb # v5.0.1
         with:
           path: ${{ runner.workspace }}/sccache-dir
-          key: sccache-windows-deps-llvm-${{ env.SCCACHE_KEY_DATE }}
+          key: sccache-windows-deps-llvm-${{ github.ref }}:${{ env.SCCACHE_KEY_DATE }}
 
   ort:
     runs-on: windows-2022
@@ -422,9 +423,10 @@ jobs:
         uses: actions/cache/restore@9255dc7a253b0ccc959486e2bca901246202afeb # v5.0.1
         with:
           path: ${{ runner.workspace }}/sccache-dir
-          key: sccache-windows-deps-amdgpu-${{ env.SCCACHE_KEY_DATE }}
+          key: sccache-windows-deps-amdgpu-${{ github.ref }}:${{ env.SCCACHE_KEY_DATE }}
           restore-keys: |
-            sccache-windows-deps-amdgpu-
+            sccache-windows-deps-amdgpu-${{ github.ref }}:
+            sccache-windows-deps-amdgpu-refs/heads/${{ github.event.repository.default_branch }}:
 
       - name: Setup sccache
         if: steps.cache-amdgpu.outputs.cache-hit != 'true'
@@ -557,12 +559,12 @@ jobs:
           retention-days: 1
 
       - name: Save sccache directory
-        if: always() && steps.cache-amdgpu.outputs.cache-hit != 'true' && github.ref_name == 'main'
+        if: always() && steps.cache-amdgpu.outputs.cache-hit != 'true'
         continue-on-error: true
         uses: actions/cache/save@9255dc7a253b0ccc959486e2bca901246202afeb # v5.0.1
         with:
           path: ${{ runner.workspace }}/sccache-dir
-          key: sccache-windows-deps-amdgpu-${{ env.SCCACHE_KEY_DATE }}
+          key: sccache-windows-deps-amdgpu-${{ github.ref }}:${{ env.SCCACHE_KEY_DATE }}
 
   oga:
     needs: ort
@@ -633,9 +635,10 @@ jobs:
         uses: actions/cache/restore@9255dc7a253b0ccc959486e2bca901246202afeb # v5.0.1
         with:
           path: ${{ runner.workspace }}/sccache-dir
-          key: sccache-windows-deps-oga-${{ env.SCCACHE_KEY_DATE }}
+          key: sccache-windows-deps-oga-${{ github.ref }}:${{ env.SCCACHE_KEY_DATE }}
           restore-keys: |
-            sccache-windows-deps-oga-
+            sccache-windows-deps-oga-${{ github.ref }}:
+            sccache-windows-deps-oga-refs/heads/${{ github.event.repository.default_branch }}:
 
       - name: Setup sccache
         if: steps.cache-oga.outputs.cache-hit != 'true'
@@ -796,9 +799,9 @@ jobs:
           retention-days: 1
 
       - name: Save sccache directory
-        if: always() && steps.cache-oga.outputs.cache-hit != 'true' && github.ref_name == 'main'
+        if: always() && steps.cache-oga.outputs.cache-hit != 'true'
         continue-on-error: true
         uses: actions/cache/save@9255dc7a253b0ccc959486e2bca901246202afeb # v5.0.1
         with:
           path: ${{ runner.workspace }}/sccache-dir
-          key: sccache-windows-deps-oga-${{ env.SCCACHE_KEY_DATE }}
+          key: sccache-windows-deps-oga-${{ github.ref }}:${{ env.SCCACHE_KEY_DATE }}

@@ -26,7 +26,10 @@ git init llvm-source
 git -C llvm-source fetch --depth=1 https://github.com/ROCm/llvm-project.git "$sha"
 git -C llvm-source checkout --detach FETCH_HEAD
 rm -rf llvm-source/.git
+trap 'sccache --show-stats' EXIT
 cmake -G Ninja -S llvm-source/llvm -B build-llvm \
+  -DCMAKE_C_COMPILER_LAUNCHER=sccache \
+  -DCMAKE_CXX_COMPILER_LAUNCHER=sccache \
   -DCMAKE_BUILD_TYPE=Release \
   -DLLVM_ENABLE_PROJECTS="clang;mlir;lld" \
   -DLLVM_TARGETS_TO_BUILD="$targets" \

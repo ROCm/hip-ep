@@ -176,10 +176,38 @@ jobs:
         continue-on-error: true
         uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
 
+      - name: Prepare sccache local cache
+        id: sccache-env
+        if: ${{ !contains(steps.*.outcome, 'failure') }}
+        continue-on-error: true
+        shell: bash
+        run: |
+          echo "SCCACHE_DIR=${{ runner.workspace }}/sccache-dir" >> $GITHUB_ENV
+          echo "SCCACHE_KEY_DATE=$(date -u +'%Y%m%d')" >> $GITHUB_ENV
+
+      - name: Setup sccache
+        id: sccache
+        if: ${{ !contains(steps.*.outcome, 'failure') }}
+        continue-on-error: true
+        uses: mozilla-actions/sccache-action@v0.0.9
+
+      - name: Cache Windows RMT LLVM objects
+        if: steps.cache-llvm.outputs.cache-hit != 'true' && steps.sccache.outcome == 'success'
+        uses: actions/cache@9255dc7a253b0ccc959486e2bca901246202afeb
+        with:
+          path: ${{ runner.workspace }}/sccache-llvm
+          key: sccache-windows-rmt-llvm-${{ github.ref }}:${{ steps.deps.outputs.commit }}
+          restore-keys: |
+            sccache-windows-rmt-llvm-${{ github.ref }}:
+            sccache-windows-rmt-llvm-refs/heads/${{ github.event.repository.default_branch }}:
+
       - name: Build LLVM/MLIR/LLD with AMDGPU
         id: build-llvm
         if: ${{ !contains(steps.*.outcome, 'failure') && steps.cache-llvm.outputs.cache-hit != 'true' }}
         continue-on-error: true
+        env:
+          SCCACHE_DIR: ${{ runner.workspace }}/sccache-llvm
+          SCCACHE_SERVER_PORT: "4227"
         shell: bash
         run: |
           # Shallow fetch of the deps.txt llvm_project commit. The cmake
@@ -189,7 +217,12 @@ jobs:
           git -C "$SRC" remote add origin "${{ steps.deps.outputs.url }}"
           git -C "$SRC" fetch --depth 1 origin "${{ steps.deps.outputs.commit }}"
           git -C "$SRC" checkout FETCH_HEAD
-          cmake -G Ninja -S "$SRC/llvm" -B "${{ runner.workspace }}/build-llvm" \
+          launcher=()
+          if command -v sccache >/dev/null; then
+            launcher=(-DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache)
+            trap 'sccache --show-stats' EXIT
+          fi
+          cmake "${launcher[@]}" -G Ninja -S "$SRC/llvm" -B "${{ runner.workspace }}/build-llvm" \
             -DCMAKE_BUILD_TYPE=Release \
             -DLLVM_ENABLE_PROJECTS="clang;mlir;lld" \
             -DLLVM_TARGETS_TO_BUILD="X86;AMDGPU" \
@@ -234,30 +267,16 @@ jobs:
         continue-on-error: true
         uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
 
-      - name: Prepare sccache local cache
-        id: sccache-env
-        if: ${{ !contains(steps.*.outcome, 'failure') }}
-        continue-on-error: true
-        shell: bash
-        run: |
-          echo "SCCACHE_DIR=${{ runner.workspace }}/sccache-dir" >> $GITHUB_ENV
-          echo "SCCACHE_KEY_DATE=$(date -u +'%Y%m%d')" >> $GITHUB_ENV
-
       - name: Restore sccache directory
         if: ${{ !contains(steps.*.outcome, 'failure') }}
         continue-on-error: true
         uses: actions/cache/restore@9255dc7a253b0ccc959486e2bca901246202afeb # v5.0.1
         with:
           path: ${{ runner.workspace }}/sccache-dir
-          key: sccache-windows-rmt-${{ env.SCCACHE_KEY_DATE }}
+          key: sccache-windows-rmt-${{ github.ref }}:${{ env.SCCACHE_KEY_DATE }}
           restore-keys: |
-            sccache-windows-rmt-
-
-      - name: Setup sccache
-        id: sccache
-        if: ${{ !contains(steps.*.outcome, 'failure') }}
-        continue-on-error: true
-        uses: mozilla-actions/sccache-action@v0.0.9
+            sccache-windows-rmt-${{ github.ref }}:
+            sccache-windows-rmt-refs/heads/${{ github.event.repository.default_branch }}:
 
       - name: Build hip-ep
         id: build
@@ -445,12 +464,12 @@ jobs:
       # Saved from main only; pull requests restore the main entry. A failed
       # build still leaves useful objects, but a skipped one has no directory.
       - name: Save sccache directory
-        if: ${{ always() && github.ref_name == 'main' && (steps.build.outcome == 'success' || steps.build.outcome == 'failure') }}
+        if: ${{ always() && (steps.build.outcome == 'success' || steps.build.outcome == 'failure') }}
         continue-on-error: true
         uses: actions/cache/save@9255dc7a253b0ccc959486e2bca901246202afeb # v5.0.1
         with:
           path: ${{ runner.workspace }}/sccache-dir
-          key: sccache-windows-rmt-${{ env.SCCACHE_KEY_DATE }}
+          key: sccache-windows-rmt-${{ github.ref }}:${{ env.SCCACHE_KEY_DATE }}
 
       - name: Report optional build failure
         if: ${{ contains(steps.*.outcome, 'failure') }}
