@@ -198,6 +198,7 @@ class TestMultiHeadAttention:
         [
             (1, 96, 4500, 16, 64),
             (2, 80, 5000, 12, 72),
+            (1, 2100, 4500, 8, 128),
         ],
     )
     def test_flash_prefill_long_key_range(
@@ -207,9 +208,10 @@ class TestMultiHeadAttention:
 
         From 8 MiB of K per batch item the runtime transposes K and V to
         [B, N, S, H] and the BSND kernel reads those instead of the in-place
-        layout. Both shapes are just past that, and both end in a partial key
+        layout. All shapes are just past that, and all end in a partial key
         tile and a partial query block; the second also pads its head dim
-        (72 -> 80) and has two batch items.
+        (72 -> 80) and has two batch items, and the third runs the 8-wave
+        head-dim-128 tile with its split K/V prefetch.
 
         Q and K are drawn wider than V so that the attention is peaked: an
         output row then depends on which keys its query matched, so K or V
@@ -242,4 +244,30 @@ class TestMultiHeadAttention:
         actual, expected = model_runner.run_sample(model, [q, k, v])
         # Slightly more forgiving thresholds at hidden=4096 because the
         # softmax + Value-GEMM accumulation stretches fp16 precision.
+        compare_outputs(actual, expected, atol=2e-2, rtol=2e-2, cos_threshold=0.998)
+
+    @pytest.mark.parametrize(
+        "seq, num_heads",
+        [
+            (300, 4),  # 4-wave blocks, 32-key tiles, partial last row/key tile
+            (2304, 4),  # 8-wave blocks, 64-key tiles, whole tiles
+            (2100, 2),  # 8-wave blocks with a partial last row and key tile
+        ],
+    )
+    def test_self_attention_head_dim_128(self, model_runner, seq, num_heads):
+        """Non-causal head-dim-128 self-attention on the in-place flash kernel.
+
+        At head dim 128 the kernel prefetches the next K and V tile one after
+        the other, and from 2048 queries on it switches to 8-wave blocks with
+        64-key tiles (the joint attention of a diffusion transformer over
+        thousands of tokens). An input range of 2 keeps the softmax far from
+        uniform over the long key range, so a dropped or misplaced key tile
+        moves the output.
+        """
+        batch, head_dim = 1, 128
+        model = _make_mha_model(batch, seq, seq, num_heads, head_dim)
+
+        q, k, v = _qkv_inputs(batch, seq, seq, num_heads, head_dim, scale=2.0)
+
+        actual, expected = model_runner.run_sample(model, [q, k, v])
         compare_outputs(actual, expected, atol=2e-2, rtol=2e-2, cos_threshold=0.998)
