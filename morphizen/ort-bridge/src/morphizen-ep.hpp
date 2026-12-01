@@ -143,5 +143,8 @@ struct MorphiZenEP_ComputeInfo : public OrtNodeComputeInfo {
   std::shared_ptr<MigraphxProgram> mgx_program;
   std::vector<size_t> mgx_inputs;
   std::vector<size_t> mgx_outputs;
+  // Fused node name and first-run flag for log_first_run.
+  std::string node_name;
+  std::atomic<bool> first_run_logged{false};
 };
 } // namespace morphizen

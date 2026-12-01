@@ -112,6 +112,15 @@ hip-ep backend=hip policy_version=2 requested=auto rule=convolution-dominated re
 hip-ep backend=none policy_version=2 requested=migraphx rule=requested reason=gpu_backend=migraphx tried=[migraphx: ineligible: <reason>]
 ```
 
+The first run of each compiled graph also logs, at ORT INFO level, the
+backend that executed it and where each input tensor lives, so GPU execution
+is proven rather than inferred from accuracy (a graph hip-ep does not claim
+runs on ORT's CPU EP and logs no run line):
+
+```
+hip-ep run backend=migraphx node=<fused node> inputs=1 memory=[GPU:0(MorphiZen)]
+```
+
 Any change to these rules bumps `kRoutingPolicyVersion` and updates
 `test/runtime/test_backend_routing.cpp`.
 

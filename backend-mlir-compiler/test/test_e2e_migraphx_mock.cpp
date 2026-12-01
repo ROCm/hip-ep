@@ -65,13 +65,16 @@ struct ScopedEnv {
 
 std::mutex g_log_mutex;
 std::vector<std::string> g_routing_logs;
+std::vector<std::string> g_run_logs;
 
 void ORT_API_CALL capture_log(void *, OrtLoggingLevel, const char *,
                               const char *, const char *, const char *message) {
-  if (std::string(message).find("hip-ep backend=") == std::string::npos)
-    return;
+  const std::string msg(message);
   std::lock_guard<std::mutex> lock(g_log_mutex);
-  g_routing_logs.emplace_back(message);
+  if (msg.find("hip-ep backend=") != std::string::npos)
+    g_routing_logs.push_back(msg);
+  else if (msg.find("hip-ep run backend=") != std::string::npos)
+    g_run_logs.push_back(msg);
 }
 
 std::string model(const char *name) {
@@ -87,6 +90,13 @@ protected:
   void SetUp() override {
     std::lock_guard<std::mutex> lock(g_log_mutex);
     g_routing_logs.clear();
+    g_run_logs.clear();
+  }
+
+  // First-run logs ("hip-ep run backend=...") since the test started.
+  static std::vector<std::string> RunLogs() {
+    std::lock_guard<std::mutex> lock(g_log_mutex);
+    return g_run_logs;
   }
 
   // Single routing line logged by the EP for the last session.
@@ -172,6 +182,14 @@ TEST_F(MigraphxMockE2ETest, MigraphxRunsWholeGraph) {
             std::string::npos)
       << RoutingLog();
   ExpectMockTwoIoOutputs(session);
+  // The run itself names its backend once per compiled graph, not per run.
+  ExpectMockTwoIoOutputs(session);
+  const auto runs = RunLogs();
+  ASSERT_EQ(runs.size(), 1u);
+  EXPECT_NE(runs[0].find("hip-ep run backend=migraphx node="),
+            std::string::npos)
+      << runs[0];
+  EXPECT_NE(runs[0].find("inputs=2 memory=["), std::string::npos) << runs[0];
 }
 
 /// auto (the default) on a graph without convolutions tries HIP first and

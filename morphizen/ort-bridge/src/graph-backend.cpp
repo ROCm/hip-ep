@@ -51,6 +51,38 @@ RoutingGraph summarize_graph(const OrtGraphWrapper &graph_viewer) {
   return out;
 }
 
+void log_first_run(std::atomic<bool> &logged, OrtKernelContext *context,
+                   const char *backend, const std::string &node_name) {
+  if (logged.exchange(true))
+    return;
+  Ort::KernelContext ctx{context};
+  std::string memory;
+  for (size_t i = 0; i < ctx.GetInputCount(); ++i) {
+    auto info = ctx.GetInput(i).GetTensorMemoryInfo();
+    const auto type = info.GetDeviceType();
+    memory += std::string(i ? " " : "") +
+              (type == OrtMemoryInfoDeviceType_GPU   ? "GPU"
+               : type == OrtMemoryInfoDeviceType_CPU ? "CPU"
+                                                     : "OTHER") +
+              ":" + std::to_string(info.GetDeviceId()) + "(" +
+              info.GetAllocatorName() + ")";
+  }
+  const std::string msg = std::string("hip-ep run backend=") + backend +
+                          " node=" + node_name +
+                          " inputs=" + std::to_string(ctx.GetInputCount()) +
+                          " memory=[" + memory + "]";
+  const OrtApi &api = Ort::GetApi();
+  const OrtLogger *logger = nullptr;
+  if (OrtStatus *st = api.KernelContext_GetLogger(context, &logger)) {
+    api.ReleaseStatus(st);
+    return;
+  }
+  if (OrtStatus *st =
+          api.Logger_LogMessage(logger, ORT_LOGGING_LEVEL_INFO, msg.c_str(),
+                                ORT_FILE, __LINE__, __FUNCTION__))
+    api.ReleaseStatus(st);
+}
+
 std::string MigraphxGraphBackend::analyze(const RoutingGraph &graph) const {
   return migraphx_eligibility(graph.summary).reason;
 }
@@ -111,6 +143,7 @@ OrtStatus *MigraphxGraphBackend::compile(
   auto info = std::make_unique<MorphiZenEP_ComputeInfo>();
   info->ort_version_supported = NegotiatedOrtApiVersion();
   info->mgx_program = program_;
+  info->node_name = Ort::ConstNode{fused_nodes[0]}.GetName();
 
   Ort::ConstNode node{fused_nodes[0]};
   const auto &program_inputs = program_->input_names();
@@ -172,6 +205,8 @@ OrtStatus *MigraphxGraphBackend::compile(
         outputs[j] = value.GetTensorMutableRawData();
       }
       program.run(inputs, outputs);
+      log_first_run(self->first_run_logged, kernel_context, "migraphx",
+                    self->node_name);
       return nullptr;
     } catch (...) {
       return status_from_current_exception(Ort::GetApi(),

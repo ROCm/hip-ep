@@ -8,6 +8,7 @@
 #include "./api-ptrs.hpp"
 #include "./backend-routing.hpp"
 #include "./migraphx-backend.hpp"
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -28,6 +29,14 @@ struct RoutingGraph {
 };
 
 RoutingGraph summarize_graph(const OrtGraphWrapper &graph);
+
+// Logs once per compiled graph, at ORT INFO level, which backend ran and
+// where the input tensors live, e.g.
+//   hip-ep run backend=migraphx node=<fused node> inputs=1 memory=[GPU:0 ...]
+// so a run can be proven to execute on the GPU rather than inferred from
+// accuracy (an unclaimed graph would run on ORT's CPU EP instead).
+void log_first_run(std::atomic<bool> &logged, OrtKernelContext *context,
+                   const char *backend, const std::string &node_name);
 
 // One backend that compiles and runs a whole graph. GetCapability tries the
 // backends in plan order (plan_backends); the first whose claim() succeeds

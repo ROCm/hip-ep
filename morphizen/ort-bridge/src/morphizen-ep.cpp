@@ -750,6 +750,8 @@ OrtStatus *MorphiZenEP::CompileSubgraph(const morphizen::ExecutionProvider &ep,
     node_compute_info = morphizen_node_compute_info;
     morphizen_node_compute_info->ort_version_supported =
         NegotiatedOrtApiVersion();
+    morphizen_node_compute_info->node_name =
+        Ort::ConstNode{fused_node}.GetName();
     morphizen_node_compute_info->morphizen_ep =
         const_cast<morphizen::ExecutionProvider *>(&ep);
     morphizen_node_compute_info->CreateState =
@@ -784,6 +786,8 @@ OrtStatus *MorphiZenEP::CompileSubgraph(const morphizen::ExecutionProvider &ep,
         roctx::Range range(self->roctx_label);
         static_cast<morphizen::CustomOp *>(compute_state)
             ->Compute(&Ort::GetApi(), kernel_context);
+        log_first_run(self->first_run_logged, kernel_context, "hip",
+                      self->node_name);
         return nullptr;
       } catch (const std::exception &e) {
         return Ort::GetApi().CreateStatus(ORT_FAIL, e.what());

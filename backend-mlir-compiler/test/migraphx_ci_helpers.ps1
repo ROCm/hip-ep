@@ -15,7 +15,8 @@ function Get-RunnerInputs($name) {
 }
 
 # Runs $name on the EP with gpu_backend=$backend; returns $true when
-# it succeeded and the routing log names $expect (a regex). Dumps outputs to
+# it succeeded, the routing log names $expect (a regex) and the first-run log
+# names the same backend with every input in GPU memory. Dumps outputs to
 # <name>_<backend>_o_dump; the routing line is left in $lastRoute.
 function Invoke-Ep($name, $backend, $expect) {
   Remove-Item -Recurse -Force "${name}_o_dump", "${name}_${backend}_o_dump" -ErrorAction SilentlyContinue
@@ -23,11 +24,16 @@ function Invoke-Ep($name, $backend, $expect) {
     --provider-options "gpu_backend=$backend" 2>&1 | Out-String
   $rc = $LASTEXITCODE
   $route = $log -split "`n" | Select-String 'hip-ep backend=' | Select-Object -First 1
+  $run = $log -split "`n" | Select-String 'hip-ep run backend=' | Select-Object -First 1
   Write-Host "[$name gpu_backend=$backend] routing: $route"
+  Write-Host "[$name gpu_backend=$backend] run: $run"
   $script:lastRoute = "$route"
-  if ($rc -ne 0 -or "$route" -notmatch "backend=$expect ") {
+  # The run line proves the graph executed in hip-ep on GPU memory: an
+  # unclaimed graph would run on ORT's CPU EP and log no run line.
+  if ($rc -ne 0 -or "$route" -notmatch "backend=$expect " -or
+      "$run" -notmatch "run backend=$expect " -or "$run" -notmatch 'memory=\[GPU:' -or "$run" -match 'CPU:') {
     Write-Host $log
-    Write-Host "[ERROR] $name did not run on backend=$expect (exit $rc)"
+    Write-Host "[ERROR] $name did not run on backend=$expect with GPU inputs (exit $rc)"
     return $false
   }
   Rename-Item "${name}_o_dump" "${name}_${backend}_o_dump"
