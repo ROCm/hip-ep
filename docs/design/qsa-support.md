@@ -10,6 +10,14 @@ The repository requires an approved prefix, so the requested `rajeevp/qsa` name
 uses the compliant `users/rajeevp/qsa` namespace. The older local branches
 preserve historical work and are not separate PRs.
 
+Existing measured QSA exports use direct ORT with custom RTN W4A16 backbones.
+They do not qualify native OGA or the AMD released quantized model. The separate
+[AMD-release Qwen OGA integration](qwen-qsa-native-oga.md) preserves the shipping
+backbone and gives OGA ownership of generation and selector-cache lifecycle;
+its current-main rebuild, performance and quality comparisons are pending.
+Only Qwen Eight has this native OGA integration; OLMo and Llama retain their
+historical direct-ORT/custom-RTN paths.
+
 All four configurations use [Hugging Face selectors](qsa-selector-assets.md)
 with pinned revisions and file/per-tensor verification. OLMo/Qwen assets are public;
 Llama Eight requires access to its private Hub repository and the gated Instruct base.
@@ -42,7 +50,9 @@ pruning is position2,052 (zero-based). Its independent operator preserves the
 original 32-layer W4A16 backbone, Q32/KV8/head128 geometry and full native KV.
 The [fresh Llama performance packet](../reproducibility/llama-eight-hip-ep/README.md)
 keeps implementation validation separate from the unresolved MI355X source
-cached-logit discrepancy and from any future task-accuracy campaign.
+cached-logit discrepancy. The subsequent [shared LongBench v2 CoT packet](../reproducibility/common-longbench-hip-ep/README.md)
+records fresh Original comparisons for the final Llama Eight, OLMo Four and Qwen
+Eight variants, with per-model completion and capacity status.
 
 OLMo's native contract is batch one. Qwen's measured full-model performance is
 batch one at 4K, 16K and 32K; primitive/batched checks do not qualify other
@@ -58,5 +68,10 @@ comparisons are unmeasured. The source Qwen Eight checkpoint still misses its fi
 32K PPL gate. Neither support nor the task pilot implies accepted long-context
 quality. Historical measurements identify their measured binaries separately
 from the final PR source.
-Llama Eight has destination numerical controls and controlled performance only;
-its prospective shared 30-case CoT evaluation is not started.
+The shared LongBench packet preserves all 30 paired outcomes only after each
+model passes audit. Six excluded pilots per variant qualify the exact source
+prompts, native EOS/scorer, required capacity and fresh-cache final stage before
+scoring. Completed capped/unparseable answers remain in denominators; software
+or capacity failures remain missing outcomes. The 30-case subset does not
+establish official full-benchmark or general long-context quality. Shared cohort
+buckets and actual model-native stage lengths are reported separately.

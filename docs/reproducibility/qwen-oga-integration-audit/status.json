@@ -1,0 +1,47 @@
+{
+  "state": "preceding_revision_qualified_current_main_pending",
+  "main_target": "fb920e3822f7782c630ab45ebf8ff6ca53f528f5",
+  "main_observed_utc": "2026-12-01T10:31:11.943115+00:00",
+  "current_source_base": "953c0194afb9d0fc979e85854fdaee513d9acb7e",
+  "current_build_sha256": "b21fed7e0d8fbf17526a47451ace2c03b002bac9e615165ed9f1681cfcfa32e6",
+  "quality_started": false,
+  "performance_matrix_complete": false,
+  "superseded_queue": "Stop after current worker; preserve all existing rows and logs",
+  "native_oga_models": [
+    "Qwen Eight"
+  ],
+  "historical_direct_ort_models": [
+    "OLMo Four",
+    "Qwen Four/Eight",
+    "Llama Eight"
+  ],
+  "turboquant": {
+    "historical_pr": "https://github.com/ROCm/hip-ep/pull/1402",
+    "historical_pr_head": "af3b8c27b8cbf6a694632cf93e35db163d0ba9a6",
+    "historical_pr_state": "closed",
+    "exercised_source": "d8006b9f25c8b585f74f2be4ca8aa816e6bf223a",
+    "role": "Methodology only; neither its old PR head nor measured build is the required code baseline",
+    "matched_qsa_turboquant_performance": false,
+    "matched_semantic_accuracy": false
+  },
+  "validation": {
+    "cpu_lit_passed": 783,
+    "cpu_lit_unsupported": 9,
+    "cpu_driver_tests_passed": 8,
+    "bf16_append_controls": 68,
+    "projection_controls": 8,
+    "causal_ranking_controls": 8,
+    "fresh_pair_full_support_bit_exact": true,
+    "native_lifecycle_passed": true
+  },
+  "current_main_dependencies": {
+    "onnxruntime": "1.31.0",
+    "oga_version": "0.19.0",
+    "oga_repository": "https://github.com/pschlan-amd/onnxruntime-genai",
+    "oga_ref": "v0.19.0",
+    "oga_resolved_commit": "5431cbd3129c60a882a1e19c942159735f10d287",
+    "oga_pr_patches": [],
+    "llvm": "f035b2b9a54225f61da18fd5abc4489df189dc57",
+    "therock_windows": "rocm-dist-windows-gfx115x-gfx117x-7.16.0-hipblaslt-gfx117x-trimmed"
+  }
+}

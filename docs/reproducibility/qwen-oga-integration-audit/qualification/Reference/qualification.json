@@ -1,0 +1,130 @@
+{
+  "state": "passed_pending_cross_arm_comparison",
+  "variant": "Reference",
+  "rows": [
+    {
+      "control": "full_support",
+      "prompt_tokens": 1,
+      "finite": true
+    },
+    {
+      "control": "full_support",
+      "prompt_tokens": 16,
+      "finite": true
+    },
+    {
+      "control": "full_support",
+      "prompt_tokens": 257,
+      "finite": true
+    },
+    {
+      "control": "full_support",
+      "prompt_tokens": 2049,
+      "finite": true
+    },
+    {
+      "control": "full_support",
+      "prompt_tokens": 2052,
+      "finite": true
+    },
+    {
+      "control": "multi_token_append",
+      "prefix_tokens": 1,
+      "append_tokens": 7,
+      "finite": true,
+      "full_vs_chunked_relative_rms": 0.019083915278315544,
+      "full_vs_chunked_is_shipping_shape_control": true
+    },
+    {
+      "control": "multi_token_append",
+      "prefix_tokens": 2,
+      "append_tokens": 7,
+      "finite": true,
+      "full_vs_chunked_relative_rms": 0.01398159097880125,
+      "full_vs_chunked_is_shipping_shape_control": true
+    },
+    {
+      "control": "multi_token_append",
+      "prefix_tokens": 3,
+      "append_tokens": 7,
+      "finite": true,
+      "full_vs_chunked_relative_rms": 0.012422977015376091,
+      "full_vs_chunked_is_shipping_shape_control": true
+    },
+    {
+      "control": "multi_token_append",
+      "prefix_tokens": 4,
+      "append_tokens": 7,
+      "finite": true,
+      "full_vs_chunked_relative_rms": 0.013333780691027641,
+      "full_vs_chunked_is_shipping_shape_control": true
+    },
+    {
+      "control": "multi_token_append",
+      "prefix_tokens": 2048,
+      "append_tokens": 7,
+      "finite": true,
+      "full_vs_chunked_relative_rms": 0.010718049481511116,
+      "full_vs_chunked_is_shipping_shape_control": true
+    },
+    {
+      "control": "multi_token_append",
+      "prefix_tokens": 2049,
+      "append_tokens": 7,
+      "finite": true,
+      "full_vs_chunked_relative_rms": 0.010472731664776802,
+      "full_vs_chunked_is_shipping_shape_control": true
+    },
+    {
+      "control": "multi_token_append",
+      "prefix_tokens": 2050,
+      "append_tokens": 7,
+      "finite": true,
+      "full_vs_chunked_relative_rms": 0.009856104850769043,
+      "full_vs_chunked_is_shipping_shape_control": true
+    },
+    {
+      "control": "multi_token_append",
+      "prefix_tokens": 2051,
+      "append_tokens": 7,
+      "finite": true,
+      "full_vs_chunked_relative_rms": 0.01167885772883892,
+      "full_vs_chunked_is_shipping_shape_control": true
+    },
+    {
+      "control": "two_interleaved_native_generators",
+      "bit_exact": true,
+      "pruning_context": true
+    },
+    {
+      "control": "pending_token_flush_and_append",
+      "prompt_tokens": 2049,
+      "append_tokens": 7,
+      "sequence_exact": true,
+      "finite": true
+    },
+    {
+      "control": "native_rewind_zero_and_fresh_generator",
+      "bit_exact": true
+    },
+    {
+      "control": "native_eos_sampling",
+      "passed": true,
+      "external_logit_control": true
+    }
+  ],
+  "driver_sha256": "200e2aaaf67b4a82b00df2f58b552afb7f5f84886b131415f36db78908d49563",
+  "engine_sha256": "2009d21211a1b0bd650e7abe1b933871db4b2f22b76a6717f30a54aeda364876",
+  "finished_unix": 1796117874.4263375,
+  "logits_sha256": "d3b7916708e73eb881db303f17843d8626f6d5b2e332100ca519a616afa52992",
+  "memory": {
+    "device": 18393560945,
+    "host": 1235627712,
+    "peak": 19690909105,
+    "allocations": 1353,
+    "frees": 55,
+    "unknown_frees": 0,
+    "failures": 0,
+    "live_count": 1298
+  }
+}

@@ -38,9 +38,43 @@ struct QwenQsaGqaToHip : RewritePattern {
     return success();
   }
 };
+struct QwenOgaQsaGqaToHip : RewritePattern {
+  QwenOgaQsaGqaToHip(MLIRContext *ctx)
+      : RewritePattern("onnx.Custom", 1, ctx) {}
+  LogicalResult matchAndRewrite(Operation *op,
+                                PatternRewriter &rewriter) const override {
+    auto name = op->getAttrOfType<StringAttr>("function_name");
+    auto domain = op->getAttrOfType<StringAttr>("domain_name");
+    if (!name || name.getValue() != "QwenOgaQsaGroupQueryAttention" ||
+        !domain || domain.getValue() != "com.amd")
+      return failure();
+    if (op->getNumOperands() != 17 || op->getNumResults() != 4)
+      return op->emitError(
+          "QwenOgaQsaGroupQueryAttention requires 17 inputs and 4 outputs");
+    auto ctx = getContextArg(op, rewriter);
+    if (failed(ctx))
+      return failure();
+    SmallVector<Value> operands{*ctx};
+    llvm::append_range(operands, op->getOperands());
+    for (unsigned i = 0; i < 4; ++i) {
+      auto type = dyn_cast<RankedTensorType>(op->getResult(i).getType());
+      if (!type)
+        return op->emitError("Qwen OGA QSA requires ranked output types");
+      unsigned source = i == 0 ? 0 : i == 1 ? 3 : i == 2 ? 4 : 15;
+      operands.push_back(createEmptyTensor(rewriter, op->getLoc(), type,
+                                           op->getOperand(source)));
+    }
+    OperationState state(op->getLoc(), QwenOgaQsaGqaOp::getOperationName());
+    state.addOperands(operands);
+    state.addTypes(op->getResultTypes());
+    auto *qsa = rewriter.create(state);
+    rewriter.replaceOp(op, qsa->getResults());
+    return success();
+  }
+};
 } // namespace
 void populateQwenQsaGqaConversionPatterns(RewritePatternSet &patterns,
                                           MLIRContext *ctx) {
-  patterns.add<QwenQsaGqaToHip>(ctx);
+  patterns.add<QwenQsaGqaToHip, QwenOgaQsaGqaToHip>(ctx);
 }
 } // namespace mlir::hip

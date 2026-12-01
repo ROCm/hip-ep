@@ -7,7 +7,7 @@
     "performance.csv": "bebc6e1c3ad9ae46962e9e233070ffe903952675626c5cdc4bf6f4a3ea0878f6",
     "performance.json": "5fe5f77de5e25f722cdfc9cc67e640122c48b62176f303b7384d5d6b15f48a06",
     "protocol.json": "5cfdbd5f266414d3ef87a10a0e1045665d603897112394144c031b1afd765a65",
-    "README.md": "5ce554d79c8869ca2fd307effda3e95dc318ca8119198cc541af7f158f07e7eb",
+    "README.md": "aade9471ffc320b06ce55cf60893b9f905db76c685f44c57cfa4638e4929bf0d",
     "raw/build-configure-command.json": "bb07b957379d8401bc3da4e1e8c4361299cdf6d5432260f2af0837a052266d6b",
     "raw/build-configure-status.json": "6e787d6f163dfebf2c1d7fe2ed1ab22b2ea831b443f2bfea557b8c5a2319890c",
     "raw/build-install-command.json": "d43ee22441b0421876463759a9e455b259b08200f0c6e211c0f44b9ed3b7c8d5",
@@ -69,5 +69,10 @@
     "raw/profiles/Original.json": "589c75c13f9a793db4ab816a90444d894c32c63009cc8a3868f403094f6ebe30"
   },
   "aggregation_script": "scripts/llama_qsa/collect_results.py",
-  "aggregation_script_sha256": "55c73f047deba0656f7d9257fcdb193c08640f25f5002bf90fb4537b956d0b76"
+  "aggregation_script_sha256": "2bd5d5a6971e08eb4ebd01a72b54f092501daf89fdbd730ce337e2d6416543dd",
+  "documentation_revision": {
+    "performance_snapshot_commit": "953c0194afb9d0fc979e85854fdaee513d9acb7e",
+    "original_aggregation_script_sha256": "55c73f047deba0656f7d9257fcdb193c08640f25f5002bf90fb4537b956d0b76",
+    "scope": "README direct-ORT/custom-RTN stack and historical labels; link to subsequent shared CoT packet; measured rows and performance/estimate payloads unchanged"
+  }
 }

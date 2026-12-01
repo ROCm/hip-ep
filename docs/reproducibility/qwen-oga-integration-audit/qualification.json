@@ -1,0 +1,144 @@
+{
+  "state": "passed",
+  "comparisons": [
+    {
+      "control": "full_1",
+      "reference_vs_original_bit_exact": false,
+      "reference_vs_original_relative_rms": 0.014984432607889175,
+      "reference_vs_original_argmax_equal": true,
+      "original_vs_eight_full_support_bit_exact": true
+    },
+    {
+      "control": "full_16",
+      "reference_vs_original_bit_exact": false,
+      "reference_vs_original_relative_rms": 0.002872351324185729,
+      "reference_vs_original_argmax_equal": true,
+      "original_vs_eight_full_support_bit_exact": true
+    },
+    {
+      "control": "full_257",
+      "reference_vs_original_bit_exact": false,
+      "reference_vs_original_relative_rms": 0.001915058819577098,
+      "reference_vs_original_argmax_equal": true,
+      "original_vs_eight_full_support_bit_exact": true
+    },
+    {
+      "control": "full_2049",
+      "reference_vs_original_bit_exact": false,
+      "reference_vs_original_relative_rms": 0.002326004905626178,
+      "reference_vs_original_argmax_equal": true,
+      "original_vs_eight_full_support_bit_exact": true
+    },
+    {
+      "control": "full_2052",
+      "reference_vs_original_bit_exact": false,
+      "reference_vs_original_relative_rms": 0.002174296183511615,
+      "reference_vs_original_argmax_equal": true,
+      "original_vs_eight_full_support_bit_exact": true
+    },
+    {
+      "control": "append_1",
+      "reference_vs_original_bit_exact": false,
+      "reference_vs_original_relative_rms": 0.016897566616535187,
+      "reference_vs_original_argmax_equal": true,
+      "original_vs_eight_full_support_bit_exact": null
+    },
+    {
+      "control": "append_2",
+      "reference_vs_original_bit_exact": false,
+      "reference_vs_original_relative_rms": 0.01610819436609745,
+      "reference_vs_original_argmax_equal": true,
+      "original_vs_eight_full_support_bit_exact": null
+    },
+    {
+      "control": "append_3",
+      "reference_vs_original_bit_exact": false,
+      "reference_vs_original_relative_rms": 0.013369723223149776,
+      "reference_vs_original_argmax_equal": true,
+      "original_vs_eight_full_support_bit_exact": null
+    },
+    {
+      "control": "append_4",
+      "reference_vs_original_bit_exact": false,
+      "reference_vs_original_relative_rms": 0.012998045422136784,
+      "reference_vs_original_argmax_equal": true,
+      "original_vs_eight_full_support_bit_exact": null
+    },
+    {
+      "control": "append_2048",
+      "reference_vs_original_bit_exact": false,
+      "reference_vs_original_relative_rms": 0.008969001471996307,
+      "reference_vs_original_argmax_equal": true,
+      "original_vs_eight_full_support_bit_exact": null
+    },
+    {
+      "control": "append_2049",
+      "reference_vs_original_bit_exact": false,
+      "reference_vs_original_relative_rms": 0.00943345669656992,
+      "reference_vs_original_argmax_equal": false,
+      "original_vs_eight_full_support_bit_exact": null
+    },
+    {
+      "control": "append_2050",
+      "reference_vs_original_bit_exact": false,
+      "reference_vs_original_relative_rms": 0.009125197306275368,
+      "reference_vs_original_argmax_equal": true,
+      "original_vs_eight_full_support_bit_exact": null
+    },
+    {
+      "control": "append_2051",
+      "reference_vs_original_bit_exact": false,
+      "reference_vs_original_relative_rms": 0.010900920256972313,
+      "reference_vs_original_argmax_equal": true,
+      "original_vs_eight_full_support_bit_exact": null
+    }
+  ],
+  "controls": {
+    "Reference": "d61b4c9e3f9f8c9bb3b63fa02bd003ed334f97cf97265eccd16d14e470ff6db8",
+    "Original": "9b240b75f83b98240772c435bd50c1872ab733b8f8098fb2e89b687955736bfc",
+    "Eight": "333acc6b1d211182bfa2173978326ad8ee0614e5bea18fdf7a1c31fe6af448f4"
+  },
+  "append_oracle_sha256": "c088cc569d197c66f4f275b9ff82b9fc40424a2e942309adc980e9eff3ea07fb",
+  "build_proof_sha256": "b21fed7e0d8fbf17526a47451ace2c03b002bac9e615165ed9f1681cfcfa32e6",
+  "reference_role": "Older EP binary version-transfer diagnostic only; no historical timing/accuracy reused",
+  "reference_source_comparison": [
+    {
+      "file": "lib/Runtime/Kernels/hip/matmul_nbits_kernel.hip",
+      "same_source": false,
+      "diff_lines": 277,
+      "reference_sha256": "644c10d613a52ad3402fb7d2115cc0ba958a06db93513beeed51446ae4c26424",
+      "current_sha256": "fabd4b46f6e803208bf2e9a8432c549020dcf51adf81916a4f644b870c0d9dcd"
+    },
+    {
+      "file": "lib/Runtime/real/matmul_nbits.cpp",
+      "same_source": true,
+      "diff_lines": 0,
+      "reference_sha256": "087f51902ebb683f71beb6c798326bd8a7abf23b049aa91f97a200e07285acd0",
+      "current_sha256": "a4c3fb0e813bfc78377e7184c5c9d167e976612d6fbbaacbd874f24316109a4b"
+    },
+    {
+      "file": "lib/Runtime/real/linear_attention.cpp",
+      "same_source": true,
+      "diff_lines": 0,
+      "reference_sha256": "0e97fd5a8a3ad317a1fc90dbaa99f73d005db3121588a1979a2d8cc3042c75fa",
+      "current_sha256": "0d2a70e5d8a80610131296bbb4d83d497b133bc2e787293a20c703ae69121d64"
+    },
+    {
+      "file": "lib/Runtime/Kernels/hip/linear_attention_kernel.hip",
+      "same_source": false,
+      "diff_lines": 329,
+      "reference_sha256": "34a7564b3dc1ed5d68f4a3b6f7f7f46a3e7769a34f1cfbaf37c533afefca74af",
+      "current_sha256": "9d6b6d6059902c1e2dc6f55b49ed37bb7a8f6f7629920cec242781b639e8bb81"
+    },
+    {
+      "file": "lib/Runtime/real/gqa.cpp",
+      "same_source": false,
+      "diff_lines": 200,
+      "reference_sha256": "159702bbf8995d86f535d9d518f2abf4a1d5aaae5d32d5973f2d54bfb4b278ff",
+      "current_sha256": "596a17b44439abe117189325cf0486296c37ae2c9d8fc20d48e6c43bcd93b2aa"
+    }
+  ],
+  "full_support_gate": "Exact equality of fresh same-build Original and Eight on every full-support shape",
+  "backbone_identity": "Immutable released learned graph/constants; fresh pair uses identical generic kernels and options",
+  "shipping_runtime_activation_policy": "FP16 graph I/O; default-on native DP4A may internally pack eligible GEMV activations to INT8; no override"
+}

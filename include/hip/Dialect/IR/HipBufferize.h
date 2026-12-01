@@ -140,6 +140,8 @@ registerHipBufferizableOpInterfaceModels(DialectRegistry &registry) {
     GqaOp::attachInterface<HipDstBufferizableModel<GqaOp>>(*ctx);
     QsaGqaOp::attachInterface<HipDstBufferizableModel<QsaGqaOp>>(*ctx);
     QwenQsaGqaOp::attachInterface<HipDstBufferizableModel<QwenQsaGqaOp>>(*ctx);
+    QwenOgaQsaGqaOp::attachInterface<HipDstBufferizableModel<QwenOgaQsaGqaOp>>(
+        *ctx);
     LlamaQsaGqaOp::attachInterface<HipDstBufferizableModel<LlamaQsaGqaOp>>(
         *ctx);
     CastOp::attachInterface<HipDstBufferizableModel<CastOp>>(*ctx);

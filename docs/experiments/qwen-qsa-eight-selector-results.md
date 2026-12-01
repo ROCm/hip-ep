@@ -4,7 +4,7 @@ Licensed under the MIT License.
 -->
 # Qwen eight-selector QSA: performance through 32K
 
-Qwen/Qwen3.8-27B on Radeon 8060S/gfx1151, Windows. The unchanged native W4A16 group128 backbone uses FP16 activation/KV and FP32 recurrent state; selectors are BF16. Zero-based QSA layers are **3, 7, 23, 27, 31, 35, 39, 63**. No training, learned calibration or kernel/compiler rebuild occurred.
+Qwen/Qwen3.8-27B on Radeon 8060S/gfx1151, Windows, through direct ORT with a custom RTN W4A16 group128 backbone. FP16 activation/KV and FP32 recurrent state are unchanged; selectors are BF16. Zero-based QSA layers are **3, 7, 23, 27, 31, 35, 39, 63**. No training, learned calibration or kernel/compiler rebuild occurred.
 
 **Decode throughput improved over four selectors at every measured length.** Prefill is slower at 4K/16K and slightly faster at 32K. All eight weights, including the overlapping four positions, come from checkpoint 640; this is not a layer-count-only change.
 
@@ -17,7 +17,7 @@ Qwen/Qwen3.8-27B on Radeon 8060S/gfx1151, Windows. The unchanged native W4A16 gr
 | 32K | prefill | 384.85 | 350.87 | 354.10 | -7.99% | +0.92% |
 | 32K | decode | 9.36 | 9.51 | 10.01 | +6.99% | +5.31% |
 
-Eight uses one warmup and three measured requests at batch one, with 64 common teacher-forced decode inputs. Default/four controls are reused across runs (two warmups, six requests, two resident sessions sharing cache buffers); Eight has one resident session. No paired confidence interval or isolated layer-count causal claim applies. Both prefill and decode use QSA at all eight selected layers.
+These measurements use direct ORT with a custom RTN W4A16 backbone, separately from the AMD-release native OGA comparison. Eight uses one warmup and three measured requests at batch one, with 64 common teacher-forced decode inputs. Default/four controls are reused across runs (two warmups, six requests, two resident sessions sharing cache buffers); Eight has one resident session. No paired confidence interval or isolated layer-count causal claim applies. Both prefill and decode use QSA at all eight selected layers.
 
 Each Eight value is phase token count divided by mean synchronized CPU-wall seconds over all three measured requests, not mean per-request TPS. The raw rows include one warmup (`trial=-1`) and three measured requests (`0,1,2`). Allocation, binding, recurrent zeroing and load/compile are outside phase timers. Finite outputs, exact replay, stable cache addresses and unchanged sessions pass at every shape.
 

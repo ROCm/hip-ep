@@ -9,8 +9,11 @@
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 #include <cstdint>
+#include <atomic>
 
 namespace {
+std::atomic<bool> audit_enabled{false};
+std::atomic<uint64_t> audit_counts[4]{};
 using BF = hip_bfloat16;
 using NF = __half;
 constexpr int Threads = 256, Waves = 8, Budget = 512, Groups = 513, MaxSlots = 2052;
@@ -145,6 +148,39 @@ __global__ void pool_prefill(const BF *projected, const BF *weight,
   rotate_four(values, cos, sin, group * 4, lane);
   for (int i = 0; i < 4; ++i)
     pool[(int64_t(b) * P + group) * 128 + lane + i * 32] = BF(values[i]);
+}
+// Complete boundary blocks before replacing the old incomplete-block tail.
+// Each normalized token key is read in increasing position order, matching
+// ordinary prefill's FP32 mean and BF16 rounding points.
+__global__ void pool_append(const BF *projected, const BF *weight,
+    const float *cos, const float *sin, BF *pool, const BF *tail,
+    int S, int past, int P) {
+  int group = past / 4 + blockIdx.x, b = blockIdx.y, lane = threadIdx.x;
+  float values[4];
+  for (int i = 0; i < 4; ++i) {
+    float sum = 0;
+    for (int token = 0; token < 4; ++token) {
+      int position = group * 4 + token;
+      sum += position < past
+          ? float(tail[(int64_t(b) * 4 + token) * 128 + lane + i * 32])
+          : float(projected[(int64_t(b) * S + position - past) * 640 +
+                            512 + lane + i * 32]);
+    }
+    values[i] = float(BF(sum * 0.25f));
+  }
+  normalize_four(values, weight, lane);
+  rotate_four(values, cos, sin, group * 4, lane);
+  for (int i = 0; i < 4; ++i)
+    pool[(int64_t(b) * P + group) * 128 + lane + i * 32] = BF(values[i]);
+}
+__global__ void tail_append(const BF *projected, BF *tail, int S, int past) {
+  int b = blockIdx.x, end = past + S, first = end / 4 * 4;
+  for (int index = threadIdx.x; index < (end % 4) * 128; index += blockDim.x) {
+    int position = first + index / 128;
+    if (position >= past)
+      tail[int64_t(b) * 4 * 128 + index] =
+          projected[(int64_t(b) * S + position - past) * 640 + 512 + index % 128];
+  }
 }
 __global__ void pack_kv(const NF *key, const NF *value, NF *cache_key,
     NF *cache_value, int B, int S, int past, int C) {
@@ -341,6 +377,37 @@ extern "C" int hip_qwen_qsa_features(void *stream, void *projected,
   if (!past && S / 4 > 0) hipLaunchKernelGGL(pool_prefill, dim3(S / 4, B), dim3(32), 0, s, static_cast<const BF *>(projected), static_cast<const BF *>(pool_norm), static_cast<const float *>(cos), static_cast<const float *>(sin), static_cast<BF *>(pool), S, P);
   return int(hipGetLastError());
 }
+extern "C" int hip_qwen_oga_qsa_features_append(void *stream, void *projected,
+    const void *q_norm, const void *token_norm, const void *pool_norm,
+    const void *cos, const void *sin, void *queries, void *pool, void *tail,
+    int B, int S, int past, int P) {
+  if (!geometry(B, S, past) || B != 1 || past < 1 || S < 2 ||
+      P < (past + S + 3) / 4 || !projected || !q_norm || !token_norm ||
+      !pool_norm || !cos || !sin || !queries || !pool || !tail)
+    return int(hipErrorInvalidValue);
+  if (audit_enabled.load(std::memory_order_relaxed))
+    audit_counts[3].fetch_add(1, std::memory_order_relaxed);
+  auto stream_value = static_cast<hipStream_t>(stream);
+  hipLaunchKernelGGL(feature_kernel, dim3(S, B), dim3(160), 0, stream_value,
+      static_cast<BF *>(projected), static_cast<const BF *>(q_norm),
+      static_cast<const BF *>(token_norm), static_cast<const BF *>(pool_norm),
+      static_cast<const float *>(cos), static_cast<const float *>(sin),
+      static_cast<BF *>(queries), static_cast<BF *>(pool), static_cast<BF *>(tail),
+      B, S, past, P);
+  if (auto error = hipGetLastError()) return int(error);
+  int completed = (past + S) / 4 - past / 4;
+  if (completed) {
+    hipLaunchKernelGGL(pool_append, dim3(completed, B), dim3(32), 0, stream_value,
+        static_cast<const BF *>(projected), static_cast<const BF *>(pool_norm),
+        static_cast<const float *>(cos), static_cast<const float *>(sin),
+        static_cast<BF *>(pool), static_cast<const BF *>(tail), S, past, P);
+    if (auto error = hipGetLastError()) return int(error);
+  }
+  if ((past + S) % 4)
+    hipLaunchKernelGGL(tail_append, dim3(B), dim3(128), 0, stream_value,
+        static_cast<const BF *>(projected), static_cast<BF *>(tail), S, past);
+  return int(hipGetLastError());
+}
 extern "C" int hip_qwen_qsa_pack_kv(void *stream, const void *key,
     const void *value, void *cache_key, void *cache_value, int B, int S, int past, int C) {
   if (!geometry(B, S, past) || C < past + S || C > 262144 || !key || !value || !cache_key || !cache_value) return int(hipErrorInvalidValue);
@@ -351,12 +418,27 @@ extern "C" int hip_qwen_qsa_pack_kv(void *stream, const void *key,
 extern "C" int hip_qwen_qsa_select(void *stream, const void *queries,
     const void *pool, void *scores, void *selected, int B, int S, int past, int first, int count, int P) {
   if (!geometry(B, S, past) || first < 0 || count < 1 || count > 32 || first + count > S || P < (past + S + 3) / 4 || !queries || !pool || !scores || !selected) return int(hipErrorInvalidValue);
+  if (audit_enabled.load(std::memory_order_relaxed)) {
+    int begin = past + first, end = begin + count;
+    int pruned = end > 2052 ? end - (begin > 2052 ? begin : 2052) : 0;
+    audit_counts[0].fetch_add(1, std::memory_order_relaxed);
+    audit_counts[1].fetch_add(uint64_t(B) * count, std::memory_order_relaxed);
+    audit_counts[2].fetch_add(uint64_t(B) * pruned, std::memory_order_relaxed);
+  }
   auto s = static_cast<hipStream_t>(stream);
   int maximum = (past + first + count - 1) / 4;
   if (maximum > Budget) hipLaunchKernelGGL(score_kernel, dim3((maximum + 15) / 16, count, B), dim3(Threads), 0, s, static_cast<const BF *>(queries), static_cast<const BF *>(pool), static_cast<float *>(scores), S, past, first, count, P);
   if (auto error = hipGetLastError()) return int(error);
   hipLaunchKernelGGL(rank_kernel, dim3(count, B), dim3(Threads), 0, s, static_cast<const float *>(scores), static_cast<int *>(selected), past, first, count, P);
   return int(hipGetLastError());
+}
+extern "C" void hip_qwen_qsa_audit(int enabled, int reset, uint64_t *counts) {
+  audit_enabled.store(enabled != 0, std::memory_order_relaxed);
+  for (int i = 0; i < 4; ++i) {
+    auto value = reset ? audit_counts[i].exchange(0, std::memory_order_relaxed)
+                       : audit_counts[i].load(std::memory_order_relaxed);
+    if (counts) counts[i] = value;
+  }
 }
 extern "C" int hip_qwen_qsa_attend(void *stream, const void *query,
     const void *key, const void *value, const void *selected, void *partial,

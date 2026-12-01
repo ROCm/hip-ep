@@ -1,55 +1,59 @@
 {
   "source_performance_sha256": "bed3190aca4590fcc1ad85d566a7442e630e5dbbe348a0193400f554f762ff49",
-  "generator_sha256": "ee67ce9a3ea44265fcff7f09f9a4f04d6e0bb6ceb030ab580089681c3134c89a",
+  "generator_sha256": "6908a0d22d21a27b52bedf46b056e7c1c4c367ca57dabfa63cd063443bfed538",
   "document_hash_normalization": "UTF-8 text with LF line endings",
   "documents": {
     "docs/experiments/qwen-qsa-eight-selector-results.md": {
-      "normalized_lf_sha256": "26f045bf971f28370422aee4f298acfea176c18b57c6443c8ff19579477a95b1",
-      "normalized_utf8_bytes": 3723
+      "normalized_lf_sha256": "7f86a4ae31f0f87ee1b56703a8fbb084aef2bfc8621ce3444e45f79615e3efb6",
+      "normalized_utf8_bytes": 3872
     },
     "docs/reproducibility/qwen-eight-hip-ep/README.md": {
-      "normalized_lf_sha256": "e3ae8ca677e7ce8f345027634fdf76226f7f831b39210a84447a066d37f5d168",
-      "normalized_utf8_bytes": 19259
+      "normalized_lf_sha256": "f8465a6a846302efe0e78479deabc1fa7532a0bf8829f8500ee1cfaf63f0b603",
+      "normalized_utf8_bytes": 19382
     },
     "docs/experiments/qwen-qsa-native-gqa-results.md": {
-      "normalized_lf_sha256": "e8cc591c76388c888123711818f7ac63506a1eea3ba98049df4995e9d0e2e02e",
-      "normalized_utf8_bytes": 18350
+      "normalized_lf_sha256": "a33036cdeea535359b3ae0d40e713ef676d77832540bcdde1522f941637de14c",
+      "normalized_utf8_bytes": 18473
     },
     "docs/reproducibility/qwen-hip-ep/README.md": {
-      "normalized_lf_sha256": "86a850ab8b819908d5e04449e2efdb0cade4b8cdc9c457cb53b928e7b4fbaecf",
-      "normalized_utf8_bytes": 17866
+      "normalized_lf_sha256": "258dd9539b01a49bc946c90a982e0990a872c983e2a2cab0a4ee2beffdc66386",
+      "normalized_utf8_bytes": 17989
     },
     "docs/reproducibility/qwen-hip-ep/AUDIT.md": {
-      "normalized_lf_sha256": "e5afd7a2d5f3b178bc168b276a029fca33d35a88bc64170c58a52a32f88c689a",
-      "normalized_utf8_bytes": 11716
+      "normalized_lf_sha256": "3ecaf18f0076473a538aa950141c843545373c692803fb93e9a86124c2f4f305",
+      "normalized_utf8_bytes": 11839
     },
     "docs/reproducibility/qwen-hip-ep/PR_DESCRIPTION.md": {
-      "normalized_lf_sha256": "31e8b40a1a9a0f25f99a267c459591629c81c1bab22545a42f61265f9b885a03",
-      "normalized_utf8_bytes": 4501
+      "normalized_lf_sha256": "75d8980c7cd28b37236877729dc0645def8ea07ba721f0c566846c5b6b5af261",
+      "normalized_utf8_bytes": 4624
     },
     "docs/design/qwen-qsa-native-gqa.md": {
-      "normalized_lf_sha256": "d955893177e62e8e993017ae615c269d9131d7e8b1dbdc80dcada3092da9d82d",
-      "normalized_utf8_bytes": 10225
+      "normalized_lf_sha256": "468b8881bf3f980d67bd78206a24985303f8ed065d0f6712ab449468de398e4a",
+      "normalized_utf8_bytes": 10348
     },
     "docs/experiments/qwen-qsa-bfcl-v4-50.md": {
-      "normalized_lf_sha256": "8615a04b73416217bde21e74a2a29584d5fb9960036ff27673641d5c2e339398",
-      "normalized_utf8_bytes": 8081
+      "normalized_lf_sha256": "942dcc7171ed2d2753461fcf68e58a7595a74d68f9162cd586c805f5c38987b3",
+      "normalized_utf8_bytes": 8204
     },
     "docs/experiments/qwen-qsa-memory.md": {
-      "normalized_lf_sha256": "1b1edacc382ea3e35fc662bfa0df5884915b505412b5cbe9f1d4159cb97dfb71",
-      "normalized_utf8_bytes": 3724
+      "normalized_lf_sha256": "1aa01f4fc132314c242c4dc6fb0882c05be50c72e7b692f723e45bd30bc96883",
+      "normalized_utf8_bytes": 3847
     },
     "README.md": {
-      "normalized_lf_sha256": "371c3549bbb0681f130b8655c327cdeb1275f1b05d3f34e02052864566361a27",
-      "normalized_utf8_bytes": 10196
+      "normalized_lf_sha256": "93f17b35960c8560ce15a02a8139774113c8a1025baad5eb0c76fca2c34ca126",
+      "normalized_utf8_bytes": 10435
     },
     "docs/experiments/qwen-qsa-eight-bfcl-v4-50.md": {
       "normalized_lf_sha256": "ab2a2651612935ff18f0e6b98f5659b70cf01069c017ba51e4237f460033b157",
       "normalized_utf8_bytes": 4882
     },
     "docs/design/qsa-support.md": {
-      "normalized_lf_sha256": "414889fb4c26a0725ae0028998524c29c2b24a0214439bdae7f53f31813ff166",
-      "normalized_utf8_bytes": 4223
+      "normalized_lf_sha256": "cf82f3e1b2b348d3ac9063632e964a049cc4e526e6c10cacde9b73c2d521cec4",
+      "normalized_utf8_bytes": 5335
+    },
+    "docs/design/qwen-qsa-native-oga.md": {
+      "normalized_lf_sha256": "6b52798a4fcdc6a6605c3dbf17adbedaca98e73ced698e598e69379d25c6002b",
+      "normalized_utf8_bytes": 8420
     },
     "docs/design/qsa-selector-assets.md": {
       "normalized_lf_sha256": "af7f52e20d9b58e450c4f629baeff19fa09ed49b1d3908a52d76efefbc797f24",

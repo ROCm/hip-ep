@@ -1,0 +1,14 @@
+{
+  "state": "generation_finished_pending_audit",
+  "started_unix": 1796082384.8240366,
+  "finished_unix": 1796116840.1734989,
+  "source_hashes": {
+    "prepare.py": "8be6e643888ef7f88f83820b286c0da66c045c164ac713ba094ce6cbcc51af81",
+    "protocol.py": "0cbba585a152c3425a6d83c5b784adf8360ceec666a9eddc37d38fb82cc50c86",
+    "run.py": "7dfdc4da15dc6ed269de076e9a5e5cd91825cf0d3790eb920c60c3d51bb39002",
+    "worker.py": "16e0b405d0f50bb8e5ca760662399afa901a3c9b4fc35f314cf9f6ae1923dc27"
+  },
+  "protocol_sha256": "881189ef01fc0e3eaeed34d959ec7bb01867bfe83085a402f43ff2c926d27bff",
+  "minimum_available_ram_bytes": 4294967296,
+  "execution": "one resident model variant at a time; Llama then OLMo then Qwen"
+}

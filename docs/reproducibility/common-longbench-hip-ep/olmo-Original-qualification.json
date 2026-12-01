@@ -1,0 +1,34 @@
+{
+  "state": "passed",
+  "identity_sha256": "21bd3332344d780583a179ceac35f553186e7ddb8dcd848dc3d8bbe8063e2dbd",
+  "pilot_cases": 6,
+  "pilot_case_sha256": {
+    "66f0ed5a821e116aacb265ab": "df539d58a8f4460b7d409cbb7b1c609a9bc027907cfdf1f24074b990af7893c6",
+    "66ebc0c95a08c7b9b35de7f3": "a8027f789c4ee6253f06b0a78ac3081ba8b33efb1b8ad9483d1742ae51bd34b1",
+    "66eae4de5a08c7b9b35dd12d": "15fa74ee4623d438644674425a502fb655526fa34f88d6bf13554c2b69088b77",
+    "66f78ecfbb02136c067c2f12": "0e5399fa0fbac6468d567bac248e16d29b77cc017af105b6c8ac76fe93f945c6",
+    "66f95c18bb02136c067c52e1": "103dcdb2926b6e5033c9320fbb7234fcb41f813e643a2d92f13e8fcd3309e25c",
+    "66faac15bb02136c067c73f3": "20c36a0954132c122300d82e0e6f081095d83f53d70074cca0fbaec28fcf59cb"
+  },
+  "capacity": {
+    "state": "passed",
+    "capacity": 50862,
+    "full_allocated_cache_touched": true,
+    "longest_case_id": "66f530ce821e116aacb32f09",
+    "prompt_tokens": 46766,
+    "reserve": 4096,
+    "forced_decode_inputs": 32,
+    "prefill_seconds": 40.72233790002065,
+    "decode_seconds": 2.2102565999957733,
+    "short_stage_tokens": 128,
+    "short_stage_decode_inputs": 4,
+    "long_to_short_prefill_bitexact": true,
+    "eos_token_ids": [
+      100257
+    ],
+    "native_eos_predicate_qualified": true,
+    "identity_sha256": "21bd3332344d780583a179ceac35f553186e7ddb8dcd848dc3d8bbe8063e2dbd"
+  },
+  "native_eos_and_strict_scorer": true,
+  "short_final_stage_reset_and_pilot_prefix_replays": true
+}

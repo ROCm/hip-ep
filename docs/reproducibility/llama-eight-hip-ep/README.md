@@ -4,7 +4,7 @@ Licensed under the MIT License.
 -->
 # Llama Eight on HIP-EP: fresh paired B1 performance
 
-Model `meta-llama/Llama-3.1-8B-Instruct` at `0e9e39f249a16976918f6564b8830bc894c89659`; native RTN W4A16 group128, FP16 activations/KV/head, unchanged BF16 selectors at zero-based `[12, 17, 18, 19, 23, 26, 28, 29]`. Selectors remain under the Llama 3.1 license. No training or task accuracy run.
+Model `meta-llama/Llama-3.1-8B-Instruct` at `0e9e39f249a16976918f6564b8830bc894c89659`; direct ORT with custom RTN W4A16 group128, FP16 activations/KV/head, unchanged BF16 selectors at zero-based `[12, 17, 18, 19, 23, 26, 28, 29]`. Selectors remain under the Llama 3.1 license. This performance snapshot at commit `953c019` preceded task accuracy; the subsequent [shared LongBench v2 CoT packet](../common-longbench-hip-ep/README.md) records the fresh paired client outcomes. No training.
 
 | Prompt + decode reserve | Original prefill TPS | Eight prefill TPS | Prefill ratio | Original decode TPS | Eight decode TPS | Decode ratio |
 |---|---:|---:|---:|---:|---:|---:|
@@ -23,13 +23,13 @@ All 24 selector tensors are byte-exact; unchanged backbone nodes/constants were 
 
 These destination numerical controls do not resolve the source MI355X cached HIP-versus-training discrepancy (relative RMS 0.241799548). There is no accepted long-context accuracy claim. Controlled timing does not predict task quality or natural-generation speedups.
 
-## Prospective shared 30-case CoT runtime
+## Historical prospective shared 30-case CoT runtime
 
-Expected runtime: **Original 25.9 min; Eight 28.8 min; paired 54.8 min**, planning range **41–110 min**. This is an estimate, not a running or authorized quality campaign.
+Expected runtime: **Original 25.9 min; Eight 28.8 min; paired 54.8 min**, planning range **41–110 min**. This was the pre-campaign estimate at commit `953c019`. The later authorized campaign has its own [audited packet](../common-longbench-hip-ep/README.md).
 
 The same 30 IDs imply 60 model-case evaluations and 120 generation stages. Native reasoning prompts span 10,693–46,642; maximum prompt +4,096 reserve is 50,738, within 65,536. Shared DIRECT-prompt cohort buckets are 10/10/10; actual native Llama DIRECT-prompt bins are 11/10/9. Preserve stage-native lengths separately.
 
-The estimate combines per-case native reasoning prefill lengths, actual source per-bin reasoning/final generation totals and final-prompt lengths, measured client prefill/decode curves, measured argmax, cold loads and startup allowances. It does not apply a single decode-TPS multiplier. W4A16 generation trajectories can differ from source MXFP4/BF16, including EOS/cap frequency; the range is a planning allowance, not a confidence interval. All-caps runtime can exceed this range. A quality driver must still integrate the pinned templates/extractor and fresh document-omitting final-answer prefill at past=0; reasoning KV must not be reused. No truncation or dropped failures. Estimate excludes implementation/debugging, build and downloads.
+The estimate combines per-case native reasoning prefill lengths, actual source per-bin reasoning/final generation totals and final-prompt lengths, measured client prefill/decode curves, measured argmax, cold loads and startup allowances. It does not apply a single decode-TPS multiplier. W4A16 generation trajectories can differ from source MXFP4/BF16, including EOS/cap frequency; the range is a planning allowance, not a confidence interval. All-caps runtime can exceed this range. At this performance snapshot, the quality driver had not yet integrated the pinned templates/extractor and fresh document-omitting final-answer prefill at past=0. That integration and its qualification are recorded in the subsequent quality packet. No truncation or dropped failures. Estimate excludes implementation/debugging, build and downloads.
 
 ## Inspect and reproduce
 

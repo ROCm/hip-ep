@@ -139,7 +139,9 @@ Tool availability depends on the build configuration; see the platform quick-sta
 - [Qwen trained-selector port and native default evidence](docs/experiments/qwen-qsa-native-gqa-results.md)
 <!-- QWEN_EIGHT_PERFORMANCE_BEGIN -->
 - [QSA support: OLMo four, Qwen four/eight and Llama eight selectors](docs/design/qsa-support.md)
-- [Llama eight-selector fresh paired performance and CoT runtime estimate](docs/reproducibility/llama-eight-hip-ep/README.md)
+- [AMD-release Qwen Eight through native OGA: integration status](docs/design/qwen-qsa-native-oga.md)
+- [Direct-ORT shared LongBench v2 CoT: Llama Eight, OLMo Four and Qwen Eight](docs/reproducibility/common-longbench-hip-ep/README.md)
+- [Llama eight-selector fresh paired performance and historical CoT estimate](docs/reproducibility/llama-eight-hip-ep/README.md)
 - [Published QSA selectors: pinned Hugging Face assets](docs/design/qsa-selector-assets.md)
 - [Qwen eight-selector QSA: latest 4K/16K/32K performance](docs/experiments/qwen-qsa-eight-selector-results.md)
 - [Qwen eight-selector paper packet and raw measurements](docs/reproducibility/qwen-eight-hip-ep/README.md)

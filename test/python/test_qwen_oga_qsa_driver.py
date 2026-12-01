@@ -1,0 +1,125 @@
+#
+# Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+# Licensed under the MIT License.
+#
+"""Native pending-token contract: no passive-read forward or hidden extra step."""
+
+import importlib.util
+from pathlib import Path
+import sys
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+
+def load_driver():
+    folder = Path(__file__).resolve().parents[2] / "scripts/qwen_oga_qsa"
+
+    def load(name, path):
+        spec = importlib.util.spec_from_file_location(name, path)
+        result = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(result)
+        return result
+
+    protocol = load("native_oga_test_protocol", folder / "protocol.py")
+    previous = sys.modules.get("protocol")
+    try:
+        sys.modules["protocol"] = protocol
+        return load("native_oga_test_engine", folder / "engine.py")
+    finally:
+        if previous is None:
+            sys.modules.pop("protocol", None)
+        else:
+            sys.modules["protocol"] = previous
+
+
+driver = load_driver()
+
+
+class Generator:
+    def __init__(self, sequence):
+        self.sequence = sequence
+        self.tokens = []
+        self.prompt = []
+        self.forwards = 0
+        self.host_token_reads = 0
+
+    def append_tokens(self, tokens):
+        assert not self.prompt
+        self.prompt = tokens.tolist()
+
+    def generate_next_token(self):
+        self.forwards += int(bool(self.tokens))
+        self.tokens.append(self.sequence[len(self.tokens)])
+
+    def get_next_tokens(self):
+        self.host_token_reads += 1
+        return np.asarray(self.tokens[-1:], np.int32)
+
+    def get_sequence(self, index):
+        assert index == 0
+        return np.asarray(self.prompt + self.tokens, np.int32)
+
+    def get_output(self, name):
+        assert name == "logits"
+        return np.zeros((1, 1, 248320), np.float16)
+
+    def get_logits(self):
+        raise AssertionError("GetLogits may execute a pending token")
+
+    def is_done(self):
+        return bool(self.tokens) and self.tokens[-1] == 2
+
+
+def engine(sequence, prompt_length=2053):
+    result = object.__new__(driver.Engine)
+    result.np = np
+    result.variant = "Eight"
+    result.eos = {2}
+    result.capacity = 65536
+    result.sync = lambda: None
+    result.receipt = dict(after_model_load_memory=dict(peak=0))
+    result.tokenizer = SimpleNamespace(
+        encode=lambda text: list(range(100, 100 + prompt_length)),
+        decode=lambda tokens: str(tokens.tolist()),
+    )
+    generator = Generator(sequence)
+    result.generator = lambda **options: generator
+    return result, generator
+
+
+@pytest.mark.parametrize(
+    "tokens,limit,expected",
+    [([3, 2, 7], 3, [3, 2]), ([3, 4, 5], 3, [3, 4, 5]), ([2, 9], 2, [2])],
+)
+def test_native_eos_and_caps_without_extra_forward(tokens, limit, expected):
+    instance, gen = engine(tokens)
+    row = instance.generate("fixture", limit)
+    assert row["output_token_ids"] == expected
+    assert gen.forwards == row["decode_model_forwards"] == len(expected) - 1
+    assert row["stopped_on_eos"] == (expected[-1] == 2)
+    assert row["hit_token_cap"] == (expected[-1] != 2)
+    assert (
+        row["pruning_exposure"]["decode_forward_query_positions"] == len(expected) - 1
+    )
+
+
+def test_perf_128_emissions_are_127_native_decode_forwards(monkeypatch):
+    instance, gen = engine([3] * 128, prompt_length=16)
+    instance.memory = SimpleNamespace(
+        read=lambda reset: dict(peak=0, unknown_frees=0, failures=0)
+    )
+    monkeypatch.setattr(driver, "power", lambda: None)
+    row = instance.performance(np.arange(16, dtype=np.int32), "fixture")
+    assert len(gen.tokens) == 128 and gen.forwards == 127
+    assert gen.host_token_reads == 1 and row["first_host_token_read_timed"]
+    assert row["generated_tokens"] == 128 and row["decode_model_forwards"] == 127
+
+
+def test_full_reserve_required_before_generator_allocation():
+    instance, gen = engine([3])
+    instance.capacity = 2053
+    with pytest.raises(AssertionError, match="full reserve"):
+        instance.generate("fixture", 1)
+    assert not gen.prompt

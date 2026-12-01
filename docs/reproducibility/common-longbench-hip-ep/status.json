@@ -1,0 +1,66 @@
+{
+  "state": "complete_audited",
+  "models": {
+    "llama": {
+      "state": "complete_audited",
+      "scores": {
+        "cases": 30,
+        "Original": 8,
+        "Changed": 11,
+        "Original_percent": 26.666666666666668,
+        "Changed_percent": 36.666666666666664,
+        "delta_pp": 10.0,
+        "original_only_lost": 1,
+        "qsa_only_gained": 4,
+        "both_correct": 7,
+        "both_wrong": 18,
+        "paired_bootstrap_95pp": [
+          -3.3333333333333335,
+          23.333333333333332
+        ],
+        "interval_method": "10000 paired percentile bootstrap draws; seed42; exploratory; no multiplicity adjustment"
+      }
+    },
+    "olmo": {
+      "state": "complete_audited",
+      "scores": {
+        "cases": 30,
+        "Original": 8,
+        "Changed": 8,
+        "Original_percent": 26.666666666666668,
+        "Changed_percent": 26.666666666666668,
+        "delta_pp": 0.0,
+        "original_only_lost": 4,
+        "qsa_only_gained": 4,
+        "both_correct": 4,
+        "both_wrong": 18,
+        "paired_bootstrap_95pp": [
+          -20.0,
+          20.0
+        ],
+        "interval_method": "10000 paired percentile bootstrap draws; seed42; exploratory; no multiplicity adjustment"
+      }
+    },
+    "qwen": {
+      "state": "complete_audited",
+      "scores": {
+        "cases": 30,
+        "Original": 20,
+        "Changed": 20,
+        "Original_percent": 66.66666666666667,
+        "Changed_percent": 66.66666666666667,
+        "delta_pp": 0.0,
+        "original_only_lost": 3,
+        "qsa_only_gained": 3,
+        "both_correct": 17,
+        "both_wrong": 7,
+        "paired_bootstrap_95pp": [
+          -16.666666666666668,
+          16.666666666666668
+        ],
+        "interval_method": "10000 paired percentile bootstrap draws; seed42; exploratory; no multiplicity adjustment"
+      }
+    }
+  },
+  "campaign_state": "generation_finished_pending_audit"
+}

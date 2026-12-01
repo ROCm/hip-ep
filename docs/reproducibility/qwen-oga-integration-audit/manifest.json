@@ -1,0 +1,23 @@
+{
+  "state": "preceding_revision_qualified_current_main_pending",
+  "files_sha256": {
+    "append-validation.json": "c088cc569d197c66f4f275b9ff82b9fc40424a2e942309adc980e9eff3ea07fb",
+    "build-proof.json": "b21fed7e0d8fbf17526a47451ace2c03b002bac9e615165ed9f1681cfcfa32e6",
+    "export.json": "56b844ad7d074e70f104d767a743048579412a7b23896538d2ba89ccbdd1ac7c",
+    "genai-baseline-deps.patch": "fb6789764e7942679a213e0ca5936cc16eb2a849e71426fcd364bc7e842f451e",
+    "graph-capture-policy.json": "04041ed2c391e53b6bc8b5b6ea57c84c6f6e69059cb6cec8a1a8b34baba32c7a",
+    "input-qualification.json": "46bd9f030f3e22452bf434afb78d5f3ff0308c53776c33cb898ff0c3c61ffc66",
+    "qualification.json": "fc9c8ad01bd42ebc69d89df9ac0f7dc06655455cb71e6bb54f6b9ab4d71ad5ca",
+    "README.md": "218a5611d82fb8afd1b3d558c2c89d4b16c7d0fb9fb87c05948bff011720be48",
+    "reference-source-comparison.json": "36b71f53f18380deb772cea536b40a9e85733016647659bb3d579045de416791",
+    "release-file-manifest.json": "33c4f2fb27cc35103c14e8b0ea026f25e5df0ca81a69fc38780ee8032f88b9fe",
+    "remote-pr-audit.json": "74892957fc3053eef493ebe11e06217ef0d2e5f3c73e43fd3929e5fbeeae73b4",
+    "status.json": "35aca663824541f1fe5363987e9ee051520046ac6665589820b2937302d01f7a",
+    "qualification/Eight/engine.json": "ee7126218cb019f8797de145c48f236eced3759a4e8d12e7409e1a808588c315",
+    "qualification/Eight/qualification.json": "333acc6b1d211182bfa2173978326ad8ee0614e5bea18fdf7a1c31fe6af448f4",
+    "qualification/Original/engine.json": "23fc316447a931c93ab469cd9852157fab559ed4b991bd8f6389624f9f393e87",
+    "qualification/Original/qualification.json": "9b240b75f83b98240772c435bd50c1872ab733b8f8098fb2e89b687955736bfc",
+    "qualification/Reference/engine.json": "2009d21211a1b0bd650e7abe1b933871db4b2f22b76a6717f30a54aeda364876",
+    "qualification/Reference/qualification.json": "d61b4c9e3f9f8c9bb3b63fa02bd003ed334f97cf97265eccd16d14e470ff6db8"
+  }
+}

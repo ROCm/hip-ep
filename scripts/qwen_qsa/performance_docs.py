@@ -121,6 +121,7 @@ def update_documents():
         return []
     rows = result["contexts"]
     limits = (
+        "These measurements use direct ORT with a custom RTN W4A16 backbone, separately from the AMD-release native OGA comparison. "
         "Eight uses one warmup and three measured requests at batch one, with 64 common teacher-forced decode inputs. "
         "Default/four controls are reused across runs (two warmups, six requests, two resident sessions sharing cache buffers); "
         "Eight has one resident session. No paired confidence interval or isolated layer-count causal claim applies. "
@@ -156,7 +157,7 @@ def update_documents():
     header = "<!--\nCopyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.\nLicensed under the MIT License.\n-->\n"
     report = (
         header + "# Qwen eight-selector QSA: performance through 32K\n\n"
-        "Qwen/Qwen3.8-27B on Radeon 8060S/gfx1151, Windows. The unchanged native W4A16 group128 backbone uses FP16 activation/KV and FP32 recurrent state; selectors are BF16. "
+        "Qwen/Qwen3.8-27B on Radeon 8060S/gfx1151, Windows, through direct ORT with a custom RTN W4A16 group128 backbone. FP16 activation/KV and FP32 recurrent state are unchanged; selectors are BF16. "
         "Zero-based QSA layers are **3, 7, 23, 27, 31, 35, 39, 63**. No training, learned calibration or kernel/compiler rebuild occurred.\n\n"
         + conclusion
         + "\n\n"
@@ -219,7 +220,7 @@ def update_documents():
     root_readme = ROOT / "README.md"
     put_block(
         root_readme,
-        f"- [QSA support: OLMo four, Qwen four/eight and Llama eight selectors]({link(root_readme, ROOT / 'docs/design/qsa-support.md')})\n- [Llama eight-selector fresh paired performance and CoT runtime estimate]({link(root_readme, ROOT / 'docs/reproducibility/llama-eight-hip-ep/README.md')})\n- [Published QSA selectors: pinned Hugging Face assets]({link(root_readme, ROOT / 'docs/design/qsa-selector-assets.md')})\n- [Qwen eight-selector QSA: latest 4K/16K/32K performance]({link(root_readme, REPORT)})\n- [Qwen eight-selector paper packet and raw measurements]({link(root_readme, eight_readme)})",
+        f"- [QSA support: OLMo four, Qwen four/eight and Llama eight selectors]({link(root_readme, ROOT / 'docs/design/qsa-support.md')})\n- [AMD-release Qwen Eight through native OGA: integration status]({link(root_readme, ROOT / 'docs/design/qwen-qsa-native-oga.md')})\n- [Direct-ORT shared LongBench v2 CoT: Llama Eight, OLMo Four and Qwen Eight]({link(root_readme, ROOT / 'docs/reproducibility/common-longbench-hip-ep/README.md')})\n- [Llama eight-selector fresh paired performance and historical CoT estimate]({link(root_readme, ROOT / 'docs/reproducibility/llama-eight-hip-ep/README.md')})\n- [Published QSA selectors: pinned Hugging Face assets]({link(root_readme, ROOT / 'docs/design/qsa-selector-assets.md')})\n- [Qwen eight-selector QSA: latest 4K/16K/32K performance]({link(root_readme, REPORT)})\n- [Qwen eight-selector paper packet and raw measurements]({link(root_readme, eight_readme)})",
         "- [Qwen isolated default/QSA memory-only matrix]",
     )
     changed.append(root_readme)
@@ -227,6 +228,7 @@ def update_documents():
         changed.append(bfcl_report)
     for name in [
         "docs/design/qsa-support.md",
+        "docs/design/qwen-qsa-native-oga.md",
         "docs/design/qsa-selector-assets.md",
         "docs/design/olmo-qsa-native-gqa.md",
     ]:
