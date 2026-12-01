@@ -506,10 +506,10 @@ known remaining blockers:
   pipeline may want dynamic image-patch counts. The compiler does
   not yet support symbolic dims.
 
-- **`SkipLayerNormalization` and `BiasAdd` fusions** that ORT applies
-  to LN-heavy paths are not implemented here. The
-  `hip_layer_norm` kernel handles the bias but won't fuse a residual
-  add.
+- **`BiasAdd` fusion** that ORT applies to LN-heavy paths is not
+  implemented here. `SkipLayerNormalization` maps to
+  `hip.skip_layer_norm`, and `hip-fold-layer-norm` folds a same-shape
+  residual add in front of a LayerNorm into it.
 
 - **Per-op profiling.** Every kernel in this round added an
   `OP_PROFILE("opname", ...)` scope, so `HIPDNN_EP_PERF=1` will
