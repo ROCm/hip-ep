@@ -21,6 +21,10 @@ WORK = Path(os.environ.get("QSA_OGA_WORK_DIR", ROOT / "_local/qwen-oga-current-m
 RELEASE = Path(os.environ.get("QSA_OGA_RELEASE_ROOT", WORK / "release"))
 REVISION = "9b37cf56a001720ba7ce98ff80ea651b02e5931b"
 LAYERS = [3, 7, 23, 27, 31, 35, 39, 63]
+SELECTOR_PROFILES = {
+    "qwen-four": dict(layers=[27, 31, 35, 39], variant="Four"),
+    "qwen-eight": dict(layers=LAYERS, variant="Eight"),
+}
 
 
 def sha(path):
@@ -71,7 +75,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--release", type=Path, default=RELEASE)
     parser.add_argument("--label", default="release-v1")
+    parser.add_argument(
+        "--selector-asset", choices=list(SELECTOR_PROFILES), default="qwen-eight"
+    )
     args = parser.parse_args()
+    profile = SELECTOR_PROFILES[args.selector_asset]
+    layers = profile["layers"]
     assert args.label == Path(args.label).name and args.label not in [".", ".."]
     files = verify_release(args.release)
     config = json.loads((args.release / "genai_config.json").read_text())
@@ -81,7 +90,7 @@ def main():
     graph = onnx.ModelProto()
     graph.CopyFrom(source)
     selected = {
-        f"/model/layers.{layer}/attn/GroupQueryAttention": layer for layer in LAYERS
+        f"/model/layers.{layer}/attn/GroupQueryAttention": layer for layer in layers
     }
     producers = {name: node for node in source.graph.node for name in node.output}
     attention = [n for n in source.graph.node if n.op_type == "GroupQueryAttention"]
@@ -102,17 +111,18 @@ def main():
 
     torch.set_num_threads(2)
     assert not torch.cuda.is_initialized()
-    asset = get_selector_asset("qwen-eight")
-    assert asset.config["layers"] == LAYERS
-    assert (
-        asset.provenance["source_checkpoint_sha256"]
-        == "76b1bcab417879a9d47d5cd8c023939ef35ada89d761c894c638461bd10a09b7"
-    )
+    asset = get_selector_asset(args.selector_asset)
+    assert asset.config["layers"] == layers
+    if args.selector_asset == "qwen-eight":
+        assert (
+            asset.provenance["source_checkpoint_sha256"]
+            == "76b1bcab417879a9d47d5cd8c023939ef35ada89d761c894c638461bd10a09b7"
+        )
     tensors = asset.tensors()
     output = WORK / "models" / args.label
     assert not output.exists(), "Use a new label; preserve existing derivatives"
     original = output / "Original"
-    changed = output / "Eight"
+    changed = output / profile["variant"]
     for destination in [original, changed]:
         destination.mkdir(parents=True)
         for name in files:
@@ -165,6 +175,10 @@ def main():
                 assert tuple(tensor.shape) == shape and tensor.dtype == torch.bfloat16
                 assert torch.isfinite(tensor).all()
                 raw = tensor.contiguous().view(torch.uint8).numpy().tobytes()
+                assert (
+                    hashlib.sha256(raw).hexdigest()
+                    == asset.provenance["tensor_records"][name]["sha256"]
+                )
                 digest.update(key.encode())
                 digest.update(str(tuple(tensor.shape)).encode())
                 digest.update(str(tensor.dtype).encode())
@@ -189,7 +203,11 @@ def main():
                     sha256=hashlib.sha256(raw).hexdigest(),
                 )
                 names.append(name)
-            assert digest.hexdigest() == asset.spec["source_tensor_digests"][str(layer)]
+            if "source_tensor_digests" in asset.spec:
+                assert (
+                    digest.hexdigest()
+                    == asset.spec["source_tensor_digests"][str(layer)]
+                )
             native = list(node.input[:7])
             boundaries[str(layer)] = dict(
                 native_inputs=native,
@@ -242,7 +260,7 @@ def main():
             "qsa_past_sequence_length", TensorProto.INT32, [1]
         )
     )
-    assert len(records) == 32 and len(boundaries) == 8
+    assert len(records) == 4 * len(layers) and len(boundaries) == len(layers)
     assert len(graph.graph.node) == len(source.graph.node)
     assert all(
         a.SerializeToString() == b.SerializeToString()
@@ -290,7 +308,9 @@ def main():
         if (WORK / "protocol.json").exists()
         else None,
         release_files=files,
-        layers=LAYERS,
+        layers=layers,
+        changed_variant=profile["variant"],
+        selector_configuration=args.selector_asset,
         derivative_graph_sha256=sha(changed / "text.onnx"),
         selector_data_sha256=sha(changed / "qsa.selectors.bin"),
         selector_asset=asset.receipt(),
@@ -325,7 +345,7 @@ def main():
         ),
     )
     print(
-        "Verified immutable release and eight attention-only replacements; OGA execution remains unqualified",
+        f"Verified immutable release and {len(layers)} attention-only replacements; OGA execution remains unqualified",
         flush=True,
     )
 
