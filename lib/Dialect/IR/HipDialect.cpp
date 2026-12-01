@@ -198,12 +198,24 @@ LogicalResult RocMlirElementwiseOp::verify() {
   auto yield = cast<YieldOp>(body.getTerminator());
   if (yield.getValues().getTypes() != getResultTypes())
     return emitOpError("yields types that do not match the results");
+  // A static unit-stride slice is the input view that the anchor pass folds
+  // into the kernel's loads (absorbInputViews).
+  auto isStaticSlice = [](Operation &op) {
+    auto slice = dyn_cast<tensor::ExtractSliceOp>(op);
+    return slice && slice.getType().hasStaticShape() &&
+           slice.getSourceType().hasStaticShape() &&
+           slice.getSourceType().getRank() == slice.getType().getRank() &&
+           llvm::none_of(slice.getStaticOffsets(), ShapedType::isDynamic) &&
+           llvm::all_of(slice.getStaticStrides(),
+                        [](int64_t stride) { return stride == 1; });
+  };
   for (Operation &op : body.without_terminator()) {
     StringRef dialect = op.getDialect() ? op.getDialect()->getNamespace() : "";
     bool allowed = op.getNumRegions() == 0 &&
                    (dialect == HipDialect::getDialectNamespace() ||
                     isa<tensor::EmptyOp, tensor::ExpandShapeOp,
-                        tensor::CollapseShapeOp, arith::ConstantOp>(op));
+                        tensor::CollapseShapeOp, arith::ConstantOp>(op) ||
+                    isStaticSlice(op));
     if (!allowed)
       return op.emitOpError("is not allowed in a hip.rocmlir_elementwise body");
   }
@@ -1564,6 +1576,69 @@ void SkipRmsNormOp::getEffects(
 LogicalResult SkipRmsNormOp::verify() { return success(); }
 
 //===----------------------------------------------------------------------===//
+// SkipLayerNormOp: ins(input, skip, gamma, [beta], [bias])
+//                  outs(output, [input_skip_bias_sum])
+//===----------------------------------------------------------------------===//
+
+MutableOperandRange SkipLayerNormOp::getDpsInitsMutable() {
+  return getOutputsMutable();
+}
+
+void SkipLayerNormOp::getEffects(
+    SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>>
+        &effects) {
+  emitDpsMemoryEffects(getDpsInputOperands(), getDpsInitsMutable(), effects);
+}
+
+LogicalResult SkipLayerNormOp::verify() {
+  unsigned numOutputs = getOutputs().size();
+  if (numOutputs < 1 || numOutputs > 2)
+    return emitOpError("expected 1 or 2 output buffers (output, "
+                       "[input_skip_bias_sum]), got ")
+           << numOutputs;
+  SmallVector<Value> dataOperands{getInput(), getSkip(), getGamma()};
+  if (Value b = getBeta())
+    dataOperands.push_back(b);
+  if (Value b = getBias())
+    dataOperands.push_back(b);
+  for (Value out : getOutputs())
+    dataOperands.push_back(out);
+
+  // The runtime reads every operand as the input's element type, f16 or f32,
+  // and takes gamma's element count as the row length.
+  auto inputType = cast<ShapedType>(getInput().getType());
+  Type elemType = inputType.getElementType();
+  if (!elemType.isF16() && !elemType.isF32())
+    return emitOpError("expected f16 or f32 elements, got ") << elemType;
+  for (Value v : dataOperands)
+    if (cast<ShapedType>(v.getType()).getElementType() != elemType)
+      return emitOpError("expected all operands to have element type ")
+             << elemType;
+  // The kernel writes each output with the input's element count.
+  if (inputType.hasRank()) {
+    for (Value out : getOutputs()) {
+      auto type = cast<ShapedType>(out.getType());
+      if (!type.hasRank() ||
+          failed(verifyCompatibleShape(inputType.getShape(), type.getShape())))
+        return emitOpError("expected the outputs to have the input shape");
+    }
+  }
+  if (inputType.hasRank() && inputType.getRank() >= 1) {
+    int64_t hidden = inputType.getDimSize(inputType.getRank() - 1);
+    for (Value v : {getGamma(), getBeta(), getBias()}) {
+      if (!v)
+        continue;
+      auto type = cast<ShapedType>(v.getType());
+      if (!ShapedType::isDynamic(hidden) && type.hasStaticShape() &&
+          type.getNumElements() != hidden)
+        return emitOpError("expected gamma / beta / bias to hold ")
+               << hidden << " elements (the last input dimension)";
+    }
+  }
+  return verifyDpsComputeOp(*this, dataOperands, /*numInits=*/numOutputs);
+}
+
+//===----------------------------------------------------------------------===//
 // LayerNormOp: ins(input, scale, [bias]) outs(output, [mean, [inv_std]])
 //===----------------------------------------------------------------------===//
 
@@ -2776,6 +2851,56 @@ LogicalResult SwigluOp::verify() {
 }
 
 //===----------------------------------------------------------------------===//
+// ScaledMaskedSoftmaxOp: ins(input, row_ids, col_ids), outs(output)
+//===----------------------------------------------------------------------===//
+
+MutableOperandRange ScaledMaskedSoftmaxOp::getDpsInitsMutable() {
+  return getOutputMutable();
+}
+
+void ScaledMaskedSoftmaxOp::getEffects(
+    SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>>
+        &effects) {
+  emitDpsMemoryEffects(getDpsInputOperands(), getDpsInitsMutable(), effects);
+}
+
+LogicalResult ScaledMaskedSoftmaxOp::verify() {
+  if (failed(verifyDpsComputeOp(
+          *this, {getInput(), getRowIds(), getColIds(), getOutput()},
+          /*numInits=*/1)))
+    return failure();
+  auto inputType = dyn_cast<ShapedType>(getInput().getType());
+  auto outputType = dyn_cast<ShapedType>(getOutput().getType());
+  if (!inputType || !outputType || !inputType.hasRank() ||
+      inputType.getRank() < 2)
+    return emitOpError("input must be ranked with rank >= 2");
+  Type elemType = inputType.getElementType();
+  if (!elemType.isF16() && !elemType.isF32())
+    return emitOpError("input must be f16 or f32");
+  if (!outputType.hasRank() || outputType.getElementType() != elemType ||
+      failed(
+          verifyCompatibleShape(inputType.getShape(), outputType.getShape())))
+    return emitOpError("output must match the input shape and element type");
+  int64_t rank = inputType.getRank();
+  for (auto [ids, axis] :
+       {std::pair(getRowIds(), rank - 2), std::pair(getColIds(), rank - 1)}) {
+    auto idsType = dyn_cast<ShapedType>(ids.getType());
+    if (!idsType || !idsType.hasRank() || idsType.getRank() != 1 ||
+        !idsType.getElementType().isInteger(64))
+      return emitOpError("row_ids and col_ids must be rank-1 i64");
+    // Where's broadcast rule: an id vector spans its scores axis or is 1 long.
+    int64_t len = idsType.getDimSize(0);
+    int64_t extent = inputType.getDimSize(axis);
+    if (!ShapedType::isDynamic(len) && !ShapedType::isDynamic(extent) &&
+        len != 1 && len != extent)
+      return emitOpError("id vector of length ")
+             << len << " neither broadcasts nor matches scores axis " << axis
+             << " of size " << extent;
+  }
+  return success();
+}
+
+//===----------------------------------------------------------------------===//
 // PoolOp: ins(input), outs([output] or [output, indices])
 //===----------------------------------------------------------------------===//
 
@@ -3217,9 +3342,12 @@ MutableOperandRange QMoEOp::getDpsInitsMutable() { return getOutputMutable(); }
 
 LogicalResult QMoEOp::verify() {
   StringRef routing = getRoutingType();
+  const float normEps = getRoutingNormEps().convertToFloat();
   if (routing == "softmax") {
     if (getCorrectionBias())
       return emitOpError("correction_bias requires routing_type sigmoid_bias");
+    if (normEps != 0.0f)
+      return emitOpError("routing_norm_eps requires routing_type sigmoid_bias");
     return success();
   }
   if (routing != "sigmoid_bias")
@@ -3228,6 +3356,9 @@ LogicalResult QMoEOp::verify() {
   if (getRouterWeights())
     return emitOpError("sigmoid_bias routing computes its own weights; "
                        "router_weights must be absent");
+  if (!std::isfinite(normEps) || normEps < 0.0f)
+    return emitOpError("routing_norm_eps must be finite and non-negative, got ")
+           << normEps;
   auto logitsTy = dyn_cast<ShapedType>(getRouterProbs().getType());
   auto biasTy = getCorrectionBias()
                     ? dyn_cast<ShapedType>(getCorrectionBias().getType())

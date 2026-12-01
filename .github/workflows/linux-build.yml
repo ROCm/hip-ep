@@ -34,7 +34,10 @@ env:
   # Space-separated microsoft/onnxruntime-genai PR numbers fetched from
   # pull/<n>.diff and applied on top of v<OGA_VERSION>. Part of the OGA cache
   # key. Remove a PR once it lands in the pinned OGA release.
-  OGA_PR_PATCHES: "2875"
+  # NOTE: Temporarily use a onnxruntime-genai fork until issues with original repo availability are resolved.
+  #       The fork has PR 2875 applied in v0.19.0 branch.
+  # OGA_PR_PATCHES: "2875"
+  OGA_PR_PATCHES: ""
   # The GPU arch the artifact targets. CI runners have no GPU, so it is passed
   # explicitly (build.py auto-detects from /sys on a real GPU host).
   HIP_ARCHITECTURES: gfx11-generic
@@ -132,9 +135,10 @@ jobs:
         uses: actions/cache/restore@9255dc7a253b0ccc959486e2bca901246202afeb # v5.0.1
         with:
           path: ${{ runner.workspace }}/sccache-dir
-          key: sccache-linux-${{ env.SCCACHE_KEY_DATE }}
+          key: sccache-standard-linux-${{ env.SCCACHE_KEY_DATE }}
+          # Keep this prefix distinct from RMT because restore-keys uses prefix matching.
           restore-keys: |
-            sccache-linux-
+            sccache-standard-linux-
 
       - name: Setup sccache
         uses: mozilla-actions/sccache-action@v0.0.9
@@ -164,19 +168,33 @@ jobs:
           echo "ref=$LLVM_REF" >> "$GITHUB_OUTPUT"
           echo "commit=$LLVM_COMMIT" >> "$GITHUB_OUTPUT"
 
-      - name: Cache LLVM install prefix
+      - name: Restore LLVM install prefix
         id: cache-llvm
-        uses: actions/cache@9255dc7a253b0ccc959486e2bca901246202afeb # v5.0.1
+        uses: actions/cache/restore@9255dc7a253b0ccc959486e2bca901246202afeb # v5.0.1
         with:
           path: ${{ runner.workspace }}/llvm-install
           # Keyed on the pinned commit: a protobuf/ORT bump must not
           # evict the multi-hour LLVM cache, and an LLVM bump must.
           key: linux-llvm-dist-${{ steps.llvm.outputs.commit }}
 
+      - name: Restore LLVM sccache directory
+        id: llvm-sccache
+        if: steps.cache-llvm.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@9255dc7a253b0ccc959486e2bca901246202afeb # v5.0.1
+        with:
+          path: ${{ runner.workspace }}/sccache-llvm
+          key: sccache-llvm-linux-standard-${{ env.SCCACHE_KEY_DATE }}
+          restore-keys: sccache-llvm-linux-standard-
+
       - name: Build LLVM/MLIR/LLD from source
         if: steps.cache-llvm.outputs.cache-hit != 'true'
+        env:
+          SCCACHE_DIR: ${{ runner.workspace }}/sccache-llvm
+          # A separate server owns the LLVM cache directory and its statistics.
+          SCCACHE_SERVER_PORT: "4227"
         run: |
           set -euo pipefail
+          trap 'sccache --show-stats' EXIT
           # Shallow fetch of the pinned commit. The cmake project lives at llvm/.
           SRC="${{ runner.workspace }}/llvm-project"
           git init "$SRC"
@@ -210,6 +228,14 @@ jobs:
           du -sh "${{ runner.workspace }}"/llvm-install/{bin,include,lib}
           rm -rf "$SRC" "${{ runner.workspace }}/build-llvm"
 
+      # Preserve the completed LLVM build even if a downstream step fails.
+      - name: Save LLVM install prefix
+        if: steps.cache-llvm.outputs.cache-hit != 'true'
+        uses: actions/cache/save@9255dc7a253b0ccc959486e2bca901246202afeb # v5.0.1
+        with:
+          path: ${{ runner.workspace }}/llvm-install
+          key: ${{ steps.cache-llvm.outputs.cache-primary-key }}
+
       # -----------------------------------------------------------------------
       # ONNX Runtime built from source into ort-install (cached): checkout ->
       # apply PR patches -> build.sh -> cmake --install. The prefix is consumed
@@ -224,11 +250,21 @@ jobs:
           path: ${{ runner.workspace }}/ort-install
           key: linux-ort-${{ env.ONNXRUNTIME_VERSION }}-ortpr-${{ env.ONNXRUNTIME_PR_PATCHES }}-whl
 
+      - name: Save LLVM sccache directory
+        if: github.ref_name == 'main' && steps.llvm-sccache.outcome == 'success' && steps.llvm-sccache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@9255dc7a253b0ccc959486e2bca901246202afeb # v5.0.1
+        with:
+          path: ${{ runner.workspace }}/sccache-llvm
+          key: ${{ steps.llvm-sccache.outputs.cache-primary-key }}
+
       - name: Checkout ONNX Runtime v${{ env.ONNXRUNTIME_VERSION }}
         if: steps.cache-ort.outputs.cache-hit != 'true'
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
-          repository: Microsoft/onnxruntime
+          # NOTE: Temporarily use an onnxruntime fork until issues with original repo availability are resolved.
+          #repository: Microsoft/onnxruntime
+          repository: mingyueliuh/onnxruntime
           ref: v${{ env.ONNXRUNTIME_VERSION }}
           path: source-onnxruntime
           submodules: true
@@ -320,6 +356,8 @@ jobs:
       - name: Build onnx-hipdnn-ep
         run: |
           set -euo pipefail
+          sccache --zero-stats
+          trap 'sccache --show-stats' EXIT
           python3 build.py \
             --config Release \
             --hip_arch "${{ env.HIP_ARCHITECTURES }}" \
@@ -355,7 +393,9 @@ jobs:
         if: steps.cache-oga.outputs.cache-hit != 'true'
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
-          repository: microsoft/onnxruntime-genai
+          # NOTE: Temporarily use a onnxruntime-genai fork until issues with original repo availability are resolved.
+          #repository: microsoft/onnxruntime-genai
+          repository: pschlan-amd/onnxruntime-genai
           ref: v${{ env.OGA_VERSION }}
           submodules: recursive
           path: onnxruntime-genai
@@ -639,4 +679,4 @@ jobs:
         uses: actions/cache/save@9255dc7a253b0ccc959486e2bca901246202afeb # v5.0.1
         with:
           path: ${{ runner.workspace }}/sccache-dir
-          key: sccache-linux-${{ env.SCCACHE_KEY_DATE }}
+          key: sccache-standard-linux-${{ env.SCCACHE_KEY_DATE }}

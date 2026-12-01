@@ -30,6 +30,7 @@
 #include "hip/InitAllPasses.h"
 #include "hip/Support/DiskFileSystem.h"
 #include "hip/Target/LLVM/LLVMBackend.h"
+#include "hip/debug_log.h"
 
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Func/Transforms/Passes.h"
@@ -306,6 +307,9 @@ int main(int argc, char **argv) {
         << "                       the compiled bitcode.\n"
         << "  Set ROCK_ARCH to override the target GPU arch (default: "
         << mlir::hip::resolveRocMlirArch() << ").\n"
+        << "  Set HIPDNN_EP_ROCMLIR_SPLITK=1 to add split-K variants to full "
+           "and\n"
+        << "  exhaustive tuning.\n"
         << "  Set HIP_ROCMLIR_SKIP_BENCHMARKING=1 to skip autotune and affix "
            "the\n"
         << "  first enumerated perfConfig (same role as "
@@ -392,11 +396,14 @@ int main(int argc, char **argv) {
   // The same arch and gemm accelerated types as CompilerDriver, so an offline
   // compile forms the same kernels (gemm-elementwise-gemm needs the types).
   const std::string arch = mlir::hip::resolveRocMlirArch();
+  const int64_t numCU = mlir::hip::resolveRocMlirNumCU();
   mlir::hip::FuseRocMlirAnchorPassOptions fuseOpts;
   fuseOpts.arch = arch;
   std::vector<std::string> accelTypes =
       mlir::hip::getRocMlirGemmAccelTypes(*module->getContext(), arch);
   fuseOpts.gemmGemmAccelTypes.assign(accelTypes.begin(), accelTypes.end());
+  fuseOpts.standaloneElementwise =
+      !hip_env_is_on("HIPDNN_EP_ROCMLIR_NO_STANDALONE_ELEMENTWISE");
   // As in CompilerDriver: an i4 filter compiles only under some perfConfigs,
   // which autotuning finds.
   fuseOpts.int4Weights = autotuneEnabled && HIP_ROCMLIR_AUTOTUNE;
@@ -437,7 +444,7 @@ int main(int argc, char **argv) {
     llvm::SmallVector<std::string> kernelNames =
         mlir::hip::collectRocMlirKernelNames(*module);
     mlir::OwningOpRef<mlir::ModuleOp> tosaKernels =
-        mlir::hip::takeRocMlirKernelsAsTosaModule(*module, arch);
+        mlir::hip::takeRocMlirKernelsAsTosaModule(*module, arch, numCU);
     if (!tosaKernels) {
       llvm::errs() << "error: hip->tosa conversion failed\n";
       return 1;
@@ -480,6 +487,7 @@ int main(int argc, char **argv) {
   // carrying the GPU binary inline -- what hip-compiler consumes.
   mlir::hip::RocMlirEmbedOptions embedOpts;
   embedOpts.arch = arch;
+  embedOpts.numCU = numCU;
   embedOpts.log = &llvm::errs();
   embedOpts.logPrefix = "[hip-rocmlir-compiler]";
   // Autotune replaces the default perfConfig choice -- position 0 of the
