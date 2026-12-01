@@ -550,6 +550,7 @@ extern "C" HIP_KERNEL_API int hip_kv_pareto_k8v8_encode(void *stream, const void
       count < 1 || start < 0 || capacity < 1 || capacity > MAX_CAPACITY ||
       int64_t(start) + count > capacity || !hip_kv_pareto_device_supported())
     return -1;
+  (void)hipGetLastError();
   hipLaunchKernelGGL(encode, dim3(count, G, 2), dim3(D), 0,
                      static_cast<hipStream_t>(stream),
                      static_cast<const __half *>(key),

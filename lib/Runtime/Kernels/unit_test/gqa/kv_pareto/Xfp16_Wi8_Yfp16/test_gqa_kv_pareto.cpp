@@ -268,6 +268,11 @@ bool encode_case(int count, int start, int capacity) {
   check(hipMemcpy(dv.data, v.data(), v.size() * 2, hipMemcpyHostToDevice));
   check(hipMemcpy(kc.data, want_k.bytes.data(), cache_bytes, hipMemcpyHostToDevice));
   check(hipMemcpy(vc.data, want_v.bytes.data(), cache_bytes, hipMemcpyHostToDevice));
+  // A prior API failure must not turn a successful encoder launch into failure.
+  (void)hipGetLastError();
+  if (hipSetDevice(-1) != hipErrorInvalidDevice ||
+      hipPeekAtLastError() != hipErrorInvalidDevice)
+    throw std::runtime_error("could not seed a stale HIP error");
   if (hip_kv_pareto_k8v8_encode(nullptr, dk.data, dv.data, kc.data, vc.data, start,
                                 count, capacity) != 0)
     throw std::runtime_error("encode launch failed");

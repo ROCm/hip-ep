@@ -58,7 +58,8 @@ make clean
 invocation also reads `HIPDNN_UT_COVERAGE`. Tier 1 retains the 27 encoding,
 contract, H16/H24 prefill, append and decode-boundary checks. Tier 2 adds 64K
 and 128K decode and a 4K append. Tier 3 adds maximum-capacity decode/append
-and single-call 256K prefill. These long cases are optional.
+and single-call 256K prefill. These long cases are optional. The encoding checks also seed a prior HIP error
+and verify that it does not affect a successful encoder launch.
 
 `OFFLOAD` defaults to `--offload-arch=gfx11-generic` and selects the test's
 stream-gate ISA. `KERNEL_ARCH` selects the packaged kernel library and defaults
