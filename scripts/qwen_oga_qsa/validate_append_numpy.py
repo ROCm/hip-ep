@@ -54,6 +54,26 @@ def relative(actual, expected):
     return float(np.sqrt(np.mean((a - b) ** 2)) / max(np.sqrt(np.mean(b * b)), 1e-12))
 
 
+def rope_table(tensor, directory):
+    """Read the fixed release table without weakening ONNX's generic file policy."""
+    assert tensor.data_type == onnx.TensorProto.FLOAT
+    assert list(tensor.dims) == [262144, 32]
+    metadata = {entry.key: entry.value for entry in tensor.external_data}
+    assert metadata["location"] == "text.onnx.data"
+    path = (directory / metadata["location"]).resolve(strict=True)
+    assert path.is_relative_to(directory.resolve())
+    offset, length = int(metadata.get("offset", "0")), int(metadata["length"])
+    assert length == 262144 * 32 * 4
+    assert 0 <= offset <= path.stat().st_size - length
+    with path.open("rb") as stream:
+        stream.seek(offset)
+        raw = stream.read(length)
+    assert len(raw) == length
+    result = np.frombuffer(raw, dtype="<f4").reshape(262144, 32).copy()
+    assert np.isfinite(result).all()
+    return result
+
+
 def main():
     handles = [
         os.add_dll_directory(str(p))
@@ -115,6 +135,10 @@ def main():
         assert hip.hipDeviceSynchronize() == 0
 
     export = load(MODELS / "export.json")
+    assert (
+        sha(MODELS / "Original/text.onnx")
+        == export["release_files"]["text.onnx"]["sha256"]
+    )
     payload = (MODELS / "Eight/qsa.selectors.bin").read_bytes()
     assert hashlib.sha256(payload).hexdigest() == export["selector_data_sha256"]
     weights = {}
@@ -130,10 +154,7 @@ def main():
             for t in graph.graph.initializer
             if t.name == f"model.rotary_emb.{kind}_cache"
         )
-        tables[kind] = np.array(
-            onnx.numpy_helper.to_array(tensor, base_dir=str(MODELS / "Original")),
-            copy=True,
-        )
+        tables[kind] = rope_table(tensor, MODELS / "Original")
     cos, sin = [Device(tables[k]) for k in ["cos", "sin"]]
     rng = np.random.default_rng(20261130)
     result = dict(

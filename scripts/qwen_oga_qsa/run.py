@@ -43,8 +43,14 @@ def main():
         load(ROOT / "_local/common-longbench/campaign.json")["state"]
         == "generation_finished_pending_audit"
     ), "Finish the isolated direct-ORT campaign first"
-    for name in ["native", "install", "lit"]:
+    for name in ["configure", "native", "install", "lit", "counter"]:
         assert load(WORK / f"build-{name}-status.json")["state"] == "passed", name
+    proof = load(WORK / "build-proof.json")
+    assert (
+        proof["main_alignment"]["main_sha"]
+        == load(WORK / "main-alignment.json")["main_sha"]
+    )
+    assert proof["genai_source"]["base"] == "5431cbd3129c60a882a1e19c942159735f10d287"
     assert load(WORK / "input-qualification.json")["state"] == "passed"
     lock = ROOT / "_local/qsa/gpu-stage.lock"
     with lock.open("x") as stream:
