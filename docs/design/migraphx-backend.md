@@ -292,12 +292,15 @@ time `libmigraphx*.so` must be on the loader path or next to the plugin.
   much host memory on large activations (swinv2-base-2048x3072, 469 MiB of
   weights: 12.4 GB peak against HIP's ~2 GB). The 1 GiB `large-weights` rule
   only covers the failed-pass program save.
-- **Per-run overhead.** Binding and the stream synchronization add a fixed
-  cost: within 5% of standalone MIGraphX above 1 ms, but on the sub-0.2 ms
-  Topaz gclc models the latency is about twice the standalone time.
-- **fp16 precision.** On fp16 CNNs MIGraphX is less precise than HIP against
-  ORT CPU (ResNet-50 fp16 cosine 0.999902 vs 1.000000), still above the 0.999
-  gate.
+- **Comparing with standalone MIGraphX needs matched timing scope.**
+  `migraphx-driver perf` times only the GPU program; an ORT `session.run`
+  also copies outputs to the host, so against the driver hip-ep looks slower
+  on models with large outputs (SAM2 decoder, 17.8 MB of outputs: 2.62 vs 1.92
+  ms). Through the same ORT harness hip-ep's MIGraphX path matches the
+  standalone MIGraphX EP (umbrella amdgpu-ep, `profile=migraphx`, built for
+  Linux): SAM2 decoder 2.57 vs 3.23 ms, DeepLabV3 4.52 vs 4.63, YOLO12n 2.46
+  vs 2.78, CenterPoint 19.73 vs 19.77, ResNet-50 2.85 vs 2.82 (P50, Linux
+  Strix Halo). Windows CI compares through `onnxruntime_perf_test` for both.
 - **Device selection.** Both backends still use HIP device 0, so nonzero-device
   and multi-GPU behaviour (MI300-class hosts) is not covered.
 - **Dynamic shapes**, quantization options, `.mxr` caching.
