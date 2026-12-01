@@ -19864,6 +19864,12 @@ extern "C" int hip_gemm(void *stream, const void *A, const void *B,
   if (cDim1 <= 0)
     cDim1 = 1;
 
+  GEMM_DISPATCH_LOG(
+      "[gemm] dispatch entry=scalar M=%d N=%d K=%d ta=%d tb=%d in=%d "
+      "out=%d batch=1 ag=1 bg=1 alpha=%g beta=%g c=%d c_rows=%d c_cols=%d\n",
+      M, N, K, transA, transB, type_code, type_code, alpha, beta,
+      C ? 1 : 0, cDim0, cDim1);
+
   CUSTOM_KERNELS_DEBUG_LOG(
       "[gemm] hip_gemm M=%d N=%d K=%d ta=%d tb=%d ty=%d a=%g b=%g C=%s "
       "c=[%d,%d]\n",

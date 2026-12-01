@@ -26,6 +26,12 @@ cmake_minimum_required(VERSION 3.18)
 
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/hip_utils.cmake)
 
+option(HIPDNN_GEMM_LOG "Enable dense GEMM diagnostic logs by default" OFF)
+set(_gemm_log_default 0)
+if(HIPDNN_GEMM_LOG)
+    set(_gemm_log_default 1)
+endif()
+
 # Require HIP_ARCHITECTURES to be set (no silent defaults that may not match hardware)
 if(NOT HIP_ARCHITECTURES)
     message(FATAL_ERROR
@@ -327,11 +333,14 @@ foreach(_arch IN LISTS HIP_ARCHITECTURES)
             ${CMAKE_BINARY_DIR}/schemas
             $<TARGET_PROPERTY:flatbuffers::flatbuffers,INTERFACE_INCLUDE_DIRECTORIES>
         COMPILE_OPTIONS ${_ring_compile_options}
+            -DHIPDNN_GEMM_LOG_DEFAULT=${_gemm_log_default}
         OFFLOAD_ARCHS
             ${_arch}
         DEPENDS
             HipSchemas
     )
+    target_compile_definitions(${_target} PRIVATE
+        HIPDNN_GEMM_LOG_DEFAULT=${_gemm_log_default})
     if(NOT WIN32)
         target_compile_options(${_target} PRIVATE ${_ring_compile_options})
     endif()

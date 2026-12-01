@@ -33,6 +33,40 @@ requested and affected key set. Preserve missing graph/input bindings in the
 coverage report. Host JSON/FB roundtrip checks establish structural preservation;
 performance and numerical acceptance require the source-bound native evidence.
 
+## Dense GEMM dispatch logging
+
+Set `HIPDNN_GEMM_LOG=1` before starting the model process to log dense GEMM
+requests without the full `HIPDNN_EP_DEBUG` output. This is a runtime switch,
+like `HIPDNN_GEMM_AUTOTUNE_MODE=lookup|online`; it does not require rebuilding.
+The default is off. An explicit `HIPDNN_GEMM_LOG=0` disables this narrow log.
+`HIPDNN_EP_DEBUG=1` continues to enable the full debug output.
+
+To enable the narrow log by default in a diagnostic build, append
+`--cmake_extra_defines HIPDNN_GEMM_LOG=ON` to the existing `build.py` invocation,
+or pass `-DHIPDNN_GEMM_LOG=ON` to CMake. The runtime environment overrides this
+build default. Standalone kernel builds can use
+`-DHIPDNN_GEMM_LOG_DEFAULT=1`; otherwise they retain the off default.
+
+The first kernel diagnostic check in a kernel DLL emits
+`[gemm-log] enabled=1 protocol=1 compiled_default=...`. This marker is also
+emitted for models without dense GEMM; absence of both a marker and dispatch
+records is inconclusive. A non-GEMM kernel check arms the marker without
+enabling that kernel's verbose output.
+
+Nonempty, validated scalar and strided-batched dense GEMM requests emit one
+`[gemm] dispatch` line with their entry, M/N/K, transpose flags, input/output
+type codes, batch/groups, alpha/beta and C-broadcast dimensions. Type codes
+are 0=fp16, 1=fp32, 2=fp64 and 3=bf16. Scalar fallbacks from a batched request
+can emit additional nested entries; these records are not GPU launch counts.
+K=0 is an epilogue request rather than a matrix multiply.
+
+For a per-model presence audit, bind the package and model inputs, require
+the enabled marker and successful completion of every intended case, then
+look for dispatch records with positive M/N/K. Zero such records establishes
+no dense GEMM request for that exercised workload. Missing markers, failed
+cases or truncated logs must remain unconfirmed. Diagnostic logging can
+change host timings, so logged runs are not performance acceptance evidence.
+
 ## Refresh through native UT ranking
 
 The three `unit_test/gemm/X{fp16,bf16,fp32}_W*_Y*` leaves implement native
