@@ -68,22 +68,23 @@ split by ggml-hip alone.
 
 ## What it takes
 
-It takes what Llama-style dense decoders and mixtures of experts
-(Qwen3-30B-A3B, granite MoE, gpt-oss) need with `-fa on`: weights in any of
-GGML's block formats but the ternary ones (`HIP_KQUANT_FORMATS` in
-`include/hip/kquant_abi.h`: the K-quants Q2_K to Q6_K, the I-quants IQ1_S to
-IQ4_XS, and Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, IQ4_NL and MXFP4) or dense F32/F16,
-F16 KV caches, and the operations `lib/HipepBackend/Ops.cpp` lists - `ADD`,
-`MUL`, `RMS_NORM`, `MUL_MAT`, `ROPE` (normal and NEOX, with YaRN), `GLU`
-(SwiGLU and SWIGLU_OAI), `GET_ROWS` (F32), `SET_ROWS` (F32 rows into an F16
-cache), `FLASH_ATTN_EXT` (masked, with or without attention sinks, head widths
-40 to 128 and 256, on llama.cpp's tile kernel), the views (`VIEW`, `RESHAPE`,
-`PERMUTE`, `TRANSPOSE`), a router's `SOFT_MAX`, `ARGSORT`, `TOP_K`, `SUM_ROWS`,
-`SUB`, `DIV`, `SCALE` and `CLAMP`, and the experts' `MUL_MAT_ID` and their
-biases' `ADD_ID`. Several sequences are taken over one KV cache (`-kvu`); a
-cache of a stream per sequence is refused. Whatever it does not compile,
-ggml-hip runs (`HIPEP_BACKEND_OPS` narrows what it compiles, as a model it
-takes in part).
+It takes what Llama-style dense decoders (Llama, Mistral, Gemma 3, Phi-4) and
+mixtures of experts (Qwen3-30B-A3B, granite MoE, gpt-oss) need with `-fa on`:
+weights in any of GGML's block formats but the ternary ones
+(`HIP_KQUANT_FORMATS` in `include/hip/kquant_abi.h`: the K-quants Q2_K to Q6_K,
+the I-quants IQ1_S to IQ4_XS, and Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, IQ4_NL and
+MXFP4) or dense F32/F16, F16 KV caches, and the operations
+`lib/HipepBackend/Ops.cpp` lists - `ADD`, `MUL`, `RMS_NORM`, `MUL_MAT`, `ROPE`
+(normal and NEOX, with YaRN), `GLU` (SwiGLU, SWIGLU_OAI, GEGLU and GEGLU_ERF,
+of two operands or the halves of one), `GET_ROWS` (F32), `SET_ROWS` (F32 rows
+into an F16 cache), `FLASH_ATTN_EXT` (masked, with or without attention sinks,
+head widths 40 to 128 and 256, on llama.cpp's tile kernel), the views (`VIEW`,
+`RESHAPE`, `PERMUTE`, `TRANSPOSE`), a router's `SOFT_MAX`, `ARGSORT`, `TOP_K`,
+`SUM_ROWS`, `SUB`, `DIV`, `SCALE` and `CLAMP`, and the experts' `MUL_MAT_ID`
+and their biases' `ADD_ID`. Several sequences are taken over one KV cache
+(`-kvu`); a cache of a stream per sequence is refused. Whatever it does not
+compile, ggml-hip runs (`HIPEP_BACKEND_OPS` narrows what it compiles, as a
+model it takes in part).
 
 ## The library
 
@@ -210,8 +211,8 @@ and lowered to the runtime (`lib/Runtime/real/kquant.cpp`,
 | `hip.kquant_matmul` | an F32 activation times packed weights read in place |
 | `hip.quantize_q8_1` | an activation in Q8_1 blocks, for several projections to share |
 | `hip.skip_rms_norm_q8_1` | `hip.skip_rms_norm` whose normalized value only projections read, in Q8_1 |
-| `hip.kquant_matmul_q8_1` | a projection of a Q8_1 activation (MMVQ, or llama.cpp's MMQ tiles) |
-| `hip.kquant_swiglu_q8_1` | the gate and up projections of a Q8_1 activation and their SwiGLU |
+| `hip.kquant_matmul_q8_1` | a projection of a Q8_1 activation (MMVQ, or llama.cpp's MMQ tiles), of rows from `row_offset` of its weight |
+| `hip.kquant_swiglu_q8_1` | the gate and up projections of a Q8_1 activation and their SwiGLU or GEGLU |
 | `hip.kquant_mul_mat_id_q8_1` | each route by its expert's matrix (MUL_MAT_ID; MMQ over expert-sorted rows for a prompt), with the expert's bias (ADD_ID) |
 | `hip.kquant_mul_mat_id_swiglu_q8_1` | the experts' gate and up projections, their biases and their SwiGLU or SWIGLU_OAI |
 | `hip.kquant_mul_mat_id_weighted_sum_q8_1` | the experts' down projections and biases summed by the routes' weights |
@@ -223,7 +224,11 @@ of their own and every other format through one decoder of 32 values
 blocks that is no whole number of its 256-value steps with the rest added on
 top (`hip_kquant_tail_q8_1`). An ADD_ID of an expert product's bias is
 converted to a gather and an add, which `KQuantMoeFusion.cpp` folds into the
-product; the fusions carry it from there.
+product; the fusions carry it from there. A projection read only in column
+ranges - a fused QKV or gate-up weight's parts, as views or a one-operand GLU's
+halves - becomes a projection of each range's rows of the weight
+(`row_offset`), read in place, so no part is copied out of the product and the
+gate-up halves fuse with their GLU (`KQuantSwiGluFusion.cpp`).
 
 ## Checking it
 

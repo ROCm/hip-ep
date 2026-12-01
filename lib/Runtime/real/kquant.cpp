@@ -272,12 +272,18 @@ int wrap_kquant_swiglu_q8_1(RuntimeState *state,
                             int64_t q8Dim2, int64_t gateWeightBytes,
                             int64_t upWeightBytes, int64_t outputDim0,
                             int64_t outputDim1, int64_t outputDim2, int64_t K,
-                            int64_t N, int64_t gateFormatId,
-                            int64_t upFormatId) {
+                            int64_t N, int64_t gateFormatId, int64_t upFormatId,
+                            int64_t activation) {
   return flagFailure(state, [&]() -> int {
     if (!state || !quantizedActivation || !gateWeights || !upWeights ||
         !output) {
       std::fprintf(stderr, "wrap_kquant_swiglu_q8_1: null required argument\n");
+      return -1;
+    }
+    if (activation != HIP_KQUANT_GLU_SILU &&
+        activation != HIP_KQUANT_GLU_GELU_TANH) {
+      std::fprintf(stderr, "wrap_kquant_swiglu_q8_1: unknown activation %lld\n",
+                   static_cast<long long>(activation));
       return -1;
     }
     if (!hipdnn_ep::kquant::isKQuantSwiGluFormatPair(gateFormatId,
@@ -380,14 +386,16 @@ int wrap_kquant_swiglu_q8_1(RuntimeState *state,
                                            mappedUpFormat);
         if (status != 0)
           return status;
-        return hip_swiglu(stream, scratch, output, output,
-                          layout.outputElements, HIP_DTYPE_FLOAT32);
+        return hip_kquant_glu_f32(stream, static_cast<const float *>(scratch),
+                                  output, output, layout.outputElements,
+                                  static_cast<int>(activation));
       }
     }
     return hip_kquant_swiglu_q8_1(
         stream, quantizedActivation, gateWeights, upWeights, output, layout.M,
         N, K, layout.batchCount, kernelFormat(gateFormatId),
-        kernelFormat(upFormatId), scratch, scratchBytes);
+        kernelFormat(upFormatId), static_cast<int>(activation), scratch,
+        scratchBytes);
   }());
 }
 

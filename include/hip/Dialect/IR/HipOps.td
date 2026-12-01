@@ -7436,7 +7436,9 @@ def Hip_KQuantMatmulQ8_1Op : Hip_DpsOp_AutoReifyInfer<"kquant_matmul_q8_1"> {
   let description = [{
     `hip.kquant_matmul` of an activation already in Q8_1
     (`[..., M, (K / 32) * 36]`, from `hip.quantize_q8_1` or
-    `hip.skip_rms_norm_q8_1`). The leading dimensions are 1.
+    `hip.skip_rms_norm_q8_1`). The leading dimensions are 1. The product
+    reads `packed_weights`' rows `row_offset` to `row_offset + N` (a part of a
+    fused projection's weight); the weight holds whole rows of K values.
 
     Example:
     ```mlir
@@ -7453,7 +7455,8 @@ def Hip_KQuantMatmulQ8_1Op : Hip_DpsOp_AutoReifyInfer<"kquant_matmul_q8_1"> {
     Hip_TensorOrMemRef:$output,
     I64Attr:$K,
     I64Attr:$N,
-    StrAttr:$format
+    StrAttr:$format,
+    DefaultValuedAttr<I64Attr, "0">:$row_offset
   );
   let assemblyFormat = [{
     `(` $ctx `)` `ins` `(` $quantized_activation `,` $packed_weights `:`
@@ -7465,12 +7468,15 @@ def Hip_KQuantMatmulQ8_1Op : Hip_DpsOp_AutoReifyInfer<"kquant_matmul_q8_1"> {
 }
 
 def Hip_KQuantSwigluQ8_1Op : Hip_DpsOp_AutoReifyInfer<"kquant_swiglu_q8_1"> {
-  let summary = "Gate and up packed projections of a Q8_1 activation, SwiGLU";
+  let summary = "Gate and up packed projections of a Q8_1 activation, gated";
   let description = [{
     Projects one rank-4 Q8_1 activation by `gate_weights` and `up_weights`
     (each `[N, K]`; one format for both, or "q4_k" with "q6_k") and returns
-    `(gate * sigmoid(gate)) * up` as F32 `[D0, D1, M, N]`: a feed-forward
-    block's first half in one call. The leading dimensions are 1.
+    `activation(gate) * up` as F32 `[D0, D1, M, N]`: a feed-forward block's
+    first half in one call. The leading dimensions are 1. `activation` is
+    "silu" (SwiGLU, `gate * sigmoid(gate)`) or "gelu_tanh" (GEGLU, hip.gelu's
+    tanh approximation). Each weight's rows are read from `gate_row_offset`
+    and `up_row_offset` (gate and up halves of one fused weight).
 
     Example:
     ```mlir
@@ -7491,7 +7497,10 @@ def Hip_KQuantSwigluQ8_1Op : Hip_DpsOp_AutoReifyInfer<"kquant_swiglu_q8_1"> {
     I64Attr:$K,
     I64Attr:$N,
     StrAttr:$gate_format,
-    StrAttr:$up_format
+    StrAttr:$up_format,
+    DefaultValuedAttr<StrAttr, "\"silu\"">:$activation,
+    DefaultValuedAttr<I64Attr, "0">:$gate_row_offset,
+    DefaultValuedAttr<I64Attr, "0">:$up_row_offset
   );
   let assemblyFormat = [{
     `(` $ctx `)` `ins` `(` $quantized_activation `,` $gate_weights `,`

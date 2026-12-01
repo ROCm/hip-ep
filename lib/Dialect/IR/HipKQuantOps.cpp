@@ -167,7 +167,8 @@ LogicalResult verifyQ8Activation(Operation *operation, ShapedType type,
 
 LogicalResult verifyPackedWeights(Operation *operation, ShapedType type,
                                   int64_t n, int64_t k, StringRef format,
-                                  StringRef name) {
+                                  StringRef name,
+                                  std::optional<int64_t> rowOffset = {}) {
   if (!type.getElementType().isUnsignedInteger(8) || type.getRank() != 1 ||
       !type.hasStaticShape()) {
     return operation->emitOpError()
@@ -177,10 +178,25 @@ LogicalResult verifyPackedWeights(Operation *operation, ShapedType type,
       getPackedByteCount(operation, n, k, format, name);
   if (failed(expectedBytes))
     return failure();
-  if (type.getNumElements() != *expectedBytes) {
+  if (!rowOffset) {
+    if (type.getNumElements() != *expectedBytes) {
+      return operation->emitOpError()
+             << name << " has " << type.getNumElements() << " bytes but "
+             << format << " [" << n << ", " << k << "] has " << *expectedBytes;
+    }
+    return success();
+  }
+  // Rows from rowOffset of a weight of whole rows, more of them for a part
+  // of a fused projection's weight.
+  const int64_t rowBytes = *expectedBytes / n;
+  int64_t rows = 0;
+  if (*rowOffset < 0 || type.getNumElements() % rowBytes != 0 ||
+      llvm::AddOverflow(*rowOffset, n, rows) ||
+      type.getNumElements() / rowBytes < rows) {
     return operation->emitOpError()
-           << name << " has " << type.getNumElements() << " bytes but "
-           << format << " [" << n << ", " << k << "] has " << *expectedBytes;
+           << name << " has " << type.getNumElements() << " bytes, not rows "
+           << *rowOffset << " to " << rows << " of " << format << " [" << n
+           << ", " << k << "] (" << *expectedBytes << " bytes)";
   }
   return success();
 }
@@ -377,9 +393,9 @@ LogicalResult KQuantMatmulQ8_1Op::verify() {
     return emitOpError("requires N to be positive");
   if (outputType.getShape().back() != n)
     return emitOpError("requires the output's innermost dimension to be N");
-  if (failed(verifyPackedWeights(*this,
-                                 cast<ShapedType>(getPackedWeights().getType()),
-                                 n, k, getFormat(), "packed_weights")) ||
+  if (failed(verifyPackedWeights(
+          *this, cast<ShapedType>(getPackedWeights().getType()), n, k,
+          getFormat(), "packed_weights", getRowOffset())) ||
       failed(verifyQ8Activation(*this, activationType, k)) ||
       failed(verifyRowPrefix(*this, activationType, outputType)))
     return failure();
@@ -401,18 +417,21 @@ LogicalResult KQuantSwigluQ8_1Op::verify() {
     return emitOpError("requires a rank-4 activation and output");
   if (failed(verifySwiGluFormatPair(*this, getGateFormat(), getUpFormat())))
     return failure();
+  if (!kquant::getGluActivationId(getActivation()))
+    return emitOpError("requires activation \"silu\" or \"gelu_tanh\", got \"")
+           << getActivation() << "\"";
   const int64_t k = getK();
   const int64_t n = getN();
   if (n <= 0)
     return emitOpError("requires N to be positive");
   if (outputType.getShape().back() != n)
     return emitOpError("requires the output's innermost dimension to be N");
-  if (failed(verifyPackedWeights(*this,
-                                 cast<ShapedType>(getGateWeights().getType()),
-                                 n, k, getGateFormat(), "gate_weights")) ||
-      failed(verifyPackedWeights(*this,
-                                 cast<ShapedType>(getUpWeights().getType()), n,
-                                 k, getUpFormat(), "up_weights")) ||
+  if (failed(verifyPackedWeights(
+          *this, cast<ShapedType>(getGateWeights().getType()), n, k,
+          getGateFormat(), "gate_weights", getGateRowOffset())) ||
+      failed(verifyPackedWeights(
+          *this, cast<ShapedType>(getUpWeights().getType()), n, k,
+          getUpFormat(), "up_weights", getUpRowOffset())) ||
       failed(verifyQ8Activation(*this, activationType, k)) ||
       failed(verifyRowPrefix(*this, activationType, outputType)))
     return failure();

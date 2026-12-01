@@ -122,6 +122,16 @@ inline constexpr bool isSwiGluFormatPair(Format gate, Format up) {
   return gate == up || (q4OrQ6(gate) && q4OrQ6(up));
 }
 
+/// The kernels' identifier (hip_kquant_glu_t) of a fused gated linear unit's
+/// gate activation: "silu" or "gelu_tanh".
+inline std::optional<int64_t> getGluActivationId(llvm::StringRef activation) {
+  if (activation == "silu")
+    return HIP_KQUANT_GLU_SILU;
+  if (activation == "gelu_tanh")
+    return HIP_KQUANT_GLU_GELU_TANH;
+  return std::nullopt;
+}
+
 } // namespace kquant
 
 /// The head dimensions hip.token_major_gqa has a kernel for
