@@ -309,3 +309,47 @@ func.func @helper(%ctx: !hip.context, %x: tensor<3x16x32xf16>,
       outs(%me : tensor<16x8xf16>) : tensor<16x8xf16>
   return %y : tensor<16x8xf16>
 }
+
+// -----
+
+// Concatenating, along a new unit axis, slices that tile the conv output along
+// its channels is a split of the channel axis and a transpose, and the
+// transpose that reads the concat folds into it: here the whole chain is the
+// NCHW -> NHWC transpose of the conv output, with no concat kernel left.
+
+// CHECK-LABEL: func.func @main_graph
+// CHECK-NOT: hip.concat
+// CHECK: %[[C:.*]] = hip.conv
+// CHECK: %[[S:.*]] = tensor.expand_shape %[[C]] {{\[\[}}0], [1, 2], [3], [4]] {{.*}} into tensor<1x2x4x4x4xf32>
+// CHECK: hip.transpose({{.*}}) ins(%[[S]] : tensor<1x2x4x4x4xf32>) {{.*}} {perm = [0, 3, 4, 1, 2]} : tensor<1x4x4x2x4xf32>
+// CHECK-NOT: hip.concat
+// CHECK-NOT: hip.transpose
+
+// FUSE-LABEL: func.func @main_graph
+// FUSE-NOT: hip.concat
+
+func.func @main_graph(%ctx: !hip.context, %x: tensor<1x3x4x4xf32>,
+                      %w: tensor<8x3x1x1xf32>) -> tensor<1x4x4x8xf32> {
+  %ce = tensor.empty() : tensor<1x8x4x4xf32>
+  %c = hip.conv(%ctx) ins(%x, %w : tensor<1x3x4x4xf32>, tensor<8x3x1x1xf32>)
+      outs(%ce : tensor<1x8x4x4xf32>) {dilations = [1, 1], group = 1 : i64,
+      kernel_shape = [1, 1], pads = [0, 0, 0, 0], strides = [1, 1]}
+      : tensor<1x8x4x4xf32>
+  %s0 = tensor.extract_slice %c[0, 0, 0, 0] [1, 4, 4, 4] [1, 1, 1, 1]
+      : tensor<1x8x4x4xf32> to tensor<1x4x4x4xf32>
+  %s1 = tensor.extract_slice %c[0, 4, 0, 0] [1, 4, 4, 4] [1, 1, 1, 1]
+      : tensor<1x8x4x4xf32> to tensor<1x4x4x4xf32>
+  %e0 = tensor.expand_shape %s0 [[0], [1], [2, 3], [4]] output_shape [1, 4, 1, 4, 4]
+      : tensor<1x4x4x4xf32> into tensor<1x4x1x4x4xf32>
+  %e1 = tensor.expand_shape %s1 [[0], [1], [2, 3], [4]] output_shape [1, 4, 1, 4, 4]
+      : tensor<1x4x4x4xf32> into tensor<1x4x1x4x4xf32>
+  %ke = tensor.empty() : tensor<1x4x2x4x4xf32>
+  %k = hip.concat(%ctx) ins(%e0, %e1 : tensor<1x4x1x4x4xf32>, tensor<1x4x1x4x4xf32>)
+      outs(%ke : tensor<1x4x2x4x4xf32>) {axis = 2 : i64} : tensor<1x4x2x4x4xf32>
+  %te = tensor.empty() : tensor<1x4x4x2x4xf32>
+  %t = hip.transpose(%ctx) ins(%k : tensor<1x4x2x4x4xf32>)
+      outs(%te : tensor<1x4x4x2x4xf32>) {perm = [0, 3, 4, 2, 1]} : tensor<1x4x4x2x4xf32>
+  %r = tensor.collapse_shape %t [[0], [1], [2], [3, 4]]
+      : tensor<1x4x4x2x4xf32> into tensor<1x4x4x8xf32>
+  return %r : tensor<1x4x4x8xf32>
+}
