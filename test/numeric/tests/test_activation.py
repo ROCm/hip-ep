@@ -4,7 +4,7 @@
 #
 
 """Tests for activation / unary operations: Sigmoid, Tanh, Sqrt, Reciprocal,
-Softplus, Swish, com.microsoft QuickGelu, and fused SwiGLU."""
+Softplus, Elu, Swish, com.microsoft QuickGelu, and fused SwiGLU."""
 
 import numpy as np
 import pytest
@@ -200,6 +200,33 @@ class TestSoftplus:
 
         actual, expected = model_runner.run_sample(model, [x])
         compare_outputs(actual, expected, atol=1e-4)
+
+
+class TestElu:
+    """Elu is decomposed to Max(x, 0) + alpha * (Exp(Min(x, 0)) - 1).
+
+    Inputs span both signs so each branch is exercised, and the largest
+    positive values check that the Exp branch never overflows. The
+    [1, 32, 64, 32] shape is DeepSORT's first Elu.
+    """
+
+    @pytest.mark.parametrize(
+        "dtype,shape,alpha,atol",
+        [
+            (np.float32, [1, 32, 64, 32], None, 1e-5),
+            (np.float32, [4, 256], 0.5, 1e-5),
+            (np.float16, [4, 256], None, 2e-3),
+        ],
+    )
+    def test_elu(self, model_runner, dtype, shape, alpha, atol):
+        attrs = {} if alpha is None else {"alpha": alpha}
+        model = _make_unary_model("Elu", dtype, shape, **attrs)
+
+        rng = np.random.default_rng(42)
+        x = rng.uniform(-8, 8, shape).astype(dtype)
+
+        actual, expected = model_runner.run_sample(model, [x])
+        compare_outputs(actual, expected, atol=atol)
 
 
 class TestSwish:

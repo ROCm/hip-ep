@@ -859,6 +859,12 @@ void populateProjectorOpsRewritePatterns(RewritePatternSet &patterns,
 void populateHardSigmoidConversionPatterns(RewritePatternSet &patterns,
                                            MLIRContext *ctx);
 
+/// Pre-lowering pattern set: decompose `onnx.Elu` into
+/// Max(x, 0) + alpha * (Exp(Min(x, 0)) - 1) with `onnx.*` primitives that
+/// convert on their own, as HardSigmoid does. See EluConversion.cpp.
+void populateEluConversionPatterns(RewritePatternSet &patterns,
+                                   MLIRContext *ctx);
+
 /// Pre-lowering pattern set: decompose `onnx.LpNormalization` into a small
 /// chain of already-supported ONNX primitives (Mul / Sqrt / ReduceSum /
 /// Div). Lives in the pre-lowering loop next to FastGeluFusion /

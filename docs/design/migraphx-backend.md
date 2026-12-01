@@ -277,8 +277,9 @@ time `libmigraphx*.so` must be on the loader path or next to the plugin.
   vector too long`; the two 8x Swin-v2 models: `BROADCAST: (target rank 6 -
   axis 1) is less than input rank 6`), nor does DeepSORT (TopK inside a Loop:
   `adaptive_topk_benchmark: all candidates failed to run`). Under `auto` the
-  first three fall back to HIP after the failed compile; DeepSORT runs on
-  neither backend (HIP has no Elu/Loop support).
+  first three fall back to HIP after the failed compile. DeepSORT falls back to
+  HIP too since Elu is decomposed for the HIP path (`EluConversion.cpp`), after
+  the failed MIGraphX compile (about 40 min on Strix Halo).
 - **MIGraphX error text.** The C API reports only "Failed to call function";
   MIGraphX prints the cause to stderr, which the plugin does not capture.
 - **Session memory.** 15 SqueezeNet create/run/destroy cycles: Windows HIP

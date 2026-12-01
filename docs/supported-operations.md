@@ -141,6 +141,7 @@ The conversion registrations in `lib/Conversion/OnnxToHip/OnnxToHip.cpp` and the
 | LRN | Custom HIP kernel. Channel window, rank >= 2, f16/bf16/f32/f64 |
 | Trilu | Custom HIP kernel. Keeps the upper or lower triangle of the last two dimensions; `k` must be a constant scalar |
 | Clip | Decomposed to Max + Min |
+| Elu | Decomposed to Max(x, 0) + alpha * (Exp(Min(x, 0)) - 1) (`alpha` defaults to 1.0). f16 and f32 only; bf16 and f64 are left to another EP, as for HardSigmoid |
 | HardSigmoid | Decomposed to Mul + Add + Clip (`alpha` defaults to 0.2, `beta` to 0.5). f16 and f32 only; bf16 and f64 are left to another EP, since the emitted elementwise ops have no runtime path for them |
 | MaxPool | Custom HIP kernel (f16/bf16/f32/f64, and i8/ui8) |
 | AveragePool | Custom HIP kernel |
