@@ -127,6 +127,38 @@ func.func @main_graph(%ctx: !hip.context, %x: tensor<1x8x8x3xf32>,
 
 // -----
 
+// A transpose of a kernel argument that the module computes from and that is
+// also read outside runs as a HIP transpose, and the rest of the module, which
+// saves a launch, becomes a kernel that reads its result. Before, the whole
+// module stayed on the host because rocMLIR cannot store the transposed
+// argument next to the other result.
+
+// CHECK-LABEL: func.func @mlir_{{[a-z0-9_]+}}
+// CHECK-SAME: (%{{.*}}: tensor<1x3x8x8xf32>) -> tensor<1x3x8x8xf32>
+// CHECK-SAME: attributes {rock.elementwise, rock.kernel}
+// CHECK-NOT: hip.transpose
+// CHECK: return
+// CHECK-LABEL: func.func @main_graph
+// CHECK: %[[T:.*]] = hip.transpose({{.*}}) ins(%{{.*}} : tensor<1x8x8x3xf32>)
+// CHECK: %[[K:.*]] = hip.rocmlir({{.*}}) @mlir_{{[a-z0-9_]+}} ins(%[[T]] :
+// CHECK: return %[[T]], %[[K]]
+
+func.func @main_graph(%ctx: !hip.context, %x: tensor<1x8x8x3xf32>)
+    -> (tensor<1x3x8x8xf32>, tensor<1x3x8x8xf32>) {
+  %te = tensor.empty() : tensor<1x3x8x8xf32>
+  %t = hip.transpose(%ctx) ins(%x : tensor<1x8x8x3xf32>)
+      outs(%te : tensor<1x3x8x8xf32>) {perm = [0, 3, 1, 2]} : tensor<1x3x8x8xf32>
+  %ae = tensor.empty() : tensor<1x3x8x8xf32>
+  %a = hip.abs(%ctx) ins(%t : tensor<1x3x8x8xf32>)
+      outs(%ae : tensor<1x3x8x8xf32>) : tensor<1x3x8x8xf32>
+  %ne = tensor.empty() : tensor<1x3x8x8xf32>
+  %n = hip.neg(%ctx) ins(%a : tensor<1x3x8x8xf32>)
+      outs(%ne : tensor<1x3x8x8xf32>) : tensor<1x3x8x8xf32>
+  return %t, %n : tensor<1x3x8x8xf32>, tensor<1x3x8x8xf32>
+}
+
+// -----
+
 // A result transpose that moves the innermost dimension leaves the kernel:
 // the kernel stores the value in the layout it computes in, and a HIP
 // transpose follows it.

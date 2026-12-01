@@ -1314,11 +1314,17 @@ public:
     // own instead.
     IRRewriter rewriter(&getContext());
     for (RocMlirElementwiseOp module :
-         llvm::make_early_inc_range(block.getOps<RocMlirElementwiseOp>()))
-      if (!claimed->contains(module) && !outlinesAlone(module)) {
-        rewriter.setInsertionPoint(module);
-        inlineRocMlirElementwise(module, rewriter);
+         llvm::make_early_inc_range(block.getOps<RocMlirElementwiseOp>())) {
+      if (claimed->contains(module) || outlinesAlone(module))
+        continue;
+      if (outlinesAlone(module, /*ignoreArgumentMoves=*/true)) {
+        module = peelArgumentTransposes(module, rewriter);
+        if (!module || outlinesAlone(module))
+          continue;
       }
+      rewriter.setInsertionPoint(module);
+      inlineRocMlirElementwise(module, rewriter);
+    }
 
     // The last anchor outlines first. Two kernels with the same ops therefore
     // take their suffixes in that order: the later kernel is _0.
@@ -1330,6 +1336,12 @@ public:
     SmallVector<RocMlirElementwiseOp> leftover(
         block.getOps<RocMlirElementwiseOp>());
     for (RocMlirElementwiseOp module : leftover) {
+      if (!outlinesAlone(module) &&
+          outlinesAlone(module, /*ignoreArgumentMoves=*/true)) {
+        module = peelArgumentTransposes(module, rewriter);
+        if (!module)
+          continue;
+      }
       if (!outlinesAlone(module)) {
         rewriter.setInsertionPoint(module);
         inlineRocMlirElementwise(module, rewriter);
@@ -1430,7 +1442,23 @@ private:
   // to. rocMLIR's elementwise pipeline
   // cannot store a result that only transposes a kernel argument (through
   // reshapes) next to other results; such a module stays on the host.
-  bool outlinesAlone(RocMlirElementwiseOp module) const {
+  // A module result that only transposes a kernel argument (through
+  // reshapes).
+  static bool movesArgument(Value result) {
+    auto transpose = result.getDefiningOp<TransposeOp>();
+    if (!transpose)
+      return false;
+    Value source = transpose.getInput();
+    while (Operation *def = source.getDefiningOp()) {
+      if (!isTosaLowerableReshape(def))
+        return false;
+      source = def->getOperand(0);
+    }
+    return true;
+  }
+
+  bool outlinesAlone(RocMlirElementwiseOp module,
+                     bool ignoreArgumentMoves = false) const {
     if (!standaloneElementwise)
       return false;
     Block &body = module.getBody().front();
@@ -1449,21 +1477,51 @@ private:
     }
     if (launches < 2)
       return false;
-    auto movesArgument = [](Value result) {
-      auto transpose = result.getDefiningOp<TransposeOp>();
-      if (!transpose)
-        return false;
-      Value source = transpose.getInput();
+    auto yield = cast<YieldOp>(body.getTerminator());
+    return ignoreArgumentMoves || yield.getValues().size() == 1 ||
+           llvm::none_of(yield.getValues(), movesArgument);
+  }
+
+  // rocMLIR's elementwise pipeline cannot store a result that only transposes
+  // a kernel argument next to other results (outlinesAlone). Such a transpose
+  // is read outside the module anyway, so it runs as a HIP transpose, with the
+  // reshapes it reads through, and the remaining ops regroup to read its
+  // result. Returns the module that remains, the module itself when there is
+  // nothing to peel, or null when the remaining ops stay as HIP ops.
+  RocMlirElementwiseOp peelArgumentTransposes(RocMlirElementwiseOp module,
+                                              IRRewriter &rewriter) {
+    Block &body = module.getBody().front();
+    auto yield = cast<YieldOp>(body.getTerminator());
+    if (yield.getValues().size() < 2)
+      return module;
+    DenseSet<Operation *> peel;
+    for (Value result : yield.getValues()) {
+      if (!movesArgument(result))
+        continue;
+      SmallVector<Operation *> chain = {result.getDefiningOp()};
+      Value source = cast<TransposeOp>(chain.front()).getInput();
       while (Operation *def = source.getDefiningOp()) {
-        if (!isTosaLowerableReshape(def))
-          return false;
+        chain.push_back(def);
         source = def->getOperand(0);
       }
-      return true;
-    };
-    auto yield = cast<YieldOp>(body.getTerminator());
-    return yield.getValues().size() == 1 ||
-           llvm::none_of(yield.getValues(), movesArgument);
+      // A reshape that another module op also reads stays in the module, and
+      // so does the transpose above it.
+      if (llvm::any_of(llvm::drop_begin(chain),
+                       [](Operation *op) { return !op->hasOneUse(); }))
+        continue;
+      peel.insert_range(chain);
+    }
+    if (peel.empty())
+      return module;
+    SmallVector<Operation *> kept;
+    for (Operation &op : body.without_terminator())
+      if (!isa<tensor::EmptyOp>(op) && !peel.contains(&op))
+        kept.push_back(&op);
+    if (kept.empty())
+      return module;
+    rewriter.setInsertionPoint(module);
+    inlineRocMlirElementwise(module, rewriter);
+    return groupIntoRocMlirElementwise(kept, rewriter);
   }
 
   // rocMLIR tiles an elementwise kernel over its flattened output, so a
