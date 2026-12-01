@@ -136,6 +136,22 @@ static void testPolicyV3() {
   CHECK(order_is(p, {H, M}) && p.rule == "quantized",
         "MatMulNBits counts as quantized");
 
+  // Weights above 1 GiB: HIP first (swinv2-base-8x2048x3072, 2254 MiB, was
+  // killed by MIGraphX's save-on-failure). HRNetV2-W64 (488 MiB) stays
+  // MIGraphX first; quantized still wins over size.
+  auto big = graph({{"MatMul", 200}, {"Softmax", 24}});
+  big.weight_bytes = uint64_t{2254} << 20;
+  p = plan_backends(A, big, false);
+  CHECK(order_is(p, {H, M}) && p.rule == "large-weights",
+        "2254 MiB of weights: HIP first, MIGraphX fallback");
+  auto mid = cnn();
+  mid.weight_bytes = uint64_t{488} << 20;
+  CHECK(plan_backends(A, mid, false).rule == "default",
+        "488 MiB of weights: MIGraphX first");
+  big.op_counts["DequantizeLinear"] = 1;
+  CHECK(plan_backends(A, big, false).rule == "quantized",
+        "quantized rule is checked before the size rule");
+
   // No convolution at all (Elu/Add graph): MIGraphX first.
   p = plan_backends(A, graph({{"Add", 1}, {"Elu", 2}}), false);
   CHECK(order_is(p, {M, H}) && p.rule == "default", "no conv: MIGraphX first");

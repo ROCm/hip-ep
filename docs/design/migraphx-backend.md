@@ -85,6 +85,7 @@ Fixed outcomes, checked before the rule table:
 | Rule | Applies when | Order | Why |
 |---|---|---|---|
 | `quantized` | Any `QuantizeLinear`, `DequantizeLinear`, `DynamicQuantizeLinear`, `QLinearConv`, `QLinearMatMul`, `MatMulInteger`, `ConvInteger`, `MatMulNBits` | HIP, MIGraphX | hip-ep has tuned INT8/INT4 paths; MIGraphX quantized accuracy is not validated here |
+| `large-weights` | Constant initializers (weights) above `kLargeWeightBytes` = 1 GiB, sized from shapes and element types without reading external data | HIP, MIGraphX | When a MIGraphX compile pass fails, MIGraphX saves the whole program, weights included, to `/tmp/migraphx/<pass>.mxr` before throwing (`pass_manager.cpp`, no option to turn it off). On swinv2-base-8x2048x3072 (2254 MiB of weights) that save exhausted 30 GB and 62 GB Linux hosts and the process was killed before any fallback; HIP alone runs it in 2.1 GB. The largest model measured faster on MIGraphX had 488 MiB of weights |
 | `default` | Everything else | MIGraphX, HIP | MIGraphX measured faster at equal accuracy (below) |
 
 Evidence (Strix Halo gfx1151, Windows and Linux, cosine against ORT CPU equal
@@ -287,7 +288,7 @@ uses, so the MIGraphX runtime DLLs already in `gpu-test-package` match it.
 
 | Test | Needs GPU | Checks |
 |---|---|---|
-| `BackendRoutingUnitTest` (`test/runtime/test_backend_routing.cpp`) | No | Option parsing; every eligibility rule; every policy v3 rule and fixed outcome on op mixes of real models (ResNet, Swin, QDQ, MatMulNBits, GridSample) |
+| `BackendRoutingUnitTest` (`test/runtime/test_backend_routing.cpp`) | No | Option parsing; every eligibility rule; every policy v3 rule (including the 1 GiB weight boundary) and fixed outcome on op mixes of real models (ResNet, Swin, QDQ, MatMulNBits, GridSample) |
 | `MlirE2ETest.InvalidGpuBackendFailsSession` | No (mock) | A misspelt value fails session creation and names `gpu_backend` |
 | `MlirE2ETest.MigraphxWithoutPluginClaimsNothing` | No (mock) | `gpu_backend=migraphx` never falls back to HIP |
 | `MlirE2ETest.TwoLayerConvSession` | No (mock) | Default `auto` without the plugin still runs a convolution graph on HIP |

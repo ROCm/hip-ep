@@ -6,6 +6,7 @@
 // Whole-graph backend selection between the HIP compiler and the MIGraphX
 // library (docs/design/migraphx-backend.md). Pure logic with no ORT or HIP
 // dependency, so it is unit-tested without a GPU.
+#include <cstdint>
 #include <map>
 #include <optional>
 #include <string>
@@ -22,8 +23,16 @@ inline constexpr const char *kGpuBackendOption = "gpu_backend";
 // reproduced. A rule table (backend-routing.cpp) orders the eligible
 // backends per graph class; the first backend that compiles the whole graph
 // wins. v3: quantized graphs try HIP first, every other eligible graph
-// MIGraphX first (v2 sent only convolution-dominated graphs to MIGraphX).
+// MIGraphX first (v2 sent only convolution-dominated graphs to MIGraphX), and
+// graphs with more than kLargeWeightBytes of weights HIP first.
 inline constexpr int kRoutingPolicyVersion = 3;
+
+// Weights above this size go HIP first: when a MIGraphX compile pass fails,
+// MIGraphX saves the whole program, weights included, before throwing, and on
+// swinv2-base-8x2048x3072 (2.2 GiB of weights) that save exhausted 30 GB and
+// 62 GB Linux hosts (process killed, no fallback). The largest model measured
+// faster on MIGraphX had 0.5 GiB of weights.
+inline constexpr uint64_t kLargeWeightBytes = uint64_t{1} << 30;
 
 // Accepts "hip", "migraphx" and "auto"; anything else is nullopt.
 std::optional<GpuBackend> parse_gpu_backend(const std::string &value);
@@ -38,6 +47,9 @@ struct GraphSummary {
   // Every graph input/output is a tensor whose dims are all known.
   bool static_inputs = true;
   bool static_outputs = true;
+  // Total size of the constant initializers (weights), from their shapes and
+  // element types; external data is not read.
+  uint64_t weight_bytes = 0;
 
   size_t count(const char *op) const {
     auto it = op_counts.find(op);

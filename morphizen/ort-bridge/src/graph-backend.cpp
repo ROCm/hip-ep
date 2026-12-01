@@ -13,6 +13,39 @@
 
 namespace morphizen {
 
+namespace {
+// Bits per element, for sizing weights without reading them.
+uint64_t element_bits(ONNXTensorElementDataType type) {
+  switch (type) {
+  case ONNX_TENSOR_ELEMENT_DATA_TYPE_INT4:
+  case ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT4:
+    return 4;
+  case ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8:
+  case ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8:
+  case ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL:
+  case ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT8E4M3FN:
+  case ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT8E4M3FNUZ:
+  case ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT8E5M2:
+  case ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT8E5M2FNUZ:
+    return 8;
+  case ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT16:
+  case ONNX_TENSOR_ELEMENT_DATA_TYPE_INT16:
+  case ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16:
+  case ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16:
+    return 16;
+  case ONNX_TENSOR_ELEMENT_DATA_TYPE_DOUBLE:
+  case ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64:
+  case ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT64:
+  case ONNX_TENSOR_ELEMENT_DATA_TYPE_COMPLEX64:
+    return 64;
+  case ONNX_TENSOR_ELEMENT_DATA_TYPE_COMPLEX128:
+    return 128;
+  default: // float, int32, uint32, string pointers
+    return 32;
+  }
+}
+} // namespace
+
 RoutingGraph summarize_graph(const OrtGraphWrapper &graph_viewer) {
   Ort::ConstGraph graph{&graph_viewer.get()};
   RoutingGraph out;
@@ -43,6 +76,14 @@ RoutingGraph summarize_graph(const OrtGraphWrapper &graph_viewer) {
       out.summary.static_inputs = false;
   }
   out.summary.input_names = out.input_names;
+  for (const auto &vi : graph.GetInitializers()) {
+    auto type_info = vi.TypeInfo();
+    if (type_info.GetONNXType() != ONNX_TYPE_TENSOR)
+      continue;
+    auto info = type_info.GetTensorTypeAndShapeInfo();
+    out.summary.weight_bytes +=
+        element_bits(info.GetElementType()) * info.GetElementCount() / 8;
+  }
   for (const auto &vi : graph.GetOutputs()) {
     out.output_names.push_back(vi.GetName());
     if (!static_shape(vi))

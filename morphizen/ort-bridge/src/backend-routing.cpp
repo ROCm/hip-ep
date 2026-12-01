@@ -78,6 +78,10 @@ bool is_quantized(const GraphSummary &g) {
                        "MatMulInteger", "ConvInteger", "MatMulNBits"}) > 0;
 }
 
+bool has_large_weights(const GraphSummary &g) {
+  return g.weight_bytes > kLargeWeightBytes;
+}
+
 bool always(const GraphSummary &) { return true; }
 
 struct Rule {
@@ -100,6 +104,8 @@ struct Rule {
 constexpr Rule kAutoRules[] = {
     {"quantized", is_quantized, GpuBackend::Hip, GpuBackend::MIGraphX,
      "quantized ops; MIGraphX INT8 accuracy not validated"},
+    {"large-weights", has_large_weights, GpuBackend::Hip, GpuBackend::MIGraphX,
+     "weights above 1 GiB; a failed MIGraphX compile can exhaust host memory"},
     {"default", always, GpuBackend::MIGraphX, GpuBackend::Hip,
      "MIGraphX measured faster on non-quantized graphs"},
 };
