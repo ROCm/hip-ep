@@ -246,6 +246,7 @@ macro(compile_to_bitcode SOURCE_FILE OUTPUT_BC)
             ${CMAKE_CURRENT_SOURCE_DIR}/real/qmoe_expert_cache.h
             ${CMAKE_CURRENT_SOURCE_DIR}/real/kquant_contract.h
             ${CMAKE_SOURCE_DIR}/include/hip/kquant_abi.h
+            ${CMAKE_SOURCE_DIR}/include/hip/moe_route_abi.h
             ${CMAKE_SOURCE_DIR}/lib/Runtime/Kernels/include/hip_custom_kernels.h)
     else()
         list(APPEND COMPILE_FLAGS "-I" "${CMAKE_CURRENT_SOURCE_DIR}/mock")
@@ -547,11 +548,13 @@ if(NOT BUILD_MOCK_RUNTIME)
         compile_to_bitcode(real/gated_delta_net_ggml.cpp
                            runtime_gated_delta_net_ggml.bc)
         compile_to_bitcode(real/strided_gather.cpp runtime_strided_gather.bc)
+        compile_to_bitcode(real/moe_route.cpp runtime_moe_route.bc)
         list(APPEND RUNTIME_BC_MODULES
             ${CMAKE_CURRENT_BINARY_DIR}/runtime_kquant.bc
             ${CMAKE_CURRENT_BINARY_DIR}/runtime_token_major_gqa.bc
             ${CMAKE_CURRENT_BINARY_DIR}/runtime_gated_delta_net_ggml.bc
-            ${CMAKE_CURRENT_BINARY_DIR}/runtime_strided_gather.bc)
+            ${CMAKE_CURRENT_BINARY_DIR}/runtime_strided_gather.bc
+            ${CMAKE_CURRENT_BINARY_DIR}/runtime_moe_route.bc)
     endif()
     # Vendor-symbol stubs (see the compile_to_bitcode above) join runtime.bc only
     # when the vendor BLAS/DNN backends are disabled.
