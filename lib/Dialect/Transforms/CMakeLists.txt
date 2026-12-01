@@ -26,12 +26,14 @@ add_library(HipDialectTransforms STATIC
   # ones. Each is a .hpp/.cpp pair so that HipFusionTransform.cpp, which
   # instantiates the driver, only ever sees their populate declarations.
   fusion_pattern/linear_attention_group_fold.cpp
+  fusion_pattern/matmul_nbits_group.cpp
   fusion_pattern/patch_embed_conv_to_gemm.cpp
   fusion_pattern/batch_norm_fusion.cpp
   fusion_pattern/gelu_fusion.cpp
   fusion_pattern/runtime_shape.cpp
   fusion_pattern/swiglu_fusion.cpp
   fusion_pattern/scaled_masked_softmax_fusion.cpp
+  fusion_pattern/transpose_removal/transpose_removal.cpp
   AddHipContextArg.cpp
   AssignOpStateSlots.cpp
   BufferUtils.cpp
