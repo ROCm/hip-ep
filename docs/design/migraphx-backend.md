@@ -89,8 +89,9 @@ Fixed outcomes, checked before the rule table:
 | `default` | Everything else | MIGraphX, HIP | MIGraphX measured faster at equal accuracy (below) |
 
 Evidence (Strix Halo gfx1151, Windows and Linux, cosine against ORT CPU equal
-on both backends): MIGraphX was faster on every CNN (2x-5x: ResNet-50,
-MobileNetV2, EfficientNet, HRNet, YOLO, DeepLabV3, SSD, BEVFormer), every
+on both backends): MIGraphX was faster on every CNN (2x-5.5x: ResNet-50,
+MobileNetV2, EfficientNet, HRNet, YOLO, DeepLabV3, SSD, BEVFormer, the ten
+Topaz image models, ESRGAN), every
 transformer-style graph (CLIP 1.15x, SAM2 encoder 1.3x and decoder 2.5x,
 DETR 2.5x, Swin/SwinV2 1.4x-2.7x) and CenterPoint (3.3x, which has
 `GridSample`); HIP was faster only on simplebev (MIGraphX 0.6x). Policy v2
@@ -186,7 +187,19 @@ libhipgpu.so (EP)                                      hipep_migraphx.so (plugin
   libraries are not on the loader path), the MIGraphX path reports
   "unavailable" and `auto` keeps today's behaviour.
   `HIPDNN_EP_MIGRAPHX_PLUGIN_DIR` overrides the directory (tests use it to
-  load a mock plugin).
+  load a mock plugin). Loading is `dlopen` on Linux and `LoadLibraryW` on
+  Windows (`morphizen-utils` `Plugin::get`); the plugin's own dependency on
+  `libmigraphx_c.so` resolves through its `$ORIGIN` rpath.
+- **Windows DLL search.** In a pip install the package directory is not on
+  the DLL search path, and Windows does not search a DLL's own directory for
+  that DLL's imports. The EP therefore loads, from its own directory and with
+  `LOAD_WITH_ALTERED_SEARCH_PATH`: the plugin (so `migraphx_c.dll` resolves),
+  `migraphx_gpu.dll` (MIGraphX loads its GPU target by bare name at compile
+  time; without the preload: `Error loading DLL: migraphx_gpu.dll (126)`), and,
+  in the HIP path's JIT (`LlvmIrJit.cpp`), `hipblaslt.dll` (it imports
+  `tensilelite-host.dll`; without this: `Symbols not found: [ hipblasLtCreate,
+  ... ]` for every hipBLASLt model in a wheel install). Each library is tried
+  next to the EP first, then by bare name, so PATH-based setups keep working.
 - **C ABI** (`morphizen/ort-bridge/src/migraphx-plugin-abi.hpp`,
   `HIPEP_MGX_PLUGIN_ABI_VERSION 1`): compile, output count, output shape, run,
   release. No MIGraphX or ORT type crosses it. Errors are returned as an int
@@ -227,8 +240,16 @@ needs `find_package(migraphx)`. With the option off nothing about the build
 changes; `libhipgpu` never links MIGraphX either way.
 
 Windows CI (`windows-build-real.yml`) builds the plugin against the
-`migraphx_windows` SDK from `cmake/deps.txt`, the same SDK the amdgpu-ep build
-uses, so the MIGraphX runtime DLLs already in `gpu-test-package` match it.
+`migraphx_windows` SDK from `cmake/deps.txt` (`-Dmigraphx_DIR=<sdk>/lib/cmake/migraphx`),
+the same SDK the amdgpu-ep build uses, so the MIGraphX runtime DLLs already in
+`gpu-test-package` match it.
+
+Linux has no pinned SDK yet. The plugin was built and verified against the
+`migraphx_libs 2.18.0+rocm10.1.0` wheel (headers, CMake package and
+`libmigraphx*.so`), whose HIP runtime is TheRock 10.1.0's `libamdhip64.so.7`,
+the same one hip-ep uses. The MIGraphX and HIP runtimes must come from the same
+ROCm release; a mismatch fails inside `migraphx::make_target("gpu")`. At run
+time `libmigraphx*.so` must be on the loader path or next to the plugin.
 
 ## 6. Decisions and deviations from the execution plan
 
@@ -246,9 +267,11 @@ uses, so the MIGraphX runtime DLLs already in `gpu-test-package` match it.
 
 - **GPU validation.** Strix Halo (gfx1151) only: Windows through CI (section
   8) and Jenkins `daily_hip_ep_onnx`; Linux through Jenkins and direct runs on
-  the team's Strix Halo hosts (the Linux plugin builds against
-  `migraphx_libs 2.18.0+rocm10.1.0`, which shares TheRock 10.1.0's
-  `libamdhip64.so.7` with hip-ep). MI300 and multi-GPU are not run.
+  the team's Strix Halo hosts. Strix Point (gfx1150) and Krackan (gfx1152) are
+  not run. The routing rules do not look at the GPU model yet.
+- **LLMs** do not reach MIGraphX: KV-cache ops or `past_*` inputs and symbolic
+  sequence lengths make them ineligible, and INT4 weights or more than 1 GiB of
+  weights put HIP first. No LLM was measured on MIGraphX.
 - **MIGraphX compile failures.** Three of the Jenkins vision models do not
   compile in MIGraphX itself (`bevformer-tiny-temporal-sim`: `simplify_reshapes:
   vector too long`; the two 8x Swin-v2 models: `BROADCAST: (target rank 6 -
@@ -258,14 +281,24 @@ uses, so the MIGraphX runtime DLLs already in `gpu-test-package` match it.
   neither backend (HIP has no Elu/Loop support).
 - **MIGraphX error text.** The C API reports only "Failed to call function";
   MIGraphX prints the cause to stderr, which the plugin does not capture.
-- **Session memory.** After the stream fix, 15 SqueezeNet MIGraphX session
-  create/run/destroy cycles stay within about 1870-1990 MiB of process memory
-  with no upward trend, like the umbrella EP's standalone MIGraphX; plugin-only
-  compile/run/release is flat. A longer soak has not been run.
+- **Session memory.** 15 SqueezeNet create/run/destroy cycles: Windows HIP
+  -0.1 MiB per cycle, MIGraphX +2.4 MiB per cycle with no trend (the umbrella
+  EP's standalone MIGraphX: +4.7); Linux HIP flat, MIGraphX one warm-up step
+  (4860 -> 5898 MiB) then shrinking increments settling near 6134 MiB, the same
+  pattern as the plugin alone, i.e. MIGraphX's own caching. A longer soak has
+  not been run.
+- **Host memory during MIGraphX compile.** Even a successful compile can need
+  much host memory on large activations (swinv2-base-2048x3072, 469 MiB of
+  weights: 12.4 GB peak against HIP's ~2 GB). The 1 GiB `large-weights` rule
+  only covers the failed-pass program save.
+- **Per-run overhead.** Binding and the stream synchronization add a fixed
+  cost: within 5% of standalone MIGraphX above 1 ms, but on the sub-0.2 ms
+  Topaz gclc models the latency is about twice the standalone time.
 - **fp16 precision.** On fp16 CNNs MIGraphX is less precise than HIP against
   ORT CPU (ResNet-50 fp16 cosine 0.999902 vs 1.000000), still above the 0.999
   gate.
-- **Device selection.** Both backends still use HIP device 0.
+- **Device selection.** Both backends still use HIP device 0, so nonzero-device
+  and multi-GPU behaviour (MI300-class hosts) is not covered.
 - **Dynamic shapes**, quantization options, `.mxr` caching.
 - **Accuracy and performance gates.** CI gates MIGraphX cosine >= 0.999
   against ORT CPU on its CNNs; the planned `allclose(atol=1e-3, rtol=1e-3)` and
@@ -278,8 +311,13 @@ uses, so the MIGraphX runtime DLLs already in `gpu-test-package` match it.
   to load: `auto` stays on HIP and `migraphx` claims nothing. CI checks the
   two-wheel install. The Linux wheel and a Linux CI build of the plugin are
   not done.
-- **Coexistence** of the HIP and MIGraphX runtimes (LLVM, COMGR) in one process
-  is checked on Windows by the CI step in section 8; Linux is not yet checked.
+- **Coexistence** of the HIP and MIGraphX runtimes in one process is checked
+  on Windows by the CI step in section 8 and was checked by hand on Linux:
+  with `LD_DEBUG=libs`, `libamdhip64`, `libamd_comgr`, `libhiprtc`,
+  `libhsa-runtime64`, `libhipblaslt`, the shared `libLLVM.so` and
+  `libmigraphx*.so` are each initialised once from one path, and `libhipgpu.so`
+  exports only `CreateEpFactories` / `ReleaseEpFactory` (its LLVM/MLIR is
+  linked privately). There is no Linux CI job for this yet.
 - **Unbound outputs.** When MIGraphX creates no `#output_N` parameter for an
   output, the compile is rejected (output count mismatch) instead of copying
   the returned argument as the umbrella EP does.
@@ -292,9 +330,10 @@ uses, so the MIGraphX runtime DLLs already in `gpu-test-package` match it.
 | `MlirE2ETest.InvalidGpuBackendFailsSession` | No (mock) | A misspelt value fails session creation and names `gpu_backend` |
 | `MlirE2ETest.MigraphxWithoutPluginClaimsNothing` | No (mock) | `gpu_backend=migraphx` never falls back to HIP |
 | `MlirE2ETest.TwoLayerConvSession` | No (mock) | Default `auto` without the plugin still runs a convolution graph on HIP |
-| CI step "Run MIGraphX backend smoke test (GPU)" (`windows-gpu-test.yml`) | Yes (Strix Halo runner) | `two_layer_conv` (`gpu_backend=migraphx`) and `elu_two_io` (`auto`) must log `backend=migraphx`; ONNX Model Zoo ResNet-50, MobileNetV2, SqueezeNet 1.1 and EfficientNet-Lite4 (batch fixed to 1 by `fetch_migraphx_cnn_models.py`) run on MIGraphX and on HIP. Each is compared with ORT CPU (cosine, max abs, top-1) and timed (P50). Fails when a MIGraphX cosine is below 0.999 |
+| CI step "Run MIGraphX backend smoke test (GPU)" (`windows-gpu-test.yml`) | Yes (Strix Halo runner) | `two_layer_conv` (`gpu_backend=migraphx`) and `elu_two_io` (`auto`) must log `backend=migraphx`; every case must also log the first-run line naming the expected backend with all inputs in GPU memory (`migraphx_ci_helpers.ps1`); ONNX Model Zoo ResNet-50, MobileNetV2, SqueezeNet 1.1 and EfficientNet-Lite4 (batch fixed to 1 by `fetch_migraphx_cnn_models.py`) run on MIGraphX and on HIP. Each is compared with ORT CPU (cosine, max abs, top-1) and timed (P50). Fails when a MIGraphX cosine is below 0.999 |
 | CI step "Run Physical AI stand-in models (GPU)" (`fetch_physical_ai_standins.py`, cached in the runner workspace) | Yes (Strix Halo runner) | Public stand-ins for the AIESW-51526 list (EfficientNetV2-S, HRNet-W64, YOLOv10n, CLIP ViT-B/16 vision, DeepLabV3-MobileViT, SAM2.1 hiera-tiny encoder with external `.onnx_data` weights) with `auto`, `migraphx` and `hip` against ORT CPU; reports the rule, backend, cosine and P50. YOLOv10n gets a real image (`bus.jpg`) and is compared by detections (`compare_detections.py`: same class, IoU >= 0.9, score within 0.01), because its top-300 output rows are score-ordered and near-tied rows reorder under any rounding difference (CPU against CPU with 1e-6 input noise: raw cosine 0.954). Gate: `auto` runs and matches ORT CPU; the step does not fail the job |
 | CI step "Run MIGraphX + HIP coexistence check (Python)" (`migraphx_coexistence_check.py`) | Yes (Strix Halo runner) | A `hip` and a `migraphx` session of ResNet-50 in one process, run alternately, both cosine >= 0.999 against ORT CPU; repeated MIGraphX session create/run/destroy with process memory reported |
+| CI step "Run MIGraphX from the Python wheel" | Yes (Strix Halo runner) | Fresh venv with only the `onnxruntime_ep_hip` and `onnxruntime_ep_amdgpu` wheels (gpu-test-package not on PATH): checks `hipgpu.dll`, `hipep_migraphx.dll` and `migraphx_c.dll` in the package directory, then HIP and MIGraphX ResNet-50 sessions in one process and fp16 ResNet-50 accuracy |
 | `MigraphxMockE2ETest` (`backend-mlir-compiler/test/test_e2e_migraphx_mock.cpp`) | No (mock runtime + mock plugin) | `HIPDNN_EP_GPU_BACKEND` selection, override by the provider option, invalid value; whole-graph claim and input/output binding; `auto` sends non-quantized graphs to MIGraphX first and falls back to HIP when MIGraphX fails, keeps a quantized graph on HIP and uses MIGraphX when HIP cannot compile it, stays on HIP with EPContext; the first-run log names the backend; `hip` never uses MIGraphX; each eligibility rule on a real ORT graph; in-memory sessions; CPU fallback unchanged; compile failure, output-count mismatch, run failure, EPContext rejection |
 
 `MigraphxMockE2ETest` loads `mock_migraphx_plugin.cpp`, which implements the
