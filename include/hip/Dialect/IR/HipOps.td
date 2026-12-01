@@ -7087,6 +7087,114 @@ def Hip_KQuantSwigluQ8_1Op : Hip_DpsOp_AutoReifyInfer<"kquant_swiglu_q8_1"> {
   let hasVerifier = 1;
 }
 
+def Hip_KQuantMulMatIdQ8_1Op :
+    Hip_DpsOp_AutoReifyInfer<"kquant_mul_mat_id_q8_1"> {
+  let summary = "Expert-indexed K-quant products of Q8_1 activations";
+  let description = [{
+    A mixture of experts' products: `packed_weights` holds `expert_count`
+    matrices `[N, K]` of one format one after another (`[E, N, K]`), and
+    `expert_ids` `[1, 1, T, S]` (i32) chooses an expert per route of each
+    token. Route `s` of token `t` multiplies Q8_1 activation row
+    `(t, s % R)` of `quantized_activation` `[1, T, R, (K / 32) * 36]` by
+    its expert's matrix into F32 `output` `[1, T, S, N]`; `S` is a multiple
+    of `R` (one activation for every route, or one for each). An expert id
+    out of range sets the runtime's error flag.
+
+    Example:
+    ```mlir
+    hip.kquant_mul_mat_id_q8_1(%ctx)
+        ins(%q, %w, %ids : memref<1x4x1x576xui8, 1>,
+            memref<9437184xui8, 1>, memref<1x1x4x8xi32, 1>)
+        outs(%y : memref<1x4x8x768xf32, 1>)
+        {K = 2048 : i64, N = 768 : i64, expert_count = 128 : i64,
+         format = "q4_k"}
+    ```
+  }];
+  let arguments = (ins
+    Hip_ContextType:$ctx,
+    Hip_TensorOrMemRef:$quantized_activation,
+    Hip_TensorOrMemRef:$packed_weights,
+    Hip_TensorOrMemRef:$expert_ids,
+    Hip_TensorOrMemRef:$output,
+    I64Attr:$K,
+    I64Attr:$N,
+    I64Attr:$expert_count,
+    StrAttr:$format
+  );
+  let assemblyFormat = [{
+    `(` $ctx `)` `ins` `(` $quantized_activation `,` $packed_weights `,`
+    $expert_ids `:` type($quantized_activation) `,` type($packed_weights) `,`
+    type($expert_ids) `)` `outs` `(` $output `:` type($output) `)`
+    attr-dict (`:` type($result_tensors)^)?
+  }];
+  let hasVerifier = 1;
+}
+
+def Hip_KQuantMulMatIdSwigluQ8_1Op :
+    Hip_DpsOp_AutoReifyInfer<"kquant_mul_mat_id_swiglu_q8_1"> {
+  let summary = "Expert-indexed gate and up K-quant projections, SwiGLU";
+  let description = [{
+    `hip.kquant_mul_mat_id_q8_1` by an expert's gate and up matrices
+    (`gate_weights`, `up_weights`, each `[E, N, K]` of "q4_k" or "q6_k") of
+    the same route, returning `(gate * sigmoid(gate)) * up` as F32
+    `[1, T, S, N]`: an expert feed-forward block's first half in one call.
+  }];
+  let arguments = (ins
+    Hip_ContextType:$ctx,
+    Hip_TensorOrMemRef:$quantized_activation,
+    Hip_TensorOrMemRef:$gate_weights,
+    Hip_TensorOrMemRef:$up_weights,
+    Hip_TensorOrMemRef:$expert_ids,
+    Hip_TensorOrMemRef:$output,
+    I64Attr:$K,
+    I64Attr:$N,
+    I64Attr:$expert_count,
+    StrAttr:$gate_format,
+    StrAttr:$up_format
+  );
+  let assemblyFormat = [{
+    `(` $ctx `)` `ins` `(` $quantized_activation `,` $gate_weights `,`
+    $up_weights `,` $expert_ids `:` type($quantized_activation) `,`
+    type($gate_weights) `,` type($up_weights) `,` type($expert_ids) `)`
+    `outs` `(` $output `:` type($output) `)`
+    attr-dict (`:` type($result_tensors)^)?
+  }];
+  let hasVerifier = 1;
+}
+
+def Hip_KQuantMulMatIdWeightedSumQ8_1Op :
+    Hip_DpsOp_AutoReifyInfer<"kquant_mul_mat_id_weighted_sum_q8_1"> {
+  let summary = "Expert-indexed K-quant projections summed by route weights";
+  let description = [{
+    Each token's routes (`quantized_activation` `[1, T, S, (K / 32) * 36]`,
+    a row per route) by their experts' matrices (`[E, N, K]`), each times its
+    `route_weights` `[1, 1, T, S]` (f32), added in route order into F32
+    `output` `[1, 1, T, N]`: an expert feed-forward block's second half and
+    the experts' combination in one call. The order of the additions is part
+    of the operation: it is GGML's.
+  }];
+  let arguments = (ins
+    Hip_ContextType:$ctx,
+    Hip_TensorOrMemRef:$quantized_activation,
+    Hip_TensorOrMemRef:$packed_weights,
+    Hip_TensorOrMemRef:$expert_ids,
+    Hip_TensorOrMemRef:$route_weights,
+    Hip_TensorOrMemRef:$output,
+    I64Attr:$K,
+    I64Attr:$N,
+    I64Attr:$expert_count,
+    StrAttr:$format
+  );
+  let assemblyFormat = [{
+    `(` $ctx `)` `ins` `(` $quantized_activation `,` $packed_weights `,`
+    $expert_ids `,` $route_weights `:` type($quantized_activation) `,`
+    type($packed_weights) `,` type($expert_ids) `,` type($route_weights) `)`
+    `outs` `(` $output `:` type($output) `)`
+    attr-dict (`:` type($result_tensors)^)?
+  }];
+  let hasVerifier = 1;
+}
+
 def Hip_TokenMajorGqaOp : Hip_DpsOp_AutoReifyInfer<"token_major_gqa"> {
   let summary = "Grouped-query attention over a cached token-major KV state";
   let description = [{

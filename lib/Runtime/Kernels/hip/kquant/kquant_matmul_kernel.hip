@@ -1348,6 +1348,112 @@ int launchPrepared(void *stream, const void *quantizedActivation,
       deviceInfo.defaultMmvqThreads);
 }
 
+//===----------------------------------------------------------------------===//
+// A mixture of experts' products (GGML's MUL_MAT_ID): each routed row of a
+// token by the matrix of the expert its route chose, one output column a lane
+// group. Expert ids out of range set the device error flag and a NaN output.
+//===----------------------------------------------------------------------===//
+
+/// A sum over `Lanes` lanes (0: the whole wave).
+template <int Lanes> __device__ __forceinline__ float laneGroupSum(float value) {
+  const int lanes = Lanes ? Lanes : warpSize;
+  for (int offset = lanes / 2; offset > 0; offset >>= 1)
+    value += __shfl_xor(value, offset, lanes);
+  return value;
+}
+
+// Lanes per output column for routed rows: the whole wave (0), 16 or 8,
+// whichever leaves the fewest lane slots idle over K's Q8_1 groups, preferring
+// the wider split. It depends on K alone, so the routed kernels agree.
+int mulMatIdLanes(int64_t K, int waveSize) {
+  const int64_t groups = K / kQ8BlockElements;
+  const auto slots = [groups](int64_t lanes) {
+    return (groups + lanes - 1) / lanes * lanes;
+  };
+  int best = 0;
+  int64_t bestSlots = slots(waveSize);
+  for (int lanes : {16, 8}) {
+    if (lanes < waveSize && slots(lanes) < bestSlots) {
+      best = lanes;
+      bestSlots = slots(lanes);
+    }
+  }
+  return best;
+}
+
+// Runs Launch with the Lanes template argument for `lanes`.
+template <typename Launch> int withMulMatIdLanes(int lanes, Launch &&launch) {
+  switch (lanes) {
+  case 8:
+    return launch(std::integral_constant<int, 8>{});
+  case 16:
+    return launch(std::integral_constant<int, 16>{});
+  default:
+    return launch(std::integral_constant<int, 0>{});
+  }
+}
+
+/// The grid of `taskCount` lane groups of `lanes` (0: a wave) in blocks of
+/// `threads`, or 0 when it does not fit.
+int64_t laneGroupGrid(int64_t taskCount, int threads, int lanes, int waveSize) {
+  const int tasksPerBlock = threads / (lanes ? lanes : waveSize);
+  const int64_t grid =
+      taskCount / tasksPerBlock + (taskCount % tasksPerBlock != 0);
+  return grid > static_cast<int64_t>(std::numeric_limits<unsigned>::max())
+             ? 0
+             : grid;
+}
+
+/// Many tokens (a prompt's) give each lane group two output columns, which
+/// reads each activation block once for both.
+bool useWideExpertOutputTile(int64_t tokenCount, int64_t N,
+                             const DeviceLaunchInfo &device) {
+  return tokenCount >= 128 && N >= 2 && device.waveSize == 32 &&
+         device.defaultMmvqThreads == kGfx1151MmvqThreads;
+}
+
+/// Whether `pointer` is aligned for `formatId`'s blocks.
+bool alignedForFormat(const void *pointer, int formatId) {
+  const uintptr_t address = reinterpret_cast<uintptr_t>(pointer);
+  switch (formatId) {
+  case HIP_KQUANT_FORMAT_Q4_K:
+    return address % alignof(Q4KBlock) == 0;
+  case HIP_KQUANT_FORMAT_Q5_K:
+    return address % alignof(Q5KBlock) == 0;
+  case HIP_KQUANT_FORMAT_Q6_K:
+    return address % alignof(Q6KBlock) == 0;
+  default:
+    return false;
+  }
+}
+
+/// What the routed entry points check of their operands: positive sizes
+/// whose products fit, whole blocks along K, aligned tensors.
+bool validRoutedShape(int64_t tokenCount, int64_t activationRoutes,
+                      int64_t selectedExperts, int64_t expertCount, int64_t N,
+                      int64_t K, int64_t blockElements) {
+  return tokenCount > 0 && activationRoutes > 0 && selectedExperts > 0 &&
+         expertCount > 0 && N > 0 && K > 0 && blockElements > 0 &&
+         K % blockElements == 0 && selectedExperts % activationRoutes == 0 &&
+         positiveProductFits(tokenCount, selectedExperts) &&
+         positiveProductFits(tokenCount * selectedExperts, N) &&
+         positiveProductFits(tokenCount * selectedExperts,
+                             K / kQ8BlockElements) &&
+         positiveProductFits(expertCount, N) &&
+         positiveProductFits(expertCount * N, K / blockElements);
+}
+
+bool alignedRoutedTensors(const void *quantizedActivations,
+                          const int32_t *expertIds, const float *output,
+                          const void *deviceErrorFlag) {
+  return reinterpret_cast<uintptr_t>(quantizedActivations) %
+                 alignof(Q8_1Block) ==
+             0 &&
+         reinterpret_cast<uintptr_t>(expertIds) % alignof(int32_t) == 0 &&
+         reinterpret_cast<uintptr_t>(output) % alignof(float) == 0 &&
+         reinterpret_cast<uintptr_t>(deviceErrorFlag) % alignof(int) == 0;
+}
+
 } // namespace
 
 extern "C" int hip_quantize_q8_1(void *stream, const float *activation,

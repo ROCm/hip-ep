@@ -153,6 +153,12 @@ inline constexpr const char *kWrapSkipRmsNormQ8_1 = "wrap_skip_rms_norm_q8_1";
 inline constexpr const char *kWrapKQuantMatmul = "wrap_kquant_matmul";
 inline constexpr const char *kWrapKQuantMatmulQ8_1 = "wrap_kquant_matmul_q8_1";
 inline constexpr const char *kWrapKQuantSwigluQ8_1 = "wrap_kquant_swiglu_q8_1";
+inline constexpr const char *kWrapKQuantMulMatIdQ8_1 =
+    "wrap_kquant_mul_mat_id_q8_1";
+inline constexpr const char *kWrapKQuantMulMatIdSwigluQ8_1 =
+    "wrap_kquant_mul_mat_id_swiglu_q8_1";
+inline constexpr const char *kWrapKQuantMulMatIdWeightedSumQ8_1 =
+    "wrap_kquant_mul_mat_id_weighted_sum_q8_1";
 inline constexpr const char *kWrapTokenMajorGqa = "wrap_token_major_gqa";
 inline constexpr const char *kWrapDynamicSparseAttention =
     "wrap_dynamic_sparse_attention";
