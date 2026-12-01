@@ -370,6 +370,15 @@
 "_ZN12_GLOBAL__N_116bias_gelu_kernelIdEEvPKT_S3_PS1_xx":[15,0,0,16,423,0,0],
 "_ZN12_GLOBAL__N_116bias_gelu_kernelIfEEvPKT_S3_PS1_xx":[12,0,0,16,254,0,0]
 },
+"moe_route_kernel":{
+"_ZN12_GLOBAL__N_114moeRouteKernelILi16EEEvPKfPfPiiiiNS_11RouteConfigE":[77,0,0,12,2266,0,0],
+"_ZN12_GLOBAL__N_114moeRouteKernelILi18EEEvPKfPfPiiiiNS_11RouteConfigE":[99,0,0,9,2498,0,0],
+"_ZN12_GLOBAL__N_114moeRouteKernelILi1EEEvPKfPfPiiiiNS_11RouteConfigE":[20,0,0,16,532,0,0],
+"_ZN12_GLOBAL__N_114moeRouteKernelILi2EEEvPKfPfPiiiiNS_11RouteConfigE":[22,0,0,16,640,0,0],
+"_ZN12_GLOBAL__N_114moeRouteKernelILi4EEEvPKfPfPiiiiNS_11RouteConfigE":[28,0,0,16,886,0,0],
+"_ZN12_GLOBAL__N_114moeRouteKernelILi8EEEvPKfPfPiiiiNS_11RouteConfigE":[45,0,0,16,1347,0,0],
+"_ZN12_GLOBAL__N_114moeRouteKernelILi9EEEvPKfPfPiiiiNS_11RouteConfigE":[49,0,0,16,1446,0,0]
+},
 "token_major_gqa_tile":{
 "_ZN15token_major_gqa12_GLOBAL__N_117tileCombineKernelILi112EEEvPKfPK15HIP_vector_typeIfLj2EEPfNS0_9KeyExtentEiii":[35,0,0,16,542,8,76],
 "_ZN15token_major_gqa12_GLOBAL__N_117tileCombineKernelILi128EEEvPKfPK15HIP_vector_typeIfLj2EEPfNS0_9KeyExtentEiii":[35,0,0,16,535,8,76],
