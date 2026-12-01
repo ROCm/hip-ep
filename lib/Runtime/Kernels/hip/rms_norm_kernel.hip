@@ -62,34 +62,10 @@ __device__ inline float rms_block_sum(float partial, float *s_reduce) {
   return s_reduce[0];
 }
 
-// Block-wide sum by waves: each wave's by shuffles, then the waves' by the
-// first wave. Every thread gets the total. s_reduce holds a sum a wave.
-__device__ inline float rms_block_sum_waves(float partial, float *s_reduce) {
-  for (int offset = warpSize / 2; offset > 0; offset >>= 1)
-    partial += __shfl_down(partial, offset);
-  const int lane = threadIdx.x % warpSize;
-  const int wave = threadIdx.x / warpSize;
-  if (lane == 0)
-    s_reduce[wave] = partial;
-  __syncthreads();
-  if (wave == 0) {
-    float total = lane < static_cast<int>(blockDim.x / warpSize)
-                      ? s_reduce[lane]
-                      : 0.0f;
-    for (int offset = warpSize / 2; offset > 0; offset >>= 1)
-      total += __shfl_down(total, offset);
-    if (lane == 0)
-      s_reduce[0] = total;
-  }
-  __syncthreads();
-  return s_reduce[0];
-}
-
-// One block per row. blockDim.x == BlockSize; a block wider than
-// kRmsNormBlockSize sums by waves.
+// One block per row. blockDim.x == kRmsNormBlockSize.
 // VEC2 requires norm_size % 2 == 0 and 4-byte aligned rows; the launcher
 // guarantees both before selecting this instantiation.
-template <typename T, bool VEC2, int BlockSize = kRmsNormBlockSize>
+template <typename T, bool VEC2>
 __global__ void hip_rms_norm_kernel(const T *__restrict__ input,
                                     const T *__restrict__ scale,
                                     T *__restrict__ output, int64_t outer,
@@ -106,7 +82,7 @@ __global__ void hip_rms_norm_kernel(const T *__restrict__ input,
   // makes the group the fastest-varying leading dim -- hence r % scale_rows.
   const T *g_row = scale + (row % scale_rows) * norm_size;
 
-  __shared__ float s_reduce[BlockSize];
+  __shared__ float s_reduce[kRmsNormBlockSize];
   __shared__ float s_inv_rms;
 
   float local_sumsq = 0.0f;
@@ -125,9 +101,7 @@ __global__ void hip_rms_norm_kernel(const T *__restrict__ input,
     }
   }
 
-  float sumsq = BlockSize == kRmsNormBlockSize
-                    ? rms_block_sum(local_sumsq, s_reduce)
-                    : rms_block_sum_waves(local_sumsq, s_reduce);
+  float sumsq = rms_block_sum(local_sumsq, s_reduce);
   if (threadIdx.x == 0)
     s_inv_rms = rsqrtf(sumsq / static_cast<float>(norm_size) + epsilon);
   __syncthreads();
@@ -504,25 +478,11 @@ extern "C" int hip_rms_norm(void *stream, const void *input, const void *scale,
                          scale_rows, epsilon);
     }
   } else if (hip_dtype == HIP_DTYPE_FLOAT32) {
-    // A few wide rows (a decode step's hidden state) leave the device idle
-    // but for their blocks: four times the threads read a row in a quarter
-    // of the turns.
-    constexpr int64_t kFewRows = 64;
-    constexpr int kWideBlockSize = 4 * kRmsNormBlockSize;
-    if (outer <= kFewRows && norm_size >= 2 * kWideBlockSize) {
-      hipLaunchKernelGGL(
-          HIP_KERNEL_NAME(hip_rms_norm_kernel<float, false, kWideBlockSize>),
-          grid, dim3(kWideBlockSize), 0, hip_stream,
-          static_cast<const float *>(input), static_cast<const float *>(scale),
-          static_cast<float *>(output), outer, norm_size, scale_rows, epsilon);
-    } else {
-      hipLaunchKernelGGL(HIP_KERNEL_NAME(hip_rms_norm_kernel<float, false>),
-                         grid, block, 0, hip_stream,
-                         static_cast<const float *>(input),
-                         static_cast<const float *>(scale),
-                         static_cast<float *>(output), outer, norm_size,
-                         scale_rows, epsilon);
-    }
+    hipLaunchKernelGGL(HIP_KERNEL_NAME(hip_rms_norm_kernel<float, false>), grid,
+                       block, 0, hip_stream, static_cast<const float *>(input),
+                       static_cast<const float *>(scale),
+                       static_cast<float *>(output), outer, norm_size,
+                       scale_rows, epsilon);
   } else {
     fprintf(stderr, "[custom_kernels] hip_rms_norm: unsupported dtype=%d\n",
             hip_dtype);
