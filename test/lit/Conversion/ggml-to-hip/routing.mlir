@@ -9,6 +9,10 @@
 // RUN: hip-mlir-opt %t/gate.mlir --hip-add-context-arg --convert-ggml-to-hip | FileCheck %s --check-prefix=GATE
 // RUN: not hip-mlir-opt %t/partial-repeat.mlir --hip-add-context-arg --convert-ggml-to-hip 2>&1 | FileCheck %s --check-prefix=PARTIAL-REPEAT
 // RUN: not hip-mlir-opt %t/masked.mlir --hip-add-context-arg --convert-ggml-to-hip 2>&1 | FileCheck %s --check-prefix=MASKED
+// RUN: hip-mlir-opt %t/argsort.mlir --hip-add-context-arg --convert-ggml-to-hip | FileCheck %s --check-prefix=ARGSORT
+// RUN: not hip-mlir-opt %t/long-argsort.mlir --hip-add-context-arg --convert-ggml-to-hip 2>&1 | FileCheck %s --check-prefix=LONG-ARGSORT
+// RUN: not hip-mlir-opt %t/wide-prefix.mlir --hip-add-context-arg --convert-ggml-to-hip 2>&1 | FileCheck %s --check-prefix=WIDE-PREFIX
+// RUN: not hip-mlir-opt %t/wide-top-k.mlir --hip-add-context-arg --convert-ggml-to-hip 2>&1 | FileCheck %s --check-prefix=WIDE-TOP-K
 
 // A mixture of experts' routing, as llama.cpp builds it: the router's
 // probabilities, the indices of the two largest (a descending sort's prefix),
@@ -175,4 +179,63 @@ func.func @partial_repeat(%x: tensor<3x4x1x16xf32>, %w: tensor<3x1x8x16xf32>)
     ggml.contiguous = true, ggml.nb = [4, 32, 32, 128], ggml.ne = [8, 1, 4, 3]
   } : (tensor<3x1x8x16xf32>, tensor<3x4x1x16xf32>) -> tensor<3x4x1x8xf32>
   return %y : tensor<3x4x1x8xf32>
+}
+
+// A sort read whole is hip.top_k of the whole row, which selects a row of at
+// most 32 in one pass.
+
+// ARGSORT-LABEL: func.func @argsort(
+// ARGSORT: %[[SORT:.*]]:2 = hip.top_k
+// ARGSORT-SAME: {axis = 3 : i64} : tensor<1x1x4x8xf32>, tensor<1x1x4x8xi64>
+// ARGSORT: hip.cast
+// ARGSORT-SAME: ins(%[[SORT]]#1
+// ARGSORT-NOT: ggml.
+
+//--- argsort.mlir
+func.func @argsort(%probs: tensor<1x1x4x8xf32>) -> tensor<1x1x4x8xi32> {
+  %sorted = "ggml.argsort"(%probs) <{order = #ggml.sort_order<descending>}> {
+    ggml.contiguous = true, ggml.nb = [4, 32, 128, 128], ggml.ne = [8, 4, 1, 1]
+  } : (tensor<1x1x4x8xf32>) -> tensor<1x1x4x8xi32>
+  return %sorted : tensor<1x1x4x8xi32>
+}
+
+// A row of 33 to 256 would take hip.top_k's kernel of one thread per row:
+// such a sort is left to ggml-hip, whether it is read whole or for a prefix
+// wider than 32 that is not of a long row.
+
+// LONG-ARGSORT: 'ggml.argsort' op HIP sorts a static row of at most 32 or more than 256 elements
+
+//--- long-argsort.mlir
+func.func @long_argsort(%probs: tensor<1x1x4x64xf32>) -> tensor<1x1x4x64xi32> {
+  %sorted = "ggml.argsort"(%probs) <{order = #ggml.sort_order<descending>}> {
+    ggml.contiguous = true, ggml.nb = [4, 256, 1024, 1024], ggml.ne = [64, 4, 1, 1]
+  } : (tensor<1x1x4x64xf32>) -> tensor<1x1x4x64xi32>
+  return %sorted : tensor<1x1x4x64xi32>
+}
+
+// WIDE-PREFIX: 'ggml.argsort' op HIP sorts a static row of at most 32 or more than 256 elements
+
+//--- wide-prefix.mlir
+func.func @wide_prefix(%probs: tensor<1x1x4x64xf32>) -> tensor<1x1x4x40xi32> {
+  %sorted = "ggml.argsort"(%probs) <{order = #ggml.sort_order<descending>}> {
+    ggml.contiguous = true, ggml.nb = [4, 256, 1024, 1024], ggml.ne = [64, 4, 1, 1]
+  } : (tensor<1x1x4x64xf32>) -> tensor<1x1x4x64xi32>
+  %selected = "ggml.view"(%sorted) <{
+    byte_offset = 0 : i64, byte_strides = [4, 256, 1024, 1024]
+  }> {
+    ggml.contiguous = false, ggml.nb = [4, 256, 1024, 1024], ggml.ne = [40, 4, 1, 1]
+  } : (tensor<1x1x4x64xi32>) -> tensor<1x1x4x40xi32>
+  return %selected : tensor<1x1x4x40xi32>
+}
+
+// The same of GGML's top-k: more than 32 of a short row is left to ggml-hip.
+
+// WIDE-TOP-K: 'ggml.top_k' op HIP top-k selects more than 32 per row only from long rows, or a whole row of more than 256
+
+//--- wide-top-k.mlir
+func.func @wide_top_k(%input: tensor<1x1x4x64xf32>) -> tensor<1x1x4x40xi32> {
+  %top = "ggml.top_k"(%input) {
+    ggml.contiguous = true, ggml.nb = [4, 160, 640, 640], ggml.ne = [40, 4, 1, 1]
+  } : (tensor<1x1x4x64xf32>) -> tensor<1x1x4x40xi32>
+  return %top : tensor<1x1x4x40xi32>
 }

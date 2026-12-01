@@ -6,6 +6,7 @@
 //===- ComputeConversion.cpp - Lower GGML compute operations ------------===//
 
 #include "GgmlToHipUtils.h"
+#include "hip/Conversion/GgmlToHip/Limits.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Bufferization/IR/Bufferization.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
@@ -318,7 +319,10 @@ struct SoftMaxToHip final : OpRewritePattern<ggml::SoftMaxOp> {
 };
 
 /// GGML's sort of each row as hip-ep's top-k of the whole row, which hands
-/// back the indices in the order asked; a router reads the first k of them.
+/// back the indices in the order asked. A row of at most 32 is selected in
+/// one pass and one of more than 256 sorted whole; any other takes one thread
+/// per row. A sort a router reads only the first k of is a selection of those
+/// (FuseArgsortPrefix).
 struct ArgsortToHip final : OpRewritePattern<ggml::ArgsortOp> {
   using OpRewritePattern::OpRewritePattern;
 
@@ -339,9 +343,9 @@ struct ArgsortToHip final : OpRewritePattern<ggml::ArgsortOp> {
     }
     const int64_t axis = inputType.getRank() - 1;
     const int64_t count = inputType.getDimSize(axis);
-    if (ShapedType::isDynamic(count) || count <= 0 || count > 256) {
+    if (ShapedType::isDynamic(count) || !isFastTopK(count, count)) {
       return op.emitOpError(
-          "HIP top-k fallback requires a static row length in [1, 256]");
+          "HIP sorts a static row of at most 32 or more than 256 elements");
     }
     FailureOr<Value> context = getHipContext(op, rewriter);
     if (failed(context)) {
@@ -390,16 +394,11 @@ struct TopKToHip final : OpRewritePattern<ggml::TopKOp> {
     auto resultType = cast<RankedTensorType>(op.getResult().getType());
     const int64_t axis = inputType.getRank() - 1;
     const int64_t k = resultType.getDimSize(axis);
-    // hip.top_k selects up to 32 per row in one pass over a row of any
-    // length, and up to 256 in two from a row of more than two 4096-element
-    // chunks whose candidates fit one block; any other selection takes one
-    // thread per row, far slower than what it would replace.
     const int64_t count = inputType.getDimSize(axis);
-    const bool twoPass = !ShapedType::isDynamic(count) && count > 2 * 4096 &&
-                         k <= 256 && (count + 4095) / 4096 * k <= 256 * 32;
-    if (k > 32 && !twoPass)
-      return op.emitOpError(
-          "HIP top-k selects more than 32 per row only from long rows");
+    if (ShapedType::isDynamic(k) ||
+        !isFastTopK(ShapedType::isDynamic(count) ? -1 : count, k))
+      return op.emitOpError("HIP top-k selects more than 32 per row only from "
+                            "long rows, or a whole row of more than 256");
     FailureOr<Value> context = getHipContext(op, rewriter);
     if (failed(context))
       return failure();
@@ -475,12 +474,12 @@ struct FuseArgsortPrefix final : OpRewritePattern<ggml::ArgsortOp> {
     if (!byteOffset || byteOffset.getInt() != 0 || inputByteStrides.empty() ||
         inputByteStrides != viewByteStrides || !hasDenseOutputEvidence(op) ||
         ShapedType::isDynamic(count) || ShapedType::isDynamic(prefix) ||
-        prefix <= 0 || prefix >= count || prefix > 256) {
+        prefix <= 0 || prefix >= count || !isFastTopK(count, prefix)) {
       // The selection kernel bounds how many it selects, not how many it
       // selects from, so a row of 288 experts is as good as one of 128.
       return rewriter.notifyMatchFailure(
-          op, "requires a proper offset-zero last-axis prefix of at most 256 "
-              "with unchanged source strides");
+          op, "requires a proper offset-zero last-axis prefix hip.top_k "
+              "selects on a path of its own, with unchanged source strides");
     }
     for (int64_t dimension = 0; dimension < axis; ++dimension) {
       if (!haveEquivalentGgmlDimensionExtent(op.getResult(), dimension,
