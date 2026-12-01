@@ -68,16 +68,17 @@ split by ggml-hip alone.
 
 ## What it takes
 
-It takes what a Llama-style dense decoder needs with `-fa on`: weights Q4_K,
-Q5_K or Q6_K, F16 KV caches, and the operations `lib/HipepBackend/Ops.cpp`
+It takes what Llama-style dense decoders and mixtures of experts
+(Qwen3-30B-A3B, granite MoE) need with `-fa on`: weights Q4_K, Q5_K or Q6_K or
+dense F32/F16, F16 KV caches, and the operations `lib/HipepBackend/Ops.cpp`
 lists - `ADD`, `MUL`, `RMS_NORM`, `MUL_MAT`, `ROPE`, `GLU` (SwiGLU), `GET_ROWS`
 (F32), `SET_ROWS` (F32 rows into an F16 cache), `FLASH_ATTN_EXT` (masked, head
 widths 40 to 128 and 256, on llama.cpp's tile kernel), the views (`VIEW`,
 `RESHAPE`, `PERMUTE`, `TRANSPOSE`), a router's `SOFT_MAX`, `ARGSORT`, `TOP_K`,
-`SUM_ROWS`, `SUB`, `DIV`, `SCALE` and `CLAMP`. Several sequences are taken over
-one KV cache (`-kvu`); a cache of a stream per sequence is refused. Whatever it
-does not compile, ggml-hip runs (`HIPEP_BACKEND_OPS` narrows what it compiles,
-as a model it takes in part).
+`SUM_ROWS`, `SUB`, `DIV`, `SCALE` and `CLAMP`, and the experts' `MUL_MAT_ID`.
+Several sequences are taken over one KV cache (`-kvu`); a cache of a stream per
+sequence is refused. Whatever it does not compile, ggml-hip runs
+(`HIPEP_BACKEND_OPS` narrows what it compiles, as a model it takes in part).
 
 ## The library
 
@@ -206,6 +207,9 @@ and lowered to the runtime (`lib/Runtime/real/kquant.cpp`,
 | `hip.skip_rms_norm_q8_1` | `hip.skip_rms_norm` whose normalized value only projections read, in Q8_1 |
 | `hip.kquant_matmul_q8_1` | a projection of a Q8_1 activation (MMVQ, or llama.cpp's MMQ tiles) |
 | `hip.kquant_swiglu_q8_1` | the gate and up projections of a Q8_1 activation and their SwiGLU |
+| `hip.kquant_mul_mat_id_q8_1` | each route by its expert's matrix (MUL_MAT_ID) |
+| `hip.kquant_mul_mat_id_swiglu_q8_1` | the experts' gate and up projections and their SwiGLU |
+| `hip.kquant_mul_mat_id_weighted_sum_q8_1` | the experts' down projections summed by the routes' weights |
 | `hip.token_major_gqa` | grouped-query attention over a token-major F16 KV cache under an additive mask (llama.cpp's tile kernel) |
 
 ## Checking it
