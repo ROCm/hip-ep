@@ -26,9 +26,9 @@ struct BinaryElementwiseToHip final : OpRewritePattern<SourceOp> {
     RankedTensorType rhsType = op.getRhs().getType();
     RankedTensorType resultType = op.getResult().getType();
 
-    // GGML defines ADD and MUL as an elementwise operation over the lhs
-    // shape.  The rhs may repeat whenever each of its dimensions divides
-    // the corresponding lhs dimension.  hip.add and hip.mul instead use
+    // GGML defines ADD, SUB, MUL and DIV as an elementwise operation over
+    // the lhs shape.  The rhs may repeat whenever each of its dimensions
+    // divides the corresponding lhs dimension.  hip's binary ops instead use
     // NumPy broadcasting, where a differing rhs dimension must be one.
     // Accept only the intersection of those contracts.  In particular,
     // do not silently translate a valid GGML 3 -> 6 repeat into an
@@ -107,7 +107,9 @@ struct BinaryElementwiseToHip final : OpRewritePattern<SourceOp> {
 };
 
 using AddToHip = BinaryElementwiseToHip<ggml::AddOp, hip::AddOp>;
+using SubToHip = BinaryElementwiseToHip<ggml::SubOp, hip::SubOp>;
 using MulToHip = BinaryElementwiseToHip<ggml::MulOp, hip::MulOp>;
+using DivToHip = BinaryElementwiseToHip<ggml::DivOp, hip::DivOp>;
 
 /// Validate and build the canonical GGML GET_ROWS output shape:
 ///
@@ -212,7 +214,8 @@ struct GetRowsToHip final : OpRewritePattern<ggml::GetRowsOp> {
 } // namespace
 
 void populateGgmlBasicConversionPatterns(RewritePatternSet &patterns) {
-  patterns.add<AddToHip, MulToHip, GetRowsToHip>(patterns.getContext());
+  patterns.add<AddToHip, SubToHip, MulToHip, DivToHip, GetRowsToHip>(
+      patterns.getContext());
 }
 
 } // namespace hip

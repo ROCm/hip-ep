@@ -92,6 +92,124 @@ static LogicalResult verifyShapePreservingExtents(Operation *op, Value input,
   return success();
 }
 
+/// hip.top_k with a constant k, sorted.
+static hip::TopKOp createStaticTopK(OpBuilder &builder, Location loc,
+                                    TypeRange results, Value context,
+                                    Value input, Value valuesInit,
+                                    Value indicesInit, int64_t k, int64_t axis,
+                                    bool largest) {
+  auto kType = RankedTensorType::get({}, builder.getI64Type());
+  Value kTensor =
+      hip::ConstantOp::create(
+          builder, loc, kType,
+          DenseElementsAttr::get(kType, builder.getI64IntegerAttr(k)))
+          .getResult();
+  return hip::TopKOp::create(
+      builder, loc, results, context, input, kTensor, valuesInit, indicesInit,
+      builder.getI64IntegerAttr(axis), builder.getBoolAttr(largest),
+      builder.getBoolAttr(true));
+}
+
+struct SoftMaxToHip final : OpRewritePattern<ggml::SoftMaxOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(ggml::SoftMaxOp op,
+                                PatternRewriter &rewriter) const override {
+    if (op.getMask() || op.getSinks() ||
+        op.getMaxBias().convertToDouble() != 0.0) {
+      return rewriter.notifyMatchFailure(
+          op, "HIP lowering currently supports only unmasked GGML softmax "
+              "without attention sinks");
+    }
+    FailureOr<Value> context = getHipContext(op, rewriter);
+    if (failed(context)) {
+      return failure();
+    }
+    auto resultType = dyn_cast<RankedTensorType>(op.getResult().getType());
+    if (!resultType || !resultType.getElementType().isF32()) {
+      return op.emitOpError("HIP lowering currently requires an f32 tensor");
+    }
+    if (failed(
+            verifyShapePreservingExtents(op, op.getInput(), op.getResult()))) {
+      return failure();
+    }
+    // Its scale applies to the input, as GGML's soft_max_ext scales it
+    // (attention scores by one over the root of the head's width).
+    Value input = op.getInput();
+    if (op.getScale().convertToDouble() != 1.0) {
+      Value scale = denseF32Splat(rewriter, op.getLoc(),
+                                  SmallVector<int64_t>(resultType.getRank(), 1),
+                                  op.getScale().convertToFloat());
+      Value scaled =
+          createGgmlEmptyTensor(rewriter, op.getLoc(), resultType, input);
+      if (!scaled)
+        return failure();
+      input = hip::MulOp::create(rewriter, op.getLoc(), *context, input, scale,
+                                 scaled)
+                  .getResultTensors()
+                  .front();
+    }
+    Value init =
+        createGgmlEmptyTensor(rewriter, op.getLoc(), resultType, input);
+    if (!init) {
+      return failure();
+    }
+    auto softmax = hip::MiopenSoftmaxOp::create(rewriter, op.getLoc(), *context,
+                                                input, init);
+    rewriter.replaceOp(op, softmax.getResultTensors());
+    return success();
+  }
+};
+
+/// GGML's top-k as hip-ep's, which orders what it selects (GGML does not:
+/// the indices are a set either way).
+struct TopKToHip final : OpRewritePattern<ggml::TopKOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(ggml::TopKOp op,
+                                PatternRewriter &rewriter) const override {
+    auto inputType = cast<RankedTensorType>(op.getInput().getType());
+    auto resultType = cast<RankedTensorType>(op.getResult().getType());
+    const int64_t axis = inputType.getRank() - 1;
+    const int64_t k = resultType.getDimSize(axis);
+    // hip.top_k selects up to 32 per row in one pass over a row of any
+    // length, and up to 256 in two from a row of more than two 4096-element
+    // chunks whose candidates fit one block; any other selection takes one
+    // thread per row, far slower than what it would replace.
+    const int64_t count = inputType.getDimSize(axis);
+    const bool twoPass = !ShapedType::isDynamic(count) && count > 2 * 4096 &&
+                         k <= 256 && (count + 4095) / 4096 * k <= 256 * 32;
+    if (k > 32 && !twoPass)
+      return op.emitOpError(
+          "HIP top-k selects more than 32 per row only from long rows");
+    FailureOr<Value> context = getHipContext(op, rewriter);
+    if (failed(context))
+      return failure();
+    auto valuesType = RankedTensorType::get(resultType.getShape(),
+                                            inputType.getElementType());
+    auto indicesType =
+        RankedTensorType::get(resultType.getShape(), rewriter.getI64Type());
+    Value valuesInit =
+        createGgmlEmptyTensor(rewriter, op.getLoc(), valuesType, op.getInput());
+    Value indicesInit = createGgmlEmptyTensor(rewriter, op.getLoc(),
+                                              indicesType, op.getInput());
+    if (!valuesInit || !indicesInit)
+      return failure();
+    auto topK = createStaticTopK(
+        rewriter, op.getLoc(), TypeRange{valuesType, indicesType}, *context,
+        op.getInput(), valuesInit, indicesInit, k, axis, /*largest=*/true);
+    Value castInit = createGgmlEmptyTensor(rewriter, op.getLoc(), resultType,
+                                           topK.getResultTensors()[1]);
+    if (!castInit)
+      return failure();
+    auto cast = hip::CastOp::create(rewriter, op.getLoc(), *context,
+                                    topK.getResultTensors()[1], castInit,
+                                    rewriter.getI64IntegerAttr(6));
+    rewriter.replaceOp(op, cast.getResultTensors());
+    return success();
+  }
+};
+
 struct GluToHip final : OpRewritePattern<ggml::GluOp> {
   using OpRewritePattern::OpRewritePattern;
 
@@ -519,7 +637,8 @@ struct RopeToHip final : OpRewritePattern<ggml::RopeOp> {
 } // namespace
 
 void populateGgmlComputeConversionPatterns(RewritePatternSet &patterns) {
-  patterns.add<GluToHip, SetRowsToHip, RopeToHip>(patterns.getContext());
+  patterns.add<SoftMaxToHip, TopKToHip, GluToHip, SetRowsToHip, RopeToHip>(
+      patterns.getContext());
 }
 
 } // namespace hip

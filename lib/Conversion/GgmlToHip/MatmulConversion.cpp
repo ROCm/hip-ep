@@ -180,6 +180,46 @@ static LogicalResult packedMatmul(ggml::MulMatOp op, PatternRewriter &rewriter,
   return success();
 }
 
+/// `op` by a dense f32 or f16 weight (a router's gate, a model kept in
+/// f16): hip.matmul against the weight's rows, the weight widened to the
+/// activation's f32 first as GGML's f32 product computes it. hip.matmul
+/// pairs the weight's matrices with the input's batches one to one, or
+/// repeats a single matrix across all of them; GGML's repeat along one batch
+/// dimension but not the other is neither.
+static LogicalResult denseMatmul(ggml::MulMatOp op, PatternRewriter &rewriter,
+                                 Value context, Value input,
+                                 Value weightOperand) {
+  auto inputType = cast<RankedTensorType>(input.getType());
+  auto weightType = cast<RankedTensorType>(weightOperand.getType());
+  auto resultType = cast<RankedTensorType>(op.getResult().getType());
+  if (!weightType.getElementType().isF16() &&
+      !weightType.getElementType().isF32())
+    return op.emitOpError("HIP lowering requires a dense f16/f32 weight");
+  const bool oneMatrix =
+      weightType.getDimSize(0) == 1 && weightType.getDimSize(1) == 1;
+  for (int64_t dimension = 0; dimension < 2 && !oneMatrix; ++dimension) {
+    if (!haveEquivalentGgmlDimensionExtent(weightOperand, dimension, input,
+                                           dimension)) {
+      return op.emitOpError()
+             << "cannot lower GGML repeated matrix batch dimension "
+             << dimension << " to HIP broadcasting";
+    }
+  }
+  Value weight = castTensor(rewriter, op.getLoc(), context, weightOperand,
+                            inputType.getElementType());
+  if (!weight)
+    return op.emitOpError("cannot cast weight to activation type");
+  Value init = createGgmlMatmulEmptyTensor(rewriter, op.getLoc(), resultType,
+                                           input, weight);
+  if (!init)
+    return failure();
+  auto matmul = hip::MatmulOp::create(rewriter, op.getLoc(), context, input,
+                                      weight, init, /*transA=*/0,
+                                      /*transB=*/1);
+  rewriter.replaceOp(op, matmul.getResultTensors());
+  return success();
+}
+
 struct MulMatToHip final : OpRewritePattern<ggml::MulMatOp> {
   using OpRewritePattern::OpRewritePattern;
 
@@ -224,8 +264,7 @@ struct MulMatToHip final : OpRewritePattern<ggml::MulMatOp> {
     // row bytes], behind a cast to its type (lowerPackedRuntimeWeights).
     auto cast = weightOperand.getDefiningOp<UnrealizedConversionCastOp>();
     if (!cast || cast.getInputs().size() != 1)
-      return rewriter.notifyMatchFailure(
-          op, "supports only packed K-quant weights");
+      return denseMatmul(op, rewriter, *context, input, weightOperand);
     Value bytes = cast.getInputs().front();
     auto bytesType = dyn_cast<RankedTensorType>(bytes.getType());
     auto encoding = cast->getAttrOfType<StringAttr>("ggml.source_encoding");
