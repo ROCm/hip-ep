@@ -1722,6 +1722,45 @@ int launchMulMatIdSwiGluQ8(void *stream, const void *quantizedActivations,
     return launch(std::integral_constant<int, 0>{});
 }
 
+template <typename Block,
+          float (*Dot)(const Block &, int, const int *, float, float),
+          int TileN>
+int launchMulMatIdWeightedSumQ8(void *stream, const void *quantizedActivations,
+                                const void *packedWeights,
+                                const int32_t *expertIds,
+                                const float *routeWeights, float *output,
+                                int64_t tokenCount, int64_t selectedExperts,
+                                int64_t expertCount, int64_t N, int64_t K,
+                                int *deviceErrorFlag,
+                                const DeviceLaunchInfo &device) {
+  const int threads =
+      validatedMmvqThreads(device.waveSize, device.defaultMmvqThreads);
+  if (threads <= 0)
+    return -1;
+  const int lanes = TileN == 1 ? mulMatIdLanes(K, device.waveSize) : 0;
+  const int64_t outputTileCount = N / TileN + (N % TileN != 0);
+  const int64_t taskCount = tokenCount * outputTileCount;
+  const int64_t grid = laneGroupGrid(taskCount, threads, lanes, device.waveSize);
+  if (grid == 0)
+    return -1;
+  const auto launch = [&](auto lanesConstant) {
+    (void)hipGetLastError();
+    hipLaunchKernelGGL(
+        (kquantMulMatIdWeightedSumQ8Kernel<Block, Dot, TileN,
+                                           decltype(lanesConstant)::value>),
+        dim3(static_cast<unsigned>(grid)), dim3(threads), 0,
+        static_cast<hipStream_t>(stream),
+        static_cast<const Q8_1Block *>(quantizedActivations),
+        static_cast<const Block *>(packedWeights), expertIds, routeWeights,
+        output, selectedExperts, expertCount, N, K, taskCount, deviceErrorFlag);
+    return static_cast<int>(hipGetLastError());
+  };
+  if constexpr (TileN == 1)
+    return withMulMatIdLanes(lanes, launch);
+  else
+    return launch(std::integral_constant<int, 0>{});
+}
+
 /// Whether `pointer` is aligned for `formatId`'s blocks.
 bool alignedForFormat(const void *pointer, int formatId) {
   const uintptr_t address = reinterpret_cast<uintptr_t>(pointer);
@@ -2113,3 +2152,188 @@ extern "C" int hip_kquant_matmul(void *stream, const float *activation,
     return -1;
   }
 }
+
+// The routed products' Q8_1 activations follow the dense ones': a single row
+// of them all holds its integer sums (hip/kquant_abi.h).
+#define KQUANT_DISPATCH_ROUTED(LAUNCH, INTEGER_SUM, ...)                        \
+  switch (formatId) {                                                          \
+  case HIP_KQUANT_FORMAT_Q4_K:                                                 \
+    if (INTEGER_SUM)                                                           \
+      return LAUNCH<Q4KBlock, dotQ4KQ8_1IntegerSum>(__VA_ARGS__);              \
+    return LAUNCH<Q4KBlock, dotQ4KQ8_1>(__VA_ARGS__);                          \
+  case HIP_KQUANT_FORMAT_Q5_K:                                                 \
+    if (INTEGER_SUM)                                                           \
+      return LAUNCH<Q5KBlock, dotQ5KQ8_1IntegerSum>(__VA_ARGS__);              \
+    return LAUNCH<Q5KBlock, dotQ5KQ8_1>(__VA_ARGS__);                          \
+  case HIP_KQUANT_FORMAT_Q6_K:                                                 \
+    return LAUNCH<Q6KBlock, dotQ6KQ8_1>(__VA_ARGS__);                          \
+  default:                                                                     \
+    break;                                                                     \
+  }
+
+extern "C" int hip_kquant_mul_mat_id_q8_1(
+    void *stream, const void *quantized_activations, const void *packed_weights,
+    const int32_t *expert_ids, float *output, int64_t token_count,
+    int64_t activation_routes, int64_t selected_experts, int64_t expert_count,
+    int64_t N, int64_t K, int formatId, void *device_error_flag) {
+  if (!quantized_activations || !packed_weights || !expert_ids || !output ||
+      !device_error_flag ||
+      !validRoutedShape(token_count, activation_routes, selected_experts,
+                        expert_count, N, K, formatBlockElements(formatId)) ||
+      !alignedRoutedTensors(quantized_activations, expert_ids, output,
+                            device_error_flag) ||
+      !alignedForFormat(packed_weights, formatId)) {
+    std::fprintf(stderr, "[custom_kernels] hip_kquant_mul_mat_id_q8_1: "
+                         "invalid arguments\n");
+    return -1;
+  }
+  DeviceLaunchInfo device{};
+  if (!getDeviceLaunchInfo(device))
+    return -1;
+  const bool integerSum = token_count * activation_routes == 1;
+  int *flag = static_cast<int *>(device_error_flag);
+  KQUANT_DISPATCH_ROUTED(launchMulMatIdQ8, integerSum, stream,
+                         quantized_activations, packed_weights, expert_ids,
+                         output, token_count, activation_routes,
+                         selected_experts, expert_count, N, K, flag, device)
+  std::fprintf(stderr,
+               "[custom_kernels] hip_kquant_mul_mat_id_q8_1: unsupported "
+               "format_id=%d\n",
+               formatId);
+  return -1;
+}
+
+extern "C" int hip_kquant_mul_mat_id_swiglu_q8_1(
+    void *stream, const void *quantized_activations, const void *gate_weights,
+    const void *up_weights, const int32_t *expert_ids, float *output,
+    int64_t token_count, int64_t activation_routes, int64_t selected_experts,
+    int64_t expert_count, int64_t N, int64_t K, int gate_format_id,
+    int up_format_id, void *device_error_flag) {
+  if (!quantized_activations || !gate_weights || !up_weights || !expert_ids ||
+      !output || !device_error_flag ||
+      !validRoutedShape(token_count, activation_routes, selected_experts,
+                        expert_count, N, K,
+                        formatBlockElements(gate_format_id)) ||
+      K % formatBlockElements(up_format_id) != 0 ||
+      !alignedRoutedTensors(quantized_activations, expert_ids, output,
+                            device_error_flag) ||
+      !alignedForFormat(gate_weights, gate_format_id) ||
+      !alignedForFormat(up_weights, up_format_id)) {
+    std::fprintf(stderr, "[custom_kernels] hip_kquant_mul_mat_id_swiglu_q8_1: "
+                         "invalid arguments\n");
+    return -1;
+  }
+  DeviceLaunchInfo device{};
+  if (!getDeviceLaunchInfo(device))
+    return -1;
+  const bool wide = useWideExpertOutputTile(token_count, N, device);
+  const bool integerSum = token_count * activation_routes == 1;
+  int *flag = static_cast<int *>(device_error_flag);
+#define KQUANT_ROUTED_SWIGLU(GateType, GateDot, UpType, UpDot)                 \
+  do {                                                                         \
+    if (wide)                                                                  \
+      return launchMulMatIdSwiGluQ8<GateType, UpType, GateDot, UpDot, 2>(      \
+          stream, quantized_activations, gate_weights, up_weights, expert_ids, \
+          output, token_count, activation_routes, selected_experts,            \
+          expert_count, N, K, flag, device);                                   \
+    return launchMulMatIdSwiGluQ8<GateType, UpType, GateDot, UpDot, 1>(        \
+        stream, quantized_activations, gate_weights, up_weights, expert_ids,   \
+        output, token_count, activation_routes, selected_experts,              \
+        expert_count, N, K, flag, device);                                     \
+  } while (false)
+  const bool gateQ4 = gate_format_id == HIP_KQUANT_FORMAT_Q4_K;
+  const bool gateQ6 = gate_format_id == HIP_KQUANT_FORMAT_Q6_K;
+  const bool upQ4 = up_format_id == HIP_KQUANT_FORMAT_Q4_K;
+  const bool upQ6 = up_format_id == HIP_KQUANT_FORMAT_Q6_K;
+  if (integerSum && gateQ4 && upQ4)
+    KQUANT_ROUTED_SWIGLU(Q4KBlock, dotQ4KQ8_1IntegerSum, Q4KBlock,
+                         dotQ4KQ8_1IntegerSum);
+  if (integerSum && gateQ4 && upQ6)
+    KQUANT_ROUTED_SWIGLU(Q4KBlock, dotQ4KQ8_1IntegerSum, Q6KBlock, dotQ6KQ8_1);
+  if (integerSum && gateQ6 && upQ4)
+    KQUANT_ROUTED_SWIGLU(Q6KBlock, dotQ6KQ8_1, Q4KBlock, dotQ4KQ8_1IntegerSum);
+  if (gateQ4 && upQ4)
+    KQUANT_ROUTED_SWIGLU(Q4KBlock, dotQ4KQ8_1, Q4KBlock, dotQ4KQ8_1);
+  if (gateQ4 && upQ6)
+    KQUANT_ROUTED_SWIGLU(Q4KBlock, dotQ4KQ8_1, Q6KBlock, dotQ6KQ8_1);
+  if (gateQ6 && upQ4)
+    KQUANT_ROUTED_SWIGLU(Q6KBlock, dotQ6KQ8_1, Q4KBlock, dotQ4KQ8_1);
+  if (gateQ6 && upQ6)
+    KQUANT_ROUTED_SWIGLU(Q6KBlock, dotQ6KQ8_1, Q6KBlock, dotQ6KQ8_1);
+#undef KQUANT_ROUTED_SWIGLU
+  std::fprintf(stderr,
+               "[custom_kernels] hip_kquant_mul_mat_id_swiglu_q8_1: "
+               "unsupported format pair %d/%d\n",
+               gate_format_id, up_format_id);
+  return -1;
+}
+
+extern "C" int hip_kquant_mul_mat_id_weighted_sum_q8_1(
+    void *stream, const void *quantized_activations, const void *packed_weights,
+    const int32_t *expert_ids, const float *route_weights, float *output,
+    int64_t token_count, int64_t selected_experts, int64_t expert_count,
+    int64_t N, int64_t K, int formatId, void *device_error_flag) {
+  if (!quantized_activations || !packed_weights || !expert_ids ||
+      !route_weights || !output || !device_error_flag ||
+      !validRoutedShape(token_count, selected_experts, selected_experts,
+                        expert_count, N, K, formatBlockElements(formatId)) ||
+      !alignedRoutedTensors(quantized_activations, expert_ids, output,
+                            device_error_flag) ||
+      reinterpret_cast<uintptr_t>(route_weights) % alignof(float) != 0 ||
+      !alignedForFormat(packed_weights, formatId)) {
+    std::fprintf(stderr, "[custom_kernels] "
+                         "hip_kquant_mul_mat_id_weighted_sum_q8_1: invalid "
+                         "arguments\n");
+    return -1;
+  }
+  DeviceLaunchInfo device{};
+  if (!getDeviceLaunchInfo(device))
+    return -1;
+  const bool integerSum = token_count * selected_experts == 1;
+  int *flag = static_cast<int *>(device_error_flag);
+  const auto launch = [&](auto tileN) {
+    constexpr int TileN = decltype(tileN)::value;
+    switch (formatId) {
+    case HIP_KQUANT_FORMAT_Q4_K:
+      if (integerSum)
+        return launchMulMatIdWeightedSumQ8<Q4KBlock, dotQ4KQ8_1IntegerSum,
+                                           TileN>(
+            stream, quantized_activations, packed_weights, expert_ids,
+            route_weights, output, token_count, selected_experts, expert_count,
+            N, K, flag, device);
+      return launchMulMatIdWeightedSumQ8<Q4KBlock, dotQ4KQ8_1, TileN>(
+          stream, quantized_activations, packed_weights, expert_ids,
+          route_weights, output, token_count, selected_experts, expert_count, N,
+          K, flag, device);
+    case HIP_KQUANT_FORMAT_Q5_K:
+      if (integerSum)
+        return launchMulMatIdWeightedSumQ8<Q5KBlock, dotQ5KQ8_1IntegerSum,
+                                           TileN>(
+            stream, quantized_activations, packed_weights, expert_ids,
+            route_weights, output, token_count, selected_experts, expert_count,
+            N, K, flag, device);
+      return launchMulMatIdWeightedSumQ8<Q5KBlock, dotQ5KQ8_1, TileN>(
+          stream, quantized_activations, packed_weights, expert_ids,
+          route_weights, output, token_count, selected_experts, expert_count, N,
+          K, flag, device);
+    case HIP_KQUANT_FORMAT_Q6_K:
+      return launchMulMatIdWeightedSumQ8<Q6KBlock, dotQ6KQ8_1, TileN>(
+          stream, quantized_activations, packed_weights, expert_ids,
+          route_weights, output, token_count, selected_experts, expert_count, N,
+          K, flag, device);
+    default:
+      return -2;
+    }
+  };
+  const int status = useWideExpertOutputTile(token_count, N, device)
+                         ? launch(std::integral_constant<int, 2>{})
+                         : launch(std::integral_constant<int, 1>{});
+  if (status != -2)
+    return status;
+  std::fprintf(stderr,
+               "[custom_kernels] hip_kquant_mul_mat_id_weighted_sum_q8_1: "
+               "unsupported format_id=%d\n",
+               formatId);
+  return -1;
+}
+#undef KQUANT_DISPATCH_ROUTED
