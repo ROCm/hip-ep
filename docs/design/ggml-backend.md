@@ -286,8 +286,8 @@ Built with `HIPDNN_EP_BUILD_GGML`, where hip-ep keeps the like of it:
 rest of the dialect (`include/hip/Dialect/Hip/IR/HipOps.td`, `HipKQuantOps.cpp`)
 and lowered to the runtime (`lib/Runtime/real/kquant.cpp`, `moe_route.cpp`,
 `token_major_gqa.cpp`, `gated_delta_net_ggml.cpp`) and its kernels
-(`lib/Runtime/Kernels/hip/kquant`, `moe_route`, `token_major_gqa`,
-`gated_delta_net_kernel.hip`):
+(`lib/Runtime/Kernels/hip/kquant`, `token_major_gqa`,
+`gated_delta_net_kernel.hip`, and QMoE's routing in `qmoe_kernel.hip`):
 
 | op | |
 |---|---|
@@ -296,7 +296,7 @@ and lowered to the runtime (`lib/Runtime/real/kquant.cpp`, `moe_route.cpp`,
 | `hip.skip_rms_norm_q8_1` | `hip.skip_rms_norm` whose normalized value only projections read, in Q8_1 |
 | `hip.kquant_matmul_q8_1` | a projection of a Q8_1 activation (MMVQ, or llama.cpp's MMQ tiles), of rows from `row_offset` of its weight |
 | `hip.kquant_swiglu_q8_1` | the gate and up projections of a Q8_1 activation and their SwiGLU or GEGLU |
-| `hip.moe_route` | a mixture of experts' routing - gate, top-k and weights - in one kernel (llama.cpp's topk-moe) |
+| `hip.moe_route` | a mixture of experts' routing - gate, top-k and weights - in one kernel (QMoE's routing, in llama.cpp's forms) |
 | `hip.kquant_mul_mat_id_q8_1` | each route by its expert's matrix (MUL_MAT_ID; MMQ over expert-sorted rows for a prompt), with the expert's bias (ADD_ID) |
 | `hip.kquant_mul_mat_id_swiglu_q8_1` | the experts' gate and up projections, their biases and their SwiGLU or SWIGLU_OAI |
 | `hip.kquant_mul_mat_id_weighted_sum_q8_1` | the experts' down projections and biases summed by the routes' weights |

@@ -7,8 +7,8 @@
 // exactly, the weights to a relative 1e-5. The routers of Qwen3-30B-A3B
 // (softmax, top 8 of 128, normalized) and gpt-oss (raw logits, top 4 of 32, a
 // softmax over them), a scale, an additive floor, fewer experts than lanes,
-// the most experts and selections, ties, a NaN logit, row counts that do not
-// fill a block; and the arguments it refuses.
+// the most experts and selections, ties, NaN logits under either gate; and the
+// arguments it refuses.
 
 #include "HipTestSupport.h"
 #include "hip/moe_route_abi.h"
@@ -63,16 +63,30 @@ void softmax(std::vector<double> &values) {
     value /= sum;
 }
 
-/// One row: the gate, top-k by repeated arg-max with ties to the lower expert
-/// (a NaN as -FLT_MAX, as the kernel takes it), then the weights.
+/// One row: the gate, top-k by repeated arg-max with ties to the lower expert,
+/// then the weights. As the kernel takes them, a NaN logit is an expert of
+/// probability 0 under the softmax, and a NaN or -inf logit is -FLT_MAX under
+/// no gate.
 void routeRow(const Route &route, const float *logits, float *weights,
               int32_t *ids) {
   std::vector<double> gate(logits, logits + route.experts);
-  if (route.gate == HIP_MOE_ROUTE_GATE_SOFTMAX && !route.delayedSoftmax)
-    softmax(gate);
-  for (double &value : gate)
-    if (std::isnan(value))
-      value = -FLT_MAX;
+  if (route.gate == HIP_MOE_ROUTE_GATE_SOFTMAX) {
+    double maximum = -INFINITY;
+    for (double value : gate)
+      if (!std::isnan(value))
+        maximum = std::max(maximum, value);
+    double sum = 0.0;
+    for (double &value : gate) {
+      value = std::isnan(value) ? 0.0 : std::exp(value - maximum);
+      sum += value;
+    }
+    for (double &value : gate)
+      value /= sum;
+  } else {
+    for (double &value : gate)
+      if (std::isnan(value) || value == -INFINITY)
+        value = -FLT_MAX;
+  }
   std::vector<double> picked;
   for (int64_t k = 0; k < route.selected; ++k) {
     int64_t best = -1;
@@ -259,7 +273,7 @@ int main() {
                       1.0e-20f, false, 1.0f, false},
                      5);
   passed &= runRoute(stream,
-                     {"softmax top 16 of 576", 3, HIP_MOE_ROUTE_MAX_EXPERTS,
+                     {"softmax top 32 of 256", 3, HIP_MOE_ROUTE_MAX_EXPERTS,
                       HIP_MOE_ROUTE_MAX_SELECTED, kSoftmax, 6.103515625e-05f,
                       false, 1.0f, false},
                      6);
@@ -268,9 +282,13 @@ int main() {
                       6.103515625e-05f, false, 1.0f, false},
                      7, /*ties=*/true);
   passed &= runRoute(stream,
-                     {"a NaN logit", 1, 16, 16, kNone, 0.0f, false, 1.0f,
-                      false},
+                     {"a NaN logit, no gate", 1, 16, 16, kNone, 0.0f, false,
+                      1.0f, false},
                      8, /*ties=*/false, /*nanLogit=*/true);
+  passed &= runRoute(stream,
+                     {"a NaN logit, softmax", 2, 16, 16, kSoftmax,
+                      6.103515625e-05f, false, 1.0f, false},
+                     9, /*ties=*/false, /*nanLogit=*/true);
   // No rows: nothing to read or write, and no error.
   if (hip_moe_route(stream, nullptr, nullptr, nullptr, 0, 32, 4, kSoftmax, 0.0f,
                     0, 1.0f, 0) != 0) {
