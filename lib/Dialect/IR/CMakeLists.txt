@@ -19,6 +19,7 @@ add_library(HipDialectIR STATIC
   HipShapeUtilsGather.cpp
   HipShapeUtilsMatmulGemm.cpp
   HipShapeUtilsReduction.cpp
+  HipSqrtCanonicalize.cpp
   HipShapeUtilsShapeOps.cpp
   HipTransposeCanonicalize.cpp
 )
