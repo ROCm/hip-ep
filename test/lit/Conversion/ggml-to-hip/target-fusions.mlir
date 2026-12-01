@@ -4,6 +4,8 @@
 // RUN: split-file %s %t
 // RUN: hip-mlir-opt %t/add-rms-q8.mlir --convert-ggml-to-hip | FileCheck %s --check-prefix=ADD-RMS
 // RUN: hip-mlir-opt %t/packed-swiglu.mlir --convert-ggml-to-hip | FileCheck %s --check-prefix=PACKED-SWIGLU
+// RUN: hip-mlir-opt %t/packed-swiglu-q8.mlir --convert-ggml-to-hip | FileCheck %s --check-prefix=SWIGLU-Q8
+// RUN: hip-mlir-opt %t/packed-swiglu-mixed.mlir --convert-ggml-to-hip | FileCheck %s --check-prefix=SWIGLU-MIXED
 // RUN: hip-mlir-opt %t/flash.mlir --hip-add-context-arg --convert-ggml-to-hip | FileCheck %s --check-prefix=FLASH
 // RUN: hip-mlir-opt %t/flash-cache-update.mlir --hip-add-context-arg --convert-ggml-to-hip | FileCheck %s --check-prefix=FLASH-UPDATE
 
@@ -62,6 +64,67 @@ func.func @packed_swiglu(
     ins(%q8, %up_weight : tensor<1x1x1x576xui8>, tensor<864xui8>)
     outs(%up_init : tensor<1x1x1x3xf32>)
     {K = 512 : i64, N = 3 : i64, format = "q4_k"}
+      : tensor<1x1x1x3xf32>
+  %result = hip.swiglu(%ctx)
+    ins(%gate, %up : tensor<1x1x1x3xf32>, tensor<1x1x1x3xf32>)
+    outs(%output_init : tensor<1x1x1x3xf32>) : tensor<1x1x1x3xf32>
+  return %result : tensor<1x1x1x3xf32>
+}
+
+// Gate and up of one format fuse whatever the format.
+// SWIGLU-Q8-LABEL: func.func @packed_swiglu_q8(
+// SWIGLU-Q8: hip.kquant_swiglu_q8_1
+// SWIGLU-Q8-SAME: gate_format = "q8_0"
+// SWIGLU-Q8-SAME: up_format = "q8_0"
+// SWIGLU-Q8-NOT: hip.swiglu
+
+//--- packed-swiglu-q8.mlir
+
+
+func.func @packed_swiglu_q8(
+    %ctx: !hip.context, %q8: tensor<1x1x1x72xui8>,
+    %gate_weight: tensor<204xui8>, %up_weight: tensor<204xui8>,
+    %gate_init: tensor<1x1x1x3xf32>, %up_init: tensor<1x1x1x3xf32>,
+    %output_init: tensor<1x1x1x3xf32>) -> tensor<1x1x1x3xf32> {
+  %gate = hip.kquant_matmul_q8_1(%ctx)
+    ins(%q8, %gate_weight : tensor<1x1x1x72xui8>, tensor<204xui8>)
+    outs(%gate_init : tensor<1x1x1x3xf32>)
+    {K = 64 : i64, N = 3 : i64, format = "q8_0"}
+      : tensor<1x1x1x3xf32>
+  %up = hip.kquant_matmul_q8_1(%ctx)
+    ins(%q8, %up_weight : tensor<1x1x1x72xui8>, tensor<204xui8>)
+    outs(%up_init : tensor<1x1x1x3xf32>)
+    {K = 64 : i64, N = 3 : i64, format = "q8_0"}
+      : tensor<1x1x1x3xf32>
+  %result = hip.swiglu(%ctx)
+    ins(%gate, %up : tensor<1x1x1x3xf32>, tensor<1x1x1x3xf32>)
+    outs(%output_init : tensor<1x1x1x3xf32>) : tensor<1x1x1x3xf32>
+  return %result : tensor<1x1x1x3xf32>
+}
+
+// Of two formats only Q4_K with Q6_K has a fused kernel; others stay apart.
+// SWIGLU-MIXED-LABEL: func.func @packed_swiglu_mixed(
+// SWIGLU-MIXED-NOT: hip.kquant_swiglu_q8_1
+// SWIGLU-MIXED-COUNT-2: hip.kquant_matmul_q8_1
+// SWIGLU-MIXED: hip.swiglu
+
+//--- packed-swiglu-mixed.mlir
+
+
+func.func @packed_swiglu_mixed(
+    %ctx: !hip.context, %q8: tensor<1x1x1x576xui8>,
+    %gate_weight: tensor<1056xui8>, %up_weight: tensor<1260xui8>,
+    %gate_init: tensor<1x1x1x3xf32>, %up_init: tensor<1x1x1x3xf32>,
+    %output_init: tensor<1x1x1x3xf32>) -> tensor<1x1x1x3xf32> {
+  %gate = hip.kquant_matmul_q8_1(%ctx)
+    ins(%q8, %gate_weight : tensor<1x1x1x576xui8>, tensor<1056xui8>)
+    outs(%gate_init : tensor<1x1x1x3xf32>)
+    {K = 512 : i64, N = 3 : i64, format = "q5_k"}
+      : tensor<1x1x1x3xf32>
+  %up = hip.kquant_matmul_q8_1(%ctx)
+    ins(%q8, %up_weight : tensor<1x1x1x576xui8>, tensor<1260xui8>)
+    outs(%up_init : tensor<1x1x1x3xf32>)
+    {K = 512 : i64, N = 3 : i64, format = "q6_k"}
       : tensor<1x1x1x3xf32>
   %result = hip.swiglu(%ctx)
     ins(%gate, %up : tensor<1x1x1x3xf32>, tensor<1x1x1x3xf32>)

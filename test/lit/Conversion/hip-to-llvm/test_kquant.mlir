@@ -70,6 +70,18 @@ func.func @format_id(%ctx: !hip.context, %x: memref<4x512xf32, 1>,
   return
 }
 
+// Every format's id is its HIP_KQUANT_FORMATS entry's: mxfp4 is 9, in
+// 32-value blocks of 17 bytes.
+// CHECK-LABEL: llvm.func @format_id_mxfp4
+// CHECK: %[[FORMAT:.*]] = llvm.mlir.constant(9 : i64) : i64
+// CHECK: llvm.call @wrap_kquant_matmul({{.*}}, %[[FORMAT]])
+func.func @format_id_mxfp4(%ctx: !hip.context, %x: memref<4x96xf32, 1>,
+                           %w: memref<153xui8, 1>, %y: memref<4x3xf32, 1>) {
+  hip.kquant_matmul(%ctx) ins(%x, %w : memref<4x96xf32, 1>, memref<153xui8, 1>)
+    outs(%y : memref<4x3xf32, 1>) {K = 96 : i64, N = 3 : i64, format = "mxfp4"}
+  return
+}
+
 // The routed products take the tokens and activation routes from the
 // activation, the selected routes from the expert ids, and the experts, N, K
 // and the formats from the operation.

@@ -58,36 +58,44 @@ inline bool hasQ8Alignment(const void *pointer) {
 }
 
 inline bool getKQuantBlockBytes(int64_t format, int64_t &bytes) {
-  if (format == kQ4KFormatId)
-    bytes = HIP_KQUANT_Q4_K_BLOCK_SIZE;
-  else if (format == kQ5KFormatId)
-    bytes = HIP_KQUANT_Q5_K_BLOCK_SIZE;
-  else if (format == kQ6KFormatId)
-    bytes = HIP_KQUANT_Q6_K_BLOCK_SIZE;
-  else
+  switch (format) {
+#define KQUANT_FORMAT_CASE(NAME, name, id, values, blockBytes, alignment)      \
+  case id:                                                                     \
+    bytes = blockBytes;                                                        \
+    return true;
+    HIP_KQUANT_FORMATS(KQUANT_FORMAT_CASE)
+#undef KQUANT_FORMAT_CASE
+  default:
     return false;
-  return true;
+  }
 }
 
 inline bool getKQuantBlockElements(int64_t format, int64_t &elements) {
-  if (format != kQ4KFormatId && format != kQ5KFormatId &&
-      format != kQ6KFormatId)
+  switch (format) {
+#define KQUANT_FORMAT_CASE(NAME, name, id, values, bytes, alignment)           \
+  case id:                                                                     \
+    elements = values;                                                         \
+    return true;
+    HIP_KQUANT_FORMATS(KQUANT_FORMAT_CASE)
+#undef KQUANT_FORMAT_CASE
+  default:
     return false;
-  elements = kKQuantBlockElements;
-  return true;
+  }
 }
 
 inline bool hasKQuantWeightAlignment(const void *pointer, int64_t format) {
-  uintptr_t alignment = 0;
-  if (format == kQ4KFormatId)
-    alignment = HIP_KQUANT_Q4_K_BLOCK_ALIGNMENT;
-  else if (format == kQ6KFormatId)
-    alignment = HIP_KQUANT_Q6_K_BLOCK_ALIGNMENT;
-  else if (format == kQ5KFormatId)
-    alignment = HIP_KQUANT_Q5_K_BLOCK_ALIGNMENT;
-  else
+  uintptr_t required = 0;
+  switch (format) {
+#define KQUANT_FORMAT_CASE(NAME, name, id, values, bytes, alignment)           \
+  case id:                                                                     \
+    required = alignment;                                                      \
+    break;
+    HIP_KQUANT_FORMATS(KQUANT_FORMAT_CASE)
+#undef KQUANT_FORMAT_CASE
+  default:
     return false;
-  return reinterpret_cast<uintptr_t>(pointer) % alignment == 0;
+  }
+  return reinterpret_cast<uintptr_t>(pointer) % required == 0;
 }
 
 inline bool hasF32Alignment(const void *pointer) {
@@ -166,8 +174,15 @@ struct KQuantSwiGluQ8Layout {
   size_t outputBytes;
 };
 
-inline bool isKQuantSwiGluFormat(int64_t format) {
-  return format == kQ4KFormatId || format == kQ6KFormatId;
+/// Gate and up formats the fused SwiGLU kernels read: one format for both, or
+/// Q4_K with Q6_K (mlir::hip::kquant::isSwiGluFormatPair).
+inline bool isKQuantSwiGluFormatPair(int64_t gate, int64_t up) {
+  int64_t ignored = 0;
+  const auto q4OrQ6 = [](int64_t format) {
+    return format == kQ4KFormatId || format == kQ6KFormatId;
+  };
+  return getKQuantBlockElements(gate, ignored) &&
+         (gate == up || (q4OrQ6(gate) && q4OrQ6(up)));
 }
 
 inline bool
@@ -177,8 +192,7 @@ validateKQuantSwiGluQ8Layout(PrefixShape q8, int64_t gateWeightBytes,
                              int64_t upFormat, KQuantSwiGluQ8Layout &layout) {
   if (!(q8 == output) || q8.dim0 <= 0 || q8.dim1 <= 0 || q8.dim2 <= 0 ||
       K <= 0 || K % kQ8BlockElements != 0 || N <= 0 || gateWeightBytes <= 0 ||
-      upWeightBytes <= 0 || !isKQuantSwiGluFormat(gateFormat) ||
-      !isKQuantSwiGluFormat(upFormat))
+      upWeightBytes <= 0 || !isKQuantSwiGluFormatPair(gateFormat, upFormat))
     return false;
 
   int64_t gateBlockBytes = 0;

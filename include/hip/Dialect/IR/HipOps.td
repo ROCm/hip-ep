@@ -7318,16 +7318,19 @@ def Hip_QSigmoidOp : Hip_DpsOp_AutoReifyInfer<"qsigmoid"> {
 }
 
 //===----------------------------------------------------------------------===//
-// K-quant projections over Q8_1 activations, and attention over a cached
-// token-major KV state.
+// Projections by packed weights over Q8_1 activations, and attention over a
+// cached token-major KV state.
 //
 // Packed weights are rank-1 `ui8` views of a logical `[N, K]` matrix in one of
-// the K-quant block formats (`format`): Q4_K (144-byte blocks), Q5_K (176) and
-// Q6_K (210), 256 values a block, read in place. A Q8_1 activation is
+// GGML's block formats (`format`, a name of hip/kquant_abi.h's
+// HIP_KQUANT_FORMATS), read in place: the K-quants "q2_k" to "q6_k" and the
+// I-quants "iq1_s" to "iq4_xs" in blocks of 256 values, and "q4_0", "q4_1",
+// "q5_0", "q5_1", "q8_0", "iq4_nl" and "mxfp4" in blocks of 32; K is a whole
+// number of blocks. A Q8_1 activation is
 // `[..., M, (K / 32) * 36]` `ui8`: per 32 values an F16 scale, a 16-bit sum
 // field and 32 signed quants. The sum field holds the F16 `scale * sum(quants)`
 // or, when the activation is a single row, the exact signed `sum(quants)`
-// integer bits (hip/kquant_abi.h). Q4_K and Q5_K read the sum; Q6_K does not.
+// integer bits (hip/kquant_abi.h). Only Q4_K and Q5_K read the sum.
 //===----------------------------------------------------------------------===//
 
 def Hip_QuantizeQ8_1Op : Hip_DpsOp_AutoReifyInfer<"quantize_q8_1"> {
@@ -7364,8 +7367,8 @@ def Hip_SkipRmsNormQ8_1Op : Hip_DpsOp_AutoReify<"skip_rms_norm_q8_1"> {
     `outputs[0] = input + skip` (F32, rank 4, trailing extent `K`), then
     `RMSNorm(outputs[0]) * gamma` quantized into Q8_1 as `outputs[1]`
     (`[D0, D1, D2, (K / 32) * 36]` `ui8`): `hip.skip_rms_norm` whose
-    normalized value is only read by K-quant projections. `K` is a multiple of
-    256.
+    normalized value is only read by packed-weight projections. `K` is a
+    multiple of 256.
 
     Example:
     ```mlir
@@ -7395,11 +7398,11 @@ def Hip_SkipRmsNormQ8_1Op : Hip_DpsOp_AutoReify<"skip_rms_norm_q8_1"> {
 }
 
 def Hip_KQuantMatmulOp : Hip_DpsOp_AutoReifyInfer<"kquant_matmul"> {
-  let summary = "Matrix multiplication by packed K-quant weights";
+  let summary = "Matrix multiplication by packed weights";
   let description = [{
     `output[..., M, N] = activation[..., M, K] * weights^T` with F32
     activation and output and `packed_weights` the `[N, K]` matrix in
-    `format` ("q4_k", "q5_k" or "q6_k"), never materialized densely. The
+    `format` ("q4_k", "q8_0", "iq4_xs", ...), never materialized densely. The
     activation is quantized to Q8_1 on the way.
 
     Example:
@@ -7429,7 +7432,7 @@ def Hip_KQuantMatmulOp : Hip_DpsOp_AutoReifyInfer<"kquant_matmul"> {
 }
 
 def Hip_KQuantMatmulQ8_1Op : Hip_DpsOp_AutoReifyInfer<"kquant_matmul_q8_1"> {
-  let summary = "K-quant matrix multiplication of a Q8_1 activation";
+  let summary = "Packed-weight matrix multiplication of a Q8_1 activation";
   let description = [{
     `hip.kquant_matmul` of an activation already in Q8_1
     (`[..., M, (K / 32) * 36]`, from `hip.quantize_q8_1` or
@@ -7462,10 +7465,10 @@ def Hip_KQuantMatmulQ8_1Op : Hip_DpsOp_AutoReifyInfer<"kquant_matmul_q8_1"> {
 }
 
 def Hip_KQuantSwigluQ8_1Op : Hip_DpsOp_AutoReifyInfer<"kquant_swiglu_q8_1"> {
-  let summary = "Gate and up K-quant projections of a Q8_1 activation, SwiGLU";
+  let summary = "Gate and up packed projections of a Q8_1 activation, SwiGLU";
   let description = [{
     Projects one rank-4 Q8_1 activation by `gate_weights` and `up_weights`
-    (each `[N, K]`, "q4_k" or "q6_k") and returns
+    (each `[N, K]`; one format for both, or "q4_k" with "q6_k") and returns
     `(gate * sigmoid(gate)) * up` as F32 `[D0, D1, M, N]`: a feed-forward
     block's first half in one call. The leading dimensions are 1.
 
@@ -7501,7 +7504,7 @@ def Hip_KQuantSwigluQ8_1Op : Hip_DpsOp_AutoReifyInfer<"kquant_swiglu_q8_1"> {
 
 def Hip_KQuantMulMatIdQ8_1Op :
     Hip_DpsOp_AutoReifyInfer<"kquant_mul_mat_id_q8_1"> {
-  let summary = "Expert-indexed K-quant products of Q8_1 activations";
+  let summary = "Expert-indexed packed products of Q8_1 activations";
   let description = [{
     A mixture of experts' products: `packed_weights` holds `expert_count`
     matrices `[N, K]` of one format one after another (`[E, N, K]`), and
@@ -7544,10 +7547,11 @@ def Hip_KQuantMulMatIdQ8_1Op :
 
 def Hip_KQuantMulMatIdSwigluQ8_1Op :
     Hip_DpsOp_AutoReifyInfer<"kquant_mul_mat_id_swiglu_q8_1"> {
-  let summary = "Expert-indexed gate and up K-quant projections, SwiGLU";
+  let summary = "Expert-indexed gate and up packed projections, SwiGLU";
   let description = [{
     `hip.kquant_mul_mat_id_q8_1` by an expert's gate and up matrices
-    (`gate_weights`, `up_weights`, each `[E, N, K]` of "q4_k" or "q6_k") of
+    (`gate_weights`, `up_weights`, each `[E, N, K]`; one format for both, or
+    "q4_k" with "q6_k") of
     the same route, returning `(gate * sigmoid(gate)) * up` as F32
     `[1, T, S, N]`: an expert feed-forward block's first half in one call.
   }];
@@ -7576,7 +7580,7 @@ def Hip_KQuantMulMatIdSwigluQ8_1Op :
 
 def Hip_KQuantMulMatIdWeightedSumQ8_1Op :
     Hip_DpsOp_AutoReifyInfer<"kquant_mul_mat_id_weighted_sum_q8_1"> {
-  let summary = "Expert-indexed K-quant projections summed by route weights";
+  let summary = "Expert-indexed packed projections summed by route weights";
   let description = [{
     Each token's routes (`quantized_activation` `[1, T, S, (K / 32) * 36]`,
     a row per route) by their experts' matrices (`[E, N, K]`), each times its
