@@ -40,8 +40,8 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
-#include <windows.h>
 #include <process.h>
+#include <windows.h>
 #else
 #include <dlfcn.h>
 #include <unistd.h>
