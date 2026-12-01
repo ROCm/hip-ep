@@ -18,13 +18,20 @@
 // round ties-to-even and saturate. There is no f32->ui8 cast kernel, so the
 // zero point is rounded and clipped in f32, then cast f32->i32->ui8.
 //
+// The range, scale and zero point are tensor<1xT>, not rank 0: the rocMLIR
+// elementwise fusion takes no rank-0 op, and with one-element vectors the
+// whole scale / zero-point chain and the quantize become one kernel instead
+// of about fourteen launches. A one-element scale is per-tensor for both the
+// HIP kernel and the TOSA lowering. The results are reshaped back to the
+// ONNX result types.
+//
 //   Before:
 //     %y, %scale, %zp = "onnx.DynamicQuantizeLinear"(%x)
 //         : (tensor<NxCxHxWxf32>) -> (tensor<NxCxHxWxui8>, tensor<f32>,
 //         tensor<ui8>)
 //
 //   After:
-//     %xmin = hip.reduce_min ...          // one axis at a time, down to rank 0
+//     %xmin = hip.reduce_min ...          // one axis at a time, down to [1]
 //     %xmax = hip.reduce_max ...
 //     %scale = hip.where(%eq, %one, %raw)  // raw == 0 selects 1
 //     %zp = hip.cast(hip.cast(clip(hip.round(...))))
@@ -43,13 +50,13 @@ namespace mlir {
 namespace hip {
 namespace {
 
-/// 0-D `onnx.Constant`. Phase-2 constant lowering consumes it; this pass runs
-/// with ExistingOps, so a synthesized onnx elementwise op would not be
-/// rewritten here.
+/// One-element `onnx.Constant` (tensor<1xf32>). Phase-2 constant lowering
+/// consumes it; this pass runs with ExistingOps, so a synthesized onnx
+/// elementwise op would not be rewritten here.
 static mlir::Value buildScalarConstant(mlir::PatternRewriter &rewriter,
                                        mlir::Location loc,
                                        llvm::APFloat value) {
-  auto scalarType = mlir::RankedTensorType::get({}, rewriter.getF32Type());
+  auto scalarType = mlir::RankedTensorType::get({1}, rewriter.getF32Type());
   auto attr = mlir::DenseElementsAttr::get(scalarType, value);
   mlir::OperationState state(loc, "onnx.Constant");
   state.addTypes(scalarType);
@@ -61,40 +68,6 @@ static mlir::Value buildScalarConstant(mlir::PatternRewriter &rewriter,
 /// degenerate shape such as `tensor<1x1xf32>`).
 static bool isSingleElement(mlir::RankedTensorType type) {
   return type.hasStaticShape() && type.getNumElements() == 1;
-}
-
-/// Fold the last axis, repeating until the value is rank 0. One axis per
-/// reduce matches the HIP reduce lowering, which infers a single reduced
-/// axis from the trailing shape.
-template <typename ReduceOp>
-static mlir::Value reduceToScalar(mlir::PatternRewriter &rewriter,
-                                  mlir::Location loc, mlir::Value context,
-                                  mlir::Value input) {
-  mlir::Value current = input;
-  auto elemType =
-      mlir::cast<mlir::RankedTensorType>(input.getType()).getElementType();
-  while (mlir::cast<mlir::RankedTensorType>(current.getType()).getRank() > 0) {
-    auto curType = mlir::cast<mlir::RankedTensorType>(current.getType());
-    int64_t axis = curType.getRank() - 1;
-    llvm::SmallVector<int64_t> outShape(curType.getShape().drop_back());
-    auto outType = mlir::RankedTensorType::get(outShape, elemType);
-    mlir::Value init = createEmptyTensor(rewriter, loc, outType, current);
-
-    auto axesType = mlir::RankedTensorType::get({1}, rewriter.getI64Type());
-    llvm::SmallVector<int64_t, 1> axesVec = {axis};
-    auto axesAttr = mlir::DenseIntElementsAttr::get(axesType, axesVec);
-    mlir::Value axes =
-        mlir::arith::ConstantOp::create(rewriter, loc, axesType, axesAttr);
-
-    auto reduced =
-        ReduceOp::create(rewriter, loc, context, current, axes, init,
-                         rewriter.getI64IntegerAttr(/*keepdims=*/0),
-                         rewriter.getI64IntegerAttr(/*noop_with_empty_axes=*/0),
-                         getConstantReducedAxesAttr(rewriter, current, axes,
-                                                    /*noopWithEmptyAxes=*/0));
-    current = reduced->getResult(0);
-  }
-  return current;
 }
 
 static mlir::Value reshapeTo(mlir::PatternRewriter &rewriter,
@@ -111,6 +84,52 @@ static mlir::Value reshapeTo(mlir::PatternRewriter &rewriter,
       mlir::tensor::FromElementsOp::create(rewriter, loc, shapeType, dims);
   return mlir::tensor::ReshapeOp::create(rewriter, loc, dstType, src, shape)
       .getResult();
+}
+
+/// Fold the last axis, repeating until the value is tensor<1xT>. One axis per
+/// reduce matches the HIP reduce lowering, which infers a single reduced
+/// axis from the trailing shape. The last fold keeps its axis (keepdims), so
+/// a rank-1 input of N elements, or a leading extent other than 1, also ends
+/// as [1]; a [1, ...] input stops at [1] without reducing the unit axis.
+template <typename ReduceOp>
+static mlir::Value reduceToScalar(mlir::PatternRewriter &rewriter,
+                                  mlir::Location loc, mlir::Value context,
+                                  mlir::Value input) {
+  mlir::Value current = input;
+  auto elemType =
+      mlir::cast<mlir::RankedTensorType>(input.getType()).getElementType();
+  auto isOneElementVector = [](mlir::RankedTensorType type) {
+    return type.getRank() == 1 && type.getDimSize(0) == 1;
+  };
+  if (mlir::cast<mlir::RankedTensorType>(current.getType()).getRank() == 0)
+    current = reshapeTo(rewriter, loc, current,
+                        mlir::RankedTensorType::get({1}, elemType));
+  while (!isOneElementVector(
+      mlir::cast<mlir::RankedTensorType>(current.getType()))) {
+    auto curType = mlir::cast<mlir::RankedTensorType>(current.getType());
+    int64_t axis = curType.getRank() - 1;
+    bool keep = curType.getRank() == 1;
+    llvm::SmallVector<int64_t> outShape(curType.getShape().drop_back());
+    if (keep)
+      outShape.push_back(1);
+    auto outType = mlir::RankedTensorType::get(outShape, elemType);
+    mlir::Value init = createEmptyTensor(rewriter, loc, outType, current);
+
+    auto axesType = mlir::RankedTensorType::get({1}, rewriter.getI64Type());
+    llvm::SmallVector<int64_t, 1> axesVec = {axis};
+    auto axesAttr = mlir::DenseIntElementsAttr::get(axesType, axesVec);
+    mlir::Value axes =
+        mlir::arith::ConstantOp::create(rewriter, loc, axesType, axesAttr);
+
+    auto reduced =
+        ReduceOp::create(rewriter, loc, context, current, axes, init,
+                         rewriter.getI64IntegerAttr(keep ? 1 : 0),
+                         rewriter.getI64IntegerAttr(/*noop_with_empty_axes=*/0),
+                         getConstantReducedAxesAttr(rewriter, current, axes,
+                                                    /*noopWithEmptyAxes=*/0));
+    current = reduced->getResult(0);
+  }
+  return current;
 }
 
 static mlir::Value castSameShape(mlir::PatternRewriter &rewriter,
@@ -178,7 +197,7 @@ mlir::LogicalResult DynamicQuantizeLinearToHip::matchAndRewrite(
   mlir::Value xMax =
       reduceToScalar<mlir::hip::ReduceMaxOp>(rewriter, loc, context, input);
 
-  auto scalarF32 = mlir::RankedTensorType::get({}, rewriter.getF32Type());
+  auto scalarF32 = mlir::RankedTensorType::get({1}, rewriter.getF32Type());
   mlir::Value zero = buildScalarConstant(rewriter, loc, llvm::APFloat(0.0f));
   mlir::Value one = buildScalarConstant(rewriter, loc, llvm::APFloat(1.0f));
   mlir::Value c255 = buildScalarConstant(rewriter, loc, llvm::APFloat(255.0f));
@@ -206,7 +225,7 @@ mlir::LogicalResult DynamicQuantizeLinearToHip::matchAndRewrite(
 
   // A zero span (every element is 0) is defined as scale 1, not a division
   // by zero in the zero-point formula.
-  auto i1Type = mlir::RankedTensorType::get({}, rewriter.getI1Type());
+  auto i1Type = mlir::RankedTensorType::get({1}, rewriter.getI1Type());
   mlir::Value eqInit = createEmptyTensor(rewriter, loc, i1Type, scaleRaw);
   mlir::Value isZero =
       mlir::hip::EqualOp::create(rewriter, loc, context, scaleRaw, zero, eqInit)
