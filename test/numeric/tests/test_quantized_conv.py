@@ -229,3 +229,57 @@ class TestConvInteger:
             (1, 2, 0, 2),
         ):
             assert int(got[batch, oc, oh, ow]) == cell(batch, oc, oh, ow)
+
+    # Constant weights with nonzero zero points take the folded lowering on the
+    # rocMLIR path: one quant_conv, a one-channel window-sum quant_conv for the
+    # weight zero point, and a compile-time correction for the input zero point
+    # that varies at the padded borders. Values differ by channel and position.
+    @staticmethod
+    def _pattern(shape, mod, a, b, c, d, dtype=np.uint8):
+        out = np.empty(shape, dtype=dtype)
+        for idx in np.ndindex(*shape):
+            out[idx] = (a * idx[0] + b * idx[1] + c * idx[2] + d * idx[3]) % mod
+        return out
+
+    def test_padded_nonzero_zero_points(self, model_runner):
+        x = self._pattern((1, 3, 7, 6), 251, 1, 37, 11, 23)
+        w = self._pattern((4, 3, 3, 3), 241, 53, 29, 7, 13)
+        model = _conv_integer(x, w, np.uint8(13), np.uint8(117), pad=1)
+        actual, expected = model_runner.run_sample(model, [x])
+        compare_outputs(actual, expected, atol=0, rtol=0)
+
+    def test_padded_stride2_ragged_borders(self, model_runner):
+        x = self._pattern((1, 2, 8, 9), 256, 1, 91, 17, 5)
+        w = self._pattern((3, 2, 3, 3), 256, 71, 19, 3, 31)
+        model = _conv_integer(x, w, np.uint8(200), np.uint8(3), stride=2, pad=1)
+        actual, expected = model_runner.run_sample(model, [x])
+        compare_outputs(actual, expected, atol=0, rtol=0)
+
+    def test_dynamic_quantize_then_padded_conv(self, model_runner):
+        # The input zero point is a runtime value (DynamicQuantizeLinear).
+        x = np.linspace(-1.5, 2.5, 3 * 9 * 9, dtype=np.float32).reshape(1, 3, 9, 9)
+        w = self._pattern((5, 3, 3, 3), 233, 41, 17, 5, 11)
+        x_info = helper.make_tensor_value_info("x", TensorProto.FLOAT, list(x.shape))
+        y_info = helper.make_tensor_value_info("y", TensorProto.INT32, [1, 5, 9, 9])
+        nodes = [
+            helper.make_node("DynamicQuantizeLinear", ["x"], ["q", "s", "zp"]),
+            helper.make_node(
+                "ConvInteger",
+                ["q", "w", "zp", "w_zp"],
+                ["y"],
+                kernel_shape=[3, 3],
+                strides=[1, 1],
+                pads=[1, 1, 1, 1],
+                dilations=[1, 1],
+                group=1,
+            ),
+        ]
+        inits = [
+            numpy_helper.from_array(w, "w"),
+            numpy_helper.from_array(np.asarray(120, dtype=np.uint8), "w_zp"),
+        ]
+        model = make_model_from_nodes(
+            nodes, [x_info], [y_info], initializers=inits, opset=13
+        )
+        actual, expected = model_runner.run_sample(model, [x])
+        compare_outputs(actual, expected, atol=0, rtol=0)
