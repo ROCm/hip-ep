@@ -81,7 +81,8 @@ The destination contains:
 - the new data file `decoder/mla_latent.data`.
 
 The tool never writes into the source. It checks its input before creating
-anything, and refuses an already converted model.
+anything, and refuses an already converted model, a source below opset 24,
+and a destination that exists and is not empty.
 
 ## Checking that hip-ep fuses all layers
 
