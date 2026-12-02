@@ -12,10 +12,14 @@ namespace {
 // hip.tensor_scatter(%ctx) ins(%past, %update) [write_indices(%wi)]
 //     outs(%out) {axis, circular}
 // -> wrap_tensor_scatter(state, past, update, write_indices, out, elem_bytes,
-//                        batch, outer, max_seq, seq, inner, circular)
+//                        batch, outer, max_seq, seq, inner, circular,
+//                        write_indices_len, update_batch, update_outer,
+//                        update_inner)
 //
 // The buffers are viewed as [batch, outer, max_seq | seq, inner]: outer is
 // the product of the dims between batch and axis, inner of the dims after it.
+// The update's own extents (and the write_indices length, -1 without it) are
+// passed too, so the runtime can reject dynamic shapes that do not match past.
 struct TensorScatterOpLowering
     : public ConvertOpToLLVMPattern<TensorScatterOp> {
   using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
@@ -70,9 +74,19 @@ struct TensorScatterOpLowering
         getMemRefDimSize(updateType, axis, adaptor.getUpdate(), rewriter, loc),
         dimProduct(pastType, adaptor.getPast(), axis + 1, rank),
         i64Const(op.getCircular() ? 1 : 0)};
+    if (Value wi = op.getWriteIndices())
+      args.push_back(getMemRefDimSize(cast<MemRefType>(wi.getType()), 0,
+                                      adaptor.getWriteIndices(), rewriter,
+                                      loc));
+    else
+      args.push_back(i64Const(-1));
+    args.push_back(
+        getMemRefDimSize(updateType, 0, adaptor.getUpdate(), rewriter, loc));
+    args.push_back(dimProduct(updateType, adaptor.getUpdate(), 1, axis));
+    args.push_back(dimProduct(updateType, adaptor.getUpdate(), axis + 1, rank));
 
     SmallVector<Type> paramTypes(5, ptrType);
-    paramTypes.append(7, i64Type);
+    paramTypes.append(11, i64Type);
     FailureOr<LLVM::LLVMFuncOp> funcOp = LLVM::lookupOrCreateFn(
         rewriter, module, kWrapTensorScatter, paramTypes, i32Type);
     if (failed(funcOp))
