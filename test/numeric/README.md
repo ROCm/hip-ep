@@ -225,7 +225,8 @@ cd test\numeric
 pytest --backend ort_ep ^
        --ep-name      hipgpu ^
        --ep-dll       "..\..\..\install\bin\hipgpu.dll" ^
-       --ep-option    config_file=..\..\..\install\bin\morphizen_config.json
+       --ep-option    config_file=..\..\..\install\bin\morphizen_config.json ^
+       --ep-option    gpu_backend=hip
 ```
 
 **Linux (bash):**
@@ -238,7 +239,8 @@ cd test/numeric
 pytest --backend ort_ep \
        --ep-name      hipgpu \
        --ep-dll       ../../../install/lib/libhipgpu.so \
-       --ep-option    config_file=../../../install/bin/morphizen_config.json
+       --ep-option    config_file=../../../install/bin/morphizen_config.json \
+       --ep-option    gpu_backend=hip
 ```
 
 What each piece does:
@@ -261,6 +263,10 @@ What each piece does:
   install) and auto-prepends the resolved parent directory to `PATH`
   so the EP DLL's co-located dependencies are found at registration
   time.
+- **`--ep-option gpu_backend=hip`** -- these tests check the HIP
+  compiler. Without it the default `auto` sends most graphs to the
+  MIGraphX backend when its plugin is installed, so the HIP path would
+  go untested (see `docs/design/migraphx-backend.md`).
 - **`--ep-option config_file=...`** -- forwards the key/value into
   ORT's `provider_options` dict for this EP. **`config_file` is
   MorphiZen's own convention** (the EP's

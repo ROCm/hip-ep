@@ -473,8 +473,8 @@ jobs:
           $pkgRoot = "$PWD\gpu-test-package"
           $bin = "$pkgRoot\bin"
           if (-not (Test-Path "$bin\hipep_migraphx.dll")) {
-            Write-Host "[SKIP] hipep_migraphx.dll not in gpu-test-package"
-            exit 0
+            Write-Host "::error::hipep_migraphx.dll not in gpu-test-package (windows-build-real builds it with HIPDNN_EP_ENABLE_MIGRAPHX=ON)"
+            exit 1
           }
           $venv = "$PWD\mgx-coexist-venv"
           if (Test-Path $venv) { Remove-Item $venv -Recurse -Force }
@@ -511,8 +511,8 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $false
           $pkgRoot = "$PWD\gpu-test-package"
           if (-not (Test-Path "$pkgRoot\bin\hipep_migraphx.dll")) {
-            Write-Host "[SKIP] MIGraphX plugin not built"
-            exit 0
+            Write-Host "::error::hipep_migraphx.dll not in gpu-test-package (windows-build-real builds it with HIPDNN_EP_ENABLE_MIGRAPHX=ON)"
+            exit 1
           }
           $venv = "$PWD\mgx-wheel-venv"
           if (Test-Path $venv) { Remove-Item $venv -Recurse -Force }
@@ -618,8 +618,8 @@ jobs:
           $bin = "$PWD\gpu-test-package\bin"
           $models = "$PWD\gpu-test-package\models"
           if (-not (Test-Path "$bin\hipep_migraphx.dll")) {
-            Write-Host "[SKIP] hipep_migraphx.dll not in gpu-test-package"
-            exit 0
+            Write-Host "::error::hipep_migraphx.dll not in gpu-test-package (windows-build-real builds it with HIPDNN_EP_ENABLE_MIGRAPHX=ON)"
+            exit 1
           }
           $env:PATH = "$bin;$env:PATH"
           $env:MORPHIZEN_EP_LIB = "$bin\hipgpu.dll"
@@ -677,8 +677,8 @@ jobs:
           $pkgRoot = "$PWD\gpu-test-package"
           $bin = "$pkgRoot\bin"
           if (-not (Test-Path "$bin\hipep_migraphx.dll")) {
-            Write-Host "[SKIP] hipep_migraphx.dll not in gpu-test-package"
-            exit 0
+            Write-Host "::error::hipep_migraphx.dll not in gpu-test-package (windows-build-real builds it with HIPDNN_EP_ENABLE_MIGRAPHX=ON)"
+            exit 1
           }
           $venv = "$PWD\pai-venv"
           if (-not (Test-Path "$venv\Scripts\python.exe")) { python -m venv $venv }

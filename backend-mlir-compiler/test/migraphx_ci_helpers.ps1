@@ -55,6 +55,7 @@ function Compare-Dump($epDir, $cpuDir) {
     if (-not (Test-Path $epFile)) { Write-Host "[ERROR] missing $epFile"; $worst = [double]::NaN; continue }
     $a = [IO.File]::ReadAllBytes($epFile)
     $b = [IO.File]::ReadAllBytes($f.FullName)
+    if ($a.Length -ne $b.Length) { Write-Host "[ERROR] $($f.Name): $($a.Length) bytes, CPU $($b.Length)"; $worst = [double]::NaN; continue }
     $n = $b.Length / 4
     $x = New-Object float[] $n; [Buffer]::BlockCopy($a, 0, $x, 0, $a.Length)
     $y = New-Object float[] $n; [Buffer]::BlockCopy($b, 0, $y, 0, $b.Length)
@@ -64,7 +65,8 @@ function Compare-Dump($epDir, $cpuDir) {
       $d = [Math]::Abs($x[$i] - $y[$i]); if ($d -gt $maxAbs) { $maxAbs = $d }
       if ($x[$i] -gt $x[$ix]) { $ix = $i }; if ($y[$i] -gt $y[$iy]) { $iy = $i }
     }
-    $cos = if ($nx -gt 0 -and $ny -gt 0) { $dot / [Math]::Sqrt($nx * $ny) } else { [double]($nx -eq $ny) }
+    # An all-zero output matches nothing: report NaN, not cosine 1.
+    $cos = if ($nx -gt 0 -and $ny -gt 0) { $dot / [Math]::Sqrt($nx * $ny) } else { [double]::NaN }
     Write-Host ("  {0}: {1} values, cosine={2:F6}, max|diff|={3:G4}" -f $f.Name, $n, $cos, $maxAbs)
     if ([double]::IsNaN($cos) -or $cos -lt $worst) { $worst = $cos }  # keep NaN
     if ($n -eq 1000) { $top1 = "$($ix -eq $iy)" }

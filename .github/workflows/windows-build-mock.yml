@@ -122,7 +122,11 @@ jobs:
         shell: bash
         run: |
           BUILD="${{ runner.workspace }}/build/mock"
-          git lfs pull --include "backend-mlir-compiler/test/models/*"
+          # The checkout skips LFS, so generate the test models in place.
+          python -m pip install -q onnx numpy
+          M=backend-mlir-compiler/test/models
+          python backend-mlir-compiler/test/gen_two_layer_conv_model.py --output $M/two_layer_conv.onnx
+          python backend-mlir-compiler/test/gen_migraphx_routing_models.py --output-dir $M
           cmake -B "$BUILD" -Dmorphizen_ENABLE_UNIT_TEST=ON
           cmake --build "$BUILD" --config Release --target test-e2e-migraphx-mock
           PATH="${{ runner.workspace }}/ort-install/bin:${{ runner.workspace }}/ort-install/lib:$PATH" \
