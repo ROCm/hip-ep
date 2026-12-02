@@ -128,7 +128,7 @@ OnnxDialectKind onnxDialectKind() {
 }
 } // namespace
 
-std::string rocMlirArtifactTarget() {
+std::string rocMlirArtifactTargetFor(int64_t (*numCU)()) {
 #ifdef ENABLE_ROCMLIRTRITON
   // Mirror the dispatch order in compileImpl: HIPDNN_EP_PIPELINE and
   // HIPDNN_EP_HIPSR take precedence, so the rocMLIR arm (and its HSACO) is
@@ -143,8 +143,18 @@ std::string rocMlirArtifactTarget() {
     // built with another space must not be reused: the cache is keyed on the
     // graph alone.
     mlir::hip::AutotuneSpace space;
-    if (!target.empty() && mlir::hip::rocMlirAutotuneFromEnv(space))
+    const bool autotune =
+        !target.empty() && mlir::hip::rocMlirAutotuneFromEnv(space);
+    if (autotune)
       target += std::string("+autotune=") + mlir::hip::autotuneSpaceName(space);
+    // rock.num_cu changes tile grouping and which split-K variants exist, and
+    // split-K variants enter only the full and exhaustive spaces, so an
+    // artifact tuned for another CU count or split-K setting is not reused.
+    if (int64_t cu = target.empty() ? 0 : numCU(); cu > 0)
+      target += "+cu=" + std::to_string(cu);
+    if (autotune && space != mlir::hip::AutotuneSpace::Quick &&
+        mlir::hip::rocMlirSplitKTuningEnabled())
+      target += "+splitk";
     // The same holds for the kernel plan: without standalone elementwise
     // kernels the leftover modules run as HIP ops, a different artifact.
     if (!target.empty() &&
@@ -152,8 +162,18 @@ std::string rocMlirArtifactTarget() {
       target += "+no-standalone-ew";
     return target;
   }
+#else
+  (void)numCU;
 #endif
   return "";
+}
+
+std::string rocMlirArtifactTarget() {
+#ifdef ENABLE_ROCMLIRTRITON
+  return rocMlirArtifactTargetFor(&mlir::hip::resolveRocMlirNumCU);
+#else
+  return rocMlirArtifactTargetFor(nullptr);
+#endif
 }
 
 bool CompilerDriver::compile(llvm::StringRef input_mlir,
@@ -504,6 +524,7 @@ bool CompilerDriver::runMLIRPasses(
 
     mlir::hip::RocMlirEmbedOptions embedOpts;
     embedOpts.arch = mlir::hip::resolveRocMlirArch();
+    embedOpts.numCU = mlir::hip::resolveRocMlirNumCU();
     if (hip_env_is_on("HIPDNN_EP_ROCMLIR_VERBOSE")) {
       embedOpts.log = &llvm::errs();
       embedOpts.logPrefix = "[CompilerDriver/rocmlir]";
@@ -577,6 +598,27 @@ bool CompilerDriver::runMLIRPasses(
     mlir::hip::buildHipToLLVMPipeline(pm, rocMlirLlvmOpts);
 
     COMPILER_DEBUG_LOG("[CompilerDriver] HIPDNN_EP_ROCMLIR set\n");
+#endif
+#ifdef HIPDNN_EP_BUILD_GGML
+  } else if (module->hasAttr("ggml.schema")) {
+    // A ggml graph (a ggml backend's split): the ggml-to-hip pipeline, for
+    // the graphs of the schema the frontend emits.
+    constexpr llvm::StringLiteral ggmlSchema = "hip-ggml-graph-v1";
+    auto schema = module->getAttrOfType<mlir::StringAttr>("ggml.schema");
+    if (!schema || schema.getValue() != ggmlSchema) {
+      error_message = "the ggml-to-hip pipeline requires ggml.schema = \"" +
+                      ggmlSchema.str() + "\"";
+      return false;
+    }
+    mlir::hip::OnnxToHipPipelineOptions ggmlOpts;
+    ggmlOpts.externalizeMinNumElements =
+        mlir::hip::kDefaultExternalizeMinNumElements;
+    ggmlOpts.skipConstantData = options.skip_constant_data;
+    mlir::hip::buildGgmlToHipPipeline(pm, ggmlOpts, fileSystem_);
+
+    mlir::hip::HipToLLVMPipelineOptions hipToLlvmOpts;
+    hipToLlvmOpts.constantsFile = options.constants_file;
+    mlir::hip::buildHipToLLVMPipeline(pm, hipToLlvmOpts);
 #endif
   } else {
     mlir::hip::OnnxToHipPipelineOptions onnxToHipOpts;
