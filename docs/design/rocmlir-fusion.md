@@ -43,6 +43,15 @@ is an anchor, through fusable views and pointwise ops that each have one
 reader. The anchor pass then takes the slice as a view of the anchor operand or
 inside a prologue module. A graph output or a HIP-op reader would copy it.
 
+The pointwise ops that follow every member of a group in the same way, such as
+a Relu after each convolution, run once on the merged result, before the slices.
+The kernel of the wide op then takes them as its epilogue, and the readers take
+plain slices that carry no pointwise work of their own. Only the leading ops
+that all members share move, and each member's remaining ops stay on its slice.
+An epilogue op must map one tensor operand element by element, take only inline
+scalar constants besides it, keep the type, and be the only reader of the op
+before it.
+
 The pass runs first so that `hip-rocmlir-prepare-quant` splits a merged
 matmul_nbits like any other.
 

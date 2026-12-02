@@ -1188,6 +1188,14 @@ def MergeSiblingMatmulsPass
     memory-address carriers are not read). The original constants are left
     for their other users.
 
+    The pointwise ops that follow every member of a group in the same way (a
+    Relu after each conv, for example) are applied once to the merged result
+    before the slices, where the kernel of the wide op takes them as its
+    epilogue. Only the leading ops that all members share move, and each must
+    map one tensor operand element by element, take only inline scalar
+    constants besides it, keep the type, and be the only reader of the op
+    before it. Any other op stays on its member's slice.
+
     The slices are strided views, so by default a sibling joins only when its
     one reader is an anchor (conv, matmul, gemm), through fusable views and
     pointwise ops that each have one reader: the rocMLIR anchor fusion then

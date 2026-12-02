@@ -129,3 +129,117 @@ func.func @keep_conv_concat_reader(%ctx: !hip.context, %x: tensor<1x2x2x2xf32>)
   %r = hip.conv(%ctx) ins(%q, %rw : tensor<1x1x2x2xf32>, tensor<1x1x1x1xf32>) outs(%e2 : tensor<1x1x2x2xf32>) {dilations = [1, 1], group = 1 : i64, kernel_shape = [1, 1], pads = [0, 0, 0, 0], strides = [1, 1]} : tensor<1x1x2x2xf32>
   return %ins, %r : tensor<1x2x2x2xf32>, tensor<1x1x2x2xf32>
 }
+
+// -----
+
+// The Relu that follows each convolution the same way runs once on the merged
+// result, before the slices, so the readers take plain channel slices.
+// CHECK-LABEL: func.func @merge_conv_epilogue
+// CHECK:         %[[C:.*]] = hip.conv(%arg0) ins(%arg1, %{{.*}} : tensor<1x2x2x2xf32>, tensor<2x2x1x1xf32>) outs(%{{.*}} : tensor<1x2x2x2xf32>)
+// CHECK:         %[[R:.*]] = hip.max(%arg0) ins(%[[C]], %{{.*}} : tensor<1x2x2x2xf32>, tensor<f32>) outs(%{{.*}} : tensor<1x2x2x2xf32>) : tensor<1x2x2x2xf32>
+// CHECK:         %[[P:.*]] = tensor.extract_slice %[[R]][0, 0, 0, 0] [1, 1, 2, 2] [1, 1, 1, 1]
+// CHECK:         %[[Q:.*]] = tensor.extract_slice %[[R]][0, 1, 0, 0] [1, 1, 2, 2] [1, 1, 1, 1]
+// CHECK-NOT:     hip.max
+// CHECK:         hip.conv(%arg0) ins(%[[P]], %{{.*}} :
+// CHECK:         hip.conv(%arg0) ins(%[[Q]], %{{.*}} :
+func.func @merge_conv_epilogue(%ctx: !hip.context, %x: tensor<1x2x2x2xf32>)
+    -> (tensor<1x1x2x2xf32>, tensor<1x1x2x2xf32>) {
+  %w0 = hip.constant {value = dense<1.0> : tensor<1x2x1x1xf32>} : tensor<1x2x1x1xf32>
+  %w1 = hip.constant {value = dense<2.0> : tensor<1x2x1x1xf32>} : tensor<1x2x1x1xf32>
+  %r0w = hip.constant {value = dense<3.0> : tensor<1x1x1x1xf32>} : tensor<1x1x1x1xf32>
+  %r1w = hip.constant {value = dense<4.0> : tensor<1x1x1x1xf32>} : tensor<1x1x1x1xf32>
+  %zero0 = hip.constant {value = dense<0.0> : tensor<f32>} : tensor<f32>
+  %zero1 = hip.constant {value = dense<0.0> : tensor<f32>} : tensor<f32>
+  %e0 = tensor.empty() : tensor<1x1x2x2xf32>
+  %e1 = tensor.empty() : tensor<1x1x2x2xf32>
+  %e2 = tensor.empty() : tensor<1x1x2x2xf32>
+  %e3 = tensor.empty() : tensor<1x1x2x2xf32>
+  %p = hip.conv(%ctx) ins(%x, %w0 : tensor<1x2x2x2xf32>, tensor<1x2x1x1xf32>) outs(%e0 : tensor<1x1x2x2xf32>) {dilations = [1, 1], group = 1 : i64, kernel_shape = [1, 1], pads = [0, 0, 0, 0], strides = [1, 1]} : tensor<1x1x2x2xf32>
+  %pr = hip.max(%ctx) ins(%p, %zero0 : tensor<1x1x2x2xf32>, tensor<f32>) outs(%e1 : tensor<1x1x2x2xf32>) : tensor<1x1x2x2xf32>
+  %q = hip.conv(%ctx) ins(%x, %w1 : tensor<1x2x2x2xf32>, tensor<1x2x1x1xf32>) outs(%e2 : tensor<1x1x2x2xf32>) {dilations = [1, 1], group = 1 : i64, kernel_shape = [1, 1], pads = [0, 0, 0, 0], strides = [1, 1]} : tensor<1x1x2x2xf32>
+  %qr = hip.max(%ctx) ins(%q, %zero1 : tensor<1x1x2x2xf32>, tensor<f32>) outs(%e3 : tensor<1x1x2x2xf32>) : tensor<1x1x2x2xf32>
+  %e4 = tensor.empty() : tensor<1x1x2x2xf32>
+  %e5 = tensor.empty() : tensor<1x1x2x2xf32>
+  %r0 = hip.conv(%ctx) ins(%pr, %r0w : tensor<1x1x2x2xf32>, tensor<1x1x1x1xf32>) outs(%e4 : tensor<1x1x2x2xf32>) {dilations = [1, 1], group = 1 : i64, kernel_shape = [1, 1], pads = [0, 0, 0, 0], strides = [1, 1]} : tensor<1x1x2x2xf32>
+  %r1 = hip.conv(%ctx) ins(%qr, %r1w : tensor<1x1x2x2xf32>, tensor<1x1x1x1xf32>) outs(%e5 : tensor<1x1x2x2xf32>) {dilations = [1, 1], group = 1 : i64, kernel_shape = [1, 1], pads = [0, 0, 0, 0], strides = [1, 1]} : tensor<1x1x2x2xf32>
+  return %r0, %r1 : tensor<1x1x2x2xf32>, tensor<1x1x2x2xf32>
+}
+
+// -----
+
+// Only the leading ops that every member shares move: both members apply the
+// Relu, but each scales the result by its own constant, which stays on the
+// slice.
+// CHECK-LABEL: func.func @merge_epilogue_prefix
+// CHECK:         %[[C:.*]] = hip.conv(%arg0) ins(%arg1, %{{.*}} : tensor<1x2x2x2xf32>, tensor<2x2x1x1xf32>)
+// CHECK:         %[[R:.*]] = hip.max(%arg0) ins(%[[C]], %{{.*}} : tensor<1x2x2x2xf32>, tensor<f32>)
+// CHECK:         %[[P:.*]] = tensor.extract_slice %[[R]][0, 0, 0, 0] [1, 1, 2, 2] [1, 1, 1, 1]
+// CHECK:         %[[Q:.*]] = tensor.extract_slice %[[R]][0, 1, 0, 0] [1, 1, 2, 2] [1, 1, 1, 1]
+// CHECK-NOT:     hip.max
+// CHECK:         %[[SP:.*]] = hip.mul(%arg0) ins(%[[P]], %{{.*}} : tensor<1x1x2x2xf32>, tensor<f32>)
+// CHECK:         %[[SQ:.*]] = hip.mul(%arg0) ins(%[[Q]], %{{.*}} : tensor<1x1x2x2xf32>, tensor<f32>)
+// CHECK:         hip.conv(%arg0) ins(%[[SP]], %{{.*}} :
+// CHECK:         hip.conv(%arg0) ins(%[[SQ]], %{{.*}} :
+func.func @merge_epilogue_prefix(%ctx: !hip.context, %x: tensor<1x2x2x2xf32>)
+    -> (tensor<1x1x2x2xf32>, tensor<1x1x2x2xf32>) {
+  %w0 = hip.constant {value = dense<1.0> : tensor<1x2x1x1xf32>} : tensor<1x2x1x1xf32>
+  %w1 = hip.constant {value = dense<2.0> : tensor<1x2x1x1xf32>} : tensor<1x2x1x1xf32>
+  %r0w = hip.constant {value = dense<3.0> : tensor<1x1x1x1xf32>} : tensor<1x1x1x1xf32>
+  %r1w = hip.constant {value = dense<4.0> : tensor<1x1x1x1xf32>} : tensor<1x1x1x1xf32>
+  %zero0 = hip.constant {value = dense<0.0> : tensor<f32>} : tensor<f32>
+  %zero1 = hip.constant {value = dense<0.0> : tensor<f32>} : tensor<f32>
+  %s0 = hip.constant {value = dense<2.0> : tensor<f32>} : tensor<f32>
+  %s1 = hip.constant {value = dense<3.0> : tensor<f32>} : tensor<f32>
+  %e0 = tensor.empty() : tensor<1x1x2x2xf32>
+  %e1 = tensor.empty() : tensor<1x1x2x2xf32>
+  %e2 = tensor.empty() : tensor<1x1x2x2xf32>
+  %e3 = tensor.empty() : tensor<1x1x2x2xf32>
+  %e4 = tensor.empty() : tensor<1x1x2x2xf32>
+  %e5 = tensor.empty() : tensor<1x1x2x2xf32>
+  %p = hip.conv(%ctx) ins(%x, %w0 : tensor<1x2x2x2xf32>, tensor<1x2x1x1xf32>) outs(%e0 : tensor<1x1x2x2xf32>) {dilations = [1, 1], group = 1 : i64, kernel_shape = [1, 1], pads = [0, 0, 0, 0], strides = [1, 1]} : tensor<1x1x2x2xf32>
+  %pr = hip.max(%ctx) ins(%p, %zero0 : tensor<1x1x2x2xf32>, tensor<f32>) outs(%e1 : tensor<1x1x2x2xf32>) : tensor<1x1x2x2xf32>
+  %ps = hip.mul(%ctx) ins(%pr, %s0 : tensor<1x1x2x2xf32>, tensor<f32>) outs(%e2 : tensor<1x1x2x2xf32>) -> tensor<1x1x2x2xf32>
+  %q = hip.conv(%ctx) ins(%x, %w1 : tensor<1x2x2x2xf32>, tensor<1x2x1x1xf32>) outs(%e3 : tensor<1x1x2x2xf32>) {dilations = [1, 1], group = 1 : i64, kernel_shape = [1, 1], pads = [0, 0, 0, 0], strides = [1, 1]} : tensor<1x1x2x2xf32>
+  %qr = hip.max(%ctx) ins(%q, %zero1 : tensor<1x1x2x2xf32>, tensor<f32>) outs(%e4 : tensor<1x1x2x2xf32>) : tensor<1x1x2x2xf32>
+  %qs = hip.mul(%ctx) ins(%qr, %s1 : tensor<1x1x2x2xf32>, tensor<f32>) outs(%e5 : tensor<1x1x2x2xf32>) -> tensor<1x1x2x2xf32>
+  %e6 = tensor.empty() : tensor<1x1x2x2xf32>
+  %e7 = tensor.empty() : tensor<1x1x2x2xf32>
+  %r0 = hip.conv(%ctx) ins(%ps, %r0w : tensor<1x1x2x2xf32>, tensor<1x1x1x1xf32>) outs(%e6 : tensor<1x1x2x2xf32>) {dilations = [1, 1], group = 1 : i64, kernel_shape = [1, 1], pads = [0, 0, 0, 0], strides = [1, 1]} : tensor<1x1x2x2xf32>
+  %r1 = hip.conv(%ctx) ins(%qs, %r1w : tensor<1x1x2x2xf32>, tensor<1x1x1x1xf32>) outs(%e7 : tensor<1x1x2x2xf32>) {dilations = [1, 1], group = 1 : i64, kernel_shape = [1, 1], pads = [0, 0, 0, 0], strides = [1, 1]} : tensor<1x1x2x2xf32>
+  return %r0, %r1 : tensor<1x1x2x2xf32>, tensor<1x1x2x2xf32>
+}
+
+// -----
+
+// Members that follow with different ops share no epilogue, so the wide
+// convolution is sliced right away and each op stays on its slice.
+// CHECK-LABEL: func.func @merge_no_common_epilogue
+// CHECK:         %[[C:.*]] = hip.conv(%arg0) ins(%arg1, %{{.*}} : tensor<1x2x2x2xf32>, tensor<2x2x1x1xf32>)
+// CHECK-NEXT:    %[[P:.*]] = tensor.extract_slice %[[C]][0, 0, 0, 0] [1, 1, 2, 2] [1, 1, 1, 1]
+// CHECK-NEXT:    %[[Q:.*]] = tensor.extract_slice %[[C]][0, 1, 0, 0] [1, 1, 2, 2] [1, 1, 1, 1]
+// CHECK:         %[[PR:.*]] = hip.max(%arg0) ins(%[[P]], %{{.*}} :
+// CHECK:         %[[QS:.*]] = hip.mul(%arg0) ins(%[[Q]], %{{.*}} :
+// CHECK:         hip.conv(%arg0) ins(%[[PR]], %{{.*}} :
+// CHECK:         hip.conv(%arg0) ins(%[[QS]], %{{.*}} :
+func.func @merge_no_common_epilogue(%ctx: !hip.context, %x: tensor<1x2x2x2xf32>)
+    -> (tensor<1x1x2x2xf32>, tensor<1x1x2x2xf32>) {
+  %w0 = hip.constant {value = dense<1.0> : tensor<1x2x1x1xf32>} : tensor<1x2x1x1xf32>
+  %w1 = hip.constant {value = dense<2.0> : tensor<1x2x1x1xf32>} : tensor<1x2x1x1xf32>
+  %r0w = hip.constant {value = dense<3.0> : tensor<1x1x1x1xf32>} : tensor<1x1x1x1xf32>
+  %r1w = hip.constant {value = dense<4.0> : tensor<1x1x1x1xf32>} : tensor<1x1x1x1xf32>
+  %zero = hip.constant {value = dense<0.0> : tensor<f32>} : tensor<f32>
+  %s = hip.constant {value = dense<2.0> : tensor<f32>} : tensor<f32>
+  %e0 = tensor.empty() : tensor<1x1x2x2xf32>
+  %e1 = tensor.empty() : tensor<1x1x2x2xf32>
+  %e2 = tensor.empty() : tensor<1x1x2x2xf32>
+  %e3 = tensor.empty() : tensor<1x1x2x2xf32>
+  %p = hip.conv(%ctx) ins(%x, %w0 : tensor<1x2x2x2xf32>, tensor<1x2x1x1xf32>) outs(%e0 : tensor<1x1x2x2xf32>) {dilations = [1, 1], group = 1 : i64, kernel_shape = [1, 1], pads = [0, 0, 0, 0], strides = [1, 1]} : tensor<1x1x2x2xf32>
+  %pr = hip.max(%ctx) ins(%p, %zero : tensor<1x1x2x2xf32>, tensor<f32>) outs(%e1 : tensor<1x1x2x2xf32>) : tensor<1x1x2x2xf32>
+  %q = hip.conv(%ctx) ins(%x, %w1 : tensor<1x2x2x2xf32>, tensor<1x2x1x1xf32>) outs(%e2 : tensor<1x1x2x2xf32>) {dilations = [1, 1], group = 1 : i64, kernel_shape = [1, 1], pads = [0, 0, 0, 0], strides = [1, 1]} : tensor<1x1x2x2xf32>
+  %qs = hip.mul(%ctx) ins(%q, %s : tensor<1x1x2x2xf32>, tensor<f32>) outs(%e3 : tensor<1x1x2x2xf32>) -> tensor<1x1x2x2xf32>
+  %e4 = tensor.empty() : tensor<1x1x2x2xf32>
+  %e5 = tensor.empty() : tensor<1x1x2x2xf32>
+  %r0 = hip.conv(%ctx) ins(%pr, %r0w : tensor<1x1x2x2xf32>, tensor<1x1x1x1xf32>) outs(%e4 : tensor<1x1x2x2xf32>) {dilations = [1, 1], group = 1 : i64, kernel_shape = [1, 1], pads = [0, 0, 0, 0], strides = [1, 1]} : tensor<1x1x2x2xf32>
+  %r1 = hip.conv(%ctx) ins(%qs, %r1w : tensor<1x1x2x2xf32>, tensor<1x1x1x1xf32>) outs(%e5 : tensor<1x1x2x2xf32>) {dilations = [1, 1], group = 1 : i64, kernel_shape = [1, 1], pads = [0, 0, 0, 0], strides = [1, 1]} : tensor<1x1x2x2xf32>
+  return %r0, %r1 : tensor<1x1x2x2xf32>, tensor<1x1x2x2xf32>
+}

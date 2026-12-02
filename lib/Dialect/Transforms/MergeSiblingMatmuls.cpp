@@ -29,6 +29,14 @@
 // also have N outermost, so they merge the same way. A convolution is sliced
 // along its channel dimension; the others along their last.
 //
+// The pointwise ops that follow every member of a group in the same way (a
+// Relu after each convolution, say) are applied once to the merged result,
+// before the slices, where the kernel of the wide op takes them as its
+// epilogue. Only the leading ops that all members share move; a member's other
+// ops stay on its slice. An epilogue op must map one tensor operand element by
+// element, take only inline scalar constants besides it, keep the type, and be
+// the only reader of the op before it.
+//
 // The slices are strided views of the merged result, so a reader that needs
 // contiguous memory gets a copy from PromoteStridedHipOperands. The pass runs
 // at the start of the rocMLIR fusion and, by default, merges only siblings
@@ -65,6 +73,7 @@
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/OperationSupport.h"
 #include "mlir/IR/PatternMatch.h"
+#include "mlir/Interfaces/DestinationStyleOpInterface.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 
 #include "llvm/ADT/MapVector.h"
@@ -357,6 +366,83 @@ Value createConstant(IRRewriter &rewriter, Location loc, RankedTensorType type,
       .getResult();
 }
 
+/// The tensor operand of a pointwise op whose other inputs are inline scalar
+/// constants: the op then maps each element of that operand on its own.
+OpOperand *getDataOperand(Operation *op) {
+  auto dps = dyn_cast<DestinationStyleOpInterface>(op);
+  if (!dps || dps.getNumDpsInits() != 1 || op->getNumResults() != 1)
+    return nullptr;
+  OpOperand *data = nullptr;
+  for (OpOperand *input : dps.getDpsInputOperands()) {
+    Value value = input->get();
+    if (!isa<RankedTensorType>(value.getType()) ||
+        isInlineScalarConstant(value))
+      continue;
+    if (data)
+      return nullptr;
+    data = input;
+  }
+  return data;
+}
+
+/// The pointwise ops that follow `value`, each the only reader of the one
+/// before, mapping its data operand element by element and keeping the type.
+/// This is what the kernel of the sibling would take as its epilogue.
+SmallVector<Operation *> getEpilogue(Value value) {
+  SmallVector<Operation *> ops;
+  while (value.hasOneUse()) {
+    Operation *user = *value.getUsers().begin();
+    if (!isFusablePointwise(user))
+      break;
+    OpOperand *data = getDataOperand(user);
+    if (!data || data->get() != value ||
+        user->getResult(0).getType() != value.getType())
+      break;
+    ops.push_back(user);
+    value = user->getResult(0);
+  }
+  return ops;
+}
+
+/// Whether two epilogue ops compute the same function of their data operand:
+/// the same op and attributes, and equal scalar constants in the same places.
+bool isSameEpilogueOp(Operation *a, Operation *b) {
+  if (a->getName() != b->getName() ||
+      a->getAttrDictionary() != b->getAttrDictionary() ||
+      a->getNumOperands() != b->getNumOperands())
+    return false;
+  OpOperand *dataA = getDataOperand(a);
+  OpOperand *dataB = getDataOperand(b);
+  if (dataA->getOperandNumber() != dataB->getOperandNumber())
+    return false;
+  auto dps = cast<DestinationStyleOpInterface>(a);
+  for (OpOperand *input : dps.getDpsInputOperands()) {
+    unsigned index = input->getOperandNumber();
+    if (input == dataA || !isa<RankedTensorType>(input->get().getType()))
+      continue;
+    auto constA = input->get().getDefiningOp<ConstantOp>();
+    auto constB = b->getOperand(index).getDefiningOp<ConstantOp>();
+    if (!constA || !constB || constA.getValueAttr() != constB.getValueAttr() ||
+        constA.getType() != constB.getType())
+      return false;
+  }
+  return true;
+}
+
+/// The number of leading epilogue ops that every member applies in the same
+/// way. Those run once on the merged result; the rest stay on each slice.
+size_t commonEpilogueLength(ArrayRef<SmallVector<Operation *>> epilogues) {
+  size_t common = epilogues.front().size();
+  for (const SmallVector<Operation *> &other : epilogues.drop_front()) {
+    size_t n = 0;
+    while (n < common && n < other.size() &&
+           isSameEpilogueOp(epilogues.front()[n], other[n]))
+      ++n;
+    common = n;
+  }
+  return common;
+}
+
 /// Merges `group` (two or more members, in block order). Returns false,
 /// leaving the IR unchanged, when a weight or bias cannot be read.
 bool mergeGroup(const Group &group, IRRewriter &rewriter) {
@@ -468,6 +554,40 @@ bool mergeGroup(const Group &group, IRRewriter &rewriter) {
       rewriter.create(loc, first.op->getName().getIdentifier(), operands,
                       TypeRange{mergedResultType}, attrs.getAttrs());
 
+  // The pointwise ops that follow every member the same way run once, on the
+  // merged result, where the kernel of the wide op takes them as its epilogue.
+  // Left on the slices they would each run in the kernel of a reader, and a
+  // reader that is not an anchor would copy the slice first.
+  SmallVector<SmallVector<Operation *>> epilogues;
+  for (const Sibling &s : group.members)
+    epilogues.push_back(getEpilogue(s.op->getResult(0)));
+  const size_t common = commonEpilogueLength(epilogues);
+  Value mergedValue = merged->getResult(0);
+  for (Operation *op : ArrayRef(epilogues.front()).take_front(common)) {
+    OpOperand *data = getDataOperand(op);
+    auto dps = cast<DestinationStyleOpInterface>(op);
+    Operation *clone = rewriter.clone(*op);
+    {
+      // The clone's scalar constants are cloned too: those of the first
+      // member may come after the insertion point.
+      OpBuilder::InsertionGuard guard(rewriter);
+      rewriter.setInsertionPoint(clone);
+      for (OpOperand *input : dps.getDpsInputOperands()) {
+        unsigned index = input->getOperandNumber();
+        if (input == data)
+          clone->setOperand(index, mergedValue);
+        else if (auto constant = input->get().getDefiningOp<ConstantOp>())
+          clone->setOperand(
+              index, rewriter.clone(*constant.getOperation())->getResult(0));
+      }
+      clone->setOperand(dps.getDpsInitsMutable()[0].getOperandNumber(),
+                        tensor::EmptyOp::create(rewriter, loc, mergedResultType,
+                                                firstInit.getDynamicSizes()));
+    }
+    clone->getResult(0).setType(mergedResultType);
+    mergedValue = clone->getResult(0);
+  }
+
   const int64_t rank = mergedResultType.getRank();
   // Slice sizes of the dims other than the sliced one: static dims as
   // attributes, dynamic ones read back from the merged result.
@@ -484,17 +604,34 @@ bool mergeGroup(const Group &group, IRRewriter &rewriter) {
           rewriter.getIndexAttr(mergedResultType.getDimSize(dim)));
   }
   int64_t offset = 0;
-  for (Sibling s : group.members) {
+  for (auto [index, member] : llvm::enumerate(group.members)) {
+    Sibling s = member;
     auto sliceType = cast<RankedTensorType>(s.op->getResult(0).getType());
     SmallVector<OpFoldResult> offsets(rank, rewriter.getIndexAttr(0));
     offsets[sliceDim] = rewriter.getIndexAttr(offset);
     SmallVector<OpFoldResult> sizes(baseSizes);
     sizes[sliceDim] = rewriter.getIndexAttr(s.n);
     SmallVector<OpFoldResult> strides(rank, rewriter.getIndexAttr(1));
-    Value slice = tensor::ExtractSliceOp::create(
-        rewriter, s.op->getLoc(), sliceType, merged->getResult(0), offsets,
-        sizes, strides);
-    rewriter.replaceOp(s.op, slice);
+    Value slice =
+        tensor::ExtractSliceOp::create(rewriter, s.op->getLoc(), sliceType,
+                                       mergedValue, offsets, sizes, strides);
+    // The slice replaces the end of the member's merged epilogue, or the
+    // member itself when it has none. The member's epilogue ops, last first,
+    // then have no readers left.
+    ArrayRef<Operation *> sharedOps =
+        ArrayRef(epilogues[index]).take_front(common);
+    Value end =
+        sharedOps.empty() ? s.op->getResult(0) : sharedOps.back()->getResult(0);
+    rewriter.replaceAllUsesWith(end, slice);
+    for (Operation *op : llvm::reverse(sharedOps)) {
+      SmallVector<Value> inputs(op->getOperands());
+      rewriter.eraseOp(op);
+      for (Value input : inputs)
+        if (Operation *def = input.getDefiningOp();
+            def && isa<tensor::EmptyOp, ConstantOp>(def) && def->use_empty())
+          rewriter.eraseOp(def);
+    }
+    rewriter.eraseOp(s.op);
     for (Value dead :
          {s.init, static_cast<Value>(s.weights.getResult()),
           s.bias ? static_cast<Value>(s.bias.getResult()) : Value(),
