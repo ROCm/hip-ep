@@ -18,6 +18,7 @@ fusion for the EP, `hip-rocmlir-compiler`, `rocmlir-pipeline` and the
 
 ```
 func.func(hip-hoist-pointwise-over-views)
+func.func(hip-merge-parallel-convs)
 func.func(hip-rocmlir-prepare-quant)
 func.func(hip-fuse-rocmlir-elementwise)
 func.func(hip-rocmlir-pre-fusion)
@@ -33,6 +34,51 @@ The fusion has two steps. The first step groups the pointwise ops into
 `hip.rocmlir_elementwise` modules without any anchor. The second step plans
 the kernel of every anchor on these modules, and then outlines the kernels.
 A module is one unit: an anchor takes a whole module or none of it.
+
+## hip-merge-parallel-convs
+
+Convolutions that read the same input with the same kernel shape, strides,
+pads and dilations differ only in their filters: the 1x1 reductions in front
+of the 3x3 and 5x5 branches of an Inception block, for example. Each is an
+anchor and so a kernel of its own. The pass replaces them by one convolution
+with the filters stacked on the output-channel axis, and each original result
+by a `tensor.extract_slice` of its channels, which the kernel of its reader
+absorbs as a view:
+
+```mlir
+// Before
+%a  = hip.conv(%ctx) ins(%x, %wa, %ba : ..., tensor<96x192x1x1xf16>, tensor<96xf16>) ...
+%ra = hip.max(%ctx) ins(%a, %zero : ...) ...
+%b  = hip.conv(%ctx) ins(%x, %wb, %bb : ..., tensor<16x192x1x1xf16>, tensor<16xf16>) ...
+%rb = hip.max(%ctx) ins(%b, %zero : ...) ...
+%c  = hip.conv(%ctx) ins(%ra, %wc : ...) ...   // 3x3
+%d  = hip.conv(%ctx) ins(%rb, %wd : ...) ...   // 5x5
+
+// After
+%m  = hip.conv(%ctx) ins(%x, %w, %bias : ..., tensor<112x192x1x1xf16>, tensor<112xf16>) ...
+%r  = hip.max(%ctx) ins(%m, %zero : ...) ...
+%ra = tensor.extract_slice %r[0, 0, 0, 0] [1, 96, 28, 28] [1, 1, 1, 1]
+%rb = tensor.extract_slice %r[0, 96, 0, 0] [1, 16, 28, 28] [1, 1, 1, 1]
+%c  = hip.conv(%ctx) ins(%ra, %wc : ...) ...
+%d  = hip.conv(%ctx) ins(%rb, %wd : ...) ...
+```
+
+The pointwise ops that follow a convolution, each the only reader of the op
+before it and with inline scalar constants as its other inputs, are the
+epilogue its kernel would take. Convolutions are merged only when these
+epilogues are the same op for op, and the merged convolution gets one copy of
+it in front of the slices, so it stays an epilogue.
+
+A slice that no kernel reads is a copy. The pass therefore merges only the
+convolutions whose result, after the epilogue, has one reader that is an
+anchor, possibly through views that a kernel absorbs on its input; a
+convolution whose result goes to a Concat or a pooling keeps its own kernel.
+At least two convolutions must qualify. The pass needs static shapes, one
+group, f16, bf16 or f32 data, and filters and biases it can read at compile
+time; a convolution without a bias contributes zeros to the merged bias.
+
+It runs after `hip-hoist-pointwise-over-views`, which moves an activation
+behind a view onto the convolution's result, where it counts as epilogue.
 
 ## hip-rocmlir-prepare-quant
 

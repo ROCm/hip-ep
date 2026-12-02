@@ -198,6 +198,32 @@ def HoistPointwiseOverViewsPass
   let dependentDialects = ["mlir::tensor::TensorDialect"];
 }
 
+def MergeParallelConvsPass
+    : Pass<"hip-merge-parallel-convs", "mlir::func::FuncOp"> {
+  let summary = "Merge convolutions that read one input with one geometry";
+  let description = [{
+    Single-group float convolutions that read the same input with the same
+    kernel shape, strides, pads and dilations differ only in their constant
+    filters. The pass replaces them by one convolution whose filter stacks
+    theirs on the output-channel axis (and whose bias stacks their biases,
+    zero for a convolution without one), and replaces each original result by
+    a tensor.extract_slice of its channels. Pointwise ops that follow every
+    such convolution identically, each the only reader of the op before it
+    and with inline scalar constants as its other inputs, are applied once to
+    the merged result, in front of the slices.
+
+    It looks only at the top-level block of main_graph, the block that the
+    anchor fusion plans, and merges only convolutions whose result (after
+    those pointwise ops) has one reader that is a conv, matmul or gemm
+    anchor, possibly through views a kernel absorbs. The rocMLIR fusion then
+    reads each slice inside the kernel of its reader, so one conv kernel
+    replaces several; a slice with any other reader would be a copy, and
+    such a convolution is left alone. Shapes must be static and the filters
+    and biases readable at compile time.
+  }];
+  let dependentDialects = ["mlir::tensor::TensorDialect"];
+}
+
 def RocMlirPreFusionPass
     : Pass<"hip-rocmlir-pre-fusion", "mlir::func::FuncOp"> {
   let summary = "Rewrite main_graph into forms the rocMLIR fusion can take";
