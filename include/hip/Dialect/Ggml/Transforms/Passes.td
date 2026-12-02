@@ -20,7 +20,13 @@ def GgmlSymbolizeShapesPass
     produced it. The request size is therefore recoverable only from where it
     entered -- the runtime inputs the module's `ggml.symbols` name -- and from
     what each operation does to its operands' extents. This pass seeds the
-    former and deduces the latter.
+    former and deduces the latter: every size the graph does not fix (a
+    declared symbol, a view's length or start, an extent whoever built the
+    graph chose) is an unknown, the operations' shape rules carry them to
+    their results, and what the operations require of them are equations
+    (`ShapeSolver.h`), solved alternately with the derivation until nothing
+    new is learnt. A view's length or start nothing decides is fixed at what
+    the capture saw.
 
     Every derived extent is checked against the capture it came from: evaluating
     it at that capture's symbol values must reproduce the observed extent
@@ -36,12 +42,11 @@ def GgmlSymbolizeShapesPass
     as per-value attributes.
 
     A module marked `ggml.infer_symbols` asks which of its declared symbols
-    are one size instead: each is a guess, and in IR order each operation's
-    requirements of its operands (`constrainOperands`) and a reshape's
-    elements make two guesses one, or a guess the number the other side
-    leaves it; what cannot be derived is fixed at what the capture saw. The
-    module gets `ggml.inferred` (each guess's class, or its number) and keeps
-    its layouts.
+    are one size instead: each is a guess, which the equations make one with
+    another, or a number. The module gets `ggml.inferred` (each guess's
+    class, or its number) and `ggml.inferred_bounds` (each class's least and
+    greatest size at which its views lie inside their sources) and keeps its
+    layouts.
   }];
   let dependentDialects = [
     "::mlir::ggml::GgmlDialect",
