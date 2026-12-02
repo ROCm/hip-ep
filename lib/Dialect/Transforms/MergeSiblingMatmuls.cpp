@@ -652,6 +652,10 @@ bool readByKernel(Value value) {
   while (value.hasOneUse()) {
     OpOperand &use = *value.use_begin();
     Operation *reader = use.getOwner();
+    for (Value operand : reader->getOperands())
+      if (auto type = dyn_cast<TensorType>(operand.getType());
+          type && !type.hasStaticShape())
+        return false;
     if (isAnchorOp(reader)) {
       auto dps = dyn_cast<DestinationStyleOpInterface>(reader);
       return !dps || !dps.isDpsInit(&use);
