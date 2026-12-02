@@ -19,6 +19,30 @@ struct PagedAttentionOpLowering : public ConvertOpToLLVMPattern<PageOp> {
   LogicalResult
   matchAndRewrite(PageOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
+    // Bufferization and view folding may expose strided DPS inputs. The
+    // ordinary promotion pass normalizes them before pointer-ABI lowering;
+    // imposing this condition in the op verifier prevents that pass from
+    // running. Inits are not promoted, so check every forwarded buffer here
+    // before emitting any IR or dropping descriptor offsets and strides.
+    SmallVector<Value> computeBuffers = {
+        op.getQuery(),        op.getKey(),
+        op.getValue(),        op.getKeyCache(),
+        op.getValueCache(),   op.getCumulativeSequenceLength(),
+        op.getPastSeqlens(),  op.getBlockTable(),
+        op.getCosCache(),     op.getSinCache(),
+        op.getOutput(),       op.getKeyCacheOut(),
+        op.getValueCacheOut()};
+    if constexpr (Mrope)
+      computeBuffers.push_back(op.getPositionIds());
+    for (Value value : computeBuffers) {
+      if (!value)
+        continue;
+      auto type = dyn_cast<MemRefType>(value.getType());
+      if (!type || !type.getLayout().isIdentity())
+        return op.emitOpError("requires identity-layout compute memrefs after "
+                              "strided operand promotion");
+    }
+
     Location loc = op.getLoc();
     ModuleOp module = op->template getParentOfType<ModuleOp>();
     Type ptrType = this->getPtrType();

@@ -4825,11 +4825,6 @@ LogicalResult PagedAttentionOp::verify() {
     return failure();
   }
 
-  for (Value value : data)
-    if (auto type = dyn_cast<MemRefType>(value.getType()))
-      if (!type.getLayout().isIdentity())
-        return emitOpError("requires contiguous row-major compute memrefs");
-
   const int64_t numHeads = getNumHeads();
   const int64_t kvNumHeads = getKvNumHeads();
   if (numHeads <= 0 || kvNumHeads <= 0 || numHeads % kvNumHeads != 0) {
@@ -4944,10 +4939,6 @@ static LogicalResult verifyPagedMropeAttention(PagedMropeAttentionOp op) {
   data.append({op.getOutput(), op.getKeyCacheOut(), op.getValueCacheOut()});
   if (failed(verifyDpsComputeOp(op, data, 3)))
     return failure();
-  for (Value value : data)
-    if (auto type = dyn_cast<MemRefType>(value.getType()))
-      if (!type.getLayout().isIdentity())
-        return op.emitOpError("requires contiguous row-major memrefs");
   auto q = cast<ShapedType>(op.getQuery().getType());
   auto pool = cast<ShapedType>(op.getKeyCache().getType());
   auto past = cast<ShapedType>(op.getPastSeqlens().getType());
