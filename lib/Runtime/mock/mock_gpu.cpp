@@ -520,6 +520,13 @@ int wrap_rocmlir(RuntimeState *state, const char *kernel_binary,
   return 0;
 }
 
+int wrap_rocmlir_any_order(RuntimeState *state, const char *kernel_binary,
+                           char *func_name, int64_t block_size,
+                           int64_t grid_size, void *kernargs, size_t size) {
+  return wrap_rocmlir(state, kernel_binary, func_name, block_size, grid_size,
+                      kernargs, size);
+}
+
 int wrap_group_query_attention_host_length(
     RuntimeState *state, int op_state_slot,
     // Inputs 1-7 (core GQA)

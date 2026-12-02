@@ -182,7 +182,7 @@ the selected perfConfig string are printed only with `--verbose`.
 | `hip-resolve-extern-constants` | module | Resolve extern constants → `memref.view` into the constants-blob argument. |
 | `assign-op-state-slots` | module | Assign one op-state slot per stateful op instance (op-state-slots design). No-op without stateful ops. |
 | `generate-op-state-init` | module | Emit `@hipdnn_ep_op_states_init_fn` from each stateful op's `generateOpStateInit`. No-op without stateful ops. |
-| `convert-hip-to-llvm` | module | Lower HIP ops to runtime C-API calls / LLVM dialect. |
+| `convert-hip-to-llvm` | module | Lower HIP ops to runtime C-API calls / LLVM dialect. With `HIPDNN_EP_ROCMLIR_ANY_ORDER=1` (read when the pass runs; off by default), consecutive `hip.rocmlir` dispatches with no GPU work between them form a group, and a later dispatch whose operand byte ranges neither read nor write anything a group member writes, and write nothing a member reads, is lowered to `wrap_rocmlir_any_order`. That launches it with `hipExtAnyOrderLaunch`, so it can run concurrently with the group; the next ordinary launch still waits for all of them. Operands whose views cannot be resolved to a byte range, and dispatches with a pre-fill, never join a group. |
 
 ### rocMLIR offload passes
 

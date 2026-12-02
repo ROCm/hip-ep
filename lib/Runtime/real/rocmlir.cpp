@@ -14,6 +14,7 @@
 #include <string>
 #include <unordered_map>
 
+#include <hip/hip_ext.h>
 #include <hip/hip_runtime.h>
 
 // RocMLIR dispatch runtime wrapper (hip.rocmlir).
@@ -130,9 +131,10 @@ int wrap_rocmlir_prefill(RuntimeState *state, void *buffer, int64_t count,
   return 0;
 }
 
-int wrap_rocmlir(RuntimeState *state, const char *kernel_binary,
-                 char *func_name, int64_t block_size, int64_t grid_size,
-                 void *kernargs, size_t size) {
+static int launch_rocmlir(RuntimeState *state, const char *kernel_binary,
+                          char *func_name, int64_t block_size,
+                          int64_t grid_size, void *kernargs, size_t size,
+                          bool any_order) {
   // The generated code drops this status, so a failure must also land in the
   // device error flag that inference_compute reads after the stream sync.
   // Otherwise a missed fill or launch leaves stale outputs that look valid.
@@ -174,15 +176,33 @@ int wrap_rocmlir(RuntimeState *state, const char *kernel_binary,
   void *config[] = {HIP_LAUNCH_PARAM_BUFFER_POINTER, kernargs,
                     HIP_LAUNCH_PARAM_BUFFER_SIZE, &size, HIP_LAUNCH_PARAM_END};
 
+  // hipExtModuleLaunchKernel takes the total work size, not the block count,
+  // as 32 bits. A grid whose work size does not fit takes the ordinary launch:
+  // it only loses the overlap.
+  if (any_order &&
+      static_cast<uint64_t>(grid_size) * static_cast<uint64_t>(block_size) >
+          UINT32_MAX)
+    any_order = false;
+
   // Clear any stale last-error before launch so the post-launch check reflects
   // only this dispatch.
   (void)hipGetLastError();
-  hipError_t err = hipModuleLaunchKernel(
-      kernel->func, static_cast<unsigned>(grid_size), 1, 1,
-      static_cast<unsigned>(block_size), 1, 1, /*sharedMemBytes=*/0, stream,
-      /*kernelParams=*/nullptr, config);
+  hipError_t err =
+      any_order
+          ? hipExtModuleLaunchKernel(
+                kernel->func, static_cast<uint32_t>(grid_size * block_size), 1,
+                1, static_cast<uint32_t>(block_size), 1, 1,
+                /*sharedMemBytes=*/0, stream, /*kernelParams=*/nullptr, config,
+                /*startEvent=*/nullptr, /*stopEvent=*/nullptr,
+                hipExtAnyOrderLaunch)
+          : hipModuleLaunchKernel(kernel->func,
+                                  static_cast<unsigned>(grid_size), 1, 1,
+                                  static_cast<unsigned>(block_size), 1, 1,
+                                  /*sharedMemBytes=*/0, stream,
+                                  /*kernelParams=*/nullptr, config);
   if (err != hipSuccess) {
-    fprintf(stderr, "wrap_rocmlir: hipModuleLaunchKernel failed: %s\n",
+    fprintf(stderr, "wrap_rocmlir: %s failed: %s\n",
+            any_order ? "hipExtModuleLaunchKernel" : "hipModuleLaunchKernel",
             hipGetErrorString(err));
     return finish(-1);
   }
@@ -193,4 +213,18 @@ int wrap_rocmlir(RuntimeState *state, const char *kernel_binary,
     return finish(-1);
   }
   return 0;
+}
+
+int wrap_rocmlir(RuntimeState *state, const char *kernel_binary,
+                 char *func_name, int64_t block_size, int64_t grid_size,
+                 void *kernargs, size_t size) {
+  return launch_rocmlir(state, kernel_binary, func_name, block_size, grid_size,
+                        kernargs, size, /*any_order=*/false);
+}
+
+int wrap_rocmlir_any_order(RuntimeState *state, const char *kernel_binary,
+                           char *func_name, int64_t block_size,
+                           int64_t grid_size, void *kernargs, size_t size) {
+  return launch_rocmlir(state, kernel_binary, func_name, block_size, grid_size,
+                        kernargs, size, /*any_order=*/true);
 }
