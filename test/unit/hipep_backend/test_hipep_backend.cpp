@@ -239,6 +239,13 @@ struct Context {
     r->src[0] = a, r->src[1] = b;
     return r;
   }
+  /// ggml_repeat_4d: `a` tiled to `ne`.
+  Tensor *repeat(const Tensor *a, std::initializer_list<int64_t> ne) {
+    Tensor *r = tensor(a->type, ne);
+    r->op = "REPEAT";
+    r->src[0] = a;
+    return r;
+  }
   /// ggml_fill_inplace: `value` into `a`'s own bytes.
   Tensor *fillInPlace(const Tensor *a, float value) {
     Tensor *r = viewOf(a);
@@ -1068,7 +1075,9 @@ void testSupportedOps() {
   Tensor *h = c.tensor(kBF16, {256, 4});
   check(!supported(c.add(h, h)), "no bf16 sum (the runtime has none)");
   Tensor *dst = c.tensor(kF32, {256, 4});
-  check(!supported(c.cpy(b, dst)), "no copy into another tensor");
+  check(supported(c.cpy(b, dst)), "a copy into another tensor (a state)");
+  Tensor *packed = c.tensor(kQ4K, {256, 4});
+  check(!supported(c.cpy(b, packed)), "no copy into a packed tensor");
   check(supported(c.padRows(b, 1)), "zeros after the rows");
   Tensor *circular = c.padRows(b, 1);
   circular->opParams[8] = 1;
@@ -1085,6 +1094,15 @@ void testSupportedOps() {
   check(
       !supported(c.getRows(c.tensor(kI32, {1, 8, 2}), c.tensor(kI32, {3, 2}))),
       "no i32 rows per batch row");
+  check(supported(c.repeat(c.tensor(kF32, {1, 4}), {16, 4})), "a repeat");
+  check(supported(c.getRows(a, indices)), "a packed table's rows");
+  check(!supported(
+            c.getRows(c.tensor(kQ4K, {256, 8, 2}), c.tensor(kI32, {3, 2}))),
+        "no rows of a packed table per batch row");
+  check(supported(c.cast(indices, kF32)), "i32 ids as f32 (ggml_cast)");
+  check(supported(c.fillInPlace(c.viewOf(b), 0.0f)), "a state's cell zeroed");
+  check(!supported(c.fillInPlace(c.viewOf(c.tensor(kF16, {256, 4})), 0.0f)),
+        "no f16 fill (the lowering has none)");
 }
 
 /// ggml's type numbers (GgmlTensor.h) name types the dialect has a block
