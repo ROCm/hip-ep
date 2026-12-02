@@ -6,16 +6,12 @@
 
 #include "../hipdnn_ep_runtime.h"
 #include "../runtime_state_internal.h"
-#include "hip/env.h"
 
 #include <algorithm>
 #include <array>
-#include <chrono>
 #include <climits>
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
-#include <string>
 #include <vector>
 
 #ifdef _WIN32
@@ -26,8 +22,6 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
-
-#include <psapi.h>
 #endif
 
 namespace {
@@ -37,8 +31,7 @@ constexpr int kSegments = 6;
 // rejects more than this many experts.
 constexpr int64_t kMaxPoolSlots = 1024;
 constexpr size_t kAlign = 256;
-constexpr size_t kSector = 4096;
-constexpr int kDirectQueueDepth = 32;
+constexpr int64_t kReserveBytes = 1024ll << 20;
 
 size_t alignUp(size_t v) { return (v + kAlign - 1) & ~(kAlign - 1); }
 
@@ -127,11 +120,6 @@ bool planSlotCache(int64_t budget, int64_t num_nodes, int64_t num_experts,
   return false;
 }
 
-double secondsSince(std::chrono::steady_clock::time_point t) {
-  return std::chrono::duration<double>(std::chrono::steady_clock::now() - t)
-      .count();
-}
-
 struct Pool {
   int64_t slots = 0;
   void *base = nullptr;
@@ -166,11 +154,6 @@ struct Pool {
   }
 };
 
-struct PhaseStats {
-  uint64_t calls = 0, hits = 0, misses = 0;
-  double t_wait = 0, t_lookup = 0, t_read = 0, t_h2d = 0;
-};
-
 struct Cache {
   int64_t num_nodes = 0;
   int64_t num_experts = 0;
@@ -194,18 +177,6 @@ struct Cache {
   uint8_t *staging = nullptr;
   size_t staging_cap = 0;
   std::vector<std::pair<int32_t, int32_t>> misses; // (slot, expert)
-
-  // HIPDNN_EP_QMOE_EXPERT_IO=direct: misses bypass the page cache and are read
-  // with unbuffered overlapped I/O instead of from the mapped views.
-  bool direct = false;
-#ifdef _WIN32
-  std::vector<std::pair<std::wstring, HANDLE>> files;
-  std::vector<std::array<HANDLE, kSegments>> node_files;
-  HANDLE io_events[kDirectQueueDepth] = {};
-#endif
-
-  bool stats = false;
-  PhaseStats decode, prefill;
 };
 
 struct PrepareCtx {
@@ -218,22 +189,6 @@ void destroyCache(RuntimeState *state) {
   auto *c = static_cast<Cache *>(state->qmoe_expert_cache);
   if (!c) {
     return;
-  }
-  if (c->stats) {
-    auto print = [&](const char *name, const PhaseStats &p) {
-      const uint64_t n = p.hits + p.misses;
-      fprintf(stderr,
-              "[QMoE offload] %s calls=%llu hits=%llu misses=%llu "
-              "hit_rate=%.4f miss_bytes=%llu wait=%.3fs lookup=%.3fs "
-              "read=%.3fs h2d_enqueue=%.3fs\n",
-              name, (unsigned long long)p.calls, (unsigned long long)p.hits,
-              (unsigned long long)p.misses,
-              n ? static_cast<double>(p.hits) / static_cast<double>(n) : 0.0,
-              (unsigned long long)(p.misses * c->expert_bytes), p.t_wait,
-              p.t_lookup, p.t_read, p.t_h2d);
-    };
-    print("decode", c->decode);
-    print("prefill", c->prefill);
   }
   for (Pool &p : c->pools) {
     if (p.base) {
@@ -251,16 +206,6 @@ void destroyCache(RuntimeState *state) {
   if (c->staging) {
     (void)hipHostFree(c->staging);
   }
-#ifdef _WIN32
-  for (auto &[path, h] : c->files) {
-    CloseHandle(h);
-  }
-  for (HANDLE e : c->io_events) {
-    if (e) {
-      CloseHandle(e);
-    }
-  }
-#endif
   delete c;
   state->qmoe_expert_cache = nullptr;
   state->qmoe_expert_cache_destroy = nullptr;
@@ -308,62 +253,37 @@ Cache *createCache(RuntimeState *state, const int64_t constants[kSegments],
   }
 
   const int64_t all = num_nodes * num_experts;
-  int64_t budget = 0;
   size_t free_bytes = 0;
-  const bool force_cache =
-      hipdnn_ep::env_string("HIPDNN_EP_QMOE_EXPERT_OFFLOAD") == "1";
-  const std::string mb =
-      hipdnn_ep::env_string("HIPDNN_EP_QMOE_EXPERT_CACHE_MB");
-  const std::string reserve_text =
-      hipdnn_ep::env_string("HIPDNN_EP_QMOE_EXPERT_RESERVE_MB");
-  const int64_t reserve_bytes =
-      static_cast<int64_t>(reserve_text.empty() ? 1024
-                                                : atoll(reserve_text.c_str()))
-      << 20;
+  size_t total_bytes = 0;
+  const bool mem_info_ok =
+      hipMemGetInfo(&free_bytes, &total_bytes) == hipSuccess;
+  if (!mem_info_ok) {
+    fprintf(stderr, "[QMoE offload] hipMemGetInfo failed\n");
+    free_bytes = 0;
+    total_bytes = 0;
+  }
   const size_t resident_bytes =
       bytesForSlots(num_experts, c->seg_bytes) * static_cast<size_t>(num_nodes);
-  if (!mb.empty()) {
-    // An explicit cache size is not resized and is never promoted to resident.
-    budget = static_cast<int64_t>(atoll(mb.c_str())) << 20;
-  } else {
-    size_t total_bytes = 0;
-    const bool mem_info_ok =
-        hipMemGetInfo(&free_bytes, &total_bytes) == hipSuccess;
-    if (!mem_info_ok) {
-      fprintf(stderr, "[QMoE offload] hipMemGetInfo failed\n");
-      free_bytes = 0;
-      total_bytes = 0;
-    }
-    const int64_t reported =
-        static_cast<int64_t>(free_bytes) - reserve_bytes;
-    int64_t ignored_total = 0;
-    int64_t ignored_pools = 0;
-    const bool reported_cache =
-        reported > 0 &&
-        planSlotCache(reported, num_nodes, num_experts, all, c->seg_bytes,
-                      c->expert_bytes, &ignored_total, &ignored_pools);
-    const bool reported_resident =
-        !force_cache && reported > 0 &&
-        static_cast<size_t>(reported) >= resident_bytes;
-    // free==0 is a bad report on some iGPUs: hipMalloc can still succeed.
-    // Probe instead of uploading every expert into a budget of zero.
-    if (!mem_info_ok || free_bytes == 0 ||
-        (!reported_resident && !reported_cache)) {
-      const size_t upper =
-          total_bytes > 0 ? total_bytes : static_cast<size_t>(16ull << 30);
-      const size_t probed = probeContiguousDeviceBytes(upper);
-      fprintf(stderr,
-              "[QMoE offload] hipMemGetInfo free=%zu; probed %zu contiguous "
-              "bytes\n",
-              free_bytes, probed);
-      free_bytes = probed;
-      budget = static_cast<int64_t>(probed) - reserve_bytes;
-    } else {
-      budget = reported;
-    }
-    c->resident = !force_cache && budget > 0 &&
-                  static_cast<size_t>(budget) >= resident_bytes;
+  const int64_t reported = static_cast<int64_t>(free_bytes) - kReserveBytes;
+  int64_t ignored_total = 0;
+  int64_t ignored_pools = 0;
+  const bool reported_cache =
+      reported > 0 &&
+      planSlotCache(reported, num_nodes, num_experts, all, c->seg_bytes,
+                    c->expert_bytes, &ignored_total, &ignored_pools);
+  const bool reported_resident =
+      reported > 0 && static_cast<size_t>(reported) >= resident_bytes;
+  // free==0 is a bad report on some iGPUs: hipMalloc can still succeed.
+  // Probe instead of uploading every expert into a budget of zero.
+  int64_t budget = reported;
+  if (!mem_info_ok || free_bytes == 0 ||
+      (!reported_resident && !reported_cache)) {
+    const size_t upper =
+        total_bytes > 0 ? total_bytes : static_cast<size_t>(16ull << 30);
+    const size_t probed = probeContiguousDeviceBytes(upper);
+    budget = static_cast<int64_t>(probed) - kReserveBytes;
   }
+  c->resident = budget > 0 && static_cast<size_t>(budget) >= resident_bytes;
   int64_t total = all;
   int64_t n_pools = 0;
   if (!c->resident &&
@@ -424,79 +344,10 @@ Cache *createCache(RuntimeState *state, const int64_t constants[kSegments],
     }
   }
 
-  const std::string io = hipdnn_ep::env_string("HIPDNN_EP_QMOE_EXPERT_IO");
-  if (io == "direct") {
-#ifdef _WIN32
-    c->direct = true;
-    c->node_files.resize(num_nodes);
-    for (HANDLE &e : c->io_events) {
-      e = CreateEventA(nullptr, TRUE, FALSE, nullptr);
-      if (!e) {
-        fprintf(stderr, "[QMoE offload] CreateEvent failed\n");
-        state->qmoe_expert_cache = c;
-        destroyCache(state);
-        return nullptr;
-      }
-    }
-#else
-    fprintf(stderr, "[QMoE offload] HIPDNN_EP_QMOE_EXPERT_IO=direct needs "
-                    "Windows\n");
-    state->qmoe_expert_cache = c;
-    destroyCache(state);
-    return nullptr;
-#endif
-  } else if (!io.empty() && io != "mmap") {
-    fprintf(stderr, "[QMoE offload] unknown HIPDNN_EP_QMOE_EXPERT_IO=%s\n",
-            io.c_str());
-    state->qmoe_expert_cache = c;
-    destroyCache(state);
-    return nullptr;
-  }
-
-  c->stats = hipdnn_ep::env_enabled("HIPDNN_EP_QMOE_EXPERT_STATS");
-  if (c->stats) {
-    fprintf(stderr,
-            "[QMoE offload] mode=%s nodes=%lld experts=%lld "
-            "expert_bytes=%lld slots=%lld of %lld pools=%lld io=%s "
-            "free_bytes=%zu\n",
-            c->resident ? "resident" : "cache", (long long)num_nodes,
-            (long long)num_experts, (long long)c->expert_bytes,
-            (long long)total, (long long)all, (long long)n_pools,
-            c->direct ? "direct" : "mmap", free_bytes);
-  }
   state->qmoe_expert_cache = c;
   state->qmoe_expert_cache_destroy = destroyCache;
   return c;
 }
-
-#ifdef _WIN32
-HANDLE openDirect(Cache *c, void *view) {
-  wchar_t device[MAX_PATH];
-  const DWORD n =
-      GetMappedFileNameW(GetCurrentProcess(), view, device, MAX_PATH);
-  if (n == 0) {
-    fprintf(stderr, "[QMoE offload] GetMappedFileName failed (%lu)\n",
-            GetLastError());
-    return nullptr;
-  }
-  const std::wstring path = L"\\\\?\\GLOBALROOT" + std::wstring(device, n);
-  for (const auto &[p, h] : c->files) {
-    if (p == path) {
-      return h;
-    }
-  }
-  HANDLE h = CreateFileW(
-      path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
-      FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED, nullptr);
-  if (h == INVALID_HANDLE_VALUE) {
-    fprintf(stderr, "[QMoE offload] unbuffered open failed (%lu)\n",
-            GetLastError());
-    return nullptr;
-  }
-  c->files.push_back({path, h});
-  return h;
-}
-#endif
 
 int registerNode(RuntimeState *state, Cache *c, int64_t node,
                  const int64_t constants[kSegments]) {
@@ -521,15 +372,6 @@ int registerNode(RuntimeState *state, Cache *c, int64_t node,
       return -1;
     }
     c->node_constants[node][j] = idx;
-#ifdef _WIN32
-    if (c->direct) {
-      HANDLE h = openDirect(c, state->disk_constants[idx].view);
-      if (!h) {
-        return -1;
-      }
-      c->node_files[node][j] = h;
-    }
-#endif
   }
   if (c->resident) {
     size_t bytes = 0;
@@ -590,110 +432,9 @@ void prefetch(RuntimeState *state, Cache *c, int64_t node) {
 #endif
 }
 
-#ifdef _WIN32
-// Unbuffered reads need sector-aligned offsets, sizes, and buffers, so each
-// segment is read as the enclosing sector range and uploaded from its skew.
-int loadDirect(RuntimeState *state, Cache *c, int64_t node, Pool &pool,
-               hipStream_t stream, PhaseStats &phase) {
-  struct Piece {
-    HANDLE file;
-    uint64_t offset;
-    DWORD bytes;
-    size_t staging;
-    size_t skew;
-    char *dst;
-    size_t len;
-  };
-  std::vector<Piece> pieces;
-  size_t need = 0;
-  for (const auto &[slot, expert] : c->misses) {
-    for (int j = 0; j < kSegments; ++j) {
-      const size_t sb = static_cast<size_t>(c->seg_bytes[j]);
-      if (sb == 0) {
-        continue;
-      }
-      const DiskConstant &dc =
-          state->disk_constants[c->node_constants[node][j]];
-      const uint64_t off =
-          static_cast<uint64_t>(dc.data -
-                                static_cast<const uint8_t *>(dc.view)) +
-          static_cast<uint64_t>(expert) * sb;
-      const uint64_t lo = off & ~static_cast<uint64_t>(kSector - 1);
-      const size_t bytes = static_cast<size_t>(
-          (off + sb - lo + kSector - 1) & ~static_cast<uint64_t>(kSector - 1));
-      pieces.push_back({c->node_files[node][j], lo, static_cast<DWORD>(bytes),
-                        need, static_cast<size_t>(off - lo),
-                        pool.seg[j] + static_cast<size_t>(slot) * sb, sb});
-      need += bytes;
-    }
-  }
-  if (growPinned(reinterpret_cast<void **>(&c->staging), &c->staging_cap,
-                 need) != 0 ||
-      reinterpret_cast<uintptr_t>(c->staging) % kSector != 0) {
-    fprintf(stderr,
-            "[QMoE offload] sector-aligned staging of %zu bytes "
-            "failed\n",
-            need);
-    return -1;
-  }
-
-  auto t = std::chrono::steady_clock::now();
-  OVERLAPPED ov[kDirectQueueDepth];
-  bool ok = true;
-  for (size_t i = 0; ok && i < pieces.size(); i += kDirectQueueDepth) {
-    const size_t n = std::min<size_t>(kDirectQueueDepth, pieces.size() - i);
-    size_t issued = 0;
-    for (; issued < n; ++issued) {
-      const Piece &p = pieces[i + issued];
-      ov[issued] = {};
-      ov[issued].Offset = static_cast<DWORD>(p.offset);
-      ov[issued].OffsetHigh = static_cast<DWORD>(p.offset >> 32);
-      ov[issued].hEvent = c->io_events[issued];
-      if (!ReadFile(p.file, c->staging + p.staging, p.bytes, nullptr,
-                    &ov[issued]) &&
-          GetLastError() != ERROR_IO_PENDING) {
-        ok = false;
-        break;
-      }
-    }
-    for (size_t q = 0; q < issued; ++q) {
-      const Piece &p = pieces[i + q];
-      DWORD got = 0;
-      if (!GetOverlappedResult(p.file, &ov[q], &got, TRUE) ||
-          got < p.skew + p.len) {
-        ok = false;
-      }
-    }
-  }
-  phase.t_read += secondsSince(t);
-  if (!ok) {
-    fprintf(stderr, "[QMoE offload] unbuffered expert read failed (%lu)\n",
-            GetLastError());
-    return -1;
-  }
-
-  t = std::chrono::steady_clock::now();
-  for (const Piece &p : pieces) {
-    if (hipMemcpyAsync(p.dst, c->staging + p.staging + p.skew, p.len,
-                       hipMemcpyHostToDevice, stream) != hipSuccess) {
-      fprintf(stderr, "[QMoE offload] expert upload failed\n");
-      return -1;
-    }
-  }
-  phase.t_h2d += secondsSince(t);
-  return 0;
-}
-#else
-int loadDirect(RuntimeState *, Cache *, int64_t, Pool &, hipStream_t,
-               PhaseStats &) {
-  return -1;
-}
-#endif
-
 int loadMmap(RuntimeState *state, Cache *c, int64_t node, Pool &pool,
-             hipStream_t stream, PhaseStats &phase) {
+             hipStream_t stream) {
   const size_t nm = c->misses.size();
-  auto t = std::chrono::steady_clock::now();
   size_t seg_off[kSegments] = {};
   size_t need = 0;
   for (int j = 0; j < kSegments; ++j) {
@@ -717,9 +458,6 @@ int loadMmap(RuntimeState *state, Cache *c, int64_t node, Pool &pool,
              src + static_cast<size_t>(c->misses[m].second) * sb, sb);
     }
   }
-  phase.t_read += secondsSince(t);
-
-  t = std::chrono::steady_clock::now();
   for (size_t m = 0; m < nm;) {
     size_t run = 1;
     while (m + run < nm && c->misses[m + run].first ==
@@ -741,7 +479,6 @@ int loadMmap(RuntimeState *state, Cache *c, int64_t node, Pool &pool,
     }
     m += run;
   }
-  phase.t_h2d += secondsSince(t);
   return 0;
 }
 int prepare(void *ctx_ptr, void *d_expert_indices, void *d_order_ids,
@@ -754,9 +491,7 @@ int prepare(void *ctx_ptr, void *d_expert_indices, void *d_order_ids,
   hipStream_t stream = state->stream;
   const int64_t routes = num_tokens * k;
   const size_t idx_bytes = static_cast<size_t>(routes) * sizeof(int32_t);
-  PhaseStats &phase = num_tokens == 1 ? c->decode : c->prefill;
 
-  auto t = std::chrono::steady_clock::now();
   if (growPinned(reinterpret_cast<void **>(&c->host_idx), &c->host_idx_cap,
                  idx_bytes) != 0 ||
       hipMemcpyAsync(c->host_idx, d_expert_indices, idx_bytes,
@@ -765,11 +500,8 @@ int prepare(void *ctx_ptr, void *d_expert_indices, void *d_order_ids,
     fprintf(stderr, "[QMoE offload] expert index readback failed\n");
     return -1;
   }
-  phase.t_wait += secondsSince(t);
 
-  t = std::chrono::steady_clock::now();
   const uint64_t call = ++c->call;
-  ++phase.calls;
   c->misses.clear();
   const int64_t E = c->num_experts;
   for (int64_t r = 0; r < routes; ++r) {
@@ -783,10 +515,7 @@ int prepare(void *ctx_ptr, void *d_expert_indices, void *d_order_ids,
     const int64_t key = node * E + e;
     int32_t s = c->key_slot[key];
     if (s >= 0) {
-      if (pool.stamp[s] != call) {
-        ++phase.hits;
-        pool.stamp[s] = call;
-      }
+      pool.stamp[s] = call;
     } else {
       s = pool.tail;
       while (pool.stamp[s] == call) {
@@ -799,20 +528,14 @@ int prepare(void *ctx_ptr, void *d_expert_indices, void *d_order_ids,
       pool.stamp[s] = call;
       c->key_slot[key] = s;
       c->misses.push_back({s, e});
-      ++phase.misses;
     }
     pool.unlink(s);
     pool.pushFront(s);
     c->host_idx[r] = s;
   }
-  phase.t_lookup += secondsSince(t);
 
-  if (!c->misses.empty()) {
-    const int rc = c->direct ? loadDirect(state, c, node, pool, stream, phase)
-                             : loadMmap(state, c, node, pool, stream, phase);
-    if (rc != 0) {
-      return -1;
-    }
+  if (!c->misses.empty() && loadMmap(state, c, node, pool, stream) != 0) {
+    return -1;
   }
 
   if ((d_order_ids &&
