@@ -919,6 +919,20 @@ int wrap_kquant_matmul(RuntimeState *state, const float *activation,
   return 0;
 }
 
+int wrap_strided_gather(RuntimeState *state, const void *source, void *output,
+                        int64_t element_bytes, int64_t n0, int64_t n1,
+                        int64_t n2, int64_t n3, int64_t offset, int64_t s0,
+                        int64_t s1, int64_t s2, int64_t s3) {
+  if (!state || !source || !output)
+    return -1;
+  MOCK_PRINT("[MOCK] wrap_strided_gather([%lld, %lld, %lld, %lld] of %lld "
+             "bytes, offset %lld, strides [%lld, %lld, %lld, %lld])\n",
+             (long long)n0, (long long)n1, (long long)n2, (long long)n3,
+             (long long)element_bytes, (long long)offset, (long long)s0,
+             (long long)s1, (long long)s2, (long long)s3);
+  return 0;
+}
+
 int wrap_kquant_matmul_q8_1(RuntimeState *state,
                             const void *quantized_activation,
                             const void *packed_weights, float *output,
