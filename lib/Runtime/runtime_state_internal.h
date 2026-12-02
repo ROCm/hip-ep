@@ -405,6 +405,9 @@ struct RuntimeState {
   // on it.
   void *kv_seqlens;
   int64_t kv_seqlens_cap;
+  // Compiler key of the lengths last converted into kv_seqlens in this
+  // Compute (-1: none). A different key invalidates the cached seqlens_k.
+  int32_t kv_seqlens_key;
 };
 
 // Every session-owned device transient (pools, workspace, op scratch) must be

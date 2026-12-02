@@ -14,9 +14,14 @@ namespace {
 // -> wrap_mla_attention(state, slot, q, cache, k_b, v_b, k_b_scales,
 //                       v_b_scales, kv_seqlen, out, num_heads, kv_lora_rank,
 //                       qk_nope_dim, qk_rope_dim, v_dim, scale, block_size,
-//                       batch, seq_len_q, cache_seq)
+//                       batch, seq_len_q, cache_seq, kv_seqlen_key)
 struct MlaAttentionOpLowering : public ConvertOpToLLVMPattern<MlaAttentionOp> {
-  using ConvertOpToLLVMPattern<MlaAttentionOp>::ConvertOpToLLVMPattern;
+  MlaAttentionOpLowering(const LLVMTypeConverter &converter,
+                         const DenseMap<Operation *, int32_t> &kvSeqlenKeys)
+      : ConvertOpToLLVMPattern<MlaAttentionOp>(converter),
+        kvSeqlenKeys(kvSeqlenKeys) {}
+
+  const DenseMap<Operation *, int32_t> &kvSeqlenKeys;
 
   LogicalResult
   matchAndRewrite(MlaAttentionOp op, OpAdaptor adaptor,
@@ -69,13 +74,15 @@ struct MlaAttentionOpLowering : public ConvertOpToLLVMPattern<MlaAttentionOp> {
         i64Const(op.getBlockSize()),
         batch,
         seqLenQ,
-        cacheSeq};
+        cacheSeq,
+        getKvSeqlenKey(op, kvSeqlenKeys, rewriter, loc)};
 
     SmallVector<Type> paramTypes = {ptrType, i32Type};
     paramTypes.append(8, ptrType);
     paramTypes.append(5, i64Type);
     paramTypes.push_back(f32Type);
     paramTypes.append(4, i64Type);
+    paramTypes.push_back(i32Type);
 
     FailureOr<LLVM::LLVMFuncOp> funcOp = LLVM::lookupOrCreateFn(
         rewriter, module, kWrapMlaAttention, paramTypes, i32Type);
@@ -89,9 +96,10 @@ struct MlaAttentionOpLowering : public ConvertOpToLLVMPattern<MlaAttentionOp> {
 
 } // namespace
 
-void populateMlaAttentionLoweringPatterns(const LLVMTypeConverter &converter,
-                                          RewritePatternSet &patterns) {
-  patterns.add<MlaAttentionOpLowering>(converter);
+void populateMlaAttentionLoweringPatterns(
+    const LLVMTypeConverter &converter, RewritePatternSet &patterns,
+    const DenseMap<Operation *, int32_t> &kvSeqlenKeys) {
+  patterns.add<MlaAttentionOpLowering>(converter, kvSeqlenKeys);
 }
 
 } // namespace hip

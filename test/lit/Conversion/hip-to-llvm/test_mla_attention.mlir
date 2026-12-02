@@ -46,8 +46,9 @@ module {
   // CHECK-NEXT: %[[DV:.*]] = llvm.mlir.constant(128 : i64) : i64
   // CHECK-NEXT: %[[SCALE:.*]] = llvm.mlir.constant(1.950000e-01 : f32) : f32
   // CHECK-NEXT: %[[BS:.*]] = llvm.mlir.constant(128 : i64) : i64
-  // CHECK: llvm.call @wrap_mla_attention(%{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %[[H]], %[[L]], %[[DN]], %[[R]], %[[DV]], %[[SCALE]], %[[BS]], %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}})
-  // CHECK-SAME: (!llvm.ptr, i32, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64, f32, i64, i64, i64, i64) -> i32
+  // CHECK: %[[KEY:.*]] = llvm.mlir.constant(0 : i32) : i32
+  // CHECK-NEXT: llvm.call @wrap_mla_attention(%{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %[[H]], %[[L]], %[[DN]], %[[R]], %[[DV]], %[[SCALE]], %[[BS]], %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %[[KEY]])
+  // CHECK-SAME: (!llvm.ptr, i32, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64, f32, i64, i64, i64, i64, i32) -> i32
 
   // ===== fp16 up-projections: no scales, no valid-row count =====
   func.func @mla_fp16(%ctx: !hip.context,
@@ -72,5 +73,6 @@ module {
   // CHECK-NEXT: %[[S:.*]] = llvm.mlir.constant(1 : i64) : i64
   // CHECK-NEXT: %[[T:.*]] = llvm.mlir.constant(77 : i64) : i64
   // CHECK: %[[BS0:.*]] = llvm.mlir.constant(0 : i64) : i64
-  // CHECK-NEXT: llvm.call @wrap_mla_attention(%{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %[[NULL2]], %[[NULL2]], %[[NULL2]], %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %[[BS0]], %[[B]], %[[S]], %[[T]])
+  // CHECK-NEXT: %[[NOKEY:.*]] = llvm.mlir.constant(-1 : i32) : i32
+  // CHECK-NEXT: llvm.call @wrap_mla_attention(%{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %[[NULL2]], %[[NULL2]], %[[NULL2]], %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %[[BS0]], %[[B]], %[[S]], %[[T]], %[[NOKEY]])
 }

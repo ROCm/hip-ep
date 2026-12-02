@@ -629,12 +629,14 @@ int wrap_mla_attention(RuntimeState *state, int op_state_slot, void *query,
                        int64_t num_heads, int64_t kv_lora_rank,
                        int64_t qk_nope_dim, int64_t qk_rope_dim, int64_t v_dim,
                        float scale, int64_t block_size, int64_t batch,
-                       int64_t seq_len_q, int64_t cache_seq) {
+                       int64_t seq_len_q, int64_t cache_seq,
+                       int32_t kv_seqlen_key) {
   if (!state || !query || !cache || !k_b || !v_b || !output) {
     fprintf(stderr, "Invalid argument in wrap_mla_attention\n");
     return -1;
   }
   (void)op_state_slot;
+  (void)kv_seqlen_key;
   (void)k_b_scales;
   (void)v_b_scales;
   MOCK_PRINT("[MOCK] wrap_mla_attention(num_heads=%lld, kv_lora_rank=%lld, "
@@ -652,11 +654,12 @@ int wrap_gqa_cached(RuntimeState *state, int op_state_slot, void *query,
                     void *key, void *value, void *kv_seqlen, void *output,
                     int64_t num_heads, int64_t kv_num_heads, float scale,
                     int64_t batch, int64_t seq_len_q, int64_t kv_rows,
-                    int64_t key_dim, int64_t value_dim) {
+                    int64_t key_dim, int64_t value_dim, int32_t kv_seqlen_key) {
   if (!state || !query || !key || !value || !output) {
     fprintf(stderr, "Invalid argument in wrap_gqa_cached\n");
     return -1;
   }
+  (void)kv_seqlen_key;
   MOCK_PRINT("[MOCK] wrap_gqa_cached(num_heads=%lld, kv_num_heads=%lld, "
              "scale=%f, batch=%lld, seq_q=%lld, kv_rows=%lld, key_dim=%lld, "
              "value_dim=%lld, kv_seqlen=%p)\n",
