@@ -44,6 +44,25 @@ __device__ __forceinline__ float softplus(float x) {
   return x > 20.0f ? x : log1pf(expf(x));
 }
 
+/// What llama.cpp's form (GGML's GATED_DELTA_NET) reads and writes beyond
+/// the packed form's arguments: q, k and v apart ([B, T, H, D] each, q and k
+/// of their own heads, which value head h reads h mod), and the state after
+/// each of the step's last `snapshots` tokens, the newest first, `stateStride`
+/// floats apart from `states` on.
+struct GgmlForm {
+  const float *q = nullptr;
+  const float *k = nullptr;
+  const float *v = nullptr;
+  float *states = nullptr;
+  int64_t stateStride = 0;
+  int snapshots = 0;
+};
+
+/// The packed form's: nothing.
+struct PackedForm {};
+template <bool kGgml>
+using FormOf = std::conditional_t<kGgml, GgmlForm, PackedForm>;
+
 // TPR consecutive threads own one state row S[v, :] of one (batch, value
 // head), E = DK / TPR contiguous floats each, held in registers for the whole
 // sequence; the kernel is sequential in t. Keeping a row in at most a few
@@ -58,16 +77,21 @@ __device__ __forceinline__ float softplus(float x) {
 // state, spreads over more CUs: a 256-thread block covers a whole dv = 128
 // head, so the grid had only one block per head. Every row's arithmetic is
 // unchanged.
+//
+// kGgml is GGML's form of the same recurrence: q and k as given (normed by
+// the graph), the gate exp(g) of a raw log gate, beta as given, the state
+// written after every token whose snapshot is kept. The packed form takes an
+// empty last argument: its arguments and code are what they were.
 constexpr int kRecurrentBlockSize = 64;
 
-template <typename T, int DK>
+template <typename T, int DK, bool kGgml = false>
 __global__ void __launch_bounds__(kRecurrentBlockSize) gatedDeltaNetRecurrentKernel(
     const T *__restrict__ qkv, const float *__restrict__ decay,
     const float *__restrict__ beta, const float *initialState,
     const float *__restrict__ aLog, const float *__restrict__ dtBias,
     T *__restrict__ output, float *finalState, int seqLenArg, int numHeadsQk,
     int numHeadsV, int headSizeV, float scale, const int *cuSeqlens,
-    int totalTokens) {
+    int totalTokens, FormOf<kGgml> ggml) {
   constexpr int kTpr = DK >= 64 ? DK / 64 : 1;
   constexpr int kE = DK / kTpr;
   constexpr int kRowsPerBlock = kRecurrentBlockSize / kTpr;
@@ -85,7 +109,7 @@ __global__ void __launch_bounds__(kRecurrentBlockSize) gatedDeltaNetRecurrentKer
     tokBase = valid ? start : 0;
     seqLen = valid ? end - start : 0;
   }
-  const int hq = hv * numHeadsQk / numHeadsV;
+  const int hq = kGgml ? hv % numHeadsQk : hv * numHeadsQk / numHeadsV;
   const int tid = static_cast<int>(threadIdx.x);
   const int lane = tid % kLanes;
   const bool leadWave = tid < kLanes;
@@ -105,8 +129,12 @@ __global__ void __launch_bounds__(kRecurrentBlockSize) gatedDeltaNetRecurrentKer
   const int64_t rowState =
       ((static_cast<int64_t>(b) * numHeadsV + hv) * headSizeV + v) * DK +
       part * kE;
-  const float headDecay = -expf(aLog[hv]);
-  const float headBias = dtBias[hv];
+  float headDecay = 0.0f;
+  float headBias = 0.0f;
+  if constexpr (!kGgml) {
+    headDecay = -expf(aLog[hv]);
+    headBias = dtBias[hv];
+  }
 
   float s[kE];
 #pragma unroll
@@ -123,21 +151,38 @@ __global__ void __launch_bounds__(kRecurrentBlockSize) gatedDeltaNetRecurrentKer
   float vNext = 0.0f;
   auto load = [&](int t) {
     const int64_t tok = tokBase + t;
-    const T *row = qkv + tok * packed;
-    if (leadWave) {
-      const T *qh = row + static_cast<int64_t>(hq) * DK;
-      const T *kh = row + static_cast<int64_t>(numHeadsQk + hq) * DK;
+    if constexpr (kGgml) {
+      if (leadWave) {
+        const float *qh = ggml.q + (tok * numHeadsQk + hq) * DK;
+        const float *kh = ggml.k + (tok * numHeadsQk + hq) * DK;
 #pragma unroll
-      for (int e = 0; e < kQkPerLane; ++e) {
-        qv[e] = toF32(qh[lane + e * kLanes]);
-        kv[e] = toF32(kh[lane + e * kLanes]);
+        for (int e = 0; e < kQkPerLane; ++e) {
+          qv[e] = qh[lane + e * kLanes];
+          kv[e] = kh[lane + e * kLanes];
+        }
+        if (lane == 0) {
+          rawDecay = decay[tok * numHeadsV + hv];
+          rawBeta = beta[tok * numHeadsV + hv];
+        }
       }
-      if (lane == 0) {
-        rawDecay = decay[tok * numHeadsV + hv];
-        rawBeta = beta[tok * numHeadsV + hv];
+      vNext = active ? ggml.v[(tok * numHeadsV + hv) * headSizeV + v] : 0.0f;
+    } else {
+      const T *row = qkv + tok * packed;
+      if (leadWave) {
+        const T *qh = row + static_cast<int64_t>(hq) * DK;
+        const T *kh = row + static_cast<int64_t>(numHeadsQk + hq) * DK;
+#pragma unroll
+        for (int e = 0; e < kQkPerLane; ++e) {
+          qv[e] = toF32(qh[lane + e * kLanes]);
+          kv[e] = toF32(kh[lane + e * kLanes]);
+        }
+        if (lane == 0) {
+          rawDecay = decay[tok * numHeadsV + hv];
+          rawBeta = beta[tok * numHeadsV + hv];
+        }
       }
+      vNext = active ? toF32(row[vOffset + v]) : 0.0f;
     }
-    vNext = active ? toF32(row[vOffset + v]) : 0.0f;
   };
   if (seqLen > 0) {
     load(0);
@@ -145,23 +190,35 @@ __global__ void __launch_bounds__(kRecurrentBlockSize) gatedDeltaNetRecurrentKer
 
   for (int t = 0; t < seqLen; ++t) {
     if (leadWave) {
-      float qq = 0.0f;
-      float kk = 0.0f;
+      if constexpr (kGgml) {
 #pragma unroll
-      for (int e = 0; e < kQkPerLane; ++e) {
-        qq += qv[e] * qv[e];
-        kk += kv[e] * kv[e];
-      }
-      const float qn = rsqrtf(groupSum<kLanes>(qq) + 1e-12f);
-      const float kn = rsqrtf(groupSum<kLanes>(kk) + 1e-12f);
+        for (int e = 0; e < kQkPerLane; ++e) {
+          qs[lane + e * kLanes] = qv[e];
+          ks[lane + e * kLanes] = kv[e];
+        }
+        if (lane == 0) {
+          gateScale = expf(rawDecay);
+          betaScalar = rawBeta;
+        }
+      } else {
+        float qq = 0.0f;
+        float kk = 0.0f;
 #pragma unroll
-      for (int e = 0; e < kQkPerLane; ++e) {
-        qs[lane + e * kLanes] = qv[e] * qn;
-        ks[lane + e * kLanes] = kv[e] * kn;
-      }
-      if (lane == 0) {
-        gateScale = expf(headDecay * softplus(rawDecay + headBias));
-        betaScalar = 1.0f / (1.0f + expf(-rawBeta));
+        for (int e = 0; e < kQkPerLane; ++e) {
+          qq += qv[e] * qv[e];
+          kk += kv[e] * kv[e];
+        }
+        const float qn = rsqrtf(groupSum<kLanes>(qq) + 1e-12f);
+        const float kn = rsqrtf(groupSum<kLanes>(kk) + 1e-12f);
+#pragma unroll
+        for (int e = 0; e < kQkPerLane; ++e) {
+          qs[lane + e * kLanes] = qv[e] * qn;
+          ks[lane + e * kLanes] = kv[e] * kn;
+        }
+        if (lane == 0) {
+          gateScale = expf(headDecay * softplus(rawDecay + headBias));
+          betaScalar = 1.0f / (1.0f + expf(-rawBeta));
+        }
       }
     }
     const float vCur = vNext;
@@ -192,13 +249,26 @@ __global__ void __launch_bounds__(kRecurrentBlockSize) gatedDeltaNetRecurrentKer
       const int64_t tok = tokBase + t;
       output[(tok * numHeadsV + hv) * headSizeV + v] = fromF32<T>(scale * o);
     }
+    if constexpr (kGgml) {
+      // Slot n is the state n tokens back from the step's last.
+      const int slot = seqLen - 1 - t;
+      if (active && slot < ggml.snapshots) {
+        float *snapshot = ggml.states + slot * ggml.stateStride + rowState;
+#pragma unroll
+        for (int i = 0; i < kE; ++i) {
+          snapshot[i] = s[i];
+        }
+      }
+    }
     __syncthreads();
   }
 
-  if (active) {
+  if constexpr (!kGgml) {
+    if (active) {
 #pragma unroll
-    for (int i = 0; i < kE; ++i) {
-      finalState[rowState + i] = s[i];
+      for (int i = 0; i < kE; ++i) {
+        finalState[rowState + i] = s[i];
+      }
     }
   }
 }
@@ -652,7 +722,8 @@ hipError_t launchRecurrent(hipStream_t stream, const void *qkv,
                      static_cast<const T *>(qkv),
                      decay, beta, initialState, aLog, dtBias,
                      static_cast<T *>(output), finalState, seqLen, numHeadsQk,
-                     numHeadsV, headSizeV, scale, cuSeqlens, totalTokens);
+                     numHeadsV, headSizeV, scale, cuSeqlens, totalTokens,
+                     PackedForm{});
   return hipGetLastError();
 }
 
@@ -769,6 +840,93 @@ extern "C" int hip_gated_delta_net(
   }
   if (err != hipSuccess) {
     fprintf(stderr, "[custom_kernels] hip_gated_delta_net: launch failed (%s)\n",
+            hipGetErrorString(err));
+    return static_cast<int>(err);
+  }
+  return 0;
+}
+
+/// GGML's GATED_DELTA_NET (llama.cpp's form): q, k [B, T, Hk, D], v [B, T,
+/// Hv, D], gate and beta [B, T, Hv], the initial state [B, Hv, D, D]; `out`
+/// the attention [B, T, Hv, D] and then `snapshots` states [B, Hv, D, D], the
+/// newest first - or, `states` given, those slots `state_stride` floats
+/// apart from it (a cache's rows); slots past the step's tokens are left as
+/// they are.
+extern "C" int hip_gated_delta_net_ggml(
+    void *stream, const float *q, const float *k, const float *v,
+    const float *gate, const float *beta, const float *initial_state,
+    float *out, float *states, int64_t state_stride, int64_t batch,
+    int64_t seq_len, int64_t num_heads_qk, int64_t num_heads_v,
+    int64_t head_size, int64_t snapshots) {
+  if (!q || !k || !v || !gate || !beta || !initial_state || !out) {
+    fprintf(stderr,
+            "[custom_kernels] hip_gated_delta_net_ggml: null pointer\n");
+    return -1;
+  }
+  if (batch <= 0 || seq_len <= 0 || num_heads_qk <= 0 || num_heads_v <= 0 ||
+      num_heads_v % num_heads_qk != 0 || snapshots < (states ? 0 : 1) ||
+      batch * seq_len * num_heads_v > INT32_MAX) {
+    fprintf(stderr,
+            "[custom_kernels] hip_gated_delta_net_ggml: invalid shape "
+            "batch=%lld seq_len=%lld Hk=%lld Hv=%lld K=%lld\n",
+            (long long)batch, (long long)seq_len, (long long)num_heads_qk,
+            (long long)num_heads_v, (long long)snapshots);
+    return -1;
+  }
+  GgmlForm ggml;
+  ggml.q = q;
+  ggml.k = k;
+  ggml.v = v;
+  // The packed result's states, or a cache's slots.
+  ggml.states =
+      states ? states : out + batch * seq_len * num_heads_v * head_size;
+  ggml.stateStride =
+      states ? state_stride : batch * num_heads_v * head_size * head_size;
+  ggml.snapshots = static_cast<int>(snapshots);
+  const float scale = 1.0f / sqrtf(static_cast<float>(head_size));
+  const int B = static_cast<int>(batch);
+  const int L = static_cast<int>(seq_len);
+  const int Hk = static_cast<int>(num_heads_qk);
+  const int Hv = static_cast<int>(num_heads_v);
+  const int D = static_cast<int>(head_size);
+  hipStream_t s = static_cast<hipStream_t>(stream);
+  const auto launch = [&](auto kernel, int dk) {
+    const int tpr = dk >= 64 ? dk / 64 : 1;
+    const int rowsPerBlock = kRecurrentBlockSize / tpr;
+    const int rowGroups = (D + rowsPerBlock - 1) / rowsPerBlock;
+    (void)hipGetLastError();
+    // The packed form's arguments it does not read: its gate and beta are
+    // `gate` and `beta`, its output `out`.
+    hipLaunchKernelGGL(kernel, dim3(static_cast<unsigned>(B * Hv * rowGroups)),
+                       dim3(kRecurrentBlockSize), 0, s, nullptr, gate, beta,
+                       initial_state, nullptr, nullptr, out, nullptr, L, Hk,
+                       Hv, D, scale, nullptr, 0, ggml);
+    return hipGetLastError();
+  };
+  hipError_t err;
+  switch (head_size) {
+  case 32:
+    err = launch(gatedDeltaNetRecurrentKernel<float, 32, true>, 32);
+    break;
+  case 64:
+    err = launch(gatedDeltaNetRecurrentKernel<float, 64, true>, 64);
+    break;
+  case 128:
+    err = launch(gatedDeltaNetRecurrentKernel<float, 128, true>, 128);
+    break;
+  case 256:
+    err = launch(gatedDeltaNetRecurrentKernel<float, 256, true>, 256);
+    break;
+  default:
+    fprintf(stderr,
+            "[custom_kernels] hip_gated_delta_net_ggml: head_size=%lld is not "
+            "one of 32, 64, 128, 256\n",
+            (long long)head_size);
+    return -1;
+  }
+  if (err != hipSuccess) {
+    fprintf(stderr,
+            "[custom_kernels] hip_gated_delta_net_ggml: launch failed (%s)\n",
             hipGetErrorString(err));
     return static_cast<int>(err);
   }

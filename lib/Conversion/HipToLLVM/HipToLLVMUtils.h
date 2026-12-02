@@ -157,6 +157,10 @@ inline constexpr const char *kWrapSkipRmsNormQ8_1 = "wrap_skip_rms_norm_q8_1";
 inline constexpr const char *kWrapKQuantMatmul = "wrap_kquant_matmul";
 inline constexpr const char *kWrapKQuantMatmulQ8_1 = "wrap_kquant_matmul_q8_1";
 inline constexpr const char *kWrapKQuantSwigluQ8_1 = "wrap_kquant_swiglu_q8_1";
+inline constexpr const char *kWrapGatedDeltaNetGgml =
+    "wrap_gated_delta_net_ggml";
+inline constexpr const char *kWrapGatedDeltaNetGgmlCache =
+    "wrap_gated_delta_net_ggml_cache";
 inline constexpr const char *kWrapTokenMajorGqa = "wrap_token_major_gqa";
 inline constexpr const char *kWrapDynamicSparseAttention =
     "wrap_dynamic_sparse_attention";

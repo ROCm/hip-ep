@@ -170,6 +170,10 @@ registerHipBufferizableOpInterfaceModels(DialectRegistry &registry) {
         HipDstBufferizableModel<KQuantMatmulQ8_1Op>>(*ctx);
     KQuantSwigluQ8_1Op::attachInterface<
         HipDstBufferizableModel<KQuantSwigluQ8_1Op>>(*ctx);
+    GatedDeltaNetGgmlOp::attachInterface<
+        HipDstBufferizableModel<GatedDeltaNetGgmlOp>>(*ctx);
+    GatedDeltaNetGgmlCacheOp::attachInterface<
+        HipDstBufferizableModel<GatedDeltaNetGgmlCacheOp>>(*ctx);
     TokenMajorGqaOp::attachInterface<HipDstBufferizableModel<TokenMajorGqaOp>>(
         *ctx);
     ResizeOp::attachInterface<HipDstBufferizableModel<ResizeOp>>(*ctx);

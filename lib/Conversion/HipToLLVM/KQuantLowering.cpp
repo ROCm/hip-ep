@@ -64,7 +64,10 @@ LogicalResult callWrapper(Operation *op, StringRef name, Value ctx,
   SmallVector<Value> arguments = {ctx};
   SmallVector<Type> parameterTypes = {ptrType};
   for (Value pointer : pointers) {
-    arguments.push_back(extractContiguousMemRefPtr(pointer, rewriter, loc));
+    arguments.push_back(
+        isa<LLVM::LLVMPointerType>(pointer.getType())
+            ? pointer
+            : extractContiguousMemRefPtr(pointer, rewriter, loc));
     parameterTypes.push_back(ptrType);
   }
   for (Value scalar : scalars) {
@@ -206,6 +209,66 @@ struct KQuantSwigluQ8_1OpLowering
   }
 };
 
+struct GatedDeltaNetGgmlOpLowering
+    : public ConvertOpToLLVMPattern<GatedDeltaNetGgmlOp> {
+  using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
+
+  LogicalResult
+  matchAndRewrite(GatedDeltaNetGgmlOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Location loc = op.getLoc();
+    auto valueType = cast<MemRefType>(op.getValue().getType());
+    auto queryType = cast<MemRefType>(op.getQuery().getType());
+    return callWrapper(
+        op, kWrapGatedDeltaNetGgml, adaptor.getCtx(),
+        {adaptor.getQuery(), adaptor.getKey(), adaptor.getValue(),
+         adaptor.getGate(), adaptor.getBeta(), adaptor.getState(),
+         adaptor.getOutput()},
+        {getMemRefDimSize(valueType, 0, adaptor.getValue(), rewriter, loc),
+         getMemRefDimSize(valueType, 1, adaptor.getValue(), rewriter, loc),
+         createI64(rewriter, loc, queryType.getDimSize(2)),
+         createI64(rewriter, loc, valueType.getDimSize(2)),
+         createI64(rewriter, loc, valueType.getDimSize(3)),
+         createI64(rewriter, loc, op.getSnapshots())},
+        rewriter);
+  }
+};
+
+/// The same, with the cache and where in it the slots are.
+struct GatedDeltaNetGgmlCacheOpLowering
+    : public ConvertOpToLLVMPattern<GatedDeltaNetGgmlCacheOp> {
+  using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
+
+  LogicalResult
+  matchAndRewrite(GatedDeltaNetGgmlCacheOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Location loc = op.getLoc();
+    auto valueType = cast<MemRefType>(op.getValue().getType());
+    auto queryType = cast<MemRefType>(op.getQuery().getType());
+    Value cache =
+        adaptor.getCache()
+            ? adaptor.getCache()
+            : LLVM::ZeroOp::create(rewriter, loc, getPtrType()).getResult();
+    return callWrapper(
+        op, kWrapGatedDeltaNetGgmlCache, adaptor.getCtx(),
+        {adaptor.getQuery(), adaptor.getKey(), adaptor.getValue(),
+         adaptor.getGate(), adaptor.getBeta(), adaptor.getState(), cache,
+         adaptor.getOutputs()[0], adaptor.getOutputs()[1]},
+        {getMemRefDimSize(valueType, 0, adaptor.getValue(), rewriter, loc),
+         getMemRefDimSize(valueType, 1, adaptor.getValue(), rewriter, loc),
+         createI64(rewriter, loc, queryType.getDimSize(2)),
+         createI64(rewriter, loc, valueType.getDimSize(2)),
+         createI64(rewriter, loc, valueType.getDimSize(3)),
+         createI64(rewriter, loc, op.getSnapshots()),
+         createI64(rewriter, loc, op.getFirstElement()),
+         createI64(rewriter, loc, op.getSlotStride()),
+         createI64(
+             rewriter, loc,
+             cast<MemRefType>(op.getOutputs()[1].getType()).getNumElements())},
+        rewriter);
+  }
+};
+
 // The cache shape gives C, G and D; the query B, S and H; the mask's batch is
 // 1 or B. The mask's and the output's S go along for the wrapper to check
 // against the query's.
@@ -261,7 +324,9 @@ void populateKQuantLoweringPatterns(const LLVMTypeConverter &converter,
                                     RewritePatternSet &patterns) {
   patterns.add<QuantizeQ8_1OpLowering, SkipRmsNormQ8_1OpLowering,
                KQuantMatmulOpLowering, KQuantMatmulQ8_1OpLowering,
-               KQuantSwigluQ8_1OpLowering, TokenMajorGqaOpLowering>(converter);
+               KQuantSwigluQ8_1OpLowering, GatedDeltaNetGgmlOpLowering,
+               GatedDeltaNetGgmlCacheOpLowering, TokenMajorGqaOpLowering>(
+      converter);
 }
 
 } // namespace hip
