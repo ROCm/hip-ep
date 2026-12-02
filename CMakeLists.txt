@@ -282,6 +282,10 @@ if(BUILD_HIP_UNIT_TESTS)
   include(CTest)
   enable_testing()
 
+  if(HIPDNN_EP_ENABLE_XIR)
+    add_subdirectory(test/hip-to-xir)
+  endif()
+
   # LIT tests for MLIR passes
   add_subdirectory(test/lit)
 

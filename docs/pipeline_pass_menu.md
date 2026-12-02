@@ -23,6 +23,12 @@ through the `HIPDNN_EP_PIPELINE` override or when deciding which
 
 ## The override in one paragraph
 
+The experimental `convert-hip-to-xir` module pass is separate from this
+registry: it is available only in the opt-in `hip-to-xir-opt` tool. It runs on
+extracted static tensor functions before bufferization and constant
+externalization, and is not a `HIPDNN_EP_PIPELINE` replacement. See
+[HIP-to-XIR](design/hip-to-xir.md) for its contract and build requirements.
+
 Set `HIPDNN_EP_PIPELINE` to replace the built-in ONNX→HIP→LLVM pass order. The
 value is parsed by MLIR's textual pass-pipeline parser, so it must name passes
 that are registered in the compiler's registry (the tables below). Two forms

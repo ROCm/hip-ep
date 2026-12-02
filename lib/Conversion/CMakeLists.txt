@@ -33,6 +33,11 @@ add_subdirectory(OnnxToHipDNN)
 add_subdirectory(HipToLLVM)
 add_subdirectory(HipToTosa)
 
+option(HIPDNN_EP_ENABLE_XIR "Build the experimental HIP-to-XIR conversion" OFF)
+if(HIPDNN_EP_ENABLE_XIR)
+  add_subdirectory(HipToXIR)
+endif()
+
 # Umbrella conversion library
 add_library(HipConversion STATIC
   Passes.cpp
