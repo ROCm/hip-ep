@@ -396,9 +396,11 @@ struct RuntimeState {
 
   // QMoE expert slot cache (real/qmoe_expert_cache.cpp), created by the first
   // wrap_qmoe_offload. Cleanup calls the destroy hook it installs, before the
-  // disk-resident views go away.
+  // disk-resident views go away. A failed create is latched so later layers
+  // do not retry the same allocation.
   void *qmoe_expert_cache;
   void (*qmoe_expert_cache_destroy)(RuntimeState *state);
+  bool qmoe_expert_cache_failed;
 };
 
 // Every session-owned device transient (pools, workspace, op scratch) must be
