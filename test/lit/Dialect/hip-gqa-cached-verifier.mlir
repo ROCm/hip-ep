@@ -114,3 +114,45 @@ func.func @kv_seqlen_batch(%ctx: !hip.context, %q: memref<2x4x512xf16, 1>,
       {num_heads = 8 : i64, kv_num_heads = 2 : i64, scale = 0.125 : f32}
   return
 }
+
+// -----
+
+func.func @kv_batch(%ctx: !hip.context, %q: memref<2x4x512xf16, 1>,
+    %k: memref<1x2x16x64xf16, 1>, %v: memref<1x2x16x64xf16, 1>,
+    %out: memref<2x4x512xf16, 1>) {
+  // expected-error @+1 {{query, key, value and output must have the same batch}}
+  hip.gqa_cached(%ctx)
+      ins(%q, %k, %v : memref<2x4x512xf16, 1>, memref<1x2x16x64xf16, 1>,
+          memref<1x2x16x64xf16, 1>)
+      outs(%out : memref<2x4x512xf16, 1>)
+      {num_heads = 8 : i64, kv_num_heads = 2 : i64, scale = 0.125 : f32}
+  return
+}
+
+// -----
+
+func.func @output_batch(%ctx: !hip.context, %q: memref<2x4x512xf16, 1>,
+    %k: memref<2x2x16x64xf16, 1>, %v: memref<2x2x16x64xf16, 1>,
+    %out: memref<1x4x512xf16, 1>) {
+  // expected-error @+1 {{query, key, value and output must have the same batch}}
+  hip.gqa_cached(%ctx)
+      ins(%q, %k, %v : memref<2x4x512xf16, 1>, memref<2x2x16x64xf16, 1>,
+          memref<2x2x16x64xf16, 1>)
+      outs(%out : memref<1x4x512xf16, 1>)
+      {num_heads = 8 : i64, kv_num_heads = 2 : i64, scale = 0.125 : f32}
+  return
+}
+
+// -----
+
+func.func @output_seq(%ctx: !hip.context, %q: memref<1x4x512xf16, 1>,
+    %k: memref<1x2x16x64xf16, 1>, %v: memref<1x2x16x64xf16, 1>,
+    %out: memref<1x1x512xf16, 1>) {
+  // expected-error @+1 {{query and output must have the same sequence length}}
+  hip.gqa_cached(%ctx)
+      ins(%q, %k, %v : memref<1x4x512xf16, 1>, memref<1x2x16x64xf16, 1>,
+          memref<1x2x16x64xf16, 1>)
+      outs(%out : memref<1x1x512xf16, 1>)
+      {num_heads = 8 : i64, kv_num_heads = 2 : i64, scale = 0.125 : f32}
+  return
+}

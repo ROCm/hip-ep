@@ -4957,6 +4957,15 @@ LogicalResult GqaCachedOp::verify() {
   auto dimIs = [](ShapedType t, int64_t dim, int64_t want) {
     return t.isDynamicDim(dim) || t.getDimSize(dim) == want;
   };
+  auto sameDim = [](ShapedType a, int64_t da, ShapedType b, int64_t db) {
+    return a.isDynamicDim(da) || b.isDynamicDim(db) ||
+           a.getDimSize(da) == b.getDimSize(db);
+  };
+  if (!sameDim(q, 0, k, 0) || !sameDim(q, 0, v, 0) || !sameDim(q, 0, out, 0))
+    return emitOpError("query, key, value and output must have the same "
+                       "batch");
+  if (!sameDim(q, 1, out, 1))
+    return emitOpError("query and output must have the same sequence length");
   if (!dimIs(k, 1, kvHeads) || !dimIs(v, 1, kvHeads))
     return emitOpError("key and value must have kv_num_heads heads");
   if (!dimIs(q, 2, heads * dk))
