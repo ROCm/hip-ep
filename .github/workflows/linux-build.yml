@@ -52,8 +52,6 @@ jobs:
     needs: build_required
     if: needs.build_required.outputs.run == 'true'
     uses: ./.github/workflows/linux-llvm-package.yml
-    with:
-      variant: x86
 
   build-linux:
     needs: [build_required, llvm]

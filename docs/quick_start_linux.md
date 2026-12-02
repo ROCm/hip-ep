@@ -238,9 +238,8 @@ section once `install/bin/` is populated.
 
 ## LLVM packages used by Linux CI
 
-The Linux build uses an X86 distribution. RMT downloads a separate X86+AMDGPU
-distribution containing the MLIR translation tools, `llc`, and `opt`. Both are
-Release builds for Ubuntu 24.04 x64. The package name includes the target set,
+The ordinary Linux and RMT builds use the same X86+AMDGPU Release distribution
+for Ubuntu 24.04 x64. It includes the MLIR translation tools, `llc`, and `opt`. The package name includes the target set,
 pinned LLVM commit from `cmake/deps.txt`, and Git blob ID of
 `.github/llvm/build.sh`. Change that recipe when changing the package contents
 or toolchain configuration.

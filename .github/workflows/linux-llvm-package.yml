@@ -6,7 +6,7 @@ name: Resolve Linux LLVM distribution
 on:
   workflow_call:
     inputs:
-      variant: {type: string, required: true}
+      variant: {type: string, default: x86-amdgpu}
     outputs:
       artifact_id:
         value: ${{ jobs.plan.outputs.artifact_id || jobs.wait.outputs.artifact_id || jobs.preview.outputs.artifact_id }}

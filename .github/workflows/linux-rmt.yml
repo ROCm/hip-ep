@@ -57,8 +57,6 @@ jobs:
     needs: build_required
     if: needs.build_required.outputs.run == 'true'
     uses: ./.github/workflows/linux-llvm-package.yml
-    with:
-      variant: x86-amdgpu
 
   # Prepare ORT in parallel with the LLVM distribution.
   deps-linux-rmt:
