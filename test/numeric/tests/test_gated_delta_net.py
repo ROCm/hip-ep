@@ -326,6 +326,10 @@ _RAGGED_CASES = [
     # (Hq, Hv, dk, dv, seq_lens, dtype)
     (16, 48, 128, 128, (5, 1, 0, 9), np.float16),
     (16, 48, 128, 128, (130, 7), np.float16),
+    # Mean length >= 16 selects the chunked kernel for a ragged batch: one
+    # model-shaped prefill request, and an empty request inside a chunked launch.
+    (16, 48, 128, 128, (512,), np.float16),
+    (16, 48, 128, 128, (64, 0, 33), np.float16),
     (2, 6, 32, 16, (3, 4), np.float32),
 ]
 
