@@ -12,7 +12,7 @@ namespace {
 // hip.gqa_cached(%ctx) ins(%q, %k, %v) [kv_seqlen(..)] outs(%out) {attrs}
 // -> wrap_gqa_cached(state, slot, q, k, v, kv_seqlen, out, num_heads,
 //                      kv_num_heads, scale, batch, seq_len_q, kv_rows,
-//                      key_dim, value_dim, shape_mismatch)
+//                      key_dim, value_dim, shape_mismatch, kv_seqlen_key)
 //
 // The runtime is fp16 attention with one head dim for keys and values;
 // anything else is a compile error here rather than a failed call later.
@@ -23,7 +23,12 @@ namespace {
 // the output sequence length, the value rows, the K/V head counts and the
 // query and output widths. shape_mismatch is 1 when any of them differ.
 struct GqaCachedOpLowering : public ConvertOpToLLVMPattern<GqaCachedOp> {
-  using ConvertOpToLLVMPattern<GqaCachedOp>::ConvertOpToLLVMPattern;
+  GqaCachedOpLowering(const LLVMTypeConverter &converter,
+                      const DenseMap<Operation *, int32_t> &kvSeqlenKeys)
+      : ConvertOpToLLVMPattern<GqaCachedOp>(converter),
+        kvSeqlenKeys(kvSeqlenKeys) {}
+
+  const DenseMap<Operation *, int32_t> &kvSeqlenKeys;
 
   LogicalResult
   matchAndRewrite(GqaCachedOp op, OpAdaptor adaptor,
@@ -93,12 +98,14 @@ struct GqaCachedOpLowering : public ConvertOpToLLVMPattern<GqaCachedOp> {
     check.equal(q, qDesc, 2, op.getNumHeads() * keyDim);
     check.equal(out, outDesc, 2, op.getNumHeads() * valueDim);
     args.push_back(check.result());
+    args.push_back(getKvSeqlenKey(op, kvSeqlenKeys, rewriter, loc));
 
     SmallVector<Type> paramTypes = {ptrType, i32Type};
     paramTypes.append(5, ptrType);
     paramTypes.append(2, i64Type);
     paramTypes.push_back(f32Type);
     paramTypes.append(6, i64Type);
+    paramTypes.push_back(i32Type);
 
     FailureOr<LLVM::LLVMFuncOp> funcOp = LLVM::lookupOrCreateFn(
         rewriter, module, kWrapGqaCached, paramTypes, i32Type);
@@ -112,9 +119,10 @@ struct GqaCachedOpLowering : public ConvertOpToLLVMPattern<GqaCachedOp> {
 
 } // namespace
 
-void populateGqaCachedLoweringPatterns(const LLVMTypeConverter &converter,
-                                       RewritePatternSet &patterns) {
-  patterns.add<GqaCachedOpLowering>(converter);
+void populateGqaCachedLoweringPatterns(
+    const LLVMTypeConverter &converter, RewritePatternSet &patterns,
+    const DenseMap<Operation *, int32_t> &kvSeqlenKeys) {
+  patterns.add<GqaCachedOpLowering>(converter, kvSeqlenKeys);
 }
 
 } // namespace hip

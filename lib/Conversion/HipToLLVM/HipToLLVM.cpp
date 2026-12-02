@@ -9,10 +9,16 @@
 
 #include "mlir/Conversion/ConvertToLLVM/ToLLVMInterface.h"
 #include "mlir/Dialect/Bufferization/Transforms/BufferViewFlowAnalysis.h"
+#include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/Dialect.h"
+#include "mlir/IR/SymbolTable.h"
+#include "mlir/Interfaces/FunctionInterfaces.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
+#include "mlir/Interfaces/ViewLikeInterface.h"
 #include "mlir/Transforms/DialectConversion.h"
 #include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/MapVector.h"
 
 namespace mlir {
 namespace hip {
@@ -228,10 +234,127 @@ private:
   }
 };
 
+// Keys for the kv_seqlen operands of hip.gqa_cached and hip.mla_attention.
+// Two calls share a key only when they read the same buffer and no op in
+// between may write it, so the runtime can reuse the lengths it read on the
+// host for the first call. The runtime cannot tell this from the address:
+// memory planning may put a later length tensor where an earlier one was.
+// Only straight-line code of a function nothing references runs once per
+// Compute; calls in loops, other regions and outlined Loop, Scan or If
+// bodies get no key, so the runtime reads their lengths every time.
+static DenseMap<Operation *, int32_t> collectKvSeqlenKeys(ModuleOp module) {
+  auto lengthsOf = [](Operation *op) -> Value {
+    if (auto kv = dyn_cast<GqaCachedOp>(op))
+      return kv.getKvSeqlen();
+    if (auto mla = dyn_cast<MlaAttentionOp>(op))
+      return mla.getKvSeqlen();
+    return {};
+  };
+  DenseMap<Operation *, int32_t> keys;
+  int32_t next = 0;
+  BufferViewFlowAnalysis aliases(module);
+  BufferOriginAnalysis origins(module);
+  // A lengths buffer read since its last possible write. A memref.view of a
+  // hip.get_pool pool stands for one allocation: the pool planner keeps
+  // buffers that are live at the same time disjoint, so only values derived
+  // from the view share its memory. Other lengths share memory with every
+  // value that may come from the same allocation. Unless they come only from
+  // allocations, writes the analysis cannot attribute to a value (unknown ops,
+  // calls, effects on no value) may reach them too. Lengths in the host
+  // scratch get no key: every hip.get_host_scratch returns the same buffer.
+  struct Live {
+    int32_t key;
+    Value lengths;
+    DenseSet<Value> poolViews;
+    bool allocated;
+  };
+  auto track = [&](Value lengths) -> std::optional<Live> {
+    Live live{0, lengths, {}, true};
+    for (Value value = lengths;;) {
+      auto viewLike = value.getDefiningOp<ViewLikeOpInterface>();
+      if (!viewLike)
+        break;
+      if (isa<memref::ViewOp>(viewLike.getOperation()) &&
+          viewLike.getViewSource().getDefiningOp<GetPoolOp>()) {
+        for (Value view : aliases.resolve(value))
+          live.poolViews.insert(view);
+        live.key = next++;
+        return live;
+      }
+      value = viewLike.getViewSource();
+    }
+    for (Value v : aliases.resolveReverse(lengths)) {
+      if (!isa<BaseMemRefType>(v.getType()) || !aliases.mayBeTerminalBuffer(v))
+        continue;
+      Operation *def = v.getDefiningOp();
+      if (def && isa<GetHostScratchOp>(def))
+        return std::nullopt;
+      if (!def || !hasEffect<MemoryEffects::Allocate>(def, v))
+        live.allocated = false;
+    }
+    live.key = next++;
+    return live;
+  };
+  auto mayWrite = [&](Operation *op, const Live &live) {
+    auto aliasesLengths = [&](Value value) {
+      if (!isa<BaseMemRefType>(value.getType()))
+        return false;
+      if (!live.poolViews.empty())
+        return live.poolViews.contains(value);
+      return origins.isSameAllocation(value, live.lengths) != false;
+    };
+    return op
+        ->walk([&](Operation *inner) {
+          if (hasUnknownEffects(inner)) {
+            if (!live.allocated ||
+                llvm::any_of(inner->getOperands(), aliasesLengths))
+              return WalkResult::interrupt();
+            return WalkResult::advance();
+          }
+          auto effects = dyn_cast<MemoryEffectOpInterface>(inner);
+          if (!effects)
+            return WalkResult::advance();
+          SmallVector<MemoryEffects::EffectInstance> instances;
+          effects.getEffects(instances);
+          for (const auto &instance : instances) {
+            if (!isa<MemoryEffects::Write>(instance.getEffect()))
+              continue;
+            Value value = instance.getValue();
+            if (value ? aliasesLengths(value) : !live.allocated)
+              return WalkResult::interrupt();
+          }
+          return WalkResult::advance();
+        })
+        .wasInterrupted();
+  };
+  module.walk([&](FunctionOpInterface func) {
+    Region &body = func.getFunctionBody();
+    if (!body.hasOneBlock() ||
+        !SymbolTable::symbolKnownUseEmpty(func.getOperation(), module))
+      return;
+    llvm::MapVector<Value, Live> live;
+    for (Operation &op : body.front()) {
+      if (Value lengths = lengthsOf(&op)) {
+        auto it = live.find(lengths);
+        if (it == live.end()) {
+          if (std::optional<Live> tracked = track(lengths))
+            it = live.insert({lengths, std::move(*tracked)}).first;
+        }
+        if (it != live.end())
+          keys[&op] = it->second.key;
+      }
+      live.remove_if(
+          [&](const auto &entry) { return mayWrite(&op, entry.second); });
+    }
+  });
+  return keys;
+}
+
 static void
 populateLoweringPatterns(LLVMTypeConverter &typeConverter,
                          RewritePatternSet &patterns,
-                         const DenseMap<Operation *, Value> &hostScalars) {
+                         const DenseMap<Operation *, Value> &hostScalars,
+                         const DenseMap<Operation *, int32_t> &kvSeqlenKeys) {
   // HIP dialect-specific lowerings
   populateMemoryLoweringPatterns(typeConverter, patterns);
   populateConvLoweringPatterns(typeConverter, patterns);
@@ -261,8 +384,8 @@ populateLoweringPatterns(LLVMTypeConverter &typeConverter,
   populateCopyOpsLoweringPatterns(typeConverter, patterns);
   populateRopeLoweringPatterns(typeConverter, patterns);
   populateGqaLoweringPatterns(typeConverter, patterns, hostScalars);
-  populateMlaAttentionLoweringPatterns(typeConverter, patterns);
-  populateGqaCachedLoweringPatterns(typeConverter, patterns);
+  populateMlaAttentionLoweringPatterns(typeConverter, patterns, kvSeqlenKeys);
+  populateGqaCachedLoweringPatterns(typeConverter, patterns, kvSeqlenKeys);
   populateMultiHeadAttentionLoweringPatterns(typeConverter, patterns);
   populatePagedAttentionLoweringPatterns(typeConverter, patterns);
   populateMatMulNBitsLoweringPatterns(typeConverter, patterns);
@@ -422,7 +545,8 @@ void ConvertHipToLLVMPass::runOnOperation() {
   const auto hostScalars = collectHostScalarValues(
       module, overrides, typeConverter.getIndexTypeBitwidth(),
       reportHostScalars);
-  populateLoweringPatterns(typeConverter, patterns, hostScalars);
+  const auto kvSeqlenKeys = collectKvSeqlenKeys(module);
+  populateLoweringPatterns(typeConverter, patterns, hostScalars, kvSeqlenKeys);
   for (HipToLLVMPatternPopulator populate : backendPatterns)
     populate(typeConverter, patterns);
   // Preserve native-before-plugin order for equal-benefit patterns.

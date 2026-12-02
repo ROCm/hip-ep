@@ -3601,7 +3601,8 @@ int32_t gqa_read_seqlens_k(RuntimeState *state, hipStream_t stream,
 
 const void *gqa_seqlens_from_lengths(RuntimeState *state, hipStream_t stream,
                                      const void *kv_seqlen, int64_t B,
-                                     int64_t S, int64_t T) {
+                                     int64_t S, int64_t T,
+                                     int32_t kv_seqlen_key) {
   if (B > state->kv_seqlens_cap) {
     if (state->kv_seqlens &&
         hipdnn_ep_state_device_free(state, state->kv_seqlens) != hipSuccess)
@@ -3615,8 +3616,11 @@ const void *gqa_seqlens_from_lengths(RuntimeState *state, hipStream_t stream,
       return nullptr;
     state->kv_seqlens_cap = cap;
   }
-  if (state->seqlens_k_cached_ptr == state->kv_seqlens)
-    state->seqlens_k_cached_valid = false;
+  if (kv_seqlen_key < 0 || kv_seqlen_key != state->kv_seqlens_key) {
+    if (state->seqlens_k_cached_ptr == state->kv_seqlens)
+      state->seqlens_k_cached_valid = false;
+    state->kv_seqlens_key = kv_seqlen_key;
+  }
   if (hip_lengths_to_seqlens_k(
           stream, static_cast<const int64_t *>(kv_seqlen),
           static_cast<int32_t *>(state->kv_seqlens), B, S, T,
@@ -3635,8 +3639,8 @@ int wrap_gqa_cached(RuntimeState *state, int op_state_slot, void *query,
                     void *key, void *value, void *kv_seqlen, void *output,
                     int64_t num_heads, int64_t kv_num_heads, float scale,
                     int64_t batch, int64_t seq_len_q, int64_t kv_rows,
-                    int64_t key_dim, int64_t value_dim,
-                    int64_t shape_mismatch) {
+                    int64_t key_dim, int64_t value_dim, int64_t shape_mismatch,
+                    int32_t kv_seqlen_key) {
   OP_PROFILE(
       "gqa_cached",
       [&] {
@@ -3680,7 +3684,7 @@ int wrap_gqa_cached(RuntimeState *state, int op_state_slot, void *query,
   const void *seqlens = nullptr;
   if (kv_seqlen) {
     seqlens = gqa_seqlens_from_lengths(state, stream, kv_seqlen, batch,
-                                       seq_len_q, kv_rows);
+                                       seq_len_q, kv_rows, kv_seqlen_key);
     if (!seqlens)
       return finish(-1);
   }
