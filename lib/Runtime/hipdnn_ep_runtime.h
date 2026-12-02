@@ -415,6 +415,13 @@ void *hipdnn_ep_state_get_matmul_dp4a_scratch(RuntimeState *state);
 int hipdnn_ep_state_ensure_matmul_dp4a_scratch(RuntimeState *state,
                                                size_t needed_size);
 
+// Per-session scratch for hip.matmul_nbits_group's multi-row SiLU path (the
+// up projection before it is combined with the gate). Same policy as the dp4a
+// scratch above.
+void *hipdnn_ep_state_get_matmul_group_scratch(RuntimeState *state);
+int hipdnn_ep_state_ensure_matmul_group_scratch(RuntimeState *state,
+                                                size_t needed_size);
+
 // Per-session scratch for the linear-attention chunk-parallel gated_delta
 // prefill (hip_linear_attention_prefill_chunked). Lazily grown via
 // hipdnn_ep_state_ensure_la_scratch (same policy as conv_scratch: never
@@ -1470,8 +1477,11 @@ int wrap_trilu(RuntimeState *state, void *input, void *output,
 // Swish activation wrapper (uses custom HIP kernel).
 // data_type: HIPDNN_EP_DATATYPE_* (supports FLOAT, HALF, BFLOAT16, DOUBLE)
 // alpha: sigmoid input scale (default 1.0 per ONNX spec)
+// input_scale: x is first replaced by input_scale * x rounded to the element
+// type (com.microsoft ScaledSiLU); 1.0 leaves it unchanged
 int wrap_swish(RuntimeState *state, void *input, void *output,
-               int64_t num_elements, int64_t data_type, double alpha);
+               int64_t num_elements, int64_t data_type, double alpha,
+               double input_scale);
 
 // Element-wise power with a compile-time scalar exponent: y = x^exponent.
 // data_type: HIPDNN_EP_DATATYPE_* (supports FLOAT, HALF, BFLOAT16, DOUBLE).
@@ -1678,13 +1688,13 @@ int wrap_engram_gate(RuntimeState *state, void *key, void *query, void *value,
                      float epsilon);
 // com.microsoft HyperConnectionPreMix. streams hold rows * branches * hidden
 // elements. feature_gate 0 is a per-branch gate, 1 is per (branch, hidden).
-int wrap_hyper_connection_pre_mix(RuntimeState *state, void *streams,
-                                  void *pre_mix, void *output,
-                                  int64_t stream_num_elements, int64_t branches,
-                                  int64_t hidden, int64_t feature_gate,
-                                  int64_t gate_sigmoid,
-                                  int64_t element_size_bytes,
-                                  float reduction_scale);
+// a_quant/a_scale (nullable): int8 copy of `output` for
+// hip.matmul_nbits_group, written when hip_norm_quant_supported() accepts it.
+int wrap_hyper_connection_pre_mix(
+    RuntimeState *state, void *streams, void *pre_mix, void *output,
+    int64_t stream_num_elements, int64_t branches, int64_t hidden,
+    int64_t feature_gate, int64_t gate_sigmoid, int64_t element_size_bytes,
+    float reduction_scale, void *a_quant, void *a_scale);
 
 // com.microsoft HyperConnectionPostMix. stream_mix may be null (identity).
 int wrap_hyper_connection_post_mix(RuntimeState *state, void *streams,
@@ -1697,24 +1707,27 @@ int wrap_hyper_connection_post_mix(RuntimeState *state, void *streams,
 
 // PostMix fused with the following branchwise RMSNorm. stream_mix may be
 // null. feature_gate and gate_activation match the HIP op. residual and
-// normed are both written.
+// normed are both written. a_quant/a_scale (nullable): int8 copy of `normed`,
+// as for wrap_hyper_connection_pre_mix.
 int wrap_hyper_connection_post_mix_norm(
     RuntimeState *state, void *streams, void *block_output, void *gate,
     void *stream_mix, void *norm_scale, void *residual, void *normed,
     int64_t stream_num_elements, int64_t branches, int64_t hidden,
     int64_t feature_gate, int64_t gate_activation, int64_t element_size_bytes,
-    float epsilon);
+    float epsilon, void *a_quant, void *a_scale);
 
 // SkipSimplifiedLayerNormalization operation wrapper (Full MS spec)
 // Computes: input_skip_bias_sum = input + skip [+ bias]
 //           output = RMSNorm(input_skip_bias_sum) * gamma
 // bias and input_skip_bias_sum may be nullptr (optional per MS spec)
-int wrap_skip_simplified_layer_norm(RuntimeState *state, void *input,
-                                    void *skip, void *gamma, void *bias,
-                                    void *output, void *input_skip_bias_sum,
-                                    int64_t input_num_elements,
-                                    int64_t gamma_num_elements,
-                                    int64_t element_size_bytes, float epsilon);
+// a_quant/a_scale (nullable): int8 copy of `output` for
+// hip.matmul_nbits_group, written when hip_norm_quant_supported() accepts the
+// shape and quant_block_size.
+int wrap_skip_simplified_layer_norm(
+    RuntimeState *state, void *input, void *skip, void *gamma, void *bias,
+    void *output, void *input_skip_bias_sum, int64_t input_num_elements,
+    int64_t gamma_num_elements, int64_t element_size_bytes, float epsilon,
+    void *a_quant, void *a_scale, int64_t quant_block_size);
 
 // Same op with an element size per tensor (bias shares skip's); emitted only
 // when they differ, e.g. an fp32 residual with fp16 skip/gamma/output. A
@@ -1756,6 +1769,28 @@ int wrap_matmul_nbits(
 int wrap_dequant_bnb4(RuntimeState *state, void *packed, void *absmax,
                       void *output, int64_t n, int64_t k, int64_t block_size,
                       int64_t quant_type);
+
+// hip.matmul_nbits_group: 1-4 N-bit weights (no bias) that read the same
+// activation A [batch_count x M x K]. Segment s has weight B<s>
+// [N<s> x k_blocks x blob_size], scales<s> [N<s> x k_blocks] and, for
+// asymmetric weights, zero_points<s> (uint8, packed at `bits` bits per
+// value); either every segment has zero points or none does.
+// epilogue HIP_MATMUL_GROUP_EPI_CONCAT writes out<s> = A @ dequant(B<s>)^T;
+// HIP_MATMUL_GROUP_EPI_SILU_MUL (nseg == 2, N0 == N1, fp16) writes
+// out0 = silu(A @ dequant(B0)^T) * (A @ dequant(B1)^T). Unused segments pass
+// nullptr and N = 0. a_quant/a_scale (nullable) hold A already quantized by
+// its producer; they are read only when hip_norm_quant_supported() accepts
+// the shape.
+int wrap_matmul_nbits_group(
+    RuntimeState *state, int op_state_slot, const void *A, int64_t nseg,
+    const void *B0, const void *B1, const void *B2, const void *B3,
+    const void *scales0, const void *scales1, const void *scales2,
+    const void *scales3, const void *zero_points0, const void *zero_points1,
+    const void *zero_points2, const void *zero_points3, void *out0, void *out1,
+    void *out2, void *out3, int64_t N0, int64_t N1, int64_t N2, int64_t N3,
+    int64_t M, int64_t K, int64_t batch_count, int64_t bits, int64_t block_size,
+    int64_t elem_size, int64_t scale_elem_size, int64_t epilogue,
+    const void *a_quant, const void *a_scale);
 
 // GatherBlockQuantized operation wrapper (com.microsoft).
 // Gather + block-wise dequantize: gather rows from `data` along
@@ -2052,6 +2087,65 @@ int wrap_gated_delta_net(RuntimeState *state, const void *qkv,
                          int64_t num_heads_v, int64_t head_size_qk,
                          int64_t head_size_v, float scale,
                          int64_t element_size_bytes);
+
+//===----------------------------------------------------------------------===//
+// K-quant projections and token-major GQA (hip.quantize_q8_1,
+// hip.skip_rms_norm_q8_1, hip.kquant_*, hip.token_major_gqa)
+//===----------------------------------------------------------------------===//
+//
+// format_id is hip/kquant_abi.h's HIP_KQUANT_FORMAT_*. Activations are
+// [batch_count, M, K]; packed weights [N, K].
+// Each returns non-zero, before any launch, when the extents disagree.
+
+int wrap_quantize_q8_1(RuntimeState *state, const float *activation,
+                       void *quantized_activation, int64_t M, int64_t K,
+                       int64_t batch_count);
+
+// The leading three extents of each operand, which must agree.
+int wrap_skip_rms_norm_q8_1(RuntimeState *state, const float *input,
+                            const float *skip, const float *gamma, float *sum,
+                            void *quantized_activation, int64_t input_dim0,
+                            int64_t input_dim1, int64_t input_dim2,
+                            int64_t skip_dim0, int64_t skip_dim1,
+                            int64_t skip_dim2, int64_t gamma_elements,
+                            int64_t sum_dim0, int64_t sum_dim1,
+                            int64_t sum_dim2, int64_t quantized_dim0,
+                            int64_t quantized_dim1, int64_t quantized_dim2,
+                            int64_t K, float epsilon);
+
+int wrap_kquant_matmul(RuntimeState *state, const float *activation,
+                       const void *packed_weights, float *output, int64_t M,
+                       int64_t N, int64_t K, int64_t batch_count,
+                       int64_t format_id);
+
+int wrap_kquant_matmul_q8_1(RuntimeState *state,
+                            const void *quantized_activation,
+                            const void *packed_weights, float *output,
+                            int64_t M, int64_t N, int64_t K,
+                            int64_t batch_count, int64_t format_id);
+
+int wrap_kquant_swiglu_q8_1(RuntimeState *state,
+                            const void *quantized_activation,
+                            const void *gate_weights, const void *up_weights,
+                            float *output, int64_t q8_dim0, int64_t q8_dim1,
+                            int64_t q8_dim2, int64_t gate_weight_bytes,
+                            int64_t up_weight_bytes, int64_t output_dim0,
+                            int64_t output_dim1, int64_t output_dim2, int64_t K,
+                            int64_t N, int64_t gate_format_id,
+                            int64_t up_format_id);
+
+// query and output [B, S, H, D] f32; caches [B, C, G, D] f16; mask
+// [1|B, 1, S, C] f16. written_rows (nullable) holds written_row_count i64
+// cache rows.
+int wrap_token_major_gqa(RuntimeState *state, const float *query,
+                         const void *key_cache, const void *value_cache,
+                         const void *mask, float *output, int64_t batch_count,
+                         int64_t query_tokens, int64_t query_heads,
+                         int64_t kv_heads, int64_t cache_capacity,
+                         int64_t head_dimension, int64_t mask_batch_count,
+                         int64_t mask_query_tokens, int64_t output_query_tokens,
+                         float scale, const void *written_rows,
+                         int64_t written_row_count);
 
 // fp16 only. past_* may alias present_*. head_size is query width / num_heads
 // (/ (num_heads + 2 * kv_num_heads) for a packed query, when key and value
