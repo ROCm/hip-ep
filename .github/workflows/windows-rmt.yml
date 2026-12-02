@@ -87,7 +87,7 @@ jobs:
           echo "url=$LLVM_URL" >> "$GITHUB_OUTPUT"
           echo "ref=$LLVM_REF" >> "$GITHUB_OUTPUT"
           echo "commit=$LLVM_COMMIT" >> "$GITHUB_OUTPUT"
-          echo "llvm=dep-llvm-amdgpu-${LLVM_COMMIT}" >> "$GITHUB_OUTPUT"
+          echo "llvm=windows-rmt-slim-v1-${LLVM_COMMIT}" >> "$GITHUB_OUTPUT"
           # Keys from this run's prebuild. Recompute only if an output is empty.
           ORT_KEY="${{ needs.prebuild.outputs.ort_cache_key }}"
           AMD_KEY="${{ needs.prebuild.outputs.amdgpu_cache_key }}"
@@ -235,8 +235,9 @@ jobs:
             -DLLVM_INCLUDE_EXAMPLES=OFF \
             -DLLVM_INCLUDE_BENCHMARKS=OFF \
             -DLLVM_BUILD_TOOLS=ON \
+            -DLLVM_DISTRIBUTION_COMPONENTS="clang;clang-resource-headers;llvm-link;llvm-config;llvm-tblgen;mlir-tblgen;mlir-pdll;mlir-linalg-ods-yaml-gen;mlir-opt;FileCheck;not;count;split-file;llvm-headers;llvm-libraries;cmake-exports;mlir-headers;mlir-libraries;mlir-cmake-exports;lld-headers;lld-libraries;lld-cmake-exports;lld;mlir-translate;llc;opt" \
             -DLLVM_INSTALL_UTILS=ON
-          cmake --build "${{ runner.workspace }}/build-llvm" --target install
+          cmake --build "${{ runner.workspace }}/build-llvm" --target install-distribution
 
       - name: Save AMDGPU llvm-install
         if: ${{ !contains(steps.*.outcome, 'failure') && steps.cache-llvm.outputs.cache-hit != 'true' }}
