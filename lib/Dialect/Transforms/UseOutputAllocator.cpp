@@ -403,14 +403,20 @@ struct UseOutputAllocatorPass
       if (allocOp->getParentRegion() != &funcOp.getBody())
         return;
       int64_t outIdx = -1;
+      bool hasDirectAccess = false;
       for (Value aliased : aliasAnalysis.resolve(allocOp.getResult()))
-        for (OpOperand &use : aliased.getUses())
+        for (OpOperand &use : aliased.getUses()) {
+          hasDirectAccess |=
+              isa<memref::LoadOp, memref::StoreOp>(use.getOwner());
           if (isa<func::ReturnOp>(use.getOwner())) {
             int64_t idx = static_cast<int64_t>(use.getOperandNumber());
             if (outIdx < 0 || idx < outIdx)
               outIdx = idx;
           }
-      if (outIdx >= 0)
+        }
+      // Direct accesses have no guarantee that the EP output is accessible.
+      // Keep their staging allocation for memory placement and copy at return.
+      if (outIdx >= 0 && !hasDirectAccess)
         outputs.emplace_back(allocOp, outIdx);
     });
 
