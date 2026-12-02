@@ -4,11 +4,14 @@
  */
 #pragma once
 #include "./api-ptrs.hpp"
+#include "./graph-backend.hpp"
 #include "./ir-converter.hpp"
 #include "morphizen/custom_op.h" // in onnxruntime/core/providers/morphizen/include
 #include "morphizen/morphizen-ort-api-ext.hpp"
 #include <map>
+#include <memory>
 #include <string>
+#include <vector>
 
 namespace onnxruntime {
 struct OrtGraphWrapper;
@@ -96,6 +99,18 @@ private:
                                  /*out*/ std::string &config_val);
   void update_input_output_argument_indice(morphizen::ExecutionProvider &ep,
                                            const OrtNode *fused_node);
+  // Whole-graph backend routing (docs/design/migraphx-backend.md). The HIP
+  // backend is the MorphiZen compile below, adapted to GraphBackend by
+  // HipGraphBackend.
+  class HipGraphBackend;
+  OrtStatus *TryClaimHip(OrtGraphWrapper &graph_wrapper,
+                         OrtEpGraphSupportInfo &graph_support_info,
+                         bool &claimed, std::string &why_not);
+  OrtStatus *CompileHip(const OrtGraph **graphs, const OrtNode **fused_nodes,
+                        size_t count, OrtNodeComputeInfo **node_compute_infos,
+                        OrtNode **ep_context_nodes);
+  void log_routing(const char *backend, const BackendPlan &plan,
+                   const std::string &tried) const;
 
 private:
   std::string name_;
@@ -112,6 +127,10 @@ private:
   std::unordered_map<std::string, std::string> provider_options_;
   std::map<std::string, std::string> session_configs_;
   bool enable_ep_context_;
+  GpuBackend gpu_backend_ = GpuBackend::Auto;
+  std::vector<std::unique_ptr<GraphBackend>> backends_;
+  // Backend that claimed the graph in the last GetCapability; null if none.
+  GraphBackend *selected_ = nullptr;
 };
 struct MorphiZenEP_ComputeInfo : public OrtNodeComputeInfo {
   morphizen::ExecutionProvider *morphizen_ep =
@@ -119,5 +138,13 @@ struct MorphiZenEP_ComputeInfo : public OrtNodeComputeInfo {
   // "hip_ep.graph.<model> sub=<subgraph>" ROCTx range around each Compute;
   // empty when ROCTx is off.
   std::string roctx_label;
+  // MIGraphX path only: the shared program and, per fused-node input/output
+  // position, the program input index / graph output index.
+  std::shared_ptr<MigraphxProgram> mgx_program;
+  std::vector<size_t> mgx_inputs;
+  std::vector<size_t> mgx_outputs;
+  // Fused node name and first-run flag for log_first_run.
+  std::string node_name;
+  std::atomic<bool> first_run_logged{false};
 };
 } // namespace morphizen

@@ -65,6 +65,15 @@ foreach(_arch IN LISTS HIP_ARCHITECTURES)
   endif()
 endforeach()
 
+# MIGraphX backend plugin (HIPDNN_EP_ENABLE_MIGRAPHX). The MIGraphX runtime is
+# not bundled: it comes from the onnxruntime_ep_amdgpu umbrella wheel, which
+# installs into the same directory. Without it the plugin fails to load and
+# gpu_backend=auto stays on HIP.
+if(TARGET hipep_migraphx)
+  list(APPEND _dll_args "--dll" "$<TARGET_FILE:hipep_migraphx>")
+  list(APPEND _wheel_deps hipep_migraphx)
+endif()
+
 add_custom_target(wheel ALL
   # 1. Stage the package sources into the build dir (keep source tree clean).
   COMMAND ${CMAKE_COMMAND} -E copy_directory

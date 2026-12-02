@@ -466,16 +466,41 @@ bool installSearchGenerators(llvm::orc::LLJIT &jit) {
 #endif
 
   std::string last_load_error;
+  // Try each name next to the EP first: in a pip install the libraries sit in
+  // the package directory, which is not on the loader's search path for a
+  // bare name. Then fall back to the bare name (PATH, LD_LIBRARY_PATH, rpath).
+  const std::string ep_dir = thisModuleDirectory();
+  auto tryLoad = [&](const std::string &lib) {
+    auto gen = llvm::orc::DynamicLibrarySearchGenerator::Load(lib.c_str(),
+                                                              global_prefix);
+    if (!gen) {
+      last_load_error = llvm::toString(gen.takeError());
+      return false;
+    }
+    jd.addGenerator(std::move(*gen));
+    return true;
+  };
   auto loadFirst = [&](llvm::ArrayRef<const char *> names) {
     for (const char *lib : names) {
-      auto gen =
-          llvm::orc::DynamicLibrarySearchGenerator::Load(lib, global_prefix);
-      if (!gen) {
-        last_load_error = llvm::toString(gen.takeError());
-        continue;
-      }
-      jd.addGenerator(std::move(*gen));
-      return true;
+#ifdef _WIN32
+      // LOAD_WITH_ALTERED_SEARCH_PATH needs backslashes.
+      const std::string local = ep_dir + "\\" + lib;
+      // A plain LoadLibrary of a full path still resolves the DLL's own
+      // imports (hipblaslt -> tensilelite-host) from the default search path,
+      // not from its directory. Load it with the altered search path first;
+      // the Load below then gets the already-loaded module.
+      if (!ep_dir.empty() &&
+          ::LoadLibraryExA(local.c_str(), nullptr,
+                           LOAD_WITH_ALTERED_SEARCH_PATH) == nullptr)
+        last_load_error =
+            local + ": LoadLibraryEx error " + std::to_string(::GetLastError());
+#else
+      const std::string local = ep_dir + "/" + lib;
+#endif
+      if (!ep_dir.empty() && tryLoad(local))
+        return true;
+      if (tryLoad(lib))
+        return true;
     }
     return false;
   };

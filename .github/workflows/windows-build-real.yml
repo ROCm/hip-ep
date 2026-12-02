@@ -142,6 +142,23 @@ jobs:
       - name: Setup sccache
         uses: mozilla-actions/sccache-action@v0.0.9
 
+      # The MIGraphX backend plugin (lib/Backend/MIGraphX) links the MIGraphX C
+      # API. Build it against the SDK the amdgpu-ep build uses, whose runtime
+      # DLLs are staged from amdgpu-artifacts below.
+      - name: Fetch MIGraphX SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          line=$(grep -E '^migraphx_windows;' cmake/deps.txt)
+          url=$(echo "$line" | cut -d';' -f2)
+          base=$(echo "$line" | cut -d';' -f3)
+          TMP=$(cygpath -u "$RUNNER_TEMP")
+          DEST="$(cygpath -u '${{ runner.workspace }}')/migraphx-sdk"
+          curl -sSL --fail -o "$TMP/$base.tar.gz" "$url/$base.tar.gz"
+          mkdir -p "$DEST"
+          tar -xzf "$TMP/$base.tar.gz" -C "$DEST" --strip-components=1
+          test -f "$DEST/lib/cmake/migraphx/migraphx-config.cmake"
+
       - name: Build hip-ep
         shell: bash
         run: |
@@ -150,7 +167,9 @@ jobs:
             --cmake_generator Ninja \
             --hip_arch "${{ env.HIP_ARCHITECTURES }}" \
             --cmake_prefix_path "${{ runner.workspace }}/ort-install;${{ runner.workspace }}/llvm-install" \
-            --cmake_extra_defines CMAKE_DISABLE_FIND_PACKAGE_OpenSSL=ON
+            --cmake_extra_defines CMAKE_DISABLE_FIND_PACKAGE_OpenSSL=ON \
+            --cmake_extra_defines HIPDNN_EP_ENABLE_MIGRAPHX=ON \
+            --cmake_extra_defines "migraphx_DIR=$(cygpath -m '${{ runner.workspace }}')/migraphx-sdk/lib/cmake/migraphx"
 
       # -----------------------------------------------------------------------
       # Stage GPU test package:
@@ -235,6 +254,22 @@ jobs:
 
           # MorphiZen EP config
           cp etc/morphizen_config.json staging/
+
+          # MIGraphX backend plugin + tiny models for its GPU smoke test. The
+          # checkout skips LFS, so the .onnx files are generated here.
+          test -f staging/bin/hipep_migraphx.dll
+          python -m pip install -q onnx numpy onnxconverter-common
+          mkdir -p staging/models
+          python backend-mlir-compiler/test/gen_two_layer_conv_model.py \
+            --output staging/models/two_layer_conv.onnx
+          python backend-mlir-compiler/test/gen_migraphx_routing_models.py \
+            --output-dir staging/models
+          python backend-mlir-compiler/test/fetch_migraphx_cnn_models.py \
+            --output-dir staging/models
+          cp backend-mlir-compiler/test/migraphx_coexistence_check.py \
+             backend-mlir-compiler/test/migraphx_ci_helpers.ps1 \
+             backend-mlir-compiler/test/fetch_physical_ai_standins.py \
+             backend-mlir-compiler/test/compare_detections.py staging/models/
 
           # ---------------------------------------------------------------
           # Package MSVC/WinSDK release CRT import libraries for lld-link.

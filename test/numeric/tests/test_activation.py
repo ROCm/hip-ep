@@ -4,7 +4,7 @@
 #
 
 """Tests for activation / unary operations: Sigmoid, Tanh, Sqrt, Reciprocal,
-Softplus, Swish, com.microsoft QuickGelu, and fused SwiGLU."""
+Softplus, Elu, Swish, com.microsoft QuickGelu, and fused SwiGLU."""
 
 import numpy as np
 import pytest
@@ -200,6 +200,60 @@ class TestSoftplus:
 
         actual, expected = model_runner.run_sample(model, [x])
         compare_outputs(actual, expected, atol=1e-4)
+
+
+class TestElu:
+    """Elu is decomposed to Max(x, 0) + alpha * (Exp(Min(x, 0)) - 1).
+
+    Inputs span both signs so each branch is exercised. One element of
+    +/-big checks that the Exp branch never sees a large positive input:
+    exp(89) overflows float32 and exp(12) overflows float16. The
+    [1, 32, 64, 32] shape is DeepSORT's first Elu.
+    """
+
+    @pytest.mark.parametrize(
+        "dtype,shape,alpha,big,atol",
+        [
+            (np.float32, [1, 32, 64, 32], None, 89.0, 1e-5),
+            (np.float32, [4, 256], 0.5, 89.0, 1e-5),
+            (np.float16, [4, 256], None, 12.0, 2e-3),
+        ],
+    )
+    def test_elu(self, model_runner, dtype, shape, alpha, big, atol):
+        attrs = {} if alpha is None else {"alpha": alpha}
+        model = _make_unary_model("Elu", dtype, shape, **attrs)
+
+        rng = np.random.default_rng(42)
+        x = rng.uniform(-8, 8, shape).astype(dtype)
+        x.flat[:2] = [big, -big]
+
+        actual, expected = model_runner.run_sample(model, [x])
+        compare_outputs(actual, expected, atol=atol)
+
+
+class TestSoftmaxNonLastAxis:
+    """Softmax over a non-last axis (YOLO DFL head: axis 1 of [1, 16, 4, A]).
+
+    The importer stamps the opset >= 13 schema version, and the compiler moves
+    the axis to the end with a Transpose on each side.
+    """
+
+    @pytest.mark.parametrize(
+        "dtype,shape,axis,atol",
+        [
+            (np.float32, [1, 16, 4, 840], 1, 1e-5),
+            (np.float32, [2, 8, 64], -2, 1e-5),
+            (np.float16, [1, 16, 4, 840], 1, 2e-3),
+        ],
+    )
+    def test_softmax_axis(self, model_runner, dtype, shape, axis, atol):
+        model = _make_unary_model("Softmax", dtype, shape, axis=axis)
+
+        rng = np.random.default_rng(42)
+        x = rng.uniform(-6, 6, shape).astype(dtype)
+
+        actual, expected = model_runner.run_sample(model, [x])
+        compare_outputs(actual, expected, atol=atol)
 
 
 class TestSwish:

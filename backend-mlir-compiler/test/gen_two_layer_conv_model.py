@@ -115,6 +115,9 @@ def create_two_layer_conv_model():
     # Create the model
     model = helper.make_model(graph, producer_name="onnx-hipdnn-ep-test")
     model.opset_import[0].version = 13
+    # Pin the IR version: newer onnx releases default to an IR the pinned ONNX
+    # Runtime cannot load ("Unsupported model IR version: 14").
+    model.ir_version = 8
 
     # Check model validity
     onnx.checker.check_model(model)

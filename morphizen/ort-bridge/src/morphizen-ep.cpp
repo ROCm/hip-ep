@@ -15,9 +15,12 @@
 #include "morphizen/onnxruntime_morphizen_ep.hpp"
 #include <algorithm>
 #include <cctype>
+#include <cstdlib>
 #include <filesystem>
 #include <google/protobuf/util/json_util.h>
+#include <optional>
 #include <set>
+#include <stdexcept>
 
 // Determine default backend based on compile-time configuration
 #if MORPHIZEN_ENABLE_ONNX_BACKEND
@@ -79,6 +82,30 @@ static std::vector<const OrtNode *>
 get_supported_nodes(const morphizen::ExecutionProvider &ep,
                     OrtGraphWrapper &graph_viewer);
 
+// GraphBackend view of the MorphiZen/HIP compile, which stays in MorphiZenEP
+// because EPContext export and OnRunStart share its execution providers.
+class MorphiZenEP::HipGraphBackend : public GraphBackend {
+public:
+  explicit HipGraphBackend(MorphiZenEP &ep) : ep_(ep) {}
+  GpuBackend id() const override { return GpuBackend::Hip; }
+  std::string analyze(const RoutingGraph &) const override { return {}; }
+  OrtStatus *claim(OrtGraphWrapper &graph, const RoutingGraph &,
+                   OrtEpGraphSupportInfo &support, bool &claimed,
+                   std::string &why_not) override {
+    return ep_.TryClaimHip(graph, support, claimed, why_not);
+  }
+  OrtStatus *compile(const OrtGraph **graphs, const OrtNode **fused_nodes,
+                     size_t count, OrtNodeComputeInfo **node_compute_infos,
+                     OrtNode **ep_context_nodes) override {
+    return ep_.CompileHip(graphs, fused_nodes, count, node_compute_infos,
+                          ep_context_nodes);
+  }
+  void reset() override { ep_.execution_providers_.reset(); }
+
+private:
+  MorphiZenEP &ep_;
+};
+
 MorphiZenEP::MorphiZenEP(ApiPtrs apis, const std::string &name,
                          const OrtKeyValuePairs *const *ep_metadata,
                          const OrtSessionOptions &session_options,
@@ -111,6 +138,33 @@ MorphiZenEP::MorphiZenEP(ApiPtrs apis, const std::string &name,
   throw_if_error(GetSessionConfigEntryOrDefault(
       session_options, "ep.context_enable", "0", ep_context_enable));
   enable_ep_context_ = ep_context_enable == "1";
+
+  // The provider option wins; HIPDNN_EP_GPU_BACKEND lets harnesses that cannot
+  // pass provider options (onnxruntime_perf_test via the umbrella EP, CI
+  // jobs) pick the backend. Read per session, not cached at load time.
+  const char *backend_source = nullptr;
+  std::string backend_value;
+  if (auto it = provider_options_.find(kGpuBackendOption);
+      it != provider_options_.end()) {
+    backend_source = "provider option gpu_backend";
+    backend_value = it->second;
+  } else if (const char *env = std::getenv("HIPDNN_EP_GPU_BACKEND");
+             env != nullptr && *env != '\0') {
+    backend_source = "HIPDNN_EP_GPU_BACKEND";
+    backend_value = env;
+  }
+  if (backend_source != nullptr) {
+    auto backend = parse_gpu_backend(backend_value);
+    if (!backend) {
+      throw std::invalid_argument(std::string("invalid ") + backend_source +
+                                  "='" + backend_value +
+                                  "'; expected hip, migraphx or auto");
+    }
+    gpu_backend_ = *backend;
+  }
+  backends_.push_back(std::make_unique<HipGraphBackend>(*this));
+  backends_.push_back(std::make_unique<MigraphxGraphBackend>(
+      static_cast<const ApiPtrs &>(*this), enable_ep_context_));
 
   OrtEp::ort_version_supported = NegotiatedOrtApiVersion();
   OrtEp::GetName = GetNameImpl;
@@ -298,10 +352,14 @@ OrtStatus *ORT_API_CALL MorphiZenEP::GetCapabilityImpl(
     MY_LOG(1) << " no available IR converter.";
     return nullptr;
   }
-  // Use the OrtGraphWrapper class instead of manual API calls
-  auto graph_wrapper = morphizen::OrtGraphWrapper(*self, *graph);
-  self->GetCapability(graph_wrapper, *graph_support_info);
-  return nullptr;
+  try {
+    // Use the OrtGraphWrapper class instead of manual API calls
+    auto graph_wrapper = morphizen::OrtGraphWrapper(*self, *graph);
+    return self->GetCapability(graph_wrapper, *graph_support_info);
+  } catch (...) {
+    return status_from_current_exception(Ort::GetApi(),
+                                         "MorphiZenEP::GetCapability");
+  }
 }
 
 OrtStatus *ORT_API_CALL MorphiZenEP::CompileImpl(
@@ -309,8 +367,12 @@ OrtStatus *ORT_API_CALL MorphiZenEP::CompileImpl(
     size_t count, OrtNodeComputeInfo **node_compute_infos,
     OrtNode **ep_context_nodes) noexcept {
   MorphiZenEP *self = static_cast<MorphiZenEP *>(this_ptr);
-  return self->Compile(graphs, fused_nodes, count, node_compute_infos,
-                       ep_context_nodes);
+  try {
+    return self->Compile(graphs, fused_nodes, count, node_compute_infos,
+                         ep_context_nodes);
+  } catch (...) {
+    return status_from_current_exception(Ort::GetApi(), "MorphiZenEP::Compile");
+  }
 }
 void ORT_API_CALL MorphiZenEP::ReleaseNodeComputeInfosImpl(
     OrtEp *this_ptr, OrtNodeComputeInfo **node_compute_infos,
@@ -383,6 +445,49 @@ MorphiZenEP::GetCapability(OrtGraphWrapper &graph_viewer,
                  "the body via LoopOutline.";
     return nullptr;
   }
+  const RoutingGraph routing = summarize_graph(graph_viewer);
+  const BackendPlan plan =
+      plan_backends(gpu_backend_, routing.summary, enable_ep_context_);
+  selected_ = nullptr;
+  std::string tried;
+  for (GpuBackend id : plan.order) {
+    auto it = std::find_if(backends_.begin(), backends_.end(),
+                           [id](const auto &b) { return b->id() == id; });
+    if (it == backends_.end()) {
+      return ort_api.CreateStatus(
+          ORT_EP_FAIL,
+          (std::string("no backend registered for ") + to_string(id)).c_str());
+    }
+    GraphBackend &backend = **it;
+    bool claimed = false;
+    std::string why_not = backend.analyze(routing);
+    if (!why_not.empty()) {
+      why_not = "ineligible: " + why_not;
+    } else if (OrtStatus *status = backend.claim(
+                   graph_viewer, routing, graph_support_info, claimed, why_not);
+               status != nullptr) {
+      return status;
+    }
+    if (claimed) {
+      selected_ = &backend;
+      break;
+    }
+    tried += (tried.empty() ? "" : "; ") + std::string(to_string(id)) + ": " +
+             why_not;
+  }
+  // Backends keep their compiled state across GetCapability calls, so a
+  // repeated call for the same graph does not recompile; drop the others.
+  for (auto &backend : backends_) {
+    if (backend.get() != selected_)
+      backend->reset();
+  }
+  log_routing(selected_ ? to_string(selected_->id()) : "none", plan, tried);
+  return nullptr;
+}
+
+OrtStatus *MorphiZenEP::TryClaimHip(OrtGraphWrapper &graph_viewer,
+                                    OrtEpGraphSupportInfo &graph_support_info,
+                                    bool &claimed, std::string &why_not) {
   // setup API environment
   // Use compile-time default backend, but allow override via environment
   // variable
@@ -430,10 +535,18 @@ MorphiZenEP::GetCapability(OrtGraphWrapper &graph_viewer,
           },
           &logger_));
 
-  if (!execution_providers_) {
+  const bool compiled =
+      execution_providers_ && !(*execution_providers_)->empty();
+  if (!compiled) {
     MY_LOG(1) << "Failed to compile ONNX model to MorphiZen EP.";
-    return nullptr;
+    why_not = "HIP did not compile the graph";
+    if (status != nullptr)
+      why_not += std::string(": ") + ort_api.GetErrorMessage(status);
   }
+  if (status != nullptr)
+    ort_api.ReleaseStatus(status);
+  if (!compiled)
+    return nullptr;
   // iterator over the execution providers and set the graph support info
   OrtNodeFusionOptions node_fusion_options = {};
   node_fusion_options.ort_version_supported = NegotiatedOrtApiVersion();
@@ -453,7 +566,28 @@ MorphiZenEP::GetCapability(OrtGraphWrapper &graph_viewer,
       return status1;
     }
   }
+  claimed = true;
   return nullptr;
+}
+
+void MorphiZenEP::log_routing(const char *backend, const BackendPlan &plan,
+                              const std::string &tried) const {
+  std::string msg = std::string("hip-ep backend=") + backend +
+                    " policy_version=" + std::to_string(kRoutingPolicyVersion) +
+                    " requested=" + to_string(gpu_backend_) +
+                    " rule=" + plan.rule + " reason=" + plan.reason;
+  if (!tried.empty())
+    msg += " tried=[" + tried + "]";
+  MY_LOG(1) << msg;
+  // An explicit gpu_backend that claims nothing leaves the graph to the CPU.
+  const auto level =
+      std::string(backend) == "none" && gpu_backend_ != GpuBackend::Auto
+          ? OrtLoggingLevel::ORT_LOGGING_LEVEL_WARNING
+          : OrtLoggingLevel::ORT_LOGGING_LEVEL_INFO;
+  auto *status = ort_api.Logger_LogMessage(&logger_, level, msg.c_str(),
+                                           ORT_FILE, __LINE__, __FUNCTION__);
+  if (status != nullptr)
+    ort_api.ReleaseStatus(status);
 }
 
 static void update_argument_indice(
@@ -555,6 +689,18 @@ OrtStatus *MorphiZenEP::Compile(const OrtGraph **graphs,
                                 const OrtNode **fused_nodes, size_t count,
                                 OrtNodeComputeInfo **node_compute_infos,
                                 OrtNode **ep_context_nodes) {
+  if (selected_ == nullptr) {
+    return ort_api.CreateStatus(
+        ORT_EP_FAIL, "Compile called without a graph claimed in GetCapability");
+  }
+  return selected_->compile(graphs, fused_nodes, count, node_compute_infos,
+                            ep_context_nodes);
+}
+
+OrtStatus *MorphiZenEP::CompileHip(const OrtGraph **graphs,
+                                   const OrtNode **fused_nodes, size_t count,
+                                   OrtNodeComputeInfo **node_compute_infos,
+                                   OrtNode **ep_context_nodes) {
   CHECK(execution_providers_ != nullptr)
       << "Execution providers are not initialized.";
   CHECK_EQ((*execution_providers_)->size(), count)
@@ -621,6 +767,8 @@ OrtStatus *MorphiZenEP::CompileSubgraph(const morphizen::ExecutionProvider &ep,
     node_compute_info = morphizen_node_compute_info;
     morphizen_node_compute_info->ort_version_supported =
         NegotiatedOrtApiVersion();
+    morphizen_node_compute_info->node_name =
+        Ort::ConstNode{fused_node}.GetName();
     morphizen_node_compute_info->morphizen_ep =
         const_cast<morphizen::ExecutionProvider *>(&ep);
     morphizen_node_compute_info->CreateState =
@@ -628,9 +776,15 @@ OrtStatus *MorphiZenEP::CompileSubgraph(const morphizen::ExecutionProvider &ep,
            void **compute_state) -> OrtStatus * {
       (void)compute_context;
       auto self = static_cast<MorphiZenEP_ComputeInfo *>(this_ptr);
-      auto *p = self->morphizen_ep->compile().release();
-      *compute_state = p;
-      return nullptr;
+      // Artifact load and runtime init run here; a failure must fail session
+      // creation, not terminate the process from inside this C callback.
+      try {
+        *compute_state = self->morphizen_ep->compile().release();
+        return nullptr;
+      } catch (...) {
+        return status_from_current_exception(Ort::GetApi(),
+                                             "MorphiZenEP::CreateState");
+      }
     };
     morphizen_node_compute_info->ReleaseState =
         [](OrtNodeComputeInfo *this_ptr, void *compute_state) -> void {
@@ -649,6 +803,8 @@ OrtStatus *MorphiZenEP::CompileSubgraph(const morphizen::ExecutionProvider &ep,
         roctx::Range range(self->roctx_label);
         static_cast<morphizen::CustomOp *>(compute_state)
             ->Compute(&Ort::GetApi(), kernel_context);
+        log_first_run(self->first_run_logged, kernel_context, "hip",
+                      self->node_name);
         return nullptr;
       } catch (const std::exception &e) {
         return Ort::GetApi().CreateStatus(ORT_FAIL, e.what());

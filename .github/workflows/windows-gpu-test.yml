@@ -460,6 +460,87 @@ jobs:
             2>&1 | Tee-Object -FilePath "oga-smoke-results\Llama-3.1-8B-awq-g128-int4-asym-fp16-onnx-dml.txt"
           exit $LASTEXITCODE
 
+      # HIP and MIGraphX sessions of one model in one process, run alternately,
+      # then repeated MIGraphX session create/run/destroy with the process
+      # memory reported (backend-mlir-compiler/test/migraphx_coexistence_check.py).
+      - name: Run MIGraphX + HIP coexistence check (Python)
+        if: ${{ !inputs.docs_only && always() }}
+        timeout-minutes: 60
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $pkgRoot = "$PWD\gpu-test-package"
+          $bin = "$pkgRoot\bin"
+          if (-not (Test-Path "$bin\hipep_migraphx.dll")) {
+            Write-Host "::error::hipep_migraphx.dll not in gpu-test-package (windows-build-real builds it with HIPDNN_EP_ENABLE_MIGRAPHX=ON)"
+            exit 1
+          }
+          $venv = "$PWD\mgx-coexist-venv"
+          if (Test-Path $venv) { Remove-Item $venv -Recurse -Force }
+          python -m venv $venv
+          $py = "$venv\Scripts\python.exe"
+          Push-Location "$PWD\wheelpkg\wheels"
+          & $py -m pip install --quiet (Get-Item onnxruntime_directml-*.whl).Name numpy psutil
+          $rc = $LASTEXITCODE
+          Pop-Location
+          if ($rc -ne 0) { Write-Host "[ERROR] wheel install failed"; exit 1 }
+          $env:PATH = "$bin;$env:PATH"
+          Push-Location $bin
+          & $py -u "$pkgRoot\models\migraphx_coexistence_check.py" --ep-lib "$bin\hipgpu.dll" `
+            --config "$pkgRoot\morphizen_config.json" --model "$pkgRoot\models\resnet50.onnx" `
+            --loop-model "$pkgRoot\models\squeezenet1.1.onnx" --iterations 15 `
+            --accuracy-models "$pkgRoot\models\resnet50_fp16.onnx,$pkgRoot\models\mobilenetv2_fp16.onnx" `
+            --plugin-lib "$bin\hipep_migraphx.dll" `
+            --hip-lib "$bin\amdhip64_7.dll" `
+            --loop migraphx,hip,standalone --standalone-lib "$bin\amdgpu-ep.dll"
+          $rc = $LASTEXITCODE
+          Pop-Location
+          exit $rc
+
+      # pip install of the hip-ep wheel plus the umbrella wheel must run the
+      # MIGraphX backend: hipep_migraphx.dll comes from onnxruntime_ep_hip, the
+      # MIGraphX runtime from onnxruntime_ep_amdgpu (same directory). The
+      # gpu-test-package bin dir is deliberately not on PATH here.
+      - name: Run MIGraphX from the Python wheel
+        if: ${{ !inputs.docs_only && always() }}
+        timeout-minutes: 30
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $pkgRoot = "$PWD\gpu-test-package"
+          if (-not (Test-Path "$pkgRoot\bin\hipep_migraphx.dll")) {
+            Write-Host "::error::hipep_migraphx.dll not in gpu-test-package (windows-build-real builds it with HIPDNN_EP_ENABLE_MIGRAPHX=ON)"
+            exit 1
+          }
+          $venv = "$PWD\mgx-wheel-venv"
+          if (Test-Path $venv) { Remove-Item $venv -Recurse -Force }
+          python -m venv $venv
+          $py = "$venv\Scripts\python.exe"
+          Push-Location "$PWD\wheelpkg\wheels"
+          & $py -m pip install --quiet (Get-Item onnxruntime_directml-*.whl).Name numpy psutil
+          $rc = $LASTEXITCODE
+          if ($rc -eq 0) {
+            & $py -m pip install --quiet --no-deps `
+              (Get-Item onnxruntime_ep_amdgpu-*.whl).Name `
+              (Get-Item onnxruntime_ep_hip-*.whl).Name
+            $rc = $LASTEXITCODE
+          }
+          Pop-Location
+          if ($rc -ne 0) { Write-Host "[ERROR] wheel install failed"; exit 1 }
+          $libs = & $py -c "import onnxruntime_ep_amdgpu as p; print(list(p.__path__)[0])"
+          Write-Host "wheel libs: $libs"
+          foreach ($f in 'hipgpu.dll', 'hipep_migraphx.dll', 'migraphx_c.dll') {
+            if (-not (Test-Path "$libs\$f")) { Write-Host "[ERROR] $f missing from the wheels"; exit 1 }
+          }
+          Get-ChildItem "$libs\*migraphx*" | ForEach-Object { Write-Host "  $($_.Name)" }
+          & $py -u "$pkgRoot\models\migraphx_coexistence_check.py" --ep-lib "$libs\hipgpu.dll" `
+            --config "$pkgRoot\morphizen_config.json" --model "$pkgRoot\models\resnet50.onnx" `
+            --iterations 2 --loop migraphx `
+            --accuracy-models "$pkgRoot\models\resnet50_fp16.onnx"
+          exit $LASTEXITCODE
+
       - name: Run VLM benchmark (Python + C++ bin)
         if: ${{ !inputs.docs_only && always() }}
         timeout-minutes: 40
@@ -515,6 +596,133 @@ jobs:
               2>&1 | Tee-Object -FilePath $outFile
             if ($LASTEXITCODE -ne 0) { $failed = 1 }
           }
+          exit $failed
+
+      # -----------------------------------------------------------------------
+      # MIGraphX backend test (docs/design/migraphx-backend.md). Every run has
+      # CPU fallback disabled and must log the expected "hip-ep backend=".
+      # two_layer_conv forces MIGraphX; selu_two_io uses gpu_backend=auto,
+      # which routes a non-quantized graph to MIGraphX first (policy v3). The ONNX Model Zoo
+      # CNNs run on MIGraphX and on HIP, each compared with ORT CPU (cosine,
+      # max |diff|, top-1) plus P50 latency, next to the umbrella EP's own
+      # MIGraphX profile as the standalone baseline. Fails if MIGraphX
+      # cosine < 0.999.
+      # -----------------------------------------------------------------------
+      - name: Run MIGraphX backend smoke test (GPU)
+        if: ${{ !inputs.docs_only && always() }}
+        timeout-minutes: 45
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $bin = "$PWD\gpu-test-package\bin"
+          $models = "$PWD\gpu-test-package\models"
+          if (-not (Test-Path "$bin\hipep_migraphx.dll")) {
+            Write-Host "::error::hipep_migraphx.dll not in gpu-test-package (windows-build-real builds it with HIPDNN_EP_ENABLE_MIGRAPHX=ON)"
+            exit 1
+          }
+          $env:PATH = "$bin;$env:PATH"
+          $env:MORPHIZEN_EP_LIB = "$bin\hipgpu.dll"
+
+          . "$models\migraphx_ci_helpers.ps1"
+
+          $failed = 0
+          $rows = @()
+          Push-Location $bin
+          # Plumbing: forced MIGraphX, and auto choosing MIGraphX.
+          foreach ($c in @(@('two_layer_conv', 'migraphx'), @('selu_two_io', 'auto'))) {
+            $name = $c[0]
+            if (-not (Invoke-Ep $name $c[1] 'migraphx')) { $failed = 1; continue }
+            & .\hip-onnx-runner.exe -m "$models\$name.onnx" -d 2 -s 42 -n | Out-Null
+            $r = Compare-Dump "${name}_$($c[1])_o_dump" "${name}_cpu_o_dump"
+            $rows += [pscustomobject]@{ Model = $name; Backend = "migraphx ($($c[1]))"; Cosine = $r.Cos; MaxAbs = $r.MaxAbs; Top1 = $r.Top1; P50ms = '' }
+            if (-not ($r.Cos -ge 0.999)) { Write-Host "[ERROR] $name MIGraphX cosine $($r.Cos) < 0.999"; $failed = 1 }
+          }
+          # Real CNNs (ONNX Model Zoo, batch 1): MIGraphX vs HIP vs CPU.
+          foreach ($name in 'resnet50', 'mobilenetv2', 'squeezenet1.1', 'efficientnet-lite4') {
+            if (-not (Test-Path "$models\$name.onnx")) { Write-Host "[ERROR] $name.onnx missing"; $failed = 1; continue }
+            Remove-Item -Recurse -Force "${name}_cpu_o_dump" -ErrorAction SilentlyContinue
+            & .\hip-onnx-runner.exe -m "$models\$name.onnx" -d 2 -s 42 -n | Out-Null
+            if ($LASTEXITCODE -ne 0) { Write-Host "[ERROR] $name CPU reference run failed"; $failed = 1; continue }
+            foreach ($backend in 'migraphx', 'hip') {
+              if (-not (Invoke-Ep $name $backend $backend)) {
+                $rows += [pscustomobject]@{ Model = $name; Backend = $backend; Cosine = 'failed'; MaxAbs = ''; Top1 = ''; P50ms = '' }
+                if ($backend -eq 'migraphx') { $failed = 1 }
+                continue
+              }
+              $r = Compare-Dump "${name}_${backend}_o_dump" "${name}_cpu_o_dump"
+              $rows += [pscustomobject]@{ Model = $name; Backend = $backend; Cosine = $r.Cos; MaxAbs = $r.MaxAbs; Top1 = $r.Top1; P50ms = (Measure-P50 $name $backend) }
+              if ($backend -eq 'migraphx' -and -not ($r.Cos -ge 0.999)) { Write-Host "[ERROR] $name MIGraphX cosine $($r.Cos) < 0.999"; $failed = 1 }
+            }
+            $rows += [pscustomobject]@{ Model = $name; Backend = 'standalone MIGraphX (amdgpu-ep)'; Cosine = ''; MaxAbs = ''; Top1 = ''; P50ms = (Measure-P50 $name 'standalone') }
+          }
+          Pop-Location
+          Write-Host "=== MIGraphX backend results (vs ORT CPU; gate: MIGraphX cosine >= 0.999) ==="
+          $rows | Format-Table -AutoSize | Out-String -Width 200 | Write-Host
+          exit $failed
+
+      # Public stand-ins for the Physical AI model list (AIESW-51526), fetched
+      # on the runner and cached in the runner workspace (~1.1 GB): each runs
+      # with gpu_backend=auto, migraphx and hip against ORT CPU. Gate: auto
+      # runs with cosine >= 0.999. Forced-backend failures are reported only,
+      # and the step does not fail the job (model enablement, not plumbing).
+      - name: Run Physical AI stand-in models (GPU)
+        if: ${{ !inputs.docs_only && always() }}
+        continue-on-error: true
+        timeout-minutes: 120
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $pkgRoot = "$PWD\gpu-test-package"
+          $bin = "$pkgRoot\bin"
+          if (-not (Test-Path "$bin\hipep_migraphx.dll")) {
+            Write-Host "::error::hipep_migraphx.dll not in gpu-test-package (windows-build-real builds it with HIPDNN_EP_ENABLE_MIGRAPHX=ON)"
+            exit 1
+          }
+          $venv = "$PWD\pai-venv"
+          if (-not (Test-Path "$venv\Scripts\python.exe")) { python -m venv $venv }
+          & "$venv\Scripts\python.exe" -m pip install --quiet onnx numpy pillow
+          $models = "${{ runner.workspace }}\pai-models"
+          & "$venv\Scripts\python.exe" -u "$pkgRoot\models\fetch_physical_ai_standins.py" --output-dir $models
+          if ($LASTEXITCODE -ne 0) { Write-Host "[ERROR] model download failed"; exit 1 }
+          $env:PATH = "$bin;$env:PATH"
+          $env:MORPHIZEN_EP_LIB = "$bin\hipgpu.dll"
+          Push-Location $bin
+          . "$pkgRoot\models\migraphx_ci_helpers.ps1"
+
+          $failed = 0
+          $rows = @()
+          foreach ($name in 'effnetv2_s', 'hrnet_w64', 'yolov10n', 'clip_vit_b16_vision', 'deeplabv3_mobilevit_s', 'sam2_hiera_tiny_encoder') {
+            Remove-Item -Recurse -Force "${name}_cpu_o_dump" -ErrorAction SilentlyContinue
+            & .\hip-onnx-runner.exe -m "$models\$name.onnx" -d 2 @(Get-RunnerInputs $name) -n | Out-Null
+            if ($LASTEXITCODE -ne 0) { Write-Host "[ERROR] $name CPU reference run failed"; $failed = 1; continue }
+            foreach ($backend in 'auto', 'migraphx', 'hip') {
+              $expect = if ($backend -eq 'auto') { '(hip|migraphx)' } else { $backend }
+              if (-not (Invoke-Ep $name $backend $expect)) {
+                $rows += [pscustomobject]@{ Model = $name; Requested = $backend; Ran = 'failed'; Rule = ''; Cosine = ''; MaxAbs = ''; P50ms = '' }
+                if ($backend -eq 'auto') { $failed = 1 }
+                continue
+              }
+              $ran = [regex]::Match($lastRoute, 'backend=(\S+)').Groups[1].Value
+              $rule = [regex]::Match($lastRoute, 'rule=(\S+)').Groups[1].Value
+              if ($name -eq 'yolov10n') {
+                # Detector output rows are ordered by score; compare detections.
+                $det = & "$venv\Scripts\python.exe" "$pkgRoot\models\compare_detections.py" "${name}_${backend}_o_dump" "${name}_cpu_o_dump"
+                $ok = $LASTEXITCODE -eq 0
+                Write-Host "  $name ${backend}: $det"
+                $r = [pscustomobject]@{ Cos = $(if ($ok) { 'detections match' } else { 'detections differ' }); MaxAbs = '' }
+              } else {
+                $r = Compare-Dump "${name}_${backend}_o_dump" "${name}_cpu_o_dump"
+                $ok = $r.Cos -ge 0.999
+              }
+              $rows += [pscustomobject]@{ Model = $name; Requested = $backend; Ran = $ran; Rule = $rule; Cosine = $r.Cos; MaxAbs = $r.MaxAbs; P50ms = (Measure-P50 $name $backend) }
+              if ($backend -eq 'auto' -and -not $ok) { Write-Host "[ERROR] $name auto output does not match ORT CPU"; $failed = 1 }
+            }
+          }
+          Pop-Location
+          Write-Host "=== Physical AI stand-ins (vs ORT CPU; gate: auto runs and matches: cosine >= 0.999, detections for yolov10n) ==="
+          $rows | Format-Table -AutoSize | Out-String -Width 220 | Write-Host
           exit $failed
 
       # -----------------------------------------------------------------------

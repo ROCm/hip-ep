@@ -128,6 +128,13 @@ option(HIPDNN_EP_ENABLE_NATIVE_ARTIFACTS
   "Build the opt-in native .dll/.so artifact path (lld). When OFF, artifact_format=NATIVE throws."
   OFF)
 
+# MIGraphX library backend (docs/design/migraphx-backend.md). Builds the
+# runtime-loaded hipep_migraphx plugin; the EP itself never links MIGraphX, so
+# with this OFF hipgpu behaves exactly as before.
+option(HIPDNN_EP_ENABLE_MIGRAPHX
+  "Build the hipep_migraphx backend plugin (requires find_package(migraphx))"
+  OFF)
+
 # llama.cpp's ggml graphs (docs/design/ggml-backend.md): the K-quant, Q8_1
 # and token-major GQA kernels and their runtime wrappers, the ggml dialect, its
 # conversion to HIP and the ggml-to-hip pipeline, the split frontend and
@@ -254,6 +261,10 @@ add_subdirectory(lib)
 # Must come AFTER lib/Runtime (RuntimeBitcode dep) and BEFORE tools/
 # (tools/hip-test links morphizen-custom-op-mlir).
 add_subdirectory(backend-mlir-compiler)
+
+if(HIPDNN_EP_ENABLE_MIGRAPHX)
+  add_subdirectory(lib/Backend/MIGraphX)
+endif()
 
 # Test-only pass registrations used by hip-mlir-opt LIT coverage.
 # Define the library before configuring tools so the target is linked by name.

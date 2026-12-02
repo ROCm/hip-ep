@@ -760,6 +760,19 @@ OrtStatus *IRConverterImp::convert_graph_nodes(morphizen::Graph &graph) const {
                           std::string("output_half_pixel"));
     }
 
+    // Softmax's axis changed meaning in opset 13 (before: flatten [axis:];
+    // from 13: that one axis). Attributes do not carry the opset, so record
+    // the schema version; the HIP converter only moves a non-last axis to the
+    // end when it is 13 or newer.
+    if (std::string_view(op_type) == "Softmax" &&
+        (domain == nullptr || domain[0] == '\0' ||
+         std::string_view(domain) == "ai.onnx")) {
+      int since_version = 0;
+      throw_if_error(ort_api.Node_GetSinceVersion(node, &since_version));
+      attrs_builder.add("onnx_since_version",
+                        static_cast<int64_t>(since_version));
+    }
+
     // Node_GetAttributes does not always surface subgraph attributes.
     // Loop / If / Scan bodies are available from Node_GetSubgraphs, which
     // is the API ORT documents for reading them. Without this, onnx.Loop
