@@ -601,7 +601,7 @@ jobs:
       # -----------------------------------------------------------------------
       # MIGraphX backend test (docs/design/migraphx-backend.md). Every run has
       # CPU fallback disabled and must log the expected "hip-ep backend=".
-      # two_layer_conv forces MIGraphX; elu_two_io uses gpu_backend=auto,
+      # two_layer_conv forces MIGraphX; selu_two_io uses gpu_backend=auto,
       # which routes a non-quantized graph to MIGraphX first (policy v3). The ONNX Model Zoo
       # CNNs run on MIGraphX and on HIP, each compared with ORT CPU (cosine,
       # max |diff|, top-1) plus P50 latency, next to the umbrella EP's own
@@ -630,7 +630,7 @@ jobs:
           $rows = @()
           Push-Location $bin
           # Plumbing: forced MIGraphX, and auto choosing MIGraphX.
-          foreach ($c in @(@('two_layer_conv', 'migraphx'), @('elu_two_io', 'auto'))) {
+          foreach ($c in @(@('two_layer_conv', 'migraphx'), @('selu_two_io', 'auto'))) {
             $name = $c[0]
             if (-not (Invoke-Ep $name $c[1] 'migraphx')) { $failed = 1; continue }
             & .\hip-onnx-runner.exe -m "$models\$name.onnx" -d 2 -s 42 -n | Out-Null

@@ -114,6 +114,20 @@ jobs:
             --build_dir "${{ runner.workspace }}/build/mock" \
             --cmake_prefix_path "${{ runner.workspace }}/ort-install;${{ runner.workspace }}/llvm-install"
 
+      # GPU-free E2E tests of HIP/MIGraphX backend selection against a mock
+      # MIGraphX plugin. The suite uses GTest, so it is built only with
+      # morphizen_ENABLE_UNIT_TEST=ON. Runs before the sample-plugin step below,
+      # which changes the HIP compile pipeline.
+      - name: MIGraphX routing mock E2E test
+        shell: bash
+        run: |
+          BUILD="${{ runner.workspace }}/build/mock"
+          git lfs pull --include "backend-mlir-compiler/test/models/*"
+          cmake -B "$BUILD" -Dmorphizen_ENABLE_UNIT_TEST=ON
+          cmake --build "$BUILD" --config Release --target test-e2e-migraphx-mock
+          PATH="${{ runner.workspace }}/ort-install/bin:${{ runner.workspace }}/ort-install/lib:$PATH" \
+            "$BUILD/backend-mlir-compiler/test/test-e2e-migraphx-mock.exe"
+
       # -----------------------------------------------------------------------
       # Exercise the sample plugin's registrar unit test in ISOLATION. This is a
       # validation-only build (no artifacts shipped), but the sample plugin

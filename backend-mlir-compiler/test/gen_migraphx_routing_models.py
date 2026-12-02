@@ -6,16 +6,19 @@
 """
 Generate the tiny ONNX models used by test_e2e_migraphx_mock.cpp.
 
-Elu has no hip-ep converter, so the HIP compiler claims none of these graphs
-and gpu_backend=auto falls through to the MIGraphX eligibility rules.
+Selu has no hip-ep converter, so the HIP compiler claims none of these graphs.
+The tests rely on that (gpu_backend=hip claims nothing; a quantized graph falls
+back to MIGraphX). If Selu ever gains a converter, switch to another op without
+one; test_e2e_migraphx_mock.cpp asserts the HIP failure, so this cannot pass
+silently.
 
-- elu_two_io.onnx:  x0,x1 [1,4] -> y0 = Elu(x0 + x1), y1 = Elu(x0 - x1)
-- elu_dynamic.onnx: x [N,4] -> Elu -> y            (symbolic input dim)
-- elu_past.onnx:    past_key [1,4] -> Elu -> y     (KV-cache input name)
+- selu_two_io.onnx:  x0,x1 [1,4] -> y0 = Selu(x0 + x1), y1 = Selu(x0 - x1)
+- selu_dynamic.onnx: x [N,4] -> Selu -> y           (symbolic input dim)
+- selu_past.onnx:    past_key [1,4] -> Selu -> y    (KV-cache input name)
 - lstm.onnx:        X [1,1,2] -> LSTM(hidden=1) -> Y_h [1,1,1]
 - qdq_relu.onnx:    x [1,4] -> QuantizeLinear -> DequantizeLinear -> Relu -> y
                     (quantized and HIP compiles it, so policy v3 keeps it on HIP)
-- qdq_elu.onnx:     same with Elu: quantized, so HIP is tried first and fails,
+- qdq_selu.onnx:    same with Selu: quantized, so HIP is tried first and fails,
                     then MIGraphX takes it
 
 Usage:
@@ -38,16 +41,16 @@ def save(graph, path):
     onnx.save(model, path)
 
 
-def elu_two_io():
+def selu_two_io():
     f = TensorProto.FLOAT
     return helper.make_graph(
         [
             helper.make_node("Add", ["x0", "x1"], ["sum"]),
             helper.make_node("Sub", ["x0", "x1"], ["diff"]),
-            helper.make_node("Elu", ["sum"], ["y0"]),
-            helper.make_node("Elu", ["diff"], ["y1"]),
+            helper.make_node("Selu", ["sum"], ["y0"]),
+            helper.make_node("Selu", ["diff"], ["y1"]),
         ],
-        "elu_two_io",
+        "selu_two_io",
         [
             helper.make_tensor_value_info("x0", f, [1, 4]),
             helper.make_tensor_value_info("x1", f, [1, 4]),
@@ -59,10 +62,10 @@ def elu_two_io():
     )
 
 
-def elu_single(name, input_name, shape):
+def selu_single(name, input_name, shape):
     f = TensorProto.FLOAT
     return helper.make_graph(
-        [helper.make_node("Elu", [input_name], ["y"])],
+        [helper.make_node("Selu", [input_name], ["y"])],
         name,
         [helper.make_tensor_value_info(input_name, f, shape)],
         [helper.make_tensor_value_info("y", f, shape)],
@@ -110,14 +113,18 @@ def main():
     args = parser.parse_args()
     os.makedirs(args.output_dir, exist_ok=True)
     out = args.output_dir
-    save(elu_two_io(), os.path.join(out, "elu_two_io.onnx"))
+    save(selu_two_io(), os.path.join(out, "selu_two_io.onnx"))
     save(
-        elu_single("elu_dynamic", "x", ["N", 4]), os.path.join(out, "elu_dynamic.onnx")
+        selu_single("selu_dynamic", "x", ["N", 4]),
+        os.path.join(out, "selu_dynamic.onnx"),
     )
-    save(elu_single("elu_past", "past_key", [1, 4]), os.path.join(out, "elu_past.onnx"))
+    save(
+        selu_single("selu_past", "past_key", [1, 4]),
+        os.path.join(out, "selu_past.onnx"),
+    )
     save(lstm(), os.path.join(out, "lstm.onnx"))
     save(qdq("qdq_relu", "Relu"), os.path.join(out, "qdq_relu.onnx"))
-    save(qdq("qdq_elu", "Elu"), os.path.join(out, "qdq_elu.onnx"))
+    save(qdq("qdq_selu", "Selu"), os.path.join(out, "qdq_selu.onnx"))
 
 
 if __name__ == "__main__":

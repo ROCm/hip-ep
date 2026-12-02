@@ -140,7 +140,7 @@ protected:
 #endif
   }
 
-  // Runs elu_two_io with x0 = {1,2,3,4}, x1 = {10,20,30,40}.
+  // Runs selu_two_io with x0 = {1,2,3,4}, x1 = {10,20,30,40}.
   static std::vector<std::vector<float>> RunTwoIo(Ort::Session &session) {
     std::vector<float> x0 = {1, 2, 3, 4}, x1 = {10, 20, 30, 40};
     const int64_t shape[] = {1, 4};
@@ -175,7 +175,7 @@ protected:
 /// outputs by graph index, and returns the plugin's results.
 TEST_F(MigraphxMockE2ETest, MigraphxRunsWholeGraph) {
   ScopedEnv outputs("MOCK_MGX_NUM_OUTPUTS", "2");
-  auto session = Open(model("elu_two_io.onnx"), Options("migraphx"));
+  auto session = Open(model("selu_two_io.onnx"), Options("migraphx"));
   EXPECT_NE(RoutingLog().find("backend=migraphx policy_version=3 "
                               "requested=migraphx rule=requested "
                               "reason=gpu_backend=migraphx"),
@@ -196,7 +196,7 @@ TEST_F(MigraphxMockE2ETest, MigraphxRunsWholeGraph) {
 /// compiling it for HIP (policy v3), whether or not HIP could compile it.
 TEST_F(MigraphxMockE2ETest, AutoPrefersMigraphx) {
   ScopedEnv outputs("MOCK_MGX_NUM_OUTPUTS", "2");
-  auto session = Open(model("elu_two_io.onnx"), Options(nullptr));
+  auto session = Open(model("selu_two_io.onnx"), Options(nullptr));
   EXPECT_NE(RoutingLog().find("backend=migraphx policy_version=3 "
                               "requested=auto rule=default"),
             std::string::npos)
@@ -241,11 +241,11 @@ TEST_F(MigraphxMockE2ETest, AutoKeepsHipForQuantizedGraph) {
   EXPECT_EQ(RoutingLog().find("tried="), std::string::npos) << RoutingLog();
 }
 
-/// A quantized graph HIP cannot compile (Elu has no HIP converter) falls
+/// A quantized graph HIP cannot compile (Selu has no HIP converter) falls
 /// back to MIGraphX.
 TEST_F(MigraphxMockE2ETest, AutoUsesMigraphxWhenHipFails) {
   ScopedEnv outputs("MOCK_MGX_NUM_OUTPUTS", "1");
-  auto session = Open(model("qdq_elu.onnx"), Options("auto"));
+  auto session = Open(model("qdq_selu.onnx"), Options("auto"));
   EXPECT_NE(RoutingLog().find("backend=migraphx policy_version=3 "
                               "requested=auto rule=quantized"),
             std::string::npos)
@@ -280,7 +280,7 @@ TEST_F(MigraphxMockE2ETest, AutoWithEpContextStaysOnHip) {
 /// gpu_backend=hip never tries MIGraphX.
 TEST_F(MigraphxMockE2ETest, HipNeverUsesMigraphx) {
   ScopedEnv outputs("MOCK_MGX_NUM_OUTPUTS", "2");
-  EXPECT_THROW(Open(model("elu_two_io.onnx"), Options("hip")), Ort::Exception);
+  EXPECT_THROW(Open(model("selu_two_io.onnx"), Options("hip")), Ort::Exception);
   EXPECT_NE(RoutingLog().find("backend=none policy_version=3 requested=hip "
                               "rule=requested"),
             std::string::npos)
@@ -327,8 +327,9 @@ TEST_F(MigraphxMockE2ETest, IneligibleGraphsAreNotClaimed) {
     const char *model;
     const char *reason;
   } cases[] = {
-      {"elu_dynamic.onnx", "a graph input has a dynamic or symbolic dimension"},
-      {"elu_past.onnx", "graph input 'past_key' looks like a KV cache"},
+      {"selu_dynamic.onnx",
+       "a graph input has a dynamic or symbolic dimension"},
+      {"selu_past.onnx", "graph input 'past_key' looks like a KV cache"},
       {"lstm.onnx", "graph contains stateful op LSTM"},
   };
   for (const auto &c : cases) {
@@ -347,7 +348,7 @@ TEST_F(MigraphxMockE2ETest, IneligibleGraphsAreNotClaimed) {
 
 /// A session created from bytes has no model path for MIGraphX to parse.
 TEST_F(MigraphxMockE2ETest, InMemoryModelIsNotClaimed) {
-  std::ifstream f(model("elu_two_io.onnx"), std::ios::binary);
+  std::ifstream f(model("selu_two_io.onnx"), std::ios::binary);
   const std::vector<char> bytes((std::istreambuf_iterator<char>(f)),
                                 std::istreambuf_iterator<char>());
   ASSERT_FALSE(bytes.empty());
@@ -361,7 +362,7 @@ TEST_F(MigraphxMockE2ETest, InMemoryModelIsNotClaimed) {
 /// With CPU fallback allowed, an ineligible graph under auto still runs on the
 /// CPU EP exactly as before this feature.
 TEST_F(MigraphxMockE2ETest, AutoIneligibleFallsBackToCpu) {
-  auto session = Open(model("elu_dynamic.onnx"),
+  auto session = Open(model("selu_dynamic.onnx"),
                       Options("auto", /*disable_cpu_fallback=*/false));
   EXPECT_NE(RoutingLog().find("backend=none policy_version=3 requested=auto "
                               "rule=migraphx-ineligible reason=MIGraphX "
@@ -377,14 +378,18 @@ TEST_F(MigraphxMockE2ETest, AutoIneligibleFallsBackToCpu) {
   auto out =
       session.Run(Ort::RunOptions{nullptr}, in_names, &input, 1, out_names, 1);
   const float *y = out[0].GetTensorData<float>();
+  // Selu with the ONNX default alpha and gamma.
+  const float alpha = 1.67326319f, gamma = 1.05070102f;
   for (size_t i = 0; i < x.size(); ++i)
-    EXPECT_FLOAT_EQ(y[i], x[i] >= 0 ? x[i] : std::expm1(x[i])) << i;
+    EXPECT_NEAR(y[i], gamma * (x[i] > 0 ? x[i] : alpha * std::expm1(x[i])),
+                1e-5f)
+        << i;
 }
 
 /// A MIGraphX compile failure is reported and nothing is claimed.
 TEST_F(MigraphxMockE2ETest, CompileFailureIsNotClaimed) {
   ScopedEnv fail("MOCK_MGX_FAIL", "compile");
-  EXPECT_THROW(Open(model("elu_two_io.onnx"), Options("migraphx")),
+  EXPECT_THROW(Open(model("selu_two_io.onnx"), Options("migraphx")),
                Ort::Exception);
   EXPECT_NE(RoutingLog().find("tried=[migraphx: unavailable: mock compile "
                               "failure"),
@@ -395,7 +400,7 @@ TEST_F(MigraphxMockE2ETest, CompileFailureIsNotClaimed) {
 /// A program whose output count differs from the graph's is not used.
 TEST_F(MigraphxMockE2ETest, OutputCountMismatchIsNotClaimed) {
   ScopedEnv outputs("MOCK_MGX_NUM_OUTPUTS", "1");
-  EXPECT_THROW(Open(model("elu_two_io.onnx"), Options("migraphx")),
+  EXPECT_THROW(Open(model("selu_two_io.onnx"), Options("migraphx")),
                Ort::Exception);
   EXPECT_NE(RoutingLog().find("program has 1 outputs, graph has 2"),
             std::string::npos)
@@ -406,7 +411,7 @@ TEST_F(MigraphxMockE2ETest, OutputCountMismatchIsNotClaimed) {
 /// session keeps working afterwards.
 TEST_F(MigraphxMockE2ETest, RunFailureIsReturnedAsError) {
   ScopedEnv outputs("MOCK_MGX_NUM_OUTPUTS", "2");
-  auto session = Open(model("elu_two_io.onnx"), Options("migraphx"));
+  auto session = Open(model("selu_two_io.onnx"), Options("migraphx"));
   {
     ScopedEnv fail("MOCK_MGX_FAIL", "run");
     try {
@@ -430,7 +435,7 @@ TEST_F(MigraphxMockE2ETest, EpContextIsRejected) {
       "ep.context_file_path",
       (fs::temp_directory_path() / "mgx_mock_ctx.onnx").string().c_str());
   try {
-    Open(model("elu_two_io.onnx"), options);
+    Open(model("selu_two_io.onnx"), options);
     FAIL() << "session creation succeeded with ep.context_enable=1";
   } catch (const Ort::Exception &e) {
     EXPECT_NE(std::string(e.what()).find("ep.context_enable=1 is not "
