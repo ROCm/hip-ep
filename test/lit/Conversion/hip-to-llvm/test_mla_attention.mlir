@@ -53,8 +53,9 @@ module {
   // CHECK-NEXT: %[[QS:.*]] = llvm.extractvalue %{{[0-9]+}}[3, 1]
   // CHECK-NEXT: %[[NE:.*]] = llvm.icmp "ne" %[[OS]], %[[QS]] : i64
   // CHECK-NEXT: %[[MM:.*]] = llvm.zext %[[NE]] : i1 to i64
-  // CHECK-NEXT: llvm.call @wrap_mla_attention(%{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %[[H]], %[[L]], %[[DN]], %[[R]], %[[DV]], %[[SCALE]], %[[BS]], %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %[[MM]])
-  // CHECK-SAME: (!llvm.ptr, i32, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64, f32, i64, i64, i64, i64, i64) -> i32
+  // CHECK-NEXT: %[[KEY:.*]] = llvm.mlir.constant(0 : i32) : i32
+  // CHECK-NEXT: llvm.call @wrap_mla_attention(%{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %[[H]], %[[L]], %[[DN]], %[[R]], %[[DV]], %[[SCALE]], %[[BS]], %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %[[MM]], %[[KEY]])
+  // CHECK-SAME: (!llvm.ptr, i32, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64, f32, i64, i64, i64, i64, i64, i32) -> i32
 
   // ===== fp16 up-projections: no scales, no valid-row count =====
   func.func @mla_fp16(%ctx: !hip.context,
@@ -80,7 +81,8 @@ module {
   // CHECK-NEXT: %[[T:.*]] = llvm.mlir.constant(77 : i64) : i64
   // CHECK: %[[BS0:.*]] = llvm.mlir.constant(0 : i64) : i64
   // CHECK-NEXT: %[[NOMM:.*]] = llvm.mlir.constant(0 : i64) : i64
-  // CHECK-NEXT: llvm.call @wrap_mla_attention(%{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %[[NULL2]], %[[NULL2]], %[[NULL2]], %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %[[BS0]], %[[B]], %[[S]], %[[T]], %[[NOMM]])
+  // CHECK-NEXT: %[[NOKEY:.*]] = llvm.mlir.constant(-1 : i32) : i32
+  // CHECK-NEXT: llvm.call @wrap_mla_attention(%{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %[[NULL2]], %[[NULL2]], %[[NULL2]], %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %[[BS0]], %[[B]], %[[S]], %[[T]], %[[NOMM]], %[[NOKEY]])
 
   // ===== every dim the verifier skips is compared at runtime =====
   func.func @mla_dynamic(%ctx: !hip.context,
@@ -143,5 +145,6 @@ module {
   // CHECK-NEXT: %[[E7:.*]] = llvm.icmp "ne" %[[A7]], %[[C7]] : i64
   // CHECK-NEXT: %[[R7:.*]] = llvm.or %[[R6]], %[[E7]] : i1
   // CHECK-NEXT: %[[MM2:.*]] = llvm.zext %[[R7]] : i1 to i64
-  // CHECK-NEXT: llvm.call @wrap_mla_attention({{.*}}, %[[MM2]])
+  // CHECK-NEXT: %[[KEY2:.*]] = llvm.mlir.constant({{[0-9]+}} : i32) : i32
+  // CHECK-NEXT: llvm.call @wrap_mla_attention({{.*}}, %[[MM2]], %[[KEY2]])
 }

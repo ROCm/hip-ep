@@ -14,7 +14,8 @@ namespace {
 // -> wrap_mla_attention(state, slot, q, cache, k_b, v_b, k_b_scales,
 //                       v_b_scales, kv_seqlen, out, num_heads, kv_lora_rank,
 //                       qk_nope_dim, qk_rope_dim, v_dim, scale, block_size,
-//                       batch, seq_len_q, cache_seq, shape_mismatch)
+//                       batch, seq_len_q, cache_seq, shape_mismatch,
+//                       kv_seqlen_key)
 //
 // batch and seq_len_q come from the query, cache_seq from the cache. As for
 // hip.gqa_cached, the dims the verifier skips because one side is dynamic are
@@ -22,7 +23,12 @@ namespace {
 // and the query, cache and output widths); shape_mismatch is 1 when any of
 // them differ.
 struct MlaAttentionOpLowering : public ConvertOpToLLVMPattern<MlaAttentionOp> {
-  using ConvertOpToLLVMPattern<MlaAttentionOp>::ConvertOpToLLVMPattern;
+  MlaAttentionOpLowering(const LLVMTypeConverter &converter,
+                         const DenseMap<Operation *, int32_t> &kvSeqlenKeys)
+      : ConvertOpToLLVMPattern<MlaAttentionOp>(converter),
+        kvSeqlenKeys(kvSeqlenKeys) {}
+
+  const DenseMap<Operation *, int32_t> &kvSeqlenKeys;
 
   LogicalResult
   matchAndRewrite(MlaAttentionOp op, OpAdaptor adaptor,
@@ -91,12 +97,14 @@ struct MlaAttentionOpLowering : public ConvertOpToLLVMPattern<MlaAttentionOp> {
     check.equal(cache, cacheDesc, 3, op.getKvLoraRank() + op.getQkRopeDim());
     check.equal(out, outDesc, 2, heads * op.getVDim());
     args.push_back(check.result());
+    args.push_back(getKvSeqlenKey(op, kvSeqlenKeys, rewriter, loc));
 
     SmallVector<Type> paramTypes = {ptrType, i32Type};
     paramTypes.append(8, ptrType);
     paramTypes.append(5, i64Type);
     paramTypes.push_back(f32Type);
     paramTypes.append(5, i64Type);
+    paramTypes.push_back(i32Type);
 
     FailureOr<LLVM::LLVMFuncOp> funcOp = LLVM::lookupOrCreateFn(
         rewriter, module, kWrapMlaAttention, paramTypes, i32Type);
@@ -110,9 +118,10 @@ struct MlaAttentionOpLowering : public ConvertOpToLLVMPattern<MlaAttentionOp> {
 
 } // namespace
 
-void populateMlaAttentionLoweringPatterns(const LLVMTypeConverter &converter,
-                                          RewritePatternSet &patterns) {
-  patterns.add<MlaAttentionOpLowering>(converter);
+void populateMlaAttentionLoweringPatterns(
+    const LLVMTypeConverter &converter, RewritePatternSet &patterns,
+    const DenseMap<Operation *, int32_t> &kvSeqlenKeys) {
+  patterns.add<MlaAttentionOpLowering>(converter, kvSeqlenKeys);
 }
 
 } // namespace hip

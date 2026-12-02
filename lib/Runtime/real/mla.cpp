@@ -331,7 +331,8 @@ static int mla_attention(RuntimeState *state, int op_state_slot, void *query,
                          int64_t num_heads, int64_t kv_lora_rank,
                          int64_t qk_nope_dim, int64_t qk_rope_dim,
                          int64_t v_dim, float scale, int64_t block_size,
-                         int64_t batch, int64_t seq_len_q, int64_t cache_seq) {
+                         int64_t batch, int64_t seq_len_q, int64_t cache_seq,
+                         int32_t kv_seqlen_key) {
   const int64_t H = num_heads, L = kv_lora_rank, dn = qk_nope_dim,
                 R = qk_rope_dim, dv = v_dim, B = batch, S = seq_len_q,
                 T = cache_seq;
@@ -361,7 +362,8 @@ static int mla_attention(RuntimeState *state, int op_state_slot, void *query,
   const char *cache_c = static_cast<const char *>(cache);
   const void *seqlens = nullptr;
   if (kv_seqlen) {
-    seqlens = gqa_seqlens_from_lengths(state, stream, kv_seqlen, B, S, T);
+    seqlens = gqa_seqlens_from_lengths(state, stream, kv_seqlen, B, S, T,
+                                       kv_seqlen_key);
     if (!seqlens)
       return -1;
   }
@@ -458,7 +460,7 @@ int wrap_mla_attention(RuntimeState *state, int op_state_slot, void *query,
                        int64_t qk_nope_dim, int64_t qk_rope_dim, int64_t v_dim,
                        float scale, int64_t block_size, int64_t batch,
                        int64_t seq_len_q, int64_t cache_seq,
-                       int64_t shape_mismatch) {
+                       int64_t shape_mismatch, int32_t kv_seqlen_key) {
   OP_PROFILE(
       "mla",
       [&] {
@@ -477,10 +479,10 @@ int wrap_mla_attention(RuntimeState *state, int op_state_slot, void *query,
             "query [%lld, %lld] over %lld cache rows\n",
             (long long)batch, (long long)seq_len_q, (long long)cache_seq);
   else
-    status = mla_attention(state, op_state_slot, query, cache, k_b, v_b,
-                           k_b_scales, v_b_scales, kv_seqlen, output, num_heads,
-                           kv_lora_rank, qk_nope_dim, qk_rope_dim, v_dim, scale,
-                           block_size, batch, seq_len_q, cache_seq);
+    status = mla_attention(
+        state, op_state_slot, query, cache, k_b, v_b, k_b_scales, v_b_scales,
+        kv_seqlen, output, num_heads, kv_lora_rank, qk_nope_dim, qk_rope_dim,
+        v_dim, scale, block_size, batch, seq_len_q, cache_seq, kv_seqlen_key);
   if (status != 0)
     hipdnn_ep_state_set_error_flag(state, status);
   return status;
