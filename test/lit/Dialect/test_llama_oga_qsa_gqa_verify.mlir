@@ -103,3 +103,45 @@ module {
     return
   }
 }
+
+// -----
+module {
+  func.func @native_column_lengths(%ctx: !hip.context, %q: memref<1x?x4096xf16, 1>,
+      %k: memref<1x?x1024xf16, 1>, %hidden: memref<1x?x4096xf16, 1>,
+      %kv: memref<1x8x65536x128xf16, 1>, %len: memref<1x1xi32, 1>,
+      %cap: memref<i32, 1>, %w: memref<640x4096xbf16, 1>,
+      %n: memref<128xbf16, 1>, %rope: memref<65536x64xf32, 1>,
+      %pos: memref<1x?xi64, 1>, %aux: memref<1x65536x128xbf16, 1>,
+      %nativepast: memref<1xi32, 1>) {
+    "hip.llama_oga_qsa_gqa"(%ctx, %q, %k, %k, %kv, %kv, %len, %cap, %hidden, %w, %n, %n,
+        %rope, %rope, %pos, %aux, %nativepast, %q, %kv, %kv, %aux) :
+      (!hip.context, memref<1x?x4096xf16, 1>, memref<1x?x1024xf16, 1>, memref<1x?x1024xf16, 1>,
+       memref<1x8x65536x128xf16, 1>, memref<1x8x65536x128xf16, 1>, memref<1x1xi32, 1>, memref<i32, 1>,
+       memref<1x?x4096xf16, 1>, memref<640x4096xbf16, 1>, memref<128xbf16, 1>, memref<128xbf16, 1>,
+       memref<65536x64xf32, 1>, memref<65536x64xf32, 1>, memref<1x?xi64, 1>, memref<1x65536x128xbf16, 1>, memref<1xi32, 1>, memref<1x?x4096xf16, 1>,
+       memref<1x8x65536x128xf16, 1>, memref<1x8x65536x128xf16, 1>, memref<1x65536x128xbf16, 1>) -> ()
+    return
+  }
+}
+
+
+// -----
+module {
+  func.func @invalid_two_column_lengths(%ctx: !hip.context, %q: memref<1x?x4096xf16, 1>,
+      %k: memref<1x?x1024xf16, 1>, %hidden: memref<1x?x4096xf16, 1>,
+      %kv: memref<1x8x65536x128xf16, 1>, %len: memref<1x2xi32, 1>,
+      %cap: memref<i32, 1>, %w: memref<640x4096xbf16, 1>,
+      %n: memref<128xbf16, 1>, %rope: memref<65536x64xf32, 1>,
+      %pos: memref<1x?xi64, 1>, %aux: memref<1x65536x128xbf16, 1>,
+      %nativepast: memref<1xi32, 1>) {
+    // expected-error@+1 {{int32 lengths}}
+    "hip.llama_oga_qsa_gqa"(%ctx, %q, %k, %k, %kv, %kv, %len, %cap, %hidden, %w, %n, %n,
+        %rope, %rope, %pos, %aux, %nativepast, %q, %kv, %kv, %aux) :
+      (!hip.context, memref<1x?x4096xf16, 1>, memref<1x?x1024xf16, 1>, memref<1x?x1024xf16, 1>,
+       memref<1x8x65536x128xf16, 1>, memref<1x8x65536x128xf16, 1>, memref<1x2xi32, 1>, memref<i32, 1>,
+       memref<1x?x4096xf16, 1>, memref<640x4096xbf16, 1>, memref<128xbf16, 1>, memref<128xbf16, 1>,
+       memref<65536x64xf32, 1>, memref<65536x64xf32, 1>, memref<1x?xi64, 1>, memref<1x65536x128xbf16, 1>, memref<1xi32, 1>, memref<1x?x4096xf16, 1>,
+       memref<1x8x65536x128xf16, 1>, memref<1x8x65536x128xf16, 1>, memref<1x65536x128xbf16, 1>) -> ()
+    return
+  }
+}

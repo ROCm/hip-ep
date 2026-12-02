@@ -4568,7 +4568,8 @@ void LlamaQsaGqaOp::getEffects(
 }
 
 namespace {
-template <typename Op> LogicalResult verifyLlamaQsaGeometry(Op op) {
+template <typename Op>
+LogicalResult verifyLlamaQsaGeometry(Op op, bool nativeLengths = false) {
   auto type = [](Value value) { return dyn_cast<ShapedType>(value.getType()); };
   auto check = [&](Value value, ArrayRef<int64_t> shape, Type element) {
     auto t = type(value);
@@ -4634,7 +4635,8 @@ template <typename Op> LogicalResult verifyLlamaQsaGeometry(Op op) {
       !check(op.getSinCache(), {65536, 64}, f32))
     return op.emitOpError("requires frozen BF16 Llama projection/two norms and "
                           "FP32 full-RoPE tables");
-  if (!check(op.getSeqlensK(), {-1}, i32) ||
+  if (!(check(op.getSeqlensK(), {-1}, i32) ||
+        (nativeLengths && check(op.getSeqlensK(), {-1, 1}, i32))) ||
       !compatible(type(op.getSeqlensK()).getDimSize(0), batch) ||
       !check(op.getTotalSeqLen(), {}, i32) ||
       !check(op.getPositionIds(), {-1, -1}, i64) ||
@@ -4657,7 +4659,7 @@ void LlamaOgaQsaGqaOp::getEffects(
   emitDpsMemoryEffects(getDpsInputOperands(), getDpsInitsMutable(), effects);
 }
 LogicalResult LlamaOgaQsaGqaOp::verify() {
-  if (failed(verifyLlamaQsaGeometry(*this)))
+  if (failed(verifyLlamaQsaGeometry(*this, true)))
     return failure();
   auto query = cast<ShapedType>(getQuery().getType());
   if (!ShapedType::isDynamic(query.getDimSize(0)) && query.getDimSize(0) != 1)

@@ -10,14 +10,14 @@
 module {
   func.func @main_graph(%q: tensor<1x?x4096xf16>, %k: tensor<1x?x1024xf16>,
       %hidden: tensor<1x?x4096xf16>, %kv: tensor<1x8x?x128xf16>,
-      %len: tensor<1xi32>, %cap: tensor<i32>, %w: tensor<640x4096xbf16>,
+      %len: tensor<1x1xi32>, %cap: tensor<i32>, %w: tensor<640x4096xbf16>,
       %n: tensor<128xbf16>, %rope: tensor<65536x64xf32>,
       %pos: tensor<1x?xi64>, %aux: tensor<1x?x128xbf16>, %nativepast: tensor<1xi32>) ->
       (tensor<1x?x4096xf16>, tensor<1x8x?x128xf16>, tensor<1x8x?x128xf16>, tensor<1x?x128xbf16>) {
     %r:4 = "onnx.Custom"(%q, %k, %k, %kv, %kv, %len, %cap, %hidden, %w, %n, %n, %rope, %rope, %pos, %aux, %nativepast)
       {function_name = "LlamaOgaQsaGroupQueryAttention", domain_name = "com.amd"} :
       (tensor<1x?x4096xf16>, tensor<1x?x1024xf16>, tensor<1x?x1024xf16>,
-       tensor<1x8x?x128xf16>, tensor<1x8x?x128xf16>, tensor<1xi32>, tensor<i32>,
+       tensor<1x8x?x128xf16>, tensor<1x8x?x128xf16>, tensor<1x1xi32>, tensor<i32>,
        tensor<1x?x4096xf16>, tensor<640x4096xbf16>, tensor<128xbf16>, tensor<128xbf16>,
        tensor<65536x64xf32>, tensor<65536x64xf32>, tensor<1x?xi64>, tensor<1x?x128xbf16>, tensor<1xi32>) ->
       (tensor<1x?x4096xf16>, tensor<1x8x?x128xf16>, tensor<1x8x?x128xf16>, tensor<1x?x128xbf16>)
