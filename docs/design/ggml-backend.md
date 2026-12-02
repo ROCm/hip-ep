@@ -184,24 +184,28 @@ what it views, depth first), then the node -, and the library checks it;
    where llama.cpp loaded them.
 
 Which of a split's sizes vary the split alone says (`SplitCompiler.h`). Each
-extent of what it reads, and each length of a view of what it reads that runs
-along an extent of it, is a candidate - a guess of its own; a candidate of one
-is one (a broadcast; a decode step's code is for one token).
-`ggml-symbolize-shapes` derives the split from the guesses in its order, as
-it derives every compile, and learns as it goes: what each operation
-requires of its operands (`constrainOperands`: a product's shared dimension,
-the keys as many as the mask is wide and its rows a query each, a position
-per token, a written row per index, elementwise operands alike) and a
-reshape's elements make two guesses one size, or a guess the number the
-other side leaves it (a weight's, a cache's, one an operation makes: `24 *
-h = 3072`). What cannot be derived is fixed at what the capture saw. Each
-size left that an input carries is a symbol, bounded by the room a view of a
-cache has, and from below by what a view at a fixed offset reads (a row of the
-step's padded logits: code of as many rows as the furthest one read needs);
-the pass derives the rest from them, and the guard checks every
-extent before code runs another split. No name, and nothing outside the
-split, means anything to it. For Llama that is
-two symbols - the step's tokens and the KV cells it attends -, so prefill of
+extent of what it reads that is not the model's (a weight's, a cache's) is a
+guess of its own; one of one is one (a broadcast; a decode step's code is for
+one token). `ggml-symbolize-shapes` derives the split with the guesses, and
+each length and start of its views, as unknowns: the operations' shape rules
+carry them to their results, and what the operations require is equations an
+integer solver eliminates (`ShapeSolver.h`) - a product's shared dimension,
+the keys as many as the mask is wide and its rows a query each, a position per
+token, a written row per index, elementwise operands alike, a reshape's
+elements, and a view that reached its source's end in the capture reaching it
+at every size (a row's last columns, the step's last token). Derivation and
+solving alternate until nothing new is learnt; a view's start or length
+nothing decides is then fixed at what the capture saw - a start at its
+source's beginning first, then lengths, then the other starts - and the
+rounds go on. A product of two unknowns a rule makes (a head's width times the
+heads) is an unknown of its own until its factors are numbers. Inputs whose product is a number (a head's width times the
+heads) are that number. Each class of guesses left is a symbol, read where it
+enters and bounded where the views stay inside their sources (a cache's
+window no wider than the cache; code of as many rows as the furthest row read
+needs, a row of the step's padded logits). The pass derives the compile from
+them the same way, and the guard checks every extent before code runs another
+split. No name, and nothing outside the split, means anything to it. For Llama
+that is two symbols - the step's tokens and the KV cells it attends -, so prefill of
 any length is one dynamic-shape code and decode another (llama.cpp's reserved
 graphs compile both while the context is made). The llama.cpp side is the
 `ggml-hipep` branch: ggml-hip's use of the library

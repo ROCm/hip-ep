@@ -15,19 +15,18 @@ using namespace mlir;
 using namespace mlir::ggml;
 using namespace mlir::ggml::shared;
 
-/// The graph fixes how far each dimension is repeated: a constant extent
-/// becomes the result's, and one that varies with the request is repeated
-/// once (GGML tiles what a step has to a fixed count only through
-/// constants).
+/// How far a constant extent is repeated is the builder's choice, which what
+/// consumes the result decides (a row repeated as many times as the step has
+/// tokens); one that varies with the request is repeated once (GGML tiles
+/// what a step has to a fixed count only through constants).
 LogicalResult RepeatOp::deriveResultShape(ShapeDerivation &derivation) {
   if (!derivation.hasOperand(0))
     return emitOpError() << "expects an operand";
   const Shape &input = derivation.operandShape(0);
-  ArrayRef<int64_t> observed = derivation.observedResultExtents();
   Shape result;
   for (unsigned axis = 0; axis < kShapeRank; ++axis)
     result.push_back(shape_expr::isConstant(input[axis])
-                         ? derivation.constant(observed[axis])
+                         ? derivation.chosenExtent(axis)
                          : input[axis]);
   derivation.setResultShape(std::move(result));
   return success();

@@ -8,6 +8,8 @@
 // RUN: hip-mlir-opt %t/sliced.mlir --ggml-symbolize-shapes | FileCheck %s --check-prefix=SLICED
 // RUN: hip-mlir-opt %t/nested.mlir --ggml-symbolize-shapes | FileCheck %s --check-prefix=NESTED
 // RUN: hip-mlir-opt %t/one-element.mlir --ggml-symbolize-shapes | FileCheck %s --check-prefix=ONE
+// RUN: hip-mlir-opt %t/ends.mlir --ggml-symbolize-shapes | FileCheck %s --check-prefix=ENDS
+// RUN: hip-mlir-opt %t/infer.mlir --ggml-symbolize-shapes | FileCheck %s --check-prefix=INFER
 
 //--- derive.mlir
 // The capture ran four tokens through a two-wide embedding of eight rows and
@@ -243,5 +245,117 @@ func.func @main_graph(%tokens: tensor<1x1x1x4xi32, #tokens> {
     ggml.value_id = 3 : i64
   } : (tensor<1x1x1x1xi32, #anchor>) -> tensor<1x1x1x1xi32, #dense>
   return %tokens, %copy : tensor<1x1x1x4xi32, #tokens>, tensor<1x1x1x1xi32, #dense>
+}
+}
+
+//--- ends.mlir
+// Views whose starts and lengths nothing records: each is an unknown, and a
+// view that reached its source's end in the capture reaches it at every
+// size. The last token's row begins a row before the end, however many rows
+// there are; the last two columns of each row are two columns, from the
+// third-last, of every row; the first two rows of four are two rows at any
+// size, the view having ended short of the source.
+
+// ENDS-DAG: #[[LAST:layout[0-9]*]] = #ggml.layout<ne = [3, 1, 1, 1], nb = [4, 12, 12, 12], offset = 12*token_count + -12>
+// ENDS-DAG: #[[COLUMNS:layout[0-9]*]] = #ggml.layout<ne = [2, 1*token_count, 1, 1], nb = [4, 12, 12*token_count, 12*token_count], offset = 4>
+// ENDS-DAG: #[[FIRST:layout[0-9]*]] = #ggml.layout<ne = [3, 2, 1, 1], nb = [4, 12, 24, 24], offset = 0>
+
+// ENDS-LABEL: func.func @main_graph(
+// ENDS: ggml.view
+// ENDS-SAME: -> tensor<1x1x1x3xf32, #[[LAST]]>
+// ENDS: ggml.view
+// ENDS-SAME: -> tensor<1x1x?x2xf32, #[[COLUMNS]]>
+// ENDS: ggml.view
+// ENDS-SAME: -> tensor<1x1x2x3xf32, #[[FIRST]]>
+
+#tokens = #ggml.layout<ne = [4, 1, 1, 1], nb = [4, 16, 16, 16], offset = 0>
+#table = #ggml.layout<ne = [3, 8, 1, 1], nb = [4, 12, 96, 96], offset = 0>
+#gathered = #ggml.layout<ne = [3, 4, 1, 1], nb = [4, 12, 48, 48], offset = 0>
+#last = #ggml.layout<ne = [3, 1, 1, 1], nb = [4, 12, 12, 12], offset = 36>
+#columns = #ggml.layout<ne = [2, 4, 1, 1], nb = [4, 12, 48, 48], offset = 4>
+#first = #ggml.layout<ne = [3, 2, 1, 1], nb = [4, 12, 24, 24], offset = 0>
+
+module attributes {ggml.symbols = [{name = "token_count", type = "index",
+    minimum = 1 : i64, maximum = 512 : i64,
+    inputs = [{input = "tokens", dimension = 0 : i64, scale = 1 : i64}]}]} {
+func.func @main_graph(%tokens: tensor<1x1x1x4xi32, #tokens> {
+      ggml.source_name = "tokens", ggml.value_id = 1 : i64},
+    %table: tensor<1x1x8x3xf32, #table> {
+      ggml.source_name = "token_embd.weight", ggml.value_id = 0 : i64})
+    -> (tensor<1x1x1x3xf32, #last>, tensor<1x1x4x2xf32, #columns>,
+        tensor<1x1x2x3xf32, #first>) {
+  %gathered = "ggml.get_rows"(%table, %tokens) {
+    ggml.value_id = 2 : i64
+  } : (tensor<1x1x8x3xf32, #table>, tensor<1x1x1x4xi32, #tokens>) -> tensor<1x1x4x3xf32, #gathered>
+  %last = "ggml.view"(%gathered) {
+    ggml.value_id = 3 : i64
+  } : (tensor<1x1x4x3xf32, #gathered>) -> tensor<1x1x1x3xf32, #last>
+  %columns = "ggml.view"(%gathered) {
+    ggml.value_id = 4 : i64
+  } : (tensor<1x1x4x3xf32, #gathered>) -> tensor<1x1x4x2xf32, #columns>
+  %first = "ggml.view"(%gathered) {
+    ggml.value_id = 5 : i64
+  } : (tensor<1x1x4x3xf32, #gathered>) -> tensor<1x1x2x3xf32, #first>
+  return %last, %columns, %first : tensor<1x1x1x3xf32, #last>, tensor<1x1x4x2xf32, #columns>, tensor<1x1x2x3xf32, #first>
+}
+}
+
+//--- infer.mlir
+// Inferring, every extent of an input is a guess. Keys another backend
+// rotated ([width, heads, tokens]) written to a cache as rows ([width *
+// heads, tokens]): the row the cache holds is the width times the heads, a
+// number, so both are numbers; the tokens are the indices', one class. The
+// hidden rows are another, which nothing here relates to the keys: the
+// padded logits' fourth row, read at a fixed offset, is there only from three
+// of them on.
+
+// INFER: ggml.inferred = {g0 = 16 : i64, g1 = 4 : i64, g2 = "g2", g3 = "g2", g4 = 16 : i64, g5 = "g5"}
+// INFER-SAME: g5 = array<i64: 3,
+
+#keys = #ggml.layout<ne = [16, 4, 7, 1], nb = [4, 64, 256, 1792], offset = 0>
+#rows = #ggml.layout<ne = [7, 1, 1, 1], nb = [8, 56, 56, 56], offset = 0>
+#cache = #ggml.layout<ne = [64, 256, 1, 1], nb = [4, 256, 65536, 65536], offset = 0>
+#flat = #ggml.layout<ne = [64, 7, 1, 1], nb = [4, 256, 1792, 1792], offset = 0>
+#hidden = #ggml.layout<ne = [16, 7, 1, 1], nb = [4, 64, 448, 448], offset = 0>
+#head = #ggml.layout<ne = [16, 8, 1, 1], nb = [4, 64, 512, 512], offset = 0>
+#logits = #ggml.layout<ne = [8, 7, 1, 1], nb = [4, 32, 224, 224], offset = 0>
+#padded = #ggml.layout<ne = [8, 8, 1, 1], nb = [4, 32, 256, 256], offset = 0>
+#row = #ggml.layout<ne = [8, 1, 1, 1], nb = [4, 32, 32, 32], offset = 96>
+
+module attributes {ggml.infer_symbols, ggml.symbols = [
+    {name = "g0", inputs = [{input = "keys", dimension = 0 : i64}]},
+    {name = "g1", inputs = [{input = "keys", dimension = 1 : i64}]},
+    {name = "g2", inputs = [{input = "keys", dimension = 2 : i64}]},
+    {name = "g3", inputs = [{input = "rows", dimension = 0 : i64}]},
+    {name = "g4", inputs = [{input = "hidden", dimension = 0 : i64}]},
+    {name = "g5", inputs = [{input = "hidden", dimension = 1 : i64}]}]} {
+func.func @main_graph(%keys: tensor<1x7x4x16xf32, #keys> {
+      ggml.source_name = "keys", ggml.value_id = 0 : i64},
+    %rows: tensor<1x1x1x7xi64, #rows> {
+      ggml.source_name = "rows", ggml.value_id = 1 : i64},
+    %cache: tensor<1x1x256x64xf32, #cache> {
+      ggml.source_name = "cache", ggml.value_id = 2 : i64},
+    %hidden: tensor<1x1x7x16xf32, #hidden> {
+      ggml.source_name = "hidden", ggml.value_id = 3 : i64},
+    %head: tensor<1x1x8x16xf32, #head> {
+      ggml.source_name = "head", ggml.value_id = 4 : i64})
+    -> (tensor<1x1x256x64xf32, #cache>, tensor<1x1x1x8xf32, #row>) {
+  %flat = "ggml.view"(%keys) {
+    ggml.value_id = 5 : i64
+  } : (tensor<1x7x4x16xf32, #keys>) -> tensor<1x1x7x64xf32, #flat>
+  %written = "ggml.set_rows"(%flat, %rows, %cache) {
+    ggml.value_id = 6 : i64
+  } : (tensor<1x1x7x64xf32, #flat>, tensor<1x1x1x7xi64, #rows>, tensor<1x1x256x64xf32, #cache>) -> tensor<1x1x256x64xf32, #cache>
+  %logits = "ggml.mul_mat"(%head, %hidden)
+    <{precision = #ggml.compute_precision<default>, hint = 0 : i64}> {
+    ggml.value_id = 7 : i64
+  } : (tensor<1x1x8x16xf32, #head>, tensor<1x1x7x16xf32, #hidden>) -> tensor<1x1x7x8xf32, #logits>
+  %padded = "ggml.pad"(%logits) <{padding = [0, 0, 0, 1, 0, 0, 0, 0]}> {
+    ggml.value_id = 8 : i64
+  } : (tensor<1x1x7x8xf32, #logits>) -> tensor<1x1x8x8xf32, #padded>
+  %row = "ggml.view"(%padded) {
+    ggml.value_id = 9 : i64
+  } : (tensor<1x1x8x8xf32, #padded>) -> tensor<1x1x1x8xf32, #row>
+  return %written, %row : tensor<1x1x256x64xf32, #cache>, tensor<1x1x1x8xf32, #row>
 }
 }

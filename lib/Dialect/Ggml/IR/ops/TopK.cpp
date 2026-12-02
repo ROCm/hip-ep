@@ -21,8 +21,7 @@ LogicalResult TopKOp::deriveResultShape(ShapeDerivation &derivation) {
     return emitOpError() << "expects an operand";
   const Shape &input = derivation.operandShape(0);
   derivation.setResultShape(
-      {derivation.constant(derivation.observedResultExtents()[0]), input[1],
-       input[2], input[3]});
+      {derivation.chosenExtent(0), input[1], input[2], input[3]});
   return success();
 }
 

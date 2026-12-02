@@ -26,6 +26,9 @@ LogicalResult CpyOp::deriveResultShape(ShapeDerivation &derivation) {
 /// What GGML asserts of a copy into a destination of the source's shape: its
 /// extents are the source's, where the capture saw them so.
 void CpyOp::constrainOperands(ShapeConstraints &constraints) {
+  // `ggml_cpy` asserts as many elements on both sides.
+  if (getDestination())
+    constraints.equateElements(/*slot=*/0, /*otherSlot=*/1);
   if (!getDestination() ||
       cast<RankedTensorType>(getSource().getType()).getShape() !=
           cast<RankedTensorType>(getDestination().getType()).getShape())

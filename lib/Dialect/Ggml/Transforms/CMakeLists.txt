@@ -5,6 +5,7 @@
 
 add_library(GgmlTransforms STATIC
   ProveStateDonation.cpp
+  ShapeSolver.cpp
   SymbolizeShapes.cpp)
 add_dependencies(GgmlTransforms GgmlTransformsPassIncGen)
 target_link_libraries(GgmlTransforms PUBLIC
