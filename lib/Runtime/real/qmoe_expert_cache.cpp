@@ -42,6 +42,91 @@ constexpr int kDirectQueueDepth = 32;
 
 size_t alignUp(size_t v) { return (v + kAlign - 1) & ~(kAlign - 1); }
 
+size_t bytesForSlots(int64_t slots, const int64_t seg_bytes[kSegments]) {
+  size_t bytes = 0;
+  for (int j = 0; j < kSegments; ++j) {
+    if (seg_bytes[j] > 0) {
+      bytes += alignUp(static_cast<size_t>(slots) *
+                       static_cast<size_t>(seg_bytes[j]));
+    }
+  }
+  return bytes;
+}
+
+// Largest single hipMalloc that succeeds right now. Each attempt is freed, so
+// the result is a budget, not a held allocation. hipMemGetInfo reports 0 free
+// on some iGPUs that can still allocate.
+size_t probeContiguousDeviceBytes(size_t upper) {
+  constexpr size_t kStep = 16u << 20;
+  if (upper < kStep) {
+    return 0;
+  }
+  upper -= upper % kStep;
+  size_t best = 0;
+  size_t lo = kStep;
+  size_t hi = upper;
+  while (lo <= hi) {
+    size_t mid = lo + (hi - lo) / 2;
+    mid -= mid % kStep;
+    if (mid < lo) {
+      mid = lo;
+    }
+    void *ptr = nullptr;
+    if (hipMalloc(&ptr, mid) == hipSuccess) {
+      (void)hipFree(ptr);
+      best = mid;
+      if (mid >= hi) {
+        break;
+      }
+      lo = mid + kStep;
+    } else if (mid <= lo) {
+      break;
+    } else {
+      hi = mid - kStep;
+    }
+  }
+  return best;
+}
+
+// Slot count whose pools each hold at least num_experts rows and whose
+// allocations fit in budget. n_pools is 0 when no such count exists.
+bool planSlotCache(int64_t budget, int64_t num_nodes, int64_t num_experts,
+                   int64_t all, const int64_t seg_bytes[kSegments],
+                   int64_t expert_bytes, int64_t *total, int64_t *n_pools) {
+  if (budget <= 0 || expert_bytes <= 0 || num_experts <= 0 || num_nodes <= 0) {
+    return false;
+  }
+  int64_t slots = std::min(all, budget / expert_bytes);
+  const int64_t cap = num_nodes * kMaxPoolSlots;
+  if (slots > cap) {
+    slots = cap;
+  }
+  while (slots >= num_experts) {
+    const int64_t pools = (slots + kMaxPoolSlots - 1) / kMaxPoolSlots;
+    if (pools <= 0 || pools > num_nodes || slots / pools < num_experts) {
+      --slots;
+      continue;
+    }
+    size_t need = 0;
+    bool fits = true;
+    for (int64_t p = 0; p < pools; ++p) {
+      const int64_t pool_slots = slots / pools + (p < slots % pools ? 1 : 0);
+      need += bytesForSlots(pool_slots, seg_bytes);
+      if (need > static_cast<size_t>(budget)) {
+        fits = false;
+        break;
+      }
+    }
+    if (fits) {
+      *total = slots;
+      *n_pools = pools;
+      return true;
+    }
+    --slots;
+  }
+  return false;
+}
+
 double secondsSince(std::chrono::steady_clock::time_point t) {
   return std::chrono::duration<double>(std::chrono::steady_clock::now() - t)
       .count();
@@ -225,51 +310,71 @@ Cache *createCache(RuntimeState *state, const int64_t constants[kSegments],
   const int64_t all = num_nodes * num_experts;
   int64_t budget = 0;
   size_t free_bytes = 0;
+  const bool force_cache =
+      hipdnn_ep::env_string("HIPDNN_EP_QMOE_EXPERT_OFFLOAD") == "1";
   const std::string mb =
       hipdnn_ep::env_string("HIPDNN_EP_QMOE_EXPERT_CACHE_MB");
+  const std::string reserve_text =
+      hipdnn_ep::env_string("HIPDNN_EP_QMOE_EXPERT_RESERVE_MB");
+  const int64_t reserve_bytes =
+      static_cast<int64_t>(reserve_text.empty() ? 1024
+                                                : atoll(reserve_text.c_str()))
+      << 20;
+  const size_t resident_bytes =
+      bytesForSlots(num_experts, c->seg_bytes) * static_cast<size_t>(num_nodes);
   if (!mb.empty()) {
+    // An explicit cache size is not resized and is never promoted to resident.
     budget = static_cast<int64_t>(atoll(mb.c_str())) << 20;
   } else {
     size_t total_bytes = 0;
-    if (hipMemGetInfo(&free_bytes, &total_bytes) != hipSuccess) {
+    const bool mem_info_ok =
+        hipMemGetInfo(&free_bytes, &total_bytes) == hipSuccess;
+    if (!mem_info_ok) {
       fprintf(stderr, "[QMoE offload] hipMemGetInfo failed\n");
-      delete c;
-      return nullptr;
+      free_bytes = 0;
+      total_bytes = 0;
     }
-    const std::string reserve =
-        hipdnn_ep::env_string("HIPDNN_EP_QMOE_EXPERT_RESERVE_MB");
-    budget =
-        static_cast<int64_t>(free_bytes) -
-        (static_cast<int64_t>(reserve.empty() ? 1024 : atoll(reserve.c_str()))
-         << 20);
-    c->resident =
-        hipdnn_ep::env_string("HIPDNN_EP_QMOE_EXPERT_OFFLOAD") != "1" &&
-        all * c->expert_bytes <= budget;
-  }
-  int64_t total =
-      c->resident
-          ? all
-          : std::min(all, std::max<int64_t>(budget, 0) / c->expert_bytes);
-  int64_t n_pools =
-      c->resident ? 0 : (total + kMaxPoolSlots - 1) / kMaxPoolSlots;
-  if (!c->resident &&
-      (n_pools <= 0 || n_pools > num_nodes || total / n_pools < num_experts)) {
-    if (!mb.empty() ||
-        hipdnn_ep::env_string("HIPDNN_EP_QMOE_EXPERT_OFFLOAD") == "1") {
+    const int64_t reported =
+        static_cast<int64_t>(free_bytes) - reserve_bytes;
+    int64_t ignored_total = 0;
+    int64_t ignored_pools = 0;
+    const bool reported_cache =
+        reported > 0 &&
+        planSlotCache(reported, num_nodes, num_experts, all, c->seg_bytes,
+                      c->expert_bytes, &ignored_total, &ignored_pools);
+    const bool reported_resident =
+        !force_cache && reported > 0 &&
+        static_cast<size_t>(reported) >= resident_bytes;
+    // free==0 is a bad report on some iGPUs: hipMalloc can still succeed.
+    // Probe instead of uploading every expert into a budget of zero.
+    if (!mem_info_ok || free_bytes == 0 ||
+        (!reported_resident && !reported_cache)) {
+      const size_t upper =
+          total_bytes > 0 ? total_bytes : static_cast<size_t>(16ull << 30);
+      const size_t probed = probeContiguousDeviceBytes(upper);
       fprintf(stderr,
-              "[QMoE offload] %lld slots cannot give each pool at least %lld "
-              "slots\n",
-              (long long)total, (long long)num_experts);
-      delete c;
-      return nullptr;
+              "[QMoE offload] hipMemGetInfo free=%zu; probed %zu contiguous "
+              "bytes\n",
+              free_bytes, probed);
+      free_bytes = probed;
+      budget = static_cast<int64_t>(probed) - reserve_bytes;
+    } else {
+      budget = reported;
     }
+    c->resident = !force_cache && budget > 0 &&
+                  static_cast<size_t>(budget) >= resident_bytes;
+  }
+  int64_t total = all;
+  int64_t n_pools = 0;
+  if (!c->resident &&
+      !planSlotCache(budget, num_nodes, num_experts, all, c->seg_bytes,
+                     c->expert_bytes, &total, &n_pools)) {
     fprintf(stderr,
-            "[QMoE offload] %lld slots are too few for the expert cache; "
-            "keeping all experts on the device\n",
-            (long long)total);
-    c->resident = true;
-    total = all;
-    n_pools = 0;
+            "[QMoE offload] %lld bytes cannot hold a slot cache of %lld "
+            "experts\n",
+            (long long)std::max<int64_t>(budget, 0), (long long)num_experts);
+    delete c;
+    return nullptr;
   }
 
   c->node_constants.resize(num_nodes);
@@ -748,10 +853,14 @@ int wrap_qmoe_offload(RuntimeState *state, const void *input,
   }
   const int64_t constants[kSegments] = {fc1_weights, fc1_scales, fc1_bias,
                                         fc2_weights, fc2_scales, fc2_bias};
+  if (state->qmoe_expert_cache_failed) {
+    return -1;
+  }
   auto *c = static_cast<Cache *>(state->qmoe_expert_cache);
   if (!c) {
     c = createCache(state, constants, num_nodes, num_experts);
     if (!c) {
+      state->qmoe_expert_cache_failed = true;
       return -1;
     }
   }
