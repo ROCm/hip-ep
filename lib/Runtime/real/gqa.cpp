@@ -189,6 +189,9 @@ static constexpr int kFlashDecodeMaxSplits = 64;
 static inline bool flash_decode_geometry_ok(int64_t H, int64_t G, int64_t d) {
   if (G <= 0)
     return false;
+  // Absorbed multi-head latent attention (gqa_flash_decode_wide_kernel).
+  if (d == 320 && H == 32 * G)
+    return true;
   if (d != 64 && d != 96 && d != 128 && d != 256)
     return false;
   int64_t hpg = H / G;
@@ -580,8 +583,8 @@ static int gqa_forward_fused(
     if (!flash_decode_geometry_ok(H, G, d)) {
       fprintf(stderr,
               "gqa_forward_fused (decode): unsupported geometry H=%lld G=%lld "
-              "d=%lld (HpG must be 1/2/3/4/5/6/8/16 and d 64/96/128/256, or "
-              "HpG 9 at d 128)\n",
+              "d=%lld (HpG must be 1/2/3/4/5/6/8/16 and d 64/96/128/256, "
+              "HpG 9 at d 128, or HpG 32 at d 320)\n",
               (long long)H, (long long)G, (long long)d);
       return -1;
     }
@@ -3273,9 +3276,10 @@ int wrap_group_query_attention_host_length(
   // supported geometry; prefill implements it at D64, D96 and D128.
   const bool window_ok = is_decode || local_window_size <= 0 ||
                          head_dim == 64 || head_dim == 96 || head_dim == 128;
-  // The per-key bias is applied by every decode kernel and by v6x prefill,
-  // which builds it at D128 only.
-  const bool key_bias_ok = key_bias == nullptr || is_decode || head_dim == 128;
+  // The per-key bias is applied by every decode kernel except the wide one
+  // (D320), and by v6x prefill, which builds it at D128 only.
+  const bool key_bias_ok =
+      key_bias == nullptr || (is_decode && head_dim != 320) || head_dim == 128;
   // The whole fused path (gqa_forward_fused, including the sink and windowed
   // prefill kernels above) is built on the RDNA-only WMMA intrinsics, which
   // trap on CDNA (wave64, e.g. MI350). Route wave64 to the decomposed hipBLASLt
