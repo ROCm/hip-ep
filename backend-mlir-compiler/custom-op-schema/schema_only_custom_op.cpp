@@ -87,6 +87,18 @@ OrtStatusPtr ORT_API_CALL InferQwenOgaQsaGqa(const OrtCustomOp *op,
   return api.ShapeInferContext_SetOutputTypeShape(ctx, 3, info);
 }
 
+OrtStatusPtr ORT_API_CALL InferLlamaOgaQsaGqa(const OrtCustomOp *op,
+                                              OrtShapeInferContext *ctx) {
+  if (OrtStatus *status = InferQsaGqa(op, ctx))
+    return status;
+  const OrtApi &api = Ort::GetApi();
+  OrtTensorTypeAndShapeInfo *info = nullptr;
+  if (OrtStatus *status =
+          api.ShapeInferContext_GetInputTypeShape(ctx, 14, &info))
+    return status;
+  return api.ShapeInferContext_SetOutputTypeShape(ctx, 3, info);
+}
+
 struct SchemaOnlyOpSpec {
   const char *domain;
   const char *name;
@@ -101,6 +113,7 @@ constexpr SchemaOnlyOpSpec kSchemaOnlyOps[] = {
     {"com.amd", "QwenQsaGroupQueryAttention", InferQsaGqa},
     {"com.amd", "QwenOgaQsaGroupQueryAttention", InferQwenOgaQsaGqa},
     {"com.amd", "LlamaQsaGroupQueryAttention", InferQsaGqa},
+    {"com.amd", "LlamaOgaQsaGroupQueryAttention", InferLlamaOgaQsaGqa},
     // {"domain", "OpName", MyShapeInferFn},
 };
 

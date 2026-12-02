@@ -234,7 +234,7 @@ def main():
         environments = {profile: environment(profile) for profile in profiles}
         # Native lifecycle controls plus independently computed frozen features.
         originals = {}
-        for profile in ["qwen-eight", "qwen-four", "llama-eight"]:
+        for profile in ["llama-eight", "qwen-eight", "qwen-four"]:
             base = Path(profiles[profile]["work"])
             assert load(base / "input-qualification.json")["state"] == "passed"
             assert sha(base / "build-proof.json") == build_digest

@@ -371,17 +371,25 @@ def main():
     q_heads, kv_heads, head_size = (
         (24, 4, 256) if SPEC["model"] == "qwen" else (32, 8, 128)
     )
-    for position in [0, 7, 2051, 2052, 4095, 65534]:
-        capacity = min(position + 3, 65536)
-        historical = position // 4
-        chosen = np.sort(
-            rng.choice(historical, size=min(historical, 512), replace=False)
-        ).astype(np.int32)
-        ids = np.concatenate([chosen, np.asarray([historical], np.int32)])
-        selected = np.full((1, 1, 513), -1, np.int32)
-        selected[0, 0, : len(ids)] = ids
+    cases = [(1, position, 0, 1) for position in [0, 7, 2051, 2052, 4095, 65534]]
+    cases += [(40, 2040, 0, 32), (65535, 0, 65500, 32)]
+    for sequence, past, first, count in cases:
+        capacity = min(past + sequence + 2, 65536)
+        selected = np.full((1, count, 513), -1, np.int32)
+        indices = []
+        for offset in range(count):
+            position = past + first + offset
+            historical = position // 4
+            chosen = np.sort(
+                rng.choice(historical, size=min(historical, 512), replace=False)
+            ).astype(np.int32)
+            ids = np.concatenate([chosen, np.asarray([historical], np.int32)])
+            selected[0, offset, : len(ids)] = ids
+            slots = min(historical, 512) * 4 + position % 4 + 1
+            indices.append((ids[:, None] * 4 + np.arange(4)[None]).reshape(-1)[:slots])
         query = (
-            rng.standard_normal((1, 1, q_heads * head_size), dtype=np.float32) * 0.2
+            rng.standard_normal((1, sequence, q_heads * head_size), dtype=np.float32)
+            * 0.2
         ).astype(np.float16)
         key = (
             rng.standard_normal((1, kv_heads, capacity, head_size), dtype=np.float32)
@@ -390,49 +398,60 @@ def main():
         value = (rng.standard_normal(key.shape, dtype=np.float32) * 0.2).astype(
             np.float16
         )
-        key[:, :, position + 1 :] = np.nan
-        value[:, :, position + 1 :] = np.nan
+        key[:, :, past + sequence :] = np.nan
+        value[:, :, past + sequence :] = np.nan
+        splits = 16 if sequence == 1 else 1
         pointers = [
             Device(query),
             Device(key),
             Device(value),
             Device(selected),
-            Device(np.empty((1, 1, q_heads, 16, head_size), np.float32)),
-            Device(np.empty((1, 1, q_heads, 16, 2), np.float32)),
+            Device(np.empty((1, count, q_heads, splits, head_size), np.float32)),
+            Device(np.empty((1, count, q_heads, splits, 2), np.float32)),
             Device(np.empty_like(query)),
         ]
         call(
             "hip_" + SPEC["model"] + "_qsa_attend",
             pointers,
-            [1, 1, position, 0, 1, capacity],
+            [1, sequence, past, first, count, capacity],
         )
-        count = min(historical, 512) * 4 + position % 4 + 1
-        addresses = (ids[:, None] * 4 + np.arange(4)[None]).reshape(-1)[:count]
-        keys = np.repeat(
-            key[0][:, addresses].astype(np.float64), q_heads // kv_heads, axis=0
-        )
-        values = np.repeat(
-            value[0][:, addresses].astype(np.float64), q_heads // kv_heads, axis=0
-        )
-        logits = np.einsum(
-            "hd,hkd->hk", query.reshape(q_heads, head_size).astype(np.float64), keys
-        ) / np.sqrt(head_size)
-        probabilities = np.exp(logits - logits.max(-1, keepdims=True))
-        probabilities /= probabilities.sum(-1, keepdims=True)
-        expected = (
-            np.einsum("hk,hkd->hd", probabilities, values)
-            .reshape(query.shape)
-            .astype(np.float16)
-        )
-        actual = pointers[-1].get()
-        error = relative(actual, expected)
-        assert np.isfinite(actual).all() and error <= 0.003, (position, error)
+        actual = pointers[-1].get()[:, first : first + count]
+        errors = []
+        for offset, addresses in enumerate(indices):
+            keys = np.repeat(
+                key[0][:, addresses].astype(np.float64), q_heads // kv_heads, axis=0
+            )
+            values = np.repeat(
+                value[0][:, addresses].astype(np.float64), q_heads // kv_heads, axis=0
+            )
+            logits = np.einsum(
+                "hd,hkd->hk",
+                query[0, first + offset].reshape(q_heads, head_size).astype(np.float64),
+                keys,
+            ) / np.sqrt(head_size)
+            probabilities = np.exp(logits - logits.max(-1, keepdims=True))
+            probabilities /= probabilities.sum(-1, keepdims=True)
+            expected = (
+                np.einsum("hk,hkd->hd", probabilities, values)
+                .reshape(1, 1, q_heads * head_size)
+                .astype(np.float16)
+            )
+            error = relative(actual[:, offset : offset + 1], expected)
+            assert (
+                np.isfinite(actual[:, offset : offset + 1]).all() and error <= 0.003
+            ), (sequence, past, first + offset, error)
+            errors.append(error)
         result["attention_rows"].append(
             dict(
-                position=position,
+                kind="decode" if sequence == 1 else "prefill_chunk",
+                past_tokens=past,
+                query_sequence_tokens=sequence,
+                query_first=first,
+                query_count=count,
                 capacity=capacity,
-                selected_tokens=count,
-                fp64_reference_relative_rms=error,
+                selected_tokens_min=min(map(len, indices)),
+                selected_tokens_max=max(map(len, indices)),
+                fp64_reference_max_relative_rms=max(errors),
                 causal_future_poisoned=True,
             )
         )
