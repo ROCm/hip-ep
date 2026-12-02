@@ -460,7 +460,7 @@ def FoldBatchNormPass
 
 def FoldLayerNormPass
     : Pass<"hip-fold-layer-norm", "mlir::func::FuncOp"> {
-  let summary = "Fold primitive last-axis LayerNorm chains and residual adds into one norm op";
+  let summary = "Fold primitive single-axis LayerNorm chains and residual adds into one norm op";
   let description = [{
     A LayerNorm written as primitive HIP ops (ReduceMean, Sub, a square,
     ReduceMean, an epsilon Add, Sqrt or a reciprocal square root, and an
@@ -472,8 +472,16 @@ def FoldLayerNormPass
     A same-shape hip.add that produces the norm input (a residual) folds with
     it into hip.skip_layer_norm, which also writes the sum for later users.
 
-    Only f16 and f32 chains with a static last dimension and a scalar constant
-    epsilon fold; an intermediate with other users stays for them. It runs
+    A chain over one axis in front of the last one (LayerNorm2d over the
+    channels of an NCHW tensor) is replaced by hip.transpose, hip.layer_norm
+    over the last axis and the inverse hip.transpose; its scale and bias must
+    hold their values on the normalized axis, such as [C, 1, 1], and are read
+    as vectors through tensor.collapse_shape. This form is matched without
+    the rank>4 packs. On the rocMLIR path a neighbouring anchor kernel takes
+    the transpose as a view.
+
+    Only f16 and f32 chains with a static normalized dimension and a scalar
+    constant epsilon fold; an intermediate with other users stays for them. It runs
     in the shared ONNX->HIP head right after hip-fold-batchnorm, so any
     frontend that emits these HIP ops gets the fold, and on the rocMLIR path
     it runs before the fusion outlines the chain into elementwise kernels or
