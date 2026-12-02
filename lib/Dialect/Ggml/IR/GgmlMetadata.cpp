@@ -60,7 +60,7 @@ LogicalResult verifySymbols(Operation *op, Attribute attribute) {
       auto input = place.getAs<StringAttr>("input");
       if (!input || input.getValue().empty())
         return op->emitOpError() << where << ".input must be a nonempty string";
-      // (Dimension 4: where the view begins.)
+      // (Dimension 4: where the view begins in its source, in bytes.)
       auto dimension = metadataInteger(place.get("dimension"));
       if (!dimension || *dimension < 0 || *dimension > 4)
         return op->emitOpError()

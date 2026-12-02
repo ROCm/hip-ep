@@ -170,7 +170,8 @@ private:
                                   ArrayRef<int64_t> strides,
                                   BlockLayout layout);
 
-  /// Where a view begins, as an address that may carry symbols.
+  /// Where a view begins, `byteOffset` bytes into its source, as an address
+  /// that may carry symbols.
   std::optional<Expr> viewOrigin(Value view, int64_t byteOffset);
 
   /// Which part of a composed extent `observed` names, when it names one.
@@ -203,7 +204,7 @@ private:
 
   /// Where a declared symbol enters, by the value's GGML name: `scale` times
   /// the symbol, plus `bias`, at `dimension`, or, at kOffsetDimension, where
-  /// the view begins.
+  /// the view begins, in bytes from the start of its source.
   struct DeclaredSeed {
     StringRef input;
     unsigned dimension = 0;
@@ -1561,17 +1562,6 @@ LogicalResult Symbolizer::deriveNode(Operation *op) {
   return success();
 }
 
-/// Where a view begins, as a byte address that carries whatever symbols its
-/// source's strides and extents carry.
-///
-/// The offset GGML records is a number, but it is the address of a coordinate
-/// in the source, and a coordinate into a dimension made of several parts may
-/// be the size of one of them -- which is how a step that keeps the tail of
-/// the last one begins at a place that moves with the request. So the address
-/// is decoded outermost first, each coordinate is asked what it names, and the
-/// address is rebuilt from what they said. Where nothing is named this
-/// rebuilds the number it started from, which is the answer for every view
-/// whose source is not composed.
 bool Symbolizer::endsInsideSource(Value view, const Expr &extent,
                                   const Expr &start, int64_t stride) {
   auto own = derived.find(view);
@@ -1601,6 +1591,18 @@ bool Symbolizer::endsInsideSource(Value view, const Expr &extent,
          });
 }
 
+/// Where a view begins, as a byte address that carries whatever symbols its
+/// source's strides and extents carry.
+///
+/// `byteOffset` counts from the start of the source, not from the start of its
+/// storage, where GGML measures the offset it records. It is a number, but it
+/// is the address of a coordinate in the source, and a coordinate into a
+/// dimension made of several parts may be the size of one of them -- which is
+/// how a step that keeps the tail of the last one begins at a place that moves
+/// with the request. So the address is decoded outermost first, each coordinate
+/// is asked what it names, and the address is rebuilt from what they said.
+/// Where nothing is named this rebuilds the number it started from, which is
+/// the answer for every view whose source is not composed.
 std::optional<Expr> Symbolizer::viewOrigin(Value view, int64_t byteOffset) {
   // Where its builder said the view begins.
   if (auto op = view.getDefiningOp())
@@ -1725,6 +1727,9 @@ LogicalResult Symbolizer::deriveStorage() {
         if (!byteOffset)
           return std::nullopt;
         Value source = getStorageSource(pending);
+        // A source that is a view was placed before this one, and placing it
+        // needed its offset, so the -1 only guards. One that is not a view and
+        // records no offset begins where its storage does.
         const int64_t sourceOffset = source.getDefiningOp<ViewOp>()
                                          ? getStorageOffset(source).value_or(-1)
                                          : getStorageOffset(source).value_or(0);

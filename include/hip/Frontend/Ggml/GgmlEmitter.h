@@ -27,7 +27,9 @@ namespace hip::ggml::emit {
 /// the product of two such symbols.
 struct CallerSymbol {
   /// Where it enters: extent `dimension` of `value` is `scale` times it plus
-  /// `offset` (dimension 4: where the view `value` begins, in bytes).
+  /// `offset` (dimension 4: where the view `value` begins, in bytes from the
+  /// start of its `src[0]`; GGML's `view_offs` counts from the start of its
+  /// `view_src`, which every view in a chain shares).
   struct Place {
     std::string value;
     unsigned dimension = 0;

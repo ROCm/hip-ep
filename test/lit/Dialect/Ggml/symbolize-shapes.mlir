@@ -7,6 +7,8 @@
 // RUN: not hip-mlir-opt %t/no-seed.mlir --ggml-symbolize-shapes 2>&1 | FileCheck %s --check-prefix=NO-SEED
 // RUN: hip-mlir-opt %t/sliced.mlir --ggml-symbolize-shapes | FileCheck %s --check-prefix=SLICED
 // RUN: hip-mlir-opt %t/nested.mlir --ggml-symbolize-shapes | FileCheck %s --check-prefix=NESTED
+// RUN: hip-mlir-opt %t/permuted.mlir --ggml-symbolize-shapes | FileCheck %s --check-prefix=PERMUTED
+// RUN: hip-mlir-opt %t/last-token.mlir --ggml-symbolize-shapes | FileCheck %s --check-prefix=LAST-TOKEN
 
 //--- derive.mlir
 // The capture ran four tokens through a two-wide embedding of eight rows and
@@ -215,5 +217,97 @@ func.func @main_graph(%tokens: tensor<1x1x1x4xi32, #tokens> {
     ggml.value_id = 4 : i64
   } : (tensor<1x1x4x2xf32, #tail>) -> tensor<1x1x4x1xf32, #last>
   return %last : tensor<1x1x4x1xf32, #last>
+}
+}
+
+//--- permuted.mlir
+// A view of a permute of a view. A permute moves no byte, so GGML gives it the
+// offset of the view it reorders: the second view's operand begins eight
+// bytes into the rows although it is no view. The second view begins four
+// bytes into that operand, at the second of its two columns, which is twelve
+// -- not the twenty its own offset added to its operand's would make.
+
+// PERMUTED-DAG: #[[REORDERED:layout[0-9]*]] = #ggml.layout<ne = [1*token_count, 2, 1, 1], nb = [16, 4, 16*token_count, 16*token_count], offset = 8>
+// PERMUTED-DAG: #[[COLUMN:layout[0-9]*]] = #ggml.layout<ne = [1*token_count, 1, 1, 1], nb = [16, 4, 16*token_count, 16*token_count], offset = 12>
+
+// PERMUTED-LABEL: func.func @main_graph(
+// PERMUTED: ggml.permute
+// PERMUTED-SAME: -> tensor<1x1x2x?xf32, #[[REORDERED]]>
+// PERMUTED: ggml.view
+// PERMUTED-SAME: -> tensor<1x1x1x?xf32, #[[COLUMN]]>
+
+#tokens = #ggml.layout<ne = [4, 1, 1, 1], nb = [4, 16, 16, 16], offset = 0>
+#table = #ggml.layout<ne = [4, 8, 1, 1], nb = [4, 16, 128, 128], offset = 0>
+#gathered = #ggml.layout<ne = [4, 4, 1, 1], nb = [4, 16, 64, 64], offset = 0>
+#tail = #ggml.layout<ne = [2, 4, 1, 1], nb = [4, 16, 64, 64], offset = 8>
+#reordered = #ggml.layout<ne = [4, 2, 1, 1], nb = [16, 4, 64, 64], offset = 8>
+#column = #ggml.layout<ne = [4, 1, 1, 1], nb = [16, 4, 64, 64], offset = 12>
+
+module attributes {ggml.symbols = [{name = "token_count", type = "index",
+    minimum = 1 : i64, maximum = 512 : i64,
+    inputs = [{input = "tokens", dimension = 0 : i64, scale = 1 : i64}]}]} {
+func.func @main_graph(%tokens: tensor<1x1x1x4xi32, #tokens> {
+      ggml.source_name = "tokens", ggml.value_id = 1 : i64},
+    %table: tensor<1x1x8x4xf32, #table> {
+      ggml.source_name = "token_embd.weight", ggml.value_id = 0 : i64})
+    -> tensor<1x1x1x4xf32, #column> {
+  %gathered = "ggml.get_rows"(%table, %tokens) {
+    ggml.value_id = 2 : i64
+  } : (tensor<1x1x8x4xf32, #table>, tensor<1x1x1x4xi32, #tokens>) -> tensor<1x1x4x4xf32, #gathered>
+  %tail = "ggml.view"(%gathered) {
+    ggml.value_id = 3 : i64
+  } : (tensor<1x1x4x4xf32, #gathered>) -> tensor<1x1x4x2xf32, #tail>
+  %reordered = "ggml.permute"(%tail) <{axes = [1, 0, 2, 3]}> {
+    ggml.value_id = 4 : i64
+  } : (tensor<1x1x4x2xf32, #tail>) -> tensor<1x1x2x4xf32, #reordered>
+  %column = "ggml.view"(%reordered) {
+    ggml.value_id = 5 : i64
+  } : (tensor<1x1x2x4xf32, #reordered>) -> tensor<1x1x1x4xf32, #column>
+  return %column : tensor<1x1x1x4xf32, #column>
+}
+}
+
+//--- last-token.mlir
+// The last token of a view of a view, which begins at a place that moves with
+// the request. The first view takes the last two of every row's four columns,
+// at eight; the second takes the first view's last row, which at four tokens
+// is 48 bytes into it. The second view ends where the first view's rows end,
+// so those bytes are the start of row token_count - 1, and the second view
+// begins at 8 + 16*(token_count - 1), which is 16*token_count - 8: eight at
+// one token, fifty-six at four.
+
+// LAST-TOKEN-DAG: #[[TAIL:layout[0-9]*]] = #ggml.layout<ne = [2, 1*token_count, 1, 1], nb = [4, 16, 16*token_count, 16*token_count], offset = 8>
+// LAST-TOKEN-DAG: #[[LAST:layout[0-9]*]] = #ggml.layout<ne = [2, 1, 1, 1], nb = [4, 16, 16, 16], offset = 16*token_count + -8>
+
+// LAST-TOKEN-LABEL: func.func @main_graph(
+// LAST-TOKEN: ggml.view
+// LAST-TOKEN-SAME: -> tensor<1x1x?x2xf32, #[[TAIL]]>
+// LAST-TOKEN: ggml.view
+// LAST-TOKEN-SAME: -> tensor<1x1x1x2xf32, #[[LAST]]>
+
+#tokens = #ggml.layout<ne = [4, 1, 1, 1], nb = [4, 16, 16, 16], offset = 0>
+#table = #ggml.layout<ne = [4, 8, 1, 1], nb = [4, 16, 128, 128], offset = 0>
+#gathered = #ggml.layout<ne = [4, 4, 1, 1], nb = [4, 16, 64, 64], offset = 0>
+#tail = #ggml.layout<ne = [2, 4, 1, 1], nb = [4, 16, 64, 64], offset = 8>
+#last = #ggml.layout<ne = [2, 1, 1, 1], nb = [4, 16, 16, 16], offset = 56>
+
+module attributes {ggml.symbols = [{name = "token_count", type = "index",
+    minimum = 1 : i64, maximum = 512 : i64,
+    inputs = [{input = "tokens", dimension = 0 : i64, scale = 1 : i64}]}]} {
+func.func @main_graph(%tokens: tensor<1x1x1x4xi32, #tokens> {
+      ggml.source_name = "tokens", ggml.value_id = 1 : i64},
+    %table: tensor<1x1x8x4xf32, #table> {
+      ggml.source_name = "token_embd.weight", ggml.value_id = 0 : i64})
+    -> tensor<1x1x1x2xf32, #last> {
+  %gathered = "ggml.get_rows"(%table, %tokens) {
+    ggml.value_id = 2 : i64
+  } : (tensor<1x1x8x4xf32, #table>, tensor<1x1x1x4xi32, #tokens>) -> tensor<1x1x4x4xf32, #gathered>
+  %tail = "ggml.view"(%gathered) {
+    ggml.value_id = 3 : i64
+  } : (tensor<1x1x4x4xf32, #gathered>) -> tensor<1x1x4x2xf32, #tail>
+  %last = "ggml.view"(%tail) {
+    ggml.value_id = 4 : i64
+  } : (tensor<1x1x4x2xf32, #tail>) -> tensor<1x1x1x2xf32, #last>
+  return %last : tensor<1x1x1x2xf32, #last>
 }
 }
