@@ -1833,6 +1833,19 @@ void GroupNormOp::getEffects(
   emitDpsMemoryEffects(getDpsInputOperands(), getDpsInitsMutable(), effects);
 }
 
+std::optional<float> GroupNormOp::leakyReluAlpha(Type elementType,
+                                                 double slope) {
+  APFloat alpha(slope);
+  bool losesInfo = false;
+  alpha.convert(APFloat::IEEEsingle(), APFloat::rmNearestTiesToEven,
+                &losesInfo);
+  // hip.leaky_relu narrows its slope to f32 for every element type but f64,
+  // whose kernel multiplies by the f64 slope.
+  if (losesInfo && elementType.isF64())
+    return std::nullopt;
+  return alpha.convertToFloat();
+}
+
 LogicalResult GroupNormOp::verify() {
   SmallVector<Value> dataOperands{getInput(), getScale(), getBias()};
   if (getResidual())

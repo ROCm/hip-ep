@@ -492,10 +492,16 @@ def FoldNormEpiloguePass
   let description = [{
     hip.add(norm, r), in either operand order, over a single-use
     hip.group_norm or hip.instance_norm becomes one hip.group_norm with
-    residual r. hip.max against a scalar +0 (a Relu) and hip.leaky_relu over
-    a single-use hip.group_norm become its activation. hip.instance_norm
+    residual r. hip.max(norm, +0) (a Relu) and hip.leaky_relu over a
+    single-use hip.group_norm become its activation. hip.instance_norm
     becomes hip.group_norm with groups = C, which needs a static C of at
     least 1.
+
+    An activation folds only when hip.group_norm gives the op's result on
+    every input. hip.max(+0, norm) stays: it returns a NaN or -0 norm, where
+    hip.max(norm, +0) and the fused ReLU give +0. A hip.leaky_relu over f64
+    elements stays when its slope is not an f32 value, which is what
+    hip.group_norm holds.
 
     The kernel reads r with the output's offsets, so r must have the norm's
     type and every dynamic axis must trace to the norm's extent; a

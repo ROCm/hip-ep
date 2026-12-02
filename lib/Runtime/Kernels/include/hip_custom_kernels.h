@@ -2412,6 +2412,9 @@ HIP_KERNEL_API int hip_batch_norm(
  * and the LeakyReLU stand for a separate Add and LeakyRelu over stored
  * tensors, so for FLOAT16 and BFLOAT16 the norm is rounded to that type
  * before r is added, and the sum before the LeakyReLU slope.
+ * ReLU keeps the sum only where it is greater than zero, so a NaN or -0 sum
+ * gives +0, as the elementwise max against +0 does. `alpha` is an fp32 for
+ * every dtype, FLOAT64 included.
  */
 #define HIP_GROUP_NORM_ACT_NONE 0
 #define HIP_GROUP_NORM_ACT_SILU 1

@@ -16,6 +16,8 @@
 // 5. Relu(Add(InstanceNormalization, r))    -> residual r and activation 2
 // 6. Relu(com.microsoft GroupNorm, NHWC)    -> activation 2, channels_last 1
 //    (the default, so not printed)
+// 14. f32 LeakyRelu without `alpha`         -> activation 3, default alpha
+// 15. f64 LeakyRelu, slope an f32 value     -> activation 3, alpha
 //
 // Negative cases:
 // 7. Norm output with several users         -> no fusion
@@ -25,6 +27,8 @@
 // 11. Dynamic channel count                 -> no fusion
 // 12. No channels (groups would be 0)       -> no fusion
 // 13. Residual of the norm's dynamic type   -> no fusion in the conversion
+// 16. f64 LeakyRelu without `alpha`         -> no fusion (0.01 is not an f32)
+// 17. f64 LeakyRelu, slope below f32 range  -> no fusion
 // ============================================================================
 
 // RUN: hip-mlir-opt --hip-add-context-arg --convert-onnx-to-hip %s | FileCheck %s
@@ -233,4 +237,66 @@ module {
   // CHECK: hip.max
   // CHECK-NOT: hip.group_norm
   // CHECK: return
+
+  // --- Case 14: f32 LeakyRelu without `alpha` ---
+  // hip.leaky_relu narrows its slope to f32 for f32 elements too, so the
+  // default folds. 0.01 is hip.group_norm's default alpha and is not printed.
+  func.func @leaky_relu_f32_default_slope(%X: tensor<2x8x4x4xf32>, %S: tensor<8xf32>, %B: tensor<8xf32>) -> tensor<2x8x4x4xf32> {
+    %n = "onnx.GroupNormalization"(%X, %S, %B) {num_groups = 4 : si64, epsilon = 1.000000e-05 : f32} : (tensor<2x8x4x4xf32>, tensor<8xf32>, tensor<8xf32>) -> tensor<2x8x4x4xf32>
+    %y = "onnx.LeakyRelu"(%n) : (tensor<2x8x4x4xf32>) -> tensor<2x8x4x4xf32>
+    return %y : tensor<2x8x4x4xf32>
+  }
+
+  // CHECK-LABEL: func.func @leaky_relu_f32_default_slope
+  // CHECK-NOT: hip.leaky_relu
+  // CHECK: %[[Y:.*]] = hip.group_norm(%{{[^)]*}}) ins(
+  // CHECK-SAME: activation = 3 : i64
+  // CHECK-NOT: alpha
+  // CHECK-NOT: hip.leaky_relu
+  // CHECK: return %[[Y]]
+
+  // --- Case 15: f64 LeakyRelu whose slope is an f32 value ---
+  func.func @leaky_relu_f64_f32_slope(%X: tensor<2x8x4x4xf64>, %S: tensor<8xf64>, %B: tensor<8xf64>) -> tensor<2x8x4x4xf64> {
+    %n = "onnx.GroupNormalization"(%X, %S, %B) {num_groups = 4 : si64, epsilon = 1.000000e-05 : f32} : (tensor<2x8x4x4xf64>, tensor<8xf64>, tensor<8xf64>) -> tensor<2x8x4x4xf64>
+    %y = "onnx.LeakyRelu"(%n) {alpha = 2.500000e-01 : f32} : (tensor<2x8x4x4xf64>) -> tensor<2x8x4x4xf64>
+    return %y : tensor<2x8x4x4xf64>
+  }
+
+  // CHECK-LABEL: func.func @leaky_relu_f64_f32_slope
+  // CHECK-NOT: hip.leaky_relu
+  // CHECK: %[[Y:.*]] = hip.group_norm(%{{[^)]*}}) ins(
+  // CHECK-SAME: activation = 3 : i64
+  // CHECK-SAME: alpha = 2.500000e-01 : f32
+  // CHECK-NOT: hip.leaky_relu
+  // CHECK: return %[[Y]]
+
+  // --- Case 16: f64 LeakyRelu without `alpha` ---
+  // hip.leaky_relu multiplies f64 elements by the f64 0.01, which no f32
+  // alpha equals.
+  func.func @leaky_relu_f64_default_slope(%X: tensor<2x8x4x4xf64>, %S: tensor<8xf64>, %B: tensor<8xf64>) -> tensor<2x8x4x4xf64> {
+    %n = "onnx.GroupNormalization"(%X, %S, %B) {num_groups = 4 : si64, epsilon = 1.000000e-05 : f32} : (tensor<2x8x4x4xf64>, tensor<8xf64>, tensor<8xf64>) -> tensor<2x8x4x4xf64>
+    %y = "onnx.LeakyRelu"(%n) : (tensor<2x8x4x4xf64>) -> tensor<2x8x4x4xf64>
+    return %y : tensor<2x8x4x4xf64>
+  }
+
+  // CHECK-LABEL: func.func @leaky_relu_f64_default_slope
+  // CHECK: %[[N:.*]] = hip.group_norm(%{{[^)]*}}) ins(
+  // CHECK-NOT: activation
+  // CHECK: %[[Y:.*]] = hip.leaky_relu(%{{[^)]*}}) ins(%[[N]] :
+  // CHECK: return %[[Y]]
+
+  // --- Case 17: f64 LeakyRelu whose slope is below the f32 range ---
+  // As an f32 the slope is 0, which would zero every negative output.
+  func.func @leaky_relu_f64_tiny_slope(%X: tensor<2x8x4x4xf64>, %S: tensor<8xf64>, %B: tensor<8xf64>) -> tensor<2x8x4x4xf64> {
+    %n = "onnx.GroupNormalization"(%X, %S, %B) {num_groups = 4 : si64, epsilon = 1.000000e-05 : f32} : (tensor<2x8x4x4xf64>, tensor<8xf64>, tensor<8xf64>) -> tensor<2x8x4x4xf64>
+    %y = "onnx.LeakyRelu"(%n) {alpha = 1.000000e-50 : f64} : (tensor<2x8x4x4xf64>) -> tensor<2x8x4x4xf64>
+    return %y : tensor<2x8x4x4xf64>
+  }
+
+  // CHECK-LABEL: func.func @leaky_relu_f64_tiny_slope
+  // CHECK: %[[N:.*]] = hip.group_norm(%{{[^)]*}}) ins(
+  // CHECK-NOT: activation
+  // CHECK: %[[Y:.*]] = hip.leaky_relu(%{{[^)]*}}) ins(%[[N]] :
+  // CHECK-SAME: alpha = 1.000000e-50 : f64
+  // CHECK: return %[[Y]]
 }

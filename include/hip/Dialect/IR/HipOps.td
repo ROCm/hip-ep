@@ -1707,6 +1707,11 @@ def Hip_GroupNormOp : Hip_DpsOp_AutoReifyInfer<"group_norm"> {
     tensor: the norm before the residual is added, and the sum before the
     LeakyReLU slope.
 
+    ReLU is `hip.max(y, +0)` with the operands in that order: a NaN or -0 `y`
+    gives +0. `alpha` is an f32 for every element type, where
+    `hip.leaky_relu` multiplies f64 elements by an f64 slope; `leakyReluAlpha`
+    gives the `alpha` of a slope this op applies as `hip.leaky_relu` does.
+
     Example:
     ```mlir
     hip.group_norm(%ctx)
@@ -1741,6 +1746,13 @@ def Hip_GroupNormOp : Hip_DpsOp_AutoReifyInfer<"group_norm"> {
     (`residual` `(` $residual^ `:` type($residual) `)`)?
     `outs` `(` $output `:` type($output) `)`
     attr-dict (`:` type($result_tensors)^)?
+  }];
+  let extraClassDeclaration = [{
+    /// The `alpha` with which activation 3 equals a hip.leaky_relu of
+    /// `slope` over `elementType`, or nullopt when there is none: an f64
+    /// slope that is not an f32 value, over f64 elements.
+    static ::std::optional<float> leakyReluAlpha(::mlir::Type elementType,
+                                                 double slope);
   }];
   let hasVerifier = 1;
 }

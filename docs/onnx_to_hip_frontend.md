@@ -111,6 +111,14 @@ In fp16 and bf16 the kernel rounds the norm to the element type before it
 adds the residual, and the sum before a LeakyRelu slope, so the result is
 that of the separate ops. The statistics still accumulate in fp32.
 
+The fused activation gives the separate op's result on every input. The fused
+ReLU is `hip.max(y, +0)`, which is what `Relu` converts to: a NaN or -0 `y`
+gives +0. `hip.max(+0, y)` returns such a `y`, so `hip-fold-norm-epilogue`
+leaves that operand order alone. `hip.group_norm` holds the LeakyReLU slope as
+an f32, where `hip.leaky_relu` multiplies f64 elements by an f64 slope, so a
+LeakyRelu over f64 elements folds only when its slope is an f32 value; the
+0.01 of a missing `alpha` attribute is not.
+
 `SkipSimplifiedLayerNormalization` fuses Add + RMSNorm into one kernel:
 `residual = x + skip [+ bias]; output = RMSNorm(residual) * weight`.
 
