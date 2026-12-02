@@ -4770,6 +4770,30 @@ def Hip_LlamaQsaGqaOp : Hip_DpsOp_AutoReify<"llama_qsa_gqa", [OpStateOpInterface
   let hasVerifier = 1;
 }
 
+def Hip_LlamaOgaQsaGqaOp : Hip_DpsOp_AutoReify<"llama_oga_qsa_gqa", [OpStateOpInterface]> {
+  let summary = "Llama QSA with per-Generator native OGA selector state";
+  let arguments = (ins Hip_ContextType:$ctx,
+      Hip_TensorOrMemRef:$query, Hip_TensorOrMemRef:$key,
+      Hip_TensorOrMemRef:$value, Hip_TensorOrMemRef:$past_key,
+      Hip_TensorOrMemRef:$past_value, Hip_TensorOrMemRef:$seqlens_k,
+      Hip_TensorOrMemRef:$total_seq_len, Hip_TensorOrMemRef:$hidden,
+      Hip_TensorOrMemRef:$projection, Hip_TensorOrMemRef:$q_norm,
+      Hip_TensorOrMemRef:$k_norm,
+      Hip_TensorOrMemRef:$cos_cache, Hip_TensorOrMemRef:$sin_cache,
+      Hip_TensorOrMemRef:$position_ids, Hip_TensorOrMemRef:$selector_cache,
+      Hip_TensorOrMemRef:$host_past_length, Hip_TensorOrMemRef:$output,
+      Hip_TensorOrMemRef:$present_key, Hip_TensorOrMemRef:$present_value,
+      Hip_TensorOrMemRef:$present_selector_cache);
+  let extraClassDeclaration = [{
+    ::mlir::Value generateOpStateInit(::mlir::OpBuilder &builder,
+        ::mlir::Location loc, ::mlir::Value statePtr, int32_t slot) {
+      return ::mlir::hip::emitOpStateConstruct(builder, loc, statePtr, slot,
+          "hipdnn_ep_op_state_construct_llama_qsa_gqa", {});
+    }
+  }];
+  let hasVerifier = 1;
+}
+
 // ===== hipDNN Graph Outlining + Execution ====================================
 
 def Hip_YieldOp : Hip_Op<"yield", [Pure, Terminator,

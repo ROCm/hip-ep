@@ -137,3 +137,47 @@ def test_full_reserve_required_before_generator_allocation():
     with pytest.raises(AssertionError, match="full reserve"):
         instance.generate("fixture", 1)
     assert not gen.prompt
+
+
+@pytest.mark.parametrize("vocab,eos", [(248320, 248046), (128256, 128009)])
+def test_profile_specific_vocabulary_and_native_eos(monkeypatch, vocab, eos):
+    monkeypatch.setattr(driver, "SPEC", dict(vocab=vocab))
+    instance, gen = engine([vocab - 1, eos])
+    instance.eos = {eos}
+    gen.is_done = lambda: bool(gen.tokens) and gen.tokens[-1] == eos
+    gen.omit_terminal_eos = True
+    gen.get_output = lambda name: np.zeros((1, 1, vocab), np.float16)
+    row = instance.generate("fixture", 3)
+    assert row["output_token_ids"] == [vocab - 1, eos]
+    assert row["stopped_on_eos"] and not row["hit_token_cap"]
+    assert row["decode_model_forwards"] == gen.forwards == 1
+
+
+def test_decoder_only_amd_release_keeps_graph_and_source_config(tmp_path, monkeypatch):
+    import json
+
+    source = tmp_path / "source"
+    source.mkdir()
+    original = source / "Original"
+    original.mkdir()
+    graph = original / "model.onnx"
+    graph.write_bytes(b"immutable released graph")
+    config = dict(
+        model=dict(
+            context_length=131072,
+            decoder=dict(session_options=dict(provider_options=[dict(dml={})])),
+        ),
+        search=dict(do_sample=True),
+    )
+    config_path = original / "genai_config.json"
+    config_path.write_text(json.dumps(config))
+    frozen = config_path.read_bytes()
+    monkeypatch.setitem(driver.prepare_model.__globals__, "MODELS", source)
+    destination = tmp_path / "run-model"
+    routed = driver.prepare_model("Original", destination, 65536, tmp_path / "install")
+    assert (destination / "model.onnx").read_bytes() == graph.read_bytes()
+    assert config_path.read_bytes() == frozen
+    session = routed["model"]["decoder"]["session_options"]
+    assert session["session.disable_cpu_ep_fallback"] == "1"
+    assert list(session["provider_options"][0]) == ["AMDGPU"]
+    assert routed["model"]["context_length"] == 65536

@@ -14,7 +14,7 @@ results remain revision-specific records.
 | OLMo 3–7B / Four | No matching release found in AMD's public model inventory | Skipped at the user's instruction; AMD OLMo 1B is a different model |
 | Qwen 3.8–27B / Four | `amd/Qwen3.8-27B_gpuep_1.0_gpu_128` at `9b37cf56a001720ba7ce98ff80ea651b02e5931b` | CPU derivative verified; native OGA qualification pending |
 | Qwen 3.8–27B / Eight | Same immutable AMD Qwen release | Native OGA qualified on the preceding main-derived build; fresh timing required below |
-| Llama 3.1–8B Instruct / Eight | `amd/Llama-3.1-8B-Instruct-awq-g128-int4-onnx-directml` at `adcb28bae3b6e517849539595785e1d5d542a2a0` | Metadata/graph verified; native QSA cache bridge and qualification pending |
+| Llama 3.1–8B Instruct / Eight | `amd/Llama-3.1-8B-Instruct-awq-g128-int4-onnx-directml` at `adcb28bae3b6e517849539595785e1d5d542a2a0` | AMD files and 24 serialized BF16 tensors verified; native cache bridge built; 799 compiler tests passed, GPU qualification pending |
 
 Main was fetched again on 2026-12-01 and resolved to
 `87b8738c7abd36a0ea297bf4a7fcb7894f6cfd63`. It includes grouped GEMVs and

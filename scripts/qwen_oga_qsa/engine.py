@@ -21,6 +21,8 @@ from protocol import (
     MODELS,
     DEV,
     CORE,
+    SPEC,
+    PROFILE,
     GENAI,
     MEMORY_COUNTER,
     MEMORY_SCOPE,
@@ -58,24 +60,26 @@ class Engine:
         sys.path.insert(0, str(ROOT / "tools/turboquant/benchmark"))
         from windows_memory import Memory
 
-        self.memory = Memory(WORK, self.hip, self.ep)
+        assert MEMORY_COUNTER.parent.name == "build"
+        self.memory = Memory(MEMORY_COUNTER.parent.parent, self.hip, self.ep)
         self.og = load_oga()
         config = prepare_model(variant, directory / "model", capacity, install)
         self.eos = set(config["model"]["eos_token_id"])
         export = load(MODELS / "export.json")
         source = MODELS / variant
         expected = (
-            export["release_files"]["text.onnx"]["sha256"]
+            export["release_files"][SPEC["filename"]]["sha256"]
             if variant == "Original"
             else export["derivative_graph_sha256"]
         )
-        assert sha(source / "text.onnx") == expected
+        assert sha(source / SPEC["filename"]) == expected
         if variant != "Original":
             assert sha(source / "qsa.selectors.bin") == export["selector_data_sha256"]
-        assert config["model"]["type"] == "qwen3_5"
+        assert config["model"]["type"] == SPEC["model_type"]
         assert not config["model"]["decoder"].get("pipeline")
         self.receipt = dict(
             state="loading",
+            profile=PROFILE,
             variant=variant,
             execution_stack="native_oga_amd_release",
             model=export["model"],
@@ -109,7 +113,7 @@ class Engine:
             environment={
                 k: v
                 for k, v in os.environ.items()
-                if k.startswith(("HIPDNN_", "OMP_", "OPENBLAS_", "AMDGPU_"))
+                if k.startswith(("HIPDNN_", "OMP_", "OPENBLAS_", "AMDGPU_", "ORT_"))
             },
             power=power(),
         )
@@ -180,7 +184,7 @@ class Engine:
         assert self.hip.hipDeviceSynchronize() == 0
 
     def audit(self, enabled, reset=False):
-        function = self.kernels.hip_qwen_qsa_audit
+        function = getattr(self.kernels, "hip_" + SPEC["model"] + "_qsa_audit")
         function.argtypes = [c.c_int, c.c_int, c.POINTER(c.c_uint64)]
         function.restype = None
         values = (c.c_uint64 * 4)()
@@ -215,7 +219,7 @@ class Engine:
         # GetOutput is a passive read. GetLogits after sampling could execute a
         # pending model token and would invalidate generation/timing semantics.
         output = self.np.asarray(generator.get_output("logits"))
-        assert output.shape == (1, 1, 248320), output.shape
+        assert output.shape == (1, 1, SPEC["vocab"]), output.shape
         assert self.np.isfinite(output).all(), "Non-finite native OGA logits"
         return output.reshape(-1).astype(self.np.float32).copy()
 
@@ -252,6 +256,10 @@ class Engine:
             prompt_tokens=len(tokens),
             generated_tokens=128,
             decode_model_forwards=127,
+            source_derived_decode_session_run_calls=128
+            if SPEC["model"] == "qwen" and self.variant == "Original"
+            else 127,
+            physical_run_count_scope="Derived from pinned native GenAI recurrent-capture fixup; no HIP-EP graph replay assumed",
             generator_generate_next_token_calls=128,
             prompt_token_ids_sha256=hashlib.sha256(
                 tokens.astype("<i4").tobytes()
@@ -311,7 +319,7 @@ class Engine:
             )
             gen.generate_next_token()
             values = np.asarray(gen.get_next_tokens()).reshape(-1)
-            assert len(values) == 1 and 0 <= int(values[0]) < 248320
+            assert len(values) == 1 and 0 <= int(values[0]) < SPEC["vocab"]
             tokens.append(int(values[0]))
             if index % 64 == 0 or tokens[-1] in self.eos or index + 1 == limit:
                 self.logits(gen)

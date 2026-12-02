@@ -13,6 +13,7 @@ from protocol import (
     ROOT,
     WORK,
     MODELS,
+    SPEC,
     load,
     save,
     sha,
@@ -27,7 +28,9 @@ def main():
     import numpy as np
 
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--variant", choices=["Original", "Eight"], required=True)
+    parser.add_argument(
+        "--variant", choices=["Original", "Four", "Eight"], required=True
+    )
     parser.add_argument(
         "--kind", choices=["perf", "pilot", "quality", "capacity"], required=True
     )
@@ -137,7 +140,7 @@ def main():
             memory=engine.memory.read(),
         )
         assert (report["capacity_control"]["dispatch"]["pruned_query_rows"] > 0) == (
-            args.variant == "Eight"
+            args.variant != "Original"
         )
         del gen
         save(receipt, report)
@@ -225,9 +228,9 @@ def main():
                     row["pruning_exposure"]["prefill_query_positions"]
                     + row["pruning_exposure"]["decode_forward_query_positions"]
                 )
-                assert (
-                    row["dispatch_counts"]["pruned_query_rows"] == expected_pruning * 8
-                )
+                assert row["dispatch_counts"][
+                    "pruned_query_rows"
+                ] == expected_pruning * len(SPEC["layers"])
                 stages[stage] = row
             prediction = extract(stages["final"]["text"].strip())
             row = dict(
@@ -259,7 +262,7 @@ def main():
             Path(__file__).with_name("protocol.py"),
         ]
     }, "Execution source changed while resident"
-    assert identity["graph_sha256"] == sha(MODELS / args.variant / "text.onnx")
+    assert identity["graph_sha256"] == sha(MODELS / args.variant / SPEC["filename"])
     report.update(
         state="complete", finished_unix=time.time(), memory=engine.memory.read()
     )

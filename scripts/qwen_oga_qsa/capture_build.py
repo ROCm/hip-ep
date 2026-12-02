@@ -112,7 +112,7 @@ def main():
             ref=alignment["genai_ref"],
             additional_patches=[],
             qsa_patch_applied=False,
-            decoder="MultiModalLanguageModel/DecoderState, existing native IndexerCache",
+            decoder="Native GenAI Model/Generator and released-model decoder/cache managers; existing per-Generator IndexerCache",
         ),
         platform=platform.platform(),
         python=sys.version,

@@ -5,6 +5,7 @@
 #ifndef HIP_EP_LLAMA_QSA_H
 #define HIP_EP_LLAMA_QSA_H
 #include "hip_qsa.h"
+#include <stdint.h>
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -16,6 +17,11 @@ HIP_KERNEL_API int hip_llama_qsa_features(void *stream, void *projected,
     const void *q_norm, const void *pool_k_norm,
     const void *cos, const void *sin, void *queries, void *pool, void *tail,
     int B, int S, int past, int capacity_groups);
+HIP_KERNEL_API int hip_llama_oga_qsa_features_append(void *stream, void *projected,
+    const void *q_norm, const void *pool_k_norm,
+    const void *cos, const void *sin, void *queries, void *pool, void *tail,
+    int B, int S, int past, int capacity_groups);
+HIP_KERNEL_API void hip_llama_qsa_audit(int enabled, int reset, uint64_t *values);
 HIP_KERNEL_API int hip_llama_qsa_pack_kv(void *stream, const void *key,
     const void *value, void *cache_key, void *cache_value, int B, int S, int past, int C);
 HIP_KERNEL_API int hip_llama_qsa_select(void *stream, const void *queries,

@@ -4,7 +4,12 @@ Licensed under the MIT License.
 -->
 # Qwen Eight through native OGA
 
-This branch merges HIP-EP main
+The next [AMD-export matrix](MATRIX.md) is being prepared on merged main
+`87b8738c7abd36a0ea297bf4a7fcb7894f6cfd63`: fresh Qwen Four/Eight and Llama
+Eight performance first, then shared CoT. OLMo 3–7B is skipped without a matching
+AMD export. Its new-build GPU qualification and measurements are pending.
+
+The completed Qwen-only campaign below used HIP-EP main
 `fb920e3822f7782c630ab45ebf8ff6ca53f528f5`. Its isolated build, qualification,
 paired 16K/32K/65,408 performance and shared 30-case CoT are complete and audited.
 CoT scored **19/30 Original versus 15/30 Eight** (four losses, no gains).
@@ -15,8 +20,9 @@ and are not current-main controls. Main's
 `.github/workflows/windows-deps.yml` and `cmake/deps.txt` govern dependency versions:
 ORT 1.31.0, the `pschlan-amd/onnxruntime-genai` v0.19.0 branch resolved at
 `5431cbd3129c60a882a1e19c942159735f10d287` with no additional PRs,
-its current LLVM pin and ROCm 7.16 Windows package. Only Qwen Eight uses native
-OGA here; other model paths remain historical direct-ORT implementations.
+its current LLVM pin and ROCm 7.16 Windows package. Only Qwen Eight was qualified for native OGA on that preceding build; the
+new matrix has separate qualification and does not reuse historical direct-ORT
+Original controls.
 
 This path uses actual GenAI `Model` and `Generator` with the AMD released
 `amd/Qwen3.8-27B_gpuep_1.0_gpu_128` model at revision

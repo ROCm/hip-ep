@@ -9,7 +9,7 @@ import gc
 from pathlib import Path
 import time
 
-from protocol import save, sha
+from protocol import save, sha, SPEC
 from engine import Engine
 
 
@@ -17,7 +17,9 @@ def main():
     import numpy as np
 
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--variant", choices=["Original", "Eight"], required=True)
+    parser.add_argument(
+        "--variant", choices=["Original", "Four", "Eight"], required=True
+    )
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=False)
@@ -142,7 +144,7 @@ def main():
 
     # Exercise native EOS interpretation, independently of semantic quality.
     gen = fresh([tokens[:16]])
-    forced = np.full((1, 248320), -1000, dtype=np.float32)
+    forced = np.full((1, SPEC["vocab"]), -1000, dtype=np.float32)
     forced[0, min(engine.eos)] = 1000
     gen.set_logits(forced)
     gen.generate_next_token()
@@ -156,9 +158,9 @@ def main():
     engine.sync()
     result["dispatch_counts"] = engine.audit(False)
     assert (result["dispatch_counts"]["pruned_query_rows"] > 0) == (
-        args.variant == "Eight"
+        args.variant != "Original"
     )
-    if args.variant == "Eight":
+    if args.variant != "Original":
         assert result["dispatch_counts"]["multi_token_append_calls"] > 0
     np.savez(args.output / "control-logits.npz", **tensors)
     result.update(

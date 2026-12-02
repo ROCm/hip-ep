@@ -12,7 +12,7 @@ import ml_dtypes
 import numpy as np
 import onnx
 
-from protocol import CORE, DEV, INSTALL, MODELS, WORK, load, save, sha
+from protocol import CORE, DEV, INSTALL, MODELS, WORK, SPEC, load, save, sha
 
 BF = ml_dtypes.bfloat16
 
@@ -20,14 +20,20 @@ BF = ml_dtypes.bfloat16
 def norm(value, weight):
     floating = value.astype(np.float32)
     inverse = 1 / np.sqrt(np.mean(floating * floating, axis=-1, keepdims=True) + 1e-6)
-    return (floating * inverse * (1 + weight.astype(np.float32))).astype(BF)
+    return (
+        floating
+        * inverse
+        * ((1 if SPEC["model"] == "qwen" else 0) + weight.astype(np.float32))
+    ).astype(BF)
 
 
 def rotate(value, cos, sin):
+    width = 64 if SPEC["model"] == "qwen" else 128
     result = value.copy()
-    first = value[..., :64].astype(np.float32)
-    swapped = np.concatenate([-first[..., 32:], first[..., :32]], axis=-1)
-    result[..., :64] = (first * cos + swapped * sin).astype(BF)
+    first = value[..., :width].astype(np.float32)
+    half = width // 2
+    swapped = np.concatenate([-first[..., half:], first[..., :half]], axis=-1)
+    result[..., :width] = (first * cos + swapped * sin).astype(BF)
     return result
 
 
@@ -136,25 +142,31 @@ def main():
 
     export = load(MODELS / "export.json")
     assert (
-        sha(MODELS / "Original/text.onnx")
-        == export["release_files"]["text.onnx"]["sha256"]
+        sha(MODELS / "Original" / SPEC["filename"])
+        == export["release_files"][SPEC["filename"]]["sha256"]
     )
-    payload = (MODELS / "Eight/qsa.selectors.bin").read_bytes()
+    payload = (MODELS / SPEC["variant"] / "qsa.selectors.bin").read_bytes()
     assert hashlib.sha256(payload).hexdigest() == export["selector_data_sha256"]
     weights = {}
     for name, spec in export["selector_tensors"].items():
         raw = payload[spec["offset"] : spec["offset"] + spec["bytes"]]
         assert hashlib.sha256(raw).hexdigest() == spec["sha256"]
         weights[name] = np.frombuffer(raw, dtype=BF).reshape(spec["shape"])
-    graph = onnx.load(MODELS / "Original/text.onnx", load_external_data=False)
+    graph = onnx.load(MODELS / "Original" / SPEC["filename"], load_external_data=False)
     tables = {}
     for kind in ["cos", "sin"]:
-        tensor = next(
-            t
-            for t in graph.graph.initializer
-            if t.name == f"model.rotary_emb.{kind}_cache"
-        )
-        tables[kind] = rope_table(tensor, MODELS / "Original")
+        if SPEC["model"] == "qwen":
+            tensor = next(
+                t
+                for t in graph.graph.initializer
+                if t.name == f"model.rotary_emb.{kind}_cache"
+            )
+            tables[kind] = rope_table(tensor, MODELS / "Original")
+        else:
+            spec = export["selector_rope_tables"][kind + "_cache"]
+            raw = payload[spec["offset"] : spec["offset"] + spec["bytes"]]
+            assert hashlib.sha256(raw).hexdigest() == spec["sha256"]
+            tables[kind] = np.frombuffer(raw, dtype="<f4").reshape(65536, 64).copy()
     cos, sin = [Device(tables[k]) for k in ["cos", "sin"]]
     rng = np.random.default_rng(20261130)
     result = dict(
@@ -162,6 +174,7 @@ def main():
         rows=[],
         projection_rows=[],
         causal_ranking_rows=[],
+        attention_rows=[],
         kernel_sha256=sha(dllpath),
         hip_sha256=sha(CORE / "bin/amdhip64_7.dll"),
         actual_hip_runtime_version=version.value,
@@ -172,16 +185,20 @@ def main():
     path = WORK / "append-validation.json"
     save(path, result)
     for layer in export["layers"]:
-        hidden = rng.standard_normal((1, 1, 5120), dtype=np.float32).astype(np.float16)
+        hidden = rng.standard_normal((1, 1, SPEC["hidden"]), dtype=np.float32).astype(
+            np.float16
+        )
         projection = weights[f"selectors.{layer}.projection.weight"]
         inputs = [
             Device(hidden),
             Device(projection),
-            Device(np.zeros((3, 1, 1), np.int64)),
+            Device(
+                np.zeros((3, 1, 1) if SPEC["model"] == "qwen" else (1, 1), np.int64)
+            ),
             Device(np.empty((1, 1, 640), BF)),
             Device(np.zeros(1, np.int32)),
         ]
-        call("hip_qwen_qsa_project_decode", inputs, [1, 0])
+        call("hip_" + SPEC["model"] + "_qsa_project_decode", inputs, [1, 0])
         expected = (
             hidden.astype(BF).astype(np.float32) @ projection.astype(np.float32).T
         ).astype(BF)
@@ -192,14 +209,18 @@ def main():
             tensor.close()
         norms = [
             weights[f"selectors.{layer}.{name}.weight"]
-            for name in ["q_norm", "token_k_norm", "pool_k_norm"]
+            for name in (
+                ["q_norm", "token_k_norm", "pool_k_norm"]
+                if SPEC["model"] == "qwen"
+                else ["q_norm", "k_norm"]
+            )
         ]
         gpu_norms = [Device(x) for x in norms]
         for capacity, length, prefixes in [
             (62473, 2071, [1, 2, 3, 4, 2048, 2049, 2050, 2051]),
             (65536, 65535, [65517, 65518, 65519, 65520]),
         ]:
-            if length > 2071 and layer != 3:
+            if length > 2071 and layer != export["layers"][0]:
                 continue
             raw = rng.standard_normal((1, length, 640), dtype=np.float32).astype(BF)
             projected = Device(raw)
@@ -212,7 +233,7 @@ def main():
             )
             queries = Device(np.empty((1, length, 512), BF))
             call(
-                "hip_qwen_qsa_features",
+                "hip_" + SPEC["model"] + "_qsa_features",
                 [projected, *gpu_norms, cos, sin, queries, reference_pool, tail],
                 [1, length, 0, (capacity + 3) // 4],
             )
@@ -221,7 +242,18 @@ def main():
                 queries.get(),
                 projected.get(),
             )
-            keys = norm(raw[..., 512:], norms[1])
+            keys = (
+                norm(raw[..., 512:], norms[1])
+                if SPEC["model"] == "qwen"
+                else raw[..., 512:]
+            )
+            query = norm(raw[..., :512].reshape(1, length, 4, 128), norms[0])
+            query_cos = np.concatenate([tables["cos"][:length]] * 2, -1)[None, :, None]
+            query_sin = np.concatenate([tables["sin"][:length]] * 2, -1)[None, :, None]
+            query_error = relative(
+                actual_q.reshape(1, length, 4, 128), rotate(query, query_cos, query_sin)
+            )
+            assert query_error < 0.002, query_error
             groups = length // 4
             pooled = (
                 keys[:, : groups * 4]
@@ -230,7 +262,7 @@ def main():
                 .mean(2)
                 .astype(BF)
             )
-            pooled = norm(pooled, norms[2])
+            pooled = norm(pooled, norms[-1])
             tc = np.concatenate([tables["cos"][: groups * 4 : 4]] * 2, -1)[None]
             ts = np.concatenate([tables["sin"][: groups * 4 : 4]] * 2, -1)[None]
             oracle_error = relative(actual_pool[:, :groups], rotate(pooled, tc, ts))
@@ -245,7 +277,7 @@ def main():
                     Device(np.empty((1, 1, 513), np.int32)),
                 ]
                 call(
-                    "hip_qwen_qsa_select",
+                    "hip_" + SPEC["model"] + "_qsa_select",
                     [queries, *ranking],
                     [1, length, 0, position, 1, (capacity + 3) // 4],
                 )
@@ -283,7 +315,7 @@ def main():
                     Device(np.empty((1, prefix, 512), BF)),
                 )
                 call(
-                    "hip_qwen_qsa_features",
+                    "hip_" + SPEC["model"] + "_qsa_features",
                     [initial, *gpu_norms, cos, sin, initial_q, state, state_tail],
                     [1, prefix, 0, (capacity + 3) // 4],
                 )
@@ -292,7 +324,7 @@ def main():
                     Device(np.empty((1, count, 512), BF)),
                 )
                 call(
-                    "hip_qwen_oga_qsa_features_append",
+                    "hip_" + SPEC["model"] + "_oga_qsa_features_append",
                     [chunk, *gpu_norms, cos, sin, chunk_q, state, state_tail],
                     [1, count, prefix, (capacity + 3) // 4],
                 )
@@ -324,6 +356,7 @@ def main():
                         tail_rows=end % 4,
                         bit_exact_gpu_append=True,
                         pooled_cpu_relative_rms=oracle_error,
+                        query_cpu_relative_rms=query_error,
                     )
                 )
                 save(path, result)
@@ -332,6 +365,79 @@ def main():
             for tensor in [projected, reference_pool, queries]:
                 tensor.close()
         for tensor in gpu_norms:
+            tensor.close()
+    # Independent FP64 reference for selected main attention, including the
+    # first pruning position and a poisoned causal tail near cache capacity.
+    q_heads, kv_heads, head_size = (
+        (24, 4, 256) if SPEC["model"] == "qwen" else (32, 8, 128)
+    )
+    for position in [0, 7, 2051, 2052, 4095, 65534]:
+        capacity = min(position + 3, 65536)
+        historical = position // 4
+        chosen = np.sort(
+            rng.choice(historical, size=min(historical, 512), replace=False)
+        ).astype(np.int32)
+        ids = np.concatenate([chosen, np.asarray([historical], np.int32)])
+        selected = np.full((1, 1, 513), -1, np.int32)
+        selected[0, 0, : len(ids)] = ids
+        query = (
+            rng.standard_normal((1, 1, q_heads * head_size), dtype=np.float32) * 0.2
+        ).astype(np.float16)
+        key = (
+            rng.standard_normal((1, kv_heads, capacity, head_size), dtype=np.float32)
+            * 0.2
+        ).astype(np.float16)
+        value = (rng.standard_normal(key.shape, dtype=np.float32) * 0.2).astype(
+            np.float16
+        )
+        key[:, :, position + 1 :] = np.nan
+        value[:, :, position + 1 :] = np.nan
+        pointers = [
+            Device(query),
+            Device(key),
+            Device(value),
+            Device(selected),
+            Device(np.empty((1, 1, q_heads, 16, head_size), np.float32)),
+            Device(np.empty((1, 1, q_heads, 16, 2), np.float32)),
+            Device(np.empty_like(query)),
+        ]
+        call(
+            "hip_" + SPEC["model"] + "_qsa_attend",
+            pointers,
+            [1, 1, position, 0, 1, capacity],
+        )
+        count = min(historical, 512) * 4 + position % 4 + 1
+        addresses = (ids[:, None] * 4 + np.arange(4)[None]).reshape(-1)[:count]
+        keys = np.repeat(
+            key[0][:, addresses].astype(np.float64), q_heads // kv_heads, axis=0
+        )
+        values = np.repeat(
+            value[0][:, addresses].astype(np.float64), q_heads // kv_heads, axis=0
+        )
+        logits = np.einsum(
+            "hd,hkd->hk", query.reshape(q_heads, head_size).astype(np.float64), keys
+        ) / np.sqrt(head_size)
+        probabilities = np.exp(logits - logits.max(-1, keepdims=True))
+        probabilities /= probabilities.sum(-1, keepdims=True)
+        expected = (
+            np.einsum("hk,hkd->hd", probabilities, values)
+            .reshape(query.shape)
+            .astype(np.float16)
+        )
+        actual = pointers[-1].get()
+        error = relative(actual, expected)
+        assert np.isfinite(actual).all() and error <= 0.003, (position, error)
+        result["attention_rows"].append(
+            dict(
+                position=position,
+                capacity=capacity,
+                selected_tokens=count,
+                fp64_reference_relative_rms=error,
+                causal_future_poisoned=True,
+            )
+        )
+        save(path, result)
+        for tensor in pointers:
             tensor.close()
     assert hip.hipDeviceSynchronize() == 0
     result["state"] = "passed"

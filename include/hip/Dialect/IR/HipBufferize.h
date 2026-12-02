@@ -146,6 +146,8 @@ registerHipBufferizableOpInterfaceModels(DialectRegistry &registry) {
         *ctx);
     LlamaQsaGqaOp::attachInterface<HipDstBufferizableModel<LlamaQsaGqaOp>>(
         *ctx);
+    LlamaOgaQsaGqaOp::attachInterface<
+        HipDstBufferizableModel<LlamaOgaQsaGqaOp>>(*ctx);
     CastOp::attachInterface<HipDstBufferizableModel<CastOp>>(*ctx);
     SigmoidOp::attachInterface<HipDstBufferizableModel<SigmoidOp>>(*ctx);
     TanhOp::attachInterface<HipDstBufferizableModel<TanhOp>>(*ctx);

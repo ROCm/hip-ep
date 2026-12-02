@@ -21,8 +21,41 @@ GENAI = Path(
 )
 DEV = CORE = Path(os.environ.get("QSA_OGA_ROCM_ROOT", WORK / "deps/therock/rocm"))
 SEALED = ROOT / "_local/common-longbench"
-MEMORY_COUNTER = WORK / "build/windows_memory_counter.dll"
-LAYERS = [3, 7, 23, 27, 31, 35, 39, 63]
+MEMORY_COUNTER = Path(
+    os.environ.get("QSA_OGA_MEMORY_COUNTER", WORK / "build/windows_memory_counter.dll")
+)
+PROFILE = os.environ.get("QSA_OGA_PROFILE", "qwen-eight")
+PROFILES = {
+    "qwen-four": dict(
+        model="qwen",
+        variant="Four",
+        filename="text.onnx",
+        model_type="qwen3_5",
+        vocab=248320,
+        hidden=5120,
+        layers=[27, 31, 35, 39],
+    ),
+    "qwen-eight": dict(
+        model="qwen",
+        variant="Eight",
+        filename="text.onnx",
+        model_type="qwen3_5",
+        vocab=248320,
+        hidden=5120,
+        layers=[3, 7, 23, 27, 31, 35, 39, 63],
+    ),
+    "llama-eight": dict(
+        model="llama",
+        variant="Eight",
+        filename="model.onnx",
+        model_type="llama",
+        vocab=128256,
+        hidden=4096,
+        layers=[12, 17, 18, 19, 23, 26, 28, 29],
+    ),
+}
+SPEC = PROFILES[PROFILE]
+LAYERS = SPEC["layers"]
 MEMORY_SCOPE = (
     "Live requested HIP device plus mapped-host allocation bytes through the "
     "measured EP DLL's hipMalloc/hipHostMalloc/hipFree/hipHostFree imports, "
@@ -132,13 +165,26 @@ def load_oga():
     return og
 
 
+def native_template():
+    directory = MODELS / "Original"
+    path = directory / "chat_template.jinja"
+    return (
+        path.read_text(encoding="utf-8")
+        if path.exists()
+        else load(directory / "tokenizer_config.json")["chat_template"]
+    )
+
+
 def native_wrapper(tokenizer, text):
-    template = (MODELS / "Original/chat_template.jinja").read_text(encoding="utf-8")
+    template = native_template()
     # GenAI 0.19 has no arbitrary template-kwargs argument. This sets the sealed
     # thinking-disabled option while leaving the released Jinja file immutable.
     return tokenizer.apply_chat_template(
         json.dumps([dict(role="user", content=text)], ensure_ascii=False),
-        template_str="{% set enable_thinking = false %}" + template,
+        template_str=(
+            "{% set enable_thinking = false %}" if SPEC["model"] == "qwen" else ""
+        )
+        + template,
         add_generation_prompt=True,
     )
 
@@ -156,7 +202,7 @@ def prepare_model(variant, directory, capacity, install=INSTALL):
         max_length=capacity, min_length=0, past_present_share_buffer=True
     )
     assert "chunk_size" not in config["search"]
-    for name in ["embedding", "decoder"]:
+    for name in [n for n in ["embedding", "decoder"] if n in config["model"]]:
         session = config["model"][name]["session_options"]
         session["provider_options"] = [
             {

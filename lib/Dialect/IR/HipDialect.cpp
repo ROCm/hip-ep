@@ -4567,7 +4567,8 @@ void LlamaQsaGqaOp::getEffects(
   emitDpsMemoryEffects(getDpsInputOperands(), getDpsInitsMutable(), effects);
 }
 
-LogicalResult LlamaQsaGqaOp::verify() {
+namespace {
+template <typename Op> LogicalResult verifyLlamaQsaGeometry(Op op) {
   auto type = [](Value value) { return dyn_cast<ShapedType>(value.getType()); };
   auto check = [&](Value value, ArrayRef<int64_t> shape, Type element) {
     auto t = type(value);
@@ -4582,31 +4583,32 @@ LogicalResult LlamaQsaGqaOp::verify() {
   auto compatible = [](int64_t a, int64_t b) {
     return ShapedType::isDynamic(a) || ShapedType::isDynamic(b) || a == b;
   };
-  auto f16 = Float16Type::get(getContext());
-  auto bf16 = BFloat16Type::get(getContext());
-  auto f32 = Float32Type::get(getContext());
-  auto i32 = IntegerType::get(getContext(), 32);
-  auto i64 = IntegerType::get(getContext(), 64);
-  if (!check(getQuery(), {-1, -1, 4096}, f16))
-    return emitOpError(
+  auto f16 = Float16Type::get(op.getContext());
+  auto bf16 = BFloat16Type::get(op.getContext());
+  auto f32 = Float32Type::get(op.getContext());
+  auto i32 = IntegerType::get(op.getContext(), 32);
+  auto i64 = IntegerType::get(op.getContext(), 64);
+  if (!check(op.getQuery(), {-1, -1, 4096}, f16))
+    return op.emitOpError(
         "requires FP16 [B,S,4096] query (32 heads of width 128)");
-  auto query = type(getQuery());
+  auto query = type(op.getQuery());
   int64_t batch = query.getDimSize(0), sequence = query.getDimSize(1);
   if ((!ShapedType::isDynamic(batch) && (batch != 1)) ||
       (!ShapedType::isDynamic(sequence) && sequence < 1))
-    return emitOpError("requires positive sequence length and batch one");
+    return op.emitOpError("requires positive sequence length and batch one");
   auto matchesQuery = [&](Value value, int64_t width) {
     return check(value, {-1, -1, width}, f16) &&
            compatible(type(value).getDimSize(0), batch) &&
            compatible(type(value).getDimSize(1), sequence);
   };
-  if (!matchesQuery(getKey(), 1024) || !matchesQuery(getValue(), 1024) ||
-      !matchesQuery(getHidden(), 4096) || !matchesQuery(getOutput(), 4096))
-    return emitOpError("requires matching B/S, KV width 1024, hidden width "
-                       "4096 and output width 4096");
-  if (!check(getPastKey(), {-1, 8, -1, -1}, f16))
-    return emitOpError("requires FP16 [B,8,C,128] KV buffers");
-  auto cache = type(getPastKey());
+  if (!matchesQuery(op.getKey(), 1024) || !matchesQuery(op.getValue(), 1024) ||
+      !matchesQuery(op.getHidden(), 4096) ||
+      !matchesQuery(op.getOutput(), 4096))
+    return op.emitOpError("requires matching B/S, KV width 1024, hidden width "
+                          "4096 and output width 4096");
+  if (!check(op.getPastKey(), {-1, 8, -1, -1}, f16))
+    return op.emitOpError("requires FP16 [B,8,C,128] KV buffers");
+  auto cache = type(op.getPastKey());
   int64_t capacity = cache.getDimSize(2), width = cache.getDimSize(3);
   if ((!ShapedType::isDynamic(capacity) &&
        (capacity < 1 || capacity > 65536)) ||
@@ -4614,30 +4616,79 @@ LogicalResult LlamaQsaGqaOp::verify() {
       !compatible(cache.getDimSize(0), batch) ||
       (!ShapedType::isDynamic(sequence) && !ShapedType::isDynamic(capacity) &&
        sequence > capacity))
-    return emitOpError("requires capacity through 65536 and KV width 128 "
-                       "(checked at runtime when dynamic)");
-  for (Value value : {getPastValue(), getPresentKey(), getPresentValue()}) {
+    return op.emitOpError("requires capacity through 65536 and KV width 128 "
+                          "(checked at runtime when dynamic)");
+  for (Value value :
+       {op.getPastValue(), op.getPresentKey(), op.getPresentValue()}) {
     if (!check(value, {-1, 8, -1, -1}, f16))
-      return emitOpError("requires matching FP16 KV buffers");
+      return op.emitOpError("requires matching FP16 KV buffers");
     for (int dimension = 0; dimension < 4; ++dimension)
       if (!compatible(type(value).getDimSize(dimension),
                       cache.getDimSize(dimension)))
-        return emitOpError("requires matching KV buffer shapes");
+        return op.emitOpError("requires matching KV buffer shapes");
   }
-  if (!check(getProjection(), {640, 4096}, bf16) ||
-      !check(getQNorm(), {128}, bf16) || !check(getKNorm(), {128}, bf16) ||
-      !check(getCosCache(), {65536, 64}, f32) ||
-      !check(getSinCache(), {65536, 64}, f32))
-    return emitOpError("requires frozen BF16 Llama projection/two norms and "
-                       "FP32 full-RoPE tables");
-  if (!check(getSeqlensK(), {-1}, i32) ||
-      !compatible(type(getSeqlensK()).getDimSize(0), batch) ||
-      !check(getTotalSeqLen(), {}, i32) ||
-      !check(getPositionIds(), {-1, -1}, i64) ||
-      !compatible(type(getPositionIds()).getDimSize(0), batch) ||
-      !compatible(type(getPositionIds()).getDimSize(1), sequence))
-    return emitOpError(
+  if (!check(op.getProjection(), {640, 4096}, bf16) ||
+      !check(op.getQNorm(), {128}, bf16) ||
+      !check(op.getKNorm(), {128}, bf16) ||
+      !check(op.getCosCache(), {65536, 64}, f32) ||
+      !check(op.getSinCache(), {65536, 64}, f32))
+    return op.emitOpError("requires frozen BF16 Llama projection/two norms and "
+                          "FP32 full-RoPE tables");
+  if (!check(op.getSeqlensK(), {-1}, i32) ||
+      !compatible(type(op.getSeqlensK()).getDimSize(0), batch) ||
+      !check(op.getTotalSeqLen(), {}, i32) ||
+      !check(op.getPositionIds(), {-1, -1}, i64) ||
+      !compatible(type(op.getPositionIds()).getDimSize(0), batch) ||
+      !compatible(type(op.getPositionIds()).getDimSize(1), sequence))
+    return op.emitOpError(
         "requires int32 lengths and canonical int64 [B,S] text positions");
+  return success();
+}
+} // namespace
+
+LogicalResult LlamaQsaGqaOp::verify() { return verifyLlamaQsaGeometry(*this); }
+
+MutableOperandRange LlamaOgaQsaGqaOp::getDpsInitsMutable() {
+  return MutableOperandRange(*this, 17, 4);
+}
+void LlamaOgaQsaGqaOp::getEffects(
+    SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>>
+        &effects) {
+  emitDpsMemoryEffects(getDpsInputOperands(), getDpsInitsMutable(), effects);
+}
+LogicalResult LlamaOgaQsaGqaOp::verify() {
+  if (failed(verifyLlamaQsaGeometry(*this)))
+    return failure();
+  auto query = cast<ShapedType>(getQuery().getType());
+  if (!ShapedType::isDynamic(query.getDimSize(0)) && query.getDimSize(0) != 1)
+    return emitOpError("native OGA QSA currently requires batch one");
+  auto state = dyn_cast<ShapedType>(getSelectorCache().getType());
+  auto present = dyn_cast<ShapedType>(getPresentSelectorCache().getType());
+  auto length = dyn_cast<ShapedType>(getHostPastLength().getType());
+  auto cache = cast<ShapedType>(getPastKey().getType());
+  if (!state || !state.hasRank() || state.getRank() != 3 ||
+      !state.getElementType().isBF16() || state.getDimSize(2) != 128 ||
+      !present || !present.hasRank() || present.getRank() != 3 ||
+      !present.getElementType().isBF16() || present.getDimSize(2) != 128)
+    return emitOpError(
+        "requires matching BF16 [B,C,128] native selector-cache buffers");
+  auto compatible = [](int64_t a, int64_t b) {
+    return ShapedType::isDynamic(a) || ShapedType::isDynamic(b) || a == b;
+  };
+  for (int dimension = 0; dimension < 3; ++dimension)
+    if (!compatible(state.getDimSize(dimension), present.getDimSize(dimension)))
+      return emitOpError("requires matching native selector-cache shapes");
+  if (!compatible(state.getDimSize(0), query.getDimSize(0)) ||
+      !compatible(state.getDimSize(1), cache.getDimSize(2)))
+    return emitOpError("selector-cache batch/capacity must match native KV");
+  if (!ShapedType::isDynamic(state.getDimSize(1)) &&
+      state.getDimSize(1) / 4 + 4 > state.getDimSize(1))
+    return emitOpError(
+        "selector cache must hold the pooled keys and four-token tail");
+  if (!length || !length.hasRank() || length.getRank() != 1 ||
+      length.getDimSize(0) != 1 || !length.getElementType().isInteger(32))
+    return emitOpError(
+        "requires the native indexer manager's int32 [1] past length");
   return success();
 }
 

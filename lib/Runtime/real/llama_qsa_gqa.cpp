@@ -7,6 +7,7 @@
 #include "../op_state.h"
 #include "../runtime_state_internal.h"
 #include "hip_llama_qsa.h"
+#include <array>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -126,12 +127,16 @@ hipdnn_ep_op_state_construct_llama_qsa_gqa(RuntimeState *state, int32_t slot) {
   return 0;
 }
 
-extern "C" int wrap_llama_qsa_group_query_attention(
-    RuntimeState *state, int slot, void *query, void *key, void *value,
-    void *past_key, void *past_value, void *seqlens_k, void *total_seq_len,
-    void *hidden, void *projection, void *q_norm, void *pool_k_norm, void *cos,
-    void *sin, void *positions, void *output, void *present_key,
-    void *present_value, int64_t B64, int64_t S64, int64_t C64, int64_t D64) {
+static int run_llama_qsa(RuntimeState *state, int slot, void *query, void *key,
+                         void *value, void *past_key, void *past_value,
+                         void *seqlens_k, void *total_seq_len, void *hidden,
+                         void *projection, void *q_norm, void *pool_k_norm,
+                         void *cos, void *sin, void *positions, void *output,
+                         void *present_key, void *present_value, int64_t B64,
+                         int64_t S64, int64_t C64, int64_t D64,
+                         void *selector_cache, void *present_selector_cache,
+                         void *native_past, int64_t selector_capacity,
+                         bool external_cache) {
   auto failure = [state](const char *message) {
     return report_failure(state, message);
   };
@@ -141,6 +146,14 @@ extern "C" int wrap_llama_qsa_group_query_attention(
       !cos || !sin || !positions || !output || !present_key || !present_value ||
       !state->device_error_flag)
     return failure("invalid geometry or null input");
+  if (external_cache &&
+      (B64 != 1 || !selector_cache || !present_selector_cache || !native_past ||
+       selector_cache != present_selector_cache || selector_capacity != C64 ||
+       C64 / 4 + 4 > selector_capacity || selector_cache == past_key ||
+       selector_cache == past_value || present_key != past_key ||
+       present_value != past_value))
+    return failure(
+        "OGA requires native shared KV and per-Generator BF16 selector state");
   auto *qs = LlamaQsaState::get_op_state(state, slot);
   if (!qs || !qs->dense)
     return failure("missing per-node state");
@@ -169,12 +182,21 @@ extern "C" int wrap_llama_qsa_group_query_attention(
     }
   }
   int64_t past64 = length == -1 ? 0 : int64_t(length) + 1 - S;
-  if (past64 < 0 || past64 > C - S || (past64 && S != 1))
+  if (past64 < 0 || past64 > C - S || (!external_cache && past64 && S != 1))
     return failure("requires full prefill followed by one-token decode");
   int past = int(past64);
-  if (past && (qs->seen != past || qs->capacity != C || qs->batch != B ||
-               qs->keys != past_key || qs->values != past_value ||
-               present_key != past_key || present_value != past_value))
+  if (external_cache) {
+    int64_t native_length = -1;
+    if (!hipdnn_ep_read_past_sequence_length(state, stream, native_past,
+                                             &native_length) ||
+        native_length != past)
+      return failure(
+          "native OGA past length disagrees with the ordinary KV length");
+  }
+  if (!external_cache && past &&
+      (qs->seen != past || qs->capacity != C || qs->batch != B ||
+       qs->keys != past_key || qs->values != past_value ||
+       present_key != past_key || present_value != past_value))
     return failure("decode requires matching in-place cache and prior prefill "
                    "on this node");
   if (!past) {
@@ -184,15 +206,55 @@ extern "C" int wrap_llama_qsa_group_query_attention(
         prop.warpSize != 32 || std::strncmp(prop.gcnArchName, "gfx1151", 7))
       return failure("currently implemented for gfx1151 wave32 only");
   }
-  if (!qs->reserve(B, S, C))
-    return failure("workspace allocation failed");
+  // OGA uses the native per-session operator workspace. All consumers are
+  // ordered on this EP stream, and no temporary survives this operator. Keep
+  // selector history in Generator-owned memory, never in this shared slab.
+  // Legacy graphs retain their original per-node scratch allocation policy.
+  std::array<void *, 7> scratch{};
+  if (external_cache) {
+    size_t rows = size_t(B) * S, chunks = size_t(B) * (S < Chunk ? S : Chunk);
+    int splits = S == 1 ? 16 : 1;
+    std::array<size_t, 7> bytes{S == 1 ? 0 : rows * 4096 * 2,
+                                rows * 640 * 2,
+                                rows * 512 * 2,
+                                chunks * P * 4,
+                                chunks * 513 * 4,
+                                chunks * 32 * splits * 128 * 4,
+                                chunks * 32 * splits * 2 * 4};
+    std::array<size_t, 7> offsets{};
+    size_t total = 0;
+    for (size_t i = 0; i < bytes.size(); ++i) {
+      offsets[i] = total;
+      total += (bytes[i] + 255) & ~size_t(255);
+    }
+    if (hipdnn_ep_state_ensure_workspace(state, total) != 0)
+      return failure("native workspace allocation failed");
+    auto *base = static_cast<char *>(hipdnn_ep_state_get_workspace(state));
+    if (!base)
+      return failure("missing native workspace");
+    for (size_t i = 0; i < scratch.size(); ++i)
+      scratch[i] = base + offsets[i];
+  } else {
+    if (!qs->reserve(B, S, C))
+      return failure("workspace allocation failed");
+    scratch = {qs->hidden.ptr, qs->projected.ptr, qs->features.ptr,
+               qs->scores.ptr, qs->selected.ptr,  qs->partial.ptr,
+               qs->stats.ptr};
+  }
+  auto [hidden_scratch, projected, features, scores, selected, partial, stats] =
+      scratch;
+  void *pool = external_cache ? selector_cache : qs->pool.ptr;
+  void *tail = external_cache
+                   ? static_cast<void *>(static_cast<char *>(selector_cache) +
+                                         size_t(C / 4) * 128 * 2)
+                   : qs->tail.ptr;
   if (S == 1) {
     if (hip_llama_qsa_project_decode(stream, hidden, projection, positions,
-                                     qs->projected.ptr,
-                                     state->device_error_flag, B, past))
+                                     projected, state->device_error_flag, B,
+                                     past))
       return failure("selector projection launch failed");
   } else {
-    if (hip_llama_qsa_cast_hidden(stream, hidden, positions, qs->hidden.ptr,
+    if (hip_llama_qsa_cast_hidden(stream, hidden, positions, hidden_scratch,
                                   state->device_error_flag, B, S, past))
       return failure("BF16 input cast failed");
     auto handle = static_cast<hipblasLtHandle_t>(
@@ -210,14 +272,19 @@ extern "C" int wrap_llama_qsa_group_query_attention(
       return failure("GEMM workspace allocation failed");
     float alpha = 1, beta = 0;
     if (hipblasLtMatmul(handle, entry->desc, &alpha, projection, entry->a,
-                        qs->hidden.ptr, entry->b, &beta, qs->projected.ptr,
-                        entry->c, qs->projected.ptr, entry->c, &entry->algo,
-                        qs->blas.ptr, entry->workspace, stream))
+                        hidden_scratch, entry->b, &beta, projected, entry->c,
+                        projected, entry->c, &entry->algo, qs->blas.ptr,
+                        entry->workspace, stream))
       return failure("BF16 selector GEMM failed");
   }
-  if (hip_llama_qsa_features(stream, qs->projected.ptr, q_norm, pool_k_norm,
-                             cos, sin, qs->features.ptr, qs->pool.ptr,
-                             qs->tail.ptr, B, S, past, P))
+  int feature_status =
+      external_cache && past && S > 1
+          ? hip_llama_oga_qsa_features_append(stream, projected, q_norm,
+                                              pool_k_norm, cos, sin, features,
+                                              pool, tail, B, S, past, P)
+          : hip_llama_qsa_features(stream, projected, q_norm, pool_k_norm, cos,
+                                   sin, features, pool, tail, B, S, past, P);
+  if (feature_status)
     return failure("selector feature launch failed");
   if (past + S <= 2052) {
     if (hipdnn_ep_llama_qsa_dense_attention(
@@ -230,19 +297,49 @@ extern "C" int wrap_llama_qsa_group_query_attention(
       return failure("native KV append failed");
     for (int first = 0; first < S; first += Chunk) {
       int count = S - first < Chunk ? S - first : Chunk;
-      if (hip_llama_qsa_select(stream, qs->features.ptr, qs->pool.ptr,
-                               qs->scores.ptr, qs->selected.ptr, B, S, past,
-                               first, count, P) ||
+      if (hip_llama_qsa_select(stream, features, pool, scores, selected, B, S,
+                               past, first, count, P) ||
           hip_llama_qsa_attend(stream, query, present_key, present_value,
-                               qs->selected.ptr, qs->partial.ptr, qs->stats.ptr,
-                               output, B, S, past, first, count, C))
+                               selected, partial, stats, output, B, S, past,
+                               first, count, C))
         return failure("selection/attention launch failed");
     }
   }
-  qs->seen = past + S;
-  qs->capacity = C;
-  qs->batch = B;
-  qs->keys = present_key;
-  qs->values = present_value;
+  if (!external_cache) {
+    qs->seen = past + S;
+    qs->capacity = C;
+    qs->batch = B;
+    qs->keys = present_key;
+    qs->values = present_value;
+  }
   return 0;
+}
+
+extern "C" int wrap_llama_qsa_group_query_attention(
+    RuntimeState *state, int slot, void *query, void *key, void *value,
+    void *past_key, void *past_value, void *seqlens_k, void *total_seq_len,
+    void *hidden, void *projection, void *q_norm, void *pool_k_norm, void *cos,
+    void *sin, void *positions, void *output, void *present_key,
+    void *present_value, int64_t B64, int64_t S64, int64_t C64, int64_t D64) {
+  return run_llama_qsa(state, slot, query, key, value, past_key, past_value,
+                       seqlens_k, total_seq_len, hidden, projection, q_norm,
+                       pool_k_norm, cos, sin, positions, output, present_key,
+                       present_value, B64, S64, C64, D64, nullptr, nullptr,
+                       nullptr, 0, false);
+}
+
+extern "C" int wrap_llama_oga_qsa_group_query_attention(
+    RuntimeState *state, int slot, void *query, void *key, void *value,
+    void *past_key, void *past_value, void *seqlens_k, void *total_seq_len,
+    void *hidden, void *projection, void *q_norm, void *pool_k_norm, void *cos,
+    void *sin, void *positions, void *selector_cache, void *native_past,
+    void *output, void *present_key, void *present_value,
+    void *present_selector_cache, int64_t B64, int64_t S64, int64_t C64,
+    int64_t D64, int64_t selector_capacity) {
+  return run_llama_qsa(state, slot, query, key, value, past_key, past_value,
+                       seqlens_k, total_seq_len, hidden, projection, q_norm,
+                       pool_k_norm, cos, sin, positions, output, present_key,
+                       present_value, B64, S64, C64, D64, selector_cache,
+                       present_selector_cache, native_past, selector_capacity,
+                       true);
 }

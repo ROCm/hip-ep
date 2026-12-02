@@ -4,6 +4,8 @@
 #
 """Qualify the released native tokenizer/template against sealed source inputs."""
 
+import os
+
 from protocol import (
     ROOT,
     WORK,
@@ -15,10 +17,21 @@ from protocol import (
     module,
     load_oga,
     native_wrapper,
+    native_template,
+    SPEC,
 )
 
 
 def main():
+    # Every source is pinned and local; avoid background HF network/telemetry
+    # work keeping an otherwise completed CPU preparation process alive.
+    for name in [
+        "HF_HUB_OFFLINE",
+        "TRANSFORMERS_OFFLINE",
+        "HF_HUB_DISABLE_TELEMETRY",
+        "ORT_DISABLE_TELEMETRY",
+    ]:
+        os.environ[name] = "1"
     import hashlib
     import numpy as np
     from transformers import AutoTokenizer
@@ -28,23 +41,23 @@ def main():
     og = load_oga()
     tokenizer = og.Tokenizer(str(MODELS / "Original"))
     source_tokenizer = AutoTokenizer.from_pretrained(
-        SEALED / "tokenizers/qwen", local_files_only=True
+        SEALED / "tokenizers" / SPEC["model"], local_files_only=True
     )
     release_tokenizer = AutoTokenizer.from_pretrained(
         MODELS / "Original", local_files_only=True
     )
     marker = "QSA_SEALED_BODY_20261130"
-    wrapped = sealed.wrapper("qwen", source_tokenizer, marker)
+    wrapped = sealed.wrapper(SPEC["model"], source_tokenizer, marker)
     prefix, suffix = wrapped.split(marker)
     records, private = [], []
     for phase in ["pilot", "test"]:
-        for item in sealed.items("qwen", phase):
+        for item in sealed.items(SPEC["model"], phase):
             assert item["answer_template"].count("$COT$") == 1
             prompt = item["prompts"]["reasoning"]
             assert text_sha(prompt) == item["prompt_sha256"]["reasoning"]
             assert prompt.startswith(prefix) and prompt.endswith(suffix)
             body = prompt[len(prefix) : len(prompt) - len(suffix)]
-            assert sealed.wrapper("qwen", source_tokenizer, body) == prompt
+            assert sealed.wrapper(SPEC["model"], source_tokenizer, body) == prompt
             native = native_wrapper(tokenizer, body)
             expected = release_tokenizer.apply_chat_template(
                 [dict(role="user", content=body)],
@@ -109,9 +122,13 @@ def main():
             source_manifest_sha256=sha(SEALED / "data/manifest.json"),
             sealed_protocol_sha256=sha(SEALED / "protocol.json"),
             native_protocol_sha256=sha(WORK / "protocol.json"),
-            native_template_sha256=sha(MODELS / "Original/chat_template.jinja"),
+            native_template_sha256=text_sha(native_template()),
             native_tokenizer_sha256=sha(MODELS / "Original/tokenizer.json"),
-            thinking_disabled="GenAI template_str sets enable_thinking=false before unchanged released Jinja",
+            thinking_policy=(
+                "GenAI template_str sets enable_thinking=false before unchanged released Jinja"
+                if SPEC["model"] == "qwen"
+                else "Released Llama template unchanged; no model-specific thinking switch"
+            ),
             native_rendering_equal_released_transformers=True,
             native_ids_reconstruct_exact_prompt=True,
             native_encoding_equal_transformers=all(

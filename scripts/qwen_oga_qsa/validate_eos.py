@@ -8,16 +8,19 @@ import argparse
 from pathlib import Path
 
 from engine import Engine
-from protocol import WORK, load, save, sha, native_wrapper
+from protocol import WORK, load, save, sha, native_wrapper, SPEC
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--variant", choices=["Original", "Eight"], required=True)
+    parser.add_argument(
+        "--variant", choices=["Original", "Four", "Eight"], required=True
+    )
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--replay-pilot-final", action="store_true")
+    parser.add_argument("--capacity", type=int, default=64277)
     args = parser.parse_args()
-    engine = Engine(args.variant, args.output, 64277)
+    engine = Engine(args.variant, args.output, args.capacity)
     np = engine.np
     factory = engine.generator
     rows = []
@@ -30,7 +33,7 @@ def main():
 
             def append_tokens(self, ids):
                 self.native.append_tokens(ids)
-                forced = np.full((1, 248320), -1000, dtype=np.float32)
+                forced = np.full((1, SPEC["vocab"]), -1000, dtype=np.float32)
                 forced[0, eos] = 1000
                 self.native.set_logits(forced)
 
