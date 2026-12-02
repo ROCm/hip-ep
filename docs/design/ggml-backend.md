@@ -74,16 +74,28 @@ weights in any of GGML's block formats but the ternary ones
 (`HIP_KQUANT_FORMATS` in `include/hip/kquant_abi.h`: the K-quants Q2_K to Q6_K,
 the I-quants IQ1_S to IQ4_XS, and Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, IQ4_NL and
 MXFP4) or dense F32/F16, F16 KV caches, and the operations
-`lib/HipepBackend/Ops.cpp` lists - `ADD`, `MUL`, `RMS_NORM`, `MUL_MAT`, `ROPE`
-(normal and NEOX, with YaRN), `GLU` (SwiGLU, SWIGLU_OAI, GEGLU and GEGLU_ERF,
-of two operands or the halves of one), `GET_ROWS` (F32), `SET_ROWS` (F32 rows
+`lib/HipepBackend/Ops.cpp` lists - `ADD`, `MUL`, `RMS_NORM`, `MUL_MAT` (by
+packed, F32, F16 or BF16 weights), `ROPE` (normal, NEOX and multi-section,
+with YaRN), `GLU` (SwiGLU, SWIGLU_OAI, GEGLU and GEGLU_ERF,
+of two operands or the halves of one), `GET_ROWS` (F32, or the rows of one
+packed table, decoded), `SET_ROWS` (F32 rows
 into an F16 cache, or an F32 state), `FLASH_ATTN_EXT` (masked, with or without attention sinks,
 head widths 40 to 128 and 256, on llama.cpp's tile kernel), the views (`VIEW`,
 `RESHAPE`, `PERMUTE`, `TRANSPOSE`), a router's `SOFT_MAX`, `ARGSORT`, `TOP_K`,
 `SUM_ROWS`, `SUB`, `DIV`, `SCALE` and `CLAMP`, the experts' `MUL_MAT_ID`
-and their biases' `ADD_ID`, and `PAD` (zeros; llama.cpp's backend sampling
-pads the logits by a row). Several sequences are taken over one KV cache
-(`-kvu`); a cache of a stream per sequence is refused. Whatever it does not
+and their biases' `ADD_ID`, `PAD` (zeros; llama.cpp's backend sampling
+pads the logits by a row) and `REPEAT`; and hybrid models' recurrent layers
+(Qwen3.5/3.6): `SSM_CONV`, `GATED_DELTA_NET` (a gate per value head), `UNARY`
+(SiLU, sigmoid, softplus, exp, neg, tanh, abs), `CONT`, `CPY`, `FILL`,
+`CONCAT` and `ARANGE`, their states updated in place. Several sequences are
+taken over one KV cache (`-kvu`); a cache of a stream per sequence is refused.
+With them it takes DFlash speculative decoding (`--spec-type draft-dflash`):
+the target's verifying step, which writes the layers' inputs the draft reads
+into column ranges of one F32 state, and the draft's steps; multi-token
+prediction (`draft-mtp`, the target's own next-token layer); and DFlash2's
+(`draft-dflash2`), whose draft adds token-wise convolutions (`REPEAT`,
+left-padded views) and a selector over the top candidates (rows of packed
+selector embeddings, a batched product). Whatever it does not
 compile, ggml-hip runs (`HIPEP_BACKEND_OPS` narrows what it compiles, as a
 model it takes in part).
 
@@ -161,7 +173,13 @@ what it views, depth first), then the node -, and the library checks it;
    written by parts - each a column range of the same rows of one state, the
    ranges side by side across it, nothing else reading the parts - are one
    write of the parts joined (`ggml.concat`), as the state's whole; the
-   state's last write hands it on. A packed
+   state's last write hands it on. A state leaves as all of it also where
+   that write (`SET_ROWS`, `CPY`) wrote some of it: the code's output is the
+   whole state, at the state's memory. The gated delta rule's kept states,
+   copied into a recurrent state's slots (llama.cpp's speculative decoding
+   keeps one per token it may roll back), are written there by the rule
+   itself (`hip.gated_delta_net_ggml_cache`) rather than after its attention
+   and then copied. A packed
    weight is a `u8` input of its blocks, which the K-quant kernels read
    where llama.cpp loaded them.
 
