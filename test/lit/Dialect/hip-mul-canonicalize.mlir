@@ -167,18 +167,18 @@ func.func @factor_broadcasts_sum(%ctx: !hip.context, %x: tensor<2x32xf32>,
   return %y : tensor<2x3xf32>
 }
 
-// KEEP: hip.reduce_mean has no integer kernel.
-// CHECK-LABEL: func.func @integer_sum
+// KEEP: hip.reduce_mean has an f16 and an f32 kernel, not an f64 one.
+// CHECK-LABEL: func.func @f64_sum
 // CHECK: hip.reduce_sum
 // CHECK: hip.mul
-func.func @integer_sum(%ctx: !hip.context, %x: tensor<2x1xi32>,
-    %axes: tensor<1xi64>) -> tensor<2x1xi32> {
-  %e0 = tensor.empty() : tensor<2x1xi32>
-  %s = hip.reduce_sum(%ctx) ins(%x, %axes : tensor<2x1xi32>, tensor<1xi64>)
-      outs(%e0 : tensor<2x1xi32>) {reduced_axes = array<i64: 1>} : tensor<2x1xi32>
-  %c = hip.constant {value = dense<1> : tensor<i32>} : tensor<i32>
-  %e1 = tensor.empty() : tensor<2x1xi32>
-  %y = hip.mul(%ctx) ins(%s, %c : tensor<2x1xi32>, tensor<i32>)
-      outs(%e1 : tensor<2x1xi32>) -> tensor<2x1xi32>
-  return %y : tensor<2x1xi32>
+func.func @f64_sum(%ctx: !hip.context, %x: tensor<2x32xf64>,
+    %axes: tensor<1xi64>) -> tensor<2x1xf64> {
+  %e0 = tensor.empty() : tensor<2x1xf64>
+  %s = hip.reduce_sum(%ctx) ins(%x, %axes : tensor<2x32xf64>, tensor<1xi64>)
+      outs(%e0 : tensor<2x1xf64>) {reduced_axes = array<i64: 1>} : tensor<2x1xf64>
+  %c = hip.constant {value = dense<0.03125> : tensor<f64>} : tensor<f64>
+  %e1 = tensor.empty() : tensor<2x1xf64>
+  %y = hip.mul(%ctx) ins(%s, %c : tensor<2x1xf64>, tensor<f64>)
+      outs(%e1 : tensor<2x1xf64>) -> tensor<2x1xf64>
+  return %y : tensor<2x1xf64>
 }
