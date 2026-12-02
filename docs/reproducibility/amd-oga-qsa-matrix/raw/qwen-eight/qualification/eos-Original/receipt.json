@@ -1,0 +1,29 @@
+{
+  "state": "passed",
+  "variant": "Original",
+  "rows": [
+    {
+      "control": "forced_native_eos_readback",
+      "eos_token_id": 248044,
+      "prompt_tokens": 4,
+      "emitted_tokens": 1,
+      "native_sequence_tokens": 4,
+      "terminal_eos_omitted_from_sequence": true,
+      "passed": true
+    },
+    {
+      "control": "forced_native_eos_readback",
+      "eos_token_id": 248046,
+      "prompt_tokens": 4,
+      "emitted_tokens": 1,
+      "native_sequence_tokens": 4,
+      "terminal_eos_omitted_from_sequence": true,
+      "passed": true
+    }
+  ],
+  "build_proof_sha256": "951221f36dcb1664666d480c62f61e36d571f0f10ce517538f706a308fe38944",
+  "engine_source_sha256": "e1489ddd596f2e0a8ed4ee915cfce60a23e6e46d3e1eae8d79351a12e10d5e7d",
+  "control_source_sha256": "abe38ee56c5888d6da674102edab0e76336f95abebe9d62a5ec410f75052810d",
+  "source_contract": "Pinned GenAI AMDGPU CreateGreedy delegates to CPU; SelectTop skips sequence append after SetNextToken marks batch done",
+  "model_and_runtime_unchanged": true
+}

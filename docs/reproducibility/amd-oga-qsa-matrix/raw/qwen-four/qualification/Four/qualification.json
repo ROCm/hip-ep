@@ -1,0 +1,142 @@
+{
+  "state": "passed_pending_cross_arm_comparison",
+  "variant": "Four",
+  "rows": [
+    {
+      "control": "full_support",
+      "prompt_tokens": 1,
+      "finite": true
+    },
+    {
+      "control": "full_support",
+      "prompt_tokens": 16,
+      "finite": true
+    },
+    {
+      "control": "full_support",
+      "prompt_tokens": 257,
+      "finite": true
+    },
+    {
+      "control": "full_support",
+      "prompt_tokens": 2049,
+      "finite": true
+    },
+    {
+      "control": "full_support",
+      "prompt_tokens": 2052,
+      "finite": true
+    },
+    {
+      "control": "multi_token_append",
+      "prefix_tokens": 1,
+      "append_tokens": 7,
+      "finite": true,
+      "full_vs_chunked_relative_rms": 0.02180783450603485,
+      "full_vs_chunked_is_shipping_shape_control": true
+    },
+    {
+      "control": "multi_token_append",
+      "prefix_tokens": 2,
+      "append_tokens": 7,
+      "finite": true,
+      "full_vs_chunked_relative_rms": 0.016515152528882027,
+      "full_vs_chunked_is_shipping_shape_control": true
+    },
+    {
+      "control": "multi_token_append",
+      "prefix_tokens": 3,
+      "append_tokens": 7,
+      "finite": true,
+      "full_vs_chunked_relative_rms": 0.01416358258575201,
+      "full_vs_chunked_is_shipping_shape_control": true
+    },
+    {
+      "control": "multi_token_append",
+      "prefix_tokens": 4,
+      "append_tokens": 7,
+      "finite": true,
+      "full_vs_chunked_relative_rms": 0.01261922623962164,
+      "full_vs_chunked_is_shipping_shape_control": true
+    },
+    {
+      "control": "multi_token_append",
+      "prefix_tokens": 2048,
+      "append_tokens": 7,
+      "finite": true,
+      "full_vs_chunked_relative_rms": 0.010140584781765938,
+      "full_vs_chunked_is_shipping_shape_control": true
+    },
+    {
+      "control": "multi_token_append",
+      "prefix_tokens": 2049,
+      "append_tokens": 7,
+      "finite": true,
+      "full_vs_chunked_relative_rms": 0.010803936049342155,
+      "full_vs_chunked_is_shipping_shape_control": true
+    },
+    {
+      "control": "multi_token_append",
+      "prefix_tokens": 2050,
+      "append_tokens": 7,
+      "finite": true,
+      "full_vs_chunked_relative_rms": 0.00998538639396429,
+      "full_vs_chunked_is_shipping_shape_control": true
+    },
+    {
+      "control": "multi_token_append",
+      "prefix_tokens": 2051,
+      "append_tokens": 7,
+      "finite": true,
+      "full_vs_chunked_relative_rms": 0.013219743967056274,
+      "full_vs_chunked_is_shipping_shape_control": true
+    },
+    {
+      "control": "two_interleaved_native_generators",
+      "bit_exact": true,
+      "pruning_context": true
+    },
+    {
+      "control": "pending_token_flush_and_append",
+      "prompt_tokens": 2049,
+      "append_tokens": 7,
+      "sequence_exact": true,
+      "finite": true
+    },
+    {
+      "control": "native_rewind_zero_and_fresh_generator",
+      "bit_exact": true
+    },
+    {
+      "control": "native_eos_sampling",
+      "passed": true,
+      "external_logit_control": true
+    }
+  ],
+  "driver_sha256": "da3a5b87fde7bfbe16fc8be95680df1e0aae697a5cb196a77126ba51eb5f9437",
+  "engine_sha256": "61f2ca92595630b3df0fbdcd45b857fa52ff6e3e9b7913010c3d7fbb8ba9db97",
+  "full_support_dispatch": {
+    "select_calls": 0,
+    "selected_query_rows": 0,
+    "pruned_query_rows": 0,
+    "multi_token_append_calls": 0
+  },
+  "dispatch_counts": {
+    "select_calls": 2580,
+    "selected_query_rows": 81188,
+    "pruned_query_rows": 15476,
+    "multi_token_append_calls": 52
+  },
+  "finished_unix": 1796174747.1123405,
+  "logits_sha256": "7009b368500e9a559b80b10a7c625ae709dfafda53b9a74d6d91b208fb5cef35",
+  "memory": {
+    "device": 19535629072,
+    "host": 4075328,
+    "peak": 19601821136,
+    "allocations": 1337,
+    "frees": 33,
+    "unknown_frees": 0,
+    "failures": 0,
+    "live_count": 1304
+  }
+}

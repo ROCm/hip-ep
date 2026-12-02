@@ -1,0 +1,143 @@
+{
+  "state": "complete",
+  "variant": "Original",
+  "kind": "perf",
+  "identity": {
+    "graph_sha256": "8e03c3c9c745c2bbc0a292030c2950df2e618cdc2c59740250fd61c030e396f2",
+    "build_sha256": "951221f36dcb1664666d480c62f61e36d571f0f10ce517538f706a308fe38944",
+    "input_qualification_sha256": "1d6290be35364e66c261e2ffda7f4cb331c895a07bfeebe424ea25e619855aca",
+    "export_sha256": "e481f3fc455b903465c4a88cb9b009c3331240a4e3a0318998a5b733bd2ba606",
+    "sources": {
+      "worker.py": "91f7157d6cf9727803a8e4e100952c2761ebae0970a404557e10cb3f6951ba50",
+      "engine.py": "e1489ddd596f2e0a8ed4ee915cfce60a23e6e46d3e1eae8d79351a12e10d5e7d",
+      "protocol.py": "40d4bd1322b2c4cc87afedd210951976375eead981b27caf50a6975e0ee4f2c2"
+    },
+    "protocol_sha256": "9b86d28e309c021720933d86370df9b6804cfc8005a613182318b4dbdbf6956a"
+  },
+  "identity_sha256": "96982be17294d7ca215d384df5890cea4577232d3fbdd40ac63f084a2b55e674",
+  "started_unix": 1796183628.634807,
+  "rows": [
+    {
+      "label": "warmup",
+      "prompt_tokens": 65408,
+      "generated_tokens": 128,
+      "decode_model_forwards": 127,
+      "source_derived_decode_session_run_calls": 127,
+      "physical_run_count_scope": "Derived from pinned native GenAI recurrent-capture fixup; no HIP-EP graph replay assumed",
+      "generator_generate_next_token_calls": 128,
+      "prompt_token_ids_sha256": "ed8a266f54e88b077e1fb6fe1b70dd0aa4d2816dac9aecfebe7d825f78b3d1ef",
+      "generated_token_ids_sha256": "e7902b6f8be244cd987ccfb81f64652e9445b22a651b16e1eb377667123db619",
+      "prefill_seconds": 80.72121810005046,
+      "first_token_selection_seconds": 0.000145800004247576,
+      "ttft_seconds": 80.72142450005049,
+      "ttft_inference_phases_seconds": 80.72136390005471,
+      "ttft_observer_gap_seconds": 6.059999577701092e-05,
+      "first_host_token_read_timed": true,
+      "decode_seconds": 10.035008499980904,
+      "decode_ms_per_model_forward": 79.01581496047956,
+      "decode_tokens_per_second": 12.655694312589937,
+      "before_memory": {
+        "device": 13678501956,
+        "host": 0,
+        "peak": 13678501956,
+        "allocations": 69,
+        "frees": 2,
+        "unknown_frees": 0,
+        "failures": 0,
+        "live_count": 67
+      },
+      "prefill_memory": {
+        "device": 19974414916,
+        "host": 1835200,
+        "peak": 36754187012,
+        "allocations": 78,
+        "frees": 3,
+        "unknown_frees": 0,
+        "failures": 0,
+        "live_count": 75
+      },
+      "decode_memory": {
+        "device": 19974677060,
+        "host": 1835584,
+        "peak": 19976512644,
+        "allocations": 82,
+        "frees": 3,
+        "unknown_frees": 0,
+        "failures": 0,
+        "live_count": 79
+      },
+      "phase_peak_tracked_bytes": 36754187012,
+      "generator_setup_peak_bytes": 13678501956,
+      "peak_tracked_bytes": 36754187012,
+      "timing_scope": "Synchronized CPU wall phases; excludes model/JIT, Generator setup, counter reads and sequence readback; inference allocations included",
+      "ttft_scope": "Wall append start through materialized first host token, including the separately reported memory-counter observer gap"
+    },
+    {
+      "label": "trial-0",
+      "prompt_tokens": 65408,
+      "generated_tokens": 128,
+      "decode_model_forwards": 127,
+      "source_derived_decode_session_run_calls": 127,
+      "physical_run_count_scope": "Derived from pinned native GenAI recurrent-capture fixup; no HIP-EP graph replay assumed",
+      "generator_generate_next_token_calls": 128,
+      "prompt_token_ids_sha256": "ed8a266f54e88b077e1fb6fe1b70dd0aa4d2816dac9aecfebe7d825f78b3d1ef",
+      "generated_token_ids_sha256": "e7902b6f8be244cd987ccfb81f64652e9445b22a651b16e1eb377667123db619",
+      "prefill_seconds": 80.45279680000385,
+      "first_token_selection_seconds": 0.00015949999215081334,
+      "ttft_seconds": 80.45301200001268,
+      "ttft_inference_phases_seconds": 80.452956299996,
+      "ttft_observer_gap_seconds": 5.570001667365432e-05,
+      "first_host_token_read_timed": true,
+      "decode_seconds": 9.593872400000691,
+      "decode_ms_per_model_forward": 75.54230236221017,
+      "decode_tokens_per_second": 13.237616126725936,
+      "before_memory": {
+        "device": 19974677060,
+        "host": 1835584,
+        "peak": 19976512644,
+        "allocations": 146,
+        "frees": 67,
+        "unknown_frees": 0,
+        "failures": 0,
+        "live_count": 79
+      },
+      "prefill_memory": {
+        "device": 19974677060,
+        "host": 1835584,
+        "peak": 36754449540,
+        "allocations": 147,
+        "frees": 68,
+        "unknown_frees": 0,
+        "failures": 0,
+        "live_count": 79
+      },
+      "decode_memory": {
+        "device": 19974677060,
+        "host": 1835584,
+        "peak": 19976512644,
+        "allocations": 147,
+        "frees": 68,
+        "unknown_frees": 0,
+        "failures": 0,
+        "live_count": 79
+      },
+      "phase_peak_tracked_bytes": 36754449540,
+      "generator_setup_peak_bytes": 19976512644,
+      "peak_tracked_bytes": 36754449540,
+      "timing_scope": "Synchronized CPU wall phases; excludes model/JIT, Generator setup, counter reads and sequence readback; inference allocations included",
+      "ttft_scope": "Wall append start through materialized first host token, including the separately reported memory-counter observer gap",
+      "trial": 0
+    }
+  ],
+  "finished_unix": 1796183812.6692848,
+  "memory": {
+    "device": 11384742468,
+    "host": 1835584,
+    "peak": 19976512644,
+    "allocations": 147,
+    "frees": 132,
+    "unknown_frees": 0,
+    "failures": 0,
+    "live_count": 15
+  }
+}

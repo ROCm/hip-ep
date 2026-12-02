@@ -1,0 +1,97 @@
+{
+  "state": "passed",
+  "profile": "llama-eight",
+  "comparisons": [
+    {
+      "control": "full_1",
+      "full_support": true,
+      "bit_exact": true,
+      "relative_rms": 0.0
+    },
+    {
+      "control": "full_16",
+      "full_support": true,
+      "bit_exact": true,
+      "relative_rms": 0.0
+    },
+    {
+      "control": "full_257",
+      "full_support": true,
+      "bit_exact": true,
+      "relative_rms": 0.0
+    },
+    {
+      "control": "full_2049",
+      "full_support": true,
+      "bit_exact": true,
+      "relative_rms": 0.0
+    },
+    {
+      "control": "full_2052",
+      "full_support": true,
+      "bit_exact": true,
+      "relative_rms": 0.0
+    },
+    {
+      "control": "append_1",
+      "full_support": true,
+      "bit_exact": true,
+      "relative_rms": 0.0
+    },
+    {
+      "control": "append_2",
+      "full_support": true,
+      "bit_exact": true,
+      "relative_rms": 0.0
+    },
+    {
+      "control": "append_3",
+      "full_support": true,
+      "bit_exact": true,
+      "relative_rms": 0.0
+    },
+    {
+      "control": "append_4",
+      "full_support": true,
+      "bit_exact": true,
+      "relative_rms": 0.0
+    },
+    {
+      "control": "append_2048",
+      "full_support": false,
+      "bit_exact": false,
+      "relative_rms": 0.008782658725976944
+    },
+    {
+      "control": "append_2049",
+      "full_support": false,
+      "bit_exact": false,
+      "relative_rms": 0.009934376925230026
+    },
+    {
+      "control": "append_2050",
+      "full_support": false,
+      "bit_exact": false,
+      "relative_rms": 0.008859505876898766
+    },
+    {
+      "control": "append_2051",
+      "full_support": false,
+      "bit_exact": false,
+      "relative_rms": 0.00749700702726841
+    }
+  ],
+  "controls": {
+    "Original": {
+      "path": "C:\\Users\\rajeevp\\claude-projects\\hip-ep\\_local\\qsa-four-config-campaign\\llama-eight\\qualification\\Original",
+      "sha256": "725ab0fbaf87dd056ffdbbe49ea18c5c2ebdc4ae9b0243f87306697e2fbeb2fa"
+    },
+    "Eight": {
+      "path": "C:\\Users\\rajeevp\\claude-projects\\hip-ep\\_local\\qsa-four-config-campaign\\llama-eight\\qualification\\Eight",
+      "sha256": "4801bd403007449db9bd8bde184d8b626f110b6a8ffb3d127c070295a9164f8a"
+    }
+  },
+  "build_proof_sha256": "951221f36dcb1664666d480c62f61e36d571f0f10ce517538f706a308fe38944",
+  "append_oracle_sha256": "e13b92fdf44196d07f2525484eb5ea1a5a2a883ba038c41186be0ebe5be0bd1b",
+  "shared_original": false
+}

@@ -1,0 +1,97 @@
+{
+  "state": "passed",
+  "profile": "qwen-eight",
+  "comparisons": [
+    {
+      "control": "full_1",
+      "full_support": true,
+      "bit_exact": true,
+      "relative_rms": 0.0
+    },
+    {
+      "control": "full_16",
+      "full_support": true,
+      "bit_exact": true,
+      "relative_rms": 0.0
+    },
+    {
+      "control": "full_257",
+      "full_support": true,
+      "bit_exact": true,
+      "relative_rms": 0.0
+    },
+    {
+      "control": "full_2049",
+      "full_support": true,
+      "bit_exact": true,
+      "relative_rms": 0.0
+    },
+    {
+      "control": "full_2052",
+      "full_support": true,
+      "bit_exact": true,
+      "relative_rms": 0.0
+    },
+    {
+      "control": "append_1",
+      "full_support": true,
+      "bit_exact": true,
+      "relative_rms": 0.0
+    },
+    {
+      "control": "append_2",
+      "full_support": true,
+      "bit_exact": true,
+      "relative_rms": 0.0
+    },
+    {
+      "control": "append_3",
+      "full_support": true,
+      "bit_exact": true,
+      "relative_rms": 0.0
+    },
+    {
+      "control": "append_4",
+      "full_support": true,
+      "bit_exact": true,
+      "relative_rms": 0.0
+    },
+    {
+      "control": "append_2048",
+      "full_support": false,
+      "bit_exact": false,
+      "relative_rms": 0.009737621992826462
+    },
+    {
+      "control": "append_2049",
+      "full_support": false,
+      "bit_exact": false,
+      "relative_rms": 0.011430067010223866
+    },
+    {
+      "control": "append_2050",
+      "full_support": false,
+      "bit_exact": false,
+      "relative_rms": 0.009089120663702488
+    },
+    {
+      "control": "append_2051",
+      "full_support": false,
+      "bit_exact": false,
+      "relative_rms": 0.012859979644417763
+    }
+  ],
+  "controls": {
+    "Original": {
+      "path": "C:\\Users\\rajeevp\\claude-projects\\hip-ep\\_local\\qsa-four-config-campaign\\qwen-eight\\qualification\\Original",
+      "sha256": "77ea5ac8606dd908ceeddc9a05431d502a8949299ed57db8fcac88678036eca1"
+    },
+    "Eight": {
+      "path": "C:\\Users\\rajeevp\\claude-projects\\hip-ep\\_local\\qsa-four-config-campaign\\qwen-eight\\qualification\\Eight",
+      "sha256": "1feda6bd55ea3731bb5048e7d5f288d78cd1475c49c29a5019ceaf04fc083617"
+    }
+  },
+  "build_proof_sha256": "951221f36dcb1664666d480c62f61e36d571f0f10ce517538f706a308fe38944",
+  "append_oracle_sha256": "b4cb5d469e97c036e504df7cc74d69d34e9d70d80d27fa9bce2496dc3dcfbad6",
+  "shared_original": true
+}

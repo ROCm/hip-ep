@@ -303,9 +303,43 @@ def main():
     perf = performance(args.work, settings)
     save(packet / "performance.json", perf)
     shutil.copyfile(args.work / "build-proof.json", packet / "build-proof.json")
+    # Portable scalar evidence only: no model files, prompt bodies, token IDs
+    # or generations. Keep the original per-request receipts beside aggregates.
+    for name in [
+        "main-alignment.json",
+        "llvm-dependency.json",
+        "oga-dependency.json",
+        "ort-dependency.json",
+        "therock-dependency.json",
+        "input-preparation-complete.json",
+        "cpu-final-tests.json",
+    ]:
+        source = args.work / name
+        if source.exists():
+            shutil.copyfile(source, packet / name)
+    for profile, spec in settings["profiles"].items():
+        base = Path(spec["work"])
+        for source in (base / "performance").glob("*/*/*.json"):
+            assert source.name in ["receipt.json", "engine.json"]
+            destination = packet / "raw" / profile / source.relative_to(base)
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(source, destination)
+        for source in (base / "qualification").glob("*/*.json"):
+            if source.name not in ["qualification.json", "engine.json", "receipt.json"]:
+                continue
+            destination = packet / "raw" / profile / source.relative_to(base)
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(source, destination)
+    source_directory = packet / "source"
+    source_directory.mkdir(exist_ok=True)
+    for source in Path(__file__).parent.glob("*.py"):
+        shutil.copyfile(source, source_directory / source.name)
     for profile, spec in settings["profiles"].items():
         destination = packet / profile
         destination.mkdir(exist_ok=True)
+        shutil.copyfile(
+            Path(spec["work"]) / "protocol.json", destination / "protocol.json"
+        )
         for name in [
             "input-qualification.json",
             "append-validation.json",

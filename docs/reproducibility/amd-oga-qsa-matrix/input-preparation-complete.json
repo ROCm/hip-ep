@@ -1,0 +1,37 @@
+{
+  "state": "passed",
+  "recorded_utc": "2026-12-01T23:52:36.626533+00:00",
+  "profiles": {
+    "qwen-four": {
+      "state": "passed",
+      "records": 36,
+      "capacity_required": 64277,
+      "input_qualification_sha256": "6b8c60821685a65884aa14d2e2982b88f092f2599c55dc5dc442af723d3f28a7",
+      "private_inputs_sha256": "e1955aa11f180797d8bb5a907dc1fcae6316701b1f87f4a92dfc6a3867570f94",
+      "log_sha256": "e540d7684d835fa56d36d75b18aa712221c351f8850c587f5f48a54c103454a8",
+      "returncode": 0
+    },
+    "qwen-eight": {
+      "state": "passed",
+      "records": 36,
+      "capacity_required": 64277,
+      "input_qualification_sha256": "07bd02a53f73882ec057ffe613a42563dd06d570edca198b6b8015107fcbd83e",
+      "private_inputs_sha256": "e1955aa11f180797d8bb5a907dc1fcae6316701b1f87f4a92dfc6a3867570f94",
+      "log_sha256": "e540d7684d835fa56d36d75b18aa712221c351f8850c587f5f48a54c103454a8",
+      "returncode": 0
+    },
+    "llama-eight": {
+      "state": "passed",
+      "records": 36,
+      "capacity_required": 50766,
+      "input_qualification_sha256": "1d6290be35364e66c261e2ffda7f4cb331c895a07bfeebe424ea25e619855aca",
+      "private_inputs_sha256": "c182db0fa1cfa4c7223e88427f7cdbd48110be337cda113bf87626c22eb17200",
+      "log_sha256": "e540d7684d835fa56d36d75b18aa712221c351f8850c587f5f48a54c103454a8",
+      "returncode": 0
+    }
+  },
+  "qwen_four_eight_native_inputs_identical": true,
+  "ORT_DISABLE_TELEMETRY": "1",
+  "model_or_gpu_loaded": false,
+  "previous_exit_conditions_preserved": true
+}

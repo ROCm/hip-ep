@@ -1,0 +1,12 @@
+{
+  "state": "downloaded_verified_extracted",
+  "directory": "C:\\Users\\rajeevp\\claude-projects\\hip-ep\\_local\\qwen-oga-current-main\\deps\\therock",
+  "archive_sha256": "fddaf053c523a057f6aa193114002f78618f2f639afed321b9a07b3546a8bc11",
+  "source": {
+    "id": 684174814,
+    "name": "rocm-dist-windows-gfx115x-gfx117x-7.16.0-hipblaslt-gfx117x-trimmed.tar.gz",
+    "size": 299004438,
+    "digest": "sha256:fddaf053c523a057f6aa193114002f78618f2f639afed321b9a07b3546a8bc11",
+    "browser_download_url": "https://github.com/ROCm/hip-ep/releases/download/v0.5.2/rocm-dist-windows-gfx115x-gfx117x-7.16.0-hipblaslt-gfx117x-trimmed.tar.gz"
+  }
+}

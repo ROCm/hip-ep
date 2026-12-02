@@ -1,0 +1,21 @@
+{
+  "state": "verified_main_ancestry_and_dependency_pins",
+  "main_sha": "87b8738c7abd36a0ea297bf4a7fcb7894f6cfd63",
+  "fetched_main_utc": "2026-12-01T23:00:02.652321+00:00",
+  "merge_head": "5fbe6d3387502c9e9f1db45e48a291de4b2030f2",
+  "main_is_ancestor": true,
+  "genai_repository": "https://github.com/pschlan-amd/onnxruntime-genai",
+  "genai_ref": "v0.19.0",
+  "genai_sha": "5431cbd3129c60a882a1e19c942159735f10d287",
+  "genai_additional_patches": [],
+  "ort_version": "1.31.0",
+  "ort_additional_patches": [],
+  "llvm_sha": "f035b2b9a54225f61da18fd5abc4489df189dc57",
+  "hip_expected": 71626375,
+  "previous_source_checkpoint": "67a843a2411225e43704c317c72df66c8827575c",
+  "previous_build_sha256": "2f103eb6d2c02b4565a306a6406babffd803154f8aa6de6f12d40d69dc236c7b",
+  "previous_measurements_reused_as_current_main": false,
+  "old_install_overwritten": false,
+  "turboquant_role": "Methodology only; no old generic kernels transplanted; no matched QSA/TurboQuant performance or accuracy run",
+  "verified_main_utc": "2026-12-01T23:33:54.906346+00:00"
+}
