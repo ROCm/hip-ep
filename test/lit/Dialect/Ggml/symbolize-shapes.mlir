@@ -7,6 +7,7 @@
 // RUN: not hip-mlir-opt %t/no-seed.mlir --ggml-symbolize-shapes 2>&1 | FileCheck %s --check-prefix=NO-SEED
 // RUN: hip-mlir-opt %t/sliced.mlir --ggml-symbolize-shapes | FileCheck %s --check-prefix=SLICED
 // RUN: hip-mlir-opt %t/nested.mlir --ggml-symbolize-shapes | FileCheck %s --check-prefix=NESTED
+// RUN: hip-mlir-opt %t/one-element.mlir --ggml-symbolize-shapes | FileCheck %s --check-prefix=ONE
 
 //--- derive.mlir
 // The capture ran four tokens through a two-wide embedding of eight rows and
@@ -215,5 +216,32 @@ func.func @main_graph(%tokens: tensor<1x1x1x4xi32, #tokens> {
     ggml.value_id = 4 : i64
   } : (tensor<1x1x4x2xf32, #tail>) -> tensor<1x1x4x1xf32, #last>
   return %last : tensor<1x1x4x1xf32, #last>
+}
+}
+
+//--- one-element.mlir
+// An input of one element whose strides are a view's (a scheduler's copy of a
+// one-token view keeps the view's): a dimension always of one element steps
+// nowhere, so its stride is no contradiction.
+
+// ONE-LABEL: func.func @main_graph(
+// ONE: ggml.cont
+
+#tokens = #ggml.layout<ne = [4, 1, 1, 1], nb = [4, 16, 16, 16], offset = 0>
+#anchor = #ggml.layout<ne = [1, 1, 1, 1], nb = [4, 8, 8, 8], offset = 0>
+#dense = #ggml.layout<ne = [1, 1, 1, 1], nb = [4, 4, 4, 4], offset = 0>
+
+module attributes {ggml.symbols = [{name = "token_count", type = "index",
+    minimum = 1 : i64, maximum = 512 : i64,
+    inputs = [{input = "tokens", dimension = 0 : i64, scale = 1 : i64}]}]} {
+func.func @main_graph(%tokens: tensor<1x1x1x4xi32, #tokens> {
+      ggml.source_name = "tokens", ggml.value_id = 1 : i64},
+    %anchor: tensor<1x1x1x1xi32, #anchor> {
+      ggml.source_name = "anchor", ggml.value_id = 2 : i64})
+    -> (tensor<1x1x1x4xi32, #tokens>, tensor<1x1x1x1xi32, #dense>) {
+  %copy = "ggml.cont"(%anchor) {
+    ggml.value_id = 3 : i64
+  } : (tensor<1x1x1x1xi32, #anchor>) -> tensor<1x1x1x1xi32, #dense>
+  return %tokens, %copy : tensor<1x1x1x4xi32, #tokens>, tensor<1x1x1x1xi32, #dense>
 }
 }

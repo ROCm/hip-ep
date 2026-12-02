@@ -1585,13 +1585,29 @@ bool Symbolizer::endsInsideSource(Value view, const Expr &extent,
   for (unsigned k = 0; k < kGgmlRank; ++k)
     if ((*viewStrides)[k] == stride && ((*viewExtents)[k] != 1 || !along))
       along = k;
-  if (!along)
-    return false;
+  // A view no dimension of which steps by the source's (the states a gated
+  // delta rule packs after its rows, read as heads): as many of the source's
+  // steps as its bytes fill, when it fills whole ones.
+  std::optional<Expr> span;
+  if (along) {
+    span = own->second.shape[*along];
+  } else {
+    // Dense: its last byte is its elements' count of its element's size.
+    int64_t bytes = (*viewStrides)[0];
+    int64_t elements = 1;
+    for (unsigned k = 0; k < kGgmlRank; ++k) {
+      bytes += ((*viewExtents)[k] - 1) * (*viewStrides)[k];
+      elements *= (*viewExtents)[k];
+    }
+    if (elements <= 0 || bytes != elements * (*viewStrides)[0] || stride <= 0 ||
+        bytes % stride != 0)
+      return false;
+    span = constant(bytes / stride);
+  }
   // What is left past the view's end: no symbol taken away, nothing below
   // zero.
   Expr left = arithmetic.add(
-      extent,
-      arithmetic.scale(arithmetic.add(start, own->second.shape[*along]), -1));
+      extent, arithmetic.scale(arithmetic.add(start, *span), -1));
   if (arithmetic.hasFailure()) {
     arithmetic.clearFailure();
     return false;
@@ -1646,15 +1662,42 @@ std::optional<Expr> Symbolizer::viewOrigin(Value view, int64_t byteOffset) {
     if (extents[dimension].terms.size() != 1 || !viewExtents || !viewStrides ||
         coordinate <= 0)
       return std::nullopt;
+    // How far the view reaches along it: several of its dimensions may step
+    // by the same stride (overlapping windows of a row), and a window's
+    // count may be a request size too.
+    auto own = derived.find(view);
     std::optional<int64_t> spans;
+    Expr reach = constant(1);
     for (unsigned k = 0; k < kGgmlRank; ++k)
-      if ((*viewStrides)[k] == stride && ((*viewExtents)[k] != 1 || !spans))
-        spans = (*viewExtents)[k];
+      if ((*viewStrides)[k] == stride) {
+        spans = spans.value_or(1) + (*viewExtents)[k] - 1;
+        const Expr extent = own != derived.end() ? own->second.shape[k]
+                                                 : constant((*viewExtents)[k]);
+        reach = arithmetic.add(reach, arithmetic.add(extent, constant(-1)));
+      }
     if (!spans || coordinate + *spans != at(extents[dimension]))
       return std::nullopt;
-    Expr start = extents[dimension];
-    start.offset -= *spans;
-    return start;
+    return arithmetic.add(extents[dimension], arithmetic.scale(reach, -1));
+  };
+  // The view's own extent along it a request size, reaching the end of a
+  // source of a fixed size (the last of a fixed number of snapshot slots, as
+  // many as the step's tokens): it begins that size before the end.
+  const auto ownTail = [&](unsigned dimension, int64_t stride,
+                           int64_t coordinate) -> std::optional<Expr> {
+    auto own = derived.find(view);
+    if (own == derived.end() || !viewExtents || !viewStrides ||
+        !isConstant(extents[dimension]))
+      return std::nullopt;
+    std::optional<unsigned> along;
+    for (unsigned k = 0; k < kGgmlRank; ++k)
+      if ((*viewStrides)[k] == stride && (*viewExtents)[k] != 1)
+        along = along ? kGgmlRank : k;
+    if (!along || *along == kGgmlRank || isConstant(own->second.shape[*along]))
+      return std::nullopt;
+    const Expr &length = own->second.shape[*along];
+    if (coordinate + at(length) != extents[dimension].offset)
+      return std::nullopt;
+    return arithmetic.add(extents[dimension], arithmetic.scale(length, -1));
   };
   Expr origin = constant(0);
   int64_t remaining = byteOffset;
@@ -1679,6 +1722,8 @@ std::optional<Expr> Symbolizer::viewOrigin(Value view, int64_t byteOffset) {
       named.reset();
     if (!named)
       named = tail(dimension, stride, coordinate);
+    if (!named)
+      named = ownTail(dimension, stride, coordinate);
     origin = arithmetic.add(
         origin, named ? arithmetic.multiply(strides[dimension], *named)
                       : arithmetic.scale(strides[dimension], coordinate));
@@ -1778,8 +1823,12 @@ LogicalResult Symbolizer::verify() {
       }
       // A trailing dimension of one element past two request-dependent
       // extents steps nowhere, and its dense stride is none to compare; nor
-      // is a view's that keeps its neighbour's for that reason (recoverWalk).
+      // is a view's that keeps its neighbour's for that reason (recoverWalk),
+      // nor an input's always of one element (a scheduler's copy of a view
+      // keeps the view's strides there, and the code reads an input dense).
       const bool free = (description.freeStrides & (1u << dimension)) ||
+                        (isa<BlockArgument>(value) && derivedExtent == 1 &&
+                         isConstant(description.shape[dimension])) ||
                         (dimension > 0 && derivedExtent == 1 &&
                          description.strides[dimension].hasSameTerms(
                              description.strides[dimension - 1]) &&
