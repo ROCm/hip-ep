@@ -219,6 +219,11 @@ class Engine:
         # GetOutput is a passive read. GetLogits after sampling could execute a
         # pending model token and would invalidate generation/timing semantics.
         output = self.np.asarray(generator.get_output("logits"))
+        if SPEC["model"] == "llama":
+            # The immutable AMD Llama graph emits all prompt positions. Keep
+            # that output-head work and passively validate its last position.
+            assert output.ndim == 3 and output.shape[1] > 0, output.shape
+            output = output[:, -1:, :]
         assert output.shape == (1, 1, SPEC["vocab"]), output.shape
         assert self.np.isfinite(output).all(), "Non-finite native OGA logits"
         return output.reshape(-1).astype(self.np.float32).copy()

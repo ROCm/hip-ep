@@ -141,7 +141,9 @@ def test_full_reserve_required_before_generator_allocation():
 
 @pytest.mark.parametrize("vocab,eos", [(248320, 248046), (128256, 128009)])
 def test_profile_specific_vocabulary_and_native_eos(monkeypatch, vocab, eos):
-    monkeypatch.setattr(driver, "SPEC", dict(vocab=vocab))
+    monkeypatch.setattr(
+        driver, "SPEC", dict(vocab=vocab, model="llama" if vocab == 128256 else "qwen")
+    )
     instance, gen = engine([vocab - 1, eos])
     instance.eos = {eos}
     gen.is_done = lambda: bool(gen.tokens) and gen.tokens[-1] == eos
@@ -181,3 +183,15 @@ def test_decoder_only_amd_release_keeps_graph_and_source_config(tmp_path, monkey
     assert session["session.disable_cpu_ep_fallback"] == "1"
     assert list(session["provider_options"][0]) == ["AMDGPU"]
     assert routed["model"]["context_length"] == 65536
+
+
+@pytest.mark.parametrize("positions", [1, 16])
+def test_native_llama_full_sequence_logits_are_passive(positions, monkeypatch):
+    monkeypatch.setattr(driver, "SPEC", dict(vocab=128256, model="llama"))
+    instance, gen = engine([3])
+    values = np.zeros((1, positions, 128256), np.float16)
+    values[:, -1, :] = 7
+    gen.get_output = lambda name: values
+    logits = instance.logits(gen)
+    assert logits.shape == (128256,) and (logits == 7).all()
+    assert gen.forwards == 0 and not gen.tokens

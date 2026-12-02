@@ -70,6 +70,10 @@ def main():
         if campaign_path.exists()
         else dict(state="running", started_unix=time.time(), stages={})
     )
+    if campaign["state"] == "failed":
+        campaign.setdefault("prior_conditions", []).append(campaign.get("condition"))
+        campaign.pop("condition", None)
+        campaign["state"] = "running"
     lock = ROOT / "_local/qsa/gpu-stage.lock"
     with lock.open("x") as stream:
         stream.write(str(os.getpid()))
@@ -102,9 +106,17 @@ def main():
         prior = campaign["stages"].get(key)
         if prior and prior["state"] == "complete":
             assert prior["build_proof_sha256"] == build_digest
-            assert prior["sources"] == sources, (
-                "Freeze execution sources before starting; preserve prior campaign after changes"
-            )
+            if prior["sources"] != sources:
+                compatibility = load(WORK / "source-compatibility.json")
+                assert compatibility["state"] == "passed"
+                assert compatibility["before"] == prior["sources"]
+                assert compatibility["after"] == sources
+                assert compatibility["build_proof_sha256"] == build_digest
+                assert (
+                    profile.startswith("qwen-") or script == "validate_append_numpy.py"
+                )
+                assert compatibility["qwen_execution_ast_unchanged"]
+                assert compatibility["matrix_scheduling_ast_unchanged"]
             assert sha(prior["receipt"]) == prior["receipt_sha256"]
             return load(prior["receipt"])
         assert not output.exists(), (

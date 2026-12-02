@@ -100,6 +100,12 @@ explicitly shared by Four and Eight. All three Qwen arms rotate trial order;
 Llama uses balanced paired order. CPU-wall prefill, TTFT and decode timers are
 independent and synchronized. No measured request or slow trial is discarded.
 
+The released Llama graph emits logits for every prompt position; Qwen emits
+only its last position. Preserve each graph's output-head work in both arms.
+Passive validation selects Llama's last position from `GetOutput`; it never
+calls `GetLogits` to advance a pending token. Performance does not add this
+validation read to its timed phases.
+
 The 128 emissions contain 127 logical decode forwards. Source-derived native
 decoder session calls additionally include Qwen Original's first recurrent
 capture fixup. Llama has no recurrent-state fixup. All native overhead remains
