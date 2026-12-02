@@ -20,7 +20,7 @@ namespace {
 constexpr char kTestName[] = "skip_rms_norm_q8_1_test";
 using hipdnn_ep::test::DeviceBuffer;
 
-constexpr int kThreads = 256;
+constexpr int kMaxThreads = 1024;
 constexpr int64_t kHiddenSize = 4096;
 constexpr float kEpsilon = 1.0e-5f;
 constexpr size_t kGuardBytes = 64;
@@ -38,11 +38,22 @@ bool checkHip(hipError_t error, const char *operation) {
   return hipdnn_ep::test::checkHip(error, operation, kTestName);
 }
 
-// This staged reference deliberately uses the same F32 per-thread accumulation
-// and wave-then-block reduction as the fused kernel. It materializes normalized,
-// then calls the independently tested public Q8_1 preparation entry point.
-// Therefore byte equality below proves that fusion did not change the Q8_1
-// rounding contract by removing the normalized intermediate.
+// The block size hip_skip_rms_norm_q8_1 launches a row with. The order of the
+// sum of squares, and so the bits of inverseRms, depend on it.
+int fusedThreads(int64_t rows, int64_t K) {
+  if (rows <= 64 && K % 1024 == 0)
+    return 1024;
+  if (rows <= 64 && K % 512 == 0)
+    return 512;
+  return 256;
+}
+
+// This staged reference deliberately uses the same block size (fusedThreads),
+// F32 per-thread accumulation and wave-then-block reduction as the fused
+// kernel. It materializes normalized, then calls the independently tested
+// public Q8_1 preparation entry point. Therefore byte equality below proves
+// that fusion did not change the Q8_1 rounding contract by removing the
+// normalized intermediate.
 __global__ void referenceAddRmsNorm(const float *__restrict__ lhs,
                                     const float *__restrict__ rhs,
                                     const float *__restrict__ scale,
@@ -51,7 +62,7 @@ __global__ void referenceAddRmsNorm(const float *__restrict__ lhs,
                                     float epsilon) {
   const int64_t row = blockIdx.x;
   const int64_t rowOffset = row * K;
-  __shared__ float reduction[kThreads];
+  __shared__ float reduction[kMaxThreads / 32];
   __shared__ float inverseRms;
 
   float localSumSquares = 0.0f;
@@ -104,14 +115,14 @@ bool verifyCanonicalSemantics(const std::vector<float> &lhs,
                               const std::vector<float> &scale,
                               const std::vector<uint8_t> &residualBytes,
                               const std::vector<uint8_t> &q8Bytes, int64_t rows,
-                              const char *name) {
+                              int64_t K, const char *name) {
   constexpr float kNormalizedAbsoluteTolerance = 2.5e-2f;
   constexpr float kSumAbsoluteTolerance = 5.0e-2f;
-  const int64_t blocksPerRow = kHiddenSize / HIP_Q8_1_BLOCK_ELEMENTS;
+  const int64_t blocksPerRow = K / HIP_Q8_1_BLOCK_ELEMENTS;
   for (int64_t row = 0; row < rows; ++row) {
     double sumSquares = 0.0;
-    for (int64_t column = 0; column < kHiddenSize; ++column) {
-      const size_t index = static_cast<size_t>(row * kHiddenSize + column);
+    for (int64_t column = 0; column < K; ++column) {
+      const size_t index = static_cast<size_t>(row * K + column);
       const float expectedResidual = lhs[index] + rhs[index];
       float actualResidual;
       std::memcpy(&actualResidual, residualBytes.data() + index * sizeof(float),
@@ -126,7 +137,7 @@ bool verifyCanonicalSemantics(const std::vector<float> &lhs,
       sumSquares += static_cast<double>(expectedResidual) * expectedResidual;
     }
     const double inverseRms =
-        1.0 / std::sqrt(sumSquares / static_cast<double>(kHiddenSize) +
+        1.0 / std::sqrt(sumSquares / static_cast<double>(K) +
                         static_cast<double>(kEpsilon));
     for (int64_t blockIndex = 0; blockIndex < blocksPerRow; ++blockIndex) {
       Q8_1Block block{};
@@ -136,12 +147,11 @@ bool verifyCanonicalSemantics(const std::vector<float> &lhs,
       const float q8Scale = halfBitsToFloat(block.d);
       for (int64_t lane = 0; lane < HIP_Q8_1_BLOCK_ELEMENTS; ++lane) {
         const size_t index = static_cast<size_t>(
-            row * kHiddenSize + blockIndex * HIP_Q8_1_BLOCK_ELEMENTS +
-            lane);
+            row * K + blockIndex * HIP_Q8_1_BLOCK_ELEMENTS + lane);
         const float residual = lhs[index] + rhs[index];
         const float expectedNormalized =
             static_cast<float>(static_cast<double>(residual) * inverseRms *
-                               scale[index % static_cast<size_t>(kHiddenSize)]);
+                               scale[index % static_cast<size_t>(K)]);
         const float dequantized = q8Scale * static_cast<float>(block.qs[lane]);
         if (std::fabs(dequantized - expectedNormalized) >
             kNormalizedAbsoluteTolerance) {
@@ -193,16 +203,16 @@ bool verifyCanonicalSemantics(const std::vector<float> &lhs,
   return true;
 }
 
-bool runCase(hipStream_t stream, int64_t rows, const char *name) {
-  const size_t elementCount = static_cast<size_t>(rows * kHiddenSize);
+bool runCase(hipStream_t stream, int64_t rows, int64_t K, const char *name) {
+  const size_t elementCount = static_cast<size_t>(rows * K);
   const size_t tensorBytes = elementCount * sizeof(float);
-  const size_t q8Bytes =
-      static_cast<size_t>(rows * (kHiddenSize / HIP_Q8_1_BLOCK_ELEMENTS) *
-                          HIP_Q8_1_BLOCK_SIZE);
+  const size_t q8Bytes = static_cast<size_t>(
+      rows * (K / HIP_Q8_1_BLOCK_ELEMENTS) * HIP_Q8_1_BLOCK_SIZE);
+  const int threads = fusedThreads(rows, K);
 
   std::vector<float> lhs(elementCount);
   std::vector<float> rhs(elementCount);
-  std::vector<float> scale(static_cast<size_t>(kHiddenSize));
+  std::vector<float> scale(static_cast<size_t>(K));
   for (size_t index = 0; index < elementCount; ++index) {
     lhs[index] = 0.75f * std::sin(static_cast<float>(index + 3) * 0.013f);
     rhs[index] = 0.5f * std::cos(static_cast<float>(index + 11) * 0.017f);
@@ -252,22 +262,22 @@ bool runCase(hipStream_t stream, int64_t rows, const char *name) {
   }
 
   hipLaunchKernelGGL(
-      referenceAddRmsNorm, dim3(static_cast<unsigned>(rows)), dim3(kThreads), 0,
+      referenceAddRmsNorm, dim3(static_cast<unsigned>(rows)), dim3(threads), 0,
       stream, static_cast<const float *>(deviceLhs.get()),
       static_cast<const float *>(deviceRhs.get()),
       static_cast<const float *>(deviceScale.get()),
       static_cast<float *>(referenceResidual.get()),
-      static_cast<float *>(referenceNormalized.get()), kHiddenSize, kEpsilon);
+      static_cast<float *>(referenceNormalized.get()), K, kEpsilon);
   if (!checkHip(hipGetLastError(), "reference add/rms launch") ||
       hip_quantize_q8_1(
           stream, static_cast<const float *>(referenceNormalized.get()),
-          referenceQ8.get(), rows, kHiddenSize, /*batch_count=*/1) != 0 ||
+          referenceQ8.get(), rows, K, /*batch_count=*/1) != 0 ||
       hip_skip_rms_norm_q8_1(
           stream, static_cast<const float *>(deviceLhs.get()),
           static_cast<const float *>(deviceRhs.get()),
           static_cast<const float *>(deviceScale.get()),
-          static_cast<float *>(fusedResidual.get()), fusedQ8.get(), rows,
-          kHiddenSize, kEpsilon) != 0) {
+          static_cast<float *>(fusedResidual.get()), fusedQ8.get(), rows, K,
+          kEpsilon) != 0) {
     std::fprintf(stderr, "ggml_add_rms_norm_q8_test: %s kernel launch failed\n",
                  name);
     return false;
@@ -316,14 +326,14 @@ bool runCase(hipStream_t stream, int64_t rows, const char *name) {
       !hasGuard(actualQ8, q8Bytes, "fused Q8") ||
       !hasGuard(expectedQ8, q8Bytes, "reference Q8") ||
       !verifyCanonicalSemantics(lhs, rhs, scale, actualResidual, actualQ8, rows,
-                                name)) {
+                                K, name)) {
     return false;
   }
 
-  std::printf("%s rows=%lld K=%lld passed with byte-identical residual and "
-              "Q8_1 output\n",
-              name, static_cast<long long>(rows),
-              static_cast<long long>(kHiddenSize));
+  std::printf("%s rows=%lld K=%lld threads=%d passed with byte-identical "
+              "residual and Q8_1 output\n",
+              name, static_cast<long long>(rows), static_cast<long long>(K),
+              threads);
   return true;
 }
 
@@ -343,9 +353,23 @@ int main() {
   if (!checkHip(hipStreamCreate(&stream), "hipStreamCreate"))
     return 1;
 
-  const bool decode = runCase(stream, 1, "integer-sum decode");
-  const bool batchedDecode = runCase(stream, 8, "scaled-sum batched decode");
-  const bool prefill = runCase(stream, 40, "scaled-sum prefill");
+  // 1024 threads: up to 64 rows and K a multiple of 1024.
+  const bool decode = runCase(stream, 1, kHiddenSize, "integer-sum decode");
+  const bool batchedDecode =
+      runCase(stream, 8, kHiddenSize, "scaled-sum batched decode");
+  const bool prefill = runCase(stream, 40, kHiddenSize, "scaled-sum prefill");
+  // 512 threads: K an odd multiple of 512. At K=16896 a thread has more
+  // columns than it keeps in registers and reads them back.
+  const bool decode512 = runCase(stream, 1, 2560, "512-thread decode");
+  const bool prefill512 = runCase(stream, 40, 2560, "512-thread prefill");
+  const bool readBack512 = runCase(stream, 1, 16896, "512-thread read-back");
+  // 256 threads: K an odd multiple of 256, or more than 64 rows.
+  const bool decode256 = runCase(stream, 1, 2304, "256-thread decode");
+  const bool prefill256 =
+      runCase(stream, 65, kHiddenSize, "256-thread prefill");
+  // K=3072: a decode step's row at 1024 threads, a 512-token prefill at 256.
+  const bool decode3072 = runCase(stream, 1, 3072, "3072-wide decode");
+  const bool prefill3072 = runCase(stream, 512, 3072, "3072-wide prefill");
   const bool rejectsNull =
       hip_skip_rms_norm_q8_1(stream, nullptr, nullptr, nullptr, nullptr,
                                  nullptr, 1, kHiddenSize, kEpsilon) != 0;
@@ -365,8 +389,10 @@ int main() {
                                  -1.0f) != 0;
 
   const bool destroyed = checkHip(hipStreamDestroy(stream), "stream destroy");
-  return decode && batchedDecode && prefill && rejectsNull &&
-                 rejectsK && rejectsEpsilon && destroyed
+  return decode && batchedDecode && prefill && decode512 && prefill512 &&
+                 readBack512 && decode256 && prefill256 && decode3072 &&
+                 prefill3072 && rejectsNull && rejectsK && rejectsEpsilon &&
+                 destroyed
              ? 0
              : 1;
 }
