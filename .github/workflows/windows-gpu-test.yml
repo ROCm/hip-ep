@@ -1156,10 +1156,9 @@ jobs:
           path: gpu-test-package
 
       # -----------------------------------------------------------------------
-      # GenAI accuracy: the accuracy framework vendored in
-      # test/genai_accuracy/framework on each model in matrix.models (PPL_VLM
-      # for VLMs, PPL for LLMs) through the AMDGPU (HIP) EP, gated against the
-      # latest main run. The framework copy, venv and HF cache persist under
+      # GenAI accuracy: hipdnn-accuracy-test on each model in matrix.models
+      # (PPL_VLM for VLMs, PPL for LLMs) through the AMDGPU (HIP) EP, gated
+      # against the latest main run. The framework, venv and HF cache persist under
       # runner.workspace/genai-accuracy. Qwen3.8-Flash-Next is downloaded from
       # Hugging Face into runner.workspace/genai-accuracy/models; the others are
       # the models the OGA / VLM benchmark steps use, staged on the runner under

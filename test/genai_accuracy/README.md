@@ -6,9 +6,9 @@ Licensed under the MIT License.
 # GenAI Accuracy Gate
 
 `run_genai_accuracy.py` runs an end-to-end GenAI accuracy test on the AMDGPU
-(HIP) EP from a `gpu-test-package`. It uses the accuracy test framework
-vendored in [`framework/`](framework/) (see [Vendored framework](#vendored-framework))
-and is the GitHub Actions port of the HIP EP GenAI Jenkins accuracy
+(HIP) EP from a `gpu-test-package`. It uses the
+[hipdnn-accuracy-test](https://github.com/AMDmoore/hipdnn-accuracy-test)
+framework and is the GitHub Actions port of the HIP EP GenAI Jenkins accuracy
 flow (`TEST_MODE=accuracy`, `GENAI_ACCURACY_TESTS=PPL`, `LLM_RUN_EPS=hip`).
 
 The `genai_accuracy` job of the `Windows GPU Test` workflow
@@ -59,7 +59,7 @@ model list includes them.
 | Item | Value |
 |------|-------|
 | EP | `AMDGPU` with `profile: hip` in every session, `session.disable_cpu_ep_fallback=1`, `search.chunk_size=512` (`gemma-4-E4B-it-fp16-int4-kquant-prune-logits` sets no chunk size and uses `enable_graph_capture=0`; a staged model whose `genai_config.json` already selects `AMDGPU` keeps its provider options) |
-| Framework | vendored in `framework/`; `result.json` records a hash of its sources (`framework_hash`) |
+| Framework | hipdnn-accuracy-test, `main` branch at the time `prepare` runs; `result.json` records the commit |
 | Python | 3.14 venv with the package's `onnxruntime_directml` and `onnxruntime_genai_directml` wheels |
 
 `session.disable_cpu_ep_fallback=1` makes session creation fail if any node
@@ -74,7 +74,7 @@ would fall back to the CPU EP. A passing run therefore measured the GPU path.
    most 2% over its `<model>/result.json` in the same runner's results
    artifact of the latest successful `Windows Build` push run on `main` that
    has one. Lower perplexity is better. A model's baseline is used only when its
-   model revision, framework sources, and test parameters match this run. Pushes
+   model revision, framework commit, and test parameters match this run. Pushes
    report the delta without gating. A model with no comparable baseline is not
    gated.
 
@@ -95,7 +95,7 @@ per file, so the root cause is visible without downloading the artifact.
 `--cache-root` (`<runner.workspace>/genai-accuracy` in CI) persists across runs:
 
 ```text
-accuracy-framework/     copy of framework/, replaced by every prepare
+hipdnn-accuracy-test/   framework checkout, updated to main by prepare
 genai-accuracy-venv/    venv, rebuilt when the Python or pinned packages change
 hf-home/                Hugging Face cache (datasets)
 genai-models/<model>    link to the model in the model store
@@ -162,29 +162,11 @@ python test/genai_accuracy/run_genai_accuracy.py report \
 
 ## Changing the pins
 
-A change to the vendored framework's sources, a model `revision` change, a
-change to a model's test parameters, or a change to the framework's
-`PPL`/`PPL_VLM` parameters makes the main baseline non-comparable for the
-affected models. PRs then run ungated for them until such a change has a
-successful run on `main`.
-
-## Vendored framework
-
-`framework/` is a copy of
-[hipdnn-accuracy-test](https://github.com/AMDmoore/hipdnn-accuracy-test) at
-commit `21139b0669573c03d62e4b082e95de5688539348`, kept in this repository so
-the gate no longer fetches the upstream `main` at run time and a framework
-change is reviewed with the PR that makes it. It matches upstream apart from
-trailing-whitespace and final-newline fixes made by the pre-commit hooks, and
-the MMLU dataset (`tests/MMLU/mmlu_data/`, about 7 MB) and the upstream
-`.gitignore` are left out: the gate runs only `PPL` and `PPL_VLM`, and running
-`MMLU` needs the dataset placed in `framework/tests/MMLU/mmlu_data/` first.
-
-The directory is exempt from the license-header and Ruff hooks so it stays
-diffable against upstream. To pick up upstream changes, replace its contents
-with the new upstream tree (still without `tests/MMLU/mmlu_data/` and
-`.gitignore`), keep any local fixes, and update the commit above.
-
-`prepare` copies `framework/` to `<cache-root>/accuracy-framework/`, and `run`
-executes `run_accuracy.py` from that copy, because `run` places
-`amdgpu-ep.dll` next to it.
+The framework is not pinned: `ACCURACY_REPO_REF` is `main`, and every run
+records the framework commit it used. A new framework commit, a model
+`revision` change, a change to a model's test parameters, or a change to the
+framework's `PPL`/`PPL_VLM` parameters makes the main baseline non-comparable
+for the affected models. PRs then run ungated for them until such a change has
+a successful run on `main`. Because the framework follows its `main`, every
+framework update suspends gating this way; set `ACCURACY_REPO_REF` to a commit
+to pin it again.
