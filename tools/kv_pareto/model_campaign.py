@@ -146,7 +146,7 @@ def main():
         for path in args.model_dir.glob("*.data")
     ]
     source = Path(env.get("HIPEP_GENAI_SOURCE", ""))
-    if (source / ".git").exists():
+    if env.get("HIPEP_GENAI_SOURCE") and (source / ".git").exists():
         manifest["genai_source_revision"] = subprocess.check_output(
             ["git", "-C", str(source), "rev-parse", "HEAD"], text=True
         ).strip()

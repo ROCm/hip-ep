@@ -1,17 +1,172 @@
 {
   "schema_version": 2,
-  "measured_source": "cd6d2871af7074912009c938ed245b5bdbd45dfb",
+  "measured_source": "276f50e4668e3de88967147c0a816c8631abe9d7",
   "manifest": {
-    "integration": "f44de752b940553b3fca2141a358708168370e43",
-    "package_revision": "cd6d2871af7074912009c938ed245b5bdbd45dfb",
+    "package_provenance": {
+      "upstream": "a983306d04bdbe1ba0cd65cd2ed60d39c624c45e",
+      "pr_head": "6920c9f14b9f999174934c834788e21d8ae79a5a",
+      "github_merge": "276f50e4668e3de88967147c0a816c8631abe9d7",
+      "verified_tree": "d31bd7c5df260a1850980438e5bd0225a86063fb",
+      "source_note": "Completed Linux CI checkout log verifies the merge revision; git diff confirms identical tree to corrected codec PR head.",
+      "upstream_run": 46909035835,
+      "pr_run": 46987575337,
+      "sdk_url": "https://stable.repo.amd.com/rocm/core/tarball/therock-dist-linux-gfx1151-10.1.0.tar.gz",
+      "sdk_hip_version": "7.16.26385",
+      "architecture": "gfx11-generic on gfx1151 hardware",
+      "llvm_project": "f035b2b9a54225f61da18fd5abc4489df189dc57",
+      "ort_version": "1.31.0",
+      "ort_fork": "mingyueliuh/onnxruntime",
+      "oga_version": "0.19.0",
+      "oga_note": "Temporary fork v0.19.0 includes PR 2875; OGA_PR_PATCHES is empty in workflow.",
+      "runtime_manifest": "isolated-runtime.json",
+      "oga_fork": "pschlan-amd/onnxruntime-genai",
+      "ort_source_revision": "402979ac1bef89dcd55add41eaa7277c407599eb",
+      "oga_source_revision": "5431cbd3129c60a882a1e19c942159735f10d287",
+      "source_marker_note": "hip-ep-revision.txt was added locally from the verified CI checkout log; the uploaded artifact does not include this file.",
+      "artifact": {
+        "id": 15665670508,
+        "node_id": "MDg6QXJ0aWZhY3QxNTY2NTY3MDUwOA==",
+        "name": "linux-gpu-test-package",
+        "size_in_bytes": 556553596,
+        "url": "https://api.github.com/repos/ROCm/hip-ep/actions/artifacts/15665670508",
+        "archive_download_url": "https://api.github.com/repos/ROCm/hip-ep/actions/artifacts/15665670508/zip",
+        "expired": false,
+        "digest": "sha256:6b6bafc108e4e03a8df7d46955a5a05f9f0e5adce7eaf2c834d72e477aed1345",
+        "created_at": "2026-12-02T23:10:15Z",
+        "updated_at": "2026-12-02T23:10:15Z",
+        "expires_at": "2026-12-05T23:09:36Z",
+        "workflow_run": {
+          "id": 46987575337,
+          "repository_id": 1134561571,
+          "head_repository_id": 1134561571,
+          "head_branch": "users/rohrajes/kv-pareto",
+          "head_sha": "6920c9f14b9f999174934c834788e21d8ae79a5a"
+        }
+      },
+      "python_packages": {
+        "onnx": "1.21.0",
+        "numpy": "2.5.5",
+        "ml-dtypes": "0.7.0",
+        "onnxruntime": "1.31.0",
+        "onnxruntime-genai": "0.19.0",
+        "pytest": "9.2.0"
+      },
+      "onnx_pin_note": "ONNX 1.23 emits IR14 by default; pinned ORT1.31 supports IR13. Host-length model builder requires a compatible ONNX version.",
+      "sdk_sha256": "50deb993035bc2f6a5aba5e3de8d476d8c512a2eec2cbfd5aa569d71e0b8b337",
+      "wheel_hashes": {
+        "onnxruntime-1.31.0-cp314-cp314-linux_x86_64.whl": "d16ed610c3a63e372b656ced68873f72b65c3fe31bce6303a483b5a2c4c32ca9",
+        "onnxruntime_genai-0.19.0-cp314-cp314-linux_x86_64.whl": "0405cec573fa8a4f7b86a483d59f7314eeadff10b6c3ae309f10009cb8f2bf6a"
+      },
+      "binaries": {
+        "libhipgpu.so": "cdb434b0f4652adaea80c052ccb9cb55d3b19e2fe6133d368bc1e81e5b6cba80",
+        "libcustom_kernels_gfx11-generic.so": "618f1523785b2161e09bba3c14b50ac512b9950e3055cbf59179fd7d0204b4af"
+      }
+    },
+    "runtime_isolation": {
+      "reason": "CI ubuntu-latest package requires GLIBC_2.43 and GLIBCXX_3.4.34; host Ubuntu 24.04 has GLIBC_2.39",
+      "method": "workspace-only glibc and libstdc++ extraction; private Python ELF interpreter/RPATH; private sitecustomize preloads libstdc++; copied compiler launchers use same interpreter; original EP, kernel and wheel binaries preserved",
+      "downloads": [
+        "https://mirrors.edge.kernel.org/ubuntu/pool/main/g/glibc/libc6_2.43-2ubuntu2.7_amd64.deb",
+        "https://mirrors.edge.kernel.org/ubuntu/pool/main/g/gcc-16/libstdc++6_16.2.0-6ubuntu1_amd64.deb"
+      ],
+      "files": {
+        "/home/rohrajes/hip-ep-e2e/.tools/ship-glibc/libc6.deb": "be83aefc14597fba683031a520f303950a7338b95d74decbe625faa51c49933e",
+        "/home/rohrajes/hip-ep-e2e/.tools/ship-glibc/libstdcxx.deb": "c7221cddfa04e17afb02d669828539f4526e9741d9b0d3c00a68fb848dcd5704",
+        "/home/rohrajes/hip-ep-e2e/.tools/ship-venv/bin/python": "464787763417f301b7254149caa5be92b106dcde94ba3315b5bbab53de05f72d",
+        "/home/rohrajes/hip-ep-e2e/.tools/ship-venv/lib/python3.14/site-packages/sitecustomize.py": "444a8201af7e11e2de085b33cf03435f53bb7f2ba641ed0477c593039fbb0fb1"
+      },
+      "upstream_stream": {
+        "traffic_gbps": 223.57076372538222,
+        "median_ms": 1.801010012626648
+      },
+      "compiler_launchers": [
+        {
+          "source": "/home/rohrajes/hip-ep-e2e/benchmark-runs/pr1398-review/pr-package/bin/onnxruntime_perf_test",
+          "original_sha256": "00e795779862aa517f83b67201c552ba066f5cc302216ac6035346063e7d1323",
+          "launcher": "/home/rohrajes/hip-ep-e2e/benchmark-runs/pr1398-review/pr-launch/bin/onnxruntime_perf_test",
+          "launcher_sha256": "3d6f19231f1699e1a0d0e80f0e7fc4faec6d8bf0a5002ea1d675d2250da1b720"
+        },
+        {
+          "source": "/home/rohrajes/hip-ep-e2e/benchmark-runs/pr1398-review/pr-package/bin/model_benchmark",
+          "original_sha256": "f0afa598a4f647b939af337282d9120908e11e674a5bb3117f0bba0baf1132c4",
+          "launcher": "/home/rohrajes/hip-ep-e2e/benchmark-runs/pr1398-review/pr-launch/bin/model_benchmark",
+          "launcher_sha256": "16d7f9904006c1b1f525790fbb46f04d17db7eb7c75d361ba7dd84bf76301cb0"
+        },
+        {
+          "source": "/home/rohrajes/hip-ep-e2e/benchmark-runs/pr1398-review/pr-package/bin/hip-mlir-opt",
+          "original_sha256": "9fe588e69e8b88f00af8e6b9c705354372e815a75803e206a8c5100b221dc73b",
+          "launcher": "/home/rohrajes/hip-ep-e2e/benchmark-runs/pr1398-review/pr-launch/bin/hip-mlir-opt",
+          "launcher_sha256": "854bc7aaa8c50660b8782c2da8594326b93deeb928a41729a3a968504096287e"
+        },
+        {
+          "source": "/home/rohrajes/hip-ep-e2e/benchmark-runs/pr1398-review/pr-package/bin/hip-inspect",
+          "original_sha256": "211e2ec9dd6bc05a1f9f107f4af521039969a8d22fece259cb0d46893693d040",
+          "launcher": "/home/rohrajes/hip-ep-e2e/benchmark-runs/pr1398-review/pr-launch/bin/hip-inspect",
+          "launcher_sha256": "4673a38e996b1c25afb2e5443724f89371883d965975a13353892912725ae74b"
+        },
+        {
+          "source": "/home/rohrajes/hip-ep-e2e/benchmark-runs/pr1398-review/pr-package/bin/ld.lld",
+          "original_sha256": "63f55f866cc9b5fba34ce6ef0afc8f1384c2ffcb541e6b4f874d37fd82ab84a2",
+          "launcher": "/home/rohrajes/hip-ep-e2e/benchmark-runs/pr1398-review/pr-launch/bin/ld.lld",
+          "launcher_sha256": "1d20381c371552f1a189044ead409dede544717e7b358ad2c8489bab9b06e757"
+        },
+        {
+          "source": "/home/rohrajes/hip-ep-e2e/benchmark-runs/pr1398-review/pr-package/bin/hip-compiler",
+          "original_sha256": "986c492dc1b16debff9aa6b6d747d2607e1e1f3a1ac7403291fffea5b558321b",
+          "launcher": "/home/rohrajes/hip-ep-e2e/benchmark-runs/pr1398-review/pr-launch/bin/hip-compiler",
+          "launcher_sha256": "efdac313f06f8d495478e897fdb36325405488e21284d12465afee832b850309"
+        },
+        {
+          "source": "/home/rohrajes/hip-ep-e2e/benchmark-runs/pr1398-review/pr-package/bin/hip-test",
+          "original_sha256": "0660f548e33162dc593c15cd904520396b9a5fdafb66139b6723402fae693c37",
+          "launcher": "/home/rohrajes/hip-ep-e2e/benchmark-runs/pr1398-review/pr-launch/bin/hip-test",
+          "launcher_sha256": "2ee629fc061c1eaf12bfa47a1bcae48bc8f08fce842fe80dbe63b3197179e640"
+        },
+        {
+          "source": "/home/rohrajes/hip-ep-e2e/benchmark-runs/pr1398-review/pr-package/bin/clang-24",
+          "original_sha256": "2f355ad9e075ddb31fc030445672fd4f8abbb495dfc7f89a1d6352ba12a28f80",
+          "launcher": "/home/rohrajes/hip-ep-e2e/benchmark-runs/pr1398-review/pr-launch/bin/clang-24",
+          "launcher_sha256": "678d3d6b34314dac7a6a0c1e0a71fe4cac4495d8abca49a116152897761d82ec"
+        },
+        {
+          "source": "/home/rohrajes/hip-ep-e2e/benchmark-runs/pr1398-review/pr-package/bin/lld",
+          "original_sha256": "63f55f866cc9b5fba34ce6ef0afc8f1384c2ffcb541e6b4f874d37fd82ab84a2",
+          "launcher": "/home/rohrajes/hip-ep-e2e/benchmark-runs/pr1398-review/pr-launch/bin/lld",
+          "launcher_sha256": "1d20381c371552f1a189044ead409dede544717e7b358ad2c8489bab9b06e757"
+        },
+        {
+          "source": "/home/rohrajes/hip-ep-e2e/benchmark-runs/pr1398-review/pr-package/bin/hip-onnx-runner",
+          "original_sha256": "0b3df93e0316529ca915406702b1af4a8e659aa0824f4bffa58a02e9c88a1970",
+          "launcher": "/home/rohrajes/hip-ep-e2e/benchmark-runs/pr1398-review/pr-launch/bin/hip-onnx-runner",
+          "launcher_sha256": "809a845add41a7e6d5f3b0e9cbfa0d1c13d0a98f3752c7c7b10ec7ad884005c3"
+        },
+        {
+          "source": "/home/rohrajes/hip-ep-e2e/benchmark-runs/pr1398-review/pr-package/bin/clang++",
+          "original_sha256": "2f355ad9e075ddb31fc030445672fd4f8abbb495dfc7f89a1d6352ba12a28f80",
+          "launcher": "/home/rohrajes/hip-ep-e2e/benchmark-runs/pr1398-review/pr-launch/bin/clang++",
+          "launcher_sha256": "678d3d6b34314dac7a6a0c1e0a71fe4cac4495d8abca49a116152897761d82ec"
+        },
+        {
+          "source": "/home/rohrajes/hip-ep-e2e/benchmark-runs/pr1398-review/pr-package/bin/clang",
+          "original_sha256": "2f355ad9e075ddb31fc030445672fd4f8abbb495dfc7f89a1d6352ba12a28f80",
+          "launcher": "/home/rohrajes/hip-ep-e2e/benchmark-runs/pr1398-review/pr-launch/bin/clang",
+          "launcher_sha256": "678d3d6b34314dac7a6a0c1e0a71fe4cac4495d8abca49a116152897761d82ec"
+        }
+      ]
+    },
+    "integration": "22df1ebd10610e2b4801b2d718d220a0e8d0f491",
+    "package_revision": "276f50e4668e3de88967147c0a816c8631abe9d7",
     "genai_version": "0.19.0",
+    "genai_source_revision": "5431cbd3129c60a882a1e19c942159735f10d287",
+    "ort_build_info": "ORT Build Info: git-branch=HEAD, git-commit-id=402979a, fp8-kv-cache=1, build type=Release",
     "ort_version": "1.31.0",
-    "dependency_status": "GenAI 0.19 target",
-    "genai_module": "/home/rohrajes/hip-ep-e2e/genai019-package/onnxruntime_genai/__init__.py",
+    "dependency_status": "CI-built GenAI 0.19 from temporary fork with PR 2875 already applied; CI-built ORT 1.31 from temporary fork; see package-provenance.json",
+    "platform": "Linux gfx1151, TheRock gfx1151 10.1.0 distribution / HIP 7.16.26385, CI ORT 1.31; main pinned LLVM; 2 OpenMP/OpenBLAS threads",
+    "genai_module": "/home/rohrajes/hip-ep-e2e/.tools/ship-venv/lib/python3.14/site-packages/onnxruntime_genai/__init__.py",
     "model_dir": "/var/tmp/models/Qwen3.8-27B_gpuep_1.0_gpu_128",
     "model_revision": "9b37cf56a001720ba7ce98ff80ea651b02e5931b",
     "args": {
-      "out": "/home/rohrajes/hip-ep-e2e/benchmark-runs/pr1402-refresh/model-campaign-genai019-warmed",
+      "out": "/home/rohrajes/hip-ep-e2e/benchmark-runs/pr1398-review/model-campaign",
       "model_dir": "/var/tmp/models/Qwen3.8-27B_gpuep_1.0_gpu_128",
       "genai_version": "0.19.0",
       "prompts": [
@@ -34,34 +189,50 @@
     "memory_scope": "0.5s sampled whole-device Linux GTT/VRAM and child process RSS; includes other processes; does not count requested HIP allocations",
     "binaries": {
       "HIPEP_EP_LIBRARY": {
-        "path": "/home/rohrajes/hip-ep-e2e/hipep-discovery/artifacts/kv-pareto-pr1402-package/lib/libhipgpu.so",
-        "sha256": "020459ef08e29e9c425e037fa0919eed0cf58ca23a4e8de894425e8bfd77b5f3"
+        "path": "/home/rohrajes/hip-ep-e2e/benchmark-runs/pr1398-review/pr-package/lib/libhipgpu.so",
+        "sha256": "cdb434b0f4652adaea80c052ccb9cb55d3b19e2fe6133d368bc1e81e5b6cba80"
       },
       "HIPEP_KERNEL_LIBRARY": {
-        "path": "/home/rohrajes/hip-ep-e2e/hipep-discovery/artifacts/kv-pareto-pr1402-package/lib/libcustom_kernels_gfx1151.so",
-        "sha256": "26245663804c6f2bffcfe4ba0b3a04fda427b8e5d39ac8857a79ea6d406bef39"
+        "path": "/home/rohrajes/hip-ep-e2e/benchmark-runs/pr1398-review/pr-package/lib/libcustom_kernels_gfx11-generic.so",
+        "sha256": "618f1523785b2161e09bba3c14b50ac512b9950e3055cbf59179fd7d0204b4af"
       }
     },
     "genai_binaries": {
-      "onnxruntime_genai.cpython-312-x86_64-linux-gnu.so": {
-        "path": "/home/rohrajes/hip-ep-e2e/genai019-package/onnxruntime_genai/onnxruntime_genai.cpython-312-x86_64-linux-gnu.so",
-        "sha256": "04f7b19e23ee895a8a27ac00702d8086358f9ac381c2ef1dd978f77b34921469"
+      "onnxruntime_genai.cpython-314-x86_64-linux-gnu.so": {
+        "path": "/home/rohrajes/hip-ep-e2e/.tools/ship-venv/lib/python3.14/site-packages/onnxruntime_genai/onnxruntime_genai.cpython-314-x86_64-linux-gnu.so",
+        "sha256": "7c654d8a9556097f28afe8a97b60d312ca27f05d916c15aedf24f6303a0aba10"
       },
       "libonnxruntime-genai.so": {
-        "path": "/home/rohrajes/hip-ep-e2e/genai019-package/onnxruntime_genai/libonnxruntime-genai.so",
-        "sha256": "951cdbb57949a4b9c754f17802e76460d538fd24571f747fde2461474650fc5a"
+        "path": "/home/rohrajes/hip-ep-e2e/.tools/ship-venv/lib/python3.14/site-packages/onnxruntime_genai/libonnxruntime-genai.so",
+        "sha256": "66edd9e99740b8901b8b3e5752d7727fe0b05ec3a1304c132382e20ba9570aa3"
       }
     },
     "documentation_only_changes_since_build": [
-      "docs/design/kv-pareto-current-performance.md",
-      "docs/design/kv-pareto-kernel-performance.json",
-      "docs/design/kv-pareto-model-performance.json",
-      "docs/design/kv-pareto.md"
+      "docs/design/kv-pareto.md",
+      "tools/kv_pareto/README.md",
+      "tools/kv_pareto/attention_bench.py",
+      "tools/kv_pareto/attention_campaign.py",
+      "tools/kv_pareto/check_genai.py",
+      "tools/kv_pareto/codec_reference.py",
+      "tools/kv_pareto/model_bench.py",
+      "tools/kv_pareto/model_campaign.py",
+      "tools/kv_pareto/prepare_model.py",
+      "tools/kv_pareto/quality.py",
+      "tools/kv_pareto/requirements.txt",
+      "tools/kv_pareto/stream.py",
+      "tools/kv_pareto/support.py"
     ],
     "drivers": {
-      "native_gqa/genai_warmed_bench.py": "f7fd108f6684d26195d45fa10f09f85e05fc6b2c51c768c6fec335c98a45480f",
-      "scripts/prepare_genai_model.py": "0f4f0bfdc758b90172fb46885a44f2a89925f8e94a4175db3a5a62387043b0bd",
-      "scripts/run_kv_pareto_warmed_model_campaign.py": "4da16dedbdcf7fd6fa6af276f226f58ea1a013ab41f4be70672ea5d090f30b48"
+      "attention_bench.py": "3e23d2629b4ac7589a008de1befaacdbcc2b6b2646afd169ba94f1b1bc64419c",
+      "attention_campaign.py": "13fdc3595f81b4107d1eec79c6eba1c262479dfb026bd5a438ad1b4b5af7a730",
+      "check_genai.py": "cf514e82a652c92ad73bd3d1a4f75a2cd173a5f44552101289f19444802c56a9",
+      "codec_reference.py": "3fd67fb6bad2f1ff06dd09056029027caf2edb0af3f96b24adce46b704d56b5f",
+      "model_bench.py": "eb55573d2dd19aae8b390b8987fd254a6080a4f3f8c3b623558d13310b01d804",
+      "model_campaign.py": "30e58fc325c739e16a2ad4ec69127c53f3e8d18c8200f41817de41420ee9a9e4",
+      "prepare_model.py": "31b6f4bb494ab63576a6e5fb0e15cc8e6af59934fddc74efd9fbc0b90ffc6cca",
+      "quality.py": "f905c7a262848202098c658c60f29a85b56ce86c8a886586c8c73ec6db9c0b24",
+      "stream.py": "bbf21b40450dc43183851e9127a9ca4766bccdda90e9eb83f5233a30a6314355",
+      "support.py": "5f4be716c6e3d5600f57b425b8097f586a6c1eeaf1422d15161ecc0f85a6dda7"
     },
     "weights": [
       {
@@ -83,41 +254,85 @@
         "device": 64513
       }
     ],
-    "genai_source_revision": "331d6ebb9fab31e4a3bc04c2b873457181813408",
-    "genai_source_patch_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-    "recoveries": [
-      {
-        "started": 1794984893.2622938,
-        "completed_legs_preserved": 96,
-        "missing_cases": [
-          {
-            "round": 3,
-            "prompt": 4096,
-            "turns": 8,
-            "mode": "stock"
-          },
-          {
-            "round": 3,
-            "prompt": 4096,
-            "turns": 8,
-            "mode": "ring"
-          },
-          {
-            "round": 3,
-            "prompt": 4096,
-            "turns": 8,
-            "mode": "k8v8"
-          }
-        ],
-        "interrupted_label": "r3-stock-p4096-t8",
-        "interrupted_log": "r3-stock-p4096-t8.log",
-        "reason": "Recorded statuses remained running after the benchmark and finalizer processes disappeared; exact cause unknown.",
-        "controller": "/home/rohrajes/hip-ep-e2e/benchmark-runs/pr1402-refresh/resume_warmed_model_campaign.py",
-        "controller_sha256": "71c32fde76da9d2c1de8c747084bc741949bd482b33e33bf2ef8c86efb3771ca",
-        "original_controller_sha256": "4da16dedbdcf7fd6fa6af276f226f58ea1a013ab41f4be70672ea5d090f30b48",
-        "method": "Execute captured controller with only output-directory resume guard, state restoration, completed-case skips and unique resumed labels. Timed driver and measurement/sampling/aggregation code unchanged."
+    "resume": {
+      "reason": "Model campaign process stopped unexpectedly; saved running status was stale. No benchmark processes were active. Cause not established.",
+      "completed_preserved": 31,
+      "interrupted_case": "r1-k8v8-p4096-t8",
+      "original_controller_sha256": "30e58fc325c739e16a2ad4ec69127c53f3e8d18c8200f41817de41420ee9a9e4",
+      "executed_controller_sha256": "8bab7dd8c8b6630524e368274e4eb7eed492c86fb4526b104024a9788f6fd1f5",
+      "scheduler_transformations": [
+        {
+          "original": "    if (args.out / \"status.json\").exists():\n        raise SystemExit(\n            \"Choose a new output directory to preserve prior campaign evidence\"\n        )",
+          "replacement": "    assert (args.out / \"status.json\").exists()"
+        },
+        {
+          "original": "    write_json(args.out / \"manifest.json\", manifest)\n    state = {\"status\": \"running\", \"started\": time.time(), \"completed\": [], \"events\": []}",
+          "replacement": "    previous = json.loads((args.out / \"manifest.json\").read_text())\n    assert previous == manifest, \"Resume source/package/environment mismatch\"\n    manifest[\"resume\"] = json.loads(Path(__resume_metadata__).read_text())\n    write_json(args.out / \"manifest.json\", manifest)\n    state = json.loads((args.out / \"status.json\").read_text())\n    state.update(status=\"running\")\n    state.pop(\"error\", None)\n    state.pop(\"ended\", None)\n    state[\"resume\"] = manifest[\"resume\"]"
+        },
+        {
+          "original": "                    label = f\"r{rnd}-{mode}-p{prompt}-t{turns}\"\n                    for attempt in range(3):",
+          "replacement": "                    label = f\"r{rnd}-{mode}-p{prompt}-t{turns}\"\n                    if any(x[\"round\"] == rnd and x[\"mode\"] == mode and x[\"prompt\"] == prompt and x[\"turns\"] == turns for x in state[\"completed\"]):\n                        print(\"PRESERVED\", label, flush=True)\n                        continue\n                    for attempt in range(3):"
+        }
+      ],
+      "scope": "Resume scheduling only: require identical original manifest/source/binaries/environment, preserve completed fresh-process legs, rerun interrupted leg from full warmup, unchanged model_bench/stream/preparation and measurement/sampling code. Interrupted logs archived."
+    },
+    "recorded_manifest_sha256": "4f3842cad845adb9bcf9e198b82868c675674cf255ad4b4549d028978bd5f3a7",
+    "manifest_metadata_corrections": {
+      "genai_source_revision": {
+        "recorded": "22df1ebd10610e2b4801b2d718d220a0e8d0f491",
+        "verified": "5431cbd3129c60a882a1e19c942159735f10d287",
+        "reason": "Unset HIPEP_GENAI_SOURCE became Path dot; original controller running from hip-ep root incorrectly read hip-ep HEAD as the GenAI source. Actual installed wheel __commit__ and CI package provenance identify GenAI. Measurement code and binaries are unaffected."
+      },
+      "genai_source_patch_sha256": {
+        "recorded": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "reason": "This empty diff belongs to hip-ep, not GenAI; it is not evidence of an unmodified GenAI source checkout."
       }
-    ]
+    },
+    "driver_source_revision": "22df1ebd10610e2b4801b2d718d220a0e8d0f491",
+    "reproduction_driver_update": {
+      "file": "model_campaign.py",
+      "current_sha256": "ebdc9ab7efd75484a8a315751367de6995531e876140bebc86febd0d7dfa0641",
+      "scope": "Guard optional source checkout provenance on HIPEP_GENAI_SOURCE being explicitly set; timing, scheduling and measurement code unchanged."
+    }
+  },
+  "implementation_ci": {
+    "status": "passed",
+    "source_head": "22df1ebd10610e2b4801b2d718d220a0e8d0f491",
+    "runs": {
+      "pre-commit": {
+        "run": 46992272627,
+        "status": "completed",
+        "conclusion": "success",
+        "head": "22df1ebd10610e2b4801b2d718d220a0e8d0f491"
+      },
+      "Linux Build": {
+        "run": 46992272714,
+        "status": "completed",
+        "conclusion": "success",
+        "head": "22df1ebd10610e2b4801b2d718d220a0e8d0f491"
+      },
+      "Windows Build": {
+        "run": 46992272950,
+        "status": "completed",
+        "conclusion": "success",
+        "head": "22df1ebd10610e2b4801b2d718d220a0e8d0f491"
+      },
+      "Linux RMT Build": {
+        "run": 46992272763,
+        "status": "completed",
+        "conclusion": "success",
+        "head": "22df1ebd10610e2b4801b2d718d220a0e8d0f491"
+      },
+      "Windows RMT Build": {
+        "run": 46992272732,
+        "status": "completed",
+        "conclusion": "success",
+        "head": "22df1ebd10610e2b4801b2d718d220a0e8d0f491"
+      }
+    },
+    "measured_package_linux_run": 46987575337,
+    "measured_package_merge": "276f50e4668e3de88967147c0a816c8631abe9d7",
+    "note": "All five workflows passed for reproduction-tools head22df; its runtime/kernel tree matches corrected-package merge276f50e. Final report publication will trigger fresh CI."
   },
   "summary": [
     {
@@ -125,25 +340,25 @@
       "turn": 1,
       "turns": 1,
       "stock": {
-        "prefill_s": 0.285193413,
-        "ttft_s": 0.285329317,
-        "decode_ms": 66.48100250806452,
+        "prefill_s": 0.296633254,
+        "ttft_s": 0.296760503,
+        "decode_ms": 65.97408559677419,
         "rounds": 3,
-        "peak_sampled_gtt_gib": 16.001922607421875
+        "peak_sampled_gtt_gib": 16.01886749267578
       },
       "ring": {
-        "prefill_s": 0.288208647,
-        "ttft_s": 0.288342618,
-        "decode_ms": 66.57913806451612,
+        "prefill_s": 0.29437108,
+        "ttft_s": 0.294501554,
+        "decode_ms": 66.03397291935484,
         "rounds": 3,
-        "peak_sampled_gtt_gib": 16.002059936523438
+        "peak_sampled_gtt_gib": 16.02450180053711
       },
       "k8v8": {
-        "prefill_s": 0.293283375,
-        "ttft_s": 0.29341986,
-        "decode_ms": 66.33799362096774,
+        "prefill_s": 0.304742382,
+        "ttft_s": 0.304863319,
+        "decode_ms": 65.86101460483872,
         "rounds": 3,
-        "peak_sampled_gtt_gib": 15.992202758789062
+        "peak_sampled_gtt_gib": 16.00914764404297
       },
       "context": 128
     },
@@ -152,25 +367,25 @@
       "turn": 1,
       "turns": 1,
       "stock": {
-        "prefill_s": 0.479091602,
-        "ttft_s": 0.479227327,
-        "decode_ms": 66.49662226612904,
+        "prefill_s": 0.475760057,
+        "ttft_s": 0.475876115,
+        "decode_ms": 66.03086313709677,
         "rounds": 3,
-        "peak_sampled_gtt_gib": 16.056610107421875
+        "peak_sampled_gtt_gib": 16.03644561767578
       },
       "ring": {
-        "prefill_s": 0.47596976,
-        "ttft_s": 0.476103581,
-        "decode_ms": 66.64150450806453,
+        "prefill_s": 0.472875238,
+        "ttft_s": 0.472991987,
+        "decode_ms": 66.13561627419355,
         "rounds": 3,
-        "peak_sampled_gtt_gib": 16.056747436523438
+        "peak_sampled_gtt_gib": 16.04207992553711
       },
       "k8v8": {
-        "prefill_s": 0.475021615,
-        "ttft_s": 0.475158572,
-        "decode_ms": 66.63800958870968,
+        "prefill_s": 0.472711291,
+        "ttft_s": 0.472831106,
+        "decode_ms": 65.8840195564516,
         "rounds": 3,
-        "peak_sampled_gtt_gib": 16.044937133789062
+        "peak_sampled_gtt_gib": 16.02477264404297
       },
       "context": 256
     },
@@ -179,25 +394,25 @@
       "turn": 1,
       "turns": 1,
       "stock": {
-        "prefill_s": 0.934568678,
-        "ttft_s": 0.934706115,
-        "decode_ms": 66.59233728225807,
+        "prefill_s": 0.896171993,
+        "ttft_s": 0.89629857,
+        "decode_ms": 66.09244594354837,
         "rounds": 3,
-        "peak_sampled_gtt_gib": 16.212860107421875
+        "peak_sampled_gtt_gib": 16.19660186767578
       },
       "ring": {
-        "prefill_s": 0.941485584,
-        "ttft_s": 0.941619484,
-        "decode_ms": 66.80782691129032,
+        "prefill_s": 0.909134845,
+        "ttft_s": 0.909261672,
+        "decode_ms": 66.3386151532258,
         "rounds": 3,
-        "peak_sampled_gtt_gib": 16.212997436523438
+        "peak_sampled_gtt_gib": 16.20223617553711
       },
       "k8v8": {
-        "prefill_s": 0.943847414,
-        "ttft_s": 0.943987747,
-        "decode_ms": 66.39081005645163,
+        "prefill_s": 0.898274889,
+        "ttft_s": 0.898399101,
+        "decode_ms": 66.0089710564516,
         "rounds": 3,
-        "peak_sampled_gtt_gib": 16.193374633789062
+        "peak_sampled_gtt_gib": 16.17711639404297
       },
       "context": 512
     },
@@ -206,25 +421,25 @@
       "turn": 1,
       "turns": 1,
       "stock": {
-        "prefill_s": 2.093217356,
-        "ttft_s": 2.093354833,
-        "decode_ms": 66.84168333870969,
+        "prefill_s": 2.065407385,
+        "ttft_s": 2.065523503,
+        "decode_ms": 66.32285630645161,
         "rounds": 3,
-        "peak_sampled_gtt_gib": 16.609344482421875
+        "peak_sampled_gtt_gib": 16.55988311767578
       },
       "ring": {
-        "prefill_s": 2.066742704,
-        "ttft_s": 2.0668795,
-        "decode_ms": 66.96456854032257,
+        "prefill_s": 2.034742481,
+        "ttft_s": 2.034869278,
+        "decode_ms": 66.42406793548388,
         "rounds": 3,
-        "peak_sampled_gtt_gib": 16.609481811523438
+        "peak_sampled_gtt_gib": 16.56551742553711
       },
       "k8v8": {
-        "prefill_s": 2.054814248,
-        "ttft_s": 2.054951625,
-        "decode_ms": 66.55263673387098,
+        "prefill_s": 2.017097104,
+        "ttft_s": 2.017218151,
+        "decode_ms": 66.08113971774193,
         "rounds": 3,
-        "peak_sampled_gtt_gib": 16.529312133789062
+        "peak_sampled_gtt_gib": 16.47985076904297
       },
       "context": 1024
     },
@@ -233,25 +448,25 @@
       "turn": 1,
       "turns": 1,
       "stock": {
-        "prefill_s": 4.256044756,
-        "ttft_s": 4.256183386,
-        "decode_ms": 67.1758994919355,
+        "prefill_s": 4.198944365,
+        "ttft_s": 4.199070921,
+        "decode_ms": 66.61642306451613,
         "rounds": 3,
-        "peak_sampled_gtt_gib": 17.185516357421875
+        "peak_sampled_gtt_gib": 17.13605499267578
       },
       "ring": {
-        "prefill_s": 4.252121644,
-        "ttft_s": 4.2522586,
-        "decode_ms": 67.26822166935483,
+        "prefill_s": 4.272441456,
+        "ttft_s": 4.272568564,
+        "decode_ms": 66.73069549193548,
         "rounds": 3,
-        "peak_sampled_gtt_gib": 17.185653686523438
+        "peak_sampled_gtt_gib": 17.14168930053711
       },
       "k8v8": {
-        "prefill_s": 4.332757205,
-        "ttft_s": 4.332906996,
-        "decode_ms": 66.66211316935485,
+        "prefill_s": 4.244781406,
+        "ttft_s": 4.244905498,
+        "decode_ms": 66.27348579838709,
         "rounds": 3,
-        "peak_sampled_gtt_gib": 17.123062133789062
+        "peak_sampled_gtt_gib": 17.07360076904297
       },
       "context": 2048
     },
@@ -260,25 +475,25 @@
       "turn": 1,
       "turns": 1,
       "stock": {
-        "prefill_s": 8.406179557,
-        "ttft_s": 8.406327444,
-        "decode_ms": 67.81489116129032,
+        "prefill_s": 8.315933628,
+        "ttft_s": 8.31607387,
+        "decode_ms": 67.22666162096773,
         "rounds": 3,
-        "peak_sampled_gtt_gib": 18.318328857421875
+        "peak_sampled_gtt_gib": 18.20246124267578
       },
       "ring": {
-        "prefill_s": 8.500896184,
-        "ttft_s": 8.501045443,
-        "decode_ms": 67.86260879032258,
+        "prefill_s": 8.436973011,
+        "ttft_s": 8.437107082,
+        "decode_ms": 67.34394216935483,
         "rounds": 3,
-        "peak_sampled_gtt_gib": 18.318466186523438
+        "peak_sampled_gtt_gib": 18.20809555053711
       },
       "k8v8": {
-        "prefill_s": 8.394910004,
-        "ttft_s": 8.395050437,
-        "decode_ms": 66.99712056451612,
+        "prefill_s": 8.4215528,
+        "ttft_s": 8.421692351,
+        "decode_ms": 66.61969747580645,
         "rounds": 3,
-        "peak_sampled_gtt_gib": 18.193374633789062
+        "peak_sampled_gtt_gib": 18.07750701904297
       },
       "context": 4096
     },
@@ -287,25 +502,25 @@
       "turn": 1,
       "turns": 1,
       "stock": {
-        "prefill_s": 17.759483431,
-        "ttft_s": 17.759632591,
-        "decode_ms": 69.06405745967743,
+        "prefill_s": 17.632735393,
+        "ttft_s": 17.632871838,
+        "decode_ms": 68.51933821774193,
         "rounds": 3,
-        "peak_sampled_gtt_gib": 20.574188232421875
+        "peak_sampled_gtt_gib": 20.32550811767578
       },
       "ring": {
-        "prefill_s": 17.896101683,
-        "ttft_s": 17.89624956,
-        "decode_ms": 69.15278642741936,
+        "prefill_s": 17.840270927,
+        "ttft_s": 17.840410979,
+        "decode_ms": 68.68045171774193,
         "rounds": 3,
-        "peak_sampled_gtt_gib": 20.574325561523438
+        "peak_sampled_gtt_gib": 20.33114242553711
       },
       "k8v8": {
-        "prefill_s": 17.91351293,
-        "ttft_s": 17.913661088,
-        "decode_ms": 67.66898380645164,
+        "prefill_s": 17.624959529,
+        "ttft_s": 17.625100042,
+        "decode_ms": 67.27031232258064,
         "rounds": 3,
-        "peak_sampled_gtt_gib": 20.324234008789062
+        "peak_sampled_gtt_gib": 20.07555389404297
       },
       "context": 8192
     },
@@ -314,25 +529,25 @@
       "turn": 1,
       "turns": 1,
       "stock": {
-        "prefill_s": 38.812752414,
-        "ttft_s": 38.812902254,
-        "decode_ms": 71.3941276451613,
+        "prefill_s": 37.802309086,
+        "ttft_s": 37.802447264,
+        "decode_ms": 70.93644440322578,
         "rounds": 3,
-        "peak_sampled_gtt_gib": 25.269500732421875
+        "peak_sampled_gtt_gib": 24.75714874267578
       },
       "ring": {
-        "prefill_s": 39.073282596,
-        "ttft_s": 39.073440011,
-        "decode_ms": 71.59906277419354,
+        "prefill_s": 39.694350008,
+        "ttft_s": 39.694485833,
+        "decode_ms": 71.05064124999997,
         "rounds": 3,
-        "peak_sampled_gtt_gib": 25.269638061523438
+        "peak_sampled_gtt_gib": 24.76278305053711
       },
       "k8v8": {
-        "prefill_s": 38.744146317,
-        "ttft_s": 38.744296428,
-        "decode_ms": 68.89436926612903,
+        "prefill_s": 38.322075477,
+        "ttft_s": 38.322214638,
+        "decode_ms": 68.51657266129033,
         "rounds": 3,
-        "peak_sampled_gtt_gib": 24.832046508789062
+        "peak_sampled_gtt_gib": 24.31969451904297
       },
       "context": 16384
     },
@@ -341,25 +556,25 @@
       "turn": 1,
       "turns": 1,
       "stock": {
-        "prefill_s": 81.72152268,
-        "ttft_s": 81.721702506,
-        "decode_ms": 76.25696431451614,
+        "prefill_s": 81.429907328,
+        "ttft_s": 81.430044915,
+        "decode_ms": 75.80218792741935,
         "rounds": 3,
-        "peak_sampled_gtt_gib": 34.330047607421875
+        "peak_sampled_gtt_gib": 33.28644561767578
       },
       "ring": {
-        "prefill_s": 84.537829588,
-        "ttft_s": 84.538011118,
-        "decode_ms": 76.31785608870968,
+        "prefill_s": 86.735828247,
+        "ttft_s": 86.735964402,
+        "decode_ms": 75.8538693951613,
         "rounds": 3,
-        "peak_sampled_gtt_gib": 34.33018493652344
+        "peak_sampled_gtt_gib": 33.29207992553711
       },
       "k8v8": {
-        "prefill_s": 82.215627102,
-        "ttft_s": 82.215810014,
-        "decode_ms": 71.43533008064516,
+        "prefill_s": 81.681626358,
+        "ttft_s": 81.681764497,
+        "decode_ms": 71.06728791935487,
         "rounds": 3,
-        "peak_sampled_gtt_gib": 33.51759338378906
+        "peak_sampled_gtt_gib": 32.47399139404297
       },
       "context": 32768
     },
@@ -368,25 +583,25 @@
       "turn": 1,
       "turns": 1,
       "stock": {
-        "prefill_s": 188.999715495,
-        "ttft_s": 188.999897676,
-        "decode_ms": 89.02802949193548,
+        "prefill_s": 182.080812173,
+        "ttft_s": 182.080950912,
+        "decode_ms": 88.3995161935484,
         "rounds": 3,
-        "peak_sampled_gtt_gib": 52.449188232421875
+        "peak_sampled_gtt_gib": 50.34699249267578
       },
       "ring": {
-        "prefill_s": 198.652223685,
-        "ttft_s": 198.652412499,
-        "decode_ms": 85.98276665322581,
+        "prefill_s": 213.220645118,
+        "ttft_s": 213.220787614,
+        "decode_ms": 85.42070516935483,
         "rounds": 3,
-        "peak_sampled_gtt_gib": 52.44932556152344
+        "peak_sampled_gtt_gib": 50.35262680053711
       },
       "k8v8": {
-        "prefill_s": 187.458453288,
-        "ttft_s": 187.45863068,
-        "decode_ms": 76.56222463709676,
+        "prefill_s": 180.846262855,
+        "ttft_s": 180.846401735,
+        "decode_ms": 76.08781047580644,
         "rounds": 3,
-        "peak_sampled_gtt_gib": 50.88673400878906
+        "peak_sampled_gtt_gib": 48.78453826904297
       },
       "context": 65536
     },
@@ -395,25 +610,25 @@
       "turn": 1,
       "turns": 8,
       "stock": {
-        "prefill_s": 8.893129798,
-        "ttft_s": 8.893304555,
-        "decode_ms": 67.72191227419354,
+        "prefill_s": 8.858311751,
+        "ttft_s": 8.858444299,
+        "decode_ms": 67.25677437903227,
         "rounds": 3,
-        "peak_sampled_gtt_gib": 20.130828857421875
+        "peak_sampled_gtt_gib": 20.01496124267578
       },
       "ring": {
-        "prefill_s": 8.892758414,
-        "ttft_s": 8.89293263,
-        "decode_ms": 67.91054598387097,
+        "prefill_s": 8.894202586,
+        "ttft_s": 8.894333922,
+        "decode_ms": 67.37876537096776,
         "rounds": 3,
-        "peak_sampled_gtt_gib": 20.130966186523438
+        "peak_sampled_gtt_gib": 20.02059555053711
       },
       "k8v8": {
-        "prefill_s": 8.929638991,
-        "ttft_s": 8.929813468,
-        "decode_ms": 67.0102935967742,
+        "prefill_s": 8.85351848,
+        "ttft_s": 8.853652781,
+        "decode_ms": 66.64544614516129,
         "rounds": 3,
-        "peak_sampled_gtt_gib": 19.355484008789062
+        "peak_sampled_gtt_gib": 19.23961639404297
       },
       "context": 4096
     },
@@ -422,25 +637,25 @@
       "turn": 2,
       "turns": 8,
       "stock": {
-        "prefill_s": 9.208438206,
-        "ttft_s": 9.208606842,
-        "decode_ms": 68.98007338709678,
+        "prefill_s": 9.183386327,
+        "ttft_s": 9.183517593,
+        "decode_ms": 68.50081187903226,
         "rounds": 3,
-        "peak_sampled_gtt_gib": 20.130828857421875
+        "peak_sampled_gtt_gib": 20.01496124267578
       },
       "ring": {
-        "prefill_s": 9.232777681,
-        "ttft_s": 9.232956385,
-        "decode_ms": 69.23129254032258,
+        "prefill_s": 9.362401532,
+        "ttft_s": 9.362535022,
+        "decode_ms": 68.71706581451613,
         "rounds": 3,
-        "peak_sampled_gtt_gib": 20.130966186523438
+        "peak_sampled_gtt_gib": 20.02059555053711
       },
       "k8v8": {
-        "prefill_s": 9.252824391,
-        "ttft_s": 9.253005591,
-        "decode_ms": 67.6537436532258,
+        "prefill_s": 9.185680091,
+        "ttft_s": 9.185806448,
+        "decode_ms": 67.33318233870969,
         "rounds": 3,
-        "peak_sampled_gtt_gib": 19.355484008789062
+        "peak_sampled_gtt_gib": 19.23961639404297
       },
       "context": 8320
     },
@@ -449,25 +664,25 @@
       "turn": 3,
       "turns": 8,
       "stock": {
-        "prefill_s": 9.46260082,
-        "ttft_s": 9.462775597,
-        "decode_ms": 70.21083417741934,
+        "prefill_s": 9.477511518,
+        "ttft_s": 9.477650097,
+        "decode_ms": 69.76981638709678,
         "rounds": 3,
-        "peak_sampled_gtt_gib": 20.130828857421875
+        "peak_sampled_gtt_gib": 20.01496124267578
       },
       "ring": {
-        "prefill_s": 9.606005313,
-        "ttft_s": 9.606182625,
-        "decode_ms": 70.43580377419354,
+        "prefill_s": 9.817053573,
+        "ttft_s": 9.817191771,
+        "decode_ms": 69.95563693548387,
         "rounds": 3,
-        "peak_sampled_gtt_gib": 20.130966186523438
+        "peak_sampled_gtt_gib": 20.02059555053711
       },
       "k8v8": {
-        "prefill_s": 9.523874985,
-        "ttft_s": 9.524051765,
-        "decode_ms": 68.30331873387095,
+        "prefill_s": 9.440169828,
+        "ttft_s": 9.440298529,
+        "decode_ms": 67.97575619354839,
         "rounds": 3,
-        "peak_sampled_gtt_gib": 19.355484008789062
+        "peak_sampled_gtt_gib": 19.23961639404297
       },
       "context": 12544
     },
@@ -476,25 +691,25 @@
       "turn": 4,
       "turns": 8,
       "stock": {
-        "prefill_s": 9.714227488,
-        "ttft_s": 9.714407935,
-        "decode_ms": 71.51882179032256,
+        "prefill_s": 9.766192158,
+        "ttft_s": 9.766330487,
+        "decode_ms": 71.06086575806451,
         "rounds": 3,
-        "peak_sampled_gtt_gib": 20.130828857421875
+        "peak_sampled_gtt_gib": 20.01496124267578
       },
       "ring": {
-        "prefill_s": 9.9197316,
-        "ttft_s": 9.919910725,
-        "decode_ms": 71.7080664919355,
+        "prefill_s": 10.358982545,
+        "ttft_s": 10.359110074,
+        "decode_ms": 71.1892822580645,
         "rounds": 3,
-        "peak_sampled_gtt_gib": 20.130966186523438
+        "peak_sampled_gtt_gib": 20.02059555053711
       },
       "k8v8": {
-        "prefill_s": 9.725327213,
-        "ttft_s": 9.725505276,
-        "decode_ms": 68.97464747580644,
+        "prefill_s": 9.717063135,
+        "ttft_s": 9.717197667,
+        "decode_ms": 68.62599616129032,
         "rounds": 3,
-        "peak_sampled_gtt_gib": 19.355484008789062
+        "peak_sampled_gtt_gib": 19.23961639404297
       },
       "context": 16768
     },
@@ -503,25 +718,25 @@
       "turn": 5,
       "turns": 8,
       "stock": {
-        "prefill_s": 9.99020408,
-        "ttft_s": 9.99038027,
-        "decode_ms": 72.76164016129034,
+        "prefill_s": 9.989237071,
+        "ttft_s": 9.989375209,
+        "decode_ms": 72.31520754032259,
         "rounds": 3,
-        "peak_sampled_gtt_gib": 20.130828857421875
+        "peak_sampled_gtt_gib": 20.01496124267578
       },
       "ring": {
-        "prefill_s": 10.274916133,
-        "ttft_s": 10.27508552,
-        "decode_ms": 72.88406145967741,
+        "prefill_s": 10.828710573,
+        "ttft_s": 10.828834004,
+        "decode_ms": 72.44311933064516,
         "rounds": 3,
-        "peak_sampled_gtt_gib": 20.130966186523438
+        "peak_sampled_gtt_gib": 20.02059555053711
       },
       "k8v8": {
-        "prefill_s": 10.107047651,
-        "ttft_s": 10.107224201,
-        "decode_ms": 69.64043980645161,
+        "prefill_s": 9.992777858,
+        "ttft_s": 9.992914123,
+        "decode_ms": 69.2896173064516,
         "rounds": 3,
-        "peak_sampled_gtt_gib": 19.355484008789062
+        "peak_sampled_gtt_gib": 19.23961639404297
       },
       "context": 20992
     },
@@ -530,25 +745,25 @@
       "turn": 6,
       "turns": 8,
       "stock": {
-        "prefill_s": 10.250087071,
-        "ttft_s": 10.250254755,
-        "decode_ms": 73.96107075806451,
+        "prefill_s": 10.315689466,
+        "ttft_s": 10.315828607,
+        "decode_ms": 73.48828307258064,
         "rounds": 3,
-        "peak_sampled_gtt_gib": 20.130828857421875
+        "peak_sampled_gtt_gib": 20.01496124267578
       },
       "ring": {
-        "prefill_s": 10.653150415,
-        "ttft_s": 10.653326755,
-        "decode_ms": 74.18196109677417,
+        "prefill_s": 11.300214505,
+        "ttft_s": 11.300349016,
+        "decode_ms": 73.69939830645161,
         "rounds": 3,
-        "peak_sampled_gtt_gib": 20.130966186523438
+        "peak_sampled_gtt_gib": 20.02059555053711
       },
       "k8v8": {
-        "prefill_s": 10.261939474,
-        "ttft_s": 10.262119381,
-        "decode_ms": 70.23622566935484,
+        "prefill_s": 10.30070002,
+        "ttft_s": 10.300828451,
+        "decode_ms": 69.91820201612907,
         "rounds": 3,
-        "peak_sampled_gtt_gib": 19.355484008789062
+        "peak_sampled_gtt_gib": 19.23961639404297
       },
       "context": 25216
     },
@@ -557,25 +772,25 @@
       "turn": 7,
       "turns": 8,
       "stock": {
-        "prefill_s": 10.529027771,
-        "ttft_s": 10.529210092,
-        "decode_ms": 75.25628853225807,
+        "prefill_s": 10.56890669,
+        "ttft_s": 10.569031443,
+        "decode_ms": 74.81172367741935,
         "rounds": 3,
-        "peak_sampled_gtt_gib": 20.130828857421875
+        "peak_sampled_gtt_gib": 20.01496124267578
       },
       "ring": {
-        "prefill_s": 10.972348904,
-        "ttft_s": 10.972514835,
-        "decode_ms": 75.39753126612904,
+        "prefill_s": 11.978876033,
+        "ttft_s": 11.979005876,
+        "decode_ms": 74.9295952096774,
         "rounds": 3,
-        "peak_sampled_gtt_gib": 20.130966186523438
+        "peak_sampled_gtt_gib": 20.02059555053711
       },
       "k8v8": {
-        "prefill_s": 10.52714639,
-        "ttft_s": 10.527326717,
-        "decode_ms": 70.91940391935483,
+        "prefill_s": 10.577173814,
+        "ttft_s": 10.577310009,
+        "decode_ms": 70.60661729032259,
         "rounds": 3,
-        "peak_sampled_gtt_gib": 19.355484008789062
+        "peak_sampled_gtt_gib": 19.23961639404297
       },
       "context": 29440
     },
@@ -584,33 +799,49 @@
       "turn": 8,
       "turns": 8,
       "stock": {
-        "prefill_s": 10.808495778,
-        "ttft_s": 10.808677077,
-        "decode_ms": 76.54016634677419,
+        "prefill_s": 10.802734695,
+        "ttft_s": 10.80287099,
+        "decode_ms": 76.059979,
         "rounds": 3,
-        "peak_sampled_gtt_gib": 20.130828857421875
+        "peak_sampled_gtt_gib": 20.01496124267578
       },
       "ring": {
-        "prefill_s": 11.346024304,
-        "ttft_s": 11.34619312,
-        "decode_ms": 76.60248191129034,
+        "prefill_s": 12.493227029,
+        "ttft_s": 12.493364477,
+        "decode_ms": 76.17343430645161,
         "rounds": 3,
-        "peak_sampled_gtt_gib": 20.130966186523438
+        "peak_sampled_gtt_gib": 20.02059555053711
       },
       "k8v8": {
-        "prefill_s": 10.795033592,
-        "ttft_s": 10.795212617,
-        "decode_ms": 71.5437686048387,
+        "prefill_s": 10.803103436,
+        "ttft_s": 10.803238368,
+        "decode_ms": 71.23690657258064,
         "rounds": 3,
-        "peak_sampled_gtt_gib": 19.355484008789062
+        "peak_sampled_gtt_gib": 19.23961639404297
       },
       "context": 33664
     }
   ],
   "integration_qualification": {
-    "genai019-qualified-h16": {
+    "h16": {
+      "fixture": {
+        "seed": 227,
+        "vocab": 16,
+        "layers": 1,
+        "heads": 16,
+        "kv_heads": 4,
+        "head_dim": 256,
+        "logits": "first 16 output channels",
+        "reference": "FP64 attention over dequantized history plus direct FP16 current K/V"
+      },
       "genai_version": "0.19.0",
-      "amdgpu_ep_path": "/home/rohrajes/hip-ep-e2e/hipep-discovery/artifacts/kv-pareto-pr1402-package/lib/libhipgpu.so",
+      "numpy_version": "2.5.5",
+      "table_sha256": {
+        "q": "501bf0401236547633b74dc9ac5e795d8e83e0014b5c761651eadc3233197f30",
+        "k": "ee1e04b9142fd498b9ad8406a165afbb9218799983c06fd331e16d85de2fccea",
+        "v": "4d1d142c5cd365604a5250a2a04d5f8b96483935a26b6f8b2f47a1a5c62aa049"
+      },
+      "amdgpu_ep_path": "/home/rohrajes/hip-ep-e2e/benchmark-runs/pr1398-review/pr-package/lib/libhipgpu.so",
       "cases": [
         {
           "case": "stock",
@@ -621,7 +852,7 @@
             {
               "AMDGPU": {
                 "profile": "hip",
-                "config_file": "/home/rohrajes/hip-ep-e2e/benchmark-runs/pr1402-refresh/genai019-qualified-h16/h16-stock/morphizen_config.json"
+                "config_file": "/home/rohrajes/hip-ep-e2e/benchmark-runs/pr1398-review/genai-h16/h16-stock/morphizen_config.json"
               }
             }
           ],
@@ -654,7 +885,7 @@
             {
               "AMDGPU": {
                 "profile": "hip",
-                "config_file": "/home/rohrajes/hip-ep-e2e/benchmark-runs/pr1402-refresh/genai019-qualified-h16/h16-k8v8/morphizen_config.json"
+                "config_file": "/home/rohrajes/hip-ep-e2e/benchmark-runs/pr1398-review/genai-h16/h16-k8v8/morphizen_config.json"
               }
             }
           ],
@@ -686,17 +917,40 @@
             {
               "AMDGPU": {
                 "profile": "hip",
-                "config_file": "/home/rohrajes/hip-ep-e2e/benchmark-runs/pr1402-refresh/genai019-qualified-h16/h16-bits8/morphizen_config.json"
+                "config_file": "/home/rohrajes/hip-ep-e2e/benchmark-runs/pr1398-review/genai-h16/h16-bits8/morphizen_config.json"
               }
             }
           ],
           "status": "rejected",
-          "error": "Non-zero status code returned while running AMDGPUExecutionProvider_4635298064308220062_0 node. Name:'AMDGPUExecutionProvider_AMDGPUExecutionProvider_4635298064308220062_0_0' Status Message: inference_compute (allocator) failed with code: -1",
+          "error": "Non-zero status code returned while running AMDGPUExecutionProvider_7640359461100410926_0 node. Name:'AMDGPUExecutionProvider_AMDGPUExecutionProvider_7640359461100410926_0_0' Status Message: inference_compute (allocator) failed with code: -1",
           "cache_shape": [
             1,
             4,
             64,
             140
+          ]
+        },
+        {
+          "case": "direct8",
+          "heads": 16,
+          "provider_options": {
+            "kvCacheQuantizationBits": "8"
+          },
+          "allocation_mode": "provider-options",
+          "genai_provider_options": [
+            {
+              "AMDGPU": {
+                "kvCacheQuantizationBits": "8"
+              }
+            }
+          ],
+          "status": "rejected",
+          "error": "Non-zero status code returned while running AMDGPUExecutionProvider_8913753563194588996_0 node. Name:'AMDGPUExecutionProvider_AMDGPUExecutionProvider_8913753563194588996_0_0' Status Message: inference_compute (allocator) failed with code: -1",
+          "cache_shape": [
+            1,
+            4,
+            64,
+            130
           ]
         },
         {
@@ -711,12 +965,12 @@
             {
               "AMDGPU": {
                 "profile": "hip",
-                "config_file": "/home/rohrajes/hip-ep-e2e/benchmark-runs/pr1402-refresh/genai019-qualified-h16/h16-invalid/morphizen_config.json"
+                "config_file": "/home/rohrajes/hip-ep-e2e/benchmark-runs/pr1398-review/genai-h16/h16-invalid/morphizen_config.json"
               }
             }
           ],
           "status": "rejected",
-          "error": "Non-zero status code returned while running AMDGPUExecutionProvider_8680904956471092667_0 node. Name:'AMDGPUExecutionProvider_AMDGPUExecutionProvider_8680904956471092667_0_0' Status Message: inference_compute (allocator) failed with code: -1",
+          "error": "Non-zero status code returned while running AMDGPUExecutionProvider_6616298569431158595_0 node. Name:'AMDGPUExecutionProvider_AMDGPUExecutionProvider_6616298569431158595_0_0' Status Message: inference_compute (allocator) failed with code: -1",
           "cache_shape": [
             1,
             4,
@@ -727,9 +981,25 @@
       ],
       "status": "passed"
     },
-    "genai019-qualified-h24": {
+    "h24": {
+      "fixture": {
+        "seed": 227,
+        "vocab": 16,
+        "layers": 1,
+        "heads": 24,
+        "kv_heads": 4,
+        "head_dim": 256,
+        "logits": "first 16 output channels",
+        "reference": "FP64 attention over dequantized history plus direct FP16 current K/V"
+      },
       "genai_version": "0.19.0",
-      "amdgpu_ep_path": "/home/rohrajes/hip-ep-e2e/hipep-discovery/artifacts/kv-pareto-pr1402-package/lib/libhipgpu.so",
+      "numpy_version": "2.5.5",
+      "table_sha256": {
+        "q": "d2737faf74fb4821dbf619a9adacc5bc16764392202cf5dca54353385174d4ce",
+        "k": "deefc09075d0c90d0dd8deabfb5edefebf9e3dfd3aecb36288214fcacdf5c9b1",
+        "v": "4e63759e68450cee34cf194ec4dd02ee20719b5f1e591e14c09ae2ae943c28db"
+      },
+      "amdgpu_ep_path": "/home/rohrajes/hip-ep-e2e/benchmark-runs/pr1398-review/pr-package/lib/libhipgpu.so",
       "cases": [
         {
           "case": "stock",
@@ -740,7 +1010,7 @@
             {
               "AMDGPU": {
                 "profile": "hip",
-                "config_file": "/home/rohrajes/hip-ep-e2e/benchmark-runs/pr1402-refresh/genai019-qualified-h24/h24-stock/morphizen_config.json"
+                "config_file": "/home/rohrajes/hip-ep-e2e/benchmark-runs/pr1398-review/genai-h24/h24-stock/morphizen_config.json"
               }
             }
           ],
@@ -773,7 +1043,7 @@
             {
               "AMDGPU": {
                 "profile": "hip",
-                "config_file": "/home/rohrajes/hip-ep-e2e/benchmark-runs/pr1402-refresh/genai019-qualified-h24/h24-k8v8/morphizen_config.json"
+                "config_file": "/home/rohrajes/hip-ep-e2e/benchmark-runs/pr1398-review/genai-h24/h24-k8v8/morphizen_config.json"
               }
             }
           ],
@@ -805,17 +1075,40 @@
             {
               "AMDGPU": {
                 "profile": "hip",
-                "config_file": "/home/rohrajes/hip-ep-e2e/benchmark-runs/pr1402-refresh/genai019-qualified-h24/h24-bits8/morphizen_config.json"
+                "config_file": "/home/rohrajes/hip-ep-e2e/benchmark-runs/pr1398-review/genai-h24/h24-bits8/morphizen_config.json"
               }
             }
           ],
           "status": "rejected",
-          "error": "Non-zero status code returned while running AMDGPUExecutionProvider_427212542108057448_0 node. Name:'AMDGPUExecutionProvider_AMDGPUExecutionProvider_427212542108057448_0_0' Status Message: inference_compute (allocator) failed with code: -1",
+          "error": "Non-zero status code returned while running AMDGPUExecutionProvider_11493231314916099752_0 node. Name:'AMDGPUExecutionProvider_AMDGPUExecutionProvider_11493231314916099752_0_0' Status Message: inference_compute (allocator) failed with code: -1",
           "cache_shape": [
             1,
             4,
             64,
             140
+          ]
+        },
+        {
+          "case": "direct8",
+          "heads": 24,
+          "provider_options": {
+            "kvCacheQuantizationBits": "8"
+          },
+          "allocation_mode": "provider-options",
+          "genai_provider_options": [
+            {
+              "AMDGPU": {
+                "kvCacheQuantizationBits": "8"
+              }
+            }
+          ],
+          "status": "rejected",
+          "error": "Non-zero status code returned while running AMDGPUExecutionProvider_3274344084514524508_0 node. Name:'AMDGPUExecutionProvider_AMDGPUExecutionProvider_3274344084514524508_0_0' Status Message: inference_compute (allocator) failed with code: -1",
+          "cache_shape": [
+            1,
+            4,
+            64,
+            130
           ]
         },
         {
@@ -830,12 +1123,12 @@
             {
               "AMDGPU": {
                 "profile": "hip",
-                "config_file": "/home/rohrajes/hip-ep-e2e/benchmark-runs/pr1402-refresh/genai019-qualified-h24/h24-invalid/morphizen_config.json"
+                "config_file": "/home/rohrajes/hip-ep-e2e/benchmark-runs/pr1398-review/genai-h24/h24-invalid/morphizen_config.json"
               }
             }
           ],
           "status": "rejected",
-          "error": "Non-zero status code returned while running AMDGPUExecutionProvider_13735863438274079413_0 node. Name:'AMDGPUExecutionProvider_AMDGPUExecutionProvider_13735863438274079413_0_0' Status Message: inference_compute (allocator) failed with code: -1",
+          "error": "Non-zero status code returned while running AMDGPUExecutionProvider_3309447716818531645_0 node. Name:'AMDGPUExecutionProvider_AMDGPUExecutionProvider_3309447716818531645_0_0' Status Message: inference_compute (allocator) failed with code: -1",
           "cache_shape": [
             1,
             4,
@@ -851,19 +1144,19 @@
     {
       "round": 1,
       "file": "kv-pareto-model-performance-round1.json",
-      "sha256": "abfd6a7f4f1417ce25f43617ab3dd0cbf7d226d82caf35491fa993807d4113da",
+      "sha256": "39b02e6ca951c365c5c76eb3b0fba4de981907218e52387bde328bacd2f892fd",
       "processes": 33
     },
     {
       "round": 2,
       "file": "kv-pareto-model-performance-round2.json",
-      "sha256": "7f7c7d7a366416560fd825b51b2553cb998139ff7e590481a67e279fb0eeedbd",
+      "sha256": "43db678f607942ee9e56565a48fabb8eedbe3d0c447e8d276433a08f258cfd53",
       "processes": 33
     },
     {
       "round": 3,
       "file": "kv-pareto-model-performance-round3.json",
-      "sha256": "7e8f41dabefc0bc167d5de3920a39468dc5beaed61df5b49f6f9a7d84a77e4dc",
+      "sha256": "a64ffb3b62d2e6883ae30b36b0eba478bb5905071ecfaf79564bfc429654c9fc",
       "processes": 33
     }
   ]
