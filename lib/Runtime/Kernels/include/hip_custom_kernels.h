@@ -4602,6 +4602,16 @@ HIP_KERNEL_API int hip_skip_rms_norm_q8_1(void *stream, const float *lhs,
                                           int64_t row_count, int64_t K,
                                           float epsilon);
 
+/* GGML's GET_ROWS of a packed table: rows `indices` (index_count of them,
+ * each below row_count) of `table`, width values each in format_id's blocks,
+ * decoded to F32 [index_count, width]. An index out of range writes NaNs and
+ * sets *error_flag (device memory) to -1. */
+HIP_KERNEL_API int hip_kquant_get_rows(void *stream, const void *table,
+                                       const int32_t *indices, float *output,
+                                       int64_t index_count, int64_t row_count,
+                                       int64_t width, int format_id,
+                                       int *error_flag);
+
 /* Two to eight rows run llama.cpp's MMVQ over several columns, whose
  * Q4_K/Q5_K minimums take the quants' integer sums as llama.cpp's do. */
 HIP_KERNEL_API int hip_kquant_matmul_q8_1(void *stream,

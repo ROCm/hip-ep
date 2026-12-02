@@ -298,6 +298,30 @@ struct KQuantMulMatIdWeightedSumQ8_1OpLowering
   }
 };
 
+/// The rows the indices hold, as many as their elements.
+struct KQuantGetRowsOpLowering
+    : public ConvertOpToLLVMPattern<KQuantGetRowsOp> {
+  using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
+
+  LogicalResult
+  matchAndRewrite(KQuantGetRowsOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Location loc = op.getLoc();
+    auto indicesType = cast<MemRefType>(op.getIndices().getType());
+    Value count = createI64(rewriter, loc, 1);
+    for (Value extent :
+         getDimensions(indicesType, adaptor.getIndices(), rewriter, loc))
+      count = LLVM::MulOp::create(rewriter, loc, count, extent);
+    return callWrapper(
+        op, kWrapKQuantGetRows, adaptor.getCtx(),
+        {adaptor.getTable(), adaptor.getIndices(), adaptor.getOutput()},
+        {count, createI64(rewriter, loc, op.getN()),
+         createI64(rewriter, loc, op.getK()),
+         createFormatId(rewriter, loc, op.getFormat())},
+        rewriter);
+  }
+};
+
 // The cache shape gives C, G and D; the query B, S and H; the mask's batch is
 // 1 or B. The mask's and the output's S go along for the wrapper to check
 // against the query's.
@@ -355,8 +379,8 @@ void populateKQuantLoweringPatterns(const LLVMTypeConverter &converter,
       QuantizeQ8_1OpLowering, SkipRmsNormQ8_1OpLowering, KQuantMatmulOpLowering,
       KQuantMatmulQ8_1OpLowering, KQuantSwigluQ8_1OpLowering,
       KQuantMulMatIdQ8_1OpLowering, KQuantMulMatIdSwigluQ8_1OpLowering,
-      KQuantMulMatIdWeightedSumQ8_1OpLowering, TokenMajorGqaOpLowering>(
-      converter);
+      KQuantMulMatIdWeightedSumQ8_1OpLowering, KQuantGetRowsOpLowering,
+      TokenMajorGqaOpLowering>(converter);
 }
 
 } // namespace hip
