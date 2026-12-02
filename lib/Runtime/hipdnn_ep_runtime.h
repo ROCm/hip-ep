@@ -2244,6 +2244,14 @@ int wrap_kquant_mul_mat_id_weighted_sum_q8_1(
     int64_t selected_experts, int64_t expert_count, int64_t N, int64_t K,
     int64_t format_id);
 
+// A strided read made dense (hip_custom_kernels.h, hip_strided_gather):
+// output [n0, n1, n2, n3], element i of it source element
+// offset + sum(i_d * s_d).
+int wrap_strided_gather(RuntimeState *state, const void *source, void *output,
+                        int64_t element_bytes, int64_t n0, int64_t n1,
+                        int64_t n2, int64_t n3, int64_t offset, int64_t s0,
+                        int64_t s1, int64_t s2, int64_t s3);
+
 // query and output [B, S, H, D] f32; caches [B, C, G, D] f16; mask
 // [1|B, 1, S, C] f16. written_rows (nullable) holds written_row_count i64
 // cache rows.
