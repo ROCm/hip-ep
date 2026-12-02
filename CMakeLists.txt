@@ -30,6 +30,8 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+option(HIPDNN_EP_ENABLE_XIR "Build the experimental HIP-to-XIR conversion" OFF)
+
 # Compile the experimental implementation; runtime dispatch remains opt-in.
 option(HIP_EP_ENABLE_TURBOQUANT "Build TurboQuant KV kernels (runtime opt-in)" ON)
 if(HIP_EP_ENABLE_TURBOQUANT)

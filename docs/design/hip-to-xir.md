@@ -4,10 +4,12 @@ This opt-in proof of concept converts extracted static tensor HIP functions
 to an externally provided XIR dialect. It follows the per-operation rewrite
 structure of `OnnxToHip`, not the buffer-level `HipToLLVM` lowering.
 
-The default build and the production ONNX Runtime execution-provider pipeline
-are unchanged. The pass is registered only in the separate `hip-to-xir-opt`
-tool; setting `HIPDNN_EP_PIPELINE` does not enable it. It neither compiles an
-NPU executable nor implements device partitioning or heterogeneous execution.
+The default build and normal ONNX Runtime execution-provider pipeline are
+unchanged. When built with `HIPDNN_EP_ENABLE_XIR=ON`, `hip-onnx-runner --emit-xir`
+exports an ONNX model through the native importer and tensor HIP pipeline.
+The separate `hip-to-xir-opt` tool remains available for existing HIP IR.
+Neither entry point compiles an NPU executable or implements heterogeneous
+execution. Setting `HIPDNN_EP_PIPELINE` does not select XIR export.
 
 ## Build
 
@@ -22,8 +24,8 @@ cmake -S . -B build <normal HIP-EP configuration options> \
   -DHIPDNN_EP_XIR_SOURCE_DIR=/path/to/xir-source \
   -DHIPDNN_EP_XIR_BINARY_DIR=/path/to/xir-build \
   -DBUILD_HIP_UNIT_TESTS=ON
-cmake --build build --target hip-to-xir-opt
-ctest --test-dir build -R '^HipToXIRContractTests$' --output-on-failure
+cmake --build build
+ctest --test-dir build -R '^Hip(ToXIRContract|XirExport.*)Tests$' --output-on-failure
 ```
 
 The source tree must expose `src/Dialect/xir/ir/xir_ops.hpp`; the build tree
@@ -84,6 +86,46 @@ operator coverage.
 
 ## Usage
 
+### ONNX input through HIP-EP
+
+With the XIR-enabled runner and matching EP library installed together:
+
+```bash
+hip-onnx-runner -m model.onnx --emit-xir model.xir.mlir
+```
+
+The destination must not already exist and its parent directory must exist.
+No separate ORT optimization script, MLIR dump variables, intermediate HIP
+file, or `--no-run` flag is needed. ORT uses the runner's normal session graph
+optimization settings (`--graph-opt-level` can override them).
+
+Export uses a dedicated init/MLIR-pass configuration, requests inline
+initializers through the existing importer option, and automatically selects
+the EP's CPU-device mode before loading it. No GPU device is required by this
+path, but the EP shared library and its load-time dependencies must still be
+available. CPU fallback is allowed only to finish creating the ORT session:
+the export pass does not fuse any nodes into a GPU runtime custom op and the
+runner never executes inference.
+
+The compiler runs `buildOnnxToHipPipelineHead`, tensor shape inference, and
+`createConvertHipToXIRPass`, then verifies the XIR module. It does not enter the
+GPU pipeline tail, externalize constants, build hipDNN graphs, generate LLVM
+artifacts, or JIT-load a model. The ONNX-to-HIP conversion rules and normal
+pipeline remain unchanged. Inline export may use more host memory than the
+normal zero-copy initializer path. Packed 4-bit constants remain unsupported.
+
+Only a single whole-model export is accepted. Unsupported operations, missing
+EP callbacks, repeated graph compilations, and empty outputs fail; the runner
+does not silently export one partition or accept an old output file. Output is
+staged beside the destination and published only after session creation and
+verification succeed. `--provider-options`, `--no-ep`, and `-L` cannot be combined
+with `--emit-xir`. Both runner and EP must be built with the XIR option enabled;
+an OFF runner reports the required build option rather than starting a session.
+The dedicated `morphizen-level1-pass-xir-export` plugin is registered only in an
+ON build; an older or OFF EP cannot silently select the GPU compiler instead.
+
+### Existing HIP IR
+
 ```bash
 build/bin/hip-to-xir-opt input.hip.mlir --convert-hip-to-xir -o output.xir.mlir
 ```
@@ -112,11 +154,21 @@ tensor return type; neither the HIP context nor the empty destination remains.
 
 ## Validation and remaining work
 
-The synthetic contract suite covers accepted conversions and rejection cases,
+The synthetic conversion contract suite covers accepted conversions and rejection cases,
 including broadcast, convolution attributes/layouts, Q/DQ parameters,
 insert-slice initialization, unsupported operations, and constant storage.
 Every successful output is parsed and verified in a fresh tool invocation.
 These are structural tests, not numerical correctness or performance tests.
+
+`HipXirExportRequestTests` covers staging, cleanup, missing/failed/repeated
+callbacks, and existing destinations without ORT or a GPU.
+`HipXirExportPipelineTests` runs generic ONNX MLIR through the native compiler
+export entry point and independently verifies the resulting XIR. It does not
+replace an ONNX-file/ORT/EP end-to-end test with matching runtime dependencies.
+`HipXirExportCliTests` checks argument rejection before EP loading.
+`HipXirExportOnnxTests` exercises the real runner, ORT and EP with embedded and
+external initializers and checks unsupported-model failure. It requires the
+Python `onnx` package and is explicitly skipped when that package is absent.
 
 Before runtime integration: validate against an independent ONNX/CPU reference,
 resolve numerical mismatches, add model-independent execution tests, and

@@ -47,6 +47,11 @@ public:
   CompilerDriver() = default;
   ~CompilerDriver() = default;
 
+#if HIPDNN_EP_ENABLE_XIR
+  bool exportXir(llvm::StringRef inputMlir, const std::string &outputPath,
+                 std::string &errorMessage);
+#endif
+
   /// Set FileSystem for external constant storage.
   /// When set, onnx.Constant data is written to "constants.bin" via fs
   /// instead of being embedded in the DLL. Must be called before compile().
