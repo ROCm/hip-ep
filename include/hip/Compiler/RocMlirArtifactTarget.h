@@ -9,6 +9,7 @@
 #ifndef HIP_COMPILER_ROCMLIRARTIFACTTARGET_H
 #define HIP_COMPILER_ROCMLIRARTIFACTTARGET_H
 
+#include <cstdint>
 #include <string>
 
 namespace hip::compiler {
@@ -25,6 +26,12 @@ namespace hip::compiler {
 /// or the autotune space changes. The level-1 pass records this value and the
 /// custom op refuses a mismatch.
 std::string rocMlirArtifactTarget();
+
+/// rocMlirArtifactTarget() with the compute-unit count taken from \p numCU
+/// instead of the device (resolveRocMlirNumCU). \p numCU is called only when
+/// the rocMLIR path is on, so the device is not queried otherwise. Lets the
+/// target string be tested without a GPU.
+std::string rocMlirArtifactTargetFor(int64_t (*numCU)());
 
 } // namespace hip::compiler
 
