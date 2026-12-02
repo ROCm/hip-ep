@@ -8,13 +8,14 @@
 //
 // - compile: fails when the model file is missing or MOCK_MGX_FAIL=compile.
 //   Reports MOCK_MGX_NUM_OUTPUTS outputs (default 1), each shaped like
-//   input 0.
+//   input 0 or, when set, like MOCK_MGX_OUTPUT_DIMS (e.g. "1,64,112,112").
 // - run: fails when MOCK_MGX_FAIL=run. Otherwise, for float tensors,
 //   output[j][k] = sum_i (i + 1) * input[i][k] + 100 * (j + 1)
 //   so a test can tell which program input and output each buffer was bound
 //   to, and that this plugin (not HIP or the CPU EP) produced the result.
 #include "migraphx-plugin-abi.hpp"
 
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -77,6 +78,17 @@ MOCK_MGX_EXPORT int hipep_mgx_compile(const char *model_path, size_t num_inputs,
   p->dims.assign(input_dims[0], input_dims[0] + input_ranks[0]);
   for (size_t d : p->dims)
     p->elements *= d;
+  if (const char *s = std::getenv("MOCK_MGX_OUTPUT_DIMS")) {
+    p->dims.clear();
+    size_t out_elements = 1;
+    while (*s != '\0') {
+      char *end = nullptr;
+      p->dims.push_back(std::strtoul(s, &end, 10));
+      out_elements *= p->dims.back();
+      s = *end != '\0' ? end + 1 : end;
+    }
+    p->elements = std::min(p->elements, out_elements);
+  }
   *out_program = p;
   return 0;
 }

@@ -84,8 +84,8 @@ Fixed outcomes, checked before the rule table:
 
 | Rule | Applies when | Order | Why |
 |---|---|---|---|
+| `large-weights` | Constant initializers (weights) above `kLargeWeightBytes` = 1 GiB, sized from shapes and element types without reading external data | HIP only | When a MIGraphX compile pass fails, MIGraphX saves the whole program, weights included, to `/tmp/migraphx/<pass>.mxr` before throwing (`pass_manager.cpp`, no option to turn it off). On swinv2-base-8x2048x3072 (2254 MiB of weights) that save exhausted 30 GB and 62 GB Linux hosts and the process was killed before any fallback; HIP alone runs it in 2.1 GB. No MIGraphX fallback either: a failed HIP compile would hand the graph to that same failure. Checked before `quantized`. The largest model measured faster on MIGraphX had 488 MiB of weights |
 | `quantized` | Any `QuantizeLinear`, `DequantizeLinear`, `DynamicQuantizeLinear`, `QLinearConv`, `QLinearMatMul`, `MatMulInteger`, `ConvInteger`, `MatMulNBits` | HIP, MIGraphX | hip-ep has tuned INT8/INT4 paths; MIGraphX quantized accuracy is not validated here |
-| `large-weights` | Constant initializers (weights) above `kLargeWeightBytes` = 1 GiB, sized from shapes and element types without reading external data | HIP, MIGraphX | When a MIGraphX compile pass fails, MIGraphX saves the whole program, weights included, to `/tmp/migraphx/<pass>.mxr` before throwing (`pass_manager.cpp`, no option to turn it off). On swinv2-base-8x2048x3072 (2254 MiB of weights) that save exhausted 30 GB and 62 GB Linux hosts and the process was killed before any fallback; HIP alone runs it in 2.1 GB. The largest model measured faster on MIGraphX had 488 MiB of weights |
 | `default` | Everything else | MIGraphX, HIP | MIGraphX measured faster at equal accuracy (below) |
 
 Evidence (Strix Halo gfx1151, Windows and Linux, cosine against ORT CPU equal
@@ -107,8 +107,8 @@ Costs of trying MIGraphX first:
   exists in the C API used here.
 
 A new rule is one row in `kAutoRules` (name, predicate on `GraphSummary`,
-order, reason); a new backend is one `GpuBackend` value and one `TryClaim*`
-function.
+first backend, whether to fall back to the other, reason); a new backend is
+one `GpuBackend` value and one `GraphBackend` implementation.
 
 MIGraphX eligibility (`migraphx_eligibility`):
 
@@ -165,7 +165,7 @@ libhipgpu.so (EP)                                      hipep_migraphx.so (plugin
   | `analyze(RoutingGraph)` | Why the backend cannot run the graph, or empty. No compilation |
   | `claim(graph, facts, support, claimed, why_not)` | Compile the whole graph and add its nodes to fuse. Hard ORT errors return a status; a graph the backend cannot compile sets `why_not` so the next backend can try |
   | `compile(...)` | ORT `Compile` for the claimed nodes |
-  | `reset()` | Drop compiled state; called on every backend before each claim round |
+  | `reset()` | Drop compiled state; called after each claim round on every backend that did not claim the graph, so a repeated `GetCapability` for the same graph reuses the compiled program |
 
   `GetCapability` runs `plan_backends`, then asks each backend in plan order.
   The first that claims becomes the selected backend, and `Compile` goes to it

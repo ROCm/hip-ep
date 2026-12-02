@@ -449,14 +449,15 @@ MorphiZenEP::GetCapability(OrtGraphWrapper &graph_viewer,
   const BackendPlan plan =
       plan_backends(gpu_backend_, routing.summary, enable_ep_context_);
   selected_ = nullptr;
-  for (auto &backend : backends_)
-    backend->reset();
   std::string tried;
   for (GpuBackend id : plan.order) {
     auto it = std::find_if(backends_.begin(), backends_.end(),
                            [id](const auto &b) { return b->id() == id; });
-    CHECK(it != backends_.end())
-        << "no backend registered for " << to_string(id);
+    if (it == backends_.end()) {
+      return ort_api.CreateStatus(
+          ORT_EP_FAIL,
+          (std::string("no backend registered for ") + to_string(id)).c_str());
+    }
     GraphBackend &backend = **it;
     bool claimed = false;
     std::string why_not = backend.analyze(routing);
@@ -469,13 +470,18 @@ MorphiZenEP::GetCapability(OrtGraphWrapper &graph_viewer,
     }
     if (claimed) {
       selected_ = &backend;
-      log_routing(to_string(id), plan, tried);
-      return nullptr;
+      break;
     }
     tried += (tried.empty() ? "" : "; ") + std::string(to_string(id)) + ": " +
              why_not;
   }
-  log_routing("none", plan, tried);
+  // Backends keep their compiled state across GetCapability calls, so a
+  // repeated call for the same graph does not recompile; drop the others.
+  for (auto &backend : backends_) {
+    if (backend.get() != selected_)
+      backend->reset();
+  }
+  log_routing(selected_ ? to_string(selected_->id()) : "none", plan, tried);
   return nullptr;
 }
 
@@ -529,11 +535,18 @@ OrtStatus *MorphiZenEP::TryClaimHip(OrtGraphWrapper &graph_viewer,
           },
           &logger_));
 
-  if (!execution_providers_ || (*execution_providers_)->empty()) {
+  const bool compiled =
+      execution_providers_ && !(*execution_providers_)->empty();
+  if (!compiled) {
     MY_LOG(1) << "Failed to compile ONNX model to MorphiZen EP.";
     why_not = "HIP did not compile the graph";
-    return nullptr;
+    if (status != nullptr)
+      why_not += std::string(": ") + ort_api.GetErrorMessage(status);
   }
+  if (status != nullptr)
+    ort_api.ReleaseStatus(status);
+  if (!compiled)
+    return nullptr;
   // iterator over the execution providers and set the graph support info
   OrtNodeFusionOptions node_fusion_options = {};
   node_fusion_options.ort_version_supported = NegotiatedOrtApiVersion();
@@ -566,9 +579,13 @@ void MorphiZenEP::log_routing(const char *backend, const BackendPlan &plan,
   if (!tried.empty())
     msg += " tried=[" + tried + "]";
   MY_LOG(1) << msg;
-  auto *status = ort_api.Logger_LogMessage(
-      &logger_, OrtLoggingLevel::ORT_LOGGING_LEVEL_INFO, msg.c_str(), ORT_FILE,
-      __LINE__, __FUNCTION__);
+  // An explicit gpu_backend that claims nothing leaves the graph to the CPU.
+  const auto level =
+      std::string(backend) == "none" && gpu_backend_ != GpuBackend::Auto
+          ? OrtLoggingLevel::ORT_LOGGING_LEVEL_WARNING
+          : OrtLoggingLevel::ORT_LOGGING_LEVEL_INFO;
+  auto *status = ort_api.Logger_LogMessage(&logger_, level, msg.c_str(),
+                                           ORT_FILE, __LINE__, __FUNCTION__);
   if (status != nullptr)
     ort_api.ReleaseStatus(status);
 }

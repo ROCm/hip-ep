@@ -205,12 +205,16 @@ HIPEP_MGX_EXPORT int hipep_mgx_output_shape(const hipep_mgx_program *program,
                                             size_t max_rank, size_t *rank) {
   if (index >= program->output_shapes.size())
     return 1;
-  const auto lengths = program->output_shapes[index].lengths();
-  if (lengths.size() > max_rank)
+  try {
+    const auto lengths = program->output_shapes[index].lengths();
+    if (lengths.size() > max_rank)
+      return 1;
+    std::copy(lengths.begin(), lengths.end(), dims);
+    *rank = lengths.size();
+    return 0;
+  } catch (...) { // no C++ exception may cross the C ABI
     return 1;
-  std::copy(lengths.begin(), lengths.end(), dims);
-  *rank = lengths.size();
-  return 0;
+  }
 }
 
 HIPEP_MGX_EXPORT int hipep_mgx_run(hipep_mgx_program *program,

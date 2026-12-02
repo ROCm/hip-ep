@@ -63,14 +63,19 @@ const MigraphxPlugin *load_plugin(std::string &error) {
     (void)LoadLibraryExW(
         (plugin_path.parent_path() / L"migraphx_gpu.dll").c_str(), nullptr,
         LOAD_WITH_ALTERED_SEARCH_PATH);
-    (void)LoadLibraryExW(
-        std::filesystem::path(plugin_path).concat(L".dll").c_str(), nullptr,
-        LOAD_WITH_ALTERED_SEARCH_PATH);
+    std::string preload_error;
+    if (LoadLibraryExW(
+            std::filesystem::path(plugin_path).concat(L".dll").c_str(), nullptr,
+            LOAD_WITH_ALTERED_SEARCH_PATH) == nullptr)
+      preload_error =
+          " (LoadLibraryEx error " + std::to_string(GetLastError()) + ")";
+#else
+    const std::string preload_error;
 #endif
     auto *handle = Plugin::get(std::string(path.begin(), path.end()));
     if (handle == nullptr) {
       load_error = "MIGraphX backend plugin not found or not loadable at " +
-                   std::string(path.begin(), path.end());
+                   std::string(path.begin(), path.end()) + preload_error;
       return;
     }
     auto version = handle->get_method<int>("hipep_mgx_abi_version");

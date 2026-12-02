@@ -207,6 +207,7 @@ TEST_F(MigraphxMockE2ETest, AutoPrefersMigraphx) {
 
 TEST_F(MigraphxMockE2ETest, AutoPrefersMigraphxForConvGraphs) {
   ScopedEnv outputs("MOCK_MGX_NUM_OUTPUTS", "1");
+  ScopedEnv dims("MOCK_MGX_OUTPUT_DIMS", "1,64,112,112");
   auto session = Open(model("two_layer_conv.onnx"), Options("auto"));
   EXPECT_NE(RoutingLog().find("backend=migraphx policy_version=3 "
                               "requested=auto rule=default"),
@@ -292,6 +293,7 @@ TEST_F(MigraphxMockE2ETest, HipNeverUsesMigraphx) {
 TEST_F(MigraphxMockE2ETest, EnvVarSelectsBackend) {
   ScopedEnv backend("HIPDNN_EP_GPU_BACKEND", "migraphx");
   ScopedEnv outputs("MOCK_MGX_NUM_OUTPUTS", "1");
+  ScopedEnv dims("MOCK_MGX_OUTPUT_DIMS", "1,64,112,112");
   auto session = Open(model("two_layer_conv.onnx"), Options(nullptr));
   EXPECT_NE(RoutingLog().find("backend=migraphx policy_version=3 "
                               "requested=migraphx"),
@@ -403,6 +405,18 @@ TEST_F(MigraphxMockE2ETest, OutputCountMismatchIsNotClaimed) {
   EXPECT_THROW(Open(model("selu_two_io.onnx"), Options("migraphx")),
                Ort::Exception);
   EXPECT_NE(RoutingLog().find("program has 1 outputs, graph has 2"),
+            std::string::npos)
+      << RoutingLog();
+}
+
+/// A program whose output shape differs from the graph's is not used: ORT
+/// allocates outputs with the graph's shapes.
+TEST_F(MigraphxMockE2ETest, OutputShapeMismatchIsNotClaimed) {
+  ScopedEnv outputs("MOCK_MGX_NUM_OUTPUTS", "2");
+  ScopedEnv dims("MOCK_MGX_OUTPUT_DIMS", "1,2");
+  EXPECT_THROW(Open(model("selu_two_io.onnx"), Options("migraphx")),
+               Ort::Exception);
+  EXPECT_NE(RoutingLog().find("program output 'y0' shape differs"),
             std::string::npos)
       << RoutingLog();
 }

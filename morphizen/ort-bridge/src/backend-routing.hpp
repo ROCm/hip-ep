@@ -24,10 +24,10 @@ inline constexpr const char *kGpuBackendOption = "gpu_backend";
 // backends per graph class; the first backend that compiles the whole graph
 // wins. v3: quantized graphs try HIP first, every other eligible graph
 // MIGraphX first (v2 sent only convolution-dominated graphs to MIGraphX), and
-// graphs with more than kLargeWeightBytes of weights HIP first.
+// graphs with more than kLargeWeightBytes of weights HIP only.
 inline constexpr int kRoutingPolicyVersion = 3;
 
-// Weights above this size go HIP first: when a MIGraphX compile pass fails,
+// Weights above this size go to HIP only: when a MIGraphX compile pass fails,
 // MIGraphX saves the whole program, weights included, before throwing, and on
 // swinv2-base-8x2048x3072 (2.2 GiB of weights) that save exhausted 30 GB and
 // 62 GB Linux hosts (process killed, no fallback). The largest model measured

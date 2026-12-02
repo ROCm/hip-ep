@@ -26,6 +26,7 @@ struct RoutingGraph {
   std::vector<std::string> input_names;
   std::vector<std::vector<int64_t>> input_dims; // static inputs only
   std::vector<std::string> output_names;
+  std::vector<std::vector<int64_t>> output_dims; // static outputs only
 };
 
 RoutingGraph summarize_graph(const OrtGraphWrapper &graph);
@@ -41,8 +42,9 @@ void log_first_run(std::atomic<bool> &logged, OrtKernelContext *context,
 // One backend that compiles and runs a whole graph. GetCapability tries the
 // backends in plan order (plan_backends); the first whose claim() succeeds
 // owns the session's graph and receives the matching Compile call. A backend
-// keeps its compiled state between claim() and compile() and drops it in
-// reset(), which the EP calls on every backend before a new claim.
+// keeps its compiled state between claim() and compile(), and across repeated
+// GetCapability calls; the EP calls reset() on every backend that did not
+// claim the graph.
 //
 // Adding a backend: a GpuBackend value, an implementation of this interface,
 // and its registration in MorphiZenEP's constructor.

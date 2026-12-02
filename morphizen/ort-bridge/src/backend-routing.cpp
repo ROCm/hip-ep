@@ -88,7 +88,7 @@ struct Rule {
   const char *name;
   bool (*applies)(const GraphSummary &);
   GpuBackend first;
-  GpuBackend second;
+  bool fallback; // try the other backend when the first one fails
   const char *reason;
 };
 
@@ -102,11 +102,11 @@ struct Rule {
 // session creation takes longer (10-95 s against 2-22 s), and a graph
 // MIGraphX cannot compile can spend 30-40 min failing before HIP takes it.
 constexpr Rule kAutoRules[] = {
-    {"quantized", is_quantized, GpuBackend::Hip, GpuBackend::MIGraphX,
-     "quantized ops; MIGraphX INT8 accuracy not validated"},
-    {"large-weights", has_large_weights, GpuBackend::Hip, GpuBackend::MIGraphX,
+    {"large-weights", has_large_weights, GpuBackend::Hip, false,
      "weights above 1 GiB; a failed MIGraphX compile can exhaust host memory"},
-    {"default", always, GpuBackend::MIGraphX, GpuBackend::Hip,
+    {"quantized", is_quantized, GpuBackend::Hip, true,
+     "quantized ops; MIGraphX INT8 accuracy not validated"},
+    {"default", always, GpuBackend::MIGraphX, true,
      "MIGraphX measured faster on non-quantized graphs"},
 };
 
@@ -129,8 +129,13 @@ BackendPlan plan_backends(GpuBackend requested, const GraphSummary &graph,
             "ep-context",
             "ep.context_enable=1 needs the HIP backend"};
   for (const Rule &rule : kAutoRules) {
-    if (rule.applies(graph))
-      return {{rule.first, rule.second}, rule.name, rule.reason};
+    if (!rule.applies(graph))
+      continue;
+    BackendPlan plan{{rule.first}, rule.name, rule.reason};
+    if (rule.fallback)
+      plan.order.push_back(rule.first == GpuBackend::Hip ? GpuBackend::MIGraphX
+                                                         : GpuBackend::Hip);
+    return plan;
   }
   return {{GpuBackend::Hip}, "none", "no rule matched"}; // unreachable
 }

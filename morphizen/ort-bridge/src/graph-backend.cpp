@@ -8,6 +8,7 @@
 #include "./ort-graph-wrapper.hpp"
 #include <algorithm>
 #include <filesystem>
+#include <functional>
 #include <optional>
 #include <stdexcept>
 
@@ -52,8 +53,17 @@ RoutingGraph summarize_graph(const OrtGraphWrapper &graph_viewer) {
   const std::filesystem::path model_path{graph.GetModelPath()};
   out.model_path = model_path.u8string();
   out.summary.has_model_path = !model_path.empty();
-  for (const auto &node : graph.GetNodes())
-    ++out.summary.op_counts[node.GetOperatorType()];
+  // Count ops inside Loop/If/Scan bodies too: an LSTM in a Loop body must
+  // still make the graph ineligible for MIGraphX.
+  std::function<void(const Ort::ConstGraph &)> count_ops =
+      [&](const Ort::ConstGraph &g) {
+        for (const auto &node : g.GetNodes()) {
+          ++out.summary.op_counts[node.GetOperatorType()];
+          for (const auto &sub : node.GetSubgraphs())
+            count_ops(sub.sub_graph);
+        }
+      };
+  count_ops(graph);
   // Static shape of each tensor; nullopt when not a tensor or a dim is unknown.
   auto static_shape =
       [](const Ort::ConstValueInfo &vi) -> std::optional<std::vector<int64_t>> {
@@ -86,7 +96,9 @@ RoutingGraph summarize_graph(const OrtGraphWrapper &graph_viewer) {
   }
   for (const auto &vi : graph.GetOutputs()) {
     out.output_names.push_back(vi.GetName());
-    if (!static_shape(vi))
+    if (auto shape = static_shape(vi))
+      out.output_dims.push_back(*shape);
+    else
       out.summary.static_outputs = false;
   }
   return out;
@@ -150,6 +162,15 @@ OrtStatus *MigraphxGraphBackend::claim(OrtGraphWrapper &graph_viewer,
               std::to_string(graph.output_names.size());
     program_.reset();
     return nullptr;
+  }
+  // Eligible graphs have static outputs; ORT allocates them with these dims.
+  for (size_t j = 0; j < graph.output_dims.size(); ++j) {
+    if (program_->output_dims()[j] != graph.output_dims[j]) {
+      why_not = "program output '" + graph.output_names[j] +
+                "' shape differs from the graph's";
+      program_.reset();
+      return nullptr;
+    }
   }
   output_names_ = graph.output_names;
 
