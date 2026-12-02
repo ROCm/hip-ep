@@ -14,6 +14,7 @@ EP.
 
 from __future__ import annotations
 
+import re
 import tempfile
 from pathlib import Path
 
@@ -119,11 +120,10 @@ def test_prelu_in_conv_kernel(
         ir = "\n".join(
             path.read_text(encoding="utf-8", errors="replace") for path in dumps
         )
-    # The tail dump starts after the rocMLIR fusion. A fused PRelu is in the
-    # name of the convolution's kernel, and no prelu op is left.
-    if "prelu" not in "".join(
-        line for line in ir.splitlines() if "func.func @mlir_conv" in line
-    ):
+    # The tail dump starts after the rocMLIR fusion and holds each kernel as
+    # a named binary. A fused PRelu is in the name of the convolution's
+    # kernel, and no prelu op is left.
+    if not re.search(r"@mlir_conv_(add_)?prelu_\d+", ir):
         pytest.fail("no conv kernel took the PRelu into its epilogue")
     if "hip.prelu" in ir or "hip_prelu" in ir:
         pytest.fail("compiled IR still contains a prelu op")
