@@ -197,3 +197,10 @@ model/session artifacts. The packed row format and codec options are unchanged.
 
 See the [current performance report](kv-pareto-current-performance.md) for
 GenAI 0.19 single-turn and eight-turn measurements, raw receipts and their limits.
+
+Runnable model preparation, H16/H24 GenAI lifecycle regression, paired quality
+checks and performance drivers are in the
+[reproduction guide](../../tools/kv_pareto/README.md). The quality probes use
+authored repeated passages and deterministic retrieval tasks; they do not
+establish general model quality or a Pareto optimum. Provisional numerical
+criteria are recorded with their origin and failures remain visible.
