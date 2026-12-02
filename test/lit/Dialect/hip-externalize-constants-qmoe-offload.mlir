@@ -2,14 +2,11 @@
 // Licensed under the MIT License.
 
 // RUN: split-file %s %t
-// RUN: env -u HIPDNN_EP_QMOE_EXPERT_OFFLOAD hip-mlir-opt --hip-externalize-constants='externalize-min-num-elements=1 skip-constant-data=true' %t/experts.mlir | FileCheck %s
-// RUN: env HIPDNN_EP_QMOE_EXPERT_OFFLOAD=0 hip-mlir-opt --hip-externalize-constants='externalize-min-num-elements=1 skip-constant-data=true' %t/experts.mlir | FileCheck %s --check-prefix=OFF
-// RUN: env -u HIPDNN_EP_QMOE_EXPERT_OFFLOAD hip-mlir-opt --hip-externalize-constants='externalize-min-num-elements=1 skip-constant-data=true' %t/mixed.mlir | FileCheck %s --check-prefix=MIXED
+// RUN: hip-mlir-opt --hip-externalize-constants='externalize-min-num-elements=1 skip-constant-data=true' %t/experts.mlir | FileCheck %s
+// RUN: hip-mlir-opt --hip-externalize-constants='externalize-min-num-elements=1 skip-constant-data=true' %t/mixed.mlir | FileCheck %s --check-prefix=MIXED
 
 // CHECK: module attributes
 // CHECK-SAME: hipdnn.constant_source_kinds = array<i32: 4, 4, 4, 4, 4, 4, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2>
-// OFF: module attributes
-// OFF-SAME: hipdnn.constant_source_kinds = array<i32: 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2>
 // MIXED: module attributes
 // MIXED-SAME: hipdnn.constant_source_kinds = array<i32: 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2>
 
