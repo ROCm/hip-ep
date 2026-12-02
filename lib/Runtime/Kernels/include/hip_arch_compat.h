@@ -307,7 +307,10 @@ static inline bool hipdnn_arch_has_wmma(const char *gcnArchName) {
 /* Host-side probe for whether the currently selected device can run the WMMA
  * kernels, which compile to a trap on a target without the instructions. Cached
  * per device ordinal for the same reason as hipdnn_device_wave_size(). A failed
- * query keeps the WMMA dispatch, as it does for the wave size. */
+ * query reports no WMMA, because the scalar kernels run everywhere and the WMMA
+ * ones trap where the instructions are missing. The failure is not cached, so
+ * the next call probes again. It also clears the error the failed query left,
+ * so a later hipGetLastError() after a kernel launch does not report it. */
 static inline bool hipdnn_device_has_wmma() {
   if (hipdnn_device_is_wave64())
     return false;
@@ -316,21 +319,23 @@ static inline bool hipdnn_device_has_wmma() {
   // 0 == not probed yet, 1 == has WMMA, 2 == does not.
   static int cached[kMaxCachedDevices] = {};
 
-  auto probe = [](int d) {
-    hipDeviceProp_t p;
-    return hipGetDeviceProperties(&p, d) != hipSuccess ||
-           hipdnn_arch_has_wmma(p.gcnArchName);
-  };
-
   int dev = 0;
-  if (hipGetDevice(&dev) != hipSuccess || dev < 0)
-    return true;
-  if (dev >= kMaxCachedDevices)
-    return probe(dev);
+  if (hipGetDevice(&dev) != hipSuccess || dev < 0) {
+    (void)hipGetLastError();
+    return false;
+  }
+  if (dev < kMaxCachedDevices && cached[dev] != 0)
+    return cached[dev] == 1;
 
-  if (cached[dev] == 0)
-    cached[dev] = probe(dev) ? 1 : 2;
-  return cached[dev] == 1;
+  hipDeviceProp_t p;
+  if (hipGetDeviceProperties(&p, dev) != hipSuccess) {
+    (void)hipGetLastError();
+    return false;
+  }
+  const bool hasWmma = hipdnn_arch_has_wmma(p.gcnArchName);
+  if (dev < kMaxCachedDevices)
+    cached[dev] = hasWmma ? 1 : 2;
+  return hasWmma;
 }
 #endif
 
