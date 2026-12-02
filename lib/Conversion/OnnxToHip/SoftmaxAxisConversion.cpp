@@ -6,9 +6,10 @@
 //--------------===//
 //
 // hip.miopen.softmax normalizes over the last dimension only, so SoftmaxToHip
-// (ActivationConversion.cpp) rejects any other axis. YOLOv8-v12 detection heads
-// apply Softmax over axis 1 of [N, 16, 4, A] (the DFL bins), which left the
-// whole graph unconverted ("op was not bufferized").
+// (ActivationConversion.cpp) rejects any other axis. Detection heads with a
+// distribution-focal-loss box decoder apply Softmax over axis 1 of
+// [N, 16, 4, A], which left the whole graph unconverted ("op was not
+// bufferized").
 //
 // From opset 13 `axis` names one dimension, so Softmax over axis k equals
 //   Transpose(swap k, last) -> Softmax(axis = -1) -> Transpose(swap k, last)
@@ -66,7 +67,9 @@ struct SoftmaxAxisToLast : public mlir::RewritePattern {
     int64_t axis = axisAttr.getValue().getSExtValue();
     if (axis < 0)
       axis += rank;
-    if (axis < 0 || axis >= rank - 1)
+    if (axis < 0 || axis >= rank)
+      return rewriter.notifyMatchFailure(op, "softmax.axis: out of range");
+    if (axis == rank - 1)
       return rewriter.notifyMatchFailure(op, "softmax.axis: already last");
     auto since = op->getAttrOfType<mlir::IntegerAttr>("onnx_since_version");
     if (!since || since.getValue().getSExtValue() < 13)
