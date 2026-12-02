@@ -19,6 +19,12 @@
 // separately, so either may be absent. The norm is a hip.group_norm, or for
 // the add a hip.instance_norm, which is hip.group_norm with groups = C.
 //
+// An activation folds only when the kernel gives the op's own result on every
+// input. That leaves two spellings as they are: hip.max(%zero, %a), which
+// unlike hip.max(%a, %zero) returns a NaN or -0 %a, and a hip.leaky_relu over
+// f64 elements whose slope is not an f32 value, since hip.group_norm holds
+// its slope as an f32.
+//
 // The kernel reads r with the output's offsets. Equal dynamic types do not
 // prove equal extents: [4, C, H, W] and [1, C, H, W] are both
 // tensor<?xCx?x?>, and hip.add would broadcast where the kernel reads past
@@ -206,25 +212,22 @@ mlir::LogicalResult foldActivation(mlir::PatternRewriter &rewriter,
   return mlir::success();
 }
 
-/// onnx.Relu converts to hip.max against a scalar zero.
+/// onnx.Relu converts to hip.max(x, +0), which is the ReLU of hip.group_norm.
+/// The elementwise max kernel keeps its left operand only where it is the
+/// greater, so the operand order shows on a NaN or -0 x: hip.max(x, +0)
+/// gives +0 and hip.max(+0, x) gives x. The second is left alone.
 struct ReluIntoNorm : public mlir::OpRewritePattern<mlir::hip::MaxOp> {
   using OpRewritePattern::OpRewritePattern;
 
   mlir::LogicalResult
   matchAndRewrite(mlir::hip::MaxOp max,
                   mlir::PatternRewriter &rewriter) const override {
-    for (bool swapped : {false, true}) {
-      Value x = swapped ? max.getRhs() : max.getLhs();
-      Value zero = swapped ? max.getLhs() : max.getRhs();
-      std::optional<llvm::APFloat> value = getScalarFloatConstantValue(zero);
-      if (!value || !value->isPosZero())
-        continue;
-      if (mlir::succeeded(foldActivation(rewriter, max, max.getCtx(), x,
-                                         max.getOutput(), kActRelu,
-                                         std::nullopt)))
-        return mlir::success();
-    }
-    return rewriter.notifyMatchFailure(max, "not a Relu of a hip.group_norm");
+    std::optional<llvm::APFloat> zero =
+        getScalarFloatConstantValue(max.getRhs());
+    if (!zero || !zero->isPosZero())
+      return rewriter.notifyMatchFailure(max, "right operand is not +0");
+    return foldActivation(rewriter, max, max.getCtx(), max.getLhs(),
+                          max.getOutput(), kActRelu, std::nullopt);
   }
 };
 
@@ -235,9 +238,17 @@ struct LeakyReluIntoNorm
   mlir::LogicalResult
   matchAndRewrite(mlir::hip::LeakyReluOp leaky,
                   mlir::PatternRewriter &rewriter) const override {
-    return foldActivation(
-        rewriter, leaky, leaky.getCtx(), leaky.getInput(), leaky.getOutput(),
-        kActLeakyRelu, static_cast<float>(leaky.getAlpha().convertToDouble()));
+    auto type =
+        mlir::dyn_cast<mlir::RankedTensorType>(leaky.getInput().getType());
+    if (!type)
+      return rewriter.notifyMatchFailure(leaky, "expected a ranked tensor");
+    std::optional<float> alpha = mlir::hip::GroupNormOp::leakyReluAlpha(
+        type.getElementType(), leaky.getAlpha().convertToDouble());
+    if (!alpha)
+      return rewriter.notifyMatchFailure(
+          leaky, "f64 slope is not an f32, which is what hip.group_norm holds");
+    return foldActivation(rewriter, leaky, leaky.getCtx(), leaky.getInput(),
+                          leaky.getOutput(), kActLeakyRelu, alpha);
   }
 };
 

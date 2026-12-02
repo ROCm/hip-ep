@@ -18,11 +18,16 @@ the graph under test stores the norm result and the Add's sum as fp16 tensors,
 so the reference rounds each of them to fp16 before the next op reads it.
 ORT CPU has no GroupNorm kernel, so GroupNorm is spelled as Reshape +
 InstanceNormalization + affine there.
+
+A NaN or a -0 reaching the Relu is compared against the same ops left
+separate on this backend rather than against ORT CPU: fusing must not change
+what the graph returns, whichever result a Relu of NaN has.
 """
 
 import zlib
 
 import numpy as np
+import onnx
 import pytest
 from onnx import TensorProto, helper, numpy_helper
 
@@ -333,3 +338,66 @@ class TestNormEpilogue:
         assert not np.any(expected[0]), "the reference must cancel exactly"
         atol, rtol = _TOLERANCE[dtype]
         compare_outputs(actual, expected, atol=atol, rtol=rtol)
+
+    @pytest.mark.parametrize(
+        "source,epilogue,dtype",
+        [
+            ("input_nan", "relu", np.float32),
+            ("residual_nan", "add_relu", np.float32),
+            ("residual_nan", "add_relu", np.float16),
+            ("negative_zero", "add_relu", np.float32),
+            ("negative_zero", "add_relu", np.float16),
+        ],
+        ids=[
+            "float32-input_nan",
+            "float32-residual_nan",
+            "float16-residual_nan",
+            "float32-negative_zero",
+            "float16-negative_zero",
+        ],
+    )
+    def test_relu_matches_separate_relu(
+        self, model_runner, tmp_path, source, epilogue, dtype
+    ):
+        """The values on which two spellings of Relu can differ: a NaN, from
+        the input (the norm of a group that holds one is all NaN) or from the
+        residual, and a -0 sum (scale 0 and bias -0 make the norm -0 wherever
+        x is below the mean, and r is -0).
+
+        A graph that also returns the norm keeps the Add and the Relu as
+        separate ops. The fused graph must return what that graph does at
+        every element, the NaN positions and the sign of zero included."""
+        shape, kind, groups = [2, 8, 16, 16], "gn", 4
+        seed = zlib.crc32(f"{source}-{np.dtype(dtype).name}".encode())
+        rng = np.random.default_rng(seed)
+        params = None
+        x = rng.uniform(-1, 1, shape).astype(dtype)
+        r = rng.uniform(-1, 1, shape).astype(dtype)
+        if source == "input_nan":
+            x[0, 2, 3, 5] = np.nan
+        elif source == "residual_nan":
+            r[rng.uniform(size=shape) < 0.1] = np.nan
+        else:
+            params = (np.zeros([shape[1]], dtype), np.full([shape[1]], -0.0, dtype))
+            r = np.full(shape, -0.0, dtype)
+
+        fused = _model(shape, kind, groups, epilogue, dtype, seed, params=params)
+        separate = onnx.ModelProto()
+        separate.CopyFrom(fused)
+        separate.graph.output.append(
+            helper.make_tensor_value_info("n", _TENSOR_PROTO[dtype], shape)
+        )
+        inputs = [x, r] if _uses_residual(epilogue) else [x]
+        results = []
+        for name, model in (("fused", fused), ("separate", separate)):
+            path = tmp_path / f"{name}.onnx"
+            path.write_bytes(model.SerializeToString())
+            results.append(model_runner.backend.run(str(path), inputs)[0])
+        actual, expected = results
+
+        atol, rtol = _TOLERANCE[dtype]
+        np.testing.assert_allclose(
+            actual, expected, rtol=rtol, atol=atol, equal_nan=True
+        )
+        held = ~np.isnan(expected)
+        assert np.array_equal(np.signbit(actual[held]), np.signbit(expected[held]))

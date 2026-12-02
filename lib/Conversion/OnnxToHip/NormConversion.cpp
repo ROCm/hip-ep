@@ -1994,6 +1994,11 @@ mlir::LogicalResult matchNormProducer(mlir::Value value, GroupNormParams &p) {
 /// either first. InstanceNormalization becomes hip.group_norm with
 /// groups = C.
 ///
+/// hip.group_norm holds its slope as an f32, where hip.leaky_relu multiplies
+/// f64 elements by an f64 slope. A LeakyRelu over f64 elements whose slope is
+/// not an f32 value (the 0.01 of a missing `alpha` is one) is left to its own
+/// conversion.
+///
 /// Before:
 ///   %n = "onnx.InstanceNormalization"(%x, %s, %b) {epsilon = 1e-5 : f32}
 ///   %a = "onnx.Add"(%n, %r)
@@ -2040,10 +2045,18 @@ struct NormEpilogueToHip : public mlir::RewritePattern {
         if (op->getName().getStringRef() == "onnx.Relu") {
           p.activation = kGroupNormActRelu;
         } else {
-          p.activation = kGroupNormActLeakyRelu;
-          p.alpha = 0.01f;
+          // The slope hip.leaky_relu would get, default included.
+          double slope = 0.01;
           if (auto attr = op->getAttrOfType<mlir::FloatAttr>("alpha"))
-            p.alpha = static_cast<float>(attr.getValueAsDouble());
+            slope = attr.getValueAsDouble();
+          std::optional<float> alpha = mlir::hip::GroupNormOp::leakyReluAlpha(
+              resultType.getElementType(), slope);
+          if (!alpha)
+            return rewriter.notifyMatchFailure(
+                op, "f64 slope is not an f32, which is what hip.group_norm "
+                    "holds");
+          p.activation = kGroupNormActLeakyRelu;
+          p.alpha = *alpha;
         }
       }
     }

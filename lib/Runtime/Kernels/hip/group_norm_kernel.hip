@@ -156,6 +156,9 @@ template <typename T> struct Epilogue {
 // stored tensor. Without it a residual that cancels the norm leaves the bits
 // the element cannot hold (fp16: 1000.082 + -1000 gives 0.082, not the 0 of
 // the two ops). Relu commutes with the rounding.
+//
+// Relu is hip.max(y, +0), which keeps y only where y > 0: a NaN or -0 sum
+// gives +0, as it does from the separate op.
 template <typename Tr>
 __device__ inline typename Tr::Compute
 applyAffine(typename Tr::Compute d, typename Tr::Compute a,
@@ -165,7 +168,7 @@ applyAffine(typename Tr::Compute d, typename Tr::Compute a,
   if constexpr (kRoundsEpilogue<Tr>) {
     A y = Tr::round(d * a + b) + r;
     if (activation == HIP_GROUP_NORM_ACT_RELU)
-      return y < A(0) ? A(0) : y;
+      return y > A(0) ? y : A(0);
     if (activation == HIP_GROUP_NORM_ACT_LEAKY_RELU) {
       y = Tr::round(y);
       return y < A(0) ? A(alpha) * y : y;
@@ -177,7 +180,7 @@ applyAffine(typename Tr::Compute d, typename Tr::Compute a,
     case HIP_GROUP_NORM_ACT_SILU:
       return y / (A(1) + Tr::exp_fn(-y));
     case HIP_GROUP_NORM_ACT_RELU:
-      return y < A(0) ? A(0) : y;
+      return y > A(0) ? y : A(0);
     case HIP_GROUP_NORM_ACT_LEAKY_RELU:
       return y < A(0) ? A(alpha) * y : y;
     default:
