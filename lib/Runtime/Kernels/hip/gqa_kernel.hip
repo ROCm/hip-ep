@@ -18,6 +18,7 @@
 #include "hip_custom_kernels.h"
 #include "hip_arch_compat.h"
 #include "debug_log.h"
+#include "autotune/gqa/gqa_autotune.h"
 
 static constexpr int GQA_THREADS = 256;
 // Wavefront size: 32 on RDNA (wave32), 64 on CDNA (wave64, e.g. MI350). Keyed
@@ -3695,21 +3696,6 @@ static void launchFlashDecodeWide(
       hP, hO, H, hSink, H, use_smooth_softmax, splits);
 }
 
-// A wide block holds all HPG heads of a KV group, so B*G*splits blocks are
-// all the parallelism there is. Measured on the 40-CU gfx1151 (V from K,
-// B=1): one split per 32 keys, at least 4, and at most ~32 blocks in total;
-// 32 and 40 splits tie at 8K keys, 48 (ragged over 40 CUs) and 64 (reduce
-// traffic) are slower.
-static int flashDecodeWideDefaultSplits(int B, int G, int skv, int cap) {
-  constexpr int kMaxBlocks = 32;
-  int splits = (skv + 31) / 32;
-  if (splits < 4) splits = 4;
-  const int max_splits = kMaxBlocks / (B * G);
-  if (splits > max_splits) splits = max_splits;
-  if (splits > cap) splits = cap;
-  return splits < 1 ? 1 : splits;
-}
-
 static std::unordered_map<uint64_t, int> g_flash_decode_wide_cache;
 static std::mutex g_flash_decode_wide_mutex;
 
@@ -3717,17 +3703,19 @@ static int runGqaFlashDecodeWide(
     hipStream_t stream, const __half* hQ, const __half* hK, const __half* hV,
     __half* hO, float* hP, int B, int H, int G, int skv, int max_seq, int cap,
     float scale, const int* iSeq, int local_window_size, const __half* hSink,
-    int use_smooth_softmax, bool allow_autotune) {
+    int use_smooth_softmax, int fixed_splits) {
   const int tune_len = (local_window_size > 0 && skv > local_window_size)
                            ? local_window_size
                            : skv;
-  int splits = flashDecodeWideDefaultSplits(B, G, tune_len, cap);
-  bool forced = false;
+  int splits = fixed_splits > 0 ? fixed_splits
+                                : hipdnn_ep::gqa_wide_decode_default_splits(
+                                      B, G, tune_len, cap);
+  bool forced = fixed_splits > 0;
   if (const char* e = getenv("HIPDNN_GQA_DECODE_SPLITS")) {
     const int v = atoi(e);
     if (v >= 1) { splits = v > cap ? cap : v; forced = true; }
   }
-  bool no_autotune = !allow_autotune;
+  bool no_autotune = false;
   if (const char* e = getenv("HIPDNN_GQA_DECODE_NOAUTOTUNE"))
     no_autotune = no_autotune || atoi(e) != 0;
   auto launch = [&](int s) {
@@ -3742,7 +3730,8 @@ static int runGqaFlashDecodeWide(
     std::lock_guard<std::mutex> lock(g_flash_decode_wide_mutex);
     auto it = g_flash_decode_wide_cache.find(key);
     if (it != g_flash_decode_wide_cache.end()) {
-      splits = it->second;
+      // The key does not include the workspace capacity.
+      splits = it->second < cap ? it->second : cap;
     } else {
       int cands[7];
       int n = 0;
@@ -3758,6 +3747,7 @@ static int runGqaFlashDecodeWide(
       g_flash_decode_wide_cache[key] = splits;
     }
   }
+  (void)hipGetLastError();
   launch(splits);
   return hipGetLastError();
 }
@@ -3835,6 +3825,15 @@ static int runGqaFlashDecode(
     }
     int cap = max_splits < kFlashDecodeMaxSplits ? max_splits : kFlashDecodeMaxSplits;
     if (cap < 1) cap = 1;
+    // The wide kernel has no impl or tile-size choice, so only the split
+    // count of an explicit config applies.
+    if (!allow_autotune && (configured_splits < 1 || configured_splits > cap)) {
+      fprintf(stderr,
+              "hip_gqa_flash_decode_configured: invalid config (splits=%d "
+              "cap=%d H=%d G=%d d=%d)\n",
+              configured_splits, cap, H, G, d);
+      return -1;
+    }
     return runGqaFlashDecodeWide(
         static_cast<hipStream_t>(stream_ptr), static_cast<const __half*>(Q),
         static_cast<const __half*>(Kcache), static_cast<const __half*>(Vcache),
@@ -3842,7 +3841,7 @@ static int runGqaFlashDecode(
         G, skv > 0 ? skv : max_seq, max_seq, cap, scale,
         static_cast<const int*>(seqlens_k), local_window_size,
         static_cast<const __half*>(head_sink), use_smooth_softmax,
-        allow_autotune);
+        allow_autotune ? 0 : configured_splits);
   }
   // Scalar decode is templated for these HpG (GQA + MHA); WMMA is layered on
   // top where flash_decode_wmma_supported() says so. Anything else is rejected.
