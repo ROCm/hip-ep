@@ -2575,11 +2575,15 @@ int wrap_scatter_nd(RuntimeState *state, void *data, void *indices,
 // (update: [batch, outer, seq, inner]): output := past unless they share a
 // buffer, then output[b, o, w, :] = update[b, o, t, :] with
 // w = write_indices[b] + t (device int64 [batch], null = 0), modulo max_seq
-// when `circular`.
+// when `circular`. write_indices_len (-1 without write_indices) and the
+// update's batch, outer and inner extents are the runtime sizes, checked
+// against batch, outer and inner; update may not overlap output.
 int wrap_tensor_scatter(RuntimeState *state, void *past, void *update,
                         void *write_indices, void *output, int64_t elem_bytes,
                         int64_t batch, int64_t outer, int64_t max_seq,
-                        int64_t seq, int64_t inner, int64_t circular);
+                        int64_t seq, int64_t inner, int64_t circular,
+                        int64_t write_indices_len, int64_t update_batch,
+                        int64_t update_outer, int64_t update_inner);
 
 //===----------------------------------------------------------------------===//
 // ONNX Loop Drivers

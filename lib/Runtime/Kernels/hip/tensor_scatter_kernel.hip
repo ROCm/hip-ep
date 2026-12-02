@@ -31,20 +31,28 @@ __global__ void tensor_scatter_kernel(T *__restrict__ present,
                                       int circular, int *device_error_flag) {
   const int64_t per_batch = outer * seq * row_units;
   const int64_t b = blockIdx.y;
-  const int64_t start = write_indices ? write_indices[b] : 0;
+  int64_t start = write_indices ? write_indices[b] : 0;
+  // Reduced before adding t, so a start near INT64_MAX cannot overflow.
+  if (circular)
+    start = ((start % max_seq) + max_seq) % max_seq;
   for (int64_t u = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
        u < per_batch; u += static_cast<int64_t>(gridDim.x) * blockDim.x) {
     const int64_t col = u % row_units;
     const int64_t r = u / row_units;
     const int64_t t = r % seq;
     const int64_t o = r / seq;
-    int64_t row = start + t;
+    int64_t row;
     if (circular) {
-      row = ((row % max_seq) + max_seq) % max_seq;
-    } else if (row < 0 || row >= max_seq) {
+      // start < max_seq and t < seq <= max_seq.
+      row = start + t;
+      if (row >= max_seq)
+        row -= max_seq;
+    } else if (start < 0 || start >= max_seq || t >= max_seq - start) {
       if (device_error_flag)
         *device_error_flag = -1;
       continue;
+    } else {
+      row = start + t;
     }
     present[((b * outer + o) * max_seq + row) * row_units + col] =
         update[((b * outer + o) * seq + t) * row_units + col];

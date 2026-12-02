@@ -164,3 +164,115 @@ class TestTensorScatter:
         with pytest.raises(Exception):
             session.run(None, {**feeds, "write_indices": np.array([0, 15], np.int64)})
         session.run(None, {**feeds, "write_indices": np.array([0, 14], np.int64)})
+
+    def test_dynamic_shape_mismatch(self, model_runner, tmp_path):
+        """With independent dynamic batch dims, an update or write_indices
+        whose batch differs from past fails the run instead of reading past
+        the end of either buffer."""
+        session = _ep_session(
+            model_runner,
+            _make_model(["B", 4, 16, 8], ["U", 4, 2, 8], np.float16, True),
+            tmp_path / "tensor_scatter_dynamic.onnx",
+        )
+        rng = np.random.default_rng(617)
+        past = rng.standard_normal([2, 4, 16, 8]).astype(np.float16)
+        update = rng.standard_normal([2, 4, 2, 8]).astype(np.float16)
+        with pytest.raises(Exception):
+            session.run(
+                None,
+                {
+                    "past": past,
+                    "update": update[:1],
+                    "write_indices": np.array([0, 3], np.int64),
+                },
+            )
+        with pytest.raises(Exception):
+            session.run(
+                None,
+                {
+                    "past": past,
+                    "update": update,
+                    "write_indices": np.array([0], np.int64),
+                },
+            )
+        (actual,) = session.run(
+            None,
+            {
+                "past": past,
+                "update": update,
+                "write_indices": np.array([0, 3], np.int64),
+            },
+        )
+        expected = past.copy()
+        expected[0, :, 0:2] = update[0]
+        expected[1, :, 3:5] = update[1]
+        np.testing.assert_array_equal(actual, expected)
+
+    def test_large_write_index(self, model_runner, tmp_path):
+        """A write position near INT64_MAX wraps correctly in circular mode
+        and fails the run in linear mode, without overflowing."""
+        cache_shape, update_shape = [1, 2, 10, 4], [1, 2, 2, 4]
+        big = np.iinfo(np.int64).max
+        rng = np.random.default_rng(618)
+        past = rng.standard_normal(cache_shape).astype(np.float16)
+        update = rng.standard_normal(update_shape).astype(np.float16)
+        circular = _ep_session(
+            model_runner,
+            _make_model(cache_shape, update_shape, np.float16, True, mode="circular"),
+            tmp_path / "tensor_scatter_big_circular.onnx",
+        )
+        (actual,) = circular.run(
+            None,
+            {
+                "past": past,
+                "update": update,
+                "write_indices": np.array([big], np.int64),
+            },
+        )
+        expected = past.copy()
+        for t in range(update_shape[2]):
+            expected[0, :, (big + t) % cache_shape[2]] = update[0, :, t]
+        np.testing.assert_array_equal(actual, expected)
+        linear = _ep_session(
+            model_runner,
+            _make_model(cache_shape, update_shape, np.float16, True),
+            tmp_path / "tensor_scatter_big_linear.onnx",
+        )
+        with pytest.raises(Exception):
+            linear.run(
+                None,
+                {
+                    "past": past,
+                    "update": update,
+                    "write_indices": np.array([big - 1], np.int64),
+                },
+            )
+
+    def test_update_aliasing_output(self, model_runner, tmp_path):
+        """One GPU buffer bound as past, update and present fails the run:
+        the rows would be overwritten before they are read."""
+        import onnxruntime as ort
+
+        cache_shape = [1, 2, 8, 4]
+        session = _ep_session(
+            model_runner,
+            _make_model(cache_shape, cache_shape, np.float16, True, mode="circular"),
+            tmp_path / "tensor_scatter_alias.onnx",
+        )
+        memory_info = model_runner.backend._ep_device.memory_info(
+            ort.OrtDeviceMemoryType.DEFAULT
+        )
+        assert memory_info is not None, "requires the HIP EP's GPU allocator"
+        cache = ort.OrtValue.ortvalue_from_shape_and_type(
+            cache_shape, np.float16, memory_info=memory_info
+        )
+        cache.update_inplace(
+            np.random.default_rng(619).standard_normal(cache_shape).astype(np.float16)
+        )
+        io = session.io_binding()
+        io.bind_ortvalue_input("past", cache)
+        io.bind_ortvalue_input("update", cache)
+        io.bind_cpu_input("write_indices", np.array([1], np.int64))
+        io.bind_ortvalue_output("present", cache)
+        with pytest.raises(Exception):
+            session.run_with_iobinding(io)

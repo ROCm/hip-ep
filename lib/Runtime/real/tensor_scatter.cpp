@@ -19,7 +19,9 @@
 int wrap_tensor_scatter(RuntimeState *state, void *past, void *update,
                         void *write_indices, void *output, int64_t elem_bytes,
                         int64_t batch, int64_t outer, int64_t max_seq,
-                        int64_t seq, int64_t inner, int64_t circular) {
+                        int64_t seq, int64_t inner, int64_t circular,
+                        int64_t write_indices_len, int64_t update_batch,
+                        int64_t update_outer, int64_t update_inner) {
   OP_PROFILE(
       "tensor_scatter",
       [&] {
@@ -44,6 +46,17 @@ int wrap_tensor_scatter(RuntimeState *state, void *past, void *update,
     fprintf(stderr, "[REAL] wrap_tensor_scatter: invalid arguments\n");
     return finish(-1);
   }
+  // The verifier checks these only when both sides are static.
+  if (update_batch != batch || update_outer != outer || update_inner != inner ||
+      (write_indices_len >= 0 && write_indices_len != batch)) {
+    fprintf(stderr,
+            "[REAL] wrap_tensor_scatter: update [%lld, %lld, -, %lld] or "
+            "write_indices [%lld] does not match past [%lld, %lld, -, %lld]\n",
+            (long long)update_batch, (long long)update_outer,
+            (long long)update_inner, (long long)write_indices_len,
+            (long long)batch, (long long)outer, (long long)inner);
+    return finish(-1);
+  }
   const size_t total_bytes = static_cast<size_t>(batch) * outer * max_seq *
                              inner * static_cast<size_t>(elem_bytes);
   if (total_bytes == 0)
@@ -61,6 +74,26 @@ int wrap_tensor_scatter(RuntimeState *state, void *past, void *update,
             (long long)seq, (long long)max_seq);
     return finish(-1);
   }
+  if (seq > 0) {
+    if (!update) {
+      fprintf(stderr, "[REAL] wrap_tensor_scatter: null update for %lld rows\n",
+              (long long)seq);
+      return finish(-1);
+    }
+    // Blocks would overwrite update rows that other blocks have not read
+    // yet. Only a caller binding past (or a view of it) as both update and
+    // output gets here.
+    const uintptr_t out_begin = reinterpret_cast<uintptr_t>(output);
+    const uintptr_t update_begin = reinterpret_cast<uintptr_t>(update);
+    const size_t update_bytes = static_cast<size_t>(batch) * outer * seq *
+                                inner * static_cast<size_t>(elem_bytes);
+    if (update_begin < out_begin + total_bytes &&
+        out_begin < update_begin + update_bytes) {
+      fprintf(stderr,
+              "[REAL] wrap_tensor_scatter: update overlaps the output\n");
+      return finish(-1);
+    }
+  }
 
   hipStream_t stream =
       static_cast<hipStream_t>(hipdnn_ep_state_get_stream(state));
@@ -72,11 +105,6 @@ int wrap_tensor_scatter(RuntimeState *state, void *past, void *update,
   }
   if (seq == 0)
     return 0;
-  if (!update) {
-    fprintf(stderr, "[REAL] wrap_tensor_scatter: null update for %lld rows\n",
-            (long long)seq);
-    return finish(-1);
-  }
 
   RUNTIME_DEBUG_LOG("[REAL] wrap_tensor_scatter: b=%lld outer=%lld "
                     "max_seq=%lld seq=%lld inner=%lld in_place=%d\n",
