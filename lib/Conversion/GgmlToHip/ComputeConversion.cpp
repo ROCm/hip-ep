@@ -589,9 +589,10 @@ struct SetRowsToHip final : OpRewritePattern<ggml::SetRowsOp> {
           "HIP lowering requires i64 SET_ROWS indices for hip.scatter_nd");
     }
     if (!updatesType.getElementType().isF32() ||
-        !destinationType.getElementType().isF16()) {
+        !(destinationType.getElementType().isF16() ||
+          destinationType.getElementType().isF32())) {
       return rewriter.notifyMatchFailure(
-          op, "requires f32 rows written into an f16 cache");
+          op, "requires f32 rows written into an f16 or f32 state");
     }
     // The current decomposition collapses all dimensions outside [rows,
     // width]. Accepting a batch or another non-unit outer dimension here

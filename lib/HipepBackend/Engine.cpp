@@ -1112,7 +1112,17 @@ bool Engine::run(const hipep_backend_code &handle, void *const *data,
   code.staging.resize(code.outputs.size());
   for (size_t o = 0; o < code.outputs.size(); ++o) {
     void *target = data[code.outputs[o]];
-    const size_t size = bytesOf(tensor(code.outputs[o]));
+    size_t size = bytesOf(tensor(code.outputs[o]));
+    // A state leaves as all of it, also where the write it is named by wrote
+    // part of it (rows written by parts, which the code writes as one): as
+    // its storage, an input of the code the write views.
+    if (const int32_t state = tensor(code.outputs[o]).viewSrc;
+        tensor(code.outputs[o]).op == "SET_ROWS" && state >= 0 &&
+        std::find(code.inputs.begin(), code.inputs.end(), state) !=
+            code.inputs.end()) {
+      target = data[state];
+      size = bytesOf(tensor(state));
+    }
     bytes.push_back(size);
     Compiled::Staging &buffer = code.staging[o];
     const auto stage = [&]() {
