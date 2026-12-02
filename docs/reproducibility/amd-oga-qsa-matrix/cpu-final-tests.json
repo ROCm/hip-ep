@@ -8,11 +8,11 @@
     "-p",
     "no:cacheprovider",
     "--basetemp",
-    "C:\\Users\\rajeevp\\claude-projects\\hip-ep\\_local\\qsa-four-config-campaign\\cpu-audit-temp-1796184500",
+    "C:\\Users\\rajeevp\\claude-projects\\hip-ep\\_local\\qsa-four-config-campaign\\cpu-audit-temp-1796217863",
     "test/python/test_qwen_oga_qsa_driver.py",
     "test/python/test_native_oga_matrix_report.py"
   ],
   "returncode": 0,
   "tests": 16,
-  "log_sha256": "d5ac4600ccf261d00fe4f8c7cc5127aa48825e703b9ca9e5ec8a63aed1bd1df6"
+  "log_sha256": "3ec180606a6af1f7401788db2146fc2b4b483544349afb6d2468acd839ef6dfc"
 }

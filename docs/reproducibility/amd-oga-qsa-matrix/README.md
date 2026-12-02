@@ -22,6 +22,10 @@ All entries aggregate all three measured requests, with one exact-shape warmup e
 
 Source/main/dependencies and loaded binary hashes are retained in `build-proof.json` and per-run receipts. Earlier measurements use different runtimes and remain historical.
 
-New-build LongBench v2 is pending. No accuracy conclusion follows from these timings.
+qwen-four: Original 20/30, QSA 12/30; losses 10, gains 2.
+
+qwen-eight: Original 20/30, QSA 16/30; losses 6, gains 2.
+
+llama-eight: Original 6/30, QSA 9/30; losses 2, gains 5.
 
 Llama transfer retains the unresolved source cached-runtime logit discrepancy as a limitation. Its selector RoPE tables are a lossless FP16-to-FP32 promotion of the AMD release's native table prefix; ordinary attention tables and learned backbone constants remain unchanged.
