@@ -1853,6 +1853,8 @@ static int launch(hipStream_t stream, const void *x, const void *w,
 
   const int64_t units = deviceUnitCount();
 
+  (void)hipGetLastError();
+
   // Depthwise first: M == 1 per group clears no tile in the ladder, and the
   // contraction is shared by the whole block, which neither tiled kernel can
   // exploit and conv_direct pays for on every tap.
