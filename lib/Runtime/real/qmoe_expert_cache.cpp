@@ -593,6 +593,7 @@ int wrap_qmoe_offload(RuntimeState *state, const void *input,
             "wrap_qmoe_offload: node %lld does not match the expert cache "
             "layout\n",
             (long long)node);
+    state->qmoe_expert_cache_failed = true;
     return -1;
   }
   if (c->resident) {
