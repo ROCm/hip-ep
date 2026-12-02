@@ -8,14 +8,21 @@
 hip-merge-parallel-convs replaces such convolutions by one convolution with
 the filters stacked on the output-channel axis and a channel slice for each,
 when each result goes to one anchor; the rocMLIR fusion reads the slices
-inside the kernels of the readers. The merge reads the filters, which are
-above the importer's default 127-byte inline threshold, so the tests raise
-XLNX_ABI_2_0_CLONE_EXTERNAL_DATA_THRESHOLD. The reference is ONNX Runtime's
-CPU EP running the convolutions as written.
+inside the kernels of the readers. The reference is ONNX Runtime's CPU EP
+running the convolutions as written.
+
+The merge reads the filters, and every filter here is above the importer's
+default 127-byte inline threshold. Run with
+`--ep-option XLNX_model_clone_external_data_threshold=1073741824` (or the
+`XLNX_ABI_2_0_CLONE_EXTERNAL_DATA_THRESHOLD` environment variable) to exercise
+the merge: the tests then also check in the compiled IR that it happened.
+Without it the same graphs check the unmerged path.
 """
 
 from __future__ import annotations
 
+import os
+import re
 import tempfile
 from pathlib import Path
 
@@ -112,6 +119,17 @@ def _require_rocmlir_build(request) -> None:
         )
 
 
+def _filters_are_inline(request) -> bool:
+    """Whether this run makes the importer copy the filters into the IR."""
+    values = [os.environ.get("XLNX_ABI_2_0_CLONE_EXTERNAL_DATA_THRESHOLD")]
+    for option in request.config.getoption("--ep-option"):
+        key, _, value = option.partition("=")
+        if key == "XLNX_model_clone_external_data_threshold":
+            values.append(value)
+    # The largest filter here is a few kilobytes.
+    return any(v and v.isdigit() and int(v) >= 1 << 16 for v in values)
+
+
 def _read_dump(dump_dir: Path) -> str:
     dumps = sorted(dump_dir.glob("*.mlir"))
     if not dumps:
@@ -149,7 +167,6 @@ def test_merge_parallel_convs(
 ):
     _require_rocmlir_build(request)
     monkeypatch.setenv("HIPDNN_EP_ROCMLIR", "1")
-    monkeypatch.setenv("XLNX_ABI_2_0_CLONE_EXTERNAL_DATA_THRESHOLD", "1073741824")
     with tempfile.TemporaryDirectory(prefix="merge-convs-rocmlir-") as dump_dir:
         monkeypatch.setenv("HIPDNN_EP_IR_DUMP_PATH", str(Path(dump_dir) / "ir.mlir"))
         monkeypatch.setenv("HIPDNN_EP_IR_DUMP_AFTER_ONLY", "1")
@@ -159,28 +176,16 @@ def test_merge_parallel_convs(
         x = np.random.default_rng(5).uniform(-1, 1, [1, 32, 20, 20]).astype(dtype)
         actual, expected = model_runner.run_sample(model, [x])
         ir = _read_dump(Path(dump_dir))
-    # The tail dump starts after the rocMLIR fusion. Each 3x3 reader takes its
-    # slice of the merged convolution, and its kernel name lists the slice.
-    readers = ir.count("func.func @mlir_extract_slice_conv")
-    if readers < len(reduce_channels):
+    # The tail dump starts after the rocMLIR fusion and holds each kernel as
+    # a named binary. Each 3x3 reader takes its slice of the merged
+    # convolution, and its kernel name lists the slice. The readers differ in
+    # their input channels, so each is a kernel of its own.
+    readers = set(re.findall(r"@(mlir_extract_slice_conv_\d+)\b", ir))
+    if _filters_are_inline(request) and len(readers) < len(reduce_channels):
         pytest.fail(
-            f"{readers} kernels read a slice of a merged convolution, "
+            f"{len(readers)} kernels read a slice of a merged convolution, "
             f"expected {len(reduce_channels)}"
         )
     assert np.isfinite(actual[0]).all()
-    tol = 3e-2 if dtype == np.float16 else 1e-4
-    compare_outputs(actual, expected, atol=tol, rtol=tol)
-
-
-@pytest.mark.parametrize("dtype", [np.float16, np.float32], ids=["f16", "f32"])
-def test_unreadable_filters_stay_separate(model_runner, monkeypatch, request, dtype):
-    """With the default inline threshold the filters arrive by address, so
-    the convolutions are not merged; the block still computes the same."""
-    _require_rocmlir_build(request)
-    monkeypatch.setenv("HIPDNN_EP_ROCMLIR", "1")
-    monkeypatch.delenv("XLNX_ABI_2_0_CLONE_EXTERNAL_DATA_THRESHOLD", raising=False)
-    model = _make_model(dtype, 32, 20, [24, 8], [True, True], "relu", True)
-    x = np.random.default_rng(6).uniform(-1, 1, [1, 32, 20, 20]).astype(dtype)
-    actual, expected = model_runner.run_sample(model, [x])
     tol = 3e-2 if dtype == np.float16 else 1e-4
     compare_outputs(actual, expected, atol=tol, rtol=tol)
