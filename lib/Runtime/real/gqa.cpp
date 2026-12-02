@@ -57,6 +57,7 @@
 #include "cache_utils.h"
 #include "error_check_macros.h"
 #include "gqa_autotune.h"
+#include "gqa_fused.h"
 #include "hip_arch_compat.h"
 #include "hip_custom_kernels.h"
 #include "runtime_types.h"
@@ -496,10 +497,21 @@ static int gqa_forward_fused(
     std::optional<int32_t> host_length = std::nullopt,
     // [key_bias_batch, key_bias_len] fp16 per-key additive bias, or null.
     const void *key_bias = nullptr, int64_t key_bias_batch = 0,
-    int64_t key_bias_len = 0) {
+    int64_t key_bias_len = 0, bool reuse_past_kv = false) {
   // One row per batch entry, or one row shared by all of them.
   const int key_bias_stride =
       key_bias && key_bias_batch > 1 ? static_cast<int>(key_bias_len) : 0;
+
+  // reuse_past_kv: attend over the given fp16 past (stride past_buf_seq) with
+  // no new key/value to append, no rope and no present to fill.
+  if (reuse_past_kv) {
+    if (kv_format != KvCacheFormat::Fp16 || key || value || present_key ||
+        present_value || (do_rotary && cos_cache && sin_cache))
+      return -1;
+    present_key = const_cast<void *>(past_key);
+    present_value = const_cast<void *>(past_value);
+    skv = past_buf_seq;
+  }
 
   // Any non-fp16 cache reads/writes quantized bytes on the concat/append/decode
   // path; the specific scheme is carried by kv_format (extensible to INT4/FP8).
@@ -507,7 +519,7 @@ static int gqa_forward_fused(
   const int64_t present_seq = skv; // present_key buffer stride (may be max_seq)
   const size_t elem_sz = 2;        // fp16 only on the fused path
   const bool need_rope = do_rotary && cos_cache && sin_cache;
-  const bool packed_qkv = (!key && !value);
+  const bool packed_qkv = (!key && !value) && !reuse_past_kv;
 
   // B==1 pre-read (cached per Compute) feeds host past_len where needed.
   const int32_t seqlens_k_pre =
@@ -662,7 +674,7 @@ static int gqa_forward_fused(
     // append. update_kv_cache dispatches on kv_format internally. On a
     // sliding-window layer the prefix below the window is never read again,
     // so it is not copied.
-    if (!fused_copy &&
+    if (!fused_copy && !reuse_past_kv &&
         update_kv_cache(
             stream, past_key, past_value, kSrc, vSrc, present_key,
             present_value, static_cast<int>(B), static_cast<int>(past_len),
@@ -878,7 +890,7 @@ static int gqa_forward_fused(
     kSrc = d_Kroped; // V is never RoPE'd.
   }
 
-  if (present_key && present_value) {
+  if (present_key && present_value && !reuse_past_kv) {
     // Quantized cache: quantize-and-append/concat; fp16: plain. update_kv_cache
     // dispatches on kv_format internally. The windowed v6x prefill starts at
     // the tile holding past_len - window + 1, which window_copy_lo covers.
@@ -1243,7 +1255,7 @@ struct GqaGemmCache {
   std::unordered_map<GqaGemmKey, GqaGemmCacheEntry, GqaGemmKeyHash> entries;
   // Destroys every cached hipBLASLt descriptor/layout entry. Defined
   // out-of-line below. Runs when the owning op-state slot is torn down
-  // (GqaState's deleter).
+  // (GqaState's deleter), or in gqa_gemm_cache_destroy.
   ~GqaGemmCache();
 };
 
@@ -1271,12 +1283,15 @@ static GqaGemmCache *get_gemm_cache(RuntimeState *state, int op_state_slot) {
   return gs ? &gs->cache : nullptr;
 }
 
-static const GqaGemmCacheEntry *queryOrCreateGemmState(RuntimeState *state,
-                                                       hipblasLtHandle_t handle,
-                                                       const GqaGemmKey &key,
-                                                       int op_state_slot) {
+// `cache`, when given, is the caller's own descriptor cache and takes the
+// place of the op-state slot's.
+static const GqaGemmCacheEntry *
+queryOrCreateGemmState(RuntimeState *state, hipblasLtHandle_t handle,
+                       const GqaGemmKey &key, int op_state_slot,
+                       GqaGemmCache *cache = nullptr) {
   assert(handle && "queryOrCreateGemmState: null handle");
-  auto *cache = get_gemm_cache(state, op_state_slot);
+  if (!cache)
+    cache = get_gemm_cache(state, op_state_slot);
   if (!cache) {
     fprintf(stderr, "queryOrCreateGemmState: no GqaState at slot %d\n",
             op_state_slot);
@@ -1410,7 +1425,9 @@ static int gqa_forward_hipblaslt(
     // total_seq and element_size_bytes. A query extent of 1 is a per-key row
     // that every query row shares (hip.gqa's key_bias).
     int64_t attn_bias_sq = 0, int64_t attn_bias_total = 0,
-    int64_t attn_bias_elem = 0) {
+    int64_t attn_bias_elem = 0,
+    // Descriptor cache to use instead of op_state_slot's GqaState.
+    GqaGemmCache *gemm_cache = nullptr) {
 
   void *const out_present_key = present_key;
   void *const out_present_value = present_value;
@@ -2329,12 +2346,12 @@ static int gqa_forward_hipblaslt(
                                  /*strideA=*/present_seq * d,
                                  /*strideB=*/HPG * sq * kv_span,
                                  /*strideC=*/HPG * sq * d};
-    const GqaGemmCacheEntry *sSt =
-        queryOrCreateGemmState(state, ltHandle, scoreKey, op_state_slot);
+    const GqaGemmCacheEntry *sSt = queryOrCreateGemmState(
+        state, ltHandle, scoreKey, op_state_slot, gemm_cache);
     if (!sSt)
       return -1;
-    const GqaGemmCacheEntry *vSt =
-        queryOrCreateGemmState(state, ltHandle, valueKey, op_state_slot);
+    const GqaGemmCacheEntry *vSt = queryOrCreateGemmState(
+        state, ltHandle, valueKey, op_state_slot, gemm_cache);
     if (!vSt)
       return -1;
     chunks.push_back({0, sq, 0, kv_span, sSt, vSt});
@@ -2347,12 +2364,12 @@ static int gqa_forward_hipblaslt(
 
       GqaGemmKey sKey, vKey;
       makeKeys(c, ext, &sKey, &vKey);
-      const GqaGemmCacheEntry *sSt =
-          queryOrCreateGemmState(state, ltHandle, sKey, op_state_slot);
+      const GqaGemmCacheEntry *sSt = queryOrCreateGemmState(
+          state, ltHandle, sKey, op_state_slot, gemm_cache);
       if (!sSt)
         return -1;
-      const GqaGemmCacheEntry *vSt =
-          queryOrCreateGemmState(state, ltHandle, vKey, op_state_slot);
+      const GqaGemmCacheEntry *vSt = queryOrCreateGemmState(
+          state, ltHandle, vKey, op_state_slot, gemm_cache);
       if (!vSt)
         return -1;
       chunks.push_back({q0, c, lo - kv_lo, ext, sSt, vSt});
@@ -3414,6 +3431,201 @@ int wrap_group_query_attention_host_length(
             "(rc=%d)\n",
             rc);
   return rc;
+}
+
+GqaGemmCache *gqa_gemm_cache_create() { return new GqaGemmCache(); }
+
+void gqa_gemm_cache_destroy(GqaGemmCache *cache) { delete cache; }
+
+GqaGemmCache *gqa_gemm_cache_for_slot(RuntimeState *state, int op_state_slot) {
+  return get_gemm_cache(state, op_state_slot);
+}
+
+// HIPDNN_EP_GQA_CACHED_DECOMPOSED=1 sends gqa_attend_past to the
+// decomposed pipeline it otherwise uses only where no fused kernel applies
+// (wave64), so that path can be checked on RDNA.
+static bool attend_past_decomposed_forced() {
+  static const bool forced = [] {
+    const char *v = std::getenv("HIPDNN_EP_GQA_CACHED_DECOMPOSED");
+    return v && std::strcmp(v, "0") != 0;
+  }();
+  return forced;
+}
+
+// One gqa_attend_past call on the fused kernels or the decomposed pipeline.
+// host_length is seqlens_k[0] when the caller has already read it (B == 1).
+static int attend_past_once(RuntimeState *state, hipStream_t stream, bool fused,
+                            const void *query, const void *past_key,
+                            const void *past_value, const void *seqlens_k,
+                            void *output, int64_t B, int64_t sq,
+                            int64_t past_buf_seq, int64_t H, int64_t G,
+                            int64_t d, float scale, GqaGemmCache *gemm_cache,
+                            std::optional<int32_t> host_length) {
+  if (fused)
+    return gqa_forward_fused(
+        state, stream, query, nullptr, nullptr, past_key, past_value, seqlens_k,
+        nullptr, nullptr, output, nullptr, nullptr, B, sq, /*skv=*/0,
+        past_buf_seq, H, G, d, scale, /*do_rotary=*/0, /*rotary_dim=*/0,
+        nullptr, nullptr, KvCacheFormat::Fp16, nullptr, false, -1, host_length,
+        /*key_bias=*/nullptr, /*key_bias_batch=*/0, /*key_bias_len=*/0,
+        /*reuse_past_kv=*/true);
+
+  // The fused kernels use RDNA-only WMMA intrinsics and cover fixed head
+  // dims. The decomposed hipBLASLt pipeline reads the same cache in place on
+  // either wave size.
+  auto ltHandle =
+      static_cast<hipblasLtHandle_t>(hipdnn_ep_state_get_hipblas_handle(state));
+  if (!ltHandle || !gemm_cache) {
+    fprintf(stderr,
+            "gqa_attend_past: no fused kernel for sq=%lld H=%lld G=%lld "
+            "d=%lld wave64=%d, and no hipBLASLt %s for the decomposed path\n",
+            (long long)sq, (long long)H, (long long)G, (long long)d,
+            static_cast<int>(hipdnn_device_is_wave64()),
+            ltHandle ? "descriptor cache" : "handle");
+    return -1;
+  }
+  return gqa_forward_hipblaslt(
+      state, stream, ltHandle, query, /*key=*/nullptr, /*value=*/nullptr,
+      past_key, past_value, seqlens_k, /*cos_cache=*/nullptr,
+      /*sin_cache=*/nullptr, /*head_sink=*/nullptr,
+      /*use_smooth_softmax=*/false, /*attention_bias=*/nullptr, 0, 0, output,
+      /*present_key=*/nullptr, /*present_value=*/nullptr, B, sq, /*skv=*/0,
+      past_buf_seq, H, G, d, scale, /*do_rotary=*/0, /*rotary_dim=*/0,
+      /*local_window_size=*/-1, /*no_causal=*/false,
+      /*element_size_bytes=*/2, /*op_state_slot=*/-1, /*kv_bnsd=*/true,
+      /*reuse_past_kv=*/true, host_length,
+      /*attn_bias_sq=*/0, /*attn_bias_total=*/0, /*attn_bias_elem=*/0,
+      gemm_cache);
+}
+
+int gqa_attend_past(RuntimeState *state, hipStream_t stream, const void *query,
+                    const void *past_key, const void *past_value,
+                    const void *seqlens_k, void *output, int64_t B, int64_t sq,
+                    int64_t past_buf_seq, int64_t H, int64_t G, int64_t d,
+                    float scale, GqaGemmCache *gemm_cache) {
+  if (sq > past_buf_seq) {
+    fprintf(stderr, "gqa_attend_past: %lld queries exceed the %lld-row cache\n",
+            (long long)sq, (long long)past_buf_seq);
+    return -1;
+  }
+  const bool geometry_ok = sq == 1
+                               ? flash_decode_geometry_ok(H, G, d)
+                               : (d == 64 || d == 96 || d == 128 || d == 256);
+  const bool fused = geometry_ok && !hipdnn_device_is_wave64() &&
+                     !attend_past_decomposed_forced();
+
+  // Fused decode reads each batch entry's length on the device. Fused prefill
+  // and the decomposed pipeline take one length per call, so a batch whose
+  // lengths differ attends one entry at a time.
+  if (B == 1 || !seqlens_k || (fused && sq == 1))
+    return attend_past_once(state, stream, fused, query, past_key, past_value,
+                            seqlens_k, output, B, sq, past_buf_seq, H, G, d,
+                            scale, gemm_cache, std::nullopt);
+  std::vector<int32_t> lens(static_cast<size_t>(B));
+  if (hipMemcpyAsync(lens.data(), seqlens_k, lens.size() * sizeof(int32_t),
+                     hipMemcpyDeviceToHost, stream) != hipSuccess ||
+      hipStreamSynchronize(stream) != hipSuccess) {
+    fprintf(stderr, "gqa_attend_past: could not read seqlens_k\n");
+    return -1;
+  }
+  if (std::all_of(lens.begin(), lens.end(),
+                  [&](int32_t len) { return len == lens[0]; }))
+    return attend_past_once(state, stream, fused, query, past_key, past_value,
+                            seqlens_k, output, B, sq, past_buf_seq, H, G, d,
+                            scale, gemm_cache, std::nullopt);
+  const size_t q_row = static_cast<size_t>(sq * H * d) * 2;
+  const size_t kv_row = static_cast<size_t>(G * past_buf_seq * d) * 2;
+  for (int64_t b = 0; b < B; ++b) {
+    const int rc = attend_past_once(
+        state, stream, fused, static_cast<const char *>(query) + b * q_row,
+        static_cast<const char *>(past_key) + b * kv_row,
+        static_cast<const char *>(past_value) + b * kv_row,
+        static_cast<const int32_t *>(seqlens_k) + b,
+        static_cast<char *>(output) + b * q_row, /*B=*/1, sq, past_buf_seq, H,
+        G, d, scale, gemm_cache, lens[static_cast<size_t>(b)]);
+    if (rc != 0)
+      return rc;
+  }
+  return 0;
+}
+
+int32_t gqa_read_seqlens_k(RuntimeState *state, hipStream_t stream,
+                           const void *seqlens_k, int64_t B) {
+  return read_seqlens_k_for_dispatch(stream, seqlens_k, B, state,
+                                     /*host_length=*/std::nullopt);
+}
+
+const void *gqa_seqlens_from_lengths(RuntimeState *state, hipStream_t stream,
+                                     const void *kv_seqlen, int64_t B) {
+  if (B > state->kv_seqlens_cap) {
+    if (state->kv_seqlens &&
+        hipdnn_ep_state_device_free(state, state->kv_seqlens) != hipSuccess)
+      return nullptr;
+    state->kv_seqlens = nullptr;
+    state->kv_seqlens_cap = 0;
+    const int64_t cap = (B + 63) / 64 * 64;
+    if (hipdnn_ep_state_device_alloc(state, &state->kv_seqlens,
+                                     static_cast<size_t>(cap) *
+                                         sizeof(int32_t)) != hipSuccess)
+      return nullptr;
+    state->kv_seqlens_cap = cap;
+  }
+  if (state->seqlens_k_cached_ptr == state->kv_seqlens)
+    state->seqlens_k_cached_valid = false;
+  if (hip_lengths_to_seqlens_k(stream, static_cast<const int64_t *>(kv_seqlen),
+                               static_cast<int32_t *>(state->kv_seqlens),
+                               B) != 0)
+    return nullptr;
+  return state->kv_seqlens;
+}
+
+int wrap_gqa_cached(RuntimeState *state, int op_state_slot, void *query,
+                    void *key, void *value, void *kv_seqlen, void *output,
+                    int64_t num_heads, int64_t kv_num_heads, float scale,
+                    int64_t batch, int64_t seq_len_q, int64_t kv_rows,
+                    int64_t key_dim, int64_t value_dim) {
+  OP_PROFILE(
+      "gqa_cached",
+      [&] {
+        char b[64];
+        snprintf(b, sizeof(b), "b=%lld,sq=%lld,t=%lld", (long long)batch,
+                 (long long)seq_len_q, (long long)kv_rows);
+        return std::string(b);
+      },
+      state);
+  // main_graph drops this return value; inference_compute reports the device
+  // error flag after the stream sync instead.
+  auto finish = [&](int status) {
+    if (status != 0)
+      hipdnn_ep_state_set_error_flag(state, status);
+    return status;
+  };
+  if (!state || !query || !key || !value || !output) {
+    fprintf(stderr, "wrap_gqa_cached: null state or argument\n");
+    return finish(-1);
+  }
+  if (batch <= 0 || seq_len_q <= 0)
+    return 0;
+  if (key_dim != value_dim) {
+    fprintf(stderr,
+            "wrap_gqa_cached: key and value head dims differ (%lld vs "
+            "%lld); the attention kernels need one head dim\n",
+            (long long)key_dim, (long long)value_dim);
+    return finish(-1);
+  }
+  auto stream = static_cast<hipStream_t>(hipdnn_ep_state_get_stream(state));
+  if (!stream)
+    return finish(-1);
+  const void *seqlens = nullptr;
+  if (kv_seqlen) {
+    seqlens = gqa_seqlens_from_lengths(state, stream, kv_seqlen, batch);
+    if (!seqlens)
+      return finish(-1);
+  }
+  return finish(gqa_attend_past(state, stream, query, key, value, seqlens,
+                                output, batch, seq_len_q, kv_rows, num_heads,
+                                kv_num_heads, key_dim, scale,
+                                gqa_gemm_cache_for_slot(state, op_state_slot)));
 }
 
 // The pointer ABI does not encode dtype: only compiler-proven FP16 operands
