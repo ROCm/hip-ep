@@ -254,7 +254,9 @@ __device__ static inline int hipdnn_dot4(int a, int b, int acc) {
  * may drive several GPUs of different families (e.g. a gfx1151 APU alongside a
  * discrete card), and a single cached answer would then be applied to the wrong
  * device after hipSetDevice. Query failure yields 32, the RDNA/WMMA-capable
- * default, so dispatch decisions stay as they were before CDNA support. */
+ * default, so dispatch decisions stay as they were before CDNA support. A failed
+ * query also clears the error it leaves, so a later hipGetLastError() after a
+ * kernel launch does not report it. */
 #ifdef __cplusplus
 #include <cstring>
 #include <hip/hip_runtime.h>
@@ -266,14 +268,18 @@ static inline int hipdnn_device_wave_size() {
 
   auto probe = [](int d) {
     hipDeviceProp_t p;
-    return (hipGetDeviceProperties(&p, d) == hipSuccess && p.warpSize >= 64)
-               ? 64
-               : 32;
+    if (hipGetDeviceProperties(&p, d) != hipSuccess) {
+      (void)hipGetLastError();
+      return 32;
+    }
+    return p.warpSize >= 64 ? 64 : 32;
   };
 
   int dev = 0;
-  if (hipGetDevice(&dev) != hipSuccess || dev < 0)
+  if (hipGetDevice(&dev) != hipSuccess || dev < 0) {
+    (void)hipGetLastError();
     return 32;
+  }
   if (dev >= kMaxCachedDevices)
     return probe(dev);
 
