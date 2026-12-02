@@ -125,10 +125,81 @@ struct FuseRmsNormScale final : OpRewritePattern<ggml::MulOp> {
   }
 };
 
+
+/// An RMS norm by a constant (llama.cpp's L2 norm of a gated delta rule's
+/// query and key: rms_norm(x) * 1/sqrt(n)), or by nothing: hip.rms_norm with
+/// a gamma of that constant.
+static LogicalResult rmsNormByConstant(Operation *op, ggml::RmsNormOp rms,
+                                       float scale,
+                                       PatternRewriter &rewriter) {
+  auto type = dyn_cast<RankedTensorType>(rms.getResult().getType());
+  if (!type || type.getRank() != 4 || !type.getElementType().isF32() ||
+      rms.getInput().getType() != type ||
+      op->getResult(0).getType() != type)
+    return rewriter.notifyMatchFailure(op, "requires matching rank-4 f32 "
+                                           "input and result tensors");
+  const int64_t hiddenSize = type.getDimSize(3);
+  if (ShapedType::isDynamic(hiddenSize) || hiddenSize <= 0)
+    return rewriter.notifyMatchFailure(op, "requires a static row width");
+  if (!haveEquivalentShape(rms.getInput(), rms.getResult()) ||
+      !haveEquivalentShape(rms.getResult(), op->getResult(0)))
+    return rewriter.notifyMatchFailure(
+        op, "requires shape-preserving GGML provenance");
+  FailureOr<Value> context = getHipContext(op, rewriter);
+  if (failed(context))
+    return failure();
+  const Location loc = op->getLoc();
+  auto gammaType = RankedTensorType::get({hiddenSize}, rewriter.getF32Type());
+  Value gamma = hip::ConstantOp::create(
+      rewriter, loc, gammaType,
+      DenseElementsAttr::get(gammaType, rewriter.getF32FloatAttr(scale)));
+  Value init = createGgmlEmptyTensor(rewriter, loc, type, rms.getInput());
+  if (!init)
+    return failure();
+  auto lowered = hip::RmsNormOp::create(
+      rewriter, loc, *context, rms.getInput(), gamma, init,
+      rewriter.getI64IntegerAttr(-1), rms.getEpsilonAttr(),
+      rewriter.getI64IntegerAttr(1));
+  copyGgmlResultProvenanceAttrs(op, lowered);
+  rewriter.replaceOp(op, lowered.getResultTensors());
+  if (op != rms.getOperation())
+    rewriter.eraseOp(rms);
+  return success();
+}
+
+struct FuseRmsNormConstantScale final : OpRewritePattern<ggml::ScaleOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(ggml::ScaleOp op,
+                                PatternRewriter &rewriter) const override {
+    auto rms = op.getInput().getDefiningOp<ggml::RmsNormOp>();
+    if (!rms || !rms->hasOneUse() || op.getBias().convertToDouble() != 0.0)
+      return rewriter.notifyMatchFailure(
+          op, "requires an exclusively consumed RMS_NORM and no bias");
+    return rmsNormByConstant(op, rms, op.getScale().convertToFloat(),
+                             rewriter);
+  }
+};
+
+/// An RMS norm nothing scales.
+struct RmsNormToHip final : OpRewritePattern<ggml::RmsNormOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(ggml::RmsNormOp op,
+                                PatternRewriter &rewriter) const override {
+    return rmsNormByConstant(op, op, 1.0f, rewriter);
+  }
+};
+
 } // namespace
 
 void populateGgmlRmsNormScaleFusionPatterns(RewritePatternSet &patterns) {
-  patterns.add<FuseRmsNormScale>(patterns.getContext());
+  patterns.add<FuseRmsNormScale, FuseRmsNormConstantScale>(
+      patterns.getContext());
+}
+
+void populateGgmlRmsNormConversionPatterns(RewritePatternSet &patterns) {
+  patterns.add<RmsNormToHip>(patterns.getContext());
 }
 
 } // namespace hip
