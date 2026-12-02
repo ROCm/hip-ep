@@ -293,6 +293,10 @@
       "file": "model_campaign.py",
       "current_sha256": "ebdc9ab7efd75484a8a315751367de6995531e876140bebc86febd0d7dfa0641",
       "scope": "Guard optional source checkout provenance on HIPEP_GENAI_SOURCE being explicitly set; timing, scheduling and measurement code unchanged."
+    },
+    "later_upstream_sync": {
+      "upstream": "9d03762f1a057156a08e3bf98e968dd458c6aed4",
+      "scope": "GGML view-of-view offsets, Windows GenAI accuracy workflow and tests; ONNX attention kernels and codec/runtime unchanged from measured CI package."
     }
   },
   "implementation_ci": {

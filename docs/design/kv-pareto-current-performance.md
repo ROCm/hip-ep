@@ -6,6 +6,8 @@ Licensed under the MIT License.
 
 Fresh qualification against upstream `a983306d04bd`. Measured CI merge: `276f50e4668e3de88967147c0a816c8631abe9d7`; its implementation matches PR head `6920c9f14b9f999174934c834788e21d8ae79a5a`. Linux build: [run 46987575337](https://github.com/ROCm/hip-ep/actions/runs/46987575337).
 
+The published branch also merges upstream `9d03762f1a057156a08e3bf98e968dd458c6aed4`: a GGML view-offset fix and the Windows GenAI accuracy workflow/tests. These change neither the ONNX attention kernels nor the codec/runtime used here. Measurements remain attributed to the CI merge above; current branch checks are shown on the PR.
+
 Ryzen AI MAX+ 395 / Radeon 8060S (`gfx1151`), 128 GB RAM. The release kernel slice is `gfx11-generic`. SDK: `therock-dist-linux-gfx1151-10.1.0.tar.gz`, HIP runtime **7.16.26385**. Compiler: current pinned LLVM, with `ENABLE_ROCMLIRTRITON=OFF`. ORT **1.31.0** and GenAI **0.19.0** are the CI-built wheels. ORT source: `402979ac1bef89dcd55add41eaa7277c407599eb`; GenAI source: `5431cbd3129c60a882a1e19c942159735f10d287`; LLVM: `f035b2b9a54225f61da18fd5abc4489df189dc57`. The workflow uses temporary ORT/GenAI forks; the GenAI fork already includes PR 2875. This campaign does not claim an unmodified official GenAI wheel.
 
 The host runs Ubuntu 24.04. CI binaries require glibc 2.43 and a newer C++ runtime, so private Python/compiler launchers use workspace-extracted glibc 2.43 and libstdc++ 16. The EP, kernel and wheel binaries remain as downloaded. Receipt manifests record URLs, source revisions, original binary hashes and the isolated runtime. Earlier TheRock 7.13 results remain in Git history; the tables below replace those results for this upstream snapshot.
