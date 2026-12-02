@@ -122,21 +122,19 @@ def link_or_copy(src, dst, copy):
 
 
 def prepare_dst(src, dst, copy):
-    if os.path.exists(os.path.join(dst, "decoder", "model.onnx")):
-        fail(f"{dst} already holds a converted model; choose a new directory")
-    os.makedirs(os.path.join(dst, "decoder"), exist_ok=True)
+    # Anything already there (a failed run, links into another model) would
+    # mix with the new model, and writing through a link would change the
+    # source.
+    if os.path.lexists(dst) and (not os.path.isdir(dst) or os.listdir(dst)):
+        fail(f"{dst} exists and is not an empty directory; choose a new one")
+    os.makedirs(os.path.join(dst, "decoder"))
     for name in os.listdir(src):
         if name == "decoder" or name.startswith("genai_config"):
             continue
-        if not os.path.lexists(os.path.join(dst, name)):
-            os.symlink(
-                os.path.realpath(os.path.join(src, name)), os.path.join(dst, name)
-            )
+        os.symlink(os.path.realpath(os.path.join(src, name)), os.path.join(dst, name))
     sdec = os.path.join(src, "decoder")
     for name in os.listdir(sdec):
-        if name != "model.onnx" and not os.path.exists(
-            os.path.join(dst, "decoder", name)
-        ):
+        if name != "model.onnx":
             link_or_copy(
                 os.path.realpath(os.path.join(sdec, name)),
                 os.path.join(dst, "decoder", name),
@@ -420,8 +418,15 @@ def to_latent_cache(g, sdec, ddir):
     )
 
 
-def precheck(g):
+def precheck(m):
     """Reject an unsuitable source before anything is written."""
+    g = m.graph
+    opset = next((o.version for o in m.opset_import if o.domain in ("", "ai.onnx")), 0)
+    if opset < 24:
+        fail(
+            f"the decoder imports ONNX opset {opset}; TensorScatter and "
+            "Attention with nonpad_kv_seqlen need opset 24 (use a current export)"
+        )
     norms = [n for n in g.node if n.op_type == "SkipSimplifiedLayerNormalization"]
     if len(norms) != 2 * N_LAYERS:
         fail(
@@ -457,7 +462,7 @@ def main():
         fail("src and dst must differ")
     m = onnx.load(os.path.join(sdec, "model.onnx"), load_external_data=False)
     g = m.graph
-    precheck(g)
+    precheck(m)
     prepare_dst(src, dst, a.copy_data)
     to_latent_cache(g, sdec, os.path.join(dst, "decoder"))
     onnx.save(m, os.path.join(dst, "decoder", "model.onnx"))
