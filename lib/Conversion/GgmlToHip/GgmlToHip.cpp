@@ -515,6 +515,7 @@ struct ConvertGgmlToHipPass
     populateGgmlMatmulConversionPatterns(patterns, encodings);
     populateGgmlSparseAttentionConversionPatterns(patterns);
     populateGgmlHyperConnectionConversionPatterns(patterns);
+    populateGgmlRecurrentConversionPatterns(patterns);
     populateGgmlRmsNormConversionPatterns(patterns);
 
     if (failed(applyFullConversion(module, target, std::move(patterns)))) {
