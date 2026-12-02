@@ -11,9 +11,16 @@
  * tensors (scalar access), and twice with the same workspace to check that
  * the output is bitwise deterministic.
  *
+ * The epilogue of hip_group_norm_ex (a residual, ReLU, LeakyReLU) runs on
+ * every shape and every one of those paths. Its output is also compared
+ * element for element with the Add and activation applied on the host to
+ * what the op stores without the epilogue, which is what the epilogue stands
+ * for.
+ *
  * Every case that passes is timed with the shared UT timer on rotated copies
- * of its inputs. --n --c --spatial --groups (with optional --layout, --silu
- * and --workspace) run one given case through the same check and timer.
+ * of its inputs. --n --c --spatial --groups (with optional --layout, --silu,
+ * --activation, --residual, --alpha and --workspace) run one given case
+ * through the same check and timer.
  */
 
 #include "hip_custom_kernels.h"
@@ -112,6 +119,14 @@ template <> struct TypeInfo<__half> {
   static constexpr double kComputeEps = 0x1.0p-24;
   static __half from(double v) { return __float2half(static_cast<float>(v)); }
   static double to(__half v) { return __half2float(v); }
+  using Compute = float;
+  static Compute load(__half v) { return __half2float(v); }
+  static __half store(Compute v) { return __float2half(v); }
+  // The device has an fp32 fma that writes an fp16 result, rounded once from
+  // the exact value. Where the op stores the fp32 result instead, that is
+  // rounded a second time: one result in about 2^14 is then the other fp16
+  // neighbour. An epilogue that rounds the norm may use either.
+  static constexpr bool kNormRoundsOnce = true;
 };
 
 template <> struct TypeInfo<__hip_bfloat16> {
@@ -125,6 +140,10 @@ template <> struct TypeInfo<__hip_bfloat16> {
     return __float2bfloat16(static_cast<float>(v));
   }
   static double to(__hip_bfloat16 v) { return __bfloat162float(v); }
+  using Compute = float;
+  static Compute load(__hip_bfloat16 v) { return __bfloat162float(v); }
+  static __hip_bfloat16 store(Compute v) { return __float2bfloat16(v); }
+  static constexpr bool kNormRoundsOnce = false;
 };
 
 template <> struct TypeInfo<float> {
@@ -136,6 +155,10 @@ template <> struct TypeInfo<float> {
   static constexpr double kComputeEps = 0x1.0p-24;
   static float from(double v) { return static_cast<float>(v); }
   static double to(float v) { return v; }
+  using Compute = float;
+  static Compute load(float v) { return v; }
+  static float store(Compute v) { return v; }
+  static constexpr bool kNormRoundsOnce = false;
 };
 
 template <> struct TypeInfo<double> {
@@ -147,6 +170,10 @@ template <> struct TypeInfo<double> {
   static constexpr double kComputeEps = 0x1.0p-53;
   static double from(double v) { return v; }
   static double to(double v) { return v; }
+  using Compute = double;
+  static Compute load(double v) { return v; }
+  static double store(Compute v) { return v; }
+  static constexpr bool kNormRoundsOnce = false;
 };
 
 class DeviceBytes {
@@ -271,14 +298,15 @@ int *hold_release_flag() {
   return flag;
 }
 
-// Mean milliseconds of the complete op; launch(c) reads operand copy c.
+// Mean milliseconds of the complete op `entry`; launch(c) reads operand
+// copy c.
 template <class Launch>
 double rotated_mean_ms(hipStream_t stream, const ColdCopies &copies,
-                       Launch &&launch) {
+                       const char *entry, Launch &&launch) {
   return hipdnn_ep_test::timing::adaptiveRotatedMeanMs(
       stream, copies, launch, hold_release_flag(),
       [&](const int *flag) { hold_stream_kernel<<<1, 1, 0, stream>>>(flag); },
-      warm_timing(), kColdSettleBytes, "group_norm", "hip_group_norm");
+      warm_timing(), kColdSettleBytes, "group_norm", entry);
 }
 
 struct CsvRow {
@@ -361,13 +389,16 @@ struct ResultRow {
 // exactly beta, which folding the mean into the bias does not give.
 // kNonFinite puts a NaN inside group 0 and +Inf at the first element of
 // group 1: those groups must be NaN and every other group unaffected.
+// kNegativeZero is kConstantGroup with a negative scale and a -0 bias in
+// group 0, whose norm is then -0 (epilogue cases only).
 enum class Inputs {
   kSmallOffset,
   kLargeOffset,
   kOutliers,
   kWideRange,
   kConstantGroup,
-  kNonFinite
+  kNonFinite,
+  kNegativeZero
 };
 
 const char *inputs_name(Inputs inputs) {
@@ -384,6 +415,8 @@ const char *inputs_name(Inputs inputs) {
     return "constant";
   case Inputs::kNonFinite:
     return "nonfinite";
+  case Inputs::kNegativeZero:
+    return "negzero";
   }
   return "?";
 }
@@ -403,6 +436,114 @@ const char *mode_name(WorkspaceMode mode) {
   }
 }
 
+// The residual of hip_group_norm_ex. kCancel is the negated output of the op
+// without the epilogue (-0 where that is zero), so the sum is zero only if
+// the op adds the residual to the norm it would have stored: the bits of the
+// norm that the element type cannot hold must not survive the Add.
+enum class Residual { kNone, kRandom, kCancel };
+
+struct Epilogue {
+  int activation = HIP_GROUP_NORM_ACT_NONE;
+  Residual residual = Residual::kNone;
+  float alpha = 0.0f;
+  // hip_group_norm takes neither a residual nor these activations.
+  bool extended() const {
+    return residual != Residual::kNone ||
+           activation > HIP_GROUP_NORM_ACT_SILU;
+  }
+};
+
+constexpr float kLeakySlope = 0.2f;
+
+const char *activation_name(int activation) {
+  switch (activation) {
+  case HIP_GROUP_NORM_ACT_SILU:
+    return "silu";
+  case HIP_GROUP_NORM_ACT_RELU:
+    return "relu";
+  case HIP_GROUP_NORM_ACT_LEAKY_RELU:
+    return "leaky";
+  default:
+    return "none";
+  }
+}
+
+const char *residual_name(Residual residual) {
+  switch (residual) {
+  case Residual::kRandom:
+    return "residual";
+  case Residual::kCancel:
+    return "cancel";
+  default:
+    return "no-residual";
+  }
+}
+
+// The epilogue in fp64, for the reference.
+double apply_epilogue(double v, int activation, float alpha) {
+  switch (activation) {
+  case HIP_GROUP_NORM_ACT_SILU:
+    return v / (1.0 + std::exp(-v));
+  case HIP_GROUP_NORM_ACT_RELU:
+    return v > 0.0 ? v : 0.0;
+  case HIP_GROUP_NORM_ACT_LEAKY_RELU:
+    return v < 0.0 ? static_cast<double>(alpha) * v : v;
+  default:
+    return v;
+  }
+}
+
+// What a separate Add and Relu / LeakyRelu store, given the tensor `norm`
+// that the op stores without the epilogue. Each op reads a stored tensor and
+// computes in the kernel's compute type; Relu is max(y, +0), which gives +0
+// for a NaN or -0 sum.
+template <typename T>
+T separate_ops(T norm, const T *residual, const Epilogue &ep) {
+  using Info = TypeInfo<T>;
+  using A = typename Info::Compute;
+  A y = Info::load(norm);
+  if (residual)
+    y = Info::load(Info::store(y + Info::load(*residual)));
+  if (ep.activation == HIP_GROUP_NORM_ACT_RELU)
+    y = y > A(0) ? y : A(0);
+  else if (ep.activation == HIP_GROUP_NORM_ACT_LEAKY_RELU)
+    y = y < A(0) ? A(ep.alpha) * y : y;
+  return Info::store(y);
+}
+
+// Relu has one zero, +0. The other epilogues may differ from the separate
+// ops in the sign of a zero.
+template <typename T> bool same_element(T got, T want, int activation) {
+  using Info = TypeInfo<T>;
+  const auto g = Info::load(got), w = Info::load(want);
+  if (std::isnan(g) || std::isnan(w))
+    return std::isnan(g) && std::isnan(w);
+  if (activation == HIP_GROUP_NORM_ACT_RELU)
+    return std::memcmp(&got, &want, sizeof(T)) == 0;
+  return g == w;
+}
+
+// The 16-bit float next to `v`, above or below it.
+template <typename T> T neighbour(T v, bool above) {
+  static_assert(sizeof(T) == sizeof(uint16_t), "a 16-bit float");
+  uint16_t bits;
+  std::memcpy(&bits, &v, sizeof(bits));
+  const bool negative = (bits & 0x8000) != 0;
+  const uint16_t magnitude = bits & 0x7fff;
+  if (magnitude == 0)
+    bits = (above ? 0 : 0x8000) | 1;
+  else
+    bits = (bits & 0x8000) | (negative == above ? magnitude - 1 : magnitude + 1);
+  std::memcpy(&v, &bits, sizeof(bits));
+  return v;
+}
+
+// Elements of a case that may differ from the separate ops by one step of
+// the norm (TypeInfo::kNormRoundsOnce): eight times the expected 2^-14 of
+// them, and a few for a small tensor.
+constexpr int64_t kOneStepShare = 2048;
+constexpr int64_t kOneStepFew = 4;
+
 int64_t offset_of(const Shape &s, int channels_last, int64_t n, int64_t c,
                   int64_t p) {
   return channels_last ? (n * s.spatial + p) * s.c + c
@@ -414,8 +555,9 @@ int64_t offset_of(const Shape &s, int channels_last, int64_t n, int64_t c,
 // inputs with a large offset. *conditioning receives |mean| * |gamma| / std
 // per element: rounding the mean costs about eps times that in the output. A
 // group without spread has an exactly representable mean, so its
-// conditioning is 0. NaN and Inf propagate as in the exact formula.
-std::vector<double> reference(const Shape &s, int channels_last, int activation,
+// conditioning is 0. NaN and Inf propagate as in the exact formula. The
+// result is the norm before the epilogue.
+std::vector<double> reference(const Shape &s, int channels_last,
                               double epsilon, const std::vector<double> &x,
                               const std::vector<double> &gamma,
                               const std::vector<double> &beta,
@@ -444,11 +586,8 @@ std::vector<double> reference(const Shape &s, int channels_last, int activation,
       for (int64_t c = g * cpg; c < (g + 1) * cpg; ++c)
         for (int64_t p = 0; p < s.spatial; ++p) {
           const int64_t o = offset_of(s, channels_last, n, c, p);
-          double v = static_cast<double>((x[o] - mean) * inv * gamma[c]) +
-                     beta[c];
-          if (activation)
-            v = v / (1.0 + std::exp(-v));
-          y[o] = v;
+          y[o] = static_cast<double>((x[o] - mean) * inv * gamma[c]) +
+                 beta[c];
           (*conditioning)[o] = static_cast<double>(cond * std::abs(gamma[c]));
         }
     }
@@ -467,17 +606,28 @@ std::string case_shape(const Shape &s) {
 
 template <typename T>
 bool run_case(const Shape &s, uint64_t seed, int channels_last,
-              WorkspaceMode mode, Inputs inputs, int activation,
+              WorkspaceMode mode, Inputs inputs, const Epilogue &ep,
               hipStream_t stream) {
   using Info = TypeInfo<T>;
+  using A = typename Info::Compute;
   const float epsilon = 1e-5f;
-  // The op has no tuned configurations: every row names the fixed path.
-  char config[128];
-  std::snprintf(config, sizeof(config), "fixed:%s:%s:%s:%s:silu%d",
-                Info::kName, channels_last ? "nhwc" : "nchw", mode_name(mode),
-                inputs_name(inputs), activation);
+  const bool extended = ep.extended();
+  const bool has_residual = ep.residual != Residual::kNone;
+  const char *entry = extended ? "hip_group_norm_ex" : "hip_group_norm";
+  // The op has no tuned configurations: every row names the fixed path, and
+  // an `ex` row the epilogue hip_group_norm_ex ran.
+  char config[160];
+  if (extended)
+    std::snprintf(config, sizeof(config), "fixed:%s:%s:%s:%s:ex:%s:%s",
+                  Info::kName, channels_last ? "nhwc" : "nchw",
+                  mode_name(mode), inputs_name(inputs),
+                  activation_name(ep.activation), residual_name(ep.residual));
+  else
+    std::snprintf(config, sizeof(config), "fixed:%s:%s:%s:%s:silu%d",
+                  Info::kName, channels_last ? "nhwc" : "nchw",
+                  mode_name(mode), inputs_name(inputs), ep.activation);
   const std::string name = case_shape(s);
-  hipdnn_ep_test::timing::CaseScope timing_case(kLeaf, name, "hip_group_norm");
+  hipdnn_ep_test::timing::CaseScope timing_case(kLeaf, name, entry);
   ResultRow result(name, config);
 
   const int64_t elements = s.n * s.c * s.spatial;
@@ -500,7 +650,9 @@ bool run_case(const Shape &s, uint64_t seed, int channels_last,
           v += (p & 1) ? 32.0 : -32.0;
         if (inputs == Inputs::kWideRange)
           v = Info::kWideRange * rng.uniform();
-        if (inputs == Inputs::kConstantGroup && c < cpg)
+        if ((inputs == Inputs::kConstantGroup ||
+             inputs == Inputs::kNegativeZero) &&
+            c < cpg)
           v = Info::kLargeOffset * (1.0 + 0.5 * n);
         hx[o] = Info::from(v);
         x[o] = Info::to(hx[o]);
@@ -523,12 +675,16 @@ bool run_case(const Shape &s, uint64_t seed, int channels_last,
   for (int64_t c = 0; c < s.c; ++c) {
     hgamma[c] = Info::from(1.0 + 0.5 * rng.uniform());
     hbeta[c] = Info::from(0.25 * rng.uniform());
+    if (inputs == Inputs::kNegativeZero && c < cpg) {
+      hgamma[c] = Info::store(-Info::load(hgamma[c]));
+      hbeta[c] = Info::store(-A(0));
+    }
     gamma[c] = Info::to(hgamma[c]);
     beta[c] = Info::to(hbeta[c]);
   }
   std::vector<double> conditioning;
-  const std::vector<double> want = reference(
-      s, channels_last, activation, epsilon, x, gamma, beta, &conditioning);
+  const std::vector<double> norm =
+      reference(s, channels_last, epsilon, x, gamma, beta, &conditioning);
 
   // Misaligned tensors start one element past a 256-byte boundary.
   const size_t skew = mode == WorkspaceMode::kMisaligned ? sizeof(T) : 0;
@@ -538,8 +694,11 @@ bool run_case(const Shape &s, uint64_t seed, int channels_last,
   DeviceBytes d_gamma(s.c * sizeof(T));
   DeviceBytes d_beta(s.c * sizeof(T));
   DeviceBytes d_y(data_bytes + 2 * guard_bytes + skew);
+  DeviceBytes d_residual(has_residual ? data_bytes + skew : 0);
   T *x_ptr = reinterpret_cast<T *>(d_x.get() + skew);
   T *y_ptr = reinterpret_cast<T *>(d_y.get() + guard_bytes + skew);
+  T *residual_ptr =
+      has_residual ? reinterpret_cast<T *>(d_residual.get() + skew) : nullptr;
   HIP_CHECK(hipMemcpy(x_ptr, hx.data(), data_bytes, hipMemcpyHostToDevice));
   HIP_CHECK(hipMemcpy(d_gamma.get(), hgamma.data(), s.c * sizeof(T),
                       hipMemcpyHostToDevice));
@@ -554,13 +713,23 @@ bool run_case(const Shape &s, uint64_t seed, int channels_last,
     ws_bytes /= 7;
   DeviceBytes d_ws(ws_bytes);
 
-  auto launch = [&]() {
+  // The op with epilogue `e` over the given operands, through the entry
+  // point that takes it.
+  auto run_op = [&](const void *xp, const void *gp, const void *bp,
+                    const void *rp, const Epilogue &e) {
+    void *ws = ws_bytes ? d_ws.get() : nullptr;
+    if (!e.extended())
+      return hip_group_norm(stream, xp, gp, bp, y_ptr, s.n, s.c, s.spatial,
+                            s.groups, channels_last, e.activation, epsilon,
+                            ws, ws_bytes, Info::kDtype);
+    return hip_group_norm_ex(stream, xp, gp, bp, rp, y_ptr, s.n, s.c,
+                             s.spatial, s.groups, channels_last, e.activation,
+                             e.alpha, epsilon, ws, ws_bytes, Info::kDtype);
+  };
+  auto launch = [&](const Epilogue &e) {
     HIP_CHECK(hipMemset(d_y.get(), kFillByte, d_y.size()));
-    return hip_group_norm(stream, x_ptr, d_gamma.get(), d_beta.get(), y_ptr,
-                          s.n, s.c, s.spatial, s.groups, channels_last,
-                          activation, epsilon,
-                          ws_bytes ? d_ws.get() : nullptr, ws_bytes,
-                          Info::kDtype);
+    return run_op(x_ptr, d_gamma.get(), d_beta.get(),
+                  e.residual != Residual::kNone ? residual_ptr : nullptr, e);
   };
   auto download = [&](std::vector<unsigned char> &out) {
     HIP_CHECK(hipStreamSynchronize(stream));
@@ -569,7 +738,42 @@ bool run_case(const Shape &s, uint64_t seed, int channels_last,
                         hipMemcpyDeviceToHost));
   };
 
-  int status = launch();
+  // What the op stores without the epilogue: the operand of the separate
+  // ops, and of the cancelling residual. SiLU is not compared with separate
+  // ops (the device's exp is not the host's).
+  const bool check_separate =
+      extended && ep.activation != HIP_GROUP_NORM_ACT_SILU;
+  std::vector<T> stored_norm;
+  if (check_separate || ep.residual == Residual::kCancel) {
+    const int norm_status = launch(Epilogue{});
+    if (norm_status != static_cast<int>(hipSuccess)) {
+      std::cout << "FAIL launch status=" << norm_status << " shape=" << name
+                << ' ' << config << " (without the epilogue)\n";
+      return false;
+    }
+    std::vector<unsigned char> bytes;
+    download(bytes);
+    stored_norm.resize(elements);
+    std::memcpy(stored_norm.data(), bytes.data() + skew + guard_bytes,
+                data_bytes);
+  }
+  std::vector<T> hresidual;
+  if (has_residual) {
+    hresidual.resize(elements);
+    Rng residual_rng(seed ^ 0x7e51d0a1ull);
+    for (int64_t i = 0; i < elements; ++i) {
+      if (ep.residual == Residual::kCancel) {
+        const A v = Info::load(stored_norm[i]);
+        hresidual[i] = Info::store(v == A(0) ? -A(0) : -v);
+      } else {
+        hresidual[i] = Info::from(2.0 * residual_rng.uniform());
+      }
+    }
+    HIP_CHECK(hipMemcpy(residual_ptr, hresidual.data(), data_bytes,
+                        hipMemcpyHostToDevice));
+  }
+
+  int status = launch(ep);
   if (status != static_cast<int>(hipSuccess)) {
     std::cout << "FAIL launch status=" << status << " shape=" << name << ' '
               << config << '\n';
@@ -581,7 +785,7 @@ bool run_case(const Shape &s, uint64_t seed, int channels_last,
   bool deterministic = true;
   if (mode == WorkspaceMode::kFull) {
     std::vector<unsigned char> second;
-    if (launch() != static_cast<int>(hipSuccess))
+    if (launch(ep) != static_cast<int>(hipSuccess))
       return false;
     download(second);
     deterministic = first == second;
@@ -596,38 +800,90 @@ bool run_case(const Shape &s, uint64_t seed, int channels_last,
   std::vector<T> got(elements);
   std::memcpy(got.data(), first.data() + skew + guard_bytes, data_bytes);
   int64_t bad = 0, first_bad = -1;
-  double max_abs = 0.0, err_sq = 0.0, ref_sq = 0.0;
+  double max_abs = 0.0, err_sq = 0.0, ref_sq = 0.0, first_want = 0.0;
+  // A LeakyReLU slope above 1 scales the error of its operand.
+  const double slack = ep.activation == HIP_GROUP_NORM_ACT_LEAKY_RELU
+                           ? std::max(1.0, std::abs(double(ep.alpha)))
+                           : 1.0;
   for (int64_t i = 0; i < elements; ++i) {
     const double g = Info::to(got[i]);
-    if (std::isnan(want[i])) {
-      if (!std::isnan(g) && bad++ == 0)
+    const double r = has_residual ? Info::to(hresidual[i]) : 0.0;
+    const double want = apply_epilogue(norm[i] + r, ep.activation, ep.alpha);
+    // A group that is not finite has no tolerance: its NaN stays NaN, or
+    // Relu makes it 0.
+    if (std::isnan(norm[i]) || std::isnan(want)) {
+      const bool same = std::isnan(want) ? std::isnan(g) : g == want;
+      if (!same && bad++ == 0) {
         first_bad = i;
+        first_want = want;
+      }
       continue;
     }
-    const double d = std::isfinite(g) ? std::abs(g - want[i])
+    const double d = std::isfinite(g) ? std::abs(g - want)
                                       : std::numeric_limits<double>::infinity();
     // Even an exact algorithm rounds the mean to the compute type; allow a
-    // few ulps of it on top of the dtype tolerance.
-    const double tol = Info::kAtol + Info::kRtol * std::abs(want[i]) +
-                       16.0 * Info::kComputeEps * conditioning[i];
+    // few ulps of it on top of the dtype tolerance. A residual can cancel the
+    // norm, whose error stays that of its own magnitude.
+    const double scale =
+        has_residual ? std::abs(norm[i]) + std::abs(r) : std::abs(want);
+    const double tol = slack * (Info::kAtol + Info::kRtol * scale +
+                                16.0 * Info::kComputeEps * conditioning[i]);
     if (!(d <= tol)) {
-      if (bad++ == 0)
+      if (bad++ == 0) {
         first_bad = i;
+        first_want = want;
+      }
     }
     max_abs = std::max(max_abs, d);
     err_sq += d * d;
-    ref_sq += want[i] * want[i];
+    ref_sq += want * want;
   }
   const double rel_l2 = std::sqrt(err_sq / std::max(ref_sq, 1e-30));
-  const bool pass = status == 0 && bad == 0 && guards_ok && deterministic;
+
+  int64_t unequal = 0, first_unequal = -1, one_step = 0;
+  if (check_separate)
+    for (int64_t i = 0; i < elements; ++i) {
+      const T *r = has_residual ? &hresidual[i] : nullptr;
+      if (same_element(got[i], separate_ops<T>(stored_norm[i], r, ep),
+                       ep.activation))
+        continue;
+      if constexpr (Info::kNormRoundsOnce) {
+        bool next = false;
+        for (bool above : {true, false})
+          next = next ||
+                 same_element(got[i],
+                              separate_ops<T>(neighbour(stored_norm[i], above),
+                                              r, ep),
+                              ep.activation);
+        if (next) {
+          ++one_step;
+          continue;
+        }
+      }
+      if (unequal++ == 0)
+        first_unequal = i;
+    }
+  const bool separate_ok =
+      unequal == 0 && one_step <= kOneStepFew + elements / kOneStepShare;
+  const bool pass =
+      status == 0 && bad == 0 && separate_ok && guards_ok && deterministic;
 
   std::cout << (pass ? "PASS" : "FAIL") << " relL2=" << rel_l2
             << " maxAbs=" << max_abs << " shape=" << name << ' ' << config
             << " bad=" << bad << " guards=" << (guards_ok ? "ok" : "BAD")
             << " deterministic=" << (deterministic ? "yes" : "NO");
+  if (check_separate)
+    std::cout << " separate-ops=" << (separate_ok ? "equal" : "DIFFER")
+              << " one-step=" << one_step;
   if (first_bad >= 0)
     std::cout << " first=" << first_bad << " got=" << Info::to(got[first_bad])
-              << " want=" << want[first_bad];
+              << " want=" << first_want;
+  if (first_unequal >= 0)
+    std::cout << " unequal=" << unequal << " at=" << first_unequal
+              << " got=" << Info::to(got[first_unequal]) << " separate="
+              << Info::to(separate_ops<T>(
+                     stored_norm[first_unequal],
+                     has_residual ? &hresidual[first_unequal] : nullptr, ep));
   std::cout << '\n';
   result.finish(rel_l2, pass);
   // Timed after the check, so the timed launches never feed the comparison.
@@ -635,24 +891,75 @@ bool run_case(const Shape &s, uint64_t seed, int channels_last,
   if (pass && s.n * s.c * s.spatial >= kMinTimedElements) {
     ColdCopies copies({{d_x.get(), data_bytes + skew},
                        {d_gamma.get(), s.c * sizeof(T)},
-                       {d_beta.get(), s.c * sizeof(T)}});
-    result.row.time_ms = rotated_mean_ms(stream, copies, [&](int copy) {
-      return hip_group_norm(stream, copies.part(copy, 0) + skew,
-                            copies.part(copy, 1), copies.part(copy, 2), y_ptr,
-                            s.n, s.c, s.spatial, s.groups, channels_last,
-                            activation, epsilon,
-                            ws_bytes ? d_ws.get() : nullptr, ws_bytes,
-                            Info::kDtype);
+                       {d_beta.get(), s.c * sizeof(T)},
+                       {d_residual.get(), d_residual.size()}});
+    result.row.time_ms = rotated_mean_ms(stream, copies, entry, [&](int copy) {
+      return run_op(copies.part(copy, 0) + skew, copies.part(copy, 1),
+                    copies.part(copy, 2),
+                    has_residual ? copies.part(copy, 3) + skew : nullptr, ep);
     });
   }
   return pass;
 }
 
+// The hip_group_norm_ex cases of every shape and layout. A half type takes
+// its own kernels (the norm is rounded where the separate ops store it) for
+// a LeakyReLU and for a residual that is not followed by SiLU; every other
+// epilogue runs in the kernels of the plain norm. `every_shape` cases also
+// run on the shapes that skip the fallbacks.
+struct EpilogueCase {
+  WorkspaceMode mode;
+  Inputs inputs;
+  Epilogue epilogue;
+  bool every_shape;
+};
+
+constexpr int kRelu = HIP_GROUP_NORM_ACT_RELU;
+constexpr int kLeaky = HIP_GROUP_NORM_ACT_LEAKY_RELU;
+
+const EpilogueCase kEpilogueCases[] = {
+    {WorkspaceMode::kFull, Inputs::kSmallOffset,
+     {kRelu, Residual::kRandom}, true},
+    {WorkspaceMode::kFull, Inputs::kSmallOffset,
+     {kLeaky, Residual::kRandom, kLeakySlope}, false},
+    {WorkspaceMode::kFull, Inputs::kSmallOffset,
+     {HIP_GROUP_NORM_ACT_NONE, Residual::kCancel}, false},
+    {WorkspaceMode::kFull, Inputs::kSmallOffset,
+     {kLeaky, Residual::kCancel, kLeakySlope}, true},
+    {WorkspaceMode::kFull, Inputs::kSmallOffset,
+     {HIP_GROUP_NORM_ACT_SILU, Residual::kRandom}, false},
+    {WorkspaceMode::kFull, Inputs::kSmallOffset,
+     {kLeaky, Residual::kNone, kLeakySlope}, false},
+    // Relu of a NaN or -0 sum is +0, with and without a residual.
+    {WorkspaceMode::kFull, Inputs::kNonFinite, {kRelu, Residual::kNone}, true},
+    {WorkspaceMode::kFull, Inputs::kNonFinite,
+     {kRelu, Residual::kRandom}, false},
+    {WorkspaceMode::kFull, Inputs::kNegativeZero,
+     {kRelu, Residual::kCancel}, false},
+    // The fused fallback, the shrunk split and scalar access.
+    {WorkspaceMode::kNone, Inputs::kSmallOffset,
+     {kRelu, Residual::kRandom}, false},
+    {WorkspaceMode::kNone, Inputs::kSmallOffset,
+     {kLeaky, Residual::kCancel, kLeakySlope}, false},
+    {WorkspaceMode::kNone, Inputs::kNonFinite,
+     {kRelu, Residual::kRandom}, false},
+    {WorkspaceMode::kNone, Inputs::kNegativeZero,
+     {kRelu, Residual::kCancel}, false},
+    {WorkspaceMode::kSmall, Inputs::kSmallOffset,
+     {kRelu, Residual::kRandom}, false},
+    {WorkspaceMode::kSmall, Inputs::kSmallOffset,
+     {kLeaky, Residual::kCancel, kLeakySlope}, false},
+    {WorkspaceMode::kMisaligned, Inputs::kSmallOffset,
+     {kRelu, Residual::kRandom}, false},
+    {WorkspaceMode::kMisaligned, Inputs::kSmallOffset,
+     {kLeaky, Residual::kCancel, kLeakySlope}, false},
+};
+
 template <typename T>
 bool run_dtype(const Shape &s, uint64_t seed, int coverage,
                hipStream_t stream) {
   bool ok = true;
-  const int activation = static_cast<int>(seed & 1);
+  const Epilogue activation{static_cast<int>(seed & 1)};
   // The fallbacks walk the whole tensor per group; keep them to small shapes.
   const bool all_modes = s.min_coverage < 3 || coverage < 3;
   for (int channels_last : {1, 0}) {
@@ -662,6 +969,11 @@ bool run_dtype(const Shape &s, uint64_t seed, int coverage,
       ok = run_case<T>(s, seed, channels_last, WorkspaceMode::kFull, inputs,
                        activation, stream) &&
            ok;
+    for (const EpilogueCase &c : kEpilogueCases)
+      if (c.mode == WorkspaceMode::kFull && (all_modes || c.every_shape))
+        ok = run_case<T>(s, seed, channels_last, c.mode, c.inputs, c.epilogue,
+                         stream) &&
+             ok;
     if (!all_modes)
       continue;
     for (WorkspaceMode mode : {WorkspaceMode::kNone, WorkspaceMode::kSmall,
@@ -675,6 +987,11 @@ bool run_dtype(const Shape &s, uint64_t seed, int coverage,
       ok = run_case<T>(s, seed, channels_last, WorkspaceMode::kNone, inputs,
                        activation, stream) &&
            ok;
+    for (const EpilogueCase &c : kEpilogueCases)
+      if (c.mode != WorkspaceMode::kFull)
+        ok = run_case<T>(s, seed, channels_last, c.mode, c.inputs, c.epilogue,
+                         stream) &&
+             ok;
   }
   return ok;
 }
@@ -691,10 +1008,16 @@ template <typename T> bool run_empty(hipStream_t stream) {
       HIP_CHECK(hipMemset(d_y.get(), kFillByte, d_y.size()));
       const size_t ws = hip_group_norm_workspace_bytes(
           s.n, s.c, s.spatial, s.groups, channels_last, Info::kDtype);
-      const int status = hip_group_norm(
+      int status = hip_group_norm(
           stream, d_y.get(), d_y.get(), d_y.get(), d_y.get(), s.n, s.c,
           s.spatial, s.groups, channels_last, 0, 1e-5f, nullptr, 0,
           Info::kDtype);
+      if (status == 0)
+        status = hip_group_norm_ex(
+            stream, d_y.get(), d_y.get(), d_y.get(), d_y.get(), d_y.get(),
+            s.n, s.c, s.spatial, s.groups, channels_last,
+            HIP_GROUP_NORM_ACT_LEAKY_RELU, kLeakySlope, 1e-5f, nullptr, 0,
+            Info::kDtype);
       HIP_CHECK(hipStreamSynchronize(stream));
       std::vector<unsigned char> out(d_y.size());
       HIP_CHECK(hipMemcpy(out.data(), d_y.get(), out.size(),
@@ -801,7 +1124,7 @@ struct Options {
   bool custom = false;
   Shape shape = {0, 0, 0, 0, 1};
   int channels_last = 0;
-  int activation = 0;
+  Epilogue epilogue{HIP_GROUP_NORM_ACT_NONE, Residual::kNone, 0.01f};
   WorkspaceMode mode = WorkspaceMode::kFull;
 };
 
@@ -809,7 +1132,9 @@ void usage(const char *exe) {
   std::cerr << "usage: " << exe << " [--coverage 1|2|3] [--large]\n"
             << "       " << exe
             << " --n N --c C --spatial HW --groups G [--layout nchw|nhwc]"
-               " [--silu 0|1] [--workspace split|none|small|misaligned]\n";
+               " [--silu 0|1] [--activation none|silu|relu|leaky_relu]"
+               " [--residual 0|1] [--alpha SLOPE]"
+               " [--workspace split|none|small|misaligned]\n";
 }
 
 // Returns false on an unknown, repeated, incomplete or unsupported argument.
@@ -819,6 +1144,7 @@ bool parse_options(int argc, char **argv, Options *o) {
                      &o->shape.groups};
   const char *dim_flags[] = {"--n", "--c", "--spatial", "--groups"};
   bool have_dim[4] = {false, false, false, false};
+  bool silu = false;
   for (int i = 1; i < argc; ++i) {
     const std::string argument = argv[i];
     if (std::find(seen.begin(), seen.end(), argument) != seen.end())
@@ -852,7 +1178,32 @@ bool parse_options(int argc, char **argv, Options *o) {
     } else if (argument == "--silu") {
       if (value != "0" && value != "1")
         return false;
-      o->activation = value == "1";
+      silu = value == "1";
+      o->custom = true;
+    } else if (argument == "--activation") {
+      if (value == "none")
+        o->epilogue.activation = HIP_GROUP_NORM_ACT_NONE;
+      else if (value == "silu")
+        o->epilogue.activation = HIP_GROUP_NORM_ACT_SILU;
+      else if (value == "relu")
+        o->epilogue.activation = HIP_GROUP_NORM_ACT_RELU;
+      else if (value == "leaky_relu")
+        o->epilogue.activation = HIP_GROUP_NORM_ACT_LEAKY_RELU;
+      else
+        return false;
+      o->custom = true;
+    } else if (argument == "--residual") {
+      if (value != "0" && value != "1")
+        return false;
+      o->epilogue.residual =
+          value == "1" ? Residual::kRandom : Residual::kNone;
+      o->custom = true;
+    } else if (argument == "--alpha") {
+      char *end = nullptr;
+      o->epilogue.alpha = std::strtof(value.c_str(), &end);
+      if (end == value.c_str() || *end != '\0' ||
+          !std::isfinite(o->epilogue.alpha))
+        return false;
       o->custom = true;
     } else if (argument == "--workspace") {
       if (value == "split")
@@ -872,6 +1223,12 @@ bool parse_options(int argc, char **argv, Options *o) {
   }
   if (o->coverage < 1 || o->coverage > 3)
     return false;
+  // --silu 1 is --activation silu; it combines with no other activation.
+  if (silu) {
+    if (o->epilogue.activation != HIP_GROUP_NORM_ACT_NONE)
+      return false;
+    o->epilogue.activation = HIP_GROUP_NORM_ACT_SILU;
+  }
   if (!o->custom)
     return true;
   const Shape &s = o->shape;
@@ -898,7 +1255,7 @@ int main(int argc, char **argv) try {
   if (options.custom) {
     const bool pass = run_case<Elem>(options.shape, 1, options.channels_last,
                                      options.mode, Inputs::kSmallOffset,
-                                     options.activation, stream);
+                                     options.epilogue, stream);
     HIP_CHECK(hipStreamDestroy(stream));
     std::cout << (pass ? "ALL PASS" : "SOME FAIL") << '\n';
     return pass ? 0 : 1;
