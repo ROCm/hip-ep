@@ -1114,10 +1114,13 @@ bool Engine::run(const hipep_backend_code &handle, void *const *data,
     void *target = data[code.outputs[o]];
     size_t size = bytesOf(tensor(code.outputs[o]));
     // A state leaves as all of it, also where the write it is named by wrote
-    // part of it (rows written by parts, which the code writes as one): as
-    // its storage, an input of the code the write views.
+    // part of it (rows written by parts, which the code writes as one, or a
+    // copy into some of a recurrent state's slots): as its storage, an input
+    // of the code the write views.
     if (const int32_t state = tensor(code.outputs[o]).viewSrc;
-        tensor(code.outputs[o]).op == "SET_ROWS" && state >= 0 &&
+        (tensor(code.outputs[o]).op == "SET_ROWS" ||
+         tensor(code.outputs[o]).op == "CPY") &&
+        state >= 0 &&
         std::find(code.inputs.begin(), code.inputs.end(), state) !=
             code.inputs.end()) {
       target = data[state];
@@ -1177,7 +1180,9 @@ bool Engine::run(const hipep_backend_code &handle, void *const *data,
   span_t span{inputs.data(), inputs.size()};
   const int status = code.compute(code.state, &span);
   code.setOutputAllocator(code.state, nullptr);
-  if (status != 0) {
+  // An output the code could not be handed was not written, whatever the
+  // code returned.
+  if (status != 0 || !tensorOutputs.mismatch.empty()) {
     error =
         "inference_compute failed: " + std::to_string(status) +
         (tensorOutputs.mismatch.empty() ? ""
