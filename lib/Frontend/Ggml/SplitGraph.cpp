@@ -268,7 +268,14 @@ std::string dynamicSignature(const SplitDescription &description) {
     t.flags &= ~kFlagOutput;
     if (t.weight || t.cache || written[i])
       continue;
+    // A write of nothing is no operation (GgmlEmitter.h): code with it and
+    // code without it differ.
+    const bool empty =
+        std::any_of(std::begin(t.ne), std::end(t.ne),
+                    [](int64_t extent) { return extent == 0; });
     std::fill(std::begin(t.ne), std::end(t.ne), 0);
+    if (empty)
+      t.ne[0] = -1;
     std::fill(std::begin(t.nb), std::end(t.nb), 0);
     t.viewOffs = 0;
     // A view's offset is its parameters too.
@@ -278,15 +285,18 @@ std::string dynamicSignature(const SplitDescription &description) {
   return signature(withoutSizes);
 }
 
-/// The caches the split writes: the leaves its SET_ROWS write views of.
+/// The caches the split writes: the leaves its SET_ROWS write views of, and
+/// the states it copies into or zeroes (a recurrent layer's).
 std::vector<bool> caches(const SplitDescription &description) {
   std::vector<bool> isCache(description.tensors.size(), false);
   for (const SplitDescription::Tensor &t : description.tensors)
-    if (t.op == "SET_ROWS" && t.viewSrc >= 0) {
+    if ((t.op == "SET_ROWS" || t.op == "CPY" || t.op == "FILL") &&
+        t.viewSrc >= 0) {
       int32_t root = t.viewSrc;
       while (description.tensors[static_cast<size_t>(root)].viewSrc >= 0)
         root = description.tensors[static_cast<size_t>(root)].viewSrc;
-      isCache[static_cast<size_t>(root)] = true;
+      if (description.tensors[static_cast<size_t>(root)].op == "NONE")
+        isCache[static_cast<size_t>(root)] = true;
     }
   return isCache;
 }

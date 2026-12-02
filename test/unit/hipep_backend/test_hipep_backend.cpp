@@ -226,6 +226,21 @@ struct Context {
     r->src[0] = a, r->src[1] = b;
     return r;
   }
+  /// ggml_fill_inplace: `value` into `a`'s own bytes.
+  Tensor *fillInPlace(const Tensor *a, float value) {
+    Tensor *r = viewOf(a);
+    std::memcpy(r->opParams, &value, sizeof(value));
+    r->op = "FILL";
+    r->src[0] = a;
+    return r;
+  }
+  /// ggml_cast: `a`'s elements as `type`, the copy its own destination.
+  Tensor *cast(const Tensor *a, int32_t type) {
+    Tensor *r = tensor(type, {a->ne[0], a->ne[1], a->ne[2], a->ne[3]});
+    r->op = "CPY";
+    r->src[0] = a, r->src[1] = r;
+    return r;
+  }
   /// ggml_pad: `rows` rows of zeros after the last.
   Tensor *padRows(const Tensor *a, int32_t rows) {
     Tensor *r =
@@ -607,6 +622,90 @@ void testViewsBoundSymbol() {
         "three rows and the padding's reach the fourth row");
 }
 
+/// The emitted module of a split, and how often `what` appears in it.
+struct Emitted {
+  std::string module;
+  size_t count(const char *what) const {
+    size_t n = 0;
+    for (size_t at = module.find(what); at != std::string::npos;
+         at = module.find(what, at + 1))
+      ++n;
+    return n;
+  }
+};
+
+Emitted emit(const SplitDescBuilder &split) {
+  hipep_backend::Graph graph(split.desc());
+  std::unique_ptr<capture::SplitCapture> captured =
+      capture::captureSplit(graph.split, graph.tensors, nullptr);
+  return {hip::ggml::emit::serializeModule(captured->graph, {})};
+}
+
+/// A recurrent state's step (llama.cpp's build_rs): a cell zeroed, the kept
+/// states copied into rows of it, and a copy of no states last. Each write
+/// of whole rows is the state with them replaced (ggml.store); the write of
+/// nothing leaves it as it was, the state the step hands on.
+void testRecurrentStateWrites() {
+  constexpr int64_t width = 8, cells = 4;
+  const size_t row = width * typeSize(kF32);
+  Context c;
+  Tensor *state = c.named(c.tensor(kF32, {width, cells}), "cache_s_l0");
+  Tensor *zeroed = c.fillInPlace(c.view2d(state, width, 1, row, 0), 0.0f);
+  Tensor *kept = c.named(c.tensor(kF32, {width, 2}), "ROCm0#kept#0");
+  Tensor *slots = c.cpy(kept, c.view2d(state, width, 2, row, 2 * row));
+  Tensor *nothing = c.named(c.tensor(kF32, {width, 0}), "ROCm0#none#0");
+  Tensor *none = c.cpy(nothing, c.view2d(state, width, 0, row, 0));
+  SplitDescBuilder split(Context::forward({zeroed, slots, none}), {},
+                         {"cache_s_l0"});
+  for (const Tensor *t : {zeroed, slots})
+    split.tensors[static_cast<size_t>(split.indexOf(t))].exported = false;
+  bool emitted = true;
+  Emitted module;
+  try {
+    module = emit(split);
+  } catch (const std::exception &e) {
+    std::printf("    %s\n", e.what());
+    emitted = false;
+  }
+  check(emitted, "a state written last by a copy of nothing is emitted");
+  check(module.count("ggml.store") == 2, "both rows' writes are stores");
+}
+
+/// Rows written through a view of a state that arranges each row otherwise
+/// (llama.cpp's convolution states: [columns, slot, channel] over rows of
+/// [channel, column]): the updates arranged as the state's rows are, then
+/// written into the state itself.
+void testRearrangedStateRows() {
+  constexpr int64_t columns = 3, channels = 2, slots = 4, written = 2;
+  Context c;
+  const size_t element = typeSize(kF32);
+  Tensor *state =
+      c.named(c.tensor(kF32, {columns * channels, slots}), "cache_r_l0");
+  Tensor *view = c.view3d(state, columns, slots, channels,
+                          columns * channels * element, columns * element, 0);
+  Tensor *updates =
+      c.named(c.tensor(kF32, {columns, written, channels}), "ROCm0#rows#0");
+  Tensor *ids = c.named(c.tensor(kI32, {written}), "ROCm0#ids#0");
+  Tensor *rows = c.setRows(view, updates, ids);
+  SplitDescBuilder split(Context::forward({rows}), {}, {"cache_r_l0"});
+  const Emitted module = emit(split);
+  check(module.count("ggml.permute") == 1 && module.count("ggml.cont") == 1,
+        "the updates arranged as the state's rows");
+  check(module.count("ggml.set_rows") == 1 &&
+            module.count("-> tensor<1x1x4x6xf32") >= 1,
+        "and written into the state itself");
+}
+
+/// ggml_cast points its destination at itself: no operand.
+void testCastIsItsOwnDestination() {
+  Context c;
+  Tensor *ids = c.named(c.tensor(kI32, {4}), "ROCm0#ids#0");
+  SplitDescBuilder split(Context::forward({c.cast(ids, kF32)}));
+  const Emitted module = emit(split);
+  check(module.count("implicit_destination = true") == 1,
+        "a cast makes its own destination");
+}
+
 void testDescriptionOrder() {
   const AttentionLayer layer(6, 256);
   SplitDescBuilder split = layer.splitDesc();
@@ -813,6 +912,9 @@ int main() {
   testRoutingSymbols();
   testPartialRowWrites();
   testViewsBoundSymbol();
+  testRecurrentStateWrites();
+  testRearrangedStateRows();
+  testCastIsItsOwnDestination();
   testDescriptionOrder();
   testDynamicSignature();
   testCompiledShapesFit();
