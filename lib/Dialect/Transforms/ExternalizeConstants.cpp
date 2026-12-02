@@ -22,7 +22,6 @@
 #include "hip/Dialect/Transforms/Passes.h"
 #include "hip/Support/ConstantsIO.h"
 #include "hip/Support/DiskFileSystem.h"
-#include "hip/debug_log.h"
 #include "morphizen-foundation/file_io.hpp"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
@@ -432,8 +431,7 @@ private:
   // offloaded QMoEs share one expert layout because the runtime serves them
   // from one slot cache.
   void collectOffloadedQMoEExperts() {
-    if (!skipData || minElements <= 0 ||
-        hip_get_env("HIPDNN_EP_QMOE_EXPERT_OFFLOAD") == "0") {
+    if (!skipData || minElements <= 0) {
       return;
     }
     SmallVector<Type, 6> layout;
