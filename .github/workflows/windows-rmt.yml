@@ -11,7 +11,7 @@ name: Windows RMT Build
 # share per-commit concurrency groups with Windows Build and do not cancel
 # an in-progress deps job, so a cold cache is built once per commit and
 # this build restores it afterwards.
-# ORT, amdgpu and OGA fall back to the artifacts this run's prebuild uploaded.
+# LLVM, ORT, amdgpu and OGA fall back to the artifacts this run's prebuild uploaded.
 # Not part of the merge queue.
 on:
   workflow_dispatch:
@@ -65,7 +65,7 @@ jobs:
           fetch-depth: 1
           show-progress: false
 
-      - name: Resolve LLVM commit
+      - name: Resolve dependency keys
         id: deps
         if: ${{ !contains(steps.*.outcome, 'failure') }}
         continue-on-error: true
@@ -76,18 +76,6 @@ jobs:
           EP_REF="${{ env.AMDGPU_EP_REF }}"
           AMDPR_KEY="${{ env.AMDGPU_PR_PATCHES }}"
           AMDPR_KEY="${AMDPR_KEY// /-}"
-          LINE=$(grep -E '^llvm_project;' cmake/deps.txt)
-          LLVM_URL=$(echo "$LINE" | cut -d';' -f2)
-          LLVM_REF=$(echo "$LINE" | cut -d';' -f3)
-          LLVM_COMMIT="$LLVM_REF"
-          if ! [[ "$LLVM_COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
-            echo "ERROR: deps.txt llvm_project must pin a full commit, got '$LLVM_REF'" >&2
-            exit 1
-          fi
-          echo "url=$LLVM_URL" >> "$GITHUB_OUTPUT"
-          echo "ref=$LLVM_REF" >> "$GITHUB_OUTPUT"
-          echo "commit=$LLVM_COMMIT" >> "$GITHUB_OUTPUT"
-          echo "llvm=windows-rmt-slim-v1-${LLVM_COMMIT}" >> "$GITHUB_OUTPUT"
           # Keys from this run's prebuild. Recompute only if an output is empty.
           ORT_KEY="${{ needs.prebuild.outputs.ort_cache_key }}"
           AMD_KEY="${{ needs.prebuild.outputs.amdgpu_cache_key }}"
@@ -161,20 +149,23 @@ jobs:
           name: ${{ steps.deps.outputs.oga }}
           path: ${{ runner.workspace }}/oga-artifacts
 
-      - name: Restore AMDGPU llvm-install
+      - name: Restore shared LLVM distribution
         id: cache-llvm
         if: ${{ !contains(steps.*.outcome, 'failure') }}
         continue-on-error: true
         uses: actions/cache/restore@9255dc7a253b0ccc959486e2bca901246202afeb # v5.0.1
         with:
           path: ${{ runner.workspace }}/llvm-install
-          key: ${{ steps.deps.outputs.llvm }}
+          key: ${{ needs.prebuild.outputs.llvm_cache_key }}
 
-      - name: Setup MSVC environment
-        id: msvc-llvm
+      - name: Download shared LLVM distribution
+        id: download-llvm
         if: ${{ !contains(steps.*.outcome, 'failure') && steps.cache-llvm.outputs.cache-hit != 'true' }}
         continue-on-error: true
-        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.prebuild.outputs.llvm_cache_key }}
+          path: ${{ runner.workspace }}/llvm-install
 
       - name: Prepare sccache local cache
         id: sccache-env
@@ -190,62 +181,6 @@ jobs:
         if: ${{ !contains(steps.*.outcome, 'failure') }}
         continue-on-error: true
         uses: mozilla-actions/sccache-action@v0.0.9
-
-      - name: Cache Windows RMT LLVM objects
-        if: steps.cache-llvm.outputs.cache-hit != 'true' && steps.sccache.outcome == 'success'
-        uses: actions/cache@9255dc7a253b0ccc959486e2bca901246202afeb
-        with:
-          path: ${{ runner.workspace }}/sccache-llvm
-          key: sccache-windows-rmt-llvm-${{ github.ref }}:${{ steps.deps.outputs.commit }}
-          restore-keys: |
-            sccache-windows-rmt-llvm-${{ github.ref }}:
-            sccache-windows-rmt-llvm-refs/heads/${{ github.event.repository.default_branch }}:
-
-      - name: Build LLVM/MLIR/LLD with AMDGPU
-        id: build-llvm
-        if: ${{ !contains(steps.*.outcome, 'failure') && steps.cache-llvm.outputs.cache-hit != 'true' }}
-        continue-on-error: true
-        env:
-          SCCACHE_DIR: ${{ runner.workspace }}/sccache-llvm
-          SCCACHE_SERVER_PORT: "4227"
-        shell: bash
-        run: |
-          # Shallow fetch of the deps.txt llvm_project commit. The cmake
-          # project lives at llvm/. AMDGPU stays enabled; only the source changed.
-          SRC="${{ runner.workspace }}/llvm-project"
-          git init "$SRC"
-          git -C "$SRC" remote add origin "${{ steps.deps.outputs.url }}"
-          git -C "$SRC" fetch --depth 1 origin "${{ steps.deps.outputs.commit }}"
-          git -C "$SRC" checkout FETCH_HEAD
-          launcher=()
-          if command -v sccache >/dev/null; then
-            launcher=(-DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache)
-            trap 'sccache --show-stats' EXIT
-          fi
-          cmake "${launcher[@]}" -G Ninja -S "$SRC/llvm" -B "${{ runner.workspace }}/build-llvm" \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DLLVM_ENABLE_PROJECTS="clang;mlir;lld" \
-            -DLLVM_TARGETS_TO_BUILD="X86;AMDGPU" \
-            -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded \
-            -DCMAKE_INSTALL_PREFIX="${{ runner.workspace }}/llvm-install" \
-            -DLLVM_ENABLE_RTTI=ON \
-            -DLLVM_ENABLE_ZLIB=OFF \
-            -DLLVM_ENABLE_ZSTD=OFF \
-            -DLLVM_INCLUDE_TESTS=OFF \
-            -DLLVM_INCLUDE_EXAMPLES=OFF \
-            -DLLVM_INCLUDE_BENCHMARKS=OFF \
-            -DLLVM_BUILD_TOOLS=ON \
-            -DLLVM_DISTRIBUTION_COMPONENTS="clang;clang-resource-headers;llvm-link;llvm-config;llvm-tblgen;mlir-tblgen;mlir-pdll;mlir-linalg-ods-yaml-gen;mlir-opt;FileCheck;not;count;split-file;llvm-headers;llvm-libraries;cmake-exports;mlir-headers;mlir-libraries;mlir-cmake-exports;lld-headers;lld-libraries;lld-cmake-exports;lld;mlir-translate;llc;opt" \
-            -DLLVM_INSTALL_UTILS=ON
-          cmake --build "${{ runner.workspace }}/build-llvm" --target install-distribution
-
-      - name: Save AMDGPU llvm-install
-        if: ${{ !contains(steps.*.outcome, 'failure') && steps.cache-llvm.outputs.cache-hit != 'true' }}
-        continue-on-error: true
-        uses: actions/cache/save@9255dc7a253b0ccc959486e2bca901246202afeb # v5.0.1
-        with:
-          path: ${{ runner.workspace }}/llvm-install
-          key: ${{ steps.deps.outputs.llvm }}
 
       - name: Setup Python 3.14
         id: setup-python
