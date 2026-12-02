@@ -9,7 +9,7 @@
     "oga-dependency.json": "622786613f9111dedf9b467dd336097dbcff3d160c2f1734e3069eed516cb7da",
     "ort-dependency.json": "d9f052bffd3d015b2f6c39dd6caa533994b5e5258bb857ffa897ea987cf0b310",
     "performance.json": "bf307fefc648f5fe66654953b5001283d0ae57628208471eb80dfa5884762f3f",
-    "README.md": "910834d2ce85c8b4d75729f9718f71f18041710298bc2f73253cce23341ff351",
+    "README.md": "22212dbfedda20a4ae44bcdfb5e9d872b65e6ae787d9e3a52e4a5430ad9520de",
     "therock-dependency.json": "060b3621a372b7017d5cc53ff1daab66668b707323060117dbf40d8518206321",
     "llama-eight/append-validation.json": "e13b92fdf44196d07f2525484eb5ea1a5a2a883ba038c41186be0ebe5be0bd1b",
     "llama-eight/export.json": "e481f3fc455b903465c4a88cb9b009c3331240a4e3a0318998a5b733bd2ba606",
@@ -152,7 +152,8 @@
     "raw/llama-eight/performance/16384/2-Eight/engine.json": "0030ef98d946021bbf2fe5e5e3ec0055fad9763cb199a9999a75a318bca27bd4",
     "raw/llama-eight/performance/16384/2-Eight/receipt.json": "1b26c4b7bac5d5684203af8a29c06ff2cf66f7ab23e04b99cad0577e162ae657",
     "raw/llama-eight/performance/16384/2-Original/engine.json": "35608401ad160e6658f450de87a3b401e3de3e51e88b25c960c6e6367508fdfc",
-    "raw/llama-eight/performance/16384/2-Original/receipt.json": "41ef600bb0ce95ce8482020b98c4bf0e03bd9fb87945f0cff56bb9d149f8b611"
+    "raw/llama-eight/performance/16384/2-Original/receipt.json": "41ef600bb0ce95ce8482020b98c4bf0e03bd9fb87945f0cff56bb9d149f8b611",
+    "qwen-turboquant-results.json": "77fb2e30363af40627e93229ed164a977ace0a03123c6ee9efecf048ae642cde"
   },
   "report_source_sha256": "77a0bcf5d4e8fbe4bff91870e549fed45bfcba1d4d19319aac93762f8578d32a"
 }
