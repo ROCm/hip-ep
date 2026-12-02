@@ -436,6 +436,7 @@ private:
     }
     SmallVector<Type, 6> layout;
     SmallVector<Operation *> carriers;
+    llvm::DenseSet<Operation *> eligibleQMoEs;
     bool uniform = true;
     module.walk([&](hip::QMoEOp qmoe) {
       if (qmoe.getFc1ZeroPoints() || qmoe.getFc2ZeroPoints()) {
@@ -451,12 +452,6 @@ private:
         if (!carrier || carrier.getSourceKind() != SourceKind::File) {
           return;
         }
-        for (OpOperand &use : carrier.getResult().getUses()) {
-          if (use.getOwner() != qmoe.getOperation() ||
-              !qmoe.isExpertOperand(use)) {
-            return;
-          }
-        }
         types.push_back(carrier.getType());
         own.push_back(carrier);
       }
@@ -466,8 +461,20 @@ private:
         uniform = false;
       }
       carriers.append(own.begin(), own.end());
+      eligibleQMoEs.insert(qmoe.getOperation());
     });
-    if (uniform) {
+    // Shared expert constants are safe only when every consumer is another
+    // QMoE selected for the same offload cache. A non-expert or resident use
+    // still needs a GPU copy, so reject the whole candidate set in that case.
+    bool allUsesEligible = llvm::all_of(carriers, [&](Operation *op) {
+      auto carrier = cast<hip::ConstantOp>(op);
+      return llvm::all_of(carrier.getResult().getUses(), [&](OpOperand &use) {
+        auto user = dyn_cast<hip::QMoEOp>(use.getOwner());
+        return user && eligibleQMoEs.contains(user.getOperation()) &&
+               user.isExpertOperand(use);
+      });
+    });
+    if (uniform && allUsesEligible) {
       offloadedQMoEExperts.insert(carriers.begin(), carriers.end());
     }
   }
