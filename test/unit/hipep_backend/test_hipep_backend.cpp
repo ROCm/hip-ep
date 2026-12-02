@@ -546,6 +546,24 @@ void testRoutingSymbols() {
         "its width is the gate's");
 }
 
+/// llama.cpp's sampling pads the step's logits by a row and reads each row
+/// at a fixed offset: code of any number of rows is code of at least as many
+/// as the furthest row read needs, and only runs splits that have them.
+void testViewsBoundSymbol() {
+  Context c;
+  Tensor *x = c.named(c.tensor(kF32, {16, 5}), "ROCm0#result_norm#0");
+  Tensor *head = c.named(c.tensor(kF32, {16, 8}), "output.weight");
+  Tensor *padded = c.padRows(c.mulMat(head, x), 1);
+  Tensor *row = c.view2d(padded, 8, 1, padded->nb[1], 3 * padded->nb[1]);
+  const SplitDescBuilder split(Context::forward({c.softMax(row)}),
+                               {"output.weight"});
+  const capture::SymbolSpec spec = deriveSymbols(split);
+  const auto *rows = symbolAt(spec, split.indexOf(x), 1);
+  check(rows != nullptr, "the step's rows are a symbol");
+  check(rows && rows->minimum == 3,
+        "three rows and the padding's reach the fourth row");
+}
+
 void testDescriptionOrder() {
   const AttentionLayer layer(6, 256);
   SplitDescBuilder split = layer.splitDesc();
@@ -737,6 +755,7 @@ int main() {
   testReshapeFixesWidth();
   testMergedViewFixesHeads();
   testRoutingSymbols();
+  testViewsBoundSymbol();
   testDescriptionOrder();
   testDynamicSignature();
   testCompiledShapesFit();

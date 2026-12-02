@@ -167,7 +167,9 @@ reshape's elements make two guesses one size, or a guess the number the
 other side leaves it (a weight's, a cache's, one an operation makes: `24 *
 h = 3072`). What cannot be derived is fixed at what the capture saw. Each
 size left that an input carries is a symbol, bounded by the room a view of a
-cache has; the pass derives the rest from them, and the guard checks every
+cache has, and from below by what a view at a fixed offset reads (a row of the
+step's padded logits: code of as many rows as the furthest one read needs);
+the pass derives the rest from them, and the guard checks every
 extent before code runs another split. No name, and nothing outside the
 split, means anything to it. For Llama that is
 two symbols - the step's tokens and the KV cells it attends -, so prefill of
