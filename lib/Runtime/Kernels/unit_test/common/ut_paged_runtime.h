@@ -15,14 +15,11 @@ void utPagedRuntimeDestroy(UtPagedRuntime *);
 void *utPagedRuntimeStream(UtPagedRuntime *);
 int utPagedRuntimeCall(UtPagedRuntime *, const hip_paged_attention_f16_desc &,
                        void *key_output = nullptr, void *value_output = nullptr);
-int utPagedMropeRuntimeCall(UtPagedRuntime *, const hip_paged_attention_mrope_f16_desc &,
-                            void *key_output = nullptr, void *value_output = nullptr);
 void utPagedRuntimeSetStatus(UtPagedRuntime *, int status);
 int utPagedRuntimeStatus(UtPagedRuntime *);
 
 // Untimed real-GPU checks, called inside the owning UT execution phase.
 void utPagedRuntimeCheckCacheBindings(UtPagedRuntime *, const hip_paged_attention_f16_desc &, int expected);
-void utPagedRuntimeCheckCacheBindings(UtPagedRuntime *, const hip_paged_attention_mrope_f16_desc &, int expected);
 
 void utPagedRuntimeLogKey(const char *shape);
 const char *utPagedRuntimeSource();

@@ -48,34 +48,3 @@ module {
     return
   }
 }
-
-// -----
-
-// CHECK-LABEL: func.func @paged_mrope_extents
-// CHECK: %[[Q:.*]] = memref.alloc({{.*}}) : memref<?x6144xf32>
-// CHECK: memref.copy %{{.*}}, %[[Q]]
-// CHECK: %[[K:.*]] = memref.alloc({{.*}}) : memref<?x1024xf32>
-// CHECK: memref.copy %{{.*}}, %[[K]]
-// CHECK: %[[V:.*]] = memref.alloc({{.*}}) : memref<?x1024xf16>
-// CHECK: memref.copy %{{.*}}, %[[V]]
-// CHECK: hip.paged_mrope_attention
-// CHECK-SAME: %[[Q]], %[[K]], %[[V]]
-// LLVM: llvm.call @wrap_paged_attention_mrope_v3
-module {
-  func.func @paged_mrope_extents(%ctx: !hip.context,
-      %q: memref<?x6144xf32, strided<[8192, 1]>>, %k: memref<?x1024xf32, strided<[8192, 1], offset: 6144>>, %v: memref<?x1024xf16, strided<[8192, 1], offset: 7168>>,
-      %kp: memref<?x?x4x256xf16>, %vp: memref<?x?x4x256xf16>,
-      %cum: memref<?xi32>, %past: memref<?xi32>, %table: memref<?x?xi32>,
-      %co: memref<8192x32xf32>, %si: memref<8192x32xf32>, %pos: memref<3x?xi64>,
-      %out: memref<?x6144xf16>, %ko: memref<?x?x4x256xf16>, %vo: memref<?x?x4x256xf16>) {
-    "hip.paged_mrope_attention"(%ctx, %q, %k, %v, %kp, %vp, %cum, %past, %table,
-                                %co, %si, %pos, %out, %ko, %vo)
-        {num_heads = 24 : i64, kv_num_heads = 4 : i64, rotary_dim = 64 : i64,
-         mrope_section = [11, 11, 10], mrope_layout = 1 : i64}
-        : (!hip.context, memref<?x6144xf32, strided<[8192, 1]>>, memref<?x1024xf32, strided<[8192, 1], offset: 6144>>, memref<?x1024xf16, strided<[8192, 1], offset: 7168>>,
-           memref<?x?x4x256xf16>, memref<?x?x4x256xf16>, memref<?xi32>, memref<?xi32>,
-           memref<?x?xi32>, memref<8192x32xf32>, memref<8192x32xf32>, memref<3x?xi64>,
-           memref<?x6144xf16>, memref<?x?x4x256xf16>, memref<?x?x4x256xf16>) -> ()
-    return
-  }
-}

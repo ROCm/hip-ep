@@ -29,13 +29,11 @@ int failures = 0;
 struct Capture {
   int streamGets = 0, copies = 0, syncs = 0, queries = 0;
   int allocations = 0, launches = 0, prepares = 0;
-  int compiledCalls = 0, compiledMropeCalls = 0;
-  int mropeQueries = 0, mropeLaunches = 0, mropePrepares = 0;
+  int compiledCalls = 0;
   int hostErrors = 0, nativeReturn = 0, nativeStatus = 0;
   bool copyFails = false, lookupHit = true;
   std::string lookupKey;
   hip_paged_attention_f16_desc desc{};
-  hip_paged_attention_mrope_f16_desc mrope{};
 };
 Capture cap;
 int32_t sessionError = 0;
@@ -48,8 +46,6 @@ struct Fixture {
   std::array<uint16_t, 8> q{}, k{}, v{}, kp{}, vp{}, output{};
   std::array<int32_t, 3> cum{{0, 1, 2}}, metadata{{1, 1, 0}};
   std::array<int32_t, 2> past{{0, 0}}, table{{0, 1}};
-  std::array<float, 8> mq{}, mk{}, cos{}, sin{};
-  std::array<int64_t, 6> positions{{5, 2, 17, 11, 3, 0}};
   int64_t tokens = 2, outputTokens = 2, valuePageSize = 256;
   bool data = true, withMetadata = true;
   int64_t window = -1, doRotary = 0, dimension = 256;
@@ -193,60 +189,6 @@ extern "C" int hip_paged_attention_copy_cache_checked(
   }
   return 0;
 }
-extern "C" int hip_paged_attention_mrope_f16_runtime_workspace_size(
-    const hip_paged_attention_mrope_f16_desc *, size_t *bytes) {
-  ++cap.mropeQueries;
-  *bytes = scratch.size();
-  return 0;
-}
-extern "C" int hip_paged_attention_mrope_f16_runtime(
-    void *, const hip_paged_attention_mrope_f16_desc *desc, void *, size_t,
-    hip_paged_attention_runtime_info *, hip_paged_attention_runtime_info *,
-    int32_t *status, const void *key_source, const void *value_source) {
-  ++cap.compiledMropeCalls;
-  cap.mrope = *desc;
-  if (*status)
-    return *status;
-  if (cap.nativeStatus)
-    *status = cap.nativeStatus;
-  const auto &d = desc->page;
-  const size_t bytes =
-      size_t(d.num_pages) * d.page_size * d.kv_num_heads * d.head_dim * 2;
-  const int copied = hip_paged_attention_copy_cache_checked(
-      nullptr, key_source, value_source, d.k_pool, d.v_pool, bytes, status);
-  return copied ? copied : cap.nativeReturn;
-}
-static void testCompiledMropeBoundary() {
-  for (int64_t window : {-1, 0, 8})
-    for (int64_t layout : {0, 1}) {
-      reset();
-      Fixture f;
-      auto call = [&](int64_t section_h) {
-        return wrap_paged_attention_mrope_v3(
-            f.state(), f.mq.data(), f.mk.data(), f.v.data(), f.kp.data(),
-            f.vp.data(), f.cum.data(), f.past.data(), f.table.data(),
-            f.cos.data(), f.sin.data(), f.positions.data(), f.output.data(),
-            f.kp.data(), f.vp.data(), 24, 4, window, 0.0625f, 2, 24 * 128, 2, 2,
-            256, 128, 1, 32, 64, 11, section_h, 10, layout, 0.5f);
-      };
-      CHECK(call(11) == 0);
-      CHECK(cap.compiledMropeCalls == 1 && cap.syncs == 0 && cap.copies == 0);
-      CHECK(cap.mrope.q == f.mq.data() &&
-            cap.mrope.position_ids == f.positions.data());
-      CHECK(cap.mrope.page.local_window_size == window &&
-            cap.mrope.mrope_layout == layout);
-      CHECK(cap.mrope.rotary_dim == 64 && cap.mrope.rotary_scale == 0.5f);
-      CHECK(f.unchanged());
-      reset();
-      CHECK(call(12) == HIP_PAGED_ATTENTION_INVALID_ARGUMENT);
-      CHECK(cap.compiledMropeCalls == 0 &&
-            sessionError == HIP_PAGED_ATTENTION_INVALID_ARGUMENT);
-      reset();
-      sessionError = 81;
-      CHECK(call(11) == 81);
-      CHECK(sessionError == 81 && f.unchanged());
-    }
-}
 static void testCompiledPageBoundary() {
   reset();
   Fixture f;
@@ -363,7 +305,6 @@ static void testRuntimeLutKey() {
 int main() {
   testRuntimeLutKey();
   testCompiledPageBoundary();
-  testCompiledMropeBoundary();
   testCompiledCacheOutputBinding();
   if (failures)
     return 1;

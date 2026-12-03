@@ -207,30 +207,24 @@ the HIP op and compiled runtime wrappers have no softcap parameter.
 
 ## Production runtime wrapper boundary
 
-Build with `RUNTIME=1` and set `HIPDNN_UT_PAGED_RUNTIME=1` for a custom,
-unpinned case. The FP16 leaf calls the actual `wrap_paged_attention` compiler
-entry; the FP32 MRoPE leaf calls `wrap_paged_attention_mrope_v3`. The adapter
-uses a real HIP stream, sticky session status, mapped scalar metadata summary
-and grow-only scratch. It does not construct an EP or execute a graph/model.
-Ordinary embedded FP16 RoPE is native-only; the compiled model uses its upstream
-MRoPE chain, with the supported single-use chain fused into Page. The optional
-ONNX attention hint remains live in IR and does not change the result.
+For the ordinary FP16 leaf, build with `RUNTIME=1` and set
+`HIPDNN_UT_PAGED_RUNTIME=1` for a custom, unpinned case. This calls the actual
+`wrap_paged_attention` compiler entry with a real HIP stream, sticky session
+status, mapped metadata summary and grow-only scratch. It does not construct an
+EP or execute a graph/model. Ordinary embedded FP16 RoPE remains native-only;
+the compiled model keeps its separate upstream MRoPE and Cast calls.
 
-Runtime correctness checks the CPU reference, complete caches and readonly inputs,
-then verifies separate cache outputs and both aliased/distinct outputs after a
-prior session error. The complete timed callback includes live metadata handling,
-lookup/prepared selection, append, attention and explicit consumer stream
-completion, plus FP32 MRoPE and FP16 conversion in the MRoPE leaf. Preparation
-and first allocation are untimed. Profiling is disabled and no hold kernel is
-queued; the owning shared timer, five groups and operand rotation are unchanged.
-Native and runtime times are distinct boundaries and report the actual entry.
+The FP32 MRoPE leaves retain native HIP fusion APIs and native tests; their
+high-level runtime wrapper and automatic compiler fusion are deferred. They
+explicitly reject wrapper mode instead of relabeling native timing.
 
-Use native `COVERAGE=1|2|3` for every native geometry/rotary/window/error category.
-Runtime custom rejection cases cover live metadata and supported scalar/storage
-failures. Scratch injection, native softcap, forced decode phase and size-overflow
-injection are native-only; ordinary position/null-RoPE injections are native-only.
-`RANK=1 RUNTIME=1` builds both capabilities; runtime execution with rank rows,
-config pins or the original-Flash/unfused timing comparison is rejected.
+Runtime correctness checks CPU output, complete caches, readonly inputs,
+aliased/distinct cache outputs and prior errors. The timed callback includes
+fresh metadata, lookup/prepared selection, append, attention, status handling
+and consumer stream completion. First allocation and preparation are untimed;
+the owning shared timer, five groups and operand rotation are unchanged.
+Use native coverage tiers for the full native contract. Runtime execution with
+rank rows, config pins or the original-Flash comparison is rejected.
 
 ### Deploying native winners through the model runtime
 

@@ -50,7 +50,7 @@ func.func @paged_valid_rotary(%ctx: !hip.context,
     %cos: tensor<32x32xf16>, %sin: tensor<32x32xf16>,
     %out: tensor<4x256xf16>, %kco: tensor<8x16x2x64xf16>, %vco: tensor<8x16x2x64xf16>)
     -> (tensor<4x256xf16>, tensor<8x16x2x64xf16>, tensor<8x16x2x64xf16>) {
-  // expected-error @+1 {{embedded rotary is unsupported; use the MRoPE fusion}}
+  // expected-error @+1 {{embedded rotary is unsupported; use separate upstream MRoPE}}
   %r:3 = hip.paged_attention(%ctx)
       ins(%q, %kc, %vc, %cu, %past, %bt : tensor<4x256xf16>, tensor<8x16x2x64xf16>,
           tensor<8x16x2x64xf16>, tensor<2xi32>, tensor<1xi32>, tensor<1x8xi32>)
@@ -258,7 +258,7 @@ func.func @paged_rotary_without_tables(%ctx: !hip.context,
     %cu: tensor<2xi32>, %past: tensor<1xi32>, %bt: tensor<1x8xi32>,
     %out: tensor<4x256xf16>, %kco: tensor<8x16x2x64xf16>, %vco: tensor<8x16x2x64xf16>)
     -> (tensor<4x256xf16>, tensor<8x16x2x64xf16>, tensor<8x16x2x64xf16>) {
-  // expected-error @+1 {{embedded rotary is unsupported; use the MRoPE fusion}}
+  // expected-error @+1 {{embedded rotary is unsupported; use separate upstream MRoPE}}
   %r:3 = hip.paged_attention(%ctx)
       ins(%q, %kc, %vc, %cu, %past, %bt : tensor<4x256xf16>, tensor<8x16x2x64xf16>,
           tensor<8x16x2x64xf16>, tensor<2xi32>, tensor<1xi32>, tensor<1x8xi32>)

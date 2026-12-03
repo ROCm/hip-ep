@@ -4900,36 +4900,6 @@ def Hip_PagedAttentionOp : Hip_DpsOp_AutoReify<"paged_attention",
   let hasVerifier = 1;
 }
 
-// Internal variant keeps the ordinary Page cache ownership contract.
-def Hip_PagedMropeAttentionOp : Hip_DpsOp_AutoReify<"paged_mrope_attention"> {
-  let summary = "Packed FP32 MRoPE, one FP16 conversion and paged attention";
-  let description = [{
-    Fuses single-use FP32 MRotaryEmbedding and FP16 casts into the KV append.
-    Explicit position_ids [3,T] or [3,1,T] select MRoPE rows independently of
-    the cumulative lengths and past lengths used to locate KV cache writes.
-    Partial rotation and MRoPE layouts 0/1 preserve the unfused rounding order.
-    Cache inputs and outputs use the same may-alias/whole-cache-copy semantics
-    as hip.paged_attention. attention_metadata is an optional host-side hint.
-  }];
-  let arguments = (ins Hip_ContextType:$ctx,
-    Hip_TensorOrMemRef:$query, Hip_TensorOrMemRef:$key, Hip_TensorOrMemRef:$value,
-    Hip_TensorOrMemRef:$key_cache, Hip_TensorOrMemRef:$value_cache,
-    Hip_TensorOrMemRef:$cumulative_sequence_length, Hip_TensorOrMemRef:$past_seqlens,
-    Hip_TensorOrMemRef:$block_table, Hip_TensorOrMemRef:$cos_cache,
-    Hip_TensorOrMemRef:$sin_cache, Hip_TensorOrMemRef:$position_ids,
-    Optional<Hip_TensorOrMemRef>:$attention_metadata,
-    Hip_TensorOrMemRef:$output, Hip_TensorOrMemRef:$key_cache_out,
-    Hip_TensorOrMemRef:$value_cache_out,
-    I64Attr:$num_heads, I64Attr:$kv_num_heads,
-    I64Attr:$rotary_dim, I64ArrayAttr:$mrope_section,
-    DefaultValuedAttr<I64Attr, "0">:$mrope_layout,
-    DefaultValuedAttr<F32Attr, "1.0">:$mrope_scale,
-    DefaultValuedAttr<F32Attr, "0.0">:$scale,
-    DefaultValuedAttr<I64Attr, "-1">:$local_window_size
-  );
-  let hasVerifier = 1;
-}
-
 // ===== hipDNN Graph Outlining + Execution ====================================
 
 def Hip_YieldOp : Hip_Op<"yield", [Pure, Terminator,

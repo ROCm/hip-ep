@@ -422,30 +422,10 @@ static bool guards(const std::vector<unsigned char>& raw,size_t padding){
 }
 __global__ void hold_stream(const int* flag){volatile const int* p=flag;while(*p==0){}}
 struct Copies { int n;size_t bytes_per_copy;int count()const{return n;}size_t bytes()const{return bytes_per_copy;} };
-#ifdef HIPDNN_UT_PAGED_RUNTIME
-#include "../../../common/ut_paged_runtime.h"
-#endif
-static bool runtime_enabled() {
-#ifdef HIPDNN_UT_PAGED_RUNTIME
-  const char *value = std::getenv("HIPDNN_UT_PAGED_RUNTIME");
-  return value && std::string(value) == "1";
-#else
-  return false;
-#endif
-}
 struct CaseResult { bool passed=false;double rel_l2=0,time_ms=0,unfused_ms=0;std::string config,unfused_config; };
 static CaseResult run_case(const Case& c,const timing::RankRow* rank_row=nullptr) {
   const std::string shape=describe_case(c);
-  const bool runtime = runtime_enabled();
-  if(runtime && (rank_row || c.compare || std::getenv("HIPDNN_PAGED_ATTENTION_CFG")))
-    throw std::invalid_argument("runtime requires an unpinned, non-rank, non-comparison call");
-  if(runtime && (c.error=="workspace" || c.error=="workspace_alignment" ||
-      c.error=="softcap" || c.error=="nan_softcap" || c.error=="size_overflow" || c.error=="decode_length"))
-    throw std::invalid_argument("runtime owns scratch and has no softcap parameter; use native rejection coverage");
-
   Host h=prepare(c);
-  if(runtime) h.desc.phase=*std::max_element(c.q.begin(),c.q.end())<=1
-      ?HIP_PAGED_ATTENTION_DECODE:HIP_PAGED_ATTENTION_PREFILL;
 CaseResult result;result.config="pending";
   GqaPagedConfig selected=gqa_paged_default(h.desc);std::string source="fixed:default";
   const char* pin=std::getenv("HIPDNN_PAGED_ATTENTION_CFG");
@@ -483,32 +463,9 @@ CaseResult result;result.config="pending";
       if(c.error=="mrope_null")b.mrope.position_ids=nullptr;
       if(c.error=="output_alignment")b.desc.o=static_cast<unsigned char*>(b.desc.o)+2;
       if(c.error=="pool_alignment")b.desc.k_pool=static_cast<unsigned char*>(b.desc.k_pool)+2;
-#ifdef HIPDNN_UT_PAGED_RUNTIME
-      std::unique_ptr<UtPagedRuntime,decltype(&utPagedRuntimeDestroy)> runtime_state(
-          runtime?utPagedRuntimeCreate():nullptr,&utPagedRuntimeDestroy);
-      if(runtime) {
-        auto native=b.native();
-        if(c.error=="mrope_null")native.position_ids=nullptr;
-        if(c.error=="tensor_alignment")native.q=reinterpret_cast<const float*>(uintptr_t(2));
-        rc=utPagedMropeRuntimeCall(runtime_state.get(),native);
-        device=utPagedRuntimeStatus(runtime_state.get());
-        // Cold preparation may exercise multiple attention geometries. Read
-        // the actual selection and submit its cached complete entry once.
-        if(!rc&&!device&&h.desc.tokens) {
-          if(hip_paged_attention_f16_last_config_v2(&selected,sizeof(selected)))
-            throw std::runtime_error("runtime actual config unavailable");
-          rc=utPagedMropeRuntimeCall(runtime_state.get(),native);
-          device=utPagedRuntimeStatus(runtime_state.get());
-        }
-        const int expected=h.host_status?h.host_status:h.device_status;
-        if((rc?rc:device)!=expected)throw std::runtime_error("MRoPE runtime rejection/status mismatch");
-        if(h.desc.tokens&&c.error!="pool_alias")utPagedRuntimeCheckCacheBindings(runtime_state.get(),native,expected);
-        rc=h.host_status;device=h.device_status;
-      } else
-#endif
       rc=b.fused(selected,ws,capacity);
       check(hipDeviceSynchronize());
-      if(!runtime&&!rc&&h.desc.tokens)check(hipMemcpy(&device,b.workspace.ptr(),4,hipMemcpyDeviceToHost));
+      if(!rc&&h.desc.tokens)check(hipMemcpy(&device,b.workspace.ptr(),4,hipMemcpyDeviceToHost));
       output=b.o.download();kpool=b.kp.download();vpool=b.vp.download();workspace=b.workspace.download();
       immutable=matches(b.q.download(),h.q.data(),h.q.size()*4)&&matches(b.k.download(),h.k.data(),h.k.size()*4)&&matches(b.v.download(),h.v.data(),h.v.size()*2)&&
           matches(b.cum.download(),h.cum.data(),h.cum.size()*4)&&matches(b.past.download(),h.past.data(),h.past.size()*4)&&matches(b.table.download(),h.table.data(),h.table.size()*4)&&
@@ -558,14 +515,6 @@ CaseResult result;result.config="pending";
     {
       Bundle base(h,bytes);
       hipStream_t timed_stream=nullptr;
-#ifdef HIPDNN_UT_PAGED_RUNTIME
-      std::unique_ptr<UtPagedRuntime,decltype(&utPagedRuntimeDestroy)> runtime_state(
-          runtime?utPagedRuntimeCreate():nullptr,&utPagedRuntimeDestroy);
-      if(runtime) {
-        timed_stream=static_cast<hipStream_t>(utPagedRuntimeStream(runtime_state.get()));
-        std::printf("RUNTIME_BOUNDARY wrapper=wrap_paged_attention_mrope_v3 profile=disabled gate=none consumer=stream-complete includes=mrope,cast,append,attention,metadata,selection,status,completion\n");
-      }
-#endif
       struct Cache {
         Buffer k,v;
         explicit Cache(const Host& h):k(h.kp.size()*2),v(h.vp.size()*2){k.upload(h.kp.data());v.upload(h.vp.data());}
@@ -576,30 +525,21 @@ CaseResult result;result.config="pending";
       try {
         Copies rotation{copies,working};
         auto launch=[&](int i){auto d=base.native();if(i){d.page.k_pool=caches[size_t(i-1)]->k.ptr();d.page.v_pool=caches[size_t(i-1)]->v.ptr();}
-#ifdef HIPDNN_UT_PAGED_RUNTIME
-          if(runtime)return utPagedMropeRuntimeCall(runtime_state.get(),d);
-#endif
           return hip_paged_attention_mrope_f16_configured_v1(nullptr,&d,base.workspace.ptr(),bytes,&selected,sizeof(selected));};
         auto validate=[&](){
           if(launch(0))throw std::runtime_error("Page candidate host rejection");check(hipDeviceSynchronize());
           auto raw=base.o.download();auto kp=base.kp.download(),vp=base.vp.download();int status=0;
-#ifdef HIPDNN_UT_PAGED_RUNTIME
-          if(runtime)status=utPagedRuntimeStatus(runtime_state.get());else
-#endif
           check(hipMemcpy(&status,base.workspace.ptr(),4,hipMemcpyDeviceToHost));
           if(status||!guards(raw,16)||!guards(base.workspace.download(),256)||!matches(base.positions.download(),h.positions.data(),h.positions.size()*8)||!matches(base.co.download(),h.co.data(),h.co.size()*4)||!matches(base.si.download(),h.si.data(),h.si.size()*4)||!matches(kp,h.expected_k.data(),h.expected_k.size()*2)||!matches(vp,h.expected_v.data(),h.expected_v.size()*2)||
              !matches(base.q.download(),h.q.data(),h.q.size()*4)||!matches(base.k.download(),h.k.data(),h.k.size()*4)||!matches(base.v.download(),h.v.data(),h.v.size()*2)||
              !matches(base.cum.download(),h.cum.data(),h.cum.size()*4)||!matches(base.past.download(),h.past.data(),h.past.size()*4)||!matches(base.table.download(),h.table.data(),h.table.size()*4))throw std::runtime_error("Page candidate storage/metadata check failed");
           double sum=0,norm=0;for(size_t i=0;i<h.reference.size();++i){__half x;std::memcpy(&x,raw.data()+16+2*i,2);double e=__half2float(x)-h.reference[i];sum+=e*e;norm+=double(h.reference[i])*h.reference[i];}
           double error=std::sqrt(sum/std::max(norm,1e-30));if(!(error<(kDecode?2e-2:2e-3)))throw std::runtime_error("Page candidate CPU reference FAIL");
-#ifdef HIPDNN_UT_PAGED_RUNTIME
-          if(runtime)utPagedRuntimeLogKey(shape.c_str());
-#endif
           return error;
         };
         auto measure=[&](const timing::RankOptions* options=nullptr){return timing::adaptiveRotatedMeanMs(timed_stream,rotation,launch,
-          flag,[&](const int* p){if(!runtime)hold_stream<<<1,1>>>(p);},warm,size_t(128)<<20,
-          runtime?"paged_mrope_runtime":"paged_mrope_attention", runtime?"wrap_paged_attention_mrope_v3":"hip_paged_attention_mrope_f16_configured_v1",timing::NoPreparation{},options);};
+          flag,[&](const int* p){hold_stream<<<1,1>>>(p);},warm,size_t(128)<<20,
+          "paged_mrope_attention", "hip_paged_attention_mrope_f16_configured_v1",timing::NoPreparation{},options);};
         if(rank_row){
 #ifndef HIPDNN_UT_RANK_PAGED_ADAPTER
           throw std::invalid_argument("UT rank: Page requires RANK=1 build");
@@ -612,20 +552,12 @@ CaseResult result;result.config="pending";
           measure(&options);result.config="rank:UT_RANK";result.time_ms=0;
 #endif
         }else{
-          if(online&&!runtime){
+          if(online){
             hipdnn_ep::PagedAttentionResult prepared;
             auto native=base.native();const int rc=hip_paged_attention_mrope_f16_prepare_v1(nullptr,&native,base.workspace.ptr(),bytes,&prepared.config,sizeof(prepared.config));prepared.source="autotune:mrope-production-prepare";
             if(rc)throw std::runtime_error("production Page preparation failed");
             selected=prepared.config;source=prepared.source;result.rel_l2=validate();
           }
-#ifdef HIPDNN_UT_PAGED_RUNTIME
-          if(runtime) {
-            result.rel_l2=validate();
-            if(hip_paged_attention_f16_last_config_v2(&selected,sizeof(selected)))
-              throw std::runtime_error("runtime actual config unavailable");
-            source=std::string("runtime:")+utPagedRuntimeSource();
-          }
-#endif
           result.config=source+":"+config_string(selected);std::printf("PAGED_CONFIG shape=%s config=%s boundary=complete\n",shape.c_str(),result.config.c_str());
           if(c.compare){
             auto chain=[&](int i){auto saved=base.desc;if(i){base.desc.k_pool=caches[size_t(i-1)]->k.ptr();base.desc.v_pool=caches[size_t(i-1)]->v.ptr();}int rc=base.unfused(selected,bytes);base.desc=saved;return rc;};
@@ -644,9 +576,6 @@ CaseResult result;result.config="pending";
           }else result.time_ms=measure();
         }
         int state=0;
-#ifdef HIPDNN_UT_PAGED_RUNTIME
-        if(runtime)state=utPagedRuntimeStatus(runtime_state.get());else
-#endif
         check(hipMemcpy(&state,base.workspace.ptr(),4,hipMemcpyDeviceToHost));if(state)throw std::runtime_error("timed entry metadata failure");
         check(hipDeviceSynchronize());check(hipHostFree(flag));flag=nullptr;
       }catch(...){if(flag){check(hipDeviceSynchronize());check(hipHostFree(flag));}throw;}
@@ -670,7 +599,10 @@ static void csv(const Case& c,const CaseResult& r){
   if(std::fclose(f))throw std::runtime_error("CSV close failed");
 }
 int main(int argc,char** argv){
-  try {bool single=false,list_cases=false;int coverage=3;Case c=parse_single(argc,argv,single,coverage,list_cases);if(single)validate_case(c);
+  try {const char* runtime_request=std::getenv("HIPDNN_UT_PAGED_RUNTIME");
+    if(runtime_request&&runtime_request[0]&&std::string(runtime_request)!="0")
+      throw std::invalid_argument("MRoPE+Page currently exposes native HIP APIs only; the production wrapper is deferred");
+    bool single=false,list_cases=false;int coverage=3;Case c=parse_single(argc,argv,single,coverage,list_cases);if(single)validate_case(c);
     const std::vector<Case> cases=single?std::vector<Case>{c}:build_cases(coverage);
     if(list_cases){for(const auto& test:cases){validate_case(test);std::printf("UT_CASE %s\n",timing::jsonString(describe_case(test)).c_str());}return 0;}
     if(timing::rankRequested()) {
@@ -678,7 +610,7 @@ int main(int argc,char** argv){
       throw std::invalid_argument("UT rank: Page requires RANK=1 build");
 #else
       const auto rows=timing::readRankRows(kLeaf);int failed=0;
-      for(const auto& row:rows){const auto test=rank_case(row.shape);timing::CaseScope scope(kLeaf,row.shape,runtime_enabled()?"wrap_paged_attention_mrope_v3":"hip_paged_attention_mrope_f16_configured_v1");
+      for(const auto& row:rows){const auto test=rank_case(row.shape);timing::CaseScope scope(kLeaf,row.shape,"hip_paged_attention_mrope_f16_configured_v1");
         if(std::getenv("HIPDNN_UT_RANK_CATALOG")){print_catalog(test);continue;}
         auto result=run_case(test,&row);failed+=!result.passed;
       }
@@ -686,7 +618,7 @@ int main(int argc,char** argv){
 #endif
     }
     std::printf("coverage=%d -> running %zu paged_attention cases; phase=%s; real Page lookup/online; shared ut-adaptive-v3\n",coverage,cases.size(),kDecode?"decode":"prefill");
-    int failed=0;for(const auto& test:cases){timing::CaseScope scope(kLeaf,describe_case(test),runtime_enabled()?"wrap_paged_attention_mrope_v3":"hip_paged_attention_mrope_f16_configured_v1");
+    int failed=0;for(const auto& test:cases){timing::CaseScope scope(kLeaf,describe_case(test),"hip_paged_attention_mrope_f16_configured_v1");
       try{auto result=run_case(test);csv(test,result);failed+=!result.passed;}catch(const std::exception& e){std::fprintf(stderr,"FAIL %s: %s\n",describe_case(test).c_str(),e.what());CaseResult failure;failure.config="declined";csv(test,failure);++failed;}}
     std::printf("%s (%d failing case(s))\n",failed?"SOME FAIL":"ALL PASS",failed);return failed?1:0;
   }catch(const std::exception& e){std::fprintf(stderr,"FAIL arguments: %s\n",e.what());return 2;}

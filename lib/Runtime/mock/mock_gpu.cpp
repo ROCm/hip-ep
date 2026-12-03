@@ -3583,21 +3583,3 @@ int wrap_swiglu_clamped(RuntimeState *state, void *gate, void *up, void *output,
              (long long)num_elements, (long long)data_type, alpha, beta, limit);
   return 0;
 }
-
-int wrap_paged_attention_mrope_v3(
-    RuntimeState *state, void *query, void *key, void *value, void *key_cache,
-    void *value_cache, void *cumulative_sequence_length, void *past_seqlens,
-    void *block_table, void *cos_cache, void *sin_cache, void *position_ids,
-    void *output, void *key_cache_out, void *value_cache_out, int64_t num_heads,
-    int64_t kv_num_heads, int64_t local_window_size, float scale,
-    int64_t num_tokens, int64_t query_dim1, int64_t batch, int64_t num_blocks,
-    int64_t block_size, int64_t head_size, int64_t max_blocks, int64_t cos_rows,
-    int64_t rotary_dim, int64_t section_t, int64_t section_h, int64_t section_w,
-    int64_t mrope_layout, float mrope_scale) {
-  MOCK_PRINT("[MOCK] wrap_paged_attention_mrope_v3 T=%lld H=%lld G=%lld D=%lld "
-             "R=%lld\n",
-             (long long)num_tokens, (long long)num_heads,
-             (long long)kv_num_heads, (long long)head_size,
-             (long long)rotary_dim);
-  return 0;
-}

@@ -77,23 +77,6 @@ int utPagedRuntimeCall(UtPagedRuntime *p, const hip_paged_attention_f16_desc &d,
 void utPagedRuntimeSetStatus(UtPagedRuntime *p, int status) {
   hipdnn_ep_state_set_error_flag(reinterpret_cast<RuntimeState *>(p), status);
 }
-int utPagedMropeRuntimeCall(UtPagedRuntime *p,
-    const hip_paged_attention_mrope_f16_desc &m, void *key_output, void *value_output) {
-  const auto &d = m.page;
-  const int rc = wrap_paged_attention_mrope_v3(
-      reinterpret_cast<RuntimeState *>(p), const_cast<float *>(m.q),
-      const_cast<float *>(m.k_new), const_cast<void *>(d.v_new), d.k_pool, d.v_pool,
-      const_cast<int32_t *>(d.cum), const_cast<int32_t *>(d.past_seqlens),
-      const_cast<int32_t *>(d.block_table), const_cast<float *>(m.cos_cache),
-      const_cast<float *>(m.sin_cache), const_cast<int64_t *>(m.position_ids), d.o,
-      key_output ? key_output : d.k_pool, value_output ? value_output : d.v_pool,
-      d.num_heads, d.kv_num_heads, d.local_window_size, d.scale, d.tokens,
-      int64_t(d.num_heads) * d.head_dim, d.batch, d.num_pages, d.page_size,
-      d.head_dim, d.table_columns, m.max_position, m.rotary_dim,
-      m.section_t, m.section_h, m.section_w, m.mrope_layout, m.rotary_scale);
-  if (!rc) checked(hipStreamSynchronize(p->stream));
-  return rc;
-}
 extern "C" void *hipdnn_ep_state_get_stream(RuntimeState *p) {
   return context(p)->stream;
 }
@@ -221,14 +204,6 @@ void utPagedRuntimeCheckCacheBindings(UtPagedRuntime *p, const hip_paged_attenti
     if (output) checked_desc.o = output;
     if (cold) checked_desc.scale = d.scale == 0.75f ? 0.875f : 0.75f;
     return utPagedRuntimeCall(p, checked_desc, key, value);
-  });
-}
-void utPagedRuntimeCheckCacheBindings(UtPagedRuntime *p, const hip_paged_attention_mrope_f16_desc &d, int expected) {
-  verifyCacheOutputs(p, d.page, expected, [&](void *key, void *value, void *output, bool cold) {
-    auto checked_desc = d;
-    if (output) checked_desc.page.o = output;
-    if (cold) checked_desc.page.scale = d.page.scale == 0.75f ? 0.875f : 0.75f;
-    return utPagedMropeRuntimeCall(p, checked_desc, key, value);
   });
 }
 

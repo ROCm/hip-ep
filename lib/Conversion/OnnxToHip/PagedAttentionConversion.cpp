@@ -9,10 +9,9 @@
 
 namespace mlir {
 namespace hip {
-bool isSupportedPagedAttentionVariant(Operation *op, bool fused) {
+static bool isSupportedPagedAttentionVariant(Operation *op) {
   const unsigned count = op->getNumOperands();
-  if (count < 8 || count > (fused ? 18u : 17u) || (fused && count != 18) ||
-      op->getNumResults() != 3)
+  if (count < 8 || count > 17 || op->getNumResults() != 3)
     return false;
   auto present = [&](unsigned i) {
     return i < count && !isa<NoneType>(op->getOperand(i).getType());
@@ -159,8 +158,7 @@ PagedAttentionToHip::matchAndRewrite(mlir::Operation *op,
     if (auto attr = op->getAttrOfType<mlir::IntegerAttr>(name))
       if (attr.getInt() != 0)
         return rewriter.notifyMatchFailure(
-            op,
-            "embedded rotary is unsupported; use the upstream MRoPE fusion");
+            op, "embedded rotary is unsupported; use separate upstream MRoPE");
   }
   mlir::Value keyCache = op->getOperand(3);
   mlir::Value valueCache = op->getOperand(4);

@@ -11,13 +11,13 @@ namespace mlir {
 namespace hip {
 namespace {
 
-template <typename PageOp, bool Mrope = false>
-struct PagedAttentionOpLowering : public ConvertOpToLLVMPattern<PageOp> {
-  using ConvertOpToLLVMPattern<PageOp>::ConvertOpToLLVMPattern;
-  using OpAdaptor = typename PageOp::Adaptor;
+struct PagedAttentionOpLowering
+    : public ConvertOpToLLVMPattern<PagedAttentionOp> {
+  using ConvertOpToLLVMPattern<PagedAttentionOp>::ConvertOpToLLVMPattern;
+  using OpAdaptor = PagedAttentionOp::Adaptor;
 
   LogicalResult
-  matchAndRewrite(PageOp op, OpAdaptor adaptor,
+  matchAndRewrite(PagedAttentionOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
     // Bufferization and view folding may expose strided DPS inputs. The
     // ordinary promotion pass normalizes them before pointer-ABI lowering;
@@ -32,8 +32,6 @@ struct PagedAttentionOpLowering : public ConvertOpToLLVMPattern<PageOp> {
         op.getCosCache(),     op.getSinCache(),
         op.getOutput(),       op.getKeyCacheOut(),
         op.getValueCacheOut()};
-    if constexpr (Mrope)
-      computeBuffers.push_back(op.getPositionIds());
     for (Value value : computeBuffers) {
       if (!value)
         continue;
@@ -44,7 +42,7 @@ struct PagedAttentionOpLowering : public ConvertOpToLLVMPattern<PageOp> {
     }
 
     Location loc = op.getLoc();
-    ModuleOp module = op->template getParentOfType<ModuleOp>();
+    ModuleOp module = op->getParentOfType<ModuleOp>();
     Type ptrType = this->getPtrType();
     Type i64Type = rewriter.getI64Type();
     Type i32Type = rewriter.getI32Type();
@@ -90,13 +88,8 @@ struct PagedAttentionOpLowering : public ConvertOpToLLVMPattern<PageOp> {
 
     Value numHeads = createI64Const(op.getNumHeads());
     Value kvNumHeads = createI64Const(op.getKvNumHeads());
-    int64_t rotary = 0, interleaved = 0;
-    if constexpr (!Mrope) {
-      rotary = op.getDoRotary();
-      interleaved = op.getRotaryInterleaved();
-    }
-    Value doRotary = createI64Const(rotary);
-    Value rotaryInterleaved = createI64Const(interleaved);
+    Value doRotary = createI64Const(op.getDoRotary());
+    Value rotaryInterleaved = createI64Const(op.getRotaryInterleaved());
     Value localWindowSize =
         createI64Const(op.getLocalWindowSizeAttr().getInt());
 
@@ -171,23 +164,6 @@ struct PagedAttentionOpLowering : public ConvertOpToLLVMPattern<PageOp> {
     equal(dim(op.getCumulativeSequenceLength(),
               adaptor.getCumulativeSequenceLength(), 0),
           LLVM::AddOp::create(rewriter, loc, batch, createI64Const(1)));
-    if constexpr (Mrope) {
-      auto positions = cast<MemRefType>(op.getPositionIds().getType());
-      equal(dim(op.getPositionIds(), adaptor.getPositionIds(),
-                positions.getRank() - 1),
-            numTokens);
-      equal(dim(op.getPositionIds(), adaptor.getPositionIds(), 0),
-            createI64Const(3));
-      if (positions.getRank() == 3)
-        equal(dim(op.getPositionIds(), adaptor.getPositionIds(), 1),
-              createI64Const(1));
-      equal(dim(op.getCosCache(), adaptor.getCosCache(), 0),
-            dim(op.getSinCache(), adaptor.getSinCache(), 0));
-      equal(dim(op.getCosCache(), adaptor.getCosCache(), 1),
-            createI64Const(op.getRotaryDim() / 2));
-      equal(dim(op.getSinCache(), adaptor.getSinCache(), 1),
-            createI64Const(op.getRotaryDim() / 2));
-    }
     numTokens = LLVM::SelectOp::create(rewriter, loc, valid, numTokens,
                                        createI64Const(-1));
 
@@ -229,49 +205,8 @@ struct PagedAttentionOpLowering : public ConvertOpToLLVMPattern<PageOp> {
         headSize,        maxBlocks,
     };
 
-    StringRef wrapper = kWrapPagedAttention;
-    if constexpr (Mrope) {
-      wrapper = "wrap_paged_attention_mrope_v3";
-      Value positions =
-          extractContiguousMemRefPtr(adaptor.getPositionIds(), rewriter, loc);
-      args = {statePtr,
-              queryPtr,
-              keyPtr,
-              valuePtr,
-              keyCachePtr,
-              valueCachePtr,
-              cumSeqPtr,
-              pastSeqlensPtr,
-              blockTablePtr,
-              cosPtr,
-              sinPtr,
-              positions,
-              outputPtr,
-              keyCacheOutPtr,
-              valueCacheOutPtr,
-              numHeads,
-              kvNumHeads,
-              localWindowSize,
-              scale,
-              numTokens,
-              queryDim1,
-              batch,
-              numBlocks,
-              blockSize,
-              headSize,
-              maxBlocks,
-              dim(op.getCosCache(), adaptor.getCosCache(), 0),
-              createI64Const(op.getRotaryDim())};
-      for (Attribute section : op.getMropeSection())
-        args.push_back(createI64Const(cast<IntegerAttr>(section).getInt()));
-      args.push_back(createI64Const(op.getMropeLayout()));
-      args.push_back(createF32Const(op.getMropeScale().convertToFloat()));
-      paramTypes.clear();
-      for (Value argument : args)
-        paramTypes.push_back(argument.getType());
-    }
-    FailureOr<LLVM::LLVMFuncOp> funcOp =
-        LLVM::lookupOrCreateFn(rewriter, module, wrapper, paramTypes, i32Type);
+    FailureOr<LLVM::LLVMFuncOp> funcOp = LLVM::lookupOrCreateFn(
+        rewriter, module, kWrapPagedAttention, paramTypes, i32Type);
     if (failed(funcOp))
       return failure();
     LLVM::CallOp::create(rewriter, loc, *funcOp, args);
@@ -284,9 +219,7 @@ struct PagedAttentionOpLowering : public ConvertOpToLLVMPattern<PageOp> {
 
 void populatePagedAttentionLoweringPatterns(const LLVMTypeConverter &converter,
                                             RewritePatternSet &patterns) {
-  patterns.add<PagedAttentionOpLowering<PagedAttentionOp>,
-               PagedAttentionOpLowering<PagedMropeAttentionOp, true>>(
-      converter);
+  patterns.add<PagedAttentionOpLowering>(converter);
 }
 
 } // namespace hip

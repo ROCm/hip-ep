@@ -76,18 +76,8 @@ $(BUILD_DIR)/rope.obj: ../../../../hip/rope_kernel.hip $(PUBLIC_HEADERS) | $(BUI
 $(BUILD_DIR)/cast.obj: ../../../../hip/cast_kernel.hip $(PUBLIC_HEADERS) | $(BUILD_DIR)
 	"$(HIPCC)" -c $(KERNEL_FLAGS) $(OFFLOAD) -I$(INCLUDE_DIR) $< -o $@
 INCLUDES := -I$(INCLUDE_DIR) -I$(AUTOTUNE_DIR) -I$(GEN_DIR) -I$(FLATBUFFERS_INC)
-RUNTIME_OBJS :=
-ifeq ($(RUNTIME),1)
-ifneq ($(COMPARE),0)
-$(error RUNTIME=1 requires COMPARE=0)
-endif
-TEST_DEFINES += -DHIPDNN_UT_PAGED_RUNTIME=1 -DHIPDNN_EP_RT_NO_EXPORT
-INCLUDES += -I../../../../../real -I../../../../.. -I../../../../../../../include
-RUNTIME_OBJS := $(BUILD_DIR)/runtime.obj $(BUILD_DIR)/runtime_adapter.obj
-$(BUILD_DIR)/runtime.obj: ../../../../../real/paged_attention.cpp $(PUBLIC_HEADERS) | $(BUILD_DIR)
-	"$(HIPCC)" -c $(CXXFLAGS) -x c++ -D__HIP_PLATFORM_AMD__=1 -I"$(HIP_SDK)/include" -DHIPDNN_EP_RT_NO_EXPORT $(INCLUDES) $< -o $@
-$(BUILD_DIR)/runtime_adapter.obj: ../../../common/paged_runtime_adapter.cpp $(COMMON_HEADERS) | $(BUILD_DIR)
-	"$(HIPCC)" -c $(CXXFLAGS) -x c++ -D__HIP_PLATFORM_AMD__=1 -I"$(HIP_SDK)/include" -DHIPDNN_EP_RT_NO_EXPORT $(INCLUDES) $< -o $@
+ifneq ($(RUNTIME),0)
+$(error MRoPE+Page exposes native HIP APIs only; the production wrapper is deferred)
 endif
 KERNEL_MODE := $(if $(filter autotune,$(MODE)),online,lookup)
 RESULTS_CSV ?= $(BUILD_DIR)/results.csv
@@ -122,7 +112,7 @@ $(KERNEL_OBJ): $(KERNEL_HIP) $(PUBLIC_HEADERS) $(AUTOTUNE_DIR)/paged_attention_r
 	"$(HIPCC)" -c $(KERNEL_FLAGS) $(OFFLOAD) -I$(INCLUDE_DIR) $< -o $@
 $(GQA_OBJ): $(GQA_HIP) ../../../../hip/gqa_kernel.hip $(PUBLIC_HEADERS) | $(BUILD_DIR)
 	"$(HIPCC)" -c $(KERNEL_FLAGS) $(OFFLOAD) -I$(INCLUDE_DIR) $< -o $@
-$(TARGET): $(TEST_OBJ) $(KERNEL_OBJ) $(GQA_OBJ) $(AUTOTUNE_OBJ) $(COMPARE_OBJ) $(RUNTIME_OBJS)
+$(TARGET): $(TEST_OBJ) $(KERNEL_OBJ) $(GQA_OBJ) $(AUTOTUNE_OBJ) $(COMPARE_OBJ)
 	"$(HIPCC)" $(OFFLOAD) $^ -o $@
 RUN = set "PATH=$(subst /,\,$(HIP_SDK))\bin;%PATH%" && set "HIPDNN_PAGED_ATTENTION_AUTOTUNE_MODE=$(KERNEL_MODE)" && set "HIPDNN_UT_TIMING=$(TIMING)" && set "HIPDNN_RESULTS_CSV=$(subst /,\,$(RESULTS_CSV))" && set "HIPDNN_RESULTS_ARCH=$(ARCH)" && set "HIPDNN_RESULTS_MODE=$(MODE)" && "$(subst /,\,$(TARGET))"
 test: $(TARGET)

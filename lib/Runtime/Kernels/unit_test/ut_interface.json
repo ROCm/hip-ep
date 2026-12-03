@@ -3684,7 +3684,7 @@
         {
           "name": "HIPDNN_UT_PAGED_RUNTIME",
           "default": "0",
-          "description": "1 with RUNTIME=1 uses the actual wrap_paged_attention_mrope_v3 compiled entry with a real stream, session error flag and scratch. Custom unpinned cases only; no rank/comparison. Includes consumer completion, validates distinct/aliased caches and prior errors. Native C3 remains the full native contract. Compiled ordinary Page has no embedded FP16 RoPE; use MRoPE fusion."
+          "description": "Only unset or 0 is supported in this HIP-native MRoPE leaf. Value 1 is explicitly rejected because the high-level MRoPE+Page wrapper is deferred. Native coverage, precision, custom inputs, external LUT input, ranking and refresh remain available."
         }
       ],
       "build_inputs": {
@@ -4095,7 +4095,7 @@
         {
           "name": "HIPDNN_UT_PAGED_RUNTIME",
           "default": "0",
-          "description": "1 with RUNTIME=1 uses the actual wrap_paged_attention_mrope_v3 compiled entry with a real stream, session error flag and scratch. Custom unpinned cases only; no rank/comparison. Includes consumer completion, validates distinct/aliased caches and prior errors. Native C3 remains the full native contract. Compiled ordinary Page has no embedded FP16 RoPE; use MRoPE fusion."
+          "description": "Only unset or 0 is supported in this HIP-native MRoPE leaf. Value 1 is explicitly rejected because the high-level MRoPE+Page wrapper is deferred. Native coverage, precision, custom inputs, external LUT input, ranking and refresh remain available."
         }
       ],
       "build_inputs": {
