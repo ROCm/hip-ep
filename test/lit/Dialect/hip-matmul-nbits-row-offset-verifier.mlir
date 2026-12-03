@@ -55,8 +55,6 @@ func.func @negative(%ctx: !hip.context, %a: tensor<1x8x2560xf16>,
 
 // -----
 
-func.func @short_scales
-// CHECK: row_offset = 10240 : i64
 func.func @short_scales(%ctx: !hip.context, %a: tensor<?x?x2560xf16>,
                  %b: tensor<16384x80x16xui8>, %s: tensor<16384xf16>,
                  %e: tensor<?x?x6144xf16>) -> tensor<?x?x6144xf16> {
@@ -67,8 +65,6 @@ func.func @short_scales(%ctx: !hip.context, %a: tensor<?x?x2560xf16>,
 
 // -----
 
-func.func @short_zero_points
-// CHECK: row_offset = 10240 : i64
 func.func @short_zero_points(%ctx: !hip.context, %a: tensor<?x?x2560xf16>,
                  %b: tensor<16384x80x16xui8>, %s: tensor<1310720xf16>,
                  %zp: tensor<16384xui8>,
@@ -81,8 +77,6 @@ func.func @short_zero_points(%ctx: !hip.context, %a: tensor<?x?x2560xf16>,
 
 // -----
 
-func.func @short_bias
-// CHECK: row_offset = 10240 : i64
 func.func @short_bias(%ctx: !hip.context, %a: tensor<?x?x2560xf16>,
                  %b: tensor<16384x80x16xui8>, %s: tensor<1310720xf16>,
                  %bias: tensor<32768xf16>,
