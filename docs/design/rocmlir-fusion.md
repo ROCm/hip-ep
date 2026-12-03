@@ -72,6 +72,13 @@ leading ops it keeps under split-K move.
 The pass runs first so that `hip-rocmlir-prepare-quant` splits a merged
 matmul_nbits like any other.
 
+A `hip.max` inside a kernel lowers to a maximum that returns a NaN operand,
+where the HIP elementwise kernel of `hip.max(x, +0)` gives +0 for a NaN `x`.
+A rewrite that stands for the HIP kernel's result must therefore run after
+the fusion, on the ops that are still HIP ops. `hip-fold-norm-epilogue` folds
+a Relu into `hip.group_norm` that way: it runs with `relu=false` before the
+fusion and with `relu` first in the tail.
+
 The fusion has two steps. The first step groups the pointwise ops into
 `hip.rocmlir_elementwise` modules without any anchor. The second step plans
 the kernel of every anchor on these modules, and then outlines the kernels.

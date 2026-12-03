@@ -8,6 +8,10 @@
 // (activation, alpha, residual), and that the fusion is refused when it would
 // change semantics.
 //
+// convert-onnx-to-hip folds the LeakyRelu and the Add. A Relu leaves it as
+// hip.max(norm, +0) (CHECK) and folds in hip-fold-norm-epilogue (FOLD), which
+// the pipeline runs for it after the rocMLIR fusion.
+//
 // Positive cases:
 // 1. Relu(InstanceNormalization)            -> activation 2, groups = C
 // 2. Add(InstanceNormalization, r)          -> residual r
@@ -32,6 +36,7 @@
 // ============================================================================
 
 // RUN: hip-mlir-opt --hip-add-context-arg --convert-onnx-to-hip %s | FileCheck %s
+// RUN: hip-mlir-opt --hip-add-context-arg --convert-onnx-to-hip --hip-fold-norm-epilogue %s | FileCheck %s --check-prefix=FOLD
 
 module {
   func.func @main_graph(%arg0: tensor<4xf32>) -> tensor<4xf32> {
@@ -47,17 +52,24 @@ module {
 
   // CHECK-LABEL: func.func @relu_instance_norm
   // CHECK-SAME: (%[[CTX:.*]]: !hip.context, %[[X:.*]]: tensor<1x8x16x16xf32>, %[[S:.*]]: tensor<8xf32>, %[[B:.*]]: tensor<8xf32>)
-  // CHECK-NOT: onnx.
-  // CHECK-NOT: hip.max
-  // CHECK-NOT: hip.instance_norm
-  // CHECK: %[[Y:.*]] = hip.group_norm(%[[CTX]]) ins(%[[X]], %[[S]], %[[B]] :
-  // CHECK-NOT: residual(
-  // CHECK-SAME: activation = 2 : i64
-  // CHECK-SAME: channels_last = 0 : i64
-  // CHECK-SAME: epsilon = 1.000000e-03 : f32
-  // CHECK-SAME: groups = 8 : i64
-  // CHECK-NOT: hip.max
+  // CHECK-NOT: hip.group_norm
+  // CHECK: %[[N:.*]] = hip.instance_norm(%[[CTX]]) ins(%[[X]], %[[S]], %[[B]] :
+  // CHECK: %[[Y:.*]] = hip.max(%[[CTX]]) ins(%[[N]], %{{.*}} :
+  // CHECK-NOT: hip.group_norm
   // CHECK: return %[[Y]]
+
+  // FOLD-LABEL: func.func @relu_instance_norm
+  // FOLD-SAME: (%[[CTX:.*]]: !hip.context, %[[X:.*]]: tensor<1x8x16x16xf32>, %[[S:.*]]: tensor<8xf32>, %[[B:.*]]: tensor<8xf32>)
+  // FOLD-NOT: hip.max
+  // FOLD-NOT: hip.instance_norm
+  // FOLD: %[[Y:.*]] = hip.group_norm(%[[CTX]]) ins(%[[X]], %[[S]], %[[B]] :
+  // FOLD-NOT: residual(
+  // FOLD-SAME: activation = 2 : i64
+  // FOLD-SAME: channels_last = 0 : i64
+  // FOLD-SAME: epsilon = 1.000000e-03 : f32
+  // FOLD-SAME: groups = 8 : i64
+  // FOLD-NOT: hip.max
+  // FOLD: return %[[Y]]
 
   // --- Case 2: Add(InstanceNormalization, r) ---
   func.func @add_instance_norm(%X: tensor<1x8x16x16xf32>, %S: tensor<8xf32>, %B: tensor<8xf32>, %R: tensor<1x8x16x16xf32>) -> tensor<1x8x16x16xf32> {
@@ -117,13 +129,23 @@ module {
   // CHECK-LABEL: func.func @relu_add_instance_norm
   // CHECK-SAME: %[[R:[^:]*]]: tensor<1x8x16x16xf32>)
   // CHECK-NOT: hip.add
-  // CHECK-NOT: hip.max
-  // CHECK: %[[Y:.*]] = hip.group_norm(%{{[^)]*}}) ins(
+  // CHECK: %[[N:.*]] = hip.group_norm(%{{[^)]*}}) ins(
   // CHECK-SAME: residual(%[[R]] : tensor<1x8x16x16xf32>)
-  // CHECK-SAME: activation = 2 : i64
+  // CHECK-NOT: activation
+  // CHECK: %[[Y:.*]] = hip.max(%{{[^)]*}}) ins(%[[N]],
   // CHECK-NOT: hip.add
-  // CHECK-NOT: hip.max
   // CHECK: return %[[Y]]
+
+  // FOLD-LABEL: func.func @relu_add_instance_norm
+  // FOLD-SAME: %[[R:[^:]*]]: tensor<1x8x16x16xf32>)
+  // FOLD-NOT: hip.add
+  // FOLD-NOT: hip.max
+  // FOLD: %[[Y:.*]] = hip.group_norm(%{{[^)]*}}) ins(
+  // FOLD-SAME: residual(%[[R]] : tensor<1x8x16x16xf32>)
+  // FOLD-SAME: activation = 2 : i64
+  // FOLD-NOT: hip.add
+  // FOLD-NOT: hip.max
+  // FOLD: return %[[Y]]
 
   // --- Case 6: Relu(com.microsoft GroupNorm, NHWC) ---
   func.func @relu_ms_group_norm(%X: tensor<1x4x4x8xf16>, %S: tensor<8xf16>, %B: tensor<8xf16>) -> tensor<1x4x4x8xf16> {
@@ -133,12 +155,19 @@ module {
   }
 
   // CHECK-LABEL: func.func @relu_ms_group_norm
-  // CHECK-NOT: hip.max
-  // CHECK: hip.group_norm(%{{[^)]*}}) ins(
-  // CHECK-SAME: activation = 2 : i64
+  // CHECK: %[[N:.*]] = hip.group_norm(%{{[^)]*}}) ins(
+  // CHECK-NOT: activation
   // CHECK-NOT: channels_last
   // CHECK-SAME: groups = 2 : i64
-  // CHECK-NOT: hip.max
+  // CHECK: hip.max(%{{[^)]*}}) ins(%[[N]],
+
+  // FOLD-LABEL: func.func @relu_ms_group_norm
+  // FOLD-NOT: hip.max
+  // FOLD: hip.group_norm(%{{[^)]*}}) ins(
+  // FOLD-SAME: activation = 2 : i64
+  // FOLD-NOT: channels_last
+  // FOLD-SAME: groups = 2 : i64
+  // FOLD-NOT: hip.max
 
   // --- Case 7: norm output with several users ---
   func.func @multi_use_norm(%X: tensor<1x8x16x16xf32>, %S: tensor<8xf32>, %B: tensor<8xf32>) -> (tensor<1x8x16x16xf32>, tensor<1x8x16x16xf32>) {
@@ -153,6 +182,13 @@ module {
   // CHECK: hip.max
   // CHECK-NOT: hip.group_norm
   // CHECK: return
+
+  // FOLD-LABEL: func.func @multi_use_norm
+  // FOLD-NOT: hip.group_norm
+  // FOLD: hip.instance_norm
+  // FOLD: hip.max
+  // FOLD-NOT: hip.group_norm
+  // FOLD: return
 
   // --- Case 8: broadcasting residual ---
   func.func @broadcast_residual(%X: tensor<1x8x16x16xf32>, %S: tensor<8xf32>, %B: tensor<8xf32>, %R: tensor<1x8x1x1xf32>) -> tensor<1x8x16x16xf32> {
@@ -192,6 +228,11 @@ module {
   // CHECK-SAME: activation = 1 : i64
   // CHECK: hip.max
 
+  // FOLD-LABEL: func.func @silu_group_norm
+  // FOLD: hip.group_norm
+  // FOLD-SAME: activation = 1 : i64
+  // FOLD: hip.max
+
   // --- Case 11: dynamic channel count ---
   func.func @dynamic_channels(%X: tensor<1x?x16x16xf32>, %S: tensor<?xf32>, %B: tensor<?xf32>) -> tensor<1x?x16x16xf32> {
     %n = "onnx.InstanceNormalization"(%X, %S, %B) {epsilon = 1.000000e-05 : f32} : (tensor<1x?x16x16xf32>, tensor<?xf32>, tensor<?xf32>) -> tensor<1x?x16x16xf32>
@@ -203,6 +244,11 @@ module {
   // CHECK-NOT: hip.group_norm
   // CHECK: hip.instance_norm
   // CHECK: hip.max
+
+  // FOLD-LABEL: func.func @dynamic_channels
+  // FOLD-NOT: hip.group_norm
+  // FOLD: hip.instance_norm
+  // FOLD: hip.max
 
   // --- Case 12: no channels ---
   // hip.group_norm needs at least one group.
@@ -218,6 +264,13 @@ module {
   // CHECK: hip.max
   // CHECK-NOT: hip.group_norm
   // CHECK: return
+
+  // FOLD-LABEL: func.func @zero_channels
+  // FOLD-NOT: hip.group_norm
+  // FOLD: hip.instance_norm
+  // FOLD: hip.max
+  // FOLD-NOT: hip.group_norm
+  // FOLD: return
 
   // --- Case 13: residual of the norm's dynamic type ---
   // [4, 8, H, W] and [1, 8, H, W] both have this type, so the types do not

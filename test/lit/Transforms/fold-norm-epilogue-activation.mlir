@@ -12,6 +12,10 @@
 // 2. f32 hip.leaky_relu, slope not an f32   -> activation 3 (hip.leaky_relu
 //    narrows the slope to f32 for f32 elements itself)
 // 3. f64 hip.leaky_relu, slope an f32 value -> activation 3
+// 8. hip.max(hip.instance_norm, +0)         -> activation 2, groups = C
+//
+// relu=false, which the pipeline sets before the rocMLIR fusion, leaves the
+// hip.max of cases 1 and 8 and still folds the hip.leaky_relu (NORELU).
 //
 // Negative cases:
 // 4. hip.max(+0, norm): returns a NaN or -0 norm, where hip.max(norm, +0)
@@ -22,6 +26,7 @@
 // ============================================================================
 
 // RUN: hip-mlir-opt --hip-fold-norm-epilogue %s | FileCheck %s
+// RUN: hip-mlir-opt --hip-fold-norm-epilogue="relu=false" %s | FileCheck %s --check-prefix=NORELU
 
 // --- Case 1: hip.max(norm, +0) ---
 func.func @relu(%ctx: !hip.context, %X: tensor<2x8x4x4xf32>, %S: tensor<8xf32>, %B: tensor<8xf32>) -> tensor<2x8x4x4xf32> {
@@ -40,6 +45,12 @@ func.func @relu(%ctx: !hip.context, %X: tensor<2x8x4x4xf32>, %S: tensor<8xf32>, 
 // CHECK-NOT: hip.max
 // CHECK: return %[[Y]]
 
+// NORELU-LABEL: func.func @relu
+// NORELU: %[[N:.*]] = hip.group_norm(
+// NORELU-NOT: activation
+// NORELU: %[[Y:.*]] = hip.max(%{{[^)]*}}) ins(%[[N]],
+// NORELU: return %[[Y]]
+
 // --- Case 2: f32 hip.leaky_relu whose f64 slope is not an f32 value ---
 func.func @leaky_relu_f32(%ctx: !hip.context, %X: tensor<2x8x4x4xf32>, %S: tensor<8xf32>, %B: tensor<8xf32>) -> tensor<2x8x4x4xf32> {
   %e0 = tensor.empty() : tensor<2x8x4x4xf32>
@@ -56,6 +67,12 @@ func.func @leaky_relu_f32(%ctx: !hip.context, %X: tensor<2x8x4x4xf32>, %S: tenso
 // CHECK-SAME: alpha = 3.000000e-01 : f32
 // CHECK-NOT: hip.leaky_relu
 // CHECK: return %[[Y]]
+
+// NORELU-LABEL: func.func @leaky_relu_f32
+// NORELU-NOT: hip.leaky_relu
+// NORELU: %[[Y:.*]] = hip.group_norm(
+// NORELU-SAME: activation = 3 : i64
+// NORELU: return %[[Y]]
 
 // --- Case 3: f64 hip.leaky_relu whose slope is an f32 value ---
 func.func @leaky_relu_f64(%ctx: !hip.context, %X: tensor<2x8x4x4xf64>, %S: tensor<8xf64>, %B: tensor<8xf64>) -> tensor<2x8x4x4xf64> {
@@ -136,3 +153,30 @@ func.func @leaky_relu_f64_default_slope(%ctx: !hip.context, %X: tensor<2x8x4x4xf
 // CHECK-NOT: activation
 // CHECK: %[[Y:.*]] = hip.leaky_relu(%{{[^)]*}}) ins(%[[N]] :
 // CHECK: return %[[Y]]
+
+// --- Case 8: hip.max(hip.instance_norm, +0) ---
+func.func @relu_instance_norm(%ctx: !hip.context, %X: tensor<2x8x4x4xf32>, %S: tensor<8xf32>, %B: tensor<8xf32>) -> tensor<2x8x4x4xf32> {
+  %e0 = tensor.empty() : tensor<2x8x4x4xf32>
+  %n = hip.instance_norm(%ctx) ins(%X, %S, %B : tensor<2x8x4x4xf32>, tensor<8xf32>, tensor<8xf32>) outs(%e0 : tensor<2x8x4x4xf32>) {epsilon = 1.000000e-03 : f32} : tensor<2x8x4x4xf32>
+  %zero = hip.constant {serialization_order = 0 : i64, value = dense<0.000000e+00> : tensor<f32>} : tensor<f32>
+  %e1 = tensor.empty() : tensor<2x8x4x4xf32>
+  %y = hip.max(%ctx) ins(%n, %zero : tensor<2x8x4x4xf32>, tensor<f32>) outs(%e1 : tensor<2x8x4x4xf32>) : tensor<2x8x4x4xf32>
+  return %y : tensor<2x8x4x4xf32>
+}
+
+// CHECK-LABEL: func.func @relu_instance_norm
+// CHECK-NOT: hip.instance_norm
+// CHECK-NOT: hip.max
+// CHECK: %[[Y:.*]] = hip.group_norm(
+// CHECK-SAME: activation = 2 : i64
+// CHECK-SAME: channels_last = 0 : i64
+// CHECK-SAME: epsilon = 1.000000e-03 : f32
+// CHECK-SAME: groups = 8 : i64
+// CHECK-NOT: hip.max
+// CHECK: return %[[Y]]
+
+// NORELU-LABEL: func.func @relu_instance_norm
+// NORELU-NOT: hip.group_norm
+// NORELU: %[[N:.*]] = hip.instance_norm(
+// NORELU: %[[Y:.*]] = hip.max(%{{[^)]*}}) ins(%[[N]],
+// NORELU: return %[[Y]]
