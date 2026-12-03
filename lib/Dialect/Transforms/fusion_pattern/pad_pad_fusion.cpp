@@ -67,7 +67,9 @@ struct PadAmounts {
 };
 
 /// The amounts of `pad`, from constant `pads` and `axes`, or from
-/// `static_lower_pads` and the extents of a static shape.
+/// `static_lower_pads` and the extents of a static shape. An absent or empty
+/// `axes` names every axis. A repeated axis is not resolved: the runtime
+/// keeps the pads of its last occurrence only.
 std::optional<PadAmounts> getPadAmounts(PadOp pad) {
   auto dataType = dyn_cast<RankedTensorType>(pad.getData().getType());
   auto resultType = dyn_cast<RankedTensorType>(pad->getResult(0).getType());
@@ -80,21 +82,22 @@ std::optional<PadAmounts> getPadAmounts(PadOp pad) {
   SmallVector<int64_t> pads;
   if (matchInlineInts(pad.getPads(), pads)) {
     SmallVector<int64_t> axes;
-    if (Value axesOperand = pad.getAxes()) {
+    if (Value axesOperand = pad.getAxes())
       if (!matchInlineInts(axesOperand, axes))
         return std::nullopt;
-    } else {
+    if (axes.empty())
       axes.assign(llvm::seq<int64_t>(0, rank).begin(),
                   llvm::seq<int64_t>(0, rank).end());
-    }
     if (pads.size() != 2 * axes.size())
       return std::nullopt;
+    SmallVector<bool> seen(rank, false);
     for (auto [slot, axis] : llvm::enumerate(axes)) {
       int64_t dim = axis < 0 ? axis + rank : axis;
-      if (dim < 0 || dim >= rank)
+      if (dim < 0 || dim >= rank || seen[dim])
         return std::nullopt;
-      amounts.begin[dim] += pads[slot];
-      amounts.end[dim] += pads[slot + axes.size()];
+      seen[dim] = true;
+      amounts.begin[dim] = pads[slot];
+      amounts.end[dim] = pads[slot + axes.size()];
     }
     return amounts;
   }
@@ -112,15 +115,16 @@ std::optional<PadAmounts> getPadAmounts(PadOp pad) {
 }
 
 /// The value a constant-mode `pad` fills with, or null when only the runtime
-/// knows it. A pad with no `constant_value` fills with zero.
+/// knows it. `static_constant_value` is the fill whenever it is present, with
+/// or without a `constant_value` operand; a pad with neither fills with zero.
 Attribute getFillValue(PadOp pad) {
   Type elementType =
       cast<RankedTensorType>(pad.getData().getType()).getElementType();
+  if (Attribute fill = pad.getStaticConstantValueAttr())
+    return fill;
   Value operand = pad.getConstantValue();
   if (!operand)
     return Builder(pad.getContext()).getZeroAttr(elementType);
-  if (Attribute fill = pad.getStaticConstantValueAttr())
-    return fill;
   DenseElementsAttr dense = getInlineConstant(operand);
   if (!dense || dense.getNumElements() != 1 ||
       dense.getElementType() != elementType)

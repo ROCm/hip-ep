@@ -144,6 +144,93 @@ func.func @different_fill_values(%ctx: !hip.context, %x: tensor<1x4xf32>,
   return %y : tensor<1x8xf32>
 }
 
+// KEEP: the inner pad fills with static_constant_value and has no fill
+// operand; the outer pad fills with zero.
+// CHECK-LABEL: func.func @attribute_only_fill_differs
+// CHECK: hip.pad
+// CHECK: hip.pad
+func.func @attribute_only_fill_differs(%ctx: !hip.context, %x: tensor<1x4xf32>)
+    -> tensor<1x8xf32> {
+  %pads0 = hip.constant {value = dense<[0, 1, 0, 1]> : tensor<4xi64>} : tensor<4xi64>
+  %e0 = tensor.empty() : tensor<1x6xf32>
+  %p = hip.pad(%ctx) ins(%x, %pads0 : tensor<1x4xf32>, tensor<4xi64>)
+      outs(%e0 : tensor<1x6xf32>)
+      {mode = "constant", static_constant_value = 1.5 : f32,
+       static_lower_pads = array<i64: 0, 1>} : tensor<1x6xf32>
+  %pads1 = hip.constant {value = dense<[0, 1, 0, 1]> : tensor<4xi64>} : tensor<4xi64>
+  %e1 = tensor.empty() : tensor<1x8xf32>
+  %y = hip.pad(%ctx) ins(%p, %pads1 : tensor<1x6xf32>, tensor<4xi64>)
+      outs(%e1 : tensor<1x8xf32>)
+      {mode = "constant", static_lower_pads = array<i64: 0, 1>} : tensor<1x8xf32>
+  return %y : tensor<1x8xf32>
+}
+
+// The same static_constant_value on both pads, with no fill operand: merged,
+// and the merged pad keeps the attribute.
+// CHECK-LABEL: func.func @attribute_only_fill_on_both
+// CHECK: %[[PADS:.*]] = hip.constant {value = dense<[0, 2, 0, 2]> : tensor<4xi64>} : tensor<4xi64>
+// CHECK: hip.pad(%{{.*}}) ins(%{{.*}}, %[[PADS]] : tensor<1x4xf32>, tensor<4xi64>) outs(%{{.*}} : tensor<1x8xf32>)
+// CHECK-SAME: static_constant_value = 1.500000e+00 : f32
+// CHECK-SAME: static_lower_pads = array<i64: 0, 2>
+// CHECK-NOT: hip.pad
+func.func @attribute_only_fill_on_both(%ctx: !hip.context, %x: tensor<1x4xf32>)
+    -> tensor<1x8xf32> {
+  %pads0 = hip.constant {value = dense<[0, 1, 0, 1]> : tensor<4xi64>} : tensor<4xi64>
+  %e0 = tensor.empty() : tensor<1x6xf32>
+  %p = hip.pad(%ctx) ins(%x, %pads0 : tensor<1x4xf32>, tensor<4xi64>)
+      outs(%e0 : tensor<1x6xf32>)
+      {mode = "constant", static_constant_value = 1.5 : f32,
+       static_lower_pads = array<i64: 0, 1>} : tensor<1x6xf32>
+  %pads1 = hip.constant {value = dense<[0, 1, 0, 1]> : tensor<4xi64>} : tensor<4xi64>
+  %e1 = tensor.empty() : tensor<1x8xf32>
+  %y = hip.pad(%ctx) ins(%p, %pads1 : tensor<1x6xf32>, tensor<4xi64>)
+      outs(%e1 : tensor<1x8xf32>)
+      {mode = "constant", static_constant_value = 1.5 : f32,
+       static_lower_pads = array<i64: 0, 1>} : tensor<1x8xf32>
+  return %y : tensor<1x8xf32>
+}
+
+// An empty `axes` names every axis, like an absent one.
+// CHECK-LABEL: func.func @empty_axes
+// CHECK: %[[PADS:.*]] = hip.constant {value = dense<[0, 2, 0, 2]> : tensor<4xi64>} : tensor<4xi64>
+// CHECK: hip.pad(%{{.*}}) ins(%{{.*}}, %[[PADS]] : tensor<1x4xf32>, tensor<4xi64>) outs(%{{.*}} : tensor<1x8xf32>)
+// CHECK-NOT: hip.pad
+func.func @empty_axes(%ctx: !hip.context, %x: tensor<1x4xf32>)
+    -> tensor<1x8xf32> {
+  %pads0 = hip.constant {value = dense<[0, 1, 0, 1]> : tensor<4xi64>} : tensor<4xi64>
+  %e0 = tensor.empty() : tensor<1x6xf32>
+  %p = hip.pad(%ctx) ins(%x, %pads0 : tensor<1x4xf32>, tensor<4xi64>)
+      outs(%e0 : tensor<1x6xf32>) {mode = "constant"} : tensor<1x6xf32>
+  %pads1 = hip.constant {value = dense<[0, 1, 0, 1]> : tensor<4xi64>} : tensor<4xi64>
+  %axes1 = hip.constant {value = dense<[]> : tensor<0xi64>} : tensor<0xi64>
+  %e1 = tensor.empty() : tensor<1x8xf32>
+  %y = hip.pad(%ctx) ins(%p, %pads1 : tensor<1x6xf32>, tensor<4xi64>)
+      axes(%axes1 : tensor<0xi64>)
+      outs(%e1 : tensor<1x8xf32>) {mode = "constant"} : tensor<1x8xf32>
+  return %y : tensor<1x8xf32>
+}
+
+// KEEP: an axis named twice. The runtime pads it with its last entry only, so
+// the entries must not be added up.
+// CHECK-LABEL: func.func @repeated_axis
+// CHECK: hip.pad
+// CHECK: hip.pad
+func.func @repeated_axis(%ctx: !hip.context, %x: tensor<?x4xf32>,
+                         %e0: tensor<?x4xf32>, %e1: tensor<?x6xf32>)
+    -> tensor<?x6xf32> {
+  %pads0 = hip.constant {value = dense<[1, 2, 1, 1]> : tensor<4xi64>} : tensor<4xi64>
+  %axes0 = hip.constant {value = dense<[0, 0]> : tensor<2xi64>} : tensor<2xi64>
+  %p = hip.pad(%ctx) ins(%x, %pads0 : tensor<?x4xf32>, tensor<4xi64>)
+      axes(%axes0 : tensor<2xi64>)
+      outs(%e0 : tensor<?x4xf32>) {mode = "constant"} : tensor<?x4xf32>
+  %pads1 = hip.constant {value = dense<[1, 1]> : tensor<2xi64>} : tensor<2xi64>
+  %axes1 = hip.constant {value = dense<[1]> : tensor<1xi64>} : tensor<1xi64>
+  %y = hip.pad(%ctx) ins(%p, %pads1 : tensor<?x4xf32>, tensor<2xi64>)
+      axes(%axes1 : tensor<1xi64>)
+      outs(%e1 : tensor<?x6xf32>) {mode = "constant"} : tensor<?x6xf32>
+  return %y : tensor<?x6xf32>
+}
+
 // KEEP: a reflect pad reads the border of its own input.
 // CHECK-LABEL: func.func @reflect_mode
 // CHECK: hip.pad
