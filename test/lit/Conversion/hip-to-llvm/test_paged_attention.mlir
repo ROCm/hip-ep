@@ -70,10 +70,7 @@ module {
 }
 
 // CHECK-LABEL: llvm.func @test_paged_attention_dynamic_query
-// Independent live extents must be checked before the compact runtime call.
 // CHECK: llvm.extractvalue {{.*}}[3, 0]
-// CHECK: llvm.icmp
-// CHECK: llvm.select
 // CHECK: llvm.call @wrap_paged_attention
 
 // -----

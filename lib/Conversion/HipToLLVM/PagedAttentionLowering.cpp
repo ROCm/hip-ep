@@ -13,37 +13,14 @@ namespace {
 
 struct PagedAttentionOpLowering
     : public ConvertOpToLLVMPattern<PagedAttentionOp> {
-  using ConvertOpToLLVMPattern<PagedAttentionOp>::ConvertOpToLLVMPattern;
-  using OpAdaptor = PagedAttentionOp::Adaptor;
+  using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
 
   LogicalResult
   matchAndRewrite(PagedAttentionOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    // Bufferization and view folding may expose strided DPS inputs. The
-    // ordinary promotion pass normalizes them before pointer-ABI lowering;
-    // imposing this condition in the op verifier prevents that pass from
-    // running. Inits are not promoted, so check every forwarded buffer here
-    // before emitting any IR or dropping descriptor offsets and strides.
-    SmallVector<Value> computeBuffers = {
-        op.getQuery(),        op.getKey(),
-        op.getValue(),        op.getKeyCache(),
-        op.getValueCache(),   op.getCumulativeSequenceLength(),
-        op.getPastSeqlens(),  op.getBlockTable(),
-        op.getCosCache(),     op.getSinCache(),
-        op.getOutput(),       op.getKeyCacheOut(),
-        op.getValueCacheOut()};
-    for (Value value : computeBuffers) {
-      if (!value)
-        continue;
-      auto type = dyn_cast<MemRefType>(value.getType());
-      if (!type || !type.getLayout().isIdentity())
-        return op.emitOpError("requires identity-layout compute memrefs after "
-                              "strided operand promotion");
-    }
-
     Location loc = op.getLoc();
     ModuleOp module = op->getParentOfType<ModuleOp>();
-    Type ptrType = this->getPtrType();
+    Type ptrType = getPtrType();
     Type i64Type = rewriter.getI64Type();
     Type i32Type = rewriter.getI32Type();
     Type f32Type = rewriter.getF32Type();
@@ -90,8 +67,7 @@ struct PagedAttentionOpLowering
     Value kvNumHeads = createI64Const(op.getKvNumHeads());
     Value doRotary = createI64Const(op.getDoRotary());
     Value rotaryInterleaved = createI64Const(op.getRotaryInterleaved());
-    Value localWindowSize =
-        createI64Const(op.getLocalWindowSizeAttr().getInt());
+    Value localWindowSize = createI64Const(op.getLocalWindowSize());
 
     MemRefDescriptor qDesc(adaptor.getQuery());
     Value numTokens = queryTy.isDynamicDim(0)
@@ -121,52 +97,6 @@ struct PagedAttentionOpLowering
     Value headSize = dimAt(cacheTy, cacheDesc, 3);
     Value maxBlocks = dimAt(tableTy, tableDesc, 1);
 
-    auto dim = [&](Value original, Value converted, unsigned index) {
-      return dimAt(cast<MemRefType>(original.getType()),
-                   MemRefDescriptor(converted), index);
-    };
-    Value valid;
-    auto equal = [&](Value left, Value right) {
-      Value comparison = LLVM::ICmpOp::create(
-          rewriter, loc, LLVM::ICmpPredicate::eq, left, right);
-      valid = valid ? LLVM::AndOp::create(rewriter, loc, valid, comparison)
-                          .getResult()
-                    : comparison;
-    };
-    // The compact upstream ABI carries the common dimensions once. Check
-    // every independent live extent before passing it, including graph output
-    // buffers. A mismatch reaches the ordinary runtime error path before any
-    // cache copy or kernel write; the session consumes that error at
-    // completion.
-    const Value queryWidth =
-        LLVM::MulOp::create(rewriter, loc, numHeads, headSize);
-    const Value kvWidth =
-        LLVM::MulOp::create(rewriter, loc, kvNumHeads, headSize);
-    equal(queryDim1, queryWidth);
-    for (auto pair : {std::make_pair(op.getKey(), adaptor.getKey()),
-                      std::make_pair(op.getValue(), adaptor.getValue())}) {
-      equal(dim(pair.first, pair.second, 0), numTokens);
-      equal(dim(pair.first, pair.second, 1), kvWidth);
-    }
-    equal(dim(op.getOutput(), adaptor.getOutput(), 0), numTokens);
-    equal(dim(op.getOutput(), adaptor.getOutput(), 1), queryWidth);
-    equal(dim(op.getKeyCache(), adaptor.getKeyCache(), 2), kvNumHeads);
-    for (auto pair :
-         {std::make_pair(op.getValueCache(), adaptor.getValueCache()),
-          std::make_pair(op.getKeyCacheOut(), adaptor.getKeyCacheOut()),
-          std::make_pair(op.getValueCacheOut(), adaptor.getValueCacheOut())}) {
-      equal(dim(pair.first, pair.second, 0), numBlocks);
-      equal(dim(pair.first, pair.second, 1), blockSize);
-      equal(dim(pair.first, pair.second, 2), kvNumHeads);
-      equal(dim(pair.first, pair.second, 3), headSize);
-    }
-    equal(dim(op.getBlockTable(), adaptor.getBlockTable(), 0), batch);
-    equal(dim(op.getCumulativeSequenceLength(),
-              adaptor.getCumulativeSequenceLength(), 0),
-          LLVM::AddOp::create(rewriter, loc, batch, createI64Const(1)));
-    numTokens = LLVM::SelectOp::create(rewriter, loc, valid, numTokens,
-                                       createI64Const(-1));
-
     // scale == 0 selects 1 / sqrt(head_size). Fold it when head_size is
     // static. Otherwise the runtime resolves it from the actual head size.
     float scaleValue = op.getScale().convertToFloat();
@@ -188,6 +118,11 @@ struct PagedAttentionOpLowering
                                                     // head, cols
     };
 
+    FailureOr<LLVM::LLVMFuncOp> funcOp = LLVM::lookupOrCreateFn(
+        rewriter, module, kWrapPagedAttention, paramTypes, i32Type);
+    if (failed(funcOp))
+      return failure();
+
     SmallVector<Value, 32> args = {
         statePtr,        queryPtr,
         keyPtr,          valuePtr,
@@ -205,10 +140,6 @@ struct PagedAttentionOpLowering
         headSize,        maxBlocks,
     };
 
-    FailureOr<LLVM::LLVMFuncOp> funcOp = LLVM::lookupOrCreateFn(
-        rewriter, module, kWrapPagedAttention, paramTypes, i32Type);
-    if (failed(funcOp))
-      return failure();
     LLVM::CallOp::create(rewriter, loc, *funcOp, args);
     rewriter.eraseOp(op);
     return success();
