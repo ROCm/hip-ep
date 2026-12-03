@@ -657,6 +657,13 @@ void hipdnn_ep_tensor_free_input(RuntimeState *state, TensorBuffer *buffer);
 // Called by generated code after compute, before free_input.
 int hipdnn_ep_stream_sync(RuntimeState *state);
 
+// Host temporaries in generated graphs with early exits. The caller owns a
+// null-initialized head slot; free accepts only pointers from this allocator.
+void *hipdnn_ep_graph_host_alloc(void **head, size_t bytes);
+void hipdnn_ep_graph_host_free(void *ptr);
+// Drain work that may still use the host buffers, then clear the list.
+void hipdnn_ep_graph_host_cleanup(RuntimeState *state, void **head);
+
 // Per-operator profiling state accessor (OpProfileState*, gated on
 // HIPDNN_EP_PERF)
 void *hipdnn_ep_state_get_op_profile(RuntimeState *state);
