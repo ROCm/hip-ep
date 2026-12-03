@@ -1,0 +1,482 @@
+{
+  "state": "cpu_export_verified_not_oga_qualified",
+  "model": "amd/Llama-3.1-8B-Instruct-awq-g128-int4-onnx-directml",
+  "revision": "adcb28bae3b6e517849539595785e1d5d542a2a0",
+  "layers": [
+    12,
+    17,
+    18,
+    19,
+    23,
+    26,
+    28,
+    29
+  ],
+  "release_manifest_sha256": "b3f9a7bf35f635ad20d1a9c64c682afa1623a8ae6dd6e8b58acfe86b061010df",
+  "release_files": {
+    ".gitattributes": {
+      "bytes": 1571,
+      "sha256": "7b600ca34eea57d976488b49707c112538889830d801df5d60c3058e2950d6ec"
+    },
+    "README.md": {
+      "bytes": 8950,
+      "sha256": "eba7a56934e6ffdf60bad86434d477d924a501a26edd5753d38e7c7e5e0c8712"
+    },
+    "genai_config.json": {
+      "bytes": 1740,
+      "sha256": "525fbf2f9549d97a84cec91a02c8c0ce9dc0750eada969129ed6937a17579bd1"
+    },
+    "model.onnx": {
+      "bytes": 283683,
+      "sha256": "8e03c3c9c745c2bbc0a292030c2950df2e618cdc2c59740250fd61c030e396f2"
+    },
+    "model.onnx.data": {
+      "bytes": 4954349568,
+      "sha256": "718a638e370578c708684d831bbd475ff6f1a3397b508eabbf3bac7fabadbba2"
+    },
+    "special_tokens_map.json": {
+      "bytes": 296,
+      "sha256": "6f38c73729248f6c127296386e3cdde96e254636cc58b4169d3fd32328d9a8ec"
+    },
+    "tokenizer.json": {
+      "bytes": 9085657,
+      "sha256": "79e3e522635f3171300913bb421464a87de6222182a0570b9b2ccba2a964b2b4"
+    },
+    "tokenizer_config.json": {
+      "bytes": 55351,
+      "sha256": "177c7b61e616fecb84c17ce0591acb92c6c4d60e9ac5ababfb940ff23bbcd424"
+    }
+  },
+  "derivative_graph_sha256": "bcc1d18fdf148b5205962d27fc98418e30198f054cb1d8a0eba13cdace8e4b7e",
+  "derivative_config_sha256": "fea5ca0d6423cdb9b7508881783d3d059b5f42fab200d3eff0fbd808adb5053a",
+  "selector_data_sha256": "0553742801b4aa2bd380b558b3d7dd971433f38077ba722aa8a4010aa1c6abc0",
+  "selector_asset": {
+    "repo_id": "rajeevp/llama-3.1-8b-qsa-8-selectors",
+    "revision": "89ecc3f405116f1113b8bd798acd261d84c2dfe9",
+    "filename": "selectors.safetensors",
+    "sha256": "3fbd660bb39c7ec6b53e78bba159673658b35e138ccce441af76e70e8cb1cd78",
+    "metadata_sha256": {
+      "selector_config.json": "60beb5189ec0c0a59ca75036c67b16391338a38247a93691337eeb30a20ee630",
+      "provenance.json": "63d5a2b9720cbe9079ca8bc5e5f5794db7bb3e3775d2ec84753e3c46f8f1e163",
+      "LICENSE": "bf2eac60b81e5c5f779fc3b4849d3bfacfd63f97f3eb68b44e9c6868c5801712",
+      "NOTICE": "b44b10a4cdd2439cffc97817474158b055873d3d487078ebafe39252a95c14b7"
+    },
+    "historical_export_identity_sha256": "42127f2abbdf0735eec3e1f793cc1c2b9d336715e1de05e6e280d8da756719e4",
+    "tensor_count": 24
+  },
+  "selector_tensors": {
+    "selectors.12.projection.weight": {
+      "offset": 33554432,
+      "bytes": 5242880,
+      "sha256": "43d259469645a946818d9f98c838e2001c0f841869d2f4c5a350b4f02c9e32d1",
+      "shape": [
+        640,
+        4096
+      ],
+      "dtype": "BFLOAT16"
+    },
+    "selectors.12.q_norm.weight": {
+      "offset": 38797312,
+      "bytes": 256,
+      "sha256": "3587883ea9f4218355a432d7d1ce3094d374855a29b584cc3c8286303d342664",
+      "shape": [
+        128
+      ],
+      "dtype": "BFLOAT16"
+    },
+    "selectors.12.k_norm.weight": {
+      "offset": 38797568,
+      "bytes": 256,
+      "sha256": "12df4403ff3eaa5c92d27287dbf697e0d23c2fb459bf10e8d5a622473a5cad11",
+      "shape": [
+        128
+      ],
+      "dtype": "BFLOAT16"
+    },
+    "selectors.17.projection.weight": {
+      "offset": 38797824,
+      "bytes": 5242880,
+      "sha256": "b06864d1a732fe5295b6f59186629eb7cc4c10549f29c09553cc0de2a0587df9",
+      "shape": [
+        640,
+        4096
+      ],
+      "dtype": "BFLOAT16"
+    },
+    "selectors.17.q_norm.weight": {
+      "offset": 44040704,
+      "bytes": 256,
+      "sha256": "e56ac67340dfa6de567cbae2a7ad33f506c2d16de4f686ee012a70105fe2cb32",
+      "shape": [
+        128
+      ],
+      "dtype": "BFLOAT16"
+    },
+    "selectors.17.k_norm.weight": {
+      "offset": 44040960,
+      "bytes": 256,
+      "sha256": "dfbe007a48ae444c23d2706a8fe5b142656363fc9ac8c00db0391cc40e159fdb",
+      "shape": [
+        128
+      ],
+      "dtype": "BFLOAT16"
+    },
+    "selectors.18.projection.weight": {
+      "offset": 44041216,
+      "bytes": 5242880,
+      "sha256": "02a8cc1294a3d26cda257c976a28aa83c3faa296f42e4c26b7cfccc80a6d9eaa",
+      "shape": [
+        640,
+        4096
+      ],
+      "dtype": "BFLOAT16"
+    },
+    "selectors.18.q_norm.weight": {
+      "offset": 49284096,
+      "bytes": 256,
+      "sha256": "6cef42896abc0908b3b4ab70a3fd9c590ba6c7612ac16418295cadaafcdceb5c",
+      "shape": [
+        128
+      ],
+      "dtype": "BFLOAT16"
+    },
+    "selectors.18.k_norm.weight": {
+      "offset": 49284352,
+      "bytes": 256,
+      "sha256": "567d88f5dee0aaf12d64fc2f33e35771c8027d283350d5c5ecf411e2a8214b56",
+      "shape": [
+        128
+      ],
+      "dtype": "BFLOAT16"
+    },
+    "selectors.19.projection.weight": {
+      "offset": 49284608,
+      "bytes": 5242880,
+      "sha256": "9bd4f1d1d8b8cf051bff573f03d2bfa9338dfca0e40d166688e89b351b150606",
+      "shape": [
+        640,
+        4096
+      ],
+      "dtype": "BFLOAT16"
+    },
+    "selectors.19.q_norm.weight": {
+      "offset": 54527488,
+      "bytes": 256,
+      "sha256": "187fa557c5edc098e3a80718771f0248b4feb8d3fa114fb046c4f2681abd3148",
+      "shape": [
+        128
+      ],
+      "dtype": "BFLOAT16"
+    },
+    "selectors.19.k_norm.weight": {
+      "offset": 54527744,
+      "bytes": 256,
+      "sha256": "92bea6b751ea09fb0259b7f5fd39ec32c776179e094a0dcee2982e1f90ccc4bf",
+      "shape": [
+        128
+      ],
+      "dtype": "BFLOAT16"
+    },
+    "selectors.23.projection.weight": {
+      "offset": 54528000,
+      "bytes": 5242880,
+      "sha256": "b7a3734aa847ecd44f359b47dfab66e3f5f7ffd7be80f4ba061ec34500dbb117",
+      "shape": [
+        640,
+        4096
+      ],
+      "dtype": "BFLOAT16"
+    },
+    "selectors.23.q_norm.weight": {
+      "offset": 59770880,
+      "bytes": 256,
+      "sha256": "28bb3c54a59727565e23fa8c8c6139ff338c5358987c1dabb475fa3fed842e9b",
+      "shape": [
+        128
+      ],
+      "dtype": "BFLOAT16"
+    },
+    "selectors.23.k_norm.weight": {
+      "offset": 59771136,
+      "bytes": 256,
+      "sha256": "922f07f5a9e8ed2ec240e351dc35b6f361b31894e7b36bf3b419cec9d867a4bf",
+      "shape": [
+        128
+      ],
+      "dtype": "BFLOAT16"
+    },
+    "selectors.26.projection.weight": {
+      "offset": 59771392,
+      "bytes": 5242880,
+      "sha256": "822b0726d5810c9d191e4ca69527f33a8469d24622935c15ba15da7b2523aa91",
+      "shape": [
+        640,
+        4096
+      ],
+      "dtype": "BFLOAT16"
+    },
+    "selectors.26.q_norm.weight": {
+      "offset": 65014272,
+      "bytes": 256,
+      "sha256": "041657580c89c9df79021ab98119b3f34ae17b3ee032ca85a246965f071d6203",
+      "shape": [
+        128
+      ],
+      "dtype": "BFLOAT16"
+    },
+    "selectors.26.k_norm.weight": {
+      "offset": 65014528,
+      "bytes": 256,
+      "sha256": "0f6d2f18bc732fac43385ea5d9f7193f3897464bb66c9b51e9b53f51e5436242",
+      "shape": [
+        128
+      ],
+      "dtype": "BFLOAT16"
+    },
+    "selectors.28.projection.weight": {
+      "offset": 65014784,
+      "bytes": 5242880,
+      "sha256": "063e7d1494eb196bfa10fb8d686b353a1be7c85f452cd98e9293eea3fb142b1c",
+      "shape": [
+        640,
+        4096
+      ],
+      "dtype": "BFLOAT16"
+    },
+    "selectors.28.q_norm.weight": {
+      "offset": 70257664,
+      "bytes": 256,
+      "sha256": "1031bf71b4cb90edacb3364d9ced79c6b1e59b8090e2d7aca26ec44d275dc091",
+      "shape": [
+        128
+      ],
+      "dtype": "BFLOAT16"
+    },
+    "selectors.28.k_norm.weight": {
+      "offset": 70257920,
+      "bytes": 256,
+      "sha256": "8d5e531227008835f55d60c53804962d14618deb9b17e5086a2334e3c4809017",
+      "shape": [
+        128
+      ],
+      "dtype": "BFLOAT16"
+    },
+    "selectors.29.projection.weight": {
+      "offset": 70258176,
+      "bytes": 5242880,
+      "sha256": "46f3ac8c421e46237d32fb94f9a6ccbc4eb79a6bb1f1d197c3a912c09ad4d342",
+      "shape": [
+        640,
+        4096
+      ],
+      "dtype": "BFLOAT16"
+    },
+    "selectors.29.q_norm.weight": {
+      "offset": 75501056,
+      "bytes": 256,
+      "sha256": "2a82efebbcda64567ff7217a195737f4635e6266d615dc01621207dc72f03200",
+      "shape": [
+        128
+      ],
+      "dtype": "BFLOAT16"
+    },
+    "selectors.29.k_norm.weight": {
+      "offset": 75501312,
+      "bytes": 256,
+      "sha256": "b4b3b31535b3e3b9228d3275a6270f6d0920113473ff081f8b7f0b7c70d916a2",
+      "shape": [
+        128
+      ],
+      "dtype": "BFLOAT16"
+    }
+  },
+  "selector_rope_tables": {
+    "cos_cache": {
+      "source_dtype": "FLOAT16",
+      "source_shape": [
+        131072,
+        64
+      ],
+      "source_prefix_sha256": "0bf7fe74b571239def3704814e8fe114646e7cfba427bc44929901f8bb6754a7",
+      "conversion": "Lossless FP16-to-FP32 promotion of first 65536 native table rows for selectors only; ordinary Q/K rotary graph/tables unchanged",
+      "offset": 0,
+      "bytes": 16777216,
+      "sha256": "0fb4138662b40dc1e1bbb889fbee2c4b72026b71dfd6a77674401945cb740884",
+      "shape": [
+        65536,
+        64
+      ],
+      "dtype": "FLOAT"
+    },
+    "sin_cache": {
+      "source_dtype": "FLOAT16",
+      "source_shape": [
+        131072,
+        64
+      ],
+      "source_prefix_sha256": "bac17c65ee17e251cc4d021e9f3145484727ff617c7566950125b2d6ee1d7777",
+      "conversion": "Lossless FP16-to-FP32 promotion of first 65536 native table rows for selectors only; ordinary Q/K rotary graph/tables unchanged",
+      "offset": 16777216,
+      "bytes": 16777216,
+      "sha256": "da306a582337f876453afc2fbe2d6a48bbc6a53762270fc7f066c62813a694f2",
+      "shape": [
+        65536,
+        64
+      ],
+      "dtype": "FLOAT"
+    }
+  },
+  "boundaries": {
+    "12": {
+      "native_inputs": [
+        "/model/layers.12/attn/q_rotary/RotaryEmbedding/output_0",
+        "/model/layers.12/attn/k_rotary/RotaryEmbedding/output_0",
+        "/model/layers.12/attn/v_proj/MatMul/output_0",
+        "past_key_values.12.key",
+        "past_key_values.12.value",
+        "/model/attn_mask_reformat/attn_mask_subgraph/Sub/Cast/output_0",
+        "/model/attn_mask_reformat/attn_mask_subgraph/Gather/Cast/output_0"
+      ],
+      "hidden": "/model/layers.12/input_layernorm/output_0",
+      "outputs": [
+        "/model/layers.12/attn/GroupQueryAttention/output_0",
+        "present.12.key",
+        "present.12.value"
+      ],
+      "original_node_sha256": "7225f96c79e7d5a57600fe75c8690d71988f766048f4478019504d8b2c23ab6a"
+    },
+    "17": {
+      "native_inputs": [
+        "/model/layers.17/attn/q_rotary/RotaryEmbedding/output_0",
+        "/model/layers.17/attn/k_rotary/RotaryEmbedding/output_0",
+        "/model/layers.17/attn/v_proj/MatMul/output_0",
+        "past_key_values.17.key",
+        "past_key_values.17.value",
+        "/model/attn_mask_reformat/attn_mask_subgraph/Sub/Cast/output_0",
+        "/model/attn_mask_reformat/attn_mask_subgraph/Gather/Cast/output_0"
+      ],
+      "hidden": "/model/layers.17/input_layernorm/output_0",
+      "outputs": [
+        "/model/layers.17/attn/GroupQueryAttention/output_0",
+        "present.17.key",
+        "present.17.value"
+      ],
+      "original_node_sha256": "9f09a6df03501ca732597a6d01db31a1c8514e38f6e7e65821665c6e1d87a0a0"
+    },
+    "18": {
+      "native_inputs": [
+        "/model/layers.18/attn/q_rotary/RotaryEmbedding/output_0",
+        "/model/layers.18/attn/k_rotary/RotaryEmbedding/output_0",
+        "/model/layers.18/attn/v_proj/MatMul/output_0",
+        "past_key_values.18.key",
+        "past_key_values.18.value",
+        "/model/attn_mask_reformat/attn_mask_subgraph/Sub/Cast/output_0",
+        "/model/attn_mask_reformat/attn_mask_subgraph/Gather/Cast/output_0"
+      ],
+      "hidden": "/model/layers.18/input_layernorm/output_0",
+      "outputs": [
+        "/model/layers.18/attn/GroupQueryAttention/output_0",
+        "present.18.key",
+        "present.18.value"
+      ],
+      "original_node_sha256": "1fa9ca7fabff62b811cf3adc1a568af9d8f7bcc384cf85c67ed0943a343e9262"
+    },
+    "19": {
+      "native_inputs": [
+        "/model/layers.19/attn/q_rotary/RotaryEmbedding/output_0",
+        "/model/layers.19/attn/k_rotary/RotaryEmbedding/output_0",
+        "/model/layers.19/attn/v_proj/MatMul/output_0",
+        "past_key_values.19.key",
+        "past_key_values.19.value",
+        "/model/attn_mask_reformat/attn_mask_subgraph/Sub/Cast/output_0",
+        "/model/attn_mask_reformat/attn_mask_subgraph/Gather/Cast/output_0"
+      ],
+      "hidden": "/model/layers.19/input_layernorm/output_0",
+      "outputs": [
+        "/model/layers.19/attn/GroupQueryAttention/output_0",
+        "present.19.key",
+        "present.19.value"
+      ],
+      "original_node_sha256": "a76cc5b5469fecb4f9975743a5795015e71e06500f88338e9ffd101dde1a9b19"
+    },
+    "23": {
+      "native_inputs": [
+        "/model/layers.23/attn/q_rotary/RotaryEmbedding/output_0",
+        "/model/layers.23/attn/k_rotary/RotaryEmbedding/output_0",
+        "/model/layers.23/attn/v_proj/MatMul/output_0",
+        "past_key_values.23.key",
+        "past_key_values.23.value",
+        "/model/attn_mask_reformat/attn_mask_subgraph/Sub/Cast/output_0",
+        "/model/attn_mask_reformat/attn_mask_subgraph/Gather/Cast/output_0"
+      ],
+      "hidden": "/model/layers.23/input_layernorm/output_0",
+      "outputs": [
+        "/model/layers.23/attn/GroupQueryAttention/output_0",
+        "present.23.key",
+        "present.23.value"
+      ],
+      "original_node_sha256": "9c2d216b13ae1add7bc9f92ddcc35d0d55be66b68409c50bc7627cab3e2dbbd0"
+    },
+    "26": {
+      "native_inputs": [
+        "/model/layers.26/attn/q_rotary/RotaryEmbedding/output_0",
+        "/model/layers.26/attn/k_rotary/RotaryEmbedding/output_0",
+        "/model/layers.26/attn/v_proj/MatMul/output_0",
+        "past_key_values.26.key",
+        "past_key_values.26.value",
+        "/model/attn_mask_reformat/attn_mask_subgraph/Sub/Cast/output_0",
+        "/model/attn_mask_reformat/attn_mask_subgraph/Gather/Cast/output_0"
+      ],
+      "hidden": "/model/layers.26/input_layernorm/output_0",
+      "outputs": [
+        "/model/layers.26/attn/GroupQueryAttention/output_0",
+        "present.26.key",
+        "present.26.value"
+      ],
+      "original_node_sha256": "581cce40a93ae55045cfa91ccd75cbe3f1357362f7616d87225adca1250e9a49"
+    },
+    "28": {
+      "native_inputs": [
+        "/model/layers.28/attn/q_rotary/RotaryEmbedding/output_0",
+        "/model/layers.28/attn/k_rotary/RotaryEmbedding/output_0",
+        "/model/layers.28/attn/v_proj/MatMul/output_0",
+        "past_key_values.28.key",
+        "past_key_values.28.value",
+        "/model/attn_mask_reformat/attn_mask_subgraph/Sub/Cast/output_0",
+        "/model/attn_mask_reformat/attn_mask_subgraph/Gather/Cast/output_0"
+      ],
+      "hidden": "/model/layers.28/input_layernorm/output_0",
+      "outputs": [
+        "/model/layers.28/attn/GroupQueryAttention/output_0",
+        "present.28.key",
+        "present.28.value"
+      ],
+      "original_node_sha256": "c9d76f873a8e01997463e198af7f2b5cf74bc5110c143fb262546ba4fe0ca5e0"
+    },
+    "29": {
+      "native_inputs": [
+        "/model/layers.29/attn/q_rotary/RotaryEmbedding/output_0",
+        "/model/layers.29/attn/k_rotary/RotaryEmbedding/output_0",
+        "/model/layers.29/attn/v_proj/MatMul/output_0",
+        "past_key_values.29.key",
+        "past_key_values.29.value",
+        "/model/attn_mask_reformat/attn_mask_subgraph/Sub/Cast/output_0",
+        "/model/attn_mask_reformat/attn_mask_subgraph/Gather/Cast/output_0"
+      ],
+      "hidden": "/model/layers.29/input_layernorm/output_0",
+      "outputs": [
+        "/model/layers.29/attn/GroupQueryAttention/output_0",
+        "present.29.key",
+        "present.29.value"
+      ],
+      "original_node_sha256": "b8515f4daaddf3dea0619d5afca6523e7c5a67013f69942cbbddf75506680dcc"
+    }
+  },
+  "backbone_initializers_unchanged": true,
+  "non_selected_nodes_unchanged": true,
+  "ordinary_graph_inputs_outputs_unchanged": true,
+  "selector_cache_owner": "Native GenAI IndexerCache per Generator",
+  "genai_qsa_patch_required": false,
+  "training_updates": 0,
+  "exporter_sha256": "3e773f1cf673738441606844f1354999816c65af32c3fa9f5ab76eda84d50b47"
+}

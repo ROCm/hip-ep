@@ -1,0 +1,30 @@
+{
+  "state": "complete",
+  "raw_rows": "C:\\Users\\rajeevp\\claude-projects\\hip-ep\\_local\\llama-qsa\\performance\\paired-20261130\\16384\\requests.jsonl",
+  "raw_rows_sha256": "bd9612661ccd192c3f8bb4b2e6239cea7f5835560ddb59159bc99a4cce4b71af",
+  "aggregation_script_sha256": "05e7d5541b63abfd2b7d87181857d15d00e610ffbacc82d8ba5dd613cfb20097",
+  "variants": {
+    "Original": {
+      "requests": 3,
+      "prefix_tokens": 16384,
+      "decode_tokens": 64,
+      "prefill_seconds_median": 13.02981550002005,
+      "decode_seconds_median": 2.5985596999526024,
+      "prefill_tps": 1257.4237908414582,
+      "decode_tps": 24.629028150158472
+    },
+    "Eight": {
+      "requests": 3,
+      "prefix_tokens": 16384,
+      "decode_tokens": 64,
+      "prefill_seconds_median": 17.796319500019308,
+      "decode_seconds_median": 2.501066399971023,
+      "prefill_tps": 920.6397985820734,
+      "decode_tps": 25.589084720318297
+    },
+    "speedup": {
+      "prefill": 0.7321634959411643,
+      "decode": 1.0389806923889382
+    }
+  }
+}

@@ -37,6 +37,9 @@ add_library(OnnxToHip STATIC
   RotaryEmbeddingConversion.cpp
   OnnxRotaryEmbeddingConversion.cpp
   GqaConversion.cpp
+  QsaGqaConversion.cpp
+  QwenQsaGqaConversion.cpp
+  LlamaQsaGqaConversion.cpp
   MultiHeadAttentionConversion.cpp
   AttentionConversion.cpp
   OnnxAttentionConversion.cpp

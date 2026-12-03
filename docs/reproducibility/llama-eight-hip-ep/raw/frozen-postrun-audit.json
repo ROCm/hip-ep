@@ -1,0 +1,115 @@
+{
+  "state": "passed",
+  "official_shards_unchanged": {
+    "model-00001-of-00004.safetensors": "2b1879f356aed350030bb40eb45ad362c89d9891096f79a3ab323d3ba5607668",
+    "model-00002-of-00004.safetensors": "09d433f650646834a83c580877bd60c6d1f88f7755305c12576b5c7058f9af15",
+    "model-00003-of-00004.safetensors": "fc1cdddd6bfa91128d6e94ee73d0ce62bfcdb7af29e978ddcab30c66ae9ea7fa",
+    "model-00004-of-00004.safetensors": "92ecfe1a2414458b4821ac8c13cf8cb70aed66b5eea8dc5ad9eeb4ff309d6d7b"
+  },
+  "official_metadata_verified": {
+    "config.json": {
+      "sha256": "29e4c210b0d6ac178b16b2a255a568bdb23b581e50ca1ef6a6d071dd85704e6e",
+      "official_git_blob_id": "0bb6fd75b3ad2fe988565929f329945262c2814e"
+    },
+    "generation_config.json": {
+      "sha256": "189fb0c0d7fd8a527db217c0a60a0e013f0394cd8800f9697a666a9e75e5f7fd",
+      "official_git_blob_id": "cc7276afd599de091142c6ed3005faf8a74aa257"
+    },
+    "model.safetensors.index.json": {
+      "sha256": "146776fce3f6db1103aa6f249e65ee5544c5923ce6f971b092eee79aa6e5d37b",
+      "official_git_blob_id": "0fd8120f1c6acddc268ebc2583058efaf699a771"
+    },
+    "special_tokens_map.json": {
+      "sha256": "6f38c73729248f6c127296386e3cdde96e254636cc58b4169d3fd32328d9a8ec",
+      "official_git_blob_id": "02ee80b6196926a5ad790a004d9efd6ab1ba6542"
+    },
+    "tokenizer.json": {
+      "sha256": "79e3e522635f3171300913bb421464a87de6222182a0570b9b2ccba2a964b2b4",
+      "official_git_blob_id": "5cc5f00a5b203e90a27a3bd60d1ec393b07971e8"
+    },
+    "tokenizer_config.json": {
+      "sha256": "177c7b61e616fecb84c17ce0591acb92c6c4d60e9ac5ababfb940ff23bbcd424",
+      "official_git_blob_id": "db88166e2bc4c799fd5d1ae643b75e84d03ee70e"
+    }
+  },
+  "backbone_data_sha256": "fdb42130b19b1226416cef5710538ead3a56c5c8c05997c8d2bee01da59233b2",
+  "native_graph_sha256": {
+    "Original": "f5ad5d9b44c52496ab6f62c22735bddc7b2de07da485de4da3e4f8f10b626ab4",
+    "Eight": "2ce586dac20352bf6fc19e2e20cee137b1b54b03a140d267e4c0bd669b824e4d"
+  },
+  "selector_tensor_sha256": {
+    "selectors.12.projection.weight": "43d259469645a946818d9f98c838e2001c0f841869d2f4c5a350b4f02c9e32d1",
+    "selectors.12.q_norm.weight": "3587883ea9f4218355a432d7d1ce3094d374855a29b584cc3c8286303d342664",
+    "selectors.12.k_norm.weight": "12df4403ff3eaa5c92d27287dbf697e0d23c2fb459bf10e8d5a622473a5cad11",
+    "selectors.17.projection.weight": "b06864d1a732fe5295b6f59186629eb7cc4c10549f29c09553cc0de2a0587df9",
+    "selectors.17.q_norm.weight": "e56ac67340dfa6de567cbae2a7ad33f506c2d16de4f686ee012a70105fe2cb32",
+    "selectors.17.k_norm.weight": "dfbe007a48ae444c23d2706a8fe5b142656363fc9ac8c00db0391cc40e159fdb",
+    "selectors.18.projection.weight": "02a8cc1294a3d26cda257c976a28aa83c3faa296f42e4c26b7cfccc80a6d9eaa",
+    "selectors.18.q_norm.weight": "6cef42896abc0908b3b4ab70a3fd9c590ba6c7612ac16418295cadaafcdceb5c",
+    "selectors.18.k_norm.weight": "567d88f5dee0aaf12d64fc2f33e35771c8027d283350d5c5ecf411e2a8214b56",
+    "selectors.19.projection.weight": "9bd4f1d1d8b8cf051bff573f03d2bfa9338dfca0e40d166688e89b351b150606",
+    "selectors.19.q_norm.weight": "187fa557c5edc098e3a80718771f0248b4feb8d3fa114fb046c4f2681abd3148",
+    "selectors.19.k_norm.weight": "92bea6b751ea09fb0259b7f5fd39ec32c776179e094a0dcee2982e1f90ccc4bf",
+    "selectors.23.projection.weight": "b7a3734aa847ecd44f359b47dfab66e3f5f7ffd7be80f4ba061ec34500dbb117",
+    "selectors.23.q_norm.weight": "28bb3c54a59727565e23fa8c8c6139ff338c5358987c1dabb475fa3fed842e9b",
+    "selectors.23.k_norm.weight": "922f07f5a9e8ed2ec240e351dc35b6f361b31894e7b36bf3b419cec9d867a4bf",
+    "selectors.26.projection.weight": "822b0726d5810c9d191e4ca69527f33a8469d24622935c15ba15da7b2523aa91",
+    "selectors.26.q_norm.weight": "041657580c89c9df79021ab98119b3f34ae17b3ee032ca85a246965f071d6203",
+    "selectors.26.k_norm.weight": "0f6d2f18bc732fac43385ea5d9f7193f3897464bb66c9b51e9b53f51e5436242",
+    "selectors.28.projection.weight": "063e7d1494eb196bfa10fb8d686b353a1be7c85f452cd98e9293eea3fb142b1c",
+    "selectors.28.q_norm.weight": "1031bf71b4cb90edacb3364d9ced79c6b1e59b8090e2d7aca26ec44d275dc091",
+    "selectors.28.k_norm.weight": "8d5e531227008835f55d60c53804962d14618deb9b17e5086a2334e3c4809017",
+    "selectors.29.projection.weight": "46f3ac8c421e46237d32fb94f9a6ccbc4eb79a6bb1f1d197c3a912c09ad4d342",
+    "selectors.29.q_norm.weight": "2a82efebbcda64567ff7217a195737f4635e6266d615dc01621207dc72f03200",
+    "selectors.29.k_norm.weight": "b4b3b31535b3e3b9228d3275a6270f6d0920113473ff081f8b7f0b7c70d916a2"
+  },
+  "unchanged_native_projections": 224,
+  "compiled_native_source_sha256": {
+    "backend-mlir-compiler/custom-op-schema/schema_only_custom_op.cpp": "91e334e9c9e7084fb10006a56fa30bc161dd92a6ba600da7b8c978ae43915d64",
+    "include/hip/Dialect/IR/HipBufferize.h": "2f6443fef93b654c83505eee436e0aef14159245eba23e686fad401cd26435b6",
+    "include/hip/Dialect/IR/HipOps.td": "b4287150e6322da76967cf768c30ce4da2d4f0e55309207e4f333dc66a5cf710",
+    "lib/Conversion/HipToLLVM/CMakeLists.txt": "baa7df053ee40fd0b1e6b21fabd8eb6dc583f617ded0ba77685d92f93a1544a0",
+    "lib/Conversion/HipToLLVM/HipToLLVM.cpp": "615ba54cade89fdeb39eabf9df7f6c6ab17e5608bfa3f0c269fef435b3bae322",
+    "lib/Conversion/HipToLLVM/HipToLLVMUtils.h": "e9776a045d4aa110e9922412115b321cf1febb589ea3d3ef674c93f5efff66d6",
+    "lib/Conversion/OnnxToHip/CMakeLists.txt": "828941d842f1ce55d2539843047f2bc6d478143a6703bf428f68ed52bd07a744",
+    "lib/Conversion/OnnxToHip/OnnxToHip.cpp": "4130149e39ed9108bb700547d080d2b8d25cb73c840e7c300c592a44d32f72c4",
+    "lib/Conversion/OnnxToHip/OnnxToHipUtils.h": "209e80e66f2a3522b522ad47b337e75a503b4fe821aefa6d0feded854c07e426",
+    "lib/Dialect/IR/HipDialect.cpp": "a05717529eae1ff91e837ed1fdc1f8ec6f1a049cc7fed7cb8acaa3cd4207d434",
+    "lib/Runtime/CMakeLists.txt": "9d47f7a9e7bca9d6fae8e14cf9e397de080c413b0dba78a35399171b389254aa",
+    "lib/Runtime/Kernels/CMakeLists.txt": "56aed383b50f3422602feee087145bbfa0b89c887d75a2cc03fe84232fe76104",
+    "lib/Runtime/mock/mock_gpu.cpp": "c6b029f2ea3d8793fcf7552968f728a4c6ac5b9c47873e123f1015d963e3208c",
+    "lib/Runtime/mock/op_state_stubs.cpp": "eb922069d08b11045de61b154dcb579bad1382a46650bf52286511382626f35d",
+    "lib/Runtime/real/gqa.cpp": "596a17b44439abe117189325cf0486296c37ae2c9d8fc20d48e6c43bcd93b2aa",
+    "lib/Conversion/HipToLLVM/LlamaQsaGqaLowering.cpp": "2e0065902e8e0f1c3d389c652dc68558975e56aa8fb2f07023ca4815599ea042",
+    "lib/Conversion/OnnxToHip/LlamaQsaGqaConversion.cpp": "bde16de98057061738a79ebf41d0347ae181186c49d8d1365e349d1b479fdcf1",
+    "lib/Runtime/Kernels/hip/qsa/llama_qsa_kernels.hip.in": "404ab0478b5089ba217fd25a9cf37d805262a5afe534326ae325492cddc58911",
+    "lib/Runtime/Kernels/hip/qsa/llama_qsa_port.hip": "fdb249d10dab22c344415e1444f0299a3dc8cb0c89b3d300fc8274176aa7fd1a",
+    "lib/Runtime/Kernels/include/hip_llama_qsa.h": "cedfe503d29764d813d71765938d40562677afb9c8f0a27245483c0356bfc27f",
+    "lib/Runtime/real/llama_qsa_gqa.cpp": "63a236ea35c2925afb11d52e5e05bc0679ba925a29da716cd37d099472bb8a8e"
+  },
+  "installed_runtime_postrun_sha256": {
+    "bin/custom_kernels_gfx1151.dll": "e648d5f2a31eaebb6ad131a7f93399f33f8b3162882f92f8f80356be69563123",
+    "bin/hip-compiler.exe": "96af39acdacf45a378b67a12789d0ac46dda5f5e081eafa3d9a70c117ca5fbcf",
+    "bin/hip-inspect.exe": "4ad1d7ae08f8c938d1c4f9991094a34d651921a2d74f3e60fec08e869469c2bc",
+    "bin/hip-mlir-opt.exe": "1c77439c7f5bcc82d5057ba9077b1d83e886434b91b101a0527606a67b8e71e1",
+    "bin/hip-onnx-runner.exe": "92fb0b0be4929f9a6e969816a7d001947dd033f7047ee859cdce91b967d738eb",
+    "bin/hip-test.exe": "295f005b2dfcce6238dd3ae6d0a8b6e23d8c151e85e7fa76313e0bd76ee03ca5",
+    "bin/hipgpu.dll": "b0fdee9b3e4c789225c3194a4f13827cf512739c8732fd61d0134c5b7b283c4d",
+    "bin/morphizen_config.json": "a560e6506fa68523695821c65ba57bc19169c8b54ad7a69694e3ef5d136eb9cd"
+  },
+  "selector_asset": {
+    "repo_id": "rajeevp/llama-3.1-8b-qsa-8-selectors",
+    "revision": "89ecc3f405116f1113b8bd798acd261d84c2dfe9",
+    "filename": "selectors.safetensors",
+    "sha256": "3fbd660bb39c7ec6b53e78bba159673658b35e138ccce441af76e70e8cb1cd78",
+    "metadata_sha256": {
+      "selector_config.json": "60beb5189ec0c0a59ca75036c67b16391338a38247a93691337eeb30a20ee630",
+      "provenance.json": "63d5a2b9720cbe9079ca8bc5e5f5794db7bb3e3775d2ec84753e3c46f8f1e163",
+      "LICENSE": "bf2eac60b81e5c5f779fc3b4849d3bfacfd63f97f3eb68b44e9c6868c5801712",
+      "NOTICE": "b44b10a4cdd2439cffc97817474158b055873d3d487078ebafe39252a95c14b7"
+    },
+    "historical_export_identity_sha256": "42127f2abbdf0735eec3e1f793cc1c2b9d336715e1de05e6e280d8da756719e4",
+    "tensor_count": 24
+  },
+  "training_updates": 0
+}

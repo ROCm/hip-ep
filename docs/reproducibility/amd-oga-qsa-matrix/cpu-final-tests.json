@@ -1,0 +1,18 @@
+{
+  "state": "passed",
+  "command": [
+    "C:\\Users\\rajeevp\\claude-projects\\hip-ep\\_local\\qwen-oga-current-main\\venv\\Scripts\\python.exe",
+    "-m",
+    "pytest",
+    "-q",
+    "-p",
+    "no:cacheprovider",
+    "--basetemp",
+    "C:\\Users\\rajeevp\\claude-projects\\hip-ep\\_local\\qsa-four-config-campaign\\cpu-audit-temp-1796217863",
+    "test/python/test_qwen_oga_qsa_driver.py",
+    "test/python/test_native_oga_matrix_report.py"
+  ],
+  "returncode": 0,
+  "tests": 16,
+  "log_sha256": "3ec180606a6af1f7401788db2146fc2b4b483544349afb6d2468acd839ef6dfc"
+}

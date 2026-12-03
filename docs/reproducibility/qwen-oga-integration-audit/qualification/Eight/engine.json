@@ -1,0 +1,85 @@
+{
+  "state": "loaded_not_qualified",
+  "variant": "Eight",
+  "execution_stack": "native_oga_amd_release",
+  "model": "amd/Qwen3.8-27B_gpuep_1.0_gpu_128",
+  "revision": "9b37cf56a001720ba7ce98ff80ea651b02e5931b",
+  "graph_sha256": "edf391358bc77a57728c3a1d99c41bae48cd236184596be8c9d126a02a873ba8",
+  "export_receipt_sha256": "56b844ad7d074e70f104d767a743048579412a7b23896538d2ba89ccbdd1ac7c",
+  "runtime_config_sha256": "064fc79a2e0d507a3446ab13bf1a5c4c8886766e46b56382f7d681765bba6472",
+  "capacity": 8192,
+  "native_oga_execution_attempted": true,
+  "native_oga_qualified": false,
+  "native_cache_owner": "GenAI Generator",
+  "genai_version": "0.19.0",
+  "genai_module": "C:\\Users\\rajeevp\\claude-projects\\hip-ep-turboquant\\install\\genai019_ci131\\onnxruntime_genai\\__init__.py",
+  "genai_source_commit": "d01b2441a72d4e3223415b9b08474c6e65fbc028",
+  "genai_qsa_patch_applied": false,
+  "genai_python_package_sha256": {
+    "D3D12Core.dll": "8a23d826b25b4329522ff451cb52b7f2b34d7f2913cfeb878371ce8bd765fe2d",
+    "non_generative.py": "95677b8bb7d0c9805548aedf81f7e414a636dfa733dd65d4790b59d9c777fe8f",
+    "onnxruntime-genai.dll": "ab44632bcc61ad4b666159b6c10ef6612ec91d3443d98235de694edb6ba58f05",
+    "onnxruntime_genai.cp313-win_amd64.pyd": "324a63f808464193c9d84fdcccc8522e14e89d041e0f605e14471cf23f261f49",
+    "_dll_directory.py": "31bfd0adc0bda873cef42955946cb851b23d6a9c7c1669a9e89c09288dca5449",
+    "__init__.py": "918ebd4d628bf71a027e50aadab98168bf59c57fec63a69c6364e07a44bf3905"
+  },
+  "memory_scope": "Live requested HIP device plus mapped-host allocation bytes through the measured EP DLL's hipMalloc/hipHostMalloc/hipFree/hipHostFree imports, including retained EP pools. Excludes runtime/BLAS-internal allocations outside these imports, CPU interpreter, rounding and WDDM physical residency.",
+  "memory_counter_sha256": "69aeed09a70357512dff02fcbe197b2dd9c0fa43c9ed868467ef6ce0f07ac8fe",
+  "memory_counter_hooks": 4,
+  "system": {
+    "platform": "Windows-11-10.0.26200-SP0",
+    "python": "3.13.13 | packaged by conda-forge | (main, Apr  8 2026, 01:56:49) [MSC v.1944 64 bit (AMD64)]",
+    "numpy": "2.5.5"
+  },
+  "source_sha256": {
+    "audit_packet.py": "b5ac7a677dcd101a715953b5b53ac9b97d1ee21b9aae11e224029f23f5e63282",
+    "capture_build.py": "c50fe21c32259aad5b77037657d92ff91f95da6ef72bfd6cbcf52b6c9e977700",
+    "engine.py": "37012ea85d29d4293629912c6dbcd351f9e45075cfa48c2a8e46e89e86946616",
+    "prepare.py": "a517a4fdc2af87fe76d70c8faac2717bdbb4b27e9bf90dbad64bf8e0a9497fa4",
+    "prepare_prompts.py": "942e9e7114e728ca3f500c97221bac386cd6dce82447ddb856235bcfb361db56",
+    "protocol.py": "5a7f5711407828a2a12157f33608ffbda0688101609e72ae6d32cf7dbaa06793",
+    "qualify.py": "200e2aaaf67b4a82b00df2f58b552afb7f5f84886b131415f36db78908d49563",
+    "report.py": "2cfb849532be9d33e4d3c0df44706c9291ce73948e464d7bc7d5018c72d63015",
+    "run.py": "e97447e2dda572017a6ac17b8a81cc1d5ea98f5e4e83aa48120ac05a6678cb4f",
+    "validate_append.py": "7127ec46130bd19468fbf455e5d168e018dba45f29a259681b5cfa74fe0830a8",
+    "worker.py": "0f79c763df6af2b29ff9928c4309c96c4e4985f214dfc5aea337b77d47d3641f"
+  },
+  "source_head": "953c0194afb9d0fc979e85854fdaee513d9acb7e",
+  "environment": {
+    "AMDGPU_EP_PATH": "C:\\Users\\rajeevp\\claude-projects\\hip-ep\\_local\\qwen-oga-qsa\\install\\bin\\hipgpu.dll",
+    "HIPDNN_EP_DEBUG": "0",
+    "HIPDNN_EP_PERF": "0",
+    "HIPDNN_EP_STRICT": "1",
+    "HIPDNN_EP_USE_RING_ATTENTION": "0",
+    "OMP_NUM_THREADS": "2",
+    "OPENBLAS_NUM_THREADS": "2"
+  },
+  "power": {
+    "ac": 1,
+    "battery_percent": 89
+  },
+  "actual_hip_runtime_version": 71526333,
+  "gpu": {
+    "device": 0,
+    "name": "AMD Radeon(TM) 8060S Graphics"
+  },
+  "load_jit_seconds": 19.32952180004213,
+  "loaded_binaries": {
+    "C:\\Users\\rajeevp\\AppData\\Local\\miniforge3\\Lib\\site-packages\\_rocm_sdk_core\\bin\\amdhip64_7.dll": "546fb3d6e2d2194a9526fb94ec2fd3aa5b92a48a7595f04efece80162047ef69",
+    "C:\\Users\\rajeevp\\claude-projects\\hip-ep-turboquant\\install\\genai019_ci131\\onnxruntime_genai\\onnxruntime-genai.dll": "ab44632bcc61ad4b666159b6c10ef6612ec91d3443d98235de694edb6ba58f05",
+    "C:\\Users\\rajeevp\\claude-projects\\hip-ep\\_local\\qwen-oga-qsa\\install\\bin\\custom_kernels_gfx1151.dll": "a6acbcf586fb43b23126eaeecd5501e4a53b69cbfe4185b42d40b297e811b157",
+    "C:\\Users\\rajeevp\\claude-projects\\hip-ep\\_local\\qwen-oga-qsa\\install\\bin\\hipgpu.dll": "c6b663e9f4cd7164738ee75acb57ee0c0d473034989b79ecb0e49f3613367435",
+    "C:\\Users\\rajeevp\\claude-projects\\hip-ep\\_local\\ring-1259\\venv\\Lib\\site-packages\\onnxruntime\\capi\\onnxruntime.dll": "417bed96648ef4c6b5b9df0f7518350c7315bfbda702bc29dcf6296061156c8c"
+  },
+  "actual_loaded_ort_version": "1.31.0",
+  "after_model_load_memory": {
+    "device": 16248490640,
+    "host": 0,
+    "peak": 16248490640,
+    "allocations": 8,
+    "frees": 2,
+    "unknown_frees": 0,
+    "failures": 0,
+    "live_count": 6
+  }
+}

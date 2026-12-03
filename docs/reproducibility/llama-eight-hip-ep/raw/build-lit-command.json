@@ -1,0 +1,7 @@
+[
+  "C:\\Users\\rajeevp\\claude-projects\\hip-ep\\_local\\ring-1259\\venv\\Scripts\\lit.exe",
+  "-sv",
+  "C:\\Users\\rajeevp\\claude-projects\\hip-ep\\_local\\qwen-qsa\\pr-candidate\\native-gqa\\build\\test\\lit",
+  "-j",
+  "4"
+]

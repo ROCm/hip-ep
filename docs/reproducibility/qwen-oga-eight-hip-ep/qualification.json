@@ -1,0 +1,127 @@
+{
+  "state": "passed",
+  "comparisons": [
+    {
+      "control": "full_1",
+      "original_vs_eight_bit_exact": true,
+      "original_vs_eight_relative_rms": 0.0,
+      "original_vs_eight_argmax_equal": true,
+      "original_vs_eight_full_support_bit_exact": true
+    },
+    {
+      "control": "full_16",
+      "original_vs_eight_bit_exact": true,
+      "original_vs_eight_relative_rms": 0.0,
+      "original_vs_eight_argmax_equal": true,
+      "original_vs_eight_full_support_bit_exact": true
+    },
+    {
+      "control": "full_257",
+      "original_vs_eight_bit_exact": true,
+      "original_vs_eight_relative_rms": 0.0,
+      "original_vs_eight_argmax_equal": true,
+      "original_vs_eight_full_support_bit_exact": true
+    },
+    {
+      "control": "full_2049",
+      "original_vs_eight_bit_exact": true,
+      "original_vs_eight_relative_rms": 0.0,
+      "original_vs_eight_argmax_equal": true,
+      "original_vs_eight_full_support_bit_exact": true
+    },
+    {
+      "control": "full_2052",
+      "original_vs_eight_bit_exact": true,
+      "original_vs_eight_relative_rms": 0.0,
+      "original_vs_eight_argmax_equal": true,
+      "original_vs_eight_full_support_bit_exact": true
+    },
+    {
+      "control": "append_1",
+      "original_vs_eight_bit_exact": true,
+      "original_vs_eight_relative_rms": 0.0,
+      "original_vs_eight_argmax_equal": true,
+      "original_vs_eight_full_support_bit_exact": true
+    },
+    {
+      "control": "append_2",
+      "original_vs_eight_bit_exact": true,
+      "original_vs_eight_relative_rms": 0.0,
+      "original_vs_eight_argmax_equal": true,
+      "original_vs_eight_full_support_bit_exact": true
+    },
+    {
+      "control": "append_3",
+      "original_vs_eight_bit_exact": true,
+      "original_vs_eight_relative_rms": 0.0,
+      "original_vs_eight_argmax_equal": true,
+      "original_vs_eight_full_support_bit_exact": true
+    },
+    {
+      "control": "append_4",
+      "original_vs_eight_bit_exact": true,
+      "original_vs_eight_relative_rms": 0.0,
+      "original_vs_eight_argmax_equal": true,
+      "original_vs_eight_full_support_bit_exact": true
+    },
+    {
+      "control": "append_2048",
+      "original_vs_eight_bit_exact": false,
+      "original_vs_eight_relative_rms": 0.009737621992826462,
+      "original_vs_eight_argmax_equal": true,
+      "original_vs_eight_full_support_bit_exact": null
+    },
+    {
+      "control": "append_2049",
+      "original_vs_eight_bit_exact": false,
+      "original_vs_eight_relative_rms": 0.011430067010223866,
+      "original_vs_eight_argmax_equal": true,
+      "original_vs_eight_full_support_bit_exact": null
+    },
+    {
+      "control": "append_2050",
+      "original_vs_eight_bit_exact": false,
+      "original_vs_eight_relative_rms": 0.009089120663702488,
+      "original_vs_eight_argmax_equal": true,
+      "original_vs_eight_full_support_bit_exact": null
+    },
+    {
+      "control": "append_2051",
+      "original_vs_eight_bit_exact": false,
+      "original_vs_eight_relative_rms": 0.012859979644417763,
+      "original_vs_eight_argmax_equal": true,
+      "original_vs_eight_full_support_bit_exact": null
+    }
+  ],
+  "controls": {
+    "Original": "81a2cb49817ff9e3f2e26ae563f88940a7015a5a98eeb391a15a8ca159f58b80",
+    "Eight": "7fa55e1192b48a630b74a2980e85eef31883b8877c28ff33218b98f8d5d8d8af"
+  },
+  "append_oracle_sha256": "b767b5e02e872aa820fc0e38886ee15995f4015c074c95d12e80b90fa006783d",
+  "build_proof_sha256": "2f103eb6d2c02b4565a306a6406babffd803154f8aa6de6f12d40d69dc236c7b",
+  "main_alignment": {
+    "state": "verified_main_ancestry_and_dependency_pins",
+    "main_sha": "fb920e3822f7782c630ab45ebf8ff6ca53f528f5",
+    "fetched_main_utc": "2026-12-01T10:26:36.747390+00:00",
+    "merge_head": "e61143f2e931620c665d15b74d9d3d4d2a454ffb",
+    "main_is_ancestor": true,
+    "genai_repository": "https://github.com/pschlan-amd/onnxruntime-genai",
+    "genai_ref": "v0.19.0",
+    "genai_sha": "5431cbd3129c60a882a1e19c942159735f10d287",
+    "genai_additional_patches": [],
+    "ort_version": "1.31.0",
+    "ort_additional_patches": [],
+    "llvm_sha": "f035b2b9a54225f61da18fd5abc4489df189dc57",
+    "hip_expected": 71626375,
+    "previous_source_checkpoint": "e27a27307e42d753755f0978e92e4b603c92775e",
+    "previous_build_sha256": "b21fed7e0d8fbf17526a47451ace2c03b002bac9e615165ed9f1681cfcfa32e6",
+    "previous_stop_receipt_sha256": "6a8dfc16396871d24e23b94a4e6855df8bfd8090b8248a62cb4b27a638de9c19",
+    "previous_measurements_reused_as_current_main": false,
+    "old_install_overwritten": false,
+    "frozen_graph_export_sha256": "56b844ad7d074e70f104d767a743048579412a7b23896538d2ba89ccbdd1ac7c",
+    "turboquant_role": "Methodology only; no old generic kernels transplanted; no matched QSA/TurboQuant performance or accuracy run"
+  },
+  "full_support_gate": "Exact equality of fresh same-build Original and Eight on every full-support shape",
+  "backbone_identity": "Immutable released learned graph/constants; fresh pair uses identical generic kernels and options",
+  "shipping_runtime_activation_policy": "FP16 graph I/O; default-on native DP4A may internally pack eligible GEMV activations to INT8; no override"
+}

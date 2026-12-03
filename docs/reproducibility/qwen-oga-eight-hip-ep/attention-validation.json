@@ -1,0 +1,70 @@
+{
+  "state": "passed",
+  "rows": [
+    {
+      "capacity": 4096,
+      "past": 2051,
+      "query_tokens": 1,
+      "relative_rms": 0.00020681486376413288,
+      "max_abs": 5.508488773897646e-05,
+      "finite": true,
+      "future_kv_poisoned": true,
+      "reference": "Independent NumPy FP64 softmax over explicit causal selected token IDs"
+    },
+    {
+      "capacity": 4096,
+      "past": 2052,
+      "query_tokens": 1,
+      "relative_rms": 0.00020589576525159692,
+      "max_abs": 5.8446654102539686e-05,
+      "finite": true,
+      "future_kv_poisoned": true,
+      "reference": "Independent NumPy FP64 softmax over explicit causal selected token IDs"
+    },
+    {
+      "capacity": 16384,
+      "past": 8193,
+      "query_tokens": 1,
+      "relative_rms": 0.00020612294761408485,
+      "max_abs": 4.9772028452493844e-05,
+      "finite": true,
+      "future_kv_poisoned": true,
+      "reference": "Independent NumPy FP64 softmax over explicit causal selected token IDs"
+    },
+    {
+      "capacity": 65536,
+      "past": 65533,
+      "query_tokens": 1,
+      "relative_rms": 0.0002089583399890961,
+      "max_abs": 5.3445024925158346e-05,
+      "finite": true,
+      "future_kv_poisoned": true,
+      "reference": "Independent NumPy FP64 softmax over explicit causal selected token IDs"
+    },
+    {
+      "capacity": 4096,
+      "past": 3001,
+      "query_tokens": 7,
+      "relative_rms": 0.00020903665461667265,
+      "max_abs": 6.032059304952875e-05,
+      "finite": true,
+      "future_kv_poisoned": true,
+      "reference": "Independent NumPy FP64 softmax over explicit causal selected token IDs"
+    },
+    {
+      "capacity": 65536,
+      "past": 65520,
+      "query_tokens": 7,
+      "relative_rms": 0.00020706436820725277,
+      "max_abs": 5.965377521657822e-05,
+      "finite": true,
+      "future_kv_poisoned": true,
+      "reference": "Independent NumPy FP64 softmax over explicit causal selected token IDs"
+    }
+  ],
+  "source_sha256": "e3b39136c5d0019b54f0e029f6fe966734333a43e7e5f6d19e9fe6b134cb77cb",
+  "kernel_sha256": "7a67e7b581819e462468388e8795e618e7cda523704f713543af7a8c35b5fa73",
+  "hip_sha256": "fc7a545bc5b8d179e31ad52ee68f5693b455e41b104d3df9e9cffb771371e24f",
+  "build_proof_sha256": "2f103eb6d2c02b4565a306a6406babffd803154f8aa6de6f12d40d69dc236c7b",
+  "scope": "Bounded numerical controls only; no model generation, tuning, training or performance sweep"
+}

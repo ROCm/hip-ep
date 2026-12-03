@@ -1,0 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+# Licensed under the MIT License.
+* -text whitespace=cr-at-eol
+driver-source/** linguist-generated=true
+report-source.py.txt linguist-generated=true
+*-stage-scalars.json linguist-generated=true

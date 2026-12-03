@@ -1,0 +1,81 @@
+import ast
+import hashlib
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+work=Path(__file__).resolve().parent
+root=work.parents[1]
+driver=root/'scripts/qwen_oga_qsa'
+sys.path.insert(0,str(driver))
+from protocol import environment,load,save,sha,power
+from run import stop_owned
+import psutil
+
+lock=root/'_local/qsa/gpu-stage.lock'
+with lock.open('x') as f:f.write(str(os.getpid()))
+try:
+ arms={}
+ for variant in ['Original','Eight']:
+  output=work/'eos-control'/variant
+  assert not output.exists()
+  preflight=output.with_name(output.name+'-preflight.json')
+  preflight.parent.mkdir(parents=True,exist_ok=True)
+  subprocess.run([sys.executable,str(root/'scripts/llama_qsa/preflight.py'),'--output',str(preflight)],cwd=root,env=environment(),check=True,stdout=subprocess.DEVNULL)
+  observed=load(preflight)
+  assert observed['no_competing_model_observed'] and observed['power']['ac_line_status']==1
+  assert observed['available_ram_bytes']>=4*2**30
+  cmd=[sys.executable,str(driver/'validate_eos.py'),'--variant',variant,'--output',str(output)]
+  if variant=='Original':cmd.append('--replay-pilot-final')
+  start=time.time()
+  with output.with_name(output.name+'.log').open('w',encoding='utf-8') as log:
+   p=subprocess.Popen(cmd,cwd=root,env=environment(),stdout=log,stderr=subprocess.STDOUT)
+   low=None
+   while p.poll() is None:
+    try:
+     power()
+     low=(low or time.time()) if psutil.virtual_memory().available<4*2**30 else None
+     assert not low or time.time()-low<5,'unchanged 4GiB guard'
+     assert time.time()-start<600,'bounded EOS control timeout'
+    except BaseException:
+     stop_owned(p)
+     raise
+    time.sleep(1)
+  assert p.returncode==0,variant+' EOS controls failed; logs preserved'
+  receipt=load(output/'receipt.json')
+  assert receipt['state']=='passed'
+  arms[variant]=dict(receipt=receipt,receipt_sha256=sha(output/'receipt.json'),preflight_sha256=sha(preflight),elapsed_seconds=time.time()-start)
+  print(variant,'EOS controls passed',flush=True)
+ eos=dict(state='passed',arms=arms,build_proof_sha256=sha(work/'build-proof.json'),
+          source_contract_files_sha256={name:sha(work/'genai-source/src'/name) for name in ['search.cpp','ep/amdgpu/interface.cpp']})
+ save(work/'eos-validation.json',eos)
+ old=work/'frozen-performance-source/engine.py'
+ new=driver/'engine.py'
+ old_test=ast.parse('assert sequence[len(ids):].tolist() == tokens').body[0].test
+ new_test=ast.parse('assert sequence[len(ids):].tolist() == tokens or (tokens[-1] in self.eos and gen.is_done() and sequence[len(ids):].tolist() == tokens[:-1])').body[0].test
+ class Normalize(ast.NodeTransformer):
+  def __init__(self,test):self.test=ast.dump(test);self.count=0
+  def visit_Assert(self,node):
+   if ast.dump(node.test)==self.test:
+    self.count+=1
+    return ast.Assert(test=ast.Constant(True),msg=None)
+   return self.generic_visit(node)
+ a,b=ast.parse(old.read_text(encoding='utf-8')),ast.parse(new.read_text(encoding='utf-8'))
+ na,nb=Normalize(old_test),Normalize(new_test)
+ a,b=na.visit(a),nb.visit(b)
+ assert na.count==nb.count==1 and ast.dump(a)==ast.dump(b),'Change goes beyond the final sequence assertion'
+ assert sha(old)==load(work/'campaign.json')['stages']['perf-65408-2-Eight']['critical_source_sha256']['engine.py']
+ save(work/'generation-readback-fix.json',dict(state='passed',
+  only_post_generation_sequence_assertion_changed=True,
+  old_engine_sha256=sha(old),new_engine_sha256=sha(new),
+  build_proof_sha256=sha(work/'build-proof.json'),eos_control_sha256=sha(work/'eos-validation.json'),
+  ast_validation='Entire engine module equal after replacing exactly the known old/new terminal sequence assertions with True; no other executable change',
+  performance_method_unchanged=True,model_weights_kernels_options_unchanged=True,
+  failed_attempt='attempts/eos-sequence-01',scored_results_discarded=0,
+  prior_unscored_reasoning_preserved_but_repeated_for_one_driver_identity=True))
+ print('Proved only post-generation EOS sequence assertion changed; performance remains valid',flush=True)
+finally:
+ assert lock.read_text().strip()==str(os.getpid())
+ lock.unlink()

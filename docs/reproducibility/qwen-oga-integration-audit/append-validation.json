@@ -1,0 +1,773 @@
+{
+  "state": "passed",
+  "rows": [
+    {
+      "layer": 3,
+      "capacity": 62473,
+      "prefix": 1,
+      "append_tokens": 7,
+      "pooled_rows": 2,
+      "tail_rows": 0,
+      "bit_exact_gpu_append": true,
+      "pooled_cpu_relative_rms": 8.469425665680319e-06
+    },
+    {
+      "layer": 3,
+      "capacity": 62473,
+      "prefix": 2,
+      "append_tokens": 7,
+      "pooled_rows": 2,
+      "tail_rows": 1,
+      "bit_exact_gpu_append": true,
+      "pooled_cpu_relative_rms": 8.469425665680319e-06
+    },
+    {
+      "layer": 3,
+      "capacity": 62473,
+      "prefix": 3,
+      "append_tokens": 7,
+      "pooled_rows": 2,
+      "tail_rows": 2,
+      "bit_exact_gpu_append": true,
+      "pooled_cpu_relative_rms": 8.469425665680319e-06
+    },
+    {
+      "layer": 3,
+      "capacity": 62473,
+      "prefix": 4,
+      "append_tokens": 7,
+      "pooled_rows": 2,
+      "tail_rows": 3,
+      "bit_exact_gpu_append": true,
+      "pooled_cpu_relative_rms": 8.469425665680319e-06
+    },
+    {
+      "layer": 3,
+      "capacity": 62473,
+      "prefix": 2048,
+      "append_tokens": 7,
+      "pooled_rows": 513,
+      "tail_rows": 3,
+      "bit_exact_gpu_append": true,
+      "pooled_cpu_relative_rms": 8.469425665680319e-06
+    },
+    {
+      "layer": 3,
+      "capacity": 62473,
+      "prefix": 2049,
+      "append_tokens": 7,
+      "pooled_rows": 514,
+      "tail_rows": 0,
+      "bit_exact_gpu_append": true,
+      "pooled_cpu_relative_rms": 8.469425665680319e-06
+    },
+    {
+      "layer": 3,
+      "capacity": 62473,
+      "prefix": 2050,
+      "append_tokens": 7,
+      "pooled_rows": 514,
+      "tail_rows": 1,
+      "bit_exact_gpu_append": true,
+      "pooled_cpu_relative_rms": 8.469425665680319e-06
+    },
+    {
+      "layer": 3,
+      "capacity": 62473,
+      "prefix": 2051,
+      "append_tokens": 7,
+      "pooled_rows": 514,
+      "tail_rows": 2,
+      "bit_exact_gpu_append": true,
+      "pooled_cpu_relative_rms": 8.469425665680319e-06
+    },
+    {
+      "layer": 3,
+      "capacity": 65536,
+      "prefix": 65517,
+      "append_tokens": 7,
+      "pooled_rows": 16381,
+      "tail_rows": 0,
+      "bit_exact_gpu_append": true,
+      "pooled_cpu_relative_rms": 2.773986489046365e-05
+    },
+    {
+      "layer": 3,
+      "capacity": 65536,
+      "prefix": 65518,
+      "append_tokens": 7,
+      "pooled_rows": 16381,
+      "tail_rows": 1,
+      "bit_exact_gpu_append": true,
+      "pooled_cpu_relative_rms": 2.773986489046365e-05
+    },
+    {
+      "layer": 3,
+      "capacity": 65536,
+      "prefix": 65519,
+      "append_tokens": 7,
+      "pooled_rows": 16381,
+      "tail_rows": 2,
+      "bit_exact_gpu_append": true,
+      "pooled_cpu_relative_rms": 2.773986489046365e-05
+    },
+    {
+      "layer": 3,
+      "capacity": 65536,
+      "prefix": 65520,
+      "append_tokens": 7,
+      "pooled_rows": 16381,
+      "tail_rows": 3,
+      "bit_exact_gpu_append": true,
+      "pooled_cpu_relative_rms": 2.773986489046365e-05
+    },
+    {
+      "layer": 7,
+      "capacity": 62473,
+      "prefix": 1,
+      "append_tokens": 7,
+      "pooled_rows": 2,
+      "tail_rows": 0,
+      "bit_exact_gpu_append": true,
+      "pooled_cpu_relative_rms": 0.0
+    },
+    {
+      "layer": 7,
+      "capacity": 62473,
+      "prefix": 2,
+      "append_tokens": 7,
+      "pooled_rows": 2,
+      "tail_rows": 1,
+      "bit_exact_gpu_append": true,
+      "pooled_cpu_relative_rms": 0.0
+    },
+    {
+      "layer": 7,
+      "capacity": 62473,
+      "prefix": 3,
+      "append_tokens": 7,
+      "pooled_rows": 2,
+      "tail_rows": 2,
+      "bit_exact_gpu_append": true,
+      "pooled_cpu_relative_rms": 0.0
+    },
+    {
+      "layer": 7,
+      "capacity": 62473,
+      "prefix": 4,
+      "append_tokens": 7,
+      "pooled_rows": 2,
+      "tail_rows": 3,
+      "bit_exact_gpu_append": true,
+      "pooled_cpu_relative_rms": 0.0
+    },
+    {
+      "layer": 7,
+      "capacity": 62473,
+      "prefix": 2048,
+      "append_tokens": 7,
+      "pooled_rows": 513,
+      "tail_rows": 3,
+      "bit_exact_gpu_append": true,
+      "pooled_cpu_relative_rms": 0.0
+    },
+    {
+      "layer": 7,
+      "capacity": 62473,
+      "prefix": 2049,
+      "append_tokens": 7,
+      "pooled_rows": 514,
+      "tail_rows": 0,
+      "bit_exact_gpu_append": true,
+      "pooled_cpu_relative_rms": 0.0
+    },
+    {
+      "layer": 7,
+      "capacity": 62473,
+      "prefix": 2050,
+      "append_tokens": 7,
+      "pooled_rows": 514,
+      "tail_rows": 1,
+      "bit_exact_gpu_append": true,
+      "pooled_cpu_relative_rms": 0.0
+    },
+    {
+      "layer": 7,
+      "capacity": 62473,
+      "prefix": 2051,
+      "append_tokens": 7,
+      "pooled_rows": 514,
+      "tail_rows": 2,
+      "bit_exact_gpu_append": true,
+      "pooled_cpu_relative_rms": 0.0
+    },
+    {
+      "layer": 23,
+      "capacity": 62473,
+      "prefix": 1,
+      "append_tokens": 7,
+      "pooled_rows": 2,
+      "tail_rows": 0,
+      "bit_exact_gpu_append": true,
+      "pooled_cpu_relative_rms": 0.0
+    },
+    {
+      "layer": 23,
+      "capacity": 62473,
+      "prefix": 2,
+      "append_tokens": 7,
+      "pooled_rows": 2,
+      "tail_rows": 1,
+      "bit_exact_gpu_append": true,
+      "pooled_cpu_relative_rms": 0.0
+    },
+    {
+      "layer": 23,
+      "capacity": 62473,
+      "prefix": 3,
+      "append_tokens": 7,
+      "pooled_rows": 2,
+      "tail_rows": 2,
+      "bit_exact_gpu_append": true,
+      "pooled_cpu_relative_rms": 0.0
+    },
+    {
+      "layer": 23,
+      "capacity": 62473,
+      "prefix": 4,
+      "append_tokens": 7,
+      "pooled_rows": 2,
+      "tail_rows": 3,
+      "bit_exact_gpu_append": true,
+      "pooled_cpu_relative_rms": 0.0
+    },
+    {
+      "layer": 23,
+      "capacity": 62473,
+      "prefix": 2048,
+      "append_tokens": 7,
+      "pooled_rows": 513,
+      "tail_rows": 3,
+      "bit_exact_gpu_append": true,
+      "pooled_cpu_relative_rms": 0.0
+    },
+    {
+      "layer": 23,
+      "capacity": 62473,
+      "prefix": 2049,
+      "append_tokens": 7,
+      "pooled_rows": 514,
+      "tail_rows": 0,
+      "bit_exact_gpu_append": true,
+      "pooled_cpu_relative_rms": 0.0
+    },
+    {
+      "layer": 23,
+      "capacity": 62473,
+      "prefix": 2050,
+      "append_tokens": 7,
+      "pooled_rows": 514,
+      "tail_rows": 1,
+      "bit_exact_gpu_append": true,
+      "pooled_cpu_relative_rms": 0.0
+    },
+    {
+      "layer": 23,
+      "capacity": 62473,
+      "prefix": 2051,
+      "append_tokens": 7,
+      "pooled_rows": 514,
+      "tail_rows": 2,
+      "bit_exact_gpu_append": true,
+      "pooled_cpu_relative_rms": 0.0
+    },
+    {
+      "layer": 27,
+      "capacity": 62473,
+      "prefix": 1,
+      "append_tokens": 7,
+      "pooled_rows": 2,
+      "tail_rows": 0,
+      "bit_exact_gpu_append": true,
+      "pooled_cpu_relative_rms": 0.0
+    },
+    {
+      "layer": 27,
+      "capacity": 62473,
+      "prefix": 2,
+      "append_tokens": 7,
+      "pooled_rows": 2,
+      "tail_rows": 1,
+      "bit_exact_gpu_append": true,
+      "pooled_cpu_relative_rms": 0.0
+    },
+    {
+      "layer": 27,
+      "capacity": 62473,
+      "prefix": 3,
+      "append_tokens": 7,
+      "pooled_rows": 2,
+      "tail_rows": 2,
+      "bit_exact_gpu_append": true,
+      "pooled_cpu_relative_rms": 0.0
+    },
+    {
+      "layer": 27,
+      "capacity": 62473,
+      "prefix": 4,
+      "append_tokens": 7,
+      "pooled_rows": 2,
+      "tail_rows": 3,
+      "bit_exact_gpu_append": true,
+      "pooled_cpu_relative_rms": 0.0
+    },
+    {
+      "layer": 27,
+      "capacity": 62473,
+      "prefix": 2048,
+      "append_tokens": 7,
+      "pooled_rows": 513,
+      "tail_rows": 3,
+      "bit_exact_gpu_append": true,
+      "pooled_cpu_relative_rms": 0.0
+    },
+    {
+      "layer": 27,
+      "capacity": 62473,
+      "prefix": 2049,
+      "append_tokens": 7,
+      "pooled_rows": 514,
+      "tail_rows": 0,
+      "bit_exact_gpu_append": true,
+      "pooled_cpu_relative_rms": 0.0
+    },
+    {
+      "layer": 27,
+      "capacity": 62473,
+      "prefix": 2050,
+      "append_tokens": 7,
+      "pooled_rows": 514,
+      "tail_rows": 1,
+      "bit_exact_gpu_append": true,
+      "pooled_cpu_relative_rms": 0.0
+    },
+    {
+      "layer": 27,
+      "capacity": 62473,
+      "prefix": 2051,
+      "append_tokens": 7,
+      "pooled_rows": 514,
+      "tail_rows": 2,
+      "bit_exact_gpu_append": true,
+      "pooled_cpu_relative_rms": 0.0
+    },
+    {
+      "layer": 31,
+      "capacity": 62473,
+      "prefix": 1,
+      "append_tokens": 7,
+      "pooled_rows": 2,
+      "tail_rows": 0,
+      "bit_exact_gpu_append": true,
+      "pooled_cpu_relative_rms": 5.14480379933957e-05
+    },
+    {
+      "layer": 31,
+      "capacity": 62473,
+      "prefix": 2,
+      "append_tokens": 7,
+      "pooled_rows": 2,
+      "tail_rows": 1,
+      "bit_exact_gpu_append": true,
+      "pooled_cpu_relative_rms": 5.14480379933957e-05
+    },
+    {
+      "layer": 31,
+      "capacity": 62473,
+      "prefix": 3,
+      "append_tokens": 7,
+      "pooled_rows": 2,
+      "tail_rows": 2,
+      "bit_exact_gpu_append": true,
+      "pooled_cpu_relative_rms": 5.14480379933957e-05
+    },
+    {
+      "layer": 31,
+      "capacity": 62473,
+      "prefix": 4,
+      "append_tokens": 7,
+      "pooled_rows": 2,
+      "tail_rows": 3,
+      "bit_exact_gpu_append": true,
+      "pooled_cpu_relative_rms": 5.14480379933957e-05
+    },
+    {
+      "layer": 31,
+      "capacity": 62473,
+      "prefix": 2048,
+      "append_tokens": 7,
+      "pooled_rows": 513,
+      "tail_rows": 3,
+      "bit_exact_gpu_append": true,
+      "pooled_cpu_relative_rms": 5.14480379933957e-05
+    },
+    {
+      "layer": 31,
+      "capacity": 62473,
+      "prefix": 2049,
+      "append_tokens": 7,
+      "pooled_rows": 514,
+      "tail_rows": 0,
+      "bit_exact_gpu_append": true,
+      "pooled_cpu_relative_rms": 5.14480379933957e-05
+    },
+    {
+      "layer": 31,
+      "capacity": 62473,
+      "prefix": 2050,
+      "append_tokens": 7,
+      "pooled_rows": 514,
+      "tail_rows": 1,
+      "bit_exact_gpu_append": true,
+      "pooled_cpu_relative_rms": 5.14480379933957e-05
+    },
+    {
+      "layer": 31,
+      "capacity": 62473,
+      "prefix": 2051,
+      "append_tokens": 7,
+      "pooled_rows": 514,
+      "tail_rows": 2,
+      "bit_exact_gpu_append": true,
+      "pooled_cpu_relative_rms": 5.14480379933957e-05
+    },
+    {
+      "layer": 35,
+      "capacity": 62473,
+      "prefix": 1,
+      "append_tokens": 7,
+      "pooled_rows": 2,
+      "tail_rows": 0,
+      "bit_exact_gpu_append": true,
+      "pooled_cpu_relative_rms": 3.0365152269951068e-05
+    },
+    {
+      "layer": 35,
+      "capacity": 62473,
+      "prefix": 2,
+      "append_tokens": 7,
+      "pooled_rows": 2,
+      "tail_rows": 1,
+      "bit_exact_gpu_append": true,
+      "pooled_cpu_relative_rms": 3.0365152269951068e-05
+    },
+    {
+      "layer": 35,
+      "capacity": 62473,
+      "prefix": 3,
+      "append_tokens": 7,
+      "pooled_rows": 2,
+      "tail_rows": 2,
+      "bit_exact_gpu_append": true,
+      "pooled_cpu_relative_rms": 3.0365152269951068e-05
+    },
+    {
+      "layer": 35,
+      "capacity": 62473,
+      "prefix": 4,
+      "append_tokens": 7,
+      "pooled_rows": 2,
+      "tail_rows": 3,
+      "bit_exact_gpu_append": true,
+      "pooled_cpu_relative_rms": 3.0365152269951068e-05
+    },
+    {
+      "layer": 35,
+      "capacity": 62473,
+      "prefix": 2048,
+      "append_tokens": 7,
+      "pooled_rows": 513,
+      "tail_rows": 3,
+      "bit_exact_gpu_append": true,
+      "pooled_cpu_relative_rms": 3.0365152269951068e-05
+    },
+    {
+      "layer": 35,
+      "capacity": 62473,
+      "prefix": 2049,
+      "append_tokens": 7,
+      "pooled_rows": 514,
+      "tail_rows": 0,
+      "bit_exact_gpu_append": true,
+      "pooled_cpu_relative_rms": 3.0365152269951068e-05
+    },
+    {
+      "layer": 35,
+      "capacity": 62473,
+      "prefix": 2050,
+      "append_tokens": 7,
+      "pooled_rows": 514,
+      "tail_rows": 1,
+      "bit_exact_gpu_append": true,
+      "pooled_cpu_relative_rms": 3.0365152269951068e-05
+    },
+    {
+      "layer": 35,
+      "capacity": 62473,
+      "prefix": 2051,
+      "append_tokens": 7,
+      "pooled_rows": 514,
+      "tail_rows": 2,
+      "bit_exact_gpu_append": true,
+      "pooled_cpu_relative_rms": 3.0365152269951068e-05
+    },
+    {
+      "layer": 39,
+      "capacity": 62473,
+      "prefix": 1,
+      "append_tokens": 7,
+      "pooled_rows": 2,
+      "tail_rows": 0,
+      "bit_exact_gpu_append": true,
+      "pooled_cpu_relative_rms": 0.0
+    },
+    {
+      "layer": 39,
+      "capacity": 62473,
+      "prefix": 2,
+      "append_tokens": 7,
+      "pooled_rows": 2,
+      "tail_rows": 1,
+      "bit_exact_gpu_append": true,
+      "pooled_cpu_relative_rms": 0.0
+    },
+    {
+      "layer": 39,
+      "capacity": 62473,
+      "prefix": 3,
+      "append_tokens": 7,
+      "pooled_rows": 2,
+      "tail_rows": 2,
+      "bit_exact_gpu_append": true,
+      "pooled_cpu_relative_rms": 0.0
+    },
+    {
+      "layer": 39,
+      "capacity": 62473,
+      "prefix": 4,
+      "append_tokens": 7,
+      "pooled_rows": 2,
+      "tail_rows": 3,
+      "bit_exact_gpu_append": true,
+      "pooled_cpu_relative_rms": 0.0
+    },
+    {
+      "layer": 39,
+      "capacity": 62473,
+      "prefix": 2048,
+      "append_tokens": 7,
+      "pooled_rows": 513,
+      "tail_rows": 3,
+      "bit_exact_gpu_append": true,
+      "pooled_cpu_relative_rms": 0.0
+    },
+    {
+      "layer": 39,
+      "capacity": 62473,
+      "prefix": 2049,
+      "append_tokens": 7,
+      "pooled_rows": 514,
+      "tail_rows": 0,
+      "bit_exact_gpu_append": true,
+      "pooled_cpu_relative_rms": 0.0
+    },
+    {
+      "layer": 39,
+      "capacity": 62473,
+      "prefix": 2050,
+      "append_tokens": 7,
+      "pooled_rows": 514,
+      "tail_rows": 1,
+      "bit_exact_gpu_append": true,
+      "pooled_cpu_relative_rms": 0.0
+    },
+    {
+      "layer": 39,
+      "capacity": 62473,
+      "prefix": 2051,
+      "append_tokens": 7,
+      "pooled_rows": 514,
+      "tail_rows": 2,
+      "bit_exact_gpu_append": true,
+      "pooled_cpu_relative_rms": 0.0
+    },
+    {
+      "layer": 63,
+      "capacity": 62473,
+      "prefix": 1,
+      "append_tokens": 7,
+      "pooled_rows": 2,
+      "tail_rows": 0,
+      "bit_exact_gpu_append": true,
+      "pooled_cpu_relative_rms": 7.611828095832607e-06
+    },
+    {
+      "layer": 63,
+      "capacity": 62473,
+      "prefix": 2,
+      "append_tokens": 7,
+      "pooled_rows": 2,
+      "tail_rows": 1,
+      "bit_exact_gpu_append": true,
+      "pooled_cpu_relative_rms": 7.611828095832607e-06
+    },
+    {
+      "layer": 63,
+      "capacity": 62473,
+      "prefix": 3,
+      "append_tokens": 7,
+      "pooled_rows": 2,
+      "tail_rows": 2,
+      "bit_exact_gpu_append": true,
+      "pooled_cpu_relative_rms": 7.611828095832607e-06
+    },
+    {
+      "layer": 63,
+      "capacity": 62473,
+      "prefix": 4,
+      "append_tokens": 7,
+      "pooled_rows": 2,
+      "tail_rows": 3,
+      "bit_exact_gpu_append": true,
+      "pooled_cpu_relative_rms": 7.611828095832607e-06
+    },
+    {
+      "layer": 63,
+      "capacity": 62473,
+      "prefix": 2048,
+      "append_tokens": 7,
+      "pooled_rows": 513,
+      "tail_rows": 3,
+      "bit_exact_gpu_append": true,
+      "pooled_cpu_relative_rms": 7.611828095832607e-06
+    },
+    {
+      "layer": 63,
+      "capacity": 62473,
+      "prefix": 2049,
+      "append_tokens": 7,
+      "pooled_rows": 514,
+      "tail_rows": 0,
+      "bit_exact_gpu_append": true,
+      "pooled_cpu_relative_rms": 7.611828095832607e-06
+    },
+    {
+      "layer": 63,
+      "capacity": 62473,
+      "prefix": 2050,
+      "append_tokens": 7,
+      "pooled_rows": 514,
+      "tail_rows": 1,
+      "bit_exact_gpu_append": true,
+      "pooled_cpu_relative_rms": 7.611828095832607e-06
+    },
+    {
+      "layer": 63,
+      "capacity": 62473,
+      "prefix": 2051,
+      "append_tokens": 7,
+      "pooled_rows": 514,
+      "tail_rows": 2,
+      "bit_exact_gpu_append": true,
+      "pooled_cpu_relative_rms": 7.611828095832607e-06
+    }
+  ],
+  "projection_rows": [
+    {
+      "layer": 3,
+      "relative_rms": 0.0
+    },
+    {
+      "layer": 7,
+      "relative_rms": 0.0
+    },
+    {
+      "layer": 23,
+      "relative_rms": 0.0
+    },
+    {
+      "layer": 27,
+      "relative_rms": 1.6152989701367915e-06
+    },
+    {
+      "layer": 31,
+      "relative_rms": 0.0
+    },
+    {
+      "layer": 35,
+      "relative_rms": 5.864725244464353e-05
+    },
+    {
+      "layer": 39,
+      "relative_rms": 0.0
+    },
+    {
+      "layer": 63,
+      "relative_rms": 0.0
+    }
+  ],
+  "causal_ranking_rows": [
+    {
+      "layer": 3,
+      "position": 2052,
+      "exact_cpu_indices": true,
+      "current_and_future_pooled_keys_poisoned": true
+    },
+    {
+      "layer": 7,
+      "position": 2052,
+      "exact_cpu_indices": true,
+      "current_and_future_pooled_keys_poisoned": true
+    },
+    {
+      "layer": 23,
+      "position": 2052,
+      "exact_cpu_indices": true,
+      "current_and_future_pooled_keys_poisoned": true
+    },
+    {
+      "layer": 27,
+      "position": 2052,
+      "exact_cpu_indices": true,
+      "current_and_future_pooled_keys_poisoned": true
+    },
+    {
+      "layer": 31,
+      "position": 2052,
+      "exact_cpu_indices": true,
+      "current_and_future_pooled_keys_poisoned": true
+    },
+    {
+      "layer": 35,
+      "position": 2052,
+      "exact_cpu_indices": true,
+      "current_and_future_pooled_keys_poisoned": true
+    },
+    {
+      "layer": 39,
+      "position": 2052,
+      "exact_cpu_indices": true,
+      "current_and_future_pooled_keys_poisoned": true
+    },
+    {
+      "layer": 63,
+      "position": 2052,
+      "exact_cpu_indices": true,
+      "current_and_future_pooled_keys_poisoned": true
+    }
+  ],
+  "kernel_sha256": "a6acbcf586fb43b23126eaeecd5501e4a53b69cbfe4185b42d40b297e811b157",
+  "validator_sha256": "7127ec46130bd19468fbf455e5d168e018dba45f29a259681b5cfa74fe0830a8",
+  "export_sha256": "56b844ad7d074e70f104d767a743048579412a7b23896538d2ba89ccbdd1ac7c",
+  "numerical_oracle": "CPU frozen BF16 feature contract plus bit-exact full-vs-chunked GPU keys/queries/tail"
+}

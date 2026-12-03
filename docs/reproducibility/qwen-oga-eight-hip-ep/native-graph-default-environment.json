@@ -1,0 +1,7 @@
+{
+  "state": "verified",
+  "values": {
+    "ORTGENAI_SHARE_RECURRENT_STATE_UNDER_GRAPH_CAPTURE": null
+  },
+  "meaning": "No override of default shared recurrent state; source-derived Original capture fixup counts apply"
+}

@@ -1,0 +1,7 @@
+{
+  "forward_calls": 15,
+  "ep_kernel_dispatches": 15,
+  "dispatches_per_forward": 1,
+  "source_profile_sha256": "95a06a017945ce169d4b1d388ec8ee8d47f703da531d598e7392661377b2eca8",
+  "cpu_fallback": false
+}

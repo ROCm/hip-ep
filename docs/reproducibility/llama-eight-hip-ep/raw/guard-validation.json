@@ -1,0 +1,23 @@
+{
+  "state": "passed",
+  "controls": {
+    "decode_without_prefill": {
+      "rejected": true,
+      "error": "Error in execution: Non-zero status code returned while running OLMoHipEP_7635463602286390906_0 node. Name:'OLMoHipEP_OLMoHipEP_7635463602286390906_0_0' Status Message: inference_compute (allocator) failed with code: -1"
+    },
+    "all_2052_full_support_position_logits_bitexact": true,
+    "noncontiguous_position_ids": {
+      "rejected": true,
+      "error": "Error in execution: Non-zero status code returned while running OLMoHipEP_7635463602286390906_0 node. Name:'OLMoHipEP_OLMoHipEP_7635463602286390906_0_0' Status Message: inference_compute (allocator) failed with code: 1"
+    },
+    "discontinuous_decode": {
+      "rejected": true,
+      "error": "Error in execution: Non-zero status code returned while running OLMoHipEP_7635463602286390906_0 node. Name:'OLMoHipEP_OLMoHipEP_7635463602286390906_0_0' Status Message: inference_compute (allocator) failed with code: -1"
+    },
+    "non_inplace_sparse_decode_cache": {
+      "rejected": true,
+      "error": "Error in execution: Non-zero status code returned while running OLMoHipEP_7635463602286390906_0 node. Name:'OLMoHipEP_OLMoHipEP_7635463602286390906_0_0' Status Message: inference_compute (allocator) failed with code: -1"
+    },
+    "fresh_prefill_recovery_and_decode": true
+  }
+}

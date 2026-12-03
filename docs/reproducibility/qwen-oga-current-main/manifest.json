@@ -1,0 +1,29 @@
+{
+  "state": "complete_audited",
+  "files_sha256": {
+    "append-validation.json": "b767b5e02e872aa820fc0e38886ee15995f4015c074c95d12e80b90fa006783d",
+    "attempts.json": "25497fe0cabb23835ef428702abfce9ba1b782496e767aa018e214ee95baef4d",
+    "build-proof.json": "2f103eb6d2c02b4565a306a6406babffd803154f8aa6de6f12d40d69dc236c7b",
+    "cpu-oracle-validation.json": "fec13318971f7ce7a94f43458ce55c7bd51bedca548311e4f00f2aeeb9ea027b",
+    "current-release-reverification.json": "7ca4d558a11af1eb885adc7fdf7e734a4e50fbb0671e1d969e8a5e1e1298f058",
+    "graph-capture-policy.json": "beed35494400111a1e00af5bc1ac299d1713cbe512731651d447d3ace1880b0e",
+    "input-qualification.json": "acbb413307261ef343c4e760dd6acc1e3d441e37f2a84cb516108635a29ee38b",
+    "llvm-dependency.json": "0fee16d0a1aa21a2faef3d7005d00480b39a44f1ff795224d4654435986f21e2",
+    "main-alignment.json": "aefbc4ea612e75a961801d8297747efa60272f3c8dc0ba9a6766df1942b4d379",
+    "main-gqa-qsa-adapter.patch": "e98787bfad36489c7a6a471f27d72914791c905f5b89b727989204053e0572d5",
+    "methodology-reference.json": "fb7d7eaee8be8c987a9b07f851ce197af39278acddf1c8627f15cc4ef13ae472",
+    "oga-dependency.json": "622786613f9111dedf9b467dd336097dbcff3d160c2f1734e3069eed516cb7da",
+    "ort-dependency.json": "d9f052bffd3d015b2f6c39dd6caa533994b5e5258bb857ffa897ea987cf0b310",
+    "publication-at-main-merge.json": "9541ed774e1452f135d90de2cae55addb6bb8318f9ba19f980916c655a6c1b6f",
+    "publication-latest-snapshot.json": "920d721888d85748d7e74a500bc5ae842b8218ff28e36bbaf23fd6034f94258a",
+    "qualification.json": "4110bdd9b7d3fbfd860a3d20b5b8b24729fae7355dfb1273333726e297fc1436",
+    "README.md": "66b2420b235dea1bfe29ee272a91b5dd6bacbc75a110bd5012a6f8c4f108e7e7",
+    "status.json": "a36b17aaf7cbe79cd074c97437a2365ad0775e972ab007d5e1effcd6b956df93",
+    "therock-dependency.json": "060b3621a372b7017d5cc53ff1daab66668b707323060117dbf40d8518206321",
+    "qualification/Eight/engine.json": "92db2b549db044cc2aff86f0b3063642f7cf9f4906539adfa9fca3925d082df6",
+    "qualification/Eight/qualification.json": "7fa55e1192b48a630b74a2980e85eef31883b8877c28ff33218b98f8d5d8d8af",
+    "qualification/Original/engine.json": "44afe5d775dbb9aa700f5763bd4142fc8b27817f779f135b9131139033bdd66b",
+    "qualification/Original/qualification.json": "81a2cb49817ff9e3f2e26ae563f88940a7015a5a98eeb391a15a8ca159f58b80"
+  },
+  "post_hook_refreshed_unix": 1796149279.1443295
+}

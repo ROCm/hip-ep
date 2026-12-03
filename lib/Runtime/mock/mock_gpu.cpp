@@ -9,6 +9,65 @@
 #include <cstdlib>
 #include <cstring>
 
+extern "C" int wrap_qwen_qsa_group_query_attention(
+    RuntimeState *state, int, void *, void *, void *, void *, void *, void *,
+    void *, void *, void *, void *, void *, void *, void *, void *, void *,
+    void *, void *, void *, int64_t, int64_t, int64_t, int64_t) {
+  fprintf(stderr, "QwenQsaGroupQueryAttention requires the real HIP runtime\n");
+  if (void *flag = hipdnn_ep_state_get_error_flag_device_ptr(state))
+    *static_cast<int *>(flag) = -1;
+  return -1;
+}
+
+extern "C" int wrap_qwen_oga_qsa_group_query_attention(
+    RuntimeState *state, int, void *, void *, void *, void *, void *, void *,
+    void *, void *, void *, void *, void *, void *, void *, void *, void *,
+    void *, void *, void *, void *, void *, void *, int64_t, int64_t, int64_t,
+    int64_t, int64_t) {
+  fprintf(stderr,
+          "QwenOgaQsaGroupQueryAttention requires the real HIP runtime\n");
+  if (void *flag = hipdnn_ep_state_get_error_flag_device_ptr(state))
+    *static_cast<int *>(flag) = -1;
+  return -1;
+}
+
+extern "C" int wrap_llama_qsa_group_query_attention(
+    RuntimeState *state, int, void *, void *, void *, void *, void *, void *,
+    void *, void *, void *, void *, void *, void *, void *, void *, void *,
+    void *, void *, int64_t, int64_t, int64_t, int64_t) {
+  fprintf(stderr,
+          "LlamaQsaGroupQueryAttention requires the real HIP runtime\n");
+  if (void *flag = hipdnn_ep_state_get_error_flag_device_ptr(state))
+    *static_cast<int *>(flag) = -1;
+  return -1;
+}
+
+extern "C" int wrap_llama_oga_qsa_group_query_attention(
+    RuntimeState *state, int slot, void *query, void *key, void *value,
+    void *past_key, void *past_value, void *seqlens_k, void *total_seq_len,
+    void *hidden, void *projection, void *q_norm, void *pool_k_norm, void *cos,
+    void *sin, void *positions, void *selector_cache, void *native_past,
+    void *output, void *present_key, void *present_value,
+    void *present_selector_cache, int64_t B64, int64_t S64, int64_t C64,
+    int64_t D64, int64_t selector_capacity) {
+  fprintf(stderr,
+          "LlamaOgaQsaGroupQueryAttention requires the real HIP runtime\n");
+  if (void *flag = hipdnn_ep_state_get_error_flag_device_ptr(state))
+    *static_cast<int *>(flag) = -1;
+  return -1;
+}
+
+int wrap_qsa_group_query_attention(RuntimeState *state, int, void *, void *,
+                                   void *, void *, void *, void *, void *,
+                                   void *, void *, void *, void *, void *,
+                                   void *, void *, void *, void *, int64_t,
+                                   int64_t, int64_t) {
+  fprintf(stderr, "QsaGroupQueryAttention requires the real HIP runtime\n");
+  if (void *flag = hipdnn_ep_state_get_error_flag_device_ptr(state))
+    *static_cast<int *>(flag) = -1;
+  return -1;
+}
+
 #ifdef _WIN32
 #include <windows.h>
 // On Windows with static CRT, each DLL has its own stdout

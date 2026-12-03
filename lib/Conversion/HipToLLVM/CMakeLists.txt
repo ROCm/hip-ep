@@ -34,6 +34,9 @@ add_library(HipToLLVM STATIC
   TransposeLowering.cpp
   RopeLowering.cpp
   GqaLowering.cpp
+  QsaGqaLowering.cpp
+  QwenQsaGqaLowering.cpp
+  LlamaQsaGqaLowering.cpp
   MultiHeadAttentionLowering.cpp
   PagedAttentionLowering.cpp
   MatMulNBitsLowering.cpp

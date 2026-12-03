@@ -1,0 +1,87 @@
+{
+  "state": "complete",
+  "commands": [
+    [
+      "C:\\Users\\rajeevp\\claude-projects\\hip-ep\\_local\\qsa\\venv\\Scripts\\python.exe",
+      "-u",
+      "C:\\Users\\rajeevp\\claude-projects\\hip-ep\\scripts\\llama_qsa\\benchmark.py",
+      "--prefix",
+      "4096",
+      "--output",
+      "C:\\Users\\rajeevp\\claude-projects\\hip-ep\\_local\\llama-qsa\\performance\\paired-20261130\\4096"
+    ],
+    [
+      "C:\\Users\\rajeevp\\claude-projects\\hip-ep\\_local\\qsa\\venv\\Scripts\\python.exe",
+      "-u",
+      "C:\\Users\\rajeevp\\claude-projects\\hip-ep\\scripts\\llama_qsa\\benchmark.py",
+      "--prefix",
+      "16384",
+      "--output",
+      "C:\\Users\\rajeevp\\claude-projects\\hip-ep\\_local\\llama-qsa\\performance\\paired-20261130\\16384"
+    ],
+    [
+      "C:\\Users\\rajeevp\\claude-projects\\hip-ep\\_local\\qsa\\venv\\Scripts\\python.exe",
+      "-u",
+      "C:\\Users\\rajeevp\\claude-projects\\hip-ep\\scripts\\llama_qsa\\benchmark.py",
+      "--prefix",
+      "32768",
+      "--output",
+      "C:\\Users\\rajeevp\\claude-projects\\hip-ep\\_local\\llama-qsa\\performance\\paired-20261130\\32768"
+    ],
+    [
+      "C:\\Users\\rajeevp\\claude-projects\\hip-ep\\_local\\qsa\\venv\\Scripts\\python.exe",
+      "-u",
+      "C:\\Users\\rajeevp\\claude-projects\\hip-ep\\scripts\\llama_qsa\\benchmark.py",
+      "--prefix",
+      "65472",
+      "--output",
+      "C:\\Users\\rajeevp\\claude-projects\\hip-ep\\_local\\llama-qsa\\performance\\paired-20261130\\65472"
+    ]
+  ],
+  "shapes": [
+    {
+      "prefix": 4096,
+      "returncode": 0,
+      "stop_reason": null,
+      "elapsed_seconds": 62.08270192146301,
+      "log": "C:\\Users\\rajeevp\\claude-projects\\hip-ep\\_local\\llama-qsa\\performance\\paired-20261130\\4096.log"
+    },
+    {
+      "prefix": 16384,
+      "returncode": 0,
+      "stop_reason": null,
+      "elapsed_seconds": 163.1789870262146,
+      "log": "C:\\Users\\rajeevp\\claude-projects\\hip-ep\\_local\\llama-qsa\\performance\\paired-20261130\\16384.log"
+    },
+    {
+      "prefix": 32768,
+      "returncode": 0,
+      "stop_reason": null,
+      "elapsed_seconds": 338.3587579727173,
+      "log": "C:\\Users\\rajeevp\\claude-projects\\hip-ep\\_local\\llama-qsa\\performance\\paired-20261130\\32768.log"
+    },
+    {
+      "prefix": 65472,
+      "returncode": 0,
+      "stop_reason": null,
+      "elapsed_seconds": 819.7864730358124,
+      "log": "C:\\Users\\rajeevp\\claude-projects\\hip-ep\\_local\\llama-qsa\\performance\\paired-20261130\\65472.log"
+    }
+  ],
+  "source_hashes": {
+    "benchmark.py": "05e7d5541b63abfd2b7d87181857d15d00e610ffbacc82d8ba5dd613cfb20097",
+    "common.py": "5d84e9a87353c623c613abbbe0eb7e91bd3ccc6fbc9c0d7670280d82294f1116",
+    "export_eight.py": "30ad68f3004f13835b53dd437d8eec120f40fa509dce54c9b214c9b76a472943",
+    "export_original.py": "cb42c7ca1fc2d45db3472df0dd44c376522d1283d2af1487e84db7129a5189c5",
+    "native_inference.py": "761105fec4fcd12817d6952aea50ba23065668fcd6752d0cb8ad8448f0523922",
+    "preflight.py": "8a049648e23d2c6f5770f2b864a9a46502bb6c545cb68cb9065daca0fb21a759",
+    "reference.py": "8b4662ae94ba0029585d685199e297da7fde17644d49b422a006c5ceb24ed9bb",
+    "run_performance.py": "1b050c51fd2d82f6d3c99ffd96b67ccfa478d70e652ea304d44227658377838b",
+    "smoke.py": "ef71e17d9f6fc2fd2226f50431eaf822c73a9e4f9a2890e0907d2809cee14506",
+    "validate_kernels.py": "8a222677235ae2dc4a1c5f54d6acd960e302df9d937133c09cae04e59e0198ba",
+    "validate_model.py": "cf95ec0ea9995137b9cb64855f287212b2a823176c2b23ea2179c1d2ac02f5d2"
+  },
+  "validation_sha256": "79fb4edb16a59bd41c40b17447e2a6556491f16bc839fb2a3768689d586786c4",
+  "started_unix": 1796076081.1668754,
+  "elapsed_seconds": 1383.4179282188416
+}

@@ -1,0 +1,81 @@
+"""Independent FP64 selected-attention controls for the current native HIP binary."""
+import ctypes as c
+import hashlib
+import os
+from pathlib import Path
+import sys
+
+ROOT=Path(__file__).resolve().parents[2]
+sys.path.insert(0,str(ROOT/'scripts/qwen_oga_qsa'))
+from protocol import CORE,INSTALL,WORK,save,sha
+import numpy as np
+
+handles=[os.add_dll_directory(str(p)) for p in [CORE/'bin',INSTALL/'bin']]
+hip=c.CDLL(str(CORE/'bin/amdhip64_7.dll'))
+hip.hipMalloc.argtypes=[c.POINTER(c.c_void_p),c.c_size_t]
+hip.hipFree.argtypes=[c.c_void_p]
+hip.hipMemcpy.argtypes=[c.c_void_p,c.c_void_p,c.c_size_t,c.c_int]
+dll=c.CDLL(str(INSTALL/'bin/custom_kernels_gfx1151.dll'))
+function=dll.hip_qwen_qsa_attend
+function.argtypes=[c.c_void_p]*8+[c.c_int]*6
+function.restype=c.c_int
+def upload(array):
+ array=np.ascontiguousarray(array)
+ pointer=c.c_void_p()
+ assert hip.hipMalloc(c.byref(pointer),array.nbytes)==0
+ assert hip.hipMemcpy(pointer,c.c_void_p(array.ctypes.data),array.nbytes,1)==0
+ return pointer
+rng=np.random.default_rng(20261201)
+rows=[]
+for capacity,past,length in [(4096,2051,1),(4096,2052,1),(16384,8193,1),
+                             (65536,65533,1),(4096,3001,7),(65536,65520,7)]:
+ query=rng.standard_normal((1,length,24,256),dtype=np.float32).astype(np.float16)
+ key=rng.standard_normal((1,4,capacity,256),dtype=np.float32).astype(np.float16)
+ value=rng.standard_normal(key.shape,dtype=np.float32).astype(np.float16)
+ # Poison all future KV. Excluded history remains finite, so the reference
+ # also detects accidentally attending dense history. Each
+ # selected block is strictly historical, except the causal current block.
+ key[:,:,past+length:]=np.nan;value[:,:,past+length:]=np.nan
+ selected=np.empty((1,length,513),np.int32)
+ for j in range(length):
+  current=(past+j)//4
+  historical=np.arange(512,dtype=np.int32)
+  selected[0,j,:512]=historical;selected[0,j,512]=current
+ splits=16 if length==1 else 1
+ partial=np.empty((1,length,24,splits,256),np.float32)
+ stats=np.empty((1,length,24,splits,2),np.float32)
+ output=np.empty(query.shape,np.float16)
+ arrays=[query,key,value,selected,partial,stats,output]
+ pointers=[upload(a) for a in arrays]
+ try:
+  assert function(None,*pointers,1,length,past,0,length,capacity)==0
+  assert hip.hipDeviceSynchronize()==0
+  assert hip.hipMemcpy(c.c_void_p(output.ctypes.data),pointers[-1],output.nbytes,2)==0
+  assert np.isfinite(output).all()
+  expected=np.empty(query.shape,np.float64)
+  for j in range(length):
+   position=past+j
+   tokens=np.array([4*int(g)+t for g in selected[0,j] for t in range(4)
+                    if 4*int(g)+t<=position],np.int64)
+   assert len(set(tokens))==len(tokens) and len(tokens)<=2052
+   for head in range(24):
+    k=key[0,head//6,tokens].astype(np.float64)
+    v=value[0,head//6,tokens].astype(np.float64)
+    logits=(k@query[0,j,head].astype(np.float64))*0.0625
+    weights=np.exp(logits-logits.max());weights/=weights.sum()
+    expected[0,j,head]=weights@v
+  error=float(np.sqrt(np.mean((output.astype(np.float64)-expected)**2)) /
+              np.sqrt(np.mean(expected**2)))
+  maximum=float(np.max(np.abs(output.astype(np.float64)-expected)))
+  assert error<0.003 and maximum<0.005,(capacity,past,length,error,maximum)
+  rows.append(dict(capacity=capacity,past=past,query_tokens=length,
+                   relative_rms=error,max_abs=maximum,finite=True,
+                   future_kv_poisoned=True,reference='Independent NumPy FP64 softmax over explicit causal selected token IDs'))
+ finally:
+  for pointer in pointers:assert hip.hipFree(pointer)==0
+result=dict(state='passed',rows=rows,source_sha256=sha(__file__),
+ kernel_sha256=sha(INSTALL/'bin/custom_kernels_gfx1151.dll'),
+ hip_sha256=sha(CORE/'bin/amdhip64_7.dll'),build_proof_sha256=sha(WORK/'build-proof.json'),
+ scope='Bounded numerical controls only; no model generation, tuning, training or performance sweep')
+save(WORK/'attention-validation.json',result)
+print('Passed',len(rows),'native HIP selected-attention cases against FP64',flush=True)

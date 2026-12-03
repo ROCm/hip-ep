@@ -1,0 +1,3924 @@
+{
+  "state": "complete",
+  "platform": "Windows-11-10.0.26200-SP0",
+  "gpu": "_CudaDeviceProperties(name='AMD Radeon(TM) 8060S Graphics', major=11, minor=5, gcnArchName='gfx1151', total_memory=102227MB, multi_processor_count=20, uuid=30303030-3031-3935-3030-303030303030, pci_bus_id=195, pci_device_id=0, pci_domain_id=0, L2_cache_size=2MB)",
+  "torch": "2.13.0+rocm10.0.0",
+  "hip": "7.15.26333",
+  "onnxruntime": "1.31.0",
+  "batch": 1,
+  "prefix": 16384,
+  "capacity": 16448,
+  "power_before": {
+    "ac_line_status": 1,
+    "battery_flag": 1,
+    "battery_percent": 93
+  },
+  "selector_asset": {
+    "repo_id": "rajeevp/llama-3.1-8b-qsa-8-selectors",
+    "revision": "89ecc3f405116f1113b8bd798acd261d84c2dfe9",
+    "filename": "selectors.safetensors",
+    "sha256": "3fbd660bb39c7ec6b53e78bba159673658b35e138ccce441af76e70e8cb1cd78",
+    "metadata_sha256": {
+      "selector_config.json": "60beb5189ec0c0a59ca75036c67b16391338a38247a93691337eeb30a20ee630",
+      "provenance.json": "63d5a2b9720cbe9079ca8bc5e5f5794db7bb3e3775d2ec84753e3c46f8f1e163",
+      "LICENSE": "bf2eac60b81e5c5f779fc3b4849d3bfacfd63f97f3eb68b44e9c6868c5801712",
+      "NOTICE": "b44b10a4cdd2439cffc97817474158b055873d3d487078ebafe39252a95c14b7"
+    },
+    "historical_export_identity_sha256": "42127f2abbdf0735eec3e1f793cc1c2b9d336715e1de05e6e280d8da756719e4",
+    "tensor_count": 24
+  },
+  "build_hashes": {
+    "bin\\hipgpu.dll": "b0fdee9b3e4c789225c3194a4f13827cf512739c8732fd61d0134c5b7b283c4d",
+    "bin\\custom_kernels_gfx1151.dll": "e648d5f2a31eaebb6ad131a7f93399f33f8b3162882f92f8f80356be69563123",
+    "bin\\hip-compiler.exe": "96af39acdacf45a378b67a12789d0ac46dda5f5e081eafa3d9a70c117ca5fbcf",
+    "bin\\hip-mlir-opt.exe": "1c77439c7f5bcc82d5057ba9077b1d83e886434b91b101a0527606a67b8e71e1"
+  },
+  "models": {
+    "Original": {
+      "model": "meta-llama/Llama-3.1-8B-Instruct",
+      "revision": "0e9e39f249a16976918f6564b8830bc894c89659",
+      "layers": 32,
+      "variant": "Original",
+      "bits": 4,
+      "quantization": "RTN W4A16 group128; FP16 absmax scales; ties-to-even; implicit midpoint8",
+      "activations": "FP16",
+      "kv": "FP16",
+      "selectors_loaded": false,
+      "rotary": "full128; official llama3 scaling; FP32 native tables/rotation, then FP16 Q/K",
+      "maximum_capacity": 65536,
+      "projections": {
+        "model.layers.0.self_attn.q_proj": {
+          "K": 4096,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "8d79ff71f0ca766b71932d461a27f3227c959953e950354dfd4a35dcdc516aed"
+        },
+        "model.layers.0.self_attn.k_proj": {
+          "K": 4096,
+          "N": 1024,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "68dee8bbc882484dfce9ea9ff61cc9926f394b34102d807e8d5e2962610aeabd"
+        },
+        "model.layers.0.self_attn.v_proj": {
+          "K": 4096,
+          "N": 1024,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "46c81f80dc333269dda023ece91b68fa91b57e1f59c22c140f32676ac04e6d36"
+        },
+        "model.layers.0.self_attn.o_proj": {
+          "K": 4096,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "e26235d5a24495f73ce282213209e744365d6ee8c479a325b2a5791ef1c6a244"
+        },
+        "model.layers.0.mlp.gate_proj": {
+          "K": 4096,
+          "N": 14336,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "887518dff72872899c8896f73fece96b881386c1108c29ef3d0229043347a7e1"
+        },
+        "model.layers.0.mlp.up_proj": {
+          "K": 4096,
+          "N": 14336,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "5c309100377f693d5b0d0a9fbd68b3d6cb417e3382bec10c03fd8bac0b822430"
+        },
+        "model.layers.0.mlp.down_proj": {
+          "K": 14336,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "7ea9e2d258a852b0c7bdd3688b05365aaa1c45b19340101eb4ea9ad510a6e219"
+        },
+        "model.layers.1.self_attn.q_proj": {
+          "K": 4096,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "c8aa7ae816b657d03cd7227985c8905c8960b19452a025ed387c352d706595a7"
+        },
+        "model.layers.1.self_attn.k_proj": {
+          "K": 4096,
+          "N": 1024,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "c9c35fa8216352892a7d93ed849acfacbdf640b9332970b0e66aeeccf11b78c6"
+        },
+        "model.layers.1.self_attn.v_proj": {
+          "K": 4096,
+          "N": 1024,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "6f4057f04e917f4dbb8d5c11e1294e638e306361cc6b1866c55330f166b877db"
+        },
+        "model.layers.1.self_attn.o_proj": {
+          "K": 4096,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "7743d0e8ee92f1ed3e8751d94304f126cbde2bb34d7c73dc00f2a55dcf48e6da"
+        },
+        "model.layers.1.mlp.gate_proj": {
+          "K": 4096,
+          "N": 14336,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "dfc357fbe58983914717c2505b32ad0d84b4c25b1e33ff546217f55d91aab20a"
+        },
+        "model.layers.1.mlp.up_proj": {
+          "K": 4096,
+          "N": 14336,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "084c65a9b7bd641e397430a06b3272db01d9098c53b2b8eccf463376d779a160"
+        },
+        "model.layers.1.mlp.down_proj": {
+          "K": 14336,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "5e9a199d8916319ae21e2a35d2925c1558a96bfd2507e93afb24cf028081bac2"
+        },
+        "model.layers.2.self_attn.q_proj": {
+          "K": 4096,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "cb38c4896a79da80616fda2dcb94c1d7ceaf6efcd5b655d1eaa2d636d4c0dcaa"
+        },
+        "model.layers.2.self_attn.k_proj": {
+          "K": 4096,
+          "N": 1024,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "fafdeddfab4dfa1bf91d14bd8969b653b123aab013806d16247bf8d998570191"
+        },
+        "model.layers.2.self_attn.v_proj": {
+          "K": 4096,
+          "N": 1024,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "5c5a7250359e9b62f959064f531f4b8ee3b52425f227deebf472c9aade1de077"
+        },
+        "model.layers.2.self_attn.o_proj": {
+          "K": 4096,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "96b64d5841ea2d27db873b7f8e26ab677bbd841602bb99136ab7688b7f876389"
+        },
+        "model.layers.2.mlp.gate_proj": {
+          "K": 4096,
+          "N": 14336,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "53a8489768c0bf8e3a8a37162a8ee52de4cb6286dd07e3feaaa35810874c2e93"
+        },
+        "model.layers.2.mlp.up_proj": {
+          "K": 4096,
+          "N": 14336,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "9c101dc537fcb6a8239444061da0826bf5a41bf27a62d6408389c2ff07f37202"
+        },
+        "model.layers.2.mlp.down_proj": {
+          "K": 14336,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "d051fa9af6161d3a553f34466e8d4e39a6b711a70dbf97b6b0536f9419a5e604"
+        },
+        "model.layers.3.self_attn.q_proj": {
+          "K": 4096,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "bb247fdfc183bbed48c2cf31fcc8448dd9d92e46cf4b8bad0af38e455af2555e"
+        },
+        "model.layers.3.self_attn.k_proj": {
+          "K": 4096,
+          "N": 1024,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "28d2f03e31e1c9e6edc421318a97715a6d69c0a0527959bb03aa2cbb2daaabc3"
+        },
+        "model.layers.3.self_attn.v_proj": {
+          "K": 4096,
+          "N": 1024,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "d9bda45a7d5607d9e8a79f689e8ddcf35a787cae5f1b5c4063e53d838be822eb"
+        },
+        "model.layers.3.self_attn.o_proj": {
+          "K": 4096,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "3419d810100c25825a2877dd93cb81342960d4acea73177b3609c5f99a4eb304"
+        },
+        "model.layers.3.mlp.gate_proj": {
+          "K": 4096,
+          "N": 14336,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "13d42eed1d2246dfa9120ca94fa42a25748c6cefc9129de3eccc60d0ec152b8e"
+        },
+        "model.layers.3.mlp.up_proj": {
+          "K": 4096,
+          "N": 14336,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "d18b90de4e097d2d881d0d95ac5c4cf6d238a95477c7f1f1d7255550f16b216b"
+        },
+        "model.layers.3.mlp.down_proj": {
+          "K": 14336,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "837ecfd3d612c13372f2dc067243ce34c2d03c44b5c246aa83647f94a61e7dd9"
+        },
+        "model.layers.4.self_attn.q_proj": {
+          "K": 4096,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "c9ed07498b037ffca1c95dcea8de9dd440be88efb3fa31d7bd49d31a335220f3"
+        },
+        "model.layers.4.self_attn.k_proj": {
+          "K": 4096,
+          "N": 1024,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "1e5c5dcea40bb0650ac666f7b63f5c6f54621eef6f089f318050443332d45ec3"
+        },
+        "model.layers.4.self_attn.v_proj": {
+          "K": 4096,
+          "N": 1024,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "33e644307d396b69408dce31df259d5248a727d75a437b780e3613e412179bec"
+        },
+        "model.layers.4.self_attn.o_proj": {
+          "K": 4096,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "1aad408df2231bbe6e68c2de60d27801c628b6223fd80d1a4d2d2def2e28cdbe"
+        },
+        "model.layers.4.mlp.gate_proj": {
+          "K": 4096,
+          "N": 14336,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "46dd3b0e04158030a4b857727dfc96e7ecafc752ffb1747a666352f7b9504cdd"
+        },
+        "model.layers.4.mlp.up_proj": {
+          "K": 4096,
+          "N": 14336,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "fe7ee13c1f471a3b9c9333cc040ee162c8470d2c562bcbbf26eb8ac665d93caf"
+        },
+        "model.layers.4.mlp.down_proj": {
+          "K": 14336,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "4a82b86695aa6c2322328c5ba5598c08f95020a029761e5bf36e9683bea476f5"
+        },
+        "model.layers.5.self_attn.q_proj": {
+          "K": 4096,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "c4cb6b6bcccd1405f5fb6015244f01882cebdbe4e3e007821663c9f13ffb046d"
+        },
+        "model.layers.5.self_attn.k_proj": {
+          "K": 4096,
+          "N": 1024,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "df0df6b8be66add97df3c74175aca61577e78cb1086a4812213ea6b368f3b199"
+        },
+        "model.layers.5.self_attn.v_proj": {
+          "K": 4096,
+          "N": 1024,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "e5685bb456521201e2d734046f650b90ac036dc129f1338a4c0bf223a2c08f88"
+        },
+        "model.layers.5.self_attn.o_proj": {
+          "K": 4096,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "a8c977d057662025fe42185f927c5f7c02f9604cf64ab004b54340ff2fa498b4"
+        },
+        "model.layers.5.mlp.gate_proj": {
+          "K": 4096,
+          "N": 14336,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "d178795e37c605776d6949c44834dac34165d24f69b967a0433db5f6f1ceffa2"
+        },
+        "model.layers.5.mlp.up_proj": {
+          "K": 4096,
+          "N": 14336,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "0482b3aee12bef00bf5e1c5e978c6352a34abf961830d23cd208735001e758dd"
+        },
+        "model.layers.5.mlp.down_proj": {
+          "K": 14336,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "68546ed70792e5ada30bf375c9dd12416985d6fe05f0993c15d274f1dab15485"
+        },
+        "model.layers.6.self_attn.q_proj": {
+          "K": 4096,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "dba0ab23bec6b750c2b67eab95eea9e4672206d591a9afecffcd4b21aea88a62"
+        },
+        "model.layers.6.self_attn.k_proj": {
+          "K": 4096,
+          "N": 1024,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "70635fbbb2cb30a9aa56ec723cc3196afe933b301d790f1ea3f242915a3526bf"
+        },
+        "model.layers.6.self_attn.v_proj": {
+          "K": 4096,
+          "N": 1024,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "d457d73a022a8d257a83f24ae1d47c36f9b04b89056022ba8155793e5ccae1cd"
+        },
+        "model.layers.6.self_attn.o_proj": {
+          "K": 4096,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "c8c54bb8cae18281094cec060905ef253112bc369150d8506ea6e02be4cfc77a"
+        },
+        "model.layers.6.mlp.gate_proj": {
+          "K": 4096,
+          "N": 14336,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "4cb6588ddc1ed9c2aab6da6a12d41acf24dcc2ff3ca3b25e2e82631ee536f9fe"
+        },
+        "model.layers.6.mlp.up_proj": {
+          "K": 4096,
+          "N": 14336,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "3f524dcc95831a143dca1ff9a13d18117599c42fa9ae4bf68b94ee3a62122b55"
+        },
+        "model.layers.6.mlp.down_proj": {
+          "K": 14336,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "266772cd3c97c9fcd0626bf32a3092182433739fb2065bed3d7006036bdcc44c"
+        },
+        "model.layers.7.self_attn.q_proj": {
+          "K": 4096,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "f439e878bc308f567030030c954e2903b0c32451fbf29118cf7165fc7ec355e3"
+        },
+        "model.layers.7.self_attn.k_proj": {
+          "K": 4096,
+          "N": 1024,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "0d71a94a0ec05c86ada68d1b5015402bf974d58af12276566dcf8fb6e87f6f0f"
+        },
+        "model.layers.7.self_attn.v_proj": {
+          "K": 4096,
+          "N": 1024,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "8ec4a22b80d4befdc5ac9dc1defca5fffd63a742b67217d83c72ea460f5e045e"
+        },
+        "model.layers.7.self_attn.o_proj": {
+          "K": 4096,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "fcf2759ce5d7de79ac64f8ce7ada6d9966229aebe30777aa47dbfa4ddbf0d102"
+        },
+        "model.layers.7.mlp.gate_proj": {
+          "K": 4096,
+          "N": 14336,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "f44b0399c295417474ccd0e45944e878a980c2bce0bcf26d391350fff29f69d9"
+        },
+        "model.layers.7.mlp.up_proj": {
+          "K": 4096,
+          "N": 14336,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "15e28386ea073a1d547ba33e305e2df1f7a275663154ad2e82e854cf0f4b96d1"
+        },
+        "model.layers.7.mlp.down_proj": {
+          "K": 14336,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "492f0c9688eba8219d0a84e3766ebbaef37fc910c94863a9ffe9e2d327cdfc64"
+        },
+        "model.layers.8.self_attn.q_proj": {
+          "K": 4096,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "3cd7df6a8ee67badbcf6c697a252086def84abc0c65fb07baecac6889733c978"
+        },
+        "model.layers.8.self_attn.k_proj": {
+          "K": 4096,
+          "N": 1024,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "1247aff8107edefb5e7a3ec57b89e94ede609f1a33d1ef02fabd6d8422b41d58"
+        },
+        "model.layers.8.self_attn.v_proj": {
+          "K": 4096,
+          "N": 1024,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "c8fcb5ed1b6bac23f86db92e7758f21286242efe2ff15cd86980749bb65b832f"
+        },
+        "model.layers.8.self_attn.o_proj": {
+          "K": 4096,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "29d772dc3f86af365db356d5aa81216746c6c86f82f884442adec46dcf3be145"
+        },
+        "model.layers.8.mlp.gate_proj": {
+          "K": 4096,
+          "N": 14336,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "c123883900717828eee7455cb3c8321fd4377e5ab19fffe0ce54c22df3a7a7d8"
+        },
+        "model.layers.8.mlp.up_proj": {
+          "K": 4096,
+          "N": 14336,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "261ef5e5cd4e9ac9f719632d82b5b54d9a3cec91423070e951b863058f0fbf46"
+        },
+        "model.layers.8.mlp.down_proj": {
+          "K": 14336,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "dbcb9da399c8b71d1f50b1dbe6b582b9d2c18a98921a2d3f900981a1e3690e00"
+        },
+        "model.layers.9.self_attn.q_proj": {
+          "K": 4096,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "ee51b20413f09ee78c260501cbf24e0ce853b3061e6c8580f215796e63178bf2"
+        },
+        "model.layers.9.self_attn.k_proj": {
+          "K": 4096,
+          "N": 1024,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "a5e5c3f12fa571dd4cc0e97fa2219b48476f93627cd3d0ca59bf854242e8411b"
+        },
+        "model.layers.9.self_attn.v_proj": {
+          "K": 4096,
+          "N": 1024,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "bc3e96bb5ee187e4b0c50ce51da70b5d1fc7e040358dace76942f2e1fded9b73"
+        },
+        "model.layers.9.self_attn.o_proj": {
+          "K": 4096,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "d39ae5a862307d63bc11eec5305b6984cea1f8fa68f28641e0bdb88082996673"
+        },
+        "model.layers.9.mlp.gate_proj": {
+          "K": 4096,
+          "N": 14336,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "8412d656310ecd7b25bcbd8112917100dab240edd2135cb209b629f9897dcfcc"
+        },
+        "model.layers.9.mlp.up_proj": {
+          "K": 4096,
+          "N": 14336,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "823234d0dad565acb6ae6174dcee20f547ae503f215d0beda9f5752db4abae52"
+        },
+        "model.layers.9.mlp.down_proj": {
+          "K": 14336,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "d6f4248a269e990af4b10041c73ef009b0304ad4728647c58544ec9b014a019b"
+        },
+        "model.layers.10.self_attn.q_proj": {
+          "K": 4096,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "8ec1bdc4ebbfcc53a2d8e401156b6a0f59387b3f245078fc1a54d6106e38a657"
+        },
+        "model.layers.10.self_attn.k_proj": {
+          "K": 4096,
+          "N": 1024,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "31607e370d5699b918db8512c69bf997dd68f525c0a955c581daaad8f4dc1e04"
+        },
+        "model.layers.10.self_attn.v_proj": {
+          "K": 4096,
+          "N": 1024,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "c1bfcf82749a15641f55be9f7eb1cc6fec0bfe9bdf3d02afc2962277b1d95667"
+        },
+        "model.layers.10.self_attn.o_proj": {
+          "K": 4096,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "150d4860ad233c240da086b00f404a48271882ae95581fd98fe9a21d442fa22c"
+        },
+        "model.layers.10.mlp.gate_proj": {
+          "K": 4096,
+          "N": 14336,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "dd15a676ea5b96285cfe7ed48462ebb18eeca7b6b7320de717c1f7f1b28d88fd"
+        },
+        "model.layers.10.mlp.up_proj": {
+          "K": 4096,
+          "N": 14336,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "b666e20ee884abbbbc0544b16072f99229d6782e69a9018c00bb1e9f031e5ad7"
+        },
+        "model.layers.10.mlp.down_proj": {
+          "K": 14336,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "3d132d4b9de4930d842679266c011cb10307d534aba77e7f02c7a737d0ce5d43"
+        },
+        "model.layers.11.self_attn.q_proj": {
+          "K": 4096,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "955b35b715cbf9d2de1b044e6e5c2c0a681e500577da1517a0731da287b846ec"
+        },
+        "model.layers.11.self_attn.k_proj": {
+          "K": 4096,
+          "N": 1024,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "6df043576ccdcc2cc34ffde69ca6c6689f3587fe47301a9b0684b34e279d0d9a"
+        },
+        "model.layers.11.self_attn.v_proj": {
+          "K": 4096,
+          "N": 1024,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "27c53f4b3ad62b640e5ff5d07e9b5ef64f518202b3d82dad4b334ddf2a8eb6a7"
+        },
+        "model.layers.11.self_attn.o_proj": {
+          "K": 4096,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "a7792a36f3bfb51ccd3b0e5e4da6b53dd3a290ab595c1cb7bc5127b063833c47"
+        },
+        "model.layers.11.mlp.gate_proj": {
+          "K": 4096,
+          "N": 14336,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "e4c4efeec1d04461d7aa80198d3dd24aae54f5a2eddd0ad28886542d86dc85da"
+        },
+        "model.layers.11.mlp.up_proj": {
+          "K": 4096,
+          "N": 14336,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "edb6c8963f1ca34031ad1c843e638926306de4975ff67b6a0ea76b7d23d5339d"
+        },
+        "model.layers.11.mlp.down_proj": {
+          "K": 14336,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "24f62e4f9f018910ecc38c4de93d169dd5ff0642ca33d47e9a0301ad4116d070"
+        },
+        "model.layers.12.self_attn.q_proj": {
+          "K": 4096,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "34e3799208bbf6c0a7a7c8a2034f6acbcdb18bee998ff4b9333f99d5d43f58ba"
+        },
+        "model.layers.12.self_attn.k_proj": {
+          "K": 4096,
+          "N": 1024,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "ef962c42a730c681dd425c4d3dd364e24d5832e4ab5a451bff081d4a5920f876"
+        },
+        "model.layers.12.self_attn.v_proj": {
+          "K": 4096,
+          "N": 1024,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "dee891205e20787d3d53dfa8dc9892fc113a0147478dc173bd08b794c34fee3b"
+        },
+        "model.layers.12.self_attn.o_proj": {
+          "K": 4096,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "412cfe48539c0e4d6d034f4e940c7c16cf338dce6a5d69243755066a91ff00af"
+        },
+        "model.layers.12.mlp.gate_proj": {
+          "K": 4096,
+          "N": 14336,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "52a61a9f27506b8e3084044f2f179954786af43eb9a6948d126877a19561d5bb"
+        },
+        "model.layers.12.mlp.up_proj": {
+          "K": 4096,
+          "N": 14336,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "6da1a5653d7f6a42aee373a87f5861ebcfe1a888e5ba3f3c98c29136cab0bb5a"
+        },
+        "model.layers.12.mlp.down_proj": {
+          "K": 14336,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "d84ae0cc6dcee997c2938c99e54769b751e1bf076619a2beb9d211db9f0f371a"
+        },
+        "model.layers.13.self_attn.q_proj": {
+          "K": 4096,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "7f77684e6875c92b0761d3d39b8156d18778649843bb660686cd2fb1fdbed379"
+        },
+        "model.layers.13.self_attn.k_proj": {
+          "K": 4096,
+          "N": 1024,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "3496a408ec651190e5d35b3997777cdd0dd96fb9db187edf75be4cb8950f839a"
+        },
+        "model.layers.13.self_attn.v_proj": {
+          "K": 4096,
+          "N": 1024,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "028659ccc986efc08cc1d48610ac8430ad50025d6408515fb81ab49c6c0bc0ff"
+        },
+        "model.layers.13.self_attn.o_proj": {
+          "K": 4096,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "57bdb5efebb66af65950840def8ea34886c8f9f45e32fc883c45ab46d4124abd"
+        },
+        "model.layers.13.mlp.gate_proj": {
+          "K": 4096,
+          "N": 14336,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "7c704a3ed4e10319c01a1cc60baa1cd22031524f8b01c49e2b5be2ab92bc7368"
+        },
+        "model.layers.13.mlp.up_proj": {
+          "K": 4096,
+          "N": 14336,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "e6165732ded1550f8055b18849eaf2e99757618f62cbebf6e1f5b573fe35e43f"
+        },
+        "model.layers.13.mlp.down_proj": {
+          "K": 14336,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "387badc8cce3d711a2eb79d3bac5f62e9b34c452f0b37218acef79684be76020"
+        },
+        "model.layers.14.self_attn.q_proj": {
+          "K": 4096,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "ccca7f000a07a37c5aea35ba9a9d48cd29682e3e417c279bbc81b45c5d7b26d9"
+        },
+        "model.layers.14.self_attn.k_proj": {
+          "K": 4096,
+          "N": 1024,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "f1f1de3e08f4b3bfd751018d099b9bedcf4d27717b9e86395af26c613e087b7e"
+        },
+        "model.layers.14.self_attn.v_proj": {
+          "K": 4096,
+          "N": 1024,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "02e7d76b0f9b8ea6c89c01ce56debc92a08f5971c28cb8121f734edcf3dfdd6c"
+        },
+        "model.layers.14.self_attn.o_proj": {
+          "K": 4096,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "f11c6dbcef2b5c5fde3c0cb07f69eb5544a8f6ba1c1fee60342d8cb7c5b901ed"
+        },
+        "model.layers.14.mlp.gate_proj": {
+          "K": 4096,
+          "N": 14336,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "19cbd9494a627dfb5f37b3f17880721b84293f57dd6735f66728e86405d5d34f"
+        },
+        "model.layers.14.mlp.up_proj": {
+          "K": 4096,
+          "N": 14336,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "7bc48408358f716a976bb81e8b77e560d623dc17838d186a540fc807713b4057"
+        },
+        "model.layers.14.mlp.down_proj": {
+          "K": 14336,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "d753d9a88e7d5056567393f30bec095c429b61850a83fb5ae8532766dc306433"
+        },
+        "model.layers.15.self_attn.q_proj": {
+          "K": 4096,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "d79a7ec63e4149366c3d83757042e080419332270721ba1995fee391f9cd8352"
+        },
+        "model.layers.15.self_attn.k_proj": {
+          "K": 4096,
+          "N": 1024,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "3f297799cb528bf36987043e61265773c49b97fd4e13bdd988a1286a0bdfb666"
+        },
+        "model.layers.15.self_attn.v_proj": {
+          "K": 4096,
+          "N": 1024,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "17bdd96477b452d741b904cd2e80903f6144a609a878d04b2844ddc2b3382676"
+        },
+        "model.layers.15.self_attn.o_proj": {
+          "K": 4096,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "7edc0296d50d5b79b31d30202d05172538d8e5c9a84186b52110530becd34f40"
+        },
+        "model.layers.15.mlp.gate_proj": {
+          "K": 4096,
+          "N": 14336,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "fa1542a0dd9b90c3deecde101a96a68acf6a6af54dd5ba8a5dc8244f50caa7af"
+        },
+        "model.layers.15.mlp.up_proj": {
+          "K": 4096,
+          "N": 14336,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "fdf9154557a9501810716c8c3768f7447c79c7e8b4605aeb4b42768d90ac0085"
+        },
+        "model.layers.15.mlp.down_proj": {
+          "K": 14336,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "c5378d62833107b29dba18744a9d71d2f4bb6a347ae71245ba4b1e3a90135851"
+        },
+        "model.layers.16.self_attn.q_proj": {
+          "K": 4096,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "0e1bb33a9958d60939ca5cb6557ab6facc0eab20f868b2233d725b7a478b6364"
+        },
+        "model.layers.16.self_attn.k_proj": {
+          "K": 4096,
+          "N": 1024,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "2093709ed09c3bdb90011df45529476d34df3aba8212f73fadc57a43a8adc3ef"
+        },
+        "model.layers.16.self_attn.v_proj": {
+          "K": 4096,
+          "N": 1024,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "f1d15c4124d863fbbfc5ec4befd8423287f8ad5b7997be20b352eefebf7d4c9f"
+        },
+        "model.layers.16.self_attn.o_proj": {
+          "K": 4096,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "eda6753f71d8dfa6e9059327b43a8b66b0905bfe1f1b7c1da7456cd541f411e9"
+        },
+        "model.layers.16.mlp.gate_proj": {
+          "K": 4096,
+          "N": 14336,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "f743387536360d065dc02119f8a0b997c12f23bdda10f7b2663b7d493663b9dd"
+        },
+        "model.layers.16.mlp.up_proj": {
+          "K": 4096,
+          "N": 14336,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "5f2c3cd0198e924c59f4272313a152ab1b207ba0eb3cc28261897f0360268916"
+        },
+        "model.layers.16.mlp.down_proj": {
+          "K": 14336,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "ae8910211026e4d44eec9493c02090a6864b6b418b54a82614a1d7dfcc818281"
+        },
+        "model.layers.17.self_attn.q_proj": {
+          "K": 4096,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "8a47d749e3e043db7d59fdb1f015c3711ce256758672aee370c63d1971bb4bd2"
+        },
+        "model.layers.17.self_attn.k_proj": {
+          "K": 4096,
+          "N": 1024,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "bdb7bf9dc29c89157b3aac3f82a9f764265b04e38313572aaea17f0b7953c28a"
+        },
+        "model.layers.17.self_attn.v_proj": {
+          "K": 4096,
+          "N": 1024,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "aa54739de2128181d381fd28d843e432cad07253af8972b5afdb75c84545dc42"
+        },
+        "model.layers.17.self_attn.o_proj": {
+          "K": 4096,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "99e6f1e40a383fb059735f8e3f86f4031574aba4acf85934ce1a72d0bd56e267"
+        },
+        "model.layers.17.mlp.gate_proj": {
+          "K": 4096,
+          "N": 14336,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "7808c7bf1f7d521b262855971e580b0d21facd41fa9fab656329bdff66d362ee"
+        },
+        "model.layers.17.mlp.up_proj": {
+          "K": 4096,
+          "N": 14336,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "65c1beda952065ade88a31b22f4a56e0057c4377f63b137068bebfab0a43a615"
+        },
+        "model.layers.17.mlp.down_proj": {
+          "K": 14336,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "51a9c02e2ba0aea8896a47a8bc5e3cf66e24c0159f2854f1cd6e0ce54da51fdf"
+        },
+        "model.layers.18.self_attn.q_proj": {
+          "K": 4096,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "8452b68ae951d7fdbf0c06c1da753530127fd45561aee8049e104be0211eee2d"
+        },
+        "model.layers.18.self_attn.k_proj": {
+          "K": 4096,
+          "N": 1024,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "abf8fe77b7205b952fa6426104c77feb191d00f1abef40844a8ab788799b2a57"
+        },
+        "model.layers.18.self_attn.v_proj": {
+          "K": 4096,
+          "N": 1024,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "621e01fa55d9f274bfb1cee52401b65a51f99efd431708568b96be3779f9f70e"
+        },
+        "model.layers.18.self_attn.o_proj": {
+          "K": 4096,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "6dae4821f4d04e07aa8ff3f376595484f34312d0e035f60eef38382fdc174d4b"
+        },
+        "model.layers.18.mlp.gate_proj": {
+          "K": 4096,
+          "N": 14336,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "6b93961dea4ffcaf1d36bbaded0999acbb175861575d70e41dab2ff8fdee50f3"
+        },
+        "model.layers.18.mlp.up_proj": {
+          "K": 4096,
+          "N": 14336,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "645a2d1371b77033cae9909eeec000d19bb3abc40e3b4e9c772c6d598d5a0670"
+        },
+        "model.layers.18.mlp.down_proj": {
+          "K": 14336,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "d97118c4397f0b3cd2ab0dd5f0b930e8fb190476e08d43d584154561fc80e5be"
+        },
+        "model.layers.19.self_attn.q_proj": {
+          "K": 4096,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "cc82e15b2f724ed1d00ad0e04667ea406d92cc1c48193b155cfcda5511128431"
+        },
+        "model.layers.19.self_attn.k_proj": {
+          "K": 4096,
+          "N": 1024,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "0b911b5742000739c00a7ac3f834b89e9cce904312be65bb7851d8dfdfc36712"
+        },
+        "model.layers.19.self_attn.v_proj": {
+          "K": 4096,
+          "N": 1024,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "6f8fd860b8f164f9c1e85a5accd8ce8fe16c6dc71239a3eb1c2cdd92a6637ef3"
+        },
+        "model.layers.19.self_attn.o_proj": {
+          "K": 4096,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "840a0cc7d24083bb8f440621bf5e083670ff46f89af284386bb78467687749ab"
+        },
+        "model.layers.19.mlp.gate_proj": {
+          "K": 4096,
+          "N": 14336,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "72a4d036dd3a5228526317e32d3017536a8790ac0aa9c89a09882a7902b5a2f5"
+        },
+        "model.layers.19.mlp.up_proj": {
+          "K": 4096,
+          "N": 14336,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "8fe4aee3077cef1a0c68dbb98581eb52f7abddb7a4ddee469ec383c688de2219"
+        },
+        "model.layers.19.mlp.down_proj": {
+          "K": 14336,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "a80184ef3fc882ef375fe08bd4a01bc3b4084b72b2d3873f15b887503790f643"
+        },
+        "model.layers.20.self_attn.q_proj": {
+          "K": 4096,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "66204fddd2038f5a719b88febf3c98532253eb364c40ea17809ab157a7c2e35f"
+        },
+        "model.layers.20.self_attn.k_proj": {
+          "K": 4096,
+          "N": 1024,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "56ae0bac1da7d27e3b2fe1a865203e1140234d757fe7ea6ffd9bba31df7e9e6d"
+        },
+        "model.layers.20.self_attn.v_proj": {
+          "K": 4096,
+          "N": 1024,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "0797873b9294d2b5d0d58bd2885b0bd9c79464734cbff17494eed1d2f63086b3"
+        },
+        "model.layers.20.self_attn.o_proj": {
+          "K": 4096,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "2b76244af1372e2096502c5d3528415798aa856864f97432cbd5926266925635"
+        },
+        "model.layers.20.mlp.gate_proj": {
+          "K": 4096,
+          "N": 14336,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "59167845a2a88186e4c6fe2a87990694fab4b635c8fb7bde8fc9040cfa64bff5"
+        },
+        "model.layers.20.mlp.up_proj": {
+          "K": 4096,
+          "N": 14336,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "82c715728099659514bc1b972509bdee944e9b6fb18b1db908ac900ec9f785e0"
+        },
+        "model.layers.20.mlp.down_proj": {
+          "K": 14336,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "466a19b3a7e05bc4274732c098d880de2fc566643e06205bc75978e8013a80f1"
+        },
+        "model.layers.21.self_attn.q_proj": {
+          "K": 4096,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "6f5a4aa291edd926b1c6d1bd7e28d8bb472185c772034ea5a237c809f0b719c4"
+        },
+        "model.layers.21.self_attn.k_proj": {
+          "K": 4096,
+          "N": 1024,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "c651a719f9942bb86590d2e50688a5a369c47872688f41eed56116e4cca84ec8"
+        },
+        "model.layers.21.self_attn.v_proj": {
+          "K": 4096,
+          "N": 1024,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "4048d0f672fb2631f1baf979b6be702ca452a8024ab0c15646a98ea6b81689cc"
+        },
+        "model.layers.21.self_attn.o_proj": {
+          "K": 4096,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "6a53d72cffb8b0e983088a13dcf53d52a0d8e7da1786ed13f71a33041ba12df6"
+        },
+        "model.layers.21.mlp.gate_proj": {
+          "K": 4096,
+          "N": 14336,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "57979b54e62140a726daf286adcfc3d6926690b281587c10f9958059ac765c71"
+        },
+        "model.layers.21.mlp.up_proj": {
+          "K": 4096,
+          "N": 14336,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "05244e2d830ff3441fca23539da5f54d839cdd8388e1b2c189767d1895ab1745"
+        },
+        "model.layers.21.mlp.down_proj": {
+          "K": 14336,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "7ea0e5f009c58a9a50fd45e0e672f6fd3d030c9c9895eec49a8bdae60477a5c3"
+        },
+        "model.layers.22.self_attn.q_proj": {
+          "K": 4096,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "2af8065b8d64c2d3dc79ce8453d2e5a8791fa76c6c732365c961f055d20147a8"
+        },
+        "model.layers.22.self_attn.k_proj": {
+          "K": 4096,
+          "N": 1024,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "df1929a12a711fd43e712325b13ab202c49d85b3d875d43c8c8486dfb3f17864"
+        },
+        "model.layers.22.self_attn.v_proj": {
+          "K": 4096,
+          "N": 1024,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "93f4860231630aeb131617c79d48046125388662826b96b3476893f68a148bb3"
+        },
+        "model.layers.22.self_attn.o_proj": {
+          "K": 4096,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "a7ac29a6f1190bab4ebcc4e193a4eff6c52074743000ac7d99e2d3ec12fc4687"
+        },
+        "model.layers.22.mlp.gate_proj": {
+          "K": 4096,
+          "N": 14336,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "03e6f765505a65ec411996153133be6ecbef656e9d0c6e6f87a03f34db7002dd"
+        },
+        "model.layers.22.mlp.up_proj": {
+          "K": 4096,
+          "N": 14336,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "3900cc4ecda78fb5e5644bfb999452bb19b0948955f91dc56f2b0148ce1ca0bc"
+        },
+        "model.layers.22.mlp.down_proj": {
+          "K": 14336,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "d8e4534ccd659ddc636afb8cdce6000550e513f74c667f7f322bab1471da5fcd"
+        },
+        "model.layers.23.self_attn.q_proj": {
+          "K": 4096,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "d966bcf2eca0fd6fbc5190eaf7cb902cc608bb0b2c8956b7ade8b61960cb1675"
+        },
+        "model.layers.23.self_attn.k_proj": {
+          "K": 4096,
+          "N": 1024,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "4ccfe0264c3368ccef65760c40ec64e68c0f6036d97c44e610d25321a548e7cb"
+        },
+        "model.layers.23.self_attn.v_proj": {
+          "K": 4096,
+          "N": 1024,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "2ad3e570b08fe508f74b8a8ff329b0a92b31cf57557cf1a09e484c44a75c5e05"
+        },
+        "model.layers.23.self_attn.o_proj": {
+          "K": 4096,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "bf4536c0911e93e9ec1895136b48b5abc727012a7cca7b4a5b593e9de813454c"
+        },
+        "model.layers.23.mlp.gate_proj": {
+          "K": 4096,
+          "N": 14336,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "a5e236c0ad46fdb028649865b4c9f30d4a8534fc4b3300abc730cb93becb331b"
+        },
+        "model.layers.23.mlp.up_proj": {
+          "K": 4096,
+          "N": 14336,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "e6cccdf47becdbe485bc586e017e1ba93d84ebb3be85251b760bfe518e0178fc"
+        },
+        "model.layers.23.mlp.down_proj": {
+          "K": 14336,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "ef44b4e6ef300bc127d19129fd36411e81badf115d801f8ecb189840a84e7ea4"
+        },
+        "model.layers.24.self_attn.q_proj": {
+          "K": 4096,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "b18ce818cf3386b856d3c16aad35dde1c8c6f31352106f5213d6d34399a8ef72"
+        },
+        "model.layers.24.self_attn.k_proj": {
+          "K": 4096,
+          "N": 1024,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "f7133750393ee2d7ff27f39d1bd563ba121bd467f0a2b515c85bf1d999a131d7"
+        },
+        "model.layers.24.self_attn.v_proj": {
+          "K": 4096,
+          "N": 1024,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "882ec245a2906008fbe010deaf01c7756e4a044cc19336c9389dd5c7265c3333"
+        },
+        "model.layers.24.self_attn.o_proj": {
+          "K": 4096,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "67da1d0a97a526a7eb5213d4d3c80c0ee0f1aa92dd472b9617f7cf5fa1caee31"
+        },
+        "model.layers.24.mlp.gate_proj": {
+          "K": 4096,
+          "N": 14336,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "2a40cccacfe13ff37042f5ac6e53e13e403cbe13c51b6bb1465b0ebb4e42dd0b"
+        },
+        "model.layers.24.mlp.up_proj": {
+          "K": 4096,
+          "N": 14336,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "894f05551153dfbd10b5db50f0d402c6fa1952ee930d14f731bac865de8856a1"
+        },
+        "model.layers.24.mlp.down_proj": {
+          "K": 14336,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "d9eb7e7f0e256f71ba23441acf8972f1f8ec0e085fe6b921b81c7d2ad79345b3"
+        },
+        "model.layers.25.self_attn.q_proj": {
+          "K": 4096,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "bb3b49596979b538683a5055d0a9e3773c8c1c55438ef2f174d260fec1d4daef"
+        },
+        "model.layers.25.self_attn.k_proj": {
+          "K": 4096,
+          "N": 1024,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "6d89a0332c978b8428dc9851b6c501fbd9337f7fa0984dcb34ef327b9deb94c2"
+        },
+        "model.layers.25.self_attn.v_proj": {
+          "K": 4096,
+          "N": 1024,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "8be2e1eb65f4ec61ab46067ae7fa37025691ad1d2e98342df259ee8363d6de14"
+        },
+        "model.layers.25.self_attn.o_proj": {
+          "K": 4096,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "29a06189a8f10b1fe81b22a3fb094e52c582513d146b89090f546a4b20d3d0fc"
+        },
+        "model.layers.25.mlp.gate_proj": {
+          "K": 4096,
+          "N": 14336,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "3acb76b76f311abe181b6cecdbe48435cfe9f4696308c8c52f3bcd8bf2876bf2"
+        },
+        "model.layers.25.mlp.up_proj": {
+          "K": 4096,
+          "N": 14336,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "91a46a3a939701a8ee1d29c3a5a4349ef1d4a1564a30aed2bdc0b732234fa293"
+        },
+        "model.layers.25.mlp.down_proj": {
+          "K": 14336,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "c26977756017c909cd4c0284b281edb0e795eadbd235dfd51672c8f67c8a492e"
+        },
+        "model.layers.26.self_attn.q_proj": {
+          "K": 4096,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "52f2755a9bede6aa501f308655437713269a77cd6426680a176920f3829ef388"
+        },
+        "model.layers.26.self_attn.k_proj": {
+          "K": 4096,
+          "N": 1024,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "203cbadf4b7a3e17a22ab8a4f3eb18b902779c51b55a539737be6710bbed3740"
+        },
+        "model.layers.26.self_attn.v_proj": {
+          "K": 4096,
+          "N": 1024,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "47eed003d86fc76047506bdc3623c54100e3b864b7f761286a18b42d410d7599"
+        },
+        "model.layers.26.self_attn.o_proj": {
+          "K": 4096,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "adb21a9c42891587efed0765bf3c0091ec57edd5b94e08e3257bb8f75cd71b06"
+        },
+        "model.layers.26.mlp.gate_proj": {
+          "K": 4096,
+          "N": 14336,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "59f4209edc50da0895830978ff653dadb326e04a03ba5cf5f4fbb2a5280c47cc"
+        },
+        "model.layers.26.mlp.up_proj": {
+          "K": 4096,
+          "N": 14336,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "c41826184ea84093d8286f5fb2d618c44affce986d0d63f2a1ff0de31fa46316"
+        },
+        "model.layers.26.mlp.down_proj": {
+          "K": 14336,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "f98f2e44f17aa083e09cb2479cc6c01ae3413aa31ea17edc0dd4c5740023edc3"
+        },
+        "model.layers.27.self_attn.q_proj": {
+          "K": 4096,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "49d17daddb3114222593ea662670e0f7840e2116bd03f4c3c8b689ca7e0b3899"
+        },
+        "model.layers.27.self_attn.k_proj": {
+          "K": 4096,
+          "N": 1024,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "9ef5f497d301f901f360c3928024bdefd02c15e7e8245887401d5bc463c1589a"
+        },
+        "model.layers.27.self_attn.v_proj": {
+          "K": 4096,
+          "N": 1024,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "30992e83988744a2085bf9fdc3357dfe1fba3ab5276d5d1964d390a3b9664a3b"
+        },
+        "model.layers.27.self_attn.o_proj": {
+          "K": 4096,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "4454ed181f223baf932b2bb9afc9da1557e5a137a4c1147709394b00e008b03b"
+        },
+        "model.layers.27.mlp.gate_proj": {
+          "K": 4096,
+          "N": 14336,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "9c2d9c5a9d4b1f6ffa4c90c9086c2e386cdd5516546919d64780270ad7cbe31d"
+        },
+        "model.layers.27.mlp.up_proj": {
+          "K": 4096,
+          "N": 14336,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "c1c0329db9e30a086c3084b73910470fb128de89a5c41c34253ef707766a9683"
+        },
+        "model.layers.27.mlp.down_proj": {
+          "K": 14336,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "fb05c06628c26d02c588b4d7ca010ed4b8bf736634f0f39b7e7852ad7b1ecaf1"
+        },
+        "model.layers.28.self_attn.q_proj": {
+          "K": 4096,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "7566c9439311c95b32ba92fa6a2c1ab51210e85313b1b68bbcf7002e7c00c249"
+        },
+        "model.layers.28.self_attn.k_proj": {
+          "K": 4096,
+          "N": 1024,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "fd0abef9ab4685b8a0d0dabeb4c805ca133c2e93a54f53ac16e13c5220821392"
+        },
+        "model.layers.28.self_attn.v_proj": {
+          "K": 4096,
+          "N": 1024,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "b51b407ebb4fa8278cadb1fb60eb05f05fca51042ec6586bd8fed2eb9a5a5c42"
+        },
+        "model.layers.28.self_attn.o_proj": {
+          "K": 4096,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "37a61f0bb983490c0959ac745fc6654b6c19e4d1f784e07be921d9768065de7c"
+        },
+        "model.layers.28.mlp.gate_proj": {
+          "K": 4096,
+          "N": 14336,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "bb20cf90d79700c0126b8073353397bbf46fce5e289e4e80563b69b3f785d2ed"
+        },
+        "model.layers.28.mlp.up_proj": {
+          "K": 4096,
+          "N": 14336,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "e056d07a2b589c220b9aa414f1be77239e100143532535d07dc23a97a4a58b3c"
+        },
+        "model.layers.28.mlp.down_proj": {
+          "K": 14336,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "1945ddd3dcb8ba5da68433afe4b20f6bab9e5c5f684ece146d84f9a970d71aff"
+        },
+        "model.layers.29.self_attn.q_proj": {
+          "K": 4096,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "52e81c5cc353822bbf21472b24fa1bf7ba49fc1fe139a1b31a877689dfb3e6ee"
+        },
+        "model.layers.29.self_attn.k_proj": {
+          "K": 4096,
+          "N": 1024,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "8e27455ef8c488c04c1477821a8654b32c588cb37b849c894afae4d3044f1498"
+        },
+        "model.layers.29.self_attn.v_proj": {
+          "K": 4096,
+          "N": 1024,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "91eb86f737c862ca1e560011adcbf7a16d8d6c19281a13a09f0da1597ce337c1"
+        },
+        "model.layers.29.self_attn.o_proj": {
+          "K": 4096,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "7c04d6cf36fb075cd71a9126606acd035e5cb655b4619f4c943c02f36b5ce9f0"
+        },
+        "model.layers.29.mlp.gate_proj": {
+          "K": 4096,
+          "N": 14336,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "a2503d50da8d1211f0a3f62785e3f3067e11644ad6c672490ff823c4a402d6bc"
+        },
+        "model.layers.29.mlp.up_proj": {
+          "K": 4096,
+          "N": 14336,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "a5bca30001ae2ca15f4f73820adb372081b876de0a262195188a36a706618769"
+        },
+        "model.layers.29.mlp.down_proj": {
+          "K": 14336,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "47c3c1093057bc043a3037c2871ffa641ba9dccf433655cb93d4a95b3b5220cc"
+        },
+        "model.layers.30.self_attn.q_proj": {
+          "K": 4096,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "b024cef47900b2abef69ce8c862a2557947ccce3637269f500cc6dddea7b8e81"
+        },
+        "model.layers.30.self_attn.k_proj": {
+          "K": 4096,
+          "N": 1024,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "72ad049505f7e46ef1d846f12b8a8cc43f76f1b6cc89f024bb2517d6ceff4749"
+        },
+        "model.layers.30.self_attn.v_proj": {
+          "K": 4096,
+          "N": 1024,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "9e90f9cc1887e09468fcc8e3d75a67e810bd4429aec04f770ca08c2c324b497a"
+        },
+        "model.layers.30.self_attn.o_proj": {
+          "K": 4096,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "9657bd63095d9f4a738b94185dc2357636fa0806908be5ee35c4615f3b40fa2e"
+        },
+        "model.layers.30.mlp.gate_proj": {
+          "K": 4096,
+          "N": 14336,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "78f92cb8b6fe153f1ab1661990f025f34aa8d9af37542e980db3e65dc425edfd"
+        },
+        "model.layers.30.mlp.up_proj": {
+          "K": 4096,
+          "N": 14336,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "dbb28d714f801cefbc08e487c01612c06e14553c0061d9c4ecb2cde7c9e41e55"
+        },
+        "model.layers.30.mlp.down_proj": {
+          "K": 14336,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "2c761d93bcbf7644a88396a3f5d06a41afb09af9cfc53bf8f2c7ea030697dd0f"
+        },
+        "model.layers.31.self_attn.q_proj": {
+          "K": 4096,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "1b8750bf2c36327a0ba36e1720a5baa7b74d4a3860dcc78f88c899dffc4ec2f7"
+        },
+        "model.layers.31.self_attn.k_proj": {
+          "K": 4096,
+          "N": 1024,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "80f744115eb329cba9eda60d2014df9476de0bfc699d0c0bc9095fdad9e71089"
+        },
+        "model.layers.31.self_attn.v_proj": {
+          "K": 4096,
+          "N": 1024,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "0608e5c31c640cc76ce79b1f9f145942bc3eae54bb92b38e3a738a1460dab919"
+        },
+        "model.layers.31.self_attn.o_proj": {
+          "K": 4096,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "19d7116d347a08758d14aca8470f12b6199bc40b46d71ebfbe351b39d127a7c5"
+        },
+        "model.layers.31.mlp.gate_proj": {
+          "K": 4096,
+          "N": 14336,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "4653b2e9fe5a6019f76132b4d535d8f884c332ca2cd2307606e0bbacf0e46a59"
+        },
+        "model.layers.31.mlp.up_proj": {
+          "K": 4096,
+          "N": 14336,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "1a094b3380ba043170b6590475cc68376debffcb6a77a05c966de17c7829ab17"
+        },
+        "model.layers.31.mlp.down_proj": {
+          "K": 14336,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "fcbb35ffb1b14d72e8b96cee0f27d20f80e417eecfa77dfdddf7e906e1dcedee"
+        }
+      },
+      "vocab_size": 128256,
+      "config": {
+        "transformers_version": "5.19.0",
+        "architectures": [
+          "LlamaForCausalLM"
+        ],
+        "output_hidden_states": false,
+        "return_dict": true,
+        "dtype": "bfloat16",
+        "chunk_size_feed_forward": 0,
+        "is_encoder_decoder": false,
+        "id2label": {
+          "0": "LABEL_0",
+          "1": "LABEL_1"
+        },
+        "label2id": {
+          "LABEL_0": 0,
+          "LABEL_1": 1
+        },
+        "problem_type": null,
+        "vocab_size": 128256,
+        "hidden_size": 4096,
+        "intermediate_size": 14336,
+        "num_hidden_layers": 32,
+        "num_attention_heads": 32,
+        "num_key_value_heads": 8,
+        "hidden_act": "silu",
+        "max_position_embeddings": 131072,
+        "initializer_range": 0.02,
+        "rms_norm_eps": 1e-05,
+        "use_cache": true,
+        "pad_token_id": null,
+        "bos_token_id": 128000,
+        "eos_token_id": [
+          128001,
+          128008,
+          128009
+        ],
+        "pretraining_tp": 1,
+        "tie_word_embeddings": false,
+        "rope_parameters": {
+          "factor": 8.0,
+          "low_freq_factor": 1.0,
+          "high_freq_factor": 4.0,
+          "original_max_position_embeddings": 8192,
+          "rope_type": "llama3",
+          "rope_theta": 500000.0
+        },
+        "attention_bias": false,
+        "attention_dropout": 0.0,
+        "mlp_bias": false,
+        "head_dim": 128,
+        "_name_or_path": "C:\\Users\\rajeevp\\claude-projects\\hip-ep\\_local\\llama-qsa\\base-model",
+        "model_type": "llama",
+        "output_attentions": false
+      },
+      "source_verification": {
+        "state": "verified",
+        "repo_id": "meta-llama/Llama-3.1-8B-Instruct",
+        "revision": "0e9e39f249a16976918f6564b8830bc894c89659",
+        "shard_sha256": {
+          "model-00001-of-00004.safetensors": "2b1879f356aed350030bb40eb45ad362c89d9891096f79a3ab323d3ba5607668",
+          "model-00002-of-00004.safetensors": "09d433f650646834a83c580877bd60c6d1f88f7755305c12576b5c7058f9af15",
+          "model-00003-of-00004.safetensors": "fc1cdddd6bfa91128d6e94ee73d0ce62bfcdb7af29e978ddcab30c66ae9ea7fa",
+          "model-00004-of-00004.safetensors": "92ecfe1a2414458b4821ac8c13cf8cb70aed66b5eea8dc5ad9eeb4ff309d6d7b"
+        }
+      },
+      "onnx_sha256": "f5ad5d9b44c52496ab6f62c22735bddc7b2de07da485de4da3e4f8f10b626ab4",
+      "data_sha256": "fdb42130b19b1226416cef5710538ead3a56c5c8c05997c8d2bee01da59233b2",
+      "exporter_sha256": "cb42c7ca1fc2d45db3472df0dd44c376522d1283d2af1487e84db7129a5189c5",
+      "training_updates": 0
+    },
+    "Eight": {
+      "model": "meta-llama/Llama-3.1-8B-Instruct",
+      "revision": "0e9e39f249a16976918f6564b8830bc894c89659",
+      "layers": 32,
+      "variant": "Eight",
+      "bits": 4,
+      "quantization": "RTN W4A16 group128; FP16 absmax scales; ties-to-even; implicit midpoint8",
+      "activations": "FP16",
+      "kv": "FP16",
+      "selectors_loaded": true,
+      "rotary": "full128; official llama3 scaling; FP32 native tables/rotation, then FP16 Q/K",
+      "maximum_capacity": 65536,
+      "projections": {
+        "model.layers.0.self_attn.q_proj": {
+          "K": 4096,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "8d79ff71f0ca766b71932d461a27f3227c959953e950354dfd4a35dcdc516aed"
+        },
+        "model.layers.0.self_attn.k_proj": {
+          "K": 4096,
+          "N": 1024,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "68dee8bbc882484dfce9ea9ff61cc9926f394b34102d807e8d5e2962610aeabd"
+        },
+        "model.layers.0.self_attn.v_proj": {
+          "K": 4096,
+          "N": 1024,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "46c81f80dc333269dda023ece91b68fa91b57e1f59c22c140f32676ac04e6d36"
+        },
+        "model.layers.0.self_attn.o_proj": {
+          "K": 4096,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "e26235d5a24495f73ce282213209e744365d6ee8c479a325b2a5791ef1c6a244"
+        },
+        "model.layers.0.mlp.gate_proj": {
+          "K": 4096,
+          "N": 14336,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "887518dff72872899c8896f73fece96b881386c1108c29ef3d0229043347a7e1"
+        },
+        "model.layers.0.mlp.up_proj": {
+          "K": 4096,
+          "N": 14336,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "5c309100377f693d5b0d0a9fbd68b3d6cb417e3382bec10c03fd8bac0b822430"
+        },
+        "model.layers.0.mlp.down_proj": {
+          "K": 14336,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "7ea9e2d258a852b0c7bdd3688b05365aaa1c45b19340101eb4ea9ad510a6e219"
+        },
+        "model.layers.1.self_attn.q_proj": {
+          "K": 4096,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "c8aa7ae816b657d03cd7227985c8905c8960b19452a025ed387c352d706595a7"
+        },
+        "model.layers.1.self_attn.k_proj": {
+          "K": 4096,
+          "N": 1024,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "c9c35fa8216352892a7d93ed849acfacbdf640b9332970b0e66aeeccf11b78c6"
+        },
+        "model.layers.1.self_attn.v_proj": {
+          "K": 4096,
+          "N": 1024,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "6f4057f04e917f4dbb8d5c11e1294e638e306361cc6b1866c55330f166b877db"
+        },
+        "model.layers.1.self_attn.o_proj": {
+          "K": 4096,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "7743d0e8ee92f1ed3e8751d94304f126cbde2bb34d7c73dc00f2a55dcf48e6da"
+        },
+        "model.layers.1.mlp.gate_proj": {
+          "K": 4096,
+          "N": 14336,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "dfc357fbe58983914717c2505b32ad0d84b4c25b1e33ff546217f55d91aab20a"
+        },
+        "model.layers.1.mlp.up_proj": {
+          "K": 4096,
+          "N": 14336,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "084c65a9b7bd641e397430a06b3272db01d9098c53b2b8eccf463376d779a160"
+        },
+        "model.layers.1.mlp.down_proj": {
+          "K": 14336,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "5e9a199d8916319ae21e2a35d2925c1558a96bfd2507e93afb24cf028081bac2"
+        },
+        "model.layers.2.self_attn.q_proj": {
+          "K": 4096,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "cb38c4896a79da80616fda2dcb94c1d7ceaf6efcd5b655d1eaa2d636d4c0dcaa"
+        },
+        "model.layers.2.self_attn.k_proj": {
+          "K": 4096,
+          "N": 1024,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "fafdeddfab4dfa1bf91d14bd8969b653b123aab013806d16247bf8d998570191"
+        },
+        "model.layers.2.self_attn.v_proj": {
+          "K": 4096,
+          "N": 1024,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "5c5a7250359e9b62f959064f531f4b8ee3b52425f227deebf472c9aade1de077"
+        },
+        "model.layers.2.self_attn.o_proj": {
+          "K": 4096,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "96b64d5841ea2d27db873b7f8e26ab677bbd841602bb99136ab7688b7f876389"
+        },
+        "model.layers.2.mlp.gate_proj": {
+          "K": 4096,
+          "N": 14336,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "53a8489768c0bf8e3a8a37162a8ee52de4cb6286dd07e3feaaa35810874c2e93"
+        },
+        "model.layers.2.mlp.up_proj": {
+          "K": 4096,
+          "N": 14336,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "9c101dc537fcb6a8239444061da0826bf5a41bf27a62d6408389c2ff07f37202"
+        },
+        "model.layers.2.mlp.down_proj": {
+          "K": 14336,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "d051fa9af6161d3a553f34466e8d4e39a6b711a70dbf97b6b0536f9419a5e604"
+        },
+        "model.layers.3.self_attn.q_proj": {
+          "K": 4096,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "bb247fdfc183bbed48c2cf31fcc8448dd9d92e46cf4b8bad0af38e455af2555e"
+        },
+        "model.layers.3.self_attn.k_proj": {
+          "K": 4096,
+          "N": 1024,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "28d2f03e31e1c9e6edc421318a97715a6d69c0a0527959bb03aa2cbb2daaabc3"
+        },
+        "model.layers.3.self_attn.v_proj": {
+          "K": 4096,
+          "N": 1024,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "d9bda45a7d5607d9e8a79f689e8ddcf35a787cae5f1b5c4063e53d838be822eb"
+        },
+        "model.layers.3.self_attn.o_proj": {
+          "K": 4096,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "3419d810100c25825a2877dd93cb81342960d4acea73177b3609c5f99a4eb304"
+        },
+        "model.layers.3.mlp.gate_proj": {
+          "K": 4096,
+          "N": 14336,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "13d42eed1d2246dfa9120ca94fa42a25748c6cefc9129de3eccc60d0ec152b8e"
+        },
+        "model.layers.3.mlp.up_proj": {
+          "K": 4096,
+          "N": 14336,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "d18b90de4e097d2d881d0d95ac5c4cf6d238a95477c7f1f1d7255550f16b216b"
+        },
+        "model.layers.3.mlp.down_proj": {
+          "K": 14336,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "837ecfd3d612c13372f2dc067243ce34c2d03c44b5c246aa83647f94a61e7dd9"
+        },
+        "model.layers.4.self_attn.q_proj": {
+          "K": 4096,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "c9ed07498b037ffca1c95dcea8de9dd440be88efb3fa31d7bd49d31a335220f3"
+        },
+        "model.layers.4.self_attn.k_proj": {
+          "K": 4096,
+          "N": 1024,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "1e5c5dcea40bb0650ac666f7b63f5c6f54621eef6f089f318050443332d45ec3"
+        },
+        "model.layers.4.self_attn.v_proj": {
+          "K": 4096,
+          "N": 1024,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "33e644307d396b69408dce31df259d5248a727d75a437b780e3613e412179bec"
+        },
+        "model.layers.4.self_attn.o_proj": {
+          "K": 4096,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "1aad408df2231bbe6e68c2de60d27801c628b6223fd80d1a4d2d2def2e28cdbe"
+        },
+        "model.layers.4.mlp.gate_proj": {
+          "K": 4096,
+          "N": 14336,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "46dd3b0e04158030a4b857727dfc96e7ecafc752ffb1747a666352f7b9504cdd"
+        },
+        "model.layers.4.mlp.up_proj": {
+          "K": 4096,
+          "N": 14336,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "fe7ee13c1f471a3b9c9333cc040ee162c8470d2c562bcbbf26eb8ac665d93caf"
+        },
+        "model.layers.4.mlp.down_proj": {
+          "K": 14336,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "4a82b86695aa6c2322328c5ba5598c08f95020a029761e5bf36e9683bea476f5"
+        },
+        "model.layers.5.self_attn.q_proj": {
+          "K": 4096,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "c4cb6b6bcccd1405f5fb6015244f01882cebdbe4e3e007821663c9f13ffb046d"
+        },
+        "model.layers.5.self_attn.k_proj": {
+          "K": 4096,
+          "N": 1024,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "df0df6b8be66add97df3c74175aca61577e78cb1086a4812213ea6b368f3b199"
+        },
+        "model.layers.5.self_attn.v_proj": {
+          "K": 4096,
+          "N": 1024,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "e5685bb456521201e2d734046f650b90ac036dc129f1338a4c0bf223a2c08f88"
+        },
+        "model.layers.5.self_attn.o_proj": {
+          "K": 4096,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "a8c977d057662025fe42185f927c5f7c02f9604cf64ab004b54340ff2fa498b4"
+        },
+        "model.layers.5.mlp.gate_proj": {
+          "K": 4096,
+          "N": 14336,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "d178795e37c605776d6949c44834dac34165d24f69b967a0433db5f6f1ceffa2"
+        },
+        "model.layers.5.mlp.up_proj": {
+          "K": 4096,
+          "N": 14336,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "0482b3aee12bef00bf5e1c5e978c6352a34abf961830d23cd208735001e758dd"
+        },
+        "model.layers.5.mlp.down_proj": {
+          "K": 14336,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "68546ed70792e5ada30bf375c9dd12416985d6fe05f0993c15d274f1dab15485"
+        },
+        "model.layers.6.self_attn.q_proj": {
+          "K": 4096,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "dba0ab23bec6b750c2b67eab95eea9e4672206d591a9afecffcd4b21aea88a62"
+        },
+        "model.layers.6.self_attn.k_proj": {
+          "K": 4096,
+          "N": 1024,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "70635fbbb2cb30a9aa56ec723cc3196afe933b301d790f1ea3f242915a3526bf"
+        },
+        "model.layers.6.self_attn.v_proj": {
+          "K": 4096,
+          "N": 1024,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "d457d73a022a8d257a83f24ae1d47c36f9b04b89056022ba8155793e5ccae1cd"
+        },
+        "model.layers.6.self_attn.o_proj": {
+          "K": 4096,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "c8c54bb8cae18281094cec060905ef253112bc369150d8506ea6e02be4cfc77a"
+        },
+        "model.layers.6.mlp.gate_proj": {
+          "K": 4096,
+          "N": 14336,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "4cb6588ddc1ed9c2aab6da6a12d41acf24dcc2ff3ca3b25e2e82631ee536f9fe"
+        },
+        "model.layers.6.mlp.up_proj": {
+          "K": 4096,
+          "N": 14336,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "3f524dcc95831a143dca1ff9a13d18117599c42fa9ae4bf68b94ee3a62122b55"
+        },
+        "model.layers.6.mlp.down_proj": {
+          "K": 14336,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "266772cd3c97c9fcd0626bf32a3092182433739fb2065bed3d7006036bdcc44c"
+        },
+        "model.layers.7.self_attn.q_proj": {
+          "K": 4096,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "f439e878bc308f567030030c954e2903b0c32451fbf29118cf7165fc7ec355e3"
+        },
+        "model.layers.7.self_attn.k_proj": {
+          "K": 4096,
+          "N": 1024,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "0d71a94a0ec05c86ada68d1b5015402bf974d58af12276566dcf8fb6e87f6f0f"
+        },
+        "model.layers.7.self_attn.v_proj": {
+          "K": 4096,
+          "N": 1024,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "8ec4a22b80d4befdc5ac9dc1defca5fffd63a742b67217d83c72ea460f5e045e"
+        },
+        "model.layers.7.self_attn.o_proj": {
+          "K": 4096,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "fcf2759ce5d7de79ac64f8ce7ada6d9966229aebe30777aa47dbfa4ddbf0d102"
+        },
+        "model.layers.7.mlp.gate_proj": {
+          "K": 4096,
+          "N": 14336,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "f44b0399c295417474ccd0e45944e878a980c2bce0bcf26d391350fff29f69d9"
+        },
+        "model.layers.7.mlp.up_proj": {
+          "K": 4096,
+          "N": 14336,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "15e28386ea073a1d547ba33e305e2df1f7a275663154ad2e82e854cf0f4b96d1"
+        },
+        "model.layers.7.mlp.down_proj": {
+          "K": 14336,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "492f0c9688eba8219d0a84e3766ebbaef37fc910c94863a9ffe9e2d327cdfc64"
+        },
+        "model.layers.8.self_attn.q_proj": {
+          "K": 4096,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "3cd7df6a8ee67badbcf6c697a252086def84abc0c65fb07baecac6889733c978"
+        },
+        "model.layers.8.self_attn.k_proj": {
+          "K": 4096,
+          "N": 1024,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "1247aff8107edefb5e7a3ec57b89e94ede609f1a33d1ef02fabd6d8422b41d58"
+        },
+        "model.layers.8.self_attn.v_proj": {
+          "K": 4096,
+          "N": 1024,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "c8fcb5ed1b6bac23f86db92e7758f21286242efe2ff15cd86980749bb65b832f"
+        },
+        "model.layers.8.self_attn.o_proj": {
+          "K": 4096,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "29d772dc3f86af365db356d5aa81216746c6c86f82f884442adec46dcf3be145"
+        },
+        "model.layers.8.mlp.gate_proj": {
+          "K": 4096,
+          "N": 14336,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "c123883900717828eee7455cb3c8321fd4377e5ab19fffe0ce54c22df3a7a7d8"
+        },
+        "model.layers.8.mlp.up_proj": {
+          "K": 4096,
+          "N": 14336,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "261ef5e5cd4e9ac9f719632d82b5b54d9a3cec91423070e951b863058f0fbf46"
+        },
+        "model.layers.8.mlp.down_proj": {
+          "K": 14336,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "dbcb9da399c8b71d1f50b1dbe6b582b9d2c18a98921a2d3f900981a1e3690e00"
+        },
+        "model.layers.9.self_attn.q_proj": {
+          "K": 4096,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "ee51b20413f09ee78c260501cbf24e0ce853b3061e6c8580f215796e63178bf2"
+        },
+        "model.layers.9.self_attn.k_proj": {
+          "K": 4096,
+          "N": 1024,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "a5e5c3f12fa571dd4cc0e97fa2219b48476f93627cd3d0ca59bf854242e8411b"
+        },
+        "model.layers.9.self_attn.v_proj": {
+          "K": 4096,
+          "N": 1024,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "bc3e96bb5ee187e4b0c50ce51da70b5d1fc7e040358dace76942f2e1fded9b73"
+        },
+        "model.layers.9.self_attn.o_proj": {
+          "K": 4096,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "d39ae5a862307d63bc11eec5305b6984cea1f8fa68f28641e0bdb88082996673"
+        },
+        "model.layers.9.mlp.gate_proj": {
+          "K": 4096,
+          "N": 14336,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "8412d656310ecd7b25bcbd8112917100dab240edd2135cb209b629f9897dcfcc"
+        },
+        "model.layers.9.mlp.up_proj": {
+          "K": 4096,
+          "N": 14336,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "823234d0dad565acb6ae6174dcee20f547ae503f215d0beda9f5752db4abae52"
+        },
+        "model.layers.9.mlp.down_proj": {
+          "K": 14336,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "d6f4248a269e990af4b10041c73ef009b0304ad4728647c58544ec9b014a019b"
+        },
+        "model.layers.10.self_attn.q_proj": {
+          "K": 4096,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "8ec1bdc4ebbfcc53a2d8e401156b6a0f59387b3f245078fc1a54d6106e38a657"
+        },
+        "model.layers.10.self_attn.k_proj": {
+          "K": 4096,
+          "N": 1024,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "31607e370d5699b918db8512c69bf997dd68f525c0a955c581daaad8f4dc1e04"
+        },
+        "model.layers.10.self_attn.v_proj": {
+          "K": 4096,
+          "N": 1024,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "c1bfcf82749a15641f55be9f7eb1cc6fec0bfe9bdf3d02afc2962277b1d95667"
+        },
+        "model.layers.10.self_attn.o_proj": {
+          "K": 4096,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "150d4860ad233c240da086b00f404a48271882ae95581fd98fe9a21d442fa22c"
+        },
+        "model.layers.10.mlp.gate_proj": {
+          "K": 4096,
+          "N": 14336,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "dd15a676ea5b96285cfe7ed48462ebb18eeca7b6b7320de717c1f7f1b28d88fd"
+        },
+        "model.layers.10.mlp.up_proj": {
+          "K": 4096,
+          "N": 14336,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "b666e20ee884abbbbc0544b16072f99229d6782e69a9018c00bb1e9f031e5ad7"
+        },
+        "model.layers.10.mlp.down_proj": {
+          "K": 14336,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "3d132d4b9de4930d842679266c011cb10307d534aba77e7f02c7a737d0ce5d43"
+        },
+        "model.layers.11.self_attn.q_proj": {
+          "K": 4096,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "955b35b715cbf9d2de1b044e6e5c2c0a681e500577da1517a0731da287b846ec"
+        },
+        "model.layers.11.self_attn.k_proj": {
+          "K": 4096,
+          "N": 1024,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "6df043576ccdcc2cc34ffde69ca6c6689f3587fe47301a9b0684b34e279d0d9a"
+        },
+        "model.layers.11.self_attn.v_proj": {
+          "K": 4096,
+          "N": 1024,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "27c53f4b3ad62b640e5ff5d07e9b5ef64f518202b3d82dad4b334ddf2a8eb6a7"
+        },
+        "model.layers.11.self_attn.o_proj": {
+          "K": 4096,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "a7792a36f3bfb51ccd3b0e5e4da6b53dd3a290ab595c1cb7bc5127b063833c47"
+        },
+        "model.layers.11.mlp.gate_proj": {
+          "K": 4096,
+          "N": 14336,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "e4c4efeec1d04461d7aa80198d3dd24aae54f5a2eddd0ad28886542d86dc85da"
+        },
+        "model.layers.11.mlp.up_proj": {
+          "K": 4096,
+          "N": 14336,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "edb6c8963f1ca34031ad1c843e638926306de4975ff67b6a0ea76b7d23d5339d"
+        },
+        "model.layers.11.mlp.down_proj": {
+          "K": 14336,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "24f62e4f9f018910ecc38c4de93d169dd5ff0642ca33d47e9a0301ad4116d070"
+        },
+        "model.layers.12.self_attn.q_proj": {
+          "K": 4096,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "34e3799208bbf6c0a7a7c8a2034f6acbcdb18bee998ff4b9333f99d5d43f58ba"
+        },
+        "model.layers.12.self_attn.k_proj": {
+          "K": 4096,
+          "N": 1024,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "ef962c42a730c681dd425c4d3dd364e24d5832e4ab5a451bff081d4a5920f876"
+        },
+        "model.layers.12.self_attn.v_proj": {
+          "K": 4096,
+          "N": 1024,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "dee891205e20787d3d53dfa8dc9892fc113a0147478dc173bd08b794c34fee3b"
+        },
+        "model.layers.12.self_attn.o_proj": {
+          "K": 4096,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "412cfe48539c0e4d6d034f4e940c7c16cf338dce6a5d69243755066a91ff00af"
+        },
+        "model.layers.12.mlp.gate_proj": {
+          "K": 4096,
+          "N": 14336,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "52a61a9f27506b8e3084044f2f179954786af43eb9a6948d126877a19561d5bb"
+        },
+        "model.layers.12.mlp.up_proj": {
+          "K": 4096,
+          "N": 14336,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "6da1a5653d7f6a42aee373a87f5861ebcfe1a888e5ba3f3c98c29136cab0bb5a"
+        },
+        "model.layers.12.mlp.down_proj": {
+          "K": 14336,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "d84ae0cc6dcee997c2938c99e54769b751e1bf076619a2beb9d211db9f0f371a"
+        },
+        "model.layers.13.self_attn.q_proj": {
+          "K": 4096,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "7f77684e6875c92b0761d3d39b8156d18778649843bb660686cd2fb1fdbed379"
+        },
+        "model.layers.13.self_attn.k_proj": {
+          "K": 4096,
+          "N": 1024,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "3496a408ec651190e5d35b3997777cdd0dd96fb9db187edf75be4cb8950f839a"
+        },
+        "model.layers.13.self_attn.v_proj": {
+          "K": 4096,
+          "N": 1024,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "028659ccc986efc08cc1d48610ac8430ad50025d6408515fb81ab49c6c0bc0ff"
+        },
+        "model.layers.13.self_attn.o_proj": {
+          "K": 4096,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "57bdb5efebb66af65950840def8ea34886c8f9f45e32fc883c45ab46d4124abd"
+        },
+        "model.layers.13.mlp.gate_proj": {
+          "K": 4096,
+          "N": 14336,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "7c704a3ed4e10319c01a1cc60baa1cd22031524f8b01c49e2b5be2ab92bc7368"
+        },
+        "model.layers.13.mlp.up_proj": {
+          "K": 4096,
+          "N": 14336,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "e6165732ded1550f8055b18849eaf2e99757618f62cbebf6e1f5b573fe35e43f"
+        },
+        "model.layers.13.mlp.down_proj": {
+          "K": 14336,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "387badc8cce3d711a2eb79d3bac5f62e9b34c452f0b37218acef79684be76020"
+        },
+        "model.layers.14.self_attn.q_proj": {
+          "K": 4096,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "ccca7f000a07a37c5aea35ba9a9d48cd29682e3e417c279bbc81b45c5d7b26d9"
+        },
+        "model.layers.14.self_attn.k_proj": {
+          "K": 4096,
+          "N": 1024,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "f1f1de3e08f4b3bfd751018d099b9bedcf4d27717b9e86395af26c613e087b7e"
+        },
+        "model.layers.14.self_attn.v_proj": {
+          "K": 4096,
+          "N": 1024,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "02e7d76b0f9b8ea6c89c01ce56debc92a08f5971c28cb8121f734edcf3dfdd6c"
+        },
+        "model.layers.14.self_attn.o_proj": {
+          "K": 4096,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "f11c6dbcef2b5c5fde3c0cb07f69eb5544a8f6ba1c1fee60342d8cb7c5b901ed"
+        },
+        "model.layers.14.mlp.gate_proj": {
+          "K": 4096,
+          "N": 14336,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "19cbd9494a627dfb5f37b3f17880721b84293f57dd6735f66728e86405d5d34f"
+        },
+        "model.layers.14.mlp.up_proj": {
+          "K": 4096,
+          "N": 14336,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "7bc48408358f716a976bb81e8b77e560d623dc17838d186a540fc807713b4057"
+        },
+        "model.layers.14.mlp.down_proj": {
+          "K": 14336,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "d753d9a88e7d5056567393f30bec095c429b61850a83fb5ae8532766dc306433"
+        },
+        "model.layers.15.self_attn.q_proj": {
+          "K": 4096,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "d79a7ec63e4149366c3d83757042e080419332270721ba1995fee391f9cd8352"
+        },
+        "model.layers.15.self_attn.k_proj": {
+          "K": 4096,
+          "N": 1024,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "3f297799cb528bf36987043e61265773c49b97fd4e13bdd988a1286a0bdfb666"
+        },
+        "model.layers.15.self_attn.v_proj": {
+          "K": 4096,
+          "N": 1024,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "17bdd96477b452d741b904cd2e80903f6144a609a878d04b2844ddc2b3382676"
+        },
+        "model.layers.15.self_attn.o_proj": {
+          "K": 4096,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "7edc0296d50d5b79b31d30202d05172538d8e5c9a84186b52110530becd34f40"
+        },
+        "model.layers.15.mlp.gate_proj": {
+          "K": 4096,
+          "N": 14336,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "fa1542a0dd9b90c3deecde101a96a68acf6a6af54dd5ba8a5dc8244f50caa7af"
+        },
+        "model.layers.15.mlp.up_proj": {
+          "K": 4096,
+          "N": 14336,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "fdf9154557a9501810716c8c3768f7447c79c7e8b4605aeb4b42768d90ac0085"
+        },
+        "model.layers.15.mlp.down_proj": {
+          "K": 14336,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "c5378d62833107b29dba18744a9d71d2f4bb6a347ae71245ba4b1e3a90135851"
+        },
+        "model.layers.16.self_attn.q_proj": {
+          "K": 4096,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "0e1bb33a9958d60939ca5cb6557ab6facc0eab20f868b2233d725b7a478b6364"
+        },
+        "model.layers.16.self_attn.k_proj": {
+          "K": 4096,
+          "N": 1024,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "2093709ed09c3bdb90011df45529476d34df3aba8212f73fadc57a43a8adc3ef"
+        },
+        "model.layers.16.self_attn.v_proj": {
+          "K": 4096,
+          "N": 1024,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "f1d15c4124d863fbbfc5ec4befd8423287f8ad5b7997be20b352eefebf7d4c9f"
+        },
+        "model.layers.16.self_attn.o_proj": {
+          "K": 4096,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "eda6753f71d8dfa6e9059327b43a8b66b0905bfe1f1b7c1da7456cd541f411e9"
+        },
+        "model.layers.16.mlp.gate_proj": {
+          "K": 4096,
+          "N": 14336,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "f743387536360d065dc02119f8a0b997c12f23bdda10f7b2663b7d493663b9dd"
+        },
+        "model.layers.16.mlp.up_proj": {
+          "K": 4096,
+          "N": 14336,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "5f2c3cd0198e924c59f4272313a152ab1b207ba0eb3cc28261897f0360268916"
+        },
+        "model.layers.16.mlp.down_proj": {
+          "K": 14336,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "ae8910211026e4d44eec9493c02090a6864b6b418b54a82614a1d7dfcc818281"
+        },
+        "model.layers.17.self_attn.q_proj": {
+          "K": 4096,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "8a47d749e3e043db7d59fdb1f015c3711ce256758672aee370c63d1971bb4bd2"
+        },
+        "model.layers.17.self_attn.k_proj": {
+          "K": 4096,
+          "N": 1024,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "bdb7bf9dc29c89157b3aac3f82a9f764265b04e38313572aaea17f0b7953c28a"
+        },
+        "model.layers.17.self_attn.v_proj": {
+          "K": 4096,
+          "N": 1024,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "aa54739de2128181d381fd28d843e432cad07253af8972b5afdb75c84545dc42"
+        },
+        "model.layers.17.self_attn.o_proj": {
+          "K": 4096,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "99e6f1e40a383fb059735f8e3f86f4031574aba4acf85934ce1a72d0bd56e267"
+        },
+        "model.layers.17.mlp.gate_proj": {
+          "K": 4096,
+          "N": 14336,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "7808c7bf1f7d521b262855971e580b0d21facd41fa9fab656329bdff66d362ee"
+        },
+        "model.layers.17.mlp.up_proj": {
+          "K": 4096,
+          "N": 14336,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "65c1beda952065ade88a31b22f4a56e0057c4377f63b137068bebfab0a43a615"
+        },
+        "model.layers.17.mlp.down_proj": {
+          "K": 14336,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "51a9c02e2ba0aea8896a47a8bc5e3cf66e24c0159f2854f1cd6e0ce54da51fdf"
+        },
+        "model.layers.18.self_attn.q_proj": {
+          "K": 4096,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "8452b68ae951d7fdbf0c06c1da753530127fd45561aee8049e104be0211eee2d"
+        },
+        "model.layers.18.self_attn.k_proj": {
+          "K": 4096,
+          "N": 1024,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "abf8fe77b7205b952fa6426104c77feb191d00f1abef40844a8ab788799b2a57"
+        },
+        "model.layers.18.self_attn.v_proj": {
+          "K": 4096,
+          "N": 1024,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "621e01fa55d9f274bfb1cee52401b65a51f99efd431708568b96be3779f9f70e"
+        },
+        "model.layers.18.self_attn.o_proj": {
+          "K": 4096,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "6dae4821f4d04e07aa8ff3f376595484f34312d0e035f60eef38382fdc174d4b"
+        },
+        "model.layers.18.mlp.gate_proj": {
+          "K": 4096,
+          "N": 14336,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "6b93961dea4ffcaf1d36bbaded0999acbb175861575d70e41dab2ff8fdee50f3"
+        },
+        "model.layers.18.mlp.up_proj": {
+          "K": 4096,
+          "N": 14336,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "645a2d1371b77033cae9909eeec000d19bb3abc40e3b4e9c772c6d598d5a0670"
+        },
+        "model.layers.18.mlp.down_proj": {
+          "K": 14336,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "d97118c4397f0b3cd2ab0dd5f0b930e8fb190476e08d43d584154561fc80e5be"
+        },
+        "model.layers.19.self_attn.q_proj": {
+          "K": 4096,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "cc82e15b2f724ed1d00ad0e04667ea406d92cc1c48193b155cfcda5511128431"
+        },
+        "model.layers.19.self_attn.k_proj": {
+          "K": 4096,
+          "N": 1024,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "0b911b5742000739c00a7ac3f834b89e9cce904312be65bb7851d8dfdfc36712"
+        },
+        "model.layers.19.self_attn.v_proj": {
+          "K": 4096,
+          "N": 1024,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "6f8fd860b8f164f9c1e85a5accd8ce8fe16c6dc71239a3eb1c2cdd92a6637ef3"
+        },
+        "model.layers.19.self_attn.o_proj": {
+          "K": 4096,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "840a0cc7d24083bb8f440621bf5e083670ff46f89af284386bb78467687749ab"
+        },
+        "model.layers.19.mlp.gate_proj": {
+          "K": 4096,
+          "N": 14336,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "72a4d036dd3a5228526317e32d3017536a8790ac0aa9c89a09882a7902b5a2f5"
+        },
+        "model.layers.19.mlp.up_proj": {
+          "K": 4096,
+          "N": 14336,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "8fe4aee3077cef1a0c68dbb98581eb52f7abddb7a4ddee469ec383c688de2219"
+        },
+        "model.layers.19.mlp.down_proj": {
+          "K": 14336,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "a80184ef3fc882ef375fe08bd4a01bc3b4084b72b2d3873f15b887503790f643"
+        },
+        "model.layers.20.self_attn.q_proj": {
+          "K": 4096,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "66204fddd2038f5a719b88febf3c98532253eb364c40ea17809ab157a7c2e35f"
+        },
+        "model.layers.20.self_attn.k_proj": {
+          "K": 4096,
+          "N": 1024,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "56ae0bac1da7d27e3b2fe1a865203e1140234d757fe7ea6ffd9bba31df7e9e6d"
+        },
+        "model.layers.20.self_attn.v_proj": {
+          "K": 4096,
+          "N": 1024,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "0797873b9294d2b5d0d58bd2885b0bd9c79464734cbff17494eed1d2f63086b3"
+        },
+        "model.layers.20.self_attn.o_proj": {
+          "K": 4096,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "2b76244af1372e2096502c5d3528415798aa856864f97432cbd5926266925635"
+        },
+        "model.layers.20.mlp.gate_proj": {
+          "K": 4096,
+          "N": 14336,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "59167845a2a88186e4c6fe2a87990694fab4b635c8fb7bde8fc9040cfa64bff5"
+        },
+        "model.layers.20.mlp.up_proj": {
+          "K": 4096,
+          "N": 14336,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "82c715728099659514bc1b972509bdee944e9b6fb18b1db908ac900ec9f785e0"
+        },
+        "model.layers.20.mlp.down_proj": {
+          "K": 14336,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "466a19b3a7e05bc4274732c098d880de2fc566643e06205bc75978e8013a80f1"
+        },
+        "model.layers.21.self_attn.q_proj": {
+          "K": 4096,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "6f5a4aa291edd926b1c6d1bd7e28d8bb472185c772034ea5a237c809f0b719c4"
+        },
+        "model.layers.21.self_attn.k_proj": {
+          "K": 4096,
+          "N": 1024,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "c651a719f9942bb86590d2e50688a5a369c47872688f41eed56116e4cca84ec8"
+        },
+        "model.layers.21.self_attn.v_proj": {
+          "K": 4096,
+          "N": 1024,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "4048d0f672fb2631f1baf979b6be702ca452a8024ab0c15646a98ea6b81689cc"
+        },
+        "model.layers.21.self_attn.o_proj": {
+          "K": 4096,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "6a53d72cffb8b0e983088a13dcf53d52a0d8e7da1786ed13f71a33041ba12df6"
+        },
+        "model.layers.21.mlp.gate_proj": {
+          "K": 4096,
+          "N": 14336,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "57979b54e62140a726daf286adcfc3d6926690b281587c10f9958059ac765c71"
+        },
+        "model.layers.21.mlp.up_proj": {
+          "K": 4096,
+          "N": 14336,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "05244e2d830ff3441fca23539da5f54d839cdd8388e1b2c189767d1895ab1745"
+        },
+        "model.layers.21.mlp.down_proj": {
+          "K": 14336,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "7ea0e5f009c58a9a50fd45e0e672f6fd3d030c9c9895eec49a8bdae60477a5c3"
+        },
+        "model.layers.22.self_attn.q_proj": {
+          "K": 4096,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "2af8065b8d64c2d3dc79ce8453d2e5a8791fa76c6c732365c961f055d20147a8"
+        },
+        "model.layers.22.self_attn.k_proj": {
+          "K": 4096,
+          "N": 1024,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "df1929a12a711fd43e712325b13ab202c49d85b3d875d43c8c8486dfb3f17864"
+        },
+        "model.layers.22.self_attn.v_proj": {
+          "K": 4096,
+          "N": 1024,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "93f4860231630aeb131617c79d48046125388662826b96b3476893f68a148bb3"
+        },
+        "model.layers.22.self_attn.o_proj": {
+          "K": 4096,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "a7ac29a6f1190bab4ebcc4e193a4eff6c52074743000ac7d99e2d3ec12fc4687"
+        },
+        "model.layers.22.mlp.gate_proj": {
+          "K": 4096,
+          "N": 14336,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "03e6f765505a65ec411996153133be6ecbef656e9d0c6e6f87a03f34db7002dd"
+        },
+        "model.layers.22.mlp.up_proj": {
+          "K": 4096,
+          "N": 14336,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "3900cc4ecda78fb5e5644bfb999452bb19b0948955f91dc56f2b0148ce1ca0bc"
+        },
+        "model.layers.22.mlp.down_proj": {
+          "K": 14336,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "d8e4534ccd659ddc636afb8cdce6000550e513f74c667f7f322bab1471da5fcd"
+        },
+        "model.layers.23.self_attn.q_proj": {
+          "K": 4096,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "d966bcf2eca0fd6fbc5190eaf7cb902cc608bb0b2c8956b7ade8b61960cb1675"
+        },
+        "model.layers.23.self_attn.k_proj": {
+          "K": 4096,
+          "N": 1024,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "4ccfe0264c3368ccef65760c40ec64e68c0f6036d97c44e610d25321a548e7cb"
+        },
+        "model.layers.23.self_attn.v_proj": {
+          "K": 4096,
+          "N": 1024,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "2ad3e570b08fe508f74b8a8ff329b0a92b31cf57557cf1a09e484c44a75c5e05"
+        },
+        "model.layers.23.self_attn.o_proj": {
+          "K": 4096,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "bf4536c0911e93e9ec1895136b48b5abc727012a7cca7b4a5b593e9de813454c"
+        },
+        "model.layers.23.mlp.gate_proj": {
+          "K": 4096,
+          "N": 14336,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "a5e236c0ad46fdb028649865b4c9f30d4a8534fc4b3300abc730cb93becb331b"
+        },
+        "model.layers.23.mlp.up_proj": {
+          "K": 4096,
+          "N": 14336,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "e6cccdf47becdbe485bc586e017e1ba93d84ebb3be85251b760bfe518e0178fc"
+        },
+        "model.layers.23.mlp.down_proj": {
+          "K": 14336,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "ef44b4e6ef300bc127d19129fd36411e81badf115d801f8ecb189840a84e7ea4"
+        },
+        "model.layers.24.self_attn.q_proj": {
+          "K": 4096,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "b18ce818cf3386b856d3c16aad35dde1c8c6f31352106f5213d6d34399a8ef72"
+        },
+        "model.layers.24.self_attn.k_proj": {
+          "K": 4096,
+          "N": 1024,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "f7133750393ee2d7ff27f39d1bd563ba121bd467f0a2b515c85bf1d999a131d7"
+        },
+        "model.layers.24.self_attn.v_proj": {
+          "K": 4096,
+          "N": 1024,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "882ec245a2906008fbe010deaf01c7756e4a044cc19336c9389dd5c7265c3333"
+        },
+        "model.layers.24.self_attn.o_proj": {
+          "K": 4096,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "67da1d0a97a526a7eb5213d4d3c80c0ee0f1aa92dd472b9617f7cf5fa1caee31"
+        },
+        "model.layers.24.mlp.gate_proj": {
+          "K": 4096,
+          "N": 14336,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "2a40cccacfe13ff37042f5ac6e53e13e403cbe13c51b6bb1465b0ebb4e42dd0b"
+        },
+        "model.layers.24.mlp.up_proj": {
+          "K": 4096,
+          "N": 14336,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "894f05551153dfbd10b5db50f0d402c6fa1952ee930d14f731bac865de8856a1"
+        },
+        "model.layers.24.mlp.down_proj": {
+          "K": 14336,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "d9eb7e7f0e256f71ba23441acf8972f1f8ec0e085fe6b921b81c7d2ad79345b3"
+        },
+        "model.layers.25.self_attn.q_proj": {
+          "K": 4096,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "bb3b49596979b538683a5055d0a9e3773c8c1c55438ef2f174d260fec1d4daef"
+        },
+        "model.layers.25.self_attn.k_proj": {
+          "K": 4096,
+          "N": 1024,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "6d89a0332c978b8428dc9851b6c501fbd9337f7fa0984dcb34ef327b9deb94c2"
+        },
+        "model.layers.25.self_attn.v_proj": {
+          "K": 4096,
+          "N": 1024,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "8be2e1eb65f4ec61ab46067ae7fa37025691ad1d2e98342df259ee8363d6de14"
+        },
+        "model.layers.25.self_attn.o_proj": {
+          "K": 4096,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "29a06189a8f10b1fe81b22a3fb094e52c582513d146b89090f546a4b20d3d0fc"
+        },
+        "model.layers.25.mlp.gate_proj": {
+          "K": 4096,
+          "N": 14336,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "3acb76b76f311abe181b6cecdbe48435cfe9f4696308c8c52f3bcd8bf2876bf2"
+        },
+        "model.layers.25.mlp.up_proj": {
+          "K": 4096,
+          "N": 14336,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "91a46a3a939701a8ee1d29c3a5a4349ef1d4a1564a30aed2bdc0b732234fa293"
+        },
+        "model.layers.25.mlp.down_proj": {
+          "K": 14336,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "c26977756017c909cd4c0284b281edb0e795eadbd235dfd51672c8f67c8a492e"
+        },
+        "model.layers.26.self_attn.q_proj": {
+          "K": 4096,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "52f2755a9bede6aa501f308655437713269a77cd6426680a176920f3829ef388"
+        },
+        "model.layers.26.self_attn.k_proj": {
+          "K": 4096,
+          "N": 1024,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "203cbadf4b7a3e17a22ab8a4f3eb18b902779c51b55a539737be6710bbed3740"
+        },
+        "model.layers.26.self_attn.v_proj": {
+          "K": 4096,
+          "N": 1024,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "47eed003d86fc76047506bdc3623c54100e3b864b7f761286a18b42d410d7599"
+        },
+        "model.layers.26.self_attn.o_proj": {
+          "K": 4096,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "adb21a9c42891587efed0765bf3c0091ec57edd5b94e08e3257bb8f75cd71b06"
+        },
+        "model.layers.26.mlp.gate_proj": {
+          "K": 4096,
+          "N": 14336,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "59f4209edc50da0895830978ff653dadb326e04a03ba5cf5f4fbb2a5280c47cc"
+        },
+        "model.layers.26.mlp.up_proj": {
+          "K": 4096,
+          "N": 14336,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "c41826184ea84093d8286f5fb2d618c44affce986d0d63f2a1ff0de31fa46316"
+        },
+        "model.layers.26.mlp.down_proj": {
+          "K": 14336,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "f98f2e44f17aa083e09cb2479cc6c01ae3413aa31ea17edc0dd4c5740023edc3"
+        },
+        "model.layers.27.self_attn.q_proj": {
+          "K": 4096,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "49d17daddb3114222593ea662670e0f7840e2116bd03f4c3c8b689ca7e0b3899"
+        },
+        "model.layers.27.self_attn.k_proj": {
+          "K": 4096,
+          "N": 1024,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "9ef5f497d301f901f360c3928024bdefd02c15e7e8245887401d5bc463c1589a"
+        },
+        "model.layers.27.self_attn.v_proj": {
+          "K": 4096,
+          "N": 1024,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "30992e83988744a2085bf9fdc3357dfe1fba3ab5276d5d1964d390a3b9664a3b"
+        },
+        "model.layers.27.self_attn.o_proj": {
+          "K": 4096,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "4454ed181f223baf932b2bb9afc9da1557e5a137a4c1147709394b00e008b03b"
+        },
+        "model.layers.27.mlp.gate_proj": {
+          "K": 4096,
+          "N": 14336,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "9c2d9c5a9d4b1f6ffa4c90c9086c2e386cdd5516546919d64780270ad7cbe31d"
+        },
+        "model.layers.27.mlp.up_proj": {
+          "K": 4096,
+          "N": 14336,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "c1c0329db9e30a086c3084b73910470fb128de89a5c41c34253ef707766a9683"
+        },
+        "model.layers.27.mlp.down_proj": {
+          "K": 14336,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "fb05c06628c26d02c588b4d7ca010ed4b8bf736634f0f39b7e7852ad7b1ecaf1"
+        },
+        "model.layers.28.self_attn.q_proj": {
+          "K": 4096,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "7566c9439311c95b32ba92fa6a2c1ab51210e85313b1b68bbcf7002e7c00c249"
+        },
+        "model.layers.28.self_attn.k_proj": {
+          "K": 4096,
+          "N": 1024,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "fd0abef9ab4685b8a0d0dabeb4c805ca133c2e93a54f53ac16e13c5220821392"
+        },
+        "model.layers.28.self_attn.v_proj": {
+          "K": 4096,
+          "N": 1024,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "b51b407ebb4fa8278cadb1fb60eb05f05fca51042ec6586bd8fed2eb9a5a5c42"
+        },
+        "model.layers.28.self_attn.o_proj": {
+          "K": 4096,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "37a61f0bb983490c0959ac745fc6654b6c19e4d1f784e07be921d9768065de7c"
+        },
+        "model.layers.28.mlp.gate_proj": {
+          "K": 4096,
+          "N": 14336,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "bb20cf90d79700c0126b8073353397bbf46fce5e289e4e80563b69b3f785d2ed"
+        },
+        "model.layers.28.mlp.up_proj": {
+          "K": 4096,
+          "N": 14336,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "e056d07a2b589c220b9aa414f1be77239e100143532535d07dc23a97a4a58b3c"
+        },
+        "model.layers.28.mlp.down_proj": {
+          "K": 14336,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "1945ddd3dcb8ba5da68433afe4b20f6bab9e5c5f684ece146d84f9a970d71aff"
+        },
+        "model.layers.29.self_attn.q_proj": {
+          "K": 4096,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "52e81c5cc353822bbf21472b24fa1bf7ba49fc1fe139a1b31a877689dfb3e6ee"
+        },
+        "model.layers.29.self_attn.k_proj": {
+          "K": 4096,
+          "N": 1024,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "8e27455ef8c488c04c1477821a8654b32c588cb37b849c894afae4d3044f1498"
+        },
+        "model.layers.29.self_attn.v_proj": {
+          "K": 4096,
+          "N": 1024,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "91eb86f737c862ca1e560011adcbf7a16d8d6c19281a13a09f0da1597ce337c1"
+        },
+        "model.layers.29.self_attn.o_proj": {
+          "K": 4096,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "7c04d6cf36fb075cd71a9126606acd035e5cb655b4619f4c943c02f36b5ce9f0"
+        },
+        "model.layers.29.mlp.gate_proj": {
+          "K": 4096,
+          "N": 14336,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "a2503d50da8d1211f0a3f62785e3f3067e11644ad6c672490ff823c4a402d6bc"
+        },
+        "model.layers.29.mlp.up_proj": {
+          "K": 4096,
+          "N": 14336,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "a5bca30001ae2ca15f4f73820adb372081b876de0a262195188a36a706618769"
+        },
+        "model.layers.29.mlp.down_proj": {
+          "K": 14336,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "47c3c1093057bc043a3037c2871ffa641ba9dccf433655cb93d4a95b3b5220cc"
+        },
+        "model.layers.30.self_attn.q_proj": {
+          "K": 4096,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "b024cef47900b2abef69ce8c862a2557947ccce3637269f500cc6dddea7b8e81"
+        },
+        "model.layers.30.self_attn.k_proj": {
+          "K": 4096,
+          "N": 1024,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "72ad049505f7e46ef1d846f12b8a8cc43f76f1b6cc89f024bb2517d6ceff4749"
+        },
+        "model.layers.30.self_attn.v_proj": {
+          "K": 4096,
+          "N": 1024,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "9e90f9cc1887e09468fcc8e3d75a67e810bd4429aec04f770ca08c2c324b497a"
+        },
+        "model.layers.30.self_attn.o_proj": {
+          "K": 4096,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "9657bd63095d9f4a738b94185dc2357636fa0806908be5ee35c4615f3b40fa2e"
+        },
+        "model.layers.30.mlp.gate_proj": {
+          "K": 4096,
+          "N": 14336,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "78f92cb8b6fe153f1ab1661990f025f34aa8d9af37542e980db3e65dc425edfd"
+        },
+        "model.layers.30.mlp.up_proj": {
+          "K": 4096,
+          "N": 14336,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "dbb28d714f801cefbc08e487c01612c06e14553c0061d9c4ecb2cde7c9e41e55"
+        },
+        "model.layers.30.mlp.down_proj": {
+          "K": 14336,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "2c761d93bcbf7644a88396a3f5d06a41afb09af9cfc53bf8f2c7ea030697dd0f"
+        },
+        "model.layers.31.self_attn.q_proj": {
+          "K": 4096,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "1b8750bf2c36327a0ba36e1720a5baa7b74d4a3860dcc78f88c899dffc4ec2f7"
+        },
+        "model.layers.31.self_attn.k_proj": {
+          "K": 4096,
+          "N": 1024,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "80f744115eb329cba9eda60d2014df9476de0bfc699d0c0bc9095fdad9e71089"
+        },
+        "model.layers.31.self_attn.v_proj": {
+          "K": 4096,
+          "N": 1024,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "0608e5c31c640cc76ce79b1f9f145942bc3eae54bb92b38e3a738a1460dab919"
+        },
+        "model.layers.31.self_attn.o_proj": {
+          "K": 4096,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "19d7116d347a08758d14aca8470f12b6199bc40b46d71ebfbe351b39d127a7c5"
+        },
+        "model.layers.31.mlp.gate_proj": {
+          "K": 4096,
+          "N": 14336,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "4653b2e9fe5a6019f76132b4d535d8f884c332ca2cd2307606e0bbacf0e46a59"
+        },
+        "model.layers.31.mlp.up_proj": {
+          "K": 4096,
+          "N": 14336,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "1a094b3380ba043170b6590475cc68376debffcb6a77a05c966de17c7829ab17"
+        },
+        "model.layers.31.mlp.down_proj": {
+          "K": 14336,
+          "N": 4096,
+          "bits": 4,
+          "block_size": 128,
+          "zero_point": 8,
+          "packed_sha256": "fcbb35ffb1b14d72e8b96cee0f27d20f80e417eecfa77dfdddf7e906e1dcedee"
+        }
+      },
+      "vocab_size": 128256,
+      "config": {
+        "transformers_version": "5.19.0",
+        "architectures": [
+          "LlamaForCausalLM"
+        ],
+        "output_hidden_states": false,
+        "return_dict": true,
+        "dtype": "bfloat16",
+        "chunk_size_feed_forward": 0,
+        "is_encoder_decoder": false,
+        "id2label": {
+          "0": "LABEL_0",
+          "1": "LABEL_1"
+        },
+        "label2id": {
+          "LABEL_0": 0,
+          "LABEL_1": 1
+        },
+        "problem_type": null,
+        "vocab_size": 128256,
+        "hidden_size": 4096,
+        "intermediate_size": 14336,
+        "num_hidden_layers": 32,
+        "num_attention_heads": 32,
+        "num_key_value_heads": 8,
+        "hidden_act": "silu",
+        "max_position_embeddings": 131072,
+        "initializer_range": 0.02,
+        "rms_norm_eps": 1e-05,
+        "use_cache": true,
+        "pad_token_id": null,
+        "bos_token_id": 128000,
+        "eos_token_id": [
+          128001,
+          128008,
+          128009
+        ],
+        "pretraining_tp": 1,
+        "tie_word_embeddings": false,
+        "rope_parameters": {
+          "factor": 8.0,
+          "low_freq_factor": 1.0,
+          "high_freq_factor": 4.0,
+          "original_max_position_embeddings": 8192,
+          "rope_type": "llama3",
+          "rope_theta": 500000.0
+        },
+        "attention_bias": false,
+        "attention_dropout": 0.0,
+        "mlp_bias": false,
+        "head_dim": 128,
+        "_name_or_path": "C:\\Users\\rajeevp\\claude-projects\\hip-ep\\_local\\llama-qsa\\base-model",
+        "model_type": "llama",
+        "output_attentions": false
+      },
+      "source_verification": {
+        "state": "verified",
+        "repo_id": "meta-llama/Llama-3.1-8B-Instruct",
+        "revision": "0e9e39f249a16976918f6564b8830bc894c89659",
+        "shard_sha256": {
+          "model-00001-of-00004.safetensors": "2b1879f356aed350030bb40eb45ad362c89d9891096f79a3ab323d3ba5607668",
+          "model-00002-of-00004.safetensors": "09d433f650646834a83c580877bd60c6d1f88f7755305c12576b5c7058f9af15",
+          "model-00003-of-00004.safetensors": "fc1cdddd6bfa91128d6e94ee73d0ce62bfcdb7af29e978ddcab30c66ae9ea7fa",
+          "model-00004-of-00004.safetensors": "92ecfe1a2414458b4821ac8c13cf8cb70aed66b5eea8dc5ad9eeb4ff309d6d7b"
+        }
+      },
+      "onnx_sha256": "2ce586dac20352bf6fc19e2e20cee137b1b54b03a140d267e4c0bd669b824e4d",
+      "data_sha256": "fdb42130b19b1226416cef5710538ead3a56c5c8c05997c8d2bee01da59233b2",
+      "exporter_sha256": "3c8e366e0f7fe26eb2d9aa1ffdcc92d3b35ef38af37522d8c33353d33051f82b",
+      "training_updates": 0,
+      "selector_layers": [
+        12,
+        17,
+        18,
+        19,
+        23,
+        26,
+        28,
+        29
+      ],
+      "selector_tensor_sha256": {
+        "selectors.12.projection.weight": "43d259469645a946818d9f98c838e2001c0f841869d2f4c5a350b4f02c9e32d1",
+        "selectors.12.q_norm.weight": "3587883ea9f4218355a432d7d1ce3094d374855a29b584cc3c8286303d342664",
+        "selectors.12.k_norm.weight": "12df4403ff3eaa5c92d27287dbf697e0d23c2fb459bf10e8d5a622473a5cad11",
+        "selectors.17.projection.weight": "b06864d1a732fe5295b6f59186629eb7cc4c10549f29c09553cc0de2a0587df9",
+        "selectors.17.q_norm.weight": "e56ac67340dfa6de567cbae2a7ad33f506c2d16de4f686ee012a70105fe2cb32",
+        "selectors.17.k_norm.weight": "dfbe007a48ae444c23d2706a8fe5b142656363fc9ac8c00db0391cc40e159fdb",
+        "selectors.18.projection.weight": "02a8cc1294a3d26cda257c976a28aa83c3faa296f42e4c26b7cfccc80a6d9eaa",
+        "selectors.18.q_norm.weight": "6cef42896abc0908b3b4ab70a3fd9c590ba6c7612ac16418295cadaafcdceb5c",
+        "selectors.18.k_norm.weight": "567d88f5dee0aaf12d64fc2f33e35771c8027d283350d5c5ecf411e2a8214b56",
+        "selectors.19.projection.weight": "9bd4f1d1d8b8cf051bff573f03d2bfa9338dfca0e40d166688e89b351b150606",
+        "selectors.19.q_norm.weight": "187fa557c5edc098e3a80718771f0248b4feb8d3fa114fb046c4f2681abd3148",
+        "selectors.19.k_norm.weight": "92bea6b751ea09fb0259b7f5fd39ec32c776179e094a0dcee2982e1f90ccc4bf",
+        "selectors.23.projection.weight": "b7a3734aa847ecd44f359b47dfab66e3f5f7ffd7be80f4ba061ec34500dbb117",
+        "selectors.23.q_norm.weight": "28bb3c54a59727565e23fa8c8c6139ff338c5358987c1dabb475fa3fed842e9b",
+        "selectors.23.k_norm.weight": "922f07f5a9e8ed2ec240e351dc35b6f361b31894e7b36bf3b419cec9d867a4bf",
+        "selectors.26.projection.weight": "822b0726d5810c9d191e4ca69527f33a8469d24622935c15ba15da7b2523aa91",
+        "selectors.26.q_norm.weight": "041657580c89c9df79021ab98119b3f34ae17b3ee032ca85a246965f071d6203",
+        "selectors.26.k_norm.weight": "0f6d2f18bc732fac43385ea5d9f7193f3897464bb66c9b51e9b53f51e5436242",
+        "selectors.28.projection.weight": "063e7d1494eb196bfa10fb8d686b353a1be7c85f452cd98e9293eea3fb142b1c",
+        "selectors.28.q_norm.weight": "1031bf71b4cb90edacb3364d9ced79c6b1e59b8090e2d7aca26ec44d275dc091",
+        "selectors.28.k_norm.weight": "8d5e531227008835f55d60c53804962d14618deb9b17e5086a2334e3c4809017",
+        "selectors.29.projection.weight": "46f3ac8c421e46237d32fb94f9a6ccbc4eb79a6bb1f1d197c3a912c09ad4d342",
+        "selectors.29.q_norm.weight": "2a82efebbcda64567ff7217a195737f4635e6266d615dc01621207dc72f03200",
+        "selectors.29.k_norm.weight": "b4b3b31535b3e3b9228d3275a6270f6d0920113473ff081f8b7f0b7c70d916a2"
+      },
+      "selector_asset": {
+        "repo_id": "rajeevp/llama-3.1-8b-qsa-8-selectors",
+        "revision": "89ecc3f405116f1113b8bd798acd261d84c2dfe9",
+        "filename": "selectors.safetensors",
+        "sha256": "3fbd660bb39c7ec6b53e78bba159673658b35e138ccce441af76e70e8cb1cd78",
+        "metadata_sha256": {
+          "selector_config.json": "60beb5189ec0c0a59ca75036c67b16391338a38247a93691337eeb30a20ee630",
+          "provenance.json": "63d5a2b9720cbe9079ca8bc5e5f5794db7bb3e3775d2ec84753e3c46f8f1e163",
+          "LICENSE": "bf2eac60b81e5c5f779fc3b4849d3bfacfd63f97f3eb68b44e9c6868c5801712",
+          "NOTICE": "b44b10a4cdd2439cffc97817474158b055873d3d487078ebafe39252a95c14b7"
+        },
+        "historical_export_identity_sha256": "42127f2abbdf0735eec3e1f793cc1c2b9d336715e1de05e6e280d8da756719e4",
+        "tensor_count": 24
+      },
+      "selector_data_sha256": "7973bd6535690facc7c5050e2d453155d5171e270f76a3a38fdf36e1e11c84f6",
+      "baseline_onnx_sha256": "f5ad5d9b44c52496ab6f62c22735bddc7b2de07da485de4da3e4f8f10b626ab4"
+    }
+  },
+  "cold_load_seconds": {
+    "Original": 8.30018410005141,
+    "Eight": 6.656805899983738
+  },
+  "timing": "CPU perf_counter; runtime.run synchronizes GPU before and after each full session; independent phase clocks; binding excluded",
+  "binding_seconds": 0.08816470002057031,
+  "cache_pointers": {
+    "past_0_key": 18846646272,
+    "past_0_value": 18882297856,
+    "past_1_key": 18917949440,
+    "past_1_value": 18953601024,
+    "past_2_key": 18989252608,
+    "past_2_value": 19024904192,
+    "past_3_key": 19060555776,
+    "past_3_value": 19096207360,
+    "past_4_key": 19131858944,
+    "past_4_value": 19167510528,
+    "past_5_key": 19203162112,
+    "past_5_value": 19238813696,
+    "past_6_key": 19274465280,
+    "past_6_value": 19310116864,
+    "past_7_key": 19345768448,
+    "past_7_value": 19381420032,
+    "past_8_key": 19417071616,
+    "past_8_value": 19452723200,
+    "past_9_key": 19488374784,
+    "past_9_value": 19524026368,
+    "past_10_key": 19559677952,
+    "past_10_value": 19595329536,
+    "past_11_key": 19630981120,
+    "past_11_value": 19666632704,
+    "past_12_key": 19702284288,
+    "past_12_value": 19737935872,
+    "past_13_key": 19773587456,
+    "past_13_value": 19809239040,
+    "past_14_key": 19844890624,
+    "past_14_value": 19880542208,
+    "past_15_key": 19916193792,
+    "past_15_value": 19951845376,
+    "past_16_key": 19987496960,
+    "past_16_value": 20023148544,
+    "past_17_key": 20058800128,
+    "past_17_value": 20094451712,
+    "past_18_key": 20130103296,
+    "past_18_value": 20165754880,
+    "past_19_key": 20201406464,
+    "past_19_value": 20237058048,
+    "past_20_key": 20272709632,
+    "past_20_value": 20308361216,
+    "past_21_key": 20344012800,
+    "past_21_value": 20379664384,
+    "past_22_key": 20415315968,
+    "past_22_value": 20450967552,
+    "past_23_key": 20486619136,
+    "past_23_value": 20522270720,
+    "past_24_key": 20557922304,
+    "past_24_value": 20593573888,
+    "past_25_key": 20629225472,
+    "past_25_value": 20664877056,
+    "past_26_key": 20700528640,
+    "past_26_value": 20736180224,
+    "past_27_key": 20771831808,
+    "past_27_value": 20807483392,
+    "past_28_key": 20843134976,
+    "past_28_value": 20878786560,
+    "past_29_key": 20914438144,
+    "past_29_value": 20950089728,
+    "past_30_key": 20985741312,
+    "past_30_value": 21021392896,
+    "past_31_key": 21057044480,
+    "past_31_value": 21092696064
+  },
+  "power_after": {
+    "ac_line_status": 1,
+    "battery_flag": 1,
+    "battery_percent": 93
+  },
+  "frozen_selectors_after": true
+}

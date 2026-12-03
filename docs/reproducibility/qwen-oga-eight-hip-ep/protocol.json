@@ -1,0 +1,93 @@
+{
+  "source_protocol_sha256": "814a18a5a7a77dca36e0b28fec67eb1c500b2d7d11132ff2725f2008234445c2",
+  "model": "amd/Qwen3.8-27B_gpuep_1.0_gpu_128",
+  "revision": "9b37cf56a001720ba7ce98ff80ea651b02e5931b",
+  "layers": [
+    3,
+    7,
+    23,
+    27,
+    31,
+    35,
+    39,
+    63
+  ],
+  "selector_asset": "qwen-eight",
+  "training_updates": 0,
+  "input_tokens": [
+    16384,
+    32768,
+    65408
+  ],
+  "output_emissions": 128,
+  "decode_model_forwards": 127,
+  "decode_model_forwards_scope": "Logical sequence-advancing forwards; raw receipts retain this historical field name. See graph-capture-policy.json for the native Original fixup Run.",
+  "initial_warmups_per_arm_shape": 1,
+  "measured_requests_per_arm_shape": 3,
+  "performance_input_construction": {
+    "rng": "NumPy default_rng",
+    "seed": 20261014,
+    "token_id_interval": "[100, 20000)",
+    "common_prefix_base_tokens": 65536,
+    "decode": "Native greedy history per arm; not teacher-forced"
+  },
+  "pair_orders": [
+    [
+      "Original",
+      "Eight"
+    ],
+    [
+      "Eight",
+      "Original"
+    ],
+    [
+      "Original",
+      "Eight"
+    ]
+  ],
+  "reasoning_cap": 4096,
+  "final_cap": 128,
+  "natural_eos": true,
+  "native_required_capacity": 64277,
+  "question_ids": [
+    "66ec3a46821e116aacb1c49f",
+    "66ebd9895a08c7b9b35e0c7c",
+    "66ed2c87821e116aacb1f149",
+    "66fcfb5fbb02136c067c93ae",
+    "66f39aa7821e116aacb2da76",
+    "6708a096bb02136c067d1789",
+    "66fe8eb3bb02136c067ca35f",
+    "66ee490e821e116aacb2149c",
+    "66ec356a821e116aacb1c22b",
+    "66f56c9c821e116aacb33a45",
+    "66f91f2cbb02136c067c4b1e",
+    "66ebe0fb5a08c7b9b35e14f5",
+    "66f53f2b821e116aacb3335a",
+    "671b3cabbb02136c067d5252",
+    "66f2e0bc821e116aacb2bf37",
+    "66f6909bbb02136c067c2380",
+    "66ec7ba6821e116aacb1d114",
+    "66f9625fbb02136c067c5456",
+    "671b1335bb02136c067d4e88",
+    "671b17d5bb02136c067d4f7d",
+    "66ec052a5a08c7b9b35e29c7",
+    "66f41e45821e116aacb30ec3",
+    "66ec1e3f821e116aacb1ae7d",
+    "66f6bcf3bb02136c067c2703",
+    "66f2b676821e116aacb2b27a",
+    "66f41348821e116aacb30c89",
+    "66f3ad93821e116aacb2e29f",
+    "67062a63bb02136c067cf5ac",
+    "66f530ce821e116aacb32f09",
+    "66fb6d71bb02136c067c7c34"
+  ],
+  "excluded_pilot_ids": [
+    "66f0ed5a821e116aacb265ab",
+    "66ebc0c95a08c7b9b35de7f3",
+    "66eae4de5a08c7b9b35dd12d",
+    "66f78ecfbb02136c067c2f12",
+    "66f95c18bb02136c067c52e1",
+    "66faac15bb02136c067c73f3"
+  ],
+  "final_stage": "Fresh native OGA Generator, own-variant reasoning, upstream document-omitting answer template"
+}

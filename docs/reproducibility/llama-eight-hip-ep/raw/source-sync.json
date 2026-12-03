@@ -1,0 +1,31 @@
+{
+  "base_commit": "58c159f",
+  "files": {
+    "backend-mlir-compiler/custom-op-schema/schema_only_custom_op.cpp": "91e334e9c9e7084fb10006a56fa30bc161dd92a6ba600da7b8c978ae43915d64",
+    "include/hip/Dialect/IR/HipBufferize.h": "2f6443fef93b654c83505eee436e0aef14159245eba23e686fad401cd26435b6",
+    "include/hip/Dialect/IR/HipOps.td": "b4287150e6322da76967cf768c30ce4da2d4f0e55309207e4f333dc66a5cf710",
+    "lib/Conversion/HipToLLVM/CMakeLists.txt": "baa7df053ee40fd0b1e6b21fabd8eb6dc583f617ded0ba77685d92f93a1544a0",
+    "lib/Conversion/HipToLLVM/HipToLLVM.cpp": "615ba54cade89fdeb39eabf9df7f6c6ab17e5608bfa3f0c269fef435b3bae322",
+    "lib/Conversion/HipToLLVM/HipToLLVMUtils.h": "e9776a045d4aa110e9922412115b321cf1febb589ea3d3ef674c93f5efff66d6",
+    "lib/Conversion/OnnxToHip/CMakeLists.txt": "828941d842f1ce55d2539843047f2bc6d478143a6703bf428f68ed52bd07a744",
+    "lib/Conversion/OnnxToHip/OnnxToHip.cpp": "4130149e39ed9108bb700547d080d2b8d25cb73c840e7c300c592a44d32f72c4",
+    "lib/Conversion/OnnxToHip/OnnxToHipUtils.h": "209e80e66f2a3522b522ad47b337e75a503b4fe821aefa6d0feded854c07e426",
+    "lib/Dialect/IR/HipDialect.cpp": "a05717529eae1ff91e837ed1fdc1f8ec6f1a049cc7fed7cb8acaa3cd4207d434",
+    "lib/Runtime/CMakeLists.txt": "9d47f7a9e7bca9d6fae8e14cf9e397de080c413b0dba78a35399171b389254aa",
+    "lib/Runtime/Kernels/CMakeLists.txt": "56aed383b50f3422602feee087145bbfa0b89c887d75a2cc03fe84232fe76104",
+    "lib/Runtime/mock/mock_gpu.cpp": "c6b029f2ea3d8793fcf7552968f728a4c6ac5b9c47873e123f1015d963e3208c",
+    "lib/Runtime/mock/op_state_stubs.cpp": "eb922069d08b11045de61b154dcb579bad1382a46650bf52286511382626f35d",
+    "lib/Runtime/real/gqa.cpp": "596a17b44439abe117189325cf0486296c37ae2c9d8fc20d48e6c43bcd93b2aa",
+    "scripts/qsa/selector_assets.json": "b92f5999955ac5e9f5e701aac391b013a61e40330f6e2c0503cb4ee509e15e1b",
+    "lib/Conversion/HipToLLVM/LlamaQsaGqaLowering.cpp": "2e0065902e8e0f1c3d389c652dc68558975e56aa8fb2f07023ca4815599ea042",
+    "lib/Conversion/OnnxToHip/LlamaQsaGqaConversion.cpp": "bde16de98057061738a79ebf41d0347ae181186c49d8d1365e349d1b479fdcf1",
+    "lib/Runtime/Kernels/hip/qsa/llama_qsa_kernels.hip.in": "404ab0478b5089ba217fd25a9cf37d805262a5afe534326ae325492cddc58911",
+    "lib/Runtime/Kernels/hip/qsa/llama_qsa_port.hip": "fdb249d10dab22c344415e1444f0299a3dc8cb0c89b3d300fc8274176aa7fd1a",
+    "lib/Runtime/Kernels/include/hip_llama_qsa.h": "cedfe503d29764d813d71765938d40562677afb9c8f0a27245483c0356bfc27f",
+    "lib/Runtime/real/llama_qsa_gqa.cpp": "63a236ea35c2925afb11d52e5e05bc0679ba925a29da716cd37d099472bb8a8e",
+    "scripts/llama_qsa/common.py": "5d84e9a87353c623c613abbbe0eb7e91bd3ccc6fbc9c0d7670280d82294f1116",
+    "scripts/llama_qsa/export_original.py": "905843445da06787ebe1d0129f2871069af0182911bf48c6bd36059854005035",
+    "test/lit/Conversion/hip-to-llvm/test_llama_qsa_gqa.mlir": "acae7416078899518538faa14dca64a1ec48834b5349191bf91c9e09f566ba41",
+    "test/lit/Conversion/onnx-to-hip/test_llama_qsa_gqa.mlir": "b7897461f712bdc12b7cfdf94c73d77ed5deeb29e37d7ec1d1a80bbc0ab9a8fc"
+  }
+}

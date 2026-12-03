@@ -1,0 +1,37 @@
+{
+  "state": "stopped_at_worker_boundary",
+  "reason": "User requires latest main baseline; stop superseded queue",
+  "parent_pid": 8220,
+  "worker_pid": 40428,
+  "stage": "perf-65408-0-Eight",
+  "parent_command": [
+    "C:\\Users\\rajeevp\\claude-projects\\hip-ep\\_local\\qsa\\venv\\Scripts\\python.exe",
+    "-u",
+    "scripts/qwen_oga_qsa/run.py",
+    "--through",
+    "performance"
+  ],
+  "worker_command": [
+    "C:\\Users\\rajeevp\\claude-projects\\hip-ep\\_local\\qsa\\venv\\Scripts\\python.exe",
+    "C:\\Users\\rajeevp\\claude-projects\\hip-ep\\scripts\\qwen_oga_qsa\\worker.py",
+    "--kind",
+    "perf",
+    "--variant",
+    "Eight",
+    "--length",
+    "65408",
+    "--trial",
+    "0",
+    "--output",
+    "C:\\Users\\rajeevp\\claude-projects\\hip-ep\\_local\\qwen-oga-qsa\\performance\\65408\\0-Eight",
+    "--warmup"
+  ],
+  "stopped_unrelated_processes": [],
+  "paused_supervisor_unix": 1796120809.3222249,
+  "unchanged_available_ram_guard_bytes": 4294967296,
+  "active_worker_finished_cleanly": true,
+  "finished_unix": 1796121080.0747993,
+  "terminated_supervisor_pid": 8220,
+  "worker_returncode": 0,
+  "binaries_and_execution_sources_changed": false
+}

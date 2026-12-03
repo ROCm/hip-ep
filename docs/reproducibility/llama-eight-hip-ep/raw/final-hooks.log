@@ -1,0 +1,10 @@
+trim trailing whitespace.................................................Passed
+fix end of files.........................................................Passed
+check yaml...............................................................Passed
+check for added large files..............................................Passed
+fix utf-8 byte order marker..............................................Passed
+mixed line ending........................................................Passed
+check for merge conflicts................................................Passed
+lintrunner...............................................................Passed
+licenseheaders...........................................................Passed
+kernel UT interface record...........................(no files to check)Skipped

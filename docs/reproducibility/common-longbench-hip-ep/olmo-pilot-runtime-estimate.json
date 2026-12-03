@@ -1,0 +1,58 @@
+{
+  "state": "pilot_based_estimate",
+  "model": "olmo",
+  "variants": {
+    "Original": {
+      "expected_minutes": 73.46786305149314,
+      "reasoning_prefill_seconds": 597.0587849883775,
+      "reasoning_decode_seconds": 3684.637701101743,
+      "final_stage_seconds": 66.37529699946754,
+      "load_hash_and_audit_allowance_seconds": 60,
+      "pilot_reasoning_outputs": [
+        237,
+        4096,
+        479,
+        4096,
+        4096,
+        379
+      ],
+      "pilot_final_outputs": [
+        8,
+        13,
+        13,
+        31,
+        8,
+        12
+      ]
+    },
+    "Changed": {
+      "expected_minutes": 73.8984224312418,
+      "reasoning_prefill_seconds": 652.4897002304874,
+      "reasoning_decode_seconds": 3603.6220171439445,
+      "final_stage_seconds": 117.79362850007601,
+      "load_hash_and_audit_allowance_seconds": 60,
+      "pilot_reasoning_outputs": [
+        301,
+        157,
+        4096,
+        1856,
+        4096,
+        4096
+      ],
+      "pilot_final_outputs": [
+        128,
+        11,
+        27,
+        8,
+        8,
+        128
+      ]
+    }
+  },
+  "paired_expected_minutes": 147.36628548273495,
+  "planning_range_minutes": [
+    110.52471411205121,
+    294.7325709654699
+  ],
+  "method": "Per-case sealed native test prompt interpolation over native pilot/max-capacity prefill times. Within native context buckets, actual pilot output means and per-token decode wall costs. Final stage uses actual pilot full-stage mean. Excludes already completed driver/pilot prep. This is a planning range, not a confidence interval; capped/degenerated trajectories can exceed it."
+}

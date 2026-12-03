@@ -4,7 +4,7 @@ Licensed under the MIT License.
 -->
 # ROCm hip-ep
 
-**hip-ep** is an ONNX Runtime Execution Provider for AMD GPUs. It compiles ONNX graphs through an MLIR pipeline—from ONNX dialect operations to a custom HIP dialect and LLVM IR—and executes them with hipBLASLt and custom HIP kernels.
+**hip-ep** is an ONNX Runtime Execution Provider for AMD GPUs. It compiles ONNX graphs through an MLIR pipelineâ€”from ONNX dialect operations to a custom HIP dialect and LLVM IRâ€”and executes them with hipBLASLt and custom HIP kernels.
 
 The provider integrates with ONNX Runtime through the MorphiZen pass framework. By default, compiled models are emitted as OS-portable LLVM bitcode and JIT-loaded in-process when a session is created. Native per-model libraries remain available as an opt-in artifact format.
 
@@ -57,14 +57,14 @@ Latest `main` ([`af84c96`](https://github.com/ROCm/hip-ep/commit/af84c96), 2026-
 
 ## Key features
 
-- **MLIR compiler pipeline** — lowers ONNX graphs to HIP and LLVM IR.
-- **ROCm execution backends** — dispatches to hipBLASLt and custom HIP kernels.
-- **Dynamic shapes** — supports runtime batch/sequence dimensions, shape refinement, and runtime-sized outputs.
-- **GPU memory planning** — packs transient allocations into one or more grow-on-demand pool domains and keeps host-written shape scalars in separate host-mapped scratch.
-- **In-graph output allocation** — allocates graph outputs through the Execution Provider callback once their runtime shapes are known.
-- **Externalized constants** — stores large model weights in a sidecar constants file instead of embedding them in the model artifact.
-- **Two artifact formats** — LLVM bitcode with in-process JIT by default, or a native `.dll`/`.so` when explicitly requested.
-- **Extensible compiler pipeline** — supports registered plugin slots and out-of-tree dialect/pass plugins.
+- **MLIR compiler pipeline** â€” lowers ONNX graphs to HIP and LLVM IR.
+- **ROCm execution backends** â€” dispatches to hipBLASLt and custom HIP kernels.
+- **Dynamic shapes** â€” supports runtime batch/sequence dimensions, shape refinement, and runtime-sized outputs.
+- **GPU memory planning** â€” packs transient allocations into one or more grow-on-demand pool domains and keeps host-written shape scalars in separate host-mapped scratch.
+- **In-graph output allocation** â€” allocates graph outputs through the Execution Provider callback once their runtime shapes are known.
+- **Externalized constants** â€” stores large model weights in a sidecar constants file instead of embedding them in the model artifact.
+- **Two artifact formats** â€” LLVM bitcode with in-process JIT by default, or a native `.dll`/`.so` when explicitly requested.
+- **Extensible compiler pipeline** â€” supports registered plugin slots and out-of-tree dialect/pass plugins.
 
 ## Get started
 
@@ -81,28 +81,28 @@ Latest `main` ([`af84c96`](https://github.com/ROCm/hip-ep/commit/af84c96), 2026-
 
 ```text
 ONNX model
-    │
-    ▼
+    â”‚
+    â–¼
 ONNX Runtime + MorphiZen EP integration
-    │
-    ▼
+    â”‚
+    â–¼
 ONNX MLIR
-    │  ONNX-to-HIP lowering
-    ▼
+    â”‚  ONNX-to-HIP lowering
+    â–¼
 HIP MLIR
-    │  shape refinement, bufferization, and memory planning
-    ▼
+    â”‚  shape refinement, bufferization, and memory planning
+    â–¼
 LLVM dialect
-    │  HIP-to-LLVM lowering + generated model interface
-    ▼
+    â”‚  HIP-to-LLVM lowering + generated model interface
+    â–¼
 Per-model artifact + constants file
-    ├── LLVM bitcode (default) ──► in-process ORC JIT
-    └── native .dll/.so (opt-in) ─► OS dynamic loader
-    │
-    ▼
+    â”œâ”€â”€ LLVM bitcode (default) â”€â”€â–º in-process ORC JIT
+    â””â”€â”€ native .dll/.so (opt-in) â”€â–º OS dynamic loader
+    â”‚
+    â–¼
 hipBLASLt / custom HIP kernels
-    │
-    ▼
+    â”‚
+    â–¼
 AMD GPU
 ```
 
@@ -150,6 +150,25 @@ Tool availability depends on the build configuration; see the platform quick-sta
 
 ### Extending and operating
 
+- [OLMo native QSA/GQA integration](docs/design/olmo-qsa-native-gqa.md)
+- [OLMo native QSA/GQA results](docs/experiments/olmo-qsa-native-gqa-results.md)
+- [OLMo native GSM8K and agent benchmark accuracy](docs/experiments/olmo-qsa-agent-accuracy.md)
+- [Qwen trained-selector port and native default evidence](docs/experiments/qwen-qsa-native-gqa-results.md)
+<!-- QWEN_EIGHT_PERFORMANCE_BEGIN -->
+- [QSA support: OLMo four, Qwen four/eight and Llama eight selectors](docs/design/qsa-support.md)
+- [AMD-release Qwen Eight through native OGA: integration status](docs/design/qwen-qsa-native-oga.md)
+- [Direct-ORT shared LongBench v2 CoT: Llama Eight, OLMo Four and Qwen Eight](docs/reproducibility/common-longbench-hip-ep/README.md)
+- [Llama eight-selector fresh paired performance and historical CoT estimate](docs/reproducibility/llama-eight-hip-ep/README.md)
+- [Published QSA selectors: pinned Hugging Face assets](docs/design/qsa-selector-assets.md)
+- [Qwen eight-selector QSA: latest 4K/16K/32K performance](docs/experiments/qwen-qsa-eight-selector-results.md)
+- [Qwen eight-selector paper packet and raw measurements](docs/reproducibility/qwen-eight-hip-ep/README.md)
+<!-- QWEN_EIGHT_PERFORMANCE_END -->
+
+- [Qwen isolated default/QSA memory-only matrix](docs/experiments/qwen-qsa-memory.md)
+- [Native QSA audit, PR notes and paper data packet](docs/reproducibility/qwen-hip-ep/README.md)
+- [Qwen native GQA port contract](docs/design/qwen-qsa-native-gqa.md)
+- [OLMo QSA boundary prototype audit](docs/design/olmo-qsa-port.md)
+- [OLMo QSA boundary prototype results](docs/experiments/olmo-qsa-results.md)
 - [Plugin authoring](docs/plugin_authoring.md)
 - [Plugin interface design](docs/design/plugin-interface.md)
 - [Custom kernel design](docs/design/custom_kernel_design.md)

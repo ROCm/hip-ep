@@ -1,0 +1,1822 @@
+{
+  "model": "amd/Qwen3.8-27B_gpuep_1.0_gpu_128",
+  "release_revision": "9b37cf56a001720ba7ce98ff80ea651b02e5931b",
+  "batch_size": 1,
+  "control_source": "performance.json",
+  "comparison_scope": "Across-run same-build controls; medians exclude warmup",
+  "performance": [
+    {
+      "input_tokens": 16384,
+      "medians": {
+        "Original": {
+          "prefill_seconds": 41.71519940003054,
+          "ttft_seconds": 41.71567429997958,
+          "decode_tokens_per_second": 11.861956232156823,
+          "peak_tracked_bytes": 26191716432
+        },
+        "Eight": {
+          "prefill_seconds": 46.0747123999754,
+          "ttft_seconds": 46.075188699993305,
+          "decode_tokens_per_second": 12.157348134263929,
+          "peak_tracked_bytes": 26485662160
+        },
+        "Four": {
+          "prefill_seconds": 44.15406539995456,
+          "ttft_seconds": 44.15451009996468,
+          "decode_tokens_per_second": 11.956589483593337,
+          "peak_tracked_bytes": 26442143184
+        },
+        "TurboQuant": {
+          "prefill_seconds": 39.34422480000649,
+          "ttft_seconds": 39.344664599979296,
+          "decode_tokens_per_second": 11.970270184428253,
+          "peak_tracked_bytes": 25461907536
+        }
+      }
+    },
+    {
+      "input_tokens": 32768,
+      "medians": {
+        "Original": {
+          "prefill_seconds": 87.7076226999634,
+          "ttft_seconds": 87.70820130000357,
+          "decode_tokens_per_second": 11.271855061909228,
+          "peak_tracked_bytes": 35519160400
+        },
+        "Eight": {
+          "prefill_seconds": 95.09051449998515,
+          "ttft_seconds": 95.0908026000252,
+          "decode_tokens_per_second": 11.833666395110477,
+          "peak_tracked_bytes": 36053754320
+        },
+        "Four": {
+          "prefill_seconds": 91.91821019997587,
+          "ttft_seconds": 91.91889689996606,
+          "decode_tokens_per_second": 11.44665173045945,
+          "peak_tracked_bytes": 35992933840
+        },
+        "TurboQuant": {
+          "prefill_seconds": 84.08979109989014,
+          "ttft_seconds": 84.09046509990003,
+          "decode_tokens_per_second": 11.597233133985213,
+          "peak_tracked_bytes": 34053316688
+        }
+      }
+    },
+    {
+      "input_tokens": 65408,
+      "medians": {
+        "Original": {
+          "prefill_seconds": 205.5755159999826,
+          "ttft_seconds": 205.5759866000153,
+          "decode_tokens_per_second": 9.757025480880202,
+          "peak_tracked_bytes": 54101052496
+        },
+        "Eight": {
+          "prefill_seconds": 212.92792379995808,
+          "ttft_seconds": 212.9281289000064,
+          "decode_tokens_per_second": 10.911380065091503,
+          "peak_tracked_bytes": 55111138768
+        },
+        "Four": {
+          "prefill_seconds": 209.77705279999645,
+          "ttft_seconds": 209.77728000003844,
+          "decode_tokens_per_second": 10.26636869623432,
+          "peak_tracked_bytes": 55017812432
+        },
+        "TurboQuant": {
+          "prefill_seconds": 201.77236439997796,
+          "ttft_seconds": 201.7730031000683,
+          "decode_tokens_per_second": 10.676991008716929,
+          "peak_tracked_bytes": 51181292624
+        }
+      }
+    }
+  ],
+  "turboquant_raw_rows": [
+    {
+      "request": 0,
+      "label": "warmup",
+      "prompt_tokens": 16384,
+      "generated_tokens": 128,
+      "decode_model_forwards": 127,
+      "source_derived_decode_session_run_calls": 128,
+      "physical_run_count_scope": "Derived from pinned native GenAI recurrent-capture fixup; no HIP-EP graph replay assumed",
+      "generator_generate_next_token_calls": 128,
+      "prompt_token_ids_sha256": "30ba6b10158b29d1132f92bc632ea6c34e2ad5fd07c5b984ec5f214e8d210ffb",
+      "generated_token_ids_sha256": "6988353a2818fc30f1f8e10446f08e162df39d6dabb846ecc08dfaf5b5981f08",
+      "prefill_seconds": 39.34534949995577,
+      "first_token_selection_seconds": 0.0005960999988019466,
+      "ttft_seconds": 39.34601650002878,
+      "ttft_inference_phases_seconds": 39.345945599954575,
+      "ttft_observer_gap_seconds": 7.090007420629263e-05,
+      "first_host_token_read_timed": true,
+      "decode_seconds": 10.675951699959114,
+      "decode_ms_per_model_forward": 84.06261181070168,
+      "decode_tokens_per_second": 11.895894958056655,
+      "before_memory": {
+        "device": 16559911568,
+        "host": 0,
+        "peak": 16559911568,
+        "allocations": 136,
+        "frees": 2,
+        "unknown_frees": 0,
+        "failures": 0,
+        "live_count": 134
+      },
+      "prefill_memory": {
+        "device": 25293370768,
+        "host": 168526144,
+        "peak": 25461896912,
+        "allocations": 1141,
+        "frees": 2,
+        "unknown_frees": 0,
+        "failures": 0,
+        "live_count": 1139
+      },
+      "decode_memory": {
+        "device": 25293370768,
+        "host": 764608,
+        "peak": 25461907536,
+        "allocations": 1145,
+        "frees": 3,
+        "unknown_frees": 0,
+        "failures": 0,
+        "live_count": 1142
+      },
+      "phase_peak_tracked_bytes": 25461907536,
+      "generator_setup_peak_bytes": 16559911568,
+      "peak_tracked_bytes": 25461907536,
+      "timing_scope": "Synchronized CPU wall phases; excludes model/JIT, Generator setup, counter reads and sequence readback; inference allocations included",
+      "ttft_scope": "Wall append start through materialized first host token, including the separately reported memory-counter observer gap"
+    },
+    {
+      "request": 0,
+      "label": "trial-0",
+      "prompt_tokens": 16384,
+      "generated_tokens": 128,
+      "decode_model_forwards": 127,
+      "source_derived_decode_session_run_calls": 128,
+      "physical_run_count_scope": "Derived from pinned native GenAI recurrent-capture fixup; no HIP-EP graph replay assumed",
+      "generator_generate_next_token_calls": 128,
+      "prompt_token_ids_sha256": "30ba6b10158b29d1132f92bc632ea6c34e2ad5fd07c5b984ec5f214e8d210ffb",
+      "generated_token_ids_sha256": "6988353a2818fc30f1f8e10446f08e162df39d6dabb846ecc08dfaf5b5981f08",
+      "prefill_seconds": 38.82155680004507,
+      "first_token_selection_seconds": 0.0004000000189989805,
+      "ttft_seconds": 38.82201740005985,
+      "ttft_inference_phases_seconds": 38.82195680006407,
+      "ttft_observer_gap_seconds": 6.059999577701092e-05,
+      "first_host_token_read_timed": true,
+      "decode_seconds": 9.626769399968907,
+      "decode_ms_per_model_forward": 75.80133385802289,
+      "decode_tokens_per_second": 13.192379989948673,
+      "before_memory": {
+        "device": 25293370768,
+        "host": 764608,
+        "peak": 25294135376,
+        "allocations": 1145,
+        "frees": 3,
+        "unknown_frees": 0,
+        "failures": 0,
+        "live_count": 1142
+      },
+      "prefill_memory": {
+        "device": 25293370768,
+        "host": 168536768,
+        "peak": 25461907536,
+        "allocations": 1146,
+        "frees": 3,
+        "unknown_frees": 0,
+        "failures": 0,
+        "live_count": 1143
+      },
+      "decode_memory": {
+        "device": 25293370768,
+        "host": 764608,
+        "peak": 25461907536,
+        "allocations": 1146,
+        "frees": 4,
+        "unknown_frees": 0,
+        "failures": 0,
+        "live_count": 1142
+      },
+      "phase_peak_tracked_bytes": 25461907536,
+      "generator_setup_peak_bytes": 25294135376,
+      "peak_tracked_bytes": 25461907536,
+      "timing_scope": "Synchronized CPU wall phases; excludes model/JIT, Generator setup, counter reads and sequence readback; inference allocations included",
+      "ttft_scope": "Wall append start through materialized first host token, including the separately reported memory-counter observer gap"
+    },
+    {
+      "request": 1,
+      "label": "trial-1",
+      "prompt_tokens": 16384,
+      "generated_tokens": 128,
+      "decode_model_forwards": 127,
+      "source_derived_decode_session_run_calls": 128,
+      "physical_run_count_scope": "Derived from pinned native GenAI recurrent-capture fixup; no HIP-EP graph replay assumed",
+      "generator_generate_next_token_calls": 128,
+      "prompt_token_ids_sha256": "30ba6b10158b29d1132f92bc632ea6c34e2ad5fd07c5b984ec5f214e8d210ffb",
+      "generated_token_ids_sha256": "6988353a2818fc30f1f8e10446f08e162df39d6dabb846ecc08dfaf5b5981f08",
+      "prefill_seconds": 39.64806150004733,
+      "first_token_selection_seconds": 0.00042189995292574167,
+      "ttft_seconds": 39.64854490000289,
+      "ttft_inference_phases_seconds": 39.64848340000026,
+      "ttft_observer_gap_seconds": 6.150000263005495e-05,
+      "first_host_token_read_timed": true,
+      "decode_seconds": 10.61105020006653,
+      "decode_ms_per_model_forward": 83.55157637847661,
+      "decode_tokens_per_second": 11.968655091199524,
+      "before_memory": {
+        "device": 16559911568,
+        "host": 0,
+        "peak": 16559911568,
+        "allocations": 136,
+        "frees": 2,
+        "unknown_frees": 0,
+        "failures": 0,
+        "live_count": 134
+      },
+      "prefill_memory": {
+        "device": 25293370768,
+        "host": 168526144,
+        "peak": 25461896912,
+        "allocations": 1141,
+        "frees": 2,
+        "unknown_frees": 0,
+        "failures": 0,
+        "live_count": 1139
+      },
+      "decode_memory": {
+        "device": 25293370768,
+        "host": 764608,
+        "peak": 25461907536,
+        "allocations": 1145,
+        "frees": 3,
+        "unknown_frees": 0,
+        "failures": 0,
+        "live_count": 1142
+      },
+      "phase_peak_tracked_bytes": 25461907536,
+      "generator_setup_peak_bytes": 16559911568,
+      "peak_tracked_bytes": 25461907536,
+      "timing_scope": "Synchronized CPU wall phases; excludes model/JIT, Generator setup, counter reads and sequence readback; inference allocations included",
+      "ttft_scope": "Wall append start through materialized first host token, including the separately reported memory-counter observer gap"
+    },
+    {
+      "request": 2,
+      "label": "trial-2",
+      "prompt_tokens": 16384,
+      "generated_tokens": 128,
+      "decode_model_forwards": 127,
+      "source_derived_decode_session_run_calls": 128,
+      "physical_run_count_scope": "Derived from pinned native GenAI recurrent-capture fixup; no HIP-EP graph replay assumed",
+      "generator_generate_next_token_calls": 128,
+      "prompt_token_ids_sha256": "30ba6b10158b29d1132f92bc632ea6c34e2ad5fd07c5b984ec5f214e8d210ffb",
+      "generated_token_ids_sha256": "6988353a2818fc30f1f8e10446f08e162df39d6dabb846ecc08dfaf5b5981f08",
+      "prefill_seconds": 39.34422480000649,
+      "first_token_selection_seconds": 0.0003770999610424042,
+      "ttft_seconds": 39.344664599979296,
+      "ttft_inference_phases_seconds": 39.34460189996753,
+      "ttft_observer_gap_seconds": 6.2700011767447e-05,
+      "first_host_token_read_timed": true,
+      "decode_seconds": 10.6096185001079,
+      "decode_ms_per_model_forward": 83.5403031504559,
+      "decode_tokens_per_second": 11.970270184428253,
+      "before_memory": {
+        "device": 16559911568,
+        "host": 0,
+        "peak": 16559911568,
+        "allocations": 136,
+        "frees": 2,
+        "unknown_frees": 0,
+        "failures": 0,
+        "live_count": 134
+      },
+      "prefill_memory": {
+        "device": 25293370768,
+        "host": 168526144,
+        "peak": 25461896912,
+        "allocations": 1141,
+        "frees": 2,
+        "unknown_frees": 0,
+        "failures": 0,
+        "live_count": 1139
+      },
+      "decode_memory": {
+        "device": 25293370768,
+        "host": 764608,
+        "peak": 25461907536,
+        "allocations": 1145,
+        "frees": 3,
+        "unknown_frees": 0,
+        "failures": 0,
+        "live_count": 1142
+      },
+      "phase_peak_tracked_bytes": 25461907536,
+      "generator_setup_peak_bytes": 16559911568,
+      "peak_tracked_bytes": 25461907536,
+      "timing_scope": "Synchronized CPU wall phases; excludes model/JIT, Generator setup, counter reads and sequence readback; inference allocations included",
+      "ttft_scope": "Wall append start through materialized first host token, including the separately reported memory-counter observer gap"
+    },
+    {
+      "request": 0,
+      "label": "warmup",
+      "prompt_tokens": 32768,
+      "generated_tokens": 128,
+      "decode_model_forwards": 127,
+      "source_derived_decode_session_run_calls": 128,
+      "physical_run_count_scope": "Derived from pinned native GenAI recurrent-capture fixup; no HIP-EP graph replay assumed",
+      "generator_generate_next_token_calls": 128,
+      "prompt_token_ids_sha256": "269985d7f4c46dc899f1664a752bd895b8246db7922aa3f68829186251d9745d",
+      "generated_token_ids_sha256": "c60a9ae99c1406e688afb02b27e26a8b27e9fdade337eecf8be5f0035f24839a",
+      "prefill_seconds": 84.15858839999419,
+      "first_token_selection_seconds": 0.00041199999395757914,
+      "ttft_seconds": 84.15905989997555,
+      "ttft_inference_phases_seconds": 84.15900039998814,
+      "ttft_observer_gap_seconds": 5.949998740106821e-05,
+      "first_host_token_read_timed": true,
+      "decode_seconds": 10.99674650002271,
+      "decode_ms_per_model_forward": 86.58855511828905,
+      "decode_tokens_per_second": 11.548870386321784,
+      "before_memory": {
+        "device": 16830509712,
+        "host": 0,
+        "peak": 16830509712,
+        "allocations": 136,
+        "frees": 2,
+        "unknown_frees": 0,
+        "failures": 0,
+        "live_count": 134
+      },
+      "prefill_memory": {
+        "device": 33716254096,
+        "host": 337051968,
+        "peak": 34053306064,
+        "allocations": 1141,
+        "frees": 2,
+        "unknown_frees": 0,
+        "failures": 0,
+        "live_count": 1139
+      },
+      "decode_memory": {
+        "device": 33716254096,
+        "host": 1518272,
+        "peak": 34053316688,
+        "allocations": 1145,
+        "frees": 3,
+        "unknown_frees": 0,
+        "failures": 0,
+        "live_count": 1142
+      },
+      "phase_peak_tracked_bytes": 34053316688,
+      "generator_setup_peak_bytes": 16830509712,
+      "peak_tracked_bytes": 34053316688,
+      "timing_scope": "Synchronized CPU wall phases; excludes model/JIT, Generator setup, counter reads and sequence readback; inference allocations included",
+      "ttft_scope": "Wall append start through materialized first host token, including the separately reported memory-counter observer gap"
+    },
+    {
+      "request": 0,
+      "label": "trial-0",
+      "prompt_tokens": 32768,
+      "generated_tokens": 128,
+      "decode_model_forwards": 127,
+      "source_derived_decode_session_run_calls": 128,
+      "physical_run_count_scope": "Derived from pinned native GenAI recurrent-capture fixup; no HIP-EP graph replay assumed",
+      "generator_generate_next_token_calls": 128,
+      "prompt_token_ids_sha256": "269985d7f4c46dc899f1664a752bd895b8246db7922aa3f68829186251d9745d",
+      "generated_token_ids_sha256": "c60a9ae99c1406e688afb02b27e26a8b27e9fdade337eecf8be5f0035f24839a",
+      "prefill_seconds": 82.67148639995139,
+      "first_token_selection_seconds": 0.0003939999733120203,
+      "ttft_seconds": 82.67194039991591,
+      "ttft_inference_phases_seconds": 82.6718803999247,
+      "ttft_observer_gap_seconds": 5.9999991208314896e-05,
+      "first_host_token_read_timed": true,
+      "decode_seconds": 10.12110940006096,
+      "decode_ms_per_model_forward": 79.6937748036296,
+      "decode_tokens_per_second": 12.548031542790664,
+      "before_memory": {
+        "device": 33716254096,
+        "host": 1518272,
+        "peak": 33717772368,
+        "allocations": 1177,
+        "frees": 35,
+        "unknown_frees": 0,
+        "failures": 0,
+        "live_count": 1142
+      },
+      "prefill_memory": {
+        "device": 33716254096,
+        "host": 337062592,
+        "peak": 34053316688,
+        "allocations": 1178,
+        "frees": 35,
+        "unknown_frees": 0,
+        "failures": 0,
+        "live_count": 1143
+      },
+      "decode_memory": {
+        "device": 33716254096,
+        "host": 1518272,
+        "peak": 34053316688,
+        "allocations": 1178,
+        "frees": 36,
+        "unknown_frees": 0,
+        "failures": 0,
+        "live_count": 1142
+      },
+      "phase_peak_tracked_bytes": 34053316688,
+      "generator_setup_peak_bytes": 33717772368,
+      "peak_tracked_bytes": 34053316688,
+      "timing_scope": "Synchronized CPU wall phases; excludes model/JIT, Generator setup, counter reads and sequence readback; inference allocations included",
+      "ttft_scope": "Wall append start through materialized first host token, including the separately reported memory-counter observer gap"
+    },
+    {
+      "request": 1,
+      "label": "trial-1",
+      "prompt_tokens": 32768,
+      "generated_tokens": 128,
+      "decode_model_forwards": 127,
+      "source_derived_decode_session_run_calls": 128,
+      "physical_run_count_scope": "Derived from pinned native GenAI recurrent-capture fixup; no HIP-EP graph replay assumed",
+      "generator_generate_next_token_calls": 128,
+      "prompt_token_ids_sha256": "269985d7f4c46dc899f1664a752bd895b8246db7922aa3f68829186251d9745d",
+      "generated_token_ids_sha256": "c60a9ae99c1406e688afb02b27e26a8b27e9fdade337eecf8be5f0035f24839a",
+      "prefill_seconds": 84.08979109989014,
+      "first_token_selection_seconds": 0.0006053999532014132,
+      "ttft_seconds": 84.09046509990003,
+      "ttft_inference_phases_seconds": 84.09039649984334,
+      "ttft_observer_gap_seconds": 6.860005669295788e-05,
+      "first_host_token_read_timed": true,
+      "decode_seconds": 10.951307300012559,
+      "decode_ms_per_model_forward": 86.23076614183117,
+      "decode_tokens_per_second": 11.596788997040962,
+      "before_memory": {
+        "device": 16830509712,
+        "host": 0,
+        "peak": 16830509712,
+        "allocations": 136,
+        "frees": 2,
+        "unknown_frees": 0,
+        "failures": 0,
+        "live_count": 134
+      },
+      "prefill_memory": {
+        "device": 33716254096,
+        "host": 337051968,
+        "peak": 34053306064,
+        "allocations": 1141,
+        "frees": 2,
+        "unknown_frees": 0,
+        "failures": 0,
+        "live_count": 1139
+      },
+      "decode_memory": {
+        "device": 33716254096,
+        "host": 1518272,
+        "peak": 34053316688,
+        "allocations": 1145,
+        "frees": 3,
+        "unknown_frees": 0,
+        "failures": 0,
+        "live_count": 1142
+      },
+      "phase_peak_tracked_bytes": 34053316688,
+      "generator_setup_peak_bytes": 16830509712,
+      "peak_tracked_bytes": 34053316688,
+      "timing_scope": "Synchronized CPU wall phases; excludes model/JIT, Generator setup, counter reads and sequence readback; inference allocations included",
+      "ttft_scope": "Wall append start through materialized first host token, including the separately reported memory-counter observer gap"
+    },
+    {
+      "request": 2,
+      "label": "trial-2",
+      "prompt_tokens": 32768,
+      "generated_tokens": 128,
+      "decode_model_forwards": 127,
+      "source_derived_decode_session_run_calls": 128,
+      "physical_run_count_scope": "Derived from pinned native GenAI recurrent-capture fixup; no HIP-EP graph replay assumed",
+      "generator_generate_next_token_calls": 128,
+      "prompt_token_ids_sha256": "269985d7f4c46dc899f1664a752bd895b8246db7922aa3f68829186251d9745d",
+      "generated_token_ids_sha256": "c60a9ae99c1406e688afb02b27e26a8b27e9fdade337eecf8be5f0035f24839a",
+      "prefill_seconds": 84.14361570007168,
+      "first_token_selection_seconds": 0.0005730000557377934,
+      "ttft_seconds": 84.14425830007531,
+      "ttft_inference_phases_seconds": 84.14418870012742,
+      "ttft_observer_gap_seconds": 6.959994789212942e-05,
+      "first_host_token_read_timed": true,
+      "decode_seconds": 10.950887899962254,
+      "decode_ms_per_model_forward": 86.22746377923035,
+      "decode_tokens_per_second": 11.597233133985213,
+      "before_memory": {
+        "device": 16830509712,
+        "host": 0,
+        "peak": 16830509712,
+        "allocations": 136,
+        "frees": 2,
+        "unknown_frees": 0,
+        "failures": 0,
+        "live_count": 134
+      },
+      "prefill_memory": {
+        "device": 33716254096,
+        "host": 337051968,
+        "peak": 34053306064,
+        "allocations": 1141,
+        "frees": 2,
+        "unknown_frees": 0,
+        "failures": 0,
+        "live_count": 1139
+      },
+      "decode_memory": {
+        "device": 33716254096,
+        "host": 1518272,
+        "peak": 34053316688,
+        "allocations": 1145,
+        "frees": 3,
+        "unknown_frees": 0,
+        "failures": 0,
+        "live_count": 1142
+      },
+      "phase_peak_tracked_bytes": 34053316688,
+      "generator_setup_peak_bytes": 16830509712,
+      "peak_tracked_bytes": 34053316688,
+      "timing_scope": "Synchronized CPU wall phases; excludes model/JIT, Generator setup, counter reads and sequence readback; inference allocations included",
+      "ttft_scope": "Wall append start through materialized first host token, including the separately reported memory-counter observer gap"
+    },
+    {
+      "request": 0,
+      "label": "warmup",
+      "prompt_tokens": 65408,
+      "generated_tokens": 128,
+      "decode_model_forwards": 127,
+      "source_derived_decode_session_run_calls": 128,
+      "physical_run_count_scope": "Derived from pinned native GenAI recurrent-capture fixup; no HIP-EP graph replay assumed",
+      "generator_generate_next_token_calls": 128,
+      "prompt_token_ids_sha256": "ed8a266f54e88b077e1fb6fe1b70dd0aa4d2816dac9aecfebe7d825f78b3d1ef",
+      "generated_token_ids_sha256": "06d3d9346da5db4d32dc94bdbc10e387e65ffe9d580e08834b6569a34bc0a090",
+      "prefill_seconds": 201.59856729989406,
+      "first_token_selection_seconds": 0.0005859000375494361,
+      "ttft_seconds": 201.59922209999058,
+      "ttft_inference_phases_seconds": 201.5991531999316,
+      "ttft_observer_gap_seconds": 6.890005897730589e-05,
+      "first_host_token_read_timed": true,
+      "decode_seconds": 11.908232099958695,
+      "decode_ms_per_model_forward": 93.76560708628894,
+      "decode_tokens_per_second": 10.664891222639211,
+      "before_memory": {
+        "device": 17381995152,
+        "host": 0,
+        "peak": 17381995152,
+        "allocations": 136,
+        "frees": 2,
+        "unknown_frees": 0,
+        "failures": 0,
+        "live_count": 134
+      },
+      "prefill_memory": {
+        "device": 50508620176,
+        "host": 672661824,
+        "peak": 51181282000,
+        "allocations": 1141,
+        "frees": 2,
+        "unknown_frees": 0,
+        "failures": 0,
+        "live_count": 1139
+      },
+      "decode_memory": {
+        "device": 50508620176,
+        "host": 2894528,
+        "peak": 51181292624,
+        "allocations": 1145,
+        "frees": 3,
+        "unknown_frees": 0,
+        "failures": 0,
+        "live_count": 1142
+      },
+      "phase_peak_tracked_bytes": 51181292624,
+      "generator_setup_peak_bytes": 17381995152,
+      "peak_tracked_bytes": 51181292624,
+      "timing_scope": "Synchronized CPU wall phases; excludes model/JIT, Generator setup, counter reads and sequence readback; inference allocations included",
+      "ttft_scope": "Wall append start through materialized first host token, including the separately reported memory-counter observer gap"
+    },
+    {
+      "request": 0,
+      "label": "trial-0",
+      "prompt_tokens": 65408,
+      "generated_tokens": 128,
+      "decode_model_forwards": 127,
+      "source_derived_decode_session_run_calls": 128,
+      "physical_run_count_scope": "Derived from pinned native GenAI recurrent-capture fixup; no HIP-EP graph replay assumed",
+      "generator_generate_next_token_calls": 128,
+      "prompt_token_ids_sha256": "ed8a266f54e88b077e1fb6fe1b70dd0aa4d2816dac9aecfebe7d825f78b3d1ef",
+      "generated_token_ids_sha256": "06d3d9346da5db4d32dc94bdbc10e387e65ffe9d580e08834b6569a34bc0a090",
+      "prefill_seconds": 198.9101331999991,
+      "first_token_selection_seconds": 0.0005799999926239252,
+      "ttft_seconds": 198.91078319994267,
+      "ttft_inference_phases_seconds": 198.91071319999173,
+      "ttft_observer_gap_seconds": 6.999995093792677e-05,
+      "first_host_token_read_timed": true,
+      "decode_seconds": 11.076227000099607,
+      "decode_ms_per_model_forward": 87.21438582755596,
+      "decode_tokens_per_second": 11.465998304193107,
+      "before_memory": {
+        "device": 50508620176,
+        "host": 2894528,
+        "peak": 50511514704,
+        "allocations": 1177,
+        "frees": 35,
+        "unknown_frees": 0,
+        "failures": 0,
+        "live_count": 1142
+      },
+      "prefill_memory": {
+        "device": 50508620176,
+        "host": 672672448,
+        "peak": 51181292624,
+        "allocations": 1178,
+        "frees": 35,
+        "unknown_frees": 0,
+        "failures": 0,
+        "live_count": 1143
+      },
+      "decode_memory": {
+        "device": 50508620176,
+        "host": 2894528,
+        "peak": 51181292624,
+        "allocations": 1178,
+        "frees": 36,
+        "unknown_frees": 0,
+        "failures": 0,
+        "live_count": 1142
+      },
+      "phase_peak_tracked_bytes": 51181292624,
+      "generator_setup_peak_bytes": 50511514704,
+      "peak_tracked_bytes": 51181292624,
+      "timing_scope": "Synchronized CPU wall phases; excludes model/JIT, Generator setup, counter reads and sequence readback; inference allocations included",
+      "ttft_scope": "Wall append start through materialized first host token, including the separately reported memory-counter observer gap"
+    },
+    {
+      "request": 1,
+      "label": "trial-1",
+      "prompt_tokens": 65408,
+      "generated_tokens": 128,
+      "decode_model_forwards": 127,
+      "source_derived_decode_session_run_calls": 128,
+      "physical_run_count_scope": "Derived from pinned native GenAI recurrent-capture fixup; no HIP-EP graph replay assumed",
+      "generator_generate_next_token_calls": 128,
+      "prompt_token_ids_sha256": "ed8a266f54e88b077e1fb6fe1b70dd0aa4d2816dac9aecfebe7d825f78b3d1ef",
+      "generated_token_ids_sha256": "06d3d9346da5db4d32dc94bdbc10e387e65ffe9d580e08834b6569a34bc0a090",
+      "prefill_seconds": 201.77236439997796,
+      "first_token_selection_seconds": 0.0005682000191882253,
+      "ttft_seconds": 201.7730031000683,
+      "ttft_inference_phases_seconds": 201.77293259999715,
+      "ttft_observer_gap_seconds": 7.050007116049528e-05,
+      "first_host_token_read_timed": true,
+      "decode_seconds": 11.894736999995075,
+      "decode_ms_per_model_forward": 93.65934645665413,
+      "decode_tokens_per_second": 10.676991008716929,
+      "before_memory": {
+        "device": 17381995152,
+        "host": 0,
+        "peak": 17381995152,
+        "allocations": 136,
+        "frees": 2,
+        "unknown_frees": 0,
+        "failures": 0,
+        "live_count": 134
+      },
+      "prefill_memory": {
+        "device": 50508620176,
+        "host": 672661824,
+        "peak": 51181282000,
+        "allocations": 1141,
+        "frees": 2,
+        "unknown_frees": 0,
+        "failures": 0,
+        "live_count": 1139
+      },
+      "decode_memory": {
+        "device": 50508620176,
+        "host": 2894528,
+        "peak": 51181292624,
+        "allocations": 1145,
+        "frees": 3,
+        "unknown_frees": 0,
+        "failures": 0,
+        "live_count": 1142
+      },
+      "phase_peak_tracked_bytes": 51181292624,
+      "generator_setup_peak_bytes": 17381995152,
+      "peak_tracked_bytes": 51181292624,
+      "timing_scope": "Synchronized CPU wall phases; excludes model/JIT, Generator setup, counter reads and sequence readback; inference allocations included",
+      "ttft_scope": "Wall append start through materialized first host token, including the separately reported memory-counter observer gap"
+    },
+    {
+      "request": 2,
+      "label": "trial-2",
+      "prompt_tokens": 65408,
+      "generated_tokens": 128,
+      "decode_model_forwards": 127,
+      "source_derived_decode_session_run_calls": 128,
+      "physical_run_count_scope": "Derived from pinned native GenAI recurrent-capture fixup; no HIP-EP graph replay assumed",
+      "generator_generate_next_token_calls": 128,
+      "prompt_token_ids_sha256": "ed8a266f54e88b077e1fb6fe1b70dd0aa4d2816dac9aecfebe7d825f78b3d1ef",
+      "generated_token_ids_sha256": "06d3d9346da5db4d32dc94bdbc10e387e65ffe9d580e08834b6569a34bc0a090",
+      "prefill_seconds": 201.98576309997588,
+      "first_token_selection_seconds": 0.0005649999948218465,
+      "ttft_seconds": 201.98640059994068,
+      "ttft_inference_phases_seconds": 201.9863280999707,
+      "ttft_observer_gap_seconds": 7.24999699741602e-05,
+      "first_host_token_read_timed": true,
+      "decode_seconds": 11.928529900033027,
+      "decode_ms_per_model_forward": 93.92543228372462,
+      "decode_tokens_per_second": 10.64674365276549,
+      "before_memory": {
+        "device": 17381995152,
+        "host": 0,
+        "peak": 17381995152,
+        "allocations": 136,
+        "frees": 2,
+        "unknown_frees": 0,
+        "failures": 0,
+        "live_count": 134
+      },
+      "prefill_memory": {
+        "device": 50508620176,
+        "host": 672661824,
+        "peak": 51181282000,
+        "allocations": 1141,
+        "frees": 2,
+        "unknown_frees": 0,
+        "failures": 0,
+        "live_count": 1139
+      },
+      "decode_memory": {
+        "device": 50508620176,
+        "host": 2894528,
+        "peak": 51181292624,
+        "allocations": 1145,
+        "frees": 3,
+        "unknown_frees": 0,
+        "failures": 0,
+        "live_count": 1142
+      },
+      "phase_peak_tracked_bytes": 51181292624,
+      "generator_setup_peak_bytes": 17381995152,
+      "peak_tracked_bytes": 51181292624,
+      "timing_scope": "Synchronized CPU wall phases; excludes model/JIT, Generator setup, counter reads and sequence readback; inference allocations included",
+      "ttft_scope": "Wall append start through materialized first host token, including the separately reported memory-counter observer gap"
+    }
+  ],
+  "longbench_v2": {
+    "state": "complete_audited",
+    "variant": "TurboQuant",
+    "identity": {
+      "build_sha256": "951221f36dcb1664666d480c62f61e36d571f0f10ce517538f706a308fe38944",
+      "codec_sha256": "a2a312f645ba0a7970bda404fb4f1e1f15a01c2dd18c257b6a4c83397e806a3c",
+      "inputs_sha256": "e1955aa11f180797d8bb5a907dc1fcae6316701b1f87f4a92dfc6a3867570f94",
+      "scorer_sha256": "2807cfec4fc4d41e7c7fe576a5970faf72460b53df8321165858a1564339b62e",
+      "graph_sha256": "44b712df872250c1c1614c3aa717788a103f3a814e0cfd24b22196d3b99509cd"
+    },
+    "elapsed_seconds": 8345.486194849014,
+    "correct": 17,
+    "comparisons": {
+      "Original": {
+        "correct": 20,
+        "losses": 5,
+        "gains": 2
+      },
+      "qwen-four": {
+        "correct": 12,
+        "losses": 1,
+        "gains": 6
+      },
+      "qwen-eight": {
+        "correct": 16,
+        "losses": 1,
+        "gains": 2
+      }
+    },
+    "question_outcomes": [
+      {
+        "id": "66ec3a46821e116aacb1c49f",
+        "correct": true,
+        "prediction": "A",
+        "gold": "A",
+        "shared_bin": 32768,
+        "prompt_sha256": "b71d4e73881fb8ea7aa719b876e2dde76154bad3f0eabcbde5436a2e8c1dfb5c",
+        "native_prompt_tokens": 26615,
+        "stage_hashes": {
+          "reasoning": "aca526b87acea158a2650ec968bf0293450b986beafb486907bad09517eebdb0",
+          "final": "efc129afc7005358d8a32461a927dacd22e5850fb3f21ab255ecb5b547e941a1"
+        },
+        "stages": {
+          "reasoning": {
+            "prompt_tokens": 26615,
+            "output_tokens": 774,
+            "stopped_on_eos": true,
+            "hit_token_cap": false,
+            "prefill_seconds": 71.97203310008626,
+            "generation_seconds": 59.55939239996951
+          },
+          "final": {
+            "prompt_tokens": 999,
+            "output_tokens": 8,
+            "stopped_on_eos": true,
+            "hit_token_cap": false,
+            "prefill_seconds": 2.5688598001142964,
+            "generation_seconds": 0.6220720000565052
+          }
+        },
+        "qwen-four_correct": true,
+        "Original_correct": false,
+        "qwen-eight_correct": true
+      },
+      {
+        "id": "66ebd9895a08c7b9b35e0c7c",
+        "correct": true,
+        "prediction": "C",
+        "gold": "C",
+        "shared_bin": 65536,
+        "prompt_sha256": "59a46e668c418fb44465f9fd5056f125149ee08acd731bc554200af1ef6f3299",
+        "native_prompt_tokens": 39905,
+        "stage_hashes": {
+          "reasoning": "91f6845a1aca9af26faa3a4a472529e21563fe4203e7c30b8f7e64e1e4c8eac0",
+          "final": "85f8c88c419fc91ebed1f949c345716a228ec7a9af19d37e6b2eae9221a115e3"
+        },
+        "stages": {
+          "reasoning": {
+            "prompt_tokens": 39905,
+            "output_tokens": 1139,
+            "stopped_on_eos": true,
+            "hit_token_cap": false,
+            "prefill_seconds": 116.75912210007664,
+            "generation_seconds": 91.33780820004176
+          },
+          "final": {
+            "prompt_tokens": 1329,
+            "output_tokens": 8,
+            "stopped_on_eos": true,
+            "hit_token_cap": false,
+            "prefill_seconds": 3.6068703000200912,
+            "generation_seconds": 0.6207388999173418
+          }
+        },
+        "qwen-four_correct": true,
+        "Original_correct": true,
+        "qwen-eight_correct": true
+      },
+      {
+        "id": "66ed2c87821e116aacb1f149",
+        "correct": false,
+        "prediction": "D",
+        "gold": "A",
+        "shared_bin": 32768,
+        "prompt_sha256": "e9cd0b9df62708e5be7625871e1fc69aac9919e48270a68fb39652af573106e1",
+        "native_prompt_tokens": 19774,
+        "stage_hashes": {
+          "reasoning": "6d11cbaad6ce58b2057c99752039c396e51ab46ef377d7dfc500f3590f1fc4c1",
+          "final": "81d3888981f5cffff60df4b1cf9d73a97bc4d3189f21ea983deec5bdc0fe3e14"
+        },
+        "stages": {
+          "reasoning": {
+            "prompt_tokens": 19774,
+            "output_tokens": 1935,
+            "stopped_on_eos": true,
+            "hit_token_cap": false,
+            "prefill_seconds": 52.708151199971326,
+            "generation_seconds": 145.2488907999359
+          },
+          "final": {
+            "prompt_tokens": 2219,
+            "output_tokens": 8,
+            "stopped_on_eos": true,
+            "hit_token_cap": false,
+            "prefill_seconds": 5.588986700051464,
+            "generation_seconds": 0.6276554999640211
+          }
+        },
+        "qwen-four_correct": false,
+        "Original_correct": false,
+        "qwen-eight_correct": false
+      },
+      {
+        "id": "66fcfb5fbb02136c067c93ae",
+        "correct": true,
+        "prediction": "D",
+        "gold": "D",
+        "shared_bin": 32768,
+        "prompt_sha256": "113f68ceb901de2e0c344e9b4f4910a33b6f89fa8dfef230e5567d96c3cd4a7f",
+        "native_prompt_tokens": 39534,
+        "stage_hashes": {
+          "reasoning": "84930db452349f236cdfaf1419e6c15cc86823ebe60f220eaf52c9f228da8526",
+          "final": "ff247434f6dcee7aef5579da1ac3324291b955ea95baf55e3043f7912f0a257c"
+        },
+        "stages": {
+          "reasoning": {
+            "prompt_tokens": 39534,
+            "output_tokens": 1174,
+            "stopped_on_eos": true,
+            "hit_token_cap": false,
+            "prefill_seconds": 118.95367319998331,
+            "generation_seconds": 94.19077510002535
+          },
+          "final": {
+            "prompt_tokens": 1718,
+            "output_tokens": 8,
+            "stopped_on_eos": true,
+            "hit_token_cap": false,
+            "prefill_seconds": 4.372202300000936,
+            "generation_seconds": 0.6209759999765083
+          }
+        },
+        "qwen-four_correct": true,
+        "Original_correct": true,
+        "qwen-eight_correct": true
+      },
+      {
+        "id": "66f39aa7821e116aacb2da76",
+        "correct": true,
+        "prediction": "B",
+        "gold": "B",
+        "shared_bin": 32768,
+        "prompt_sha256": "835b8960bb7ccf3a15a36d8676a206280020db6a051dac1e279ce147dde6c884",
+        "native_prompt_tokens": 17911,
+        "stage_hashes": {
+          "reasoning": "09358ad85f5f2f9ca7de3b5dd038c5c4334a53ef68b283e3c124412a5e38db45",
+          "final": "d1cd0f08e55c1b02ce7344ebca4ef20db8eac6537094b5e171066dfef55595e8"
+        },
+        "stages": {
+          "reasoning": {
+            "prompt_tokens": 17911,
+            "output_tokens": 912,
+            "stopped_on_eos": true,
+            "hit_token_cap": false,
+            "prefill_seconds": 45.96478460007347,
+            "generation_seconds": 68.9694029999664
+          },
+          "final": {
+            "prompt_tokens": 1315,
+            "output_tokens": 8,
+            "stopped_on_eos": true,
+            "hit_token_cap": false,
+            "prefill_seconds": 3.583191000041552,
+            "generation_seconds": 0.6274381000548601
+          }
+        },
+        "qwen-four_correct": true,
+        "Original_correct": true,
+        "qwen-eight_correct": false
+      },
+      {
+        "id": "6708a096bb02136c067d1789",
+        "correct": false,
+        "prediction": null,
+        "gold": "D",
+        "shared_bin": 32768,
+        "prompt_sha256": "593aeec7373bc5a98620e88930fcd66882d521d0300184f054f4560fb5dd8a18",
+        "native_prompt_tokens": 30961,
+        "stage_hashes": {
+          "reasoning": "844fbe20f4465264c4230bc058baaf3714bdcad2fd5668a062feac018b087a09",
+          "final": "ebd959434858603323b5240516c6a8ad42c11fe1b535c63eea3ba08914a86bb4"
+        },
+        "stages": {
+          "reasoning": {
+            "prompt_tokens": 30961,
+            "output_tokens": 4096,
+            "stopped_on_eos": false,
+            "hit_token_cap": true,
+            "prefill_seconds": 85.90613170003053,
+            "generation_seconds": 319.7695614999393
+          },
+          "final": {
+            "prompt_tokens": 4546,
+            "output_tokens": 128,
+            "stopped_on_eos": false,
+            "hit_token_cap": true,
+            "prefill_seconds": 11.02753739990294,
+            "generation_seconds": 9.1228932000231
+          }
+        },
+        "qwen-four_correct": false,
+        "Original_correct": false,
+        "qwen-eight_correct": false
+      },
+      {
+        "id": "66fe8eb3bb02136c067ca35f",
+        "correct": false,
+        "prediction": null,
+        "gold": "D",
+        "shared_bin": 16384,
+        "prompt_sha256": "04bc8257a16a1a5d8644de5f188733745c1e074b73eb3dc54969148a1bc2bac4",
+        "native_prompt_tokens": 16063,
+        "stage_hashes": {
+          "reasoning": "affb0a673ae8959bfa9a8a2e724378a386f4bc19534b3c28276b143ce8acbce4",
+          "final": "3334c310b174862bc915fd37c3a25d2841420f4fe0c9188900dcad4e1c71684b"
+        },
+        "stages": {
+          "reasoning": {
+            "prompt_tokens": 16063,
+            "output_tokens": 4096,
+            "stopped_on_eos": false,
+            "hit_token_cap": true,
+            "prefill_seconds": 40.969743300112896,
+            "generation_seconds": 305.2667798999464
+          },
+          "final": {
+            "prompt_tokens": 4372,
+            "output_tokens": 128,
+            "stopped_on_eos": false,
+            "hit_token_cap": true,
+            "prefill_seconds": 10.736963500035927,
+            "generation_seconds": 9.084104000008665
+          }
+        },
+        "qwen-four_correct": false,
+        "Original_correct": false,
+        "qwen-eight_correct": false
+      },
+      {
+        "id": "66ee490e821e116aacb2149c",
+        "correct": false,
+        "prediction": null,
+        "gold": "C",
+        "shared_bin": 32768,
+        "prompt_sha256": "ee72656384622d0a8f6273f339b5edeb1bc30a832cac8df028bfba5e4f128a12",
+        "native_prompt_tokens": 22733,
+        "stage_hashes": {
+          "reasoning": "193b17c72f3d18cc007424bbc93606cbc14f8a3f38f1842323985c7b0c648cc1",
+          "final": "0a02a205196fecdb5bc4d0b23abedfc1942a05ce702cd764826d1977fba7a3ee"
+        },
+        "stages": {
+          "reasoning": {
+            "prompt_tokens": 22733,
+            "output_tokens": 4096,
+            "stopped_on_eos": false,
+            "hit_token_cap": true,
+            "prefill_seconds": 60.13585429999512,
+            "generation_seconds": 313.22682390001137
+          },
+          "final": {
+            "prompt_tokens": 4393,
+            "output_tokens": 128,
+            "stopped_on_eos": false,
+            "hit_token_cap": true,
+            "prefill_seconds": 10.763685000012629,
+            "generation_seconds": 9.12526290002279
+          }
+        },
+        "qwen-four_correct": false,
+        "Original_correct": true,
+        "qwen-eight_correct": false
+      },
+      {
+        "id": "66ec356a821e116aacb1c22b",
+        "correct": true,
+        "prediction": "C",
+        "gold": "C",
+        "shared_bin": 16384,
+        "prompt_sha256": "20923ec43af257ced9934a5cb9192bc036f94772858d3409e73176b1d43bbbe8",
+        "native_prompt_tokens": 11195,
+        "stage_hashes": {
+          "reasoning": "45e4405c38aed07cbe66154b6e4c9aeee21d4bb9456521ec1a8d798ccf926a6f",
+          "final": "1a475a95e5ad98cfc93e026f82d1f54433b01e82179a35cb9d79d16df6751f25"
+        },
+        "stages": {
+          "reasoning": {
+            "prompt_tokens": 11195,
+            "output_tokens": 1256,
+            "stopped_on_eos": true,
+            "hit_token_cap": false,
+            "prefill_seconds": 27.882547500077635,
+            "generation_seconds": 92.03086170007009
+          },
+          "final": {
+            "prompt_tokens": 1445,
+            "output_tokens": 8,
+            "stopped_on_eos": true,
+            "hit_token_cap": false,
+            "prefill_seconds": 3.7796690999530256,
+            "generation_seconds": 0.6202716999687254
+          }
+        },
+        "qwen-four_correct": false,
+        "Original_correct": true,
+        "qwen-eight_correct": true
+      },
+      {
+        "id": "66f56c9c821e116aacb33a45",
+        "correct": true,
+        "prediction": "C",
+        "gold": "C",
+        "shared_bin": 32768,
+        "prompt_sha256": "5d8efc6bea89a0bd9451d0a7c1932080279bd1ea3e5766d9228d0472c4311ae8",
+        "native_prompt_tokens": 26209,
+        "stage_hashes": {
+          "reasoning": "cbc05f763523876c837a138eda62cadb7dfd4f3d2cd89c5f9874fdc66d793143",
+          "final": "7873dc1d0eda116dd01ad8519ee05d8e6de3ba63f8add6fd0ba524a5e4ee5177"
+        },
+        "stages": {
+          "reasoning": {
+            "prompt_tokens": 26209,
+            "output_tokens": 224,
+            "stopped_on_eos": true,
+            "hit_token_cap": false,
+            "prefill_seconds": 70.78041979996487,
+            "generation_seconds": 17.264783199992962
+          },
+          "final": {
+            "prompt_tokens": 399,
+            "output_tokens": 8,
+            "stopped_on_eos": true,
+            "hit_token_cap": false,
+            "prefill_seconds": 1.309226999990642,
+            "generation_seconds": 0.6260567000135779
+          }
+        },
+        "qwen-four_correct": true,
+        "Original_correct": true,
+        "qwen-eight_correct": true
+      },
+      {
+        "id": "66f91f2cbb02136c067c4b1e",
+        "correct": false,
+        "prediction": "D",
+        "gold": "B",
+        "shared_bin": 16384,
+        "prompt_sha256": "f32e6b3bc4d6c7fcd76c2f3b44a13035a69a98aacb56a98c5206d3faae1fef37",
+        "native_prompt_tokens": 13063,
+        "stage_hashes": {
+          "reasoning": "0407f6e897fd4e2d301490557cdc6d0225e262a63bed65972bfa53a10474f75a",
+          "final": "242f9cff0f08dbfae658c5d99f1f6a80a9d48776ddc123bb1c12a3f9d245a35f"
+        },
+        "stages": {
+          "reasoning": {
+            "prompt_tokens": 13063,
+            "output_tokens": 577,
+            "stopped_on_eos": true,
+            "hit_token_cap": false,
+            "prefill_seconds": 32.78140340000391,
+            "generation_seconds": 42.73508140002377
+          },
+          "final": {
+            "prompt_tokens": 783,
+            "output_tokens": 8,
+            "stopped_on_eos": true,
+            "hit_token_cap": false,
+            "prefill_seconds": 2.291650400031358,
+            "generation_seconds": 0.6216859000269324
+          }
+        },
+        "qwen-four_correct": false,
+        "Original_correct": false,
+        "qwen-eight_correct": false
+      },
+      {
+        "id": "66ebe0fb5a08c7b9b35e14f5",
+        "correct": false,
+        "prediction": "B",
+        "gold": "C",
+        "shared_bin": 16384,
+        "prompt_sha256": "95342b43a19bf3dc16ed832f4a36cbe858ea081c6d573fd8d770b85e480599a9",
+        "native_prompt_tokens": 16274,
+        "stage_hashes": {
+          "reasoning": "85ff734e4fb7a80f986c84ef2ea49b5d44d0479fd1635bab249f8c480a8918ff",
+          "final": "1f0163c4ba5e89b88b3c85712ae4f159eb7540e03a9294fbc19d65fabd8c57ba"
+        },
+        "stages": {
+          "reasoning": {
+            "prompt_tokens": 16274,
+            "output_tokens": 3800,
+            "stopped_on_eos": true,
+            "hit_token_cap": false,
+            "prefill_seconds": 41.7350428000791,
+            "generation_seconds": 283.5415216999827
+          },
+          "final": {
+            "prompt_tokens": 4084,
+            "output_tokens": 8,
+            "stopped_on_eos": true,
+            "hit_token_cap": false,
+            "prefill_seconds": 9.848190100048669,
+            "generation_seconds": 0.6233256999403238
+          }
+        },
+        "qwen-four_correct": false,
+        "Original_correct": true,
+        "qwen-eight_correct": false
+      },
+      {
+        "id": "66f53f2b821e116aacb3335a",
+        "correct": true,
+        "prediction": "C",
+        "gold": "C",
+        "shared_bin": 65536,
+        "prompt_sha256": "094533869e8e23349480841a2698981ad6005dd7a0068f6ca04e87292667260a",
+        "native_prompt_tokens": 43347,
+        "stage_hashes": {
+          "reasoning": "3ae8017c11b52560fca89cfcc1298b6d17590f6973e8c13cdb2dbdd729428810",
+          "final": "db841620007b20db6249457d5780781470777b31f21cbbef98f1c156b02c4042"
+        },
+        "stages": {
+          "reasoning": {
+            "prompt_tokens": 43347,
+            "output_tokens": 1167,
+            "stopped_on_eos": true,
+            "hit_token_cap": false,
+            "prefill_seconds": 129.564299199963,
+            "generation_seconds": 94.52087970008142
+          },
+          "final": {
+            "prompt_tokens": 1508,
+            "output_tokens": 8,
+            "stopped_on_eos": true,
+            "hit_token_cap": false,
+            "prefill_seconds": 3.830337000079453,
+            "generation_seconds": 0.6238249000161886
+          }
+        },
+        "qwen-four_correct": true,
+        "Original_correct": true,
+        "qwen-eight_correct": true
+      },
+      {
+        "id": "671b3cabbb02136c067d5252",
+        "correct": true,
+        "prediction": "B",
+        "gold": "B",
+        "shared_bin": 65536,
+        "prompt_sha256": "fecbbf88ead4ccacb436cf2ed60cde8cdf829e4647ca2b622e8e26bb38bbd281",
+        "native_prompt_tokens": 48060,
+        "stage_hashes": {
+          "reasoning": "16e1ab4252cbe8656ab57bb0daf3751c3f2247934858962d756e9fe95c06802a",
+          "final": "ab76cd2f1a047271d546ff17034c30b7bf3789e4c3537fc5f9f34403951f7780"
+        },
+        "stages": {
+          "reasoning": {
+            "prompt_tokens": 48060,
+            "output_tokens": 861,
+            "stopped_on_eos": true,
+            "hit_token_cap": false,
+            "prefill_seconds": 155.53986920008902,
+            "generation_seconds": 70.51643109996803
+          },
+          "final": {
+            "prompt_tokens": 1001,
+            "output_tokens": 8,
+            "stopped_on_eos": true,
+            "hit_token_cap": false,
+            "prefill_seconds": 2.581133999978192,
+            "generation_seconds": 0.6334139000391588
+          }
+        },
+        "qwen-four_correct": true,
+        "Original_correct": true,
+        "qwen-eight_correct": true
+      },
+      {
+        "id": "66f2e0bc821e116aacb2bf37",
+        "correct": true,
+        "prediction": "D",
+        "gold": "D",
+        "shared_bin": 16384,
+        "prompt_sha256": "2315bc08d0c04be111f3568a3fc4636f89b106d7023a1f19da4a216613180890",
+        "native_prompt_tokens": 11188,
+        "stage_hashes": {
+          "reasoning": "5baa8444c0585fca4679dc5bb312f1d439680906e5a4013964339e728af17298",
+          "final": "ff7709b653a016199ea9782e25768e723c41d0b2b22d8ebd92aaeae9b264e39d"
+        },
+        "stages": {
+          "reasoning": {
+            "prompt_tokens": 11188,
+            "output_tokens": 2484,
+            "stopped_on_eos": true,
+            "hit_token_cap": false,
+            "prefill_seconds": 27.914959299960174,
+            "generation_seconds": 181.5250337999314
+          },
+          "final": {
+            "prompt_tokens": 2713,
+            "output_tokens": 8,
+            "stopped_on_eos": true,
+            "hit_token_cap": false,
+            "prefill_seconds": 6.984021199983545,
+            "generation_seconds": 0.6260933000594378
+          }
+        },
+        "qwen-four_correct": false,
+        "Original_correct": true,
+        "qwen-eight_correct": true
+      },
+      {
+        "id": "66f6909bbb02136c067c2380",
+        "correct": false,
+        "prediction": "C",
+        "gold": "B",
+        "shared_bin": 65536,
+        "prompt_sha256": "0d397cae82ac0e489ebcdcd930993b241d004696c5d508f19f0fa7a232ee0971",
+        "native_prompt_tokens": 45191,
+        "stage_hashes": {
+          "reasoning": "a1ce97c33d8536f84149482f71204476be7981e2990414aad5e2a293a48b2c1d",
+          "final": "6bf931958c166507d0e63e995d0187fe9b0a9c2bfeab6febd5e0852baf1e6952"
+        },
+        "stages": {
+          "reasoning": {
+            "prompt_tokens": 45191,
+            "output_tokens": 905,
+            "stopped_on_eos": true,
+            "hit_token_cap": false,
+            "prefill_seconds": 136.26392759999726,
+            "generation_seconds": 73.73555690003559
+          },
+          "final": {
+            "prompt_tokens": 1352,
+            "output_tokens": 8,
+            "stopped_on_eos": true,
+            "hit_token_cap": false,
+            "prefill_seconds": 3.582668700022623,
+            "generation_seconds": 0.6240707000251859
+          }
+        },
+        "qwen-four_correct": false,
+        "Original_correct": false,
+        "qwen-eight_correct": true
+      },
+      {
+        "id": "66ec7ba6821e116aacb1d114",
+        "correct": true,
+        "prediction": "C",
+        "gold": "C",
+        "shared_bin": 65536,
+        "prompt_sha256": "4710064ee2f71dce99546c2cf0b244c91779fe6cfe1a4b1af10b092ad3921793",
+        "native_prompt_tokens": 41821,
+        "stage_hashes": {
+          "reasoning": "e3f7214c1a0f65359685281e4b569ace7a9e74280ee52b49797c9669df9ed5b2",
+          "final": "8e076e0e35788274752444abbaa05c389df6fbf8200792a5e75983f3ebd8e7d0"
+        },
+        "stages": {
+          "reasoning": {
+            "prompt_tokens": 41821,
+            "output_tokens": 996,
+            "stopped_on_eos": true,
+            "hit_token_cap": false,
+            "prefill_seconds": 124.53764959995169,
+            "generation_seconds": 79.95007550006267
+          },
+          "final": {
+            "prompt_tokens": 1479,
+            "output_tokens": 8,
+            "stopped_on_eos": true,
+            "hit_token_cap": false,
+            "prefill_seconds": 3.7628081999719143,
+            "generation_seconds": 0.6249673999845982
+          }
+        },
+        "qwen-four_correct": false,
+        "Original_correct": true,
+        "qwen-eight_correct": true
+      },
+      {
+        "id": "66f9625fbb02136c067c5456",
+        "correct": false,
+        "prediction": "A",
+        "gold": "B",
+        "shared_bin": 16384,
+        "prompt_sha256": "b40efa533a873b65ab0e6594de93c9159ff2aa54c63d902d43c8987201e9a650",
+        "native_prompt_tokens": 13678,
+        "stage_hashes": {
+          "reasoning": "476cb2254351b0d0698fa727d44b63d47d12b8ec099a1505f1e6546c1316ca07",
+          "final": "77dbb2707b41761823450ad642cdd753c1f66c46ae1bce60c0e835e83d4627c6"
+        },
+        "stages": {
+          "reasoning": {
+            "prompt_tokens": 13678,
+            "output_tokens": 1335,
+            "stopped_on_eos": true,
+            "hit_token_cap": false,
+            "prefill_seconds": 34.61219299992081,
+            "generation_seconds": 99.02642240002751
+          },
+          "final": {
+            "prompt_tokens": 1524,
+            "output_tokens": 8,
+            "stopped_on_eos": true,
+            "hit_token_cap": false,
+            "prefill_seconds": 3.820754999993369,
+            "generation_seconds": 0.6191043000435457
+          }
+        },
+        "qwen-four_correct": false,
+        "Original_correct": false,
+        "qwen-eight_correct": false
+      },
+      {
+        "id": "671b1335bb02136c067d4e88",
+        "correct": true,
+        "prediction": "C",
+        "gold": "C",
+        "shared_bin": 32768,
+        "prompt_sha256": "4473080708e04626b924b62fc7e30239ec0118f545471fdf7cbe291b2a048c8d",
+        "native_prompt_tokens": 30194,
+        "stage_hashes": {
+          "reasoning": "d1de95cb1fe8814e4a454099aefbadc9b7cc4e81cdff0e8de90029e6cb690e74",
+          "final": "5c955acdbd9424349fa9e7540daeb65b468d536964e49c3707e0a7e1586f732d"
+        },
+        "stages": {
+          "reasoning": {
+            "prompt_tokens": 30194,
+            "output_tokens": 1370,
+            "stopped_on_eos": true,
+            "hit_token_cap": false,
+            "prefill_seconds": 86.16614270000719,
+            "generation_seconds": 106.31768549990375
+          },
+          "final": {
+            "prompt_tokens": 1509,
+            "output_tokens": 11,
+            "stopped_on_eos": true,
+            "hit_token_cap": false,
+            "prefill_seconds": 3.7893631999613717,
+            "generation_seconds": 0.8344026000704616
+          }
+        },
+        "qwen-four_correct": false,
+        "Original_correct": true,
+        "qwen-eight_correct": true
+      },
+      {
+        "id": "671b17d5bb02136c067d4f7d",
+        "correct": true,
+        "prediction": "D",
+        "gold": "D",
+        "shared_bin": 65536,
+        "prompt_sha256": "8bc39f522fe031923857fce8acfca6296bf12f92e4b13d480f47a84e0f46e5c8",
+        "native_prompt_tokens": 46018,
+        "stage_hashes": {
+          "reasoning": "d574ace342b4f1cf00aafae2b6aa5500ea5ad024541a97e507a2f7d13ea3a184",
+          "final": "4b4593446f3675d08150bb3268377d12fb86af810ade7b92c0edb566382cad5a"
+        },
+        "stages": {
+          "reasoning": {
+            "prompt_tokens": 46018,
+            "output_tokens": 547,
+            "stopped_on_eos": true,
+            "hit_token_cap": false,
+            "prefill_seconds": 146.2160445000045,
+            "generation_seconds": 44.657729299971834
+          },
+          "final": {
+            "prompt_tokens": 683,
+            "output_tokens": 11,
+            "stopped_on_eos": true,
+            "hit_token_cap": false,
+            "prefill_seconds": 1.958984199911356,
+            "generation_seconds": 0.833902999991551
+          }
+        },
+        "qwen-four_correct": true,
+        "Original_correct": true,
+        "qwen-eight_correct": true
+      },
+      {
+        "id": "66ec052a5a08c7b9b35e29c7",
+        "correct": true,
+        "prediction": "C",
+        "gold": "C",
+        "shared_bin": 65536,
+        "prompt_sha256": "b1ed64e0e06b70b6253d6a280dbad988a6b1a0f08fb90e9a3e4929be709d873b",
+        "native_prompt_tokens": 35930,
+        "stage_hashes": {
+          "reasoning": "c39a465cd48417588143a80fe6e1ba270f8ceeaf8a88b21135859835b708d2a2",
+          "final": "0473a9f35ee01387d57eafd48762c808864d7f170eae92c0a30d904e16085a2d"
+        },
+        "stages": {
+          "reasoning": {
+            "prompt_tokens": 35930,
+            "output_tokens": 1071,
+            "stopped_on_eos": true,
+            "hit_token_cap": false,
+            "prefill_seconds": 100.73221879999619,
+            "generation_seconds": 85.59232289995998
+          },
+          "final": {
+            "prompt_tokens": 1206,
+            "output_tokens": 8,
+            "stopped_on_eos": true,
+            "hit_token_cap": false,
+            "prefill_seconds": 3.1356381000950933,
+            "generation_seconds": 0.6279770999681205
+          }
+        },
+        "qwen-four_correct": true,
+        "Original_correct": true,
+        "qwen-eight_correct": true
+      },
+      {
+        "id": "66f41e45821e116aacb30ec3",
+        "correct": false,
+        "prediction": "A",
+        "gold": "C",
+        "shared_bin": 16384,
+        "prompt_sha256": "844ff1f64d1d345f7cd9c059e382deb0f4387405aacda6590b84fbf9f31f93fe",
+        "native_prompt_tokens": 14123,
+        "stage_hashes": {
+          "reasoning": "e603c4480d49b2015f791ff5914a9425aa05a6a84ca040965f8739568224e416",
+          "final": "46146ee6bb7a8c654a936167c3d3683a7ceffb058a05bba7fa0b0dc1ef800236"
+        },
+        "stages": {
+          "reasoning": {
+            "prompt_tokens": 14123,
+            "output_tokens": 2436,
+            "stopped_on_eos": true,
+            "hit_token_cap": false,
+            "prefill_seconds": 35.721766000031494,
+            "generation_seconds": 180.0625550999539
+          },
+          "final": {
+            "prompt_tokens": 2769,
+            "output_tokens": 8,
+            "stopped_on_eos": true,
+            "hit_token_cap": false,
+            "prefill_seconds": 7.051991799962707,
+            "generation_seconds": 0.6186372999800369
+          }
+        },
+        "qwen-four_correct": true,
+        "Original_correct": false,
+        "qwen-eight_correct": false
+      },
+      {
+        "id": "66ec1e3f821e116aacb1ae7d",
+        "correct": false,
+        "prediction": null,
+        "gold": "D",
+        "shared_bin": 32768,
+        "prompt_sha256": "9484973c884f1e1f2a60102fb970ac33bfe5c46f2971a67bae744f10ccecc958",
+        "native_prompt_tokens": 18956,
+        "stage_hashes": {
+          "reasoning": "1a99f86ad8d0671c872473e84af7e279cad8d0b9ce33109e8c57bfc0cf8e78e0",
+          "final": "a10a94956016d9466b63b1e7f24f2129b571fea7af72ebba2018af5bd8b2d9ad"
+        },
+        "stages": {
+          "reasoning": {
+            "prompt_tokens": 18956,
+            "output_tokens": 4096,
+            "stopped_on_eos": false,
+            "hit_token_cap": true,
+            "prefill_seconds": 49.95955320005305,
+            "generation_seconds": 307.69741140003316
+          },
+          "final": {
+            "prompt_tokens": 4413,
+            "output_tokens": 128,
+            "stopped_on_eos": false,
+            "hit_token_cap": true,
+            "prefill_seconds": 10.895009099971503,
+            "generation_seconds": 9.178151500062086
+          }
+        },
+        "qwen-four_correct": false,
+        "Original_correct": true,
+        "qwen-eight_correct": false
+      },
+      {
+        "id": "66f6bcf3bb02136c067c2703",
+        "correct": false,
+        "prediction": "D",
+        "gold": "A",
+        "shared_bin": 16384,
+        "prompt_sha256": "98bd5c501cd54cb41e1fdd47db7d90e573d04e896977f0350f606f51217c0fe8",
+        "native_prompt_tokens": 11492,
+        "stage_hashes": {
+          "reasoning": "07929a71130c8197178685aa9eddc9076a86d1b8ef24d34e2e180208a1a382e3",
+          "final": "3e810d566e8c57ae6fa84ba7424fb78a26d1b3fbcb65e1fee228b93b4a7ef5e3"
+        },
+        "stages": {
+          "reasoning": {
+            "prompt_tokens": 11492,
+            "output_tokens": 990,
+            "stopped_on_eos": true,
+            "hit_token_cap": false,
+            "prefill_seconds": 28.69090230006259,
+            "generation_seconds": 72.76616360002663
+          },
+          "final": {
+            "prompt_tokens": 1260,
+            "output_tokens": 8,
+            "stopped_on_eos": true,
+            "hit_token_cap": false,
+            "prefill_seconds": 3.1783701999811456,
+            "generation_seconds": 0.6175643999595195
+          }
+        },
+        "qwen-four_correct": false,
+        "Original_correct": false,
+        "qwen-eight_correct": false
+      },
+      {
+        "id": "66f2b676821e116aacb2b27a",
+        "correct": false,
+        "prediction": null,
+        "gold": "B",
+        "shared_bin": 16384,
+        "prompt_sha256": "39c1e169924f1f521a19e66111d161b1c4bf3d30109822bd3b8914189e98a9bc",
+        "native_prompt_tokens": 14546,
+        "stage_hashes": {
+          "reasoning": "8022c7fe2a443c2cdfad9840fb9cafb8b0ff0e1dde3e44ceaea1fbadcdd74e51",
+          "final": "1a04de7a8df859b81cbb83203f314e91eef48ee754b682baacb81f581261a620"
+        },
+        "stages": {
+          "reasoning": {
+            "prompt_tokens": 14546,
+            "output_tokens": 4096,
+            "stopped_on_eos": false,
+            "hit_token_cap": true,
+            "prefill_seconds": 37.0232039000839,
+            "generation_seconds": 302.3791176000377
+          },
+          "final": {
+            "prompt_tokens": 4573,
+            "output_tokens": 128,
+            "stopped_on_eos": false,
+            "hit_token_cap": true,
+            "prefill_seconds": 11.055481199990027,
+            "generation_seconds": 9.085122599964961
+          }
+        },
+        "qwen-four_correct": false,
+        "Original_correct": true,
+        "qwen-eight_correct": false
+      },
+      {
+        "id": "66f41348821e116aacb30c89",
+        "correct": true,
+        "prediction": "D",
+        "gold": "D",
+        "shared_bin": 16384,
+        "prompt_sha256": "249a9cd256ab1aa21b53be1bc117add1f5e3c00898fc75b9593be82df8690fc9",
+        "native_prompt_tokens": 12730,
+        "stage_hashes": {
+          "reasoning": "2d65aca2e7b156be86416fad039bdb98be005ef8d4defcd18a3b8952ca6e1727",
+          "final": "0bcb6a57865bec0a42191601f7311782088e156f626cc17107b4ed234898c57d"
+        },
+        "stages": {
+          "reasoning": {
+            "prompt_tokens": 12730,
+            "output_tokens": 2211,
+            "stopped_on_eos": true,
+            "hit_token_cap": false,
+            "prefill_seconds": 31.834711899980903,
+            "generation_seconds": 163.08642690000124
+          },
+          "final": {
+            "prompt_tokens": 2460,
+            "output_tokens": 8,
+            "stopped_on_eos": true,
+            "hit_token_cap": false,
+            "prefill_seconds": 6.265374999959022,
+            "generation_seconds": 0.6164909999351948
+          }
+        },
+        "qwen-four_correct": false,
+        "Original_correct": false,
+        "qwen-eight_correct": false
+      },
+      {
+        "id": "66f3ad93821e116aacb2e29f",
+        "correct": true,
+        "prediction": "C",
+        "gold": "C",
+        "shared_bin": 65536,
+        "prompt_sha256": "516ba9a5e427459d7bc63081d5282b7dfcd98756abe9e12f4b7887f1c5283cbf",
+        "native_prompt_tokens": 38418,
+        "stage_hashes": {
+          "reasoning": "b56e440d9e9341692b1853f53251c351dd9940171b38abc7b1e9255148074aba",
+          "final": "a304bbb3d0575e706f12a8c72c77a60805124f8d4877d5a7a5dab4f32c189f39"
+        },
+        "stages": {
+          "reasoning": {
+            "prompt_tokens": 38418,
+            "output_tokens": 2271,
+            "stopped_on_eos": true,
+            "hit_token_cap": false,
+            "prefill_seconds": 113.17166889994405,
+            "generation_seconds": 180.85556470009033
+          },
+          "final": {
+            "prompt_tokens": 2591,
+            "output_tokens": 8,
+            "stopped_on_eos": true,
+            "hit_token_cap": false,
+            "prefill_seconds": 6.708054000046104,
+            "generation_seconds": 0.6192632999736816
+          }
+        },
+        "qwen-four_correct": false,
+        "Original_correct": true,
+        "qwen-eight_correct": true
+      },
+      {
+        "id": "67062a63bb02136c067cf5ac",
+        "correct": false,
+        "prediction": null,
+        "gold": "C",
+        "shared_bin": 65536,
+        "prompt_sha256": "e47d439868b108226a3bf54bb4e3554beb0df5c1ce4babcd716d5dfe6ad1552b",
+        "native_prompt_tokens": 58385,
+        "stage_hashes": {
+          "reasoning": "d6eeceab0192102377eb71eb70d1627c7d46452996be6c5e125888c93781a087",
+          "final": "8543d65a3e2693c8a84ebe364ddbdcfb169fbe1c40f2d8157ffc172b900f7e26"
+        },
+        "stages": {
+          "reasoning": {
+            "prompt_tokens": 58385,
+            "output_tokens": 4096,
+            "stopped_on_eos": false,
+            "hit_token_cap": true,
+            "prefill_seconds": 191.05135359999258,
+            "generation_seconds": 345.24877579999156
+          },
+          "final": {
+            "prompt_tokens": 4402,
+            "output_tokens": 128,
+            "stopped_on_eos": false,
+            "hit_token_cap": true,
+            "prefill_seconds": 10.845772100030445,
+            "generation_seconds": 9.146212700055912
+          }
+        },
+        "qwen-four_correct": false,
+        "Original_correct": true,
+        "qwen-eight_correct": false
+      },
+      {
+        "id": "66f530ce821e116aacb32f09",
+        "correct": true,
+        "prediction": "C",
+        "gold": "C",
+        "shared_bin": 65536,
+        "prompt_sha256": "e77a114f63af8deaa8e31274005ff7ab6181b2c0af11a86bae3dd53fa5bcbb4b",
+        "native_prompt_tokens": 60181,
+        "stage_hashes": {
+          "reasoning": "41a74a13dd72192d6edc50b008fba0c25919e3ef2f3c834482be0ab477612e50",
+          "final": "ae77f40fa52b65a7f8cfce6ff843e428147d769d3f66561a112670517364ff3c"
+        },
+        "stages": {
+          "reasoning": {
+            "prompt_tokens": 60181,
+            "output_tokens": 1895,
+            "stopped_on_eos": true,
+            "hit_token_cap": false,
+            "prefill_seconds": 200.68660459993407,
+            "generation_seconds": 160.45615499990527
+          },
+          "final": {
+            "prompt_tokens": 2439,
+            "output_tokens": 8,
+            "stopped_on_eos": true,
+            "hit_token_cap": false,
+            "prefill_seconds": 6.283029100042768,
+            "generation_seconds": 0.6280708000995219
+          }
+        },
+        "qwen-four_correct": true,
+        "Original_correct": true,
+        "qwen-eight_correct": true
+      },
+      {
+        "id": "66fb6d71bb02136c067c7c34",
+        "correct": true,
+        "prediction": "B",
+        "gold": "B",
+        "shared_bin": 32768,
+        "prompt_sha256": "62488170ebb14db8598dde28680d90bff5bafcaf186b8692b2250227def408ad",
+        "native_prompt_tokens": 29864,
+        "stage_hashes": {
+          "reasoning": "24e2b4a8d3285b8a6ee87fed97adec5d37916e4ca2007ab5f937055d604bfd06",
+          "final": "34d67eef754802c43d7e037d9fb7a190b3017a27e5844a77abb335aa3c66b26e"
+        },
+        "stages": {
+          "reasoning": {
+            "prompt_tokens": 29864,
+            "output_tokens": 1558,
+            "stopped_on_eos": true,
+            "hit_token_cap": false,
+            "prefill_seconds": 83.43974659999367,
+            "generation_seconds": 121.11808509996627
+          },
+          "final": {
+            "prompt_tokens": 1727,
+            "output_tokens": 8,
+            "stopped_on_eos": true,
+            "hit_token_cap": false,
+            "prefill_seconds": 4.3504493000218645,
+            "generation_seconds": 0.6283690999262035
+          }
+        },
+        "qwen-four_correct": true,
+        "Original_correct": true,
+        "qwen-eight_correct": true
+      }
+    ]
+  }
+}

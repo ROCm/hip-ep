@@ -4612,6 +4612,328 @@ void MultiHeadAttentionOp::getEffects(
 //        outs(output, present_key, present_value, [output_qk])
 //===----------------------------------------------------------------------===//
 
+MutableOperandRange QsaGqaOp::getDpsInitsMutable() {
+  return MutableOperandRange(*this, 14, 3);
+}
+
+void QsaGqaOp::getEffects(
+    SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>>
+        &effects) {
+  emitDpsMemoryEffects(getDpsInputOperands(), getDpsInitsMutable(), effects);
+}
+
+LogicalResult QsaGqaOp::verify() {
+  auto check = [&](Value v, ArrayRef<int64_t> shape, Type elem) {
+    auto t = dyn_cast<ShapedType>(v.getType());
+    if (!t || !t.hasRank() || t.getRank() != int64_t(shape.size()) ||
+        t.getElementType() != elem)
+      return false;
+    for (auto [actual, required] : llvm::zip(t.getShape(), shape))
+      if (required >= 0 && actual != required)
+        return false;
+    return true;
+  };
+  auto f16 = Float16Type::get(getContext());
+  auto bf16 = BFloat16Type::get(getContext());
+  auto f32 = Float32Type::get(getContext());
+  auto i32 = IntegerType::get(getContext(), 32);
+  for (Value v : {getQuery(), getKey(), getValue(), getHidden(), getOutput()})
+    if (!check(v, {1, -1, 4096}, f16) ||
+        cast<ShapedType>(v.getType()).getShape() !=
+            cast<ShapedType>(getQuery().getType()).getShape())
+      return emitOpError(
+          "requires matching FP16 [1,S,4096] Q/K/V/hidden/output");
+  for (Value v :
+       {getPastKey(), getPastValue(), getPresentKey(), getPresentValue()})
+    if (!check(v, {1, 32, -1, 128}, f16) ||
+        cast<ShapedType>(v.getType()).getShape() !=
+            cast<ShapedType>(getPastKey().getType()).getShape())
+      return emitOpError("requires matching FP16 [1,32,C,128] KV caches");
+  if (!check(getProjection(), {640, 4096}, bf16) ||
+      !check(getQNorm(), {128}, bf16) || !check(getKNorm(), {128}, bf16) ||
+      !check(getCosCache(), {65536, 64}, f32) ||
+      !check(getSinCache(), {65536, 64}, f32) ||
+      !check(getSeqlensK(), {1}, i32) || !check(getTotalSeqLen(), {}, i32))
+    return emitOpError(
+        "requires frozen BF16 selectors, FP32 64K RoPE and int32 lengths");
+  return success();
+}
+
+MutableOperandRange QwenQsaGqaOp::getDpsInitsMutable() {
+  return MutableOperandRange(*this, 16, 3);
+}
+
+void QwenQsaGqaOp::getEffects(
+    SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>>
+        &effects) {
+  emitDpsMemoryEffects(getDpsInputOperands(), getDpsInitsMutable(), effects);
+}
+
+template <typename Op> static LogicalResult verifyQwenQsaGeometry(Op op) {
+  auto type = [](Value value) { return dyn_cast<ShapedType>(value.getType()); };
+  auto check = [&](Value value, ArrayRef<int64_t> shape, Type element) {
+    auto t = type(value);
+    if (!t || !t.hasRank() || t.getRank() != int64_t(shape.size()) ||
+        t.getElementType() != element)
+      return false;
+    for (auto [actual, required] : llvm::zip(t.getShape(), shape))
+      if (required >= 0 && actual != required)
+        return false;
+    return true;
+  };
+  auto compatible = [](int64_t a, int64_t b) {
+    return ShapedType::isDynamic(a) || ShapedType::isDynamic(b) || a == b;
+  };
+  auto f16 = Float16Type::get(op.getContext());
+  auto bf16 = BFloat16Type::get(op.getContext());
+  auto f32 = Float32Type::get(op.getContext());
+  auto i32 = IntegerType::get(op.getContext(), 32);
+  auto i64 = IntegerType::get(op.getContext(), 64);
+  if (!check(op.getQuery(), {-1, -1, 6144}, f16))
+    return op.emitOpError(
+        "requires FP16 [B,S,6144] query (24 heads of width 256)");
+  auto query = type(op.getQuery());
+  int64_t batch = query.getDimSize(0), sequence = query.getDimSize(1);
+  if ((!ShapedType::isDynamic(batch) && (batch < 1 || batch > 8)) ||
+      (!ShapedType::isDynamic(sequence) && sequence < 1))
+    return op.emitOpError(
+        "requires positive sequence length and batch 1 through 8");
+  auto matchesQuery = [&](Value value, int64_t width) {
+    return check(value, {-1, -1, width}, f16) &&
+           compatible(type(value).getDimSize(0), batch) &&
+           compatible(type(value).getDimSize(1), sequence);
+  };
+  if (!matchesQuery(op.getKey(), 1024) || !matchesQuery(op.getValue(), 1024) ||
+      !matchesQuery(op.getHidden(), 5120) ||
+      !matchesQuery(op.getOutput(), 6144))
+    return op.emitOpError("requires matching B/S, KV width 1024, hidden width "
+                          "5120 and output width 6144");
+  if (!check(op.getPastKey(), {-1, 4, -1, -1}, f16))
+    return op.emitOpError("requires FP16 [B,4,C,256] KV buffers");
+  auto cache = type(op.getPastKey());
+  int64_t capacity = cache.getDimSize(2), width = cache.getDimSize(3);
+  if ((!ShapedType::isDynamic(capacity) &&
+       (capacity < 1 || capacity > 262144)) ||
+      (!ShapedType::isDynamic(width) && width != 256) ||
+      !compatible(cache.getDimSize(0), batch) ||
+      (!ShapedType::isDynamic(sequence) && !ShapedType::isDynamic(capacity) &&
+       sequence > capacity))
+    return op.emitOpError("requires capacity through 262144 and KV width 256 "
+                          "(checked at runtime when dynamic)");
+  for (Value value :
+       {op.getPastValue(), op.getPresentKey(), op.getPresentValue()}) {
+    if (!check(value, {-1, 4, -1, -1}, f16))
+      return op.emitOpError("requires matching FP16 KV buffers");
+    for (int dimension = 0; dimension < 4; ++dimension)
+      if (!compatible(type(value).getDimSize(dimension),
+                      cache.getDimSize(dimension)))
+        return op.emitOpError("requires matching KV buffer shapes");
+  }
+  if (!check(op.getProjection(), {640, 5120}, bf16) ||
+      !check(op.getQNorm(), {128}, bf16) ||
+      !check(op.getTokenKNorm(), {128}, bf16) ||
+      !check(op.getPoolKNorm(), {128}, bf16) ||
+      !check(op.getCosCache(), {262144, 32}, f32) ||
+      !check(op.getSinCache(), {262144, 32}, f32))
+    return op.emitOpError(
+        "requires frozen BF16 Qwen projection/three norms and "
+        "FP32 partial-RoPE tables");
+  if (!check(op.getSeqlensK(), {-1}, i32) ||
+      !compatible(type(op.getSeqlensK()).getDimSize(0), batch) ||
+      !check(op.getTotalSeqLen(), {}, i32) ||
+      !check(op.getPositionIds(), {3, -1, -1}, i64) ||
+      !compatible(type(op.getPositionIds()).getDimSize(1), batch) ||
+      !compatible(type(op.getPositionIds()).getDimSize(2), sequence))
+    return op.emitOpError(
+        "requires int32 lengths and canonical int64 [3,B,S] text positions");
+  return success();
+}
+
+LogicalResult QwenQsaGqaOp::verify() { return verifyQwenQsaGeometry(*this); }
+
+MutableOperandRange QwenOgaQsaGqaOp::getDpsInitsMutable() {
+  return MutableOperandRange(*this, 18, 4);
+}
+
+void QwenOgaQsaGqaOp::getEffects(
+    SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>>
+        &effects) {
+  emitDpsMemoryEffects(getDpsInputOperands(), getDpsInitsMutable(), effects);
+}
+
+LogicalResult QwenOgaQsaGqaOp::verify() {
+  if (failed(verifyQwenQsaGeometry(*this)))
+    return failure();
+  auto query = cast<ShapedType>(getQuery().getType());
+  if (!ShapedType::isDynamic(query.getDimSize(0)) && query.getDimSize(0) != 1)
+    return emitOpError("native OGA QSA currently requires batch one");
+  auto state = dyn_cast<ShapedType>(getSelectorCache().getType());
+  auto present = dyn_cast<ShapedType>(getPresentSelectorCache().getType());
+  auto length = dyn_cast<ShapedType>(getHostPastLength().getType());
+  auto cache = cast<ShapedType>(getPastKey().getType());
+  if (!state || !state.hasRank() || state.getRank() != 3 ||
+      !state.getElementType().isBF16() || state.getDimSize(2) != 128 ||
+      !present || !present.hasRank() || present.getRank() != 3 ||
+      !present.getElementType().isBF16() || present.getDimSize(2) != 128)
+    return emitOpError(
+        "requires matching BF16 [B,C,128] native selector-cache buffers");
+  auto compatible = [](int64_t a, int64_t b) {
+    return ShapedType::isDynamic(a) || ShapedType::isDynamic(b) || a == b;
+  };
+  for (int dimension = 0; dimension < 3; ++dimension)
+    if (!compatible(state.getDimSize(dimension), present.getDimSize(dimension)))
+      return emitOpError("requires matching native selector-cache shapes");
+  if (!compatible(state.getDimSize(0), query.getDimSize(0)) ||
+      !compatible(state.getDimSize(1), cache.getDimSize(2)))
+    return emitOpError("selector-cache batch/capacity must match native KV");
+  if (!ShapedType::isDynamic(state.getDimSize(1)) &&
+      state.getDimSize(1) / 4 + 4 > state.getDimSize(1))
+    return emitOpError(
+        "selector cache must hold the pooled keys and four-token tail");
+  if (!length || !length.hasRank() || length.getRank() != 1 ||
+      length.getDimSize(0) != 1 || !length.getElementType().isInteger(32))
+    return emitOpError(
+        "requires the native indexer manager's int32 [1] past length");
+  return success();
+}
+
+MutableOperandRange LlamaQsaGqaOp::getDpsInitsMutable() {
+  return MutableOperandRange(*this, 15, 3);
+}
+
+void LlamaQsaGqaOp::getEffects(
+    SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>>
+        &effects) {
+  emitDpsMemoryEffects(getDpsInputOperands(), getDpsInitsMutable(), effects);
+}
+
+namespace {
+template <typename Op>
+LogicalResult verifyLlamaQsaGeometry(Op op, bool nativeLengths = false) {
+  auto type = [](Value value) { return dyn_cast<ShapedType>(value.getType()); };
+  auto check = [&](Value value, ArrayRef<int64_t> shape, Type element) {
+    auto t = type(value);
+    if (!t || !t.hasRank() || t.getRank() != int64_t(shape.size()) ||
+        t.getElementType() != element)
+      return false;
+    for (auto [actual, required] : llvm::zip(t.getShape(), shape))
+      if (required >= 0 && actual != required)
+        return false;
+    return true;
+  };
+  auto compatible = [](int64_t a, int64_t b) {
+    return ShapedType::isDynamic(a) || ShapedType::isDynamic(b) || a == b;
+  };
+  auto f16 = Float16Type::get(op.getContext());
+  auto bf16 = BFloat16Type::get(op.getContext());
+  auto f32 = Float32Type::get(op.getContext());
+  auto i32 = IntegerType::get(op.getContext(), 32);
+  auto i64 = IntegerType::get(op.getContext(), 64);
+  if (!check(op.getQuery(), {-1, -1, 4096}, f16))
+    return op.emitOpError(
+        "requires FP16 [B,S,4096] query (32 heads of width 128)");
+  auto query = type(op.getQuery());
+  int64_t batch = query.getDimSize(0), sequence = query.getDimSize(1);
+  if ((!ShapedType::isDynamic(batch) && (batch != 1)) ||
+      (!ShapedType::isDynamic(sequence) && sequence < 1))
+    return op.emitOpError("requires positive sequence length and batch one");
+  auto matchesQuery = [&](Value value, int64_t width) {
+    return check(value, {-1, -1, width}, f16) &&
+           compatible(type(value).getDimSize(0), batch) &&
+           compatible(type(value).getDimSize(1), sequence);
+  };
+  if (!matchesQuery(op.getKey(), 1024) || !matchesQuery(op.getValue(), 1024) ||
+      !matchesQuery(op.getHidden(), 4096) ||
+      !matchesQuery(op.getOutput(), 4096))
+    return op.emitOpError("requires matching B/S, KV width 1024, hidden width "
+                          "4096 and output width 4096");
+  if (!check(op.getPastKey(), {-1, 8, -1, -1}, f16))
+    return op.emitOpError("requires FP16 [B,8,C,128] KV buffers");
+  auto cache = type(op.getPastKey());
+  int64_t capacity = cache.getDimSize(2), width = cache.getDimSize(3);
+  if ((!ShapedType::isDynamic(capacity) &&
+       (capacity < 1 || capacity > 65536)) ||
+      (!ShapedType::isDynamic(width) && width != 128) ||
+      !compatible(cache.getDimSize(0), batch) ||
+      (!ShapedType::isDynamic(sequence) && !ShapedType::isDynamic(capacity) &&
+       sequence > capacity))
+    return op.emitOpError("requires capacity through 65536 and KV width 128 "
+                          "(checked at runtime when dynamic)");
+  for (Value value :
+       {op.getPastValue(), op.getPresentKey(), op.getPresentValue()}) {
+    if (!check(value, {-1, 8, -1, -1}, f16))
+      return op.emitOpError("requires matching FP16 KV buffers");
+    for (int dimension = 0; dimension < 4; ++dimension)
+      if (!compatible(type(value).getDimSize(dimension),
+                      cache.getDimSize(dimension)))
+        return op.emitOpError("requires matching KV buffer shapes");
+  }
+  if (!check(op.getProjection(), {640, 4096}, bf16) ||
+      !check(op.getQNorm(), {128}, bf16) ||
+      !check(op.getKNorm(), {128}, bf16) ||
+      !check(op.getCosCache(), {65536, 64}, f32) ||
+      !check(op.getSinCache(), {65536, 64}, f32))
+    return op.emitOpError("requires frozen BF16 Llama projection/two norms and "
+                          "FP32 full-RoPE tables");
+  if (!(check(op.getSeqlensK(), {-1}, i32) ||
+        (nativeLengths && check(op.getSeqlensK(), {-1, 1}, i32))) ||
+      !compatible(type(op.getSeqlensK()).getDimSize(0), batch) ||
+      !check(op.getTotalSeqLen(), {}, i32) ||
+      !check(op.getPositionIds(), {-1, -1}, i64) ||
+      !compatible(type(op.getPositionIds()).getDimSize(0), batch) ||
+      !compatible(type(op.getPositionIds()).getDimSize(1), sequence))
+    return op.emitOpError(
+        "requires int32 lengths and canonical int64 [B,S] text positions");
+  return success();
+}
+} // namespace
+
+LogicalResult LlamaQsaGqaOp::verify() { return verifyLlamaQsaGeometry(*this); }
+
+MutableOperandRange LlamaOgaQsaGqaOp::getDpsInitsMutable() {
+  return MutableOperandRange(*this, 17, 4);
+}
+void LlamaOgaQsaGqaOp::getEffects(
+    SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>>
+        &effects) {
+  emitDpsMemoryEffects(getDpsInputOperands(), getDpsInitsMutable(), effects);
+}
+LogicalResult LlamaOgaQsaGqaOp::verify() {
+  if (failed(verifyLlamaQsaGeometry(*this, true)))
+    return failure();
+  auto query = cast<ShapedType>(getQuery().getType());
+  if (!ShapedType::isDynamic(query.getDimSize(0)) && query.getDimSize(0) != 1)
+    return emitOpError("native OGA QSA currently requires batch one");
+  auto state = dyn_cast<ShapedType>(getSelectorCache().getType());
+  auto present = dyn_cast<ShapedType>(getPresentSelectorCache().getType());
+  auto length = dyn_cast<ShapedType>(getHostPastLength().getType());
+  auto cache = cast<ShapedType>(getPastKey().getType());
+  if (!state || !state.hasRank() || state.getRank() != 3 ||
+      !state.getElementType().isBF16() || state.getDimSize(2) != 128 ||
+      !present || !present.hasRank() || present.getRank() != 3 ||
+      !present.getElementType().isBF16() || present.getDimSize(2) != 128)
+    return emitOpError(
+        "requires matching BF16 [B,C,128] native selector-cache buffers");
+  auto compatible = [](int64_t a, int64_t b) {
+    return ShapedType::isDynamic(a) || ShapedType::isDynamic(b) || a == b;
+  };
+  for (int dimension = 0; dimension < 3; ++dimension)
+    if (!compatible(state.getDimSize(dimension), present.getDimSize(dimension)))
+      return emitOpError("requires matching native selector-cache shapes");
+  if (!compatible(state.getDimSize(0), query.getDimSize(0)) ||
+      !compatible(state.getDimSize(1), cache.getDimSize(2)))
+    return emitOpError("selector-cache batch/capacity must match native KV");
+  if (!ShapedType::isDynamic(state.getDimSize(1)) &&
+      state.getDimSize(1) / 4 + 4 > state.getDimSize(1))
+    return emitOpError(
+        "selector cache must hold the pooled keys and four-token tail");
+  if (!length || !length.hasRank() || length.getRank() != 1 ||
+      length.getDimSize(0) != 1 || !length.getElementType().isInteger(32))
+    return emitOpError(
+        "requires the native indexer manager's int32 [1] past length");
+  return success();
+}
+
 MutableOperandRange GqaOp::getDpsInitsMutable() {
   // DPS inits start after all inputs
   // Required inputs: ctx(0), query(1), seqlens_k(6), total_seq_len(7)

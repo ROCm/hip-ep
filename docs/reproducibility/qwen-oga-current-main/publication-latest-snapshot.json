@@ -1,0 +1,41 @@
+{
+  "state": "pushed_and_draft_pr_updated",
+  "head": "f146b8f79b5572ce47c22f5f8625d62d005bbb02",
+  "main": "fb920e3822f7782c630ab45ebf8ff6ca53f528f5",
+  "main_is_ancestor": true,
+  "local_remote_pr_head_equal": true,
+  "url": "https://github.com/ROCm/hip-ep/pull/1650",
+  "draft": true,
+  "body_sha256": "eaf11405b4c4e2a341230458b233b862aa1af0ee2b6ff88deee93408952ba08d",
+  "current_main_build": "passed",
+  "native_oga_qualification": "passed",
+  "performance": "complete",
+  "quality": "pending",
+  "performance_sha256": "2c9bc2a2cb417fe8999d5d050cc82680db886a517f8b1ac2a1c78161f013b504",
+  "quality_sha256": null,
+  "preceding_campaign": "stopped_at_clean_worker_boundary",
+  "driver_source_tree_matches_head_normalized_lf": true,
+  "critical_driver_sources": {
+    "protocol.py": {
+      "raw_sha256": "c1441125d9b6901d27cafd16466e377ede557a86d9671e0d77ddda326aeec859",
+      "normalized_lf_sha256": "5f244c91591fcb552b5be359a3da716902d50758ac44b6913bfab7ba54b02b92"
+    },
+    "engine.py": {
+      "raw_sha256": "676b34860e34f0a2a0c2f245875524718917d5ad8ff1a1d16628ef6e140d4b84",
+      "normalized_lf_sha256": "ea743f8b5ab00c91332d08bcf458fcc405fd34fb0766077eb476bcd02019b0aa"
+    },
+    "qualify.py": {
+      "raw_sha256": "099e9cff95543b3e270077a1538ef131a76374bcda44e703232f14c94fa79983",
+      "normalized_lf_sha256": "9bd2ffcdd11fbe4530d4240bb0325bdf2b1d4502f2427553e7b631f2d5c0dac8"
+    },
+    "validate_append_numpy.py": {
+      "raw_sha256": "6744e514408ab4af0eaf4f8daf37480c7a60f029731232db7af30f3f43163ba1",
+      "normalized_lf_sha256": "6ce81619e447095babf5a72d4a66dbbc2e82b489c488f1d8ed28316f275e6157"
+    },
+    "worker.py": {
+      "raw_sha256": "0f79c763df6af2b29ff9928c4309c96c4e4985f214dfc5aea337b77d47d3641f",
+      "normalized_lf_sha256": "02fb72e4e4d049d2e350a433da03fa043e0d58947164cd9a057205cbf099608b"
+    }
+  },
+  "driver_source_note": "A worker may record the parent checkout HEAD before a source-frozen driver commit; exact raw source digests and normalized committed source identities are authoritative"
+}

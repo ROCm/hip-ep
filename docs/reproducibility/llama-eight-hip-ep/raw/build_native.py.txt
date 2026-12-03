@@ -1,0 +1,64 @@
+"""Build the Llama additions without replacing measured OLMo/Qwen installs."""
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+WORK = ROOT / '_local/llama-qsa'
+SOURCE = ROOT / '_local/qwen-qsa/pr-worktree'
+BUILD = ROOT / '_local/qwen-qsa/pr-candidate/native-gqa/build'
+INSTALL = WORK / 'install'
+VS = Path('C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools')
+mode = sys.argv[1]
+if mode == 'sync':
+    assert not subprocess.check_output(['git','-C',str(SOURCE),'status','--porcelain','--untracked-files=no'],text=True).strip()
+    subprocess.run(['git','-C',str(SOURCE),'switch','--detach','58c159f'],check=True)
+    files=subprocess.check_output(['git','diff','--name-only','--','include','lib','backend-mlir-compiler','scripts/qsa/selector_assets.json'],cwd=ROOT,text=True).splitlines()
+    files+=subprocess.check_output(['git','ls-files','--others','--exclude-standard','--','lib','scripts/llama_qsa','test/lit/Conversion/onnx-to-hip/test_llama_qsa_gqa.mlir','test/lit/Conversion/hip-to-llvm/test_llama_qsa_gqa.mlir'],cwd=ROOT,text=True).splitlines()
+    for name in files:
+        target=SOURCE/name;target.parent.mkdir(parents=True,exist_ok=True);shutil.copyfile(ROOT/name,target)
+    backup=WORK/'preserved-pr-build-20261130';backup.mkdir(exist_ok=False)
+    preserved={}
+    for name in ['hip-mlir-opt.exe','hip-compiler.exe']:
+        path=BUILD/'bin'/name
+        shutil.copyfile(path,backup/name)
+        preserved[name]=dict(sha256=hashlib.sha256((backup/name).read_bytes()).hexdigest(),original=str(path))
+    (backup/'manifest.json').write_text(json.dumps(preserved,indent=2)+'\n')
+    (WORK/'source-sync.json').write_text(json.dumps(dict(base_commit='58c159f',files={n:hashlib.sha256((ROOT/n).read_bytes()).hexdigest() for n in files}),indent=2)+'\n')
+    print('Synced only Llama/shared registration edits; preserved prior compiler executables.')
+    raise SystemExit(0)
+
+env=os.environ.copy()
+text=subprocess.check_output(f'cmd.exe /d /s /c "call "{VS / "VC/Auxiliary/Build/vcvars64.bat"}" >nul && set"',text=True)
+for line in text.splitlines():
+    if '=' in line and not line.startswith('='):
+        k,v=line.split('=',1);env[k]=v
+cmake_dir=VS/'Common7/IDE/CommonExtensions/Microsoft/CMake/CMake/bin'
+env['PATH']=str(cmake_dir)+';'+env.get('PATH',env.get('Path',''))
+env['GIT_CONFIG_COUNT']='0'
+if mode=='configure':
+    cmd=json.loads((ROOT/'_local/qwen-qsa/audit/candidate-build-plan.json').read_text())
+    cmd[cmd.index('--parallel')+1]='4'
+    cmd[cmd.index('--install_dir')+1]=str(INSTALL)
+    cmd+=['--skip_build','--skip_tests','--cmake_extra_defines','BUILD_HIP_KERNEL_UNIT_TESTS=OFF','--cmake_extra_defines','morphizen_CORE_DYNAMIC_UNIQUE_ID=hipgpu-qsa-pr','--cmake_extra_defines','morphizen_ONNXRUNTIME_MORPHIZEN_EP_TARGET=hipgpu-qsa-pr']
+elif mode=='native':
+    cmd=[str(cmake_dir/'cmake.exe'),'--build',str(BUILD),'--target','hipgpu-qsa-pr','hip-mlir-opt','hip-compiler','custom_kernels_gfx1151','--parallel','4']
+elif mode=='install':
+    cmd=[str(cmake_dir/'cmake.exe'),'--install',str(BUILD),'--prefix',str(INSTALL)]
+elif mode=='lit':
+    cmd=[str(ROOT/'_local/ring-1259/venv/Scripts/lit.exe'),'-sv',str(BUILD/'test/lit'),'-j','4']
+else:raise ValueError(mode)
+(WORK/f'build-{mode}-command.json').write_text(json.dumps(cmd,indent=2)+'\n')
+start=time.time()
+with (WORK/f'build-{mode}.log').open('w') as log:
+    p=subprocess.Popen(cmd,cwd=SOURCE,env=env,stdout=log,stderr=subprocess.STDOUT)
+    (WORK/f'build-{mode}-status.json').write_text(json.dumps(dict(state='running',pid=p.pid,started_unix=start)))
+    rc=p.wait()
+(WORK/f'build-{mode}-status.json').write_text(json.dumps(dict(state='passed' if rc==0 else 'failed',returncode=rc,elapsed_seconds=time.time()-start),indent=2)+'\n')
+print('\n'.join((WORK/f'build-{mode}.log').read_text(errors='replace').splitlines()[-14:]))
+raise SystemExit(rc)

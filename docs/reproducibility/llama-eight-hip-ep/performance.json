@@ -1,0 +1,123 @@
+{
+  "state": "complete_audited",
+  "model": "meta-llama/Llama-3.1-8B-Instruct",
+  "revision": "0e9e39f249a16976918f6564b8830bc894c89659",
+  "layers": [
+    12,
+    17,
+    18,
+    19,
+    23,
+    26,
+    28,
+    29
+  ],
+  "batch": 1,
+  "phase_aggregate": "median seconds of all three measured requests; TPS=tokens/median_seconds",
+  "controls": "fresh paired Original/Eight on same new runtime; previous OLMo/Qwen data not rerun or changed",
+  "shapes": {
+    "4096": {
+      "Original": {
+        "requests": 3,
+        "prefix_tokens": 4096,
+        "decode_tokens": 64,
+        "prefill_seconds_median": 2.7621564000146464,
+        "decode_seconds_median": 2.062555100012105,
+        "prefill_tps": 1482.8993752773308,
+        "decode_tps": 31.02947407301962
+      },
+      "Eight": {
+        "requests": 3,
+        "prefix_tokens": 4096,
+        "decode_tokens": 64,
+        "prefill_seconds_median": 3.7458301999722607,
+        "decode_seconds_median": 2.0996339000412263,
+        "prefill_tps": 1093.4825609634768,
+        "decode_tps": 30.481504417862258
+      },
+      "speedup": {
+        "prefill": 0.7373949839037287,
+        "decode": 0.9823403498922392
+      }
+    },
+    "16384": {
+      "Original": {
+        "requests": 3,
+        "prefix_tokens": 16384,
+        "decode_tokens": 64,
+        "prefill_seconds_median": 13.02981550002005,
+        "decode_seconds_median": 2.5985596999526024,
+        "prefill_tps": 1257.4237908414582,
+        "decode_tps": 24.629028150158472
+      },
+      "Eight": {
+        "requests": 3,
+        "prefix_tokens": 16384,
+        "decode_tokens": 64,
+        "prefill_seconds_median": 17.796319500019308,
+        "decode_seconds_median": 2.501066399971023,
+        "prefill_tps": 920.6397985820734,
+        "decode_tps": 25.589084720318297
+      },
+      "speedup": {
+        "prefill": 0.7321634959411643,
+        "decode": 1.0389806923889382
+      }
+    },
+    "32768": {
+      "Original": {
+        "requests": 3,
+        "prefix_tokens": 32768,
+        "decode_tokens": 64,
+        "prefill_seconds_median": 31.482274100009818,
+        "decode_seconds_median": 3.406019299989566,
+        "prefill_tps": 1040.8396768259438,
+        "decode_tps": 18.790263460983926
+      },
+      "Eight": {
+        "requests": 3,
+        "prefix_tokens": 32768,
+        "decode_tokens": 64,
+        "prefill_seconds_median": 41.22017049998976,
+        "decode_seconds_median": 3.1135612999787554,
+        "prefill_tps": 794.9506176838385,
+        "decode_tps": 20.555240072015504
+      },
+      "speedup": {
+        "prefill": 0.7637589490324315,
+        "decode": 1.0939303812688084
+      }
+    },
+    "65472": {
+      "Original": {
+        "requests": 3,
+        "prefix_tokens": 65472,
+        "decode_tokens": 64,
+        "prefill_seconds_median": 85.69347429997288,
+        "decode_seconds_median": 4.9664000000339,
+        "prefill_tps": 764.0255052655826,
+        "decode_tps": 12.886597938056367
+      },
+      "Eight": {
+        "requests": 3,
+        "prefix_tokens": 65472,
+        "decode_tokens": 64,
+        "prefill_seconds_median": 104.62849269999424,
+        "decode_seconds_median": 4.326946799992584,
+        "prefill_tps": 625.7568881139354,
+        "decode_tps": 14.791030016849223
+      },
+      "speedup": {
+        "prefill": 0.8190261762222404,
+        "decode": 1.1477839293153345
+      }
+    }
+  },
+  "accuracy_measured": false,
+  "source_discrepancy_resolved": false,
+  "source_cached_hip_training_relative_rms": 0.241799548,
+  "measured_python_source": "raw/measured-source/; byte-preserved exact timing sources. Published entrypoints additionally resolve the bundled byte-identical timing fixture; clocks and native kernels are unchanged.",
+  "metadata_corrections": {
+    "raw/model-validation.json:elapsed_seconds": "The original field measures the final independent reference call only, not total validation duration. Kept verbatim; excluded from all performance/estimate calculations."
+  }
+}

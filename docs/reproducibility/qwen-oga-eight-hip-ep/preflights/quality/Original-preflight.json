@@ -1,0 +1,17 @@
+{
+  "recorded_unix": 1796132699.3534849,
+  "platform": "Windows-11-10.0.26200-SP0",
+  "power": {
+    "ac_line_status": 1,
+    "battery_flag": 1,
+    "battery_percent": 89
+  },
+  "cpu_percent": 4.7,
+  "available_ram_bytes": 34355908608,
+  "gpu_counter_returncode": 0,
+  "gpu_counter_error": "",
+  "active_gpu_samples": [],
+  "competing_model_samples": [],
+  "no_competing_model_observed": true,
+  "wattage_measured": false
+}

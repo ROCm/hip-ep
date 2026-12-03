@@ -1,0 +1,37 @@
+[
+  {
+    "file": "lib/Runtime/Kernels/hip/matmul_nbits_kernel.hip",
+    "same_source": false,
+    "diff_lines": 277,
+    "reference_sha256": "644c10d613a52ad3402fb7d2115cc0ba958a06db93513beeed51446ae4c26424",
+    "current_sha256": "fabd4b46f6e803208bf2e9a8432c549020dcf51adf81916a4f644b870c0d9dcd"
+  },
+  {
+    "file": "lib/Runtime/real/matmul_nbits.cpp",
+    "same_source": true,
+    "diff_lines": 0,
+    "reference_sha256": "087f51902ebb683f71beb6c798326bd8a7abf23b049aa91f97a200e07285acd0",
+    "current_sha256": "a4c3fb0e813bfc78377e7184c5c9d167e976612d6fbbaacbd874f24316109a4b"
+  },
+  {
+    "file": "lib/Runtime/real/linear_attention.cpp",
+    "same_source": true,
+    "diff_lines": 0,
+    "reference_sha256": "0e97fd5a8a3ad317a1fc90dbaa99f73d005db3121588a1979a2d8cc3042c75fa",
+    "current_sha256": "0d2a70e5d8a80610131296bbb4d83d497b133bc2e787293a20c703ae69121d64"
+  },
+  {
+    "file": "lib/Runtime/Kernels/hip/linear_attention_kernel.hip",
+    "same_source": false,
+    "diff_lines": 329,
+    "reference_sha256": "34a7564b3dc1ed5d68f4a3b6f7f7f46a3e7769a34f1cfbaf37c533afefca74af",
+    "current_sha256": "9d6b6d6059902c1e2dc6f55b49ed37bb7a8f6f7629920cec242781b639e8bb81"
+  },
+  {
+    "file": "lib/Runtime/real/gqa.cpp",
+    "same_source": false,
+    "diff_lines": 200,
+    "reference_sha256": "159702bbf8995d86f535d9d518f2abf4a1d5aaae5d32d5973f2d54bfb4b278ff",
+    "current_sha256": "596a17b44439abe117189325cf0486296c37ae2c9d8fc20d48e6c43bcd93b2aa"
+  }
+]

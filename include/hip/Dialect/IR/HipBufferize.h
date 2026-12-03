@@ -142,6 +142,14 @@ registerHipBufferizableOpInterfaceModels(DialectRegistry &registry) {
     RangeOp::attachInterface<HipDstBufferizableModel<RangeOp>>(*ctx);
     SiluOp::attachInterface<HipDstBufferizableModel<SiluOp>>(*ctx);
     GqaOp::attachInterface<HipDstBufferizableModel<GqaOp>>(*ctx);
+    QsaGqaOp::attachInterface<HipDstBufferizableModel<QsaGqaOp>>(*ctx);
+    QwenQsaGqaOp::attachInterface<HipDstBufferizableModel<QwenQsaGqaOp>>(*ctx);
+    QwenOgaQsaGqaOp::attachInterface<HipDstBufferizableModel<QwenOgaQsaGqaOp>>(
+        *ctx);
+    LlamaQsaGqaOp::attachInterface<HipDstBufferizableModel<LlamaQsaGqaOp>>(
+        *ctx);
+    LlamaOgaQsaGqaOp::attachInterface<
+        HipDstBufferizableModel<LlamaOgaQsaGqaOp>>(*ctx);
     PagedAttentionOp::attachInterface<
         HipDstBufferizableModel<PagedAttentionOp>>(*ctx);
     CastOp::attachInterface<HipDstBufferizableModel<CastOp>>(*ctx);

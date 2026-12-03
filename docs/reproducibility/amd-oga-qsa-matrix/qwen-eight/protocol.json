@@ -1,0 +1,30 @@
+{
+  "schema": 1,
+  "state": "authorized_performance_first_then_quality",
+  "profile": "qwen-eight",
+  "main_sha": "87b8738c7abd36a0ea297bf4a7fcb7894f6cfd63",
+  "model_root": "C:\\Users\\rajeevp\\claude-projects\\hip-ep\\_local\\qwen-oga-current-main\\models\\release-v1",
+  "batch_size": 1,
+  "prompt_lengths": [
+    16384,
+    32768,
+    65408
+  ],
+  "emitted_tokens": 128,
+  "logical_decode_forwards": 127,
+  "warmups_per_shape_arm": 1,
+  "measured_requests_per_shape_arm": 3,
+  "timing": "Independent synchronized CPU-wall phases; all3 medians, no outlier removal",
+  "generation": "Native OGA Model/Generator/cache, released backbone unchanged, greedy native EOS; performance-only minimum length suppresses EOS",
+  "quality": {
+    "scored_cases": 30,
+    "excluded_pilots": 6,
+    "reasoning_cap": 4096,
+    "final_cap": 128,
+    "fresh_document_omitting_final_cache": true,
+    "sealed_protocol_sha256": "881189ef01fc0e3eaeed34d959ec7bb01867bfe83085a402f43ff2c926d27bff"
+  },
+  "training_authorized": false,
+  "old_results_reused_as_current": false,
+  "native_telemetry_disabled": true
+}
