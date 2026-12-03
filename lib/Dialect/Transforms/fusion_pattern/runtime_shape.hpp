@@ -13,6 +13,11 @@
 // contributes every axis but the last from the activation and the last
 // from its N attribute. That is the same source choice as
 // reifyMatmulLikeShape and MatMulNBitsOp::reifyResultShapes.
+//
+// A destination sized as an extent plus or minus constants (a pad, a
+// convolution window) is that extent with a constant offset, so a pad of 1
+// on each side followed by a 3-wide stride-1 window traces back to the
+// input's extent. Other arithmetic is opaque.
 //===----------------------------------------------------------------------===//
 #pragma once
 

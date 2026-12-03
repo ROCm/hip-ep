@@ -70,6 +70,7 @@ existing `--convert-hip-to-llvm` pipeline.
 | `BatchNormalization` | `hip.batch_norm` | custom HIP kernel; inference only |
 | `GroupNorm` (`com.microsoft`) | `hip.group_norm` | `group_norm_kernel.hip` |
 | `GroupNormalization` (opset 21) | `hip.group_norm` | `group_norm_kernel.hip`; NCHW, per-channel scale and bias only |
+| `Relu` / `LeakyRelu` / `Add` over a single-use `InstanceNormalization` or GroupNorm (fused) | `hip.group_norm` with `activation`, `alpha`, `residual` | `group_norm_kernel.hip`; InstanceNormalization needs a static C |
 | `RMSNormalization` | `hip.rms_norm` | `rms_norm_kernel.hip` |
 | `SimplifiedLayerNormalization` | `hip.rms_norm` | `rms_norm_kernel.hip` |
 | `GridSample` | `hip.grid_sample` | custom HIP kernel |
@@ -84,6 +85,56 @@ existing `--convert-hip-to-llvm` pipeline.
 | `HyperConnectionPostMix` (`com.microsoft`) | `hip.hyper_connection_post_mix` | `hyper_connection_kernel.hip` |
 | `HyperConnectionPostMix` + `BranchwiseRMSNorm` | `hip.hyper_connection_post_mix_norm` | `hyper_connection_kernel.hip` |
 | LpNorm+Mul pattern (fused) | `hip.rms_norm` | `rms_norm_kernel.hip` |
+
+The norm epilogue fusion folds the consumer of an InstanceNormalization or
+GroupNorm into the norm's output pass:
+`y = act(scale * (x - mean) * inv_std + bias + residual)`, with `act` one of
+none, SiLU, ReLU or LeakyReLU. It matches `Relu(norm)`, `LeakyRelu(norm)`,
+`Add(norm, r)` in either operand order, and `Relu(Add(norm, r))`. The norm, and
+the Add when folded, must have no other user, the norm must not already apply
+an activation, and `r` must have exactly the norm's type (no broadcasting).
+The conversion folds the LeakyRelu and the Add: its pattern outranks the plain
+LeakyRelu and Add conversions, so the consumer never becomes a separate
+elementwise kernel. A Relu converts to `hip.max(norm, +0)`, which
+`hip-fold-norm-epilogue` folds (see below for where). A fused
+InstanceNormalization becomes `hip.group_norm` with `groups = C`, which needs
+a static C of at least 1.
+
+The GroupNorm kernel multiplies `x - mean` by `scale * inv_std`. An unfused
+InstanceNormalization runs on that kernel too when its rows are large enough
+for the split reduction; the one-block kernel it keeps for smaller rows
+multiplies by `inv_std` and then by `scale`. The two orders differ only when
+`scale * inv_std` is outside the range of the compute type (fp32 for fp16,
+bf16 and fp32 elements), where the first gives an infinity or a NaN.
+
+The conversion folds a residual only when that type is static. Equal dynamic
+types do not prove equal shapes (`[4, C, H, W]` and `[1, C, H, W]` are both
+`tensor<?xCx?x?>`, and the Add broadcasts), and the kernel reads `r` with the
+output's offsets. `hip-fold-norm-epilogue` runs right after the conversion
+and folds `hip.add(norm, r)` of a dynamic type when every dynamic axis of `r`
+traces to the norm's extent, then a following Relu or LeakyRelu. The trace
+follows destination sizes through constant offsets, so a residual block whose
+branch pads by 1 and convolves with a 3-wide stride-1 window is proven.
+
+In fp16 and bf16 the kernel rounds the norm to the element type before it
+adds the residual, and the sum before a LeakyRelu slope, so the result is
+that of the separate ops. The statistics still accumulate in fp32.
+
+The fused activation gives the separate op's result on every input. The fused
+ReLU is `hip.max(y, +0)` as the HIP elementwise kernel computes it, which is
+what `Relu` converts to: a NaN or -0 `y` gives +0. `hip.max(+0, y)` returns
+such a `y`, so `hip-fold-norm-epilogue` leaves that operand order alone.
+
+On the rocMLIR path the fusion can outline a `hip.max` into a kernel, where it
+is a maximum that returns a NaN operand. The Relu must then stay in that
+kernel, or a NaN norm would become +0. `hip-fold-norm-epilogue` therefore runs
+twice: in the shared head with `relu=false` (the residual add and the
+LeakyRelu), and first in the tail with `relu`, which on the rocMLIR path is
+after the fusion, so only a `hip.max` that is still a HIP op folds. On the
+library path the tail follows the head directly. `hip.group_norm` holds the LeakyReLU slope as
+an f32, where `hip.leaky_relu` multiplies f64 elements by an f64 slope, so a
+LeakyRelu over f64 elements folds only when its slope is an f32 value; the
+0.01 of a missing `alpha` attribute is not.
 
 `SkipSimplifiedLayerNormalization` fuses Add + RMSNorm into one kernel:
 `residual = x + skip [+ bias]; output = RMSNorm(residual) * weight`.
