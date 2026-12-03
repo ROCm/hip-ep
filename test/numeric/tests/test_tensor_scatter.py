@@ -65,6 +65,18 @@ def _ep_session(model_runner, model, path):
     return ort.InferenceSession(str(path), sess_options=options)
 
 
+def _bind_view(io, ep_device, name, base, byte_offset, shape, *, output=False):
+    """Bind `shape` int64 elements at `base` + `byte_offset`, a view into the
+    GPU allocation of the OrtValue `base`."""
+    from onnxruntime.capi.onnxruntime_inference_collection import OrtDevice
+
+    # IOBinding.bind_input/bind_output take no vendor id, and ORT has no data
+    # transfer into the EP's AMD-vendor device from a vendor-less one.
+    device = OrtDevice.make("gpu", 0, ep_device.device.vendor_id)._get_c_device()
+    bind = io._iobinding.bind_output if output else io._iobinding.bind_input
+    bind(name, device, np.int64, list(shape), base.data_ptr() + byte_offset)
+
+
 class TestTensorScatter:
     @pytest.mark.parametrize("dtype", [np.float16, np.float32])
     def test_kv_cache_default_axis(self, model_runner, dtype):
@@ -357,3 +369,77 @@ class TestTensorScatter:
         io.bind_ortvalue_output("present", cache)
         with pytest.raises(Exception):
             session.run_with_iobinding(io)
+
+    def test_write_indices_aliasing_output(self, model_runner, tmp_path):
+        """write_indices stored inside the output allocation fails the run:
+        copying past would overwrite the positions before the kernel reads
+        them. The same feeds with separate write_indices write row 2."""
+        import onnxruntime as ort
+
+        session = _ep_session(
+            model_runner,
+            _make_model([1, 4, 1], [1, 1, 1], np.int64, True, axis=1),
+            tmp_path / "tensor_scatter_alias_indices.onnx",
+        )
+        ep_device = model_runner.backend._ep_device
+        memory_info = ep_device.memory_info(ort.OrtDeviceMemoryType.DEFAULT)
+        assert memory_info is not None, "requires the HIP EP's GPU allocator"
+        cache = ort.OrtValue.ortvalue_from_shape_and_type(
+            [1, 4, 1], np.int64, memory_info=memory_info
+        )
+        past = np.array([0, 20, 30, 40], np.int64).reshape(1, 4, 1)
+        update = np.array([99], np.int64).reshape(1, 1, 1)
+        for aliased in (True, False):
+            cache.update_inplace(np.array([2, 7, 7, 7], np.int64).reshape(1, 4, 1))
+            io = session.io_binding()
+            io.bind_cpu_input("past", past)
+            io.bind_cpu_input("update", update)
+            if aliased:
+                _bind_view(io, ep_device, "write_indices", cache, 0, [1])
+            else:
+                io.bind_cpu_input("write_indices", np.array([2], np.int64))
+            io.bind_ortvalue_output("present", cache)
+            if aliased:
+                with pytest.raises(Exception):
+                    session.run_with_iobinding(io)
+                continue
+            session.run_with_iobinding(io)
+            io.synchronize_outputs()
+            np.testing.assert_array_equal(
+                io.copy_outputs_to_cpu()[0].ravel(), [0, 20, 99, 40]
+            )
+
+    def test_past_overlapping_output(self, model_runner, tmp_path):
+        """A past that overlaps the output without being it fails the run,
+        since the past copy would read rows it has already overwritten. A
+        past directly behind the output in the same allocation still works."""
+        import onnxruntime as ort
+
+        rows = 8
+        session = _ep_session(
+            model_runner,
+            _make_model([1, rows, 1], [1, 1, 1], np.int64, True, axis=1),
+            tmp_path / "tensor_scatter_past_overlap.onnx",
+        )
+        ep_device = model_runner.backend._ep_device
+        memory_info = ep_device.memory_info(ort.OrtDeviceMemoryType.DEFAULT)
+        assert memory_info is not None, "requires the HIP EP's GPU allocator"
+        pool = ort.OrtValue.ortvalue_from_shape_and_type(
+            [2 * rows], np.int64, memory_info=memory_info
+        )
+        for past_row, fails in ((rows // 2, True), (rows, False)):
+            pool.update_inplace(np.arange(2 * rows, dtype=np.int64))
+            io = session.io_binding()
+            _bind_view(io, ep_device, "past", pool, past_row * 8, [1, rows, 1])
+            io.bind_cpu_input("update", np.array([99], np.int64).reshape(1, 1, 1))
+            io.bind_cpu_input("write_indices", np.array([3], np.int64))
+            _bind_view(io, ep_device, "present", pool, 0, [1, rows, 1], output=True)
+            if fails:
+                with pytest.raises(Exception):
+                    session.run_with_iobinding(io)
+                continue
+            session.run_with_iobinding(io)
+            io.synchronize_outputs()
+            expected = np.arange(rows, 2 * rows, dtype=np.int64)
+            expected[3] = 99
+            np.testing.assert_array_equal(io.copy_outputs_to_cpu()[0].ravel(), expected)

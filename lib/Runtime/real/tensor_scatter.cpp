@@ -16,6 +16,14 @@
 #include <cstdio>
 #include <hip/hip_runtime.h>
 
+static bool overlaps(const void *a, size_t a_bytes, const void *b,
+                     size_t b_bytes) {
+  const uintptr_t a_begin = reinterpret_cast<uintptr_t>(a);
+  const uintptr_t b_begin = reinterpret_cast<uintptr_t>(b);
+  return a_bytes > 0 && b_bytes > 0 && a_begin < b_begin + b_bytes &&
+         b_begin < a_begin + a_bytes;
+}
+
 int wrap_tensor_scatter(RuntimeState *state, void *past, void *update,
                         void *write_indices, void *output, int64_t elem_bytes,
                         int64_t batch, int64_t outer, int64_t max_seq,
@@ -70,25 +78,26 @@ int wrap_tensor_scatter(RuntimeState *state, void *past, void *update,
     fprintf(stderr, "[REAL] wrap_tensor_scatter: null past or output\n");
     return finish(-1);
   }
-  if (seq > 0) {
-    if (!update) {
-      fprintf(stderr, "[REAL] wrap_tensor_scatter: null update for %lld rows\n",
-              (long long)seq);
-      return finish(-1);
-    }
-    // Blocks would overwrite update rows that other blocks have not read
-    // yet. Only a caller binding past (or a view of it) as both update and
-    // output gets here.
-    const uintptr_t out_begin = reinterpret_cast<uintptr_t>(output);
-    const uintptr_t update_begin = reinterpret_cast<uintptr_t>(update);
-    const size_t update_bytes = static_cast<size_t>(batch) * outer * seq *
-                                inner * static_cast<size_t>(elem_bytes);
-    if (update_begin < out_begin + total_bytes &&
-        out_begin < update_begin + update_bytes) {
-      fprintf(stderr,
-              "[REAL] wrap_tensor_scatter: update overlaps the output\n");
-      return finish(-1);
-    }
+  if (seq > 0 && !update) {
+    fprintf(stderr, "[REAL] wrap_tensor_scatter: null update for %lld rows\n",
+            (long long)seq);
+    return finish(-1);
+  }
+  // Output is written while past (by the copy), update and write_indices
+  // (by the kernel) are still being read, so none of them may share a byte
+  // with it. The one exception is past bound as output itself, which skips
+  // the copy. Only a caller binding views of one allocation gets here.
+  const size_t update_bytes = static_cast<size_t>(batch) * outer * seq * inner *
+                              static_cast<size_t>(elem_bytes);
+  const size_t indices_bytes =
+      write_indices ? static_cast<size_t>(batch) * sizeof(int64_t) : 0;
+  if ((past != output && overlaps(past, total_bytes, output, total_bytes)) ||
+      (seq > 0 &&
+       (overlaps(update, update_bytes, output, total_bytes) ||
+        overlaps(write_indices, indices_bytes, output, total_bytes)))) {
+    fprintf(stderr, "[REAL] wrap_tensor_scatter: past, update or "
+                    "write_indices overlaps the output\n");
+    return finish(-1);
   }
 
   hipStream_t stream =
