@@ -243,6 +243,72 @@ func.func @main_graph(%ctx: !hip.context, %x: tensor<1x32x32x3xf16>,
 
 // -----
 
+// A transpose read through a split (the form two transposes composed across a
+// reshape take) is judged by the stride at which it reads its output innermost
+// dimension: 4 * 3 = 12 elements, at least peel-min-input-elements, so it
+// leaves the kernel even though its input innermost dimension is 3.
+
+// CHECK-LABEL: func.func @mlir_{{[a-z0-9_]+}}
+// CHECK-SAME: attributes {rock.elementwise, rock.kernel}
+// CHECK-NOT: hip.transpose
+// CHECK: return
+// CHECK-LABEL: func.func @main_graph
+// CHECK: %[[K:.*]] = hip.rocmlir({{.*}}) @mlir_{{[a-z0-9_]+}}
+// CHECK: %[[E:.*]] = tensor.expand_shape %[[K]]
+// CHECK: %[[T:.*]] = hip.transpose({{.*}}) ins(%[[E]] : tensor<1x32x4x32x4x3xf16>)
+// CHECK-SAME: {perm = [0, 2, 4, 5, 1, 3]}
+// CHECK: %[[C:.*]] = tensor.collapse_shape %[[T]]
+// CHECK: return %[[C]]
+
+func.func @main_graph(%ctx: !hip.context, %x: tensor<1x16384x3xf16>,
+                      %y: tensor<1x16384x3xf16>) -> tensor<1x48x32x32xf16> {
+  %ae = tensor.empty() : tensor<1x16384x3xf16>
+  %a = hip.add(%ctx) ins(%x, %y : tensor<1x16384x3xf16>, tensor<1x16384x3xf16>)
+      outs(%ae : tensor<1x16384x3xf16>) -> tensor<1x16384x3xf16>
+  %me = tensor.empty() : tensor<1x16384x3xf16>
+  %m = hip.mul(%ctx) ins(%a, %a : tensor<1x16384x3xf16>, tensor<1x16384x3xf16>)
+      outs(%me : tensor<1x16384x3xf16>) -> tensor<1x16384x3xf16>
+  %e = tensor.expand_shape %m [[0], [1, 2, 3, 4], [5]] output_shape [1, 32, 4, 32, 4, 3]
+      : tensor<1x16384x3xf16> into tensor<1x32x4x32x4x3xf16>
+  %te = tensor.empty() : tensor<1x4x4x3x32x32xf16>
+  %t = hip.transpose(%ctx) ins(%e : tensor<1x32x4x32x4x3xf16>)
+      outs(%te : tensor<1x4x4x3x32x32xf16>) {perm = [0, 2, 4, 5, 1, 3]} : tensor<1x4x4x3x32x32xf16>
+  %c = tensor.collapse_shape %t [[0], [1, 2, 3], [4], [5]]
+      : tensor<1x4x4x3x32x32xf16> into tensor<1x48x32x32xf16>
+  return %c : tensor<1x48x32x32xf16>
+}
+
+// -----
+
+// Read through a split at a stride of 3 elements, under
+// peel-min-input-elements, the transpose stays.
+
+// CHECK-LABEL: func.func @mlir_{{[a-z0-9_]+}}
+// CHECK-SAME: attributes {rock.elementwise, rock.kernel}
+// CHECK: hip.transpose
+// CHECK-LABEL: func.func @main_graph
+// CHECK-NOT: hip.transpose
+// CHECK: %[[K:.*]] = hip.rocmlir({{.*}}) @mlir_{{[a-z0-9_]+}}
+// CHECK: return %[[K]]
+
+func.func @main_graph(%ctx: !hip.context, %x: tensor<1x1024x3xf16>,
+                      %y: tensor<1x1024x3xf16>) -> tensor<1x3x32x32xf16> {
+  %ae = tensor.empty() : tensor<1x1024x3xf16>
+  %a = hip.add(%ctx) ins(%x, %y : tensor<1x1024x3xf16>, tensor<1x1024x3xf16>)
+      outs(%ae : tensor<1x1024x3xf16>) -> tensor<1x1024x3xf16>
+  %me = tensor.empty() : tensor<1x1024x3xf16>
+  %m = hip.mul(%ctx) ins(%a, %a : tensor<1x1024x3xf16>, tensor<1x1024x3xf16>)
+      outs(%me : tensor<1x1024x3xf16>) -> tensor<1x1024x3xf16>
+  %e = tensor.expand_shape %m [[0], [1, 2], [3]] output_shape [1, 32, 32, 3]
+      : tensor<1x1024x3xf16> into tensor<1x32x32x3xf16>
+  %te = tensor.empty() : tensor<1x3x32x32xf16>
+  %t = hip.transpose(%ctx) ins(%e : tensor<1x32x32x3xf16>)
+      outs(%te : tensor<1x3x32x32xf16>) {perm = [0, 3, 1, 2]} : tensor<1x3x32x32xf16>
+  return %t : tensor<1x3x32x32xf16>
+}
+
+// -----
+
 // With an output innermost dimension of 2, under peel-min-output-elements, the
 // tile reads two contiguous input planes, so the transpose stays.
 
