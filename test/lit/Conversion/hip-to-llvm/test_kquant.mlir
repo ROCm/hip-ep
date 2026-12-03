@@ -119,3 +119,20 @@ func.func @routed(
     {K = 512 : i64, N = 3 : i64, expert_count = 2 : i64, format = "q6_k"}
   return
 }
+
+// A packed table's rows: the indices' element count, the table's rows, K and
+// the format's id (Q8_0, 3).
+// CHECK-LABEL: llvm.func @packed_rows
+// CHECK: %[[ROWS:.*]] = llvm.mlir.constant(10 : i64) : i64
+// CHECK-NEXT: %[[WIDTH:.*]] = llvm.mlir.constant(256 : i64) : i64
+// CHECK-NEXT: %[[THREE:.*]] = llvm.mlir.constant(3 : i64) : i64
+// CHECK: llvm.call @wrap_kquant_get_rows(%arg0, %{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}, %[[ROWS]], %[[WIDTH]], %[[THREE]]) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64) -> i32
+func.func @packed_rows(%ctx: !hip.context, %table: memref<2720xui8, 1>,
+                       %ids: memref<1x1x1x?xi32, 1>,
+                       %rows: memref<1x1x?x256xf32, 1>) {
+  hip.kquant_get_rows(%ctx) ins(%table, %ids : memref<2720xui8, 1>,
+                                memref<1x1x1x?xi32, 1>)
+    outs(%rows : memref<1x1x?x256xf32, 1>)
+    {K = 256 : i64, N = 10 : i64, format = "q8_0"}
+  return
+}

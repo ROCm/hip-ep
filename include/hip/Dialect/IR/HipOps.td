@@ -7640,6 +7640,40 @@ def Hip_KQuantMulMatIdWeightedSumQ8_1Op :
   let hasVerifier = 1;
 }
 
+def Hip_KQuantGetRowsOp : Hip_DpsOp_AutoReify<"kquant_get_rows"> {
+  let summary = "Rows of a packed table, decoded";
+  let description = [{
+    GGML's GET_ROWS of a packed table: `table`, the bytes of `N` rows of
+    `K` values in `format`'s blocks, and I32 `indices` (any shape, each
+    below `N`); `output` F32 `[..., K]` holds row `indices[i]` as its row i,
+    its leading dimensions as many rows as `indices` has elements. An index
+    out of range sets the run's error flag.
+
+    ```mlir
+    hip.kquant_get_rows(%ctx) ins(%table, %ids : memref<2176000xui8, 1>,
+                                  memref<96xi32, 1>)
+        outs(%rows : memref<1x1x96x256xf32, 1>)
+        {K = 256 : i64, N = 8000 : i64, format = "q8_0"}
+    ```
+  }];
+  let arguments = (ins
+    Hip_ContextType:$ctx,
+    Hip_TensorOrMemRef:$table,
+    Hip_TensorOrMemRef:$indices,
+    Hip_TensorOrMemRef:$output,
+    I64Attr:$K,
+    I64Attr:$N,
+    StrAttr:$format
+  );
+  let assemblyFormat = [{
+    `(` $ctx `)` `ins` `(` $table `,` $indices `:` type($table) `,`
+    type($indices) `)`
+    `outs` `(` $output `:` type($output) `)`
+    attr-dict (`:` type($result_tensors)^)?
+  }];
+  let hasVerifier = 1;
+}
+
 def Hip_TokenMajorGqaOp : Hip_DpsOp_AutoReifyInfer<"token_major_gqa", "Output",
                                                    [AttrSizedOperandSegments]> {
   let summary = "Grouped-query attention over a cached token-major KV state";
