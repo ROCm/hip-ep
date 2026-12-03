@@ -13,6 +13,8 @@
 
 #include "OnnxToHipUtils.h"
 
+#include "hip/Compiler/TensorDump.h"
+#include "hip/Dialect/Transforms/TensorDumpNames.h"
 #include "hip/debug_log.h"
 #include "hip/timing.h"
 
@@ -249,6 +251,53 @@ struct UnrankedOpGuard : public mlir::RewritePattern {
   std::unique_ptr<mlir::RewritePattern> inner;
 };
 
+/// Carries each ONNX result name to the value that replaces it, for the tensor
+/// dump. Locations cannot do this when a converter drops optional results or
+/// reorders them (SkipLayerNormalization: ONNX results 0 and 3 become hip
+/// results 0 and 1), but the replacement list states the mapping exactly.
+struct DumpNameListener final : public mlir::RewriterBase::Listener {
+  void notifyOperationReplaced(mlir::Operation *op,
+                               mlir::ValueRange replacements) override {
+    auto outputs = op->getAttrOfType<mlir::ArrayAttr>("node.outputs");
+    auto carried =
+        op->getAttrOfType<mlir::ArrayAttr>(mlir::hip::kDumpResultNames);
+    for (auto [index, replacement] : llvm::enumerate(replacements)) {
+      mlir::StringAttr name = nameAt(outputs, op, index);
+      if (!name)
+        name = nameAt(carried, op, index);
+      auto result = mlir::dyn_cast_if_present<mlir::OpResult>(replacement);
+      if (!name || !result || result.getOwner() == op)
+        continue;
+      mlir::Operation *owner = result.getOwner();
+      mlir::MLIRContext *ctx = owner->getContext();
+      auto existing =
+          owner->getAttrOfType<mlir::ArrayAttr>(mlir::hip::kDumpResultNames);
+      mlir::SmallVector<mlir::Attribute> names;
+      if (existing && existing.size() == owner->getNumResults())
+        names.assign(existing.begin(), existing.end());
+      else
+        names.assign(owner->getNumResults(), mlir::StringAttr::get(ctx, ""));
+      unsigned slot = result.getResultNumber();
+      // The first name wins: a later replacement that forwards an existing
+      // value (Identity, a folded no-op) must not rename its producer.
+      if (!mlir::cast<mlir::StringAttr>(names[slot]).getValue().empty())
+        continue;
+      names[slot] = name;
+      owner->setAttr(mlir::hip::kDumpResultNames,
+                     mlir::ArrayAttr::get(ctx, names));
+    }
+  }
+
+private:
+  static mlir::StringAttr nameAt(mlir::ArrayAttr names, mlir::Operation *op,
+                                 size_t index) {
+    if (!names || names.size() != op->getNumResults() || index >= names.size())
+      return {};
+    auto name = mlir::dyn_cast<mlir::StringAttr>(names[index]);
+    return name && !name.getValue().empty() ? name : mlir::StringAttr{};
+  }
+};
+
 } // namespace
 
 static mlir::LogicalResult convertComputeOps(mlir::func::FuncOp funcOp,
@@ -373,6 +422,9 @@ static mlir::LogicalResult convertComputeOps(mlir::func::FuncOp funcOp,
 
   mlir::GreedyRewriteConfig config;
   config.setStrictness(mlir::GreedyRewriteStrictness::ExistingOps);
+  DumpNameListener dumpNames;
+  if (::hip::compiler::tensorDumpRequestedAtCompile())
+    config.setListener(&dumpNames);
   if (mlir::failed(
           mlir::applyPatternsGreedily(funcOp, std::move(patterns), config)))
     return mlir::failure();
@@ -552,6 +604,31 @@ void ConvertOnnxToHipPass::runOnOperation() {
        llvm::make_early_inc_range(module.getOps<mlir::func::FuncOp>())) {
     if (funcOp.isDeclaration())
       continue;
+    // Tensor dumps name each value by its ONNX output. Conversion patterns
+    // copy op locations more reliably than attributes, so keep the names as
+    // locations too. Off unless HIP_EP_TENSOR_DUMP_DIR is set, so normal builds
+    // keep their IR unchanged.
+    if (::hip::compiler::tensorDumpRequestedAtCompile())
+      funcOp.walk([&](mlir::Operation *onnxOp) {
+        if (!onnxOp->getName().getStringRef().starts_with("onnx."))
+          return;
+        auto outputs = onnxOp->getAttrOfType<mlir::ArrayAttr>("node.outputs");
+        if (!outputs || outputs.size() != onnxOp->getNumResults() ||
+            outputs.empty())
+          return;
+        mlir::SmallVector<mlir::Location> resultLocs;
+        resultLocs.reserve(outputs.size());
+        for (mlir::Attribute output : outputs) {
+          auto name = mlir::dyn_cast<mlir::StringAttr>(output);
+          if (!name || name.getValue().empty())
+            return; // A partial list would misnumber the results.
+          resultLocs.push_back(mlir::NameLoc::get(name, onnxOp->getLoc()));
+        }
+        if (resultLocs.size() == 1)
+          onnxOp->setLoc(resultLocs.front());
+        else
+          onnxOp->setLoc(mlir::FusedLoc::get(onnxOp->getContext(), resultLocs));
+      });
     // Pre-lowering ONNX rewrites that must run BEFORE constants become
     // hip.constant carriers:
     //   * Gather(Shape(x), const_idx) -> tensor.from_elements(tensor.dim),

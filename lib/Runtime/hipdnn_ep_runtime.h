@@ -2378,6 +2378,19 @@ int32_t hipdnn_ep_readback_i32(RuntimeState *state, const void *device_scalar);
 void hipdnn_ep_readback_scalar(RuntimeState *state, void *host_dst,
                                const void *device_scalar, int64_t num_bytes);
 
+// hip.dump_tensor: snapshot one strided device tensor on the state's stream and
+// write it under HIP_EP_TENSOR_DUMP_DIR (see docs/design/tensor-dumps.md).
+// `data` points at the first logical element. `shape` and `strides` (in
+// elements) have `rank` entries. Returns 0 on success or when the directory is
+// unset, and a negative code otherwise. Failures also set the device error
+// flag. Emitted only by artifacts compiled with HIP_EP_TENSOR_DUMP_DIR set.
+int hipdnn_ep_dump_tensor(RuntimeState *state, const void *data, int64_t rank,
+                          const int64_t *shape, const int64_t *strides,
+                          int64_t elem_bytes, const char *dtype,
+                          const char *onnx_name, const char *provenance,
+                          const char *kernel_kind, const char *kernel_id,
+                          const char *stage, int64_t tensor_index);
+
 // ONNX Size wrapper (dynamic-shape path only).
 //
 // Static-shape Size ops are folded into arith.constant at OnnxToHip time

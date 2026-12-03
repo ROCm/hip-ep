@@ -5361,6 +5361,24 @@ void ReadbackScalarOp::getEffects(
 }
 
 //===----------------------------------------------------------------------===//
+// DumpTensorOp: ins(ctx, tensor), no results
+//===----------------------------------------------------------------------===//
+
+// Reads the snapshotted tensor, and writes the default resource so the
+// observer is neither erased as dead code nor moved across the op that
+// produces or consumes the snapshot.
+void DumpTensorOp::getEffects(
+    SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>>
+        &effects) {
+  if (isa<MemRefType>(getTensor().getType()))
+    effects.emplace_back(MemoryEffects::Read::get(),
+                         &getOperation()->getOpOperand(1),
+                         SideEffects::DefaultResource::get());
+  effects.emplace_back(MemoryEffects::Write::get(),
+                       SideEffects::DefaultResource::get());
+}
+
+//===----------------------------------------------------------------------===//
 // SizeOp: ins(x), outs(y)
 //===----------------------------------------------------------------------===//
 

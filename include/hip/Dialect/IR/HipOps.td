@@ -6692,6 +6692,43 @@ def Hip_ReadbackScalarOp : Hip_Op<"readback_scalar",
   }];
 }
 
+// hip.dump_tensor : observe one tensor for the tensor-dump instrumentation
+// (HIP_EP_TENSOR_DUMP_DIR at compile time). It has no results and never
+// writes the tensor. Its Write effect on the default resource keeps it from
+// being erased as dead code or reordered across the producer and consumer
+// of the snapshot. Inserted by hip-insert-tensor-dumps, lowered to a
+// synchronized device-to-host copy plus a file write.
+def Hip_DumpTensorOp : Hip_Op<"dump_tensor",
+    [DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
+  let summary = "Snapshot one tensor to the tensor-dump directory";
+  let description = [{
+    Copies `tensor` on the stream of `ctx` and writes it to the tensor-dump
+    directory with its metadata. `stage` is "input" (before the kernel) or
+    "output" (after it); `kernel_kind` is "RMT" for rocMLIR dispatches or
+    "CUSTOM" for hand-written kernels; `onnx_name` and `provenance` describe
+    the source value (see docs/design/tensor-dumps.md).
+
+    The tensor is only read. Before bufferization it is a tensor value, and
+    after it a memref, possibly strided. The lowering passes the runtime the
+    offset, sizes and strides, so the snapshot is in logical row-major order.
+  }];
+
+  let arguments = (ins
+    Hip_ContextType:$ctx,
+    Hip_TensorOrMemRef:$tensor,
+    StrAttr:$stage,
+    StrAttr:$kernel_kind,
+    StrAttr:$kernel_id,
+    I64Attr:$tensor_index,
+    StrAttr:$onnx_name,
+    StrAttr:$provenance
+  );
+
+  let assemblyFormat = [{
+    `(` $ctx `,` $tensor `:` type($tensor) `)` attr-dict
+  }];
+}
+
 def Hip_QuantizeLinearOp : Hip_DpsOp_AutoReifyInfer<"quantize_linear"> {
   let summary = "ONNX QuantizeLinear";
   let description = [{

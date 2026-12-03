@@ -102,6 +102,38 @@ struct HipReadbackBufferizableModel
   }
 };
 
+// Bufferization model for hip.dump_tensor. The op only reads its tensor and
+// has no result, so it neither aliases nor writes. Bufferizing it means
+// rewriting the operand to the tensor's memref buffer in place.
+struct HipDumpTensorBufferizableModel
+    : public bufferization::BufferizableOpInterface::ExternalModel<
+          HipDumpTensorBufferizableModel, DumpTensorOp> {
+  bool bufferizesToMemoryRead(Operation *, OpOperand &,
+                              const bufferization::AnalysisState &) const {
+    return true;
+  }
+  bool bufferizesToMemoryWrite(Operation *, OpOperand &,
+                               const bufferization::AnalysisState &) const {
+    return false;
+  }
+  bufferization::AliasingValueList
+  getAliasingValues(Operation *, OpOperand &,
+                    const bufferization::AnalysisState &) const {
+    return {};
+  }
+  LogicalResult bufferize(Operation *op, RewriterBase &rewriter,
+                          const bufferization::BufferizationOptions &options,
+                          bufferization::BufferizationState &state) const {
+    auto dump = cast<DumpTensorOp>(op);
+    FailureOr<Value> buffer =
+        getBuffer(rewriter, dump.getTensor(), options, state);
+    if (failed(buffer))
+      return failure();
+    rewriter.modifyOpInPlace(op, [&] { op->getOpOperand(1).set(*buffer); });
+    return success();
+  }
+};
+
 inline void
 registerHipBufferizableOpInterfaceModels(DialectRegistry &registry) {
   registry.addExtension(+[](MLIRContext *ctx, HipDialect *) {
@@ -109,6 +141,7 @@ registerHipBufferizableOpInterfaceModels(DialectRegistry &registry) {
         *ctx);
     ReadbackScalarOp::attachInterface<
         HipReadbackBufferizableModel<ReadbackScalarOp>>(*ctx);
+    DumpTensorOp::attachInterface<HipDumpTensorBufferizableModel>(*ctx);
     ConvOp::attachInterface<HipDstBufferizableModel<ConvOp>>(*ctx);
     ConvTransposeOp::attachInterface<HipDstBufferizableModel<ConvTransposeOp>>(
         *ctx);
