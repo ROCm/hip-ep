@@ -128,6 +128,8 @@ registerHipBufferizableOpInterfaceModels(DialectRegistry &registry) {
     MiopenSoftmaxOp::attachInterface<HipDstBufferizableModel<MiopenSoftmaxOp>>(
         *ctx);
     TransposeOp::attachInterface<HipDstBufferizableModel<TransposeOp>>(*ctx);
+    ReverseOp::attachInterface<HipDstBufferizableModel<ReverseOp>>(*ctx);
+    ConcatOp::attachInterface<HipDstBufferizableModel<ConcatOp>>(*ctx);
     GatherOp::attachInterface<HipDstBufferizableModel<GatherOp>>(*ctx);
     GatherElementsOp::attachInterface<
         HipDstBufferizableModel<GatherElementsOp>>(*ctx);
@@ -148,6 +150,8 @@ registerHipBufferizableOpInterfaceModels(DialectRegistry &registry) {
         *ctx);
     LlamaOgaQsaGqaOp::attachInterface<
         HipDstBufferizableModel<LlamaOgaQsaGqaOp>>(*ctx);
+    PagedAttentionOp::attachInterface<
+        HipDstBufferizableModel<PagedAttentionOp>>(*ctx);
     CastOp::attachInterface<HipDstBufferizableModel<CastOp>>(*ctx);
     SigmoidOp::attachInterface<HipDstBufferizableModel<SigmoidOp>>(*ctx);
     TanhOp::attachInterface<HipDstBufferizableModel<TanhOp>>(*ctx);
@@ -205,6 +209,8 @@ registerHipBufferizableOpInterfaceModels(DialectRegistry &registry) {
         HipDstBufferizableModel<DequantizeLinearOp>>(*ctx);
     CausalConvWithStateOp::attachInterface<
         HipDstBufferizableModel<CausalConvWithStateOp>>(*ctx);
+    VarlenCausalConvWithStateOp::attachInterface<
+        HipDstBufferizableModel<VarlenCausalConvWithStateOp>>(*ctx);
     NGramHashMappingOp::attachInterface<
         HipDstBufferizableModel<NGramHashMappingOp>>(*ctx);
     HipDNNGraphOp::attachInterface<HipDstBufferizableModel<HipDNNGraphOp>>(

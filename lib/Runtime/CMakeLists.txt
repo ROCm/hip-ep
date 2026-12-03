@@ -343,6 +343,7 @@ if(NOT BUILD_MOCK_RUNTIME)
     compile_to_bitcode(real/qsa_gqa.cpp runtime_qsa_gqa.bc)
     compile_to_bitcode(real/qwen_qsa_gqa.cpp runtime_qwen_qsa_gqa.bc)
     compile_to_bitcode(real/llama_qsa_gqa.cpp runtime_llama_qsa_gqa.bc)
+    compile_to_bitcode(real/paged_attention.cpp runtime_paged_attention.bc)
     compile_to_bitcode(real/cast.cpp runtime_cast.bc)
     compile_to_bitcode(real/range.cpp runtime_range.bc)
     compile_to_bitcode(real/gather.cpp runtime_gather.bc)
@@ -457,6 +458,7 @@ if(NOT BUILD_MOCK_RUNTIME)
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_qsa_gqa.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_qwen_qsa_gqa.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_llama_qsa_gqa.bc
+        ${CMAKE_CURRENT_BINARY_DIR}/runtime_paged_attention.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_cast.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_range.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_gather.bc

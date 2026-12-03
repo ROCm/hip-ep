@@ -61,11 +61,14 @@ set_target_properties(hipep_backend PROPERTIES
   VISIBILITY_INLINES_HIDDEN ON
   INSTALL_RPATH "\$ORIGIN"
   INSTALL_RPATH_USE_LINK_PATH FALSE)
-target_link_options(hipep_backend PRIVATE
-  "LINKER:--exclude-libs,ALL" "LINKER:-Bsymbolic"
-  "LINKER:--version-script=${CMAKE_CURRENT_SOURCE_DIR}/exports.map")
-set_property(TARGET hipep_backend APPEND PROPERTY LINK_DEPENDS
-  "${CMAKE_CURRENT_SOURCE_DIR}/exports.map")
+# On Windows HIPEP_BACKEND_API's dllexport is the export list.
+if(NOT WIN32)
+  target_link_options(hipep_backend PRIVATE
+    "LINKER:--exclude-libs,ALL" "LINKER:-Bsymbolic"
+    "LINKER:--version-script=${CMAKE_CURRENT_SOURCE_DIR}/exports.map")
+  set_property(TARGET hipep_backend APPEND PROPERTY LINK_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/exports.map")
+endif()
 
 install(TARGETS hipep_backend LIBRARY DESTINATION lib)
 install(FILES include/hipep_backend.h DESTINATION include)
