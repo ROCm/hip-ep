@@ -22,7 +22,10 @@
 // one fixed may decide others. A
 // product of two unknowns a rule makes is an unknown of its own until its
 // factors are numbers. What is left free is what the request makes: the
-// inputs' symbols.
+// inputs' symbols. One size is taken from how llama.cpp builds its graphs
+// rather than derived: a count of the states a step keeps per token, which
+// it makes min(tokens, slots), is the step's tokens where the capture saw
+// the two equal (StepStates).
 //
 //===----------------------------------------------------------------------===//
 
@@ -121,6 +124,23 @@ struct AtLeast {
   SmallVector<Product, 2> big;
   SmallVector<Product, 2> small;
 };
+
+/// Whether `value` lies in memory kept across steps (a cache, a recurrent
+/// state): an entry argument the module says is state. Its size is what it
+/// was made to hold, not what a request makes, so a view that read it to its
+/// end - a reserved graph's window over the whole cache - says nothing of the
+/// request.
+bool isKept(Value value) {
+  auto argument = dyn_cast_or_null<BlockArgument>(getStorageRoot(value));
+  if (!argument)
+    return false;
+  auto function =
+      dyn_cast<func::FuncOp>(argument.getOwner()->getParentOp());
+  auto kind = function ? function.getArgAttrOfType<StringAttr>(
+                             argument.getArgNumber(), "ggml.io_kind")
+                       : StringAttr();
+  return kind && kind.getValue() == "state";
+}
 
 /// The GGML slot each SSA operand of `op` fills.
 ///
@@ -259,6 +279,10 @@ private:
   /// Fixes the inputs `op`'s operands carry, at what the capture saw.
   bool fixInputsOf(Operation *op);
 
+  /// Makes each count of states kept per token still undecided the step's
+  /// tokens where the capture saw it so (stepStates).
+  void adoptStepTokens();
+
   /// Gives what is still not affine the numbers the capture saw, inferring,
   /// or says what it is.
   LogicalResult finish();
@@ -303,6 +327,26 @@ private:
   DenseMap<Operation *, unsigned> ordinals;
   DenseMap<Value, Derived> derived;
   std::vector<AtLeast> bounds;
+  /// A view's count of the states a step keeps, one per token of its last:
+  /// llama.cpp's rollback snapshots - a gated delta rule's states, a
+  /// convolution's windows - of which it writes min(tokens, slots). Nothing
+  /// in the graph says which the number it recorded is; equal to the step's
+  /// tokens in the capture, and fewer than the slots, it is taken to be
+  /// them. (As many as the slots, it is the slots: the views of all of them
+  /// reach their ends, which says so.) Rebuilt each round.
+  struct StepStates {
+    Operation *op;
+    Expr count;
+    int64_t captured;
+    int64_t slots;
+    /// The extent of the source it steps along, the tokens among its terms.
+    Expr extent;
+    /// Where it begins, and what that is in the step's tokens.
+    std::optional<std::pair<Expr, Expr>> start;
+    /// A window's width: a number its builder chose (a convolution's).
+    std::optional<Expr> width;
+  };
+  std::vector<StepStates> stepStates;
   /// The first operation a round could not derive, and why.
   Operation *stuck = nullptr;
   std::string stuckReason;
@@ -592,6 +636,7 @@ LogicalResult Symbolizer::learnSymbolValues() {
 LogicalResult Symbolizer::deriveAll() {
   derived.clear();
   bounds.clear();
+  stepStates.clear();
   solver->clearPending();
   stuck = nullptr;
   stuckReason.clear();
@@ -852,6 +897,40 @@ LogicalResult Symbolizer::equate(Operation *op, ArrayRef<Product> lhs,
     contradiction = reason;
   }
   return failure();
+}
+
+void Symbolizer::adoptStepTokens() {
+  const SmallVector<StringRef> inputs = solver->getFree(Origin::Input);
+  for (const StepStates &states : stepStates) {
+    if (states.captured >= states.slots)
+      continue;
+    const Expr count = solver->resolve(states.count);
+    if (isConstant(count) || llvm::any_of(count.terms, [&](const auto &term) {
+          return llvm::is_contained(inputs, term.first);
+        }))
+      continue;
+    // The step's tokens: the input's extent the source's grows with, one
+    // only.
+    SmallVector<StringRef, 1> tokens;
+    for (const auto &[name, coefficient] :
+         solver->resolve(states.extent).terms)
+      if (llvm::is_contained(inputs, name) &&
+          solver->valueOf(name) == states.captured &&
+          !llvm::is_contained(tokens, name))
+        tokens.push_back(name);
+    if (tokens.size() != 1 ||
+        failed(equate(states.op, {Product{count}},
+                      {Product{symbol(tokens.front())}})))
+      continue;
+    if (states.start)
+      (void)equate(states.op, {Product{states.start->first}},
+                   {Product{states.start->second}});
+    if (states.width)
+      for (const auto &[name, coefficient] :
+           solver->resolve(*states.width).terms)
+        if (!llvm::is_contained(inputs, name))
+          (void)solver->fix(name);
+  }
 }
 
 bool Symbolizer::fixInputsOf(Operation *op) {
@@ -1142,8 +1221,9 @@ Symbolizer::walkAlong(Operation *op, const Derived &source,
     if (arithmetic.hasFailure())
       return std::nullopt;
     // A view that reached its source's end in the capture reaches it at
-    // every size.
+    // every size, unless the source is kept memory.
     if (group.coordinate + *spanOf(group) == group.extent &&
+        !isKept(op->getOperand(0)) &&
         failed(equate(op, {Product{end}}, {whole})))
       return std::nullopt;
     bounds.push_back({{Product{start}}, {}});
@@ -1153,6 +1233,67 @@ Symbolizer::walkAlong(Operation *op, const Derived &source,
     bounds.push_back({{Product{length[a.dimension]}}, {}});
   if (arithmetic.hasFailure())
     return std::nullopt;
+
+  // A count of the states a step keeps (StepStates), and of the slots they
+  // go to: a gated delta rule's, one snapshot further along its result per
+  // dimension step, or a convolution's windows - a dimension stepping by one
+  // position along the source dimension another does - set as rows of
+  // slots, chosen from as many.
+  const auto slotsOf = [&](const Along &a) -> std::optional<int64_t> {
+    if (auto rule = op->getOperand(0).getDefiningOp<GatedDeltaNetOp>()) {
+      std::optional<SmallVector<int64_t, kGgmlRank>> value =
+          getObservedExtents(rule.getValue());
+      if (rule.getStateSnapshotCount() > 1 && value && a.target == 1 &&
+          strides[a.dimension] == step[1] * (*value)[0] * (*value)[3])
+        return rule.getStateSnapshotCount();
+      return std::nullopt;
+    }
+    if (a.dimension != 1 || a.positions != 1 ||
+        llvm::none_of(along, [&](const Along &other) {
+          return other.dimension == 0 && other.target == a.target &&
+                 other.positions == 1;
+        }))
+      return std::nullopt;
+    // The windows as rows, through what only lays them out.
+    Value rows = op->getResult(0);
+    while (rows.hasOneUse() &&
+           isa<PermuteOp, ContOp, ReshapeOp>(*rows.getUsers().begin()))
+      rows = rows.getUsers().begin()->getResult(0);
+    for (Operation *user : rows.getUsers()) {
+      auto setRows = dyn_cast<SetRowsOp>(user);
+      auto chosen =
+          setRows ? setRows.getIndices().getDefiningOp<ViewOp>() : ViewOp();
+      if (!chosen || setRows.getUpdates() != rows)
+        continue;
+      if (std::optional<SmallVector<int64_t, kGgmlRank>> slots =
+              getObservedExtents(chosen.getOperand()))
+        return (*slots)[0];
+    }
+    return std::nullopt;
+  };
+  for (const Along &a : along) {
+    std::optional<int64_t> slots;
+    if (isConstant(length[a.dimension]) || !(slots = slotsOf(a)))
+      continue;
+    StepStates states{op, length[a.dimension], extents[a.dimension], *slots,
+                      source.shape[a.target]};
+    if (a.dimension == 1 && alongOf(0) != along.end())
+      states.width = length[0];
+    // A gated delta rule's begin after its attention's rows, so many states
+    // on.
+    if (auto rule = op->getOperand(0).getDefiningOp<GatedDeltaNetOp>()) {
+      const Shape &value = derived.find(rule.getValue())->second.shape;
+      Arithmetic local = arithmetic;
+      local.clearFailure();
+      const Expr attention = local.multiply(value[2], value[3]);
+      for (const auto &[member, start] : starts)
+        if (member == a.target && !local.hasFailure())
+          states.start = std::make_pair(
+              start, local.add(attention, constant(coordinate[member] -
+                                                   at(attention))));
+    }
+    stepStates.push_back(std::move(states));
+  }
 
   // Its strides: a walking dimension's the source dimension's, times the
   // positions it steps by; one of one element steps nowhere and its stride is
@@ -1264,7 +1405,7 @@ Symbolizer::walkFlat(Operation *op, const Derived &source,
 
   // Of a source whose elements lie in order, the run is its elements from
   // its start to its last: one that reached the source's end in the capture
-  // reaches it at every size.
+  // reaches it at every size, unless the source is kept memory.
   bool dense = true;
   int64_t expected = typeSize;
   for (unsigned k = 0; k < kGgmlRank; ++k) {
@@ -1290,7 +1431,8 @@ Symbolizer::walkFlat(Operation *op, const Derived &source,
     bounds.push_back({{Product{result.walk.extents[d]}}, {}});
   }
   Product whole(source.shape.begin(), source.shape.end());
-  if (reach == expected / typeSize && failed(equate(op, end, {whole})))
+  if (reach == expected / typeSize && !isKept(op->getOperand(0)) &&
+      failed(equate(op, end, {whole})))
     return result;
   bounds.push_back({{Product{start}}, {}});
   bounds.push_back({{whole}, SmallVector<Product, 2>(end.begin(), end.end())});
@@ -1832,6 +1974,12 @@ LogicalResult Symbolizer::run() {
       return function.emitOpError() << "extents do not settle";
     if (failed(deriveAll()))
       return failure();
+    if (solver->takeChanged())
+      continue;
+    adoptStepTokens();
+    if (contradicted)
+      return contradicted->emitOpError()
+             << "cannot hold what the capture saw: " << contradiction;
     if (solver->takeChanged())
       continue;
     if (solver->pin(Origin::Start, /*zeroOnly=*/true,

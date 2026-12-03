@@ -28,6 +28,7 @@
 #include "hip/Dialect/Ggml/Transforms/StateDonation.h"
 #include "hip/Frontend/Ggml/CaptureGraph.h"
 #include "hip/Frontend/Ggml/CapturedGraph.h"
+#include "hip/Frontend/Ggml/GgmlTensor.h"
 #include "hip/Frontend/Ggml/Error.h"
 #include "hip/Frontend/Ggml/GgmlEmitter.h"
 #include "hip/Frontend/Ggml/SplitGraph.h"
@@ -383,8 +384,15 @@ capture::SymbolSpec deriveSymbols(const capture::SplitDescription &description,
         description.tensors[static_cast<size_t>(t)];
     if (x.op != "NONE" || isModelMemory[static_cast<size_t>(t)])
       continue;
+    // An extent of one is one - a broadcast, or the one row a decode step
+    // has, the two alike in a capture - except an index list's: rows,
+    // positions, cells, which count whatever they count and never broadcast
+    // (the one row of logits a prompt asks for).
+    const std::optional<std::string> type = hip::ggml::typeName(x.type);
+    const bool indices = type && (*type == "i32" || *type == "i64");
     for (int d = 0; d < 4; ++d)
-      if (x.ne[static_cast<size_t>(d)] > 1) {
+      if (x.ne[static_cast<size_t>(d)] > 1 ||
+          (indices && d == 0 && x.ne[0] == 1)) {
         guesses.push_back({t, d, "g" + std::to_string(guesses.size())});
         guessBounds[guesses.back().symbol] = kUnbounded;
       }
