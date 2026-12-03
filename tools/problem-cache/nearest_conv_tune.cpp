@@ -45,6 +45,9 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <sys/xattr.h>
+#endif
 #endif
 
 namespace mlir {
@@ -83,6 +86,35 @@ std::string trimCopy(std::string s) {
   return s;
 }
 
+// Every number read from a problem or a solution string is held to this range.
+// The products taken from them (a batch times two output extents, channels
+// times the kernel's size, a dilation times the kernel's extent) would
+// otherwise overflow int64_t, which is undefined, from a key that is only text.
+// The bound is above 2^32, so a value too large for a table dimension is still
+// told apart from one that fits, and it clamps rather than fails, so a
+// nonsensical key stays a key that matches nothing.
+constexpr int64_t kMaxParsedNumber = int64_t{1} << 40;
+
+int64_t clampParsed(int64_t value) {
+  return std::clamp(value, -kMaxParsedNumber, kMaxParsedNumber);
+}
+
+// a * b without overflow: a product beyond int64_t saturates.
+int64_t saturatingMul(int64_t a, int64_t b) {
+  if (a == 0 || b == 0)
+    return 0;
+  const bool negative = (a < 0) != (b < 0);
+  const uint64_t ua =
+      a < 0 ? uint64_t{0} - static_cast<uint64_t>(a) : static_cast<uint64_t>(a);
+  const uint64_t ub =
+      b < 0 ? uint64_t{0} - static_cast<uint64_t>(b) : static_cast<uint64_t>(b);
+  if (ua > static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) / ub)
+    return negative ? std::numeric_limits<int64_t>::min()
+                    : std::numeric_limits<int64_t>::max();
+  const int64_t product = static_cast<int64_t>(ua * ub);
+  return negative ? -product : product;
+}
+
 std::optional<int64_t> parseFlag(std::string_view s, std::string_view flag) {
   auto pos = s.find(flag);
   if (pos == std::string_view::npos)
@@ -98,7 +130,7 @@ std::optional<int64_t> parseFlag(std::string_view s, std::string_view flag) {
     int64_t value = std::stoll(std::string(s.substr(pos)), &consumed);
     if (consumed == 0)
       return std::nullopt;
-    return value;
+    return clampParsed(value);
   } catch (...) {
     return std::nullopt;
   }
@@ -207,7 +239,11 @@ std::optional<ConvFields> parseConvProblem(std::string key) {
 
 int64_t outDim(int64_t in, int64_t pad, int64_t ksz, int64_t stride,
                int64_t dil) {
-  const int64_t eff = dil * (ksz - 1) + 1;
+  // The extent is capped far below the point where it matters: past 2^41 the
+  // kernel is wider than any input, and the output extent is then below one
+  // either way.
+  const int64_t eff =
+      std::min(saturatingMul(dil, ksz - 1), kMaxParsedNumber * 2) + 1;
   return (in + 2 * pad - eff) / std::max<int64_t>(stride, 1) + 1;
 }
 
@@ -220,8 +256,11 @@ GemmShape gemmShape(const ConvFields &problem) {
   GemmShape shape;
   // One group is one implicit GEMM: M is the output channels of that group.
   shape.m = std::max<int64_t>(problem.k / groups, 1);
-  shape.n = std::max<int64_t>(problem.n * ho * wo, 1);
-  shape.k = std::max<int64_t>((problem.c / groups) * problem.y * problem.x, 1);
+  shape.n =
+      std::max<int64_t>(saturatingMul(saturatingMul(problem.n, ho), wo), 1);
+  shape.k = std::max<int64_t>(
+      saturatingMul(saturatingMul(problem.c / groups, problem.y), problem.x),
+      1);
   return shape;
 }
 
@@ -354,7 +393,7 @@ bool parseIntList(std::string_view text, std::vector<int64_t> &out) {
       int64_t value = std::stoll(std::string(text.substr(i)), &consumed);
       if (consumed == 0)
         return !out.empty();
-      out.push_back(value);
+      out.push_back(clampParsed(value));
       i += consumed;
       if (i < text.size() && text[i] == ',')
         ++i;
@@ -380,6 +419,9 @@ bool parsePositional(std::string_view solution, std::string_view prefix,
   size_t i = 1;
   while (i < rest.size() &&
          std::isdigit(static_cast<unsigned char>(rest[i])) != 0) {
+    // Seven digits is far past any version, and keeps the number in an int.
+    if (i > 7)
+      return false;
     version = version * 10 + (rest[i] - '0');
     ++i;
   }
@@ -1779,6 +1821,37 @@ private:
 };
 #endif
 
+#ifndef _WIN32
+// Whether a file has an access ACL beyond its mode bits (a named user or group,
+// or a mask). The group bits of its mode then show the ACL's mask, not what the
+// owning group may do: a file whose group is denied but whose mask is r-- reads
+// as 0640. Put on a file without that ACL, the same mode would grant the
+// owning group that read. Anything that cannot be told counts as an ACL, so
+// the answer errs on the side of keeping the table private. Give either a
+// \p path or, with a null path, a \p fd.
+bool hasExtendedAcl(const char *path, int fd) {
+#if defined(__linux__)
+  const char *name = "system.posix_acl_access";
+  const ssize_t size = path ? ::getxattr(path, name, nullptr, 0)
+                            : ::fgetxattr(fd, name, nullptr, 0);
+  if (size >= 0)
+    return true;
+  // No such attribute, or a file system without ACLs: nothing beyond the mode.
+  return errno != ENODATA && errno != ENOTSUP && errno != EOPNOTSUPP;
+#elif defined(__APPLE__)
+  // Extended ACLs there are entries of their own; the mode bits keep their
+  // meaning, and dropping the entries only narrows access.
+  (void)path;
+  (void)fd;
+  return false;
+#else
+  (void)path;
+  (void)fd;
+  return true;
+#endif
+}
+#endif
+
 // Creates \p path, which must not exist yet, writes \p text to it and flushes
 // it to the disk, so that a crash after the rename cannot leave an empty or
 // partial table in its place. \p exists is set when the name was taken. On any
@@ -1869,11 +1942,14 @@ bool writeNewFile(const std::filesystem::path &path, std::string_view text,
   // mode is applied only once the group is the old one: the group bits of the
   // old mode were meant for that group, and on the file's other group (say
   // one the caller has left, so that fchown is refused) they would expose the
-  // table to people who never had access to it. The file then stays 0600.
+  // table to people who never had access to it. The file then stays 0600. Nor
+  // is it applied to a file that has inherited an ACL from its directory: the
+  // group bits are then the mask, which would let the directory's named users
+  // and groups in.
   const bool groupRestored =
       groupId &&
       ::fchown(fd, static_cast<uid_t>(-1), static_cast<gid_t>(*groupId)) == 0;
-  if (finalPerms && groupRestored)
+  if (finalPerms && groupRestored && !hasExtendedAcl(nullptr, fd))
     (void)::fchmod(fd, static_cast<mode_t>(*finalPerms) & 0777);
 #endif
   if (!sync()) {
@@ -2014,6 +2090,12 @@ bool updateProblemCacheJsonFile(const std::string &path,
     const fs::file_status old = fs::status(target, ec);
     if (!ec)
       oldPerms = old.permissions();
+#ifndef _WIN32
+    // The mode of a file with an ACL is not a mode the new file can have: see
+    // hasExtendedAcl. Such a table is replaced by an owner-only one.
+    if (hasExtendedAcl(target.c_str(), -1))
+      oldPerms.reset();
+#endif
   }
   static std::atomic<unsigned> counter{0};
   constexpr int kMaxNameAttempts = 100;
