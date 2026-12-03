@@ -39,7 +39,8 @@ int wrap_dynamic_sparse_attention(
   if (!state || !query || (!packed && (!key || !value)) || !past_key ||
       !past_value || !selected_counts || !seqlens_k || !output ||
       !present_key || !present_value) {
-    fprintf(stderr, "wrap_dynamic_sparse_attention: null required argument\n");
+    fprintf(stderr,
+            "error: wrap_dynamic_sparse_attention: null required argument\n");
     return -1;
   }
   const int64_t kv_width = kv_num_heads * head_size;
@@ -47,7 +48,8 @@ int wrap_dynamic_sparse_attention(
                   key_width != kv_width || value_batch != batch ||
                   value_seq_len != seq_len || value_width != kv_width)) {
     fprintf(stderr,
-            "wrap_dynamic_sparse_attention: key [%lld, %lld, %lld] and value "
+            "error: wrap_dynamic_sparse_attention: key [%lld, %lld, %lld] and "
+            "value "
             "[%lld, %lld, %lld] must both be [B=%lld, S=%lld, %lld]\n",
             (long long)key_batch, (long long)key_seq_len, (long long)key_width,
             (long long)value_batch, (long long)value_seq_len,
@@ -58,54 +60,58 @@ int wrap_dynamic_sparse_attention(
   if (past_key_batch != batch || past_key_heads != kv_num_heads ||
       past_value_batch != batch || past_value_heads != kv_num_heads ||
       past_value_capacity != capacity) {
-    fprintf(stderr,
-            "wrap_dynamic_sparse_attention: past_key [%lld, %lld, %lld] and "
-            "past_value [%lld, %lld, %lld] must both be [B=%lld, "
-            "kv_num_heads=%lld, capacity]\n",
-            (long long)past_key_batch, (long long)past_key_heads,
-            (long long)capacity, (long long)past_value_batch,
-            (long long)past_value_heads, (long long)past_value_capacity,
-            (long long)batch, (long long)kv_num_heads);
+    fprintf(
+        stderr,
+        "error: wrap_dynamic_sparse_attention: past_key [%lld, %lld, %lld] and "
+        "past_value [%lld, %lld, %lld] must both be [B=%lld, "
+        "kv_num_heads=%lld, capacity]\n",
+        (long long)past_key_batch, (long long)past_key_heads,
+        (long long)capacity, (long long)past_value_batch,
+        (long long)past_value_heads, (long long)past_value_capacity,
+        (long long)batch, (long long)kv_num_heads);
     return -1;
   }
   if (present_key_capacity != capacity || present_value_capacity != capacity) {
-    fprintf(stderr,
-            "wrap_dynamic_sparse_attention: present capacity (%lld, %lld) "
-            "must equal past capacity %lld\n",
-            (long long)present_key_capacity, (long long)present_value_capacity,
-            (long long)capacity);
+    fprintf(
+        stderr,
+        "error: wrap_dynamic_sparse_attention: present capacity (%lld, %lld) "
+        "must equal past capacity %lld\n",
+        (long long)present_key_capacity, (long long)present_value_capacity,
+        (long long)capacity);
     return -1;
   }
   if (past_key_head_size != head_size || past_value_head_size != head_size ||
       present_key_head_size != head_size ||
       present_value_head_size != head_size) {
-    fprintf(stderr,
-            "wrap_dynamic_sparse_attention: cache head sizes (%lld, %lld, "
-            "%lld, %lld) must equal query head size %lld\n",
-            (long long)past_key_head_size, (long long)past_value_head_size,
-            (long long)present_key_head_size,
-            (long long)present_value_head_size, (long long)head_size);
+    fprintf(
+        stderr,
+        "error: wrap_dynamic_sparse_attention: cache head sizes (%lld, %lld, "
+        "%lld, %lld) must equal query head size %lld\n",
+        (long long)past_key_head_size, (long long)past_value_head_size,
+        (long long)present_key_head_size, (long long)present_value_head_size,
+        (long long)head_size);
     return -1;
   }
   if (indices_rows != batch * seq_len || counts_rows != batch * seq_len ||
       seqlens_len != batch) {
-    fprintf(stderr,
-            "wrap_dynamic_sparse_attention: selected_indices rows %lld and "
-            "selected_counts rows %lld must be B*S=%lld, seqlens_k length "
-            "%lld must be B=%lld\n",
-            (long long)indices_rows, (long long)counts_rows,
-            (long long)(batch * seq_len), (long long)seqlens_len,
-            (long long)batch);
+    fprintf(
+        stderr,
+        "error: wrap_dynamic_sparse_attention: selected_indices rows %lld and "
+        "selected_counts rows %lld must be B*S=%lld, seqlens_k length "
+        "%lld must be B=%lld\n",
+        (long long)indices_rows, (long long)counts_rows,
+        (long long)(batch * seq_len), (long long)seqlens_len, (long long)batch);
     return -1;
   }
   if (gate && (gate_batch != batch || gate_seq_len != seq_len ||
                gate_width != num_heads * head_size)) {
-    fprintf(stderr,
-            "wrap_dynamic_sparse_attention: gate [%lld, %lld, %lld] must be "
-            "[B=%lld, S=%lld, %lld]\n",
-            (long long)gate_batch, (long long)gate_seq_len,
-            (long long)gate_width, (long long)batch, (long long)seq_len,
-            (long long)(num_heads * head_size));
+    fprintf(
+        stderr,
+        "error: wrap_dynamic_sparse_attention: gate [%lld, %lld, %lld] must be "
+        "[B=%lld, S=%lld, %lld]\n",
+        (long long)gate_batch, (long long)gate_seq_len, (long long)gate_width,
+        (long long)batch, (long long)seq_len,
+        (long long)(num_heads * head_size));
     return -1;
   }
 
@@ -121,7 +127,8 @@ int wrap_dynamic_sparse_attention(
         position_batch != batch || position_seq_len != seq_len ||
         cos_rows != sin_rows || cos_width != half || sin_width != half) {
       fprintf(stderr,
-              "wrap_dynamic_sparse_attention: prologue needs q/k norm weights "
+              "error: wrap_dynamic_sparse_attention: prologue needs q/k norm "
+              "weights "
               "[%lld] (got %lld, %lld), position_ids [3, B=%lld, S=%lld] (got "
               "[%lld, %lld, %lld]) and cos/sin [rows, %lld] (got [%lld, %lld], "
               "[%lld, %lld])\n",
@@ -150,7 +157,7 @@ int wrap_dynamic_sparse_attention(
 
   void *stream = hipdnn_ep_state_get_stream(state);
   if (!stream) {
-    fprintf(stderr, "wrap_dynamic_sparse_attention: null stream\n");
+    fprintf(stderr, "error: wrap_dynamic_sparse_attention: null stream\n");
     return -1;
   }
 
@@ -159,8 +166,9 @@ int wrap_dynamic_sparse_attention(
     if (!hipdnn_ep_read_past_sequence_length(
             state, stream, past_sequence_length, &pair.past_len) ||
         pair.past_len < 0) {
-      fprintf(stderr, "wrap_dynamic_sparse_attention: failed to read the "
-                      "paired past_sequence_length\n");
+      fprintf(stderr,
+              "error: wrap_dynamic_sparse_attention: failed to read the "
+              "paired past_sequence_length\n");
       return -1;
     }
     pair.gqa_policy = state->gqa_autotune_policy;
@@ -199,7 +207,7 @@ int wrap_dynamic_sparse_attention(
   if (ws_bytes > 0) {
     if (hipdnn_ep_state_ensure_workspace(state, ws_bytes) != 0) {
       fprintf(stderr,
-              "wrap_dynamic_sparse_attention: workspace of %zu bytes "
+              "error: wrap_dynamic_sparse_attention: workspace of %zu bytes "
               "unavailable\n",
               ws_bytes);
       return -1;
@@ -216,10 +224,11 @@ int wrap_dynamic_sparse_attention(
       num_heads, kv_num_heads, head_size, capacity, max_selected, scale,
       pair_ptr);
   if (rc != 0) {
-    fprintf(stderr,
-            "wrap_dynamic_sparse_attention: hip_dynamic_sparse_attention "
-            "failed (%d)\n",
-            rc);
+    fprintf(
+        stderr,
+        "error: wrap_dynamic_sparse_attention: hip_dynamic_sparse_attention "
+        "failed (%d)\n",
+        rc);
     return -1;
   }
   return 0;

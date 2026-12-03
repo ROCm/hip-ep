@@ -60,7 +60,8 @@ wrap_instance_normalization(RuntimeState *state, void *input, void *scale,
   int hip_dtype = hipdnn_ep_to_hip_dtype_instance_norm(data_type);
   if (hip_dtype < 0) {
     fprintf(stderr,
-            "[REAL] wrap_instance_normalization: unsupported data_type=%lld\n",
+            "error: [REAL] wrap_instance_normalization: unsupported "
+            "data_type=%lld\n",
             (long long)data_type);
     return -1;
   }

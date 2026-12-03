@@ -54,7 +54,7 @@ int wrap_reduce_l2(RuntimeState *state, void *data, void *axes, void *output,
   if (axes_num_elements == 0 && noop_with_empty_axes == 1) {
     if (data_num_elements != output_num_elements) {
       fprintf(stderr,
-              "[REAL] wrap_reduce_l2: noop path shape mismatch "
+              "error: [REAL] wrap_reduce_l2: noop path shape mismatch "
               "data_num_elements=%lld output_num_elements=%lld\n",
               (long long)data_num_elements, (long long)output_num_elements);
       return -1;
@@ -62,10 +62,11 @@ int wrap_reduce_l2(RuntimeState *state, void *data, void *axes, void *output,
     void *stream = hipdnn_ep_state_get_stream(state);
     int64_t element_size_bytes = hipdnn_ep_datatype_size(data_type);
     if (element_size_bytes < 0) {
-      fprintf(stderr,
-              "[REAL] wrap_reduce_l2: unsupported data_type=%lld for noop "
-              "memcpy\n",
-              (long long)data_type);
+      fprintf(
+          stderr,
+          "error: [REAL] wrap_reduce_l2: unsupported data_type=%lld for noop "
+          "memcpy\n",
+          (long long)data_type);
       return -1;
     }
     int64_t total_bytes = output_num_elements * element_size_bytes;
@@ -83,7 +84,7 @@ int wrap_reduce_l2(RuntimeState *state, void *data, void *axes, void *output,
   int hip_dtype = hipdnn_to_hip_dtype_l2(data_type);
   if (hip_dtype < 0) {
     fprintf(stderr,
-            "[REAL] wrap_reduce_l2: unsupported data_type=%s(%lld) "
+            "error: [REAL] wrap_reduce_l2: unsupported data_type=%s(%lld) "
             "(supported: f16, f32)\n",
             hipdnn_ep_datatype_name(data_type), (long long)data_type);
     return -1;

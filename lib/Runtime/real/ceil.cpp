@@ -45,7 +45,7 @@ int wrap_ceil(RuntimeState *state, void *input, void *output,
   int hip_dtype = ceil_hipdnn_to_hip_dtype(data_type);
   if (hip_dtype < 0) {
     fprintf(stderr,
-            "[REAL] wrap_ceil: unsupported data_type=%s(%lld) "
+            "error: [REAL] wrap_ceil: unsupported data_type=%s(%lld) "
             "(supported: f16, f32)\n",
             hipdnn_ep_datatype_name(data_type), (long long)data_type);
     return -1;

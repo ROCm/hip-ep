@@ -50,7 +50,7 @@ int wrap_cos(RuntimeState *state, void *input, void *output,
   int hip_dtype = cos_hipdnn_to_hip_dtype(data_type);
   if (hip_dtype < 0) {
     fprintf(stderr,
-            "[REAL] wrap_cos: unsupported data_type=%s(%lld) "
+            "error: [REAL] wrap_cos: unsupported data_type=%s(%lld) "
             "(supported: f16, f32)\n",
             hipdnn_ep_datatype_name(data_type), (long long)data_type);
     return -1;

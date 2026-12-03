@@ -47,7 +47,7 @@ int wrap_sigmoid(RuntimeState *state, void *input, void *output,
   int hip_dtype = sigmoid_hipdnn_to_hip_dtype(data_type);
   if (hip_dtype < 0) {
     fprintf(stderr,
-            "[REAL] wrap_sigmoid: unsupported data_type=%s(%lld) "
+            "error: [REAL] wrap_sigmoid: unsupported data_type=%s(%lld) "
             "(supported: f16, f32, bf16)\n",
             hipdnn_ep_datatype_name(data_type), (long long)data_type);
     return -1;

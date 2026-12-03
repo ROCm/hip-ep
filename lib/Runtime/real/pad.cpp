@@ -79,12 +79,13 @@ int wrap_pad(RuntimeState *state, void *data, void *pads, void *constant_value,
     return -1;
   }
   if (data_rank <= 0) {
-    fprintf(stderr, "[REAL] wrap_pad: invalid data_rank=%lld\n",
+    fprintf(stderr, "error: [REAL] wrap_pad: invalid data_rank=%lld\n",
             (long long)data_rank);
     return -1;
   }
   if (data_rank != output_rank) {
-    fprintf(stderr, "[REAL] wrap_pad: data_rank(%lld) != output_rank(%lld)\n",
+    fprintf(stderr,
+            "error: [REAL] wrap_pad: data_rank(%lld) != output_rank(%lld)\n",
             (long long)data_rank, (long long)output_rank);
     return -1;
   }
@@ -101,7 +102,8 @@ int wrap_pad(RuntimeState *state, void *data, void *pads, void *constant_value,
     return -1;
   }
   if (pads_num_elements <= 0) {
-    fprintf(stderr, "[REAL] wrap_pad: pads_num_elements=%lld must be > 0\n",
+    fprintf(stderr,
+            "error: [REAL] wrap_pad: pads_num_elements=%lld must be > 0\n",
             (long long)pads_num_elements);
     return -1;
   }
@@ -109,14 +111,15 @@ int wrap_pad(RuntimeState *state, void *data, void *pads, void *constant_value,
   int hip_dtype = pad_hipdnn_to_hip_dtype(data_type);
   if (hip_dtype < 0) {
     fprintf(stderr,
-            "[REAL] wrap_pad: unsupported data_type=%s(%lld) "
+            "error: [REAL] wrap_pad: unsupported data_type=%s(%lld) "
             "(supported: f16, f32, i32, i64)\n",
             hipdnn_ep_datatype_name(data_type), (long long)data_type);
     return -1;
   }
   int element_size = static_cast<int>(hipdnn_ep_datatype_size(data_type));
   if (element_size <= 0) {
-    fprintf(stderr, "[REAL] wrap_pad: bad element size for data_type=%lld\n",
+    fprintf(stderr,
+            "error: [REAL] wrap_pad: bad element size for data_type=%lld\n",
             (long long)data_type);
     return -1;
   }
@@ -132,7 +135,7 @@ int wrap_pad(RuntimeState *state, void *data, void *pads, void *constant_value,
                                   pads_num_elements * sizeof(int64_t),
                                   hipMemcpyDeviceToHost, hip_stream);
   if (err != hipSuccess) {
-    fprintf(stderr, "[REAL] wrap_pad: pads D2H failed: %s\n",
+    fprintf(stderr, "error: [REAL] wrap_pad: pads D2H failed: %s\n",
             hipGetErrorString(err));
     return -1;
   }
@@ -144,7 +147,7 @@ int wrap_pad(RuntimeState *state, void *data, void *pads, void *constant_value,
                          axes_num_elements * sizeof(int64_t),
                          hipMemcpyDeviceToHost, hip_stream);
     if (err != hipSuccess) {
-      fprintf(stderr, "[REAL] wrap_pad: axes D2H failed: %s\n",
+      fprintf(stderr, "error: [REAL] wrap_pad: axes D2H failed: %s\n",
               hipGetErrorString(err));
       return -1;
     }
@@ -158,7 +161,7 @@ int wrap_pad(RuntimeState *state, void *data, void *pads, void *constant_value,
     err = hipMemcpyAsync(cv_buf, constant_value, element_size,
                          hipMemcpyDeviceToHost, hip_stream);
     if (err != hipSuccess) {
-      fprintf(stderr, "[REAL] wrap_pad: constant_value D2H failed: %s\n",
+      fprintf(stderr, "error: [REAL] wrap_pad: constant_value D2H failed: %s\n",
               hipGetErrorString(err));
       return -1;
     }
@@ -167,7 +170,8 @@ int wrap_pad(RuntimeState *state, void *data, void *pads, void *constant_value,
 
   err = hipStreamSynchronize(hip_stream);
   if (err != hipSuccess) {
-    fprintf(stderr, "[REAL] wrap_pad: stream sync after D2H failed: %s\n",
+    fprintf(stderr,
+            "error: [REAL] wrap_pad: stream sync after D2H failed: %s\n",
             hipGetErrorString(err));
     return -1;
   }
@@ -180,7 +184,7 @@ int wrap_pad(RuntimeState *state, void *data, void *pads, void *constant_value,
       axes_host.empty() ? data_rank : static_cast<int64_t>(axes_host.size());
   if (pads_num_elements != 2 * num_axes_padded) {
     fprintf(stderr,
-            "[REAL] wrap_pad: pads length(%lld) != 2 * num_axes(%lld)\n",
+            "error: [REAL] wrap_pad: pads length(%lld) != 2 * num_axes(%lld)\n",
             (long long)pads_num_elements, (long long)num_axes_padded);
     return -1;
   }
@@ -189,7 +193,8 @@ int wrap_pad(RuntimeState *state, void *data, void *pads, void *constant_value,
     if (axis < 0)
       axis += data_rank;
     if (axis < 0 || axis >= data_rank) {
-      fprintf(stderr, "[REAL] wrap_pad: axis=%lld out of range [0, %lld)\n",
+      fprintf(stderr,
+              "error: [REAL] wrap_pad: axis=%lld out of range [0, %lld)\n",
               (long long)axis, (long long)data_rank);
       return -1;
     }
@@ -228,7 +233,7 @@ int wrap_pad_static(RuntimeState *state, void *data, void *output,
       state);
 
   if (!state || !data_shape || !output_shape || !lower_pads || rank <= 0) {
-    fprintf(stderr, "[REAL] wrap_pad_static: invalid arguments\n");
+    fprintf(stderr, "error: [REAL] wrap_pad_static: invalid arguments\n");
     return -1;
   }
   int64_t out_num_elements = 1, data_num_elements = 1;
@@ -245,7 +250,7 @@ int wrap_pad_static(RuntimeState *state, void *data, void *output,
   int hip_dtype = pad_hipdnn_to_hip_dtype(data_type);
   if (hip_dtype < 0) {
     fprintf(stderr,
-            "[REAL] wrap_pad_static: unsupported data_type=%s(%lld) "
+            "error: [REAL] wrap_pad_static: unsupported data_type=%s(%lld) "
             "(supported: f16, f32, i32, i64)\n",
             hipdnn_ep_datatype_name(data_type), (long long)data_type);
     return -1;

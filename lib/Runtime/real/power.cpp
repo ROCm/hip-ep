@@ -95,7 +95,7 @@ int wrap_power(RuntimeState *state, void *input, void *output,
       },
       state);
   if (!state || !input || !output) {
-    fprintf(stderr, "wrap_power: null argument\n");
+    fprintf(stderr, "error: wrap_power: null argument\n");
     return -1;
   }
 
@@ -125,7 +125,7 @@ int wrap_pow(RuntimeState *state, void *input, void *output,
       },
       state);
   if (!state || !input || !output) {
-    fprintf(stderr, "[REAL] wrap_pow: null argument\n");
+    fprintf(stderr, "error: [REAL] wrap_pow: null argument\n");
     return -1;
   }
 
@@ -144,7 +144,7 @@ int wrap_pow(RuntimeState *state, void *input, void *output,
     hip_dtype = HIP_DTYPE_FLOAT64;
     break;
   default:
-    fprintf(stderr, "[REAL] wrap_pow: unsupported data_type %lld (%s)\n",
+    fprintf(stderr, "error: [REAL] wrap_pow: unsupported data_type %lld (%s)\n",
             (long long)data_type, hipdnn_ep_datatype_name(data_type));
     return -1;
   }
@@ -158,7 +158,8 @@ int wrap_pow(RuntimeState *state, void *input, void *output,
   int result =
       hip_pow(stream, input, output, num_elements, hip_dtype, exponent);
   if (result != 0) {
-    fprintf(stderr, "[REAL] wrap_pow: kernel launch failed (%d)\n", result);
+    fprintf(stderr, "error: [REAL] wrap_pow: kernel launch failed (%d)\n",
+            result);
     return -1;
   }
 

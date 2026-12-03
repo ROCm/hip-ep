@@ -464,7 +464,7 @@ int wrap_hipblasLtMatmul(RuntimeState *state, int op_state_slot, const void *A,
       },
       state);
   if (!state || !A || !B || !output) {
-    fprintf(stderr, "Invalid arguments to wrap_hipblasLtMatmul\n");
+    fprintf(stderr, "error: Invalid arguments to wrap_hipblasLtMatmul\n");
     return -1;
   }
 
@@ -474,12 +474,12 @@ int wrap_hipblasLtMatmul(RuntimeState *state, int op_state_slot, const void *A,
       static_cast<hipStream_t>(hipdnn_ep_state_get_stream(state));
 
   if (!handle || !stream) {
-    fprintf(stderr, "wrap_hipblasLtMatmul: null handle or stream\n");
+    fprintf(stderr, "error: wrap_hipblasLtMatmul: null handle or stream\n");
     return -1;
   }
 
   if (elem_size != 2 && elem_size != 4) {
-    fprintf(stderr, "wrap_hipblasLtMatmul: unsupported elem_size %lld\n",
+    fprintf(stderr, "error: wrap_hipblasLtMatmul: unsupported elem_size %lld\n",
             (long long)elem_size);
     return -1;
   }
@@ -510,7 +510,8 @@ int wrap_hipblasLtMatmul(RuntimeState *state, int op_state_slot, const void *A,
 
   MatmulState *ms = MatmulState::get_op_state(state, op_state_slot);
   if (!ms || !ms->table) {
-    fprintf(stderr, "wrap_hipblasLtMatmul: missing op-state for slot %d\n",
+    fprintf(stderr,
+            "error: wrap_hipblasLtMatmul: missing op-state for slot %d\n",
             op_state_slot);
     return -1;
   }
@@ -520,7 +521,7 @@ int wrap_hipblasLtMatmul(RuntimeState *state, int op_state_slot, const void *A,
   MatmulCacheEntry *cached = queryOrCreateMatmul(*ms->table, handle, key);
   if (!cached) {
     fprintf(stderr,
-            "wrap_hipblasLtMatmul: failed to create/find cached "
+            "error: wrap_hipblasLtMatmul: failed to create/find cached "
             "descriptors for M=%lld N=%lld K=%lld batch=%lld\n",
             (long long)M, (long long)N, (long long)K, (long long)batch_count);
     return -1;
@@ -578,7 +579,8 @@ int wrap_hipblasLtMatmul(RuntimeState *state, int op_state_slot, const void *A,
                       algo_ptr, call_ws_ptr, call_ws_size, stream);
 
   if (st != HIPBLAS_STATUS_SUCCESS) {
-    fprintf(stderr, "wrap_hipblasLtMatmul: hipblasLtMatmul failed (%d)\n", st);
+    fprintf(stderr,
+            "error: wrap_hipblasLtMatmul: hipblasLtMatmul failed (%d)\n", st);
     return -1;
   }
 
@@ -590,7 +592,7 @@ int wrap_matmul_i32(RuntimeState *state, const void *A, const void *B,
                     void *output, int64_t M, int64_t N, int64_t K,
                     int64_t batch_count, int64_t b_batch_stride) {
   if (!state || !A || !B || !output) {
-    fprintf(stderr, "wrap_matmul_i32: null argument\n");
+    fprintf(stderr, "error: wrap_matmul_i32: null argument\n");
     return -1;
   }
   void *stream = hipdnn_ep_state_get_stream(state);

@@ -65,8 +65,9 @@ bool copyToHost(void *dst, const void *src, size_t bytes, hipStream_t stream,
   // with `invalid argument`.
   hipError_t err = hipMemcpyAsync(dst, src, bytes, hipMemcpyDefault, stream);
   if (err != hipSuccess) {
-    fprintf(stderr, "[REAL] wrap_non_max_suppression: %s D2H failed: %s\n",
-            what, hipGetErrorString(err));
+    fprintf(stderr,
+            "error: [REAL] wrap_non_max_suppression: %s D2H failed: %s\n", what,
+            hipGetErrorString(err));
     return false;
   }
   return true;
@@ -97,7 +98,8 @@ int wrap_non_max_suppression(
     return -1;
   }
   if (num_batches < 0 || num_classes < 0 || num_boxes < 0 || capacity < 0) {
-    fprintf(stderr, "[REAL] wrap_non_max_suppression: negative extent\n");
+    fprintf(stderr,
+            "error: [REAL] wrap_non_max_suppression: negative extent\n");
     return -1;
   }
 
@@ -128,7 +130,7 @@ int wrap_non_max_suppression(
     return -1;
   hipError_t err = hipStreamSynchronize(stream);
   if (err != hipSuccess) {
-    fprintf(stderr, "[REAL] wrap_non_max_suppression: sync failed: %s\n",
+    fprintf(stderr, "error: [REAL] wrap_non_max_suppression: sync failed: %s\n",
             hipGetErrorString(err));
     return -1;
   }
@@ -179,7 +181,7 @@ int wrap_non_max_suppression(
   int64_t total = static_cast<int64_t>(triples.size() / 3);
   if (total > capacity) {
     fprintf(stderr,
-            "[REAL] wrap_non_max_suppression: %lld selections exceed "
+            "error: [REAL] wrap_non_max_suppression: %lld selections exceed "
             "capacity %lld\n",
             (long long)total, (long long)capacity);
     return -1;
@@ -192,23 +194,25 @@ int wrap_non_max_suppression(
                          triples.size() * sizeof(int64_t),
                          hipMemcpyHostToDevice, stream);
     if (err != hipSuccess) {
-      fprintf(stderr,
-              "[REAL] wrap_non_max_suppression: selected H2D failed: %s\n",
-              hipGetErrorString(err));
+      fprintf(
+          stderr,
+          "error: [REAL] wrap_non_max_suppression: selected H2D failed: %s\n",
+          hipGetErrorString(err));
       return -1;
     }
   }
   err = hipMemcpyAsync(count_ptr, &hostCount, sizeof(int32_t),
                        hipMemcpyHostToDevice, stream);
   if (err != hipSuccess) {
-    fprintf(stderr, "[REAL] wrap_non_max_suppression: count H2D failed: %s\n",
+    fprintf(stderr,
+            "error: [REAL] wrap_non_max_suppression: count H2D failed: %s\n",
             hipGetErrorString(err));
     return -1;
   }
   // The host staging buffers die on return.
   err = hipStreamSynchronize(stream);
   if (err != hipSuccess) {
-    fprintf(stderr, "[REAL] wrap_non_max_suppression: sync failed: %s\n",
+    fprintf(stderr, "error: [REAL] wrap_non_max_suppression: sync failed: %s\n",
             hipGetErrorString(err));
     return -1;
   }

@@ -67,7 +67,7 @@ int wrap_expand(RuntimeState *state, void *input, void *shape, void *output,
   int hip_dtype = expand_hipdnn_to_hip_dtype(data_type);
   if (hip_dtype < 0) {
     fprintf(stderr,
-            "[REAL] wrap_expand: unsupported data_type=%s(%lld) "
+            "error: [REAL] wrap_expand: unsupported data_type=%s(%lld) "
             "(supported element sizes: 1, 2, 4, 8 bytes)\n",
             hipdnn_ep_datatype_name(data_type), (long long)data_type);
     return -1;

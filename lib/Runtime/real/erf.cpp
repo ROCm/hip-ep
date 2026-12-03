@@ -49,7 +49,7 @@ int wrap_erf(RuntimeState *state, void *input, void *output,
   int hip_dtype = erf_hipdnn_to_hip_dtype(data_type);
   if (hip_dtype < 0) {
     fprintf(stderr,
-            "[REAL] wrap_erf: unsupported data_type=%s(%lld) "
+            "error: [REAL] wrap_erf: unsupported data_type=%s(%lld) "
             "(supported: f16, bf16, f32, f64)\n",
             hipdnn_ep_datatype_name(data_type), (long long)data_type);
     return -1;

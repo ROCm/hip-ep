@@ -64,7 +64,7 @@ int wrap_less(RuntimeState *state, void *a, void *b, void *output, int64_t a_n,
   int hip_dtype = less_hipdnn_to_hip_dtype(data_type);
   if (hip_dtype < 0) {
     fprintf(stderr,
-            "[REAL] wrap_less: unsupported input data_type=%s(%lld) "
+            "error: [REAL] wrap_less: unsupported input data_type=%s(%lld) "
             "(supported: f16, f32, i32, i64)\n",
             hipdnn_ep_datatype_name(data_type), (long long)data_type);
     return -1;
@@ -86,7 +86,8 @@ int wrap_less(RuntimeState *state, void *a, void *b, void *output, int64_t a_n,
     const size_t needed = per_side * static_cast<size_t>((!lhs_eq_out ? 1 : 0) +
                                                          (!rhs_eq_out ? 1 : 0));
     if (hipdnn_ep_state_ensure_workspace(state, needed) != 0) {
-      fprintf(stderr, "[REAL] wrap_less: workspace ensure failed (%zu bytes)\n",
+      fprintf(stderr,
+              "error: [REAL] wrap_less: workspace ensure failed (%zu bytes)\n",
               needed);
       return -1;
     }
@@ -98,7 +99,8 @@ int wrap_less(RuntimeState *state, void *a, void *b, void *output, int64_t a_n,
       const int64_t in_a[4] = {a_n, a_c, a_h, a_w};
       int rc = hip_expand(stream, a, ws_byte, in_a, 4, out_shape, 4, hip_dtype);
       if (rc != 0) {
-        fprintf(stderr, "[REAL] wrap_less: hip_expand(a) failed (%d)\n", rc);
+        fprintf(stderr, "error: [REAL] wrap_less: hip_expand(a) failed (%d)\n",
+                rc);
         return -1;
       }
       a_use = ws_byte;
@@ -108,7 +110,8 @@ int wrap_less(RuntimeState *state, void *a, void *b, void *output, int64_t a_n,
       const int64_t in_b[4] = {b_n, b_c, b_h, b_w};
       int rc = hip_expand(stream, b, ws_byte, in_b, 4, out_shape, 4, hip_dtype);
       if (rc != 0) {
-        fprintf(stderr, "[REAL] wrap_less: hip_expand(b) failed (%d)\n", rc);
+        fprintf(stderr, "error: [REAL] wrap_less: hip_expand(b) failed (%d)\n",
+                rc);
         return -1;
       }
       b_use = ws_byte;

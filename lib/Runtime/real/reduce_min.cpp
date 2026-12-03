@@ -65,7 +65,8 @@ int wrap_reduce_min(RuntimeState *state, void *data, void *axes, void *output,
     int64_t element_size_bytes = hipdnn_ep_datatype_size(data_type);
     if (element_size_bytes < 0) {
       fprintf(stderr,
-              "[REAL] wrap_reduce_min: unsupported data_type=%lld for noop\n",
+              "error: [REAL] wrap_reduce_min: unsupported data_type=%lld for "
+              "noop\n",
               (long long)data_type);
       return -1;
     }
@@ -78,7 +79,7 @@ int wrap_reduce_min(RuntimeState *state, void *data, void *axes, void *output,
                        static_cast<hipStream_t>(stream));
     if (err != hipSuccess) {
       fprintf(stderr,
-              "[REAL] wrap_reduce_min: noop hipMemcpyAsync failed: %s\n",
+              "error: [REAL] wrap_reduce_min: noop hipMemcpyAsync failed: %s\n",
               hipGetErrorString(err));
       return -1;
     }
@@ -88,7 +89,7 @@ int wrap_reduce_min(RuntimeState *state, void *data, void *axes, void *output,
   int hip_dtype = reduce_min_hipdnn_to_hip_dtype(data_type);
   if (hip_dtype < 0) {
     fprintf(stderr,
-            "[REAL] wrap_reduce_min: unsupported data_type=%s(%lld) "
+            "error: [REAL] wrap_reduce_min: unsupported data_type=%s(%lld) "
             "(supported: f32, f16, i32, i64)\n",
             hipdnn_ep_datatype_name(data_type), (long long)data_type);
     return -1;

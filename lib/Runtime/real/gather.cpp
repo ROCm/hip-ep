@@ -17,6 +17,11 @@ int wrap_gather(RuntimeState *state, void *data, void *indices, void *output,
                 int64_t axis_size, int64_t inner_size,
                 int64_t element_size_bytes,
                 int64_t indices_element_size_bytes) {
+  // debug
+  fprintf(stderr, "wrap_gather\n");
+  // hipdnn_ep_runtime_error(state,"wrap_gather");
+  // return -1;
+  // end debug
   OP_PROFILE(
       "gather",
       [&] {
@@ -70,10 +75,11 @@ int wrap_gather_from_file(RuntimeState *state, int64_t constant_index,
   if (!state || !output || axis != 0 ||
       data_num_elements != axis_size * inner_size ||
       output_num_elements != indices_num_elements * inner_size) {
-    fprintf(stderr,
-            "[REAL] wrap_gather_from_file: constant %lld does not match an "
-            "axis-0 gather of a disk-resident table\n",
-            (long long)constant_index);
+    fprintf(
+        stderr,
+        "error: [REAL] wrap_gather_from_file: constant %lld does not match an "
+        "axis-0 gather of a disk-resident table\n",
+        (long long)constant_index);
     return -1;
   }
   return hipdnn_ep_disk_constant_gather_rows(

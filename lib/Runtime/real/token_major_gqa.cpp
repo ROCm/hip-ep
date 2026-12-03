@@ -34,7 +34,8 @@ int wrap_token_major_gqa(RuntimeState *state, const float *query,
   return flagFailure(state, [&]() -> int {
     if (!state || !query || !keyCache || !valueCache || !mask || !output ||
         (writtenRows == nullptr) != (writtenRowCount == 0)) {
-      std::fprintf(stderr, "wrap_token_major_gqa: null required argument\n");
+      std::fprintf(stderr,
+                   "error: wrap_token_major_gqa: null required argument\n");
       return -1;
     }
     if (batchCount <= 0 || queryTokens <= 0 || queryHeads <= 0 ||
@@ -43,13 +44,14 @@ int wrap_token_major_gqa(RuntimeState *state, const float *query,
         queryHeads % kvHeads != 0 ||
         (maskBatchCount != 1 && maskBatchCount != batchCount) ||
         !std::isfinite(scale) || scale <= 0.0f) {
-      std::fprintf(stderr, "wrap_token_major_gqa: invalid shape or scale\n");
+      std::fprintf(stderr,
+                   "error: wrap_token_major_gqa: invalid shape or scale\n");
       return -1;
     }
     if (queryTokens != maskQueryTokens || queryTokens != outputQueryTokens) {
       std::fprintf(
           stderr,
-          "wrap_token_major_gqa: query, mask, and output sequence "
+          "error: wrap_token_major_gqa: query, mask, and output sequence "
           "dimensions must match (query=%lld, mask=%lld, output=%lld)\n",
           static_cast<long long>(queryTokens),
           static_cast<long long>(maskQueryTokens),
@@ -59,7 +61,7 @@ int wrap_token_major_gqa(RuntimeState *state, const float *query,
 
     void *stream = hipdnn_ep_state_get_stream(state);
     if (!stream) {
-      std::fprintf(stderr, "wrap_token_major_gqa: null HIP stream\n");
+      std::fprintf(stderr, "error: wrap_token_major_gqa: null HIP stream\n");
       return -1;
     }
 
@@ -72,14 +74,14 @@ int wrap_token_major_gqa(RuntimeState *state, const float *query,
     if (scratchBytes > 0) {
       if (hipdnn_ep_state_ensure_workspace(state, scratchBytes) != 0) {
         std::fprintf(stderr,
-                     "wrap_token_major_gqa: cannot allocate %zu scratch "
+                     "error: wrap_token_major_gqa: cannot allocate %zu scratch "
                      "bytes\n",
                      scratchBytes);
         return -1;
       }
       scratch = hipdnn_ep_state_get_workspace(state);
       if (!scratch) {
-        std::fprintf(stderr, "wrap_token_major_gqa: allocated "
+        std::fprintf(stderr, "error: wrap_token_major_gqa: allocated "
                              "scratch is null\n");
         return -1;
       }

@@ -60,17 +60,19 @@ HIPDNN_EP_RT_EXPORT int wrap_group_norm(RuntimeState *state, void *input,
   if (groups <= 0 || c % groups != 0 ||
       (channels_last != 0 && channels_last != 1) ||
       (activation != 0 && activation != 1)) {
-    fprintf(stderr,
-            "[REAL] wrap_group_norm: invalid groups=%lld channels_last=%lld "
-            "activation=%lld c=%lld\n",
-            (long long)groups, (long long)channels_last, (long long)activation,
-            (long long)c);
+    fprintf(
+        stderr,
+        "error: [REAL] wrap_group_norm: invalid groups=%lld channels_last=%lld "
+        "activation=%lld c=%lld\n",
+        (long long)groups, (long long)channels_last, (long long)activation,
+        (long long)c);
     return -1;
   }
 
   int hip_dtype = hipdnn_ep_to_hip_dtype_group_norm(data_type);
   if (hip_dtype < 0) {
-    fprintf(stderr, "[REAL] wrap_group_norm: unsupported data_type=%lld\n",
+    fprintf(stderr,
+            "error: [REAL] wrap_group_norm: unsupported data_type=%lld\n",
             (long long)data_type);
     return -1;
   }
