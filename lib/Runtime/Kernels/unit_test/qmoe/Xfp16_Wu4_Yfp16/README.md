@@ -22,7 +22,10 @@ zero-sum case. The explicit shape matrix round-robins decode, short bursts,
 and prefill around the default fused cutoff (1/2/8/9/17/33 tokens); tiers
 thin only that geometry. Projection/expert/top-k families are
 (H,I,E,k)=(128,128,8,1), (256,128,8,2), (128,256,16,4),
-(256,256,16,8), with 288 categorical cases per tier. Skewed/tied prefill tests empty experts and both
+(256,256,16,8), with 288 categorical cases per tier. Every tier then adds
+eight (H,E,k)=(256,512,10) cases, I=128 and 1024, balanced and tied
+routing, 1 and 9 tokens: routing over more than 256 experts and both
+single-token FC2 block sizes. Skewed/tied prefill tests empty experts and both
 small and big row tiles. Custom shapes require all six geometry arguments,
 32-aligned projection sizes and block-size divisibility. Unknown, duplicate,
 incomplete or unsupported arguments fail with exit 2.
