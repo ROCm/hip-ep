@@ -97,25 +97,12 @@ func.func @decline_zero_points(%ctx: !hip.context, %a: tensor<1x8x320xf16>,
 }
 
 // -----
+
 // CHECK-LABEL: func.func @decline_row_offset
 // CHECK: hip.matmul_nbits(
 // CHECK-SAME: row_offset = 8 : i64
 // CHECK: hip.hyper_connection_pre_mix
 // CHECK-NOT: hip.matmul_nbits_hc_pre_mix
-func.func @decline_row_offset
-// CHECK-SAME: (%[[CTX:.*]]: !hip.context, %[[A:.*]]: tensor<?x?x320xf16>, %[[B:.*]]: tensor<10248x10x16xui8>, %[[S:.*]]: tensor<10248x10xf16>, %[[X:.*]]: tensor<?x?x10240xf16>)
-// CHECK-NOT: hip.matmul_nbits(
-// CHECK-NOT: hip.hyper_connection_pre_mix
-// CHECK: %[[Y:.*]] = hip.matmul_nbits_hc_pre_mix(%[[CTX]]) ins(%[[A]], %[[B]], %[[S]], %[[X]] : tensor<?x?x320xf16>, tensor<10248x10x16xui8>, tensor<10248x10xf16>, tensor<?x?x10240xf16>) outs(%{{.*}} : tensor<?x?x2560xf16>)
-// CHECK-SAME: K = 320 : i64
-// CHECK-SAME: N = 10240 : i64
-// CHECK-SAME: bits = 4 : i64
-// CHECK-SAME: block_size = 32 : i64
-// CHECK-SAME: branches = 4 : i64
-// CHECK-SAME: hidden = 2560 : i64
-// CHECK-SAME: reduction_scale = 2.500000e-01 : f32
-// CHECK-NOT: hip.matmul_nbits(
-// CHECK: return %[[Y]], %{{.*}}, %{{.*}} :
 func.func @decline_row_offset(%ctx: !hip.context, %a: tensor<?x?x320xf16>,
                         %b: tensor<10248x10x16xui8>, %s: tensor<10248x10xf16>,
                         %x: tensor<?x?x10240xf16>)
