@@ -143,8 +143,11 @@ what it views, depth first), then the node -, and the library checks it;
    and which outputs may be written into an input's memory (a cache updated
    in place, which `ProveStateDonation.cpp` proves from the graph).
 3. **Run**: the bitcode is JIT-loaded as the execution provider loads its
-   models (`LlvmIrJit`: the runtime's bitcode linked in, the kernel library
-   found beside `libhipep_backend.so`), and run
+   models, the kernel library found beside `libhipep_backend.so` - but the
+   runtime's bitcode compiled once in the process, and each code in a
+   JITDylib of its own linking against it
+   (`LlvmIrJit::createSharingRuntime`: a code's load is its own bitcode's
+   compile, not the runtime's again), and run
    through the artifact ABI (`inference_init`, `inference_compute`, the output
    allocator) on the split's tensors where ggml put them - inputs read in
    place, outputs written to their tensors' memory (first to a buffer of the
