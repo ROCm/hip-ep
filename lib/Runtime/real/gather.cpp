@@ -17,11 +17,6 @@ int wrap_gather(RuntimeState *state, void *data, void *indices, void *output,
                 int64_t axis_size, int64_t inner_size,
                 int64_t element_size_bytes,
                 int64_t indices_element_size_bytes) {
-  // debug
-  fprintf(stderr, "wrap_gather\n");
-  // hipdnn_ep_runtime_error(state,"wrap_gather");
-  // return -1;
-  // end debug
   OP_PROFILE(
       "gather",
       [&] {
