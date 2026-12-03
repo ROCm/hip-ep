@@ -166,6 +166,8 @@ Each domain is partitioned into:
 - fully static allocations, whose byte sizes are compile-time constants;
 - dynamic allocations, whose byte sizes depend on runtime SSA values.
 
+Byte sizes use the storage width of the element type (`getStorageBitWidth`): `i1` occupies one byte per element because the runtime ABI and kernels address bools that way, while other sub-byte types keep their packed width.
+
 ### Phase 3: static packing
 
 Static allocations use greedy best-fit gap packing in byte space. Allocations with disjoint
@@ -183,8 +185,8 @@ staticFactor × product(dynamic dimension SSA values)
 
 where `staticFactor` is the element byte width multiplied by all static dimensions. A
 sub-byte element such as `i1` occupies one byte, because the runtime kernels store one
-element per byte. The element width comes from `getElementStorageBytes`, which uses the
-default data layout, so a mask is never sized by its bit count.
+element per byte. The element width comes from `getStorageBitWidth`, so a mask is never
+sized by its bit count.
 
 With `lifetime-only=true`, each allocation forms a group. The pass assigns a
 group to the first slab whose existing groups have no overlapping member

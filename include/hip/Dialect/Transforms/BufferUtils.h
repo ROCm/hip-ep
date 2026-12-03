@@ -39,17 +39,13 @@ inline bool isContiguousRowMajor(ArrayRef<int64_t> shape,
   return true;
 }
 
-/// Bytes one element of \p type occupies in a buffer, from the default data
-/// layout (the one HIP-to-LLVM uses), so the pool, slot reuse and scratch
-/// sizing agree. A sub-byte element such as i1 (or i4) occupies one whole byte:
-/// runtime kernels store one element per byte, so packing the allocation's bits
-/// would let a mask write spill into the next live buffer. Elements of 8 bits
-/// or more keep their natural size (bf16 2, f32 4, index 8).
-int64_t getElementStorageBytes(Type type);
+/// Bits one element occupies in a device buffer. `i1` takes a whole byte: the
+/// runtime ABI and every bool kernel address it one byte per element. Other
+/// sub-byte types (packed quantized data) keep their packed width.
+int64_t getStorageBitWidth(MemRefType type);
 
 /// Byte size for a fully-static memref type; returns 0 when any dim is dynamic.
-/// Element count times getElementStorageBytes: each element is rounded up to
-/// whole bytes, not the allocation's total bit count.
+/// Uses llvm::divideCeil to handle packed sub-byte element types.
 int64_t getStaticByteSize(MemRefType type);
 
 /// Emit arith ops for: llvm::alignTo(value, alignment).
