@@ -23,6 +23,7 @@ add_library(HipDialectIR STATIC
   HipShapeUtilsShapeOps.cpp
   HipTransposeCanonicalize.cpp
   HipTransposeUnitDimCanonicalize.cpp
+  HipTransposeReshapeCanonicalize.cpp
   HipTransposeUtils.cpp
 )
 
