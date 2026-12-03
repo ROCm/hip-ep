@@ -40,16 +40,19 @@ def _rotate_half_nodes(q, d, out):
     ]
 
 
-def _model(dtype, batch, seq, heads, d, layout, table_batch):
+def _model(dtype, batch, seq, heads, d, layout, table_batch, rotary=None, scale=None):
     """x [batch, seq, heads * d] -> q in `layout`; position_ids
     [table_batch, seq] -> freqs = inv_freq x positions -> cos, sin =
     Cos, Sin(Concat(freqs, freqs)) cast to `dtype`; y = q * cos +
-    rotate_half(q) * sin."""
+    rotate_half(q) * sin. With `rotary` < d only the first `rotary` channels
+    of each head rotate and the rest are concatenated back (partial rotary
+    embedding); with `scale` the result is multiplied by it."""
     tp = np_to_onnx_type(dtype)
-    half = d // 2
-    inv_freq = (1.0 / (10000.0 ** (np.arange(0, d, 2, dtype=np.float32) / d))).reshape(
-        1, half, 1
-    )
+    rd = rotary or d
+    half = rd // 2
+    inv_freq = (
+        1.0 / (10000.0 ** (np.arange(0, rd, 2, dtype=np.float32) / rd))
+    ).reshape(1, half, 1)
     inits = [
         numpy_helper.from_array(inv_freq, "inv_freq"),
         numpy_helper.from_array(
@@ -58,7 +61,7 @@ def _model(dtype, batch, seq, heads, d, layout, table_batch):
         numpy_helper.from_array(np.array([1], np.int64), "axis1"),
         numpy_helper.from_array(np.array([0], np.int64), "zero"),
         numpy_helper.from_array(np.array([half], np.int64), "half"),
-        numpy_helper.from_array(np.array([d], np.int64), "dim"),
+        numpy_helper.from_array(np.array([rd], np.int64), "dim"),
         numpy_helper.from_array(np.array([-1], np.int64), "last"),
     ]
     nodes = [
@@ -116,12 +119,29 @@ def _model(dtype, batch, seq, heads, d, layout, table_batch):
         else:
             nodes.append(helper.make_node("Identity", ["q4"], ["q"]))
             out_shape = [batch, seq, heads, d]
-    nodes += _rotate_half_nodes("q", d, "rot")
+    rotated = "q"
+    if rd < d:
+        inits.append(numpy_helper.from_array(np.array([d], np.int64), "full"))
+        nodes += [
+            helper.make_node("Slice", ["q", "zero", "dim", "last"], ["qr"]),
+            helper.make_node("Slice", ["q", "dim", "full", "last"], ["qp"]),
+        ]
+        rotated = "qr"
+    nodes += _rotate_half_nodes(rotated, rd, "rot")
     nodes += [
-        helper.make_node("Mul", ["q", "cos"], ["qc"]),
+        helper.make_node("Mul", [rotated, "cos"], ["qc"]),
         helper.make_node("Mul", ["rot", "sin"], ["rs"]),
-        helper.make_node("Add", ["qc", "rs"], ["y"]),
+        helper.make_node("Add", ["qc", "rs"], ["qe"]),
     ]
+    last = "qe"
+    if rd < d:
+        nodes.append(helper.make_node("Concat", ["qe", "qp"], ["qcat"], axis=-1))
+        last = "qcat"
+    if scale is not None:
+        inits.append(numpy_helper.from_array(np.array(scale, dtype), "scale"))
+        nodes.append(helper.make_node("Mul", [last, "scale"], ["y"]))
+    else:
+        nodes.append(helper.make_node("Identity", [last], ["y"]))
     return make_model_from_nodes(
         nodes,
         [
@@ -236,3 +256,32 @@ class TestRotateHalfRope:
         actual, expected, ir = _run(model_runner, monkeypatch, model, [q, cos, sin])
         assert "hip.rope" not in ir
         compare_outputs(actual, expected, atol=1e-6, rtol=1e-6)
+
+
+class TestPartialRotaryAndScale:
+    """The rotation of the first channels of each head with the rest
+    concatenated back (GPT-NeoX, Phi) is one hip.rope that rotates part of
+    the head, and a scale of a fully rotated q moves onto the tables."""
+
+    @pytest.mark.parametrize("dtype", [np.float32, np.float16])
+    @pytest.mark.parametrize(
+        "layout,heads,d,rotary,scale",
+        [
+            ("bnsh", 4, 32, 16, None),
+            ("bsnh", 2, 64, 16, None),
+            ("bnsh", 4, 32, None, 0.125),
+            ("bsnh", 2, 32, None, 0.5),
+        ],
+        ids=["partial_bnsh", "partial_bsnh", "scaled_bnsh", "scaled_bsnh"],
+    )
+    def test_folded(
+        self, model_runner, monkeypatch, dtype, layout, heads, d, rotary, scale
+    ):
+        batch, seq = 1, 12
+        model = _model(dtype, batch, seq, heads, d, layout, 1, rotary, scale)
+        x = _RNG.uniform(-2.0, 2.0, [batch, seq, heads * d]).astype(dtype)
+        pos = np.arange(5, 5 + seq, dtype=np.int64)[None, :]
+        actual, expected, ir = _run(model_runner, monkeypatch, model, [x, pos])
+        assert "hip.rope" in ir, "the rotary embedding was not recognized"
+        tol = 1e-5 if dtype == np.float32 else 1e-2
+        compare_outputs(actual, expected, atol=tol, rtol=tol)
