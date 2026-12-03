@@ -118,4 +118,38 @@ module {
   // CHECK: llvm.call @wrap_matmul_nbits_hc_pre_mix(%{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %[[HID]], %[[SC]], %{{[^,]*}}, %{{[^)]*}}) :
   // CHECK-SAME: (!llvm.ptr, i32, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr,
   // CHECK-SAME:  i64, i64, i64, i64, i64, i64, i64, i64, i64, f32, !llvm.ptr, !llvm.ptr) -> i32
+
+  // ===== Test 5: row_offset skips whole weight rows =====
+
+  func.func @test_matmul_nbits_row_offset(%ctx: !hip.context,
+                                          %A: memref<1x8x2560xf16, 1>,
+                                          %B: memref<16384x80x16xui8, 1>,
+                                          %scales: memref<1310720xf16, 1>,
+                                          %zp: memref<655360xui8, 1>,
+                                          %bias: memref<16384xf16, 1>,
+                                          %output: memref<1x8x6144xf16, 1>) {
+    hip.matmul_nbits(%ctx) ins(%A, %B, %scales :
+        memref<1x8x2560xf16, 1>, memref<16384x80x16xui8, 1>,
+        memref<1310720xf16, 1>)
+        zero_points(%zp : memref<655360xui8, 1>)
+        bias(%bias : memref<16384xf16, 1>)
+        outs(%output : memref<1x8x6144xf16, 1>)
+        {K = 2560 : i64, N = 6144 : i64, bits = 4 : i64,
+         block_size = 32 : i64, accuracy_level = 4 : i64,
+         zp_elem_size = 1 : i64, row_offset = 10240 : i64}
+    return
+  }
+
+  // 10240 rows of 1280 B (B), 160 B (80 fp16 scales), 40 B (packed zero
+  // points) and 2 B (bias).
+  // CHECK-LABEL: llvm.func @test_matmul_nbits_row_offset
+  // CHECK-DAG: %[[OB:.*]] = llvm.mlir.constant(13107200 : i64) : i64
+  // CHECK-DAG: %[[OS:.*]] = llvm.mlir.constant(1638400 : i64) : i64
+  // CHECK-DAG: %[[OZ:.*]] = llvm.mlir.constant(409600 : i64) : i64
+  // CHECK-DAG: %[[OBIAS:.*]] = llvm.mlir.constant(20480 : i64) : i64
+  // CHECK-DAG: %[[PB:.*]] = llvm.getelementptr inbounds %{{.*}}[%[[OB]]] : (!llvm.ptr, i64) -> !llvm.ptr, i8
+  // CHECK-DAG: %[[PS:.*]] = llvm.getelementptr inbounds %{{.*}}[%[[OS]]] : (!llvm.ptr, i64) -> !llvm.ptr, i8
+  // CHECK-DAG: %[[PZ:.*]] = llvm.getelementptr inbounds %{{.*}}[%[[OZ]]] : (!llvm.ptr, i64) -> !llvm.ptr, i8
+  // CHECK-DAG: %[[PBIAS:.*]] = llvm.getelementptr inbounds %{{.*}}[%[[OBIAS]]] : (!llvm.ptr, i64) -> !llvm.ptr, i8
+  // CHECK: llvm.call @wrap_matmul_nbits(%{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %[[PB]], %[[PS]], %[[PZ]], %{{[^,]*}}, %[[PBIAS]],
 }

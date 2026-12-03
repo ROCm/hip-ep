@@ -45,6 +45,28 @@ struct MatMulNBitsOpLowering : public ConvertOpToLLVMPattern<MatMulNBitsOp> {
     Value outputPtr =
         extractContiguousMemRefPtr(adaptor.getOutput(), rewriter, loc);
 
+    // Skip row_offset whole weight rows; the verifier guarantees static
+    // shapes whose element counts are multiples of B's row count.
+    if (int64_t rowOffset = op.getRowOffset()) {
+      int64_t rows = cast<MemRefType>(op.getB().getType()).getDimSize(0);
+      auto skipRows = [&](Value ptr, Value weight) -> Value {
+        if (!weight)
+          return ptr;
+        auto type = cast<MemRefType>(weight.getType());
+        int64_t rowBytes =
+            type.getNumElements() / rows * type.getElementTypeBitWidth() / 8;
+        return LLVM::GEPOp::create(
+                   rewriter, loc, ptrType, rewriter.getI8Type(), ptr,
+                   ValueRange{createI64Const(rowOffset * rowBytes)},
+                   LLVM::GEPNoWrapFlags::inbounds)
+            .getResult();
+      };
+      BPtr = skipRows(BPtr, op.getB());
+      scalesPtr = skipRows(scalesPtr, op.getScales());
+      zeroPointsPtr = skipRows(zeroPointsPtr, op.getZeroPoints());
+      biasPtr = skipRows(biasPtr, op.getBias());
+    }
+
     auto AType = cast<MemRefType>(op.getA().getType());
     int64_t ARank = AType.getRank();
     int64_t elemSize = AType.getElementType().getIntOrFloatBitWidth() / 8;

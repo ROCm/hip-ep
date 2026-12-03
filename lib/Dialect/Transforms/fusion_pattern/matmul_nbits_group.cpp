@@ -78,7 +78,7 @@ constexpr int64_t kEpilogueSiluMul = 1;
 /// A projection the grouped kernel can serve: int4 weights, symmetric or with
 /// packed uint8 zero points, an fp16 activation and a single tensor result.
 bool isGroupable(mlir::hip::MatMulNBitsOp op) {
-  if (op.getGIdx() || op.getBias())
+  if (op.getGIdx() || op.getBias() || op.getRowOffset() != 0)
     return false;
   if (op.getZeroPoints() && op.getZpElemSize() != 1)
     return false;

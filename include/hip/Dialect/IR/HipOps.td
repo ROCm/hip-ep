@@ -926,6 +926,11 @@ def Hip_MatMulNBitsOp : Hip_DpsOp_WithInfer<"matmul_nbits", "Output", [AttrSized
       g_idx: GPTQ group ordering indices (deprecated)
       bias: output bias vector [N]
 
+    `row_offset` (default 0) uses rows [row_offset, row_offset + N) of B,
+    scales, zero_points and bias, so one weight can serve several GEMMs over
+    disjoint row ranges (see MatMulNBitsSplitSlicedOutput). A nonzero offset
+    needs static weight shapes with at least row_offset + N rows and no g_idx.
+
     Uses destination-passing style: output buffer is provided as argument.
 
     Example:
@@ -953,7 +958,8 @@ def Hip_MatMulNBitsOp : Hip_DpsOp_WithInfer<"matmul_nbits", "Output", [AttrSized
     I64Attr:$block_size,
     I64Attr:$accuracy_level,
     I64Attr:$zp_elem_size,  // zero_points element size: 1=uint8 packed, 2=fp16
-    DefaultValuedAttr<I64Attr, "2">:$scale_elem_size // scales element size in bytes: 2=fp16, 4=fp32
+    DefaultValuedAttr<I64Attr, "2">:$scale_elem_size, // scales element size in bytes: 2=fp16, 4=fp32
+    DefaultValuedAttr<I64Attr, "0">:$row_offset // first weight row used
   );
 
   let assemblyFormat = [{
@@ -965,6 +971,7 @@ def Hip_MatMulNBitsOp : Hip_DpsOp_WithInfer<"matmul_nbits", "Output", [AttrSized
     `outs` `(` $output `:` type($output) `)`
     attr-dict (`:` type($result_tensors)^)?
   }];
+  let hasVerifier = 1;
 
   // OpStateOpInterface: construct this MatMulNBits instance's per-session
   // zero_points unpack cache (MatmulNbitsState). No compile-time params — the

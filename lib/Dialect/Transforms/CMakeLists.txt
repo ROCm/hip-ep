@@ -35,6 +35,7 @@ add_library(HipDialectTransforms STATIC
   fusion_pattern/transpose_removal/transpose_removal.cpp
   fusion_pattern/vision_attention_fusion.cpp
   fusion_pattern/hc_pre_mix_gemm_fusion.cpp
+  fusion_pattern/matmul_nbits_split_fusion.cpp
   AddHipContextArg.cpp
   AssignOpStateSlots.cpp
   BufferUtils.cpp

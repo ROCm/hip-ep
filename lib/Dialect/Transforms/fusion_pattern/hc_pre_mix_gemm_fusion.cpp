@@ -63,7 +63,8 @@ struct HcPreMixGemmFusion
     auto gemm = preMix.getPreMix().getDefiningOp<mlir::hip::MatMulNBitsOp>();
     if (!gemm || gemm->getNumResults() != 1)
       return rewriter.notifyMatchFailure(preMix, "gate is not a matmul_nbits");
-    if (gemm.getZeroPoints() || gemm.getGIdx() || gemm.getBias())
+    if (gemm.getZeroPoints() || gemm.getGIdx() || gemm.getBias() ||
+        gemm.getRowOffset() != 0)
       return rewriter.notifyMatchFailure(
           gemm, "zero points, g_idx and bias are not fused");
     mlir::Value gate = gemm->getResult(0);
