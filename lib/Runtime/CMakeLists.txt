@@ -268,7 +268,7 @@ macro(compile_to_bitcode SOURCE_FILE OUTPUT_BC)
                 ${COMPILE_FLAGS}
                 ${CMAKE_CURRENT_SOURCE_DIR}/${SOURCE_FILE}
                 -o ${CMAKE_CURRENT_BINARY_DIR}/${OUTPUT_BC}
-        DEPENDS ${SOURCE_FILE}
+        DEPENDS ${SOURCE_FILE} ${ARGN}
                 ${CMAKE_CURRENT_SOURCE_DIR}/hipdnn_ep_runtime.h
                 ${CMAKE_SOURCE_DIR}/include/hip/datatype_abi.h
                 ${CMAKE_SOURCE_DIR}/include/hip/init_config_abi.h
@@ -344,7 +344,8 @@ if(NOT BUILD_MOCK_RUNTIME)
     compile_to_bitcode(real/matmul_nbits.cpp runtime_matmul_nbits.bc)
     compile_to_bitcode(real/dequant_bnb4.cpp runtime_dequant_bnb4.bc)
     compile_to_bitcode(real/qmoe.cpp runtime_qmoe.bc)
-    compile_to_bitcode(real/qmoe_expert_cache.cpp runtime_qmoe_expert_cache.bc)
+    compile_to_bitcode(real/qmoe_expert_cache.cpp runtime_qmoe_expert_cache.bc
+        ${CMAKE_CURRENT_SOURCE_DIR}/real/qmoe_reuse_table.h)
     compile_to_bitcode(real/qmoe_amd.cpp runtime_qmoe_amd.bc)
     compile_to_bitcode(real/gather_block_quantized.cpp runtime_gather_block_quantized.bc)
     compile_to_bitcode(real/qdq.cpp runtime_qdq.bc)

@@ -51,6 +51,14 @@ if(TARGET ${morphizen_ONNXRUNTIME_MORPHIZEN_EP_TARGET})
     target_link_libraries(${morphizen_ONNXRUNTIME_MORPHIZEN_EP_TARGET}
         PRIVATE "$<LINK_LIBRARY:WHOLE_ARCHIVE,${LIB_NAME}>"
     )
+    if(MSVC AND TARGET hipdnn-ep-tls)
+        get_target_property(_ep_type ${morphizen_ONNXRUNTIME_MORPHIZEN_EP_TARGET} TYPE)
+        if(_ep_type STREQUAL "SHARED_LIBRARY")
+            # The experimental request marker is called by the Windows benchmark.
+            target_link_options(${morphizen_ONNXRUNTIME_MORPHIZEN_EP_TARGET}
+                PRIVATE "/EXPORT:hipdnn_ep_set_qmoe_request")
+        endif()
+    endif()
 endif()
 
 set_target_properties(${LIB_NAME} PROPERTIES
