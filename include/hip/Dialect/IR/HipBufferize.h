@@ -178,6 +178,10 @@ registerHipBufferizableOpInterfaceModels(DialectRegistry &registry) {
         HipDstBufferizableModel<KQuantMulMatIdWeightedSumQ8_1Op>>(*ctx);
     KQuantGetRowsOp::attachInterface<HipDstBufferizableModel<KQuantGetRowsOp>>(
         *ctx);
+    GatedDeltaNetGgmlOp::attachInterface<
+        HipDstBufferizableModel<GatedDeltaNetGgmlOp>>(*ctx);
+    GatedDeltaNetGgmlCacheOp::attachInterface<
+        HipDstBufferizableModel<GatedDeltaNetGgmlCacheOp>>(*ctx);
     TokenMajorGqaOp::attachInterface<HipDstBufferizableModel<TokenMajorGqaOp>>(
         *ctx);
     ResizeOp::attachInterface<HipDstBufferizableModel<ResizeOp>>(*ctx);
