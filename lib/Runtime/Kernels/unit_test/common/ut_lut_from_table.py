@@ -203,9 +203,11 @@ def record_point(op, record):
                     group_size='G' + str(d['gs']), zero_point='Symmetric' if d.get('noz') else 'Asymmetric',
                     row_stride=('Padded' if d.get('padrow') else 'Arrival') if c['route'] == 'wmma' else 'Any', m=d['M'], n=d['N'], k=d['K'])
     decode = '/decode/' in record['leaf']
+    # Decode folds the window into effective length; prefill lookup uses full KV.
+    seq_kv = min(d['len'], d.get('win', 0) or 2**31 - 1) if decode else d['sq'] + d.get('past', 0)
     return dict(phase='Decode' if decode else 'PrefillV8x' if d['D'] == 256 else 'PrefillV6x', head_dim='D' + str(d['D']),
                 kv_dtype='Int8' if decode and '_Wi8_' in record['leaf'] else 'Fp16', num_heads=d['H'], kv_num_heads=d['G'], batch=d['B'],
-                seq_q=1 if decode else d['sq'], seq_kv=min(d['len'] if decode else d['sq'] + d.get('past', 0), d.get('win', 0) or 2**31 - 1))
+                seq_q=1 if decode else d['sq'], seq_kv=seq_kv)
 
 
 def update_points(op, doc, records):
