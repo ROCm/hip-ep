@@ -3075,7 +3075,7 @@ extern "C" int hipdnn_ep_qwen_qsa_dense_attention(
     return gqa_forward_fused(state, stream, query, key, value, past_key,
                              past_value, seqlens_k, nullptr, nullptr, output,
                              present_key, present_value, B, S, C, C, 24, 4, 256,
-                             0.0625f, 0);
+                             0.0625f, 0, /*rotary_dim=*/0);
   auto handle =
       static_cast<hipblasLtHandle_t>(hipdnn_ep_state_get_hipblas_handle(state));
   if (!handle)
@@ -3083,8 +3083,8 @@ extern "C" int hipdnn_ep_qwen_qsa_dense_attention(
   return gqa_forward_hipblaslt(
       state, stream, handle, query, key, value, past_key, past_value, seqlens_k,
       nullptr, nullptr, nullptr, false, nullptr, 0, 0, output, present_key,
-      present_value, B, S, C, C, 24, 4, 256, 0.0625f, 0, -1, false, 2, -1,
-      false, false, std::nullopt, 0, 0, 0,
+      present_value, B, S, C, C, 24, 4, 256, 0.0625f, 0, /*rotary_dim=*/0, -1,
+      false, 2, -1, false, false, std::nullopt, 0, 0, 0,
       &static_cast<GqaState *>(dense_state)->cache);
 }
 
@@ -3105,7 +3105,7 @@ extern "C" int hipdnn_ep_llama_qsa_dense_attention(
     return gqa_forward_fused(state, stream, query, key, value, past_key,
                              past_value, seqlens_k, nullptr, nullptr, output,
                              present_key, present_value, B, S, C, C, 32, 8, 128,
-                             0.08838834764831844f, 0);
+                             0.08838834764831844f, 0, /*rotary_dim=*/0);
   auto handle =
       static_cast<hipblasLtHandle_t>(hipdnn_ep_state_get_hipblas_handle(state));
   if (!handle)
@@ -3113,8 +3113,8 @@ extern "C" int hipdnn_ep_llama_qsa_dense_attention(
   return gqa_forward_hipblaslt(
       state, stream, handle, query, key, value, past_key, past_value, seqlens_k,
       nullptr, nullptr, nullptr, false, nullptr, 0, 0, output, present_key,
-      present_value, B, S, C, C, 32, 8, 128, 0.08838834764831844f, 0, -1, false,
-      2, -1, false, false, std::nullopt, 0, 0, 0,
+      present_value, B, S, C, C, 32, 8, 128, 0.08838834764831844f, 0,
+      /*rotary_dim=*/0, -1, false, 2, -1, false, false, std::nullopt, 0, 0, 0,
       &static_cast<GqaState *>(dense_state)->cache);
 }
 

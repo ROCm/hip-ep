@@ -12,7 +12,8 @@ repos:
     -   id: trailing-whitespace
         exclude: (\.patch$|^docs/reproducibility/(?:qwen(?:-eight)?|llama-eight)-hip-ep/raw/)
     -   id: end-of-file-fixer
-        exclude: (\.patch$|^docs/reproducibility/(?:qwen(?:-eight)?|llama-eight)-hip-ep/raw/)
+        # Multiple experiment receipts pin the released manifest's original bytes.
+        exclude: (\.patch$|^docs/reproducibility/(?:qwen(?:-eight)?|llama-eight)-hip-ep/raw/|^docs/reproducibility/qwen-oga-integration-audit/release-file-manifest\.json$)
     -   id: check-yaml
     -   id: check-added-large-files
     -   id: fix-byte-order-marker
@@ -37,6 +38,8 @@ repos:
     -   id: licenseheaders
         name: licenseheaders
         entry: python -m licenseheaders
+        # These archived READMEs already have the license. Preserve their CRLF bytes.
+        exclude: ^docs/reproducibility/(?:llama-eight-hip-ep|qwen-eight-hip-ep|qwen-oga-current-main|qwen-oga-eight-hip-ep|qwen-oga-integration-audit)/README\.md$
         # -x excludes paths from license-header insertion. morphizen/* (the
         # vendored subtree) keeps its own upstream copyright headers, and
         # lib/Runtime/Kernels/* (the hand-written GPU kernels) keeps its existing
