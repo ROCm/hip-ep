@@ -201,15 +201,10 @@ func.func @decline_f32(%ctx: !hip.context, %q: tensor<8x2x32xf32>,
 }
 
 // -----
+
 // CHECK-LABEL: func.func @zero_scale
 // CHECK-NOT: hip.multi_head_attention
 // CHECK: hip.scaled_masked_softmax
-func.func @zero_scale
-// CHECK-NOT: hip.matmul
-// CHECK-NOT: hip.miopen.softmax
-// CHECK: hip.multi_head_attention(%{{.*}}) ins({{.*}} : tensor<1x8x64xf16>, tensor<1x8x64xf16>, tensor<1x8x64xf16>) ids(%[[IDS:.*]], %[[IDS]] : tensor<8xi64>, tensor<8xi64>) outs(%{{.*}} : tensor<1x8x64xf16>)
-// CHECK-SAME: num_heads = 2 : i64
-// CHECK-SAME: scale = 0.000000e+00 : f32
 func.func @zero_scale(%ctx: !hip.context, %q: tensor<8x2x32xf16>,
                                       %k: tensor<8x2x32xf16>, %v: tensor<8x2x32xf16>,
                                       %ids: tensor<8xi64>) -> tensor<8x2x32xf16> {
@@ -242,15 +237,10 @@ func.func @zero_scale(%ctx: !hip.context, %q: tensor<8x2x32xf16>,
 
 
 // -----
+
 // CHECK-LABEL: func.func @finite_fill
 // CHECK-NOT: hip.multi_head_attention
 // CHECK: hip.scaled_masked_softmax
-func.func @finite_fill
-// CHECK-NOT: hip.matmul
-// CHECK-NOT: hip.miopen.softmax
-// CHECK: hip.multi_head_attention(%{{.*}}) ins({{.*}} : tensor<1x8x64xf16>, tensor<1x8x64xf16>, tensor<1x8x64xf16>) ids(%[[IDS:.*]], %[[IDS]] : tensor<8xi64>, tensor<8xi64>) outs(%{{.*}} : tensor<1x8x64xf16>)
-// CHECK-SAME: num_heads = 2 : i64
-// CHECK-SAME: scale = 1.250000e-01 : f32
 func.func @finite_fill(%ctx: !hip.context, %q: tensor<8x2x32xf16>,
                                       %k: tensor<8x2x32xf16>, %v: tensor<8x2x32xf16>,
                                       %ids: tensor<8xi64>) -> tensor<8x2x32xf16> {
