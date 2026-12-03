@@ -203,6 +203,14 @@ def test_hyper_connection_pre_mix_sigmoid(
 )
 def test_hyper_connection_pre_mix_gemm(model_runner, lead, dtype, hidden):
     """Flash-Next pre_mix gate: MatMulNBits(K=320, N=4*hidden) -> Sigmoid."""
+    model, feeds = _pre_mix_gemm_sample(lead, dtype, hidden)
+    actual, expected = model_runner.run_sample(model, feeds)
+    # The gate is a 320-term GEMM with fp16 compute (accuracy_level 4) whose
+    # accumulation order differs from the reference, for f32 I/O as well.
+    compare_outputs(actual, expected, atol=5e-3, rtol=1e-2)
+
+
+def _pre_mix_gemm_sample(lead, dtype, hidden):
     k, branches, block_size = 320, 4, 32
     n = branches * hidden
     n_blocks = k // block_size
@@ -243,16 +251,42 @@ def test_hyper_connection_pre_mix_gemm(model_runner, lead, dtype, hidden):
         initializers=[weight, scales],
     )
     run_lead = _run_shape(lead)
-    actual, expected = model_runner.run_sample(
+    return (
         model,
         [
             rng.uniform(-1, 1, run_lead + [k]).astype(dtype),
             rng.uniform(-1, 1, run_lead + [n]).astype(dtype),
         ],
     )
-    # The gate is a 320-term GEMM with fp16 compute (accuracy_level 4) whose
-    # accumulation order differs from the reference, for f32 I/O as well.
-    compare_outputs(actual, expected, atol=5e-3, rtol=1e-2)
+
+
+def test_pre_mix_concurrent_sessions(model_runner, tmp_path):
+    import concurrent.futures
+    import threading
+    import onnx
+
+    model, feeds = _pre_mix_gemm_sample([1, 1024], np.float16, 2560)
+    sessions = []
+    for index in range(2):
+        if index:
+            scales = model.graph.initializer[1]
+            values = numpy_helper.to_array(scales).copy() * np.float16(-1)
+            scales.CopyFrom(numpy_helper.from_array(values, scales.name))
+        path = tmp_path / f"pre_mix_{index}.onnx"
+        onnx.save(model, path)
+        sessions.append(model_runner.backend.create_session(str(path)))
+    inputs = dict(zip(["x", "streams"], feeds))
+    expected = [session.run(None, inputs)[0] for session in sessions]
+    barrier = threading.Barrier(2)
+
+    def run(index):
+        for _ in range(8):
+            barrier.wait()
+            actual = sessions[index].run(None, inputs)[0]
+            np.testing.assert_array_equal(actual, expected[index])
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
+        list(executor.map(run, range(2)))
 
 
 def _post_norm_model(streams, gate, mix, branches, dtype, activate):
