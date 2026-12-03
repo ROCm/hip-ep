@@ -45,8 +45,8 @@ wrap_instance_normalization(RuntimeState *state, void *input, void *scale,
       state);
 
   if (!state || !input || !scale || !bias || !output) {
-    RUNTIME_DEBUG_LOG(
-        "[REAL] wrap_instance_normalization: null required arg\n");
+    fprintf(stderr,
+            "error: [REAL] wrap_instance_normalization: null required arg\n");
     return -1;
   }
   if (n <= 0 || c <= 0 || spatial <= 0) {

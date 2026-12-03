@@ -61,13 +61,14 @@ int wrap_nonzero(RuntimeState *state, void *input, void *output,
   }
 
   if (!state || !input || !output || !count_ptr || !input_dims) {
-    RUNTIME_DEBUG_LOG("[REAL] wrap_nonzero: null required argument\n");
+    fprintf(stderr, "error: [REAL] wrap_nonzero: null required argument\n");
     return -1;
   }
   if (input_num_elements < 0 || input_rank <= 0) {
-    RUNTIME_DEBUG_LOG("[REAL] wrap_nonzero: invalid dimensions "
-                      "(input_num_elements=%lld, input_rank=%lld)\n",
-                      (long long)input_num_elements, (long long)input_rank);
+    fprintf(stderr,
+            "error: [REAL] wrap_nonzero: invalid dimensions "
+            "(input_num_elements=%lld, input_rank=%lld)\n",
+            (long long)input_num_elements, (long long)input_rank);
     return -1;
   }
 

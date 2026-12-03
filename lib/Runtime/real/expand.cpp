@@ -53,14 +53,15 @@ int wrap_expand(RuntimeState *state, void *input, void *shape, void *output,
   (void)shape;
 
   if (!state || !input || !output || !output_shape) {
-    RUNTIME_DEBUG_LOG("[REAL] wrap_expand: null argument\n");
+    fprintf(stderr, "error: [REAL] wrap_expand: null argument\n");
     return -1;
   }
   if (output_rank == 0) {
     return 0;
   }
   if (input_rank > 0 && !input_shape) {
-    RUNTIME_DEBUG_LOG("[REAL] wrap_expand: input_shape null with rank>0\n");
+    fprintf(stderr,
+            "error: [REAL] wrap_expand: input_shape null with rank>0\n");
     return -1;
   }
 

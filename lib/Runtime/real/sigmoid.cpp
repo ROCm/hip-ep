@@ -37,7 +37,7 @@ int wrap_sigmoid(RuntimeState *state, void *input, void *output,
       state);
 
   if (!state || !input || !output) {
-    RUNTIME_DEBUG_LOG("[REAL] wrap_sigmoid: null argument\n");
+    fprintf(stderr, "error: [REAL] wrap_sigmoid: null argument\n");
     return -1;
   }
   if (num_elements <= 0) {

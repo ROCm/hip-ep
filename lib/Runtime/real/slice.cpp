@@ -81,7 +81,7 @@ int wrap_slice_typed(RuntimeState *state, void *data, void *starts, void *ends,
       state);
 
   if (!state || !starts || !ends || !data_shape || !output_shape) {
-    RUNTIME_DEBUG_LOG("[REAL] wrap_slice: null required argument\n");
+    fprintf(stderr, "error: [REAL] wrap_slice: null required argument\n");
     return -1;
   }
   if (data_rank <= 0 || data_rank != output_rank) {
@@ -102,7 +102,7 @@ int wrap_slice_typed(RuntimeState *state, void *data, void *starts, void *ends,
     empty_output |= output_shape[d] == 0;
   }
   if (!output && !empty_output) {
-    RUNTIME_DEBUG_LOG("[REAL] wrap_slice: null nonempty output\n");
+    fprintf(stderr, "error: [REAL] wrap_slice: null nonempty output\n");
     return -1;
   }
   // Empty input fast path: ORT passes a null `data` pointer for a tensor
@@ -451,7 +451,8 @@ int wrap_slice_static(RuntimeState *state, void *data, void *output,
   if (out_num_elements == 0)
     return 0;
   if (!data || !output) {
-    RUNTIME_DEBUG_LOG("[REAL] wrap_slice_static: null data/output pointer\n");
+    fprintf(stderr,
+            "error: [REAL] wrap_slice_static: null data/output pointer\n");
     return -1;
   }
   int hip_dtype = slice_hipdnn_to_hip_dtype(data_type);

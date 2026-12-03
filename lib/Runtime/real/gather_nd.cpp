@@ -60,7 +60,7 @@ int wrap_gather_nd(RuntimeState *state, void *data, void *indices, void *output,
   (void)output_rank;
 
   if (!state || !data || !indices || !output || !data_shape || !indices_shape) {
-    RUNTIME_DEBUG_LOG("[REAL] wrap_gather_nd: null argument\n");
+    fprintf(stderr, "error: [REAL] wrap_gather_nd: null argument\n");
     return -1;
   }
   if (data_rank <= 0 || indices_rank <= 0) {

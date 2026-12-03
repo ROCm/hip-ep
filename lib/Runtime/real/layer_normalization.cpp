@@ -53,7 +53,8 @@ int wrap_layer_normalization(RuntimeState *state, void *input, void *scale,
   (void)axis;
 
   if (!state || !input || !scale || !output) {
-    RUNTIME_DEBUG_LOG("[REAL] wrap_layer_normalization: null required arg\n");
+    fprintf(stderr,
+            "error: [REAL] wrap_layer_normalization: null required arg\n");
     return -1;
   }
   if (scale_num_elements <= 0) {

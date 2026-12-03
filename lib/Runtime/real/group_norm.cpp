@@ -48,7 +48,7 @@ HIPDNN_EP_RT_EXPORT int wrap_group_norm(RuntimeState *state, void *input,
       state);
 
   if (!state || !input || !scale || !bias || !output) {
-    RUNTIME_DEBUG_LOG("[REAL] wrap_group_norm: null required arg\n");
+    fprintf(stderr, "error: [REAL] wrap_group_norm: null required arg\n");
     return -1;
   }
   if (n <= 0 || c <= 0 || spatial <= 0) {

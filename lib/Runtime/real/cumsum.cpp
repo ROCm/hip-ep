@@ -52,7 +52,7 @@ int wrap_cumsum(RuntimeState *state, void *x, void *axis, void *y,
   (void)num_elements;
 
   if (!state || !x || !axis || !y || !data_shape) {
-    RUNTIME_DEBUG_LOG("[REAL] wrap_cumsum: null argument\n");
+    fprintf(stderr, "error: [REAL] wrap_cumsum: null argument\n");
     return -1;
   }
   if (data_rank <= 0) {

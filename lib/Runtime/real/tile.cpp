@@ -51,7 +51,7 @@ int wrap_tile(RuntimeState *state, void *input, void *repeats, void *output,
   (void)repeats;
 
   if (!state || !input || !output || !input_shape || !output_shape) {
-    RUNTIME_DEBUG_LOG("[REAL] wrap_tile: null argument\n");
+    fprintf(stderr, "error: [REAL] wrap_tile: null argument\n");
     return -1;
   }
   if (input_rank != output_rank) {

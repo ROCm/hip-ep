@@ -50,7 +50,7 @@ int wrap_div(RuntimeState *state, void *lhs, void *rhs, void *output,
       state);
 
   if (!state || !lhs || !rhs || !output) {
-    RUNTIME_DEBUG_LOG("[REAL] wrap_div: null argument\n");
+    fprintf(stderr, "error: [REAL] wrap_div: null argument\n");
     return -1;
   }
 

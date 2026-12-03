@@ -56,7 +56,7 @@ int wrap_reduce_min(RuntimeState *state, void *data, void *axes, void *output,
   (void)keepdims;
 
   if (!state || !data || !output) {
-    RUNTIME_DEBUG_LOG("[REAL] wrap_reduce_min: null argument\n");
+    fprintf(stderr, "error: [REAL] wrap_reduce_min: null argument\n");
     return -1;
   }
 

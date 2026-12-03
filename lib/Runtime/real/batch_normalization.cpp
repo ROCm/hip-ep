@@ -47,7 +47,8 @@ wrap_batch_normalization(RuntimeState *state, void *input, void *scale,
       state);
 
   if (!state || !input || !scale || !bias || !mean || !variance || !output) {
-    RUNTIME_DEBUG_LOG("[REAL] wrap_batch_normalization: null required arg\n");
+    fprintf(stderr,
+            "error: [REAL] wrap_batch_normalization: null required arg\n");
     return -1;
   }
   if (n <= 0 || c <= 0 || spatial <= 0) {

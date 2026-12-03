@@ -87,7 +87,7 @@ int wrap_scatter_nd(RuntimeState *state, void *data, void *indices,
   (void)output_rank;
 
   if (!state || !data || !output || !data_shape || !indices_shape) {
-    RUNTIME_DEBUG_LOG("[REAL] wrap_scatter_nd: null required argument\n");
+    fprintf(stderr, "error: [REAL] wrap_scatter_nd: null required argument\n");
     return -1;
   }
   if (data_rank <= 0 || indices_rank <= 0) {

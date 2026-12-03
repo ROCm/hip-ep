@@ -56,7 +56,7 @@ int wrap_mod(RuntimeState *state, void *lhs, void *rhs, void *output,
       state);
 
   if (!state || !lhs || !rhs || !output) {
-    RUNTIME_DEBUG_LOG("[REAL] wrap_mod: null argument\n");
+    fprintf(stderr, "error: [REAL] wrap_mod: null argument\n");
     return -1;
   }
   const int64_t out_vol = out_n * out_c * out_h * out_w;

@@ -52,7 +52,7 @@ int wrap_reduce_mean(RuntimeState *state, void *data, void *axes, void *output,
       },
       state);
   if (!state || !data || !output) {
-    RUNTIME_DEBUG_LOG("[REAL] wrap_reduce_mean: null argument\n");
+    fprintf(stderr, "error: [REAL] wrap_reduce_mean: null argument\n");
     return -1;
   }
 

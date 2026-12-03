@@ -93,8 +93,8 @@ int wrap_non_max_suppression(
 
   if (!state || !count_ptr || !max_output_boxes_per_class || !iou_threshold ||
       (has_score_threshold && !score_threshold)) {
-    RUNTIME_DEBUG_LOG(
-        "[REAL] wrap_non_max_suppression: null required argument\n");
+    fprintf(stderr,
+            "error: [REAL] wrap_non_max_suppression: null required argument\n");
     return -1;
   }
   if (num_batches < 0 || num_classes < 0 || num_boxes < 0 || capacity < 0) {

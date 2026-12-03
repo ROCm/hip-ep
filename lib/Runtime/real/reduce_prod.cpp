@@ -54,7 +54,7 @@ int wrap_reduce_prod(RuntimeState *state, void *data, void *axes, void *output,
   (void)keepdims;
 
   if (!state || !data || !output) {
-    RUNTIME_DEBUG_LOG("[REAL] wrap_reduce_prod: null argument\n");
+    fprintf(stderr, "error: [REAL] wrap_reduce_prod: null argument\n");
     return -1;
   }
 

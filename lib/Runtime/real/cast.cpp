@@ -48,8 +48,9 @@ int wrap_cast(RuntimeState *state, void *input, void *output,
       },
       state);
   if (!state || !input || !output) {
-    RUNTIME_DEBUG_LOG(
-        "[REAL] wrap_cast: null argument (state=%p input=%p output=%p "
+    fprintf(
+        stderr,
+        "error: [REAL] wrap_cast: null argument (state=%p input=%p output=%p "
         "n=%lld src=%lld dst=%lld)\n",
         (void *)state, input, output, (long long)num_elements,
         (long long)src_data_type, (long long)dst_data_type);

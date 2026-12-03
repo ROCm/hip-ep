@@ -75,7 +75,7 @@ int wrap_pad(RuntimeState *state, void *data, void *pads, void *constant_value,
   }
 
   if (!state || !pads || !output || !data_shape) {
-    RUNTIME_DEBUG_LOG("[REAL] wrap_pad: null required argument\n");
+    fprintf(stderr, "error: [REAL] wrap_pad: null required argument\n");
     return -1;
   }
   if (data_rank <= 0) {
@@ -96,9 +96,10 @@ int wrap_pad(RuntimeState *state, void *data, void *pads, void *constant_value,
   // output coordinate lies outside the input and the kernel writes the
   // constant value. Empty tensors intentionally have a null data pointer.
   if (!data && !(data_num_elements == 0 && mode_id == 0)) {
-    RUNTIME_DEBUG_LOG(
-        "[REAL] wrap_pad: null data for %lld-element input (mode=%lld)\n",
-        (long long)data_num_elements, (long long)mode_id);
+    fprintf(stderr,
+            "error: [REAL] wrap_pad: null data for %lld-element input "
+            "(mode=%lld)\n",
+            (long long)data_num_elements, (long long)mode_id);
     return -1;
   }
   if (pads_num_elements <= 0) {
@@ -244,7 +245,8 @@ int wrap_pad_static(RuntimeState *state, void *data, void *output,
   if (out_num_elements == 0)
     return 0;
   if (!output || (!data && !(data_num_elements == 0 && mode_id == 0))) {
-    RUNTIME_DEBUG_LOG("[REAL] wrap_pad_static: null data/output pointer\n");
+    fprintf(stderr,
+            "error: [REAL] wrap_pad_static: null data/output pointer\n");
     return -1;
   }
   int hip_dtype = pad_hipdnn_to_hip_dtype(data_type);

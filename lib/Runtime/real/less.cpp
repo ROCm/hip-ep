@@ -53,7 +53,7 @@ int wrap_less(RuntimeState *state, void *a, void *b, void *output, int64_t a_n,
       state);
 
   if (!state || !a || !b || !output) {
-    RUNTIME_DEBUG_LOG("[REAL] wrap_less: null argument\n");
+    fprintf(stderr, "error: [REAL] wrap_less: null argument\n");
     return -1;
   }
 
