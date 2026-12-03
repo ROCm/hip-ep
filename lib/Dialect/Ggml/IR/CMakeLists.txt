@@ -7,6 +7,7 @@ add_library(GgmlDialectIR STATIC
   GgmlDialect.cpp
   GgmlMetadata.cpp
   GgmlOps.cpp
+  ops/Argsort.cpp
   ops/Elementwise.cpp
   ops/FlashAttentionExt.cpp
   ops/GetRows.cpp
@@ -16,6 +17,9 @@ add_library(GgmlDialectIR STATIC
   ops/Reshape.cpp
   ops/Rope.cpp
   ops/SetRows.cpp
+  ops/SoftMax.cpp
+  ops/SumRows.cpp
+  ops/TopK.cpp
   ops/View.cpp)
 add_dependencies(GgmlDialectIR
   GgmlAttrsIncGen
