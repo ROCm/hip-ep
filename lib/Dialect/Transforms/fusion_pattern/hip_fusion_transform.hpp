@@ -30,6 +30,7 @@
 
 #include "hip/Dialect/IR/HipDialect.h"
 
+#include "conv1x1_transpose_to_matmul.hpp"
 #include "fusion_utils.hpp"
 #include "gelu_fusion.hpp"
 #include "linear_attention_group_fold.hpp"
@@ -863,6 +864,10 @@ constexpr unsigned kLinearAttentionGroupFoldBenefit = 1;
 /// The only pattern rooted at `hip.miopen.softmax`.
 constexpr unsigned kScaledMaskedSoftmaxFusionBenefit = 1;
 
+/// `TransposeRemoval` also roots at `hip.transpose`, but it needs a per-element
+/// op as the transpose's input, never a `hip.conv`, so the two never compete.
+constexpr unsigned kConv1x1TransposeToMatmulBenefit = 1;
+
 /// apply this directory's patterns to every function body in module, failure
 /// means the embedded PDLL patterns will not parse or the driver failed
 ///
@@ -885,6 +890,8 @@ inline mlir::LogicalResult run(mlir::ModuleOp module,
       patterns, mlir::PatternBenefit(kLinearAttentionGroupFoldBenefit));
   populateScaledMaskedSoftmaxFusionPattern(
       patterns, mlir::PatternBenefit(kScaledMaskedSoftmaxFusionBenefit));
+  populateConv1x1TransposeToMatmulPattern(
+      patterns, mlir::PatternBenefit(kConv1x1TransposeToMatmulBenefit));
 
   // pdl patterns here
   if (pdlBuffer.getBufferSize() != 0) {

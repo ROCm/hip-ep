@@ -488,6 +488,30 @@ int wrap_hipblasLtMatmul(RuntimeState *state, int op_state_slot, const void *A,
   return 0;
 }
 
+int wrap_hipblasLtMatmulBias(RuntimeState *state, int op_state_slot,
+                             const void *A, const void *B, void *output,
+                             int64_t M, int64_t N, int64_t K,
+                             int64_t batch_count, int64_t elem_size,
+                             int64_t b_batch_stride, int64_t transA,
+                             int64_t transB, const void *bias) {
+  (void)A;
+  (void)B;
+  (void)output;
+  (void)b_batch_stride;
+  (void)op_state_slot;
+  if (!state || !bias) {
+    fprintf(stderr, "Invalid arguments to wrap_hipblasLtMatmulBias\n");
+    return -1;
+  }
+
+  MOCK_PRINT("[MOCK] wrap_hipblasLtMatmulBias(M=%lld, N=%lld, K=%lld, "
+             "batch=%lld, elem_size=%lld, transA=%lld, transB=%lld)\n",
+             (long long)M, (long long)N, (long long)K, (long long)batch_count,
+             (long long)elem_size, (long long)transA, (long long)transB);
+
+  return 0;
+}
+
 int wrap_matmul_i32(RuntimeState *state, const void *A, const void *B,
                     void *output, int64_t M, int64_t N, int64_t K,
                     int64_t batch_count, int64_t b_batch_stride) {

@@ -417,7 +417,7 @@ AttentionToHip::matchAndRewrite(mlir::Operation *op,
       mlir::tensor::EmptyOp::create(rewriter, loc, projType, prefixDyn);
   mlir::Value qkvProj =
       mlir::hip::MatmulOp::create(rewriter, loc, projType, context, hidden,
-                                  qkvW, projInit)
+                                  qkvW, /*bias=*/mlir::Value(), projInit)
           .getResult(0);
 
   mlir::Value addInit =

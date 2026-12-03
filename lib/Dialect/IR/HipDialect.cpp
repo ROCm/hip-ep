@@ -1311,11 +1311,11 @@ void QSigmoidOp::getEffects(
 //===----------------------------------------------------------------------===//
 
 //===----------------------------------------------------------------------===//
-// MatmulOp: ins(A, B), outs(output)
+// MatmulOp: ins(A, B, [bias]), outs(output)
 //===----------------------------------------------------------------------===//
 
 MutableOperandRange MatmulOp::getDpsInitsMutable() {
-  // 0=ctx, 1=A, 2=B, 3=output
+  // 0=ctx, 1=A, 2=B, [3=bias], last=output
   return getOutputMutable();
 }
 
@@ -1329,9 +1329,35 @@ LogicalResult MatmulOp::verify() {
   // First the cross-cutting DPS contract (all-tensor-or-all-memref +
   // result-count parity); failures here also rule out bogus operand types,
   // so the matmul shape check below can rely on detail::getShapeOf().
-  if (failed(verifyDpsComputeOp(*this, {getA(), getB(), getOutput()},
-                                /*numInits=*/1)))
+  SmallVector<Value> dataOperands{getA(), getB()};
+  if (Value bias = getBias())
+    dataOperands.push_back(bias);
+  dataOperands.push_back(getOutput());
+  if (failed(verifyDpsComputeOp(*this, dataOperands, /*numInits=*/1)))
     return failure();
+
+  // The runtime applies the bias in the hipBLASLt epilogue as one value per
+  // output column, read in the output's element type.
+  if (Value bias = getBias()) {
+    auto biasType = cast<ShapedType>(bias.getType());
+    auto outType = cast<ShapedType>(getOutput().getType());
+    Type elemType = outType.getElementType();
+    if (!elemType.isF16() && !elemType.isF32())
+      return emitOpError("bias requires f16 or f32 elements, got ") << elemType;
+    if (biasType.getElementType() != elemType)
+      return emitOpError("expected bias element type ")
+             << elemType << ", got " << biasType.getElementType();
+    if (biasType.hasRank() && biasType.getRank() != 1)
+      return emitOpError("expected a rank-1 bias, got rank ")
+             << biasType.getRank();
+    if (biasType.hasRank() && outType.hasRank() && outType.getRank() >= 1) {
+      int64_t n = outType.getDimSize(outType.getRank() - 1);
+      int64_t len = biasType.getDimSize(0);
+      if (!ShapedType::isDynamic(n) && !ShapedType::isDynamic(len) && n != len)
+        return emitOpError("expected bias to hold ")
+               << n << " elements (the output's last dimension), got " << len;
+    }
+  }
 
   return mlir::hip::verifyHipOpShape(*this, [&] {
     return mlir::hip::inferMatmulShape(

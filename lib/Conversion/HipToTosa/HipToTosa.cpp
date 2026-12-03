@@ -631,6 +631,8 @@ struct MatMulConverter final : public OpConversionPattern<hip::MatmulOp> {
     // Memref mode (post-bufferization) has no SSA result to replace.
     if (op.getNumResults() != 1)
       return rewriter.notifyMatchFailure(op, "expected tensor mode");
+    if (op.getBias())
+      return rewriter.notifyMatchFailure(op, "epilogue bias not supported");
 
     auto resultType = dyn_cast<RankedTensorType>(op.getResult(0).getType());
     if (!resultType || !resultType.hasStaticShape())

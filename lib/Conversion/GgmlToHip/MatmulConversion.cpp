@@ -214,8 +214,8 @@ static LogicalResult denseMatmul(ggml::MulMatOp op, PatternRewriter &rewriter,
   if (!init)
     return failure();
   auto matmul = hip::MatmulOp::create(rewriter, op.getLoc(), context, input,
-                                      weight, init, /*transA=*/0,
-                                      /*transB=*/1);
+                                      weight, /*bias=*/Value(), init,
+                                      /*transA=*/0, /*transB=*/1);
   rewriter.replaceOp(op, matmul.getResultTensors());
   return success();
 }

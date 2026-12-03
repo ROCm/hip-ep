@@ -853,6 +853,11 @@ def Hip_MatmulOp : Hip_DpsOp_WithInfer<"matmul", "Output", [OpStateOpInterface]>
     unset they default to 0 (standard onnx.MatMul layout: A [...,M,K],
     B [...,K,N]).
 
+    Optional `bias` is a rank-1 `[N]` vector of the output's element type,
+    added to every output row (output[..., m, n] += bias[n]). It is applied in
+    the hipBLASLt epilogue, so it costs no extra pass over the output. Only
+    f16 and f32 support it.
+
     Example (2D):
     ```mlir
     hip.matmul(%ctx) ins(%A, %B : memref<128x4096xf32, 1>,
@@ -866,19 +871,30 @@ def Hip_MatmulOp : Hip_DpsOp_WithInfer<"matmul", "Output", [OpStateOpInterface]>
                                   memref<4096x1024xf16, 1>)
                      outs(%output : memref<1x128x1024xf16, 1>)
     ```
+
+    Example (3D batched, transposed operands, bias):
+    ```mlir
+    hip.matmul(%ctx) ins(%A, %B, %bias : memref<2x320x4096xf16, 1>,
+                                         memref<640x320xf16, 1>,
+                                         memref<640xf16, 1>)
+                     outs(%output : memref<2x4096x640xf16, 1>)
+                     {transA = 1 : i64, transB = 1 : i64}
+    ```
   }];
 
   let arguments = (ins
     Hip_ContextType:$ctx,
     Hip_TensorOrMemRef:$A,
     Hip_TensorOrMemRef:$B,
+    Optional<Hip_TensorOrMemRef>:$bias,
     Hip_TensorOrMemRef:$output,
     DefaultValuedAttr<I64Attr, "0">:$transA,
     DefaultValuedAttr<I64Attr, "0">:$transB
   );
 
   let assemblyFormat = [{
-    `(` $ctx `)` `ins` `(` $A `,` $B `:` type($A) `,` type($B) `)`
+    `(` $ctx `)` `ins` `(` $A `,` $B (`,` $bias^)? `:` type($A) `,` type($B)
+    (`,` type($bias)^)? `)`
     `outs` `(` $output `:` type($output) `)`
     attr-dict (`:` type($result_tensors)^)?
   }];

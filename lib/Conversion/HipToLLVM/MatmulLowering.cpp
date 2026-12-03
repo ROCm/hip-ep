@@ -147,6 +147,8 @@ struct MatmulOpLowering : public ConvertOpToLLVMPattern<MatmulOp> {
     if (AType.getElementType().isInteger(32)) {
       if (transA || transB)
         return op.emitError("hip.matmul of i32 does not support transpose");
+      if (op.getBias())
+        return op.emitError("hip.matmul of i32 does not support bias");
       SmallVector<Type, 9> i32Params = {ptrType, ptrType, ptrType,
                                         ptrType, i64Type, i64Type,
                                         i64Type, i64Type, i64Type};
@@ -168,7 +170,9 @@ struct MatmulOpLowering : public ConvertOpToLLVMPattern<MatmulOp> {
     //                          int64_t batch_count, int64_t elem_size,
     //                          int64_t b_batch_stride, int64_t transA,
     //                          int64_t transB, int op_state_slot)
-    SmallVector<Type, 13> paramTypes = {
+    // With a bias, wrap_hipblasLtMatmulBias takes the same parameters plus
+    // a trailing `const void* bias`.
+    SmallVector<Type, 14> paramTypes = {
         ptrType, // state
         i32Type, // op_state_slot
         ptrType, // A
@@ -184,12 +188,17 @@ struct MatmulOpLowering : public ConvertOpToLLVMPattern<MatmulOp> {
         i64Type  // transB
     };
 
+    Value bias = adaptor.getBias();
+    if (bias)
+      paramTypes.push_back(ptrType);
     FailureOr<LLVM::LLVMFuncOp> funcOp = LLVM::lookupOrCreateFn(
-        rewriter, module, kWrapHipblasltMatmul, paramTypes, i32Type);
+        rewriter, module,
+        bias ? kWrapHipblasltMatmulBias : kWrapHipblasltMatmul, paramTypes,
+        i32Type);
     if (failed(funcOp))
       return failure();
 
-    SmallVector<Value, 13> args = {statePtr,
+    SmallVector<Value, 14> args = {statePtr,
                                    getOpStateSlotValue(op, rewriter, loc),
                                    APtr,
                                    BPtr,
@@ -202,6 +211,8 @@ struct MatmulOpLowering : public ConvertOpToLLVMPattern<MatmulOp> {
                                    bBatchStride,
                                    createI64Const(transA),
                                    createI64Const(transB)};
+    if (bias)
+      args.push_back(extractContiguousMemRefPtr(bias, rewriter, loc));
 
     LLVM::CallOp::create(rewriter, loc, *funcOp, args);
     rewriter.eraseOp(op);

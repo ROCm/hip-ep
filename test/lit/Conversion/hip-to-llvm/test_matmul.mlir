@@ -74,6 +74,28 @@ module {
 // CHECK: llvm.mlir.constant(1 : i64)
 // CHECK: llvm.call @wrap_hipblasLtMatmul({{.*}}) : (!llvm.ptr, i32, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64, i64, i64, i64) -> i32
 
+// ----- bias epilogue, both operands transposed --------------------------------
+// A bias selects the entry point that takes it as a trailing pointer; the
+// other thirteen arguments are the plain matmul's.
+module {
+  func.func @test_matmul_bias(%ctx: !hip.context,
+                              %A: memref<2x320x4096xf16, 1>,
+                              %B: memref<640x320xf16, 1>,
+                              %bias: memref<640xf16, 1>,
+                              %output: memref<2x4096x640xf16, 1>) {
+    hip.matmul(%ctx)
+        ins(%A, %B, %bias : memref<2x320x4096xf16, 1>, memref<640x320xf16, 1>,
+                            memref<640xf16, 1>)
+        outs(%output : memref<2x4096x640xf16, 1>)
+        {transA = 1 : i64, transB = 1 : i64}
+    return
+  }
+}
+
+// CHECK-LABEL: llvm.func @test_matmul_bias
+// CHECK-NOT: llvm.call @wrap_hipblasLtMatmul(
+// CHECK: llvm.call @wrap_hipblasLtMatmulBias({{.*}}) : (!llvm.ptr, i32, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64, i64, i64, i64, !llvm.ptr) -> i32
+
 // ----- i32 matmul, rank-2 B --------------------------------------------------
 // batchCount comes from A. B holds one matrix, so b_batch_stride is the
 // compile-time constant 0 rather than K*N.
