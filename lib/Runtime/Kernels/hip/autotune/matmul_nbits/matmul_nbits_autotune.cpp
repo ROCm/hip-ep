@@ -365,7 +365,9 @@ void loadBuffer(Table& t, const unsigned char* data, size_t size) {
     for (const fbs::MatmulNbitsFallback* f : *lut->fallbacks()) {
       const unsigned idx = f->config();
       if (idx >= t.pool.size() || f->phase() == fbs::MatmulNbitsPhase::Any ||
-          f->bits() == fbs::MatmulNbitsBits::Any)
+          f->phase() > fbs::MatmulNbitsPhase::MAX ||
+          f->bits() == fbs::MatmulNbitsBits::Any ||
+          f->bits() > fbs::MatmulNbitsBits::MAX)
         continue;
       const bool prefill = f->phase() == fbs::MatmulNbitsPhase::Prefill;
       if (t.pool[idx].kind !=

@@ -406,6 +406,31 @@ static void compactChecks() {
   bad.shape_pool.emplace_back(1, 256, 512);
   loadFixture(bad);
   CHECK(!mna::stats().table_loaded, "shape capacity overflow accepted");
+  // Invalid enum values must not alias a valid fallback packed key.
+  for (int version : {4, 5, 6}) {
+    for (bool bad_phase : {false, true}) {
+      bad = version == 6 ? compact : old;
+      bad.schema_version = version;
+      if (version == 4)
+        bad.m_intervals.clear(); // v4 has no interval field
+      bad.fallbacks.clear();
+      bad.fallbacks.emplace_back(
+          static_cast<fbs::MatmulNbitsPhase>(bad_phase ? 7 : 3),
+          static_cast<fbs::MatmulNbitsBits>(bad_phase ? 4 : 12), 255);
+      loadFixture(bad);
+      mna::Request q;
+      q.phase = mna::Phase::DecodeDp4a;
+      q.bits = 2;
+      q.m = 1;
+      q.n = 512;
+      q.k = 256;
+      q.group_size = 32;
+      CHECK(mna::stats().table_loaded &&
+                mna::resolve(q, acceptAll, acceptGemv, nullptr).source ==
+                    mna::Source::None,
+            "malformed fallback enum aliased a valid key in v%d", version);
+    }
+  }
   // Explicit empty vectors are valid storage and may carry a fallback; absent
   // vectors above are malformed. Object-API Pack omits empty vectors, so build
   // this wire fixture with the generated direct API.
