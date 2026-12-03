@@ -341,6 +341,401 @@ gemm_gen_wmma_kernel(Args p) {
 #endif
 }
 
+// gemm_gen_wmma2_kernel: the gemm_gen_wmma_kernel K loop extended to
+//  - transposed A (TA: A stored [K][M]; staged in its natural [k][m] layout
+//    like NN B, fragments read with the same 2-byte strided LDS reads),
+//  - leading dimensions that are only 4-byte aligned (K or N even, not a
+//    multiple of 8): 16-byte buffer loads at 4-byte aligned offsets, the K
+//    tail masked as before, columns/rows past N/M discarded,
+//  - an epilogue that keeps 8/4-byte stores when ldy is not a multiple of 8.
+// Existing gemm_gen_wmma_kernel instances are unchanged.
+template <int BM, int BN, int BK, int WGM, int WGN, bool TB, bool TA>
+struct Wmma2Geom {
+  static constexpr int THR = WGM * WGN * 32;
+  static constexpr int TM = BM / (WGM * 16);
+  static constexpr int TN = BN / (WGN * 16);
+  static constexpr int FE = HIPDNN_WMMA_FRAG_ELEMS;
+  static constexpr int KP = BK + 8;                     // padded K row (halves)
+  static constexpr int A_HALVES = TA ? BK * BM + (BK / 16) * 8 : BM * KP;
+  static constexpr int B_HALVES = TB ? BN * KP : BK * BN + (BK / 16) * 8;
+  static constexpr int A_TOT = BM * BK / 8, B_TOT = BN * BK / 8;  // 16 B chunks
+  static constexpr int A_CH = (A_TOT + THR - 1) / THR;
+  static constexpr int B_CH = (B_TOT + THR - 1) / THR;
+  static constexpr int STAGE = THR / 32 * (TM * 16) * (TN * 16 + 8);
+  static constexpr int LDS_HALVES =
+      A_HALVES + B_HALVES > STAGE ? A_HALVES + B_HALVES : STAGE;
+  static_assert(BM % (WGM * 16) == 0 && BN % (WGN * 16) == 0, "wave tile");
+  static_assert(BK % 16 == 0, "BK");
+  static_assert(LDS_HALVES * 2 <= 65536, "LDS");
+};
+
+template <int BM, int BN, int BK, int WGM, int WGN, bool TB, bool TA>
+__global__ void __launch_bounds__(WGM * WGN * 32)
+gemm_gen_wmma2_kernel(Args p) {
+#if GEMM_GEN_BUFFER
+  using T = _Float16;
+  using C = Wmma2Geom<BM, BN, BK, WGM, WGN, TB, TA>;
+  constexpr int THR = C::THR, TM = C::TM, TN = C::TN, FE = C::FE, KP = C::KP;
+  __shared__ __align__(16) T lds[C::LDS_HALVES];
+  T *sA = lds;
+  T *sB = lds + C::A_HALVES;
+
+  const int tid = threadIdx.x;
+  const int wave = __builtin_amdgcn_readfirstlane(tid >> 5);
+  const int lane = tid & 15, sub = (tid >> 4) & 1;
+  const int wy = wave / WGN, wx = wave % WGN;
+
+  const int tiles_m = (p.m + BM - 1) / BM, tiles_n = (p.n + BN - 1) / BN;
+  const int pid = blockIdx.x;
+  const int band = p.group_m * tiles_n;
+  const int first_m = (pid / band) * p.group_m;
+  const int gsz = min(tiles_m - first_m, p.group_m);
+  const int tile_m = first_m + (pid % band) % gsz;
+  const int tile_n = (pid % band) / gsz;
+  const int row0 = tile_m * BM, col0 = tile_n * BN;
+  const int splits = p.splits > 1 ? p.splits : 1;
+  const int batch = blockIdx.z / splits, split = blockIdx.z % splits;
+
+  const T *A = static_cast<const T *>(p.a) + batch * p.sa +
+               (TA ? (int64_t)row0 : (int64_t)row0 * p.lda);
+  const T *B = static_cast<const T *>(p.b) + batch * p.sb +
+               (TB ? (int64_t)col0 * p.ldb : (int64_t)col0);
+  const uint32_t a_bytes = TA ? (uint32_t)(((int64_t)p.k * p.lda - row0) * 2)
+                              : (uint32_t)((int64_t)(p.m - row0) * p.lda * 2);
+  const uint32_t b_bytes = TB ? (uint32_t)((int64_t)(p.n - col0) * p.ldb * 2)
+                              : (uint32_t)(((int64_t)p.k * p.ldb - col0) * 2);
+  const auto ra = rsrc(A, a_bytes);
+  const auto rb = rsrc(B, b_bytes);
+
+  constexpr int ACPR = BK / 8;
+  int a_vo[C::A_CH], a_lds[C::A_CH], a_kc[C::A_CH];
+#pragma unroll
+  for (int i = 0; i < C::A_CH; ++i) {
+    const int q = tid + i * THR;
+    if constexpr (TA) {
+      constexpr int MCPR = BM / 8;
+      const int kk = q / MCPR, mc = (q % MCPR) * 8;
+      a_vo[i] = (kk * p.lda + mc) * 2;
+      a_lds[i] = kk * BM + (kk / 16) * 8 + mc;
+      a_kc[i] = kk;
+    } else {
+      const int r = q / ACPR, kc = (q % ACPR) * 8;
+      a_vo[i] = (r * p.lda + kc) * 2;
+      a_lds[i] = r * KP + kc;
+      a_kc[i] = kc;
+    }
+  }
+  int b_vo[C::B_CH], b_lds[C::B_CH], b_kc[C::B_CH];
+#pragma unroll
+  for (int i = 0; i < C::B_CH; ++i) {
+    const int q = tid + i * THR;
+    if constexpr (TB) {
+      const int r = q / ACPR, kc = (q % ACPR) * 8;
+      b_vo[i] = (r * p.ldb + kc) * 2;
+      b_lds[i] = r * KP + kc;
+      b_kc[i] = kc;
+    } else {
+      constexpr int BCPR = BN / 8;
+      const int kk = q / BCPR, nc = (q % BCPR) * 8;
+      b_vo[i] = (kk * p.ldb + nc) * 2;
+      b_lds[i] = kk * BN + (kk / 16) * 8 + nc;
+      b_kc[i] = kk;
+    }
+  }
+
+  u4v ra_reg[C::A_CH], rb_reg[C::B_CH];
+  auto aon = [&](int i) __attribute__((always_inline)) {
+    return C::A_TOT % THR == 0 || i < C::A_TOT / THR || tid + i * THR < C::A_TOT;
+  };
+  auto bon = [&](int i) __attribute__((always_inline)) {
+    return C::B_TOT % THR == 0 || i < C::B_TOT / THR || tid + i * THR < C::B_TOT;
+  };
+  const int nt_all = (p.k + BK - 1) / BK;
+  const int kt0 = (int)((int64_t)split * nt_all / splits);
+  const int nt = (int)((int64_t)(split + 1) * nt_all / splits) - kt0;
+  const int a_step = TA ? BK * p.lda * 2 : BK * 2;
+  const int b_step = TB ? BK * 2 : BK * p.ldb * 2;
+
+  auto gload = [&](int t) __attribute__((always_inline)) {
+#pragma unroll
+    for (int i = 0; i < C::A_CH; ++i)
+      if (aon(i))
+        ra_reg[i] = __builtin_bit_cast(
+            u4v, __builtin_amdgcn_raw_buffer_load_b128(ra, a_vo[i], t * a_step, 0));
+#pragma unroll
+    for (int i = 0; i < C::B_CH; ++i)
+      if (bon(i))
+        rb_reg[i] = __builtin_bit_cast(
+            u4v, __builtin_amdgcn_raw_buffer_load_b128(rb, b_vo[i], t * b_step, 0));
+  };
+  auto mask = [&](int t) __attribute__((always_inline)) {
+    const int rem = p.k - t * BK;
+    if (rem >= BK) return;
+    if constexpr (TA) {
+      // TA: rows k >= K are outside the A buffer range and read zero, except
+      // the bytes of a row that straddles the range end; zero them explicitly.
+#pragma unroll
+      for (int i = 0; i < C::A_CH; ++i)
+        if (a_kc[i] >= rem) ra_reg[i] = u4v{0, 0, 0, 0};
+    } else {
+#pragma unroll
+      for (int i = 0; i < C::A_CH; ++i) ra_reg[i] = maskTail(ra_reg[i], a_kc[i], rem);
+    }
+    if constexpr (TB) {
+#pragma unroll
+      for (int i = 0; i < C::B_CH; ++i) rb_reg[i] = maskTail(rb_reg[i], b_kc[i], rem);
+    } else {
+#pragma unroll
+      for (int i = 0; i < C::B_CH; ++i)
+        if (b_kc[i] >= rem) rb_reg[i] = u4v{0, 0, 0, 0};
+    }
+  };
+  auto lstore = [&]() __attribute__((always_inline)) {
+#pragma unroll
+    for (int i = 0; i < C::A_CH; ++i)
+      if (aon(i)) *reinterpret_cast<u4v *>(sA + a_lds[i]) = ra_reg[i];
+#pragma unroll
+    for (int i = 0; i < C::B_CH; ++i)
+      if (bon(i)) *reinterpret_cast<u4v *>(sB + b_lds[i]) = rb_reg[i];
+  };
+
+  f8v acc[TM][TN];
+#pragma unroll
+  for (int i = 0; i < TM; ++i)
+#pragma unroll
+    for (int j = 0; j < TN; ++j) acc[i][j] = f8v{};
+
+  const int koff = hipdnn_wmma_k_off(sub);
+  auto compute = [&]() __attribute__((always_inline)) {
+#pragma unroll
+    for (int ks = 0; ks < BK / 16; ++ks) {
+      h16v bf[TN], af[TM];
+#pragma unroll
+      for (int j = 0; j < TN; ++j) {
+        const int n = (j * WGN + wx) * 16 + lane;
+        if constexpr (TB) {
+          const T *src = sB + n * KP + ks * 16 + koff;
+#pragma unroll
+          for (int v = 0; v < FE / 8; ++v)
+            reinterpret_cast<u4v *>(&bf[j])[v] = reinterpret_cast<const u4v *>(src)[v];
+        } else {
+          const T *src = sB + (ks * 16 + koff) * BN + ks * 8 + n;
+#pragma unroll
+          for (int e = 0; e < FE; ++e) bf[j][e] = src[e * BN];
+        }
+      }
+#pragma unroll
+      for (int i = 0; i < TM; ++i) {
+        const int r = (i * WGM + wy) * 16 + lane;
+        if constexpr (TA) {
+          const T *src = sA + (ks * 16 + koff) * BM + ks * 8 + r;
+#pragma unroll
+          for (int e = 0; e < FE; ++e) af[i][e] = src[e * BM];
+        } else {
+          const T *src = sA + r * KP + ks * 16 + koff;
+#pragma unroll
+          for (int v = 0; v < FE / 8; ++v)
+            reinterpret_cast<u4v *>(&af[i])[v] = reinterpret_cast<const u4v *>(src)[v];
+        }
+      }
+#pragma unroll
+      for (int i = 0; i < TM; ++i)
+#pragma unroll
+        for (int j = 0; j < TN; ++j)
+          acc[i][j] = HIPDNN_WMMA_F32_16X16X16_F16(af[i], bf[j], acc[i][j]);
+    }
+  };
+
+  if (nt > 0) {
+    int st = 0;
+    if (p.stagger_mod > 1) st = ((pid % p.stagger_mod) * p.stagger_tiles) % nt;
+    auto tidx = [&](int u) __attribute__((always_inline)) {
+      const int t = u + st;
+      return kt0 + (t >= nt ? t - nt : t);
+    };
+    auto maskIf = [&](int t) __attribute__((always_inline)) {
+      if (t == nt_all - 1) mask(t);
+    };
+    gload(tidx(0));
+    maskIf(tidx(0));
+    lstore();
+    if (nt > 1) gload(tidx(1));
+    HIPDNN_LDS_BARRIER();
+    for (int u = 0; u < nt; ++u) {
+      compute();
+      HIPDNN_LDS_BARRIER();
+      if (u + 1 < nt) {
+        maskIf(tidx(u + 1));
+        lstore();
+        if (u + 2 < nt) gload(tidx(u + 2));
+        HIPDNN_LDS_BARRIER();
+      }
+    }
+  }
+
+  if (splits > 1) {
+    float *W = p.ws + ((int64_t)batch * splits + split) * p.m * p.n;
+#pragma unroll
+    for (int j = 0; j < TN; ++j) {
+      const int gc = col0 + (j * WGN + wx) * 16 + lane;
+#pragma unroll
+      for (int i = 0; i < TM; ++i)
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+          const int gr = row0 + (i * WGM + wy) * 16 + hipdnn_wmma_acc_row(sub, e);
+          if (gr < p.m && gc < p.n) W[(int64_t)gr * p.n + gc] = acc[i][j][e];
+        }
+    }
+    return;
+  }
+
+  constexpr int WR = TM * 16, WC = TN * 16, WCP = WC + 8;
+  T *stage = lds + wave * WR * WCP;
+  const T *bias = p.bias ? static_cast<const T *>(p.c) + batch * p.sc : nullptr;
+#pragma unroll
+  for (int j = 0; j < TN; ++j) {
+    const int lc = j * 16 + lane;
+    const int gc = col0 + (j * WGN + wx) * 16 + lane;
+    const float bv = bias && gc < p.n ? (float)bias[gc] : 0.f;
+#pragma unroll
+    for (int i = 0; i < TM; ++i)
+#pragma unroll
+      for (int e = 0; e < 8; ++e) {
+        const int lr = i * 16 + hipdnn_wmma_acc_row(sub, e);
+        stage[lr * WCP + lc] = (T)(acc[i][j][e] * p.alpha + bv);
+      }
+  }
+  HIPDNN_LDS_BARRIER();
+  T *Y = static_cast<T *>(p.y) + batch * p.sy;
+  const int lid = tid & 31;
+  constexpr int CPR = 2;
+  constexpr int CH = WR * TN * CPR;
+  const uintptr_t yb = reinterpret_cast<uintptr_t>(Y);
+  // 16-, 8- or 4-byte stores of each 8-column group, by row alignment.
+  const int vw = (p.ldy % 8 == 0 && (yb & 15) == 0) ? 8
+               : (p.ldy % 4 == 0 && (yb & 7) == 0) ? 4
+               : (p.ldy % 2 == 0 && (yb & 3) == 0) ? 2 : 1;
+#pragma unroll
+  for (int q0 = 0; q0 < CH; q0 += 32) {
+    const int q = q0 + lid;
+    const int lr = q / (TN * CPR);
+    const int rem = q % (TN * CPR);
+    const int j = rem / CPR, h = rem % CPR;
+    const int gr = row0 + ((lr / 16) * WGM + wy) * 16 + (lr % 16);
+    const int gc = col0 + (j * WGN + wx) * 16 + h * 8;
+    const u4v v = *reinterpret_cast<const u4v *>(stage + lr * WCP + j * 16 + h * 8);
+    if (gr < p.m) {
+      T *dst = Y + (int64_t)gr * p.ldy + gc;
+      if (gc + 8 <= p.n && vw == 8) {
+        *reinterpret_cast<u4v *>(dst) = v;
+      } else if (gc + 8 <= p.n && vw == 4) {
+        typedef uint32_t u2v __attribute__((ext_vector_type(2)));
+        reinterpret_cast<u2v *>(dst)[0] = u2v{v[0], v[1]};
+        reinterpret_cast<u2v *>(dst)[1] = u2v{v[2], v[3]};
+      } else if (vw >= 2) {
+#pragma unroll
+        for (int d = 0; d < 4; ++d)
+          if (gc + 2 * d + 2 <= p.n) reinterpret_cast<uint32_t *>(dst)[d] = v[d];
+          else if (gc + 2 * d < p.n) dst[2 * d] = reinterpret_cast<const T *>(&v)[2 * d];
+      } else {
+        const T *vals = reinterpret_cast<const T *>(&v);
+#pragma unroll
+        for (int e = 0; e < 8; ++e)
+          if (gc + e < p.n) dst[e] = vals[e];
+      }
+    }
+  }
+#else
+  (void)p;
+  __builtin_trap();
+#endif
+}
+
+// F16 NN GEMV, M == 1, K split over blockIdx.y: each workgroup covers COLS
+// columns and one contiguous K range (<= 2048 rows), B rows of the first
+// unroll issued before A is staged; partial sums go to the F32 workspace
+// ([batch][split][n]) for gemm_gen_reduce_kernel (fixed split order).
+template <int COLS, int THREADS, int U>
+__global__ void __launch_bounds__(THREADS) gemm_gen_gemvs_kernel(Args p) {
+#if GEMM_GEN_BUFFER
+  using T = _Float16;
+  constexpr int LPR = COLS / 8;         // lanes per 16-byte B row segment
+  constexpr int RPI = THREADS / LPR;    // rows per load instruction
+  constexpr int NW = THREADS / 32;
+  static_assert(COLS % 8 == 0 && LPR <= 32 && 32 % LPR == 0, "geometry");
+  __shared__ float sA[2048];
+  __shared__ float red[NW * COLS];
+  const int tid = threadIdx.x, batch = blockIdx.z, split = blockIdx.y;
+  const int splits = p.splits;
+  const int k0 = (int)((int64_t)split * p.k / splits);
+  const int k1 = (int)((int64_t)(split + 1) * p.k / splits);
+  const T *A = static_cast<const T *>(p.a) + batch * p.sa;
+  const T *B = static_cast<const T *>(p.b) + batch * p.sb;
+  const int c0 = blockIdx.x * COLS + (tid % LPR) * 8;
+  const int r0 = tid / LPR;
+  const bool full = c0 + 8 <= p.n;
+  const int cb = c0 < p.n ? c0 : 0;
+  const auto rb = rsrc(B + cb, (uint32_t)(((int64_t)p.k * p.ldb - cb) * 2));
+  // Issue the first B rows before staging A.
+  u4v v[U];
+  int k = k0 + r0;
+#pragma unroll
+  for (int u = 0; u < U; ++u)
+    v[u] = __builtin_bit_cast(u4v, __builtin_amdgcn_raw_buffer_load_b128(rb, (k + u * RPI) * p.ldb * 2, 0, 0));
+  for (int i = tid; i < k1 - k0; i += THREADS) sA[i] = (float)A[k0 + i];
+  __syncthreads();
+  float acc[8];
+#pragma unroll
+  for (int e = 0; e < 8; ++e) acc[e] = 0.f;
+  auto fma8 = [&](const u4v &x, int kk) __attribute__((always_inline)) {
+    const T *h = reinterpret_cast<const T *>(&x);
+    const float a = kk < k1 ? sA[kk - k0] : 0.f;
+#pragma unroll
+    for (int e = 0; e < 8; ++e) acc[e] = __builtin_fmaf(a, (float)h[e], acc[e]);
+  };
+  for (;;) {
+#pragma unroll
+    for (int u = 0; u < U; ++u) fma8(v[u], k + u * RPI);
+    k += U * RPI;
+    if (k >= k1) break;
+#pragma unroll
+    for (int u = 0; u < U; ++u)
+      v[u] = __builtin_bit_cast(u4v, __builtin_amdgcn_raw_buffer_load_b128(rb, (k + u * RPI) * p.ldb * 2, 0, 0));
+  }
+  const int lane = tid & 31, wave = tid >> 5;
+#pragma unroll
+  for (int e = 0; e < 8; ++e) {
+    float x = acc[e];
+#pragma unroll
+    for (int off = 16; off >= LPR; off >>= 1) x += __shfl_xor(x, off, 32);
+    acc[e] = x;
+  }
+  if (lane < LPR) {
+#pragma unroll
+    for (int e = 0; e < 8; ++e) red[wave * COLS + lane * 8 + e] = acc[e];
+  }
+  __syncthreads();
+  (void)full;
+  for (int c = tid; c < COLS; c += THREADS) {
+    const int gc = blockIdx.x * COLS + c;
+    if (gc >= p.n) continue;
+    float s = 0.f;
+    for (int w = 0; w < NW; ++w) s += red[w * COLS + c];
+    if (splits > 1) {
+      p.ws[((int64_t)batch * splits + split) * p.n + gc] = s;
+    } else {
+      const T *bias = p.bias ? static_cast<const T *>(p.c) + batch * p.sc : nullptr;
+      s *= p.alpha;
+      if (bias) s += (float)bias[gc];
+      static_cast<T *>(p.y)[batch * p.sy + gc] = (T)s;
+    }
+  }
+#else
+  (void)p;
+  __builtin_trap();
+#endif
+}
+
 // Sum split partials in fixed split order, then alpha, bias and conversion.
 template <class T>
 __global__ void __launch_bounds__(256) gemm_gen_reduce_kernel(Args p) {
@@ -808,7 +1203,8 @@ gemm_gen_f32tile_kernel(Args p) {
 // ids are positions in this table and never enter the LUT.
 // ---------------------------------------------------------------------------
 enum Family : int {
-  kWmma = 1, kGemv = 2, kF32Tile = 3, kF32Dot = 4, kF32Rows = 5, kF32Lds = 6
+  kWmma = 1, kGemv = 2, kF32Tile = 3, kF32Dot = 4, kF32Rows = 5, kF32Lds = 6,
+  kWmma2 = 7, kWmmaNnl = 8, kGemvS = 9, kF32Legacy = 10
 };
 // LUT field mapping (all families): bm16/bn16 (bm, bn), bk, wt_m, wt_n,
 // threads, split_k, swizzle = stagger_mod, tile_n = stagger_tiles, except
@@ -845,21 +1241,124 @@ struct Cfg {
   X(22, kF32Tile, 64, 128, 32, 8, 8, 128, 1, 32, 2, 0)                     \
   X(23, kF32Tile, 64, 128, 16, 8, 8, 128, 4, 0, 0, 0)                      \
   X(24, kF32Tile, 64, 128, 32, 8, 8, 128, 1, 0, 0, 0)                     \
-  X(25, kWmma, 128, 128, 64, 2, 4, 256, 1, 0, 0, 0)
+  X(25, kWmma, 128, 128, 64, 2, 4, 256, 1, 0, 0, 0)                      \
+  /* all64 (2026-12-02): one-row-of-waves and 96x96 tiles for M/N grid   \
+     quantization, plus K-start staggering of existing geometries for     \
+     row strides that alias DRAM channels (K = 1024..4608 NN). */         \
+  X(26, kWmma, 80, 128, 64, 5, 2, 128, 1, 0, 0, 0)                        \
+  X(27, kWmma, 64, 128, 64, 4, 2, 128, 1, 0, 0, 0)                        \
+  X(28, kWmma, 96, 128, 64, 6, 2, 128, 1, 0, 0, 0)                        \
+  X(29, kWmma, 96, 96, 64, 3, 3, 128, 1, 0, 0, 0)                         \
+  X(30, kWmma, 96, 96, 32, 3, 3, 128, 1, 0, 0, 0)                         \
+  X(31, kWmma, 96, 128, 64, 3, 4, 128, 1, 8, 2, 0)                        \
+  X(32, kWmma, 96, 128, 64, 3, 4, 128, 1, 4, 1, 0)                        \
+  X(33, kWmma, 96, 128, 64, 3, 4, 128, 1, 8, 1, 0)                        \
+  X(34, kWmma, 96, 128, 64, 3, 4, 128, 1, 16, 2, 0)                       \
+  X(35, kWmma, 96, 128, 64, 3, 4, 128, 1, 4, 4, 0)                        \
+  X(36, kWmma, 80, 128, 64, 5, 2, 128, 1, 8, 2, 0)                        \
+  X(37, kWmma, 64, 128, 64, 4, 2, 128, 1, 8, 2, 0)                        \
+  X(38, kWmma, 128, 96, 64, 4, 3, 128, 1, 8, 2, 0)                        \
+  X(39, kWmma, 128, 64, 64, 4, 2, 128, 1, 8, 2, 0)                        \
+  X(40, kWmma, 96, 96, 32, 3, 3, 128, 1, 8, 2, 0)                         \
+  X(41, kWmma, 96, 96, 64, 3, 3, 128, 1, 8, 2, 0)                         \
+  X(42, kWmma, 96, 128, 64, 6, 2, 128, 1, 8, 2, 0)                        \
+  X(43, kWmma, 64, 64, 64, 2, 2, 128, 1, 8, 2, 0)                         \
+  X(44, kWmma, 96, 64, 64, 3, 2, 128, 1, 8, 2, 0)                         \
+  /* gemm_gen_wmma2_kernel: transposed A, 4-byte aligned K/N, narrow-ldy  \
+     vector stores (all64 K = 588 / 2268, N = 2268, transA shapes). */    \
+  X(45, kWmma2, 64, 64, 64, 2, 2, 128, 1, 0, 0, 0)                        \
+  X(46, kWmma2, 64, 64, 64, 2, 2, 128, 2, 0, 0, 0)                        \
+  X(47, kWmma2, 64, 64, 64, 2, 2, 128, 4, 0, 0, 0)                        \
+  X(48, kWmma2, 32, 128, 32, 2, 2, 128, 1, 0, 0, 0)                       \
+  X(49, kWmma2, 32, 128, 32, 2, 2, 128, 2, 0, 0, 0)                       \
+  X(50, kWmma2, 64, 128, 64, 4, 2, 128, 1, 0, 0, 0)                       \
+  X(51, kWmma2, 64, 128, 64, 4, 2, 128, 2, 0, 0, 0)                       \
+  X(52, kWmma2, 64, 128, 64, 4, 2, 128, 4, 0, 0, 0)                       \
+  X(53, kWmma2, 128, 64, 64, 4, 2, 128, 1, 0, 0, 0)                       \
+  X(54, kWmma2, 96, 128, 64, 3, 4, 128, 1, 0, 0, 0)                       \
+  X(55, kWmma2, 128, 96, 64, 4, 3, 128, 1, 0, 0, 0)                       \
+  X(56, kWmma2, 96, 128, 64, 6, 2, 128, 1, 0, 0, 0)                       \
+  X(57, kWmma2, 128, 128, 64, 2, 4, 256, 1, 0, 0, 0)                      \
+  X(58, kWmma2, 96, 128, 64, 3, 4, 128, 1, 8, 2, 0)                       \
+  X(59, kWmma2, 128, 96, 64, 4, 3, 128, 1, 8, 2, 0)                       \
+  X(60, kWmma2, 96, 128, 64, 6, 2, 128, 1, 8, 2, 0)                       \
+  /* FP32 small tiles with K split for short-M/narrow-N calls (all64 G60  \
+     121x256x2048: 4 tiles x 4 splits of 64x128 leave CUs idle). */       \
+  X(61, kF32Tile, 32, 64, 32, 4, 4, 128, 1, 0, 0, 0)                      \
+  X(62, kF32Tile, 32, 64, 32, 4, 4, 128, 4, 0, 0, 0)                      \
+  X(63, kF32Tile, 32, 64, 32, 4, 4, 128, 8, 0, 0, 0)                      \
+  X(64, kF32Tile, 64, 64, 32, 4, 4, 256, 4, 0, 0, 0)                      \
+  X(65, kF32Tile, 32, 128, 32, 4, 8, 128, 4, 0, 0, 0)                      \
+  /* NN natural-B rolling kernel (GemmNnLargeNaturalImpl: BK32, single    \
+     LDS, two register tiles in flight); swizzle field = N raster width.  \
+     Needs K % 64 == 0 and N % 8 == 0. */                                 \
+  X(66, kWmmaNnl, 96, 128, 32, 6, 2, 128, 1, 32, 0, 0)                    \
+  X(67, kWmmaNnl, 64, 128, 32, 4, 2, 128, 1, 32, 0, 0)                    \
+  X(68, kWmmaNnl, 80, 128, 32, 5, 2, 128, 1, 32, 0, 0)                    \
+  X(69, kWmmaNnl, 96, 128, 32, 6, 2, 128, 1, 8, 0, 0)                     \
+  X(70, kWmmaNnl, 96, 128, 32, 3, 4, 128, 1, 32, 0, 0)                    \
+  X(71, kWmmaNnl, 64, 128, 32, 4, 2, 128, 1, 8, 0, 0)                     \
+  /* wmma2 BK32 tiles for short ragged K (all64 G34 NT K = 588). */       \
+  X(72, kWmma2, 96, 128, 32, 3, 4, 128, 1, 0, 0, 0)                       \
+  X(73, kWmma2, 128, 128, 32, 4, 4, 128, 1, 0, 0, 0)                      \
+  /* Deeper K split of existing small tiles for M = 1 NN decode with a    \
+     narrow N (all64 G06 1x288x4096: 5 N tiles). */                       \
+  X(74, kWmma, 64, 64, 64, 2, 2, 128, 16, 0, 0, 0)                        \
+  X(75, kWmma, 32, 128, 32, 2, 2, 128, 8, 0, 0, 0)                        \
+  X(76, kWmma, 32, 128, 32, 2, 2, 128, 16, 0, 0, 0)                       \
+  /* K-split NN GEMV (gemm_gen_gemvs_kernel), M == 1; bk = load unroll,   \
+     tile_n (stagger_tiles slot) = columns per workgroup. Stored as a     \
+     Wmma-kind table config (the Gemv kind has no split field). */        \
+  X(77, kGemvS, 0, 0, 4, 0, 0, 256, 4, 0, 32, 32)                         \
+  X(78, kGemvS, 0, 0, 4, 0, 0, 256, 8, 0, 32, 32)                         \
+  X(79, kGemvS, 0, 0, 4, 0, 0, 256, 8, 0, 16, 16)                         \
+  X(80, kGemvS, 0, 0, 4, 0, 0, 256, 16, 0, 64, 64)                        \
+  X(81, kGemvS, 0, 0, 2, 0, 0, 256, 8, 0, 64, 64)                         \
+  /* The legacy FP32 register tile (gemm_f32_tile_kernel, kF32Tile id 1)  \
+     as an exact-only entry: a legacy TiledFma table point would become   \
+     the nearest answer for every FP32 request (that group is empty). */  \
+  X(82, kF32Legacy, 64, 128, 16, 8, 8, 128, 1, 0, 0, 0)
 #define GEMM_GEN_ENTRY(ID, F, BM, BN, BK, TM, TN, TH, SP, SM, ST, TL) \
   {F, BM, BN, BK, TM, TN, TH, SP, SM, ST, TL},
 static constexpr Cfg kCfg[] = {GEMM_GEN_CFGS(GEMM_GEN_ENTRY)};
 #undef GEMM_GEN_ENTRY
 static constexpr int kNumCfg = static_cast<int>(sizeof(kCfg) / sizeof(kCfg[0]));
 
-inline bool isF16Family(int f) { return f == kWmma || f == kGemv; }
+inline bool isF16Family(int f) {
+  return f == kWmma || f == kGemv || f == kWmma2 || f == kWmmaNnl || f == kGemvS;
+}
 
 // Legality for a tight row-major request (strides are element batch strides).
 inline bool legal(const Cfg &c, int m, int n, int k, int ta, int tb, int in,
                   int out, int batches) {
-  if (ta || in != out || m < 1 || n < 1 || k < 1 || batches < 1) return false;
+  if ((ta && c.family != kWmma2) || in != out || m < 1 || n < 1 || k < 1 || batches < 1)
+    return false;
   if (isF16Family(c.family) ? in != 0 : in != 1) return false;
   switch (c.family) {
+  case kF32Legacy:
+    return !tb && m >= 16 && k % 4 == 0 && n % 4 == 0 && batches == 1;
+  case kGemvS:
+    return !tb && m == 1 && n % 8 == 0 && c.splits > 1 && (k + c.splits - 1) / c.splits <= 2048 &&
+           int64_t(n) * k * 2 <= UINT32_MAX && int64_t(batches) * c.splits <= 65535 &&
+           int64_t(n) * batches * c.splits * 4 <= (int64_t(16) << 20);
+  case kWmmaNnl:
+    // Two-slot rolling loop: an even number of BK tiles, full 8-column B
+    // chunks; 32-bit byte offsets over A, B and one batch of Y.
+    return !tb && k % (2 * c.bk) == 0 && n % 8 == 0 && batches <= 65535 &&
+           (m + c.bm - 1) / c.bm <= 65535 && int64_t(m) * k * 2 < INT_MAX &&
+           int64_t(n) * k * 2 < INT_MAX && int64_t(m) * n * 2 < INT_MAX;
+  case kWmma2: {
+    // 16-byte buffer loads at 4-byte aligned row offsets: every leading
+    // dimension (K, N, and M for transposed A) must be even.
+    if (k % 2 || n % 2 || (ta && (m % 2 || tb))) return false;
+    const int64_t tiles = int64_t((m + c.bm - 1) / c.bm) * ((n + c.bn - 1) / c.bn);
+    if (tiles > INT_MAX || int64_t(batches) * c.splits > 65535) return false;
+    if (int64_t(m) * k * 2 > UINT32_MAX || int64_t(n) * k * 2 > UINT32_MAX) return false;
+    if (c.splits > 1 &&
+        (k / c.splits < 2 * c.bk || int64_t(m) * n * batches * c.splits * 4 > (int64_t(16) << 20)))
+      return false;
+    return true;
+  }
   case kWmma: {
     if (k % 8 || (tb ? k : n) % 8) return false;
     const int64_t tiles = int64_t((m + c.bm - 1) / c.bm) * ((n + c.bn - 1) / c.bn);
@@ -915,21 +1414,101 @@ static bool launchWmmaCfg(int id, const Args &p, int batches, hipStream_t s) {
   switch (id) {
 #define GEN_W(ID, BM, BN, BK, WGM, WGN) \
   case ID: launchWmmaGen<BM, BN, BK, WGM, WGN, TB>(p, batches, s); return true;
+    case 38:
     GEN_W(0, 128, 96, 64, 2, 2)
+    case 31: case 32: case 33: case 34: case 35:
     GEN_W(1, 96, 128, 64, 2, 2)
+    case 39:
     GEN_W(2, 128, 64, 64, 2, 2)
+    case 44:
     GEN_W(3, 96, 64, 64, 2, 2)
-    case 4: case 5:
+    case 4: case 5: case 43: case 74:
     GEN_W(6, 64, 64, 64, 2, 2)
+    case 75: case 76:
     GEN_W(7, 32, 128, 32, 1, 4)
     case 8:
     GEN_W(9, 16, 64, 64, 1, 4)
     case 10:
     GEN_W(11, 16, 80, 64, 1, 5)
     GEN_W(25, 128, 128, 64, 4, 2)
+    case 36:
+    GEN_W(26, 80, 128, 64, 1, 4)
+    case 37:
+    GEN_W(27, 64, 128, 64, 1, 4)
+    case 42:
+    GEN_W(28, 96, 128, 64, 1, 4)
+    case 41:
+    GEN_W(29, 96, 96, 64, 2, 2)
+    case 40:
+    GEN_W(30, 96, 96, 32, 2, 2)
 #undef GEN_W
   default:
     return false;
+  }
+}
+
+template <int BM, int BN, int BK, int WGM, int WGN, bool TB, bool TA>
+static void launchWmma2(const Args &p, int batches, hipStream_t s) {
+  const int tiles = ((p.m + BM - 1) / BM) * ((p.n + BN - 1) / BN);
+  hipLaunchKernelGGL(HIP_KERNEL_NAME(gemm_gen_wmma2_kernel<BM, BN, BK, WGM, WGN, TB, TA>),
+                     dim3(tiles, 1, batches * (p.splits > 1 ? p.splits : 1)),
+                     dim3(WGM * WGN * 32), 0, s, p);
+}
+
+template <bool TB, bool TA>
+static bool launchWmma2Cfg(int id, const Args &p, int batches, hipStream_t s) {
+  switch (id) {
+#define GEN_V(ID, BM, BN, BK, WGM, WGN) \
+  case ID: launchWmma2<BM, BN, BK, WGM, WGN, TB, TA>(p, batches, s); return true;
+    case 46: case 47:
+    GEN_V(45, 64, 64, 64, 2, 2)
+    case 49:
+    GEN_V(48, 32, 128, 32, 1, 4)
+    case 51: case 52:
+    GEN_V(50, 64, 128, 64, 1, 4)
+    GEN_V(53, 128, 64, 64, 2, 2)
+    case 58:
+    GEN_V(54, 96, 128, 64, 2, 2)
+    case 59:
+    GEN_V(55, 128, 96, 64, 2, 2)
+    case 60:
+    GEN_V(56, 96, 128, 64, 1, 4)
+    GEN_V(57, 128, 128, 64, 4, 2)
+    GEN_V(72, 96, 128, 32, 2, 2)
+    GEN_V(73, 128, 128, 32, 2, 2)
+#undef GEN_V
+  default:
+    return false;
+  }
+}
+
+template <int BM, int BN, int WM, int WN, int BK>
+__global__ void __launch_bounds__((BM / (WM * 16)) * (BN / (WN * 16)) * 32)
+gemm_gen_nnl_kernel(Args p) {
+  const int batch = blockIdx.z;
+  const _Float16 *A = static_cast<const _Float16 *>(p.a) + batch * p.sa;
+  const _Float16 *B = static_cast<const _Float16 *>(p.b) + batch * p.sb;
+  const _Float16 *bias = p.bias ? static_cast<const _Float16 *>(p.c) + batch * p.sc : nullptr;
+  _Float16 *Y = static_cast<_Float16 *>(p.y) + batch * p.sy;
+  GemmNnLargeNaturalImpl<BM, BN, WM, WN, _Float16, BK, false, 2, true, true>(
+      A, B, bias, Y, p.m, p.n, p.k, p.alpha, 0.f, 1, p.n, p.group_m, p.n, p.k, 0);
+}
+
+template <int BM, int BN, int WM, int WN, int BK>
+static void launchNnl(Args p, int sw, int batches, hipStream_t s) {
+  p.group_m = sw;  // N raster width for gemmSwizzleBlock
+  hipLaunchKernelGGL(HIP_KERNEL_NAME(gemm_gen_nnl_kernel<BM, BN, WM, WN, BK>),
+                     dim3((p.n + BN - 1) / BN, (p.m + BM - 1) / BM, batches),
+                     dim3((BM / (WM * 16)) * (BN / (WN * 16)) * 32), 0, s, p);
+}
+
+static bool launchNnlCfg(int id, const Args &p, int sw, int batches, hipStream_t s) {
+  switch (id) {
+    case 66: case 69: launchNnl<96, 128, 6, 2, 32>(p, sw, batches, s); return true;
+    case 67: case 71: launchNnl<64, 128, 4, 2, 32>(p, sw, batches, s); return true;
+    case 68: launchNnl<80, 128, 5, 2, 32>(p, sw, batches, s); return true;
+    case 70: launchNnl<96, 128, 3, 4, 32>(p, sw, batches, s); return true;
+    default: return false;
   }
 }
 
@@ -937,12 +1516,12 @@ static bool launchWmmaCfg(int id, const Args &p, int batches, hipStream_t s) {
 static int launch(int id, hipStream_t s, const void *a, const void *b, const void *c,
                   void *y, int m, int n, int k, int tb, float alpha, int bias,
                   int batches, int64_t sa, int64_t sb, int64_t sc, int64_t sy,
-                  void *workspace) {
+                  void *workspace, int ta = 0) {
   const Cfg &g = kCfg[id];
   Args p{};
   p.a = a; p.b = b; p.c = c; p.y = y;
   p.m = m; p.n = n; p.k = k;
-  p.lda = k; p.ldb = tb ? k : n; p.ldy = n;
+  p.lda = ta ? m : k; p.ldb = tb ? k : n; p.ldy = n;
   p.sa = sa; p.sb = sb; p.sc = sc; p.sy = sy;
   p.alpha = alpha; p.bias = bias;
   p.group_m = 8;
@@ -956,6 +1535,45 @@ static int launch(int id, hipStream_t s, const void *a, const void *b, const voi
       return -1;
     if (g.splits > 1 && launchReduce<_Float16>(p, batches, s)) return 1;
     break;
+  case kWmmaNnl:
+    if (!launchNnlCfg(id, p, g.smod, batches, s)) return -1;
+    break;
+  case kGemvS: {
+    const dim3 grid((n + g.stiles - 1) / g.stiles, g.splits, batches);
+    if (g.stiles == 32 && g.bk == 4)
+      hipLaunchKernelGGL(HIP_KERNEL_NAME(gemm_gen_gemvs_kernel<32, 256, 4>), grid, dim3(256), 0, s, p);
+    else if (g.stiles == 16 && g.bk == 4)
+      hipLaunchKernelGGL(HIP_KERNEL_NAME(gemm_gen_gemvs_kernel<16, 256, 4>), grid, dim3(256), 0, s, p);
+    else if (g.stiles == 64 && g.bk == 4)
+      hipLaunchKernelGGL(HIP_KERNEL_NAME(gemm_gen_gemvs_kernel<64, 256, 4>), grid, dim3(256), 0, s, p);
+    else if (g.stiles == 64 && g.bk == 2)
+      hipLaunchKernelGGL(HIP_KERNEL_NAME(gemm_gen_gemvs_kernel<64, 256, 2>), grid, dim3(256), 0, s, p);
+    else
+      return -1;
+    if (launchReduce<_Float16>(p, batches, s)) return 1;
+    break;
+  }
+  case kF32Legacy: {
+    // gemm_f32_tile_kernel needs 16-byte aligned A/B (f32TileEligible);
+    // otherwise run the general tile of the same footprint.
+    if (((reinterpret_cast<uintptr_t>(a) | reinterpret_cast<uintptr_t>(b)) & 15) != 0) {
+      hipLaunchKernelGGL(HIP_KERNEL_NAME(gemm_gen_f32tile_kernel<64, 128, 32, 8, 8>),
+                         dim3(unsigned(((m + 63) / 64) * ((n + 127) / 128)), 1, batches),
+                         dim3(128), 0, s, p);
+      break;
+    }
+    return launchF32Tile(1, s, static_cast<const float *>(a), static_cast<const float *>(b),
+                         bias ? static_cast<const float *>(c) : nullptr, static_cast<float *>(y),
+                         m, n, k, 0, alpha, bias ? 1.f : 0.f, 1, n);
+  }
+  case kWmma2: {
+    const bool ok = ta ? launchWmma2Cfg<false, true>(id, p, batches, s)
+                  : tb ? launchWmma2Cfg<true, false>(id, p, batches, s)
+                       : launchWmma2Cfg<false, false>(id, p, batches, s);
+    if (!ok) return -1;
+    if (g.splits > 1 && launchReduce<_Float16>(p, batches, s)) return 1;
+    break;
+  }
   case kGemv: {
     const size_t lds = std::max(size_t(k), size_t(g.threads / 32) * g.tile_n) * sizeof(float);
     if (lds > 65536) return -1;
@@ -998,6 +1616,9 @@ static int launch(int id, hipStream_t s, const void *a, const void *b, const voi
                      dim3((BM / TM) * (BN / TN)), 0, s, p)
     if (id == 20 || id == 21) GEN_T(128, 128, 16, 8, 8);
     else if (id == 23) GEN_T(64, 128, 16, 8, 8);
+    else if (id >= 61 && id <= 63) GEN_T(32, 64, 32, 4, 4);
+    else if (id == 64) GEN_T(64, 64, 32, 4, 4);
+    else if (id == 65) GEN_T(32, 128, 32, 4, 8);
     else GEN_T(64, 128, 32, 8, 8);
 #undef GEN_T
     if (g.splits > 1 && launchReduce<float>(p, batches, s)) return 1;

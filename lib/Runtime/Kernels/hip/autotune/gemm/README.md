@@ -177,7 +177,7 @@ request (`Request::family == 0`) never answers from these points and a general
 request never answers from legacy points, so every existing point and every
 nearest/fallback answer of the legacy families is unchanged. The family is
 consulted first in `hip_gemm_strided_batched` (all runtime dense entries), for
-uniform F16 or F32 inputs, `ta == 0`, `a_group == b_group == 1`, alpha any and
+uniform F16 or F32 inputs, `ta == 0` (transA only via the exact table below), `a_group == b_group == 1`, alpha any and
 beta 0 or a row-broadcast C with beta 1. Any other request, a miss or a non-exact
 answer continues to the existing route.
 
@@ -187,6 +187,20 @@ answer continues to the existing route.
 | 2 `gen_gemv` | F16 NN M=1, whole K per workgroup, A in LDS, 16-byte B rows, one launch | router decode |
 | 3 `gen_f32` tile | F32 register-blocked LDS tile, optional split/stagger | F32 batched/router |
 | 4-6 `gen_f32` dot/rows/lds | F32 per-lane K slices with shuffle reduction, B-in-LDS row streaming, whole-K LDS | small F32 batched GEMMs |
+| 7 `gen_wmma` (wmma2) | the family-1 K loop extended to transposed A (`[K][M]` staged like NN B), leading dimensions that are only 4-byte aligned (K or N even, e.g. K = 588 / 2268, N = 2268) and 8/4-byte stores when `ldy % 8 != 0` | transA Gemma vision, odd-K/N batched attention, short ragged-K NT |
+| 8 `gen_wmma` (NN rolling) | `GemmNnLargeNaturalImpl` (BK32, single LDS, two register tiles in flight) with batch, alpha and row bias; `swizzle` = N raster width; K % 64 == 0, N % 8 == 0 | compute-bound NN (+bias) |
+| 9 `gen_wmma` (K-split GEMV) | F16 NN M = 1: each workgroup covers `tile_n` columns of one K range, B issued before A staging, F32 partials + fixed-order reduction; stored as a Wmma-kind config because the Gemv kind has no split field | narrow-N decode (1x288x4096) |
+| 10 `gen_f32` (legacy tile) | the legacy `gemm_f32_tile_kernel` 64x128 BK16 tile as an exact-only entry (a legacy TiledFma point would become the nearest answer of every FP32 request, that group being empty) | FP32 NN 280x3840x6912 |
+
+The all64 refresh (2026-12-02) also appended family-1 geometries that fix grid
+quantization (80x128 / 64x128 / 96x128 one row of waves, 96x96) and
+K-start-staggered copies of existing geometries (`swizzle`/`tile_n` = stagger
+workgroups/tiles, same kernel instance): NN row strides of 2-9 KB alias DRAM
+channels when every workgroup starts at K tile 0 (7752x288x4096 NN 1.43x ->
+0.93x of hipBLASLt). Transposed A has no LUT key (`GemmTunePoint` carries
+`trans_b` only), so `gemmGenExactTa` routes the measured FP16 transA requests
+(252x768x2268, 252x1152x2268 on runtime gfx1151) to a family-7 entry; other
+transA requests keep the legacy route.
 
 The catalog (`gemm_gen::kCfg`) stores each entry's LUT geometry: `bm16/bn16`,
 `bk`, `wt_m/wt_n`, `threads`, `split_k`, `swizzle` = stagger workgroups,
@@ -642,6 +656,29 @@ have no point. Points from earlier tables are not inherited.
 - Deferred: third-layer densification (1,374 requests), 9 requests stopped by the
   measurement cutoff, 21 fp16 and 1 bf16 requests rejected by interference,
   independent bf16 groups, and all fp32 points.
+
+### all64 refresh (2026-12-02)
+
+The 64 real custom GEMM call signatures of Jenkins genai #4077 (bias, transA,
+transB, batch and dtype as called) were ranked with the owning flow on xco13
+(`rank-catalog` / `rank-candidates` / `rank-measure`, 59 keys; the 2 transA calls
+have no key and use `gemmGenExactTa`), then `rank-build` + `compile`. The table
+now has 1344 points / 106 configs: the 1294 earlier points keep their configs
+except one intentional replacement (F16 NN 4096x4304x1152: the same 128x96 tile
+moves from family 1 to family 7), and 50 points are added (49 general exact
+points, 1 legacy F16 NN point at 8192x128x2880 in the already populated group).
+
+Restricted re-ranks (same rank tools, smaller candidate lists) replaced four
+first-pass picks whose compare result contradicted the rank: bias calls rank
+without bias and a staggered or NN-rolling pick lost with the bias epilogue
+(1824x4608x4608 NN, 1824x2560x4608 NN), and the confirm phase of a 10 ms
+batched call (16x7296x72x7296) is dominated by throttling, so it was re-ranked
+without the priority confirm. Legacy winners equal to the existing route were
+not imported (batched 2268 B12/B16, F32 1973x256x2048): a legacy point in an
+empty group becomes the nearest answer of every request in that group. The F32
+280x3840x6912 winner (legacy 64x128 BK16 tile) is reached through the
+exact-only family 10 for the same reason (imported as a legacy point it moved
+F32 4096x3840x6912 from 0.81x to 1.05x of hipBLASLt).
 
 ## Generating the table
 

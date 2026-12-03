@@ -773,11 +773,24 @@ static int gemmGenLookup(int m,int n,int k,int ta,int tb,int in,int out,int batc
   }
   return -1;
 }
+// Transposed A has no LUT key (GemmTunePoint carries trans_b only). Exact
+// measured FP16 transA requests (all64 2026-12-02, Gemma-4 vision ta=1,
+// runtime gfx1151, compare-confirmed against hipBLASLt) select a wmma2 entry;
+// every other transA request keeps the legacy route.
+static int gemmGenExactTa(int m,int n,int k,int tb,int in,int batches) {
+  struct E { int m,n,k,cfg; };
+  static constexpr E kTa[]={{252,768,2268,51},{252,1152,2268,51}};
+  if(in!=0||tb||batches!=1||!gemmNnWideGfx1151())return -1;
+  for(const auto& e:kTa)
+    if(e.m==m&&e.n==n&&e.k==k&&gemm_gen::legal(gemm_gen::kCfg[e.cfg],m,n,k,1,tb,in,in,batches))
+      return e.cfg;
+  return -1;
+}
 static int gemmGenSelect(int m,int n,int k,int ta,int tb,int in,int out,int batches,int ag,int bg,
                          const void* c,int crows,int ccols,float beta) {
   static const bool on=gemmEnvInt("HIPDNN_EP_GEMM_GEN",1)!=0;
   static const int forced=gemmEnvInt("HIPDNN_EP_GEMM_GEN_CFG",-1);
-  if(!on||ta||in!=out||(in!=0&&in!=1)||ag!=1||bg!=1||batches<1||!m||!n||!k||
+  if(!on||in!=out||(in!=0&&in!=1)||ag!=1||bg!=1||batches<1||!m||!n||!k||
      hipdnn_device_is_wave64())return -1;
   if(beta!=0.f&&!(beta==1.f&&c&&crows==1&&ccols==n))return -1;
 #ifdef HIPDNN_UT_RANK_GEMM_ADAPTER
@@ -788,6 +801,7 @@ static int gemmGenSelect(int m,int n,int k,int ta,int tb,int in,int out,int batc
   if(forced>=0)return forced<gemm_gen::kNumCfg&&
          gemm_gen::legal(gemm_gen::kCfg[forced],m,n,k,ta,tb,in,out,batches)?forced:-1;
   if(!gemmLutLookupEnabled()||gemmForcedRoute())return -1;
+  if(ta)return gemmGenExactTa(m,n,k,tb,in,batches);
   return gemmGenLookup(m,n,k,ta,tb,in,out,batches);
 #endif
 }
@@ -1008,8 +1022,8 @@ extern "C" int hip_gemm_strided_batched(void*stream,const void*a,const void*b,co
       g_gemm_gen_cache.emplace(gkey,gid);
       if(gid>=0) {
         const auto& g=gemm_gen::kCfg[gid];
-        CUSTOM_KERNELS_DEBUG_LOG("[gemm] general final M=%d N=%d K=%d in=%d B=%d tb=%d -> cfg=%d family=%d bm=%d bn=%d bk=%d tm=%d tn=%d th=%d splits=%d stagger=%d/%d tile_n=%d\n",
-            m,n,k,in,batches,tb,gid,g.family,g.bm,g.bn,g.bk,g.wt_m,g.wt_n,g.threads,g.splits,g.smod,g.stiles,g.tile_n);
+        CUSTOM_KERNELS_DEBUG_LOG("[gemm] general final M=%d N=%d K=%d in=%d B=%d ta=%d tb=%d -> cfg=%d family=%d bm=%d bn=%d bk=%d tm=%d tn=%d th=%d splits=%d stagger=%d/%d tile_n=%d\n",
+            m,n,k,in,batches,ta,tb,gid,g.family,g.bm,g.bn,g.bk,g.wt_m,g.wt_n,g.threads,g.splits,g.smod,g.stiles,g.tile_n);
       }
     }
 #else
@@ -1022,7 +1036,7 @@ extern "C" int hip_gemm_strided_batched(void*stream,const void*a,const void*b,co
     if(gid>=0&&aligned) {
       if(gemm_gen::workspaceBytes(gemm_gen::kCfg[gid],m,n,batches)>required)return -1;
       return gemm_gen::launch(gid,static_cast<hipStream_t>(stream),a,b,c,y,m,n,k,tb,alpha,
-          beta!=0.f?1:0,batches,sa,sb,sc,sy,workspace);
+          beta!=0.f?1:0,batches,sa,sb,sc,sy,workspace,ta);
     }
   }
   GemmBatchChoice choice;

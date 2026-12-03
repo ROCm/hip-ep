@@ -7112,7 +7112,7 @@ static bool launchNnStream(hipStream_t s, const T *A, const T *B, T *Y,
 #define NN_LARGE_LDS_BARRIER() __syncthreads()
 #endif
 template <int BM, int BN, int WT_M, int WT_N, typename T, int BK, bool DB,
-          int RP, bool AT = true>
+          int RP, bool AT = true, bool GEN = false>
 __device__ __forceinline__ void
 GemmNnLargeNaturalImpl(const T *__restrict__ A, const T *__restrict__ B,
                 const T *__restrict__ C, T *__restrict__ Y, int M, int N,
@@ -7379,7 +7379,14 @@ GemmNnLargeNaturalImpl(const T *__restrict__ A, const T *__restrict__ B,
       for(int e=0;e<8;++e) {
         int r=row0+(wrow*WT_M+i)*16+hipdnn_wmma_acc_row(sub,e);
         int c=col0+(wcol*WT_N+j)*16+lane;
-        if(r<M && c<N)Y[static_cast<size_t>(r)*N+c]=GemmElem<T>::fromf(acc[i][j][e]);
+        if constexpr(GEN) {
+          /* General-family use (gemm_general_impl.h): alpha and an optional
+           * row-broadcast bias C[c]; the exact NN2048 route keeps GEN=false. */
+          if(r<M && c<N)Y[static_cast<size_t>(r)*N+c]=GemmElem<T>::fromf(
+              acc[i][j][e]*alpha+(C?GemmElem<T>::tof(C[c]):0.f));
+        } else {
+          if(r<M && c<N)Y[static_cast<size_t>(r)*N+c]=GemmElem<T>::fromf(acc[i][j][e]);
+        }
       }
 }
 

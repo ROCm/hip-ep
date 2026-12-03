@@ -144,7 +144,7 @@ std::string rankGeometry(const UtGemmShape& s, int id) {
   const int general = rankGeneral(s, id);
   if (general >= 0) {
     const auto& c = gemm_gen::kCfg[general];
-    const char* route = c.family == gemm_gen::kWmma ? "gen_wmma" : c.family == gemm_gen::kGemv ? "gen_gemv" : "gen_f32";
+    const char* route = c.family == gemm_gen::kWmma || c.family == gemm_gen::kWmma2 || c.family == gemm_gen::kWmmaNnl || c.family == gemm_gen::kGemvS ? "gen_wmma" : c.family == gemm_gen::kGemv ? "gen_gemv" : "gen_f32";
     char text[256];
     std::snprintf(text, sizeof(text), "route=%s;bm=%d;bn=%d;swizzle=%d;wt_m=%d;wt_n=%d;bk=%d;split_k=%d;threads=%d;tile_n=%d;family=%d",
                   route, c.bm, c.bn, c.smod, c.wt_m, c.wt_n, c.bk, c.splits, c.threads,
