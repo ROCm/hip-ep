@@ -100,6 +100,13 @@ elementwise kernel. A Relu converts to `hip.max(norm, +0)`, which
 InstanceNormalization becomes `hip.group_norm` with `groups = C`, which needs
 a static C of at least 1.
 
+The GroupNorm kernel multiplies `x - mean` by `scale * inv_std`. An unfused
+InstanceNormalization runs on that kernel too when its rows are large enough
+for the split reduction; the one-block kernel it keeps for smaller rows
+multiplies by `inv_std` and then by `scale`. The two orders differ only when
+`scale * inv_std` is outside the range of the compute type (fp32 for fp16,
+bf16 and fp32 elements), where the first gives an infinity or a NaN.
+
 The conversion folds a residual only when that type is static. Equal dynamic
 types do not prove equal shapes (`[4, C, H, W]` and `[1, C, H, W]` are both
 `tensor<?xCx?x?>`, and the Add broadcasts), and the kernel reads `r` with the

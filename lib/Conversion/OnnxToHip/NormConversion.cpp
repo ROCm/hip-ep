@@ -1905,6 +1905,14 @@ struct GroupNormalizationToHip : public mlir::RewritePattern {
 /// InstanceNormalization is GroupNorm with one channel per group. Only a
 /// static C can become `groups`, and hip.group_norm needs at least one group,
 /// so an empty channel axis stays an InstanceNormalization.
+///
+/// The GroupNorm kernel multiplies x - mean by scale * inv_std. The runtime
+/// already sends an InstanceNormalization to that kernel when its rows are
+/// large enough for the split reduction; only the one-block kernel it keeps
+/// for smaller rows multiplies by inv_std and then by scale. The two orders
+/// differ when scale * inv_std is outside the compute type's range, so the
+/// result for such a scale depends on the row size before any fusion and is
+/// not kept here.
 mlir::LogicalResult matchInstanceNormAsGroupNorm(mlir::Value input,
                                                  mlir::Value scale,
                                                  mlir::Value bias,
