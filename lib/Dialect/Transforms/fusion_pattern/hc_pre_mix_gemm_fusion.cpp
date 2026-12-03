@@ -16,9 +16,9 @@
 //             reduction_scale = 0.25} : tensor<?x?x2560xf16>
 //   After:
 //     %y = hip.matmul_nbits_hc_pre_mix(%ctx)
-//            ins(%a, %b, %s, %x : tensor<?x?x320xf16>, ..., tensor<?x?x10240xf16>)
-//            outs(%e : tensor<?x?x2560xf16>)
-//            {K = 320, N = 10240, bits = 4, block_size = 32, branches = 4,
+//            ins(%a, %b, %s, %x : tensor<?x?x320xf16>, ...,
+//            tensor<?x?x10240xf16>) outs(%e : tensor<?x?x2560xf16>) {K = 320, N
+//            = 10240, bits = 4, block_size = 32, branches = 4,
 //             hidden = 2560, reduction_scale = 0.25} : tensor<?x?x2560xf16>
 //
 // Matches only a gate GEMM without zero points, g_idx or bias whose single
@@ -107,8 +107,8 @@ struct HcPreMixGemmFusion
           axis == last
               ? mlir::arith::ConstantIndexOp::create(rewriter, dim.getLoc(), n)
                     .getResult()
-              : mlir::tensor::DimOp::create(rewriter, dim.getLoc(),
-                                            gemm.getA(), axis)
+              : mlir::tensor::DimOp::create(rewriter, dim.getLoc(), gemm.getA(),
+                                            axis)
                     .getResult();
       rewriter.replaceOp(dim, extent);
     }
