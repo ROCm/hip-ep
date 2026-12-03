@@ -507,7 +507,8 @@ extern "C" int wrap_multi_head_attention(
   // The kernel is built on the RDNA-only wave32 WMMA intrinsic, which compiles
   // to __builtin_trap() on CDNA (wave64, e.g. MI350) and aborts the HSA queue
   // on launch, so wave64 takes the decomposed path instead.
-  if (Sq > 1 && unidirectional != 1 && (H <= 128 || (H > 240 && H <= 256)) &&
+  if (Sq > 1 && unidirectional != 1 &&
+      hip_mha_flash_prefill_supports_head_dim(static_cast<int>(H)) &&
       !hipdnn_device_is_wave64()) {
     const size_t fa_align = 64;
     auto fa_align_up = [&](size_t v) {

@@ -280,4 +280,3 @@ func.func @finite_fill(%ctx: !hip.context, %q: tensor<8x2x32xf16>,
   %out = hip.transpose(%ctx) ins(%o : tensor<2x8x32xf16>) outs(%e9 : tensor<8x2x32xf16>) {perm = [1, 0, 2]} : tensor<8x2x32xf16>
   return %out : tensor<8x2x32xf16>
 }
-
