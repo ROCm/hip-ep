@@ -1832,6 +1832,13 @@ bool writeNewFile(const std::filesystem::path &path, std::string_view text,
     error = errnoMessage();
     return false;
   }
+  // The mode given to open is filtered by the umask (0200 would leave 0400, a
+  // table the next compile refuses as read-only), so set it outright.
+  if (::fchmod(fd, 0600) != 0) {
+    error = errnoMessage();
+    ::close(fd);
+    return false;
+  }
   const auto writeSome = [fd](const char *data, size_t size) {
     return static_cast<long long>(
         ::write(fd, data, std::min<size_t>(size, INT_MAX)));
