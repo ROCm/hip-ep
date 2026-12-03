@@ -41,17 +41,7 @@ jobs:
           fetch-depth: 0
           show-progress: false
 
-      # Caches are the fast path. The prebuild always uploads this run's copy,
-      # so download-artifact still works after a later cache eviction.
-      - name: Restore llvm-install
-        id: restore-llvm
-        uses: actions/cache/restore@9255dc7a253b0ccc959486e2bca901246202afeb # v5.0.1
-        with:
-          path: ${{ runner.workspace }}/llvm-install
-          key: ${{ inputs.llvm_cache_key }}
-
       - name: Download llvm-install
-        if: steps.restore-llvm.outputs.cache-hit != 'true'
         uses: actions/download-artifact@v4
         with:
           name: ${{ inputs.llvm_cache_key }}
@@ -97,10 +87,9 @@ jobs:
         uses: actions/cache/restore@9255dc7a253b0ccc959486e2bca901246202afeb # v5.0.1
         with:
           path: ${{ runner.workspace }}/sccache-dir
-          key: sccache-windows-mock-${{ github.ref }}:${{ env.SCCACHE_KEY_DATE }}
+          key: sccache-windows-mock-v2-${{ env.SCCACHE_KEY_DATE }}
           restore-keys: |
-            sccache-windows-mock-${{ github.ref }}:
-            sccache-windows-mock-refs/heads/${{ github.event.repository.default_branch }}:
+            sccache-windows-mock-v2-
 
       - name: Setup sccache
         uses: mozilla-actions/sccache-action@v0.0.9
@@ -137,9 +126,9 @@ jobs:
           ctest --test-dir "$BUILD" -C Release -R StaticPlugins --output-on-failure
 
       - name: Save sccache directory
-        if: always()
+        if: always() && github.event_name == 'push' && github.ref == 'refs/heads/main'
         continue-on-error: true
         uses: actions/cache/save@9255dc7a253b0ccc959486e2bca901246202afeb # v5.0.1
         with:
           path: ${{ runner.workspace }}/sccache-dir
-          key: sccache-windows-mock-${{ github.ref }}:${{ env.SCCACHE_KEY_DATE }}
+          key: sccache-windows-mock-v2-${{ env.SCCACHE_KEY_DATE }}

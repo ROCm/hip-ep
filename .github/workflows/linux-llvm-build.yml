@@ -5,75 +5,50 @@
 name: Build Linux LLVM distribution
 on:
   workflow_call:
-    inputs:
-      name: {type: string, required: true}
-      sha: {type: string, required: true}
-      variant: {type: string, required: true}
-    outputs:
-      artifact_id:
-        value: ${{ jobs.build.outputs.artifact_id }}
 
 permissions:
   contents: read
-  actions: read
 
 jobs:
   build:
     runs-on: ubuntu-24.04
     timeout-minutes: 300
-    outputs:
-      artifact_id: ${{ steps.upload.outputs.artifact-id }}
     env:
-      GH_TOKEN: ${{ github.token }}
-      DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
-      SCCACHE_CACHE_SIZE: ${{ inputs.variant == 'x86-amdgpu' && '1G' || '200M' }}
-      LLVM_SHA: ${{ inputs.sha }}
-      LLVM_VARIANT: ${{ inputs.variant }}
+      SCCACHE_CACHE_SIZE: 1G
+      SCCACHE_DIR: ${{ github.workspace }}/.sccache-llvm
     steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+      - name: Read LLVM pin and recipe
+        id: key
+        shell: bash
+        run: |
+          set -euo pipefail
+          sha=$(awk -F';' '$1=="llvm_project" && $2=="https://github.com/ROCm/llvm-project.git" {print $3}' cmake/deps.txt)
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "package=linux-ubuntu24-x64-llvm-x86-amdgpu-$sha-$(git hash-object .github/llvm/build.sh)" >> "$GITHUB_OUTPUT"
+          echo "date=$(date -u +%Y%m%d)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore LLVM package
+        id: package
+        uses: actions/cache/restore@9255dc7a253b0ccc959486e2bca901246202afeb
         with:
-          persist-credentials: false
-          sparse-checkout: |
-            .github/llvm
-            cmake
-      # Runs inside the publisher's per-package concurrency group. A queued
-      # producer observes the first producer's upload before allocating disk.
-      - name: Check for published distribution
-        id: lookup
-        if: github.event_name == 'workflow_run'
-        env:
-          PACKAGE: ${{ inputs.name }}
-        run: python3 .github/llvm/packages.py lookup "$PACKAGE"
-      - name: Verify upstream source
-        if: github.event_name == 'workflow_run' && steps.lookup.outputs.exists != 'true'
-        run: python3 .github/llvm/packages.py verify "$LLVM_SHA"
-      - name: Restore this ref's recipe preview
-        id: preview
-        if: github.event_name != 'workflow_run'
-        uses: actions/cache@9255dc7a253b0ccc959486e2bca901246202afeb
-        with:
+          key: ${{ steps.key.outputs.package }}
           path: ${{ runner.temp }}/llvm.tar.zst
-          key: llvm-preview-${{ github.ref }}:${{ inputs.name }}
 
       - name: Restore LLVM compiler objects
-        if: steps.lookup.outputs.exists != 'true' && steps.preview.outputs.cache-hit != 'true'
-        uses: actions/cache@9255dc7a253b0ccc959486e2bca901246202afeb
+        if: steps.package.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@9255dc7a253b0ccc959486e2bca901246202afeb
         with:
-          path: ${{ runner.temp }}/sccache-llvm
-          key: sccache-linux-llvm-${{ inputs.variant }}-${{ github.ref }}:${{ inputs.name }}
-          restore-keys: |
-            sccache-linux-llvm-${{ inputs.variant }}-${{ github.ref }}:
-            sccache-linux-llvm-${{ inputs.variant }}-refs/heads/${{ github.event.repository.default_branch }}:
-
-      - name: Select LLVM object directory
-        if: steps.lookup.outputs.exists != 'true' && steps.preview.outputs.cache-hit != 'true'
-        run: echo "SCCACHE_DIR=$RUNNER_TEMP/sccache-llvm" >> "$GITHUB_ENV"
+          path: ${{ env.SCCACHE_DIR }}
+          key: sccache-llvm-linux-x86-amdgpu-v2-${{ steps.key.outputs.date }}
+          restore-keys: sccache-llvm-linux-x86-amdgpu-v2-
 
       - name: Set up LLVM compiler cache
-        if: steps.lookup.outputs.exists != 'true' && steps.preview.outputs.cache-hit != 'true'
+        if: steps.package.outputs.cache-hit != 'true'
         uses: mozilla-actions/sccache-action@v0.0.9
       - name: Free disk space
-        if: steps.lookup.outputs.exists != 'true' && steps.preview.outputs.cache-hit != 'true'
+        if: steps.package.outputs.cache-hit != 'true'
         uses: jlumbroso/free-disk-space@54081f138730dfa15788a46383842cd2f914a1be
         with:
           tool-cache: false
@@ -84,14 +59,27 @@ jobs:
           large-packages: false
           swap-storage: false
       - name: Build and pack LLVM
-        if: steps.lookup.outputs.exists != 'true' && steps.preview.outputs.cache-hit != 'true'
-        run: bash .github/llvm/build.sh "$LLVM_SHA" "$LLVM_VARIANT"
+        if: steps.package.outputs.cache-hit != 'true'
+        run: bash .github/llvm/build.sh "${{ steps.key.outputs.sha }}" x86-amdgpu
+      - name: Save LLVM package
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.package.outputs.cache-hit != 'true'
+        uses: actions/cache/save@9255dc7a253b0ccc959486e2bca901246202afeb
+        with:
+          key: ${{ steps.key.outputs.package }}
+          path: ${{ runner.temp }}/llvm.tar.zst
+
+      - name: Save LLVM compiler objects
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.package.outputs.cache-hit != 'true'
+        uses: actions/cache/save@9255dc7a253b0ccc959486e2bca901246202afeb
+        with:
+          path: ${{ env.SCCACHE_DIR }}
+          key: sccache-llvm-linux-x86-amdgpu-v2-${{ steps.key.outputs.date }}
+
       - name: Publish LLVM distribution
-        id: upload
-        if: steps.lookup.outputs.exists != 'true'
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ inputs.name }}
+          name: linux-llvm-install
           path: ${{ runner.temp }}/llvm.tar.zst
           compression-level: 0
+          retention-days: 1
           if-no-files-found: error

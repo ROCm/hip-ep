@@ -9,12 +9,6 @@ name: Windows Deps
 # miss, download the artifact: a later save can evict an entry before the build
 # job runs, and a lookup-only hit does not leave a copy in this run.
 #
-# Windows Build and Windows RMT Build both call this workflow. Each job's
-# concurrency group is per ref and commit, so the two callers of one event
-# queue on the same group and a cold key is built once. A group holds only one
-# pending job and cancels the older one; per commit, a newer push cannot cancel
-# a queued deps job of an earlier commit. Both callers of one event see the
-# same github.sha, which on a pull request is the test merge commit.
 on:
   workflow_call:
     outputs:
@@ -61,12 +55,9 @@ jobs:
     runs-on: windows-2022
     env:
       SCCACHE_CACHE_SIZE: "1G"
-    concurrency:
-      group: deps-llvm-${{ github.ref }}-${{ github.sha }}
-      cancel-in-progress: false
 
     outputs:
-      cache_key: ${{ steps.cache-llvm.outputs.cache-matched-key || steps.key.outputs.value }}
+      cache_key: ${{ steps.key.outputs.value }}
 
     steps:
       - name: Checkout deps manifest
@@ -83,8 +74,6 @@ jobs:
         id: key
         shell: bash
         working-directory: source-hip-ep
-        env:
-          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
           set -euo pipefail
           LINE=$(grep -E '^llvm_project;' cmake/deps.txt)
@@ -100,10 +89,7 @@ jobs:
           echo "commit=$LLVM_COMMIT" >> "$GITHUB_OUTPUT"
           recipe=$(git rev-parse HEAD:.github/llvm/build-windows.sh)
           package="windows-2022-x64-llvm-x86-amdgpu-${LLVM_COMMIT}-${recipe}"
-          scope=$(printf '%s' "$GITHUB_REF" | git hash-object --stdin)
-          baseline=$(printf 'refs/heads/%s' "$DEFAULT_BRANCH" | git hash-object --stdin)
-          echo "value=${package}-${scope}" >> "$GITHUB_OUTPUT"
-          echo "baseline=${package}-${baseline}" >> "$GITHUB_OUTPUT"
+          echo "value=$package" >> "$GITHUB_OUTPUT"
 
       # Restore rather than lookup-only so a hit leaves llvm-install on disk
       # for the upload below.
@@ -113,7 +99,6 @@ jobs:
         with:
           path: ${{ runner.workspace }}/llvm-install
           key: ${{ steps.key.outputs.value }}
-          restore-keys: ${{ steps.key.outputs.baseline }}
 
       - name: Setup Python 3.14
         if: steps.cache-llvm.outputs.cache-matched-key == ''
@@ -137,10 +122,9 @@ jobs:
         uses: actions/cache/restore@9255dc7a253b0ccc959486e2bca901246202afeb # v5.0.1
         with:
           path: ${{ runner.workspace }}/sccache-dir
-          key: sccache-windows-deps-llvm-x86-amdgpu-${{ github.ref }}:${{ env.SCCACHE_KEY_DATE }}
+          key: sccache-windows-deps-llvm-x86-amdgpu-v2-${{ env.SCCACHE_KEY_DATE }}
           restore-keys: |
-            sccache-windows-deps-llvm-x86-amdgpu-${{ github.ref }}:
-            sccache-windows-deps-llvm-x86-amdgpu-refs/heads/${{ github.event.repository.default_branch }}:
+            sccache-windows-deps-llvm-x86-amdgpu-v2-
 
       - name: Setup sccache
         if: steps.cache-llvm.outputs.cache-matched-key == ''
@@ -155,7 +139,7 @@ jobs:
         run: bash source-hip-ep/.github/llvm/build-windows.sh "$LLVM_URL" "$LLVM_COMMIT"
 
       - name: Save llvm-install
-        if: steps.cache-llvm.outputs.cache-matched-key == ''
+        if: steps.cache-llvm.outputs.cache-matched-key == '' && github.event_name == 'push' && github.ref == 'refs/heads/main'
         continue-on-error: true
         uses: actions/cache/save@9255dc7a253b0ccc959486e2bca901246202afeb # v5.0.1
         with:
@@ -165,24 +149,21 @@ jobs:
       - name: Upload llvm-install
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ steps.cache-llvm.outputs.cache-matched-key || steps.key.outputs.value }}
+          name: ${{ steps.key.outputs.value }}
           path: ${{ runner.workspace }}/llvm-install
           if-no-files-found: error
           retention-days: 1
 
       - name: Save sccache directory
-        if: always() && steps.cache-llvm.outputs.cache-matched-key == ''
+        if: always() && steps.cache-llvm.outputs.cache-matched-key == '' && github.event_name == 'push' && github.ref == 'refs/heads/main'
         continue-on-error: true
         uses: actions/cache/save@9255dc7a253b0ccc959486e2bca901246202afeb # v5.0.1
         with:
           path: ${{ runner.workspace }}/sccache-dir
-          key: sccache-windows-deps-llvm-x86-amdgpu-${{ github.ref }}:${{ env.SCCACHE_KEY_DATE }}
+          key: sccache-windows-deps-llvm-x86-amdgpu-v2-${{ env.SCCACHE_KEY_DATE }}
 
   ort:
     runs-on: windows-2022
-    concurrency:
-      group: deps-ort-${{ github.ref }}-${{ github.sha }}
-      cancel-in-progress: false
 
     outputs:
       cache_key: ${{ steps.key.outputs.value }}
@@ -305,7 +286,7 @@ jobs:
           echo "Cached ORT wheel: $(basename "$ORT_WHEEL")"
 
       - name: Save ort-install
-        if: steps.cache-ort.outputs.cache-hit != 'true'
+        if: steps.cache-ort.outputs.cache-hit != 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main'
         continue-on-error: true
         uses: actions/cache/save@9255dc7a253b0ccc959486e2bca901246202afeb # v5.0.1
         with:
@@ -323,9 +304,6 @@ jobs:
   amdgpu:
     needs: ort
     runs-on: windows-2022
-    concurrency:
-      group: deps-amdgpu-${{ github.ref }}-${{ github.sha }}
-      cancel-in-progress: false
 
     outputs:
       cache_key: ${{ steps.key.outputs.value }}
@@ -403,10 +381,9 @@ jobs:
         uses: actions/cache/restore@9255dc7a253b0ccc959486e2bca901246202afeb # v5.0.1
         with:
           path: ${{ runner.workspace }}/sccache-dir
-          key: sccache-windows-deps-amdgpu-${{ github.ref }}:${{ env.SCCACHE_KEY_DATE }}
+          key: sccache-windows-deps-amdgpu-v2-${{ env.SCCACHE_KEY_DATE }}
           restore-keys: |
-            sccache-windows-deps-amdgpu-${{ github.ref }}:
-            sccache-windows-deps-amdgpu-refs/heads/${{ github.event.repository.default_branch }}:
+            sccache-windows-deps-amdgpu-v2-
 
       - name: Setup sccache
         if: steps.cache-amdgpu.outputs.cache-hit != 'true'
@@ -523,7 +500,7 @@ jobs:
           echo "Cached $(ls -1 "$ARTIFACTS/bin" | wc -l) files into bin/"
 
       - name: Save amdgpu-artifacts
-        if: steps.cache-amdgpu.outputs.cache-hit != 'true'
+        if: steps.cache-amdgpu.outputs.cache-hit != 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main'
         continue-on-error: true
         uses: actions/cache/save@9255dc7a253b0ccc959486e2bca901246202afeb # v5.0.1
         with:
@@ -539,19 +516,16 @@ jobs:
           retention-days: 1
 
       - name: Save sccache directory
-        if: always() && steps.cache-amdgpu.outputs.cache-hit != 'true'
+        if: always() && steps.cache-amdgpu.outputs.cache-hit != 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main'
         continue-on-error: true
         uses: actions/cache/save@9255dc7a253b0ccc959486e2bca901246202afeb # v5.0.1
         with:
           path: ${{ runner.workspace }}/sccache-dir
-          key: sccache-windows-deps-amdgpu-${{ github.ref }}:${{ env.SCCACHE_KEY_DATE }}
+          key: sccache-windows-deps-amdgpu-v2-${{ env.SCCACHE_KEY_DATE }}
 
   oga:
     needs: ort
     runs-on: windows-2022
-    concurrency:
-      group: deps-oga-${{ github.ref }}-${{ github.sha }}
-      cancel-in-progress: false
 
     outputs:
       cache_key: ${{ steps.key.outputs.value }}
@@ -615,10 +589,9 @@ jobs:
         uses: actions/cache/restore@9255dc7a253b0ccc959486e2bca901246202afeb # v5.0.1
         with:
           path: ${{ runner.workspace }}/sccache-dir
-          key: sccache-windows-deps-oga-${{ github.ref }}:${{ env.SCCACHE_KEY_DATE }}
+          key: sccache-windows-deps-oga-v2-${{ env.SCCACHE_KEY_DATE }}
           restore-keys: |
-            sccache-windows-deps-oga-${{ github.ref }}:
-            sccache-windows-deps-oga-refs/heads/${{ github.event.repository.default_branch }}:
+            sccache-windows-deps-oga-v2-
 
       - name: Setup sccache
         if: steps.cache-oga.outputs.cache-hit != 'true'
@@ -763,7 +736,7 @@ jobs:
             "${{ runner.workspace }}/oga-artifacts/"
 
       - name: Save oga-artifacts
-        if: steps.cache-oga.outputs.cache-hit != 'true'
+        if: steps.cache-oga.outputs.cache-hit != 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main'
         continue-on-error: true
         uses: actions/cache/save@9255dc7a253b0ccc959486e2bca901246202afeb # v5.0.1
         with:
@@ -779,9 +752,9 @@ jobs:
           retention-days: 1
 
       - name: Save sccache directory
-        if: always() && steps.cache-oga.outputs.cache-hit != 'true'
+        if: always() && steps.cache-oga.outputs.cache-hit != 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main'
         continue-on-error: true
         uses: actions/cache/save@9255dc7a253b0ccc959486e2bca901246202afeb # v5.0.1
         with:
           path: ${{ runner.workspace }}/sccache-dir
-          key: sccache-windows-deps-oga-${{ github.ref }}:${{ env.SCCACHE_KEY_DATE }}
+          key: sccache-windows-deps-oga-v2-${{ env.SCCACHE_KEY_DATE }}
