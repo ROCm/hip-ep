@@ -227,6 +227,32 @@ def HoistPointwiseOverUpsamplePass
   let dependentDialects = ["mlir::tensor::TensorDialect"];
 }
 
+def RocMlirPreFusionPass
+    : Pass<"hip-rocmlir-pre-fusion", "mlir::func::FuncOp"> {
+  let summary = "Rewrite main_graph into forms the rocMLIR fusion can take";
+  let description = [{
+    Applies the pre-fusion patterns to the ops of the top-level block of
+    main_graph, the block that the anchor fusion plans, without folding. It
+    runs after hip-fuse-rocmlir-elementwise, so a pattern can see which
+    pointwise readers are grouped into hip.rocmlir_elementwise modules. The
+    patterns:
+
+    - A hip.gather of one constant in-range index on static floating-point
+      data becomes a tensor.extract_slice of the gathered axis, plus a
+      tensor.collapse_shape that drops the axis for a scalar index, when its
+      result has one reader that will likely run in a rocMLIR kernel: an
+      anchor, a module next to an anchor, a module that the anchor pass makes
+      into a kernel of its own (the test of its outlinesAlone), or a fusable
+      view whose result in turn has such a reader. A module
+      takes each input once, so one op inside it must read the input. The
+      fusion absorbs the view into that kernel, so the gather launch goes
+      away. A slice that a kernel reads through several readers, or that the
+      fusion declines, would become a copy for each HIP reader; a gather with
+      an identical sibling is skipped, since CSE would merge the two slices.
+  }];
+  let dependentDialects = ["mlir::tensor::TensorDialect"];
+}
+
 def RocMlirPrepareQuantPass
     : Pass<"hip-rocmlir-prepare-quant", "mlir::func::FuncOp"> {
   let summary = "Prepare the quantize trees of main_graph for rocMLIR kernels";
@@ -536,6 +562,15 @@ def PromoteStridedHipOperandsPass
     // consumer is rewritten to read from %tmp instead of %strided
     memref.dealloc %tmp : memref<...identity-layout...>
     ```
+
+    `hip.reverse` is skipped: its lowering reads the input through the memref
+    descriptor, so promoting it would only add a copy.
+
+    `hip.concat` reads each input from an offset-aware pointer, so contiguous
+    views (identity strides with any offset) are not promoted. When promoting
+    its strided inputs would launch at least one copy per input, the concat
+    is instead rewritten to one `memref.copy` per input into a
+    `memref.subview` of its output slot.
 
     DPS-init operands are intentionally left untouched because promoting a
     write target requires copy-back and must preserve read-before-write
