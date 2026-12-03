@@ -75,7 +75,6 @@ add_library(OnnxToHip STATIC
   FastGeluFusion.cpp
   ErfGeluFusion.cpp
   GroupNormDecompositionFusion.cpp
-  GegluFusion.cpp
   ProjectorOpsRewrites.cpp
   LpNormalizationConversion.cpp
   ReduceSumSquareConversion.cpp

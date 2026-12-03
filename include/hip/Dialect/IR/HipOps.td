@@ -3213,10 +3213,8 @@ def Hip_GegluOp : Hip_DpsOp_AutoReifyInfer<"geglu"> {
 
       output[..., j] = input[..., j] * gelu(input[..., F + j]),   j < F
 
-    This is the GEGLU feed-forward of diffusers' transformer blocks
-    (`hidden, gate = proj(x).chunk(2, dim=-1)`). The leading extents of input
-    and output are equal and the output's last extent is F. f16 and f32;
-    the arithmetic is f32.
+    The leading extents of input and output are equal and the output's last
+    extent is F. Supports f16 and f32; the arithmetic is f32.
 
     Example:
     ```mlir

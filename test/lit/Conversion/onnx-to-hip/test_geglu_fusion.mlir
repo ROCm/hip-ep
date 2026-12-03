@@ -4,28 +4,27 @@
 // ============================================================================
 // TEST PURPOSE:
 // Verify that the GEGLU feed-forward chain (value / gate Slices of one
-// projection, exact GELU of the gate as primitives, gating Mul) folds into a
-// single hip.geglu over the projection, in the spellings exporters and the
-// pre-lowering rewrites produce, and that a gate taken from a different
-// projection does not.
+// projection, exact GELU of the gate as primitives, gating Mul) lowers to the
+// canonical HIP form and then folds into one hip.geglu, and that a gate taken
+// from a different projection does not.
 // ============================================================================
 
-// RUN: hip-mlir-opt %s --hip-add-context-arg --convert-onnx-to-hip | FileCheck %s
+// RUN: hip-mlir-opt %s --hip-add-context-arg --convert-onnx-to-hip \
+// RUN:   --hip-fusion-transform | FileCheck %s
 
 module {
   func.func @main_graph(%arg0: tensor<1x1xf16>) -> tensor<1x1xf16> {
     return %arg0 : tensor<1x1xf16>
   }
 
-  // diffusers export: Mul(Mul(g, Add(Erf(Div(g, sqrt2)), 1)), 0.5), then
-  // Mul(h, gelu).
-  // CHECK-LABEL: func.func @geglu_diffusers
+  // Exact GELU as Mul(Mul(g, Add(Erf(Div(g, sqrt2)), 1)), 0.5).
+  // CHECK-LABEL: func.func @geglu_primitives
   // CHECK-NOT: hip.erf
   // CHECK: hip.geglu(%{{.*}}) ins(%{{.*}} : tensor<2x16x64xf16>) outs(%{{.*}} : tensor<2x16x32xf16>)
   // CHECK-NOT: hip.erf
   // CHECK-NOT: hip.mul
   // CHECK: return
-  func.func @geglu_diffusers(%p: tensor<2x16x64xf16>) -> tensor<2x16x32xf16> {
+  func.func @geglu_primitives(%p: tensor<2x16x64xf16>) -> tensor<2x16x32xf16> {
     %c0 = "onnx.Constant"() {value = dense<0> : tensor<1xi64>} : () -> tensor<1xi64>
     %c32 = "onnx.Constant"() {value = dense<32> : tensor<1xi64>} : () -> tensor<1xi64>
     %c64 = "onnx.Constant"() {value = dense<64> : tensor<1xi64>} : () -> tensor<1xi64>

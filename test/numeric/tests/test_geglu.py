@@ -3,7 +3,7 @@
 # Licensed under the MIT License.
 #
 
-"""Numeric coverage for the diffusers-style GEGLU frontend fusion."""
+"""Numeric coverage for the GEGLU frontend-to-runtime path."""
 
 import numpy as np
 import pytest
@@ -12,24 +12,24 @@ from onnx import TensorProto, helper, numpy_helper
 from framework.comparator import compare_outputs
 from framework.onnx_utils import make_model_from_nodes
 
-F16 = TensorProto.FLOAT16
-
 
 def _const(name, array):
     return numpy_helper.from_array(np.asarray(array), name=name)
 
 
-def _make_geglu_model(rows, hidden):
-    projection = helper.make_tensor_value_info("projection", F16, [2, rows, 2 * hidden])
-    output = helper.make_tensor_value_info("output", F16, [2, rows, hidden])
+def _make_geglu_model(rows, hidden, onnx_dtype, numpy_dtype):
+    projection = helper.make_tensor_value_info(
+        "projection", onnx_dtype, [2, rows, 2 * hidden]
+    )
+    output = helper.make_tensor_value_info("output", onnx_dtype, [2, rows, hidden])
     initializers = [
         _const("zero", np.array([0], np.int64)),
         _const("hidden", np.array([hidden], np.int64)),
         _const("two_hidden", np.array([2 * hidden], np.int64)),
         _const("axis", np.array([-1], np.int64)),
-        _const("sqrt2", np.array(1.4140625, np.float16)),
-        _const("one", np.array(1.0, np.float16)),
-        _const("half", np.array(0.5, np.float16)),
+        _const("sqrt2", np.array(np.sqrt(2.0), numpy_dtype)),
+        _const("one", np.array(1.0, numpy_dtype)),
+        _const("half", np.array(0.5, numpy_dtype)),
     ]
     nodes = [
         helper.make_node("Slice", ["projection", "zero", "hidden", "axis"], ["value"]),
@@ -50,16 +50,34 @@ def _make_geglu_model(rows, hidden):
 
 class TestGeglu:
     @pytest.mark.parametrize(
-        "rows,hidden",
+        "rows,hidden,onnx_dtype,numpy_dtype",
         [
-            (256, 320),
-            (64, 640),
-            (16, 1280),
+            pytest.param(256, 320, TensorProto.FLOAT16, np.float16, id="f16-small-320"),
+            pytest.param(64, 640, TensorProto.FLOAT16, np.float16, id="f16-small-640"),
+            pytest.param(
+                16, 1280, TensorProto.FLOAT16, np.float16, id="f16-small-1280"
+            ),
+            pytest.param(2, 17, TensorProto.FLOAT16, np.float16, id="f16-scalar-17"),
+            # [2, 4096, 2560] flattens to the 8192 x 1280 GEGLU shape.
+            pytest.param(
+                4096,
+                1280,
+                TensorProto.FLOAT16,
+                np.float16,
+                id="f16-8192x1280",
+            ),
+            pytest.param(32, 64, TensorProto.FLOAT, np.float32, id="f32-small"),
+            pytest.param(2, 17, TensorProto.FLOAT, np.float32, id="f32-scalar-17"),
         ],
     )
-    def test_sd15_shapes(self, model_runner, rows, hidden):
-        model = _make_geglu_model(rows, hidden)
+    def test_shapes(self, model_runner, rows, hidden, onnx_dtype, numpy_dtype):
+        model = _make_geglu_model(rows, hidden, onnx_dtype, numpy_dtype)
         rng = np.random.default_rng(12)
-        projection = (rng.standard_normal((2, rows, 2 * hidden)) * 2).astype(np.float16)
+        projection = (rng.standard_normal((2, rows, 2 * hidden)) * 2).astype(
+            numpy_dtype
+        )
         actual, expected = model_runner.run_sample(model, [projection])
-        compare_outputs(actual, expected, atol=2e-2, rtol=1e-2)
+        if numpy_dtype == np.float16:
+            compare_outputs(actual, expected, atol=2e-2, rtol=1e-2)
+        else:
+            compare_outputs(actual, expected, atol=2e-5, rtol=2e-5)

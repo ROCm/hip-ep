@@ -5,9 +5,8 @@
 
 // GEGLU: output[r, j] = input[r, j] * gelu(input[r, F + j]) for j < F, with
 // the exact (erf) GELU. The value and gate halves are the two halves of one
-// [rows, 2F] row, as diffusers' feed-forward chunks its projection, so the
-// kernel reads each projection element once and never materialises either
-// half. Math in fp32.
+// [rows, 2F] row. The kernel reads each input element once and never
+// materialises either half. Math in fp32.
 
 #include "debug_log.h"
 #include "hip_custom_kernels.h"

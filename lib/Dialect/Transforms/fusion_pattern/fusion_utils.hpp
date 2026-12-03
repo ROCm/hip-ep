@@ -17,6 +17,7 @@
 
 #include "llvm/ADT/APFloat.h"
 
+#include <cmath>
 #include <optional>
 
 namespace hip {
@@ -124,6 +125,18 @@ getScalarFloatConstantValue(mlir::Value value) {
 /// Read a scalar or statically one-element floating-point constant, applying
 /// supported casts before returning its value in double precision.
 inline std::optional<double> getScalarFloatConstant(mlir::Value value) {
+  if (auto reciprocal = value.getDefiningOp<mlir::hip::ReciprocalOp>()) {
+    std::optional<double> input = getScalarFloatConstant(reciprocal.getX());
+    if (!input || *input == 0.0)
+      return std::nullopt;
+    return 1.0 / *input;
+  }
+  if (auto sqrt = value.getDefiningOp<mlir::hip::SqrtOp>()) {
+    std::optional<double> input = getScalarFloatConstant(sqrt.getX());
+    if (!input || *input < 0.0)
+      return std::nullopt;
+    return std::sqrt(*input);
+  }
   std::optional<llvm::APFloat> result = getScalarFloatConstantValue(value);
   if (!result)
     return std::nullopt;
