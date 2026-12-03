@@ -45,7 +45,13 @@ void constrainBroadcast(Value lhs, Value rhs, ShapeConstraints &constraints) {
 void AddOp::constrainOperands(ShapeConstraints &constraints) {
   constrainBroadcast(getLhs(), getRhs(), constraints);
 }
+void SubOp::constrainOperands(ShapeConstraints &constraints) {
+  constrainBroadcast(getLhs(), getRhs(), constraints);
+}
 void MulOp::constrainOperands(ShapeConstraints &constraints) {
+  constrainBroadcast(getLhs(), getRhs(), constraints);
+}
+void DivOp::constrainOperands(ShapeConstraints &constraints) {
   constrainBroadcast(getLhs(), getRhs(), constraints);
 }
 GGML_SAME_SHAPE_AS(AddOp, 0)
@@ -54,10 +60,52 @@ LogicalResult AddOp::verify() {
   return verifyElementwiseBinary(*this, getLhs(), getRhs(), getResult());
 }
 
+GGML_SAME_SHAPE_AS(SubOp, 0)
+
+LogicalResult SubOp::verify() {
+  return verifyElementwiseBinary(*this, getLhs(), getRhs(), getResult());
+}
+
 GGML_SAME_SHAPE_AS(MulOp, 0)
 
 LogicalResult MulOp::verify() {
   return verifyElementwiseBinary(*this, getLhs(), getRhs(), getResult());
+}
+
+GGML_SAME_SHAPE_AS(DivOp, 0)
+
+LogicalResult DivOp::verify() {
+  return verifyElementwiseBinary(*this, getLhs(), getRhs(), getResult());
+}
+
+GGML_SAME_SHAPE_AS(ScaleOp, 0)
+
+LogicalResult ScaleOp::verify() {
+  if (!haveSameShapeAndElementType(getInput().getType(),
+                                   getResult().getType()) ||
+      !getInput().getType().getElementType().isF32()) {
+    return emitOpError("requires matching f32 input and result tensors");
+  }
+  if (failed(verifyFiniteFloat(*this, getScaleAttr(), "scale")) ||
+      failed(verifyFiniteFloat(*this, getBiasAttr(), "bias"))) {
+    return failure();
+  }
+  return success();
+}
+
+GGML_SAME_SHAPE_AS(ClampOp, 0)
+
+LogicalResult ClampOp::verify() {
+  if (!haveSameShapeAndElementType(getInput().getType(),
+                                   getResult().getType())) {
+    return emitOpError("requires input and result shapes and element types to "
+                       "match");
+  }
+  if (getMinimumAttr().getValue().isNaN() ||
+      getMaximumAttr().getValue().isNaN()) {
+    return emitOpError("requires non-NaN `minimum` and `maximum`");
+  }
+  return success();
 }
 
 GGML_SAME_SHAPE_AS(RmsNormOp, 0)
