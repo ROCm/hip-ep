@@ -410,6 +410,28 @@ def Ggml_SetRowsOp : Ggml_Op<"set_rows", [Pure, DestinationStyleOpInterface]> {
   let ggmlAliasedOperand = 2;
 }
 
+def Ggml_ConcatOp : Ggml_Op<"concat", [Pure]> {
+  let summary = "Join two tensors along one GGML dimension";
+  let description = [{
+    GGML's CONCAT (`ggml_concat`): `rhs` after `lhs` along GGML dimension
+    `dimension`, every other extent the two share.
+  }];
+  let arguments = (ins AnyRankedTensor:$lhs, AnyRankedTensor:$rhs,
+                       I64Attr:$dimension);
+  let results = (outs AnyRankedTensor:$result);
+  // GGML asserts the extents the two do not join along are equal, which
+  // says so where they were captured equal.
+  let extraClassDeclaration = [{
+    void constrainOperands(::mlir::ggml::ShapeConstraints &constraints);
+  }];
+
+  let ggmlOperation = "CONCAT";
+  let ggmlParameters = "ConcatParameters";
+  let ggmlSources = [
+    FromI32<"dimension", 0>
+  ];
+}
+
 def Ggml_FlashAttentionExtOp : Ggml_Op<"flash_attention_ext", [Pure, AttrSizedOperandSegments]> {
   let arguments = (ins
     AnyRankedTensor:$query,

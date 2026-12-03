@@ -1369,10 +1369,66 @@ struct ViewConversion final : OpConversionPattern<mlir::ggml::ViewOp> {
   }
 };
 
+/// GGML's CONCAT as `tensor.concat` along the joined dimension, every other
+/// extent proven equal and the joined one proven the operands' sum.
+struct ConcatConversion final : OpConversionPattern<mlir::ggml::ConcatOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult
+  matchAndRewrite(mlir::ggml::ConcatOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    auto resultType = dyn_cast<RankedTensorType>(op.getResult().getType());
+    if (!resultType || resultType.getRank() != kGgmlRank)
+      return op.emitOpError("HIP lowering requires rank-4 tensors");
+    const int64_t dimension = op.getDimension();
+    if (dimension < 0 || dimension >= kGgmlRank)
+      return op.emitOpError("requires a GGML dimension in [0, 4)");
+    // The tensor type spells GGML's dimensions outermost first.
+    const int64_t axis = kGgmlRank - 1 - dimension;
+    auto lhsType = dyn_cast<RankedTensorType>(op.getLhs().getType());
+    auto rhsType = dyn_cast<RankedTensorType>(op.getRhs().getType());
+    if (!lhsType || !rhsType || lhsType.getRank() != kGgmlRank ||
+        rhsType.getRank() != kGgmlRank)
+      return op.emitOpError("HIP lowering requires rank-4 tensor operands");
+    for (int64_t current = 0; current < kGgmlRank; ++current) {
+      if (current != axis) {
+        if (!haveEquivalentGgmlDimensionExtent(op.getLhs(), current,
+                                               op.getRhs(), current) ||
+            !haveEquivalentGgmlDimensionExtent(op.getLhs(), current,
+                                               op.getResult(), current)) {
+          return op.emitOpError()
+                 << "cannot prove matching non-concatenated GGML dimension "
+                 << current;
+        }
+        continue;
+      }
+      // The joined extent: one operand's static extent added to the other's.
+      const int64_t lhsExtent = lhsType.getDimSize(current);
+      const int64_t rhsExtent = rhsType.getDimSize(current);
+      bool proven = false;
+      if (!ShapedType::isDynamic(lhsExtent))
+        proven = haveGgmlDimensionExtentWithOffset(
+            op.getRhs(), current, op.getResult(), current, lhsExtent);
+      else if (!ShapedType::isDynamic(rhsExtent))
+        proven = haveGgmlDimensionExtentWithOffset(
+            op.getLhs(), current, op.getResult(), current, rhsExtent);
+      if (!proven) {
+        return op.emitOpError()
+               << "cannot prove concatenated GGML dimension " << current
+               << " from one dynamic operand plus one static operand";
+      }
+    }
+    rewriter.replaceOpWithNewOp<tensor::ConcatOp>(
+        op, resultType, axis, ValueRange{adaptor.getLhs(), adaptor.getRhs()});
+    return success();
+  }
+};
+
 } // namespace
 
 void populateGgmlLayoutConversionPatterns(RewritePatternSet &patterns) {
-  patterns.add<ReshapeConversion, ViewConversion>(patterns.getContext());
+  patterns.add<ConcatConversion, ReshapeConversion, ViewConversion>(
+      patterns.getContext());
 }
 
 } // namespace mlir::hip

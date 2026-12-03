@@ -9,6 +9,7 @@ add_library(GgmlDialectIR STATIC
   GgmlOps.cpp
   ops/AddId.cpp
   ops/Argsort.cpp
+  ops/Concat.cpp
   ops/Elementwise.cpp
   ops/FlashAttentionExt.cpp
   ops/GetRows.cpp
