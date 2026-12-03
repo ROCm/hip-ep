@@ -3,6 +3,10 @@
  * Licensed under the MIT License.
  */
 
+// On MSVC the HIP host API must precede the LLVM headers: one of them pulls in
+// <intrin.h>, which breaks HIP's vector types (as in LlvmIrJit.cpp).
+#include <hip/hip_runtime_api.h>
+
 #include "Engine.h"
 
 #include "Graph.h"
@@ -14,15 +18,10 @@
 #include "hip/Support/DiskFileSystem.h"
 #include "hip/artifact_abi.h"
 
-#include <hip/hip_runtime_api.h>
-
 #include "llvm/Support/FormatVariadic.h"
 #include "llvm/Support/JSON.h"
 
 #include <iterator>
-
-#include <dlfcn.h>
-#include <unistd.h>
 
 #include <algorithm>
 #include <chrono>
@@ -33,6 +32,20 @@
 #include <fstream>
 #include <map>
 #include <unordered_map>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <process.h>
+#include <windows.h>
+#else
+#include <dlfcn.h>
+#include <unistd.h>
+#endif
 
 namespace hipep_backend {
 namespace {
@@ -58,11 +71,22 @@ bool logging() {
 /// This library's file.
 const std::string &libraryPath() {
   static const std::string path = [] {
+#ifdef _WIN32
+    HMODULE module = nullptr;
+    wchar_t name[MAX_PATH] = {};
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                                GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            reinterpret_cast<LPCWSTR>(&libraryPath), &module) ||
+        GetModuleFileNameW(module, name, MAX_PATH) == 0)
+      return std::string();
+    return fs::absolute(fs::path(name)).string();
+#else
     Dl_info info{};
     if (dladdr(reinterpret_cast<const void *>(&libraryPath), &info) == 0 ||
         !info.dli_fname)
       return std::string();
     return fs::absolute(info.dli_fname).string();
+#endif
   }();
   return path;
 }

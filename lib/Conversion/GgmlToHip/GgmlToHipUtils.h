@@ -139,6 +139,32 @@ inline Value createGgmlEmptyTensor(OpBuilder &builder, Location loc,
   return empty.getResult();
 }
 
+/// A DPS tensor.empty for a GGML matrix product: the input's rows and
+/// batches, the weight's output width.
+inline Value createGgmlMatmulEmptyTensor(OpBuilder &builder, Location loc,
+                                         RankedTensorType resultType,
+                                         Value input, Value weight) {
+  auto inputType = dyn_cast<RankedTensorType>(input.getType());
+  auto weightType = dyn_cast<RankedTensorType>(weight.getType());
+  if (!inputType || !weightType || resultType.getRank() != 4 ||
+      inputType.getRank() != 4 || weightType.getRank() != 4) {
+    emitError(loc) << "cannot materialize a matmul result shape from "
+                   << input.getType() << " and " << weight.getType();
+    return {};
+  }
+  SmallVector<Value> dynamicSizes;
+  for (int64_t dimension : llvm::seq<int64_t>(4)) {
+    if (resultType.isDynamicDim(dimension)) {
+      dynamicSizes.push_back(
+          dimension < 3 ? tensor::DimOp::create(builder, loc, input, dimension)
+                        : tensor::DimOp::create(builder, loc, weight, 2));
+    }
+  }
+  return tensor::EmptyOp::create(builder, loc, resultType.getShape(),
+                                 resultType.getElementType(), dynamicSizes)
+      .getResult();
+}
+
 /// Create a DPS tensor.empty for a NumPy-style broadcast result. Each dynamic
 /// extent is read from the first operand that contributes a non-unit dimension
 /// at the corresponding right-aligned axis.
@@ -395,6 +421,7 @@ inline bool haveEquivalentGgmlDynamicExtent(Operation *op, Value input,
 
 void populateGgmlBasicConversionPatterns(RewritePatternSet &patterns);
 void populateGgmlFusionPatterns(RewritePatternSet &patterns);
+void populateGgmlArgsortPrefixFusionPatterns(RewritePatternSet &patterns);
 void populateGgmlRmsNormScaleFusionPatterns(RewritePatternSet &patterns);
 void populateHipAddRmsNormQ8FusionPatterns(RewritePatternSet &patterns);
 void populateHipKQuantSwiGluFusionPatterns(RewritePatternSet &patterns);

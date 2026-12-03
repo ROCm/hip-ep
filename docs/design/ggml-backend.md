@@ -40,7 +40,9 @@ python3 build.py --cmake_extra_defines HIPDNN_EP_BUILD_GGML=ON
 The install has `lib/libhipep_backend.so` (it exports `hipep_backend_*`
 alone and depends only on HIP), `include/hipep_backend.h`, the CMake package
 `lib/cmake/hipep_backend`, and beside it the kernel library the compiled
-code links against, `libcustom_kernels_<arch>.so`.
+code links against, `libcustom_kernels_<arch>.so`. On Windows they are
+`bin/hipep_backend.dll` with its import library `lib/hipep_backend.lib`, and
+`bin/custom_kernels_<arch>.dll`.
 
 hip-ep needs neither llama.cpp nor ggml to build: a split arrives as plain C
 (`hipep_backend.h`), and the few facts of ggml's the frontend needs - its
@@ -66,16 +68,16 @@ split by ggml-hip alone.
 
 ## What it takes
 
-This first version takes what a Llama-style dense decoder needs with
-`-fa on` (it is checked on Llama 3.2 3B Q4_K_S): weights Q4_K, Q5_K or Q6_K,
-F16 KV caches, and the operations `lib/HipepBackend/Ops.cpp` lists - `ADD`,
-`MUL`, `RMS_NORM`, `MUL_MAT`, `ROPE`, `GLU` (SwiGLU), `GET_ROWS` (F32),
-`SET_ROWS` (F32 rows into an F16 cache), `FLASH_ATTN_EXT` (masked, head
-widths 40 to 128 and 256, on llama.cpp's tile kernel) and the views
-(`VIEW`, `RESHAPE`, `PERMUTE`, `TRANSPOSE`). Several sequences are taken
-over one KV cache (`-kvu`); a cache of a stream per sequence is refused.
-Whatever it does not compile, ggml-hip runs
-(`HIPEP_BACKEND_OPS` narrows what it compiles, as a model it takes in part).
+It takes what a Llama-style dense decoder needs with `-fa on`: weights Q4_K,
+Q5_K or Q6_K, F16 KV caches, and the operations `lib/HipepBackend/Ops.cpp`
+lists - `ADD`, `MUL`, `RMS_NORM`, `MUL_MAT`, `ROPE`, `GLU` (SwiGLU), `GET_ROWS`
+(F32), `SET_ROWS` (F32 rows into an F16 cache), `FLASH_ATTN_EXT` (masked, head
+widths 40 to 128 and 256, on llama.cpp's tile kernel), the views (`VIEW`,
+`RESHAPE`, `PERMUTE`, `TRANSPOSE`), a router's `SOFT_MAX`, `ARGSORT`, `TOP_K`,
+`SUM_ROWS`, `SUB`, `DIV`, `SCALE` and `CLAMP`. Several sequences are taken over
+one KV cache (`-kvu`); a cache of a stream per sequence is refused. Whatever it
+does not compile, ggml-hip runs (`HIPEP_BACKEND_OPS` narrows what it compiles,
+as a model it takes in part).
 
 ## The library
 
@@ -190,12 +192,12 @@ Built with `HIPDNN_EP_BUILD_GGML`, where hip-ep keeps the like of it:
 ## The hip operations it lowers to
 
 `convert-ggml-to-hip` emits `hip` IR only. Besides hip-ep's element-wise,
-`rms_norm`, `rope`, `gather`, `cast`, `swiglu` and `scatter_nd` (a cache's
-new rows), the ggml splits use these, defined with the rest of the dialect
-(`include/hip/Dialect/IR/HipOps.td`, `HipKQuantOps.cpp`) and lowered to the
-runtime (`lib/Runtime/real/kquant.cpp`, `moe_route.cpp`, `token_major_gqa.cpp`)
-and its kernels (`lib/Runtime/Kernels/hip/kquant`, `token_major_gqa`, and
-QMoE's routing in `qmoe_kernel.hip`):
+`rms_norm`, `rope`, `gather`, `cast`, `swiglu`, `matmul`, `top_k` and
+`scatter_nd` (a cache's new rows), the ggml splits use these, defined with the
+rest of the dialect (`include/hip/Dialect/IR/HipOps.td`, `HipKQuantOps.cpp`)
+and lowered to the runtime (`lib/Runtime/real/kquant.cpp`, `moe_route.cpp`,
+`token_major_gqa.cpp`) and its kernels (`lib/Runtime/Kernels/hip/kquant`,
+`token_major_gqa`, and QMoE's routing in `qmoe_kernel.hip`):
 
 | op | |
 |---|---|
