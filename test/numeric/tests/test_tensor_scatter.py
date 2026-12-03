@@ -22,7 +22,9 @@ from framework.comparator import compare_outputs
 from framework.onnx_utils import make_model_from_nodes, np_to_onnx_type
 
 
-def _make_model(cache_shape, update_shape, dtype, with_indices, **attrs):
+def _make_model(
+    cache_shape, update_shape, dtype, with_indices, out_shape=None, **attrs
+):
     elem = np_to_onnx_type(dtype)
     inputs = [
         helper.make_tensor_value_info("past", elem, list(cache_shape)),
@@ -36,7 +38,7 @@ def _make_model(cache_shape, update_shape, dtype, with_indices, **attrs):
             )
         )
         node_inputs.append("write_indices")
-    out = helper.make_tensor_value_info("present", elem, list(cache_shape))
+    out = helper.make_tensor_value_info("present", elem, list(out_shape or cache_shape))
     node = helper.make_node("TensorScatter", node_inputs, ["present"], **attrs)
     model = make_model_from_nodes([node], inputs, [out], opset=24)
     # Opset 24 needs IR 11; newer onnx packages stamp a version ORT may not
@@ -207,6 +209,85 @@ class TestTensorScatter:
         expected[0, :, 0:2] = update[0]
         expected[1, :, 3:5] = update[1]
         np.testing.assert_array_equal(actual, expected)
+
+    def test_dynamic_trailing_dims_mismatch(self, model_runner, tmp_path):
+        """Independent dynamic dims after the axis are compared one by one:
+        an update [1, 2, 3, 4] against past [1, 8, 2, 6] fails the run,
+        although both have 12 elements per row."""
+        session = _ep_session(
+            model_runner,
+            _make_model([1, 8, "H", "D"], [1, 2, "G", "E"], np.float16, True, axis=1),
+            tmp_path / "tensor_scatter_trailing.onnx",
+        )
+        rng = np.random.default_rng(620)
+        past = rng.standard_normal([1, 8, 2, 6]).astype(np.float16)
+        wi = np.array([3], np.int64)
+        with pytest.raises(Exception):
+            session.run(
+                None,
+                {
+                    "past": past,
+                    "update": rng.standard_normal([1, 2, 3, 4]).astype(np.float16),
+                    "write_indices": wi,
+                },
+            )
+        update = rng.standard_normal([1, 2, 2, 6]).astype(np.float16)
+        (actual,) = session.run(
+            None, {"past": past, "update": update, "write_indices": wi}
+        )
+        expected = past.copy()
+        expected[0, 3:5] = update[0]
+        np.testing.assert_array_equal(actual, expected)
+
+    def test_static_output_dynamic_past(self, model_runner, tmp_path):
+        """A static 16-row output over a dynamic past fails the run when past
+        has another length, instead of copying past beyond the output."""
+        session = _ep_session(
+            model_runner,
+            _make_model(
+                [1, "S", 8], [1, 2, 8], np.float16, True, out_shape=[1, 16, 8], axis=1
+            ),
+            tmp_path / "tensor_scatter_static_out.onnx",
+        )
+        rng = np.random.default_rng(621)
+        update = rng.standard_normal([1, 2, 8]).astype(np.float16)
+        wi = np.array([5], np.int64)
+        with pytest.raises(Exception):
+            session.run(
+                None,
+                {
+                    "past": rng.standard_normal([1, 32, 8]).astype(np.float16),
+                    "update": update,
+                    "write_indices": wi,
+                },
+            )
+        past = rng.standard_normal([1, 16, 8]).astype(np.float16)
+        (actual,) = session.run(
+            None, {"past": past, "update": update, "write_indices": wi}
+        )
+        expected = past.copy()
+        expected[0, 5:7] = update[0]
+        np.testing.assert_array_equal(actual, expected)
+
+    def test_empty_cache_rejects_rows(self, model_runner, tmp_path):
+        """An empty cache takes no update rows: one row fails the run, in
+        linear and circular mode alike."""
+        rng = np.random.default_rng(622)
+        feeds = {
+            "past": np.zeros([1, 0, 8], np.float16),
+            "update": rng.standard_normal([1, 1, 8]).astype(np.float16),
+            "write_indices": np.array([0], np.int64),
+        }
+        for mode in ("linear", "circular"):
+            session = _ep_session(
+                model_runner,
+                _make_model(
+                    [1, "S", 8], [1, "U", 8], np.float16, True, axis=1, mode=mode
+                ),
+                tmp_path / f"tensor_scatter_empty_{mode}.onnx",
+            )
+            with pytest.raises(Exception):
+                session.run(None, feeds)
 
     def test_large_write_index(self, model_runner, tmp_path):
         """A write position near INT64_MAX wraps correctly in circular mode
