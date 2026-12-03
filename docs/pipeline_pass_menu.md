@@ -143,28 +143,30 @@ the compile is a warning, and the output is still written. The file is replaced
 atomically and flushed to disk before the rename. It is written owner-only
 (mode 0600, or on Windows an access list that names only you), so no one else
 can read it halfway. On POSIX a new file stays owner-only and a replaced one
-gets its old mode and group back, but not its owner, which becomes the user who
-ran the compile; on Windows the file stays private to you, and anyone else who
-needs it must be granted access afterwards. A symbolic link, in the file name
-or in any directory of the path, is followed to its target, which is created if
-the link is dangling. A dangling link is followed only by the rule the kernel
-uses in a shared directory like `/tmp`: its owner must be you or the
-directory's owner. On Windows the directory that must accept the new file (the
-nearest one that exists) is checked against its access list before the compile.
-The rename replaces the file, so ACLs, extended attributes and hard links of
-the old one are not carried over. `schema_version` is always written out.
-Compiles in one process take turns, but two processes writing it at once can
-lose one set of winners. The provider does the same as the flag through
-`HIPDNN_EP_ROCMLIR_PROBLEM_CACHE_RW=<file.json>`, except that a file it cannot
-use or update is reported and the compile still succeeds. A repeated problem in
-the same compile reuses the in-session winner, then a miss searches the
-selected space. A provider artifact records `+autotune=<space>` only. A table
-starts from a path that does not exist yet. The file has one point per unique
-problem and one config per distinct perfConfig, and `problem_cache_to_fb.py`
-compiles it to a `.fb` to ship it as a LUT. The flag requires autotune;
-`HIP_ROCMLIR_SKIP_BENCHMARKING` writes nothing. The provider's hip and TOSA
-dumps, `HIPDNN_EP_ROCMLIR_DUMP_HIP` and `_DUMP_TOSA`, are described in
-[rocmlir-fusion.md](design/rocmlir-fusion.md). Set
+gets its old group back and, only if that worked, its old mode (otherwise it
+stays owner-only, as it does when the old file or its directory has a POSIX
+ACL, whose mask the mode bits would otherwise misstate), but not its owner,
+which becomes the user who ran the compile; on Windows the file stays private
+to you, and anyone else who needs it must be granted access afterwards. A
+symbolic link, in the file name or in any directory of the path, is followed to
+its target, which is created if the link is dangling. A dangling link is
+followed only by the rule the kernel uses in a shared directory like `/tmp`:
+its owner must be you or the directory's owner. On Windows the directory that
+must accept the new file (the nearest one that exists) is checked against its
+access list before the compile. The rename replaces the file, so ACLs, extended
+attributes and hard links of the old one are not carried over. `schema_version`
+is always written out. Compiles in one process take turns, but two processes
+writing it at once can lose one set of winners. The provider does the same as
+the flag through `HIPDNN_EP_ROCMLIR_PROBLEM_CACHE_RW=<file.json>`, except that
+a file it cannot use or update is reported and the compile still succeeds. A
+repeated problem in the same compile reuses the in-session winner, then a miss
+searches the selected space. A provider artifact records `+autotune=<space>`
+only. A table starts from a path that does not exist yet. The file has one
+point per unique problem and one config per distinct perfConfig, and
+`problem_cache_to_fb.py` compiles it to a `.fb` to ship it as a LUT. The flag
+requires autotune; `HIP_ROCMLIR_SKIP_BENCHMARKING` writes nothing. The
+provider's hip and TOSA dumps, `HIPDNN_EP_ROCMLIR_DUMP_HIP` and `_DUMP_TOSA`,
+are described in [rocmlir-fusion.md](design/rocmlir-fusion.md). Set
 `HIP_ROCMLIR_SKIP_BENCHMARKING=1` (any present value other than `0`, including
 empty) to skip the GPU search and affix the first enumerated perfConfig.
 Neither the shipped LUT nor an external problem cache is consulted in that

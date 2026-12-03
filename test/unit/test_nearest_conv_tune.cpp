@@ -15,10 +15,12 @@
 #include "llvm/Support/raw_ostream.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -34,6 +36,9 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <sys/xattr.h>
+#endif
 #endif
 
 namespace {
@@ -1547,6 +1552,34 @@ int main() {
                      fs::is_regular_file(dir / "live_dir" / "c.json"),
                  "a live directory link is written through");
 
+          // ".." after a missing directory leads back to a directory that
+          // holds a link, and the link is still followed (the file is not
+          // replaced by a regular one).
+          fs::create_symlink("dotdot_target.json", dir / "dotdot.json", linkEc);
+          expect(!linkEc && mlir::hip::updateProblemCacheJsonFile(
+                                (dir / "dotdot_target.json").string(),
+                                "gfx1151", {{exact, tile32}}, error),
+                 "the table behind a link is created");
+          const std::string dotdot =
+              (dir / "no_such_dir" / ".." / "dotdot.json").string();
+          expect(mlir::hip::updateProblemCacheJsonFile(
+                     dotdot, "gfx1151", {{gemmAt(8), tile16}}, error) &&
+                     fs::is_symlink(fs::symlink_status(dir / "dotdot.json")) &&
+                     mlir::hip::loadProblemCacheLutJsonFile(
+                         (dir / "dotdot_target.json").string(), parentLut,
+                         error) &&
+                     parentLut.entries.size() == 2,
+                 "a link reached through a missing directory and .. is "
+                 "followed");
+          fs::create_symlink("dotdot_gone.json", dir / "dotdot2.json", linkEc);
+          expect(!linkEc &&
+                     mlir::hip::updateProblemCacheJsonFile(
+                         (dir / "no_such_dir" / ".." / "dotdot2.json").string(),
+                         "gfx1151", {{exact, tile32}}, error) &&
+                     fs::is_symlink(fs::symlink_status(dir / "dotdot2.json")) &&
+                     fs::is_regular_file(dir / "dotdot_gone.json"),
+                 "a dangling link reached the same way is followed too");
+
           // A loop of directory links cannot be resolved, so it is refused.
           fs::create_symlink("dloop_b", dir / "dloop_a", linkEc);
           fs::create_symlink("dloop_a", dir / "dloop_b", linkEc);
@@ -1772,6 +1805,45 @@ int main() {
       fs::permissions(locked, fs::perms::owner_write, fs::perm_options::add);
     }
 
+    // Numbers in a key that would overflow a product are held to a range, so
+    // that a query or a winner with absurd sizes is undefined behaviour for
+    // no one (the sanitizer build makes it an error) and just matches nothing.
+    {
+      const std::string huge =
+          "gfx1151\t20\t1\t-t f16 conv -F 1 -f NGC01 -I N01GC -O N01GC "
+          "-n 9223372036854775807 -c 9223372036854775807 -H "
+          "9223372036854775807 "
+          "-W 9223372036854775807 -k 9223372036854775807 -y "
+          "4611686018427387904 "
+          "-x 4611686018427387904 -p 9223372036854775807 -q "
+          "-9223372036854775807 "
+          "-u 1 -v 1 -l 9223372036854775807 -j 9223372036854775807 -g 1";
+      int64_t m = 0, n = 0, k = 0;
+      expect(mlir::hip::implicitGemmDims(huge, m, n, k) && m > 0 && n > 0 &&
+                 k > 0,
+             "a conv key with int64-sized numbers gives positive dimensions");
+      std::vector<ProblemCacheConvEntry> rows = {{exact, tile32}};
+      (void)mlir::hip::findNearestConvTune(huge, rows);
+      const std::string hugeGemm =
+          "gfx1151\t20\t1\t-t f16 -out_datatype f16 -transA false -transB "
+          "false -transO false -g 1 -m 1 -n 1 -k 1 -supportsSplitK true";
+      std::string overflowing = hugeGemm;
+      overflowing.replace(overflowing.find("-m 1"), 4,
+                          "-m 99999999999999999999");
+      (void)mlir::hip::implicitGemmDims(overflowing, m, n, k);
+      const std::string versionDigits =
+          "gemm:v" + std::string(40, '9') + ":1,2,3";
+      (void)mlir::hip::findNearestConvTune(exact, {{spatial96, versionDigits}});
+      expect(true, "huge numbers in a key are handled");
+
+      // A winner whose problem string is that large is stored with the
+      // dimensions the table cannot hold written as 0.
+      std::string merged;
+      expect(mlir::hip::mergeProblemCacheJson("", "gfx1151", {{huge, tile32}},
+                                              merged, error),
+             "a winner with int64-sized numbers merges");
+    }
+
 #ifndef _WIN32
     // The table can carry model metadata, so the rewrite never exposes it. A
     // new file is owner-only whatever the umask is, and a replaced file keeps
@@ -1805,8 +1877,77 @@ int main() {
                "a replaced table keeps its mode");
         fs::remove(kept);
       }
+
+      // A umask that takes away the owner's write bit would otherwise create
+      // the table read-only, and the next compile would refuse it.
+      ::umask(0277);
+      const std::string masked = (dir / "masked_new.json").string();
+      expect(mlir::hip::updateProblemCacheJsonFile(masked, "gfx1151",
+                                                   {{exact, tile32}}, error) &&
+                 modeOf(masked) == 0600,
+             "a new table is writable by its owner, whatever the umask");
+      mlir::hip::ProblemCacheLut maskedLut;
+      expect(mlir::hip::checkProblemCacheJsonFile(masked, "gfx1151", maskedLut,
+                                                  error) &&
+                 mlir::hip::updateProblemCacheJsonFile(
+                     masked, "gfx1151", {{gemmAt(24), tile32}}, error) &&
+                 modeOf(masked) == 0600,
+             "a table made under that umask can be updated again");
       ::umask(oldMask);
     }
+
+#ifdef __linux__
+    // The group bits of a file with an ACL are its mask, not what the owning
+    // group may do. This table's group is denied but its mask reads r--, so it
+    // shows as 0640; the replacement must not hand the group that read.
+    {
+      namespace fs = std::filesystem;
+      const std::string aclFile = (dir / "acl_table.json").string();
+      {
+        std::ofstream out(aclFile, std::ios::binary);
+        out << jsonText(dumpDoc());
+      }
+      // POSIX ACL v2: user_obj rw-, user 12345 r--, group_obj ---, mask r--,
+      // other ---.
+      const auto entry = [](uint16_t tag, uint16_t perm, uint32_t id) {
+        std::string bytes(8, '\0');
+        bytes[0] = static_cast<char>(tag & 0xff);
+        bytes[1] = static_cast<char>(tag >> 8);
+        bytes[2] = static_cast<char>(perm & 0xff);
+        bytes[3] = static_cast<char>(perm >> 8);
+        for (int i = 0; i < 4; ++i)
+          bytes[4 + i] = static_cast<char>((id >> (8 * i)) & 0xff);
+        return bytes;
+      };
+      std::string acl(4, '\0');
+      acl[0] = 2; // version
+      acl += entry(0x01, 6, 0xffffffffu);
+      acl += entry(0x02, 4, 12345);
+      acl += entry(0x04, 0, 0xffffffffu);
+      acl += entry(0x10, 4, 0xffffffffu);
+      acl += entry(0x20, 0, 0xffffffffu);
+      if (::setxattr(aclFile.c_str(), "system.posix_acl_access", acl.data(),
+                     acl.size(), 0) != 0) {
+        std::fprintf(stderr, "skipping ACL checks: %s\n", std::strerror(errno));
+      } else {
+        struct stat before {};
+        expect(::stat(aclFile.c_str(), &before) == 0 &&
+                   (before.st_mode & 0777) == 0640,
+               "the ACL's mask shows as the group bits");
+        expect(mlir::hip::updateProblemCacheJsonFile(
+                   aclFile, "gfx1151", {{gemmAt(24), tile32}}, error),
+               "a table with an ACL is rewritten");
+        struct stat after {};
+        expect(::stat(aclFile.c_str(), &after) == 0 &&
+                   (after.st_mode & 0777) == 0600,
+               "the mask's group bits are not put on the replacement");
+        expect(::getxattr(aclFile.c_str(), "system.posix_acl_access", nullptr,
+                          0) < 0,
+               "the replacement has no ACL");
+        fs::remove(aclFile);
+      }
+    }
+#endif
 #endif
 
 #ifndef _WIN32

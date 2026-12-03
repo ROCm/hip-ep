@@ -192,8 +192,13 @@ bool checkProblemCacheJsonFile(const std::string &path,
 // is created exclusively and readable by its owner only, whatever the umask is
 // (on Windows with an explicit, non-inherited access list that names only the
 // calling user), written and flushed to disk before the rename. On POSIX the
-// old file's mode and group are then put on it, so a shared cache keeps its
-// group access; on Windows the file stays private to its owner. The owner is
+// old file's group is then put on it and, only if that worked, its mode, so a
+// shared cache keeps its group access and a group that cannot be restored never
+// gets the old group bits (the file stays owner-only). A table that has a POSIX
+// ACL, or whose directory gives new files one, is replaced by an owner-only
+// file as well, because the group bits of its mode are the ACL's mask and
+// putting them on a file without that ACL would widen access. On Windows the
+// file stays private to its owner. The owner is
 // the caller's, which cannot be kept without root, and ACLs, extended
 // attributes and hard links of the old file are not carried over. The file is
 // read again at write time, not taken from an earlier load, so entries another
