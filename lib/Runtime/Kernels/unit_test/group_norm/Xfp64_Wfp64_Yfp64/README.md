@@ -47,33 +47,39 @@ Further inputs cover values across most of the dtype's range (overflow of
 intermediate sums), a group of one repeated large value (the output must be
 exactly beta, so the kernels subtract the mean before the affine instead of
 folding it into the bias), and a NaN in group 0 with +Inf as group 1's first
-value (both groups must be NaN and the others unaffected). Zero N, C and
-spatial extents must return success without touching memory.
+value (both groups must be NaN and the others unaffected). A group of one
+repeated value with a negative scale and a -0 bias has the norm -0, and the op
+must store -0 with every workspace: a zero of the output has the reference's
+sign. Zero N, C and spatial extents must return success without touching
+memory.
 
 ## Epilogue (`hip_group_norm_ex`)
 
 `hip_group_norm_ex` adds a residual tensor to the norm and applies ReLU or
 LeakyReLU (slope 0.2 here; an fp32 for every dtype). Each shape and layout
-runs these 17 cases; the largest tier3 shapes run only the three marked `*`:
+runs these 21 cases; the largest tier3 shapes run only the three marked `*`:
 
 | Workspace | Inputs | Epilogue |
 |---|---|---|
 | split | offset | ReLU + residual `*`; LeakyReLU + residual; cancelling residual; LeakyReLU + cancelling residual `*`; SiLU + residual; LeakyReLU alone |
 | split | NaN and Inf groups | ReLU alone `*`; ReLU + residual |
-| split | a group whose norm is -0 | ReLU + cancelling residual |
+| split | a group whose norm is -0 | ReLU + cancelling residual; LeakyReLU alone; cancelling residual |
 | none | offset | ReLU + residual; LeakyReLU + cancelling residual |
 | none | NaN and Inf groups | ReLU + residual |
-| none | a group whose norm is -0 | ReLU + cancelling residual |
+| none | a group whose norm is -0 | ReLU + cancelling residual; LeakyReLU alone |
 | too small, misaligned | offset | ReLU + residual; LeakyReLU + cancelling residual |
+| misaligned | a group whose norm is -0 | LeakyReLU alone |
 
-Besides the fp64 reference, the output must equal, element for element, a
+Besides the fp64 reference, the output must equal, bit for bit (so the sign
+of a zero counts; any NaN equals any NaN), a
 separate Add and Relu / LeakyRelu applied on the host to the tensor the op
 stores without the epilogue. That is what the epilogue stands for: for fp16
 and bf16 the norm is rounded to the element type before the residual is added,
 and the sum before the LeakyReLU slope. A cancelling residual is that stored
 tensor negated, so the output must be zero; an op that adds the residual to
 the unrounded norm leaves the bits the element type cannot hold. ReLU is the
-maximum against +0 and must give +0 for a NaN or -0 sum. SiLU after a residual
+maximum against +0 and must give +0 for a NaN or -0 sum; every other epilogue
+keeps a -0 norm or sum as -0. SiLU after a residual
 is compared with the reference only (the device's exp is not the host's).
 
 For fp16 the device can round the norm of such an epilogue once (its fp32 fma
@@ -92,7 +98,8 @@ and bf16, twice that for fp32, and is not part of `make test`.
 
 ## Shape coverage (3 tiers)
 
-Every tier runs all 8 layout x workspace combinations and the epilogue cases
+Every tier runs all 8 layout x workspace combinations (each also on the
+-0 group) and the epilogue cases
 on each selected shape (the largest tier3 shapes run only with the full
 workspace). `COVERAGE` only
 thins the shape list (N x C x spatial, groups): tier1 covers the small fused

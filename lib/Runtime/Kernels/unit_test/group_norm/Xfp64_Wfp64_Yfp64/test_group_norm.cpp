@@ -390,7 +390,8 @@ struct ResultRow {
 // kNonFinite puts a NaN inside group 0 and +Inf at the first element of
 // group 1: those groups must be NaN and every other group unaffected.
 // kNegativeZero is kConstantGroup with a negative scale and a -0 bias in
-// group 0, whose norm is then -0 (epilogue cases only).
+// group 0, whose norm is then -0: the op must store -0, which only a Relu
+// turns into +0.
 enum class Inputs {
   kSmallOffset,
   kLargeOffset,
@@ -511,16 +512,13 @@ T separate_ops(T norm, const T *residual, const Epilogue &ep) {
   return Info::store(y);
 }
 
-// Relu has one zero, +0. The other epilogues may differ from the separate
-// ops in the sign of a zero.
-template <typename T> bool same_element(T got, T want, int activation) {
+// The same bits, so the sign of a zero counts. Any NaN equals any NaN.
+template <typename T> bool same_element(T got, T want) {
   using Info = TypeInfo<T>;
   const auto g = Info::load(got), w = Info::load(want);
   if (std::isnan(g) || std::isnan(w))
     return std::isnan(g) && std::isnan(w);
-  if (activation == HIP_GROUP_NORM_ACT_RELU)
-    return std::memcmp(&got, &want, sizeof(T)) == 0;
-  return g == w;
+  return std::memcmp(&got, &want, sizeof(T)) == 0;
 }
 
 // The 16-bit float next to `v`, above or below it.
@@ -808,12 +806,22 @@ bool run_case(const Shape &s, uint64_t seed, int channels_last,
   for (int64_t i = 0; i < elements; ++i) {
     const double g = Info::to(got[i]);
     const double r = has_residual ? Info::to(hresidual[i]) : 0.0;
-    const double want = apply_epilogue(norm[i] + r, ep.activation, ep.alpha);
+    // Without a residual nothing is added: -0 + 0 would be +0.
+    const double want = apply_epilogue(has_residual ? norm[i] + r : norm[i],
+                                       ep.activation, ep.alpha);
     // A group that is not finite has no tolerance: its NaN stays NaN, or
     // Relu makes it 0.
     if (std::isnan(norm[i]) || std::isnan(want)) {
       const bool same = std::isnan(want) ? std::isnan(g) : g == want;
       if (!same && bad++ == 0) {
+        first_bad = i;
+        first_want = want;
+      }
+      continue;
+    }
+    // A zero has the reference's sign: a reciprocal of the output reads it.
+    if (g == 0.0 && want == 0.0 && std::signbit(g) != std::signbit(want)) {
+      if (bad++ == 0) {
         first_bad = i;
         first_want = want;
       }
@@ -844,8 +852,7 @@ bool run_case(const Shape &s, uint64_t seed, int channels_last,
   if (check_separate)
     for (int64_t i = 0; i < elements; ++i) {
       const T *r = has_residual ? &hresidual[i] : nullptr;
-      if (same_element(got[i], separate_ops<T>(stored_norm[i], r, ep),
-                       ep.activation))
+      if (same_element(got[i], separate_ops<T>(stored_norm[i], r, ep)))
         continue;
       if constexpr (Info::kNormRoundsOnce) {
         bool next = false;
@@ -853,8 +860,7 @@ bool run_case(const Shape &s, uint64_t seed, int channels_last,
           next = next ||
                  same_element(got[i],
                               separate_ops<T>(neighbour(stored_norm[i], above),
-                                              r, ep),
-                              ep.activation);
+                                              r, ep));
         if (next) {
           ++one_step;
           continue;
@@ -936,6 +942,11 @@ const EpilogueCase kEpilogueCases[] = {
      {kRelu, Residual::kRandom}, false},
     {WorkspaceMode::kFull, Inputs::kNegativeZero,
      {kRelu, Residual::kCancel}, false},
+    // Without a Relu the -0 norm stays -0, alone and plus a -0 residual.
+    {WorkspaceMode::kFull, Inputs::kNegativeZero,
+     {kLeaky, Residual::kNone, kLeakySlope}, false},
+    {WorkspaceMode::kFull, Inputs::kNegativeZero,
+     {HIP_GROUP_NORM_ACT_NONE, Residual::kCancel}, false},
     // The fused fallback, the shrunk split and scalar access.
     {WorkspaceMode::kNone, Inputs::kSmallOffset,
      {kRelu, Residual::kRandom}, false},
@@ -945,6 +956,8 @@ const EpilogueCase kEpilogueCases[] = {
      {kRelu, Residual::kRandom}, false},
     {WorkspaceMode::kNone, Inputs::kNegativeZero,
      {kRelu, Residual::kCancel}, false},
+    {WorkspaceMode::kNone, Inputs::kNegativeZero,
+     {kLeaky, Residual::kNone, kLeakySlope}, false},
     {WorkspaceMode::kSmall, Inputs::kSmallOffset,
      {kRelu, Residual::kRandom}, false},
     {WorkspaceMode::kSmall, Inputs::kSmallOffset,
@@ -953,6 +966,8 @@ const EpilogueCase kEpilogueCases[] = {
      {kRelu, Residual::kRandom}, false},
     {WorkspaceMode::kMisaligned, Inputs::kSmallOffset,
      {kLeaky, Residual::kCancel, kLeakySlope}, false},
+    {WorkspaceMode::kMisaligned, Inputs::kNegativeZero,
+     {kLeaky, Residual::kNone, kLeakySlope}, false},
 };
 
 template <typename T>
@@ -965,7 +980,8 @@ bool run_dtype(const Shape &s, uint64_t seed, int coverage,
   for (int channels_last : {1, 0}) {
     for (Inputs inputs :
          {Inputs::kSmallOffset, Inputs::kLargeOffset, Inputs::kOutliers,
-          Inputs::kWideRange, Inputs::kConstantGroup, Inputs::kNonFinite})
+          Inputs::kWideRange, Inputs::kConstantGroup, Inputs::kNonFinite,
+          Inputs::kNegativeZero})
       ok = run_case<T>(s, seed, channels_last, WorkspaceMode::kFull, inputs,
                        activation, stream) &&
            ok;
@@ -978,9 +994,10 @@ bool run_dtype(const Shape &s, uint64_t seed, int coverage,
       continue;
     for (WorkspaceMode mode : {WorkspaceMode::kNone, WorkspaceMode::kSmall,
                                WorkspaceMode::kMisaligned})
-      ok = run_case<T>(s, seed, channels_last, mode, Inputs::kSmallOffset,
-                       activation, stream) &&
-           ok;
+      for (Inputs inputs : {Inputs::kSmallOffset, Inputs::kNegativeZero})
+        ok = run_case<T>(s, seed, channels_last, mode, inputs, activation,
+                         stream) &&
+             ok;
     // The fused fallback has its own variance and apply paths.
     for (Inputs inputs :
          {Inputs::kOutliers, Inputs::kConstantGroup, Inputs::kNonFinite})

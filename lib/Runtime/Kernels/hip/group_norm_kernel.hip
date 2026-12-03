@@ -149,7 +149,8 @@ template <typename T> struct Epilogue {
 
 // `d` is x - mean. Folding the mean into the bias instead (x * a + b) cancels
 // two terms of size |mean| * a, which costs accuracy when |mean| >> stddev.
-// `r` is the residual element (0 when there is none).
+// `r` is the residual element, or -0 when there is none: y + -0 is y for
+// every y, where y + +0 turns a -0 norm into +0.
 //
 // A RoundedEpilogue element rounds the norm before the residual is added and
 // the sum before the LeakyRelu slope, which is where the separate ops read a
@@ -189,15 +190,17 @@ applyAffine(typename Tr::Compute d, typename Tr::Compute a,
   }
 }
 
-// Loads V residual elements, or zeros when there is no residual.
+// Loads V residual elements, or -0 (see applyAffine) when there is no
+// residual.
 template <typename T, int V>
 __device__ inline void loadResidual(const T *r, int64_t offset,
                                     typename GroupNormTraits<T>::Compute (&out)[V]) {
   using Tr = GroupNormTraits<T>;
+  using A = typename Tr::Compute;
   if (!r) {
 #pragma unroll
     for (int k = 0; k < V; ++k)
-      out[k] = 0;
+      out[k] = -A(0);
     return;
   }
   GnVec<T, V> v = *reinterpret_cast<const GnVec<T, V> *>(r + offset);
@@ -836,7 +839,7 @@ __global__ void __launch_bounds__(kBlock)
     int64_t c;
     int64_t off = offsetOf(i, c);
     A a = Tr::load(scale[c]) * invStd;
-    A r = ep.residual ? Tr::load(ep.residual[off]) : A(0);
+    A r = ep.residual ? Tr::load(ep.residual[off]) : -A(0);
     y[off] = Tr::store(applyAffine<Tr>(Tr::load(x[off]) - mean, a,
                                        Tr::load(bias[c]), r, ep.activation,
                                        ep.alpha));

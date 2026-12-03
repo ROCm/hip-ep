@@ -217,12 +217,14 @@ COVERAGE=N` (any leaf, or the top-level aggregator) builds and runs it.
   6 shapes, tier2 = 10, tier3 = 12) that covers odd channels per group,
   G = 1, G = C, spatial 1 and prime, groups wider than one block and the
   Stable Diffusion VAE shapes. Every case also checks guard regions, and the
-  split case checks bitwise-identical output over two launches. Each shape
-  and layout also runs a hand-picked list of 17 `hip_group_norm_ex` cases
+  split case checks bitwise-identical output over two launches. A group
+  whose norm is -0 runs in each of the 8 combos and must stay -0. Each shape
+  and layout also runs a hand-picked list of 21 `hip_group_norm_ex` cases
   (`kEpilogueCases`: a residual, ReLU and LeakyReLU over the same four
-  workspace situations, a residual that cancels the norm, and NaN and -0 sums
-  under ReLU), whose output must also equal a separate Add and activation
-  applied to the op's own output without the epilogue.
+  workspace situations, a residual that cancels the norm, NaN and -0 sums
+  under ReLU, and a -0 norm without it), whose output must also equal, bit
+  for bit, a separate Add and activation applied to the op's own output
+  without the epilogue.
 
 A new op's test cpp should follow whichever of the above shapes fit it best:
 if the kernel's dispatch paths are better covered by a small hand-picked
