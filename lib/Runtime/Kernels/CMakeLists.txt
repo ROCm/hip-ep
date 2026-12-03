@@ -81,6 +81,7 @@ set(_kernel_sources
     hip/gather_kernel.hip
     hip/gather_elements_kernel.hip
     hip/top_k_kernel.hip
+    hip/token_selection.hip
     hip/random_normal_like_kernel.hip
     hip/arg_max_kernel.hip
     hip/scatter_elements_kernel.hip
