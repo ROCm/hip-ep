@@ -671,7 +671,7 @@ int wrap_qmoe(RuntimeState *, const void *, const void *, const void *,
               const void *, const void *, const void *, const void *, void *,
               int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t,
               int64_t, int64_t, float, float, float, int64_t, int64_t,
-              const void *, int64_t, float);
+              const void *, int64_t, float, float);
 
 struct Case {
   int64_t m = 1, h = 128, inter = 128, experts = 8, topk = 2, gs = 32;
@@ -1008,7 +1008,7 @@ static bool runCase(const Case &c, int iters, unsigned seed) {
         w1.zeros.empty() ? nullptr : part(2, dz1),
         w2.zeros.empty() ? nullptr : part(6, dz2), nullptr, dy, c.m, c.h,
         c.inter, c.experts, c.topk, 4, c.gs, 1, 0, c.alpha, c.beta, c.limit,
-        c.normalize, 2, nullptr, HIPDNN_EP_QMOE_ROUTING_SOFTMAX, 1.0f);
+        c.normalize, 2, nullptr, HIPDNN_EP_QMOE_ROUTING_SOFTMAX, 1.0f, 0.0f);
     if (rc && !status)
       status = rc;
   };
@@ -1158,6 +1158,22 @@ int main(int argc, char **argv) {
                     cases.push_back(c);
                     ++index;
                   }
+      // Routing over 257-512 experts (16 per lane) at k = 10, whose
+      // single-token FC2 runs the 64-thread block at inter <= 768 and the
+      // 128-thread block above. "ties" routes on equal logits, so the
+      // selection rests on the lowest-index tie-break.
+      for (const char *pattern : {"balanced", "ties"})
+        for (int64_t inter : {128, 1024})
+          for (int64_t m : {1, 9}) {
+            Case c;
+            c.m = m;
+            c.h = 256;
+            c.inter = inter;
+            c.experts = 512;
+            c.topk = 10;
+            c.routing = pattern;
+            cases.push_back(c);
+          }
     }
     for (const Case &c : cases)
       validate(c);
