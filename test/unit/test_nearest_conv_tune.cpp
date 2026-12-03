@@ -1503,6 +1503,34 @@ int main() {
                      fs::is_regular_file(dir / "live_dir" / "c.json"),
                  "a live directory link is written through");
 
+          // ".." after a missing directory leads back to a directory that
+          // holds a link, and the link is still followed (the file is not
+          // replaced by a regular one).
+          fs::create_symlink("dotdot_target.json", dir / "dotdot.json", linkEc);
+          expect(!linkEc && mlir::hip::updateProblemCacheJsonFile(
+                                (dir / "dotdot_target.json").string(),
+                                "gfx1151", {{exact, tile32}}, error),
+                 "the table behind a link is created");
+          const std::string dotdot =
+              (dir / "no_such_dir" / ".." / "dotdot.json").string();
+          expect(mlir::hip::updateProblemCacheJsonFile(
+                     dotdot, "gfx1151", {{gemmAt(8), tile16}}, error) &&
+                     fs::is_symlink(fs::symlink_status(dir / "dotdot.json")) &&
+                     mlir::hip::loadProblemCacheLutJsonFile(
+                         (dir / "dotdot_target.json").string(), parentLut,
+                         error) &&
+                     parentLut.entries.size() == 2,
+                 "a link reached through a missing directory and .. is "
+                 "followed");
+          fs::create_symlink("dotdot_gone.json", dir / "dotdot2.json", linkEc);
+          expect(!linkEc &&
+                     mlir::hip::updateProblemCacheJsonFile(
+                         (dir / "no_such_dir" / ".." / "dotdot2.json").string(),
+                         "gfx1151", {{exact, tile32}}, error) &&
+                     fs::is_symlink(fs::symlink_status(dir / "dotdot2.json")) &&
+                     fs::is_regular_file(dir / "dotdot_gone.json"),
+                 "a dangling link reached the same way is followed too");
+
           // A loop of directory links cannot be resolved, so it is refused.
           fs::create_symlink("dloop_b", dir / "dloop_a", linkEc);
           fs::create_symlink("dloop_a", dir / "dloop_b", linkEc);

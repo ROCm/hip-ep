@@ -1430,16 +1430,11 @@ bool resolveWriteTarget(const std::string &path, std::filesystem::path &target,
     const fs::path next = current / part;
     const fs::file_status link = fs::symlink_status(next, ec);
     if (link.type() == fs::file_type::not_found) {
-      // Nothing here, so nothing below it exists either.
+      // Nothing here yet. The walk goes on anyway: what follows may be ".."
+      // back to a directory that does hold a symbolic link, and that link
+      // still has to be followed.
       current = next;
-      while (!pending.empty()) {
-        if (pending.front() == "..")
-          current = current.parent_path();
-        else if (pending.front() != ".")
-          current /= pending.front();
-        pending.pop_front();
-      }
-      break;
+      continue;
     }
     if (ec) {
       error = "cannot resolve problem cache " + path + ": " + ec.message();
@@ -1863,10 +1858,15 @@ bool writeNewFile(const std::filesystem::path &path, std::string_view text,
 #ifndef _WIN32
   // Best effort: a failure here is not worth losing the winners over, and the
   // file is then only more private than the one it replaces. The group goes
-  // first, because changing it can clear the set-group-ID bit of the mode.
-  if (groupId)
-    (void)::fchown(fd, static_cast<uid_t>(-1), static_cast<gid_t>(*groupId));
-  if (finalPerms)
+  // first, because changing it can clear the set-group-ID bit of the mode. The
+  // mode is applied only once the group is the old one: the group bits of the
+  // old mode were meant for that group, and on the file's other group (say
+  // one the caller has left, so that fchown is refused) they would expose the
+  // table to people who never had access to it. The file then stays 0600.
+  const bool groupRestored =
+      groupId &&
+      ::fchown(fd, static_cast<uid_t>(-1), static_cast<gid_t>(*groupId)) == 0;
+  if (finalPerms && groupRestored)
     (void)::fchmod(fd, static_cast<mode_t>(*finalPerms) & 0777);
 #endif
   if (!sync()) {
