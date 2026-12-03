@@ -132,6 +132,22 @@ The `hf` command requires `huggingface_hub` 0.34 or later; with an earlier versi
 
 Then run the folder with an ONNX Runtime GenAI (OGA) application, for example `model_benchmark -i models/qwen3.6-35b-a3b`; [OGA end-to-end benchmarking](quick_start.md#oga-end-to-end-benchmarking-with-model_benchmark) describes the setup.
 
+### Experimental QMoE cache policies on Windows
+
+The offloaded expert cache uses stock LRU by default. In a serialized
+benchmark process, set `HIPDNN_EP_QMOE_EXPERT_POLICY` to `grouped_lru` to
+protect all experts required by each callback before choosing victims. Set it
+to `reuse` to add decode-time reuse scoring with LRU tie-breaking. Set
+`HIPDNN_EP_QMOE_EXPERT_CACHE_MB=2048` to force an expert cache with the same
+2 GiB budget for the stock and experimental policies.
+
+Load the same `hipgpu.dll` as the inference session and call its experimental
+`hipdnn_ep_set_qmoe_request(uint64_t)` entry point before each phase. Use a
+nonzero request number shifted left by one before prompt ingestion, set bit
+zero after the first emitted token, and pass zero at request end. Both
+experimental policies use stock LRU when the marker is clear. Use one active
+request per process with this diagnostic interface.
+
 ## Adding, changing or removing a model
 
 1. Add an entry when AMD makes the GPU EP export of a model public on Hugging Face, at the position that the order above gives it. Remove the entry when the export is no longer public.

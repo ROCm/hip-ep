@@ -250,6 +250,7 @@ inline llvm::Error installPlatformSymbolShims(llvm::orc::LLJIT & /*jit*/) {
 // objects into the host image (EP DLL / hip-test / hip-inspect).
 extern "C" void *hipdnn_ep_get_current_stream(void);
 extern "C" void hipdnn_ep_set_current_stream(void *stream);
+extern "C" uint64_t hipdnn_ep_get_qmoe_request(void);
 extern "C" int hipdnn_ep_roctx_range_push(const char *name);
 extern "C" void hipdnn_ep_roctx_range_pop(void);
 extern "C" int hipdnn_ep_roctx_enabled(void);
@@ -266,6 +267,8 @@ llvm::Error installRuntimeNativeShims(llvm::orc::LLJIT &jit) {
       reinterpret_cast<void *>(&hipdnn_ep_get_current_stream));
   add("hipdnn_ep_set_current_stream",
       reinterpret_cast<void *>(&hipdnn_ep_set_current_stream));
+  add("hipdnn_ep_get_qmoe_request",
+      reinterpret_cast<void *>(&hipdnn_ep_get_qmoe_request));
   add("hipdnn_ep_roctx_range_push",
       reinterpret_cast<void *>(&hipdnn_ep_roctx_range_push));
   add("hipdnn_ep_roctx_range_pop",
