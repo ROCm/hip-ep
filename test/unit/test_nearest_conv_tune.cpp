@@ -1833,6 +1833,22 @@ int main() {
                "a replaced table keeps its mode");
         fs::remove(kept);
       }
+
+      // A umask that takes away the owner's write bit would otherwise create
+      // the table read-only, and the next compile would refuse it.
+      ::umask(0277);
+      const std::string masked = (dir / "masked_new.json").string();
+      expect(mlir::hip::updateProblemCacheJsonFile(masked, "gfx1151",
+                                                   {{exact, tile32}}, error) &&
+                 modeOf(masked) == 0600,
+             "a new table is writable by its owner, whatever the umask");
+      mlir::hip::ProblemCacheLut maskedLut;
+      expect(mlir::hip::checkProblemCacheJsonFile(masked, "gfx1151", maskedLut,
+                                                  error) &&
+                 mlir::hip::updateProblemCacheJsonFile(
+                     masked, "gfx1151", {{gemmAt(24), tile32}}, error) &&
+                 modeOf(masked) == 0600,
+             "a table made under that umask can be updated again");
       ::umask(oldMask);
     }
 #endif
