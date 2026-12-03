@@ -1397,6 +1397,10 @@ HIP_KERNEL_API int hip_gqa_flash_prefill_v3_configured(
  * skv, or 1 to broadcast); pass null ids for no mask. Returns 0 on success,
  * -1 if the (padded) head dim is unsupported (> 256) or an id length is wrong.
  */
+static inline int hip_mha_flash_prefill_supports_head_dim(int d) {
+  return d > 0 && (d <= 128 || (d > 240 && d <= 256));
+}
+
 HIP_KERNEL_API int hip_mha_flash_prefill(
     void* stream, const void* Q, const void* Kcache, const void* Vcache,
     void* O, int B, int N, int sq, int skv, int d, int max_seq, float scale,

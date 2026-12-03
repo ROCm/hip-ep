@@ -81,19 +81,22 @@ class TestVisionAttention:
         )
         compare_outputs(actual, expected, atol=4e-3)
 
-
     @pytest.mark.parametrize("case", ["zero_scale", "finite_fill", "large_values"])
     def test_extreme_attention(self, model_runner, case):
         seq, heads, dim = 64, 2, 16
         model = _make_model(seq, heads, dim)
         for init in model.graph.initializer:
             if init.name == "scale":
-                init.CopyFrom(numpy_helper.from_array(
-                    np.array(0 if case == "zero_scale" else 1, dtype=np.float16),
-                    "scale"))
+                init.CopyFrom(
+                    numpy_helper.from_array(
+                        np.array(0 if case == "zero_scale" else 1, dtype=np.float16),
+                        "scale",
+                    )
+                )
             if init.name == "fill" and case == "finite_fill":
-                init.CopyFrom(numpy_helper.from_array(
-                    np.array(-65504, dtype=np.float16), "fill"))
+                init.CopyFrom(
+                    numpy_helper.from_array(np.array(-65504, dtype=np.float16), "fill")
+                )
         q = np.zeros((seq, heads, dim), dtype=np.float16)
         k = np.zeros_like(q)
         v = np.zeros_like(q)

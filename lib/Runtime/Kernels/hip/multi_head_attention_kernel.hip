@@ -521,6 +521,8 @@ extern "C" int hip_mha_flash_prefill(void *stream, const void *Q,
                                      int d, int max_seq, float scale,
                                      const void *row_ids, const void *col_ids,
                                      int row_ids_len, int col_ids_len) {
+  if (!hip_mha_flash_prefill_supports_head_dim(d))
+    return -1;
   hipStream_t s = reinterpret_cast<hipStream_t>(stream);
   const _Float16 *q = reinterpret_cast<const _Float16 *>(Q);
   const _Float16 *k = reinterpret_cast<const _Float16 *>(Kcache);
