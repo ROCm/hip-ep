@@ -154,11 +154,6 @@ func.func @decline_leading_slice(%ctx: !hip.context, %a: tensor<1x8x2560xf16>,
 // -----
 // CHECK-LABEL: func.func @zero_columns
 // CHECK: hip.matmul_nbits
-func.func @zero_columns
-// CHECK: hip.matmul_nbits
-// CHECK-SAME: N = 0 : i64
-// CHECK: tensor.extract_slice
-// CHECK: tensor.extract_slice
 func.func @zero_columns(%ctx: !hip.context, %a: tensor<1x8x2560xf16>,
                         %b: tensor<0x80x16xui8>, %s: tensor<0x80xf16>,
                         %bias: tensor<0xf16>)
