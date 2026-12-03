@@ -175,8 +175,7 @@ int wrap_elementwise(RuntimeState *state, int op_state_slot, void *lhs,
         static_cast<hipStream_t>(hipdnn_ep_state_get_stream(state));
     hipError_t err = hipMemsetAsync(output, 0, bytes, stream);
     if (err != hipSuccess) {
-      fprintf(stderr,
-              "error: [elementwise-empty] hipMemsetAsync failed: %s\n",
+      fprintf(stderr, "error: [elementwise-empty] hipMemsetAsync failed: %s\n",
               hipGetErrorString(err));
       return -1;
     }

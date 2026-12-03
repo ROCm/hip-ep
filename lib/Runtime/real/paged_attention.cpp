@@ -46,9 +46,10 @@ int resolve_cache_target(hipStream_t stream, void *cache, void *cache_out,
   hipError_t err =
       hipMemcpyAsync(cache_out, cache, bytes, hipMemcpyDeviceToDevice, stream);
   if (err != hipSuccess) {
-    fprintf(stderr,
-            "error: [REAL] wrap_paged_attention: %s cache D2D copy failed: %s\n",
-            name, hipGetErrorString(err));
+    fprintf(
+        stderr,
+        "error: [REAL] wrap_paged_attention: %s cache D2D copy failed: %s\n",
+        name, hipGetErrorString(err));
     return -1;
   }
   *target = cache_out;
@@ -87,7 +88,8 @@ int wrap_paged_attention(RuntimeState *state, void *query, void *key,
     return -1;
   }
   if (head_size <= 0) {
-    fprintf(stderr, "error: [REAL] wrap_paged_attention: invalid head_size=%lld\n",
+    fprintf(stderr,
+            "error: [REAL] wrap_paged_attention: invalid head_size=%lld\n",
             (long long)head_size);
     return -1;
   }
