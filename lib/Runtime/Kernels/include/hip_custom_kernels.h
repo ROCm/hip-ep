@@ -4643,6 +4643,15 @@ HIP_KERNEL_API int hip_kquant_get_rows(void *stream, const void *table,
                                        int64_t width, int format_id,
                                        int *error_flag);
 
+/* A strided read of `src` made dense: element (i0, i1, i2, i3) of `dst`
+ * (extents[0..3], outermost first) is source element
+ * offset + sum(i_d * strides[d]); elements are moved as words of
+ * element_bytes (1, 2, 4 or 8). extents and strides are host arrays. */
+HIP_KERNEL_API int hip_strided_gather(void *stream, void *dst, const void *src,
+                                      int64_t element_bytes,
+                                      const int64_t *extents, int64_t offset,
+                                      const int64_t *strides);
+
 /* Two to eight rows run llama.cpp's MMVQ over several columns, whose
  * Q4_K/Q5_K minimums take the quants' integer sums as llama.cpp's do. */
 HIP_KERNEL_API int hip_kquant_matmul_q8_1(void *stream,

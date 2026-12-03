@@ -236,6 +236,7 @@ ranges - a fused QKV or gate-up weight's parts, as views or a one-operand GLU's
 halves - becomes a projection of each range's rows of the weight
 (`row_offset`), read in place, so no part is copied out of the product and the
 gate-up halves fuse with their GLU (`KQuantSwiGluFusion.cpp`).
+| `hip.strided_gather` | a strided read of a buffer made dense, offset and strides at run time: a view no slice of its storage is |
 
 ## Checking it
 

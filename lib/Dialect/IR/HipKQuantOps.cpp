@@ -272,6 +272,7 @@ DEFINE_DPS_METHODS(GatedDeltaNetGgmlOp, getOutputMutable)
 DEFINE_DPS_METHODS(GatedDeltaNetGgmlCacheOp, getOutputsMutable)
 DEFINE_DPS_METHODS(TokenMajorGqaOp, getOutputMutable)
 DEFINE_DPS_METHODS(KQuantGetRowsOp, getOutputMutable)
+DEFINE_DPS_METHODS(StridedGatherOp, getOutputMutable)
 
 #undef DEFINE_DPS_METHODS
 
@@ -716,3 +717,23 @@ LogicalResult GatedDeltaNetGgmlCacheOp::verify() {
   }
   return success();
 }
+LogicalResult StridedGatherOp::verify() {
+  if (failed(verifyDpsMode(*this)))
+    return failure();
+  if (!hasIdentityMemRefLayout(getOutput()))
+    return emitOpError("requires an identity-layout output memref");
+  auto sourceType = cast<ShapedType>(getSource().getType());
+  auto outputType = cast<ShapedType>(getOutput().getType());
+  if (outputType.getRank() != 4 || getStrides().size() != 4)
+    return emitOpError("requires a rank-4 output and a stride for each of "
+                       "its dimensions");
+  if (sourceType.getElementType() != outputType.getElementType())
+    return emitOpError("requires the source's element type");
+  Type element = outputType.getElementType();
+  const unsigned bits =
+      element.isIntOrFloat() ? element.getIntOrFloatBitWidth() : 0;
+  if (bits != 8 && bits != 16 && bits != 32 && bits != 64)
+    return emitOpError("requires elements of 1, 2, 4 or 8 bytes");
+  return success();
+}
+

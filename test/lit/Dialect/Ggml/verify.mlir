@@ -289,7 +289,6 @@ func.func @concat_element_type(%lhs: tensor<1x1x2x3xf32>, %rhs: tensor<1x1x2x3xf
   return
 }
 
-
 // -----
 
 // A pad grows each dimension by the zeros before and after it.

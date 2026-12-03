@@ -525,10 +525,12 @@ if(NOT BUILD_MOCK_RUNTIME)
         compile_to_bitcode(real/token_major_gqa.cpp runtime_token_major_gqa.bc)
         compile_to_bitcode(real/gated_delta_net_ggml.cpp
                            runtime_gated_delta_net_ggml.bc)
+        compile_to_bitcode(real/strided_gather.cpp runtime_strided_gather.bc)
         list(APPEND RUNTIME_BC_MODULES
             ${CMAKE_CURRENT_BINARY_DIR}/runtime_kquant.bc
             ${CMAKE_CURRENT_BINARY_DIR}/runtime_token_major_gqa.bc
-            ${CMAKE_CURRENT_BINARY_DIR}/runtime_gated_delta_net_ggml.bc)
+            ${CMAKE_CURRENT_BINARY_DIR}/runtime_gated_delta_net_ggml.bc
+            ${CMAKE_CURRENT_BINARY_DIR}/runtime_strided_gather.bc)
     endif()
     # Vendor-symbol stubs (see the compile_to_bitcode above) join runtime.bc only
     # when the vendor BLAS/DNN backends are disabled.
