@@ -3425,8 +3425,9 @@ LogicalResult MatMulNBitsOp::verify() {
   if (getGIdx())
     return emitOpError("row_offset is not supported with g_idx");
   auto bType = dyn_cast<ShapedType>(getB().getType());
-  if (!bType || !bType.hasStaticShape() || bType.getRank() < 1 ||
-      bType.getDimSize(0) < rowOffset + static_cast<int64_t>(getN()))
+  const int64_t n = static_cast<int64_t>(getN());
+  if (!bType || !bType.hasStaticShape() || bType.getRank() < 1 || n <= 0 ||
+      rowOffset > bType.getDimSize(0) || n > bType.getDimSize(0) - rowOffset)
     return emitOpError(
         "row_offset needs a static B with at least row_offset + N rows");
   int64_t rows = bType.getDimSize(0);

@@ -785,12 +785,13 @@ class TestMatMulNBits:
 class TestMatMulNBitsSlicedOutput:
     """MatMulNBits read only through last-axis Slices (Flash-Next qkv_z).
 
-    hip-fusion-transform splits it into one GEMM per slice, each reading its
-    rows of the shared weights through row_offset.
+    Groupable projections use the grouped path. Bias selects the standalone
+    fallback, with one GEMM per slice reading its weights through row_offset.
     """
 
     @pytest.mark.parametrize("seq_len", [1, 7, 2048])
-    def test_split_slices(self, model_runner, seq_len):
+    @pytest.mark.parametrize("with_bias", [False, True])
+    def test_split_slices(self, model_runner, seq_len, with_bias):
         K, N0, N1, block_size = 256, 1024, 512, 32
         N = N0 + N1
         n_blocks = K // block_size
@@ -811,10 +812,19 @@ class TestMatMulNBitsSlicedOutput:
         def const(name, values):
             return numpy_helper.from_array(np.array(values, dtype=np.int64), name)
 
+        inputs = ["X", "weight_Q4", "weight_scales", "weight_zp"]
+        bias_initializers = []
+        if with_bias:
+            inputs.extend(["", "bias"])
+            bias_initializers.append(
+                numpy_helper.from_array(
+                    rng.uniform(-0.1, 0.1, [N]).astype(np.float16), name="bias"
+                )
+            )
         nodes = [
             helper.make_node(
                 "MatMulNBits",
-                ["X", "weight_Q4", "weight_scales", "weight_zp"],
+                inputs,
                 ["Y"],
                 domain="com.microsoft",
                 K=K,
@@ -841,6 +851,7 @@ class TestMatMulNBitsSlicedOutput:
                 weight,
                 scales,
                 zero_points,
+                *bias_initializers,
                 const("s0", [0]),
                 const("e0", [N0]),
                 const("s1", [N0]),
