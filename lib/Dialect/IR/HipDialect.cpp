@@ -3466,8 +3466,8 @@ LogicalResult MatMulNBitsHcPreMixOp::verify() {
 LogicalResult mlir::hip::verifyMatMulNBitsRowLayout(MatMulNBitsOp op) {
   auto b = dyn_cast<ShapedType>(op.getB().getType());
   int64_t k = op.getK(), block = op.getBlockSize(), bits = op.getBits();
-  if (!b || !b.hasStaticShape() || b.getRank() < 1 ||
-      b.getDimSize(0) <= 0 || k <= 0 || block <= 0 ||
+  if (!b || !b.hasStaticShape() || b.getRank() < 1 || b.getDimSize(0) <= 0 ||
+      k <= 0 || block <= 0 ||
       (bits != 2 && bits != 3 && bits != 4 && bits != 8))
     return failure();
   int64_t rows = b.getDimSize(0);
@@ -3483,8 +3483,8 @@ LogicalResult mlir::hip::verifyMatMulNBitsRowLayout(MatMulNBitsOp op) {
   if (!b.getElementType().isInteger(8) ||
       !hasWidth(op.getB(), groups * ((block * bits + 7) / 8)) ||
       !hasWidth(op.getScales(), groups) ||
-      !hasWidth(op.getZeroPoints(), op.getZpElemSize() == 1
-                                       ? (groups * bits + 7) / 8 : groups) ||
+      !hasWidth(op.getZeroPoints(),
+                op.getZpElemSize() == 1 ? (groups * bits + 7) / 8 : groups) ||
       !hasWidth(op.getBias(), 1))
     return failure();
   return success();
@@ -3517,7 +3517,8 @@ LogicalResult MatMulNBitsOp::verify() {
                          "bias holding a whole number of elements per B row");
   }
   if (failed(verifyMatMulNBitsRowLayout(*this)))
-    return emitOpError("row_offset operand widths must match K, block_size and bits");
+    return emitOpError(
+        "row_offset operand widths must match K, block_size and bits");
   return success();
 }
 
