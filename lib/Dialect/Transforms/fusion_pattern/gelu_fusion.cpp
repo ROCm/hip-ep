@@ -104,6 +104,8 @@ mlir::Value otherThanConstant(BinaryOp op, double expected) {
 /// `consumer`.
 template <typename OpTy>
 OpTy singleUseDef(mlir::Value value, mlir::Operation *consumer) {
+  if (!value)
+    return {};
   auto op = value.getDefiningOp<OpTy>();
   return op && hasSingleValueUse(value, consumer) ? op : OpTy();
 }
