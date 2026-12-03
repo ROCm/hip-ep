@@ -146,7 +146,8 @@ struct MultiHeadAttentionOpLowering
       vHidden = createI64Const(0);
     }
 
-    unsigned elementSizeBytes = getElementSizeBytes(queryType.getElementType());
+    unsigned elementSizeBytes =
+        queryType.getElementType().getIntOrFloatBitWidth() / 8;
     Value elemSizeVal = createI64Const(elementSizeBytes);
     Value queryRankVal = createI64Const(queryRank);
 

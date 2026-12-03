@@ -92,9 +92,10 @@ struct ScatterElementsOpLowering
     if (axisAttr < 0)
       axisAttr += rank;
 
-    unsigned elementSizeBytes = getElementSizeBytes(dataType.getElementType());
+    unsigned elementSizeBytes =
+        dataType.getElementType().getIntOrFloatBitWidth() / 8;
     unsigned indicesElemBytes =
-        getElementSizeBytes(indicesType.getElementType());
+        indicesType.getElementType().getIntOrFloatBitWidth() / 8;
 
     SmallVector<Type, 12> paramTypes = {
         ptrType, ptrType, ptrType,

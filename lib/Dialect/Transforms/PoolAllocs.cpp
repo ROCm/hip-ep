@@ -106,11 +106,6 @@ static bool lifetimesOverlap(const AllocInfo &a, const AllocInfo &b) {
 /// Compile-time byte coefficient: element bytes times all static dimensions.
 /// For dynamic memrefs, multiplying this coefficient by the ordered dynamic
 /// size operands yields the runtime byte size.
-///
-/// The runtime addresses every element as its own byte, including i1 masks
-/// (Less/And/Not/Where write one byte per element). Rounding the whole
-/// allocation's bit count up to a byte packs i1 eight-per-byte and lets that
-/// write spill into the next live buffer.
 static int64_t staticFactorBytes(MemRefType type) {
   int64_t staticElems = 1;
   for (int64_t dim : type.getShape())

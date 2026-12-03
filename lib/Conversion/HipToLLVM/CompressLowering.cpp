@@ -90,7 +90,8 @@ struct CompressOpLowering : public ConvertOpToLLVMPattern<CompressOp> {
     Value inputRankVal = createI64Const(inputRank);
     Value outputRankVal = createI64Const(outputRank);
 
-    unsigned elementSizeBytes = getElementSizeBytes(inputType.getElementType());
+    unsigned elementSizeBytes =
+        inputType.getElementType().getIntOrFloatBitWidth() / 8;
     Value elemSizeVal = createI64Const(elementSizeBytes);
 
     SmallVector<Type, 12> paramTypes = {

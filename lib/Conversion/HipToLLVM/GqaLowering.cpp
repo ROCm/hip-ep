@@ -216,7 +216,8 @@ struct GqaOpLowering : public ConvertOpToLLVMPattern<GqaOp> {
     }
     Value headDimVal = LLVM::SDivOp::create(rewriter, loc, queryHiddenVal,
                                             createI64Const(headDimDivisor));
-    unsigned elementSizeBytes = getElementSizeBytes(queryType.getElementType());
+    unsigned elementSizeBytes =
+        queryType.getElementType().getIntOrFloatBitWidth() / 8;
 
     // Extract seq_len_kv from present_key shape.
     // ONNX GQA uses BNSD layout: [batch, kv_num_heads, total_seq, head_dim]

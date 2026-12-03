@@ -47,7 +47,7 @@ struct MatMulNBitsOpLowering : public ConvertOpToLLVMPattern<MatMulNBitsOp> {
 
     auto AType = cast<MemRefType>(op.getA().getType());
     int64_t ARank = AType.getRank();
-    int64_t elemSize = getElementSizeBytes(AType.getElementType());
+    int64_t elemSize = AType.getElementType().getIntOrFloatBitWidth() / 8;
 
     // A shape: [..., M, K] — M is the second-to-last dim
     Value m = (ARank >= 2) ? getMemRefDimSize(AType, ARank - 2, adaptor.getA(),

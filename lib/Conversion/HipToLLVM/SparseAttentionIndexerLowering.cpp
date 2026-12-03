@@ -99,7 +99,7 @@ struct SparseAttentionIndexerOpLowering
         createI64Const(cosRank == 3 ? 1 : 0),
         createI64Const(op.getCompressRatio()),
         createI64Const(op.getTokenBudget()),
-        createI64Const(getElementSizeBytes(queryType.getElementType())),
+        createI64Const(queryType.getElementTypeBitWidth() / 8),
         getMemRefDimSize(pastType, 0, adaptor.getPastKey(), rewriter, loc)};
     if (adaptor.getMask()) {
       auto maskType = cast<MemRefType>(op.getMask().getType());

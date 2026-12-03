@@ -84,9 +84,10 @@ struct GatherElementsOpLowering
     Value axisVal = createI64Const(axisAttr);
     Value rankVal = createI64Const(rank);
 
-    unsigned elementSizeBytes = getElementSizeBytes(dataType.getElementType());
+    unsigned elementSizeBytes =
+        dataType.getElementType().getIntOrFloatBitWidth() / 8;
     unsigned indicesElemBytes =
-        getElementSizeBytes(indicesType.getElementType());
+        indicesType.getElementType().getIntOrFloatBitWidth() / 8;
     Value elemSizeVal = createI64Const(elementSizeBytes);
     Value indicesElemSizeVal = createI64Const(indicesElemBytes);
 

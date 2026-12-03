@@ -95,10 +95,11 @@ struct OneHotOpLowering : public ConvertOpToLLVMPattern<OneHotOp> {
     Value outputRankVal = createI64Const(outputRank);
 
     unsigned elementSizeBytes =
-        getElementSizeBytes(outputType.getElementType());
+        outputType.getElementType().getIntOrFloatBitWidth() / 8;
     unsigned indicesElemBytes =
-        getElementSizeBytes(indicesType.getElementType());
-    unsigned depthElemBytes = getElementSizeBytes(depthType.getElementType());
+        indicesType.getElementType().getIntOrFloatBitWidth() / 8;
+    unsigned depthElemBytes =
+        depthType.getElementType().getIntOrFloatBitWidth() / 8;
     Value elemSizeVal = createI64Const(elementSizeBytes);
     Value indicesElemSizeVal = createI64Const(indicesElemBytes);
     Value depthElemSizeVal = createI64Const(depthElemBytes);

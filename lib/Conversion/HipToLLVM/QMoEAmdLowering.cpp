@@ -76,7 +76,8 @@ struct QMoEAmdOpLowering : public ConvertOpToLLVMPattern<QMoEAmdOp> {
         cast<MemRefType>(op.getFc1LatentWeights().getType());
     auto sharedFc1WeightsType =
         cast<MemRefType>(op.getSharedFc1Weights().getType());
-    int64_t elemSize = getElementSizeBytes(hiddenStatesType.getElementType());
+    int64_t elemSize =
+        hiddenStatesType.getElementType().getIntOrFloatBitWidth() / 8;
 
     // hidden_states shape: [batch, seq, ..., hidden] -- numTokens = product
     // of all dims except the last (hidden), supporting dynamic batch/seq.

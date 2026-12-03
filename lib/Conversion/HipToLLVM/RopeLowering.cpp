@@ -138,10 +138,11 @@ struct RopeOpLowering : public ConvertOpToLLVMPattern<RopeOp> {
         computeNumElements(cosCacheType, adaptor.getCosCache(), rewriter, loc);
 
     // Compute element_size_bytes
-    Value elemSizeBytes =
-        LLVM::ConstantOp::create(rewriter, loc, i64Type,
-                                 rewriter.getI64IntegerAttr(getElementSizeBytes(
-                                     inputType.getElementType())));
+    unsigned elementSizeBits =
+        inputType.getElementType().getIntOrFloatBitWidth();
+    Value elemSizeBytes = LLVM::ConstantOp::create(
+        rewriter, loc, i64Type,
+        rewriter.getI64IntegerAttr(elementSizeBits / 8));
 
     // Function signature: wrap_rotary_embedding(
     //     RuntimeState* state, void* input, void* position_ids,
@@ -218,7 +219,7 @@ struct MRotaryEmbeddingOpLowering
         LLVM::ConstantOp::create(
             rewriter, loc, f32Type,
             rewriter.getF32FloatAttr(op.getScale().convertToFloat())),
-        createI64Const(getElementSizeBytes(inputType.getElementType())),
+        createI64Const(inputType.getElementType().getIntOrFloatBitWidth() / 8),
         getMemRefDimSize(posType, 1, adaptor.getPositionIds(), rewriter, loc),
         getMemRefDimSize(posType, 2, adaptor.getPositionIds(), rewriter, loc),
         getMemRefDimSize(sinType, 0, adaptor.getSinCache(), rewriter, loc)};

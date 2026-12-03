@@ -76,8 +76,8 @@ struct MatmulOpLowering : public ConvertOpToLLVMPattern<MatmulOp> {
     }
 
     // Compute element size in bytes
-    Value elemSize =
-        createI64Const(getElementSizeBytes(AType.getElementType()));
+    unsigned elemBits = AType.getElementType().getIntOrFloatBitWidth();
+    Value elemSize = createI64Const(elemBits / 8);
 
     // b_batch_stride: the per-batch stride (in elements) for hipBLASLt's
     // STRIDED_BATCH_OFFSET on layA when batch_count > 1. Two distinct B
