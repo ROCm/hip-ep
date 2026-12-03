@@ -72,4 +72,16 @@ def Ggml_GluKind : Ggml_GgmlEnum<
   let genSpecializedAttr = 0;
 }
 
+def Ggml_SortOrderAscending :
+    Ggml_EnumCase<"Ascending", 0, "ascending", "GGML_SORT_ORDER_ASC", 0>;
+def Ggml_SortOrderDescending :
+    Ggml_EnumCase<"Descending", 1, "descending", "GGML_SORT_ORDER_DESC", 1>;
+
+def Ggml_SortOrder : Ggml_GgmlEnum<
+    "SortOrder", "ordering of indices produced by a sort",
+    [Ggml_SortOrderAscending, Ggml_SortOrderDescending], "sort_order_name"> {
+  let cppNamespace = "::mlir::ggml";
+  let genSpecializedAttr = 0;
+}
+
 #endif // HIP_DIALECT_GGML_IR_GGMLENUMS_TD
