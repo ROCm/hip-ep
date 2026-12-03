@@ -59,6 +59,8 @@ inline constexpr const char *kHipAllocOutput = "hipdnn_ep_alloc_output";
 inline constexpr const char *kWrapHipMemcpyAsync = "wrap_hipMemcpyAsync";
 inline constexpr const char *kWrapHipMemcpy2DAsync = "wrap_hipMemcpy2DAsync";
 inline constexpr const char *kWrapStridedCopy = "wrap_strided_copy";
+inline constexpr const char *kWrapStridedCopyNd = "wrap_strided_copy_nd";
+inline constexpr const char *kWrapConcat = "wrap_concat";
 
 inline constexpr const char *kWrapConv = "wrap_conv";
 inline constexpr const char *kWrapConvTranspose = "wrap_conv_transpose";
@@ -135,8 +137,10 @@ inline constexpr const char *kWrapGQARingF16 =
     "wrap_group_query_attention_ring_f16";
 inline constexpr const char *kWrapMultiHeadAttention =
     "wrap_multi_head_attention";
+inline constexpr const char *kWrapPagedAttention = "wrap_paged_attention";
 inline constexpr const char *kWrapMatMulNBits = "wrap_matmul_nbits";
 inline constexpr const char *kWrapDequantBnb4 = "wrap_dequant_bnb4";
+inline constexpr const char *kWrapMatMulNBitsGroup = "wrap_matmul_nbits_group";
 inline constexpr const char *kWrapQMoE = "wrap_qmoe";
 inline constexpr const char *kWrapQMoEAmd = "wrap_qmoe_amd";
 inline constexpr const char *kWrapGatherBlockQuantized =
@@ -168,6 +172,8 @@ inline constexpr const char *kHipGetConstant = "hipdnn_ep_constant_get";
 inline constexpr const char *kHipDNNGraphExecute = "hipdnn_graph_execute";
 inline constexpr const char *kWrapCausalConvWithState =
     "wrap_causal_conv_with_state";
+inline constexpr const char *kWrapVarlenCausalConvWithState =
+    "wrap_varlen_causal_conv_with_state";
 inline constexpr const char *kWrapNGramHashMapping = "wrap_ngram_hash_mapping";
 inline constexpr const char *kWrapWhere = "wrap_where";
 inline constexpr const char *kWrapEqual = "wrap_equal";
@@ -251,12 +257,8 @@ inline constexpr int64_t kQMoEActivationRelu2 = 5;
 inline constexpr int64_t kQMoERoutingSoftmax = 0;
 inline constexpr int64_t kQMoERoutingSigmoidBias = 1;
 
-// Window-pool reduction mode constants (hip.pool / wrap_pool).
-// Values must match HIPDNN_EP_POOL_* in lib/Runtime/hipdnn_ep_runtime.h
-// and the `pool_mode` constants used in OnnxToHip/PoolConversion.cpp.
-inline constexpr int64_t kPoolAverage = 0;
-inline constexpr int64_t kPoolMax = 1;
-inline constexpr int64_t kPoolLp = 2;
+// The window-pool modes (hip.pool / wrap_pool), kPoolAverage, kPoolMax and
+// kPoolLp, are defined in hip/Dialect/IR/HipDialect.h.
 // Global-pool reduction mode constants.
 // Values must match HIPDNN_EP_GLOBAL_POOL_* in lib/Runtime/hipdnn_ep_runtime.h
 // and the `mode` constants used in OnnxToHip/GlobalPoolConversion.cpp.
@@ -543,6 +545,8 @@ void populateReduceLoweringPatterns(const LLVMTypeConverter &converter,
                                     RewritePatternSet &patterns);
 void populateTransposeLoweringPatterns(const LLVMTypeConverter &converter,
                                        RewritePatternSet &patterns);
+void populateCopyOpsLoweringPatterns(const LLVMTypeConverter &converter,
+                                     RewritePatternSet &patterns);
 void populateRopeLoweringPatterns(const LLVMTypeConverter &converter,
                                   RewritePatternSet &patterns);
 void populateGqaLoweringPatterns(
@@ -550,6 +554,8 @@ void populateGqaLoweringPatterns(
     const DenseMap<Operation *, Value> &hostScalars);
 void populateMultiHeadAttentionLoweringPatterns(
     const LLVMTypeConverter &converter, RewritePatternSet &patterns);
+void populatePagedAttentionLoweringPatterns(const LLVMTypeConverter &converter,
+                                            RewritePatternSet &patterns);
 void populateMatMulNBitsLoweringPatterns(const LLVMTypeConverter &converter,
                                          RewritePatternSet &patterns);
 void populateDequantBnb4LoweringPatterns(const LLVMTypeConverter &converter,
