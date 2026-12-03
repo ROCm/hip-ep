@@ -108,9 +108,8 @@ int wrap_power(RuntimeState *state, void *input, void *output,
     return launchSqrtHip(state, input, output, num_elements, data_type);
 
   fprintf(stderr,
-          "wrap_power: unsupported (alpha=%.2f, beta=%.2f, gamma=%.2f)\n",
+          "error: wrap_power: unsupported (alpha=%.2f, beta=%.2f, gamma=%.2f)\n",
           alpha, beta, gamma);
-  std::abort();
   return -1;
 }
 
