@@ -68,7 +68,6 @@ struct CastOpLowering : public ConvertOpToLLVMPattern<CastOp> {
       return rewriter.notifyMatchFailure(
           op, "unsupported element type for hip.cast");
 
-
     Value srcDataTypeVal = createI64Const(srcDataType);
     Value dstDataTypeVal = createI64Const(dstDataType);
 
