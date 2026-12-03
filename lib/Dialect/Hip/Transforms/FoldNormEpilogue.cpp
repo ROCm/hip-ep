@@ -112,7 +112,9 @@ std::optional<NormParts> readNorm(Value value, mlir::Builder &builder) {
   if (!in)
     return std::nullopt;
   // One channel per group. Only a static C can become `groups`, and
-  // hip.group_norm needs at least one group.
+  // hip.group_norm needs at least one group. The kernel multiplies by
+  // scale * inv_std, as hip.instance_norm does on its large rows (see
+  // matchInstanceNormAsGroupNorm in NormConversion.cpp).
   auto inputType =
       mlir::dyn_cast<mlir::RankedTensorType>(in.getInput().getType());
   if (!inputType || inputType.getRank() < 3 || inputType.isDynamicDim(1) ||
