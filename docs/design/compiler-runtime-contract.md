@@ -18,6 +18,7 @@ Licensed under the MIT License.
 - [Embedding Mechanism](#embedding-mechanism)
 - [Current Fields](#current-fields)
 - [Generated-Code Runtime Inputs](#generated-code-runtime-inputs)
+- [Inference Failure Propagation](#inference-failure-propagation)
 - [Consumers](#consumers)
 - [Design Principles](#design-principles)
 - [Related Documents](#related-documents)
@@ -297,6 +298,27 @@ The autotuner fills the same arguments before every candidate launch, so a
 split-K config is timed with its fill.
 
 ---
+
+## Inference Failure Propagation
+
+Generated inference graphs check `i32` results from `wrap_*` calls and the
+If/Loop/Scan runtime drivers. Zero continues execution; a nonzero result
+exits the current graph body and travels through any control-flow callback
+and then through `main_graph` and `inference_compute`. The first status is
+preserved even if stream synchronization also fails. The EP reports failure
+without publishing or copying graph outputs. Runtime wrappers should return
+status codes rather than throw through generated code.
+
+The failure path stops submitting graph operations; it does not cancel work
+already queued on the GPU. It drains that work before returning input buffers
+to the pool. HIPSR also tracks its graph-local host heap temporaries so the
+early exit can release any whose normal deallocations were skipped. Device
+errors that occur after a successful launch still use the final stream sync
+and device error flag checks.
+
+The public `inference_compute(state, inputs) -> i32` ABI does not change.
+Existing compiled artifacts retain their old graph code and must be
+regenerated to pick up the status checks.
 
 ## Consumers
 
