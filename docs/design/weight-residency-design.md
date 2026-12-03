@@ -217,6 +217,24 @@ of each layer. The accessor treats them separately.
    `inference_init` from a routing-frequency profile.
 4. A decode pool needs at least `k` slots per layer, not one slot per expert.
 
+**Cross-layer prefetch (optional).** Applying layer `L + 1`'s router weights
+to the hidden states that feed layer `L`'s router predicts layer `L + 1`'s
+routing, because residual layers change hidden states little between adjacent
+layers ([Eliseev and Mazur, 2023](https://arxiv.org/abs/2312.17238), Section
+3.2). Decode uses the prediction to start loading layer `L + 1`'s experts
+before its router runs. A wrong prediction costs one wasted copy; routing and
+outputs are unchanged.
+
+1. The compiler pairs each `hip.qmoe` with the next layer's router weight
+   constant and emits a prediction (GEMV and top-`k`) next to layer `L`'s
+   router. A layer without a pairing gets no prediction.
+2. The prediction kernel checks predicted ids against the expert-to-slot
+   table and writes only non-resident ones to the pinned miss buffer, next to
+   layer `L`'s misses. The all-hit path stays host-free.
+3. Prefetched experts land in a staging pool shared by all layers and do not
+   evict resident experts. A staged expert moves into layer `L + 1`'s slot
+   range only when layer `L + 1` routes to it.
+
 **Prefill.** Prefill bypasses the decode slots and streams one layer's expert
 tables at a time through two layer-sized buffers, loading layer `L + 1` while
 layer `L` computes. When two layers do not fit in the budget, it falls back to
@@ -280,9 +298,15 @@ Each step can merge on its own.
 - For decode of a dense model, weights outside T0 are read once per token. Is
   T1, T2 streaming, or T3 partitioning fastest for that case on each device
   class? This needs a benchmark before step 5.
-- Should cross-layer expert prefetch (predicting layer `L + 1` routing from
-  layer `L` hidden states) be part of the expert accessor? It requires the
-  compiler to associate each `hip.qmoe` with the next layer's router.
+- Cross-layer prefetch is decided at implementation time, from measurements:
+  - Prediction recall on the target models. The cited paper measures only
+    Mixtral-8x7B (8 experts, top-2); models with many experts and larger `k`
+    are unmeasured. Recall can be computed offline from recorded routing.
+  - Whether it pays off per tier: misses served from T2 are expensive, while
+    experts already in T1 may be cheaper to read in place.
+  - Experts prefetched per layer and the staging pool size.
+  - Whether issuing a prefetch makes the host wait on layer `L`'s prediction,
+    and whether that wait costs less than the miss it avoids.
 
 ---
 
