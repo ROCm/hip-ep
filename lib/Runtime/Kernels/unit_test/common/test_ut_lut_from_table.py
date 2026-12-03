@@ -107,6 +107,8 @@ class TableTests(unittest.TestCase):
                 continue
             binary = output.with_suffix('.fb')
             self.cli('matmul_nbits', 'compile', '--out', output, '--flatc', flatc)
+            if json.loads(source.read_text()).get('schema_version', 4) == 6:
+                self.assertEqual(binary.read_bytes(), source.with_suffix('.fb').read_bytes())
             decoded = self.root / (source.stem + '-decoded')
             decoded.mkdir()
             schema = AUTOTUNE / 'matmul_nbits/matmul_nbits_autotune.fbs'

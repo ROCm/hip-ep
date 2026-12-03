@@ -182,4 +182,29 @@ def read(path):
 
 
 def write(path, document):
-    Path(path).write_text(json.dumps(pack(document), indent=2, allow_nan=False) + '\n', encoding='utf-8')
+    # Preserve the existing table convention: one struct per readable line.
+    # Expanding each scalar onto a separate line hides the actual assignments
+    # in mechanical diffs and spends bytes on whitespace rather than data.
+    doc = pack(document)
+    def encode(value):
+        return json.dumps(value, allow_nan=False)
+    lines = ['{']
+    for i, (key, value) in enumerate(doc.items()):
+        suffix = ',' if i + 1 < len(doc) else ''
+        if not isinstance(value, list):
+            lines.append(' "' + key + '": ' + encode(value) + suffix)
+            continue
+        lines.append(' "' + key + '": [')
+        for j, record in enumerate(value):
+            comma = ',' if j + 1 < len(value) else ''
+            if key != 'point_groups':
+                lines.append('  ' + encode(record) + comma)
+                continue
+            metadata = {k: record[k] for k in CATEGORY}
+            lines.append('  ' + encode(metadata)[:-1] + ', "choices": [')
+            for c, choice in enumerate(record['choices']):
+                lines.append('   ' + encode(choice) + (',' if c + 1 < len(record['choices']) else ''))
+            lines.append('  ]}' + comma)
+        lines.append(' ]' + suffix)
+    lines.append('}')
+    Path(path).write_text('\n'.join(lines) + '\n', encoding='utf-8')
