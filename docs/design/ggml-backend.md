@@ -80,8 +80,9 @@ of two operands or the halves of one), `GET_ROWS` (F32), `SET_ROWS` (F32 rows
 into an F16 cache, or an F32 state), `FLASH_ATTN_EXT` (masked, with or without attention sinks,
 head widths 40 to 128 and 256, on llama.cpp's tile kernel), the views (`VIEW`,
 `RESHAPE`, `PERMUTE`, `TRANSPOSE`), a router's `SOFT_MAX`, `ARGSORT`, `TOP_K`,
-`SUM_ROWS`, `SUB`, `DIV`, `SCALE` and `CLAMP`, and the experts' `MUL_MAT_ID`
-and their biases' `ADD_ID`. Several sequences are taken over one KV cache
+`SUM_ROWS`, `SUB`, `DIV`, `SCALE` and `CLAMP`, the experts' `MUL_MAT_ID`
+and their biases' `ADD_ID`, and `PAD` (zeros; llama.cpp's backend sampling
+pads the logits by a row). Several sequences are taken over one KV cache
 (`-kvu`); a cache of a stream per sequence is refused. Whatever it does not
 compile, ggml-hip runs (`HIPEP_BACKEND_OPS` narrows what it compiles, as a
 model it takes in part).
@@ -177,7 +178,9 @@ reshape's elements make two guesses one size, or a guess the number the
 other side leaves it (a weight's, a cache's, one an operation makes: `24 *
 h = 3072`). What cannot be derived is fixed at what the capture saw. Each
 size left that an input carries is a symbol, bounded by the room a view of a
-cache has; the pass derives the rest from them, and the guard checks every
+cache has, and from below by what a view at a fixed offset reads (a row of the
+step's padded logits: code of as many rows as the furthest one read needs);
+the pass derives the rest from them, and the guard checks every
 extent before code runs another split. No name, and nothing outside the
 split, means anything to it. For Llama that is
 two symbols - the step's tokens and the KV cells it attends -, so prefill of

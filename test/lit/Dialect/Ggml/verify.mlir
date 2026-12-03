@@ -289,3 +289,32 @@ func.func @concat_element_type(%lhs: tensor<1x1x2x3xf32>, %rhs: tensor<1x1x2x3xf
   return
 }
 
+
+// -----
+
+// A pad grows each dimension by the zeros before and after it.
+
+func.func @pad_growth(%input: tensor<1x1x3x6xf32>) {
+  // expected-error @below {{requires GGML dimension 1 to grow by its two paddings}}
+  %0 = ggml.pad %input {padding = [0, 0, 0, 1, 0, 0, 0, 0]}
+    : (tensor<1x1x3x6xf32>) -> tensor<1x1x5x6xf32>
+  return
+}
+
+// -----
+
+func.func @pad_negative(%input: tensor<1x1x3x6xf32>) {
+  // expected-error @below {{requires non-negative paddings}}
+  %0 = ggml.pad %input {padding = [0, 0, 2, -1, 0, 0, 0, 0]}
+    : (tensor<1x1x3x6xf32>) -> tensor<1x1x4x6xf32>
+  return
+}
+
+// -----
+
+func.func @pad_circular(%input: tensor<1x1x3x6xf32>) {
+  // expected-error @below {{requires zeroes: a circular pad is not supported}}
+  %0 = ggml.pad %input {padding = [0, 0, 0, 1, 0, 0, 0, 0], circular = true}
+    : (tensor<1x1x3x6xf32>) -> tensor<1x1x4x6xf32>
+  return
+}

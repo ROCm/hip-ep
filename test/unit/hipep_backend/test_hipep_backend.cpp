@@ -226,6 +226,14 @@ struct Context {
     r->src[0] = a, r->src[1] = b;
     return r;
   }
+  /// ggml_pad: `rows` rows of zeros after the last.
+  Tensor *padRows(const Tensor *a, int32_t rows) {
+    Tensor *r = tensor(a->type, {a->ne[0], a->ne[1] + rows, a->ne[2], a->ne[3]});
+    r->opParams[3] = rows;
+    r->op = "PAD";
+    r->src[0] = a;
+    return r;
+  }
 
   /// ggml_build_forward_expand's nodes: what `roots` compute, sources first.
   static std::vector<const Tensor *>
@@ -580,6 +588,24 @@ void testPartialRowWrites() {
   check(count("ggml.set_rows") == 1, "and written once");
 }
 
+/// llama.cpp's sampling pads the step's logits by a row and reads each row
+/// at a fixed offset: code of any number of rows is code of at least as many
+/// as the furthest row read needs, and only runs splits that have them.
+void testViewsBoundSymbol() {
+  Context c;
+  Tensor *x = c.named(c.tensor(kF32, {16, 5}), "ROCm0#result_norm#0");
+  Tensor *head = c.named(c.tensor(kF32, {16, 8}), "output.weight");
+  Tensor *padded = c.padRows(c.mulMat(head, x), 1);
+  Tensor *row = c.view2d(padded, 8, 1, padded->nb[1], 3 * padded->nb[1]);
+  const SplitDescBuilder split(Context::forward({c.softMax(row)}),
+                               {"output.weight"});
+  const capture::SymbolSpec spec = deriveSymbols(split);
+  const auto *rows = symbolAt(spec, split.indexOf(x), 1);
+  check(rows != nullptr, "the step's rows are a symbol");
+  check(rows && rows->minimum == 3,
+        "three rows and the padding's reach the fourth row");
+}
+
 void testDescriptionOrder() {
   const AttentionLayer layer(6, 256);
   SplitDescBuilder split = layer.splitDesc();
@@ -724,6 +750,10 @@ void testSupportedOps() {
   check(!supported(c.add(h, h)), "no bf16 sum (the runtime has none)");
   Tensor *dst = c.tensor(kF32, {256, 4});
   check(!supported(c.cpy(b, dst)), "no copy into another tensor");
+  check(supported(c.padRows(b, 1)), "zeros after the rows");
+  Tensor *circular = c.padRows(b, 1);
+  circular->opParams[8] = 1;
+  check(!supported(circular), "no circular pad");
   check(supported(c.softMax(b)) && supported(c.argsortDescending(b)) &&
             supported(c.sumRows(b)) && supported(c.div(b, c.sumRows(b))),
         "a router's softmax, sort, sum and division");
@@ -781,6 +811,7 @@ int main() {
   testMergedViewFixesHeads();
   testRoutingSymbols();
   testPartialRowWrites();
+  testViewsBoundSymbol();
   testDescriptionOrder();
   testDynamicSignature();
   testCompiledShapesFit();
