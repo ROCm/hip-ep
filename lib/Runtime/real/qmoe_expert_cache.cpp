@@ -3,16 +3,21 @@
  * Licensed under the MIT License.
  */
 #include "qmoe_expert_cache.h"
+#include "qmoe_reuse_table.h"
 
 #include "../hipdnn_ep_runtime.h"
 #include "../runtime_state_internal.h"
+#include "hip/env.h"
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <climits>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <iterator>
+#include <limits>
 #include <vector>
 
 #ifdef _WIN32
@@ -24,6 +29,8 @@
 #endif
 #include <windows.h>
 #endif
+
+extern "C" uint64_t hipdnn_ep_get_qmoe_request(void);
 
 namespace {
 
@@ -152,6 +159,7 @@ bool planSlotCache(int64_t budget, int64_t num_nodes, int64_t num_experts,
 
 struct Pool {
   int64_t slots = 0;
+  int32_t vacant = 0;
   void *base = nullptr;
   char *seg[kSegments] = {};
   std::vector<int64_t> owner; // slot -> node * num_experts + expert, or -1
@@ -182,6 +190,21 @@ struct Pool {
       tail = s;
     }
   }
+
+  // Vacant slots stay at the LRU end so they are filled before eviction.
+  void release(int32_t s) {
+    owner[s] = -1;
+    ++vacant;
+    unlink(s);
+    prev[s] = tail;
+    next[s] = -1;
+    if (tail >= 0) {
+      next[tail] = s;
+    } else {
+      head = s;
+    }
+    tail = s;
+  }
 };
 
 struct Cache;
@@ -190,6 +213,27 @@ struct PrepareCtx {
   RuntimeState *state;
   Cache *cache;
   int64_t node;
+};
+
+enum class ExpertPolicy { Lru, GroupedLru, Reuse };
+
+constexpr size_t kReuseWindow = 16;
+constexpr std::array<uint64_t, 7> kAgeBins{1, 2, 3, 5, 9, 17, 33};
+constexpr std::array<uint64_t, 6> kIntervalBins{2, 3, 5, 9, 17, 33};
+constexpr size_t kFrequencyLevels = 8;
+static_assert(std::size(hipdnn_ep::kQmoeReuseRanks) ==
+              (kAgeBins.size() + 1) * kFrequencyLevels *
+                  (kIntervalBins.size() + 1));
+
+struct ReuseExpert {
+  uint64_t last = 0;
+  uint8_t count = 0;
+  uint8_t interval_bucket = kIntervalBins.size();
+};
+
+struct ReuseLayer {
+  uint64_t step = 0;
+  std::array<std::vector<int32_t>, kReuseWindow> window;
 };
 
 struct Cache {
@@ -205,6 +249,13 @@ struct Cache {
   std::vector<PrepareCtx> node_ctx;
   std::vector<QMoEExpertHook> node_hook;
   uint64_t call = 0;
+  ExpertPolicy policy = ExpertPolicy::Lru;
+  uint64_t reuse_epoch = 0;
+  std::vector<ReuseLayer> reuse_layers;
+  std::vector<ReuseExpert> reuse_experts;
+  std::vector<uint64_t> demand_stamp;
+  std::vector<int32_t> demand;
+  std::vector<int32_t> ranked_victims;
 
   // All experts fit: each node uploads its whole tables once and runs
   // without the slot hook, so there is no per-call readback.
@@ -219,6 +270,71 @@ struct Cache {
   std::vector<std::pair<int32_t, int32_t>> misses; // (slot, expert)
   std::vector<std::pair<const char *, std::FILE *>> files;
 };
+
+void observeReuse(Cache &c, int64_t node) {
+  ReuseLayer &layer = c.reuse_layers[node];
+  ReuseExpert *row = c.reuse_experts.data() + node * c.num_experts;
+  auto &previous = layer.window[layer.step % kReuseWindow];
+  ++layer.step;
+  for (int32_t expert : previous)
+    --row[expert].count;
+  for (int32_t expert : c.demand) {
+    auto &history = row[expert];
+    if (history.last != 0) {
+      const auto interval = layer.step - history.last;
+      history.interval_bucket =
+          std::upper_bound(kIntervalBins.begin(), kIntervalBins.end(),
+                           interval) -
+          kIntervalBins.begin();
+    }
+    history.last = layer.step;
+    ++history.count;
+  }
+  previous.assign(c.demand.begin(), c.demand.end());
+}
+
+void rankVictims(Cache &c, const Pool &pool, int32_t count, uint64_t call) {
+  c.ranked_victims.clear();
+  if (count <= 0)
+    return;
+
+  // Walk oldest first. Each rank bucket therefore already has the LRU tie
+  // order. Ranking once handles all misses in this callback.
+  std::array<int32_t, hipdnn_ep::kQmoeReuseRankCount> first, last;
+  first.fill(-1);
+  std::array<int32_t, kMaxPoolSlots> next;
+  for (int32_t slot = pool.tail; slot >= 0; slot = pool.prev[slot]) {
+    const int64_t key = pool.owner[slot];
+    if (pool.stamp[slot] == call || key < 0)
+      continue;
+    const auto &history = c.reuse_experts[key];
+    const uint64_t step = c.reuse_layers[key / c.num_experts].step;
+    const size_t age = history.last == 0
+                           ? kAgeBins.size()
+                           : std::upper_bound(kAgeBins.begin(), kAgeBins.end(),
+                                              step - history.last) -
+                                 kAgeBins.begin();
+    const size_t frequency =
+        std::min<size_t>(history.count, kFrequencyLevels - 1);
+    const size_t feature =
+        (age * kFrequencyLevels + frequency) * (kIntervalBins.size() + 1) +
+        history.interval_bucket;
+    const size_t rank = hipdnn_ep::kQmoeReuseRanks[feature];
+    if (first[rank] < 0)
+      first[rank] = slot;
+    else
+      next[last[rank]] = slot;
+    last[rank] = slot;
+    next[slot] = -1;
+  }
+  for (const int32_t oldest : first) {
+    for (int32_t slot = oldest; slot >= 0; slot = next[slot]) {
+      c.ranked_victims.push_back(slot);
+      if (--count == 0)
+        return;
+    }
+  }
+}
 
 void destroyCache(RuntimeState *state) {
   auto *c = static_cast<Cache *>(state->qmoe_expert_cache);
@@ -306,6 +422,31 @@ Cache *createCache(RuntimeState *state, const int64_t constants[kSegments],
   auto *c = new Cache();
   c->num_nodes = num_nodes;
   c->num_experts = num_experts;
+  const auto policy = hipdnn_ep::env_string("HIPDNN_EP_QMOE_EXPERT_POLICY");
+  if (policy == "grouped_lru") {
+    c->policy = ExpertPolicy::GroupedLru;
+  } else if (policy == "reuse") {
+    c->policy = ExpertPolicy::Reuse;
+  } else if (!policy.empty() && policy != "lru") {
+    fprintf(stderr, "[QMoE offload] unsupported expert policy '%s'\n",
+            policy.c_str());
+    delete c;
+    return nullptr;
+  }
+  const auto cache_mb = hipdnn_ep::env_string("HIPDNN_EP_QMOE_EXPERT_CACHE_MB");
+  int64_t forced_budget = 0;
+  if (!cache_mb.empty()) {
+    const auto end = cache_mb.data() + cache_mb.size();
+    const auto parsed = std::from_chars(cache_mb.data(), end, forced_budget);
+    if (parsed.ec != std::errc{} || parsed.ptr != end || forced_budget <= 0 ||
+        forced_budget > (std::numeric_limits<int64_t>::max() >> 20)) {
+      fprintf(stderr, "[QMoE offload] invalid expert cache size '%s'\n",
+              cache_mb.c_str());
+      delete c;
+      return nullptr;
+    }
+    forced_budget <<= 20;
+  }
   for (int j = 0; j < kSegments; ++j) {
     const int64_t idx = constants[j];
     if (idx < 0) {
@@ -330,6 +471,9 @@ Cache *createCache(RuntimeState *state, const int64_t constants[kSegments],
       bytesForSlots(num_experts, c->seg_bytes) * static_cast<size_t>(num_nodes);
   const int64_t host_budget = optionBytes(state, "qmoe_expert_host_budget_mb");
   int64_t budget = optionBytes(state, "qmoe_expert_gpu_budget_mb");
+  if (forced_budget > 0) {
+    budget = budget > 0 ? std::min(budget, forced_budget) : forced_budget;
+  }
   bool probed_budget = false;
   if (budget <= 0) {
     size_t free_bytes = 0;
@@ -375,7 +519,7 @@ Cache *createCache(RuntimeState *state, const int64_t constants[kSegments],
   }
   // A probed budget can exceed what an iGPU carve-out backs, so it only sizes
   // a slot cache and never selects resident tables.
-  c->resident = !probed_budget && budget > 0 &&
+  c->resident = !forced_budget && !probed_budget && budget > 0 &&
                 static_cast<size_t>(budget) >= resident_bytes;
   int64_t total = all;
   int64_t n_pools = 0;
@@ -399,6 +543,15 @@ Cache *createCache(RuntimeState *state, const int64_t constants[kSegments],
   c->node_pool.resize(num_nodes);
   if (!c->resident) {
     c->key_slot.assign(all, -1);
+    if (c->policy != ExpertPolicy::Lru) {
+      c->demand_stamp.assign(num_experts, 0);
+      c->demand.reserve(num_experts);
+    }
+    if (c->policy == ExpertPolicy::Reuse) {
+      c->reuse_experts.resize(all);
+      c->reuse_layers.resize(num_nodes);
+      c->ranked_victims.reserve(num_experts);
+    }
   }
   c->pools.resize(n_pools);
   int64_t node = 0;
@@ -410,6 +563,7 @@ Cache *createCache(RuntimeState *state, const int64_t constants[kSegments],
     }
     Pool &pool = c->pools[p];
     pool.slots = total / n_pools + (p < total % n_pools ? 1 : 0);
+    pool.vacant = static_cast<int32_t>(pool.slots);
     size_t bytes = 0;
     for (int j = 0; j < kSegments; ++j) {
       bytes += alignUp(static_cast<size_t>(pool.slots * c->seg_bytes[j]));
@@ -630,6 +784,46 @@ int prepareSlots(PrepareCtx *ctx, void *d_expert_indices, void *d_order_ids,
 
   const uint64_t call = ++c->call;
   const int64_t E = c->num_experts;
+  const uint64_t request =
+      c->policy == ExpertPolicy::Lru ? 0 : hipdnn_ep_get_qmoe_request();
+  const uint64_t epoch = request >> 1;
+  const bool grouped = epoch != 0;
+  const bool score =
+      grouped && (request & 1) && c->policy == ExpertPolicy::Reuse;
+  size_t victim_index = 0;
+  if (grouped) {
+    const int64_t base = node * E;
+    c->demand.clear();
+    int32_t missing = 0;
+    for (int64_t r = 0; r < routes; ++r) {
+      const int32_t e = c->host_idx[r];
+      if (e < 0 || e >= E || c->demand_stamp[e] == call)
+        continue;
+      c->demand_stamp[e] = call;
+      c->demand.push_back(e);
+      const int32_t slot = c->key_slot[base + e];
+      if (slot < 0) {
+        ++missing;
+      } else {
+        pool.stamp[slot] = call;
+      }
+    }
+    if (score) {
+      if (c->reuse_epoch != epoch) {
+        c->reuse_epoch = epoch;
+        std::fill(c->reuse_experts.begin(), c->reuse_experts.end(),
+                  ReuseExpert{});
+        for (auto &layer : c->reuse_layers) {
+          layer.step = 0;
+          for (auto &step : layer.window)
+            step.clear();
+        }
+      }
+      observeReuse(*c, node);
+      rankVictims(*c, pool, missing - pool.vacant, call);
+    }
+  }
+
   for (int64_t r = 0; r < routes; ++r) {
     const int32_t e = c->host_idx[r];
     if (e < 0 || e >= E) {
@@ -641,9 +835,15 @@ int prepareSlots(PrepareCtx *ctx, void *d_expert_indices, void *d_order_ids,
     if (s >= 0) {
       pool.stamp[s] = call;
     } else {
-      s = pool.tail;
-      while (s >= 0 && pool.stamp[s] == call) {
-        s = pool.prev[s];
+      if (score && pool.vacant == 0) {
+        s = victim_index < c->ranked_victims.size()
+                ? c->ranked_victims[victim_index++]
+                : -1;
+      } else {
+        s = pool.tail;
+        while (s >= 0 && pool.stamp[s] == call) {
+          s = pool.prev[s];
+        }
       }
       if (s < 0) {
         fprintf(stderr, "[QMoE offload] no free slot for node %lld\n",
@@ -652,6 +852,8 @@ int prepareSlots(PrepareCtx *ctx, void *d_expert_indices, void *d_order_ids,
       }
       if (pool.owner[s] >= 0) {
         c->key_slot[pool.owner[s]] = -1;
+      } else {
+        --pool.vacant;
       }
       pool.owner[s] = key;
       pool.stamp[s] = call;
@@ -693,7 +895,7 @@ int prepare(void *ctx_ptr, void *d_expert_indices, void *d_order_ids,
     Pool &pool = c->pools[c->node_pool[ctx->node]];
     for (const auto &[slot, expert] : c->misses) {
       c->key_slot[ctx->node * c->num_experts + expert] = -1;
-      pool.owner[slot] = -1;
+      pool.release(slot);
     }
     c->misses.clear();
   }
