@@ -85,6 +85,13 @@ def ConvertOnnxToHipPass : Pass<"convert-onnx-to-hip", "mlir::ModuleOp"> {
     Requires hip-add-context-arg to have run first so that !hip.context is
     available as function argument 0.
   }];
+  let options = [
+    Option<"convIntegerQuantConv", "conv-integer-quant-conv", "bool",
+           "false",
+           "Lower a static ConvInteger to hip.quant_conv and a static "
+           "MatMulInteger to hip.quant_matmul. Set only on the rocMLIR "
+           "pipeline; those ops have no lowering outside it">
+  ];
   let dependentDialects = [
     "mlir::hip::HipDialect",
     "mlir::arith::ArithDialect",
@@ -393,6 +400,31 @@ def ConvertHipToTosaPass : Pass<"convert-hip-to-tosa", "mlir::func::FuncOp"> {
   ];
 }
 
+def DecomposeMultiHeadAttentionPass
+    : Pass<"hip-decompose-multi-head-attention", "mlir::func::FuncOp"> {
+  let summary = "Rewrite static hip.multi_head_attention into two matmuls and a softmax";
+  let description = [{
+    Replaces a statically shaped hip.multi_head_attention that has separate
+    query, key, and value tensors with the graph MIGraphX builds at parse
+    time: reshape and transpose into [batch, heads, seq, dim], a query-key
+    hip.matmul, a scale hip.mul, hip.miopen.softmax, and a value hip.matmul.
+
+    hip-fuse-rocmlir then outlines each matmul. The softmax stays between
+    them, because it is not a pointwise epilogue. The element type must be
+    f16 or f32. bf16 is an error in this pass: the runtime kernel receives
+    only a byte size and would read bf16 as f16. An f16
+    prefill (query sequence longer than one, value head dim matching query,
+    padded head dim at most 256) stays on hip.multi_head_attention: wave32
+    runs it as flash attention and this pass cannot see the device. Packed
+    QKV, bias, masks, past key or value, causal masking, dynamic shapes, and
+    any other float type stay on that runtime kernel too.
+  }];
+  let dependentDialects = [
+    "mlir::hip::HipDialect",
+    "mlir::tensor::TensorDialect"
+  ];
+}
+
 def DecomposeConvTransposePass
     : Pass<"hip-decompose-conv-transpose", "mlir::func::FuncOp"> {
   let summary = "Rewrite hip.conv_transpose into stride-1 hip.conv residues";
@@ -436,6 +468,33 @@ def DecomposeConvTransposePass
     "mlir::arith::ArithDialect",
     "mlir::tensor::TensorDialect"
   ];
+}
+
+def WinogradConvPass : Pass<"hip-winograd-conv", "mlir::func::FuncOp"> {
+  let summary = "Run eligible fp16 3x3 convs as fused Winograd F(2x2, 3x3) kernels";
+  let description = [{
+    Rewrites a `hip.conv` into a `hip.winograd_conv` when it is fp16, NCHW,
+    rank 4 with static shapes, a 3x3 filter that is a model constant, stride
+    1, dilation 1, padding 1 on every side and group 1, and when the shape
+    gate says the Winograd kernel is faster. The gate is MIGraphX's NCHW fp16
+    heuristic without the band of large channel counts at small spatial
+    sizes, where the tuned rocMLIR conv wins. A conv that reads an upsample,
+    transpose, reshape or slice is left alone: a rocMLIR conv reads those as
+    views.
+
+    Only convs in the function's entry block are rewritten: the kernel reads
+    a few bytes around its input, which must therefore be pooled
+    (`hip-winograd-guard-inputs`), and `hip-pool-allocs` only pools the
+    entry block.
+
+    A `hip.leaky_relu`, or a `hip.max` with a zero constant (ReLU), that is the
+    only user of the conv result moves into the op as its `activation`.
+
+    The compiler builds the kernel later, so the op leaves this pass without
+    a binary. It runs first in the rocMLIR fusion passes when
+    `HIPDNN_EP_WINOGRAD=1`.
+  }];
+  let dependentDialects = ["mlir::hip::HipDialect"];
 }
 
 def FoldBatchNormPass
@@ -561,6 +620,49 @@ def PromoteStridedHipOperandsPass
 
     This placement ensures the new transient allocations are routed through
     the HIP memory pool instead of producing extra hipMalloc calls.
+  }];
+  let dependentDialects = [
+    "mlir::memref::MemRefDialect"
+  ];
+}
+
+def WinogradGuardInputsPass
+    : Pass<"hip-winograd-guard-inputs", "mlir::func::FuncOp"> {
+  let summary = "Copy hip.winograd_conv inputs that no memory pool backs into "
+                "a pooled buffer";
+  let description = [{
+    The Winograd kernel reads up to `input_guard_bytes` before and after its
+    input (its buffer descriptor is widened so the edge tiles' vector loads
+    stay in range). The runtime allocates every memory pool with slack at
+    both ends, so any pooled buffer can be read that far out; memory the
+    compiler does not own (func arguments such as graph inputs and loop-body
+    arguments, `hip.alloc_output` graph outputs, globals, host scratch) may
+    not be.
+
+    For each `hip.winograd_conv` with `input_guard_bytes > 0`, the pass
+    follows the input through view-like ops to the buffer that owns it. If
+    that is not a `memref.alloc` in the function's entry block (or a
+    `hip.get_pool`), it inserts before the op:
+
+    ```mlir
+    %tmp = memref.alloc() : memref<...identity...>
+    memref.copy %x, %tmp
+    // hip.winograd_conv now reads %tmp
+    memref.dealloc %tmp
+    ```
+
+    Convs that read the same input value share one copy (made before the
+    first, freed after the last) unless an op between them may write that
+    buffer, in which case the later conv gets its own copy.
+
+    A guarded conv outside the entry block is an error (hip-pool-allocs only
+    pools the entry block); the pass checks all convs before rewriting any.
+    Ops with `input_guard_bytes = 0` are untouched.
+
+    Pipeline position: after `hip-promote-strided-operands` and before the
+    pool-allocs shape preconditions and `hip-pool-allocs`, so the copies are
+    pooled. The HIP-to-LLVM lowering rejects a guarded input that is not a
+    view of `hip.get_pool`.
   }];
   let dependentDialects = [
     "mlir::memref::MemRefDialect"

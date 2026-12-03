@@ -116,21 +116,61 @@ plus the selected space) is searched; later kernels with that key compile only
 the winning perfConfig, together in a second pool, and are not benchmarked
 again. The compiled binary is not reused, because each outlined kernel has its
 own symbol. `--autotune[=quick|full|exhaustive]`
-overrides the search space. A given tuning type skips the shipped
-problem-cache LUT; with none given, the shipped LUT is consulted before the
-search. `--problem-cache` / `HIP_ROCMLIR_PROBLEM_CACHE` still takes priority over
-the search and replaces the shipped table. A repeated problem in the same
-compile reuses the in-session winner, then a miss searches the selected space.
-A provider artifact records `+autotune=<space>` only.
-`--dump-problem-cache <file.json>` writes that JSON after autotune, one
-point per unique problem and one config per distinct perfConfig. The flag
-requires autotune; `HIP_ROCMLIR_SKIP_BENCHMARKING` does not produce a dump.
-Set `HIP_ROCMLIR_SKIP_BENCHMARKING=1` (any present value other than `0`,
-including empty) to skip the GPU search and affix the first enumerated
-perfConfig. Neither the shipped LUT nor an external problem cache is consulted
-in that mode. When benchmarking is enabled, a provided tuning type skips the
-shipped LUT, but an external `--problem-cache` is consulted before the search.
-The log names the space (`quick`, `full`, or `exhaustive`) and the
+overrides the search space. A given tuning type skips the shipped problem-cache
+LUT; with none given, the shipped LUT is consulted before the search. A table
+answers only for an identical problem string; any other problem is searched.
+Nearest-config lookup, which lets a miss borrow the tile of the nearest
+measured problem of the same kernel kind, is off by default. It is turned on by
+`--enable-nearest-config` for one `hip-rocmlir-compiler` run, or by
+`HIPDNN_EP_ROCMLIR_NEAREST_CONFIG=1`, which both binaries read, for a whole
+shell. It applies to the shipped LUT and to an external file alike, and changes
+nothing when neither is in use. `--enable-problem-cache-rw <file.json>` still
+takes priority over the search and replaces the shipped table. The flag names a
+LUT JSON file, such as one it wrote. It also writes back: after a successful
+compile the winners the search picked are merged into that file, so a later
+compile reads them. Only winners of a search are written. A tile taken from the
+file, even a nearest neighbour's, is not a measurement and is not stored as
+one. Points already in the file are kept in their order, including ones this
+build cannot use, and so are fallbacks and the configs they name; new problems
+are appended. With no new winners the file is not rewritten. A missing or empty
+file is created. A file that is not a LUT, is for another `gpu_arch`, has a
+malformed `configs`, `points` or `fallbacks` section, has a value the table
+format cannot hold (`rocm_version` beyond 32 bits, `m`, `n` or `k` outside 0 to
+2^32-1, more than 65536 configs), is read-only, is not a regular file, sits in
+a directory the rewrite cannot write to (or create), or is a `.fb` is refused
+before the compile starts, with the file untouched; a write that fails after
+the compile is a warning, and the output is still written. The file is replaced
+atomically and flushed to disk before the rename. It is written owner-only
+(mode 0600, or on Windows an access list that names only you), so no one else
+can read it halfway. On POSIX a new file stays owner-only and a replaced one
+gets its old mode and group back, but not its owner, which becomes the user who
+ran the compile; on Windows the file stays private to you, and anyone else who
+needs it must be granted access afterwards. A symbolic link, in the file name
+or in any directory of the path, is followed to its target, which is created if
+the link is dangling. A dangling link is followed only by the rule the kernel
+uses in a shared directory like `/tmp`: its owner must be you or the
+directory's owner. On Windows the directory that must accept the new file (the
+nearest one that exists) is checked against its access list before the compile.
+The rename replaces the file, so ACLs, extended attributes and hard links of
+the old one are not carried over. `schema_version` is always written out.
+Compiles in one process take turns, but two processes writing it at once can
+lose one set of winners. The provider does the same as the flag through
+`HIPDNN_EP_ROCMLIR_PROBLEM_CACHE_RW=<file.json>`, except that a file it cannot
+use or update is reported and the compile still succeeds. A repeated problem in
+the same compile reuses the in-session winner, then a miss searches the
+selected space. A provider artifact records `+autotune=<space>` only. A table
+starts from a path that does not exist yet. The file has one point per unique
+problem and one config per distinct perfConfig, and `problem_cache_to_fb.py`
+compiles it to a `.fb` to ship it as a LUT. The flag requires autotune;
+`HIP_ROCMLIR_SKIP_BENCHMARKING` writes nothing. The provider's hip and TOSA
+dumps, `HIPDNN_EP_ROCMLIR_DUMP_HIP` and `_DUMP_TOSA`, are described in
+[rocmlir-fusion.md](design/rocmlir-fusion.md). Set
+`HIP_ROCMLIR_SKIP_BENCHMARKING=1` (any present value other than `0`, including
+empty) to skip the GPU search and affix the first enumerated perfConfig.
+Neither the shipped LUT nor an external problem cache is consulted in that
+mode. When benchmarking is enabled, a provided tuning type skips the shipped
+LUT, but an external `--enable-problem-cache-rw` file is consulted before the
+search. The log names the space (`quick`, `full`, or `exhaustive`) and the
 number of configs in each pool. At the end it prints three wall times:
 perfConfig compile (pool wait, summed across the two pools), serial GPU
 benchmark, and HIP-to-LLVM lowering plus bitcode emit. Per-config timing and
@@ -173,6 +213,7 @@ the selected perfConfig string are printed only with `--verbose`.
 | `hip-forward-concat-slots` | func.func | Retarget the writer and every reader of a private buffer at an identity view of its packed concat slot, and drop that input's `memref.copy`. A chained concat buffer becomes a prefix view of the outer buffer, and a dense block's concats share one buffer. A slot off a 16-byte boundary keeps its copy. Runs after `hip-materialize-host-scalars`. |
 | `hip-optimize-memrefs` | func.func | HIP-specific buffer reuse / subview folding. |
 | `hip-promote-strided-operands` | func.func | Materialize identity-layout temporaries for non-identity-layout DPS-input memrefs. `hip.reverse` reads strided inputs directly and is skipped. `hip.concat` reads contiguous views in place, and becomes per-input slot copies when its strided inputs would otherwise need as many copies. |
+| `hip-winograd-guard-inputs` | func.func | Copy the input of a `hip.winograd_conv` with `input_guard_bytes > 0` into a fresh alloc unless it is already backed by an entry-block `memref.alloc`, so the kernel's guard-byte reads land in a runtime pool. Runs after `hip-promote-strided-operands` and before the pool-allocs preconditions; see [winograd-conv.md](design/winograd-conv.md#guard-bytes). |
 | `hip-materialize-host-scalars` | func.func | Redirect tiny host-fed scalar allocs to runtime-owned host-mapped scratch (away from the GPU pool). |
 | `hip-resolve-memref-dims` | func.func | Fold post-bufferization `memref.dim` through view/reshape chains before pool planning. |
 | `hip-hoist-alloc-size-arith` | func.func | Hoist pure size producers before the earliest allocation their dependencies permit (PoolAllocs precondition). |
@@ -195,6 +236,8 @@ ONNX-to-HIP tail; the others do not. The fusion design is in
 | Name | Anchor | One-liner |
 |---|---|---|
 | `hip-decompose-conv-transpose` | func.func | Rewrite `hip.conv_transpose` into stride-1 `hip.conv`s, one per stride residue (MIOpen backward-data v4r1). Residues with equal tap counts, or unequal ones whose zero-padded filters cost at most twice the real taps, stack on the output-channel axis into one convolution with the constant bias tiled into it (a single-use `hip.add` of a per-channel constant after the op folds into that bias too); its result is interleaved by an expand, a transpose (DepthToSpace) and a collapse, then cropped. Other residues are one convolution each, with the bias, reassembled with `tensor.insert_slice`. Reads the filter from an inline or file-backed `hip.constant`. Rank-3 inputs expand to a unit-height rank-4 conv so dynamic batch and width stay legal. Leaves unsupported cases (grouped, dilated, rank-4 dynamic, non-constant, memory-address-backed or non-f16/bf16/f32 weights, stride > kernel, > 64 residues) for the MIOpen path. Also runs in the ONNX-to-HIP tail, before shape inference. |
+| `hip-decompose-multi-head-attention` | func.func | Rewrite a static f32 `hip.multi_head_attention`, or a static f16 one that is decode (query sequence 1) or whose padded head dim is above 256, with separate query, key, and value into two `hip.matmul`s, a scale `hip.mul`, and `hip.miopen.softmax`. f16 prefill with a padded head dim of at most 256 stays on the runtime kernel so wave32 can take the flash path. Packed QKV, bias, masks, past key or value, causal masking, dynamic shapes, and any other float type stay there too. bf16 is an error: the runtime kernel would read it as f16. |
+| `hip-winograd-conv` | func.func | Rewrite an eligible fp16 3x3 stride-1 pad-1 group-1 `hip.conv` with a constant filter, and the LeakyRelu or ReLU that alone consumes it, into `hip.winograd_conv` when the shape gate admits it. Runs first in the rocMLIR fusion passes with `HIPDNN_EP_WINOGRAD=1`; see [winograd-conv.md](design/winograd-conv.md). |
 | `hip-hoist-pointwise-over-views` | func.func | Move a pointwise op whose other inputs are constant scalars above a chain of single-use element-move views over a single-use conv, matmul or gemm result, so the anchor fusion takes it into the epilogue. The anchor result may have at most 50% more elements than the op's input. |
 | `hip-rocmlir-prepare-quant` | func.func | Split each static 4-bit `hip.matmul_nbits` into unpack, blocked dequantize and `hip.matmul`, then sink each per-tensor `hip.quantize_linear` back through element-move ops to its dequantizes, replace each QLinearConv / QLinearMatMul whose channels all have a requantize multiplier below 2^-33 with a constant of its output zero point, split each QLinearConv / QLinearMatMul with ui8 weights or a non-zero weight zero point into integer ops on `w - offset` and over the shifted zero point, then rebias each ui8 tree that reaches an integer anchor to i8. |
 | `hip-fuse-rocmlir-elementwise` | func.func | Group the pointwise ops, transposes, static reshapes and per-tensor quantizes and dequantizes into `hip.rocmlir_elementwise` modules that an anchor can take whole. |
@@ -204,10 +247,12 @@ ONNX-to-HIP tail; the others do not. The fusion design is in
 | `hip-rocmlir-fusion-report` | module | Append one JSON line for each kernel and host function to the `report` file. |
 | `convert-hip-to-tosa` | func.func | Lower the outlined kernel bodies from HIP ops to TOSA. |
 
-Order matters: `hip-decompose-conv-transpose` must run **before** the fusion,
-because rocMLIR has no transposed-convolution anchor and would otherwise refuse
-to outline the op at all. `hip-hoist-pointwise-over-views` then moves the
-activation after the interleave and crop onto the convolution's result.
+Order matters: `hip-decompose-conv-transpose` and
+`hip-decompose-multi-head-attention` must run **before** the fusion: rocMLIR
+has no transposed-convolution anchor, and `hip.multi_head_attention` is not an
+outlining anchor, so both would otherwise stay outside a `rock.kernel`.
+`hip-hoist-pointwise-over-views` then moves the activation after the
+interleave and crop onto the convolution's result.
 `hip-rocmlir-prepare-quant` fixes the quantize trees
 before the elementwise pass groups them, and the anchor pass plans its kernels
 on those modules. `hip-rocmlir-pre-fusion` runs between the two, so its
@@ -216,6 +261,7 @@ op. The registered pipeline runs
 
 ```
 func.func(hip-decompose-conv-transpose)
+func.func(hip-decompose-multi-head-attention)
 func.func(hip-hoist-pointwise-over-views)
 func.func(hip-rocmlir-prepare-quant)
 func.func(hip-fuse-rocmlir-elementwise)
@@ -312,6 +358,7 @@ ONNX → HIP  (buildOnnxToHipPipeline)
   func.func(hip-materialize-host-scalars)
   func.func(hip-optimize-memrefs)
   func.func(hip-promote-strided-operands)
+  func.func(hip-winograd-guard-inputs)
   func.func(hip-resolve-memref-dims)
   func.func(cse)
   func.func(canonicalize)
