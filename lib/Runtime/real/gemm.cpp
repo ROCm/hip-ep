@@ -424,24 +424,32 @@ static int writeBroadcastC(RuntimeState *state, const void *C, void *output,
 // =============================================================================
 
 // Fill `heurs` with up to `maxCandidates` supported algorithm candidates for
-// this problem, fast-first. Primary source is full solution enumeration via
-// the ext API (getAllAlgos), ordered by estimated time: it exposes the fast
-// (~4 ms) solution hipblaslt-bench uses, whereas
-// hipblasLtMatmulAlgoGetHeuristic alone returns only a curated subset and can
-// put a ~104 ms algo at [0] for the small-N vision/proj shapes (e.g. M=7296
-// N=1152 K=4304). We copy the first supported candidates (filling workspaceSize
-// via matmulIsAlgoSupported) and the benchmark below picks the measured
-// fastest.
+// this problem; the benchmark below picks the measured fastest. Neither
+// hipBLASLt source is enough on its own:
+//   - hipblasLtMatmulAlgoGetHeuristic ranks solutions for this exact shape, but
+//     returns only a curated subset: for the small-N vision/proj shapes (e.g.
+//     M=7296 N=1152 K=4304) it can put a ~104 ms algo at [0] and leave out the
+//     fast (~4 ms) solution hipblaslt-bench uses.
+//   - The ext API's getAllAlgos enumerates every solution for the type and
+//     transpose combination, but takes no M/N/K, so its order is not a ranking
+//     for this shape. A truncated prefix can leave a large GEMM with only
+//     small-tile kernels, and which kernels survive the cut differs between
+//     builds.
+// So the heuristic's shape-ranked candidates take up to half of the slots, and
+// the rest are filled with enumerated solutions not already present (support
+// and workspaceSize from matmulIsAlgoSupported). The set therefore always
+// contains the first maxCandidates/2 supported enumerated solutions as well.
+// `*numRanked` receives how many candidates came from the heuristic.
 //
 // Falls back to hipblasLtMatmulAlgoGetHeuristic with an escalating
-// (workspace_limit, request_count) ladder when enumeration is unavailable or
+// (workspace_limit, request_count) ladder when both sources come back
 // empty -- outlier shapes such as the gpt-oss-120b MoE router (M=128 N=128
 // K=2880) and lm_head (M=128 N=201088 K=2880) get HIPBLAS_STATUS_INVALID_VALUE
 // from the default (256MB, 1) on gfx1151's Tensile library because no tiled
 // algorithm satisfies the leading-dimension / small-N constraints:
-//   1. (2GB,   16)   broad candidate sweep, large workspace
-//   2. (256MB, 16)   original workspace, broad sweep
-//   3. (0,     16)   force non-workspace algo (often unblocks narrow N / huge
+//   1. (2GB,   max)  broad candidate sweep, large workspace
+//   2. (256MB, max)  original workspace, broad sweep
+//   3. (0,     max)  force non-workspace algo (often unblocks narrow N / huge
 //   ld)
 //   4. (256MB, 1)    original behaviour
 //   5. (0,     1)    non-workspace, single candidate
@@ -451,7 +459,8 @@ static int enumerateGemmAlgos(
     hipblasLtMatrixLayout_t matA_layout, hipblasLtMatrixLayout_t matB_layout,
     hipblasLtMatrixLayout_t matC_layout, float alpha, int64_t transA,
     int64_t transB, hipDataType dataType, hipblasComputeType_t computeType,
-    hipblasLtMatmulHeuristicResult_t *heurs, int maxCandidates) {
+    hipblasLtMatmulHeuristicResult_t *heurs, int maxCandidates,
+    int *numRanked) {
   int returned = 0;
 
   auto try_heuristic = [&](size_t ws_bytes, int req_count) -> bool {
@@ -469,6 +478,13 @@ static int enumerateGemmAlgos(
     return st == HIPBLAS_STATUS_SUCCESS && returned > 0;
   };
 
+  if (!try_heuristic(256ULL << 20, maxCandidates / 2))
+    returned = 0;
+  *numRanked = returned;
+  std::vector<int> ranked_ids;
+  for (int i = 0; i < returned; ++i)
+    ranked_ids.push_back(hipblaslt_ext::getIndexFromAlgo(heurs[i].algo));
+
   {
     std::vector<hipblasLtMatmulHeuristicResult_t> all_algos;
     hipblasOperation_t ga_opA = transB ? HIPBLAS_OP_T : HIPBLAS_OP_N;
@@ -481,6 +497,14 @@ static int enumerateGemmAlgos(
       for (auto &r : all_algos) {
         if (returned >= maxCandidates)
           break;
+        // A plain loop: std::find over ints calls MSVC's vectorized
+        // __std_find_trivial_4, which the JIT-linked runtime cannot resolve.
+        const int id = hipblaslt_ext::getIndexFromAlgo(r.algo);
+        bool duplicate = false;
+        for (int ranked_id : ranked_ids)
+          duplicate = duplicate || ranked_id == id;
+        if (duplicate)
+          continue;
         size_t need = 0;
         if (hipblaslt_ext::matmulIsAlgoSupported(
                 handle, matmul_desc, &alpha, matA_layout, matB_layout,
@@ -495,12 +519,13 @@ static int enumerateGemmAlgos(
   }
 
   bool ok = returned > 0;
-  // Fallback to the heuristic API if enumeration is unavailable/empty.
+  // Fallback ladder if neither source produced a candidate.
   if (!ok) {
     ok = try_heuristic(2ULL << 30, maxCandidates) ||
          try_heuristic(256ULL << 20, maxCandidates) ||
          try_heuristic(0, maxCandidates) || try_heuristic(256ULL << 20, 1) ||
          try_heuristic(0, 1);
+    *numRanked = ok ? returned : 0;
   }
 
   return ok ? returned : 0;
@@ -591,12 +616,15 @@ static GemmCacheEntry selectGemmAlgo(
     const void *A, const void *B, float alpha, int64_t M, int64_t N, int64_t K,
     int64_t transA, int64_t transB, int64_t typeCode, hipDataType dataType,
     hipblasComputeType_t computeType, hipStream_t stream) {
-  constexpr int kMaxCandidates = 16;
+  // The first use of a shape times each candidate (one warmup plus three runs),
+  // so this bounds the cold-path cost.
+  constexpr int kMaxCandidates = 32;
   hipblasLtMatmulHeuristicResult_t heurs[kMaxCandidates];
+  int ranked = 0;
 
   int returned = enumerateGemmAlgos(
       handle, matmul_desc, matA_layout, matB_layout, matC_layout, alpha, transA,
-      transB, dataType, computeType, heurs, kMaxCandidates);
+      transB, dataType, computeType, heurs, kMaxCandidates, &ranked);
 
   GemmCacheEntry entry;
   if (returned > 0) {
@@ -606,6 +634,10 @@ static GemmCacheEntry selectGemmAlgo(
                                  matB_layout, matC_layout, A, B, alpha, M, N,
                                  dataType, stream, heurs, returned)
             : 0;
+    RUNTIME_DEBUG_LOG("[REAL] wrap_gemm: M=%lld N=%lld K=%lld picked candidate "
+                      "%d of %d (%d shape-ranked)\n",
+                      (long long)M, (long long)N, (long long)K, best_idx,
+                      returned, ranked);
     entry.algo = heurs[best_idx].algo;
     entry.workspace_size = heurs[best_idx].workspaceSize;
     entry.use_default_algo = false;
