@@ -6301,7 +6301,9 @@ def Hip_TensorScatterOp : Hip_DpsOp_AutoReifyInfer<"tensor_scatter"> {
     function argument and a function result sharing storage) and then
     writes only the `update` rows. That aliasing is not visible in the IR:
     it is only correct when no operation reads `past` after this op, which
-    the caller that binds the shared buffer must guarantee.
+    the caller that binds the shared buffer must guarantee. Any other
+    overlap with `output` (a `past` that is not exactly `output`, `update`,
+    or `write_indices`) fails at runtime.
 
     Example:
     ```mlir

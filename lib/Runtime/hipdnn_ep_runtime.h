@@ -2603,7 +2603,8 @@ int wrap_scatter_nd(RuntimeState *state, void *data, void *indices,
 // w = write_indices[b] + t (device int64 [batch], null = 0), modulo max_seq
 // when `circular`. shape_mismatch is nonzero when a runtime dim of output,
 // update (outside the axis) or write_indices differs from past; the call
-// then fails, as it does when seq > max_seq or update overlaps output.
+// then fails, as it does when seq > max_seq, or when past (unless it is
+// output itself), update or write_indices overlaps output.
 int wrap_tensor_scatter(RuntimeState *state, void *past, void *update,
                         void *write_indices, void *output, int64_t elem_bytes,
                         int64_t batch, int64_t outer, int64_t max_seq,
