@@ -174,8 +174,12 @@ int wrap_elementwise(RuntimeState *state, int op_state_slot, void *lhs,
     hipStream_t stream =
         static_cast<hipStream_t>(hipdnn_ep_state_get_stream(state));
     hipError_t err = hipMemsetAsync(output, 0, bytes, stream);
-    if (err != hipSuccess)
+    if (err != hipSuccess) {
+      fprintf(stderr,
+              "error: [elementwise-empty] hipMemsetAsync failed: %s\n",
+              hipGetErrorString(err));
       return -1;
+    }
     return 0;
   }
   RUNTIME_DEBUG_LOG("[REAL] wrap_elementwise: op=%s, "

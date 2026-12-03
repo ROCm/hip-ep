@@ -188,8 +188,13 @@ int wrap_non_max_suppression(
   }
   int32_t hostCount = static_cast<int32_t>(total);
   if (total > 0) {
-    if (!selected)
+    if (!selected) {
+      fprintf(stderr,
+              "error: [REAL] wrap_non_max_suppression: null selected output "
+              "for %lld selections\n",
+              (long long)total);
       return -1;
+    }
     err = hipMemcpyAsync(selected, triples.data(),
                          triples.size() * sizeof(int64_t),
                          hipMemcpyHostToDevice, stream);
