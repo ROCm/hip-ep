@@ -612,11 +612,15 @@ int wrap_matmul_nbits_hc_pre_mix(
   if (bits == 4 && elem_size == 2 && scale_elem_size == 2 && branches == 4 &&
       rows >= kFusedMinRows && rows <= INT32_MAX && hidden <= INT32_MAX &&
       K <= INT32_MAX && block_size <= INT32_MAX) {
+    const size_t dequantBytes =
+        static_cast<size_t>(N) * static_cast<size_t>(K) * sizeof(uint16_t);
+    if (hipdnn_ep_state_ensure_hc_gate_scratch(state, dequantBytes) != 0)
+      return -1;
     int rc = hip_matmul_nbits_u4_hc_pre_mix(
         hipdnn_ep_state_get_stream(state), static_cast<int>(rows),
         static_cast<int>(hidden), static_cast<int>(K),
         static_cast<int>(block_size), A, B, scales, streams, output,
-        reduction_scale);
+        reduction_scale, hipdnn_ep_state_get_hc_gate_scratch(state));
     if (rc == 0)
       return 0;
     RUNTIME_DEBUG_LOG(

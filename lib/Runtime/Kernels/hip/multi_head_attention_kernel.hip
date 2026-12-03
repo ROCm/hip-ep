@@ -195,7 +195,7 @@ mha_flash_prefill_kernel(
   }
 
   // ---- running softmax state; O carried compactly as fp16 ----
-  half8_t O_h[MT][D_TILES] = {};
+  float8_t O_h[MT][D_TILES] = {};
   float m_reg[MT][8];
   float l_reg[MT][8];
 #pragma unroll
@@ -362,7 +362,7 @@ mha_flash_prefill_kernel(
 #pragma unroll
         for (int e = 0; e < 8; ++e)
           O_h[mt][tj][e] =
-              static_cast<_Float16>((float)O_h[mt][tj][e] * corr_e[e]);
+              O_h[mt][tj][e] * corr_e[e];
     }
     __syncthreads();  // P_lds produced; V_lds staged -> both read below
 
@@ -393,7 +393,7 @@ mha_flash_prefill_kernel(
       for (int mt = 0; mt < MT; ++mt)
 #pragma unroll
         for (int e = 0; e < 8; ++e)
-          O_h[mt][tj][e] = static_cast<_Float16>(Of[mt][e]);
+          O_h[mt][tj][e] = Of[mt][e];
     }
     }  // !skip_tile
 

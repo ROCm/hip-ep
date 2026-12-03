@@ -3178,7 +3178,7 @@ HIP_KERNEL_API int hip_matmul_nbits_u4_wmma_padrow(
 HIP_KERNEL_API int hip_matmul_nbits_u4_hc_pre_mix(
     void* stream, int M, int hidden, int K, int group_size, const void* A,
     const void* B, const void* scales, const void* streams, void* output,
-    float reduction_scale);
+    float reduction_scale, void* dequant_scratch);
 
 /* =========================================================================
  * GatherBlockQuantized (com.microsoft)

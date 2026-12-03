@@ -70,7 +70,7 @@ func.func @trans_b_from_softmax_chain(%ctx: !hip.context, %q: tensor<8x2x32xf16>
                                       %k: tensor<8x2x32xf16>, %v: tensor<8x2x32xf16>,
                                       %ids: tensor<8xi64>) -> tensor<8x2x32xf16> {
   %scale = hip.constant {value = dense<1.250000e-01> : tensor<f16>} : tensor<f16>
-  %fill = hip.constant {value = dense<-6.550400e+04> : tensor<f16>} : tensor<f16>
+  %fill = hip.constant {value = dense<0xFC00> : tensor<f16>} : tensor<f16>
   %e0 = tensor.empty() : tensor<2x8x32xf16>
   %qt = hip.transpose(%ctx) ins(%q : tensor<8x2x32xf16>) outs(%e0 : tensor<2x8x32xf16>) {perm = [1, 0, 2]} : tensor<2x8x32xf16>
   %e1 = tensor.empty() : tensor<2x8x32xf16>
@@ -199,3 +199,85 @@ func.func @decline_f32(%ctx: !hip.context, %q: tensor<8x2x32xf32>,
   %r = hip.transpose(%ctx) ins(%o : tensor<2x8x32xf32>) outs(%e6 : tensor<8x2x32xf32>) {perm = [1, 0, 2]} : tensor<8x2x32xf32>
   return %r : tensor<8x2x32xf32>
 }
+
+// -----
+// CHECK-LABEL: func.func @zero_scale
+// CHECK-NOT: hip.multi_head_attention
+// CHECK: hip.scaled_masked_softmax
+func.func @zero_scale
+// CHECK-NOT: hip.matmul
+// CHECK-NOT: hip.miopen.softmax
+// CHECK: hip.multi_head_attention(%{{.*}}) ins({{.*}} : tensor<1x8x64xf16>, tensor<1x8x64xf16>, tensor<1x8x64xf16>) ids(%[[IDS:.*]], %[[IDS]] : tensor<8xi64>, tensor<8xi64>) outs(%{{.*}} : tensor<1x8x64xf16>)
+// CHECK-SAME: num_heads = 2 : i64
+// CHECK-SAME: scale = 0.000000e+00 : f32
+func.func @zero_scale(%ctx: !hip.context, %q: tensor<8x2x32xf16>,
+                                      %k: tensor<8x2x32xf16>, %v: tensor<8x2x32xf16>,
+                                      %ids: tensor<8xi64>) -> tensor<8x2x32xf16> {
+  %scale = hip.constant {value = dense<0.000000e+00> : tensor<f16>} : tensor<f16>
+  %fill = hip.constant {value = dense<0xFC00> : tensor<f16>} : tensor<f16>
+  %e0 = tensor.empty() : tensor<2x8x32xf16>
+  %qt = hip.transpose(%ctx) ins(%q : tensor<8x2x32xf16>) outs(%e0 : tensor<2x8x32xf16>) {perm = [1, 0, 2]} : tensor<2x8x32xf16>
+  %e1 = tensor.empty() : tensor<2x8x32xf16>
+  %kt = hip.transpose(%ctx) ins(%k : tensor<8x2x32xf16>) outs(%e1 : tensor<2x8x32xf16>) {perm = [1, 0, 2]} : tensor<2x8x32xf16>
+  %e2 = tensor.empty() : tensor<2x8x8xf16>
+  %s = hip.matmul(%ctx) ins(%qt, %kt : tensor<2x8x32xf16>, tensor<2x8x32xf16>) outs(%e2 : tensor<2x8x8xf16>) {transB = 1 : i64} : tensor<2x8x8xf16>
+  %e3 = tensor.empty() : tensor<2x8x8xf16>
+  %sc = hip.mul(%ctx) ins(%s, %scale : tensor<2x8x8xf16>, tensor<f16>) outs(%e3 : tensor<2x8x8xf16>) -> tensor<2x8x8xf16>
+  %r = tensor.expand_shape %ids [[0, 1]] output_shape [8, 1] : tensor<8xi64> into tensor<8x1xi64>
+  %c = tensor.expand_shape %ids [[0, 1]] output_shape [1, 8] : tensor<8xi64> into tensor<1x8xi64>
+  %e4 = tensor.empty() : tensor<8x8xui8>
+  %m = hip.equal(%ctx) ins(%r, %c : tensor<8x1xi64>, tensor<1x8xi64>) outs(%e4 : tensor<8x8xui8>) : tensor<8x8xui8>
+  %e5 = tensor.empty() : tensor<2x8x8xf16>
+  %w = hip.where(%ctx) ins(%m, %sc, %fill : tensor<8x8xui8>, tensor<2x8x8xf16>, tensor<f16>) outs(%e5 : tensor<2x8x8xf16>) : tensor<2x8x8xf16>
+  %e6 = tensor.empty() : tensor<2x8x8xf16>
+  %p = hip.miopen.softmax(%ctx) ins(%w : tensor<2x8x8xf16>) outs(%e6 : tensor<2x8x8xf16>) -> tensor<2x8x8xf16>
+  %e7 = tensor.empty() : tensor<2x8x32xf16>
+  %vt = hip.transpose(%ctx) ins(%v : tensor<8x2x32xf16>) outs(%e7 : tensor<2x8x32xf16>) {perm = [1, 0, 2]} : tensor<2x8x32xf16>
+  %e8 = tensor.empty() : tensor<2x8x32xf16>
+  %o = hip.matmul(%ctx) ins(%p, %vt : tensor<2x8x8xf16>, tensor<2x8x32xf16>) outs(%e8 : tensor<2x8x32xf16>) : tensor<2x8x32xf16>
+  %e9 = tensor.empty() : tensor<8x2x32xf16>
+  %out = hip.transpose(%ctx) ins(%o : tensor<2x8x32xf16>) outs(%e9 : tensor<8x2x32xf16>) {perm = [1, 0, 2]} : tensor<8x2x32xf16>
+  return %out : tensor<8x2x32xf16>
+}
+
+
+// -----
+// CHECK-LABEL: func.func @finite_fill
+// CHECK-NOT: hip.multi_head_attention
+// CHECK: hip.scaled_masked_softmax
+func.func @finite_fill
+// CHECK-NOT: hip.matmul
+// CHECK-NOT: hip.miopen.softmax
+// CHECK: hip.multi_head_attention(%{{.*}}) ins({{.*}} : tensor<1x8x64xf16>, tensor<1x8x64xf16>, tensor<1x8x64xf16>) ids(%[[IDS:.*]], %[[IDS]] : tensor<8xi64>, tensor<8xi64>) outs(%{{.*}} : tensor<1x8x64xf16>)
+// CHECK-SAME: num_heads = 2 : i64
+// CHECK-SAME: scale = 1.250000e-01 : f32
+func.func @finite_fill(%ctx: !hip.context, %q: tensor<8x2x32xf16>,
+                                      %k: tensor<8x2x32xf16>, %v: tensor<8x2x32xf16>,
+                                      %ids: tensor<8xi64>) -> tensor<8x2x32xf16> {
+  %scale = hip.constant {value = dense<1.250000e-01> : tensor<f16>} : tensor<f16>
+  %fill = hip.constant {value = dense<-6.550400e+04> : tensor<f16>} : tensor<f16>
+  %e0 = tensor.empty() : tensor<2x8x32xf16>
+  %qt = hip.transpose(%ctx) ins(%q : tensor<8x2x32xf16>) outs(%e0 : tensor<2x8x32xf16>) {perm = [1, 0, 2]} : tensor<2x8x32xf16>
+  %e1 = tensor.empty() : tensor<2x8x32xf16>
+  %kt = hip.transpose(%ctx) ins(%k : tensor<8x2x32xf16>) outs(%e1 : tensor<2x8x32xf16>) {perm = [1, 0, 2]} : tensor<2x8x32xf16>
+  %e2 = tensor.empty() : tensor<2x8x8xf16>
+  %s = hip.matmul(%ctx) ins(%qt, %kt : tensor<2x8x32xf16>, tensor<2x8x32xf16>) outs(%e2 : tensor<2x8x8xf16>) {transB = 1 : i64} : tensor<2x8x8xf16>
+  %e3 = tensor.empty() : tensor<2x8x8xf16>
+  %sc = hip.mul(%ctx) ins(%s, %scale : tensor<2x8x8xf16>, tensor<f16>) outs(%e3 : tensor<2x8x8xf16>) -> tensor<2x8x8xf16>
+  %r = tensor.expand_shape %ids [[0, 1]] output_shape [8, 1] : tensor<8xi64> into tensor<8x1xi64>
+  %c = tensor.expand_shape %ids [[0, 1]] output_shape [1, 8] : tensor<8xi64> into tensor<1x8xi64>
+  %e4 = tensor.empty() : tensor<8x8xui8>
+  %m = hip.equal(%ctx) ins(%r, %c : tensor<8x1xi64>, tensor<1x8xi64>) outs(%e4 : tensor<8x8xui8>) : tensor<8x8xui8>
+  %e5 = tensor.empty() : tensor<2x8x8xf16>
+  %w = hip.where(%ctx) ins(%m, %sc, %fill : tensor<8x8xui8>, tensor<2x8x8xf16>, tensor<f16>) outs(%e5 : tensor<2x8x8xf16>) : tensor<2x8x8xf16>
+  %e6 = tensor.empty() : tensor<2x8x8xf16>
+  %p = hip.miopen.softmax(%ctx) ins(%w : tensor<2x8x8xf16>) outs(%e6 : tensor<2x8x8xf16>) -> tensor<2x8x8xf16>
+  %e7 = tensor.empty() : tensor<2x8x32xf16>
+  %vt = hip.transpose(%ctx) ins(%v : tensor<8x2x32xf16>) outs(%e7 : tensor<2x8x32xf16>) {perm = [1, 0, 2]} : tensor<2x8x32xf16>
+  %e8 = tensor.empty() : tensor<2x8x32xf16>
+  %o = hip.matmul(%ctx) ins(%p, %vt : tensor<2x8x8xf16>, tensor<2x8x32xf16>) outs(%e8 : tensor<2x8x32xf16>) : tensor<2x8x32xf16>
+  %e9 = tensor.empty() : tensor<8x2x32xf16>
+  %out = hip.transpose(%ctx) ins(%o : tensor<2x8x32xf16>) outs(%e9 : tensor<8x2x32xf16>) {perm = [1, 0, 2]} : tensor<8x2x32xf16>
+  return %out : tensor<8x2x32xf16>
+}
+
