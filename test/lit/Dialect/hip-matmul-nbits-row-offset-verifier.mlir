@@ -64,3 +64,30 @@ func.func @short_scales(%ctx: !hip.context, %a: tensor<?x?x2560xf16>,
   %y = hip.matmul_nbits(%ctx) ins(%a, %b, %s : tensor<?x?x2560xf16>, tensor<16384x80x16xui8>, tensor<16384xf16>) outs(%e : tensor<?x?x6144xf16>) {K = 2560 : i64, N = 6144 : i64, accuracy_level = 4 : i64, bits = 4 : i64, block_size = 32 : i64, zp_elem_size = 2 : i64, row_offset = 10240 : i64} : tensor<?x?x6144xf16>
   return %y : tensor<?x?x6144xf16>
 }
+
+// -----
+
+func.func @short_zero_points
+// CHECK: row_offset = 10240 : i64
+func.func @short_zero_points(%ctx: !hip.context, %a: tensor<?x?x2560xf16>,
+                 %b: tensor<16384x80x16xui8>, %s: tensor<1310720xf16>,
+                 %zp: tensor<16384xui8>,
+                 %e: tensor<?x?x6144xf16>) -> tensor<?x?x6144xf16> {
+  // expected-error @+1 {{row_offset operand widths must match K, block_size and bits}}
+  %y = hip.matmul_nbits(%ctx) ins(%a, %b, %s : tensor<?x?x2560xf16>, tensor<16384x80x16xui8>, tensor<1310720xf16>) zero_points(%zp : tensor<16384xui8>) outs(%e : tensor<?x?x6144xf16>) {K = 2560 : i64, N = 6144 : i64, accuracy_level = 4 : i64, bits = 4 : i64, block_size = 32 : i64, zp_elem_size = 2 : i64, row_offset = 10240 : i64} : tensor<?x?x6144xf16>
+  return %y : tensor<?x?x6144xf16>
+}
+
+
+// -----
+
+func.func @short_bias
+// CHECK: row_offset = 10240 : i64
+func.func @short_bias(%ctx: !hip.context, %a: tensor<?x?x2560xf16>,
+                 %b: tensor<16384x80x16xui8>, %s: tensor<1310720xf16>,
+                 %bias: tensor<32768xf16>,
+                 %e: tensor<?x?x6144xf16>) -> tensor<?x?x6144xf16> {
+  // expected-error @+1 {{row_offset operand widths must match K, block_size and bits}}
+  %y = hip.matmul_nbits(%ctx) ins(%a, %b, %s : tensor<?x?x2560xf16>, tensor<16384x80x16xui8>, tensor<1310720xf16>) bias(%bias : tensor<32768xf16>) outs(%e : tensor<?x?x6144xf16>) {K = 2560 : i64, N = 6144 : i64, accuracy_level = 4 : i64, bits = 4 : i64, block_size = 32 : i64, zp_elem_size = 2 : i64, row_offset = 10240 : i64} : tensor<?x?x6144xf16>
+  return %y : tensor<?x?x6144xf16>
+}
