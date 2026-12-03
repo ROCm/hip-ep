@@ -8,6 +8,7 @@
 
 #include <hip/hip_runtime.h>
 #include <hip/hip_fp16.h>
+#include "token_selection.h"
 #include <climits>
 #include <cstdint>
 #include <cstdio>
@@ -807,3 +808,51 @@ extern "C" int hip_top_k(void *stream, const void *data, void *values,
     return -1;
   }
 }
+
+namespace token_selection {
+namespace {
+__global__ void MergeAndPickToken(const float *keys, const int *ids, int length,
+                                  int candidates, int k, Exclusions eos,
+                                  float p, float temperature, double draw,
+                                  int32_t *result) {
+  __shared__ __half values[max_candidates];
+  __shared__ int64_t indices[max_candidates];
+  topk_block_select(
+      length, candidates,
+      [&](int64_t j, float &key, int &id) {
+        key = keys[j];
+        id = ids[j];
+      },
+      [&](int j, float key, int id) {
+        values[j] = __float2half(key);
+        indices[j] = id;
+      });
+  // topk_block_select calls store only on thread zero.
+  if (threadIdx.x == 0)
+    pick_sorted(values, indices, candidates, k, eos, p, temperature, draw,
+                result);
+}
+} // namespace
+
+int launch_fused(const __half *logits, int64_t vocab, int candidates, int k,
+                 Exclusions eos, float p, float temperature, double draw,
+                 Scratch *scratch) {
+  TopKGeom geom{};
+  geom.rank = 1;
+  geom.num_rows = 1;
+  geom.axis_size = vocab;
+  geom.k = candidates;
+  if (!topk_two_pass_ok(geom))
+    return -1;
+  const int chunks = static_cast<int>((vocab + kTopKChunk - 1) / kTopKChunk);
+  const int pairs = chunks * candidates;
+  auto *keys = reinterpret_cast<float *>(scratch + 1);
+  auto *ids = reinterpret_cast<int *>(keys + pairs);
+  topk_chunk_pass_kernel<__half>
+      <<<chunks, kTopKSmallBlock>>>(logits, keys, ids, vocab, candidates, 1);
+  MergeAndPickToken<<<1, kTopKSmallBlock>>>(keys, ids, pairs, candidates, k,
+                                            eos, p, temperature, draw,
+                                            &scratch->result);
+  return 0;
+}
+} // namespace token_selection

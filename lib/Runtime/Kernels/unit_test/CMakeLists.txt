@@ -140,6 +140,11 @@ function(add_kernel_package_ut arch executable_name source_file)
 endfunction()
 
 foreach(_arch IN LISTS HIP_ARCHITECTURES)
+  if(_arch STREQUAL "gfx1151" OR _arch STREQUAL "gfx11-generic")
+    add_kernel_package_ut(${_arch}
+      hipdnn-kernel-ut-token-selection
+      token_selection/test_token_selection.cpp)
+  endif()
   if(HIP_EP_RING_ENABLED AND (_arch STREQUAL "gfx1151" OR _arch STREQUAL "gfx11-generic"))
     add_kernel_package_ut(${_arch}
       hipdnn-kernel-ut-gqa-ring-xfp16-wfp16-yfp16
