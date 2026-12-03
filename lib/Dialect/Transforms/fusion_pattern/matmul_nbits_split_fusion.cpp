@@ -139,8 +139,7 @@ struct MatMulNBitsSplitSlicedOutput
         return rewriter.notifyMatchFailure(slice, "dynamic last-axis slice");
       llvm::SmallVector<mlir::OpFoldResult> mixedSizes = slice.getMixedSizes();
       for (int64_t axis = 0; axis < last; ++axis)
-        if (offsets[axis] != 0 ||
-            !isWholeAxis(mixedSizes[axis], result, axis))
+        if (offsets[axis] != 0 || !isWholeAxis(mixedSizes[axis], result, axis))
           return rewriter.notifyMatchFailure(slice, "partial leading axis");
       pieces[{offsets[last], sizes[last]}].push_back(slice);
     }
@@ -183,8 +182,7 @@ struct MatMulNBitsSplitSlicedOutput
       mlir::Value init = mlir::tensor::EmptyOp::create(
           rewriter, op.getLoc(), pieceType.getShape(),
           pieceType.getElementType(), dynSizes);
-      auto piece =
-          mlir::cast<mlir::hip::MatMulNBitsOp>(rewriter.clone(*op));
+      auto piece = mlir::cast<mlir::hip::MatMulNBitsOp>(rewriter.clone(*op));
       rewriter.modifyOpInPlace(piece, [&] {
         piece.getOutputMutable().assign(init);
         piece.setNAttr(rewriter.getI64IntegerAttr(range.second));
