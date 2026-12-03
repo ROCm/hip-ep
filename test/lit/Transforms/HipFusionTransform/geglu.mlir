@@ -30,19 +30,19 @@ func.func @static_f16(%ctx: !hip.context, %projection: tensor<2x16x64xf16>)
       outs(%ee : tensor<2x16x32xf16>) : tensor<2x16x32xf16>
   %ea = tensor.empty() : tensor<2x16x32xf16>
   %plus = hip.add(%ctx) ins(%erf, %one : tensor<2x16x32xf16>, tensor<f16>)
-      outs(%ea : tensor<2x16x32xf16>) : tensor<2x16x32xf16>
+      outs(%ea : tensor<2x16x32xf16>) -> tensor<2x16x32xf16>
   %em = tensor.empty() : tensor<2x16x32xf16>
   %product = hip.mul(%ctx) ins(%gate, %plus : tensor<2x16x32xf16>,
                                tensor<2x16x32xf16>)
-      outs(%em : tensor<2x16x32xf16>) : tensor<2x16x32xf16>
+      outs(%em : tensor<2x16x32xf16>) -> tensor<2x16x32xf16>
   %eg = tensor.empty() : tensor<2x16x32xf16>
   %gelu = hip.mul(%ctx) ins(%product, %half : tensor<2x16x32xf16>,
                             tensor<f16>)
-      outs(%eg : tensor<2x16x32xf16>) : tensor<2x16x32xf16>
+      outs(%eg : tensor<2x16x32xf16>) -> tensor<2x16x32xf16>
   %ey = tensor.empty() : tensor<2x16x32xf16>
   %y = hip.mul(%ctx) ins(%gelu, %value : tensor<2x16x32xf16>,
                          tensor<2x16x32xf16>)
-      outs(%ey : tensor<2x16x32xf16>) : tensor<2x16x32xf16>
+      outs(%ey : tensor<2x16x32xf16>) -> tensor<2x16x32xf16>
   return %y : tensor<2x16x32xf16>
 }
 
@@ -65,7 +65,7 @@ func.func @dynamic_leading_f32(%ctx: !hip.context,
       outs(%eg : tensor<?x32xf32>) : tensor<?x32xf32>
   %ey = tensor.empty(%rows) : tensor<?x32xf32>
   %y = hip.mul(%ctx) ins(%value, %gelu : tensor<?x32xf32>, tensor<?x32xf32>)
-      outs(%ey : tensor<?x32xf32>) : tensor<?x32xf32>
+      outs(%ey : tensor<?x32xf32>) -> tensor<?x32xf32>
   return %y : tensor<?x32xf32>
 }
 
@@ -86,7 +86,7 @@ func.func @different_sources(%ctx: !hip.context, %p: tensor<8x64xf16>,
       outs(%eg : tensor<8x32xf16>) : tensor<8x32xf16>
   %ey = tensor.empty() : tensor<8x32xf16>
   %y = hip.mul(%ctx) ins(%value, %gelu : tensor<8x32xf16>, tensor<8x32xf16>)
-      outs(%ey : tensor<8x32xf16>) : tensor<8x32xf16>
+      outs(%ey : tensor<8x32xf16>) -> tensor<8x32xf16>
   return %y : tensor<8x32xf16>
 }
 
@@ -108,7 +108,7 @@ func.func @approximate_gate(%ctx: !hip.context, %p: tensor<8x64xf16>)
       : tensor<8x32xf16>
   %ey = tensor.empty() : tensor<8x32xf16>
   %y = hip.mul(%ctx) ins(%value, %gelu : tensor<8x32xf16>, tensor<8x32xf16>)
-      outs(%ey : tensor<8x32xf16>) : tensor<8x32xf16>
+      outs(%ey : tensor<8x32xf16>) -> tensor<8x32xf16>
   return %y : tensor<8x32xf16>
 }
 
@@ -128,6 +128,6 @@ func.func @shared_gelu(%ctx: !hip.context, %p: tensor<8x64xf16>)
       outs(%eg : tensor<8x32xf16>) : tensor<8x32xf16>
   %ey = tensor.empty() : tensor<8x32xf16>
   %y = hip.mul(%ctx) ins(%value, %gelu : tensor<8x32xf16>, tensor<8x32xf16>)
-      outs(%ey : tensor<8x32xf16>) : tensor<8x32xf16>
+      outs(%ey : tensor<8x32xf16>) -> tensor<8x32xf16>
   return %y, %gelu : tensor<8x32xf16>, tensor<8x32xf16>
 }

@@ -113,23 +113,29 @@ std::optional<HalfSlice> matchHalfSlice(mlir::Value value) {
 
 struct GegluFusion : public mlir::OpRewritePattern<mlir::hip::MulOp> {
   using OpRewritePattern::OpRewritePattern;
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(GegluFusion)
 
   mlir::LogicalResult
   matchAndRewrite(mlir::hip::MulOp root,
                   mlir::PatternRewriter &rewriter) const override {
+    if (root->getNumResults() != 1)
+      return rewriter.notifyMatchFailure(root, "expected tensor-form hip.mul");
+
     mlir::hip::GeluOp gelu;
     mlir::Value value;
-    for (auto [candidateValue, candidateGelu] :
-         {std::pair(root.getLhs(), root.getRhs()),
-          std::pair(root.getRhs(), root.getLhs())}) {
-      auto candidate = candidateGelu.getDefiningOp<mlir::hip::GeluOp>();
-      if (candidate && candidate.getApproximate() == "none") {
-        value = candidateValue;
-        gelu = candidate;
-        break;
-      }
-    }
-    if (!gelu)
+    // Prefer an explicit null check over `op && op.foo()`: Op's boolean
+    // conversion is fine, but keeping the accessor off a null op matches the
+    // SwiGLU matcher style and avoids any doubt around overloaded operators.
+    auto takeExactGelu = [&](mlir::Value geluOperand, mlir::Value other) {
+      auto candidate = geluOperand.getDefiningOp<mlir::hip::GeluOp>();
+      if (!candidate || candidate.getApproximate() != llvm::StringRef("none"))
+        return false;
+      gelu = candidate;
+      value = other;
+      return true;
+    };
+    if (!takeExactGelu(root.getLhs(), root.getRhs()) &&
+        !takeExactGelu(root.getRhs(), root.getLhs()))
       return rewriter.notifyMatchFailure(root, "no exact hip.gelu operand");
     if (gelu.getCtx() != root.getCtx())
       return rewriter.notifyMatchFailure(root,
@@ -171,10 +177,10 @@ struct GegluFusion : public mlir::OpRewritePattern<mlir::hip::MulOp> {
     retargetShapeQueries(rewriter, gelu->getResult(0),
                          valueSlice->op.getResult());
 
-    mlir::hip::GegluOp fused =
-        mlir::hip::GegluOp::create(rewriter, root.getLoc(), root.getCtx(),
-                                   valueSlice->source, root.getOutput());
-    rewriter.replaceOp(root, fused->getResult(0));
+    mlir::hip::GegluOp fused = mlir::hip::GegluOp::create(
+        rewriter, root.getLoc(), resultType, root.getCtx(), valueSlice->source,
+        root.getOutput());
+    rewriter.replaceOp(root, fused.getResult(0));
     rewriter.eraseOp(gelu);
     if (gateSlice->op->use_empty())
       rewriter.eraseOp(gateSlice->op);

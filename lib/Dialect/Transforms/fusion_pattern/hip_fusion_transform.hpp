@@ -881,9 +881,10 @@ inline mlir::LogicalResult run(mlir::ModuleOp module,
       patterns, mlir::PatternBenefit(kMatMulNBitsGroupBenefit));
   populateSwigluFusionPattern(patterns,
                               mlir::PatternBenefit(kSwigluFusionBenefit));
+  populateGeluFusionPattern(patterns, mlir::PatternBenefit(kGeluFusionBenefit));
+  // After GeluFusion so expanded erf/tanh chains become hip.gelu first.
   populateGegluFusionPattern(patterns,
                              mlir::PatternBenefit(kGegluFusionBenefit));
-  populateGeluFusionPattern(patterns, mlir::PatternBenefit(kGeluFusionBenefit));
   populateLinearAttentionGroupFoldPattern(
       patterns, mlir::PatternBenefit(kLinearAttentionGroupFoldBenefit));
   populateScaledMaskedSoftmaxFusionPattern(
