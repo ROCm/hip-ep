@@ -12,31 +12,48 @@ See the [HIP EP website](https://rocm.github.io/hip-ep/) for documentation and b
 
 ## What's new
 
-### Mid-November 2026
-- **[v0.5.3](https://github.com/ROCm/hip-ep/releases/tag/v0.5.3) released** — ONNX Runtime 1.31 and OGA 0.19.0, faster gpt-oss and Gemma 4 decode, and faster MoE prefill. The table below shows the latest `main` ([`9ee5e5b`](https://github.com/ROCm/hip-ep/commit/9ee5e5b)).
+### 2026-11-30
+- **[FastFlow now runs on AMD GPUs](https://www.amd.com/en/developer/resources/technical-articles/2026/fastflow-now-runs-on-amd-gpus.html)** — FastFlow v1.0.13 introduces the first Early Access integration with HIP EP v0.5.3 through the new `oga-hipep` backend.
+- **Faster long-context prefill** — up to 1.9× faster TTFT at 16K context compared with the previous HIP EP update.
+- **Speculative decoding** — up to 2.78× higher decode throughput in tested configurations, with support for EAGLE-3, EAGLE-4, MTP, DFlash2, and DSpark drafter types.
+- **New SD and Flux model support** — SD1.5, SDXL-Base series, SD3.0, SD3.0-ControlNet, SD3.5, SD3.5-ControlNet, Flux.1-schnell, and Flux.2-klein-4B image generation and editing models.
+- **New model support** — Microsoft [OptiMind-RL](https://huggingface.co/microsoft/OptiMind-RL) is now supported out of the box by HIP EP.
+
+<details>
+<summary><b>Earlier updates</b></summary>
+
+### 2026-11-12
+- **[v0.5.3](https://github.com/ROCm/hip-ep/releases/tag/v0.5.3) released** — ONNX Runtime 1.31 and OGA 0.19.0, faster gpt-oss and Gemma 4 decode, and faster MoE prefill.
 - **Large-model speedups at 16K** since October: Laguna-S-2.1 1.91× TTFT and 2.76× decode, Nemotron-3-Super-120B 1.76× TTFT, Qwen3.8-Flash-Next 1.31× TTFT and 1.54× decode.
 - **New model support:** Step-3.5-Flash.
 
-| Model (Strix Halo) | Input (tokens) | TTFT (s) | Decode TPS | Speedup vs [Oct](https://github.com/ROCm/hip-ep/commit/d3df783) (TTFT / TPS) |
-|---|---|--:|--:|--:|
-| Qwen3.8-Flash-Next | 16K text + 1.8K image | 28.62 | 30.74 | 1.31× / 1.54× |
-| Qwen3.5-122B-A10B | 16K text + 1.8K image | 39.30 | 22.02 | 1.13× / 1.05× |
-| Nemotron-3-Super-120B-A12B | 16K text | 46.92 | 21.09 | 1.76× / 1.03× |
-| Nemotron-3.5-Lightning-30B-A3B | 16K text | 9.37 | 68.65 | 1.62× / 1.09× |
-| Laguna-S-2.1 (118B) | 16K text | 21.10 | 26.21 | 1.91× / 2.76× |
-| Laguna-XS-2.1 | 16K text | 7.86 | 48.47 | 2.71× / 3.14× |
-| Gemma 4 26B-A4B | 16K text + 0.25K image | 13.61 | 41.56 | 1.23× / 1.16× |
-| Mistral-Small-4-119B-2603 | 16K text + 2.4K image | 26.10 | 11.81 | — |
-| Qwen3.8-27B | 16K text + 1.8K image | 40.80 | 13.90 | — |
-| Step-3.5-Flash | 16K text | 240.64 | 13.80 | New |
-
-### October 2026
+### 2026-10-31
 - **Faster** — 1.85× prefill and 1.13× decode at 16K context vs v0.3, averaged across the 15 models we track.
 - **Speculative decoding** — EAGLE4, DFLASH2, and MTP, delivering up to 2.3× the decode TPS on Qwen3.8-27B.
 - **Broad model support**
   - **New models:** Qwen3.8-Flash-Next, Qwen3.8-27B, Qwen3.5-122B-A10B, Nemotron-3-Super-120B, Mistral-Small-4-119B, Laguna-S-2.1, Gemma 4.
   - Agile PyTorch-to-OGA flow brings up a new model in under a day.
   - Released models are listed in [models.json](docs/models.json).
+
+</details>
+
+## Performance
+
+Latest `main` ([`af84c96`](https://github.com/ROCm/hip-ep/commit/af84c96), 2026-11-30) on Strix Halo. See the [benchmarks page](https://rocm.github.io/hip-ep/docs/benchmarks/) for more models and prompt lengths.
+
+| Model | Input (tokens) | TTFT (s) | Decode TPS |
+|---|---|--:|--:|
+| Qwen3.8-Flash-Next | 16K text + 1.8K image | 14.57 | 35.37 |
+| Qwen3.8-27B | 16K text + 1.8K image | 39.63 | 13.98 |
+| Qwen3.5-122B-A10B | 16K text + 1.8K image | 21.58 | 29.14 |
+| Nemotron-3-Super-120B-A12B | 16K text | 25.23 | 22.80 |
+| Nemotron-3.5-Lightning-30B-A3B | 16K text | 6.56 | 70.01 |
+| Laguna-S-2.1 (118B) | 16K text | 12.64 | 32.02 |
+| Laguna-XS-2.1 | 16K text | 5.70 | 59.66 |
+| Mistral-Small-4-119B-2603 | 16K text + 2.4K image | 15.20 | 12.94 |
+| Gemma 4 26B-A4B | 16K text + 0.25K image | 9.75 | 42.61 |
+| Step-3.5-Flash | 16K text | 225.78 | 27.25 |
+| OptiMind-RL (new) | 16K text | 4.68 | 77.47 |
 
 ## Key features
 
