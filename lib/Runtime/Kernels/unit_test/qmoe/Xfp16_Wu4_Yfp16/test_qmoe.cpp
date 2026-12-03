@@ -1158,6 +1158,22 @@ int main(int argc, char **argv) {
                     cases.push_back(c);
                     ++index;
                   }
+      // Routing over 257-512 experts (16 per lane) at k = 10, whose
+      // single-token FC2 runs the 64-thread block at inter <= 768 and the
+      // 128-thread block above. "ties" routes on equal logits, so the
+      // selection rests on the lowest-index tie-break.
+      for (const char *pattern : {"balanced", "ties"})
+        for (int64_t inter : {128, 1024})
+          for (int64_t m : {1, 9}) {
+            Case c;
+            c.m = m;
+            c.h = 256;
+            c.inter = inter;
+            c.experts = 512;
+            c.topk = 10;
+            c.routing = pattern;
+            cases.push_back(c);
+          }
     }
     for (const Case &c : cases)
       validate(c);
