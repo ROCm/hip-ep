@@ -1196,11 +1196,15 @@ def MergeSiblingMatmulsPass
     constants besides it, keep the type, and be the only reader of the op
     before it. Any other op stays on its member's slice.
 
-    The slices are strided views, so by default a sibling joins only when its
-    one reader is an anchor (conv, matmul, gemm), through fusable views and
-    pointwise ops that each have one reader: the rocMLIR anchor fusion then
-    reads the slice in place. Any other reader, a graph output included, would
-    copy it.
+    The slices are strided views, so by default (require-kernel-readers) a
+    sibling joins only in the entry block of `main_graph`, and only when its
+    one reader path reaches an anchor (conv, matmul, gemm) through fusable
+    views and pointwise ops. Each pointwise op takes the slice as an input and
+    may take other static tensors (a bias, say) that become prologue inputs.
+    The anchor must read the slice as data (a filter, bias or gemm C does not
+    count) and have only static operands. The rocMLIR anchor
+    fusion then reads the slice in place. Any other reader, a graph output
+    included, would copy it.
 
     Ops with a transposed A, dynamic K or N, non-constant weights, or siblings
     in another block are left unchanged.

@@ -409,4 +409,60 @@ module {
     }
     return %r : tensor<4x1xf32>
   }
+
+  // The pointwise reader of each sibling sits in a loop body. Its op is not
+  // hoisted out of the loop, where the loop's uses would be out of scope.
+  // CHECK-LABEL: func.func @merge_epilogue_in_loop
+  // CHECK:         tensor.extract_slice
+  // CHECK-NOT:     hip.max
+  // CHECK:         scf.for
+  // CHECK:         hip.max(%arg0)
+  func.func @merge_epilogue_in_loop(%ctx: !hip.context, %x: tensor<4x2xf32>)
+      -> (tensor<4x1xf32>, tensor<4x2xf32>) {
+    %w0 = hip.constant {value = dense<[[1.0], [2.0]]> : tensor<2x1xf32>} : tensor<2x1xf32>
+    %w1 = hip.constant {value = dense<[[3.0], [4.0]]> : tensor<2x1xf32>} : tensor<2x1xf32>
+    %w2 = hip.constant {value = dense<[[5.0, 6.0]]> : tensor<1x2xf32>} : tensor<1x2xf32>
+    %zero = hip.constant {value = dense<0.0> : tensor<f32>} : tensor<f32>
+    %e0 = tensor.empty() : tensor<4x1xf32>
+    %e1 = tensor.empty() : tensor<4x1xf32>
+    %p = hip.matmul(%ctx) ins(%x, %w0 : tensor<4x2xf32>, tensor<2x1xf32>) outs(%e0 : tensor<4x1xf32>) : tensor<4x1xf32>
+    %q = hip.matmul(%ctx) ins(%x, %w1 : tensor<4x2xf32>, tensor<2x1xf32>) outs(%e1 : tensor<4x1xf32>) : tensor<4x1xf32>
+    %c0 = arith.constant 0 : index
+    %c1 = arith.constant 1 : index
+    %c2 = arith.constant 2 : index
+    %init = tensor.empty() : tensor<4x2xf32>
+    %r = scf.for %i = %c0 to %c2 step %c1 iter_args(%acc = %init) -> (tensor<4x2xf32>) {
+      %me = tensor.empty() : tensor<4x1xf32>
+      %m = hip.max(%ctx) ins(%p, %zero : tensor<4x1xf32>, tensor<f32>) outs(%me : tensor<4x1xf32>) : tensor<4x1xf32>
+      %s = hip.matmul(%ctx) ins(%m, %w2 : tensor<4x1xf32>, tensor<1x2xf32>) outs(%acc : tensor<4x2xf32>) : tensor<4x2xf32>
+      scf.yield %s : tensor<4x2xf32>
+    }
+    return %q, %r : tensor<4x1xf32>, tensor<4x2xf32>
+  }
+
+  // Two siblings with a Relu each, but on different contexts. The epilogue
+  // is not shared, so each member keeps its own op on its slice.
+  // CHECK-LABEL: func.func @merge_epilogue_context_mismatch
+  // CHECK:         hip.matmul(%arg0)
+  // CHECK-DAG:     tensor.extract_slice
+  // CHECK-DAG:     hip.max(%arg0)
+  // CHECK-DAG:     hip.max(%arg1)
+  func.func @merge_epilogue_context_mismatch(%ctx: !hip.context,
+                                             %ctx2: !hip.context,
+                                             %x: tensor<4x2xf32>)
+      -> (tensor<4x1xf32>, tensor<4x1xf32>) {
+    %w0 = hip.constant {value = dense<[[1.0], [2.0]]> : tensor<2x1xf32>} : tensor<2x1xf32>
+    %w1 = hip.constant {value = dense<[[3.0], [4.0]]> : tensor<2x1xf32>} : tensor<2x1xf32>
+    %zero0 = hip.constant {value = dense<0.0> : tensor<f32>} : tensor<f32>
+    %zero1 = hip.constant {value = dense<0.0> : tensor<f32>} : tensor<f32>
+    %e0 = tensor.empty() : tensor<4x1xf32>
+    %e1 = tensor.empty() : tensor<4x1xf32>
+    %p = hip.matmul(%ctx) ins(%x, %w0 : tensor<4x2xf32>, tensor<2x1xf32>) outs(%e0 : tensor<4x1xf32>) : tensor<4x1xf32>
+    %q = hip.matmul(%ctx) ins(%x, %w1 : tensor<4x2xf32>, tensor<2x1xf32>) outs(%e1 : tensor<4x1xf32>) : tensor<4x1xf32>
+    %e2 = tensor.empty() : tensor<4x1xf32>
+    %e3 = tensor.empty() : tensor<4x1xf32>
+    %pr = hip.max(%ctx) ins(%p, %zero0 : tensor<4x1xf32>, tensor<f32>) outs(%e2 : tensor<4x1xf32>) : tensor<4x1xf32>
+    %qr = hip.max(%ctx2) ins(%q, %zero1 : tensor<4x1xf32>, tensor<f32>) outs(%e3 : tensor<4x1xf32>) : tensor<4x1xf32>
+    return %pr, %qr : tensor<4x1xf32>, tensor<4x1xf32>
+  }
 }

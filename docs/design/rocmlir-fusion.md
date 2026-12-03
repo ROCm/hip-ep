@@ -38,10 +38,14 @@ the weights concatenated along N (a convolution's output channels), and each
 result becomes a `tensor.extract_slice` of the merged result (a channel slice
 for a convolution). Convolutions must have equal kernel shape, strides, pads and
 dilations. The slices are strided views, so the merge pays only when the
-readers take them in place. A sibling therefore joins only when its one reader
-is an anchor, through fusable views and pointwise ops that each have one
-reader. The anchor pass then takes the slice as a view of the anchor operand or
-inside a prologue module. A graph output or a HIP-op reader would copy it.
+readers take them in place. A sibling therefore joins only in the entry block of
+`main_graph`, and only when its one reader is an anchor, through fusable views
+and pointwise ops that each have one reader. Each pointwise op takes the slice
+as an input; its other tensor inputs (a bias, say) must be static, since the
+prologue module takes them as kernel inputs. The anchor reads the slice as data
+(a filter, bias or gemm C does not count) and has only static operands. The anchor pass then
+takes the slice as a view of the anchor operand or inside a prologue module. A
+graph output, a reader in a nested region, or a HIP-op reader would copy it.
 
 The pointwise ops that follow every member of a group in the same way, such as
 a Relu after each convolution, run once on the merged result, before the slices.

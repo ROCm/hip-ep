@@ -39,9 +39,9 @@
 //
 // The slices are strided views of the merged result, so a reader that needs
 // contiguous memory gets a copy from PromoteStridedHipOperands. The pass runs
-// at the start of the rocMLIR fusion and, by default, merges only siblings
-// whose one reader is an anchor, through fusable views and pointwise ops: the
-// anchor fusion then reads the slice in place.
+// at the start of the rocMLIR fusion and, by default, merges only siblings in
+// the entry block of main_graph whose one reader is an anchor, through fusable
+// views and pointwise ops: the anchor fusion then reads the slice in place.
 //
 // The merged weights are new inline hip.constants built from the siblings'
 // payloads, so every weight must be readable at compile time (inline or
@@ -385,14 +385,16 @@ OpOperand *getDataOperand(Operation *op) {
   return data;
 }
 
-/// The pointwise ops that follow `value`, each the only reader of the one
-/// before, mapping its data operand element by element and keeping the type.
-/// This is what the kernel of the sibling would take as its epilogue.
-SmallVector<Operation *> getEpilogue(Value value) {
+/// The pointwise ops that follow `value` in `block`, each the only reader of
+/// the one before, mapping its data operand element by element and keeping the
+/// type. This is what the kernel of the sibling would take as its epilogue.
+/// Ops in a nested region are not taken: hoisting them would move a use of a
+/// region argument out of its scope, and run them unconditionally.
+SmallVector<Operation *> getEpilogue(Value value, Block *block) {
   SmallVector<Operation *> ops;
   while (value.hasOneUse()) {
     Operation *user = *value.getUsers().begin();
-    if (!isFusablePointwise(user))
+    if (user->getBlock() != block || !isFusablePointwise(user))
       break;
     OpOperand *data = getDataOperand(user);
     if (!data || data->get() != value ||
@@ -416,15 +418,22 @@ bool isSameEpilogueOp(Operation *a, Operation *b) {
   if (dataA->getOperandNumber() != dataB->getOperandNumber())
     return false;
   auto dps = cast<DestinationStyleOpInterface>(a);
-  for (OpOperand *input : dps.getDpsInputOperands()) {
-    unsigned index = input->getOperandNumber();
-    if (input == dataA || !isa<RankedTensorType>(input->get().getType()))
+  // Every operand other than the data and the DPS inits is either a constant,
+  // compared by value, or a value the epilogue keeps as it is (a context, say),
+  // which must then be the same value on both members.
+  for (OpOperand &operand : a->getOpOperands()) {
+    if (&operand == dataA || dps.isDpsInit(&operand))
       continue;
-    auto constA = input->get().getDefiningOp<ConstantOp>();
-    auto constB = b->getOperand(index).getDefiningOp<ConstantOp>();
-    if (!constA || !constB || constA.getValueAttr() != constB.getValueAttr() ||
-        constA.getType() != constB.getType())
+    Value valueA = operand.get();
+    Value valueB = b->getOperand(operand.getOperandNumber());
+    if (auto constA = valueA.getDefiningOp<ConstantOp>()) {
+      auto constB = valueB.getDefiningOp<ConstantOp>();
+      if (!constB || constA.getValueAttr() != constB.getValueAttr() ||
+          constA.getType() != constB.getType())
+        return false;
+    } else if (valueA != valueB) {
       return false;
+    }
   }
   return true;
 }
@@ -560,7 +569,7 @@ bool mergeGroup(const Group &group, IRRewriter &rewriter) {
   // reader that is not an anchor would copy the slice first.
   SmallVector<SmallVector<Operation *>> epilogues;
   for (const Sibling &s : group.members)
-    epilogues.push_back(getEpilogue(s.op->getResult(0)));
+    epilogues.push_back(getEpilogue(s.op->getResult(0), s.op->getBlock()));
   const size_t common = commonEpilogueLength(epilogues);
   Value mergedValue = merged->getResult(0);
   for (Operation *op : ArrayRef(epilogues.front()).take_front(common)) {
@@ -648,21 +657,45 @@ bool mergeGroup(const Group &group, IRRewriter &rewriter) {
 /// The anchor fusion then reads the slice in place: as a view of the anchor's
 /// operand, or inside the prologue module the pointwise ops become. Any other
 /// reader, a graph output included, would copy the slice.
-bool readByKernel(Value value) {
+///
+/// The path stays in `block`, which the anchor fusion plans. Each pointwise op
+/// takes the slice as an input, and its other tensor inputs (a bias, say) must
+/// be static: the prologue module takes them as kernel inputs. The anchor must
+/// read the slice as a data root (a filter, bias or gemm C is not) and have
+/// only static operands, since the anchor fusion outlines no anchor with a
+/// dynamic operand.
+bool readByKernel(Value value, Block *block) {
   while (value.hasOneUse()) {
     OpOperand &use = *value.use_begin();
     Operation *reader = use.getOwner();
+    if (reader->getBlock() != block)
+      return false;
     for (Value operand : reader->getOperands())
       if (auto type = dyn_cast<TensorType>(operand.getType());
           type && !type.hasStaticShape())
         return false;
     if (isAnchorOp(reader)) {
       auto dps = dyn_cast<DestinationStyleOpInterface>(reader);
-      return !dps || !dps.isDpsInit(&use);
+      if (dps && dps.isDpsInit(&use))
+        return false;
+      bool dataRoot =
+          llvm::any_of(getInputRoots(reader), [&](std::pair<Value, bool> root) {
+            return root.first == value && root.second;
+          });
+      return dataRoot;
     }
-    if ((!getFusableViewKind(reader) && !isFusablePointwise(reader)) ||
-        reader->getNumResults() != 1)
+    if (getFusableViewKind(reader)) {
+      if (reader->getNumResults() != 1)
+        return false;
+    } else if (isFusablePointwise(reader)) {
+      // Other tensor inputs (a bias, an attention mask) become kernel inputs
+      // of the prologue module, so the slice need not be their only tensor.
+      auto dps = dyn_cast<DestinationStyleOpInterface>(reader);
+      if (reader->getNumResults() != 1 || !dps || dps.isDpsInit(&use))
+        return false;
+    } else {
       return false;
+    }
     value = reader->getResult(0);
   }
   return false;
@@ -684,11 +717,12 @@ struct MergeSiblingMatmulsPass
   void runOnOperation() override {
     // Groups per block, in block order of their first member.
     llvm::MapVector<Block *, SmallVector<Group>> blocks;
-    getOperation().walk([&](Operation *op) {
+    auto consider = [&](Operation *op) {
       std::optional<Sibling> sibling = asSibling(op);
       if (!sibling)
         return;
-      if (requireKernelReaders && !readByKernel(op->getResult(0)))
+      if (requireKernelReaders &&
+          !readByKernel(op->getResult(0), op->getBlock()))
         return;
       SmallVector<Group> &groups = blocks[op->getBlock()];
       for (Group &group : groups) {
@@ -702,7 +736,18 @@ struct MergeSiblingMatmulsPass
                              sibling->activation,
                              static_cast<bool>(sibling->bias),
                              {*sibling}});
-    });
+    };
+    func::FuncOp funcOp = getOperation();
+    if (requireKernelReaders) {
+      // The anchor fusion plans only the entry block of main_graph. Elsewhere
+      // no kernel reads a slice in place, so a merge would only add copies.
+      if (funcOp.getSymName() != "main_graph" || funcOp.isExternal())
+        return;
+      for (Operation &op : funcOp.getBody().front())
+        consider(&op);
+    } else {
+      funcOp.walk(consider);
+    }
 
     IRRewriter rewriter(&getContext());
     for (auto &[block, groups] : blocks)
