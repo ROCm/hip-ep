@@ -757,10 +757,12 @@ static ParseResult parseSingleInitDpsOp(OpAsmParser &parser,
   return success();
 }
 
-/// Print a single-init DPS compute op.
+/// Print a single-init DPS compute op. `elidedAttrs` are left out of the
+/// attribute dictionary, for attributes at their default value.
 static void printSingleInitDpsOp(OpAsmPrinter &p, Operation *op, Value ctx,
                                  ValueRange scalarArgs, ValueRange ins,
-                                 ValueRange outs) {
+                                 ValueRange outs,
+                                 ArrayRef<StringRef> elidedAttrs = {}) {
   p << "(";
   p.printOperand(ctx);
   for (Value s : scalarArgs) {
@@ -771,7 +773,7 @@ static void printSingleInitDpsOp(OpAsmPrinter &p, Operation *op, Value ctx,
   printOperandListWithTypes(p, ins);
   p << " outs";
   printOperandListWithTypes(p, outs);
-  p.printOptionalAttrDict(op->getAttrs());
+  p.printOptionalAttrDict(op->getAttrs(), elidedAttrs);
   if (op->getNumResults() > 0) {
     p << " -> ";
     llvm::interleaveComma(op->getResultTypes(), p);
@@ -2493,8 +2495,11 @@ ParseResult MiopenSoftmaxOp::parse(OpAsmParser &parser,
 }
 
 void MiopenSoftmaxOp::print(OpAsmPrinter &p) {
+  SmallVector<StringRef, 1> elided;
+  if (!getLogOutput())
+    elided.push_back(getLogOutputAttrName());
   printSingleInitDpsOp(p, *this, getCtx(), /*scalarArgs=*/{}, {getInput()},
-                       {getOutput()});
+                       {getOutput()}, elided);
 }
 
 //===----------------------------------------------------------------------===//
