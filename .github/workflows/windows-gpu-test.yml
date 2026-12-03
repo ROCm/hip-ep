@@ -882,6 +882,13 @@ jobs:
           runpy.run_path(sys.argv[0], run_name="__main__")
           '@ | Set-Content -Path $launcher -Encoding UTF8
 
+          # Generated text may hold characters outside the console code page
+          # (cp1252): Python's piped stdout would raise UnicodeEncodeError on
+          # them, so make Python write UTF-8 and PowerShell read it as UTF-8.
+          $env:PYTHONUTF8 = "1"
+          $env:PYTHONIOENCODING = "utf-8"
+          [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+
           New-Item -ItemType Directory -Force -Path "vlm-results" | Out-Null
           $failed = 0
           foreach ($modelDir in (Get-ChildItem $vlmRoot -Directory)) {
