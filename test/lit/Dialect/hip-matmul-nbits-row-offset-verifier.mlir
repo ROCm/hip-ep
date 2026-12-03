@@ -85,3 +85,12 @@ func.func @short_bias(%ctx: !hip.context, %a: tensor<?x?x2560xf16>,
   %y = hip.matmul_nbits(%ctx) ins(%a, %b, %s : tensor<?x?x2560xf16>, tensor<16384x80x16xui8>, tensor<1310720xf16>) bias(%bias : tensor<32768xf16>) outs(%e : tensor<?x?x6144xf16>) {K = 2560 : i64, N = 6144 : i64, accuracy_level = 4 : i64, bits = 4 : i64, block_size = 32 : i64, zp_elem_size = 2 : i64, row_offset = 10240 : i64} : tensor<?x?x6144xf16>
   return %y : tensor<?x?x6144xf16>
 }
+
+// -----
+// CHECK-LABEL: func.func @partial_final_block
+func.func @partial_final_block(%ctx: !hip.context, %a: tensor<?x?x2550xf16>,
+                 %b: tensor<16384x80x16xui8>, %s: tensor<1310720xf16>,
+                 %e: tensor<?x?x6144xf16>) -> tensor<?x?x6144xf16> {
+  %y = hip.matmul_nbits(%ctx) ins(%a, %b, %s : tensor<?x?x2550xf16>, tensor<16384x80x16xui8>, tensor<1310720xf16>) outs(%e : tensor<?x?x6144xf16>) {K = 2550 : i64, N = 6144 : i64, accuracy_level = 4 : i64, bits = 4 : i64, block_size = 32 : i64, zp_elem_size = 2 : i64, row_offset = 10240 : i64} : tensor<?x?x6144xf16>
+  return %y : tensor<?x?x6144xf16>
+}
