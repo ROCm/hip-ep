@@ -20,6 +20,7 @@
 // Keep synthetic-buffer checks on the real private loader without a product
 // test API.
 #include "../../lib/Runtime/Kernels/hip/autotune/matmul_nbits/matmul_nbits_autotune.cpp"
+#include <limits>
 #include <memory>
 #include <new>
 
@@ -33,6 +34,9 @@ extern "C" const size_t kMatmulNbitsLutBlobSizes[];
 
 namespace mna = hipdnn_ep::matmul_nbits_autotune;
 namespace fbs = hipdnn_ep::matmul_nbits_autotune::fbs;
+
+static_assert(sizeof(fbs::MatmulNbitsShape) == 8, "shape storage width");
+static_assert(sizeof(fbs::MatmulNbitsChoice) == 4, "choice storage width");
 
 static int failures = 0;
 
@@ -250,6 +254,199 @@ static void u2Checks() {
         "B2 zero-point category crossed to a symmetric donor");
 }
 
+// Deliberately use insertion-order shapes, independent of the Python canonical
+// writer, so the reader must honor IDs rather than rely on sorted coordinates.
+static fbs::MatmulNbitsAutotuneLutT
+compactFixture(fbs::MatmulNbitsAutotuneLutT doc) {
+  doc.schema_version = 6;
+  using ShapeKey = std::tuple<int, int, int>;
+  using GroupKey = std::tuple<int, int, int, int, int>;
+  std::map<ShapeKey, uint16_t> shapes;
+  std::map<GroupKey, size_t> groups;
+  for (const auto &p : doc.points) {
+    const ShapeKey shape{p.m(), p.k(), p.n()};
+    auto [si, added] = shapes.emplace(shape, doc.shape_pool.size());
+    if (added)
+      doc.shape_pool.emplace_back(p.m(), p.k(), p.n());
+    const GroupKey key{static_cast<int>(p.phase()), static_cast<int>(p.bits()),
+                       static_cast<int>(p.group_size()),
+                       static_cast<int>(p.zero_point()),
+                       static_cast<int>(p.row_stride())};
+    auto [gi, new_group] = groups.emplace(key, doc.point_groups.size());
+    if (new_group) {
+      auto group = std::make_unique<fbs::MatmulNbitsPointGroupT>();
+      group->phase = p.phase();
+      group->bits = p.bits();
+      group->group_size = p.group_size();
+      group->zero_point = p.zero_point();
+      group->row_stride = p.row_stride();
+      doc.point_groups.push_back(std::move(group));
+    }
+    doc.point_groups[gi->second]->choices.emplace_back(si->second, p.config());
+  }
+  doc.points.clear();
+  return doc;
+}
+
+static bool sameAnswer(const mna::Result &a, const mna::Result &b) {
+  return a.source == b.source && a.distance == b.distance &&
+         a.wmma.bm == b.wmma.bm && a.wmma.bn == b.wmma.bn &&
+         a.wmma.swizzle_n == b.wmma.swizzle_n && a.wmma.wt_m == b.wmma.wt_m &&
+         a.wmma.wt_n == b.wmma.wt_n && a.wmma.bk == b.wmma.bk &&
+         a.wmma.fused == b.wmma.fused && a.wmma.ext == b.wmma.ext &&
+         a.wmma.variant == b.wmma.variant && a.gemv.threads == b.gemv.threads &&
+         a.gemv.tile_n == b.gemv.tile_n;
+}
+
+static void compactChecks() {
+  fbs::MatmulNbitsAutotuneLutT old;
+  old.schema_version = 5;
+  old.kernel_abi = "matmul_nbits-v1";
+  old.configs.resize(
+      256, fbs::MatmulNbitsTuneConfig(fbs::MatmulNbitsConfigKind::Gemv, 0, 0, 0,
+                                      0, 0, 0, 0, 64, 1));
+  old.configs[255] = fbs::MatmulNbitsTuneConfig(
+      fbs::MatmulNbitsConfigKind::Gemv, 0, 0, 0, 0, 0, 0, 0, 128, 2);
+  for (auto gs :
+       {fbs::MatmulNbitsGroupSize::G16, fbs::MatmulNbitsGroupSize::G32,
+        fbs::MatmulNbitsGroupSize::G64, fbs::MatmulNbitsGroupSize::G128,
+        fbs::MatmulNbitsGroupSize::G256, fbs::MatmulNbitsGroupSize::G512})
+    for (auto bits : {fbs::MatmulNbitsBits::B2, fbs::MatmulNbitsBits::B3,
+                      fbs::MatmulNbitsBits::B4, fbs::MatmulNbitsBits::B8})
+      for (auto zp : {fbs::MatmulNbitsZeroPoint::Symmetric,
+                      fbs::MatmulNbitsZeroPoint::Asymmetric}) {
+        // Descending M and conflicting answers make M2 an exact log-space tie.
+        old.points.emplace_back(fbs::MatmulNbitsPhase::Decode, bits, gs, zp,
+                                fbs::MatmulNbitsRowStride::Any, 255, 4, 512,
+                                256);
+        old.points.emplace_back(fbs::MatmulNbitsPhase::Decode, bits, gs, zp,
+                                fbs::MatmulNbitsRowStride::Any, 0, 1, 512, 256);
+      }
+  old.fallbacks.emplace_back(fbs::MatmulNbitsPhase::DecodeDp4a,
+                             fbs::MatmulNbitsBits::B2, 0);
+  old.m_intervals.emplace_back(
+      fbs::MatmulNbitsPhase::Decode, fbs::MatmulNbitsBits::B2,
+      fbs::MatmulNbitsGroupSize::G64, fbs::MatmulNbitsZeroPoint::Symmetric,
+      fbs::MatmulNbitsRowStride::Any, 0, 1, 3, 256, 512);
+  std::vector<mna::Request> queries;
+  for (int gs : {16, 32, 64, 128, 256, 512, 1024})
+    for (int bits : {2, 3, 4, 8})
+      for (bool zp : {false, true})
+        for (auto phase : {mna::Phase::Decode, mna::Phase::DecodeDp4a})
+          for (int m : {1, 2, 3, 4, 5}) {
+            mna::Request q;
+            q.phase = phase;
+            q.bits = bits;
+            q.group_size = gs;
+            q.has_zp = zp;
+            q.m = m;
+            q.n = 512;
+            q.k = 256;
+            queries.push_back(q);
+          }
+  loadFixture(old);
+  std::vector<mna::Result> expected;
+  for (const auto &q : queries)
+    expected.push_back(mna::resolve(q, acceptAll, acceptGemv, nullptr));
+  const auto compact = compactFixture(old);
+  loadFixture(compact);
+  CHECK(mna::stats().points == old.points.size() &&
+            mna::stats().invalid_points == 0,
+        "v6 logical counts changed");
+  for (size_t i = 0; i < queries.size(); ++i)
+    CHECK(sameAnswer(expected[i],
+                     mna::resolve(queries[i], acceptAll, acceptGemv, nullptr)),
+          "v5/v6 answer mismatch at query %zu", i);
+  CHECK(expected[1].gemv.threads == 128, "tie must preserve first point");
+  auto bad = compact;
+  bad.point_groups[0]->choices[0] = fbs::MatmulNbitsChoice(65535, 0);
+  loadFixture(bad);
+  CHECK(mna::stats().invalid_points == 1, "dangling shape ID not rejected");
+  bad = compact;
+  bad.configs.resize(1);
+  loadFixture(bad);
+  CHECK(mna::stats().invalid_points == old.points.size() / 2,
+        "dangling config IDs not rejected");
+  bad = compact;
+  bad.shape_pool[0] = fbs::MatmulNbitsShape(0, 256, 512);
+  loadFixture(bad);
+  CHECK(mna::stats().invalid_points == old.points.size() / 2,
+        "zero dimensions not rejected");
+  bad = compact;
+  bad.point_groups[0]->bits = static_cast<fbs::MatmulNbitsBits>(255);
+  loadFixture(bad);
+  CHECK(mna::stats().invalid_points == 2, "invalid enum not rejected");
+  bad = compact;
+  bad.points = old.points;
+  loadFixture(bad);
+  CHECK(!mna::stats().table_loaded, "mixed v6/legacy storage accepted");
+  bad = compact;
+  bad.schema_version = 5;
+  loadFixture(bad);
+  CHECK(!mna::stats().table_loaded, "compact storage relabeled v5 accepted");
+  bad = compact;
+  bad.point_groups.clear();
+  loadFixture(bad);
+  CHECK(!mna::stats().table_loaded, "missing groups accepted");
+  bad = compact;
+  bad.point_groups[0]->choices.clear();
+  loadFixture(bad);
+  CHECK(!mna::stats().table_loaded, "missing choices accepted");
+  bad = compact;
+  bad.point_groups.push_back(
+      std::make_unique<fbs::MatmulNbitsPointGroupT>(*bad.point_groups[0]));
+  loadFixture(bad);
+  CHECK(!mna::stats().table_loaded, "duplicate groups accepted");
+  bad = compact;
+  bad.shape_pool.resize(65536, fbs::MatmulNbitsShape(1, 256, 512));
+  bad.point_groups[0]->choices[0] = fbs::MatmulNbitsChoice(65535, 255);
+  loadFixture(bad);
+  CHECK(mna::stats().table_loaded && mna::stats().invalid_points == 0,
+        "last uint16 shape ID must be valid");
+  bad.shape_pool.emplace_back(1, 256, 512);
+  loadFixture(bad);
+  CHECK(!mna::stats().table_loaded, "shape capacity overflow accepted");
+  // Explicit empty vectors are valid storage and may carry a fallback; absent
+  // vectors above are malformed. Object-API Pack omits empty vectors, so build
+  // this wire fixture with the generated direct API.
+  flatbuffers::FlatBufferBuilder builder;
+  const auto shapes =
+      builder.CreateVectorOfStructs(std::vector<fbs::MatmulNbitsShape>{});
+  const auto groups = builder.CreateVector(
+      std::vector<flatbuffers::Offset<fbs::MatmulNbitsPointGroup>>{});
+  const auto configs = builder.CreateVectorOfStructs(old.configs);
+  const auto fallbacks = builder.CreateVectorOfStructs(old.fallbacks);
+  const auto abi = builder.CreateString("matmul_nbits-v1");
+  fbs::MatmulNbitsAutotuneLutBuilder root(builder);
+  root.add_schema_version(6);
+  root.add_kernel_abi(abi);
+  root.add_configs(configs);
+  root.add_fallbacks(fallbacks);
+  root.add_shape_pool(shapes);
+  root.add_point_groups(groups);
+  fbs::FinishMatmulNbitsAutotuneLutBuffer(builder, root.Finish());
+  mna::Table empty_points;
+  mna::loadBuffer(empty_points, builder.GetBufferPointer(), builder.GetSize());
+  CHECK(empty_points.loaded && empty_points.points == 0 &&
+            empty_points.fallbacks.size() == 1,
+        "explicit empty compact table lost fallback storage");
+  bad = compact;
+  bad.configs.emplace_back(old.configs[0]);
+  loadFixture(bad);
+  CHECK(!mna::stats().table_loaded, "config capacity overflow accepted");
+  bad = compact;
+  bad.schema_version = 7;
+  loadFixture(bad);
+  CHECK(!mna::stats().table_loaded, "unknown schema version accepted");
+  // No table and corrupt wire bytes must never be dereferenced by the visitor.
+  mna::Table empty;
+  mna::loadBuffer(empty, nullptr, 0);
+  CHECK(!empty.loaded, "null storage accepted");
+  unsigned char corrupt[8] = {};
+  mna::loadBuffer(empty, corrupt, sizeof(corrupt));
+  CHECK(!empty.loaded, "invalid wire buffer accepted");
+}
+
 int main() {
   const auto *lut = fbs::GetMatmulNbitsAutotuneLut(kMatmulNbitsLutBlobs[0]);
   std::map<int, int> ext_variant; // configs index -> variant
@@ -276,16 +473,18 @@ int main() {
   // Prefill points by stride, with the geometry each one names.
   std::map<std::pair<Key, fbs::MatmulNbitsRowStride>, mna::WmmaAnswer> rows;
   std::set<Key> keys;
-  for (const auto *p : *lut->points()) {
+  CHECK(mna::detail::validPointStorage(*lut), "invalid point storage");
+  mna::detail::forEachPoint(*lut, [&](const fbs::MatmulNbitsTunePoint &value) {
+    const auto *p = &value;
     if (p->phase() != fbs::MatmulNbitsPhase::Prefill ||
         p->bits() != fbs::MatmulNbitsBits::B4)
-      continue;
+      return;
     const Key key{groupSize(p->group_size()),
                   p->zero_point() == fbs::MatmulNbitsZeroPoint::Asymmetric,
                   p->m(), static_cast<int>(p->n()), p->k()};
     rows[{key, p->row_stride()}] = geometry(p->config());
     keys.insert(key);
-  }
+  });
   CHECK(!keys.empty(), "no prefill points in the embedded table");
 
   const std::pair<int, fbs::MatmulNbitsRowStride> pads[] = {
@@ -367,9 +566,16 @@ int main() {
   std::printf("%zu prefill shapes x 2 pitches, %d exact hits, %d interval "
               "hits, %d failure(s)\n",
               keys.size(), exact, interval_hits, failures);
+#ifdef _WIN32
+  SetEnvironmentVariableA("HIPDNN_EP_MATMUL_NBITS_ARCH", "gfx1151");
+#else
+  setenv("HIPDNN_EP_MATMUL_NBITS_ARCH", "gfx1151", 1);
+#endif
   intervalChecks();
   std::printf("interval/compatibility checks: %d failure(s)\n", failures);
   u2Checks();
   std::printf("B2 lookup/isolation checks: %d failure(s)\n", failures);
+  compactChecks();
+  std::printf("v6 storage/equivalence checks: %d failure(s)\n", failures);
   return failures ? 1 : 0;
 }

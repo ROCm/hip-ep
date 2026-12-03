@@ -30,8 +30,16 @@
 
 using namespace hipdnn_ep::matmul_nbits_autotune;
 
-static bool acceptWmma(void*, const WmmaAnswer&) { return true; }
-static bool acceptGemv(void*, const GemvAnswer&) { return true; }
+// Optional host-only legality probes exercise rejection and next-nearest
+// behavior through the actual resolver. They do not replace kernel validators.
+static std::string validator = "all";
+static bool acceptWmma(void*, const WmmaAnswer& a) {
+  return validator != "none" && (validator != "original" || !a.ext) &&
+         (validator != "fused" || a.fused);
+}
+static bool acceptGemv(void*, const GemvAnswer& a) {
+  return validator != "none" && (validator != "small-gemv" || a.threads <= 64);
+}
 
 static const char* name(Source s) {
   switch (s) {
@@ -124,7 +132,13 @@ int main(int argc, char** argv) {
   bool verbose = false, per_model = false, dump = false;
   for (int i = 1; i < argc; ++i) {
     std::string a = argv[i];
-    if (a == "--shapes" && i + 1 < argc) csv = argv[++i];
+    if (a == "--validator" && i + 1 < argc) {
+      validator = argv[++i];
+      if (validator != "all" && validator != "none" && validator != "original" &&
+          validator != "fused" && validator != "small-gemv") {
+        std::fprintf(stderr, "unknown validator: %s\n", validator.c_str()); return 1;
+      }
+    } else if (a == "--shapes" && i + 1 < argc) csv = argv[++i];
     else if (a == "--requests" && i + 1 < argc) requests = argv[++i];
     else if (a == "--m" && i + 1 < argc) {
       ms.clear(); std::stringstream ss(argv[++i]); std::string t;
@@ -137,7 +151,7 @@ int main(int argc, char** argv) {
     else if (a == "--dump") dump = true;
     else { std::fprintf(stderr,
         "usage: %s --shapes f.csv [--m 1,128] [--verbose] [--per-model] "
-        "[--dump]\n       %s --requests full-requests.csv\n", argv[0], argv[0]); return 1; }
+        "[--dump]\n       %s --requests full-requests.csv [--validator all|none|original|fused|small-gemv]\n", argv[0], argv[0]); return 1; }
   }
   if (requests) return reportRequests(requests);
   if (!csv) { std::fprintf(stderr, "--shapes required\n"); return 1; }
