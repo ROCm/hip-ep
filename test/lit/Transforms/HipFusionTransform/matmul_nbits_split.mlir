@@ -150,3 +150,20 @@ func.func @decline_leading_slice(%ctx: !hip.context, %a: tensor<1x8x2560xf16>,
   %r = tensor.extract_slice %y[0, 0, 10240] [1, 8, 6144] [1, 1, 1] : tensor<1x8x16384xf16> to tensor<1x8x6144xf16>
   return %p, %r : tensor<1x4x10240xf16>, tensor<1x8x6144xf16>
 }
+
+// -----
+// CHECK-LABEL: func.func @zero_columns
+// CHECK: hip.matmul_nbits
+func.func @zero_columns
+// CHECK: hip.matmul_nbits
+// CHECK-SAME: N = 0 : i64
+// CHECK: tensor.extract_slice
+// CHECK: tensor.extract_slice
+func.func @zero_columns(%ctx: !hip.context, %a: tensor<1x8x2560xf16>,
+                        %b: tensor<0x80x16xui8>, %s: tensor<0x80xf16>,
+                        %bias: tensor<0xf16>)
+    -> (tensor<1x8x0xf16>, tensor<1x8x0xf16>) {
+  %e = tensor.empty() : tensor<1x8x0xf16>
+  %y = hip.matmul_nbits(%ctx) ins(%a, %b, %s : tensor<1x8x2560xf16>, tensor<0x80x16xui8>, tensor<0x80xf16>) bias(%bias : tensor<0xf16>) outs(%e : tensor<1x8x0xf16>) {K = 2560 : i64, N = 0 : i64, accuracy_level = 4 : i64, bits = 4 : i64, block_size = 32 : i64, zp_elem_size = 2 : i64} : tensor<1x8x0xf16>
+  return %y, %y : tensor<1x8x0xf16>, tensor<1x8x0xf16>
+}

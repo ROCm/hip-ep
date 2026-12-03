@@ -94,7 +94,8 @@ struct MatMulNBitsSplitSlicedOutput
     auto n = static_cast<int64_t>(op.getN());
     auto k = static_cast<int64_t>(op.getK());
     auto bType = mlir::dyn_cast<mlir::RankedTensorType>(op.getB().getType());
-    if (!bType || !bType.hasStaticShape() || bType.getRank() < 1 ||
+    if (n <= 0 || mlir::failed(mlir::hip::verifyMatMulNBitsRowLayout(op)) ||
+        !bType || !bType.hasStaticShape() || bType.getRank() < 1 ||
         bType.getDimSize(0) != n)
       return rewriter.notifyMatchFailure(op, "B must be static with N rows");
     llvm::SmallVector<int64_t, 4> weightRowBytes;
