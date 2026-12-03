@@ -3,14 +3,18 @@
 
 // RUN: hip-mlir-opt %s --hipdnn-pipeline | FileCheck %s
 
-// com.microsoft.NhwcConv through the full pipeline. Layout transposes reuse
-// wrap_transpose; the convolution itself is wrap_conv.
+// com.microsoft.NhwcConv through the full pipeline. The NHWC -> NCHW layout
+// transpose on the activation reuses wrap_transpose. The 1x1 convolution whose
+// only reader is the channels-last transpose back is rewritten by
+// hip-fusion-transform into a biased hip.matmul, so the convolution itself is
+// wrap_hipblasLtMatmulBias rather than wrap_conv.
 
 // CHECK: module attributes {
 // CHECK-SAME: hipdnn.input_count = 3
 // CHECK-SAME: hipdnn.output_count = 1
 // CHECK-DAG: llvm.func @wrap_transpose
-// CHECK-DAG: llvm.func @wrap_conv
+// CHECK-DAG: llvm.func @wrap_hipblasLtMatmulBias
+// CHECK-NOT: llvm.func @wrap_conv
 // CHECK: llvm.func @inference_compute
 // CHECK-NOT: NhwcConv
 module {
