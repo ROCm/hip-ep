@@ -10,3 +10,7 @@ hip_add_library(qsa_kernels_gfx1151 SHARED ../hip/qsa/qsa_port.hip
   INCLUDE_DIRECTORIES ${CMAKE_CURRENT_LIST_DIR}/../include
   COMPILE_OPTIONS -std=c++17 -ffp-contract=off
   OFFLOAD_ARCHS gfx1151)
+if(NOT WIN32)
+  target_compile_options(qsa_kernels_gfx1151 PRIVATE
+    $<$<COMPILE_LANGUAGE:HIP>:-ffp-contract=off>)
+endif()

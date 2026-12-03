@@ -18,15 +18,16 @@ struct QsaGqaToHip : RewritePattern {
     if (op->getNumOperands() != 13 || op->getNumResults() != 3)
       return op->emitError(
           "QsaGroupQueryAttention requires 13 inputs and 3 outputs");
+    for (Type type : op->getResultTypes())
+      if (!isa<RankedTensorType>(type))
+        return op->emitError("QSA requires ranked output types");
     auto ctx = getContextArg(op, rewriter);
     if (failed(ctx))
       return failure();
     SmallVector<Value> operands{*ctx};
     llvm::append_range(operands, op->getOperands());
     for (unsigned i = 0; i < 3; ++i) {
-      auto type = dyn_cast<RankedTensorType>(op->getResult(i).getType());
-      if (!type)
-        return op->emitError("QSA requires ranked output types");
+      auto type = cast<RankedTensorType>(op->getResult(i).getType());
       operands.push_back(createEmptyTensor(rewriter, op->getLoc(), type,
                                            op->getOperand(i == 0 ? 0 : i + 2)));
     }
