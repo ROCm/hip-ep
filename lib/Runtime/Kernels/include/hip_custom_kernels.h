@@ -1121,6 +1121,8 @@ HIP_KERNEL_API int hip_gqa_dequant_kv_i8_to_fp16(
 /* Internal GQA RoPE (half-rotated):
  * out[d] = in[d]*cos - in[d+half]*sin
  * out[d+half] = in[d+half]*cos + in[d]*sin
+ * for d < half_rot, with cos/sin rows of width half_rot. When
+ * 2*half_rot < head_dim the remaining dims are copied unrotated.
  * seqlens_k: optional device pointer [B] int32. When non-null, past_len is
  * derived from seqlens_k[b]+1-seq_len and the host past_len is ignored.
  * element_size_bytes: 2 = fp16, 4 = fp32. */
@@ -3519,7 +3521,9 @@ HIP_KERNEL_API int hip_qmoe_build_row_tile_classes(
 /* One-launch ragged quantized MatMulNBits over every row group/expert.
  * input_row_ids may be null for already-sorted input rows; otherwise it maps
  * each sorted output row to a source input row (FC1 fused gather).
- * zero_points_u8 is already unpacked [E,N,ceil(K/block_size)] or null.
+ * zero_points_u8 is null, or for bits=4 unpacked to one byte per group
+ * [E,N,ceil(K/block_size)], for bits=2 the ONNX packing (four per byte,
+ * [E,N,ceil(ceil(K/block_size)/4)]).
  * block_size must be a power of two and at least 32.
  */
 HIP_KERNEL_API int hip_qmoe_ragged_matmul_nbits(
@@ -3545,12 +3549,14 @@ HIP_KERNEL_API int hip_qmoe_ragged_matmul_nbits(
 /* Query the exact grid policy used by hip_qmoe_ragged_matmul_nbits. With no
  * benchmark override, the returned grid is min(upper_tasks, occupancy_window
  * * factor), where factor is 1 below 512 total rows and 2 otherwise, and the
- * occupancy window is queried for the adaptive 128-thread kernel on the
- * current HIP device. Output pointers are host-side.
+ * occupancy window is queried for the adaptive 128-thread kernel of the given
+ * weight width (2 or 4) on the current HIP device. Output pointers are
+ * host-side.
  */
 HIP_KERNEL_API int hip_qmoe_ragged_matmul_nbits_get_launch_config(
     int64_t total_rows,
     int64_t N,
+    int64_t bits,
     int32_t* device_cu_count,
     int32_t* resident_blocks_per_cu,
     int32_t* grid_blocks,
@@ -3558,12 +3564,15 @@ HIP_KERNEL_API int hip_qmoe_ragged_matmul_nbits_get_launch_config(
 
 /* Query the process-latched stage policy's task kind for a row group.
  * is_fc1=1 selects the gather/FC1 policy and is_fc1=0 the contiguous/FC2
- * policy. policy_id is P0..P3 and task_kind is GEMV=0, WMMA16=1, WMMA64=2.
- * This internal query keeps the standalone boundary/fallback test aligned with
- * the exact selector used by the production kernel.
+ * policy; bits (2 or 4) and K apply the 2-bit GEMV row limit, which depends on
+ * K. policy_id is P0..P3 and task_kind is GEMV=0, WMMA16=1, WMMA64=2. This
+ * internal query keeps the standalone boundary/fallback test aligned with the
+ * exact selector used by the production kernel.
  */
 HIP_KERNEL_API int hip_qmoe_ragged_matmul_nbits_get_task_kind(
     int64_t is_fc1,
+    int64_t bits,
+    int64_t K,
     int64_t row_count,
     int32_t* policy_id,
     int32_t* task_kind);
@@ -3665,6 +3674,22 @@ HIP_KERNEL_API int hip_qmoe_decode_fused_dp4a(
     int64_t k, int64_t block_size,
     float swiglu_alpha, float swiglu_beta, float swiglu_limit,
     int64_t element_size_bytes, int64_t num_tokens);
+
+// W2A8 dp4a decode for 2-bit experts (fp16, packed 2-bit zero points or
+// none). Same buffers as hip_qmoe_decode_fused_dp4a plus a_sum_in
+// ([num_tokens, hidden/64] int32) and a_sum_mid ([num_tokens*k, inter/64]
+// int32). Returns -1 without launching unless block_size is a power of two in
+// [64, 512] dividing hidden and inter.
+HIP_KERNEL_API int hip_qmoe_decode_fused_dp4a_u2(
+    void* stream, const void* input, const void* expert_indices,
+    const void* expert_weights, const void* fc1_weights, const void* fc1_scales,
+    const void* fc1_zero_points, const void* fc1_bias, const void* fc2_weights,
+    const void* fc2_scales, const void* fc2_zero_points, const void* fc2_bias,
+    void* slot_buf, void* act_out, void* output, void* a_qb_in,
+    void* a_scale_in, void* a_sum_in, void* a_qb_mid, void* a_scale_mid,
+    void* a_sum_mid, int64_t hidden_size, int64_t inter_size, int64_t k,
+    int64_t block_size, float swiglu_alpha, float swiglu_beta,
+    float swiglu_limit, int64_t num_tokens);
 
 /* =========================================================================
  * com.amd QMoE Sub-Kernels (LatentMoE)
@@ -4067,6 +4092,27 @@ HIP_KERNEL_API int hip_strided_copy(void *stream, void *dst, const void *src,
                      const int64_t *dst_outer_strides, int64_t row_elems,
                      int64_t outer_total);
 
+// N-D strided device-to-device copy (one launch). sizes and strides are in
+// elements and cover every dim, the innermost included. Source strides may be
+// negative, in which case `src` points at the element with every index 0. Up
+// to HIPDNN_MAX_MEMREF_RANK + 1 dims. Returns 0 on success, -2 if elem_size is
+// unsupported.
+HIP_KERNEL_API int hip_strided_copy_nd(void *stream, void *dst,
+                                       const void *src, int64_t elem_size,
+                                       int rank, const int64_t *sizes,
+                                       const int64_t *src_strides,
+                                       const int64_t *dst_strides);
+
+// Concat of `num_inputs` contiguous device buffers along a row-major axis in
+// one launch (more than 16 inputs take one launch per 16). The output and
+// input i are viewed as [outer, width]; input i has row width src_widths[i]
+// (elements) and the output row width is their sum. `srcs` is a host array of
+// device pointers. Returns 0 on success, -2 if elem_size is unsupported.
+HIP_KERNEL_API int hip_concat(void *stream, void *dst, int num_inputs,
+                              const void *const *srcs,
+                              const int64_t *src_widths, int64_t outer,
+                              int64_t elem_size);
+
 /* =========================================================================
  * Causal Depthwise 1D Conv -- single-step "decode" path
  * =========================================================================
@@ -4193,27 +4239,45 @@ HIP_KERNEL_API int hip_causal_conv_nlc_state(
     int64_t activation,
     int64_t element_size_bytes);
 
+// Packed token-major causal depthwise conv. input/output are
+// [total_tokens, channels]; weight is [channels, 1, kernel_size];
+// cumulative_sequence_length is device int32 [batch + 1]; both states are
+// [batch, channels, (kernel_size - 1) * dilation] and may alias. activation
+// 0/1, element_size 2/4. Returns 0 on success.
+HIP_KERNEL_API int hip_varlen_causal_conv(
+    void *stream, const void *input, const void *weight,
+    const void *cumulative_sequence_length, const void *bias,
+    const void *initial_state, void *output, void *final_state,
+    int64_t total_tokens, int64_t channels, int64_t batch, int64_t kernel_size,
+    int64_t dilation, int64_t state_len, int64_t activation,
+    int64_t element_size_bytes);
+
 // com.microsoft GatedDeltaNet with packed QKV, gate_activation=qwen,
 // beta_activation=sigmoid, qk_l2_norm=1, update_rule=gated_delta.
-//   qkv           [B, L, 2*Hqk*dk + Hv*dv]   T = fp16 / fp32 (element_size_bytes)
-//   decay, beta   [B, L, Hv]                 fp32, raw projections
+//   qkv           [T, 2*Hqk*dk + Hv*dv]      T = fp16 / fp32 (element_size_bytes)
+//   decay, beta   [T, Hv]                    fp32, raw projections
 //   initial_state [B, Hv, dv, dk]            fp32, may alias final_state
 //   a_log, dt_bias [Hv]                      fp32
-//   output        [B, L, Hv, dv]             T
+//   output        [T, Hv, dv]                T
 //   final_state   [B, Hv, dv, dk]            fp32
+// T is the total token count. cumulative_sequence_length is int32 device
+// memory of length batch + 1: request b owns tokens [cu[b], cu[b+1]), and a
+// request whose range is empty or out of bounds leaves its state unchanged.
+// When it is null every request has T / batch tokens.
 // dk must be 32, 64, 128 or 256 and Hv a multiple of Hqk.
 HIP_KERNEL_API int hip_gated_delta_net(
     void* stream,
     const void* qkv,
     const float* decay,
     const float* beta,
+    const void* cumulative_sequence_length,
     const float* initial_state,
     const float* a_log,
     const float* dt_bias,
     void* output,
     float* final_state,
+    int64_t total_tokens,
     int64_t batch,
-    int64_t seq_len,
     int64_t num_heads_qk,
     int64_t num_heads_v,
     int64_t head_size_qk,
@@ -4624,6 +4688,23 @@ static inline int hip_token_major_gqa_head_dimension_valid(int64_t head_dim) {
 HIP_KERNEL_API size_t hip_token_major_gqa_scratch_size(
     int64_t batch_count, int64_t query_tokens, int64_t query_heads,
     int64_t kv_heads, int64_t cache_capacity, int64_t head_dim);
+
+/* fp16 causal paged attention. Metadata pointers may be host or device memory.
+ * scratch is device memory of at least hip_paged_attention_scratch_bytes()
+ * bytes for the same shape; it stages the metadata and holds the key-range
+ * slice partials, and must stay untouched until the stream has consumed the
+ * launch. key_cache and value_cache are updated in place; the caller supplies
+ * the buffers to update. */
+HIP_KERNEL_API size_t hip_paged_attention_scratch_bytes(
+    int64_t num_heads, int64_t kv_num_heads, int64_t num_tokens,
+    int64_t head_size, int64_t batch, int64_t block_size, int64_t max_blocks);
+HIP_KERNEL_API int hip_paged_attention(
+    void *stream, const void *query, const void *key, const void *value,
+    void *key_cache, void *value_cache, const void *cumulative_sequence_length,
+    const void *past_seqlens, const void *block_table, void *output,
+    int64_t num_heads, int64_t kv_num_heads, int64_t num_tokens,
+    int64_t head_size, int64_t batch, int64_t num_blocks, int64_t block_size,
+    int64_t max_blocks, float scale, void *scratch, size_t scratch_bytes);
 
 #ifdef __cplusplus
 }

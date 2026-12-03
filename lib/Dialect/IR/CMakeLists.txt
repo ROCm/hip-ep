@@ -13,6 +13,7 @@ add_library(HipDialectIR STATIC
   HipKQuantOps.cpp
   HipOpStateInterface.cpp
   HipPadCanonicalize.cpp
+  HipPoolCanonicalize.cpp
   RuntimeAccessOpInterface.cpp
   HipReadbackCanonicalize.cpp
   HipReifyResultShapesImpl.cpp
