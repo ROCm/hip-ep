@@ -85,10 +85,9 @@ int wrap_paged_attention(RuntimeState *state, void *query, void *key,
       query_dim1 != num_heads * head_size || local_window_size < -1 ||
       local_window_size > INT32_MAX || !std::isfinite(scale))
     return fail(HIP_PAGED_ATTENTION_INVALID_ARGUMENT);
-  if (scale < 0 || element_size_bytes != 2 || do_rotary != 0 ||
-      rotary_interleaved != 0 ||
-      (head_size != 64 && head_size != 96 && head_size != 128 &&
-       head_size != 256))
+  // As in main, interleaving is irrelevant when embedded rotary is disabled.
+  (void)rotary_interleaved;
+  if (scale < 0 || element_size_bytes != 2 || do_rotary != 0)
     return fail(HIP_PAGED_ATTENTION_UNSUPPORTED);
   if (num_tokens &&
       (!query || !key || !value || !key_cache || !value_cache ||

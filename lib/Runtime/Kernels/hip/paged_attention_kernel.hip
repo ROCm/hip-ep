@@ -14,6 +14,7 @@
 #include <map>
 #include <string>
 #include "gqa_paged_attention.h"
+#include "paged_attention_generic.h"
 #include "autotune/paged_attention/paged_attention_autotune.h"
 #include "autotune/paged_attention/paged_attention_runtime_key.h"
 
@@ -44,7 +45,15 @@ int layout(const hip_paged_attention_f16_desc &d, Layout &l, bool prepare_query 
     return HIP_PAGED_ATTENTION_INVALID_ARGUMENT;
   if (!std::isfinite(d.scale) || !std::isfinite(d.softcap))
     return HIP_PAGED_ATTENTION_INVALID_ARGUMENT;
-  if (d.head_dim != 64 && d.head_dim != 96 && d.head_dim != 128 && d.head_dim != 256)
+  if (d.head_dim < 1 || d.head_dim > 512)
+    return HIP_PAGED_ATTENTION_UNSUPPORTED;
+  const bool fast=gqa_paged_fast_geometry(d);
+  // The compatibility route retains the upstream ordinary Page contract.
+  if (!fast && (d.num_heads>65535 || int64_t(d.num_pages)*d.page_size>INT32_MAX ||
+      int64_t(d.batch)*d.table_columns>INT32_MAX))
+    return HIP_PAGED_ATTENTION_INVALID_ARGUMENT;
+  if (!fast && (d.do_rotary || d.local_window_size>0 || d.page_size<16 ||
+      (d.page_size&(d.page_size-1))))
     return HIP_PAGED_ATTENTION_UNSUPPORTED;
   if (d.scale < 0 || d.softcap != 0 ||
       (d.phase == HIP_PAGED_ATTENTION_PREFILL && d.head_dim == 256 && d.local_window_size > 0))
@@ -54,11 +63,6 @@ int layout(const hip_paged_attention_f16_desc &d, Layout &l, bool prepare_query 
       return HIP_PAGED_ATTENTION_UNSUPPORTED;
     if (d.max_position <= 0) return HIP_PAGED_ATTENTION_INVALID_ARGUMENT;
   }
-  const int hpg = d.num_heads / d.kv_num_heads;
-  if (d.phase == HIP_PAGED_ATTENTION_DECODE &&
-      hpg != 1 && hpg != 2 && hpg != 3 && hpg != 4 && hpg != 5 && hpg != 6 &&
-      hpg != 8 && hpg != 16 && !(hpg == 9 && d.head_dim == 128))
-    return HIP_PAGED_ATTENTION_UNSUPPORTED;
   size_t n;
   if (!mul(size_t(d.tokens), size_t(d.num_heads)+size_t(d.kv_num_heads), n) ||
       !mul(n, size_t(d.head_dim/2), l.append_pairs) || l.append_pairs > SIZE_MAX-255)
@@ -69,19 +73,13 @@ int layout(const hip_paged_attention_f16_desc &d, Layout &l, bool prepare_query 
       !mul(n, size_t(d.head_dim)*2, l.pool_bytes) ||
       !mul(size_t(d.batch), size_t(d.table_columns)*sizeof(int32_t), l.table_bytes))
     return HIP_PAGED_ATTENTION_INVALID_ARGUMENT;
-  // Existing split-partial indexing multiplies these int dimensions.
-  if (!mul(size_t(d.batch),size_t(d.num_heads),n) || n > size_t(INT32_MAX/kPagedDecodeSplits))
-    return HIP_PAGED_ATTENTION_INVALID_ARGUMENT;
-  const size_t rows = 16; // smallest supported query tile, before HB grouping
-  if (!mul((size_t(d.tokens)+rows-1)/rows+size_t(d.batch)-1, size_t(d.num_heads), n) || n > INT32_MAX)
-    return HIP_PAGED_ATTENTION_INVALID_ARGUMENT;
   if (!d.tokens) return HIP_PAGED_ATTENTION_SUCCESS;
   size_t cursor = sizeof(int32_t), ignored;
   if (!region(size_t(d.batch)*sizeof(int32_t), cursor, l.post) ||
       !region(d.do_rotary || prepare_query ? l.query_bytes : 0, cursor, l.query))
     return HIP_PAGED_ATTENTION_INVALID_ARGUMENT;
   size_t partial_bytes = 0;
-  if (d.phase == HIP_PAGED_ATTENTION_DECODE &&
+  if (fast && d.phase == HIP_PAGED_ATTENTION_DECODE &&
       !mul(size_t(d.batch)*d.num_heads*kPagedDecodeSplits, size_t(d.head_dim+2)*sizeof(float), partial_bytes))
     return HIP_PAGED_ATTENTION_INVALID_ARGUMENT;
   if (!region(partial_bytes, cursor, l.partial) || !region(0, cursor, ignored))
@@ -225,7 +223,8 @@ int mrope_layout(const hip_paged_attention_mrope_f16_desc &d, Layout &l) {
       int64_t(d.section_t) + d.section_h + d.section_w != d.rotary_dim / 2 ||
       (d.mrope_layout != 0 && d.mrope_layout != 1) || !std::isfinite(d.rotary_scale))
     return HIP_PAGED_ATTENTION_INVALID_ARGUMENT;
-  return layout(d.page, l, true);
+  const int rc=layout(d.page,l,true);
+  return rc ? rc : gqa_paged_fast_geometry(d.page) ? 0 : HIP_PAGED_ATTENTION_UNSUPPORTED;
 }
 
 int mrope_storage(const hip_paged_attention_mrope_f16_desc &d, const Layout &l,
@@ -392,8 +391,11 @@ static int configured_impl(void *stream_ptr,
   if (!desc) return HIP_PAGED_ATTENTION_INVALID_ARGUMENT;
   Layout l; int rc=layout(*desc,l); if(rc) return rc;
   if(config && config_size!=sizeof(GqaPagedConfig)) return HIP_PAGED_ATTENTION_INVALID_ARGUMENT;
-  const GqaPagedConfig selected=config ? *config : gqa_paged_default(*desc);
-  if(!gqa_paged_config_valid(*desc,selected)) return HIP_PAGED_ATTENTION_UNSUPPORTED;
+  const bool fast=gqa_paged_fast_geometry(*desc);
+  const GqaPagedConfig selected=config ? *config : fast ? gqa_paged_default(*desc) : GqaPagedConfig{};
+  if(fast ? !gqa_paged_config_valid(*desc,selected) :
+     (selected.splits||selected.bkv||selected.hb||selected.qw||selected.mt||selected.nd))
+    return HIP_PAGED_ATTENTION_UNSUPPORTED;
   last_config=selected;last_config_valid=true;
   if(!desc->tokens) return HIP_PAGED_ATTENTION_SUCCESS;
   rc=storage(*desc,l,workspace,workspace_bytes); if (rc) return rc;
@@ -413,6 +415,7 @@ static int configured_impl(void *stream_ptr,
         desc->k_pool, desc->v_pool, l.pool_bytes, status);
     if (rc) return rc;
   }
+  if (!fast) return paged_attention_generic::launch(stream_ptr,*desc,status);
   const size_t pairs=desc->do_rotary?l.append_pairs:size_t(desc->tokens)*desc->kv_num_heads*(desc->head_dim/2);
   const unsigned blocks=unsigned(std::min<size_t>(65535,(pairs+255)/256));
   rotate_append<<<blocks,256,0,stream>>>(*desc,pg,q_rotated);
@@ -452,10 +455,10 @@ extern "C" HIP_KERNEL_API int hip_paged_attention_f16_prepare_v2(void* stream_pt
     GqaPagedConfig* config,size_t config_size) {
   if(!desc||!config||config_size!=sizeof(GqaPagedConfig))return HIP_PAGED_ATTENTION_INVALID_ARGUMENT;
   Layout l;int rc=layout(*desc,l);if(rc)return rc;
-  GqaPagedConfig selected=gqa_paged_default(*desc);
+  GqaPagedConfig selected=gqa_paged_fast_geometry(*desc)?gqa_paged_default(*desc):GqaPagedConfig{};
   rc=hip_paged_attention_f16_configured_v2(stream_ptr,desc,workspace,workspace_bytes,&selected,sizeof(selected));
   if(rc)return rc;
-  if(!desc->tokens){*config=selected;return HIP_PAGED_ATTENTION_SUCCESS;}
+  if(!desc->tokens||!gqa_paged_fast_geometry(*desc)){*config=selected;return HIP_PAGED_ATTENTION_SUCCESS;}
   const auto stream=static_cast<hipStream_t>(stream_ptr);
   int32_t status=0;
   if(hipMemcpyAsync(&status,workspace,sizeof(status),hipMemcpyDeviceToHost,stream)!=hipSuccess||
@@ -783,6 +786,13 @@ static int runtime_impl(
   int device = 0;
   if (hipGetDevice(&device) != hipSuccess) return HIP_PAGED_ATTENTION_HIP_ERROR;
   const std::string key(key_buffer), cache_key = std::to_string(device) + ":" + key;
+  if (!mrope_input && !gqa_paged_fast_geometry(d)) {
+    auto generic=runtime_configs.emplace(cache_key,
+        hipdnn_ep::PagedAttentionResult{GqaPagedConfig{},"fallback:main-generic"}).first;
+    runtime_last_key=generic->first.c_str()+cache_key.size()-key.size();
+    runtime_last_source=generic->second.source.c_str();
+    return launch(generic->second.config);
+  }
   auto cached = runtime_configs.find(cache_key);
   hipdnn_ep::PagedAttentionResult selected;
   if (cached != runtime_configs.end() && gqa_paged_config_valid(d, cached->second.config)) {

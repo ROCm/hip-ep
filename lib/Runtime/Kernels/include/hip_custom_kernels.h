@@ -141,7 +141,9 @@ HIP_KERNEL_API int hip_paged_attention_f16_configured(
  * Other decode geometry fields remain zero. D128 full-history Page uses the
  * shared ND2/ND4 geometry (qw=0, mt=1, bkv=16/32); D256 keeps that layout.
  * The original two-int configured ABI above
- * keeps its fixed legacy layout. Size is checked before reading this config. */
+ * keeps its fixed legacy layout. Size is checked before reading this config.
+ * An all-zero config selects the retained upstream generic fallback when the
+ * descriptor is outside the optimized geometry. It has no tunable choices. */
 typedef struct hip_paged_attention_f16_config_v2 {
     int splits, bkv, hb, qw, mt, nd;
 } hip_paged_attention_f16_config_v2;

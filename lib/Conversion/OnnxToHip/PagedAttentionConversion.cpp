@@ -4,7 +4,6 @@
  */
 
 #include "OnnxToHipUtils.h"
-#include <climits>
 
 namespace mlir {
 namespace hip {
@@ -69,8 +68,6 @@ PagedAttentionToHip::matchAndRewrite(mlir::Operation *op,
   mlir::Value query = op->getOperand(0);
   mlir::Value key = getOptionalOperand(1);
   mlir::Value value = getOptionalOperand(2);
-  if (!key || !value)
-    return rewriter.notifyMatchFailure(op, "packed QKV is not implemented");
   mlir::Value keyCache = op->getOperand(3);
   mlir::Value valueCache = op->getOperand(4);
   mlir::Value cumSeq = op->getOperand(5);
@@ -140,10 +137,7 @@ PagedAttentionToHip::matchAndRewrite(mlir::Operation *op,
     // An empty string default reaches the compiler as a single NUL character.
     return !attr || attr.getValue().rtrim('\0') == defaultVal;
   };
-  if (!intAttrIs("do_rotary", 0) || !intAttrIs("rotary_interleaved", 0) ||
-      !intAttrIs("rotary_offset", 0) ||
-      !floatAttrIs("qk_norm_epsilon", static_cast<double>(1e-6f)) ||
-      !floatAttrIs("softcap", 0.0) || !intAttrIs("is_causal", 1) ||
+  if (!floatAttrIs("softcap", 0.0) || !intAttrIs("is_causal", 1) ||
       !stringAttrIs("k_quant_type", "NONE") ||
       !stringAttrIs("v_quant_type", "NONE") ||
       !stringAttrIs("k_cache_dtype", "") ||
@@ -152,33 +146,6 @@ PagedAttentionToHip::matchAndRewrite(mlir::Operation *op,
       !intAttrIs("v_head_size", 0))
     return rewriter.notifyMatchFailure(
         op, "PagedAttention variant is not supported");
-
-  // The native backend supports a subset of the upstream Page geometry.
-  auto queryType = cast<RankedTensorType>(query.getType());
-  auto pastType = dyn_cast<RankedTensorType>(pastSeqlens.getType());
-  const int64_t h = numHeadsAttr.getInt(), g = kvNumHeadsAttr.getInt();
-  if (h < 1 || g < 1 || h > INT32_MAX || g > INT32_MAX || h % g ||
-      queryType.getRank() != 2 || queryType.isDynamicDim(1) ||
-      queryType.getDimSize(1) < 1 || queryType.getDimSize(1) % h || !pastType ||
-      pastType.getRank() != 1)
-    return rewriter.notifyMatchFailure(op, "unsupported Page geometry");
-  const int64_t d = queryType.getDimSize(1) / h;
-  const int64_t tokens = queryType.getDimSize(0),
-                batch = pastType.getDimSize(0);
-  const int64_t window = getI64Attr("local_window_size", -1).getInt();
-  const int64_t hpg = h / g;
-  const bool decode = hpg == 1 || hpg == 2 || hpg == 3 || hpg == 4 ||
-                      hpg == 5 || hpg == 6 || hpg == 8 || hpg == 16 ||
-                      (hpg == 9 && d == 128);
-  // Ragged lengths choose the phase at runtime; admit a restricted geometry
-  // only when static types prove that every invocation uses a supported phase.
-  if ((d != 64 && d != 96 && d != 128 && d != 256) || window < -1 ||
-      window > INT32_MAX || (d == 256 && window > 0 && tokens != 1) ||
-      (!decode && tokens != 0 &&
-       (ShapedType::isDynamic(tokens) || ShapedType::isDynamic(batch) ||
-        tokens <= batch)))
-    return rewriter.notifyMatchFailure(
-        op, "Page geometry is unsupported by the native entry");
 
   // scale == 0 selects 1/sqrt(head_size); lowering or the runtime resolves it.
   auto scaleOnnx = op->getAttrOfType<mlir::FloatAttr>("scale");

@@ -49,6 +49,9 @@ namespace timing = hipdnn_ep_test::timing;
 namespace input = hipdnn_ep_test::input;
 static constexpr bool kDecode = 0;
 static const char* kLeaf = 0 ? "paged_attention/decode/Xfp16_Wfp16_Yfp16" : "paged_attention/prefill/Xfp16_Wfp16_Yfp16";
+static GqaPagedConfig case_default_config(const hip_paged_attention_f16_desc& d) {
+  return gqa_paged_fast_geometry(d)?gqa_paged_default(d):GqaPagedConfig{};
+}
 static void check(hipError_t rc) { if(rc!=hipSuccess) throw std::runtime_error(hipGetErrorString(rc)); }
 struct Case {
   int B=3,H=8,G=2,D=128,P=64,S=17,M=8,rotary=0,max_position=4096,window=-1,rotary_dim=0,interleaved=0;
@@ -122,8 +125,8 @@ static void validate_case(const Case& c) {
     throw std::invalid_argument("base geometry must be positive; H must divide by G");
   if (int(c.q.size())!=c.B || int(c.past.size())!=c.B)
     throw std::invalid_argument("q-lens/past must have B items");
-  if (c.D!=64 && c.D!=96 && c.D!=128 && c.D!=256)
-    throw std::invalid_argument("base D must be 64,96,128,256");
+  if (c.D<1 || c.D>512)
+    throw std::invalid_argument("base D must be between 1 and 512");
   if (!std::isfinite(c.scale) || c.scale<0 || !std::isfinite(c.softcap) || c.softcap!=0)
     throw std::invalid_argument("base scale must be finite/nonnegative and softcap zero; use ERROR for rejection");
   if (c.rotary && (c.interleaved || (c.rotary_dim && c.rotary_dim!=c.D)))
@@ -132,8 +135,10 @@ static void validate_case(const Case& c) {
     throw std::invalid_argument("prefill base D256+window unsupported; use ERROR=d256_window");
   const int hpg=c.H/c.G;
   const bool decode_geometry=hpg==1||hpg==2||hpg==3||hpg==4||hpg==5||hpg==6||hpg==8||hpg==16||(hpg==9&&c.D==128);
-  if ((kDecode||c.error=="decode_length")&&!decode_geometry)
-    throw std::invalid_argument("base geometry must support decode for this case");
+  const bool generic=(c.D!=64&&c.D!=96&&c.D!=128&&c.D!=256)||
+      ((kDecode||c.error=="decode_length")&&!decode_geometry);
+  if(generic&&(c.rotary||c.window>0||c.S<16||(c.S&(c.S-1))))
+    throw std::invalid_argument("generic fallback uses upstream Page options: no embedded rotary/window, power-of-two page >=16");
   int64_t tokens=0,pages=0;int active=0;bool position_trigger=false;
   for(int b=0;b<c.B;++b) {
     if(c.q[b]<0||c.past[b]<0||(kDecode&&c.q[b]>1))throw std::invalid_argument("invalid base q/past; decode q must be 0/1");
@@ -182,6 +187,17 @@ static std::vector<Case> build_cases(int coverage) {
     c.scale=hpg%2 ? 0:0.17f;c.map=hpg%3==0 ? "shared":hpg%3==1 ? "ordered":"permuted";
     compact(c);c.seed+=unsigned(out.size());out.push_back(c);
   }
+  // Upstream generic shapes remain positive cases after replacing the backend.
+  for(int d:{1,31,32,257,512}) {
+    Case c;c.D=d;c.H=4;c.G=1;c.S=32;c.rotary=0;c.window=-1;
+    c.q=kDecode?std::vector<int>{1,0,1}:std::vector<int>{3,0,17};
+    c.past={31,32,33};compact(c);c.seed+=unsigned(out.size());out.push_back(c);
+  }
+  for(int hpg:{7,17}) {
+    Case c;c.D=128;c.H=hpg;c.G=1;c.S=32;c.rotary=0;c.window=-1;
+    c.q=kDecode?std::vector<int>{1,0,1}:std::vector<int>{3,0,17};
+    c.past={31,32,33};compact(c);c.seed+=unsigned(out.size());out.push_back(c);
+  }
   // Keep the complete RoPE x window matrix at every coverage tier.
   for(int d:{64,96,128,256})for(int rope:{0,1})for(int window:{-1,0,1,20,153}){
     if(!kDecode&&d==256&&window>0)continue;
@@ -226,7 +242,12 @@ static int page_complete_entry(void* stream,const hip_paged_attention_f16_desc* 
   return hip_paged_attention_f16(stream,d,workspace,bytes);
 }
 static GqaPagedConfig requested_config(const hip_paged_attention_f16_desc& d,const std::string& request) {
-  if(request=="default")return gqa_paged_default(d);
+  if(!gqa_paged_fast_geometry(d)) {
+    if(request!="default"&&request!="id=0"&&request!=config_string(GqaPagedConfig{}))
+      throw std::invalid_argument("generic Page fallback has only the all-zero default config");
+    return {};
+  }
+  if(request=="default")return case_default_config(d);
   GqaPagedConfig c;
   if(request.rfind("id=",0)==0){const int id=timing::rankConfigInt(request,"id");
     if(id<0||id>=gqa_paged_candidate_count(d)||request!="id="+std::to_string(id))throw std::invalid_argument("UT rank: invalid Page candidate ID");
@@ -242,8 +263,8 @@ static GqaPagedConfig requested_config(const hip_paged_attention_f16_desc& d,con
 #ifdef HIPDNN_UT_RANK_PAGED_ADAPTER
 static void print_catalog(const Case& c) {
   validate_case(c);hip_paged_attention_f16_desc d{};d.phase=kDecode?HIP_PAGED_ATTENTION_DECODE:HIP_PAGED_ATTENTION_PREFILL;d.head_dim=c.D;d.local_window_size=c.window;d.batch=c.B;d.num_heads=c.H;d.kv_num_heads=c.G;d.tokens=0;for(int q:c.q)d.tokens+=q;
-  std::printf("UT_CANDIDATES {\"leaf\":%s,\"shape\":%s,\"default\":%s,\"configs\":[",timing::jsonString(kLeaf).c_str(),timing::jsonString(describe_case(c)).c_str(),timing::jsonString(config_string(gqa_paged_default(d))).c_str());
-  for(int id=1;id<hipdnn_ut_paged_config_count(&d);++id){GqaPagedConfig v;if(hipdnn_ut_paged_config(&d,id,&v))throw std::runtime_error("Page catalog failed");std::printf("%s{\"request\":\"id=%d\",\"final\":%s}",id>1?",":"",id,timing::jsonString(config_string(v)).c_str());}
+  std::printf("UT_CANDIDATES {\"leaf\":%s,\"shape\":%s,\"default\":%s,\"configs\":[",timing::jsonString(kLeaf).c_str(),timing::jsonString(describe_case(c)).c_str(),timing::jsonString(config_string(case_default_config(d))).c_str());
+  for(int id=1;id<(gqa_paged_fast_geometry(d)?hipdnn_ut_paged_config_count(&d):1);++id){GqaPagedConfig v;if(hipdnn_ut_paged_config(&d,id,&v))throw std::runtime_error("Page catalog failed");std::printf("%s{\"request\":\"id=%d\",\"final\":%s}",id>1?",":"",id,timing::jsonString(config_string(v)).c_str());}
   std::printf("]}\n");
 }
 #endif
@@ -282,11 +303,11 @@ static Host prepare(const Case& c) {
   h.q.resize(T ? input::bytes({unsigned(T),unsigned(c.H),unsigned(c.D)},2)/2 : 0);h.k.resize(T ? input::bytes({unsigned(T),unsigned(c.G),unsigned(c.D)},2)/2 : 0);h.v.resize(h.k.size());
   h.kp.resize(input::bytes({unsigned(c.P),unsigned(c.S),unsigned(c.G),unsigned(c.D)},2)/2);
   h.vp.resize(h.kp.size());
-  h.co.resize(input::bytes({unsigned(c.max_position),unsigned(c.D/2)},2)/2);h.si.resize(h.co.size());
+  h.co.resize(input::bytes({unsigned(c.max_position),unsigned(std::max(1,c.D/2))},2)/2);h.si.resize(h.co.size());
   std::mt19937 rng(c.seed);std::uniform_real_distribution<float> random(-0.7f,0.7f);
   for(auto* v:{&h.q,&h.k,&h.v,&h.kp,&h.vp})for(auto& x:*v)x=__float2half(random(rng));
   for(int p=0;p<c.max_position;++p)for(int j=0;j<c.D/2;++j){const float angle=float(p)/std::pow(10000.0f,float(2*j)/c.D);
-    h.co[size_t(p)*c.D/2+j]=__float2half(std::cos(angle));h.si[size_t(p)*c.D/2+j]=__float2half(std::sin(angle));}
+    h.co[size_t(p)*(c.D/2)+j]=__float2half(std::cos(angle));h.si[size_t(p)*(c.D/2)+j]=__float2half(std::sin(angle));}
   h.table.assign(size_t(c.B)*c.M,-999);
   std::vector<int> order(c.P);for(int i=0;i<c.P;++i)order[i]=i;
   if(c.map!="ordered")std::shuffle(order.begin(),order.end(),rng);
@@ -320,7 +341,7 @@ static Host prepare(const Case& c) {
       const bool query=head<c.H;const int hh=query?head:head-c.H;
       auto& in=query?h.q:h.k;const size_t src=(size_t(t)*(query?c.H:c.G)+hh)*c.D;
       __half x=in[src+channel],y=in[src+channel+c.D/2];
-      if(c.rotary){const size_t a=size_t(p)*c.D/2+channel;
+      if(c.rotary){const size_t a=size_t(p)*(c.D/2)+channel;
         const float co=__half2float(h.co[a]),si=__half2float(h.si[a]);
         const float fx=__half2float(x),fy=__half2float(y);
         x=rotate_component(fx,fy,co,si,false);y=rotate_component(fx,fy,co,si,true);}
@@ -328,6 +349,12 @@ static Host prepare(const Case& c) {
       out[dst+channel]=x;out[dst+channel+c.D/2]=y;
       if(!query){h.expected_v[dst+channel]=h.v[src+channel];h.expected_v[dst+channel+c.D/2]=h.v[src+channel+c.D/2];}
     }
+  }
+  // Odd head sizes have one unpaired element; no rotary is requested there.
+  if(c.D&1)for(int b=0;b<c.B;++b)for(int j=0;j<c.q[b];++j)for(int head=0;head<c.G;++head){
+    const size_t from=(size_t(h.cum[b]+j)*c.G+head)*c.D+c.D-1;
+    const size_t to=offset(c,h.table,b,c.past[b]+j,head,c.D-1);
+    h.expected_k[to]=h.k[from];h.expected_v[to]=h.v[from];
   }
   h.q_rotated=qr;
   const float scale=c.scale==0?1.0f/std::sqrt(float(c.D)):c.scale;
@@ -426,10 +453,11 @@ static CaseResult run_case(const Case& c,const timing::RankRow* rank_row=nullptr
     throw std::invalid_argument("compiled Page uses upstream MRoPE fusion; FP16 embedded RoPE is native-only");
 #endif
   Host h=prepare(c);
+  const bool generic=c.error=="none"&&!gqa_paged_fast_geometry(h.desc);
   if(runtime) h.desc.phase=*std::max_element(c.q.begin(),c.q.end())<=1
       ?HIP_PAGED_ATTENTION_DECODE:HIP_PAGED_ATTENTION_PREFILL;
 CaseResult result;result.config=kDecode?"fixed:gqa-scalar splits=16":c.D==256?"fixed:gqa-v8x BKV=16 ND=2 HB=1":"fixed:gqa-v6x MT=1 BKV=32 HB=1 QW=2";
-  GqaPagedConfig selected=gqa_paged_default(h.desc);std::string source="fixed:default";
+  GqaPagedConfig selected=case_default_config(h.desc);std::string source=generic?"fallback:main-generic":"fixed:default";
   const char* pin=std::getenv("HIPDNN_PAGED_ATTENTION_CFG");
   if(public_entry()&&pin&&*pin)throw std::invalid_argument("public entry conflicts with config pin");
   if(pin&&pin[0]){if(rank_row)throw std::invalid_argument("UT rank: conflicting Page config pin");selected=requested_config(h.desc,pin);source="fixed:pin";}
@@ -452,8 +480,8 @@ CaseResult result;result.config=kDecode?"fixed:gqa-scalar splits=16":c.D==256?"f
   {
     hipdnn_ep_test::GpuExecutionScope admission([]{check(hipDeviceSynchronize());});
     {
-      if(public_entry()){selected=gqa_paged_default(h.desc);source="public:default";}
-      else if(c.error=="none"&&!rank_row&&!(pin&&pin[0])) {
+      if(public_entry()){selected=case_default_config(h.desc);source=generic?"fallback:main-generic":"public:default";}
+      else if(!generic&&c.error=="none"&&!rank_row&&!(pin&&pin[0])) {
         const char* mode=std::getenv("HIPDNN_PAGED_ATTENTION_AUTOTUNE_MODE");
         if(mode&&std::string(mode)=="online"){online=true;source="autotune:production-prepare";}
         else {auto resolution=hipdnn_ep::resolvePagedAttention(h.desc,shape);selected=resolution.config;source=resolution.source;online=source.rfind("fallback:",0)==0;}
@@ -505,7 +533,7 @@ CaseResult result;result.config=kDecode?"fixed:gqa-scalar splits=16":c.D==256?"f
       for(size_t i=0;i<want.size();++i){uint16_t got,expected;std::memcpy(&got,raw.data()+16+2*i,2);std::memcpy(&expected,want.data()+i,2);
         if(got!=expected){std::printf("STORAGE_MISMATCH %s index=%zu got=0x%04x expected=0x%04x\n",name,i,unsigned(got),unsigned(expected));
           for(int b=0;b<c.B;++b)for(int j=0;j<c.q[b];++j)for(int head=0;head<c.G;++head){const int pos=c.past[b]+j;const size_t start=offset(c,h.table,b,pos,head,0);
-            if(i>=start&&i<start+size_t(c.D)){const int channel=int(i-start),paired=channel%c.D%(c.D/2);const size_t src=(size_t(h.cum[b]+j)*c.G+head)*c.D;const size_t angle=size_t(pos)*(c.D/2)+paired;
+            if(i>=start&&i<start+size_t(c.D)){const int channel=int(i-start),paired=c.D>1?channel%c.D%(c.D/2):0;const size_t src=(size_t(h.cum[b]+j)*c.G+head)*c.D;const size_t angle=size_t(pos)*(c.D/2)+paired;
               std::printf("ROTARY_INPUT b=%d j=%d h=%d channel=%d x=%.9g y=%.9g cos=%.9g sin=%.9g\n",b,j,head,channel,__half2float(h.k[src+paired]),__half2float(h.k[src+paired+c.D/2]),__half2float(h.co[angle]),__half2float(h.si[angle]));}}
           break;}}
     };
@@ -576,7 +604,7 @@ CaseResult result;result.config=kDecode?"fixed:gqa-scalar splits=16":c.D==256?"f
 #ifndef HIPDNN_UT_RANK_PAGED_ADAPTER
           throw std::invalid_argument("UT rank: Page requires RANK=1 build");
 #else
-          timing::RankOptions options;std::vector<GqaPagedConfig> configs{gqa_paged_default(h.desc)};std::set<std::string> seen{config_string(configs[0])};bool have_default=false;
+          timing::RankOptions options;std::vector<GqaPagedConfig> configs{case_default_config(h.desc)};std::set<std::string> seen{config_string(configs[0])};bool have_default=false;
           for(const auto& request:rank_row->configs){if(request=="default"){have_default=true;continue;}auto candidate=requested_config(h.desc,request);if(seen.insert(config_string(candidate)).second)configs.push_back(candidate);}
           if(!have_default)throw std::invalid_argument("UT rank: candidate CSV must include default");
           for(auto cfg:configs)options.configs.push_back(config_string(cfg));options.priority=rank_row->priority;options.sequential_confirm=std::getenv("HIPDNN_UT_RANK_REFERENCE")&&std::string(std::getenv("HIPDNN_UT_RANK_REFERENCE"))=="1";
@@ -656,7 +684,7 @@ static void run_compare(const Case& c){
     if(pos<c.past[b]){dk[dst]=h.kp[src];dv[dst]=h.vp[src];}
     common_k[dst]=h.expected_k[src];common_v[dst]=h.expected_v[src];
   }}
-  const auto shape=describe_case(c);GqaPagedConfig config=gqa_paged_default(h.desc);std::string config_source="fixed:default";
+  const auto shape=describe_case(c);GqaPagedConfig config=case_default_config(h.desc);std::string config_source="fixed:default";
   const char* pin=std::getenv("HIPDNN_PAGED_ATTENTION_CFG");
   if(public_entry()&&pin&&*pin)throw std::invalid_argument("public entry conflicts with config pin");
   if(pin&&*pin){config=requested_config(h.desc,pin);config_source="fixed:pin";}
@@ -673,7 +701,7 @@ static void run_compare(const Case& c){
   {
     hipdnn_ep_test::GpuExecutionScope admission([]{check(hipDeviceSynchronize());});
     {
-      if(public_entry()){config=gqa_paged_default(h.desc);config_source="public:default";}
+      if(public_entry()){config=case_default_config(h.desc);config_source="public:default";}
       else if(!(pin&&*pin)){auto resolution=hipdnn_ep::resolvePagedAttention(h.desc,shape);config=resolution.config;config_source=resolution.source;
         // Comparison's no-table baseline is explicit, rather than an online
         // retune that would obscure the default configuration comparison.
@@ -857,7 +885,18 @@ static void run_compare(const Case& c){
 #endif
 
 int main(int argc,char** argv){
-  try {bool single=false,list_cases=false;int coverage=3;Case c=parse_single(argc,argv,single,coverage,list_cases);if(single)validate_case(c);
+  try {
+    // Empty requests do not force generic Page into GQA split-index limits.
+    hip_paged_attention_f16_desc probe{};probe.batch=10000000;probe.tokens=1;
+    probe.num_heads=4;probe.kv_num_heads=1;probe.head_dim=128;probe.num_pages=1;
+    probe.page_size=32;probe.table_columns=1;probe.phase=HIP_PAGED_ATTENTION_DECODE;
+    probe.local_window_size=-1;size_t probe_bytes=0;
+    if(hip_paged_attention_f16_workspace_size(&probe,&probe_bytes)||!probe_bytes)
+      throw std::runtime_error("generic workspace rejected an upstream-legal sparse batch");
+    probe.batch=INT32_MAX;probe.table_columns=2;
+    if(!hip_paged_attention_f16_workspace_size(&probe,&probe_bytes))
+      throw std::runtime_error("generic workspace accepted overflowing table indexing");
+bool single=false,list_cases=false;int coverage=3;Case c=parse_single(argc,argv,single,coverage,list_cases);if(single)validate_case(c);
     if(c.compare){
 #ifdef HIPDNN_UT_COMPARE_ORIGINAL_GQA
       if(!single)throw std::invalid_argument("compare requires custom case");run_compare(c);return 0;

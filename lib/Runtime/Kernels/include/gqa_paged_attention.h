@@ -59,6 +59,20 @@ struct GqaPagedArgs {
 // Configurations describe final launches; native IDs never enter the ABI.
 using GqaPagedConfig = hip_paged_attention_f16_config_v2;
 constexpr int kPagedDecodeSplits = 64;
+// Geometry covered by the shared optimized attention math. Other upstream
+// Page geometries use the retained generic kernel inside the Page entry.
+inline bool gqa_paged_fast_geometry(const hip_paged_attention_f16_desc &d) {
+  if(d.batch<=0||d.num_heads<=0||d.tokens<0)return false;
+  if(uint64_t(d.batch)*d.num_heads>uint64_t(INT32_MAX)/kPagedDecodeSplits)return false;
+  const uint64_t rows=(uint64_t(d.tokens)+15)/16+uint64_t(d.batch)-1;
+  if(rows*uint64_t(d.num_heads)>uint64_t(INT32_MAX))return false;
+  if(d.head_dim!=64&&d.head_dim!=96&&d.head_dim!=128&&d.head_dim!=256)return false;
+  if(d.phase==HIP_PAGED_ATTENTION_PREFILL)return true;
+  if(d.kv_num_heads<=0)return false;
+  const int hpg=d.num_heads/d.kv_num_heads;
+  return hpg==1||hpg==2||hpg==3||hpg==4||hpg==5||hpg==6||hpg==8||hpg==16||(hpg==9&&d.head_dim==128);
+}
+
 // Native host drivers link these helpers from the production kernel library.
 HIP_KERNEL_API GqaPagedConfig gqa_paged_default(const hip_paged_attention_f16_desc&);
 HIP_KERNEL_API GqaPagedConfig gqa_paged_legacy(const hip_paged_attention_f16_desc&, hip_paged_attention_f16_config);

@@ -254,3 +254,13 @@ deployment with a `RANK=0 MODE=lookup LUT_FB=<private.fb>` build and expect
 entry retains production online preparation and caches the selected geometry.
 Online mode deliberately bypasses the offline table. No default table is installed
 by the refresh command.
+
+### Upstream generic compatibility
+
+The ordinary entry retains main's generic fallback for head sizes 1 through
+512 and valid head ratios outside the shared GQA fast geometry. These fallback
+cases use upstream options: separate FP16 Q/K/V, no embedded rotary, full
+history, and power-of-two pages of at least 16 tokens. They have one all-zero
+configuration; `default`, `id=0`, and custom input remain available without
+inventing an autotune choice. Coverage includes D1/D31/D32/D257/D512 and ragged
+multi-batch Hq/Hkv=7/17. Optimized cases retain their existing LUT/tuning path.

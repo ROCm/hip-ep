@@ -4799,12 +4799,6 @@ void PagedAttentionOp::getEffects(
 }
 
 LogicalResult PagedAttentionOp::verify() {
-  if (!getKey() && !getValue())
-    return emitOpError("requires separate Q/K/V; packed QKV is unsupported");
-  if (getDoRotary() != 0 || getRotaryInterleaved() != 0)
-    return emitOpError(
-        "embedded rotary is unsupported; use separate upstream MRoPE");
-
   if (static_cast<bool>(getKey()) != static_cast<bool>(getValue())) {
     return emitOpError("key and value must be both given or both absent");
   }
@@ -4860,8 +4854,6 @@ LogicalResult PagedAttentionOp::verify() {
            << (packed ? "num_heads + 2 * kv_num_heads" : "num_heads");
   }
   const int64_t headSize = queryType.getDimSize(1) / queryHeads;
-  if (headSize != 64 && headSize != 96 && headSize != 128 && headSize != 256)
-    return emitOpError("unsupported Page head size");
   const int64_t tokens = queryType.getDimSize(0);
 
   auto check = [&](Value v, StringRef name, Type expectedElem,

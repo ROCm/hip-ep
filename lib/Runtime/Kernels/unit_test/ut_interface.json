@@ -2539,7 +2539,7 @@
             "required": false,
             "exe_default": 128,
             "make_default": 128,
-            "description": "64/96/128/256; unsupported geometry can be tested with error=geometry."
+            "description": "1..512. Eligible GQA geometry uses the optimized path; other geometry uses the generic fallback with rotary=0, full history and power-of-two pages >=16."
           },
           {
             "name": "num_pages",
@@ -2940,7 +2940,7 @@
             "required": false,
             "exe_default": 128,
             "make_default": 128,
-            "description": "64/96/128/256; unsupported geometry can be tested with error=geometry."
+            "description": "1..512. Eligible GQA geometry uses the optimized path; other geometry uses the generic fallback with rotary=0, full history and power-of-two pages >=16."
           },
           {
             "name": "num_pages",
