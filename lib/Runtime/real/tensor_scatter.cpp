@@ -20,8 +20,7 @@ int wrap_tensor_scatter(RuntimeState *state, void *past, void *update,
                         void *write_indices, void *output, int64_t elem_bytes,
                         int64_t batch, int64_t outer, int64_t max_seq,
                         int64_t seq, int64_t inner, int64_t circular,
-                        int64_t write_indices_len, int64_t update_batch,
-                        int64_t update_outer, int64_t update_inner) {
+                        int64_t shape_mismatch) {
   OP_PROFILE(
       "tensor_scatter",
       [&] {
@@ -46,15 +45,21 @@ int wrap_tensor_scatter(RuntimeState *state, void *past, void *update,
     fprintf(stderr, "[REAL] wrap_tensor_scatter: invalid arguments\n");
     return finish(-1);
   }
-  // The verifier checks these only when both sides are static.
-  if (update_batch != batch || update_outer != outer || update_inner != inner ||
-      (write_indices_len >= 0 && write_indices_len != batch)) {
+  if (shape_mismatch) {
     fprintf(stderr,
-            "[REAL] wrap_tensor_scatter: update [%lld, %lld, -, %lld] or "
-            "write_indices [%lld] does not match past [%lld, %lld, -, %lld]\n",
-            (long long)update_batch, (long long)update_outer,
-            (long long)update_inner, (long long)write_indices_len,
-            (long long)batch, (long long)outer, (long long)inner);
+            "[REAL] wrap_tensor_scatter: output, update or write_indices does "
+            "not match past [%lld, %lld, %lld, %lld]\n",
+            (long long)batch, (long long)outer, (long long)max_seq,
+            (long long)inner);
+    return finish(-1);
+  }
+  // Also in circular mode: more rows than the cache would write some cache
+  // rows twice, in no defined order. An empty cache takes no rows at all.
+  if (seq > max_seq) {
+    fprintf(stderr,
+            "[REAL] wrap_tensor_scatter: %lld update rows exceed the %lld-row "
+            "cache\n",
+            (long long)seq, (long long)max_seq);
     return finish(-1);
   }
   const size_t total_bytes = static_cast<size_t>(batch) * outer * max_seq *
@@ -63,15 +68,6 @@ int wrap_tensor_scatter(RuntimeState *state, void *past, void *update,
     return 0;
   if (!past || !output) {
     fprintf(stderr, "[REAL] wrap_tensor_scatter: null past or output\n");
-    return finish(-1);
-  }
-  // Also in circular mode: more rows than the cache would write some cache
-  // rows twice, in no defined order.
-  if (seq > max_seq) {
-    fprintf(stderr,
-            "[REAL] wrap_tensor_scatter: %lld update rows exceed the %lld-row "
-            "cache\n",
-            (long long)seq, (long long)max_seq);
     return finish(-1);
   }
   if (seq > 0) {
