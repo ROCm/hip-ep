@@ -15,7 +15,6 @@ namespace mlir::hip {
 struct ConversionState {
   unsigned nextName = 0;
   llvm::StringSet<> names;
-  bool requireFullConversion = false;
 };
 
 class XIRConversionPattern : public mlir::RewritePattern {

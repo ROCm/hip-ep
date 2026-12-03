@@ -95,16 +95,8 @@ class ConversionTests(unittest.TestCase):
         self.assertEqual(verified.returncode, 0, verified.stderr)
         return result.stdout
 
-    def reject(self, text, diagnostic):
-        result = subprocess.run(
-            [str(TOOL), "--convert-hip-to-xir=require-full-conversion=true"],
-            input=text,
-            text=True,
-            capture_output=True,
-            timeout=30,
-        )
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn(diagnostic, result.stderr)
+    def preserve(self, text, expected):
+        self.assertIn(expected, self.partial(text))
 
     def test_broadcast_add(self):
         self.assertIn("xir.add", self.convert(binary()))
@@ -175,10 +167,10 @@ class ConversionTests(unittest.TestCase):
         text = text.replace("axis = 1 : i64", "axis = -2 : i64")
         self.assertIn("axis = 0 : si64", self.convert(text))
 
-    def test_reject_per_axis_scale_length(self):
+    def test_preserve_unsupported_per_axis_scale_length(self):
         text = quantization().replace("tensor<f32>", "tensor<2xf32>")
         text = text.replace("tensor<ui8>", "tensor<2xui8>")
-        self.reject(text, "per-axis scale length")
+        self.preserve(text, '"hip.quantize_linear"')
 
     def test_transpose_concat(self):
         text = module(
@@ -208,10 +200,10 @@ class ConversionTests(unittest.TestCase):
         self.assertEqual(output.count("xir.add"), 2)
         self.assertIn("@second_graph", output)
 
-    def test_reject_initialized_destination(self):
-        self.reject(
+    def test_preserve_initialized_destination(self):
+        self.preserve(
             binary().replace("outs(%init :", "outs(%left :", 1),
-            "matching tensor.empty destination",
+            '"hip.add"',
         )
 
     def test_insert_slice_concat(self):
@@ -225,12 +217,12 @@ class ConversionTests(unittest.TestCase):
     return %result : tensor<1x6x3xf32>""",
         )
         self.assertIn("xir.concat", self.convert(text))
-        self.reject(
+        self.preserve(
             text.replace("%first[0, 2, 0]", "%first[0, 1, 0]"),
-            "non-overlapping full slices",
+            '"tensor.insert_slice"',
         )
 
-    def test_reject_partial_insert_slice(self):
+    def test_preserve_incomplete_insert_slice(self):
         text = module(
             "%input: tensor<2xf32>",
             "tensor<3xf32>",
@@ -239,7 +231,7 @@ class ConversionTests(unittest.TestCase):
     %result = tensor.insert_slice %input into %init[0] [2] [1] : tensor<2xf32> into tensor<3xf32>
     return %result : tensor<3xf32>""",
         )
-        self.reject(text, "initialize the entire destination")
+        self.preserve(text, '"tensor.insert_slice"')
 
     def test_full_insert_slice(self):
         text = module(
@@ -252,50 +244,50 @@ class ConversionTests(unittest.TestCase):
         )
         self.assertNotIn("insert_slice", self.convert(text))
 
-    def test_reject_grouped_convolution(self):
+    def test_preserve_grouped_convolution(self):
         text = convolution(
             "1x4x3x3", "4x2x1x1", "1x4x3x3", 2, "1, 1", "1, 1", "0, 0, 0, 0", "1, 1"
         )
-        self.reject(text, "group=1 or depthwise")
+        self.preserve(text, '"hip.conv"')
 
-    def test_reject_wrong_conv_shape(self):
-        self.reject(convolution(result_shape="1x3x4x5"), "output spatial shape")
+    def test_preserve_unsupported_conv_shape(self):
+        self.preserve(convolution(result_shape="1x3x4x5"), '"hip.conv"')
 
-    def test_reject_zero_stride(self):
-        self.reject(convolution(strides="0, 1"), "invalid kernel, stride")
+    def test_preserve_zero_stride(self):
+        self.preserve(convolution(strides="0, 1"), '"hip.conv"')
 
-    def test_reject_unknown_attributes(self):
+    def test_preserve_unsupported_attribute(self):
         text = convolution().replace(
             "group = 1 : i64", 'group = 1 : i64, activation = "tanh"'
         )
-        self.reject(text, "unsupported attribute 'activation'")
+        self.preserve(text, '"hip.conv"')
 
-    def test_reject_dynamic_shape(self):
+    def test_preserve_dynamic_shape(self):
         text = module(
             "%input: tensor<?x3xf32>",
             "tensor<?x3xf32>",
             "return %input : tensor<?x3xf32>",
         )
-        self.reject(text, "static, unencoded ranked tensors")
+        self.preserve(text, "tensor<?x3xf32>")
 
-    def test_reject_memref(self):
+    def test_preserve_memref(self):
         text = module(
             "%input: memref<2x3xf32>",
             "memref<2x3xf32>",
             "return %input : memref<2x3xf32>",
         )
-        self.reject(text, "static, unencoded ranked tensors")
+        self.preserve(text, "memref<2x3xf32>")
 
-    def test_reject_precision(self):
-        self.reject(quantization(precision=1), "nondefault precision/saturation")
+    def test_preserve_unsupported_precision(self):
+        self.preserve(quantization(precision=1), '"hip.quantize_linear"')
 
-    def test_reject_packed_quantization(self):
-        self.reject(quantization(extra=", packed_int4"), "blocked/packed quantization")
+    def test_preserve_packed_quantization(self):
+        self.preserve(quantization(extra=", packed_int4"), '"hip.quantize_linear"')
 
-    def test_reject_zero_scale(self):
-        self.reject(quantization(scale="0.0"), "positive finite constant scale")
+    def test_preserve_zero_scale(self):
+        self.preserve(quantization(scale="0.0"), '"hip.quantize_linear"')
 
-    def test_reject_external_constant(self):
+    def test_preserve_external_constant(self):
         text = module(
             "%input: tensor<2xf32>",
             "tensor<2xf32>",
@@ -303,9 +295,9 @@ class ConversionTests(unittest.TestCase):
     %result = hip.constant {location = "weights.bin", offset = 0 : i64, size = 8 : i64} : tensor<2xf32>
     return %result : tensor<2xf32>""",
         )
-        self.reject(text, "inline dense constants")
+        self.preserve(text, '"hip.constant"')
 
-    def test_reject_uninitialized_return(self):
+    def test_preserve_uninitialized_return(self):
         text = module(
             "%input: tensor<2xf32>",
             "tensor<2xf32>",
@@ -313,10 +305,10 @@ class ConversionTests(unittest.TestCase):
     %result = tensor.empty() : tensor<2xf32>
     return %result : tensor<2xf32>""",
         )
-        self.reject(text, "only initialize DPS destinations")
+        self.preserve(text, '"tensor.empty"')
 
-    def test_reject_unsupported_operation(self):
-        self.reject(binary("min"), "unsupported HipToXIR operation: hip.min")
+    def test_preserve_min(self):
+        self.preserve(binary("min"), '"hip.min"')
 
     def partial(self, text):
         result = subprocess.run(
@@ -409,18 +401,6 @@ class ConversionTests(unittest.TestCase):
         self.assertIn('"hip.quantize_linear"', output)
         self.assertIn('"xir.dequantize_linear"', output)
         self.assertIn("!hip.context", output)
-
-    def test_strict_supported_conversion(self):
-        result = subprocess.run(
-            [str(TOOL), "--convert-hip-to-xir=require-full-conversion=true"],
-            input=binary(),
-            text=True,
-            capture_output=True,
-            timeout=30,
-        )
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("xir.add", result.stdout)
-        self.assertNotIn("hip.", result.stdout)
 
     def test_partial_still_rejects_invalid_ir(self):
         text = binary().replace(

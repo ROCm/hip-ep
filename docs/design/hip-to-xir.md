@@ -56,13 +56,11 @@ the tool does not import ONNX or perform frontend graph cleanup.
   `tensor.empty` destination, with no regions and one result.
 - Converted constants are inline dense tensor attributes, not external
   buffers/pointers.
-- By default, unsupported operations and unsupported variants of known
+- Unsupported operations and unsupported variants of known
   operations remain unchanged, without conversion error diagnostics. This
   includes unsupported attributes, types, shapes, and partial insert-slice
   initialization. Supported consumers can still convert across a HIP/XIR
   boundary; an unsupported producer does not block the rest of the graph.
-- `--convert-hip-to-xir=require-full-conversion=true` retains the original
-  strict contract and fails if any operation cannot be converted.
 
 The pass operates on a cloned module and verifies the converted module before
 replacing the original body. Output may contain both XIR and original HIP
@@ -174,7 +172,7 @@ The synthetic conversion contract suite covers accepted conversions and rejectio
 including broadcast, convolution attributes/layouts, Q/DQ parameters,
 insert-slice initialization, unsupported operations, and constant storage.
 It also checks mixed HIP/XIR dataflow, preservation of live HIP context and
-unsupported variants without error diagnostics, and explicit strict mode.
+unsupported variants without error diagnostics, and invalid-IR rejection.
 Every successful output is parsed and verified in a fresh tool invocation.
 These are structural tests, not numerical correctness or performance tests.
 

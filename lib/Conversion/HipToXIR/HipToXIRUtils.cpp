@@ -7,9 +7,8 @@ using namespace mlir;
 LogicalResult
 XIRConversionPattern::matchAndRewrite(Operation *operation,
                                       PatternRewriter &rewriter) const {
-  ScopedDiagnosticHandler diagnostics(
-      operation->getContext(),
-      [&](Diagnostic &) { return success(!state.requireFullConversion); });
+  ScopedDiagnosticHandler diagnostics(operation->getContext(),
+                                      [](Diagnostic &) { return success(); });
   if (operation->getNumRegions() || operation->getNumResults() != 1)
     return rewriter.notifyMatchFailure(
         operation, "requires one region-free tensor result");
