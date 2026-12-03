@@ -305,3 +305,80 @@ class TestPool:
         floor = np.array(-np.finfo(np.float32).max, dtype=np.float32).astype(dtype)
         expected[0][0, 0, 0, 0:2] = floor
         np.testing.assert_array_equal(actual[0], expected[0])
+
+
+def _make_pool_chain_model(input_shape, dtype, attrs1, attrs2):
+    """MaxPool(attrs2) of MaxPool(attrs1)."""
+    tp = np_to_onnx_type(dtype)
+    mid_shape = _pool_output_shape(input_shape, attrs1)
+    out_shape = _pool_output_shape(mid_shape, attrs2)
+    nodes = [
+        helper.make_node("MaxPool", ["X"], ["M"], **attrs1),
+        helper.make_node("MaxPool", ["M"], ["Y"], **attrs2),
+    ]
+    return make_model_from_nodes(
+        nodes,
+        [helper.make_tensor_value_info("X", tp, list(input_shape))],
+        [helper.make_tensor_value_info("Y", tp, out_shape)],
+        opset=19,
+    )
+
+
+CHAIN_CASES = [
+    # 2x2 / 2 twice: one 4x4 / 4 pool.
+    pytest.param(
+        [1, 8, 32, 64],
+        dict(kernel_shape=[2, 2], strides=[2, 2]),
+        dict(kernel_shape=[2, 2], strides=[2, 2]),
+        id="2x2s2_twice",
+    ),
+    # Overlapping inner windows: one 5x5 / 4 pool; 35 leaves a remainder.
+    pytest.param(
+        [2, 4, 35, 33],
+        dict(kernel_shape=[3, 3], strides=[2, 2]),
+        dict(kernel_shape=[2, 2], strides=[2, 2]),
+        id="3x3s2_then_2x2s2",
+    ),
+    # Stride 1 with padding in 1-D: one window of 5 with pads of 2.
+    pytest.param(
+        [2, 4, 50],
+        dict(kernel_shape=[3], pads=[1, 1]),
+        dict(kernel_shape=[3], pads=[1, 1]),
+        id="same_1d",
+    ),
+    # Asymmetric pads in 1-D.
+    pytest.param(
+        [1, 3, 41],
+        dict(kernel_shape=[4], pads=[2, 1]),
+        dict(kernel_shape=[2], pads=[0, 1]),
+        id="asymmetric_pads_1d",
+    ),
+    # Stays two pools: stride-1 3x3 windows only grow, and padding with a
+    # stride does not compose.
+    pytest.param(
+        [1, 4, 20, 20],
+        dict(kernel_shape=[3, 3], pads=[1, 1, 1, 1]),
+        dict(kernel_shape=[3, 3], pads=[1, 1, 1, 1]),
+        id="same_2d_kept",
+    ),
+    pytest.param(
+        [1, 4, 16, 16],
+        dict(kernel_shape=[3, 3], strides=[2, 2], pads=[1, 1, 1, 1]),
+        dict(kernel_shape=[3, 3], strides=[2, 2], pads=[1, 1, 1, 1]),
+        id="padded_strided_kept",
+    ),
+]
+
+
+class TestMaxPoolChain:
+    """A max pool of a max pool, which the compiler merges into one pool
+    when the windows compose and the merged window reads no more input.
+    Max is exact, so the results match exactly."""
+
+    @pytest.mark.parametrize("dtype", [np.float32, np.float16], ids=["fp32", "fp16"])
+    @pytest.mark.parametrize("shape,attrs1,attrs2", CHAIN_CASES)
+    def test_chain(self, model_runner, dtype, shape, attrs1, attrs2):
+        model = _make_pool_chain_model(shape, dtype, attrs1, attrs2)
+        x = np.random.default_rng(65).uniform(-3, 3, shape).astype(dtype)
+        actual, expected = model_runner.run_sample(model, [x])
+        compare_outputs(actual, expected, atol=0, rtol=0)

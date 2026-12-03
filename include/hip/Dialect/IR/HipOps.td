@@ -6361,7 +6361,11 @@ def Hip_PoolOp : Hip_DpsOp_AutoReify<"pool"> {
     of the H * W input elements, as ONNX Runtime and PyTorch define such a
     pool. That includes a kernel larger than the input, which only
     `ceil_mode` allows: the window positions past the input are not pad
-    cells, so neither divisor counts them.
+    cells, so neither divisor counts them. It also merges a MAX pool of a
+    MAX pool whose result has no other reader into one MAX pool when the
+    windows compose on every spatial axis (no padding and an inner stride
+    no larger than its kernel, or stride 1 in both) and the merged window
+    reads no more input than the two pools.
 
     Only MAX may produce a second output `Indices` of element type i64
     holding the flattened input index of each selected element (per the ONNX

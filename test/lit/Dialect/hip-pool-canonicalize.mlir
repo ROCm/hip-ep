@@ -6,7 +6,8 @@
 // What this file tests
 // --------------------
 // `PoolOp::getCanonicalizationPatterns`: an average hip.pool whose one window
-// covers the whole input becomes hip.reduce_mean over the spatial dims. See
+// covers the whole input becomes hip.reduce_mean over the spatial dims, and a
+// max pool of a max pool becomes one max pool (the cases at the end). See
 // lib/Dialect/IR/HipPoolCanonicalize.cpp.
 //
 // A global average pool (squeeze-and-excitation, a classifier head) is often
@@ -174,4 +175,154 @@ module {
   // CHECK-LABEL: func.func @dilated
   // CHECK: hip.pool
   // CHECK-NOT: hip.reduce_mean
+
+  // --------------------------------------------------------------------------
+  // Max pool of a max pool.
+  // --------------------------------------------------------------------------
+  // 2x2 / 2 twice: one 4x4 / 4 pool on the input, into the outer init.
+  func.func @max_of_max(%ctx: !hip.context, %x: tensor<1x8x32x32xf16>)
+      -> tensor<1x8x8x8xf16> {
+    %i0 = tensor.empty() : tensor<1x8x16x16xf16>
+    %p = hip.pool(%ctx) ins(%x : tensor<1x8x32x32xf16>) outs(%i0 : tensor<1x8x16x16xf16>)
+        {pool_mode = 1 : i64, kernel_shape = [2, 2], strides = [2, 2], pads = [0, 0, 0, 0],
+         dilations = [1, 1], ceil_mode = 0 : i64, storage_order = 0 : i64}
+        : tensor<1x8x16x16xf16>
+    %i1 = tensor.empty() : tensor<1x8x8x8xf16>
+    %y = hip.pool(%ctx) ins(%p : tensor<1x8x16x16xf16>) outs(%i1 : tensor<1x8x8x8xf16>)
+        {pool_mode = 1 : i64, kernel_shape = [2, 2], strides = [2, 2], pads = [0, 0, 0, 0],
+         dilations = [1, 1], ceil_mode = 0 : i64, storage_order = 0 : i64}
+        : tensor<1x8x8x8xf16>
+    return %y : tensor<1x8x8x8xf16>
+  }
+
+  // CHECK-LABEL: func.func @max_of_max
+  // CHECK-SAME: %[[X:[^:]*]]: tensor<1x8x32x32xf16>
+  // CHECK: %[[Y:.*]] = hip.pool(%{{.*}}) ins(%[[X]] : tensor<1x8x32x32xf16>) outs(%{{.*}} : tensor<1x8x8x8xf16>)
+  // CHECK-SAME: kernel_shape = [4, 4]
+  // CHECK-SAME: pads = [0, 0, 0, 0]
+  // CHECK-SAME: strides = [4, 4]
+  // CHECK-NOT: hip.pool
+  // CHECK: return %[[Y]]
+
+  // An overlapping 3x3 / 2 inner pool: kernel 3 + (2 - 1) * 2 = 5, stride 4.
+  func.func @overlapping_inner(%ctx: !hip.context, %x: tensor<1x4x33x33xf32>)
+      -> tensor<1x4x8x8xf32> {
+    %i0 = tensor.empty() : tensor<1x4x16x16xf32>
+    %p = hip.pool(%ctx) ins(%x : tensor<1x4x33x33xf32>) outs(%i0 : tensor<1x4x16x16xf32>)
+        {pool_mode = 1 : i64, kernel_shape = [3, 3], strides = [2, 2], pads = [0, 0, 0, 0],
+         dilations = [1, 1], ceil_mode = 0 : i64, storage_order = 0 : i64}
+        : tensor<1x4x16x16xf32>
+    %i1 = tensor.empty() : tensor<1x4x8x8xf32>
+    %y = hip.pool(%ctx) ins(%p : tensor<1x4x16x16xf32>) outs(%i1 : tensor<1x4x8x8xf32>)
+        {pool_mode = 1 : i64, kernel_shape = [2, 2], strides = [2, 2], pads = [0, 0, 0, 0],
+         dilations = [1, 1], ceil_mode = 0 : i64, storage_order = 0 : i64}
+        : tensor<1x4x8x8xf32>
+    return %y : tensor<1x4x8x8xf32>
+  }
+
+  // CHECK-LABEL: func.func @overlapping_inner
+  // CHECK: hip.pool(%{{.*}}) ins(%{{.*}} : tensor<1x4x33x33xf32>) outs(%{{.*}} : tensor<1x4x8x8xf32>)
+  // CHECK-SAME: kernel_shape = [5, 5]
+  // CHECK-SAME: strides = [4, 4]
+  // CHECK-NOT: hip.pool
+
+  // Stride 1 with padding, 1-D: kernels 3 and 3 with pads 1 become kernel 5
+  // with pads 2.
+  func.func @same_1d(%ctx: !hip.context, %x: tensor<2x4x20xf32>)
+      -> tensor<2x4x20xf32> {
+    %i0 = tensor.empty() : tensor<2x4x20xf32>
+    %p = hip.pool(%ctx) ins(%x : tensor<2x4x20xf32>) outs(%i0 : tensor<2x4x20xf32>)
+        {pool_mode = 1 : i64, kernel_shape = [3], strides = [1], pads = [1, 1],
+         dilations = [1], ceil_mode = 0 : i64, storage_order = 0 : i64}
+        : tensor<2x4x20xf32>
+    %i1 = tensor.empty() : tensor<2x4x20xf32>
+    %y = hip.pool(%ctx) ins(%p : tensor<2x4x20xf32>) outs(%i1 : tensor<2x4x20xf32>)
+        {pool_mode = 1 : i64, kernel_shape = [3], strides = [1], pads = [1, 1],
+         dilations = [1], ceil_mode = 0 : i64, storage_order = 0 : i64}
+        : tensor<2x4x20xf32>
+    return %y : tensor<2x4x20xf32>
+  }
+
+  // CHECK-LABEL: func.func @same_1d
+  // CHECK: hip.pool(%{{.*}}) ins(%{{.*}} : tensor<2x4x20xf32>)
+  // CHECK-SAME: kernel_shape = [5]
+  // CHECK-SAME: pads = [2, 2]
+  // CHECK-NOT: hip.pool
+
+  // KEEP: two 3x3 stride-1 pools; the 5x5 window would read 25 elements per
+  // output against 9 + 9 and the intermediate (an SPPF-style chain).
+  func.func @same_2d_kept(%ctx: !hip.context, %x: tensor<1x4x20x20xf32>)
+      -> tensor<1x4x20x20xf32> {
+    %i0 = tensor.empty() : tensor<1x4x20x20xf32>
+    %p = hip.pool(%ctx) ins(%x : tensor<1x4x20x20xf32>) outs(%i0 : tensor<1x4x20x20xf32>)
+        {pool_mode = 1 : i64, kernel_shape = [3, 3], strides = [1, 1], pads = [1, 1, 1, 1],
+         dilations = [1, 1], ceil_mode = 0 : i64, storage_order = 0 : i64}
+        : tensor<1x4x20x20xf32>
+    %i1 = tensor.empty() : tensor<1x4x20x20xf32>
+    %y = hip.pool(%ctx) ins(%p : tensor<1x4x20x20xf32>) outs(%i1 : tensor<1x4x20x20xf32>)
+        {pool_mode = 1 : i64, kernel_shape = [3, 3], strides = [1, 1], pads = [1, 1, 1, 1],
+         dilations = [1, 1], ceil_mode = 0 : i64, storage_order = 0 : i64}
+        : tensor<1x4x20x20xf32>
+    return %y : tensor<1x4x20x20xf32>
+  }
+
+  // CHECK-LABEL: func.func @same_2d_kept
+  // CHECK-COUNT-2: hip.pool
+
+  // KEEP: the inner pool result is also returned.
+  func.func @inner_read_twice(%ctx: !hip.context, %x: tensor<1x8x32x32xf16>)
+      -> (tensor<1x8x8x8xf16>, tensor<1x8x16x16xf16>) {
+    %i0 = tensor.empty() : tensor<1x8x16x16xf16>
+    %p = hip.pool(%ctx) ins(%x : tensor<1x8x32x32xf16>) outs(%i0 : tensor<1x8x16x16xf16>)
+        {pool_mode = 1 : i64, kernel_shape = [2, 2], strides = [2, 2], pads = [0, 0, 0, 0],
+         dilations = [1, 1], ceil_mode = 0 : i64, storage_order = 0 : i64}
+        : tensor<1x8x16x16xf16>
+    %i1 = tensor.empty() : tensor<1x8x8x8xf16>
+    %y = hip.pool(%ctx) ins(%p : tensor<1x8x16x16xf16>) outs(%i1 : tensor<1x8x8x8xf16>)
+        {pool_mode = 1 : i64, kernel_shape = [2, 2], strides = [2, 2], pads = [0, 0, 0, 0],
+         dilations = [1, 1], ceil_mode = 0 : i64, storage_order = 0 : i64}
+        : tensor<1x8x8x8xf16>
+    return %y, %p : tensor<1x8x8x8xf16>, tensor<1x8x16x16xf16>
+  }
+
+  // CHECK-LABEL: func.func @inner_read_twice
+  // CHECK-COUNT-2: hip.pool
+
+  // KEEP: padding with a stride of 2, whose windows do not compose.
+  func.func @padded_strided_kept(%ctx: !hip.context, %x: tensor<1x4x16x16xf32>)
+      -> tensor<1x4x4x4xf32> {
+    %i0 = tensor.empty() : tensor<1x4x8x8xf32>
+    %p = hip.pool(%ctx) ins(%x : tensor<1x4x16x16xf32>) outs(%i0 : tensor<1x4x8x8xf32>)
+        {pool_mode = 1 : i64, kernel_shape = [3, 3], strides = [2, 2], pads = [1, 1, 1, 1],
+         dilations = [1, 1], ceil_mode = 0 : i64, storage_order = 0 : i64}
+        : tensor<1x4x8x8xf32>
+    %i1 = tensor.empty() : tensor<1x4x4x4xf32>
+    %y = hip.pool(%ctx) ins(%p : tensor<1x4x8x8xf32>) outs(%i1 : tensor<1x4x4x4xf32>)
+        {pool_mode = 1 : i64, kernel_shape = [3, 3], strides = [2, 2], pads = [1, 1, 1, 1],
+         dilations = [1, 1], ceil_mode = 0 : i64, storage_order = 0 : i64}
+        : tensor<1x4x4x4xf32>
+    return %y : tensor<1x4x4x4xf32>
+  }
+
+  // CHECK-LABEL: func.func @padded_strided_kept
+  // CHECK-COUNT-2: hip.pool
+
+  // KEEP: a 1x1 / 2 inner pool skips input that a merged window would read.
+  func.func @skipping_inner_kept(%ctx: !hip.context, %x: tensor<1x4x16x16xf32>)
+      -> tensor<1x4x4x4xf32> {
+    %i0 = tensor.empty() : tensor<1x4x8x8xf32>
+    %p = hip.pool(%ctx) ins(%x : tensor<1x4x16x16xf32>) outs(%i0 : tensor<1x4x8x8xf32>)
+        {pool_mode = 1 : i64, kernel_shape = [1, 1], strides = [2, 2], pads = [0, 0, 0, 0],
+         dilations = [1, 1], ceil_mode = 0 : i64, storage_order = 0 : i64}
+        : tensor<1x4x8x8xf32>
+    %i1 = tensor.empty() : tensor<1x4x4x4xf32>
+    %y = hip.pool(%ctx) ins(%p : tensor<1x4x8x8xf32>) outs(%i1 : tensor<1x4x4x4xf32>)
+        {pool_mode = 1 : i64, kernel_shape = [2, 2], strides = [2, 2], pads = [0, 0, 0, 0],
+         dilations = [1, 1], ceil_mode = 0 : i64, storage_order = 0 : i64}
+        : tensor<1x4x4x4xf32>
+    return %y : tensor<1x4x4x4xf32>
+  }
+
+  // CHECK-LABEL: func.func @skipping_inner_kept
+  // CHECK-COUNT-2: hip.pool
 }
