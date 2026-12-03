@@ -93,8 +93,10 @@ none, SiLU, ReLU or LeakyReLU. It matches `Relu(norm)`, `LeakyRelu(norm)`,
 `Add(norm, r)` in either operand order, and `Relu(Add(norm, r))`. The norm, and
 the Add when folded, must have no other user, the norm must not already apply
 an activation, and `r` must have exactly the norm's type (no broadcasting).
-The pattern outranks the plain Relu, LeakyRelu and Add conversions, so the
-consumer never becomes a separate elementwise kernel. A fused
+The conversion folds the LeakyRelu and the Add: its pattern outranks the plain
+LeakyRelu and Add conversions, so the consumer never becomes a separate
+elementwise kernel. A Relu converts to `hip.max(norm, +0)`, which
+`hip-fold-norm-epilogue` folds (see below for where). A fused
 InstanceNormalization becomes `hip.group_norm` with `groups = C`, which needs
 a static C of at least 1.
 
@@ -112,9 +114,17 @@ adds the residual, and the sum before a LeakyRelu slope, so the result is
 that of the separate ops. The statistics still accumulate in fp32.
 
 The fused activation gives the separate op's result on every input. The fused
-ReLU is `hip.max(y, +0)`, which is what `Relu` converts to: a NaN or -0 `y`
-gives +0. `hip.max(+0, y)` returns such a `y`, so `hip-fold-norm-epilogue`
-leaves that operand order alone. `hip.group_norm` holds the LeakyReLU slope as
+ReLU is `hip.max(y, +0)` as the HIP elementwise kernel computes it, which is
+what `Relu` converts to: a NaN or -0 `y` gives +0. `hip.max(+0, y)` returns
+such a `y`, so `hip-fold-norm-epilogue` leaves that operand order alone.
+
+On the rocMLIR path the fusion can outline a `hip.max` into a kernel, where it
+is a maximum that returns a NaN operand. The Relu must then stay in that
+kernel, or a NaN norm would become +0. `hip-fold-norm-epilogue` therefore runs
+twice: in the shared head with `relu=false` (the residual add and the
+LeakyRelu), and first in the tail with `relu`, which on the rocMLIR path is
+after the fusion, so only a `hip.max` that is still a HIP op folds. On the
+library path the tail follows the head directly. `hip.group_norm` holds the LeakyReLU slope as
 an f32, where `hip.leaky_relu` multiplies f64 elements by an f64 slope, so a
 LeakyRelu over f64 elements folds only when its slope is an f32 value; the
 0.01 of a missing `alpha` attribute is not.

@@ -1658,10 +1658,10 @@ struct GroupNormParams {
   float alpha = 0.01f;
 };
 
-/// Activation codes of hip.group_norm.
+/// Activation codes of hip.group_norm. 2 is ReLU, which only
+/// hip-fold-norm-epilogue sets (see NormEpilogueToHip).
 constexpr int64_t kGroupNormActNone = 0;
 constexpr int64_t kGroupNormActSilu = 1;
-constexpr int64_t kGroupNormActRelu = 2;
 constexpr int64_t kGroupNormActLeakyRelu = 3;
 
 float epsilonOf(mlir::Operation *op) {
@@ -1981,10 +1981,15 @@ mlir::LogicalResult matchNormProducer(mlir::Value value, GroupNormParams &p) {
 ///   y = act(scale * (x - mean) * inv_std + bias + residual)
 ///
 /// Roots and what they fold:
-///   Relu(norm)            activation ReLU
-///   LeakyRelu(norm)       activation LeakyReLU(alpha)
-///   Add(norm, r)          residual r (either operand order)
-///   Relu(Add(norm, r))    residual r and activation ReLU
+///   LeakyRelu(norm)            activation LeakyReLU(alpha)
+///   Add(norm, r)               residual r (either operand order)
+///   LeakyRelu(Add(norm, r))    residual r and activation LeakyReLU(alpha)
+///
+/// A Relu is not folded here. It converts to hip.max(norm, +0), which gives
+/// +0 for a NaN norm as a HIP kernel and returns the NaN inside a rocMLIR
+/// kernel. hip-fold-norm-epilogue folds the hip.max that is still a HIP op
+/// once the rocMLIR fusion has taken the ones it outlines, so the norm's
+/// ReLU (+0 for a NaN) only stands for a hip.max with that result.
 ///
 /// The norm (and the Add, when folded) must have no other user, the norm must
 /// not already carry an activation, and r must have exactly the norm's type,
@@ -2002,12 +2007,13 @@ mlir::LogicalResult matchNormProducer(mlir::Value value, GroupNormParams &p) {
 /// Before:
 ///   %n = "onnx.InstanceNormalization"(%x, %s, %b) {epsilon = 1e-5 : f32}
 ///   %a = "onnx.Add"(%n, %r)
-///   %y = "onnx.Relu"(%a)
+///   %y = "onnx.LeakyRelu"(%a) {alpha = 0.2 : f32}
 /// After:
 ///   %y = hip.group_norm(%ctx) ins(%x, %s, %b) residual(%r) outs(%init)
-///          {activation = 2, channels_last = 0, groups = C, epsilon = 1e-5}
+///          {activation = 3, alpha = 0.2, channels_last = 0, groups = C,
+///           epsilon = 1e-5}
 ///
-/// The benefit is above the plain Relu, LeakyRelu and Add conversions so this
+/// The benefit is above the plain LeakyRelu and Add conversions so this
 /// pattern claims the consumer before it becomes a standalone elementwise op.
 struct NormEpilogueToHip : public mlir::RewritePattern {
   NormEpilogueToHip(mlir::MLIRContext *ctx, llvm::StringRef rootName)
@@ -2042,22 +2048,18 @@ struct NormEpilogueToHip : public mlir::RewritePattern {
       if (!norm)
         norm = matchFusableNorm(x, resultType, p);
       if (norm) {
-        if (op->getName().getStringRef() == "onnx.Relu") {
-          p.activation = kGroupNormActRelu;
-        } else {
-          // The slope hip.leaky_relu would get, default included.
-          double slope = 0.01;
-          if (auto attr = op->getAttrOfType<mlir::FloatAttr>("alpha"))
-            slope = attr.getValueAsDouble();
-          std::optional<float> alpha = mlir::hip::GroupNormOp::leakyReluAlpha(
-              resultType.getElementType(), slope);
-          if (!alpha)
-            return rewriter.notifyMatchFailure(
-                op, "f64 slope is not an f32, which is what hip.group_norm "
-                    "holds");
-          p.activation = kGroupNormActLeakyRelu;
-          p.alpha = *alpha;
-        }
+        // The slope hip.leaky_relu would get, default included.
+        double slope = 0.01;
+        if (auto attr = op->getAttrOfType<mlir::FloatAttr>("alpha"))
+          slope = attr.getValueAsDouble();
+        std::optional<float> alpha = mlir::hip::GroupNormOp::leakyReluAlpha(
+            resultType.getElementType(), slope);
+        if (!alpha)
+          return rewriter.notifyMatchFailure(
+              op, "f64 slope is not an f32, which is what hip.group_norm "
+                  "holds");
+        p.activation = kGroupNormActLeakyRelu;
+        p.alpha = *alpha;
       }
     }
     if (!norm)
@@ -2131,7 +2133,7 @@ void populateNormConversionPatterns(RewritePatternSet &patterns,
                SkipSimplifiedLayerNormToHip, SkipLayerNormToHip,
                EmbedLayerNormToHip, LayerNormToHip, InstanceNormToHip,
                BatchNormToHip, GroupNormToHip, GroupNormalizationToHip>(ctx);
-  for (llvm::StringRef root : {"onnx.Relu", "onnx.LeakyRelu", "onnx.Add"})
+  for (llvm::StringRef root : {"onnx.LeakyRelu", "onnx.Add"})
     patterns.add<NormEpilogueToHip>(ctx, root);
 }
 

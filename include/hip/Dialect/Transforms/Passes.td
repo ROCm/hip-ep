@@ -492,10 +492,9 @@ def FoldNormEpiloguePass
   let description = [{
     hip.add(norm, r), in either operand order, over a single-use
     hip.group_norm or hip.instance_norm becomes one hip.group_norm with
-    residual r. hip.max(norm, +0) (a Relu) and hip.leaky_relu over a
-    single-use hip.group_norm become its activation. hip.instance_norm
-    becomes hip.group_norm with groups = C, which needs a static C of at
-    least 1.
+    residual r. hip.max(norm, +0) (a Relu) and hip.leaky_relu over such a
+    norm become its activation. hip.instance_norm becomes hip.group_norm
+    with groups = C, which needs a static C of at least 1.
 
     An activation folds only when hip.group_norm gives the op's result on
     every input. hip.max(+0, norm) stays: it returns a NaN or -0 norm, where
@@ -509,11 +508,23 @@ def FoldNormEpiloguePass
     alone. The norm must not already carry a residual (for the add) or an
     activation.
 
-    convert-onnx-to-hip folds a residual of a static type, where the types
-    alone prove the shapes. This pass adds the dynamic case. It runs in the
-    shared ONNX->HIP head, after hip-fold-layer-norm, so on the rocMLIR path
-    it runs before the fusion outlines the add into an elementwise kernel.
+    convert-onnx-to-hip folds a LeakyRelu and a residual of a static type,
+    where the types alone prove the shapes. This pass adds the dynamic case
+    and every Relu. It runs in the shared ONNX->HIP head, after
+    hip-fold-layer-norm, so on the rocMLIR path it runs before the fusion
+    outlines the add into an elementwise kernel.
+
+    The head runs it with relu=false and the tail runs it again with relu.
+    As a HIP kernel hip.max(norm, +0) gives +0 for a NaN norm, which is the
+    norm's ReLU; inside a rocMLIR kernel it returns the NaN. On the rocMLIR
+    path the tail follows the fusion, so only a hip.max that stayed a HIP
+    kernel folds.
   }];
+  let options = [
+    Option<"relu", "relu", "bool", /*default=*/"true",
+           "Fold hip.max(norm, +0). False before the rocMLIR fusion, which "
+           "may outline the max into a kernel that returns a NaN norm.">
+  ];
   let dependentDialects = [
     "mlir::hip::HipDialect",
     "mlir::tensor::TensorDialect"

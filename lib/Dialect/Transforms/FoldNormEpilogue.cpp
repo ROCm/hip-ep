@@ -16,14 +16,19 @@
 //
 // The kernel applies y = act(norm + r) in its output pass, so the normalized
 // tensor is never written and read back. The add and the activation fold
-// separately, so either may be absent. The norm is a hip.group_norm, or for
-// the add a hip.instance_norm, which is hip.group_norm with groups = C.
+// separately, so either may be absent. The norm is a hip.group_norm or a
+// hip.instance_norm, which is hip.group_norm with groups = C.
 //
 // An activation folds only when the kernel gives the op's own result on every
 // input. That leaves two spellings as they are: hip.max(%zero, %a), which
 // unlike hip.max(%a, %zero) returns a NaN or -0 %a, and a hip.leaky_relu over
 // f64 elements whose slope is not an f32 value, since hip.group_norm holds
 // its slope as an f32.
+//
+// hip.max(%a, %zero) gives +0 for a NaN %a as a HIP kernel, which is the
+// norm's ReLU, but inside a rocMLIR kernel it is a maximum that returns the
+// NaN. The `relu` option is therefore off where the rocMLIR fusion may still
+// outline the max, and on after it, where every hip.max left is a HIP kernel.
 //
 // The kernel reads r with the output's offsets. Equal dynamic types do not
 // prove equal extents: [4, C, H, W] and [1, C, H, W] are both
@@ -33,8 +38,10 @@
 // convert-onnx-to-hip folds the residuals of a static type, where the types
 // are the proof.
 //
-// The pass runs in the shared ONNX->HIP head, so on the rocMLIR path it runs
-// before the fusion outlines the add into an elementwise kernel.
+// The pass runs twice. Without `relu` in the shared ONNX->HIP head, so on the
+// rocMLIR path it runs before the fusion outlines the add into an elementwise
+// kernel; and with it at the start of the tail, which follows the head
+// directly on the library path and the rocMLIR fusion on that path.
 //
 //===----------------------------------------------------------------------===//
 
@@ -189,8 +196,8 @@ struct ResidualIntoNorm : public mlir::OpRewritePattern<mlir::hip::AddOp> {
   }
 };
 
-/// Makes the activation \p act over \p x the activation of the
-/// hip.group_norm that defines \p x.
+/// Makes the activation \p act over \p x the activation of the norm that
+/// defines \p x.
 mlir::LogicalResult foldActivation(mlir::PatternRewriter &rewriter,
                                    Operation *act, Value ctx, Value x,
                                    Value init, int64_t activation,
@@ -199,16 +206,15 @@ mlir::LogicalResult foldActivation(mlir::PatternRewriter &rewriter,
       !mlir::isa<mlir::RankedTensorType>(x.getType()) ||
       act->getResult(0).getType() != x.getType())
     return rewriter.notifyMatchFailure(act, "activation changes the type");
-  auto gn = x.getDefiningOp<mlir::hip::GroupNormOp>();
-  if (!gn || gn.getActivationAttr().getInt() != kActNone ||
-      gn.getCtx() != ctx || !hasSingleValueUse(x, act))
+  std::optional<NormParts> p = readNorm(x, rewriter);
+  if (!p || p->activation.getInt() != kActNone || p->ctx != ctx ||
+      !hasSingleValueUse(x, act))
     return rewriter.notifyMatchFailure(
-        act, "operand is not a single-use hip.group_norm without activation");
-  NormParts p = *readNorm(x, rewriter);
-  p.activation = rewriter.getI64IntegerAttr(activation);
+        act, "operand is not a single-use norm without activation");
+  p->activation = rewriter.getI64IntegerAttr(activation);
   if (alpha)
-    p.alpha = rewriter.getF32FloatAttr(*alpha);
-  replaceWithGroupNorm(rewriter, act, init, p);
+    p->alpha = rewriter.getF32FloatAttr(*alpha);
+  replaceWithGroupNorm(rewriter, act, init, *p);
   return mlir::success();
 }
 
@@ -264,11 +270,14 @@ namespace {
 
 struct FoldNormEpiloguePass
     : public impl::FoldNormEpiloguePassBase<FoldNormEpiloguePass> {
+  using FoldNormEpiloguePassBase::FoldNormEpiloguePassBase;
+
   void runOnOperation() override {
     RewritePatternSet patterns(&getContext());
     patterns.add<::hip::fusion_transform::ResidualIntoNorm,
-                 ::hip::fusion_transform::ReluIntoNorm,
                  ::hip::fusion_transform::LeakyReluIntoNorm>(&getContext());
+    if (relu)
+      patterns.add<::hip::fusion_transform::ReluIntoNorm>(&getContext());
     if (failed(applyPatternsGreedily(getOperation(), std::move(patterns))))
       signalPassFailure();
   }

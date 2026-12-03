@@ -116,6 +116,12 @@ std::unique_ptr<Pass> createVerifyNoConstantCarriersPass() {
 void mlir::hip::buildOnnxToHipPipelineTail(
     OpPassManager &pm, const mlir::hip::OnnxToHipPipelineOptions &options,
     morphizen::FileSystem *fs) {
+  // Fold a Relu, hip.max(norm, +0), into the norm that feeds it. First in the
+  // tail because on the rocMLIR path the tail follows the fusion: the norm's
+  // ReLU gives +0 for a NaN, as the hip.max that is still a HIP op does, where
+  // a hip.max the fusion outlined returns the NaN.
+  pm.addNestedPass<func::FuncOp>(createFoldNormEpiloguePass());
+
   // hip.conv_transpose only has a rank-4 MIOpen lowering. Decompose supported
   // rank-3 transposed convolutions while they are still tensor ops so the
   // regular HIP-to-LLVM pipeline can lower their rank-4 hip.conv residues.
@@ -470,8 +476,12 @@ void mlir::hip::buildOnnxToHipPipelineHead(OpPassManager &pm,
   pm.addNestedPass<func::FuncOp>(createFoldLayerNormPass());
   // Fold a residual add of a dynamic type into the norm that feeds it, once
   // its extents are proven equal. Here for the same reason: the rocMLIR flow
-  // outlines the add into an elementwise kernel.
-  pm.addNestedPass<func::FuncOp>(createFoldNormEpiloguePass());
+  // outlines the add into an elementwise kernel. Not a Relu, which the tail
+  // folds after that flow has outlined the ones it takes.
+  FoldNormEpiloguePassOptions foldEpilogueOptions;
+  foldEpilogueOptions.relu = false;
+  pm.addNestedPass<func::FuncOp>(
+      createFoldNormEpiloguePass(foldEpilogueOptions));
 
   // Plugin slot: AfterConvertOnnxToHip. The most common slot for
   // vendor lowerings of `onnx.Custom` ops or vendor-specific hip.*
