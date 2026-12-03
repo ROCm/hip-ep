@@ -49,11 +49,13 @@ FailureOr<Value> XIRBuilder::convertConcat(Operation *operation,
 }
 
 namespace {
-struct InsertSliceToXIR : OpRewritePattern<tensor::InsertSliceOp> {
+struct InsertSliceToXIR : XIRConversionPattern {
   InsertSliceToXIR(MLIRContext *context, ConversionState &state)
-      : OpRewritePattern(context), state(state) {}
-  LogicalResult matchAndRewrite(tensor::InsertSliceOp operation,
-                                PatternRewriter &rewriter) const override {
+      : XIRConversionPattern(tensor::InsertSliceOp::getOperationName(), context,
+                             state) {}
+  LogicalResult convert(Operation *source,
+                        PatternRewriter &rewriter) const override {
+    auto operation = cast<tensor::InsertSliceOp>(source);
     XIRBuilder converter(operation, rewriter, state);
     if (operation->getResult(0).hasOneUse()) {
       OpOperand &use = *operation->getResult(0).getUses().begin();
@@ -144,21 +146,18 @@ struct InsertSliceToXIR : OpRewritePattern<tensor::InsertSliceOp> {
       rewriter.eraseOp(insert);
     return success();
   }
-
-  ConversionState &state;
 };
 }
 
 namespace {
-struct ConcatToXIR : RewritePattern {
+struct ConcatToXIR : XIRConversionPattern {
   ConcatToXIR(StringRef operation, MLIRContext *context, ConversionState &state)
-      : RewritePattern(operation, 1, context), state(state) {}
-  LogicalResult matchAndRewrite(Operation *operation,
-                                PatternRewriter &rewriter) const override {
+      : XIRConversionPattern(operation, context, state) {}
+  LogicalResult convert(Operation *operation,
+                        PatternRewriter &rewriter) const override {
     return rewriteHipOperation(operation, rewriter, state,
                                &XIRBuilder::convertConcat);
   }
-  ConversionState &state;
 };
 }
 

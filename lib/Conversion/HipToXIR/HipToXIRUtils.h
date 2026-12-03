@@ -15,6 +15,23 @@ namespace mlir::hip {
 struct ConversionState {
   unsigned nextName = 0;
   llvm::StringSet<> names;
+  bool requireFullConversion = false;
+};
+
+class XIRConversionPattern : public mlir::RewritePattern {
+public:
+  XIRConversionPattern(llvm::StringRef operation, mlir::MLIRContext *context,
+                       ConversionState &state)
+      : RewritePattern(operation, 1, context), state(state) {}
+  mlir::LogicalResult
+  matchAndRewrite(mlir::Operation *operation,
+                  mlir::PatternRewriter &rewriter) const final;
+
+protected:
+  virtual mlir::LogicalResult
+  convert(mlir::Operation *operation,
+          mlir::PatternRewriter &rewriter) const = 0;
+  ConversionState &state;
 };
 
 mlir::LogicalResult checkTensor(mlir::Operation *owner, mlir::Type type);

@@ -10,7 +10,8 @@ namespace mlir::hip {
 using namespace mlir;
 namespace {
 
-LogicalResult validateFunction(func::FuncOp function) {
+LogicalResult validateFunction(func::FuncOp function,
+                               bool requireFullConversion) {
   if (function.isExternal() || !llvm::hasSingleElement(function.getBody()))
     return function.emitError(
         "HipToXIR requires a defined, single-block function");
@@ -18,6 +19,8 @@ LogicalResult validateFunction(func::FuncOp function) {
       !isa<hip::ContextType>(function.getArgument(0).getType()))
     return function.emitError(
         "HipToXIR requires !hip.context as the first argument");
+  if (!requireFullConversion)
+    return success();
   for (Type type : function.getArgumentTypes().drop_front())
     if (failed(checkTensor(function, type)))
       return failure();
@@ -62,6 +65,12 @@ LogicalResult validateFunction(func::FuncOp function) {
 class HipToXIRPass : public PassWrapper<HipToXIRPass, OperationPass<ModuleOp>> {
 public:
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(HipToXIRPass)
+  HipToXIRPass() = default;
+  HipToXIRPass(const HipToXIRPass &other) : PassWrapper(other) {}
+  Option<bool> requireFullConversion{
+      *this, "require-full-conversion",
+      llvm::cl::desc("Reject operations that cannot be converted to XIR"),
+      llvm::cl::init(false)};
   StringRef getArgument() const final { return "convert-hip-to-xir"; }
   StringRef getDescription() const final {
     return "Convert the static tensor HIP subset to XIR";
@@ -73,6 +82,7 @@ public:
     auto module = getOperation();
     OwningOpRef<ModuleOp> converted(cast<ModuleOp>(module->clone()));
     ConversionState state;
+    state.requireFullConversion = requireFullConversion;
     for (Operation &operation : converted->getBody()->getOperations()) {
       auto function = dyn_cast<func::FuncOp>(&operation);
       if (!function) {
@@ -80,7 +90,7 @@ public:
                             "subgraphs at module scope");
         return signalPassFailure();
       }
-      if (failed(validateFunction(function)))
+      if (failed(validateFunction(function, requireFullConversion)))
         return signalPassFailure();
     }
     converted->walk([&](Operation *operation) {
@@ -104,7 +114,7 @@ public:
       return signalPassFailure();
     for (auto function : converted->getOps<func::FuncOp>()) {
       for (Operation &operation : function.front()) {
-        if (!isa<func::ReturnOp>(operation) &&
+        if (requireFullConversion && !isa<func::ReturnOp>(operation) &&
             operation.getName().getDialectNamespace() != "xir") {
           operation.emitError(
               "HipToXIR conversion left an unsupported operation: ")
@@ -113,6 +123,8 @@ public:
         }
       }
       if (!function.getArgument(0).use_empty()) {
+        if (!requireFullConversion)
+          continue;
         function.emitError("HipToXIR conversion left live HIP context uses");
         return signalPassFailure();
       }

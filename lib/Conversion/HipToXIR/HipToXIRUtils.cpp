@@ -1,7 +1,28 @@
 #include "HipToXIRUtils.h"
+#include "mlir/IR/Diagnostics.h"
 
 namespace mlir::hip {
 using namespace mlir;
+
+LogicalResult
+XIRConversionPattern::matchAndRewrite(Operation *operation,
+                                      PatternRewriter &rewriter) const {
+  ScopedDiagnosticHandler diagnostics(
+      operation->getContext(),
+      [&](Diagnostic &) { return success(!state.requireFullConversion); });
+  if (operation->getNumRegions() || operation->getNumResults() != 1)
+    return rewriter.notifyMatchFailure(
+        operation, "requires one region-free tensor result");
+  if (failed(checkTensor(operation, operation->getResult(0).getType())))
+    return failure();
+  for (Type type : operation->getOperandTypes()) {
+    if (isa<hip::ContextType>(type))
+      continue;
+    if (failed(checkTensor(operation, type)))
+      return failure();
+  }
+  return convert(operation, rewriter);
+}
 
 LogicalResult checkTensor(Operation *owner, Type type) {
   auto tensor = dyn_cast<RankedTensorType>(type);
@@ -111,12 +132,6 @@ LogicalResult rewriteHipOperation(Operation *operation,
   if (failed(validateHipOperation(operation)))
     return failure();
   auto inputs = operation->getOperands().drop_front().drop_back();
-  for (Value input : inputs) {
-    Operation *producer = input.getDefiningOp();
-    if (producer && producer->getName().getDialectNamespace() != "xir")
-      return rewriter.notifyMatchFailure(operation,
-                                         "waiting for input conversion");
-  }
   XIRBuilder builder(operation, rewriter, state);
   auto converted = (builder.*convert)(
       operation, inputs,

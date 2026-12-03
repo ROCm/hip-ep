@@ -59,7 +59,7 @@ bool hip::compiler::CompilerDriver::exportXir(llvm::StringRef inputMlir,
     errorMessage = "Cannot open XIR output: " + error.message();
     return false;
   }
-  module->print(output.os());
+  module->print(output.os(), mlir::OpPrintingFlags().printGenericOpForm());
   output.os() << '\n';
   output.os().flush();
   if (output.os().has_error()) {

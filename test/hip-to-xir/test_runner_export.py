@@ -31,19 +31,27 @@ class RunnerExportTests(unittest.TestCase):
         if MODE == "onnx":
             environment["MORPHIZEN_EP_LIB"] = EP_LIBRARY
         return subprocess.run(
-            [RUNNER, *map(str, arguments)], capture_output=True, text=True,
-            env=environment, timeout=120,
+            [RUNNER, *map(str, arguments)],
+            capture_output=True,
+            text=True,
+            env=environment,
+            timeout=120,
         )
 
     @unittest.skipUnless(MODE == "cli", "CLI-only test")
     def test_conflicting_options(self):
         for arguments in (
-            ["--no-ep"], ["-L", "left,right"],
+            ["--no-ep"],
+            ["-L", "left,right"],
             ["--provider-options", "artifact_format=NATIVE"],
         ):
             with self.subTest(arguments=arguments):
                 result = self.invoke(
-                    "-m", "unused.onnx", "--emit-xir", self.output, *arguments,
+                    "-m",
+                    "unused.onnx",
+                    "--emit-xir",
+                    self.output,
+                    *arguments,
                 )
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("Error: --emit-xir", result.stderr)
@@ -66,7 +74,10 @@ class RunnerExportTests(unittest.TestCase):
     @unittest.skipUnless(MODE == "cli", "CLI-only test")
     def test_missing_parent(self):
         result = self.invoke(
-            "-m", "unused.onnx", "--emit-xir", self.root / "missing/model.mlir",
+            "-m",
+            "unused.onnx",
+            "--emit-xir",
+            self.root / "missing/model.mlir",
         )
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("directory does not exist", result.stderr)
@@ -77,8 +88,11 @@ class RunnerExportTests(unittest.TestCase):
         left = helper.make_tensor_value_info("left", TensorProto.FLOAT, [2, 3])
         output = helper.make_tensor_value_info("output", TensorProto.FLOAT, [2, 3])
         weights = helper.make_tensor(
-            "weights", TensorProto.FLOAT, [2, 3],
-            struct.pack("<6f", 1, 2, 3, 4, 5, 6), raw=True,
+            "weights",
+            TensorProto.FLOAT,
+            [2, 3],
+            struct.pack("<6f", 1, 2, 3, 4, 5, 6),
+            raw=True,
         )
         inputs = ["left"] if operation == "Sin" else ["left", "weights"]
         node = helper.make_node(operation, inputs, ["output"])
@@ -88,8 +102,12 @@ class RunnerExportTests(unittest.TestCase):
         path = self.root / "model.onnx"
         if external:
             onnx.save_model(
-                model, path, save_as_external_data=True,
-                all_tensors_to_one_file=True, location="weights.bin", size_threshold=0,
+                model,
+                path,
+                save_as_external_data=True,
+                all_tensors_to_one_file=True,
+                location="weights.bin",
+                size_threshold=0,
             )
         else:
             onnx.save_model(model, path)
@@ -105,23 +123,46 @@ class RunnerExportTests(unittest.TestCase):
                 text = self.output.read_text()
                 self.assertIn("xir.add", text)
                 self.assertIn("xir.const", text)
-                for forbidden in ("hip.", "onnx.", "llvm.", "inference_compute"):
+                for forbidden in (
+                    '"hip.',
+                    '"onnx.',
+                    '"llvm.',
+                    "!hip.context",
+                    "inference_compute",
+                ):
                     self.assertNotIn(forbidden, text)
                 verify = subprocess.run(
-                    [VERIFIER, str(self.output), "-o", str(self.root / "verified.mlir")],
-                    capture_output=True, text=True, timeout=60,
+                    [
+                        VERIFIER,
+                        str(self.output),
+                        "-o",
+                        str(self.root / "verified.mlir"),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
                 )
                 self.assertEqual(verify.returncode, 0, verify.stderr)
                 self.assertFalse(list(self.root.glob(".hip-xir-export-*")))
                 self.output.unlink()
 
     @unittest.skipUnless(MODE == "onnx", "Requires matching EP library")
-    def test_unsupported_model_does_not_publish(self):
+    def test_unsupported_model_preserves_hip(self):
         result = self.invoke(
-            "-m", self.make_model(operation="Sin"), "--emit-xir", self.output,
+            "-m",
+            self.make_model(operation="Sin"),
+            "--emit-xir",
+            self.output,
         )
-        self.assertNotEqual(result.returncode, 0)
-        self.assertFalse(self.output.exists())
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('"hip.sin"', self.output.read_text())
+        verified = subprocess.run(
+            [VERIFIER, str(self.output), "-o", str(self.root / "verified.mlir")],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        self.assertEqual(verified.returncode, 0, verified.stderr)
         self.assertFalse(list(self.root.glob(".hip-xir-export-*")))
 
 

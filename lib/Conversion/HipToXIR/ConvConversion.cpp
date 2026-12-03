@@ -107,15 +107,14 @@ FailureOr<Value> XIRBuilder::convertConv(Operation *operation,
 }
 
 namespace {
-struct ConvToXIR : RewritePattern {
+struct ConvToXIR : XIRConversionPattern {
   ConvToXIR(StringRef operation, MLIRContext *context, ConversionState &state)
-      : RewritePattern(operation, 1, context), state(state) {}
-  LogicalResult matchAndRewrite(Operation *operation,
-                                PatternRewriter &rewriter) const override {
+      : XIRConversionPattern(operation, context, state) {}
+  LogicalResult convert(Operation *operation,
+                        PatternRewriter &rewriter) const override {
     return rewriteHipOperation(operation, rewriter, state,
                                &XIRBuilder::convertConv);
   }
-  ConversionState &state;
 };
 }
 

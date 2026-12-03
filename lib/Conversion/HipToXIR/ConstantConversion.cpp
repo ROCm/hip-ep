@@ -4,12 +4,12 @@ namespace mlir::hip {
 using namespace mlir;
 namespace {
 
-struct ConstantToXIR : RewritePattern {
+struct ConstantToXIR : XIRConversionPattern {
   ConstantToXIR(StringRef operation, MLIRContext *context,
                 ConversionState &state)
-      : RewritePattern(operation, 1, context), state(state) {}
-  LogicalResult matchAndRewrite(Operation *operation,
-                                PatternRewriter &rewriter) const override {
+      : XIRConversionPattern(operation, context, state) {}
+  LogicalResult convert(Operation *operation,
+                        PatternRewriter &rewriter) const override {
     auto value = operation->getAttrOfType<DenseElementsAttr>("value");
     auto resultType = cast<RankedTensorType>(operation->getResult(0).getType());
     if (!value || value.getType() != resultType)
@@ -29,7 +29,6 @@ struct ConstantToXIR : RewritePattern {
     rewriter.replaceOp(operation, constant->getResults());
     return success();
   }
-  ConversionState &state;
 };
 }
 

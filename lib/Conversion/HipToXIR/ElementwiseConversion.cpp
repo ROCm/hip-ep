@@ -46,16 +46,15 @@ FailureOr<Value> XIRBuilder::convertBinary(Operation *operation,
 }
 
 namespace {
-struct ElementwiseToXIR : RewritePattern {
+struct ElementwiseToXIR : XIRConversionPattern {
   ElementwiseToXIR(StringRef operation, MLIRContext *context,
                    ConversionState &state)
-      : RewritePattern(operation, 1, context), state(state) {}
-  LogicalResult matchAndRewrite(Operation *operation,
-                                PatternRewriter &rewriter) const override {
+      : XIRConversionPattern(operation, context, state) {}
+  LogicalResult convert(Operation *operation,
+                        PatternRewriter &rewriter) const override {
     return rewriteHipOperation(operation, rewriter, state,
                                &XIRBuilder::convertBinary);
   }
-  ConversionState &state;
 };
 }
 

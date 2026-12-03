@@ -49,17 +49,27 @@ interface generation**. The caller is responsible for producing this boundary;
 the tool does not import ONNX or perform frontend graph cleanup.
 
 - The module contains only defined single-block `func.func` operations.
-- Each function starts with an unused-after-conversion `!hip.context` argument.
-  Other arguments and all results are positive-size static, unencoded tensors.
-- HIP compute operations use the function's context and one matching
+- Each function starts with a `!hip.context` argument. It is removed only when
+  no remaining operation uses it.
+- Converted operands and results are positive-size static, unencoded tensors.
+- Converted HIP compute operations use the function's context and one matching
   `tensor.empty` destination, with no regions and one result.
-- Constants are inline dense tensor attributes, not external buffers/pointers.
-- Unsupported operations, attributes, types, shapes, or partially initialized
-  tensors cause failure rather than silent fallback or approximate lowering.
+- Converted constants are inline dense tensor attributes, not external
+  buffers/pointers.
+- By default, unsupported operations and unsupported variants of known
+  operations remain unchanged, without conversion error diagnostics. This
+  includes unsupported attributes, types, shapes, and partial insert-slice
+  initialization. Supported consumers can still convert across a HIP/XIR
+  boundary; an unsupported producer does not block the rest of the graph.
+- `--convert-hip-to-xir=require-full-conversion=true` retains the original
+  strict contract and fails if any operation cannot be converted.
 
 The pass operates on a cloned module and verifies the converted module before
-replacing the original body. On success, compute operations belong to XIR,
-the HIP context argument is removed, and function returns remain unchanged.
+replacing the original body. Output may contain both XIR and original HIP
+operations, with function return types unchanged. Parse errors, invalid IR,
+rewrite-driver failures, and verification failures still fail the pass; partial
+conversion does not disable verification. Keeping a HIP operation does not
+assign it to a device or implement CPU/GPU execution.
 Original result names are preserved where available; generated names are unique.
 
 ## Supported subset
@@ -114,8 +124,9 @@ artifacts, or JIT-load a model. The ONNX-to-HIP conversion rules and normal
 pipeline remain unchanged. Inline export may use more host memory than the
 normal zero-copy initializer path. Packed 4-bit constants remain unsupported.
 
-Only a single whole-model export is accepted. Unsupported operations, missing
-EP callbacks, repeated graph compilations, and empty outputs fail; the runner
+Only a single whole-model export is accepted. Unsupported HIP-to-XIR operations
+are retained in the exported module. Missing EP callbacks, repeated graph
+compilations, and empty outputs still fail; the runner
 does not silently export one partition or accept an old output file. Output is
 staged beside the destination and published only after session creation and
 verification succeed. `--provider-options`, `--no-ep`, and `-L` cannot be combined
@@ -129,6 +140,11 @@ ON build; an older or OFF EP cannot silently select the GPU compiler instead.
 ```bash
 build/bin/hip-to-xir-opt input.hip.mlir --convert-hip-to-xir -o output.xir.mlir
 ```
+
+For consumers that do not register the HIP dialect, add
+`--mlir-print-op-generic` to serialize retained HIP operations in generic MLIR
+form. Native `hip-onnx-runner --emit-xir` export uses generic form automatically.
+The consumer must allow unregistered dialects to parse such mixed IR.
 
 Use the actual target path emitted by your HIP-EP build if its runtime output
 directory differs. Library callers can link `HipToXIR`, include
@@ -157,6 +173,8 @@ tensor return type; neither the HIP context nor the empty destination remains.
 The synthetic conversion contract suite covers accepted conversions and rejection cases,
 including broadcast, convolution attributes/layouts, Q/DQ parameters,
 insert-slice initialization, unsupported operations, and constant storage.
+It also checks mixed HIP/XIR dataflow, preservation of live HIP context and
+unsupported variants without error diagnostics, and explicit strict mode.
 Every successful output is parsed and verified in a fresh tool invocation.
 These are structural tests, not numerical correctness or performance tests.
 

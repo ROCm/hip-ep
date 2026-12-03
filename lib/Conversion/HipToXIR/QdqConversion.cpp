@@ -107,15 +107,14 @@ FailureOr<Value> XIRBuilder::convertQuantization(Operation *operation,
 }
 
 namespace {
-struct QdqToXIR : RewritePattern {
+struct QdqToXIR : XIRConversionPattern {
   QdqToXIR(StringRef operation, MLIRContext *context, ConversionState &state)
-      : RewritePattern(operation, 1, context), state(state) {}
-  LogicalResult matchAndRewrite(Operation *operation,
-                                PatternRewriter &rewriter) const override {
+      : XIRConversionPattern(operation, context, state) {}
+  LogicalResult convert(Operation *operation,
+                        PatternRewriter &rewriter) const override {
     return rewriteHipOperation(operation, rewriter, state,
                                &XIRBuilder::convertQuantization);
   }
-  ConversionState &state;
 };
 }
 

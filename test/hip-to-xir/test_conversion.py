@@ -97,7 +97,7 @@ class ConversionTests(unittest.TestCase):
 
     def reject(self, text, diagnostic):
         result = subprocess.run(
-            [str(TOOL), "--convert-hip-to-xir"],
+            [str(TOOL), "--convert-hip-to-xir=require-full-conversion=true"],
             input=text,
             text=True,
             capture_output=True,
@@ -317,6 +317,124 @@ class ConversionTests(unittest.TestCase):
 
     def test_reject_unsupported_operation(self):
         self.reject(binary("min"), "unsupported HipToXIR operation: hip.min")
+
+    def partial(self, text):
+        result = subprocess.run(
+            [str(TOOL), "--convert-hip-to-xir", "--mlir-print-op-generic"],
+            input=text,
+            text=True,
+            capture_output=True,
+            timeout=30,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr, "")
+        verified = subprocess.run(
+            [str(TOOL)],
+            input=result.stdout,
+            text=True,
+            capture_output=True,
+            timeout=30,
+        )
+        self.assertEqual(verified.returncode, 0, verified.stderr)
+        return result.stdout
+
+    def test_preserve_unsupported_operation(self):
+        output = self.partial(binary("min"))
+        self.assertIn('"hip.min"', output)
+        self.assertIn("!hip.context", output)
+        self.assertIn('"tensor.empty"', output)
+
+    def test_convert_both_sides_of_sigmoid(self):
+        text = module(
+            "%left: tensor<2x3xf32>, %right: tensor<2x3xf32>",
+            "tensor<2x3xf32>",
+            """%init = tensor.empty() : tensor<2x3xf32>
+    %sum = hip.add(%ctx) ins(%left, %right : tensor<2x3xf32>, tensor<2x3xf32>) outs(%init : tensor<2x3xf32>) -> tensor<2x3xf32>
+    %sigmoid = hip.sigmoid(%ctx) ins(%sum : tensor<2x3xf32>) outs(%init : tensor<2x3xf32>) : tensor<2x3xf32>
+    %result = hip.mul(%ctx) ins(%sigmoid, %left : tensor<2x3xf32>, tensor<2x3xf32>) outs(%init : tensor<2x3xf32>) -> tensor<2x3xf32>
+    return %result : tensor<2x3xf32>""",
+        )
+        output = self.partial(text)
+        self.assertIn('"xir.add"', output)
+        self.assertIn('"hip.sigmoid"', output)
+        self.assertIn('"xir.mul"', output)
+        self.assertIn("!hip.context", output)
+        self.assertNotIn('"hip.add"', output)
+        self.assertNotIn('"hip.mul"', output)
+
+    def test_preserve_unsupported_convolution_variant(self):
+        text = convolution(
+            "1x4x3x3",
+            "4x2x1x1",
+            "1x4x3x3",
+            2,
+            "1, 1",
+            "1, 1",
+            "0, 0, 0, 0",
+            "1, 1",
+        )
+        output = self.partial(text)
+        self.assertIn('"hip.conv"', output)
+        self.assertNotIn('"xir.conv2d"', output)
+        self.assertNotIn('"xir.transpose"', output)
+
+    def test_preserve_unknown_attributes(self):
+        text = convolution().replace(
+            "group = 1 : i64", 'group = 1 : i64, activation = "tanh"'
+        )
+        output = self.partial(text)
+        self.assertIn('"hip.conv"', output)
+        self.assertIn('activation = "tanh"', output)
+
+    def test_preserve_dynamic_operation(self):
+        text = binary(left_shape="?x3", right_shape="?x3", result_shape="?x3")
+        text = text.replace(
+            "%init = tensor.empty()",
+            "%size = arith.constant 2 : index\n    %init = tensor.empty(%size)",
+        )
+        self.assertIn('"hip.add"', self.partial(text))
+
+    def test_preserve_partial_insert_slice(self):
+        text = module(
+            "%input: tensor<2xf32>",
+            "tensor<3xf32>",
+            """%init = tensor.empty() : tensor<3xf32>
+    %result = tensor.insert_slice %input into %init[0] [2] [1] : tensor<2xf32> into tensor<3xf32>
+    return %result : tensor<3xf32>""",
+        )
+        self.assertIn('"tensor.insert_slice"', self.partial(text))
+
+    def test_preserve_unsupported_quantization(self):
+        output = self.partial(quantization(precision=1))
+        self.assertIn('"hip.quantize_linear"', output)
+        self.assertIn('"xir.dequantize_linear"', output)
+        self.assertIn("!hip.context", output)
+
+    def test_strict_supported_conversion(self):
+        result = subprocess.run(
+            [str(TOOL), "--convert-hip-to-xir=require-full-conversion=true"],
+            input=binary(),
+            text=True,
+            capture_output=True,
+            timeout=30,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("xir.add", result.stdout)
+        self.assertNotIn("hip.", result.stdout)
+
+    def test_partial_still_rejects_invalid_ir(self):
+        text = binary().replace(
+            "return %result : tensor<2x3xf32>", "return %right : tensor<3xf32>"
+        )
+        result = subprocess.run(
+            [str(TOOL), "--convert-hip-to-xir"],
+            input=text,
+            text=True,
+            capture_output=True,
+            timeout=30,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("error:", result.stderr)
 
 
 if __name__ == "__main__":
