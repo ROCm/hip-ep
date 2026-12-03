@@ -1214,15 +1214,22 @@ static void postMixNormQuant() {
           const int rc1 = hip_hyper_connection_post_mix_norm_quant(
               nullptr, in.streams, in.block, in.gate, in.mix, in.scale, resQ, normQ, 1, B,
               H, fg, act, 1e-6f, q, s);
+          // At H=5120 the wide kernel declines. The unquantized branch-gated
+          // case uses the row kernel, whose reduction order differs from the
+          // 256-thread quantized path.
+          const int64_t norm_bound = H == 5120 && !mix && !fg ? 1 : 0;
+          const int64_t norm_ulps =
+              maxUlps(download(normRef, bytes), download(normQ, bytes), sizeof(__half));
           const bool pass = rc0 == 0 && rc1 == 0 &&
                             download(resRef, bytes) == download(resQ, bytes) &&
-                            download(normRef, bytes) == download(normQ, bytes) &&
+                            norm_ulps <= norm_bound &&
                             copyBytes(q, s, K) == quantRef(normQ, K, 32);
           char what[160];
           std::snprintf(what, sizeof(what),
                         "hc_post_mix_norm_quant H=%lld stream_mix=%d feature_gate=%d "
-                        "gate_act=%d rc=%d/%d",
-                        (long long)H, mix, fg, act, rc0, rc1);
+                        "gate_act=%d rc=%d/%d norm=%lld ulp (<= %lld)",
+                        (long long)H, mix, fg, act, rc0, rc1,
+                        (long long)norm_ulps, (long long)norm_bound);
           verdict(pass, what);
           for (void* p : {resRef, resQ, normRef, normQ, q, s}) HIP_CHECK(hipFree(p));
           in.free();

@@ -577,14 +577,12 @@ int run_matmul_nbits(RuntimeState *state, int op_state_slot, const void *A,
 
 } // namespace
 
-int wrap_matmul_nbits_hc_pre_mix(RuntimeState *state, int op_state_slot,
-                                 const void *A, const void *B,
-                                 const void *scales, const void *streams,
-                                 void *output, int64_t rows, int64_t N,
-                                 int64_t K, int64_t bits, int64_t block_size,
-                                 int64_t elem_size, int64_t scale_elem_size,
-                                 int64_t branches, int64_t hidden,
-                                 float reduction_scale) {
+int wrap_matmul_nbits_hc_pre_mix(
+    RuntimeState *state, int op_state_slot, const void *A, const void *B,
+    const void *scales, const void *streams, void *output, int64_t rows,
+    int64_t N, int64_t K, int64_t bits, int64_t block_size, int64_t elem_size,
+    int64_t scale_elem_size, int64_t branches, int64_t hidden,
+    float reduction_scale, void *a_quant, void *a_scale) {
   OP_PROFILE(
       "matmul_nbits_hc_pre_mix",
       [&] {
@@ -639,7 +637,8 @@ int wrap_matmul_nbits_hc_pre_mix(RuntimeState *state, int op_state_slot,
   return wrap_hyper_connection_pre_mix(state, const_cast<void *>(streams), gate,
                                        output, rows * N, branches, hidden,
                                        /*feature_gate=*/1, /*gate_sigmoid=*/1,
-                                       elem_size, reduction_scale);
+                                       elem_size, reduction_scale, a_quant,
+                                       a_scale);
 }
 
 int wrap_matmul_nbits(RuntimeState *state, int op_state_slot, const void *A,

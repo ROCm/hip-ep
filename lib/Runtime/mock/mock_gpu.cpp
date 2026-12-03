@@ -2167,20 +2167,20 @@ int wrap_matmul_nbits(RuntimeState *state, int op_state_slot, const void *A,
   return 0;
 }
 
-int wrap_matmul_nbits_hc_pre_mix(RuntimeState *state, int op_state_slot,
-                                 const void *A, const void *B,
-                                 const void *scales, const void *streams,
-                                 void *output, int64_t rows, int64_t N,
-                                 int64_t K, int64_t bits, int64_t block_size,
-                                 int64_t elem_size, int64_t scale_elem_size,
-                                 int64_t branches, int64_t hidden,
-                                 float reduction_scale) {
+int wrap_matmul_nbits_hc_pre_mix(
+    RuntimeState *state, int op_state_slot, const void *A, const void *B,
+    const void *scales, const void *streams, void *output, int64_t rows,
+    int64_t N, int64_t K, int64_t bits, int64_t block_size, int64_t elem_size,
+    int64_t scale_elem_size, int64_t branches, int64_t hidden,
+    float reduction_scale, void *a_quant, void *a_scale) {
   (void)op_state_slot;
   (void)A;
   (void)B;
   (void)scales;
   (void)streams;
   (void)output;
+  (void)a_quant;
+  (void)a_scale;
   if (!state) {
     fprintf(stderr, "Invalid state in wrap_matmul_nbits_hc_pre_mix\n");
     return -1;

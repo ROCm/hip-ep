@@ -3414,7 +3414,9 @@ void MatMulNBitsOp::getEffects(
 }
 
 MutableOperandRange MatMulNBitsHcPreMixOp::getDpsInitsMutable() {
-  return getOutputMutable();
+  return MutableOperandRange(getOperation(),
+                             getOutputMutable().getOperandNumber(),
+                             1 + getQuantOutputs().size());
 }
 
 void MatMulNBitsHcPreMixOp::getEffects(
@@ -3424,9 +3426,13 @@ void MatMulNBitsHcPreMixOp::getEffects(
 }
 
 LogicalResult MatMulNBitsHcPreMixOp::verify() {
-  if (failed(verifyDpsComputeOp(
-          *this, {getA(), getB(), getScales(), getStreams(), getOutput()},
-          /*numInits=*/1)))
+  if (failed(verifyQuantOutputs(*this, getOutput())))
+    return failure();
+  SmallVector<Value> dataOperands{getA(), getB(), getScales(), getStreams(),
+                                  getOutput()};
+  llvm::append_range(dataOperands, getQuantOutputs());
+  if (failed(verifyDpsComputeOp(*this, dataOperands,
+                                /*numInits=*/1 + getQuantOutputs().size())))
     return failure();
   auto branches = static_cast<int64_t>(getBranches());
   auto hidden = static_cast<int64_t>(getHidden());

@@ -1833,14 +1833,12 @@ int wrap_matmul_nbits(
 // A: [rows, K], streams: [rows, branches * hidden], output: [rows, hidden].
 // Prefill-sized int4 fp16 calls run one WMMA kernel; everything else runs
 // wrap_matmul_nbits into a session scratch, then the pre_mix kernel.
-int wrap_matmul_nbits_hc_pre_mix(RuntimeState *state, int op_state_slot,
-                                 const void *A, const void *B,
-                                 const void *scales, const void *streams,
-                                 void *output, int64_t rows, int64_t N,
-                                 int64_t K, int64_t bits, int64_t block_size,
-                                 int64_t elem_size, int64_t scale_elem_size,
-                                 int64_t branches, int64_t hidden,
-                                 float reduction_scale);
+int wrap_matmul_nbits_hc_pre_mix(
+    RuntimeState *state, int op_state_slot, const void *A, const void *B,
+    const void *scales, const void *streams, void *output, int64_t rows,
+    int64_t N, int64_t K, int64_t bits, int64_t block_size, int64_t elem_size,
+    int64_t scale_elem_size, int64_t branches, int64_t hidden,
+    float reduction_scale, void *a_quant, void *a_scale);
 
 // Bitsandbytes FP4/NF4 weight dequant. Writes row-major [N, K] f32.
 // quant_type 0 is FP4 and 1 is NF4. Even indices read the high nibble.

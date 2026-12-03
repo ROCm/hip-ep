@@ -115,7 +115,7 @@ module {
   // CHECK-LABEL: llvm.func @test_matmul_nbits_hc_pre_mix
   // CHECK-DAG: %[[HID:.*]] = llvm.mlir.constant(2560 : i64) : i64
   // CHECK-DAG: %[[SC:.*]] = llvm.mlir.constant(2.500000e-01 : f32) : f32
-  // CHECK: llvm.call @wrap_matmul_nbits_hc_pre_mix(%{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %[[HID]], %[[SC]]) :
+  // CHECK: llvm.call @wrap_matmul_nbits_hc_pre_mix(%{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %[[HID]], %[[SC]], %{{[^,]*}}, %{{[^)]*}}) :
   // CHECK-SAME: (!llvm.ptr, i32, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr,
-  // CHECK-SAME:  i64, i64, i64, i64, i64, i64, i64, i64, i64, f32) -> i32
+  // CHECK-SAME:  i64, i64, i64, i64, i64, i64, i64, i64, i64, f32, !llvm.ptr, !llvm.ptr) -> i32
 }

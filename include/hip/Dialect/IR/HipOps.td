@@ -981,8 +981,9 @@ def Hip_MatMulNBitsOp : Hip_DpsOp_WithInfer<"matmul_nbits", "Output", [AttrSized
   }];
 }
 
-def Hip_MatMulNBitsHcPreMixOp : Hip_DpsOp_AutoReifyInfer<
-    "matmul_nbits_hc_pre_mix", "Output", [OpStateOpInterface]> {
+def Hip_MatMulNBitsHcPreMixOp : Hip_DpsOp_AutoReify<
+    "matmul_nbits_hc_pre_mix", [OpStateOpInterface,
+        DeclareOpInterfaceMethods<InferTypeOpInterface, ["inferReturnTypes"]>]> {
   let summary = "hip.matmul_nbits feeding the feature gate of hip.hyper_connection_pre_mix";
   let description = [{
     A `hip.matmul_nbits` without zero points, g_idx or bias whose only user
@@ -997,7 +998,8 @@ def Hip_MatMulNBitsHcPreMixOp : Hip_DpsOp_AutoReifyInfer<
     stores them. `streams` is [..., branches * hidden] and `output` is
     [..., hidden]. At prefill the runtime keeps G in registers (one WMMA
     kernel); otherwise it runs the two ops through a scratch buffer, so the
-    op state is the `hip.matmul_nbits` one.
+    op state is the `hip.matmul_nbits` one. Optional quant_outputs follow
+    the contract of `hip.hyper_connection_pre_mix` for single-row decode.
 
     Example:
     ```mlir
@@ -1019,6 +1021,7 @@ def Hip_MatMulNBitsHcPreMixOp : Hip_DpsOp_AutoReifyInfer<
     Hip_TensorOrMemRef:$scales,
     Hip_TensorOrMemRef:$streams,
     Hip_TensorOrMemRef:$output,
+    Variadic<Hip_TensorOrMemRef>:$quant_outputs,
     I64Attr:$K,
     I64Attr:$N,
     I64Attr:$bits,
@@ -1026,16 +1029,34 @@ def Hip_MatMulNBitsHcPreMixOp : Hip_DpsOp_AutoReifyInfer<
     DefaultValuedAttr<I64Attr, "2">:$scale_elem_size,
     I64Attr:$branches,
     I64Attr:$hidden,
-    F32Attr:$reduction_scale
+    F32Attr:$reduction_scale,
+    DefaultValuedAttr<I64Attr, "0">:$quant_block_size
   );
 
   let assemblyFormat = [{
     `(` $handle `)` `ins` `(` $A `,` $B `,` $scales `,` $streams `:`
     type($A) `,` type($B) `,` type($scales) `,` type($streams) `)`
     `outs` `(` $output `:` type($output) `)`
+    (`quant_outs` `(` $quant_outputs^ `:` type($quant_outputs) `)`)?
     attr-dict (`:` type($result_tensors)^)?
   }];
   let hasVerifier = 1;
+  let extraClassDefinition = reifyClassDefinition # [{
+    ::llvm::LogicalResult $cppClass::inferReturnTypes(
+        ::mlir::MLIRContext *, ::std::optional<::mlir::Location>,
+        ::mlir::ValueRange operands, ::mlir::DictionaryAttr attrs,
+        ::mlir::PropertyRef props, ::mlir::RegionRange regions,
+        ::llvm::SmallVectorImpl<::mlir::Type> &results) {
+      $cppClass::Adaptor adaptor(operands, attrs, props, regions);
+      if (auto t = ::llvm::dyn_cast<::mlir::RankedTensorType>(
+              adaptor.getOutput().getType()))
+        results.push_back(t);
+      for (::mlir::Value q : adaptor.getQuantOutputs())
+        if (auto t = ::llvm::dyn_cast<::mlir::RankedTensorType>(q.getType()))
+          results.push_back(t);
+      return ::mlir::success();
+    }
+  }];
 
   let extraClassDeclaration = [{
     ::mlir::Value generateOpStateInit(::mlir::OpBuilder &builder,

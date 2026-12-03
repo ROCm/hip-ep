@@ -262,7 +262,7 @@ struct MatMulNBitsHcPreMixOpLowering
     SmallVector<Type> paramTypes = {ptrType, i32Type, ptrType, ptrType, ptrType,
                                     ptrType, ptrType, i64Type, i64Type, i64Type,
                                     i64Type, i64Type, i64Type, i64Type, i64Type,
-                                    i64Type, f32Type};
+                                    i64Type, f32Type, ptrType, ptrType};
     FailureOr<LLVM::LLVMFuncOp> funcOp = LLVM::lookupOrCreateFn(
         rewriter, module, kWrapMatMulNBitsHcPreMix, paramTypes, i32Type);
     if (failed(funcOp))
@@ -287,6 +287,11 @@ struct MatMulNBitsHcPreMixOpLowering
         i64Const(op.getHidden()),
         LLVM::ConstantOp::create(rewriter, loc, f32Type,
                                  op.getReductionScaleAttr())};
+    ValueRange quant = adaptor.getQuantOutputs();
+    args.push_back(extractOptionalMemRefPtr(quant.empty() ? Value() : quant[0],
+                                            rewriter, loc));
+    args.push_back(extractOptionalMemRefPtr(quant.empty() ? Value() : quant[1],
+                                            rewriter, loc));
     LLVM::CallOp::create(rewriter, loc, *funcOp, args);
     rewriter.eraseOp(op);
     return success();

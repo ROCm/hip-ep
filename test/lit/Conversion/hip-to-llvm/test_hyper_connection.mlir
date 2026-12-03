@@ -82,7 +82,9 @@ func.func @post_mix(%ctx: !hip.context) {
 // CHECK: %[[HIDDEN:.*]] = llvm.mlir.constant(2560 : i64) : i64
 // CHECK: %[[LAYOUT:.*]] = llvm.mlir.constant(0 : i64) : i64
 // CHECK: %[[ACT:.*]] = llvm.mlir.constant(1 : i64) : i64
-// CHECK: llvm.call @wrap_hyper_connection_post_mix_norm(%{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %[[NULL]], %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %[[HIDDEN]], %[[LAYOUT]], %[[ACT]], %{{[^,]*}}, %[[EPS]]) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64, i64, f32) -> i32
+// CHECK: %[[Q_NULL:.*]] = llvm.mlir.zero : !llvm.ptr
+// CHECK-NEXT: %[[S_NULL:.*]] = llvm.mlir.zero : !llvm.ptr
+// CHECK: llvm.call @wrap_hyper_connection_post_mix_norm(%{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %[[NULL]], %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %[[HIDDEN]], %[[LAYOUT]], %[[ACT]], %{{[^,]*}}, %[[EPS]], %[[Q_NULL]], %[[S_NULL]]) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64, i64, f32, !llvm.ptr, !llvm.ptr) -> i32
 func.func @post_mix_norm(%ctx: !hip.context) {
   %x = memref.alloc() : memref<1x64x10240xf16, 1>
   %b = memref.alloc() : memref<1x64x2560xf16, 1>

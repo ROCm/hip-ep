@@ -53,7 +53,7 @@ struct HcPreMixGemmFusion
   mlir::LogicalResult
   matchAndRewrite(mlir::hip::HyperConnectionPreMixOp preMix,
                   mlir::PatternRewriter &rewriter) const override {
-    if (preMix->getNumResults() != 1)
+    if (preMix->getNumResults() != 1 + preMix.getQuantOutputs().size())
       return rewriter.notifyMatchFailure(preMix, "expected tensor mode");
     if (preMix.getFlattened() != 1 || preMix.getGateLayout() != "feature" ||
         preMix.getGateSigmoid() != 1)
@@ -115,12 +115,13 @@ struct HcPreMixGemmFusion
 
     rewriter.setInsertionPoint(preMix);
     auto fused = mlir::hip::MatMulNBitsHcPreMixOp::create(
-        rewriter, preMix.getLoc(), mlir::TypeRange{yType}, gemm.getHandle(),
+        rewriter, preMix.getLoc(), preMix->getResultTypes(), gemm.getHandle(),
         gemm.getA(), gemm.getB(), gemm.getScales(), preMix.getStreams(),
-        preMix.getOutput(), gemm.getKAttr(), gemm.getNAttr(),
-        gemm.getBitsAttr(), gemm.getBlockSizeAttr(),
+        preMix.getOutput(), preMix.getQuantOutputs(), gemm.getKAttr(),
+        gemm.getNAttr(), gemm.getBitsAttr(), gemm.getBlockSizeAttr(),
         gemm.getScaleElemSizeAttr(), preMix.getBranchesAttr(),
-        preMix.getHiddenAttr(), preMix.getReductionScaleAttr());
+        preMix.getHiddenAttr(), preMix.getReductionScaleAttr(),
+        preMix.getQuantBlockSizeAttr());
     rewriter.replaceOp(preMix, fused->getResults());
     rewriter.eraseOp(gemm);
     return mlir::success();
