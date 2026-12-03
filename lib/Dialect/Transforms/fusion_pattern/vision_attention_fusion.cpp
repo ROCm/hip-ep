@@ -59,7 +59,7 @@ constexpr std::array<int64_t, 3> kHeadsKeysLast = {1, 2, 0};
 
 /// Smallest finite f16. A fill at or below it vanishes in the softmax as soon
 /// as the row keeps one key, which a shared id vector guarantees.
-constexpr float kMaxMaskFill = -65504.0f;
+
 
 bool hasPerm(mlir::hip::TransposeOp op, llvm::ArrayRef<int64_t> perm) {
   mlir::ArrayAttr attr = op.getPerm();
@@ -133,7 +133,8 @@ struct VisionAttentionFusion
     if (softmax.getRowIds() != softmax.getColIds())
       return rewriter.notifyMatchFailure(
           out, "queries and keys must share one id vector");
-    if (softmax.getFill().convertToFloat() > kMaxMaskFill)
+    if (softmax.getScale().isZero() ||
+        !softmax.getFill().isInfinity() || !softmax.getFill().isNegative())
       return rewriter.notifyMatchFailure(
           out, "masked scores must vanish in the softmax");
 

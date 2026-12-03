@@ -7200,7 +7200,7 @@ extern "C" int hip_matmul_nbits_u4_wmma_padrow(
 extern "C" int hip_matmul_nbits_u4_hc_pre_mix(
     void* stream, int M, int hidden, int K, int group_size, const void* A,
     const void* B, const void* scales, const void* streams, void* output,
-    float reduction_scale)
+    float reduction_scale, void* dequant_scratch)
 {
     constexpr int kBM = 128, kBN = 128, kWtM = 2, kWtN = 4, kBK = 32;
     constexpr int kThreads = GEMM_WG_SZ(kBM, kBN, kWtM, kWtN);
@@ -7210,7 +7210,7 @@ extern "C" int hip_matmul_nbits_u4_hc_pre_mix(
     if (hipdnn_device_is_wave64() || M <= 0 || hidden <= 0 || K % kBK != 0 ||
         group_size <= 0 || group_size % 8 != 0 || N > dequantMaxGridY())
         return -1;
-    _Float16* b_fp16 = ensureDqBuffer(N, K);
+    _Float16* b_fp16 = static_cast<_Float16*>(dequant_scratch);
     if (!b_fp16) return -1;
     const int ngk = (K + group_size - 1) / group_size;
     const int h_per_block = kBN / kWtN;

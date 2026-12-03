@@ -64,6 +64,8 @@ class TestVisionAttention:
             (7296, 2, 72, 2),  # two frames, the edge at a KV tile boundary
             (7296, 1, 72, 5),  # frame edges inside query and KV tiles
             (300, 4, 72, 3),  # sequence not a multiple of the tile
+            (32, 2, 144, 2),
+            (32, 2, 160, 2),
             (256, 2, 64, 4),  # unpadded head size
             (1, 16, 72, 1),  # one patch: the decomposed path
         ],
@@ -78,3 +80,34 @@ class TestVisionAttention:
             model, [q, k, v, _frame_ids(seq, frames)]
         )
         compare_outputs(actual, expected, atol=4e-3)
+
+
+    @pytest.mark.parametrize("case", ["zero_scale", "finite_fill", "large_values"])
+    def test_extreme_attention(self, model_runner, case):
+        seq, heads, dim = 64, 2, 16
+        model = _make_model(seq, heads, dim)
+        for init in model.graph.initializer:
+            if init.name == "scale":
+                init.CopyFrom(numpy_helper.from_array(
+                    np.array(0 if case == "zero_scale" else 1, dtype=np.float16),
+                    "scale"))
+            if init.name == "fill" and case == "finite_fill":
+                init.CopyFrom(numpy_helper.from_array(
+                    np.array(-65504, dtype=np.float16), "fill"))
+        q = np.zeros((seq, heads, dim), dtype=np.float16)
+        k = np.zeros_like(q)
+        v = np.zeros_like(q)
+        ids = np.zeros(seq, dtype=np.int64)
+        if case == "zero_scale":
+            q[:, :, 0] = 1
+            k[0, :, 0] = 8
+            v[0] = 1
+        elif case == "finite_fill":
+            q[:, :, 0] = 1
+            k[:, :, 0] = -65504
+            v[0] = 1
+            ids[:] = np.arange(seq)
+        else:
+            v[:] = 2048
+        actual, expected = model_runner.run_sample(model, [q, k, v, ids])
+        compare_outputs(actual, expected, atol=1e-3)
