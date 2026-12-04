@@ -30,6 +30,31 @@ func.func @middle_part(%a: tensor<2x8xf32>, %b: tensor<2x16xf32>,
   return %s : tensor<2x16xf32>
 }
 
+// The chain is built in a block laid out after the block that reads it back
+// (control flows entry, producer, consumer). Resolving the read erases the
+// chain and the slice %a that fed it, which the walk reaches only later; the
+// walk skips it.
+// CHECK-LABEL: func.func @producer_block_laid_out_later
+// CHECK-SAME: (%[[X:[^:, ]+]]: tensor<2x16xf32>, %[[B:[^:, ]+]]: tensor<2x16xf32>)
+// CHECK-NEXT: cf.br ^bb2
+// CHECK-NEXT: ^bb1:
+// CHECK-NEXT: return %[[B]]
+// CHECK-NEXT: ^bb2:
+// CHECK-NEXT: cf.br ^bb1
+func.func @producer_block_laid_out_later(%x: tensor<2x16xf32>,
+    %b: tensor<2x16xf32>) -> tensor<2x16xf32> {
+  cf.br ^producer
+^consumer:
+  %s = tensor.extract_slice %t1[0, 16] [2, 16] [1, 1] : tensor<2x32xf32> to tensor<2x16xf32>
+  return %s : tensor<2x16xf32>
+^producer:
+  %a = tensor.extract_slice %x[0, 0] [2, 8] [1, 1] : tensor<2x16xf32> to tensor<2x8xf32>
+  %e = tensor.empty() : tensor<2x32xf32>
+  %t0 = tensor.insert_slice %a into %e[0, 0] [2, 8] [1, 1] : tensor<2x8xf32> into tensor<2x32xf32>
+  %t1 = tensor.insert_slice %b into %t0[0, 16] [2, 16] [1, 1] : tensor<2x16xf32> into tensor<2x32xf32>
+  cf.br ^consumer
+}
+
 // Every part is read back. The chain has another reader and stays for it.
 // CHECK-LABEL: func.func @every_part_chain_kept
 // CHECK-SAME: (%[[A:[^:, ]+]]: tensor<2x8xf32>, %[[B:[^:, ]+]]: tensor<2x16xf32>, %[[C:[^:, ]+]]: tensor<2x8xf32>)
