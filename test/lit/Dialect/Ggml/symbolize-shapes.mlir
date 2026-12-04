@@ -13,6 +13,7 @@
 // RUN: hip-mlir-opt %t/kept.mlir --ggml-symbolize-shapes | FileCheck %s --check-prefix=KEPT
 // RUN: hip-mlir-opt %t/kept-all.mlir --ggml-symbolize-shapes | FileCheck %s --check-prefix=FULL
 // RUN: hip-mlir-opt %t/window.mlir --ggml-symbolize-shapes | FileCheck %s --check-prefix=WINDOW
+// RUN: hip-mlir-opt %t/repeat-one.mlir --ggml-symbolize-shapes | FileCheck %s --check-prefix=REPEAT-ONE
 
 //--- derive.mlir
 // The capture ran four tokens through a two-wide embedding of eight rows and
@@ -482,3 +483,36 @@ func.func @main_graph(
   return %sum : tensor<1x1x8x4xf32, #mask>
 }
 }
+
+//--- repeat-one.mlir
+// GGML repeats an elementwise operation's second operand into its first a
+// whole number of times: the first one row (a step's single token), the
+// second is one row too, though it is the rows an index list - a guess even
+// at one - picked.
+
+// REPEAT-ONE: ggml.inferred = {g0 = 1 : i64, g1 = "g1"}
+
+#table = #ggml.layout<ne = [4, 5, 1, 1], nb = [4, 16, 80, 80], offset = 0>
+#ids = #ggml.layout<ne = [1, 1, 1, 1], nb = [4, 4, 4, 4], offset = 0>
+#row = #ggml.layout<ne = [4, 1, 1, 1], nb = [4, 16, 16, 16], offset = 0>
+
+module attributes {ggml.infer_symbols, ggml.symbols = [
+    {name = "g0", inputs = [{input = "ids", dimension = 0 : i64}]},
+    {name = "g1", inputs = [{input = "table", dimension = 1 : i64}]}]} {
+func.func @main_graph(%table: tensor<1x1x5x4xf32, #table> {
+      ggml.source_name = "table", ggml.value_id = 0 : i64},
+    %ids: tensor<1x1x1x1xi32, #ids> {
+      ggml.source_name = "ids", ggml.value_id = 1 : i64},
+    %x: tensor<1x1x1x4xf32, #row> {
+      ggml.source_name = "x", ggml.value_id = 2 : i64})
+    -> tensor<1x1x1x4xf32, #row> {
+  %rows = "ggml.get_rows"(%table, %ids) {
+    ggml.value_id = 3 : i64
+  } : (tensor<1x1x5x4xf32, #table>, tensor<1x1x1x1xi32, #ids>) -> tensor<1x1x1x4xf32, #row>
+  %product = "ggml.mul"(%x, %rows) {
+    ggml.value_id = 4 : i64
+  } : (tensor<1x1x1x4xf32, #row>, tensor<1x1x1x4xf32, #row>) -> tensor<1x1x1x4xf32, #row>
+  return %product : tensor<1x1x1x4xf32, #row>
+}
+}
+

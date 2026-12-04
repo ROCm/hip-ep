@@ -755,7 +755,12 @@ LogicalResult Symbolizer::deriveNode(Operation *op) {
     void equateElements(int64_t slot, int64_t otherSlot) override {
       elements.push_back({slot, otherSlot});
     }
+    void repeatInto(int64_t slot, unsigned dimension, int64_t otherSlot,
+                    unsigned otherDimension) override {
+      repeats.push_back({slot, dimension, otherSlot, otherDimension});
+    }
     SmallVector<std::tuple<int64_t, unsigned, int64_t, unsigned>> pairs;
+    SmallVector<std::tuple<int64_t, unsigned, int64_t, unsigned>> repeats;
     SmallVector<std::pair<int64_t, int64_t>> elements;
   } requirements;
   rule.constrainOperands(requirements);
@@ -775,6 +780,21 @@ LogicalResult Symbolizer::deriveNode(Operation *op) {
       continue;
     if (failed(equate(op, {Product{a->second->shape[dimension]}},
                       {Product{b->second->shape[otherDimension]}})))
+      return reportContradiction();
+  }
+
+  // What is repeated into one element is one element.
+  for (auto [slot, dimension, otherSlot, otherDimension] :
+       requirements.repeats) {
+    auto a = operands.find(slot), b = operands.find(otherSlot);
+    if (a == operands.end() || b == operands.end() || dimension >= kGgmlRank ||
+        otherDimension >= kGgmlRank)
+      continue;
+    const Expr into = solver->resolve(b->second->shape[otherDimension]);
+    if (!into.isConstant() || into.offset != 1)
+      continue;
+    if (failed(equate(op, {Product{a->second->shape[dimension]}},
+                      {Product{constant(1)}})))
       return reportContradiction();
   }
 
