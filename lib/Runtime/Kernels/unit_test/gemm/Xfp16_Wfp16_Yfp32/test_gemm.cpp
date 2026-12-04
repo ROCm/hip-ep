@@ -488,7 +488,9 @@ static int runCase(const Case& raw, const hipdnn_ep_test::timing::RankRow* rank_
   if (workspaceBytes && (!call(db,workspace,workspaceBytes-1) || !call(db,output,workspaceBytes)))
     throw std::runtime_error("GEMM workspace guard failed");
   auto validate=[&]() {
-    if(call(db,workspace,workspaceBytes)||hipStreamSynchronize(stream)!=hipSuccess||
+    const int rc=call(db,workspace,workspaceBytes);
+    if(rc==-1)throw std::runtime_error("GEMM request rejected (hip_gemm_strided_batched returned -1)");
+    if(rc||hipStreamSynchronize(stream)!=hipSuccess||
        hipMemcpy(y.data(),dy,y.size()*sizeof(Output),hipMemcpyDeviceToHost)!=hipSuccess)
       throw std::runtime_error("GEMM launch/readback failed");
     double ssd=0,ssr=0;
@@ -539,6 +541,25 @@ static int runCase(const Case& raw, const hipdnn_ep_test::timing::RankRow* rank_
   csv.write({shape,selected,ms,relL2,"PASS"});
   return 0;
 }
+
+// Transposed A (TA=1) with M <= 16 on the typed strided-batched route: a
+// 16-bit input with an FP32 output (any batch count). The batched route's
+// M <= 16 default (the cooperative direct_nt kernel) has no transposed-A
+// instance; these calls used to return -1. Each must run and match the CPU
+// reference. M covers 1, values below 16 and 16; K >= 512 takes the K-split
+// entries. COVERAGE runs tier <= N.
+static const struct { int tier; Case c; } kTransASmallM[] = {
+    // tier   m     n      k  ta tb crows ccols alpha beta         B ag bg
+    {1, {1, 2048, 2048, 1, 0, 1, -1, 1.0f, 0.0f, "ta-smallM", 1, 1, 1}},
+    {1, {16, 2048, 2048, 1, 1, 1, -1, 1.0f, 1.0f, "ta-smallM", 1, 1, 1}},
+    {1, {7, 320, 256, 1, 0, 1, -1, 1.0f, 0.0f, "ta-smallM", 4, 2, 1}},
+    {2, {5, 4096, 4096, 1, 0, 5, -1, 1.0f, 0.5f, "ta-smallM", 1, 1, 1}},
+    {2, {12, 1024, 640, 1, 1, 1, -1, 0.75f, 0.0f, "ta-smallM", 2, 1, 2}},
+    {2, {3, 67, 129, 1, 0, 3, 1, 1.0f, 0.25f, "ta-smallM", 1, 1, 1}},
+    {3, {15, 4096, 14336, 1, 1, 1, -1, 1.0f, 0.0f, "ta-smallM", 1, 1, 1}},
+    {3, {9, 2048, 1024, 1, 0, 1, -1, 1.0f, 1.0f, "ta-smallM", 8, 1, 1}},
+    {3, {2, 513, 512, 1, 1, 1, -1, 1.0f, 0.0f, "ta-smallM", 4, 4, 1}},
+};
 
 int main(int argc, char** argv) {
   hipdnn_ep_test::timing::printTimingMode();
@@ -673,7 +694,16 @@ int main(int argc, char** argv) {
   } catch(const std::exception& error) {
     std::fprintf(stderr,"GEMM coverage: %s\n",error.what());return 1;
   }
+  // Transposed-A small-M regression list (see kTransASmallM).
+  size_t taSmallCount = 0;
+  for (const auto& r : kTransASmallM) taSmallCount += r.tier <= tier;
+  std::printf("%s coverage=%d -> running %zu transposed-A small-M cases\n",
+              kDtypeName, tier, taSmallCount);
+  for (const auto& r : kTransASmallM)
+    if (r.tier <= tier)
+      try { failures += runCase(r.c); }
+      catch(const std::exception& error){std::fprintf(stderr,"GEMM transposed-A small M: %s\n",error.what());return 1;}
   std::printf("%s %s (%d/%zu case(s) failing)\n", kDtypeName,
-              failures ? "SOME FAILED" : "ALL PASS", failures, count);
+              failures ? "SOME FAILED" : "ALL PASS", failures, count + taSmallCount);
   return failures ? 1 : 0;
 }

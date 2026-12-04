@@ -663,7 +663,10 @@ static GemmBatchChoice gemmBatchChoice(int m,int n,int k,int ta,int tb,int in,in
   if(in==out&&batches==1&&ag==1&&bg==1&&!grid_split&&!small_grid)return choice;
   if((in==0||in==3)&&!hipdnn_device_is_wave64()) {
     choice.family=2;
-    choice.id=grid_split?3:m<=16?26:m<=32?2:m<=64?3:(k%32==16?7:6);
+    // The M <= 16 cooperative entry (26, direct_nt=2) has no transposed-A
+    // instance; transposed A starts from the 16-row WMMA tile, which the
+    // K-split upgrade below may deepen.
+    choice.id=grid_split?3:m<=16?(ta?0:26):m<=32?2:m<=64?3:(k%32==16?7:6);
     if (small_grid) {
       const int64_t grid=((int64_t(n)+63)/64)*batches;
       const int wanted=int((gemmBatchCores()*4+grid-1)/grid);

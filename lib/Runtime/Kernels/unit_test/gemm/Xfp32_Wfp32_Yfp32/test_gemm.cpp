@@ -488,7 +488,9 @@ static int runCase(const Case& raw, const hipdnn_ep_test::timing::RankRow* rank_
   if (workspaceBytes && (!call(db,workspace,workspaceBytes-1) || !call(db,output,workspaceBytes)))
     throw std::runtime_error("GEMM workspace guard failed");
   auto validate=[&]() {
-    if(call(db,workspace,workspaceBytes)||hipStreamSynchronize(stream)!=hipSuccess||
+    const int rc=call(db,workspace,workspaceBytes);
+    if(rc==-1)throw std::runtime_error("GEMM request rejected (hip_gemm_strided_batched returned -1)");
+    if(rc||hipStreamSynchronize(stream)!=hipSuccess||
        hipMemcpy(y.data(),dy,y.size()*sizeof(Output),hipMemcpyDeviceToHost)!=hipSuccess)
       throw std::runtime_error("GEMM launch/readback failed");
     double ssd=0,ssr=0;

@@ -264,6 +264,15 @@ attention score precision is provided by the runtime cast adapter. Unsupported
 layouts/dtypes fail explicitly. FP64 and wave64 routes remain the existing
 custom fallback families; this integration's GPU validation targets gfx1151.
 
+Strided-batched calls that leave the uniform single-matrix route (an F16/BF16
+input with an F32 output, more than one batch, shared operands or a small
+output grid) use the typed batched families in `gemm_batched_impl.h`. Their
+F16/BF16 `M <= 16` default is the cooperative direct kernel (batched WMMA entry
+26), which has no transposed-A instance. Transposed A starts from the 16-row
+WMMA tile (entry 0) instead, and the existing K-split upgrade may deepen it
+(entries 8/16), so these calls run instead of returning unsupported (-1).
+Transposed A has no batched LUT key; every other choice is unchanged.
+
 `HIPDNN_GEMM_LUT_LOG=1` reports table loading, exact/nearest selection and misses;
 `HIPDNN_EP_DEBUG=1` adds the runtime entry, LUT preflight and final WMMA geometry.
 Use kernel tracing to identify the actual launch after remapping. Performance
