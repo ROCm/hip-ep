@@ -11,10 +11,14 @@
 #include "hipdnn_ep_runtime.h"
 #include "op_profile.h"
 
+#include <algorithm>
 #include <array>
+#include <climits>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <set>
+#include <string>
 
 namespace {
 int failures = 0;
@@ -302,8 +306,126 @@ static void testRuntimeLutKey() {
             "modelookup_mrope_r64_t11_h11_w10_layout1_scale0.5_rows4096") == 0);
   CHECK(!hipdnn_ep::pagedRuntimeKey(key, 8, d, info, &m, false));
 }
+// Online-tuning reuse classes for CI-shaped growing contexts: chunk-512
+// prefill then 127 single-token decode steps (Qwen3.8-27B Page geometry and
+// CI runner pools). Exact keys are one per call and overflow the 256-entry
+// runtime cache at 64K; tuning classes must stay few, separate decode from
+// prefill, and never alias an exact LUT key.
+static void testRuntimeTuningClassKey() {
+  struct Run {
+    int prompt, pool;
+  };
+  const Run runs[] = {
+      {2388, 21}, {18397, 84}, {34917, 150}, {67957, 282}, {262144, 1025}};
+  for (const auto &run : runs) {
+    std::set<std::string> exact, classes, decode_classes;
+    auto add = [&](int queries, int post) {
+      hip_paged_attention_f16_desc d{};
+      d.phase = queries <= 1 ? HIP_PAGED_ATTENTION_DECODE
+                             : HIP_PAGED_ATTENTION_PREFILL;
+      d.batch = 1;
+      d.tokens = queries;
+      d.num_heads = 24;
+      d.kv_num_heads = 4;
+      d.head_dim = 256;
+      d.num_pages = run.pool;
+      d.page_size = 256;
+      d.table_columns = run.pool;
+      d.local_window_size = -1;
+      const hip_paged_attention_runtime_info info{0, queries, post, post};
+      char key[768], tuning[768];
+      CHECK(hipdnn_ep::pagedRuntimeKey(key, sizeof(key), d, info, nullptr,
+                                       false));
+      CHECK(hipdnn_ep::pagedRuntimeTuningKey(tuning, sizeof(tuning), d, info,
+                                             nullptr, false));
+      CHECK(std::strstr(tuning, "_kvclass") && !std::strstr(tuning, "_maxkv"));
+      exact.insert(key);
+      classes.insert(tuning);
+      if (queries <= 1)
+        decode_classes.insert(tuning);
+    };
+    for (int start = 0; start < run.prompt; start += 512)
+      add(std::min(512, run.prompt - start), std::min(run.prompt, start + 512));
+    for (int step = 1; step <= 127; ++step)
+      add(1, run.prompt + step);
+    for (const auto &k : classes)
+      CHECK(!exact.count(k));
+    CHECK(decode_classes.size() <= 2);
+    CHECK(classes.size() <=
+          size_t(hipdnn_ep::pagedRuntimeKvClass(run.prompt + 127)) + 4);
+    CHECK(classes.size() < 256);
+    if (run.prompt >= 67957)
+      CHECK(exact.size() > 256);
+  }
+  CHECK(hipdnn_ep::pagedRuntimeKvClass(1) == 0);
+  CHECK(hipdnn_ep::pagedRuntimeKvClass(65536) == 16);
+  CHECK(hipdnn_ep::pagedRuntimeKvClass(65537) == 17);
+  CHECK(hipdnn_ep::pagedRuntimeKvClass(131072) == 17);
+  CHECK(hipdnn_ep::pagedRuntimeKvClass(INT32_MAX) == 31);
+  // Every non-length descriptor field still separates tuning classes.
+  hip_paged_attention_f16_desc base{};
+  base.phase = HIP_PAGED_ATTENTION_PREFILL;
+  base.batch = 2;
+  base.tokens = 512;
+  base.num_heads = 24;
+  base.kv_num_heads = 4;
+  base.head_dim = 256;
+  base.num_pages = 282;
+  base.page_size = 256;
+  base.table_columns = 141;
+  base.local_window_size = -1;
+  const hip_paged_attention_runtime_info info{0, 512, 40000, 30000};
+  char reference[768], other[768];
+  CHECK(hipdnn_ep::pagedRuntimeTuningKey(reference, sizeof(reference), base,
+                                         info, nullptr, false));
+  auto differs = [&](hip_paged_attention_f16_desc d,
+                     hip_paged_attention_runtime_info i,
+                     const hip_paged_attention_mrope_f16_desc *m, bool online) {
+    CHECK(hipdnn_ep::pagedRuntimeTuningKey(other, sizeof(other), d, i, m,
+                                           online));
+    return std::strcmp(reference, other) != 0;
+  };
+  auto mutate = [&](auto change) {
+    auto d = base;
+    change(d);
+    return differs(d, info, nullptr, false);
+  };
+  CHECK(mutate([](auto &d) { d.phase = HIP_PAGED_ATTENTION_DECODE; }));
+  CHECK(mutate([](auto &d) { d.batch = 3; }));
+  CHECK(mutate([](auto &d) { d.tokens = 373; }));
+  CHECK(mutate([](auto &d) { d.num_heads = 32; }));
+  CHECK(mutate([](auto &d) { d.kv_num_heads = 8; }));
+  CHECK(mutate([](auto &d) { d.head_dim = 128; }));
+  CHECK(mutate([](auto &d) { d.num_pages = 283; }));
+  CHECK(mutate([](auto &d) { d.page_size = 128; }));
+  CHECK(mutate([](auto &d) { d.table_columns = 142; }));
+  CHECK(mutate([](auto &d) { d.local_window_size = 4096; }));
+  CHECK(mutate([](auto &d) { d.scale = 0.5f; }));
+  CHECK(differs(base, info, nullptr, true));
+  hip_paged_attention_runtime_info shorter = info;
+  shorter.max_queries = 256;
+  CHECK(differs(base, shorter, nullptr, false));
+  shorter = info;
+  shorter.max_kv = 65537;
+  CHECK(differs(base, shorter, nullptr, false));
+  shorter = info;
+  shorter.max_kv = 32769;
+  shorter.min_kv = 1;
+  CHECK(!differs(base, shorter, nullptr, false));
+  hip_paged_attention_mrope_f16_desc m{};
+  m.rotary_dim = 64;
+  m.section_t = 11;
+  m.section_h = 11;
+  m.section_w = 10;
+  m.mrope_layout = 1;
+  m.rotary_scale = 0.5f;
+  m.max_position = 4096;
+  CHECK(differs(base, info, &m, false));
+  CHECK(std::strstr(other, "_mrope_r64_t11_h11_w10_layout1_scale0.5_rows4096"));
+}
 int main() {
   testRuntimeLutKey();
+  testRuntimeTuningClassKey();
   testCompiledPageBoundary();
   testCompiledCacheOutputBinding();
   if (failures)

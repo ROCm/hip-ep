@@ -22,4 +22,11 @@ int utPagedRuntimeStatus(UtPagedRuntime *);
 void utPagedRuntimeCheckCacheBindings(UtPagedRuntime *, const hip_paged_attention_f16_desc &, int expected);
 
 void utPagedRuntimeLogKey(const char *shape);
+
+// Growing-context regression through wrap_paged_attention: one prefill, then
+// more distinct decode lengths than the exact runtime cache holds, twice.
+// Online tuning may run once per (descriptor, power-of-two max_kv) class; the
+// second pass must not tune again although exact keys were evicted. Checks
+// output, device status and appended cache bytes. Throws on failure.
+void utPagedRuntimeCheckClassReuse();
 const char *utPagedRuntimeSource();

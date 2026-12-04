@@ -226,6 +226,18 @@ the owning shared timer, five groups and operand rotation are unchanged.
 Use native coverage tiers for the full native contract. Runtime execution with
 rank rows, config pins or the original-Flash comparison is rejected.
 
+Without a matching table entry the wrapper tunes online once per descriptor
+class: every field of the exact runtime key except `max_kv`, which is replaced
+by its power-of-two class (the dense GQA tuner buckets skv the same way). New or
+evicted exact keys of a tuned class reuse its winner without synchronization;
+the exact key remains the LUT/alias identity and the reported runtime key.
+`make test_runtime_reuse RUNTIME=1 HIP_SDK=<sdk>` drives one prefill and 300
+growing decode lengths through `wrap_paged_attention` twice (more distinct keys
+than the 256-entry exact cache holds). It fails if online tuning repeats within
+a class or after warm-up, and checks the last output against an FP64-accumulated
+CPU reference, device status and every appended cache byte. It prints
+`RUNTIME_CLASS_REUSE PASS` with the tuning and reuse counts.
+
 ### Deploying native winners through the model runtime
 
 The `shape` field remains the complete native recipe for exact UT replay, including

@@ -146,13 +146,18 @@ ifeq ($(CSV_FRESH),1)
 	@if exist "$(subst /,\,$(RESULTS_CSV))" del "$(subst /,\,$(RESULTS_CSV))"
 endif
 	$(RUN) --b $(B) --h $(H) --g $(G) --d $(D) --pages $(P) --page-size $(S) --table-columns $(M) --q-lens $(QLENS) --past $(PAST) --rotary $(ROTARY) --rotary-dim $(ROTARY_DIM) --interleaved $(INTERLEAVED) --max-position $(MAX_POSITION) --scale $(SCALE) --window $(WINDOW) --softcap $(SOFTCAP) --map $(MAP) --shared-prefix $(SHARED_PREFIX) --seed $(SEED) --error $(ERROR) --phase $(PHASE)
+test_runtime_reuse: $(TARGET)
+ifneq ($(RUNTIME),1)
+	$(error test_runtime_reuse requires RUNTIME=1)
+endif
+	$(RUN) --runtime-class-reuse 1
 build: $(TARGET)
 ifneq ($(PKG_DIR),)
 	@copy /Y "$(subst /,\,$(TARGET))" "$(subst /,\,$(PKG_DIR))/$(PKG_NAME)" >nul
 endif
 clean:
 	@if exist "$(subst /,\,$(BUILD_DIR))" rmdir /s /q "$(subst /,\,$(BUILD_DIR))"
-.PHONY: test test_custom build clean
+.PHONY: test test_custom test_runtime_reuse build clean
 
 FORCE:
 .PHONY: FORCE

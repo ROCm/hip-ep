@@ -654,6 +654,11 @@ int stage_runtime_metadata(hipStream_t stream, const int32_t *input, size_t byte
 // Configurations are scalar values, never cached request data or GPU pointers.
 // Include the device, mode and the full dynamic runtime key, and bound storage.
 thread_local std::map<std::string, hipdnn_ep::PagedAttentionResult> runtime_configs;
+// Online winners per power-of-two max_kv class (pagedRuntimeTuningKey). An
+// exact key that is new or was evicted reuses its class winner instead of
+// tuning again; the bounded class set grows only logarithmically with length.
+thread_local std::map<std::string, hipdnn_ep::PagedAttentionResult> runtime_tuned;
+constexpr size_t kRuntimeConfigCapacity = 256;
 thread_local const char *runtime_last_key = nullptr;
 thread_local const char *runtime_last_source = nullptr;
 }
@@ -804,7 +809,23 @@ static int runtime_impl(
   } else {
     selected = online ? hipdnn_ep::PagedAttentionResult{gqa_paged_default(d), "online"}
                       : hipdnn_ep::resolvePagedAttention(d, key);
+    std::string tuning_key;
+    bool class_reuse = false;
     if (selected.source.rfind("lookup:", 0) != 0) {
+      char class_buffer[768];
+      if (!hipdnn_ep::pagedRuntimeTuningKey(class_buffer, sizeof(class_buffer), d, *host_info,
+                                            mrope_input ? &fused : nullptr, online))
+        return HIP_PAGED_ATTENTION_INVALID_ARGUMENT;
+      tuning_key = std::to_string(device) + ":" + class_buffer;
+      const auto tuned = runtime_tuned.find(tuning_key);
+      if (tuned != runtime_tuned.end() && gqa_paged_config_valid(d, tuned->second.config)) {
+        // Same descriptor class already tuned on this device and thread.
+        selected.config = tuned->second.config;
+        selected.source += "->autotune:runtime-class";
+        class_reuse = true;
+      }
+    }
+    if (selected.source.rfind("lookup:", 0) != 0 && !class_reuse) {
       // Qualify the append with the same sticky device guard, including on
       // the fixed-context path that needs no metadata readback. Tune only the
       // existing shared attention launches; never append a second time.
@@ -824,7 +845,9 @@ static int runtime_impl(
           reinterpret_cast<float *>(base + native.partial), pg, &selected.config);
       if (rc) return rc;
       selected.source += "->autotune:runtime-prepare";
-      if (runtime_configs.size() >= 256) runtime_configs.erase(runtime_configs.begin());
+      if (runtime_tuned.size() >= kRuntimeConfigCapacity) runtime_tuned.erase(runtime_tuned.begin());
+      runtime_tuned[tuning_key] = selected;
+      if (runtime_configs.size() >= kRuntimeConfigCapacity) runtime_configs.erase(runtime_configs.begin());
       runtime_configs[cache_key] = selected;
       runtime_last_key = runtime_configs.find(cache_key)->first.c_str() + cache_key.size() - key.size();
       runtime_last_source = runtime_configs.find(cache_key)->second.source.c_str();
@@ -836,7 +859,7 @@ static int runtime_impl(
           reinterpret_cast<float *>(base + native.partial), pg, selected.config);
       return rc ? HIP_PAGED_ATTENTION_HIP_ERROR : 0;
     }
-    if (runtime_configs.size() >= 256) runtime_configs.erase(runtime_configs.begin());
+    if (runtime_configs.size() >= kRuntimeConfigCapacity) runtime_configs.erase(runtime_configs.begin());
     runtime_configs[cache_key] = selected;
       runtime_last_key = runtime_configs.find(cache_key)->first.c_str() + cache_key.size() - key.size();
       runtime_last_source = runtime_configs.find(cache_key)->second.source.c_str();

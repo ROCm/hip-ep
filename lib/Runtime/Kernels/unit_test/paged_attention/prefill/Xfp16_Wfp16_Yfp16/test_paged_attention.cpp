@@ -896,6 +896,14 @@ int main(int argc,char** argv){
     probe.batch=INT32_MAX;probe.table_columns=2;
     if(!hip_paged_attention_f16_workspace_size(&probe,&probe_bytes))
       throw std::runtime_error("generic workspace accepted overflowing table indexing");
+#ifdef HIPDNN_UT_PAGED_RUNTIME
+    if(argc==3&&std::string(argv[1])=="--runtime-class-reuse"){
+      if(std::string(argv[2])!="1")throw std::invalid_argument("--runtime-class-reuse expects 1");
+      try{hipdnn_ep_test::GpuExecutionScope admission([]{check(hipDeviceSynchronize());});utPagedRuntimeCheckClassReuse();}
+      catch(const std::exception& e){std::printf("RUNTIME_CLASS_REUSE FAIL %s\n",e.what());return 1;}
+      return 0;
+    }
+#endif
 bool single=false,list_cases=false;int coverage=3;Case c=parse_single(argc,argv,single,coverage,list_cases);if(single)validate_case(c);
     if(c.compare){
 #ifdef HIPDNN_UT_COMPARE_ORIGINAL_GQA

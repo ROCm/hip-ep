@@ -9,6 +9,11 @@
 #include <algorithm>
 #include <vector>
 #include <cstdio>
+#include <cmath>
+#include <cstring>
+#include <memory>
+#include <random>
+#include <string>
 
 struct UtPagedRuntime {
   hipStream_t stream{};
@@ -217,4 +222,143 @@ void utPagedRuntimeLogKey(const char *shape) {
   if (!key) throw std::runtime_error("runtime key unavailable after successful call");
   std::printf("UT_RUNTIME_KEY {\"shape\":\"%s\",\"key\":\"%s\",\"source\":\"%s\"}\n",
               shape,key,utPagedRuntimeSource());
+}
+
+namespace {
+// Host FP16 helpers for the class-reuse check (IEEE binary16, RNE).
+uint16_t toHalf(float f) {
+  uint32_t x; std::memcpy(&x, &f, 4);
+  const uint32_t sign = (x >> 16) & 0x8000u;
+  int32_t exp = int32_t((x >> 23) & 0xff) - 127 + 15;
+  uint32_t mant = x & 0x7fffffu;
+  if (exp <= 0) {
+    if (exp < -10) return uint16_t(sign);
+    mant |= 0x800000u;
+    const uint32_t shift = uint32_t(14 - exp);
+    uint32_t half = mant >> shift;
+    const uint32_t rem = mant & ((1u << shift) - 1), mid = 1u << (shift - 1);
+    if (rem > mid || (rem == mid && (half & 1))) ++half;
+    return uint16_t(sign | half);
+  }
+  uint32_t half = (uint32_t(exp) << 10) | (mant >> 13);
+  const uint32_t rem = mant & 0x1fffu;
+  if (rem > 0x1000u || (rem == 0x1000u && (half & 1))) ++half;
+  return uint16_t(sign | (half >= 0x7c00u ? 0x7c00u : half));
+}
+float fromHalf(uint16_t h) {
+  const uint32_t sign = uint32_t(h & 0x8000u) << 16;
+  uint32_t exp = (h >> 10) & 0x1f, mant = h & 0x3ffu, x;
+  if (!exp) {
+    if (!mant) x = sign;
+    else { exp = 127 - 15 + 1; while (!(mant & 0x400u)) { mant <<= 1; --exp; } x = sign | (exp << 23) | ((mant & 0x3ffu) << 13); }
+  } else if (exp == 31) x = sign | 0x7f800000u | (mant << 13);
+  else x = sign | ((exp + 127 - 15) << 23) | (mant << 13);
+  float f; std::memcpy(&f, &x, 4); return f;
+}
+} // namespace
+
+void utPagedRuntimeCheckClassReuse() {
+  constexpr int H = 8, G = 2, D = 128, S = 16, prompt = 40, steps = 300, pages = 24;
+  constexpr int total = prompt + steps;
+  static_assert((total + S - 1) / S <= pages, "trajectory must fit the table");
+  std::mt19937 rng(1204);
+  std::uniform_real_distribution<float> dist(-1.f, 1.f);
+  std::vector<uint16_t> q(size_t(prompt) * H * D), k(size_t(total) * G * D), v(k.size());
+  for (auto *values : {&q, &k, &v})
+    for (auto &x : *values) x = toHalf(dist(rng));
+  std::vector<int32_t> table(pages), cum, past;
+  for (int i = 0; i < pages; ++i) table[i] = pages - 1 - i;
+  for (int i = 0; i <= steps; ++i) {
+    cum.push_back(0); cum.push_back(i ? 1 : prompt); past.push_back(i ? prompt + i - 1 : 0);
+  }
+  std::unique_ptr<UtPagedRuntime, decltype(&utPagedRuntimeDestroy)> p(utPagedRuntimeCreate(), &utPagedRuntimeDestroy);
+  std::vector<void *> owned;
+  auto upload = [&](const void *data, size_t bytes) {
+    void *ptr = nullptr;
+    checked(hipMalloc(&ptr, bytes));
+    owned.push_back(ptr);
+    if (data) checked(hipMemcpy(ptr, data, bytes, hipMemcpyHostToDevice));
+    else checked(hipMemset(ptr, 0, bytes));
+    return ptr;
+  };
+  try {
+    const size_t pool_bytes = size_t(pages) * S * G * D * 2;
+    auto *dq = upload(q.data(), q.size() * 2), *dk = upload(k.data(), k.size() * 2), *dv = upload(v.data(), v.size() * 2);
+    auto *kp = upload(nullptr, pool_bytes), *vp = upload(nullptr, pool_bytes), *out = upload(nullptr, q.size() * 2);
+    auto *dt = upload(table.data(), table.size() * 4), *dc = upload(cum.data(), cum.size() * 4), *dp = upload(past.data(), past.size() * 4);
+    auto call = [&](int i) {
+      hip_paged_attention_f16_desc d{};
+      d.q = dq; d.k_new = static_cast<uint16_t *>(dk) + size_t(past[i]) * G * D;
+      d.v_new = static_cast<uint16_t *>(dv) + size_t(past[i]) * G * D;
+      d.k_pool = kp; d.v_pool = vp; d.o = out; d.block_table = static_cast<int32_t *>(dt);
+      d.cum = static_cast<int32_t *>(dc) + 2 * i; d.past_seqlens = static_cast<int32_t *>(dp) + i;
+      d.batch = 1; d.tokens = cum[2 * i + 1]; d.num_heads = H; d.kv_num_heads = G; d.head_dim = D;
+      d.num_pages = pages; d.page_size = S; d.table_columns = pages; d.local_window_size = -1;
+      if (utPagedRuntimeCall(p.get(), d) || utPagedRuntimeStatus(p.get()))
+        throw std::runtime_error("class reuse: runtime call failed");
+      return std::string(utPagedRuntimeSource());
+    };
+    auto tuned = [](const std::string &source) {
+      return source.size() >= 26 && source.compare(source.size() - 26, 26, "->autotune:runtime-prepare") == 0;
+    };
+    // Five classes: prefill, then decode max_kv in (32,64], (64,128], (128,256], (256,512].
+    constexpr int kClasses = 5;
+    int first = 0, second = 0, reused = 0;
+    for (int pass = 0; pass < 2; ++pass)
+      for (int i = 0; i <= steps; ++i) {
+        const auto source = call(i);
+        int &count = pass ? second : first;
+        count += tuned(source);
+        reused += source.find("->autotune:runtime-class") != std::string::npos;
+        if (count > kClasses)
+          throw std::runtime_error("class reuse: online tuning repeated within a length class (pass " +
+                                   std::to_string(pass) + ", call " + std::to_string(i) + ", source " + source + ")");
+      }
+    if (first < 1 || second > first || reused < steps - kClasses)
+      throw std::runtime_error("class reuse: unexpected tuning/reuse counts");
+    // Last decode output against an FP64-accumulated CPU reference.
+    std::vector<uint16_t> got(size_t(H) * D);
+    checked(hipMemcpy(got.data(), out, got.size() * 2, hipMemcpyDeviceToHost));
+    double err = 0, norm = 0;
+    const float scale = 1.0f / std::sqrt(float(D));
+    for (int h = 0; h < H; ++h) {
+      const int g = h / (H / G);
+      std::vector<double> score(total);
+      double peak = -INFINITY;
+      for (int t = 0; t < total; ++t) {
+        double dot = 0;
+        for (int d = 0; d < D; ++d)
+          dot += double(fromHalf(q[size_t(h) * D + d])) * fromHalf(k[(size_t(t) * G + g) * D + d]);
+        score[t] = dot * scale; peak = std::max(peak, score[t]);
+      }
+      double sum = 0;
+      for (auto &s : score) { s = std::exp(s - peak); sum += s; }
+      for (int d = 0; d < D; ++d) {
+        double ref = 0;
+        for (int t = 0; t < total; ++t) ref += score[t] * fromHalf(v[(size_t(t) * G + g) * D + d]);
+        ref /= sum;
+        const double diff = fromHalf(got[size_t(h) * D + d]) - ref;
+        err += diff * diff; norm += ref * ref;
+      }
+    }
+    const double rel = std::sqrt(err / norm);
+    if (!(rel < 2e-2)) throw std::runtime_error("class reuse: decode output CPU reference FAIL");
+    std::vector<uint16_t> kpool(pool_bytes / 2), vpool(pool_bytes / 2);
+    checked(hipMemcpy(kpool.data(), kp, pool_bytes, hipMemcpyDeviceToHost));
+    checked(hipMemcpy(vpool.data(), vp, pool_bytes, hipMemcpyDeviceToHost));
+    for (int t = 0; t < total; ++t) {
+      const size_t at = (size_t(table[t / S]) * S + t % S) * G * D;
+      if (std::memcmp(&kpool[at], &k[size_t(t) * G * D], size_t(G) * D * 2) ||
+          std::memcmp(&vpool[at], &v[size_t(t) * G * D], size_t(G) * D * 2))
+        throw std::runtime_error("class reuse: appended cache bytes differ");
+    }
+    for (void *ptr : owned) checked(hipFree(ptr));
+    owned.clear();
+    std::printf("RUNTIME_CLASS_REUSE PASS calls=%d distinct_lengths=%d tuned_first_pass=%d tuned_second_pass=%d class_reuse=%d relL2=%.3g\n",
+                2 * (steps + 1), steps + 1, first, second, reused, rel);
+  } catch (...) {
+    (void)hipDeviceSynchronize();
+    for (void *ptr : owned) (void)hipFree(ptr);
+    throw;
+  }
 }
