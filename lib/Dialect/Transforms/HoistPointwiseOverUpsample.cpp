@@ -1,0 +1,209 @@
+/*
+ * Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+ * Licensed under the MIT License.
+ */
+//===- HoistPointwiseOverUpsample.cpp - Pointwise ops before upsampling ---===//
+//
+// A nearest-neighbour upsample copies each input element to several output
+// positions, so an elementwise op behind it computes the same value several
+// times:
+//
+//   %ra = hip.resize(%ctx) ins(%a : tensor<1x64x40x40xf16>)
+//             outs(%e0 : tensor<1x64x80x80xf16>) {mode = 0, ...}
+//   %rb = hip.resize(%ctx) ins(%b : tensor<1x64x40x40xf16>)
+//             outs(%e1 : tensor<1x64x80x80xf16>) {mode = 0, ...}
+//   %y  = hip.add(%ctx) ins(%ra, %rb : tensor<1x64x80x80xf16>, ...)
+//             outs(%e2 : tensor<1x64x80x80xf16>)
+//
+// Both resizes place the same input position at each output position, so the
+// sum of two copies is the copy of the sum:
+//
+//   %s = hip.add(%ctx) ins(%a, %b : tensor<1x64x40x40xf16>, ...)
+//            outs(%e3 : tensor<1x64x40x40xf16>)
+//   %y = hip.resize(%ctx) ins(%s : tensor<1x64x40x40xf16>)
+//            outs(%e4 : tensor<1x64x80x80xf16>) {mode = 0, ...}
+//
+// The add runs on a quarter of the elements and one resize is gone. With one
+// upsampled operand and single-element ones (a scalar constant, say), the op
+// shrinks the same way and the kernel count is unchanged.
+//
+// The pass does not name hip.resize: it takes any op that implements
+// ElementMoveOpInterface, moves elements, and returns more elements than it
+// reads. An elementwise op commutes with such an op when every one of its
+// tensor operands is either a single element or the result of the same move
+// (same op, attributes and other operands) of an input of one type.
+//
+//===----------------------------------------------------------------------===//
+
+#include "RocMlirFusionPredicates.h"
+
+#include "hip/Dialect/IR/HipDialect.h"
+#include "hip/Dialect/Transforms/Passes.h"
+
+#include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/Dialect/Tensor/IR/Tensor.h"
+#include "mlir/IR/PatternMatch.h"
+#include "mlir/Interfaces/DestinationStyleOpInterface.h"
+
+#include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/SetVector.h"
+#include "llvm/ADT/Statistic.h"
+
+#define DEBUG_TYPE "hip-hoist-pointwise-over-upsample"
+
+STATISTIC(NumOpsHoisted,
+          "Number of pointwise ops moved before the upsample of their "
+          "operands");
+
+namespace mlir::hip {
+
+#define GEN_PASS_DEF_HOISTPOINTWISEOVERUPSAMPLEPASS
+#include "hip/Dialect/Transforms/Passes.h.inc"
+
+namespace {
+
+/// The one operand `move` copies its result elements from, or null when
+/// `move` does more than copy the elements of one operand.
+static OpOperand *getMovedOperand(ElementMoveOpInterface move) {
+  if (!move.movesElements() || move->getNumResults() != 1)
+    return nullptr;
+  SmallVector<OpOperand *> moved = move.getMovedOperands();
+  return moved.size() == 1 ? moved.front() : nullptr;
+}
+
+/// Whether `lhs` and `rhs` place the same input position at each output
+/// position: the same op with the same attributes and result type, reading
+/// inputs of one type. Their destinations hold no data yet, and any other
+/// operand must be the same value.
+static bool isSameMove(ElementMoveOpInterface lhs, ElementMoveOpInterface rhs) {
+  if (lhs->getName() != rhs->getName() ||
+      lhs->getAttrDictionary() != rhs->getAttrDictionary() ||
+      lhs->getNumOperands() != rhs->getNumOperands() ||
+      lhs->getResult(0).getType() != rhs->getResult(0).getType())
+    return false;
+  unsigned movedIndex = getMovedOperand(lhs)->getOperandNumber();
+  if (getMovedOperand(rhs)->getOperandNumber() != movedIndex)
+    return false;
+  auto lhsDps = dyn_cast<DestinationStyleOpInterface>(*lhs);
+  for (unsigned index : llvm::seq<unsigned>(0, lhs->getNumOperands())) {
+    Value lhsOperand = lhs->getOperand(index);
+    Value rhsOperand = rhs->getOperand(index);
+    bool sameType = lhsOperand.getType() == rhsOperand.getType();
+    if (index == movedIndex ||
+        (lhsDps && lhsDps.isDpsInit(&lhs->getOpOperand(index)))) {
+      if (!sameType)
+        return false;
+    } else if (lhsOperand != rhsOperand) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/// Rebuilds `op` on the inputs of the upsamples that feed it and upsamples its
+/// result once. Returns false, leaving the IR unchanged, when `op` does not
+/// commute with its producers or would not shrink.
+static bool hoist(Operation *op, RewriterBase &rewriter) {
+  auto dps = dyn_cast<DestinationStyleOpInterface>(op);
+  if (!dps || dps.getNumDpsInits() != 1 || op->getNumResults() != 1)
+    return false;
+  auto resultType = dyn_cast<RankedTensorType>(op->getResult(0).getType());
+  if (!resultType || !resultType.hasStaticShape())
+    return false;
+  // The op would also run on input elements the upsample does not copy; an
+  // integer divide there may divide by zero, which the graph never did.
+  if (isa<DivOp, ModOp>(op) && isa<IntegerType>(resultType.getElementType()))
+    return false;
+
+  // Every tensor operand is one element, which reads the same everywhere, or
+  // the result of the same move, which this op is the only reader of.
+  ElementMoveOpInterface first;
+  llvm::SmallSetVector<Operation *, 2> moves;
+  SmallVector<OpOperand *, 2> movedInputs;
+  for (OpOperand *input : dps.getDpsInputOperands()) {
+    auto type = dyn_cast<RankedTensorType>(input->get().getType());
+    if (!type)
+      continue;
+    if (type.hasStaticShape() && type.getNumElements() == 1)
+      continue;
+    auto move = input->get().getDefiningOp<ElementMoveOpInterface>();
+    if (!move || type != resultType || !getMovedOperand(move) ||
+        !llvm::all_of(input->get().getUsers(),
+                      [&](Operation *user) { return user == op; }))
+      return false;
+    if (!first)
+      first = move;
+    else if (move != first && !isSameMove(first, move))
+      return false;
+    moves.insert(move);
+    movedInputs.push_back(input);
+  }
+  if (!first)
+    return false;
+  auto rootType =
+      dyn_cast<RankedTensorType>(getMovedOperand(first)->get().getType());
+  // Only a move that returns more elements than it reads makes the op
+  // cheaper in front of it.
+  if (!rootType || !rootType.hasStaticShape() ||
+      rootType.getElementType() != resultType.getElementType() ||
+      rootType.getNumElements() >= resultType.getNumElements())
+    return false;
+
+  // A set: after CSE the op and the moves can share one tensor.empty.
+  llvm::SmallSetVector<Value, 4> deadInits;
+  deadInits.insert(dps.getDpsInits().front());
+  for (Operation *move : moves)
+    if (auto moveDps = dyn_cast<DestinationStyleOpInterface>(move)) {
+      ValueRange inits = moveDps.getDpsInits();
+      deadInits.insert(inits.begin(), inits.end());
+    }
+
+  rewriter.setInsertionPoint(op);
+  Type elementType = resultType.getElementType();
+  Value init = tensor::EmptyOp::create(rewriter, op->getLoc(),
+                                       rootType.getShape(), elementType);
+  Operation *hoisted = rewriter.clone(*op);
+  for (OpOperand *input : movedInputs) {
+    auto move = cast<ElementMoveOpInterface>(input->get().getDefiningOp());
+    hoisted->setOperand(input->getOperandNumber(),
+                        getMovedOperand(move)->get());
+  }
+  hoisted->setOperand(dps.getDpsInitsMutable()[0].getOperandNumber(), init);
+  hoisted->getResult(0).setType(rootType);
+  Value upsampled =
+      first.cloneWithElementType(rewriter, hoisted->getResult(0), elementType);
+
+  rewriter.replaceOp(op, upsampled);
+  for (Operation *move : moves)
+    rewriter.eraseOp(move);
+  for (Value dead : deadInits)
+    if (auto empty = dead.getDefiningOp<tensor::EmptyOp>();
+        empty && empty->use_empty())
+      rewriter.eraseOp(empty);
+  return true;
+}
+
+struct HoistPointwiseOverUpsamplePass final
+    : public impl::HoistPointwiseOverUpsamplePassBase<
+          HoistPointwiseOverUpsamplePass> {
+  using Base::Base;
+  void runOnOperation() override;
+};
+
+void HoistPointwiseOverUpsamplePass::runOnOperation() {
+  // Program order: an op behind a hoisted one finds the upsample that was
+  // rebuilt in front of it. The rewrite erases only the hoisted op and its
+  // producers, which precede every candidate still to be visited.
+  SmallVector<Operation *> candidates;
+  getOperation().walk([&](Operation *op) {
+    if (isFusablePointwise(op))
+      candidates.push_back(op);
+  });
+  IRRewriter rewriter(&getContext());
+  for (Operation *op : candidates)
+    if (hoist(op, rewriter))
+      ++NumOpsHoisted;
+}
+
+} // namespace
+} // namespace mlir::hip
