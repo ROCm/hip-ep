@@ -284,6 +284,9 @@ void addDeclaredParameters(mlir::OperationState &state,
     } else if (name == "order") {
       if (auto value = mlir::ggml::symbolizeSortOrder(spelling))
         symbol = mlir::ggml::SortOrderAttr::get(builder.getContext(), *value);
+    } else if (name == "pool_kind") {
+      if (auto value = mlir::ggml::symbolizePoolKind(spelling))
+        symbol = mlir::ggml::PoolKindAttr::get(builder.getContext(), *value);
     }
     if (!symbol)
       fail("unknown ", name, " '", spelling, "'");

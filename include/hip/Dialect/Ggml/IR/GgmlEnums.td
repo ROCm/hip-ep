@@ -142,4 +142,16 @@ def Ggml_UnaryKind : Ggml_GgmlEnum<
   let genSpecializedAttr = 0;
 }
 
+def Ggml_PoolKindMaximum :
+    Ggml_EnumCase<"Maximum", 0, "maximum", "GGML_OP_POOL_MAX", 0>;
+def Ggml_PoolKindAverage :
+    Ggml_EnumCase<"Average", 1, "average", "GGML_OP_POOL_AVG", 1>;
+
+def Ggml_PoolKind : Ggml_GgmlEnum<
+    "PoolKind", "reduction of a pooling window",
+    [Ggml_PoolKindMaximum, Ggml_PoolKindAverage], "pool_kind_name"> {
+  let cppNamespace = "::mlir::ggml";
+  let genSpecializedAttr = 0;
+}
+
 #endif // HIP_DIALECT_GGML_IR_GGMLENUMS_TD
