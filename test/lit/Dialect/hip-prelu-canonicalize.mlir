@@ -68,6 +68,34 @@ func.func @different_slopes(%ctx: !hip.context, %x: tensor<1x2x8x8xf32>)
   return %y : tensor<1x2x8x8xf32>
 }
 
+// KEEP: a slope of 0. PRelu gives 0 * -inf = NaN for x = -inf; the rocMLIR
+// LeakyRelu lowering, max(x, 0 * x), would give -inf.
+// CHECK-LABEL: func.func @zero_slope
+// CHECK: hip.prelu
+func.func @zero_slope(%ctx: !hip.context, %x: tensor<1x2x8x8xf32>)
+    -> tensor<1x2x8x8xf32> {
+  %slope = hip.constant {value = dense<0.0> : tensor<1x2x1x1xf32>}
+      : tensor<1x2x1x1xf32>
+  %e = tensor.empty() : tensor<1x2x8x8xf32>
+  %y = hip.prelu(%ctx) ins(%x, %slope : tensor<1x2x8x8xf32>, tensor<1x2x1x1xf32>)
+      outs(%e : tensor<1x2x8x8xf32>) : tensor<1x2x8x8xf32>
+  return %y : tensor<1x2x8x8xf32>
+}
+
+// KEEP: an infinite slope. PRelu gives 0 for x = 0; the rocMLIR LeakyRelu
+// lowering, select(x > 0, x, inf * x), would give NaN.
+// CHECK-LABEL: func.func @infinite_slope
+// CHECK: hip.prelu
+func.func @infinite_slope(%ctx: !hip.context, %x: tensor<1x2x8x8xf32>)
+    -> tensor<1x2x8x8xf32> {
+  %slope = hip.constant {value = dense<0x7F800000> : tensor<1x2x1x1xf32>}
+      : tensor<1x2x1x1xf32>
+  %e = tensor.empty() : tensor<1x2x8x8xf32>
+  %y = hip.prelu(%ctx) ins(%x, %slope : tensor<1x2x8x8xf32>, tensor<1x2x1x1xf32>)
+      outs(%e : tensor<1x2x8x8xf32>) : tensor<1x2x8x8xf32>
+  return %y : tensor<1x2x8x8xf32>
+}
+
 // KEEP: the slope is not a constant.
 // CHECK-LABEL: func.func @runtime_slope
 // CHECK: hip.prelu
