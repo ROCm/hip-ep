@@ -249,3 +249,42 @@ func.func @clamp_nan(%input: tensor<1x1x4x8xf32>) {
     : (tensor<1x1x4x8xf32>) -> tensor<1x1x4x8xf32>
   return
 }
+
+// -----
+
+// A concatenation keeps every dimension but the one it joins along, and that
+// one is as long as the two operands together.
+
+func.func @concat_length(%lhs: tensor<1x1x2x3xf32>, %rhs: tensor<1x1x2x5xf32>) {
+  // expected-error @below {{requires the result to join the operands along dimension 0}}
+  %0 = ggml.concat %lhs, %rhs {dimension = 0 : i64}
+    : (tensor<1x1x2x3xf32>, tensor<1x1x2x5xf32>) -> tensor<1x1x2x7xf32>
+  return
+}
+
+// -----
+
+func.func @concat_other_dimension(%lhs: tensor<1x1x2x3xf32>, %rhs: tensor<1x1x4x3xf32>) {
+  // expected-error @below {{requires the result to join the operands along dimension 0}}
+  %0 = ggml.concat %lhs, %rhs {dimension = 0 : i64}
+    : (tensor<1x1x2x3xf32>, tensor<1x1x4x3xf32>) -> tensor<1x1x2x6xf32>
+  return
+}
+
+// -----
+
+func.func @concat_dimension(%lhs: tensor<1x1x2x3xf32>, %rhs: tensor<1x1x2x3xf32>) {
+  // expected-error @below {{requires a GGML dimension in [0, 4)}}
+  %0 = ggml.concat %lhs, %rhs {dimension = 4 : i64}
+    : (tensor<1x1x2x3xf32>, tensor<1x1x2x3xf32>) -> tensor<1x1x2x6xf32>
+  return
+}
+
+// -----
+
+func.func @concat_element_type(%lhs: tensor<1x1x2x3xf32>, %rhs: tensor<1x1x2x3xf16>) {
+  // expected-error @below {{requires one element type}}
+  %0 = ggml.concat %lhs, %rhs {dimension = 0 : i64}
+    : (tensor<1x1x2x3xf32>, tensor<1x1x2x3xf16>) -> tensor<1x1x2x6xf32>
+  return
+}
