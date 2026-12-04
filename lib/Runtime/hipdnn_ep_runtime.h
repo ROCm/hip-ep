@@ -518,6 +518,10 @@ void hipdnn_ep_runtime_flush_op_profile(RuntimeState *state);
 void hipdnn_ep_runtime_add_cpu_profile(RuntimeState *state, const char *name,
                                        double cpu_start_us, double cpu_ms);
 
+// No-op unless HIPDNN_EP_DEBUG=1. Called at the end of a successful
+// inference_init; does not allocate.
+void hipdnn_ep_log_device_memory(RuntimeState *state);
+
 // Initialize memory pool in runtime state
 // Called by generated inference_init after creating RuntimeState
 // Parameters:

@@ -62,6 +62,7 @@ struct RuntimeState {
   // ConstantInfo, so only one allocation/copy is needed at init time.
   // Always hipMalloc (VRAM) for both dGPU and iGPU.
   void *gpu_constants_blob;
+  size_t gpu_constants_blob_size;
   void **gpu_constants;
   size_t num_constants;
 
