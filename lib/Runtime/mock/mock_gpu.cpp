@@ -997,10 +997,10 @@ int wrap_kquant_swiglu_q8_1(RuntimeState *state,
                             int64_t up_weight_bytes, int64_t output_dim0,
                             int64_t output_dim1, int64_t output_dim2, int64_t K,
                             int64_t N, int64_t gate_format_id,
-                            int64_t up_format_id) {
+                            int64_t up_format_id, int64_t activation) {
   (void)q8_dim0, (void)q8_dim1, (void)gate_weight_bytes, (void)up_weight_bytes;
   (void)output_dim0, (void)output_dim1, (void)output_dim2;
-  (void)gate_format_id, (void)up_format_id;
+  (void)gate_format_id, (void)up_format_id, (void)activation;
   if (!state || !quantized_activation || !gate_weights || !up_weights ||
       !output)
     return -1;
