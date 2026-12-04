@@ -39,11 +39,13 @@
 // Algorithm (decomposed hipBLASLt pipeline, same shape as GQA's decomposed
 // path but simpler because N_q == N_kv so no KV-expansion step is needed):
 //
+//   0. Bias add: Q/K/V += bias[q | k | v]      (only if bias is present)
 //   1. Q transpose [B, S_q,  N, H] -> [B, N, S_q,  H]   (skipped when S_q==1)
 //   2. K transpose [B, S_kv, N, H] -> [B, N, S_kv, H]   (skipped when S_kv==1)
 //   3. V transpose [B, S_kv, N, H] -> [B, N, S_kv, H]   (skipped when S_kv==1)
 //   4. Score GEMM: S_f32 = (Q @ K^T) * scale   (fp16->fp32, batched B*N)
-//   5. Causal mask  (only if unidirectional == 1)
+//   5. Causal mask  (only if unidirectional == 1), then key padding mask
+//      (only if key_padding_mask is present; masked scores = mask_filter_value)
 //   6. Softmax:    P_f16 = softmax(S_f32)      (fp32->fp16)
 //   7. Value GEMM: O_BNSH = P_f16 @ V          (fp16, batched B*N)
 //   8. O transpose [B, N, S_q, H] -> [B, S_q, N, H]    (skipped when S_q==1)
@@ -58,8 +60,8 @@
 //   * Packed QKV (rank-5 query [B, S, N, 3, H] or rank-3 [B, S, 3*N*H])
 //   * Packed KV  (rank-5 key [B, S_kv, N, 2, H])
 //   * BNSH past_key / past_value (KV cache)
-//   * bias (per-head input projection bias - q_bias|k_bias|v_bias)
-//   * key_padding_mask
+//   * key_padding_mask other than int32 [B] key lengths, [B, S_kv] or
+//     [B, S_q, S_kv] (e.g. the [2B] / [3B] start-and-end forms)
 //   * attention_bias
 //   * cache_indirection (beam search)
 //   * present_key / present_value / qk outputs
@@ -68,7 +70,9 @@
 // These would each be straightforward incremental extensions (most reuse
 // kernels we already have for GQA), but they are deliberately left out so
 // that any test exercising an unsupported case fails loudly with a clear
-// log instead of silently producing wrong numbers.
+// log instead of silently producing wrong numbers. Generated graphs ignore the
+// wrapper's return value, so every failure is also raised in the state's
+// error flag, which inference_compute returns.
 
 namespace {
 
@@ -313,20 +317,16 @@ hipdnn_ep_op_state_construct_multi_head_attention(RuntimeState *state,
 // hipdnn_ep_runtime.h and the lowering in MultiHeadAttentionLowering.cpp.
 //===----------------------------------------------------------------------===//
 
-extern "C" int wrap_multi_head_attention(
-    RuntimeState *state,
-    // Per-instance op-state slot (MhaState: this layer's GEMM descriptor cache)
-    int op_state_slot, void *query, void *key, void *value, void *bias,
-    void *key_padding_mask, void *attention_bias, void *past_key,
+static int multi_head_attention_impl(
+    RuntimeState *state, int op_state_slot, void *query, void *key, void *value,
+    void *bias, void *key_padding_mask, void *attention_bias, void *past_key,
     void *past_value, void *past_sequence_length, void *cache_indirection,
     void *output, void *present_key, void *present_value, void *qk,
     int64_t num_heads, float mask_filter_value, float scale,
     int64_t unidirectional, int64_t batch_size, int64_t seq_len_q,
     int64_t seq_len_kv, int64_t query_hidden, int64_t v_hidden,
-    int64_t head_size, int64_t query_rank, int64_t element_size_bytes) {
-  (void)mask_filter_value; // currently unused (causal mask uses the -inf/-65504
-                           // sentinel from hip_gqa_causal_mask_f32)
-
+    int64_t head_size, int64_t query_rank, int64_t element_size_bytes,
+    int64_t key_padding_mask_rank, int64_t key_padding_mask_dim0) {
   OP_PROFILE(
       "multi_head_attention",
       [&] {
@@ -388,15 +388,28 @@ extern "C" int wrap_multi_head_attention(
             key, value);
     return -1;
   }
-  if (bias || key_padding_mask || attention_bias || past_key || past_value ||
-      past_sequence_length || cache_indirection) {
+  if (attention_bias || past_key || past_value || past_sequence_length ||
+      cache_indirection) {
     fprintf(stderr,
-            "[multi_head_attention] ERROR: bias / key_padding_mask / "
-            "attention_bias / past KV / cache_indirection are not yet "
-            "implemented (bias=%p mask=%p attn_bias=%p past_k=%p past_v=%p "
-            "past_seq=%p cache_ind=%p)\n",
-            bias, key_padding_mask, attention_bias, past_key, past_value,
-            past_sequence_length, cache_indirection);
+            "[multi_head_attention] ERROR: attention_bias / past KV / "
+            "cache_indirection are not yet implemented (attn_bias=%p "
+            "past_k=%p past_v=%p past_seq=%p cache_ind=%p)\n",
+            attention_bias, past_key, past_value, past_sequence_length,
+            cache_indirection);
+    return -1;
+  }
+  // Only the per-batch forms index cleanly: [B] lengths, [B,Skv], [B,Sq,Skv].
+  // A rank-1 mask of 2B / 3B elements carries start offsets as well and is
+  // not implemented.
+  if (key_padding_mask &&
+      (key_padding_mask_rank < 1 || key_padding_mask_rank > 3 ||
+       key_padding_mask_dim0 != batch_size)) {
+    fprintf(stderr,
+            "[multi_head_attention] ERROR: unsupported key_padding_mask "
+            "(rank=%lld dim0=%lld batch=%lld); only int32 [B], [B,Skv] and "
+            "[B,Sq,Skv] are implemented\n",
+            (long long)key_padding_mask_rank, (long long)key_padding_mask_dim0,
+            (long long)batch_size);
     return -1;
   }
   if (present_key || present_value || qk) {
@@ -477,6 +490,41 @@ extern "C" int wrap_multi_head_attention(
     return -1;
   }
 
+  const size_t align = 64;
+  auto align_up = [&](size_t v) { return (v + align - 1) & ~(align - 1); };
+
+  // ---- Input-projection bias ---------------------------------------------
+  // bias is [hidden (q) | hidden (k) | hidden (v)]. Both attention paths take
+  // the biased Q/K/V copies written to the head of the workspace in place of
+  // the inputs, so everything downstream (including the skipped-transpose
+  // aliases) is unchanged.
+  const size_t sz_bias_q = bias ? align_up(B * Sq * hidden * 2) : 0;
+  const size_t sz_bias_kv = bias ? align_up(B * Skv * hidden * 2) : 0;
+  const size_t sz_bias = sz_bias_q + 2 * sz_bias_kv;
+  auto add_bias = [&](char *ws_base) -> int {
+    if (!bias)
+      return 0;
+    const char *b = static_cast<const char *>(bias);
+    const size_t slice = static_cast<size_t>(hidden) * 2;
+    char *q_b = ws_base;
+    char *k_b = ws_base + sz_bias_q;
+    char *v_b = ws_base + sz_bias_q + sz_bias_kv;
+    OP_ROCTX_MARK("hip_ep.op.multi_head_attention.prep.bias");
+    if (hip_mha_add_bias(stream, query, b, q_b, B * Sq,
+                         static_cast<int>(hidden)) != 0 ||
+        hip_mha_add_bias(stream, key, b + slice, k_b, B * Skv,
+                         static_cast<int>(hidden)) != 0 ||
+        hip_mha_add_bias(stream, value, b + 2 * slice, v_b, B * Skv,
+                         static_cast<int>(hidden)) != 0) {
+      fprintf(stderr, "[multi_head_attention] ERROR: bias add failed\n");
+      return -1;
+    }
+    query = q_b;
+    key = k_b;
+    value = v_b;
+    return 0;
+  };
+
   // ---- Fused flash-attention prefill fast path -------------------------
   // Non-causal self-attention prefill (the Qwen VLM vision encoder: B=1,
   // N=16, Sq=Skv=7296, H=72). The decomposed path below materializes the fp32
@@ -489,15 +537,12 @@ extern "C" int wrap_multi_head_attention(
   //
   // The kernel is built on the RDNA-only wave32 WMMA intrinsic, which compiles
   // to __builtin_trap() on CDNA (wave64, e.g. MI350) and aborts the HSA queue
-  // on launch, so wave64 takes the decomposed path instead.
-  if (Sq > 1 && unidirectional != 1 && (((H + 15) / 16) * 16) <= 256 &&
-      !hipdnn_device_is_wave64()) {
-    const size_t fa_align = 64;
-    auto fa_align_up = [&](size_t v) {
-      return (v + fa_align - 1) & ~(fa_align - 1);
-    };
-    const size_t sz_kv = fa_align_up((size_t)B * N * Skv * H * 2);
-    const size_t fa_ws = sz_kv * 2;
+  // on launch, so wave64 takes the decomposed path instead. The kernel has no
+  // key padding mask, so masked calls take the decomposed path too.
+  if (Sq > 1 && unidirectional != 1 && !key_padding_mask &&
+      (((H + 15) / 16) * 16) <= 256 && !hipdnn_device_is_wave64()) {
+    const size_t sz_kv = align_up((size_t)B * N * Skv * H * 2);
+    const size_t fa_ws = sz_bias + sz_kv * 2;
     if (hipdnn_ep_state_ensure_workspace(state, fa_ws) != 0) {
       fprintf(stderr,
               "[multi_head_attention] ERROR: flash path failed to ensure "
@@ -512,8 +557,10 @@ extern "C" int wrap_multi_head_attention(
           "[multi_head_attention] ERROR: flash workspace pointer is null\n");
       return -1;
     }
-    void *d_Kbnsh = fa;
-    void *d_Vbnsh = fa + sz_kv;
+    if (add_bias(fa) != 0)
+      return -1;
+    void *d_Kbnsh = fa + sz_bias;
+    void *d_Vbnsh = fa + sz_bias + sz_kv;
 
     // Transpose K/V from BSND [B,Skv,N,H] to BNSD [B,N,Skv,H] (fp16).
     OP_ROCTX_MARK("hip_ep.op.multi_head_attention.prep.transpose");
@@ -554,7 +601,8 @@ extern "C" int wrap_multi_head_attention(
 
   // ---- Scratch layout (all backed by the shared workspace buffer) ----
   // 64-byte aligned sub-buffers in a single contiguous allocation:
-  //   [ Q_BNSH (fp16, B*N*Sq *H)        -- skipped when S_q==1
+  //   [ biased Q, K, V (fp16, BSNH)     -- only when bias is present
+  //   | Q_BNSH (fp16, B*N*Sq *H)        -- skipped when S_q==1
   //   | K_BNSH (fp16, B*N*Skv*H)        -- skipped when S_kv==1
   //   | V_BNSH (fp16, B*N*Skv*H)        -- skipped when S_kv==1
   //   | S_f32  (fp32, B*N*Sq *Skv)
@@ -565,8 +613,6 @@ extern "C" int wrap_multi_head_attention(
   // When a transpose is skipped, the source memref is BSHD [B,1,N,H] which is
   // bit-identical to BNSH [B,N,1,H] (different logical reshape, same memory
   // order), so we can point straight at the input buffer instead of copying.
-  const size_t align = 64;
-  auto align_up = [&](size_t v) { return (v + align - 1) & ~(align - 1); };
   const bool need_q_trans = (Sq > 1);
   const bool need_kv_trans = (Skv > 1);
   const bool need_o_trans = (Sq > 1);
@@ -577,8 +623,8 @@ extern "C" int wrap_multi_head_attention(
   const size_t sz_p_f16 = align_up(B * N * Sq * Skv * 2);
   const size_t sz_o_bnsh = need_o_trans ? align_up(B * N * Sq * H * 2) : 0;
   const size_t sz_gemm_ws = align_up(kMaxWorkspaceBytes);
-  const size_t total_ws = sz_q_bnsh + sz_k_bnsh + sz_v_bnsh + sz_s_f32 +
-                          sz_p_f16 + sz_o_bnsh + sz_gemm_ws;
+  const size_t total_ws = sz_bias + sz_q_bnsh + sz_k_bnsh + sz_v_bnsh +
+                          sz_s_f32 + sz_p_f16 + sz_o_bnsh + sz_gemm_ws;
 
   if (hipdnn_ep_state_ensure_workspace(state, total_ws) != 0) {
     fprintf(stderr,
@@ -594,7 +640,9 @@ extern "C" int wrap_multi_head_attention(
             "ensure_workspace\n");
     return -1;
   }
-  size_t off = 0;
+  if (add_bias(ws) != 0)
+    return -1;
+  size_t off = sz_bias;
   void *d_Qbnsh = nullptr;
   void *d_Kbnsh = nullptr;
   void *d_Vbnsh = nullptr;
@@ -708,6 +756,14 @@ extern "C" int wrap_multi_head_attention(
         static_cast<int>(Sq), static_cast<int>(Sq * Skv),
         /*past_len=*/0, /*local_window_size=*/0));
   }
+  if (key_padding_mask) {
+    OP_ROCTX_MARK("hip_ep.op.multi_head_attention.attn.padding_mask");
+    HIP_CHECK(hip_mha_key_padding_mask_f32(
+        stream, d_S_f32, key_padding_mask,
+        static_cast<int>(key_padding_mask_rank), static_cast<int>(B),
+        static_cast<int>(N), static_cast<int>(Sq), static_cast<int>(Skv),
+        mask_filter_value));
+  }
 
   // ---- Step 6: Softmax (fp32 -> fp16) -----------------------------------
   // total_head_queries = B*N*Sq (one block per (head, query row)).
@@ -774,4 +830,28 @@ extern "C" int wrap_multi_head_attention(
 
 cleanup:
   return result;
+}
+
+extern "C" int wrap_multi_head_attention(
+    RuntimeState *state,
+    // Per-instance op-state slot (MhaState: this layer's GEMM descriptor cache)
+    int op_state_slot, void *query, void *key, void *value, void *bias,
+    void *key_padding_mask, void *attention_bias, void *past_key,
+    void *past_value, void *past_sequence_length, void *cache_indirection,
+    void *output, void *present_key, void *present_value, void *qk,
+    int64_t num_heads, float mask_filter_value, float scale,
+    int64_t unidirectional, int64_t batch_size, int64_t seq_len_q,
+    int64_t seq_len_kv, int64_t query_hidden, int64_t v_hidden,
+    int64_t head_size, int64_t query_rank, int64_t element_size_bytes,
+    int64_t key_padding_mask_rank, int64_t key_padding_mask_dim0) {
+  int status = multi_head_attention_impl(
+      state, op_state_slot, query, key, value, bias, key_padding_mask,
+      attention_bias, past_key, past_value, past_sequence_length,
+      cache_indirection, output, present_key, present_value, qk, num_heads,
+      mask_filter_value, scale, unidirectional, batch_size, seq_len_q,
+      seq_len_kv, query_hidden, v_hidden, head_size, query_rank,
+      element_size_bytes, key_padding_mask_rank, key_padding_mask_dim0);
+  if (status != 0 && state)
+    hipdnn_ep_state_set_error_flag(state, status);
+  return status;
 }
