@@ -560,18 +560,18 @@ struct PadToHip final : OpRewritePattern<ggml::PadOp> {
       if (resultType.isDynamicDim(dimension)) {
         size = arith::AddIOp::create(
             rewriter, loc,
-            getValueOrCreateConstantIndexOp(rewriter, loc,
-                                            inputSizes.back()),
+            getValueOrCreateConstantIndexOp(rewriter, loc, inputSizes.back()),
             arith::ConstantIndexOp::create(rewriter, loc, before + after));
         dynamicSizes.push_back(size);
         sizes.push_back(size);
       } else {
-        size = arith::ConstantIndexOp::create(
-            rewriter, loc, resultType.getDimSize(dimension));
-        sizes.push_back(rewriter.getIndexAttr(resultType.getDimSize(dimension)));
+        size = arith::ConstantIndexOp::create(rewriter, loc,
+                                              resultType.getDimSize(dimension));
+        sizes.push_back(
+            rewriter.getIndexAttr(resultType.getDimSize(dimension)));
       }
-      shape.push_back(
-          arith::IndexCastOp::create(rewriter, loc, rewriter.getI64Type(), size));
+      shape.push_back(arith::IndexCastOp::create(rewriter, loc,
+                                                 rewriter.getI64Type(), size));
     }
     Value shapeTensor = tensor::FromElementsOp::create(
         rewriter, loc, RankedTensorType::get({4}, rewriter.getI64Type()),
@@ -580,9 +580,9 @@ struct PadToHip final : OpRewritePattern<ggml::PadOp> {
     Value init =
         tensor::EmptyOp::create(rewriter, loc, resultType.getShape(),
                                 resultType.getElementType(), dynamicSizes);
-    Value zeros = hip::ExpandOp::create(rewriter, loc, *context, zero,
-                                        shapeTensor, init)
-                      ->getResult(0);
+    Value zeros =
+        hip::ExpandOp::create(rewriter, loc, *context, zero, shapeTensor, init)
+            ->getResult(0);
     rewriter.replaceOpWithNewOp<tensor::InsertSliceOp>(
         op, op.getInput(), zeros, offsets, inputSizes,
         SmallVector<OpFoldResult>(4, rewriter.getIndexAttr(1)));
