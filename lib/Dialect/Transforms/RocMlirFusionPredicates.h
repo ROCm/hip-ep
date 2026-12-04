@@ -23,10 +23,11 @@ namespace mlir::hip {
 inline bool isFusablePointwise(Operation *op) {
   return isa_and_present<MulOp, AddOp, MinOp, MaxOp, SiluOp, SigmoidOp, TanhOp,
                          SoftplusOp, GeluOp, BiasGeluOp, FastGeluOp,
-                         LeakyReluOp, ReciprocalOp, SqrtOp, DivOp, EqualOp,
-                         AndOp, OrOp, NotOp, CosOp, ErfOp, SinOp, CeilOp,
-                         RoundOp, AtanOp, FloorOp, ExpOp, LogOp, AbsOp, NegOp,
-                         SubOp, CastOp, LessOp, SignOp, ModOp, WhereOp>(op);
+                         LeakyReluOp, PReluOp, ReciprocalOp, SqrtOp, DivOp,
+                         EqualOp, AndOp, OrOp, NotOp, CosOp, ErfOp, SinOp,
+                         CeilOp, RoundOp, AtanOp, FloorOp, ExpOp, LogOp, AbsOp,
+                         NegOp, SubOp, CastOp, LessOp, SignOp, ModOp, WhereOp>(
+      op);
 }
 
 // View ops that rocMLIR folds into rock.transform maps instead of running as a
