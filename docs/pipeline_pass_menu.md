@@ -161,6 +161,7 @@ the selected perfConfig string are printed only with `--verbose`.
 | `convert-ggml-to-hip` | module | `ggml` dialect → HIP dialect (K-quant projections, Q8_1 activations, token-major GQA). Built with `HIPDNN_EP_BUILD_GGML`. |
 | `hip-fold-batchnorm` | func.func | Fold an inference `hip.batch_norm` with constant parameters into the filter and bias of the `hip.conv` producing it, directly or through a `hip.add` of two convs (the shift goes into one bias). Every intermediate result must have the batch norm as its only consumer. Reads inline and file-backed constants only; a batch norm over memory-address-backed weights is left in place. |
 | `hip-fold-layer-norm` | func.func | Fold a LayerNorm written as primitive HIP ops over the last axis (ReduceMean, Sub, a square, ReduceMean, an epsilon Add, a square root or its reciprocal, and an optional per-channel Mul and Add) into one `hip.layer_norm`, which accumulates in fp32, and a same-shape residual `hip.add` in front of a `hip.layer_norm` into `hip.skip_layer_norm`. f16 and f32 with a static last dimension and a scalar constant epsilon; an intermediate with other users stays for them. Runs right after `hip-fold-batchnorm` in the shared head, so any frontend that emits these ops gets it, and on the rocMLIR path it runs before the fusion outlines the chain. |
+| `hip-pad-matmul-nbits-weights` | module | Retype int4 `hip.matmul_nbits` weight carriers to `[N, K/2 + pad]` (`row_bytes = K/2`) and set the users' `b_row_bytes`, or to `[N, K/2]` in another byte order (`weight_layout`; the users' `b_layout`: XOR-swizzled lines or 16-row blocks), so the runtime reads them without a per-call repack. Only weights listed in the device's row-pad table (`row-pads`, filled by the compiler driver from the device's autotune table) are padded, each to its listed pad; an unlisted weight stays dense and keeps the runtime's per-call repack, and a device without a table pads nothing. A listed pad of 0 keeps the weight dense with `b_row_bytes = K/2` (no runtime repack). `HIPDNN_EP_PAD_MATMUL_NBITS_WEIGHTS=0` skips it. |
 | `hip-externalize-constants` | module | Validate explicit serialization order, append unordered carriers deterministically, plan/serialize, then replace `hip.constant` using the existing inline/full/streaming/hybrid metadata contract. Direct threshold default: 0. |
 | `hip-fold-constant-extracts` | func.func | Resolve constant-index `tensor.extract` of vectors assembled with `tensor.insert_slice` (ONNX shape vectors) to the `from_elements` operand or integer constant element they read. |
 | `hip-infer-shapes` | module | Refine `?` dims on HIP DPS result types via `ReifyRankedShapedTypeOpInterface`. |
@@ -294,6 +295,8 @@ ONNX → HIP  (buildOnnxToHipPipeline)
   hip-infer-shapes
   hip-fusion-transform               (must precede externalization: its patterns
                                       read hip.constant payloads)
+  hip-pad-matmul-nbits-weights       (after every weight rewrite, before
+                                      externalization stores the bytes)
   hip-externalize-constants
   canonicalize ; cse                 (first canonicalize of the tail; also
                                       rewrites a whole-input average hip.pool
