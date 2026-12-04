@@ -4646,6 +4646,36 @@ HIP_KERNEL_API int hip_kquant_mul_mat_id_weighted_sum_q8_1(
     int64_t token_count, int64_t selected_experts, int64_t expert_count,
     int64_t N, int64_t K, int format_id, void *device_error_flag);
 
+/* A mixture of experts' products by MMQ (gfx1151, many tokens): the routed
+ * rows sorted by expert into `workspace` (hip_kquant_mmq_moe_workspace_bytes
+ * of it) with their activations packed for MMQ by _prepare, then each
+ * expert's tile products by _matmul into output [T, S, N]; one prepare
+ * serves several matmuls of the same activations and ids. */
+HIP_KERNEL_API int hip_kquant_mmq_moe_is_supported(int64_t token_count,
+                                                   int64_t selected_experts,
+                                                   int64_t expert_count,
+                                                   int64_t N, int64_t K,
+                                                   int format_id);
+HIP_KERNEL_API size_t hip_kquant_mmq_moe_workspace_bytes(
+    int64_t token_count, int64_t selected_experts, int64_t expert_count,
+    int64_t K);
+HIP_KERNEL_API int hip_kquant_mmq_moe_prepare(
+    void *stream, const void *quantized_activations, const int32_t *expert_ids,
+    int64_t token_count, int64_t activation_routes, int64_t selected_experts,
+    int64_t expert_count, int64_t K, int format_id, void *workspace,
+    void *device_error_flag);
+HIP_KERNEL_API int hip_kquant_mmq_moe_matmul(
+    void *stream, const void *workspace, const void *packed_weights,
+    float *output, int64_t token_count, int64_t selected_experts,
+    int64_t expert_count, int64_t N, int64_t K, int format_id);
+
+/* projected [T, S, N] times route_weights [T, S], added in route order. */
+HIP_KERNEL_API int hip_kquant_moe_weighted_sum_f32(
+    void *stream, const float *projected, const int32_t *expert_ids,
+    const float *route_weights, float *output, int64_t tokens,
+    int64_t selected_experts, int64_t N, int64_t expert_count,
+    void *device_error_flag);
+
 /* The F32 activation is quantized into `q8_1_scratch` on the way. */
 HIP_KERNEL_API int hip_kquant_matmul(
     void *stream, const float *activation, const void *packed_weights,

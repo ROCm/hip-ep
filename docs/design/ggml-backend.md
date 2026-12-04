@@ -207,7 +207,7 @@ and lowered to the runtime (`lib/Runtime/real/kquant.cpp`,
 | `hip.skip_rms_norm_q8_1` | `hip.skip_rms_norm` whose normalized value only projections read, in Q8_1 |
 | `hip.kquant_matmul_q8_1` | a projection of a Q8_1 activation (MMVQ, or llama.cpp's MMQ tiles) |
 | `hip.kquant_swiglu_q8_1` | the gate and up projections of a Q8_1 activation and their SwiGLU |
-| `hip.kquant_mul_mat_id_q8_1` | each route by its expert's matrix (MUL_MAT_ID) |
+| `hip.kquant_mul_mat_id_q8_1` | each route by its expert's matrix (MUL_MAT_ID; MMQ over expert-sorted rows for a prompt) |
 | `hip.kquant_mul_mat_id_swiglu_q8_1` | the experts' gate and up projections and their SwiGLU |
 | `hip.kquant_mul_mat_id_weighted_sum_q8_1` | the experts' down projections summed by the routes' weights |
 | `hip.token_major_gqa` | grouped-query attention over a token-major F16 KV cache under an additive mask (llama.cpp's tile kernel) |

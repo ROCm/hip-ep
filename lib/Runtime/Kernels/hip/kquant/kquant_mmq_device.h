@@ -133,7 +133,8 @@ __host__ __device__ constexpr size_t padTo(size_t value, size_t multiple) {
 /// Shared memory of one workgroup: its activation rows (padded to whole
 /// passes of the workgroup's copy) and weight rows.
 __host__ __device__ constexpr size_t sharedBytes(int format, int J) {
-  return padTo(J * sizeof(ActivationBlock),
+  return J * sizeof(int) +
+         padTo(J * sizeof(ActivationBlock),
                tileThreads(format, J) * sizeof(int)) +
          tileRows(format, J) * tileStride(format) * sizeof(int);
 }
@@ -451,15 +452,57 @@ multiplyTiles(const int *__restrict__ x, const int *__restrict__ y,
   }
 }
 
+/// The expert and column tile of the `index`th (expert, tile) pair of a
+/// routed product, in expert order, where expert e has
+/// ceil((expertBounds[e + 1] - expertBounds[e]) / J) tiles; false past the
+/// last. One wave scans the experts 32 at a time (llama.cpp lists the pairs
+/// in a table instead, mm_ids_helper's tile_spec).
+__device__ __forceinline__ bool expertTile(const int32_t *expertBounds,
+                                           int experts, int J, int index,
+                                           int &expert, int &tile) {
+  const int lane = threadIdx.x;
+  int before = 0;
+  for (int base = 0; base < experts; base += kWarpSize) {
+    const int e = base + lane;
+    const int count = e < experts ? expertBounds[e + 1] - expertBounds[e] : 0;
+    const int tiles = (count + J - 1) / J;
+    int inclusive = tiles;
+#pragma unroll
+    for (int offset = 1; offset < kWarpSize; offset <<= 1) {
+      const int value = __shfl_up(inclusive, offset, kWarpSize);
+      if (lane >= offset)
+        inclusive += value;
+    }
+    const int exclusive = inclusive - tiles;
+    const unsigned long long mine =
+        __ballot(index >= before + exclusive && index < before + inclusive);
+    if (mine) {
+      const int owner = __ffsll(static_cast<long long>(mine)) - 1;
+      expert = base + owner;
+      tile = index - before - __shfl(exclusive, owner, kWarpSize);
+      return true;
+    }
+    before += __shfl(inclusive, kWarpSize - 1, kWarpSize);
+  }
+  return false;
+}
+
 /// The weight tile multiplied by J activation rows (blockIdx.x's I weight
 /// rows, blockIdx.y's activation rows, blockIdx.z's sample). Activations are
-/// `[sample][K / 128][column]` MMQ blocks.
+/// `[sample][K / 128][column]` MMQ blocks. A routed product (`idsDst`) has
+/// its columns sorted by expert, expert e's [expertBounds[e],
+/// expertBounds[e + 1]); blockIdx.y is the blockIdx.y-th of its (expert,
+/// column tile) pairs (expertTile), and column c goes to output row
+/// idsDst[c].
 template <int Format, int J>
 __global__ void __launch_bounds__(tileThreads(Format, J), 2)
     mmqKernel(const char *__restrict__ x, const int *__restrict__ y,
+              const int32_t *__restrict__ idsDst,
+              const int32_t *__restrict__ expertBounds,
               float *__restrict__ dst, const int outputColumns,
               const int rowBlocks, const int columns, const int outputStride,
-              const int stepBlocks, const int activationSampleStride,
+              const int stepBlocks, const int channels,
+              const int weightChannelStride, const int activationSampleStride,
               const int outputSampleStride) {
 #if defined(HIP_KQUANT_MMQ_DEVICE)
   constexpr int threads = tileThreads(Format, J);
@@ -468,21 +511,53 @@ __global__ void __launch_bounds__(tileThreads(Format, J), 2)
   static_assert(threads != 0 && I == warps * kRowsPerWave);
   const int thread = threadIdx.y * kWarpSize + threadIdx.x;
 
-  // The tile's activation rows and its weight rows.
-  extern __shared__ int shared[];
-  int *tileY = shared;
+  // The tile's output row ids, its activation rows and its weight rows. The
+  // operands are read 16 bytes at a time: the dynamic buffer must not follow
+  // the static routedTile at a mere 4-byte boundary.
+  extern __shared__ __align__(16) int shared[];
+  int *ids = shared;
+  int *tileY = shared + J;
   int *tileX = tileY + padTo(J * kActivationRowWords, threads);
 
-  const int sample = blockIdx.z;
-  const int jt = blockIdx.y;
+  __shared__ int routedTile[2];
+  if (thread < J)
+    ids[thread] = thread;
+  if (idsDst && threadIdx.y == 0) {
+    int expert = -1;
+    int tile = 0;
+    const bool found =
+        expertTile(expertBounds, channels, J, blockIdx.y, expert, tile);
+    if (threadIdx.x == 0) {
+      routedTile[0] = found ? expert : -1;
+      routedTile[1] = tile;
+    }
+  }
+  __syncthreads();
+  if (idsDst && routedTile[0] < 0)
+    return;
+
+  const int sample = idsDst ? 0 : blockIdx.z;
+  const int channel = idsDst ? routedTile[0] : 0;
+  const int jt = idsDst ? routedTile[1] : blockIdx.y;
   const int it = blockIdx.x;
 
-  const int offsetY = sample * activationSampleStride +
-                      jt * J * (sizeof(ActivationBlock) / sizeof(int));
-  const int offsetDst =
-      sample * outputSampleStride + jt * J * outputStride + it * I;
-  const int lastColumn = outputColumns - jt * J - 1;
-  const int offsetX = it * I * rowBlocks;
+  int colLow = 0;
+  int colDiff = outputColumns;
+  int offsetY = sample * activationSampleStride;
+  int offsetDst = sample * outputSampleStride + jt * J * outputStride;
+  if (idsDst) {
+    colLow = expertBounds[channel + 0];
+    colDiff = expertBounds[channel + 1] - colLow;
+    offsetY = 0;
+    offsetDst = 0;
+    if (thread < J)
+      ids[thread] = idsDst[colLow + jt * J + thread];
+    __syncthreads();
+  }
+  offsetY += (colLow + jt * J) * (sizeof(ActivationBlock) / sizeof(int));
+  offsetDst += it * I;
+  const int lastColumn = colDiff - jt * J - 1;
+  const int offsetX = channel * weightChannelStride + it * I * rowBlocks;
 
   const int *yTile = y + offsetY;
   constexpr int blocksPerStep = kReductionStep / kBlockValues;
@@ -517,7 +592,7 @@ __global__ void __launch_bounds__(tileThreads(Format, J), 2)
       if (j > lastColumn)
         continue;
       const int i = i0 + Result::row(l);
-      out[j * outputStride + i] = sum[(j0 / 16) * 8 + l];
+      out[ids[j] * outputStride + i] = sum[(j0 / 16) * 8 + l];
     }
   }
 #endif

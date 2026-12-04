@@ -1803,6 +1803,37 @@ bool alignedRoutedTensors(const void *quantizedActivations,
          reinterpret_cast<uintptr_t>(deviceErrorFlag) % alignof(int) == 0;
 }
 
+/// Each token's routes [T, S, N] times their routing weights, added in route
+/// order (GGML's): the epilogue of the routed MMQ down projection.
+__global__ void moeWeightedSumKernel(const float *__restrict__ projected,
+                                     const int32_t *__restrict__ expertIds,
+                                     const float *__restrict__ routeWeights,
+                                     float *__restrict__ output, int64_t tokens,
+                                     int64_t selectedExperts, int64_t N,
+                                     int64_t expertCount,
+                                     int *deviceErrorFlag) {
+  const int64_t index =
+      static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (index >= tokens * N)
+    return;
+  const int64_t token = index / N;
+  const int64_t column = index % N;
+  float weightedSum = 0.0f;
+  for (int64_t route = 0; route < selectedExperts; ++route) {
+    const int64_t row = token * selectedExperts + route;
+    const int expert = expertIds[row];
+    if (expert < 0 || expert >= expertCount) {
+      atomicCAS(deviceErrorFlag, 0, -1);
+      output[index] = __int_as_float(0x7fc00000);
+      return;
+    }
+    const float weighted =
+        __fmul_rn(projected[row * N + column], routeWeights[row]);
+    weightedSum = route == 0 ? weighted : __fadd_rn(weightedSum, weighted);
+  }
+  output[index] = weightedSum;
+}
+
 } // namespace
 
 extern "C" int hip_quantize_q8_1(void *stream, const float *activation,
@@ -2337,3 +2368,23 @@ extern "C" int hip_kquant_mul_mat_id_weighted_sum_q8_1(
   return -1;
 }
 #undef KQUANT_DISPATCH_ROUTED
+
+extern "C" int hip_kquant_moe_weighted_sum_f32(
+    void *stream, const float *projected, const int32_t *expert_ids,
+    const float *route_weights, float *output, int64_t tokens,
+    int64_t selected_experts, int64_t N, int64_t expert_count,
+    void *device_error_flag) {
+  if (!stream || !projected || !expert_ids || !route_weights || !output ||
+      !device_error_flag || tokens <= 0 || selected_experts <= 0 || N <= 0 ||
+      !positiveProductFits(tokens, N))
+    return -1;
+  constexpr int threads = 256;
+  (void)hipGetLastError();
+  hipLaunchKernelGGL(
+      moeWeightedSumKernel,
+      dim3(static_cast<unsigned>((tokens * N + threads - 1) / threads)),
+      dim3(threads), 0, static_cast<hipStream_t>(stream), projected,
+      expert_ids, route_weights, output, tokens, selected_experts, N,
+      expert_count, static_cast<int *>(device_error_flag));
+  return static_cast<int>(hipGetLastError());
+}
