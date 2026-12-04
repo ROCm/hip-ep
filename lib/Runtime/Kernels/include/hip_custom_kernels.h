@@ -4113,6 +4113,12 @@ HIP_KERNEL_API int hip_concat(void *stream, void *dst, int num_inputs,
                               const int64_t *src_widths, int64_t outer,
                               int64_t elem_size);
 
+// seqlens_k[i] = lengths[i] - 1 on the device: int64 valid-row counts to the
+// int32 "total length - 1" form the GQA decode kernels read.
+HIP_KERNEL_API int hip_lengths_to_seqlens_k(void *stream,
+                                            const int64_t *lengths,
+                                            int32_t *seqlens_k, int64_t n);
+
 /* =========================================================================
  * Causal Depthwise 1D Conv -- single-step "decode" path
  * =========================================================================
