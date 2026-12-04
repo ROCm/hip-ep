@@ -397,7 +397,8 @@ LogicalResult TokenMajorGqaOp::verify() {
   if (keyShape[0] != batch || keyShape[3] != queryShape[3])
     return emitOpError("requires the caches' B and D to be the query's");
   if (!isTokenMajorGqaHeadDimension(queryShape[3]))
-    return emitOpError("requires D to be 40, 64, 72, 80, 96, 112, 128 or 256");
+    return emitOpError(
+        "requires D to be 40, 64, 72, 80, 96, 112, 128, 256 or 512");
   if (queryShape[2] % keyShape[2] != 0)
     return emitOpError("requires query H to be a multiple of the caches' G");
   if (outputType.getShape() != queryShape)

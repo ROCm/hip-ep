@@ -4681,7 +4681,7 @@ HIP_KERNEL_API int hip_token_major_gqa(
 static inline int hip_token_major_gqa_head_dimension_valid(int64_t head_dim) {
   return head_dim == 40 || head_dim == 64 || head_dim == 72 || head_dim == 80 ||
          head_dim == 96 || head_dim == 112 || head_dim == 128 ||
-         head_dim == 256;
+         head_dim == 256 || head_dim == 512;
 }
 
 /* 0 when hip_token_major_gqa takes no call of this shape. */
