@@ -31,6 +31,7 @@
 #include "hip/Dialect/IR/HipDialect.h"
 
 #include "fusion_utils.hpp"
+#include "geglu_fusion.hpp"
 #include "gelu_fusion.hpp"
 #include "linear_attention_group_fold.hpp"
 #include "matmul_nbits_group.hpp"
@@ -850,11 +851,11 @@ constexpr unsigned kPatchEmbedConvToGemmBenefit = 5;
 /// No other pattern roots at `hip.matmul_nbits`.
 constexpr unsigned kMatMulNBitsGroupBenefit = 1;
 
-/// The SwiGLU and GELU fusions are rooted at `hip.mul` but match disjoint
-/// chains (a sigmoid gate, a tanh or erf activation), so their benefits are
-/// never ranked against each other. `HipQMul` also matches a `hip.mul`, but
-/// it roots at the `hip.quantize_linear` that consumes it.
+/// The SwiGLU, GEGLU, and GELU fusions are rooted at `hip.mul` but match
+/// disjoint chains. `HipQMul` also matches a `hip.mul`, but it roots at the
+/// `hip.quantize_linear` that consumes it.
 constexpr unsigned kSwigluFusionBenefit = 2;
+constexpr unsigned kGegluFusionBenefit = 2;
 constexpr unsigned kGeluFusionBenefit = 2;
 
 /// The only pattern rooted at `hip.linear_attention`.
@@ -881,6 +882,9 @@ inline mlir::LogicalResult run(mlir::ModuleOp module,
   populateSwigluFusionPattern(patterns,
                               mlir::PatternBenefit(kSwigluFusionBenefit));
   populateGeluFusionPattern(patterns, mlir::PatternBenefit(kGeluFusionBenefit));
+  // After GeluFusion so expanded erf/tanh chains become hip.gelu first.
+  populateGegluFusionPattern(patterns,
+                             mlir::PatternBenefit(kGegluFusionBenefit));
   populateLinearAttentionGroupFoldPattern(
       patterns, mlir::PatternBenefit(kLinearAttentionGroupFoldBenefit));
   populateScaledMaskedSoftmaxFusionPattern(
