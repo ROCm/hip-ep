@@ -33,6 +33,9 @@
 //     %y = hip.matmul_nbits_group(%ctx) ins(%x) weights(%Bg, %Bu)
 //         scales(%Sg, %Su) outs(%eg) {epilogue = 1}
 //
+// The SiLU may also be one hip.swish with alpha 1 (ONNX Swish), whose result
+// `up` multiplies.
+//
 // The group is emitted at the first member. Operands of later members that
 // are defined after that point (their `tensor.empty` inits and the constants
 // feeding them) are side-effect free and are moved up; a member whose
@@ -188,13 +191,15 @@ bool joinsGroup(mlir::hip::MatMulNBitsOp op) {
   return false;
 }
 
-/// The SiLU(gate) * up chain consuming a gate/up pair.
+/// The SiLU(gate) * up chain consuming a gate/up pair. SiLU is either
+/// sigmoid + gateMul or a single hip.swish.
 struct SiluMulChain {
   mlir::hip::MatMulNBitsOp gate;
   mlir::hip::MatMulNBitsOp up;
   mlir::hip::SigmoidOp sigmoid;
   mlir::hip::MulOp gateMul; // gate * sigmoid(gate)
-  mlir::hip::MulOp upMul;   // gateMul * up
+  mlir::hip::MulOp upMul;   // gateMul * up, or swish * up
+  mlir::hip::SwishOp swish = {};
 };
 
 bool isMulOf(mlir::hip::MulOp mul, mlir::Value x, mlir::Value y) {
@@ -254,6 +259,32 @@ std::optional<SiluMulChain> matchSiluMul(mlir::hip::MatMulNBitsOp gate,
   return SiluMulChain{gate, up, sigmoid, gateMul, upMul};
 }
 
+/// The same chain with SiLU as hip.swish (ONNX Swish): swish(gate) * up.
+/// Only alpha 1 without an input scale is SiLU.
+std::optional<SiluMulChain> matchSwishMul(mlir::hip::MatMulNBitsOp gate,
+                                          mlir::hip::MatMulNBitsOp up) {
+  mlir::Value g = gate->getResult(0);
+  mlir::Value u = up->getResult(0);
+  if (g.getType() != u.getType() || valueUsers(u).size() != 1)
+    return std::nullopt;
+  auto swish = soleUserOf<mlir::hip::SwishOp>(g);
+  if (!swish || swish.getInput() != g || swish->getNumResults() != 1 ||
+      swish.getAlpha().convertToDouble() != 1.0 ||
+      swish.getInputScale().convertToDouble() != 1.0)
+    return std::nullopt;
+  mlir::Value s = swish->getResult(0);
+  auto upMul = soleUserOf<mlir::hip::MulOp>(s);
+  if (!upMul || upMul->getNumResults() != 1 || !isMulOf(upMul, s, u) ||
+      soleUserOf<mlir::hip::MulOp>(u) != upMul)
+    return std::nullopt;
+  if (s.getType() != g.getType() ||
+      upMul->getResult(0).getType() != g.getType())
+    return std::nullopt;
+  SiluMulChain chain{gate, up, {}, {}, upMul};
+  chain.swish = swish;
+  return chain;
+}
+
 /// The hip.swiglu that SwigluFusion makes of the same chain when it reaches the
 /// sigmoid and multiplies first. The promoted form keeps f32 intermediates the
 /// grouped epilogue does not promise, so it stays as it is.
@@ -292,6 +323,10 @@ struct MatMulNBitsGroup final
       silu = matchSiluMul(group[0], group[1]);
       if (!silu)
         silu = matchSiluMul(group[1], group[0]);
+      if (!silu)
+        silu = matchSwishMul(group[0], group[1]);
+      if (!silu)
+        silu = matchSwishMul(group[1], group[0]);
       if (!silu) {
         if ((swiglu = matchSwiglu(group[0], group[1])))
           silu = SiluMulChain{group[0], group[1], {}, {}, {}};
@@ -343,7 +378,9 @@ struct MatMulNBitsGroup final
     mlir::Value fused = groupOp->getResult(0);
     llvm::SmallVector<mlir::Value, 4> shapeSources{silu->gate->getResult(0),
                                                    silu->up->getResult(0)};
-    if (!swiglu) {
+    if (silu->swish) {
+      shapeSources.push_back(silu->swish->getResult(0));
+    } else if (!swiglu) {
       shapeSources.push_back(silu->sigmoid->getResult(0));
       shapeSources.push_back(silu->gateMul->getResult(0));
     }
@@ -353,6 +390,9 @@ struct MatMulNBitsGroup final
           rewriter.modifyOpInPlace(dim, [&] { use.set(fused); });
     if (swiglu) {
       rewriter.replaceOp(swiglu, fused);
+    } else if (silu->swish) {
+      rewriter.replaceOp(silu->upMul, fused);
+      rewriter.eraseOp(silu->swish);
     } else {
       rewriter.replaceOp(silu->upMul, fused);
       rewriter.eraseOp(silu->gateMul);

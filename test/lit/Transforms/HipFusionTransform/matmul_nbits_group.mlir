@@ -177,6 +177,78 @@ func.func @gate_up_silu(%ctx: !hip.context, %x: tensor<1x1x64xf16>,
 
 // -----
 
+// ONNX Swish writes the SiLU as one hip.swish; up * swish(gate) folds into the
+// epilogue the same way.
+// CHECK-LABEL: func.func @gate_up_swish
+// CHECK:         %[[EG:.*]] = tensor.empty
+// CHECK:         %[[Y:.*]] = hip.matmul_nbits_group(%{{.*}}) ins(%{{.*}} : tensor<1x1x64xf16>)
+// CHECK-SAME:      weights(%arg2, %arg4 :
+// CHECK-SAME:      outs(%[[EG]] : tensor<1x1x128xf16>)
+// CHECK-SAME:      epilogue = 1
+// CHECK-NOT:     hip.swish
+// CHECK-NOT:     hip.mul
+// CHECK:         return %[[Y]]
+func.func @gate_up_swish(%ctx: !hip.context, %x: tensor<1x1x64xf16>,
+                         %bg: tensor<128x2x16xui8>, %sg: tensor<128x2xf16>,
+                         %bu: tensor<128x2x16xui8>, %su: tensor<128x2xf16>)
+    -> tensor<1x1x128xf16> {
+  %eg = tensor.empty() : tensor<1x1x128xf16>
+  %g = hip.matmul_nbits(%ctx) ins(%x, %bg, %sg :
+      tensor<1x1x64xf16>, tensor<128x2x16xui8>, tensor<128x2xf16>)
+      outs(%eg : tensor<1x1x128xf16>)
+      {K = 64 : i64, N = 128 : i64, bits = 4 : i64, block_size = 32 : i64,
+       accuracy_level = 4 : i64, zp_elem_size = 0 : i64} : tensor<1x1x128xf16>
+  %eu = tensor.empty() : tensor<1x1x128xf16>
+  %u = hip.matmul_nbits(%ctx) ins(%x, %bu, %su :
+      tensor<1x1x64xf16>, tensor<128x2x16xui8>, tensor<128x2xf16>)
+      outs(%eu : tensor<1x1x128xf16>)
+      {K = 64 : i64, N = 128 : i64, bits = 4 : i64, block_size = 32 : i64,
+       accuracy_level = 4 : i64, zp_elem_size = 0 : i64} : tensor<1x1x128xf16>
+  %es = tensor.empty() : tensor<1x1x128xf16>
+  %s = hip.swish(%ctx) ins(%g : tensor<1x1x128xf16>)
+      outs(%es : tensor<1x1x128xf16>) : tensor<1x1x128xf16>
+  %ey = tensor.empty() : tensor<1x1x128xf16>
+  %y = hip.mul(%ctx) ins(%u, %s : tensor<1x1x128xf16>, tensor<1x1x128xf16>)
+      outs(%ey : tensor<1x1x128xf16>) -> tensor<1x1x128xf16>
+  return %y : tensor<1x1x128xf16>
+}
+
+// -----
+
+// A swish with alpha other than 1 is not SiLU: the projections still group,
+// but without the epilogue.
+// CHECK-LABEL: func.func @gate_up_swish_alpha_not_fused
+// CHECK:         %{{.*}}:2 = hip.matmul_nbits_group
+// CHECK-NOT:       epilogue
+// CHECK:         hip.swish
+// CHECK:         hip.mul
+func.func @gate_up_swish_alpha_not_fused(%ctx: !hip.context, %x: tensor<1x1x64xf16>,
+                                         %bg: tensor<128x2x16xui8>, %sg: tensor<128x2xf16>,
+                                         %bu: tensor<128x2x16xui8>, %su: tensor<128x2xf16>)
+    -> tensor<1x1x128xf16> {
+  %eg = tensor.empty() : tensor<1x1x128xf16>
+  %g = hip.matmul_nbits(%ctx) ins(%x, %bg, %sg :
+      tensor<1x1x64xf16>, tensor<128x2x16xui8>, tensor<128x2xf16>)
+      outs(%eg : tensor<1x1x128xf16>)
+      {K = 64 : i64, N = 128 : i64, bits = 4 : i64, block_size = 32 : i64,
+       accuracy_level = 4 : i64, zp_elem_size = 0 : i64} : tensor<1x1x128xf16>
+  %eu = tensor.empty() : tensor<1x1x128xf16>
+  %u = hip.matmul_nbits(%ctx) ins(%x, %bu, %su :
+      tensor<1x1x64xf16>, tensor<128x2x16xui8>, tensor<128x2xf16>)
+      outs(%eu : tensor<1x1x128xf16>)
+      {K = 64 : i64, N = 128 : i64, bits = 4 : i64, block_size = 32 : i64,
+       accuracy_level = 4 : i64, zp_elem_size = 0 : i64} : tensor<1x1x128xf16>
+  %es = tensor.empty() : tensor<1x1x128xf16>
+  %s = hip.swish(%ctx) ins(%g : tensor<1x1x128xf16>)
+      outs(%es : tensor<1x1x128xf16>) {alpha = 1.702 : f64} : tensor<1x1x128xf16>
+  %ey = tensor.empty() : tensor<1x1x128xf16>
+  %y = hip.mul(%ctx) ins(%s, %u : tensor<1x1x128xf16>, tensor<1x1x128xf16>)
+      outs(%ey : tensor<1x1x128xf16>) -> tensor<1x1x128xf16>
+  return %y : tensor<1x1x128xf16>
+}
+
+// -----
+
 // The conversions size each init from `tensor.dim` of its producer, so the
 // gate and the intermediate products also feed shape queries. Those are not
 // consumers of the values; they are re-pointed at the fused result, which has
