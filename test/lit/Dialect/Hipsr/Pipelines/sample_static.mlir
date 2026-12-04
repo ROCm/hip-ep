@@ -613,9 +613,17 @@
 // CHECK-NEXT:    ^bb1:
 // CHECK-NEXT:    %[[LOAD_0:.*]] = llvm.load %[[ARG0]] : !llvm.ptr -> !llvm.ptr
 // CHECK-NEXT:    %[[CALL_1:.*]] = llvm.call @hipdnn_ep_op_states_init_fn(%[[LOAD_0]]) : (!llvm.ptr) -> i32
-// CHECK-NEXT:    llvm.return %[[CALL_1]] : i32
+// CHECK-NEXT:    %[[MLIR_3:.*]] = llvm.mlir.constant(0 : i32) : i32
+// CHECK-NEXT:    %[[ICMP_1:.*]] = llvm.icmp "ne" %[[CALL_1]], %[[MLIR_3]] : i32
+// CHECK-NEXT:    llvm.cond_br %[[ICMP_1]], ^bb4, ^bb3
 // CHECK-NEXT:    ^bb2:
 // CHECK-NEXT:    llvm.return %[[CALL_0]] : i32
+// CHECK-NEXT:    ^bb3:
+// CHECK-NEXT:    %[[LOAD_1:.*]] = llvm.load %[[ARG0]] : !llvm.ptr -> !llvm.ptr
+// CHECK-NEXT:    llvm.call @hipdnn_ep_log_device_memory(%[[LOAD_1]]) : (!llvm.ptr) -> ()
+// CHECK-NEXT:    llvm.return %[[CALL_1]] : i32
+// CHECK-NEXT:    ^bb4:
+// CHECK-NEXT:    llvm.return %[[CALL_1]] : i32
 // CHECK-NEXT:  }
 // CHECK-LABEL: llvm.func @inference_compute(
 // CHECK-SAME:    %[[ARG0:[^,]*]]: !llvm.ptr, %[[ARG1:[^,]*]]: !llvm.ptr) -> i32 attributes {llvm.emit_c_interface, sym_visibility = "public"} {

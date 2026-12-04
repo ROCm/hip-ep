@@ -1870,6 +1870,14 @@
 // CHECK-NEXT:    %[[MLIR_0:.*]] = llvm.mlir.addressof @__metadata_blob : !llvm.ptr
 // CHECK-NEXT:    %[[MLIR_1:.*]] = llvm.mlir.constant(312 : i64) : i64
 // CHECK-NEXT:    %[[CALL_0:.*]] = llvm.call @hipdnn_ep_state_init_with_fs(%[[ARG0]], %[[ARG1]], %[[MLIR_0]], %[[MLIR_1]], %[[ARG2]]) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, i64, !llvm.ptr) -> i32
+// CHECK-NEXT:    %[[MLIR_2:.*]] = llvm.mlir.constant(0 : i32) : i32
+// CHECK-NEXT:    %[[ICMP_0:.*]] = llvm.icmp "ne" %[[CALL_0]], %[[MLIR_2]] : i32
+// CHECK-NEXT:    llvm.cond_br %[[ICMP_0]], ^bb2, ^bb1
+// CHECK-NEXT:    ^bb1:
+// CHECK-NEXT:    %[[LOAD_0:.*]] = llvm.load %[[ARG0]] : !llvm.ptr -> !llvm.ptr
+// CHECK-NEXT:    llvm.call @hipdnn_ep_log_device_memory(%[[LOAD_0]]) : (!llvm.ptr) -> ()
+// CHECK-NEXT:    llvm.return %[[CALL_0]] : i32
+// CHECK-NEXT:    ^bb2:
 // CHECK-NEXT:    llvm.return %[[CALL_0]] : i32
 // CHECK-NEXT:  }
 // CHECK-LABEL: llvm.func @inference_compute(
