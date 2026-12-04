@@ -459,6 +459,9 @@ void mlir::hip::buildOnnxToHipPipelineHead(OpPassManager &pm,
   }
 
   pm.addPass(createConvertOnnxToHipPass());
+  // Turn a nearest upsample written as reshapes, broadcasts and transposes
+  // into one hip.resize, before either flow fuses around its parts.
+  pm.addNestedPass<func::FuncOp>(createRecognizeNearestUpsamplePass());
 
   // Fold constant-parameter BatchNorm into the producing convolutions while
   // the conv -> add -> batch_norm chain is still as converted: this head is
