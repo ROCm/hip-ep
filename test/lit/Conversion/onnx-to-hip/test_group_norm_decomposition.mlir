@@ -13,6 +13,7 @@
 // 4a. Per-group scale and bias with constant gamma and beta: folded per channel
 // 4b. Per-group scale with a runtime gamma: the Mul stays behind the fused op
 // 4c. InstanceNormalization scale is not an inline constant: stays unfused
+// 4d. The folded f16 scale overflows (256 * 256): stays unfused
 // 5. Second reshape is not x's shape: stays unfused
 // 6. An intermediate has a second use: stays unfused
 
@@ -170,6 +171,26 @@ module {
   // CHECK: %[[N:.*]] = hip.group_norm(%[[CTX]]) ins(%[[X]], %[[GAMMA]], %[[BETA]] :
   // CHECK-SAME: groups = 4
   // CHECK: hip.mul(%[[CTX]]) ins(%[[N]], %[[RG]]
+
+  // The per-group scale times gamma, 65536, is not an f16 value, although
+  // each multiply of the chain stays finite: the chain is left as written.
+  func.func @decomposed_folded_overflow_f16(%x: tensor<1x8x4x4xf16>) -> tensor<1x8x4x4xf16> {
+    %g = "onnx.Constant"() {value = dense<[0, 4, -1]> : tensor<3xi64>} : () -> tensor<3xi64>
+    %scale = "onnx.Constant"() {value = dense<256.0> : tensor<4xf16>} : () -> tensor<4xf16>
+    %bias = "onnx.Constant"() {value = dense<0.0> : tensor<4xf16>} : () -> tensor<4xf16>
+    %gamma = "onnx.Constant"() {value = dense<256.0> : tensor<8x1x1xf16>} : () -> tensor<8x1x1xf16>
+    %r = "onnx.Reshape"(%x, %g) : (tensor<1x8x4x4xf16>, tensor<3xi64>) -> tensor<1x4x32xf16>
+    %n = "onnx.InstanceNormalization"(%r, %scale, %bias) : (tensor<1x4x32xf16>, tensor<4xf16>, tensor<4xf16>) -> tensor<1x4x32xf16>
+    %s = "onnx.Shape"(%x) : (tensor<1x8x4x4xf16>) -> tensor<4xi64>
+    %b = "onnx.Reshape"(%n, %s) : (tensor<1x4x32xf16>, tensor<4xi64>) -> tensor<1x8x4x4xf16>
+    %y = "onnx.Mul"(%b, %gamma) : (tensor<1x8x4x4xf16>, tensor<8x1x1xf16>) -> tensor<1x8x4x4xf16>
+    return %y : tensor<1x8x4x4xf16>
+  }
+
+  // CHECK-LABEL: func.func @decomposed_folded_overflow_f16
+  // CHECK: hip.instance_norm
+  // CHECK-NOT: hip.group_norm
+  // CHECK: hip.mul
 
   // An externally backed scale cannot be inspected at compile time, so the
   // chain is left as InstanceNorm rather than assumed to be ones.
