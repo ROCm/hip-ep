@@ -5,6 +5,7 @@
 // RUN: hip-mlir-opt %t/single.mlir --hip-add-context-arg --convert-ggml-to-hip | FileCheck %s --check-prefix=LOWERED
 // RUN: hip-mlir-opt %t/shared.mlir --hip-add-context-arg --convert-ggml-to-hip --cse | FileCheck %s --check-prefix=SHARED
 // RUN: hip-mlir-opt %t/yarn.mlir --hip-add-context-arg --convert-ggml-to-hip | FileCheck %s --check-prefix=YARN
+// RUN: hip-mlir-opt %t/partial.mlir --hip-add-context-arg --convert-ggml-to-hip | FileCheck %s --check-prefix=PARTIAL
 // RUN: hip-mlir-opt %t/imrope.mlir --hip-add-context-arg --convert-ggml-to-hip | FileCheck %s --check-prefix=IMROPE
 
 // A rotation's angles are computed in the step from its positions, as
@@ -31,6 +32,32 @@
 // SHARED-COUNT-1: hip.cos
 // SHARED-NOT: hip.cos
 // SHARED-COUNT-2: hip.rope
+
+// A rotation of a head's first dimensions only, with frequency factors given
+// for the whole head (Step-3.5's): the factors of the rotated pairs, the first.
+// PARTIAL-LABEL: func.func @partial
+// PARTIAL: tensor.extract_slice %{{.*}}[0, 0, 0] [1, 1, 2] [1, 1, 1] : tensor<1x1x4xf32> to tensor<1x1x2xf32>
+// PARTIAL: hip.div
+// PARTIAL: hip.rope
+// PARTIAL-SAME: rotary_embedding_dim = 4 : i64
+// PARTIAL-NOT: ggml.rope
+
+//--- partial.mlir
+module {
+  func.func @partial(%input: tensor<1x2x1x8xf32>,
+                     %positions: tensor<1x1x1x2xi32>,
+                     %factors: tensor<1x1x1x4xf32>) -> tensor<1x2x1x8xf32> {
+    %result = "ggml.rope"(%input, %positions, %factors) <{
+      attention_factor = 1.0 : f32, beta_fast = 32.0 : f32,
+      beta_slow = 1.0 : f32, dimensions = 4 : i64,
+      extension_factor = 0.0 : f32, frequency_base = 10000.0 : f32,
+      frequency_scale = 1.0 : f32, mode = #ggml.rope_mode<neox>,
+      original_context = 8 : i64
+    }> : (tensor<1x2x1x8xf32>, tensor<1x1x1x2xi32>, tensor<1x1x1x4xf32>)
+      -> tensor<1x2x1x8xf32>
+    return %result : tensor<1x2x1x8xf32>
+  }
+}
 
 //--- single.mlir
 module {
