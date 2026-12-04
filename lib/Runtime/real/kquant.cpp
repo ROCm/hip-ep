@@ -33,14 +33,10 @@ static int flagFailure(RuntimeState *state, int status) {
 namespace {
 
 int kernelFormat(int64_t formatId) {
-  switch (formatId) {
-  case HIP_KQUANT_FORMAT_Q4_K:
-  case HIP_KQUANT_FORMAT_Q5_K:
-  case HIP_KQUANT_FORMAT_Q6_K:
-    return static_cast<int>(formatId);
-  default:
-    return -1;
-  }
+  int64_t ignored = 0;
+  return hipdnn_ep::kquant::getKQuantBlockElements(formatId, ignored)
+             ? static_cast<int>(formatId)
+             : -1;
 }
 
 bool hasPositiveRows(int64_t M, int64_t batchCount) {
@@ -284,10 +280,13 @@ int wrap_kquant_swiglu_q8_1(RuntimeState *state,
       std::fprintf(stderr, "wrap_kquant_swiglu_q8_1: null required argument\n");
       return -1;
     }
-    if (!hipdnn_ep::kquant::isKQuantSwiGluFormat(gateFormatId) ||
-        !hipdnn_ep::kquant::isKQuantSwiGluFormat(upFormatId)) {
-      std::fprintf(stderr, "wrap_kquant_swiglu_q8_1: only Q4_K and Q6_K "
-                           "weights are supported\n");
+    if (!hipdnn_ep::kquant::isKQuantSwiGluFormatPair(gateFormatId,
+                                                     upFormatId)) {
+      std::fprintf(stderr,
+                   "wrap_kquant_swiglu_q8_1: no fused kernel for formats "
+                   "%lld and %lld\n",
+                   static_cast<long long>(gateFormatId),
+                   static_cast<long long>(upFormatId));
       return -1;
     }
     hipdnn_ep::kquant::KQuantSwiGluQ8Layout layout{};
@@ -368,10 +367,17 @@ int wrap_kquant_swiglu_q8_1(RuntimeState *state,
             mappedGateFormat);
         if (status != 0)
           return status;
-        // The up product reuses the packed activations.
-        status = hip_kquant_mmq_packed_q8_1(stream, mmqWorkspace, upWeights,
-                                            output, layout.M, N, K,
-                                            layout.batchCount, mappedUpFormat);
+        // The up product reuses the packed activations, but for a tail past
+        // K's whole 256-value steps, which reads the Q8_1 rows again.
+        status =
+            K % 256 == 0
+                ? hip_kquant_mmq_packed_q8_1(stream, mmqWorkspace, upWeights,
+                                             output, layout.M, N, K,
+                                             layout.batchCount, mappedUpFormat)
+                : hip_kquant_mmq_from_q8_1(stream, quantizedActivation,
+                                           mmqWorkspace, upWeights, output,
+                                           layout.M, N, K, layout.batchCount,
+                                           mappedUpFormat);
         if (status != 0)
           return status;
         return hip_swiglu(stream, scratch, output, output,
@@ -428,7 +434,7 @@ int wrap_kquant_matmul(RuntimeState *state, const float *activation,
         hip_kquant_mmq_is_supported(M, N, K, batchCount, mappedFormat);
     // Products that read partial sums go through standard Q8_1 blocks; the
     // others quantize straight into the MMQ layout.
-    const bool mmqFromQ8 = useMmq && hip_kquant_mmq_reads_q8_1(mappedFormat);
+    const bool mmqFromQ8 = useMmq && hip_kquant_mmq_reads_q8_1(K, mappedFormat);
     if (useMmq && !mmqFromQ8 &&
         reinterpret_cast<uintptr_t>(activation) %
                 HIP_KQUANT_MMQ_F32_ALIGNMENT !=
@@ -630,9 +636,9 @@ int wrap_kquant_mul_mat_id_q8_1(RuntimeState *state,
           workspace, flag);
       if (status != 0)
         return status;
-      return hip_kquant_mmq_moe_matmul(stream, workspace, packed_weights,
-                                       output, token_count, selected_experts,
-                                       expert_count, N, K, format);
+      return hip_kquant_mmq_moe_matmul(
+          stream, workspace, quantized_activations, packed_weights, output,
+          token_count, selected_experts, expert_count, N, K, format);
     }
     return hip_kquant_mul_mat_id_q8_1(
         stream, quantized_activations, packed_weights, expert_ids, output,
@@ -664,13 +670,10 @@ int wrap_kquant_mul_mat_id_swiglu_q8_1(
     RoutedBytes bytes;
     void *workspace = nullptr;
     float *scratch = nullptr;
-    // Gate and up share the prepared activations when they pack them alike.
-    if (hip_kquant_mmq_moe_is_supported(token_count, selected_experts,
-                                        expert_count, N, K, gateFormat) &&
+    // Gate and up of one format share the prepared activations.
+    if (gateFormat == upFormat &&
         hip_kquant_mmq_moe_is_supported(token_count, selected_experts,
-                                        expert_count, N, K, upFormat) &&
-        hip_kquant_mmq_reads_q8_1(gateFormat) ==
-            hip_kquant_mmq_reads_q8_1(upFormat) &&
+                                        expert_count, N, K, gateFormat) &&
         getRoutedBytes(token_count, activation_routes, expert_count, N, K,
                        std::max(gate_format_id, up_format_id), outputFloats,
                        bytes) &&
@@ -684,12 +687,12 @@ int wrap_kquant_mul_mat_id_swiglu_q8_1(
           workspace, flag);
       if (status == 0)
         status = hip_kquant_mmq_moe_matmul(
-            stream, workspace, gate_weights, scratch, token_count,
-            selected_experts, expert_count, N, K, gateFormat);
+            stream, workspace, quantized_activations, gate_weights, scratch,
+            token_count, selected_experts, expert_count, N, K, gateFormat);
       if (status == 0)
         status = hip_kquant_mmq_moe_matmul(
-            stream, workspace, up_weights, output, token_count,
-            selected_experts, expert_count, N, K, upFormat);
+            stream, workspace, quantized_activations, up_weights, output,
+            token_count, selected_experts, expert_count, N, K, upFormat);
       if (status != 0)
         return status;
       return hip_swiglu(stream, scratch, output, output, outputFloats,
@@ -738,8 +741,8 @@ int wrap_kquant_mul_mat_id_weighted_sum_q8_1(
           workspace, flag);
       if (status == 0)
         status = hip_kquant_mmq_moe_matmul(
-            stream, workspace, packed_weights, scratch, token_count,
-            selected_experts, expert_count, N, K, format);
+            stream, workspace, quantized_activations, packed_weights, scratch,
+            token_count, selected_experts, expert_count, N, K, format);
       if (status != 0)
         return status;
       return hip_kquant_moe_weighted_sum_f32(

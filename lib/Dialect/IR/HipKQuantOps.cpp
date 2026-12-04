@@ -14,6 +14,7 @@
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/Support/MathExtras.h"
 
+#include <cmath>
 #include <cstdint>
 #include <optional>
 
@@ -98,26 +99,37 @@ FailureOr<int64_t> getQ8RowBytes(Operation *operation, int64_t k) {
   return byteCount;
 }
 
+/// Gate and up formats a fused SwiGLU kernel reads
+/// (kquant::isSwiGluFormatPair).
+LogicalResult verifySwiGluFormatPair(Operation *operation, StringRef gate,
+                                     StringRef up) {
+  std::optional<kquant::Format> gateFormat = kquant::parseFormat(gate);
+  std::optional<kquant::Format> upFormat = kquant::parseFormat(up);
+  if (!gateFormat || !upFormat ||
+      !kquant::isSwiGluFormatPair(*gateFormat, *upFormat))
+    return operation->emitOpError()
+           << "has no fused kernel for gate format '" << gate
+           << "' with up format '" << up << "'";
+  return success();
+}
+
 FailureOr<int64_t> getPackedByteCount(Operation *operation, int64_t rows,
                                       int64_t k, StringRef format,
                                       StringRef operandName) {
   std::optional<kquant::Format> packedFormat = kquant::parseFormat(format);
   if (!packedFormat) {
-    operation->emitOpError()
-        << "requires " << operandName << " format q4_k, q5_k or q6_k";
+    operation->emitOpError() << "requires a known " << operandName
+                             << " format, not '" << format << "'";
     return failure();
   }
-  int64_t blockCount = 0;
-  int64_t byteCount = 0;
-  if (k <= 0 || k % kquant::kBlockElements != 0 ||
-      llvm::MulOverflow(rows, k / kquant::kBlockElements, blockCount) ||
-      llvm::MulOverflow(blockCount, kquant::getBlockBytes(*packedFormat),
-                        byteCount)) {
+  std::optional<int64_t> bytes = kquant::getPackedBytes(*packedFormat, rows, k);
+  if (!bytes) {
     operation->emitOpError()
-        << operandName << " byte cardinality overflows int64";
+        << "requires K to be a whole number of " << format << " blocks and "
+        << operandName << " byte cardinality to fit in int64";
     return failure();
   }
-  return byteCount;
+  return *bytes;
 }
 
 /// The activation's leading dimensions are the output's, and static ones are
@@ -387,10 +399,8 @@ LogicalResult KQuantSwigluQ8_1Op::verify() {
     return emitOpError("requires a ui8 Q8_1 activation and an f32 output");
   if (activationType.getRank() != 4 || outputType.getRank() != 4)
     return emitOpError("requires a rank-4 activation and output");
-  for (StringRef format : {getGateFormat(), getUpFormat()}) {
-    if (format != "q4_k" && format != "q6_k")
-      return emitOpError("requires q4_k or q6_k gate and up formats");
-  }
+  if (failed(verifySwiGluFormatPair(*this, getGateFormat(), getUpFormat())))
+    return failure();
   const int64_t k = getK();
   const int64_t n = getN();
   if (n <= 0)
@@ -499,10 +509,8 @@ LogicalResult KQuantMulMatIdSwigluQ8_1Op::verify() {
     return failure();
   if (!hasIdentityMemRefLayout(getOutput()))
     return emitOpError("requires an identity-layout output memref");
-  for (StringRef format : {getGateFormat(), getUpFormat()}) {
-    if (format != "q4_k" && format != "q6_k")
-      return emitOpError("requires q4_k or q6_k gate and up formats");
-  }
+  if (failed(verifySwiGluFormatPair(*this, getGateFormat(), getUpFormat())))
+    return failure();
   int64_t rows = 0;
   if (llvm::MulOverflow(static_cast<int64_t>(getExpertCount()),
                         static_cast<int64_t>(getN()), rows))

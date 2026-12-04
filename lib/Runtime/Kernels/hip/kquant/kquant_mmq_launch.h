@@ -7,7 +7,9 @@
 //
 // Launches the MMQ tile kernel (kquant_mmq_device.h) for one weight
 // format, picking the tile width over activation rows as llama.cpp does on
-// RDNA 3.5.
+// RDNA 3.5. One translation unit per format group instantiates
+// `launchMmqFormat` (kquant_mmq_<group>.hip) so the library builds in
+// parallel.
 
 #ifndef HIP_KQUANT_MMQ_LAUNCH_H
 #define HIP_KQUANT_MMQ_LAUNCH_H
@@ -26,9 +28,10 @@ struct MmqProblem {
   const void *weights = nullptr;
   const int *activation = nullptr;
   float *output = nullptr;
-  int rows = 0;    // N, output features
-  int K = 0;       // reduction length, a multiple of 256
-  int columns = 0; // activation columns per sample (M)
+  int rows = 0;      // N, output features
+  int K = 0;         // reduction length, a multiple of 256
+  int rowLength = 0; // weight values per row: K, or K and a reduction tail
+  int columns = 0;   // activation columns per sample (M)
   int samples = 1;
   int64_t activationSampleStride = 0; // ints
   int64_t outputSampleStride = 0;     // floats
@@ -50,34 +53,37 @@ struct MmqProblem {
 /// prompt rows take 112, not 128.
 inline constexpr int kTileWidths[] = {16, 32, 48, 64, 80, 96, 112, 128};
 
-template <int Format, int J>
+template <int Format, int J, bool Checked>
 int launchMmqTile(hipStream_t stream, const MmqProblem &p) {
   constexpr int threads = tileThreads(Format, J);
   if constexpr (threads == 0)
     return -1; // pickTileWidth never picks it
   else {
     constexpr int I = tileRows(Format, J);
+    constexpr int qk = blockValues(Format);
     constexpr size_t bytes = sharedBytes(Format, J);
     static bool limitRaised = false;
     if (!limitRaised) {
       if (hipFuncSetAttribute(
-              reinterpret_cast<const void *>(&mmqKernel<Format, J>),
+              reinterpret_cast<const void *>(&mmqKernel<Format, J, Checked>),
               hipFuncAttributeMaxDynamicSharedMemorySize,
               static_cast<int>(bytes)) != hipSuccess)
         return -1;
       limitRaised = true;
     }
-    const unsigned gridX = static_cast<unsigned>(p.rows / I);
+    // A last tile past the matrix's rows reads its last row and writes none.
+    const unsigned gridX = static_cast<unsigned>((p.rows + I - 1) / I);
     // A routed product's experts have at most this many column tiles in all.
     const unsigned columnTiles = static_cast<unsigned>(
         (p.columns + J - 1) / J + (p.idsDst ? p.channels : 0));
     const unsigned gridZ = static_cast<unsigned>(p.samples);
-    mmqKernel<Format, J>
+    mmqKernel<Format, J, Checked>
         <<<dim3(gridX, columnTiles, gridZ),
            dim3(kWarpSize, threads / kWarpSize), bytes, stream>>>(
             static_cast<const char *>(p.weights), p.activation, p.idsDst,
-            p.expertBounds, p.output, p.columns, p.K / kBlockValues, p.columns,
-            p.rows, p.K / kBlockValues, p.channels,
+            p.expertBounds, p.output, p.rows, p.columns, p.rowLength / qk,
+            p.columns,
+            p.rows, p.K / qk, p.channels,
             static_cast<int>(p.weightChannelStride),
             static_cast<int>(p.activationSampleStride),
             static_cast<int>(p.outputSampleStride));
@@ -103,30 +109,39 @@ template <int Format> int pickTileWidth(int columns, int rows) {
   return best;
 }
 
+/// The tile for a matrix whose rows no row tile divides: llama.cpp's
+/// fallback, its last row tile bounded (Checked), at one width.
+constexpr int kBoundedTileWidth = 32;
+
 template <int Format>
 int launchMmqFormat(hipStream_t stream, const MmqProblem &p) {
   switch (pickTileWidth<Format>(p.idsDst ? p.columnsForTile : p.columns,
                                 p.rows)) {
   case 16:
-    return launchMmqTile<Format, 16>(stream, p);
+    return launchMmqTile<Format, 16, false>(stream, p);
   case 32:
-    return launchMmqTile<Format, 32>(stream, p);
+    return launchMmqTile<Format, 32, false>(stream, p);
   case 48:
-    return launchMmqTile<Format, 48>(stream, p);
+    return launchMmqTile<Format, 48, false>(stream, p);
   case 64:
-    return launchMmqTile<Format, 64>(stream, p);
+    return launchMmqTile<Format, 64, false>(stream, p);
   case 80:
-    return launchMmqTile<Format, 80>(stream, p);
+    return launchMmqTile<Format, 80, false>(stream, p);
   case 96:
-    return launchMmqTile<Format, 96>(stream, p);
+    return launchMmqTile<Format, 96, false>(stream, p);
   case 112:
-    return launchMmqTile<Format, 112>(stream, p);
+    return launchMmqTile<Format, 112, false>(stream, p);
   case 128:
-    return launchMmqTile<Format, 128>(stream, p);
+    return launchMmqTile<Format, 128, false>(stream, p);
   default:
-    return -1;
+    return launchMmqTile<Format, kBoundedTileWidth, true>(stream, p);
   }
 }
+
+/// Defined once per format group (kquant_mmq_<group>.hip).
+int launchMmqKQuant(hipStream_t stream, int format, const MmqProblem &p);
+int launchMmqSmallBlock(hipStream_t stream, int format, const MmqProblem &p);
+int launchMmqIQuant(hipStream_t stream, int format, const MmqProblem &p);
 
 } // namespace kquant_mmq
 

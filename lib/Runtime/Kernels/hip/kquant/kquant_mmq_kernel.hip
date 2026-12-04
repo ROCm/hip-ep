@@ -59,31 +59,27 @@ bool currentDeviceSupportsMmq() {
 #endif
 }
 
-/// Whether MMQ runs a weight format.
+/// Whether MMQ runs a weight format: all but IQ1_M.
 bool isMmqFormat(int formatId) {
   return kquant_mmq::tileThreads(formatId, 16) != 0;
 }
 
-/// A weight block's size and the alignment MMQ's tile loads need of it.
-struct BlockLayout {
-  size_t bytes;
-  size_t alignment;
-};
-
-template <typename Block> constexpr BlockLayout layoutOf() {
-  return {sizeof(Block), alignof(Block)};
+/// Formats of 32-value blocks, whose rows may end in part of a 256-value step
+/// that hip_kquant_tail_q8_1 adds.
+bool hasReductionTail(int formatId) {
+  return kquant_mmq::blockValues(formatId) == HIP_KQUANT_SMALL_BLOCK_ELEMENTS;
 }
 
-BlockLayout blockLayout(int formatId) {
+/// The alignment MMQ's tile loads need of a format's blocks.
+size_t blockAlignment(int formatId) {
   switch (formatId) {
-  case HIP_KQUANT_FORMAT_Q4_K:
-    return layoutOf<hip_kquant_q4_k_block_t>();
-  case HIP_KQUANT_FORMAT_Q5_K:
-    return layoutOf<hip_kquant_q5_k_block_t>();
-  case HIP_KQUANT_FORMAT_Q6_K:
-    return layoutOf<hip_kquant_q6_k_block_t>();
+#define HIP_KQUANT_MMQ_ALIGNMENT(NAME, name, id, values, bytes, alignment)     \
+  case id:                                                                     \
+    return alignment;
+    HIP_KQUANT_FORMATS(HIP_KQUANT_MMQ_ALIGNMENT)
+#undef HIP_KQUANT_MMQ_ALIGNMENT
   default:
-    return {0, 16};
+    return 16;
   }
 }
 
@@ -91,31 +87,36 @@ bool isWholeSteps(int64_t K) {
   return K % kquant_mmq::kReductionStep == 0;
 }
 
-#define HIP_KQUANT_MMQ_FORMATS(X) X(Q4_K) X(Q5_K) X(Q6_K)
+/// Whether MMQ takes K for the format: whole 256-value steps, or for a
+/// 32-value format at least one step and whole blocks, the rest a tail.
+bool reducesK(int64_t K, int formatId) {
+  return K >= kquant_mmq::kReductionStep &&
+         (isWholeSteps(K) ||
+          (hasReductionTail(formatId) && K % HIP_Q8_1_BLOCK_ELEMENTS == 0));
+}
 
-int pickTileWidth(int formatId, int columns, int rows) {
-  switch (formatId) {
-#define HIP_KQUANT_MMQ_PICK(F)                                                   \
-  case HIP_KQUANT_FORMAT_##F:                                            \
-    return kquant_mmq::pickTileWidth<HIP_KQUANT_FORMAT_##F>(columns,   \
-                                                                    rows);
-    HIP_KQUANT_MMQ_FORMATS(HIP_KQUANT_MMQ_PICK)
-#undef HIP_KQUANT_MMQ_PICK
-  default:
-    return 0;
-  }
+/// The part of K MMQ reduces: its whole 256-value steps.
+int64_t wholeSteps(int64_t K) {
+  return K - K % kquant_mmq::kReductionStep;
 }
 
 int launchMmq(hipStream_t stream, int formatId, const MmqProblem &problem) {
   switch (formatId) {
-#define HIP_KQUANT_MMQ_LAUNCH(F)                                                 \
-  case HIP_KQUANT_FORMAT_##F:                                            \
-    return kquant_mmq::launchMmqFormat<HIP_KQUANT_FORMAT_##F>(stream,  \
-                                                                      problem);
-    HIP_KQUANT_MMQ_FORMATS(HIP_KQUANT_MMQ_LAUNCH)
-#undef HIP_KQUANT_MMQ_LAUNCH
+  case HIP_KQUANT_FORMAT_Q4_K:
+  case HIP_KQUANT_FORMAT_Q5_K:
+  case HIP_KQUANT_FORMAT_Q6_K:
+  case HIP_KQUANT_FORMAT_Q3_K:
+  case HIP_KQUANT_FORMAT_Q2_K:
+    return kquant_mmq::launchMmqKQuant(stream, formatId, problem);
+  case HIP_KQUANT_FORMAT_Q8_0:
+  case HIP_KQUANT_FORMAT_Q4_0:
+  case HIP_KQUANT_FORMAT_Q4_1:
+  case HIP_KQUANT_FORMAT_Q5_0:
+  case HIP_KQUANT_FORMAT_Q5_1:
+  case HIP_KQUANT_FORMAT_MXFP4:
+    return kquant_mmq::launchMmqSmallBlock(stream, formatId, problem);
   default:
-    return -1;
+    return kquant_mmq::launchMmqIQuant(stream, formatId, problem);
   }
 }
 
@@ -131,16 +132,18 @@ __device__ float halfBitsToFloat(uint16_t bits) {
   return __half2float(__half(raw));
 }
 
-/// A dense product: one channel, weights shared across samples.
+/// A dense product over K's whole 256-value steps of rows `rowLength` long:
+/// one channel, weights shared across samples.
 int launchDense(void *stream, int formatId, const void *mmqActivation,
                 const void *packedWeights, float *output, int64_t M, int64_t N,
-                int64_t K, int64_t batchCount) {
+                int64_t K, int64_t rowLength, int64_t batchCount) {
   MmqProblem problem;
   problem.weights = packedWeights;
   problem.activation = static_cast<const int *>(mmqActivation);
   problem.output = output;
   problem.rows = static_cast<int>(N);
   problem.K = static_cast<int>(K);
+  problem.rowLength = static_cast<int>(rowLength);
   problem.columns = static_cast<int>(M);
   problem.samples = static_cast<int>(batchCount);
   problem.activationSampleStride =
@@ -155,18 +158,18 @@ int launchDense(void *stream, int formatId, const void *mmqActivation,
   return status;
 }
 
-/// Copies standard Q8_1 rows into the MMQ layout,
-/// `[sample][K / 128][row]`; row r from source row sourceRows[r] when given
-/// (a mixture of experts' rows sorted by expert).
+/// Copies the first `packedK` values of standard Q8_1 rows `sourceK` long
+/// into the MMQ layout, `[sample][packedK / 128][row]`; row r from source row
+/// sourceRows[r] when given (a mixture of experts' rows sorted by expert).
 template <bool StoreSums>
 __global__ void
 packMmqQ8_1Kernel(const hip_q8_1_block_t *__restrict__ source,
                   ActivationBlock *__restrict__ destination,
                   const int32_t *__restrict__ sourceRows, int64_t M,
-                  int64_t K) {
+                  int64_t packedK, int64_t sourceK) {
   const int64_t valueBase =
       (static_cast<int64_t>(blockDim.x) * blockIdx.y + threadIdx.x) * 4;
-  if (valueBase >= K)
+  if (valueBase >= packedK)
     return;
 
   const int64_t batch = blockIdx.z;
@@ -178,9 +181,9 @@ packMmqQ8_1Kernel(const hip_q8_1_block_t *__restrict__ source,
   const int wordInBlock =
       (quantIndex % HIP_Q8_1_BLOCK_ELEMENTS) / sizeof(int);
   const hip_q8_1_block_t &sourceValue =
-      source[sourceRow * (K / HIP_Q8_1_BLOCK_ELEMENTS) + sourceBlock];
+      source[sourceRow * (sourceK / HIP_Q8_1_BLOCK_ELEMENTS) + sourceBlock];
   ActivationBlock &destinationValue =
-      destination[(batch * (K / kActivationBlockValues) +
+      destination[(batch * (packedK / kActivationBlockValues) +
                    valueBase / kActivationBlockValues) *
                       M +
                   row];
@@ -200,7 +203,8 @@ int packMmqQ8_1(void *stream, bool storeSums, const void *quantizedActivation,
                 void *mmqActivation, const int32_t *sourceRows, int64_t M,
                 int64_t K, int64_t batchCount) {
   constexpr int threads = 128;
-  const int64_t gridY = (K + threads * 4 - 1) / (threads * 4);
+  const int64_t packedK = wholeSteps(K);
+  const int64_t gridY = (packedK + threads * 4 - 1) / (threads * 4);
   if (gridY <= 0 || gridY > std::numeric_limits<unsigned>::max() ||
       M > std::numeric_limits<unsigned>::max() ||
       batchCount > std::numeric_limits<unsigned>::max())
@@ -213,11 +217,11 @@ int packMmqQ8_1(void *stream, bool storeSums, const void *quantizedActivation,
   if (storeSums)
     hipLaunchKernelGGL((packMmqQ8_1Kernel<true>), grid, dim3(threads), 0,
                        static_cast<hipStream_t>(stream), source, destination,
-                       sourceRows, M, K);
+                       sourceRows, M, packedK, K);
   else
     hipLaunchKernelGGL((packMmqQ8_1Kernel<false>), grid, dim3(threads), 0,
                        static_cast<hipStream_t>(stream), source, destination,
-                       sourceRows, M, K);
+                       sourceRows, M, packedK, K);
   return static_cast<int>(hipGetLastError());
 }
 
@@ -283,7 +287,7 @@ int launchFromF32(void *stream, int formatId, const float *activation,
   if (quantizeError != hipSuccess)
     return static_cast<int>(quantizeError);
   return launchDense(stream, formatId, q8Scratch, packedWeights, output, M, N,
-                     K, batchCount);
+                     K, K, batchCount);
 }
 
 bool hasValidPackedMmqArguments(const void *mmqActivation,
@@ -292,7 +296,7 @@ bool hasValidPackedMmqArguments(const void *mmqActivation,
                                 int64_t batchCount, int formatId) {
   return mmqActivation && packedWeights && output && isMmqFormat(formatId) &&
          reinterpret_cast<uintptr_t>(packedWeights) %
-                 blockLayout(formatId).alignment ==
+                 blockAlignment(formatId) ==
              0 &&
          reinterpret_cast<uintptr_t>(mmqActivation) %
                  HIP_Q8_1_BLOCK_ALIGNMENT ==
@@ -306,22 +310,19 @@ bool hasValidPackedMmqArguments(const void *mmqActivation,
 extern "C" int hip_kquant_mmq_is_supported(int64_t M, int64_t N,
                                                  int64_t K, int64_t batchCount,
                                                  int formatId) {
-  if (!isMmqFormat(formatId) ||
-      M < kMinInputRows || N <= 0 || K <= 0 ||
-      batchCount <= 0 || !isWholeSteps(K) ||
+  if (!isMmqFormat(formatId) || M < kMinInputRows || N <= 0 ||
+      !reducesK(K, formatId) || batchCount <= 0 ||
       M > std::numeric_limits<int>::max() ||
       N > std::numeric_limits<int>::max() ||
       K > std::numeric_limits<int>::max() ||
       batchCount > std::numeric_limits<uint16_t>::max())
     return 0;
-  if (pickTileWidth(formatId, static_cast<int>(M), static_cast<int>(N)) ==
-      0)
-    return 0;
   const uint64_t activationStride = static_cast<uint64_t>(M) *
-                                    (K / kActivationBlockValues) *
+                                    (wholeSteps(K) / kActivationBlockValues) *
                                     (sizeof(ActivationBlock) / sizeof(int));
   const uint64_t outputStride = static_cast<uint64_t>(M) * N;
-  const uint64_t weightBlocks = static_cast<uint64_t>(N) * (K / 256);
+  const uint64_t weightBlocks =
+      static_cast<uint64_t>(N) * (K / kquant_mmq::blockValues(formatId));
   return weightBlocks <=
              static_cast<uint64_t>(std::numeric_limits<int>::max()) &&
          activationStride * batchCount <=
@@ -331,8 +332,9 @@ extern "C" int hip_kquant_mmq_is_supported(int64_t M, int64_t N,
          currentDeviceSupportsMmq();
 }
 
-extern "C" int hip_kquant_mmq_reads_q8_1(int formatId) {
-  return isMmqFormat(formatId) && kquant_mmq::readsSums(formatId);
+extern "C" int hip_kquant_mmq_reads_q8_1(int64_t K, int formatId) {
+  return isMmqFormat(formatId) &&
+         (kquant_mmq::readsSums(formatId) || !isWholeSteps(K));
 }
 
 extern "C" int
@@ -346,7 +348,7 @@ hip_kquant_mmq_packed_q8_1(void *stream, const void *mmqActivation,
     return -1;
   }
   return launchDense(stream, formatId, mmqActivation, packedWeights, output, M,
-                     N, K, batchCount);
+                     N, K, K, batchCount);
 }
 
 extern "C" int
@@ -362,14 +364,22 @@ hip_kquant_mmq_from_q8_1(void *stream, const void *quantizedActivation,
                                   batchCount, formatId)) {
     return -1;
   }
-  const int status =
+  int status =
       packMmqQ8_1(stream, kquant_mmq::readsSums(formatId),
                   quantizedActivation, mmqScratch, /*sourceRows=*/nullptr, M,
                   K, batchCount);
   if (status != 0)
     return status;
-  return launchDense(stream, formatId, mmqScratch, packedWeights, output, M,
-                     N, K, batchCount);
+  const int64_t packedK = wholeSteps(K);
+  status = launchDense(stream, formatId, mmqScratch, packedWeights, output, M,
+                       N, packedK, K, batchCount);
+  if (status != 0 || packedK == K)
+    return status;
+  return hip_kquant_tail_q8_1(stream, quantizedActivation, packedWeights,
+                              /*source_rows=*/nullptr, /*output_rows=*/nullptr,
+                              /*expert_bounds=*/nullptr, output,
+                              M * batchCount, N, K, packedK,
+                              /*expert_count=*/1, M * batchCount, formatId);
 }
 
 extern "C" int hip_kquant_mmq_f32(void *stream, const float *activation,
@@ -427,7 +437,7 @@ MoeWorkspaceLayout moeWorkspaceLayout(int64_t rows, int64_t expertCount,
   layout.idsSrc = offset;
   offset += alignUp(rows * int64_t{sizeof(int32_t)});
   layout.packed = offset;
-  offset += alignUp((rows * (K / kActivationBlockValues) +
+  offset += alignUp((rows * (wholeSteps(K) / kActivationBlockValues) +
                      kquant_mmq::kMaxTileWidth) *
                     int64_t{sizeof(ActivationBlock)});
   layout.bytes = offset;
@@ -486,6 +496,7 @@ extern "C" int hip_kquant_mmq_moe_is_supported(int64_t token_count,
                                                int64_t expert_count, int64_t N,
                                                int64_t K, int format_id) {
   const int64_t rows = token_count * selected_experts;
+  // The grid spans every expert's column tiles, of 16 rows at the narrowest.
   if (token_count < kMinInputRows || selected_experts <= 0 ||
       expert_count <= 0 || rows > std::numeric_limits<int>::max() / 2 ||
       (rows + 15) / 16 + expert_count > 65535)
@@ -513,7 +524,7 @@ extern "C" int hip_kquant_mmq_moe_prepare(
     int64_t expert_count, int64_t K, int format_id, void *workspace,
     void *device_error_flag) {
   if (!stream || !quantized_activations || !expert_ids || !workspace ||
-      !device_error_flag || !isMmqFormat(format_id) || !isWholeSteps(K) ||
+      !device_error_flag || !isMmqFormat(format_id) || !reducesK(K, format_id) ||
       activation_routes <= 0 || selected_experts % activation_routes != 0)
     return -1;
   const int64_t rows = token_count * selected_experts;
@@ -538,10 +549,12 @@ extern "C" int hip_kquant_mmq_moe_prepare(
 }
 
 extern "C" int hip_kquant_mmq_moe_matmul(
-    void *stream, const void *workspace, const void *packed_weights,
-    float *output, int64_t token_count, int64_t selected_experts,
-    int64_t expert_count, int64_t N, int64_t K, int format_id) {
-  if (!stream || !workspace || !packed_weights || !output ||
+    void *stream, const void *workspace, const void *quantized_activations,
+    const void *packed_weights, float *output, int64_t token_count,
+    int64_t selected_experts, int64_t expert_count, int64_t N, int64_t K,
+    int format_id) {
+  if (!stream || !workspace || !quantized_activations || !packed_weights ||
+      !output ||
       !hip_kquant_mmq_moe_is_supported(token_count, selected_experts,
                                        expert_count, N, K, format_id))
     return -1;
@@ -557,11 +570,23 @@ extern "C" int hip_kquant_mmq_moe_matmul(
       reinterpret_cast<const int32_t *>(base + layout.expertBounds);
   problem.output = output;
   problem.rows = static_cast<int>(N);
-  problem.K = static_cast<int>(K);
+  const int64_t packedK = wholeSteps(K);
+  problem.K = static_cast<int>(packedK);
+  problem.rowLength = static_cast<int>(K);
   problem.columns = static_cast<int>(rows);
   problem.channels = static_cast<int>(expert_count);
-  problem.weightChannelStride = N * (K / kquant_mmq::kBlockValues);
+  problem.weightChannelStride = N * (K / kquant_mmq::blockValues(format_id));
   problem.columnsForTile = static_cast<int>(std::max<int64_t>(
       (rows + expert_count - 1) / expert_count, kMinInputRows));
-  return launchMmq(static_cast<hipStream_t>(stream), format_id, problem);
+  const int status =
+      launchMmq(static_cast<hipStream_t>(stream), format_id, problem);
+  if (status != 0 || packedK == K)
+    return status;
+  // The tail's row tiles stride over an expert's rows: its grid spans the
+  // rows an expert sees on average, not the most it can.
+  return hip_kquant_tail_q8_1(
+      stream, quantized_activations, packed_weights,
+      reinterpret_cast<const int32_t *>(base + layout.idsSrc), problem.idsDst,
+      problem.expertBounds, output, rows, N, K, packedK, expert_count,
+      problem.columnsForTile, format_id);
 }
