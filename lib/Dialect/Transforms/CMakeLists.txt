@@ -58,6 +58,7 @@ add_library(HipDialectTransforms STATIC
   KernelOutline.cpp
   LoopBodyToOutParams.cpp
   LowerAllocs.cpp
+  MergeSiblingMatmuls.cpp
   HoistPointwiseOverViews.cpp
   WinogradConv.cpp
   WinogradGuardInputs.cpp
