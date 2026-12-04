@@ -820,8 +820,8 @@ mlir::ModuleOp emitModule(mlir::MLIRContext &context,
 
   std::vector<mlir::Value> outputs;
   for (const capture::Output &output : graph.outputs) {
-    const auto found = values.find(
-        output.kind == "state" ? stateAfter(output.id) : output.id);
+    const auto found =
+        values.find(output.kind == "state" ? stateAfter(output.id) : output.id);
     if (found == values.end()) {
       fail("graph output references unavailable value ", output.id);
     }

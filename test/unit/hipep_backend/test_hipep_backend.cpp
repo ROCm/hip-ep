@@ -560,10 +560,10 @@ void testPartialRowWrites() {
   Tensor *second = c.named(c.tensor(kF32, {width, tokens}), "ROCm0#b#0");
   Tensor *written[2];
   for (int part = 0; part < 2; ++part)
-    written[part] = c.setRows(
-        c.view2d(state, width, cells, state->nb[1],
-                 static_cast<size_t>(part) * width * typeSize(kF32)),
-        part == 0 ? first : second, rows);
+    written[part] =
+        c.setRows(c.view2d(state, width, cells, state->nb[1],
+                           static_cast<size_t>(part) * width * typeSize(kF32)),
+                  part == 0 ? first : second, rows);
   SplitDescBuilder split(Context::forward({written[0], written[1]}), {},
                          {"layer_inp_dev"});
   // ggml hands on the last write: what the state is after both.
