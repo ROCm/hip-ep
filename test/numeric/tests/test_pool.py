@@ -7,11 +7,13 @@
 
 The cases cover the three pool kernels by shape:
 
-* 2x2 / 3x3 windows: the small-window kernel. 2x2 stride-2 pools that tile
-  the input exactly take its vectorized path (fp16 needs W % 8 == 0, fp32
-  W % 4 == 0); unaligned widths, odd heights, ceil mode and padding take the
-  generic path. The tail cases have an output width that is not a multiple
-  of the outputs one thread writes, across several planes.
+* Square windows of 2x2 to 7x7: the small-window kernel. 2x2 / 2 and 4x4 / 4
+  pools that tile the input exactly take its vectorized path when an input
+  row is whole 16-byte loads and an output row whole 8-byte stores (fp16:
+  W % 8 == 0 and OW % 4 == 0; fp32: W % 4 == 0 and OW % 2 == 0); unaligned
+  widths, odd heights, ceil mode and padding take the generic path. The tail
+  cases have an output width that is not a multiple of the outputs one thread
+  writes, across several planes.
 * Windows of 64 or more taps: the wide kernel, 32 lanes per output. The
   extra cases exercise the k2 carry (3-D 5x5x5), a 1x64 window whose step0
   is 0, dilation, count_include_pad, LpPool, and fp16.
@@ -98,6 +100,29 @@ SMALL_CASES = [
     ("AveragePool", [2, 3, 8, 10], dict(kernel_shape=[2, 2], strides=[1, 1])),
     # OW = 7, and the 3x3 stride-2 kernel also writes V = 2.
     ("MaxPool", [2, 4, 15, 16], dict(kernel_shape=[3, 3], strides=[2, 2])),
+    ("AveragePool", [1, 16, 64, 128], dict(kernel_shape=[4, 4], strides=[4, 4])),
+    # Two input rows past the last window are not read.
+    ("MaxPool", [2, 4, 34, 64], dict(kernel_shape=[4, 4], strides=[4, 4])),
+    # OW = 9: not whole stores, so the generic path, with a tail.
+    ("MaxPool", [1, 3, 16, 36], dict(kernel_shape=[4, 4], strides=[4, 4])),
+    (
+        "AveragePool",
+        [1, 4, 30, 31],
+        dict(kernel_shape=[5, 5], strides=[1, 1], pads=[2, 2, 2, 2]),
+    ),
+    ("MaxPool", [2, 3, 41, 43], dict(kernel_shape=[5, 5], strides=[4, 4])),
+    (
+        "MaxPool",
+        [1, 2, 26, 27],
+        dict(kernel_shape=[6, 6], strides=[4, 4], pads=[2, 2, 2, 2]),
+    ),
+    (
+        "AveragePool",
+        [1, 3, 29, 33],
+        dict(
+            kernel_shape=[7, 7], strides=[2, 2], pads=[3, 3, 3, 3], count_include_pad=1
+        ),
+    ),
 ]
 SMALL_IDS = [
     "avg2x2_vec",
@@ -111,6 +136,13 @@ SMALL_IDS = [
     "max3x3_ceil",
     "avg2x2_ow_tail",
     "max3x3_ow_tail",
+    "avg4x4_vec",
+    "max4x4_vec_row_tail",
+    "max4x4_ow_tail",
+    "avg5x5_s1_pad",
+    "max5x5_s4",
+    "max6x6_s4_pad",
+    "avg7x7_pad_include",
 ]
 
 WIDE_CASES = [
@@ -288,17 +320,19 @@ class TestPool:
         actual, expected = model_runner.run_sample(model, [x])
         compare_outputs(actual, expected, atol=0, rtol=0)
 
+    @pytest.mark.parametrize("k", [2, 4])
     @pytest.mark.parametrize("dtype", [np.float32, np.float16], ids=["fp32", "fp16"])
-    def test_maxpool_2x2_vec_nonfinite_windows(self, model_runner, dtype):
+    def test_maxpool_vec_nonfinite_windows(self, model_runner, dtype, k):
         """An all-NaN or all -inf window gives -FLT_MAX (cast to the data
-        type) on the vectorized 2x2 path, as on the other pool kernels."""
-        shape = [1, 2, 8, 16]
+        type) on the vectorized 2x2 and 4x4 paths, as on the other pool
+        kernels."""
+        shape = [1, 2, 4 * k, 8 * k]
         rng = np.random.default_rng(64)
         x = rng.uniform(-3, 3, shape).astype(dtype)
-        x[0, 0, 0:2, 0:2] = np.nan
-        x[0, 0, 0:2, 2:4] = -np.inf
+        x[0, 0, 0:k, 0:k] = np.nan
+        x[0, 0, 0:k, k : 2 * k] = -np.inf
         model = _make_pool_model(
-            "MaxPool", shape, dtype, dict(kernel_shape=[2, 2], strides=[2, 2])
+            "MaxPool", shape, dtype, dict(kernel_shape=[k, k], strides=[k, k])
         )
         actual, expected = model_runner.run_sample(model, [x])
         expected = [expected[0].copy()]
