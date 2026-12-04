@@ -965,8 +965,8 @@ LlvmIrJit::createSharingRuntime(const std::vector<uint8_t> &bitcode,
   }
   dylib->addToLinkOrder(jit.getMainJITDylib());
   if (auto err = jit.addIRModule(
-          *dylib, llvm::orc::ThreadSafeModule(std::move(module),
-                                              std::move(context)))) {
+          *dylib,
+          llvm::orc::ThreadSafeModule(std::move(module), std::move(context)))) {
     LOG(ERROR) << "LlvmIrJit::createSharingRuntime: addIRModule failed: "
                << llvm::toString(std::move(err));
     llvm::consumeError(jit.getExecutionSession().removeJITDylib(*dylib));
