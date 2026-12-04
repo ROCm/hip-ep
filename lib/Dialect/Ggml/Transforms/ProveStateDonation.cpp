@@ -89,6 +89,30 @@ bool DonationProver::noLaterReadOfOldBytes(Operation *writer, Value storage,
       return WalkResult::advance();
     }
 
+    // A view of the replacement reads the replacement.
+    if (auto view = dyn_cast<ViewLikeOpInterface>(op);
+        view && !isa<FillOp, CpyOp>(op) && op->getNumResults() == 1 &&
+        derived.contains(view.getViewSource())) {
+      derived.insert(op->getResult(0));
+      return WalkResult::advance();
+    }
+
+    // A fill or copy into a view of the state that only a store reads is the
+    // stored rows' value: it neither reads the state nor writes it - the
+    // store does. Into a view of the replacement, it is the replacement's.
+    if (isa<FillOp, CpyOp>(op) && op->getNumResults() == 1 &&
+        !op->getResult(0).use_empty() &&
+        llvm::all_of(op->getResult(0).getUsers(), [&](Operation *user) {
+          auto store = dyn_cast<StoreOp>(user);
+          return store && store.getValue() == op->getResult(0);
+        })) {
+      Value into = isa<FillOp>(op) ? op->getOperand(0)
+                                   : cast<CpyOp>(op).getDestination();
+      if (into && derived.contains(into))
+        derived.insert(op->getResult(0));
+      return WalkResult::advance();
+    }
+
     SmallVector<Value> sameStorage;
     for (Value operand : op->getOperands()) {
       Value root = getStorageRoot(operand);
@@ -145,20 +169,52 @@ bool DonationProver::isEligible(Value stateInput, Value stateOutput,
   if (stateInput.getType() != stateOutput.getType())
     return no(reason, "the state result does not have its input's layout");
 
-  auto writer = stateOutput.getDefiningOp<SetRowsOp>();
-  if (!writer)
-    return no(reason, "the state result is not produced by ggml.set_rows");
-  // (Or on that input as it is: llama.cpp writes a cache of several streams
-  // through a reshape to its rows, which here is its own layout.)
-  Value destination = writer.getDestination();
-  if (auto same = destination.getDefiningOp<ReshapeOp>();
-      same && same.getInput() == stateInput &&
-      destination.getType() == stateInput.getType())
-    destination = stateInput;
-  if (destination != stateInput)
-    return no(reason, "the write does not land on the state's own input");
-  if (getWrittenStorage(writer) != stateInput)
-    return no(reason, "the write does not replace this state's storage");
+  // The writes the state went through, last first: a cache's rows
+  // (ggml.set_rows), a recurrent state written whole (ggml.cpy) or rows of
+  // it (ggml.store), each on what the one before left - down to the input
+  // itself. (Read back in the state's own extents, through a reshape or a
+  // view of all of it: llama.cpp writes a cache of several streams through a
+  // reshape to its rows, a recurrent state through a view of its slots.)
+  auto inputType = cast<RankedTensorType>(stateInput.getType());
+  const auto wholeBuffer = [&](Value value) {
+    auto type = dyn_cast<RankedTensorType>(value.getType());
+    return type && type.hasStaticShape() && inputType.hasStaticShape() &&
+           type.getNumElements() == inputType.getNumElements() &&
+           type.getElementType() == inputType.getElementType() &&
+           getStorageOffset(value) == 0 && isDense(value);
+  };
+  const auto sameBuffer = [&](Value value) {
+    while (Operation *same = value.getDefiningOp()) {
+      if (!isa<ReshapeOp, ViewOp>(same) || !wholeBuffer(value))
+        break;
+      value = same->getOperand(0);
+    }
+    return value;
+  };
+  SmallVector<Operation *> writers;
+  Value current = sameBuffer(stateOutput);
+  while (current != stateInput) {
+    Operation *writer = current.getDefiningOp();
+    Value destination;
+    if (auto rowWrite = dyn_cast_or_null<SetRowsOp>(writer))
+      destination = rowWrite.getDestination();
+    else if (auto store = dyn_cast_or_null<StoreOp>(writer))
+      destination = store.getStorage();
+    else if (auto copy = dyn_cast_or_null<CpyOp>(writer);
+             copy && copy.getDestination())
+      destination = copy.getDestination();
+    if (!destination)
+      return no(reason, "the state result is not written by ggml.set_rows, "
+                        "ggml.store or a ggml.cpy into it");
+    if (getWrittenStorage(writer) != stateInput)
+      return no(reason, "the write does not replace this state's storage");
+    writers.push_back(writer);
+    current = sameBuffer(destination);
+    if (current != stateInput && !current.getDefiningOp())
+      return no(reason, "the write does not land on the state's own input");
+  }
+  if (writers.empty())
+    return no(reason, "the state result is not written");
 
   // The result must view the buffer being donated rather than merely sit in a
   // buffer of the same shape. It is not the root -- the input is -- so the
@@ -174,17 +230,44 @@ bool DonationProver::isEligible(Value stateInput, Value stateOutput,
   // The bytes being written must come from somewhere else, or the replacement
   // would read what it is overwriting.
   Builder builder(function.getContext());
-  if (haveSameStorage(writer.getUpdates(), stateInput) ||
-      haveSameStorage(writer.getIndices(), stateInput)) {
-    return no(reason, "the write's own operands live in the state's storage");
-  }
-  auto updatesType = dyn_cast<RankedTensorType>(writer.getUpdates().getType());
-  auto indicesType = dyn_cast<RankedTensorType>(writer.getIndices().getType());
-  if (!indicesType || indicesType.getElementType() != builder.getI64Type())
-    return no(reason, "the write's indices are not i64");
-  if (!updatesType || !(updatesType.getElementType().isF16() ||
-                        updatesType.getElementType().isF32())) {
-    return no(reason, "the write's updates are not f16 or f32");
+  for (Operation *writer : writers) {
+    auto rowWrite = dyn_cast<SetRowsOp>(writer);
+    auto store = dyn_cast<StoreOp>(writer);
+    // A store's rows are a write through a view of the state that reads none
+    // of it: a fill, or a copy of something else.
+    Value updates;
+    if (store) {
+      Operation *rows = store.getValue().getDefiningOp();
+      if (auto fill = dyn_cast_or_null<FillOp>(rows); fill && fill.getInPlace())
+        updates = Value();
+      else if (auto into = dyn_cast_or_null<CpyOp>(rows);
+               into && into.getDestination())
+        updates = into.getSource();
+      else
+        return no(reason, "the stored rows are no fill or copy into the state");
+    } else {
+      updates =
+          rowWrite ? rowWrite.getUpdates() : cast<CpyOp>(writer).getSource();
+    }
+    if ((updates && haveSameStorage(updates, stateInput)) ||
+        (rowWrite && haveSameStorage(rowWrite.getIndices(), stateInput))) {
+      return no(reason, "the write's own operands live in the state's storage");
+    }
+    auto updatesType = updates
+                           ? dyn_cast<RankedTensorType>(updates.getType())
+                           : dyn_cast<RankedTensorType>(stateInput.getType());
+    if (rowWrite) {
+      auto indicesType =
+          dyn_cast<RankedTensorType>(rowWrite.getIndices().getType());
+      if (!indicesType ||
+          (indicesType.getElementType() != builder.getI64Type() &&
+           indicesType.getElementType() != builder.getI32Type()))
+        return no(reason, "the write's indices are not i32 or i64");
+    }
+    if (!updatesType || !(updatesType.getElementType().isF16() ||
+                          updatesType.getElementType().isF32())) {
+      return no(reason, "the write's updates are not f16 or f32");
+    }
   }
 
   // One public result per storage, or two callers would claim the same buffer.
@@ -199,7 +282,7 @@ bool DonationProver::isEligible(Value stateInput, Value stateOutput,
     return no(reason, "this state's storage leaves through " + Twine(exposed) +
                           " results");
 
-  return noLaterReadOfOldBytes(writer, stateInput, reason);
+  return noLaterReadOfOldBytes(writers.back(), stateInput, reason);
 }
 
 } // namespace

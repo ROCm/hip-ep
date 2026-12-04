@@ -98,14 +98,22 @@ llvm::json::Value bindings(const capture::CapturedGraph &graph,
       mlir::ggml::proveStateDonation(module);
   if (failed(pairs) || failed(donation) || pairs->size() != donation->size())
     fail("the split's states cannot be read: ", reason);
-  for (auto [pair, decision] : llvm::zip(*pairs, *donation))
+  // Why a state is not updated in place, for whoever wonders where its copy
+  // comes from.
+  llvm::json::Array copied;
+  for (auto [pair, decision] : llvm::zip(*pairs, *donation)) {
     if (decision.inPlace)
       donated.push_back(
           llvm::json::Array{static_cast<int64_t>(pair.outputIndex),
                             static_cast<int64_t>(pair.inputIndex)});
+    else
+      copied.push_back(llvm::json::Array{static_cast<int64_t>(pair.outputIndex),
+                                         decision.reason});
+  }
   return llvm::json::Object{{"inputs", std::move(inputs)},
                             {"outputs", std::move(outputs)},
-                            {"donated", std::move(donated)}};
+                            {"donated", std::move(donated)},
+                            {"copied", std::move(copied)}};
 }
 
 /// A shape expression as shapes.json spells it: a number, or
@@ -400,33 +408,6 @@ std::vector<bool> modelMemory(const capture::SplitDescription &description) {
   return isModelMemory;
 }
 
-/// A candidate: an extent of a leaf that is not the model's, or a length of
-/// a view of a leaf that runs along an extent of it (as stepped as it): a
-/// window into a cache's cells at any length, into anything else short of
-/// all of it (all of it is that extent). A view of a weight, or of what the
-/// split computes, is as long as its structure says.
-bool isCandidate(const capture::SplitDescription &description,
-                 const std::vector<bool> &isModelMemory, int32_t t, int d) {
-  const capture::SplitDescription::Tensor &x =
-      description.tensors[static_cast<size_t>(t)];
-  if (x.op == "NONE")
-    return !isModelMemory[static_cast<size_t>(t)];
-  if (x.op != "VIEW" || x.viewSrc < 0)
-    return false;
-  const capture::SplitDescription::Tensor &from =
-      description.tensors[static_cast<size_t>(x.viewSrc)];
-  if (from.op != "NONE" || from.weight)
-    return false;
-  const bool cache = isModelMemory[static_cast<size_t>(x.viewSrc)];
-  bool along = false;
-  // A cache's window runs along its cells; what a row holds (a head's
-  // width) the model fixes.
-  for (int e = cache ? 1 : 0; e < 4; ++e)
-    along = along || (from.nb[e] == x.nb[d] &&
-                      (cache ? from.ne[e] >= x.ne[d] : from.ne[e] > x.ne[d]));
-  return along;
-}
-
 /// The longest a view may be along extent `d` and stay inside
 /// its source, the other extents as they are.
 int64_t viewBound(const capture::SplitDescription &description, int32_t t,
@@ -451,6 +432,58 @@ int64_t viewBound(const capture::SplitDescription &description, int32_t t,
   if (x.nb[d] == 0 || room < 0)
     return kUnbounded;
   return std::min(kUnbounded, room / static_cast<int64_t>(x.nb[d]) + 1);
+}
+
+/// A candidate: an extent of a leaf that is not the model's, or a length of
+/// a view of a leaf that runs along an extent of it (as stepped as it): a
+/// window into a cache's cells at any length, into anything else short of
+/// all of it (all of it is that extent). A view of a weight, or of what the
+/// split computes, is as long as its structure says.
+bool isCandidate(const capture::SplitDescription &description,
+                 const std::vector<bool> &isModelMemory, int32_t t, int d) {
+  const capture::SplitDescription::Tensor &x =
+      description.tensors[static_cast<size_t>(t)];
+  if (x.op == "NONE")
+    return !isModelMemory[static_cast<size_t>(t)];
+  if (x.op != "VIEW" || x.viewSrc < 0)
+    return false;
+  const capture::SplitDescription::Tensor &from =
+      description.tensors[static_cast<size_t>(x.viewSrc)];
+  // The tail of what the split computes along one dimension (the last of a
+  // fixed number of snapshot slots, as many as a step's tokens): as long as
+  // the request makes it.
+  if (from.op != "NONE" && !from.weight) {
+    int64_t bytes = static_cast<int64_t>(x.nb[0]);
+    for (int e = 0; e < 4; ++e)
+      bytes += (x.ne[e] - 1) * static_cast<int64_t>(x.nb[e]);
+    int64_t fromBytes = static_cast<int64_t>(from.nb[0]);
+    for (int e = 0; e < 4; ++e)
+      fromBytes += (from.ne[e] - 1) * static_cast<int64_t>(from.nb[e]);
+    int64_t varying = 0;
+    for (int e = 0; e < 4; ++e)
+      varying += x.ne[e] != 1;
+    if (varying == 1 && x.ne[d] > 1 && x.nb[d] == from.nb[0] &&
+        x.ne[d] < from.ne[0] &&
+        static_cast<int64_t>(x.viewOffs) + bytes == fromBytes)
+      return true;
+    // Or the first steps of a dimension it has room for more of (the step's
+    // states a gated delta rule keeps, after its rows): as many as the
+    // request makes, its outermost.
+    for (int e = d + 1; e < 4; ++e)
+      if (x.ne[e] != 1)
+        return false;
+    return x.ne[d] > 1 && viewBound(description, t, d) > x.ne[d];
+  }
+  if (from.op != "NONE" || from.weight)
+    return false;
+  const bool cache = isModelMemory[static_cast<size_t>(x.viewSrc)];
+  bool along = false;
+  // A cache's window runs along its cells; what a row holds (a head's
+  // width) the model fixes.
+  for (int e = cache ? 1 : 0; e < 4; ++e)
+    along = along || (from.nb[e] == x.nb[d] &&
+                      (cache ? from.ne[e] >= x.ne[d] : from.ne[e] > x.ne[d]));
+  return along;
 }
 
 /// The symbols of a split (SplitCompiler.h). Empty when no extent is free:
@@ -493,12 +526,54 @@ capture::SymbolSpec deriveSymbols(const capture::SplitDescription &description,
         description.tensors[static_cast<size_t>(guess.tensor)].op == "NONE")
       inputClasses.insert(*c);
 
+  // A class only views have, as large at this size as an input's (a step's
+  // kept states, as many as its tokens up to their number): that input's,
+  // while the two agree - which the guard checks before code of it runs
+  // another split. Of inputs alike, the one most extents are (the step's
+  // tokens, rather than the rows it returns).
+  std::map<std::string, int64_t> inputValues;
+  std::map<std::string, int> inputMembers;
+  for (const Seed &guess : guesses)
+    if (std::optional<std::string> c = classOf(guess);
+        c && inputClasses.count(*c)) {
+      inputValues.emplace(*c, extent(guess.tensor, guess.dimension));
+      ++inputMembers[*c];
+    }
+  // Only a class a cache's window is of: what the step writes into its
+  // cache is what it computed.
+  std::set<std::string> cacheWindows;
+  for (const Seed &guess : guesses) {
+    const capture::SplitDescription::Tensor &x =
+        description.tensors[static_cast<size_t>(guess.tensor)];
+    if (std::optional<std::string> c = classOf(guess);
+        c && x.op == "VIEW" && x.viewSrc >= 0 &&
+        isModelMemory[static_cast<size_t>(x.viewSrc)])
+      cacheWindows.insert(*c);
+  }
+  std::map<std::string, std::string> adopted;
+  for (const Seed &guess : guesses) {
+    std::optional<std::string> c = classOf(guess);
+    if (!c || inputClasses.count(*c) || !cacheWindows.count(*c) ||
+        description.tensors[static_cast<size_t>(guess.tensor)].op != "VIEW")
+      continue;
+    const int64_t value = extent(guess.tensor, guess.dimension);
+    std::optional<std::string> best;
+    for (const auto &[input, inputValue] : inputValues)
+      if (inputValue == value &&
+          (!best || inputMembers[input] > inputMembers[*best]))
+        best = input;
+    if (best)
+      adopted.emplace(*c, *best);
+  }
+
   // Each class left a symbol, s0, s1, ... in the order they are read.
   std::map<std::string, std::string> names;
   std::vector<Seed> seeds;
   std::map<std::string, int64_t> bounds;
   for (const Seed &guess : guesses) {
     std::optional<std::string> c = classOf(guess);
+    if (c && adopted.count(*c))
+      c = adopted.at(*c);
     if (!c || !inputClasses.count(*c))
       continue;
     auto [name, inserted] = names.emplace(*c, "");
@@ -506,9 +581,26 @@ capture::SymbolSpec deriveSymbols(const capture::SplitDescription &description,
       name->second = "s" + std::to_string(names.size() - 1);
     seeds.push_back({guess.tensor, guess.dimension, name->second});
     int64_t &maximum = bounds.emplace(name->second, kUnbounded).first->second;
-    if (description.tensors[static_cast<size_t>(guess.tensor)].op == "VIEW")
-      maximum = std::min(maximum,
-                         viewBound(description, guess.tensor, guess.dimension));
+    const capture::SplitDescription::Tensor &viewed =
+        description.tensors[static_cast<size_t>(guess.tensor)];
+    if (viewed.op == "VIEW") {
+      const capture::SplitDescription::Tensor &from =
+          description.tensors[static_cast<size_t>(viewed.viewSrc)];
+      // A tail moves its start with its length: at most all of its source.
+      int64_t bytes = static_cast<int64_t>(viewed.nb[0]);
+      int64_t fromBytes = static_cast<int64_t>(from.nb[0]);
+      for (int e = 0; e < 4; ++e) {
+        bytes += (viewed.ne[e] - 1) * static_cast<int64_t>(viewed.nb[e]);
+        fromBytes += (from.ne[e] - 1) * static_cast<int64_t>(from.nb[e]);
+      }
+      const bool tail =
+          from.op != "NONE" && !from.weight &&
+          static_cast<int64_t>(viewed.viewOffs) + bytes == fromBytes &&
+          viewed.nb[guess.dimension] == from.nb[0];
+      maximum = std::min(maximum, tail ? from.ne[0]
+                                       : viewBound(description, guess.tensor,
+                                                   guess.dimension));
+    }
   }
   if (seeds.empty())
     return {};

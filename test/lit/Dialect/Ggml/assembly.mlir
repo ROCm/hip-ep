@@ -132,3 +132,46 @@ func.func @routing(%logits: tensor<1x1x4x8xf32>, %bias: tensor<1x1x1x8xf32>) {
     : (tensor<1x1x4x8xf32>) -> tensor<1x1x4x8xf32>
   return
 }
+
+// A recurrent layer's ops survive both spellings: the unary function, the
+// copy that makes its own destination and the in-place fill among them.
+// CUSTOM-LABEL: func.func @recurrent
+// CUSTOM: ggml.unary %{{.*}} {unary_kind = #ggml.unary_kind<silu>}
+// CUSTOM: ggml.cont
+// CUSTOM: ggml.repeat
+// CUSTOM: ggml.cpy %{{[^ ]+}} {implicit_destination = true}
+// CUSTOM: ggml.fill %{{.*}} {in_place = true, value = 0.000000e+00 : f32}
+// CUSTOM: ggml.store
+// CUSTOM: ggml.ssm_conv
+// CUSTOM: ggml.gated_delta_net
+// CUSTOM-SAME: state_snapshot_count = 2 : i64
+// CUSTOM: ggml.arange
+// GENERIC: "ggml.unary"
+// GENERIC: "ggml.gated_delta_net"
+func.func @recurrent(%x: tensor<1x1x2x8xf32>, %state: tensor<1x1x4x8xf32>,
+                     %conv: tensor<1x1x8x5xf32>, %kernel: tensor<1x1x8x4xf32>,
+                     %q: tensor<1x2x1x32xf32>, %g: tensor<1x2x1x1xf32>,
+                     %s: tensor<1x1x32x32xf32>) {
+  %silu = ggml.unary %x {unary_kind = #ggml.unary_kind<silu>}
+    : (tensor<1x1x2x8xf32>) -> tensor<1x1x2x8xf32>
+  %dense = ggml.cont %silu : (tensor<1x1x2x8xf32>) -> tensor<1x1x1x16xf32>
+  %tiled = ggml.repeat %x : (tensor<1x1x2x8xf32>) -> tensor<1x1x4x8xf32>
+  %ids = ggml.cpy %x {implicit_destination = true}
+    : (tensor<1x1x2x8xf32>) -> tensor<1x1x2x8xi32>
+  %row = ggml.view %state {byte_offset = 0 : i64, byte_strides = [4, 32, 32, 32]}
+    : (tensor<1x1x4x8xf32>) -> tensor<1x1x1x8xf32>
+  %zeros = ggml.fill %row {in_place = true, value = 0.0 : f32}
+    : (tensor<1x1x1x8xf32>) -> tensor<1x1x1x8xf32>
+  %cleared = ggml.store %state, %zeros
+    : (tensor<1x1x4x8xf32>, tensor<1x1x1x8xf32>) -> tensor<1x1x4x8xf32>
+  %convolved = ggml.ssm_conv %conv, %kernel
+    : (tensor<1x1x8x5xf32>, tensor<1x1x8x4xf32>) -> tensor<1x1x2x8xf32>
+  %attention = ggml.gated_delta_net %q, %q, %q, %g, %g, %s
+    {state_snapshot_count = 2 : i64}
+    : (tensor<1x2x1x32xf32>, tensor<1x2x1x32xf32>, tensor<1x2x1x32xf32>,
+       tensor<1x2x1x1xf32>, tensor<1x2x1x1xf32>, tensor<1x1x32x32xf32>)
+      -> tensor<1x1x66x32xf32>
+  %slots = ggml.arange {start = 0.0 : f32, stop = 4.0 : f32, step = 1.0 : f32}
+    : () -> tensor<1x1x1x4xf32>
+  return
+}
