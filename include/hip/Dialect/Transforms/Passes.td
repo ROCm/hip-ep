@@ -410,7 +410,9 @@ def DecomposeConvTransposePass
     nearest `hip.resize` (asymmetric, floor): rank 4, static shapes, one
     group per channel, `stride == kernel`, no padding, output padding,
     dilation or bias, and a readable filter whose every tap is 1. Each input
-    element then fills a `kernel`-sized block of the output.
+    element then fills a `kernel`-sized block of the output. An output beyond
+    the resize kernel's limits (an extent above 2^24, more than INT32_MAX rows
+    of N * C * H) stays a transposed convolution.
   }];
   let dependentDialects = [
     "mlir::arith::ArithDialect",

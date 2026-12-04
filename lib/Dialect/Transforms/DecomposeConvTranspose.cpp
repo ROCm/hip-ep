@@ -15,8 +15,12 @@
 #include <mlir/Support/LLVM.h>
 #include <mlir/Transforms/GreedyPatternRewriteDriver.h>
 
+#include <llvm/Support/CheckedArithmetic.h>
+
 #include <algorithm>
+#include <limits>
 #include <numeric>
+#include <optional>
 
 namespace mlir::hip {
 #define GEN_PASS_DEF_DECOMPOSECONVTRANSPOSEPASS
@@ -1117,6 +1121,18 @@ public:
         resultType.getDimSize(2) != inputType.getDimSize(2) * kernel[0] ||
         resultType.getDimSize(3) != inputType.getDimSize(3) * kernel[1])
       return rewriter.notifyMatchFailure(op, "unexpected result shape");
+    // The resize kernel samples extents up to 2^24 and writes at most
+    // INT32_MAX output rows (N * C * H); a larger copy stays a transposed
+    // convolution.
+    constexpr int64_t kMaxResizeExtent = int64_t{1} << 24;
+    std::optional<int64_t> rows =
+        llvm::checkedMul(resultType.getDimSize(0), channels);
+    if (rows)
+      rows = llvm::checkedMul(*rows, resultType.getDimSize(2));
+    if (resultType.getDimSize(2) > kMaxResizeExtent ||
+        resultType.getDimSize(3) > kMaxResizeExtent || !rows ||
+        *rows > std::numeric_limits<int32_t>::max())
+      return rewriter.notifyMatchFailure(op, "too large for the resize kernel");
 
     FailureOr<DenseElementsAttr> weightData =
         filterData(op.getWeights(), weightType);
