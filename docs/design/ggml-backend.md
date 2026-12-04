@@ -184,30 +184,56 @@ what it views, depth first), then the node -, and the library checks it;
    where llama.cpp loaded them.
 
 Which of a split's sizes vary the split alone says (`SplitCompiler.h`). Each
-extent of what it reads, and each length of a view of what it reads that runs
-along an extent of it, is a candidate - a guess of its own; a candidate of one
-is one (a broadcast; a decode step's code is for one token).
-`ggml-symbolize-shapes` derives the split from the guesses in its order, as
-it derives every compile, and learns as it goes: what each operation
-requires of its operands (`constrainOperands`: a product's shared dimension,
-the keys as many as the mask is wide and its rows a query each, a position
-per token, a written row per index, elementwise operands alike) and a
-reshape's elements make two guesses one size, or a guess the number the
-other side leaves it (a weight's, a cache's, one an operation makes: `24 *
-h = 3072`). What cannot be derived is fixed at what the capture saw. Each
-size left that an input carries is a symbol, bounded by the room a view of a
-cache has, and from below by what a view at a fixed offset reads (a row of the
-step's padded logits: code of as many rows as the furthest one read needs);
-the pass derives the rest from them, and the guard checks every
-extent before code runs another split. No name, and nothing outside the
-split, means anything to it. For Llama that is
-two symbols - the step's tokens and the KV cells it attends -, so prefill of
-any length is one dynamic-shape code and decode another (llama.cpp's reserved
-graphs compile both while the context is made). The llama.cpp side is the
-`ggml-hipep` branch: ggml-hip's use of the library
-(`ggml/src/ggml-cuda/hipep`), the scheduler marking each split's outputs
-(`GGML_TENSOR_FLAG_SPLIT_OUTPUT`) for the backends that ask for them, and the
-reserved graphs' splits compiled while the context is made.
+extent of what it reads that is not the model's (a weight's, a cache's) is a
+guess of its own; one of one is one (a broadcast; a decode step's code is for
+one token), except an index list's - rows, positions, cells, which never
+broadcast (the one row of logits a step asks for is a symbol at one).
+`ggml-symbolize-shapes` derives the split with the guesses, and each length and
+start of its views, as unknowns: the operations' shape rules carry them to
+their results, and what the operations require is equations an integer solver
+eliminates (`ShapeSolver.h`) - a product's shared dimension, the keys as many
+as the mask is wide and its rows a query each, a position per token, a written
+row per index, elementwise operands alike, a reshape's elements, and a view
+that reached its source's end in the capture reaching it at every size (a row's
+last columns, the step's last token) - unless the source is a cache or a
+recurrent state, whose size is what it was made to hold (a reserved graph's
+window over the whole cache). Derivation and solving alternate until nothing
+new is learnt; a view's start or length nothing decides is then fixed at what
+the capture saw - a start at its source's beginning first, then lengths, then
+the other starts - and the rounds go on. One size is taken from how llama.cpp
+builds its graphs rather than derived: a step that keeps its recurrent states
+for rollback writes those after each of its last min(tokens, slots) tokens - a
+gated delta rule's states, a convolution's windows - and a view's count of them
+that the capture saw equal to the step's tokens, fewer than the slots, is the
+tokens (as many as the slots, the views reaching their ends make it the slots).
+Steps of two tokens to one fewer than the slots are then one dynamic-shape
+code, and steps of as many or more - a whole speculative step, a prompt -
+another. A product of two unknowns a rule makes (a head's width times the
+heads) is an unknown of its own until its factors are numbers. Inputs whose
+product is a number (a head's width times the heads) are that number. Each
+class of guesses left is a symbol, read where it enters and bounded where the
+views stay inside their sources (a cache's window no wider than the cache; code
+of as many rows as the furthest row read needs, a row of the step's padded
+logits). The pass derives the compile from them the same way, and the guard
+checks every extent before code runs another split. No name, and nothing
+outside the split, means anything to it. For Llama that is two symbols - the
+step's tokens and the KV cells it attends -, so prefill of any length is one
+dynamic-shape code and decode another (llama.cpp's reserved graphs compile both
+before the first step). The llama.cpp side is the `ggml-hipep` branch:
+ggml-hip's use of the library (`ggml/src/ggml-cuda/hipep`), the scheduler
+marking each split's outputs (`GGML_TENSOR_FLAG_SPLIT_OUTPUT`) for the backends
+that ask for them, a split's clears of a recurrent state's row (an in-place
+`FILL` of a cache, before anything else of the split touches it) run by
+ggml-hip ahead of the compiled runs, which leave them out - so that a step that
+starts a sequence and one that does not are one code -, and the splits of the
+graphs a context reserved last compiled when the reservation is complete
+(`ggml_backend_sched_end_reservation`), or else before its first step. A
+context reserves, besides a prompt's ubatch and a decode step, a step of fewer
+tokens than the states it keeps (a speculative step), and the rows speculative
+decoding feeds a draft (the target's layer inputs, its h_nextn rows).
+Speculative decoding, once it has set what the contexts output and take in, has
+them reserve again (`llama_reserve`): what they reserved before is dropped, and
+every graph either runs is compiled then.
 
 ## Layout
 

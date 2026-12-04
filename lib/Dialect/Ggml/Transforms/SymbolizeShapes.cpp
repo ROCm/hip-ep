@@ -7,13 +7,30 @@
 //
 // GGML records the value a dimension had, not the expression that produced it,
 // so a captured graph arrives with one request size already substituted in.
-// This pass puts the expression back: it seeds the symbols where they entered,
-// at the runtime inputs, and deduces every other extent from what each
-// operation does to its operands.
+// This pass puts the expressions back.
+//
+// Every size the graph does not fix is an unknown: each extent of a runtime
+// input the module declares a symbol at, each length and start of a view, and
+// each extent whoever built the graph chose. The operations' shape rules carry
+// their operands' extents to their results'; what the operations require -
+// two extents being one, a reshape keeping its elements, a view ending where
+// its source does when it did in the capture - is equations among the
+// unknowns, which ShapeSolver eliminates. Derivation and elimination
+// alternate until nothing new is learnt. A view's start or length that
+// nothing decides is then fixed at what the capture saw - a start at its
+// source's beginning first, then lengths, then the other starts - and each
+// one fixed may decide others. A
+// product of two unknowns a rule makes is an unknown of its own until its
+// factors are numbers. What is left free is what the request makes: the
+// inputs' symbols. One size is taken from how llama.cpp builds its graphs
+// rather than derived: a count of the states a step keeps per token, which
+// it makes min(tokens, slots), is the step's tokens where the capture saw
+// the two equal (StepStates).
 //
 //===----------------------------------------------------------------------===//
 
 #include "hip/Dialect/Ggml/Transforms/Passes.h"
+#include "hip/Dialect/Ggml/Transforms/ShapeSolver.h"
 
 #include "hip/Dialect/Ggml/IR/GgmlLayout.h"
 #include "hip/Dialect/Ggml/IR/GgmlOps.h"
@@ -26,16 +43,19 @@
 #include "mlir/IR/Diagnostics.h"
 
 #include "llvm/ADT/DenseMap.h"
-#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
-#include "llvm/ADT/SmallSet.h"
 #include "llvm/ADT/StringMap.h"
 
 #include <algorithm>
 #include <array>
+#include <limits>
+#include <memory>
 #include <numeric>
 #include <optional>
+#include <string>
 #include <tuple>
+#include <utility>
+#include <vector>
 
 namespace mlir {
 namespace ggml {
@@ -46,6 +66,8 @@ namespace ggml {
 namespace {
 
 using namespace mlir::ggml::shape_expr;
+using Origin = ShapeSolver::Origin;
+using Product = ShapeSolver::Product;
 
 //===----------------------------------------------------------------------===//
 // Reading the captured graph
@@ -84,179 +106,40 @@ std::optional<SmallVector<int64_t, kGgmlRank>> getObservedStrides(Value value) {
 // Derivation
 //===----------------------------------------------------------------------===//
 
-using Shape = SmallVector<Expr, 4>;
-
 /// What has been derived for one value.
 struct Derived {
   Shape shape;
-  Shape strides;
-  Expr storageOffset;
+  /// The byte strides, or nullopt while no affine expression holds them (two
+  /// unknown extents multiplied).
+  std::optional<Shape> strides;
+  /// Where it begins in its root's storage, in bytes, likewise.
+  std::optional<Expr> storageOffset;
   /// Dimensions whose stride no dense layout fixes (denseStrides).
   unsigned freeStrides = 0;
 };
 
-class Symbolizer {
-public:
-  Symbolizer(func::FuncOp function) : function(function) {}
-
-  LogicalResult run();
-
-private:
-  /// Seeds the entry arguments and the file-backed parameters, and learns what
-  /// each symbol was worth in the capture.
-  LogicalResult seed();
-
-  /// Places `name` at `dimension` of `shape`, an entry argument's, learning
-  /// what it was worth there.
-  LogicalResult place(BlockArgument argument, Shape &shape,
-                      ArrayRef<int64_t> observed, unsigned dimension,
-                      StringRef name, int64_t perToken = 1, int64_t bias = 0);
-
-  /// Derives one operation's result from its operands.
-  LogicalResult deriveNode(Operation *op);
-
-  /// Walks the alias chain so that each value knows where in its root's storage
-  /// it begins and how far that root reaches.
-  LogicalResult deriveStorage();
-  /// Whether `view`, begun at `start` of a source extent `extent` it steps
-  /// along by `stride`, ends inside it at every size.
-  bool endsInsideSource(Value view, const Expr &extent, const Expr &start,
-                        int64_t stride);
-
-  /// Recomputes every derived extent at the captured symbol values and requires
-  /// it to reproduce what was observed.
-  LogicalResult verify();
-
-  /// Replaces the observed constants with the derived expressions.
-  void writeBack();
-
-  /// Records a value's derivation, computing its layout from its extents unless
-  /// the operation reinterprets existing storage.
-  LogicalResult record(Value value, Shape shape,
-                       std::optional<Shape> strides = std::nullopt);
-
-  /// The strides of an entry argument laid out densely in another order than
-  /// its dimensions': dense strides of its extents taken in stride order.
-  /// Empty when it is dense in its own order, or no permutation of a dense
-  /// layout.
-  std::optional<Shape> permutedDenseStrides(BlockArgument argument,
-                                            const Shape &shape);
-
-  /// The dense strides of `shape`; `free` gets the dimensions whose stride
-  /// is no affine expression and does not matter.
-  Shape denseStrides(const Shape &shape, BlockLayout layout,
-                     unsigned *free = nullptr);
-
-  /// Recovers the symbols in a reinterpreted shape from the element layout.
-  std::optional<Shape> relayout(const Shape &source,
-                                ArrayRef<int64_t> observed);
-
-  /// The same for a graph of declared products (an image's), where a
-  /// boundary may also fall inside a source extent - splitting an image's
-  /// columns in two, or its blocks into columns and rows: each result
-  /// boundary is a source boundary, or one times the one factor of the next
-  /// source extent it reaches.
-  std::optional<Shape> relayoutByBoundaries(const Shape &source,
-                                            ArrayRef<int64_t> observed);
-
-  /// The scaled symbols an observed number is a multiple of.
-  SmallVector<Expr, 2> multiplesOf(int64_t observed);
-
-  /// Recovers the symbols in an observed walk from the strides it steps by;
-  /// `layout` is the walk's storage (a quantized cache's blocks).
-  std::optional<Walk> recoverWalk(const Shape &sourceExtents,
-                                  const Shape &sourceStrides,
-                                  ArrayRef<int64_t> extents,
-                                  ArrayRef<int64_t> strides,
-                                  BlockLayout layout);
-
-  /// Where a view begins, as an address that may carry symbols.
-  std::optional<Expr> viewOrigin(Value view, int64_t byteOffset);
-
-  /// Which part of a composed extent `observed` names, when it names one.
-  std::optional<Expr> namedPart(const Expr &composed, int64_t observed);
-
-  /// Collects what each operation requires of its operands, so a value whose
-  /// extents nothing derives can take them from what consumes it.
-  void collectConstraints();
-
-  /// The extent a consumer's precondition requires of one of `value`'s
-  /// dimensions. A consumer that keeps its operand's extents passes on whatever
-  /// is required of its own result, so the precondition need not sit on the
-  /// first use.
-  std::optional<Expr> requiredExtent(Value value, unsigned dimension,
-                                     unsigned depth = 0) const;
-
-  std::optional<int64_t> lookupSymbol(StringRef name) const {
-    auto entry = captured.find(name);
-    if (entry == captured.end())
-      return std::nullopt;
-    return entry->second;
-  }
-
-  int64_t at(const Expr &expression) {
-    return arithmetic.evaluate(
-        expression, [&](StringRef name) { return lookupSymbol(name); });
-  }
-
-  InFlightDiagnostic reportOn(Value value);
-
-  /// Where a declared symbol enters, by the value's GGML name: `scale` times
-  /// the symbol, plus `bias`, at `dimension`, or, at kOffsetDimension, where
-  /// the view begins.
-  struct DeclaredSeed {
-    StringRef input;
-    unsigned dimension = 0;
-    int64_t scale = 1;
-    StringRef name;
-    int64_t bias = 0;
-  };
-  static constexpr unsigned kOffsetDimension = 4;
-
-  func::FuncOp function;
-  Arithmetic arithmetic;
-  SmallVector<DeclaredSeed> declaredSeeds;
-  /// Declared products: name, factor, factor.
-  SmallVector<std::array<StringRef, 3>> declaredProducts;
-  llvm::StringMap<int64_t> captured;
-  /// The request dimensions the module says it has, and whether it said.
-  llvm::StringMap<bool> declared;
-  bool declaresSymbols = false;
-  DenseMap<Value, Derived> derived;
-  /// For each value a consumer constrains, which value and dimension each of
-  /// its four extents is required to equal.
-  DenseMap<Value,
-           std::array<std::optional<std::pair<Value, unsigned>>, kGgmlRank>>
-      requiredExtents;
-
-  // Inferring (`ggml.infer_symbols` on the module), every declared symbol is
-  // a guess: a size of its own. Where an operation requires two extents
-  // equal (its `constrainOperands`, a reshape's elements), two guesses are
-  // made one, or a guess the number the other side leaves it; what cannot be
-  // derived is fixed at what the capture saw. What is learnt is written to
-  // `ggml.inferred` rather than the layouts.
-  bool inferring = false;
-  /// The guess each guess was made one with; the number a guess was fixed
-  /// at, by the guess its class comes to.
-  llvm::StringMap<StringRef> parentGuess;
-  llvm::StringMap<int64_t> fixedValue;
-  /// How many things have been learnt.
-  unsigned inferredCount = 0;
-
-  StringRef rootOf(StringRef name) const;
-  /// `expression` in what has been learnt: each guess its class's, or its
-  /// number.
-  Expr resolve(const Expr &expression) const;
-  void resolve(Derived &description) const;
-  Shape resolve(ArrayRef<Expr> shape) const;
-  /// Learns that `left` is `right`.
-  void equate(const Expr &left, const Expr &right);
-  /// The products of the two equal, where both are affine.
-  void equateProducts(ArrayRef<Expr> left, ArrayRef<Expr> right);
-  /// Fixes the guesses `expression` holds at what the capture saw.
-  void fix(const Expr &expression);
-  void writeInferred();
+/// That the sum of products `big` is at least that of `small` at every size:
+/// a view lies inside its source.
+struct AtLeast {
+  SmallVector<Product, 2> big;
+  SmallVector<Product, 2> small;
 };
+
+/// Whether `value` lies in memory kept across steps (a cache, a recurrent
+/// state): an entry argument the module says is state. Its size is what it
+/// was made to hold, not what a request makes, so a view that read it to its
+/// end - a reserved graph's window over the whole cache - says nothing of the
+/// request.
+bool isKept(Value value) {
+  auto argument = dyn_cast_or_null<BlockArgument>(getStorageRoot(value));
+  if (!argument)
+    return false;
+  auto function = dyn_cast<func::FuncOp>(argument.getOwner()->getParentOp());
+  auto kind = function ? function.getArgAttrOfType<StringAttr>(
+                             argument.getArgNumber(), "ggml.io_kind")
+                       : StringAttr();
+  return kind && kind.getValue() == "state";
+}
 
 /// The GGML slot each SSA operand of `op` fills.
 ///
@@ -286,12 +169,1271 @@ std::optional<SmallVector<int64_t>> operandSlots(Operation *op) {
   return slots;
 }
 
+class Symbolizer {
+public:
+  Symbolizer(func::FuncOp function) : function(function) {}
+
+  LogicalResult run();
+
+private:
+  class Derivation;
+
+  /// Where a declared symbol enters, by the value's GGML name: `scale` times
+  /// the symbol, plus `bias`, at `dimension`, or, at kOffsetDimension, where
+  /// the view begins.
+  struct DeclaredSeed {
+    StringRef input;
+    unsigned dimension = 0;
+    int64_t scale = 1;
+    StringRef name;
+    int64_t bias = 0;
+  };
+  static constexpr unsigned kOffsetDimension = 4;
+
+  /// A view's walk: its extents and strides, whether those strides are not
+  /// affine yet, and where it begins.
+  struct ViewWalk {
+    Walk walk;
+    bool stridesPending = false;
+    std::optional<Expr> offset;
+  };
+
+  /// Reads `ggml.symbols`.
+  LogicalResult readDeclarations();
+  /// Learns what each declared symbol was worth in the capture, from where it
+  /// enters, and declares it to the solver.
+  LogicalResult learnSymbolValues();
+
+  /// One round: every value derived from the solver's current knowledge, and
+  /// every requirement met on the way handed to it.
+  LogicalResult deriveAll();
+  LogicalResult deriveArgument(BlockArgument argument);
+  LogicalResult deriveNode(Operation *op);
+
+  /// Records a value's derivation, its strides the dense ones of its extents
+  /// unless given.
+  LogicalResult record(Value value, Shape shape,
+                       std::optional<std::optional<Shape>> strides,
+                       std::optional<Expr> storageOffset);
+
+  /// The strides of an entry argument laid out densely in another order than
+  /// its dimensions': dense strides of its extents taken in stride order.
+  /// Empty when it is dense in its own order, or no permutation of a dense
+  /// layout.
+  std::optional<Shape> permutedDenseStrides(BlockArgument argument,
+                                            const Shape &shape);
+
+  /// The dense strides of `shape`; `free` gets the dimensions whose stride
+  /// is no affine expression and does not matter.
+  Shape denseStrides(const Shape &shape, BlockLayout layout,
+                     unsigned *free = nullptr);
+
+  /// Recovers the symbols in a reinterpreted shape from the element layout.
+  std::optional<Shape> relayout(const Shape &source,
+                                ArrayRef<int64_t> observed);
+
+  /// The same for a graph of declared products (an image's), where a
+  /// boundary may also fall inside a source extent - splitting an image's
+  /// columns in two, or its blocks into columns and rows: each result
+  /// boundary is a source boundary, or one times the one factor of the next
+  /// source extent it reaches.
+  std::optional<Shape> relayoutByBoundaries(const Shape &source,
+                                            ArrayRef<int64_t> observed);
+
+  /// The scaled symbols an observed number is a multiple of.
+  SmallVector<Expr, 2> multiplesOf(int64_t observed);
+
+  /// A reshape's extents: redrawn from its source's where the boundaries
+  /// fall alike, else unknowns of their own; either way as many elements.
+  std::optional<Shape> redraw(Operation *op, const Shape &source,
+                              ArrayRef<int64_t> observed);
+
+  /// A view's walk of its source (`op`'s operand).
+  std::optional<ViewWalk> walkView(Operation *op, ArrayRef<int64_t> extents,
+                                   ArrayRef<int64_t> strides,
+                                   BlockLayout layout);
+  /// Its dimensions each stepping along a source dimension, or along several
+  /// lying end to end.
+  std::optional<ViewWalk>
+  walkAlong(Operation *op, const Derived &source, ArrayRef<int64_t> size,
+            ArrayRef<int64_t> step, ArrayRef<int64_t> extents,
+            ArrayRef<int64_t> strides, int64_t relative, BlockLayout layout);
+  /// Its elements as a run of its source's.
+  ViewWalk walkFlat(Operation *op, const Derived &source,
+                    ArrayRef<int64_t> size, ArrayRef<int64_t> step,
+                    ArrayRef<int64_t> extents, ArrayRef<int64_t> strides,
+                    int64_t relative, BlockLayout layout);
+
+  /// The unknown `op` holds as its `role`'s `index`th, captured at `value`.
+  Expr unknown(Operation *op, char role, unsigned index, int64_t value,
+               Origin origin);
+  /// An extent `op` chose: a number of one or none, else an unknown.
+  Expr choose(Operation *op, char role, unsigned index, int64_t value);
+
+  /// Hands `lhs` = `rhs` to the solver. A contradiction, which only a wrong
+  /// rule makes, is kept to be reported on `op`.
+  LogicalResult equate(Operation *op, ArrayRef<Product> lhs,
+                       ArrayRef<Product> rhs);
+
+  /// Fixes the inputs `op`'s operands carry, at what the capture saw.
+  bool fixInputsOf(Operation *op);
+
+  /// Makes each count of states kept per token still undecided the step's
+  /// tokens where the capture saw it so (stepStates).
+  void adoptStepTokens();
+
+  /// Gives what is still not affine the numbers the capture saw, inferring,
+  /// or says what it is.
+  LogicalResult finish();
+
+  /// Recomputes every derived extent at the captured symbol values and requires
+  /// it to reproduce what was observed.
+  LogicalResult verify();
+
+  /// Replaces the observed constants with the derived expressions.
+  void writeBack();
+
+  /// Writes each declared symbol's class and the classes' bounds.
+  void writeInferred();
+
+  int64_t at(const Expr &expression) {
+    FailureOr<int64_t> value = solver->evaluate(expression);
+    if (failed(value)) {
+      arithmetic.unresolved("an extent has no captured value");
+      return 0;
+    }
+    return *value;
+  }
+
+  InFlightDiagnostic reportOn(Value value);
+
+  func::FuncOp function;
+  Arithmetic arithmetic;
+  std::unique_ptr<ShapeSolver> solver;
+  SmallVector<DeclaredSeed> declaredSeeds;
+  /// Declared products: name, factor, factor.
+  SmallVector<std::array<StringRef, 3>> declaredProducts;
+  /// The declared symbols in the order the module declares them, and what
+  /// each was worth.
+  SmallVector<StringRef> declaredOrder;
+  llvm::StringMap<int64_t> captured;
+  bool declaresSymbols = false;
+  /// Inferring (`ggml.infer_symbols` on the module), the declared symbols are
+  /// guesses: which are one size, and which a number, is written to
+  /// `ggml.inferred` rather than the layouts.
+  bool inferring = false;
+
+  DenseMap<Operation *, unsigned> ordinals;
+  DenseMap<Value, Derived> derived;
+  std::vector<AtLeast> bounds;
+  /// A view's count of the states a step keeps, one per token of its last:
+  /// llama.cpp's rollback snapshots - a gated delta rule's states, a
+  /// convolution's windows - of which it writes min(tokens, slots). Nothing
+  /// in the graph says which the number it recorded is; equal to the step's
+  /// tokens in the capture, and fewer than the slots, it is taken to be
+  /// them. (As many as the slots, it is the slots: the views of all of them
+  /// reach their ends, which says so.) Rebuilt each round.
+  struct StepStates {
+    Operation *op;
+    Expr count;
+    int64_t captured;
+    int64_t slots;
+    /// The extent of the source it steps along, the tokens among its terms.
+    Expr extent;
+    /// Where it begins, and what that is in the step's tokens.
+    std::optional<std::pair<Expr, Expr>> start;
+    /// A window's width: a number its builder chose (a convolution's).
+    std::optional<Expr> width;
+  };
+  std::vector<StepStates> stepStates;
+  /// The first operation a round could not derive, and why.
+  Operation *stuck = nullptr;
+  std::string stuckReason;
+  /// The first contradiction met, and where.
+  Operation *contradicted = nullptr;
+  std::string contradiction;
+};
+
+/// What a shape rule reads and produces, for one operation.
+class Symbolizer::Derivation final : public ShapeDerivation {
+public:
+  Derivation(Symbolizer &owner, Operation *op,
+             const DenseMap<int64_t, const Derived *> &operands,
+             const DenseMap<int64_t, Value> &values, ArrayRef<int64_t> observed,
+             ArrayRef<int64_t> observedStrides, BlockLayout layout)
+      : owner(owner), op(op), operands(operands), values(values),
+        observed(observed), observedStrides(observedStrides), layout(layout) {}
+
+  const Shape &operandShape(int64_t slot) const override {
+    static const Shape empty;
+    auto entry = operands.find(slot);
+    return entry == operands.end() ? empty : entry->second->shape;
+  }
+  const Shape &operandStrides(int64_t slot) const override {
+    static const Shape empty;
+    auto entry = operands.find(slot);
+    if (entry == operands.end())
+      return empty;
+    if (entry->second->strides)
+      return *entry->second->strides;
+    // Not affine yet: the numbers the capture saw stand in, and what is made
+    // of them is not affine either.
+    stridesPending = true;
+    Shape &standIn = standIns[slot];
+    standIn.clear();
+    if (std::optional<SmallVector<int64_t, kGgmlRank>> seen =
+            getObservedStrides(values.lookup(slot)))
+      for (int64_t stride : *seen)
+        standIn.push_back(constant(stride));
+    return standIn;
+  }
+  bool hasOperand(int64_t slot) const override {
+    return operands.count(slot) != 0;
+  }
+  ArrayRef<int64_t> observedResultExtents() const override { return observed; }
+  ArrayRef<int64_t> observedResultStrides() const override {
+    return observedStrides;
+  }
+  std::optional<Shape> relayout(const Shape &source,
+                                ArrayRef<int64_t> extents) override {
+    // Redrawing compares what products are; it names none.
+    auto named = std::exchange(owner.arithmetic.unknownProduct, nullptr);
+    std::optional<Shape> redrawn = owner.redraw(op, source, extents);
+    owner.arithmetic.unknownProduct = std::move(named);
+    return redrawn;
+  }
+  std::optional<Walk> recoverWalk(const Shape &, const Shape &,
+                                  ArrayRef<int64_t> extents,
+                                  ArrayRef<int64_t> strides) override {
+    auto named = std::exchange(owner.arithmetic.unknownProduct, nullptr);
+    std::optional<ViewWalk> walked =
+        owner.walkView(op, extents, strides, layout);
+    owner.arithmetic.unknownProduct = std::move(named);
+    if (!walked)
+      return std::nullopt;
+    stridesPending = stridesPending || walked->stridesPending;
+    viewOffset = walked->offset;
+    return std::move(walked->walk);
+  }
+  Expr chosenExtent(unsigned dimension) override {
+    return owner.choose(op, 'x', dimension,
+                        dimension < observed.size() ? observed[dimension] : 1);
+  }
+  Arithmetic &arithmetic() override { return owner.arithmetic; }
+  void setResultShape(Shape value) override { shape = std::move(value); }
+  void setResultStrides(Shape value) override { strides = std::move(value); }
+
+  Shape shape;
+  std::optional<Shape> strides;
+  mutable bool stridesPending = false;
+  std::optional<Expr> viewOffset;
+
+private:
+  Symbolizer &owner;
+  Operation *op;
+  const DenseMap<int64_t, const Derived *> &operands;
+  const DenseMap<int64_t, Value> &values;
+  ArrayRef<int64_t> observed;
+  ArrayRef<int64_t> observedStrides;
+  BlockLayout layout;
+  mutable DenseMap<int64_t, Shape> standIns;
+};
+
 InFlightDiagnostic Symbolizer::reportOn(Value value) {
   if (Operation *producer = value.getDefiningOp())
     return producer->emitOpError();
   return function.emitOpError()
          << "entry argument " << cast<BlockArgument>(value).getArgNumber()
          << ": ";
+}
+
+//===----------------------------------------------------------------------===//
+// What the module declares
+//===----------------------------------------------------------------------===//
+
+LogicalResult Symbolizer::readDeclarations() {
+  // The module says which dimensions a request varies (`ggml.symbols`), and
+  // at which runtime inputs each enters.
+  auto module = function->getParentOfType<ModuleOp>();
+  if (!module)
+    return success();
+  inferring = module->hasAttr("ggml.infer_symbols");
+  auto symbols = module->getAttrOfType<ArrayAttr>("ggml.symbols");
+  if (!symbols)
+    return success();
+  declaresSymbols = true;
+  for (Attribute entry : symbols) {
+    auto described = dyn_cast<DictionaryAttr>(entry);
+    auto name = described ? described.getAs<StringAttr>("name") : StringAttr();
+    if (!name || name.getValue().empty())
+      return function.emitOpError("a declared symbol has no name");
+    declaredOrder.push_back(name.getValue());
+    if (auto factors = described.getAs<ArrayAttr>("product")) {
+      auto a =
+          factors.size() == 2 ? dyn_cast<StringAttr>(factors[0]) : StringAttr();
+      auto b =
+          factors.size() == 2 ? dyn_cast<StringAttr>(factors[1]) : StringAttr();
+      if (!a || !b)
+        return function.emitOpError("symbol '")
+               << name.getValue() << "' is a product of two named symbols";
+      arithmetic.declareProduct(name.getValue(), a.getValue(), b.getValue());
+      declaredProducts.push_back({name.getValue(), a.getValue(), b.getValue()});
+    }
+    // Where it enters: `input` (at `dimension`, `scale` times it), and any
+    // more such places in `inputs`.
+    SmallVector<DictionaryAttr> places{described};
+    if (auto more = described.getAs<ArrayAttr>("inputs"))
+      for (Attribute place : more) {
+        auto dictionary = dyn_cast<DictionaryAttr>(place);
+        if (!dictionary || !dictionary.getAs<StringAttr>("input"))
+          return function.emitOpError("symbol '")
+                 << name.getValue()
+                 << "' lists an input it enters at without a name";
+        places.push_back(dictionary);
+      }
+    for (DictionaryAttr place : places) {
+      auto input = place.getAs<StringAttr>("input");
+      if (!input)
+        continue;
+      auto dimension = place.getAs<IntegerAttr>("dimension");
+      auto scale = place.getAs<IntegerAttr>("scale");
+      auto bias = place.getAs<IntegerAttr>("offset");
+      if (!dimension || dimension.getInt() < 0 ||
+          dimension.getInt() > kOffsetDimension ||
+          (scale && scale.getInt() <= 0))
+        return function.emitOpError("symbol '")
+               << name.getValue()
+               << "' enters at a dimension and a positive scale";
+      declaredSeeds.push_back({input.getValue(),
+                               static_cast<unsigned>(dimension.getInt()),
+                               scale ? scale.getInt() : 1, name.getValue(),
+                               bias ? bias.getInt() : 0});
+    }
+  }
+  return success();
+}
+
+LogicalResult Symbolizer::learnSymbolValues() {
+  // Runtime inputs are where a request size enters the graph, so they are
+  // the evidence of what each symbol was worth.
+  Block &entry = function.getBody().front();
+  for (BlockArgument argument : entry.getArguments()) {
+    std::optional<SmallVector<int64_t, kGgmlRank>> observed =
+        getObservedExtents(argument);
+    auto source = function.getArgAttrOfType<StringAttr>(argument.getArgNumber(),
+                                                        "ggml.source_name");
+    if (!observed || !source)
+      continue;
+    for (const DeclaredSeed &seed : declaredSeeds) {
+      if (seed.input != source.getValue() || seed.dimension == kOffsetDimension)
+        continue;
+      const int64_t extent = (*observed)[seed.dimension];
+      if ((extent - seed.bias) % seed.scale != 0)
+        return function.emitOpError()
+               << "input '" << source.getValue() << "' holds " << extent
+               << " at dimension " << seed.dimension << ", not a multiple of "
+               << seed.scale << " " << seed.name;
+      const int64_t value = (extent - seed.bias) / seed.scale;
+      auto [existing, inserted] = captured.try_emplace(seed.name, value);
+      if (!inserted && existing->second != value)
+        return function.emitOpError()
+               << "runtime inputs disagree on '" << seed.name
+               << "': " << existing->second << " and " << value << " (argument "
+               << argument.getArgNumber() << ")";
+    }
+  }
+  // A symbol the module declares at a value the graph computes (a view whose
+  // extents or start its caller chose) was worth what that value had.
+  WalkResult walked = function.walk([&](Operation *op) {
+    auto source = op->getAttrOfType<StringAttr>("ggml.source_name");
+    if (!source || op->getNumResults() != 1)
+      return WalkResult::advance();
+    Value result = op->getResult(0);
+    for (const DeclaredSeed &seed : declaredSeeds) {
+      if (seed.input != source.getValue())
+        continue;
+      std::optional<int64_t> seen;
+      if (seed.dimension == kOffsetDimension) {
+        seen = getStorageOffset(result);
+      } else if (std::optional<SmallVector<int64_t, kGgmlRank>> observed =
+                     getObservedExtents(result)) {
+        seen = (*observed)[seed.dimension];
+      }
+      if (!seen || (*seen - seed.bias) % seed.scale != 0) {
+        op->emitOpError() << "holds " << seen.value_or(-1) << " at dimension "
+                          << seed.dimension << ", not a multiple of "
+                          << seed.scale << " " << seed.name;
+        return WalkResult::interrupt();
+      }
+      const int64_t value = (*seen - seed.bias) / seed.scale;
+      auto [existing, inserted] = captured.try_emplace(seed.name, value);
+      if (!inserted && existing->second != value) {
+        op->emitOpError() << "holds " << *seen << " at dimension "
+                          << seed.dimension << ", which is not " << seed.scale
+                          << " " << seed.name;
+        return WalkResult::interrupt();
+      }
+    }
+    return WalkResult::advance();
+  });
+  if (walked.wasInterrupted())
+    return failure();
+
+  // A product is worth its factors' product, whether or not an input carries
+  // it, and one seen on its own must agree. A factor no input carries is what
+  // the product seen leaves of the other (a sequence's tokens: the step's
+  // over its sequences).
+  const auto lookup = [&](StringRef name) -> std::optional<int64_t> {
+    auto found = captured.find(name);
+    if (found == captured.end())
+      return std::nullopt;
+    return found->second;
+  };
+  for (const auto &[product, a, b] : declaredProducts) {
+    std::optional<int64_t> left = lookup(a), right = lookup(b);
+    const std::optional<int64_t> whole = lookup(product);
+    for (auto [known, unknown, name] :
+         {std::tuple{left, &right, b}, std::tuple{right, &left, a}})
+      if (known && !*unknown && whole && *known > 0 && *whole % *known == 0) {
+        *unknown = *whole / *known;
+        captured[name] = **unknown;
+      }
+    if (!left || !right)
+      return function.emitOpError()
+             << "no runtime input carries '" << (left ? b : a)
+             << "', a factor of '" << product << "'";
+    if (whole && *whole != *left * *right)
+      return function.emitOpError() << "'" << product << "' was " << *whole
+                                    << ", its factors make " << *left * *right;
+    captured[product] = *left * *right;
+  }
+
+  // A graph the request does not reach has nothing to symbolize, and says so
+  // by declaring no symbols; every extent in it is already the number it is.
+  // A graph that declares one and never places it is the contradiction.
+  if (captured.empty() && (!declaresSymbols || !declaredOrder.empty())) {
+    return function.emitOpError()
+           << "no runtime input declares a request-dependent extent; nothing "
+              "to symbolize";
+  }
+
+  solver = std::make_unique<ShapeSolver>(Arithmetic());
+  for (const auto &[product, a, b] : declaredProducts)
+    solver->declareProduct(product, a, b);
+  for (StringRef name : declaredOrder)
+    if (std::optional<int64_t> value = lookup(name))
+      solver->declare(name, *value, Origin::Input);
+  unsigned ordinal = 0;
+  function.walk([&](Operation *op) { ordinals[op] = ordinal++; });
+  return success();
+}
+
+//===----------------------------------------------------------------------===//
+// One round
+//===----------------------------------------------------------------------===//
+
+LogicalResult Symbolizer::deriveAll() {
+  derived.clear();
+  bounds.clear();
+  stepStates.clear();
+  solver->clearPending();
+  stuck = nullptr;
+  stuckReason.clear();
+  for (BlockArgument argument : function.getBody().front().getArguments())
+    if (failed(deriveArgument(argument)))
+      return failure();
+  // Operations are emitted in execution order, so one walk in IR order sees
+  // every operand already derived, or not derivable this round.
+  WalkResult walked = function.walk([&](Operation *op) {
+    if (!isa_and_nonnull<GgmlDialect>(op->getDialect()) ||
+        llvm::any_of(op->getOperands(),
+                     [&](Value operand) { return !derived.count(operand); }))
+      return WalkResult::advance();
+    return failed(deriveNode(op)) ? WalkResult::interrupt()
+                                  : WalkResult::advance();
+  });
+  return failure(walked.wasInterrupted());
+}
+
+LogicalResult Symbolizer::deriveArgument(BlockArgument argument) {
+  std::optional<SmallVector<int64_t, kGgmlRank>> observed =
+      getObservedExtents(argument);
+  // Arguments the GGML frontend did not describe, such as an inserted context
+  // handle, carry no extents.
+  if (!observed)
+    return success();
+  Shape shape;
+  for (int64_t extent : *observed)
+    shape.push_back(constant(extent));
+  // The symbols the module says enter here.
+  if (auto source = function.getArgAttrOfType<StringAttr>(
+          argument.getArgNumber(), "ggml.source_name"))
+    for (const DeclaredSeed &seed : declaredSeeds)
+      if (seed.input == source.getValue() && seed.dimension != kOffsetDimension)
+        shape[seed.dimension] =
+            arithmetic.add(arithmetic.scale(symbol(seed.name), seed.scale),
+                           constant(seed.bias));
+  // A copy the scheduler made of a permuted view keeps the view's layout
+  // (`ggml_dup_tensor_layout`): dense, in another order.
+  std::optional<std::optional<Shape>> strides;
+  if (std::optional<Shape> permuted = permutedDenseStrides(argument, shape))
+    strides = std::move(permuted);
+  return record(argument, std::move(shape), std::move(strides), constant(0));
+}
+
+LogicalResult Symbolizer::record(Value value, Shape shape,
+                                 std::optional<std::optional<Shape>> strides,
+                                 std::optional<Expr> storageOffset) {
+  std::optional<BlockLayout> layout = getStorageLayout(value);
+  if (!layout)
+    return reportOn(value) << "has no known GGML block layout";
+
+  // In what is known now.
+  for (Expr &extent : shape)
+    extent = solver->resolve(extent);
+  Derived description{std::move(shape), std::nullopt, std::nullopt, 0};
+  if (storageOffset)
+    description.storageOffset = solver->resolve(*storageOffset);
+  if (strides) {
+    if (*strides) {
+      description.strides.emplace();
+      for (const Expr &stride : **strides)
+        description.strides->push_back(solver->resolve(stride));
+    }
+  } else {
+    arithmetic.clearFailure();
+    unsigned free = 0;
+    Shape dense = denseStrides(description.shape, *layout, &free);
+    if (!arithmetic.hasFailure()) {
+      description.strides = std::move(dense);
+      description.freeStrides = free;
+    }
+    arithmetic.clearFailure();
+  }
+  derived[value] = std::move(description);
+  return success();
+}
+
+LogicalResult Symbolizer::deriveNode(Operation *op) {
+  if (op->getNumResults() != 1)
+    return op->emitOpError() << "expects exactly one result to derive";
+  Value result = op->getResult(0);
+
+  std::optional<SmallVector<int64_t>> slots = operandSlots(op);
+  if (!slots)
+    return op->emitOpError() << "has no operand segment sizes to read";
+  DenseMap<int64_t, const Derived *> operands;
+  DenseMap<int64_t, Value> values;
+  for (auto [index, operand] : llvm::enumerate(op->getOperands())) {
+    operands[(*slots)[index]] = &derived.find(operand)->second;
+    values[(*slots)[index]] = operand;
+  }
+
+  std::optional<SmallVector<int64_t, kGgmlRank>> observed =
+      getObservedExtents(result);
+  std::optional<SmallVector<int64_t, kGgmlRank>> observedStrides =
+      getObservedStrides(result);
+  if (!observed || !observedStrides)
+    return op->emitOpError() << "requires a rank-4 `ggml.ne` and `ggml.nb`";
+  // An operation with no rule is refused rather than left at whatever extents
+  // the capture observed.
+  auto rule = dyn_cast<GgmlShapeRule>(op);
+  if (!rule)
+    return op->emitOpError() << "has no shape rule";
+  const auto reportContradiction = [&]() -> LogicalResult {
+    return contradicted->emitOpError()
+           << "cannot hold what the capture saw: " << contradiction;
+  };
+
+  // What the operation requires of its operands.
+  class Requirements final : public ShapeConstraints {
+  public:
+    void equate(int64_t slot, unsigned dimension, int64_t otherSlot,
+                unsigned otherDimension) override {
+      pairs.push_back({slot, dimension, otherSlot, otherDimension});
+    }
+    void equateElements(int64_t slot, int64_t otherSlot) override {
+      elements.push_back({slot, otherSlot});
+    }
+    SmallVector<std::tuple<int64_t, unsigned, int64_t, unsigned>> pairs;
+    SmallVector<std::pair<int64_t, int64_t>> elements;
+  } requirements;
+  rule.constrainOperands(requirements);
+  for (auto [slot, otherSlot] : requirements.elements) {
+    auto a = operands.find(slot), b = operands.find(otherSlot);
+    if (a == operands.end() || b == operands.end())
+      continue;
+    if (failed(equate(
+            op, {Product(a->second->shape.begin(), a->second->shape.end())},
+            {Product(b->second->shape.begin(), b->second->shape.end())})))
+      return reportContradiction();
+  }
+  for (auto [slot, dimension, otherSlot, otherDimension] : requirements.pairs) {
+    auto a = operands.find(slot), b = operands.find(otherSlot);
+    if (a == operands.end() || b == operands.end() || dimension >= kGgmlRank ||
+        otherDimension >= kGgmlRank)
+      continue;
+    if (failed(equate(op, {Product{a->second->shape[dimension]}},
+                      {Product{b->second->shape[otherDimension]}})))
+      return reportContradiction();
+  }
+
+  // Its result, from its operands. A rule that cannot say yet - an extent not
+  // affine until an unknown is decided - waits for a round that can, and
+  // says why only if none does.
+  Derivation derivation(*this, op, operands, values, *observed,
+                        *observedStrides,
+                        getStorageLayout(result).value_or(BlockLayout{4, 1}));
+  arithmetic.clearFailure();
+  std::string said;
+  LogicalResult ruled = success();
+  {
+    ScopedDiagnosticHandler quiet(op->getContext(), [&](Diagnostic &d) {
+      if (said.empty())
+        said = d.str();
+      return success();
+    });
+    // A product of two unknowns (a head's width times the heads) is an
+    // unknown of its own, equal to it, so that what follows still derives.
+    // It is named by its factors: the same product wherever and whenever it
+    // is met, and never one name for two.
+    const auto describe = [](const Expr &expression) {
+      std::string text = std::to_string(expression.offset);
+      for (const auto &[name, coefficient] : expression.terms)
+        text += "+" + std::to_string(coefficient) + "*" + name.str();
+      return text;
+    };
+    arithmetic.unknownProduct = [&](const Expr &a,
+                                    const Expr &b) -> std::optional<Expr> {
+      FailureOr<int64_t> left = solver->evaluate(a);
+      FailureOr<int64_t> right = solver->evaluate(b);
+      int64_t value = 0;
+      if (failed(left) || failed(right) ||
+          llvm::MulOverflow(*left, *right, value))
+        return std::nullopt;
+      std::string first = describe(a), second = describe(b);
+      if (second < first)
+        std::swap(first, second);
+      const Expr named = solver->resolve(solver->declare(
+          "%(" + first + ")*(" + second + ")", value, Origin::Product));
+      if (failed(equate(op, {Product{named}}, {Product{a, b}})))
+        return std::nullopt;
+      return named;
+    };
+    ruled = rule.deriveResultShape(derivation);
+    arithmetic.unknownProduct = nullptr;
+  }
+  if (contradicted)
+    return reportContradiction();
+  if (failed(ruled) || arithmetic.hasFailure()) {
+    if (!stuck) {
+      stuck = op;
+      stuckReason = said.empty() ? arithmetic.getFailure().str() : said;
+    }
+    arithmetic.clearFailure();
+    return success();
+  }
+
+  // Where it begins: a view where its walk says, a value sharing its
+  // source's storage where that does, anything else at its own start.
+  std::optional<Expr> offset = constant(0);
+  if (isa<ViewOp>(op)) {
+    offset = derivation.viewOffset;
+  } else if (Value source = getStorageSource(result)) {
+    auto found = derived.find(source);
+    offset =
+        found == derived.end() ? std::nullopt : found->second.storageOffset;
+  }
+
+  // A symbol the module declares at this value (a view whose extents its
+  // caller chose) is its extent, or its start, there.
+  if (auto source = op->getAttrOfType<StringAttr>("ggml.source_name")) {
+    for (const DeclaredSeed &seed : declaredSeeds) {
+      if (seed.input != source.getValue())
+        continue;
+      const Expr declared = arithmetic.add(
+          arithmetic.scale(symbol(seed.name), seed.scale), constant(seed.bias));
+      std::optional<Expr> at =
+          seed.dimension < kGgmlRank
+              ? std::optional<Expr>(derivation.shape[seed.dimension])
+              : offset;
+      if (at && failed(equate(op, {Product{*at}}, {Product{declared}})))
+        return reportContradiction();
+    }
+  }
+
+  std::optional<std::optional<Shape>> strides;
+  if (derivation.stridesPending)
+    strides = std::optional<Shape>();
+  else if (derivation.strides)
+    strides = std::move(derivation.strides);
+  return record(result, std::move(derivation.shape), std::move(strides),
+                std::move(offset));
+}
+
+ShapeSolver::Expr Symbolizer::unknown(Operation *op, char role, unsigned index,
+                                      int64_t value, Origin origin) {
+  // `%` is in no name a module declares.
+  const std::string name =
+      "%" + std::to_string(ordinals.lookup(op)) + role + std::to_string(index);
+  return solver->resolve(solver->declare(name, value, origin));
+}
+
+ShapeSolver::Expr Symbolizer::choose(Operation *op, char role, unsigned index,
+                                     int64_t value) {
+  if (value <= 1)
+    return constant(value);
+  return unknown(op, role, index, value, Origin::Extent);
+}
+
+LogicalResult Symbolizer::equate(Operation *op, ArrayRef<Product> lhs,
+                                 ArrayRef<Product> rhs) {
+  std::string reason;
+  if (succeeded(solver->equate(lhs, rhs, reason)))
+    return success();
+  if (!contradicted) {
+    contradicted = op;
+    contradiction = reason;
+  }
+  return failure();
+}
+
+void Symbolizer::adoptStepTokens() {
+  const SmallVector<StringRef> inputs = solver->getFree(Origin::Input);
+  for (const StepStates &states : stepStates) {
+    if (states.captured >= states.slots)
+      continue;
+    const Expr count = solver->resolve(states.count);
+    if (isConstant(count) || llvm::any_of(count.terms, [&](const auto &term) {
+          return llvm::is_contained(inputs, term.first);
+        }))
+      continue;
+    // The step's tokens: the input's extent the source's grows with, one
+    // only.
+    SmallVector<StringRef, 1> tokens;
+    for (const auto &[name, coefficient] : solver->resolve(states.extent).terms)
+      if (llvm::is_contained(inputs, name) &&
+          solver->valueOf(name) == states.captured &&
+          !llvm::is_contained(tokens, name))
+        tokens.push_back(name);
+    if (tokens.size() != 1 || failed(equate(states.op, {Product{count}},
+                                            {Product{symbol(tokens.front())}})))
+      continue;
+    if (states.start)
+      (void)equate(states.op, {Product{states.start->first}},
+                   {Product{states.start->second}});
+    if (states.width)
+      for (const auto &[name, coefficient] :
+           solver->resolve(*states.width).terms)
+        if (!llvm::is_contained(inputs, name))
+          (void)solver->fix(name);
+  }
+}
+
+bool Symbolizer::fixInputsOf(Operation *op) {
+  bool any = false;
+  for (Value operand : op->getOperands()) {
+    auto found = derived.find(operand);
+    if (found == derived.end())
+      continue;
+    for (const Expr &extent : found->second.shape)
+      for (const auto &[name, coefficient] : solver->resolve(extent).terms)
+        any = solver->fix(name) || any;
+  }
+  return any;
+}
+
+//===----------------------------------------------------------------------===//
+// Reshapes and views
+//===----------------------------------------------------------------------===//
+
+std::optional<Shape> Symbolizer::redraw(Operation *op, const Shape &source,
+                                        ArrayRef<int64_t> observed) {
+  std::optional<Shape> result = relayout(source, observed);
+  if (!result) {
+    // No source extent survives where it is clear which: each is a size of
+    // its own, which what else the graph requires decides.
+    arithmetic.clearFailure();
+    Shape chosen;
+    for (unsigned dimension = 0; dimension < kGgmlRank; ++dimension)
+      chosen.push_back(choose(op, 'r', dimension, observed[dimension]));
+    result = std::move(chosen);
+  }
+  // As many elements either way, and where the result keeps an extent of
+  // the source, as many below it in both.
+  if (failed(equate(op, {Product(source.begin(), source.end())},
+                    {Product(result->begin(), result->end())})))
+    return std::nullopt;
+  for (unsigned dimension = 0; dimension < kGgmlRank; ++dimension) {
+    const Expr &kept = (*result)[dimension];
+    if (isConstant(kept))
+      continue;
+    for (unsigned from = 0; from < kGgmlRank; ++from) {
+      if (!kept.hasSameTerms(source[from]) ||
+          kept.offset != source[from].offset)
+        continue;
+      const Product below(source.begin(), source.begin() + from);
+      const Product above(result->begin(), result->begin() + dimension);
+      int64_t belowCount = 1, aboveCount = 1;
+      for (const Expr &extent : below)
+        belowCount *= at(extent);
+      for (const Expr &extent : above)
+        aboveCount *= at(extent);
+      if (belowCount == aboveCount &&
+          failed(equate(op, {below.empty() ? Product{constant(1)} : below},
+                        {above.empty() ? Product{constant(1)} : above})))
+        return std::nullopt;
+    }
+  }
+  return result;
+}
+
+std::optional<Symbolizer::ViewWalk>
+Symbolizer::walkView(Operation *op, ArrayRef<int64_t> extents,
+                     ArrayRef<int64_t> strides, BlockLayout layout) {
+  Value view = op->getResult(0);
+  Value from = op->getOperand(0);
+  const Derived &source = derived.find(from)->second;
+  // GGML measures every view of a chain from the chain's root, but the
+  // view's operand is the view it was made from: its own part is the
+  // difference.
+  std::optional<int64_t> viewOffset = getStorageOffset(view);
+  const int64_t fromOffset = from.getDefiningOp<ViewOp>()
+                                 ? getStorageOffset(from).value_or(-1)
+                                 : getStorageOffset(from).value_or(0);
+  std::optional<SmallVector<int64_t, kGgmlRank>> step =
+      getObservedStrides(from);
+  if (!viewOffset || fromOffset < 0 || *viewOffset < fromOffset || !step) {
+    arithmetic.unresolved("a view begins outside its source");
+    return std::nullopt;
+  }
+  const int64_t relative = *viewOffset - fromOffset;
+  SmallVector<int64_t, kGgmlRank> size;
+  for (const Expr &extent : source.shape)
+    size.push_back(at(extent));
+  if (arithmetic.hasFailure())
+    return std::nullopt;
+
+  // A view of nothing addresses no bytes, so its strides say nothing about
+  // how it would walk them, and an empty dimension is empty at every request.
+  if (llvm::is_contained(extents, 0)) {
+    ViewWalk empty;
+    for (unsigned dimension = 0; dimension < kGgmlRank; ++dimension) {
+      empty.walk.extents.push_back(constant(extents[dimension]));
+      empty.walk.strides.push_back(constant(strides[dimension]));
+    }
+    if (source.storageOffset)
+      empty.offset = arithmetic.add(*source.storageOffset, constant(relative));
+    return empty;
+  }
+  if (std::optional<ViewWalk> along = walkAlong(
+          op, source, size, *step, extents, strides, relative, layout))
+    return along;
+  // A walk not affine yet waits for a round that can say; only one that is
+  // no walk is a run of elements.
+  if (contradicted || arithmetic.hasFailure())
+    return std::nullopt;
+  return walkFlat(op, source, size, *step, extents, strides, relative, layout);
+}
+
+std::optional<Symbolizer::ViewWalk>
+Symbolizer::walkAlong(Operation *op, const Derived &source,
+                      ArrayRef<int64_t> size, ArrayRef<int64_t> step,
+                      ArrayRef<int64_t> extents, ArrayRef<int64_t> strides,
+                      int64_t relative, BlockLayout layout) {
+  const int64_t typeSize = layout.typeSize, blocked = layout.blockElements;
+  // Along a quantized row, positions are elements, `blocked` of them in a
+  // block's bytes; along anything else a position is a stride's bytes.
+  const auto bytesPerUnit = [&](unsigned k) {
+    return k == 0 && blocked > 1 ? typeSize : step[k];
+  };
+  const auto positionsPerUnit = [&](unsigned k) -> int64_t {
+    return k == 0 && blocked > 1 ? blocked : 1;
+  };
+
+  // The source dimensions a view may step along: those of more than one
+  // element, by stride.
+  SmallVector<unsigned, kGgmlRank> dims;
+  for (unsigned k = 0; k < kGgmlRank; ++k)
+    if (size[k] > 1)
+      dims.push_back(k);
+  llvm::stable_sort(dims, [&](unsigned a, unsigned b) {
+    return bytesPerUnit(a) < bytesPerUnit(b);
+  });
+  for (auto [index, k] : llvm::enumerate(dims))
+    if (bytesPerUnit(k) <= 0 ||
+        (index > 0 && bytesPerUnit(k) <= bytesPerUnit(dims[index - 1])))
+      return std::nullopt;
+  if (blocked > 1 && size[0] > 1 && (dims.empty() || dims.front() != 0))
+    return std::nullopt;
+
+  // Where it begins: a coordinate along each, outermost first.
+  SmallVector<int64_t, kGgmlRank> coordinate(kGgmlRank, 0);
+  int64_t remaining = relative;
+  for (unsigned k : llvm::reverse(dims)) {
+    const int64_t whole = remaining / bytesPerUnit(k);
+    coordinate[k] = whole * positionsPerUnit(k);
+    remaining -= whole * bytesPerUnit(k);
+  }
+  if (remaining != 0)
+    return std::nullopt;
+
+  // The source dimension each of its own steps along - the one of the
+  // largest stride its stride is a multiple of - and by how many positions.
+  struct Along {
+    unsigned dimension;
+    unsigned target;
+    int64_t positions;
+  };
+  SmallVector<Along, kGgmlRank> along;
+  for (unsigned d = 0; d < kGgmlRank; ++d) {
+    if (extents[d] <= 1 || strides[d] == 0)
+      continue;
+    std::optional<unsigned> target;
+    for (unsigned k : dims)
+      if (bytesPerUnit(k) <= strides[d] && strides[d] % bytesPerUnit(k) == 0)
+        target = k;
+    if (!target || (blocked > 1 && d == 0 && *target != 0))
+      return std::nullopt;
+    const int64_t positions =
+        blocked > 1 && d == 0
+            ? 1
+            : strides[d] / bytesPerUnit(*target) * positionsPerUnit(*target);
+    along.push_back({d, *target, positions});
+  }
+
+  // Source dimensions lying end to end, taken as one where the view runs past
+  // the one it steps along (a row's heads read as one width). `scale` is how
+  // many positions of the group's first a position of each member is.
+  struct Group {
+    SmallVector<unsigned, 2> members;
+    SmallVector<int64_t, 2> scale;
+    int64_t extent;
+    int64_t coordinate;
+  };
+  SmallVector<Group, kGgmlRank> groups;
+  for (unsigned k : dims)
+    groups.push_back({{k}, {1}, size[k], coordinate[k]});
+  const auto scaleIn = [](const Group &group,
+                          unsigned k) -> std::optional<int64_t> {
+    for (auto [member, scale] : llvm::zip_equal(group.members, group.scale))
+      if (member == k)
+        return scale;
+    return std::nullopt;
+  };
+  // How many positions of the group's first the view reaches, from its own.
+  const auto spanOf = [&](const Group &group) -> std::optional<int64_t> {
+    int64_t span = 1;
+    for (const Along &a : along) {
+      std::optional<int64_t> scale = scaleIn(group, a.target);
+      int64_t reach = 0;
+      if (scale && (llvm::MulOverflow(a.positions * *scale,
+                                      extents[a.dimension] - 1, reach) ||
+                    llvm::AddOverflow(span, reach, span)))
+        return std::nullopt;
+    }
+    return span;
+  };
+  for (size_t g = 0; g < groups.size(); ++g) {
+    while (true) {
+      std::optional<int64_t> span = spanOf(groups[g]);
+      if (!span)
+        return std::nullopt;
+      if (groups[g].coordinate + *span <= groups[g].extent)
+        break;
+      if (g + 1 == groups.size())
+        return std::nullopt;
+      const unsigned last = groups[g].members.back();
+      const unsigned next = groups[g + 1].members.front();
+      const int64_t lastBytes = last == 0 && blocked > 1
+                                    ? size[0] / blocked * typeSize
+                                    : step[last] * size[last];
+      if (step[next] != lastBytes)
+        return std::nullopt;
+      Group outer = groups[g + 1];
+      Group &into = groups[g];
+      for (auto [member, scale] : llvm::zip_equal(outer.members, outer.scale)) {
+        into.members.push_back(member);
+        into.scale.push_back(scale * into.extent);
+      }
+      into.coordinate += outer.coordinate * into.extent;
+      into.extent *= outer.extent;
+      groups.erase(groups.begin() + g + 1);
+    }
+  }
+
+  // The unknowns: each length a dimension walks, and each group's start.
+  ViewWalk result;
+  const auto alongOf = [&](unsigned d) {
+    return llvm::find_if(
+        along, [&](const Along &entry) { return entry.dimension == d; });
+  };
+  Shape length(kGgmlRank, constant(1));
+  for (unsigned d = 0; d < kGgmlRank; ++d) {
+    if (auto a = alongOf(d); a != along.end())
+      length[d] = unknown(op, 'e', d, extents[d], Origin::Extent);
+    else if (extents[d] > 1)
+      // Stepping by nothing, it repeats what is under it as many times as
+      // its builder said.
+      length[d] = choose(op, 'b', d, extents[d]);
+    else
+      length[d] = constant(extents[d]);
+  }
+  // Each group's start, a start along each of its members (a step's states
+  // after as many rows as it has tokens), and its members' extents below
+  // each in positions of its first.
+  SmallVector<std::pair<unsigned, Expr>, kGgmlRank> starts;
+  for (const Group &group : groups) {
+    Expr start = constant(0);
+    Expr below = constant(1);
+    SmallVector<Expr, 2> scales;
+    for (unsigned member : group.members) {
+      scales.push_back(below);
+      // A start of nothing along a member above the first is that: a start
+      // at a beginning is pinned there whatever else, and saying so now
+      // keeps its product with the extents below affine.
+      const Expr along =
+          member != group.members.front() && coordinate[member] == 0
+              ? constant(0)
+              : unknown(op, 'c', member, coordinate[member], Origin::Start);
+      starts.push_back({member, along});
+      if (!isConstant(along) || along.offset != 0)
+        start = arithmetic.add(start, arithmetic.multiply(below, along));
+      if (member != group.members.back())
+        below = arithmetic.multiply(below, source.shape[member]);
+    }
+    Expr end = arithmetic.add(start, constant(1));
+    for (const Along &a : along)
+      for (auto [member, scale] : llvm::zip_equal(group.members, scales))
+        if (member == a.target)
+          end = arithmetic.add(
+              end, arithmetic.multiply(
+                       arithmetic.scale(scale, a.positions),
+                       arithmetic.add(length[a.dimension], constant(-1))));
+    Product whole;
+    for (unsigned member : group.members)
+      whole.push_back(source.shape[member]);
+    // Not affine yet (a start along a dimension above one of unknown
+    // extent): a later round.
+    if (arithmetic.hasFailure())
+      return std::nullopt;
+    // A view that reached its source's end in the capture reaches it at
+    // every size, unless the source is kept memory.
+    if (group.coordinate + *spanOf(group) == group.extent &&
+        !isKept(op->getOperand(0)) &&
+        failed(equate(op, {Product{end}}, {whole})))
+      return std::nullopt;
+    bounds.push_back({{Product{start}}, {}});
+    bounds.push_back({{whole}, {Product{end}}});
+  }
+  for (const Along &a : along)
+    bounds.push_back({{Product{length[a.dimension]}}, {}});
+  if (arithmetic.hasFailure())
+    return std::nullopt;
+
+  // A count of the states a step keeps (StepStates), and of the slots they
+  // go to: a gated delta rule's, one snapshot further along its result per
+  // dimension step, or a convolution's windows - a dimension stepping by one
+  // position along the source dimension another does - set as rows of
+  // slots, chosen from as many.
+  const auto slotsOf = [&](const Along &a) -> std::optional<int64_t> {
+    if (auto rule = op->getOperand(0).getDefiningOp<GatedDeltaNetOp>()) {
+      std::optional<SmallVector<int64_t, kGgmlRank>> value =
+          getObservedExtents(rule.getValue());
+      if (rule.getStateSnapshotCount() > 1 && value && a.target == 1 &&
+          strides[a.dimension] == step[1] * (*value)[0] * (*value)[3])
+        return rule.getStateSnapshotCount();
+      return std::nullopt;
+    }
+    if (a.dimension != 1 || a.positions != 1 ||
+        llvm::none_of(along, [&](const Along &other) {
+          return other.dimension == 0 && other.target == a.target &&
+                 other.positions == 1;
+        }))
+      return std::nullopt;
+    // The windows as rows, through what only lays them out.
+    Value rows = op->getResult(0);
+    while (rows.hasOneUse() &&
+           isa<PermuteOp, ContOp, ReshapeOp>(*rows.getUsers().begin()))
+      rows = rows.getUsers().begin()->getResult(0);
+    for (Operation *user : rows.getUsers()) {
+      auto setRows = dyn_cast<SetRowsOp>(user);
+      auto chosen =
+          setRows ? setRows.getIndices().getDefiningOp<ViewOp>() : ViewOp();
+      if (!chosen || setRows.getUpdates() != rows)
+        continue;
+      if (std::optional<SmallVector<int64_t, kGgmlRank>> slots =
+              getObservedExtents(chosen.getOperand()))
+        return (*slots)[0];
+    }
+    return std::nullopt;
+  };
+  for (const Along &a : along) {
+    std::optional<int64_t> slots;
+    if (isConstant(length[a.dimension]) || !(slots = slotsOf(a)))
+      continue;
+    StepStates states{op, length[a.dimension], extents[a.dimension], *slots,
+                      source.shape[a.target]};
+    if (a.dimension == 1 && alongOf(0) != along.end())
+      states.width = length[0];
+    // A gated delta rule's begin after its attention's rows, so many states
+    // on.
+    if (auto rule = op->getOperand(0).getDefiningOp<GatedDeltaNetOp>()) {
+      const Shape &value = derived.find(rule.getValue())->second.shape;
+      Arithmetic local = arithmetic;
+      local.clearFailure();
+      const Expr attention = local.multiply(value[2], value[3]);
+      for (const auto &[member, start] : starts)
+        if (member == a.target && !local.hasFailure())
+          states.start = std::make_pair(
+              start, local.add(attention,
+                               constant(coordinate[member] - at(attention))));
+    }
+    stepStates.push_back(std::move(states));
+  }
+
+  // Its strides: a walking dimension's the source dimension's, times the
+  // positions it steps by; one of one element steps nowhere and its stride is
+  // what GGML makes it, the span of those under it, one of the source's, or
+  // the number.
+  result.stridesPending = !source.strides;
+  for (unsigned d = 0; d < kGgmlRank; ++d) {
+    result.walk.extents.push_back(length[d]);
+    const Along *a = alongOf(d);
+    if (a != along.end()) {
+      result.walk.strides.push_back(
+          (a->target == 0 && blocked > 1) || !source.strides
+              ? constant(strides[d])
+              : arithmetic.scale((*source.strides)[a->target], a->positions));
+      continue;
+    }
+    if (extents[d] > 1) {
+      result.walk.strides.push_back(constant(0));
+      continue;
+    }
+    result.walk.strides.push_back(constant(strides[d]));
+    if (d > 0) {
+      const bool blockedBelow = d == 1 && blocked > 1;
+      const int64_t below = blockedBelow ? extents[0] / blocked * typeSize
+                                         : strides[d - 1] * extents[d - 1];
+      Arithmetic local = arithmetic;
+      local.clearFailure();
+      const Expr spanned =
+          blockedBelow
+              ? local.scale(local.divide(length[0], blocked), typeSize)
+              : local.multiply(result.walk.strides[d - 1], length[d - 1]);
+      if (strides[d] == below && !local.hasFailure()) {
+        result.walk.strides.back() = spanned;
+        continue;
+      }
+    }
+    if (source.strides)
+      for (unsigned k : dims)
+        if (step[k] == strides[d]) {
+          result.walk.strides.back() = (*source.strides)[k];
+          break;
+        }
+  }
+
+  // Where it begins: its source's start, and each group's start's bytes.
+  if (source.storageOffset) {
+    Arithmetic local = arithmetic;
+    local.clearFailure();
+    Expr offset = *source.storageOffset;
+    bool known = true;
+    for (const auto &[member, start] : starts) {
+      if (member == 0 && blocked > 1) {
+        offset = local.add(offset,
+                           local.divide(local.scale(start, typeSize), blocked));
+      } else if (source.strides) {
+        offset =
+            local.add(offset, local.multiply((*source.strides)[member], start));
+      } else {
+        known = false;
+      }
+    }
+    if (known && !local.hasFailure())
+      result.offset = offset;
+  }
+  return result;
+}
+
+Symbolizer::ViewWalk
+Symbolizer::walkFlat(Operation *op, const Derived &source,
+                     ArrayRef<int64_t> size, ArrayRef<int64_t> step,
+                     ArrayRef<int64_t> extents, ArrayRef<int64_t> strides,
+                     int64_t relative, BlockLayout layout) {
+  const int64_t typeSize = layout.typeSize;
+  ViewWalk result;
+  // A quantized run, or one not starting at an element: the numbers the
+  // capture saw.
+  if (layout.blockElements > 1 || relative % typeSize != 0) {
+    for (unsigned d = 0; d < kGgmlRank; ++d) {
+      result.walk.extents.push_back(constant(extents[d]));
+      result.walk.strides.push_back(constant(strides[d]));
+    }
+    if (source.storageOffset)
+      result.offset = arithmetic.add(*source.storageOffset, constant(relative));
+    return result;
+  }
+
+  const Expr start = unknown(op, 'f', 0, relative / typeSize, Origin::Start);
+  for (unsigned d = 0; d < kGgmlRank; ++d) {
+    result.walk.extents.push_back(
+        extents[d] <= 1 ? constant(extents[d])
+                        : unknown(op, 'e', d, extents[d], Origin::Extent));
+    // Each stride the span of those under it, where it is, or the number.
+    Expr stride = constant(strides[d]);
+    if (d > 0 && strides[d] == strides[d - 1] * extents[d - 1]) {
+      Arithmetic local = arithmetic;
+      local.clearFailure();
+      const Expr spanned = local.multiply(result.walk.strides[d - 1],
+                                          result.walk.extents[d - 1]);
+      if (local.hasFailure())
+        result.stridesPending = true;
+      else
+        stride = spanned;
+    }
+    result.walk.strides.push_back(stride);
+  }
+  if (source.storageOffset)
+    result.offset = arithmetic.add(*source.storageOffset,
+                                   arithmetic.scale(start, typeSize));
+
+  // Of a source whose elements lie in order, the run is its elements from
+  // its start to its last: one that reached the source's end in the capture
+  // reaches it at every size, unless the source is kept memory.
+  bool dense = true;
+  int64_t expected = typeSize;
+  for (unsigned k = 0; k < kGgmlRank; ++k) {
+    if (size[k] > 1 && step[k] != expected)
+      dense = false;
+    expected *= size[k];
+  }
+  if (!dense)
+    return result;
+  SmallVector<Product, kGgmlRank + 2> end{Product{start}, Product{constant(1)}};
+  int64_t reach = relative / typeSize + 1;
+  for (unsigned d = 0; d < kGgmlRank; ++d) {
+    if (extents[d] <= 1)
+      continue;
+    Arithmetic local = arithmetic;
+    local.clearFailure();
+    Expr positions = local.divide(result.walk.strides[d], typeSize);
+    if (local.hasFailure() || result.stridesPending)
+      positions = constant(strides[d] / typeSize);
+    end.push_back(
+        {arithmetic.add(result.walk.extents[d], constant(-1)), positions});
+    reach += (extents[d] - 1) * (strides[d] / typeSize);
+    bounds.push_back({{Product{result.walk.extents[d]}}, {}});
+  }
+  Product whole(source.shape.begin(), source.shape.end());
+  if (reach == expected / typeSize && !isKept(op->getOperand(0)) &&
+      failed(equate(op, end, {whole})))
+    return result;
+  bounds.push_back({{Product{start}}, {}});
+  bounds.push_back({{whole}, SmallVector<Product, 2>(end.begin(), end.end())});
+  return result;
 }
 
 Shape Symbolizer::denseStrides(const Shape &shape, BlockLayout layout,
@@ -368,36 +1510,6 @@ std::optional<Shape> Symbolizer::permutedDenseStrides(BlockArgument argument,
   return strides;
 }
 
-LogicalResult Symbolizer::record(Value value, Shape shape,
-                                 std::optional<Shape> strides) {
-  std::optional<BlockLayout> layout = getStorageLayout(value);
-  if (!layout)
-    return reportOn(value) << "has no known GGML block layout";
-
-  arithmetic.clearFailure();
-  unsigned free = 0;
-  Shape resolved = strides ? *strides : denseStrides(shape, *layout, &free);
-  if (arithmetic.hasFailure() && inferring) {
-    // (Inferring, a layout no affine expression holds is the one the capture
-    // saw: strides say nothing of which extents are one size.)
-    arithmetic.clearFailure();
-    resolved.clear();
-    free = 0;
-    if (std::optional<SmallVector<int64_t, kGgmlRank>> observed =
-            getObservedStrides(value))
-      for (int64_t stride : *observed)
-        resolved.push_back(constant(stride));
-  }
-  if (arithmetic.hasFailure()) {
-    return reportOn(value) << "cannot express its layout: "
-                           << arithmetic.getFailure();
-  }
-
-  derived[value] =
-      Derived{std::move(shape), std::move(resolved), constant(0), free};
-  return success();
-}
-
 std::optional<Shape> Symbolizer::relayout(const Shape &source,
                                           ArrayRef<int64_t> observed) {
   if (arithmetic.hasProducts())
@@ -416,19 +1528,15 @@ std::optional<Shape> Symbolizer::relayout(const Shape &source,
     return std::nullopt;
 
   Shape result;
-  /// The source extent each result extent keeps, when it keeps one.
-  SmallVector<std::optional<unsigned>, kGgmlRank> kept;
   running = 1;
   for (unsigned dimension = 0; dimension < kGgmlRank; ++dimension) {
     const int64_t extent = observed[dimension];
     SmallVector<const Expr *, 2> matches;
-    kept.push_back(std::nullopt);
-    for (auto [index, candidate] : llvm::enumerate(source)) {
+    for (const Expr &candidate : source) {
+      const size_t index = &candidate - source.begin();
       if (!isConstant(candidate) && sourceOffsets[index] == running &&
-          at(candidate) == extent) {
+          at(candidate) == extent)
         matches.push_back(&candidate);
-        kept.back() = static_cast<unsigned>(index);
-      }
     }
     bool distinct = llvm::any_of(matches, [&](const Expr *candidate) {
       return !(candidate->hasSameTerms(*matches.front()) &&
@@ -456,22 +1564,14 @@ std::optional<Shape> Symbolizer::relayout(const Shape &source,
     running *= extent;
   }
 
-  if (inferring) {
-    // The same elements: a source extent the result keeps begins after as
-    // many elements in both, and the two hold as many in all. Learning so
-    // may make the source another, which is then redrawn again.
-    const unsigned before = inferredCount;
-    for (unsigned dimension = 0; dimension < kGgmlRank; ++dimension)
-      if (kept[dimension])
-        equateProducts(ArrayRef<Expr>(source).take_front(*kept[dimension]),
-                       ArrayRef<Expr>(result).take_front(dimension));
-    equateProducts(source, result);
-    if (inferredCount != before)
-      return relayout(resolve(source), observed);
-  }
-
+  // Totals of two unknown extents multiplied are no affine expression yet:
+  // the elements' equation (redraw) holds the rest until they are.
   const Expr sourceTotal = arithmetic.product(source);
   const Expr resultTotal = arithmetic.product(result);
+  if (arithmetic.getFailureKind() == Arithmetic::FailureKind::NonAffine) {
+    arithmetic.clearFailure();
+    return result;
+  }
   const int64_t recovered = at(resultTotal);
   const int64_t expected = at(sourceTotal);
   if (arithmetic.hasFailure())
@@ -484,9 +1584,9 @@ std::optional<Shape> Symbolizer::relayout(const Shape &source,
     // up the rest.
     std::optional<std::pair<StringRef, int64_t>> term =
         sourceTotal.getSingleTerm();
-    const std::optional<int64_t> symbolValue = term && sourceTotal.offset == 0
-                                                   ? lookupSymbol(term->first)
-                                                   : std::nullopt;
+    const std::optional<int64_t> symbolValue =
+        term && sourceTotal.offset == 0 ? solver->valueOf(term->first)
+                                        : std::nullopt;
     std::optional<unsigned> symbolDimension;
     if (symbolValue && *symbolValue > 1) {
       for (unsigned dimension = 0; dimension < kGgmlRank; ++dimension) {
@@ -528,11 +1628,11 @@ std::optional<Shape> Symbolizer::relayout(const Shape &source,
 
 SmallVector<Expr, 2> Symbolizer::multiplesOf(int64_t observed) {
   SmallVector<Expr, 2> found;
-  for (const auto &entry : captured) {
-    const int64_t value = entry.second;
+  for (StringRef name : solver->getFree(Origin::Input)) {
+    const int64_t value = *solver->valueOf(name);
     if (value > 1 && observed % value == 0)
-      found.push_back(arithmetic.scale(shape_expr::symbol(entry.first()),
-                                       observed / value));
+      found.push_back(
+          arithmetic.scale(shape_expr::symbol(name), observed / value));
   }
   return found;
 }
@@ -640,1167 +1740,13 @@ Symbolizer::relayoutByBoundaries(const Shape &source,
   return result;
 }
 
-/// Which part of a composed extent a number names.
-///
-/// A dimension whose extent is a sum holds several things end to end -- an
-/// operation that hands back its output and its new state in one buffer makes
-/// one, and so does a step that keeps the tail of the last one. A view into
-/// such a dimension takes one of those things, and starts where one of them
-/// starts. Either way the number the capture observed is the size of a part,
-/// and which part it is, is the one whose size it is.
-///
-/// Nothing is named unless exactly one part is the observed size: two parts
-/// that happen to be equal at this request are no evidence at all. A dimension
-/// that is not a sum names nothing, which leaves the number the number it is.
-std::optional<Expr> Symbolizer::namedPart(const Expr &composed,
-                                          int64_t observed) {
-  SmallVector<Expr, 3> parts;
-  for (auto [name, coefficient] : composed.terms)
-    parts.push_back(arithmetic.scale(shape_expr::symbol(name), coefficient));
-  if (composed.offset != 0)
-    parts.push_back(constant(composed.offset));
-  if (parts.size() < 2)
-    return std::nullopt;
-
-  std::optional<Expr> named;
-  unsigned matches = 0;
-  for (const Expr &part : parts) {
-    if (at(part) != observed)
-      continue;
-    ++matches;
-    named = part;
-  }
-  if (arithmetic.hasFailure() || matches != 1)
-    return std::nullopt;
-  return named;
-}
-
-std::optional<Walk> Symbolizer::recoverWalk(const Shape &sourceExtents,
-                                            const Shape &sourceStrides,
-                                            ArrayRef<int64_t> extents,
-                                            ArrayRef<int64_t> strides,
-                                            BlockLayout layout) {
-  // A view walks its source; the stride says which dimension of it. Reading the
-  // walk this way rather than by cumulative element count is what lets a view
-  // of part of its source be read at all, and it is also the only sound
-  // reading when the source is not contiguous -- where a linear index says
-  // nothing about which bytes a dimension reaches.
-  Walk walk;
-  // A view of nothing addresses no bytes, so its strides say nothing about
-  // how it would walk them. Its extents are the numbers they are: an empty
-  // dimension is empty at every request, not a request size that happened to
-  // be zero.
-  if (llvm::is_contained(extents, 0)) {
-    for (unsigned dimension = 0; dimension < kGgmlRank; ++dimension) {
-      walk.extents.push_back(constant(extents[dimension]));
-      walk.strides.push_back(constant(strides[dimension]));
-    }
-    return walk;
-  }
-
-  // The source dimension a run of split dimensions is cutting, when it is a
-  // sum of parts, and how many elements the dimensions of the run below the
-  // current one hold.
-  std::optional<unsigned> splitSource;
-  int64_t splitBelow = 0;
-
-  for (unsigned dimension = 0; dimension < kGgmlRank; ++dimension) {
-    const int64_t extent = extents[dimension];
-    const int64_t stride = strides[dimension];
-
-    // A dimension that steps by nothing repeats what is under it (Pixtral's
-    // merger views one patch as its im2col kernel so): as many times as the
-    // caller said, whatever the source.
-    if (stride == 0) {
-      walk.extents.push_back(constant(extent));
-      walk.strides.push_back(constant(0));
-      splitSource.reset();
-      continue;
-    }
-
-    // Every source dimension this one could be stepping along. More than one
-    // whenever the source has a degenerate dimension, whose stride repeats its
-    // neighbour's.
-    SmallVector<unsigned, 2> candidates;
-    for (unsigned source = 0; source < kGgmlRank; ++source) {
-      if (at(sourceStrides[source]) == stride)
-        candidates.push_back(source);
-    }
-    if (arithmetic.hasFailure())
-      return std::nullopt;
-
-    const auto disagree = [&](llvm::function_ref<const Expr &(unsigned)> of) {
-      return llvm::any_of(candidates, [&](unsigned source) {
-        return !(of(source).hasSameTerms(of(candidates.front())) &&
-                 of(source).offset == of(candidates.front()).offset);
-      });
-    };
-
-    if (candidates.empty()) {
-      // A dimension that steps by none of the source's strides was cut inside
-      // one of them, which a view does when it splits a source dimension in
-      // two. It steps by as far as everything under it reaches.
-      if (dimension == 0) {
-        arithmetic.unresolved("the innermost dimension steps by " +
-                              Twine(stride) +
-                              " bytes, which is none of the source's strides");
-        return std::nullopt;
-      }
-      // Whole steps of what is under it: the dimensions below fit inside one
-      // step, so this one walks chunks of a source dimension. A step of
-      // exactly that span is a split; a larger one is a split that also
-      // leaves part of each chunk behind, which a view is equally free to do.
-      // Over the innermost dimension of a block-encoded walk that is its
-      // blocks, not its elements, times the block's bytes.
-      Expr below =
-          dimension == 1 && layout.blockElements > 1
-              ? arithmetic.scale(
-                    arithmetic.divide(walk.extents[0], layout.blockElements),
-                    layout.typeSize)
-              : arithmetic.multiply(walk.strides[dimension - 1],
-                                    walk.extents[dimension - 1]);
-      // A dimension of one element steps nowhere, and where what is under it
-      // spans no affine expression - a mask's rows, as wide as the cache and
-      // as tall as the rows a step returns - its stride is left free, as the
-      // mask's own past its two extents are: its neighbour's.
-      if (extent == 1 && arithmetic.hasFailure()) {
-        arithmetic.clearFailure();
-        walk.extents.push_back(constant(1));
-        walk.strides.push_back(walk.strides[dimension - 1]);
-        splitSource.reset();
-        continue;
-      }
-      const int64_t span = at(below);
-      if (arithmetic.hasFailure() || span <= 0 || stride % span != 0) {
-        arithmetic.unresolved(
-            "dimension " + Twine(dimension) + " steps by " + Twine(stride) +
-            " bytes, which is neither one of the source's strides nor whole "
-            "steps of the dimensions under it");
-        return std::nullopt;
-      }
-      walk.strides.push_back(
-          stride == span ? below : arithmetic.scale(below, stride / span));
-      // Splitting a source dimension that holds several parts end to end --
-      // a scan's outputs ahead of its state, say -- reaches the end of one
-      // part when the run so far holds exactly that part's elements. That
-      // part is whatever it is a multiple of, so this dimension is the part
-      // over what is under it: one part of exactly this size and no other.
-      std::optional<Expr> part;
-      if (splitSource && stride == span && splitBelow > 0 &&
-          extent <= std::numeric_limits<int64_t>::max() / splitBelow) {
-        part = namedPart(sourceExtents[*splitSource], splitBelow * extent);
-        if (arithmetic.hasFailure())
-          return std::nullopt;
-        if (part && (isConstant(*part) || part->offset % splitBelow != 0 ||
-                     llvm::any_of(part->terms, [&](const auto &term) {
-                       return term.second % splitBelow != 0;
-                     })))
-          part.reset();
-      }
-      if (part) {
-        walk.extents.push_back(arithmetic.divide(*part, splitBelow));
-        splitSource.reset();
-      } else {
-        walk.extents.push_back(constant(extent));
-        if (splitSource && extent > 0 &&
-            splitBelow <= std::numeric_limits<int64_t>::max() / extent)
-          splitBelow *= extent;
-        else
-          splitSource.reset();
-      }
-      continue;
-    }
-    splitSource.reset();
-    if (disagree([&](unsigned source) -> const Expr & {
-          return sourceStrides[source];
-        })) {
-      arithmetic.unresolved("dimension " + Twine(dimension) +
-                            " steps by a stride several source dimensions "
-                            "spell differently");
-      return std::nullopt;
-    }
-    walk.strides.push_back(sourceStrides[candidates.front()]);
-
-    // Spanning the whole of a source dimension is what makes this dimension
-    // that dimension, symbol and all. Spanning less of it is a slice, and how
-    // far a slice reaches is a number the caller chose.
-    SmallVector<unsigned, 2> whole;
-    for (unsigned source : candidates) {
-      if (at(sourceExtents[source]) == extent)
-        whole.push_back(source);
-    }
-    if (arithmetic.hasFailure())
-      return std::nullopt;
-    if (whole.empty()) {
-      // A source dimension that is a sum holds several things end to end --
-      // an operation that hands back its output and its new state in one
-      // buffer makes one -- and a view of it takes one of them. Which one is
-      // the one whose size this reaches, and only when exactly one does:
-      // two parts that happen to be the same size at this request are no
-      // evidence at all. Anything else is a slice, and how far a slice
-      // reaches is a number the caller chose.
-      std::optional<Expr> part;
-      if (!disagree([&](unsigned source) -> const Expr & {
-            return sourceExtents[source];
-          })) {
-        part = namedPart(sourceExtents[candidates.front()], extent);
-        if (arithmetic.hasFailure())
-          return std::nullopt;
-      }
-      // A walk on through the dimensions above, which lie end to end, that
-      // stops short of their end by less than one step of this one: the
-      // whole of them but that tail (Pixtral's rows of blocks, each with a
-      // break after it, but the last). Only the outermost dimension of the
-      // view may walk so.
-      if (!part && llvm::all_of(llvm::drop_begin(extents, dimension + 1),
-                                [](int64_t e) { return e == 1; })) {
-        const unsigned first = candidates.front();
-        Expr reach = sourceExtents[first];
-        for (unsigned above = first + 1; above < kGgmlRank; ++above) {
-          if (isConstant(sourceExtents[above]) &&
-              sourceExtents[above].offset == 1)
-            continue;
-          Expr step = arithmetic.multiply(sourceStrides[above - 1],
-                                          sourceExtents[above - 1]);
-          if (arithmetic.hasFailure() ||
-              !step.hasSameTerms(sourceStrides[above]) ||
-              step.offset != sourceStrides[above].offset) {
-            arithmetic.clearFailure();
-            break;
-          }
-          reach = arithmetic.multiply(reach, sourceExtents[above]);
-          if (arithmetic.hasFailure()) {
-            arithmetic.clearFailure();
-            break;
-          }
-          const int64_t whole = at(reach);
-          const int64_t short_ = whole - extent;
-          if (!isConstant(reach) && short_ > 0 &&
-              short_ < at(sourceExtents[first])) {
-            part = reach;
-            part->offset -= short_;
-            break;
-          }
-        }
-        if (arithmetic.hasFailure())
-          return std::nullopt;
-      }
-      // Inferring, a dimension that runs over several whole source
-      // dimensions lying end to end ([128, 8] read as 1024: a head's width
-      // times the heads) holds their product: the guesses in them multiply
-      // to this number.
-      if (!part && inferring) {
-        const unsigned first = candidates.front();
-        int64_t covered = at(sourceExtents[first]);
-        for (unsigned last = first + 1; last < kGgmlRank && covered < extent;
-             ++last) {
-          if (at(sourceStrides[last]) !=
-              at(sourceStrides[last - 1]) * at(sourceExtents[last - 1]))
-            break;
-          covered *= at(sourceExtents[last]);
-          if (covered == extent) {
-            const Expr whole = constant(extent);
-            equateProducts(
-                ArrayRef<Expr>(sourceExtents).slice(first, last - first + 1),
-                ArrayRef<Expr>(whole));
-            break;
-          }
-        }
-        if (arithmetic.hasFailure())
-          return std::nullopt;
-      }
-      walk.extents.push_back(part ? *part : constant(extent));
-      // A slice of a summed dimension that is not itself one part may be the
-      // innermost cut of a run that is.
-      if (!part && !isConstant(sourceExtents[candidates.front()])) {
-        splitSource = candidates.front();
-        splitBelow = extent;
-      }
-      continue;
-    }
-    candidates = whole;
-    if (disagree([&](unsigned source) -> const Expr & {
-          return sourceExtents[source];
-        })) {
-      arithmetic.unresolved("dimension " + Twine(dimension) +
-                            " spans several source dimensions that are not "
-                            "the same extent");
-      return std::nullopt;
-    }
-    // A capture where the symbol happens to equal one carries no evidence:
-    // a constant one spans it just as well.
-    if (extent == 1 && !isConstant(sourceExtents[candidates.front()])) {
-      arithmetic.unresolved(
-          "dimension " + Twine(dimension) +
-          " is degenerate in this capture; a symbol whose value is one is "
-          "indistinguishable from a constant");
-      return std::nullopt;
-    }
-    walk.extents.push_back(sourceExtents[candidates.front()]);
-  }
-  return walk;
-}
-
-void Symbolizer::collectConstraints() {
-  /// Turns one operation's slot-to-slot requirement into a value-to-value one.
-  class Recorder final : public ShapeConstraints {
-  public:
-    Recorder(
-        Operation *op, ArrayRef<int64_t> slots,
-        DenseMap<Value, std::array<std::optional<std::pair<Value, unsigned>>,
-                                   kGgmlRank>> &requirements)
-        : op(op), slots(slots), requirements(requirements) {}
-
-    void equate(int64_t slot, unsigned dimension, int64_t otherSlot,
-                unsigned otherDimension) override {
-      Value constrained = at(slot);
-      Value reference = at(otherSlot);
-      if (!constrained || !reference || dimension >= kGgmlRank ||
-          otherDimension >= kGgmlRank) {
-        return;
-      }
-      // The first requirement wins. Two consumers requiring different things
-      // of the same value is a graph GGML would already have refused.
-      auto &entry = requirements[constrained][dimension];
-      if (!entry)
-        entry = std::make_pair(reference, otherDimension);
-    }
-
-  private:
-    Value at(int64_t slot) const {
-      for (auto [index, filled] : llvm::enumerate(slots)) {
-        if (filled == slot)
-          return op->getOperand(index);
-      }
-      return {};
-    }
-
-    Operation *op;
-    ArrayRef<int64_t> slots;
-    DenseMap<Value,
-             std::array<std::optional<std::pair<Value, unsigned>>, kGgmlRank>>
-        &requirements;
-  };
-
-  function.walk([&](GgmlShapeRule rule) {
-    Operation *op = rule.getOperation();
-    std::optional<SmallVector<int64_t>> slots = operandSlots(op);
-    if (!slots)
-      return;
-    Recorder recorder(op, *slots, requiredExtents);
-    rule.constrainOperands(recorder);
-  });
-}
-
-/// Whether `op` gives its result the extents of the operand in slot zero, so
-/// that whatever a consumer requires of the result it requires of that
-/// operand too.
-static bool keepsFirstOperandExtents(Operation *op) {
-  return isa<AddOp, MulOp, RmsNormOp>(op);
-}
-
-std::optional<Expr> Symbolizer::requiredExtent(Value value, unsigned dimension,
-                                               unsigned depth) const {
-  if (dimension >= kGgmlRank)
-    return std::nullopt;
-  auto entry = requiredExtents.find(value);
-  if (entry != requiredExtents.end() && entry->second[dimension]) {
-    const std::pair<Value, unsigned> &requirement = *entry->second[dimension];
-    // A requirement not derived yet may be by a later round; another use may
-    // say now.
-    auto source = derived.find(requirement.first);
-    if (source != derived.end())
-      return source->second.shape[requirement.second];
-  }
-  // A chain of shape-keeping operations is bounded so that a long one is not
-  // taken as evidence on its own.
-  if (depth >= 4)
-    return std::nullopt;
-  for (OpOperand &use : value.getUses()) {
-    Operation *user = use.getOwner();
-    if (use.getOperandNumber() != 0 || user->getNumResults() != 1 ||
-        !keepsFirstOperandExtents(user))
-      continue;
-    if (std::optional<Expr> extent =
-            requiredExtent(user->getResult(0), dimension, depth + 1))
-      return extent;
-  }
-  return std::nullopt;
-}
-
-LogicalResult Symbolizer::place(BlockArgument argument, Shape &shape,
-                                ArrayRef<int64_t> observed, unsigned dimension,
-                                StringRef name, int64_t perToken,
-                                int64_t bias) {
-  const int64_t value = (observed[dimension] - bias) / perToken;
-  auto existing = captured.find(name);
-  if (existing != captured.end() && existing->second != value) {
-    return function.emitOpError()
-           << "runtime inputs disagree on '" << name
-           << "': " << existing->second << " and " << value << " (argument "
-           << argument.getArgNumber() << ")";
-  }
-  captured[name] = value;
-  shape[dimension] = arithmetic.add(
-      perToken == 1 ? symbol(name) : arithmetic.scale(symbol(name), perToken),
-      constant(bias));
-  return success();
-}
-
-LogicalResult Symbolizer::seed() {
-  Block &entry = function.getBody().front();
-
-  // Runtime inputs are where a request size enters the graph, so they are both
-  // the seeds and the only evidence of what each symbol was worth.
-  for (BlockArgument argument : entry.getArguments()) {
-    std::optional<SmallVector<int64_t, 4>> observed =
-        getObservedExtents(argument);
-    if (!observed) {
-      // Arguments the GGML frontend did not describe, such as an inserted
-      // context handle, carry no extents to symbolize.
-      continue;
-    }
-
-    Shape shape;
-    for (int64_t extent : *observed)
-      shape.push_back(constant(extent));
-
-    // The symbols the module says enter here.
-    if (auto source = function.getArgAttrOfType<StringAttr>(
-            argument.getArgNumber(), "ggml.source_name")) {
-      for (const DeclaredSeed &declaredSeed : declaredSeeds) {
-        if (declaredSeed.input != source.getValue() ||
-            declaredSeed.dimension == kOffsetDimension)
-          continue;
-        if (((*observed)[declaredSeed.dimension] - declaredSeed.bias) %
-                declaredSeed.scale !=
-            0)
-          return function.emitOpError()
-                 << "input '" << source.getValue() << "' holds "
-                 << (*observed)[declaredSeed.dimension] << " at dimension "
-                 << declaredSeed.dimension << ", not a multiple of "
-                 << declaredSeed.scale << " " << declaredSeed.name;
-        if (failed(place(argument, shape, *observed, declaredSeed.dimension,
-                         declaredSeed.name, declaredSeed.scale,
-                         declaredSeed.bias)))
-          return failure();
-      }
-    }
-    // A copy the scheduler made of a permuted view keeps the view's layout
-    // (`ggml_dup_tensor_layout`): dense, in another order.
-    std::optional<Shape> strides = permutedDenseStrides(argument, shape);
-    if (failed(record(argument, std::move(shape), std::move(strides))))
-      return failure();
-  }
-
-  // A product is worth its factors' product, whether or not an input carries
-  // it, and one seen on its own must agree. A factor no input carries is
-  // what the product seen leaves of the other (a sequence's tokens: the
-  // step's over its sequences).
-  for (const auto &[product, a, b] : declaredProducts) {
-    std::optional<int64_t> left = lookupSymbol(a), right = lookupSymbol(b);
-    const std::optional<int64_t> whole = lookupSymbol(product);
-    for (auto [known, unknown, name] :
-         {std::tuple{left, &right, b}, std::tuple{right, &left, a}})
-      if (known && !*unknown && whole && *known > 0 && *whole % *known == 0) {
-        *unknown = *whole / *known;
-        captured[name] = **unknown;
-      }
-    if (!left || !right)
-      return function.emitOpError()
-             << "no runtime input carries '" << (left ? b : a)
-             << "', a factor of '" << product << "'";
-    if (std::optional<int64_t> seen = lookupSymbol(product);
-        seen && *seen != *left * *right)
-      return function.emitOpError() << "'" << product << "' was " << *seen
-                                    << ", its factors make " << *left * *right;
-    captured[product] = *left * *right;
-  }
-
-  // A graph the request does not reach has nothing to symbolize, and says so
-  // by declaring no symbols; every extent in it is already the number it is.
-  // A graph that declares one and never places it is the contradiction.
-  if (captured.empty() && (!declaresSymbols || !declared.empty())) {
-    return function.emitOpError()
-           << "no runtime input declares a request-dependent extent; nothing "
-              "to symbolize";
-  }
-
-  return success();
-}
-
-LogicalResult Symbolizer::run() {
-  // The module says which dimensions a request varies (`ggml.symbols`), and
-  // at which runtime inputs each enters.
-  if (auto module = function->getParentOfType<ModuleOp>()) {
-    inferring = module->hasAttr("ggml.infer_symbols");
-    if (auto symbols = module->getAttrOfType<ArrayAttr>("ggml.symbols")) {
-      declaresSymbols = true;
-      for (Attribute entry : symbols) {
-        auto described = dyn_cast<DictionaryAttr>(entry);
-        auto name =
-            described ? described.getAs<StringAttr>("name") : StringAttr();
-        if (!name || name.getValue().empty())
-          return function.emitOpError("a declared symbol has no name");
-        declared[name.getValue()] = true;
-        if (auto factors = described.getAs<ArrayAttr>("product")) {
-          auto a = factors.size() == 2 ? dyn_cast<StringAttr>(factors[0])
-                                       : StringAttr();
-          auto b = factors.size() == 2 ? dyn_cast<StringAttr>(factors[1])
-                                       : StringAttr();
-          if (!a || !b)
-            return function.emitOpError("symbol '")
-                   << name.getValue() << "' is a product of two named symbols";
-          arithmetic.declareProduct(name.getValue(), a.getValue(),
-                                    b.getValue());
-          declaredProducts.push_back(
-              {name.getValue(), a.getValue(), b.getValue()});
-        }
-        // Where it enters: `input` (at `dimension`, `scale` times it), and
-        // any more such places in `inputs`.
-        SmallVector<DictionaryAttr> places{described};
-        if (auto more = described.getAs<ArrayAttr>("inputs"))
-          for (Attribute place : more) {
-            auto dictionary = dyn_cast<DictionaryAttr>(place);
-            if (!dictionary || !dictionary.getAs<StringAttr>("input"))
-              return function.emitOpError("symbol '")
-                     << name.getValue()
-                     << "' lists an input it enters at without a name";
-            places.push_back(dictionary);
-          }
-        for (DictionaryAttr place : places) {
-          auto input = place.getAs<StringAttr>("input");
-          if (!input)
-            continue;
-          auto dimension = place.getAs<IntegerAttr>("dimension");
-          auto scale = place.getAs<IntegerAttr>("scale");
-          auto bias = place.getAs<IntegerAttr>("offset");
-          if (!dimension || dimension.getInt() < 0 ||
-              dimension.getInt() > kOffsetDimension ||
-              (scale && scale.getInt() <= 0))
-            return function.emitOpError("symbol '")
-                   << name.getValue()
-                   << "' enters at a dimension and a positive scale";
-          declaredSeeds.push_back({input.getValue(),
-                                   static_cast<unsigned>(dimension.getInt()),
-                                   scale ? scale.getInt() : 1, name.getValue(),
-                                   bias ? bias.getInt() : 0});
-        }
-      }
-    }
-  }
-
-  if (failed(seed()))
-    return failure();
-
-  // What each operation requires of its operands, before anything is derived:
-  // the requirement is structural, and the extent it points at is derived by
-  // the time the operation that needs it is reached.
-  collectConstraints();
-
-  // Operations are emitted in execution order, so one pass in IR order sees
-  // every operand already derived. The parameters `seed` already handled are
-  // skipped by being derived; every other GGML operation has a rule or fails.
-  //
-  // An operation whose rule needs an extent derived later is left for the
-  // next pass, quietly, for as long as each pass derives something; the last
-  // pass is the one that says what failed.
-  bool deferFailures = true;
-  WalkResult walked = WalkResult::advance();
-  while (true) {
-    bool progressed = false;
-    bool pending = false;
-    std::optional<ScopedDiagnosticHandler> suppressDiagnostics;
-    if (deferFailures)
-      suppressDiagnostics.emplace(function.getContext(),
-                                  [](Diagnostic &) { return success(); });
-    walked = function.walk([&](Operation *op) {
-      if (!isa_and_nonnull<GgmlDialect>(op->getDialect()))
-        return WalkResult::advance();
-      if (op->getNumResults() == 1 && derived.count(op->getResult(0)))
-        return WalkResult::advance();
-      if (deferFailures && llvm::any_of(op->getOperands(), [&](Value operand) {
-            return !derived.count(operand);
-          })) {
-        pending = true;
-        return WalkResult::advance();
-      }
-      if (failed(deriveNode(op))) {
-        if (!deferFailures)
-          return WalkResult::interrupt();
-        pending = true;
-        return WalkResult::advance();
-      }
-      progressed = true;
-      return WalkResult::advance();
-    });
-    if (!pending || walked.wasInterrupted())
-      break;
-    if (!progressed)
-      deferFailures = false;
-  }
-  if (walked.wasInterrupted())
-    return failure();
-
-  if (inferring) {
-    writeInferred();
-    return success();
-  }
-  if (failed(deriveStorage()) || failed(verify()))
-    return failure();
-  writeBack();
-  return success();
-}
-
-StringRef Symbolizer::rootOf(StringRef name) const {
-  for (auto joined = parentGuess.find(name); joined != parentGuess.end();
-       joined = parentGuess.find(name))
-    name = joined->second;
-  return name;
-}
-
-Expr Symbolizer::resolve(const Expr &expression) const {
-  Arithmetic local;
-  SmallVector<std::pair<StringRef, int64_t>, 4> terms;
-  int64_t offset = expression.offset;
-  for (auto [name, coefficient] : expression.terms) {
-    const StringRef root = rootOf(name);
-    auto fixed = fixedValue.find(root);
-    if (fixed == fixedValue.end()) {
-      terms.emplace_back(root, coefficient);
-      continue;
-    }
-    int64_t scaled = 0;
-    if (llvm::MulOverflow(coefficient, fixed->second, scaled) ||
-        llvm::AddOverflow(offset, scaled, offset))
-      return expression;
-  }
-  Expr resolved = local.normalize(terms, offset);
-  return local.hasFailure() ? expression : resolved;
-}
-
-Shape Symbolizer::resolve(ArrayRef<Expr> shape) const {
-  Shape resolved;
-  for (const Expr &extent : shape)
-    resolved.push_back(resolve(extent));
-  return resolved;
-}
-
-void Symbolizer::resolve(Derived &description) const {
-  description.shape = resolve(description.shape);
-  description.strides = resolve(description.strides);
-  description.storageOffset = resolve(description.storageOffset);
-}
-
-void Symbolizer::equate(const Expr &left, const Expr &right) {
-  // What is learnt holds at the capture's sizes; at other sizes it holds
-  // when the guesses keep to it, which the guard checks. Anything but one
-  // guess or two alike (a guess and a number, a guess and a guess) says
-  // nothing that holds at other sizes, and nothing is learnt.
-  Arithmetic local;
-  const Expr difference =
-      local.add(resolve(left), local.scale(resolve(right), -1));
-  const int64_t value = local.evaluate(
-      difference, [&](StringRef name) { return lookupSymbol(name); });
-  if (local.hasFailure() || value != 0)
-    return;
-  if (difference.terms.size() == 1) {
-    auto [name, coefficient] = difference.terms.front();
-    if (difference.offset % coefficient != 0)
-      return;
-    fixedValue[name] = -difference.offset / coefficient;
-    ++inferredCount;
-  } else if (difference.terms.size() == 2 && difference.offset == 0 &&
-             difference.terms[0].second == -difference.terms[1].second) {
-    parentGuess[difference.terms[0].first] = difference.terms[1].first;
-    ++inferredCount;
-  }
-}
-
-void Symbolizer::equateProducts(ArrayRef<Expr> left, ArrayRef<Expr> right) {
-  const Shape resolvedLeft = resolve(left), resolvedRight = resolve(right);
-  Arithmetic local;
-  const Expr l = local.product(resolvedLeft);
-  const Expr r = local.product(resolvedRight);
-  if (!local.hasFailure()) {
-    equate(l, r);
-    return;
-  }
-  // Guesses whose product is a number (a head's width times the heads, the
-  // width of a projection) can vary only together and inversely, as no size
-  // a request varies does: each is fixed at what the capture saw.
-  const auto constant = [](ArrayRef<Expr> side) {
-    return llvm::all_of(side, [](const Expr &e) { return isConstant(e); });
-  };
-  if (constant(resolvedLeft))
-    for (const Expr &extent : resolvedRight)
-      fix(extent);
-  else if (constant(resolvedRight))
-    for (const Expr &extent : resolvedLeft)
-      fix(extent);
-}
-
-void Symbolizer::fix(const Expr &expression) {
-  for (auto [name, coefficient] : resolve(expression).terms)
-    if (std::optional<int64_t> value = lookupSymbol(name)) {
-      fixedValue[name] = *value;
-      ++inferredCount;
-    }
-}
-
-void Symbolizer::writeInferred() {
-  Builder builder(function.getContext());
-  SmallVector<NamedAttribute> inferredClasses;
-  for (const auto &entry : declared) {
-    const StringRef root = rootOf(entry.getKey());
-    auto fixed = fixedValue.find(root);
-    inferredClasses.push_back(builder.getNamedAttr(
-        entry.getKey(),
-        fixed != fixedValue.end()
-            ? Attribute(builder.getI64IntegerAttr(fixed->second))
-            : Attribute(builder.getStringAttr(root))));
-  }
-  if (auto module = function->getParentOfType<ModuleOp>())
-    module->setAttr("ggml.inferred",
-                    builder.getDictionaryAttr(inferredClasses));
-}
-
-LogicalResult Symbolizer::deriveNode(Operation *op) {
-  if (op->getNumResults() != 1)
-    return op->emitOpError() << "expects exactly one result to derive";
-  Value result = op->getResult(0);
-
-  std::optional<SmallVector<int64_t>> slots = operandSlots(op);
-  if (!slots)
-    return op->emitOpError() << "has no operand segment sizes to read";
-
-  DenseMap<int64_t, const Derived *> operands;
-  for (auto [index, operand] : llvm::enumerate(op->getOperands())) {
-    auto entry = derived.find(operand);
-    if (entry == derived.end()) {
-      return op->emitOpError() << "cannot derive its result: operand " << index
-                               << " has no derived shape";
-    }
-    operands[(*slots)[index]] = &entry->second;
-  }
-
-  std::optional<SmallVector<int64_t, 4>> observed = getObservedExtents(result);
-  std::optional<SmallVector<int64_t, 4>> observedStrides =
-      getObservedStrides(result);
-  if (!observed || !observedStrides)
-    return op->emitOpError() << "requires a rank-4 `ggml.ne` and `ggml.nb`";
-
-  if (inferring) {
-    // What the operation requires of its operands, learnt before its result
-    // is derived from them.
-    class Requirements final : public ShapeConstraints {
-    public:
-      void equate(int64_t slot, unsigned dimension, int64_t otherSlot,
-                  unsigned otherDimension) override {
-        pairs.push_back({slot, dimension, otherSlot, otherDimension});
-      }
-      SmallVector<std::tuple<int64_t, unsigned, int64_t, unsigned>> pairs;
-    } requirements;
-    for (Value operand : op->getOperands())
-      resolve(derived.find(operand)->second);
-    if (auto rule = dyn_cast<GgmlShapeRule>(op))
-      rule.constrainOperands(requirements);
-    for (auto [slot, dimension, otherSlot, otherDimension] :
-         requirements.pairs) {
-      auto a = operands.find(slot), b = operands.find(otherSlot);
-      if (a == operands.end() || b == operands.end() ||
-          dimension >= kGgmlRank || otherDimension >= kGgmlRank)
-        continue;
-      equate(a->second->shape[dimension], b->second->shape[otherDimension]);
-    }
-    for (Value operand : op->getOperands())
-      resolve(derived.find(operand)->second);
-  }
-  // What cannot be derived, inferring, is what the capture saw, and what it
-  // was derived from is fixed there.
-  const auto useObservedExtents = [&]() {
-    arithmetic.clearFailure();
-    for (Value operand : op->getOperands())
-      for (const Expr &extent : derived.find(operand)->second.shape)
-        fix(extent);
-    Shape shape, strides;
-    for (unsigned dimension = 0; dimension < kGgmlRank; ++dimension) {
-      shape.push_back(constant((*observed)[dimension]));
-      strides.push_back(constant((*observedStrides)[dimension]));
-    }
-    return record(result, std::move(shape), std::move(strides));
-  };
-
-  // What the rule may read and what it produces. The pass decides where a
-  // request size enters the graph; the operation decides what it does with it.
-  class Derivation final : public ShapeDerivation {
-  public:
-    Derivation(Symbolizer &owner, const DenseMap<int64_t, const Derived *> &by,
-               ArrayRef<int64_t> observed, ArrayRef<int64_t> observedStrides,
-               BlockLayout layout)
-        : owner(owner), operands(by), observed(observed),
-          observedStrides(observedStrides), layout(layout) {}
-
-    const Shape &operandShape(int64_t slot) const override {
-      static const Shape empty;
-      auto entry = operands.find(slot);
-      return entry == operands.end() ? empty : entry->second->shape;
-    }
-    const Shape &operandStrides(int64_t slot) const override {
-      static const Shape empty;
-      auto entry = operands.find(slot);
-      return entry == operands.end() ? empty : entry->second->strides;
-    }
-    bool hasOperand(int64_t slot) const override {
-      return operands.count(slot) != 0;
-    }
-    ArrayRef<int64_t> observedResultExtents() const override {
-      return observed;
-    }
-    ArrayRef<int64_t> observedResultStrides() const override {
-      return observedStrides;
-    }
-    std::optional<Shape> relayout(const Shape &source,
-                                  ArrayRef<int64_t> extents) override {
-      return owner.relayout(source, extents);
-    }
-    std::optional<Walk> recoverWalk(const Shape &sourceExtents,
-                                    const Shape &sourceStrides,
-                                    ArrayRef<int64_t> extents,
-                                    ArrayRef<int64_t> strides) override {
-      return owner.recoverWalk(sourceExtents, sourceStrides, extents, strides,
-                               layout);
-    }
-    Arithmetic &arithmetic() override { return owner.arithmetic; }
-    void setResultShape(Shape value) override { shape = std::move(value); }
-    void setResultStrides(Shape value) override { strides = std::move(value); }
-
-    Shape shape;
-    std::optional<Shape> strides;
-
-  private:
-    Symbolizer &owner;
-    const DenseMap<int64_t, const Derived *> &operands;
-    ArrayRef<int64_t> observed;
-    ArrayRef<int64_t> observedStrides;
-    BlockLayout layout;
-  };
-
-  arithmetic.clearFailure();
-  Derivation derivation(*this, operands, *observed, *observedStrides,
-                        getStorageLayout(result).value_or(BlockLayout{4, 1}));
-
-  // An operation with no rule is refused rather than left at whatever extents
-  // the capture observed.
-  auto rule = dyn_cast<GgmlShapeRule>(op);
-  if (!rule)
-    return op->emitOpError() << "has no shape rule";
-  if (failed(rule.deriveResultShape(derivation)))
-    return inferring ? useObservedExtents() : failure();
-  Shape shape = std::move(derivation.shape);
-  std::optional<Shape> strides = std::move(derivation.strides);
-
-  // A symbol the module declares at this value (a view a ggml backend's
-  // split takes, whose extents its caller chose) is its extent there.
-  bool declared = false;
-  if (auto source = op->getAttrOfType<StringAttr>("ggml.source_name")) {
-    for (const DeclaredSeed &seed : declaredSeeds) {
-      if (seed.input != source.getValue() || seed.dimension >= shape.size())
-        continue;
-      const int64_t value = (*observed)[seed.dimension];
-      if (value % seed.scale != 0)
-        return op->emitOpError()
-               << "holds " << value << " at dimension " << seed.dimension
-               << ", not a multiple of " << seed.scale << " " << seed.name;
-      auto existing = captured.find(seed.name);
-      if (existing == captured.end())
-        captured[seed.name] = value / seed.scale;
-      else if (existing->second != value / seed.scale)
-        return op->emitOpError()
-               << "holds " << value << " at dimension " << seed.dimension
-               << ", which is not " << seed.scale << " " << seed.name;
-      shape[seed.dimension] =
-          seed.scale == 1 ? symbol(seed.name)
-                          : arithmetic.scale(symbol(seed.name), seed.scale);
-      declared = true;
-    }
-  }
-  // Such a view of all its source holds, laid out as densely (a step's
-  // queries split into its sequences, each its tokens), is a reshape of it:
-  // each stride all that is below it, symbols and all.
-  if (declared && strides && isa<ViewOp>(op) && derivation.hasOperand(0)) {
-    const Shape &source = derivation.operandShape(0);
-    Expr elements = arithmetic.product(shape),
-         sourceElements = arithmetic.product(source);
-    bool dense = !arithmetic.hasFailure() &&
-                 elements.hasSameTerms(sourceElements) &&
-                 elements.offset == sourceElements.offset;
-    for (unsigned dimension = 1; dense && dimension < strides->size();
-         ++dimension)
-      dense = (*observedStrides)[dimension] ==
-              (*observedStrides)[dimension - 1] * (*observed)[dimension - 1];
-    arithmetic.clearFailure();
-    for (unsigned dimension = 1; dense && dimension < strides->size();
-         ++dimension) {
-      (*strides)[dimension] =
-          arithmetic.multiply((*strides)[dimension - 1], shape[dimension - 1]);
-      dense = !arithmetic.hasFailure();
-    }
-  }
-
-  if (arithmetic.hasFailure()) {
-    if (inferring)
-      return useObservedExtents();
-    return op->emitOpError()
-           << "cannot derive its extents: " << arithmetic.getFailure();
-  }
-  if (failed(record(result, std::move(shape), std::move(strides))))
-    return failure();
-  if (inferring)
-    resolve(derived.find(result)->second);
-  return success();
-}
-
-/// Where a view begins, as a byte address that carries whatever symbols its
-/// source's strides and extents carry.
-///
-/// The offset GGML records is a number, but it is the address of a coordinate
-/// in the source, and a coordinate into a dimension made of several parts may
-/// be the size of one of them -- which is how a step that keeps the tail of
-/// the last one begins at a place that moves with the request. So the address
-/// is decoded outermost first, each coordinate is asked what it names, and the
-/// address is rebuilt from what they said. Where nothing is named this
-/// rebuilds the number it started from, which is the answer for every view
-/// whose source is not composed.
-bool Symbolizer::endsInsideSource(Value view, const Expr &extent,
-                                  const Expr &start, int64_t stride) {
-  auto own = derived.find(view);
-  const std::optional<SmallVector<int64_t, kGgmlRank>> viewExtents =
-      getObservedExtents(view);
-  const std::optional<SmallVector<int64_t, kGgmlRank>> viewStrides =
-      getObservedStrides(view);
-  if (own == derived.end() || !viewExtents || !viewStrides)
-    return false;
-  std::optional<unsigned> along;
-  for (unsigned k = 0; k < kGgmlRank; ++k)
-    if ((*viewStrides)[k] == stride && ((*viewExtents)[k] != 1 || !along))
-      along = k;
-  // A view no dimension of which steps by the source's (the states a gated
-  // delta rule packs after its rows, read as heads): as many of the source's
-  // steps as its bytes fill, when it fills whole ones.
-  std::optional<Expr> span;
-  if (along) {
-    span = own->second.shape[*along];
-  } else {
-    // Dense: its last byte is its elements' count of its element's size.
-    int64_t bytes = (*viewStrides)[0];
-    int64_t elements = 1;
-    for (unsigned k = 0; k < kGgmlRank; ++k) {
-      bytes += ((*viewExtents)[k] - 1) * (*viewStrides)[k];
-      elements *= (*viewExtents)[k];
-    }
-    if (elements <= 0 || bytes != elements * (*viewStrides)[0] || stride <= 0 ||
-        bytes % stride != 0)
-      return false;
-    span = constant(bytes / stride);
-  }
-  // What is left past the view's end: no symbol taken away, nothing below
-  // zero.
-  Expr left = arithmetic.add(
-      extent, arithmetic.scale(arithmetic.add(start, *span), -1));
-  if (arithmetic.hasFailure()) {
-    arithmetic.clearFailure();
-    return false;
-  }
-  return left.offset >= 0 && llvm::all_of(left.terms, [](const auto &term) {
-           return term.second >= 0;
-         });
-}
-
-std::optional<Expr> Symbolizer::viewOrigin(Value view, int64_t byteOffset) {
-  // Where its builder said the view begins.
-  if (auto op = view.getDefiningOp())
-    if (auto source = op->getAttrOfType<StringAttr>("ggml.source_name"))
-      for (const DeclaredSeed &seed : declaredSeeds) {
-        if (seed.input != source.getValue() ||
-            seed.dimension != kOffsetDimension)
-          continue;
-        if ((byteOffset - seed.bias) % seed.scale != 0) {
-          arithmetic.unresolved("a view begins at byte " + Twine(byteOffset) +
-                                ", no multiple of " + Twine(seed.scale) + " " +
-                                seed.name);
-          return std::nullopt;
-        }
-        const int64_t value = (byteOffset - seed.bias) / seed.scale;
-        auto existing = captured.find(seed.name);
-        if (existing != captured.end() && existing->second != value) {
-          arithmetic.unresolved("views begin at " + Twine(value) + " and " +
-                                Twine(existing->second) + " " + seed.name);
-          return std::nullopt;
-        }
-        captured[seed.name] = value;
-        return arithmetic.add(arithmetic.scale(symbol(seed.name), seed.scale),
-                              constant(seed.bias));
-      }
-  auto description = derived.find(getStorageSource(view));
-  if (description == derived.end())
-    return constant(byteOffset);
-
-  const Shape &extents = description->second.shape;
-  const Shape &strides = description->second.strides;
-  // The view's own extents by the stride each steps by: where one walks a
-  // dimension of one request size to its end, the view is its tail (a
-  // decision head reads the hidden state of the step's last token). A sum
-  // of parts is namedPart's to read: which part's end is reached may be no
-  // evidence at all.
-  const std::optional<SmallVector<int64_t, kGgmlRank>> viewExtents =
-      getObservedExtents(view);
-  const std::optional<SmallVector<int64_t, kGgmlRank>> viewStrides =
-      getObservedStrides(view);
-  const auto tail = [&](unsigned dimension, int64_t stride,
-                        int64_t coordinate) -> std::optional<Expr> {
-    if (extents[dimension].terms.size() != 1 || !viewExtents || !viewStrides ||
-        coordinate <= 0)
-      return std::nullopt;
-    // How far the view reaches along it: several of its dimensions may step
-    // by the same stride (overlapping windows of a row), and a window's
-    // count may be a request size too.
-    auto own = derived.find(view);
-    std::optional<int64_t> spans;
-    Expr reach = constant(1);
-    for (unsigned k = 0; k < kGgmlRank; ++k)
-      if ((*viewStrides)[k] == stride) {
-        spans = spans.value_or(1) + (*viewExtents)[k] - 1;
-        const Expr extent = own != derived.end() ? own->second.shape[k]
-                                                 : constant((*viewExtents)[k]);
-        reach = arithmetic.add(reach, arithmetic.add(extent, constant(-1)));
-      }
-    if (!spans || coordinate + *spans != at(extents[dimension]))
-      return std::nullopt;
-    return arithmetic.add(extents[dimension], arithmetic.scale(reach, -1));
-  };
-  // The view's own extent along it a request size, reaching the end of a
-  // source of a fixed size (the last of a fixed number of snapshot slots, as
-  // many as the step's tokens): it begins that size before the end.
-  const auto ownTail = [&](unsigned dimension, int64_t stride,
-                           int64_t coordinate) -> std::optional<Expr> {
-    auto own = derived.find(view);
-    if (own == derived.end() || !viewExtents || !viewStrides ||
-        !isConstant(extents[dimension]))
-      return std::nullopt;
-    std::optional<unsigned> along;
-    for (unsigned k = 0; k < kGgmlRank; ++k)
-      if ((*viewStrides)[k] == stride && (*viewExtents)[k] != 1)
-        along = along ? kGgmlRank : k;
-    if (!along || *along == kGgmlRank || isConstant(own->second.shape[*along]))
-      return std::nullopt;
-    const Expr &length = own->second.shape[*along];
-    if (coordinate + at(length) != extents[dimension].offset)
-      return std::nullopt;
-    return arithmetic.add(extents[dimension], arithmetic.scale(length, -1));
-  };
-  Expr origin = constant(0);
-  int64_t remaining = byteOffset;
-  for (unsigned dimension = kGgmlRank; dimension-- > 0;) {
-    if (remaining == 0)
-      break;
-    const int64_t stride = at(strides[dimension]);
-    if (arithmetic.hasFailure())
-      return std::nullopt;
-    if (stride <= 0 || remaining < stride)
-      continue;
-    const int64_t coordinate = remaining / stride;
-    remaining -= coordinate * stride;
-    std::optional<Expr> named = namedPart(extents[dimension], coordinate);
-    if (arithmetic.hasFailure())
-      return std::nullopt;
-    // A part's size is where the view begins only if the view then ends
-    // inside the dimension at every size (a convolution tap's window of a
-    // sequence's tokens, two columns in, begins at 2 when there are two
-    // tokens too).
-    if (named && !endsInsideSource(view, extents[dimension], *named, stride))
-      named.reset();
-    if (!named)
-      named = tail(dimension, stride, coordinate);
-    if (!named)
-      named = ownTail(dimension, stride, coordinate);
-    origin = arithmetic.add(
-        origin, named ? arithmetic.multiply(strides[dimension], *named)
-                      : arithmetic.scale(strides[dimension], coordinate));
-  }
-  if (remaining != 0 || arithmetic.hasFailure()) {
-    arithmetic.unresolved("a view begins at byte " + Twine(byteOffset) +
-                          ", which is not a coordinate in its source");
-    return std::nullopt;
-  }
-  return origin;
-}
-
-LogicalResult Symbolizer::deriveStorage() {
-  // Storage identity is a property of the view chain, not of any operation: an
-  // offset accumulates along the chain from the root, and the span a value may
-  // address is whatever its root occupies.
-  DenseMap<Value, Expr> offsets;
-  SmallVector<Value> stack;
-
-  const auto offsetOf = [&](Value value) -> std::optional<Expr> {
-    stack.clear();
-    Value current = value;
-    // Walk to the root, then unwind, so a chain of any length costs no stack.
-    while (true) {
-      if (offsets.count(current))
-        break;
-      Value source = getStorageSource(current);
-      if (!source) {
-        offsets[current] = constant(0);
-        break;
-      }
-      if (llvm::is_contained(stack, current))
-        return std::nullopt; // A cycle in the chain.
-      stack.push_back(current);
-      current = source;
-    }
-    for (Value pending : llvm::reverse(stack)) {
-      Expr own = constant(0);
-      if (pending.getDefiningOp<ViewOp>()) {
-        // GGML measures every view of a chain from the chain's root, but the
-        // view's operand is the view it was made from: its own part is the
-        // difference, read in that operand's coordinates.
-        std::optional<int64_t> byteOffset = getStorageOffset(pending);
-        if (!byteOffset)
-          return std::nullopt;
-        Value source = getStorageSource(pending);
-        const int64_t sourceOffset = source.getDefiningOp<ViewOp>()
-                                         ? getStorageOffset(source).value_or(-1)
-                                         : getStorageOffset(source).value_or(0);
-        if (sourceOffset < 0 || sourceOffset > *byteOffset)
-          return std::nullopt;
-        std::optional<Expr> where =
-            viewOrigin(pending, *byteOffset - sourceOffset);
-        if (!where)
-          return std::nullopt;
-        own = *where;
-      }
-      offsets[pending] =
-          arithmetic.add(offsets[getStorageSource(pending)], own);
-    }
-    return offsets[value];
-  };
-
-  for (auto &[value, description] : derived) {
-    std::optional<Expr> offset = offsetOf(value);
-    if (!offset)
-      return reportOn(value) << "cannot resolve its position in its storage";
-    description.storageOffset = *offset;
-  }
-  return success();
-}
-
 LogicalResult Symbolizer::verify() {
   // Evaluating a derived expression at the capture's symbol values must
   // reproduce the observed extent exactly, so a wrong rule fails on the graph
   // that produced it.
   for (auto &[value, description] : derived) {
+    // (`finish` has made every stride and offset an expression.)
+    const Shape &strides = *description.strides;
     std::optional<SmallVector<int64_t, 4>> observedShape =
         getObservedExtents(value);
     std::optional<SmallVector<int64_t, 4>> observedStrides =
@@ -1811,7 +1757,7 @@ LogicalResult Symbolizer::verify() {
     for (unsigned dimension = 0; dimension < kGgmlRank; ++dimension) {
       arithmetic.clearFailure();
       const int64_t derivedExtent = at(description.shape[dimension]);
-      const int64_t derivedStride = at(description.strides[dimension]);
+      const int64_t derivedStride = at(strides[dimension]);
       if (arithmetic.hasFailure())
         return reportOn(value)
                << "cannot evaluate: " << arithmetic.getFailure();
@@ -1823,18 +1769,17 @@ LogicalResult Symbolizer::verify() {
       }
       // A trailing dimension of one element past two request-dependent
       // extents steps nowhere, and its dense stride is none to compare; nor
-      // is a view's that keeps its neighbour's for that reason (recoverWalk),
+      // is a view's that keeps its neighbour's for that reason,
       // nor an input's always of one element (a scheduler's copy of a view
       // keeps the view's strides there, and the code reads an input dense).
-      const bool free = (description.freeStrides & (1u << dimension)) ||
-                        (isa<BlockArgument>(value) && derivedExtent == 1 &&
-                         isConstant(description.shape[dimension])) ||
-                        (dimension > 0 && derivedExtent == 1 &&
-                         description.strides[dimension].hasSameTerms(
-                             description.strides[dimension - 1]) &&
-                         description.strides[dimension].offset ==
-                             description.strides[dimension - 1].offset &&
-                         !isConstant(description.strides[dimension]));
+      const bool free =
+          (description.freeStrides & (1u << dimension)) ||
+          (isa<BlockArgument>(value) && derivedExtent == 1 &&
+           isConstant(description.shape[dimension])) ||
+          (dimension > 0 && derivedExtent == 1 &&
+           strides[dimension].hasSameTerms(strides[dimension - 1]) &&
+           strides[dimension].offset == strides[dimension - 1].offset &&
+           !isConstant(strides[dimension]));
       if (!free && derivedStride != (*observedStrides)[dimension]) {
         return reportOn(value)
                << "derived stride " << derivedStride << " at dimension "
@@ -1845,7 +1790,7 @@ LogicalResult Symbolizer::verify() {
 
     if (std::optional<int64_t> observedOffset = getStorageOffset(value)) {
       arithmetic.clearFailure();
-      const int64_t offset = at(description.storageOffset);
+      const int64_t offset = at(*description.storageOffset);
       if (arithmetic.hasFailure())
         return reportOn(value)
                << "cannot evaluate: " << arithmetic.getFailure();
@@ -1882,8 +1827,8 @@ void Symbolizer::writeBack() {
       storage = was.getStorage();
     return withGgmlLayout(
         typed, LayoutAttr::get(context, toList(description.shape),
-                               toList(description.strides),
-                               toAttribute(context, description.storageOffset),
+                               toList(*description.strides),
+                               toAttribute(context, *description.storageOffset),
                                storage));
   };
 
@@ -1907,6 +1852,160 @@ void Symbolizer::writeBack() {
   results.assign(terminator.getOperandTypes().begin(),
                  terminator.getOperandTypes().end());
   function.setType(builder.getFunctionType(entry.getArgumentTypes(), results));
+}
+
+//===----------------------------------------------------------------------===//
+// The result
+//===----------------------------------------------------------------------===//
+
+LogicalResult Symbolizer::finish() {
+  // Every operation has a rule, and a round derived it.
+  WalkResult walked = function.walk([&](Operation *op) {
+    if (!isa_and_nonnull<GgmlDialect>(op->getDialect()) ||
+        op->getNumResults() != 1 || derived.count(op->getResult(0)))
+      return WalkResult::advance();
+    op->emitOpError() << "cannot derive its result: an operand has no derived "
+                         "shape";
+    return WalkResult::interrupt();
+  });
+  if (walked.wasInterrupted())
+    return failure();
+
+  for (auto &[value, description] : derived) {
+    for (Expr &extent : description.shape)
+      extent = solver->resolve(extent);
+    if (description.strides) {
+      for (Expr &stride : *description.strides)
+        stride = solver->resolve(stride);
+    } else if (inferring) {
+      // A layout no affine expression holds is the one the capture saw:
+      // strides say nothing of which extents are one size.
+      description.strides.emplace();
+      if (std::optional<SmallVector<int64_t, kGgmlRank>> observed =
+              getObservedStrides(value))
+        for (int64_t stride : *observed)
+          description.strides->push_back(constant(stride));
+    } else {
+      return reportOn(value)
+             << "cannot express its layout: two varying extents multiply";
+    }
+    if (description.storageOffset)
+      description.storageOffset = solver->resolve(*description.storageOffset);
+    else if (inferring)
+      description.storageOffset = constant(getStorageOffset(value).value_or(0));
+    else
+      return reportOn(value) << "cannot resolve its position in its storage";
+  }
+  return success();
+}
+
+void Symbolizer::writeInferred() {
+  Builder builder(function.getContext());
+  // Each guess's class - the guess it is one with - or its number. One the
+  // others make otherwise (one more than another) is a class of its own,
+  // which the next derivation makes what the others make again.
+  SmallVector<NamedAttribute> classes;
+  for (StringRef name : declaredOrder) {
+    if (!solver->isDeclared(name))
+      continue;
+    const Expr resolved = solver->resolve(symbol(name));
+    std::optional<std::pair<StringRef, int64_t>> term =
+        resolved.getSingleTerm();
+    Attribute described =
+        resolved.isConstant()
+            ? Attribute(builder.getI64IntegerAttr(resolved.offset))
+        : term && term->second == 1 && resolved.offset == 0
+            ? Attribute(builder.getStringAttr(term->first))
+            : Attribute(builder.getStringAttr(name));
+    classes.push_back(builder.getNamedAttr(name, described));
+  }
+  // Each class's least and greatest size at which every view lies inside its
+  // source: one coefficient's bound of a slack that must not be negative.
+  llvm::StringMap<std::pair<int64_t, int64_t>> ranges;
+  for (const AtLeast &bound : bounds) {
+    std::optional<Expr> big = solver->linearize(bound.big);
+    std::optional<Expr> small = solver->linearize(bound.small);
+    if (!big || !small)
+      continue;
+    Arithmetic local;
+    const Expr slack = local.add(*big, local.scale(*small, -1));
+    std::optional<std::pair<StringRef, int64_t>> term = slack.getSingleTerm();
+    if (local.hasFailure() || !term)
+      continue;
+    auto &range =
+        ranges
+            .try_emplace(term->first, std::numeric_limits<int64_t>::min(),
+                         std::numeric_limits<int64_t>::max())
+            .first->second;
+    if (term->second > 0)
+      range.first = std::max(
+          range.first, llvm::divideCeilSigned(-slack.offset, term->second));
+    else
+      range.second = std::min(
+          range.second, llvm::divideFloorSigned(slack.offset, -term->second));
+  }
+  SmallVector<NamedAttribute> rangeAttributes;
+  for (const auto &entry : ranges)
+    rangeAttributes.push_back(builder.getNamedAttr(
+        entry.getKey(), builder.getDenseI64ArrayAttr(
+                            {entry.second.first, entry.second.second})));
+  if (auto module = function->getParentOfType<ModuleOp>()) {
+    module->setAttr("ggml.inferred", builder.getDictionaryAttr(classes));
+    module->setAttr("ggml.inferred_bounds",
+                    builder.getDictionaryAttr(rangeAttributes));
+  }
+}
+
+LogicalResult Symbolizer::run() {
+  if (failed(readDeclarations()) || failed(learnSymbolValues()))
+    return failure();
+
+  // Each round derives everything from what is known and hands the solver
+  // what it meets. A round that teaches nothing ends with what nothing
+  // decides fixed at what the capture saw - views' starts at their source's
+  // beginning, then lengths, then the other starts, then products named as
+  // unknowns - and the next derives from that.
+  constexpr unsigned kRounds = 256;
+  for (unsigned round = 0;; ++round) {
+    if (round == kRounds)
+      return function.emitOpError() << "extents do not settle";
+    if (failed(deriveAll()))
+      return failure();
+    if (solver->takeChanged())
+      continue;
+    adoptStepTokens();
+    if (contradicted)
+      return contradicted->emitOpError()
+             << "cannot hold what the capture saw: " << contradiction;
+    if (solver->takeChanged())
+      continue;
+    if (solver->pin(Origin::Start, /*zeroOnly=*/true,
+                    /*undecidedOnly=*/false) ||
+        solver->pin(Origin::Extent, false, true) ||
+        solver->pin(Origin::Start, false, true) ||
+        solver->pin(Origin::Product, false, true)) {
+      (void)solver->takeChanged();
+      continue;
+    }
+    // Inferring, inputs whose product is a number vary only together, as no
+    // request does; and what a rule still cannot derive is derived at the
+    // sizes its operands had.
+    if (inferring &&
+        (solver->fixInputProducts() || (stuck && fixInputsOf(stuck)))) {
+      (void)solver->takeChanged();
+      continue;
+    }
+    if (!stuck)
+      break;
+    return stuck->emitOpError() << "cannot derive its extents: " << stuckReason;
+  }
+  if (failed(finish()) || failed(verify()))
+    return failure();
+  if (inferring)
+    writeInferred();
+  else
+    writeBack();
+  return success();
 }
 
 struct GgmlSymbolizeShapesPass
