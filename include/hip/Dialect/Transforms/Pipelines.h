@@ -104,9 +104,13 @@ void buildGgmlToHipPipeline(OpPassManager &pm,
 /// work between the two -- the rocMLIR path outlines kernels and compiles them
 /// there, which has to happen on tensor-level HIP IR before the tail
 /// bufferizes. \p handle, when non-null, inserts the hipDNN graph passes.
+/// \p readMemoryConstants lets compile-time folds read memory-address
+/// carriers; pass it only when the tail gets a FileSystem, the condition
+/// under which the producer's storage is live for the whole compile.
 void buildOnnxToHipPipelineHead(OpPassManager &pm,
                                 hipdnnHandle_t handle = nullptr,
-                                CompiledGraphMap output_graphs = {});
+                                CompiledGraphMap output_graphs = {},
+                                bool readMemoryConstants = false);
 
 /// Build the ONNX-to-HIP compilation pipeline.
 ///
