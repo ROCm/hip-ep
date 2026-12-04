@@ -34,10 +34,16 @@ namespace {
 ///      present unshared (= concat(past, this step)) - Whisper decoder
 ///      self-attn as onnxruntime-genai exports it. Lower to `hip.gqa` with
 ///      seqlens_k and the total length taken from the past's and the step's
-///      shapes, causal when `unidirectional`.
+///      shapes, causal when `unidirectional`. A rank-4 attention_bias is
+///      passed to hip.gqa.
 ///
-///   4. Everything else (8-input pre-surgery decoder self-attn, plain 3-input
-///      MHA, models with bias / mask / attention_bias, etc.) — keep the
+///   4. Self-attn with K/V the whole history [B, T, hidden], no past, and a
+///      rank-4 attention_bias carrying the mask (unidirectional = 0) - the
+///      decoders of onnxruntime-genai's DirectML-style builder. Lower to a
+///      bidirectional `hip.gqa` over all T keys.
+///
+///   5. Everything else (8-input pre-surgery decoder self-attn, plain 3-input
+///      MHA, models with bias / key_padding_mask, etc.) — keep the
 ///      existing `hip.multi_head_attention` lowering.  This preserves Llama
 ///      and gpt-oss behaviour and gives the unmodified Whisper self-attn form
 ///      a working (if slower) CPU-fallback path.
@@ -187,6 +193,20 @@ mlir::LogicalResult MultiHeadAttentionToHip::matchAndRewrite(
   // slot 8 at all).
   const bool noExtraInputs =
       !bias && !keyPaddingMask && !attentionBias && !cacheIndirection;
+  // hip.gqa adds a rank-4 [B|1, N|1, S, T] attention_bias of the query's
+  // element type to the scores; any other bias keeps the default lowering.
+  auto gqaBias = [&]() -> bool {
+    if (!attentionBias)
+      return false;
+    auto biasType =
+        mlir::dyn_cast<mlir::RankedTensorType>(attentionBias.getType());
+    auto queryType = mlir::dyn_cast<mlir::RankedTensorType>(query.getType());
+    return biasType && queryType && biasType.getRank() == 4 &&
+           biasType.getElementType() == queryType.getElementType();
+  };
+  const bool noExtraInputsButBias = !bias && !keyPaddingMask &&
+                                    !cacheIndirection &&
+                                    (!attentionBias || gqaBias());
   const bool hasFullSelfAttnTrio =
       key && value && pastKey && pastValue && pastSequenceLength;
 
@@ -237,8 +257,11 @@ mlir::LogicalResult MultiHeadAttentionToHip::matchAndRewrite(
   // and present unshared): K/V of this step [B, S, hidden], past [B, N, P,
   // head], present = concat(past, this step) [B, N, P + S, head], no
   // past_sequence_length. Lower to hip.gqa with seqlens_k = P + S - 1 and
-  // total P + S taken from the shapes, causal when unidirectional.
-  if (noExtraInputs && key && value && pastKey && pastValue &&
+  // total P + S taken from the shapes, causal when unidirectional. An
+  // attention_bias [B, N, S, P + S] (onnxruntime-genai's DirectML-style
+  // decoders, unidirectional = 0, the bias carrying the causal mask) is added
+  // to the scores.
+  if (noExtraInputsButBias && key && value && pastKey && pastValue &&
       !pastSequenceLength && presentConcatenatesPast(op, pastKey, key)) {
     auto pastType = mlir::dyn_cast<mlir::RankedTensorType>(pastKey.getType());
     auto queryType = mlir::dyn_cast<mlir::RankedTensorType>(query.getType());
@@ -280,8 +303,57 @@ mlir::LogicalResult MultiHeadAttentionToHip::matchAndRewrite(
         totalSeqLen, numHeadsAttr.getValue().getSExtValue(),
         scaleAttr.getValue().convertToFloat(),
         /*noCausal=*/unidirectionalAttr.getValue().getSExtValue() == 0,
-        outputType, presentKType, presentVType, /*attentionBias=*/nullptr,
+        outputType, presentKType, presentVType, attentionBias,
         /*presentLength=*/total);
+  }
+
+  // Branch 4 (decoder self-attn whose graph concatenates the cache and
+  // repeats the KV heads itself, as onnxruntime-genai's DirectML-style
+  // builder exports GQA models): key/value [B, T, hidden] are the whole
+  // history, there is no past, and attention_bias [B, N, S, T] carries the
+  // causal and padding mask (unidirectional = 0). Lower to a bidirectional
+  // hip.gqa over all T keys; its present cache is internal.
+  if (noExtraInputsButBias && attentionBias && key && value && !pastKey &&
+      !pastValue && !pastSequenceLength && op->getNumResults() == 1 &&
+      unidirectionalAttr.getValue().getSExtValue() == 0) {
+    auto queryType = mlir::dyn_cast<mlir::RankedTensorType>(query.getType());
+    auto keyType = mlir::dyn_cast<mlir::RankedTensorType>(key.getType());
+    auto valueType = mlir::dyn_cast<mlir::RankedTensorType>(value.getType());
+    const int64_t numHeads = numHeadsAttr.getValue().getSExtValue();
+    if (!queryType || queryType.getRank() != 3 || !keyType ||
+        keyType.getRank() != 3 || !valueType || valueType != keyType ||
+        keyType.isDynamicDim(2) || numHeads <= 0 ||
+        keyType.getDimSize(2) % numHeads != 0)
+      return rewriter.notifyMatchFailure(
+          op, "biased self-attn expects BSH query/key/value with a static "
+              "key hidden size divisible by num_heads");
+
+    auto i32Ty = rewriter.getIntegerType(32);
+    mlir::Value total = mlir::tensor::DimOp::create(rewriter, loc, key, 1);
+    mlir::Value totalI32 =
+        mlir::arith::IndexCastOp::create(rewriter, loc, i32Ty, total);
+    mlir::Value batchSize =
+        mlir::tensor::DimOp::create(rewriter, loc, query, 0);
+    // Bidirectional no-past attention reads every key as valid: seqlens_k
+    // holds the full length T.
+    mlir::Value seqlensK = mlir::tensor::SplatOp::create(
+        rewriter, loc, totalI32,
+        mlir::RankedTensorType::get({mlir::ShapedType::kDynamic}, i32Ty),
+        mlir::ValueRange{batchSize});
+    mlir::Value totalSeqLen = mlir::tensor::FromElementsOp::create(
+        rewriter, loc, mlir::RankedTensorType::get({}, i32Ty),
+        mlir::ValueRange{totalI32});
+    auto presentType = mlir::RankedTensorType::get(
+        {keyType.getDimSize(0), numHeads, keyType.getDimSize(1),
+         keyType.getDimSize(2) / numHeads},
+        keyType.getElementType());
+    auto outputType =
+        mlir::cast<mlir::RankedTensorType>(op->getResult(0).getType());
+    return buildHipGqaCall(
+        op, rewriter, context, query, key, value, /*pastKey=*/nullptr,
+        /*pastValue=*/nullptr, seqlensK, totalSeqLen, numHeads,
+        scaleAttr.getValue().convertToFloat(), /*noCausal=*/true, outputType,
+        presentType, presentType, attentionBias, /*presentLength=*/total);
   }
 
   // Branch 1 (decoder cross-attn): 8-input form, K/V supplied, past slots
