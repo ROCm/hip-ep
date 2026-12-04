@@ -144,6 +144,27 @@ func.func @different_fill_values(%ctx: !hip.context, %x: tensor<1x4xf32>,
   return %y : tensor<1x8xf32>
 }
 
+// KEEP: both pads read one fill operand, but static_constant_value replaces
+// it with a different value in each.
+// CHECK-LABEL: func.func @shared_operand_different_static_fills
+// CHECK: hip.pad
+// CHECK: hip.pad
+func.func @shared_operand_different_static_fills(%ctx: !hip.context,
+    %x: tensor<1x4xf32>, %cval: tensor<f32>) -> tensor<1x8xf32> {
+  %pads = hip.constant {value = dense<[0, 1, 0, 1]> : tensor<4xi64>} : tensor<4xi64>
+  %e0 = tensor.empty() : tensor<1x6xf32>
+  %p = hip.pad(%ctx) ins(%x, %pads : tensor<1x4xf32>, tensor<4xi64>)
+      cval(%cval : tensor<f32>) outs(%e0 : tensor<1x6xf32>)
+      {mode = "constant", static_constant_value = 1.5 : f32,
+       static_lower_pads = array<i64: 0, 1>} : tensor<1x6xf32>
+  %e1 = tensor.empty() : tensor<1x8xf32>
+  %y = hip.pad(%ctx) ins(%p, %pads : tensor<1x6xf32>, tensor<4xi64>)
+      cval(%cval : tensor<f32>) outs(%e1 : tensor<1x8xf32>)
+      {mode = "constant", static_constant_value = -2.0 : f32,
+       static_lower_pads = array<i64: 0, 1>} : tensor<1x8xf32>
+  return %y : tensor<1x8xf32>
+}
+
 // KEEP: the inner pad fills with static_constant_value and has no fill
 // operand; the outer pad fills with zero.
 // CHECK-LABEL: func.func @attribute_only_fill_differs
