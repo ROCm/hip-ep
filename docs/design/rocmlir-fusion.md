@@ -484,6 +484,11 @@ lowers to `rock.attention`. The gates are:
   chains rocMLIR's attention matcher takes. It rejects others, and a gemm
   kernel that fails to compile has no fallback.
 
+HipToTosa lowers an f16 or bf16 `hip.miopen.softmax` between casts to and
+from f32, so the merged attention's softmax (rocMLIR reads the casts as its
+softmax type) and every other rocMLIR softmax accumulate the exp and the row
+sum in f32; long score rows lose accuracy in f16.
+
 The f32 cutoff is the L2 size that the HIP runtime reports for device 0,
 used only when device 0 is the target chip (target features such as
 `:xnack-` are ignored). On a chip with a larger last-level cache behind L2,
