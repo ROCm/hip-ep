@@ -47,8 +47,7 @@ LogicalResult SsmConvOp::verify() {
                             resultType.getDimSize(1)) ||
       !compatibleDimensions(inputType.getDimSize(2),
                             kernelType.getDimSize(2)) ||
-      !compatibleDimensions(inputType.getDimSize(2),
-                            resultType.getDimSize(3)))
+      !compatibleDimensions(inputType.getDimSize(2), resultType.getDimSize(3)))
     return emitOpError("requires GGML input [L,C,B,1], kernel [K,C,1,1], and "
                        "result [C,T,B,1] geometry");
   const int64_t inputLength = inputType.getDimSize(3);

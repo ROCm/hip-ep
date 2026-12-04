@@ -270,9 +270,8 @@ std::string dynamicSignature(const SplitDescription &description) {
       continue;
     // A write of nothing is no operation (GgmlEmitter.h): code with it and
     // code without it differ.
-    const bool empty =
-        std::any_of(std::begin(t.ne), std::end(t.ne),
-                    [](int64_t extent) { return extent == 0; });
+    const bool empty = std::any_of(std::begin(t.ne), std::end(t.ne),
+                                   [](int64_t extent) { return extent == 0; });
     std::fill(std::begin(t.ne), std::end(t.ne), 0);
     if (empty)
       t.ne[0] = -1;

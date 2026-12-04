@@ -21,10 +21,9 @@ namespace {
 
 /// ggml_arange's count: ceilf((stop - start) / step).
 int64_t stepCount(ArangeOp op) {
-  return static_cast<int64_t>(
-      std::ceil((op.getStop().convertToFloat() -
-                 op.getStart().convertToFloat()) /
-                op.getStep().convertToFloat()));
+  return static_cast<int64_t>(std::ceil(
+      (op.getStop().convertToFloat() - op.getStart().convertToFloat()) /
+      op.getStep().convertToFloat()));
 }
 
 } // namespace
