@@ -160,7 +160,8 @@ Graph::Graph(const hipep_backend_split_desc &desc) {
         room += static_cast<size_t>(x->viewSrc->ne[d] - 1) * x->viewSrc->nb[d];
       if (reach > room)
         throw std::runtime_error("a view of no elements outside the row its "
-                                 "source is made (" + x->name + ")");
+                                 "source is made (" +
+                                 x->name + ")");
     }
     emptyTensors.push_back(x);
   }

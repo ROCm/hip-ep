@@ -125,17 +125,14 @@ struct FuseRmsNormScale final : OpRewritePattern<ggml::MulOp> {
   }
 };
 
-
 /// An RMS norm by a constant (llama.cpp's L2 norm of a gated delta rule's
 /// query and key: rms_norm(x) * 1/sqrt(n)), or by nothing: hip.rms_norm with
 /// a gamma of that constant.
 static LogicalResult rmsNormByConstant(Operation *op, ggml::RmsNormOp rms,
-                                       float scale,
-                                       PatternRewriter &rewriter) {
+                                       float scale, PatternRewriter &rewriter) {
   auto type = dyn_cast<RankedTensorType>(rms.getResult().getType());
   if (!type || type.getRank() != 4 || !type.getElementType().isF32() ||
-      rms.getInput().getType() != type ||
-      op->getResult(0).getType() != type)
+      rms.getInput().getType() != type || op->getResult(0).getType() != type)
     return rewriter.notifyMatchFailure(op, "requires matching rank-4 f32 "
                                            "input and result tensors");
   const int64_t hiddenSize = type.getDimSize(3);
@@ -176,8 +173,7 @@ struct FuseRmsNormConstantScale final : OpRewritePattern<ggml::ScaleOp> {
     if (!rms || !rms->hasOneUse() || op.getBias().convertToDouble() != 0.0)
       return rewriter.notifyMatchFailure(
           op, "requires an exclusively consumed RMS_NORM and no bias");
-    return rmsNormByConstant(op, rms, op.getScale().convertToFloat(),
-                             rewriter);
+    return rmsNormByConstant(op, rms, op.getScale().convertToFloat(), rewriter);
   }
 };
 

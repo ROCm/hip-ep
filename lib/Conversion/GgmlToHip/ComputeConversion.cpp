@@ -750,10 +750,9 @@ struct UnaryToHip final : OpRewritePattern<ggml::UnaryOp> {
       break;
     case ggml::UnaryKind::Silu:
       // x * sigmoid(x): hip.swish of alpha one.
-      lowered =
-          hip::SwishOp::create(rewriter, loc, TypeRange{resultType}, *context,
-                               input, init, rewriter.getF64FloatAttr(1.0),
-                               rewriter.getF64FloatAttr(1.0));
+      lowered = hip::SwishOp::create(
+          rewriter, loc, TypeRange{resultType}, *context, input, init,
+          rewriter.getF64FloatAttr(1.0), rewriter.getF64FloatAttr(1.0));
       break;
     case ggml::UnaryKind::Softplus:
       lowered = hip::SoftplusOp::create(rewriter, loc, *context, input, init);

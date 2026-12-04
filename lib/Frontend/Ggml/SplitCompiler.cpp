@@ -107,8 +107,8 @@ llvm::json::Value bindings(const capture::CapturedGraph &graph,
           llvm::json::Array{static_cast<int64_t>(pair.outputIndex),
                             static_cast<int64_t>(pair.inputIndex)});
     else
-      copied.push_back(llvm::json::Array{
-          static_cast<int64_t>(pair.outputIndex), decision.reason});
+      copied.push_back(llvm::json::Array{static_cast<int64_t>(pair.outputIndex),
+                                         decision.reason});
   }
   return llvm::json::Object{{"inputs", std::move(inputs)},
                             {"outputs", std::move(outputs)},
@@ -486,7 +486,6 @@ bool isCandidate(const capture::SplitDescription &description,
   return along;
 }
 
-
 /// The symbols of a split (SplitCompiler.h). Empty when no extent is free:
 /// compiled for its sizes.
 capture::SymbolSpec deriveSymbols(const capture::SplitDescription &description,
@@ -594,13 +593,13 @@ capture::SymbolSpec deriveSymbols(const capture::SplitDescription &description,
         bytes += (viewed.ne[e] - 1) * static_cast<int64_t>(viewed.nb[e]);
         fromBytes += (from.ne[e] - 1) * static_cast<int64_t>(from.nb[e]);
       }
-      const bool tail = from.op != "NONE" && !from.weight &&
-                        static_cast<int64_t>(viewed.viewOffs) + bytes ==
-                            fromBytes &&
-                        viewed.nb[guess.dimension] == from.nb[0];
-      maximum = std::min(
-          maximum, tail ? from.ne[0]
-                        : viewBound(description, guess.tensor, guess.dimension));
+      const bool tail =
+          from.op != "NONE" && !from.weight &&
+          static_cast<int64_t>(viewed.viewOffs) + bytes == fromBytes &&
+          viewed.nb[guess.dimension] == from.nb[0];
+      maximum = std::min(maximum, tail ? from.ne[0]
+                                       : viewBound(description, guess.tensor,
+                                                   guess.dimension));
     }
   }
   if (seeds.empty())

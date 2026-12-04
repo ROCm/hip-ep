@@ -181,11 +181,12 @@ static LogicalResult packedMatmul(ggml::MulMatOp op, PatternRewriter &rewriter,
 }
 
 /// `op` by a dense f32, f16 or bf16 weight (a router's gate, a model kept in
-/// f16, a multi-token prediction layer's gates kept in bf16): hip.matmul against the weight's rows, the weight widened to the
-/// activation's f32 first as GGML's f32 product computes it. hip.matmul
-/// pairs the weight's matrices with the input's batches one to one, or
-/// repeats a single matrix across all of them; GGML's repeat along one batch
-/// dimension but not the other is neither.
+/// f16, a multi-token prediction layer's gates kept in bf16): hip.matmul
+/// against the weight's rows, the weight widened to the activation's f32 first
+/// as GGML's f32 product computes it. hip.matmul pairs the weight's matrices
+/// with the input's batches one to one, or repeats a single matrix across all
+/// of them; GGML's repeat along one batch dimension but not the other is
+/// neither.
 static LogicalResult denseMatmul(ggml::MulMatOp op, PatternRewriter &rewriter,
                                  Value context, Value input,
                                  Value weightOperand) {

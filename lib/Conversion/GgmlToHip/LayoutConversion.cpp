@@ -1357,9 +1357,8 @@ static bool stepsAsInputDimensions(mlir::ggml::ViewOp op,
   const auto matches = [&](int64_t extent, Attribute stride) {
     for (int64_t input = 0; input < kGgmlRank; ++input) {
       const int64_t inputExtent = inputType.getDimSize(input);
-      if (inputExtent == 1 ||
-          !haveEquivalentByteStride(stride,
-                                    inputStrides[kGgmlRank - 1 - input]))
+      if (inputExtent == 1 || !haveEquivalentByteStride(
+                                  stride, inputStrides[kGgmlRank - 1 - input]))
         continue;
       if (ShapedType::isDynamic(extent) || ShapedType::isDynamic(inputExtent))
         return ShapedType::isDynamic(extent) ==
@@ -1403,8 +1402,7 @@ static Value tryLowerContiguousRange(mlir::ggml::ViewOp op, Value input,
       inputType.getElementType() != resultType.getElementType() ||
       !hasDenseInputEvidence(op.getInput()) ||
       !hasDenseByteStrides(getConvertedGgmlStrides(op.getInput()), inputType) ||
-      !hasDenseByteStrides(getConvertedGgmlStrides(op.getResult()),
-                           resultType))
+      !hasDenseByteStrides(getConvertedGgmlStrides(op.getResult()), resultType))
     return {};
   Type element = inputType.getElementType();
   const unsigned bitWidth =
@@ -1552,8 +1550,7 @@ static Value tryLowerNestedStrideView(mlir::ggml::ViewOp op, Value input,
     coordinates[i] = i == 0 ? remaining : remaining % radix;
     remaining = i == 0 ? 0 : remaining / radix;
     extents[i] = resultType.getDimSize(dimensions[i]);
-    if (!ShapedType::isDynamic(radix) &&
-        (coordinates[i] + extents[i] > radix))
+    if (!ShapedType::isDynamic(radix) && (coordinates[i] + extents[i] > radix))
       return {};
   }
   if (dynamicDimension >= 0 && coordinates.front() != 0)
@@ -1591,8 +1588,8 @@ static Value tryLowerNestedStrideView(mlir::ggml::ViewOp op, Value input,
       sliceShape.push_back(extents[i]);
   }
   Value slice = tensor::ExtractSliceOp::create(
-      rewriter, loc, RankedTensorType::get(sliceShape, element), split,
-      offsets, sizes,
+      rewriter, loc, RankedTensorType::get(sliceShape, element), split, offsets,
+      sizes,
       SmallVector<OpFoldResult>(radices.size(), rewriter.getIndexAttr(1)));
   // Each varying dimension takes the unit dimensions before it, the last
   // also those after it.
@@ -1608,11 +1605,10 @@ static Value tryLowerNestedStrideView(mlir::ggml::ViewOp op, Value input,
     groups.push_back(std::move(group));
   }
   for (int64_t dimension = 0; dimension < kGgmlRank; ++dimension)
-    resultShape.push_back(
-        resultType.isDynamicDim(dimension)
-            ? OpFoldResult(outer)
-            : OpFoldResult(
-                  rewriter.getIndexAttr(resultType.getDimSize(dimension))));
+    resultShape.push_back(resultType.isDynamicDim(dimension)
+                              ? OpFoldResult(outer)
+                              : OpFoldResult(rewriter.getIndexAttr(
+                                    resultType.getDimSize(dimension))));
   return tensor::ExpandShapeOp::create(rewriter, loc, resultType, slice, groups,
                                        resultShape);
 }
@@ -1653,8 +1649,7 @@ static Value tryLowerWindowView(mlir::ggml::ViewOp op, Value input,
     return {};
   auto columnStride = dyn_cast<IntegerAttr>(resultStrides[0]);
   auto windowStride = dyn_cast<IntegerAttr>(resultStrides[1]);
-  if (!columnStride || !windowStride ||
-      columnStride.getInt() != elementBytes ||
+  if (!columnStride || !windowStride || columnStride.getInt() != elementBytes ||
       windowStride.getInt() != elementBytes ||
       !haveEquivalentByteStride(resultStrides[2], inputStrides[1]))
     return {};
@@ -1682,11 +1677,9 @@ static Value tryLowerWindowView(mlir::ggml::ViewOp op, Value input,
   std::optional<SmallVector<OneSymbolAffine>> resultDimensions =
       getDimensionExpressions(op.getResult(), resultType);
   if (ShapedType::isDynamic(windows)) {
-    std::optional<OneSymbolAffine> toEnd =
-        addExpressions(inputDimensions->back(),
-                       OneSymbolAffine{StringAttr(), 0,
-                                       start->offset + columns - 1},
-                       -1);
+    std::optional<OneSymbolAffine> toEnd = addExpressions(
+        inputDimensions->back(),
+        OneSymbolAffine{StringAttr(), 0, start->offset + columns - 1}, -1);
     if (start->symbol || !resultDimensions || !toEnd ||
         !sameExpression((*resultDimensions)[2], *toEnd))
       return {};
@@ -1701,21 +1694,19 @@ static Value tryLowerWindowView(mlir::ggml::ViewOp op, Value input,
                              .getResult())
           : OpFoldResult(rewriter.getIndexAttr(windows));
   Value first;
-  const int64_t span = ShapedType::isDynamic(windows) ? 0
-                                                      : windows + columns - 1;
+  const int64_t span =
+      ShapedType::isDynamic(windows) ? 0 : windows + columns - 1;
   if (!start->symbol) {
-    if (start->offset < 0 ||
-        (span > 0 && !inputType.isDynamicDim(3) &&
-         start->offset + span > inputType.getDimSize(3)))
+    if (start->offset < 0 || (span > 0 && !inputType.isDynamicDim(3) &&
+                              start->offset + span > inputType.getDimSize(3)))
       return {};
     first = arith::ConstantIndexOp::create(rewriter, loc, start->offset);
   } else {
     if (span == 0)
       return {};
     // Ending at the rows' end: the first column is their length less the span.
-    std::optional<OneSymbolAffine> fromEnd =
-        addExpressions(inputDimensions->back(),
-                       OneSymbolAffine{StringAttr(), 0, span}, -1);
+    std::optional<OneSymbolAffine> fromEnd = addExpressions(
+        inputDimensions->back(), OneSymbolAffine{StringAttr(), 0, span}, -1);
     if (!fromEnd || !sameExpression(*fromEnd, *start))
       return {};
     first = arith::SubIOp::create(
@@ -1807,9 +1798,8 @@ static Value tryLowerSymbolicTail(mlir::ggml::ViewOp op, Value input,
   const unsigned bitWidth =
       element.isIntOrFloat() ? element.getIntOrFloatBitWidth() : 0;
   ArrayRef<Attribute> resultStrides = getConvertedGgmlStrides(op.getResult());
-  auto stride = resultStrides.empty()
-                    ? IntegerAttr()
-                    : dyn_cast<IntegerAttr>(resultStrides[0]);
+  auto stride = resultStrides.empty() ? IntegerAttr()
+                                      : dyn_cast<IntegerAttr>(resultStrides[0]);
   std::optional<OneSymbolAffine> offset =
       parseOneSymbolAffine(getConvertedGgmlOffset(op.getResult()));
   std::optional<int64_t> inputOffset =
@@ -1905,20 +1895,18 @@ static Value tryLowerTrailingSlice(mlir::ggml::ViewOp op, Value input,
   const Location loc = op.getLoc();
   SmallVector<OpFoldResult> offsets(kGgmlRank - 1, rewriter.getIndexAttr(0));
   Value inputColumns = tensor::DimOp::create(rewriter, loc, input, 3);
-  offsets.push_back(arith::SubIOp::create(
-                        rewriter, loc, inputColumns,
-                        arith::ConstantIndexOp::create(rewriter, loc,
-                                                       columns.offset))
+  offsets.push_back(arith::SubIOp::create(rewriter, loc, inputColumns,
+                                          arith::ConstantIndexOp::create(
+                                              rewriter, loc, columns.offset))
                         .getResult());
   SmallVector<OpFoldResult> sizes;
   for (int64_t dimension = 0; dimension < kGgmlRank - 1; ++dimension)
-    sizes.push_back(
-        resultType.isDynamicDim(dimension)
-            ? OpFoldResult(
-                  tensor::DimOp::create(rewriter, loc, input, dimension)
-                      .getResult())
-            : OpFoldResult(
-                  rewriter.getIndexAttr(resultType.getDimSize(dimension))));
+    sizes.push_back(resultType.isDynamicDim(dimension)
+                        ? OpFoldResult(tensor::DimOp::create(rewriter, loc,
+                                                             input, dimension)
+                                           .getResult())
+                        : OpFoldResult(rewriter.getIndexAttr(
+                              resultType.getDimSize(dimension))));
   sizes.push_back(rewriter.getIndexAttr(columns.offset));
   return tensor::ExtractSliceOp::create(
       rewriter, loc, resultType, input, offsets, sizes,
@@ -1946,18 +1934,16 @@ struct ViewConversion final : OpConversionPattern<mlir::ggml::ViewOp> {
       return lowerAffineContiguousView(op, adaptor.getInput(), rewriter);
     }
     if (!byteOffset) {
-      if (Value window =
-              tryLowerWindowView(op, adaptor.getInput(), rewriter)) {
+      if (Value window = tryLowerWindowView(op, adaptor.getInput(), rewriter)) {
         rewriter.replaceOp(op, window);
         return success();
       }
-      if (Value tail =
-              tryLowerSymbolicTail(op, adaptor.getInput(), rewriter)) {
+      if (Value tail = tryLowerSymbolicTail(op, adaptor.getInput(), rewriter)) {
         rewriter.replaceOp(op, tail);
         return success();
       }
-      if (Value suffix = tryLowerTrailingSlice(op, adaptor.getInput(),
-                                               rewriter)) {
+      if (Value suffix =
+              tryLowerTrailingSlice(op, adaptor.getInput(), rewriter)) {
         rewriter.replaceOp(op, suffix);
         return success();
       }
@@ -2179,7 +2165,6 @@ verifyCpyDestinationLayout(mlir::ggml::CpyOp op,
     return op.emitOpError(
         "HIP lowering requires dense explicit destination byte strides");
   }
-
 
   if (deriveConvertedContiguity(op.getResult()) ==
       mlir::ggml::Contiguity::Strided) {
@@ -2440,8 +2425,7 @@ struct PermuteConversion final : OpConversionPattern<mlir::ggml::PermuteOp> {
 
 void populateGgmlLayoutConversionPatterns(RewritePatternSet &patterns) {
   patterns.add<ConcatConversion, CpyConversion, PermuteConversion,
-               ReshapeConversion, ViewConversion>(
-      patterns.getContext());
+               ReshapeConversion, ViewConversion>(patterns.getContext());
 }
 
 } // namespace mlir::hip
