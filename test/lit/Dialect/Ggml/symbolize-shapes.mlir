@@ -14,6 +14,7 @@
 // RUN: hip-mlir-opt %t/kept-all.mlir --ggml-symbolize-shapes | FileCheck %s --check-prefix=FULL
 // RUN: hip-mlir-opt %t/window.mlir --ggml-symbolize-shapes | FileCheck %s --check-prefix=WINDOW
 // RUN: hip-mlir-opt %t/repeat-one.mlir --ggml-symbolize-shapes | FileCheck %s --check-prefix=REPEAT-ONE
+// RUN: hip-mlir-opt %t/permuted-free.mlir --ggml-symbolize-shapes | FileCheck %s --check-prefix=PERMUTED-FREE
 
 //--- derive.mlir
 // The capture ran four tokens through a two-wide embedding of eight rows and
@@ -516,3 +517,25 @@ func.func @main_graph(%table: tensor<1x1x5x4xf32, #table> {
 }
 }
 
+//--- permuted-free.mlir
+// Past two guessed extents a dimension of one has no dense stride to derive
+// (denseStrides keeps its neighbour's); permuted, it is still that
+// dimension's, and no stride to compare with what the capture saw.
+
+// PERMUTED-FREE: ggml.inferred = {g0 = "g0", g1 = "g1"}
+
+#rows = #ggml.layout<ne = [4, 3, 2, 1], nb = [4, 16, 48, 96], offset = 0>
+#swapped = #ggml.layout<ne = [4, 2, 3, 1], nb = [4, 48, 16, 96], offset = 0>
+
+module attributes {ggml.infer_symbols, ggml.symbols = [
+    {name = "g0", inputs = [{input = "rows", dimension = 1 : i64}]},
+    {name = "g1", inputs = [{input = "rows", dimension = 2 : i64}]}]} {
+func.func @main_graph(%rows: tensor<1x2x3x4xf32, #rows> {
+      ggml.source_name = "rows", ggml.value_id = 0 : i64})
+    -> tensor<1x3x2x4xf32, #swapped> {
+  %swapped = "ggml.permute"(%rows) <{axes = [0, 2, 1, 3]}> {
+    ggml.value_id = 1 : i64
+  } : (tensor<1x2x3x4xf32, #rows>) -> tensor<1x3x2x4xf32, #swapped>
+  return %swapped : tensor<1x3x2x4xf32, #swapped>
+}
+}

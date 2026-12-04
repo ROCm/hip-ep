@@ -887,8 +887,20 @@ LogicalResult Symbolizer::deriveNode(Operation *op) {
     strides = std::optional<Shape>();
   else if (derivation.strides)
     strides = std::move(derivation.strides);
-  return record(result, std::move(derivation.shape), std::move(strides),
-                std::move(offset));
+  if (failed(record(result, std::move(derivation.shape), std::move(strides),
+                    std::move(offset))))
+    return failure();
+  // A permutation's strides are its operand's, relabelled: one its operand's
+  // dense layout leaves free stays free where it lands.
+  if (auto permute = dyn_cast<PermuteOp>(op)) {
+    const unsigned operandFree = operands.find(0)->second->freeStrides;
+    unsigned free = 0;
+    for (auto [source, destination] : llvm::enumerate(permute.getAxes()))
+      if (operandFree & (1u << source))
+        free |= 1u << cast<IntegerAttr>(destination).getInt();
+    derived[result].freeStrides |= free;
+  }
+  return success();
 }
 
 ShapeSolver::Expr Symbolizer::unknown(Operation *op, char role, unsigned index,
