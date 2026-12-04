@@ -182,6 +182,7 @@ registerHipBufferizableOpInterfaceModels(DialectRegistry &registry) {
         HipDstBufferizableModel<GatedDeltaNetGgmlOp>>(*ctx);
     GatedDeltaNetGgmlCacheOp::attachInterface<
         HipDstBufferizableModel<GatedDeltaNetGgmlCacheOp>>(*ctx);
+    SsmScanOp::attachInterface<HipDstBufferizableModel<SsmScanOp>>(*ctx);
     StridedGatherOp::attachInterface<HipDstBufferizableModel<StridedGatherOp>>(
         *ctx);
     TokenMajorGqaOp::attachInterface<HipDstBufferizableModel<TokenMajorGqaOp>>(

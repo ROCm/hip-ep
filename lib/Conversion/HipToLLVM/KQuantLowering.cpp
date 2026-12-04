@@ -404,6 +404,33 @@ struct GatedDeltaNetGgmlOpLowering
   }
 };
 
+/// The rows of states, the sequences and tokens, the heads and their width,
+/// the groups and the state width.
+struct SsmScanOpLowering : public ConvertOpToLLVMPattern<SsmScanOp> {
+  using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
+
+  LogicalResult
+  matchAndRewrite(SsmScanOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Location loc = op.getLoc();
+    auto statesType = cast<MemRefType>(op.getStates().getType());
+    auto xType = cast<MemRefType>(op.getX().getType());
+    auto bType = cast<MemRefType>(op.getB().getType());
+    return callWrapper(
+        op, kWrapSsmScan, adaptor.getCtx(),
+        {adaptor.getStates(), adaptor.getX(), adaptor.getDt(), adaptor.getA(),
+         adaptor.getB(), adaptor.getC(), adaptor.getIds(), adaptor.getOutput()},
+        {getMemRefDimSize(statesType, 0, adaptor.getStates(), rewriter, loc),
+         getMemRefDimSize(xType, 0, adaptor.getX(), rewriter, loc),
+         getMemRefDimSize(xType, 1, adaptor.getX(), rewriter, loc),
+         createI64(rewriter, loc, xType.getDimSize(2)),
+         createI64(rewriter, loc, xType.getDimSize(3)),
+         createI64(rewriter, loc, bType.getDimSize(2)),
+         createI64(rewriter, loc, statesType.getDimSize(3))},
+        rewriter);
+  }
+};
+
 /// The same, with the cache and where in it the slots are.
 struct GatedDeltaNetGgmlCacheOpLowering
     : public ConvertOpToLLVMPattern<GatedDeltaNetGgmlCacheOp> {
@@ -521,13 +548,14 @@ struct TokenMajorGqaOpLowering
 
 void populateKQuantLoweringPatterns(const LLVMTypeConverter &converter,
                                     RewritePatternSet &patterns) {
-  patterns.add<QuantizeQ8_1OpLowering, SkipRmsNormQ8_1OpLowering,
-               KQuantMatmulOpLowering, KQuantMatmulQ8_1OpLowering,
-               KQuantSwigluQ8_1OpLowering, KQuantMulMatIdQ8_1OpLowering,
-               KQuantMulMatIdSwigluQ8_1OpLowering,
-               KQuantMulMatIdWeightedSumQ8_1OpLowering, KQuantGetRowsOpLowering,
-               GatedDeltaNetGgmlOpLowering, GatedDeltaNetGgmlCacheOpLowering,
-               StridedGatherOpLowering, TokenMajorGqaOpLowering>(converter);
+  patterns.add<
+      QuantizeQ8_1OpLowering, SkipRmsNormQ8_1OpLowering, KQuantMatmulOpLowering,
+      KQuantMatmulQ8_1OpLowering, KQuantSwigluQ8_1OpLowering,
+      KQuantMulMatIdQ8_1OpLowering, KQuantMulMatIdSwigluQ8_1OpLowering,
+      KQuantMulMatIdWeightedSumQ8_1OpLowering, KQuantGetRowsOpLowering,
+      GatedDeltaNetGgmlOpLowering, GatedDeltaNetGgmlCacheOpLowering,
+      SsmScanOpLowering, StridedGatherOpLowering, TokenMajorGqaOpLowering>(
+      converter);
 }
 
 } // namespace hip

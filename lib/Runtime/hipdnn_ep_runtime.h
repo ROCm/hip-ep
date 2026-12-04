@@ -2277,6 +2277,15 @@ int wrap_strided_gather(RuntimeState *state, const void *source, void *output,
                         int64_t n2, int64_t n3, int64_t offset, int64_t s0,
                         int64_t s1, int64_t s2, int64_t s3);
 
+// GGML's selective state-space scan (hip_custom_kernels.h, hip_ssm_scan_f32):
+// output [B, T, H, D] of outputs and then the final states [B, H, D, S].
+int wrap_ssm_scan(RuntimeState *state, const float *states, const float *x,
+                  const float *dt, const float *a, const float *b,
+                  const float *c, const int32_t *ids, float *output,
+                  int64_t state_rows, int64_t sequence_count,
+                  int64_t token_count, int64_t head_count, int64_t head_width,
+                  int64_t group_count, int64_t state_width);
+
 // query and output [B, S, H, D] f32; caches [B, C, G, D] f16; mask
 // [1|B, 1, S, C] f16. written_rows (nullable) holds written_row_count i64
 // cache rows; sinks (nullable) one f32 logit per query head.

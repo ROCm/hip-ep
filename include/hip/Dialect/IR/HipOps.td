@@ -7746,6 +7746,44 @@ def Hip_GatedDeltaNetGgmlOp : Hip_DpsOp_AutoReify<"gated_delta_net_ggml"> {
   let hasVerifier = 1;
 }
 
+def Hip_SsmScanOp : Hip_DpsOp_AutoReify<"ssm_scan"> {
+  let summary = "GGML's selective state-space scan, one decay per head";
+  let description = [{
+    GGML's SSM_SCAN (Mamba-2) on F32 operands in GGML's layouts reversed:
+    `states` `[rows, H, D, S]`, of which sequence b continues row `ids[b]`
+    (`ids` i32 `[1, 1, 1, B]`); `x` `[B, T, H, D]`, `dt` `[1, B, T, H]`, `a`
+    `[1, 1, H, 1]`, `b` and `c` `[B, T, G, S]`, H a multiple of G. Per token
+    the state is `state * exp(dt' a) + B x dt'` (dt' = softplus(dt)) and the
+    output its dot with C. `output` `[1, 1, 1, B*T*H*D + B*H*D*S]` packs the
+    outputs `[B, T, H, D]` and then the final states `[B, H, D, S]`, as GGML's
+    result does with one snapshot.
+
+    ```mlir
+    hip.ssm_scan(%ctx) ins(%s, %x, %dt, %a, %b, %c, %ids : ...)
+        outs(%out : memref<1x1x1x?xf32, 1>)
+    ```
+  }];
+  let arguments = (ins
+    Hip_ContextType:$ctx,
+    Hip_TensorOrMemRef:$states,
+    Hip_TensorOrMemRef:$x,
+    Hip_TensorOrMemRef:$dt,
+    Hip_TensorOrMemRef:$a,
+    Hip_TensorOrMemRef:$b,
+    Hip_TensorOrMemRef:$c,
+    Hip_TensorOrMemRef:$ids,
+    Hip_TensorOrMemRef:$output
+  );
+  let assemblyFormat = [{
+    `(` $ctx `)` `ins` `(` $states `,` $x `,` $dt `,` $a `,` $b `,` $c `,`
+    $ids `:` type($states) `,` type($x) `,` type($dt) `,` type($a) `,`
+    type($b) `,` type($c) `,` type($ids) `)`
+    `outs` `(` $output `:` type($output) `)`
+    attr-dict (`:` type($result_tensors)^)?
+  }];
+  let hasVerifier = 1;
+}
+
 def Hip_GatedDeltaNetGgmlCacheOp
     : Hip_DpsOp_AutoReify<"gated_delta_net_ggml_cache",
                           [AttrSizedOperandSegments]> {
