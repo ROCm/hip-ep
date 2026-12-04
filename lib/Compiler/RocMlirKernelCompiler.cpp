@@ -461,7 +461,7 @@ int64_t resolveRocMlirAttentionF32MinScoreBytes(StringRef arch) {
   std::optional<RocMlirDevice> device = queryRocMlirDevice();
   if (!device || device->arch != arch.split(':').first)
     return 0;
-  return resolveRocMlirL2CacheBytes();
+  return device->l2CacheBytes;
 }
 
 void setRocMlirAttentionOptions(FuseRocMlirAnchorPassOptions &options) {

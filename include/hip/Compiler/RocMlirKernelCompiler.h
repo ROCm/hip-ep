@@ -99,7 +99,7 @@ struct RocMlirEmbedOptions {
 struct RocMlirDevice {
   std::string arch;         // gcnArchName without target features ("gfx1151")
   int64_t numCU = 0;        // multiProcessorCount (WGPs on RDNA)
-  int64_t l2CacheBytes = 0; // l2CacheSize, 0 when unknown
+  int64_t l2CacheBytes = 0; // l2CacheSize
 };
 
 // Empty when no HIP runtime or device answers. Each device is queried once.
@@ -125,13 +125,13 @@ int64_t resolveRocMlirNumCU();
 // (rock.enable_splitk_for_tuning). Off unless HIPDNN_EP_ROCMLIR_SPLITK is on.
 bool rocMlirSplitKTuningEnabled();
 
-// The L2 cache size of the device (queryRocMlirDevice) in bytes, as the HIP
-// runtime reports it, or 0 when there is no runtime or device to ask.
+// The L2 cache size of queryRocMlirDevice() in bytes, or 0 when there is no
+// runtime or device to ask.
 int64_t resolveRocMlirL2CacheBytes();
 
 // The attention-f32-min-score-bytes option for `arch`:
 // HIPDNN_EP_ROCMLIR_ATTENTION_F32_MIN_SCORE_BYTES when set, else the L2 size
-// of the device when that device is `arch`, else 0. rocMlirArtifactTarget
+// of device 0 when that device is `arch`, else 0. rocMlirArtifactTarget
 // records the value.
 int64_t resolveRocMlirAttentionF32MinScoreBytes(StringRef arch);
 
