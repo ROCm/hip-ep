@@ -503,6 +503,7 @@ static int initialize_state_handles(RuntimeState **out_state) {
   state->stream = nullptr;
   state->hipblas_handle = nullptr;
   state->gpu_constants_blob = nullptr;
+  state->gpu_constants_blob_size = 0;
   state->gpu_constants = nullptr;
   state->num_constants = 0;
   state->disk_constants = nullptr;
@@ -691,6 +692,7 @@ static int hipmalloc_and_fixup(RuntimeState *state,
             total_size);
     return 1;
   }
+  state->gpu_constants_blob_size = total_size;
   TIMING_LOG("[Session] hipMalloc VRAM: %.3fs (%zu bytes)\n",
              record_elapsed(t_prev), total_size);
   auto *constants = meta->constants();
@@ -1551,7 +1553,92 @@ static bool ensure_pool_domains(RuntimeState *state, int needed_count) {
   return true;
 }
 
+static size_t sum_live_pools(void **base, const size_t *sizes, int n) {
+  size_t total = 0;
+  if (!base || !sizes || n <= 0) {
+    return 0;
+  }
+  for (int i = 0; i < n; ++i) {
+    if (base[i]) {
+      total += sizes[i];
+    }
+  }
+  return total;
+}
+
+static size_t disk_resident_bytes(const RuntimeState *state) {
+  if (!state->disk_constants) {
+    return 0;
+  }
+  size_t total = 0;
+  for (size_t i = 0; i < state->num_constants; ++i) {
+    const int64_t sz = state->disk_constants[i].size;
+    if (sz > 0) {
+      total += static_cast<size_t>(sz);
+    }
+  }
+  return total;
+}
+
+static size_t arena_capacity_bytes(const RuntimeState *state) {
+  const auto *arena =
+      static_cast<const TransientArena *>(state->transient_arena);
+  return arena ? arena->blocks.size() : 0;
+}
+
 extern "C" {
+
+void hipdnn_ep_log_device_memory(RuntimeState *state) {
+  if (!hipdnn_ep_debug_enabled() || !state) {
+    return;
+  }
+  const size_t constants = state->gpu_constants_blob_size;
+  const size_t arena = arena_capacity_bytes(state);
+  const size_t pools =
+      sum_live_pools(state->pool_base, state->pool_size,
+                     state->num_pool_domains) +
+      sum_live_pools(state->scan_pool_base, state->scan_pool_size,
+                     state->num_scan_pool_domains);
+  const size_t caches =
+      state->workspace_size + state->qmoe_scratch_size +
+      state->qmoe_amd_scratch_size + state->conv_scratch_size +
+      state->qlpnormalization_scratch_size + state->qsigmoid_scratch_size +
+      state->matmul_dp4a_scratch_size + state->la_scratch_size +
+      state->gqa_fp32_adapter_scratch_size;
+  const size_t disk = disk_resident_bytes(state);
+  const size_t pinned_host =
+      state->host_scratch_size + state->disk_gather_staging_size +
+      state->qmoe_host_scratch_size + state->qmoe_amd_host_scratch_size;
+  const size_t device = constants + arena + pools + caches;
+
+  size_t free_bytes = 0;
+  size_t total_bytes = 0;
+  bool have_info = false;
+#if defined(HIPDNN_EP_REAL_RUNTIME)
+  if (hipMemGetInfo(&free_bytes, &total_bytes) == hipSuccess) {
+    have_info = true;
+  } else {
+    (void)hipGetLastError();
+  }
+#endif
+  const void *state_ptr = static_cast<const void *>(state);
+  if (have_info) {
+    fprintf(stderr,
+            "[RESIDENCY] state=%p device_mb=%.1f constants_mb=%.1f "
+            "arena_mb=%.1f pools_mb=%.1f caches_mb=%.1f disk_mb=%.1f "
+            "pinned_host_mb=%.1f free_mb=%.1f total_mb=%.1f\n",
+            state_ptr, device / kMiB, constants / kMiB, arena / kMiB,
+            pools / kMiB, caches / kMiB, disk / kMiB, pinned_host / kMiB,
+            free_bytes / kMiB, total_bytes / kMiB);
+  } else {
+    fprintf(stderr,
+            "[RESIDENCY] state=%p device_mb=%.1f constants_mb=%.1f "
+            "arena_mb=%.1f pools_mb=%.1f caches_mb=%.1f disk_mb=%.1f "
+            "pinned_host_mb=%.1f\n",
+            state_ptr, device / kMiB, constants / kMiB, arena / kMiB,
+            pools / kMiB, caches / kMiB, disk / kMiB, pinned_host / kMiB);
+  }
+}
 
 int hipdnn_ep_pool_init(RuntimeState *state, size_t pool_size,
                         const size_t *buffer_offsets, size_t num_buffers) {
