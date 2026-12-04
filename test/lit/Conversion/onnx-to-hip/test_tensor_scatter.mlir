@@ -1,7 +1,8 @@
 // Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
 // Licensed under the MIT License.
 
-// Verify onnx.TensorScatter -> hip.tensor_scatter: the default axis -2 is
+// Verify onnx.TensorScatter -> hip.tensor_scatter: past_cache, update and
+// write_indices become data, updates and offsets, the default axis -2 is
 // normalized to rank - 2, mode "circular" becomes the circular flag, an
 // absent write_indices drops the operand, and dynamic output dims come from
 // past_cache. The op stays onnx.TensorScatter when the axis is the batch
@@ -17,7 +18,7 @@ module {
   // CHECK-LABEL: func.func @default_axis
   // CHECK-SAME: (%[[CTX:.*]]: !hip.context, %[[P:[^:]*]]: tensor<2x4x16x8xf16>, %[[U:[^:]*]]: tensor<2x4x3x8xf16>, %[[W:[^:]*]]: tensor<2xi64>)
   // CHECK: %[[E:.*]] = tensor.empty() : tensor<2x4x16x8xf16>
-  // CHECK: hip.tensor_scatter(%[[CTX]]) ins(%[[P]], %[[U]] : tensor<2x4x16x8xf16>, tensor<2x4x3x8xf16>) write_indices(%[[W]] : tensor<2xi64>) outs(%[[E]] : tensor<2x4x16x8xf16>) {axis = 2 : i64}
+  // CHECK: hip.tensor_scatter(%[[CTX]]) ins(%[[P]], %[[U]] : tensor<2x4x16x8xf16>, tensor<2x4x3x8xf16>) offsets(%[[W]] : tensor<2xi64>) outs(%[[E]] : tensor<2x4x16x8xf16>) {axis = 2 : i64}
   // CHECK-NOT: onnx.TensorScatter
   func.func @default_axis(%past: tensor<2x4x16x8xf16>,
                           %update: tensor<2x4x3x8xf16>,

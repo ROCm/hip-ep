@@ -4113,19 +4113,19 @@ HIP_KERNEL_API int hip_concat(void *stream, void *dst, int num_inputs,
                               const int64_t *src_widths, int64_t outer,
                               int64_t elem_size);
 
-// ONNX TensorScatter row writes into a [batch, outer, max_seq, row] buffer:
-// present[b, o, w, :] = update[b, o, t, :] for t < seq, where w is
-// write_indices[b] + t (device int64 [batch], null = 0), taken modulo max_seq
-// when `circular`; seq <= max_seq. A linear write outside [0, max_seq) is
-// dropped and sets *device_error_flag (if not null) to -1. row_bytes is the
-// byte size of one row. Does not copy past into present.
-HIP_KERNEL_API int hip_tensor_scatter(void *stream, void *present,
-                                      const void *update,
-                                      const int64_t *write_indices,
-                                      int64_t batch, int64_t outer,
-                                      int64_t max_seq, int64_t seq,
-                                      int64_t row_bytes, int circular,
-                                      int *device_error_flag);
+// hip.tensor_scatter row writes into a [batch, outer, axis_size, row] buffer:
+// output[b, o, w, :] = updates[b, o, t, :] for t < update_len, where w is
+// offsets[b] + t (device int64 [batch], null = 0), taken modulo axis_size
+// when `circular`; update_len <= axis_size. A linear write outside
+// [0, axis_size) is dropped and sets *device_error_flag (if not null) to -1.
+// row_bytes is the byte size of one row. Does not copy the source data into
+// output.
+HIP_KERNEL_API int hip_tensor_scatter(void *stream, void *output,
+                                      const void *updates,
+                                      const int64_t *offsets, int64_t batch,
+                                      int64_t outer, int64_t axis_size,
+                                      int64_t update_len, int64_t row_bytes,
+                                      int circular, int *device_error_flag);
 
 /* =========================================================================
  * Causal Depthwise 1D Conv -- single-step "decode" path

@@ -17,7 +17,7 @@
 // CHECK-NOT: memref.alloc
 // CHECK-NOT: memref.copy
 // CHECK: %[[OUT:.*]] = hip.alloc_output(%[[CTX]]) {out_idx = 0 : i64}
-// CHECK: hip.tensor_scatter(%[[CTX]]) ins(%[[PAST]], %{{.*}} : {{.*}}) write_indices(%{{.*}}) outs(%[[OUT]] : memref<1x1x16x8xf16>)
+// CHECK: hip.tensor_scatter(%[[CTX]]) ins(%[[PAST]], %{{.*}} : {{.*}}) offsets(%{{.*}}) outs(%[[OUT]] : memref<1x1x16x8xf16>)
 // CHECK: return %[[OUT]]
 module {
   func.func @main_graph(%past: tensor<1x1x16x8xf16> {onnx.name = "past"},
@@ -37,7 +37,7 @@ module {
 // CHECK-LABEL: func.func @main_graph
 // CHECK-SAME: (%[[CTX:.*]]: !hip.context, %[[PAST:[^:]*]]: memref<1x1x16x8xf16> {onnx.name = "past"}
 // CHECK: %[[TMP:.*]] = memref.alloc()
-// CHECK: hip.tensor_scatter(%[[CTX]]) ins(%[[PAST]], %{{.*}} : {{.*}}) write_indices(%{{.*}}) outs(%[[TMP]] : memref<1x1x16x8xf16>)
+// CHECK: hip.tensor_scatter(%[[CTX]]) ins(%[[PAST]], %{{.*}} : {{.*}}) offsets(%{{.*}}) outs(%[[TMP]] : memref<1x1x16x8xf16>)
 // CHECK: %[[OUT:.*]] = hip.alloc_output(%[[CTX]]) {out_idx = 0 : i64}
 // CHECK: hip.add(%[[CTX]]) ins(%[[TMP]], %[[PAST]] : {{.*}}) outs(%[[OUT]] : {{.*}})
 // CHECK: return %[[OUT]]
