@@ -1,0 +1,206 @@
+/*
+ * Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+ * Licensed under the MIT License.
+ *
+ * The fixed-width scan follows llama.cpp's ggml/src/ggml-cuda/ssm-scan.cu
+ * (ssm_scan_f32_group). llama.cpp is Copyright (c) 2023-2026 The ggml authors
+ * and is distributed under the MIT License.
+ */
+
+//===- ssm_scan_kernel.hip - GGML's selective state-space scan (Mamba-2) -===//
+//
+// GGML's SSM_SCAN with one decay per head: each sequence continues the state
+// row its id names; per token the state is state * exp(dt * a) + B * x * dt
+// (dt through softplus) and the output its dot with C. The outputs [B, T, H,
+// D] come first in the packed result, the sequences' final states [B, H, D,
+// S] after them.
+//
+//===----------------------------------------------------------------------===//
+
+#include "hip_custom_kernels.h"
+
+#include <hip/hip_runtime.h>
+
+#include <cstdint>
+#include <cstdio>
+#include <limits>
+
+namespace {
+
+// State channels each lane of a wave carries across tokens: a state row of up
+// to this many times the wave size stays in registers for the whole scan.
+constexpr int kChannelsPerLane = 8;
+constexpr int kThreads = 128;
+
+__device__ __forceinline__ float waveSum(float value) {
+  for (int offset = warpSize / 2; offset > 0; offset >>= 1)
+    value += __shfl_xor(value, offset, warpSize);
+  return value;
+}
+
+__device__ __forceinline__ float softplus(float x) {
+  return x <= 20.0F ? log1pf(expf(x)) : x;
+}
+
+// One wave per (sequence, head, head-width row): the lanes split the state
+// channels, `Channels` a lane (0: any width up to kChannelsPerLane a lane, with
+// bounds checks), and the tokens are walked in order.
+template <int Channels>
+__global__ void __launch_bounds__(kThreads) ssmScanKernel(
+    const float *__restrict__ states, const float *__restrict__ x,
+    const float *__restrict__ dt, const float *__restrict__ a,
+    const float *__restrict__ b, const float *__restrict__ c,
+    const int32_t *__restrict__ ids, float *__restrict__ output,
+    float *__restrict__ finalStates, int64_t stateRows, int64_t sequenceCount,
+    int64_t tokenCount, int64_t headCount, int64_t headWidth,
+    int64_t groupCount, int64_t stateWidth, int *deviceErrorFlag) {
+  constexpr int kSlots = Channels > 0 ? Channels : kChannelsPerLane;
+  const int lane = threadIdx.x % warpSize;
+  const int64_t row =
+      static_cast<int64_t>(blockIdx.x) * (blockDim.x / warpSize) +
+      threadIdx.x / warpSize;
+  if (row >= sequenceCount * headCount * headWidth)
+    return;
+  const int64_t column = row % headWidth;
+  const int64_t head = (row / headWidth) % headCount;
+  const int64_t sequence = row / (headWidth * headCount);
+  const int64_t group = head / (headCount / groupCount);
+
+  const int32_t id = ids[sequence];
+  if (id < 0 || id >= stateRows) {
+    if (lane == 0)
+      atomicCAS(deviceErrorFlag, 0, -1);
+    return;
+  }
+  const int64_t rowState = (head * headWidth + column) * stateWidth;
+  const int64_t stateSize = headCount * headWidth * stateWidth;
+  const float *initial = states + id * stateSize + rowState;
+  float *finalState = finalStates + sequence * stateSize + rowState;
+
+  float state[kSlots];
+#pragma unroll
+  for (int k = 0; k < kSlots; ++k) {
+    const int64_t channel = lane + static_cast<int64_t>(k) * warpSize;
+    state[k] = (Channels > 0 || channel < stateWidth) ? initial[channel] : 0.0F;
+  }
+
+  const float decay = a[head];
+  const int64_t bcRow = groupCount * stateWidth;
+  const float *xRow =
+      x + ((sequence * tokenCount) * headCount + head) * headWidth + column;
+  const float *dtRow = dt + sequence * tokenCount * headCount + head;
+  const float *bRow = b + sequence * tokenCount * bcRow + group * stateWidth;
+  const float *cRow = c + sequence * tokenCount * bcRow + group * stateWidth;
+  float *outputs = output + (sequence * tokenCount * headCount + head) * headWidth +
+                   column;
+  for (int64_t token = 0; token < tokenCount; ++token) {
+    const float step = softplus(dtRow[token * headCount]);
+    const float decayed = expf(step * decay);
+    const float input = xRow[token * headCount * headWidth] * step;
+    const float *bToken = bRow + token * bcRow;
+    const float *cToken = cRow + token * bcRow;
+    float sum = 0.0F;
+#pragma unroll
+    for (int k = 0; k < kSlots; ++k) {
+      const int64_t channel = lane + static_cast<int64_t>(k) * warpSize;
+      if (Channels > 0 || channel < stateWidth) {
+        state[k] = state[k] * decayed + bToken[channel] * input;
+        sum += state[k] * cToken[channel];
+      }
+    }
+    sum = waveSum(sum);
+    if (lane == 0)
+      outputs[token * headCount * headWidth] = sum;
+  }
+
+#pragma unroll
+  for (int k = 0; k < kSlots; ++k) {
+    const int64_t channel = lane + static_cast<int64_t>(k) * warpSize;
+    if (Channels > 0 || channel < stateWidth)
+      finalState[channel] = state[k];
+  }
+}
+
+bool checkedMultiply(int64_t lhs, int64_t rhs, int64_t &result) {
+  if (lhs < 0 || rhs < 0 ||
+      (rhs != 0 && lhs > std::numeric_limits<int64_t>::max() / rhs))
+    return false;
+  result = lhs * rhs;
+  return true;
+}
+
+} // namespace
+
+extern "C" int hip_ssm_scan_f32(void *stream, const float *states,
+                                const float *x, const float *dt, const float *a,
+                                const float *b, const float *c,
+                                const int32_t *ids, float *output,
+                                int64_t state_rows, int64_t sequence_count,
+                                int64_t token_count, int64_t head_count,
+                                int64_t head_width, int64_t group_count,
+                                int64_t state_width, void *device_error_flag) {
+  int64_t rows = 0;
+  int64_t outputs = 0;
+  if (!states || !x || !dt || !a || !b || !c || !ids || !output ||
+      !device_error_flag || state_rows <= 0 || sequence_count < 0 ||
+      token_count < 0 || head_width <= 0 || group_count <= 0 ||
+      state_width <= 0 || head_count <= 0 || head_count % group_count != 0 ||
+      !checkedMultiply(sequence_count, head_count, rows) ||
+      !checkedMultiply(rows, head_width, rows) ||
+      !checkedMultiply(rows, token_count, outputs)) {
+    std::fprintf(stderr, "[custom_kernels] hip_ssm_scan_f32: invalid argument\n");
+    return -1;
+  }
+  if (rows == 0)
+    return 0;
+  int device = 0;
+  int warp = 0;
+  if (hipGetDevice(&device) != hipSuccess ||
+      hipDeviceGetAttribute(&warp, hipDeviceAttributeWarpSize, device) !=
+          hipSuccess ||
+      warp <= 0) {
+    std::fprintf(stderr,
+                 "[custom_kernels] hip_ssm_scan_f32: cannot query the device\n");
+    return -1;
+  }
+  if (state_width > static_cast<int64_t>(kChannelsPerLane) * warp) {
+    std::fprintf(stderr,
+                 "[custom_kernels] hip_ssm_scan_f32: state width %lld exceeds "
+                 "%d a wave\n",
+                 static_cast<long long>(state_width), kChannelsPerLane * warp);
+    return -1;
+  }
+  const int64_t rowsPerBlock = kThreads / warp;
+  const int64_t blocks = (rows + rowsPerBlock - 1) / rowsPerBlock;
+  if (blocks > std::numeric_limits<unsigned int>::max()) {
+    std::fprintf(stderr, "[custom_kernels] hip_ssm_scan_f32: grid overflow\n");
+    return -1;
+  }
+  // The final states follow the outputs.
+  float *finalStates = output + outputs;
+  const auto launch = [&](auto kernel) {
+    (void)hipGetLastError();
+    hipLaunchKernelGGL(kernel, dim3(static_cast<unsigned int>(blocks)),
+                       dim3(kThreads), 0, static_cast<hipStream_t>(stream),
+                       states, x, dt, a, b, c, ids, output, finalStates,
+                       state_rows, sequence_count, token_count, head_count,
+                       head_width, group_count, state_width,
+                       static_cast<int *>(device_error_flag));
+    return hipGetLastError();
+  };
+  hipError_t error;
+  if (state_width == 2 * warp)
+    error = launch(ssmScanKernel<2>);
+  else if (state_width == 4 * warp)
+    error = launch(ssmScanKernel<4>);
+  else if (state_width == 8 * warp)
+    error = launch(ssmScanKernel<8>);
+  else
+    error = launch(ssmScanKernel<0>);
+  if (error != hipSuccess) {
+    std::fprintf(stderr, "[custom_kernels] hip_ssm_scan_f32: launch failed (%s)\n",
+                 hipGetErrorString(error));
+    return static_cast<int>(error);
+  }
+  return 0;
+}

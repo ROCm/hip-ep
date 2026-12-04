@@ -206,6 +206,33 @@ struct KQuantSwigluQ8_1OpLowering
   }
 };
 
+/// The rows of states, the sequences and tokens, the heads and their width,
+/// the groups and the state width.
+struct SsmScanOpLowering : public ConvertOpToLLVMPattern<SsmScanOp> {
+  using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
+
+  LogicalResult
+  matchAndRewrite(SsmScanOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Location loc = op.getLoc();
+    auto statesType = cast<MemRefType>(op.getStates().getType());
+    auto xType = cast<MemRefType>(op.getX().getType());
+    auto bType = cast<MemRefType>(op.getB().getType());
+    return callWrapper(
+        op, kWrapSsmScan, adaptor.getCtx(),
+        {adaptor.getStates(), adaptor.getX(), adaptor.getDt(), adaptor.getA(),
+         adaptor.getB(), adaptor.getC(), adaptor.getIds(), adaptor.getOutput()},
+        {getMemRefDimSize(statesType, 0, adaptor.getStates(), rewriter, loc),
+         getMemRefDimSize(xType, 0, adaptor.getX(), rewriter, loc),
+         getMemRefDimSize(xType, 1, adaptor.getX(), rewriter, loc),
+         createI64(rewriter, loc, xType.getDimSize(2)),
+         createI64(rewriter, loc, xType.getDimSize(3)),
+         createI64(rewriter, loc, bType.getDimSize(2)),
+         createI64(rewriter, loc, statesType.getDimSize(3))},
+        rewriter);
+  }
+};
+
 // The cache shape gives C, G and D; the query B, S and H; the mask's batch is
 // 1 or B. The mask's and the output's S go along for the wrapper to check
 // against the query's.
@@ -261,7 +288,8 @@ void populateKQuantLoweringPatterns(const LLVMTypeConverter &converter,
                                     RewritePatternSet &patterns) {
   patterns.add<QuantizeQ8_1OpLowering, SkipRmsNormQ8_1OpLowering,
                KQuantMatmulOpLowering, KQuantMatmulQ8_1OpLowering,
-               KQuantSwigluQ8_1OpLowering, TokenMajorGqaOpLowering>(converter);
+               KQuantSwigluQ8_1OpLowering, SsmScanOpLowering,
+               TokenMajorGqaOpLowering>(converter);
 }
 
 } // namespace hip
