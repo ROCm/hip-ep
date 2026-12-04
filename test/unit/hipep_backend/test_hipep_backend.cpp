@@ -228,7 +228,8 @@ struct Context {
   }
   /// ggml_pad: `rows` rows of zeros after the last.
   Tensor *padRows(const Tensor *a, int32_t rows) {
-    Tensor *r = tensor(a->type, {a->ne[0], a->ne[1] + rows, a->ne[2], a->ne[3]});
+    Tensor *r =
+        tensor(a->type, {a->ne[0], a->ne[1] + rows, a->ne[2], a->ne[3]});
     r->opParams[3] = rows;
     r->op = "PAD";
     r->src[0] = a;
