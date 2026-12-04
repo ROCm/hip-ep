@@ -572,6 +572,33 @@ def Ggml_SsmConvOp : Ggml_Op<"ssm_conv", [Pure]> {
   let ggmlOperation = "SSM_CONV";
 }
 
+def Ggml_SsmScanOp : Ggml_Op<"ssm_scan", [Pure]> {
+  let summary = "A selective state-space scan (Mamba)";
+  let description = [{
+    GGML's SSM_SCAN (`ggml_ssm_scan`): each sequence continues the state row
+    `ids` names; one row of the per-token outputs, then
+    `state_snapshot_count` snapshots of each sequence's state. `a` is one
+    decay a head (Mamba-2) or one a state channel and head (Mamba-1).
+  }];
+  let arguments = (ins
+    AnyRankedTensor:$state,
+    AnyRankedTensor:$x,
+    AnyRankedTensor:$dt,
+    AnyRankedTensor:$a,
+    AnyRankedTensor:$b,
+    AnyRankedTensor:$c,
+    AnyRankedTensor:$ids,
+    I64Attr:$state_snapshot_count
+  );
+  let results = (outs AnyRankedTensor:$result);
+
+  let ggmlOperation = "SSM_SCAN";
+  let ggmlParameters = "SsmScanParameters";
+  let ggmlSources = [
+    FromI32<"state_snapshot_count", 0, "stateSnapshotCount">
+  ];
+}
+
 def Ggml_GatedDeltaNetOp : Ggml_Op<"gated_delta_net", [Pure]> {
   let summary = "Gated delta rule recurrent attention";
   let description = [{
