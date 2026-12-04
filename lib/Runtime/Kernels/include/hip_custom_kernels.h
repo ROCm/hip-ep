@@ -4824,7 +4824,10 @@ HIP_KERNEL_API int hip_kquant_mmq_f32(void *stream, const float *activation,
 
 /* Attention of F32 `query` [B, T, H, D] over a token-major F16 cache
  * [B, capacity, G, D] under an additive F16 `mask` [1|B, T, capacity], into
- * F32 `output` [B, T, H, D], on llama.cpp's tile kernel. `written_rows`, when
+ * F32 `output` [B, T, H, Dv], on llama.cpp's tile kernel. The values are the
+ * first Dv (`value_dim`) columns of `value_cache` [B, capacity, G,
+ * `value_width`]: D itself, or a latent attention's narrower values read from
+ * its keys' cache. `written_rows`, when
  * not null, are the `written_row_count` cache rows just written: rows past
  * the largest are not read. `sinks`, when not null, are a logit per query
  * head [H] that joins each query's softmax and attends to nothing. `scratch`
@@ -4836,8 +4839,9 @@ HIP_KERNEL_API int hip_token_major_gqa(
     const void *value_cache, const void *mask, float *output,
     int64_t batch_count, int64_t query_tokens, int64_t query_heads,
     int64_t kv_heads, int64_t cache_capacity, const int64_t *written_rows,
-    int64_t written_row_count, int64_t head_dim, int64_t mask_batch_count,
-    float scale, const float *sinks, void *scratch, size_t scratch_size);
+    int64_t written_row_count, int64_t head_dim, int64_t value_dim,
+    int64_t value_width, int64_t mask_batch_count, float scale,
+    const float *sinks, void *scratch, size_t scratch_size);
 
 /* Head dimensions hip_token_major_gqa has a tile kernel for. */
 static inline int hip_token_major_gqa_head_dimension_valid(int64_t head_dim) {
@@ -4846,10 +4850,20 @@ static inline int hip_token_major_gqa_head_dimension_valid(int64_t head_dim) {
          head_dim == 256 || head_dim == 512;
 }
 
+/* Key and value widths it has one for: alike, or 320 and 256 (32 query heads
+ * a key head). */
+static inline int hip_token_major_gqa_dimensions_valid(int64_t head_dim,
+                                                       int64_t value_dim) {
+  return value_dim == head_dim
+             ? hip_token_major_gqa_head_dimension_valid(head_dim)
+             : head_dim == 320 && value_dim == 256;
+}
+
 /* 0 when hip_token_major_gqa takes no call of this shape. */
 HIP_KERNEL_API size_t hip_token_major_gqa_scratch_size(
     int64_t batch_count, int64_t query_tokens, int64_t query_heads,
-    int64_t kv_heads, int64_t cache_capacity, int64_t head_dim);
+    int64_t kv_heads, int64_t cache_capacity, int64_t head_dim,
+    int64_t value_dim);
 
 /* fp16 causal paged attention. Metadata pointers may be host or device memory.
  * scratch is device memory of at least hip_paged_attention_scratch_bytes()

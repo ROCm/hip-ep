@@ -52,6 +52,27 @@ static bool isKnownContiguous(Value value) {
   return hasDenseInputEvidence(value);
 }
 
+/// Whether `value` is the first columns of each of `key`'s rows: a latent
+/// attention reads its values from its keys' cache (a view of the keys at
+/// their start, in their strides, narrower).
+static bool isLeadingColumnsOf(Value value, Value key) {
+  auto view = value.getDefiningOp<ggml::ViewOp>();
+  auto valueType = dyn_cast<RankedTensorType>(value.getType());
+  auto keyType = dyn_cast<RankedTensorType>(key.getType());
+  if (!view || view.getInput() != key || !view->hasOneUse() || !valueType ||
+      !keyType || valueType.getElementType() != keyType.getElementType() ||
+      valueType.getShape().drop_back() != keyType.getShape().drop_back() ||
+      ShapedType::isDynamic(valueType.getDimSize(3)) ||
+      ShapedType::isDynamic(keyType.getDimSize(3)) ||
+      valueType.getDimSize(3) >= keyType.getDimSize(3))
+    return false;
+  ArrayRef<Attribute> valueStrides = getConvertedGgmlStrides(value);
+  ArrayRef<Attribute> keyStrides = getConvertedGgmlStrides(key);
+  Attribute valueOffset = getConvertedGgmlOffset(value);
+  return !valueStrides.empty() && valueStrides == keyStrides && valueOffset &&
+         valueOffset == getConvertedGgmlOffset(key);
+}
+
 /// Recognize the layout boundary around GGML FLASH_ATTN_EXT and retain its
 /// explicit-mask semantics in one HIP operation. This is deliberately a
 /// pre-conversion fusion: erasing the now-dead source permutes is safe in the
@@ -110,13 +131,19 @@ struct FuseFlashAttentionLayout final
         !valueType.getElementType().isF16() ||
         !maskType.getElementType().isF16() ||
         resultType.getShape().drop_back() != queryType.getShape().drop_back() ||
-        resultType.getDimSize(3) != queryType.getDimSize(3) ||
-        valueType != keyType) {
+        resultType.getDimSize(3) != valueType.getDimSize(3)) {
       return rewriter.notifyMatchFailure(
-          op, "requires F32 BSHD query/result and matching F16 BSGD caches");
+          op, "requires F32 BSHD query/result and F16 BSGD caches");
+    }
+    // The values: a cache like the keys', or the first columns of the keys'.
+    const bool latentValues = valueType != keyType;
+    if (latentValues && !isLeadingColumnsOf(value, key)) {
+      return rewriter.notifyMatchFailure(
+          op, "requires the values' cache to be the keys' or their first "
+              "columns");
     }
     if (!isKnownContiguous(query) || !isKnownContiguous(key) ||
-        !isKnownContiguous(value)) {
+        (!latentValues && !isKnownContiguous(value))) {
       return rewriter.notifyMatchFailure(
           op, "requires contiguous token-major query and cache inputs");
     }
@@ -124,6 +151,7 @@ struct FuseFlashAttentionLayout final
     const int64_t batch = queryType.getDimSize(0);
     const int64_t queryHeads = queryType.getDimSize(2);
     const int64_t headDimension = queryType.getDimSize(3);
+    const int64_t valueDimension = valueType.getDimSize(3);
     // The cache's slots may be the session's (dynamic): the kernel takes
     // them at run time, and the mask must cover the same slots.
     const int64_t cacheCapacity = keyType.getDimSize(1);
@@ -134,11 +162,13 @@ struct FuseFlashAttentionLayout final
         ShapedType::isDynamic(kvHeads) || kvHeads <= 0 ||
         (!sessionCapacity && cacheCapacity <= 0) ||
         ShapedType::isDynamic(headDimension) ||
-        !isTokenMajorGqaHeadDimension(headDimension) ||
+        ShapedType::isDynamic(valueDimension) ||
+        !isTokenMajorGqaDimensions(headDimension, valueDimension) ||
         queryHeads % kvHeads != 0 ||
         // 512-wide heads run only grouped: two or more query heads a key
-        // head.
+        // head; a latent attention's, 32 a key head.
         (headDimension == 512 && queryHeads == kvHeads) ||
+        (latentValues && (queryHeads / kvHeads) % 32 != 0) ||
         keyType.getDimSize(0) != batch ||
         keyType.getDimSize(3) != headDimension ||
         (maskType.getDimSize(0) != 1 && maskType.getDimSize(0) != batch) ||
@@ -153,8 +183,9 @@ struct FuseFlashAttentionLayout final
           "cannot prove matching query and mask token dimensions for fused "
           "HIP attention");
     }
-    // The result has the query's extents.
-    for (int64_t dimension = 0; dimension < queryType.getRank(); ++dimension) {
+    // The result has the query's extents, but for the values' width.
+    for (int64_t dimension = 0; dimension < queryType.getRank() - 1;
+         ++dimension) {
       if (!haveEquivalentGgmlDimensionExtent(query, dimension, op.getResult(),
                                              dimension)) {
         return op.emitOpError(
@@ -185,15 +216,19 @@ struct FuseFlashAttentionLayout final
         return rewriter.notifyMatchFailure(
             op, "requires f32 attention sinks, one per query head");
     }
+    Operation *valueView = latentValues ? value.getDefiningOp() : nullptr;
     auto fused = TokenMajorGqaOp::create(
         rewriter, op.getLoc(), TypeRange{resultType}, *context, query, key,
-        value, mask, sinks, /*written_rows=*/Value(), init, op.getScaleAttr());
+        latentValues ? key : value, mask, sinks, /*written_rows=*/Value(), init,
+        op.getScaleAttr());
     copyGgmlResultProvenanceAttrs(op, fused);
 
     rewriter.replaceOp(op, fused.getResultTensors());
     rewriter.eraseOp(queryPermute);
     rewriter.eraseOp(keyPermute);
     rewriter.eraseOp(valuePermute);
+    if (valueView)
+      rewriter.eraseOp(valueView);
     return success();
   }
 };

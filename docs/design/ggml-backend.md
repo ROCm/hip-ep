@@ -80,7 +80,9 @@ with YaRN), `GLU` (SwiGLU, SWIGLU_OAI, GEGLU and GEGLU_ERF,
 of two operands or the halves of one), `GET_ROWS` (F32, or the rows of one
 packed table, decoded), `SET_ROWS` (F32 rows
 into an F16 cache, or an F32 state), `FLASH_ATTN_EXT` (masked, with or without attention sinks,
-head widths 40 to 128, 256 and, grouped, 512, on llama.cpp's tile kernel), the views (`VIEW`,
+head widths 40 to 128, 256 and, grouped, 512, and a latent attention's
+320-wide keys whose first 256 columns are its values, 32 query heads a key
+head, on llama.cpp's tile kernel), the views (`VIEW`,
 `RESHAPE`, `PERMUTE`, `TRANSPOSE`), a router's `SOFT_MAX`, `ARGSORT`, `TOP_K`,
 `SUM_ROWS`, `SUB`, `DIV`, `SCALE` and `CLAMP`, the experts' `MUL_MAT_ID`
 and their biases' `ADD_ID`, `PAD` (zeros; llama.cpp's backend sampling
@@ -267,7 +269,7 @@ and lowered to the runtime (`lib/Runtime/real/kquant.cpp`,
 | `hip.kquant_mul_mat_id_q8_1` | each route by its expert's matrix (MUL_MAT_ID; MMQ over expert-sorted rows for a prompt), with the expert's bias (ADD_ID) |
 | `hip.kquant_mul_mat_id_swiglu_q8_1` | the experts' gate and up projections, their biases and their SwiGLU or SWIGLU_OAI |
 | `hip.kquant_mul_mat_id_weighted_sum_q8_1` | the experts' down projections and biases summed by the routes' weights |
-| `hip.token_major_gqa` | grouped-query attention over a token-major F16 KV cache under an additive mask, with attention sinks (llama.cpp's tile kernel) |
+| `hip.token_major_gqa` | grouped-query attention over a token-major F16 KV cache under an additive mask, with attention sinks, its values the cache's or the keys' first columns (llama.cpp's tile kernel) |
 
 The packed-weight kernels read the K-quants Q4_K, Q5_K and Q6_K with products
 of their own and every other format through one decoder of 32 values

@@ -2277,15 +2277,18 @@ int wrap_strided_gather(RuntimeState *state, const void *source, void *output,
                         int64_t n2, int64_t n3, int64_t offset, int64_t s0,
                         int64_t s1, int64_t s2, int64_t s3);
 
-// query and output [B, S, H, D] f32; caches [B, C, G, D] f16; mask
-// [1|B, 1, S, C] f16. written_rows (nullable) holds written_row_count i64
-// cache rows; sinks (nullable) one f32 logit per query head.
+// query [B, S, H, D] and output [B, S, H, Dv] f32; key cache [B, C, G, D]
+// and value cache [B, C, G, value_width] f16, the values its first Dv
+// (value_dimension) columns; mask [1|B, 1, S, C] f16. written_rows (nullable)
+// holds written_row_count i64 cache rows; sinks (nullable) one f32 logit per
+// query head.
 int wrap_token_major_gqa(RuntimeState *state, const float *query,
                          const void *key_cache, const void *value_cache,
                          const void *mask, float *output, int64_t batch_count,
                          int64_t query_tokens, int64_t query_heads,
                          int64_t kv_heads, int64_t cache_capacity,
-                         int64_t head_dimension, int64_t mask_batch_count,
+                         int64_t head_dimension, int64_t value_dimension,
+                         int64_t value_width, int64_t mask_batch_count,
                          int64_t mask_query_tokens, int64_t output_query_tokens,
                          float scale, const void *written_rows,
                          int64_t written_row_count, const void *sinks);

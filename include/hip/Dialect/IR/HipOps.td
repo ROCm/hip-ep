@@ -7800,14 +7800,17 @@ def Hip_TokenMajorGqaOp : Hip_DpsOp_AutoReifyInfer<"token_major_gqa", "Output",
                                                    [AttrSizedOperandSegments]> {
   let summary = "Grouped-query attention over a cached token-major KV state";
   let description = [{
-    Attention of F32 `query` `[B, S, H, D]` over F16 `key_cache` and
-    `value_cache` `[B, C, G, D]` (token-major: a row of `C` holds every KV
-    head) under an additive F16 `mask` `[1|B, 1, S, C]`, into F32 `output`
-    `[B, S, H, D]`. The caches are only read; `H` is a multiple of `G`.
+    Attention of F32 `query` `[B, S, H, D]` over F16 `key_cache` `[B, C, G,
+    D]` and `value_cache` `[B, C, G, W]` (token-major: a row of `C` holds
+    every KV head) under an additive F16 `mask` `[1|B, 1, S, C]`, into F32
+    `output` `[B, S, H, Dv]`: the values are the first `Dv` columns of
+    `value_cache`'s rows - all of them, or a latent attention's values read
+    from its keys' cache. The caches are only read; `H` is a multiple of `G`.
     Unlike `hip.gqa`, which appends to a BNSH cache and masks by sequence
     lengths, the cache is written beforehand (by `hip.scatter_nd`) and the
     mask says which rows each query sees. Only `S` and `C` may be dynamic.
-    `D` is one of 40, 64, 72, 80, 96, 112, 128 and 256.
+    `D` and `Dv` are one of 40, 64, 72, 80, 96, 112, 128, 256 and 512, or `D`
+    320 and `Dv` 256.
 
     `written_rows`, optional i64 `[1, 1, 1, S]`, are the cache rows the
     preceding update wrote for these queries: the rows past the largest are
