@@ -1389,4 +1389,29 @@ def SplitDuplicateDpsInitsPass
   ];
 }
 
+def FoldSliceIntoConvPass
+    : Pass<"hip-fold-slice-into-conv", "mlir::func::FuncOp"> {
+  let summary = "Compute only the sliced outputs of a hip.conv";
+  let description = [{
+    A static tensor.extract_slice that is the only reader of a 2-D hip.conv
+    becomes a convolution of just the sliced outputs: an output-channel slice
+    slices the filter rows and bias entries at compile time, a batch slice
+    slices the input's batch, and a spatial crop convolves the matching crop
+    of the input with the slice's step folded into the stride and the pads
+    recomputed for the crop. A crop of the input is a copy, so a spatial
+    crop is taken only when it keeps at most half of the output positions.
+    Ungrouped, undilated convolutions; a channel slice needs a readable
+    constant filter and bias.
+
+    With `fold-steps=false`, a slice that steps over spatial positions is
+    left as it is: the step would raise the convolution's stride, which pays
+    off only where a strided convolution runs in proportion to its outputs.
+  }];
+  let options = [
+    Option<"foldSteps", "fold-steps", "bool", /*default=*/"true",
+           "Fold a spatial step of the slice into the convolution's stride">
+  ];
+  let dependentDialects = ["mlir::tensor::TensorDialect"];
+}
+
 #endif // HIP_PASSES
