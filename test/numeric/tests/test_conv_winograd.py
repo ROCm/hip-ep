@@ -236,7 +236,6 @@ class TestConvWinogradPooledInput:
         _check_corner_tiles(actual[0], expected[0], n, h, w)
 
 
-
 def _make_exact_model(c, k, h, w, activation, seed=17):
     """A 3x3 conv whose Winograd arithmetic is exact: integer inputs (passed
     in by the caller) and dyadic weights keep every fp16 transform and every
@@ -250,8 +249,12 @@ def _make_exact_model(c, k, h, w, activation, seed=17):
     wt[:, 0, 1, 1] = 64.0
     nodes = [
         helper.make_node(
-            "Conv", ["x", "w", "b"], ["c" if activation != "none" else "y"],
-            kernel_shape=[3, 3], strides=[1, 1], pads=[1, 1, 1, 1],
+            "Conv",
+            ["x", "w", "b"],
+            ["c" if activation != "none" else "y"],
+            kernel_shape=[3, 3],
+            strides=[1, 1],
+            pads=[1, 1, 1, 1],
         )
     ]
     if activation == "leaky_relu":
