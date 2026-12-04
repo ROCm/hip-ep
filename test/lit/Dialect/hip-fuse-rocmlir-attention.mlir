@@ -700,3 +700,115 @@ func.func @main_graph(%ctx: !hip.context, %q: tensor<1x2x64x32xf16>,
       outs(%e3 : tensor<1x128x32xf16>) : tensor<1x128x32xf16>
   return %y : tensor<1x128x32xf16>
 }
+
+// -----
+
+// A decomposed relative-position bias: the scores are viewed as
+// [batch, rows, h, w], a [.., h, 1] and a [.., 1, w] term are added, and the
+// sum is viewed back before the softmax. The reshapes keep each softmax row
+// one row of Q @ K^T, so the views and adds ride along before the softmax and
+// both bias terms become inputs of the merged kernel.
+
+// CHECK-LABEL: func.func @mlir_
+// CHECK-SAME: (%[[Q:[^:]*]]: tensor<2x16x32xf16>, %[[K:[^:]*]]: tensor<2x16x32xf16>, %[[RH:[^:]*]]: tensor<2x16x4x1xf16>, %[[RW:[^:]*]]: tensor<2x16x1x4xf16>, %[[V:[^:]*]]: tensor<2x16x32xf16>) -> tensor<2x16x32xf16>
+// CHECK: hip.matmul({{.*}}) ins(%[[Q]], %[[K]]
+// CHECK: hip.add
+// CHECK: hip.add
+// CHECK: hip.miopen.softmax
+// CHECK: hip.matmul({{.*}}) ins(%{{.*}}, %[[V]]
+
+// CHECK-LABEL: func.func @main_graph
+// CHECK-NOT: hip.miopen.softmax
+// CHECK: hip.rocmlir
+// CHECK-NOT: hip.rocmlir
+// CHECK-NOT: hip.miopen.softmax
+// CHECK: return
+
+// OFF-LABEL: func.func @main_graph
+// OFF: hip.rocmlir
+// OFF: hip.miopen.softmax
+// OFF: hip.rocmlir
+func.func @main_graph(%ctx: !hip.context, %q: tensor<2x16x32xf16>,
+                      %k: tensor<2x16x32xf16>, %rh: tensor<2x16x4x1xf16>,
+                      %rw: tensor<2x16x1x4xf16>, %v: tensor<2x16x32xf16>)
+    -> tensor<2x16x32xf16> {
+  %e0 = tensor.empty() : tensor<2x16x16xf16>
+  %s = hip.matmul(%ctx) ins(%q, %k : tensor<2x16x32xf16>, tensor<2x16x32xf16>)
+      outs(%e0 : tensor<2x16x16xf16>) {transB = 1 : i64} : tensor<2x16x16xf16>
+  %g = tensor.expand_shape %s [[0], [1], [2, 3]] output_shape [2, 16, 4, 4]
+      : tensor<2x16x16xf16> into tensor<2x16x4x4xf16>
+  %e1 = tensor.empty() : tensor<2x16x4x4xf16>
+  %a = hip.add(%ctx) ins(%g, %rh : tensor<2x16x4x4xf16>, tensor<2x16x4x1xf16>)
+      outs(%e1 : tensor<2x16x4x4xf16>) -> tensor<2x16x4x4xf16>
+  %e2 = tensor.empty() : tensor<2x16x4x4xf16>
+  %b = hip.add(%ctx) ins(%a, %rw : tensor<2x16x4x4xf16>, tensor<2x16x1x4xf16>)
+      outs(%e2 : tensor<2x16x4x4xf16>) -> tensor<2x16x4x4xf16>
+  %f = tensor.collapse_shape %b [[0], [1], [2, 3]]
+      : tensor<2x16x4x4xf16> into tensor<2x16x16xf16>
+  %e3 = tensor.empty() : tensor<2x16x16xf16>
+  %p = hip.miopen.softmax(%ctx) ins(%f : tensor<2x16x16xf16>)
+      outs(%e3 : tensor<2x16x16xf16>) -> tensor<2x16x16xf16>
+  %e4 = tensor.empty() : tensor<2x16x32xf16>
+  %y = hip.matmul(%ctx) ins(%p, %v : tensor<2x16x16xf16>, tensor<2x16x32xf16>)
+      outs(%e4 : tensor<2x16x32xf16>) : tensor<2x16x32xf16>
+  return %y : tensor<2x16x32xf16>
+}
+
+// -----
+
+// The same bias views with the softmax over the w axis of the
+// [batch, rows, h, w] view: each softmax row is a quarter of a score row, so
+// the kernels stay apart.
+
+// CHECK-LABEL: func.func @main_graph
+// CHECK: hip.rocmlir
+// CHECK: hip.miopen.softmax
+// CHECK: hip.rocmlir
+func.func @main_graph(%ctx: !hip.context, %q: tensor<2x16x32xf16>,
+                      %k: tensor<2x16x32xf16>, %rh: tensor<2x16x4x1xf16>,
+                      %v: tensor<2x16x32xf16>) -> tensor<2x16x32xf16> {
+  %e0 = tensor.empty() : tensor<2x16x16xf16>
+  %s = hip.matmul(%ctx) ins(%q, %k : tensor<2x16x32xf16>, tensor<2x16x32xf16>)
+      outs(%e0 : tensor<2x16x16xf16>) {transB = 1 : i64} : tensor<2x16x16xf16>
+  %g = tensor.expand_shape %s [[0], [1], [2, 3]] output_shape [2, 16, 4, 4]
+      : tensor<2x16x16xf16> into tensor<2x16x4x4xf16>
+  %e1 = tensor.empty() : tensor<2x16x4x4xf16>
+  %a = hip.add(%ctx) ins(%g, %rh : tensor<2x16x4x4xf16>, tensor<2x16x4x1xf16>)
+      outs(%e1 : tensor<2x16x4x4xf16>) -> tensor<2x16x4x4xf16>
+  %e3 = tensor.empty() : tensor<2x16x4x4xf16>
+  %p = hip.miopen.softmax(%ctx) ins(%a : tensor<2x16x4x4xf16>)
+      outs(%e3 : tensor<2x16x4x4xf16>) -> tensor<2x16x4x4xf16>
+  %f = tensor.collapse_shape %p [[0], [1], [2, 3]]
+      : tensor<2x16x4x4xf16> into tensor<2x16x16xf16>
+  %e4 = tensor.empty() : tensor<2x16x32xf16>
+  %y = hip.matmul(%ctx) ins(%f, %v : tensor<2x16x16xf16>, tensor<2x16x32xf16>)
+      outs(%e4 : tensor<2x16x32xf16>) : tensor<2x16x32xf16>
+  return %y : tensor<2x16x32xf16>
+}
+
+// -----
+
+// A transpose of the scores before the softmax normalizes over the queries
+// instead of the keys, so the kernels stay apart.
+
+// CHECK-LABEL: func.func @main_graph
+// CHECK: hip.rocmlir
+// CHECK: hip.miopen.softmax
+// CHECK: hip.rocmlir
+func.func @main_graph(%ctx: !hip.context, %q: tensor<2x16x32xf16>,
+                      %k: tensor<2x16x32xf16>, %v: tensor<2x16x32xf16>)
+    -> tensor<2x16x32xf16> {
+  %e0 = tensor.empty() : tensor<2x16x16xf16>
+  %s = hip.matmul(%ctx) ins(%q, %k : tensor<2x16x32xf16>, tensor<2x16x32xf16>)
+      outs(%e0 : tensor<2x16x16xf16>) {transB = 1 : i64} : tensor<2x16x16xf16>
+  %e1 = tensor.empty() : tensor<2x16x16xf16>
+  %t = hip.transpose(%ctx) ins(%s : tensor<2x16x16xf16>)
+      outs(%e1 : tensor<2x16x16xf16>) {perm = [0, 2, 1]} : tensor<2x16x16xf16>
+  %e3 = tensor.empty() : tensor<2x16x16xf16>
+  %p = hip.miopen.softmax(%ctx) ins(%t : tensor<2x16x16xf16>)
+      outs(%e3 : tensor<2x16x16xf16>) -> tensor<2x16x16xf16>
+  %e4 = tensor.empty() : tensor<2x16x32xf16>
+  %y = hip.matmul(%ctx) ins(%p, %v : tensor<2x16x16xf16>, tensor<2x16x32xf16>)
+      outs(%e4 : tensor<2x16x32xf16>) : tensor<2x16x32xf16>
+  return %y : tensor<2x16x32xf16>
+}
