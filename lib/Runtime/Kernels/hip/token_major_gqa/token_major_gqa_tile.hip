@@ -107,6 +107,9 @@ __host__ __device__ constexpr TileConfig tileConfig(bool rdna, int d,
     CASE(256,  2,  64, 8,  32,  64) CASE(256,  4, 128, 6,  32, 256)
     CASE(256,  8, 128, 6,  32, 256) CASE(256, 16, 256, 5,  32, 256)
     CASE(256, 32, 256, 3,  64, 128)
+    CASE(512,  2,  64, 2,  64,  64) CASE(512,  4, 128, 2,  64,  64)
+    CASE(512,  8, 256, 2,  64,  64) CASE(512, 16, 256, 4,  64,  64)
+    CASE(512, 32, 256, 2, 128,  64)
   } else {
     CASE( 64,  2,  64, 3,  32,  64) CASE( 64,  4, 128, 3,  64,  64)
     CASE( 64,  8, 128, 2,  32,  64) CASE( 64, 16, 256, 2, 128,  64)
@@ -117,6 +120,9 @@ __host__ __device__ constexpr TileConfig tileConfig(bool rdna, int d,
     CASE(256,  2, 256, 2, 128,  64) CASE(256,  4, 256, 2,  64, 128)
     CASE(256,  8, 256, 2,  64, 128) CASE(256, 16, 256, 2,  32, 128)
     CASE(256, 32, 256, 2,  32, 128)
+    CASE(512,  2,  64, 2,  64,  64) CASE(512,  4, 128, 2,  64,  64)
+    CASE(512,  8, 256, 2,  64,  64) CASE(512, 16, 256, 2,  64,  64)
+    CASE(512, 32, 512, 1, 128,  64)
   }
   // 40, 72, 80, 96 and 112 use the same table on every AMD GPU.
   CASE( 40,  2,  64, 2,  32,  40) CASE( 40,  4, 128, 2,  32,  40)
@@ -1162,6 +1168,10 @@ int visitTile(const TileAttentionArgs &a, Visitor &&visit) {
     return visitShape<128>(a, visit);
   case 256:
     return visitShape<256>(a, visit);
+  // Only with query heads grouped over a key head (a mask, whole tiles):
+  // llama.cpp has no one-column 512 instance either.
+  case 512:
+    return visitShape<512>(a, visit);
   default:
     return kTileUnsupported;
   }

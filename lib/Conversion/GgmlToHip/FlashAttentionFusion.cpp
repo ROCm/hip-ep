@@ -135,7 +135,11 @@ struct FuseFlashAttentionLayout final
         (!sessionCapacity && cacheCapacity <= 0) ||
         ShapedType::isDynamic(headDimension) ||
         !isTokenMajorGqaHeadDimension(headDimension) ||
-        queryHeads % kvHeads != 0 || keyType.getDimSize(0) != batch ||
+        queryHeads % kvHeads != 0 ||
+        // 512-wide heads run only grouped: two or more query heads a key
+        // head.
+        (headDimension == 512 && queryHeads == kvHeads) ||
+        keyType.getDimSize(0) != batch ||
         keyType.getDimSize(3) != headDimension ||
         (maskType.getDimSize(0) != 1 && maskType.getDimSize(0) != batch) ||
         maskType.getDimSize(1) != 1 ||
