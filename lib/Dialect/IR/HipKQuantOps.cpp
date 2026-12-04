@@ -14,8 +14,8 @@
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/Support/MathExtras.h"
 
-#include <cmath>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <optional>
 
