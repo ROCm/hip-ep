@@ -7499,6 +7499,44 @@ def Hip_KQuantSwigluQ8_1Op : Hip_DpsOp_AutoReifyInfer<"kquant_swiglu_q8_1"> {
   let hasVerifier = 1;
 }
 
+def Hip_MoeRouteOp : Hip_DpsOp_AutoReify<"moe_route"> {
+  let summary = "A mixture of experts' routing: gate, top-k, weights";
+  let description = [{
+    For each row of F32 router `logits` `[..., E]`: gate them (`gate`
+    "softmax": a softmax over the experts; "none": the logits), select the `k`
+    largest in descending order (ties to the lower expert) into i32
+    `outputs[1]` `[..., k]`, and their weights into F32 `outputs[0]`
+    `[..., k]`: divided by `max(sum, denominator_floor)` when the floor is
+    positive (with `additive_floor`, by `sum + denominator_floor`), or a
+    softmax over them (`delayed_softmax`, gate "none"), times `scale`. `E` is
+    at most 256 and `k` at most 32 (`include/hip/moe_route_abi.h`).
+
+    Example:
+    ```mlir
+    hip.moe_route(%ctx) ins(%logits : memref<1x1x4x128xf32, 1>)
+        outs(%w, %ids : memref<1x1x4x8xf32, 1>, memref<1x1x4x8xi32, 1>)
+        {k = 8 : i64, gate = "softmax", denominator_floor = 6.1e-05 : f32}
+    ```
+  }];
+  let arguments = (ins
+    Hip_ContextType:$ctx,
+    Hip_TensorOrMemRef:$logits,
+    Variadic<Hip_TensorOrMemRef>:$outputs,
+    I64Attr:$k,
+    StrAttr:$gate,
+    F32Attr:$denominator_floor,
+    DefaultValuedAttr<BoolAttr, "false">:$delayed_softmax,
+    DefaultValuedAttr<F32Attr, "1.0f">:$scale,
+    DefaultValuedAttr<BoolAttr, "false">:$additive_floor
+  );
+  let assemblyFormat = [{
+    `(` $ctx `)` `ins` `(` $logits `:` type($logits) `)`
+    `outs` `(` $outputs `:` type($outputs) `)`
+    attr-dict (`:` type($result_tensors)^)?
+  }];
+  let hasVerifier = 1;
+}
+
 def Hip_TokenMajorGqaOp : Hip_DpsOp_AutoReifyInfer<"token_major_gqa"> {
   let summary = "Grouped-query attention over a cached token-major KV state";
   let description = [{
