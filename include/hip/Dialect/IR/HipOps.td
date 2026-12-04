@@ -5854,6 +5854,10 @@ def Hip_PadOp : Hip_DpsOp_WithInfer<"pad", "Output", [AttrSizedOperandSegments]>
     `outs` `(` $output `:` type($output) `)`
     attr-dict (`:` type($result_tensors)^)?
   }];
+
+  // Forwards the input of a Pad that pads nothing. See
+  // lib/Dialect/IR/HipPadCanonicalize.cpp.
+  let hasCanonicalizer = 1;
 }
 
 def Hip_TileOp : Hip_DpsOp_WithInfer<"tile"> {
