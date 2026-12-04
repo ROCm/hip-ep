@@ -8,8 +8,9 @@
 // normalization; with or without the affine tail; ranks above 4 through their
 // collapse/expand pack. A residual Add feeding the norm folds into
 // hip.skip_layer_norm when its operands' runtime extents are proven equal.
-// Chains over a non-last axis, with a non-constant epsilon, that regroup
-// rows, or in bf16 are left alone.
+// A chain over one inner axis of a static tensor folds between transposes
+// that move that axis last and back. Inner-axis chains on dynamic tensors,
+// with a non-constant epsilon, that regroup rows, or in bf16 are left alone.
 //
 // The second RUN line follows with the rocMLIR fusion: the pass runs in the
 // shared head before it, so the chain and its residual are folded before the
@@ -88,10 +89,50 @@ module {
     return %y : tensor<8x2xf32>
   }
 
+  // The norm over axis 0 runs on x transposed to put that axis last. The
+  // scale varies along axis 1, not the normalized one, so it stays a Mul.
   // CHECK-LABEL: func.func @not_last_axis
-  // CHECK-NOT: hip.layer_norm
-  // CHECK: hip.reduce_mean
-  // CHECK: return
+  // CHECK-SAME: (%[[CTX:.*]]: !hip.context, %[[X:.*]]: tensor<8x2xf32>, %[[G:.*]]: tensor<2xf32>)
+  // CHECK-NOT: hip.reduce_mean
+  // CHECK: %[[T:.*]] = hip.transpose(%[[CTX]]) ins(%[[X]] : tensor<8x2xf32>)
+  // CHECK-SAME: perm = [1, 0]
+  // CHECK: %[[N:.*]] = hip.layer_norm(%[[CTX]])
+  // CHECK-SAME: ins(%[[T]], %{{.*}} : tensor<2x8xf32>, tensor<8xf32>)
+  // CHECK: %[[B:.*]] = hip.transpose(%[[CTX]]) ins(%[[N]] : tensor<2x8xf32>)
+  // CHECK-SAME: perm = [1, 0]
+  // CHECK: %[[Y:.*]] = hip.mul(%[[CTX]]) ins(%[[B]], %[[G]] :
+  // CHECK: return %[[Y]]
+
+  // ConvNeXt's LayerNorm2d: the channels of NCHW, gamma and beta [C, 1, 1].
+  func.func @channel_axis_nchw(%x: tensor<1x8x4x4xf16>, %g: tensor<8x1x1xf16>, %b: tensor<8x1x1xf16>) -> tensor<1x8x4x4xf16> {
+    %eps = "onnx.Constant"() {value = dense<9.99999997E-7> : tensor<f16>} : () -> tensor<f16>
+    %mean = "onnx.ReduceMean"(%x) {axes = [1], keepdims = 1 : si64} : (tensor<1x8x4x4xf16>) -> tensor<1x1x4x4xf16>
+    %d = "onnx.Sub"(%x, %mean) : (tensor<1x8x4x4xf16>, tensor<1x1x4x4xf16>) -> tensor<1x8x4x4xf16>
+    %sq = "onnx.Mul"(%d, %d) : (tensor<1x8x4x4xf16>, tensor<1x8x4x4xf16>) -> tensor<1x8x4x4xf16>
+    %var = "onnx.ReduceMean"(%sq) {axes = [1], keepdims = 1 : si64} : (tensor<1x8x4x4xf16>) -> tensor<1x1x4x4xf16>
+    %ve = "onnx.Add"(%var, %eps) : (tensor<1x1x4x4xf16>, tensor<f16>) -> tensor<1x1x4x4xf16>
+    %s = "onnx.Sqrt"(%ve) : (tensor<1x1x4x4xf16>) -> tensor<1x1x4x4xf16>
+    %r = "onnx.Reciprocal"(%s) : (tensor<1x1x4x4xf16>) -> tensor<1x1x4x4xf16>
+    %n = "onnx.Mul"(%d, %r) : (tensor<1x8x4x4xf16>, tensor<1x1x4x4xf16>) -> tensor<1x8x4x4xf16>
+    %m = "onnx.Mul"(%n, %g) : (tensor<1x8x4x4xf16>, tensor<8x1x1xf16>) -> tensor<1x8x4x4xf16>
+    %y = "onnx.Add"(%m, %b) : (tensor<1x8x4x4xf16>, tensor<8x1x1xf16>) -> tensor<1x8x4x4xf16>
+    return %y : tensor<1x8x4x4xf16>
+  }
+
+  // CHECK-LABEL: func.func @channel_axis_nchw
+  // CHECK-SAME: (%[[CTX:.*]]: !hip.context, %[[X:.*]]: tensor<1x8x4x4xf16>, %[[G:.*]]: tensor<8x1x1xf16>, %[[B:.*]]: tensor<8x1x1xf16>)
+  // CHECK-NOT: hip.reduce_mean
+  // CHECK-DAG: %[[GC:.*]] = tensor.collapse_shape %[[G]] {{\[\[}}0, 1, 2]] : tensor<8x1x1xf16> into tensor<8xf16>
+  // CHECK-DAG: %[[BC:.*]] = tensor.collapse_shape %[[B]] {{\[\[}}0, 1, 2]] : tensor<8x1x1xf16> into tensor<8xf16>
+  // CHECK: %[[T:.*]] = hip.transpose(%[[CTX]]) ins(%[[X]] : tensor<1x8x4x4xf16>)
+  // CHECK-SAME: perm = [0, 2, 3, 1]
+  // CHECK: %[[N:.*]] = hip.layer_norm(%[[CTX]])
+  // CHECK-SAME: ins(%[[T]], %[[GC]], %[[BC]] : tensor<1x4x4x8xf16>, tensor<8xf16>, tensor<8xf16>)
+  // CHECK: %[[Y:.*]] = hip.transpose(%[[CTX]]) ins(%[[N]] : tensor<1x4x4x8xf16>)
+  // CHECK-SAME: perm = [0, 3, 1, 2]
+  // CHECK-NOT: hip.mul
+  // CHECK-NOT: hip.add
+  // CHECK: return %[[Y]]
 
   // An f32 epsilon of 1e-8 cast to f16 is 0 there: the fused op takes the
   // value the cast produces, not the f32 source.
@@ -321,18 +362,19 @@ module {
   // CHECK: hip.reduce_mean
   // CHECK: return
 
-  // Mul(d, Reciprocal(Sqrt)) over a non-last axis is not folded.
-  func.func @mul_form_not_last_axis(%x: tensor<8x2xf32>) -> tensor<8x2xf32> {
+  // A norm over a non-last axis of a dynamic tensor is not folded: the
+  // transposes around the row kernel need static extents.
+  func.func @mul_form_not_last_axis(%x: tensor<?x2xf32>) -> tensor<?x2xf32> {
     %eps = "onnx.Constant"() {value = dense<1.0E-5> : tensor<f32>} : () -> tensor<f32>
-    %mean = "onnx.ReduceMean"(%x) {axes = [0], keepdims = 1 : si64} : (tensor<8x2xf32>) -> tensor<1x2xf32>
-    %d = "onnx.Sub"(%x, %mean) : (tensor<8x2xf32>, tensor<1x2xf32>) -> tensor<8x2xf32>
-    %sq = "onnx.Mul"(%d, %d) : (tensor<8x2xf32>, tensor<8x2xf32>) -> tensor<8x2xf32>
-    %var = "onnx.ReduceMean"(%sq) {axes = [0], keepdims = 1 : si64} : (tensor<8x2xf32>) -> tensor<1x2xf32>
+    %mean = "onnx.ReduceMean"(%x) {axes = [0], keepdims = 1 : si64} : (tensor<?x2xf32>) -> tensor<1x2xf32>
+    %d = "onnx.Sub"(%x, %mean) : (tensor<?x2xf32>, tensor<1x2xf32>) -> tensor<?x2xf32>
+    %sq = "onnx.Mul"(%d, %d) : (tensor<?x2xf32>, tensor<?x2xf32>) -> tensor<?x2xf32>
+    %var = "onnx.ReduceMean"(%sq) {axes = [0], keepdims = 1 : si64} : (tensor<?x2xf32>) -> tensor<1x2xf32>
     %ve = "onnx.Add"(%var, %eps) : (tensor<1x2xf32>, tensor<f32>) -> tensor<1x2xf32>
     %s = "onnx.Sqrt"(%ve) : (tensor<1x2xf32>) -> tensor<1x2xf32>
     %r = "onnx.Reciprocal"(%s) : (tensor<1x2xf32>) -> tensor<1x2xf32>
-    %n = "onnx.Mul"(%d, %r) : (tensor<8x2xf32>, tensor<1x2xf32>) -> tensor<8x2xf32>
-    return %n : tensor<8x2xf32>
+    %n = "onnx.Mul"(%d, %r) : (tensor<?x2xf32>, tensor<1x2xf32>) -> tensor<?x2xf32>
+    return %n : tensor<?x2xf32>
   }
 
   // CHECK-LABEL: func.func @mul_form_not_last_axis

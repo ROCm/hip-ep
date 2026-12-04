@@ -794,8 +794,9 @@ def _make_decomposed_layer_norm_model(
     *,
     affine: str = "scale_bias",
     residual: bool = False,
+    axis: int = -1,
 ):
-    """LayerNorm over the last axis written as primitives.
+    """LayerNorm over one axis written as primitives.
 
     spelling picks the normalization step, with a = var + eps:
       div_sqrt   d / Sqrt(a)
@@ -803,9 +804,13 @@ def _make_decomposed_layer_norm_model(
       mul_pow    d * Pow(a, -0.5)
       div_pow    d / Pow(a, 0.5)
     affine is "scale_bias", "scale" or "none". With residual=True the norm
-    input is X + R and that sum is a second graph output.
+    input is X + R and that sum is a second graph output. For an inner axis
+    gamma and beta broadcast along it, as [C, 1, 1] does for NCHW channels.
     """
-    hidden = input_shape[-1]
+    rank = len(input_shape)
+    axis %= rank
+    hidden = input_shape[axis]
+    affine_shape = [hidden] + [1] * (rank - 1 - axis)
     tp = _TENSOR_PROTO[dtype]
     rng = np.random.default_rng(1301)
     graph_inputs = [helper.make_tensor_value_info("X", tp, input_shape)]
@@ -816,10 +821,10 @@ def _make_decomposed_layer_norm_model(
         numpy_helper.from_array(np.array(0.5, dtype=dtype), name="half"),
         numpy_helper.from_array(np.array(-0.5, dtype=dtype), name="neg_half"),
         numpy_helper.from_array(
-            rng.uniform(0.5, 1.5, [hidden]).astype(dtype), name="gamma"
+            rng.uniform(0.5, 1.5, affine_shape).astype(dtype), name="gamma"
         ),
         numpy_helper.from_array(
-            rng.uniform(-0.5, 0.5, [hidden]).astype(dtype), name="beta"
+            rng.uniform(-0.5, 0.5, affine_shape).astype(dtype), name="beta"
         ),
     ]
     nodes = []
@@ -830,10 +835,10 @@ def _make_decomposed_layer_norm_model(
         nodes.append(helper.make_node("Add", ["X", "R"], ["S"]))
         x = "S"
     nodes += [
-        helper.make_node("ReduceMean", [x], ["mean"], axes=[-1], keepdims=1),
+        helper.make_node("ReduceMean", [x], ["mean"], axes=[axis], keepdims=1),
         helper.make_node("Sub", [x, "mean"], ["d"]),
         helper.make_node("Pow", ["d", "two"], ["sq"]),
-        helper.make_node("ReduceMean", ["sq"], ["var"], axes=[-1], keepdims=1),
+        helper.make_node("ReduceMean", ["sq"], ["var"], axes=[axis], keepdims=1),
         helper.make_node("Add", ["var", "eps"], ["a"]),
     ]
     if spelling == "div_sqrt":
@@ -927,6 +932,29 @@ class TestDecomposedLayerNorm:
         x = rng.uniform(-2, 2, shape).astype(np.float16)
         actual, expected = model_runner.run_sample(model, [x])
         compare_outputs(actual, expected, atol=1e-2, rtol=1e-2)
+
+    @pytest.mark.parametrize("dtype", [np.float32, np.float16], ids=["f32", "f16"])
+    @pytest.mark.parametrize(
+        "shape,axis,spelling",
+        [
+            # LayerNorm2d over the channels of NCHW feature maps.
+            ([1, 96, 56, 56], 1, "mul_recip"),
+            ([2, 384, 14, 14], 1, "div_sqrt"),
+            # A middle axis of a rank-3 tensor, and the first axis of a matrix.
+            ([4, 33, 7], 1, "mul_pow"),
+            ([64, 5], 0, "div_sqrt"),
+        ],
+        ids=["nchw_stem", "nchw_batch2", "rank3_middle", "rank2_first"],
+    )
+    def test_inner_axis(self, model_runner, dtype, shape, axis, spelling):
+        """A norm over an inner axis runs as the last-axis norm between two
+        transposes."""
+        model = _make_decomposed_layer_norm_model(shape, dtype, spelling, axis=axis)
+        rng = np.random.default_rng(1306)
+        x = rng.uniform(-2, 2, shape).astype(dtype)
+        actual, expected = model_runner.run_sample(model, [x])
+        tol = 1e-4 if dtype == np.float32 else 1e-2
+        compare_outputs(actual, expected, atol=tol, rtol=tol)
 
 
 def _make_residual_layer_norm_model(input_shape: list[int], dtype: np.dtype):

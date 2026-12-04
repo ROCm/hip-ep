@@ -460,7 +460,7 @@ def FoldBatchNormPass
 
 def FoldLayerNormPass
     : Pass<"hip-fold-layer-norm", "mlir::func::FuncOp"> {
-  let summary = "Fold primitive last-axis LayerNorm chains and residual adds into one norm op";
+  let summary = "Fold primitive LayerNorm chains and residual adds into one norm op";
   let description = [{
     A LayerNorm written as primitive HIP ops (ReduceMean, Sub, a square,
     ReduceMean, an epsilon Add, Sqrt or a reciprocal square root, and an
@@ -471,6 +471,10 @@ def FoldLayerNormPass
     hip.pow {-0.5}. Without a per-channel scale the norm gets a scale of ones.
     A same-shape hip.add that produces the norm input (a residual) folds with
     it into hip.skip_layer_norm, which also writes the sum for later users.
+
+    A chain over one inner axis of a static tensor, such as the channels of
+    NCHW with gamma and beta shaped [C, 1, 1], becomes hip.layer_norm between
+    two hip.transpose ops that move that axis last and back.
 
     Only f16 and f32 chains with a static last dimension and a scalar constant
     epsilon fold; an intermediate with other users stays for them. It runs

@@ -22,6 +22,12 @@
 // the broadcasting Div(1, sqrt) rewrite. The affine tail is optional; with
 // no per-channel scale the norm gets a constant scale of ones.
 //
+// The means may reduce one inner axis instead, as LayerNorm2d does over the
+// channels of NCHW, with gamma and beta shaped [C, 1, 1]. hip.layer_norm
+// normalizes trailing axes, so the norm runs on x transposed to put the axis
+// last, gamma and beta collapse to [C], and the result transposes back. This
+// form needs a static x and no reshape in the chain.
+//
 // A rank>4 elementwise op is packed to rank 4 as collapse -> hip op ->
 // expand. One collapse/expand pair is skipped so the match still sees the
 // original tensors, provided its unpacked side has x's shape.
@@ -56,6 +62,7 @@
 
 #include "llvm/ADT/APFloat.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/Sequence.h"
 #include "llvm/ADT/SmallPtrSet.h"
 
 #include <optional>
@@ -228,17 +235,35 @@ std::optional<double> epsilonOf(Value v) {
   return rounded.convertToDouble();
 }
 
-bool isLastAxisMean(Operation *op, Value data, int64_t rank) {
+/// The one axis that \p op, a keepdims ReduceMean of \p data, reduces.
+std::optional<int64_t> meanAxis(Operation *op, Value data, int64_t rank) {
   auto mean = mlir::dyn_cast_or_null<mlir::hip::ReduceMeanOp>(op);
   if (!mean || mean.getData() != data || mean.getKeepdims() != 1)
-    return false;
+    return std::nullopt;
   auto axes = mean.getReducedAxes();
   if (!axes || axes->size() != 1)
-    return false;
+    return std::nullopt;
   int64_t axis = (*axes)[0];
   if (axis < 0)
     axis += rank;
-  return axis == rank - 1;
+  if (axis < 0 || axis >= rank)
+    return std::nullopt;
+  return axis;
+}
+
+/// Whether \p v broadcasts against a rank-\p rank tensor as one value per
+/// index of \p axis: \p dim there and 1 on every other aligned dim, as
+/// [C, 1, 1] does for the channel axis of NCHW.
+bool isAxisChannelVector(Value v, int64_t axis, int64_t rank, int64_t dim) {
+  auto type = mlir::dyn_cast<mlir::RankedTensorType>(v.getType());
+  if (!type || !type.hasStaticShape() || type.getRank() > rank ||
+      type.getRank() < rank - axis)
+    return false;
+  int64_t offset = rank - type.getRank();
+  for (int64_t i = 0; i < type.getRank(); ++i)
+    if (type.getDimSize(i) != (i + offset == axis ? dim : 1))
+      return false;
+  return true;
 }
 
 bool isPerChannel(Value v, int64_t dim) {
@@ -416,16 +441,21 @@ mlir::LogicalResult fuseLayerNorm(Operation *root, Value rawD, Value rawA,
   // unfused.
   auto xType = mlir::dyn_cast<mlir::RankedTensorType>(x.getType());
   if (!xType || xType.getRank() < 1 ||
-      !(xType.getElementType().isF16() || xType.getElementType().isF32()) ||
-      xType.isDynamicDim(xType.getRank() - 1))
+      !(xType.getElementType().isF16() || xType.getElementType().isF32()))
     return rewriter.notifyMatchFailure(root, "x type");
   int64_t rank = xType.getRank();
-  int64_t dim = xType.getDimSize(rank - 1);
 
   Value mean = definingCompute(sub.getRhs(), chain, seen);
   Operation *meanOp = mean.getDefiningOp();
-  if (!isLastAxisMean(meanOp, x, rank) || !sameContext(meanOp, ctx))
-    return rewriter.notifyMatchFailure(root, "mean not ReduceMean(x, -1)");
+  std::optional<int64_t> axis = meanAxis(meanOp, x, rank);
+  if (!axis || !sameContext(meanOp, ctx))
+    return rewriter.notifyMatchFailure(root, "mean not ReduceMean(x, axis)");
+  // A norm over an inner axis runs as the last-axis kernel between two
+  // transposes, which need static extents.
+  bool lastAxis = *axis == rank - 1;
+  if (lastAxis ? xType.isDynamicDim(*axis) : !xType.hasStaticShape())
+    return rewriter.notifyMatchFailure(root, "dynamic normalized extent");
+  int64_t dim = xType.getDimSize(*axis);
   keep(chain, seen, meanOp);
 
   Value aCompute = definingCompute(rawA, chain, seen);
@@ -460,7 +490,7 @@ mlir::LogicalResult fuseLayerNorm(Operation *root, Value rawD, Value rawA,
     isSquare = definingCompute(pow.getInput(), chain, seen) == dCompute &&
                pow.getExponent().convertToDouble() == 2.0 &&
                sameContext(pow, ctx);
-  if (!isSquare || !isLastAxisMean(varOp, sqVisible, rank))
+  if (!isSquare || meanAxis(varOp, sqVisible, rank) != axis)
     return rewriter.notifyMatchFailure(root, "var input not (x-mean)^2");
   keep(chain, seen, sqOp);
   keep(chain, seen, varOp);
@@ -483,6 +513,13 @@ mlir::LogicalResult fuseLayerNorm(Operation *root, Value rawD, Value rawA,
   // Views of gamma / beta: the pack right-aligns [H] to [1, ..., 1, H]. They
   // are not x-shaped, and isPerChannel checks the vector they view.
   llvm::SmallVector<Operation *> affineViews;
+  // Last axis: the pack's [1, ..., 1, H] view of an [H] vector. Inner axis:
+  // the operand itself, broadcast over the axes after it ([C, 1, 1]).
+  auto isChannelVectorFor = [&](Value compute, Value raw) {
+    if (lastAxis)
+      return isPerChannel(compute, dim) && isChannelView(raw, dim);
+    return isAxisChannelVector(raw, *axis, rank, dim);
+  };
   auto nextAffine = [&](Value current) -> Operation * {
     Operation *user = onlyUser(current);
     if (auto collapse =
@@ -499,9 +536,8 @@ mlir::LogicalResult fuseLayerNorm(Operation *root, Value rawD, Value rawA,
       if (gRaw && sameContext(mul, ctx)) {
         Value g = definingCompute(gRaw, affineViews, seen);
         auto [mulProduced, mulN] = producedOf(mul);
-        if (isPerChannel(g, dim) && isChannelView(gRaw, dim) &&
-            mulN.getType() == xType) {
-          gamma = g;
+        if (isChannelVectorFor(g, gRaw) && mulN.getType() == xType) {
+          gamma = lastAxis ? g : gRaw;
           last = mulProduced;
           keepRestore(mulProduced);
           n = mulN;
@@ -517,9 +553,8 @@ mlir::LogicalResult fuseLayerNorm(Operation *root, Value rawD, Value rawA,
         if (bRaw && sameContext(add, ctx)) {
           Value b = definingCompute(bRaw, affineViews, seen);
           auto [addProduced, addN] = producedOf(add);
-          if (isPerChannel(b, dim) && isChannelView(bRaw, dim) &&
-              addN.getType() == xType) {
-            beta = b;
+          if (isChannelVectorFor(b, bRaw) && addN.getType() == xType) {
+            beta = lastAxis ? b : bRaw;
             last = addProduced;
             keepRestore(addProduced);
             keep(chain, seen, add);
@@ -534,11 +569,30 @@ mlir::LogicalResult fuseLayerNorm(Operation *root, Value rawD, Value rawA,
   if (n.getType() != xType)
     return rewriter.notifyMatchFailure(root, "norm result type");
   restores.append(chain.begin(), chain.end());
-  if (!reshapesArePacks(restores, x))
+  if (lastAxis
+          ? !reshapesArePacks(restores, x)
+          : llvm::any_of(restores, [](Operation *op) {
+              return mlir::isa_and_nonnull<mlir::tensor::CollapseShapeOp,
+                                           mlir::tensor::ExpandShapeOp>(op);
+            }))
     return rewriter.notifyMatchFailure(root, "reshape regroups rows");
   chain.append(affineViews.begin(), affineViews.end());
 
   rewriter.setInsertionPoint(last);
+  mlir::Location loc = last->getLoc();
+  auto toVector = [&](Value v) -> Value {
+    if (!v || lastAxis)
+      return v;
+    auto type = mlir::cast<mlir::RankedTensorType>(v.getType());
+    mlir::ReassociationIndices all =
+        llvm::to_vector(llvm::seq<int64_t>(0, type.getRank()));
+    return mlir::tensor::CollapseShapeOp::create(
+        rewriter, loc,
+        mlir::RankedTensorType::get({dim}, type.getElementType()), v,
+        llvm::ArrayRef<mlir::ReassociationIndices>{all});
+  };
+  gamma = toVector(gamma);
+  beta = toVector(beta);
   if (!gamma) {
     auto elemType = mlir::cast<mlir::FloatType>(xType.getElementType());
     auto gammaType = mlir::RankedTensorType::get({dim}, elemType);
@@ -561,13 +615,38 @@ mlir::LogicalResult fuseLayerNorm(Operation *root, Value rawD, Value rawA,
         mlir::tensor::getMixedSizes(rewriter, last->getLoc(), x),
         xType.getElementType());
 
-  mlir::OperationState state(last->getLoc(), "hip.layer_norm");
-  llvm::SmallVector<Value> operands = {ctx, x, gamma};
+  // Inner axis: normalize x transposed to put the axis last, then transpose
+  // the rows back into outInit.
+  Value lnInput = x;
+  Value lnInit = outInit;
+  llvm::SmallVector<int64_t> toLast, fromLast(rank);
+  if (!lastAxis) {
+    for (int64_t i = 0; i < rank; ++i)
+      if (i != *axis)
+        toLast.push_back(i);
+    toLast.push_back(*axis);
+    llvm::SmallVector<int64_t> rowShape;
+    for (auto [i, d] : llvm::enumerate(toLast)) {
+      fromLast[d] = i;
+      rowShape.push_back(xType.getDimSize(d));
+    }
+    auto emptyRows = [&] {
+      return mlir::tensor::EmptyOp::create(rewriter, loc, rowShape,
+                                           xType.getElementType());
+    };
+    lnInput = mlir::hip::TransposeOp::create(rewriter, loc, ctx, x, emptyRows(),
+                                             rewriter.getI64ArrayAttr(toLast))
+                  .getResult(0);
+    lnInit = emptyRows();
+  }
+
+  mlir::OperationState state(loc, "hip.layer_norm");
+  llvm::SmallVector<Value> operands = {ctx, lnInput, gamma};
   if (beta)
     operands.push_back(beta);
-  operands.push_back(outInit);
+  operands.push_back(lnInit);
   state.addOperands(operands);
-  state.addTypes(xType);
+  state.addTypes(lnInit.getType());
   state.addAttribute("axis", rewriter.getI64IntegerAttr(-1));
   state.addAttribute("epsilon",
                      rewriter.getF32FloatAttr(static_cast<float>(*eps)));
@@ -575,6 +654,12 @@ mlir::LogicalResult fuseLayerNorm(Operation *root, Value rawD, Value rawA,
   state.addAttribute("operand_segment_sizes",
                      rewriter.getDenseI32ArrayAttr({1, 1, 1, beta ? 1 : 0, 1}));
   Operation *ln = rewriter.create(state);
+  Value normalized = ln->getResult(0);
+  if (!lastAxis)
+    normalized =
+        mlir::hip::TransposeOp::create(rewriter, loc, ctx, normalized, outInit,
+                                       rewriter.getI64ArrayAttr(fromLast))
+            .getResult(0);
 
   for (Operation *op : chain)
     if (op && op != last && op->getNumResults() == 1)
@@ -582,7 +667,7 @@ mlir::LogicalResult fuseLayerNorm(Operation *root, Value rawD, Value rawA,
   for (Operation *&op : chain)
     if (op == last)
       op = nullptr;
-  rewriter.replaceOp(last, ln->getResult(0));
+  rewriter.replaceOp(last, normalized);
 
   llvm::SmallVector<Operation *> side;
   for (Operation *op : chain) {
