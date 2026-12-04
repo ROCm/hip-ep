@@ -3,24 +3,25 @@
 
 // ============================================================================
 // TEST PURPOSE:
-// Verify hip.tensor_scatter lowers to wrap_tensor_scatter(state, past, update,
-// write_indices, output, elem_bytes, batch, outer, max_seq, seq, inner,
-// circular, shape_mismatch): outer is the product of the dims between batch
-// and axis, inner the product of the dims after axis, write_indices null when
-// absent. shape_mismatch compares each dim where output, update (outside
-// axis) or write_indices, or past, is dynamic; it is 0 when all are static.
+// Verify hip.tensor_scatter lowers to wrap_tensor_scatter(state, data,
+// updates, offsets, output, elem_bytes, batch, outer, axis_size, update_len,
+// inner, circular, shape_mismatch): outer is the product of the dims between
+// batch and axis, inner the product of the dims after axis, offsets null when
+// absent. shape_mismatch compares each dim where output, updates (outside
+// axis) or offsets, or data, is dynamic; it is 0 when all are static.
 // ============================================================================
 
 // RUN: hip-mlir-opt --convert-hip-to-llvm %s | FileCheck %s
 
 module {
   // ===== KV cache [B, heads, max_seq, head]: axis 2, dynamic update length =====
-  func.func @kv_cache(%ctx: !hip.context, %past: memref<1x4x64x8xf16, 1>,
-                      %update: memref<1x4x?x8xf16, 1>, %wi: memref<1xi64, 1>,
+  func.func @kv_cache(%ctx: !hip.context, %data: memref<1x4x64x8xf16, 1>,
+                      %updates: memref<1x4x?x8xf16, 1>,
+                      %offsets: memref<1xi64, 1>,
                       %out: memref<1x4x64x8xf16, 1>) {
-    hip.tensor_scatter(%ctx) ins(%past, %update : memref<1x4x64x8xf16, 1>,
+    hip.tensor_scatter(%ctx) ins(%data, %updates : memref<1x4x64x8xf16, 1>,
                                  memref<1x4x?x8xf16, 1>)
-        write_indices(%wi : memref<1xi64, 1>)
+        offsets(%offsets : memref<1xi64, 1>)
         outs(%out : memref<1x4x64x8xf16, 1>) {axis = 2 : i64}
     return
   }
@@ -37,11 +38,11 @@ module {
   // CHECK-NEXT: llvm.call @wrap_tensor_scatter(%{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %[[EB]], %[[B]], %[[O]], %[[M]], %[[S]], %[[I]], %[[C]], %[[MM]])
   // CHECK-SAME: (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64, i64, i64, i64) -> i32
 
-  // ===== rank 3, axis 1, no write_indices, circular =====
-  func.func @circular(%ctx: !hip.context, %past: memref<2x16x8xf32, 1>,
-                      %update: memref<2x3x8xf32, 1>,
+  // ===== rank 3, axis 1, no offsets, circular =====
+  func.func @circular(%ctx: !hip.context, %data: memref<2x16x8xf32, 1>,
+                      %updates: memref<2x3x8xf32, 1>,
                       %out: memref<2x16x8xf32, 1>) {
-    hip.tensor_scatter(%ctx) ins(%past, %update : memref<2x16x8xf32, 1>,
+    hip.tensor_scatter(%ctx) ins(%data, %updates : memref<2x16x8xf32, 1>,
                                  memref<2x3x8xf32, 1>)
         outs(%out : memref<2x16x8xf32, 1>) {axis = 1 : i64, circular = true}
     return
@@ -59,44 +60,44 @@ module {
   // CHECK-NEXT: %[[MM2:.*]] = llvm.mlir.constant(0 : i64) : i64
   // CHECK-NEXT: llvm.call @wrap_tensor_scatter(%{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %[[NULL]], %{{[^,]*}}, %[[EB4]], %[[B2]], %[[O1]], %[[M16]], %[[S3]], %[[I8]], %[[CIRC]], %[[MM2]])
 
-  // ===== dynamic batch: update, write_indices and output batch vs past =====
-  func.func @dynamic_batch(%ctx: !hip.context, %past: memref<?x4x64x8xf16, 1>,
-                           %update: memref<?x4x?x8xf16, 1>,
-                           %wi: memref<?xi64, 1>,
+  // ===== dynamic batch: updates, offsets and output batch vs data =====
+  func.func @dynamic_batch(%ctx: !hip.context, %data: memref<?x4x64x8xf16, 1>,
+                           %updates: memref<?x4x?x8xf16, 1>,
+                           %offsets: memref<?xi64, 1>,
                            %out: memref<?x4x64x8xf16, 1>) {
-    hip.tensor_scatter(%ctx) ins(%past, %update : memref<?x4x64x8xf16, 1>,
+    hip.tensor_scatter(%ctx) ins(%data, %updates : memref<?x4x64x8xf16, 1>,
                                  memref<?x4x?x8xf16, 1>)
-        write_indices(%wi : memref<?xi64, 1>)
+        offsets(%offsets : memref<?xi64, 1>)
         outs(%out : memref<?x4x64x8xf16, 1>) {axis = 2 : i64}
     return
   }
 
   // CHECK-LABEL: llvm.func @dynamic_batch
-  // CHECK: %[[DB:.*]] = llvm.extractvalue %[[PAST:[0-9]+]][3, 0]
+  // CHECK: %[[DB:.*]] = llvm.extractvalue %[[DATA:[0-9]+]][3, 0]
   // CHECK: %[[DS:.*]] = llvm.extractvalue %[[UPD:[0-9]+]][3, 2]
   // CHECK: %[[DC:.*]] = llvm.mlir.constant(0 : i64) : i64
   // CHECK-NEXT: %[[OB:.*]] = llvm.extractvalue %{{[0-9]+}}[3, 0]
-  // CHECK-NEXT: %[[PB:.*]] = llvm.extractvalue %[[PAST]][3, 0]
+  // CHECK-NEXT: %[[PB:.*]] = llvm.extractvalue %[[DATA]][3, 0]
   // CHECK-NEXT: %[[NE1:.*]] = llvm.icmp "ne" %[[OB]], %[[PB]] : i64
   // CHECK-NEXT: %[[UB:.*]] = llvm.extractvalue %[[UPD]][3, 0]
-  // CHECK-NEXT: %[[PB2:.*]] = llvm.extractvalue %[[PAST]][3, 0]
+  // CHECK-NEXT: %[[PB2:.*]] = llvm.extractvalue %[[DATA]][3, 0]
   // CHECK-NEXT: %[[NE2:.*]] = llvm.icmp "ne" %[[UB]], %[[PB2]] : i64
   // CHECK-NEXT: %[[OR1:.*]] = llvm.or %[[NE1]], %[[NE2]] : i1
   // CHECK-NEXT: %[[WL:.*]] = llvm.extractvalue %{{[0-9]+}}[3, 0] : !llvm.struct<(ptr<1>, ptr<1>, i64, array<1 x i64>, array<1 x i64>)>
-  // CHECK-NEXT: %[[PB3:.*]] = llvm.extractvalue %[[PAST]][3, 0]
+  // CHECK-NEXT: %[[PB3:.*]] = llvm.extractvalue %[[DATA]][3, 0]
   // CHECK-NEXT: %[[NE3:.*]] = llvm.icmp "ne" %[[WL]], %[[PB3]] : i64
   // CHECK-NEXT: %[[OR2:.*]] = llvm.or %[[OR1]], %[[NE3]] : i1
   // CHECK-NEXT: %[[DMM:.*]] = llvm.zext %[[OR2]] : i1 to i64
   // CHECK-NEXT: llvm.call @wrap_tensor_scatter(%{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %[[DB]], %{{[^,]*}}, %{{[^,]*}}, %[[DS]], %{{[^,]*}}, %[[DC]], %[[DMM]])
 
-  // ===== static output over a dynamic cache, dynamic trailing dims =====
-  // Output's 16 rows are checked against past's runtime length, and each
-  // trailing dim of output and update on its own: [?, ?] dims with equal
+  // ===== static output over dynamic data, dynamic trailing dims =====
+  // Output's 16 rows are checked against data's runtime length, and each
+  // trailing dim of output and updates on its own: [?, ?] dims with equal
   // products, such as [2, 6] and [3, 4], must not pass.
-  func.func @dynamic_dims(%ctx: !hip.context, %past: memref<1x?x?x?xf16, 1>,
-                          %update: memref<1x2x?x?xf16, 1>,
+  func.func @dynamic_dims(%ctx: !hip.context, %data: memref<1x?x?x?xf16, 1>,
+                          %updates: memref<1x2x?x?xf16, 1>,
                           %out: memref<1x16x?x?xf16, 1>) {
-    hip.tensor_scatter(%ctx) ins(%past, %update : memref<1x?x?x?xf16, 1>,
+    hip.tensor_scatter(%ctx) ins(%data, %updates : memref<1x?x?x?xf16, 1>,
                                  memref<1x2x?x?xf16, 1>)
         outs(%out : memref<1x16x?x?xf16, 1>) {axis = 1 : i64}
     return

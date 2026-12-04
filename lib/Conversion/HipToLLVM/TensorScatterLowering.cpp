@@ -9,18 +9,18 @@ namespace mlir {
 namespace hip {
 namespace {
 
-// hip.tensor_scatter(%ctx) ins(%past, %update) [write_indices(%wi)]
+// hip.tensor_scatter(%ctx) ins(%data, %updates) [offsets(%offsets)]
 //     outs(%out) {axis, circular}
-// -> wrap_tensor_scatter(state, past, update, write_indices, out, elem_bytes,
-//                        batch, outer, max_seq, seq, inner, circular,
+// -> wrap_tensor_scatter(state, data, updates, offsets, out, elem_bytes,
+//                        batch, outer, axis_size, update_len, inner, circular,
 //                        shape_mismatch)
 //
-// The buffers are viewed as [batch, outer, max_seq | seq, inner]: outer is
-// the product of the dims between batch and axis, inner of the dims after it.
-// The verifier checks dims only where both sides are static, so the runtime
-// sizes of the others are compared here, one dim at a time (products would
-// accept [8, 2, 6] against [2, 3, 4]): output against past everywhere, update
-// outside axis, and the write_indices length against batch. shape_mismatch
+// The buffers are viewed as [batch, outer, axis_size | update_len, inner]:
+// outer is the product of the dims between batch and axis, inner of the dims
+// after it. The verifier checks dims only where both sides are static, so the
+// runtime sizes of the others are compared here, one dim at a time (products
+// would accept [8, 2, 6] against [2, 3, 4]): output against data everywhere,
+// updates outside axis, and the offsets length against batch. shape_mismatch
 // is 1 when any of them differ.
 struct TensorScatterOpLowering
     : public ConvertOpToLLVMPattern<TensorScatterOp> {
@@ -35,9 +35,9 @@ struct TensorScatterOpLowering
     Type i32Type = rewriter.getI32Type();
     Type i64Type = rewriter.getI64Type();
 
-    auto pastType = cast<MemRefType>(op.getPast().getType());
-    auto updateType = cast<MemRefType>(op.getUpdate().getType());
-    const unsigned bits = pastType.getElementTypeBitWidth();
+    auto dataType = cast<MemRefType>(op.getData().getType());
+    auto updatesType = cast<MemRefType>(op.getUpdates().getType());
+    const unsigned bits = dataType.getElementTypeBitWidth();
     if (bits % 8 != 0)
       return rewriter.notifyMatchFailure(op, "sub-byte element type");
 
@@ -56,36 +56,37 @@ struct TensorScatterOpLowering
     };
 
     const int64_t axis = op.getAxis();
-    const int64_t rank = pastType.getRank();
+    const int64_t rank = dataType.getRank();
     Value nullPtr = LLVM::ZeroOp::create(rewriter, loc, ptrType);
-    Value writeIndices = adaptor.getWriteIndices()
-                             ? extractContiguousMemRefPtr(
-                                   adaptor.getWriteIndices(), rewriter, loc)
-                             : nullPtr;
+    Value offsets =
+        adaptor.getOffsets()
+            ? extractContiguousMemRefPtr(adaptor.getOffsets(), rewriter, loc)
+            : nullPtr;
 
     SmallVector<Value> args = {
         adaptor.getCtx(),
-        extractContiguousMemRefPtr(adaptor.getPast(), rewriter, loc),
-        extractContiguousMemRefPtr(adaptor.getUpdate(), rewriter, loc),
-        writeIndices,
+        extractContiguousMemRefPtr(adaptor.getData(), rewriter, loc),
+        extractContiguousMemRefPtr(adaptor.getUpdates(), rewriter, loc),
+        offsets,
         extractContiguousMemRefPtr(adaptor.getOutput(), rewriter, loc),
         i64Const(bits / 8),
-        getMemRefDimSize(pastType, 0, adaptor.getPast(), rewriter, loc),
-        dimProduct(pastType, adaptor.getPast(), 1, axis),
-        getMemRefDimSize(pastType, axis, adaptor.getPast(), rewriter, loc),
-        getMemRefDimSize(updateType, axis, adaptor.getUpdate(), rewriter, loc),
-        dimProduct(pastType, adaptor.getPast(), axis + 1, rank),
+        getMemRefDimSize(dataType, 0, adaptor.getData(), rewriter, loc),
+        dimProduct(dataType, adaptor.getData(), 1, axis),
+        getMemRefDimSize(dataType, axis, adaptor.getData(), rewriter, loc),
+        getMemRefDimSize(updatesType, axis, adaptor.getUpdates(), rewriter,
+                         loc),
+        dimProduct(dataType, adaptor.getData(), axis + 1, rank),
         i64Const(op.getCircular() ? 1 : 0)};
 
     Value mismatch;
     auto checkDim = [&](MemRefType type, Value desc, int64_t d) {
-      if (!type.isDynamicDim(d) && !pastType.isDynamicDim(d))
+      if (!type.isDynamicDim(d) && !dataType.isDynamicDim(d))
         return;
       Value size = getMemRefDimSize(type, d, desc, rewriter, loc);
-      Value pastSize =
-          getMemRefDimSize(pastType, d, adaptor.getPast(), rewriter, loc);
+      Value dataSize =
+          getMemRefDimSize(dataType, d, adaptor.getData(), rewriter, loc);
       Value ne = LLVM::ICmpOp::create(rewriter, loc, LLVM::ICmpPredicate::ne,
-                                      size, pastSize);
+                                      size, dataSize);
       mismatch =
           mismatch ? LLVM::OrOp::create(rewriter, loc, mismatch, ne) : ne;
     };
@@ -93,10 +94,10 @@ struct TensorScatterOpLowering
     for (int64_t d = 0; d < rank; ++d) {
       checkDim(outputType, adaptor.getOutput(), d);
       if (d != axis)
-        checkDim(updateType, adaptor.getUpdate(), d);
+        checkDim(updatesType, adaptor.getUpdates(), d);
     }
-    if (Value wi = op.getWriteIndices())
-      checkDim(cast<MemRefType>(wi.getType()), adaptor.getWriteIndices(), 0);
+    if (Value o = op.getOffsets())
+      checkDim(cast<MemRefType>(o.getType()), adaptor.getOffsets(), 0);
     args.push_back(mismatch
                        ? LLVM::ZExtOp::create(rewriter, loc, i64Type, mismatch)
                        : i64Const(0));

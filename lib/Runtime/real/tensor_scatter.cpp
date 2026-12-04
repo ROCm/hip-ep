@@ -3,10 +3,10 @@
  * Licensed under the MIT License.
  */
 
-// TensorScatter (ONNX opset 24): row writes along one axis. When the caller
-// binds past and output to the same buffer the two pointers are equal and
-// only the update rows are written; otherwise past is copied into output
-// first. Write positions stay on the device.
+// hip.tensor_scatter: row writes along one axis at per-batch offsets. When
+// the caller binds data and output to the same buffer the two pointers are
+// equal and only the updates rows are written; otherwise data is copied into
+// output first. The offsets stay on the device.
 
 #include "../debug_log.h"
 #include "../hipdnn_ep_runtime.h"
@@ -24,19 +24,19 @@ static bool overlaps(const void *a, size_t a_bytes, const void *b,
          b_begin < a_begin + a_bytes;
 }
 
-int wrap_tensor_scatter(RuntimeState *state, void *past, void *update,
-                        void *write_indices, void *output, int64_t elem_bytes,
-                        int64_t batch, int64_t outer, int64_t max_seq,
-                        int64_t seq, int64_t inner, int64_t circular,
+int wrap_tensor_scatter(RuntimeState *state, void *data, void *updates,
+                        void *offsets, void *output, int64_t elem_bytes,
+                        int64_t batch, int64_t outer, int64_t axis_size,
+                        int64_t update_len, int64_t inner, int64_t circular,
                         int64_t shape_mismatch) {
   OP_PROFILE(
       "tensor_scatter",
       [&] {
         char b[96];
-        snprintf(b, sizeof(b), "b%lld:o%lld:m%lld:s%lld:i%lld:%s",
-                 (long long)batch, (long long)outer, (long long)max_seq,
-                 (long long)seq, (long long)inner,
-                 past == output ? "inplace" : "copy");
+        snprintf(b, sizeof(b), "b%lld:o%lld:a%lld:u%lld:i%lld:%s",
+                 (long long)batch, (long long)outer, (long long)axis_size,
+                 (long long)update_len, (long long)inner,
+                 data == output ? "inplace" : "copy");
         return std::string(b);
       },
       state);
@@ -48,76 +48,76 @@ int wrap_tensor_scatter(RuntimeState *state, void *past, void *update,
     return status;
   };
 
-  if (!state || elem_bytes <= 0 || batch < 0 || outer < 0 || max_seq < 0 ||
-      seq < 0 || inner < 0) {
+  if (!state || elem_bytes <= 0 || batch < 0 || outer < 0 || axis_size < 0 ||
+      update_len < 0 || inner < 0) {
     fprintf(stderr, "[REAL] wrap_tensor_scatter: invalid arguments\n");
     return finish(-1);
   }
   if (shape_mismatch) {
     fprintf(stderr,
-            "[REAL] wrap_tensor_scatter: output, update or write_indices does "
-            "not match past [%lld, %lld, %lld, %lld]\n",
-            (long long)batch, (long long)outer, (long long)max_seq,
+            "[REAL] wrap_tensor_scatter: output, updates or offsets does not "
+            "match data [%lld, %lld, %lld, %lld]\n",
+            (long long)batch, (long long)outer, (long long)axis_size,
             (long long)inner);
     return finish(-1);
   }
-  // Also in circular mode: more rows than the cache would write some cache
-  // rows twice, in no defined order. An empty cache takes no rows at all.
-  if (seq > max_seq) {
+  // Also in circular mode: more rows than the axis holds would write some
+  // rows twice, in no defined order. An empty axis takes no rows at all.
+  if (update_len > axis_size) {
     fprintf(stderr,
-            "[REAL] wrap_tensor_scatter: %lld update rows exceed the %lld-row "
-            "cache\n",
-            (long long)seq, (long long)max_seq);
+            "[REAL] wrap_tensor_scatter: %lld updates rows exceed the %lld "
+            "rows along the axis\n",
+            (long long)update_len, (long long)axis_size);
     return finish(-1);
   }
-  const size_t total_bytes = static_cast<size_t>(batch) * outer * max_seq *
+  const size_t total_bytes = static_cast<size_t>(batch) * outer * axis_size *
                              inner * static_cast<size_t>(elem_bytes);
   if (total_bytes == 0)
     return 0;
-  if (!past || !output) {
-    fprintf(stderr, "[REAL] wrap_tensor_scatter: null past or output\n");
+  if (!data || !output) {
+    fprintf(stderr, "[REAL] wrap_tensor_scatter: null data or output\n");
     return finish(-1);
   }
-  if (seq > 0 && !update) {
-    fprintf(stderr, "[REAL] wrap_tensor_scatter: null update for %lld rows\n",
-            (long long)seq);
+  if (update_len > 0 && !updates) {
+    fprintf(stderr, "[REAL] wrap_tensor_scatter: null updates for %lld rows\n",
+            (long long)update_len);
     return finish(-1);
   }
-  // Output is written while past (by the copy), update and write_indices
-  // (by the kernel) are still being read, so none of them may share a byte
-  // with it. The one exception is past bound as output itself, which skips
-  // the copy. Only a caller binding views of one allocation gets here.
-  const size_t update_bytes = static_cast<size_t>(batch) * outer * seq * inner *
-                              static_cast<size_t>(elem_bytes);
-  const size_t indices_bytes =
-      write_indices ? static_cast<size_t>(batch) * sizeof(int64_t) : 0;
-  if ((past != output && overlaps(past, total_bytes, output, total_bytes)) ||
-      (seq > 0 &&
-       (overlaps(update, update_bytes, output, total_bytes) ||
-        overlaps(write_indices, indices_bytes, output, total_bytes)))) {
-    fprintf(stderr, "[REAL] wrap_tensor_scatter: past, update or "
-                    "write_indices overlaps the output\n");
+  // Output is written while data (by the copy), updates and offsets (by the
+  // kernel) are still being read, so none of them may share a byte with it.
+  // The one exception is data bound as output itself, which skips the copy.
+  // Only a caller binding views of one allocation gets here.
+  const size_t updates_bytes = static_cast<size_t>(batch) * outer * update_len *
+                               inner * static_cast<size_t>(elem_bytes);
+  const size_t offsets_bytes =
+      offsets ? static_cast<size_t>(batch) * sizeof(int64_t) : 0;
+  if ((data != output && overlaps(data, total_bytes, output, total_bytes)) ||
+      (update_len > 0 &&
+       (overlaps(updates, updates_bytes, output, total_bytes) ||
+        overlaps(offsets, offsets_bytes, output, total_bytes)))) {
+    fprintf(stderr, "[REAL] wrap_tensor_scatter: data, updates or offsets "
+                    "overlaps the output\n");
     return finish(-1);
   }
 
   hipStream_t stream =
       static_cast<hipStream_t>(hipdnn_ep_state_get_stream(state));
-  if (past != output &&
-      hipMemcpyAsync(output, past, total_bytes, hipMemcpyDeviceToDevice,
+  if (data != output &&
+      hipMemcpyAsync(output, data, total_bytes, hipMemcpyDeviceToDevice,
                      stream) != hipSuccess) {
-    fprintf(stderr, "[REAL] wrap_tensor_scatter: past copy failed\n");
+    fprintf(stderr, "[REAL] wrap_tensor_scatter: data copy failed\n");
     return finish(-1);
   }
-  if (seq == 0)
+  if (update_len == 0)
     return 0;
 
   RUNTIME_DEBUG_LOG("[REAL] wrap_tensor_scatter: b=%lld outer=%lld "
-                    "max_seq=%lld seq=%lld inner=%lld in_place=%d\n",
-                    (long long)batch, (long long)outer, (long long)max_seq,
-                    (long long)seq, (long long)inner, past == output);
+                    "axis_size=%lld update_len=%lld inner=%lld in_place=%d\n",
+                    (long long)batch, (long long)outer, (long long)axis_size,
+                    (long long)update_len, (long long)inner, data == output);
   return finish(hip_tensor_scatter(
-      stream, output, update, static_cast<const int64_t *>(write_indices),
-      batch, outer, max_seq, seq, inner * elem_bytes,
+      stream, output, updates, static_cast<const int64_t *>(offsets), batch,
+      outer, axis_size, update_len, inner * elem_bytes,
       static_cast<int>(circular),
       static_cast<int *>(hipdnn_ep_state_get_error_flag_device_ptr(state))));
 }

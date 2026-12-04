@@ -11,7 +11,9 @@ namespace {
 
 /// onnx.TensorScatter -> hip.tensor_scatter
 ///
-/// The output has the shape of `past_cache`; dynamic dims are taken from it.
+/// `past_cache`, `update` and `write_indices` become `data`, `updates` and
+/// `offsets`. The output has the shape of `past_cache`; dynamic dims are taken
+/// from it.
 /// `axis` (default -2) is normalized to [1, rank) here, ONNX forbids the
 /// batch axis, and `mode` becomes the `circular` flag.
 struct TensorScatterToHip : public RewritePattern {

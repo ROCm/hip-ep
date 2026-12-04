@@ -6284,50 +6284,54 @@ def Hip_ScatterNDOp : Hip_DpsOp_AutoReifyInfer<"scatter_nd"> {
 }
 
 def Hip_TensorScatterOp : Hip_DpsOp_AutoReifyInfer<"tensor_scatter"> {
-  let summary = "TensorScatter: write update rows into a copy of a buffer";
+  let summary = "Write a block of rows into a copy of a buffer at per-batch offsets";
   let description = [{
-    ONNX TensorScatter (opset 24). `output` is `past` with the `update` rows
-    written along `axis` (normalized, 1 <= axis < rank):
+    `output` is `data` with the rows of `updates` written along `axis`
+    (normalized, 1 <= axis < rank), starting at a per-batch offset:
 
-      output[b, ..., w(b, t), ...] = update[b, ..., t, ...]
+      output[b, ..., w(b, t), ...] = updates[b, ..., t, ...]
 
-    with w(b, t) = write_indices[b] + t for `linear` mode and that modulo
-    the axis size for `circular`. Without `write_indices` every batch writes
-    from row 0.
+    with w(b, t) = offsets[b] + t, taken modulo the axis size when
+    `circular`. Without `offsets` every batch writes from row 0. `updates`
+    matches `data` in every dim but `axis`, where it can be shorter.
 
-    The op reads `past` and writes `output` as separate operands, and IR
+    ONNX TensorScatter (opset 24) lowers to this op, with its past cache as
+    `data`, update as `updates` and write_indices as `offsets`; a KV cache
+    append is the main use.
+
+    The op reads `data` and writes `output` as separate operands, and IR
     passes may treat them as distinct buffers. The runtime additionally
-    accepts `past` and `output` bound to the same buffer by the caller (a
+    accepts `data` and `output` bound to the same buffer by the caller (a
     function argument and a function result sharing storage) and then
-    writes only the `update` rows. That aliasing is not visible in the IR:
-    it is only correct when no operation reads `past` after this op, which
+    writes only the `updates` rows. That aliasing is not visible in the IR:
+    it is only correct when no operation reads `data` after this op, which
     the caller that binds the shared buffer must guarantee. Any other
-    overlap with `output` (a `past` that is not exactly `output`, `update`,
-    or `write_indices`) fails at runtime.
+    overlap with `output` (a `data` that is not exactly `output`, `updates`,
+    or `offsets`) fails at runtime.
 
     Example:
     ```mlir
-    hip.tensor_scatter(%ctx) ins(%past, %update : tensor<2x4x16x8xf16>,
+    hip.tensor_scatter(%ctx) ins(%data, %updates : tensor<2x4x16x8xf16>,
                                  tensor<2x4x?x8xf16>)
-        write_indices(%wi : tensor<2xi64>)
+        offsets(%offsets : tensor<2xi64>)
         outs(%out : tensor<2x4x16x8xf16>) {axis = 2 : i64}
     ```
   }];
 
   let arguments = (ins
     Hip_ContextType:$ctx,
-    Hip_TensorOrMemRef:$past,
-    Hip_TensorOrMemRef:$update,
-    Optional<Hip_TensorOrMemRef>:$write_indices, // [B] i64
+    Hip_TensorOrMemRef:$data,
+    Hip_TensorOrMemRef:$updates,
+    Optional<Hip_TensorOrMemRef>:$offsets, // [B] i64
     Hip_TensorOrMemRef:$output,
     I64Attr:$axis,
     DefaultValuedAttr<BoolAttr, "false">:$circular
   );
 
   let assemblyFormat = [{
-    `(` $ctx `)` `ins` `(` $past `,` $update `:` type($past) `,`
-        type($update) `)`
-    (`write_indices` `(` $write_indices^ `:` type($write_indices) `)`)?
+    `(` $ctx `)` `ins` `(` $data `,` $updates `:` type($data) `,`
+        type($updates) `)`
+    (`offsets` `(` $offsets^ `:` type($offsets) `)`)?
     `outs` `(` $output `:` type($output) `)`
     attr-dict (`:` type($result_tensors)^)?
   }];
