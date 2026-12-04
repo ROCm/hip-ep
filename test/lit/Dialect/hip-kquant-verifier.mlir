@@ -119,12 +119,45 @@ func.func @swiglu_q5(%ctx: !hip.context, %q: tensor<1x1x4x576xui8>,
 func.func @head_dimension(%ctx: !hip.context, %q: tensor<1x4x8x48xf32>,
                           %k: tensor<1x16x2x48xf16>, %mask: tensor<1x1x4x16xf16>,
                           %o: tensor<1x4x8x48xf32>) {
-  // expected-error @+1 {{requires D to be 40, 64, 72, 80, 96, 112, 128 or 256}}
+  // expected-error @+1 {{requires D to be 40, 64, 72, 80, 96, 112, 128 or 256 and the output's alike, or D 320 and the output's 256}}
   %r = hip.token_major_gqa(%ctx)
     ins(%q, %k, %k, %mask : tensor<1x4x8x48xf32>, tensor<1x16x2x48xf16>,
         tensor<1x16x2x48xf16>, tensor<1x1x4x16xf16>)
     outs(%o : tensor<1x4x8x48xf32>) {scale = 0.125 : f32}
       : tensor<1x4x8x48xf32>
+  return
+}
+
+// -----
+
+// A latent attention's values: the first 256 columns of its 320-wide keys.
+// CHECK-LABEL: func.func @latent_values
+// CHECK: hip.token_major_gqa
+func.func @latent_values(%ctx: !hip.context, %q: tensor<1x4x32x320xf32>,
+                         %k: tensor<1x256x1x320xf16>,
+                         %mask: tensor<1x1x4x256xf16>,
+                         %o: tensor<1x4x32x256xf32>) {
+  %r = hip.token_major_gqa(%ctx)
+    ins(%q, %k, %k, %mask : tensor<1x4x32x320xf32>, tensor<1x256x1x320xf16>,
+        tensor<1x256x1x320xf16>, tensor<1x1x4x256xf16>)
+    outs(%o : tensor<1x4x32x256xf32>) {scale = 0.125 : f32}
+      : tensor<1x4x32x256xf32>
+  return
+}
+
+// -----
+
+func.func @value_width(%ctx: !hip.context, %q: tensor<1x4x32x320xf32>,
+                       %k: tensor<1x256x1x320xf16>,
+                       %v: tensor<1x256x1x128xf16>,
+                       %mask: tensor<1x1x4x256xf16>,
+                       %o: tensor<1x4x32x256xf32>) {
+  // expected-error @+1 {{requires the output's D to be at most value_cache's}}
+  %r = hip.token_major_gqa(%ctx)
+    ins(%q, %k, %v, %mask : tensor<1x4x32x320xf32>, tensor<1x256x1x320xf16>,
+        tensor<1x256x1x128xf16>, tensor<1x1x4x256xf16>)
+    outs(%o : tensor<1x4x32x256xf32>) {scale = 0.125 : f32}
+      : tensor<1x4x32x256xf32>
   return
 }
 

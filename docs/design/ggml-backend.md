@@ -72,7 +72,9 @@ It takes what a Llama-style dense decoder needs with `-fa on`: weights Q4_K,
 Q5_K or Q6_K, F16 KV caches, and the operations `lib/HipepBackend/Ops.cpp`
 lists - `ADD`, `MUL`, `RMS_NORM`, `MUL_MAT`, `ROPE`, `GLU` (SwiGLU), `GET_ROWS`
 (F32), `SET_ROWS` (F32 rows into an F16 cache), `FLASH_ATTN_EXT` (masked, head
-widths 40 to 128 and 256, on llama.cpp's tile kernel), the views (`VIEW`,
+widths 40 to 128 and 256, and a latent attention's 320-wide keys whose first
+256 columns are its values, 32 query heads a key head, on llama.cpp's tile
+kernel), the views (`VIEW`,
 `RESHAPE`, `PERMUTE`, `TRANSPOSE`), a router's `SOFT_MAX`, `ARGSORT`, `TOP_K`,
 `SUM_ROWS`, `SUB`, `DIV`, `SCALE` and `CLAMP`. Several sequences are taken over
 one KV cache (`-kvu`); a cache of a stream per sequence is refused. Whatever it
@@ -206,7 +208,7 @@ and lowered to the runtime (`lib/Runtime/real/kquant.cpp`,
 | `hip.skip_rms_norm_q8_1` | `hip.skip_rms_norm` whose normalized value only projections read, in Q8_1 |
 | `hip.kquant_matmul_q8_1` | a projection of a Q8_1 activation (MMVQ, or llama.cpp's MMQ tiles) |
 | `hip.kquant_swiglu_q8_1` | the gate and up projections of a Q8_1 activation and their SwiGLU |
-| `hip.token_major_gqa` | grouped-query attention over a token-major F16 KV cache under an additive mask (llama.cpp's tile kernel) |
+| `hip.token_major_gqa` | grouped-query attention over a token-major F16 KV cache under an additive mask, its values the cache's or the keys' first columns (llama.cpp's tile kernel) |
 
 ## Checking it
 
