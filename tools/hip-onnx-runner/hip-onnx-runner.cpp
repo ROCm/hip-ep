@@ -46,6 +46,9 @@ Options:
 
 #include "CrashHandler.h"
 #include "hip/timing.h"
+#if HIPDNN_EP_ENABLE_XIR
+#include "hip/Compiler/XirExportRequest.h"
+#endif
 #include <algorithm>
 #include <cctype>
 #include <cmath>
@@ -55,6 +58,7 @@ Options:
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <memory>
 #include <random>
 #include <set>
 #include <string>
@@ -908,6 +912,10 @@ int main(int argc, char *argv[]) {
                 "Create the session (EP initialization, compilation and dumps) "
                 "and exit without running inference",
                 "false", true);
+  mo.add_option("", "emit-xir",
+                "Export the whole model through ONNX->HIP->XIR and exit "
+                "without GPU compilation or inference (requires an XIR build)",
+                "");
   mo.add_option("", "allow-cpu-fallback",
                 "Do not set session.disable_cpu_ep_fallback. Required for EP "
                 "configurations that intentionally claim no node (such as an "
@@ -941,6 +949,23 @@ int main(int argc, char *argv[]) {
       trim_string(mo.get<std::string>("mlir-dump-dir"));
   const bool no_run = mo.get<bool>("no-run");
   const bool allow_cpu_fallback = mo.get<bool>("allow-cpu-fallback");
+  const std::string emit_xir = trim_string(mo.get<std::string>("emit-xir"));
+
+  if (mo.exists("emit-xir") && emit_xir.empty()) {
+    std::cerr << "Error: --emit-xir requires a nonempty output path.\n";
+    return 1;
+  }
+
+  if (!emit_xir.empty()) {
+#if !HIPDNN_EP_ENABLE_XIR
+    std::cerr << "Error: --emit-xir requires HIPDNN_EP_ENABLE_XIR=ON.\n";
+    return 1;
+#endif
+    if (no_ep || !l2norm_arg.empty()) {
+      std::cerr << "Error: --emit-xir cannot be combined with --no-ep or -L.\n";
+      return 1;
+    }
+  }
 
   if ((l2norm_arg.size() == 2) && !l2norm_arg[0].empty() &&
       !l2norm_arg[1].empty()) {
@@ -1014,6 +1039,24 @@ int main(int argc, char *argv[]) {
   }
   if (!extra_ep_opts.empty() && no_ep)
     std::cerr << "Warning: --provider-options has no effect with --no-ep.\n";
+
+#if HIPDNN_EP_ENABLE_XIR
+  std::unique_ptr<hip::compiler::XirExportRequest> xir_export;
+  if (!emit_xir.empty()) {
+    if (!extra_ep_opts.empty()) {
+      std::cerr << "Error: --emit-xir uses a dedicated export configuration; "
+                   "--provider-options is not supported.\n";
+      return 1;
+    }
+    try {
+      xir_export = std::make_unique<hip::compiler::XirExportRequest>(emit_xir);
+    } catch (const std::exception &error) {
+      std::cerr << "Cannot prepare XIR export: " << error.what() << '\n';
+      return 1;
+    }
+    set_process_env("MORPHIZEN_EP_ENABLE_CPU_DEVICE", "1");
+  }
+#endif
 
   // ORT environment
   const int log_level_raw = mo.get<int>("log-level");
@@ -1120,12 +1163,16 @@ int main(int argc, char *argv[]) {
                   << it->second << "\n";
       ep_opts["dump_dir"] = dump_dir_u8;
     }
+#if HIPDNN_EP_ENABLE_XIR
+    if (xir_export)
+      ep_opts = xir_export->providerOptions();
+#endif
     for (const auto &[key, value] : ep_opts)
       std::cout << "EP option: " << key << "=" << value << "\n";
     session_opts.AppendExecutionProvider_V2(env, devices, ep_opts);
     // Disabled by default so a graph the EP failed to claim surfaces as a
     // session error instead of silently running on CPU.
-    if (allow_cpu_fallback)
+    if (allow_cpu_fallback || !emit_xir.empty())
       std::cout << "CPU EP fallback allowed; nodes the EP does not claim run "
                    "on CPU\n";
     else
@@ -1186,6 +1233,21 @@ int main(int argc, char *argv[]) {
     std::cout << "Session created in "
               << static_cast<int>(elapsed_since(t0) * 1000) << " ms\n";
   }
+
+#if HIPDNN_EP_ENABLE_XIR
+  if (xir_export) {
+    session.reset();
+    Ort::GetApi().UnregisterExecutionProviderLibrary(env, kEpName.c_str());
+    try {
+      xir_export->publish();
+    } catch (const std::exception &error) {
+      std::cerr << "XIR export failed: " << error.what() << '\n';
+      return 1;
+    }
+    std::cout << "XIR exported to " << emit_xir << '\n';
+    return 0;
+  }
+#endif
 
   Ort::AllocatorWithDefaultOptions allocator;
 

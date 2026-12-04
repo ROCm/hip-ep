@@ -438,6 +438,7 @@ $LOCAL_DIR/bin/hip-onnx-runner.exe -m /path/to/model.onnx --no-run \
 | `-L dir1,dir2` | L2-norm comparison of two output directories |
 | `--provider-options <k>=<v>` | Extra EP provider options (repeatable/comma-separated); overrides environment defaults, `--mlir-dump-dir` still wins for `dump_dir` |
 | `--no-run` | Create the session (EP init, compilation, dumps) and exit without running inference |
+| `--emit-xir <file>` | Export ONNX through native HIP IR to XIR and exit without GPU compilation or inference; requires `HIPDNN_EP_ENABLE_XIR=ON` in the runner and EP; see [HIP-to-XIR](design/hip-to-xir.md) |
 | `--allow-cpu-fallback` | Do not set `session.disable_cpu_ep_fallback`; needed for EP configurations that intentionally claim no node |
 
 ### Latency Benchmarking with onnxruntime_perf_test
