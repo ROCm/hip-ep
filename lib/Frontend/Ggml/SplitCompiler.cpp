@@ -28,9 +28,9 @@
 #include "hip/Dialect/Ggml/Transforms/StateDonation.h"
 #include "hip/Frontend/Ggml/CaptureGraph.h"
 #include "hip/Frontend/Ggml/CapturedGraph.h"
-#include "hip/Frontend/Ggml/GgmlTensor.h"
 #include "hip/Frontend/Ggml/Error.h"
 #include "hip/Frontend/Ggml/GgmlEmitter.h"
+#include "hip/Frontend/Ggml/GgmlTensor.h"
 #include "hip/Frontend/Ggml/SplitGraph.h"
 
 #include "mlir/Dialect/Func/IR/FuncOps.h"
