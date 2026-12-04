@@ -36,6 +36,7 @@ struct TileAttentionArgs {
   int64_t headDimension;
   int64_t maskBatchCount;
   float scale;
+  const float *sinks; // [H], or null
   void *scratch;
   size_t scratchBytes;
 };

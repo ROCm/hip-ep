@@ -69,19 +69,21 @@ split by ggml-hip alone.
 ## What it takes
 
 It takes what Llama-style dense decoders and mixtures of experts
-(Qwen3-30B-A3B, granite MoE) need with `-fa on`: weights in any of GGML's block
-formats but the ternary ones (`HIP_KQUANT_FORMATS` in
+(Qwen3-30B-A3B, granite MoE, gpt-oss) need with `-fa on`: weights in any of
+GGML's block formats but the ternary ones (`HIP_KQUANT_FORMATS` in
 `include/hip/kquant_abi.h`: the K-quants Q2_K to Q6_K, the I-quants IQ1_S to
 IQ4_XS, and Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, IQ4_NL and MXFP4) or dense F32/F16,
 F16 KV caches, and the operations `lib/HipepBackend/Ops.cpp` lists - `ADD`,
-`MUL`, `RMS_NORM`, `MUL_MAT`, `ROPE`, `GLU` (SwiGLU), `GET_ROWS` (F32),
-`SET_ROWS` (F32 rows into an F16 cache), `FLASH_ATTN_EXT` (masked, head widths
+`MUL`, `RMS_NORM`, `MUL_MAT`, `ROPE` (normal and NEOX, with YaRN), `GLU`
+(SwiGLU and SWIGLU_OAI), `GET_ROWS` (F32), `SET_ROWS` (F32 rows into an F16
+cache), `FLASH_ATTN_EXT` (masked, with or without attention sinks, head widths
 40 to 128 and 256, on llama.cpp's tile kernel), the views (`VIEW`, `RESHAPE`,
 `PERMUTE`, `TRANSPOSE`), a router's `SOFT_MAX`, `ARGSORT`, `TOP_K`, `SUM_ROWS`,
-`SUB`, `DIV`, `SCALE` and `CLAMP`, and the experts' `MUL_MAT_ID`. Several
-sequences are taken over one KV cache (`-kvu`); a cache of a stream per
-sequence is refused. Whatever it does not compile, ggml-hip runs
-(`HIPEP_BACKEND_OPS` narrows what it compiles, as a model it takes in part).
+`SUB`, `DIV`, `SCALE` and `CLAMP`, and the experts' `MUL_MAT_ID` and their
+biases' `ADD_ID`. Several sequences are taken over one KV cache (`-kvu`); a
+cache of a stream per sequence is refused. Whatever it does not compile,
+ggml-hip runs (`HIPEP_BACKEND_OPS` narrows what it compiles, as a model it
+takes in part).
 
 ## The library
 
@@ -210,16 +212,18 @@ and lowered to the runtime (`lib/Runtime/real/kquant.cpp`,
 | `hip.skip_rms_norm_q8_1` | `hip.skip_rms_norm` whose normalized value only projections read, in Q8_1 |
 | `hip.kquant_matmul_q8_1` | a projection of a Q8_1 activation (MMVQ, or llama.cpp's MMQ tiles) |
 | `hip.kquant_swiglu_q8_1` | the gate and up projections of a Q8_1 activation and their SwiGLU |
-| `hip.kquant_mul_mat_id_q8_1` | each route by its expert's matrix (MUL_MAT_ID; MMQ over expert-sorted rows for a prompt) |
-| `hip.kquant_mul_mat_id_swiglu_q8_1` | the experts' gate and up projections and their SwiGLU |
-| `hip.kquant_mul_mat_id_weighted_sum_q8_1` | the experts' down projections summed by the routes' weights |
-| `hip.token_major_gqa` | grouped-query attention over a token-major F16 KV cache under an additive mask (llama.cpp's tile kernel) |
+| `hip.kquant_mul_mat_id_q8_1` | each route by its expert's matrix (MUL_MAT_ID; MMQ over expert-sorted rows for a prompt), with the expert's bias (ADD_ID) |
+| `hip.kquant_mul_mat_id_swiglu_q8_1` | the experts' gate and up projections, their biases and their SwiGLU or SWIGLU_OAI |
+| `hip.kquant_mul_mat_id_weighted_sum_q8_1` | the experts' down projections and biases summed by the routes' weights |
+| `hip.token_major_gqa` | grouped-query attention over a token-major F16 KV cache under an additive mask, with attention sinks (llama.cpp's tile kernel) |
 
 The packed-weight kernels read the K-quants Q4_K, Q5_K and Q6_K with products
 of their own and every other format through one decoder of 32 values
 (`kquant_group_view.h`); MMQ takes every format but IQ1_M, and a K of 32-value
 blocks that is no whole number of its 256-value steps with the rest added on
-top (`hip_kquant_tail_q8_1`).
+top (`hip_kquant_tail_q8_1`). An ADD_ID of an expert product's bias is
+converted to a gather and an add, which `KQuantMoeFusion.cpp` folds into the
+product; the fusions carry it from there.
 
 ## Checking it
 

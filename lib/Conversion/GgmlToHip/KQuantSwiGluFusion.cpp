@@ -205,16 +205,17 @@ static void retargetRoutedShapeUses(PatternRewriter &rewriter,
 }
 
 /// The experts' gate and up projections of one routed Q8_1 activation, by
-/// the same expert ids, feeding a plain hip.swiglu.
+/// the same expert ids and with their biases if any, feeding hip.swiglu,
+/// plain or clamped (gpt-oss's).
 struct FuseKQuantMulMatIdSwiGlu final : OpRewritePattern<SwigluOp> {
   using OpRewritePattern::OpRewritePattern;
 
   LogicalResult matchAndRewrite(SwigluOp swiglu,
                                 PatternRewriter &rewriter) const override {
-    if (swiglu.getResultTensors().size() != 1 || swiglu.isClamped() ||
-        swiglu.getPromoteActivation())
+    if (swiglu.getResultTensors().size() != 1 || swiglu.getPromoteActivation())
       return rewriter.notifyMatchFailure(swiglu,
-                                         "requires one plain SwiGLU result");
+                                         "requires one unpromoted SwiGLU "
+                                         "result");
     auto gate = swiglu.getGate().getDefiningOp<KQuantMulMatIdQ8_1Op>();
     auto up = swiglu.getUp().getDefiningOp<KQuantMulMatIdQ8_1Op>();
     if (!gate || !up || gate == up || gate.getResultTensors().size() != 1 ||
@@ -263,9 +264,11 @@ struct FuseKQuantMulMatIdSwiGlu final : OpRewritePattern<SwigluOp> {
     auto fused = KQuantMulMatIdSwigluQ8_1Op::create(
         rewriter, swiglu.getLoc(), swiglu.getCtx(),
         gate.getQuantizedActivation(), gate.getPackedWeights(),
-        up.getPackedWeights(), gate.getExpertIds(), swiglu.getOutput(),
-        gate.getKAttr(), gate.getNAttr(), gate.getExpertCountAttr(),
-        gate.getFormatAttr(), up.getFormatAttr());
+        up.getPackedWeights(), gate.getExpertIds(), gate.getBias(),
+        up.getBias(), swiglu.getOutput(), gate.getKAttr(), gate.getNAttr(),
+        gate.getExpertCountAttr(), gate.getFormatAttr(), up.getFormatAttr(),
+        swiglu.getActivationAlphaAttr(), swiglu.getActivationBetaAttr(),
+        swiglu.getSwigluLimitAttr());
     for (NamedAttribute attribute : swiglu->getAttrs()) {
       if (attribute.getName().getValue().starts_with("ggml."))
         fused->setAttr(attribute.getName(), attribute.getValue());

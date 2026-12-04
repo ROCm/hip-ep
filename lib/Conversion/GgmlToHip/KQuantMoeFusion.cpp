@@ -7,7 +7,7 @@
 // A mixture of experts' down projections, each route times its routing
 // weight, and the routes added in order, as hip.kquant_mul_mat_id_weighted_
 // sum_q8_1: one call instead of a projection, a product and a chain of sums
-// over planes of it.
+// over planes of it; and the experts' biases joined to their products.
 //
 //===----------------------------------------------------------------------===//
 
@@ -278,10 +278,12 @@ struct FuseKQuantMoeWeightedSum final : OpRewritePattern<AddOp> {
 
     Value quantizedActivation = down.getQuantizedActivation();
     Value routeWeights = routeWeightsOf(rewriter, reshapedWeights, idsType);
+    // The experts' bias, when the projection carries one, goes along: it is
+    // added before the routing weights.
     auto fused = KQuantMulMatIdWeightedSumQ8_1Op::create(
         rewriter, root.getLoc(), root.getCtx(), quantizedActivation,
         down.getPackedWeights(), down.getExpertIds(), routeWeights,
-        root.getOutput(), down.getKAttr(), down.getNAttr(),
+        down.getBias(), root.getOutput(), down.getKAttr(), down.getNAttr(),
         down.getExpertCountAttr(), down.getFormatAttr());
     for (NamedAttribute attribute : root->getAttrs()) {
       if (attribute.getName().getValue().starts_with("ggml."))
@@ -315,10 +317,67 @@ struct FuseKQuantMoeWeightedSum final : OpRewritePattern<AddOp> {
   }
 };
 
+/// An experts' bias (GGML's ADD_ID, as converted: the rows the expert ids
+/// gather from it, added) on an expert-indexed product by the same ids joins
+/// the product, whose kernels add it; the fusions above carry it along.
+///
+/// Before: %p = hip.kquant_mul_mat_id_q8_1(%q, %w, %ids)
+///         %r = hip.add(%p, reshape(hip.gather(%bias, collapse(%ids))))
+/// After:  %r = hip.kquant_mul_mat_id_q8_1(%q, %w, %ids) bias(%bias)
+struct FoldKQuantExpertBias final : OpRewritePattern<AddOp> {
+  explicit FoldKQuantExpertBias(MLIRContext *context)
+      : OpRewritePattern<AddOp>(context, PatternBenefit(3)) {}
+
+  LogicalResult matchAndRewrite(AddOp add,
+                                PatternRewriter &rewriter) const override {
+    if (add.getResultTensors().size() != 1)
+      return failure();
+    auto product = add.getLhs().getDefiningOp<KQuantMulMatIdQ8_1Op>();
+    if (!product || product.getBias() ||
+        product.getResultTensors().size() != 1 ||
+        !hasOnlySemanticUseBy(product.getResultTensors().front(), add) ||
+        add.getResultTensors().front().getType() !=
+            product.getResultTensors().front().getType())
+      return failure();
+    auto reshape = add.getRhs().getDefiningOp<tensor::ReshapeOp>();
+    auto gather =
+        reshape ? reshape.getSource().getDefiningOp<GatherOp>() : GatherOp{};
+    auto collapse =
+        gather ? gather.getIndices().getDefiningOp<tensor::CollapseShapeOp>()
+               : tensor::CollapseShapeOp{};
+    if (!collapse || gather.getAxis() != 2 ||
+        collapse.getSrc() != product.getExpertIds() ||
+        !reshape.getResult().hasOneUse() ||
+        gather.getResultTensors().size() != 1 ||
+        !gather.getResultTensors().front().hasOneUse())
+      return failure();
+    Value bias = gather.getData();
+    auto biasType = dyn_cast<RankedTensorType>(bias.getType());
+    if (!biasType || !biasType.getElementType().isF32() ||
+        !biasType.hasStaticShape() ||
+        biasType.getNumElements() !=
+            static_cast<int64_t>(product.getExpertCount()) *
+                static_cast<int64_t>(product.getN()))
+      return failure();
+
+    rewriter.modifyOpInPlace(product,
+                             [&] { product.getBiasMutable().assign(bias); });
+    rewriter.replaceOp(add, product.getResultTensors().front());
+    // A destination-style gather keeps its write effect when its result is
+    // dead: erase it with what feeds it.
+    rewriter.eraseOp(reshape);
+    rewriter.eraseOp(gather);
+    if (collapse->use_empty())
+      rewriter.eraseOp(collapse);
+    return success();
+  }
+};
+
 } // namespace
 
 void populateHipKQuantMoeFusionPatterns(RewritePatternSet &patterns) {
-  patterns.add<FuseKQuantMoeWeightedSum>(patterns.getContext());
+  patterns.add<FoldKQuantExpertBias, FuseKQuantMoeWeightedSum>(
+      patterns.getContext());
 }
 
 } // namespace hip

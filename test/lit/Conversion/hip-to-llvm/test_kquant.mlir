@@ -47,7 +47,7 @@ func.func @projections(
 // CHECK-LABEL: llvm.func @attention
 // CHECK: %[[NULL:.*]] = llvm.mlir.zero : !llvm.ptr
 // CHECK: %[[ZERO:.*]] = llvm.mlir.constant(0 : i64) : i64
-// CHECK: llvm.call @wrap_token_major_gqa({{.*}}, %[[NULL]], %[[ZERO]]) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64, i64, i64, i64, i64, f32, !llvm.ptr, i64) -> i32
+// CHECK: llvm.call @wrap_token_major_gqa({{.*}}, %[[NULL]], %[[ZERO]], %{{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64, i64, i64, i64, i64, f32, !llvm.ptr, i64, !llvm.ptr) -> i32
 func.func @attention(
     %ctx: !hip.context, %q: memref<1x?x8x64xf32, 1>,
     %k: memref<1x?x2x64xf16, 1>, %v: memref<1x?x2x64xf16, 1>,
@@ -86,9 +86,9 @@ func.func @format_id_mxfp4(%ctx: !hip.context, %x: memref<4x96xf32, 1>,
 // activation, the selected routes from the expert ids, and the experts, N, K
 // and the formats from the operation.
 // CHECK-LABEL: llvm.func @routed
-// CHECK: llvm.call @wrap_kquant_mul_mat_id_q8_1({{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64, i64, i64) -> i32
-// CHECK: llvm.call @wrap_kquant_mul_mat_id_swiglu_q8_1({{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64, i64, i64, i64) -> i32
-// CHECK: llvm.call @wrap_kquant_mul_mat_id_weighted_sum_q8_1({{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64, i64) -> i32
+// CHECK: llvm.call @wrap_kquant_mul_mat_id_q8_1({{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64, i64, i64, !llvm.ptr) -> i32
+// CHECK: llvm.call @wrap_kquant_mul_mat_id_swiglu_q8_1({{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64, i64, i64, i64, !llvm.ptr, !llvm.ptr, f32, f32, f32) -> i32
+// CHECK: llvm.call @wrap_kquant_mul_mat_id_weighted_sum_q8_1({{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64, i64, !llvm.ptr) -> i32
 func.func @routed(
     %ctx: !hip.context, %q: memref<1x?x1x576xui8, 1>,
     %qr: memref<1x?x2x576xui8, 1>, %q4: memref<1728xui8, 1>,

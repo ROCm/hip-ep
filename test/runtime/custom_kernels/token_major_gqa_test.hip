@@ -55,7 +55,7 @@ std::vector<float> referenceAttention(
     const std::vector<uint16_t> &value, const std::vector<uint16_t> &mask,
     int64_t batchCount, int64_t queryTokens, int64_t queryHeads,
     int64_t kvHeads, int64_t cacheCapacity, int64_t headDimension,
-    int64_t maskBatchCount, float scale) {
+    int64_t maskBatchCount, float scale, const std::vector<float> &sinks) {
   std::vector<float> output(static_cast<size_t>(batchCount * queryTokens *
                                                 queryHeads * headDimension));
   const int64_t headsPerGroup = queryHeads / kvHeads;
@@ -101,7 +101,12 @@ std::vector<float> referenceAttention(
           continue;
         }
 
-        float denominator = 0.0F;
+        // A sink joins the softmax and attends to nothing.
+        const float sink =
+            sinks.empty() ? -std::numeric_limits<float>::infinity()
+                          : sinks[static_cast<size_t>(head)];
+        maximum = std::max(maximum, sink);
+        float denominator = sinks.empty() ? 0.0F : std::exp(sink - maximum);
         std::vector<float> accumulator(static_cast<size_t>(headDimension),
                                        0.0F);
         for (int64_t cacheToken = 0; cacheToken < cacheCapacity; ++cacheToken) {
@@ -140,7 +145,8 @@ bool closeEnough(float actual, float expected) {
 bool runCase(int64_t batchCount, int64_t queryTokens, int64_t queryHeads,
              int64_t kvHeads, int64_t cacheCapacity, int64_t headDimension,
              int64_t maskBatchCount, bool includeFullyMaskedRow,
-             const char *name, std::vector<int64_t> writtenRows = {}) {
+             const char *name, std::vector<int64_t> writtenRows = {},
+             bool withSinks = false) {
   const size_t queryElements = static_cast<size_t>(batchCount * queryTokens *
                                                    queryHeads * headDimension);
   const size_t cacheElements =
@@ -193,10 +199,16 @@ bool runCase(int64_t batchCount, int64_t queryTokens, int64_t queryHeads,
     }
   }
 
+  std::vector<float> sinks;
+  if (withSinks) {
+    sinks.resize(static_cast<size_t>(queryHeads));
+    for (size_t head = 0; head < sinks.size(); ++head)
+      sinks[head] = 1.5F * std::sin(static_cast<float>(head) * 0.7F);
+  }
   const float scale = 1.0F / std::sqrt(static_cast<float>(headDimension));
   const std::vector<float> expected = referenceAttention(
       query, key, value, mask, batchCount, queryTokens, queryHeads, kvHeads,
-      cacheCapacity, headDimension, maskBatchCount, scale);
+      cacheCapacity, headDimension, maskBatchCount, scale, sinks);
   constexpr size_t guardElements = 11;
   std::vector<float> actual(outputElements + guardElements, kGuard);
 
@@ -213,9 +225,10 @@ bool runCase(int64_t batchCount, int64_t queryTokens, int64_t queryHeads,
   DeviceBuffer writtenRowsDevice(writtenRows.empty()
                                      ? sizeof(int64_t)
                                      : writtenRows.size() * sizeof(int64_t));
+  DeviceBuffer sinksDevice(std::max<size_t>(1, sinks.size()) * sizeof(float));
   if (!queryDevice.get() || !keyDevice.get() || !valueDevice.get() ||
       !maskDevice.get() || !outputDevice.get() || !scratchDevice.get() ||
-      !writtenRowsDevice.get()) {
+      !writtenRowsDevice.get() || !sinksDevice.get()) {
     std::fprintf(stderr, "ggml_flash_attention_test: %s allocation failed\n",
                  name);
     return false;
@@ -239,6 +252,11 @@ bool runCase(int64_t batchCount, int64_t queryTokens, int64_t queryHeads,
                 "output H2D")) {
     return false;
   }
+  if (!sinks.empty() &&
+      !checkHip(hipMemcpy(sinksDevice.get(), sinks.data(),
+                          sinks.size() * sizeof(float), hipMemcpyHostToDevice),
+                "sinks H2D"))
+    return false;
   if (!writtenRows.empty() &&
       !checkHip(hipMemcpy(writtenRowsDevice.get(), writtenRows.data(),
                           writtenRows.size() * sizeof(int64_t),
@@ -256,7 +274,9 @@ bool runCase(int64_t batchCount, int64_t queryTokens, int64_t queryHeads,
           ? nullptr
           : static_cast<const int64_t *>(writtenRowsDevice.get()),
       static_cast<int64_t>(writtenRows.size()), headDimension, maskBatchCount,
-      scale, scratchDevice.get(), scratchBytes);
+      scale,
+      sinks.empty() ? nullptr : static_cast<const float *>(sinksDevice.get()),
+      scratchDevice.get(), scratchBytes);
   if (status != hipSuccess ||
       !checkHip(hipMemcpy(actual.data(), outputDevice.get(),
                           actual.size() * sizeof(float), hipMemcpyDeviceToHost),
@@ -308,7 +328,7 @@ bool testRejectedArguments() {
         nullptr, f32, buffer.get(), buffer.get(), mask,
         static_cast<float *>(buffer.get()), /*B=*/1, /*T=*/1, heads, kvHeads,
         /*C=*/8, writtenRows, writtenRowCount, headDimension, /*maskB=*/1,
-        scale, buffer.get(), scratchBytes);
+        scale, /*sinks=*/nullptr, buffer.get(), scratchBytes);
   };
   const void *mask = buffer.get();
   return invoke(/*H=*/7, /*G=*/2, /*D=*/64, 1.0F, 1 << 16, mask, nullptr, 0) !=
@@ -377,11 +397,20 @@ int main() {
       runCase(/*B=*/1, /*T=*/3, /*H=*/4, /*G=*/2, /*C=*/64, /*D=*/64,
               /*maskB=*/1, /*fullyMasked=*/false, "written-rows prefill",
               /*writtenRows=*/{5, 6, 7});
+  // gpt-oss's attention: a sink per query head, eight query heads a KV head.
+  const bool sinksDecode =
+      runCase(/*B=*/1, /*T=*/1, /*H=*/64, /*G=*/8, /*C=*/256, /*D=*/64,
+              /*maskB=*/1, /*fullyMasked=*/false, "sinks decode",
+              /*writtenRows=*/{}, /*withSinks=*/true);
+  const bool sinksPrefill =
+      runCase(/*B=*/1, /*T=*/40, /*H=*/64, /*G=*/8, /*C=*/256, /*D=*/64,
+              /*maskB=*/1, /*fullyMasked=*/true, "sinks prefill",
+              /*writtenRows=*/{}, /*withSinks=*/true);
   const bool rejected = testRejectedArguments();
   return decode && fullyMaskedDecode && prefill && tiledHeads && llamaDecode &&
                  llamaPrefill && paddedGroupDecode && paddedWideGroupDecode &&
-                 wideDecode && writtenRowsDecode &&
-                 writtenRowsPrefill && rejected
+                 wideDecode && writtenRowsDecode && writtenRowsPrefill &&
+                 sinksDecode && sinksPrefill && rejected
              ? 0
              : 1;
 }

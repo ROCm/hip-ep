@@ -289,11 +289,79 @@ struct GetRowsToHip final : OpRewritePattern<ggml::GetRowsOp> {
   }
 };
 
+/// The bias half of a mixture of experts' projection: each route of each
+/// token plus the bias row of the expert it chose.
+///
+/// Before: %r = ggml.add_id(%x : 1xTxUxN, %bias : 1x1xExN, %ids : 1x1xTxU)
+/// After:  %rows = hip.gather(%bias, collapse(%ids) : T*U, axis = 2)
+///         %r    = hip.add(%x, reshape(%rows : 1x1x(T*U)xN to 1xTxUxN))
+struct AddIdToHip final : OpRewritePattern<ggml::AddIdOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(ggml::AddIdOp op,
+                                PatternRewriter &rewriter) const override {
+    RankedTensorType inputType = op.getInput().getType();
+    RankedTensorType biasType = op.getBias().getType();
+    RankedTensorType indicesType = op.getIndices().getType();
+    if (!inputType.getElementType().isF32() || inputType.getDimSize(0) != 1 ||
+        biasType.getDimSize(0) != 1 || biasType.getDimSize(1) != 1 ||
+        indicesType.getDimSize(0) != 1 || indicesType.getDimSize(1) != 1 ||
+        ShapedType::isDynamic(biasType.getDimSize(3)) ||
+        ShapedType::isDynamic(inputType.getDimSize(2)))
+      return rewriter.notifyMatchFailure(
+          op, "requires f32 rows of a static width, one bias table and one "
+              "batch of indices");
+    FailureOr<Value> context = getHipContext(op, rewriter);
+    if (failed(context))
+      return failure();
+    Location loc = op.getLoc();
+    const int64_t width = biasType.getDimSize(3);
+
+    // The selected rows, as many as there are indices: static when they are.
+    const int64_t count = indicesType.hasStaticShape()
+                              ? indicesType.getNumElements()
+                              : ShapedType::kDynamic;
+    auto flatType =
+        RankedTensorType::get({count}, indicesType.getElementType());
+    Value flat = tensor::CollapseShapeOp::create(
+        rewriter, loc, flatType, op.getIndices(),
+        SmallVector<ReassociationIndices>{{0, 1, 2, 3}});
+    auto rowsType =
+        RankedTensorType::get({1, 1, count, width}, inputType.getElementType());
+    SmallVector<Value> dynamicCount;
+    if (ShapedType::isDynamic(count))
+      dynamicCount.push_back(tensor::DimOp::create(rewriter, loc, flat, 0));
+    Value rowsInit =
+        tensor::EmptyOp::create(rewriter, loc, rowsType.getShape(),
+                                rowsType.getElementType(), dynamicCount);
+    Value rows =
+        hip::GatherOp::create(rewriter, loc, *context, op.getBias(), flat,
+                              rowsInit, rewriter.getI64IntegerAttr(/*axis=*/2))
+            .getResultTensors()
+            .front();
+    Value bias =
+        reshapeTensor(rewriter, loc, rows, inputType,
+                      {rewriter.getIndexAttr(1),
+                       tensor::getMixedSize(rewriter, loc, op.getInput(), 1),
+                       rewriter.getIndexAttr(inputType.getDimSize(2)),
+                       rewriter.getIndexAttr(width)});
+    Value init = createGgmlEmptyTensor(rewriter, loc, inputType, op.getInput());
+    if (!init)
+      return failure();
+    rewriter.replaceOp(op, hip::AddOp::create(rewriter, loc, *context,
+                                              op.getInput(), bias, init)
+                               .getResultTensors()
+                               .front());
+    return success();
+  }
+};
+
 } // namespace
 
 void populateGgmlBasicConversionPatterns(RewritePatternSet &patterns) {
-  patterns.add<AddToHip, SubToHip, MulToHip, DivToHip, GetRowsToHip>(
-      patterns.getContext());
+  patterns
+      .add<AddToHip, AddIdToHip, SubToHip, MulToHip, DivToHip, GetRowsToHip>(
+          patterns.getContext());
 }
 
 } // namespace hip

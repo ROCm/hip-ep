@@ -1515,17 +1515,28 @@ template <int Lanes> __device__ __forceinline__ float laneGroupSum(float value) 
   return value;
 }
 
+/// The epilogue of the routed gate and up products: each expert's bias
+/// [E, N] (GGML's ADD_ID; null when none), and the GLU (kquant_glu_value).
+struct RoutedGlu {
+  const float *gateBias;
+  const float *upBias;
+  float alpha;
+  float beta;
+  float limit;
+};
+
 /// output [T, S, N]: route s of token t by expert ids[t, s]'s matrix, of
-/// activation row (t, s % R).
+/// activation row (t, s % R), plus the expert's `bias` row when there is one.
 template <typename Block,
           float (*Dot)(const Block &, int, const int *, float, float),
           int Lanes>
 __global__ void kquantMulMatIdQ8Kernel(
     const Q8_1Block *__restrict__ activations,
     const Block *__restrict__ packedWeights,
-    const int32_t *__restrict__ expertIds, float *__restrict__ output,
-    int64_t activationRoutes, int64_t selectedExperts, int64_t expertCount,
-    int64_t N, int64_t K, int64_t taskCount, int *deviceErrorFlag) {
+    const int32_t *__restrict__ expertIds, const float *__restrict__ bias,
+    float *__restrict__ output, int64_t activationRoutes,
+    int64_t selectedExperts, int64_t expertCount, int64_t N, int64_t K,
+    int64_t taskCount, int *deviceErrorFlag) {
   const int lanes = Lanes ? Lanes : warpSize;
   const int lane = threadIdx.x % lanes;
   const int64_t task =
@@ -1571,11 +1582,14 @@ __global__ void kquantMulMatIdQ8Kernel(
   }
   sum = laneGroupSum<Lanes>(sum);
   if (lane == 0)
-    output[task] = sum;
+    output[task] =
+        bias ? sum + bias[static_cast<int64_t>(expert) * N + outputColumn]
+             : sum;
 }
 
 /// The gate and up products of each route, by its expert's two matrices,
-/// and their SwiGLU: output [T, S, N]. `TileN` output columns a lane group.
+/// and their GLU (`glu`): output [T, S, N]. `TileN` output columns a lane
+/// group.
 template <typename GateBlock, typename UpBlock,
           float (*GateDot)(const GateBlock &, int, const int *, float, float),
           float (*UpDot)(const UpBlock &, int, const int *, float, float),
@@ -1585,8 +1599,9 @@ __global__ void kquantMulMatIdSwiGluQ8Kernel(
     const GateBlock *__restrict__ gateWeights,
     const UpBlock *__restrict__ upWeights,
     const int32_t *__restrict__ expertIds, float *__restrict__ output,
-    int64_t activationRoutes, int64_t selectedExperts, int64_t expertCount,
-    int64_t N, int64_t K, int64_t taskCount, int *deviceErrorFlag) {
+    RoutedGlu glu, int64_t activationRoutes, int64_t selectedExperts,
+    int64_t expertCount, int64_t N, int64_t K, int64_t taskCount,
+    int *deviceErrorFlag) {
   const int lanes = Lanes ? Lanes : warpSize;
   const int lane = threadIdx.x % lanes;
   const int64_t task =
@@ -1656,15 +1671,25 @@ __global__ void kquantMulMatIdSwiGluQ8Kernel(
   }
   if (lane == 0) {
 #pragma unroll
-    for (int column = 0; column < TileN; ++column)
-      if (outputColumnBase + column < N)
-        routeOutput[outputColumnBase + column] =
-            kquant_swiglu_value(gateSums[column], upSums[column]);
+    for (int column = 0; column < TileN; ++column) {
+      const int64_t outputColumn = outputColumnBase + column;
+      if (outputColumn < N) {
+        const int64_t biasIndex = static_cast<int64_t>(expert) * N + outputColumn;
+        const float gateValue =
+            glu.gateBias ? gateSums[column] + glu.gateBias[biasIndex]
+                         : gateSums[column];
+        const float upValue = glu.upBias ? upSums[column] + glu.upBias[biasIndex]
+                                         : upSums[column];
+        routeOutput[outputColumn] =
+            kquant_glu_value(gateValue, upValue, glu.alpha, glu.beta, glu.limit);
+      }
+    }
   }
 }
 
-/// Each token's routes by their experts' matrices, each times its routing
-/// weight, added in route order: output [T, N].
+/// Each token's routes by their experts' matrices, plus the expert's `bias`
+/// row when there is one, each times its routing weight, added in route
+/// order: output [T, N].
 template <typename Block,
           float (*Dot)(const Block &, int, const int *, float, float),
           int TileN, int Lanes>
@@ -1672,7 +1697,8 @@ __global__ void kquantMulMatIdWeightedSumQ8Kernel(
     const Q8_1Block *__restrict__ activations,
     const Block *__restrict__ packedWeights,
     const int32_t *__restrict__ expertIds,
-    const float *__restrict__ routeWeights, float *__restrict__ output,
+    const float *__restrict__ routeWeights, const float *__restrict__ bias,
+    float *__restrict__ output,
     int64_t selectedExperts, int64_t expertCount, int64_t N, int64_t K,
     int64_t taskCount, int *deviceErrorFlag) {
   const int lanes = Lanes ? Lanes : warpSize;
@@ -1735,10 +1761,17 @@ __global__ void kquantMulMatIdWeightedSumQ8Kernel(
     if (lane == 0) {
 #pragma unroll
       for (int column = 0; column < TileN; ++column) {
-        // GGML multiplies each route by its weight and adds the routes in
-        // order, rounding each step: so does this.
+        // GGML adds the bias, multiplies each route by its weight and adds
+        // the routes in order, rounding each step: so does this.
+        const int64_t outputColumn = outputColumnBase + column;
+        const float projected =
+            bias && outputColumn < N
+                ? __fadd_rn(sums[column],
+                            bias[static_cast<int64_t>(expert) * N +
+                                 outputColumn])
+                : sums[column];
         const float weighted = __fmul_rn(
-            sums[column], routeWeights[token * selectedExperts + route]);
+            projected, routeWeights[token * selectedExperts + route]);
         weightedSums[column] =
             route == 0 ? weighted : __fadd_rn(weightedSums[column], weighted);
       }
@@ -1798,7 +1831,7 @@ template <typename Block,
           float (*Dot)(const Block &, int, const int *, float, float)>
 int launchMulMatIdQ8(void *stream, const void *quantizedActivations,
                      const void *packedWeights, const int32_t *expertIds,
-                     float *output, int64_t tokenCount,
+                     const float *bias, float *output, int64_t tokenCount,
                      int64_t activationRoutes, int64_t selectedExperts,
                      int64_t expertCount, int64_t N, int64_t K,
                      int *deviceErrorFlag, const DeviceLaunchInfo &device) {
@@ -1818,7 +1851,7 @@ int launchMulMatIdQ8(void *stream, const void *quantizedActivations,
         dim3(static_cast<unsigned>(grid)), dim3(threads), 0,
         static_cast<hipStream_t>(stream),
         static_cast<const Q8_1Block *>(quantizedActivations),
-        static_cast<const Block *>(packedWeights), expertIds, output,
+        static_cast<const Block *>(packedWeights), expertIds, bias, output,
         activationRoutes, selectedExperts, expertCount, N, K, taskCount,
         deviceErrorFlag);
     return static_cast<int>(hipGetLastError());
@@ -1840,7 +1873,8 @@ template <typename GateBlock, typename UpBlock,
 int launchMulMatIdSwiGluQ8(void *stream, const void *quantizedActivations,
                            const void *gateWeights, const void *upWeights,
                            const int32_t *expertIds, float *output,
-                           int64_t tokenCount, int64_t activationRoutes,
+                           const RoutedGlu &glu, int64_t tokenCount,
+                           int64_t activationRoutes,
                            int64_t selectedExperts, int64_t expertCount,
                            int64_t N, int64_t K, int *deviceErrorFlag,
                            const DeviceLaunchInfo &device) {
@@ -1864,7 +1898,7 @@ int launchMulMatIdSwiGluQ8(void *stream, const void *quantizedActivations,
         static_cast<hipStream_t>(stream),
         static_cast<const Q8_1Block *>(quantizedActivations),
         static_cast<const GateBlock *>(gateWeights),
-        static_cast<const UpBlock *>(upWeights), expertIds, output,
+        static_cast<const UpBlock *>(upWeights), expertIds, output, glu,
         activationRoutes, selectedExperts, expertCount, N, K, taskCount,
         deviceErrorFlag);
     return static_cast<int>(hipGetLastError());
@@ -1881,8 +1915,9 @@ template <typename Block,
 int launchMulMatIdWeightedSumQ8(void *stream, const void *quantizedActivations,
                                 const void *packedWeights,
                                 const int32_t *expertIds,
-                                const float *routeWeights, float *output,
-                                int64_t tokenCount, int64_t selectedExperts,
+                                const float *routeWeights, const float *bias,
+                                float *output, int64_t tokenCount,
+                                int64_t selectedExperts,
                                 int64_t expertCount, int64_t N, int64_t K,
                                 int *deviceErrorFlag,
                                 const DeviceLaunchInfo &device) {
@@ -1905,7 +1940,8 @@ int launchMulMatIdWeightedSumQ8(void *stream, const void *quantizedActivations,
         static_cast<hipStream_t>(stream),
         static_cast<const Q8_1Block *>(quantizedActivations),
         static_cast<const Block *>(packedWeights), expertIds, routeWeights,
-        output, selectedExperts, expertCount, N, K, taskCount, deviceErrorFlag);
+        bias, output, selectedExperts, expertCount, N, K, taskCount,
+        deviceErrorFlag);
     return static_cast<int>(hipGetLastError());
   };
   if constexpr (TileN == 1)
@@ -2023,11 +2059,13 @@ __global__ void kquantTailQ8Kernel(
   }
 }
 
-/// Each token's routes [T, S, N] times their routing weights, added in route
-/// order (GGML's): the epilogue of the routed MMQ down projection.
+/// Each token's routes [T, S, N], plus their experts' bias rows when there
+/// are, times their routing weights, added in route order (GGML's): the
+/// epilogue of the routed MMQ down projection.
 __global__ void moeWeightedSumKernel(const float *__restrict__ projected,
                                      const int32_t *__restrict__ expertIds,
                                      const float *__restrict__ routeWeights,
+                                     const float *__restrict__ bias,
                                      float *__restrict__ output, int64_t tokens,
                                      int64_t selectedExperts, int64_t N,
                                      int64_t expertCount,
@@ -2047,11 +2085,62 @@ __global__ void moeWeightedSumKernel(const float *__restrict__ projected,
       output[index] = __int_as_float(0x7fc00000);
       return;
     }
-    const float weighted =
-        __fmul_rn(projected[row * N + column], routeWeights[row]);
+    const float value =
+        bias ? __fadd_rn(projected[row * N + column],
+                         bias[static_cast<int64_t>(expert) * N + column])
+             : projected[row * N + column];
+    const float weighted = __fmul_rn(value, routeWeights[row]);
     weightedSum = route == 0 ? weighted : __fadd_rn(weightedSum, weighted);
   }
   output[index] = weightedSum;
+}
+
+/// The routed GLU of separately computed gate and up rows [rows, N], with
+/// their experts' biases when there are, as the fused routed kernel ends:
+/// the epilogue of the routed MMQ gate and up projections. `output` may be
+/// `up`.
+__global__ void moeGluKernel(const float *__restrict__ gate, const float *up,
+                             float *output,
+                             const int32_t *__restrict__ expertIds,
+                             RoutedGlu glu, int64_t rows, int64_t N,
+                             int64_t expertCount, int *deviceErrorFlag) {
+  const int64_t index =
+      static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (index >= rows * N)
+    return;
+  const int expert = expertIds[index / N];
+  if (expert < 0 || expert >= expertCount) {
+    atomicCAS(deviceErrorFlag, 0, -1);
+    output[index] = __int_as_float(0x7fc00000);
+    return;
+  }
+  const int64_t biasIndex = static_cast<int64_t>(expert) * N + index % N;
+  const float gateValue =
+      glu.gateBias ? gate[index] + glu.gateBias[biasIndex] : gate[index];
+  const float upValue =
+      glu.upBias ? up[index] + glu.upBias[biasIndex] : up[index];
+  output[index] =
+      kquant_glu_value(gateValue, upValue, glu.alpha, glu.beta, glu.limit);
+}
+
+/// Each routed row [rows, N] plus its expert's bias row: the epilogue of a
+/// routed MMQ product with a bias.
+__global__ void moeBiasKernel(float *__restrict__ output,
+                              const int32_t *__restrict__ expertIds,
+                              const float *__restrict__ bias, int64_t rows,
+                              int64_t N, int64_t expertCount,
+                              int *deviceErrorFlag) {
+  const int64_t index =
+      static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (index >= rows * N)
+    return;
+  const int expert = expertIds[index / N];
+  if (expert < 0 || expert >= expertCount) {
+    atomicCAS(deviceErrorFlag, 0, -1);
+    output[index] = __int_as_float(0x7fc00000);
+    return;
+  }
+  output[index] += bias[static_cast<int64_t>(expert) * N + index % N];
 }
 
 } // namespace
@@ -2360,7 +2449,8 @@ extern "C" int hip_kquant_matmul(void *stream, const float *activation,
 
 extern "C" int hip_kquant_mul_mat_id_q8_1(
     void *stream, const void *quantized_activations, const void *packed_weights,
-    const int32_t *expert_ids, float *output, int64_t token_count,
+    const int32_t *expert_ids, const float *bias, float *output,
+    int64_t token_count,
     int64_t activation_routes, int64_t selected_experts, int64_t expert_count,
     int64_t N, int64_t K, int formatId, void *device_error_flag) {
   if (!quantized_activations || !packed_weights || !expert_ids || !output ||
@@ -2382,9 +2472,9 @@ extern "C" int hip_kquant_mul_mat_id_q8_1(
   const int status = visitWeightFormat(formatId, integerSum, [&](auto format) {
     using Format = decltype(format);
     return launchMulMatIdQ8<typename Format::Block, Format::Dot>(
-        stream, quantized_activations, packed_weights, expert_ids, output,
-        token_count, activation_routes, selected_experts, expert_count, N, K,
-        flag, device);
+        stream, quantized_activations, packed_weights, expert_ids, bias,
+        output, token_count, activation_routes, selected_experts, expert_count,
+        N, K, flag, device);
   });
   if (status != kUnsupportedFormat)
     return status;
@@ -2400,7 +2490,8 @@ extern "C" int hip_kquant_mul_mat_id_swiglu_q8_1(
     const void *up_weights, const int32_t *expert_ids, float *output,
     int64_t token_count, int64_t activation_routes, int64_t selected_experts,
     int64_t expert_count, int64_t N, int64_t K, int gate_format_id,
-    int up_format_id, void *device_error_flag) {
+    int up_format_id, const float *gate_bias, const float *up_bias,
+    float alpha, float beta, float limit, void *device_error_flag) {
   if (!quantized_activations || !gate_weights || !up_weights || !expert_ids ||
       !output || !device_error_flag ||
       !validRoutedShape(token_count, activation_routes, selected_experts,
@@ -2410,7 +2501,8 @@ extern "C" int hip_kquant_mul_mat_id_swiglu_q8_1(
       !alignedRoutedTensors(quantized_activations, expert_ids, output,
                             device_error_flag) ||
       !alignedForFormat(gate_weights, gate_format_id) ||
-      !alignedForFormat(up_weights, up_format_id)) {
+      !alignedForFormat(up_weights, up_format_id) || !std::isfinite(alpha) ||
+      !std::isfinite(beta) || !std::isfinite(limit)) {
     std::fprintf(stderr, "[custom_kernels] hip_kquant_mul_mat_id_swiglu_q8_1: "
                          "invalid arguments\n");
     return -1;
@@ -2421,6 +2513,7 @@ extern "C" int hip_kquant_mul_mat_id_swiglu_q8_1(
   const bool wide = useWideExpertOutputTile(token_count, N, device);
   const bool integerSum = token_count * activation_routes == 1;
   int *flag = static_cast<int *>(device_error_flag);
+  const RoutedGlu glu{gate_bias, up_bias, alpha, beta, limit};
   const int status = visitSwiGluFormats(
       gate_format_id, up_format_id, integerSum, [&](auto gate, auto up) {
         using Gate = decltype(gate);
@@ -2430,12 +2523,12 @@ extern "C" int hip_kquant_mul_mat_id_swiglu_q8_1(
                                         typename Up::Block, Gate::Dot, Up::Dot,
                                         2>(
               stream, quantized_activations, gate_weights, up_weights,
-              expert_ids, output, token_count, activation_routes,
+              expert_ids, output, glu, token_count, activation_routes,
               selected_experts, expert_count, N, K, flag, device);
         return launchMulMatIdSwiGluQ8<typename Gate::Block, typename Up::Block,
                                       Gate::Dot, Up::Dot, 1>(
             stream, quantized_activations, gate_weights, up_weights,
-            expert_ids, output, token_count, activation_routes,
+            expert_ids, output, glu, token_count, activation_routes,
             selected_experts, expert_count, N, K, flag, device);
       });
   if (status != kUnsupportedFormat)
@@ -2449,9 +2542,10 @@ extern "C" int hip_kquant_mul_mat_id_swiglu_q8_1(
 
 extern "C" int hip_kquant_mul_mat_id_weighted_sum_q8_1(
     void *stream, const void *quantized_activations, const void *packed_weights,
-    const int32_t *expert_ids, const float *route_weights, float *output,
-    int64_t token_count, int64_t selected_experts, int64_t expert_count,
-    int64_t N, int64_t K, int formatId, void *device_error_flag) {
+    const int32_t *expert_ids, const float *route_weights, const float *bias,
+    float *output, int64_t token_count, int64_t selected_experts,
+    int64_t expert_count, int64_t N, int64_t K, int formatId,
+    void *device_error_flag) {
   if (!quantized_activations || !packed_weights || !expert_ids ||
       !route_weights || !output || !device_error_flag ||
       !validRoutedShape(token_count, selected_experts, selected_experts,
@@ -2477,8 +2571,8 @@ extern "C" int hip_kquant_mul_mat_id_weighted_sum_q8_1(
       return launchMulMatIdWeightedSumQ8<typename Format::Block, Format::Dot,
                                          TileN>(
           stream, quantized_activations, packed_weights, expert_ids,
-          route_weights, output, token_count, selected_experts, expert_count, N,
-          K, flag, device);
+          route_weights, bias, output, token_count, selected_experts,
+          expert_count, N, K, flag, device);
     });
   };
   const int status = useWideExpertOutputTile(token_count, N, device)
@@ -2495,8 +2589,8 @@ extern "C" int hip_kquant_mul_mat_id_weighted_sum_q8_1(
 
 extern "C" int hip_kquant_moe_weighted_sum_f32(
     void *stream, const float *projected, const int32_t *expert_ids,
-    const float *route_weights, float *output, int64_t tokens,
-    int64_t selected_experts, int64_t N, int64_t expert_count,
+    const float *route_weights, const float *bias, float *output,
+    int64_t tokens, int64_t selected_experts, int64_t N, int64_t expert_count,
     void *device_error_flag) {
   if (!stream || !projected || !expert_ids || !route_weights || !output ||
       !device_error_flag || tokens <= 0 || selected_experts <= 0 || N <= 0 ||
@@ -2508,8 +2602,51 @@ extern "C" int hip_kquant_moe_weighted_sum_f32(
       moeWeightedSumKernel,
       dim3(static_cast<unsigned>((tokens * N + threads - 1) / threads)),
       dim3(threads), 0, static_cast<hipStream_t>(stream), projected,
-      expert_ids, route_weights, output, tokens, selected_experts, N,
+      expert_ids, route_weights, bias, output, tokens, selected_experts, N,
       expert_count, static_cast<int *>(device_error_flag));
+  return static_cast<int>(hipGetLastError());
+}
+
+extern "C" int hip_kquant_moe_glu_f32(void *stream, const float *gate,
+                                      const float *up, float *output,
+                                      const int32_t *expert_ids,
+                                      const float *gate_bias,
+                                      const float *up_bias, int64_t rows,
+                                      int64_t N, int64_t expert_count,
+                                      float alpha, float beta, float limit,
+                                      void *device_error_flag) {
+  if (!stream || !gate || !up || !output || !expert_ids ||
+      !device_error_flag || rows <= 0 || N <= 0 || expert_count <= 0 ||
+      !positiveProductFits(rows, N) || !std::isfinite(alpha) ||
+      !std::isfinite(beta) || !std::isfinite(limit))
+    return -1;
+  constexpr int threads = 256;
+  (void)hipGetLastError();
+  hipLaunchKernelGGL(
+      moeGluKernel,
+      dim3(static_cast<unsigned>((rows * N + threads - 1) / threads)),
+      dim3(threads), 0, static_cast<hipStream_t>(stream), gate, up, output,
+      expert_ids, RoutedGlu{gate_bias, up_bias, alpha, beta, limit}, rows, N,
+      expert_count, static_cast<int *>(device_error_flag));
+  return static_cast<int>(hipGetLastError());
+}
+
+extern "C" int hip_kquant_moe_bias_f32(void *stream, float *output,
+                                       const int32_t *expert_ids,
+                                       const float *bias, int64_t rows,
+                                       int64_t N, int64_t expert_count,
+                                       void *device_error_flag) {
+  if (!stream || !output || !expert_ids || !bias || !device_error_flag ||
+      rows <= 0 || N <= 0 || expert_count <= 0 ||
+      !positiveProductFits(rows, N))
+    return -1;
+  constexpr int threads = 256;
+  (void)hipGetLastError();
+  hipLaunchKernelGGL(
+      moeBiasKernel,
+      dim3(static_cast<unsigned>((rows * N + threads - 1) / threads)),
+      dim3(threads), 0, static_cast<hipStream_t>(stream), output, expert_ids,
+      bias, rows, N, expert_count, static_cast<int *>(device_error_flag));
   return static_cast<int>(hipGetLastError());
 }
 

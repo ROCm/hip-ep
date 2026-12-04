@@ -471,6 +471,12 @@ LogicalResult TokenMajorGqaOp::verify() {
       maskShape[2] != sequence || maskShape[3] != cacheCapacity)
     return emitOpError("requires a [1|B, 1, S, C] mask");
 
+  if (Value sinks = getSinks()) {
+    auto sinksType = cast<ShapedType>(sinks.getType());
+    if (!sinksType.getElementType().isF32() || !sinksType.hasStaticShape() ||
+        sinksType.getNumElements() != queryShape[2])
+      return emitOpError("requires f32 sinks, one per query head");
+  }
   if (Value writtenRows = getWrittenRows()) {
     auto rowsType = cast<ShapedType>(writtenRows.getType());
     if (!rowsType.getElementType().isSignlessInteger(64) ||
@@ -482,6 +488,19 @@ LogicalResult TokenMajorGqaOp::verify() {
   const llvm::APFloat &scale = getScaleAttr().getValue();
   if (!scale.isFinite() || !(scale.convertToDouble() > 0.0))
     return emitOpError("requires a finite positive scale");
+  return success();
+}
+
+/// An optional bias of the routed products: F32 with a row of N per expert.
+LogicalResult verifyExpertBias(Operation *operation, Value bias, int64_t rows,
+                               StringRef name) {
+  if (!bias)
+    return success();
+  auto type = cast<ShapedType>(bias.getType());
+  if (!type.getElementType().isF32() || !type.hasStaticShape() ||
+      type.getNumElements() != rows)
+    return operation->emitOpError()
+           << "requires an f32 " << name << " of expert_count * N elements";
   return success();
 }
 
@@ -497,9 +516,10 @@ LogicalResult KQuantMulMatIdQ8_1Op::verify() {
   if (failed(verifyRoutedOperands(*this, getQuantizedActivation(),
                                   getExpertIds(), getOutput(), getK(), getN(),
                                   getExpertCount(), /*weightedSum=*/false)) ||
-      failed(verifyPackedWeights(*this,
-                                 cast<ShapedType>(getPackedWeights().getType()),
-                                 rows, getK(), getFormat(), "packed_weights")))
+      failed(verifyPackedWeights(
+          *this, cast<ShapedType>(getPackedWeights().getType()), rows, getK(),
+          getFormat(), "packed_weights")) ||
+      failed(verifyExpertBias(*this, getBias(), rows, "bias")))
     return failure();
   return success();
 }
@@ -523,8 +543,17 @@ LogicalResult KQuantMulMatIdSwigluQ8_1Op::verify() {
           getGateFormat(), "gate_weights")) ||
       failed(verifyPackedWeights(*this,
                                  cast<ShapedType>(getUpWeights().getType()),
-                                 rows, getK(), getUpFormat(), "up_weights")))
+                                 rows, getK(), getUpFormat(), "up_weights")) ||
+      failed(verifyExpertBias(*this, getGateBias(), rows, "gate_bias")) ||
+      failed(verifyExpertBias(*this, getUpBias(), rows, "up_bias")))
     return failure();
+  const float alpha = getActivationAlpha().convertToFloat();
+  const float beta = getActivationBeta().convertToFloat();
+  const float limit = getSwigluLimit().convertToFloat();
+  if (!std::isfinite(alpha) || !std::isfinite(beta) || !std::isfinite(limit) ||
+      limit < 0.0f)
+    return emitOpError("requires finite activation_alpha and activation_beta "
+                       "and a finite non-negative swiglu_limit");
   return success();
 }
 
@@ -545,9 +574,10 @@ LogicalResult KQuantMulMatIdWeightedSumQ8_1Op::verify() {
   if (failed(verifyRoutedOperands(*this, getQuantizedActivation(),
                                   getExpertIds(), getOutput(), getK(), getN(),
                                   getExpertCount(), /*weightedSum=*/true)) ||
-      failed(verifyPackedWeights(*this,
-                                 cast<ShapedType>(getPackedWeights().getType()),
-                                 rows, getK(), getFormat(), "packed_weights")))
+      failed(verifyPackedWeights(
+          *this, cast<ShapedType>(getPackedWeights().getType()), rows, getK(),
+          getFormat(), "packed_weights")) ||
+      failed(verifyExpertBias(*this, getBias(), rows, "bias")))
     return failure();
   return success();
 }

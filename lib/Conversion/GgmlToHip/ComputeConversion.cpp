@@ -535,12 +535,19 @@ struct GluToHip final : OpRewritePattern<ggml::GluOp> {
 
   LogicalResult matchAndRewrite(ggml::GluOp op,
                                 PatternRewriter &rewriter) const override {
-    if (op.getGluKind() != ggml::GluKind::Swiglu || !op.getSplit() ||
-        !op.getUp() || op.getSwapped() ||
-        op.getAlpha().convertToDouble() != 0.0 ||
-        op.getLimit().convertToDouble() != 0.0) {
+    // SWIGLU_OAI (gpt-oss's) is hip.swiglu's clamped form with beta 1; its
+    // limit 0 would mean no clamp there, where GGML clamps to 0.
+    const bool oai = op.getGluKind() == ggml::GluKind::SwigluOai;
+    const float alpha = op.getAlpha().convertToFloat();
+    const float limit = op.getLimit().convertToFloat();
+    const bool plain = op.getGluKind() == ggml::GluKind::Swiglu &&
+                       alpha == 0.0f && limit == 0.0f;
+    if ((!plain && !(oai && std::isfinite(alpha) && limit > 0.0f &&
+                     std::isfinite(limit))) ||
+        !op.getSplit() || !op.getUp() || op.getSwapped()) {
       return rewriter.notifyMatchFailure(
-          op, "only unswapped two-input GGML SwiGLU is implemented");
+          op, "only unswapped two-input GGML SwiGLU and SwiGLU OAI with a "
+              "positive limit are implemented");
     }
     if (failed(
             verifyShapePreservingExtents(op, op.getGate(), op.getResult())) ||
@@ -559,6 +566,11 @@ struct GluToHip final : OpRewritePattern<ggml::GluOp> {
     auto output =
         SwigluOp::create(rewriter, op.getLoc(), TypeRange{outputInit.getType()},
                          *context, op.getGate(), op.getUp(), outputInit);
+    if (oai) {
+      output.setActivationAlphaAttr(rewriter.getF32FloatAttr(alpha));
+      output.setActivationBetaAttr(rewriter.getF32FloatAttr(1.0f));
+      output.setSwigluLimitAttr(rewriter.getF32FloatAttr(limit));
+    }
     rewriter.replaceOp(op, output.getResultTensors());
     return success();
   }
@@ -695,6 +707,9 @@ struct RotationConstants {
   /// Null when the model supplies none.
   Value frequencyFactors;
   float amplitude = 1.0f;
+  /// YaRN's per-pair share of the extrapolated angle, ramp * ext_factor;
+  /// empty without YaRN.
+  SmallVector<float> extrapolation;
 };
 
 static FailureOr<RotationConstants> rotationConstants(ggml::RopeOp rotation) {
@@ -708,6 +723,34 @@ static FailureOr<RotationConstants> rotationConstants(ggml::RopeOp rotation) {
       std::pow(base, -2.0f / static_cast<float>(dimensions));
   for (int64_t pair = 0; pair < pairs; ++pair)
     constants.powers.push_back(std::pow(thetaScale, static_cast<float>(pair)));
+
+  // YaRN (ggml_rope_yarn_corr_dims, truncated, and rope_yarn): pair i takes
+  // ramp(i) * ext_factor of its extrapolated angle and the rest of its
+  // interpolated one, and the amplitude grows with the interpolation.
+  const float extension = rotation.getExtensionFactor().convertToFloat();
+  if (extension != 0.0f) {
+    constexpr double kPi = 3.14159265358979323846;
+    const float frequencyScale = rotation.getFrequencyScale().convertToFloat();
+    const auto correctionDimension = [&](float rotations) {
+      return static_cast<float>(dimensions) *
+             std::log(static_cast<float>(rotation.getOriginalContext()) /
+                      (rotations * 2.0f * static_cast<float>(kPi))) /
+             (2.0f * std::log(base));
+    };
+    const float low =
+        std::max(0.0f, std::floor(correctionDimension(
+                           rotation.getBetaFast().convertToFloat())));
+    const float high = std::min(static_cast<float>(dimensions - 1),
+                                std::ceil(correctionDimension(
+                                    rotation.getBetaSlow().convertToFloat())));
+    for (int64_t pair = 0; pair < pairs; ++pair) {
+      const float y =
+          (static_cast<float>(pair) - low) / std::max(0.001f, high - low);
+      const float ramp = 1.0f - std::min(1.0f, std::max(0.0f, y));
+      constants.extrapolation.push_back(ramp * extension);
+    }
+    constants.amplitude *= 1.0f + 0.1f * std::log(1.0f / frequencyScale);
+  }
 
   Value given = rotation.getFrequencyFactors();
   if (!given)
@@ -795,6 +838,20 @@ rotationAngles(PatternRewriter &rewriter, ggml::RopeOp op, Value context,
   Value angles = frequencyScale == 1.0f
                      ? unscaled
                      : mul(unscaled, scalar(frequencyScale, "frequency_scale"));
+  // YaRN: theta = theta_interp * (1 - mix) + theta_extrap * mix, per pair.
+  if (!constants->extrapolation.empty()) {
+    SmallVector<float> interpolation;
+    for (float mix : constants->extrapolation)
+      interpolation.push_back(1.0f - mix);
+    Value interpolated =
+        mul(angles, perPair(interpolation, "yarn_interpolation"));
+    Value extrapolated =
+        mul(unscaled, perPair(constants->extrapolation, "yarn_extrapolation"));
+    angles = hip::AddOp::create(rewriter, loc, context, interpolated,
+                                extrapolated, empty())
+                 .getResultTensors()
+                 .front();
+  }
   Value cosine = hip::CosOp::create(rewriter, loc, context, angles, empty())
                      .getResultTensors()
                      .front();
@@ -864,13 +921,18 @@ struct RopeToHip final : OpRewritePattern<ggml::RopeOp> {
         llvm::any_of(op.getSectionsAttr(), [](Attribute value) {
           return cast<IntegerAttr>(value).getInt() != 0;
         });
+    // Parameter 3 is 0 where the YaRN correction dimensions are truncated,
+    // GGML's default (ggml_rope_get_truncate).
+    const float extension = op.getExtensionFactor().convertToFloat();
+    const float frequencyScale = op.getFrequencyScale().convertToFloat();
     if ((op.getMode() != ggml::RopeMode::Normal &&
          op.getMode() != ggml::RopeMode::Neox) ||
         op.getNPast() != 0 || op.getLegacyContext() != 0 ||
-        op.getNOffs() != 0 || hasSections ||
-        op.getExtensionFactor().convertToFloat() != 0.0f) {
+        op.getNOffs() != 0 || hasSections || !std::isfinite(extension) ||
+        (extension != 0.0f &&
+         (!(frequencyScale > 0.0f) || op.getOriginalContext() <= 0))) {
       return rewriter.notifyMatchFailure(
-          op, "supports only normal/NEOX GGML RoPE without YaRN");
+          op, "supports only normal/NEOX GGML RoPE, with truncated YaRN");
     }
     FailureOr<Value> context = getHipContext(op, rewriter);
     if (failed(context)) {

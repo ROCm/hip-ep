@@ -152,6 +152,29 @@ def Ggml_MulMatIdOp : Ggml_Op<"mul_mat_id", [Pure]> {
   let ggmlOperation = "MUL_MAT_ID";
 }
 
+def Ggml_AddIdOp : Ggml_Op<"add_id", [Pure]> {
+  let summary = "Add each column the bias row its index chooses";
+  let description = [{
+    The bias half of a mixture of experts' projection (GGML's ADD_ID): each
+    route of each token (`input` [N, routes, tokens]) plus the row of `bias`
+    [N, experts] of the expert `indices` [routes, tokens] chose for it, in
+    GGML's order.
+  }];
+  let arguments = (ins
+    AnyRankedTensor:$input,
+    AnyRankedTensor:$bias,
+    AnyRankedTensor:$indices
+  );
+  let results = (outs AnyRankedTensor:$result);
+  // What GGML asserts of its operands, said where the two were captured
+  // equal.
+  let extraClassDeclaration = [{
+    void constrainOperands(::mlir::ggml::ShapeConstraints &constraints);
+  }];
+
+  let ggmlOperation = "ADD_ID";
+}
+
 def Ggml_AddOp : Ggml_BinaryTensorOp<"add"> {
   let summary = "Add tensors using GGML repeat semantics";
 
