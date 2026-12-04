@@ -4113,6 +4113,26 @@ HIP_KERNEL_API int hip_concat(void *stream, void *dst, int num_inputs,
                               const int64_t *src_widths, int64_t outer,
                               int64_t elem_size);
 
+// ONNX TensorScatter row writes into a [batch, outer, max_seq, row] buffer:
+// present[b, o, w, :] = update[b, o, t, :] for t < seq, where w is
+// write_indices[b] + t (device int64 [batch], null = 0), taken modulo max_seq
+// when `circular`; seq <= max_seq. A linear write outside [0, max_seq) is
+// dropped and sets *device_error_flag (if not null) to -1. row_bytes is the
+// byte size of one row. Does not copy past into present.
+HIP_KERNEL_API int hip_tensor_scatter(void *stream, void *present,
+                                      const void *update,
+                                      const int64_t *write_indices,
+                                      int64_t batch, int64_t outer,
+                                      int64_t max_seq, int64_t seq,
+                                      int64_t row_bytes, int circular,
+                                      int *device_error_flag);
+
+// seqlens_k[i] = lengths[i] - 1 on the device: int64 valid-row counts to the
+// int32 "total length - 1" form the GQA decode kernels read.
+HIP_KERNEL_API int hip_lengths_to_seqlens_k(void *stream,
+                                            const int64_t *lengths,
+                                            int32_t *seqlens_k, int64_t n);
+
 /* =========================================================================
  * Causal Depthwise 1D Conv -- single-step "decode" path
  * =========================================================================
