@@ -2202,6 +2202,34 @@ int wrap_kquant_swiglu_q8_1(RuntimeState *state,
                             int64_t N, int64_t gate_format_id,
                             int64_t up_format_id);
 
+// A mixture of experts' products. Packed weights are [expert_count, N, K];
+// expert_ids [T, S] i32 choose an expert per route; route s of token t reads
+// Q8_1 activation row (t, s % R) of [T, R, K].
+int wrap_kquant_mul_mat_id_q8_1(RuntimeState *state,
+                                const void *quantized_activations,
+                                const void *packed_weights,
+                                const int32_t *expert_ids, float *output,
+                                int64_t token_count, int64_t activation_routes,
+                                int64_t selected_experts, int64_t expert_count,
+                                int64_t N, int64_t K, int64_t format_id);
+
+// SiLU(gate projection) * up projection of each route, [T, S, N].
+int wrap_kquant_mul_mat_id_swiglu_q8_1(
+    RuntimeState *state, const void *quantized_activations,
+    const void *gate_weights, const void *up_weights, const int32_t *expert_ids,
+    float *output, int64_t token_count, int64_t activation_routes,
+    int64_t selected_experts, int64_t expert_count, int64_t N, int64_t K,
+    int64_t gate_format_id, int64_t up_format_id);
+
+// Activations [T, S, K] by their routes' experts, times route_weights [T, S],
+// added in route order: [T, N].
+int wrap_kquant_mul_mat_id_weighted_sum_q8_1(
+    RuntimeState *state, const void *quantized_activations,
+    const void *packed_weights, const int32_t *expert_ids,
+    const float *route_weights, float *output, int64_t token_count,
+    int64_t selected_experts, int64_t expert_count, int64_t N, int64_t K,
+    int64_t format_id);
+
 // query and output [B, S, H, D] f32; caches [B, C, G, D] f16; mask
 // [1|B, 1, S, C] f16. written_rows (nullable) holds written_row_count i64
 // cache rows.
