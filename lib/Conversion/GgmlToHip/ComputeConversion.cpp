@@ -1344,9 +1344,13 @@ static FailureOr<RotationConstants> rotationConstants(ggml::RopeOp rotation) {
   Value given = rotation.getFrequencyFactors();
   if (!given)
     return constants;
+  // One f32 a rotary pair - or more, one a pair of the whole head, of which a
+  // rotation of only its first dimensions reads the first (ggml's rope reads
+  // freq_factors[i0 / 2] for i0 below n_dims).
   auto type = dyn_cast<RankedTensorType>(given.getType());
   if (!type || !type.hasStaticShape() || !type.getElementType().isF32() ||
-      type.getNumElements() != pairs)
+      type.getNumElements() != type.getShape().back() ||
+      type.getNumElements() < pairs)
     return rotation.emitOpError(
         "frequency factors are not one f32 a rotary pair");
   constants.frequencyFactors = given;
@@ -1417,13 +1421,30 @@ rotationAngles(PatternRewriter &rewriter, ggml::RopeOp op, Value context,
   // theta_base = pos * powf(theta_scale, i); theta_extrap = theta_base / ff.
   Value unscaled = mul(rowPositions, perPair(constants->powers, "powers"));
   if (constants->frequencyFactors) {
-    auto type = RankedTensorType::get({1, 1, pairs}, rewriter.getF32Type());
+    const int64_t given =
+        cast<RankedTensorType>(constants->frequencyFactors.getType())
+            .getNumElements();
+    auto givenType =
+        RankedTensorType::get({1, 1, given}, rewriter.getF32Type());
     Value factors =
-        reshapeTensor(rewriter, loc, constants->frequencyFactors, type,
+        reshapeTensor(rewriter, loc, constants->frequencyFactors, givenType,
                       {rewriter.getIndexAttr(1), rewriter.getIndexAttr(1),
-                       rewriter.getIndexAttr(pairs)});
+                       rewriter.getIndexAttr(given)});
     if (!factors)
       return op.emitOpError("cannot read its frequency factors as one a pair");
+    if (given != pairs)
+      factors = tensor::ExtractSliceOp::create(
+          rewriter, loc,
+          RankedTensorType::get({1, 1, pairs}, rewriter.getF32Type()), factors,
+          ArrayRef<OpFoldResult>{rewriter.getIndexAttr(0),
+                                 rewriter.getIndexAttr(0),
+                                 rewriter.getIndexAttr(0)},
+          ArrayRef<OpFoldResult>{rewriter.getIndexAttr(1),
+                                 rewriter.getIndexAttr(1),
+                                 rewriter.getIndexAttr(pairs)},
+          ArrayRef<OpFoldResult>{rewriter.getIndexAttr(1),
+                                 rewriter.getIndexAttr(1),
+                                 rewriter.getIndexAttr(1)});
     unscaled =
         hip::DivOp::create(rewriter, loc, context, unscaled, factors, empty())
             .getResultTensors()
