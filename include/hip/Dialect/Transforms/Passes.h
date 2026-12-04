@@ -43,6 +43,14 @@ createExternalizeConstantsPass(morphizen::FileSystem *fs,
                                int64_t minNumElements,
                                bool skipConstantData = false);
 
+/// Creates hip-fold-constant-elementwise for the production pipeline.
+/// \p readMemoryConstants also folds operands held in memory-address
+/// carriers; the caller vouches that their storage is live, as it does by
+/// giving hip-externalize-constants a FileSystem. The generated no-arg
+/// overload, which textual pipelines use, never dereferences an address.
+std::unique_ptr<mlir::Pass>
+createFoldConstantElementwisePass(bool readMemoryConstants);
+
 #define GEN_PASS_REGISTRATION
 #include "hip/Dialect/Transforms/Passes.h.inc"
 
