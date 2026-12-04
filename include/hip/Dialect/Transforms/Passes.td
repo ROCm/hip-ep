@@ -1427,7 +1427,11 @@ def RecognizePermutationPass
     When the result is the tensor reshaped and its axes permuted, the group
     is replaced by reshapes around at most one hip.transpose: a split into
     equal pieces that are stacked on a new axis and transposed, as exporters
-    write a layout change, becomes one transpose.
+    write a layout change, becomes one transpose. A result axis may merge
+    axes of the tensor in another order (Transpose, Reshape, Transpose around
+    channels-last data), so each result axis is split into the factors along
+    which the element number grows by a fixed stride before the strides are
+    matched.
 
     The group is replaced when it copies at least twice, or copies once and
     the result is a plain reshape. Tensors are limited to 2^24 elements and a
