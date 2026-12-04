@@ -177,6 +177,26 @@ def OptimizeMemRefsPass : Pass<"hip-optimize-memrefs", "mlir::func::FuncOp"> {
   ];
 }
 
+def RocMlirMaxPoolAsViewsPass
+    : Pass<"hip-rocmlir-max-pool-as-views", "mlir::func::FuncOp"> {
+  let summary = "Spell a channels-last tiling max pool as views and hip.max";
+  let description = [{
+    hip.pool reads NCHW, so a max pool over a channels-last tensor arrives as
+    transpose [0, 3, 1, 2] -> hip.pool -> transpose [0, 2, 3, 1]. When the
+    window tiles the input (strides equal to kernel_shape, the kernel divides
+    H and W, no padding or dilation, at most 16 window elements) and the
+    tensors are static floats, the pass rewrites the three ops on the
+    channels-last input: an expand_shape to [N, Ho, kh, Wo, kw, C], one
+    unit-stride extract_slice and collapse_shape per window offset, and a
+    chain of hip.max. The rocMLIR fusion folds those views into the kernel
+    that reads them, so neither transpose, the pool nor a copy of a sliced
+    input runs on its own. The pass looks only at the top-level block of
+    main_graph and runs before hip-fuse-rocmlir-elementwise, which groups the
+    hip.max chain.
+  }];
+  let dependentDialects = ["mlir::tensor::TensorDialect"];
+}
+
 def HoistPointwiseOverViewsPass
     : Pass<"hip-hoist-pointwise-over-views", "mlir::func::FuncOp"> {
   let summary = "Move pointwise ops above the views that follow an anchor";
