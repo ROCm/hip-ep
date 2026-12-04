@@ -459,6 +459,13 @@ void mlir::hip::buildOnnxToHipPipelineHead(OpPassManager &pm) {
   // shared with the rocMLIR flow, so it runs before any conv rewrite or kernel
   // outlining there.
   pm.addNestedPass<func::FuncOp>(createFoldBatchNormPass());
+  // A slice of a convolution result restricts the convolution itself, after
+  // the batch norms are in the filters. A spatial step stays a slice here:
+  // the default flow's library convolutions are not faster at every larger
+  // stride. The rocMLIR flow folds it after this head.
+  FoldSliceIntoConvPassOptions sliceOptions;
+  sliceOptions.foldSteps = false;
+  pm.addNestedPass<func::FuncOp>(createFoldSliceIntoConvPass(sliceOptions));
   // Fold primitive LayerNorm chains here too: in the tail, the rocMLIR flow
   // has already outlined their elementwise ops into kernels.
   pm.addNestedPass<func::FuncOp>(createFoldLayerNormPass());
