@@ -101,4 +101,3 @@ func.func @transposed(%x: tensor<1x1x2x4xf32, #matrix>) -> tensor<1x1x4x2xf32, #
   %v = ggml.view %x : (tensor<1x1x2x4xf32, #matrix>) -> tensor<1x1x4x2xf32, #transposed>
   return %v : tensor<1x1x4x2xf32, #transposed>
 }
-
