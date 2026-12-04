@@ -9,11 +9,20 @@
 #include "ut_matmul_nbits_rank.h"
 
 namespace {
+// Padded requests enter the same bounded-scratch wrapper as production. When
+// the unchanged cap rejects the padded copy, that wrapper uses Arrival; its
+// actual default and every rank selection then use the Arrival cache key.
+int rankBRowBytes(const UtNbitsShape& s) {
+  if (s.bits == 4 && s.b_row_bytes != 0 &&
+      hip_matmul_nbits_u4_padrow_bytes(s.n, s.k) > matmulNbitsPadRowMaxBytes())
+    return 0;
+  return s.b_row_bytes;
+}
 std::string rankKey(const UtNbitsShape& s, int route) {
   const bool zp = s.zero != 0;
   const bool fp16 = s.zp_bytes == 2;
   if (route == 1) {
-    if (s.bits == 4) return wmmaCacheKey(s.m, s.n, (s.k + 31) & ~31, s.gs, zp);
+    if (s.bits == 4) return wmmaCacheKey(s.m, s.n, (s.k + 31) & ~31, s.gs, zp, rankBRowBytes(s));
     if (s.bits == 8) return wmmaI8CacheKey(s.m, s.n, s.k, s.gs, zp);
     if (s.bits == 3) return wmmaU3CacheKey(s.m, s.n, s.k, s.gs, zp);
     return wmmaU2CacheKey(s.m, s.n, s.k, s.gs, zp, zp && fp16);
@@ -82,16 +91,16 @@ extern "C" int hipdnn_ut_nbits_config(const UtNbitsShape* shape, int id, UtNbits
     } else if (s.bits == 4) {
       if (id >= kNumWmmaConfigs) return -2;
       const auto& c = kWmmaConfigs[id];
-      if (!wmmaConfigLaunchable(c, s.m, s.n, (s.k + 31) & ~31, s.gs, 0)) return -2;
+      if (!wmmaConfigLaunchable(c, s.m, s.n, (s.k + 31) & ~31, s.gs, rankBRowBytes(s))) return -2;
       config.bm = c.bm; config.bn = c.bn; config.swizzle = c.swizzle_n;
       config.wt_m = c.wt_m; config.wt_n = c.wt_n; config.bk = wmmaBk(c);
       config.fused = c.fused; config.ext = c.ext; config.variant = c.variant;
     } else if (s.bits == 8) {
       if (id >= kNumWmmaI8Configs) return -2;
       const auto& c = kWmmaI8Configs[id];
-      if (c.bn > s.n * 2) return -2;
+      if (!wmmaI8ConfigLaunchable(c, s.m, s.n, s.k, s.gs)) return -2;
       config.bm = c.bm; config.bn = c.bn; config.swizzle = c.swizzle_n;
-      config.wt_m = 2; config.wt_n = 2; config.bk = 8;
+      config.wt_m = 2; config.wt_n = 2; config.bk = c.bm / 4;
     } else {
       if (id >= (s.bits == 2 ? kNumWmmaU2Configs : kNumWmmaU3Configs)) return -2;
       // Both retained tables have the same descriptor fields, but different types.

@@ -6,6 +6,11 @@ Inputs and the CPU fp32 reference are generated in-process, with no python or
 data files. Timing uses the owning `unit_test/common/hip_adaptive_timing.h`
 and its named `TIMING=screen|standard|confirm` presets.
 
+The CPU attention reference reads Q, K, V, head sinks and key bias after the
+FP16 conversion used by the kernel inputs. Random draw order and generated
+device input bytes are preserved. Standalone log capture restores the inherited
+stderr descriptor, including when the logged call throws.
+
 ```
 make test        OFFLOAD=--offload-arch=%GFX% HIP_SDK=%HIP_SDK% [COVERAGE=1|2|3]
 make test_custom OFFLOAD=... HIP_SDK=... B=1 H=32 G=8 D=128 SQ=512 [PAST=0] [WINDOW=0]
@@ -118,3 +123,8 @@ The v3/ranking merge preserves `--max-seq`, `--scale`, and `--nd/--hb/--bkv`
 from main. Cold KV rotation retains the original capacity/plane stride.
 Default compact-cache/default-scale shapes keep their existing JSON rank
 keys; explicit capacity/scale inputs add distinct shape suffixes.
+Native ranking accepts those same `_cap<capacity>_scale<value>` suffixes and
+uses them for CPU reference and fixed-capacity KV rotation.
+The existing `_pad<step>` key-bias cases also accept native ranking. At batch
+one, `_pad1` (ordinary `--pad 1`) sends a nonnull all-zero key-bias row, which
+represents an all-valid single-batch key-padding mask after lowering.

@@ -7533,6 +7533,66 @@ static constexpr WmmaConfigI8 kWmmaI8Configs[] = {
 static constexpr int kNumWmmaI8Configs =
     static_cast<int>(sizeof(kWmmaI8Configs) / sizeof(kWmmaI8Configs[0]));
 
+// Launch legality is separate from the online tuner's BN <= 2*N heuristic.
+// All live tiles have bounds-checked M/N variants and BK of 16 or 32.
+static bool wmmaI8ConfigLaunchable(const WmmaConfigI8& c, int M, int N,
+                                    int K, int gs) {
+    const int bk = c.bm / 4;
+    return M >= kBlockDim && N > 0 && K > 0 && K % 32 == 0 &&
+           gs >= 32 && gs % 32 == 0 && gs >= bk && gs % bk == 0;
+}
+
+// Match full geometry against the i8 catalog; W4 pool indices and extended
+// entries do not identify an i8 launch.
+static int wmmaI8ConfigFromGeometry(const matmul_lut::WmmaAnswer& g,
+                                    const MatmulNbitsWmmaLutCtx& ctx) {
+    if (ctx.b_row_bytes != 0 || g.wt_m != 2 || g.wt_n != 2 ||
+        !g.fused || g.ext || g.variant != 0)
+        return -1;
+    for (int cid = 0; cid < kNumWmmaI8Configs; ++cid) {
+        const auto& c = kWmmaI8Configs[cid];
+        if (c.bm == g.bm && c.bn == g.bn && c.swizzle_n == g.swizzle_n &&
+            g.bk == c.bm / 4 &&
+            wmmaI8ConfigLaunchable(c, ctx.m, ctx.n, ctx.k, ctx.gs))
+            return cid;
+    }
+    return -1;
+}
+
+static bool matmulNbitsWmmaI8Validator(void* ctx,
+                                      const matmul_lut::WmmaAnswer& g) {
+    return wmmaI8ConfigFromGeometry(
+               g, *static_cast<const MatmulNbitsWmmaLutCtx*>(ctx)) >= 0;
+}
+
+static int matmulNbitsLutWmmaI8Config(int M, int N, int K, int gs,
+                                      bool has_zp) {
+    if (!matmulNbitsLutLookupEnabled()) return -1;
+    matmul_lut::Request req;
+    req.phase = matmul_lut::Phase::Prefill;
+    req.bits = 8;
+    req.m = M;
+    req.n = N;
+    req.k = K;
+    req.group_size = gs;
+    req.has_zp = has_zp;
+    req.b_row_bytes = 0;
+    MatmulNbitsWmmaLutCtx ctx{M, N, K, gs, 0};
+    const auto r =
+        matmul_lut::resolve(req, matmulNbitsWmmaI8Validator, nullptr, &ctx);
+    if (r.source == matmul_lut::Source::None) return -1;
+    const int cid = wmmaI8ConfigFromGeometry(r.wmma, ctx);
+    if (cid >= 0)
+        MATMUL_NBITS_AUTOTUNE_LOG(
+            "[custom_kernels] WMMA-i8 LUT hit (src=%d d=%.3f) M=%d N=%d "
+            "K=%d gs=%d -> config[%d] bm=%d bn=%d sw=%d wt_m=2 wt_n=2 "
+            "bk=%d fused=1 ext=0 variant=0\n",
+            static_cast<int>(r.source), r.distance, M, N, K, gs, cid,
+            kWmmaI8Configs[cid].bm, kWmmaI8Configs[cid].bn,
+            kWmmaI8Configs[cid].swizzle_n, kWmmaI8Configs[cid].bm / 4);
+    return cid;
+}
+
 static void launchWmmaConfigI8(
     int config_id, hipStream_t stream,
     int M, int N, int K,
@@ -7682,9 +7742,21 @@ static int getOrTuneWmmaConfigI8(
     if (it != wmma_i8_cache.end())
         return it->second;
 
-    int best = tuneWmmaConfigI8(stream, M, N, K, A, lda, B,
+    const auto setup_start = std::chrono::steady_clock::now();
+    int best = matmulNbitsLutWmmaI8Config(M, N, K, gs, has_zp);
+    const bool from_lut = best >= 0;
+    if (best < 0)
+        best = tuneWmmaConfigI8(stream, M, N, K, A, lda, B,
                                  scales, zeros, gs, ngk, C, ldc, has_zp);
     wmma_i8_cache[key] = best;
+
+    // First-encounter selection cost is separate from steady memo-hit calls.
+    MATMUL_NBITS_AUTOTUNE_LOG(
+        "[custom_kernels] WMMA-i8 selection: key=\"%s\" source=%s "
+        "config[%d] setup_wall_ms=%.6f\n",
+        key.c_str(), from_lut ? "lut" : "online", best,
+        std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - setup_start).count());
 
     MATMUL_NBITS_AUTOTUNE_LOG(
         "[custom_kernels] WMMA-i8 cache: stored key=\"%s\" -> config[%d] "

@@ -3,10 +3,21 @@
 Standalone `hipcc`-only test for `hip_matmul_nbits()` (bits=8; B is one byte
 per weight, not bit-packed). No CMake, no EP build. Entirely self-contained:
 inputs and the CPU fp32 dequant+matmul reference are all generated
-in-process, no python, no data files, no `unit_test/common/`.
+in-process, no python or data files. Timing uses `unit_test/common/`.
+
+The optional `HIPDNN_UT_GPU_ADMISSION` launcher handshake brackets device work
+after CPU input/reference preparation and releases after device cleanup, as in
+the FP16/W4 leaf. It applies to ordinary and `RANK=1` execution; metadata catalog
+enumeration does not request a GPU phase. Sampling remains in the shared timer.
 
 Activations (`A`) and the output (`C`) are fp16; `matmul_nbits/Xfp32_Wi8_Yfp32` is
 the same test with fp32 activations.
+
+The CPU reference uses the actual activation and scale values after their
+dtype conversion, and the raw uint8 zero-points sent to the kernel. Converting
+the random float inputs does not change the generated device input bytes.
+Standalone stderr capture restores the inherited descriptor so later native
+errors remain in the launcher's log.
 
 ```
 make test        OFFLOAD=--offload-arch=%GFX% HIP_SDK=%HIP_SDK% [COVERAGE=1|2|3]

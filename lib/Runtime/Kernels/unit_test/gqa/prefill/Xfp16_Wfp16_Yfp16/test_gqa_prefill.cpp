@@ -49,6 +49,11 @@ struct GpuPhase { void begin() {} void finish(bool = false) {} void timingBegin(
 #include <random>
 #include <thread>
 #include <vector>
+#ifdef _WIN32
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
 #include <string>
 
 #include <functional>
@@ -134,7 +139,7 @@ inline std::string besideExe(const std::string& name) {
 // the handle this process started with, so freopen() here would not move it.
 // hipdnn-kernel-ut.exe starts each leaf with stderr on the file named in
 // HIPDNN_KERNEL_UT_STDERR, and this reads back what `fn` appended. Started any
-// other way, the leaf falls back to freopen() on `tmp_name` beside the
+// other way, the leaf redirects its descriptor to `tmp_name` beside the
 // executable, which captures the kernels only when they are linked into this
 // executable (the local make build).
 inline std::vector<std::string> captureLogLines(
@@ -144,23 +149,69 @@ inline std::vector<std::string> captureLogLines(
   const bool redirect = !leaf_stderr || !leaf_stderr[0];
   const std::string path = redirect ? besideExe(tmp_name) : leaf_stderr;
   std::streamoff start = 0;
+  int saved_stderr = -1;
   _putenv_s(env_var, "1");
   std::fflush(stderr);
   if (redirect) {
-    if (!std::freopen(path.c_str(), "w", stderr)) {
-      std::freopen("CON", "w", stderr);  // the failed freopen closed it
-      fn();
+#ifdef _WIN32
+    saved_stderr = _dup(_fileno(stderr));
+#else
+    saved_stderr = dup(fileno(stderr));
+#endif
+    if (saved_stderr < 0) {
       _putenv_s(env_var, "");
-      return {};
+      throw std::runtime_error("UT capture: cannot save stderr");
+    }
+    FILE* capture_file = std::fopen(path.c_str(), "w");
+    if (!capture_file) {
+#ifdef _WIN32
+      _close(saved_stderr);
+#else
+      close(saved_stderr);
+#endif
+      _putenv_s(env_var, "");
+      throw std::runtime_error("UT capture: cannot open capture file");
+    }
+#ifdef _WIN32
+    const int redirected = _dup2(_fileno(capture_file), _fileno(stderr));
+#else
+    const int redirected = dup2(fileno(capture_file), fileno(stderr));
+#endif
+    std::fclose(capture_file);
+    if (redirected < 0) {
+#ifdef _WIN32
+      _close(saved_stderr);
+#else
+      close(saved_stderr);
+#endif
+      _putenv_s(env_var, "");
+      throw std::runtime_error("UT capture: cannot redirect stderr");
     }
   } else {
     std::ifstream log(path, std::ios::binary | std::ios::ate);
     if (log) start = log.tellg();
   }
-  fn();
-  std::fflush(stderr);
-  if (redirect) std::freopen("CON", "w", stderr);
-  _putenv_s(env_var, "");
+  auto restore_stderr = [&]() {
+    std::fflush(stderr);
+    if (saved_stderr >= 0) {
+#ifdef _WIN32
+      _dup2(saved_stderr, _fileno(stderr));
+      _close(saved_stderr);
+#else
+      dup2(saved_stderr, fileno(stderr));
+      close(saved_stderr);
+#endif
+      saved_stderr = -1;
+    }
+    _putenv_s(env_var, "");
+  };
+  try {
+    fn();
+  } catch (...) {
+    restore_stderr();
+    throw;
+  }
+  restore_stderr();
 
   std::vector<std::string> lines;
   {
@@ -619,13 +670,27 @@ static bool run_case(const Case& c, int iters, const hipdnn_ep_test::timing::Ran
     sinkf[h] = __half2float(sinkh[h]);
   }
 
-  const std::vector<float> Kb = make_key_bias(c, skv);
+  // Reference the FP16 values actually supplied to the kernel. Preserve the
+  // random draw order and generated device input bytes.
+  std::vector<__half> Qh(qn), Kh(kn), Vh(kn);
+  for (size_t i = 0; i < qn; ++i) {
+    Qh[i] = __float2half(Qf[i]);
+    Qf[i] = __half2float(Qh[i]);
+  }
+  for (size_t i = 0; i < kn; ++i) {
+    Kh[i] = __float2half(Kf[i]);
+    Vh[i] = __float2half(Vf[i]);
+    Kf[i] = __half2float(Kh[i]);
+    Vf[i] = __half2float(Vh[i]);
+  }
+  std::vector<float> Kb = make_key_bias(c, skv);
+  std::vector<__half> Kbh(Kb.size());
+  for (size_t i = 0; i < Kb.size(); ++i) {
+    Kbh[i] = __float2half(Kb[i]);
+    Kb[i] = __half2float(Kbh[i]);
+  }
   cpu_reference(Qf, Kf, Vf, Oref, B, H, G, D, sq, max_seq, past_len, scale,
                 c.sink_mode, sinkf, c.window, Kb);
-
-  std::vector<__half> Qh(qn), Kh(kn), Vh(kn);
-  for (size_t i = 0; i < qn; ++i) Qh[i] = __float2half(Qf[i]);
-  for (size_t i = 0; i < kn; ++i) { Kh[i] = __float2half(Kf[i]); Vh[i] = __float2half(Vf[i]); }
 
   __half *dQ, *dK, *dV, *dO, *dSink;
   hipdnn_ep_test::GpuExecutionScope gpu_execution([] { HIP_CHECK(hipDeviceSynchronize()); });
@@ -653,8 +718,6 @@ static bool run_case(const Case& c, int iters, const hipdnn_ep_test::timing::Ran
   }
   __half* dKb = nullptr;
   if (!Kb.empty()) {
-    std::vector<__half> Kbh(Kb.size());
-    for (size_t i = 0; i < Kb.size(); ++i) Kbh[i] = __float2half(Kb[i]);
     HIP_CHECK(hipMalloc(&dKb, Kbh.size() * sizeof(__half)));
     HIP_CHECK(hipMemcpy(dKb, Kbh.data(), Kbh.size() * sizeof(__half),
                         hipMemcpyHostToDevice));
@@ -905,11 +968,25 @@ int main(int argc, char** argv) {
     try {
       const auto rows = hipdnn_ep_test::timing::readRankRows("gqa/prefill/Xfp16_Wfp16_Yfp16");
       for (size_t i = 0; i < rows.size(); ++i) {
-        const auto fields = hipdnn_ep_test::timing::rankShapeFields(rows[i].shape);
+        std::string integer_shape = rows[i].shape;
+        const size_t scale_at = integer_shape.find("_scale");
+        float explicit_scale = 0.0f;
+        if (scale_at != std::string::npos) {
+          const std::string text = integer_shape.substr(scale_at + 6);
+          char* end = nullptr;
+          explicit_scale = std::strtof(text.c_str(), &end);
+          if (text.empty() || *end || !std::isfinite(explicit_scale) || explicit_scale < 0.0f)
+            throw std::invalid_argument("UT rank: invalid GQA scale");
+          integer_shape.erase(scale_at);
+        }
+        const auto fields = hipdnn_ep_test::timing::rankShapeFields(integer_shape);
         auto value = [&](const char* name, int fallback = 0) {
           const auto it = fields.find(name); return it == fields.end() ? fallback : it->second;
         };
-        Case c{"rank", value("B"), value("H"), value("G"), value("D"), value("sq"), value("past"), value("sink") + 2 * value("smooth"), false, value("win"), 0};
+        Case c{"rank", value("B"), value("H"), value("G"), value("D"), value("sq"), value("past"), value("sink") + 2 * value("smooth"), false, value("win"), value("pad")};
+        c.max_seq = value("cap");
+        c.has_scale = scale_at != std::string::npos;
+        c.scale = explicit_scale;
         if (c.B <= 0 || c.H <= 0 || c.G <= 0 || c.H % c.G || c.D <= 0 ||
             case_shape(c) != rows[i].shape)
           throw std::invalid_argument("UT rank: malformed or unsupported GQA shape");

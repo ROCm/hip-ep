@@ -22,12 +22,13 @@
  * A:      FP16 row-major [M, K]
  * B:      uint8 row-major [N, K] -- one byte per weight, no packing
  * scales: FP16 [N, num_groups_k], per-column per-group
- * zeros:  FP16 [N, num_groups_k], per-column per-group zero point
+ * zeros:  uint8 [N, num_groups_k], per-column per-group zero point
  *         (optional; default zero point is 128 when absent)
  * C:      FP16 row-major [M, N]
  */
 #include <hip/hip_runtime.h>
 #include "../../common/hip_adaptive_timing.h"
+#include "../../common/ut_gpu_execution_scope.h"
 #include "../../common/ut_matmul_nbits_rank_input.h"
 #include <hip/hip_fp16.h>
 #include "hip_custom_kernels.h"
@@ -66,6 +67,11 @@ extern "C" const size_t               kMatmulNbitsLutBlobCount    = 1;
 #include <string>
 #include <thread>
 #include <vector>
+#ifdef _WIN32
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
 
 namespace hipdnn_ep_test {
 inline int resolveCoverageTier(int argc, char** argv, int default_tier = 3) {
@@ -266,7 +272,7 @@ static std::string beside_exe(const char* name) {
 // handle this process started with, so freopen() here would not move it.
 // hipdnn-kernel-ut.exe starts each leaf with stderr on the file named in
 // HIPDNN_KERNEL_UT_STDERR, and this reads back what `fn` appended. Started any
-// other way, the leaf falls back to freopen(), which captures the kernels only
+// other way, the leaf redirects its descriptor, which captures the kernels only
 // when they are linked into this executable (the local make build).
 template <typename Fn>
 static std::vector<std::string> capture_stderr(Fn&& fn) {
@@ -276,20 +282,62 @@ static std::vector<std::string> capture_stderr(Fn&& fn) {
   const bool redirect = !leaf_stderr || !leaf_stderr[0];
   const char* path = redirect ? kCapture : leaf_stderr;
   std::streamoff start = 0;
+  int saved_stderr = -1;
   std::fflush(stderr);
   if (redirect) {
-    if (!std::freopen(kCapture, "w", stderr)) {
-      std::freopen("CON", "w", stderr);  // the failed freopen closed it
-      fn();
-      return {};
+#ifdef _WIN32
+    saved_stderr = _dup(_fileno(stderr));
+#else
+    saved_stderr = dup(fileno(stderr));
+#endif
+    if (saved_stderr < 0) throw std::runtime_error("UT capture: cannot save stderr");
+    FILE* capture_file = std::fopen(kCapture, "w");
+    if (!capture_file) {
+#ifdef _WIN32
+      _close(saved_stderr);
+#else
+      close(saved_stderr);
+#endif
+      throw std::runtime_error("UT capture: cannot open capture file");
+    }
+#ifdef _WIN32
+    const int redirected = _dup2(_fileno(capture_file), _fileno(stderr));
+#else
+    const int redirected = dup2(fileno(capture_file), fileno(stderr));
+#endif
+    std::fclose(capture_file);
+    if (redirected < 0) {
+#ifdef _WIN32
+      _close(saved_stderr);
+#else
+      close(saved_stderr);
+#endif
+      throw std::runtime_error("UT capture: cannot redirect stderr");
     }
   } else {
     std::ifstream log(path, std::ios::binary | std::ios::ate);
     if (log) start = log.tellg();
   }
-  fn();
-  std::fflush(stderr);
-  if (redirect) std::freopen("CON", "w", stderr);
+  auto restore_stderr = [&]() {
+    std::fflush(stderr);
+    if (saved_stderr >= 0) {
+#ifdef _WIN32
+      _dup2(saved_stderr, _fileno(stderr));
+      _close(saved_stderr);
+#else
+      dup2(saved_stderr, fileno(stderr));
+      close(saved_stderr);
+#endif
+      saved_stderr = -1;
+    }
+  };
+  try {
+    fn();
+  } catch (...) {
+    restore_stderr();
+    throw;
+  }
+  restore_stderr();
 
   std::vector<std::string> lines;
   {
@@ -457,6 +505,20 @@ static void genCase(int M, int K, int N, int gs, bool zero, bool fp32,
     for (size_t i = 0; i < zerosF.size(); ++i) out.zeros[i] = static_cast<uint8_t>(zerosF[i]);
   }
 
+  // Reference the values delivered to the kernel, after dtype conversion.
+  // Keep the random draw order and device input bytes unchanged.
+  if (fp32) {
+    out.A32 = A;
+  } else {
+    out.A16.resize(A.size());
+    for (size_t i = 0; i < A.size(); ++i) {
+      out.A16[i] = float_to_half(A[i]);
+      A[i] = half_to_float(out.A16[i]);
+    }
+  }
+  for (size_t i = 0; i < scalesF.size(); ++i)
+    scalesF[i] = half_to_float(out.scales[i]);
+
   // Threaded over N (each output column is independent) so the wider M/K/N
   // shapes in the coverage sweep (buildCases() below) stay inside the shared
   // ~30 min tier3 budget across all UT leaves -- see unit_test/GUIDELINES.md
@@ -499,12 +561,8 @@ static void genCase(int M, int K, int N, int gs, bool zero, bool fp32,
   }
 
   if (fp32) {
-    out.A32.resize(A.size());
-    for (size_t i = 0; i < A.size(); ++i) out.A32[i] = A[i];
     out.Cref32 = std::move(Cref);
   } else {
-    out.A16.resize(A.size());
-    for (size_t i = 0; i < A.size(); ++i) out.A16[i] = float_to_half(A[i]);
     out.Cref16.resize(Cref.size());
     for (size_t i = 0; i < Cref.size(); ++i) out.Cref16[i] = float_to_half(Cref[i]);
   }
@@ -584,6 +642,7 @@ static bool runOne(const Case& c, int idx, const hipdnn_ep_test::timing::RankRow
   }
   CaseData d;
   genCase(c.M, c.K, c.N, c.gs, c.zero, c.fp32, /*seed=*/1000u + idx, d);
+  hipdnn_ep_test::GpuExecutionScope gpu_execution([] { HIP_CHECK(hipDeviceSynchronize()); });
 
   const size_t countA = static_cast<size_t>(c.M) * c.K;
   const size_t countC = static_cast<size_t>(c.M) * c.N;
