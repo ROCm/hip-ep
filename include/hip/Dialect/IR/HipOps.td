@@ -3169,6 +3169,10 @@ def Hip_PReluOp : Hip_DpsOp_Broadcast<"prelu",
     `outs` `(` $output `:` type($output) `)`
     attr-dict (`:` type($result_tensors)^)?
   }];
+
+  // Turns a PRelu whose constant slope is one value into a LeakyRelu. See
+  // lib/Dialect/IR/HipPReluCanonicalize.cpp.
+  let hasCanonicalizer = 1;
 }
 
 def Hip_LeakyReluOp : Hip_DpsOp_AutoReify<"leaky_relu"> {
