@@ -170,6 +170,7 @@ registerHipBufferizableOpInterfaceModels(DialectRegistry &registry) {
         HipDstBufferizableModel<KQuantMatmulQ8_1Op>>(*ctx);
     KQuantSwigluQ8_1Op::attachInterface<
         HipDstBufferizableModel<KQuantSwigluQ8_1Op>>(*ctx);
+    SsmScanOp::attachInterface<HipDstBufferizableModel<SsmScanOp>>(*ctx);
     TokenMajorGqaOp::attachInterface<HipDstBufferizableModel<TokenMajorGqaOp>>(
         *ctx);
     ResizeOp::attachInterface<HipDstBufferizableModel<ResizeOp>>(*ctx);
