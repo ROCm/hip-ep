@@ -136,3 +136,91 @@ func.func @matmul_tensor_mode_static(%ctx: !hip.context,
     outs(%c : tensor<2x8xf16>) : tensor<2x8xf16>
   return %r : tensor<2x8xf16>
 }
+
+// -----
+
+// The bias holds one value per output column, N = 6 here.
+// CHECK-LABEL: func.func @matmul_bias_transposed
+// CHECK:         hip.matmul_bias(%{{.*}}) ins(%{{.*}}, %{{.*}}, %{{.*}} : tensor<2x4x8xf16>, tensor<6x4xf16>, tensor<6xf16>)
+func.func @matmul_bias_transposed(%ctx: !hip.context,
+                                  %a: tensor<2x4x8xf16>,
+                                  %b: tensor<6x4xf16>,
+                                  %bias: tensor<6xf16>,
+                                  %c: tensor<2x8x6xf16>)
+    -> tensor<2x8x6xf16> {
+  %r = hip.matmul_bias(%ctx)
+    ins(%a, %b, %bias : tensor<2x4x8xf16>, tensor<6x4xf16>, tensor<6xf16>)
+    outs(%c : tensor<2x8x6xf16>) {transA = 1 : i64, transB = 1 : i64}
+    : tensor<2x8x6xf16>
+  return %r : tensor<2x8x6xf16>
+}
+
+// -----
+
+func.func @matmul_bias_length_mismatch(%ctx: !hip.context,
+                                       %a: memref<2x4xf16, 1>,
+                                       %b: memref<4x8xf16, 1>,
+                                       %bias: memref<4xf16, 1>,
+                                       %c: memref<2x8xf16, 1>) {
+  // expected-error @below {{expected bias to hold 8 elements (the output's last dimension), got 4}}
+  hip.matmul_bias(%ctx)
+    ins(%a, %b, %bias : memref<2x4xf16, 1>, memref<4x8xf16, 1>, memref<4xf16, 1>)
+    outs(%c : memref<2x8xf16, 1>)
+  return
+}
+
+// -----
+
+func.func @matmul_bias_rank2(%ctx: !hip.context,
+                             %a: memref<2x4xf16, 1>,
+                             %b: memref<4x8xf16, 1>,
+                             %bias: memref<1x8xf16, 1>,
+                             %c: memref<2x8xf16, 1>) {
+  // expected-error @below {{expected a rank-1 bias, got rank 2}}
+  hip.matmul_bias(%ctx)
+    ins(%a, %b, %bias : memref<2x4xf16, 1>, memref<4x8xf16, 1>, memref<1x8xf16, 1>)
+    outs(%c : memref<2x8xf16, 1>)
+  return
+}
+
+// -----
+
+func.func @matmul_bias_bf16(%ctx: !hip.context,
+                            %a: memref<2x4xbf16, 1>,
+                            %b: memref<4x8xbf16, 1>,
+                            %bias: memref<8xbf16, 1>,
+                            %c: memref<2x8xbf16, 1>) {
+  // expected-error @below {{bias requires f16 or f32 elements}}
+  hip.matmul_bias(%ctx)
+    ins(%a, %b, %bias : memref<2x4xbf16, 1>, memref<4x8xbf16, 1>, memref<8xbf16, 1>)
+    outs(%c : memref<2x8xbf16, 1>)
+  return
+}
+
+// -----
+
+func.func @matmul_bias_mixed_inputs(%ctx: !hip.context,
+                                   %a: memref<2x4xf32, 1>,
+                                   %b: memref<4x8xf16, 1>,
+                                   %bias: memref<8xf16, 1>,
+                                   %c: memref<2x8xf16, 1>) {
+  // expected-error @below {{expected A and B element types to match the output}}
+  hip.matmul_bias(%ctx)
+    ins(%a, %b, %bias : memref<2x4xf32, 1>, memref<4x8xf16, 1>, memref<8xf16, 1>)
+    outs(%c : memref<2x8xf16, 1>)
+  return
+}
+
+// -----
+
+func.func @matmul_bias_dynamic_width(%ctx: !hip.context,
+                                    %a: memref<2x4xf16, 1>,
+                                    %b: memref<?x4xf16, 1>,
+                                    %bias: memref<?xf16, 1>,
+                                    %c: memref<2x?xf16, 1>) {
+  // expected-error @below {{expected static bias length and logical B columns}}
+  hip.matmul_bias(%ctx)
+    ins(%a, %b, %bias : memref<2x4xf16, 1>, memref<?x4xf16, 1>, memref<?xf16, 1>)
+    outs(%c : memref<2x?xf16, 1>) {transB = 1 : i64}
+  return
+}

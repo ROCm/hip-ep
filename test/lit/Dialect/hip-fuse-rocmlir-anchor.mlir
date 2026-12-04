@@ -71,6 +71,25 @@ func.func @main_graph(%ctx: !hip.context, %x: tensor<4x16xf16>,
 
 // -----
 
+// A matmul bias epilogue is handled by hipBLASLt, not outlined to rocMLIR.
+
+// CHECK-NOT: func.func @mlir_
+// CHECK-LABEL: func.func @main_graph
+// CHECK-NOT: hip.rocmlir
+// CHECK: hip.matmul_bias
+
+func.func @main_graph(%ctx: !hip.context, %x: tensor<4x16xf16>,
+                      %w: tensor<16x8xf16>, %bias: tensor<8xf16>)
+    -> tensor<4x8xf16> {
+  %e = tensor.empty() : tensor<4x8xf16>
+  %mm = hip.matmul_bias(%ctx)
+      ins(%x, %w, %bias : tensor<4x16xf16>, tensor<16x8xf16>, tensor<8xf16>)
+      outs(%e : tensor<4x8xf16>) : tensor<4x8xf16>
+  return %mm : tensor<4x8xf16>
+}
+
+// -----
+
 // A module with no anchor that saves a launch becomes an elementwise kernel.
 
 // CHECK-LABEL: func.func @mlir_{{[a-z0-9_]+}}

@@ -11,13 +11,15 @@
 
 // RUN: hip-mlir-opt %s --assign-op-state-slots | FileCheck %s
 
-// Two matmul instances -> two independent slots (0, 1) and a count of 2.
+// Matmul and matmul_bias each get an independent slot and share the same
+// MatmulState constructor.
 // CHECK: module attributes {{.*}}hipdnn.num_op_state_slots = 2 : i32
 module {
   func.func @two_matmuls(
       %ctx: !hip.context,
       %A: memref<1x128x4096xf16, 1>,
       %B: memref<4096x1024xf16, 1>,
+      %bias: memref<1024xf16, 1>,
       %output: memref<1x128x1024xf16, 1>) {
     // CHECK: hip.matmul
     // CHECK-SAME: hip.op_state_slot = 0 : i32
@@ -25,10 +27,11 @@ module {
         ins(%A, %B : memref<1x128x4096xf16, 1>, memref<4096x1024xf16, 1>)
         outs(%output : memref<1x128x1024xf16, 1>)
 
-    // CHECK: hip.matmul
+    // CHECK: hip.matmul_bias
     // CHECK-SAME: hip.op_state_slot = 1 : i32
-    hip.matmul(%ctx)
-        ins(%A, %B : memref<1x128x4096xf16, 1>, memref<4096x1024xf16, 1>)
+    hip.matmul_bias(%ctx)
+        ins(%A, %B, %bias : memref<1x128x4096xf16, 1>,
+             memref<4096x1024xf16, 1>, memref<1024xf16, 1>)
         outs(%output : memref<1x128x1024xf16, 1>)
     return
   }

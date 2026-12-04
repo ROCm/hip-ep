@@ -5,24 +5,27 @@
 
 #include "HipToLLVMUtils.h"
 
+#include <type_traits>
+
 namespace mlir {
 namespace hip {
 namespace {
 
 // ===== hipBLASLt ops =========================================================
 
-// hip.hipblaslt.matmul(handle) ins(A, B) outs(C)
-//   -> hip_hipblaslt_matmul(handle, A, B, C, rankA, rankB, batch, M, K, N)
-// Rank-generic: batch from A if 3D, B broadcast if rankB < rankA.
-struct MatmulOpLowering : public ConvertOpToLLVMPattern<MatmulOp> {
-  using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
+// Both ops use the same matrix dimensions and batch strides. Only the
+// dedicated epilogue op passes a bias pointer to the runtime.
+template <typename OpTy>
+struct MatmulOpLowering : public ConvertOpToLLVMPattern<OpTy> {
+  using ConvertOpToLLVMPattern<OpTy>::ConvertOpToLLVMPattern;
+  static constexpr bool kHasBias = std::is_same_v<OpTy, MatmulBiasOp>;
 
   LogicalResult
-  matchAndRewrite(MatmulOp op, OpAdaptor adaptor,
+  matchAndRewrite(OpTy op, typename OpTy::Adaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
     Location loc = op.getLoc();
-    ModuleOp module = op->getParentOfType<ModuleOp>();
-    Type ptrType = getPtrType();
+    ModuleOp module = op->template getParentOfType<ModuleOp>();
+    Type ptrType = this->getPtrType();
     Type i32Type = rewriter.getI32Type();
     Type i64Type = rewriter.getI64Type();
 
@@ -144,7 +147,7 @@ struct MatmulOpLowering : public ConvertOpToLLVMPattern<MatmulOp> {
     // integer kernel instead, or the bits are interpreted as floats. The
     // kernel still needs B's batch stride: 0 reuses one matrix, K*N steps
     // to the next. Omitting it made a rank-2 B look batch-contiguous.
-    if (AType.getElementType().isInteger(32)) {
+    if (!kHasBias && AType.getElementType().isInteger(32)) {
       if (transA || transB)
         return op.emitError("hip.matmul of i32 does not support transpose");
       SmallVector<Type, 9> i32Params = {ptrType, ptrType, ptrType,
@@ -162,13 +165,15 @@ struct MatmulOpLowering : public ConvertOpToLLVMPattern<MatmulOp> {
     }
 
     // Runtime signature:
-    // int wrap_hipblasLtMatmul(RuntimeState* state,
+    // int wrap_hipblasLtMatmul(RuntimeState* state, int op_state_slot,
     //                          const void* A, const void* B, void* output,
     //                          int64_t M, int64_t N, int64_t K,
     //                          int64_t batch_count, int64_t elem_size,
     //                          int64_t b_batch_stride, int64_t transA,
-    //                          int64_t transB, int op_state_slot)
-    SmallVector<Type, 13> paramTypes = {
+    //                          int64_t transB)
+    // wrap_hipblasLtMatmulBias takes the same parameters plus a trailing
+    // `const void* bias`.
+    SmallVector<Type, 14> paramTypes = {
         ptrType, // state
         i32Type, // op_state_slot
         ptrType, // A
@@ -184,12 +189,16 @@ struct MatmulOpLowering : public ConvertOpToLLVMPattern<MatmulOp> {
         i64Type  // transB
     };
 
+    if constexpr (kHasBias)
+      paramTypes.push_back(ptrType);
     FailureOr<LLVM::LLVMFuncOp> funcOp = LLVM::lookupOrCreateFn(
-        rewriter, module, kWrapHipblasltMatmul, paramTypes, i32Type);
+        rewriter, module,
+        kHasBias ? kWrapHipblasltMatmulBias : kWrapHipblasltMatmul, paramTypes,
+        i32Type);
     if (failed(funcOp))
       return failure();
 
-    SmallVector<Value, 13> args = {statePtr,
+    SmallVector<Value, 14> args = {statePtr,
                                    getOpStateSlotValue(op, rewriter, loc),
                                    APtr,
                                    BPtr,
@@ -202,6 +211,9 @@ struct MatmulOpLowering : public ConvertOpToLLVMPattern<MatmulOp> {
                                    bBatchStride,
                                    createI64Const(transA),
                                    createI64Const(transB)};
+    if constexpr (kHasBias)
+      args.push_back(
+          extractContiguousMemRefPtr(adaptor.getBias(), rewriter, loc));
 
     LLVM::CallOp::create(rewriter, loc, *funcOp, args);
     rewriter.eraseOp(op);
@@ -213,7 +225,8 @@ struct MatmulOpLowering : public ConvertOpToLLVMPattern<MatmulOp> {
 
 void populateMatmulLoweringPatterns(const LLVMTypeConverter &converter,
                                     RewritePatternSet &patterns) {
-  patterns.add<MatmulOpLowering>(converter);
+  patterns.add<MatmulOpLowering<MatmulOp>,
+               MatmulOpLowering<MatmulBiasOp>>(converter);
 }
 
 } // namespace hip

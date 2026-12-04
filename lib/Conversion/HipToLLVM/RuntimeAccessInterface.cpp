@@ -47,7 +47,7 @@ void mlir::hip::registerRuntimeAccessOpInterfaceExternalModels(
               GatherElementsOp, ScatterElementsOp, CumSumOp, GeluOp, SigmoidOp,
               TanhOp, SoftplusOp, SwishOp, SqrtOp, ReciprocalOp, ReduceMeanOp,
               ReduceSumOp, RmsNormOp, SkipRmsNormOp, SkipLayerNormOp, RopeOp,
-              MatmulOp, MatMulNBitsOp, QMoEOp, MiopenSoftmaxOp,
+              MatmulOp, MatmulBiasOp, MatMulNBitsOp, QMoEOp, MiopenSoftmaxOp,
               ScaledMaskedSoftmaxOp, ReverseOp, ConcatOp>(ctx);
   });
 }

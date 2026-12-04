@@ -1345,6 +1345,62 @@ LogicalResult MatmulOp::verify() {
 // that file and `docs/design/hip-shape-inference.md` for the rationale.
 
 //===----------------------------------------------------------------------===//
+// MatmulBiasOp: ins(A, B, bias), outs(output)
+//===----------------------------------------------------------------------===//
+
+MutableOperandRange MatmulBiasOp::getDpsInitsMutable() {
+  return getOutputMutable();
+}
+
+void MatmulBiasOp::getEffects(
+    SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>>
+        &effects) {
+  emitDpsMemoryEffects(getDpsInputOperands(), getDpsInitsMutable(), effects);
+}
+
+LogicalResult MatmulBiasOp::verify() {
+  if (failed(verifyDpsComputeOp(
+          *this, {getA(), getB(), getBias(), getOutput()}, /*numInits=*/1)))
+    return failure();
+
+  auto aType = cast<ShapedType>(getA().getType());
+  auto bType = cast<ShapedType>(getB().getType());
+  auto biasType = cast<ShapedType>(getBias().getType());
+  Type elemType = cast<ShapedType>(getOutput().getType()).getElementType();
+  if (!elemType.isF16() && !elemType.isF32())
+    return emitOpError("bias requires f16 or f32 elements, got ") << elemType;
+  if (aType.getElementType() != elemType || bType.getElementType() != elemType)
+    return emitOpError("expected A and B element types to match the output");
+  if (aType.getRank() < 2 || bType.getRank() != 2)
+    return emitOpError("expected rank >= 2 A and rank-2 B");
+  if ((getTransA() != 0 && getTransA() != 1) ||
+      (getTransB() != 0 && getTransB() != 1))
+    return emitOpError("expected transA and transB to be 0 or 1");
+  if (biasType.getElementType() != elemType)
+    return emitOpError("expected bias element type ")
+           << elemType << ", got " << biasType.getElementType();
+  if (biasType.getRank() != 1)
+    return emitOpError("expected a rank-1 bias, got rank ")
+           << biasType.getRank();
+  int64_t n = bType.getDimSize(getTransB() ? 0 : 1);
+  int64_t len = biasType.getDimSize(0);
+  if (ShapedType::isDynamic(n) || ShapedType::isDynamic(len))
+    return emitOpError("expected static bias length and logical B columns");
+  if (n != len)
+    return emitOpError("expected bias to hold ")
+           << n << " elements (the output's last dimension), got " << len;
+
+  return mlir::hip::verifyHipOpShape(*this, [&] {
+    return mlir::hip::inferMatmulShape(
+        detail::getShapeOf(getA()), detail::getShapeOf(getB()),
+        [&]() { return this->emitOpError(); }, getTransA(), getTransB());
+  });
+}
+
+// `MatmulBiasOp::reifyResultShapes` lives in
+// `lib/Dialect/IR/HipReifyResultShapesImpl.cpp`.
+
+//===----------------------------------------------------------------------===//
 // QMatMulOp: ins(A, B, [B_scales, B_zero_points]), outs(Y)
 // Quantized matrix multiplication with integrated QDQ scales and zero points
 //===----------------------------------------------------------------------===//

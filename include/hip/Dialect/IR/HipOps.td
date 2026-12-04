@@ -900,6 +900,49 @@ def Hip_MatmulOp : Hip_DpsOp_WithInfer<"matmul", "Output", [OpStateOpInterface]>
   let hasVerifier = 1;
 }
 
+// MatmulBias shares Matmul's runtime, but keeps the bias epilogue explicit.
+def Hip_MatmulBiasOp : Hip_DpsOp_WithInfer<"matmul_bias", "Output",
+                                         [OpStateOpInterface]> {
+  let summary = "Matrix multiplication with a rank-1 bias epilogue";
+  let description = [{
+    Performs `output = A @ B + bias`. A may carry leading batch dimensions;
+    the same rank-2 B is used for every batch. `transA` and `transB` swap the
+    trailing dimensions of the corresponding operand before multiplication.
+
+    `bias` is a rank-1 `[N]` vector with a static length equal to the column
+    count of the logical B. All operands have the same f16 or f32 element type.
+  }];
+
+  let arguments = (ins
+    Hip_ContextType:$ctx,
+    Hip_TensorOrMemRef:$A,
+    Hip_TensorOrMemRef:$B,
+    Hip_TensorOrMemRef:$bias,
+    Hip_TensorOrMemRef:$output,
+    DefaultValuedAttr<I64Attr, "0">:$transA,
+    DefaultValuedAttr<I64Attr, "0">:$transB
+  );
+
+  let assemblyFormat = [{
+    `(` $ctx `)` `ins` `(` $A `,` $B `,` $bias `:` type($A) `,` type($B)
+    `,` type($bias) `)`
+    `outs` `(` $output `:` type($output) `)`
+    attr-dict (`:` type($result_tensors)^)?
+  }];
+
+  let extraClassDeclaration = [{
+    ::mlir::Value generateOpStateInit(::mlir::OpBuilder &builder,
+                                      ::mlir::Location loc,
+                                      ::mlir::Value statePtr, int32_t slot) {
+      return ::mlir::hip::emitOpStateConstruct(
+          builder, loc, statePtr, slot, "hipdnn_ep_op_state_construct_matmul",
+          {});
+    }
+  }];
+
+  let hasVerifier = 1;
+}
+
 //===----------------------------------------------------------------------===//
 // Quantized Operations
 //===----------------------------------------------------------------------===//

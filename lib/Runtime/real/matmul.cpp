@@ -45,10 +45,13 @@ static bool autotune_enabled() {
 
 struct MatmulCacheKey {
   int64_t M, N, K, batch_count, elem_size, b_batch_stride, transA, transB;
+  // The bias epilogue changes which algorithms hipBLASLt offers, so a biased
+  // and an unbiased matmul of the same shape tune separately.
+  bool has_bias;
   bool operator==(const MatmulCacheKey &o) const {
     return M == o.M && N == o.N && K == o.K && batch_count == o.batch_count &&
            elem_size == o.elem_size && b_batch_stride == o.b_batch_stride &&
-           transA == o.transA && transB == o.transB;
+           transA == o.transA && transB == o.transB && has_bias == o.has_bias;
   }
 };
 
@@ -63,6 +66,8 @@ struct MatmulCacheKeyHash {
     hash_combine_val(h, k.b_batch_stride);
     hash_combine_val(h, k.transA);
     hash_combine_val(h, k.transB);
+    if (k.has_bias)
+      hash_combine_val(h, k.has_bias);
     return h;
   }
 };
@@ -139,9 +144,48 @@ extern "C" int8_t hipdnn_ep_op_state_construct_matmul(RuntimeState *state,
   return 0;
 }
 
+// Builds the matmul descriptor: the row-major -> col-major operand swap (see
+// the wrap_hipblasLtMatmul banner) and, when `bias` is set, the bias epilogue.
+// hipBLASLt's D is the output transposed, [N, M] column-major, so the [N] bias
+// is one value per row of D, which is what HIPBLASLT_EPILOGUE_BIAS adds.
+static hipblasStatus_t createMatmulDesc(hipblasLtMatmulDesc_t *desc,
+                                        int64_t transA, int64_t transB,
+                                        hipDataType dt, const void *bias) {
+  hipblasStatus_t st =
+      hipblasLtMatmulDescCreate(desc, HIPBLAS_COMPUTE_32F, HIP_R_32F);
+  if (st != HIPBLAS_STATUS_SUCCESS)
+    return st;
+  hipblasOperation_t opA = transB ? HIPBLAS_OP_T : HIPBLAS_OP_N;
+  hipblasOperation_t opB = transA ? HIPBLAS_OP_T : HIPBLAS_OP_N;
+  st = hipblasLtMatmulDescSetAttribute(*desc, HIPBLASLT_MATMUL_DESC_TRANSA,
+                                       &opA, sizeof(opA));
+  if (st == HIPBLAS_STATUS_SUCCESS)
+    st = hipblasLtMatmulDescSetAttribute(*desc, HIPBLASLT_MATMUL_DESC_TRANSB,
+                                         &opB, sizeof(opB));
+  if (st == HIPBLAS_STATUS_SUCCESS && bias) {
+    hipblasLtEpilogue_t epi = HIPBLASLT_EPILOGUE_BIAS;
+    st = hipblasLtMatmulDescSetAttribute(*desc, HIPBLASLT_MATMUL_DESC_EPILOGUE,
+                                         &epi, sizeof(epi));
+    if (st == HIPBLAS_STATUS_SUCCESS)
+      st = hipblasLtMatmulDescSetAttribute(
+          *desc, HIPBLASLT_MATMUL_DESC_BIAS_POINTER, &bias, sizeof(bias));
+    if (st == HIPBLAS_STATUS_SUCCESS)
+      st = hipblasLtMatmulDescSetAttribute(
+          *desc, HIPBLASLT_MATMUL_DESC_BIAS_DATA_TYPE, &dt, sizeof(dt));
+  }
+  if (st != HIPBLAS_STATUS_SUCCESS) {
+    hipblasLtMatmulDescDestroy(*desc);
+    *desc = nullptr;
+  }
+  return st;
+}
+
+// `bias` is only used to build the descriptor the heuristic is queried with;
+// the cached entry is shared by every matmul of this key whatever its bias.
 static MatmulCacheEntry *queryOrCreateMatmul(MatmulAlgoTable &table,
                                              hipblasLtHandle_t handle,
-                                             const MatmulCacheKey &key) {
+                                             const MatmulCacheKey &key,
+                                             const void *bias) {
   assert(handle && "queryOrCreateMatmul: null handle");
   // The table is shared across sessions via WeakStore, so guard find/insert.
   // Entries are never erased, so the returned raw pointer stays valid for
@@ -172,17 +216,8 @@ static MatmulCacheEntry *queryOrCreateMatmul(MatmulAlgoTable &table,
       goto cache_fail;                                                         \
   } while (0)
 
-  MATMUL_CACHE_CHECK(
-      hipblasLtMatmulDescCreate(&entry.desc, HIPBLAS_COMPUTE_32F, HIP_R_32F));
-
-  {
-    hipblasOperation_t opA = transB ? HIPBLAS_OP_T : HIPBLAS_OP_N;
-    hipblasOperation_t opB = transA ? HIPBLAS_OP_T : HIPBLAS_OP_N;
-    MATMUL_CACHE_CHECK(hipblasLtMatmulDescSetAttribute(
-        entry.desc, HIPBLASLT_MATMUL_DESC_TRANSA, &opA, sizeof(opA)));
-    MATMUL_CACHE_CHECK(hipblasLtMatmulDescSetAttribute(
-        entry.desc, HIPBLASLT_MATMUL_DESC_TRANSB, &opB, sizeof(opB)));
-  }
+  MATMUL_CACHE_CHECK(createMatmulDesc(&entry.desc, transA, transB, dt,
+                                      key.has_bias ? bias : nullptr));
 
   // Row-major -> col-major trick (see wrap_hipblasLtMatmul banner). Layouts
   // follow the same transA/transB rules as wrap_gemm, with hipBLASLt "A" =
@@ -352,9 +387,10 @@ cache_done:
 //===----------------------------------------------------------------------===//
 
 static void autotuneMatmul(hipblasLtHandle_t handle, hipStream_t stream,
-                           MatmulCacheEntry *entry, const void *blas_A,
-                           const void *blas_B, void *blas_C, void *ws_ptr,
-                           size_t ws_size, const MatmulCacheKey &key) {
+                           MatmulCacheEntry *entry, hipblasLtMatmulDesc_t desc,
+                           const void *blas_A, const void *blas_B, void *blas_C,
+                           void *ws_ptr, size_t ws_size,
+                           const MatmulCacheKey &key) {
   float alpha = 1.0f, beta = 0.0f;
   hipEvent_t ev_start = nullptr, ev_stop = nullptr;
   if (hipEventCreate(&ev_start) != hipSuccess ||
@@ -378,8 +414,8 @@ static void autotuneMatmul(hipblasLtHandle_t handle, hipStream_t stream,
 
     // Warm-up
     hipblasStatus_t st =
-        hipblasLtMatmul(handle, entry->desc, &alpha, blas_A, entry->layA,
-                        blas_B, entry->layB, &beta, blas_C, entry->layC, blas_C,
+        hipblasLtMatmul(handle, desc, &alpha, blas_A, entry->layA, blas_B,
+                        entry->layB, &beta, blas_C, entry->layC, blas_C,
                         entry->layC, &cand.algo, ws_ptr, ws_size, stream);
     if (st != HIPBLAS_STATUS_SUCCESS)
       continue;
@@ -387,7 +423,7 @@ static void autotuneMatmul(hipblasLtHandle_t handle, hipStream_t stream,
     // Timed iterations
     hipEventRecord(ev_start, stream);
     for (int t = 0; t < AUTOTUNE_TIMING_ITERS; t++) {
-      hipblasLtMatmul(handle, entry->desc, &alpha, blas_A, entry->layA, blas_B,
+      hipblasLtMatmul(handle, desc, &alpha, blas_A, entry->layA, blas_B,
                       entry->layB, &beta, blas_C, entry->layC, blas_C,
                       entry->layC, &cand.algo, ws_ptr, ws_size, stream);
     }
@@ -449,11 +485,15 @@ static void autotuneMatmul(hipblasLtHandle_t handle, hipStream_t stream,
 // Both fp16 and fp32 use HIPBLAS_COMPUTE_32F for accumulation precision.
 //===----------------------------------------------------------------------===//
 
-int wrap_hipblasLtMatmul(RuntimeState *state, int op_state_slot, const void *A,
-                         const void *B, void *output, int64_t M, int64_t N,
-                         int64_t K, int64_t batch_count, int64_t elem_size,
-                         int64_t b_batch_stride, int64_t transA,
-                         int64_t transB) {
+// `bias` (nullable) is an [N] vector added to every output row in the
+// epilogue.
+template <bool HasBias>
+static int runHipblasLtMatmul(RuntimeState *state, int op_state_slot,
+                              const void *A, const void *B, void *output,
+                              int64_t M, int64_t N, int64_t K,
+                              int64_t batch_count, int64_t elem_size,
+                              int64_t b_batch_stride, int64_t transA,
+                              int64_t transB, const void *bias) {
   OP_PROFILE(
       "matmul",
       [&] {
@@ -489,9 +529,9 @@ int wrap_hipblasLtMatmul(RuntimeState *state, int op_state_slot, const void *A,
   // about as much as the whole GEMV here. Within these bounds the GEMV is also
   // faster on the GPU; from N=1024 hipBLASLt's kernels match it, and K above
   // 8192 is unmeasured. With M=1 the activation is K contiguous elements
-  // whatever transA says.
-  if (elem_size == 2 && M == 1 && batch_count == 1 && !transB && N > 0 &&
-      N <= 512 && K > 0 && K <= 8192 && N % 8 == 0 &&
+  // whatever transA says. The GEMV kernel has no bias.
+  if (!HasBias && elem_size == 2 && M == 1 && batch_count == 1 && !transB &&
+      N > 0 && N <= 512 && K > 0 && K <= 8192 && N % 8 == 0 &&
       reinterpret_cast<uintptr_t>(B) % 16 == 0) {
     RUNTIME_DEBUG_LOG("[REAL] wrap_hipblasLtMatmul: GEMV N=%lld K=%lld\n",
                       (long long)N, (long long)K);
@@ -515,9 +555,10 @@ int wrap_hipblasLtMatmul(RuntimeState *state, int op_state_slot, const void *A,
     return -1;
   }
 
-  MatmulCacheKey key{M,      N,     K, batch_count, elem_size, b_batch_stride,
-                     transA, transB};
-  MatmulCacheEntry *cached = queryOrCreateMatmul(*ms->table, handle, key);
+  MatmulCacheKey key{M,           N,         K,
+                     batch_count, elem_size, b_batch_stride,
+                     transA,      transB,    HasBias};
+  MatmulCacheEntry *cached = queryOrCreateMatmul(*ms->table, handle, key, bias);
   if (!cached) {
     fprintf(stderr,
             "wrap_hipblasLtMatmul: failed to create/find cached "
@@ -538,6 +579,21 @@ int wrap_hipblasLtMatmul(RuntimeState *state, int op_state_slot, const void *A,
   void *ws_ptr = hipdnn_ep_state_get_workspace(state);
   size_t ws_size = hipdnn_ep_state_get_workspace_size(state);
 
+  // The cached descriptor is shared by every session, so it cannot carry this
+  // call's bias pointer. A biased call builds its own descriptor and reuses
+  // the cached layouts and algorithm, which were chosen with the epilogue set.
+  hipblasLtMatmulDesc_t desc = cached->desc;
+  if constexpr (HasBias) {
+    hipblasStatus_t dst = createMatmulDesc(
+        &desc, transA, transB, elem_size == 2 ? HIP_R_16F : HIP_R_32F, bias);
+    if (dst != HIPBLAS_STATUS_SUCCESS) {
+      fprintf(stderr,
+              "wrap_hipblasLtMatmulBias: descriptor creation failed (%d)\n",
+              dst);
+      return -1;
+    }
+  }
+
   // Auto-tune once per shape across all sessions sharing this entry: the
   // winning algo is device-specific and identical for every session, so the
   // first caller benchmarks (with its own stream/workspace/data) and the rest
@@ -552,8 +608,8 @@ int wrap_hipblasLtMatmul(RuntimeState *state, int op_state_slot, const void *A,
       // The candidates' timed runs are launched inside this op's range; the
       // mark keeps them apart from the op's own GEMM (run.hipblaslt below).
       OP_ROCTX_MARK("hip_ep.op.matmul.select.benchmark");
-      autotuneMatmul(handle, stream, cached, B, A, output, ws_ptr, ws_size,
-                     key);
+      autotuneMatmul(handle, stream, cached, desc, B, A, output, ws_ptr,
+                     ws_size, key);
     }
   }
 
@@ -571,11 +627,13 @@ int wrap_hipblasLtMatmul(RuntimeState *state, int op_state_slot, const void *A,
 
   OP_ROCTX_MARK("hip_ep.op.matmul.run.hipblaslt");
   hipblasStatus_t st =
-      hipblasLtMatmul(handle, cached->desc, &alpha, B,
+      hipblasLtMatmul(handle, desc, &alpha, B,
                       cached->layA,    // "A" = B (row->col trick)
                       A, cached->layB, // "B" = A (row->col trick)
                       &beta, output, cached->layC, output, cached->layC,
                       algo_ptr, call_ws_ptr, call_ws_size, stream);
+  if constexpr (HasBias)
+    hipblasLtMatmulDescDestroy(desc);
 
   if (st != HIPBLAS_STATUS_SUCCESS) {
     fprintf(stderr, "wrap_hipblasLtMatmul: hipblasLtMatmul failed (%d)\n", st);
@@ -584,6 +642,31 @@ int wrap_hipblasLtMatmul(RuntimeState *state, int op_state_slot, const void *A,
 
   RUNTIME_DEBUG_LOG("[REAL] wrap_hipblasLtMatmul: completed successfully\n");
   return 0;
+}
+
+int wrap_hipblasLtMatmul(RuntimeState *state, int op_state_slot, const void *A,
+                         const void *B, void *output, int64_t M, int64_t N,
+                         int64_t K, int64_t batch_count, int64_t elem_size,
+                         int64_t b_batch_stride, int64_t transA,
+                         int64_t transB) {
+  return runHipblasLtMatmul<false>(state, op_state_slot, A, B, output, M, N, K,
+                                  batch_count, elem_size, b_batch_stride,
+                                  transA, transB, /*bias=*/nullptr);
+}
+
+int wrap_hipblasLtMatmulBias(RuntimeState *state, int op_state_slot,
+                             const void *A, const void *B, void *output,
+                             int64_t M, int64_t N, int64_t K,
+                             int64_t batch_count, int64_t elem_size,
+                             int64_t b_batch_stride, int64_t transA,
+                             int64_t transB, const void *bias) {
+  if (!bias) {
+    fprintf(stderr, "wrap_hipblasLtMatmulBias: null bias\n");
+    return -1;
+  }
+  return runHipblasLtMatmul<true>(state, op_state_slot, A, B, output, M, N, K,
+                                 batch_count, elem_size, b_batch_stride, transA,
+                                 transB, bias);
 }
 
 int wrap_matmul_i32(RuntimeState *state, const void *A, const void *B,
