@@ -14,6 +14,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -21,9 +22,6 @@ concurrency:
 
 env:
   # Pins (kept in lockstep with cmake/deps.txt).
-  # LLVM/MLIR/LLD are cloned from deps.txt llvm_project. The hash column is a
-  # full commit, and the llvm-install cache key is that commit.
-  # rocmlirTriton's vendored external/llvm-project is not built.
   ONNXRUNTIME_VERSION: "1.31.0"
   # Space-separated microsoft/onnxruntime PR numbers `git apply`-ed on top of
   # the pinned tag during the from-source build (an empty list applies nothing;
@@ -47,7 +45,12 @@ jobs:
   build_required:
     uses: ./.github/workflows/build-required.yml
 
-  build-linux:
+  llvm:
+    needs: build_required
+    if: needs.build_required.outputs.run == 'true'
+    uses: ./.github/workflows/linux-llvm-build.yml
+
+  ort:
     needs: build_required
     if: needs.build_required.outputs.run == 'true'
     # No draft-PR gate: cache priming needs every code change, including
@@ -131,110 +134,8 @@ jobs:
           echo "SCCACHE_DIR=${{ runner.workspace }}/sccache-dir" >> $GITHUB_ENV
           echo "SCCACHE_KEY_DATE=$(date -u +'%Y%m%d')" >> $GITHUB_ENV
 
-      - name: Restore sccache directory
-        uses: actions/cache/restore@9255dc7a253b0ccc959486e2bca901246202afeb # v5.0.1
-        with:
-          path: ${{ runner.workspace }}/sccache-dir
-          key: sccache-standard-linux-${{ env.SCCACHE_KEY_DATE }}
-          # Keep this prefix distinct from RMT because restore-keys uses prefix matching.
-          restore-keys: |
-            sccache-standard-linux-
-
       - name: Setup sccache
         uses: mozilla-actions/sccache-action@v0.0.9
-
-      # -----------------------------------------------------------------------
-      # LLVM/MLIR/LLD/Clang from source -> llvm-install (cached). Caching is a CI
-      # concern, so the prefix build lives here (not in build.py). Source is
-      # deps.txt llvm_project (a pinned commit, which is also the cache key).
-      # Recipe matches cmake/deps.cmake's from-source fallback: clang;mlir;lld,
-      # X86 only, RTTI on, zlib/zstd off, INSTALL_UTILS on. The install holds
-      # only LLVM_DISTRIBUTION_COMPONENTS, which also scopes the exported CMake
-      # targets so find_package does not expect the omitted tools.
-      # -----------------------------------------------------------------------
-      - name: Resolve LLVM commit
-        id: llvm
-        run: |
-          set -euo pipefail
-          LINE=$(grep -E '^llvm_project;' cmake/deps.txt)
-          LLVM_URL=$(echo "$LINE" | cut -d';' -f2)
-          LLVM_REF=$(echo "$LINE" | cut -d';' -f3)
-          LLVM_COMMIT="$LLVM_REF"
-          if ! [[ "$LLVM_COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
-            echo "ERROR: deps.txt llvm_project must pin a full commit, got '$LLVM_REF'" >&2
-            exit 1
-          fi
-          echo "url=$LLVM_URL" >> "$GITHUB_OUTPUT"
-          echo "ref=$LLVM_REF" >> "$GITHUB_OUTPUT"
-          echo "commit=$LLVM_COMMIT" >> "$GITHUB_OUTPUT"
-
-      - name: Restore LLVM install prefix
-        id: cache-llvm
-        uses: actions/cache/restore@9255dc7a253b0ccc959486e2bca901246202afeb # v5.0.1
-        with:
-          path: ${{ runner.workspace }}/llvm-install
-          # Keyed on the pinned commit: a protobuf/ORT bump must not
-          # evict the multi-hour LLVM cache, and an LLVM bump must.
-          key: linux-llvm-dist-${{ steps.llvm.outputs.commit }}
-
-      - name: Restore LLVM sccache directory
-        id: llvm-sccache
-        if: steps.cache-llvm.outputs.cache-hit != 'true'
-        uses: actions/cache/restore@9255dc7a253b0ccc959486e2bca901246202afeb # v5.0.1
-        with:
-          path: ${{ runner.workspace }}/sccache-llvm
-          key: sccache-llvm-linux-standard-${{ env.SCCACHE_KEY_DATE }}
-          restore-keys: sccache-llvm-linux-standard-
-
-      - name: Build LLVM/MLIR/LLD from source
-        if: steps.cache-llvm.outputs.cache-hit != 'true'
-        env:
-          SCCACHE_DIR: ${{ runner.workspace }}/sccache-llvm
-          # A separate server owns the LLVM cache directory and its statistics.
-          SCCACHE_SERVER_PORT: "4227"
-        run: |
-          set -euo pipefail
-          trap 'sccache --show-stats' EXIT
-          # Shallow fetch of the pinned commit. The cmake project lives at llvm/.
-          SRC="${{ runner.workspace }}/llvm-project"
-          git init "$SRC"
-          git -C "$SRC" remote add origin "${{ steps.llvm.outputs.url }}"
-          git -C "$SRC" fetch --depth 1 origin "${{ steps.llvm.outputs.commit }}"
-          git -C "$SRC" checkout FETCH_HEAD
-          rm -rf "$SRC/.git"
-          cmake -G Ninja -S "$SRC/llvm" -B "${{ runner.workspace }}/build-llvm" \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DLLVM_ENABLE_PROJECTS="clang;mlir;lld" \
-            -DLLVM_TARGETS_TO_BUILD=X86 \
-            -DCMAKE_INSTALL_PREFIX="${{ runner.workspace }}/llvm-install" \
-            -DLLVM_ENABLE_RTTI=ON \
-            -DLLVM_ENABLE_ZLIB=OFF \
-            -DLLVM_ENABLE_ZSTD=OFF \
-            -DLLVM_INCLUDE_TESTS=OFF \
-            -DLLVM_INCLUDE_EXAMPLES=OFF \
-            -DLLVM_INCLUDE_BENCHMARKS=OFF \
-            -DLLVM_BUILD_TOOLS=ON \
-            -DLLVM_INSTALL_UTILS=ON \
-            -DLLVM_PARALLEL_LINK_JOBS=4 \
-            -DLLVM_TOOL_LTO_BUILD=OFF \
-            -DLLVM_TOOL_REMARKS_SHLIB_BUILD=OFF \
-            -DLLVM_DISTRIBUTION_COMPONENTS="clang;clang-resource-headers;llvm-link;llvm-config;llvm-tblgen;mlir-tblgen;mlir-pdll;mlir-linalg-ods-yaml-gen;mlir-opt;lld;FileCheck;not;count;split-file;llvm-headers;llvm-libraries;cmake-exports;mlir-headers;mlir-libraries;mlir-cmake-exports;lld-headers;lld-libraries;lld-cmake-exports" \
-            -DCMAKE_CXX_VISIBILITY_PRESET=hidden \
-            -DCMAKE_C_VISIBILITY_PRESET=hidden \
-            -DCMAKE_VISIBILITY_INLINES_HIDDEN=ON \
-            -DCMAKE_C_COMPILER_LAUNCHER=sccache \
-            -DCMAKE_CXX_COMPILER_LAUNCHER=sccache
-          cmake --build "${{ runner.workspace }}/build-llvm" --target install-distribution
-          du -sh "${{ runner.workspace }}"/llvm-install/{bin,include,lib}
-          rm -rf "$SRC" "${{ runner.workspace }}/build-llvm"
-
-      # Preserve the completed LLVM build even if a downstream step fails.
-      - name: Save LLVM install prefix
-        if: steps.cache-llvm.outputs.cache-hit != 'true'
-        uses: actions/cache/save@9255dc7a253b0ccc959486e2bca901246202afeb # v5.0.1
-        with:
-          path: ${{ runner.workspace }}/llvm-install
-          key: ${{ steps.cache-llvm.outputs.cache-primary-key }}
 
       # -----------------------------------------------------------------------
       # ONNX Runtime built from source into ort-install (cached): checkout ->
@@ -245,18 +146,10 @@ jobs:
       # -----------------------------------------------------------------------
       - name: Cache ONNX Runtime install prefix
         id: cache-ort
-        uses: actions/cache@9255dc7a253b0ccc959486e2bca901246202afeb # v5.0.1
+        uses: actions/cache/restore@9255dc7a253b0ccc959486e2bca901246202afeb # v5.0.1
         with:
           path: ${{ runner.workspace }}/ort-install
           key: linux-ort-${{ env.ONNXRUNTIME_VERSION }}-ortpr-${{ env.ONNXRUNTIME_PR_PATCHES }}-whl
-
-      - name: Save LLVM sccache directory
-        if: github.ref_name == 'main' && steps.llvm-sccache.outcome == 'success' && steps.llvm-sccache.outputs.cache-hit != 'true'
-        continue-on-error: true
-        uses: actions/cache/save@9255dc7a253b0ccc959486e2bca901246202afeb # v5.0.1
-        with:
-          path: ${{ runner.workspace }}/sccache-llvm
-          key: ${{ steps.llvm-sccache.outputs.cache-primary-key }}
 
       - name: Checkout ONNX Runtime v${{ env.ONNXRUNTIME_VERSION }}
         if: steps.cache-ort.outputs.cache-hit != 'true'
@@ -344,6 +237,140 @@ jobs:
           cp "$ORT_WHEEL" "${{ runner.workspace }}/ort-install/wheels/"
           echo "Cached ORT wheel: $(basename "$ORT_WHEEL")"
 
+      - name: Save ORT install files
+        if: steps.cache-ort.outputs.cache-hit != 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@9255dc7a253b0ccc959486e2bca901246202afeb
+        with:
+          path: ${{ runner.workspace }}/ort-install
+          key: linux-ort-${{ env.ONNXRUNTIME_VERSION }}-ortpr-${{ env.ONNXRUNTIME_PR_PATCHES }}-whl
+
+      - name: Pack ORT install prefix
+        run: tar -C "$(dirname "$GITHUB_WORKSPACE")" -czf "$RUNNER_TEMP/ort-install.tar.gz" ort-install
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-ort-install
+          path: ${{ runner.temp }}/ort-install.tar.gz
+          compression-level: 0
+          retention-days: 1
+
+  build-linux:
+    needs: [build_required, llvm, ort]
+    if: needs.build_required.outputs.run == 'true'
+    # No draft-PR gate: cache priming needs every code change, including
+    # drafts. build-required.yml skips this job for a documentation or
+    # Jekyll diff on a pull request or merge group. Pushes always build.
+    runs-on: ubuntu-latest
+    steps:
+      # MorphiZen is vendored in-tree as a git subtree under morphizen,
+      # so no deploy key or submodule initialization is needed.
+      #
+      # Checkout at the workspace root. build/, install/, llvm-install/,
+      # ort-install/ live under ${{ runner.workspace }}
+      # (the repo's parent), which is the WORKSPACE build.py derives.
+      # TheRock is auto-downloaded into the build tree by cmake/deps.cmake.
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          submodules: false
+          fetch-depth: 1
+          show-progress: false
+
+      # -----------------------------------------------------------------------
+      # Regression guard for the HIPDNN_EP_DISABLE_VENDOR_BLAS build mode (build
+      # the real runtime without hipBLASLt). A source-only grep -- no
+      # configure, build, or SDK download -- so it costs ~0 CI time and fails
+      # fast if the flag's load-bearing pieces are removed or renamed.
+      # -----------------------------------------------------------------------
+      - name: Check HIPDNN_EP_DISABLE_VENDOR_BLAS wiring is intact
+        run: |
+          set -euo pipefail
+          fail=0
+          check() { grep -q "$1" "$2" || { echo "ERROR: missing '$1' in $2"; fail=1; }; }
+          check "option(HIPDNN_EP_DISABLE_VENDOR_BLAS" CMakeLists.txt
+          check "HIPDNN_EP_DISABLE_VENDOR_BLAS" lib/Runtime/CMakeLists.txt
+          check "ifndef HIPDNN_EP_DISABLE_VENDOR_BLAS" lib/Compiler/CompilerDriver.cpp
+          check "ifdef HIPDNN_EP_DISABLE_VENDOR_BLAS" lib/Runtime/real/vendor_blas_stub.cpp
+          check "vendor_blas_stub" lib/Runtime/CMakeLists.txt
+          [ "$fail" = 0 ] || { echo "HIPDNN_EP_DISABLE_VENDOR_BLAS wiring is broken"; exit 1; }
+          echo "HIPDNN_EP_DISABLE_VENDOR_BLAS wiring OK"
+
+      # ubuntu-latest ships ~14 GB usable SSD; the from-source LLVM build + ORT
+      # need much more. Reclaim ~30 GB by pruning preinstalled toolchains.
+      # Keep swap. Deleting it makes the rmt-core LLVM link OOM the runner,
+      # which GitHub reports as "lost communication" and drops the log.
+      - name: Free disk space
+        uses: jlumbroso/free-disk-space@54081f138730dfa15788a46383842cd2f914a1be # v1.3.1
+        with:
+          tool-cache: false
+          docker-images: true
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: false
+          swap-storage: false
+
+      # Pin the Python the whole job uses (ORT/OGA wheels are built against it).
+      - name: Setup Python 3.14
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.14"
+
+      - name: Install build toolchain
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential ninja-build git ca-certificates curl
+          # backend-mlir-compiler needs cmake >= 3.29; pip cmake wins over apt's.
+          python3 -m pip install --upgrade pip
+          # numpy/wheel/setuptools/packaging are needed at ORT configure time:
+          # --build_wheel makes onnxruntime_python.cmake run find_package(Python
+          # ... NumPy), which fails the generate step if numpy is absent.
+          # requests: OGA build.py's util.dependency_resolver imports it at
+          # module load (the pinned Python 3.14 has no preinstalled requests).
+          python3 -m pip install cmake ninja lit numpy wheel setuptools packaging requests
+          cmake --version
+          ninja --version
+
+      - name: Prepare sccache local cache
+        run: |
+          echo "SCCACHE_DIR=${{ runner.workspace }}/sccache-dir" >> $GITHUB_ENV
+          echo "SCCACHE_KEY_DATE=$(date -u +'%Y%m%d')" >> $GITHUB_ENV
+
+      - name: Restore sccache directory
+        uses: actions/cache/restore@9255dc7a253b0ccc959486e2bca901246202afeb # v5.0.1
+        with:
+          path: ${{ runner.workspace }}/sccache-dir
+          key: sccache-standard-linux-v2-${{ env.SCCACHE_KEY_DATE }}
+          # Keep this prefix distinct from RMT because restore-keys uses prefix matching.
+          restore-keys: |
+            sccache-standard-linux-v2-
+
+      - name: Setup sccache
+        uses: mozilla-actions/sccache-action@v0.0.9
+
+      - name: Download LLVM distribution
+        uses: actions/download-artifact@v4
+        with:
+          name: linux-llvm-install
+          path: ${{ runner.temp }}/llvm-package
+
+      - name: Install LLVM distribution
+        run: |
+          prefix="$(dirname "$GITHUB_WORKSPACE")/llvm-install"
+          mkdir -p "$prefix"
+          tar --zstd -xf "$RUNNER_TEMP/llvm-package/llvm.tar.zst" -C "$prefix"
+          rm "$RUNNER_TEMP/llvm-package/llvm.tar.zst"
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-ort-install
+          path: ${{ runner.temp }}
+
+      - name: Unpack ORT install prefix
+        run: tar -C "$(dirname "$GITHUB_WORKSPACE")" -xzf "$RUNNER_TEMP/ort-install.tar.gz"
+
       # TheRock is auto-downloaded fresh by cmake/deps.cmake during the configure
       # (not cached).
 
@@ -381,7 +408,7 @@ jobs:
       # -----------------------------------------------------------------------
       - name: Cache OGA artifacts
         id: cache-oga
-        uses: actions/cache@9255dc7a253b0ccc959486e2bca901246202afeb # v5.0.1
+        uses: actions/cache/restore@9255dc7a253b0ccc959486e2bca901246202afeb # v5.0.1
         with:
           path: ${{ runner.workspace }}/oga-artifacts
           key: linux-oga-${{ env.OGA_VERSION }}-pr${{ env.OGA_PR_PATCHES }}-ort${{ env.ONNXRUNTIME_VERSION }}-ortpr${{ env.ONNXRUNTIME_PR_PATCHES }}
@@ -487,6 +514,13 @@ jobs:
           fi
           cp "$OGA_WHEEL" "$ART/"
           echo "Cached OGA wheel: $(basename "$OGA_WHEEL")"
+
+      - name: Save OGA install files
+        if: steps.cache-oga.outputs.cache-hit != 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@9255dc7a253b0ccc959486e2bca901246202afeb
+        with:
+          path: ${{ runner.workspace }}/oga-artifacts
+          key: linux-oga-${{ env.OGA_VERSION }}-pr${{ env.OGA_PR_PATCHES }}-ort${{ env.ONNXRUNTIME_VERSION }}-ortpr${{ env.ONNXRUNTIME_PR_PATCHES }}
 
       - name: Install OGA artifacts into install/
         run: |
@@ -674,9 +708,14 @@ jobs:
           retention-days: ${{ (github.ref == 'refs/heads/main' || contains(github.ref, 'release')) && 90 || 3 }}
 
       - name: Save sccache directory
-        if: always() && github.ref_name == 'main'
+        if: always() && github.event_name == 'push' && github.ref == 'refs/heads/main'
         continue-on-error: true
         uses: actions/cache/save@9255dc7a253b0ccc959486e2bca901246202afeb # v5.0.1
         with:
           path: ${{ runner.workspace }}/sccache-dir
-          key: sccache-standard-linux-${{ env.SCCACHE_KEY_DATE }}
+          key: sccache-standard-linux-v2-${{ env.SCCACHE_KEY_DATE }}
+
+  rmt:
+    needs: [llvm, ort]
+    if: github.event_name != 'merge_group'
+    uses: ./.github/workflows/linux-rmt.yml
