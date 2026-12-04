@@ -34,6 +34,7 @@
 #include "gelu_fusion.hpp"
 #include "linear_attention_group_fold.hpp"
 #include "matmul_nbits_group.hpp"
+#include "mla_attention_fusion.hpp"
 #include "patch_embed_conv_to_gemm.hpp"
 #include "scaled_masked_softmax_fusion.hpp"
 #include "swiglu_fusion.hpp"
@@ -863,6 +864,9 @@ constexpr unsigned kLinearAttentionGroupFoldBenefit = 1;
 /// The only pattern rooted at `hip.miopen.softmax`.
 constexpr unsigned kScaledMaskedSoftmaxFusionBenefit = 1;
 
+/// The MLA attention fusion is the only pattern rooted at `hip.gqa_cached`.
+constexpr unsigned kMlaAttentionFusionBenefit = 1;
+
 /// apply this directory's patterns to every function body in module, failure
 /// means the embedded PDLL patterns will not parse or the driver failed
 ///
@@ -885,6 +889,8 @@ inline mlir::LogicalResult run(mlir::ModuleOp module,
       patterns, mlir::PatternBenefit(kLinearAttentionGroupFoldBenefit));
   populateScaledMaskedSoftmaxFusionPattern(
       patterns, mlir::PatternBenefit(kScaledMaskedSoftmaxFusionBenefit));
+  populateMlaAttentionFusionPattern(
+      patterns, mlir::PatternBenefit(kMlaAttentionFusionBenefit));
 
   // pdl patterns here
   if (pdlBuffer.getBufferSize() != 0) {
