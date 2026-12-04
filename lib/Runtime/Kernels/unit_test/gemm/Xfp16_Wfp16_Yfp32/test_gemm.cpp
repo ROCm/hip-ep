@@ -42,12 +42,14 @@ extern "C" const size_t kGemmLutData_size = sizeof(kGemmLutData);
 #endif  // HIPDNN_KERNEL_UT_LINKS_SHARED_KERNELS
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iomanip>
+#include <io.h>
 #include <sstream>
 #include <climits>
 #include <cstdint>
@@ -241,6 +243,12 @@ static std::string beside_exe(const char* name) {
   return slash == std::string::npos ? name : path.substr(0, slash + 1) + name;
 }
 
+// Runs fn while capturing what it writes to stderr. Without
+// HIPDNN_KERNEL_UT_STDERR the stderr descriptor is redirected to a file beside
+// the exe and then restored to the caller's own stderr (console, file or
+// pipe). If fn throws, the captured text is copied to the restored stderr
+// before the exception propagates, so the failing case's diagnostics and the
+// caller's error message stay in the run's stderr.
 template <typename Fn>
 static std::vector<std::string> capture_stderr(Fn&& fn) {
   static const std::string capture = beside_exe("_config_capture.tmp");
@@ -250,9 +258,17 @@ static std::vector<std::string> capture_stderr(Fn&& fn) {
   const char* path = redirect ? kCapture : leaf_stderr;
   std::streamoff start = 0;
   std::fflush(stderr);
+  int saved = -1;
   if (redirect) {
+    saved = _dup(_fileno(stderr));
+    if (saved < 0) {
+      fn();
+      return {};
+    }
     if (!std::freopen(kCapture, "w", stderr)) {
       std::freopen("CON", "w", stderr);
+      _dup2(saved, _fileno(stderr));
+      _close(saved);
       fn();
       return {};
     }
@@ -260,19 +276,38 @@ static std::vector<std::string> capture_stderr(Fn&& fn) {
     std::ifstream log(path, std::ios::binary | std::ios::ate);
     if (log) start = log.tellg();
   }
-  fn();
-  std::fflush(stderr);
-  if (redirect) std::freopen("CON", "w", stderr);
-
-  std::vector<std::string> lines;
-  {
+  auto restore = [&] {
+    std::fflush(stderr);
+    if (saved >= 0) {
+      _dup2(saved, _fileno(stderr));
+      _close(saved);
+      saved = -1;
+    }
+  };
+  auto read = [&] {
+    std::vector<std::string> lines;
     std::ifstream log(path, std::ios::binary);
     log.seekg(start);
     for (std::string line; std::getline(log, line);) {
       if (!line.empty() && line.back() == '\r') line.pop_back();
       lines.push_back(line);
     }
+    return lines;
+  };
+  try {
+    fn();
+  } catch (...) {
+    restore();
+    if (redirect) {
+      for (const std::string& line : read())
+        std::fprintf(stderr, "%s\n", line.c_str());
+      std::fflush(stderr);
+      std::remove(kCapture);
+    }
+    throw;
   }
+  restore();
+  std::vector<std::string> lines = read();
   if (redirect) std::remove(kCapture);
   return lines;
 }
@@ -321,6 +356,76 @@ struct Case {
   int batches = 1, a_group = 1, b_group = 1;
   int64_t sa = -1, sb = -1, sc = -1, sy = -1;
 };
+
+// Route cases. The general family (hip/gemm_general_impl.h) serves a call only
+// from an exact point of the embedded LUT (config family >= 1) or the fixed
+// transposed-A list, never from a nearest point, and only for beta == 0 or a
+// beta == 1 row-broadcast C [1,N]. It logs
+// "[gemm] general final ... -> cfg=<id> family=<f>" (see generalFamily).
+// `family` is the general family the call must take (1..10), or 0 when it
+// must stay on the existing routes. `bias`: 0 none, 1 beta = 1 with C [1,N]
+// (the fused general-family bias), 2 beta = 0.5 with C [1,N], 3 beta = 1
+// with a full C [M,N]. Every case also passes the full CPU check.
+struct RouteCase {
+  int m, n, k, ta, tb, batches, a_group, bias, family, tier;
+  const char* name;
+};
+
+static Case routeToCase(const RouteCase& r) {
+  Case t{r.m, r.n, r.k, r.ta, r.tb, r.bias == 3 ? r.m : 1, -1, 1.0f,
+         r.bias == 0 ? 0.0f : r.bias == 2 ? 0.5f : 1.0f, r.name, r.batches,
+         r.a_group, 1};
+  return t;
+}
+
+// The general family a captured config names, or 0 for the existing routes.
+// Only the general route logs "-> cfg=<id> family=<number>"; the batched
+// routes log "-> source=<s> family=<name>".
+static int generalFamily(const std::string& selected) {
+  static const std::string kGeneral = "final:-> cfg=";
+  const size_t at = selected.find(" family=");
+  if (selected.compare(0, kGeneral.size(), kGeneral) != 0 || at == std::string::npos ||
+      !std::isdigit(static_cast<unsigned char>(selected[at + 8])))
+    return 0;
+  return std::atoi(selected.c_str() + at + 8);
+}
+
+// Whether this process can check a route. lookup on gfx1151 (the only table
+// with general-family points): the expected family must serve the call.
+// HIPDNN_GEMM_AUTOTUNE_MODE=online never reads a table, so no call may take
+// the general family. Other chips and any HIPDNN_EP_GEMM_* override skip the
+// check (correctness still runs). Called inside a GPU phase.
+enum class RouteMode { Lookup, Autotune, Skip };
+static RouteMode routeMode(std::string& why) {
+  static std::string reason;
+  static const RouteMode mode = [] {
+    for (char** e = _environ; e && *e; ++e)
+      if (std::strncmp(*e, "HIPDNN_EP_GEMM_", 15) == 0) {
+        reason = std::string(*e).substr(0, std::string(*e).find('='));
+        return RouteMode::Skip;
+      }
+    std::string requested;
+    if (const char* v = std::getenv("HIPDNN_GEMM_AUTOTUNE_MODE"))
+      for (const char* c = v; *c; ++c)
+        if (!std::isspace(static_cast<unsigned char>(*c)))
+          requested.push_back(char(std::tolower(static_cast<unsigned char>(*c))));
+    if (requested == "online") return RouteMode::Autotune;
+    int device = 0;
+    hipDeviceProp_t props{};
+    if (hipGetDevice(&device) != hipSuccess ||
+        hipGetDeviceProperties(&props, device) != hipSuccess) {
+      reason = "device_query_failed";
+      return RouteMode::Skip;
+    }
+    const std::string arch = props.gcnArchName;
+    if (arch.rfind("gfx1151", 0) == 0 && (arch.size() == 7 || arch[7] == ':'))
+      return RouteMode::Lookup;
+    reason = arch.substr(0, arch.find(':')) + "_has_no_general_family_table";
+    return RouteMode::Skip;
+  }();
+  why = reason;
+  return mode;
+}
 
 static Case normalizedCase(Case t) {
   if (t.m <= 0 || t.n <= 0 || t.k < 0 || t.ta < 0 || t.ta > 1 ||
@@ -392,7 +497,8 @@ static void cpuReference(const std::vector<float>& a, const std::vector<float>& 
   for (auto& thread : pool) thread.join();
 }
 
-static int runCase(const Case& raw, const hipdnn_ep_test::timing::RankRow* rank_row = nullptr) {
+static int runCase(const Case& raw, const hipdnn_ep_test::timing::RankRow* rank_row = nullptr,
+                   int expect_family = -1) {
   const Case t = normalizedCase(raw);
   std::ostringstream description;
   description << "M" << t.m << "_N" << t.n << "_K" << t.k << "_ta" << t.ta << "_tb" << t.tb;
@@ -530,17 +636,51 @@ static int runCase(const Case& raw, const hipdnn_ep_test::timing::RankRow* rank_
   std::string selected;
   double relL2=0;
   selected=capture_selected_config(shape.c_str(),[&]{relL2=validate();});
+  std::string route="-";
+  if(expect_family>=0) {
+    std::string why;
+    const RouteMode mode=routeMode(why);
+    const int want=mode==RouteMode::Autotune?0:expect_family;
+    const int got=generalFamily(selected);
+    if(mode==RouteMode::Skip) {
+      route="skip("+why+")";
+    } else if(got!=want) {
+      std::printf("%s %s shape=%s relL2=%.9g config=%s route=expected_%s%d_got_%s%d FAIL\n",
+          kDtypeName,t.phase,shape.c_str(),relL2,selected.c_str(),want?"family":"existing",want,
+          got?"family":"existing",got);
+      std::fflush(stdout);
+      hipdnn_ep_test::CsvWriter csv;
+      csv.write({shape,selected,0.0,relL2,"FAIL"});
+      return 1;
+    } else {
+      route=want?"family"+std::to_string(want):std::string("existing");
+    }
+  }
   phase.timingBegin();
   const double ms=hipdnn_ep_test::rotatedMeanMs(stream,0,weights,launch);
   phase.timingEnd();
   // The post-timing check also covers reused caller workspace and rotations.
   relL2=validate();
-  std::printf("%s %s shape=%s time_ms=%.9f relL2=%.9g config=%s PASS\n",kDtypeName,t.phase,
-      shape.c_str(),ms,relL2,selected.c_str());
+  std::printf("%s %s shape=%s time_ms=%.9f relL2=%.9g config=%s route=%s PASS\n",kDtypeName,t.phase,
+      shape.c_str(),ms,relL2,selected.c_str(),route.c_str());
   hipdnn_ep_test::CsvWriter csv;
   csv.write({shape,selected,ms,relL2,"PASS"});
   return 0;
 }
+
+// Route cases (see RouteCase). COVERAGE runs tier <= N; tier 1 keeps one
+// cheap exact point per general family of this leaf's dtype and every gate.
+// Shapes are exact gfx1151 LUT keys (lut/gfx1151.json: m, n, k, trans_b,
+// dtypes, batch_count, a_group, b_group) or the fixed transposed-A list.
+static const RouteCase kRoutes[] = {
+    // m     n     k   ta tb  B ag bias fam tier
+    // The general family requires equal F16 or F32 input/output dtypes: the
+    // F16 and F32 exact points and the transposed-A list stay on existing routes.
+    {1, 288, 4096, 0, 0, 1, 1, 0, 0, 1, "gate-dtype"},
+    {125, 128, 2880, 0, 0, 1, 1, 1, 0, 1, "gate-dtype-bias"},
+    {5, 5, 128, 0, 0, 8, 1, 0, 0, 2, "gate-dtype-batched"},
+    {252, 768, 2268, 1, 0, 1, 1, 0, 0, 2, "gate-dtype-ta"},
+};
 
 // Transposed A (TA=1) with M <= 16 on the typed strided-batched route: a
 // 16-bit input with an FP32 output (any batch count). The batched route's
@@ -670,11 +810,18 @@ int main(int argc, char** argv) {
   const size_t count = tier == 1   ? sizeof(kTier1) / sizeof(kTier1[0])
                        : tier == 2 ? sizeof(kTier2) / sizeof(kTier2[0])
                                    : total;
-  std::printf("%s coverage=%d -> running %zu/%zu comprehensive cases (dtype=%d)\n",
-              kDtypeName, tier, count, total, kGemmDtype);
+  const size_t routeTotal = sizeof(kRoutes) / sizeof(kRoutes[0]);
+  size_t routeCount = 0;
+  for (const RouteCase& r : kRoutes) routeCount += r.tier <= tier;
+  // 16 transpose x C-broadcast batched tails, K-zero and parallel-NN.
+  constexpr size_t kCategorical = 18;
+  std::printf("%s coverage=%d -> running %zu/%zu comprehensive cases + %zu "
+              "categorical cases + %zu/%zu route cases = %zu (dtype=%d)\n",
+              kDtypeName, tier, count, total, kCategorical, routeCount, routeTotal,
+              count + kCategorical + routeCount, kGemmDtype);
   int failures = 0;
   for (size_t i = 0; i < count; ++i)
-    try { failures |= runCase(cases[indexes ? indexes[i] : i]); }
+    try { failures += runCase(cases[indexes ? indexes[i] : i]); }
     catch(const std::exception& error){std::fprintf(stderr,"GEMM: %s\n",error.what());return 1;}
   // Every tier crosses transpose, C broadcast, tails, periodic sharing and
   // padded/zero batch strides; tiers thin continuous dimensions only.
@@ -686,14 +833,19 @@ int main(int argc, char** argv) {
                0.75f,0.25f,"batched-tail",4,2,1};
         t.sa=int64_t(t.m)*t.k+13;t.sb=0;
         t.sc=int64_t(t.c0)*t.c1+7;t.sy=int64_t(t.m)*t.n+11;
-        failures|=runCase(t);
+        failures+=runCase(t);
       }
     }
-    failures|=runCase({2,257,0,0,0,1,257,1.0f,0.5f,"K-zero",2});
-    failures|=runCase({2,256,4096,0,0,1,256,1.0f,0.0f,"parallel-NN",4,1,2});
+    failures+=runCase({2,257,0,0,0,1,257,1.0f,0.5f,"K-zero",2});
+    failures+=runCase({2,256,4096,0,0,1,256,1.0f,0.0f,"parallel-NN",4,1,2});
   } catch(const std::exception& error) {
     std::fprintf(stderr,"GEMM coverage: %s\n",error.what());return 1;
   }
+  // Route cases assert the route as well as the result; a wrong route FAILs.
+  for (const RouteCase& r : kRoutes)
+    if (r.tier <= tier)
+      try { failures += runCase(routeToCase(r), nullptr, r.family); }
+      catch(const std::exception& error){std::fprintf(stderr,"GEMM route: %s\n",error.what());return 1;}
   // Transposed-A small-M regression list (see kTransASmallM).
   size_t taSmallCount = 0;
   for (const auto& r : kTransASmallM) taSmallCount += r.tier <= tier;
@@ -704,6 +856,7 @@ int main(int argc, char** argv) {
       try { failures += runCase(r.c); }
       catch(const std::exception& error){std::fprintf(stderr,"GEMM transposed-A small M: %s\n",error.what());return 1;}
   std::printf("%s %s (%d/%zu case(s) failing)\n", kDtypeName,
-              failures ? "SOME FAILED" : "ALL PASS", failures, count + taSmallCount);
+              failures ? "SOME FAILED" : "ALL PASS", failures,
+              count + kCategorical + routeCount + taSmallCount);
   return failures ? 1 : 0;
 }

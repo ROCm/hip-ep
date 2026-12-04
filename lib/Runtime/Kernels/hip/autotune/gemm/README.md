@@ -210,7 +210,10 @@ keep the existing route. Split entries need workspace; `hip_gemm_workspace_size`
 legal general entry for the shape independently of the LUT, so a later
 selection never exceeds a live allocation. `HIPDNN_EP_GEMM_GEN=0` disables the
 family; `HIPDNN_EP_GEMM_GEN_CFG=<catalog id>` forces a legal entry.
-`HIPDNN_EP_DEBUG=1` logs `[gemm] general final ...`.
+`HIPDNN_EP_DEBUG=1` logs `[gemm] general final ...`. The unit-test leaves'
+route cases (`kRoutes[]` in `unit_test/gemm/*/test_gemm.cpp`) run an exact key
+of every family, the transposed-A list, the fused bias and the gates, and fail
+when the logged family differs from the expected one.
 
 The rank adapter appends the legal general entries after the legacy family's
 descriptor IDs (`route=gen_*;...;family=N` geometry), so native UT ranking

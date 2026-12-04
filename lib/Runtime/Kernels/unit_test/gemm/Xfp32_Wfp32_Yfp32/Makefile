@@ -1,12 +1,24 @@
 # ============================================================
 # hip_gemm (Xfp32_Wfp32_Yfp32) correctness + adaptive complete-call bench
 #
-#   make test        HIP_SDK=<sdk> [OFFLOAD=--offload-arch=<gfx>] [COVERAGE=1|2|3] [TIMING=screen|standard|confirm]
-#   make test_custom OFFLOAD=... HIP_SDK=... M=128 N=4096 K=2880 TA=0 TB=1
+#   make test        HIP_SDK=<sdk> [OFFLOAD=--offload-arch=<gfx>] [LUT_ARCH=<gfx>] [MODE=lookup|autotune]
+#                    [COVERAGE=1|2|3] [TIMING=screen|standard|confirm]
+#   make test_custom HIP_SDK=<sdk> M=1 N=288 K=4096 TA=0 TB=0 [BATCH=1 A_GROUP=1 B_GROUP=1]
+#                    [STRIDE_A=-1 STRIDE_B=-1 STRIDE_C=-1 STRIDE_Y=-1] [ALPHA=1 BETA=0 CROWS=1 CCOLS=-1]
+#   make build       HIP_SDK=<sdk> [RANK=1] [PKG_DIR=<dir> PKG_NAME=<exe>]
 #   make clean
 #
-# MODE=lookup (default) resolves AUTOTUNE_DIR/lut/<LUT_ARCH>.fb; MODE=autotune
-# always sweeps. Timing policy lives in unit_test/common/.
+# OFFLOAD   --offload-arch=gfx11-generic (default, gfx115x), gfx1170 or gfx1171.
+# LUT_ARCH  table chip for MODE=lookup (default: build machine's GPU for a generic
+#           target); only lut/gfx1151.fb exists, others fall back to autotune.
+# MODE      lookup (default) links the resolver + AUTOTUNE_DIR/lut/<LUT_ARCH>.fb and
+#           runs HIPDNN_GEMM_AUTOTUNE_MODE=lookup; autotune runs online, no table.
+# COVERAGE  1|2|3 shape tier (default 3); TIMING screen|standard (default)|confirm.
+# RANK      1 builds the native ranking variant (forces MODE=autotune).
+# test_custom: M N K (K may be 0), TA TB (0|1), BATCH (1..65535), A_GROUP/B_GROUP
+#   divide BATCH, STRIDE_A/B/C/Y element batch strides (-1 tight, 0 broadcast
+#   inputs/C), ALPHA/BETA finite, CROWS 1|M, CCOLS 1|N|-1 (=N). See README.md.
+# Timing policy lives in unit_test/common/.
 # ============================================================
 
 ifeq ($(OS),Windows_NT)

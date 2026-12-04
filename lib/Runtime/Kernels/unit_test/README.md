@@ -205,6 +205,8 @@ unit_test/
   gemm/Xfp16_Wfp16_Yfp16/
   gemm/Xbf16_Wbf16_Ybf16/
   gemm/Xfp32_Wfp32_Yfp32/
+  gemm/Xfp16_Wfp16_Yfp32/
+  gemm/Xbf16_Wbf16_Yfp32/
   matmul_nbits/Xfp16_Wu{2,3,4}_Yfp16/
   matmul_nbits/Xfp16_Wi8_Yfp16/
   matmul_nbits/Xfp32_Wu{2,3,4}_Yfp32/
@@ -453,7 +455,7 @@ after what the kernel itself calls them:
 - **`autotune`**: always the runtime sweep, never touches a table.
 
 `MODE` also selects the kernel's own source, via
-`HIPDNN_{MATMUL,GQA}_AUTOTUNE_MODE=lookup|online` in the leaf's run
+`HIPDNN_{MATMUL,GQA,GEMM}_AUTOTUNE_MODE=lookup|online` in the leaf's run
 command. Both halves must agree: the Makefile value alone only decides whether
 the real resolver and table are *linked*, so without that wiring a run labelled
 `autotune` would still be resolving from a table.

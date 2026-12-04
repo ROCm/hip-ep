@@ -372,7 +372,8 @@ int main(int argc, char** argv) {
         !setEnvironment("HIPDNN_RESULTS_MODE", mode) ||
         !setEnvironment("HIPDNN_KERNEL_UT_MODE", mode) ||
         !setEnvironment("HIPDNN_MATMUL_AUTOTUNE_MODE", kernel_mode) ||
-        !setEnvironment("HIPDNN_GQA_AUTOTUNE_MODE", kernel_mode))
+        !setEnvironment("HIPDNN_GQA_AUTOTUNE_MODE", kernel_mode) ||
+        !setEnvironment("HIPDNN_GEMM_AUTOTUNE_MODE", kernel_mode))
       return 1;
 
     DWORD exit_code = 0;

@@ -22,7 +22,7 @@
       {"flag": "--", "type": "separator", "description": "With --leaf: every following argument goes to the leaf unchanged instead of --coverage <N>. Build them from the leaf's custom.params (common/ut_interface.py command does)."}
     ],
     "leaf_command": "<bin>/kernel-tests/<arch>/<package_executable> --coverage <N>, or the arguments after -- when --leaf is given",
-    "leaf_environment": ["HIPDNN_UT_TIMING", "HIPDNN_RESULTS_CSV", "HIPDNN_RESULTS_ARCH", "HIPDNN_RESULTS_OP", "HIPDNN_RESULTS_LEAF", "HIPDNN_RESULTS_MODE", "HIPDNN_KERNEL_UT_MODE", "HIPDNN_MATMUL_AUTOTUNE_MODE", "HIPDNN_GQA_AUTOTUNE_MODE", "HIPDNN_KERNEL_UT_STDERR"],
+    "leaf_environment": ["HIPDNN_UT_TIMING", "HIPDNN_RESULTS_CSV", "HIPDNN_RESULTS_ARCH", "HIPDNN_RESULTS_OP", "HIPDNN_RESULTS_LEAF", "HIPDNN_RESULTS_MODE", "HIPDNN_KERNEL_UT_MODE", "HIPDNN_MATMUL_AUTOTUNE_MODE", "HIPDNN_GQA_AUTOTUNE_MODE", "HIPDNN_GEMM_AUTOTUNE_MODE", "HIPDNN_KERNEL_UT_STDERR"],
     "exit_codes": {
       "0": "Every leaf passed.",
       "1": "At least one leaf failed or could not be launched.",
@@ -52,6 +52,7 @@
       {"name": "HIPDNN_RESULTS_CSV", "description": "Append one row per case to this CSV; HIPDNN_RESULTS_OP / _LEAF / _ARCH / _MODE label the rows."},
       {"name": "HIPDNN_MATMUL_AUTOTUNE_MODE", "values": ["lookup", "online"], "description": "The MatMulNBits kernel's own config source. A standalone run must set it together with HIPDNN_KERNEL_UT_MODE."},
       {"name": "HIPDNN_GQA_AUTOTUNE_MODE", "values": ["lookup", "online"], "description": "The GQA kernel's own config source."},
+      {"name": "HIPDNN_GEMM_AUTOTUNE_MODE", "values": ["lookup", "online"], "description": "The GEMM kernel's own config source; online never selects the general family."},
       {"name": "HIPDNN_KERNEL_UT_MODE", "values": ["lookup", "autotune"], "description": "Mode label read by the leaf."},
       {"name": "HIPDNN_KERNEL_UT_WARM", "values": [1], "description": "Time one operand copy on warm caches instead of the cold operand rotation."},
       {"name": "HIPDNN_KERNEL_UT_STDERR", "description": "Set by the controller: the leaf's stderr log, read back for config diagnostics."},
@@ -59,7 +60,7 @@
       {"name": "HIPDNN_UT_RANK", "description": "RANK=1 builds: candidate CSV (leaf,shape,priority,config) to rank."},
       {"name": "HIPDNN_UT_RANK_CATALOG", "values": [1], "description": "RANK=1 builds: print the config catalog for the requested shapes."},
       {"name": "HIPDNN_UT_RANK_REFERENCE", "values": [1], "description": "RANK=1 builds: sequential confirm reference of the supplied candidates."},
-      {"name": "HIPDNN_UT_GPU_ADMISSION", "description": "Optional per-case launcher handshake prefix (FP16 W4 MatMulNBits and FP16 KV GQA decode/prefill); see common/README.md."}
+      {"name": "HIPDNN_UT_GPU_ADMISSION", "description": "Optional per-case launcher handshake prefix (GEMM, FP16 W4 MatMulNBits and FP16 KV GQA decode/prefill); see common/README.md."}
     ],
     "leaf_outputs": ["stdout UT_TIMING / UT_TIMING_BINDING JSON records", "stderr UT_TIMING_INVALID diagnostics", "exit code 0 only when every case passed"]
   },
@@ -273,41 +274,49 @@
       },
       "examples": [
         {
-          "name": "attention_value_nn",
+          "name": "step35_router_decode_nn",
           "values": {
-            "m": 4,
-            "n": 256,
-            "k": 2048,
+            "m": 1,
+            "n": 288,
+            "k": 4096,
             "ta": 0,
             "tb": 0
           }
         },
         {
-          "name": "projection_nt",
+          "name": "gptoss_router_prefill_nn",
           "values": {
-            "m": 16,
-            "n": 512,
-            "k": 256,
+            "m": 125,
+            "n": 128,
+            "k": 2880,
             "ta": 0,
-            "tb": 1
+            "tb": 0
           }
         },
         {
-          "name": "shared_kv_padded_score",
+          "name": "flashnext_vision_nn_bias",
           "values": {
-            "m": 19,
-            "n": 128,
-            "k": 256,
+            "m": 1824,
+            "n": 2560,
+            "k": 4608,
             "ta": 0,
-            "tb": 1,
-            "batch": 8,
-            "b_group": 4,
-            "stride_b": 33792,
-            "stride_a": 8192,
-            "stride_y": 2560
+            "tb": 0,
+            "beta": 1,
+            "crows": 1
           }
         }
       ],
+      "env": [
+        {
+          "name": "HIPDNN_GEMM_AUTOTUNE_MODE",
+          "values": [
+            "lookup",
+            "online"
+          ],
+          "description": "The GEMM kernel's own config source. Route cases expect their general family under lookup on gfx1151 and the existing routes under online; any HIPDNN_EP_GEMM_* override skips the route check."
+        }
+      ],
+      "devices_note": "Route cases assert the general family (lookup, gfx1151) or the existing routes (online); other chips run them for correctness and print route=skip.",
       "gaps": []
     },
     {
@@ -519,41 +528,49 @@
       },
       "examples": [
         {
-          "name": "attention_value_nn",
+          "name": "step35_router_decode_nn",
           "values": {
-            "m": 4,
-            "n": 256,
-            "k": 2048,
+            "m": 1,
+            "n": 288,
+            "k": 4096,
             "ta": 0,
             "tb": 0
           }
         },
         {
-          "name": "projection_nt",
+          "name": "gptoss_router_prefill_nn",
           "values": {
-            "m": 16,
-            "n": 512,
-            "k": 256,
+            "m": 125,
+            "n": 128,
+            "k": 2880,
             "ta": 0,
-            "tb": 1
+            "tb": 0
           }
         },
         {
-          "name": "shared_kv_padded_score",
+          "name": "gemma3_vision_nt_bias",
           "values": {
-            "m": 19,
-            "n": 128,
-            "k": 256,
+            "m": 4096,
+            "n": 1152,
+            "k": 588,
             "ta": 0,
             "tb": 1,
-            "batch": 8,
-            "b_group": 4,
-            "stride_b": 33792,
-            "stride_a": 8192,
-            "stride_y": 2560
+            "beta": 1,
+            "crows": 1
           }
         }
       ],
+      "env": [
+        {
+          "name": "HIPDNN_GEMM_AUTOTUNE_MODE",
+          "values": [
+            "lookup",
+            "online"
+          ],
+          "description": "The GEMM kernel's own config source. Route cases expect their general family under lookup on gfx1151 and the existing routes under online; any HIPDNN_EP_GEMM_* override skips the route check."
+        }
+      ],
+      "devices_note": "Route cases assert the general family (lookup, gfx1151) or the existing routes (online); other chips run them for correctness and print route=skip.",
       "gaps": []
     },
     {
@@ -765,9 +782,9 @@
       },
       "examples": [
         {
-          "name": "attention_value_nn",
+          "name": "laguna_xs_router_prefill_nn",
           "values": {
-            "m": 4,
+            "m": 121,
             "n": 256,
             "k": 2048,
             "ta": 0,
@@ -775,31 +792,38 @@
           }
         },
         {
-          "name": "projection_nt",
+          "name": "mistral_small4_router_prefill_nn",
           "values": {
-            "m": 16,
-            "n": 512,
-            "k": 256,
+            "m": 2955,
+            "n": 128,
+            "k": 4096,
             "ta": 0,
-            "tb": 1
+            "tb": 0
           }
         },
         {
-          "name": "shared_kv_padded_score",
+          "name": "gemma4_e4b_audio_batched_nn",
           "values": {
-            "m": 19,
-            "n": 128,
-            "k": 256,
+            "m": 5,
+            "n": 5,
+            "k": 128,
             "ta": 0,
-            "tb": 1,
-            "batch": 8,
-            "b_group": 4,
-            "stride_b": 33792,
-            "stride_a": 8192,
-            "stride_y": 2560
+            "tb": 0,
+            "batch": 8
           }
         }
       ],
+      "env": [
+        {
+          "name": "HIPDNN_GEMM_AUTOTUNE_MODE",
+          "values": [
+            "lookup",
+            "online"
+          ],
+          "description": "The GEMM kernel's own config source. Route cases expect their general family under lookup on gfx1151 and the existing routes under online; any HIPDNN_EP_GEMM_* override skips the route check."
+        }
+      ],
+      "devices_note": "Route cases assert the general family (lookup, gfx1151) or the existing routes (online); other chips run them for correctness and print route=skip.",
       "gaps": []
     },
     {
@@ -1011,41 +1035,49 @@
       },
       "examples": [
         {
-          "name": "attention_value_nn",
+          "name": "step35_router_decode_nn",
           "values": {
-            "m": 4,
-            "n": 256,
-            "k": 2048,
+            "m": 1,
+            "n": 288,
+            "k": 4096,
             "ta": 0,
             "tb": 0
           }
         },
         {
-          "name": "projection_nt",
+          "name": "gptoss_router_prefill_nn",
           "values": {
-            "m": 16,
-            "n": 512,
-            "k": 256,
+            "m": 125,
+            "n": 128,
+            "k": 2880,
             "ta": 0,
-            "tb": 1
+            "tb": 0
           }
         },
         {
-          "name": "shared_kv_padded_score",
+          "name": "gemma3_vision_nt_bias",
           "values": {
-            "m": 19,
-            "n": 128,
-            "k": 256,
+            "m": 4096,
+            "n": 1152,
+            "k": 588,
             "ta": 0,
             "tb": 1,
-            "batch": 8,
-            "b_group": 4,
-            "stride_b": 33792,
-            "stride_a": 8192,
-            "stride_y": 2560
+            "beta": 1,
+            "crows": 1
           }
         }
       ],
+      "env": [
+        {
+          "name": "HIPDNN_GEMM_AUTOTUNE_MODE",
+          "values": [
+            "lookup",
+            "online"
+          ],
+          "description": "The GEMM kernel's own config source. Route cases expect their general family under lookup on gfx1151 and the existing routes under online; any HIPDNN_EP_GEMM_* override skips the route check."
+        }
+      ],
+      "devices_note": "Route cases assert the general family (lookup, gfx1151) or the existing routes (online); other chips run them for correctness and print route=skip.",
       "gaps": []
     },
     {
@@ -1257,41 +1289,49 @@
       },
       "examples": [
         {
-          "name": "attention_value_nn",
+          "name": "step35_router_decode_nn",
           "values": {
-            "m": 4,
-            "n": 256,
-            "k": 2048,
+            "m": 1,
+            "n": 288,
+            "k": 4096,
             "ta": 0,
             "tb": 0
           }
         },
         {
-          "name": "projection_nt",
+          "name": "gptoss_router_prefill_nn",
           "values": {
-            "m": 16,
-            "n": 512,
-            "k": 256,
+            "m": 125,
+            "n": 128,
+            "k": 2880,
             "ta": 0,
-            "tb": 1
+            "tb": 0
           }
         },
         {
-          "name": "shared_kv_padded_score",
+          "name": "gemma3_vision_nt_bias",
           "values": {
-            "m": 19,
-            "n": 128,
-            "k": 256,
+            "m": 4096,
+            "n": 1152,
+            "k": 588,
             "ta": 0,
             "tb": 1,
-            "batch": 8,
-            "b_group": 4,
-            "stride_b": 33792,
-            "stride_a": 8192,
-            "stride_y": 2560
+            "beta": 1,
+            "crows": 1
           }
         }
       ],
+      "env": [
+        {
+          "name": "HIPDNN_GEMM_AUTOTUNE_MODE",
+          "values": [
+            "lookup",
+            "online"
+          ],
+          "description": "The GEMM kernel's own config source. Route cases expect their general family under lookup on gfx1151 and the existing routes under online; any HIPDNN_EP_GEMM_* override skips the route check."
+        }
+      ],
+      "devices_note": "Route cases assert the general family (lookup, gfx1151) or the existing routes (online); other chips run them for correctness and print route=skip.",
       "gaps": []
     },
     {

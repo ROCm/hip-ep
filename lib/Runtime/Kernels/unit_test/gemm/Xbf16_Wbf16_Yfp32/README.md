@@ -1,59 +1,111 @@
 # hip_gemm Xbf16_Wbf16_Yfp32
 
-This leaf compiles and runs only `Xbf16_Wbf16_Yfp32`. Its self-contained
+This leaf compiles and runs only `Xbf16_Wbf16_Yfp32` (bf16 inputs, fp32 output). Its self-contained
 `test_gemm.cpp` uses a leaf-local fixed `hip_gemm` dtype code and host/device
-storage: fp16=0, bf16=3, fp32=1. It has no runtime dtype selector.
+storage: fp16=0, bf16=3, fp32=1. It has no runtime dtype selector. Every case
+is checked against an FP32 CPU reference over the exact represented inputs
+(relative tolerance 2e-3), plus output and workspace guards, before and
+after timing.
 
-Timing uses [`unit_test/common`](../../common/README.md) adaptive complete-call
-policy (`HIPDNN_UT_TIMING=screen|standard|confirm`). The default `standard`
-races a 1,000-call goal against one second of GPU time under the shared policy; pass `TIMING=confirm` for
-formal performance numbers or `TIMING=screen` for short LUT ranking.
+## Targets
 
 ```
-make test HIP_SDK=<HIP SDK root> OFFLOAD=--offload-arch=gfx11-generic MODE=lookup COVERAGE=1 TIMING=screen
-make test_custom HIP_SDK=<HIP SDK root> M=32 N=512 K=512 TA=0 TB=1
+make test        HIP_SDK=<HIP SDK root> [OFFLOAD=...] [LUT_ARCH=...] [MODE=lookup|autotune] [COVERAGE=1|2|3] [TIMING=screen|standard|confirm]
+make test_custom HIP_SDK=<HIP SDK root> M=1 N=288 K=4096 TA=0 TB=0 [BATCH=...] [BETA=1 CROWS=1] ...
+make build       HIP_SDK=<HIP SDK root> [RANK=1] [PKG_DIR=<dir> PKG_NAME=<exe>]
 make clean
 ```
 
-`MODE=lookup` is the default. Coverage tiers thin the typical-shape list the
-same way as the other unit_test leaves. Results go to `out/results.csv` with
-`UT_TIMING` JSON evidence on stdout.
+## Make variables
 
-Build native ranking with `make build RANK=1 BUILD_DIR=out_rank HIP_SDK=<sdk>`.
+| Variable | Default | Meaning |
+|---|---|---|
+| `HIP_SDK` | `$(HIP_PATH)` | HIP SDK root containing `bin/hipcc.exe`. |
+| `OFFLOAD` | `--offload-arch=gfx11-generic` | Build target: gfx11-generic covers gfx115x (gfx1151 is the validation chip); `--offload-arch=gfx1170` or `--offload-arch=gfx1171` for those chips. |
+| `LUT_ARCH` | `amdgpu-arch` of the build machine for a generic target, else the `OFFLOAD` chip | Chip whose `hip/autotune/gemm/lut/<LUT_ARCH>.fb` a `MODE=lookup` build embeds. Only `gfx1151.fb` exists; another chip falls back to `MODE=autotune`. |
+| `MODE` | `lookup` | `lookup` links the real resolver and table and runs with `HIPDNN_GEMM_AUTOTUNE_MODE=lookup` (a miss falls through to autotune); `autotune` runs with `online` and never reads a table. |
+| `COVERAGE` | `3` | Shape tier for `make test` (`--coverage`, `HIPDNN_UT_COVERAGE`). |
+| `TIMING` | `standard` | Shared timer preset (`HIPDNN_UT_TIMING`); `confirm` for formal numbers, `screen` for short ranking. |
+| `RANK` | `0` | `RANK=1` builds the native ranking variant through `common/gemm_rank_adapter.hip`; it forces `MODE=autotune`. |
+| `BUILD_DIR` | `out` | Build and `results.csv` directory. |
+| `FLATC`, `FLATBUFFERS_INC` | `flatc`, empty | flatc and its include directory, required when `MODE` resolves to `lookup`. |
+| `ADLX_INCLUDE`, `GPU_PHASE_HEADER` | empty | Optional ADLX telemetry and launcher phase header; the run also accepts the `HIPDNN_UT_GPU_ADMISSION` per-case launcher handshake ([common contract](../../common/README.md)). |
+| `RANK_KERNEL_OBJ` | empty | `RANK=1` only: reuse a matching adapter object. |
+
+## `test_custom` parameters
+
+Any of these flags selects one custom case through the same correctness check
+and timer as the suite; `make test_custom` passes every one of them. The legacy
+positional `M N K TA TB` form remains supported.
+
+| Make | Flag | Default | Meaning |
+|---|---|---|---|
+| `M` | `--m` | 128 | Output rows; positive. |
+| `N` | `--n` | 512 | Output columns; positive. |
+| `K` | `--k` | 256 | Reduction extent; 0 computes `beta*C` only. |
+| `TA` | `--ta` | 0 | 1 reads A as `[K][M]` (transposed A). |
+| `TB` | `--tb` | 1 | 0 is NN (B `[K][N]`), 1 is NT (B `[N][K]`). |
+| `BATCH` | `--batch` | 1 | Logical batch count, 1..65535. |
+| `A_GROUP` | `--a-group` | 1 | Consecutive logical batches sharing one physical A; divides BATCH. |
+| `B_GROUP` | `--b-group` | 1 | Consecutive logical batches sharing one physical B; divides BATCH. |
+| `STRIDE_A` | `--stride-a` | -1 | A batch stride in elements; -1 tight, 0 broadcast. |
+| `STRIDE_B` | `--stride-b` | -1 | B batch stride in elements; -1 tight, 0 broadcast. |
+| `STRIDE_C` | `--stride-c` | -1 | C batch stride in output elements; -1 tight, 0 broadcast. |
+| `STRIDE_Y` | `--stride-y` | -1 | Output batch stride; -1 tight; output batches must not overlap. |
+| `ALPHA` | `--alpha` | 1 | Finite product scale. |
+| `BETA` | `--beta` | 0 | Finite C scale; 0 omits C. |
+| `CROWS` | `--crows` | 1 | C rows: 1 (row-broadcast bias) or M. |
+| `CCOLS` | `--ccols` | -1 | C columns: 1 or N; -1 selects N. |
+
+The measured entry is `hip_gemm_strided_batched`, including split reduction;
+caller-owned workspace is allocated before correctness and timing.
+[`ut_interface.json`](../../ut_interface.json) records the same parameters,
+their checks and runnable real-model examples.
+
+## Coverage
+
+`--coverage 1|2|3` (`COVERAGE`, `HIPDNN_UT_COVERAGE`, default 3) thins only
+the shape lists:
+
+| Tier | Comprehensive | Categorical | Route | TA small M | Total |
+|---|---|---|---|---|---|
+| 1 | 6 | 18 | 2 | 3 | 29 |
+| 2 | 20 | 18 | 4 | 6 | 48 |
+| 3 | 30 | 18 | 4 | 9 | 61 |
+
+- Comprehensive: real-model `(M,N,K)` points (M 1..1024; TA/TB, scales and
+  C broadcast round-robined).
+- Categorical, every tier: TA x TB x C broadcast `{1,M} x {1,N}` batched tails
+  with shared B, padded and zero strides, K=0, and parallel NN with shared B.
+- TA small M (`kTransASmallM[]`, tiered 3/6/9): transposed A (TA=1) with
+  M in {1, 2, 3, 5, 7, 9, 12, 15, 16} and an FP32 output (one matrix or batched), TB 0/1,
+  bias/beta/alpha and shared-operand variants. These calls used to return -1
+  (the batched route's M <= 16 default has no transposed-A instance); each must
+  run (a -1 prints `GEMM request rejected`) and match the CPU reference.
+- Route (`kRoutes[]`): This dtype has no general-family points: the route cases run F16/F32 exact keys and the transposed-A list in this dtype and require the existing route. The process checks the config it captured
+  (`HIPDNN_EP_DEBUG` logs `[gemm] general final ... family=<f>`): under
+  `lookup` on gfx1151 the expected family must serve the call, under
+  `HIPDNN_GEMM_AUTOTUNE_MODE=online` no call may take the general family. A
+  wrong route prints `route=expected_..._got_...`, writes a `FAIL` row and
+  fails the leaf. Other chips and any `HIPDNN_EP_GEMM_*` override print
+  `route=skip(<reason>)` and still check correctness.
+
+Each case prints `config=<source:geometry> route=<familyN|existing|-|skip(...)>`.
+Results go to `<BUILD_DIR>/results.csv`, with `UT_TIMING` JSON evidence on stdout.
+
+## Native ranking (`RANK=1`)
+
+Build with `make build RANK=1 BUILD_DIR=out_rank HIP_SDK=<sdk>`.
 `HIPDNN_UT_RANK=<csv>` enables default + supplied configs;
 `HIPDNN_UT_RANK_CATALOG=1` enumerates production descriptors, and
 `HIPDNN_UT_RANK_REFERENCE=1` runs independent sequential confirmation.
 The CSV header is `leaf,shape,priority,config`; shapes use
 `M16_N512_K256_ta0_tb1`, with optional `_bias` or
-`_bias_crows16_ccols1`. `default` is required; catalog IDs or exact table
-geometry strings select candidates. Ordinary tests keep their usual coverage
-and CSV output. Shared timing checks every deduplicated candidate against the
-CPU reference before screen/standard/confirm ranking. Optional
-`ADLX_INCLUDE`, `GPU_PHASE_HEADER` and `HIPDNN_UT_GPU_ADMISSION` follow the
-[common UT contract](../../common/README.md).
-
-Use the GEMM owning [JSON table refresh commands](../../../hip/autotune/gemm/README.md#refresh-through-native-ut-ranking)
+`_bias_crows16_ccols1`, `_B<batch>_ag<ag>_bg<bg>` and optional
+`_sa..._sb..._sc..._sy...` fields. `default` is required; catalog IDs or exact
+table geometry strings select candidates. Shared timing checks every
+deduplicated candidate against the CPU reference before screen/standard/confirm
+ranking. Explicit-stride diagnostics do not add tight-layout LUT points. Use the
+GEMM owning [JSON table refresh commands](../../../hip/autotune/gemm/README.md#refresh-through-native-ut-ranking)
 for `rank-seed --from-lut` through `rank-build` and private FB compilation.
-`RANK_KERNEL_OBJ` accepts an existing adapter object only for a matching
-source/include/compiler/flag closure. Production DLL builds expose no ranking
-controls.
-
-The single-case interface is `--m M --n N --k K --ta 0|1 --tb 0|1`,
-with defaults `M=128 N=512 K=256 TA=0 TB=1`. Supplying any shape or
-transpose flag selects one custom case; dimensions must be positive. The
-legacy positional `M N K TA TB` form remains supported. `make test_custom`
-uses the same named flags and defaults. [`ut_interface.json`](../../ut_interface.json)
-records the parameters, constraints and runnable examples.
-
-Caller-owned batched workspace is allocated before correctness and timing.
-The measured entry is `hip_gemm_strided_batched`, including split reduction.
-`--batch`, `--a-group`, `--b-group` describe logical batches and consecutive
-batches sharing one physical matrix. Element strides `--stride-a`,
-`--stride-b`, `--stride-c`, `--stride-y` accept -1 for tight storage or 0 for
-input/C broadcast; output batches must not overlap. `--alpha`, `--beta`,
-`--crows`, `--ccols` expose the complete epilogue; CCOLS=-1 selects N.
-K=0 applies beta*C. Every tier crosses transpose, C broadcast, tails,
-zero/padded strides, shared inputs and workspace/output guards.
-The full CPU reference uses the exact represented input/C values.
-RANK=1 accepts `_B<batch>_ag<ag>_bg<bg>` and optional `_sa..._sb..._sc..._sy...`
-shape fields. Explicit-stride diagnostics do not add tight-layout LUT points.
+Production DLL builds expose no ranking controls.
