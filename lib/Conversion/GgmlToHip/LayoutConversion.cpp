@@ -870,6 +870,69 @@ struct ReshapeConversion final : OpConversionPattern<mlir::ggml::ReshapeOp> {
   }
 };
 
+/// Whether a view of fewer elements than its input reads the input's leading
+/// rows whole: every dimension it shortens has only whole dimensions inside it.
+static bool readsContiguousLeadingBlock(RankedTensorType inputType,
+                                        RankedTensorType resultType) {
+  if (inputType.getRank() != resultType.getRank()) {
+    return false;
+  }
+  for (int64_t dimension = 0; dimension < inputType.getRank(); ++dimension) {
+    const int64_t inputExtent = inputType.getDimSize(dimension);
+    const int64_t resultExtent = resultType.getDimSize(dimension);
+    if (ShapedType::isDynamic(inputExtent) ||
+        ShapedType::isDynamic(resultExtent) || resultExtent == inputExtent) {
+      continue;
+    }
+    // MLIR reverses GGML's dimension order, so inner dimensions follow this
+    // one.
+    for (int64_t inner = dimension + 1; inner < inputType.getRank(); ++inner) {
+      if (inputType.getDimSize(inner) != resultType.getDimSize(inner)) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+/// A view from the input's first element, walking the input's own strides
+/// (a sort's first k indices of each row): a slice of the input from zero.
+static Value tryLowerPrefixSlice(mlir::ggml::ViewOp op, Value input,
+                                 RankedTensorType inputType,
+                                 RankedTensorType resultType,
+                                 ConversionPatternRewriter &rewriter) {
+  if (inputType == resultType || inputType.getRank() != kGgmlRank ||
+      resultType.getRank() != kGgmlRank ||
+      inputType.getElementType() != resultType.getElementType() ||
+      !hasDenseInputEvidence(op.getInput()))
+    return {};
+  ArrayRef<Attribute> strides = getConvertedGgmlStrides(op.getResult());
+  if (!hasDenseByteStrides(strides, inputType) &&
+      !(hasDenseByteStrides(strides, resultType) &&
+        readsContiguousLeadingBlock(inputType, resultType)))
+    return {};
+  SmallVector<OpFoldResult> offsets(kGgmlRank, rewriter.getIndexAttr(0));
+  SmallVector<OpFoldResult> sizes;
+  SmallVector<OpFoldResult> unitStrides(kGgmlRank, rewriter.getIndexAttr(1));
+  for (int64_t dimension = 0; dimension < kGgmlRank; ++dimension) {
+    const int64_t inputExtent = inputType.getDimSize(dimension);
+    const int64_t resultExtent = resultType.getDimSize(dimension);
+    if (ShapedType::isDynamic(resultExtent)) {
+      if (!ShapedType::isDynamic(inputExtent))
+        return {};
+      sizes.push_back(
+          tensor::DimOp::create(rewriter, op.getLoc(), input, dimension)
+              .getResult());
+      continue;
+    }
+    if (!ShapedType::isDynamic(inputExtent) && resultExtent > inputExtent)
+      return {};
+    sizes.push_back(rewriter.getIndexAttr(resultExtent));
+  }
+  return tensor::ExtractSliceOp::create(rewriter, op.getLoc(), resultType,
+                                        input, offsets, sizes, unitStrides);
+}
+
 struct ViewConversion final : OpConversionPattern<mlir::ggml::ViewOp> {
   using OpConversionPattern::OpConversionPattern;
 
@@ -893,6 +956,14 @@ struct ViewConversion final : OpConversionPattern<mlir::ggml::ViewOp> {
     if (!byteOffset) {
       return op.emitOpError(
           "HIP lowering does not support symbolic GGML view byte offsets");
+    }
+    if (byteOffset.getInt() == 0 && inputType && resultType &&
+        hasEquivalentDynamicExtent) {
+      if (Value prefix = tryLowerPrefixSlice(op, adaptor.getInput(), inputType,
+                                             resultType, rewriter)) {
+        rewriter.replaceOp(op, prefix);
+        return success();
+      }
     }
     // A dense window of fewer elements than its input (a cache's first rows)
     // is no reshape of it.
