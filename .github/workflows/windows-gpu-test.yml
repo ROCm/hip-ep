@@ -465,6 +465,8 @@ jobs:
         if: ${{ !inputs.docs_only && always() }}
         timeout-minutes: 40
         shell: pwsh
+        env:
+          PYTHONIOENCODING: utf-8
         run: |
           $ErrorActionPreference = 'Continue'
           $PSNativeCommandUseErrorActionPreference = $false
