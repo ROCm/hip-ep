@@ -220,9 +220,12 @@ struct GetRowsToHip final : OpRewritePattern<ggml::GetRowsOp> {
       return op.emitOpError(
           "requires i32 row indices, matching GGML semantics");
     }
-    if (!dataType.getElementType().isF32() ||
-        !resultType.getElementType().isF32()) {
-      return rewriter.notifyMatchFailure(op, "supports only f32 rows");
+    // F32 rows, or I32 ones (positions kept with the rows a step keeps):
+    // hip.gather moves elements of any width.
+    const bool integerRows = dataType.getElementType().isInteger(32);
+    if ((!dataType.getElementType().isF32() && !integerRows) ||
+        resultType.getElementType() != dataType.getElementType()) {
+      return rewriter.notifyMatchFailure(op, "supports only f32 or i32 rows");
     }
 
     FailureOr<SmallVector<Value>> dynamicSizes =
@@ -231,6 +234,9 @@ struct GetRowsToHip final : OpRewritePattern<ggml::GetRowsOp> {
       return failure();
     }
     if (!hasSharedGetRowsIndexVector(dataType, indicesType, resultType)) {
+      if (integerRows)
+        return rewriter.notifyMatchFailure(
+            op, "takes i32 rows only by one vector of indices");
       // GGML indexes a different row table for each [B1, B0] coordinate (a
       // token's routing weights among its experts'). Convert its
       // [1, B1, B0, selected_rows] carrier to [B1, B0, selected_rows, width],
