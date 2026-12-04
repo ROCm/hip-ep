@@ -186,6 +186,7 @@ DEFINE_DPS_METHODS(KQuantMatmulOp, getOutputMutable)
 DEFINE_DPS_METHODS(KQuantMatmulQ8_1Op, getOutputMutable)
 DEFINE_DPS_METHODS(KQuantSwigluQ8_1Op, getOutputMutable)
 DEFINE_DPS_METHODS(TokenMajorGqaOp, getOutputMutable)
+DEFINE_DPS_METHODS(StridedGatherOp, getOutputMutable)
 
 #undef DEFINE_DPS_METHODS
 
@@ -418,5 +419,24 @@ LogicalResult TokenMajorGqaOp::verify() {
   const llvm::APFloat &scale = getScaleAttr().getValue();
   if (!scale.isFinite() || !(scale.convertToDouble() > 0.0))
     return emitOpError("requires a finite positive scale");
+  return success();
+}
+LogicalResult StridedGatherOp::verify() {
+  if (failed(verifyDpsMode(*this)))
+    return failure();
+  if (!hasIdentityMemRefLayout(getOutput()))
+    return emitOpError("requires an identity-layout output memref");
+  auto sourceType = cast<ShapedType>(getSource().getType());
+  auto outputType = cast<ShapedType>(getOutput().getType());
+  if (outputType.getRank() != 4 || getStrides().size() != 4)
+    return emitOpError("requires a rank-4 output and a stride for each of "
+                       "its dimensions");
+  if (sourceType.getElementType() != outputType.getElementType())
+    return emitOpError("requires the source's element type");
+  Type element = outputType.getElementType();
+  const unsigned bits =
+      element.isIntOrFloat() ? element.getIntOrFloatBitWidth() : 0;
+  if (bits != 8 && bits != 16 && bits != 32 && bits != 64)
+    return emitOpError("requires elements of 1, 2, 4 or 8 bytes");
   return success();
 }
