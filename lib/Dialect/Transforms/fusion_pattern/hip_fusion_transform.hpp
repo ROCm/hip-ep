@@ -34,6 +34,7 @@
 #include "gelu_fusion.hpp"
 #include "linear_attention_group_fold.hpp"
 #include "matmul_nbits_group.hpp"
+#include "pad_pad_fusion.hpp"
 #include "patch_embed_conv_to_gemm.hpp"
 #include "scaled_masked_softmax_fusion.hpp"
 #include "swiglu_fusion.hpp"
@@ -860,6 +861,9 @@ constexpr unsigned kGeluFusionBenefit = 2;
 /// The only pattern rooted at `hip.linear_attention`.
 constexpr unsigned kLinearAttentionGroupFoldBenefit = 1;
 
+/// The only pattern rooted at `hip.pad`.
+constexpr unsigned kPadPadFusionBenefit = 1;
+
 /// The only pattern rooted at `hip.miopen.softmax`.
 constexpr unsigned kScaledMaskedSoftmaxFusionBenefit = 1;
 
@@ -885,6 +889,8 @@ inline mlir::LogicalResult run(mlir::ModuleOp module,
       patterns, mlir::PatternBenefit(kLinearAttentionGroupFoldBenefit));
   populateScaledMaskedSoftmaxFusionPattern(
       patterns, mlir::PatternBenefit(kScaledMaskedSoftmaxFusionBenefit));
+  populatePadPadFusionPattern(patterns,
+                              mlir::PatternBenefit(kPadPadFusionBenefit));
 
   // pdl patterns here
   if (pdlBuffer.getBufferSize() != 0) {
