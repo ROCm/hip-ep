@@ -10,6 +10,7 @@
 #include "RocMlirElementwise.h"
 #include "RocMlirFusionPredicates.h"
 
+#include "hip/Conversion/HipToTosa/HipToTosaLegality.h"
 #include "hip/Dialect/IR/HipDialect.h"
 #include "hip/Dialect/Transforms/Passes.h"
 
@@ -803,6 +804,17 @@ RocMlirOp outline(const KernelParts &parts, bool elementwise,
         body->getOps<RocMlirElementwiseOp>());
     for (RocMlirElementwiseOp module : modules)
       inlineRocMlirElementwise(module, rewriter);
+
+    // The parameters of an exact quantize must round as the reference does.
+    bool feedsExactQuantize = llvm::any_of(results, [](Value v) {
+      return llvm::any_of(v.getUsers(), [&](Operation *user) {
+        auto q = dyn_cast<QuantizeLinearOp>(user);
+        return q && q->hasAttr(kExactQuantizeAttrName) &&
+               (q.getScale() == v || q.getZeroPoint() == v);
+      });
+    });
+    if (feedsExactQuantize)
+      kernel->setAttr(kStrictFloatKernelAttrName, rewriter.getUnitAttr());
   }
 
   Operation *last = end;

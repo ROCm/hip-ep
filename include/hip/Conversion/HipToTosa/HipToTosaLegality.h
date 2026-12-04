@@ -30,8 +30,21 @@ bool isTosaLowerableSlice(tensor::ExtractSliceOp op);
 // A static hip.expand whose input broadcasts to its result.
 bool isTosaLowerableExpand(ExpandOp op);
 
-// A static per-tensor or per-axis hip.quantize_linear (saturating) or
-// hip.dequantize_linear. False for any other op.
+// Unit attribute on a hip.quantize_linear that must divide by its scale as
+// ONNX does. The TOSA form multiplies by the reciprocal of the scale, which
+// rounds some inputs to the neighbouring step, so isTosaLowerableQdq refuses
+// it and the op keeps its HIP kernel.
+inline constexpr llvm::StringLiteral kExactQuantizeAttrName =
+    "hip.exact_quantize";
+
+// Unit attribute on an outlined rocMLIR kernel func that must compile with
+// IEEE rounding (no fast-math flags, no FP-op fusion): one that computes the
+// scale or zero point of a kExactQuantizeAttrName quantize.
+inline constexpr llvm::StringLiteral kStrictFloatKernelAttrName =
+    "hip.strict_float";
+
+// A static per-tensor or per-axis hip.quantize_linear (saturating, without
+// kExactQuantizeAttrName) or hip.dequantize_linear. False for any other op.
 bool isTosaLowerableQdq(Operation *op);
 
 // A pointwise op that convert-hip-to-tosa lowers inside a rocMLIR kernel:
