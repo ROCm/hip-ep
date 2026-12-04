@@ -144,9 +144,12 @@ bool supports(const hipep_backend_split_desc &desc) {
         tensorAt(desc, static_cast<size_t>(node.src[0]));
     const hipep_backend_tensor_desc &indices =
         tensorAt(desc, static_cast<size_t>(node.src[1]));
-    // Otherwise F32 rows (GET_ROWS lowers no other dense type).
-    if (!isKQuantType(table.type) &&
-        hip::ggml::typeName(table.type).value_or("") != "f32")
+    // Otherwise F32 rows, or I32 ones by one vector of indices (GET_ROWS
+    // lowers no other dense type).
+    const std::string tableType = hip::ggml::typeName(table.type).value_or("");
+    if (!isKQuantType(table.type) && tableType != "f32" &&
+        (tableType != "i32" || table.ne[2] != 1 || table.ne[3] != 1 ||
+         indices.ne[1] != 1 || indices.ne[2] != 1 || indices.ne[3] != 1))
       return false;
     if (isKQuantType(table.type) &&
         (std::string(table.op ? table.op : "") != "NONE" ||
