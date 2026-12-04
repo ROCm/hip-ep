@@ -511,8 +511,17 @@ lowers to `rock.attention`. The gates are:
   the score rows, keeps the three kernels.
 - The scores and the probabilities have no other reader, and the second gemm
   does not transpose the probabilities.
+- Between the first gemm and the softmax sit only pointwise ops and
+  reshapes, in the first kernel or (reshapes) on the host, and the softmax's
+  last dim is the first gemm's n with as many elements as the gemm result.
+  A reshape keeps the row-major order, so each softmax row is still one score
+  row; this admits a relative-position bias added to the scores viewed as
+  [batch, rows, h, w] (rocMLIR folds the views and adds into the attention's
+  pre-softmax region). A transpose, slice or broadcast of the scores keeps
+  the three kernels.
 - Between the softmax and the second gemm sit only reshapes that regroup the
-  batch dims (rows and columns unchanged) and at most one cast. A cast there
+  batch dims (rows and columns unchanged, in the second kernel or on the
+  host) and at most one cast. A cast there
   must be matched by a cast to the softmax type in the first kernel (f16
   gemm, cast to f32, f32 softmax, cast to f16, f16 gemm), and the softmax
   type must then be f32: HipToTosa computes an f16 or bf16 softmax in f32

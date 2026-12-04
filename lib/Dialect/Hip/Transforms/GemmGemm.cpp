@@ -157,11 +157,21 @@ static bool isGemmGemmLink(Operation *op) {
   return isFusablePointwise(op) || isRowReshape(op);
 }
 
-// Whether only links lie between the anchor and the value the kernel
-// returns, so that value is the gemm-elementwise result rocMLIR expects
-// between the two gemms. Views of epilogue operands (a reshaped bias) do not
-// read the anchor and may sit anywhere.
-static bool endsInGemmPointwise(func::FuncOp kernel, Operation *anchor) {
+// What may lie between the scores gemm and the softmax of an attention:
+// pointwise ops and any reshape. rocMLIR folds them into rock.attention's
+// pre-softmax region and input maps. Reshapes keep the row-major order, so
+// the scores still hold the gemm's rows when the softmax reads them with the
+// gemm's n as its last dim (checked by the caller). A transpose, slice or
+// broadcast of the scores would move elements across rows.
+static bool isScoreLink(Operation *op) {
+  return isFusablePointwise(op) || getFusableViewKind(op) == ViewKind::Reshape;
+}
+
+// Whether only ops that `isLink` accepts lie between the anchor and the value
+// the kernel returns. Views of epilogue operands (a reshaped bias) do not read
+// the anchor and may sit anywhere.
+static bool endsInLinks(func::FuncOp kernel, Operation *anchor,
+                        function_ref<bool(Operation *)> isLink) {
   DenseSet<Value> derived(anchor->result_begin(), anchor->result_end());
   for (Operation &op : llvm::make_range(std::next(anchor->getIterator()),
                                         kernel.getBody().front().end())) {
@@ -169,11 +179,17 @@ static bool endsInGemmPointwise(func::FuncOp kernel, Operation *anchor) {
         llvm::none_of(op.getOperands(),
                       [&](Value v) { return derived.contains(v); }))
       continue;
-    if (!isGemmGemmLink(&op))
+    if (!isLink(&op))
       return false;
     derived.insert(op.result_begin(), op.result_end());
   }
   return true;
+}
+
+// Whether the kernel returns the gemm-elementwise result rocMLIR expects
+// between the two gemms of a gemm-elementwise-gemm.
+static bool endsInGemmPointwise(func::FuncOp kernel, Operation *anchor) {
+  return endsInLinks(kernel, anchor, isGemmGemmLink);
 }
 
 // Whether `arg` reaches the anchor's A operand through single-use links only
@@ -438,15 +454,66 @@ static bool isAttentionSupported(Operation *anchor,
           scoreBytes > f32MinScoreBytes);
 }
 
+// The host ops between an attention's two gemm kernels: the reshapes from the
+// first kernel's result to the softmax, the softmax, and the batch reshapes
+// from the softmax to the second kernel, each the only reader of the value
+// before it. A reshape after the softmax that regroups the rows would give the
+// two gemms different m and batch counts.
+struct SoftmaxLink {
+  RocMlirOp first;
+  MiopenSoftmaxOp softmax;
+  // Program order, softmax included.
+  SmallVector<Operation *> ops;
+};
+
+static std::optional<SoftmaxLink> getSoftmaxLink(Value input, Block *block) {
+  SmallVector<Operation *> after;
+  Value value = input;
+  Operation *def = value.getDefiningOp();
+  while (def && !isa<MiopenSoftmaxOp>(def)) {
+    if (!isBatchReshape(def) || !value.hasOneUse())
+      return std::nullopt;
+    after.push_back(def);
+    value = def->getOperand(0);
+    def = value.getDefiningOp();
+  }
+  auto softmax = dyn_cast_if_present<MiopenSoftmaxOp>(def);
+  if (!softmax || softmax->getNumResults() != 1 || !value.hasOneUse() ||
+      softmax->getBlock() != block)
+    return std::nullopt;
+  SmallVector<Operation *> before;
+  value = softmax.getInput();
+  def = value.getDefiningOp();
+  while (def && !isa<RocMlirOp>(def)) {
+    if (getFusableViewKind(def) != ViewKind::Reshape || !value.hasOneUse())
+      return std::nullopt;
+    before.push_back(def);
+    value = def->getOperand(0);
+    def = value.getDefiningOp();
+  }
+  auto first = dyn_cast_if_present<RocMlirOp>(def);
+  if (!first || first->getNumResults() != 1 || !value.hasOneUse() ||
+      first->getBlock() != block)
+    return std::nullopt;
+  SoftmaxLink link{first, softmax, {}};
+  link.ops.append(before.rbegin(), before.rend());
+  link.ops.push_back(softmax);
+  link.ops.append(after.rbegin(), after.rend());
+  return link;
+}
+
 // Attention: merge a gemm kernel, the last-axis softmax that reads its only
 // result, and the gemm kernel that reads the softmax as its A operand, so
 // rocMLIR lowers the three to one rock.attention and the score matrix stays
 // on chip. Scale, bias and cast epilogues of the first gemm ride along as its
-// pointwise ops. Between the softmax and the second gemm only batch reshapes
-// and one cast may sit, and that cast must undo a cast to the softmax type in
-// the first kernel, which must be f32: HipToTosa already wraps a half-precision
-// softmax in casts to f32. rocMLIR fails to compile a merged kernel its
-// attention matcher rejects, with no fallback.
+// pointwise ops, and reshapes of the scores (a relative-position bias added
+// to the scores viewed per query row and column) ride along in the first
+// kernel or as host reshapes before the softmax. Between the softmax and the
+// second gemm only batch reshapes and one cast may sit, and that cast must
+// undo a cast to the softmax type in the first kernel, which must be f32:
+// HipToTosa already wraps a half-precision softmax in casts to f32. rocMLIR
+// fails to compile a merged kernel its attention matcher rejects, with no
+// fallback.
 //
 // Before:
 //   %s = hip.rocmlir @mlir_matmul_mul_0 ins(%q, %k) outs(%e0)
@@ -459,12 +526,10 @@ static bool fuseAttentionTriple(RocMlirOp second, int &counter,
                                 SymbolTable &symbols,
                                 ArrayRef<std::string> accelTypes,
                                 int64_t f32MinScoreBytes) {
-  auto isSoftmaxInput = [&](Value input) {
-    auto softmax = input.getDefiningOp<MiopenSoftmaxOp>();
-    return softmax && softmax->getNumResults() == 1 && input.hasOneUse() &&
-           softmax->getBlock() == second->getBlock();
-  };
-  if (llvm::none_of(second.getInputs(), isSoftmaxInput))
+  Block *block = second->getBlock();
+  if (llvm::none_of(second.getInputs(), [&](Value input) {
+        return getSoftmaxLink(input, block).has_value();
+      }))
     return false;
   func::FuncOp secondKernel = lookupKernel(symbols, second);
   if (!secondKernel)
@@ -474,17 +539,16 @@ static bool fuseAttentionTriple(RocMlirOp second, int &counter,
     return false;
 
   for (auto [index, input] : llvm::enumerate(second.getInputs())) {
-    if (!isSoftmaxInput(input))
+    std::optional<SoftmaxLink> link = getSoftmaxLink(input, block);
+    if (!link)
       continue;
-    auto softmax = input.getDefiningOp<MiopenSoftmaxOp>();
+    RocMlirOp first = link->first;
+    MiopenSoftmaxOp softmax = link->softmax;
+    Value probs = input;
     Value scores = softmax.getInput();
-    auto first = scores.getDefiningOp<RocMlirOp>();
-    if (!first || first->getNumResults() != 1 || !scores.hasOneUse() ||
-        first->getBlock() != second->getBlock())
-      continue;
     auto scoresType = dyn_cast<RankedTensorType>(scores.getType());
     if (!scoresType || !scoresType.hasStaticShape() ||
-        scoresType != input.getType())
+        scoresType != softmax->getResult(0).getType())
       continue;
     func::FuncOp firstKernel = lookupKernel(symbols, first);
     if (!firstKernel)
@@ -493,7 +557,7 @@ static bool fuseAttentionTriple(RocMlirOp second, int &counter,
         scoresType.getNumElements() *
         llvm::divideCeil(scoresType.getElementTypeBitWidth(), 8);
     Operation *firstAnchor = getSoleGemmAnchor(firstKernel);
-    if (!firstAnchor || !endsInGemmPointwise(firstKernel, firstAnchor) ||
+    if (!firstAnchor || !endsInLinks(firstKernel, firstAnchor, isScoreLink) ||
         !isAttentionSupported(firstAnchor, accelTypes, scoreBytes,
                               f32MinScoreBytes) ||
         !isAttentionSupported(secondAnchor, accelTypes, scoreBytes,
@@ -534,21 +598,33 @@ static bool fuseAttentionTriple(RocMlirOp second, int &counter,
     auto [pvBatch, pvRows, vHeadDim, pvReduction] = *secondDims;
     if (pvBatch != qkBatch || pvRows != qkRows || pvReduction != qkCols)
       continue;
+    // Reshapes of the scores keep each softmax row one row of the gemm only
+    // when the softmax normalizes over the gemm's n and no broadcast grew the
+    // scores on the way.
+    auto anchorType =
+        dyn_cast<RankedTensorType>(firstAnchor->getResult(0).getType());
+    if (!anchorType || !anchorType.hasStaticShape() ||
+        scoresType.getShape().back() != qkCols ||
+        scoresType.getNumElements() != anchorType.getNumElements())
+      continue;
     if (qkHeadDim <= 0 || qkHeadDim > kMaxAttentionHeadDim || vHeadDim <= 0 ||
         vHeadDim > kMaxAttentionHeadDim)
       continue;
-    if (closesCycle(first, second, index, {softmax}))
+    if (closesCycle(first, second, index, link->ops))
       continue;
-    mergeKernels(first, second, index, {softmax}, counter, symbols,
+    mergeKernels(first, second, index, link->ops, counter, symbols,
                  [&](OpBuilder &builder, Value intermediate, Value ctx) {
-                   Value init = tensor::EmptyOp::create(
-                       builder, softmax.getLoc(), scoresType.getShape(),
-                       scoresType.getElementType());
                    IRMapping mapping;
+                   mapping.map(first->getResult(0), intermediate);
                    mapping.map(softmax.getCtx(), ctx);
-                   mapping.map(scores, intermediate);
-                   mapping.map(softmax.getOutput(), init);
-                   return builder.clone(*softmax, mapping)->getResult(0);
+                   mapping.map(
+                       softmax.getOutput(),
+                       tensor::EmptyOp::create(builder, softmax.getLoc(),
+                                               scoresType.getShape(),
+                                               scoresType.getElementType()));
+                   for (Operation *op : link->ops)
+                     builder.clone(*op, mapping);
+                   return mapping.lookup(probs);
                  });
     return true;
   }
