@@ -413,9 +413,12 @@ static LogicalResult lowerPackedRuntimeWeights(ModuleOp module) {
     if (!blocks || blocks->blockElements == 1)
       continue;
     if (!llvm::all_of(argument.getUsers(), [&](Operation *user) {
-          auto product = dyn_cast<ggml::MulMatOp>(user);
-          return product && product.getWeight() == argument &&
-                 product.getInput() != argument;
+          if (auto product = dyn_cast<ggml::MulMatOp>(user))
+            return product.getWeight() == argument &&
+                   product.getInput() != argument;
+          auto routed = dyn_cast<ggml::MulMatIdOp>(user);
+          return routed && routed.getWeights() == argument &&
+                 routed.getActivations() != argument;
         }))
       return function.emitError()
              << "input " << argument.getArgNumber() << " is stored as "
@@ -510,6 +513,7 @@ struct ConvertGgmlToHipPass
     RewritePatternSet hipFusionPatterns(&context);
     populateHipAddRmsNormQ8FusionPatterns(hipFusionPatterns);
     populateHipKQuantSwiGluFusionPatterns(hipFusionPatterns);
+    populateHipKQuantMoeFusionPatterns(hipFusionPatterns);
     if (failed(applyPatternsGreedily(module, std::move(hipFusionPatterns)))) {
       signalPassFailure();
       return;
