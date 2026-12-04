@@ -1380,7 +1380,8 @@
 "_ZN12_GLOBAL__N_123kquantMmvqColumnsKernelI23hip_kquant_q6_k_block_tLi7EEEvPK16hip_q8_1_block_tPKT_Pfll":[65,0,0,12,463,0,0],
 "_ZN12_GLOBAL__N_123kquantMmvqColumnsKernelI23hip_kquant_q6_k_block_tLi8EEEvPK16hip_q8_1_block_tPKT_Pfll":[65,0,0,12,510,0,0],
 "_ZN12_GLOBAL__N_128addRmsNormQuantizeQ8_1KernelILi1024EEEvPKfS2_S2_PfP16hip_q8_1_block_tlfi":[77,0,0,12,2221,4,16],
-"_ZN12_GLOBAL__N_128addRmsNormQuantizeQ8_1KernelILi256EEEvPKfS2_S2_PfP16hip_q8_1_block_tlfi":[77,0,0,12,2221,4,16]
+"_ZN12_GLOBAL__N_128addRmsNormQuantizeQ8_1KernelILi256EEEvPKfS2_S2_PfP16hip_q8_1_block_tlfi":[77,0,0,12,2221,4,16],
+"_ZN12_GLOBAL__N_128addRmsNormQuantizeQ8_1KernelILi512EEEvPKfS2_S2_PfP16hip_q8_1_block_tlfi":[77,0,0,12,2123,2,8]
 },
 "kquant_mmq_kernel":{
 "_ZN10kquant_mmq9mmqKernelILi0ELi112EEEvPKcPKiPfiiiiiii":[0,0,0,16,1,0,0],
