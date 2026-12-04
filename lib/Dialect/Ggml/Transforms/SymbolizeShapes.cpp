@@ -1718,12 +1718,20 @@ LogicalResult Symbolizer::deriveStorage() {
     for (Value pending : llvm::reverse(stack)) {
       Expr own = constant(0);
       if (pending.getDefiningOp<ViewOp>()) {
-        // GGML normalizes a view's source to the root of the chain, so the
-        // offset a view records is already measured from there.
+        // GGML measures every view of a chain from the chain's root, but the
+        // view's operand is the view it was made from: its own part is the
+        // difference, read in that operand's coordinates.
         std::optional<int64_t> byteOffset = getStorageOffset(pending);
         if (!byteOffset)
           return std::nullopt;
-        std::optional<Expr> where = viewOrigin(pending, *byteOffset);
+        Value source = getStorageSource(pending);
+        const int64_t sourceOffset = source.getDefiningOp<ViewOp>()
+                                         ? getStorageOffset(source).value_or(-1)
+                                         : getStorageOffset(source).value_or(0);
+        if (sourceOffset < 0 || sourceOffset > *byteOffset)
+          return std::nullopt;
+        std::optional<Expr> where =
+            viewOrigin(pending, *byteOffset - sourceOffset);
         if (!where)
           return std::nullopt;
         own = *where;
