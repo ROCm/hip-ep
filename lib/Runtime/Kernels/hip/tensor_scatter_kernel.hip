@@ -26,36 +26,39 @@ template <typename T>
 __global__ void tensor_scatter_kernel(T *__restrict__ present,
                                       const T *__restrict__ update,
                                       const int64_t *__restrict__ write_indices,
-                                      int64_t outer, int64_t max_seq,
+                                      int64_t batch, int64_t outer,
+                                      int64_t max_seq,
                                       int64_t seq, int64_t row_units,
                                       int circular, int *device_error_flag) {
   const int64_t per_batch = outer * seq * row_units;
-  const int64_t b = blockIdx.y;
-  int64_t start = write_indices ? write_indices[b] : 0;
-  // Reduced before adding t, so a start near INT64_MAX cannot overflow.
-  if (circular)
-    start = ((start % max_seq) + max_seq) % max_seq;
-  for (int64_t u = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-       u < per_batch; u += static_cast<int64_t>(gridDim.x) * blockDim.x) {
-    const int64_t col = u % row_units;
-    const int64_t r = u / row_units;
-    const int64_t t = r % seq;
-    const int64_t o = r / seq;
-    int64_t row;
-    if (circular) {
-      // start < max_seq and t < seq <= max_seq.
-      row = start + t;
-      if (row >= max_seq)
-        row -= max_seq;
-    } else if (start < 0 || start >= max_seq || t >= max_seq - start) {
-      if (device_error_flag)
-        *device_error_flag = -1;
-      continue;
-    } else {
-      row = start + t;
+  for (int64_t b = blockIdx.y; b < batch; b += gridDim.y) {
+    int64_t start = write_indices ? write_indices[b] : 0;
+    // Reduced before adding t, so a start near INT64_MAX cannot overflow.
+    if (circular)
+      start = ((start % max_seq) + max_seq) % max_seq;
+    for (int64_t u =
+             static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         u < per_batch; u += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+      const int64_t col = u % row_units;
+      const int64_t r = u / row_units;
+      const int64_t t = r % seq;
+      const int64_t o = r / seq;
+      int64_t row;
+      if (circular) {
+        // start < max_seq and t < seq <= max_seq.
+        row = start + t;
+        if (row >= max_seq)
+          row -= max_seq;
+      } else if (start < 0 || start >= max_seq || t >= max_seq - start) {
+        if (device_error_flag)
+          *device_error_flag = -1;
+        continue;
+      } else {
+        row = start + t;
+      }
+      present[((b * outer + o) * max_seq + row) * row_units + col] =
+          update[((b * outer + o) * seq + t) * row_units + col];
     }
-    present[((b * outer + o) * max_seq + row) * row_units + col] =
-        update[((b * outer + o) * seq + t) * row_units + col];
   }
 }
 
@@ -70,12 +73,15 @@ int launch(hipStream_t s, void *present, const void *update,
   int64_t grid_x = (per_batch + block - 1) / block;
   if (grid_x > 4096)
     grid_x = 4096;
+  // Grid y is limited to 65535; the kernel strides over larger batches.
+  const int64_t grid_y = batch < 65535 ? batch : 65535;
   hipLaunchKernelGGL(tensor_scatter_kernel<T>,
                      dim3(static_cast<unsigned>(grid_x),
-                          static_cast<unsigned>(batch)),
+                          static_cast<unsigned>(grid_y)),
                      dim3(block), 0, s, static_cast<T *>(present),
-                     static_cast<const T *>(update), write_indices, outer,
-                     max_seq, seq, row_units, circular, device_error_flag);
+                     static_cast<const T *>(update), write_indices, batch,
+                     outer, max_seq, seq, row_units, circular,
+                     device_error_flag);
   return hipGetLastError() == hipSuccess ? 0 : -1;
 }
 
@@ -89,7 +95,7 @@ extern "C" int hip_tensor_scatter(void *stream, void *present,
                                   int *device_error_flag) {
   if (batch <= 0 || outer <= 0 || seq <= 0 || row_bytes <= 0)
     return 0;
-  if (!present || !update || max_seq <= 0 || seq > max_seq || batch > 65535)
+  if (!present || !update || max_seq <= 0 || seq > max_seq)
     return -1;
   hipStream_t s = static_cast<hipStream_t>(stream);
   (void)hipGetLastError();

@@ -124,6 +124,19 @@ class TestTensorScatter:
         actual, expected = model_runner.run_sample(model, [past, update])
         compare_outputs(actual, expected, atol=0)
 
+    def test_batch_above_grid_limit(self, model_runner):
+        """A batch above the 65535-block grid limit is strided over by the
+        kernel instead of failing the run."""
+        batch = 70000
+        cache_shape, update_shape = [batch, 3, 2], [batch, 1, 2]
+        model = _make_model(cache_shape, update_shape, np.float16, True, axis=1)
+        rng = np.random.default_rng(623)
+        past = rng.standard_normal(cache_shape).astype(np.float16)
+        update = rng.standard_normal(update_shape).astype(np.float16)
+        write_indices = rng.integers(0, 3, batch, dtype=np.int64)
+        actual, expected = model_runner.run_sample(model, [past, update, write_indices])
+        compare_outputs(actual, expected, atol=0)
+
     def test_shared_past_present(self, model_runner, tmp_path):
         """One GPU buffer bound as past and present, updated step by step.
 
