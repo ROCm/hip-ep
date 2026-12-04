@@ -142,10 +142,8 @@ int wrap_skip_layer_norm(RuntimeState *state, void *input, void *skip,
       },
       state);
 
-  // The generated graph drops this return value, so a nonzero status also
-  // goes to the device error flag, which inference_compute reads after the
-  // stream sync. Otherwise a rejected call leaves the output unwritten and
-  // the inference reports success.
+  // A nonzero status also goes to the device error flag for compatibility
+  // with older artifacts.
   auto finish = [&](int status) {
     if (status != 0)
       hipdnn_ep_state_set_error_flag(state, status);

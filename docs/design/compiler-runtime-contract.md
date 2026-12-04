@@ -307,7 +307,9 @@ exits the current graph body and travels through any control-flow callback
 and then through `main_graph` and `inference_compute`. The first status is
 preserved even if stream synchronization also fails. The EP reports failure
 without publishing or copying graph outputs. Runtime wrappers should return
-status codes rather than throw through generated code.
+status codes rather than throw through generated code. Other runtime calls,
+including void-declared calls and pointer-returning allocations, are not
+checked by this mechanism.
 
 The failure path stops submitting graph operations; it does not cancel work
 already queued on the GPU. It drains that work before returning input buffers

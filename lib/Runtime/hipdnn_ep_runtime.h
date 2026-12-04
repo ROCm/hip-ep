@@ -452,7 +452,8 @@ bool hipdnn_ep_op_states_alloc(RuntimeState *state, int64_t n);
 // after the graph by inference_compute). Intended for operators that detect
 // runtime-invalid inputs (e.g. Range delta==0, ArgMax of an empty axis) and
 // need to propagate an error code back through main_graph. Generated graphs
-// discard most wrap_* statuses, so a nonzero status must also be stored here.
+// now handle wrap_* return values; host wrappers keep setting this flag so
+// artifacts compiled before that change still report failures.
 void *hipdnn_ep_state_get_error_flag_device_ptr(RuntimeState *state);
 int hipdnn_ep_state_reset_error_flag(RuntimeState *state);
 int hipdnn_ep_state_set_error_flag(RuntimeState *state, int code);

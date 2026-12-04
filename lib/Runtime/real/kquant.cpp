@@ -19,9 +19,8 @@
 #include <cstdio>
 #include <limits>
 
-// A failed call's status is also left in the state's error flag: generated
-// graphs do not read a wrapper's return value, and inference_compute returns
-// the flag (hipdnn_ep_state_set_error_flag).
+// A failed call's status is also left in the state's error flag
+// (hipdnn_ep_state_set_error_flag) for compatibility with older artifacts.
 static int flagFailure(RuntimeState *state, int status) {
   if (status != 0)
     hipdnn_ep_state_set_error_flag(state, status);
