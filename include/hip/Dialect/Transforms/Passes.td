@@ -1414,4 +1414,26 @@ def FoldSliceIntoConvPass
   let dependentDialects = ["mlir::tensor::TensorDialect"];
 }
 
+def RecognizePermutationPass
+    : Pass<"hip-recognize-permutation", "mlir::func::FuncOp"> {
+  let summary = "Replace data movement that only permutes one tensor by one "
+                "transpose";
+  let description = [{
+    Takes each group of static tensor.extract_slice, tensor.insert_slice,
+    tensor.expand_shape, tensor.collapse_shape, hip.transpose and hip.concat
+    ops that end in one op and read one tensor, each op read only by ops of
+    the group (an insert_slice may also write into a tensor.empty). It follows
+    at compile time which element of that tensor each result element is.
+    When the result is the tensor reshaped and its axes permuted, the group
+    is replaced by reshapes around at most one hip.transpose: a split into
+    equal pieces that are stacked on a new axis and transposed, as exporters
+    write a layout change, becomes one transpose.
+
+    The group is replaced when it copies at least twice, or copies once and
+    the result is a plain reshape. Tensors are limited to 2^24 elements and a
+    group to 256 ops, since the group is followed element by element.
+  }];
+  let dependentDialects = ["mlir::tensor::TensorDialect"];
+}
+
 #endif // HIP_PASSES
