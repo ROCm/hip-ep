@@ -440,4 +440,3 @@ LogicalResult StridedGatherOp::verify() {
     return emitOpError("requires elements of 1, 2, 4 or 8 bytes");
   return success();
 }
-
