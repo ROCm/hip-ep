@@ -31,6 +31,7 @@
 // CHECK-LABEL: llvm.func @inference_init(
 // CHECK-SAME:  %[[OUT:[^:]+]]: !llvm.ptr, %[[FS:[^:]+]]: !llvm.ptr, %[[CFG:[^:]+]]: !llvm.ptr) -> i32
 // CHECK:   llvm.call @hipdnn_ep_state_init_with_fs(%[[OUT]], %[[FS]], %{{.*}}, %{{.*}}, %[[CFG]])
+// CHECK:   llvm.call @hipdnn_ep_log_device_memory
 
 // --- inference_compute stages inputs and calls main_graph (2-arg ABI) ---
 // CHECK-LABEL: llvm.func @inference_compute
