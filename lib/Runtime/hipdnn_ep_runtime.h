@@ -1053,6 +1053,8 @@ int wrap_group_query_attention_ring_f16(
 //   seq_len_kv      = key.shape[1] when key is provided else 0
 //                     (self-attention: == seq_len_q at runtime)
 //   v_hidden        = value.shape[2] when value is provided else 0
+//   key_padding_mask_rank / _dim0 = mask rank and shape[0]; 0 / 0 when the
+//                     mask is absent, rank -1 when it is not int32
 int wrap_multi_head_attention(
     RuntimeState *state,
     int op_state_slot, // per-instance op-state slot (GEMM descriptor cache)
@@ -1065,11 +1067,13 @@ int wrap_multi_head_attention(
     // Attributes (4)
     int64_t num_heads, float mask_filter_value, float scale,
     int64_t unidirectional,
-    // Shape info (8: batch, seq_q, seq_kv, query_hidden, v_hidden, head_size,
-    //              query_rank, element_size_bytes)
+    // Shape info (10: batch, seq_q, seq_kv, query_hidden, v_hidden, head_size,
+    //               query_rank, element_size_bytes, key_padding_mask rank and
+    //               dim 0)
     int64_t batch_size, int64_t seq_len_q, int64_t seq_len_kv,
     int64_t query_hidden, int64_t v_hidden, int64_t head_size,
-    int64_t query_rank, int64_t element_size_bytes);
+    int64_t query_rank, int64_t element_size_bytes,
+    int64_t key_padding_mask_rank, int64_t key_padding_mask_dim0);
 
 // PagedAttention (com.microsoft), fp16 only. The caches are updated in
 // key_cache_out / value_cache_out. An output that is the input buffer is

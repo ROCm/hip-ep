@@ -714,10 +714,11 @@ int wrap_multi_head_attention(
     // Attributes (4)
     int64_t num_heads, float mask_filter_value, float scale,
     int64_t unidirectional,
-    // Shape info (8)
+    // Shape info (10)
     int64_t batch_size, int64_t seq_len_q, int64_t seq_len_kv,
     int64_t query_hidden, int64_t v_hidden, int64_t head_size,
-    int64_t query_rank, int64_t element_size_bytes) {
+    int64_t query_rank, int64_t element_size_bytes,
+    int64_t key_padding_mask_rank, int64_t key_padding_mask_dim0) {
   if (!state) {
     fprintf(stderr, "Invalid state in wrap_multi_head_attention\n");
     return -1;
@@ -725,7 +726,6 @@ int wrap_multi_head_attention(
   (void)op_state_slot;
 
   (void)query;
-  (void)bias;
   (void)key_padding_mask;
   (void)attention_bias;
   (void)past_key;
@@ -748,9 +748,13 @@ int wrap_multi_head_attention(
              (long long)batch_size, (long long)seq_len_q,
              (long long)seq_len_kv);
   MOCK_PRINT("[MOCK]   query_hidden=%lld, v_hidden=%lld, head_size=%lld, "
-             "query_rank=%lld, elem_size=%lld)\n",
+             "query_rank=%lld, elem_size=%lld,\n",
              (long long)query_hidden, (long long)v_hidden, (long long)head_size,
              (long long)query_rank, (long long)element_size_bytes);
+  MOCK_PRINT("[MOCK]   bias=%s, key_padding_mask_rank=%lld, "
+             "key_padding_mask_dim0=%lld)\n",
+             bias ? "yes" : "null", (long long)key_padding_mask_rank,
+             (long long)key_padding_mask_dim0);
 
   return 0;
 }

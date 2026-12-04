@@ -75,3 +75,33 @@ module {
 // CHECK: llvm.extractvalue {{.*}}[3, 2]
 // CHECK: llvm.call @wrap_multi_head_attention
 // CHECK-SAME: -> i32
+
+// =============================================================================
+// bias + 1-D key_padding_mask ([B] valid key lengths). The call carries two
+// trailing i64 args, the mask rank and mask dim 0 (the batch size).
+// =============================================================================
+module {
+  func.func @test_multi_head_attention_bias_padding_mask(
+      %ctx: !hip.context,
+      %query: memref<2x16x768xf16, 1>,
+      %key: memref<2x16x768xf16, 1>,
+      %value: memref<2x16x768xf16, 1>,
+      %bias: memref<2304xf16, 1>,
+      %mask: memref<2xi32, 1>,
+      %output: memref<2x16x768xf16, 1>) {
+    hip.multi_head_attention(%ctx)
+        ins(%query, %key, %value, %bias, %mask :
+            memref<2x16x768xf16, 1>, memref<2x16x768xf16, 1>,
+            memref<2x16x768xf16, 1>, memref<2304xf16, 1>, memref<2xi32, 1>)
+        outs(%output : memref<2x16x768xf16, 1>)
+        {num_heads = 12 : i64,
+         mask_filter_value = -3.40282347E+38 : f32,
+         scale = 0.000000e+00 : f32,
+         unidirectional = 0 : i64}
+    return
+  }
+}
+
+// CHECK-LABEL: llvm.func @test_multi_head_attention_bias_padding_mask
+// CHECK: llvm.call @wrap_multi_head_attention
+// CHECK-SAME: f32, f32, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) -> i32
