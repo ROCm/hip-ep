@@ -2345,6 +2345,11 @@ int wrap_tanh(RuntimeState *state, void *input, void *output,
 int hip_softmax_typed(RuntimeState *state, const void *input, void *output,
                       int64_t rows, int64_t cols, int64_t data_type);
 
+// Log softmax over the last axis, x - max - log(sum(exp(x - max))): the same
+// contract and types as hip_softmax_typed.
+int hip_log_softmax_typed(RuntimeState *state, const void *input, void *output,
+                          int64_t rows, int64_t cols, int64_t data_type);
+
 int wrap_log(RuntimeState *state, void *input, void *output,
              int64_t num_elements, int64_t data_type);
 

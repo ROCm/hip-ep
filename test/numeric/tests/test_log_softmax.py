@@ -5,10 +5,12 @@
 
 """LogSoftmax over the last axis.
 
-The conversion decomposes it to x - max - log(sum(exp(x - max)))
-(lib/Conversion/OnnxToHip/LogSoftmaxConversion.cpp). The wide-range inputs
-have elements far below the row maximum, where Log(Softmax(x)) would return
--inf in f16.
+The conversion makes it a log softmax kernel, x - max - log(sum(exp(x - max)))
+(lib/Conversion/OnnxToHip/LogSoftmaxConversion.cpp), and Log(Softmax(x))
+the same kernel. The wide-range inputs have elements far below the row
+maximum, where Log(Softmax(x)) would return -inf in f16. The shapes take each
+of the kernel's launch shapes: rows of one wave (64 / 128 / 256 lanes'
+worth), short masked rows, rows held in registers and very long rows.
 """
 
 from __future__ import annotations
@@ -91,3 +93,49 @@ class TestLogSoftmax:
         x = _RNG.uniform(-1.0, 1.0, shape).astype(np.float16)
         x[:, 7] = 40.0
         _run(model_runner, np.float16, shape, -1, x)
+
+
+def _log_of_softmax(dtype, shape):
+    tp = np_to_onnx_type(dtype)
+    return make_model_from_nodes(
+        [
+            helper.make_node("Softmax", ["x"], ["p"], axis=-1),
+            helper.make_node("Log", ["p"], ["y"]),
+        ],
+        [helper.make_tensor_value_info("x", tp, shape)],
+        [helper.make_tensor_value_info("y", tp, shape)],
+        opset=13,
+    )
+
+
+class TestLogOfSoftmax:
+    """Log(Softmax(x)) runs as the log softmax kernel. The inputs keep every
+    probability representable, where the two are the same value."""
+
+    @pytest.mark.parametrize("dtype", [np.float32, np.float16])
+    @pytest.mark.parametrize(
+        "shape",
+        [[8, 32], [8, 256], [3, 80], [4, 5000], [2, 40000]],
+        ids=["short", "one_wave", "masked", "block", "general"],
+    )
+    def test_log_of_softmax(self, model_runner, dtype, shape):
+        x = _RNG.uniform(-3.0, 3.0, shape).astype(dtype)
+        ref = _reference(dtype, shape, -1) if dtype != np.float32 else None
+        actual, expected = model_runner.run_sample(
+            _log_of_softmax(dtype, shape), [x], reference_model=ref
+        )
+        compare_outputs(actual, expected, atol=_TOL[dtype], rtol=_TOL[dtype])
+
+    def test_far_below_max_is_finite(self, model_runner):
+        """A logit 40 below the maximum: Log(Softmax) of an f16 tensor would
+        be -inf there; the kernel gives the finite log-probability."""
+        shape = [2, 64]
+        x = _RNG.uniform(-1.0, 1.0, shape).astype(np.float16)
+        x[:, 3] = -40.0
+        actual, expected = model_runner.run_sample(
+            _log_of_softmax(np.float16, shape),
+            [x],
+            reference_model=_reference(np.float16, shape, -1),
+        )
+        assert np.isfinite(actual[0]).all()
+        compare_outputs(actual, expected, atol=_TOL[np.float16], rtol=_TOL[np.float16])
