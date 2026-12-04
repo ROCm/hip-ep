@@ -134,8 +134,7 @@ bool isKept(Value value) {
   auto argument = dyn_cast_or_null<BlockArgument>(getStorageRoot(value));
   if (!argument)
     return false;
-  auto function =
-      dyn_cast<func::FuncOp>(argument.getOwner()->getParentOp());
+  auto function = dyn_cast<func::FuncOp>(argument.getOwner()->getParentOp());
   auto kind = function ? function.getArgAttrOfType<StringAttr>(
                              argument.getArgNumber(), "ggml.io_kind")
                        : StringAttr();
@@ -912,15 +911,13 @@ void Symbolizer::adoptStepTokens() {
     // The step's tokens: the input's extent the source's grows with, one
     // only.
     SmallVector<StringRef, 1> tokens;
-    for (const auto &[name, coefficient] :
-         solver->resolve(states.extent).terms)
+    for (const auto &[name, coefficient] : solver->resolve(states.extent).terms)
       if (llvm::is_contained(inputs, name) &&
           solver->valueOf(name) == states.captured &&
           !llvm::is_contained(tokens, name))
         tokens.push_back(name);
-    if (tokens.size() != 1 ||
-        failed(equate(states.op, {Product{count}},
-                      {Product{symbol(tokens.front())}})))
+    if (tokens.size() != 1 || failed(equate(states.op, {Product{count}},
+                                            {Product{symbol(tokens.front())}})))
       continue;
     if (states.start)
       (void)equate(states.op, {Product{states.start->first}},
@@ -1289,8 +1286,8 @@ Symbolizer::walkAlong(Operation *op, const Derived &source,
       for (const auto &[member, start] : starts)
         if (member == a.target && !local.hasFailure())
           states.start = std::make_pair(
-              start, local.add(attention, constant(coordinate[member] -
-                                                   at(attention))));
+              start, local.add(attention,
+                               constant(coordinate[member] - at(attention))));
     }
     stepStates.push_back(std::move(states));
   }
