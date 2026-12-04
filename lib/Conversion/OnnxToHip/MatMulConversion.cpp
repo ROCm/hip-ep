@@ -9,7 +9,7 @@ namespace mlir {
 namespace hip {
 namespace {
 
-/// onnx.MatMul -> hip.hipblaslt.matmul
+/// onnx.MatMul -> hip.matmul (custom dense GEMM).
 struct MatMulToHip : public mlir::RewritePattern {
   MatMulToHip(mlir::MLIRContext *ctx)
       : RewritePattern("onnx.MatMul", /*benefit=*/1, ctx) {}
