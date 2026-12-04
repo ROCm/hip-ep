@@ -191,6 +191,65 @@ struct GatedDeltaNetToHip final : OpRewritePattern<ggml::GatedDeltaNetOp> {
   }
 };
 
+/// GGML's SSM_SCAN with one decay a head and one state snapshot (Mamba-2
+/// without speculative decoding's rollback): hip.ssm_scan into the packed
+/// row, the outputs and then each sequence's final state.
+struct SsmScanToHip final : OpRewritePattern<ggml::SsmScanOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(ggml::SsmScanOp op,
+                                PatternRewriter &rewriter) const override {
+    auto stateType = cast<RankedTensorType>(op.getState().getType());
+    auto xType = cast<RankedTensorType>(op.getX().getType());
+    auto aType = cast<RankedTensorType>(op.getA().getType());
+    auto resultType = cast<RankedTensorType>(op.getResult().getType());
+    const int64_t heads = xType.getDimSize(2);
+    const int64_t width = xType.getDimSize(3);
+    const int64_t stateWidth = stateType.getDimSize(3);
+    if (aType.getDimSize(3) != 1 || op.getStateSnapshotCount() != 1 ||
+        ShapedType::isDynamic(heads) || ShapedType::isDynamic(width) ||
+        ShapedType::isDynamic(stateWidth))
+      return op.emitOpError("HIP lowering takes one decay a head, one state "
+                            "snapshot and static heads and widths");
+    FailureOr<Value> context = getHipContext(op, rewriter);
+    if (failed(context))
+      return failure();
+    const Location loc = op.getLoc();
+    SmallVector<Value> dynamicSizes;
+    if (resultType.isDynamicDim(3)) {
+      const auto extent = [&](int64_t dimension) -> Value {
+        if (!xType.isDynamicDim(dimension))
+          return arith::ConstantIndexOp::create(rewriter, loc,
+                                                xType.getDimSize(dimension));
+        return tensor::DimOp::create(rewriter, loc, op.getX(), dimension);
+      };
+      // B * T * H * D outputs, then B * H * D * S state values.
+      Value sequences = extent(0);
+      Value outputs = arith::MulIOp::create(
+          rewriter, loc,
+          arith::MulIOp::create(rewriter, loc, sequences, extent(1)),
+          arith::ConstantIndexOp::create(rewriter, loc, heads * width));
+      Value states =
+          arith::MulIOp::create(rewriter, loc, sequences,
+                                arith::ConstantIndexOp::create(
+                                    rewriter, loc, heads * width * stateWidth));
+      dynamicSizes.push_back(
+          arith::AddIOp::create(rewriter, loc, outputs, states));
+    }
+    Value init =
+        tensor::EmptyOp::create(rewriter, loc, resultType.getShape(),
+                                resultType.getElementType(), dynamicSizes);
+    auto lowered =
+        hip::SsmScanOp::create(rewriter, loc, TypeRange{resultType}, *context,
+                               op.getState(), op.getX(), op.getDt(), op.getA(),
+                               op.getB(), op.getC(), op.getIds(), init);
+    copyGgmlResultProvenanceAttrs(op, lowered);
+    lowered->setAttr("ggml.contiguous", rewriter.getBoolAttr(true));
+    rewriter.replaceOp(op, lowered.getResultTensors());
+    return success();
+  }
+};
+
 /// Whether `attribute` is the shape expression `scale * of`.
 static bool isScaledShapeExpr(Attribute attribute, Attribute of,
                               int64_t scale) {
@@ -428,8 +487,8 @@ struct GatedDeltaNetIntoCache final : OpRewritePattern<ggml::GatedDeltaNetOp> {
 } // namespace
 
 void populateGgmlRecurrentConversionPatterns(RewritePatternSet &patterns) {
-  patterns.add<SsmConvToHip, GatedDeltaNetToHip, GatedDeltaNetIntoCache>(
-      patterns.getContext());
+  patterns.add<SsmConvToHip, GatedDeltaNetToHip, GatedDeltaNetIntoCache,
+               SsmScanToHip>(patterns.getContext());
 }
 
 } // namespace mlir::hip
