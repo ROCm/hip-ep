@@ -58,6 +58,7 @@ int dispatch_dtype(int dtype, F&& f) {
   case HIP_DTYPE_INT16:    return f(TypeTag<int16_t>{});
   case HIP_DTYPE_INT8:     return f(TypeTag<int8_t>{});
   case HIP_DTYPE_UINT8:    return f(TypeTag<uint8_t>{});
+  case HIP_DTYPE_BOOL:     return f(TypeTag<uint8_t>{});
   default:                 return -1;
   }
 }
@@ -210,6 +211,20 @@ __global__ void cast_via_float_kernel(
   int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (idx < num_elements) {
     output[idx] = CastIO<Dst>::store(CastIO<Src>::load(input[idx]));
+  }
+}
+
+template <typename Src>
+__global__ void cast_to_bool_kernel(
+    const Src* __restrict__ input,
+    uint8_t* __restrict__ output,
+    int64_t num_elements) {
+  int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx < num_elements) {
+    if constexpr (std::is_same_v<Src, double>)
+      output[idx] = input[idx] != 0.0;
+    else
+      output[idx] = CastIO<Src>::load(input[idx]) != 0.0f;
   }
 }
 
@@ -480,6 +495,26 @@ extern "C" int hip_cast(
                        dim3(grid_size), dim3(kBlockSize), 0, hip_stream,
                        static_cast<const __half*>(input),
                        static_cast<uint8_t*>(output), num_elements);
+  } else if (output_dtype == HIP_DTYPE_BOOL) {
+    auto launch_to_bool = [&](auto src) {
+      using Src = typename decltype(src)::type;
+      hipLaunchKernelGGL(HIP_KERNEL_NAME(cast_to_bool_kernel<Src>),
+                         dim3(grid_size), dim3(kBlockSize), 0, hip_stream,
+                         static_cast<const Src*>(input),
+                         static_cast<uint8_t*>(output), num_elements);
+      return 0;
+    };
+    // uint16 is a bool source only: dispatch_dtype also serves the bf16 path,
+    // which has no uint16 conversion.
+    int status = input_dtype == HIP_DTYPE_UINT16
+                     ? launch_to_bool(TypeTag<uint16_t>{})
+                     : dispatch_dtype(input_dtype, launch_to_bool);
+    if (status < 0) {
+      fprintf(stderr,
+              "[custom_kernels] hip_cast: unsupported bool source dtype=%d\n",
+              input_dtype);
+      return -1;
+    }
   } else if (input_dtype == HIP_DTYPE_INT8 && output_dtype == HIP_DTYPE_INT16) {
     hipLaunchKernelGGL(HIP_KERNEL_NAME(cast_int_to_int_kernel<int8_t, int16_t>),
                        dim3(grid_size), dim3(kBlockSize), 0, hip_stream,
