@@ -71,9 +71,28 @@ capacity. An independent frozen old-reader oracle is compared with the new C++
 reader on original points, saved query inventories, interval endpoints/interiors,
 nearest ties, validator rejection, fallbacks, misses and deterministic held-out
 queries for all six actual tables. Metadata and each category's point sequence
-are compared separately. Native ordinary-lookup tests follow the active GS64
-job's terminal/resource reconciliation, with actual source/build/runtime/input
-bindings. Storage reorganization requires no new ranking sweep.
+are compared separately. This storage conversion is validated on the CPU
+against the latest qualified measured table. Original native source, build,
+runtime and lookup evidence remains the provenance for unchanged kernels and
+config assignments; the format change requires no additional GPU ranking,
+ordinary-lookup, stability or performance batch.
+
+## Final qualified-table validation
+
+After integrating the qualified GS64 update, gfx1151 retains all 7,525
+logical points, 168 config entries and 28 full categories while sharing 1,919
+numeric shapes. Its FlatBuffer is 49,168 bytes instead of 123,456 bytes
+(60.17% smaller); readable JSON is 359,143 bytes instead of
+1,697,914 bytes (78.85% smaller). These are serialized-file
+measurements, with no heap-memory or execution-time claim.
+
+All six converted tables preserve 20,617 logical points. The independent old
+reader and new production reader agree on 119,152 table/request pairs under
+five validator modes (595,760 comparisons), including original requests,
+interval boundaries, nearest probes, fallback/miss and legal rejection. The
+owning runtime/invariant suites, real FlatBuffers round trips, malformed and
+capacity fixtures, and synthetic rank-tool round trips also pass. No additional
+GPU batch was run for this storage conversion.
 
 ## Related Documents
 
