@@ -86,8 +86,10 @@ head widths 40 to 128 and 256, on llama.cpp's tile kernel), the views (`VIEW`,
 and their biases' `ADD_ID`, `PAD` (zeros; llama.cpp's backend sampling
 pads the logits by a row) and `REPEAT`; and hybrid models' recurrent layers
 (Qwen3.5/3.6): `SSM_CONV`, `GATED_DELTA_NET` (a gate per value head), `UNARY`
-(SiLU, sigmoid, softplus, exp, neg, tanh, abs), `CONT`, `CPY`, `FILL`,
-`CONCAT` and `ARANGE`, their states updated in place. Several sequences are
+(SiLU, sigmoid, softplus, exp, neg, tanh, abs, sign, ReLU, GELU, floor,
+ceil), `CONT`, `CPY`, `FILL`, `CONCAT` and `ARANGE`, their states updated in
+place; and `SQR`, `SQRT`, `LOG` and `POOL_1D` (windows that tile a row:
+attention temperature tuning, a squared ReLU). Several sequences are
 taken over one KV cache (`-kvu`); a cache of a stream per sequence is refused.
 With them it takes DFlash speculative decoding (`--spec-type draft-dflash`):
 the target's verifying step, which writes the layers' inputs the draft reads

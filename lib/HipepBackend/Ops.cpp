@@ -77,6 +77,13 @@ const std::set<std::string> &supportedOps() {
         "GATED_DELTA_NET",
         // A recurrent state's snapshot slots, in order (speculative decoding).
         "ARANGE",
+        // Elementwise functions GGML spells as operations of their own, and
+        // the pooling of whole rows (attention temperature tuning, a Mamba
+        // block's squared ReLU).
+        "SQR",
+        "SQRT",
+        "LOG",
+        "POOL_1D",
     };
     const char *filter = std::getenv("HIPEP_BACKEND_OPS");
     if (filter == nullptr || *filter == 0)
@@ -114,16 +121,25 @@ bool supports(const hipep_backend_split_desc &desc) {
   // Only GGML's zero padding: the circular one wraps around.
   if (op == "PAD" && node.op_params[8] != 0)
     return false;
-  // The functions hip-ep has: GGML_UNARY_OP_NEG, TANH, SIGMOID, SILU, EXP,
-  // SOFTPLUS and ABS.
   // F32 only, as the lowerings take them.
-  if ((op == "UNARY" || op == "FILL") &&
+  if ((op == "UNARY" || op == "FILL" || op == "SQR" || op == "SQRT" ||
+       op == "LOG" || op == "POOL_1D") &&
       hip::ggml::typeName(node.type).value_or("") != "f32")
     return false;
+  // The functions hip-ep has: GGML_UNARY_OP_ABS, SGN, NEG, TANH, RELU,
+  // SIGMOID, GELU, SILU, EXP, SOFTPLUS, GELU_ERF, FLOOR and CEIL.
   if (op == "UNARY") {
-    const int32_t kind = node.op_params[0];
-    if (kind != 0 && kind != 2 && kind != 4 && kind != 7 && kind != 10 &&
-        kind != 13 && kind != 15)
+    static const std::set<int32_t> kinds = {0,  1,  2,  4,  6,  7, 8,
+                                            10, 13, 15, 16, 18, 19};
+    if (kinds.count(node.op_params[0]) == 0)
+      return false;
+  }
+  // Unpadded windows that tile dimension zero (GGML_OP_POOL_MAX or _AVG,
+  // kernel, stride, padding).
+  if (op == "POOL_1D" && node.src[0] >= 0) {
+    const int32_t kernel = node.op_params[1];
+    if (kernel <= 0 || node.op_params[2] != kernel || node.op_params[3] != 0 ||
+        tensorAt(desc, static_cast<size_t>(node.src[0])).ne[0] % kernel != 0)
       return false;
   }
   // F32 and F16 copies between them, and F32 to I32 and back (ggml_cast).
