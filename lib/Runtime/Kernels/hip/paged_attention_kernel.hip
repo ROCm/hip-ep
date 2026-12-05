@@ -82,6 +82,11 @@ int layout(const hip_paged_attention_f16_desc &d, Layout &l, bool prepare_query 
   if (fast && d.phase == HIP_PAGED_ATTENTION_DECODE &&
       !mul(size_t(d.batch)*d.num_heads*kPagedDecodeSplits, size_t(d.head_dim+2)*sizeof(float), partial_bytes))
     return HIP_PAGED_ATTENTION_INVALID_ARGUMENT;
+  // Long-table prefill may select key-range slicing; reserve its partials.
+  const int prefill_slices = fast ? gqa_paged_prefill_slices(d, nullptr) : 1;
+  if (prefill_slices > 1 &&
+      !mul(size_t(d.tokens)*d.num_heads*size_t(prefill_slices), size_t(d.head_dim+2)*sizeof(float), partial_bytes))
+    return HIP_PAGED_ATTENTION_INVALID_ARGUMENT;
   if (!region(partial_bytes, cursor, l.partial) || !region(0, cursor, ignored))
     return HIP_PAGED_ATTENTION_INVALID_ARGUMENT;
   l.bytes = cursor;

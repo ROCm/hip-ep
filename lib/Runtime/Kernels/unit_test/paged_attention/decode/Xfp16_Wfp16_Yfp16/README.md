@@ -24,8 +24,11 @@ metadata validation, Q/new-K RoPE, append, attention and reduce. Its final geome
 is `splits=N;bkv=N;hb=N;qw=N;mt=N;nd=N`. Decode accepts explicit power-of-two
 splits from 1 through 64, or splits=0 for device-length adaptive selection; its
 other fields are zero. Prefill candidates expose the legal HB/QW/MT or HB/ND
-layouts of the shared GQA bodies, independently of physical page size. Native
-candidate enumeration and production validation govern the supported tuples.
+layouts of the shared GQA bodies, independently of physical page size. When a
+request's logical table capacity exceeds 8192 keys, HB/ND prefill layouts are
+also offered with splits=1: blocks walk 8192-key slices of the history and a
+reduce merges the slice partials held in the workspace. Native candidate
+enumeration and production validation govern the supported tuples.
 Workspace queries cover the maximum split stride. The no-config public entry
 uses the current geometry heuristic and device-length adaptive decode; the
 legacy two-int configured API still rejects explicit decode splits=0.

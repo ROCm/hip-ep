@@ -4640,7 +4640,17 @@ __device__ __forceinline__ void gqa_flash_prefill_v8x_body(
     const int num_q_tiles = int((Position(sq) + ROWS - 1) / ROWS);
     const int nqb   = PAGED ? num_q_tiles + B_count - 1 : num_q_tiles * B_count;
     const int cpg   = (Hq / G) / HB;
-    const int bid   = static_cast<int>(blockIdx.x);
+    int bid         = static_cast<int>(blockIdx.x);
+    // Page key-range slicing replicates the grid once per slice; the slice is
+    // the slowest-varying index so the blocks resident together share keys.
+    int split = 0;
+    if constexpr (PAGED) {
+        if (pg.prefill_splits > 1) {
+            const int base_grid = G * cpg * nqb;
+            split = __builtin_amdgcn_readfirstlane(bid / base_grid);
+            bid -= split * base_grid;
+        }
+    }
     const int qb    = (bid / cpg) % nqb;
     const int chunk = (bid / (cpg * nqb)) * cpg + bid % cpg;
     const int wave_id    = __builtin_amdgcn_readfirstlane(threadIdx.x / 32);
@@ -4703,6 +4713,15 @@ __device__ __forceinline__ void gqa_flash_prefill_v8x_body(
     const Position kv_max    = (skv - 1 < Position(past_len) + q_start + ROWS - 1)
                               ? (skv - 1) : (Position(past_len) + q_start + ROWS - 1);
     const int num_tiles = kv_max / BKV + 1;
+    int t_begin = 0, t_end = num_tiles;
+    if constexpr (PAGED) {
+        if (pg.prefill_splits > 1) {
+            const int split_tiles = pg.prefill_split_keys / BKV;
+            t_begin = split * split_tiles;
+            if (t_begin >= num_tiles) return;   // no visible key in this slice
+            t_end = num_tiles - t_begin < split_tiles ? num_tiles : t_begin + split_tiles;
+        }
+    }
 
     // K/V staging (KvStage) as in v6x (kGqaSplitKv: the next tile's K in
     // flight through the scores, its V through the softmax and the value
@@ -4778,17 +4797,17 @@ __device__ __forceinline__ void gqa_flash_prefill_v8x_body(
     const _Float16* K_frag_base = &K_lds[wmma_lane * K_STR + dt0 * 16];
     const _Float16* V_frag_base = &V_lds[(dt0 * 16 + wmma_lane) * VT_STR];
     Chunks pf, pv;
-    load_k(pf, 0);
-    load_v(pv, 0);
-    commit_k(pf, 0);
-    commit_v(pv, 0);
+    load_k(pf, t_begin * BKV);
+    load_v(pv, t_begin * BKV);
+    commit_k(pf, t_begin * BKV);
+    commit_v(pv, t_begin * BKV);
     __syncthreads();
-    if (num_tiles > 1) {
-        load_k(pf, BKV);
-        if constexpr (!kGqaSplitKv) load_v(pv, BKV);
+    if (t_begin + 1 < t_end) {
+        load_k(pf, (t_begin + 1) * BKV);
+        if constexpr (!kGqaSplitKv) load_v(pv, (t_begin + 1) * BKV);
     }
 
-    for (int t = 0; t < num_tiles; ++t) {
+    for (int t = t_begin; t < t_end; ++t) {
         const int kv0 = t * BKV;
 
         float8_t S_reg[S_TILES_J];
@@ -4817,7 +4836,7 @@ __device__ __forceinline__ void gqa_flash_prefill_v8x_body(
         }
         __syncthreads();
         if constexpr (kGqaSplitKv) {
-            if (t + 1 < num_tiles) {
+            if (t + 1 < t_end) {
                 commit_k(pf, kv0 + BKV);
                 load_v(pf, kv0 + BKV);
             }
@@ -4856,14 +4875,17 @@ __device__ __forceinline__ void gqa_flash_prefill_v8x_body(
             for (int e = 0; e < kAcc; ++e) rmax = fmaxf(rmax, S_reg[sj][e]);
         rmax = fmaxf(rmax, v6_swap_halves(rmax));
         const float m_new = fmaxf(m_reg, rmax * c);
-        const float corr  = __builtin_amdgcn_exp2f(m_reg - m_new);
+        // A sliced row can see no key of its slice yet; keep it at zero.
+        float m_ref = m_new;
+        if constexpr (PAGED) { if (m_new == -INFINITY) m_ref = 0.0f; }
+        const float corr  = __builtin_amdgcn_exp2f(m_reg - m_ref);
         float rsum = 0.0f;
         #pragma unroll
         for (int sj = 0; sj < S_TILES_J; ++sj) {
             _Float16 own[kAcc];
             #pragma unroll
             for (int e = 0; e < kAcc; ++e) {
-                const float p = __builtin_amdgcn_exp2f(fmaf(S_reg[sj][e], c, -m_new));
+                const float p = __builtin_amdgcn_exp2f(fmaf(S_reg[sj][e], c, -m_ref));
                 rsum += p;
                 own[e] = static_cast<_Float16>(p);
             }
@@ -4902,16 +4924,16 @@ __device__ __forceinline__ void gqa_flash_prefill_v8x_body(
             });
         __syncthreads();   // WAR: V_lds and Sp reused by the next tile
         if constexpr (kGqaSplitKv) {
-            if (t + 1 < num_tiles) {
+            if (t + 1 < t_end) {
                 commit_v(pf, kv0 + BKV);
-                if (t + 2 < num_tiles) load_k(pf, kv0 + 2 * BKV);
+                if (t + 2 < t_end) load_k(pf, kv0 + 2 * BKV);
             }
         } else {
-            if (t + 1 < num_tiles) {
+            if (t + 1 < t_end) {
                 commit_k(pf, kv0 + BKV);
                 commit_v(pv, kv0 + BKV);
                 __syncthreads();   // RAW: the next tile's K and V
-                if (t + 2 < num_tiles) {
+                if (t + 2 < t_end) {
                     load_k(pf, kv0 + 2 * BKV);
                     load_v(pv, kv0 + 2 * BKV);
                 }
@@ -4919,6 +4941,25 @@ __device__ __forceinline__ void gqa_flash_prefill_v8x_body(
         }
     }
 
+    if constexpr (PAGED) {
+        if (pg.prefill_splits > 1) {
+            // Unnormalized slice partial in the softmax's log2 units; the
+            // reduce merges the slices that can hold a visible key of the row.
+            const int q_pos = q_start + wmma_lane;
+            if (q_pos < sq) {
+                float* dst = pg.prefill_partial +
+                    ((size_t(pg.cum[batch]) + q_pos) * Hq + head_q) * size_t(pg.prefill_splits) * (D + 2) +
+                    size_t(split) * (D + 2);
+                if (g == 0 && pair == 0) { dst[0] = m_reg; dst[1] = l_reg; }
+                #pragma unroll
+                for (int tj = 0; tj < DT; ++tj)
+                    #pragma unroll
+                    for (int e = 0; e < kAcc; ++e)
+                        dst[2 + (dt0 + tj) * 16 + hipdnn_wmma_acc_row(pair, e)] = O_frag[tj][e];
+            }
+            return;
+        }
+    }
     const bool apply_sink = (head_sink != nullptr) || (smooth_softmax != 0);
     float l = l_reg;
     if (apply_sink && m_reg > -INFINITY) {
@@ -5213,7 +5254,7 @@ static inline void dispatchPrefillV8x(
                 "nd=%d hb=%d bkv=%d\n",
                 B, Hq, G, sq, skv, cfg.nd, cfg.hb, cfg.bkv);
     const int num_q_tiles = (sq + 15) / 16;
-    dim3 grid((Hq / cfg.hb) * (PAGED ? num_q_tiles+B-1 : num_q_tiles*B));
+    dim3 grid((Hq / cfg.hb) * (PAGED ? (num_q_tiles+B-1) * pg.prefill_splits : num_q_tiles*B));
     const size_t smem = size_t(D)*(cfg.bkv+8)*sizeof(_Float16)+size_t(cfg.bkv)*(D+8)*sizeof(_Float16)+size_t(cfg.hb)*cfg.nd*cfg.bkv*16*sizeof(float);
     const int layout = cfg.nd * 10 + cfg.hb;
     #define LAUNCH_V8X(BKV_, ND_, HB_)                                          \
@@ -5296,12 +5337,18 @@ class PrefillTuneBatchGate {
 // median of four complete rounds instead of its minimum. Keep every valid
 // sample, including slow ones. Nonpositive/nonfinite event durations require
 // fresh event resources, as in the native timing path; retries are bounded.
+// prune_ratio > 0 (Page only) drops candidates whose single probe exceeds that
+// multiple of the fastest probe before the median rounds, and warmup < 0 runs
+// one launch per candidate instead of the fixed warm-up. Dense callers keep
+// the defaults and therefore the original schedule.
 template <typename LaunchFn, typename NameFn>
 static int tunePrefillCandidates(hipStream_t stream, int nc, LaunchFn&& launch,
-                                 NameFn&& name, int d, int sq, int skv)
+                                 NameFn&& name, int d, int sq, int skv,
+                                 float prune_ratio = 0.0f, int warmup = 30)
 {
     if (nc <= 1) return 0;
-    constexpr int kWarmup = 30, kRounds = 4, kIters = 30;
+    constexpr int kRounds = 4, kIters = 30;
+    const int kWarmup = warmup < 0 ? nc : warmup;
     constexpr int kInvalidRetries = 2;
     constexpr float kBatchMs = 25.0f;
     for (int w = 0; w < kWarmup; ++w) launch(w % nc);
@@ -5345,15 +5392,27 @@ static int tunePrefillCandidates(hipStream_t stream, int nc, LaunchFn&& launch,
         return false;
     };
     std::vector<int> iters(nc, kIters);
+    std::vector<float> probe(nc, 0.0f);
     for (int idx = 0; idx < nc; ++idx) {
         float ms = 0.0f;
-        if (measure(idx, 1, ms))
+        if (measure(idx, 1, ms)) {
             iters[idx] = std::max(1, std::min(kIters, static_cast<int>(kBatchMs / ms)));
+            probe[idx] = ms;
+        }
+    }
+    std::vector<bool> raced(nc, true);
+    if (prune_ratio > 0.0f) {
+        float best_probe = 0.0f;
+        for (float ms : probe) if (ms > 0.0f && (best_probe == 0.0f || ms < best_probe)) best_probe = ms;
+        if (best_probe > 0.0f)
+            for (int idx = 0; idx < nc; ++idx)
+                raced[idx] = probe[idx] > 0.0f && probe[idx] <= prune_ratio * best_probe;
     }
     std::vector<std::vector<float>> samples(nc);
     for (auto& row : samples) row.reserve(kRounds);
     for (int r = 0; r < kRounds; ++r) {
         for (int idx = 0; idx < nc; ++idx) {
+            if (!raced[idx]) continue;
             launch(idx);
             float ms = 0.0f;
             if (measure(idx, iters[idx], ms)) samples[idx].push_back(ms / iters[idx]);
@@ -5378,6 +5437,8 @@ static int tunePrefillCandidates(hipStream_t stream, int nc, LaunchFn&& launch,
                     d, sq, skv, name(idx).c_str(), median_ms[idx]);
             for (size_t r = 0; r < samples[idx].size(); ++r)
                 fprintf(stderr, "%s%.9g", r ? "," : "", samples[idx][r]);
+            if (prune_ratio > 0.0f)
+                fprintf(stderr, " probe=%.9g raced=%d", probe[idx], int(raced[idx]));
             fprintf(stderr, "\n");
         }
     }
@@ -5858,6 +5919,34 @@ __global__ void __launch_bounds__(D) paged_decode_reduce(
     const float* partial, __half* o, int H, int splits, GqaPagedArgs pg) {
   gqa_flash_decode_reduce_body<D,true>(partial,o,H,nullptr,0,0,splits,pg);
 }
+// Merges the key-range slices of a sliced Page prefill (v8x). Partials are in
+// the producer's log2 softmax units. Slices beyond a row's position hold no
+// visible key and were not written; the sticky status suppresses every write.
+template <int D>
+__global__ void __launch_bounds__(D) paged_prefill_slice_reduce(
+    __half* o, int H, int B, GqaPagedArgs pg) {
+  if (*pg.status) return;
+  const int token = __builtin_amdgcn_readfirstlane(blockIdx.x);
+  const int head = __builtin_amdgcn_readfirstlane(blockIdx.y);
+  int request = 0;
+  while (request + 1 < B && pg.cum[request + 1] <= token) ++request;
+  const int64_t position = int64_t(pg.past[request]) + (token - pg.cum[request]);
+  const int used = int(min(int64_t(pg.prefill_splits), position / pg.prefill_split_keys + 1));
+  const float* base = pg.prefill_partial + (size_t(token) * H + head) * size_t(pg.prefill_splits) * (D + 2);
+  float global_m = -INFINITY;
+  for (int s = 0; s < used; ++s) global_m = fmaxf(global_m, base[size_t(s) * (D + 2)]);
+  float denominator = 0.f, value = 0.f;
+  if (global_m != -INFINITY) {
+    for (int s = 0; s < used; ++s) {
+      const float* p = base + size_t(s) * (D + 2);
+      if (p[0] == -INFINITY) continue;
+      const float w = exp2f(p[0] - global_m);
+      denominator += w * p[1];
+      value += w * p[2 + threadIdx.x];
+    }
+  }
+  o[(size_t(token) * H + head) * D + threadIdx.x] = __float2half(value / fmaxf(denominator, 1e-6f));
+}
 template <int D, int HPG>
 static void launchPagedDecode(hipStream_t stream, const hip_paged_attention_f16_desc& d,
     const void* q, float* partial, float scale, GqaPagedArgs pg, int splits) {
@@ -5905,6 +5994,9 @@ GqaPagedConfig gqa_paged_legacy(const hip_paged_attention_f16_desc& d, hip_paged
   if(d.phase==HIP_PAGED_ATTENTION_DECODE) return {c.splits,c.bkv,0,0,0,0};
   return {c.splits,c.bkv,1,d.head_dim==256?0:2,1,d.head_dim==256?2:0};
 }
+// Decode 32, D256 prefill 2 x 12 (sliced and not), D128 prefill 36 v6x + 3
+// legacy + 2 x 12 ND.
+constexpr int kPagedMaxConfigs = 64;
 static int pagedConfigs(const hip_paged_attention_f16_desc& d,GqaPagedConfig* out) {
   int n=0;
   if(d.phase==HIP_PAGED_ATTENTION_DECODE) {
@@ -5916,7 +6008,9 @@ static int pagedConfigs(const hip_paged_attention_f16_desc& d,GqaPagedConfig* ou
   } else if(d.head_dim==256) {
     PrefillV8xCfg configs[kPrefillV8xMaxCandidates];
     const int count=prefillV8xCandidates(d.head_dim,d.num_heads,d.kv_num_heads,configs);
+    const bool sliced=gqa_paged_prefill_slices(d,nullptr)>1;
     for(int i=0;i<count;++i){auto c=configs[i];out[n++]={0,c.bkv,c.hb,0,1,c.nd};}
+    if(sliced)for(int i=0;i<count;++i){auto c=configs[i];out[n++]={1,c.bkv,c.hb,0,1,c.nd};}
   } else {
     PrefillV6xCfg configs[kPrefillV6xMaxCandidates];
     const int count=prefillV6xCandidates(d.head_dim,d.num_heads,d.kv_num_heads,d.local_window_size,configs,true);
@@ -5928,6 +6022,8 @@ static int pagedConfigs(const hip_paged_attention_f16_desc& d,GqaPagedConfig* ou
       PrefillV8xCfg nd_configs[kPrefillV8xMaxCandidates];
       const int nd_count=prefillV8xCandidates(256,d.num_heads,d.kv_num_heads,nd_configs);
       for(int i=0;i<nd_count;++i){const auto c=nd_configs[i];out[n++]={0,c.bkv,c.hb,0,1,c.nd};}
+      if(gqa_paged_prefill_slices(d,nullptr)>1)
+        for(int i=0;i<nd_count;++i){const auto c=nd_configs[i];out[n++]={1,c.bkv,c.hb,0,1,c.nd};}
     }
   }
   return n;
@@ -5947,15 +6043,15 @@ GqaPagedConfig gqa_paged_default(const hip_paged_attention_f16_desc& d) {
 }
 bool gqa_paged_config_valid(const hip_paged_attention_f16_desc& d,GqaPagedConfig c) {
   if(d.phase==HIP_PAGED_ATTENTION_PREFILL&&d.head_dim==256&&d.local_window_size>0) return false;
-  GqaPagedConfig configs[48];const int n=pagedConfigs(d,configs);
+  GqaPagedConfig configs[kPagedMaxConfigs];const int n=pagedConfigs(d,configs);
   for(int i=0;i<n;++i) if(pagedEqual(c,configs[i])) return true;
   return false;
 }
 int gqa_paged_candidate_count(const hip_paged_attention_f16_desc& d) {
-  GqaPagedConfig configs[48];return pagedConfigs(d,configs);
+  GqaPagedConfig configs[kPagedMaxConfigs];return pagedConfigs(d,configs);
 }
 GqaPagedConfig gqa_paged_candidate(const hip_paged_attention_f16_desc& d,int id) {
-  GqaPagedConfig configs[48];const int n=pagedConfigs(d,configs);
+  GqaPagedConfig configs[kPagedMaxConfigs];const int n=pagedConfigs(d,configs);
   const auto def=gqa_paged_default(d);if(id==0)return def;
   int at=1;
   for(int i=0;i<n;++i)if(!pagedEqual(configs[i],def)){if(at++==id)return configs[i];}
@@ -5997,10 +6093,24 @@ int gqa_paged_attention_f16_launch(void* stream_ptr, const hip_paged_attention_f
   } else {
     const auto* Q=static_cast<const _Float16*>(q);const auto* K=static_cast<const _Float16*>(d.k_pool);
     const auto* V=static_cast<const _Float16*>(d.v_pool);auto* O=static_cast<_Float16*>(d.o);
-    if(d.head_dim==256)
-      dispatchPrefillV8x<true>({config.nd,config.hb,config.bkv},stream,Q,K,V,O,d.batch,d.num_heads,d.kv_num_heads,d.tokens,1,1,0,scale,nullptr,0,0,false,pg);
-    else if(d.head_dim==128&&config.nd>0)
-      dispatchPrefillV8x<true,128>({config.nd,config.hb,config.bkv},stream,Q,K,V,O,d.batch,d.num_heads,d.kv_num_heads,d.tokens,1,1,0,scale,nullptr,0,0,false,pg);
+    if(d.head_dim==256||(d.head_dim==128&&config.nd>0)) {
+      // splits == 1 selects key-range slicing for a long table (see
+      // gqa_paged_prefill_slices); the workspace partial region holds them.
+      GqaPagedArgs sliced=pg;
+      int slice_keys=0;
+      const int slices=config.splits==1?gqa_paged_prefill_slices(d,&slice_keys):1;
+      if(slices>1){sliced.prefill_partial=partial;sliced.prefill_splits=slices;sliced.prefill_split_keys=slice_keys;}
+      if(d.head_dim==256)
+        dispatchPrefillV8x<true>({config.nd,config.hb,config.bkv},stream,Q,K,V,O,d.batch,d.num_heads,d.kv_num_heads,d.tokens,1,1,0,scale,nullptr,0,0,false,sliced);
+      else
+        dispatchPrefillV8x<true,128>({config.nd,config.hb,config.bkv},stream,Q,K,V,O,d.batch,d.num_heads,d.kv_num_heads,d.tokens,1,1,0,scale,nullptr,0,0,false,sliced);
+      if(slices>1){
+        if(hipGetLastError()!=hipSuccess)return HIP_PAGED_ATTENTION_HIP_ERROR;
+        const dim3 grid(unsigned(d.tokens),unsigned(d.num_heads));
+        if(d.head_dim==256) paged_prefill_slice_reduce<256><<<grid,256,0,stream>>>(static_cast<__half*>(d.o),d.num_heads,d.batch,sliced);
+        else paged_prefill_slice_reduce<128><<<grid,128,0,stream>>>(static_cast<__half*>(d.o),d.num_heads,d.batch,sliced);
+      }
+    }
     else if(config.hb==1&&config.qw==2&&config.mt==1) {
 #define LEGACY_D(D_) case D_: if(config.bkv==16)launchPagedLegacy<D_,16>(stream,d,q,scale,pg);else if(config.bkv==32)launchPagedLegacy<D_,32>(stream,d,q,scale,pg);else launchPagedLegacy<D_,64>(stream,d,q,scale,pg);break
       switch(d.head_dim){LEGACY_D(64);LEGACY_D(96);LEGACY_D(128);}
@@ -6021,7 +6131,11 @@ int gqa_paged_attention_f16_tune(void* stream_ptr,const hip_paged_attention_f16_
   const auto name=[&](int id){const auto c=gqa_paged_candidate(d,id);
     return std::to_string(c.splits)+"/"+std::to_string(c.bkv)+"/"+std::to_string(c.hb)+"/"+
       std::to_string(c.qw)+"/"+std::to_string(c.mt)+"/"+std::to_string(c.nd);};
-  const int id=tunePrefillCandidates(static_cast<hipStream_t>(stream_ptr),gqa_paged_candidate_count(d),launch,name,d.head_dim,d.tokens,0);
+  // A long-context Page candidate costs up to a second per launch, and
+  // layouts that re-stream every key per query head are several times slower
+  // there. One warm-up launch per candidate, then race only the candidates
+  // whose probe is within 2x of the fastest.
+  const int id=tunePrefillCandidates(static_cast<hipStream_t>(stream_ptr),gqa_paged_candidate_count(d),launch,name,d.head_dim,d.tokens,0,2.0f,-1);
   if(launch_error||hipStreamSynchronize(static_cast<hipStream_t>(stream_ptr))!=hipSuccess)return HIP_PAGED_ATTENTION_HIP_ERROR;
   *selected=gqa_paged_candidate(d,id);
   return HIP_PAGED_ATTENTION_SUCCESS;

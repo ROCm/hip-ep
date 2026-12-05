@@ -719,7 +719,7 @@ static void run_compare(const Case& c){
       }
       Buffer q(h.q.size()*2),k(h.k.size()*2),v(h.v.size()*2),qr(h.q.size()*2),kr(h.k.size()*2),out(h.q.size()*2),keys(dense_elems*2),values(dense_elems*2),lengths(seq.size()*4),partial(size_t(A)*c.H*64*(c.D+2)*4,256);
       q.upload(h.q.data());k.upload(h.k.data());v.upload(h.v.data());keys.upload(dk.data());values.upload(dv.data());lengths.upload(seq.data());
-      Buffer common_q(h.q.size()*2),posts(post.size()*4),status(4),page_part(size_t(c.B)*c.H*64*(c.D+2)*4,256);
+      Buffer common_q(h.q.size()*2),posts(post.size()*4),status(4),page_part(std::max<size_t>(size_t(c.B)*64,size_t(std::max(h.desc.tokens,1))*size_t(gqa_paged_prefill_slices(h.desc,nullptr)))*c.H*(c.D+2)*4,256);
       int zero=0;common_q.upload(h.q_rotated.data());posts.upload(post.data());status.upload(&zero);
       const float scale=c.scale==0?1.0f/std::sqrt(float(c.D)):c.scale;
       const char* dense_pin=std::getenv("HIPDNN_UT_FLASH_CFG");

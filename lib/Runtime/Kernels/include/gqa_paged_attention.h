@@ -18,6 +18,12 @@ struct GqaPagedArgs {
   bool adaptive_decode=false;
   int decode_window=0;
   int decode_min_splits=1;
+  // Prefill key-range slicing: block group s walks keys [s*keys, (s+1)*keys)
+  // and writes unnormalized partials [T, H, splits, D+2]; a reduce merges
+  // them. One slice (the default) keeps the single-pass epilogue.
+  float* prefill_partial=nullptr;
+  int prefill_splits=1;
+  int prefill_split_keys=0;
 #if defined(__HIPCC__)
   __host__ __device__
 #endif
@@ -59,6 +65,33 @@ struct GqaPagedArgs {
 // Configurations describe final launches; native IDs never enter the ABI.
 using GqaPagedConfig = hip_paged_attention_f16_config_v2;
 constexpr int kPagedDecodeSplits = 64;
+// A long-context prefill chunk streams every earlier key once per block. Cut
+// the key range into slices whose K/V working set (all KV heads) stays within
+// the last-level cache, so the blocks running together re-read cached keys
+// instead of DRAM. Slices follow the request's logical table capacity, which
+// bounds every valid length without a metadata readback; prefill configs with
+// splits == 1 select slicing. The partial buffer is capped like other Page
+// scratch; a longer table then uses proportionally longer slices.
+constexpr int kPagedPrefillSliceKeys = 8192;
+constexpr size_t kPagedPrefillPartialBudget = size_t(512) << 20;
+inline int gqa_paged_prefill_slices(const hip_paged_attention_f16_desc &d, int *slice_keys) {
+  if (slice_keys) *slice_keys = 0;
+  if (d.phase != HIP_PAGED_ATTENTION_PREFILL || d.tokens <= 0 || d.local_window_size > 0) return 1;
+  if (d.head_dim != 256 && d.head_dim != 128) return 1;
+  const int64_t capacity = int64_t(d.table_columns) * d.page_size;
+  const uint64_t per_split = uint64_t(d.tokens) * uint64_t(d.num_heads) * uint64_t(d.head_dim + 2) * sizeof(float);
+  if (capacity <= kPagedPrefillSliceKeys || !per_split) return 1;
+  const int64_t budget = int64_t(kPagedPrefillPartialBudget / per_split);
+  if (budget < 2) return 1;
+  int64_t keys = kPagedPrefillSliceKeys;
+  int64_t splits = (capacity + keys - 1) / keys;
+  if (splits > budget) keys = (capacity + budget - 1) / budget;
+  keys = (keys + 31) / 32 * 32;  // whole BKV 16/32 tiles
+  splits = (capacity + keys - 1) / keys;
+  if (splits <= 1 || splits > budget || keys > INT32_MAX) return 1;
+  if (slice_keys) *slice_keys = int(keys);
+  return int(splits);
+}
 // Geometry covered by the shared optimized attention math. Other upstream
 // Page geometries use the retained generic kernel inside the Page entry.
 inline bool gqa_paged_fast_geometry(const hip_paged_attention_f16_desc &d) {
