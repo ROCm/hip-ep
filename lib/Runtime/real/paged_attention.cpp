@@ -3,16 +3,20 @@
  * Licensed under the MIT License.
  */
 
+#include "../debug_log.h"
 #include "../hipdnn_ep_runtime.h"
+#include "../op_profile.h"
 #include "hip_custom_kernels.h"
-#include "runtime_state_internal.h"
-
-#include <hip/hip_runtime.h>
+#include <cstdlib>
+#include <cstring>
 
 #include <atomic>
+#include <climits>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <initializer_list>
+#include <limits>
 
 namespace {
 
@@ -28,7 +32,8 @@ int resolve_cache_target(hipStream_t stream, void *cache, void *cache_out,
     return 0;
   const uintptr_t src = reinterpret_cast<uintptr_t>(cache);
   const uintptr_t dst = reinterpret_cast<uintptr_t>(cache_out);
-  if (src < dst + bytes && dst < src + bytes)
+  if (!cache || !cache_out || bytes > UINTPTR_MAX - src ||
+      bytes > UINTPTR_MAX - dst || (src < dst + bytes && dst < src + bytes))
     return -1;
   // std::call_once is avoided: this file is also compiled to bitcode that the
   // JIT links without the C++ runtime library.
@@ -38,9 +43,8 @@ int resolve_cache_target(hipStream_t stream, void *cache, void *cache_out,
             "wrap_paged_attention: cache outputs are distinct buffers "
             "from the cache inputs; copying the caches on every call. "
             "Bind each output to its input buffer to avoid the copy.\n");
-  if (hipMemcpyAsync(cache_out, cache, bytes, hipMemcpyDeviceToDevice,
-                     stream) != hipSuccess)
-    return -1;
+  // The native entry copies after metadata validation, guarded by the
+  // shared session status. No writes precede that validation.
   *target = cache_out;
   return 0;
 }
@@ -61,41 +65,103 @@ int wrap_paged_attention(RuntimeState *state, void *query, void *key,
                          int64_t head_size, int64_t max_blocks) {
   (void)cos_cache;
   (void)sin_cache;
+  const auto stream =
+      state ? static_cast<hipStream_t>(hipdnn_ep_state_get_stream(state))
+            : nullptr;
+  auto *status = state ? static_cast<int32_t *>(
+                             hipdnn_ep_state_get_error_flag_device_ptr(state))
+                       : nullptr;
+  auto fail = [&](int code) {
+    if (stream && status)
+      (void)hip_paged_attention_latch_status(stream, status, code);
+    return code;
+  };
+  if (!state || !stream || !status || batch < 1 || batch > INT32_MAX ||
+      num_tokens < 0 || num_tokens > INT32_MAX || num_heads < 1 ||
+      num_heads > INT32_MAX || kv_num_heads < 1 || kv_num_heads > INT32_MAX ||
+      num_heads % kv_num_heads || num_blocks < 1 || num_blocks > INT32_MAX ||
+      block_size < 1 || block_size > INT32_MAX || max_blocks < 1 ||
+      max_blocks > INT32_MAX || head_size < 1 || head_size > INT32_MAX ||
+      query_dim1 != num_heads * head_size || local_window_size < -1 ||
+      local_window_size > INT32_MAX || !std::isfinite(scale))
+    return fail(HIP_PAGED_ATTENTION_INVALID_ARGUMENT);
+  // As in main, interleaving is irrelevant when embedded rotary is disabled.
   (void)rotary_interleaved;
-  (void)query_dim1;
-  if (!state)
-    return -1;
-
-  if (element_size_bytes != 2 || do_rotary != 0 || local_window_size != -1)
-    return -1;
-  if (head_size <= 0)
-    return -1;
-  if (scale == 0.f)
-    scale = 1.f / std::sqrt(static_cast<float>(head_size));
-
-  const size_t cache_bytes =
-      static_cast<size_t>(num_blocks) * static_cast<size_t>(block_size) *
-      static_cast<size_t>(kv_num_heads) * static_cast<size_t>(head_size) *
-      static_cast<size_t>(element_size_bytes);
+  if (scale < 0 || element_size_bytes != 2 || do_rotary != 0)
+    return fail(HIP_PAGED_ATTENTION_UNSUPPORTED);
+  if (num_tokens &&
+      (!query || !key || !value || !key_cache || !value_cache ||
+       !cumulative_sequence_length || !past_seqlens || !block_table || !output))
+    return fail(HIP_PAGED_ATTENTION_INVALID_ARGUMENT);
+  OP_PROFILE(
+      "paged_attention",
+      [&] {
+        char shape[192];
+        std::snprintf(shape, sizeof(shape),
+                      "b%lld_t%lld_h%lld_g%lld_d%lld_s%lld_window%lld",
+                      (long long)batch, (long long)num_tokens,
+                      (long long)num_heads, (long long)kv_num_heads,
+                      (long long)head_size, (long long)block_size,
+                      (long long)local_window_size);
+        return std::string(shape);
+      },
+      state);
+  size_t cache_bytes = 2;
+  for (const int64_t dimension :
+       {num_blocks, block_size, kv_num_heads, head_size}) {
+    if (size_t(dimension) > SIZE_MAX / cache_bytes)
+      return fail(HIP_PAGED_ATTENTION_INVALID_ARGUMENT);
+    cache_bytes *= size_t(dimension);
+  }
   void *key_target = nullptr;
   void *value_target = nullptr;
-  if (resolve_cache_target(state->stream, key_cache, key_cache_out, cache_bytes,
-                           &key_target) != 0 ||
-      resolve_cache_target(state->stream, value_cache, value_cache_out,
-                           cache_bytes, &value_target) != 0)
-    return -1;
-  if (num_tokens == 0)
-    return 0;
-  const size_t scratch_bytes = hip_paged_attention_scratch_bytes(
+  if (resolve_cache_target(stream, key_cache, key_cache_out, cache_bytes,
+                           &key_target) ||
+      resolve_cache_target(stream, value_cache, value_cache_out, cache_bytes,
+                           &value_target))
+    return fail(HIP_PAGED_ATTENTION_INVALID_ARGUMENT);
+  if (!num_tokens) {
+    const int rc = hip_paged_attention_copy_cache_checked(
+        stream, key_cache, value_cache, key_target, value_target, cache_bytes,
+        status);
+    return rc ? fail(rc) : 0;
+  }
+  const size_t bytes = hip_paged_attention_scratch_bytes(
       num_heads, kv_num_heads, num_tokens, head_size, batch, block_size,
       max_blocks);
-  if (scratch_bytes == 0 ||
-      hipdnn_ep_state_ensure_paged_attention_scratch(state, scratch_bytes) != 0)
-    return -1;
-  return hip_paged_attention(
-      state->stream, query, key, value, key_target, value_target,
-      cumulative_sequence_length, past_seqlens, block_table, output, num_heads,
-      kv_num_heads, num_tokens, head_size, batch, num_blocks, block_size,
-      max_blocks, scale, hipdnn_ep_state_get_paged_attention_scratch(state),
-      scratch_bytes);
+  if (!bytes || hipdnn_ep_state_ensure_paged_attention_scratch(state, bytes))
+    return fail(HIP_PAGED_ATTENTION_HIP_ERROR);
+  hip_paged_attention_f16_desc d{};
+  d.q = query;
+  d.k_new = key;
+  d.v_new = value;
+  d.k_pool = key_target;
+  d.v_pool = value_target;
+  d.o = output;
+  d.cum = static_cast<const int32_t *>(cumulative_sequence_length);
+  d.past_seqlens = static_cast<const int32_t *>(past_seqlens);
+  d.block_table = static_cast<const int32_t *>(block_table);
+  d.batch = int(batch);
+  d.tokens = int(num_tokens);
+  d.num_heads = int(num_heads);
+  d.kv_num_heads = int(kv_num_heads);
+  d.head_dim = int(head_size);
+  d.num_pages = int(num_blocks);
+  d.page_size = int(block_size);
+  d.table_columns = int(max_blocks);
+  d.local_window_size = int(local_window_size);
+  d.scale = scale;
+  // The kernel bridge reads fresh metadata and selects the existing measured
+  // geometry. Completion consumes the session flag, as in other async ops.
+  const int rc = hip_paged_attention_f16_runtime(
+      stream, &d, hipdnn_ep_state_get_paged_attention_scratch(state), bytes,
+      static_cast<hip_paged_attention_runtime_info *>(
+          hipdnn_ep_state_get_paged_attention_info_host(state)),
+      static_cast<hip_paged_attention_runtime_info *>(
+          hipdnn_ep_state_get_paged_attention_info_device(state)),
+      status, key_cache, value_cache);
+  if (!rc && _opProf)
+    if (const char *key = hip_paged_attention_runtime_last_key())
+      _opProf->shape = key;
+  return rc ? fail(rc) : 0;
 }
