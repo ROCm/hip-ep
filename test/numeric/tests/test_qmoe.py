@@ -299,20 +299,29 @@ def _make_geglu_reference_model(
     nodes += [
         helper.make_node("Cast", ["router_weights"], ["logits"], to=TensorProto.FLOAT),
         helper.make_node(
-            "TopK", ["logits", "top_k"], ["topk_logits", "selected"], axis=-1,
+            "TopK",
+            ["logits", "top_k"],
+            ["topk_logits", "selected"],
+            axis=-1,
             largest=1,
         ),
         helper.make_node("Softmax", ["logits"], ["router_softmax"], axis=-1),
         helper.make_node(
-            "GatherElements", ["router_softmax", "selected"], ["selected_weights"],
+            "GatherElements",
+            ["router_softmax", "selected"],
+            ["selected_weights"],
             axis=-1,
         ),
         helper.make_node(
-            "ReduceSum", ["selected_weights", "last_axis"], ["weight_sum"],
+            "ReduceSum",
+            ["selected_weights", "last_axis"],
+            ["weight_sum"],
             keepdims=1,
         ),
         helper.make_node("Div", ["selected_weights", "weight_sum"], ["norm_weights"]),
-        helper.make_node("Cast", ["norm_weights"], ["slot_weights"], to=TensorProto.FLOAT16),
+        helper.make_node(
+            "Cast", ["norm_weights"], ["slot_weights"], to=TensorProto.FLOAT16
+        ),
     ]
 
     def matmul_nbits(out: str, inp: str, prefix: str, k: int, n: int) -> None:
@@ -420,9 +429,7 @@ def _make_geglu_reference_model(
             helper.make_node(
                 "ReduceSum", [masked, "last_axis"], [expert_weight], keepdims=1
             ),
-            helper.make_node(
-                "Mul", [fc2_bias, expert_weight], [expert_output]
-            ),
+            helper.make_node("Mul", [fc2_bias, expert_weight], [expert_output]),
         ]
         if accumulator is None:
             accumulator = expert_output

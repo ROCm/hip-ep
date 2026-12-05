@@ -47,10 +47,9 @@ int wrap_qmoe(RuntimeState *state, const void *input, const void *router_probs,
   }
 
   const bool swiglu =
-      swiglu_fusion == 1 &&
-      activation_type == HIPDNN_EP_QMOE_ACTIVATION_SWIGLU;
-  const bool geglu = swiglu_fusion == 1 &&
-                     activation_type == HIPDNN_EP_QMOE_ACTIVATION_GEGLU;
+      swiglu_fusion == 1 && activation_type == HIPDNN_EP_QMOE_ACTIVATION_SWIGLU;
+  const bool geglu =
+      swiglu_fusion == 1 && activation_type == HIPDNN_EP_QMOE_ACTIVATION_GEGLU;
   const bool relu2 =
       swiglu_fusion == 0 && activation_type == HIPDNN_EP_QMOE_ACTIVATION_RELU2;
   if (!swiglu && !geglu && !relu2) {
