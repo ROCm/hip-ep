@@ -558,6 +558,62 @@ __global__ void __launch_bounds__(kSwigluBlock) swiglu_kernel(
 }
 
 // ---------------------------------------------------------------------------
+// GeGLU activation (fp16 only, fused interleaved gate/up layout).
+//
+// input:  [n, 2 * inter_size] — gate[0], up[0], gate[1], up[1]...
+// output: [n, inter_size]
+//
+// Match ONNX Runtime's GELU-tanh QMoE semantics:
+//   G = min(gate, limit)
+//   U = clamp(up, -limit, limit)
+//   out = GELU_tanh(alpha * G) * (U + beta)
+//
+// GeGLU uses the general QMoE path and does not need SwiGLU's row scaling.
+// ---------------------------------------------------------------------------
+constexpr float kGeluTanhScale = 0.7978845608f;
+constexpr float kGeluTanhCubic = 0.044715f;
+
+__device__ __forceinline__ float geglu_value(float gate, float up,
+                                              float alpha, float beta,
+                                              float limit) {
+  const float G = fminf(gate, limit);
+  const float U = fmaxf(fminf(up, limit), -limit);
+  const float x = alpha * G;
+  const float x3 = x * x * x;
+  const float gelu =
+      0.5f * x * (1.0f + tanhf(kGeluTanhScale * (x + kGeluTanhCubic * x3)));
+  return gelu * (U + beta);
+}
+
+template <int kVec>
+__global__ void __launch_bounds__(kSwigluBlock) geglu_kernel(
+    const __half* __restrict__ input,
+    __half* __restrict__ output,
+    int64_t inter_size,
+    float alpha,
+    float beta,
+    float limit) {
+  using In = HalfVec<2 * kVec>;
+  using Out = HalfVec<kVec>;
+  const int64_t row = blockIdx.x;
+  const int tid = threadIdx.x;
+  const int64_t vec_cols = inter_size / kVec;
+  const In* in = reinterpret_cast<const In*>(input + row * 2 * inter_size);
+  Out* out = reinterpret_cast<Out*>(output + row * inter_size);
+
+  for (int64_t c = tid; c < vec_cols; c += kSwigluBlock) {
+    const In v = in[c];
+    Out o;
+#pragma unroll
+    for (int j = 0; j < kVec; ++j)
+      o.h[j] = static_cast<__half>(
+          geglu_value(static_cast<float>(v.h[2 * j]),
+                      static_cast<float>(v.h[2 * j + 1]), alpha, beta, limit));
+    out[c] = o;
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Weighted scatter-add (fp16 only):
 //   output[token_ids[i], j] += weights[i] * expert_out[i, j]
 //
@@ -998,6 +1054,50 @@ extern "C" int hip_qmoe_swiglu(
   hipError_t err = hipGetLastError();
   if (err != hipSuccess)
     fprintf(stderr, "[custom_kernels] hip_qmoe_swiglu failed: %s\n",
+            hipGetErrorString(err));
+  return static_cast<int>(err);
+}
+
+extern "C" int hip_qmoe_geglu(
+    void* stream,
+    const void* input,
+    void* output,
+    int64_t n,
+    int64_t inter_size,
+    float alpha,
+    float beta,
+    float limit,
+    int64_t element_size_bytes) {
+  if (n <= 0 || inter_size <= 0) return 0;
+
+  hipStream_t s = static_cast<hipStream_t>(stream);
+  if (element_size_bytes != 2) {
+    fprintf(stderr,
+            "[custom_kernels] hip_qmoe_geglu: only fp16 supported, "
+            "got element_size %lld\n",
+            (long long)element_size_bytes);
+    return -1;
+  }
+
+  (void)hipGetLastError();
+  const dim3 grid(static_cast<unsigned>(n));
+  if (inter_size % 4 == 0 &&
+      ((reinterpret_cast<uintptr_t>(input) & 15) |
+       (reinterpret_cast<uintptr_t>(output) & 7)) == 0) {
+    hipLaunchKernelGGL(geglu_kernel<4>, grid, dim3(kSwigluBlock), 0, s,
+                       static_cast<const __half*>(input),
+                       static_cast<__half*>(output), inter_size, alpha, beta,
+                       limit);
+  } else {
+    hipLaunchKernelGGL(geglu_kernel<1>, grid, dim3(kSwigluBlock), 0, s,
+                       static_cast<const __half*>(input),
+                       static_cast<__half*>(output), inter_size, alpha, beta,
+                       limit);
+  }
+
+  hipError_t err = hipGetLastError();
+  if (err != hipSuccess)
+    fprintf(stderr, "[custom_kernels] hip_qmoe_geglu failed: %s\n",
             hipGetErrorString(err));
   return static_cast<int>(err);
 }
