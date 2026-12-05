@@ -92,7 +92,17 @@ struct QMoEOpLowering : public ConvertOpToLLVMPattern<QMoEOp> {
                          adaptor.getRouterProbs(), rewriter, loc);
 
     int64_t swigluFusion = op.getSwigluFusion();
-    int64_t fusionSize = (swigluFusion > 0) ? 2 : 1;
+    StringRef activationType = op.getActivationType();
+    const bool supportedActivationLayout =
+        (swigluFusion == 1 &&
+         (activationType == "swiglu" || activationType == "geglu")) ||
+        (swigluFusion == 0 && activationType == "relu2");
+    if (!supportedActivationLayout) {
+      return rewriter.notifyMatchFailure(
+          op, "QMoE: unsupported activation_type/swiglu_fusion combination");
+    }
+
+    int64_t fusionSize = (swigluFusion == 1) ? 2 : 1;
     Value interSizeVal = getMemRefDimSize(
         fc1Type, 1, adaptor.getFc1ExpertsWeights(), rewriter, loc);
     if (fusionSize > 1) {
@@ -100,18 +110,11 @@ struct QMoEOpLowering : public ConvertOpToLLVMPattern<QMoEOp> {
                                           createI64Const(fusionSize));
     }
 
-    StringRef activationType = op.getActivationType();
     int64_t activationTypeEnum = 0;
-    if (activationType == "relu") {
-      activationTypeEnum = 0;
-    } else if (activationType == "gelu") {
-      activationTypeEnum = 1;
-    } else if (activationType == "silu") {
-      activationTypeEnum = 2;
-    } else if (activationType == "swiglu") {
-      activationTypeEnum = 3;
-    } else if (activationType == "identity") {
-      activationTypeEnum = 4;
+    if (activationType == "swiglu") {
+      activationTypeEnum = kQMoEActivationSwiglu;
+    } else if (activationType == "geglu") {
+      activationTypeEnum = kQMoEActivationGeglu;
     } else if (activationType == "relu2") {
       activationTypeEnum = kQMoEActivationRelu2;
     }

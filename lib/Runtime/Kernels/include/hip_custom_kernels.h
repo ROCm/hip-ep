@@ -3424,6 +3424,23 @@ HIP_KERNEL_API int hip_qmoe_swiglu(
     float limit,
     int64_t element_size_bytes);
 
+/* GeGLU activation (interleaved gate/up pairs):
+ *   input  [n, 2*inter_size] -> output [n, inter_size]
+ *   out = GELU_tanh(alpha * min(gate, limit))
+ *         * (clamp(up, -limit, limit) + beta)
+ * row_scale is not used; pass GELU-tanh attributes from the QMoE node.
+ */
+HIP_KERNEL_API int hip_qmoe_geglu(
+    void* stream,
+    const void* input,
+    void* output,
+    int64_t n,
+    int64_t inter_size,
+    float alpha,
+    float beta,
+    float limit,
+    int64_t element_size_bytes);
+
 /* Weighted scatter-add: output[token_ids[i],:] += weights[i] * expert_out[i,:]
  *   token_ids - GPU [count] int32
  *   weights   - GPU [count] (same type as output)

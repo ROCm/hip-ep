@@ -1958,10 +1958,12 @@ int wrap_dequantize_linear(
 
 // QMoE operation wrapper (quantized Mixture-of-Experts)
 // Routes tokens to top-k experts, performs quantized MLP per expert,
-// applies activation (SwiGLU, or relu2 with swiglu_fusion=0), and combines
-// results.
+// applies activation (SwiGLU/GeGLU, or relu2 with swiglu_fusion=0), and
+// combines results.
 // Optional pointer args: pass nullptr if the corresponding input is absent.
+#define HIPDNN_EP_QMOE_ACTIVATION_SWIGLU 3
 #define HIPDNN_EP_QMOE_ACTIVATION_RELU2 5
+#define HIPDNN_EP_QMOE_ACTIVATION_GEGLU 6
 // routing_type: SOFTMAX routes by softmax(router_probs) (or router_weights);
 // SIGMOID_BIAS reads fp32 logits in router_probs, selects the top-k of
 // sigmoid + correction_bias, and weights by the selected sigmoid scores,
@@ -1992,7 +1994,7 @@ int wrap_qmoe(
     int64_t num_experts, int64_t k, int64_t expert_weight_bits,
     int64_t block_size, int64_t swiglu_fusion,
     int64_t activation_type, // 0=relu,1=gelu,2=silu,3=swiglu,4=identity,
-                             // 5=relu2
+                             // 5=relu2,6=geglu
     float activation_alpha, float activation_beta, float swiglu_limit,
     int64_t normalize_routing_weights, int64_t elem_size,
     const void *correction_bias, // (nullable) [num_experts] fp32

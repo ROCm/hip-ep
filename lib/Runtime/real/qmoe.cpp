@@ -46,14 +46,18 @@ int wrap_qmoe(RuntimeState *state, const void *input, const void *router_probs,
     return -1;
   }
 
-  // activation_type is not read for SwiGLU.
-  const bool swiglu = swiglu_fusion == 1;
+  const bool swiglu =
+      swiglu_fusion == 1 &&
+      activation_type == HIPDNN_EP_QMOE_ACTIVATION_SWIGLU;
+  const bool geglu = swiglu_fusion == 1 &&
+                     activation_type == HIPDNN_EP_QMOE_ACTIVATION_GEGLU;
   const bool relu2 =
       swiglu_fusion == 0 && activation_type == HIPDNN_EP_QMOE_ACTIVATION_RELU2;
-  if (!swiglu && !relu2) {
+  if (!swiglu && !geglu && !relu2) {
     fprintf(stderr,
             "wrap_qmoe: unsupported swiglu_fusion=%lld activation_type=%lld "
-            "(supported: swiglu_fusion=1, or swiglu_fusion=0 with relu2)\n",
+            "(supported: swiglu_fusion=1 with swiglu/geglu, or "
+            "swiglu_fusion=0 with relu2)\n",
             (long long)swiglu_fusion, (long long)activation_type);
     return -1;
   }
@@ -110,7 +114,8 @@ int wrap_qmoe(RuntimeState *state, const void *input, const void *router_probs,
 
   int result = 0;
 
-  int64_t fusion_inter = swiglu ? 2 * inter_size : inter_size;
+  const bool gated = swiglu || geglu;
+  int64_t fusion_inter = gated ? 2 * inter_size : inter_size;
   int64_t k_blocks_fc1 = (hidden_size + block_size - 1) / block_size;
   int64_t k_blocks_fc2 = (inter_size + block_size - 1) / block_size;
   int64_t routed_rows = num_tokens * k;
@@ -466,6 +471,10 @@ int wrap_qmoe(RuntimeState *state, const void *input, const void *router_probs,
         return hip_qmoe_swiglu(stream, d_fc1_buf, d_act_buf, d_row_scale,
                                routed_rows, inter_size, activation_alpha,
                                activation_beta, swiglu_limit, elem_size);
+      if (geglu)
+        return hip_qmoe_geglu(stream, d_fc1_buf, d_act_buf, routed_rows,
+                              inter_size, activation_alpha, activation_beta,
+                              swiglu_limit, elem_size);
       return hip_qmoe_amd_relu2(stream, d_fc1_buf, d_act_buf, routed_rows,
                                 inter_size, elem_size);
     };
