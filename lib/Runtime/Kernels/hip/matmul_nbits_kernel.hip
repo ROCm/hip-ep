@@ -3071,6 +3071,32 @@ static int tuneDp4aMConfig(
     return best_id;
 }
 
+// Block size of the K-parallel dp4a kernels at M > 1 in lookup mode. The
+// shared heuristic takes 64 threads for every K, which leaves a thread two
+// 32-wide K chunks at K = 4096 and four at K = 8192. At 2..4 rows (the tiles
+// of 2 and 4 rows) a thread per chunk, up to 256, is the faster launch; the
+// tile of 8 rows keeps 64, where wider blocks lose on wide outputs. Per call
+// (us, gfx1151, cold weights), 64 threads -> a thread per chunk; the last
+// column is what 5 rows would cost and is not taken:
+//   K -> N             2 rows           4 rows           5 rows
+//   4096 -> 2048       44.8 -> 32.0     47.6 -> 36.4     42.3 -> 41.5
+//   4096 -> 4096       68.6 -> 54.9     87.7 -> 60.8     67.9 -> 70.5
+//   4096 -> 12288     164.1 -> 147.2   186.6 -> 155.0   170.2 -> 198.4
+//   4096 -> 151936     1598 -> 1612     1676 -> 1621     1773 -> 2209
+//   6144 -> 2560       56.3 -> 53.5     63.3 -> 61.6     58.2 -> 67.9
+//   8192 -> 256        18.8 -> 12.8     21.5 -> 15.9     20.4 -> 18.1
+//   10240 -> 324       15.9 -> 16.1     18.3 -> 18.2     18.4 -> 21.8
+//   11008 -> 4096     141.4 -> 134.3   149.6 -> 142.1   147.7 -> 159.9
+// HIPDNN_EP_MATMUL_DP4A_M_THREADS=64|128|256 takes that block size for every
+// K and row count (64 is the rule before this one, the A/B control).
+static int dp4aRowThreads(int64_t M, int64_t K) {
+    static const int forced = dp4aEnvInt("HIPDNN_EP_MATMUL_DP4A_M_THREADS", 0);
+    if (forced == 64 || forced == 128 || forced == 256) return forced;
+    if (M > 4) return 64;
+    const int64_t chunks = K / 32;
+    return chunks >= 256 ? 256 : (chunks >= 128 ? 128 : 64);
+}
+
 static int getOrTuneDp4aMConfig(
     hipStream_t stream,
     const int8_t* a_qb, const float* a_scale,
@@ -3105,6 +3131,12 @@ static int getOrTuneDp4aMConfig(
         // At N = 7168 it loses (89 / 89 / 91 -> 104 / 111 / 96), as at every
         // narrower shape measured, hence the threshold.
         if (cid == 6 && N >= 15360) cid = 7;
+        // The heuristic's tiles are the 64-thread ones (ids 2..7); the same
+        // tile at 128 and 256 threads is 8 and 16 entries on.
+        if (cid < 8) {
+            const int threads = dp4aRowThreads(M, K);
+            cid += threads == 256 ? 16 : (threads == 128 ? 8 : 0);
+        }
         return cid;
     }
 
