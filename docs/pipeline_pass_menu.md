@@ -160,6 +160,7 @@ the selected perfConfig string are printed only with `--verbose`.
 | `ggml-symbolize-shapes` | module | `ggml` dialect: derive each extent as an expression of the declared symbols (or, with `ggml.infer_symbols`, learn which are one size). Built with `HIPDNN_EP_BUILD_GGML`. |
 | `convert-ggml-to-hip` | module | `ggml` dialect → HIP dialect (K-quant projections, Q8_1 activations, token-major GQA). Built with `HIPDNN_EP_BUILD_GGML`. |
 | `hip-fold-batchnorm` | func.func | Fold an inference `hip.batch_norm` with constant parameters into the filter and bias of the `hip.conv` producing it, directly or through a `hip.add` of two convs (the shift goes into one bias). Every intermediate result must have the batch norm as its only consumer. Reads inline and file-backed constants only; a batch norm over memory-address-backed weights is left in place. |
+| `hip-fold-pointwise-conv-pair` | func.func | Merge two `hip.conv`s with nothing between them, one of them 1x1 with stride 1 and no padding, into one convolution with the geometry of the other: the 1x1 filter multiplies into the other filter at compile time and its bias is carried through. Ungrouped, undilated 2-D convolutions with readable constant filters; the first result read only by the second; a padded KxK after a 1x1 with a nonzero bias stays; merged only when the merged convolution does no more multiply-adds. Runs right after `hip-fold-batchnorm` in the shared head. |
 | `hip-fold-layer-norm` | func.func | Fold a LayerNorm written as primitive HIP ops over the last axis (ReduceMean, Sub, a square, ReduceMean, an epsilon Add, a square root or its reciprocal, and an optional per-channel Mul and Add) into one `hip.layer_norm`, which accumulates in fp32, and a same-shape residual `hip.add` in front of a `hip.layer_norm` into `hip.skip_layer_norm`. f16 and f32 with a static last dimension and a scalar constant epsilon; an intermediate with other users stays for them. Runs right after `hip-fold-batchnorm` in the shared head, so any frontend that emits these ops gets it, and on the rocMLIR path it runs before the fusion outlines the chain. |
 | `hip-externalize-constants` | module | Validate explicit serialization order, append unordered carriers deterministically, plan/serialize, then replace `hip.constant` using the existing inline/full/streaming/hybrid metadata contract. Direct threshold default: 0. |
 | `hip-fold-constant-extracts` | func.func | Resolve constant-index `tensor.extract` of vectors assembled with `tensor.insert_slice` (ONNX shape vectors) to the `from_elements` operand or integer constant element they read. |
@@ -284,6 +285,7 @@ ONNX → HIP  (buildOnnxToHipPipeline)
   convert-onnx-to-hip
   func.func(hip-fold-batchnorm)      (shared with the rocMLIR head, so it runs
                                       before any conv rewrite or kernel outlining)
+  func.func(hip-fold-pointwise-conv-pair)  (after the batch norms are folded)
   func.func(hip-fold-layer-norm)     (shared head as well, so the rocMLIR fusion
                                       sees one hip.layer_norm, not the chain)
   «slot: AfterConvertOnnxToHip»  (supported hip.constant producer boundary)
