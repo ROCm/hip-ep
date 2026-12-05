@@ -117,6 +117,21 @@ inline int hipdnn_ep_matmul_group_max_m() {
   return m;
 }
 
+// Most rows an fp16 MatMul against a narrow weight runs as one GEMV launch per
+// row instead of a hipBLASLt call (see wrap_hipblasLtMatmul): 4, from where
+// the launches cost what the one call does. HIPDNN_EP_MATMUL_GEMV_MAX_M=1
+// keeps the GEMV to one row, which is the A/B control. Clamped to [1, 8].
+inline int hipdnn_ep_matmul_gemv_max_m() {
+  static const int m = [] {
+    const std::string v = hipdnn_ep::env_string("HIPDNN_EP_MATMUL_GEMV_MAX_M");
+    if (v.empty())
+      return 4;
+    const int parsed = atoi(v.c_str());
+    return parsed < 1 ? 1 : (parsed > 8 ? 8 : parsed);
+  }();
+  return m;
+}
+
 inline bool hipdnn_ep_perf_enabled() {
   // PERF intentionally does NOT inherit from HIPDNN_EP_DEBUG: enabling PERF
   // forces a hipStreamSynchronize on every inference (so hipEventElapsedTime
