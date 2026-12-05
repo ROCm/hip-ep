@@ -528,6 +528,23 @@ class TestMatMulNBits:
         actual, expected = model_runner.run_sample(model, [x])
         compare_outputs(actual, expected, atol=1e-1, rtol=2e-2, cos_threshold=0.999)
 
+    @pytest.mark.parametrize("seq_len", [2, 4, 7])
+    def test_matmul_nbits_out_proj_k4096_shape(self, model_runner, seq_len):
+        """An out_proj / o_proj with K = 4096: [1, S, 4096] -> [1, S, 2048].
+
+        K = 4096 is 128 chunks of 32, one per thread of a 128-thread block
+        (hc_down above, K = 10240, takes 256-thread blocks).
+        """
+        model = _make_matmul_nbits_model(
+            1, seq_len, 4096, 2048, scale_range=(-0.05, 0.05)
+        )
+
+        rng = np.random.default_rng(99)
+        x = rng.uniform(-0.5, 0.5, [1, seq_len, 4096]).astype(np.float16)
+
+        actual, expected = model_runner.run_sample(model, [x])
+        compare_outputs(actual, expected, atol=5e-2, rtol=1e-2, cos_threshold=0.999)
+
     # ------------------------------------------------------------------
     # Llama-3.1-8B AWQ-int4-g128 single-node shapes
     #

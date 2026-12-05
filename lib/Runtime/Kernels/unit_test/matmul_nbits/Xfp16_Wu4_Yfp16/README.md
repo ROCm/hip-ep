@@ -63,9 +63,9 @@ zero-points combo. At startup the exe prints `coverage=N -> running
 `shapes.csv` or `gen_data.py` in this leaf.
 
 Every tier also runs the W4A8 dp4a entry, `hip_matmul_nbits_dp4a`, at 2..9
-rows (`dp4a_rows` in the cpp), which the sweep never takes. The 14 shapes sit
+rows (`dp4a_rows` in the cpp), which the sweep never takes. The 17 shapes sit
 on both sides of each rule in that entry, crossed with every group size that
-divides `K` and with and without zero points (80 cases):
+divides `K` and with and without zero points (98 cases):
 
 | Shapes (`MxKxN`) | What they run |
 | --- | --- |
@@ -75,6 +75,7 @@ divides `K` and with and without zero points (80 cases):
 | `{2,8}x320x10240`, `3x512x1000` | column-per-thread kernel: fewest and most rows, the largest `K` below 5 rows, and an `N` that ends inside a block |
 | `4x640x2560`, `5x640x2560` | `K=640`: K-parallel below 5 rows, column-per-thread from 5 |
 | `7x768x15360` | K-parallel kernel, the 4-column tile of 8 rows (`N >= 15360`) |
+| `{2,5}x4096x2048`, `4x8192x326` | K-parallel kernel, block size: at 2..4 rows one K chunk per thread (128 threads at `K=4096`, 256 at `K=8192`), 64 from 5 rows |
 
 These cases are compared with the CPU reference only: they are not timed and
 write no `out/results.csv` row.

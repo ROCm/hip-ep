@@ -1012,7 +1012,9 @@ static int run() {
 //     speculative-decoding verify call); N >= 15360 at 5..8 rows gets the
 //     4-column tile of 8 rows. Above 8 rows there are two row tiles, and the
 //     second one once read the first tile's activation rows (the EP sends
-//     that many rows only when HIPDNN_EP_MATMUL_DP4A_MAX_M is raised).
+//     that many rows only when HIPDNN_EP_MATMUL_DP4A_MAX_M is raised). At
+//     2..4 rows a block has one thread per 32-wide K chunk (128 threads from
+//     K = 4096, 256 from 8192); other row counts and K keep 64.
 // The shapes below sit on both sides of each of those boundaries. Each runs
 // with every group size that divides K (32 takes the per-group activation
 // quantizer, 64 and 128 the block one), with and without zero points, at
@@ -1038,6 +1040,10 @@ static int run() {
       {4, 640, 2560},   // K = 640 below 5 rows: K-parallel
       {5, 640, 2560},   // K = 640 from 5 rows: column per thread
       {7, 768, 15360},  // N >= 15360 at 5..8 rows: the 4-column tile of 8 rows
+      {2, 4096, 2048},  // K = 4096 at 2..4 rows: 128-thread blocks
+      {5, 4096, 2048},  // K = 4096 from 5 rows: 64-thread blocks
+      {4, 8192, 326},   // K = 8192 at 2..4 rows: 256-thread blocks, and an N
+                        // that ends inside a 4-column tile
   };
   hipStream_t stream;
   HIP_CHECK(hipStreamCreate(&stream));
