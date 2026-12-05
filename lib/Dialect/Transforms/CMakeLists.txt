@@ -38,6 +38,7 @@ add_library(HipDialectTransforms STATIC
   BufferUtils.cpp
   DecomposeConvTranspose.cpp
   DecomposeMatMulNBits.cpp
+  DecomposeMultiHeadAttention.cpp
   ExternalizeConstants.cpp
   FixLoopAccumulatorOffset.cpp
   FoldBatchNorm.cpp
@@ -57,7 +58,10 @@ add_library(HipDialectTransforms STATIC
   KernelOutline.cpp
   LoopBodyToOutParams.cpp
   LowerAllocs.cpp
+  MergeSiblingMatmuls.cpp
   HoistPointwiseOverViews.cpp
+  WinogradConv.cpp
+  WinogradGuardInputs.cpp
   MaterializeHostScalars.cpp
   OptimizeMemRefs.cpp
   Pipelines.cpp

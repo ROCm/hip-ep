@@ -85,6 +85,13 @@ def ConvertOnnxToHipPass : Pass<"convert-onnx-to-hip", "mlir::ModuleOp"> {
     Requires hip-add-context-arg to have run first so that !hip.context is
     available as function argument 0.
   }];
+  let options = [
+    Option<"convIntegerQuantConv", "conv-integer-quant-conv", "bool",
+           "false",
+           "Lower a static ConvInteger to hip.quant_conv and a static "
+           "MatMulInteger to hip.quant_matmul. Set only on the rocMLIR "
+           "pipeline; those ops have no lowering outside it">
+  ];
   let dependentDialects = [
     "mlir::hip::HipDialect",
     "mlir::arith::ArithDialect",
@@ -305,7 +312,10 @@ def FuseRocMlirAnchorPass
     QLinearConv, a QLinearMatMul and a convolution of dequantizes become
     integer anchors only when their kernel outlines; a declined op keeps its
     HIP kernel. A module that no anchor takes and that saves a launch stays
-    whole and becomes a rock.elementwise kernel. After the outline, a
+    whole and becomes a rock.elementwise kernel. After the outline, a gemm
+    kernel whose only result is softmaxed over the last axis merges with that
+    softmax and the gemm kernel that reads it as its A operand into one
+    attention kernel. Then a
     matmul or gemm kernel whose only result feeds the A operand of the next
     gemm merges into it when the gemm-elementwise-gemm shape gates pass.
     Only main_graph is changed. Run hip-rocmlir-prepare-quant and
@@ -341,7 +351,20 @@ def FuseRocMlirAnchorPass
            "K, signed or unsigned), into its kernel, which then reads the "
            "4-bit weights. rocMLIR packs an i4 operand under only some "
            "perfConfigs, so this needs autotuning, which skips the ones that "
-           "fail.">
+           "fail.">,
+    Option<"attention", "attention", "bool", /*default=*/"true",
+           "Merge a gemm kernel, the last-axis softmax of its result and the "
+           "gemm kernel that reads the softmax into one attention kernel, "
+           "when both gemms read a float type in gemm-gemm-accel-types (or "
+           "f32 with a score matrix larger than "
+           "attention-f32-min-score-bytes) and both head dims are at most "
+           "256.">,
+    Option<"attentionF32MinScoreBytes", "attention-f32-min-score-bytes",
+           "int64_t", /*default=*/"0",
+           "f32 attention whose gemms lack matrix acceleration merges only "
+           "when its score matrix is strictly larger than this many bytes, "
+           "normally the target's L2 cache size. 0 keeps that f32 attention "
+           "unmerged; f32 in gemm-gemm-accel-types merges at any size.">
   ];
   let dependentDialects = [
     "mlir::arith::ArithDialect",
@@ -393,6 +416,31 @@ def ConvertHipToTosaPass : Pass<"convert-hip-to-tosa", "mlir::func::FuncOp"> {
   ];
 }
 
+def DecomposeMultiHeadAttentionPass
+    : Pass<"hip-decompose-multi-head-attention", "mlir::func::FuncOp"> {
+  let summary = "Rewrite static hip.multi_head_attention into two matmuls and a softmax";
+  let description = [{
+    Replaces a statically shaped hip.multi_head_attention that has separate
+    query, key, and value tensors with the graph MIGraphX builds at parse
+    time: reshape and transpose into [batch, heads, seq, dim], a query-key
+    hip.matmul, a scale hip.mul, hip.miopen.softmax, and a value hip.matmul.
+
+    hip-fuse-rocmlir then outlines each matmul. The softmax stays between
+    them, because it is not a pointwise epilogue. The element type must be
+    f16 or f32. bf16 is an error in this pass: the runtime kernel receives
+    only a byte size and would read bf16 as f16. An f16
+    prefill (query sequence longer than one, value head dim matching query,
+    padded head dim at most 256) stays on hip.multi_head_attention: wave32
+    runs it as flash attention and this pass cannot see the device. Packed
+    QKV, bias, masks, past key or value, causal masking, dynamic shapes, and
+    any other float type stay on that runtime kernel too.
+  }];
+  let dependentDialects = [
+    "mlir::hip::HipDialect",
+    "mlir::tensor::TensorDialect"
+  ];
+}
+
 def DecomposeConvTransposePass
     : Pass<"hip-decompose-conv-transpose", "mlir::func::FuncOp"> {
   let summary = "Rewrite hip.conv_transpose into stride-1 hip.conv residues";
@@ -436,6 +484,33 @@ def DecomposeConvTransposePass
     "mlir::arith::ArithDialect",
     "mlir::tensor::TensorDialect"
   ];
+}
+
+def WinogradConvPass : Pass<"hip-winograd-conv", "mlir::func::FuncOp"> {
+  let summary = "Run eligible fp16 3x3 convs as fused Winograd F(2x2, 3x3) kernels";
+  let description = [{
+    Rewrites a `hip.conv` into a `hip.winograd_conv` when it is fp16, NCHW,
+    rank 4 with static shapes, a 3x3 filter that is a model constant, stride
+    1, dilation 1, padding 1 on every side and group 1, and when the shape
+    gate says the Winograd kernel is faster. The gate is MIGraphX's NCHW fp16
+    heuristic without the band of large channel counts at small spatial
+    sizes, where the tuned rocMLIR conv wins. A conv that reads an upsample,
+    transpose, reshape or slice is left alone: a rocMLIR conv reads those as
+    views.
+
+    Only convs in the function's entry block are rewritten: the kernel reads
+    a few bytes around its input, which must therefore be pooled
+    (`hip-winograd-guard-inputs`), and `hip-pool-allocs` only pools the
+    entry block.
+
+    A `hip.leaky_relu`, or a `hip.max` with a zero constant (ReLU), that is the
+    only user of the conv result moves into the op as its `activation`.
+
+    The compiler builds the kernel later, so the op leaves this pass without
+    a binary. It runs first in the rocMLIR fusion passes when
+    `HIPDNN_EP_WINOGRAD=1`.
+  }];
+  let dependentDialects = ["mlir::hip::HipDialect"];
 }
 
 def FoldBatchNormPass
@@ -561,6 +636,49 @@ def PromoteStridedHipOperandsPass
 
     This placement ensures the new transient allocations are routed through
     the HIP memory pool instead of producing extra hipMalloc calls.
+  }];
+  let dependentDialects = [
+    "mlir::memref::MemRefDialect"
+  ];
+}
+
+def WinogradGuardInputsPass
+    : Pass<"hip-winograd-guard-inputs", "mlir::func::FuncOp"> {
+  let summary = "Copy hip.winograd_conv inputs that no memory pool backs into "
+                "a pooled buffer";
+  let description = [{
+    The Winograd kernel reads up to `input_guard_bytes` before and after its
+    input (its buffer descriptor is widened so the edge tiles' vector loads
+    stay in range). The runtime allocates every memory pool with slack at
+    both ends, so any pooled buffer can be read that far out; memory the
+    compiler does not own (func arguments such as graph inputs and loop-body
+    arguments, `hip.alloc_output` graph outputs, globals, host scratch) may
+    not be.
+
+    For each `hip.winograd_conv` with `input_guard_bytes > 0`, the pass
+    follows the input through view-like ops to the buffer that owns it. If
+    that is not a `memref.alloc` in the function's entry block (or a
+    `hip.get_pool`), it inserts before the op:
+
+    ```mlir
+    %tmp = memref.alloc() : memref<...identity...>
+    memref.copy %x, %tmp
+    // hip.winograd_conv now reads %tmp
+    memref.dealloc %tmp
+    ```
+
+    Convs that read the same input value share one copy (made before the
+    first, freed after the last) unless an op between them may write that
+    buffer, in which case the later conv gets its own copy.
+
+    A guarded conv outside the entry block is an error (hip-pool-allocs only
+    pools the entry block); the pass checks all convs before rewriting any.
+    Ops with `input_guard_bytes = 0` are untouched.
+
+    Pipeline position: after `hip-promote-strided-operands` and before the
+    pool-allocs shape preconditions and `hip-pool-allocs`, so the copies are
+    pooled. The HIP-to-LLVM lowering rejects a guarded input that is not a
+    view of `hip.get_pool`.
   }];
   let dependentDialects = [
     "mlir::memref::MemRefDialect"
@@ -1167,4 +1285,55 @@ def SplitDuplicateDpsInitsPass
   ];
 }
 
+def MergeSiblingMatmulsPass
+    : Pass<"hip-merge-sibling-matmuls", "mlir::func::FuncOp"> {
+  let summary = "Merge hip.matmul/hip.gemm/hip.matmul_nbits/hip.conv ops that apply constant weights to one activation";
+  let description = [{
+    Matmuls (or gemms) in one block that read the same context and activation
+    and have rank-2 constant weights with the same K, element type and transB
+    are replaced by one op over the weights concatenated along N (the rows of
+    a transposed weight are appended). A gemm needs alpha = beta = 1 and a
+    constant bias of shape [N], which is concatenated the same way. A
+    matmul_nbits needs constant packed weights and scales, no zero points,
+    g_idx or bias, and equal attributes other than N; its packed bytes and
+    scales are appended and N becomes the sum. An ungrouped conv with a
+    constant filter [N, C, ...], equal kernel shape, strides, pads and
+    dilations, and a constant bias [N] on every member or none, merges along
+    its output channels. Each original result becomes a `tensor.extract_slice`
+    of the merged result (a channel slice for a conv). The merged
+    constants are new inline `hip.constant`s built at compile time, so every
+    weight and bias must be readable (inline or file-backed carriers;
+    memory-address carriers are not read). The original constants are left
+    for their other users.
+
+    The pointwise ops that follow every member of a group in the same way (a
+    Relu after each conv, for example) are applied once to the merged result
+    before the slices, where the kernel of the wide op takes them as its
+    epilogue. Only the leading ops that all members share move, and each must
+    map one tensor operand element by element, take only inline scalar
+    constants besides it, keep the type, and be the only reader of the op
+    before it. Any other op stays on its member's slice.
+
+    The slices are strided views, so by default (require-kernel-readers) a
+    sibling joins only in the entry block of `main_graph`, and only when its
+    one reader path reaches an anchor (conv, matmul, gemm) through fusable
+    views and pointwise ops. Each pointwise op takes the slice as an input and
+    may take other static tensors (a bias, say) that become prologue inputs.
+    The anchor must read the slice as data (a filter, bias or gemm C does not
+    count) and have only static operands. The rocMLIR anchor
+    fusion then reads the slice in place. Any other reader, a graph output
+    included, would copy it.
+
+    Ops with a transposed A, dynamic K or N, non-constant weights, or siblings
+    in another block are left unchanged.
+  }];
+  let options = [
+    Option<"minSiblings", "min-siblings", "int64_t", "2",
+           "Smallest number of sibling matmuls to merge">,
+    Option<"requireKernelReaders", "require-kernel-readers", "bool", "true",
+           "Merge only siblings whose one reader is an anchor, through "
+           "fusable views and pointwise ops">
+  ];
+  let dependentDialects = ["mlir::tensor::TensorDialect"];
+}
 #endif // HIP_PASSES
