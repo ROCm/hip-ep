@@ -658,6 +658,11 @@ thread_local std::map<std::string, hipdnn_ep::PagedAttentionResult> runtime_conf
 // exact key that is new or was evicted reuses its class winner instead of
 // tuning again; the bounded class set grows only logarithmically with length.
 thread_local std::map<std::string, hipdnn_ep::PagedAttentionResult> runtime_tuned;
+// Single-request steady state: the last online selection per descriptor with
+// its max_kv class, keyed without max_kv. Only a performance hint; see the
+// asynchronous path in runtime_impl.
+struct RuntimeHint { int kv_class; GqaPagedConfig config; std::string key, source; };
+thread_local std::map<std::string, RuntimeHint> runtime_hints;
 constexpr size_t kRuntimeConfigCapacity = 256;
 thread_local const char *runtime_last_key = nullptr;
 thread_local const char *runtime_last_source = nullptr;
@@ -756,6 +761,76 @@ static int runtime_impl(
   // ordinary device validator still checks every invocation before all writes.
   // Other layouts continue to read fresh request values on device each call.
   const bool fixed_context = d.batch == 1 && int64_t(d.table_columns) * d.page_size == d.tokens;
+  auto launch = [&](const GqaPagedConfig &config) {
+    return mrope_input
+        ? mrope_configured_impl(stream_ptr, &fused, workspace, runtime.native_bytes,
+                                 &config, sizeof(config), session_status, key_cache_source, value_cache_source)
+        : configured_impl(stream_ptr, &d, workspace, runtime.native_bytes,
+                            &config, sizeof(config), session_status, key_cache_source, value_cache_source);
+  };
+  const char *mode = std::getenv("HIPDNN_PAGED_ATTENTION_AUTOTUNE_MODE");
+  const bool online = mode && std::strcmp(mode, "online") == 0;
+  if (mode && *mode && !online && std::strcmp(mode, "lookup") && std::strcmp(mode, "auto"))
+    return HIP_PAGED_ATTENTION_INVALID_ARGUMENT;
+  int device = 0;
+  if (hipGetDevice(&device) != hipSuccess) return HIP_PAGED_ATTENTION_HIP_ERROR;
+  // One request: the device validator requires cum = {0, tokens}, so the
+  // phase and query maximum follow from tokens and only the max_kv class is
+  // unknown on the host. The mapped summary still holds an earlier call's
+  // max_kv. When its class equals this descriptor's last online selection,
+  // launch that selection without waiting for a readback. Every legal
+  // configuration is correct for every valid length; a stale class costs
+  // performance only and is replaced on the next call that observes it. The
+  // device validator and sticky status guard each invocation as before, and
+  // this call's summary is still written for the next one. Exact LUT tables,
+  // errors, unmapped summaries and new or changed classes synchronize below.
+  std::string hint_key;
+  if (!fixed_context && mapped && session_status && d.batch == 1) {
+    hip_paged_attention_f16_desc hinted = d;
+    hinted.phase = d.tokens <= 1 ? HIP_PAGED_ATTENTION_DECODE : HIP_PAGED_ATTENTION_PREFILL;
+    hip_paged_attention_mrope_f16_desc hinted_fused = fused;
+    hinted_fused.page = hinted;
+    const hip_paged_attention_runtime_info expected{0, d.tokens, 0, 0};
+    char hint_buffer[768];
+    if (!hipdnn_ep::detail::pagedFormatKey(hint_buffer, sizeof(hint_buffer), hinted, expected,
+                                           mrope_input ? &hinted_fused : nullptr, online, "kvhint", 0))
+      return HIP_PAGED_ATTENTION_INVALID_ARGUMENT;
+    hint_key = std::to_string(device) + ":" + hint_buffer;
+    const auto hint = runtime_hints.find(hint_key);
+    if (hint != runtime_hints.end()) {
+      const int observed_status = __atomic_load_n(&host_info->status, __ATOMIC_ACQUIRE);
+      const int observed_kv = __atomic_load_n(&host_info->max_kv, __ATOMIC_ACQUIRE);
+      if (!observed_status && observed_kv > 0 &&
+          hipdnn_ep::pagedRuntimeKvClass(observed_kv) == hint->second.kv_class &&
+          (mrope_input || gqa_paged_fast_geometry(hinted)) &&
+          gqa_paged_config_valid(hinted, hint->second.config)) {
+        collect_runtime_info<<<1, 1, 0, stream>>>(d, session_status, device_info);
+        if (hipGetLastError() != hipSuccess) return HIP_PAGED_ATTENTION_HIP_ERROR;
+        d = hinted;
+        fused.page = d;
+        runtime_last_key = hint->second.key.c_str();
+        runtime_last_source = hint->second.source.c_str();
+        return launch(hint->second.config);
+      }
+    }
+  }
+  // Record a synchronized online selection as the descriptor's hint.
+  auto remember = [&](const hipdnn_ep::PagedAttentionResult &result) {
+    if (hint_key.empty()) return;
+    const std::string &source = result.source;
+    const bool table_free = source.rfind("online", 0) == 0 ||
+        (source.rfind("fallback:", 0) == 0 && source.rfind("fallback:compatible", 0) != 0 &&
+         source.rfind("fallback:invalid-config", 0) != 0);
+    if (!table_free) return;
+    char class_buffer[768];
+    if (!hipdnn_ep::pagedRuntimeTuningKey(class_buffer, sizeof(class_buffer), d, *host_info,
+                                          mrope_input ? &fused : nullptr, online))
+      return;
+    if (runtime_hints.size() >= kRuntimeConfigCapacity && !runtime_hints.count(hint_key))
+      runtime_hints.erase(runtime_hints.begin());
+    runtime_hints[hint_key] = RuntimeHint{hipdnn_ep::pagedRuntimeKvClass(host_info->max_kv), result.config,
+        class_buffer, source.substr(0, source.find("->")) + "->autotune:runtime-class-async"};
+  };
   if (fixed_context) {
     *host_info = hip_paged_attention_runtime_info{0, d.tokens, d.tokens, d.tokens};
   } else {
@@ -772,24 +847,11 @@ static int runtime_impl(
   fused.page = d;
   rc = mrope_input ? mrope_layout(fused, native) : layout(d, native);
   if (rc) return rc;
-  auto launch = [&](const GqaPagedConfig &config) {
-    return mrope_input
-        ? mrope_configured_impl(stream_ptr, &fused, workspace, runtime.native_bytes,
-                                 &config, sizeof(config), session_status, key_cache_source, value_cache_source)
-        : configured_impl(stream_ptr, &d, workspace, runtime.native_bytes,
-                            &config, sizeof(config), session_status, key_cache_source, value_cache_source);
-  };
 
-  const char *mode = std::getenv("HIPDNN_PAGED_ATTENTION_AUTOTUNE_MODE");
-  const bool online = mode && std::strcmp(mode, "online") == 0;
-  if (mode && *mode && !online && std::strcmp(mode, "lookup") && std::strcmp(mode, "auto"))
-    return HIP_PAGED_ATTENTION_INVALID_ARGUMENT;
   char key_buffer[768];
   if (!hipdnn_ep::pagedRuntimeKey(key_buffer, sizeof(key_buffer), d, *host_info,
                                  mrope_input ? &fused : nullptr, online))
     return HIP_PAGED_ATTENTION_INVALID_ARGUMENT;
-  int device = 0;
-  if (hipGetDevice(&device) != hipSuccess) return HIP_PAGED_ATTENTION_HIP_ERROR;
   const std::string key(key_buffer), cache_key = std::to_string(device) + ":" + key;
   if (!mrope_input && !gqa_paged_fast_geometry(d)) {
     auto generic=runtime_configs.emplace(cache_key,
@@ -805,6 +867,7 @@ static int runtime_impl(
     runtime_last_source = cached->second.source.c_str();
     // Only the scalar config is needed on a hit. Do not copy or concatenate
     // diagnostic source strings in every steady-state model invocation.
+    remember(cached->second);
     return launch(cached->second.config);
   } else {
     selected = online ? hipdnn_ep::PagedAttentionResult{gqa_paged_default(d), "online"}
@@ -852,6 +915,7 @@ static int runtime_impl(
       runtime_last_key = runtime_configs.find(cache_key)->first.c_str() + cache_key.size() - key.size();
       runtime_last_source = runtime_configs.find(cache_key)->second.source.c_str();
       last_config = selected.config; last_config_valid = true;
+      remember(selected);
       // Finish cold preparation with the selected attention geometry. Append
       // and MRoPE were already completed once before tuning.
       rc = gqa_paged_attention_f16_launch(stream_ptr, d,
@@ -863,6 +927,7 @@ static int runtime_impl(
     runtime_configs[cache_key] = selected;
       runtime_last_key = runtime_configs.find(cache_key)->first.c_str() + cache_key.size() - key.size();
       runtime_last_source = runtime_configs.find(cache_key)->second.source.c_str();
+    remember(selected);
   }
   // The graph status is the device guard itself: no per-op status readback or
   // end-of-op synchronization is necessary. Inference completion consumes it.

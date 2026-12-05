@@ -303,19 +303,22 @@ void utPagedRuntimeCheckClassReuse() {
     };
     // Five classes: prefill, then decode max_kv in (32,64], (64,128], (128,256], (256,512].
     constexpr int kClasses = 5;
-    int first = 0, second = 0, reused = 0;
+    int first = 0, second = 0, reused = 0, async = 0;
     for (int pass = 0; pass < 2; ++pass)
       for (int i = 0; i <= steps; ++i) {
         const auto source = call(i);
         int &count = pass ? second : first;
         count += tuned(source);
         reused += source.find("->autotune:runtime-class") != std::string::npos;
+        async += source.find("->autotune:runtime-class-async") != std::string::npos;
         if (count > kClasses)
           throw std::runtime_error("class reuse: online tuning repeated within a length class (pass " +
                                    std::to_string(pass) + ", call " + std::to_string(i) + ", source " + source + ")");
       }
-    if (first < 1 || second > first || reused < steps - kClasses)
-      throw std::runtime_error("class reuse: unexpected tuning/reuse counts");
+    // Each synchronized selection seeds the single-request hint, so steady
+    // decode within a class launches without a metadata readback.
+    if (first < 1 || second > first || reused < steps - kClasses || async < steps)
+      throw std::runtime_error("class reuse: unexpected tuning/reuse/asynchronous counts");
     // Last decode output against an FP64-accumulated CPU reference.
     std::vector<uint16_t> got(size_t(H) * D);
     checked(hipMemcpy(got.data(), out, got.size() * 2, hipMemcpyDeviceToHost));
@@ -352,10 +355,40 @@ void utPagedRuntimeCheckClassReuse() {
           std::memcmp(&vpool[at], &v[size_t(t) * G * D], size_t(G) * D * 2))
         throw std::runtime_error("class reuse: appended cache bytes differ");
     }
+    // Invalid metadata on the asynchronous hinted path: the device validator
+    // must latch the status before any write, and the next call must observe
+    // it synchronously from the summary instead of launching again.
+    {
+      std::vector<uint16_t> out_before(size_t(H) * D);
+      checked(hipMemcpy(out_before.data(), out, out_before.size() * 2, hipMemcpyDeviceToHost));
+      const int32_t bad_past = -1;
+      auto *bad = upload(&bad_past, 4);
+      hip_paged_attention_f16_desc d{};
+      d.q = dq; d.k_new = dk; d.v_new = dv; d.k_pool = kp; d.v_pool = vp; d.o = out;
+      d.block_table = static_cast<int32_t *>(dt); d.cum = static_cast<int32_t *>(dc) + 2 * steps;
+      d.past_seqlens = static_cast<int32_t *>(bad); d.batch = 1; d.tokens = 1; d.num_heads = H;
+      d.kv_num_heads = G; d.head_dim = D; d.num_pages = pages; d.page_size = S; d.table_columns = pages;
+      d.local_window_size = -1;
+      const int bad_rc = utPagedRuntimeCall(p.get(), d);
+      const std::string bad_source = utPagedRuntimeSource();
+      const int bad_status = utPagedRuntimeStatus(p.get());
+      const int next_rc = utPagedRuntimeCall(p.get(), d);
+      std::vector<uint16_t> out_after(out_before.size()), kafter(kpool.size()), vafter(vpool.size());
+      checked(hipMemcpy(out_after.data(), out, out_after.size() * 2, hipMemcpyDeviceToHost));
+      checked(hipMemcpy(kafter.data(), kp, pool_bytes, hipMemcpyDeviceToHost));
+      checked(hipMemcpy(vafter.data(), vp, pool_bytes, hipMemcpyDeviceToHost));
+      if (bad_rc || bad_source.find("->autotune:runtime-class-async") == std::string::npos ||
+          bad_status != HIP_PAGED_ATTENTION_BAD_PAST || next_rc != HIP_PAGED_ATTENTION_BAD_PAST ||
+          out_after != out_before || kafter != kpool || vafter != vpool)
+        throw std::runtime_error("class reuse: asynchronous invalid metadata was not guarded (rc " +
+                                 std::to_string(bad_rc) + ", status " + std::to_string(bad_status) +
+                                 ", next " + std::to_string(next_rc) + ", source " + bad_source + ")");
+      utPagedRuntimeSetStatus(p.get(), 0);
+    }
     for (void *ptr : owned) checked(hipFree(ptr));
     owned.clear();
-    std::printf("RUNTIME_CLASS_REUSE PASS calls=%d distinct_lengths=%d tuned_first_pass=%d tuned_second_pass=%d class_reuse=%d relL2=%.3g\n",
-                2 * (steps + 1), steps + 1, first, second, reused, rel);
+    std::printf("RUNTIME_CLASS_REUSE PASS calls=%d distinct_lengths=%d tuned_first_pass=%d tuned_second_pass=%d class_reuse=%d asynchronous=%d relL2=%.3g async_invalid_guard=PASS\n",
+                2 * (steps + 1), steps + 1, first, second, reused, async, rel);
   } catch (...) {
     (void)hipDeviceSynchronize();
     for (void *ptr : owned) (void)hipFree(ptr);
