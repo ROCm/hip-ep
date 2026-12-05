@@ -5278,6 +5278,11 @@ static inline void dispatchPrefillV8x(
             else if (layout == 24) LAUNCH_V8X(BKV_, 2, 4);                      \
             else if (layout == 41) LAUNCH_V8X(BKV_, 4, 1);                      \
             else if (layout == 42) LAUNCH_V8X(BKV_, 4, 2);                      \
+            else if constexpr (PAGED && D == 256) {                             \
+                /* Page-only whole-group layout; dense never builds it. */      \
+                if (layout == 26) LAUNCH_V8X(BKV_, 2, 6);                       \
+                else              LAUNCH_V8X(BKV_, 2, 1);                       \
+            }                                                                   \
             else                   LAUNCH_V8X(BKV_, 2, 1);                      \
         } while (0)
     if (cfg.bkv == 32) V8X_LAYOUT(32);
@@ -5994,7 +5999,7 @@ GqaPagedConfig gqa_paged_legacy(const hip_paged_attention_f16_desc& d, hip_paged
   if(d.phase==HIP_PAGED_ATTENTION_DECODE) return {c.splits,c.bkv,0,0,0,0};
   return {c.splits,c.bkv,1,d.head_dim==256?0:2,1,d.head_dim==256?2:0};
 }
-// Decode 32, D256 prefill 2 x 12 (sliced and not), D128 prefill 36 v6x + 3
+// Decode 32, D256 prefill 2 x 14 (sliced and not), D128 prefill 36 v6x + 3
 // legacy + 2 x 12 ND.
 constexpr int kPagedMaxConfigs = 64;
 static int pagedConfigs(const hip_paged_attention_f16_desc& d,GqaPagedConfig* out) {
@@ -6006,11 +6011,17 @@ static int pagedConfigs(const hip_paged_attention_f16_desc& d,GqaPagedConfig* ou
         for (int splits : {0, 1, 2, 4, 8, 16, 32, 64}) out[n++] = {splits, 0, hb, 0, 0, 0};
     }
   } else if(d.head_dim==256) {
-    PrefillV8xCfg configs[kPrefillV8xMaxCandidates];
+    PrefillV8xCfg configs[kPrefillV8xMaxCandidates+2];
     const int count=prefillV8xCandidates(d.head_dim,d.num_heads,d.kv_num_heads,configs);
-    const bool sliced=gqa_paged_prefill_slices(d,nullptr)>1;
-    for(int i=0;i<count;++i){auto c=configs[i];out[n++]={0,c.bkv,c.hb,0,1,c.nd};}
-    if(sliced)for(int i=0;i<count;++i){auto c=configs[i];out[n++]={1,c.bkv,c.hb,0,1,c.nd};}
+    // A whole six-head KV group per block (12 waves) stages each K/V tile once
+    // for every query head of the group. Page only, within 64 KiB of LDS.
+    const int hpg=d.kv_num_heads>0?d.num_heads/d.kv_num_heads:0;
+    int total=count;
+    for(const auto lay:{PrefillV8xCfg{2,6,16},PrefillV8xCfg{2,6,32}})
+      if(hpg%lay.hb==0&&prefillV8xSmemBytes(lay)<=65536)configs[total++]=lay;
+    for(int i=0;i<total;++i){auto c=configs[i];out[n++]={0,c.bkv,c.hb,0,1,c.nd};}
+    if(gqa_paged_prefill_slices(d,nullptr)>1)
+      for(int i=0;i<total;++i){auto c=configs[i];out[n++]={1,c.bkv,c.hb,0,1,c.nd};}
   } else {
     PrefillV6xCfg configs[kPrefillV6xMaxCandidates];
     const int count=prefillV6xCandidates(d.head_dim,d.num_heads,d.kv_num_heads,d.local_window_size,configs,true);
