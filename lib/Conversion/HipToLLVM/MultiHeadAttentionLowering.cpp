@@ -12,7 +12,8 @@ namespace {
 // hip.multi_head_attention(ctx,
 //     query, [key], [value], [bias], [key_padding_mask], [attention_bias],
 //     [past_key], [past_value], [past_sequence_length], [cache_indirection],
-//     output, [present_key], [present_value], [qk]) {attributes...}
+//     [row_ids, col_ids], output, [present_key], [present_value], [qk])
+//     {attributes...}
 struct MultiHeadAttentionOpLowering
     : public ConvertOpToLLVMPattern<MultiHeadAttentionOp> {
   using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
@@ -59,6 +60,16 @@ struct MultiHeadAttentionOpLowering
         getMemRefPtrOrNull(adaptor.getPastSequenceLength());
     Value cacheIndirectionPtr =
         getMemRefPtrOrNull(adaptor.getCacheIndirection());
+    Value rowIdsPtr = getMemRefPtrOrNull(adaptor.getRowIds());
+    Value colIdsPtr = getMemRefPtrOrNull(adaptor.getColIds());
+    auto idsLen = [&](Value ids, Value converted) -> Value {
+      if (!ids)
+        return createI64Const(0);
+      return getMemRefDimSize(cast<MemRefType>(ids.getType()), /*dimIdx=*/0,
+                              converted, rewriter, loc);
+    };
+    Value rowIdsLen = idsLen(op.getRowIds(), adaptor.getRowIds());
+    Value colIdsLen = idsLen(op.getColIds(), adaptor.getColIds());
 
     Value outputPtr =
         extractContiguousMemRefPtr(adaptor.getOutput(), rewriter, loc);
@@ -167,6 +178,9 @@ struct MultiHeadAttentionOpLowering
         ptrType, // past_value
         ptrType, // past_sequence_length
         ptrType, // cache_indirection
+        // Optional id mask (2 pointers - both nullptr when absent)
+        ptrType, // row_ids
+        ptrType, // col_ids
         // Outputs (4 pointers - last 3 may be nullptr)
         ptrType, // output
         ptrType, // present_key
@@ -177,7 +191,7 @@ struct MultiHeadAttentionOpLowering
         f32Type, // mask_filter_value
         f32Type, // scale
         i64Type, // unidirectional
-        // Shape info (7 values)
+        // Shape info (10 values)
         i64Type, // batch_size
         i64Type, // seq_len_q
         i64Type, // seq_len_kv
@@ -185,7 +199,9 @@ struct MultiHeadAttentionOpLowering
         i64Type, // v_hidden
         i64Type, // head_size
         i64Type, // query_rank
-        i64Type  // element_size_bytes
+        i64Type, // element_size_bytes
+        i64Type, // row_ids_len
+        i64Type  // col_ids_len
     };
 
     FailureOr<LLVM::LLVMFuncOp> funcOp = LLVM::lookupOrCreateFn(
@@ -193,22 +209,24 @@ struct MultiHeadAttentionOpLowering
     if (failed(funcOp))
       return failure();
 
-    SmallVector<Value> args = {statePtr,
-                               // Per-instance op-state slot (threaded by
-                               // --assign-op-state-slots)
-                               getOpStateSlotValue(op, rewriter, loc),
-                               // Inputs (10)
-                               queryPtr, keyPtr, valuePtr, biasPtr,
-                               keyPaddingMaskPtr, attentionBiasPtr, pastKeyPtr,
-                               pastValuePtr, pastSequenceLengthPtr,
-                               cacheIndirectionPtr,
-                               // Outputs (4)
-                               outputPtr, presentKeyPtr, presentValuePtr, qkPtr,
-                               // Attributes (4)
-                               numHeads, maskFilterValue, scale, unidirectional,
-                               // Shape info (7)
-                               batchSize, seqLenQ, seqLenKV, queryHidden,
-                               vHidden, headSize, queryRankVal, elemSizeVal};
+    SmallVector<Value> args = {
+        statePtr,
+        // Per-instance op-state slot (threaded by
+        // --assign-op-state-slots)
+        getOpStateSlotValue(op, rewriter, loc),
+        // Inputs (10)
+        queryPtr, keyPtr, valuePtr, biasPtr, keyPaddingMaskPtr,
+        attentionBiasPtr, pastKeyPtr, pastValuePtr, pastSequenceLengthPtr,
+        cacheIndirectionPtr,
+        // Id mask (2)
+        rowIdsPtr, colIdsPtr,
+        // Outputs (4)
+        outputPtr, presentKeyPtr, presentValuePtr, qkPtr,
+        // Attributes (4)
+        numHeads, maskFilterValue, scale, unidirectional,
+        // Shape info (10)
+        batchSize, seqLenQ, seqLenKV, queryHidden, vHidden, headSize,
+        queryRankVal, elemSizeVal, rowIdsLen, colIdsLen};
 
     LLVM::CallOp::create(rewriter, loc, *funcOp, args);
 
