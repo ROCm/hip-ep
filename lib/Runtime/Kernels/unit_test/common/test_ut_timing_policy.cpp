@@ -88,12 +88,12 @@ int main() {
   assert(std::string(Policy::standard().name()) == "standard");
   assert(std::string(Policy{}.name()) == "confirm");
 
-  // Confirm requires the full GPU-time goal and at least two complete calls
-  // per group. Shorter named presets keep the original v3 behavior below.
+  // Stable calls stop at whichever of the call goal (after the GPU-time
+  // floor) or the GPU-time goal comes first; no global iteration cap.
   struct Case { double call_ms; double gpu_ms; uint64_t calls; };
-  for (const Case c : {Case{0.001, 10000.0, 10000000}, Case{0.1, 10000.0, 100000},
-                       Case{10.0, 10000.0, 1000}, Case{3000.0, 30000.0, 10},
-                       Case{25000.0, 250000.0, 10}}) {
+  for (const Case c : {Case{0.001, 100.0, 100000}, Case{0.1, 1000.0, 10000},
+                       Case{10.0, 10000.0, 1000}, Case{3000.0, 15000.0, 5},
+                       Case{25000.0, 125000.0, 5}}) {
     uint64_t actual_calls = 0;
     auto r = measure(Policy{}, [&](uint32_t n) {
       assert(n >= 1 && n <= 64);
