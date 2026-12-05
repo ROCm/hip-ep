@@ -926,6 +926,11 @@ def Hip_MatMulNBitsOp : Hip_DpsOp_WithInfer<"matmul_nbits", "Output", [AttrSized
       g_idx: GPTQ group ordering indices (deprecated)
       bias: output bias vector [N]
 
+    `row_offset` (default 0) uses rows [row_offset, row_offset + N) of B,
+    scales, zero_points and bias, so one weight can serve several GEMMs over
+    disjoint row ranges (see MatMulNBitsSplitSlicedOutput). A nonzero offset
+    needs static weight shapes with at least row_offset + N rows and no g_idx.
+
     Uses destination-passing style: output buffer is provided as argument.
 
     Example:
@@ -953,7 +958,8 @@ def Hip_MatMulNBitsOp : Hip_DpsOp_WithInfer<"matmul_nbits", "Output", [AttrSized
     I64Attr:$block_size,
     I64Attr:$accuracy_level,
     I64Attr:$zp_elem_size,  // zero_points element size: 1=uint8 packed, 2=fp16
-    DefaultValuedAttr<I64Attr, "2">:$scale_elem_size // scales element size in bytes: 2=fp16, 4=fp32
+    DefaultValuedAttr<I64Attr, "2">:$scale_elem_size, // scales element size in bytes: 2=fp16, 4=fp32
+    DefaultValuedAttr<I64Attr, "0">:$row_offset // first weight row used
   );
 
   let assemblyFormat = [{
@@ -965,11 +971,100 @@ def Hip_MatMulNBitsOp : Hip_DpsOp_WithInfer<"matmul_nbits", "Output", [AttrSized
     `outs` `(` $output `:` type($output) `)`
     attr-dict (`:` type($result_tensors)^)?
   }];
+  let hasVerifier = 1;
 
   // OpStateOpInterface: construct this MatMulNBits instance's per-session
   // zero_points unpack cache (MatmulNbitsState). No compile-time params — the
   // cache fills lazily per call. The construct fn stores the state into
   // op_states[slot] itself.
+  let extraClassDeclaration = [{
+    ::mlir::Value generateOpStateInit(::mlir::OpBuilder &builder,
+                                      ::mlir::Location loc,
+                                      ::mlir::Value statePtr, int32_t slot) {
+      return ::mlir::hip::emitOpStateConstruct(
+          builder, loc, statePtr, slot,
+          "hipdnn_ep_op_state_construct_matmul_nbits", {});
+    }
+  }];
+}
+
+def Hip_MatMulNBitsHcPreMixOp : Hip_DpsOp_AutoReify<
+    "matmul_nbits_hc_pre_mix", [OpStateOpInterface,
+        DeclareOpInterfaceMethods<InferTypeOpInterface, ["inferReturnTypes"]>]> {
+  let summary = "hip.matmul_nbits feeding the feature gate of hip.hyper_connection_pre_mix";
+  let description = [{
+    A `hip.matmul_nbits` without zero points, g_idx or bias whose only user
+    is a flattened `hip.hyper_connection_pre_mix` with `gate_layout =
+    "feature"` and `gate_sigmoid = 1`, as one op. With G = A @ dequant(B)^T
+    of shape [..., N] and N = branches * hidden:
+
+      output[r, h] = reduction_scale *
+                     sum_c streams[r, c * hidden + h] * sigmoid(G[r, c * hidden + h])
+
+    G and sigmoid(G) are rounded to the element type, as the unfused pair
+    stores them. `streams` is [..., branches * hidden] and `output` is
+    [..., hidden]. At prefill the runtime keeps G in registers (one WMMA
+    kernel); otherwise it runs the two ops through a scratch buffer, so the
+    op state is the `hip.matmul_nbits` one. Optional quant_outputs follow
+    the contract of `hip.hyper_connection_pre_mix` for single-row decode.
+
+    Example:
+    ```mlir
+    hip.matmul_nbits_hc_pre_mix(%handle)
+        ins(%A, %B, %scales, %streams : memref<1x64x320xf16, 1>,
+            memref<10240x10x16xui8, 1>, memref<10240x10xf16, 1>,
+            memref<1x64x10240xf16, 1>)
+        outs(%output : memref<1x64x2560xf16, 1>)
+        {K = 320 : i64, N = 10240 : i64, bits = 4 : i64, block_size = 32 : i64,
+         branches = 4 : i64, hidden = 2560 : i64,
+         reduction_scale = 2.500000e-01 : f32}
+    ```
+  }];
+
+  let arguments = (ins
+    Hip_ContextType:$handle,
+    Hip_TensorOrMemRef:$A,
+    Hip_TensorOrMemRef:$B,
+    Hip_TensorOrMemRef:$scales,
+    Hip_TensorOrMemRef:$streams,
+    Hip_TensorOrMemRef:$output,
+    Variadic<Hip_TensorOrMemRef>:$quant_outputs,
+    I64Attr:$K,
+    I64Attr:$N,
+    I64Attr:$bits,
+    I64Attr:$block_size,
+    DefaultValuedAttr<I64Attr, "2">:$scale_elem_size,
+    I64Attr:$branches,
+    I64Attr:$hidden,
+    F32Attr:$reduction_scale,
+    DefaultValuedAttr<I64Attr, "0">:$quant_block_size
+  );
+
+  let assemblyFormat = [{
+    `(` $handle `)` `ins` `(` $A `,` $B `,` $scales `,` $streams `:`
+    type($A) `,` type($B) `,` type($scales) `,` type($streams) `)`
+    `outs` `(` $output `:` type($output) `)`
+    (`quant_outs` `(` $quant_outputs^ `:` type($quant_outputs) `)`)?
+    attr-dict (`:` type($result_tensors)^)?
+  }];
+  let hasVerifier = 1;
+  let extraClassDefinition = reifyClassDefinition # [{
+    ::llvm::LogicalResult $cppClass::inferReturnTypes(
+        ::mlir::MLIRContext *, ::std::optional<::mlir::Location>,
+        ::mlir::ValueRange operands, ::mlir::DictionaryAttr attrs,
+        ::mlir::PropertyRef props, ::mlir::RegionRange regions,
+        ::llvm::SmallVectorImpl<::mlir::Type> &results) {
+      $cppClass::Adaptor adaptor(operands, attrs, props, regions);
+      if (auto t = ::llvm::dyn_cast<::mlir::RankedTensorType>(
+              adaptor.getOutput().getType()))
+        results.push_back(t);
+      for (::mlir::Value q : adaptor.getQuantOutputs())
+        if (auto t = ::llvm::dyn_cast<::mlir::RankedTensorType>(q.getType()))
+          results.push_back(t);
+      return ::mlir::success();
+    }
+  }];
+
   let extraClassDeclaration = [{
     ::mlir::Value generateOpStateInit(::mlir::OpBuilder &builder,
                                       ::mlir::Location loc,
@@ -5088,6 +5183,13 @@ def Hip_MultiHeadAttentionOp : Hip_DpsOp_AutoReify<"multi_head_attention", [Attr
       9. past_sequence_length  (optional, M) - used with buffer sharing
      10. cache_indirection     (optional, M) - beam-search cache routing
 
+    Optional id mask (not in the MS spec; produced by the vision attention
+    fusion from a frame-masked softmax):
+      row_ids, col_ids (i64, rank 1, both or neither) - query q keeps key k
+          only when row_ids[q] == col_ids[k]; each vector is as long as the
+          axis it indexes, or 1 to broadcast. Printed as
+          `ids(%row_ids, %col_ids : type, type)` after `ins(...)`.
+
     DPS output buffers (1-4):
       output         (required, T) - (batch, seq_q, v_hidden)
       present_key    (optional, T) - present KV cache for key
@@ -5146,6 +5248,10 @@ def Hip_MultiHeadAttentionOp : Hip_DpsOp_AutoReify<"multi_head_attention", [Attr
     // Input 10: cache_indirection (optional - beam-search cache routing)
     Optional<Hip_TensorOrMemRef>:$cache_indirection,
 
+    // Optional id mask (both or neither)
+    Optional<Hip_TensorOrMemRef>:$row_ids,
+    Optional<Hip_TensorOrMemRef>:$col_ids,
+
     // === DPS output buffers (1-4) ===
     Hip_TensorOrMemRef:$output,
     Optional<Hip_TensorOrMemRef>:$present_key,
@@ -5183,6 +5289,8 @@ def Hip_MultiHeadAttentionOp : Hip_DpsOp_AutoReify<"multi_head_attention", [Attr
         ( `,` type($past_sequence_length)^ )?
         ( `,` type($cache_indirection)^ )?
     `)`
+    ( `ids` `(` $row_ids^ `,` $col_ids `:` type($row_ids) `,` type($col_ids)
+      `)` )?
     `outs` `(`
         $output
         ( `,` $present_key^ )?
@@ -5196,6 +5304,8 @@ def Hip_MultiHeadAttentionOp : Hip_DpsOp_AutoReify<"multi_head_attention", [Attr
     `)`
     attr-dict (`:` type($result_tensors)^)?
   }];
+
+  let hasVerifier = 1;
 
   // OpStateOpInterface: construct this MHA instance's per-session hipBLASLt
   // GEMM descriptor/algo cache (MhaState). No compile-time params — the cache

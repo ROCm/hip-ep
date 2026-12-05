@@ -5033,6 +5033,34 @@ void MatMulNBitsWMMA_ZP(
         group_size, num_groups_k, C, ldc, swizzle_n, b_row_bytes);
 }
 
+// MatMulNBits (int4, no zero points) fused with the HyperConnectionPreMix that
+// reads its output as a feature gate; see HC_BRANCHES in
+// matmul_nbits_wmma_core.h. One branch per warp-column tile, so WT_N branches.
+// B is the weight already dequantized to fp16 [WT_N * hidden, K].
+template <int BM_T, int BN_T, int WT_M, int WT_N, int WAVES_EU, int BK_T>
+__global__
+__attribute__((amdgpu_flat_work_group_size(
+    GEMM_WG_SZ(BM_T, BN_T, WT_M, WT_N),
+    GEMM_WG_SZ(BM_T, BN_T, WT_M, WT_N))))
+__attribute__((amdgpu_waves_per_eu(WAVES_EU)))
+void MatMulNBitsWMMA_HcPreMix(
+    int M, int hidden, int K,
+    const _Float16* __restrict__ A,
+    const _Float16* __restrict__ B_fp16,
+    const _Float16* __restrict__ streams,
+    _Float16* __restrict__ C, float reduction_scale)
+{
+    // swizzle_n = 1 walks the grid row-major: all hidden/32 column blocks of
+    // one 128-row A band run back to back while the whole fp16 B stays in L2.
+    // The default 4-wide swizzle measured 9.5 vs 5.8 ms at M=18397, H=2560,
+    // K=320 on gfx1151.
+    GemmFp16U4Impl<BM_T, BN_T, WT_M, WT_N, false, true, false, BK_T, false,
+                   false, false, false, false, 4, false, WT_N>(
+        M, WT_N * hidden, K, A, K, B_fp16, nullptr, nullptr, 0, 0, C, hidden,
+        /*swizzle_n=*/1, /*b_row_bytes=*/0, 0, 0, BM_T, nullptr, nullptr,
+        streams, hidden, reduction_scale);
+}
+
 // GemmFp16U4ImplX entries. VARIANT packs the pipeline options of
 // matmul_nbits_wmma_core_x.h in bits 0-6 (see WmmaConfig::variant); bit 7
 // selects the CU-mode build of the same kernel.
@@ -7159,6 +7187,47 @@ extern "C" int hip_matmul_nbits_u4_wmma_padrow(
     return hip_matmul_nbits_u4_wmma_stride(stream, cfg, M, N, K, group_size, A,
                                            lda, dst, scales, zeros, C, ldc,
                                            b_row_bytes);
+}
+
+/* The 128x128 WT2x4 BK32 tile of the dense table (6 waves per EU, see
+ * WMMA_TILE_CASE_WT24): WT_N = 4 gives one warp-column tile per branch, and
+ * each block covers 128 rows x 32 hidden columns of the output.
+ *
+ * B is dequantized into the shared dq+GEMM buffer first, as the !fused configs
+ * do. With K this small every 128-row band re-dequantizes its B tile in the
+ * fused-dequant loop; the separate pass costs ~0.04 ms and saved ~0.8 ms of
+ * ~6.6 ms at M=18397, H=2560, K=320 on gfx1151. */
+extern "C" int hip_matmul_nbits_u4_hc_pre_mix(
+    void* stream, int M, int hidden, int K, int group_size, const void* A,
+    const void* B, const void* scales, const void* streams, void* output,
+    float reduction_scale, void* dequant_scratch)
+{
+    constexpr int kBM = 128, kBN = 128, kWtM = 2, kWtN = 4, kBK = 32;
+    constexpr int kThreads = GEMM_WG_SZ(kBM, kBN, kWtM, kWtN);
+    const int N = kWtN * hidden;
+    // dequant_u4_to_fp16 converts 8 nibbles of one quant group per thread and
+    // indexes rows with grid.y.
+    if (hipdnn_device_is_wave64() || M <= 0 || hidden <= 0 || K % kBK != 0 ||
+        group_size <= 0 || group_size % 8 != 0 || N > dequantMaxGridY())
+        return -1;
+    _Float16* b_fp16 = static_cast<_Float16*>(dequant_scratch);
+    if (!b_fp16) return -1;
+    const int ngk = (K + group_size - 1) / group_size;
+    const int h_per_block = kBN / kWtN;
+    const dim3 grid(static_cast<unsigned>((hidden + h_per_block - 1) / h_per_block),
+                    static_cast<unsigned>((M + kBM - 1) / kBM));
+    const auto s = static_cast<hipStream_t>(stream);
+    (void)hipGetLastError();
+    launchDequant(s, static_cast<const unsigned char*>(B),
+                  static_cast<const _Float16*>(scales), nullptr, b_fp16, N, K,
+                  group_size, ngk);
+    hipLaunchKernelGGL(
+        HIP_KERNEL_NAME(MatMulNBitsWMMA_HcPreMix<kBM, kBN, kWtM, kWtN, 6, kBK>),
+        grid, dim3(kThreads), 0, s, M, hidden, K,
+        static_cast<const _Float16*>(A), b_fp16,
+        static_cast<const _Float16*>(streams), static_cast<_Float16*>(output),
+        reduction_scale);
+    return static_cast<int>(hipGetLastError());
 }
 
 /* =======================================================================

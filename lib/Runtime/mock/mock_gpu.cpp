@@ -709,20 +709,25 @@ int wrap_multi_head_attention(
     void *query, void *key, void *value, void *bias, void *key_padding_mask,
     void *attention_bias, void *past_key, void *past_value,
     void *past_sequence_length, void *cache_indirection,
+    // Optional id mask
+    void *row_ids, void *col_ids,
     // Outputs (4)
     void *output, void *present_key, void *present_value, void *qk,
     // Attributes (4)
     int64_t num_heads, float mask_filter_value, float scale,
     int64_t unidirectional,
-    // Shape info (8)
+    // Shape info (10)
     int64_t batch_size, int64_t seq_len_q, int64_t seq_len_kv,
     int64_t query_hidden, int64_t v_hidden, int64_t head_size,
-    int64_t query_rank, int64_t element_size_bytes) {
+    int64_t query_rank, int64_t element_size_bytes, int64_t row_ids_len,
+    int64_t col_ids_len) {
   if (!state) {
     fprintf(stderr, "Invalid state in wrap_multi_head_attention\n");
     return -1;
   }
   (void)op_state_slot;
+  (void)row_ids;
+  (void)col_ids;
 
   (void)query;
   (void)bias;
@@ -748,9 +753,11 @@ int wrap_multi_head_attention(
              (long long)batch_size, (long long)seq_len_q,
              (long long)seq_len_kv);
   MOCK_PRINT("[MOCK]   query_hidden=%lld, v_hidden=%lld, head_size=%lld, "
-             "query_rank=%lld, elem_size=%lld)\n",
+             "query_rank=%lld, elem_size=%lld,\n",
              (long long)query_hidden, (long long)v_hidden, (long long)head_size,
              (long long)query_rank, (long long)element_size_bytes);
+  MOCK_PRINT("[MOCK]   row_ids_len=%lld, col_ids_len=%lld)\n",
+             (long long)row_ids_len, (long long)col_ids_len);
 
   return 0;
 }
@@ -2157,6 +2164,34 @@ int wrap_matmul_nbits(RuntimeState *state, int op_state_slot, const void *A,
              zero_points ? "yes" : "null", g_idx ? "yes" : "null",
              bias ? "yes" : "null");
 
+  return 0;
+}
+
+int wrap_matmul_nbits_hc_pre_mix(
+    RuntimeState *state, int op_state_slot, const void *A, const void *B,
+    const void *scales, const void *streams, void *output, int64_t rows,
+    int64_t N, int64_t K, int64_t bits, int64_t block_size, int64_t elem_size,
+    int64_t scale_elem_size, int64_t branches, int64_t hidden,
+    float reduction_scale, void *a_quant, void *a_scale) {
+  (void)op_state_slot;
+  (void)A;
+  (void)B;
+  (void)scales;
+  (void)streams;
+  (void)output;
+  (void)a_quant;
+  (void)a_scale;
+  if (!state) {
+    fprintf(stderr, "Invalid state in wrap_matmul_nbits_hc_pre_mix\n");
+    return -1;
+  }
+  MOCK_PRINT(
+      "[MOCK] wrap_matmul_nbits_hc_pre_mix(rows=%lld, N=%lld, K=%lld, "
+      "bits=%lld, block_size=%lld, elem_size=%lld, scale_elem_size=%lld, "
+      "branches=%lld, hidden=%lld, scale=%f)\n",
+      (long long)rows, (long long)N, (long long)K, (long long)bits,
+      (long long)block_size, (long long)elem_size, (long long)scale_elem_size,
+      (long long)branches, (long long)hidden, (double)reduction_scale);
   return 0;
 }
 

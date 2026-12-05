@@ -32,12 +32,15 @@
 
 #include "fusion_utils.hpp"
 #include "gelu_fusion.hpp"
+#include "hc_pre_mix_gemm_fusion.hpp"
 #include "linear_attention_group_fold.hpp"
 #include "matmul_nbits_group.hpp"
+#include "matmul_nbits_split_fusion.hpp"
 #include "patch_embed_conv_to_gemm.hpp"
 #include "scaled_masked_softmax_fusion.hpp"
 #include "swiglu_fusion.hpp"
 #include "transpose_removal/transpose_removal.hpp"
+#include "vision_attention_fusion.hpp"
 
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/PDL/IR/PDL.h"
@@ -863,6 +866,17 @@ constexpr unsigned kLinearAttentionGroupFoldBenefit = 1;
 /// The only pattern rooted at `hip.miopen.softmax`.
 constexpr unsigned kScaledMaskedSoftmaxFusionBenefit = 1;
 
+/// The only pattern rooted at `hip.transpose`. It consumes the
+/// `hip.scaled_masked_softmax` the pattern above produces; the greedy driver
+/// revisits the chain once that exists.
+constexpr unsigned kVisionAttentionFusionBenefit = 1;
+
+/// The only pattern rooted at `hip.hyper_connection_pre_mix`.
+constexpr unsigned kHcPreMixGemmFusionBenefit = 1;
+
+// Use standalone offsets when the grouped projection patterns decline.
+constexpr unsigned kMatMulNBitsSplitSlicedOutputBenefit = 0;
+
 /// apply this directory's patterns to every function body in module, failure
 /// means the embedded PDLL patterns will not parse or the driver failed
 ///
@@ -885,6 +899,12 @@ inline mlir::LogicalResult run(mlir::ModuleOp module,
       patterns, mlir::PatternBenefit(kLinearAttentionGroupFoldBenefit));
   populateScaledMaskedSoftmaxFusionPattern(
       patterns, mlir::PatternBenefit(kScaledMaskedSoftmaxFusionBenefit));
+  populateVisionAttentionFusionPattern(
+      patterns, mlir::PatternBenefit(kVisionAttentionFusionBenefit));
+  populateHcPreMixGemmFusionPattern(
+      patterns, mlir::PatternBenefit(kHcPreMixGemmFusionBenefit));
+  populateMatMulNBitsSplitSlicedOutputPattern(
+      patterns, mlir::PatternBenefit(kMatMulNBitsSplitSlicedOutputBenefit));
 
   // pdl patterns here
   if (pdlBuffer.getBufferSize() != 0) {
