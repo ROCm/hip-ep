@@ -900,10 +900,11 @@ int wrap_matmul_nbits_group(
   if (!state || !A || nseg < 1 || nseg > HIP_MATMUL_GROUP_MAX_SEGMENTS ||
       (epilogue != HIP_MATMUL_GROUP_EPI_CONCAT && !silu) ||
       (silu && (nseg != 2 || N0 != N1 || elem_size != 2))) {
-    fprintf(stderr,
-            "wrap_matmul_nbits_group: unsupported group (nseg=%lld epi=%lld "
-            "elem=%lld)\n",
-            (long long)nseg, (long long)epilogue, (long long)elem_size);
+    fprintf(
+        stderr,
+        "error: wrap_matmul_nbits_group: unsupported group (nseg=%lld epi=%lld "
+        "elem=%lld)\n",
+        (long long)nseg, (long long)epilogue, (long long)elem_size);
     return -1;
   }
   const void *Bs[HIP_MATMUL_GROUP_MAX_SEGMENTS] = {B0, B1, B2, B3};
@@ -917,7 +918,7 @@ int wrap_matmul_nbits_group(
   for (int64_t s = 0; s < nseg; ++s) {
     if (!Bs[s] || !Ss[s] || (!Zs[s] && has_zp) ||
         (!Os[s] && (!silu || s == 0))) {
-      fprintf(stderr, "wrap_matmul_nbits_group: null segment %lld\n",
+      fprintf(stderr, "error: wrap_matmul_nbits_group: null segment %lld\n",
               (long long)s);
       return -1;
     }
@@ -925,7 +926,7 @@ int wrap_matmul_nbits_group(
 
   void *stream = hipdnn_ep_state_get_stream(state);
   if (!stream) {
-    fprintf(stderr, "wrap_matmul_nbits_group: null stream\n");
+    fprintf(stderr, "error: wrap_matmul_nbits_group: null stream\n");
     return -1;
   }
 
