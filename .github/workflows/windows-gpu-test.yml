@@ -30,6 +30,9 @@ permissions:
   contents: read
   actions: read
 
+env:
+  PYTHONIOENCODING: utf-8
+
 jobs:
   test:
     runs-on: ${{ inputs.docs_only && 'ubuntu-latest' || 'StrixHalo' }}
@@ -1349,10 +1352,40 @@ jobs:
           python-version: "3.14"
 
       - name: Download GPU test package
-        uses: actions/download-artifact@v4
-        with:
-          name: gpu-test-package
-          path: gpu-test-package
+        id: accuracy_package
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $false
+          $workspaceRoot = (Resolve-Path -LiteralPath $env:GITHUB_WORKSPACE).Path
+          $packageDir = Join-Path $workspaceRoot "gpu-test-package"
+          if ([IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($packageDir)) -ne $workspaceRoot.TrimEnd('\', '/')) {
+            throw "Package cleanup target must be directly under GITHUB_WORKSPACE"
+          }
+          $required = @(
+            "bin/hipgpu.dll", "bin/amdgpu-ep.dll", "bin/onnxruntime.dll",
+            "lib", "wheels/onnxruntime_directml-*.whl",
+            "wheels/onnxruntime_genai_directml-*.whl"
+          )
+          for ($attempt = 1; $attempt -le 3; $attempt++) {
+            if (Test-Path -LiteralPath $packageDir) {
+              Remove-Item -LiteralPath $packageDir -Recurse -Force
+            }
+            gh run download "${{ github.run_id }}" --repo "${{ github.repository }}" --name gpu-test-package --dir $packageDir
+            $downloadExit = $LASTEXITCODE
+            $missing = @($required | Where-Object { -not (Test-Path (Join-Path $packageDir $_)) })
+            if ($downloadExit -eq 0 -and $missing.Count -eq 0) {
+              Write-Host "Validated gpu-test-package from run ${{ github.run_id }}"
+              break
+            }
+            Write-Warning "Package download attempt $attempt failed (exit $downloadExit), missing: $($missing -join ', ')"
+            if ($attempt -eq 3) {
+              throw "Could not download a complete gpu-test-package"
+            }
+            Start-Sleep -Seconds 10
+          }
 
       # -----------------------------------------------------------------------
       # GenAI accuracy: hipdnn-accuracy-test on each model in matrix.models
@@ -1373,7 +1406,7 @@ jobs:
           sparse-checkout: test/genai_accuracy
 
       - name: Prepare GenAI accuracy (framework, venv, models)
-        if: ${{ always() }}
+        if: ${{ !cancelled() && steps.accuracy_package.outcome == 'success' }}
         timeout-minutes: 300
         shell: pwsh
         run: |
@@ -1393,7 +1426,7 @@ jobs:
           exit $LASTEXITCODE
 
       - name: Run GenAI accuracy
-        if: ${{ always() }}
+        if: ${{ !cancelled() && steps.accuracy_package.outcome == 'success' }}
         timeout-minutes: 240
         shell: pwsh
         run: |
