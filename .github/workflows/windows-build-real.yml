@@ -173,10 +173,10 @@ jobs:
           fi
           cp "$PERF_TEST" staging/bin/
 
-          # ORT DLLs + DirectML.dll – from the install prefix
+          # ORT DLLs – from the install prefix. onnxruntime.dll only
+          # delay-loads DirectML.dll for the DML EP, which no test uses.
           cp "$PREBUILT/bin/onnxruntime.dll" staging/bin/
           cp "$PREBUILT/bin/onnxruntime_providers_shared.dll" staging/bin/
-          cp "$PREBUILT/bin/DirectML.dll" staging/bin/
 
           # MorphiZen EP DLL + per-arch custom_kernels_gfx<arch>.dll + other
           # install DLLs/EXEs (kernel DLL must sit next to the EP DLL so
