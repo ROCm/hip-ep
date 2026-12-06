@@ -1121,6 +1121,8 @@ HIP_KERNEL_API int hip_gqa_dequant_kv_i8_to_fp16(
 /* Internal GQA RoPE (half-rotated):
  * out[d] = in[d]*cos - in[d+half]*sin
  * out[d+half] = in[d+half]*cos + in[d]*sin
+ * for d < half_rot, with cos/sin rows of width half_rot. When
+ * 2*half_rot < head_dim the remaining dims are copied unrotated.
  * seqlens_k: optional device pointer [B] int32. When non-null, past_len is
  * derived from seqlens_k[b]+1-seq_len and the host past_len is ignored.
  * element_size_bytes: 2 = fp16, 4 = fp32. */
@@ -3035,6 +3037,32 @@ HIP_KERNEL_API int hip_matmul_nbits_dp4a_group(
     const int64_t* N, int64_t K, int64_t block_size, int epilogue,
     int quantize_a, void* a_qb_scratch, void* a_scale_scratch);
 
+/**
+ * hip_matmul_nbits_dp4a_group (HIP_MATMUL_GROUP_EPI_CONCAT) for 2..8
+ * activation rows, the rows of a speculative verify call: one quantization of
+ * the M rows into the scratch and one launch for every segment. In lookup
+ * mode a segment's output is bit for bit what hip_matmul_nbits_dp4a gives for
+ * it alone (the same block size, so the same summation order).
+ *   A         : fp16 [M, K]
+ *   out[s]    : fp16 [M, N[s]]
+ *   a_qb_scratch    : >= M*K bytes
+ *   a_scale_scratch : >= M*K/block_size floats
+ * B, scales, zp_u8, N, K and block_size as for hip_matmul_nbits_dp4a_group.
+ * Returns a hipError_t; hipErrorInvalidValue for a group
+ * hip_matmul_nbits_dp4a_group_rows_supported refuses.
+ */
+HIP_KERNEL_API int hip_matmul_nbits_dp4a_group_rows(
+    void* stream, const void* A, int64_t M, int nseg, const void* const* B,
+    const void* const* scales, const void* const* zp_u8, void* const* out,
+    const int64_t* N, int64_t K, int64_t block_size,
+    void* a_qb_scratch, void* a_scale_scratch);
+
+/* 1 when hip_matmul_nbits_dp4a_group_rows takes this shape, else 0: 2..8
+ * rows, K a multiple of 32 and of a power-of-two block_size >= 32, and K past
+ * the range where hip_matmul_nbits_dp4a runs its column-per-thread kernel. */
+HIP_KERNEL_API int hip_matmul_nbits_dp4a_group_rows_supported(
+    int64_t M, int64_t K, int64_t block_size);
+
 /** out[i] = silu(gate[i]) * up[i], fp16, n elements. `out` may be `gate`. */
 HIP_KERNEL_API int hip_matmul_nbits_silu_mul(void* stream, const void* gate,
                                              const void* up, void* out,
@@ -3519,7 +3547,9 @@ HIP_KERNEL_API int hip_qmoe_build_row_tile_classes(
 /* One-launch ragged quantized MatMulNBits over every row group/expert.
  * input_row_ids may be null for already-sorted input rows; otherwise it maps
  * each sorted output row to a source input row (FC1 fused gather).
- * zero_points_u8 is already unpacked [E,N,ceil(K/block_size)] or null.
+ * zero_points_u8 is null, or for bits=4 unpacked to one byte per group
+ * [E,N,ceil(K/block_size)], for bits=2 the ONNX packing (four per byte,
+ * [E,N,ceil(ceil(K/block_size)/4)]).
  * block_size must be a power of two and at least 32.
  */
 HIP_KERNEL_API int hip_qmoe_ragged_matmul_nbits(
@@ -3545,12 +3575,14 @@ HIP_KERNEL_API int hip_qmoe_ragged_matmul_nbits(
 /* Query the exact grid policy used by hip_qmoe_ragged_matmul_nbits. With no
  * benchmark override, the returned grid is min(upper_tasks, occupancy_window
  * * factor), where factor is 1 below 512 total rows and 2 otherwise, and the
- * occupancy window is queried for the adaptive 128-thread kernel on the
- * current HIP device. Output pointers are host-side.
+ * occupancy window is queried for the adaptive 128-thread kernel of the given
+ * weight width (2 or 4) on the current HIP device. Output pointers are
+ * host-side.
  */
 HIP_KERNEL_API int hip_qmoe_ragged_matmul_nbits_get_launch_config(
     int64_t total_rows,
     int64_t N,
+    int64_t bits,
     int32_t* device_cu_count,
     int32_t* resident_blocks_per_cu,
     int32_t* grid_blocks,
@@ -3558,12 +3590,15 @@ HIP_KERNEL_API int hip_qmoe_ragged_matmul_nbits_get_launch_config(
 
 /* Query the process-latched stage policy's task kind for a row group.
  * is_fc1=1 selects the gather/FC1 policy and is_fc1=0 the contiguous/FC2
- * policy. policy_id is P0..P3 and task_kind is GEMV=0, WMMA16=1, WMMA64=2.
- * This internal query keeps the standalone boundary/fallback test aligned with
- * the exact selector used by the production kernel.
+ * policy; bits (2 or 4) and K apply the 2-bit GEMV row limit, which depends on
+ * K. policy_id is P0..P3 and task_kind is GEMV=0, WMMA16=1, WMMA64=2. This
+ * internal query keeps the standalone boundary/fallback test aligned with the
+ * exact selector used by the production kernel.
  */
 HIP_KERNEL_API int hip_qmoe_ragged_matmul_nbits_get_task_kind(
     int64_t is_fc1,
+    int64_t bits,
+    int64_t K,
     int64_t row_count,
     int32_t* policy_id,
     int32_t* task_kind);
@@ -3665,6 +3700,22 @@ HIP_KERNEL_API int hip_qmoe_decode_fused_dp4a(
     int64_t k, int64_t block_size,
     float swiglu_alpha, float swiglu_beta, float swiglu_limit,
     int64_t element_size_bytes, int64_t num_tokens);
+
+// W2A8 dp4a decode for 2-bit experts (fp16, packed 2-bit zero points or
+// none). Same buffers as hip_qmoe_decode_fused_dp4a plus a_sum_in
+// ([num_tokens, hidden/64] int32) and a_sum_mid ([num_tokens*k, inter/64]
+// int32). Returns -1 without launching unless block_size is a power of two in
+// [64, 512] dividing hidden and inter.
+HIP_KERNEL_API int hip_qmoe_decode_fused_dp4a_u2(
+    void* stream, const void* input, const void* expert_indices,
+    const void* expert_weights, const void* fc1_weights, const void* fc1_scales,
+    const void* fc1_zero_points, const void* fc1_bias, const void* fc2_weights,
+    const void* fc2_scales, const void* fc2_zero_points, const void* fc2_bias,
+    void* slot_buf, void* act_out, void* output, void* a_qb_in,
+    void* a_scale_in, void* a_sum_in, void* a_qb_mid, void* a_scale_mid,
+    void* a_sum_mid, int64_t hidden_size, int64_t inter_size, int64_t k,
+    int64_t block_size, float swiglu_alpha, float swiglu_beta,
+    float swiglu_limit, int64_t num_tokens);
 
 /* =========================================================================
  * com.amd QMoE Sub-Kernels (LatentMoE)
