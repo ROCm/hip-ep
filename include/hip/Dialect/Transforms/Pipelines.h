@@ -167,7 +167,8 @@ struct HipdnnPipelineOptions
 void buildHipdnnPipeline(OpPassManager &pm,
                          const HipdnnPipelineOptions &options);
 
-/// Add the rocMLIR kernel fusion to a module pass manager: the quantize
+/// Add the rocMLIR kernel fusion to a module pass manager: the merge of sibling
+/// matmuls, gemms and convolutions that read one activation, the quantize
 /// preparation, the grouping of the pointwise ops of main_graph into
 /// hip.rocmlir_elementwise modules, the outline of each anchor with its
 /// modules into a rock.kernel function, then the merge of duplicate kernels.
