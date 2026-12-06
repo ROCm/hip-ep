@@ -141,6 +141,8 @@ GEOMETRIES = [
     (64,  8,  96,  0, 'hpg8-d96',           'prefill_v6x'),
     (32,  2,  96,  0, 'hpg16-d96',          'prefill_v6x'),
     (16,  1,  96,  0, 'hold-16-d96-mqa',    'prefill_v6x'),
+    # ---- HpG 12 (d128 only): Step-3.5-Flash sliding layers -------------------
+    (96,  8, 128,  0, 'step-3.5-flash-swa', 'prefill_v6x'),
 ]
 
 PHASE_OF_KERNEL = {
