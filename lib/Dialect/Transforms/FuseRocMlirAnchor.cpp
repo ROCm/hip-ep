@@ -13,6 +13,7 @@
 #include "hip/Dialect/IR/HipDialect.h"
 #include "hip/Dialect/Transforms/Passes.h"
 
+#include <llvm/ADT/STLExtras.h>
 #include <llvm/ADT/SmallVectorExtras.h>
 #include <llvm/Support/Debug.h>
 #include <mlir/Analysis/TopologicalSortUtils.h>
@@ -143,6 +144,16 @@ std::optional<Decomposition> getAnchorKind(Operation *op, bool int4Weights) {
                ? std::optional(Decomposition::QLinearMatMul)
                : std::nullopt;
   if (!isAnchorOp(op))
+    return std::nullopt;
+  // An f64 dot stays on hipBLASLt as HIP_R_64F. rocMLIR's blockwise load
+  // rejects f64.
+  auto elementIsF64 = [](Type type) {
+    auto shaped = dyn_cast<ShapedType>(type);
+    Type element = shaped ? shaped.getElementType() : type;
+    return element.isF64();
+  };
+  if (llvm::any_of(op->getOperandTypes(), elementIsF64) ||
+      llvm::any_of(op->getResultTypes(), elementIsF64))
     return std::nullopt;
   if (auto conv = dyn_cast<ConvOp>(op); conv && planDequantizedConv(conv))
     return Decomposition::DequantizedConv;
@@ -1347,6 +1358,9 @@ public:
     });
     if (remaining.wasInterrupted())
       return signalPassFailure();
+    if (attention)
+      fuseAttentionKernels(funcOp, counter, gemmGemmAccelTypes,
+                           attentionF32MinScoreBytes);
     fuseGemmGemmKernels(funcOp, counter, gemmGemmAccelTypes);
   }
 
@@ -1471,7 +1485,31 @@ private:
       int64_t size = cast<ShapedType>(value.getType()).getShape().back();
       return !ShapedType::isDynamic(size) && size >= elements;
     };
-    auto movesInnermost = [&](TransposeOp transpose) {
+    // The element stride at which the transpose reads its output innermost
+    // dimension from its input.
+    auto innermostReadStride = [](TransposeOp transpose) {
+      ArrayRef<int64_t> shape =
+          cast<ShapedType>(transpose.getInput().getType()).getShape();
+      int64_t from =
+          cast<IntegerAttr>(transpose.getPerm().getValue().back()).getInt();
+      int64_t stride = 1;
+      for (int64_t size : shape.drop_front(from + 1)) {
+        if (ShapedType::isDynamic(size))
+          return int64_t{0};
+        stride *= size;
+      }
+      return stride;
+    };
+    // `readsSplit`: the transpose reads its source through an expand_shape,
+    // the form a transpose takes after the canonicalizer composed it with
+    // another across a reshape. Its input innermost dimension is then often a
+    // short fragment kept in place, which the per-extent test takes for a
+    // cheap read, while the output innermost dimension is gathered at the
+    // stride of the dimensions split out after it. Such a transpose leaves the
+    // kernel when that read stride, not the input innermost extent, reaches
+    // peel-min-input-elements. A transpose read without a split keeps the
+    // per-extent test.
+    auto movesInnermost = [&](TransposeOp transpose, bool readsSplit) {
       ArrayAttr perm = transpose.getPerm();
       int64_t last = static_cast<int64_t>(perm.size()) - 1;
       if (last <= 0 || cast<IntegerAttr>(perm[last]).getInt() == last)
@@ -1485,7 +1523,11 @@ private:
       if (getElementTypeOrSelf(transpose.getInput().getType())
               .getIntOrFloatBitWidth() < 8)
         return false;
-      return innermostAtLeast(transpose.getInput(), peelMinInputElements) &&
+      bool inputSide =
+          readsSplit
+              ? innermostReadStride(transpose) >= peelMinInputElements
+              : innermostAtLeast(transpose.getInput(), peelMinInputElements);
+      return inputSide &&
              innermostAtLeast(transpose->getResult(0), peelMinOutputElements);
     };
     auto storable = [&](Value value) {
@@ -1503,8 +1545,6 @@ private:
     DenseSet<Operation *> peel;
     for (TransposeOp transpose :
          llvm::make_early_inc_range(body.getOps<TransposeOp>())) {
-      if (!movesInnermost(transpose))
-        continue;
       // The reshapes between the transpose and what it reads.
       SmallVector<Operation *> above;
       Value source = transpose.getInput();
@@ -1514,6 +1554,10 @@ private:
         above.push_back(def);
         source = def->getOperand(0);
       }
+      bool readsSplit = llvm::any_of(
+          above, [](Operation *op) { return isa<tensor::ExpandShapeOp>(op); });
+      if (!movesInnermost(transpose, readsSplit))
+        continue;
       bool readsInput = isa<BlockArgument>(source);
 
       // The reshapes between the transpose and the yield, when only the yield

@@ -87,6 +87,10 @@ void testArtifactTarget() {
   setEnv("HIPDNN_EP_HIPSR", nullptr);
   setEnv("HIPDNN_EP_ROCMLIR_NO_STANDALONE_ELEMENTWISE", nullptr);
   setEnv("HIP_ROCMLIR_SKIP_BENCHMARKING", nullptr);
+  setEnv("HIPDNN_EP_WINOGRAD", nullptr);
+  setEnv("HIPDNN_EP_ROCMLIR_ATTENTION_F32_MIN_SCORE_BYTES", nullptr);
+  // The attention suffix is checked on its own below.
+  setEnv("HIPDNN_EP_ROCMLIR_NO_ATTENTION", "1");
   setEnv("ROCK_ARCH", "gfx9999");
   setEnv("HIPDNN_EP_ROCMLIR", "1");
 
@@ -118,6 +122,17 @@ void testArtifactTarget() {
   setEnv("HIP_ROCMLIR_SKIP_BENCHMARKING", "1");
   expectEq(rocMlirArtifactTargetFor(&twentyCU), "gfx9999+cu=20",
            "an untuned artifact still records the count");
+
+  // Attention merges by default. gfx9999 is no device, so the f32 cutoff
+  // comes only from the environment.
+  setEnv("HIPDNN_EP_ROCMLIR_NO_ATTENTION", nullptr);
+  expectEq(rocMlirArtifactTargetFor(&twentyCU), "gfx9999+cu=20+attention",
+           "+attention suffix when attention merges");
+  setEnv("HIPDNN_EP_ROCMLIR_ATTENTION_F32_MIN_SCORE_BYTES", "1048576");
+  expectEq(rocMlirArtifactTargetFor(&twentyCU),
+           "gfx9999+cu=20+attention-f32=1048576",
+           "+attention-f32= suffix carries the f32 cutoff");
+  setEnv("HIPDNN_EP_ROCMLIR_ATTENTION_F32_MIN_SCORE_BYTES", nullptr);
 
   setEnv("HIPDNN_EP_ROCMLIR", nullptr);
   expectEq(rocMlirArtifactTarget(), "", "empty target with rocMLIR off");
