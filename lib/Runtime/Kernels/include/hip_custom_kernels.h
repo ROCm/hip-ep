@@ -2974,6 +2974,32 @@ HIP_KERNEL_API int hip_matmul_nbits_dp4a_group(
     const int64_t* N, int64_t K, int64_t block_size, int epilogue,
     int quantize_a, void* a_qb_scratch, void* a_scale_scratch);
 
+/**
+ * hip_matmul_nbits_dp4a_group (HIP_MATMUL_GROUP_EPI_CONCAT) for 2..8
+ * activation rows, the rows of a speculative verify call: one quantization of
+ * the M rows into the scratch and one launch for every segment. In lookup
+ * mode a segment's output is bit for bit what hip_matmul_nbits_dp4a gives for
+ * it alone (the same block size, so the same summation order).
+ *   A         : fp16 [M, K]
+ *   out[s]    : fp16 [M, N[s]]
+ *   a_qb_scratch    : >= M*K bytes
+ *   a_scale_scratch : >= M*K/block_size floats
+ * B, scales, zp_u8, N, K and block_size as for hip_matmul_nbits_dp4a_group.
+ * Returns a hipError_t; hipErrorInvalidValue for a group
+ * hip_matmul_nbits_dp4a_group_rows_supported refuses.
+ */
+HIP_KERNEL_API int hip_matmul_nbits_dp4a_group_rows(
+    void* stream, const void* A, int64_t M, int nseg, const void* const* B,
+    const void* const* scales, const void* const* zp_u8, void* const* out,
+    const int64_t* N, int64_t K, int64_t block_size,
+    void* a_qb_scratch, void* a_scale_scratch);
+
+/* 1 when hip_matmul_nbits_dp4a_group_rows takes this shape, else 0: 2..8
+ * rows, K a multiple of 32 and of a power-of-two block_size >= 32, and K past
+ * the range where hip_matmul_nbits_dp4a runs its column-per-thread kernel. */
+HIP_KERNEL_API int hip_matmul_nbits_dp4a_group_rows_supported(
+    int64_t M, int64_t K, int64_t block_size);
+
 /** out[i] = silu(gate[i]) * up[i], fp16, n elements. `out` may be `gate`. */
 HIP_KERNEL_API int hip_matmul_nbits_silu_mul(void* stream, const void* gate,
                                              const void* up, void* out,
