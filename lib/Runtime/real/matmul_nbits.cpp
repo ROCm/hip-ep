@@ -577,6 +577,74 @@ int run_matmul_nbits(RuntimeState *state, int op_state_slot, const void *A,
 
 } // namespace
 
+int wrap_matmul_nbits_hc_pre_mix(
+    RuntimeState *state, int op_state_slot, const void *A, const void *B,
+    const void *scales, const void *streams, void *output, int64_t rows,
+    int64_t N, int64_t K, int64_t bits, int64_t block_size, int64_t elem_size,
+    int64_t scale_elem_size, int64_t branches, int64_t hidden,
+    float reduction_scale, void *a_quant, void *a_scale) {
+  OP_PROFILE(
+      "matmul_nbits_hc_pre_mix",
+      [&] {
+        char b[64];
+        snprintf(b, sizeof(b), "m=%lld,h=%lld,k=%lld", (long long)rows,
+                 (long long)hidden, (long long)K);
+        return std::string(b);
+      },
+      state);
+  if (!state || !A || !B || !scales || !streams || !output || rows < 0 ||
+      branches <= 0 || hidden <= 0 || N != branches * hidden) {
+    fprintf(stderr,
+            "wrap_matmul_nbits_hc_pre_mix: invalid arguments (rows=%lld "
+            "N=%lld branches=%lld hidden=%lld)\n",
+            (long long)rows, (long long)N, (long long)branches,
+            (long long)hidden);
+    return -1;
+  }
+  if (rows == 0)
+    return 0;
+
+  // The fused kernel's fixed 128x128 tile and B dequant pass only pay off once
+  // the pair's pre_mix pass is large: at K=320, hidden=2560 on gfx1151 the two
+  // tie at 1024 rows (0.53 ms), the pair is faster below, and the fused kernel
+  // wins from there (0.69 vs 0.88 ms at 1536, 5.2 vs 9.0 ms at 18397).
+  constexpr int64_t kFusedMinRows = 1024;
+  if (bits == 4 && elem_size == 2 && scale_elem_size == 2 && branches == 4 &&
+      rows >= kFusedMinRows && rows <= INT32_MAX && hidden <= INT32_MAX &&
+      K <= INT32_MAX && block_size <= INT32_MAX) {
+    const size_t dequantBytes =
+        static_cast<size_t>(N) * static_cast<size_t>(K) * sizeof(uint16_t);
+    if (hipdnn_ep_state_ensure_hc_gate_scratch(state, dequantBytes) != 0)
+      return -1;
+    int rc = hip_matmul_nbits_u4_hc_pre_mix(
+        hipdnn_ep_state_get_stream(state), static_cast<int>(rows),
+        static_cast<int>(hidden), static_cast<int>(K),
+        static_cast<int>(block_size), A, B, scales, streams, output,
+        reduction_scale, hipdnn_ep_state_get_hc_gate_scratch(state));
+    if (rc == 0)
+      return 0;
+    RUNTIME_DEBUG_LOG(
+        "[REAL] matmul_nbits_hc_pre_mix fused rc=%d, running the pair\n", rc);
+  }
+
+  const size_t gate_bytes = static_cast<size_t>(rows) * static_cast<size_t>(N) *
+                            static_cast<size_t>(elem_size);
+  if (hipdnn_ep_state_ensure_hc_gate_scratch(state, gate_bytes) != 0)
+    return -1;
+  void *gate = hipdnn_ep_state_get_hc_gate_scratch(state);
+  int rc = wrap_matmul_nbits(state, op_state_slot, A, B, scales, nullptr,
+                             nullptr, nullptr, gate, rows, N, K,
+                             /*batch_count=*/1, bits, block_size, elem_size,
+                             /*zp_elem_size=*/2, scale_elem_size);
+  if (rc != 0)
+    return rc;
+  return wrap_hyper_connection_pre_mix(state, const_cast<void *>(streams), gate,
+                                       output, rows * N, branches, hidden,
+                                       /*feature_gate=*/1, /*gate_sigmoid=*/1,
+                                       elem_size, reduction_scale, a_quant,
+                                       a_scale);
+}
+
 int wrap_matmul_nbits(RuntimeState *state, int op_state_slot, const void *A,
                       const void *B, const void *scales,
                       const void *zero_points, const void *g_idx,

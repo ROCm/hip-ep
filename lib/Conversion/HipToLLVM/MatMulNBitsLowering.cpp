@@ -45,6 +45,28 @@ struct MatMulNBitsOpLowering : public ConvertOpToLLVMPattern<MatMulNBitsOp> {
     Value outputPtr =
         extractContiguousMemRefPtr(adaptor.getOutput(), rewriter, loc);
 
+    // Skip row_offset whole weight rows; the verifier guarantees static
+    // shapes whose element counts are multiples of B's row count.
+    if (int64_t rowOffset = op.getRowOffset()) {
+      int64_t rows = cast<MemRefType>(op.getB().getType()).getDimSize(0);
+      auto skipRows = [&](Value ptr, Value weight) -> Value {
+        if (!weight)
+          return ptr;
+        auto type = cast<MemRefType>(weight.getType());
+        int64_t rowBytes =
+            type.getNumElements() / rows * type.getElementTypeBitWidth() / 8;
+        return LLVM::GEPOp::create(
+                   rewriter, loc, ptrType, rewriter.getI8Type(), ptr,
+                   ValueRange{createI64Const(rowOffset * rowBytes)},
+                   LLVM::GEPNoWrapFlags::inbounds)
+            .getResult();
+      };
+      BPtr = skipRows(BPtr, op.getB());
+      scalesPtr = skipRows(scalesPtr, op.getScales());
+      zeroPointsPtr = skipRows(zeroPointsPtr, op.getZeroPoints());
+      biasPtr = skipRows(biasPtr, op.getBias());
+    }
+
     auto AType = cast<MemRefType>(op.getA().getType());
     int64_t ARank = AType.getRank();
     int64_t elemSize = AType.getElementType().getIntOrFloatBitWidth() / 8;
@@ -232,11 +254,78 @@ struct MatMulNBitsGroupOpLowering
   }
 };
 
+// The runtime treats every leading dim of A as one row axis, so rows is the
+// product of all dims but the last.
+struct MatMulNBitsHcPreMixOpLowering
+    : public ConvertOpToLLVMPattern<MatMulNBitsHcPreMixOp> {
+  using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
+
+  LogicalResult
+  matchAndRewrite(MatMulNBitsHcPreMixOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Location loc = op.getLoc();
+    ModuleOp module = op->getParentOfType<ModuleOp>();
+    Type ptrType = getPtrType();
+    Type i32Type = rewriter.getI32Type();
+    Type i64Type = rewriter.getI64Type();
+    Type f32Type = rewriter.getF32Type();
+    auto i64Const = [&](int64_t value) -> Value {
+      return LLVM::ConstantOp::create(rewriter, loc, i64Type,
+                                      rewriter.getI64IntegerAttr(value));
+    };
+
+    auto aType = cast<MemRefType>(op.getA().getType());
+    Value rows = i64Const(1);
+    for (int64_t i = 0; i + 1 < aType.getRank(); ++i)
+      rows = LLVM::MulOp::create(
+          rewriter, loc, rows,
+          getMemRefDimSize(aType, i, adaptor.getA(), rewriter, loc));
+
+    SmallVector<Type> paramTypes = {ptrType, i32Type, ptrType, ptrType, ptrType,
+                                    ptrType, ptrType, i64Type, i64Type, i64Type,
+                                    i64Type, i64Type, i64Type, i64Type, i64Type,
+                                    i64Type, f32Type, ptrType, ptrType};
+    FailureOr<LLVM::LLVMFuncOp> funcOp = LLVM::lookupOrCreateFn(
+        rewriter, module, kWrapMatMulNBitsHcPreMix, paramTypes, i32Type);
+    if (failed(funcOp))
+      return failure();
+
+    SmallVector<Value> args = {
+        adaptor.getHandle(),
+        getOpStateSlotValue(op, rewriter, loc),
+        extractContiguousMemRefPtr(adaptor.getA(), rewriter, loc),
+        extractContiguousMemRefPtr(adaptor.getB(), rewriter, loc),
+        extractContiguousMemRefPtr(adaptor.getScales(), rewriter, loc),
+        extractContiguousMemRefPtr(adaptor.getStreams(), rewriter, loc),
+        extractContiguousMemRefPtr(adaptor.getOutput(), rewriter, loc),
+        rows,
+        i64Const(op.getN()),
+        i64Const(op.getK()),
+        i64Const(op.getBits()),
+        i64Const(op.getBlockSize()),
+        i64Const(aType.getElementType().getIntOrFloatBitWidth() / 8),
+        i64Const(op.getScaleElemSize()),
+        i64Const(op.getBranches()),
+        i64Const(op.getHidden()),
+        LLVM::ConstantOp::create(rewriter, loc, f32Type,
+                                 op.getReductionScaleAttr())};
+    ValueRange quant = adaptor.getQuantOutputs();
+    args.push_back(extractOptionalMemRefPtr(quant.empty() ? Value() : quant[0],
+                                            rewriter, loc));
+    args.push_back(extractOptionalMemRefPtr(quant.empty() ? Value() : quant[1],
+                                            rewriter, loc));
+    LLVM::CallOp::create(rewriter, loc, *funcOp, args);
+    rewriter.eraseOp(op);
+    return success();
+  }
+};
+
 } // namespace
 
 void populateMatMulNBitsLoweringPatterns(const LLVMTypeConverter &converter,
                                          RewritePatternSet &patterns) {
-  patterns.add<MatMulNBitsOpLowering, MatMulNBitsGroupOpLowering>(converter);
+  patterns.add<MatMulNBitsOpLowering, MatMulNBitsGroupOpLowering,
+               MatMulNBitsHcPreMixOpLowering>(converter);
 }
 
 } // namespace hip
