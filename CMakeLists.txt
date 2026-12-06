@@ -30,6 +30,8 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+option(HIPDNN_EP_ENABLE_XIR "Build the experimental HIP-to-XIR conversion" OFF)
+
 # Compile the experimental implementation; runtime dispatch remains opt-in.
 option(HIP_EP_ENABLE_TURBOQUANT "Build TurboQuant KV kernels (runtime opt-in)" ON)
 if(HIP_EP_ENABLE_TURBOQUANT)
@@ -281,6 +283,10 @@ add_subdirectory(tools)
 if(BUILD_HIP_UNIT_TESTS)
   include(CTest)
   enable_testing()
+
+  if(HIPDNN_EP_ENABLE_XIR)
+    add_subdirectory(test/hip-to-xir)
+  endif()
 
   # LIT tests for MLIR passes
   add_subdirectory(test/lit)

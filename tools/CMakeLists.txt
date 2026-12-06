@@ -8,6 +8,9 @@ if(HIPDNN_EP_BUILD_GGML)
   add_subdirectory(ggml-tblgen)
 endif()
 add_subdirectory(hip-mlir-opt)
+if(HIPDNN_EP_ENABLE_XIR)
+  add_subdirectory(hip-to-xir-opt)
+endif()
 add_subdirectory(hip-compiler)
 # hip-rocmlir-compiler links the rocMLIR (rocmlirTriton) C++ API directly, so it
 # is only built when that dependency is present in-tree.

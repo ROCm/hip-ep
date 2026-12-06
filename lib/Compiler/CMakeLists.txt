@@ -15,6 +15,12 @@ add_library(LibHipCompiler STATIC
   StaticPlugins.cpp
 )
 
+if(HIPDNN_EP_ENABLE_XIR)
+  target_sources(LibHipCompiler PRIVATE XirExport.cpp)
+  target_compile_definitions(LibHipCompiler PUBLIC HIPDNN_EP_ENABLE_XIR=1)
+  target_link_libraries(LibHipCompiler PUBLIC HipToXIR)
+endif()
+
 # rocMLIR kernel compilation. Attached here rather than to
 # hip-rocmlir-compiler so that everything linking LibHipCompiler -- including
 # hipgpu.dll, which picks it up transitively through morphizen-core-static --
