@@ -1007,7 +1007,8 @@ static bool runCase(const Case &c, int iters, unsigned seed) {
         w2.bias.empty() ? nullptr : part(7, db2), nullptr, nullptr, nullptr,
         w1.zeros.empty() ? nullptr : part(2, dz1),
         w2.zeros.empty() ? nullptr : part(6, dz2), nullptr, dy, c.m, c.h,
-        c.inter, c.experts, c.topk, 4, c.gs, 1, 0, c.alpha, c.beta, c.limit,
+        c.inter, c.experts, c.topk, 4, c.gs, 1,
+        HIPDNN_EP_QMOE_ACTIVATION_SWIGLU, c.alpha, c.beta, c.limit,
         c.normalize, 2, nullptr, HIPDNN_EP_QMOE_ROUTING_SOFTMAX, 1.0f, 0.0f);
     if (rc && !status)
       status = rc;

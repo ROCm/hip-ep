@@ -242,9 +242,13 @@ inline constexpr int64_t kStridesIdx = 4;
 inline constexpr int64_t kQMoEAmdActivationRelu2 = 0;
 inline constexpr int64_t kQMoEAmdRoutingSigmoid = 0;
 
-// hip.qmoe / wrap_qmoe relu2 activation. Must match
-// HIPDNN_EP_QMOE_ACTIVATION_RELU2 in lib/Runtime/hipdnn_ep_runtime.h.
+// hip.qmoe / wrap_qmoe activation IDs. Must match the corresponding
+// HIPDNN_EP_QMOE_ACTIVATION_* values in lib/Runtime/hipdnn_ep_runtime.h.
+inline constexpr int64_t kQMoEActivationSwiglu = 3;
 inline constexpr int64_t kQMoEActivationRelu2 = 5;
+// hip.qmoe / wrap_qmoe GeGLU activation. Must match
+// HIPDNN_EP_QMOE_ACTIVATION_GEGLU in lib/Runtime/hipdnn_ep_runtime.h.
+inline constexpr int64_t kQMoEActivationGeglu = 6;
 
 // hip.qmoe / wrap_qmoe routing_type. Must match HIPDNN_EP_QMOE_ROUTING_* in
 // lib/Runtime/hipdnn_ep_runtime.h.

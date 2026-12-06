@@ -197,13 +197,21 @@ static mlir::LogicalResult convertQMoE(mlir::Operation *op,
             "supported");
   }
 
-  // wrap_qmoe rejects every other combination at runtime.
+  // The fused FC1 layout is shared by SwiGLU and GeGLU, but the runtime must
+  // distinguish their activation functions. Requiring an explicit supported
+  // activation here prevents an unknown/default activation from silently
+  // entering the fused SwiGLU path.
   const int64_t swigluFusion = swigluFusionAttr.getInt();
-  if (swigluFusion != 1 &&
-      !(swigluFusion == 0 && activationTypeAttr.getValue() == "relu2")) {
+  const auto activationType = activationTypeAttr.getValue();
+  const bool supportedFusedActivation =
+      activationType == "swiglu" || activationType == "geglu";
+  const bool supportedUnfusedActivation = activationType == "relu2";
+  if (!((swigluFusion == 1 && supportedFusedActivation) ||
+        (swigluFusion == 0 && supportedUnfusedActivation))) {
     return rewriter.notifyMatchFailure(
-        op, "QMoE: only swiglu_fusion=1, or swiglu_fusion=0 with "
-            "activation_type=relu2, is supported");
+        op, "QMoE: supported combinations are swiglu_fusion=1 with "
+            "activation_type=swiglu or geglu, and swiglu_fusion=0 with "
+            "activation_type=relu2");
   }
 
   // weights_prepacked (ORT default -1): 0 is the schema [E, N, K/pack]
