@@ -10,6 +10,7 @@
 #include "error_check_macros.h"
 #include "hip_arch_compat.h"
 #include "hip_custom_kernels.h"
+#include "npu_kernels.h"
 #include "runtime_types.h"
 #include "zp_unpack_cache.h"
 
@@ -724,6 +725,32 @@ int run_matmul_nbits(RuntimeState *state, int op_state_slot, const void *A,
   }
 
   int result = 0;
+
+  // XDNA2 NPU slice offload (opt-in, HIPDNN_EP_NPU_SLICES>0): the NPU computes
+  // the leading output columns of large prefill GEMMs while the GPU computes
+  // the trailing ones on this stream. Only int4 block-quantized fp16 GEMMs with
+  // at least one full 4096-row block qualify; any miss (shape, NPU busy or
+  // failed) falls through to the ordinary GPU dispatch. A return of 1 means the
+  // split wrote part of `output`: rerun the full GEMM below to overwrite it.
+  if (hipdnn_ep_npu_enabled() && batch_count == 1 && bits == 4 &&
+      block_size > 0 && elem_size == 2 && !bias && M >= 4096) {
+    const void *npu_zeros = nullptr;
+    bool zeros_ok = true;
+    if (zero_points) {
+      if (zp_elem_size == 2)
+        npu_zeros = zero_points;
+      else if (pre_zp_fp16)
+        npu_zeros = pre_zp_fp16;
+      else
+        zeros_ok = false;
+    }
+    if (zeros_ok) {
+      const int rc = npu_matmul_split(stream, A, B, scales, npu_zeros, output,
+                                      M, N, K, block_size);
+      if (rc == 0)
+        goto cleanup;
+    }
+  }
 
   // Opt-in W4A8 dp4a fast path for narrow GEMV. Eligibility:
   //   - HIPDNN_EP_MATMUL_DP4A=1
