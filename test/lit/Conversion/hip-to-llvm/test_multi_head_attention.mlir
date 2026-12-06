@@ -75,3 +75,42 @@ module {
 // CHECK: llvm.extractvalue {{.*}}[3, 2]
 // CHECK: llvm.call @wrap_multi_head_attention
 // CHECK-SAME: -> i32
+
+// =============================================================================
+// Id mask: the row/col id pointers follow cache_indirection and their lengths
+// trail the shape info; the dynamic row length comes from the descriptor.
+// =============================================================================
+module {
+  func.func @test_multi_head_attention_ids(
+      %ctx: !hip.context,
+      %query: memref<1x?x1152xf16, 1>,
+      %key: memref<1x?x1152xf16, 1>,
+      %value: memref<1x?x1152xf16, 1>,
+      %row_ids: memref<?xi64, 1>,
+      %col_ids: memref<1xi64, 1>,
+      %output: memref<1x?x1152xf16, 1>) {
+    hip.multi_head_attention(%ctx)
+        ins(%query, %key, %value :
+            memref<1x?x1152xf16, 1>, memref<1x?x1152xf16, 1>,
+            memref<1x?x1152xf16, 1>)
+        ids(%row_ids, %col_ids : memref<?xi64, 1>, memref<1xi64, 1>)
+        outs(%output : memref<1x?x1152xf16, 1>)
+        {num_heads = 16 : i64,
+         mask_filter_value = -1.000000e+04 : f32,
+         scale = 0.117851131 : f32,
+         unidirectional = 0 : i64}
+    return
+  }
+}
+
+// CHECK-LABEL: llvm.func @test_multi_head_attention_ids
+// CHECK: %[[NULL:.*]] = llvm.mlir.zero : !llvm.ptr
+// CHECK: %[[RIDG:.*]] = llvm.extractvalue %{{.*}}[1] : !llvm.struct<(ptr<1>, ptr<1>, i64, array<1 x i64>, array<1 x i64>)>
+// CHECK: %[[RID:.*]] = llvm.addrspacecast %[[RIDG]]
+// CHECK: %[[CIDG:.*]] = llvm.extractvalue %{{.*}}[1] : !llvm.struct<(ptr<1>, ptr<1>, i64, array<1 x i64>, array<1 x i64>)>
+// CHECK: %[[CID:.*]] = llvm.addrspacecast %[[CIDG]]
+// CHECK: %[[RLEN:.*]] = llvm.extractvalue %{{.*}}[3, 0] : !llvm.struct<(ptr<1>, ptr<1>, i64, array<1 x i64>, array<1 x i64>)>
+// CHECK: %[[CLEN:.*]] = llvm.mlir.constant(1 : i64) : i64
+// CHECK: llvm.call @wrap_multi_head_attention(
+// CHECK-SAME: %[[NULL]], %[[NULL]], %[[NULL]], %[[NULL]], %[[NULL]], %[[NULL]], %[[NULL]], %[[RID]], %[[CID]], %{{[^,]*}}, %[[NULL]], %[[NULL]], %[[NULL]],
+// CHECK-SAME: %[[RLEN]], %[[CLEN]]) :
