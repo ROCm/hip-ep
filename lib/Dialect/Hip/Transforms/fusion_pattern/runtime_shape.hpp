@@ -14,7 +14,15 @@
 // That is the same source choice as reifyMatmulLikeShape and
 // MatMulNBitsOp::reifyResultShapes. A matmul batch axis broadcasts, so it
 // comes from an operand only when the other one lacks the axis or is
-// statically 1 there.
+// statically 1 there. Two tensor.reshape results of one shape with a single
+// dynamic axis share it when their sources are proven to share every extent.
+//
+// Otherwise both extents are expanded into index expressions over the
+// extents no rule can follow further, through destination sizes, reshape
+// shape elements and integer arithmetic. Broadcast and ONNX Reshape sizes
+// guard an extent with `select(x == c, ...)`; an undecided comparison is
+// proven under each outcome separately, with `x` replaced by `c` on the equal
+// side, and the extents match when every case yields identical expressions.
 //===----------------------------------------------------------------------===//
 #pragma once
 
@@ -27,6 +35,12 @@ namespace fusion_transform {
 /// True when `lhs` and `rhs` have the same ranked type and every dynamic
 /// axis traces to a common, proven runtime extent.
 bool sameRuntimeShape(mlir::Value lhs, mlir::Value rhs);
+
+/// sameRuntimeShape for the two operands of one broadcasting elementwise op:
+/// a case in which two dynamic extents are distinct constants, neither of
+/// them 1, cannot broadcast and so needs no proof. True when the op cannot
+/// broadcast at runtime.
+bool cannotBroadcast(mlir::Value lhs, mlir::Value rhs);
 
 /// True when axis `lhsDim` of `lhs` and axis `rhsDim` of `rhs` trace to a
 /// common, proven runtime extent (or the same static size).

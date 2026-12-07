@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 
 // RUN: hip-mlir-opt %s --hipdnn-pipeline | FileCheck %s
+// RUN: hip-mlir-opt %s --hipdnn-pipeline | FileCheck %s --check-prefix=UNSPLIT
 
 // Gated-MLP SwiGLU as a gated-decoder export emits it: MatMul projections
 // of one hidden state, then Sigmoid and two Muls over the MLP intermediate.
@@ -13,21 +14,24 @@
 //
 // Verifies the complete hipdnn-pipeline:
 // 1. convert-onnx-to-hip lowers MatMul, Sigmoid, and Mul, then
-//    hip-fusion-transform collapses the activation chain into one hip.swiglu,
-//    so no sigmoid or elementwise-multiply kernel is left.
+//    hip-fusion-transform collapses the activation chain into one hip.swiglu
+//    and folds it with the two projections into one hip.matmul_group, so no
+//    separate matmul, sigmoid or elementwise-multiply kernel is left.
 // 2. canonicalize / memory-pooling: pool the output buffer into one allocation
-// 3. convert-hip-to-llvm: hip.swiglu -> wrap_swiglu
+// 3. convert-hip-to-llvm: hip.matmul_group -> wrap_matmul_group
 // 4. generate-interface: create inference_init/compute/cleanup/metadata
 
 // CHECK: module attributes {
 // CHECK-SAME: hipdnn.input_count = 3
 // CHECK-SAME: hipdnn.output_count = 1
-// CHECK-DAG: llvm.func @wrap_swiglu
+// CHECK-DAG: llvm.func @wrap_matmul_group
 // CHECK-DAG: llvm.func @inference_init
 // CHECK-DAG: llvm.func @inference_compute
 // CHECK-DAG: llvm.func @inference_cleanup
 // CHECK-DAG: llvm.func @inference_get_metadata_json
 // CHECK-NOT: llvm.func @wrap_elementwise
+// UNSPLIT-NOT: llvm.func @wrap_swiglu
+// UNSPLIT-NOT: llvm.func @wrap_hipblasLtMatmul
 module {
   func.func @main_graph(%hidden: tensor<?x?x4096xf16> {onnx.name = "hidden"},
                         %w_gate: tensor<4096x14336xf16> {onnx.name = "w_gate"},

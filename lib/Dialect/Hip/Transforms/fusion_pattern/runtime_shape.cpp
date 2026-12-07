@@ -14,8 +14,11 @@
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/Interfaces/DestinationStyleOpInterface.h"
 
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/Sequence.h"
 
+#include <deque>
 #include <optional>
 
 namespace hip {
@@ -224,38 +227,375 @@ llvm::SmallVector<Extent> traceExtents(mlir::Value value, int64_t dim) {
   return extents;
 }
 
-} // namespace
+// Bounds the nested source proofs of reshapeExtentsMatch.
+constexpr int kMaxReshapeDepth = 2;
 
-bool sameRuntimeExtent(mlir::Value lhs, int64_t lhsDim, mlir::Value rhs,
-                       int64_t rhsDim) {
-  for (const auto &l : traceExtents(lhs, lhsDim))
-    for (const auto &r : traceExtents(rhs, rhsDim))
+bool sameShape(mlir::Value lhs, mlir::Value rhs, int depth,
+               bool broadcastOperands = false);
+
+// A reshape keeps the element count, so two reshapes of sources with one
+// runtime shape to the same type with a single dynamic axis agree on that
+// axis whatever arithmetic produced their target shapes.
+bool reshapeExtentsMatch(const Extent &l, const Extent &r, int depth) {
+  if (depth <= 0 || l.isStatic || r.isStatic || l.dim < 0 || l.dim != r.dim)
+    return false;
+  auto lhs = l.value.getDefiningOp<mlir::tensor::ReshapeOp>();
+  auto rhs = r.value.getDefiningOp<mlir::tensor::ReshapeOp>();
+  if (!lhs || !rhs)
+    return false;
+  auto type = mlir::dyn_cast<mlir::RankedTensorType>(lhs.getType());
+  auto rhsType = mlir::dyn_cast<mlir::RankedTensorType>(rhs.getType());
+  if (!type || !rhsType || type.getShape() != rhsType.getShape() ||
+      type.getNumDynamicDims() != 1)
+    return false;
+  return sameShape(lhs.getSource(), rhs.getSource(), depth - 1);
+}
+
+// Symbolic index expression of an extent. Leaves are constants and extents no
+// rule can follow further (function arguments, opaque producers).
+struct Term {
+  enum Kind { Const, Atom, Op } kind = Const;
+  int64_t constant = 0;
+  mlir::Value value;
+  int64_t dim = -1;
+  llvm::StringRef op;
+  llvm::SmallVector<const Term *, 2> operands;
+};
+
+bool sameTerm(const Term *a, const Term *b) {
+  if (a == b)
+    return true;
+  if (a->kind != b->kind)
+    return false;
+  switch (a->kind) {
+  case Term::Const:
+    return a->constant == b->constant;
+  case Term::Atom:
+    return a->value == b->value && a->dim == b->dim;
+  case Term::Op:
+    if (a->op != b->op || a->operands.size() != b->operands.size())
+      return false;
+    for (auto [x, y] : llvm::zip_equal(a->operands, b->operands))
+      if (!sameTerm(x, y))
+        return false;
+    return true;
+  }
+  return false;
+}
+
+struct Assumption {
+  const Term *subject;
+  int64_t constant;
+  bool equal;
+};
+
+// Expands extents into Terms under a set of assumptions about `x == c`
+// comparisons. Shape arithmetic from broadcasting and ONNX Reshape guards an
+// extent with `select(x == 1, ...)` or `select(x == 0, ...)`; when such a
+// comparison is undecided the evaluator stops and names it, and the caller
+// proves equality separately under each outcome.
+class TermEvaluator {
+public:
+  TermEvaluator(std::deque<Term> &arena, llvm::ArrayRef<Assumption> assumed)
+      : arena(arena), assumed(assumed) {}
+
+  std::optional<Assumption> undecided;
+
+  const Term *extent(mlir::Value value, int64_t dim) {
+    if (++steps > kMaxSteps)
+      return nullptr;
+    auto key = std::make_pair(value, dim);
+    if (auto it = extents.find(key); it != extents.end())
+      return it->second;
+    const Term *term = expandExtent(value, dim);
+    if (term)
+      extents[key] = term;
+    return term;
+  }
+
+private:
+  static constexpr int kMaxSteps = 20000;
+
+  std::deque<Term> &arena;
+  llvm::ArrayRef<Assumption> assumed;
+  llvm::DenseMap<std::pair<mlir::Value, int64_t>, const Term *> extents;
+  llvm::DenseMap<mlir::Value, const Term *> scalars;
+  int steps = 0;
+
+  const Term *constant(int64_t c) {
+    Term &t = arena.emplace_back();
+    t.kind = Term::Const;
+    t.constant = c;
+    return &t;
+  }
+
+  const Term *substitute(const Term *term) {
+    if (term->kind == Term::Const)
+      return term;
+    for (const Assumption &a : assumed)
+      if (a.equal && sameTerm(term, a.subject))
+        return constant(a.constant);
+    return term;
+  }
+
+  const Term *atom(mlir::Value value, int64_t dim) {
+    Term &t = arena.emplace_back();
+    t.kind = Term::Atom;
+    t.value = value;
+    t.dim = dim;
+    return substitute(&t);
+  }
+
+  const Term *expandExtent(mlir::Value value, int64_t dim) {
+    llvm::SmallVector<Extent> chain = traceExtents(value, dim);
+    if (chain.empty())
+      return nullptr;
+    const Extent &last = chain.back();
+    if (last.isStatic)
+      return constant(last.staticSize);
+    if (last.dim < 0)
+      return scalar(last.value);
+    if (auto reshape = last.value.getDefiningOp<mlir::tensor::ReshapeOp>())
+      if (auto shape =
+              reshape.getShape().getDefiningOp<mlir::tensor::FromElementsOp>())
+        return scalar(shape.getElements()[last.dim]);
+    return atom(last.value, last.dim);
+  }
+
+  const Term *scalar(mlir::Value value) {
+    if (++steps > kMaxSteps)
+      return nullptr;
+    if (auto it = scalars.find(value); it != scalars.end())
+      return it->second;
+    const Term *term = expandScalar(value);
+    if (term)
+      scalars[value] = term;
+    return term;
+  }
+
+  const Term *expandScalar(mlir::Value value) {
+    if (auto c = mlir::getConstantIntValue(value))
+      return constant(*c);
+    mlir::Operation *def = value.getDefiningOp();
+    if (!def)
+      return atom(value, -1);
+    if (mlir::isa<mlir::arith::IndexCastOp, mlir::arith::IndexCastUIOp>(def)) {
+      mlir::Type in = def->getOperand(0).getType();
+      mlir::Type out = value.getType();
+      auto integer = mlir::dyn_cast<mlir::IntegerType>(in.isIndex() ? out : in);
+      // Shape extents are non-negative, so only the 64-bit index bridge is
+      // value-preserving; a narrower integer can truncate.
+      if (!integer || integer.getWidth() != 64)
+        return atom(value, -1);
+      return scalar(def->getOperand(0));
+    }
+    if (auto query = mlir::dyn_cast<mlir::tensor::DimOp>(def)) {
+      if (auto index = query.getConstantIndex())
+        return extent(query.getSource(), *index);
+      return atom(value, -1);
+    }
+    if (auto select = mlir::dyn_cast<mlir::arith::SelectOp>(def)) {
+      std::optional<bool> cond = decide(select.getCondition());
+      if (!cond)
+        return nullptr;
+      return scalar(*cond ? select.getTrueValue() : select.getFalseValue());
+    }
+    llvm::StringRef name = def->getName().getStringRef();
+    if (!mlir::isa<mlir::arith::MulIOp, mlir::arith::AddIOp,
+                   mlir::arith::SubIOp, mlir::arith::DivSIOp,
+                   mlir::arith::DivUIOp, mlir::arith::CeilDivSIOp,
+                   mlir::arith::FloorDivSIOp, mlir::arith::RemSIOp,
+                   mlir::arith::MaxSIOp, mlir::arith::MinSIOp>(def))
+      return atom(value, -1);
+    const Term *lhs = scalar(def->getOperand(0));
+    if (!lhs)
+      return nullptr;
+    const Term *rhs = scalar(def->getOperand(1));
+    if (!rhs)
+      return nullptr;
+    return fold(def, name, lhs, rhs);
+  }
+
+  const Term *fold(mlir::Operation *def, llvm::StringRef name, const Term *lhs,
+                   const Term *rhs) {
+    bool lc = lhs->kind == Term::Const;
+    bool rc = rhs->kind == Term::Const;
+    if (lc && rc) {
+      int64_t a = lhs->constant;
+      int64_t b = rhs->constant;
+      if (mlir::isa<mlir::arith::MulIOp>(def))
+        return constant(a * b);
+      if (mlir::isa<mlir::arith::AddIOp>(def))
+        return constant(a + b);
+      if (mlir::isa<mlir::arith::SubIOp>(def))
+        return constant(a - b);
+      if (mlir::isa<mlir::arith::MaxSIOp>(def))
+        return constant(std::max(a, b));
+      if (mlir::isa<mlir::arith::MinSIOp>(def))
+        return constant(std::min(a, b));
+      if (b != 0 && mlir::isa<mlir::arith::DivSIOp>(def))
+        return constant(a / b);
+      if (b > 0 && a >= 0 &&
+          mlir::isa<mlir::arith::DivUIOp, mlir::arith::CeilDivSIOp,
+                    mlir::arith::FloorDivSIOp, mlir::arith::RemSIOp>(def)) {
+        if (mlir::isa<mlir::arith::CeilDivSIOp>(def))
+          return constant((a + b - 1) / b);
+        if (mlir::isa<mlir::arith::RemSIOp>(def))
+          return constant(a % b);
+        return constant(a / b);
+      }
+    }
+    if (mlir::isa<mlir::arith::MulIOp>(def)) {
+      if ((lc && lhs->constant == 0) || (rc && rhs->constant == 1))
+        return lhs;
+      if ((rc && rhs->constant == 0) || (lc && lhs->constant == 1))
+        return rhs;
+    }
+    if (mlir::isa<mlir::arith::AddIOp>(def)) {
+      if (lc && lhs->constant == 0)
+        return rhs;
+      if (rc && rhs->constant == 0)
+        return lhs;
+    }
+    if (rc && rhs->constant != 0 && lc && lhs->constant == 0 &&
+        mlir::isa<mlir::arith::DivSIOp, mlir::arith::DivUIOp,
+                  mlir::arith::CeilDivSIOp, mlir::arith::FloorDivSIOp>(def))
+      return lhs;
+    if (rc && rhs->constant == 1 &&
+        mlir::isa<mlir::arith::DivSIOp, mlir::arith::DivUIOp,
+                  mlir::arith::CeilDivSIOp, mlir::arith::FloorDivSIOp>(def))
+      return lhs;
+    Term &t = arena.emplace_back();
+    t.kind = Term::Op;
+    t.op = name;
+    t.operands = {lhs, rhs};
+    return substitute(&t);
+  }
+
+  // Decides `x == c` / `x != c` from constants and assumptions; otherwise
+  // records the comparison for the caller to split on.
+  std::optional<bool> decide(mlir::Value condition) {
+    auto cmp = condition.getDefiningOp<mlir::arith::CmpIOp>();
+    if (!cmp || (cmp.getPredicate() != mlir::arith::CmpIPredicate::eq &&
+                 cmp.getPredicate() != mlir::arith::CmpIPredicate::ne))
+      return std::nullopt;
+    bool negate = cmp.getPredicate() == mlir::arith::CmpIPredicate::ne;
+    const Term *lhs = scalar(cmp.getLhs());
+    if (!lhs)
+      return std::nullopt;
+    const Term *rhs = scalar(cmp.getRhs());
+    if (!rhs)
+      return std::nullopt;
+    if (lhs->kind == Term::Const && rhs->kind != Term::Const)
+      std::swap(lhs, rhs);
+    std::optional<bool> equal;
+    if (lhs->kind == Term::Const && rhs->kind == Term::Const) {
+      equal = lhs->constant == rhs->constant;
+    } else if (rhs->kind == Term::Const) {
+      for (const Assumption &a : assumed) {
+        if (!sameTerm(lhs, a.subject))
+          continue;
+        if (a.equal)
+          equal = a.constant == rhs->constant;
+        else if (a.constant == rhs->constant)
+          equal = false;
+      }
+      if (!equal && !undecided)
+        undecided = Assumption{lhs, rhs->constant, true};
+    } else if (sameTerm(lhs, rhs)) {
+      equal = true;
+    }
+    if (!equal)
+      return std::nullopt;
+    return *equal != negate;
+  }
+};
+
+constexpr int kMaxCaseSplits = 4;
+
+// Two extents of operands of one broadcasting op that are distinct constants,
+// neither of them 1, cannot broadcast against each other, so that case never
+// executes.
+bool incompatibleBroadcast(const Term *l, const Term *r) {
+  return l->kind == Term::Const && r->kind == Term::Const && l->constant != 1 &&
+         r->constant != 1;
+}
+
+bool symbolicExtentsMatch(std::deque<Term> &arena, mlir::Value lhs,
+                          int64_t lhsDim, mlir::Value rhs, int64_t rhsDim,
+                          llvm::SmallVectorImpl<Assumption> &assumed,
+                          int splits, bool broadcastOperands) {
+  TermEvaluator eval(arena, assumed);
+  const Term *l = eval.extent(lhs, lhsDim);
+  const Term *r = l ? eval.extent(rhs, rhsDim) : nullptr;
+  if (l && r)
+    return sameTerm(l, r) || (broadcastOperands && incompatibleBroadcast(l, r));
+  if (!eval.undecided || splits == 0)
+    return false;
+  Assumption split = *eval.undecided;
+  for (bool equal : {true, false}) {
+    split.equal = equal;
+    assumed.push_back(split);
+    bool proven = symbolicExtentsMatch(arena, lhs, lhsDim, rhs, rhsDim, assumed,
+                                       splits - 1, broadcastOperands);
+    assumed.pop_back();
+    if (!proven)
+      return false;
+  }
+  return true;
+}
+
+bool sameExtent(mlir::Value lhs, int64_t lhsDim, mlir::Value rhs,
+                int64_t rhsDim, int depth, bool broadcastOperands = false) {
+  auto left = traceExtents(lhs, lhsDim);
+  auto right = traceExtents(rhs, rhsDim);
+  for (const auto &l : left)
+    for (const auto &r : right)
       if (l == r)
         return true;
-  return false;
+  for (const auto &l : left)
+    for (const auto &r : right)
+      if (reshapeExtentsMatch(l, r, depth))
+        return true;
+  std::deque<Term> arena;
+  llvm::SmallVector<Assumption> assumed;
+  return symbolicExtentsMatch(arena, lhs, lhsDim, rhs, rhsDim, assumed,
+                              kMaxCaseSplits, broadcastOperands);
 }
 
 // True when each dynamic axis has a common, proven runtime extent. Static
 // axes are settled by type equality; equal type spelling alone proves no
 // equality between independent dynamic arguments.
-bool sameRuntimeShape(mlir::Value lhs, mlir::Value rhs) {
+bool sameShape(mlir::Value lhs, mlir::Value rhs, int depth,
+               bool broadcastOperands) {
   auto lhsType = mlir::dyn_cast<mlir::RankedTensorType>(lhs.getType());
   auto rhsType = mlir::dyn_cast<mlir::RankedTensorType>(rhs.getType());
-  if (!lhsType || lhsType != rhsType)
+  if (!lhsType || !rhsType || lhsType.getShape() != rhsType.getShape())
     return false;
-  for (int64_t dim : llvm::seq<int64_t>(0, lhsType.getRank())) {
-    if (!lhsType.isDynamicDim(static_cast<unsigned>(dim)))
-      continue;
-    auto left = traceExtents(lhs, dim);
-    auto right = traceExtents(rhs, dim);
-    bool equal = false;
-    for (const auto &l : left)
-      for (const auto &r : right)
-        equal |= l == r;
-    if (!equal)
+  for (int64_t dim : llvm::seq<int64_t>(0, lhsType.getRank()))
+    if (lhsType.isDynamicDim(static_cast<unsigned>(dim)) &&
+        !sameExtent(lhs, dim, rhs, dim, depth, broadcastOperands))
       return false;
-  }
   return true;
+}
+
+} // namespace
+
+bool sameRuntimeExtent(mlir::Value lhs, int64_t lhsDim, mlir::Value rhs,
+                       int64_t rhsDim) {
+  return sameExtent(lhs, lhsDim, rhs, rhsDim, kMaxReshapeDepth);
+}
+
+bool sameRuntimeShape(mlir::Value lhs, mlir::Value rhs) {
+  if (lhs.getType() != rhs.getType())
+    return false;
+  return sameShape(lhs, rhs, kMaxReshapeDepth);
+}
+
+bool cannotBroadcast(mlir::Value lhs, mlir::Value rhs) {
+  if (lhs.getType() != rhs.getType())
+    return false;
+  return sameShape(lhs, rhs, kMaxReshapeDepth, /*broadcastOperands=*/true);
 }
 
 bool sizeIsExtent(mlir::OpFoldResult size, mlir::Value value, int64_t dim) {

@@ -156,10 +156,37 @@ struct LinearAttentionOpLowering
                                                  oneConst, /*refConst=*/1);
     }
 
-    int64_t elemTypeEnum = getHipdnnDataType(queryType.getElementType());
-    if (elemTypeEnum < 0 || elemTypeEnum > 2) {
+    // Per-token tensors share one element type and the recurrent ones
+    // (past_state, decay, present_state) another; the runtime widens both to
+    // fp32 internally.
+    Type ioElem = queryType.getElementType();
+    Type stateElem = presentStateType.getElementType();
+    auto elemOf = [](Value v) {
+      return cast<MemRefType>(v.getType()).getElementType();
+    };
+    // A gated decay is the raw per-token projection.
+    const bool gatedDecay = static_cast<bool>(op.getDecayScale());
+    const bool gated = gatedDecay || op.getBetaSigmoid();
+    Type decayElem = gatedDecay ? ioElem : stateElem;
+    if (elemOf(op.getKey()) != ioElem || elemOf(op.getValue()) != ioElem ||
+        elemOf(op.getOutput()) != ioElem ||
+        (op.getBeta() && elemOf(op.getBeta()) != ioElem) ||
+        (op.getPastState() && elemOf(op.getPastState()) != stateElem) ||
+        (op.getDecay() && elemOf(op.getDecay()) != decayElem)) {
+      return rewriter.notifyMatchFailure(
+          op, "hip.linear_attention per-token or state operand types differ");
+    }
+    int64_t elemTypeEnum = getHipdnnDataType(ioElem);
+    int64_t stateTypeEnum = getHipdnnDataType(stateElem);
+    if (elemTypeEnum < 0 || elemTypeEnum > 2 || stateTypeEnum < 0 ||
+        stateTypeEnum > 2) {
       return rewriter.notifyMatchFailure(
           op, "hip.linear_attention requires f32, f16, or bf16 element type");
+    }
+    const bool mixed = elemTypeEnum != stateTypeEnum;
+    if (mixed && !stateElem.isF32()) {
+      return rewriter.notifyMatchFailure(
+          op, "mixed hip.linear_attention requires an f32 state");
     }
     Value typeVal = createI64Const(elemTypeEnum);
 
@@ -195,18 +222,31 @@ struct LinearAttentionOpLowering
         i64Type  // type (HIPDNN_EP_DATATYPE_FLOAT/HALF/BFLOAT16)
     };
 
-    FailureOr<LLVM::LLVMFuncOp> funcOp = LLVM::lookupOrCreateFn(
-        rewriter, module, kWrapLinearAttention, paramTypes, i32Type);
-    if (failed(funcOp))
-      return failure();
-
-    SmallVector<Value, 22> args = {
+    SmallVector<Value, 23> args = {
         statePtr,          queryPtr,       keyPtr,     valuePtr,
         pastStatePtr,      decayPtr,       betaPtr,    outputPtr,
         presentStatePtr,   qNumHeads,      kvNumHeads, nKHeadsVal,
         decayPerKeyDimVal, betaPerHeadVal, scale,      chunkSize,
         updateRule,        batchSizeVal,   seqLenVal,  headDimKVal,
         headDimVVal,       typeVal};
+    if (mixed || gated) {
+      paramTypes.push_back(i64Type); // state type
+      args.push_back(createI64Const(stateTypeEnum));
+    }
+    if (gated) {
+      paramTypes.append({ptrType, ptrType, i64Type});
+      args.append({getMemRefPtrOrNull(adaptor.getDecayBias()),
+                   getMemRefPtrOrNull(adaptor.getDecayScale()),
+                   createI64Const(op.getBetaSigmoid() ? 1 : 0)});
+    }
+
+    llvm::StringRef callee = gated   ? kWrapLinearAttentionGated
+                             : mixed ? kWrapLinearAttentionMixed
+                                     : kWrapLinearAttention;
+    FailureOr<LLVM::LLVMFuncOp> funcOp =
+        LLVM::lookupOrCreateFn(rewriter, module, callee, paramTypes, i32Type);
+    if (failed(funcOp))
+      return failure();
 
     LLVM::CallOp::create(rewriter, loc, *funcOp, args);
 
