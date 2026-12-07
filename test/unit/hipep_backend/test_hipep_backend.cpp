@@ -876,8 +876,10 @@ void testSupportedOps() {
         "no f16 rows (the lowering has none)");
   check(supported(c.cast(ids, kF32)), "i32 ids as f32 (ggml_cast)");
   check(supported(c.fillInPlace(c.viewOf(b), 0.0f)), "a state's cell zeroed");
-  check(!supported(c.fillInPlace(c.viewOf(c.tensor(kF16, {256, 4})), 0.0f)),
-        "no f16 fill (the lowering has none)");
+  check(supported(c.fillInPlace(c.viewOf(c.tensor(kF16, {256, 4})), 0.0f)),
+        "an f16 fill (an attention mask)");
+  check(!supported(c.fillInPlace(c.viewOf(c.tensor(kI32, {256, 4})), 0.0f)),
+        "no i32 fill (the lowering has none)");
 }
 
 /// ggml's type numbers (GgmlTensor.h) name types the dialect has a block

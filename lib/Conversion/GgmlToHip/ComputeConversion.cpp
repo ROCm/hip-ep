@@ -911,8 +911,9 @@ struct FillToHip final : OpRewritePattern<ggml::FillOp> {
       rewriter.replaceOp(op, op.getInput());
       return success();
     }
-    if (!resultType.getElementType().isF32())
-      return op.emitOpError("HIP lowering requires an f32 tensor");
+    Type element = resultType.getElementType();
+    if (!element.isF32() && !element.isF16())
+      return op.emitOpError("HIP lowering requires an f32 or f16 tensor");
     if (failed(verifyShapePreservingExtents(op, op.getInput(), op.getResult())))
       return failure();
     FailureOr<Value> context = getHipContext(op, rewriter);
@@ -937,8 +938,14 @@ struct FillToHip final : OpRewritePattern<ggml::FillOp> {
         rewriter, loc,
         RankedTensorType::get({resultType.getRank()}, rewriter.getI64Type()),
         extents);
-    Value value = denseF32Splat(rewriter, loc, {1, 1, 1, 1},
-                                op.getValue().convertToFloat());
+    auto valueType = RankedTensorType::get({1, 1, 1, 1}, element);
+    Value value =
+        hip::ConstantOp::create(
+            rewriter, loc, valueType,
+            DenseElementsAttr::get(
+                valueType, rewriter.getFloatAttr(
+                               element, op.getValue().convertToDouble())))
+            .getResult();
     Value init =
         tensor::EmptyOp::create(rewriter, loc, resultType.getShape(),
                                 resultType.getElementType(), dynamicSizes);
