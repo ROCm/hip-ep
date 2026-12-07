@@ -225,8 +225,8 @@ struct MatmulOpLowering : public ConvertOpToLLVMPattern<OpTy> {
 
 void populateMatmulLoweringPatterns(const LLVMTypeConverter &converter,
                                     RewritePatternSet &patterns) {
-  patterns.add<MatmulOpLowering<MatmulOp>,
-               MatmulOpLowering<MatmulBiasOp>>(converter);
+  patterns.add<MatmulOpLowering<MatmulOp>, MatmulOpLowering<MatmulBiasOp>>(
+      converter);
 }
 
 } // namespace hip
