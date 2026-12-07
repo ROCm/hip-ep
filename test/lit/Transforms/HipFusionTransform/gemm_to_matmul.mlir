@@ -87,3 +87,19 @@ func.func @full_c_stays_gemm(%ctx: !hip.context, %a: tensor<64x128xf32>,
       outs(%e : tensor<64x32xf32>) : tensor<64x32xf32>
   return %y : tensor<64x32xf32>
 }
+
+// -----
+
+// f64 has no runtime matmul (width 8): the gemm stays hip.gemm, with or
+// without a bias.
+
+// CHECK-LABEL: func.func @f64_stays_gemm
+// CHECK:         hip.gemm
+// CHECK-NOT:     hip.matmul
+func.func @f64_stays_gemm(%ctx: !hip.context, %a: tensor<64x128xf64>,
+                          %b: tensor<128x32xf64>) -> tensor<64x32xf64> {
+  %e = tensor.empty() : tensor<64x32xf64>
+  %y = hip.gemm(%ctx) ins(%a, %b : tensor<64x128xf64>, tensor<128x32xf64>)
+      outs(%e : tensor<64x32xf64>) : tensor<64x32xf64>
+  return %y : tensor<64x32xf64>
+}

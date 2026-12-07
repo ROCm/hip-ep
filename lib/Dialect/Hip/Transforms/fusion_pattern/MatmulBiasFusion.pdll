@@ -22,8 +22,9 @@ Constraint CanFuseMatmulBias(matmul: Op, bias: Value, add: Op) {
   // The add must not broadcast the matmul result.
   HasSameShape(matmul.0, add.0);
   IsRowBias(bias, add.0);
-  // One element type: a bias of another precision has no single meaning.
-  HasOneFloatElementType(matmul.0, bias, add.0);
+  // One element type that GemmLowering accepts: a bias of another precision
+  // has no single meaning, and an integer matmul cannot lower with a bias.
+  HasOneGemmElementType(matmul.0, bias, add.0);
 }
 
 // The add's init already has the fused result's type and dynamic extents.

@@ -43,3 +43,13 @@ func.func @matmul_bias_trans_a(%ctx: !hip.context, %a: memref<2x8x4xf32>, %b: me
       outs(%out : memref<2x4x6xf32>) {transA = 1 : i64}
   return
 }
+
+// -----
+
+func.func @matmul_bias_elem_type(%ctx: !hip.context, %a: memref<4x8xf16>, %b: memref<8x6xf16>,
+                                 %bias: memref<6xf32>, %out: memref<4x6xf16>) {
+  // expected-error @+1 {{bias element type 'f32' must match the element type of A and the output}}
+  hip.matmul(%ctx) ins(%a, %b, %bias : memref<4x8xf16>, memref<8x6xf16>, memref<6xf32>)
+      outs(%out : memref<4x6xf16>)
+  return
+}

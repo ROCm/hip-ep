@@ -12,10 +12,22 @@
 //===----------------------------------------------------------------------===//
 #pragma once
 
+#include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/PatternMatch.h"
 
 namespace hip {
 namespace fusion_transform {
+
+/// Element types GemmLowering.cpp accepts (a matmul with a bias lowers there).
+inline bool isGemmLoweringElementType(mlir::Type type) {
+  return type.isF16() || type.isBF16() || type.isF32() || type.isF64();
+}
+
+/// Element types MatmulLowering.cpp passes on as an element width of 2 or 4
+/// bytes; the runtime matmul has no other width.
+inline bool isPlainMatmulElementType(mlir::Type type) {
+  return type.isF16() || type.isBF16() || type.isF32();
+}
 
 void populateGemmToMatmulPattern(mlir::RewritePatternSet &patterns,
                                  mlir::PatternBenefit benefit);
