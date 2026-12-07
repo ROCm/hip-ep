@@ -132,3 +132,32 @@ func.func @routing(%logits: tensor<1x1x4x8xf32>, %bias: tensor<1x1x1x8xf32>) {
     : (tensor<1x1x4x8xf32>) -> tensor<1x1x4x8xf32>
   return
 }
+
+// Sparse attention: the mask's optional operands say which they are by
+// keyword.
+
+// CUSTOM-LABEL: func.func @sparse_attention
+// CUSTOM: ggml.lightning_indexer
+// CUSTOM: ggml.top_k_mask %{{.*}}, %{{.*}} score %{{.*}} extra %{{.*}} :
+// CUSTOM: ggml.top_k_mask %{{.*}}, %{{.*}} blocks %{{.*}} :
+// GENERIC: "ggml.top_k_mask"
+// GENERIC-SAME: operandSegmentSizes = array<i32: 1, 1, 1, 0, 1>
+func.func @sparse_attention(%q: tensor<1x3x2x4xf32>, %k: tensor<1x5x1x4xf32>,
+                            %w: tensor<1x1x3x2xf32>,
+                            %mask: tensor<1x1x3x5xf16>,
+                            %cells: tensor<1x1x1x8xf16>,
+                            %picks: tensor<1x1x2x3xi32>,
+                            %score: tensor<1x1x2x3xf32>,
+                            %blocks: tensor<1x1x4x2xi32>,
+                            %extra: tensor<1x1x2x1xi32>) {
+  %scores = ggml.lightning_indexer %q, %k, %w, %mask
+    : (tensor<1x3x2x4xf32>, tensor<1x5x1x4xf32>, tensor<1x1x3x2xf32>,
+       tensor<1x1x3x5xf16>) -> tensor<1x1x3x5xf32>
+  %kept = ggml.top_k_mask %cells, %picks score %score extra %extra
+    : (tensor<1x1x1x8xf16>, tensor<1x1x2x3xi32>, tensor<1x1x2x3xf32>,
+       tensor<1x1x2x1xi32>) -> tensor<1x1x2x8xf16>
+  %blocked = ggml.top_k_mask %cells, %picks blocks %blocks
+    : (tensor<1x1x1x8xf16>, tensor<1x1x2x3xi32>, tensor<1x1x4x2xi32>)
+      -> tensor<1x1x2x8xf16>
+  return
+}

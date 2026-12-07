@@ -249,3 +249,26 @@ func.func @clamp_nan(%input: tensor<1x1x4x8xf32>) {
     : (tensor<1x1x4x8xf32>) -> tensor<1x1x4x8xf32>
   return
 }
+
+// -----
+
+// The mask is a key's for each token.
+
+func.func @indexer_mask(%q: tensor<1x3x2x4xf32>, %k: tensor<1x5x1x4xf32>,
+                        %w: tensor<1x1x3x2xf32>, %mask: tensor<1x1x3x6xf16>) {
+  // expected-error @below {{requires q [D, H, T], k [D, 1, N], weights [H, T] and mask [N, T]}}
+  %0 = ggml.lightning_indexer %q, %k, %w, %mask
+    : (tensor<1x3x2x4xf32>, tensor<1x5x1x4xf32>, tensor<1x1x3x2xf32>,
+       tensor<1x1x3x6xf16>) -> tensor<1x1x3x5xf32>
+  return
+}
+
+// -----
+
+func.func @top_k_mask_cells(%mask: tensor<1x1x1x8xf16>,
+                            %picks: tensor<1x1x2x3xi32>) {
+  // expected-error @below {{requires a row of the mask's cells}}
+  %0 = ggml.top_k_mask %mask, %picks
+    : (tensor<1x1x1x8xf16>, tensor<1x1x2x3xi32>) -> tensor<1x1x2x9xf16>
+  return
+}

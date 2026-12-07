@@ -427,4 +427,62 @@ def Ggml_GluOp : Ggml_Op<"glu", [Pure]> {
   ];
 }
 
+def Ggml_LightningIndexerOp : Ggml_Op<"lightning_indexer", [Pure]> {
+  let summary = "Sparse attention's indexer scores";
+  let description = [{
+    GGML's LIGHTNING_INDEXER (`ggml_lightning_indexer`): the score of key
+    `j` for token `t` is the sum over the indexer's heads `h` of the rectified
+    dot product of `q` [d, heads, tokens, streams] and `k` [d, 1, keys,
+    streams], weighted by `weights` [heads, tokens, 1, streams], plus the F16
+    `mask` [keys, tokens, 1, streams'] - to [keys, tokens, 1, streams].
+  }];
+  let arguments = (ins
+    AnyRankedTensor:$q,
+    AnyRankedTensor:$k,
+    AnyRankedTensor:$weights,
+    AnyRankedTensor:$mask
+  );
+  let results = (outs AnyRankedTensor:$result);
+
+  // What GGML asserts of its operands, said where the two were captured
+  // equal.
+  let extraClassDeclaration = [{
+    void constrainOperands(::mlir::ggml::ShapeConstraints &constraints);
+  }];
+
+  let ggmlOperation = "LIGHTNING_INDEXER";
+}
+
+def Ggml_TopKMaskOp : Ggml_Op<"top_k_mask", [Pure, AttrSizedOperandSegments]> {
+  let summary = "An attention mask that keeps only the picked cells";
+  let description = [{
+    GGML's TOP_K_MASK (`ggml_top_k_mask`): each row [cells] of the result is
+    minus infinity but at the cells it keeps, which hold `mask`'s value
+    (broadcast to the rows): the members of the picks `top_k` [picks, rows]
+    names - each pick a cell, or, with `blocks` [members, picks], a block of
+    cells - whose `score` [picks, rows] is above minus infinity, and the
+    `extra` [cells, rows] cells. A cell outside the row is kept nowhere.
+  }];
+  let arguments = (ins
+    AnyRankedTensor:$mask,
+    AnyRankedTensor:$top_k,
+    Optional<AnyRankedTensor>:$score,
+    Optional<AnyRankedTensor>:$blocks,
+    Optional<AnyRankedTensor>:$extra
+  );
+  let results = (outs AnyRankedTensor:$result);
+  let assemblyFormat = [{
+    $mask `,` $top_k (`score` $score^)? (`blocks` $blocks^)?
+    (`extra` $extra^)? attr-dict `:` functional-type(operands, results)
+  }];
+
+  // What GGML asserts of its operands, said where the two were captured
+  // equal.
+  let extraClassDeclaration = [{
+    void constrainOperands(::mlir::ggml::ShapeConstraints &constraints);
+  }];
+
+  let ggmlOperation = "TOP_K_MASK";
+}
+
 #endif // HIP_DIALECT_GGML_IR_GGMLOPS_TD
