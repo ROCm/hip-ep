@@ -262,9 +262,10 @@ Built with `HIPDNN_EP_BUILD_GGML`, where hip-ep keeps the like of it:
 `rms_norm`, `rope`, `gather`, `cast`, `swiglu`, `matmul`, `top_k` and
 `scatter_nd` (a cache's new rows), the ggml splits use these, defined with the
 rest of the dialect (`include/hip/Dialect/IR/HipOps.td`, `HipKQuantOps.cpp`)
-and lowered to the runtime (`lib/Runtime/real/kquant.cpp`,
+and lowered to the runtime (`lib/Runtime/real/kquant.cpp`, `moe_route.cpp`,
 `token_major_gqa.cpp`, `ssm_scan.cpp`) and its kernels
-(`lib/Runtime/Kernels/hip/kquant`, `token_major_gqa`, `ssm_scan`):
+(`lib/Runtime/Kernels/hip/kquant`, `token_major_gqa`, `ssm_scan`, and QMoE's
+routing in `qmoe_kernel.hip`):
 
 | op | |
 |---|---|
@@ -302,6 +303,7 @@ scan packs after its rows, read as heads), a slice of the root's elements;
 otherwise (windows that overlap, a transposing read) `hip.strided_gather`
 copies its elements. A start or extent that varies with the request is read
 off the input that carries its symbol.
+| `hip.moe_route` | a mixture of experts' routing - gate, top-k and weights - in one kernel (QMoE's routing, in llama.cpp's forms) |
 
 ## Checking it
 
@@ -309,7 +311,7 @@ off the input that carries its symbol.
 |---|---|
 | `MorphizenMLIRLitTests` (lit feature `hip_ggml`) | the `ggml` dialect, `convert-ggml-to-hip` and the `ggml-to-hip-pipeline` |
 | `HipepBackendUnitTest` | `hipep-backend-test`: descriptions of CPU-built graphs, the sizes their operations make one, dynamic signatures and fits |
-| `ctest -L custom-kernels-gpu` (`test/runtime/custom_kernels`) | the packed-weight, Q8_1, token-major GQA and selective scan kernels on a gfx1151 GPU (built with hip-ep, without `HIPDNN_EP_BUILD_GGML`) |
+| `ctest -L custom-kernels-gpu` (`test/runtime/custom_kernels`) | the packed-weight, Q8_1, routing, token-major GQA and selective scan kernels on a gfx1151 GPU (built with hip-ep, without `HIPDNN_EP_BUILD_GGML`) |
 | `test-backend-ops -b ROCm0 -o MUL_MAT` (llama.cpp, `HIPEP_BACKEND_WAIT=1`) | an operation against ggml's CPU backend, every case compiled |
 
 End to end, against ggml-hip in the same llama.cpp build: the same greedy

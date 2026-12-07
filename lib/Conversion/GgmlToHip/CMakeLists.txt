@@ -14,6 +14,7 @@ add_library(GgmlToHip STATIC
   LayoutConversion.cpp
   MatmulConversion.cpp
   RecurrentConversion.cpp
+  MoeRoutingFusion.cpp
   RmsNormScaleFusion.cpp)
 add_dependencies(GgmlToHip
   GgmlToHipPassIncGen

@@ -8,10 +8,14 @@
 // hip.kquant_mul_mat_id_* to their runtime wrappers
 // (lib/Runtime/real/kquant.cpp). Row-major operands go as bare pointers; the
 // leading dimensions are folded into a batch count.
+// (lib/Runtime/real/kquant.cpp), hip.moe_route to moe_route.cpp's and
+// hip.token_major_gqa to token_major_gqa.cpp's. Row-major operands go as bare
+// pointers; the leading dimensions are folded into a batch count.
 
 #include "HipToLLVMUtils.h"
 
 #include "hip/Dialect/IR/HipKQuant.h"
+#include "hip/moe_route_abi.h"
 
 namespace mlir {
 namespace hip {
@@ -491,6 +495,42 @@ struct StridedGatherOpLowering
   }
 };
 
+/// The rows are the logits' leading extents folded; the experts their last.
+struct MoeRouteOpLowering : public ConvertOpToLLVMPattern<MoeRouteOp> {
+  using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
+
+  LogicalResult
+  matchAndRewrite(MoeRouteOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Location loc = op.getLoc();
+    auto logitsType = cast<MemRefType>(op.getLogits().getType());
+    const int64_t rank = logitsType.getRank();
+    Value rows = createI64(rewriter, loc, 1);
+    for (int64_t dimension : llvm::seq<int64_t>(rank - 1))
+      rows = LLVM::MulOp::create(rewriter, loc, rows,
+                                 getMemRefDimSize(logitsType, dimension,
+                                                  adaptor.getLogits(), rewriter,
+                                                  loc));
+    auto f32 = [&](FloatAttr value) -> Value {
+      return LLVM::ConstantOp::create(rewriter, loc, rewriter.getF32Type(),
+                                      value);
+    };
+    return callWrapper(
+        op, kWrapMoeRoute, adaptor.getCtx(),
+        {adaptor.getLogits(), adaptor.getOutputs()[0], adaptor.getOutputs()[1]},
+        {rows, createI64(rewriter, loc, logitsType.getDimSize(rank - 1)),
+         createI64(rewriter, loc, op.getK()),
+         createI64(rewriter, loc,
+                   op.getGate() == "softmax" ? HIP_MOE_ROUTE_GATE_SOFTMAX
+                                             : HIP_MOE_ROUTE_GATE_NONE),
+         f32(op.getDenominatorFloorAttr()),
+         createI64(rewriter, loc, op.getDelayedSoftmax() ? 1 : 0),
+         f32(op.getScaleAttr()),
+         createI64(rewriter, loc, op.getAdditiveFloor() ? 1 : 0)},
+        rewriter);
+  }
+};
+
 // The cache shape gives C, G and D; the query B, S and H; the mask's batch is
 // 1 or B. The mask's and the output's S go along for the wrapper to check
 // against the query's.
@@ -557,8 +597,8 @@ void populateKQuantLoweringPatterns(const LLVMTypeConverter &converter,
       KQuantMulMatIdQ8_1OpLowering, KQuantMulMatIdSwigluQ8_1OpLowering,
       KQuantMulMatIdWeightedSumQ8_1OpLowering, KQuantGetRowsOpLowering,
       GatedDeltaNetGgmlOpLowering, GatedDeltaNetGgmlCacheOpLowering,
-      SsmScanOpLowering, StridedGatherOpLowering, TokenMajorGqaOpLowering>(
-      converter);
+      SsmScanOpLowering, StridedGatherOpLowering, MoeRouteOpLowering,
+      TokenMajorGqaOpLowering>(converter);
 }
 
 } // namespace hip
