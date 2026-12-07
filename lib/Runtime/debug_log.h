@@ -143,6 +143,23 @@ inline bool hipdnn_ep_matmul_fold_batch_rows_enabled() {
   return enabled;
 }
 
+// Largest ratio between a Gemm's M and the M an algo was benchmarked at for
+// which wrap_gemm takes that algo over instead of benchmarking again (same N,
+// K, transposes, type and bias epilogue; see reuseFamilyAlgo in gemm.cpp).
+// HIPDNN_EP_GEMM_FAMILY_REUSE_MAX_RATIO=1 benchmarks every M, which is the A/B
+// control. Clamped to [1, 64].
+inline int hipdnn_ep_gemm_family_reuse_max_ratio() {
+  static const int ratio = [] {
+    const std::string v =
+        hipdnn_ep::env_string("HIPDNN_EP_GEMM_FAMILY_REUSE_MAX_RATIO");
+    if (v.empty())
+      return 4;
+    const int parsed = atoi(v.c_str());
+    return parsed < 1 ? 1 : (parsed > 64 ? 64 : parsed);
+  }();
+  return ratio;
+}
+
 inline bool hipdnn_ep_perf_enabled() {
   // PERF intentionally does NOT inherit from HIPDNN_EP_DEBUG: enabling PERF
   // forces a hipStreamSynchronize on every inference (so hipEventElapsedTime

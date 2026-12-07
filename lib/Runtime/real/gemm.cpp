@@ -94,6 +94,10 @@ struct GemmCacheEntry {
   // M=128 N=128 K=2880 and lm_head M=128 N=201088 K=2880) but the default
   // internal kernel still works.
   bool use_default_algo = false;
+  // The M this algo was selected at: the entry's own M, or the donor's when
+  // the algo was taken over from another M (reuseFamilyAlgo). 0 with
+  // use_default_algo.
+  int64_t tuned_M = 0;
 };
 
 // One hipBLASLt algo table shared across every session in the process and
@@ -580,10 +584,88 @@ static int benchmarkGemmAlgos(
   return best_idx;
 }
 
-// Cold-path selection for a unique problem shape: enumerate candidates,
-// benchmark them (when more than one), and build the cache entry. Falls back to
-// hipBLASLt's internal default kernel (use_default_algo, algo=nullptr at call
-// time) when no heuristic algorithm can be found.
+// Fill `entry` with hipBLASLt solution `solution` for this problem. False when
+// this hipBLASLt does not know the index or the solution does not support the
+// problem.
+static bool gemmEntryFromSolution(hipblasLtHandle_t handle,
+                                  hipblasLtMatmulDesc_t desc,
+                                  hipblasLtMatrixLayout_t a,
+                                  hipblasLtMatrixLayout_t b,
+                                  hipblasLtMatrixLayout_t c, float alpha,
+                                  int solution, GemmCacheEntry &entry) {
+  std::vector<int> indices{solution};
+  std::vector<hipblasLtMatmulHeuristicResult_t> choices;
+  if (hipblaslt_ext::getAlgosFromIndex(handle, indices, choices) !=
+          HIPBLAS_STATUS_SUCCESS ||
+      choices.size() != 1)
+    return false;
+  size_t ws = 0;
+  float zero = 0;
+  if (hipblaslt_ext::matmulIsAlgoSupported(handle, desc, &alpha, a, b, &zero, c,
+                                           c, choices[0].algo,
+                                           ws) != HIPBLAS_STATUS_SUCCESS)
+    return false;
+  entry.algo = choices[0].algo;
+  entry.workspace_size = ws;
+  entry.use_default_algo = false;
+  return true;
+}
+
+// Cold-path shortcut: take over the algo selected at another M of the same
+// family (N, K, transposes, type, bias epilogue) instead of benchmarking this
+// M. A vision tower runs the same weights at one M per picture count, and each
+// new M otherwise costs a benchmark of up to 16 candidates (the two MiniCPM-V
+// demo videos: 168 shapes in 4 families). The donor is the entry tuned at the
+// nearest M, at most hipdnn_ep_gemm_family_reuse_max_ratio times away; entries
+// that took their algo over count at the M it was benchmarked at, so reuse
+// does not chain away from a measurement.
+static bool
+reuseFamilyAlgo(GemmAlgoTable &table, const GemmCacheKey &key,
+                hipblasLtHandle_t handle, hipblasLtMatmulDesc_t desc,
+                hipblasLtMatrixLayout_t a, hipblasLtMatrixLayout_t b,
+                hipblasLtMatrixLayout_t c, float alpha, GemmCacheEntry &entry) {
+  const int64_t max_ratio = hipdnn_ep_gemm_family_reuse_max_ratio();
+  if (max_ratio <= 1 || key.M <= 0)
+    return false;
+  GemmCacheEntry donor{};
+  int64_t best_lo = 0, best_hi = 0;
+  {
+    std::lock_guard<std::mutex> lk(table.mu);
+    for (const auto &kv : table.map) {
+      const GemmCacheKey &k = kv.first;
+      const GemmCacheEntry &e = kv.second;
+      if (e.use_default_algo || e.tuned_M <= 0 || k.N != key.N ||
+          k.K != key.K || k.transA != key.transA || k.transB != key.transB ||
+          k.typeCode != key.typeCode || k.bias_epilogue != key.bias_epilogue)
+        continue;
+      const int64_t lo = std::min(e.tuned_M, key.M);
+      const int64_t hi = std::max(e.tuned_M, key.M);
+      if (hi > lo * max_ratio)
+        continue;
+      // Nearest by ratio: hi / lo < best_hi / best_lo.
+      if (best_lo == 0 || hi * best_lo < best_hi * lo) {
+        donor = e;
+        best_lo = lo;
+        best_hi = hi;
+      }
+    }
+  }
+  if (best_lo == 0)
+    return false;
+  GemmCacheEntry reused{};
+  if (!gemmEntryFromSolution(handle, desc, a, b, c, alpha,
+                             hipblaslt_ext::getIndexFromAlgo(donor.algo),
+                             reused))
+    return false;
+  reused.tuned_M = donor.tuned_M;
+  entry = reused;
+  RUNTIME_DEBUG_LOG("[REAL] wrap_gemm: M=%lld N=%lld K=%lld takes over the "
+                    "algo tuned at M=%lld\n",
+                    (long long)key.M, (long long)key.N, (long long)key.K,
+                    (long long)donor.tuned_M);
+  return true;
+}
+
 // Included immediately before wrap_gemm. Prototype limited to the measured
 // FP16/NN/fused-bias family.
 static bool offlineVisualAlgo(const GemmCacheKey &key, hipblasLtHandle_t handle,
@@ -624,28 +706,22 @@ static bool offlineVisualAlgo(const GemmCacheKey &key, hipblasLtHandle_t handle,
   std::fclose(f);
   if (solution < 0)
     return false;
-  std::vector<int> indices{solution};
-  std::vector<hipblasLtMatmulHeuristicResult_t> choices;
-  if (hipblaslt_ext::getAlgosFromIndex(handle, indices, choices) !=
-          HIPBLAS_STATUS_SUCCESS ||
-      choices.size() != 1)
+  GemmCacheEntry listed{};
+  if (!gemmEntryFromSolution(handle, desc, a, b, c, alpha, solution, listed) ||
+      listed.workspace_size != 0)
     return false;
-  size_t ws = 0;
-  float zero = 0;
-  if (hipblaslt_ext::matmulIsAlgoSupported(handle, desc, &alpha, a, b, &zero, c,
-                                           c, choices[0].algo,
-                                           ws) != HIPBLAS_STATUS_SUCCESS ||
-      ws != 0)
-    return false;
-  entry.algo = choices[0].algo;
-  entry.workspace_size = 0;
-  entry.use_default_algo = false;
+  listed.tuned_M = key.M;
+  entry = listed;
   if (std::getenv("HIP_EP_EXPERIMENT_TABLE_DIAG"))
     std::fprintf(stderr, "VISUAL_TABLE_HIT %lld %lld %lld %d\n", m, n, k,
                  solution);
   return true;
 }
 
+// Cold-path selection for a unique problem shape: enumerate candidates,
+// benchmark them (when more than one), and build the cache entry. Falls back to
+// hipBLASLt's internal default kernel (use_default_algo, algo=nullptr at call
+// time) when no heuristic algorithm can be found.
 static GemmCacheEntry selectGemmAlgo(
     RuntimeState *state, hipblasLtHandle_t handle,
     hipblasLtMatmulDesc_t matmul_desc, hipblasLtMatrixLayout_t matA_layout,
@@ -671,6 +747,7 @@ static GemmCacheEntry selectGemmAlgo(
     entry.algo = heurs[best_idx].algo;
     entry.workspace_size = heurs[best_idx].workspaceSize;
     entry.use_default_algo = false;
+    entry.tuned_M = M;
   } else {
     fprintf(stderr,
             "wrap_gemm: no algorithm from heuristic for M=%lld N=%lld "
@@ -912,7 +989,11 @@ int wrap_gemm(RuntimeState *state, int op_state_slot, const void *A,
     const bool table_hit =
         offlineVisualAlgo(key, handle, matmul_desc, matA_layout, matB_layout,
                           matC_layout, alpha, entry);
-    if (!table_hit)
+    const bool family_hit =
+        !table_hit &&
+        reuseFamilyAlgo(table, key, handle, matmul_desc, matA_layout,
+                        matB_layout, matC_layout, alpha, entry);
+    if (!table_hit && !family_hit)
       entry =
           selectGemmAlgo(state, handle, matmul_desc, matA_layout, matB_layout,
                          matC_layout, A, B, alpha, M, N, K, transA, transB,
@@ -943,7 +1024,9 @@ int wrap_gemm(RuntimeState *state, int op_state_slot, const void *A,
             stderr, "VISUAL_RUNTIME_WINNER %s %s %lld %lld %lld %d %zu %s\n",
             info ? prop.gcnArchName : "unknown", info ? revision : "unknown",
             (long long)M, (long long)N, (long long)K, id, cached.workspace_size,
-            table_hit ? "hit" : "dynamic");
+            table_hit    ? "hit"
+            : family_hit ? "family"
+                         : "dynamic");
       }
     }
     have_cached = true;
