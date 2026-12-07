@@ -2,7 +2,7 @@
 
 This Windows experiment runs one text-only Qwen4-35B-A3B request across two physical adapters using AMDGPU's HIP profile. The Ryzen CPU schedules both workers. The 9070 XT computes the prompt's token and engram embeddings and runs all decoder layers. It returns the first token, exports all 92 decoder tensors and the engram graph's two-token history in one host-staged transfer, and releases that request. The 8060S resumes at the next token. Single-adapter controls run all three graphs on the selected GPU.
 
-The host coordinator runs ONNX Runtime sessions directly and uses a Windows shared-memory mapping for the handoff. The native ONNX Runtime GenAI control exercises the packaged single-adapter entry point. The second turn uses a fixed CPU temperature conversion so each device receives identical tool output. The test measures continuation after a tool result. It does not score the model's tool selection.
+The host coordinator runs ONNX Runtime sessions directly and uses a Windows shared-memory mapping for the handoff. The native ONNX Runtime GenAI control uses the packaged `model_mm.exe` processor with a text-only prompt and verifies that it generated tokens. The second turn uses a fixed CPU temperature conversion so each device receives identical tool output. The test measures continuation after a tool result.
 
 ## Runtime and model
 
