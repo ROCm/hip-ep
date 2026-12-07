@@ -490,13 +490,26 @@ int wrap_hipblasLtMatmul(RuntimeState *state, int op_state_slot, const void *A,
   // faster on the GPU; from N=1024 hipBLASLt's kernels match it, and K above
   // 8192 is unmeasured. With M=1 the activation is K contiguous elements
   // whatever transA says.
-  if (elem_size == 2 && M == 1 && batch_count == 1 && !transB && N > 0 &&
-      N <= 512 && K > 0 && K <= 8192 && N % 8 == 0 &&
+  //
+  // Up to hipdnn_ep_matmul_gemv_max_m rows (4: a speculative-decoding verify
+  // call) run the same GEMV once per row: the weight is narrow, so a row
+  // re-reads it from cache, and every row gets exactly the result its own
+  // one-row call would give, which a GEMM does not promise. Rows are
+  // contiguous only without transA.
+  if (elem_size == 2 && M >= 1 && M <= hipdnn_ep_matmul_gemv_max_m() &&
+      (M == 1 || !transA) && batch_count == 1 && !transB && N > 0 && N <= 512 &&
+      K > 0 && K <= 8192 && N % 8 == 0 &&
       reinterpret_cast<uintptr_t>(B) % 16 == 0) {
     RUNTIME_DEBUG_LOG("[REAL] wrap_hipblasLtMatmul: GEMV N=%lld K=%lld\n",
                       (long long)N, (long long)K);
     OP_ROCTX_MARK("hip_ep.op.matmul.run.gemv");
-    return hip_gemv_f16_kn(stream, A, B, output, K, N) == 0 ? 0 : -1;
+    const auto *a = static_cast<const uint8_t *>(A);
+    auto *o = static_cast<uint8_t *>(output);
+    for (int64_t r = 0; r < M; r++) {
+      if (hip_gemv_f16_kn(stream, a + r * K * 2, B, o + r * N * 2, K, N) != 0)
+        return -1;
+    }
+    return 0;
   }
 
   const char *type_name = (elem_size == 2) ? "f16" : "f32";
