@@ -97,6 +97,14 @@ struct UniformSlopePReluToLeakyRelu : public OpRewritePattern<PReluOp> {
     std::optional<APFloat> slope = getUniformSlope(prelu.getSlope());
     if (!slope)
       return rewriter.notifyMatchFailure(prelu, "slope is not one constant");
+    // The rocMLIR flow lowers LeakyRelu as max(x, alpha * x) for alpha in
+    // [0, 1] and as select(x > 0, x, alpha * x) otherwise. Both give PRelu's
+    // x >= 0 ? x : slope * x for every x only with a finite, nonzero slope:
+    // a slope of 0 would turn -inf into -inf instead of NaN, and an infinite
+    // one 0 into NaN instead of 0.
+    if (!slope->isFiniteNonZero())
+      return rewriter.notifyMatchFailure(prelu,
+                                         "slope is zero, infinite or NaN");
 
     bool losesInfo = false;
     slope->convert(APFloat::IEEEdouble(), APFloat::rmNearestTiesToEven,
