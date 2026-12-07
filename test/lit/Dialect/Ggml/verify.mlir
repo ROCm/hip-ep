@@ -223,6 +223,16 @@ func.func @top_k_wider_than_row(%input: tensor<1x1x4x8xf32>) {
 
 // -----
 
+// A k that varies is the row's length, which a static row is not.
+
+func.func @top_k_varying_of_static_row(%input: tensor<1x1x4x8xf32>) {
+  // expected-error @below {{requires a static k of at most the row's length, or the row's length}}
+  %0 = "ggml.top_k"(%input) : (tensor<1x1x4x8xf32>) -> tensor<1x1x4x?xi32>
+  return
+}
+
+// -----
+
 func.func @sum_rows_keeps_rows(%input: tensor<1x1x4x8xf32>) {
   // expected-error @below {{requires result innermost dimension to be one}}
   %0 = "ggml.sum_rows"(%input) : (tensor<1x1x4x8xf32>) -> tensor<1x1x4x2xf32>
