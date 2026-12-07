@@ -6122,6 +6122,62 @@ def Hip_ScatterNDOp : Hip_DpsOp_AutoReifyInfer<"scatter_nd"> {
   }];
 }
 
+def Hip_TensorScatterOp : Hip_DpsOp_AutoReifyInfer<"tensor_scatter"> {
+  let summary = "Write a block of rows into a copy of a buffer at per-batch offsets";
+  let description = [{
+    `output` is `data` with the rows of `updates` written along `axis`
+    (normalized, 1 <= axis < rank), starting at a per-batch offset:
+
+      output[b, ..., w(b, t), ...] = updates[b, ..., t, ...]
+
+    with w(b, t) = offsets[b] + t, taken modulo the axis size when
+    `circular`. Without `offsets` every batch writes from row 0. `updates`
+    matches `data` in every dim but `axis`, where it can be shorter.
+
+    ONNX TensorScatter (opset 24) lowers to this op, with its past cache as
+    `data`, update as `updates` and write_indices as `offsets`; a KV cache
+    append is the main use.
+
+    The op reads `data` and writes `output` as separate operands, and IR
+    passes may treat them as distinct buffers. The runtime additionally
+    accepts `data` and `output` bound to the same buffer by the caller (a
+    function argument and a function result sharing storage) and then
+    writes only the `updates` rows. That aliasing is not visible in the IR:
+    it is only correct when no operation reads `data` after this op, which
+    the caller that binds the shared buffer must guarantee. Any other
+    overlap with `output` (a `data` that is not exactly `output`, `updates`,
+    or `offsets`) fails at runtime.
+
+    Example:
+    ```mlir
+    hip.tensor_scatter(%ctx) ins(%data, %updates : tensor<2x4x16x8xf16>,
+                                 tensor<2x4x?x8xf16>)
+        offsets(%offsets : tensor<2xi64>)
+        outs(%out : tensor<2x4x16x8xf16>) {axis = 2 : i64}
+    ```
+  }];
+
+  let arguments = (ins
+    Hip_ContextType:$ctx,
+    Hip_TensorOrMemRef:$data,
+    Hip_TensorOrMemRef:$updates,
+    Optional<Hip_TensorOrMemRef>:$offsets, // [B] i64
+    Hip_TensorOrMemRef:$output,
+    I64Attr:$axis,
+    DefaultValuedAttr<BoolAttr, "false">:$circular
+  );
+
+  let assemblyFormat = [{
+    `(` $ctx `)` `ins` `(` $data `,` $updates `:` type($data) `,`
+        type($updates) `)`
+    (`offsets` `(` $offsets^ `:` type($offsets) `)`)?
+    `outs` `(` $output `:` type($output) `)`
+    attr-dict (`:` type($result_tensors)^)?
+  }];
+
+  let hasVerifier = 1;
+}
+
 def Hip_SignOp : Hip_DpsOp_AutoReifyInfer<"sign", "Y"> {
   let summary = "Element-wise sign: y = sign(x)";
   let description = [{

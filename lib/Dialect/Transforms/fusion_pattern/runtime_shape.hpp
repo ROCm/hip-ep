@@ -8,14 +8,17 @@
 // tensor<?x?x14336xf16> matches tensor<?x?x14336xf16> when one side is
 // [4, S, 14336] and the other is [1, S, 14336], and an elementwise hip op
 // would broadcast. Each dynamic axis must trace to the same extent. A block
-// argument is its own extent. hip.matmul and hip.qmatmul contribute batch
-// and M from the activation (N from the weight); hip.matmul_nbits
-// contributes every axis but the last from the activation and the last
-// from its N attribute. That is the same source choice as
-// reifyMatmulLikeShape and MatMulNBitsOp::reifyResultShapes.
+// argument is its own extent. hip.matmul and hip.qmatmul contribute M from
+// the activation and N from the weight; hip.matmul_nbits contributes every
+// axis but the last from the activation and the last from its N attribute.
+// That is the same source choice as reifyMatmulLikeShape and
+// MatMulNBitsOp::reifyResultShapes. A matmul batch axis broadcasts, so it
+// comes from an operand only when the other one lacks the axis or is
+// statically 1 there.
 //===----------------------------------------------------------------------===//
 #pragma once
 
+#include "mlir/IR/OpDefinition.h"
 #include "mlir/IR/Value.h"
 
 namespace hip {
@@ -29,6 +32,10 @@ bool sameRuntimeShape(mlir::Value lhs, mlir::Value rhs);
 /// common, proven runtime extent (or the same static size).
 bool sameRuntimeExtent(mlir::Value lhs, int64_t lhsDim, mlir::Value rhs,
                        int64_t rhsDim);
+
+/// True when the declared size `size` (a constant, a tensor.dim, or a scalar
+/// SSA value) is proven to equal axis `dim` of `value` at runtime.
+bool sizeIsExtent(mlir::OpFoldResult size, mlir::Value value, int64_t dim);
 
 } // namespace fusion_transform
 } // namespace hip

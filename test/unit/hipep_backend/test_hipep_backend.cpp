@@ -182,6 +182,48 @@ struct Context {
     return r;
   }
 
+  Tensor *reshape2d(const Tensor *a, int64_t ne0, int64_t ne1) {
+    Tensor *r = tensor(a->type, {ne0, ne1}, nullptr, a);
+    r->op = "RESHAPE";
+    r->src[0] = a;
+    return r;
+  }
+  /// ggml_soft_max: no mask, a scale of one.
+  Tensor *softMax(const Tensor *a) {
+    Tensor *r = like(a);
+    const float floats[2] = {1.0f, 0.0f};
+    std::memcpy(r->opParams, floats, sizeof(floats));
+    r->op = "SOFT_MAX";
+    r->src[0] = a;
+    return r;
+  }
+  /// ggml_argsort, largest first.
+  Tensor *argsortDescending(const Tensor *a) {
+    Tensor *r = tensor(kI32, {a->ne[0], a->ne[1], a->ne[2], a->ne[3]});
+    r->opParams[0] = 1; // GGML_SORT_ORDER_DESC
+    r->op = "ARGSORT";
+    r->src[0] = a;
+    return r;
+  }
+  Tensor *getRows(const Tensor *a, const Tensor *b) {
+    Tensor *r = tensor(kF32, {a->ne[0], b->ne[0], b->ne[1], b->ne[2]});
+    r->op = "GET_ROWS";
+    r->src[0] = a, r->src[1] = b;
+    return r;
+  }
+  Tensor *sumRows(const Tensor *a) {
+    Tensor *r = tensor(a->type, {1, a->ne[1], a->ne[2], a->ne[3]});
+    r->op = "SUM_ROWS";
+    r->src[0] = a;
+    return r;
+  }
+  Tensor *div(const Tensor *a, const Tensor *b) {
+    Tensor *r = like(a);
+    r->op = "DIV";
+    r->src[0] = a, r->src[1] = b;
+    return r;
+  }
+
   /// ggml_build_forward_expand's nodes: what `roots` compute, sources first.
   static std::vector<const Tensor *>
   forward(std::initializer_list<const Tensor *> roots) {
@@ -470,6 +512,31 @@ void testMergedViewFixesHeads() {
 
 /// The split's tensors numbered sources first, as the library describes it;
 /// any other numbering is refused.
+/// A mixture of experts' router as llama.cpp builds it (build_moe_ffn): the
+/// probabilities of `experts`, the `selected` largest of each token's, and
+/// those divided by their sum. Only the tokens vary; the experts and how many
+/// are selected are the model's.
+void testRoutingSymbols() {
+  constexpr int64_t experts = 8, selected = 2, tokens = 5;
+  Context c;
+  Tensor *x = c.named(c.tensor(kF32, {64, tokens}), "ROCm0#attn_out-0#0");
+  Tensor *gate =
+      c.named(c.tensor(kF32, {64, experts}), "blk.0.ffn_gate_inp.weight");
+  Tensor *probs = c.softMax(c.mulMat(gate, x));
+  Tensor *sorted = c.argsortDescending(probs);
+  Tensor *chosen = c.view2d(sorted, selected, tokens, sorted->nb[1], 0);
+  Tensor *weights = c.getRows(c.reshape3d(probs, 1, experts, tokens), chosen);
+  Tensor *rows = c.reshape2d(weights, selected, tokens);
+  Tensor *normalized = c.div(rows, c.sumRows(rows));
+  const SplitDescBuilder split(Context::forward({normalized}),
+                               {"blk.0.ffn_gate_inp.weight"});
+  const capture::SymbolSpec spec = deriveSymbols(split);
+  check(symbolAt(spec, split.indexOf(x), 1) != nullptr,
+        "the router's rows are a symbol");
+  check(symbolAt(spec, split.indexOf(x), 0) == nullptr,
+        "its width is the gate's");
+}
+
 void testDescriptionOrder() {
   const AttentionLayer layer(6, 256);
   SplitDescBuilder split = layer.splitDesc();
@@ -614,6 +681,9 @@ void testSupportedOps() {
   check(!supported(c.add(h, h)), "no bf16 sum (the runtime has none)");
   Tensor *dst = c.tensor(kF32, {256, 4});
   check(!supported(c.cpy(b, dst)), "no copy into another tensor");
+  check(supported(c.softMax(b)) && supported(c.argsortDescending(b)) &&
+            supported(c.sumRows(b)) && supported(c.div(b, c.sumRows(b))),
+        "a router's softmax, sort, sum and division");
 }
 
 /// ggml's type numbers (GgmlTensor.h) name types the dialect has a block
@@ -653,6 +723,7 @@ int main() {
   testSchedulerCopyInput();
   testReshapeFixesWidth();
   testMergedViewFixesHeads();
+  testRoutingSymbols();
   testDescriptionOrder();
   testDynamicSignature();
   testCompiledShapesFit();
