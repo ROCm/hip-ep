@@ -531,36 +531,22 @@ int wrap_hipblasLtMatmul(RuntimeState *state, int op_state_slot, const void *A,
   MatmulCacheKey key{M,      N,     K, batch_count, elem_size, b_batch_stride,
                      transA, transB};
   MatmulCacheEntry *cached = nullptr;
-  // A and output have implicit batch strides M*K and M*N in this wrapper.
-  // With shared, untransposed B, each batch row is the next physical row.
-  if (M == 1 && N == 248094 && K == 1024 && elem_size == 2 &&
-      (batch_count == 4 || batch_count == 8) && b_batch_stride == 0 &&
-      transA == 0 && transB == 0) {
-    const char *fold = std::getenv("HIP_EP_EXPERIMENT_FOLD_LMHEAD");
-    bool enabled = fold && (std::strcmp(fold, "1") == 0 ||
-                            (batch_count == 4 && std::strcmp(fold, "4") == 0) ||
-                            (batch_count == 8 && std::strcmp(fold, "8") == 0));
-    // Dedicated same-process A/B only. Both arms pay the identical file read.
-    if (fold && std::strcmp(fold, "file") == 0) {
-      const char *control = std::getenv("HIP_EP_EXPERIMENT_LMHEAD_CONTROL");
-      if (FILE *signal = control ? std::fopen(control, "rb") : nullptr) {
-        int c = std::fgetc(signal);
-        std::fclose(signal);
-        enabled = c == '1' || (c == '4' && batch_count == 4) ||
-                  (c == '8' && batch_count == 8);
-      }
-    }
-    if (enabled) {
-      MatmulCacheKey dense = key;
-      dense.M = batch_count;
-      dense.batch_count = 1;
-      MatmulCacheEntry *candidate =
-          queryOrCreateMatmul(*ms->table, handle, dense);
-      if (candidate && !candidate->use_default_algo) {
-        key = dense;
-        cached = candidate;
-        OP_ROCTX_MARK("hip_ep.op.matmul.lm_head.rows_folded");
-      }
+  // One-row batches against a shared, untransposed B ([batch, 1, K] @ [K, N])
+  // are the dense [batch, K] @ [K, N]: A's batch stride is K and the output's
+  // is N, so batch b is row b of both. Run them as one M = batch GEMM. On
+  // gfx1151 a MiniCPM-V decode step (lm_head N=248094 K=1024) goes from 24.8
+  // to 17.9 ms at 4 rows and from 42.0 to 26.1 ms at 8. The batched call stays
+  // for the dense shapes hipBLASLt has no algorithm for.
+  if (M == 1 && batch_count > 1 && b_batch_stride == 0 && !transA && !transB &&
+      hipdnn_ep_matmul_fold_batch_rows_enabled()) {
+    MatmulCacheKey dense = key;
+    dense.M = batch_count;
+    dense.batch_count = 1;
+    MatmulCacheEntry *folded = queryOrCreateMatmul(*ms->table, handle, dense);
+    if (folded && !folded->use_default_algo) {
+      key = dense;
+      cached = folded;
+      OP_ROCTX_MARK("hip_ep.op.matmul.batch_rows_folded");
     }
   }
   if (!cached)
