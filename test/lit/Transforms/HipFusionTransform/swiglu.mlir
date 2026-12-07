@@ -335,6 +335,43 @@ func.func @swiglu_blocked_distinct_projections(
 
 // -----
 
+// Both projections share one activation, but their weights carry a dynamic
+// batch axis too. The batch axis broadcasts, so [1, S, 4096] x [4, 4096, N]
+// and [1, S, 4096] x [1, 4096, N] give a gate of batch 4 and an up of batch
+// 1, which hip.mul broadcasts and hip.swiglu does not.
+// CHECK-LABEL: func.func @swiglu_blocked_broadcast_batch
+// CHECK-NOT: hip.swiglu
+// CHECK: hip.sigmoid
+// CHECK: hip.mul
+func.func @swiglu_blocked_broadcast_batch(
+    %ctx: !hip.context, %hidden: tensor<?x?x4096xf16>,
+    %wGate: tensor<?x4096x14336xf16>, %wUp: tensor<?x4096x14336xf16>,
+    %eg: tensor<?x?x14336xf16>, %eu: tensor<?x?x14336xf16>)
+    -> tensor<?x?x14336xf16> {
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  %gate = hip.matmul(%ctx)
+      ins(%hidden, %wGate : tensor<?x?x4096xf16>, tensor<?x4096x14336xf16>)
+      outs(%eg : tensor<?x?x14336xf16>) : tensor<?x?x14336xf16>
+  %up = hip.matmul(%ctx)
+      ins(%hidden, %wUp : tensor<?x?x4096xf16>, tensor<?x4096x14336xf16>)
+      outs(%eu : tensor<?x?x14336xf16>) : tensor<?x?x14336xf16>
+  %d0 = tensor.dim %gate, %c0 : tensor<?x?x14336xf16>
+  %d1 = tensor.dim %gate, %c1 : tensor<?x?x14336xf16>
+  %e0 = tensor.empty(%d0, %d1) : tensor<?x?x14336xf16>
+  %s = hip.sigmoid(%ctx) ins(%gate : tensor<?x?x14336xf16>)
+       outs(%e0 : tensor<?x?x14336xf16>) : tensor<?x?x14336xf16>
+  %e1 = tensor.empty(%d0, %d1) : tensor<?x?x14336xf16>
+  %a = hip.mul(%ctx) ins(%gate, %s : tensor<?x?x14336xf16>, tensor<?x?x14336xf16>)
+       outs(%e1 : tensor<?x?x14336xf16>) -> tensor<?x?x14336xf16>
+  %e2 = tensor.empty(%d0, %d1) : tensor<?x?x14336xf16>
+  %y = hip.mul(%ctx) ins(%a, %up : tensor<?x?x14336xf16>, tensor<?x?x14336xf16>)
+       outs(%e2 : tensor<?x?x14336xf16>) -> tensor<?x?x14336xf16>
+  return %y : tensor<?x?x14336xf16>
+}
+
+// -----
+
 // The sigmoid destination may be produced by a side-effecting op. Fusion
 // still drops the primitive chain, and that producer stays.
 // CHECK-LABEL: func.func @swiglu_keeps_side_effecting_init
