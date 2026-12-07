@@ -27,10 +27,13 @@ add_library(HipDialectTransforms STATIC
   # instantiates the driver, only ever sees their populate declarations.
   fusion_pattern/gemm_to_matmul.cpp
   fusion_pattern/linear_attention_group_fold.cpp
+  fusion_pattern/matmul_nbits_group.cpp
   fusion_pattern/patch_embed_conv_to_gemm.cpp
   fusion_pattern/gelu_fusion.cpp
+  fusion_pattern/runtime_shape.cpp
   fusion_pattern/swiglu_fusion.cpp
   fusion_pattern/scaled_masked_softmax_fusion.cpp
+  fusion_pattern/transpose_removal/transpose_removal.cpp
   AddHipContextArg.cpp
   AssignOpStateSlots.cpp
   BufferUtils.cpp
@@ -39,6 +42,7 @@ add_library(HipDialectTransforms STATIC
   ExternalizeConstants.cpp
   FixLoopAccumulatorOffset.cpp
   FoldBatchNorm.cpp
+  FoldLayerNorm.cpp
   FoldConstantExtracts.cpp
   ForwardConcatSlots.cpp
   FuseRocMlirAnchor.cpp
@@ -64,6 +68,7 @@ add_library(HipDialectTransforms STATIC
   QuantizedEpilogue.cpp
   RebiasUnsignedQuantize.cpp
   RelaxMultiDynExpandShape.cpp
+  RocMlirPreFusion.cpp
   RocMlirPrepareQuant.cpp
   ResolveExternConstants.cpp
   ResolveMemRefDims.cpp
@@ -122,3 +127,8 @@ target_link_libraries(HipDialectTransforms PUBLIC
   MLIRParser
   flatbuffers::flatbuffers
 )
+
+# The ggml-to-hip pipeline (HIPDNN_EP_BUILD_GGML).
+if(HIPDNN_EP_BUILD_GGML)
+  target_link_libraries(HipDialectTransforms PUBLIC GgmlToHip)
+endif()
