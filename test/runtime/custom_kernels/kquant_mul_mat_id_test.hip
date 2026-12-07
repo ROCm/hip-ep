@@ -5,9 +5,10 @@
 
 // The routed K-quant products (hip_kquant_mul_mat_id_*: a mixture of
 // experts' MUL_MAT_ID) against the host's Q8_1 dot products: each route by
-// its expert's matrix, their SwiGLU, and the routes' weighted sum. One token
-// and one route (integer Q8_1 sums), a few tokens, and a prompt's 130 (two
-// output columns a lane group); an expert id out of range sets the error flag.
+// its expert's matrix, their SwiGLU, and the routes' weighted sum, for every
+// format and SwiGLU format pair the entry points dispatch. One token and one
+// route (integer Q8_1 sums), a few tokens, and a prompt's 130 (two output
+// columns a lane group); an expert id out of range sets the error flag.
 
 #include "KQuantTestSupport.h"
 #include "HipTestSupport.h"
@@ -79,10 +80,11 @@ struct Activations {
   }
 };
 
-std::vector<int32_t> makeExpertIds(int64_t tokens) {
-  std::vector<int32_t> ids(static_cast<size_t>(tokens * kSelected));
+std::vector<int32_t> makeExpertIds(int64_t tokens,
+                                   int64_t selected = kSelected) {
+  std::vector<int32_t> ids(static_cast<size_t>(tokens * selected));
   for (size_t i = 0; i < ids.size(); ++i)
-    ids[i] = static_cast<int32_t>((i * 5 + i / kSelected) % kExperts);
+    ids[i] = static_cast<int32_t>((i * 5 + i / selected) % kExperts);
   return ids;
 }
 
@@ -208,11 +210,11 @@ bool swiglu(hipStream_t stream, int gateFormat, int upFormat, int64_t tokens,
 
 template <typename Block>
 bool weightedSum(hipStream_t stream, int format, int64_t tokens,
-                 const char *name) {
+                 int64_t selected, const char *name) {
   const std::vector<Block> weights =
       makeKQuantWeights<Block>(kExperts * kN * kBlocksPerRow, 23);
-  Activations activations(stream, tokens * kSelected);
-  const std::vector<int32_t> ids = makeExpertIds(tokens);
+  Activations activations(stream, tokens * selected);
+  const std::vector<int32_t> ids = makeExpertIds(tokens, selected);
   std::vector<float> routeWeights(ids.size());
   for (size_t i = 0; i < routeWeights.size(); ++i)
     routeWeights[i] = 0.1f + 0.05f * static_cast<float>(i % 7);
@@ -230,21 +232,23 @@ bool weightedSum(hipStream_t stream, int format, int64_t tokens,
           stream, activations.device.get(), weightDevice.get(),
           static_cast<const int32_t *>(idDevice.get()),
           static_cast<const float *>(routeWeightDevice.get()),
-          static_cast<float *>(outputDevice.get()), tokens, kSelected,
-          kExperts, kN, kK, format, flag.device.get()) != 0 ||
+          static_cast<float *>(outputDevice.get()), tokens, selected, kExperts,
+          kN, kK, format, flag.device.get()) != 0 ||
       !checkHip(hipStreamSynchronize(stream), "mul_mat_id_weighted_sum") ||
       !download(actual, outputDevice) || flag.read() != 0) {
     std::fprintf(stderr, "%s: %s did not run\n", kTestName, name);
     return false;
   }
+  const bool integerSum = tokens * selected == 1;
   for (int64_t t = 0; t < tokens; ++t)
     for (int64_t n = 0; n < kN; ++n) {
       float expected = 0.0f;
-      for (int64_t s = 0; s < kSelected; ++s) {
+      for (int64_t s = 0; s < selected; ++s) {
         const Q8_1Block *row =
-            activations.host.data() + (t * kSelected + s) * kGroupsPerRow;
-        expected += routeWeights[t * kSelected + s] *
-                    routeDot(weights, ids[t * kSelected + s], n, row, false);
+            activations.host.data() + (t * selected + s) * kGroupsPerRow;
+        expected +=
+            routeWeights[t * selected + s] *
+            routeDot(weights, ids[t * selected + s], n, row, integerSum);
       }
       const float got = actual[t * kN + n];
       if (!close(got, expected)) {
@@ -331,11 +335,26 @@ int main() {
     passed &= swiglu<Q4KBlock, Q6KBlock>(stream, HIP_KQUANT_FORMAT_Q4_K,
                                          HIP_KQUANT_FORMAT_Q6_K, tokens,
                                          "SwiGLU Q4_K/Q6_K");
+    passed &= swiglu<Q6KBlock, Q4KBlock>(stream, HIP_KQUANT_FORMAT_Q6_K,
+                                         HIP_KQUANT_FORMAT_Q4_K, tokens,
+                                         "SwiGLU Q6_K/Q4_K");
+    passed &= swiglu<Q6KBlock, Q6KBlock>(stream, HIP_KQUANT_FORMAT_Q6_K,
+                                         HIP_KQUANT_FORMAT_Q6_K, tokens,
+                                         "SwiGLU Q6_K/Q6_K");
     passed &= weightedSum<Q4KBlock>(stream, HIP_KQUANT_FORMAT_Q4_K, tokens,
-                                    "weighted sum Q4_K");
+                                    kSelected, "weighted sum Q4_K");
+    passed &= weightedSum<Q5KBlock>(stream, HIP_KQUANT_FORMAT_Q5_K, tokens,
+                                    kSelected, "weighted sum Q5_K");
     passed &= weightedSum<Q6KBlock>(stream, HIP_KQUANT_FORMAT_Q6_K, tokens,
-                                    "weighted sum Q6_K");
+                                    kSelected, "weighted sum Q6_K");
   }
+  // One token on one route: the weighted sum's integer Q8_1 sums.
+  passed &= weightedSum<Q4KBlock>(stream, HIP_KQUANT_FORMAT_Q4_K, 1, 1,
+                                  "weighted sum Q4_K, one route");
+  passed &= weightedSum<Q5KBlock>(stream, HIP_KQUANT_FORMAT_Q5_K, 1, 1,
+                                  "weighted sum Q5_K, one route");
+  passed &= weightedSum<Q6KBlock>(stream, HIP_KQUANT_FORMAT_Q6_K, 1, 1,
+                                  "weighted sum Q6_K, one route");
   passed &= invalidFormat(stream);
   passed &= outOfRange(stream);
   (void)hipStreamDestroy(stream);
