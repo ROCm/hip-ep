@@ -99,7 +99,7 @@ in f16 or f32 lowers to those HIP ops, and `hip-fold-layer-norm` folds the
 chain into one `hip.layer_norm`, redirecting shape queries on the intermediates
 to the input; a rank above 4 is matched through its collapse/expand pack. The
 pass works on HIP ops and runs in the shared ONNX->HIP head right after
-`hip-fold-batchnorm`, so any frontend that emits these ops gets it, and on the
+`hip-fold-into-conv`, so any frontend that emits these ops gets it, and on the
 rocMLIR path it runs before the fusion outlines the chain into kernels. The
 norm accumulates in fp32. With no per-channel scale
 the norm takes a constant scale of ones. A last-axis `hip.layer_norm` whose input

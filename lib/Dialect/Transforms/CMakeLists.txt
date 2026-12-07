@@ -41,7 +41,7 @@ add_library(HipDialectTransforms STATIC
   DecomposeMatMulNBits.cpp
   ExternalizeConstants.cpp
   FixLoopAccumulatorOffset.cpp
-  FoldBatchNorm.cpp
+  FoldIntoConv.cpp
   FoldLayerNorm.cpp
   FoldConstantExtracts.cpp
   ForwardConcatSlots.cpp

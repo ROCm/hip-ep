@@ -159,8 +159,8 @@ the selected perfConfig string are printed only with `--verbose`.
 | `convert-onnx-to-hip` | module | Pattern-match ONNX ops by name → HIP dialect; lower both constant sweeps to policy-neutral `hip.constant`; legalize GatherBlockQuantized (INT4 packing, unsigned, quantize_axis). Pre-lowering folds run first on ONNX IR, among them the `onnx.Attention` mask fold (sliding window and key-padding bias, `AttentionWindowFold.cpp`) and the sigmoid + correction-bias QMoE routing fold (`QMoEConversion.cpp`). |
 | `ggml-symbolize-shapes` | module | `ggml` dialect: derive each extent as an expression of the declared symbols (or, with `ggml.infer_symbols`, learn which are one size). Built with `HIPDNN_EP_BUILD_GGML`. |
 | `convert-ggml-to-hip` | module | `ggml` dialect → HIP dialect (K-quant projections, Q8_1 activations, token-major GQA). Built with `HIPDNN_EP_BUILD_GGML`. |
-| `hip-fold-batchnorm` | func.func | Fold an inference `hip.batch_norm` with constant parameters into the filter and bias of the `hip.conv` producing it, directly or through a `hip.add` of two convs (the shift goes into one bias). Every intermediate result must have the batch norm as its only consumer. Reads inline and file-backed constants only; a batch norm over memory-address-backed weights is left in place. |
-| `hip-fold-layer-norm` | func.func | Fold a LayerNorm written as primitive HIP ops over the last axis (ReduceMean, Sub, a square, ReduceMean, an epsilon Add, a square root or its reciprocal, and an optional per-channel Mul and Add) into one `hip.layer_norm`, which accumulates in fp32, and a same-shape residual `hip.add` in front of a `hip.layer_norm` into `hip.skip_layer_norm`. f16 and f32 with a static last dimension and a scalar constant epsilon; an intermediate with other users stays for them. Runs right after `hip-fold-batchnorm` in the shared head, so any frontend that emits these ops gets it, and on the rocMLIR path it runs before the fusion outlines the chain. |
+| `hip-fold-into-conv` | func.func | Fold neighbouring constant ops into a `hip.conv`'s parameters. Output side: a constant per-channel affine map `y = s*x + t` folds into the filter and bias of the `hip.conv` producing its input, directly or through a `hip.add` of two convs (the shift goes into one bias, preferably of a conv without a bias). The map comes from an inference `hip.batch_norm` with constant parameters, a `hip.mul` by a constant that broadcasts along the channel axis only (`[C,1,1]`, `[1,C,1,1]`, scalar; e.g. a layer scale), or a `hip.add` of such a constant. Needs a static channel dim only; batch and spatial dims may be dynamic. Every intermediate result must have the next op as its only consumer apart from `tensor.dim` shape queries. Reads inline and file-backed constants only; a fold that needs memory-address-backed weights is skipped. The folded filter and bias are rounded to the element type, and the fold is skipped where a folded value overflows, where a filter channel's rounding error exceeds two units of roundoff of its L1 norm (a channel that underflows to zero or deep subnormals), or where a shift is absorbed by the bias (`round(s*b + t) == round(s*b)`). The filter bound is normwise (the conv sum moves by at most `2u * sum |s*w| * max |x|`), not relative to the output: it does not protect outputs where the conv sum cancels or the input excites only tiny taps. A batch norm not fed by a conv stays `hip.batch_norm` (one kernel). |
+| `hip-fold-layer-norm` | func.func | Fold a LayerNorm written as primitive HIP ops over the last axis (ReduceMean, Sub, a square, ReduceMean, an epsilon Add, a square root or its reciprocal, and an optional per-channel Mul and Add) into one `hip.layer_norm`, which accumulates in fp32, and a same-shape residual `hip.add` in front of a `hip.layer_norm` into `hip.skip_layer_norm`. f16 and f32 with a static last dimension and a scalar constant epsilon; an intermediate with other users stays for them. Runs right after `hip-fold-into-conv` in the shared head, so any frontend that emits these ops gets it, and on the rocMLIR path it runs before the fusion outlines the chain. |
 | `hip-externalize-constants` | module | Validate explicit serialization order, append unordered carriers deterministically, plan/serialize, then replace `hip.constant` using the existing inline/full/streaming/hybrid metadata contract. Direct threshold default: 0. |
 | `hip-fold-constant-extracts` | func.func | Resolve constant-index `tensor.extract` of vectors assembled with `tensor.insert_slice` (ONNX shape vectors) to the `from_elements` operand or integer constant element they read. |
 | `hip-infer-shapes` | module | Refine `?` dims on HIP DPS result types via `ReifyRankedShapedTypeOpInterface`. |
@@ -282,8 +282,10 @@ ONNX → HIP  (buildOnnxToHipPipeline)
   «slot: AfterOnnxLoopOutline»  (after Loop / Scan / If outlining)
   [outline-onnx-to-hipdnn + compile-hipdnn-graphs]   (BUILD_HIPDNN_GRAPH=ON only)
   convert-onnx-to-hip
-  func.func(hip-fold-batchnorm)      (shared with the rocMLIR head, so it runs
-                                      before any conv rewrite or kernel outlining)
+  func.func(hip-fold-into-conv)      (hip.batch_norm and per-channel hip.mul /
+                                      hip.add into hip.conv; shared with the
+                                      rocMLIR head, so it runs before any conv
+                                      rewrite or kernel outlining)
   func.func(hip-fold-layer-norm)     (shared head as well, so the rocMLIR fusion
                                       sees one hip.layer_norm, not the chain)
   «slot: AfterConvertOnnxToHip»  (supported hip.constant producer boundary)
@@ -294,8 +296,9 @@ ONNX → HIP  (buildOnnxToHipPipeline)
   hip-infer-shapes
   hip-fusion-transform               (must precede externalization: its patterns
                                       read hip.constant payloads)
-  func.func(hip-fold-batchnorm)      (folds the batch norms recovered above;
-                                      must precede externalization)
+  func.func(hip-fold-into-conv)      (folds the batch norms recovered above
+                                      and per-channel hip.mul / hip.add into
+                                      hip.conv; must precede externalization)
   hip-externalize-constants
   canonicalize ; cse
   func.func(hip-split-duplicate-dps-inits)
