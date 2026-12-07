@@ -49,7 +49,7 @@ def Hipsr_SliceOp : Hipsr_DpsOp<"slice", [
     (`axes` `(` $axes^ `:` type($axes) `)`)?
     (`steps` `(` $steps^ `:` type($steps) `)`)?
     `outs` `(` $init `:` type($init) `)`
-    prop-dict (`:` type($result_tensors)^)?
+    prop-dict attr-dict (`:` type($result_tensors)^)?
   }];
 
   let hasVerifier = 1;
