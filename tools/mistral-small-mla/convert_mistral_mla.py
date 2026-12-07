@@ -458,8 +458,10 @@ def main():
 
     src, dst = os.path.abspath(a.src), os.path.abspath(a.dst)
     sdec = os.path.join(src, "decoder")
-    if src == dst:
-        fail("src and dst must differ")
+    # A dst inside src would show up in src's listing and be linked into itself.
+    rsrc = os.path.realpath(src)
+    if os.path.commonpath([rsrc, os.path.realpath(dst)]) == rsrc:
+        fail(f"{dst} is {src} or inside it; choose a directory outside the source")
     m = onnx.load(os.path.join(sdec, "model.onnx"), load_external_data=False)
     g = m.graph
     precheck(m)
