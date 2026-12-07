@@ -122,39 +122,41 @@ void dumpPreFusionIR(mlir::ModuleOp module,
   module->print(os);
 }
 
-// The files that HIPDNN_EP_ROCMLIR_DUMP_HIP and HIPDNN_EP_ROCMLIR_DUMP_TOSA
-// name for one compile. They are the provider's counterparts of
-// hip-rocmlir-compiler's --dump-hip and --dump-tosa.
+// What HIPDNN_EP_ROCMLIR_DUMP_IR asks for in one compile. The value is the
+// stage to dump, `hip` or `tosa` (case-insensitive); they are the provider's
+// counterparts of hip-rocmlir-compiler's --dump-hip and --dump-tosa. The file
+// is written to the current working directory as hip.<N>.mlir or
+// tosa.<N>.mlir.
 //
 // ORT can invoke the compiler more than once per session, and a single sink
 // would be overwritten by each call, so every compile that asks for a dump
-// takes a process-wide sequence number and inserts it before the extension
-// (/tmp/hip.mlir -> /tmp/hip.0.mlir). The two dumps of one compile share the
-// number, so hip.3.mlir and tosa.3.mlir belong together.
-struct RocMlirDumpTargets {
-  std::string hip;
-  std::string tosa;
+// takes a process-wide sequence number: hip.0.mlir, hip.1.mlir, ...
+struct RocMlirDump {
+  enum class Kind { None, Hip, Tosa };
+  Kind kind = Kind::None;
+  std::string path;
 };
 
-std::string numberedDumpPath(llvm::StringRef path, unsigned seq) {
-  llvm::StringRef ext = llvm::sys::path::extension(path);
-  llvm::StringRef stem = path.drop_back(ext.size());
-  return (llvm::Twine(stem) + "." + std::to_string(seq) + ext).str();
-}
-
-RocMlirDumpTargets rocMlirDumpTargetsFromEnv() {
-  std::string hip = hip_get_env("HIPDNN_EP_ROCMLIR_DUMP_HIP");
-  std::string tosa = hip_get_env("HIPDNN_EP_ROCMLIR_DUMP_TOSA");
-  RocMlirDumpTargets targets;
-  if (hip.empty() && tosa.empty())
-    return targets;
+RocMlirDump rocMlirDumpFromEnv() {
+  RocMlirDump dump;
+  std::string value = hip_get_env("HIPDNN_EP_ROCMLIR_DUMP_IR");
+  if (value.empty())
+    return dump;
+  std::string lower = llvm::StringRef(value).lower();
+  if (lower == "hip")
+    dump.kind = RocMlirDump::Kind::Hip;
+  else if (lower == "tosa")
+    dump.kind = RocMlirDump::Kind::Tosa;
+  else {
+    llvm::errs() << "[CompilerDriver] ignoring HIPDNN_EP_ROCMLIR_DUMP_IR='"
+                 << value << "': expected 'hip' or 'tosa'\n";
+    return dump;
+  }
   static std::atomic<unsigned> sDumpSeq{0};
-  unsigned seq = sDumpSeq.fetch_add(1);
-  if (!hip.empty())
-    targets.hip = numberedDumpPath(hip, seq);
-  if (!tosa.empty())
-    targets.tosa = numberedDumpPath(tosa, seq);
-  return targets;
+  dump.path = (llvm::Twine(lower) + "." +
+               std::to_string(sDumpSeq.fetch_add(1)) + ".mlir")
+                  .str();
+  return dump;
 }
 
 // Write a module as MLIR text. These dumps are diagnostics, so a failure is
@@ -535,8 +537,8 @@ bool CompilerDriver::runMLIRPasses(
     // in that dump.
     mlir::hip::registerRocMlirDialects(*module.getContext());
 
-    // HIPDNN_EP_ROCMLIR_DUMP_HIP / _DUMP_TOSA: see RocMlirDumpTargets.
-    const RocMlirDumpTargets dumps = rocMlirDumpTargetsFromEnv();
+    // HIPDNN_EP_ROCMLIR_DUMP_IR=hip|tosa: see RocMlirDump.
+    const RocMlirDump dump = rocMlirDumpFromEnv();
 
     {
       mlir::PassManager headPm(module.getContext());
@@ -587,22 +589,22 @@ bool CompilerDriver::runMLIRPasses(
         error_message = "rocMLIR fusion passes failed";
         return false;
       }
-      // HIPDNN_EP_ROCMLIR_DUMP_HIP=<file>: the hip MLIR after the ONNX->HIP
-      // head and the rocMLIR fusion, as --dump-hip writes it.
-      if (!dumps.hip.empty())
-        dumpModuleText(module, "hip", dumps.hip);
-      // HIPDNN_EP_ROCMLIR_DUMP_TOSA=<file>: the hip->tosa conversion of the
-      // whole module, as --dump-tosa writes it. It clones the entire model,
-      // which the compile path below never does, so it is debug-only cost.
-      if (!dumps.tosa.empty()) {
+      // HIPDNN_EP_ROCMLIR_DUMP_IR=hip: the hip MLIR after the ONNX->HIP head
+      // and the rocMLIR fusion, as --dump-hip writes it.
+      if (dump.kind == RocMlirDump::Kind::Hip)
+        dumpModuleText(module, "hip", dump.path);
+      // HIPDNN_EP_ROCMLIR_DUMP_IR=tosa: the hip->tosa conversion of the whole
+      // module, as --dump-tosa writes it. It clones the entire model, which
+      // the compile path below never does, so it is debug-only cost.
+      if (dump.kind == RocMlirDump::Kind::Tosa) {
         mlir::OwningOpRef<mlir::ModuleOp> tosaModule =
             mlir::hip::buildRocMlirTosaClone(module);
         if (tosaModule)
-          dumpModuleText(*tosaModule, "tosa", dumps.tosa);
+          dumpModuleText(*tosaModule, "tosa", dump.path);
         else
           llvm::errs() << "[CompilerDriver] hip->tosa conversion failed; no "
                           "TOSA dump written to "
-                       << dumps.tosa << "\n";
+                       << dump.path << "\n";
       }
     }
 

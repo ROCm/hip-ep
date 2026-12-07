@@ -3,19 +3,22 @@
  * Licensed under the MIT License.
  */
 
-// HIPDNN_EP_ROCMLIR_DUMP_HIP and _DUMP_TOSA through CompilerDriver::compile,
-// without a GPU: ROCK_ARCH names the target and HIP_ROCMLIR_SKIP_BENCHMARKING
-// compiles every kernel with its default perfConfig. The driver is called
-// several times in this one process because the dump counter is process-wide;
-// a separate hip-compiler run per case would restart it at 0 and could not see
-// two compiles tell their files apart.
+// HIPDNN_EP_ROCMLIR_DUMP_IR=hip|tosa through CompilerDriver::compile, without
+// a GPU: ROCK_ARCH names the target and HIP_ROCMLIR_SKIP_BENCHMARKING compiles
+// every kernel with its default perfConfig. The dump goes to the current
+// directory as <kind>.<N>.mlir, so the test runs inside its own directory. The
+// driver is called several times in this one process because the dump counter
+// is process-wide; a separate hip-compiler run per case would restart it at 0
+// and could not see two compiles tell their files apart.
 //
-//   - a compile without any dump variable writes nothing and leaves the
-//     counter alone, so the first dump is number 0;
-//   - one compile numbers its hip and tosa dumps alike;
-//   - repeated compiles write new files and leave the earlier ones in place;
+//   - a compile without the variable writes nothing and leaves the counter
+//     alone, so the first dump is number 0;
+//   - an unknown value is reported, writes nothing and takes no number;
+//   - `hip` and `tosa` match case-insensitively and write only their own kind;
+//   - repeated compiles write new files, numbered across both kinds, and leave
+//     the earlier ones in place;
 //   - a dump that cannot be written is reported and does not fail the
-//     compile, nor the other dump.
+//     compile, and its number is not reused.
 
 #include "compilation_options_generated.h"
 #include "hip/Compiler/CompilerDriver.h"
@@ -79,13 +82,7 @@ void unsetEnv(const char *name) {
 #endif
 }
 
-const char *const kDumpVars[] = {"HIPDNN_EP_ROCMLIR_DUMP_HIP",
-                                 "HIPDNN_EP_ROCMLIR_DUMP_TOSA"};
-
-void clearDumpVars() {
-  for (const char *name : kDumpVars)
-    unsetEnv(name);
-}
+constexpr const char *kDumpVar = "HIPDNN_EP_ROCMLIR_DUMP_IR";
 
 // Everything written to stderr while alive. The driver reports through
 // llvm::errs(), which is unbuffered and goes straight to file descriptor 2.
@@ -171,6 +168,8 @@ std::set<unsigned> numbersOf(const fs::path &dir, const std::string &stem,
     return numbers;
   const std::string prefix = stem + ".";
   for (const fs::directory_entry &entry : fs::directory_iterator(dir, ec)) {
+    if (!entry.is_regular_file(ec))
+      continue;
     const std::string name = entry.path().filename().string();
     if (name.size() <= prefix.size() + ext.size() ||
         name.compare(0, prefix.size(), prefix) != 0 ||
@@ -208,72 +207,90 @@ int main() {
   fs::create_directories(root, ec);
   const fs::path dumps = root / "dumps";
   const fs::path scratch = root / "scratch";
+  fs::create_directories(dumps, ec);
   fs::create_directories(scratch, ec);
+
+  // The dump lands in the current directory.
+  const fs::path originalCwd = fs::current_path(ec);
+  fs::current_path(dumps, ec);
+  if (ec) {
+    llvm::errs() << "cannot enter " << dumps << ": " << ec.message() << "\n";
+    return 1;
+  }
 
   // GPU-free: a fixed target, and default perfConfigs instead of autotuning.
   setEnv("HIPDNN_EP_ROCMLIR", "1");
   setEnv("ROCK_ARCH", "gfx1151");
   setEnv("HIP_ROCMLIR_SKIP_BENCHMARKING", "1");
-  clearDumpVars();
+  unsetEnv(kDumpVar);
 
-  // No dump variable: no files, and no number taken.
+  const auto hipNumbers = [&] { return numbersOf(dumps, "hip", ".mlir"); };
+  const auto tosaNumbers = [&] { return numbersOf(dumps, "tosa", ".mlir"); };
+  const auto dumpFile = [&](const std::string &kind, unsigned n) {
+    return dumps / (kind + "." + std::to_string(n) + ".mlir");
+  };
+
+  // No variable: no files, and no number taken.
   CompileResult plain = compileOnce(scratch);
   if (!plain.ok) {
     llvm::errs() << "baseline compile failed: " << plain.error << "\n";
     return 1;
   }
   check(plain.outputWritten, "baseline: the compile writes its output");
-  check(!fs::exists(dumps), "no dump variable: nothing is dumped");
+  check(hipNumbers().empty() && tosaNumbers().empty(),
+        "no variable: nothing is dumped");
   check(!contains(plain.log, "[CompilerDriver] wrote") &&
-            !contains(plain.log, "needs rocMLIR autotune"),
-        "no dump variable: the driver reports no dump");
+            !contains(plain.log, "HIPDNN_EP_ROCMLIR_DUMP_IR"),
+        "no variable: the driver reports no dump");
 
-  // One compile, both dumps, one number.
-  setEnv("HIPDNN_EP_ROCMLIR_DUMP_HIP", (dumps / "hip.mlir").string());
-  setEnv("HIPDNN_EP_ROCMLIR_DUMP_TOSA", (dumps / "tosa.mlir").string());
-  CompileResult first = compileOnce(scratch);
-  check(first.ok, "both dumps: the compile succeeds");
-  const std::set<unsigned> hip1 = numbersOf(dumps, "hip", ".mlir");
-  const std::set<unsigned> tosa1 = numbersOf(dumps, "tosa", ".mlir");
-  check(hip1.size() == 1 && tosa1.size() == 1,
-        "both dumps: one hip and one tosa file");
-  check(hip1 == tosa1, "both dumps: hip and tosa share a number");
-  check(!hip1.empty() && *hip1.begin() == 0,
-        "the first dump is number 0, so dump-free compiles took no number");
-  check(fs::exists(dumps / "hip.mlir") == false &&
-            fs::exists(dumps / "tosa.mlir") == false,
-        "the unnumbered paths are never written");
-  if (!hip1.empty()) {
-    const std::string hipText =
-        slurp(dumps / ("hip." + std::to_string(*hip1.begin()) + ".mlir"));
-    const std::string tosaText =
-        slurp(dumps / ("tosa." + std::to_string(*hip1.begin()) + ".mlir"));
-    check(contains(hipText, "hip.rocmlir") || contains(hipText, "hip.conv"),
-          "the hip dump holds the post-fusion hip IR");
-    check(contains(tosaText, "tosa."), "the tosa dump holds tosa ops");
-  }
+  // An unknown value: reported, nothing written, no number taken.
+  setEnv(kDumpVar, "bogus");
+  CompileResult bogus = compileOnce(scratch);
+  check(bogus.ok && bogus.outputWritten,
+        "unknown value: the compile still succeeds and writes its output");
+  check(contains(bogus.log, "HIPDNN_EP_ROCMLIR_DUMP_IR") &&
+            contains(bogus.log, "'hip' or 'tosa'"),
+        "unknown value: the driver says what is accepted");
+  check(hipNumbers().empty() && tosaNumbers().empty(),
+        "unknown value: nothing is dumped");
 
-  // Repeated compiles: new numbers, earlier files kept.
-  CompileResult second = compileOnce(scratch);
-  CompileResult third = compileOnce(scratch);
-  check(second.ok && third.ok, "repeated compiles succeed");
-  const std::set<unsigned> hipAll = numbersOf(dumps, "hip", ".mlir");
-  const std::set<unsigned> tosaAll = numbersOf(dumps, "tosa", ".mlir");
-  check(hipAll.size() == 3, "three compiles write three distinct hip files");
-  check(hipAll == tosaAll, "each compile's hip and tosa files share a number");
-  check(hipAll.count(0) == 1 && hipAll.count(1) == 1 && hipAll.count(2) == 1,
-        "the numbers count up from 0");
-  check(contains(second.log, "hip.1.mlir") &&
-            !contains(second.log, "hip.0.mlir"),
+  // `hip` writes only the hip dump, number 0: neither dump-free compiles nor
+  // the unknown value took a number.
+  setEnv(kDumpVar, "hip");
+  CompileResult hip0 = compileOnce(scratch);
+  check(hip0.ok, "hip: the compile succeeds");
+  check(hipNumbers() == std::set<unsigned>{0} && tosaNumbers().empty(),
+        "hip: writes hip.0.mlir and no tosa file, so the first dump is 0");
+  check(contains(hip0.log, "wrote hip MLIR to hip.0.mlir"),
+        "hip: the driver reports the file it wrote");
+  const std::string hipText = slurp(dumpFile("hip", 0));
+  check(contains(hipText, "hip.rocmlir") || contains(hipText, "hip.conv"),
+        "hip: the dump holds the post-fusion hip IR");
+
+  // `TOSA` in capitals writes only the tosa dump; the counter is shared.
+  setEnv(kDumpVar, "TOSA");
+  CompileResult tosa1 = compileOnce(scratch);
+  check(tosa1.ok, "TOSA: the compile succeeds");
+  check(tosaNumbers() == std::set<unsigned>{1} && hipNumbers().size() == 1,
+        "TOSA: writes tosa.1.mlir and no new hip file");
+  check(contains(slurp(dumpFile("tosa", 1)), "tosa."),
+        "TOSA: the dump holds tosa ops");
+
+  // Mixed case, then repeated: new numbers, earlier files kept.
+  setEnv(kDumpVar, "Hip");
+  CompileResult hip2 = compileOnce(scratch);
+  setEnv(kDumpVar, "hip");
+  CompileResult hip3 = compileOnce(scratch);
+  check(hip2.ok && hip3.ok, "repeated compiles succeed");
+  check(hipNumbers() == std::set<unsigned>{0, 2, 3} &&
+            tosaNumbers() == std::set<unsigned>{1},
+        "Hip and repeated compiles write new numbers, keeping earlier files");
+  check(contains(hip3.log, "hip.3.mlir") && !contains(hip3.log, "hip.2.mlir"),
         "a later compile does not report an earlier file");
 
-  // A dump that cannot be written is reported and nothing else is lost. The
-  // hip dump's parent is a regular file, so neither the directory nor the
-  // file can be created; the tosa dump still goes through.
-  const fs::path blocker = root / "blocker";
-  std::ofstream(blocker) << "not a directory";
-  setEnv("HIPDNN_EP_ROCMLIR_DUMP_HIP", (blocker / "sub" / "hip.mlir").string());
-  const std::set<unsigned> tosaBefore = numbersOf(dumps, "tosa", ".mlir");
+  // A dump that cannot be written is reported and nothing else is lost. A
+  // directory sits where the next hip file would go, so it cannot be opened.
+  fs::create_directories(dumpFile("hip", 4), ec);
   CompileResult hipFails = compileOnce(scratch);
   check(
       hipFails.ok && hipFails.outputWritten,
@@ -281,37 +298,31 @@ int main() {
   check(contains(hipFails.log, "cannot open") &&
             contains(hipFails.log, "hip MLIR"),
         "unwritable hip dump: the failure is reported");
-  check(numbersOf(dumps, "tosa", ".mlir").size() == tosaBefore.size() + 1,
-        "unwritable hip dump: the tosa dump is still written");
+  check(!contains(hipFails.log, "wrote hip MLIR"),
+        "unwritable hip dump: nothing claims to have been written");
 
-  // Both module dumps unwritable.
-  setEnv("HIPDNN_EP_ROCMLIR_DUMP_TOSA",
-         (blocker / "sub" / "tosa.mlir").string());
-  CompileResult bothFail = compileOnce(scratch);
-  check(bothFail.ok && bothFail.outputWritten,
-        "unwritable hip and tosa dumps: the compile still succeeds");
-  check(contains(bothFail.log, "hip MLIR") &&
-            contains(bothFail.log, "tosa MLIR"),
-        "unwritable hip and tosa dumps: both failures are reported");
-  check(!contains(bothFail.log, "wrote hip MLIR") &&
-            !contains(bothFail.log, "wrote tosa MLIR"),
-        "unwritable hip and tosa dumps: nothing claims to have been written");
+  setEnv(kDumpVar, "tosa");
+  fs::create_directories(dumpFile("tosa", 5), ec);
+  CompileResult tosaFails = compileOnce(scratch);
+  check(
+      tosaFails.ok && tosaFails.outputWritten,
+      "unwritable tosa dump: the compile still succeeds and writes its output");
+  check(contains(tosaFails.log, "cannot open") &&
+            contains(tosaFails.log, "tosa MLIR") &&
+            !contains(tosaFails.log, "wrote tosa MLIR"),
+        "unwritable tosa dump: the failure is reported");
 
-  // A failed dump does not release its number to a later one: the numbers
-  // stay unique even across failures.
-  setEnv("HIPDNN_EP_ROCMLIR_DUMP_HIP", (dumps / "hip.mlir").string());
-  setEnv("HIPDNN_EP_ROCMLIR_DUMP_TOSA", (dumps / "tosa.mlir").string());
-  const std::set<unsigned> hipBefore = numbersOf(dumps, "hip", ".mlir");
+  // A failed dump does not release its number: the next one is 6.
+  setEnv(kDumpVar, "hip");
   CompileResult after = compileOnce(scratch);
-  const std::set<unsigned> hipAfter = numbersOf(dumps, "hip", ".mlir");
-  check(after.ok && hipAfter.size() == hipBefore.size() + 1 &&
-            hipBefore.count(*hipAfter.rbegin()) == 0,
+  check(after.ok && hipNumbers() == std::set<unsigned>{0, 2, 3, 6},
         "a dump after failed ones gets a number not used before");
 
-  clearDumpVars();
+  unsetEnv(kDumpVar);
   unsetEnv("HIP_ROCMLIR_SKIP_BENCHMARKING");
   unsetEnv("ROCK_ARCH");
   unsetEnv("HIPDNN_EP_ROCMLIR");
+  fs::current_path(originalCwd, ec);
   fs::remove_all(root, ec);
 
   if (g_failures) {
