@@ -6,6 +6,7 @@
 #include "../hipdnn_ep_runtime.h"
 #include "../op_profile.h"
 #include "../op_state.h"
+#include "../runtime_state_internal.h"
 #include "cache_utils.h"
 #include "error_check_macros.h"
 #include "hip_custom_kernels.h"
@@ -485,21 +486,23 @@ int wrap_hipblasLtMatmul(RuntimeState *state, int op_state_slot, const void *A,
     return -1;
   }
 
-  // One row against a narrow row-major B (an MoE router: N=128, K=2880): one
-  // GEMV launch. A hipBLASLt call costs 5-12 us of host time on gfx1151,
-  // about as much as the whole GEMV here. Within these bounds the GEMV is also
-  // faster on the GPU; from N=1024 hipBLASLt's kernels match it, and K above
-  // 8192 is unmeasured. With M=1 the activation is K contiguous elements
-  // whatever transA says.
+  // One row against a row-major B (decode-step projections, MoE routers): one
+  // GEMV launch. A hipBLASLt call measured 5-12 us of host time, and its M=1
+  // kernels reached only 150-190 GB/s on the dense projections
+  // (N=1024..6144, K=1024..3584) where the GEMV streams B at 210-235 GB/s.
+  // N above 16384 (an LM head) gains nothing measurable and K above 8192 is
+  // unmeasured. With M=1 the activation is K contiguous elements whatever
+  // transA says.
   //
   // Up to hipdnn_ep_matmul_gemv_max_m rows (4: a speculative-decoding verify
-  // call) run the same GEMV once per row: the weight is narrow, so a row
-  // re-reads it from cache, and every row gets exactly the result its own
-  // one-row call would give, which a GEMM does not promise. Rows are
-  // contiguous only without transA.
+  // call) run the same GEMV once per row when B is narrow (N <= 512), so a
+  // row re-reads it from cache; a wider B would be streamed from memory once
+  // per row. Every row gets exactly the result its own one-row call would
+  // give, which a GEMM does not promise. Rows are contiguous only without
+  // transA.
   if (elem_size == 2 && M >= 1 && M <= hipdnn_ep_matmul_gemv_max_m() &&
-      (M == 1 || !transA) && batch_count == 1 && !transB && N > 0 && N <= 512 &&
-      K > 0 && K <= 8192 && N % 8 == 0 &&
+      (M == 1 || (!transA && N <= 512)) && batch_count == 1 && !transB &&
+      N > 0 && N <= 16384 && K > 0 && K <= 8192 && N % 8 == 0 &&
       reinterpret_cast<uintptr_t>(B) % 16 == 0) {
     RUNTIME_DEBUG_LOG("[REAL] wrap_hipblasLtMatmul: GEMV N=%lld K=%lld\n",
                       (long long)N, (long long)K);
@@ -633,6 +636,92 @@ int wrap_hipblasLtMatmul(RuntimeState *state, int op_state_slot, const void *A,
   }
 
   RUNTIME_DEBUG_LOG("[REAL] wrap_hipblasLtMatmul: completed successfully\n");
+  return 0;
+}
+
+// Rows per block of wrap_matmul_group's silu_mul fallback.
+static constexpr int64_t kSiluGroupBlockRows = 512;
+
+int wrap_matmul_group(RuntimeState *state, int op_state_slot, const void *A,
+                      int64_t nseg, const void *B0, const void *B1,
+                      const void *B2, const void *B3, void *out0, void *out1,
+                      void *out2, void *out3, int64_t N0, int64_t N1,
+                      int64_t N2, int64_t N3, int64_t M, int64_t K,
+                      int64_t batch_count, int64_t epilogue) {
+  const void *B[] = {B0, B1, B2, B3};
+  void *out[] = {out0, out1, out2, out3};
+  const int64_t N[] = {N0, N1, N2, N3};
+  const bool silu = epilogue == 1;
+  if (!state || !A || nseg < 1 || nseg > 4 || (silu && nseg != 2)) {
+    fprintf(stderr, "wrap_matmul_group: invalid arguments\n");
+    return -1;
+  }
+  void *stream = hipdnn_ep_state_get_stream(state);
+
+  // The single-row condition of wrap_hipblasLtMatmul's GEMV path, per member.
+  bool gemv = M == 1 && batch_count == 1 && K <= 8192;
+  for (int64_t i = 0; i < nseg; ++i)
+    gemv = gemv && N[i] <= 16384;
+  if (gemv) {
+    const int rc =
+        hip_gemv_f16_kn_group(stream, A, K, nseg, B, out, N, silu ? 1 : 0);
+    if (rc <= 0) {
+      OP_ROCTX_MARK("hip_ep.op.matmul_group.run.gemv");
+      return rc == 0 ? 0 : -1;
+    }
+  }
+
+  if (!silu) {
+    // Each member as hip.matmul would run it.
+    for (int64_t i = 0; i < nseg; ++i) {
+      if (wrap_hipblasLtMatmul(state, op_state_slot, A, B[i], out[i], M, N[i],
+                               K, batch_count, /*elem_size=*/2,
+                               /*b_batch_stride=*/0, /*transA=*/0,
+                               /*transB=*/0) != 0)
+        return -1;
+    }
+    return 0;
+  }
+
+  // silu_mul: the gate goes into the output, the up projection into scratch,
+  // and hip.swiglu combines them in place. The weights are shared by every
+  // batch, so batch and M flatten into one row axis, and the rows run in
+  // blocks of kSiluGroupBlockRows so the scratch holds one block, not a
+  // prefill's worth of up projections, for the rest of the session.
+  const int64_t rows = batch_count * M;
+  const int64_t block = std::min(rows, kSiluGroupBlockRows);
+  const size_t bytes = static_cast<size_t>(block * N[1]) * 2;
+  if (state->dense_group_scratch_size < bytes) {
+    if (state->dense_group_scratch) {
+      if (hipdnn_ep_state_device_free(state, state->dense_group_scratch) !=
+          hipSuccess)
+        return -1;
+      state->dense_group_scratch = nullptr;
+      state->dense_group_scratch_size = 0;
+    }
+    if (hipdnn_ep_state_device_alloc(state, &state->dense_group_scratch,
+                                     bytes) != hipSuccess) {
+      fprintf(stderr, "wrap_matmul_group: scratch alloc failed (%zu)\n", bytes);
+      return -1;
+    }
+    state->dense_group_scratch_size = bytes;
+  }
+  for (int64_t r0 = 0; r0 < rows; r0 += block) {
+    const int64_t n = std::min(block, rows - r0);
+    const void *a = static_cast<const char *>(A) + r0 * K * 2;
+    void *gate = static_cast<char *>(out[0]) + r0 * N[0] * 2;
+    for (int i = 0; i < 2; ++i) {
+      void *dst = i == 0 ? gate : state->dense_group_scratch;
+      if (wrap_hipblasLtMatmul(state, op_state_slot, a, B[i], dst, n, N[i], K,
+                               /*batch_count=*/1, /*elem_size=*/2,
+                               /*b_batch_stride=*/0, /*transA=*/0,
+                               /*transB=*/0) != 0)
+        return -1;
+    }
+    if (wrap_swiglu(state, gate, state->dense_group_scratch, gate, n * N[0],
+                    HIPDNN_EP_DATATYPE_HALF) != 0)
+      return -1;
+  }
   return 0;
 }
 

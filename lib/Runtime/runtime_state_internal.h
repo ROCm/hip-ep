@@ -323,6 +323,15 @@ struct RuntimeState {
   int32_t seqlens_k_cached_val;
   const void *seqlens_k_cached_ptr;
 
+  // Host estimate of seqlens_k for B == 1 in-place decode, where the value
+  // only selects a tuned kernel config (kernels read the device value). Set
+  // by every exact read and advanced once per Compute() otherwise, so steady
+  // decode never drains the stream for it. Drift (e.g. a rewind) affects
+  // config choice only.
+  bool seqlens_k_hint_valid;
+  bool seqlens_k_hint_advanced;
+  int32_t seqlens_k_hint;
+
   // SparseAttentionIndexer past_sequence_length, same lifetime as above.
   bool sai_past_len_cached_valid;
   int32_t sai_past_len_cached_val;
@@ -426,6 +435,26 @@ struct RuntimeState {
   void *qmoe_expert_cache;
   void (*qmoe_expert_cache_destroy)(RuntimeState *state);
   bool qmoe_expert_cache_failed;
+
+  // Per-session scratch for wrap_linear_attention_mixed paths that widen the
+  // per-token tensors to the state type (prefill). The widened copies cover
+  // one block of tokens at a time, so the size is bounded whatever the prompt
+  // length. Grow-on-demand, never shrinks, freed in cleanup; one stream
+  // serialises every user.
+  void *la_mixed_scratch;
+  size_t la_mixed_scratch_size;
+
+  // Per-session scratch holding the materialized gate prologue (decay, beta)
+  // for wrap_linear_attention_gated paths that cannot apply it on the fly.
+  // Same growth and lifetime policy as la_mixed_scratch.
+  void *la_gate_scratch;
+  size_t la_gate_scratch_size;
+
+  // Per-session scratch for hip.matmul_group's multi-row silu_mul path (the
+  // up projection before hip.swiglu), one block of rows long. Same growth and
+  // lifetime policy as la_mixed_scratch.
+  void *dense_group_scratch;
+  size_t dense_group_scratch_size;
 };
 
 // Every session-owned device transient (pools, workspace, op scratch) must be

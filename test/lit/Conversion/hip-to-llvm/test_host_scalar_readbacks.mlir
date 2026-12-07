@@ -418,3 +418,30 @@ func.func @topk_host_k(%ctx: !hip.context, %n: i64, %data: memref<4xf32>,
     outs(%values, %indices : memref<1xf32>, memref<1xi64>) {axis = 0 : i64}
   return %r : i64
 }
+
+// -----
+
+// An op the analysis does not know rejects the whole function, so a grouped
+// projection must declare its stream-ordered access like hip.matmul does or
+// the host-written scalar around it keeps its readback.
+// CHECK-LABEL: llvm.func @matmul_group_host_scalar(
+// CHECK: llvm.store %arg1,
+// CHECK-NOT: llvm.call @hipdnn_ep_readback
+// CHECK: llvm.call @wrap_matmul_group
+// CHECK-NOT: llvm.call @hipdnn_ep_readback
+// CHECK: llvm.return %arg1 : i64
+func.func @matmul_group_host_scalar(%ctx: !hip.context, %n: i64,
+    %A: memref<1x1x64xf16, 1>, %W0: memref<64x16xf16, 1>,
+    %W1: memref<64x32xf16, 1>, %o0: memref<1x1x16xf16, 1>,
+    %o1: memref<1x1x32xf16, 1>) -> i64 {
+  %c0 = arith.constant 0 : index
+  %size = arith.constant 64 : index
+  %scratch = hip.get_host_scratch(%ctx, %size) : memref<?xi8>
+  %slot = memref.view %scratch[%c0][] : memref<?xi8> to memref<1xi64>
+  memref.store %n, %slot[%c0] : memref<1xi64>
+  hip.matmul_group(%ctx) ins(%A : memref<1x1x64xf16, 1>)
+      weights(%W0, %W1 : memref<64x16xf16, 1>, memref<64x32xf16, 1>)
+      outs(%o0, %o1 : memref<1x1x16xf16, 1>, memref<1x1x32xf16, 1>)
+  %r = hip.readback_scalar(%ctx, %slot : memref<1xi64>) -> i64
+  return %r : i64
+}

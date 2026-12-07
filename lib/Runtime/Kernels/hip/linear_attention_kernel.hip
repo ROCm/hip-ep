@@ -654,25 +654,39 @@ __global__ void linear_attention_decode_state_cache_kernel(
 // in fp32 registers between them (rounded once at the end, like the CPU
 // kernel's fp32 recurrence). Pointers are at time step 0; per-token strides
 // are the packed [B, T, H*D] row sizes and seq_len is the batch stride.
+//
+// TI types the per-token tensors (query, key, value, beta, output) and TS the
+// state; every value is widened to fp32 on load. TD types decay: TS, or TI for
+// a gated decay. A non-null decay_scale applies the gate prologue
+// g = decay_scale[h] * softplus(decay + decay_bias[h]) to a per-head decay,
+// and beta_sigmoid reads sigmoid(beta) rounded to TI, both evaluated exactly
+// as the standalone elementwise kernels would.
 //===----------------------------------------------------------------------===//
 static constexpr int LA_COLS = 32;
+static constexpr int LA_STAGE_BATCH = 2;
 
-template <typename T, int ISLICE>
+__device__ __forceinline__ float la_softplus(float x) {
+    return x > 0.f ? x + logf(expf(-x) + 1.f) : logf(expf(x) + 1.f);
+}
+
+template <typename TI, typename TS, typename TD, int ISLICE>
 __global__ void linear_attention_decode_kernel_cols(
-    const T* __restrict__ query,
-    const T* __restrict__ key,
-    const T* __restrict__ value,
-    const T* __restrict__ decay,
-    const T* __restrict__ beta_in,
-    const T* state_in,   // may alias state; null = zero initial state
-    T* state,
-    T* __restrict__ output,
+    const TI* __restrict__ query,
+    const TI* __restrict__ key,
+    const TI* __restrict__ value,
+    const TD* __restrict__ decay,
+    const TI* __restrict__ beta_in,
+    const TS* state_in,   // may alias state; null = zero initial state
+    TS* state,
+    TI* __restrict__ output,
     int seq_len, int n_tok,
     int Hq, int Hkv, int n_k, int dk, int dv,
     float scale, int update_rule,
-    int decay_per_key_dim, int beta_per_head)
+    int decay_per_key_dim, int beta_per_head,
+    const float* __restrict__ decay_bias,
+    const float* __restrict__ decay_scale,
+    int beta_sigmoid)
 {
-    constexpr int MAX_Q_HEADS = 16;
     const int bg  = blockIdx.x;
     const int b   = bg / Hkv;
     const int g   = bg % Hkv;
@@ -716,30 +730,59 @@ __global__ void linear_attention_decode_kernel_cols(
     float* sk_part  = beta_all + n_tok;                    // [G*COLS]
     float* out_part = sk_part + G * LA_COLS;               // [G*COLS*Nq]
 
-    for (int x = tid; x < n_tok * dk; x += nthreads) {
-        const int t = x / dk, i = x % dk;
-        k_all[x] = to_float(key[b * T64 * k_tok + t * k_tok + (int64_t)h_k * dk + i]);
-        float a = 1.0f;
-        if (has_decay) {
-            const T* d_ptr = decay + b * T64 * d_tok + t * d_tok;
-            a = expf(to_float(decay_per_key_dim ? d_ptr[(int64_t)g * dk + i] : d_ptr[g]));
+    // All operands are staged through one flat index space in the LDS order
+    // above (k, decay, q, v, beta), LA_STAGE_BATCH elements per thread per
+    // pass: every load of a pass is in flight before the first LDS store, so
+    // a decode step pays one DRAM round trip instead of one per operand.
+    const int n_kd = n_tok * dk;
+    const int n_q  = n_tok * num_q_heads * dk;
+    const int n_v  = n_tok * LA_COLS;
+    const int n_stage = 2 * n_kd + n_q + n_v + n_tok;
+    auto stage_load = [&](int x) -> float {
+        if (x < n_kd) {
+            const int t = x / dk, i = x % dk;
+            return to_float(key[b * T64 * k_tok + t * k_tok + (int64_t)h_k * dk + i]);
         }
-        aux_all[x] = a;
-        for (int hl = 0; hl < num_q_heads; hl++) {
+        x -= n_kd;
+        if (x < n_kd) {
+            if (!has_decay) return 1.0f;
+            const int t = x / dk, i = x % dk;
+            const TD* d_ptr = decay + b * T64 * d_tok + t * d_tok;
+            float d = to_float(decay_per_key_dim ? d_ptr[(int64_t)g * dk + i] : d_ptr[g]);
+            if (decay_scale) d = decay_scale[g] * la_softplus(d + decay_bias[g]);
+            return expf(d);
+        }
+        x -= n_kd;
+        if (x < n_q) {
+            const int i = x % dk, th = x / dk;
+            const int t = th / num_q_heads, hl = th % num_q_heads;
             const int h_q = h_q_load_base + (inverse_gqa ? 0 : hl);
-            q_all[(t * num_q_heads + hl) * dk + i] =
-                to_float(query[b * T64 * q_tok + t * q_tok + (int64_t)h_q * dk + i]);
+            return to_float(query[b * T64 * q_tok + t * q_tok + (int64_t)h_q * dk + i]);
+        }
+        x -= n_q;
+        if (x < n_v) {
+            const int t = x / LA_COLS, c = x % LA_COLS;
+            return to_float(value[b * T64 * v_tok + t * v_tok + (int64_t)g * dv +
+                                  blockIdx.y * LA_COLS + c]);
+        }
+        x -= n_v;
+        if (!beta_in || !needs_sk) return 0.0f;
+        const float bv = to_float(beta_in[b * T64 * b_tok + x * b_tok + (beta_per_head ? g : 0)]);
+        return beta_sigmoid ? to_float(from_float<TI>(1.0f / (1.0f + expf(-bv)))) : bv;
+    };
+    for (int base = tid; base < n_stage; base += nthreads * LA_STAGE_BATCH) {
+        float staged[LA_STAGE_BATCH];
+#pragma unroll
+        for (int u = 0; u < LA_STAGE_BATCH; u++) {
+            const int x = base + u * nthreads;
+            staged[u] = x < n_stage ? stage_load(x) : 0.0f;
+        }
+#pragma unroll
+        for (int u = 0; u < LA_STAGE_BATCH; u++) {
+            const int x = base + u * nthreads;
+            if (x < n_stage) smem[x] = staged[u];
         }
     }
-    for (int x = tid; x < n_tok * LA_COLS; x += nthreads) {
-        const int t = x / LA_COLS, c = x % LA_COLS;
-        v_all[x] = to_float(value[b * T64 * v_tok + t * v_tok + (int64_t)g * dv +
-                                  blockIdx.y * LA_COLS + c]);
-    }
-    for (int t = tid; t < n_tok; t += nthreads)
-        beta_all[t] = (beta_in && needs_sk)
-            ? to_float(beta_in[b * T64 * b_tok + t * b_tok + (beta_per_head ? g : 0)])
-            : 0.0f;
 
     const int64_t s_off = (int64_t)b * Hkv * dk * dv + (int64_t)g * dk * dv;
     float s[ISLICE];
@@ -770,9 +813,6 @@ __global__ void linear_attention_decode_kernel_cols(
         if (needs_sk)
             for (int q = 0; q < G; q++) sk_j += sk_part[q * LA_COLS + jl];
 
-        float sums[MAX_Q_HEADS];
-#pragma unroll
-        for (int hl = 0; hl < MAX_Q_HEADS; hl++) sums[hl] = 0.0f;
 #pragma unroll
         for (int r = 0; r < ISLICE; r++) {
             const int i = i0 + r;
@@ -787,35 +827,47 @@ __global__ void linear_attention_decode_kernel_cols(
             default:                  s_new = s[r];
             }
             s[r] = s_new;
-#pragma unroll
-            for (int hl = 0; hl < MAX_Q_HEADS; hl++)
-                if (hl < num_q_heads) sums[hl] += q_smem[hl * dk + i] * s_new;
         }
-        for (int hl = 0; hl < num_q_heads; hl++)
-            out_part[(p * LA_COLS + jl) * num_q_heads + hl] = sums[hl];
+        // A runtime head loop around the unrolled row loop: unrolling heads
+        // up to a compile-time maximum instead serializes one guarded LDS read
+        // per (head, row) pair, which dominated the decode step.
+        for (int hl = 0; hl < num_q_heads; hl++) {
+            const float* qh = q_smem + hl * dk + i0;
+            float acc = 0.0f;
+#pragma unroll
+            for (int r = 0; r < ISLICE; r++) acc += qh[r] * s[r];
+            out_part[(p * LA_COLS + jl) * num_q_heads + hl] = acc;
+        }
         __syncthreads();
         if (p == 0) {
             for (int hl = 0; hl < num_q_heads; hl++) {
                 float acc = 0.0f;
                 for (int q = 0; q < G; q++) acc += out_part[(q * LA_COLS + jl) * num_q_heads + hl];
                 const int h_out = h_out_base + (inverse_gqa ? 0 : hl);
-                output[b * T64 * o_tok + t * o_tok + (int64_t)h_out * dv + j] = from_float<T>(scale * acc);
+                output[b * T64 * o_tok + t * o_tok + (int64_t)h_out * dv + j] = from_float<TI>(scale * acc);
             }
         }
     }
 
 #pragma unroll
     for (int r = 0; r < ISLICE; r++)
-        state[s_off + (int64_t)(i0 + r) * dv + j] = from_float<T>(s[r]);
+        state[s_off + (int64_t)(i0 + r) * dv + j] = from_float<TS>(s[r]);
 }
 
 // Launch the column-split kernel for n_tok steps starting at the pointers'
 // time step. Returns 1 when the shape does not fit (caller falls back).
-template <typename T>
+struct LaGate {
+    const float* decay_bias = nullptr;
+    const float* decay_scale = nullptr;
+    int beta_sigmoid = 0;
+};
+
+template <typename TI, typename TS, typename TD>
 static int launch_la_cols(hipStream_t s, const void* q, const void* k, const void* v,
                           const void* d, const void* be, const void* sin, void* st, void* o,
                           int B, int seq_len, int n_tok, int Hq, int Hkv, int Nk,
-                          int dk, int dv, float scale, int rule, int dpk, int bph) {
+                          int dk, int dv, float scale, int rule, int dpk, int bph,
+                          LaGate gate) {
     static const int islice = [] {
         const char* e = std::getenv("HIPDNN_EP_LA_COLS_ISLICE");
         const int v = e ? atoi(e) : 16;
@@ -832,12 +884,13 @@ static int launch_la_cols(hipStream_t s, const void* q, const void* k, const voi
     dim3 grid(static_cast<unsigned>(B * Hkv), static_cast<unsigned>(dv / LA_COLS));
     dim3 block(static_cast<unsigned>(G * LA_COLS));
 #define LA_COLS_LAUNCH(IS)                                                                   \
-    hipLaunchKernelGGL(HIP_KERNEL_NAME(linear_attention_decode_kernel_cols<T, IS>), grid,     \
-                       block, smem, s, static_cast<const T*>(q), static_cast<const T*>(k),    \
-                       static_cast<const T*>(v), static_cast<const T*>(d),                    \
-                       static_cast<const T*>(be), static_cast<const T*>(sin),                 \
-                       static_cast<T*>(st), static_cast<T*>(o),                               \
-                       seq_len, n_tok, Hq, Hkv, Nk, dk, dv, scale, rule, dpk, bph)
+    hipLaunchKernelGGL(HIP_KERNEL_NAME(linear_attention_decode_kernel_cols<TI, TS, TD, IS>),  \
+                       grid, block, smem, s, static_cast<const TI*>(q),                       \
+                       static_cast<const TI*>(k), static_cast<const TI*>(v),                  \
+                       static_cast<const TD*>(d), static_cast<const TI*>(be),                 \
+                       static_cast<const TS*>(sin), static_cast<TS*>(st),                     \
+                       static_cast<TI*>(o), seq_len, n_tok, Hq, Hkv, Nk, dk, dv, scale, rule, \
+                       dpk, bph, gate.decay_bias, gate.decay_scale, gate.beta_sigmoid)
     (void)hipGetLastError();
     if (islice == 8) LA_COLS_LAUNCH(8);
     else if (islice == 32) LA_COLS_LAUNCH(32);
@@ -857,18 +910,30 @@ static int la_cols_dispatch(void* stream, const void* q, const void* k, const vo
                             const void* d, const void* be, const void* sin, void* st,
                             void* o, int64_t B, int64_t seq_len, int64_t n_tok, int64_t Hq,
                             int64_t Hkv, int64_t Nk, int64_t dk, int64_t dv, float scale,
-                            int64_t rule, int64_t dpk, int64_t bph, int64_t type) {
+                            int64_t rule, int64_t dpk, int64_t bph, int64_t io_type,
+                            int64_t state_type, LaGate gate = {}) {
     hipStream_t s = static_cast<hipStream_t>(stream);
     const int a[] = {static_cast<int>(B), static_cast<int>(seq_len), static_cast<int>(n_tok),
                      static_cast<int>(Hq), static_cast<int>(Hkv), static_cast<int>(Nk),
                      static_cast<int>(dk), static_cast<int>(dv)};
     const int r = static_cast<int>(rule), dp = dpk ? 1 : 0, bp = bph ? 1 : 0;
-    if (type == 0)
-        return launch_la_cols<float>(s, q, k, v, d, be, sin, st, o, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], scale, r, dp, bp);
-    if (type == 1)
-        return launch_la_cols<__half>(s, q, k, v, d, be, sin, st, o, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], scale, r, dp, bp);
-    if (type == 2)
-        return launch_la_cols<__hip_bfloat16>(s, q, k, v, d, be, sin, st, o, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], scale, r, dp, bp);
+    // A gated decay is typed like the per-token tensors and is per head.
+    const bool io_decay = gate.decay_scale != nullptr;
+    if (io_decay && dp) return 1;
+#define LA_COLS_TYPED(TI, TS, TD)                                                     \
+    return launch_la_cols<TI, TS, TD>(s, q, k, v, d, be, sin, st, o, a[0], a[1], a[2], \
+                                      a[3], a[4], a[5], a[6], a[7], scale, r, dp, bp, gate)
+    if (io_type == state_type) {
+        if (io_type == 0) LA_COLS_TYPED(float, float, float);
+        if (io_type == 1) LA_COLS_TYPED(__half, __half, __half);
+        if (io_type == 2) LA_COLS_TYPED(__hip_bfloat16, __hip_bfloat16, __hip_bfloat16);
+    } else if (state_type == 0) {
+        if (io_type == 1 && io_decay) LA_COLS_TYPED(__half, float, __half);
+        if (io_type == 2 && io_decay) LA_COLS_TYPED(__hip_bfloat16, float, __hip_bfloat16);
+        if (io_type == 1) LA_COLS_TYPED(__half, float, float);
+        if (io_type == 2) LA_COLS_TYPED(__hip_bfloat16, float, float);
+    }
+#undef LA_COLS_TYPED
     return 1;
 }
 
@@ -892,7 +957,100 @@ extern "C" int hip_linear_attention_burst(
         return 1;
     return la_cols_dispatch(stream, query, key, value, decay, beta, past_state, state,
                             output, B, seq_len, seq_len, Hq, Hkv, Nk, dk, dv, scale,
-                            update_rule, decay_per_key_dim, beta_per_head, type);
+                            update_rule, decay_per_key_dim, beta_per_head, type, type);
+}
+
+extern "C" int hip_linear_attention_burst_mixed(
+    void* stream, const void* query, const void* key, const void* value,
+    const void* decay, const void* beta, const void* past_state, void* state,
+    void* output, int64_t B, int64_t seq_len, int64_t Hq, int64_t Hkv, int64_t Nk,
+    int64_t dk, int64_t dv, float scale, int64_t update_rule,
+    int64_t decay_per_key_dim, int64_t beta_per_head, int64_t io_type,
+    int64_t state_type)
+{
+    if (!la_cols_enabled() || B <= 0 || seq_len <= 0 || Hq <= 0 || Hkv <= 0 || Nk <= 0 ||
+        Hkv % Nk != 0 || (Hq >= Hkv ? Hq % Hkv : Hkv % Hq) != 0)
+        return 1;
+    return la_cols_dispatch(stream, query, key, value, decay, beta, past_state, state,
+                            output, B, seq_len, seq_len, Hq, Hkv, Nk, dk, dv, scale,
+                            update_rule, decay_per_key_dim, beta_per_head, io_type,
+                            state_type);
+}
+
+extern "C" int hip_linear_attention_burst_gated(
+    void* stream, const void* query, const void* key, const void* value,
+    const void* decay, const void* beta, const void* past_state, void* state,
+    void* output, int64_t B, int64_t seq_len, int64_t Hq, int64_t Hkv, int64_t Nk,
+    int64_t dk, int64_t dv, float scale, int64_t update_rule,
+    int64_t decay_per_key_dim, int64_t beta_per_head, int64_t io_type,
+    int64_t state_type, const float* decay_bias, const float* decay_scale,
+    int64_t beta_sigmoid)
+{
+    if (!la_cols_enabled() || B <= 0 || seq_len <= 0 || Hq <= 0 || Hkv <= 0 || Nk <= 0 ||
+        Hkv % Nk != 0 || (Hq >= Hkv ? Hq % Hkv : Hkv % Hq) != 0)
+        return 1;
+    LaGate gate;
+    gate.decay_bias = decay_bias;
+    gate.decay_scale = decay_scale;
+    gate.beta_sigmoid = beta_sigmoid ? 1 : 0;
+    return la_cols_dispatch(stream, query, key, value, decay, beta, past_state, state,
+                            output, B, seq_len, seq_len, Hq, Hkv, Nk, dk, dv, scale,
+                            update_rule, decay_per_key_dim, beta_per_head, io_type,
+                            state_type, gate);
+}
+
+// Writes the gate prologue's outputs for the paths that read plain decay and
+// beta: g_out[n] (fp32) for a gated decay and beta_out[m] (TI) for a sigmoid
+// beta, n < n_decay, m < n_beta.
+template <typename TI>
+__global__ void la_gate_prep_kernel(const TI* __restrict__ decay,
+                                    const float* __restrict__ decay_bias,
+                                    const float* __restrict__ decay_scale,
+                                    float* __restrict__ g_out, int64_t n_decay, int Hkv,
+                                    const TI* __restrict__ beta, TI* __restrict__ beta_out,
+                                    int64_t n_beta)
+{
+    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx < n_decay) {
+        const int h = static_cast<int>(idx % Hkv);
+        g_out[idx] = decay_scale[h] * la_softplus(to_float(decay[idx]) + decay_bias[h]);
+    }
+    if (idx < n_beta)
+        beta_out[idx] = from_float<TI>(1.0f / (1.0f + expf(-to_float(beta[idx]))));
+}
+
+extern "C" int hip_linear_attention_gate_prep(
+    void* stream, const void* decay, const float* decay_bias, const float* decay_scale,
+    float* g_out, int64_t n_decay, int64_t Hkv, const void* beta, void* beta_out,
+    int64_t n_beta, int64_t io_type)
+{
+    const int64_t n = n_decay > n_beta ? n_decay : n_beta;
+    if (n <= 0) return 0;
+    if (n_decay > 0 && (!decay || !decay_bias || !decay_scale || !g_out || Hkv <= 0))
+        return -1;
+    if (n_beta > 0 && (!beta || !beta_out)) return -1;
+    hipStream_t s = static_cast<hipStream_t>(stream);
+    constexpr int kBlock = 256;
+    const dim3 grid(static_cast<unsigned>((n + kBlock - 1) / kBlock));
+    const int hkv = static_cast<int>(Hkv);
+#define LA_GATE_PREP(TI)                                                                  \
+    hipLaunchKernelGGL(la_gate_prep_kernel<TI>, grid, dim3(kBlock), 0, s,                  \
+                       static_cast<const TI*>(decay), decay_bias, decay_scale, g_out,     \
+                       n_decay, hkv, static_cast<const TI*>(beta), static_cast<TI*>(beta_out), \
+                       n_beta)
+    (void)hipGetLastError();
+    if (io_type == 0) LA_GATE_PREP(float);
+    else if (io_type == 1) LA_GATE_PREP(__half);
+    else if (io_type == 2) LA_GATE_PREP(__hip_bfloat16);
+    else return -1;
+#undef LA_GATE_PREP
+    const hipError_t err = hipGetLastError();
+    if (err != hipSuccess) {
+        fprintf(stderr, "[custom_kernels] la_gate_prep_kernel launch failed: %s\n",
+                hipGetErrorString(err));
+        return -1;
+    }
+    return 0;
 }
 
 //===----------------------------------------------------------------------===//
@@ -998,7 +1156,7 @@ extern "C" int hip_linear_attention_decode(
         const int rc = la_cols_dispatch(stream, query, key, value, decay, beta, state,
                                         state, output, B, seq_len, /*n_tok=*/1, Hq, Hkv, Nk, dk,
                                         dv, scale, update_rule, decay_per_key_dim,
-                                        beta_per_head, type);
+                                        beta_per_head, type, type);
         if (rc <= 0)
             return rc;
     }

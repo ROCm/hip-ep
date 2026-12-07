@@ -621,6 +621,12 @@ static int initialize_state_handles(RuntimeState **out_state) {
   state->gqa_fp32_adapter_scratch_size = 0;
   state->mla_scratch = nullptr;
   state->mla_scratch_size = 0;
+  state->la_mixed_scratch = nullptr;
+  state->la_mixed_scratch_size = 0;
+  state->la_gate_scratch = nullptr;
+  state->la_gate_scratch_size = 0;
+  state->dense_group_scratch = nullptr;
+  state->dense_group_scratch_size = 0;
   state->kv_seqlens = nullptr;
   state->kv_seqlens_cap = 0;
   state->zp_unpack_cache = nullptr;
@@ -633,6 +639,9 @@ static int initialize_state_handles(RuntimeState **out_state) {
   state->seqlens_k_cached_valid = false;
   state->seqlens_k_cached_val = 0;
   state->seqlens_k_cached_ptr = nullptr;
+  state->seqlens_k_hint_valid = false;
+  state->seqlens_k_hint_advanced = false;
+  state->seqlens_k_hint = 0;
   state->sai_past_len_cached_valid = false;
   state->sai_past_len_cached_val = 0;
   state->sai_past_len_cached_ptr = nullptr;
@@ -1285,6 +1294,18 @@ int hipdnn_ep_state_cleanup(RuntimeState *state) {
     HIP_CLEANUP(hipdnn_ep_state_device_free(state, state->kv_seqlens));
   }
 
+  if (state->la_mixed_scratch) {
+    HIP_CLEANUP(hipdnn_ep_state_device_free(state, state->la_mixed_scratch));
+  }
+
+  if (state->la_gate_scratch) {
+    HIP_CLEANUP(hipdnn_ep_state_device_free(state, state->la_gate_scratch));
+  }
+
+  if (state->dense_group_scratch) {
+    HIP_CLEANUP(hipdnn_ep_state_device_free(state, state->dense_group_scratch));
+  }
+
   // Tear down per-op state slots. Each entry's deletor destroys its concrete
   // type; slots reference nothing in other slots, so order is irrelevant. The
   // stream sync at the top has drained any in-flight op that may read a slot.
@@ -1570,6 +1591,7 @@ extern "C"
   }
   state->seqlens_k_cached_valid = false;
   state->seqlens_k_cached_ptr = nullptr;
+  state->seqlens_k_hint_advanced = false;
   state->sai_past_len_cached_valid = false;
   state->sai_past_len_cached_ptr = nullptr;
   // Publish the session stream for ABI-fixed helpers (memrefCopy) that run

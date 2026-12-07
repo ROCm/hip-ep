@@ -209,11 +209,83 @@ struct MatmulOpLowering : public ConvertOpToLLVMPattern<MatmulOp> {
   }
 };
 
+// hip.matmul_group(ctx) ins(A) weights(W0..Wn) outs(...)
+//   -> wrap_matmul_group(state, slot, A, nseg, W0..W3, out0..out3, N0..N3,
+//                        M, K, batch_count, epilogue)
+struct MatmulGroupOpLowering : public ConvertOpToLLVMPattern<MatmulGroupOp> {
+  using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
+
+  static constexpr int64_t kMaxSegments = 4;
+
+  LogicalResult
+  matchAndRewrite(MatmulGroupOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Location loc = op.getLoc();
+    ModuleOp module = op->getParentOfType<ModuleOp>();
+    Type ptrType = getPtrType();
+    Type i32Type = rewriter.getI32Type();
+    Type i64Type = rewriter.getI64Type();
+    auto createI64Const = [&](int64_t value) -> Value {
+      return LLVM::ConstantOp::create(rewriter, loc, i64Type,
+                                      rewriter.getI64IntegerAttr(value));
+    };
+
+    ValueRange weights = adaptor.getWeights();
+    ValueRange outputs = adaptor.getOutputs();
+    int64_t nseg = static_cast<int64_t>(weights.size());
+    if (nseg < 1 || nseg > kMaxSegments)
+      return rewriter.notifyMatchFailure(op, "unsupported segment count");
+
+    auto AType = cast<MemRefType>(op.getA().getType());
+    int64_t ARank = AType.getRank();
+    Value m = getMemRefDimSize(AType, ARank - 2, adaptor.getA(), rewriter, loc);
+    Value k = getMemRefDimSize(AType, ARank - 1, adaptor.getA(), rewriter, loc);
+    Value batch = createI64Const(1);
+    for (int64_t i : llvm::seq<int64_t>(0, ARank - 2))
+      batch = LLVM::MulOp::create(
+          rewriter, loc, batch,
+          getMemRefDimSize(AType, i, adaptor.getA(), rewriter, loc));
+
+    SmallVector<Type, 20> paramTypes = {ptrType, i32Type, ptrType, i64Type};
+    SmallVector<Value, 20> args = {
+        adaptor.getCtx(), getOpStateSlotValue(op, rewriter, loc),
+        extractContiguousMemRefPtr(adaptor.getA(), rewriter, loc),
+        createI64Const(nseg)};
+    for (ValueRange vals : {weights, outputs}) {
+      for (int64_t i : llvm::seq<int64_t>(0, kMaxSegments)) {
+        paramTypes.push_back(ptrType);
+        args.push_back(extractOptionalMemRefPtr(
+            i < static_cast<int64_t>(vals.size()) ? vals[i] : Value(), rewriter,
+            loc));
+      }
+    }
+    for (int64_t i : llvm::seq<int64_t>(0, kMaxSegments)) {
+      paramTypes.push_back(i64Type);
+      if (i >= nseg) {
+        args.push_back(createI64Const(0));
+        continue;
+      }
+      auto wType = cast<MemRefType>(op.getWeights()[i].getType());
+      args.push_back(getMemRefDimSize(wType, 1, weights[i], rewriter, loc));
+    }
+    paramTypes.append(4, i64Type);
+    args.append({m, k, batch, createI64Const(op.getEpilogue())});
+
+    FailureOr<LLVM::LLVMFuncOp> funcOp = LLVM::lookupOrCreateFn(
+        rewriter, module, kWrapMatmulGroup, paramTypes, i32Type);
+    if (failed(funcOp))
+      return failure();
+    LLVM::CallOp::create(rewriter, loc, *funcOp, args);
+    rewriter.eraseOp(op);
+    return success();
+  }
+};
+
 } // namespace
 
 void populateMatmulLoweringPatterns(const LLVMTypeConverter &converter,
                                     RewritePatternSet &patterns) {
-  patterns.add<MatmulOpLowering>(converter);
+  patterns.add<MatmulOpLowering, MatmulGroupOpLowering>(converter);
 }
 
 } // namespace hip
