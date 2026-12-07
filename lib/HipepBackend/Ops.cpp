@@ -77,6 +77,9 @@ const std::set<std::string> &supportedOps() {
         "GATED_DELTA_NET",
         // A recurrent state's snapshot slots, in order (speculative decoding).
         "ARANGE",
+        // DeepSeek-V4's and Qwen3.8's hyper-connections.
+        "DSV4_HC_PRE",
+        "DSV4_HC_POST",
     };
     const char *filter = std::getenv("HIPEP_BACKEND_OPS");
     if (filter == nullptr || *filter == 0)

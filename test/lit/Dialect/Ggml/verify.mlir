@@ -409,3 +409,25 @@ func.func @store_type(%storage: tensor<1x1x4x8xf32>,
     : (tensor<1x1x4x8xf32>, tensor<1x1x1x8xf16>) -> tensor<1x1x4x8xf32>
   return
 }
+
+// -----
+
+// Ungated, a weight a stream and token.
+
+func.func @hc_pre_weights(%x: tensor<1x2x4x8xf32>, %w: tensor<1x1x2x3xf32>) {
+  // expected-error @below {{requires streams [E, C, T] and weights [C, T], or [E, C, T] gated}}
+  %0 = ggml.dsv4_hc_pre %x, %w {gated = false, scale = 1.0 : f32}
+    : (tensor<1x2x4x8xf32>, tensor<1x1x2x3xf32>) -> tensor<1x1x2x8xf32>
+  return
+}
+
+// -----
+
+func.func @hc_post_streams(%x: tensor<1x1x2x8xf32>, %res: tensor<1x2x4x8xf32>,
+                           %post: tensor<1x1x2x3xf32>) {
+  // expected-error @below {{requires x [E, T], residual [E, C, T], post [C, T] and the residual's shape as the result's}}
+  %0 = ggml.dsv4_hc_post %x, %res, %post
+    : (tensor<1x1x2x8xf32>, tensor<1x2x4x8xf32>, tensor<1x1x2x3xf32>)
+      -> tensor<1x2x4x8xf32>
+  return
+}
