@@ -3419,6 +3419,27 @@ int wrap_scatter_nd(RuntimeState *state, void *data, void *indices,
   return 0;
 }
 
+int wrap_tensor_scatter(RuntimeState *state, void *data, void *updates,
+                        void *offsets, void *output, int64_t elem_bytes,
+                        int64_t batch, int64_t outer, int64_t axis_size,
+                        int64_t update_len, int64_t inner, int64_t circular,
+                        int64_t shape_mismatch) {
+  if (!state) {
+    fprintf(stderr, "Invalid state in wrap_tensor_scatter\n");
+    return -1;
+  }
+  (void)updates;
+  MOCK_PRINT("[MOCK] wrap_tensor_scatter(elem_bytes=%lld, batch=%lld, "
+             "outer=%lld, axis_size=%lld, update_len=%lld, inner=%lld, "
+             "circular=%lld, shape_mismatch=%lld, in_place=%d, "
+             "has_offsets=%d)\n",
+             (long long)elem_bytes, (long long)batch, (long long)outer,
+             (long long)axis_size, (long long)update_len, (long long)inner,
+             (long long)circular, (long long)shape_mismatch, data == output,
+             offsets != nullptr);
+  return 0;
+}
+
 int wrap_sign(RuntimeState *state, void *input, void *output,
               int64_t num_elements, int64_t data_type) {
   if (!state) {

@@ -5347,6 +5347,56 @@ void ScatterNDOp::getEffects(
 }
 
 //===----------------------------------------------------------------------===//
+// TensorScatterOp: ins(data, updates, [offsets]), outs(output)
+//===----------------------------------------------------------------------===//
+
+MutableOperandRange TensorScatterOp::getDpsInitsMutable() {
+  return getOutputMutable();
+}
+
+void TensorScatterOp::getEffects(
+    SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>>
+        &effects) {
+  emitDpsMemoryEffects(getDpsInputOperands(), getDpsInitsMutable(), effects);
+}
+
+LogicalResult TensorScatterOp::verify() {
+  auto data = cast<ShapedType>(getData().getType());
+  auto updates = cast<ShapedType>(getUpdates().getType());
+  auto out = cast<ShapedType>(getOutput().getType());
+  const int64_t rank = data.getRank();
+  const int64_t axis = getAxis();
+  if (axis < 1 || axis >= rank)
+    return emitOpError("axis must be in [1, rank)");
+  if (updates.getRank() != rank || out.getRank() != rank)
+    return emitOpError("data, updates and output must have the same rank");
+  if (data.getElementType() != updates.getElementType() ||
+      data.getElementType() != out.getElementType())
+    return emitOpError("data, updates and output must share an element type");
+  for (int64_t d = 0; d < rank; ++d) {
+    auto compatible = [&](ShapedType t) {
+      return t.isDynamicDim(d) || data.isDynamicDim(d) ||
+             t.getDimSize(d) == data.getDimSize(d);
+    };
+    if (!compatible(out) || (d != axis && !compatible(updates)))
+      return emitOpError("updates and output must match data outside axis, "
+                         "output everywhere");
+  }
+  if (!updates.isDynamicDim(axis) && !data.isDynamicDim(axis) &&
+      updates.getDimSize(axis) > data.getDimSize(axis))
+    return emitOpError("updates must have at most as many rows along axis as "
+                       "data");
+  if (Value offsets = getOffsets()) {
+    auto t = cast<ShapedType>(offsets.getType());
+    if (t.getRank() != 1 || !t.getElementType().isInteger(64) ||
+        (!t.isDynamicDim(0) && !data.isDynamicDim(0) &&
+         t.getDimSize(0) != data.getDimSize(0)))
+      return emitOpError("offsets must be [B] int64");
+  }
+  return success();
+}
+
+//===----------------------------------------------------------------------===//
 // NonZeroOp: ins(x), outs(y, count)
 //===----------------------------------------------------------------------===//
 
