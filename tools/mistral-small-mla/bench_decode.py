@@ -14,11 +14,15 @@ and later are the warm numbers.
       [--max-length 16512]
 
 The model runs on the AMD GPU umbrella EP with profile=hip (hip-ep); point
-AMDGPU_EP_PATH at the libamdgpu-ep.so to test.
+AMDGPU_EP_PATH at the libamdgpu-ep.so to test. HIPDNN_EP_STRICT defaults to 1,
+so a graph hip-ep fails to compile stops the run instead of timing a CPU
+fallback; set it to an empty value to allow the fallback.
 """
 
 import argparse
+import os
 import statistics
+import sys
 import time
 
 import onnxruntime_genai as og
@@ -50,7 +54,10 @@ def main():
     )
     ap.add_argument("--print-tokens", action="store_true")
     a = ap.parse_args()
+    if not a.prompt:
+        sys.exit("error: --prompt is empty")
 
+    os.environ.setdefault("HIPDNN_EP_STRICT", "1")
     cfg = og.Config(a.model)
     cfg.clear_providers()
     cfg.append_provider("AMDGPU")
@@ -59,7 +66,13 @@ def main():
     model = og.Model(cfg)
     print(f"model load {time.perf_counter() - t0:.1f}s", flush=True)
     tok = og.Tokenizer(model)
-    base_ids = list(tok.encode(a.prompt * 4096))
+    # Repeat the text rather than its token ids, so each repetition boundary
+    # is tokenized as in running text.
+    reps = 64
+    base_ids = list(tok.encode(a.prompt * reps))
+    while len(base_ids) < max(a.past):
+        reps *= 2
+        base_ids = list(tok.encode(a.prompt * reps))
 
     max_len = a.max_length or (max(a.past) + a.gen + a.warmup_decode + 16)
     for past in a.past:

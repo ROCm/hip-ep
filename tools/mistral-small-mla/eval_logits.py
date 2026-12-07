@@ -18,6 +18,7 @@ logits are finite, plus each run's count of non-finite rows.
 """
 
 import argparse
+import os
 import sys
 
 import numpy as np
@@ -26,6 +27,9 @@ import numpy as np
 def run(a):
     import onnxruntime_genai as og
 
+    # A graph hip-ep fails to compile would otherwise fall back to the CPU and
+    # score the CPU; set HIPDNN_EP_STRICT to an empty value to allow that.
+    os.environ.setdefault("HIPDNN_EP_STRICT", "1")
     cfg = og.Config(a.model)
     cfg.clear_providers()
     cfg.append_provider("AMDGPU")
@@ -34,9 +38,9 @@ def run(a):
     tok = og.Tokenizer(model)
     with open(a.text, encoding="utf-8") as f:
         ids = ([1] if a.bos else []) + list(tok.encode(f.read()))
-    ids = ids[: a.ctx + a.n + 1]
-    if len(ids) != a.ctx + a.n + 1:
-        sys.exit(f"error: {a.text} has only {len(ids)} tokens, need {a.ctx + a.n + 1}")
+    ids = ids[: a.ctx + a.n]
+    if len(ids) != a.ctx + a.n:
+        sys.exit(f"error: {a.text} has only {len(ids)} tokens, need {a.ctx + a.n}")
     params = og.GeneratorParams(model)
     params.set_search_options(
         max_length=a.max_length or a.ctx + a.n + 16, do_sample=False

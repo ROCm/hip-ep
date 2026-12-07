@@ -124,6 +124,10 @@ python eval_logits.py <mla model dir> mla.npz --text <long text file> --bos
 python eval_logits.py --compare base.npz mla.npz
 ```
 
+Both tools set `HIPDNN_EP_STRICT=1` unless it is already set, so a graph
+hip-ep fails to compile stops the run instead of falling back to the CPU and
+reporting CPU numbers. Set `HIPDNN_EP_STRICT=` (empty) to allow the fallback.
+
 ## Limitations
 
 - **Prefill re-expansion.** For every prefill chunk (`search.chunk_size`,
