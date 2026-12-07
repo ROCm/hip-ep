@@ -46,6 +46,7 @@
 
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SetVector.h"
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/Statistic.h"
 
 #define DEBUG_TYPE "hip-fold-extract-slices"
@@ -172,15 +173,22 @@ struct FoldExtractSlicesPass final
   void runOnOperation() override;
 };
 
+/// Records every operation the rewriter erases.
+struct ErasedOps : public RewriterBase::Listener {
+  llvm::SmallPtrSet<Operation *, 16> ops;
+  void notifyOperationErased(Operation *op) override { ops.insert(op); }
+};
+
 void FoldExtractSlicesPass::runOnOperation() {
   SmallVector<tensor::ExtractSliceOp> slices;
   getOperation().walk([&](tensor::ExtractSliceOp op) { slices.push_back(op); });
 
-  // Producers precede the slices that read them in walk order, so nothing
-  // erased below is visited later.
-  IRRewriter rewriter(&getContext());
+  // The walk follows the block layout, not dominance, so a slice still in the
+  // list may be a producer that resolving an earlier one erased.
+  ErasedOps erased;
+  IRRewriter rewriter(&getContext(), &erased);
   for (tensor::ExtractSliceOp slice : slices)
-    if (resolveSlice(slice, rewriter))
+    if (!erased.ops.contains(slice) && resolveSlice(slice, rewriter))
       ++NumSlicesResolved;
 }
 
