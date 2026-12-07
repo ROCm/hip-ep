@@ -472,6 +472,17 @@ def FoldLayerNormPass
     A same-shape hip.add that produces the norm input (a residual) folds with
     it into hip.skip_layer_norm, which also writes the sum for later users.
 
+    Without the mean subtraction, x * rsqrt(ReduceMean(x * x) + eps) becomes
+    hip.rms_norm with a scale of ones, and the L2 form
+    x * rsqrt(ReduceSum(x * x) + eps) becomes hip.rms_norm with a scale of
+    1/sqrt(D) and epsilon eps/D, D being the last dimension. A same-shape
+    hip.add feeding a hip.rms_norm folds into hip.skip_rms_norm {round_sum},
+    which normalizes the sum rounded to its element type as the separate add
+    did; rms_norm(x) * swish(z) with a plain f32 SiLU becomes
+    hip.gated_rms_norm {silu}; and exact f16<->f32 casts around these norms
+    fold into them. A residual whose dynamic extents are not proven equal
+    stays separate.
+
     Only f16 and f32 chains with a static last dimension and a scalar constant
     epsilon fold; an intermediate with other users stays for them. It runs
     in the shared ONNX->HIP head right after hip-fold-batchnorm, so any
@@ -561,9 +572,20 @@ def PromoteStridedHipOperandsPass
 
     This placement ensures the new transient allocations are routed through
     the HIP memory pool instead of producing extra hipMalloc calls.
+
+    A floating-point input whose static layout may still be dense at runtime
+    (for example a slice whose strided outer extents are dynamic and turn out
+    to be 1) is copied only when `hip.is_contiguous` fails. Otherwise the
+    consumer reads `hip.contiguous_alias` of the source through an
+    `arith.select`, which keeps both the source and the temporary live through
+    the consumer for pool planning. Inputs the consumer writes are always
+    copied.
   }];
   let dependentDialects = [
-    "mlir::memref::MemRefDialect"
+    "mlir::arith::ArithDialect",
+    "mlir::hip::HipDialect",
+    "mlir::memref::MemRefDialect",
+    "mlir::scf::SCFDialect"
   ];
 }
 

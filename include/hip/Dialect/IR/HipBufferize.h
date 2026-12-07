@@ -191,6 +191,8 @@ registerHipBufferizableOpInterfaceModels(DialectRegistry &registry) {
         *ctx);
     MatMulNBitsGroupOp::attachInterface<
         HipDstBufferizableModel<MatMulNBitsGroupOp>>(*ctx);
+    MatmulGroupOp::attachInterface<HipDstBufferizableModel<MatmulGroupOp>>(
+        *ctx);
     QMoEOp::attachInterface<HipDstBufferizableModel<QMoEOp>>(*ctx);
     QMoEAmdOp::attachInterface<HipDstBufferizableModel<QMoEAmdOp>>(*ctx);
     GatherBlockQuantizedOp::attachInterface<

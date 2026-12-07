@@ -141,6 +141,62 @@ struct SwigluFusion : public mlir::OpRewritePattern<mlir::hip::MulOp> {
   }
 };
 
+// The same gated MLP written with the SiLU already fused:
+//   hip.mul(hip.swish(%gate), %up) -> hip.swiglu(%gate, %up)
+// Only the plain SiLU form (alpha = 1, input_scale = 1) is SwiGLU.
+struct SwishSwigluFusion : public mlir::OpRewritePattern<mlir::hip::MulOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  mlir::LogicalResult
+  matchAndRewrite(mlir::hip::MulOp mul,
+                  mlir::PatternRewriter &rewriter) const override {
+    mlir::hip::SwishOp swish;
+    mlir::Value up;
+    for (int i = 0; i < 2 && !swish; ++i) {
+      mlir::Value act = i == 0 ? mul.getLhs() : mul.getRhs();
+      swish = act.getDefiningOp<mlir::hip::SwishOp>();
+      up = i == 0 ? mul.getRhs() : mul.getLhs();
+    }
+    if (!swish)
+      return rewriter.notifyMatchFailure(mul, "no hip.swish operand");
+    if (swish.getAlpha().convertToDouble() != 1.0 ||
+        swish.getInputScale().convertToDouble() != 1.0)
+      return rewriter.notifyMatchFailure(mul, "swish is not plain SiLU");
+    if (swish.getCtx() != mul.getCtx())
+      return rewriter.notifyMatchFailure(mul, "ops must share a context");
+    mlir::Value swishResult = swish->getResult(0);
+    if (!hasSingleValueUse(swishResult, mul))
+      return rewriter.notifyMatchFailure(mul, "swish has other users");
+
+    mlir::Value gate = swish.getInput();
+    auto gateType = mlir::dyn_cast<mlir::RankedTensorType>(gate.getType());
+    if (!gateType || gate.getType() != up.getType() ||
+        gate.getType() != swishResult.getType() ||
+        gate.getType() != mul->getResult(0).getType())
+      return rewriter.notifyMatchFailure(
+          mul, "SwiGLU does not support broadcasting");
+    mlir::Type elemType = gateType.getElementType();
+    if (!elemType.isF16() && !elemType.isF32() && !elemType.isBF16() &&
+        !elemType.isF64())
+      return rewriter.notifyMatchFailure(
+          mul, "SwiGLU supports only f16, f32, bf16, and f64");
+    if (!sameRuntimeShape(gate, up))
+      return rewriter.notifyMatchFailure(
+          mul, "dynamic dimensions are not known to match");
+
+    mlir::Operation *swishInitDef = swish.getOutput().getDefiningOp();
+    retargetShapeQueries(rewriter, swishResult, gate);
+    auto swiglu =
+        mlir::hip::SwigluOp::create(rewriter, mul.getLoc(), gateType,
+                                    mul.getCtx(), gate, up, mul.getOutput());
+    rewriter.replaceOp(mul, swiglu.getResult(0));
+    rewriter.eraseOp(swish);
+    if (swishInitDef && mlir::isOpTriviallyDead(swishInitDef))
+      rewriter.eraseOp(swishInitDef);
+    return mlir::success();
+  }
+};
+
 // Cast-to-f32(gate/up) -> f32 SwiGLU -> cast-to-f16. The f32 operation
 // establishes the intermediate rounding contract; the promoted kernel keeps
 // that contract while reading and writing only the original half buffers.
@@ -208,8 +264,8 @@ struct PromotedSwigluFusion : public mlir::OpRewritePattern<mlir::hip::CastOp> {
 
 void populateSwigluFusionPattern(mlir::RewritePatternSet &patterns,
                                  mlir::PatternBenefit benefit) {
-  patterns.add<SwigluFusion, PromotedSwigluFusion>(patterns.getContext(),
-                                                   benefit);
+  patterns.add<SwigluFusion, SwishSwigluFusion, PromotedSwigluFusion>(
+      patterns.getContext(), benefit);
 }
 
 } // namespace fusion_transform

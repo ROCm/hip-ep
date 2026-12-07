@@ -39,6 +39,7 @@
 #include <cstring>
 #include <cstdlib>
 #include <cstdio>
+#include <type_traits>
 
 static constexpr int kRmsNormBlockSize = 256;
 
@@ -65,22 +66,28 @@ __device__ inline float rms_block_sum(float partial, float *s_reduce) {
 // One block per row. blockDim.x == kRmsNormBlockSize.
 // VEC2 requires norm_size % 2 == 0 and 4-byte aligned rows; the launcher
 // guarantees both before selecting this instantiation.
-template <typename T, bool VEC2>
-__global__ void hip_rms_norm_kernel(const T *__restrict__ input,
-                                    const T *__restrict__ scale,
-                                    T *__restrict__ output, int64_t outer,
+// Input, scale and output each have their own element type so the Casts of
+// an fp16 model that normalizes in fp32 fold into the norm.
+template <typename TI, typename TS, typename TO, bool VEC2>
+__global__ void hip_rms_norm_kernel(const TI *__restrict__ input,
+                                    const TS *__restrict__ scale,
+                                    TO *__restrict__ output, int64_t outer,
                                     int64_t norm_size, int64_t scale_rows,
                                     float epsilon) {
+  static_assert(!VEC2 || (std::is_same<TI, __half>::value &&
+                          std::is_same<TS, __half>::value &&
+                          std::is_same<TO, __half>::value),
+                "the packed body is fp16-only");
   int64_t row = blockIdx.x;
   if (row >= outer)
     return;
 
-  const T *x_row = input + row * norm_size;
-  T *y_row = output + row * norm_size;
+  const TI *x_row = input + row * norm_size;
+  TO *y_row = output + row * norm_size;
   // A scale that spans several rows (grouped norm: scale [G, D] against input
   // [N, G, D] with axis = -1) tiles over the row index, and row-major order
   // makes the group the fastest-varying leading dim -- hence r % scale_rows.
-  const T *g_row = scale + (row % scale_rows) * norm_size;
+  const TS *g_row = scale + (row % scale_rows) * norm_size;
 
   __shared__ float s_reduce[kRmsNormBlockSize];
   __shared__ float s_inv_rms;
@@ -184,20 +191,22 @@ void hip_rms_norm_narrow_kernel(const __half *__restrict__ input,
 }
 
 // One block per row; blockDim.x is a power of two <= kRmsNormBlockSize.
-template <typename T, bool SILU>
-__global__ void hip_gated_rms_norm_kernel(const T *__restrict__ input,
-                                          const T *__restrict__ scale,
-                                          const T *__restrict__ gate,
-                                          T *__restrict__ output, int64_t outer,
-                                          int64_t norm_size, float epsilon) {
+// Per-tensor element types as in hip_rms_norm_kernel.
+template <typename TI, typename TS, typename TG, typename TO, bool SILU>
+__global__ void hip_gated_rms_norm_kernel(const TI *__restrict__ input,
+                                          const TS *__restrict__ scale,
+                                          const TG *__restrict__ gate,
+                                          TO *__restrict__ output,
+                                          int64_t outer, int64_t norm_size,
+                                          float epsilon) {
   int64_t row = blockIdx.x;
   if (row >= outer) {
     return;
   }
 
-  const T *x_row = input + row * norm_size;
-  const T *z_row = gate + row * norm_size;
-  T *y_row = output + row * norm_size;
+  const TI *x_row = input + row * norm_size;
+  const TG *z_row = gate + row * norm_size;
+  TO *y_row = output + row * norm_size;
 
   __shared__ float s_reduce[kRmsNormBlockSize];
   __shared__ float s_inv_rms;
@@ -463,14 +472,16 @@ extern "C" int hip_rms_norm(void *stream, const void *input, const void *scale,
                            epsilon);
       }
     } else if (vec2) {
-      hipLaunchKernelGGL(HIP_KERNEL_NAME(hip_rms_norm_kernel<__half, true>),
+      hipLaunchKernelGGL(HIP_KERNEL_NAME(hip_rms_norm_kernel<__half, __half,
+                                                             __half, true>),
                          grid, block, 0, hip_stream,
                          static_cast<const __half *>(input),
                          static_cast<const __half *>(scale),
                          static_cast<__half *>(output), outer, norm_size,
                          scale_rows, epsilon);
     } else {
-      hipLaunchKernelGGL(HIP_KERNEL_NAME(hip_rms_norm_kernel<__half, false>),
+      hipLaunchKernelGGL(HIP_KERNEL_NAME(hip_rms_norm_kernel<__half, __half,
+                                                             __half, false>),
                          grid, block, 0, hip_stream,
                          static_cast<const __half *>(input),
                          static_cast<const __half *>(scale),
@@ -478,8 +489,10 @@ extern "C" int hip_rms_norm(void *stream, const void *input, const void *scale,
                          scale_rows, epsilon);
     }
   } else if (hip_dtype == HIP_DTYPE_FLOAT32) {
-    hipLaunchKernelGGL(HIP_KERNEL_NAME(hip_rms_norm_kernel<float, false>), grid,
-                       block, 0, hip_stream, static_cast<const float *>(input),
+    hipLaunchKernelGGL(HIP_KERNEL_NAME(hip_rms_norm_kernel<float, float, float,
+                                                           false>),
+                       grid, block, 0, hip_stream,
+                       static_cast<const float *>(input),
                        static_cast<const float *>(scale),
                        static_cast<float *>(output), outer, norm_size,
                        scale_rows, epsilon);
@@ -494,6 +507,95 @@ extern "C" int hip_rms_norm(void *stream, const void *input, const void *scale,
     fprintf(stderr, "[custom_kernels] hip_rms_norm launch failed: %s\n",
             hipGetErrorString(err));
   }
+  return static_cast<int>(err);
+}
+
+namespace {
+
+template <typename T> struct RmsElem {
+  using type = T;
+};
+
+// Calls f(RmsElem<T>{}) for the element type of an FP16/FP32 dtype; false
+// for any other dtype.
+template <typename F> bool rms_with_elem(int hip_dtype, F &&f) {
+  if (hip_dtype == HIP_DTYPE_FLOAT16) {
+    f(RmsElem<__half>{});
+    return true;
+  }
+  if (hip_dtype == HIP_DTYPE_FLOAT32) {
+    f(RmsElem<float>{});
+    return true;
+  }
+  return false;
+}
+
+template <typename TI, typename TS, typename TG, typename TO>
+void launch_gated_block(hipStream_t stream, dim3 grid, dim3 block, bool silu,
+                        const void *input, const void *scale, const void *gate,
+                        void *output, int64_t outer, int64_t norm_size,
+                        float epsilon) {
+  auto *x = static_cast<const TI *>(input);
+  auto *s = static_cast<const TS *>(scale);
+  auto *z = static_cast<const TG *>(gate);
+  auto *y = static_cast<TO *>(output);
+  if (silu)
+    hipLaunchKernelGGL(
+        HIP_KERNEL_NAME(hip_gated_rms_norm_kernel<TI, TS, TG, TO, true>), grid,
+        block, 0, stream, x, s, z, y, outer, norm_size, epsilon);
+  else
+    hipLaunchKernelGGL(
+        HIP_KERNEL_NAME(hip_gated_rms_norm_kernel<TI, TS, TG, TO, false>),
+        grid, block, 0, stream, x, s, z, y, outer, norm_size, epsilon);
+}
+
+} // namespace
+
+extern "C" int hip_rms_norm_mixed(void *stream, const void *input,
+                                  const void *scale, void *output,
+                                  int64_t outer, int64_t norm_size,
+                                  int64_t scale_rows, float epsilon,
+                                  int input_dtype, int scale_dtype,
+                                  int output_dtype) {
+  if (input_dtype == scale_dtype && input_dtype == output_dtype)
+    return hip_rms_norm(stream, input, scale, output, outer, norm_size,
+                        scale_rows, epsilon, input_dtype);
+  if (outer <= 0 || norm_size <= 0)
+    return 0;
+  if (scale_rows <= 0) {
+    fprintf(stderr, "[custom_kernels] hip_rms_norm_mixed: scale_rows=%lld\n",
+            (long long)scale_rows);
+    return -1;
+  }
+  hipStream_t hip_stream = static_cast<hipStream_t>(stream);
+  (void)hipGetLastError();
+  bool supported = false;
+  rms_with_elem(input_dtype, [&](auto ti) {
+    rms_with_elem(scale_dtype, [&](auto ts) {
+      supported = rms_with_elem(output_dtype, [&](auto to) {
+        using TI = typename decltype(ti)::type;
+        using TS = typename decltype(ts)::type;
+        using TO = typename decltype(to)::type;
+        hipLaunchKernelGGL(
+            HIP_KERNEL_NAME(hip_rms_norm_kernel<TI, TS, TO, false>),
+            dim3(static_cast<unsigned int>(outer)), dim3(kRmsNormBlockSize), 0,
+            hip_stream, static_cast<const TI *>(input),
+            static_cast<const TS *>(scale), static_cast<TO *>(output), outer,
+            norm_size, scale_rows, epsilon);
+      });
+    });
+  });
+  if (!supported) {
+    fprintf(stderr,
+            "[custom_kernels] hip_rms_norm_mixed: unsupported dtypes "
+            "in/scale/out=%d/%d/%d\n",
+            input_dtype, scale_dtype, output_dtype);
+    return -1;
+  }
+  hipError_t err = hipGetLastError();
+  if (err != hipSuccess)
+    fprintf(stderr, "[custom_kernels] hip_rms_norm_mixed launch failed: %s\n",
+            hipGetErrorString(err));
   return static_cast<int>(err);
 }
 
@@ -568,33 +670,13 @@ extern "C" int hip_gated_rms_norm(void *stream, const void *input,
             epsilon);
     }
   } else if (hip_dtype == HIP_DTYPE_FLOAT16) {
-    auto *x = static_cast<const __half *>(input);
-    auto *s = static_cast<const __half *>(scale);
-    auto *z = static_cast<const __half *>(gate);
-    auto *y = static_cast<__half *>(output);
-    if (silu) {
-      hipLaunchKernelGGL(
-          HIP_KERNEL_NAME(hip_gated_rms_norm_kernel<__half, true>), grid,
-          block, 0, hip_stream, x, s, z, y, outer, norm_size, epsilon);
-    } else {
-      hipLaunchKernelGGL(
-          HIP_KERNEL_NAME(hip_gated_rms_norm_kernel<__half, false>), grid,
-          block, 0, hip_stream, x, s, z, y, outer, norm_size, epsilon);
-    }
+    launch_gated_block<__half, __half, __half, __half>(
+        hip_stream, grid, block, silu, input, scale, gate, output, outer,
+        norm_size, epsilon);
   } else if (hip_dtype == HIP_DTYPE_FLOAT32) {
-    auto *x = static_cast<const float *>(input);
-    auto *s = static_cast<const float *>(scale);
-    auto *z = static_cast<const float *>(gate);
-    auto *y = static_cast<float *>(output);
-    if (silu) {
-      hipLaunchKernelGGL(
-          HIP_KERNEL_NAME(hip_gated_rms_norm_kernel<float, true>), grid, block,
-          0, hip_stream, x, s, z, y, outer, norm_size, epsilon);
-    } else {
-      hipLaunchKernelGGL(
-          HIP_KERNEL_NAME(hip_gated_rms_norm_kernel<float, false>), grid,
-          block, 0, hip_stream, x, s, z, y, outer, norm_size, epsilon);
-    }
+    launch_gated_block<float, float, float, float>(
+        hip_stream, grid, block, silu, input, scale, gate, output, outer,
+        norm_size, epsilon);
   } else {
     fprintf(stderr,
             "[custom_kernels] hip_gated_rms_norm: unsupported dtype=%d\n",
@@ -607,6 +689,55 @@ extern "C" int hip_gated_rms_norm(void *stream, const void *input,
     fprintf(stderr, "[custom_kernels] hip_gated_rms_norm launch failed: %s\n",
             hipGetErrorString(err));
   }
+  return static_cast<int>(err);
+}
+
+extern "C" int hip_gated_rms_norm_mixed(void *stream, const void *input,
+                                        const void *scale, const void *gate,
+                                        void *output, int64_t outer,
+                                        int64_t norm_size, int activation,
+                                        float epsilon, int input_dtype,
+                                        int scale_dtype, int gate_dtype,
+                                        int output_dtype) {
+  if (input_dtype == scale_dtype && input_dtype == gate_dtype &&
+      input_dtype == output_dtype)
+    return hip_gated_rms_norm(stream, input, scale, gate, output, outer,
+                              norm_size, activation, epsilon, input_dtype);
+  if (outer <= 0 || norm_size <= 0)
+    return 0;
+  int block_size = 32;
+  while (block_size < norm_size && block_size < kRmsNormBlockSize)
+    block_size *= 2;
+  hipStream_t hip_stream = static_cast<hipStream_t>(stream);
+  (void)hipGetLastError();
+  bool supported = false;
+  rms_with_elem(input_dtype, [&](auto ti) {
+    rms_with_elem(scale_dtype, [&](auto ts) {
+      rms_with_elem(gate_dtype, [&](auto tg) {
+        supported = rms_with_elem(output_dtype, [&](auto to) {
+          launch_gated_block<typename decltype(ti)::type,
+                             typename decltype(ts)::type,
+                             typename decltype(tg)::type,
+                             typename decltype(to)::type>(
+              hip_stream, dim3(static_cast<unsigned int>(outer)),
+              dim3(block_size), activation == 1, input, scale, gate, output,
+              outer, norm_size, epsilon);
+        });
+      });
+    });
+  });
+  if (!supported) {
+    fprintf(stderr,
+            "[custom_kernels] hip_gated_rms_norm_mixed: unsupported dtypes "
+            "in/scale/gate/out=%d/%d/%d/%d\n",
+            input_dtype, scale_dtype, gate_dtype, output_dtype);
+    return -1;
+  }
+  hipError_t err = hipGetLastError();
+  if (err != hipSuccess)
+    fprintf(stderr,
+            "[custom_kernels] hip_gated_rms_norm_mixed launch failed: %s\n",
+            hipGetErrorString(err));
   return static_cast<int>(err);
 }
 

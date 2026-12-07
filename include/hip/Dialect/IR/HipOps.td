@@ -278,6 +278,53 @@ def Hip_PackedViewOp : Hip_Op<"packed_view", [
   let hasVerifier = 1;
 }
 
+def Hip_IsContiguousOp : Hip_Op<"is_contiguous", [Pure]> {
+  let summary = "Whether a memref is packed row-major at runtime";
+  let description = [{
+    Returns true when the runtime descriptor of `source` addresses a dense
+    row-major block: every dimension whose extent is not 1 has the stride
+    implied by the inner extents, and the first element is aligned to
+    `alignment` bytes. A dimension of extent 1 constrains nothing, so a slice
+    that is strided in general can be contiguous for particular extents.
+
+    Example:
+    ```mlir
+    %dense = hip.is_contiguous %slice {alignment = 16 : i64}
+        : memref<?x?x2048xf16, strided<[?, 6144, 1], offset: 2048>>
+    ```
+  }];
+  let arguments = (ins AnyMemRef:$source, I64Attr:$alignment);
+  let results = (outs I1:$result);
+  let assemblyFormat = "$source attr-dict `:` type($source)";
+  let hasVerifier = 1;
+}
+
+def Hip_ContiguousAliasOp : Hip_Op<"contiguous_alias", [
+    Pure,
+    DeclareOpInterfaceMethods<ViewLikeOpInterface, ["getViewSource"]>
+  ]> {
+  let summary = "Identity-layout alias of a memref that is dense at runtime";
+  let description = [{
+    Names `source`'s elements through an identity-layout memref of the same
+    shape whose aligned pointer is `source`'s first element. The alias only
+    addresses the same elements when `hip.is_contiguous` holds for `source`;
+    otherwise it must not be read.
+
+    Example:
+    ```mlir
+    %alias = hip.contiguous_alias %slice
+        : memref<?x2048xf16, strided<[6144, 1], offset: ?>>
+          to memref<?x2048xf16>
+    ```
+  }];
+  let arguments = (ins AnyMemRef:$source);
+  let results = (outs AnyMemRef:$result);
+  let assemblyFormat = [{
+    $source attr-dict `:` type($source) `to` type($result)
+  }];
+  let hasVerifier = 1;
+}
+
 def Hip_AllocOutputOp : Hip_Op<"alloc_output",
     [DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
   let summary = "Obtain a graph-output buffer from the EP output allocator";
@@ -900,6 +947,63 @@ def Hip_MatmulOp : Hip_DpsOp_WithInfer<"matmul", "Output", [OpStateOpInterface]>
   let hasVerifier = 1;
 }
 
+def Hip_MatmulGroupOp : Hip_DpsOp_AutoReify<"matmul_group",
+                                     /*traits=*/[AttrSizedOperandSegments,
+                                                 OpStateOpInterface]> {
+  let summary = "fp16 projections that read the same activation";
+  let description = [{
+    Formed by fusion from 1-4 hip.matmul ops that share `A` [..., M, K]
+    (fp16, no transposes) and each multiply it by a rank-2 fp16 weight
+    `weights[i]` [K, N_i].
+
+    `epilogue` selects how the projections are written:
+      0 (concat):   outputs[i] = A @ weights[i], one output per weight.
+      1 (silu_mul): two weights with equal N and a single output,
+                    outputs[0] = hip.swiglu(A @ weights[0], A @ weights[1]),
+                    each product rounded to fp16 first.
+
+    For a single activation row the runtime computes every projection in one
+    launch with the arithmetic of the single-row hip.matmul path; other
+    shapes run each projection as hip.matmul does.
+
+    Example:
+    ```mlir
+    hip.matmul_group(%ctx) ins(%A : memref<1x1x1024xf16, 1>)
+        weights(%Wq, %Wz : memref<1024x6144xf16, 1>, memref<1024x2048xf16, 1>)
+        outs(%q, %z : memref<1x1x6144xf16, 1>, memref<1x1x2048xf16, 1>)
+        {epilogue = 0}
+    ```
+  }];
+
+  let arguments = (ins
+    Hip_ContextType:$ctx,
+    Hip_TensorOrMemRef:$A,                  // activation [..., M, K]
+    Variadic<Hip_TensorOrMemRef>:$weights,  // [K, N_i]
+    Variadic<Hip_TensorOrMemRef>:$outputs,  // [..., M, N_i] (silu_mul: one)
+    DefaultValuedAttr<I64Attr, "0">:$epilogue // 0=concat, 1=silu_mul
+  );
+
+  let assemblyFormat = [{
+    `(` $ctx `)` `ins` `(` $A `:` type($A) `)`
+    `weights` `(` $weights `:` type($weights) `)`
+    `outs` `(` $outputs `:` type($outputs) `)`
+    attr-dict (`:` type($result_tensors)^)?
+  }];
+  let hasVerifier = 1;
+
+  // Shares hip.matmul's per-session state: the per-projection path goes
+  // through the same entry point, whose algo table is keyed by shape.
+  let extraClassDeclaration = [{
+    ::mlir::Value generateOpStateInit(::mlir::OpBuilder &builder,
+                                      ::mlir::Location loc,
+                                      ::mlir::Value statePtr, int32_t slot) {
+      return ::mlir::hip::emitOpStateConstruct(
+          builder, loc, statePtr, slot, "hipdnn_ep_op_state_construct_matmul",
+          {});
+    }
+  }];
+}
+
 //===----------------------------------------------------------------------===//
 // Quantized Operations
 //===----------------------------------------------------------------------===//
@@ -1465,6 +1569,10 @@ def Hip_RmsNormOp : Hip_DpsOp_WithInfer<"rms_norm", "Output"> {
 
     Formula: output = input / sqrt(mean(input^2) + epsilon) * scale
 
+    Math is FP32. Input, scale and output may each be f16 or f32 (the
+    hip-fold-layer-norm cast folds produce such mixes); the result is rounded
+    to the output element type once.
+
     Uses destination-passing style: output buffer is provided as argument.
 
     Example:
@@ -1741,8 +1849,8 @@ def Hip_GatedRmsNormOp : Hip_DpsOp_AutoReifyInfer<"gated_rms_norm"> {
     `scale` is 1-D of length C. The input's last dimension is a multiple of
     C and every C consecutive elements form one normalized group. `gate` has
     the input's shape. `activation` is `silu` (act(z) = z * sigmoid(z)) or
-    `sigmoid`. Math is FP32 and the result is rounded to the element type
-    once.
+    `sigmoid`. Math is FP32 and the result is rounded to the output element
+    type once. Input, scale, gate and output may each be f16 or f32.
 
     Example:
     ```mlir
@@ -2067,6 +2175,12 @@ def Hip_SkipRmsNormOp :
     (prefill, where the consumer quantizes per projection) they are
     allocated but neither written nor read.
 
+    The adds run in fp32. Without `round_sum` the fp32 sum is normalized, as
+    ORT's SkipSimplifiedLayerNormalization does. With `round_sum` it is first
+    rounded to the sum's element type, which is what hip-fold-layer-norm sets
+    when it folds a separate hip.add into the norm. `round_sum` excludes
+    quant_outputs.
+
     Uses destination-passing style: output buffers are provided as arguments.
 
     Example (without bias, 1 output):
@@ -2109,7 +2223,8 @@ def Hip_SkipRmsNormOp :
 
     // Attributes
     F32Attr:$epsilon,
-    DefaultValuedAttr<I64Attr, "0">:$quant_block_size
+    DefaultValuedAttr<I64Attr, "0">:$quant_block_size,
+    UnitAttr:$round_sum
   );
 
   let assemblyFormat = [{
@@ -5253,6 +5368,16 @@ def Hip_LinearAttentionOp : Hip_DpsOp_AutoReify<"linear_attention", [AttrSizedOp
       output        (required, T) - [B, T, max(H_q, H_kv) * d_v]
       present_state (required, S) - [B, H_kv, d_k, d_v]
 
+    Gate prologue (optional, folded from the elementwise ops that usually
+    produce decay and beta):
+      decay_bias, decay_scale - [H_kv] f32, present together. decay is then
+        the raw per-head projection [B, T, H_kv] in the per-token element
+        type, and the log-decay is
+        g = decay_scale[h] * softplus(f32(decay) + decay_bias[h]).
+        Requires an f32 state.
+      beta_sigmoid - beta is the raw projection; the op reads
+        sigmoid(beta) rounded to beta's element type.
+
     Example:
     ```mlir
     hip.linear_attention(%ctx)
@@ -5281,6 +5406,8 @@ def Hip_LinearAttentionOp : Hip_DpsOp_AutoReify<"linear_attention", [AttrSizedOp
     Optional<Hip_TensorOrMemRef>:$past_state,
     Optional<Hip_TensorOrMemRef>:$decay,
     Optional<Hip_TensorOrMemRef>:$beta,
+    Optional<Hip_TensorOrMemRef>:$decay_bias,
+    Optional<Hip_TensorOrMemRef>:$decay_scale,
 
     // DPS output buffers
     Hip_TensorOrMemRef:$output,
@@ -5293,7 +5420,8 @@ def Hip_LinearAttentionOp : Hip_DpsOp_AutoReify<"linear_attention", [AttrSizedOp
     // Optional attributes (with defaults)
     DefaultValuedAttr<F32Attr, "0.0">:$scale,
     DefaultValuedAttr<I64Attr, "0">:$chunk_size,
-    DefaultValuedAttr<StrAttr, "\"gated_delta\"">:$update_rule
+    DefaultValuedAttr<StrAttr, "\"gated_delta\"">:$update_rule,
+    UnitAttr:$beta_sigmoid
   );
 
   let assemblyFormat = [{
@@ -5304,10 +5432,13 @@ def Hip_LinearAttentionOp : Hip_DpsOp_AutoReify<"linear_attention", [AttrSizedOp
     (`past_state` `(` $past_state^ `:` type($past_state) `)`)?
     (`decay` `(` $decay^ `:` type($decay) `)`)?
     (`beta` `(` $beta^ `:` type($beta) `)`)?
+    (`decay_bias` `(` $decay_bias^ `:` type($decay_bias) `)`)?
+    (`decay_scale` `(` $decay_scale^ `:` type($decay_scale) `)`)?
     `outs` `(` $output `,` $present_state `:`
               type($output) `,` type($present_state) `)`
     attr-dict (`:` type($result_tensors)^)?
   }];
+  let hasVerifier = 1;
 }
 
 def Hip_GatedDeltaNetOp : Hip_DpsOp_AutoReify<"gated_delta_net"> {

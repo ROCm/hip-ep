@@ -2463,6 +2463,22 @@ HIP_KERNEL_API int hip_rms_norm(
     float epsilon,
     int hip_dtype);
 
+/* hip_rms_norm with a dtype per tensor (each FLOAT16 or FLOAT32), e.g. an
+ * fp16 input normalized with an fp32 scale into fp16. Same FP32 math, one
+ * rounding to the output type. Uniform dtypes take hip_rms_norm. */
+HIP_KERNEL_API int hip_rms_norm_mixed(
+    void* stream,
+    const void* input,
+    const void* scale,
+    void* output,
+    int64_t outer,
+    int64_t norm_size,
+    int64_t scale_rows,
+    float epsilon,
+    int input_dtype,
+    int scale_dtype,
+    int output_dtype);
+
 /* =========================================================================
  * Gated RMS Normalization (com.microsoft GatedRMSNorm)
  * =========================================================================
@@ -2484,6 +2500,23 @@ HIP_KERNEL_API int hip_gated_rms_norm(
     int activation,
     float epsilon,
     int hip_dtype);
+
+/* hip_gated_rms_norm with a dtype per tensor (each FLOAT16 or FLOAT32).
+ * Uniform dtypes take hip_gated_rms_norm. */
+HIP_KERNEL_API int hip_gated_rms_norm_mixed(
+    void* stream,
+    const void* input,
+    const void* scale,
+    const void* gate,
+    void* output,
+    int64_t outer,
+    int64_t norm_size,
+    int activation,
+    float epsilon,
+    int input_dtype,
+    int scale_dtype,
+    int gate_dtype,
+    int output_dtype);
 
 /* =========================================================================
  * Engram gate (com.microsoft EngramGate)
@@ -2636,11 +2669,17 @@ HIP_KERNEL_API int hip_skip_rms_norm(
     int hip_dtype);
 
 /* hip_skip_rms_norm with a dtype per tensor (bias shares skip's). Besides the
- * all-equal case, which forwards to hip_skip_rms_norm, the supported
- * combination is input FLOAT32, skip FLOAT16, gamma FLOAT16, output FLOAT16,
- * sum FLOAT32: an fp32 residual stream in an fp16 model, with the Casts on
- * skip, gamma and output folded in. Pass sum_dtype = input_dtype when
- * input_skip_bias_sum is null. Returns -1 for any other combination. */
+ * all-equal case, which forwards to hip_skip_rms_norm unless round_sum is
+ * set, the supported combinations are
+ *   - input FLOAT32, skip/gamma/output FLOAT16, sum FLOAT32: an fp32 residual
+ *     stream in an fp16 model, with the Casts on skip, gamma and output
+ *     folded in;
+ *   - input/skip/output/sum FLOAT16, gamma FLOAT32: an fp16 residual stream
+ *     normalized with an fp32 scale.
+ * Pass sum_dtype = input_dtype when input_skip_bias_sum is null. A non-zero
+ * round_sum rounds the sum to sum_dtype before the norm reads it, which is
+ * what a separate Add followed by an RMS norm computes. Returns -1 for any
+ * other combination. */
 HIP_KERNEL_API int hip_skip_rms_norm_mixed(
     void* stream,
     const void* input,
@@ -2656,7 +2695,8 @@ HIP_KERNEL_API int hip_skip_rms_norm_mixed(
     int skip_dtype,
     int gamma_dtype,
     int output_dtype,
-    int sum_dtype);
+    int sum_dtype,
+    int round_sum);
 
 /**
  * Shapes for which hip_skip_rms_norm_quant writes its quantized copy: one
@@ -4053,6 +4093,39 @@ HIP_KERNEL_API int hip_linear_attention_burst(
     int64_t beta_per_head,
     int64_t type);
 
+// hip_linear_attention_burst with query/key/value/beta/output typed io_type
+// and decay/past_state/state typed state_type. Mixed pairs require an fp32
+// state with an fp16 or bf16 io_type; others return 1.
+HIP_KERNEL_API int hip_linear_attention_burst_mixed(
+    void* stream, const void* query, const void* key, const void* value,
+    const void* decay, const void* beta, const void* past_state, void* state,
+    void* output, int64_t B, int64_t seq_len, int64_t Hq, int64_t Hkv,
+    int64_t Nk, int64_t dk, int64_t dv, float scale, int64_t update_rule,
+    int64_t decay_per_key_dim, int64_t beta_per_head, int64_t io_type,
+    int64_t state_type);
+
+// hip_linear_attention_burst_mixed with the gate prologue of
+// wrap_linear_attention_gated: a non-null decay_scale makes decay a per-head
+// io_type projection, beta_sigmoid applies a sigmoid to beta. Returns 1 when
+// the configuration is unsupported.
+HIP_KERNEL_API int hip_linear_attention_burst_gated(
+    void* stream, const void* query, const void* key, const void* value,
+    const void* decay, const void* beta, const void* past_state, void* state,
+    void* output, int64_t B, int64_t seq_len, int64_t Hq, int64_t Hkv,
+    int64_t Nk, int64_t dk, int64_t dv, float scale, int64_t update_rule,
+    int64_t decay_per_key_dim, int64_t beta_per_head, int64_t io_type,
+    int64_t state_type, const float* decay_bias, const float* decay_scale,
+    int64_t beta_sigmoid);
+
+// Materializes the gate prologue for the non-burst paths:
+//   g_out[n]    = decay_scale[n % Hkv] * softplus(decay[n] + decay_bias[n % Hkv])
+//   beta_out[m] = sigmoid(beta[m]) rounded to io_type
+// for n < n_decay and m < n_beta (either count may be 0).
+HIP_KERNEL_API int hip_linear_attention_gate_prep(
+    void* stream, const void* decay, const float* decay_bias,
+    const float* decay_scale, float* g_out, int64_t n_decay, int64_t Hkv,
+    const void* beta, void* beta_out, int64_t n_beta, int64_t io_type);
+
 // Chunked-parallel gated/gated-delta prefill kernel (windowed launches,
 // processes the whole sequence). Returns >0 (=1) when it declines (caller must
 // fall back to the per-token decode loop); 0 on success; <0 on launch error.
@@ -4588,10 +4661,22 @@ HIP_KERNEL_API int hip_conv_transpose(
     int64_t group);
 
 // fp16 GEMV out[N] = a[K] . B[K, N] with B row-major (N contiguous), fp32
-// accumulation. For narrow decode MatMuls such as an MoE router (N=128).
+// accumulation. For single-row decode MatMuls, from MoE routers (N=128) to
+// dense projections.
 // N must be a multiple of 8 and B 16-byte aligned; returns -1 otherwise.
 HIP_KERNEL_API int hip_gemv_f16_kn(void* stream, const void* a, const void* B,
                                    void* out, int64_t K, int64_t N);
+
+// hip_gemv_f16_kn for 1-4 weights B[i] [K, N[i]] sharing `a`, in one launch;
+// out[i] is bit-identical to hip_gemv_f16_kn(a, B[i]). silu != 0 takes two
+// weights of equal N and writes out[0] = swiglu(a . B[0], a . B[1]) with fp16
+// products and hip_swiglu's plain fp16 arithmetic. Returns 1 when a segment
+// is unsupported (caller falls back), -1 on launch failure.
+HIP_KERNEL_API int hip_gemv_f16_kn_group(void* stream, const void* a,
+                                         int64_t K, int64_t nseg,
+                                         const void* const* B,
+                                         void* const* out, const int64_t* N,
+                                         int64_t silu);
 
 /* =========================================================================
  * WMMA GEMM (Small-M Matrix Multiply via Wave Matrix Multiply-Accumulate)

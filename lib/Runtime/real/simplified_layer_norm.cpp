@@ -27,6 +27,54 @@
 
 #include <cstdio>
 
+static int floatDtypeForSize(int64_t element_size_bytes) {
+  if (element_size_bytes == 2)
+    return HIP_DTYPE_FLOAT16;
+  if (element_size_bytes == 4)
+    return HIP_DTYPE_FLOAT32;
+  return -1;
+}
+
+// Checks that `scale` row-tiles onto `input` in norm_num_elements-wide rows.
+static bool rmsNormShapeOk(const char *who, int64_t input_num_elements,
+                           int64_t scale_num_elements,
+                           int64_t norm_num_elements) {
+  if (scale_num_elements <= 0 || norm_num_elements <= 0) {
+    fprintf(stderr, "%s: scale_num_elements=%lld norm_num_elements=%lld\n", who,
+            (long long)scale_num_elements, (long long)norm_num_elements);
+    return false;
+  }
+
+  // ONNX reduces over the axes `axis` selects and only then multiplies by
+  // scale, so scale may span whole rows instead of widening the reduction.
+  // Row tiling covers every scale whose shape is a suffix of the input's; a
+  // scale carrying an interior broadcast dim (e.g. [G, 1] against [N, G, D])
+  // cannot be expressed that way, so refuse it rather than pair rows with the
+  // wrong gains.
+  if (scale_num_elements % norm_num_elements != 0) {
+    fprintf(stderr,
+            "%s: scale_num_elements=%lld is not a multiple of the "
+            "normalized width %lld; a scale that broadcasts along the reduced "
+            "axes is unsupported\n",
+            who, (long long)scale_num_elements, (long long)norm_num_elements);
+    return false;
+  }
+
+  // ONNX only broadcasts Scale onto X, never the reverse. For that
+  // unidirectional broadcast, |X| must be a multiple of |Scale|. Together
+  // with the check above this also implies |X| is a multiple of the
+  // normalized width, so the integer row split does not truncate.
+  if (input_num_elements % scale_num_elements != 0) {
+    fprintf(stderr,
+            "%s: input_num_elements=%lld is not a multiple of "
+            "scale_num_elements=%lld; Scale is not unidirectional-"
+            "broadcastable onto X under row-tiled packing\n",
+            who, (long long)input_num_elements, (long long)scale_num_elements);
+    return false;
+  }
+  return true;
+}
+
 int wrap_rms_norm(RuntimeState *state, void *input, void *scale, void *output,
                   int64_t input_num_elements, int64_t scale_num_elements,
                   int64_t norm_num_elements, int64_t element_size_bytes,
@@ -54,47 +102,12 @@ int wrap_rms_norm(RuntimeState *state, void *input, void *scale, void *output,
     fprintf(stderr, "Invalid arguments to wrap_rms_norm\n");
     return -1;
   }
-  if (scale_num_elements <= 0 || norm_num_elements <= 0) {
-    fprintf(stderr,
-            "wrap_rms_norm: scale_num_elements=%lld norm_num_elements=%lld\n",
-            (long long)scale_num_elements, (long long)norm_num_elements);
+  if (!rmsNormShapeOk("wrap_rms_norm", input_num_elements, scale_num_elements,
+                      norm_num_elements))
     return -1;
-  }
 
-  // ONNX reduces over the axes `axis` selects and only then multiplies by
-  // scale, so scale may span whole rows instead of widening the reduction.
-  // Row tiling covers every scale whose shape is a suffix of the input's; a
-  // scale carrying an interior broadcast dim (e.g. [G, 1] against [N, G, D])
-  // cannot be expressed that way, so refuse it rather than pair rows with the
-  // wrong gains.
-  if (scale_num_elements % norm_num_elements != 0) {
-    fprintf(stderr,
-            "wrap_rms_norm: scale_num_elements=%lld is not a multiple of the "
-            "normalized width %lld; a scale that broadcasts along the reduced "
-            "axes is unsupported\n",
-            (long long)scale_num_elements, (long long)norm_num_elements);
-    return -1;
-  }
-
-  // ONNX only broadcasts Scale onto X, never the reverse. For that
-  // unidirectional broadcast, |X| must be a multiple of |Scale|. Together
-  // with the check above this also implies |X| is a multiple of the
-  // normalized width, so the integer row split below does not truncate.
-  if (input_num_elements % scale_num_elements != 0) {
-    fprintf(stderr,
-            "wrap_rms_norm: input_num_elements=%lld is not a multiple of "
-            "scale_num_elements=%lld; Scale is not unidirectional-"
-            "broadcastable onto X under row-tiled packing\n",
-            (long long)input_num_elements, (long long)scale_num_elements);
-    return -1;
-  }
-
-  int hip_dtype;
-  if (element_size_bytes == 2)
-    hip_dtype = HIP_DTYPE_FLOAT16;
-  else if (element_size_bytes == 4)
-    hip_dtype = HIP_DTYPE_FLOAT32;
-  else {
+  const int hip_dtype = floatDtypeForSize(element_size_bytes);
+  if (hip_dtype < 0) {
     fprintf(stderr,
             "wrap_rms_norm: unsupported element_size %lld "
             "(supported: 2=fp16, 4=fp32)\n",
@@ -116,6 +129,48 @@ int wrap_rms_norm(RuntimeState *state, void *input, void *scale, void *output,
 
   return hip_rms_norm(hipdnn_ep_state_get_stream(state), input, scale, output,
                       num_rows, norm_size, scale_rows, epsilon, hip_dtype);
+}
+
+int wrap_rms_norm_mixed(RuntimeState *state, void *input, void *scale,
+                        void *output, int64_t input_num_elements,
+                        int64_t scale_num_elements, int64_t norm_num_elements,
+                        int64_t input_element_size, int64_t scale_element_size,
+                        int64_t output_element_size, float epsilon) {
+  OP_PROFILE(
+      "layernorm",
+      [&] {
+        char b[64];
+        snprintf(b, sizeof(b), "%lldx%lld,mixed",
+                 (long long)(norm_num_elements > 0
+                                 ? input_num_elements / norm_num_elements
+                                 : 0),
+                 (long long)norm_num_elements);
+        return std::string(b);
+      },
+      state);
+
+  if (!state || !input || !scale || !output) {
+    fprintf(stderr, "Invalid arguments to wrap_rms_norm_mixed\n");
+    return -1;
+  }
+  if (!rmsNormShapeOk("wrap_rms_norm_mixed", input_num_elements,
+                      scale_num_elements, norm_num_elements))
+    return -1;
+  const int in_dt = floatDtypeForSize(input_element_size);
+  const int scale_dt = floatDtypeForSize(scale_element_size);
+  const int out_dt = floatDtypeForSize(output_element_size);
+  if (in_dt < 0 || scale_dt < 0 || out_dt < 0) {
+    fprintf(stderr,
+            "wrap_rms_norm_mixed: unsupported element sizes in/scale/out="
+            "%lld/%lld/%lld\n",
+            (long long)input_element_size, (long long)scale_element_size,
+            (long long)output_element_size);
+    return -1;
+  }
+  return hip_rms_norm_mixed(
+      hipdnn_ep_state_get_stream(state), input, scale, output,
+      input_num_elements / norm_num_elements, norm_num_elements,
+      scale_num_elements / norm_num_elements, epsilon, in_dt, scale_dt, out_dt);
 }
 
 int wrap_gated_rms_norm(RuntimeState *state, void *input, void *scale,
@@ -170,6 +225,52 @@ int wrap_gated_rms_norm(RuntimeState *state, void *input, void *scale,
   return hip_gated_rms_norm(hipdnn_ep_state_get_stream(state), input, scale,
                             gate, output, num_rows, norm_size,
                             static_cast<int>(activation), epsilon, hip_dtype);
+}
+
+int wrap_gated_rms_norm_mixed(
+    RuntimeState *state, void *input, void *scale, void *gate, void *output,
+    int64_t input_num_elements, int64_t norm_size, int64_t input_element_size,
+    int64_t scale_element_size, int64_t gate_element_size,
+    int64_t output_element_size, int64_t activation, float epsilon) {
+  OP_PROFILE(
+      "layernorm",
+      [&] {
+        char b[64];
+        snprintf(
+            b, sizeof(b), "gated %lldx%lld,mixed",
+            (long long)(norm_size > 0 ? input_num_elements / norm_size : 0),
+            (long long)norm_size);
+        return std::string(b);
+      },
+      state);
+
+  if (!state || !input || !scale || !gate || !output) {
+    fprintf(stderr, "Invalid arguments to wrap_gated_rms_norm_mixed\n");
+    return -1;
+  }
+  if (norm_size <= 0 || input_num_elements % norm_size != 0) {
+    fprintf(stderr,
+            "wrap_gated_rms_norm_mixed: input_num_elements=%lld is not a "
+            "multiple of norm_size=%lld\n",
+            (long long)input_num_elements, (long long)norm_size);
+    return -1;
+  }
+  const int in_dt = floatDtypeForSize(input_element_size);
+  const int scale_dt = floatDtypeForSize(scale_element_size);
+  const int gate_dt = floatDtypeForSize(gate_element_size);
+  const int out_dt = floatDtypeForSize(output_element_size);
+  if (in_dt < 0 || scale_dt < 0 || gate_dt < 0 || out_dt < 0) {
+    fprintf(stderr,
+            "wrap_gated_rms_norm_mixed: unsupported element sizes "
+            "in/scale/gate/out=%lld/%lld/%lld/%lld\n",
+            (long long)input_element_size, (long long)scale_element_size,
+            (long long)gate_element_size, (long long)output_element_size);
+    return -1;
+  }
+  return hip_gated_rms_norm_mixed(
+      hipdnn_ep_state_get_stream(state), input, scale, gate, output,
+      input_num_elements / norm_size, norm_size, static_cast<int>(activation),
+      epsilon, in_dt, scale_dt, gate_dt, out_dt);
 }
 
 int wrap_engram_gate(RuntimeState *state, void *key, void *query, void *value,

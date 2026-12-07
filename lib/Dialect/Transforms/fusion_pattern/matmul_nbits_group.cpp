@@ -403,7 +403,8 @@ struct MatMulNBitsGroupReadsNormQuant final
     mlir::Operation *op = result.getOwner();
     unsigned idx = result.getResultNumber();
     if (auto norm = mlir::dyn_cast<mlir::hip::SkipRmsNormOp>(op))
-      return norm.getQuantOutputs().empty() && idx == 0 && allF16(norm)
+      return norm.getQuantOutputs().empty() && !norm.getRoundSum() &&
+                     idx == 0 && allF16(norm)
                  ? op
                  : nullptr;
     if (auto pre = mlir::dyn_cast<mlir::hip::HyperConnectionPreMixOp>(op))

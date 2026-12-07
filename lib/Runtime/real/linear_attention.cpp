@@ -6,6 +6,7 @@
 #include "../debug_log.h"
 #include "../hipdnn_ep_runtime.h"
 #include "../op_profile.h"
+#include "../runtime_state_internal.h"
 #include "error_check_macros.h"
 #include "hip_custom_kernels.h"
 #include "runtime_types.h"
@@ -305,4 +306,177 @@ extern "C" int wrap_linear_attention(
 cleanup:
   RUNTIME_DEBUG_LOG("[linear_attention] exit result=%d\n", result);
   return result;
+}
+
+extern "C" int wrap_linear_attention_mixed(
+    RuntimeState *state, const void *query, const void *key, const void *value,
+    const void *past_state, const void *decay, const void *beta, void *output,
+    void *present_state, int64_t Hq, int64_t Hkv, int64_t Nk,
+    int64_t decay_per_key_dim, int64_t beta_per_head, float scale,
+    int64_t chunk_size, int64_t update_rule, int64_t B, int64_t seq_len,
+    int64_t dk, int64_t dv, int64_t io_type, int64_t state_type) {
+  if (io_type == state_type)
+    return wrap_linear_attention(
+        state, query, key, value, past_state, decay, beta, output,
+        present_state, Hq, Hkv, Nk, decay_per_key_dim, beta_per_head, scale,
+        chunk_size, update_rule, B, seq_len, dk, dv, state_type);
+
+  const int64_t io_size = hipdnn_ep_datatype_size(io_type);
+  const int64_t state_size = hipdnn_ep_datatype_size(state_type);
+  if (io_size <= 0 || state_size <= 0) {
+    fprintf(stderr,
+            "[linear_attention] ERROR: unsupported mixed types io=%lld "
+            "state=%lld\n",
+            (long long)io_type, (long long)state_type);
+    return -1;
+  }
+
+  if (seq_len <= hipdnn_ep_la_burst_max_tokens()) {
+    float burst_scale = scale;
+    if (burst_scale == 0.0f && dk > 0)
+      burst_scale = 1.0f / sqrtf((float)dk);
+    const int rc = hip_linear_attention_burst_mixed(
+        hipdnn_ep_state_get_stream(state), query, key, value, decay, beta,
+        past_state, present_state, output, B, seq_len, Hq, Hkv, Nk, dk, dv,
+        burst_scale, update_rule, decay_per_key_dim, beta_per_head, io_type,
+        state_type);
+    if (rc <= 0) {
+      if (rc < 0)
+        fprintf(stderr,
+                "[linear_attention] ERROR: mixed burst kernel failed (%d)\n",
+                rc);
+      return rc;
+    }
+  }
+
+  // The other paths take one element type: widen the per-token tensors to
+  // the state type, run them, and narrow the output.
+  const int64_t Hout = Hq >= Hkv ? Hq : Hkv;
+  const int64_t tokens = B * seq_len;
+  const int64_t counts[] = {
+      tokens * Hq * dk, tokens * Nk * dk, tokens * Hkv * dv,
+      beta ? tokens * (beta_per_head ? Hkv : 1) : 0, tokens * Hout * dv};
+  size_t offsets[5];
+  size_t needed = 0;
+  for (int i = 0; i < 5; ++i) {
+    offsets[i] = needed;
+    needed +=
+        (static_cast<size_t>(counts[i] * state_size) + 255) & ~size_t(255);
+  }
+  if (state->la_mixed_scratch_size < needed) {
+    if (state->la_mixed_scratch) {
+      if (hipdnn_ep_state_device_free(state, state->la_mixed_scratch) !=
+          hipSuccess)
+        return -1;
+      state->la_mixed_scratch = nullptr;
+      state->la_mixed_scratch_size = 0;
+    }
+    if (hipdnn_ep_state_device_alloc(state, &state->la_mixed_scratch, needed) !=
+        hipSuccess) {
+      fprintf(stderr,
+              "[linear_attention] ERROR: mixed scratch alloc failed (%zu "
+              "bytes)\n",
+              needed);
+      return -1;
+    }
+    state->la_mixed_scratch_size = needed;
+  }
+  void *wide[5];
+  for (int i = 0; i < 5; ++i)
+    wide[i] = counts[i] > 0
+                  ? static_cast<char *>(state->la_mixed_scratch) + offsets[i]
+                  : nullptr;
+
+  const void *io_in[] = {query, key, value, beta};
+  for (int i = 0; i < 4; ++i) {
+    if (wide[i] && wrap_cast(state, const_cast<void *>(io_in[i]), wide[i],
+                             counts[i], io_type, state_type) != 0)
+      return -1;
+  }
+  if (wrap_linear_attention(state, wide[0], wide[1], wide[2], past_state, decay,
+                            wide[3], wide[4], present_state, Hq, Hkv, Nk,
+                            decay_per_key_dim, beta_per_head, scale, chunk_size,
+                            update_rule, B, seq_len, dk, dv, state_type) != 0)
+    return -1;
+  return wrap_cast(state, wide[4], output, counts[4], state_type, io_type);
+}
+
+extern "C" int wrap_linear_attention_gated(
+    RuntimeState *state, const void *query, const void *key, const void *value,
+    const void *past_state, const void *decay, const void *beta, void *output,
+    void *present_state, int64_t Hq, int64_t Hkv, int64_t Nk,
+    int64_t decay_per_key_dim, int64_t beta_per_head, float scale,
+    int64_t chunk_size, int64_t update_rule, int64_t B, int64_t seq_len,
+    int64_t dk, int64_t dv, int64_t io_type, int64_t state_type,
+    const float *decay_bias, const float *decay_scale, int64_t beta_sigmoid) {
+  const bool gated_decay = decay && decay_scale;
+  if (gated_decay && (!decay_bias || state_type != HIPDNN_EP_DATATYPE_FLOAT ||
+                      decay_per_key_dim)) {
+    fprintf(stderr, "[linear_attention] ERROR: gated decay needs a per-head "
+                    "decay, decay_bias and an fp32 state\n");
+    return -1;
+  }
+  const bool sigmoid_beta = beta && beta_sigmoid;
+
+  if (seq_len <= hipdnn_ep_la_burst_max_tokens()) {
+    float burst_scale = scale;
+    if (burst_scale == 0.0f && dk > 0)
+      burst_scale = 1.0f / sqrtf((float)dk);
+    const int rc = hip_linear_attention_burst_gated(
+        hipdnn_ep_state_get_stream(state), query, key, value, decay, beta,
+        past_state, present_state, output, B, seq_len, Hq, Hkv, Nk, dk, dv,
+        burst_scale, update_rule, decay_per_key_dim, beta_per_head, io_type,
+        state_type, gated_decay ? decay_bias : nullptr,
+        gated_decay ? decay_scale : nullptr, sigmoid_beta ? 1 : 0);
+    if (rc <= 0) {
+      if (rc < 0)
+        fprintf(stderr,
+                "[linear_attention] ERROR: gated burst kernel failed (%d)\n",
+                rc);
+      return rc;
+    }
+  }
+
+  // The other paths read plain decay and beta: materialize them first.
+  const int64_t io_size = hipdnn_ep_datatype_size(io_type);
+  if (io_size <= 0)
+    return -1;
+  const int64_t tokens = B * seq_len;
+  const int64_t n_decay = gated_decay ? tokens * Hkv : 0;
+  const int64_t n_beta = sigmoid_beta ? tokens * (beta_per_head ? Hkv : 1) : 0;
+  const size_t decay_bytes =
+      (static_cast<size_t>(n_decay) * sizeof(float) + 255) & ~size_t(255);
+  const size_t needed = decay_bytes + static_cast<size_t>(n_beta * io_size);
+  if (needed > 0 && state->la_gate_scratch_size < needed) {
+    if (state->la_gate_scratch) {
+      if (hipdnn_ep_state_device_free(state, state->la_gate_scratch) !=
+          hipSuccess)
+        return -1;
+      state->la_gate_scratch = nullptr;
+      state->la_gate_scratch_size = 0;
+    }
+    if (hipdnn_ep_state_device_alloc(state, &state->la_gate_scratch, needed) !=
+        hipSuccess) {
+      fprintf(stderr,
+              "[linear_attention] ERROR: gate scratch alloc failed (%zu "
+              "bytes)\n",
+              needed);
+      return -1;
+    }
+    state->la_gate_scratch_size = needed;
+  }
+  float *g_out =
+      n_decay > 0 ? static_cast<float *>(state->la_gate_scratch) : nullptr;
+  void *beta_out =
+      n_beta > 0 ? static_cast<char *>(state->la_gate_scratch) + decay_bytes
+                 : nullptr;
+  if (hip_linear_attention_gate_prep(hipdnn_ep_state_get_stream(state), decay,
+                                     decay_bias, decay_scale, g_out, n_decay,
+                                     Hkv, beta, beta_out, n_beta, io_type) != 0)
+    return -1;
+  return wrap_linear_attention_mixed(
+      state, query, key, value, past_state, g_out ? g_out : decay,
+      beta_out ? beta_out : beta, output, present_state, Hq, Hkv, Nk,
+      decay_per_key_dim, beta_per_head, scale, chunk_size, update_rule, B,
+      seq_len, dk, dv, io_type, state_type);
 }
