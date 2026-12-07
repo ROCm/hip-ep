@@ -306,6 +306,10 @@ bool DLLLinker::linkDLL_Linux(const std::string &objectFile,
   for (const auto &p : libraryPaths)
     args.push_back("-Wl,-rpath," + p);
   args.push_back("-Wl,--no-undefined");
+  // Artifacts are dlopen'd RTLD_GLOBAL and all export the same names, such as
+  // hipdnn_ep_op_states_init_fn. Without this, an artifact's calls to its own
+  // functions bind to the first artifact loaded, as a DLL's never do.
+  args.push_back("-Wl,-Bsymbolic-functions");
 
   COMPILER_DEBUG_LOG("clang -shared command (" << args.size() << " args):\n");
   for (size_t i = 0; i < args.size(); ++i) {
