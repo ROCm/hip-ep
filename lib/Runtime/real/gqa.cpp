@@ -2941,6 +2941,9 @@ static int ensure_gqa_fp32_adapter_scratch(RuntimeState *state, size_t needed) {
       alloc_size = grown;
   }
 
+  if (!hipdnn_ep_state_resize_device_bytes(
+          state, state->gqa_fp32_adapter_scratch_size, alloc_size))
+    return -1;
   if (state->gqa_fp32_adapter_scratch) {
     if (state->stream && hipStreamSynchronize(state->stream) != hipSuccess)
       return -1;
@@ -2953,6 +2956,7 @@ static int ensure_gqa_fp32_adapter_scratch(RuntimeState *state, size_t needed) {
 
   if (hipdnn_ep_state_device_alloc(state, &state->gqa_fp32_adapter_scratch,
                                    alloc_size) != hipSuccess) {
+    hipdnn_ep_state_release_device_bytes(alloc_size);
     fprintf(stderr,
             "wrap_group_query_attention: fp32 adapter scratch alloc failed "
             "(%zu bytes)\n",

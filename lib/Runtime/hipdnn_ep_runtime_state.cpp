@@ -8,6 +8,7 @@
 #include "hip_cleanup.h"
 #include "hipdnn_ep_runtime.h"
 #include "op_profile.h"
+#include "residency_budget.h"
 #include "runtime_state_internal.h"
 #include "transient_arena.h"
 
@@ -105,8 +106,50 @@ constexpr size_t kArenaMinConstantsMiB = 256;
 constexpr size_t kMaxArenaMiB = 4096;
 constexpr double kMiB = 1024.0 * 1024.0;
 
+//===----------------------------------------------------------------------===//
+// Process-wide device-memory budget
+//===----------------------------------------------------------------------===//
+//
+// Every device buffer this file hands out reserves through the ledger defined
+// in residency_budget.h, so two sessions or partitions of one process cannot
+// each size themselves from the free memory they happen to observe. Accounting
+// only: with no budget configured (the default) reserve never fails and
+// behaviour is unchanged.
+//
+// reserve is called BEFORE the buffer it pays for, and the bytes released are
+// the ones actually allocated, so the ledger always covers the live set the
+// [RESIDENCY] line reports. These two are not in the anonymous namespace: op
+// wrappers in other TUs (real/gqa.cpp) grow RuntimeState-owned scratch through
+// them, and are declared in runtime_state_internal.h.
+
+// Configured budget in bytes, or 0 for "accounting only". Provider option
+// first, then the environment, mirroring transient_arena_mb's precedence.
+static size_t configured_budget_bytes(RuntimeState *state) {
+  const char *v =
+      hipdnn_ep_runtime_get_provider_option(state, "residency_budget_mb");
+  const char *source = "provider option residency_budget_mb";
+  if (!v || !v[0]) {
+    v = getenv("HIPDNN_EP_RESIDENCY_BUDGET_MB");
+    source = "HIPDNN_EP_RESIDENCY_BUDGET_MB";
+  }
+  if (!v || !v[0]) {
+    return 0;
+  }
+  char *end = nullptr;
+  const unsigned long long mib = strtoull(v, &end, 10);
+  if (end == v || *end != '\0') {
+    fprintf(stderr, "[RESIDENCY] ignoring malformed %s='%s'\n", source, v);
+    return 0;
+  }
+  return static_cast<size_t>(mib) << 20;
+}
+
 struct TransientArena {
   char *base = nullptr;
+  // Bytes charged to the device budget for `base`. Kept separate from
+  // blocks.size(): the allocator rounds its region down to kAlign, so releasing
+  // size() would leak the rounded-off tail every session.
+  size_t reserved_bytes = 0;
   hipdnn_ep::TransientArenaAllocator blocks;
   std::unordered_map<void *, size_t> direct_live; // fallback ptr -> bytes
   size_t live = 0, live_hwm = 0;                  // arena + fallback
@@ -150,9 +193,16 @@ void create_transient_arena(RuntimeState *state, size_t constants_bytes) {
   const size_t bytes = transient_arena_mib(state, constants_bytes) << 20;
   if (bytes == 0)
     return;
+  if (!hipdnn_ep_state_reserve_device_bytes(state, bytes)) {
+    fprintf(stderr,
+            "[ARENA] skipping the transient arena: it does not fit in the "
+            "device budget. Transient buffers will use hipMalloc.\n");
+    return;
+  }
   void *p = nullptr;
   if (hipMalloc(&p, bytes) != hipSuccess) {
     (void)hipGetLastError();
+    hipdnn_ep_state_release_device_bytes(bytes);
     fprintf(stderr,
             "[ARENA] hipMalloc(%zu) for the transient arena failed; "
             "transient buffers use hipMalloc\n",
@@ -161,6 +211,7 @@ void create_transient_arena(RuntimeState *state, size_t constants_bytes) {
   }
   auto *a = new TransientArena();
   a->base = static_cast<char *>(p);
+  a->reserved_bytes = bytes;
   a->blocks.init(bytes);
   state->transient_arena = a;
   RUNTIME_DEBUG_LOG("[ARENA] create state=%p base=%p bytes=%zu\n",
@@ -178,10 +229,72 @@ void destroy_transient_arena(RuntimeState *state) {
                     a->blocks.hits(), a->blocks.misses(),
                     a->blocks.missBytes() / kMiB);
   HIP_CLEANUP(hipFree(a->base));
+  hipdnn_ep_state_release_device_bytes(a->reserved_bytes);
   delete a;
   state->transient_arena = nullptr;
 }
 } // namespace
+
+bool hipdnn_ep_state_reserve_device_bytes(RuntimeState *state, size_t bytes) {
+  if (bytes == 0) {
+    return true;
+  }
+  if (hipdnn_ep_residency_budget_reserve(bytes) == 0) {
+    return true;
+  }
+  size_t budget = 0;
+  size_t reserved = 0;
+  size_t peak = 0;
+  size_t rejects = 0;
+  hipdnn_ep_residency_budget_stats(&budget, &reserved, &peak, &rejects);
+  fprintf(stderr,
+          "[RESIDENCY] budget exhausted: %zu bytes requested, %zu of %zu "
+          "already reserved (state=%p). Raise residency_budget_mb or "
+          "HIPDNN_EP_RESIDENCY_BUDGET_MB.\n",
+          bytes, reserved, budget, static_cast<void *>(state));
+  return false;
+}
+
+void hipdnn_ep_state_release_device_bytes(size_t bytes) {
+  if (bytes != 0) {
+    hipdnn_ep_residency_budget_release(bytes);
+  }
+}
+
+bool hipdnn_ep_state_resize_device_bytes(RuntimeState *state, size_t old_size,
+                                         size_t new_size) {
+  hipdnn_ep_state_release_device_bytes(old_size);
+  if (hipdnn_ep_state_reserve_device_bytes(state, new_size)) {
+    return true;
+  }
+  // Put the old charge back so a rejected grow leaves the session's accounting
+  // exactly as it was.
+  if (old_size != 0) {
+    (void)hipdnn_ep_residency_budget_reserve(old_size);
+  }
+  return false;
+}
+
+// Debug-only counterpart to hipdnn_ep_log_device_memory: after a session has
+// released everything it held, its share should be gone from the process
+// ledger. A non-zero reserved here means an allocation path skipped its
+// release.
+static void hipdnn_ep_log_residency_release(const RuntimeState *state) {
+  if (!hipdnn_ep_debug_enabled()) {
+    return;
+  }
+  size_t budget_bytes = 0;
+  size_t reserved_bytes = 0;
+  size_t peak_bytes = 0;
+  size_t rejects = 0;
+  hipdnn_ep_residency_budget_stats(&budget_bytes, &reserved_bytes, &peak_bytes,
+                                   &rejects);
+  fprintf(stderr,
+          "[RESIDENCY] release state=%p reserved_mb=%.1f peak_mb=%.1f "
+          "budget_mb=%.1f rejects=%zu\n",
+          static_cast<const void *>(state), reserved_bytes / kMiB,
+          peak_bytes / kMiB, budget_bytes / kMiB, rejects);
+}
 
 hipError_t hipdnn_ep_state_device_alloc(RuntimeState *state, void **ptr,
                                         size_t size) {
@@ -392,6 +505,11 @@ int hipdnn_ep_state_init_with_fs(RuntimeState **out_state, void *fs,
       (*out_state)->provider_options = options;
     }
   }
+
+  // One budget per process: the ledger keeps the first value it sees and warns
+  // on a later disagreement, because two sessions sharing one device must size
+  // themselves against the same number.
+  hipdnn_ep_residency_budget_init(configured_budget_bytes(*out_state));
 
 #if defined(HIPDNN_EP_REAL_RUNTIME)
   // The GQA autotune table is embedded in custom_kernels_<arch> now, so the
@@ -689,7 +807,15 @@ static int hipmalloc_and_fixup(RuntimeState *state,
                                const mlir::hip::HipModelMetaInfo *meta,
                                size_t total_size) {
   auto t_prev = timing_now();
+  if (!hipdnn_ep_state_reserve_device_bytes(state, total_size)) {
+    fprintf(stderr,
+            "constants blob (%zu bytes) does not fit in the device "
+            "budget\n",
+            total_size);
+    return 1;
+  }
   if (hipMalloc(&state->gpu_constants_blob, total_size) != hipSuccess) {
+    hipdnn_ep_state_release_device_bytes(total_size);
     fprintf(stderr, "hipMalloc failed for constants blob (%zu bytes)\n",
             total_size);
     return 1;
@@ -1127,11 +1253,13 @@ int hipdnn_ep_state_cleanup(RuntimeState *state) {
   // Free shared workspace (if allocated)
   if (state->workspace) {
     HIP_CLEANUP(hipdnn_ep_state_device_free(state, state->workspace));
+    hipdnn_ep_state_release_device_bytes(state->workspace_size);
   }
 
   // Free qmoe device scratch + pinned host mirror (if allocated)
   if (state->qmoe_scratch) {
     HIP_CLEANUP(hipdnn_ep_state_device_free(state, state->qmoe_scratch));
+    hipdnn_ep_state_release_device_bytes(state->qmoe_scratch_size);
   }
   if (state->qmoe_host_scratch) {
     HIP_CLEANUP(hipHostFree(state->qmoe_host_scratch));
@@ -1140,6 +1268,7 @@ int hipdnn_ep_state_cleanup(RuntimeState *state) {
   // Free com.amd qmoe device scratch + pinned host mirror (if allocated)
   if (state->qmoe_amd_scratch) {
     HIP_CLEANUP(hipdnn_ep_state_device_free(state, state->qmoe_amd_scratch));
+    hipdnn_ep_state_release_device_bytes(state->qmoe_amd_scratch_size);
   }
   if (state->qmoe_amd_host_scratch) {
     HIP_CLEANUP(hipHostFree(state->qmoe_amd_host_scratch));
@@ -1149,41 +1278,49 @@ int hipdnn_ep_state_cleanup(RuntimeState *state) {
   // sync above has drained any in-flight conv that may still be reading it.
   if (state->conv_scratch) {
     HIP_CLEANUP(hipdnn_ep_state_device_free(state, state->conv_scratch));
+    hipdnn_ep_state_release_device_bytes(state->conv_scratch_size);
   }
 
   // Free the QDQ LpNormalization intermediates and scalar parameters.
   if (state->qlpnormalization_scratch) {
     HIP_CLEANUP(
         hipdnn_ep_state_device_free(state, state->qlpnormalization_scratch));
+    hipdnn_ep_state_release_device_bytes(state->qlpnormalization_scratch_size);
   }
 
   if (state->qsigmoid_scratch) {
     HIP_CLEANUP(hipdnn_ep_state_device_free(state, state->qsigmoid_scratch));
+    hipdnn_ep_state_release_device_bytes(state->qsigmoid_scratch_size);
   }
 
   // Free the W4A8 dp4a matmul_nbits scratch (if allocated).
   if (state->matmul_dp4a_scratch) {
     HIP_CLEANUP(hipdnn_ep_state_device_free(state, state->matmul_dp4a_scratch));
+    hipdnn_ep_state_release_device_bytes(state->matmul_dp4a_scratch_size);
   }
   if (state->matmul_group_scratch) {
     HIP_CLEANUP(
         hipdnn_ep_state_device_free(state, state->matmul_group_scratch));
+    hipdnn_ep_state_release_device_bytes(state->matmul_group_scratch_size);
   }
 
   // Free the linear-attention chunk-parallel prefill scratch (if allocated).
   // The stream sync above has drained any in-flight prefill still reading it.
   if (state->la_scratch) {
     HIP_CLEANUP(hipdnn_ep_state_device_free(state, state->la_scratch));
+    hipdnn_ep_state_release_device_bytes(state->la_scratch_size);
   }
 
   if (state->paged_attention_scratch) {
     HIP_CLEANUP(
         hipdnn_ep_state_device_free(state, state->paged_attention_scratch));
+    hipdnn_ep_state_release_device_bytes(state->paged_attention_scratch_size);
   }
 
   if (state->gqa_fp32_adapter_scratch) {
     HIP_CLEANUP(
         hipdnn_ep_state_device_free(state, state->gqa_fp32_adapter_scratch));
+    hipdnn_ep_state_release_device_bytes(state->gqa_fp32_adapter_scratch_size);
   }
 
   // Tear down per-op state slots. Each entry's deletor destroys its concrete
@@ -1232,6 +1369,7 @@ int hipdnn_ep_state_cleanup(RuntimeState *state) {
     for (int i = 0; i < state->num_pool_domains; ++i) {
       if (state->pool_base[i]) {
         HIP_CLEANUP(hipdnn_ep_state_device_free(state, state->pool_base[i]));
+        hipdnn_ep_state_release_device_bytes(state->pool_size[i]);
       }
     }
     free(state->pool_base);
@@ -1247,6 +1385,7 @@ int hipdnn_ep_state_cleanup(RuntimeState *state) {
       if (state->scan_pool_base[i]) {
         HIP_CLEANUP(
             hipdnn_ep_state_device_free(state, state->scan_pool_base[i]));
+        hipdnn_ep_state_release_device_bytes(state->scan_pool_size[i]);
       }
     }
     free(state->scan_pool_base);
@@ -1267,6 +1406,7 @@ int hipdnn_ep_state_cleanup(RuntimeState *state) {
   // Free the single constants blob and the pointer array.
   if (state->gpu_constants_blob) {
     HIP_CLEANUP(hipFree(state->gpu_constants_blob));
+    hipdnn_ep_state_release_device_bytes(state->gpu_constants_blob_size);
   }
   if (state->gpu_constants)
     free(state->gpu_constants);
@@ -1330,6 +1470,7 @@ int hipdnn_ep_state_cleanup(RuntimeState *state) {
   }
 
   // Free the context struct itself
+  hipdnn_ep_log_residency_release(state);
   free(state);
 
   return 0; // Best-effort cleanup always returns success
@@ -1641,15 +1782,27 @@ void hipdnn_ep_log_device_memory(RuntimeState *state) {
     (void)hipGetLastError();
   }
 #endif
+  size_t budget_bytes = 0;
+  size_t reserved_bytes = 0;
+  size_t peak_bytes = 0;
+  size_t rejects = 0;
+  hipdnn_ep_residency_budget_stats(&budget_bytes, &reserved_bytes, &peak_bytes,
+                                   &rejects);
   fprintf(stderr,
           "[RESIDENCY] state=%p device_mb=%.1f constants_mb=%.1f "
           "arena_mb=%.1f pools_mb=%.1f caches_mb=%.1f disk_mb=%.1f "
-          "pinned_host_mb=%.1f%s\n",
+          "pinned_host_mb=%.1f%s budget_mb=%.1f reserved_mb=%.1f peak_mb=%.1f "
+          "rejects=%zu\n",
           static_cast<const void *>(state), device / kMiB, constants / kMiB,
           arena / kMiB, pools / kMiB, caches / kMiB, disk / kMiB,
-          pinned_host / kMiB, mem_info);
+          pinned_host / kMiB, mem_info, budget_bytes / kMiB,
+          reserved_bytes / kMiB, peak_bytes / kMiB, rejects);
 }
 
+// Debug-only counterpart to hipdnn_ep_log_device_memory: after a session has
+// released everything it held, its share should be gone from the process
+// ledger. A non-zero reserved here means an allocation path skipped its
+// release.
 int hipdnn_ep_pool_init(RuntimeState *state, size_t pool_size,
                         const size_t *buffer_offsets, size_t num_buffers) {
   if (!state) {
@@ -1667,8 +1820,18 @@ int hipdnn_ep_pool_init(RuntimeState *state, size_t pool_size,
   // time. Multi-domain functions leave domains 1..N empty here; those are grown
   // on first hip.get_pool call (lazy init).
   if (pool_size > 0) {
+    // Account for the pool before allocating, so a rejected reservation leaves
+    // no allocation behind and no charge to unwind.
+    if (!hipdnn_ep_state_resize_device_bytes(state, 0, pool_size)) {
+      fprintf(stderr,
+              "memory pool of size %zu bytes does not fit in the device "
+              "budget\n",
+              pool_size);
+      return 2;
+    }
     if (hipdnn_ep_state_device_alloc(state, &state->pool_base[0], pool_size) !=
         hipSuccess) {
+      hipdnn_ep_state_release_device_bytes(pool_size);
       fprintf(stderr, "Failed to allocate memory pool of size %zu bytes\n",
               pool_size);
       return 2; // Pool allocation failed
@@ -1688,6 +1851,7 @@ int hipdnn_ep_pool_init(RuntimeState *state, size_t pool_size,
       fprintf(stderr, "Failed to allocate buffer offsets array\n");
       if (state->pool_base[0]) {
         HIP_CLEANUP(hipdnn_ep_state_device_free(state, state->pool_base[0]));
+        hipdnn_ep_state_release_device_bytes(state->pool_size[0]);
         state->pool_base[0] = nullptr;
       }
       return 1; // Allocation failed
@@ -1757,6 +1921,19 @@ void *hipdnn_ep_get_pool_base(RuntimeState *state, int domain_id,
   // its pool. Pools never shrink, and other domains are untouched —
   // growing domain N is independent of domain M.
   if (needed_size > state->pool_size[domain_id]) {
+    // Account for the replacement before releasing the old pool: a rejected
+    // grow then leaves the existing buffer allocated. The old buffer is smaller
+    // than the caller needs, so return null like an allocation failure rather
+    // than a too-small base.
+    if (!hipdnn_ep_state_resize_device_bytes(state, state->pool_size[domain_id],
+                                             needed_size)) {
+      fprintf(stderr,
+              "hipdnn_ep_get_pool_base: pool[%d] grow to %zu bytes does not "
+              "fit in the device budget; the current %zu byte pool is left "
+              "allocated\n",
+              domain_id, needed_size, state->pool_size[domain_id]);
+      return nullptr;
+    }
     // Sync the stream before freeing: the previous inference may have
     // dispatched async kernels that still hold pointers into THIS domain's
     // pool. hipFree on an in-flight buffer is undefined behavior. Other
@@ -1773,10 +1950,12 @@ void *hipdnn_ep_get_pool_base(RuntimeState *state, int domain_id,
           domain_id, state->pool_size[domain_id], needed_size);
       HIP_CLEANUP(
           hipdnn_ep_state_device_free(state, state->pool_base[domain_id]));
+      state->pool_base[domain_id] = nullptr;
     }
     void *new_base = nullptr;
     if (hipdnn_ep_state_device_alloc(state, &new_base, needed_size) !=
         hipSuccess) {
+      hipdnn_ep_state_release_device_bytes(needed_size);
       fprintf(stderr,
               "hipdnn_ep_get_pool_base: hipMalloc failed for pool[%d] grow "
               "(%zu -> %zu bytes)\n",
@@ -1872,6 +2051,15 @@ int hipdnn_ep_state_ensure_workspace(RuntimeState *state, size_t needed_size) {
   // Grow: free old, allocate new.
   // Sync the stream first to ensure no in-flight kernel is still using the
   // old workspace buffer (prevents use-after-free on async GPU execution).
+  // Reserve before releasing the old buffer so a rejected grow keeps it.
+  if (!hipdnn_ep_state_resize_device_bytes(state, state->workspace_size,
+                                           alloc_size)) {
+    fprintf(stderr,
+            "hipdnn_ep_state_ensure_workspace: %zu bytes does not fit in the "
+            "device budget\n",
+            alloc_size);
+    return -1;
+  }
   if (state->workspace) {
     if (state->stream) {
       HIP_CLEANUP(hipStreamSynchronize(state->stream));
@@ -1883,6 +2071,7 @@ int hipdnn_ep_state_ensure_workspace(RuntimeState *state, size_t needed_size) {
 
   if (hipdnn_ep_state_device_alloc(state, &state->workspace, alloc_size) !=
       hipSuccess) {
+    hipdnn_ep_state_release_device_bytes(alloc_size);
     fprintf(
         stderr,
         "hipdnn_ep_state_ensure_workspace: hipMalloc failed for %zu bytes\n",
@@ -1934,6 +2123,14 @@ int hipdnn_ep_state_ensure_qmoe_scratch(RuntimeState *state,
       alloc_size = grown;
   }
 
+  if (!hipdnn_ep_state_resize_device_bytes(state, state->qmoe_scratch_size,
+                                           alloc_size)) {
+    fprintf(stderr,
+            "hipdnn_ep_state_ensure_qmoe_scratch: %zu bytes does not fit in "
+            "the device budget\n",
+            alloc_size);
+    return -1;
+  }
   if (state->qmoe_scratch) {
     if (state->stream) {
       HIP_CLEANUP(hipStreamSynchronize(state->stream));
@@ -1945,6 +2142,7 @@ int hipdnn_ep_state_ensure_qmoe_scratch(RuntimeState *state,
 
   if (hipdnn_ep_state_device_alloc(state, &state->qmoe_scratch, alloc_size) !=
       hipSuccess) {
+    hipdnn_ep_state_release_device_bytes(alloc_size);
     fprintf(stderr,
             "hipdnn_ep_state_ensure_qmoe_scratch: hipMalloc failed for %zu "
             "bytes\n",
@@ -2030,6 +2228,14 @@ int hipdnn_ep_state_ensure_qmoe_amd_scratch(RuntimeState *state,
       alloc_size = grown;
   }
 
+  if (!hipdnn_ep_state_resize_device_bytes(state, state->qmoe_amd_scratch_size,
+                                           alloc_size)) {
+    fprintf(stderr,
+            "hipdnn_ep_state_ensure_qmoe_amd_scratch: %zu bytes does not fit "
+            "in the device budget\n",
+            alloc_size);
+    return -1;
+  }
   if (state->qmoe_amd_scratch) {
     if (state->stream) {
       HIP_CLEANUP(hipStreamSynchronize(state->stream));
@@ -2041,6 +2247,7 @@ int hipdnn_ep_state_ensure_qmoe_amd_scratch(RuntimeState *state,
 
   if (hipdnn_ep_state_device_alloc(state, &state->qmoe_amd_scratch,
                                    alloc_size) != hipSuccess) {
+    hipdnn_ep_state_release_device_bytes(alloc_size);
     fprintf(stderr,
             "hipdnn_ep_state_ensure_qmoe_amd_scratch: hipMalloc failed for "
             "%zu bytes\n",
@@ -2118,6 +2325,14 @@ int hipdnn_ep_state_ensure_conv_scratch(RuntimeState *state,
       alloc_size = grown;
   }
 
+  if (!hipdnn_ep_state_resize_device_bytes(state, state->conv_scratch_size,
+                                           alloc_size)) {
+    fprintf(stderr,
+            "hipdnn_ep_state_ensure_conv_scratch: %zu bytes does not fit in "
+            "the device budget\n",
+            alloc_size);
+    return -1;
+  }
   if (state->conv_scratch) {
     // Drain any in-flight conv that may still be reading the old workspace
     // before we free it. Growth is rare (only on first call per new shape)
@@ -2132,6 +2347,7 @@ int hipdnn_ep_state_ensure_conv_scratch(RuntimeState *state,
 
   if (hipdnn_ep_state_device_alloc(state, &state->conv_scratch, alloc_size) !=
       hipSuccess) {
+    hipdnn_ep_state_release_device_bytes(alloc_size);
     fprintf(stderr,
             "hipdnn_ep_state_ensure_conv_scratch: hipMalloc failed for %zu "
             "bytes\n",
@@ -2163,6 +2379,14 @@ int hipdnn_ep_state_ensure_qlpnormalization_scratch(RuntimeState *state,
       alloc_size = grown;
   }
 
+  if (!hipdnn_ep_state_resize_device_bytes(
+          state, state->qlpnormalization_scratch_size, alloc_size)) {
+    fprintf(stderr,
+            "hipdnn_ep_state_ensure_qlpnormalization_scratch: %zu bytes does "
+            "not fit in the device budget\n",
+            alloc_size);
+    return -1;
+  }
   if (state->qlpnormalization_scratch) {
     if (state->stream) {
       HIP_CLEANUP(hipStreamSynchronize(state->stream));
@@ -2175,6 +2399,7 @@ int hipdnn_ep_state_ensure_qlpnormalization_scratch(RuntimeState *state,
 
   if (hipdnn_ep_state_device_alloc(state, &state->qlpnormalization_scratch,
                                    alloc_size) != hipSuccess) {
+    hipdnn_ep_state_release_device_bytes(alloc_size);
     fprintf(stderr,
             "hipdnn_ep_state_ensure_qlpnormalization_scratch: hipMalloc "
             "failed for %zu bytes\n",
@@ -2206,6 +2431,14 @@ int hipdnn_ep_state_ensure_qsigmoid_scratch(RuntimeState *state,
       alloc_size = grown;
   }
 
+  if (!hipdnn_ep_state_resize_device_bytes(state, state->qsigmoid_scratch_size,
+                                           alloc_size)) {
+    fprintf(stderr,
+            "hipdnn_ep_state_ensure_qsigmoid_scratch: %zu bytes does not fit "
+            "in the device budget\n",
+            alloc_size);
+    return -1;
+  }
   if (state->qsigmoid_scratch) {
     if (state->stream) {
       hipStreamSynchronize(state->stream);
@@ -2217,6 +2450,7 @@ int hipdnn_ep_state_ensure_qsigmoid_scratch(RuntimeState *state,
 
   if (hipdnn_ep_state_device_alloc(state, &state->qsigmoid_scratch,
                                    alloc_size) != hipSuccess) {
+    hipdnn_ep_state_release_device_bytes(alloc_size);
     fprintf(stderr,
             "hipdnn_ep_state_ensure_qsigmoid_scratch: hipMalloc failed for "
             "%zu bytes\n",
@@ -2249,6 +2483,14 @@ int hipdnn_ep_state_ensure_matmul_dp4a_scratch(RuntimeState *state,
       alloc_size = grown;
   }
 
+  if (!hipdnn_ep_state_resize_device_bytes(
+          state, state->matmul_dp4a_scratch_size, alloc_size)) {
+    fprintf(stderr,
+            "hipdnn_ep_state_ensure_matmul_dp4a_scratch: %zu bytes does not "
+            "fit in the device budget\n",
+            alloc_size);
+    return -1;
+  }
   if (state->matmul_dp4a_scratch) {
     // Drain any in-flight dp4a gemv that may still be reading the old buffer
     // before we free it. Growth is rare (only when a larger K is first seen).
@@ -2262,6 +2504,7 @@ int hipdnn_ep_state_ensure_matmul_dp4a_scratch(RuntimeState *state,
 
   if (hipdnn_ep_state_device_alloc(state, &state->matmul_dp4a_scratch,
                                    alloc_size) != hipSuccess) {
+    hipdnn_ep_state_release_device_bytes(alloc_size);
     fprintf(stderr,
             "hipdnn_ep_state_ensure_matmul_dp4a_scratch: hipMalloc failed for "
             "%zu bytes\n",
@@ -2291,6 +2534,14 @@ int hipdnn_ep_state_ensure_matmul_group_scratch(RuntimeState *state,
       alloc_size = grown;
   }
 
+  if (!hipdnn_ep_state_resize_device_bytes(
+          state, state->matmul_group_scratch_size, alloc_size)) {
+    fprintf(stderr,
+            "hipdnn_ep_state_ensure_matmul_group_scratch: %zu bytes does not "
+            "fit in the device budget\n",
+            alloc_size);
+    return -1;
+  }
   if (state->matmul_group_scratch) {
     if (state->stream) {
       hipStreamSynchronize(state->stream);
@@ -2303,6 +2554,7 @@ int hipdnn_ep_state_ensure_matmul_group_scratch(RuntimeState *state,
 
   if (hipdnn_ep_state_device_alloc(state, &state->matmul_group_scratch,
                                    alloc_size) != hipSuccess) {
+    hipdnn_ep_state_release_device_bytes(alloc_size);
     fprintf(stderr,
             "hipdnn_ep_state_ensure_matmul_group_scratch: hipMalloc failed for "
             "%zu bytes\n",
@@ -2340,6 +2592,14 @@ int hipdnn_ep_state_ensure_la_scratch(RuntimeState *state, size_t needed_size) {
       alloc_size = grown;
   }
 
+  if (!hipdnn_ep_state_resize_device_bytes(state, state->la_scratch_size,
+                                           alloc_size)) {
+    fprintf(stderr,
+            "hipdnn_ep_state_ensure_la_scratch: %zu bytes does not fit in the "
+            "device budget\n",
+            alloc_size);
+    return -1;
+  }
   if (state->la_scratch) {
     // Drain any in-flight prefill still reading the old buffer before freeing.
     // Growth is rare (only when a longer sequence is first seen).
@@ -2353,6 +2613,7 @@ int hipdnn_ep_state_ensure_la_scratch(RuntimeState *state, size_t needed_size) {
 
   if (hipdnn_ep_state_device_alloc(state, &state->la_scratch, alloc_size) !=
       hipSuccess) {
+    hipdnn_ep_state_release_device_bytes(alloc_size);
     fprintf(stderr,
             "hipdnn_ep_state_ensure_la_scratch: hipMalloc failed for %zu "
             "bytes\n",
@@ -2384,6 +2645,14 @@ int hipdnn_ep_state_ensure_paged_attention_scratch(RuntimeState *state,
       alloc_size = grown;
   }
 
+  if (!hipdnn_ep_state_resize_device_bytes(
+          state, state->paged_attention_scratch_size, alloc_size)) {
+    fprintf(stderr,
+            "hipdnn_ep_state_ensure_paged_attention_scratch: %zu bytes does "
+            "not fit in the device budget\n",
+            alloc_size);
+    return -1;
+  }
   if (state->paged_attention_scratch) {
     // An earlier launch may still be reading the old buffer.
     if (state->stream) {
@@ -2397,6 +2666,7 @@ int hipdnn_ep_state_ensure_paged_attention_scratch(RuntimeState *state,
 
   if (hipdnn_ep_state_device_alloc(state, &state->paged_attention_scratch,
                                    alloc_size) != hipSuccess) {
+    hipdnn_ep_state_release_device_bytes(alloc_size);
     fprintf(stderr,
             "hipdnn_ep_state_ensure_paged_attention_scratch: allocation failed "
             "for %zu bytes\n",
