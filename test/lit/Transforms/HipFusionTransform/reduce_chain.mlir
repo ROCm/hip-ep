@@ -87,6 +87,49 @@ func.func @three_in_a_row(%ctx: !hip.context, %x: tensor<8x64x7x7xf16>,
   return %y : tensor<8xf16>
 }
 
+// KEEP: three outputs of 89401 elements each. One kernel would reduce them on
+// three thread blocks, where the inner reduction alone runs on 897.
+// CHECK-LABEL: func.func @long_rows_few_outputs
+// CHECK: %[[T:.*]] = hip.reduce_max
+// CHECK: hip.reduce_max(%{{.*}}) ins(%[[T]],
+func.func @long_rows_few_outputs(%ctx: !hip.context, %x: tensor<1x3x299x299xf32>,
+    %a1: tensor<1xi64>, %a2: tensor<1xi64>) -> tensor<1x3xf32> {
+  %e0 = tensor.empty() : tensor<1x3x299xf32>
+  %t = hip.reduce_max(%ctx) ins(%x, %a1 : tensor<1x3x299x299xf32>, tensor<1xi64>) outs(%e0 : tensor<1x3x299xf32>) {keepdims = 0 : i64, reduced_axes = array<i64: 3>} : tensor<1x3x299xf32>
+  %e1 = tensor.empty() : tensor<1x3xf32>
+  %y = hip.reduce_max(%ctx) ins(%t, %a2 : tensor<1x3x299xf32>, tensor<1xi64>) outs(%e1 : tensor<1x3xf32>) {keepdims = 0 : i64, reduced_axes = array<i64: 2>} : tensor<1x3xf32>
+  return %y : tensor<1x3xf32>
+}
+
+// KEEP: the same rows with 64 channels are still more than 1024 elements per
+// output.
+// CHECK-LABEL: func.func @long_rows_64_outputs
+// CHECK: %[[T:.*]] = hip.reduce_max
+// CHECK: hip.reduce_max(%{{.*}}) ins(%[[T]],
+func.func @long_rows_64_outputs(%ctx: !hip.context, %x: tensor<1x64x299x299xf32>,
+    %a1: tensor<1xi64>, %a2: tensor<1xi64>) -> tensor<1x64xf32> {
+  %e0 = tensor.empty() : tensor<1x64x299xf32>
+  %t = hip.reduce_max(%ctx) ins(%x, %a1 : tensor<1x64x299x299xf32>, tensor<1xi64>) outs(%e0 : tensor<1x64x299xf32>) {keepdims = 0 : i64, reduced_axes = array<i64: 3>} : tensor<1x64x299xf32>
+  %e1 = tensor.empty() : tensor<1x64xf32>
+  %y = hip.reduce_max(%ctx) ins(%t, %a2 : tensor<1x64x299xf32>, tensor<1xi64>) outs(%e1 : tensor<1x64xf32>) {keepdims = 0 : i64, reduced_axes = array<i64: 2>} : tensor<1x64xf32>
+  return %y : tensor<1x64xf32>
+}
+
+// The same rows with 256 channels: each of the 256 thread blocks of the
+// merged kernel has under 1024 elements per output to reduce.
+// CHECK-LABEL: func.func @long_rows_many_outputs
+// CHECK: %[[AXES:.*]] = arith.constant dense<[2, 3]> : tensor<2xi64>
+// CHECK: hip.reduce_max(%{{.*}}) ins(%{{.*}}, %[[AXES]] : tensor<1x256x299x299xf32>, tensor<2xi64>) outs(%{{.*}} : tensor<1x256xf32>)
+// CHECK-NOT: hip.reduce_max
+func.func @long_rows_many_outputs(%ctx: !hip.context, %x: tensor<1x256x299x299xf32>,
+    %a1: tensor<1xi64>, %a2: tensor<1xi64>) -> tensor<1x256xf32> {
+  %e0 = tensor.empty() : tensor<1x256x299xf32>
+  %t = hip.reduce_max(%ctx) ins(%x, %a1 : tensor<1x256x299x299xf32>, tensor<1xi64>) outs(%e0 : tensor<1x256x299xf32>) {keepdims = 0 : i64, reduced_axes = array<i64: 3>} : tensor<1x256x299xf32>
+  %e1 = tensor.empty() : tensor<1x256xf32>
+  %y = hip.reduce_max(%ctx) ins(%t, %a2 : tensor<1x256x299xf32>, tensor<1xi64>) outs(%e1 : tensor<1x256xf32>) {keepdims = 0 : i64, reduced_axes = array<i64: 2>} : tensor<1x256xf32>
+  return %y : tensor<1x256xf32>
+}
+
 // KEEP: axes 3 and 0 of %x are not one run; one kernel reduces one run.
 // CHECK-LABEL: func.func @axes_not_one_run
 // CHECK: %[[T:.*]] = hip.reduce_max

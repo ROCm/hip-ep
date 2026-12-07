@@ -30,6 +30,12 @@
 // not one run stays a chain. The ONNX conversion writes such chains itself,
 // for a reduction over several runs, and this pattern leaves those as they are.
 //
+// The reduce kernels reduce each output element in one thread block, so the
+// merge is taken only when the merged reduction still has at least 32 outputs
+// or reduces at most 32768 elements per output. A whole-tensor minimum written
+// one axis at a time (DynamicQuantizeLinear) otherwise ends on a single block,
+// which measured several times slower than the chain.
+//
 // For max and min the merged result is the same bit for bit. For sum and mean
 // it differs by rounding: the chain rounds the partial result to the element
 // type between the two steps.
@@ -45,6 +51,8 @@
 #include "mlir/IR/PatternMatch.h"
 
 #include "llvm/ADT/STLExtras.h"
+
+#include <optional>
 
 namespace hip {
 namespace fusion_transform {
@@ -120,6 +128,30 @@ struct ReduceChainFusion : public mlir::OpRewritePattern<OpTy> {
     if (llvm::ArrayRef<int64_t>(shape) != resultType.getShape())
       return rewriter.notifyMatchFailure(
           outer, "result type is not the type of the merged reduction");
+
+    // The reduce kernels give every output element one thread block. The
+    // chain spreads its first step over one block per inner output; a merged
+    // reduction puts the whole input on one block per output, and for long
+    // rows on few blocks that costs more than the launch and the intermediate
+    // it saves. Merge when a block has at most kRowPerOutput elements to
+    // reduce for each output there is: measured, the merged kernel is at
+    // least as fast as the chain from there on. A dynamic extent counts as 1
+    // output, and a dynamic row length keeps the chain.
+    constexpr int64_t kRowPerOutput = 1024;
+    int64_t outputs = 1;
+    for (int64_t size : shape)
+      if (!mlir::ShapedType::isDynamic(size))
+        outputs *= size;
+    std::optional<int64_t> rowLength = 1;
+    for (int64_t axis : axes) {
+      if (inputType.isDynamicDim(axis))
+        rowLength = std::nullopt;
+      else if (rowLength)
+        rowLength = *rowLength * inputType.getDimSize(axis);
+    }
+    if (!rowLength || *rowLength > kRowPerOutput * outputs)
+      return rewriter.notifyMatchFailure(outer,
+                                         "long rows on too few thread blocks");
 
     auto axesType = mlir::RankedTensorType::get(
         {static_cast<int64_t>(axes.size())}, rewriter.getI64Type());
