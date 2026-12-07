@@ -4414,6 +4414,19 @@ __global__ void dequant_u4_to_fp16(
 #define GEMM_WG_SZ(BM, BN, WM, WN) \
     ((BM / (WM * 16)) * (BN / (WN * 16)) * 32)
 
+/* Bounds-checked 512-thread 128x128 WT2x2 fused instances: ROCm 7.16
+ * (LLVM a2529029) compiled them in 125-127 VGPRs, which on gfx1151 (1536
+ * VGPRs per SIMD) admits two workgroups per WGP; LLVM 121a4fbc needs only
+ * 104-106 and admits three, with identical K-loop code, and the small-M table
+ * entries on this tile ran up to 1.7x slower. Reserving v127 restores the
+ * 7.16 register footprint and residency. No instruction changes. */
+#define MNB_FUSED_VGPR_FLOOR(BM_T, BN_T, WT_M, WT_N, BC)                      \
+    do {                                                                      \
+        if constexpr ((BC) && (BM_T) == 128 && (BN_T) == 128 &&               \
+                      (WT_M) == 2 && (WT_N) == 2)                             \
+            asm volatile("" ::: "v127");                                      \
+    } while (0)
+
 template <int BM_T = 128, int BN_T = 128, int WT_M = 2, int WT_N = 2,
           int WAVES_EU = 8, bool BC = false,
           int BK_T = BM_T / (WT_M * WT_N)>
@@ -4432,6 +4445,9 @@ void MatMulNBitsWMMA_NoZP(
     _Float16* __restrict__ C, int ldc,
     int swizzle_n = 4, int b_row_bytes = 0)
 {
+#if defined(__HIP_DEVICE_COMPILE__)
+    MNB_FUSED_VGPR_FLOOR(BM_T, BN_T, WT_M, WT_N, BC);
+#endif
     GemmFp16U4Impl<BM_T, BN_T, WT_M, WT_N, false, BC, true, BK_T>(
         M, N, K, A, lda, B_packed, scales, zeros,
         group_size, num_groups_k, C, ldc, swizzle_n, b_row_bytes);
@@ -4455,6 +4471,9 @@ void MatMulNBitsWMMA_ZP(
     _Float16* __restrict__ C, int ldc,
     int swizzle_n = 4, int b_row_bytes = 0)
 {
+#if defined(__HIP_DEVICE_COMPILE__)
+    MNB_FUSED_VGPR_FLOOR(BM_T, BN_T, WT_M, WT_N, BC);
+#endif
     GemmFp16U4Impl<BM_T, BN_T, WT_M, WT_N, true, BC, true, BK_T>(
         M, N, K, A, lda, B_packed, scales, zeros,
         group_size, num_groups_k, C, ldc, swizzle_n, b_row_bytes);
@@ -5179,6 +5198,14 @@ extern "C" int hip_matmul_nbits_wmma_tiled_grouped(
 
 /* fp16 GEMM kernel entry (for pre-dequantized B, FUSED_DQ=false) */
 
+/* The bounds-checked 1024-thread instance (128x256 WT2x2) requests the
+ * register budget two workgroups per WGP need on gfx1151 (<= 96 VGPRs; 10
+ * waves per EU on the 1024-VGPR generic code object). ROCm 7.16 compiled it
+ * in 87 VGPRs; LLVM 121a4fbc used 111,
+ * leaving one workgroup per WGP, and the M = 2048 / 16384 table entries ran
+ * 7-25% slower. Every other instance keeps WAVES_EU. */
+#define MNB_FP16_GEMM_WAVES(BM_T, BN_T, WT_M, WT_N, WAVES_EU, BC)                \
+    ((BC) && GEMM_WG_SZ(BM_T, BN_T, WT_M, WT_N) == 1024 ? 10 : (WAVES_EU))
 template <int BM_T = 128, int BN_T = 128, int WT_M = 2, int WT_N = 2,
           int WAVES_EU = 8, bool BC = false,
           int BK_T = BM_T / (WT_M * WT_N)>
@@ -5186,7 +5213,7 @@ __global__
 __attribute__((amdgpu_flat_work_group_size(
     GEMM_WG_SZ(BM_T, BN_T, WT_M, WT_N),
     GEMM_WG_SZ(BM_T, BN_T, WT_M, WT_N))))
-__attribute__((amdgpu_waves_per_eu(WAVES_EU)))
+__attribute__((amdgpu_waves_per_eu(MNB_FP16_GEMM_WAVES(BM_T, BN_T, WT_M, WT_N, WAVES_EU, BC))))
 void MatMulNBitsFp16GEMM(
     int M, int N, int K,
     const _Float16* __restrict__ A, int lda,

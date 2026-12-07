@@ -371,6 +371,17 @@ void GemmFp16U4ImplX(
     // Depth 2: raw per-tile group constants, packed at dequant time.
     [[maybe_unused]] _Float16 s_raw[PGR][B_NCH]  = {};
     [[maybe_unused]] _Float16 zp_raw[PGR][B_NCH] = {};
+    /* Depth-2 dense full tiles hold the two register sets' raw scale / zero
+     * point as zero-extended 32-bit words. As _Float16, LLVM 121a4fbc packs
+     * set 0 and set 1 into the low and high halves of one VGPR (d16 / d16_hi
+     * loads); s_waitcnt tracks the whole VGPR, so reading the current set's
+     * scale also waits for the other set's scale load issued at the top of
+     * the same step, and the scale gets one compute phase to land instead of
+     * two. ROCm 7.16 kept the sets in separate registers. Same bits, same
+     * arithmetic. */
+    constexpr bool kXRaw32 = !HIPDNN_WMMA_GFX12 && !BOUNDS_CHECK && !GROUPED_P && PGR == 2;
+    [[maybe_unused]] uint32_t s_raw32[PGR][B_NCH]  = {};
+    [[maybe_unused]] uint32_t zp_raw32[PGR][B_NCH] = {};
     [[maybe_unused]] const int gs_shift = __builtin_ctz(group_size > 0 ? group_size : 1);
 
     // fp16 1024.0. OR-ing a 4-bit value into the mantissa of 1024.0 yields
@@ -500,8 +511,14 @@ void GemmFp16U4ImplX(
 #pragma unroll
             for (int c = 0; c < B_NCH; c++)
                 if (b_valid[c]) {
-                    s_raw[S][c]  = s_src[c][grp];
-                    zp_raw[S][c] = zeroPoint(c, grp);
+                    if constexpr (kXRaw32) {
+                        s_raw32[S][c] = *reinterpret_cast<const uint16_t*>(&s_src[c][grp]);
+                        if constexpr (USE_ZEROS)
+                            zp_raw32[S][c] = *reinterpret_cast<const uint16_t*>(&z_src_f16[c][grp]);
+                    } else {
+                        s_raw[S][c]  = s_src[c][grp];
+                        zp_raw[S][c] = zeroPoint(c, grp);
+                    }
                 }
         }
         if constexpr (UADDR) {
@@ -533,7 +550,13 @@ void GemmFp16U4ImplX(
                     sp = s_pk[c];
                     bp = bias_pk[c];
                 } else {
-                    packConstants(s_raw[S][c], zp_raw[S][c], sp, bp);
+                    if constexpr (kXRaw32)
+                        packConstants(__builtin_bit_cast(_Float16, static_cast<uint16_t>(s_raw32[S][c])),
+                                      USE_ZEROS ? __builtin_bit_cast(_Float16, static_cast<uint16_t>(zp_raw32[S][c]))
+                                                : (_Float16)8,
+                                      sp, bp);
+                    else
+                        packConstants(s_raw[S][c], zp_raw[S][c], sp, bp);
                 }
                 const half2v bias2 = __builtin_bit_cast(half2v, bp);
                 const half2v scale2 = __builtin_bit_cast(half2v, sp);
@@ -632,6 +655,30 @@ void GemmFp16U4ImplX(
         computeWMMABody(buf, ks_begin, ks_end);
     };
 
+    /* Prefetch fence for dense full-tile instantiations. Each K-step issues
+     * the global loads of a later tile and then runs this tile's WMMA; the
+     * loads must be in flight while the WMMA execute. LLVM 121a4fbc (uniform
+     * regions left unstructurized, SkipUniformRegions on) schedules the
+     * store-first step with all five global loads sunk below the sixteen
+     * WMMA, next to the barrier, so the next step's store waits for the full
+     * global latency: the 128x128 WT4x4 BK32 store-first entries ran up to
+     * 20% slower than with ROCm 7.16, whose scheduler kept the loads first
+     * (as does the same compiler with the uniform regions structurized).
+     * Everything but global/buffer reads and WMMA may cross the fence, so it
+     * only pins the loads above the WMMA they are meant to overlap. Entries
+     * with an explicit sched_group_barrier pattern (SCHED_P), bounds-checked
+     * tiles and the grouped contract keep their schedule. Of the depth-2
+     * entries only the WT4x4 uniform-address ones without the LDS XOR
+     * swizzle take the fence: it recovered them, while the swizzled WT4x4 and
+     * the WT2x4 depth-2 entries measured up to 13% slower with it. */
+    constexpr bool kXPrefetchFence = !HIPDNN_WMMA_GFX12 && !BOUNDS_CHECK && !GROUPED_P && SCHED_P == 0 &&
+                                    (PGR == 1 || (UADDR && !XOR_P && WT_M == 4 && WT_N == 4));
+    auto prefetchFence = [&]() __attribute__((always_inline)) {
+#if defined(__HIP_DEVICE_COMPILE__) && __has_builtin(__builtin_amdgcn_sched_barrier)
+        if constexpr (kXPrefetchFence) __builtin_amdgcn_sched_barrier(0x07C6);
+#endif
+    };
+
     /* Interleave pattern for the store-first step: per WMMA, a share of the
      * step's LDS reads, LDS writes, global loads and dequant VALU. Counts are
      * the step's instruction mix estimated from the tile geometry. */
@@ -692,7 +739,10 @@ void GemmFp16U4ImplX(
         {
             constexpr int Bc = decltype(BUF)::value;
             storeToShared(1 - Bc, Set0{});
-            if constexpr (decltype(ISSUE)::value) issueLoads((i + 2) * BK_T + b_k8, Set0{});
+            if constexpr (decltype(ISSUE)::value) {
+                issueLoads((i + 2) * BK_T + b_k8, Set0{});
+                prefetchFence();
+            }
             computeWMMA(Bc, 0, K_STEPS);
             if constexpr (SCHED_P) schedPattern();
             HIPDNN_LDS_BARRIER();
@@ -718,6 +768,7 @@ void GemmFp16U4ImplX(
         {
             int nxt = 1 - buf;
             issueLoads(t + b_k8, Set0{});
+            prefetchFence();
             computeWMMA(buf, 0, K_STEPS);
             storeToShared(nxt, Set0{});
             HIPDNN_LDS_BARRIER();
@@ -737,8 +788,10 @@ void GemmFp16U4ImplX(
         {
             constexpr int S = decltype(SETC)::value;
             const int nxt = 1 - buf;
-            if constexpr (decltype(ISSUE)::value)
+            if constexpr (decltype(ISSUE)::value) {
                 issueLoads(t + BK_T + b_k8, std::integral_constant<int, 1 - S>{});
+                if constexpr (S == 0) prefetchFence();
+            }
             computeWMMA(buf, 0, K_STEPS);
             storeToShared(nxt, SETC);
             HIPDNN_LDS_BARRIER();
