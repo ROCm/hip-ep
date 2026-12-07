@@ -18,8 +18,8 @@ def write_comparison(directory, completed):
         "",
         "Values are medians across completed repetitions. Both requests arrive together. The coordinator dispatches B after A's prefill, including any handoff. B's first-token latency includes that queue time.",
         "",
-        "| Prompt tokens | Output tokens per request | Placement | First token (s) | Generation (tok/s) | Handoff (ms) | Pair elapsed (s) | B first token (s) | A p95 gap (ms) | Pair speedup vs eGPU | Sequences matching APU |",
-        "|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|---|",
+        "| Prompt tokens | Output tokens per request | Placement | First token (s) | Generation (tok/s) | Handoff (ms) | Pair elapsed (s) | B first token (s) | A p95 gap (ms) | Pair speedup vs eGPU | Sequences matching APU | Short greedy check |",
+        "|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|---|---|",
     ]
     for length in sorted({key[0] for key in completed}):
         for mode in ("apu", "egpu", "hybrid"):
@@ -64,9 +64,14 @@ def write_comparison(directory, completed):
                 cell([r["requests"][0]["p95_inter_token_ms"] for r in pair]),
                 speedup,
                 f"{sum(agreement)}/{len(agreement)}" if agreement else "—",
+                "reference" if mode == "apu" else (
+                    "pass" if all(r.get("short_greedy_matches_apu", True) for r in single + pair) else "differs"
+                ),
             ]
             lines.append("| " + " | ".join(columns) + " |")
     lines += [
+        "",
+        "Rows marked **differs** give diagnostic timings. The short greedy continuation or tool turn differed from the APU reference. The check file also records next-token agreement when the candidate is fed the same token history.",
         "",
         "Generation includes the first-to-second-token handoff gap. Pair speedup divides the eGPU-only makespan by the placement's makespan. These results apply to this 16 GB card and enclosure.",
         "",
