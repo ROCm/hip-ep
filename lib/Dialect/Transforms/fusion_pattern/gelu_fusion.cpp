@@ -35,9 +35,10 @@
 //
 // Every multiply and add commutes, so each operand order is matched. A scalar
 // constant is a rank-0 or one-element tensor that is a hip.constant, an
-// arith.constant, a tensor.splat of one, or a hip.cast, arith.truncf or
-// arith.extf of any of those. The factor 0.5 may multiply x first, multiply
-// x * (1 + activation), or multiply the activation factor first.
+// arith.constant, a tensor.splat of one, or a hip.cast, arith.truncf,
+// arith.extf, hip.reciprocal or hip.sqrt of any of those. The factor 0.5 may
+// multiply x first, multiply x * (1 + activation), or multiply the activation
+// factor first.
 //
 // Safety: each intermediate must have a single value use (a tensor.dim query
 // is not a value use; it is retargeted to x). Every intermediate must have the

@@ -123,9 +123,6 @@ struct GegluFusion : public mlir::OpRewritePattern<mlir::hip::MulOp> {
 
     mlir::hip::GeluOp gelu;
     mlir::Value value;
-    // Prefer an explicit null check over `op && op.foo()`: Op's boolean
-    // conversion is fine, but keeping the accessor off a null op matches the
-    // SwiGLU matcher style and avoids any doubt around overloaded operators.
     auto takeExactGelu = [&](mlir::Value geluOperand, mlir::Value other) {
       auto candidate = geluOperand.getDefiningOp<mlir::hip::GeluOp>();
       if (!candidate || candidate.getApproximate() != llvm::StringRef("none"))
