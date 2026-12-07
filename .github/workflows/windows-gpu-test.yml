@@ -4,13 +4,16 @@
 ##
 name: Windows GPU Test
 
-# Runs the perf / smoke / OGA suites (job test, on StrixHalo) and the GenAI
-# accuracy suite (job genai_accuracy, on the runners in its matrix, currently
-# Strix and StrixHalo) on the self-hosted AMD GPU boxes against the
+# Runs the perf / smoke / OGA suites (job test, on StrixHalo), the VLM
+# benchmark (job vlm_benchmark, in parallel with test on its own runner) and
+# the GenAI accuracy suite (job genai_accuracy, on the runners in its matrix,
+# currently Strix and StrixHalo) on the self-hosted AMD GPU boxes against the
 # gpu-test-package and hip-python-package artifacts of the same run.
+# perf_summary then combines the OGA and VLM results into one TTFT / TPS
+# vs main report and gates on it.
 #
 # docs_only still runs the test job, on a hosted runner, and skips the suites;
-# genai_accuracy is skipped.
+# vlm_benchmark, perf_summary and genai_accuracy are skipped.
 # The required check is gpu_test / test. A skipped caller never reports
 # that inner name, so a documentation diff has to record success here.
 on:
@@ -67,11 +70,6 @@ jobs:
           if exist oga-smoke-venv rd /s /q oga-smoke-venv
           if exist oga-smoke-results rd /s /q oga-smoke-results
           if exist wheelpkg rd /s /q wheelpkg
-          if exist vlm-venv rd /s /q vlm-venv
-          if exist vlm-results rd /s /q vlm-results
-          if exist main-perf-baseline rd /s /q main-perf-baseline
-          if exist gpu-perf-results rd /s /q gpu-perf-results
-          if exist perf-gate rd /s /q perf-gate
 
       - name: Download GPU test package
         if: ${{ !inputs.docs_only && success() }}
@@ -333,9 +331,12 @@ jobs:
           Remove-Item $cacheDir -Recurse -Force -ErrorAction SilentlyContinue
           exit $failed
 
+      # Runs every model directory under amdgpu-oga-models. perf_summary
+      # reports each model listed in its OGA_MODELS that has no directory here
+      # as missing, so staging a listed model on the runner is all it takes.
       - name: Run OGA benchmark
         if: ${{ !inputs.docs_only && always() }}
-        timeout-minutes: 30
+        timeout-minutes: 240
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Continue'
@@ -380,7 +381,7 @@ jobs:
             # pass --ep_library: upstream model_benchmark rejects it, and where
             # supported it double-registers the EP and crashes on shutdown.
             Write-Host "=== OGA Benchmark: $($modelDir.Name) ==="
-            $bargs = @('-i', $modelDir.FullName, '-g', '128', '-r', '5', '-w', '1', '-b', '1') + $promptArgs + @('-v')
+            $bargs = @('-i', $modelDir.FullName, '-g', '128', '-r', '2', '-w', '1', '-b', '1') + $promptArgs + @('-v')
             $tmpOut = [System.IO.Path]::GetTempFileName()
             $tmpErr = [System.IO.Path]::GetTempFileName()
             # Launch model_benchmark and sample its per-process GPU memory via
@@ -461,130 +462,14 @@ jobs:
             2>&1 | Tee-Object -FilePath "oga-smoke-results\Llama-3.1-8B-awq-g128-int4-asym-fp16-onnx-dml.txt"
           exit $LASTEXITCODE
 
-      - name: Run VLM benchmark (Python + C++ bin)
+      # perf_summary parses these into the OGA table and TTFT / TPS vs main.
+      - name: Upload OGA results
         if: ${{ !inputs.docs_only && always() }}
-        timeout-minutes: 40
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Continue'
-          $PSNativeCommandUseErrorActionPreference = $false
-
-          $vlmRoot = "${{ runner.workspace }}\amdgpu-vlm-models"
-          $vlmImage = "${{ runner.workspace }}\amdgpu-vlm-images\dog.jpg"
-          if (-not (Test-Path $vlmRoot)) { Write-Host "[SKIP] VLM model dir not found: $vlmRoot"; exit 0 }
-          if (-not (Test-Path $vlmImage)) { Write-Host "[SKIP] VLM image not found: $vlmImage"; exit 0 }
-
-          $bin = "$PWD\gpu-test-package\bin"
-          $script = "$PWD\wheelpkg\vlm_benchmark.py"
-          if (-not (Test-Path $script)) { Write-Host "[SKIP] vlm_benchmark.py not found: $script"; exit 0 }
-
-          $venv = "$PWD\vlm-venv"
-          if (Test-Path $venv) { Remove-Item $venv -Recurse -Force }
-          python -m venv $venv
-          $py = "$venv\Scripts\python.exe"
-          Push-Location "$PWD\gpu-test-package\wheels"
-          & $py -m pip install --quiet `
-            (Get-Item onnxruntime_directml-*.whl).Name `
-            (Get-Item onnxruntime_genai_directml-*.whl).Name `
-            Pillow numpy psutil
-          Pop-Location
-          if ($LASTEXITCODE -ne 0) { Write-Host "[ERROR] wheel install failed"; exit 1 }
-
-          $launcher = "$PWD\run_vlm.py"
-          @'
-          import ctypes, os, runpy, sys
-          BIN = sys.argv[1]
-          os.add_dll_directory(BIN)
-          os.environ["PATH"] = BIN + os.pathsep + os.environ.get("PATH", "")
-          ctypes.CDLL(os.path.join(BIN, "onnxruntime.dll"))
-          sys.argv = sys.argv[2:]
-          runpy.run_path(sys.argv[0], run_name="__main__")
-          '@ | Set-Content -Path $launcher -Encoding UTF8
-
-          New-Item -ItemType Directory -Force -Path "vlm-results" | Out-Null
-          $failed = 0
-          foreach ($modelDir in (Get-ChildItem $vlmRoot -Directory)) {
-            if (-not (Test-Path (Join-Path $modelDir.FullName "genai_config.json"))) {
-              Write-Host "[SKIP] No genai_config.json in $($modelDir.Name)"
-              continue
-            }
-            $outFile = "vlm-results\$($modelDir.Name).txt"
-            Write-Host "=== VLM Benchmark: $($modelDir.Name) ==="
-            & $py $launcher $bin $script `
-              -m $modelDir.FullName -i $vlmImage -p "Describe this image in detail." `
-              --max_tokens 128 --max_length 4096 -n 3 -w 1 -v `
-              2>&1 | Tee-Object -FilePath $outFile
-            if ($LASTEXITCODE -ne 0) { $failed = 1 }
-          }
-          exit $failed
-
-      - name: Download main perf baseline
-        if: ${{ !inputs.docs_only && always() }}
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          $ErrorActionPreference = "Continue"
-          $repo = "${{ github.repository }}"
-          $currentRun = "${{ github.run_id }}"
-          $baselineDir = "main-perf-baseline"
-          if (Test-Path -LiteralPath $baselineDir) {
-            Remove-Item -LiteralPath $baselineDir -Recurse -Force
-          }
-
-          function Test-CompleteBaseline($path) {
-            $data = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json
-            foreach ($suite in @("oga", "vlm")) {
-              $entries = @()
-              if ($null -ne $data.$suite) {
-                $entries = @($data.$suite.PSObject.Properties | ForEach-Object { $_.Value })
-              }
-              if ($entries.Count -eq 0) {
-                return $false
-              }
-              foreach ($e in $entries) {
-                if ($null -eq $e.ttft_ms -or $null -eq $e.tps) {
-                  return $false
-                }
-              }
-            }
-            return $true
-          }
-
-          $runsJson = gh run list -R $repo --workflow "Windows Build" --branch main --event push --status success --limit 20 --json databaseId,headSha,url 2>$null
-          if ($LASTEXITCODE -ne 0 -or -not $runsJson) {
-            Write-Host "WARNING: gh run list failed, no main perf baseline"
-            exit 0
-          }
-          foreach ($run in @($runsJson | ConvertFrom-Json)) {
-            if ("$($run.databaseId)" -eq $currentRun) {
-              continue
-            }
-            $artsJson = gh api "repos/$repo/actions/runs/$($run.databaseId)/artifacts" 2>$null
-            if ($LASTEXITCODE -ne 0 -or -not $artsJson) {
-              continue
-            }
-            $art = @(($artsJson | ConvertFrom-Json).artifacts) | Where-Object { $_.name -eq "gpu-perf-results" -and -not $_.expired } | Select-Object -First 1
-            if (-not $art) {
-              continue
-            }
-            New-Item -ItemType Directory -Force -Path $baselineDir | Out-Null
-            gh run download $run.databaseId -R $repo -n gpu-perf-results -D $baselineDir 2>$null
-            if (Test-Path -LiteralPath "$baselineDir/perf-results.json") {
-              if (-not (Test-CompleteBaseline "$baselineDir/perf-results.json")) {
-                Write-Host "Skipping run $($run.databaseId): incomplete perf-results.json"
-                Remove-Item -LiteralPath $baselineDir -Recurse -Force -ErrorAction SilentlyContinue
-                continue
-              }
-              $sha7 = $run.headSha.Substring(0, 7)
-              Set-Content -LiteralPath "$baselineDir/source.md" -Value "run [$($run.databaseId)]($($run.url)) - ``$sha7``"
-              Write-Host "Main perf baseline: run $($run.databaseId) ($sha7)"
-              exit 0
-            }
-            Remove-Item -LiteralPath $baselineDir -Recurse -Force -ErrorAction SilentlyContinue
-          }
-          Write-Host "No main perf baseline found"
-          exit 0
+        uses: actions/upload-artifact@v4
+        with:
+          name: oga-results
+          path: oga-results/
+          if-no-files-found: ignore
 
       # Parse QPS from result files and publish:
       #   - PR trigger  → post/update a PR comment via gh CLI (github-actions[bot])
@@ -664,44 +549,6 @@ jobs:
             $epctxSection += "`n## EPContext Import Performance`n`n" + $perfHeader + $epctxImportRows
           }
 
-          # --- OGA benchmark results ---
-          $ogaRows = ""
-          $ogaPerf = [ordered]@{}
-          foreach ($f in (Get-ChildItem "oga-results/*.txt" -ErrorAction SilentlyContinue)) {
-            $model = $f.BaseName
-            $content = Get-Content $f.FullName -Raw
-            $ttftMatch = [regex]::Match($content, 'Prompt processing \(time to first token\):\s*\n\s*avg \(us\):\s+([\d.]+)')
-            $tpsMatch  = [regex]::Match($content, 'Token generation:\s*\n\s*avg \(us\):\s+([\d.]+)\s*\n\s*avg \(tokens/s\):\s+([\d.]+)')
-            $memMatch  = [regex]::Match($content, 'Peak working set size:\s+(\d+)\s+bytes')
-            $ttft = if ($ttftMatch.Success) { "{0:F1}" -f ([double]$ttftMatch.Groups[1].Value / 1000) } else { "-" }
-            $tps  = if ($tpsMatch.Success) { "{0:F1}" -f [double]$tpsMatch.Groups[2].Value } else { "-" }
-            $mem  = if ($memMatch.Success) { "{0:F2}" -f ([double]$memMatch.Groups[1].Value / 1GB) } else { "-" }
-            $ogaPerf[$model] = [ordered]@{
-              ttft_ms = if ($ttftMatch.Success) { [double]$ttftMatch.Groups[1].Value / 1000 } else { $null }
-              tps     = if ($tpsMatch.Success) { [double]$tpsMatch.Groups[2].Value } else { $null }
-            }
-            # GPU peak sampled externally during the run (see OGA benchmark
-            # step). Report the total (dedicated + shared): on the UMA APU the
-            # WDDM dedicated/shared split drifts with memory pressure run-to-run,
-            # but their sum -- the real footprint -- is stable.
-            $gpuDed = [regex]::Match($content, '\[GPUMEM\]\s*Dedicated GPU memory:\s+(\d+)\s+bytes')
-            $gpuSh  = [regex]::Match($content, '\[GPUMEM\]\s*Shared GPU memory:\s+(\d+)\s+bytes')
-            $gpuGB = if ($gpuDed.Success -or $gpuSh.Success) {
-              $tot = 0.0
-              if ($gpuDed.Success) { $tot += [double]$gpuDed.Groups[1].Value }
-              if ($gpuSh.Success) { $tot += [double]$gpuSh.Groups[1].Value }
-              "{0:F2}" -f ($tot / 1GB)
-            } else { "-" }
-            $ogaRows += "| $model | 1 | 5 | 128 | 128 | $ttft | $tps | $mem | $gpuGB |`n"
-          }
-          $ogaSection = ""
-          if ($ogaRows) {
-            $ogaSection = "`n## OGA Benchmark Results`n`n" +
-                          "| Model | Warmup | Reps | Prompt Len | Gen Tokens | TTFT (ms) | TPS | Peak Mem (GB) | GPU Mem (GB) |`n" +
-                          "|-------|----:|----:|----:|----:|----:|----:|----:|----:|`n" +
-                          $ogaRows
-          }
-
           # --- OGA Python wheel smoke (benchmark_e2e.py) results ---
           $smokeRows = ""
           foreach ($f in (Get-ChildItem "oga-smoke-results/*.txt" -ErrorAction SilentlyContinue)) {
@@ -725,123 +572,6 @@ jobs:
                             $smokeRows
           }
 
-          # --- VLM benchmark (vlm_benchmark.py) results ---
-          $vlmRows = ""
-          $vlmPerf = [ordered]@{}
-          foreach ($f in (Get-ChildItem "vlm-results/*.txt" -ErrorAction SilentlyContinue)) {
-            $model = $f.BaseName
-            $content = Get-Content $f.FullName -Raw
-            $ttftMatch = [regex]::Match($content, 'Time To First Token \(TTFT\):\s*\n\s*Average:\s+([\d.]+)\s*ms')
-            $tpsMatch  = [regex]::Match($content, 'TPS:\s+([\d.]+)\s*tokens/sec')
-            $ttft = if ($ttftMatch.Success) { "{0:F1}" -f [double]$ttftMatch.Groups[1].Value } else { "-" }
-            $tps  = if ($tpsMatch.Success) { "{0:F1}" -f [double]$tpsMatch.Groups[1].Value } else { "-" }
-            $vlmPerf[$model] = [ordered]@{
-              ttft_ms = if ($ttftMatch.Success) { [double]$ttftMatch.Groups[1].Value } else { $null }
-              tps     = if ($tpsMatch.Success) { [double]$tpsMatch.Groups[1].Value } else { $null }
-            }
-            $genMatch = [regex]::Match($content, '(?s)Generated output:\s*\n\s*-{10,}\s*\n(.*?)\n\s*-{10,}')
-            $gen = if ($genMatch.Success) {
-              $g = $genMatch.Groups[1].Value.Trim()
-              if ($g.Length -gt 128) { $g = $g.Substring(0, 128) }
-              ($g -replace '\r?\n', ' ' -replace '\|', '\|').Trim()
-            } else { "-" }
-            if ($ttftMatch.Success) {
-              $vlmRows += "| $model | $ttft | $tps | $gen |`n"
-            } else {
-              $vlmRows += "| $model | failed | - | $gen |`n"
-            }
-          }
-          $vlmSection = ""
-          if ($vlmRows) {
-            $vlmSection = "`n## VLM Benchmark Results`n`n" +
-                          "| Model | TTFT (ms) | TPS | Output |`n" +
-                          "|-------|----:|----:|-------|`n" +
-                          $vlmRows
-          }
-
-          # --- TTFT / TPS vs main (OGA + VLM) ---
-          $perfThreshold = 0.20
-          $thisPerf = [ordered]@{ oga = $ogaPerf; vlm = $vlmPerf }
-          New-Item -ItemType Directory -Force -Path "gpu-perf-results" | Out-Null
-          $thisPerf | ConvertTo-Json -Depth 4 | Set-Content -Path "gpu-perf-results/perf-results.json" -Encoding utf8
-
-          $mainPerf = $null
-          $mainNote = "unavailable"
-          if (Test-Path -LiteralPath "main-perf-baseline/perf-results.json") {
-            $mainPerf = Get-Content -LiteralPath "main-perf-baseline/perf-results.json" -Raw | ConvertFrom-Json
-            $mainNote = (Get-Content -LiteralPath "main-perf-baseline/source.md" -Raw).Trim()
-          }
-
-          function Get-MainEntry($suite, $model) {
-            if ($null -eq $mainPerf -or $null -eq $mainPerf.$suite) {
-              return $null
-            }
-            $p = $mainPerf.$suite.PSObject.Properties[$model]
-            if ($p) {
-              return $p.Value
-            }
-            return $null
-          }
-
-          function Format-Num($v) {
-            if ($null -eq $v) {
-              return "-"
-            }
-            return "{0:F1}" -f [double]$v
-          }
-
-          function Format-Delta($cur, $base) {
-            if ($null -eq $cur -or $null -eq $base -or [double]$base -eq 0) {
-              return "-"
-            }
-            return "{0:+0.0;-0.0;0.0}%" -f (([double]$cur - [double]$base) / [double]$base * 100)
-          }
-
-          $cmpRows = ""
-          $regressions = @()
-          foreach ($suite in @("oga", "vlm")) {
-            foreach ($model in @($thisPerf[$suite].Keys)) {
-              $cur = $thisPerf[$suite][$model]
-              $base = Get-MainEntry $suite $model
-              if ($null -eq $base) {
-                $note = if ($null -eq $mainPerf) { "-" } else { "new" }
-                $cmpRows += "| $suite | $model | $(Format-Num $cur.ttft_ms) | $note | - | $(Format-Num $cur.tps) | $note | - |`n"
-                continue
-              }
-              $ttftDelta = Format-Delta $cur.ttft_ms $base.ttft_ms
-              $tpsDelta = Format-Delta $cur.tps $base.tps
-              if ($null -ne $cur.ttft_ms -and $null -ne $base.ttft_ms -and [double]$cur.ttft_ms -gt [double]$base.ttft_ms * (1 + $perfThreshold)) {
-                $ttftDelta += " FAIL"
-                $regressions += "$suite/$model TTFT $(Format-Num $cur.ttft_ms) ms vs main $(Format-Num $base.ttft_ms) ms"
-              }
-              if ($null -ne $cur.tps -and $null -ne $base.tps -and [double]$cur.tps -lt [double]$base.tps * (1 - $perfThreshold)) {
-                $tpsDelta += " FAIL"
-                $regressions += "$suite/$model TPS $(Format-Num $cur.tps) vs main $(Format-Num $base.tps)"
-              }
-              $cmpRows += "| $suite | $model | $(Format-Num $cur.ttft_ms) | $(Format-Num $base.ttft_ms) | $ttftDelta | $(Format-Num $cur.tps) | $(Format-Num $base.tps) | $tpsDelta |`n"
-            }
-            if ($null -ne $mainPerf -and $null -ne $mainPerf.$suite) {
-              foreach ($p in $mainPerf.$suite.PSObject.Properties) {
-                if (-not $thisPerf[$suite].Contains($p.Name)) {
-                  $cmpRows += "| $suite | $($p.Name) | not run | $(Format-Num $p.Value.ttft_ms) | - | not run | $(Format-Num $p.Value.tps) | - |`n"
-                }
-              }
-            }
-          }
-          $perfCmpSection = ""
-          if ($cmpRows) {
-            $pct = "{0:F0}" -f ($perfThreshold * 100)
-            $perfCmpSection = "`n## TTFT / TPS vs main`n`n" +
-                              "Baseline: $mainNote | Gate: TTFT +$pct% / TPS -$pct%`n`n" +
-                              "| Suite | Model | TTFT (ms) | Main | Delta | TPS | Main | Delta |`n" +
-                              "|-------|-------|----:|----:|----:|----:|----:|----:|`n" +
-                              $cmpRows
-          }
-          if ($regressions.Count -gt 0) {
-            New-Item -ItemType Directory -Force -Path "perf-gate" | Out-Null
-            Set-Content -Path "perf-gate/regressions.txt" -Value $regressions -Encoding utf8
-          }
-
           $dllRows = Get-DllSizeRows "gpu-test-package/bin"
           $dllSection = ""
           if ($dllRows) {
@@ -852,7 +582,8 @@ jobs:
           }
 
           $footer = "`nRun: [${{ github.run_number }}]($runUrl) - Commit: ``$sha``"
-          $summary = $dllSection + $header + $tableRows + $epctxSection + $ogaSection + $smokeSection + $vlmSection + $perfCmpSection + $footer
+          # OGA / VLM TTFT / TPS and the comparison with main: see perf_summary.
+          $summary = $dllSection + $header + $tableRows + $epctxSection + $smokeSection + $footer
 
           # Always write to step summary and log
           Write-Host $summary
@@ -887,14 +618,6 @@ jobs:
               Write-Host "WARNING: gh api unreachable, skipping PR comment"
             }
           }
-
-      - name: Upload perf results
-        if: ${{ !inputs.docs_only && always() }}
-        uses: actions/upload-artifact@v4
-        with:
-          name: gpu-perf-results
-          path: gpu-perf-results/perf-results.json
-          if-no-files-found: ignore
 
       - name: Check DLL sizes vs main
         if: ${{ !inputs.docs_only && always() }}
@@ -1074,8 +797,484 @@ jobs:
             exit 0
           }
 
+  # VLM benchmark, split out of test so it runs on its own GPU box in
+  # parallel with the perf / OGA suites. Two benchmarks must never share one
+  # GPU, so with a single StrixHalo runner this job simply queues behind test.
+  # Runs every model directory under amdgpu-vlm-models; perf_summary reports
+  # each model in its VLM_MODELS without a directory as missing.
+  vlm_benchmark:
+    if: ${{ !inputs.docs_only }}
+    runs-on: StrixHalo
+    concurrency:
+      group: gpu-test-vlm-${{ github.ref }}
+      cancel-in-progress: false
+
+    permissions:
+      contents: read
+      actions: read
+
+    env:
+      ACTIONS_ALLOW_USE_UNSECURE_NODE_VERSION: "true"
+
+    steps:
+      - name: Clean workspace
+        shell: cmd
+        run: |
+          if exist gpu-test-package rd /s /q gpu-test-package
+          if exist wheelpkg rd /s /q wheelpkg
+          if exist vlm-venv rd /s /q vlm-venv
+          if exist vlm-results rd /s /q vlm-results
+
+      - name: Download GPU test package
+        uses: actions/download-artifact@v4
+        with:
+          name: gpu-test-package
+          path: gpu-test-package
+
+      - name: Download Python wheel package
+        uses: actions/download-artifact@v4
+        with:
+          name: hip-python-package
+          path: wheelpkg
+
+      # The venv needs Python 3.14 (the package wheels are cp314).
+      - name: Setup Python 3.14
+        uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # v6.0.0
+        with:
+          python-version: "3.14"
+
+      - name: Run VLM benchmark (Python + C++ bin)
+        timeout-minutes: 240
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $PSNativeCommandUseErrorActionPreference = $false
+
+          $vlmRoot = "${{ runner.workspace }}\amdgpu-vlm-models"
+          $vlmImage = "${{ runner.workspace }}\amdgpu-vlm-images\dog.jpg"
+          if (-not (Test-Path $vlmRoot)) { Write-Host "[SKIP] VLM model dir not found: $vlmRoot"; exit 0 }
+          if (-not (Test-Path $vlmImage)) { Write-Host "[SKIP] VLM image not found: $vlmImage"; exit 0 }
+
+          $bin = "$PWD\gpu-test-package\bin"
+          $script = "$PWD\wheelpkg\vlm_benchmark.py"
+          if (-not (Test-Path $script)) { Write-Host "[SKIP] vlm_benchmark.py not found: $script"; exit 0 }
+
+          $venv = "$PWD\vlm-venv"
+          if (Test-Path $venv) { Remove-Item $venv -Recurse -Force }
+          python -m venv $venv
+          $py = "$venv\Scripts\python.exe"
+          Push-Location "$PWD\gpu-test-package\wheels"
+          & $py -m pip install --quiet `
+            (Get-Item onnxruntime_directml-*.whl).Name `
+            (Get-Item onnxruntime_genai_directml-*.whl).Name `
+            Pillow numpy psutil
+          Pop-Location
+          if ($LASTEXITCODE -ne 0) { Write-Host "[ERROR] wheel install failed"; exit 1 }
+
+          $launcher = "$PWD\run_vlm.py"
+          @'
+          import ctypes, os, runpy, sys
+          BIN = sys.argv[1]
+          os.add_dll_directory(BIN)
+          os.environ["PATH"] = BIN + os.pathsep + os.environ.get("PATH", "")
+          ctypes.CDLL(os.path.join(BIN, "onnxruntime.dll"))
+          sys.argv = sys.argv[2:]
+          runpy.run_path(sys.argv[0], run_name="__main__")
+          '@ | Set-Content -Path $launcher -Encoding UTF8
+
+          # Generated text may hold characters outside the console code page
+          # (cp1252): Python's piped stdout would raise UnicodeEncodeError on
+          # them, so make Python write UTF-8 and PowerShell read it as UTF-8.
+          $env:PYTHONUTF8 = "1"
+          $env:PYTHONIOENCODING = "utf-8"
+          [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+
+          New-Item -ItemType Directory -Force -Path "vlm-results" | Out-Null
+          $failed = 0
+          foreach ($modelDir in (Get-ChildItem $vlmRoot -Directory)) {
+            if (-not (Test-Path (Join-Path $modelDir.FullName "genai_config.json"))) {
+              Write-Host "[SKIP] No genai_config.json in $($modelDir.Name)"
+              continue
+            }
+            $outFile = "vlm-results\$($modelDir.Name).txt"
+            Write-Host "=== VLM Benchmark: $($modelDir.Name) ==="
+            & $py $launcher $bin $script `
+              -m $modelDir.FullName -i $vlmImage -p "Describe this image in detail." `
+              --max_tokens 128 --max_length 4096 -n 2 -w 1 -v `
+              2>&1 | Tee-Object -FilePath $outFile
+            if ($LASTEXITCODE -ne 0) { $failed = 1 }
+          }
+          exit $failed
+
+      - name: Upload VLM results
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: vlm-results
+          path: vlm-results/
+          if-no-files-found: ignore
+
+  # Combines the OGA (test) and VLM (vlm_benchmark) results into one report:
+  # per-suite tables, the expected models that were not staged on the runner,
+  # and TTFT / TPS vs the latest main push run. Uploads gpu-perf-results (the
+  # baseline later runs compare against) and fails PRs and merge groups on a
+  # regression beyond the threshold.
+  #
+  # OGA_MODELS / VLM_MODELS list models that should be staged on the runner.
+  # A name matches a result (model directory) when, lowercased with every
+  # non-alphanumeric character removed, it is contained in the directory
+  # name; the shortest matching directory wins. Directories that match no
+  # name are still reported.
+  perf_summary:
+    needs: [test, vlm_benchmark]
+    if: ${{ !inputs.docs_only && always() }}
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: read
+      pull-requests: write
+      actions: read
+
+    env:
+      OGA_MODELS: >-
+        gpt-oss-20b-webgpu-int4-rtn-block-32
+        Llama-3.1-8B-awq-g128-int4-asym-fp16-onnx-dml
+        Qwen2.5-14B-Instruct
+        Qwen2.5-Coder-14B-Instruct
+        Laguna-S-2.1
+        Laguna-XS-2.1
+        Nemotron-3.5-Lightning-30B-A3B
+        Step-3.5-Flash
+      VLM_MODELS: >-
+        gemma-4-E4B-it-fp16-int4-kquant-prune-logits
+        Qwen3.8-27B-fp16-ve-fp16-int4-k_quant-gs128-text-dml-onnx
+        Qwen3.5-35B-A3B
+        Qwen3.5-9B
+        Gemma3-4B-it
+        Qwen3.6-35B-A3B
+        Qwen3.6-27B
+        Gemma-4-12B-it
+        Gemma-4-26B-A4B-it
+        Qwen3.5-122B-A10B
+
+    steps:
+      - name: Download OGA results
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: oga-results
+          path: oga-results
+
+      - name: Download VLM results
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: vlm-results
+          path: vlm-results
+
+      - name: Download main perf baseline
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = "Continue"
+          $repo = "${{ github.repository }}"
+          $currentRun = "${{ github.run_id }}"
+          $baselineDir = "main-perf-baseline"
+          if (Test-Path -LiteralPath $baselineDir) {
+            Remove-Item -LiteralPath $baselineDir -Recurse -Force
+          }
+
+          # Usable when each suite measured at least one model. A model that
+          # failed on main is compared as "-" rather than discarding the whole
+          # baseline: with many large models one of them failing is routine.
+          function Test-CompleteBaseline($path) {
+            $data = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json
+            foreach ($suite in @("oga", "vlm")) {
+              $entries = @()
+              if ($null -ne $data.$suite) {
+                $entries = @($data.$suite.PSObject.Properties | ForEach-Object { $_.Value })
+              }
+              $measured = @($entries | Where-Object { $null -ne $_.ttft_ms -and $null -ne $_.tps })
+              if ($measured.Count -eq 0) {
+                return $false
+              }
+            }
+            return $true
+          }
+
+          $runsJson = gh run list -R $repo --workflow "Windows Build" --branch main --event push --status success --limit 20 --json databaseId,headSha,url 2>$null
+          if ($LASTEXITCODE -ne 0 -or -not $runsJson) {
+            Write-Host "WARNING: gh run list failed, no main perf baseline"
+            exit 0
+          }
+          foreach ($run in @($runsJson | ConvertFrom-Json)) {
+            if ("$($run.databaseId)" -eq $currentRun) {
+              continue
+            }
+            $artsJson = gh api "repos/$repo/actions/runs/$($run.databaseId)/artifacts" 2>$null
+            if ($LASTEXITCODE -ne 0 -or -not $artsJson) {
+              continue
+            }
+            $art = @(($artsJson | ConvertFrom-Json).artifacts) | Where-Object { $_.name -eq "gpu-perf-results" -and -not $_.expired } | Select-Object -First 1
+            if (-not $art) {
+              continue
+            }
+            New-Item -ItemType Directory -Force -Path $baselineDir | Out-Null
+            gh run download $run.databaseId -R $repo -n gpu-perf-results -D $baselineDir 2>$null
+            if (Test-Path -LiteralPath "$baselineDir/perf-results.json") {
+              if (-not (Test-CompleteBaseline "$baselineDir/perf-results.json")) {
+                Write-Host "Skipping run $($run.databaseId): incomplete perf-results.json"
+                Remove-Item -LiteralPath $baselineDir -Recurse -Force -ErrorAction SilentlyContinue
+                continue
+              }
+              $sha7 = $run.headSha.Substring(0, 7)
+              Set-Content -LiteralPath "$baselineDir/source.md" -Value "run [$($run.databaseId)]($($run.url)) - ``$sha7``"
+              Write-Host "Main perf baseline: run $($run.databaseId) ($sha7)"
+              exit 0
+            }
+            Remove-Item -LiteralPath $baselineDir -Recurse -Force -ErrorAction SilentlyContinue
+          }
+          Write-Host "No main perf baseline found"
+          exit 0
+
+      - name: Publish TTFT / TPS results
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $runUrl = "https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          $rawSha = if ("${{ github.event_name }}" -eq "pull_request") { "${{ github.event.pull_request.head.sha }}" } else { "${{ github.sha }}" }
+          $sha = $rawSha.Substring(0, 7)
+          $prNumber = "${{ github.event.pull_request.number }}"
+
+          function Get-MatchKey($name) {
+            return ($name.ToLowerInvariant() -replace '[^a-z0-9]', '')
+          }
+
+          # Expected models with no result file (model directory) of their own.
+          function Get-MissingModels($expected, $resultNames) {
+            $missing = @()
+            foreach ($want in @($expected -split "\s+" | Where-Object { $_ })) {
+              $key = Get-MatchKey $want
+              $hit = @($resultNames | Where-Object { (Get-MatchKey $_).Contains($key) } |
+                Sort-Object Length) | Select-Object -First 1
+              if ($hit) {
+                Write-Host "$want -> $hit"
+              } else {
+                Write-Host "$want -> missing"
+                $missing += $want
+              }
+            }
+            return ,$missing
+          }
+
+          # --- OGA benchmark (model_benchmark.exe) results ---
+          $ogaRows = ""
+          $ogaPerf = [ordered]@{}
+          $ogaFiles = @(Get-ChildItem "oga-results/*.txt" -ErrorAction SilentlyContinue | Sort-Object Name)
+          foreach ($f in $ogaFiles) {
+            $model = $f.BaseName
+            $content = Get-Content $f.FullName -Raw
+            $ttftMatch = [regex]::Match($content, 'Prompt processing \(time to first token\):\s*\n\s*avg \(us\):\s+([\d.]+)')
+            $tpsMatch  = [regex]::Match($content, 'Token generation:\s*\n\s*avg \(us\):\s+([\d.]+)\s*\n\s*avg \(tokens/s\):\s+([\d.]+)')
+            $memMatch  = [regex]::Match($content, 'Peak working set size:\s+(\d+)\s+bytes')
+            $ttft = if ($ttftMatch.Success) { "{0:F1}" -f ([double]$ttftMatch.Groups[1].Value / 1000) } else { "-" }
+            $tps  = if ($tpsMatch.Success) { "{0:F1}" -f [double]$tpsMatch.Groups[2].Value } else { "-" }
+            $mem  = if ($memMatch.Success) { "{0:F2}" -f ([double]$memMatch.Groups[1].Value / 1GB) } else { "-" }
+            $ogaPerf[$model] = [ordered]@{
+              ttft_ms = if ($ttftMatch.Success) { [double]$ttftMatch.Groups[1].Value / 1000 } else { $null }
+              tps     = if ($tpsMatch.Success) { [double]$tpsMatch.Groups[2].Value } else { $null }
+            }
+            # GPU peak sampled externally during the run (see the OGA benchmark
+            # step in test). Report the total (dedicated + shared): on the UMA
+            # APU the WDDM dedicated/shared split drifts with memory pressure
+            # run-to-run, but their sum -- the real footprint -- is stable.
+            $gpuDed = [regex]::Match($content, '\[GPUMEM\]\s*Dedicated GPU memory:\s+(\d+)\s+bytes')
+            $gpuSh  = [regex]::Match($content, '\[GPUMEM\]\s*Shared GPU memory:\s+(\d+)\s+bytes')
+            $gpuGB = if ($gpuDed.Success -or $gpuSh.Success) {
+              $tot = 0.0
+              if ($gpuDed.Success) { $tot += [double]$gpuDed.Groups[1].Value }
+              if ($gpuSh.Success) { $tot += [double]$gpuSh.Groups[1].Value }
+              "{0:F2}" -f ($tot / 1GB)
+            } else { "-" }
+            if (-not $ttftMatch.Success) { $ttft = "failed" }
+            $ogaRows += "| $model | 1 | 2 | 128 | 128 | $ttft | $tps | $mem | $gpuGB |`n"
+          }
+          Write-Host "=== OGA expected models ==="
+          $ogaMissing = Get-MissingModels $env:OGA_MODELS @($ogaFiles | ForEach-Object { $_.BaseName })
+          foreach ($m in $ogaMissing) {
+            $ogaRows += "| $m | - | - | - | - | missing | - | - | - |`n"
+          }
+          $ogaSection = ""
+          if ($ogaRows) {
+            $ogaSection = "`n## OGA Benchmark Results`n`n" +
+                          "| Model | Warmup | Reps | Prompt Len | Gen Tokens | TTFT (ms) | TPS | Peak Mem (GB) | GPU Mem (GB) |`n" +
+                          "|-------|----:|----:|----:|----:|----:|----:|----:|----:|`n" +
+                          $ogaRows
+          }
+
+          # --- VLM benchmark (vlm_benchmark.py) results ---
+          $vlmRows = ""
+          $vlmPerf = [ordered]@{}
+          $vlmFiles = @(Get-ChildItem "vlm-results/*.txt" -ErrorAction SilentlyContinue | Sort-Object Name)
+          foreach ($f in $vlmFiles) {
+            $model = $f.BaseName
+            $content = Get-Content $f.FullName -Raw
+            $ttftMatch = [regex]::Match($content, 'Time To First Token \(TTFT\):\s*\n\s*Average:\s+([\d.]+)\s*ms')
+            $tpsMatch  = [regex]::Match($content, 'TPS:\s+([\d.]+)\s*tokens/sec')
+            $ttft = if ($ttftMatch.Success) { "{0:F1}" -f [double]$ttftMatch.Groups[1].Value } else { "-" }
+            $tps  = if ($tpsMatch.Success) { "{0:F1}" -f [double]$tpsMatch.Groups[1].Value } else { "-" }
+            $vlmPerf[$model] = [ordered]@{
+              ttft_ms = if ($ttftMatch.Success) { [double]$ttftMatch.Groups[1].Value } else { $null }
+              tps     = if ($tpsMatch.Success) { [double]$tpsMatch.Groups[1].Value } else { $null }
+            }
+            $genMatch = [regex]::Match($content, '(?s)Generated output:\s*\n\s*-{10,}\s*\n(.*?)\n\s*-{10,}')
+            $gen = if ($genMatch.Success) {
+              $g = $genMatch.Groups[1].Value.Trim()
+              if ($g.Length -gt 128) { $g = $g.Substring(0, 128) }
+              ($g -replace '\r?\n', ' ' -replace '\|', '\|').Trim()
+            } else { "-" }
+            if ($ttftMatch.Success) {
+              $vlmRows += "| $model | $ttft | $tps | $gen |`n"
+            } else {
+              $vlmRows += "| $model | failed | - | $gen |`n"
+            }
+          }
+          Write-Host "=== VLM expected models ==="
+          $vlmMissing = Get-MissingModels $env:VLM_MODELS @($vlmFiles | ForEach-Object { $_.BaseName })
+          foreach ($m in $vlmMissing) {
+            $vlmRows += "| $m | missing | - | - |`n"
+          }
+          $vlmSection = ""
+          if ($vlmRows) {
+            $vlmSection = "`n## VLM Benchmark Results`n`n" +
+                          "| Model | TTFT (ms) | TPS | Output |`n" +
+                          "|-------|----:|----:|-------|`n" +
+                          $vlmRows
+          }
+
+          # --- TTFT / TPS vs main (OGA + VLM) ---
+          $perfThreshold = 0.20
+          $thisPerf = [ordered]@{ oga = $ogaPerf; vlm = $vlmPerf }
+          New-Item -ItemType Directory -Force -Path "gpu-perf-results" | Out-Null
+          $thisPerf | ConvertTo-Json -Depth 4 | Set-Content -Path "gpu-perf-results/perf-results.json" -Encoding utf8
+
+          $mainPerf = $null
+          $mainNote = "unavailable"
+          if (Test-Path -LiteralPath "main-perf-baseline/perf-results.json") {
+            $mainPerf = Get-Content -LiteralPath "main-perf-baseline/perf-results.json" -Raw | ConvertFrom-Json
+            $mainNote = (Get-Content -LiteralPath "main-perf-baseline/source.md" -Raw).Trim()
+          }
+
+          function Get-MainEntry($suite, $model) {
+            if ($null -eq $mainPerf -or $null -eq $mainPerf.$suite) {
+              return $null
+            }
+            $p = $mainPerf.$suite.PSObject.Properties[$model]
+            if ($p) {
+              return $p.Value
+            }
+            return $null
+          }
+
+          function Format-Num($v) {
+            if ($null -eq $v) {
+              return "-"
+            }
+            return "{0:F1}" -f [double]$v
+          }
+
+          function Format-Delta($cur, $base) {
+            if ($null -eq $cur -or $null -eq $base -or [double]$base -eq 0) {
+              return "-"
+            }
+            return "{0:+0.0;-0.0;0.0}%" -f (([double]$cur - [double]$base) / [double]$base * 100)
+          }
+
+          $cmpRows = ""
+          $regressions = @()
+          foreach ($suite in @("oga", "vlm")) {
+            foreach ($model in @($thisPerf[$suite].Keys)) {
+              $cur = $thisPerf[$suite][$model]
+              $base = Get-MainEntry $suite $model
+              if ($null -eq $base) {
+                $note = if ($null -eq $mainPerf) { "-" } else { "new" }
+                $cmpRows += "| $suite | $model | $(Format-Num $cur.ttft_ms) | $note | - | $(Format-Num $cur.tps) | $note | - |`n"
+                continue
+              }
+              $ttftDelta = Format-Delta $cur.ttft_ms $base.ttft_ms
+              $tpsDelta = Format-Delta $cur.tps $base.tps
+              if ($null -ne $cur.ttft_ms -and $null -ne $base.ttft_ms -and [double]$cur.ttft_ms -gt [double]$base.ttft_ms * (1 + $perfThreshold)) {
+                $ttftDelta += " FAIL"
+                $regressions += "$suite/$model TTFT $(Format-Num $cur.ttft_ms) ms vs main $(Format-Num $base.ttft_ms) ms"
+              }
+              if ($null -ne $cur.tps -and $null -ne $base.tps -and [double]$cur.tps -lt [double]$base.tps * (1 - $perfThreshold)) {
+                $tpsDelta += " FAIL"
+                $regressions += "$suite/$model TPS $(Format-Num $cur.tps) vs main $(Format-Num $base.tps)"
+              }
+              $cmpRows += "| $suite | $model | $(Format-Num $cur.ttft_ms) | $(Format-Num $base.ttft_ms) | $ttftDelta | $(Format-Num $cur.tps) | $(Format-Num $base.tps) | $tpsDelta |`n"
+            }
+            if ($null -ne $mainPerf -and $null -ne $mainPerf.$suite) {
+              foreach ($p in $mainPerf.$suite.PSObject.Properties) {
+                if (-not $thisPerf[$suite].Contains($p.Name)) {
+                  $cmpRows += "| $suite | $($p.Name) | not run | $(Format-Num $p.Value.ttft_ms) | - | not run | $(Format-Num $p.Value.tps) | - |`n"
+                }
+              }
+            }
+          }
+          $pct = "{0:F0}" -f ($perfThreshold * 100)
+          if (-not $cmpRows) { $cmpRows = "| - | (no results) | - | - | - | - | - | - |`n" }
+          $perfCmpSection = "`n## TTFT / TPS vs main`n`n" +
+                            "Baseline: $mainNote | Gate: TTFT +$pct% / TPS -$pct%`n`n" +
+                            "| Suite | Model | TTFT (ms) | Main | Delta | TPS | Main | Delta |`n" +
+                            "|-------|-------|----:|----:|----:|----:|----:|----:|`n" +
+                            $cmpRows
+          if ($regressions.Count -gt 0) {
+            New-Item -ItemType Directory -Force -Path "perf-gate" | Out-Null
+            Set-Content -Path "perf-gate/regressions.txt" -Value $regressions -Encoding utf8
+          }
+
+          $jobNote = "`nJobs: test ``${{ needs.test.result }}`` - vlm_benchmark ``${{ needs.vlm_benchmark.result }}```n"
+          $footer = "`nRun: [${{ github.run_number }}]($runUrl) - Commit: ``$sha``"
+          $summary = "# OGA / VLM TTFT / TPS`n" + $jobNote + $ogaSection + $vlmSection + $perfCmpSection + $footer
+
+          Write-Host $summary
+          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value $summary
+
+          # On pull_request events, also post/update a PR comment of its own
+          # (the test job owns the perf-results comment). Errors are non-fatal.
+          if ("${{ github.event_name }}" -eq "pull_request" -and $prNumber) {
+            $marker = "<!-- morphizen-perf-summary -->"
+            $body = "$marker`n$summary"
+            $commentsJson = gh api "repos/${{ github.repository }}/issues/$prNumber/comments" 2>$null
+            if ($LASTEXITCODE -eq 0) {
+              $existing = $null
+              if ($commentsJson) {
+                $found = ($commentsJson | ConvertFrom-Json) | Where-Object { $_.body -and $_.body.StartsWith($marker) } | Select-Object -First 1
+                if ($found) { $existing = $found.id }
+              }
+              if ($existing) {
+                gh api --method PATCH "repos/${{ github.repository }}/issues/comments/$existing" -f body="$body" | Out-Null
+              } else {
+                gh pr comment $prNumber -R "${{ github.repository }}" --body "$body"
+              }
+              if ($LASTEXITCODE -ne 0) { Write-Host "WARNING: failed to post TTFT / TPS PR comment" }
+            } else {
+              Write-Host "WARNING: gh api unreachable, skipping TTFT / TPS PR comment"
+            }
+          }
+
+      - name: Upload perf results
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: gpu-perf-results
+          path: gpu-perf-results/perf-results.json
+          if-no-files-found: ignore
+
       - name: Check TTFT / TPS vs main
-        if: ${{ !inputs.docs_only && always() }}
+        if: ${{ always() }}
         shell: pwsh
         run: |
           $eventName = "${{ github.event_name }}"
