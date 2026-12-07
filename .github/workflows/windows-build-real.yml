@@ -44,6 +44,7 @@ jobs:
       ACTIONS_ALLOW_USE_UNSECURE_NODE_VERSION: "true"
       HIP_ARCHITECTURES: "gfx11-generic;gfx11-7-generic"
       SCCACHE_CACHE_SIZE: "200M"
+      VLM_BENCHMARK_REF: f02a82c8312224ef3e2f673c4c6569d487d47e64
 
     steps:
       # MorphiZen is vendored in-tree as a git subtree under morphizen,
@@ -269,6 +270,8 @@ jobs:
           cp "${{ runner.workspace }}/oga-artifacts/onnxruntime-genai.dll" staging/bin/
           cp "${{ runner.workspace }}/oga-artifacts/model_mm.exe" staging/bin/
           cp "${{ runner.workspace }}/oga-artifacts/benchmark_multimodal.py" staging/bin/
+          curl -fsSL --retry 3 -o staging/bin/vlm_benchmark.py \
+            "https://raw.githubusercontent.com/amd/RyzenAI-SW/$VLM_BENCHMARK_REF/LLM-examples/VLM/vlm_benchmark.py"
 
           # ---------------------------------------------------------------
           # Python wheels (ORT + OGA cp314) bundled into the artifact under
@@ -330,6 +333,61 @@ jobs:
           path: staging/
           retention-days: ${{ (github.ref == 'refs/heads/main' || contains(github.ref, 'release')) && 90 || 3 }}
 
+      # -----------------------------------------------------------------------
+      # Stage the slim runtime package (amdgpu-<version>/): only what an
+      # application needs to run the AMD GPU EP. Unlike gpu-test-package it
+      # omits developer tools, import libraries, the DirectML/MIGraphX
+      # backends, wheels and the MorphiZen config. Selected from staging/bin
+      # with an explicit allowlist so new test tools do not leak into it.
+      # -----------------------------------------------------------------------
+      - name: Stage AMD GPU runtime package
+        id: runtime-pkg
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ github.ref_type }}" = "tag" ]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+          else
+            VERSION="${GITHUB_SHA:0:7}"
+          fi
+          PKG="amdgpu-${VERSION}"
+          DEST="runtimepkg/$PKG"
+          mkdir -p "$DEST"
+          echo "name=$PKG" >> "$GITHUB_OUTPUT"
+
+          shopt -s nullglob
+          # Each pattern must match at least one file in staging/bin.
+          for pat in amdgpu-ep.dll hip-backend.dll amdmlss.dll hipgpu.dll \
+                     'custom_kernels_*.dll' onnxruntime.dll onnxruntime-genai.dll \
+                     'amdhip64*.dll' 'amd_comgr*.dll' 'hiprtc*.dll' \
+                     hipblaslt.dll tensilelite-host.dll; do
+            files=(staging/bin/$pat)
+            if [ ${#files[@]} -eq 0 ]; then
+              echo "ERROR: runtime package file '$pat' missing from staging/bin/"
+              exit 1
+            fi
+            cp "${files[@]}" "$DEST/"
+          done
+          for dir in hipblaslt kernel-tests; do
+            if [ ! -d "staging/bin/$dir" ]; then
+              echo "ERROR: runtime package directory '$dir' missing from staging/bin/"
+              exit 1
+            fi
+            cp -a "staging/bin/$dir" "$DEST/"
+          done
+
+          echo "=== Runtime package contents ==="
+          find "$DEST" -maxdepth 1 | sort
+          echo "Total files: $(find "$DEST" -type f | wc -l)"
+
+      - name: Upload AMD GPU runtime package
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.runtime-pkg.outputs.name }}
+          path: runtimepkg/
+          if-no-files-found: error
+          retention-days: ${{ (github.ref == 'refs/heads/main' || contains(github.ref, 'release')) && 90 || 3 }}
+
       - name: Upload DLL sizes
         uses: actions/upload-artifact@v4
         with:
@@ -339,8 +397,6 @@ jobs:
 
       - name: Stage Python wheel package
         shell: bash
-        env:
-          VLM_BENCHMARK_REF: f02a82c8312224ef3e2f673c4c6569d487d47e64
         run: |
           mkdir -p wheelpkg/wheels
           ORT_WHEEL=$(find "${{ runner.workspace }}/ort-install/wheels" \
