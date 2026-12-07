@@ -196,20 +196,44 @@ module {
 // CHECK: llvm.call @wrap_hipblasLtMatmulStrided({{.*}}, %[[BATCH]], %[[ES]], %[[ZERO]], %[[KN]], %{{[0-9]+}}, %{{[0-9]+}}) : (!llvm.ptr, i32, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64, i64, i64, i64, i64) -> i32
 // CHECK-NOT: llvm.call @wrap_hipblasLtMatmul(
 
-// ----- i32 with a shared A keeps the integer kernel --------------------------
+// ----- i32 with A and B both batched keeps the integer kernel ----------------
+// The integer kernel takes its batch from A, which is B's here too. A shared
+// A against a statically batched B is rejected instead; see
+// test_matmul_i32_shared_a_unsupported.mlir.
 
 module {
-  func.func @test_matmul_i32_shared_a(%ctx: !hip.context,
-                                      %A: memref<8x4xi32, 1>,
-                                      %B: memref<2x4x16xi32, 1>,
-                                      %output: memref<2x8x16xi32, 1>) {
+  func.func @test_matmul_i32_both_batched(%ctx: !hip.context,
+                                          %A: memref<2x8x4xi32, 1>,
+                                          %B: memref<2x4x16xi32, 1>,
+                                          %output: memref<2x8x16xi32, 1>) {
     hip.matmul(%ctx)
-        ins(%A, %B : memref<8x4xi32, 1>, memref<2x4x16xi32, 1>)
+        ins(%A, %B : memref<2x8x4xi32, 1>, memref<2x4x16xi32, 1>)
         outs(%output : memref<2x8x16xi32, 1>)
     return
   }
 }
 
-// CHECK-LABEL: llvm.func @test_matmul_i32_shared_a
+// CHECK-LABEL: llvm.func @test_matmul_i32_both_batched
+// CHECK-NOT: wrap_hipblasLtMatmulStrided
+// CHECK: llvm.call @wrap_matmul_i32(
+
+// ----- i32 with a shared A and a dynamic-batch B keeps the integer kernel ----
+// The batch may be 1 at runtime, where the integer kernel is correct, so this
+// still lowers unchanged. With a batch above 1 only B's first matrix is
+// computed: a known gap until the integer kernel takes a shared A.
+
+module {
+  func.func @test_matmul_i32_shared_a_dynamic_b(%ctx: !hip.context,
+                                                %A: memref<8x4xi32, 1>,
+                                                %B: memref<?x4x16xi32, 1>,
+                                                %output: memref<?x8x16xi32, 1>) {
+    hip.matmul(%ctx)
+        ins(%A, %B : memref<8x4xi32, 1>, memref<?x4x16xi32, 1>)
+        outs(%output : memref<?x8x16xi32, 1>)
+    return
+  }
+}
+
+// CHECK-LABEL: llvm.func @test_matmul_i32_shared_a_dynamic_b
 // CHECK-NOT: wrap_hipblasLtMatmulStrided
 // CHECK: llvm.call @wrap_matmul_i32(

@@ -10,9 +10,10 @@ runtime has to read the same A for every batch element and step B by K * N.
 A rank-2 A and an A with a unit batch dim both take that path, in f32 and
 f16; other element types do not take it and are not covered here.
 
-The batch is static here. With a dynamic batch, the output shape comes from
-the destination that the ONNX conversion builds, which these cases do not
-exercise; the hip-to-llvm lit tests cover a dynamic B at the IR level.
+The batch is static in most cases. The dynamic cases give B and the output a
+symbolic batch dim, so the result is sized from B's runtime extent, and run
+batch 1 as well as a batch above M. Dynamic leading dims on both A and B are
+a known gap and are not covered.
 """
 
 import numpy as np
@@ -30,11 +31,13 @@ BATCHES = [2, 5, 9]
 A_FORMS = {"rank2": lambda m, k: [m, k], "unit": lambda m, k: [1, m, k]}
 
 
-def _model(a_shape, b_shape, dtype, a_const, rng):
+def _model(a_shape, b_shape, dtype, a_const, rng, batch_dim=None):
+    """`batch_dim` names a symbolic batch for B and Y instead of b_shape[0]."""
     tp = np_to_onnx_type(dtype)
-    out_shape = [b_shape[0], a_shape[-2], b_shape[-1]]
+    batch = b_shape[0] if batch_dim is None else batch_dim
+    out_shape = [batch, a_shape[-2], b_shape[-1]]
     a = rng.uniform(-1, 1, a_shape).astype(dtype)
-    inputs = [helper.make_tensor_value_info("B", tp, b_shape)]
+    inputs = [helper.make_tensor_value_info("B", tp, [batch, *b_shape[1:]])]
     inits = []
     if a_const:
         inits.append(numpy_helper.from_array(a, name="A"))
@@ -72,5 +75,22 @@ class TestMatMulSharedA:
         model, a = _model(A_FORMS[form](m, k), [batch, k, n], dtype, False, rng)
         b = rng.uniform(-1, 1, [batch, k, n]).astype(dtype)
         actual, expected = model_runner.run_sample(model, [a, b], reference="cpu")
+        tol = 2e-3 if dtype == np.float16 else 1e-4
+        compare_outputs(actual, expected, atol=tol, rtol=tol)
+
+    @pytest.mark.parametrize("dtype", [np.float32, np.float16], ids=["fp32", "fp16"])
+    @pytest.mark.parametrize("batch", [1, 2, 9])
+    @pytest.mark.parametrize("a_const", [True, False], ids=["const", "input"])
+    @pytest.mark.parametrize("form", list(A_FORMS))
+    def test_shared_a_dynamic_batch(self, model_runner, form, a_const, batch, dtype):
+        """B's batch is symbolic, so Y is sized from its runtime extent."""
+        rng = np.random.default_rng(17)
+        m, k, n = 8, 16, 49
+        model, a = _model(
+            A_FORMS[form](m, k), [batch, k, n], dtype, a_const, rng, "batch"
+        )
+        b = rng.uniform(-1, 1, [batch, k, n]).astype(dtype)
+        inputs = [b] if a_const else [a, b]
+        actual, expected = model_runner.run_sample(model, inputs, reference="cpu")
         tol = 2e-3 if dtype == np.float16 else 1e-4
         compare_outputs(actual, expected, atol=tol, rtol=tol)

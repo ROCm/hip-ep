@@ -71,7 +71,7 @@ struct MatmulOpLowering : public ConvertOpToLLVMPattern<MatmulOp> {
     // 0 and B's K*N. A 1x1 convolution rewritten to `[Cout, Cin] x [N, Cin, P]`
     // is the producer that needs it. The runtime takes only f32 and f16 by
     // element size, so only those element types take this path; any other
-    // type, including i32 (the integer kernel), keeps the path below.
+    // type keeps the path below, where i32 rejects the shape it cannot run.
     //
     // Before:
     //   hip.matmul ins(%W, %X : memref<64x32xf16>, memref<?x32x3136xf16>)
@@ -206,6 +206,20 @@ struct MatmulOpLowering : public ConvertOpToLLVMPattern<MatmulOp> {
     if (AType.getElementType().isInteger(32)) {
       if (transA || transB)
         return op.emitError("hip.matmul of i32 does not support transpose");
+      // The integer kernel takes its batch count from A and has no A batch
+      // stride, so a shared A against a batched B would compute only B's
+      // first matrix and leave the rest of the output unwritten. Only a B
+      // whose static leading sizes multiply past 1 is provably batched. A B
+      // with a dynamic batch still lowers here and is correct only when it
+      // runs with batch 1, which existing i32 graphs may rely on.
+      int64_t bStaticBatch = 1;
+      for (int64_t i : llvm::seq<int64_t>(0, BRank - 2))
+        if (!BType.isDynamicDim(i))
+          bStaticBatch *= BType.getDimSize(i);
+      if (aIsOneMatrix && bStaticBatch > 1)
+        return op.emitError("hip.matmul of i32 does not support a shared A "
+                            "against a batched B: the integer kernel takes "
+                            "its batch count from A");
       SmallVector<Type, 9> i32Params = {ptrType, ptrType, ptrType,
                                         ptrType, i64Type, i64Type,
                                         i64Type, i64Type, i64Type};
