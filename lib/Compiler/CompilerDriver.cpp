@@ -74,16 +74,29 @@ bool hipsrPipelineRequested() {
 // Offload eligible subgraphs to rocMLIR instead of the hipBLASLt/hipDNN
 // library path. Opt-in because it compiles GPU kernels during session
 // creation: a graph with many outlined kernels pays that serially, once per
-// session. hip_env_is_on, not std::getenv -- this code is linked into the
-// static-CRT EP DLL, which cannot see host-process env vars otherwise. It also
-// honours HIPDNN_EP_ROCMLIR=0 as off, so a run can be forced back onto the
-// library path without unsetting the variable.
-bool rocMlirPipelineRequested() {
+// session. The switch is resolved once per session (provider option `rocmlir`,
+// else HIPDNN_EP_ROCMLIR) by resolveRocMlirSettings; "0" turns it off, so a
+// run can be forced back onto the library path without unsetting anything.
+bool rocMlirPipelineRequested(const RocMlirSettings &settings) {
 #ifdef ENABLE_ROCMLIRTRITON
-  return hip_env_is_on("HIPDNN_EP_ROCMLIR");
+  return settings.enabled;
 #else
+  (void)settings;
   return false;
 #endif
+}
+
+// The session's selection when the caller passed one in CompilationOptions,
+// else the env vars (hip-compiler and other callers without provider options).
+RocMlirSettings
+rocMlirSettingsFor(const mlir::hip::CompilationOptionsT &options) {
+  if (!options.rocmlir)
+    return resolveRocMlirSettings(std::nullopt, std::nullopt);
+  RocMlirSettings settings;
+  settings.enabled = options.rocmlir->enabled;
+  settings.autotune = options.rocmlir->autotune;
+  settings.autotuneFromOption = options.rocmlir->autotune_from_option;
+  return settings;
 }
 
 #ifdef ENABLE_ROCMLIRTRITON
@@ -128,13 +141,28 @@ OnnxDialectKind onnxDialectKind() {
 }
 } // namespace
 
-std::string rocMlirArtifactTargetFor(int64_t (*numCU)()) {
+RocMlirSettings
+resolveRocMlirSettings(const std::optional<std::string> &rocmlirOption,
+                       const std::optional<std::string> &autotuneOption) {
+  // hip_get_env, not std::getenv: this code is linked into the static-CRT EP
+  // DLL, which cannot see host-process env vars otherwise.
+  RocMlirSettings settings;
+  settings.enabled = hip_value_is_on(rocmlirOption ? *rocmlirOption
+                                                   : hip_get_env(kRocMlirEnv));
+  settings.autotuneFromOption = autotuneOption.has_value();
+  settings.autotune =
+      autotuneOption ? *autotuneOption : hip_get_env(kRocMlirAutotuneEnv);
+  return settings;
+}
+
+std::string rocMlirArtifactTargetFor(const RocMlirSettings &settings,
+                                     int64_t (*numCU)()) {
 #ifdef ENABLE_ROCMLIRTRITON
   // Mirror the dispatch order in compileImpl: HIPDNN_EP_PIPELINE and
   // HIPDNN_EP_HIPSR take precedence, so the rocMLIR arm (and its HSACO) is
   // not reached under either.
   if (hip_get_env("HIPDNN_EP_PIPELINE").empty() && !hipsrPipelineRequested() &&
-      rocMlirPipelineRequested()) {
+      rocMlirPipelineRequested(settings)) {
     std::string target = mlir::hip::resolveRocMlirArch();
     // Which perfConfig each kernel was tuned to is baked into the embedded
     // HSACO. Autotune runs unless HIP_ROCMLIR_SKIP_BENCHMARKING is set, so
@@ -144,7 +172,7 @@ std::string rocMlirArtifactTargetFor(int64_t (*numCU)()) {
     // graph alone.
     mlir::hip::AutotuneSpace space;
     const bool autotune =
-        !target.empty() && mlir::hip::rocMlirAutotuneFromEnv(space);
+        !target.empty() && mlir::hip::rocMlirAutotuneSpace(settings, space);
     if (autotune)
       target += std::string("+autotune=") + mlir::hip::autotuneSpaceName(space);
     // rock.num_cu changes tile grouping and which split-K variants exist, and
@@ -163,16 +191,17 @@ std::string rocMlirArtifactTargetFor(int64_t (*numCU)()) {
     return target;
   }
 #else
+  (void)settings;
   (void)numCU;
 #endif
   return "";
 }
 
-std::string rocMlirArtifactTarget() {
+std::string rocMlirArtifactTarget(const RocMlirSettings &settings) {
 #ifdef ENABLE_ROCMLIRTRITON
-  return rocMlirArtifactTargetFor(&mlir::hip::resolveRocMlirNumCU);
+  return rocMlirArtifactTargetFor(settings, &mlir::hip::resolveRocMlirNumCU);
 #else
-  return rocMlirArtifactTargetFor(nullptr);
+  return rocMlirArtifactTargetFor(settings, nullptr);
 #endif
 }
 
@@ -364,6 +393,9 @@ bool CompilerDriver::runMLIRPasses(
     mlir::ModuleOp module, const mlir::hip::CompilationOptionsT &options,
     std::string &error_message) {
   mlir::PassManager pm(module.getContext());
+  // Resolved once here and passed down, so the pipeline choice, the autotune
+  // space and the LUT decision all see the same session values.
+  const RocMlirSettings rocMlir = rocMlirSettingsFor(options);
 
   if (hipdnn_ep_timing_enabled())
     pm.enableTiming();
@@ -458,7 +490,7 @@ bool CompilerDriver::runMLIRPasses(
     mlir::hipsr::buildHipsrPipeline(pm, hipsrOpts);
 
     COMPILER_DEBUG_LOG("[CompilerDriver] HIPDNN_EP_HIPSR set\n");
-  } else if (rocMlirPipelineRequested()) {
+  } else if (rocMlirPipelineRequested(rocMlir)) {
 #ifdef ENABLE_ROCMLIRTRITON
     // rocMLIR sits between the ONNX->HIP head and its tail: the rocMLIR fusion
     // needs tensor-level HIP IR, and each kernel's compiled binary has to be
@@ -505,7 +537,8 @@ bool CompilerDriver::runMLIRPasses(
       // Autotuning skips the perfConfigs under which rocMLIR cannot pack an
       // i4 filter; the default perfConfig is one of them for f32.
       mlir::hip::AutotuneSpace int4Space;
-      fuseOpts.int4Weights = mlir::hip::rocMlirAutotuneFromEnv(int4Space);
+      fuseOpts.int4Weights =
+          mlir::hip::rocMlirAutotuneSpace(rocMlir, int4Space);
       if (mlir::failed(headPm.run(module))) {
         error_message = "ONNX->HIP passes before the rocMLIR fusion failed";
         return false;
@@ -554,23 +587,23 @@ bool CompilerDriver::runMLIRPasses(
     // function_refs into it.
     std::optional<mlir::hip::RocMlirAutotuner> autotuner;
     mlir::hip::AutotuneSpace autotuneSpace;
-    if (mlir::hip::rocMlirAutotuneFromEnv(autotuneSpace)) {
+    if (mlir::hip::rocMlirAutotuneSpace(rocMlir, autotuneSpace)) {
       mlir::hip::AutotuneOptions autotuneOpts;
       autotuneOpts.space = autotuneSpace;
       mlir::hip::rocMlirAutotuneBenchmarkFromEnv(autotuneOpts.benchmark);
       autotuneOpts.log = embedOpts.log;
       autotuneOpts.logPrefix = "[CompilerDriver/rocmlir-autotune]";
       // problemCachePath stays empty here. The shipped LUT is skipped only
-      // when HIPDNN_EP_ROCMLIR_AUTOTUNE is set explicitly.
+      // when rocmlir_autotune / HIPDNN_EP_ROCMLIR_AUTOTUNE names a space.
       autotuneOpts.tuningTypeProvided =
-          !hip_get_env("HIPDNN_EP_ROCMLIR_AUTOTUNE").empty();
+          mlir::hip::rocMlirTuningTypeProvided(rocMlir);
       autotuner.emplace(embedOpts.arch, autotuneOpts);
       // Refuse rather than fall back to the default perfConfig. By this point
-      // rocMlirArtifactTarget() has already stamped +autotune=<space> into the
-      // metadata, so continuing would label an untuned artifact as tuned --
-      // and carrying it to a machine with a working runtime would then pass
-      // the cache check and reuse position 0 for good. Unusable means no HIP
-      // runtime or no visible device, which the autotuner has already
+      // rocMlirArtifactTarget(settings) has already stamped +autotune=<space>
+      // into the metadata, so continuing would label an untuned artifact as
+      // tuned -- and carrying it to a machine with a working runtime would then
+      // pass the cache check and reuse position 0 for good. Unusable means no
+      // HIP runtime or no visible device, which the autotuner has already
       // described on the log.
       if (!autotuner->isUsable()) {
         error_message = "rocMLIR autotune could not reach a HIP device; set "

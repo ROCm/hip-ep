@@ -109,19 +109,28 @@ bool rocMlirSkipBenchmarking() {
   return value != "0";
 }
 
-bool rocMlirAutotuneFromEnv(AutotuneSpace &out) {
+bool rocMlirAutotuneSpace(const ::hip::compiler::RocMlirSettings &settings,
+                          AutotuneSpace &out) {
   if (rocMlirSkipBenchmarking())
     return false;
-  std::string mode = hip_get_env("HIPDNN_EP_ROCMLIR_AUTOTUNE");
+  const std::string &mode = settings.autotune;
   if (mode.empty()) {
     out = AutotuneSpace::Quick;
     return true;
   }
   if (parseAutotuneSpace(mode, out))
     return true;
-  llvm::errs() << "warning: unknown HIPDNN_EP_ROCMLIR_AUTOTUNE='" << mode
-               << "'; using quick. Set HIP_ROCMLIR_SKIP_BENCHMARKING=1 to "
-                  "skip benchmarking (expected quick, full, or exhaustive).\n";
+  if (settings.autotuneFromOption)
+    llvm::errs()
+        << "warning: unknown provider option "
+        << ::hip::compiler::kRocMlirAutotuneOption << "='" << mode
+        << "'; using quick. Set HIP_ROCMLIR_SKIP_BENCHMARKING=1 to "
+           "skip benchmarking (expected quick, full, or exhaustive).\n";
+  else
+    llvm::errs()
+        << "warning: unknown HIPDNN_EP_ROCMLIR_AUTOTUNE='" << mode
+        << "'; using quick. Set HIP_ROCMLIR_SKIP_BENCHMARKING=1 to "
+           "skip benchmarking (expected quick, full, or exhaustive).\n";
   out = AutotuneSpace::Quick;
   return true;
 }

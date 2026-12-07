@@ -72,13 +72,16 @@ opening the artifact. `NATIVE` is available only when the EP is built with
 setup throws `std::runtime_error`. See [native-vs-ir-comparison.md](../native-vs-ir-comparison.md).
 
 `Metadata.rocmlir_arch` records what the embedded rocMLIR code objects were
-built for, not only the GPU arch: it is `hip::compiler::rocMlirArtifactTarget()`,
-which is empty when `HIPDNN_EP_ROCMLIR` was off, the arch with an
+built for, not only the GPU arch: it is `hip::compiler::rocMlirArtifactTarget()`
+of the session's rocMLIR settings (provider options `rocmlir` /
+`rocmlir_autotune` over `HIPDNN_EP_ROCMLIR` / `HIPDNN_EP_ROCMLIR_AUTOTUNE`, see
+[compilation-options.md](compilation-options.md#rocmlir-selection)),
+which is empty when rocMLIR was off, the arch with an
 `+autotune=<space>` suffix when rocMLIR benchmarked perfConfigs
 (`gfx1151+autotune=quick`, `gfx1151+autotune=full`), and the arch alone when
 `HIP_ROCMLIR_SKIP_BENCHMARKING` compiled the default perfConfig (`gfx1151`).
-There is no `+lut=` fingerprint. A provided `HIPDNN_EP_ROCMLIR_AUTOTUNE`
-skips the shipped `tools/problem-cache/lut/*.fb`; when it is unset, the shipped
+There is no `+lut=` fingerprint. A non-empty `rocmlir_autotune` /
+`HIPDNN_EP_ROCMLIR_AUTOTUNE` skips the shipped `tools/problem-cache/lut/*.fb`; when it is unset, the shipped
 table is consulted before the search. `hip-rocmlir-compiler` still honors
 `--problem-cache` / `HIP_ROCMLIR_PROBLEM_CACHE` ahead of the search. The
 provider does not read `HIP_ROCMLIR_PROBLEM_CACHE`. `hip-rocmlir-compiler` and
