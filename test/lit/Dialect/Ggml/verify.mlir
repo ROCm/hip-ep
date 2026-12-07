@@ -201,3 +201,51 @@ func.func @reshape_cardinality_overflow(
         ne = [4294967296, 4294967296, 1, 1], nb = [4, 4, 4, 4], offset = 0>>
   return
 }
+
+// -----
+
+// A sort yields indices, one per element.
+
+func.func @argsort_indices(%input: tensor<1x1x4x8xf32>) {
+  // expected-error @below {{requires an i32 result}}
+  %0 = "ggml.argsort"(%input) <{order = #ggml.sort_order<descending>}>
+    : (tensor<1x1x4x8xf32>) -> tensor<1x1x4x8xf32>
+  return
+}
+
+// -----
+
+func.func @top_k_wider_than_row(%input: tensor<1x1x4x8xf32>) {
+  // expected-error @below {{requires a static k of at most the row's length}}
+  %0 = "ggml.top_k"(%input) : (tensor<1x1x4x8xf32>) -> tensor<1x1x4x9xi32>
+  return
+}
+
+// -----
+
+func.func @sum_rows_keeps_rows(%input: tensor<1x1x4x8xf32>) {
+  // expected-error @below {{requires result innermost dimension to be one}}
+  %0 = "ggml.sum_rows"(%input) : (tensor<1x1x4x8xf32>) -> tensor<1x1x4x2xf32>
+  return
+}
+
+// -----
+
+// ALiBi's slopes bias a mask; without one there is nothing to bias.
+
+func.func @soft_max_bias_without_mask(%input: tensor<1x1x4x8xf32>) {
+  // expected-error @below {{positive `max_bias` requires a mask operand}}
+  %0 = "ggml.soft_max"(%input) <{operandSegmentSizes = array<i32: 1, 0, 0>,
+      scale = 1.0 : f32, max_bias = 8.0 : f32}>
+    : (tensor<1x1x4x8xf32>) -> tensor<1x1x4x8xf32>
+  return
+}
+
+// -----
+
+func.func @clamp_nan(%input: tensor<1x1x4x8xf32>) {
+  // expected-error @below {{requires non-NaN `minimum` and `maximum`}}
+  %0 = "ggml.clamp"(%input) <{minimum = 0x7FC00000 : f32, maximum = 1.0 : f32}>
+    : (tensor<1x1x4x8xf32>) -> tensor<1x1x4x8xf32>
+  return
+}
