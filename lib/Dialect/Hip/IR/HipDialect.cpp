@@ -5025,6 +5025,12 @@ LogicalResult MlaAttentionOp::verify() {
     return emitOpError("cache must be [B, 1, T, kv_lora_rank + qk_rope_dim]");
   if (!lastDimIs(getOutput(), 3, heads * dv))
     return emitOpError("output must be [B, S, num_heads * v_dim]");
+  auto q = cast<ShapedType>(getQuery().getType());
+  auto out = cast<ShapedType>(getOutput().getType());
+  if (!staticDimsAgree({q, cacheType, out}, 0))
+    return emitOpError("query, cache and output must have the same batch");
+  if (!staticDimsAgree({q, out}, 1))
+    return emitOpError("query and output must have the same sequence length");
   auto isF16 = [](Value v) {
     return !v || cast<ShapedType>(v.getType()).getElementType().isF16();
   };
@@ -5033,10 +5039,8 @@ LogicalResult MlaAttentionOp::verify() {
     return emitOpError("query, cache, output and scales must be fp16");
   if (Value lengths = getKvSeqlen()) {
     auto t = cast<ShapedType>(lengths.getType());
-    auto q = cast<ShapedType>(getQuery().getType());
     if (t.getRank() != 1 || !t.getElementType().isInteger(64) ||
-        (!t.isDynamicDim(0) && !q.isDynamicDim(0) &&
-         t.getDimSize(0) != q.getDimSize(0)))
+        !staticDimsAgree({t, q, cacheType, out}, 0))
       return emitOpError("kv_seqlen must be [B] int64");
   }
 
