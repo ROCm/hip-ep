@@ -133,8 +133,12 @@ Attribute getFillValue(PadOp pad) {
 }
 
 bool fillWithSameValue(PadOp inner, PadOp outer) {
+  // One fill operand is one value only where no static_constant_value
+  // replaces it.
   if (inner.getConstantValue() &&
-      inner.getConstantValue() == outer.getConstantValue())
+      inner.getConstantValue() == outer.getConstantValue() &&
+      !inner.getStaticConstantValueAttr() &&
+      !outer.getStaticConstantValueAttr())
     return true;
   Attribute innerFill = getFillValue(inner);
   return innerFill && innerFill == getFillValue(outer);
