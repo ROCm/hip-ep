@@ -2604,6 +2604,20 @@ int wrap_scatter_nd(RuntimeState *state, void *data, void *indices,
                     const int64_t *output_shape, int64_t output_rank,
                     int64_t reduction_id, int64_t data_type);
 
+// hip.tensor_scatter over buffers viewed as [batch, outer, axis_size, inner]
+// (updates: [batch, outer, update_len, inner]): output := data unless they
+// share a buffer, then output[b, o, w, :] = updates[b, o, t, :] with
+// w = offsets[b] + t (device int64 [batch], null = 0), modulo axis_size
+// when `circular`. shape_mismatch is nonzero when a runtime dim of output,
+// updates (outside the axis) or offsets differs from data; the call then
+// fails, as it does when update_len > axis_size, or when data (unless it is
+// output itself), updates or offsets overlaps output.
+int wrap_tensor_scatter(RuntimeState *state, void *data, void *updates,
+                        void *offsets, void *output, int64_t elem_bytes,
+                        int64_t batch, int64_t outer, int64_t axis_size,
+                        int64_t update_len, int64_t inner, int64_t circular,
+                        int64_t shape_mismatch);
+
 //===----------------------------------------------------------------------===//
 // ONNX Loop Drivers
 //===----------------------------------------------------------------------===//
