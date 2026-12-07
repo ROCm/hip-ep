@@ -77,8 +77,8 @@ MXFP4) or dense F32/F16, F16 KV caches, and the operations
 `lib/HipepBackend/Ops.cpp` lists - `ADD`, `MUL`, `RMS_NORM`, `MUL_MAT` (by
 packed, F32, F16 or BF16 weights), `ROPE` (normal, NEOX and multi-section,
 with YaRN), `GLU` (SwiGLU, SWIGLU_OAI, GEGLU and GEGLU_ERF,
-of two operands or the halves of one), `GET_ROWS` (F32, or the rows of one
-packed table, decoded), `SET_ROWS` (F32 rows
+of two operands or the halves of one), `GET_ROWS` (F32 or I32, or the rows
+of one packed table, decoded), `SET_ROWS` (F32 rows
 into an F16 cache, or an F32 state), `FLASH_ATTN_EXT` (masked, with or without attention sinks,
 head widths 40 to 128, 256 and, grouped, 512, on llama.cpp's tile kernel), the views (`VIEW`,
 `RESHAPE`, `PERMUTE`, `TRANSPOSE`), a router's `SOFT_MAX`, `ARGSORT`, `TOP_K`,
