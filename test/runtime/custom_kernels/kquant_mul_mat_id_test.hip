@@ -287,6 +287,23 @@ bool outOfRange(hipStream_t stream) {
   return true;
 }
 
+/// An up format the SwiGLU does not know: refused, not divided by.
+bool invalidFormat(hipStream_t stream) {
+  DeviceBuffer buffer(kExperts * kN * kBlocksPerRow * sizeof(Q4KBlock));
+  ErrorFlag flag;
+  if (!buffer.get() || !flag.clear())
+    return false;
+  if (hip_kquant_mul_mat_id_swiglu_q8_1(
+          stream, buffer.get(), buffer.get(), buffer.get(),
+          static_cast<const int32_t *>(buffer.get()),
+          static_cast<float *>(buffer.get()), 1, 1, kSelected, kExperts, kN, kK,
+          HIP_KQUANT_FORMAT_Q4_K, -1, flag.device.get()) != -1) {
+    std::fprintf(stderr, "%s: an unknown up format was accepted\n", kTestName);
+    return false;
+  }
+  return true;
+}
+
 } // namespace
 
 int main() {
@@ -319,6 +336,7 @@ int main() {
     passed &= weightedSum<Q6KBlock>(stream, HIP_KQUANT_FORMAT_Q6_K, tokens,
                                     "weighted sum Q6_K");
   }
+  passed &= invalidFormat(stream);
   passed &= outOfRange(stream);
   (void)hipStreamDestroy(stream);
   std::printf("%s: %s\n", kTestName, passed ? "passed" : "FAILED");
