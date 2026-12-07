@@ -145,6 +145,37 @@ func.func @output_batch(%ctx: !hip.context, %q: memref<2x4x512xf16, 1>,
 
 // -----
 
+// A dynamic query batch does not hide two static batches that differ.
+func.func @dynamic_query_batch(%ctx: !hip.context, %q: memref<?x4x512xf16, 1>,
+    %k: memref<1x2x16x64xf16, 1>, %v: memref<2x2x16x64xf16, 1>,
+    %out: memref<?x4x512xf16, 1>) {
+  // expected-error @+1 {{query, key, value and output must have the same batch}}
+  hip.gqa_cached(%ctx)
+      ins(%q, %k, %v : memref<?x4x512xf16, 1>, memref<1x2x16x64xf16, 1>,
+          memref<2x2x16x64xf16, 1>)
+      outs(%out : memref<?x4x512xf16, 1>)
+      {num_heads = 8 : i64, kv_num_heads = 2 : i64, scale = 0.125 : f32}
+  return
+}
+
+// -----
+
+func.func @kv_seqlen_batch_dynamic_query(%ctx: !hip.context,
+    %q: memref<?x4x512xf16, 1>, %k: memref<2x2x16x64xf16, 1>,
+    %v: memref<2x2x16x64xf16, 1>, %lengths: memref<1xi64, 1>,
+    %out: memref<?x4x512xf16, 1>) {
+  // expected-error @+1 {{kv_seqlen must be [B] int64}}
+  hip.gqa_cached(%ctx)
+      ins(%q, %k, %v : memref<?x4x512xf16, 1>, memref<2x2x16x64xf16, 1>,
+          memref<2x2x16x64xf16, 1>)
+      kv_seqlen(%lengths : memref<1xi64, 1>)
+      outs(%out : memref<?x4x512xf16, 1>)
+      {num_heads = 8 : i64, kv_num_heads = 2 : i64, scale = 0.125 : f32}
+  return
+}
+
+// -----
+
 func.func @output_seq(%ctx: !hip.context, %q: memref<1x4x512xf16, 1>,
     %k: memref<1x2x16x64xf16, 1>, %v: memref<1x2x16x64xf16, 1>,
     %out: memref<1x1x512xf16, 1>) {

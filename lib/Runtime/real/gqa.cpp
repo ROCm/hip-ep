@@ -3556,7 +3556,8 @@ int32_t gqa_read_seqlens_k(RuntimeState *state, hipStream_t stream,
 }
 
 const void *gqa_seqlens_from_lengths(RuntimeState *state, hipStream_t stream,
-                                     const void *kv_seqlen, int64_t B) {
+                                     const void *kv_seqlen, int64_t B,
+                                     int64_t S, int64_t T) {
   if (B > state->kv_seqlens_cap) {
     if (state->kv_seqlens &&
         hipdnn_ep_state_device_free(state, state->kv_seqlens) != hipSuccess)
@@ -3572,10 +3573,17 @@ const void *gqa_seqlens_from_lengths(RuntimeState *state, hipStream_t stream,
   }
   if (state->seqlens_k_cached_ptr == state->kv_seqlens)
     state->seqlens_k_cached_valid = false;
-  if (hip_lengths_to_seqlens_k(stream, static_cast<const int64_t *>(kv_seqlen),
-                               static_cast<int32_t *>(state->kv_seqlens),
-                               B) != 0)
+  if (hip_lengths_to_seqlens_k(
+          stream, static_cast<const int64_t *>(kv_seqlen),
+          static_cast<int32_t *>(state->kv_seqlens), B, S, T,
+          static_cast<int *>(
+              hipdnn_ep_state_get_error_flag_device_ptr(state))) != 0) {
+    fprintf(stderr,
+            "gqa_seqlens_from_lengths: no valid length range for %lld query "
+            "rows over %lld rows, or the launch failed\n",
+            (long long)S, (long long)T);
     return nullptr;
+  }
   return state->kv_seqlens;
 }
 
@@ -3618,7 +3626,8 @@ int wrap_gqa_cached(RuntimeState *state, int op_state_slot, void *query,
     return finish(-1);
   const void *seqlens = nullptr;
   if (kv_seqlen) {
-    seqlens = gqa_seqlens_from_lengths(state, stream, kv_seqlen, batch);
+    seqlens = gqa_seqlens_from_lengths(state, stream, kv_seqlen, batch,
+                                       seq_len_q, kv_rows);
     if (!seqlens)
       return finish(-1);
   }

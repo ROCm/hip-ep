@@ -12,7 +12,8 @@ hold large noise, so reading any of them shows up in the output. The cases
 cover a first prefill, a chunked prefill over a past, and decode steps, for
 BNSH (rank-4) and BSD (rank-3) Q/K/V with 8 query heads over 2 KV heads, plus
 a batch of two sequences with different valid lengths, geometries without a
-fused kernel, and two Attention nodes with different masks in one run.
+fused kernel, two Attention nodes with different masks in one run, and valid
+lengths outside [S, rows], which fail the run.
 """
 
 import numpy as np
@@ -63,6 +64,23 @@ def _make_model(d, bnsh, batch=1, h=H, g=G, masks=1):
     # load yet.
     model.ir_version = 11
     return model
+
+
+def _ep_session(model_runner, model, path):
+    """A session on the HIP EP alone, for runs that must fail on the EP."""
+    import onnx
+    import onnxruntime as ort
+
+    backend = model_runner.backend
+    if not hasattr(backend, "_ep_device"):
+        pytest.skip("requires the ORT EP backend")
+    onnx.save(model, path)
+    options = ort.SessionOptions()
+    options.add_session_config_entry("session.disable_cpu_ep_fallback", "1")
+    options.add_provider_for_devices(
+        [backend._ep_device], dict(backend._provider_options)
+    )
+    return ort.InferenceSession(str(path), sess_options=options)
 
 
 class TestAttentionNonpad:
@@ -152,3 +170,31 @@ class TestAttentionNonpad:
         masks = [np.ones((1, past + seq), np.int64) for past in pasts]
         actual, expected = model_runner.run_sample(model, [q, *kv, *masks])
         compare_outputs(actual, expected, atol=1e-2, rtol=1e-2, cos_threshold=0.999)
+
+    @pytest.mark.parametrize("seq,rows", [(37, 200), (1, 700)], ids=["chunk", "decode"])
+    def test_length_out_of_range(self, model_runner, tmp_path, seq, rows):
+        """A valid length above the buffer rows, or below the query rows (0
+        for decode), fails the run instead of reading past K/V or attending
+        over padding; an in-range run on the same session still succeeds."""
+        d = 128
+        session = _ep_session(
+            model_runner,
+            _make_model(d, bnsh=True),
+            tmp_path / f"nonpad_range_{seq}.onnx",
+        )
+        rng = np.random.default_rng(7243)
+        feeds = {
+            "q": (rng.standard_normal((1, H, seq, d)) * 0.5).astype(np.float16),
+            "k": rng.standard_normal((1, G, rows, d)).astype(np.float16),
+            "v": rng.standard_normal((1, G, rows, d)).astype(np.float16),
+        }
+
+        def mask(length):
+            m = np.zeros((1, max(length, 1)), np.int64)
+            m[:, :length] = 1
+            return m
+
+        for length in (rows + 1, seq - 1):
+            with pytest.raises(Exception):
+                session.run(None, {**feeds, "mask_0": mask(length)})
+        session.run(None, {**feeds, "mask_0": mask(rows)})

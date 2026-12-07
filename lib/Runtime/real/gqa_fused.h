@@ -37,10 +37,12 @@ int gqa_attend_past(RuntimeState *state, hipStream_t stream, const void *query,
 // int32 seqlens_k (kv_seqlen[b] - 1) from int64 kv_seqlen [B], written to the
 // state-wide buffer so every layer passes the same pointer (the per-Compute
 // seqlens_k cache is keyed on it). Every call invalidates that cache: the
-// lengths may differ from the previous call's. Returns that buffer, or null
-// on failure.
+// lengths may differ from the previous call's. A length outside [S, T] (S
+// query rows over T buffer rows) is clamped into it and fails the run through
+// the session's device error flag. Returns that buffer, or null on failure.
 const void *gqa_seqlens_from_lengths(RuntimeState *state, hipStream_t stream,
-                                     const void *kv_seqlen, int64_t B);
+                                     const void *kv_seqlen, int64_t B,
+                                     int64_t S, int64_t T);
 
 // seqlens_k[0] (int32, total - 1) on the host for B == 1 through the
 // per-Compute cache the fused attention reads too, so all layers sharing one

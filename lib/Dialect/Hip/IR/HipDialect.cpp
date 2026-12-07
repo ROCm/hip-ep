@@ -1001,6 +1001,21 @@ static bool extentsAgree(int64_t a, int64_t b) {
   return ShapedType::isDynamic(a) || ShapedType::isDynamic(b) || a == b;
 }
 
+// The static sizes of dim `dim` across `types` are all equal; dynamic ones
+// are skipped. Unlike extentsAgree against one reference, a dynamic reference
+// does not let two other static sizes differ.
+static bool staticDimsAgree(ArrayRef<ShapedType> types, int64_t dim) {
+  std::optional<int64_t> size;
+  for (ShapedType t : types) {
+    if (t.isDynamicDim(dim))
+      continue;
+    if (size && *size != t.getDimSize(dim))
+      return false;
+    size = t.getDimSize(dim);
+  }
+  return true;
+}
+
 static LogicalResult verifyPositivePair(Operation *op, ArrayAttr attr,
                                         StringRef name) {
   if (attr.size() != 2)
@@ -4998,14 +5013,10 @@ LogicalResult GqaCachedOp::verify() {
   auto dimIs = [](ShapedType t, int64_t dim, int64_t want) {
     return t.isDynamicDim(dim) || t.getDimSize(dim) == want;
   };
-  auto sameDim = [](ShapedType a, int64_t da, ShapedType b, int64_t db) {
-    return a.isDynamicDim(da) || b.isDynamicDim(db) ||
-           a.getDimSize(da) == b.getDimSize(db);
-  };
-  if (!sameDim(q, 0, k, 0) || !sameDim(q, 0, v, 0) || !sameDim(q, 0, out, 0))
+  if (!staticDimsAgree({q, k, v, out}, 0))
     return emitOpError("query, key, value and output must have the same "
                        "batch");
-  if (!sameDim(q, 1, out, 1))
+  if (!staticDimsAgree({q, out}, 1))
     return emitOpError("query and output must have the same sequence length");
   if (!dimIs(k, 1, kvHeads) || !dimIs(v, 1, kvHeads))
     return emitOpError("key and value must have kv_num_heads heads");
@@ -5019,8 +5030,7 @@ LogicalResult GqaCachedOp::verify() {
   if (Value lengths = getKvSeqlen()) {
     auto t = cast<ShapedType>(lengths.getType());
     if (t.getRank() != 1 || !t.getElementType().isInteger(64) ||
-        (!t.isDynamicDim(0) && !q.isDynamicDim(0) &&
-         t.getDimSize(0) != q.getDimSize(0)))
+        !staticDimsAgree({t, q, k, v, out}, 0))
       return emitOpError("kv_seqlen must be [B] int64");
   }
   return success();

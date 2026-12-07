@@ -4947,6 +4947,9 @@ def Hip_GqaCachedOp : Hip_DpsOp_AutoReifyInfer<"gqa_cached", "Output",
     the first Tv = kv_seqlen[b] rows of batch b are valid and the remaining
     rows are not read; S <= Tv <= T. Query row i attends to rows
     0 .. Tv - S + i, so the queries are the last S of the Tv valid positions.
+    A length outside [S, T] fails the run through the session's device error
+    flag; the attention then reads the length clamped into that range, so it
+    never reads past the buffer.
     This is ONNX Attention with is_causal = 1 and nonpad_kv_seqlen.
 
     Result per head: softmax(scale * Q_h K_h^T + causal mask) V_h.
