@@ -204,3 +204,56 @@ func.func @kv_seqlen_batch(%ctx: !hip.context,
        qk_rope_dim = 64 : i64, v_dim = 128 : i64, scale = 0.195 : f32}
   return
 }
+
+// -----
+
+// A dynamic query batch does not hide two static batches that differ.
+func.func @cache_batch_dynamic_query(%ctx: !hip.context,
+    %q: memref<?x1x4096xf16, 1>, %cache: memref<1x1x8x320xf16, 1>,
+    %kb: memref<256x2048xf16, 1>, %vb: memref<256x4096xf16, 1>,
+    %out: memref<2x1x4096xf16, 1>) {
+  // expected-error @+1 {{query, cache and output must have the same batch}}
+  hip.mla_attention(%ctx)
+      ins(%q, %cache, %kb, %vb : memref<?x1x4096xf16, 1>,
+          memref<1x1x8x320xf16, 1>, memref<256x2048xf16, 1>,
+          memref<256x4096xf16, 1>)
+      outs(%out : memref<2x1x4096xf16, 1>)
+      {num_heads = 32 : i64, kv_lora_rank = 256 : i64, qk_nope_dim = 64 : i64,
+       qk_rope_dim = 64 : i64, v_dim = 128 : i64, scale = 0.195 : f32}
+  return
+}
+
+// -----
+
+func.func @output_seq(%ctx: !hip.context,
+    %q: memref<1x4x4096xf16, 1>, %cache: memref<1x1x8x320xf16, 1>,
+    %kb: memref<256x2048xf16, 1>, %vb: memref<256x4096xf16, 1>,
+    %out: memref<1x1x4096xf16, 1>) {
+  // expected-error @+1 {{query and output must have the same sequence length}}
+  hip.mla_attention(%ctx)
+      ins(%q, %cache, %kb, %vb : memref<1x4x4096xf16, 1>,
+          memref<1x1x8x320xf16, 1>, memref<256x2048xf16, 1>,
+          memref<256x4096xf16, 1>)
+      outs(%out : memref<1x1x4096xf16, 1>)
+      {num_heads = 32 : i64, kv_lora_rank = 256 : i64, qk_nope_dim = 64 : i64,
+       qk_rope_dim = 64 : i64, v_dim = 128 : i64, scale = 0.195 : f32}
+  return
+}
+
+// -----
+
+func.func @kv_seqlen_batch_dynamic_query(%ctx: !hip.context,
+    %q: memref<?x1x4096xf16, 1>, %cache: memref<2x1x8x320xf16, 1>,
+    %kb: memref<256x2048xf16, 1>, %vb: memref<256x4096xf16, 1>,
+    %lengths: memref<1xi64, 1>, %out: memref<?x1x4096xf16, 1>) {
+  // expected-error @+1 {{kv_seqlen must be [B] int64}}
+  hip.mla_attention(%ctx)
+      ins(%q, %cache, %kb, %vb : memref<?x1x4096xf16, 1>,
+          memref<2x1x8x320xf16, 1>, memref<256x2048xf16, 1>,
+          memref<256x4096xf16, 1>)
+      kv_seqlen(%lengths : memref<1xi64, 1>)
+      outs(%out : memref<?x1x4096xf16, 1>)
+      {num_heads = 32 : i64, kv_lora_rank = 256 : i64, qk_nope_dim = 64 : i64,
+       qk_rope_dim = 64 : i64, v_dim = 128 : i64, scale = 0.195 : f32}
+  return
+}
