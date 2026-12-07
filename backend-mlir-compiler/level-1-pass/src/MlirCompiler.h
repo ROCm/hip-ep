@@ -20,7 +20,7 @@ namespace hipdnn::level1pass {
 // InferenceState::create:
 //   * LlvmIr -> OS-portable LLVM IR (serialized as .bc), JIT-loaded in-process
 //               by LlvmIrJit.
-//   * Native -> per-OS native .dll/.so loaded via morphizen::Plugin
+//   * Native -> per-OS native .dll/.so loaded via NativeLibrary
 //               (LoadLibrary/dlopen). Opt-in; see
 //               docs/native-vs-ir-comparison.md.
 enum class ArtifactFormat { LLVM_IR, NATIVE };

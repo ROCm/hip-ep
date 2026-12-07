@@ -4,7 +4,7 @@
  */
 
 // hip-test: load a per-model artifact (LLVM .bc via LlvmIrJit, or a native
-// .dll/.so via morphizen::Plugin -- selected by file extension), parse
+// .dll/.so via NativeLibrary -- selected by file extension), parse
 // metadata, generate test inputs, run inference, validate outputs. Exercises
 // both loaders the EP uses at runtime.
 
@@ -410,7 +410,7 @@ int main(int argc, char **argv) {
   if (verbose)
     std::cout << "Loading artifact: " << bc_path << "\n";
   // LoadedArtifact picks the format from the file extension and selects the
-  // loader (LlvmIrJit for LLVM IR, morphizen::Plugin for native) -- the same
+  // loader (LlvmIrJit for LLVM IR, NativeLibrary for native) -- the same
   // loader the EP uses, so the tool and the library never drift.
   std::string load_err;
   auto artifact = mlir_compilation::customop::LoadedArtifact::createFromFile(
@@ -421,7 +421,7 @@ int main(int argc, char **argv) {
   }
   if (verbose &&
       artifact->kind() == mlir_compilation::customop::ArtifactKind::NATIVE)
-    std::cout << "Detected native artifact (loaded via morphizen::Plugin)\n";
+    std::cout << "Detected native artifact (loaded via NativeLibrary)\n";
 
   auto init_func = artifact->get_method<int, void **, void *, const void *>(
       hipdnn::abi::kInferenceInit);

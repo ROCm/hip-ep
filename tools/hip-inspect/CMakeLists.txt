@@ -5,7 +5,7 @@
 
 # hip-inspect prints metadata from a compiled model artifact. The .bc path
 # is lightweight (parseBitcodeFile + read the @__metadata_json global, no
-# ROCm/JIT) and always built. The native .dll/.so path uses morphizen::Plugin.
+# ROCm/JIT) and always built. The native .dll/.so path uses NativeLibrary.
 add_executable(hip-inspect
   hip-inspect.cpp
 )
@@ -31,12 +31,7 @@ target_include_directories(hip-inspect
 )
 
 target_compile_definitions(hip-inspect PRIVATE HIPDNN_INSPECT_NATIVE=1)
-target_link_libraries(hip-inspect PRIVATE morphizen::morphizen-core-static)
-target_include_directories(hip-inspect
-  PRIVATE
-  ${CMAKE_SOURCE_DIR}/morphizen/morphizen-core/include        # morphizen/plugin.hpp
-  ${CMAKE_SOURCE_DIR}/morphizen/morphizen-foundation/include  # morphizen-foundation
-)
+target_link_libraries(hip-inspect PRIVATE hip-native-library)
 
 install(TARGETS hip-inspect
   RUNTIME DESTINATION bin

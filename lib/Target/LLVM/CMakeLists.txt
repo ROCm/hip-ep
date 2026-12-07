@@ -30,7 +30,7 @@ endif()
 # Windows-only, and only linked when HIPDNN_EP_ENABLE_NATIVE_ARTIFACTS=ON.
 # Bitcode emission and the O2 pipeline. Host codegen, the bitcode linker, and
 # lld are native-artifact only; the default JIT path links its own codegen via
-# morphizen-custom-op-mlir.
+# hip-artifact-loader.
 set(_hip_llvm_components
   Support
   Core

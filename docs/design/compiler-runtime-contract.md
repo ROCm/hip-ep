@@ -62,7 +62,7 @@ mirror are produced for both artifact formats
 
 - **LLVM IR** (default): the symbols are JIT-resolved by `LlvmIrJit` in-process.
 - **Native**: the same symbols are exported from the per-model `.dll`/`.so` and
-  resolved via `morphizen::Plugin` (`GetProcAddress` / `dlsym`). The runtime is
+  resolved via `NativeLibrary` (`GetProcAddress` / `dlsym`). The runtime is
   merged into the module at producer time so `hipdnn_ep_runtime_begin_compute`
   is present in the native artifact too.
 

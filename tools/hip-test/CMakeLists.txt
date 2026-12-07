@@ -4,7 +4,7 @@
 ##
 
 # hip-test loads a per-model artifact -- LLVM bitcode via LlvmIrJit or a
-# native .dll/.so via morphizen::Plugin, selected by file extension (the same
+# native .dll/.so via NativeLibrary, selected by file extension (the same
 # two loaders the EP uses at runtime) -- resolves the inference_* entry points,
 # runs the model end-to-end, and optionally validates outputs.
 add_executable(hip-test
@@ -12,18 +12,17 @@ add_executable(hip-test
 )
 
 # LLVM Support is still needed for JSON parsing of the embedded metadata.
-# The heavy ORC stack comes in transitively via morphizen-custom-op-mlir.
+# The heavy ORC stack comes in transitively via hip-artifact-loader.
 llvm_map_components_to_libnames(llvm_libs Support)
 
 target_link_libraries(hip-test
   PRIVATE
-  morphizen-custom-op-mlir       # Provides LlvmIrJit and its LLVM ORC deps.
-  morphizen::morphizen-core-static # morphizen::Plugin (native .dll/.so loader)
+  hip-artifact-loader            # LoadedArtifact, LlvmIrJit and its ORC deps.
   HipSupport
   ${llvm_libs}
 )
 
-# LlvmIrJit (linked in via morphizen-custom-op-mlir above) dlopens the matching
+# LlvmIrJit (linked in via hip-artifact-loader above) dlopens the matching
 # custom_kernels_<arch>.{dll,so} at JIT init using an EXPLICIT path built from
 # its own module directory (thisModuleDirectory() == the hip-test binary's dir).
 # An explicit-path dlopen bypasses RPATH search, so INSTALL_RPATH does NOT help
@@ -75,8 +74,6 @@ target_include_directories(hip-test
   BEFORE PRIVATE
   ${CMAKE_SOURCE_DIR}/include   # For hip/Support/DiskFileSystem.h (must precede local/include)
   ${CMAKE_SOURCE_DIR}/morphizen/morphizen-foundation/include  # For morphizen-foundation/file_io.hpp
-  ${CMAKE_SOURCE_DIR}/morphizen/morphizen-core/include         # For morphizen/plugin.hpp (native loader)
-  ${CMAKE_SOURCE_DIR}/backend-mlir-compiler/custom-op-mlir/src           # For LlvmIrJit.h
 )
 
 install(TARGETS hip-test

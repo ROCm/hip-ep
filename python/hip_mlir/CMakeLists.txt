@@ -125,10 +125,7 @@ add_mlir_python_modules(HipPythonModules
 )
 
 set(_hip_runtime_extension HipPythonModules.extension._hipRuntime.dso)
-target_link_libraries(${_hip_runtime_extension} PRIVATE morphizen-custom-op-mlir)
-target_include_directories(${_hip_runtime_extension} PRIVATE
-  ${CMAKE_SOURCE_DIR}/backend-mlir-compiler/custom-op-mlir/src
-)
+target_link_libraries(${_hip_runtime_extension} PRIVATE hip-artifact-loader)
 # Output buffers must be device memory on GPU builds. Mock builds run CPU stubs
 # that write host buffers, as in hip-test.
 if(HIPDNN_EP_LINK_HIP_HOST)

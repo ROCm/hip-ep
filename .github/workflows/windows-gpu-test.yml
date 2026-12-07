@@ -121,7 +121,7 @@ jobs:
       # ----------------------------------------------------------------------
       # Native artifact smoke test (artifact_format=NATIVE), direct hipgpu EP.
       # Exercises the dual-format path: CompilerDriver emits a per-model .dll
-      # (lld-link in-process), InferenceState loads it via morphizen::Plugin
+      # (lld-link in-process), InferenceState loads it via NativeLibrary
       # (LoadLibrary). LLVM IR stays the production default; native is opt-in.
       # lld-link consumes the MSVC/UCRT release CRT import libs + hipdnn-ep-tls.lib
       # staged into gpu-test-package/lib (+ LIB) to link the model .dll.

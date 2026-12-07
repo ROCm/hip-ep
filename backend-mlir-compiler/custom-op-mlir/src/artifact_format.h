@@ -13,7 +13,7 @@ namespace mlir_compilation::customop {
 // recorded in the EPContext metadata (mlir_metadata::Metadata).
 //   LLVM_IR -> OS-portable LLVM IR (serialized as .bc), JIT-loaded in-process
 //              via LlvmIrJit.
-//   NATIVE  -> per-OS .dll/.so loaded via morphizen::Plugin (LoadLibrary/
+//   NATIVE  -> per-OS .dll/.so loaded via NativeLibrary (LoadLibrary/
 //              dlopen).
 enum class ArtifactKind { LLVM_IR, NATIVE };
 

@@ -33,6 +33,12 @@ Build with `python build.py --enable_python_bindings`
 `<install_dir>/python_packages/hip_mlir`; put that `python_packages` directory
 on `PYTHONPATH`. Building and lowering IR needs nothing else on `PATH`.
 
+The package needs no ONNX Runtime. With `-DHIP_EP_BUILD_ORT_EP=OFF` the build
+leaves out the execution provider, and MorphiZen, ONNX Runtime and protobuf are
+neither fetched nor built. It builds the compiler, its tools (`hip-compiler`,
+`hip-mlir-opt`, `hip-test`, `hip-inspect`) and this package.
+`BUILD_PYTHON_WHEEL` packages the EP, so it needs the option on.
+
 ## Building IR
 
 Importing `hip_mlir.ir` registers the HIP dialects and passes, so every new

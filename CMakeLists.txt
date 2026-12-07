@@ -126,6 +126,15 @@ option(BUILD_PYTHON_WHEEL "Configure the 'wheel' target that packages the EP as 
 # default. build.py --enable_python_bindings sets it.
 option(BUILD_HIP_MLIR_PYTHON
   "Build the hip_mlir Python package (MLIR Python bindings with the HIP dialect)" OFF)
+# The ONNX Runtime execution provider: MorphiZen, ONNX Runtime and protobuf,
+# the EP's custom ops, its C interface and hip-onnx-runner. OFF builds only
+# the compiler, its tools, the artifact loader and the hip_mlir package, with
+# none of those dependencies fetched.
+option(HIP_EP_BUILD_ORT_EP
+  "Build the ONNX Runtime execution provider (MorphiZen, ONNX Runtime, protobuf)" ON)
+if(BUILD_PYTHON_WHEEL AND NOT HIP_EP_BUILD_ORT_EP)
+  message(FATAL_ERROR "BUILD_PYTHON_WHEEL packages the EP; it needs HIP_EP_BUILD_ORT_EP=ON.")
+endif()
 # Native .dll/.so artifacts (DLLLinker + in-process lld on Windows). Off by
 # default so hipgpu does not carry the native linker. artifact_format=NATIVE
 # throws at runtime unless this is ON. Declared before deps.cmake so a
@@ -209,7 +218,9 @@ if(NOT BUILD_MOCK_RUNTIME AND NOT _CUSTOM_KERNELS_SUBDIR_ADDED)
   set(_CUSTOM_KERNELS_SUBDIR_ADDED TRUE)
 endif()
 
-add_subdirectory(tools/hip-onnx-runner)
+if(HIP_EP_BUILD_ORT_EP)
+  add_subdirectory(tools/hip-onnx-runner)
+endif()
 
 # ==============================================================================
 # HIP MLIR compiler + EP
@@ -258,7 +269,7 @@ add_subdirectory(include/hip)
 add_subdirectory(lib)
 
 # Must come AFTER lib/Runtime (RuntimeBitcode dep) and BEFORE tools/
-# (tools/hip-test links morphizen-custom-op-mlir).
+# (tools/hip-test links hip-artifact-loader).
 add_subdirectory(backend-mlir-compiler)
 
 # Test-only pass registrations used by hip-mlir-opt LIT coverage.

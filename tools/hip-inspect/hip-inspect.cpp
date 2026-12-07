@@ -10,7 +10,7 @@
 // constants. Two artifact formats, dispatched by file extension:
 //   * LLVM bitcode (.bc): parse the IR and read the `@__metadata_json`
 //     global -- lightweight, no ROCm/JIT needed.
-//   * native .dll/.so: load via morphizen::Plugin and call
+//   * native .dll/.so: load via NativeLibrary and call
 //     inference_get_metadata_json.
 //
 // Usage:
@@ -23,11 +23,7 @@
 #include "artifact_format.h"  // ArtifactKind, artifactKindFromPath
 #include "hip/artifact_abi.h" // hipdnn::abi symbol names
 #ifdef HIPDNN_INSPECT_NATIVE
-// morphizen.hpp must precede plugin.hpp (morphizen/_sanity_check.hpp enforces
-// this include order).
-#include "morphizen/morphizen.hpp"
-#include "morphizen/plugin.hpp"
-#include <filesystem>
+#include "NativeLibrary.h"
 #endif
 #ifdef _MSC_VER
 #pragma warning(push)
@@ -184,22 +180,20 @@ static bool extractMetadataJson(llvm::Module &module, std::string &out) {
 }
 
 #ifdef HIPDNN_INSPECT_NATIVE
-// Load a native .dll/.so via morphizen::Plugin and read its metadata by
+// Load a native .dll/.so via NativeLibrary and read its metadata by
 // calling the exported inference_get_metadata_json (the same symbol
 // hip-test uses). Loading resolves the artifact's imports, so its runtime
 // dependencies must be present.
 static bool extractMetadataNative(const std::string &path, std::string &out) {
-  // Plugin::create takes a base path (no extension) and adds the platform
-  // suffix itself.
-  std::string base = std::filesystem::path(path).replace_extension("").string();
-  auto plugin = morphizen::Plugin::create(base.c_str());
-  if (!plugin) {
-    std::cerr << "Failed to load native artifact: " << path
+  std::string reason;
+  auto library = mlir_compilation::customop::NativeLibrary::open(path, &reason);
+  if (!library) {
+    std::cerr << "Failed to load native artifact: " << path << ": " << reason
               << " (check that its dependencies are resolvable)\n";
     return false;
   }
   auto get_meta =
-      plugin->get_method<const char *>(hipdnn::abi::kInferenceGetMetadataJson);
+      library->get_method<const char *>(hipdnn::abi::kInferenceGetMetadataJson);
   if (!get_meta) {
     std::cerr << "Symbol 'inference_get_metadata_json' not found in: " << path
               << "\n";

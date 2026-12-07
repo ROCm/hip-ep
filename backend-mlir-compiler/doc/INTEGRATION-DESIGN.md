@@ -59,7 +59,7 @@ Runtime:
 **Level-1 Pass:**
 - **Input:**
   - MLIR bytecode (from MorphiZen `graph.save_string()`)
-  - Provider options: `optimization_level` (0-3) and `artifact_format` — `"LLVM_IR"` (default) emits OS-portable LLVM bitcode JIT-loaded in-process by `LlvmIrJit`; `"NATIVE"` emits a per-OS `.dll`/`.so` loaded via `morphizen::Plugin` and requires `-DHIPDNN_EP_ENABLE_NATIVE_ARTIFACTS=ON` (default `OFF`; otherwise session setup throws). Unknown values are coerced to `"LLVM_IR"` (see `pass_main.cpp::load_config`).
+  - Provider options: `optimization_level` (0-3) and `artifact_format` — `"LLVM_IR"` (default) emits OS-portable LLVM bitcode JIT-loaded in-process by `LlvmIrJit`; `"NATIVE"` emits a per-OS `.dll`/`.so` loaded via `NativeLibrary` and requires `-DHIPDNN_EP_ENABLE_NATIVE_ARTIFACTS=ON` (default `OFF`; otherwise session setup throws). Unknown values are coerced to `"LLVM_IR"` (see `pass_main.cpp::load_config`).
 - **Output:**
   - Per-model LLVM bitcode bytes written to EPContext
   - Metadata JSON (output tensor descriptors) attached to MetaDefProto
@@ -159,7 +159,7 @@ struct span_t {
 
 | Option | Values | Default | Purpose |
 |--------|--------|---------|---------|
-| `artifact_format` | `"LLVM_IR"` \| `"NATIVE"` (unknown coerced to `LLVM_IR`) | "LLVM_IR" | Per-model artifact format: `LLVM_IR` = OS-portable LLVM bitcode JIT-loaded by `LlvmIrJit`; `NATIVE` = per-OS `.dll`/`.so` loaded via `morphizen::Plugin` (opt-in, benchmarking/dev). `NATIVE` throws unless the build was configured with `-DHIPDNN_EP_ENABLE_NATIVE_ARTIFACTS=ON`. |
+| `artifact_format` | `"LLVM_IR"` \| `"NATIVE"` (unknown coerced to `LLVM_IR`) | "LLVM_IR" | Per-model artifact format: `LLVM_IR` = OS-portable LLVM bitcode JIT-loaded by `LlvmIrJit`; `NATIVE` = per-OS `.dll`/`.so` loaded via `NativeLibrary` (opt-in, benchmarking/dev). `NATIVE` throws unless the build was configured with `-DHIPDNN_EP_ENABLE_NATIVE_ARTIFACTS=ON`. |
 | `optimization_level` | "0", "1", "2", "3" | "2" | LLVM optimization level (target-independent PerModule pipeline) |
 
 **Environment Variables:**
@@ -184,7 +184,7 @@ Level-1 Pass maintains no state between compilations. Rationale: simplifies conc
 hip-compiler loaded dynamically via morphizen plugin API. Invoked via C API `hip_compile_with_fs()`. Rationale: decouples backend from compiler implementation.
 
 **Artifact Format (LLVM IR default, native opt-in):**
-By default the compiler emits binary LLVM bitcode, which the EP DLL JITs in-process via `LlvmIrJit` (`backend-mlir-compiler/custom-op-mlir/src/LlvmIrJit.h`). Rationale: meets Microsoft's security requirement that only signed DLLs may be loaded at inference time — there is no per-model DLL written to disk and no `LoadLibrary` call. The custom HIP kernels are folded into the single signed EP DLL. A `NATIVE` `.dll`/`.so` format is available opt-in for benchmarking/dev (loaded via `morphizen::Plugin`).
+By default the compiler emits binary LLVM bitcode, which the EP DLL JITs in-process via `LlvmIrJit` (`backend-mlir-compiler/custom-op-mlir/src/LlvmIrJit.h`). Rationale: meets Microsoft's security requirement that only signed DLLs may be loaded at inference time — there is no per-model DLL written to disk and no `LoadLibrary` call. The custom HIP kernels are folded into the single signed EP DLL. A `NATIVE` `.dll`/`.so` format is available opt-in for benchmarking/dev (loaded via `NativeLibrary`).
 
 **Metadata Separation:**
 Metadata stored in MetaDefProto separately from the bitcode bytes. Rationale: enables output tensor allocation without paying JIT codegen cost.

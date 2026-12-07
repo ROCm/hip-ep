@@ -61,34 +61,37 @@ llvm_map_components_to_libnames(bitcode_jit_llvm_libs
   X86Info
 )
 
-# Create custom op library
-set(LIB_NAME morphizen-custom-op-mlir)
-add_library(${LIB_NAME} STATIC
-  src/plugin_registration.cpp
-  src/MlirCustomOp.cpp
-  src/InferenceState.cpp
+# Native .dll/.so loader (LoadLibrary/dlopen). Also used by hip-inspect, which
+# must not pull in the JIT.
+add_library(hip-native-library STATIC src/NativeLibrary.cpp)
+target_include_directories(hip-native-library PUBLIC
+  ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(hip-native-library PRIVATE ${CMAKE_DL_LIBS})
+
+# Per-model artifact loader: LoadedArtifact over LlvmIrJit (LLVM IR) and
+# NativeLibrary (.dll/.so). Needs neither ONNX Runtime nor MorphiZen, so the
+# EP's custom op, hip-test, libhipep_backend and the hip_mlir runtime all
+# share it.
+add_library(hip-artifact-loader STATIC
   src/LlvmIrJit.cpp
   src/LoadedArtifact.cpp
 )
 if(TARGET RuntimeBitcode)
-  add_dependencies(${LIB_NAME} RuntimeBitcode)
+  add_dependencies(hip-artifact-loader RuntimeBitcode)
 endif()
-
-# Define MORPHIZEN_CUSTOM_OP for conditional compilation
-target_compile_definitions(${LIB_NAME} PRIVATE "MORPHIZEN_CUSTOM_OP=1")
-
 if(HIPDNN_EP_LINK_HIP_HOST)
-  target_compile_definitions(${LIB_NAME} PRIVATE "HIPDNN_EP_LINK_HIP_HOST=1")
+  target_compile_definitions(hip-artifact-loader PRIVATE
+    "HIPDNN_EP_LINK_HIP_HOST=1")
 endif()
 if(HIPDNN_EP_LOAD_KERNEL_DLLS)
-  target_compile_definitions(${LIB_NAME} PRIVATE "HIPDNN_EP_LOAD_KERNEL_DLLS=1")
+  target_compile_definitions(hip-artifact-loader PRIVATE
+    "HIPDNN_EP_LOAD_KERNEL_DLLS=1")
 endif()
-
-# Link dependencies
-target_link_libraries(${LIB_NAME} PRIVATE
-  morphizen::morphizen-core-static
+target_link_libraries(hip-artifact-loader
+  PUBLIC
+  hip-native-library
+  PRIVATE
   glog::glog
-  mlir_compilation_proto  # Shared protobuf metadata library
   ${bitcode_jit_llvm_libs}  # LLVM ORC stack for LlvmIrJit
   # LlvmIrJit reads the plugin registry (pluginBitcodeBuffers / pluginLibraries)
   # to add plugin bitcode + libraries to the JITDylib on the default JIT path.
@@ -97,15 +100,55 @@ target_link_libraries(${LIB_NAME} PRIVATE
 )
 # Native current-stream accessor: LlvmIrJit registers hipdnn_ep_get/set_current_
 # stream as absolute JIT symbols, so the host must define them. The reference in
-# LlvmIrJit.cpp also pulls this object into the EP DLL / hip-test / hip-inspect.
+# LlvmIrJit.cpp also pulls this object into every binary that links the loader.
 if(TARGET hipdnn-ep-tls)
-  target_link_libraries(${LIB_NAME} PRIVATE hipdnn-ep-tls)
+  target_link_libraries(hip-artifact-loader PRIVATE hipdnn-ep-tls)
 endif()
 # Shared embedded runtime.bc (single source of truth, lib/Runtime). LlvmIrJit's
 # extern runtime_bc_data reference pulls the embed object in.
 if(TARGET runtime-bc-embed)
-  target_link_libraries(${LIB_NAME} PRIVATE runtime-bc-embed)
+  target_link_libraries(hip-artifact-loader PRIVATE runtime-bc-embed)
 endif()
+if(HIPDNN_EP_LINK_HIP_HOST)
+  target_link_libraries(hip-artifact-loader PRIVATE hip::host)
+endif()
+target_include_directories(hip-artifact-loader
+  PUBLIC
+  ${CMAKE_CURRENT_SOURCE_DIR}/src
+  PRIVATE
+  ${CMAKE_SOURCE_DIR}/include     # Shared project headers (hip/env.h, etc.)
+  ${LLVM_INCLUDE_DIRS}            # LLVM ORC headers consumed by LlvmIrJit.cpp
+)
+set_target_properties(hip-native-library hip-artifact-loader PROPERTIES
+  FOLDER "mlir"
+)
+
+if(NOT HIP_EP_BUILD_ORT_EP)
+  return()
+endif()
+
+# The ONNX Runtime custom op that runs a compiled model inside the EP.
+set(LIB_NAME morphizen-custom-op-mlir)
+add_library(${LIB_NAME} STATIC
+  src/plugin_registration.cpp
+  src/MlirCustomOp.cpp
+  src/InferenceState.cpp
+)
+
+# Define MORPHIZEN_CUSTOM_OP for conditional compilation
+target_compile_definitions(${LIB_NAME} PRIVATE "MORPHIZEN_CUSTOM_OP=1")
+
+if(HIPDNN_EP_LINK_HIP_HOST)
+  target_compile_definitions(${LIB_NAME} PRIVATE "HIPDNN_EP_LINK_HIP_HOST=1")
+endif()
+
+# Link dependencies
+target_link_libraries(${LIB_NAME} PRIVATE
+  morphizen::morphizen-core-static
+  glog::glog
+  mlir_compilation_proto  # Shared protobuf metadata library
+  hip-artifact-loader
+)
 if(HIPDNN_EP_LINK_HIP_HOST)
   target_link_libraries(${LIB_NAME} PRIVATE hip::host)
 endif()
@@ -115,7 +158,7 @@ target_include_directories(${LIB_NAME} PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}/src
   ${CMAKE_CURRENT_BINARY_DIR}/..  # For generated protobuf headers (metadata.pb.h)
   ${CMAKE_SOURCE_DIR}/include     # Shared project headers (timing.h, etc.)
-  ${LLVM_INCLUDE_DIRS}            # LLVM ORC headers consumed by LlvmIrJit.cpp
+  ${LLVM_INCLUDE_DIRS}
 )
 
 # Link to EP target with whole archive to ensure registration

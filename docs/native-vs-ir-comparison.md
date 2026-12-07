@@ -25,7 +25,7 @@ compile option (`artifact_format` / `CompilationOptions.output_mode`):
 
 **Native DLL (opt-in, benchmarking/dev).**
 - `hip-compiler` merges the embedded `runtime.bc` at producer time (`LLVMBackend::linkRuntimeModule`), emits a host object (`compileToObjectFile`, PIC), and links a per-OS `.dll`/`.so` via `DLLLinker` (in-process `lld-link` COFF on Windows; `clang++ -shared -fuse-ld=lld` subprocess on Linux), linking the per-arch `custom_kernels_<arch>` import lib + ROCm import libs.
-- `hipgpu.dll` writes the artifact bytes to a temp file and loads it via `morphizen::Plugin` (`LoadLibraryW` / `dlopen`), resolving the same five-symbol C ABI through `get_method` (`GetProcAddress` / `dlsym`). The temp file is deleted on session teardown.
+- `hipgpu.dll` writes the artifact bytes to a temp file and loads it via `NativeLibrary` (`LoadLibraryW` / `dlopen`), resolving the same five-symbol C ABI through `get_method` (`GetProcAddress` / `dlsym`). The temp file is deleted on session teardown.
 - The EP picks the loader from the `artifact_format` field in the EPContext metadata (`mlir_metadata::Metadata`); the compiler always records it, and an empty/unknown value is fatal.
 - Native support is a build-time option, `HIPDNN_EP_ENABLE_NATIVE_ARTIFACTS`, default `OFF`. When it is off, `DLLLinker` and in-process `lld` are not linked, and `artifact_format=NATIVE` throws `std::runtime_error` at session setup (the same exception is thrown when loading an EPContext recorded as `NATIVE`). Enable it with `-DHIPDNN_EP_ENABLE_NATIVE_ARTIFACTS=ON`.
 

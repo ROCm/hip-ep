@@ -11,9 +11,9 @@
 # installed beside it.
 
 find_package(hip CONFIG REQUIRED)
-if(NOT TARGET morphizen-custom-op-mlir)
+if(NOT TARGET hip-artifact-loader)
   message(FATAL_ERROR "libhipep_backend loads code with the execution provider's "
-                      "JIT (backend-mlir-compiler/custom-op-mlir)")
+                      "JIT (hip-artifact-loader, backend-mlir-compiler/custom-op-mlir)")
 endif()
 
 # Descriptions read and splits captured and compiled: what a test checks
@@ -53,7 +53,7 @@ target_include_directories(hipep_backend PRIVATE
 target_compile_definitions(hipep_backend PRIVATE HIPEP_BACKEND_BUILD)
 target_link_libraries(hipep_backend PRIVATE
   hipep_backend_graph
-  morphizen-custom-op-mlir
+  hip-artifact-loader
   hip::host
   ${CMAKE_DL_LIBS})
 set_target_properties(hipep_backend PROPERTIES

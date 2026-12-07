@@ -24,7 +24,7 @@ class LoadedArtifact;
 
 // Owns the loaded per-model artifact (via LoadedArtifact) that provides the
 // `inference_*` entry points. The artifact is either an in-process ORC JIT
-// (LLVM IR) or a morphizen::Plugin (native .dll/.so); both expose the
+// (LLVM IR) or a NativeLibrary (native .dll/.so); both expose the
 // identical 5-symbol C ABI, so the cached hot-path function pointers and
 // Compute()/begin_compute()/cleanup paths are format-agnostic.
 class InferenceState {

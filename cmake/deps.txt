@@ -29,6 +29,9 @@ triton;https://github.com/ROCm/triton;6ab16ab1afcbf29cc4d9b1796b295a973af74df2
 ## rmt-amd-2026-11-18 branch.
 amd_codegen_llvm;https://github.com/ROCm/llvm-project;293a85c048f754b849829c7920846e4fbe5ab980
 protobuf;https://github.com/protocolbuffers/protobuf.git;v34.0
+## glog for HIP_EP_BUILD_ORT_EP=OFF (hash column = SHA1 of the archive). The EP
+## build takes glog from morphizen/cmake/deps.txt; keep the two pins equal.
+glog;https://github.com/google/glog/archive/refs/tags/v0.7.1.zip;8ec29681a237045e7ceec92587278c023664f18a
 flatbuffers;https://github.com/google/flatbuffers.git;v25.12.19
 ##
 ## Crash-backtrace helper (always FetchContent; no find_package path).

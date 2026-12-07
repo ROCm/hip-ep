@@ -12,17 +12,14 @@
 #include <variant>
 #include <vector>
 
-namespace morphizen {
-struct Plugin; // native .dll/.so loader (LoadLibrary/dlopen)
-} // namespace morphizen
-
 namespace mlir_compilation::customop {
 
 class LlvmIrJit;
+class NativeLibrary;
 
 // One loader for a per-model artifact, independent of format:
 //   * LLVM IR (.bc) -> in-process ORC JIT (LlvmIrJit). No temp file.
-//   * Native (.dll/.so) -> morphizen::Plugin (LoadLibrary/dlopen).
+//   * Native (.dll/.so) -> NativeLibrary (LoadLibrary/dlopen).
 //
 // Both backends expose the same `get_method<R, Args...>` form, so callers
 // resolve the per-model C ABI (`inference_*`, optional runtime hooks)
@@ -43,7 +40,7 @@ public:
 
   // In-memory artifact (EPContext model). `kind` is chosen by the caller from
   // the metadata's artifact_format field. For Native the bytes are spilled to a
-  // temp file -- morphizen::Plugin loads from a path -- which this object
+  // temp file -- NativeLibrary loads from a path -- which this object
   // removes on destruction. `module_name` is a diagnostic tag for the JIT.
   static std::unique_ptr<LoadedArtifact>
   createInMemory(const std::vector<uint8_t> &bytes, ArtifactKind kind,
@@ -74,8 +71,8 @@ private:
   // type-level one-of. Alternatives are unique_ptrs over forward-declared
   // types -- complete enough here; the variant is only ever destroyed/reset in
   // the .cpp where both types are complete.
-  using Backend = std::variant<std::unique_ptr<LlvmIrJit>,
-                               std::unique_ptr<morphizen::Plugin>>;
+  using Backend =
+      std::variant<std::unique_ptr<LlvmIrJit>, std::unique_ptr<NativeLibrary>>;
   Backend backend_;
   ArtifactKind kind_ = ArtifactKind::LLVM_IR;
   std::string temp_native_path_; // non-empty -> remove on destruction

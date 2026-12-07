@@ -6,13 +6,9 @@
 
 #include "../../common/temp_path.hpp"
 #include "LlvmIrJit.h"
-// morphizen.hpp must precede plugin.hpp (morphizen/_sanity_check.hpp enforces
-// this include order).
-#include "morphizen/morphizen.hpp"
-#include "morphizen/plugin.hpp"
+#include "NativeLibrary.h"
 
 #include <cstdio>
-#include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <utility>
@@ -27,12 +23,6 @@ std::string nativeExtension() {
 #else
   return ".so";
 #endif
-}
-
-// morphizen::Plugin::create takes a base path (no extension) and appends the
-// platform suffix itself.
-std::string stripExtension(const std::string &path) {
-  return std::filesystem::path(path).replace_extension("").string();
 }
 
 std::vector<uint8_t> readFileBytes(const std::string &path,
@@ -52,7 +42,7 @@ std::vector<uint8_t> readFileBytes(const std::string &path,
 LoadedArtifact::LoadedArtifact() = default;
 
 LoadedArtifact::~LoadedArtifact() {
-  // Unload the backend first (Plugin = FreeLibrary/dlclose; LlvmIrJit tears
+  // Unload the backend first (FreeLibrary/dlclose; LlvmIrJit tears
   // down the ORC JIT), then remove any temp file we spilled for Native.
   std::visit([](auto &backend) { backend.reset(); }, backend_);
   if (!temp_native_path_.empty())
@@ -76,9 +66,9 @@ std::unique_ptr<LoadedArtifact> LoadedArtifact::createInMemory(
     return art;
   }
 
-  // Native: morphizen::Plugin loads from a path, so spill the bytes to a temp
+  // Native: NativeLibrary loads from a path, so spill the bytes to a temp
   // file. Record the path before the load so the destructor cleans it up even
-  // if Plugin::create fails below.
+  // if the load fails below.
   const std::string dll_path =
       mlir_compiler_utils::generateTempPath(nativeExtension());
   {
@@ -93,15 +83,16 @@ std::unique_ptr<LoadedArtifact> LoadedArtifact::createInMemory(
   }
   art->temp_native_path_ = dll_path;
 
-  auto plugin = morphizen::Plugin::create(stripExtension(dll_path).c_str());
-  if (!plugin) {
+  std::string reason;
+  auto library = NativeLibrary::open(dll_path, &reason);
+  if (!library) {
     if (error)
-      *error = "morphizen::Plugin::create failed for '" + dll_path +
-               "' (check that dependencies -- amdhip64, custom_kernels_<arch>, "
+      *error = "loading '" + dll_path + "' failed: " + reason +
+               " (check that dependencies -- amdhip64, custom_kernels_<arch>, "
                "... -- are resolvable)";
     return nullptr; // destructor removes the temp file
   }
-  art->backend_ = std::move(plugin);
+  art->backend_ = std::move(library);
   return art;
 }
 
@@ -135,15 +126,16 @@ LoadedArtifact::createFromFile(const std::string &path, std::string *error) {
   }
 
   // Native artifact already on disk: load directly from `path` (no temp file).
-  auto plugin = morphizen::Plugin::create(stripExtension(path).c_str());
-  if (!plugin) {
+  std::string reason;
+  auto library = NativeLibrary::open(path, &reason);
+  if (!library) {
     if (error)
-      *error = "morphizen::Plugin::create failed for '" + path +
-               "' (check that dependencies like custom_kernels_<arch> are "
+      *error = "loading '" + path + "' failed: " + reason +
+               " (check that dependencies like custom_kernels_<arch> are "
                "co-located)";
     return nullptr;
   }
-  art->backend_ = std::move(plugin);
+  art->backend_ = std::move(library);
   return art;
 }
 
@@ -153,14 +145,9 @@ void *LoadedArtifact::lookup_raw(const char *name) const {
   if (const auto *jit = std::get_if<std::unique_ptr<LlvmIrJit>>(&backend_)) {
     return *jit ? (*jit)->lookup_raw(name) : nullptr;
   }
-  if (const auto *plugin =
-          std::get_if<std::unique_ptr<morphizen::Plugin>>(&backend_)) {
-    if (!*plugin)
-      return nullptr;
-    // Plugin exposes no raw-symbol accessor; fetch a bare function pointer and
-    // reinterpret to void* (the dlsym/GetProcAddress idiom -- function and
-    // object pointers are interchangeable on the x86-64 targets we ship).
-    return reinterpret_cast<void *>((*plugin)->get_method<void>(name));
+  if (const auto *library =
+          std::get_if<std::unique_ptr<NativeLibrary>>(&backend_)) {
+    return *library ? (*library)->lookup(name) : nullptr;
   }
   return nullptr;
 }

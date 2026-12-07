@@ -6,6 +6,13 @@ cmake_minimum_required(VERSION 3.29)
 
 message(STATUS "Configuring MLIR Compiler Backend")
 
+# The artifact loader (hip-artifact-loader) always builds; the custom op that
+# runs it inside ONNX Runtime only with the EP.
+if(NOT HIP_EP_BUILD_ORT_EP)
+  add_subdirectory(custom-op-mlir)
+  return()
+endif()
+
 # Protobuf library for metadata serialization (must be built first)
 add_subdirectory(proto)
 

@@ -13,7 +13,7 @@ message Metadata {
   // Per-model artifact format, mirrors CompilationOptions.output_mode.
   // Read by the EP before loading the artifact to select the loader:
   //   "LLVM_IR" (default / empty) -> LlvmIrJit (in-process ORC JIT)
-  //   "NATIVE"                    -> morphizen::Plugin (LoadLibrary/dlopen)
+  //   "NATIVE"                    -> NativeLibrary (LoadLibrary/dlopen)
   string artifact_format = 4;
   // GPU arch the embedded rocMLIR code objects were built for, or empty when
   // the rocMLIR path was off (see hip::compiler::rocMlirArtifactTarget). The

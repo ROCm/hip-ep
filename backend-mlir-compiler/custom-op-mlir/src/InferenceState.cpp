@@ -115,7 +115,7 @@ InferenceState::create(const std::vector<uint8_t> &artifact_bytes,
             << ")...";
 
   // LoadedArtifact selects the backend (in-process ORC JIT for LLVM IR, or a
-  // temp .dll/.so + morphizen::Plugin for native) and owns its teardown.
+  // temp .dll/.so + NativeLibrary for native) and owns its teardown.
   std::string load_err;
   auto artifact = LoadedArtifact::createInMemory(artifact_bytes, kind,
                                                  "model_compiled", &load_err);
