@@ -4689,8 +4689,10 @@ HIP_KERNEL_API int hip_kquant_mul_mat_id_weighted_sum_q8_1(
 /* A mixture of experts' products by MMQ (gfx1151, many tokens): the routed
  * rows sorted by expert into `workspace` (hip_kquant_mmq_moe_workspace_bytes
  * of it) with their activations packed for MMQ by _prepare, then each
- * expert's tile products by _matmul into output [T, S, N]; one prepare
- * serves several matmuls of the same activations and ids. */
+ * expert's tile products by _matmul into output [T, S, N] (which reads the
+ * standard Q8_1 activations again for values of K past its whole 256-value
+ * steps); one prepare serves several matmuls of the same activations and
+ * ids. */
 HIP_KERNEL_API int hip_kquant_mmq_moe_is_supported(int64_t token_count,
                                                    int64_t selected_experts,
                                                    int64_t expert_count,
@@ -4705,9 +4707,24 @@ HIP_KERNEL_API int hip_kquant_mmq_moe_prepare(
     int64_t expert_count, int64_t K, int format_id, void *workspace,
     void *device_error_flag);
 HIP_KERNEL_API int hip_kquant_mmq_moe_matmul(
-    void *stream, const void *workspace, const void *packed_weights,
-    float *output, int64_t token_count, int64_t selected_experts,
-    int64_t expert_count, int64_t N, int64_t K, int format_id);
+    void *stream, const void *workspace, const void *quantized_activations,
+    const void *packed_weights, float *output, int64_t token_count,
+    int64_t selected_experts, int64_t expert_count, int64_t N, int64_t K,
+    int format_id);
+
+/* The values of K past MMQ's whole 256-value steps, from `first_k`, for a
+ * format of 32-value blocks: their products with standard Q8_1 activations
+ * added to `output` [*, N]. Row r reads activation row source_rows[r] and adds
+ * to output row output_rows[r] (r when null); with `expert_count` > 1 the
+ * rows [expert_bounds[e], expert_bounds[e + 1]) are expert e's, whose weights
+ * follow the previous expert's N rows. `max_rows_per_expert` sizes the grid
+ * (an expert with more rows takes several turns). */
+HIP_KERNEL_API int hip_kquant_tail_q8_1(
+    void *stream, const void *quantized_activations, const void *packed_weights,
+    const int32_t *source_rows, const int32_t *output_rows,
+    const int32_t *expert_bounds, float *output, int64_t rows, int64_t N,
+    int64_t K, int64_t first_k, int64_t expert_count,
+    int64_t max_rows_per_expert, int format_id);
 
 /* projected [T, S, N] times route_weights [T, S], added in route order. */
 HIP_KERNEL_API int hip_kquant_moe_weighted_sum_f32(
@@ -4722,8 +4739,10 @@ HIP_KERNEL_API int hip_kquant_matmul(
     float *output, int64_t M, int64_t N, int64_t K, int64_t batch_count,
     int format_id, void *q8_1_scratch, size_t q8_1_scratch_size);
 
-/* llama.cpp's quantized tile product (MMQ) on gfx1151, for at least 9 rows and
- * N a multiple of the format's row tile; K is a multiple of 256. MMQ-layout
+/* llama.cpp's quantized tile product (MMQ) on gfx1151, for at least 9 rows;
+ * K is a multiple of 256, or for a format of 32-value blocks at least 256 and
+ * a multiple of 32 (the rest past the last whole 256 values added from the
+ * standard Q8_1 rows). MMQ-layout
  * activations need HIP_KQUANT_MMQ_PADDING_BYTES of addressable padding past
  * the last input tile (a tile of 128 rows of four Q8_1 blocks), and
  * hip_kquant_mmq_f32's F32 ones HIP_KQUANT_MMQ_F32_ALIGNMENT alignment. */
@@ -4735,9 +4754,11 @@ HIP_KERNEL_API int hip_kquant_mmq_is_supported(int64_t M, int64_t N, int64_t K,
                                                int format_id);
 
 /* Whether the product must start from standard Q8_1 blocks
- * (hip_kquant_mmq_from_q8_1) because the format reads their sums; otherwise
- * F32 activations may be quantized straight into the MMQ layout. */
-HIP_KERNEL_API int hip_kquant_mmq_reads_q8_1(int format_id);
+ * (hip_kquant_mmq_from_q8_1): the format reads their sums, or K has values
+ * past its whole 256-value steps; otherwise F32 activations may be quantized
+ * straight into the MMQ layout. hip_kquant_mmq_packed_q8_1 runs only where
+ * K is whole steps. */
+HIP_KERNEL_API int hip_kquant_mmq_reads_q8_1(int64_t K, int format_id);
 
 HIP_KERNEL_API int hip_kquant_mmq_packed_q8_1(void *stream,
                                               const void *mmq_activation,

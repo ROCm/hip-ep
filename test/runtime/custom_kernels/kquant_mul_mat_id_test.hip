@@ -295,7 +295,8 @@ bool mmqMulMatId(hipStream_t stream, int format, int64_t tokens, int64_t routes,
                                  tokens, routes, kSelected, kExperts, kK,
                                  format, workspace.get(),
                                  flag.device.get()) != 0 ||
-      hip_kquant_mmq_moe_matmul(stream, workspace.get(), weightDevice.get(),
+      hip_kquant_mmq_moe_matmul(stream, workspace.get(),
+                                activations.device.get(), weightDevice.get(),
                                 static_cast<float *>(outputDevice.get()),
                                 tokens, kSelected, kExperts, kMmqN, kK,
                                 format) != 0 ||

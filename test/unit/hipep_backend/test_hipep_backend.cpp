@@ -20,6 +20,8 @@
 #include "hip/Frontend/Ggml/SplitCompiler.h"
 #include "hip/kquant_abi.h"
 
+#include "llvm/ADT/StringRef.h"
+
 #include <algorithm>
 #include <array>
 #include <cstdio>
@@ -687,7 +689,8 @@ void testSupportedOps() {
 }
 
 /// ggml's type numbers (GgmlTensor.h) name types the dialect has a block
-/// layout of, and the K-quants' and Q8_1's layouts are the kernels'.
+/// layout of, and the packed weight formats' and Q8_1's layouts are the
+/// kernels'.
 void testTypeTable() {
   int named = 0;
   for (int32_t t = 0; t < 64; ++t) {
@@ -703,11 +706,23 @@ void testTypeTable() {
             !hip::ggml::typeName(4).has_value(),
         "q4_K is 12, i32 26, 4 a removed type");
   const auto layout = [](int32_t type) { return *hip::ggml::typeLayout(type); };
-  check(layout(12).typeSize == HIP_KQUANT_Q4_K_BLOCK_SIZE &&
-            layout(13).typeSize == HIP_KQUANT_Q5_K_BLOCK_SIZE &&
-            layout(14).typeSize == HIP_KQUANT_Q6_K_BLOCK_SIZE &&
-            layout(12).blockElements == HIP_KQUANT_BLOCK_ELEMENTS,
-        "the K-quants' blocks are the kernels'");
+  // Every packed weight format's block is the GGML type's of that name.
+  int formats = 0;
+  for (int32_t t = 0; t < 64; ++t) {
+    const std::optional<std::string> name = hip::ggml::typeName(t);
+    if (!name)
+      continue;
+#define CHECK_FORMAT(NAME, name_, id, values, bytes, alignment)                \
+  if (llvm::StringRef(*name).equals_insensitive(#name_)) {                     \
+    ++formats;                                                                 \
+    check(layout(t).typeSize == (bytes) &&                                     \
+              layout(t).blockElements == (values),                             \
+          *name + "'s blocks are the kernels'");                               \
+  }
+    HIP_KQUANT_FORMATS(CHECK_FORMAT)
+#undef CHECK_FORMAT
+  }
+  check(formats == 20, "every packed weight format is a GGML type");
   check(layout(9).typeSize == HIP_Q8_1_BLOCK_SIZE &&
             layout(9).blockElements == HIP_Q8_1_BLOCK_ELEMENTS,
         "Q8_1's blocks are the kernels'");
