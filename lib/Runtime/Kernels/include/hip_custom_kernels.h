@@ -4593,6 +4593,12 @@ HIP_KERNEL_API int hip_conv_transpose(
 HIP_KERNEL_API int hip_gemv_f16_kn(void* stream, const void* a, const void* B,
                                    void* out, int64_t K, int64_t N);
 
+// fp32 GEMV out[n] = a[K] . B[n, :] with B row-major [N, K] (K contiguous),
+// fp32 accumulation: a one-row MatMul against a transposed B. float4 loads
+// when K is a multiple of 4 and a and B are 16-byte aligned.
+HIP_KERNEL_API int hip_gemv_f32_nk(void* stream, const void* a, const void* B,
+                                   void* out, int64_t K, int64_t N);
+
 /* =========================================================================
  * WMMA GEMM (Small-M Matrix Multiply via Wave Matrix Multiply-Accumulate)
  * =========================================================================
