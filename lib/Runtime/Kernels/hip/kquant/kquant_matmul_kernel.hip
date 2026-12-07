@@ -239,7 +239,8 @@ __global__ void addRmsNormQuantizeQ8_1Kernel(const float *lhs, const float *rhs,
   const int64_t row = blockIdx.x;
   const int64_t rowOffset = row * K;
 
-  __shared__ float reduction[Threads];
+  // A wave's partial sum each: at least 32 lanes a wave.
+  __shared__ float reduction[Threads / 32];
   __shared__ float inverseRms;
 
   // Each thread keeps the sums it makes (columns threadIdx.x + i * blockDim.x)
@@ -270,21 +271,22 @@ __global__ void addRmsNormQuantizeQ8_1Kernel(const float *lhs, const float *rhs,
     }
   }
 
-  reduction[threadIdx.x] = localSumSquares;
-  __syncthreads();
-  for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
-    if (threadIdx.x < stride)
-      reduction[threadIdx.x] += reduction[threadIdx.x + stride];
-    __syncthreads();
-  }
-  if (threadIdx.x == 0) {
-    inverseRms = rsqrtf(reduction[0] / static_cast<float>(K) + epsilon);
-  }
-  __syncthreads();
-
+  // Each wave's sum by shuffles, then the waves' sums by the first wave.
   const int lane = threadIdx.x % warpSize;
   const int waveInBlock = threadIdx.x / warpSize;
   const int wavesPerBlock = blockDim.x / warpSize;
+  const float waveSumSquares = waveReduceSum(localSumSquares);
+  if (lane == 0)
+    reduction[waveInBlock] = waveSumSquares;
+  __syncthreads();
+  if (waveInBlock == 0) {
+    const float blockSumSquares =
+        waveReduceSum(lane < wavesPerBlock ? reduction[lane] : 0.0f);
+    if (lane == 0)
+      inverseRms = rsqrtf(blockSumSquares / static_cast<float>(K) + epsilon);
+  }
+  __syncthreads();
+
   const int64_t q8BlocksPerRow = K / kQ8BlockElements;
   for (int64_t q8Block = waveInBlock, step = 0; q8Block < q8BlocksPerRow;
        q8Block += wavesPerBlock, ++step) {
@@ -2244,12 +2246,18 @@ extern "C" int hip_skip_rms_norm_q8_1(
   const int effectiveSumMode =
       resolveQ8SumMode(kSumIntegerForOneRow, rowCount);
   // Few rows (a decode step's one) leave the device idle but for their
-  // workgroups: four times the waves quantize a row's blocks in a quarter
-  // the turns.
+  // workgroups: four (or two) times the waves quantize a row's blocks in a
+  // quarter (a half) of the turns.
   constexpr int kFewRows = 64;
   if (rowCount <= kFewRows && K % (4 * kThreads) == 0)
     hipLaunchKernelGGL(addRmsNormQuantizeQ8_1Kernel<4 * kThreads>,
                        dim3(static_cast<unsigned>(rowCount)), dim3(4 * kThreads),
+                       0, static_cast<hipStream_t>(stream), lhs, rhs, scale,
+                       residual, static_cast<Q8_1Block *>(quantizedActivation),
+                       K, epsilon, effectiveSumMode);
+  else if (rowCount <= kFewRows && K % (2 * kThreads) == 0)
+    hipLaunchKernelGGL(addRmsNormQuantizeQ8_1Kernel<2 * kThreads>,
+                       dim3(static_cast<unsigned>(rowCount)), dim3(2 * kThreads),
                        0, static_cast<hipStream_t>(stream), lhs, rhs, scale,
                        residual, static_cast<Q8_1Block *>(quantizedActivation),
                        K, epsilon, effectiveSumMode);
