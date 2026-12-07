@@ -877,6 +877,187 @@ extractHipQdqZeropoint(mlir::PatternRewriter &rewriter,
   return mlir::success();
 }
 
+/// The scale or zero point with which a dequantize also does an elementwise
+/// op of its result with a constant
+struct FoldedDequantizeOperand {
+  bool isScale;
+  mlir::DenseElementsAttr value;
+};
+
+/// binop is `dq * k`, `k * dq`, `dq / k`, `dq + k`, `k + dq` or `dq - k` with
+/// k one constant value for every element and a result of dq's type; for a
+/// mul, k may also be the `hip.reciprocal` of such a constant, which is how a
+/// Div by a constant arrives. Since
+/// `(x - z) * s * k == (x - z) * (s * k)`, a mul or div by a positive k
+/// becomes the scale; since `(x - z) * s + m * s == (x - (z - m)) * s`, an add
+/// or sub of a whole number m of quantization steps becomes the zero point,
+/// when the new zero point is still a code of the storage type. nullopt for
+/// anything else
+inline std::optional<FoldedDequantizeOperand>
+foldScalarIntoDequantize(mlir::hip::DequantizeLinearOp dq,
+                         mlir::Operation *binop, mlir::Value k) {
+  if (!dq || !binop || !k || binop->getNumResults() != 1)
+    return std::nullopt;
+  // A k that broadcasts dq's result to a larger tensor is more than a change
+  // of the parameters.
+  if (binop->getResult(0).getType() != dq->getResult(0).getType())
+    return std::nullopt;
+
+  bool scales = false;
+  bool inverse = false;
+  if (mlir::isa<mlir::hip::MulOp>(binop)) {
+    scales = true;
+  } else if (auto div = mlir::dyn_cast<mlir::hip::DivOp>(binop)) {
+    if (div.getRhs() != k)
+      return std::nullopt;
+    scales = true;
+    inverse = true;
+  } else if (auto sub = mlir::dyn_cast<mlir::hip::SubOp>(binop)) {
+    if (sub.getRhs() != k)
+      return std::nullopt;
+    inverse = true;
+  } else if (!mlir::isa<mlir::hip::AddOp>(binop)) {
+    return std::nullopt;
+  }
+
+  // A mul by the reciprocal of a constant is a div by it.
+  if (auto reciprocal =
+          mlir::dyn_cast_or_null<mlir::hip::ReciprocalOp>(k.getDefiningOp())) {
+    if (!mlir::isa<mlir::hip::MulOp>(binop))
+      return std::nullopt;
+    k = reciprocal.getX();
+    inverse = true;
+  }
+  mlir::DenseElementsAttr constant = tryHipConstantPayload(k);
+  if (!constant || !constant.isSplat() ||
+      !mlir::isa<mlir::FloatType>(constant.getElementType()))
+    return std::nullopt;
+  llvm::APFloat value = constant.getSplatValue<llvm::APFloat>();
+  mlir::DenseElementsAttr scale = tryHipConstantPayload(dq.getScale());
+  if (!scale || !mlir::isa<mlir::FloatType>(scale.getElementType()) ||
+      !mlir::isa<mlir::RankedTensorType>(scale.getType()))
+    return std::nullopt;
+
+  if (scales) {
+    // A negative factor would give a negative scale, which the quantized
+    // patterns that read the scale later do not expect.
+    if (!value.isFiniteNonZero() || value.isNegative())
+      return std::nullopt;
+    bool losesInfo = false;
+    llvm::APFloat factor = value;
+    factor.convert(
+        mlir::cast<mlir::FloatType>(scale.getElementType()).getFloatSemantics(),
+        llvm::APFloat::rmNearestTiesToEven, &losesInfo);
+    llvm::SmallVector<llvm::APFloat> folded;
+    for (llvm::APFloat entry : scale.getValues<llvm::APFloat>()) {
+      if (!entry.isFiniteNonZero())
+        return std::nullopt;
+      if (inverse)
+        entry.divide(factor, llvm::APFloat::rmNearestTiesToEven);
+      else
+        entry.multiply(factor, llvm::APFloat::rmNearestTiesToEven);
+      if (!entry.isFiniteNonZero() || entry.isDenormal())
+        return std::nullopt;
+      folded.push_back(entry);
+    }
+    return FoldedDequantizeOperand{
+        true, mlir::DenseElementsAttr::get(scale.getType(), folded)};
+  }
+
+  // The zero point of a packed 4-bit source is packed too, and an absent one
+  // has no constant to replace.
+  mlir::DenseElementsAttr zeroPoint = tryHipConstantPayload(dq.getZeroPoint());
+  mlir::IntegerType storage = getQdqQuantizedElementType(dq);
+  if (dq.getPackedInt4() || !zeroPoint || !storage || !value.isFinite() ||
+      !mlir::isa<mlir::IntegerType>(zeroPoint.getElementType()) ||
+      zeroPoint.getElementType().getIntOrFloatBitWidth() !=
+          storage.getWidth() ||
+      storage.getWidth() > 32 ||
+      !mlir::isa<mlir::RankedTensorType>(zeroPoint.getType()) ||
+      zeroPoint.getNumElements() != scale.getNumElements())
+    return std::nullopt;
+  int64_t lowest =
+      storage.isUnsigned() ? 0 : -(int64_t(1) << (storage.getWidth() - 1));
+  int64_t highest = storage.isUnsigned()
+                        ? (int64_t(1) << storage.getWidth()) - 1
+                        : (int64_t(1) << (storage.getWidth() - 1)) - 1;
+  llvm::SmallVector<llvm::APInt> folded;
+  auto zeroPoints = zeroPoint.getValues<llvm::APInt>();
+  for (auto [index, entry] :
+       llvm::enumerate(scale.getValues<llvm::APFloat>())) {
+    if (!entry.isFiniteNonZero())
+      return std::nullopt;
+    double step = entry.convertToDouble();
+    double steps = std::nearbyint(value.convertToDouble() / step);
+    if (!(std::abs(steps) <= double(int64_t(1) << 32)))
+      return std::nullopt;
+    // k has to be that many steps exactly: a rest would be lost.
+    bool losesInfo = false;
+    llvm::APFloat product(steps * step);
+    product.convert(value.getSemantics(), llvm::APFloat::rmNearestTiesToEven,
+                    &losesInfo);
+    if (!product.bitwiseIsEqual(value))
+      return std::nullopt;
+    const llvm::APInt &raw = zeroPoints[index];
+    int64_t current = storage.isUnsigned()
+                          ? static_cast<int64_t>(raw.getZExtValue())
+                          : raw.getSExtValue();
+    int64_t moved = inverse ? current + static_cast<int64_t>(steps)
+                            : current - static_cast<int64_t>(steps);
+    if (moved < lowest || moved > highest)
+      return std::nullopt;
+    folded.push_back(
+        llvm::APInt(64, static_cast<uint64_t>(moved), /*isSigned=*/true)
+            .trunc(storage.getWidth()));
+  }
+  return FoldedDequantizeOperand{
+      false, mlir::DenseElementsAttr::get(zeroPoint.getType(), folded)};
+}
+
+inline mlir::LogicalResult
+canFoldScalarIntoDequantize(mlir::PatternRewriter &, mlir::PDLResultList &,
+                            llvm::ArrayRef<mlir::PDLValue> args) {
+  if (args.size() != 3)
+    return mlir::failure();
+  return mlir::success(
+      foldScalarIntoDequantize(
+          mlir::dyn_cast_or_null<mlir::hip::DequantizeLinearOp>(
+              args[0].dyn_cast<mlir::Operation *>()),
+          args[1].dyn_cast<mlir::Operation *>(),
+          args[2].dyn_cast<mlir::Value>())
+          .has_value());
+}
+
+/// a copy of dq whose scale or zero point also does binop with k
+inline mlir::LogicalResult
+createDequantizeWithScalar(mlir::PatternRewriter &rewriter,
+                           mlir::PDLResultList &results,
+                           llvm::ArrayRef<mlir::PDLValue> args) {
+  if (args.size() != 3)
+    return mlir::failure();
+  auto dq = mlir::dyn_cast_or_null<mlir::hip::DequantizeLinearOp>(
+      args[0].dyn_cast<mlir::Operation *>());
+  auto *binop = args[1].dyn_cast<mlir::Operation *>();
+  std::optional<FoldedDequantizeOperand> folded =
+      foldScalarIntoDequantize(dq, binop, args[2].dyn_cast<mlir::Value>());
+  if (!folded)
+    return mlir::failure();
+  rewriter.setInsertionPoint(binop);
+  mlir::Value constant =
+      mlir::hip::ConstantOp::create(
+          rewriter, binop->getLoc(),
+          mlir::cast<mlir::RankedTensorType>(folded->value.getType()),
+          folded->value)
+          .getResult();
+  auto copy = mlir::cast<mlir::hip::DequantizeLinearOp>(rewriter.clone(*dq));
+  if (folded->isScale)
+    copy.getScaleMutable().assign(constant);
+  else
+    copy.getZeroPointMutable().assign(constant);
+  results.push_back(copy->getResult(0));
+  return mlir::success();
+}
+
 //===----------------------------------------------------------------------===//
 // Driver
 //===----------------------------------------------------------------------===//
@@ -930,6 +1111,10 @@ inline void registerNativeHelpers(mlir::PDLPatternModule &pdlPatterns) {
       quantizeSaturatesNegativesToZeropoint);
   pdlPatterns.registerRewriteFunction("CreateHipQuantizeOf",
                                       createHipQuantizeOf);
+  pdlPatterns.registerConstraintFunction("CanFoldScalarIntoDequantize",
+                                         canFoldScalarIntoDequantize);
+  pdlPatterns.registerRewriteFunction("CreateDequantizeWithScalar",
+                                      createDequantizeWithScalar);
 
   registerTransposeRemovalHelpers(pdlPatterns);
 }

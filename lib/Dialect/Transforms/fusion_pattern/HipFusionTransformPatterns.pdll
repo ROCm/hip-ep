@@ -67,6 +67,8 @@ Rewrite CreateRequantizedLayoutOp(dq: Op, layout: Op, q: Op) -> Value;
 Constraint IsHipReluOf(relu: Op, x: Value, zero: Value);
 Constraint QuantizeSaturatesNegativesToZeropoint(q: Op);
 Rewrite CreateHipQuantizeOf(q: Op, x: Value) -> Value;
+Constraint CanFoldScalarIntoDequantize(dq: Op, binop: Op, k: Value);
+Rewrite CreateDequantizeWithScalar(dq: Op, binop: Op, k: Value) -> Value;
 
 #include "QAddFusion.pdll"
 #include "QMulFusion.pdll"
