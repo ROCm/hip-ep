@@ -8,11 +8,19 @@
 // (nv_provider_factory.cc, NvTrtRtxOrtAllocator / NvTrtRtxDataTransferImpl)
 // translated to the HIP runtime API.
 
+#if defined(_WIN32) && !defined(NOMINMAX)
+#define NOMINMAX
+#endif
 #include "./morphizen-hip-gpu-allocator.hpp"
 
 #include "./ort-api-version.hpp"
 #include <glog/logging.h>
 #include <hip/hip_runtime.h>
+#ifdef _WIN32
+#include <dxgi1_2.h>
+#include <wrl/client.h>
+#pragma comment(lib, "dxgi.lib")
+#endif
 
 // ORT_API_MANUAL_INIT must be set before <onnxruntime_cxx_api.h> to match
 // the rest of morphizen, which initializes the Ort::api global manually
@@ -45,10 +53,8 @@ inline OrtStatus *MakeHipStatus(const OrtApi &api, hipError_t err,
 // Lightweight RAII helper to set the active HIP device for the duration of
 // a single allocator call. We can't rely on the process-wide hipSetDevice
 // state because ORT may interleave calls into allocators bound to different
-// GPUs from the same thread (e.g. a session that uses MorphiZen on GPU 0
-// and another EP on GPU 1). The device id is read from the OrtMemoryInfo
-// that was passed to HipGpuAllocator's constructor; -1 means "leave the
-// current HIP device alone" (the OrtMemoryInfo didn't carry a device id).
+// GPUs from the same thread. The factory resolves the HIP ordinal when it
+// creates the allocator.
 struct ScopedDevice {
   explicit ScopedDevice(int device_id) {
     if (device_id >= 0) {
@@ -57,12 +63,6 @@ struct ScopedDevice {
   }
 };
 
-// Read the device id off an OrtMemoryInfo, returning -1 on null / on any
-// underlying ORT error. We swallow the (rare) error path because this is
-// invoked from the allocator constructor and we'd rather degrade to "use
-// whatever HIP device the caller had selected" than throw across the EP
-// factory ABI boundary. Real production callers go through
-// MorphiZenEpFactory::CreateMemoryInfo_V2, which always sets a valid id.
 // Map a request (or an allocated buffer's size) to a fixed size class. Returns
 // the index into kSizeClasses of the first class whose capacity is >= size, or
 // -1 when size exceeds the largest class (a "large" buffer handled best-fit).
@@ -145,30 +145,48 @@ bool UseDeviceOnly(const OrtMemoryInfo *memory_info) noexcept {
   }
 }
 
-int TryGetDeviceId(const OrtMemoryInfo *memory_info) noexcept {
-  if (memory_info == nullptr) {
-    return -1;
-  }
-  try {
-    // Ort::ConstMemoryInfo is an Unowned wrapper around the raw pointer
-    // (see onnxruntime_cxx_api.h: ConstMemoryInfo =
-    // MemoryInfoImpl<Unowned<...>>). Construction is free; GetDeviceId calls
-    // OrtApi::MemoryInfoGetId and ThrowOnError-routes a failure status into
-    // Ort::Exception. Ort::api was wired up by Ort::InitApi() in ort-bridge.cpp
-    // at DLL load.
-    return Ort::ConstMemoryInfo(memory_info).GetDeviceId();
-  } catch (const Ort::Exception &) {
-    return -1;
-  }
-}
-
 } // namespace
 
 // =============== HipGpuAllocator ===============
 
+OrtStatus *HipGpuAllocator::ResolveDeviceId(const OrtMemoryInfo *memory_info,
+                                            const OrtApi &api, int &device_id) noexcept {
+  if (auto *status = api.MemoryInfoGetId(memory_info, &device_id))
+    return status;
+#ifdef _WIN32
+  const char *name{};
+  if (auto *status = api.MemoryInfoGetName(memory_info, &name))
+    return status;
+  // AMDGPU's Windows allocator IDs are DXGI adapter numbers. HIP ordinals
+  // can differ, particularly in workers launched with HIP_VISIBLE_DEVICES.
+  if (std::strcmp(name, "default") == 0 || std::strcmp(name, "pinned") == 0) {
+    Microsoft::WRL::ComPtr<IDXGIFactory1> factory;
+    Microsoft::WRL::ComPtr<IDXGIAdapter1> adapter;
+    DXGI_ADAPTER_DESC1 desc{};
+    if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))) ||
+        FAILED(factory->EnumAdapters1(device_id, &adapter)) ||
+        FAILED(adapter->GetDesc1(&desc)))
+      return api.CreateStatus(ORT_FAIL, "Cannot resolve AMDGPU allocator's DXGI adapter");
+    int count = 0;
+    if (hipGetDeviceCount(&count) != hipSuccess)
+      return api.CreateStatus(ORT_FAIL, "Cannot enumerate HIP devices for AMDGPU allocator");
+    for (int ordinal = 0; ordinal < count; ++ordinal) {
+      hipDeviceProp_t prop{};
+      if (hipGetDeviceProperties(&prop, ordinal) == hipSuccess &&
+          std::memcmp(prop.luid, &desc.AdapterLuid, sizeof(desc.AdapterLuid)) == 0) {
+        device_id = ordinal;
+        return nullptr;
+      }
+    }
+    return api.CreateStatus(ORT_INVALID_ARGUMENT, "AMDGPU allocator's adapter is not visible to HIP");
+  }
+#endif
+  return nullptr;
+}
+
 HipGpuAllocator::HipGpuAllocator(const OrtMemoryInfo *memory_info,
-                                 const OrtApi & /*api*/)
-    : memory_info_{memory_info}, device_id_{TryGetDeviceId(memory_info)},
+                                 int hip_device_id)
+    : memory_info_{memory_info}, device_id_{hip_device_id},
       device_only_{UseDeviceOnly(memory_info)} {
   version = NegotiatedOrtApiVersion();
   Alloc = AllocImpl;

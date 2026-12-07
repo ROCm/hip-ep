@@ -421,7 +421,10 @@ OrtStatus *ORT_API_CALL MorphiZenEpFactory::CreateAllocatorImpl(
     std::lock_guard<std::mutex> lock(factory->allocators_mutex_);
     auto &slot = factory->allocators_[key];
     if (!slot) {
-      slot = std::make_unique<HipGpuAllocator>(memory_info, factory->ort_api);
+      int hip_device_id;
+      if (auto *status = HipGpuAllocator::ResolveDeviceId(memory_info, factory->ort_api, hip_device_id))
+        return status;
+      slot = std::make_unique<HipGpuAllocator>(memory_info, hip_device_id);
     }
     *allocator = slot.get();
     return nullptr;

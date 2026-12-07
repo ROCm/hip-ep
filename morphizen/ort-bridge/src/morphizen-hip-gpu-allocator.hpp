@@ -109,7 +109,9 @@ struct HipGpuAllocator : OrtAllocator {
   // factory serving multiple AMD GPUs keeps each allocator pinned to the
   // GPU that the OrtEpDevice actually represents (instead of always hitting
   // device 0).
-  HipGpuAllocator(const OrtMemoryInfo *memory_info, const OrtApi &api);
+  HipGpuAllocator(const OrtMemoryInfo *memory_info, int hip_device_id);
+  static OrtStatus *ResolveDeviceId(const OrtMemoryInfo *memory_info,
+                                    const OrtApi &api, int &device_id) noexcept;
   // Frees every pinned buffer this allocator ever handed out (both the
   // currently-free pool entries and any still checked out). Runs when the
   // owning factory is released.
