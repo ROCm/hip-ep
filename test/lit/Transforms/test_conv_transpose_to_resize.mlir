@@ -130,6 +130,39 @@ func.func @with_bias(%ctx: !hip.context, %x: tensor<1x4x8x8xf16>, %b: tensor<4xf
   return %y : tensor<1x4x16x16xf16>
 }
 
+// KEEP: the output width, 16777218, is beyond the 2^24 extents the resize
+// kernel samples.
+// CHECK-LABEL: func.func @wider_than_resize
+// CHECK-NOT: hip.resize
+// CHECK: hip.conv_transpose
+func.func @wider_than_resize(%ctx: !hip.context, %x: tensor<1x2x1x8388609xf32>)
+    -> tensor<1x2x1x16777218xf32> {
+  %w = hip.constant {value = dense<1.0> : tensor<2x1x1x2xf32>} : tensor<2x1x1x2xf32>
+  %init = tensor.empty() : tensor<1x2x1x16777218xf32>
+  %y = hip.conv_transpose(%ctx) ins(%x, %w : tensor<1x2x1x8388609xf32>, tensor<2x1x1x2xf32>)
+      outs(%init : tensor<1x2x1x16777218xf32>)
+      {kernel_shape = [1, 2], strides = [1, 2], pads = [0, 0, 0, 0],
+       dilations = [1, 1], output_padding = [0, 0], group = 2 : i64}
+      : tensor<1x2x1x16777218xf32>
+  return %y : tensor<1x2x1x16777218xf32>
+}
+
+// KEEP: N * C * H = 65536 * 32768 output rows, beyond INT32_MAX.
+// CHECK-LABEL: func.func @more_rows_than_resize
+// CHECK-NOT: hip.resize
+// CHECK: hip.conv_transpose
+func.func @more_rows_than_resize(%ctx: !hip.context, %x: tensor<1x65536x16384x1xf16>)
+    -> tensor<1x65536x32768x1xf16> {
+  %w = hip.constant {value = dense<1.0> : tensor<65536x1x2x1xf16>} : tensor<65536x1x2x1xf16>
+  %init = tensor.empty() : tensor<1x65536x32768x1xf16>
+  %y = hip.conv_transpose(%ctx) ins(%x, %w : tensor<1x65536x16384x1xf16>, tensor<65536x1x2x1xf16>)
+      outs(%init : tensor<1x65536x32768x1xf16>)
+      {kernel_shape = [2, 1], strides = [2, 1], pads = [0, 0, 0, 0],
+       dilations = [1, 1], output_padding = [0, 0], group = 65536 : i64}
+      : tensor<1x65536x32768x1xf16>
+  return %y : tensor<1x65536x32768x1xf16>
+}
+
 // KEEP: one group of four channels: every output channel is the sum of all
 // four input channels. The decomposition takes it instead.
 // CHECK-LABEL: func.func @one_group
