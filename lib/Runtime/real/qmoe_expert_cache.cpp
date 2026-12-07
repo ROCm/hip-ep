@@ -233,7 +233,8 @@ int growPinned(void **buf, size_t *cap, size_t need) {
 Cache *createCache(RuntimeState *state, const int64_t constants[kSegments],
                    int64_t num_nodes, int64_t num_experts) {
   auto *c = new Cache();
-  c->trace_transfers = hipdnn_ep::env_enabled("HIPDNN_EP_TRACE_EXPERT_TRANSFERS");
+  c->trace_transfers =
+      hipdnn_ep::env_enabled("HIPDNN_EP_TRACE_EXPERT_TRANSFERS");
   c->num_nodes = num_nodes;
   c->num_experts = num_experts;
   for (int j = 0; j < kSegments; ++j) {
@@ -557,11 +558,12 @@ int prepare(void *ctx_ptr, void *d_expert_indices, void *d_order_ids,
     pools_out[j] = pool.seg[j];
   }
   if (c->trace_transfers) {
-    fprintf(stderr, "[QMoE transfer] slots node=%lld tokens=%lld "
-                    "expert_h2d=%zu indices_h2d=%zu indices_d2h=%zu\n",
+    fprintf(stderr,
+            "[QMoE transfer] slots node=%lld tokens=%lld "
+            "expert_h2d=%zu indices_h2d=%zu indices_d2h=%zu\n",
             (long long)node, (long long)num_tokens,
-            c->misses.size() * static_cast<size_t>(c->expert_bytes),
-            idx_bytes, idx_bytes);
+            c->misses.size() * static_cast<size_t>(c->expert_bytes), idx_bytes,
+            idx_bytes);
   }
   return 0;
 }

@@ -150,7 +150,8 @@ bool UseDeviceOnly(const OrtMemoryInfo *memory_info) noexcept {
 // =============== HipGpuAllocator ===============
 
 OrtStatus *HipGpuAllocator::ResolveDeviceId(const OrtMemoryInfo *memory_info,
-                                            const OrtApi &api, int &device_id) noexcept {
+                                            const OrtApi &api,
+                                            int &device_id) noexcept {
   if (auto *status = api.MemoryInfoGetId(memory_info, &device_id))
     return status;
 #ifdef _WIN32
@@ -166,19 +167,23 @@ OrtStatus *HipGpuAllocator::ResolveDeviceId(const OrtMemoryInfo *memory_info,
     if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))) ||
         FAILED(factory->EnumAdapters1(device_id, &adapter)) ||
         FAILED(adapter->GetDesc1(&desc)))
-      return api.CreateStatus(ORT_FAIL, "Cannot resolve AMDGPU allocator's DXGI adapter");
+      return api.CreateStatus(ORT_FAIL,
+                              "Cannot resolve AMDGPU allocator's DXGI adapter");
     int count = 0;
     if (hipGetDeviceCount(&count) != hipSuccess)
-      return api.CreateStatus(ORT_FAIL, "Cannot enumerate HIP devices for AMDGPU allocator");
+      return api.CreateStatus(
+          ORT_FAIL, "Cannot enumerate HIP devices for AMDGPU allocator");
     for (int ordinal = 0; ordinal < count; ++ordinal) {
       hipDeviceProp_t prop{};
       if (hipGetDeviceProperties(&prop, ordinal) == hipSuccess &&
-          std::memcmp(prop.luid, &desc.AdapterLuid, sizeof(desc.AdapterLuid)) == 0) {
+          std::memcmp(prop.luid, &desc.AdapterLuid, sizeof(desc.AdapterLuid)) ==
+              0) {
         device_id = ordinal;
         return nullptr;
       }
     }
-    return api.CreateStatus(ORT_INVALID_ARGUMENT, "AMDGPU allocator's adapter is not visible to HIP");
+    return api.CreateStatus(ORT_INVALID_ARGUMENT,
+                            "AMDGPU allocator's adapter is not visible to HIP");
   }
 #endif
   return nullptr;
