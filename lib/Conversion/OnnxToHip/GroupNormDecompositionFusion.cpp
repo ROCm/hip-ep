@@ -404,6 +404,15 @@ struct GroupNormDecompositionFusion : public mlir::RewritePattern {
         shifts.push_back(
             toElement(channelGamma * (*groupBias)[group] + channelBeta));
       }
+      // A product can overflow the element type where the chain's two
+      // multiplies do not (an f16 scale and gamma of 256 give 65536, and the
+      // normalized zero of a constant group then becomes inf * 0 = NaN).
+      auto isFinite = [](const llvm::APFloat &value) {
+        return value.isFinite();
+      };
+      if (!llvm::all_of(scales, isFinite) || !llvm::all_of(shifts, isFinite))
+        return rewriter.notifyMatchFailure(
+            norm, "a folded scale or shift overflows the element type");
       gammaVector = makeConstant(mlir::DenseElementsAttr::get(
           vectorType, llvm::ArrayRef<llvm::APFloat>(scales)));
       betaVector = makeConstant(mlir::DenseElementsAttr::get(
