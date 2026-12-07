@@ -237,6 +237,143 @@ struct GatherAsSlice : OpRewritePattern<GatherOp> {
   }
 };
 
+// A concat, along a new unit axis, of equal slices that tile one tensor along
+// another axis only moves elements: it splits the sliced axis and transposes.
+//
+//   %s_k = tensor.extract_slice %x[0, 12k, 0, 0] [1, 12, 256, 256] [1, 1, 1, 1]
+//   %e_k = tensor.expand_shape %s_k [[0], [1], [2, 3], [4]]  // 1x12x1x256x256
+//   %c   = hip.concat(%ctx) ins(%e_0, ..., %e_7) {axis = 2}   // 1x12x8x256x256
+//
+// becomes
+//
+//   %y = tensor.expand_shape %x [[0], [1, 2], [3], [4]]      // 1x8x12x256x256
+//   %c = hip.transpose(%ctx) ins(%y) {perm = [0, 2, 1, 3, 4]}
+//
+// which a kernel that writes %x can take as views of its output instead of a
+// concat kernel. A transpose that is the concat's only reader joins the same
+// transpose.
+struct ConcatOfSlicesAsTranspose : OpRewritePattern<ConcatOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(ConcatOp concat,
+                                PatternRewriter &rewriter) const override {
+    auto resultType =
+        dyn_cast<RankedTensorType>(concat->getResult(0).getType());
+    if (!resultType || !resultType.hasStaticShape())
+      return rewriter.notifyMatchFailure(concat, "not a static concat");
+    const int64_t rank = resultType.getRank();
+    int64_t newAxis = concat.getAxis();
+    if (newAxis < 0)
+      newAxis += rank;
+    auto inputs = concat.getInputs();
+    const int64_t count = static_cast<int64_t>(inputs.size());
+    if (newAxis < 0 || newAxis >= rank || count < 2 ||
+        resultType.getDimSize(newAxis) != count)
+      return rewriter.notifyMatchFailure(concat, "not a concat of unit slabs");
+
+    Value source;
+    int64_t axis = -1, size = -1;
+    for (auto [k, input] : llvm::enumerate(inputs)) {
+      auto expand = input.getDefiningOp<tensor::ExpandShapeOp>();
+      auto slice = expand
+                       ? expand.getSrc().getDefiningOp<tensor::ExtractSliceOp>()
+                       : tensor::ExtractSliceOp();
+      if (!slice || !slice.hasUnitStride() ||
+          !slice.getSourceType().hasStaticShape() ||
+          slice.getSourceType().getRank() != rank - 1)
+        return rewriter.notifyMatchFailure(concat, "input is not an expanded "
+                                                   "unit-stride slice");
+      // The expand only inserts the unit dim at the concat axis.
+      SmallVector<int64_t> expected(slice.getType().getShape());
+      expected.insert(expected.begin() + newAxis, 1);
+      if (ArrayRef<int64_t>(expected) != expand.getResultType().getShape())
+        return rewriter.notifyMatchFailure(concat, "expand moves more than a "
+                                                   "unit dim");
+      if (k == 0)
+        source = slice.getSource();
+      else if (slice.getSource() != source)
+        return rewriter.notifyMatchFailure(concat, "slices of several tensors");
+      ArrayRef<int64_t> offsets = slice.getStaticOffsets();
+      ArrayRef<int64_t> sizes = slice.getStaticSizes();
+      ArrayRef<int64_t> full = slice.getSourceType().getShape();
+      int64_t sliced = -1;
+      for (int64_t d = 0; d < rank - 1; ++d) {
+        if (ShapedType::isDynamic(offsets[d]) ||
+            ShapedType::isDynamic(sizes[d]))
+          return rewriter.notifyMatchFailure(concat, "dynamic slice");
+        if (sizes[d] == full[d] && offsets[d] == 0)
+          continue;
+        if (sliced >= 0)
+          return rewriter.notifyMatchFailure(concat, "slice cuts two axes");
+        sliced = d;
+      }
+      if (sliced < 0)
+        return rewriter.notifyMatchFailure(concat, "slice takes everything");
+      if (k == 0) {
+        axis = sliced;
+        size = sizes[sliced];
+      }
+      if (sliced != axis || sizes[sliced] != size ||
+          offsets[sliced] != static_cast<int64_t>(k) * size)
+        return rewriter.notifyMatchFailure(concat, "slices do not tile the "
+                                                   "axis in order");
+    }
+    auto sourceType = cast<RankedTensorType>(source.getType());
+    if (count * size != sourceType.getDimSize(axis))
+      return rewriter.notifyMatchFailure(concat,
+                                         "slices do not cover the axis");
+
+    // %y splits `axis` into [count, size].
+    SmallVector<int64_t> splitShape(sourceType.getShape());
+    splitShape[axis] = size;
+    splitShape.insert(splitShape.begin() + axis, count);
+    SmallVector<ReassociationIndices> groups;
+    for (int64_t d = 0; d < rank - 1; ++d) {
+      if (d < axis)
+        groups.push_back({d});
+      else if (d == axis)
+        groups.push_back({d, d + 1});
+      else
+        groups.push_back({d + 1});
+    }
+    // Concat position i reads split position perm[i]: the source axes in
+    // order (the sliced one is now its `size` part), with `count` inserted at
+    // the concat axis.
+    SmallVector<int64_t> perm;
+    for (int64_t d = 0; d < rank - 1; ++d)
+      perm.push_back(d < axis ? d : d + 1);
+    perm.insert(perm.begin() + newAxis, axis);
+
+    Operation *replaced = concat;
+    RankedTensorType finalType = resultType;
+    if (concat->hasOneUse())
+      if (auto next = dyn_cast<TransposeOp>(*concat->getUsers().begin())) {
+        SmallVector<int64_t> composed;
+        for (Attribute p : next.getPerm())
+          composed.push_back(perm[cast<IntegerAttr>(p).getInt()]);
+        perm = std::move(composed);
+        replaced = next;
+        finalType = cast<RankedTensorType>(next->getResult(0).getType());
+      }
+
+    Location loc = concat.getLoc();
+    auto splitType =
+        RankedTensorType::get(splitShape, sourceType.getElementType());
+    Value split =
+        tensor::ExpandShapeOp::create(rewriter, loc, splitType, source, groups);
+    Value init = tensor::EmptyOp::create(rewriter, loc, finalType.getShape(),
+                                         finalType.getElementType());
+    Value transposed =
+        TransposeOp::create(rewriter, loc, concat.getCtx(), split, init,
+                            rewriter.getI64ArrayAttr(perm))
+            .getResult(0);
+    rewriter.replaceOp(replaced, transposed);
+    if (replaced != concat.getOperation())
+      rewriter.eraseOp(concat);
+    return success();
+  }
+};
+
 struct RocMlirPreFusionPass
     : public impl::RocMlirPreFusionPassBase<RocMlirPreFusionPass> {
   void runOnOperation() override {
@@ -244,7 +381,7 @@ struct RocMlirPreFusionPass
     if (funcOp.getSymName() != "main_graph" || funcOp.isExternal())
       return;
     RewritePatternSet patterns(&getContext());
-    patterns.add<GatherAsSlice>(&getContext());
+    patterns.add<GatherAsSlice, ConcatOfSlicesAsTranspose>(&getContext());
     // Only the existing ops of the top-level block, without folding, so the
     // pass changes nothing that its patterns do not match.
     SmallVector<Operation *> ops = llvm::map_to_vector(

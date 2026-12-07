@@ -19,6 +19,7 @@ fusion for the EP, `hip-rocmlir-compiler`, `rocmlir-pipeline` and the
 ```
 func.func(hip-winograd-conv)           (only with HIPDNN_EP_WINOGRAD=1)
 func.func(hip-merge-sibling-matmuls)
+func.func(hip-rocmlir-prepare-elementwise)
 func.func(hip-hoist-pointwise-over-views)
 func.func(hip-rocmlir-prepare-quant)
 func.func(hip-fuse-rocmlir-elementwise)
