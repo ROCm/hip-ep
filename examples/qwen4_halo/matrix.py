@@ -1,3 +1,7 @@
+#
+# Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+# Licensed under the MIT License.
+#
 """Run Qwen4 native controls, correctness checks and the two-device timing matrix."""
 
 import argparse
@@ -65,8 +69,14 @@ def write_comparison(directory, completed):
                 cell([r["requests"][0]["p95_inter_token_ms"] for r in pair]),
                 speedup,
                 f"{sum(agreement)}/{len(agreement)}" if agreement else "—",
-                "reference" if mode == "apu" else (
-                    "pass" if all(r.get("short_greedy_matches_apu", True) for r in single + pair) else "differs"
+                "reference"
+                if mode == "apu"
+                else (
+                    "pass"
+                    if all(
+                        r.get("short_greedy_matches_apu", True) for r in single + pair
+                    )
+                    else "differs"
                 ),
             ]
             lines.append("| " + " | ".join(columns) + " |")
@@ -95,7 +105,9 @@ def write_comparison(directory, completed):
             median(r["elapsed_s"] for r in first),
             median(run["decode_a_prefill_b_overlap_s"] for run in runs),
         ]
-        lines.append(f"| {length} | {mode} | " + " | ".join(f"{v:.3f}" for v in metrics) + " |")
+        lines.append(
+            f"| {length} | {mode} | " + " | ".join(f"{v:.3f}" for v in metrics) + " |"
+        )
     (directory / "comparison.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
@@ -140,8 +152,12 @@ def native_control(args, gpu, hardware_id, directory):
                 stderr=subprocess.STDOUT,
                 check=True,
             )
-        if not re.search(rb"New tokens:\s*[1-9]\d*", log_path.read_bytes().replace(b"\x00", b"")):
-            raise ValueError(f"Native GenAI did not report generated tokens. See {log_path}")
+        if not re.search(
+            rb"New tokens:\s*[1-9]\d*", log_path.read_bytes().replace(b"\x00", b"")
+        ):
+            raise ValueError(
+                f"Native GenAI did not report generated tokens. See {log_path}"
+            )
 
 
 def run_bench(args, out, mode, length, generate, repeat, options):
@@ -261,9 +277,7 @@ def main():
                         errors[name] = "missing APU correctness reference"
                         continue
                     options += ["--reference", str(reference)]
-                proc = run_bench(
-                    args, out, mode, length, generate, repeat, options
-                )
+                proc = run_bench(args, out, mode, length, generate, repeat, options)
                 if proc.returncode:
                     errors[name] = proc.returncode
                 else:

@@ -1,3 +1,7 @@
+#
+# Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+# Licensed under the MIT License.
+#
 """Run a HIP EP kernel on the requested physical Radeon and record ORT placement."""
 
 import argparse

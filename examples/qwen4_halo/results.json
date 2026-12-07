@@ -1,0 +1,1419 @@
+{
+  "model_revision": "ddd740721c058a6cb261f39b37251c7f224fc874",
+  "runtime": "HIP EP 0.5.4 with changes in this PR and companion AMDGPU allocator PR",
+  "driver": "32.0.31036.15",
+  "cases": [
+    {
+      "mode": "apu",
+      "prompt_tokens": 128,
+      "overlap": true,
+      "prefill": "AMD Radeon(TM) 8060S Graphics",
+      "decode": "AMD Radeon(TM) 8060S Graphics",
+      "correctness": {},
+      "runs": [
+        {
+          "makespan_s": 0.6892755999997462,
+          "decode_a_prefill_b_overlap_s": 0.0,
+          "aggregate_output_tokens_per_second": 23.212775847579532,
+          "requests": [
+            {
+              "request": "A",
+              "prompt_tokens": 128,
+              "output_tokens": 8,
+              "ttft_s": 0.1915097999990394,
+              "elapsed_s": 0.644064599999183,
+              "worker_prefill_s": 0.14947010000105365,
+              "handoff_s": 0,
+              "state_bytes": 0,
+              "p95_inter_token_ms": 151.9586699996579,
+              "output_tokens_per_second_after_first": 15.46774003943341,
+              "longest_inter_token_s": 0.19565069999953266
+            },
+            {
+              "request": "B",
+              "prompt_tokens": 128,
+              "output_tokens": 8,
+              "ttft_s": 0.1950723999998445,
+              "elapsed_s": 0.49687919999996666,
+              "worker_prefill_s": 0.13632999999936146,
+              "handoff_s": 0,
+              "state_bytes": 0,
+              "p95_inter_token_ms": 49.64169999984733,
+              "output_tokens_per_second_after_first": 23.19364573626958,
+              "arrival_to_first_token_s": 0.387468799999624,
+              "longest_inter_token_s": 0.05108470000050147
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "mode": "apu",
+      "prompt_tokens": 128,
+      "overlap": false,
+      "prefill": "AMD Radeon(TM) 8060S Graphics",
+      "decode": "AMD Radeon(TM) 8060S Graphics",
+      "correctness": {},
+      "runs": [
+        {
+          "makespan_s": 0.33200179999948887,
+          "decode_a_prefill_b_overlap_s": 0.0,
+          "aggregate_output_tokens_per_second": 24.09625489985993,
+          "requests": [
+            {
+              "request": "A",
+              "prompt_tokens": 128,
+              "output_tokens": 8,
+              "ttft_s": 0.17768790000081935,
+              "elapsed_s": 0.33200179999948887,
+              "worker_prefill_s": 0.1462573999997403,
+              "handoff_s": 0,
+              "state_bytes": 0,
+              "p95_inter_token_ms": 23.503569999047613,
+              "output_tokens_per_second_after_first": 45.36208339015703,
+              "longest_inter_token_s": 0.023777499998686835
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "mode": "apu",
+      "prompt_tokens": 32768,
+      "overlap": true,
+      "prefill": "AMD Radeon(TM) 8060S Graphics",
+      "decode": "AMD Radeon(TM) 8060S Graphics",
+      "correctness": {},
+      "runs": [
+        {
+          "makespan_s": 43.76403890000074,
+          "decode_a_prefill_b_overlap_s": 0.0,
+          "aggregate_output_tokens_per_second": 11.699103027714184,
+          "requests": [
+            {
+              "request": "A",
+              "prompt_tokens": 32768,
+              "output_tokens": 256,
+              "ttft_s": 15.982384599999932,
+              "elapsed_s": 43.637500299999374,
+              "worker_prefill_s": 15.69950020000033,
+              "handoff_s": 0,
+              "state_bytes": 0,
+              "p95_inter_token_ms": 50.70497999968211,
+              "output_tokens_per_second_after_first": 9.220717163732754,
+              "longest_inter_token_s": 4.212878699998328
+            },
+            {
+              "request": "B",
+              "prompt_tokens": 32768,
+              "output_tokens": 256,
+              "ttft_s": 15.996959400001288,
+              "elapsed_s": 27.779994300000908,
+              "worker_prefill_s": 15.455875299998297,
+              "handoff_s": 0,
+              "state_bytes": 0,
+              "p95_inter_token_ms": 50.259350000669656,
+              "output_tokens_per_second_after_first": 21.64128360512691,
+              "arrival_to_first_token_s": 31.98100400000112,
+              "longest_inter_token_s": 0.06138299999838637
+            }
+          ]
+        },
+        {
+          "makespan_s": 42.970706099999006,
+          "decode_a_prefill_b_overlap_s": 0.0,
+          "aggregate_output_tokens_per_second": 11.915093943499611,
+          "requests": [
+            {
+              "request": "A",
+              "prompt_tokens": 32768,
+              "output_tokens": 256,
+              "ttft_s": 15.545809400000508,
+              "elapsed_s": 42.84701920000043,
+              "worker_prefill_s": 15.337671400000545,
+              "handoff_s": 0,
+              "state_bytes": 0,
+              "p95_inter_token_ms": 50.52636999935202,
+              "output_tokens_per_second_after_first": 9.34024542751218,
+              "longest_inter_token_s": 4.014210800000001
+            },
+            {
+              "request": "B",
+              "prompt_tokens": 32768,
+              "output_tokens": 256,
+              "ttft_s": 15.726699099999678,
+              "elapsed_s": 27.423336099998778,
+              "worker_prefill_s": 15.394578400002501,
+              "handoff_s": 0,
+              "state_bytes": 0,
+              "p95_inter_token_ms": 50.24064000135695,
+              "output_tokens_per_second_after_first": 21.801138224604184,
+              "arrival_to_first_token_s": 31.274069099999906,
+              "longest_inter_token_s": 0.06909379999888188
+            }
+          ]
+        },
+        {
+          "makespan_s": 43.031908199998725,
+          "decode_a_prefill_b_overlap_s": 0.0,
+          "aggregate_output_tokens_per_second": 11.898147709843254,
+          "requests": [
+            {
+              "request": "A",
+              "prompt_tokens": 32768,
+              "output_tokens": 256,
+              "ttft_s": 15.852438199999597,
+              "elapsed_s": 42.920314099999814,
+              "worker_prefill_s": 15.643682699997953,
+              "handoff_s": 0,
+              "state_bytes": 0,
+              "p95_inter_token_ms": 48.93690000008064,
+              "output_tokens_per_second_after_first": 9.420761383053257,
+              "longest_inter_token_s": 3.9792687999997725
+            },
+            {
+              "request": "B",
+              "prompt_tokens": 32768,
+              "output_tokens": 256,
+              "ttft_s": 15.668480799999088,
+              "elapsed_s": 27.1783222999984,
+              "worker_prefill_s": 15.344284800001333,
+              "handoff_s": 0,
+              "state_bytes": 0,
+              "p95_inter_token_ms": 48.688330000368296,
+              "output_tokens_per_second_after_first": 22.154953219817603,
+              "arrival_to_first_token_s": 31.522066699999414,
+              "longest_inter_token_s": 0.05404140000064217
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "mode": "apu",
+      "prompt_tokens": 32768,
+      "overlap": false,
+      "prefill": "AMD Radeon(TM) 8060S Graphics",
+      "decode": "AMD Radeon(TM) 8060S Graphics",
+      "correctness": {},
+      "runs": [
+        {
+          "makespan_s": 22.164338800001133,
+          "decode_a_prefill_b_overlap_s": 0.0,
+          "aggregate_output_tokens_per_second": 11.550085130443273,
+          "requests": [
+            {
+              "request": "A",
+              "prompt_tokens": 32768,
+              "output_tokens": 256,
+              "ttft_s": 15.786518000000797,
+              "elapsed_s": 22.164338800001133,
+              "worker_prefill_s": 15.573843300002409,
+              "handoff_s": 0,
+              "state_bytes": 0,
+              "p95_inter_token_ms": 29.04303000013896,
+              "output_tokens_per_second_after_first": 39.98230869076575,
+              "longest_inter_token_s": 0.03744809999989229
+            }
+          ]
+        },
+        {
+          "makespan_s": 21.60195439999916,
+          "decode_a_prefill_b_overlap_s": 0.0,
+          "aggregate_output_tokens_per_second": 11.850779575759589,
+          "requests": [
+            {
+              "request": "A",
+              "prompt_tokens": 32768,
+              "output_tokens": 256,
+              "ttft_s": 15.589477499999703,
+              "elapsed_s": 21.60195439999916,
+              "worker_prefill_s": 15.264642000000094,
+              "handoff_s": 0,
+              "state_bytes": 0,
+              "p95_inter_token_ms": 25.934589999997108,
+              "output_tokens_per_second_after_first": 42.411805357626086,
+              "longest_inter_token_s": 0.030292999999801395
+            }
+          ]
+        },
+        {
+          "makespan_s": 21.58040550000078,
+          "decode_a_prefill_b_overlap_s": 0.0,
+          "aggregate_output_tokens_per_second": 11.862613054235275,
+          "requests": [
+            {
+              "request": "A",
+              "prompt_tokens": 32768,
+              "output_tokens": 256,
+              "ttft_s": 15.695262600000206,
+              "elapsed_s": 21.58040550000078,
+              "worker_prefill_s": 15.391352000002371,
+              "handoff_s": 0,
+              "state_bytes": 0,
+              "p95_inter_token_ms": 25.308529999711027,
+              "output_tokens_per_second_after_first": 43.32944914557217,
+              "longest_inter_token_s": 0.03649310000037076
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "mode": "apu",
+      "prompt_tokens": 8192,
+      "overlap": true,
+      "prefill": "AMD Radeon(TM) 8060S Graphics",
+      "decode": "AMD Radeon(TM) 8060S Graphics",
+      "correctness": {},
+      "runs": [
+        {
+          "makespan_s": 18.578621399999975,
+          "decode_a_prefill_b_overlap_s": 0.0,
+          "aggregate_output_tokens_per_second": 27.55855717044757,
+          "requests": [
+            {
+              "request": "A",
+              "prompt_tokens": 8192,
+              "output_tokens": 256,
+              "ttft_s": 3.8571974000005866,
+              "elapsed_s": 18.535982900000818,
+              "worker_prefill_s": 3.791785399998844,
+              "handoff_s": 0,
+              "state_bytes": 0,
+              "p95_inter_token_ms": 45.67576999997982,
+              "output_tokens_per_second_after_first": 17.37200942135138,
+              "longest_inter_token_s": 3.7682942999999796
+            },
+            {
+              "request": "B",
+              "prompt_tokens": 8192,
+              "output_tokens": 256,
+              "ttft_s": 3.7640479000001505,
+              "elapsed_s": 14.720103800000288,
+              "worker_prefill_s": 3.636474699998871,
+              "handoff_s": 0,
+              "state_bytes": 0,
+              "p95_inter_token_ms": 45.28472000056354,
+              "output_tokens_per_second_after_first": 23.274799099920326,
+              "arrival_to_first_token_s": 7.622565499999837,
+              "longest_inter_token_s": 0.056723699999565724
+            }
+          ]
+        },
+        {
+          "makespan_s": 18.3380173000005,
+          "decode_a_prefill_b_overlap_s": 0.0,
+          "aggregate_output_tokens_per_second": 27.920139436229345,
+          "requests": [
+            {
+              "request": "A",
+              "prompt_tokens": 8192,
+              "output_tokens": 256,
+              "ttft_s": 3.7178794000010384,
+              "elapsed_s": 18.292839400000958,
+              "worker_prefill_s": 3.6409288000013476,
+              "handoff_s": 0,
+              "state_bytes": 0,
+              "p95_inter_token_ms": 44.986089999292744,
+              "output_tokens_per_second_after_first": 17.495759851142054,
+              "longest_inter_token_s": 3.732706299999336
+            },
+            {
+              "request": "B",
+              "prompt_tokens": 8192,
+              "output_tokens": 256,
+              "ttft_s": 3.72940860000017,
+              "elapsed_s": 14.61901890000081,
+              "worker_prefill_s": 3.624391800000012,
+              "handoff_s": 0,
+              "state_bytes": 0,
+              "p95_inter_token_ms": 45.10484000093129,
+              "output_tokens_per_second_after_first": 23.416815935092277,
+              "arrival_to_first_token_s": 7.448406999999861,
+              "longest_inter_token_s": 0.054240700001173536
+            }
+          ]
+        },
+        {
+          "makespan_s": 18.36962820000008,
+          "decode_a_prefill_b_overlap_s": 0.0,
+          "aggregate_output_tokens_per_second": 27.872093785763056,
+          "requests": [
+            {
+              "request": "A",
+              "prompt_tokens": 8192,
+              "output_tokens": 256,
+              "ttft_s": 3.710127199999988,
+              "elapsed_s": 18.326009899999917,
+              "worker_prefill_s": 3.637750899999446,
+              "handoff_s": 0,
+              "state_bytes": 0,
+              "p95_inter_token_ms": 45.227190000150586,
+              "output_tokens_per_second_after_first": 17.44677384418262,
+              "longest_inter_token_s": 3.726826100000835
+            },
+            {
+              "request": "B",
+              "prompt_tokens": 8192,
+              "output_tokens": 256,
+              "ttft_s": 3.7244005000011384,
+              "elapsed_s": 14.658411000000342,
+              "worker_prefill_s": 3.638718500000323,
+              "handoff_s": 0,
+              "state_bytes": 0,
+              "p95_inter_token_ms": 44.975659999363415,
+              "output_tokens_per_second_after_first": 23.321726277839094,
+              "arrival_to_first_token_s": 7.435617700000876,
+              "longest_inter_token_s": 0.05489990000023681
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "mode": "apu",
+      "prompt_tokens": 8192,
+      "overlap": false,
+      "prefill": "AMD Radeon(TM) 8060S Graphics",
+      "decode": "AMD Radeon(TM) 8060S Graphics",
+      "correctness": {},
+      "runs": [
+        {
+          "makespan_s": 9.522449699999925,
+          "decode_a_prefill_b_overlap_s": 0.0,
+          "aggregate_output_tokens_per_second": 26.88383851478911,
+          "requests": [
+            {
+              "request": "A",
+              "prompt_tokens": 8192,
+              "output_tokens": 256,
+              "ttft_s": 3.8188781999997445,
+              "elapsed_s": 9.522449699999925,
+              "worker_prefill_s": 3.7208490000011807,
+              "handoff_s": 0,
+              "state_bytes": 0,
+              "p95_inter_token_ms": 24.434020000262535,
+              "output_tokens_per_second_after_first": 44.708828494565545,
+              "longest_inter_token_s": 0.027597000000241678
+            }
+          ]
+        },
+        {
+          "makespan_s": 9.225502599998435,
+          "decode_a_prefill_b_overlap_s": 0.0,
+          "aggregate_output_tokens_per_second": 27.749165666057415,
+          "requests": [
+            {
+              "request": "A",
+              "prompt_tokens": 8192,
+              "output_tokens": 256,
+              "ttft_s": 3.681876499998907,
+              "elapsed_s": 9.225502599998435,
+              "worker_prefill_s": 3.58668039999975,
+              "handoff_s": 0,
+              "state_bytes": 0,
+              "p95_inter_token_ms": 23.35914999985107,
+              "output_tokens_per_second_after_first": 45.998773257817966,
+              "longest_inter_token_s": 0.030650599999717087
+            }
+          ]
+        },
+        {
+          "makespan_s": 9.37946009999905,
+          "decode_a_prefill_b_overlap_s": 0.0,
+          "aggregate_output_tokens_per_second": 27.293681861286014,
+          "requests": [
+            {
+              "request": "A",
+              "prompt_tokens": 8192,
+              "output_tokens": 256,
+              "ttft_s": 3.686985199999981,
+              "elapsed_s": 9.37946009999905,
+              "worker_prefill_s": 3.593660099999397,
+              "handoff_s": 0,
+              "state_bytes": 0,
+              "p95_inter_token_ms": 24.77829999916139,
+              "output_tokens_per_second_after_first": 44.79598144561721,
+              "longest_inter_token_s": 0.029144099999030004
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "mode": "egpu",
+      "prompt_tokens": 128,
+      "overlap": true,
+      "prefill": "AMD Radeon RX 9070 XT",
+      "decode": "AMD Radeon RX 9070 XT",
+      "correctness": {
+        "first_different_token_index": null,
+        "followup_matches_reference": true,
+        "boundary_max_abs_error": 0.390625
+      },
+      "runs": [
+        {
+          "makespan_s": 4.042072300000655,
+          "decode_a_prefill_b_overlap_s": 0.0,
+          "aggregate_output_tokens_per_second": 3.9583656135981062,
+          "requests": [
+            {
+              "request": "A",
+              "prompt_tokens": 128,
+              "output_tokens": 8,
+              "ttft_s": 2.7949323000011645,
+              "elapsed_s": 3.9916204000001017,
+              "worker_prefill_s": 2.6928117999996175,
+              "handoff_s": 0,
+              "state_bytes": 0,
+              "p95_inter_token_ms": 670.773689999259,
+              "output_tokens_per_second_after_first": 5.849477403515768,
+              "longest_inter_token_s": 0.9354671999990387
+            },
+            {
+              "request": "B",
+              "prompt_tokens": 128,
+              "output_tokens": 8,
+              "ttft_s": 0.9424400999996578,
+              "elapsed_s": 1.2461841000003915,
+              "worker_prefill_s": 0.8130512000007002,
+              "handoff_s": 0,
+              "state_bytes": 0,
+              "p95_inter_token_ms": 55.014500000834225,
+              "output_tokens_per_second_after_first": 23.045722713808644,
+              "arrival_to_first_token_s": 3.738328299999921,
+              "longest_inter_token_s": 0.05713880000075733
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "mode": "egpu",
+      "prompt_tokens": 128,
+      "overlap": false,
+      "prefill": "AMD Radeon RX 9070 XT",
+      "decode": "AMD Radeon RX 9070 XT",
+      "correctness": {
+        "first_different_token_index": null,
+        "followup_matches_reference": true,
+        "boundary_max_abs_error": 0.390625
+      },
+      "runs": [
+        {
+          "makespan_s": 2.4781253000001016,
+          "decode_a_prefill_b_overlap_s": 0.0,
+          "aggregate_output_tokens_per_second": 3.228246771864067,
+          "requests": [
+            {
+              "request": "A",
+              "prompt_tokens": 128,
+              "output_tokens": 8,
+              "ttft_s": 2.2962938000000577,
+              "elapsed_s": 2.4781253000001016,
+              "worker_prefill_s": 2.1980709999988903,
+              "handoff_s": 0,
+              "state_bytes": 0,
+              "p95_inter_token_ms": 30.18938999975944,
+              "output_tokens_per_second_after_first": 38.497180081549736,
+              "longest_inter_token_s": 0.030943199999455828
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "mode": "egpu",
+      "prompt_tokens": 32768,
+      "overlap": true,
+      "prefill": "AMD Radeon RX 9070 XT",
+      "decode": "AMD Radeon RX 9070 XT",
+      "correctness": {
+        "first_different_token_index": 95,
+        "followup_matches_reference": true,
+        "boundary_max_abs_error": 0.390625,
+        "matched_history": {
+          "positions": 32,
+          "same_top_token": 32,
+          "max_reference_logit_deficit_after_prefill": 0.0
+        }
+      },
+      "runs": [
+        {
+          "makespan_s": 608.497494700001,
+          "decode_a_prefill_b_overlap_s": 0.0,
+          "aggregate_output_tokens_per_second": 0.841416775680275,
+          "requests": [
+            {
+              "request": "A",
+              "prompt_tokens": 32768,
+              "output_tokens": 256,
+              "ttft_s": 210.99503780000123,
+              "elapsed_s": 606.4973060000011,
+              "worker_prefill_s": 209.97810379999828,
+              "handoff_s": 0,
+              "state_bytes": 0,
+              "p95_inter_token_ms": 793.3613099990907,
+              "output_tokens_per_second_after_first": 0.644749778959675,
+              "longest_inter_token_s": 55.43421280000075
+            },
+            {
+              "request": "B",
+              "prompt_tokens": 32768,
+              "output_tokens": 256,
+              "ttft_s": 200.19114600000103,
+              "elapsed_s": 397.5011503000005,
+              "worker_prefill_s": 196.04895039999974,
+              "handoff_s": 0,
+              "state_bytes": 0,
+              "p95_inter_token_ms": 791.2179000009928,
+              "output_tokens_per_second_after_first": 1.2923825170683483,
+              "arrival_to_first_token_s": 411.1874904000015,
+              "longest_inter_token_s": 0.8063982999992731
+            }
+          ]
+        },
+        {
+          "makespan_s": 575.4243098999996,
+          "decode_a_prefill_b_overlap_s": 0.0,
+          "aggregate_output_tokens_per_second": 0.8897781883580452,
+          "requests": [
+            {
+              "request": "A",
+              "prompt_tokens": 32768,
+              "output_tokens": 256,
+              "ttft_s": 193.80409959999997,
+              "elapsed_s": 573.5366766999996,
+              "worker_prefill_s": 192.64712729999883,
+              "handoff_s": 0,
+              "state_bytes": 0,
+              "p95_inter_token_ms": 786.7764299995542,
+              "output_tokens_per_second_after_first": 0.6715252137370551,
+              "longest_inter_token_s": 46.8070160999996
+            },
+            {
+              "request": "B",
+              "prompt_tokens": 32768,
+              "output_tokens": 256,
+              "ttft_s": 184.8063048999993,
+              "elapsed_s": 381.6194072999988,
+              "worker_prefill_s": 182.09247739999955,
+              "handoff_s": 0,
+              "state_bytes": 0,
+              "p95_inter_token_ms": 785.0041599996985,
+              "output_tokens_per_second_after_first": 1.295645446824686,
+              "arrival_to_first_token_s": 378.6112075000001,
+              "longest_inter_token_s": 0.7975036000007094
+            }
+          ]
+        },
+        {
+          "makespan_s": 572.1290980000012,
+          "decode_a_prefill_b_overlap_s": 0.0,
+          "aggregate_output_tokens_per_second": 0.8949029192708512,
+          "requests": [
+            {
+              "request": "A",
+              "prompt_tokens": 32768,
+              "output_tokens": 256,
+              "ttft_s": 183.1270067000005,
+              "elapsed_s": 570.1273744000009,
+              "worker_prefill_s": 182.0889929999994,
+              "handoff_s": 0,
+              "state_bytes": 0,
+              "p95_inter_token_ms": 787.6494700007242,
+              "output_tokens_per_second_after_first": 0.6589141026286414,
+              "longest_inter_token_s": 49.55355359999885
+            },
+            {
+              "request": "B",
+              "prompt_tokens": 32768,
+              "output_tokens": 256,
+              "ttft_s": 191.96724580000046,
+              "elapsed_s": 389.0012473000006,
+              "worker_prefill_s": 189.22932990000118,
+              "handoff_s": 0,
+              "state_bytes": 0,
+              "p95_inter_token_ms": 786.1595399997896,
+              "output_tokens_per_second_after_first": 1.2941928705640169,
+              "arrival_to_first_token_s": 375.0950965000011,
+              "longest_inter_token_s": 0.8092978999993647
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "mode": "egpu",
+      "prompt_tokens": 32768,
+      "overlap": false,
+      "prefill": "AMD Radeon RX 9070 XT",
+      "decode": "AMD Radeon RX 9070 XT",
+      "correctness": {
+        "first_different_token_index": 95,
+        "followup_matches_reference": true,
+        "boundary_max_abs_error": 0.390625,
+        "matched_history": {
+          "positions": 32,
+          "same_top_token": 32,
+          "max_reference_logit_deficit_after_prefill": 0.0
+        }
+      },
+      "runs": [
+        {
+          "makespan_s": 220.70654300000024,
+          "decode_a_prefill_b_overlap_s": 0.0,
+          "aggregate_output_tokens_per_second": 1.1599112401484162,
+          "requests": [
+            {
+              "request": "A",
+              "prompt_tokens": 32768,
+              "output_tokens": 256,
+              "ttft_s": 213.42107199999919,
+              "elapsed_s": 220.70654300000024,
+              "worker_prefill_s": 212.24417039999753,
+              "handoff_s": 0,
+              "state_bytes": 0,
+              "p95_inter_token_ms": 36.60862000015186,
+              "output_tokens_per_second_after_first": 35.001168764512705,
+              "longest_inter_token_s": 0.04613509999944654
+            }
+          ]
+        },
+        {
+          "makespan_s": 217.16906999999992,
+          "decode_a_prefill_b_overlap_s": 0.0,
+          "aggregate_output_tokens_per_second": 1.1788050664857574,
+          "requests": [
+            {
+              "request": "A",
+              "prompt_tokens": 32768,
+              "output_tokens": 256,
+              "ttft_s": 209.68868139999904,
+              "elapsed_s": 217.16906999999992,
+              "worker_prefill_s": 208.64242679999916,
+              "handoff_s": 0,
+              "state_bytes": 0,
+              "p95_inter_token_ms": 32.35664999920118,
+              "output_tokens_per_second_after_first": 34.08913809637778,
+              "longest_inter_token_s": 0.03717049999977462
+            }
+          ]
+        },
+        {
+          "makespan_s": 216.67255020000084,
+          "decode_a_prefill_b_overlap_s": 0.0,
+          "aggregate_output_tokens_per_second": 1.1815063780054176,
+          "requests": [
+            {
+              "request": "A",
+              "prompt_tokens": 32768,
+              "output_tokens": 256,
+              "ttft_s": 209.8367003000003,
+              "elapsed_s": 216.67255020000084,
+              "worker_prefill_s": 208.67437990000144,
+              "handoff_s": 0,
+              "state_bytes": 0,
+              "p95_inter_token_ms": 29.690369999661925,
+              "output_tokens_per_second_after_first": 37.30333517123889,
+              "longest_inter_token_s": 0.034430300000167335
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "mode": "egpu",
+      "prompt_tokens": 8192,
+      "overlap": true,
+      "prefill": "AMD Radeon RX 9070 XT",
+      "decode": "AMD Radeon RX 9070 XT",
+      "correctness": {
+        "first_different_token_index": 95,
+        "followup_matches_reference": true,
+        "boundary_max_abs_error": 0.390625,
+        "matched_history": {
+          "positions": 32,
+          "same_top_token": 32,
+          "max_reference_logit_deficit_after_prefill": 0.0
+        }
+      },
+      "runs": [
+        {
+          "makespan_s": 117.06558760000007,
+          "decode_a_prefill_b_overlap_s": 0.0,
+          "aggregate_output_tokens_per_second": 4.3736166237805625,
+          "requests": [
+            {
+              "request": "A",
+              "prompt_tokens": 8192,
+              "output_tokens": 256,
+              "ttft_s": 54.25551320000159,
+              "elapsed_s": 117.02681459999985,
+              "worker_prefill_s": 53.94429400000081,
+              "handoff_s": 0,
+              "state_bytes": 0,
+              "p95_inter_token_ms": 51.53167999978905,
+              "output_tokens_per_second_after_first": 4.062365990710638,
+              "longest_inter_token_s": 51.845194400000764
+            },
+            {
+              "request": "B",
+              "prompt_tokens": 8192,
+              "output_tokens": 256,
+              "ttft_s": 51.841563300000416,
+              "elapsed_s": 62.80925019999995,
+              "worker_prefill_s": 51.486070400000244,
+              "handoff_s": 0,
+              "state_bytes": 0,
+              "p95_inter_token_ms": 51.893389999349885,
+              "output_tokens_per_second_after_first": 23.25011666771877,
+              "arrival_to_first_token_s": 106.09790070000054,
+              "longest_inter_token_s": 0.07183919999988575
+            }
+          ]
+        },
+        {
+          "makespan_s": 113.58672119999937,
+          "decode_a_prefill_b_overlap_s": 0.0,
+          "aggregate_output_tokens_per_second": 4.507569147087968,
+          "requests": [
+            {
+              "request": "A",
+              "prompt_tokens": 8192,
+              "output_tokens": 256,
+              "ttft_s": 51.70481549999931,
+              "elapsed_s": 113.54608879999978,
+              "worker_prefill_s": 51.38733150000007,
+              "handoff_s": 0,
+              "state_bytes": 0,
+              "p95_inter_token_ms": 45.785589999832155,
+              "output_tokens_per_second_after_first": 4.123459728310576,
+              "longest_inter_token_s": 51.50460699999894
+            },
+            {
+              "request": "B",
+              "prompt_tokens": 8192,
+              "output_tokens": 256,
+              "ttft_s": 51.50416359999872,
+              "elapsed_s": 61.88123519999863,
+              "worker_prefill_s": 51.16087349999907,
+              "handoff_s": 0,
+              "state_bytes": 0,
+              "p95_inter_token_ms": 45.92391000005591,
+              "output_tokens_per_second_after_first": 24.573406624659142,
+              "arrival_to_first_token_s": 103.20964959999947,
+              "longest_inter_token_s": 0.058172700000795885
+            }
+          ]
+        },
+        {
+          "makespan_s": 116.18366679999963,
+          "decode_a_prefill_b_overlap_s": 0.0,
+          "aggregate_output_tokens_per_second": 4.406815640285865,
+          "requests": [
+            {
+              "request": "A",
+              "prompt_tokens": 8192,
+              "output_tokens": 256,
+              "ttft_s": 51.724670999999944,
+              "elapsed_s": 116.14246919999823,
+              "worker_prefill_s": 51.399818400001095,
+              "handoff_s": 0,
+              "state_bytes": 0,
+              "p95_inter_token_ms": 65.78579999950307,
+              "output_tokens_per_second_after_first": 3.958533311062575,
+              "longest_inter_token_s": 51.4729927999997
+            },
+            {
+              "request": "B",
+              "prompt_tokens": 8192,
+              "output_tokens": 256,
+              "ttft_s": 51.46579600000041,
+              "elapsed_s": 64.45813230000022,
+              "worker_prefill_s": 51.12772159999986,
+              "handoff_s": 0,
+              "state_bytes": 0,
+              "p95_inter_token_ms": 64.91713999912461,
+              "output_tokens_per_second_after_first": 19.626955007314873,
+              "arrival_to_first_token_s": 103.19133049999982,
+              "longest_inter_token_s": 0.17304519999925105
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "mode": "egpu",
+      "prompt_tokens": 8192,
+      "overlap": false,
+      "prefill": "AMD Radeon RX 9070 XT",
+      "decode": "AMD Radeon RX 9070 XT",
+      "correctness": {
+        "first_different_token_index": 95,
+        "followup_matches_reference": true,
+        "boundary_max_abs_error": 0.390625,
+        "matched_history": {
+          "positions": 32,
+          "same_top_token": 32,
+          "max_reference_logit_deficit_after_prefill": 0.0
+        }
+      },
+      "runs": [
+        {
+          "makespan_s": 61.99801630000002,
+          "decode_a_prefill_b_overlap_s": 0.0,
+          "aggregate_output_tokens_per_second": 4.1291643713445705,
+          "requests": [
+            {
+              "request": "A",
+              "prompt_tokens": 8192,
+              "output_tokens": 256,
+              "ttft_s": 54.88279759999932,
+              "elapsed_s": 61.99801630000002,
+              "worker_prefill_s": 54.5517533000002,
+              "handoff_s": 0,
+              "state_bytes": 0,
+              "p95_inter_token_ms": 36.58469000056356,
+              "output_tokens_per_second_after_first": 35.83867351821175,
+              "longest_inter_token_s": 0.052656399999250425
+            }
+          ]
+        },
+        {
+          "makespan_s": 58.337234500000704,
+          "decode_a_prefill_b_overlap_s": 0.0,
+          "aggregate_output_tokens_per_second": 4.38827795307981,
+          "requests": [
+            {
+              "request": "A",
+              "prompt_tokens": 8192,
+              "output_tokens": 256,
+              "ttft_s": 52.05510360000153,
+              "elapsed_s": 58.337234500000704,
+              "worker_prefill_s": 51.72031170000082,
+              "handoff_s": 0,
+              "state_bytes": 0,
+              "p95_inter_token_ms": 29.253650000282498,
+              "output_tokens_per_second_after_first": 40.59132228525093,
+              "longest_inter_token_s": 0.03842579999945883
+            }
+          ]
+        },
+        {
+          "makespan_s": 58.16449610000018,
+          "decode_a_prefill_b_overlap_s": 0.0,
+          "aggregate_output_tokens_per_second": 4.401310372565907,
+          "requests": [
+            {
+              "request": "A",
+              "prompt_tokens": 8192,
+              "output_tokens": 256,
+              "ttft_s": 51.97118709999995,
+              "elapsed_s": 58.16449610000018,
+              "worker_prefill_s": 51.631944400000066,
+              "handoff_s": 0,
+              "state_bytes": 0,
+              "p95_inter_token_ms": 28.854010000031845,
+              "output_tokens_per_second_after_first": 41.17346639736378,
+              "longest_inter_token_s": 0.040353699998377124
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "mode": "hybrid",
+      "prompt_tokens": 128,
+      "overlap": true,
+      "prefill": "AMD Radeon RX 9070 XT",
+      "decode": "AMD Radeon(TM) 8060S Graphics",
+      "correctness": {
+        "first_different_token_index": 4,
+        "followup_matches_reference": false,
+        "boundary_max_abs_error": 0.75390625,
+        "matched_history": {
+          "positions": 8,
+          "same_top_token": 7,
+          "max_reference_logit_deficit_after_prefill": 0.546875
+        }
+      },
+      "runs": [
+        {
+          "makespan_s": 5.173750300000393,
+          "decode_a_prefill_b_overlap_s": 0.0817057999993267,
+          "aggregate_output_tokens_per_second": 3.092534249285047,
+          "requests": [
+            {
+              "request": "A",
+              "prompt_tokens": 128,
+              "output_tokens": 8,
+              "ttft_s": 3.696259700000155,
+              "elapsed_s": 3.9991939999999886,
+              "worker_prefill_s": 3.5981882000014593,
+              "handoff_s": 0.11703059999854304,
+              "state_bytes": 70434896,
+              "p95_inter_token_ms": 111.20686999965974,
+              "output_tokens_per_second_after_first": 23.107320630261572,
+              "longest_inter_token_s": 0.1446085999996285
+            },
+            {
+              "request": "B",
+              "prompt_tokens": 128,
+              "output_tokens": 8,
+              "ttft_s": 1.108292099999744,
+              "elapsed_s": 1.3595196000005672,
+              "worker_prefill_s": 1.0062065000001894,
+              "handoff_s": 0.10564460000023246,
+              "state_bytes": 70434896,
+              "p95_inter_token_ms": 96.50181000033619,
+              "output_tokens_per_second_after_first": 27.86319172852123,
+              "arrival_to_first_token_s": 4.9225227999995695,
+              "longest_inter_token_s": 0.12847590000092168
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "mode": "hybrid",
+      "prompt_tokens": 128,
+      "overlap": false,
+      "prefill": "AMD Radeon RX 9070 XT",
+      "decode": "AMD Radeon(TM) 8060S Graphics",
+      "correctness": {
+        "first_different_token_index": 4,
+        "followup_matches_reference": false,
+        "boundary_max_abs_error": 0.75390625,
+        "matched_history": {
+          "positions": 8,
+          "same_top_token": 7,
+          "max_reference_logit_deficit_after_prefill": 0.546875
+        }
+      },
+      "runs": [
+        {
+          "makespan_s": 3.9077904999994644,
+          "decode_a_prefill_b_overlap_s": 0.0,
+          "aggregate_output_tokens_per_second": 2.0471926527282096,
+          "requests": [
+            {
+              "request": "A",
+              "prompt_tokens": 128,
+              "output_tokens": 8,
+              "ttft_s": 3.643255599999975,
+              "elapsed_s": 3.9077904999994644,
+              "worker_prefill_s": 3.5398665000011533,
+              "handoff_s": 0.1100893000002543,
+              "state_bytes": 70434896,
+              "p95_inter_token_ms": 100.52005999968961,
+              "output_tokens_per_second_after_first": 26.461536833187267,
+              "longest_inter_token_s": 0.1334513000001607
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "mode": "hybrid",
+      "prompt_tokens": 32768,
+      "overlap": true,
+      "prefill": "AMD Radeon RX 9070 XT",
+      "decode": "AMD Radeon(TM) 8060S Graphics",
+      "correctness": {
+        "first_different_token_index": 4,
+        "followup_matches_reference": true,
+        "boundary_max_abs_error": 0.75390625,
+        "matched_history": {
+          "positions": 32,
+          "same_top_token": 31,
+          "max_reference_logit_deficit_after_prefill": 0.546875
+        }
+      },
+      "runs": [
+        {
+          "makespan_s": 428.8816687999988,
+          "decode_a_prefill_b_overlap_s": 5.031674699981522,
+          "aggregate_output_tokens_per_second": 1.1938024803731164,
+          "requests": [
+            {
+              "request": "A",
+              "prompt_tokens": 32768,
+              "output_tokens": 256,
+              "ttft_s": 214.44960159999937,
+              "elapsed_s": 221.8497682999987,
+              "worker_prefill_s": 213.42569240000012,
+              "handoff_s": 1.267649800000072,
+              "state_bytes": 825409616,
+              "p95_inter_token_ms": 35.14528000050631,
+              "output_tokens_per_second_after_first": 34.4586832077747,
+              "longest_inter_token_s": 1.3018262999994477
+            },
+            {
+              "request": "B",
+              "prompt_tokens": 32768,
+              "output_tokens": 256,
+              "ttft_s": 205.66769380000005,
+              "elapsed_s": 213.1634882999988,
+              "worker_prefill_s": 204.63054530000045,
+              "handoff_s": 1.86204970000108,
+              "state_bytes": 825409616,
+              "p95_inter_token_ms": 23.463299999275478,
+              "output_tokens_per_second_after_first": 34.01907562968047,
+              "arrival_to_first_token_s": 421.38587430000007,
+              "longest_inter_token_s": 1.8879532999999356
+            }
+          ]
+        },
+        {
+          "makespan_s": 416.89117029999943,
+          "decode_a_prefill_b_overlap_s": 5.025988299994424,
+          "aggregate_output_tokens_per_second": 1.2281382683916267,
+          "requests": [
+            {
+              "request": "A",
+              "prompt_tokens": 32768,
+              "output_tokens": 256,
+              "ttft_s": 204.95437420000053,
+              "elapsed_s": 212.3773798000002,
+              "worker_prefill_s": 203.9145049000017,
+              "handoff_s": 1.1912523999999394,
+              "state_bytes": 825409616,
+              "p95_inter_token_ms": 36.50603999940358,
+              "output_tokens_per_second_after_first": 34.352661676560146,
+              "longest_inter_token_s": 1.229625500000111
+            },
+            {
+              "request": "B",
+              "prompt_tokens": 32768,
+              "output_tokens": 256,
+              "ttft_s": 204.6820845000002,
+              "elapsed_s": 210.74461689999953,
+              "worker_prefill_s": 203.5399899999993,
+              "handoff_s": 0.782525300000998,
+              "state_bytes": 825409616,
+              "p95_inter_token_ms": 22.0904599998903,
+              "output_tokens_per_second_after_first": 42.06163087887634,
+              "arrival_to_first_token_s": 410.8286379000001,
+              "longest_inter_token_s": 0.8071975000002567
+            }
+          ]
+        },
+        {
+          "makespan_s": 417.500399999999,
+          "decode_a_prefill_b_overlap_s": 5.090958799990403,
+          "aggregate_output_tokens_per_second": 1.2263461304468242,
+          "requests": [
+            {
+              "request": "A",
+              "prompt_tokens": 32768,
+              "output_tokens": 256,
+              "ttft_s": 204.68719489999967,
+              "elapsed_s": 212.05021139999917,
+              "worker_prefill_s": 203.71502580000197,
+              "handoff_s": 1.152012200000172,
+              "state_bytes": 825409616,
+              "p95_inter_token_ms": 39.770140000291576,
+              "output_tokens_per_second_after_first": 34.632544963061974,
+              "longest_inter_token_s": 1.1962951999994402
+            },
+            {
+              "request": "B",
+              "prompt_tokens": 32768,
+              "output_tokens": 256,
+              "ttft_s": 204.59626620000017,
+              "elapsed_s": 211.66018379999878,
+              "worker_prefill_s": 203.53279010000188,
+              "handoff_s": 1.2121643999998923,
+              "state_bytes": 825409616,
+              "p95_inter_token_ms": 24.600519999330572,
+              "output_tokens_per_second_after_first": 36.09894883259261,
+              "arrival_to_first_token_s": 410.4364824000004,
+              "longest_inter_token_s": 1.2384265000000596
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "mode": "hybrid",
+      "prompt_tokens": 32768,
+      "overlap": false,
+      "prefill": "AMD Radeon RX 9070 XT",
+      "decode": "AMD Radeon(TM) 8060S Graphics",
+      "correctness": {
+        "first_different_token_index": 4,
+        "followup_matches_reference": true,
+        "boundary_max_abs_error": 0.75390625,
+        "matched_history": {
+          "positions": 32,
+          "same_top_token": 31,
+          "max_reference_logit_deficit_after_prefill": 0.546875
+        }
+      },
+      "runs": [
+        {
+          "makespan_s": 222.72619300000042,
+          "decode_a_prefill_b_overlap_s": 0.0,
+          "aggregate_output_tokens_per_second": 1.1493933270794043,
+          "requests": [
+            {
+              "request": "A",
+              "prompt_tokens": 32768,
+              "output_tokens": 256,
+              "ttft_s": 214.80434869999954,
+              "elapsed_s": 222.72619300000042,
+              "worker_prefill_s": 213.7521465000009,
+              "handoff_s": 1.9145031999996718,
+              "state_bytes": 825409616,
+              "p95_inter_token_ms": 25.423690000025086,
+              "output_tokens_per_second_after_first": 32.1894738577444,
+              "longest_inter_token_s": 1.9450495000000956
+            }
+          ]
+        },
+        {
+          "makespan_s": 212.7974009999998,
+          "decode_a_prefill_b_overlap_s": 0.0,
+          "aggregate_output_tokens_per_second": 1.2030222117233482,
+          "requests": [
+            {
+              "request": "A",
+              "prompt_tokens": 32768,
+              "output_tokens": 256,
+              "ttft_s": 205.4281802000005,
+              "elapsed_s": 212.7974009999998,
+              "worker_prefill_s": 204.35688780000055,
+              "handoff_s": 1.178727100001197,
+              "state_bytes": 825409616,
+              "p95_inter_token_ms": 26.849390000643325,
+              "output_tokens_per_second_after_first": 34.6033871043766,
+              "longest_inter_token_s": 1.2049576999997953
+            }
+          ]
+        },
+        {
+          "makespan_s": 211.7939363000005,
+          "decode_a_prefill_b_overlap_s": 0.0,
+          "aggregate_output_tokens_per_second": 1.2087220459295056,
+          "requests": [
+            {
+              "request": "A",
+              "prompt_tokens": 32768,
+              "output_tokens": 256,
+              "ttft_s": 205.42942440000115,
+              "elapsed_s": 211.7939363000005,
+              "worker_prefill_s": 204.39697929999966,
+              "handoff_s": 0.9218046000005415,
+              "state_bytes": 825409616,
+              "p95_inter_token_ms": 22.975119999682647,
+              "output_tokens_per_second_after_first": 40.06591613098034,
+              "longest_inter_token_s": 0.9459924000002502
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "mode": "hybrid",
+      "prompt_tokens": 8192,
+      "overlap": true,
+      "prefill": "AMD Radeon RX 9070 XT",
+      "decode": "AMD Radeon(TM) 8060S Graphics",
+      "correctness": {
+        "first_different_token_index": 4,
+        "followup_matches_reference": true,
+        "boundary_max_abs_error": 0.75390625,
+        "matched_history": {
+          "positions": 32,
+          "same_top_token": 31,
+          "max_reference_logit_deficit_after_prefill": 0.546875
+        }
+      },
+      "runs": [
+        {
+          "makespan_s": 118.88420640000004,
+          "decode_a_prefill_b_overlap_s": 5.824333400007163,
+          "aggregate_output_tokens_per_second": 4.306711677725426,
+          "requests": [
+            {
+              "request": "A",
+              "prompt_tokens": 8192,
+              "output_tokens": 256,
+              "ttft_s": 60.46468050000112,
+              "elapsed_s": 67.38977130000058,
+              "worker_prefill_s": 60.10028760000023,
+              "handoff_s": 0.6619919999993726,
+              "state_bytes": 259178576,
+              "p95_inter_token_ms": 26.999170000635786,
+              "output_tokens_per_second_after_first": 36.822621878116045,
+              "longest_inter_token_s": 0.7050553999997646
+            },
+            {
+              "request": "B",
+              "prompt_tokens": 8192,
+              "output_tokens": 256,
+              "ttft_s": 52.120732400000634,
+              "elapsed_s": 57.75616439999976,
+              "worker_prefill_s": 51.76431789999879,
+              "handoff_s": 0.3802313999985927,
+              "state_bytes": 259178576,
+              "p95_inter_token_ms": 22.46321999973588,
+              "output_tokens_per_second_after_first": 45.24941477424259,
+              "arrival_to_first_token_s": 113.24877440000091,
+              "longest_inter_token_s": 0.40386690000013914
+            }
+          ]
+        },
+        {
+          "makespan_s": 109.49271799999951,
+          "decode_a_prefill_b_overlap_s": 5.501428199997463,
+          "aggregate_output_tokens_per_second": 4.676110058752969,
+          "requests": [
+            {
+              "request": "A",
+              "prompt_tokens": 8192,
+              "output_tokens": 256,
+              "ttft_s": 51.21259060000011,
+              "elapsed_s": 57.50803830000041,
+              "worker_prefill_s": 50.88792040000044,
+              "handoff_s": 0.3864433000017016,
+              "state_bytes": 259178576,
+              "p95_inter_token_ms": 25.801959999989776,
+              "output_tokens_per_second_after_first": 40.50545920665627,
+              "longest_inter_token_s": 0.44338690000040515
+            },
+            {
+              "request": "B",
+              "prompt_tokens": 8192,
+              "output_tokens": 256,
+              "ttft_s": 51.176519600001484,
+              "elapsed_s": 57.892974700000195,
+              "worker_prefill_s": 50.84620370000084,
+              "handoff_s": 0.6201246000000538,
+              "state_bytes": 259178576,
+              "p95_inter_token_ms": 25.663799999711046,
+              "output_tokens_per_second_after_first": 37.966456442186136,
+              "arrival_to_first_token_s": 102.7762629000008,
+              "longest_inter_token_s": 0.6451006999996025
+            }
+          ]
+        },
+        {
+          "makespan_s": 108.51771449999978,
+          "decode_a_prefill_b_overlap_s": 5.1380734000140365,
+          "aggregate_output_tokens_per_second": 4.71812369398916,
+          "requests": [
+            {
+              "request": "A",
+              "prompt_tokens": 8192,
+              "output_tokens": 256,
+              "ttft_s": 51.196567299999515,
+              "elapsed_s": 57.1128506999994,
+              "worker_prefill_s": 50.851153699999486,
+              "handoff_s": 0.3754776000005222,
+              "state_bytes": 259178576,
+              "p95_inter_token_ms": 24.469370000224444,
+              "output_tokens_per_second_after_first": 43.10138354765172,
+              "longest_inter_token_s": 0.4142921999991813
+            },
+            {
+              "request": "B",
+              "prompt_tokens": 8192,
+              "output_tokens": 256,
+              "ttft_s": 51.20205669999996,
+              "elapsed_s": 56.94484190000003,
+              "worker_prefill_s": 50.86473329999899,
+              "handoff_s": 0.3762075000013283,
+              "state_bytes": 259178576,
+              "p95_inter_token_ms": 23.525220000192345,
+              "output_tokens_per_second_after_first": 44.403541333915264,
+              "arrival_to_first_token_s": 102.77492929999971,
+              "longest_inter_token_s": 0.4007736000003206
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "mode": "hybrid",
+      "prompt_tokens": 8192,
+      "overlap": false,
+      "prefill": "AMD Radeon RX 9070 XT",
+      "decode": "AMD Radeon(TM) 8060S Graphics",
+      "correctness": {
+        "first_different_token_index": 4,
+        "followup_matches_reference": true,
+        "boundary_max_abs_error": 0.75390625,
+        "matched_history": {
+          "positions": 32,
+          "same_top_token": 31,
+          "max_reference_logit_deficit_after_prefill": 0.546875
+        }
+      },
+      "runs": [
+        {
+          "makespan_s": 63.759588599999915,
+          "decode_a_prefill_b_overlap_s": 0.0,
+          "aggregate_output_tokens_per_second": 4.015082368332601,
+          "requests": [
+            {
+              "request": "A",
+              "prompt_tokens": 8192,
+              "output_tokens": 256,
+              "ttft_s": 58.17522849999841,
+              "elapsed_s": 63.759588599999915,
+              "worker_prefill_s": 57.85236100000111,
+              "handoff_s": 0.41098609999971814,
+              "state_bytes": 259178576,
+              "p95_inter_token_ms": 21.72413000062079,
+              "output_tokens_per_second_after_first": 45.66324438854352,
+              "longest_inter_token_s": 0.4357233000009728
+            }
+          ]
+        },
+        {
+          "makespan_s": 56.53163520000089,
+          "decode_a_prefill_b_overlap_s": 0.0,
+          "aggregate_output_tokens_per_second": 4.528437910814155,
+          "requests": [
+            {
+              "request": "A",
+              "prompt_tokens": 8192,
+              "output_tokens": 256,
+              "ttft_s": 51.090086399999564,
+              "elapsed_s": 56.53163520000089,
+              "worker_prefill_s": 50.771561100000326,
+              "handoff_s": 0.38951280000037514,
+              "state_bytes": 259178576,
+              "p95_inter_token_ms": 20.88649000033911,
+              "output_tokens_per_second_after_first": 46.86165821023929,
+              "longest_inter_token_s": 0.41180090000125347
+            }
+          ]
+        },
+        {
+          "makespan_s": 56.491576900001746,
+          "decode_a_prefill_b_overlap_s": 0.0,
+          "aggregate_output_tokens_per_second": 4.531649035982072,
+          "requests": [
+            {
+              "request": "A",
+              "prompt_tokens": 8192,
+              "output_tokens": 256,
+              "ttft_s": 51.077303400001256,
+              "elapsed_s": 56.491576900001746,
+              "worker_prefill_s": 50.75441309999951,
+              "handoff_s": 0.40346839999983786,
+              "state_bytes": 259178576,
+              "p95_inter_token_ms": 20.693889999893145,
+              "output_tokens_per_second_after_first": 47.09773157931104,
+              "longest_inter_token_s": 0.42601250000006985
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

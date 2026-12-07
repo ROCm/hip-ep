@@ -1,3 +1,7 @@
+#
+# Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+# Licensed under the MIT License.
+#
 """Run Qwen4's FP16 layer-0 attention projection on a selected HIP adapter."""
 
 import argparse
