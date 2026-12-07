@@ -9005,7 +9005,8 @@ bool isTosaLowerableQdq(Operation *op) {
     axis = dq.getAxis();
     blockSize = dq.getBlockSize();
   } else if (auto q = dyn_cast_if_present<QuantizeLinearOp>(op)) {
-    if (q.getSaturate() == 0 || q.getPackedInt4())
+    if (q.getSaturate() == 0 || q.getPackedInt4() ||
+        q->hasAttr(kExactQuantizeAttrName))
       return false;
     input = q.getInput();
     scale = q.getScale();

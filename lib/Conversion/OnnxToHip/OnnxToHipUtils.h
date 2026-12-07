@@ -105,6 +105,120 @@ inline bool rebasedZeroPointIsZero(mlir::Value zp) {
   return true;
 }
 
+/// The attribute of an inline constant: hip.constant, or onnx.Constant before
+/// phase-2 constant lowering. Null for anything else.
+inline mlir::Attribute getInlineConstantAttr(mlir::Value value) {
+  mlir::Operation *def = value.getDefiningOp();
+  if (!def)
+    return {};
+  if (auto cst = mlir::dyn_cast<mlir::hip::ConstantOp>(def))
+    return cst.getValueAttr();
+  if (def->getName().getStringRef() == "onnx.Constant")
+    return def->getAttr("value");
+  return {};
+}
+
+/// The value behind reshapes that keep every element (tensor.reshape,
+/// expand_shape, collapse_shape).
+inline mlir::Value lookThroughReshapes(mlir::Value value) {
+  while (mlir::Operation *def = value.getDefiningOp()) {
+    if (mlir::isa<mlir::tensor::ReshapeOp, mlir::tensor::ExpandShapeOp,
+                  mlir::tensor::CollapseShapeOp>(def))
+      value = def->getOperand(0);
+    else
+      break;
+  }
+  return value;
+}
+
+/// True when every element of \p value is known to be >= 0 (or -0) from the
+/// ops that produce it: a Relu (onnx.Relu, or hip.max with a non-negative
+/// constant), and pooling, concatenation, reshapes and transposes of such
+/// values. Both the ONNX and the converted HIP forms are recognized, because
+/// the conversion visits ops in no fixed order.
+inline bool isKnownNonNegative(mlir::Value value, unsigned depth = 0) {
+  if (depth > 64)
+    return false;
+  value = lookThroughReshapes(value);
+  mlir::Operation *def = value.getDefiningOp();
+  if (!def)
+    return false;
+  auto nonNegative = [&](mlir::Value v) {
+    return isKnownNonNegative(v, depth + 1);
+  };
+  llvm::StringRef name = def->getName().getStringRef();
+  if (name == "onnx.Relu")
+    return true;
+  if (name == "onnx.MaxPool" || name == "onnx.AveragePool" ||
+      name == "onnx.GlobalMaxPool" || name == "onnx.GlobalAveragePool" ||
+      name == "onnx.Transpose" || name == "onnx.Reshape" ||
+      name == "onnx.Flatten" || name == "onnx.Squeeze" ||
+      name == "onnx.Unsqueeze")
+    return def->getNumOperands() >= 1 && nonNegative(def->getOperand(0));
+  if (name == "onnx.Concat")
+    return def->getNumOperands() > 0 &&
+           llvm::all_of(def->getOperands(), nonNegative);
+  if (auto insert = mlir::dyn_cast<mlir::tensor::InsertSliceOp>(def)) {
+    // A concatenation writes every element of its tensor.empty destination.
+    mlir::Value dest = insert.getDest();
+    return nonNegative(insert.getSource()) &&
+           (dest.getDefiningOp<mlir::tensor::EmptyOp>() || nonNegative(dest));
+  }
+  auto dps = mlir::dyn_cast<mlir::DestinationStyleOpInterface>(def);
+  if (!dps || def->getNumResults() != 1)
+    return false;
+  llvm::SmallVector<mlir::Value> inputs;
+  for (mlir::Value input : dps.getDpsInputs())
+    if (!mlir::isa<mlir::hip::ContextType>(input.getType()))
+      inputs.push_back(input);
+  if (mlir::isa<mlir::hip::MaxOp>(def)) {
+    for (mlir::Value input : inputs) {
+      auto attr = mlir::dyn_cast_if_present<mlir::DenseFPElementsAttr>(
+          getInlineConstantAttr(input));
+      if (attr && attr.getNumElements() > 0 &&
+          llvm::all_of(attr.getValues<llvm::APFloat>(),
+                       [](const llvm::APFloat &v) {
+                         return v.isZero() || (!v.isNegative() && !v.isNaN());
+                       }))
+        return true;
+    }
+    return !inputs.empty() && llvm::all_of(inputs, nonNegative);
+  }
+  if (mlir::isa<mlir::hip::PoolOp, mlir::hip::TransposeOp>(def))
+    return !inputs.empty() && nonNegative(inputs.front());
+  return false;
+}
+
+/// The value of a per-tensor 8-bit zero point that is known at compile time:
+/// an inline constant of one value (through reshapes), or the zero point of a
+/// DynamicQuantizeLinear whose input is non-negative, which is always 0.
+inline std::optional<int64_t> knownZeroPointValue(mlir::Value zp) {
+  zp = lookThroughReshapes(zp);
+  if (auto attr = mlir::dyn_cast_if_present<mlir::DenseIntElementsAttr>(
+          getInlineConstantAttr(zp))) {
+    mlir::Type elem = attr.getElementType();
+    if (attr.getNumElements() < 1 ||
+        (!elem.isUnsignedInteger(8) && !elem.isInteger(8)))
+      return std::nullopt;
+    auto value = [&](const llvm::APInt &v) {
+      return elem.isUnsignedInteger(8) ? static_cast<int64_t>(v.getZExtValue())
+                                       : v.getSExtValue();
+    };
+    auto values = attr.getValues<llvm::APInt>();
+    int64_t first = value(*values.begin());
+    for (const llvm::APInt &v : values)
+      if (value(v) != first)
+        return std::nullopt;
+    return first;
+  }
+  mlir::Operation *def = zp.getDefiningOp();
+  if (def && def->getName().getStringRef() == "onnx.DynamicQuantizeLinear" &&
+      def->getNumResults() == 3 && def->getResult(2) == zp &&
+      isKnownNonNegative(def->getOperand(0)))
+    return 0;
+  return std::nullopt;
+}
+
 /// Resolve the ranked result type of an ONNX reduction op (ReduceMax / Sum /
 /// Mean / Prod / ...).
 ///
