@@ -1,3 +1,7 @@
+<!--
+Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+Licensed under the MIT License.
+-->
 # Qwen4 prefill on Radeon RX 9070 XT and decode on Ryzen AI Max+ 395
 
 This Windows experiment runs one text-only Qwen4-35B-A3B request across two physical adapters using AMDGPU's HIP profile. The Ryzen CPU schedules both workers. The 9070 XT computes the prompt's token and engram embeddings and runs all decoder layers. It returns the first token, exports all 92 decoder tensors and the engram graph's two-token history in one host-staged transfer, and releases that request. The 8060S resumes at the next token. Single-adapter controls run all three graphs on the selected GPU.
@@ -14,10 +18,10 @@ Use AMD's ONNX export at revision `ddd740721c058a6cb261f39b37251c7f224fc874`. It
 
 The per-architecture custom kernel DLL and the hipBLASLt device library are separate dependencies. Keep the matching `gfx1201` Tensile data and code objects under `bin/hipblaslt/library/gfx1201`. On this machine a release package with only APU data passed a one-token FP16 projection and returned incorrect results on the same projection at 32 tokens. The matrix checks both shapes using a real Qwen4 weight before collecting timings. [AMD Windows gfx1201 package index](https://stable.repo.amd.com/rocm/core/whl-next/rocm-sdk-device-gfx1201/)
 
-From the workspace in PowerShell, the prepared environment uses the Windows 0.5.4 package's ONNX Runtime 1.31.0 and GenAI 0.19.0, with the patched EP libraries, NumPy, ONNX and Tokenizers.
+From the repository root in PowerShell, set the paths to a prepared environment using the Windows 0.5.4 package's ONNX Runtime 1.31.0 and GenAI 0.19.0, with the patched EP libraries, NumPy, ONNX and Tokenizers.
 
 ```powershell
-$example = "$env:USERPROFILE/.codex/worktrees/qwen4-halo/hip-ep/examples/qwen4_halo"
+$example = (Resolve-Path ./examples/qwen4_halo).Path
 $python = (Resolve-Path qwen4-halo-run/venv-official/Scripts/python.exe).Path
 $bin = (Resolve-Path qwen4-halo-run/runtime-official/bin).Path
 $model = (Resolve-Path models/Qwen4-35B-A3B-hip).Path
@@ -28,6 +32,8 @@ $env:HIP_CUSTOM_KERNELS_DIR = Join-Path $env:THEROCK_DIST lib
 & $python "$example/check_ngram.py" --bin $bin --model $model --engram-data "$model/engram.onnx.data" --output qwen4-halo-run/ngram-verified
 & $python "$example/matrix.py" --bin $bin --model $model --output qwen4-halo-run/matrix
 ```
+
+The measured results and per-run values are recorded in [results.md](results.md) and [results.json](results.json).
 
 The matrix runs native model loading and generation on each GPU, then APU-only, eGPU-only and hybrid measurements. A short run with 128 prompt tokens and eight output tokens exercises isolated and overlapping requests on each placement first. The 8,192- and 32,768-token runs generate 256 tokens even if EOS occurs and use three repetitions per condition. Each timing run first checks a short shared prompt. The two candidate modes compare every greedy token ID, boundary logits and the first token after the tool result with the APU reference. Windows workers verify their physical PCI address before session creation and disable ORT CPU fallback.
 

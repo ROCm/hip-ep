@@ -1,3 +1,7 @@
+#
+# Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+# Licensed under the MIT License.
+#
 """Check the real export's state layout with deterministic test data on two physical GPUs."""
 
 import argparse

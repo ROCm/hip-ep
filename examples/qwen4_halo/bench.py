@@ -1,3 +1,7 @@
+#
+# Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+# Licensed under the MIT License.
+#
 """Run single-Radeon controls and a host-staged Qwen4 prefill/decode handoff."""
 
 import argparse
@@ -282,7 +286,9 @@ def run_request(
     if teacher_tokens is not None:
         stats["matched_history"] = dict(
             positions=count,
-            same_top_token=sum(a == b for a, b in zip(tokens, teacher_tokens, strict=True)),
+            same_top_token=sum(
+                a == b for a, b in zip(tokens, teacher_tokens, strict=True)
+            ),
             max_reference_logit_deficit_after_prefill=max(reference_deficits),
         )
     if followup:
@@ -481,7 +487,9 @@ def main():
             if args.overlap:
                 # Both requests arrive together; B's dispatch is deliberately delayed.
                 pair[1]["queue_s"] = pair[1]["start_s"] - pair[0]["start_s"]
-                pair[1]["arrival_to_first_token_s"] = pair[1]["queue_s"] + pair[1]["ttft_s"]
+                pair[1]["arrival_to_first_token_s"] = (
+                    pair[1]["queue_s"] + pair[1]["ttft_s"]
+                )
                 overlap = sum(
                     max(0.0, min(b, d) - max(a, c))
                     for a, b in pair[0]["decode_intervals"]
@@ -490,7 +498,9 @@ def main():
             results.append(
                 dict(
                     requests=pair,
-                    short_greedy_matches_apu=timings.get("short_greedy_matches_apu", True),
+                    short_greedy_matches_apu=timings.get(
+                        "short_greedy_matches_apu", True
+                    ),
                     makespan_s=makespan,
                     decode_a_prefill_b_overlap_s=overlap,
                     aggregate_output_tokens_per_second=sum(

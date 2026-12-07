@@ -1,3 +1,7 @@
+#
+# Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+# Licensed under the MIT License.
+#
 """Text inference and portable request state for AMD's Qwen4-35B-A3B OGA export."""
 
 import ctypes
