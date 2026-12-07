@@ -37,9 +37,28 @@ bool isView(const std::string &op) {
 const std::set<std::string> &supportedOps() {
   static const std::set<std::string> ops = [] {
     std::set<std::string> all = {
-        "ADD",     "MUL",      "RMS_NORM",       "MUL_MAT",  "ROPE",
-        "GLU",     "GET_ROWS", "FLASH_ATTN_EXT", "SET_ROWS", "VIEW",
-        "RESHAPE", "PERMUTE",  "TRANSPOSE",
+        "ADD",
+        "MUL",
+        "RMS_NORM",
+        "MUL_MAT",
+        "ROPE",
+        "GLU",
+        "GET_ROWS",
+        "FLASH_ATTN_EXT",
+        "SET_ROWS",
+        "VIEW",
+        "RESHAPE",
+        "PERMUTE",
+        "TRANSPOSE",
+        // A mixture of experts' routing.
+        "SOFT_MAX",
+        "ARGSORT",
+        "TOP_K",
+        "SUM_ROWS",
+        "SUB",
+        "DIV",
+        "SCALE",
+        "CLAMP",
     };
     const char *filter = std::getenv("HIPEP_BACKEND_OPS");
     if (filter == nullptr || *filter == 0)

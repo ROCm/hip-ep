@@ -140,6 +140,105 @@ def Ggml_MulOp : Ggml_BinaryTensorOp<"mul"> {
 
   let ggmlOperation = "MUL";
 }
+def Ggml_SubOp : Ggml_BinaryTensorOp<"sub"> {
+  let summary = "Subtract tensors using GGML repeat semantics";
+
+  let ggmlOperation = "SUB";
+}
+def Ggml_DivOp : Ggml_BinaryTensorOp<"div"> {
+  let summary = "Divide tensors using GGML repeat semantics";
+
+  let ggmlOperation = "DIV";
+}
+
+def Ggml_ScaleOp : Ggml_Op<"scale", [Pure]> {
+  let summary = "Multiply by a constant and add another";
+  let arguments = (ins AnyRankedTensor:$input, F32Attr:$scale, F32Attr:$bias);
+  let results = (outs AnyRankedTensor:$result);
+
+  let ggmlOperation = "SCALE";
+  let ggmlParameters = "ScaleParameters";
+  let ggmlSources = [
+    FromF32<"scale", 0>,
+    FromF32<"bias", 1>
+  ];
+}
+
+def Ggml_ClampOp : Ggml_Op<"clamp", [Pure]> {
+  let summary = "Bound every element below and above";
+  let arguments = (ins AnyRankedTensor:$input, F32Attr:$minimum,
+                   F32Attr:$maximum);
+  let results = (outs AnyRankedTensor:$result);
+
+  let ggmlOperation = "CLAMP";
+  let ggmlParameters = "ClampParameters";
+  let ggmlSources = [
+    FromF32<"minimum", 0>,
+    FromF32<"maximum", 1>
+  ];
+}
+
+def Ggml_SumRowsOp : Ggml_Op<"sum_rows", [Pure]> {
+  let summary = "Sum GGML rows along logical dimension zero";
+  let arguments = (ins AnyRankedTensor:$input);
+  let results = (outs AnyRankedTensor:$result);
+
+  let ggmlOperation = "SUM_ROWS";
+}
+
+def Ggml_SoftMaxOp : Ggml_Op<"soft_max", [Pure, AttrSizedOperandSegments]> {
+  let summary = "GGML softmax with optional mask and attention sinks";
+  let arguments = (ins
+    AnyRankedTensor:$input,
+    Optional<AnyRankedTensor>:$mask,
+    Optional<AnyRankedTensor>:$sinks,
+    F32Attr:$scale,
+    F32Attr:$max_bias
+  );
+  let results = (outs AnyRankedTensor:$result);
+  let assemblyFormat = [{
+    $input (`mask` $mask^)? (`sinks` $sinks^)? attr-dict
+    `:` functional-type(operands, results)
+  }];
+  // What GGML asserts of its operands, said where the two were captured
+  // equal.
+  let extraClassDeclaration = [{
+    void constrainOperands(::mlir::ggml::ShapeConstraints &constraints);
+  }];
+
+  let ggmlOperation = "SOFT_MAX";
+  let ggmlParameters = "SoftMaxParameters";
+  let ggmlSources = [
+    FromF32<"scale", 0>,
+    FromF32<"max_bias", 1, "maxBias">
+  ];
+}
+
+def Ggml_ArgsortOp : Ggml_Op<"argsort", [Pure]> {
+  let summary = "Return per-row indices in ascending or descending order";
+  let arguments = (ins AnyRankedTensor:$input, Ggml_SortOrderAttr:$order);
+  let results = (outs AnyRankedTensor:$result);
+
+  let ggmlOperation = "ARGSORT";
+  let ggmlParameters = "ArgsortParameters";
+  let ggmlSources = [
+    FromI32Enum<"order", 0, "sort_order_name">
+  ];
+}
+
+def Ggml_TopKOp : Ggml_Op<"top_k", [Pure]> {
+  let summary = "Return the indices of each row's k largest elements";
+  let description = [{
+    Per row, the indices of its k largest elements, k the result's extent
+    along GGML dimension zero. GGML returns them in no order; a lowering may
+    order them.
+  }];
+  let arguments = (ins AnyRankedTensor:$input);
+  let results = (outs AnyRankedTensor:$result);
+
+  let ggmlOperation = "TOP_K";
+}
+
 def Ggml_ReshapeOp : Ggml_ViewLikeOp<"reshape", []> {
   let summary = "Reinterpret a tensor with the same logical element count";
   let arguments = (ins AnyRankedTensor:$input);
