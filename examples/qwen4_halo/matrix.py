@@ -18,10 +18,10 @@ def write_comparison(directory, completed):
         "",
         "Values are medians across completed repetitions. Both requests arrive together. The coordinator dispatches B after A's prefill, including any handoff. B's first-token latency includes that queue time.",
         "",
-        "| Prompt tokens | Placement | First token (s) | Generation (tok/s) | Handoff (ms) | Pair elapsed (s) | B first token (s) | A p95 gap (ms) | Pair speedup vs eGPU | Sequences matching APU |",
-        "|---:|---|---:|---:|---:|---:|---:|---:|---:|---|",
+        "| Prompt tokens | Output tokens per request | Placement | First token (s) | Generation (tok/s) | Handoff (ms) | Pair elapsed (s) | B first token (s) | A p95 gap (ms) | Pair speedup vs eGPU | Sequences matching APU |",
+        "|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|---|",
     ]
-    for length in (8192, 32768):
+    for length in sorted({key[0] for key in completed}):
         for mode in ("apu", "egpu", "hybrid"):
             single = completed.get((length, mode, False), [])
             pair = completed.get((length, mode, True), [])
@@ -54,6 +54,7 @@ def write_comparison(directory, completed):
                         )
             columns = [
                 str(length),
+                str((single or pair)[0]["requests"][0]["output_tokens"]),
                 mode,
                 single_metric("ttft_s"),
                 single_metric("output_tokens_per_second_after_first"),
@@ -206,7 +207,11 @@ def main():
             native_control(args, gpu, ids[gpu["name"]], out)
         except subprocess.CalledProcessError as error:
             errors[f"native-{mode}"] = error.returncode
-    for length in (8192, 32768):
+    # Exercise full-model generation and two-request dispatch on all placements
+    # before committing to the long-context sweep.
+    for length in (128, 8192, 32768):
+        generate = min(args.generate, 8) if length == 128 else args.generate
+        repeat = 1 if length == 128 else args.repeat
         reference = args.output / f"apu-{length}-single" / "boundary.npy"
         reference_ready = False
         for concurrent in (False, True):
@@ -225,7 +230,7 @@ def main():
                         continue
                     options += ["--reference", str(reference)]
                 proc = run_bench(
-                    args, out, mode, length, args.generate, args.repeat, options
+                    args, out, mode, length, generate, repeat, options
                 )
                 if proc.returncode:
                     errors[name] = proc.returncode

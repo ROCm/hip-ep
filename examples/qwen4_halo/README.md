@@ -29,7 +29,7 @@ $env:HIP_CUSTOM_KERNELS_DIR = Join-Path $env:THEROCK_DIST lib
 & $python "$example/matrix.py" --bin $bin --model $model --output qwen4-halo-run/matrix
 ```
 
-The matrix runs native model loading and generation on each GPU, then APU-only, eGPU-only and hybrid measurements. Each timing run first checks a short shared prompt. For the two candidate modes it compares all 256 greedy token IDs, boundary logits and the first token after the tool result with the APU reference. The timing prompts use fixed token counts of 8,192 and 32,768. Each produces 256 tokens even if EOS occurs. Three repetitions per condition cover isolated and overlapping requests. Windows workers verify their physical PCI address before session creation and disable ORT CPU fallback.
+The matrix runs native model loading and generation on each GPU, then APU-only, eGPU-only and hybrid measurements. A short run with 128 prompt tokens and eight output tokens exercises isolated and overlapping requests on each placement first. The 8,192- and 32,768-token runs generate 256 tokens even if EOS occurs and use three repetitions per condition. Each timing run first checks a short shared prompt. The two candidate modes compare every greedy token ID, boundary logits and the first token after the tool result with the APU reference. Windows workers verify their physical PCI address before session creation and disable ORT CPU fallback.
 
 ## Read the measurements
 
