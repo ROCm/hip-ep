@@ -349,15 +349,18 @@ canTakeMatmulBias(mlir::PatternRewriter &, mlir::PDLResultList &,
                        (a.getRank() == 2 || matmul.getTransA() == 0));
 }
 
-/// all values share one element type: a bias of another precision has no
-/// single meaning on the fused op
+/// all values share one element type, and GemmLowering accepts it (a bias of
+/// another precision has no single meaning on the fused op, and an integer
+/// matmul cannot be lowered with a bias)
 inline mlir::LogicalResult
-hasOneFloatElementType(mlir::PatternRewriter &, mlir::PDLResultList &,
-                       llvm::ArrayRef<mlir::PDLValue> args) {
+hasOneGemmElementType(mlir::PatternRewriter &, mlir::PDLResultList &,
+                      llvm::ArrayRef<mlir::PDLValue> args) {
   if (args.empty())
     return mlir::failure();
   mlir::Type first =
       mlir::getElementTypeOrSelf(args.front().cast<mlir::Value>().getType());
+  if (!isGemmLoweringElementType(first))
+    return mlir::failure();
   return mlir::success(llvm::all_of(args, [&](const mlir::PDLValue &arg) {
     return mlir::getElementTypeOrSelf(arg.cast<mlir::Value>().getType()) ==
            first;
@@ -899,8 +902,8 @@ inline void registerNativeHelpers(mlir::PDLPatternModule &pdlPatterns) {
   pdlPatterns.registerConstraintFunction("IsRowBias", isRowBias);
   pdlPatterns.registerConstraintFunction("CanTakeMatmulBias",
                                          canTakeMatmulBias);
-  pdlPatterns.registerConstraintFunction("HasOneFloatElementType",
-                                         hasOneFloatElementType);
+  pdlPatterns.registerConstraintFunction("HasOneGemmElementType",
+                                         hasOneGemmElementType);
   pdlPatterns.registerRewriteFunction("ToRowBias", toRowBias);
   pdlPatterns.registerConstraintFunction("IsHipFusableQConvGeometry",
                                          isHipFusableQConvGeometry);

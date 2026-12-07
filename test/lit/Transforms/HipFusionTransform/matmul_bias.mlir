@@ -178,3 +178,40 @@ func.func @mixed_float_types(%ctx: !hip.context, %a: tensor<4x8xf16>,
       outs(%e1 : tensor<4x6xf16>) -> tensor<4x6xf16>
   return %y : tensor<4x6xf16>
 }
+
+// -----
+
+// An integer matmul cannot lower with a bias (GemmLowering has no integer
+// types): the add stays.
+
+// CHECK-LABEL: func.func @integer_not_fused
+// CHECK:         hip.matmul
+// CHECK:         hip.add
+func.func @integer_not_fused(%ctx: !hip.context, %a: tensor<4x8xi32>, %w: tensor<8x6xi32>, %bias: tensor<6xi32>)
+    -> tensor<4x6xi32> {
+  %e0 = tensor.empty() : tensor<4x6xi32>
+  %m = hip.matmul(%ctx) ins(%a, %w : tensor<4x8xi32>, tensor<8x6xi32>)
+      outs(%e0 : tensor<4x6xi32>) : tensor<4x6xi32>
+  %e1 = tensor.empty() : tensor<4x6xi32>
+  %y = hip.add(%ctx) ins(%m, %bias : tensor<4x6xi32>, tensor<6xi32>)
+      outs(%e1 : tensor<4x6xi32>) -> tensor<4x6xi32>
+  return %y : tensor<4x6xi32>
+}
+
+// -----
+
+// A bias of another precision than the matmul is not fused.
+
+// CHECK-LABEL: func.func @mixed_precision_not_fused
+// CHECK:         hip.matmul
+// CHECK:         hip.add
+func.func @mixed_precision_not_fused(%ctx: !hip.context, %a: tensor<4x8xf16>, %w: tensor<8x6xf16>, %bias: tensor<6xf32>)
+    -> tensor<4x6xf32> {
+  %e0 = tensor.empty() : tensor<4x6xf16>
+  %m = hip.matmul(%ctx) ins(%a, %w : tensor<4x8xf16>, tensor<8x6xf16>)
+      outs(%e0 : tensor<4x6xf16>) : tensor<4x6xf16>
+  %e1 = tensor.empty() : tensor<4x6xf32>
+  %y = hip.add(%ctx) ins(%m, %bias : tensor<4x6xf16>, tensor<6xf32>)
+      outs(%e1 : tensor<4x6xf32>) -> tensor<4x6xf32>
+  return %y : tensor<4x6xf32>
+}
