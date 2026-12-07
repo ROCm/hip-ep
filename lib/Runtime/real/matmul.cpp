@@ -2,10 +2,13 @@
  * Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
  * Licensed under the MIT License.
  */
+#include "../debug_log.h"
 #include "../hipdnn_ep_runtime.h"
 #include "../op_profile.h"
 #include "../op_state.h"
 #include "dense_gemm.h"
+
+#include <cstdint>
 
 namespace {
 struct MatmulState : OpStateT<MatmulState> {};
@@ -55,6 +58,24 @@ int wrap_matmul_typed(RuntimeState *state, int op_state_slot, const void *A,
     return 0;
   if ((K && (!A || !B)) || !output)
     return -1;
+  // A few fp16 rows against a narrow weight (a speculative-decoding verify
+  // call) run one row at a time, so every row gets exactly the result its own
+  // one-row call gives. HIPDNN_EP_MATMUL_GEMV_MAX_M sets the row cap.
+  if (code == 0 && outputCode == 0 && M > 1 &&
+      M <= hipdnn_ep_matmul_gemv_max_m() && !transA && !transB &&
+      batch_count == 1 && N <= 512 && N % 8 == 0 && K > 0 && K <= 8192 &&
+      reinterpret_cast<uintptr_t>(B) % 16 == 0) {
+    const auto *a = static_cast<const uint8_t *>(A);
+    auto *y = static_cast<uint8_t *>(output);
+    for (int64_t row = 0; row < M; ++row) {
+      int rc = wrap_matmul_typed(state, op_state_slot, a + row * K * 2, B,
+                                 y + row * N * 2, 1, N, K, 1, elem_size,
+                                 b_batch_stride, transA, transB, outputCode);
+      if (rc)
+        return rc;
+    }
+    return 0;
+  }
   void *stream = hipdnn_ep_state_get_stream(state);
   OP_ROCTX_MARK("hip_ep.op.matmul.run.custom_gemm");
   size_t workspaceBytes;

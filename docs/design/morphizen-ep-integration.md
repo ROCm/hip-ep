@@ -142,6 +142,13 @@ to MLIR IR bytes:
 OrtGraph* → IRConverter::to_onnx_model()  →  MLIR bytes (input_mlir)
 ```
 
+For the MLIR EP, the imported top-level return contains only outputs produced
+by the fused nodes. ORT still serves graph inputs and initializers exposed
+directly as outputs. Omitting these returns before compilation keeps the
+artifact's output slots aligned with the fused node and lets the compiler
+remove inputs that are only forwarded. Control-flow subgraph yields are
+preserved.
+
 It then calls into the compiler via a single C function:
 
 ```c
