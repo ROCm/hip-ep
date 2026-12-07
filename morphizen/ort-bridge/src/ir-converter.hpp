@@ -19,6 +19,8 @@ struct IRConverterConfig {
   // external data mechanism (mirrors ORT kSmallTensorExternalDataThreshold).
   // Set to SIZE_MAX to disable the optimisation entirely.
   size_t external_data_threshold = 127;
+  // The MLIR EP compiles only outputs produced by the fused nodes.
+  bool omit_producerless_main_graph_outputs = false;
 };
 
 class IRConverter {
