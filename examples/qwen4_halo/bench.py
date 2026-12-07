@@ -85,6 +85,8 @@ def serve(conn, gpu, bin_dir, model, capacity, output, trace):
                     continue
                 if request in contexts:
                     engine.length, engine.state, emb.tokens = contexts[request]
+                elif op == "import":
+                    engine.length, engine.state = 0, {}
                 else:
                     engine.reset()
                     emb.reset()
@@ -440,6 +442,9 @@ def main():
             )
             overlap = 0.0
             if args.overlap:
+                # Both requests arrive together; B's dispatch is deliberately delayed.
+                pair[1]["queue_s"] = pair[1]["start_s"] - pair[0]["start_s"]
+                pair[1]["arrival_to_first_token_s"] = pair[1]["queue_s"] + pair[1]["ttft_s"]
                 overlap = sum(
                     max(0.0, min(b, d) - max(a, c))
                     for a, b in pair[0]["decode_intervals"]
