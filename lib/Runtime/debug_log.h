@@ -60,6 +60,14 @@ inline bool hipdnn_ep_qmoe_burst_enabled() {
   return enabled;
 }
 
+// 2-bit QMoE experts on the W2A8 dp4a fused decode (needs the dp4a path on
+// too).
+inline bool hipdnn_ep_qmoe_dp4a_u2_enabled() {
+  static const bool enabled =
+      hipdnn_ep::env_enabled_default_on("HIPDNN_EP_QMOE_DP4A_U2");
+  return enabled;
+}
+
 // Longest sequence wrap_linear_attention runs through the one-launch burst
 // kernel (decode included) instead of copy + per-step decode or the chunked
 // prefill scan. Clamped to [0, 64]; 0 disables.
@@ -88,6 +96,38 @@ inline int hipdnn_ep_matmul_dp4a_max_m() {
       return 7;
     const int parsed = atoi(v.c_str());
     return (parsed >= 1 && parsed <= 64) ? parsed : 7;
+  }();
+  return m;
+}
+
+// Most rows hip.matmul_nbits_group hands the grouped dp4a kernels: one
+// quantization of the rows and one launch for every segment (2..8 rows, within
+// hipdnn_ep_matmul_dp4a_max_m; see hip_matmul_nbits_dp4a_group_rows).
+// HIPDNN_EP_MATMUL_GROUP_MAX_M=1 keeps the grouped kernel to decode and runs
+// each segment through MatMulNBits at more rows, which is the A/B control.
+// Clamped to [1, 8].
+inline int hipdnn_ep_matmul_group_max_m() {
+  static const int m = [] {
+    const std::string v = hipdnn_ep::env_string("HIPDNN_EP_MATMUL_GROUP_MAX_M");
+    if (v.empty())
+      return 8;
+    const int parsed = atoi(v.c_str());
+    return parsed < 1 ? 1 : (parsed > 8 ? 8 : parsed);
+  }();
+  return m;
+}
+
+// Most rows an fp16 MatMul against a narrow weight runs as one GEMV launch per
+// row instead of a hipBLASLt call (see wrap_hipblasLtMatmul): 4, from where
+// the launches cost what the one call does. HIPDNN_EP_MATMUL_GEMV_MAX_M=1
+// keeps the GEMV to one row, which is the A/B control. Clamped to [1, 8].
+inline int hipdnn_ep_matmul_gemv_max_m() {
+  static const int m = [] {
+    const std::string v = hipdnn_ep::env_string("HIPDNN_EP_MATMUL_GEMV_MAX_M");
+    if (v.empty())
+      return 4;
+    const int parsed = atoi(v.c_str());
+    return parsed < 1 ? 1 : (parsed > 8 ? 8 : parsed);
   }();
   return m;
 }

@@ -8,6 +8,7 @@ add_library(HipToLLVM STATIC
   HostScalarAnalysis.cpp
   RuntimeAccessInterface.cpp
   MemoryLowering.cpp
+  CopyOpsLowering.cpp
   ConvLowering.cpp
   ConvTransposeLowering.cpp
   MatmulLowering.cpp
@@ -34,6 +35,7 @@ add_library(HipToLLVM STATIC
   RopeLowering.cpp
   GqaLowering.cpp
   MultiHeadAttentionLowering.cpp
+  PagedAttentionLowering.cpp
   MatMulNBitsLowering.cpp
   DequantBnb4Lowering.cpp
   QMoELowering.cpp
@@ -63,6 +65,7 @@ add_library(HipToLLVM STATIC
   ModLowering.cpp
   SliceLowering.cpp
   ScatterNDLowering.cpp
+  TensorScatterLowering.cpp
   NonZeroLowering.cpp
   NonMaxSuppressionLowering.cpp
   ReadbackDimLowering.cpp
