@@ -629,7 +629,8 @@ int wrap_mla_attention(RuntimeState *state, int op_state_slot, void *query,
                        int64_t num_heads, int64_t kv_lora_rank,
                        int64_t qk_nope_dim, int64_t qk_rope_dim, int64_t v_dim,
                        float scale, int64_t block_size, int64_t batch,
-                       int64_t seq_len_q, int64_t cache_seq) {
+                       int64_t seq_len_q, int64_t cache_seq,
+                       int64_t shape_mismatch) {
   if (!state || !query || !cache || !k_b || !v_b || !output) {
     fprintf(stderr, "Invalid argument in wrap_mla_attention\n");
     return -1;
@@ -640,11 +641,12 @@ int wrap_mla_attention(RuntimeState *state, int op_state_slot, void *query,
   MOCK_PRINT("[MOCK] wrap_mla_attention(num_heads=%lld, kv_lora_rank=%lld, "
              "qk_nope_dim=%lld, qk_rope_dim=%lld, v_dim=%lld, scale=%f, "
              "block_size=%lld, batch=%lld, seq_q=%lld, cache_seq=%lld, "
-             "kv_seqlen=%p)\n",
+             "kv_seqlen=%p, shape_mismatch=%lld)\n",
              (long long)num_heads, (long long)kv_lora_rank,
              (long long)qk_nope_dim, (long long)qk_rope_dim, (long long)v_dim,
              (double)scale, (long long)block_size, (long long)batch,
-             (long long)seq_len_q, (long long)cache_seq, kv_seqlen);
+             (long long)seq_len_q, (long long)cache_seq, kv_seqlen,
+             (long long)shape_mismatch);
   return 0;
 }
 

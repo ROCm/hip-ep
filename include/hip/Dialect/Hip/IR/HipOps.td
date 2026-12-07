@@ -4969,7 +4969,8 @@ def Hip_MlaAttentionOp : Hip_DpsOp_AutoReifyInfer<"mla_attention", "Output",
     buffer whose first Tv = kv_seqlen[b] rows are valid (ONNX Attention's
     nonpad_kv_seqlen) and T below means Tv. As for hip.gqa_cached, a length
     outside [S, T] fails the run through the session's device error flag and
-    is read clamped into that range.
+    is read clamped into that range, and dims the verifier cannot compare
+    because one side is dynamic are compared at runtime.
 
     Query row i attends to cache rows 0 .. T - S + i.
 
