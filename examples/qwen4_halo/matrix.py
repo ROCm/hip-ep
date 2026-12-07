@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import re
 from statistics import median
 import subprocess
 import sys
@@ -113,29 +114,34 @@ def native_control(args, gpu, hardware_id, directory):
             if file.is_file() and file.name != "genai_config.json":
                 os.link(file, path / file.name)
         (path / "genai_config.json").write_text(json.dumps(config, indent=2))
-        with (directory / "native-control.log").open("wb") as log:
+        log_path = directory / "native-control.log"
+        with log_path.open("wb") as log:
             subprocess.run(
                 [
-                    str(args.bin / "model_benchmark.exe"),
-                    "-i",
+                    str(args.bin / "model_mm.exe"),
+                    "-m",
                     str(path),
-                    "--ep_library_path",
-                    str(args.bin / "amdgpu-ep.dll"),
+                    "--user_prompt",
+                    "How does a thermometer measure temperature?",
+                    "--non_interactive",
                     "-l",
-                    "16",
-                    "-g",
-                    "2",
-                    "-r",
-                    "1",
-                    "-w",
-                    "0",
+                    "64",
+                    "-s",
+                    "false",
+                    "-v",
                 ],
-                env=dict(os.environ, HIP_VISIBLE_DEVICES=str(gpu["ordinal"])),
+                env=dict(
+                    os.environ,
+                    HIP_VISIBLE_DEVICES=str(gpu["ordinal"]),
+                    AMDGPU_EP_PATH=str(args.bin / "amdgpu-ep.dll"),
+                ),
                 cwd=directory,
                 stdout=log,
                 stderr=subprocess.STDOUT,
                 check=True,
             )
+        if not re.search(rb"New tokens:\s*[1-9]\d*", log_path.read_bytes().replace(b"\x00", b"")):
+            raise ValueError(f"Native GenAI did not report generated tokens. See {log_path}")
 
 
 def run_bench(args, out, mode, length, generate, repeat, options):
@@ -231,6 +237,8 @@ def main():
             native_control(args, gpu, ids[gpu["name"]], out)
         except subprocess.CalledProcessError as error:
             errors[f"native-{mode}"] = error.returncode
+        except ValueError as error:
+            errors[f"native-{mode}"] = str(error)
     # Exercise full-model generation and two-request dispatch on all placements
     # before committing to the long-context sweep.
     for length in (128, 8192, 32768):

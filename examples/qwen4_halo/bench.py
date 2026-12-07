@@ -256,7 +256,9 @@ def run_request(
                 boundary = result
             predicted = int(np.argmax(result))
             if teacher_tokens is not None:
-                reference_deficits.append(float(result[predicted]) - float(result[teacher_tokens[i]]))
+                reference_deficits.append(
+                    float(result[predicted]) - float(result[teacher_tokens[i]])
+                )
             result = predicted
         tokens.append(result)
         times.append(time.perf_counter())
@@ -312,7 +314,8 @@ def main():
     p.add_argument("--repeat", type=int, default=3)
     p.add_argument("--overlap", action="store_true")
     p.add_argument(
-        "--require-identical", action="store_true",
+        "--require-identical",
+        action="store_true",
         help="stop before timing if the short greedy sequence or resumed tool turn differs",
     )
     p.add_argument(
@@ -424,19 +427,30 @@ def main():
                 ref_info["followup_first_token"] == timings["followup_first_token"]
             )
             timings["short_greedy_matches_apu"] = (
-                timings["first_different_token_index"] is None and timings["followup_matches_reference"]
+                timings["first_different_token_index"] is None
+                and timings["followup_matches_reference"]
             )
             check_path.write_text(json.dumps(timings, indent=2))
             if not timings["short_greedy_matches_apu"]:
                 if args.require_identical:
-                    raise ValueError(f"Greedy continuation differs from reference. See {check_path}")
+                    raise ValueError(
+                        f"Greedy continuation differs from reference. See {check_path}"
+                    )
                 forced = ref_tokens[:32]
                 control, _ = run_request(
-                    "matched-history", prefill, decode, check_prompt, len(forced), teacher_tokens=forced
+                    "matched-history",
+                    prefill,
+                    decode,
+                    check_prompt,
+                    len(forced),
+                    teacher_tokens=forced,
                 )
                 timings["matched_history"] = control["matched_history"]
                 check_path.write_text(json.dumps(timings, indent=2))
-                print(f"Short greedy check differs; collecting diagnostic timings. See {check_path}", flush=True)
+                print(
+                    f"Greedy outputs differ. Diagnostic timings will include the check in {check_path}.",
+                    flush=True,
+                )
         results = []
         for run in range(args.repeat):
             if args.overlap:
