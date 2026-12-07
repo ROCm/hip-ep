@@ -62,6 +62,24 @@ zero-points combo. At startup the exe prints `coverage=N -> running
 <n> matmul_nbits cases`. No human edits a shape list -- there is no
 `shapes.csv` or `gen_data.py` in this leaf.
 
+Every tier also runs the W4A8 dp4a entry, `hip_matmul_nbits_dp4a`, at 2..9
+rows (`dp4a_rows` in the cpp), which the sweep never takes. The 17 shapes sit
+on both sides of each rule in that entry, crossed with every group size that
+divides `K` and with and without zero points (98 cases):
+
+| Shapes (`MxKxN`) | What they run |
+| --- | --- |
+| `{2,4,5,7}x2560x1` | K-parallel kernel, `N=1`: the narrowest tile of 2, 4 and 8 rows |
+| `{2,4,7}x2560x2560` | K-parallel kernel, one tile of 2, 4 and 8 rows |
+| `9x2560x2560` | K-parallel kernel, two row tiles of 8 |
+| `{2,8}x320x10240`, `3x512x1000` | column-per-thread kernel: fewest and most rows, the largest `K` below 5 rows, and an `N` that ends inside a block |
+| `4x640x2560`, `5x640x2560` | `K=640`: K-parallel below 5 rows, column-per-thread from 5 |
+| `7x768x15360` | K-parallel kernel, the 4-column tile of 8 rows (`N >= 15360`) |
+| `{2,5}x4096x2048`, `4x8192x326` | K-parallel kernel, block size: at 2..4 rows one K chunk per thread (128 threads at `K=4096`, 256 at `K=8192`), 64 from 5 rows |
+
+These cases are compared with the CPU reference only: they are not timed and
+write no `out/results.csv` row.
+
 After the sweep, every tier also runs the `group` namespace (untimed, no
 `results.csv` rows): the grouped dp4a GEMV `hip_matmul_nbits_dp4a_group` and
 the kernels that hand it an int8 copy of its activation row.
@@ -79,6 +97,13 @@ the kernels that hand it an int8 copy of its activation row.
   prefilled copy (`quantize_a = 0`), including the norm's copy, must give the
   same bytes as the group's own quantization. Unsupported groups must be
   refused.
+- `hip_matmul_nbits_dp4a_group_rows` (the same concat groups at 2..8 rows):
+  five groups that cover every row tile (2, 4, 8) filled and partly filled,
+  every block size (`K` 1024 / 2048, 4096, 8192), widths that end mid-tile and
+  a single column, at group sizes 32 and 128 with and without zero points (80
+  cases), against the CPU reference. In lookup mode each segment must also
+  equal `hip_matmul_nbits_dp4a` on that segment alone, byte for byte. Row
+  counts and shapes it leaves to the other paths must be refused.
 - `hip_hyper_connection_post_mix_norm` at 1, 7 and 16 rows (1024-thread
   kernel) against 17 rows (256-thread kernel, 68 pairs): residual identical,
   normed within 1 fp16 ulp or 8 fp32 ulps.
