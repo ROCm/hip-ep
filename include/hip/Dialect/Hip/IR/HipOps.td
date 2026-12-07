@@ -4952,6 +4952,9 @@ def Hip_GqaCachedOp : Hip_DpsOp_AutoReifyInfer<"gqa_cached", "Output",
     never reads past the buffer.
     This is ONNX Attention with is_causal = 1 and nonpad_kv_seqlen.
 
+    The verifier compares dims that are static on both sides; the lowering
+    compares the others at runtime, and a mismatch fails the run.
+
     Result per head: softmax(scale * Q_h K_h^T + causal mask) V_h.
 
     Example:

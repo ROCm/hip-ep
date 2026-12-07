@@ -10,8 +10,8 @@
 // error flag, which the runtime reports after the graph's stream sync. Left
 // alone, a count above the buffer rows would read past K/V, a count of 0
 // would become the -1 that fused prefill and the decomposed path read as a
-// fresh prefill over all query rows, and a count above INT32_MAX + 1 would
-// truncate.
+// fresh prefill over all query rows, and a count above INT32_MAX would
+// overflow the int seqlens_k + 1 the attention kernels compute.
 
 #include <hip/hip_runtime.h>
 #include <cstdint>
@@ -45,8 +45,8 @@ extern "C" int hip_lengths_to_seqlens_k(void *stream, const int64_t *lengths,
                                         int *device_error_flag) {
   if (n <= 0)
     return 0;
-  if (max_len > int64_t{INT32_MAX} + 1)
-    max_len = int64_t{INT32_MAX} + 1;
+  if (max_len > INT32_MAX)
+    max_len = INT32_MAX;
   if (min_len < 1 || min_len > max_len)
     return -1;
   hipStream_t s = static_cast<hipStream_t>(stream);

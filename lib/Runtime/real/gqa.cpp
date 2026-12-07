@@ -3503,6 +3503,13 @@ int gqa_attend_past(RuntimeState *state, hipStream_t stream, const void *query,
                     const void *seqlens_k, void *output, int64_t B, int64_t sq,
                     int64_t past_buf_seq, int64_t H, int64_t G, int64_t d,
                     float scale, GqaGemmCache *gemm_cache) {
+  if (B > INT32_MAX || past_buf_seq > INT32_MAX) {
+    fprintf(stderr,
+            "gqa_attend_past: batch %lld or %lld cache rows exceed the "
+            "kernels' int range\n",
+            (long long)B, (long long)past_buf_seq);
+    return -1;
+  }
   if (sq > past_buf_seq) {
     fprintf(stderr, "gqa_attend_past: %lld queries exceed the %lld-row cache\n",
             (long long)sq, (long long)past_buf_seq);
@@ -3591,7 +3598,8 @@ int wrap_gqa_cached(RuntimeState *state, int op_state_slot, void *query,
                     void *key, void *value, void *kv_seqlen, void *output,
                     int64_t num_heads, int64_t kv_num_heads, float scale,
                     int64_t batch, int64_t seq_len_q, int64_t kv_rows,
-                    int64_t key_dim, int64_t value_dim) {
+                    int64_t key_dim, int64_t value_dim,
+                    int64_t shape_mismatch) {
   OP_PROFILE(
       "gqa_cached",
       [&] {
@@ -3610,6 +3618,14 @@ int wrap_gqa_cached(RuntimeState *state, int op_state_slot, void *query,
   };
   if (!state || !query || !key || !value || !output) {
     fprintf(stderr, "wrap_gqa_cached: null state or argument\n");
+    return finish(-1);
+  }
+  if (shape_mismatch) {
+    fprintf(stderr,
+            "wrap_gqa_cached: key, value, output or kv_seqlen does not match "
+            "query [%lld, %lld, %lld heads] over %lld rows of %lld KV heads\n",
+            (long long)batch, (long long)seq_len_q, (long long)num_heads,
+            (long long)kv_rows, (long long)kv_num_heads);
     return finish(-1);
   }
   if (batch <= 0 || seq_len_q <= 0)

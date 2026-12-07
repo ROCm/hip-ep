@@ -4162,7 +4162,7 @@ HIP_KERNEL_API int hip_tensor_scatter(void *stream, void *output,
 
 // seqlens_k[i] = lengths[i] - 1 on the device: int64 valid-row counts to the
 // int32 "total length - 1" form the GQA decode kernels read. A count outside
-// [min_len, min(max_len, INT32_MAX + 1)] is clamped into it and sets
+// [min_len, min(max_len, INT32_MAX)] is clamped into it and sets
 // *device_error_flag (if not null) to -1. Returns -1 without launching when
 // min_len < 1 or the range is empty.
 HIP_KERNEL_API int hip_lengths_to_seqlens_k(void *stream,

@@ -13,7 +13,7 @@ cover a first prefill, a chunked prefill over a past, and decode steps, for
 BNSH (rank-4) and BSD (rank-3) Q/K/V with 8 query heads over 2 KV heads, plus
 a batch of two sequences with different valid lengths, geometries without a
 fused kernel, two Attention nodes with different masks in one run, and valid
-lengths outside [S, rows], which fail the run.
+lengths outside [S, rows] or V shorter than K, which fail the run.
 """
 
 import numpy as np
@@ -27,18 +27,21 @@ H = 8
 G = 2
 
 
-def _make_model(d, bnsh, batch=1, h=H, g=G, masks=1):
+def _make_model(d, bnsh, batch=1, h=H, g=G, masks=1, v_rows="P"):
     """(q, k, v, mask_0 ..) -> (o_0 ..): one Attention per mask, each with
-    nonpad = ReduceSum(mask_i)."""
+    nonpad = ReduceSum(mask_i). v_rows names V's row dim (K's is "P")."""
     inits = [numpy_helper.from_array(np.array([1], np.int64), "axis1")]
     f16 = TensorProto.FLOAT16
     B = batch
     q_shape = [B, h, "S", d] if bnsh else [B, "S", h * d]
-    kv_shape = [B, g, "P", d] if bnsh else [B, "P", g * d]
+
+    def kv_shape(rows):
+        return [B, g, rows, d] if bnsh else [B, rows, g * d]
+
     inputs = [
         helper.make_tensor_value_info("q", f16, q_shape),
-        helper.make_tensor_value_info("k", f16, kv_shape),
-        helper.make_tensor_value_info("v", f16, kv_shape),
+        helper.make_tensor_value_info("k", f16, kv_shape("P")),
+        helper.make_tensor_value_info("v", f16, kv_shape(v_rows)),
     ]
     nodes, outputs = [], []
     for i in range(masks):
@@ -198,3 +201,24 @@ class TestAttentionNonpad:
             with pytest.raises(Exception):
                 session.run(None, {**feeds, "mask_0": mask(length)})
         session.run(None, {**feeds, "mask_0": mask(rows)})
+
+    @pytest.mark.parametrize("seq,rows", [(37, 200), (1, 700)], ids=["chunk", "decode"])
+    def test_value_rows_mismatch(self, model_runner, tmp_path, seq, rows):
+        """K and V rows are separate dynamic dims, so only the runtime can tell
+        them apart: V with fewer rows than K fails the run instead of reading
+        past V; equal rows on the same session still succeed."""
+        d = 128
+        session = _ep_session(
+            model_runner,
+            _make_model(d, bnsh=True, v_rows="PV"),
+            tmp_path / f"nonpad_vrows_{seq}.onnx",
+        )
+        rng = np.random.default_rng(7307)
+        q = (rng.standard_normal((1, H, seq, d)) * 0.5).astype(np.float16)
+        k = rng.standard_normal((1, G, rows, d)).astype(np.float16)
+        mask = np.ones((1, rows), np.int64)
+        with pytest.raises(Exception):
+            session.run(
+                None, {"q": q, "k": k, "v": k[:, :, : rows // 2], "mask_0": mask}
+            )
+        session.run(None, {"q": q, "k": k, "v": k, "mask_0": mask})

@@ -12,10 +12,16 @@ namespace {
 // hip.gqa_cached(%ctx) ins(%q, %k, %v) [kv_seqlen(..)] outs(%out) {attrs}
 // -> wrap_gqa_cached(state, slot, q, k, v, kv_seqlen, out, num_heads,
 //                      kv_num_heads, scale, batch, seq_len_q, kv_rows,
-//                      key_dim, value_dim)
+//                      key_dim, value_dim, shape_mismatch)
 //
 // The runtime is fp16 attention with one head dim for keys and values;
 // anything else is a compile error here rather than a failed call later.
+//
+// batch and seq_len_q come from the query, kv_rows from the key. The verifier
+// compares dims only where both sides are static, so the runtime sizes of the
+// others are compared here: the batch of key, value, output and kv_seqlen,
+// the output sequence length, the value rows, the K/V head counts and the
+// query and output widths. shape_mismatch is 1 when any of them differ.
 struct GqaCachedOpLowering : public ConvertOpToLLVMPattern<GqaCachedOp> {
   using ConvertOpToLLVMPattern<GqaCachedOp>::ConvertOpToLLVMPattern;
 
@@ -70,11 +76,29 @@ struct GqaCachedOpLowering : public ConvertOpToLLVMPattern<GqaCachedOp> {
         i64Const(keyDim),
         i64Const(valueDim)};
 
+    Value q = op.getQuery(), qDesc = adaptor.getQuery();
+    Value k = op.getKey(), kDesc = adaptor.getKey();
+    Value v = op.getValue(), vDesc = adaptor.getValue();
+    Value out = op.getOutput(), outDesc = adaptor.getOutput();
+    RuntimeDimCheck check(rewriter, loc);
+    check.equal(k, kDesc, 0, q, qDesc, 0);
+    check.equal(v, vDesc, 0, q, qDesc, 0);
+    check.equal(out, outDesc, 0, q, qDesc, 0);
+    if (Value lengths = op.getKvSeqlen())
+      check.equal(lengths, adaptor.getKvSeqlen(), 0, q, qDesc, 0);
+    check.equal(out, outDesc, 1, q, qDesc, 1);
+    check.equal(v, vDesc, 2, k, kDesc, 2);
+    check.equal(k, kDesc, 1, op.getKvNumHeads());
+    check.equal(v, vDesc, 1, op.getKvNumHeads());
+    check.equal(q, qDesc, 2, op.getNumHeads() * keyDim);
+    check.equal(out, outDesc, 2, op.getNumHeads() * valueDim);
+    args.push_back(check.result());
+
     SmallVector<Type> paramTypes = {ptrType, i32Type};
     paramTypes.append(5, ptrType);
     paramTypes.append(2, i64Type);
     paramTypes.push_back(f32Type);
-    paramTypes.append(5, i64Type);
+    paramTypes.append(6, i64Type);
 
     FailureOr<LLVM::LLVMFuncOp> funcOp = LLVM::lookupOrCreateFn(
         rewriter, module, kWrapGqaCached, paramTypes, i32Type);
