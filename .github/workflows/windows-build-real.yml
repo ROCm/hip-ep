@@ -44,6 +44,7 @@ jobs:
       ACTIONS_ALLOW_USE_UNSECURE_NODE_VERSION: "true"
       HIP_ARCHITECTURES: "gfx11-generic;gfx11-7-generic"
       SCCACHE_CACHE_SIZE: "200M"
+      VLM_BENCHMARK_REF: f02a82c8312224ef3e2f673c4c6569d487d47e64
 
     steps:
       # MorphiZen is vendored in-tree as a git subtree under morphizen,
@@ -269,6 +270,8 @@ jobs:
           cp "${{ runner.workspace }}/oga-artifacts/onnxruntime-genai.dll" staging/bin/
           cp "${{ runner.workspace }}/oga-artifacts/model_mm.exe" staging/bin/
           cp "${{ runner.workspace }}/oga-artifacts/benchmark_multimodal.py" staging/bin/
+          curl -fsSL --retry 3 -o staging/bin/vlm_benchmark.py \
+            "https://raw.githubusercontent.com/amd/RyzenAI-SW/$VLM_BENCHMARK_REF/LLM-examples/VLM/vlm_benchmark.py"
 
           # ---------------------------------------------------------------
           # Python wheels (ORT + OGA cp314) bundled into the artifact under
@@ -394,8 +397,6 @@ jobs:
 
       - name: Stage Python wheel package
         shell: bash
-        env:
-          VLM_BENCHMARK_REF: f02a82c8312224ef3e2f673c4c6569d487d47e64
         run: |
           mkdir -p wheelpkg/wheels
           ORT_WHEEL=$(find "${{ runner.workspace }}/ort-install/wheels" \
