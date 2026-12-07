@@ -530,7 +530,41 @@ int wrap_hipblasLtMatmul(RuntimeState *state, int op_state_slot, const void *A,
 
   MatmulCacheKey key{M,      N,     K, batch_count, elem_size, b_batch_stride,
                      transA, transB};
-  MatmulCacheEntry *cached = queryOrCreateMatmul(*ms->table, handle, key);
+  MatmulCacheEntry *cached = nullptr;
+  // A and output have implicit batch strides M*K and M*N in this wrapper.
+  // With shared, untransposed B, each batch row is the next physical row.
+  if (M == 1 && N == 248094 && K == 1024 && elem_size == 2 &&
+      (batch_count == 4 || batch_count == 8) && b_batch_stride == 0 &&
+      transA == 0 && transB == 0) {
+    const char *fold = std::getenv("HIP_EP_EXPERIMENT_FOLD_LMHEAD");
+    bool enabled = fold && (std::strcmp(fold, "1") == 0 ||
+                            (batch_count == 4 && std::strcmp(fold, "4") == 0) ||
+                            (batch_count == 8 && std::strcmp(fold, "8") == 0));
+    // Dedicated same-process A/B only. Both arms pay the identical file read.
+    if (fold && std::strcmp(fold, "file") == 0) {
+      const char *control = std::getenv("HIP_EP_EXPERIMENT_LMHEAD_CONTROL");
+      if (FILE *signal = control ? std::fopen(control, "rb") : nullptr) {
+        int c = std::fgetc(signal);
+        std::fclose(signal);
+        enabled = c == '1' || (c == '4' && batch_count == 4) ||
+                  (c == '8' && batch_count == 8);
+      }
+    }
+    if (enabled) {
+      MatmulCacheKey dense = key;
+      dense.M = batch_count;
+      dense.batch_count = 1;
+      MatmulCacheEntry *candidate =
+          queryOrCreateMatmul(*ms->table, handle, dense);
+      if (candidate && !candidate->use_default_algo) {
+        key = dense;
+        cached = candidate;
+        OP_ROCTX_MARK("hip_ep.op.matmul.lm_head.rows_folded");
+      }
+    }
+  }
+  if (!cached)
+    cached = queryOrCreateMatmul(*ms->table, handle, key);
   if (!cached) {
     fprintf(stderr,
             "wrap_hipblasLtMatmul: failed to create/find cached "
