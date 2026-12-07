@@ -65,6 +65,10 @@
 #include <hip/hip_runtime.h>
 
 #include "hip_custom_kernels.h"
+#ifdef _WIN32
+#define NOMINMAX     // windows.h min/max macros clash with std::min/std::max
+#include <windows.h> // LoadLibraryA for the XRT preflight in Init()
+#endif
 #include "xrt/xrt_bo.h"
 #include "xrt/xrt_device.h"
 #include "xrt/xrt_hw_context.h"
@@ -121,6 +125,7 @@ struct Npu {
   std::mutex mu;
   bool ready = false;
   bool disabled = false; // runtime failure: off for the process
+  int submit_fails = 0;  // consecutive submit exceptions; latches disabled
   xrt::device device{0};
   xrt::hw_context *ctx = nullptr;
   xrt::kernel *kern = nullptr;
@@ -339,18 +344,22 @@ bool LoadInsts(Npu *n, int K) {
 }
 
 // Estimate the GPU's int4-WMMA rate from its CU count (calibrated on Strix
-// Halo: 40 CU -> ~31 TF/s => ~0.775 TF/s per CU; the same WMMA kernel scales
-// with CU count across RDNA3.5 parts). Then measure the NPU rate with a few
-// probe launches and set the balanced offload fraction f = npu/(gpu+npu):
-// the fraction of columns to hand the NPU so its runtime matches the GPU's
-// trailing GEMM. Near-parity chips get f~0.47; a weaker iGPU gets a larger f.
+// Halo: 20 reported CUs -> ~31 TF/s => ~1.55 TF/s per CU; the same WMMA
+// kernel scales with CU count across RDNA3.5 parts). Then measure the NPU
+// rate with probe launches and set the balanced offload fraction
+// f = npu/(gpu+npu): the column fraction whose NPU runtime matches the GPU's
+// trailing GEMM, clamped so the split is never worse than balanced (see the
+// clamp comment below); a weaker iGPU hides proportionally more of the NPU's
+// work under its longer shadow within that cap.
 void ProbeOffloadFrac(Npu *n) {
   int cu = 0;
   if (hipDeviceGetAttribute(&cu, hipDeviceAttributeMultiprocessorCount, 0) !=
           hipSuccess ||
       cu <= 0)
-    cu = 40;
-  const double gpu_tflops = 0.775 * cu;
+    cu = 20;
+  // 1.55 TF/s per CU: calibrated on Strix Halo (20 reported CUs -> ~31 TF/s
+  // measured for the stride WMMA GEMM; the kernel scales with CU count).
+  const double gpu_tflops = 1.55 * cu;
   double npu_tflops = 27.7; // nominal fallback
   if (LoadInsts(n, 5120)) {
     const Insts &in = n->insts.at(5120);
@@ -365,24 +374,36 @@ void ProbeOffloadFrac(Npu *n) {
       std::memset(B.map<void *>(), 0, bb);
       A.sync(XCL_BO_SYNC_BO_TO_DEVICE);
       B.sync(XCL_BO_SYNC_BO_TO_DEVICE);
-      const int kProbe = 4;
-      auto t0 = std::chrono::steady_clock::now();
+      // Time each launch and keep the FASTEST: the mean over cold launches is
+      // dominated by AIE power ramp and any concurrent AIE tenant (measured:
+      // mean-based probe varied 2x across runs, swinging slices 8->5). The
+      // min is the uncontended rate, which is what the split ratio wants.
+      const int kProbe = 6;
+      double ms = 1e30;
       for (int i = 0; i < kProbe; ++i) {
+        auto t0 = std::chrono::steady_clock::now();
         xrt::run r = (*n->kern)(kOpcode, in.bo, in.words, A, B, C);
         r.wait(std::chrono::milliseconds(kNpuWaitMs));
+        double d = std::chrono::duration<double, std::milli>(
+                       std::chrono::steady_clock::now() - t0)
+                       .count();
+        if (d < ms)
+          ms = d;
       }
-      double ms = std::chrono::duration<double, std::milli>(
-                      std::chrono::steady_clock::now() - t0)
-                      .count() /
-                  kProbe;
-      if (ms > 0.01)
+      if (ms > 0.01 && ms < 1e29)
         npu_tflops = 2.0 * kRows * kSliceCols * 5120 / (ms * 1e9);
     } catch (const std::exception &) {
       // keep nominal npu_tflops
     }
   }
   double f = npu_tflops / (gpu_tflops + npu_tflops);
-  n->offload_frac = f < 0.30 ? 0.30 : (f > 0.85 ? 0.85 : f);
+  // Clamp: adaptive may REDUCE below the balanced point (overrun would expose
+  // the NPU wait) but must never exceed ~0.52 — the staging footprint of more
+  // than 8 gate/up slices exceeded this unified-memory host's page-in budget
+  // (0xc01e0200 submit failures that also starved the GPU allocator). A
+  // weaker iGPU therefore benefits by other shapes taking a bigger share,
+  // not by pushing gate/up past its known-good footprint.
+  n->offload_frac = f < 0.30 ? 0.30 : (f > 0.52 ? 0.52 : f);
   fprintf(stderr, "npu: rates gpu=%.1f npu=%.1f TF/s -> offload_frac=%.2f\n",
           gpu_tflops, npu_tflops, n->offload_frac);
 }
@@ -404,9 +425,21 @@ Npu *Init() {
             "npu: no runtime_k dir (env or default), NPU offload off\n");
     return nullptr;
   }
-  std::unique_ptr<Npu> n = std::make_unique<Npu>();
-  n->dir = dir;
+  // XRT is delay-linked (CMake /DELAYLOAD), so this dll loads fine without
+  // xrt_coreutil.dll (no XDNA driver installed). The first XRT call would
+  // then fault, so pre-load it here: a machine without XRT must degrade to
+  // "NPU off", not a broken process. make_unique<Npu>() must be INSIDE the
+  // try: the xrt::device member ctor throws on hosts with no XDNA device.
+  std::unique_ptr<Npu> n;
   try {
+#ifdef _WIN32
+    if (!::LoadLibraryA("xrt_coreutil.dll")) {
+      fprintf(stderr, "npu: xrt_coreutil.dll not available, NPU offload off\n");
+      return nullptr;
+    }
+#endif
+    n = std::make_unique<Npu>();
+    n->dir = dir;
     const std::string xclbin_path =
         n->dir + "\\final_4096xKx1024_128x64x128.xclbin";
     xrt::xclbin xclbin{xclbin_path};
@@ -790,6 +823,12 @@ extern "C" int npu_matmul_split(void *stream, const void *A, const void *B,
       }
     }
   } catch (const std::exception &e) {
+    // Persistent submit failures (page-in budget exhausted) also starve the
+    // GPU allocator on unified-memory hosts, so stop retrying after 3.
+    if (++n->submit_fails >= 3) {
+      fprintf(stderr, "npu: repeated submit failures, NPU offload off\n");
+      n->disabled = true;
+    }
     fprintf(stderr, "npu: submit failed (%s), this call falls back\n",
             e.what());
     job.decodes.clear();
@@ -801,6 +840,7 @@ extern "C" int npu_matmul_split(void *stream, const void *A, const void *B,
     n->seq = seq; // worker still releases the gate; keep parity/seq moving
     return 1;     // trailing columns written: caller redoes the full GEMM
   }
+  n->submit_fails = 0;
   {
     std::lock_guard<std::mutex> lk(n->q_mu);
     n->jobs.push_back(std::move(job));

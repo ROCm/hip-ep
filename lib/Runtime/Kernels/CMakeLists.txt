@@ -374,6 +374,14 @@ foreach(_arch IN LISTS HIP_ARCHITECTURES)
         if(WIN32)
             target_link_libraries(${_target} PRIVATE
                 ${HIPDNN_EP_XRT_SDK}/lib/xrt_coreutil.lib)
+            # Delay-load XRT so custom_kernels_*.dll still loads on machines
+            # without the XDNA driver: a load-time import of a missing
+            # xrt_coreutil.dll would fail-load the whole custom-kernel library
+            # (GQA, matmul_nbits, ...) rather than just the NPU path. The shim
+            # preflights LoadLibrary("xrt_coreutil.dll") before its first XRT
+            # call and disables the offload when absent.
+            target_link_options(${_target} PRIVATE
+                /DELAYLOAD:xrt_coreutil.dll /DEFAULTLIB:delayimp)
         else()
             target_link_libraries(${_target} PRIVATE xrt_coreutil)
         endif()
