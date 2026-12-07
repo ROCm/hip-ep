@@ -22,6 +22,10 @@ add_executable(hip-onnx-runner
 
 target_compile_features(hip-onnx-runner PRIVATE cxx_std_17)
 
+if(HIPDNN_EP_ENABLE_XIR)
+  target_compile_definitions(hip-onnx-runner PRIVATE HIPDNN_EP_ENABLE_XIR=1)
+endif()
+
 target_include_directories(hip-onnx-runner PRIVATE
   ${CMAKE_SOURCE_DIR}/include  # Shared project headers (timing.h, etc.)
   ${CMAKE_SOURCE_DIR}/lib/Support  # CrashHandler.h

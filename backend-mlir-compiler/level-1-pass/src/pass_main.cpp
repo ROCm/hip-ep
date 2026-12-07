@@ -5,6 +5,10 @@
 
 #include "MlirCompiler.h"
 #include "hip/Compiler/RocMlirArtifactTarget.h"
+#if HIPDNN_EP_ENABLE_XIR
+#include "hip/Compiler/CompilerDriver.h"
+#include "hip/Compiler/XirExportRequest.h"
+#endif
 
 // Morphizen headers
 #include "hip/native_artifacts.h"
@@ -387,6 +391,45 @@ struct Level1MlirPass {
 
   IPass &self_;
 };
+
+#if HIPDNN_EP_ENABLE_XIR
+struct Level1XirExportPass {
+  explicit Level1XirExportPass(IPass &) {}
+
+  void process(IPass &self, Graph &graph) {
+    const auto directory =
+        self.get_context()->get_provider_option("xir_export_dir", "");
+    if (directory.empty()) {
+      LOG(ERROR) << "XIR export requires an export directory";
+      return;
+    }
+    try {
+      hip::compiler::runXirExport(directory, [&](const std::string &path) {
+        auto bytecode = get_mlir_bytecode(self.get_context().get(), graph);
+        if (bytecode.empty())
+          throw std::runtime_error("Cannot export an empty graph to XIR");
+        hip::compiler::CompilerDriver driver;
+        std::string error;
+        if (!driver.exportXir(bytecode, path, error))
+          throw std::runtime_error("XIR export failed: " + error);
+      });
+    } catch (const std::exception &error) {
+      LOG(ERROR) << error.what();
+    } catch (...) {
+      LOG(ERROR) << "Unknown error while exporting XIR";
+    }
+  }
+};
+
+static PassInfo *xirExportPassInfo() {
+  return ProcessorPassInfo<Level1XirExportPass>::pass_info();
+}
+
+static StaticPluginRegister
+    registerXirExportPass("morphizen-level1-pass-xir-export",
+                          "morphizen_pass_info",
+                          reinterpret_cast<void *>(&xirExportPassInfo));
+#endif
 
 } // namespace
 
