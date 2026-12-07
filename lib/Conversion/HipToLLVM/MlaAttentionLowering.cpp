@@ -14,7 +14,13 @@ namespace {
 // -> wrap_mla_attention(state, slot, q, cache, k_b, v_b, k_b_scales,
 //                       v_b_scales, kv_seqlen, out, num_heads, kv_lora_rank,
 //                       qk_nope_dim, qk_rope_dim, v_dim, scale, block_size,
-//                       batch, seq_len_q, cache_seq)
+//                       batch, seq_len_q, cache_seq, shape_mismatch)
+//
+// batch and seq_len_q come from the query, cache_seq from the cache. As for
+// hip.gqa_cached, the dims the verifier skips because one side is dynamic are
+// compared here (the batch of cache, output and kv_seqlen, the output rows,
+// and the query, cache and output widths); shape_mismatch is 1 when any of
+// them differ.
 struct MlaAttentionOpLowering : public ConvertOpToLLVMPattern<MlaAttentionOp> {
   using ConvertOpToLLVMPattern<MlaAttentionOp>::ConvertOpToLLVMPattern;
 
@@ -71,11 +77,26 @@ struct MlaAttentionOpLowering : public ConvertOpToLLVMPattern<MlaAttentionOp> {
         seqLenQ,
         cacheSeq};
 
+    const int64_t heads = op.getNumHeads();
+    Value q = op.getQuery(), qDesc = adaptor.getQuery();
+    Value cache = op.getCache(), cacheDesc = adaptor.getCache();
+    Value out = op.getOutput(), outDesc = adaptor.getOutput();
+    RuntimeDimCheck check(rewriter, loc);
+    check.equal(cache, cacheDesc, 0, q, qDesc, 0);
+    check.equal(out, outDesc, 0, q, qDesc, 0);
+    if (Value lengths = op.getKvSeqlen())
+      check.equal(lengths, adaptor.getKvSeqlen(), 0, q, qDesc, 0);
+    check.equal(out, outDesc, 1, q, qDesc, 1);
+    check.equal(q, qDesc, 2, heads * (op.getQkNopeDim() + op.getQkRopeDim()));
+    check.equal(cache, cacheDesc, 3, op.getKvLoraRank() + op.getQkRopeDim());
+    check.equal(out, outDesc, 2, heads * op.getVDim());
+    args.push_back(check.result());
+
     SmallVector<Type> paramTypes = {ptrType, i32Type};
     paramTypes.append(8, ptrType);
     paramTypes.append(5, i64Type);
     paramTypes.push_back(f32Type);
-    paramTypes.append(4, i64Type);
+    paramTypes.append(5, i64Type);
 
     FailureOr<LLVM::LLVMFuncOp> funcOp = LLVM::lookupOrCreateFn(
         rewriter, module, kWrapMlaAttention, paramTypes, i32Type);

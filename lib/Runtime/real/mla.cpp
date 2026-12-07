@@ -457,7 +457,8 @@ int wrap_mla_attention(RuntimeState *state, int op_state_slot, void *query,
                        int64_t num_heads, int64_t kv_lora_rank,
                        int64_t qk_nope_dim, int64_t qk_rope_dim, int64_t v_dim,
                        float scale, int64_t block_size, int64_t batch,
-                       int64_t seq_len_q, int64_t cache_seq) {
+                       int64_t seq_len_q, int64_t cache_seq,
+                       int64_t shape_mismatch) {
   OP_PROFILE(
       "mla",
       [&] {
@@ -469,10 +470,17 @@ int wrap_mla_attention(RuntimeState *state, int op_state_slot, void *query,
       state);
   // main_graph drops this return value; inference_compute reports the device
   // error flag after the stream sync instead.
-  const int status = mla_attention(
-      state, op_state_slot, query, cache, k_b, v_b, k_b_scales, v_b_scales,
-      kv_seqlen, output, num_heads, kv_lora_rank, qk_nope_dim, qk_rope_dim,
-      v_dim, scale, block_size, batch, seq_len_q, cache_seq);
+  int status = -1;
+  if (shape_mismatch)
+    fprintf(stderr,
+            "wrap_mla_attention: cache, output or kv_seqlen does not match "
+            "query [%lld, %lld] over %lld cache rows\n",
+            (long long)batch, (long long)seq_len_q, (long long)cache_seq);
+  else
+    status = mla_attention(state, op_state_slot, query, cache, k_b, v_b,
+                           k_b_scales, v_b_scales, kv_seqlen, output, num_heads,
+                           kv_lora_rank, qk_nope_dim, qk_rope_dim, v_dim, scale,
+                           block_size, batch, seq_len_q, cache_seq);
   if (status != 0)
     hipdnn_ep_state_set_error_flag(state, status);
   return status;
