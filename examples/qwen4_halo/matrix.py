@@ -76,7 +76,26 @@ def write_comparison(directory, completed):
         "Generation includes the first-to-second-token handoff gap. Pair speedup divides the eGPU-only makespan by the placement's makespan. These results apply to this 16 GB card and enclosure.",
         "",
     ]
-    (directory / "comparison.md").write_text("\n".join(lines), encoding="utf-8")
+    lines += [
+        "## Streaming while the second prompt runs",
+        "",
+        "The longest gap is the maximum time between consecutive tokens in A, summarized by the median across repetitions. It captures a single long stall that the 95th percentile can miss. Overlap is measured from synchronous worker intervals.",
+        "",
+        "| Prompt tokens | Placement | A first-to-last token (s) | A longest token gap (s) | A arrival-to-completion (s) | A decode overlapping B prefill (s) |",
+        "|---:|---|---:|---:|---:|---:|",
+    ]
+    for (length, mode, pair), runs in sorted(completed.items()):
+        if not pair or not runs:
+            continue
+        first = [run["requests"][0] for run in runs]
+        metrics = [
+            median(r["elapsed_s"] - r["ttft_s"] for r in first),
+            median(max(r["inter_token_ms"]) / 1000 for r in first),
+            median(r["elapsed_s"] for r in first),
+            median(run["decode_a_prefill_b_overlap_s"] for run in runs),
+        ]
+        lines.append(f"| {length} | {mode} | " + " | ".join(f"{v:.3f}" for v in metrics) + " |")
+    (directory / "comparison.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
 def native_control(args, gpu, hardware_id, directory):
