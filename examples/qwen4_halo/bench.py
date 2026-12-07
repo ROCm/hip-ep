@@ -215,6 +215,7 @@ def run_request(
     verify=False,
     followup=None,
     chunk_size=8192,
+    teacher_tokens=None,
 ):
     import numpy as np
 
@@ -244,13 +245,19 @@ def run_request(
         ready.set()
     boundary = None
     decode_intervals = []
+    reference_deficits = []
     for i in range(1, count):
-        want_logits = verify and i == 1
-        result, _, interval = decode.call("step", request, ([tokens[-1]], want_logits))
+        want_logits = (verify and i == 1) or teacher_tokens is not None
+        previous = teacher_tokens[i - 1] if teacher_tokens is not None else tokens[-1]
+        result, _, interval = decode.call("step", request, ([previous], want_logits))
         decode_intervals.append(interval)
         if want_logits:
-            boundary = result
-            result = int(np.argmax(result))
+            if verify and i == 1:
+                boundary = result
+            predicted = int(np.argmax(result))
+            if teacher_tokens is not None:
+                reference_deficits.append(float(result[predicted]) - float(result[teacher_tokens[i]]))
+            result = predicted
         tokens.append(result)
         times.append(time.perf_counter())
     stats = dict(
@@ -270,6 +277,12 @@ def run_request(
         decode_intervals=decode_intervals,
         inter_token_ms=[1000 * (b - a) for a, b in zip(times, times[1:])],
     )
+    if teacher_tokens is not None:
+        stats["matched_history"] = dict(
+            positions=count,
+            same_top_token=sum(a == b for a, b in zip(tokens, teacher_tokens, strict=True)),
+            max_reference_logit_deficit_after_prefill=max(reference_deficits),
+        )
     if followup:
         tool_start = time.perf_counter()
         # A fixed tool invocation makes each device consume the same second turn.
@@ -298,6 +311,10 @@ def main():
     p.add_argument("--generate", type=int, default=256)
     p.add_argument("--repeat", type=int, default=3)
     p.add_argument("--overlap", action="store_true")
+    p.add_argument(
+        "--require-identical", action="store_true",
+        help="stop before timing if the short greedy sequence or resumed tool turn differs",
+    )
     p.add_argument(
         "--trace", action="store_true", help="also collect ORT node-level profiling"
     )
@@ -406,14 +423,20 @@ def main():
             timings["followup_matches_reference"] = (
                 ref_info["followup_first_token"] == timings["followup_first_token"]
             )
+            timings["short_greedy_matches_apu"] = (
+                timings["first_different_token_index"] is None and timings["followup_matches_reference"]
+            )
             check_path.write_text(json.dumps(timings, indent=2))
-            if (
-                timings["first_different_token_index"] is not None
-                or not timings["followup_matches_reference"]
-            ):
-                raise ValueError(
-                    f"Greedy continuation differs from reference. See {check_path}"
+            if not timings["short_greedy_matches_apu"]:
+                if args.require_identical:
+                    raise ValueError(f"Greedy continuation differs from reference. See {check_path}")
+                forced = ref_tokens[:32]
+                control, _ = run_request(
+                    "matched-history", prefill, decode, check_prompt, len(forced), teacher_tokens=forced
                 )
+                timings["matched_history"] = control["matched_history"]
+                check_path.write_text(json.dumps(timings, indent=2))
+                print(f"Short greedy check differs; collecting diagnostic timings. See {check_path}", flush=True)
         results = []
         for run in range(args.repeat):
             if args.overlap:
@@ -453,6 +476,7 @@ def main():
             results.append(
                 dict(
                     requests=pair,
+                    short_greedy_matches_apu=timings.get("short_greedy_matches_apu", True),
                     makespan_s=makespan,
                     decode_a_prefill_b_overlap_s=overlap,
                     aggregate_output_tokens_per_second=sum(

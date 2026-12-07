@@ -33,7 +33,7 @@ The matrix runs native model loading and generation on each GPU, then APU-only, 
 
 ## Read the measurements
 
-`comparison.md` summarizes successfully completed runs by placement and context length. `errors.json` identifies failed controls and dependent runs.
+`comparison.md` summarizes completed timing runs by placement and context length. A short greedy check marked **differs** makes the performance row diagnostic. The harness also feeds up to 32 APU reference tokens back into that candidate to measure its next-token agreement at the same positions. Timed requests still use each placement's own greedy selections. Pass `--require-identical` to a standalone `bench.py` invocation to stop before timing when the short greedy check fails. `errors.json` identifies failed controls and dependent runs.
 
 - `check.json` records token IDs, the first divergence, the boundary logit difference and the resumed turn. `boundary.npy` holds the first decode step's logits.
 - `timings.json` records wall-clock time to first token, the gap before token two, subsequent inter-token times, prefill time across all three graphs, state-transfer bytes and total elapsed time. The first token is available before the handoff. The transfer includes synchronization, CPU staging, destination allocation and acknowledgment.
