@@ -16,7 +16,7 @@ def write_comparison(directory, completed):
     lines = [
         "# Qwen4-35B-A3B on the RX 9070 XT and Ryzen AI Max+ 395",
         "",
-        "Values are medians across completed repetitions. The overlap case starts B after A's prefill and handoff.",
+        "Values are medians across completed repetitions. Both requests arrive together. The coordinator dispatches B after A's prefill, including any handoff. B's first-token latency includes that queue time.",
         "",
         "| Prompt tokens | Placement | First token (s) | Generation (tok/s) | Handoff (ms) | Pair elapsed (s) | B first token (s) | A p95 gap (ms) | Pair speedup vs eGPU | Sequences matching APU |",
         "|---:|---|---:|---:|---:|---:|---:|---:|---:|---|",
@@ -59,7 +59,7 @@ def write_comparison(directory, completed):
                 single_metric("output_tokens_per_second_after_first"),
                 single_metric("handoff_s", 1000) if mode == "hybrid" else "—",
                 cell(makespans),
-                cell([r["requests"][1]["ttft_s"] for r in pair]),
+                cell([r["requests"][1]["arrival_to_first_token_s"] for r in pair]),
                 cell([r["requests"][0]["p95_inter_token_ms"] for r in pair]),
                 speedup,
                 f"{sum(agreement)}/{len(agreement)}" if agreement else "—",

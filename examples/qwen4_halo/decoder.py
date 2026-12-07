@@ -99,7 +99,7 @@ class Device:
             for session in self.sessions:
                 session.end_profiling()
 
-    def run(self, session, feeds):
+    def run(self, session, feeds, output_buffers=None):
         io = session.io_binding()
         for name, value in feeds.items():
             if isinstance(value, np.ndarray):
@@ -108,6 +108,9 @@ class Device:
                 io.bind_ortvalue_input(name, value)
         names = [value.name for value in session.get_outputs()]
         for name in names:
+            if output_buffers and name in output_buffers:
+                io.bind_ortvalue_output(name, output_buffers[name])
+                continue
             # bind_output's convenience overload drops the PCI vendor ID.
             io._iobinding.bind_output(name, self.target._get_c_device())
         session.run_with_iobinding(io)
@@ -145,12 +148,15 @@ class Decoder:
         self.bindings = state_bindings(
             self.inputs, {x.name for x in self.session.get_outputs()}
         )
-        self.reset()
+        self.state = {}
+        self.length = 0
 
     def reset(self):
         symbols = dict(
             batch_size=1,
-            past_sequence_length=0,
+            # The HIP sparse-attention kernel indexes a fixed-capacity K/V buffer.
+            # The separate past_sequence_length scalar tracks its populated prefix.
+            past_sequence_length=self.capacity,
             kv_cache_dim=self.head_size,
             max_cache_length=self.capacity,
         )
@@ -158,11 +164,12 @@ class Decoder:
         for name in self.bindings:
             spec = self.inputs[name]
             shape = [d if isinstance(d, int) else symbols[d] for d in spec.shape]
-            self.state[name] = np.full(
+            initial = np.full(
                 shape,
                 self.pad if name.endswith(".ple_tokens") else 0,
                 dtype=DTYPES[spec.type],
             )
+            self.state[name] = self.device.upload(initial)
         self.length = 0
 
     def step(self, ids, embeddings, engram):
@@ -184,13 +191,20 @@ class Decoder:
             rotary_position_ids=history,
             past_sequence_length=np.asarray([self.length], dtype=np.int32),
         )
-        outputs = self.device.run(self.session, feeds)
+        outputs = self.device.run(self.session, feeds, self.cache_outputs())
         logits = self.device.host(outputs["logits"]).reshape(-1)
         if not np.isfinite(logits).all():
             raise ValueError("Non-finite Qwen4 logits")
         self.state = {name: outputs[out] for name, out in self.bindings.items()}
         self.length = end
         return logits
+
+    def cache_outputs(self):
+        return {
+            out: self.state[name]
+            for name, out in self.bindings.items()
+            if name.startswith("past_key_values.") or name.endswith(".indexer_key")
+        }
 
     def snapshot(self, engram_tokens):
         values = {**self.state, ENGRAM_HISTORY: engram_tokens}
@@ -244,7 +258,7 @@ class Decoder:
                 spec = self.inputs[name.removeprefix("engram.")]
                 dims = dict(
                     batch_size=1,
-                    past_sequence_length=length,
+                    past_sequence_length=self.capacity,
                     kv_cache_dim=self.head_size,
                     max_cache_length=self.capacity,
                 )

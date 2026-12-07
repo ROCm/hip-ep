@@ -77,7 +77,7 @@ def exercise(conn, gpu, args, sender):
             if sender:
                 symbols = dict(
                     batch_size=1,
-                    past_sequence_length=args.length,
+                    past_sequence_length=state.capacity,
                     kv_cache_dim=state.head_size,
                     max_cache_length=state.capacity,
                 )
