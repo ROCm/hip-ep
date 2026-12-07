@@ -13,7 +13,7 @@
 // CHECK-SAME:    %[[DATA:[^:]+]]: memref<8x4xf16, #hipsr.mem<device>>) -> memref<3x4xf16, #hipsr.mem<device>> {
 // CHECK-NEXT:    %[[ENDS_BUF:.+]] = memref.get_global @[[ENDS]] : memref<1xi64, #hipsr.mem<host>>
 // CHECK-NEXT:    %[[OUT:.+]] = memref.alloc() {{.*}}: memref<3x4xf16, #hipsr.mem<device>>
-// CHECK-NEXT:    hipsr.slice(%[[CTX]]) ins(%[[DATA]] : memref<8x4xf16, #hipsr.mem<device>>) ends(%[[ENDS_BUF]] : memref<1xi64, #hipsr.mem<host>>) outs(%[[OUT]] : memref<3x4xf16, #hipsr.mem<device>>) {axes_attr = array<i64: 0>, starts_attr = array<i64: 1>, steps_attr = array<i64: 1>}
+// CHECK-NEXT:    hipsr.slice(%[[CTX]]) ins(%[[DATA]] : memref<8x4xf16, #hipsr.mem<device>>) ends(%[[ENDS_BUF]] : memref<1xi64, #hipsr.mem<host>>) outs(%[[OUT]] : memref<3x4xf16, #hipsr.mem<device>>) <{axes_attr = array<i64: 0>, starts_attr = array<i64: 1>, steps_attr = array<i64: 1>}>
 // CHECK-NEXT:    return %[[OUT]] : memref<3x4xf16, #hipsr.mem<device>>
 // CHECK-NEXT:  }
 func.func @slice(%ctx: !hipsr.context,
@@ -25,8 +25,8 @@ func.func @slice(%ctx: !hipsr.context,
       ins(%data : tensor<8x4xf16, #hipsr.mem<device>>)
       ends(%ends : tensor<1xi64, #hipsr.mem<host>>)
       outs(%init : tensor<3x4xf16, #hipsr.mem<device>>)
-      {starts_attr = array<i64: 1>, axes_attr = array<i64: 0>,
-       steps_attr = array<i64: 1>}
+      <{starts_attr = array<i64: 1>, axes_attr = array<i64: 0>,
+       steps_attr = array<i64: 1>}>
       : tensor<3x4xf16, #hipsr.mem<device>>
   return %0 : tensor<3x4xf16, #hipsr.mem<device>>
 }

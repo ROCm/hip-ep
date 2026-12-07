@@ -29,8 +29,8 @@
 //   %init = hipsr.placeholder(%ctx) ins(%data)
 //       {placeholder_type = #hipsr.placeholder_type<normal>}
 //   %0 = hipsr.slice(%ctx) ins(%data) outs(%init)
-//       {axes_attr = array<i64: 0>, ends_attr = array<i64: 7>,
-//        starts_attr = array<i64: 1>, steps_attr = array<i64: 1>}
+//       <{axes_attr = array<i64: 0>, ends_attr = array<i64: 7>,
+//         starts_attr = array<i64: 1>, steps_attr = array<i64: 1>}>
 //
 //===----------------------------------------------------------------------===//
 

@@ -22,8 +22,8 @@ func.func @constant_result(%ctx: !hipsr.context)
     -> (tensor<3x1xf16, #hipsr.mem<device>>, tensor<4x2xf32, #hipsr.mem<device>>) {
   %inline = hipsr.constant {value = dense<[[1.0], [2.0], [3.0]]> : tensor<3x1xf16>}
       : tensor<3x1xf16, #hipsr.mem<device>>
-  %externalized = hipsr.constant {value = dense<[[1.0, 2.0], [3.0, 4.0], [5.0, 6.0], [7.0, 8.0]]> : tensor<4x2xf32>,
-                                  index = 3 : i64, offset = 128 : i64, size = 32 : i64}
+  %externalized = hipsr.constant {index = 3 : i64, offset = 128 : i64, size = 32 : i64,
+                                  value = dense<[[1.0, 2.0], [3.0, 4.0], [5.0, 6.0], [7.0, 8.0]]> : tensor<4x2xf32>}
       : tensor<4x2xf32, #hipsr.mem<device>>
   return %inline, %externalized : tensor<3x1xf16, #hipsr.mem<device>>, tensor<4x2xf32, #hipsr.mem<device>>
 }

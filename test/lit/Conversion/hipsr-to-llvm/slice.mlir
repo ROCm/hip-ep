@@ -47,7 +47,7 @@ func.func @slice(%ctx: !hipsr.context,
       ins(%data : memref<8x4xf16, #hipsr.mem<device>>)
       ends(%ends : memref<1xi64, #hipsr.mem<host>>)
       outs(%init : memref<3x4xf16, #hipsr.mem<device>>)
-      {starts_attr = array<i64: 1>, axes_attr = array<i64: 0>,
-       steps_attr = array<i64: 1>}
+      <{starts_attr = array<i64: 1>, axes_attr = array<i64: 0>,
+       steps_attr = array<i64: 1>}>
   return
 }

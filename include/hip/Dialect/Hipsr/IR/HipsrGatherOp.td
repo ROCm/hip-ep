@@ -27,6 +27,7 @@ def Hipsr_GatherOp : Hipsr_DpsOp<"gather",
     `(` $ctx `)`
     `ins` `(` $data `,` $indices `:` type($data) `,` type($indices) `)`
     `outs` `(` $init `:` type($init) `)`
+    `{` `axis` `=` $axis `}`
     attr-dict (`:` type($result_tensors)^)?
   }];
 

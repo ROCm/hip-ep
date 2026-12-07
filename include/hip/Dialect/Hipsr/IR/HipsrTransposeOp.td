@@ -25,6 +25,7 @@ def Hipsr_TransposeOp : Hipsr_DpsOp<"transpose",
     `(` $ctx `)`
     `ins` `(` $input `:` type($input) `)`
     `outs` `(` $init `:` type($init) `)`
+    `{` `perm` `=` $perm `}`
     attr-dict (`:` type($result_tensors)^)?
   }];
 

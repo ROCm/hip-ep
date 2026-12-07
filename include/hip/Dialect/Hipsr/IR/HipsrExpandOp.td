@@ -37,6 +37,7 @@ def Hipsr_ExpandOp : Hipsr_DpsOp<"expand"> {
     `ins` `(` $input (`,` $shape^)? `:` type($input)
         (`,` type($shape)^)? `)`
     `outs` `(` $init `:` type($init) `)`
+    (`{` `shape_attr` `=` $shape_attr^ `}`)?
     attr-dict (`:` type($result_tensors)^)?
   }];
 

@@ -4,7 +4,7 @@
 // RUN: hip-mlir-opt %s -split-input-file -verify-diagnostics | FileCheck %s
 
 // CHECK-LABEL: func.func @inline_const(
-// CHECK-NEXT: hipsr.constant {value = dense<{{.*}}> : tensor<4xf16>} : memref<4xf16, #hipsr.mem<device>>
+// CHECK-NEXT: hipsr.constant {index = 0 : i64, offset = 0 : i64, size = 524288 : i64, value = dense<{{.*}}> : tensor<4xf16>} : memref<4xf16, #hipsr.mem<device>>
 func.func @inline_const() -> memref<4xf16, #hipsr.mem<device>> {
   %c = hipsr.constant {value = dense<[1.0, 2.0, 3.0, 4.0]> : tensor<4xf16>}
      : memref<4xf16, #hipsr.mem<device>>
@@ -46,7 +46,7 @@ func.func @mem_resource_const() -> memref<2x4xf32, #hipsr.mem<device>> {
 // CHECK-LABEL: func.func @externalized_const(
 // CHECK-NEXT: hipsr.constant {index = 0 : i64, offset = 0 : i64, size = 524288 : i64, value = dense_resource<"mem|0x7ff620910000"> : tensor<512x512xf16>} : memref<512x512xf16, #hipsr.mem<device>>
 func.func @externalized_const() -> memref<512x512xf16, #hipsr.mem<device>> {
-  %c = hipsr.constant {value = dense_resource<"mem|0x7ff620910000"> : tensor<512x512xf16>, offset = 0 : i64, size = 524288 : i64, index = 0 : i64}
+  %c = hipsr.constant {value = dense_resource<"mem|0x7ff620910000"> : tensor<512x512xf16>}
      : memref<512x512xf16, #hipsr.mem<device>>
   return %c : memref<512x512xf16, #hipsr.mem<device>>
 }

@@ -17,5 +17,5 @@ def Hipsr_GetPoolOp : Hipsr_Op<"get_pool",
   let arguments = (ins Hipsr_ContextType:$ctx, Index:$pool_size,
                        I64Attr:$domain_id);
   let results = (outs Hipsr_DeviceMemRef:$pool);
-  let assemblyFormat = "`(` $ctx `,` $pool_size `)` attr-dict `:` type($pool)";
+  let assemblyFormat = "`(` $ctx `,` $pool_size `)` `{` `domain_id` `=` $domain_id `}` attr-dict `:` type($pool)";
 }
