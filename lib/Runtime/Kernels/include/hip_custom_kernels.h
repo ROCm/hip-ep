@@ -3037,6 +3037,32 @@ HIP_KERNEL_API int hip_matmul_nbits_dp4a_group(
     const int64_t* N, int64_t K, int64_t block_size, int epilogue,
     int quantize_a, void* a_qb_scratch, void* a_scale_scratch);
 
+/**
+ * hip_matmul_nbits_dp4a_group (HIP_MATMUL_GROUP_EPI_CONCAT) for 2..8
+ * activation rows, the rows of a speculative verify call: one quantization of
+ * the M rows into the scratch and one launch for every segment. In lookup
+ * mode a segment's output is bit for bit what hip_matmul_nbits_dp4a gives for
+ * it alone (the same block size, so the same summation order).
+ *   A         : fp16 [M, K]
+ *   out[s]    : fp16 [M, N[s]]
+ *   a_qb_scratch    : >= M*K bytes
+ *   a_scale_scratch : >= M*K/block_size floats
+ * B, scales, zp_u8, N, K and block_size as for hip_matmul_nbits_dp4a_group.
+ * Returns a hipError_t; hipErrorInvalidValue for a group
+ * hip_matmul_nbits_dp4a_group_rows_supported refuses.
+ */
+HIP_KERNEL_API int hip_matmul_nbits_dp4a_group_rows(
+    void* stream, const void* A, int64_t M, int nseg, const void* const* B,
+    const void* const* scales, const void* const* zp_u8, void* const* out,
+    const int64_t* N, int64_t K, int64_t block_size,
+    void* a_qb_scratch, void* a_scale_scratch);
+
+/* 1 when hip_matmul_nbits_dp4a_group_rows takes this shape, else 0: 2..8
+ * rows, K a multiple of 32 and of a power-of-two block_size >= 32, and K past
+ * the range where hip_matmul_nbits_dp4a runs its column-per-thread kernel. */
+HIP_KERNEL_API int hip_matmul_nbits_dp4a_group_rows_supported(
+    int64_t M, int64_t K, int64_t block_size);
+
 /** out[i] = silu(gate[i]) * up[i], fp16, n elements. `out` may be `gate`. */
 HIP_KERNEL_API int hip_matmul_nbits_silu_mul(void* stream, const void* gate,
                                              const void* up, void* out,
@@ -4112,6 +4138,20 @@ HIP_KERNEL_API int hip_concat(void *stream, void *dst, int num_inputs,
                               const void *const *srcs,
                               const int64_t *src_widths, int64_t outer,
                               int64_t elem_size);
+
+// hip.tensor_scatter row writes into a [batch, outer, axis_size, row] buffer:
+// output[b, o, w, :] = updates[b, o, t, :] for t < update_len, where w is
+// offsets[b] + t (device int64 [batch], null = 0), taken modulo axis_size
+// when `circular`; update_len <= axis_size. A linear write outside
+// [0, axis_size) is dropped and sets *device_error_flag (if not null) to -1.
+// row_bytes is the byte size of one row. Does not copy the source data into
+// output.
+HIP_KERNEL_API int hip_tensor_scatter(void *stream, void *output,
+                                      const void *updates,
+                                      const int64_t *offsets, int64_t batch,
+                                      int64_t outer, int64_t axis_size,
+                                      int64_t update_len, int64_t row_bytes,
+                                      int circular, int *device_error_flag);
 
 /* =========================================================================
  * Causal Depthwise 1D Conv -- single-step "decode" path
