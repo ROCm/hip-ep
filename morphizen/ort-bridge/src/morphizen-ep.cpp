@@ -18,6 +18,7 @@
 #include <filesystem>
 #include <google/protobuf/util/json_util.h>
 #include <set>
+#include <string_view>
 
 // Determine default backend based on compile-time configuration
 #if MORPHIZEN_ENABLE_ONNX_BACKEND
@@ -407,6 +408,8 @@ MorphiZenEP::GetCapability(OrtGraphWrapper &graph_viewer,
   //   2. env param XLNX_ABI_2_0_CLONE_EXTERNAL_DATA_THRESHOLD    (process-wide)
   //   3. default 127                                              (fallback)
   IRConverterConfig ir_config;
+  ir_config.omit_producerless_main_graph_outputs =
+      std::string_view(backend_ir) == morphizen::kMLIRBackend;
   ir_config.external_data_threshold = static_cast<size_t>(
       ENV_PARAM(XLNX_ABI_2_0_CLONE_EXTERNAL_DATA_THRESHOLD));
   if (provider_options_.count("XLNX_model_clone_external_data_threshold")) {
@@ -644,10 +647,18 @@ OrtStatus *MorphiZenEP::CompileSubgraph(const morphizen::ExecutionProvider &ep,
         [](OrtNodeComputeInfo *this_ptr, void *compute_state,
            OrtKernelContext *kernel_context) -> OrtStatus * {
       auto self = static_cast<MorphiZenEP_ComputeInfo *>(this_ptr);
-      roctx::Range range(self->roctx_label);
-      static_cast<morphizen::CustomOp *>(compute_state)
-          ->Compute(&Ort::GetApi(), kernel_context);
-      return nullptr;
+      // Exceptions must not cross this C callback or become successful runs.
+      try {
+        roctx::Range range(self->roctx_label);
+        static_cast<morphizen::CustomOp *>(compute_state)
+            ->Compute(&Ort::GetApi(), kernel_context);
+        return nullptr;
+      } catch (const std::exception &e) {
+        return Ort::GetApi().CreateStatus(ORT_FAIL, e.what());
+      } catch (...) {
+        return Ort::GetApi().CreateStatus(
+            ORT_FAIL, "MorphiZen Compute failed with unknown exception");
+      }
     };
     MY_LOG(2) << "CompileSubgraph: Successfully compiled subgraph";
     return nullptr;

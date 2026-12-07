@@ -53,6 +53,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <cstdlib>
 #include <memory>
 #include <sstream>
@@ -113,7 +114,10 @@ void dumpPreFusionIR(mlir::ModuleOp module,
   }
   os << "// hip-rocmlir-fusion: arch=" << fuseOpts.arch
      << " gemm-gemm-accel-types="
-     << llvm::join(fuseOpts.gemmGemmAccelTypes, ",") << "\n";
+     << llvm::join(fuseOpts.gemmGemmAccelTypes, ",")
+     << " standalone-elementwise="
+     << (fuseOpts.standaloneElementwise ? "true" : "false")
+     << " int4-weights=" << (fuseOpts.int4Weights ? "true" : "false") << "\n";
   module->print(os);
 }
 #endif
@@ -124,7 +128,7 @@ OnnxDialectKind onnxDialectKind() {
 }
 } // namespace
 
-std::string rocMlirArtifactTarget() {
+std::string rocMlirArtifactTargetFor(int64_t (*numCU)()) {
 #ifdef ENABLE_ROCMLIRTRITON
   // Mirror the dispatch order in compileImpl: HIPDNN_EP_PIPELINE and
   // HIPDNN_EP_HIPSR take precedence, so the rocMLIR arm (and its HSACO) is
@@ -133,17 +137,43 @@ std::string rocMlirArtifactTarget() {
       rocMlirPipelineRequested()) {
     std::string target = mlir::hip::resolveRocMlirArch();
     // Which perfConfig each kernel was tuned to is baked into the embedded
-    // HSACO, so an artifact built with the default configs must not be reused
-    // once tuning is requested -- the cache is keyed on the graph alone, and
-    // the knob would silently appear to do nothing. Folding the mode into the
-    // target string puts it under the recorded-vs-current check below.
+    // HSACO. Autotune runs unless HIP_ROCMLIR_SKIP_BENCHMARKING is set, so
+    // the target string records the space. There is no +lut= suffix. An
+    // artifact
+    // built with another space must not be reused: the cache is keyed on the
+    // graph alone.
     mlir::hip::AutotuneSpace space;
-    if (!target.empty() && mlir::hip::rocMlirAutotuneFromEnv(space))
+    const bool autotune =
+        !target.empty() && mlir::hip::rocMlirAutotuneFromEnv(space);
+    if (autotune)
       target += std::string("+autotune=") + mlir::hip::autotuneSpaceName(space);
+    // rock.num_cu changes tile grouping and which split-K variants exist, and
+    // split-K variants enter only the full and exhaustive spaces, so an
+    // artifact tuned for another CU count or split-K setting is not reused.
+    if (int64_t cu = target.empty() ? 0 : numCU(); cu > 0)
+      target += "+cu=" + std::to_string(cu);
+    if (autotune && space != mlir::hip::AutotuneSpace::Quick &&
+        mlir::hip::rocMlirSplitKTuningEnabled())
+      target += "+splitk";
+    // The same holds for the kernel plan: without standalone elementwise
+    // kernels the leftover modules run as HIP ops, a different artifact.
+    if (!target.empty() &&
+        hip_env_is_on("HIPDNN_EP_ROCMLIR_NO_STANDALONE_ELEMENTWISE"))
+      target += "+no-standalone-ew";
     return target;
   }
+#else
+  (void)numCU;
 #endif
   return "";
+}
+
+std::string rocMlirArtifactTarget() {
+#ifdef ENABLE_ROCMLIRTRITON
+  return rocMlirArtifactTargetFor(&mlir::hip::resolveRocMlirNumCU);
+#else
+  return rocMlirArtifactTargetFor(nullptr);
+#endif
 }
 
 bool CompilerDriver::compile(llvm::StringRef input_mlir,
@@ -473,6 +503,14 @@ bool CompilerDriver::runMLIRPasses(
       std::vector<std::string> accelTypes = mlir::hip::getRocMlirGemmAccelTypes(
           *module.getContext(), fuseOpts.arch);
       fuseOpts.gemmGemmAccelTypes.assign(accelTypes.begin(), accelTypes.end());
+      // HIPDNN_EP_ROCMLIR_NO_STANDALONE_ELEMENTWISE=1 runs every elementwise
+      // module that no anchor takes as HIP ops, to compare the two paths.
+      fuseOpts.standaloneElementwise =
+          !hip_env_is_on("HIPDNN_EP_ROCMLIR_NO_STANDALONE_ELEMENTWISE");
+      // Autotuning skips the perfConfigs under which rocMLIR cannot pack an
+      // i4 filter; the default perfConfig is one of them for f32.
+      mlir::hip::AutotuneSpace int4Space;
+      fuseOpts.int4Weights = mlir::hip::rocMlirAutotuneFromEnv(int4Space);
       if (mlir::failed(headPm.run(module))) {
         error_message = "ONNX->HIP passes before the rocMLIR fusion failed";
         return false;
@@ -491,6 +529,7 @@ bool CompilerDriver::runMLIRPasses(
 
     mlir::hip::RocMlirEmbedOptions embedOpts;
     embedOpts.arch = mlir::hip::resolveRocMlirArch();
+    embedOpts.numCU = mlir::hip::resolveRocMlirNumCU();
     if (hip_env_is_on("HIPDNN_EP_ROCMLIR_VERBOSE")) {
       embedOpts.log = &llvm::errs();
       embedOpts.logPrefix = "[CompilerDriver/rocmlir]";
@@ -513,11 +552,11 @@ bool CompilerDriver::runMLIRPasses(
     if (!fusionReport.empty())
       embedOpts.onHipPath = reportHipPath;
 
-    // Opt-in: without this the embed falls back to position 0 of the tuning
-    // space, which rocMLIR picks for applicability rather than speed. Tuning
-    // compiles and times every candidate, so it costs far more than a session
-    // creation normally should -- hence off unless asked for. Declared in this
-    // scope because embedOpts only holds function_refs into it.
+    // On unless HIP_ROCMLIR_SKIP_BENCHMARKING is set. Without a usable
+    // device the embed would fall back to position 0 of the tuning space,
+    // which rocMLIR picks for applicability rather than speed, so that case
+    // fails the compile. Declared in this scope because embedOpts only holds
+    // function_refs into it.
     std::optional<mlir::hip::RocMlirAutotuner> autotuner;
     mlir::hip::AutotuneSpace autotuneSpace;
     if (mlir::hip::rocMlirAutotuneFromEnv(autotuneSpace)) {
@@ -526,6 +565,10 @@ bool CompilerDriver::runMLIRPasses(
       mlir::hip::rocMlirAutotuneBenchmarkFromEnv(autotuneOpts.benchmark);
       autotuneOpts.log = embedOpts.log;
       autotuneOpts.logPrefix = "[CompilerDriver/rocmlir-autotune]";
+      // problemCachePath stays empty here. The shipped LUT is skipped only
+      // when HIPDNN_EP_ROCMLIR_AUTOTUNE is set explicitly.
+      autotuneOpts.tuningTypeProvided =
+          !hip_get_env("HIPDNN_EP_ROCMLIR_AUTOTUNE").empty();
       autotuner.emplace(embedOpts.arch, autotuneOpts);
       // Refuse rather than fall back to the default perfConfig. By this point
       // rocMlirArtifactTarget() has already stamped +autotune=<space> into the
@@ -535,9 +578,9 @@ bool CompilerDriver::runMLIRPasses(
       // runtime or no visible device, which the autotuner has already
       // described on the log.
       if (!autotuner->isUsable()) {
-        error_message = "HIPDNN_EP_ROCMLIR_AUTOTUNE was set, but autotuning "
-                        "could not reach a HIP device; unset it to compile "
-                        "with the default perfConfig";
+        error_message = "rocMLIR autotune could not reach a HIP device; set "
+                        "HIP_ROCMLIR_SKIP_BENCHMARKING=1 to compile with the "
+                        "default perfConfig";
         return false;
       }
       autotuner->installInto(embedOpts);
@@ -560,6 +603,27 @@ bool CompilerDriver::runMLIRPasses(
     mlir::hip::buildHipToLLVMPipeline(pm, rocMlirLlvmOpts);
 
     COMPILER_DEBUG_LOG("[CompilerDriver] HIPDNN_EP_ROCMLIR set\n");
+#endif
+#ifdef HIPDNN_EP_BUILD_GGML
+  } else if (module->hasAttr("ggml.schema")) {
+    // A ggml graph (a ggml backend's split): the ggml-to-hip pipeline, for
+    // the graphs of the schema the frontend emits.
+    constexpr llvm::StringLiteral ggmlSchema = "hip-ggml-graph-v1";
+    auto schema = module->getAttrOfType<mlir::StringAttr>("ggml.schema");
+    if (!schema || schema.getValue() != ggmlSchema) {
+      error_message = "the ggml-to-hip pipeline requires ggml.schema = \"" +
+                      ggmlSchema.str() + "\"";
+      return false;
+    }
+    mlir::hip::OnnxToHipPipelineOptions ggmlOpts;
+    ggmlOpts.externalizeMinNumElements =
+        mlir::hip::kDefaultExternalizeMinNumElements;
+    ggmlOpts.skipConstantData = options.skip_constant_data;
+    mlir::hip::buildGgmlToHipPipeline(pm, ggmlOpts, fileSystem_);
+
+    mlir::hip::HipToLLVMPipelineOptions hipToLlvmOpts;
+    hipToLlvmOpts.constantsFile = options.constants_file;
+    mlir::hip::buildHipToLLVMPipeline(pm, hipToLlvmOpts);
 #endif
   } else {
     mlir::hip::OnnxToHipPipelineOptions onnxToHipOpts;

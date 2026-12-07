@@ -177,6 +177,53 @@ def OptimizeMemRefsPass : Pass<"hip-optimize-memrefs", "mlir::func::FuncOp"> {
   ];
 }
 
+def HoistPointwiseOverViewsPass
+    : Pass<"hip-hoist-pointwise-over-views", "mlir::func::FuncOp"> {
+  let summary = "Move pointwise ops above the views that follow an anchor";
+  let description = [{
+    A pointwise op that HIP-to-TOSA converts, whose other inputs are constant
+    scalars and whose result type is that of its one tensor input, maps each
+    element of that input on its own, so it commutes with ops that only move
+    elements. The pass looks only at the top-level block of main_graph, the
+    block that the anchor fusion plans. When that input is a chain of
+    single-use element-move ops (reshapes, transposes, slices) over the
+    single-use result of a gemm or convolution anchor, the op is rebuilt on
+    the anchor's result and the chain is replayed after it. The anchor fusion
+    then takes the op into the kernel's epilogue instead of running it as a
+    kernel of its own behind a view it cannot absorb, such as the crop after
+    a decomposed ConvTranspose. The op then also computes the elements that
+    the chain drops, so the anchor's result may have at most 50% more
+    elements than the op's input.
+  }];
+  let dependentDialects = ["mlir::tensor::TensorDialect"];
+}
+
+def RocMlirPreFusionPass
+    : Pass<"hip-rocmlir-pre-fusion", "mlir::func::FuncOp"> {
+  let summary = "Rewrite main_graph into forms the rocMLIR fusion can take";
+  let description = [{
+    Applies the pre-fusion patterns to the ops of the top-level block of
+    main_graph, the block that the anchor fusion plans, without folding. It
+    runs after hip-fuse-rocmlir-elementwise, so a pattern can see which
+    pointwise readers are grouped into hip.rocmlir_elementwise modules. The
+    patterns:
+
+    - A hip.gather of one constant in-range index on static floating-point
+      data becomes a tensor.extract_slice of the gathered axis, plus a
+      tensor.collapse_shape that drops the axis for a scalar index, when its
+      result has one reader that will likely run in a rocMLIR kernel: an
+      anchor, a module next to an anchor, a module that the anchor pass makes
+      into a kernel of its own (the test of its outlinesAlone), or a fusable
+      view whose result in turn has such a reader. A module
+      takes each input once, so one op inside it must read the input. The
+      fusion absorbs the view into that kernel, so the gather launch goes
+      away. A slice that a kernel reads through several readers, or that the
+      fusion declines, would become a copy for each HIP reader; a gather with
+      an identical sibling is skipped, since CSE would merge the two slices.
+  }];
+  let dependentDialects = ["mlir::tensor::TensorDialect"];
+}
+
 def RocMlirPrepareQuantPass
     : Pass<"hip-rocmlir-prepare-quant", "mlir::func::FuncOp"> {
   let summary = "Prepare the quantize trees of main_graph for rocMLIR kernels";
@@ -185,10 +232,18 @@ def RocMlirPrepareQuantPass
     blocked dequantize and a transposed hip.matmul, so the fusion treats it
     as a matmul anchor. Then moves each per-tensor quantize backward through
     the element-move ops that feed it, so those ops run on 8- or 16-bit
-    values, and then rebiases each unsigned 8-bit tree that ends in a planned
-    integer anchor to signed 8-bit. The order matters: the sinking fixes the
-    final shape of each tree, and the rebias then plans the QLinear and
-    dequantized convolutions on i8 inputs. Only main_graph is changed.
+    values. Then replaces each QLinearConv and QLinearMatMul whose requantize
+    multiplier is below 2^-33 on every channel with a constant of its output
+    zero point, and rewrites each QLinearConv and QLinearMatMul with ui8
+    weights or a non-zero weight zero point into hip.quant_conv /
+    hip.quant_matmul on i8 weights w - offset, a second integer op over a
+    filter of the shifted weight zero points zw' (the zw' * window-sum term of
+    the zero-point correction), their difference, and the requantize
+    epilogue; the constant correction terms go into the i32 bias. Last,
+    rebiases each unsigned 8-bit tree that ends in a planned integer anchor
+    to signed 8-bit. The order matters: the sinking fixes the final shape of
+    each tree, and the rebias then plans the QLinear and dequantized
+    convolutions on i8 inputs. Only main_graph is changed.
   }];
   let dependentDialects = ["mlir::tensor::TensorDialect"];
 }
@@ -264,7 +319,29 @@ def FuseRocMlirAnchorPass
                "Gemm element types (as printed, e.g. f16) that have matrix "
                "acceleration on the target. Both gemms of a "
                "gemm-elementwise-gemm kernel must read a listed type; an "
-               "empty list merges no pair.">
+               "empty list merges no pair.">,
+    Option<"standaloneElementwise", "standalone-elementwise", "bool",
+           /*default=*/"true",
+           "Outline an elementwise module that no anchor takes as a rocMLIR "
+           "kernel of its own. False inlines every such module, so its ops "
+           "run as HIP kernels.">,
+    Option<"peelMinInputElements", "peel-min-input-elements", "int64_t",
+           /*default=*/"8",
+           "A transpose at the edge of a standalone elementwise module leaves "
+           "the kernel only when its input innermost dimension has at least "
+           "this many elements.">,
+    Option<"peelMinOutputElements", "peel-min-output-elements", "int64_t",
+           /*default=*/"32",
+           "A transpose at the edge of a standalone elementwise module leaves "
+           "the kernel only when its output innermost dimension has at least "
+           "this many elements.">,
+    Option<"int4Weights", "int4-weights", "bool", /*default=*/"false",
+           "Take the packed-int4 weight dequantize of a 1x1 convolution, or "
+           "of the B operand of a matmul or gemm (per column or blocked along "
+           "K, signed or unsigned), into its kernel, which then reads the "
+           "4-bit weights. rocMLIR packs an i4 operand under only some "
+           "perfConfigs, so this needs autotuning, which skips the ones that "
+           "fail.">
   ];
   let dependentDialects = [
     "mlir::arith::ArithDialect",
@@ -359,8 +436,20 @@ def DecomposeConvTransposePass
     The per-residue tap selection, spatial flip, and channel swap apply only
     to the filter, so they are constant-folded into fresh `hip.constant`s
     rather than emitted as ops -- TOSA has no strided slice to lower a tap
-    stride to. Reassembly is one strided `tensor.insert_slice` per residue,
-    which bufferizes to a `memref.subview` plus a copy.
+    stride to. When every residue shares a kernel shape and padding, their
+    filters are stacked on the output-channel axis into one convolution whose
+    result is viewed as [N, S0, S1, M, Ht0, Ht1] and transposed to
+    [N, M, Ht0, S0, Ht1, S1] (DepthToSpace); the anchor fusion folds that
+    transpose into the convolution's store. Residues whose tap counts differ
+    are zero-padded to the largest count when the padded filters cost at most
+    twice the real taps, and then take the same path. A constant bias is tiled
+    once per residue into the wide convolution. A single-use `hip.add` of a
+    per-channel constant after the op (`Add(y, Reshape(b))`, the exporters'
+    form of a bias) folds into that bias the same way, so an activation
+    behind it can reach the convolution's epilogue instead of becoming a
+    prologue of the next convolution. The other residues stay on one
+    convolution each, with the bias, and one strided `tensor.insert_slice`
+    each, which bufferizes to a `memref.subview` plus a copy.
 
     Rank-4 inputs must be statically shaped. A rank-3 input is expanded to
     rank 4 with a unit height so dynamic batch and width stay legal; the
@@ -394,6 +483,67 @@ def FoldBatchNormPass
   }];
 }
 
+def FoldLayerNormPass
+    : Pass<"hip-fold-layer-norm", "mlir::func::FuncOp"> {
+  let summary = "Fold primitive last-axis LayerNorm chains and residual adds into one norm op";
+  let description = [{
+    A LayerNorm written as primitive HIP ops (ReduceMean, Sub, a square,
+    ReduceMean, an epsilon Add, Sqrt or a reciprocal square root, and an
+    optional per-channel Mul and Add) over the last axis is replaced by one
+    hip.layer_norm with that epsilon, which accumulates in fp32. The square may
+    be hip.mul(d, d) or hip.pow {2}; the normalization hip.div by hip.sqrt or
+    hip.pow {0.5}, or hip.mul by hip.reciprocal(hip.sqrt), hip.div(1, sqrt) or
+    hip.pow {-0.5}. Without a per-channel scale the norm gets a scale of ones.
+    A same-shape hip.add that produces the norm input (a residual) folds with
+    it into hip.skip_layer_norm, which also writes the sum for later users.
+
+    Only f16 and f32 chains with a static last dimension and a scalar constant
+    epsilon fold; an intermediate with other users stays for them. It runs
+    in the shared ONNX->HIP head right after hip-fold-batchnorm, so any
+    frontend that emits these HIP ops gets the fold, and on the rocMLIR path
+    it runs before the fusion outlines the chain into elementwise kernels or
+    the residual add into the producing GEMM.
+  }];
+  let dependentDialects = [
+    "mlir::hip::HipDialect",
+    "mlir::arith::ArithDialect",
+    "mlir::tensor::TensorDialect"
+  ];
+}
+def ForwardConcatSlotsPass : Pass<"hip-forward-concat-slots", "mlir::func::FuncOp"> {
+  let summary = "Write a packed concat slot in place and share it with its readers";
+  let description = [{
+    A bufferized concat is one `memref.copy` per input into a `memref.subview`
+    of the concat buffer. When the slot is a packed row-major span (    batch-1
+    channel concat, or any concat whose slice has no gaps) and the source is
+    a private alloc that something writes, the pass builds an identity
+    `hip.packed_view` of that span, retargets the writer and every other reader
+    at it, and erases the copy and the private alloc. A skip connection then
+    reads the concat buffer instead of keeping its own copy. A buffer copied
+    into two concats is aliased into the first one; the second copy stays.
+
+    A concat buffer whose only uses are those slot writes plus one copy of the
+    whole buffer into a packed prefix of another buffer is replaced by that
+    prefix, so a chain of concats does not copy the growing tensor.
+
+    A concat buffer filled entirely by slot copies, whose inputs a later
+    concat copies again at the same offsets (a dense block), becomes a
+    `hip.packed_view` prefix of the later buffer and the repeated copies go
+    away. Chained, a dense block shares one buffer and each input lands in it
+    once.
+
+    A strided slot (batch greater than 1 on a middle axis, or a concat of
+    rows) is left on `memref.copy`: a dense store from the slot pointer would
+    write the wrong addresses. So is a slot whose byte offset is not a
+    multiple of 16: rocMLIR kernels declare their pointers 16-byte aligned.
+  }];
+  let dependentDialects = [
+    "mlir::arith::ArithDialect",
+    "mlir::hip::HipDialect",
+    "mlir::memref::MemRefDialect"
+  ];
+}
+
 def PromoteStridedHipOperandsPass
     : Pass<"hip-promote-strided-operands", "mlir::func::FuncOp"> {
   let summary = "Materialize identity-layout temporaries for DPS-input memrefs "
@@ -408,6 +558,15 @@ def PromoteStridedHipOperandsPass
     // consumer is rewritten to read from %tmp instead of %strided
     memref.dealloc %tmp : memref<...identity-layout...>
     ```
+
+    `hip.reverse` is skipped: its lowering reads the input through the memref
+    descriptor, so promoting it would only add a copy.
+
+    `hip.concat` reads each input from an offset-aware pointer, so contiguous
+    views (identity strides with any offset) are not promoted. When promoting
+    its strided inputs would launch at least one copy per input, the concat
+    is instead rewritten to one `memref.copy` per input into a
+    `memref.subview` of its output slot.
 
     DPS-init operands are intentionally left untouched because promoting a
     write target requires copy-back and must preserve read-before-write

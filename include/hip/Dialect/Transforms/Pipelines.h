@@ -90,6 +90,15 @@ void buildOnnxToHipPipelineTail(OpPassManager &pm,
                                 const OnnxToHipPipelineOptions &options,
                                 morphizen::FileSystem *fs = nullptr);
 
+#ifdef HIPDNN_EP_BUILD_GGML
+/// ggml graphs (HIPDNN_EP_BUILD_GGML): a module of the ggml dialect, as a
+/// ggml backend's split is captured (docs/design/ggml-backend.md), converted
+/// to tensor-form HIP IR and taken to bufferized HIP IR by the tail ONNX runs.
+void buildGgmlToHipPipeline(OpPassManager &pm,
+                            const OnnxToHipPipelineOptions &options,
+                            morphizen::FileSystem *fs = nullptr);
+#endif
+
 /// Build the head of the ONNX-to-HIP pipeline: everything up to and including
 /// the OnnxToHip conversion. Split out from the tail so a caller can insert
 /// work between the two -- the rocMLIR path outlines kernels and compiles them
@@ -179,6 +188,15 @@ struct RocMlirFusionPipelineOptions
   ListOption<std::string> gemmGemmAccelTypes{
       *this, "gemm-gemm-accel-types",
       llvm::cl::desc("Gemm element types with matrix acceleration")};
+  Option<bool> standaloneElementwise{
+      *this, "standalone-elementwise",
+      llvm::cl::desc("Outline unclaimed elementwise modules as rocMLIR "
+                     "kernels of their own"),
+      llvm::cl::init(true)};
+  Option<bool> int4Weights{
+      *this, "int4-weights",
+      llvm::cl::desc("Take packed-int4 weight dequantizes into the kernel"),
+      llvm::cl::init(false)};
   Option<std::string> report{
       *this, "report",
       llvm::cl::desc("Append the fusion report records to this file"),

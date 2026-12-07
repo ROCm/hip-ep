@@ -10,7 +10,9 @@ add_library(HipDialectIR STATIC
   HipDialect.cpp
   HipDpsOpInterface.cpp
   HipElementMoveInterface.cpp
+  HipKQuantOps.cpp
   HipOpStateInterface.cpp
+  HipPoolCanonicalize.cpp
   RuntimeAccessOpInterface.cpp
   HipReadbackCanonicalize.cpp
   HipReifyResultShapesImpl.cpp
@@ -19,6 +21,9 @@ add_library(HipDialectIR STATIC
   HipShapeUtilsMatmulGemm.cpp
   HipShapeUtilsReduction.cpp
   HipShapeUtilsShapeOps.cpp
+  HipTransposeCanonicalize.cpp
+  HipTransposeUnitDimCanonicalize.cpp
+  HipTransposeUtils.cpp
 )
 
 add_dependencies(HipDialectIR

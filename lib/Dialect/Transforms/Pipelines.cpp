@@ -7,6 +7,9 @@
 #include "hip/Compiler/PluginRegistry.h"
 #include "hip/Conversion/OnnxToHip/Passes.h"
 #include "hip/Conversion/OnnxToHipDNN/Passes.h"
+#ifdef HIPDNN_EP_BUILD_GGML
+#include "hip/Conversion/GgmlToHip/Passes.h"
+#endif
 #include "hip/Dialect/IR/HipDialect.h"
 #include "hip/Dialect/Transforms/Passes.h"
 #include "hip/debug_log.h"
@@ -325,6 +328,16 @@ void mlir::hip::buildOnnxToHipPipelineTail(
   // across the module.
   pm.addPass(mlir::hip::createMaterializeHostScalarsPass());
 
+  // 5c. Drop the memref.copy that bufferized concat inserts for a packed
+  //     slot. The producer and every other reader of that buffer are
+  //     retargeted at an identity hip.packed_view of the slot, so a skip
+  //     connection reads the concat buffer. Chained concats become a prefix
+  //     view of the outer buffer, and a dense block shares one buffer. Runs
+  //     after host-scalar placement, which cannot see a host store through a
+  //     packed view, and before hip-optimize-memrefs so the private alloc is
+  //     erased instead of being pooled.
+  pm.addNestedPass<func::FuncOp>(mlir::hip::createForwardConcatSlotsPass());
+
   // 6. Reuse compatible buffers after host-scalar placement.
   pm.addNestedPass<func::FuncOp>(mlir::hip::createOptimizeMemRefsPass());
 
@@ -369,6 +382,16 @@ void mlir::hip::buildOnnxToHipPipelineTail(
   pm.addPass(createCSEPass());
   pm.addPass(createCanonicalizerPass());
 }
+
+#ifdef HIPDNN_EP_BUILD_GGML
+void mlir::hip::buildGgmlToHipPipeline(OpPassManager &pm,
+                                       const OnnxToHipPipelineOptions &options,
+                                       morphizen::FileSystem *fs) {
+  pm.addPass(createHipAddContextArgPass());
+  pm.addPass(createConvertGgmlToHipPass());
+  buildOnnxToHipPipelineTail(pm, options, fs);
+}
+#endif
 
 void mlir::hip::buildOnnxToHipPipelineHead(OpPassManager &pm,
                                            hipdnnHandle_t handle,
@@ -442,6 +465,9 @@ void mlir::hip::buildOnnxToHipPipelineHead(OpPassManager &pm,
   // shared with the rocMLIR flow, so it runs before any conv rewrite or kernel
   // outlining there.
   pm.addNestedPass<func::FuncOp>(createFoldBatchNormPass());
+  // Fold primitive LayerNorm chains here too: in the tail, the rocMLIR flow
+  // has already outlined their elementwise ops into kernels.
+  pm.addNestedPass<func::FuncOp>(createFoldLayerNormPass());
 
   // Plugin slot: AfterConvertOnnxToHip. The most common slot for
   // vendor lowerings of `onnx.Custom` ops or vendor-specific hip.*
@@ -566,8 +592,10 @@ void mlir::hip::buildRocMlirPipeline(
 void mlir::hip::addRocMlirFusionPasses(
     OpPassManager &pm, const FuseRocMlirAnchorPassOptions &fuseOptions,
     llvm::StringRef reportPath) {
+  pm.addNestedPass<func::FuncOp>(createHoistPointwiseOverViewsPass());
   pm.addNestedPass<func::FuncOp>(createRocMlirPrepareQuantPass());
   pm.addNestedPass<func::FuncOp>(createFuseRocMlirElementwisePass());
+  pm.addNestedPass<func::FuncOp>(createRocMlirPreFusionPass());
   pm.addNestedPass<func::FuncOp>(createFuseRocMlirAnchorPass(fuseOptions));
   pm.addPass(func::createDuplicateFunctionEliminationPass());
   if (!reportPath.empty()) {
@@ -583,10 +611,21 @@ void mlir::hip::buildRocMlirFusionPipeline(
   fuseOptions.arch = options.arch;
   fuseOptions.gemmGemmAccelTypes.assign(options.gemmGemmAccelTypes.begin(),
                                         options.gemmGemmAccelTypes.end());
+  fuseOptions.standaloneElementwise = options.standaloneElementwise;
+  fuseOptions.int4Weights = options.int4Weights;
   addRocMlirFusionPasses(pm, fuseOptions, options.report);
 }
 
 void mlir::hip::registerHipPipelines() {
+#ifdef HIPDNN_EP_BUILD_GGML
+  PassPipelineRegistration<OnnxToHipPipelineOptions>(
+      "ggml-to-hip-pipeline",
+      "Lower a ggml-dialect module to bufferized, pooled HIP memref IR",
+      [](OpPassManager &pm, const OnnxToHipPipelineOptions &opts) {
+        buildGgmlToHipPipeline(pm, opts);
+      });
+#endif
+
   PassPipelineRegistration<OnnxToHipPipelineOptions>(
       "onnx-to-hip-pipeline",
       "Lower ONNX IR to bufferized HIP memref IR with optional constant "

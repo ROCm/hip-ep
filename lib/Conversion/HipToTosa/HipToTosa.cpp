@@ -1652,6 +1652,12 @@ struct SwishConverter final : public OpConversionPattern<SwishOp> {
       return failure();
     Location loc = op.getLoc();
     Value x = adaptor.getInput();
+    double inputScale = op.getInputScale().convertToDouble();
+    if (inputScale != 1.0)
+      x = tosa::MulOp::create(
+          rewriter, loc, resultType, x,
+          createSplatFloat(rewriter, loc, resultType, inputScale),
+          createZeroMulShift(rewriter, loc));
     double alphaVal = op.getAlpha().convertToDouble();
     Value preSigmoid = x;
     if (alphaVal != 1.0)
@@ -2564,10 +2570,6 @@ struct ReduceL2Converter final : public OpConversionPattern<ReduceL2Op> {
     return success();
   }
 };
-
-constexpr int64_t kPoolAverage = 0;
-constexpr int64_t kPoolMax = 1;
-constexpr int64_t kPoolLp = 2;
 
 Value emitTosaMul(ConversionPatternRewriter &rewriter, Location loc, Value lhs,
                   Value rhs, RankedTensorType resultType) {
@@ -8586,6 +8588,40 @@ static void realizeBlockedInt4Arguments(func::FuncOp func) {
   }
 }
 
+// The anchor pass leaves the packed-int4 dequantize of an anchor's weights in
+// its kernel, reading a kernel argument that holds two values per byte at the
+// logical shape. Retype that argument to 4 bits with the same bytes, signless
+// for INT4 and unsigned for UINT4, and drop packed_int4: the dequantize then
+// casts i4 to float (sitofp) or ui4 to float (rocMLIR's unsigned_cast, which
+// makeUnsignedIntegersSignless later keeps on a signless i4), and rocMLIR's
+// 4-bit legalization extracts the nibbles, low nibble first, as the HIP kernel
+// reads them.
+static void realizePackedInt4Arguments(func::FuncOp func) {
+  SmallVector<DequantizeLinearOp> dequants;
+  func.walk([&](DequantizeLinearOp op) {
+    if (op.getPackedInt4() && op.getBlockSize() == 0 && !op.getZeroPoint())
+      dequants.push_back(op);
+  });
+  for (DequantizeLinearOp dequant : dequants) {
+    auto arg = dyn_cast<BlockArgument>(dequant.getInput());
+    if (!arg || arg.getOwner() != &func.front() || !arg.hasOneUse())
+      continue;
+    auto type = dyn_cast<RankedTensorType>(arg.getType());
+    if (!type || (!type.getElementType().isSignlessInteger(8) &&
+                  !type.getElementType().isUnsignedInteger(8)))
+      continue;
+    auto i4Type = type.clone(IntegerType::get(
+        func.getContext(), 4,
+        cast<IntegerType>(type.getElementType()).getSignedness()));
+    arg.setType(i4Type);
+    SmallVector<Type> inputs(func.getFunctionType().getInputs());
+    inputs[arg.getArgNumber()] = i4Type;
+    func.setFunctionType(FunctionType::get(
+        func.getContext(), inputs, func.getFunctionType().getResults()));
+    dequant.removePackedInt4Attr();
+  }
+}
+
 static bool isUnsignedTensor(Type type) {
   auto tensor = dyn_cast<RankedTensorType>(type);
   return tensor && tensor.getElementType().isUnsignedInteger();
@@ -8678,6 +8714,7 @@ class HipToTosaPass : public impl::ConvertHipToTosaPassBase<HipToTosaPass> {
       return;
 
     realizeBlockedInt4Arguments(funcOp);
+    realizePackedInt4Arguments(funcOp);
 
     MLIRContext *ctx = &getContext();
 

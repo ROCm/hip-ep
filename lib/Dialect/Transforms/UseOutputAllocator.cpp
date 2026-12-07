@@ -39,8 +39,23 @@
 // value that comes from a block argument or a view of an input, not from an
 // alloc) is copied into a fresh `hip.alloc_output`: the EP output allocator
 // requires every graph output to be allocated in-graph, and an aliased input
-// never calls that callback. The function signature is not touched here --
-// `convert-hip-to-llvm` builds the `-> i32` entry wrapper later.
+// never calls that callback. The same holds for a view (or a repeat) of
+// another output's buffer returned in a different slot, such as
+// `return %a, %a` or `return %a, view(%a)`: each slot needs its own
+// callback request, so only the lowest slot keeps the alloc itself and the
+// others are copied. Likewise, when the callback cannot describe the returned
+// shape (a chain of several reshapes with a dynamic extent, or a
+// rank-increasing view such as `memref.reshape` whose extents are only known
+// at the view), the compute buffer stays a plain `memref.alloc` and every
+// returned view of it is copied into a returned-shape `hip.alloc_output`. A
+// single `expand_shape` that splits one dynamic extent into several instead
+// allocates the output at the external rank and collapses it for the compute
+// (see createExternalRankAllocation). Which allocs are rewritten, and every
+// error the rewrite could hit, is decided in one planning step before the IR is
+// touched (see OutputPlan), so a failed pass leaves the function unchanged. The
+// function signature
+// is not touched here -- `convert-hip-to-llvm` builds the `-> i32` entry
+// wrapper later.
 //
 // Before:
 //   func.func @main_graph(%ctx: !hip.context, ...) -> memref<?x?xf16> {
@@ -95,31 +110,63 @@ namespace {
 // Expand (internal rank < return rank, e.g. DETR logits): abi_groups[i] = #
 // external dims expanded from internal dim i (sum = external rank, len =
 // internal rank).
-static void stampAbiReshapeAttrs(AllocOutputOp allocOutput, Value retVal,
-                                 OpBuilder &builder) {
-  Value root = allocOutput.getResult();
+//
+// Static (any chain of collapse_shape / expand_shape between two fully static
+// shapes, e.g. a [1, H, K, V] state returned as [1, 1, 1, H*K*V], which no
+// single reassociation spans): abi_shape is the shape of the outermost reshape
+// (a trailing memref.cast may have erased its static extents) and abi_groups
+// is empty; every external dim is a constant.
+//
+// A chain of several reshapes with a dynamic extent on either end cannot be
+// described by these attributes (the callback would receive the internal
+// shape, so the caller would silently get the wrong shape). planAbiReshape
+// reports that as NeedsCopy; the caller then keeps the compute buffer internal
+// and phase 3 copies the returned view into an output of the returned shape.
+struct AbiReshapePlan {
+  enum class Kind {
+    None,      // Nothing to stamp; the internal shape is the returned shape.
+    Stamp,     // Stamp `shape` / `groups` on the hip.alloc_output.
+    NeedsCopy, // The callback cannot describe the returned shape.
+  };
+  Kind kind = Kind::None;
+  SmallVector<int64_t> shape;
+  SmallVector<int64_t> groups;
+};
+
+/// Decide how the output allocator callback learns the returned shape of
+/// \p retVal, a view chain rooted at \p root. Pure analysis: it does not touch
+/// the IR, so one function answers both "must this output be copied" and
+/// "what is stamped".
+static AbiReshapePlan planAbiReshape(Value root, Value retVal, int64_t outIdx) {
+  AbiReshapePlan plan;
   auto rootType = dyn_cast<MemRefType>(root.getType());
   if (!rootType)
-    return;
+    return plan;
 
   memref::CollapseShapeOp collapse;
   memref::ExpandShapeOp expand;
+  int64_t reshapes = 0;
+  // Type of the outermost reshape: a memref.cast above it can hide static
+  // extents that the callback still knows.
+  MemRefType outerReshapeType;
   Value cur = retVal;
   while (cur != root) {
     Operation *def = cur.getDefiningOp();
     if (!def)
-      return;
+      return plan;
     if (auto c = dyn_cast<memref::CollapseShapeOp>(def)) {
-      if (collapse || expand)
-        return;
       collapse = c;
+      if (!outerReshapeType)
+        outerReshapeType = c.getResultType();
+      ++reshapes;
       cur = c.getSrc();
       continue;
     }
     if (auto e = dyn_cast<memref::ExpandShapeOp>(def)) {
-      if (collapse || expand)
-        return;
       expand = e;
+      if (!outerReshapeType)
+        outerReshapeType = e.getResultType();
+      ++reshapes;
       cur = e.getSrc();
       continue;
     }
@@ -127,25 +174,40 @@ static void stampAbiReshapeAttrs(AllocOutputOp allocOutput, Value retVal,
       cur = castOp.getSource();
       continue;
     }
-    return;
+    return plan;
   }
-  if (!collapse && !expand)
-    return;
+  if (reshapes == 0)
+    return plan;
 
   auto extType = cast<MemRefType>(retVal.getType());
+  if (reshapes > 1) {
+    // Equal types prove equal runtime shapes only with at most one dynamic
+    // extent, which the element count then determines. With several, `?x?`
+    // may come back as the same type with the extents swapped.
+    if (rootType.getShape() == outerReshapeType.getShape() &&
+        rootType.getNumDynamicDims() <= 1)
+      return plan;
+    if (!rootType.hasStaticShape() || !outerReshapeType.hasStaticShape()) {
+      plan.kind = AbiReshapePlan::Kind::NeedsCopy;
+      return plan;
+    }
+    plan.kind = AbiReshapePlan::Kind::Stamp;
+    plan.shape.assign(outerReshapeType.getShape().begin(),
+                      outerReshapeType.getShape().end());
+    return plan;
+  }
   if (extType.getRank() == rootType.getRank())
-    return;
+    return plan;
 
-  if (auto module = allocOutput->getParentOfType<ModuleOp>()) {
+  if (auto module = root.getDefiningOp()->getParentOfType<ModuleOp>()) {
     auto outputShapes =
         module->getAttrOfType<ArrayAttr>("hipdnn.output_shapes");
-    int64_t outIdx = allocOutput.getOutIdx();
     if (outputShapes && outIdx >= 0 &&
         outIdx < static_cast<int64_t>(outputShapes.size())) {
       if (auto metaShape = dyn_cast<DenseI64ArrayAttr>(
               outputShapes[static_cast<unsigned>(outIdx)])) {
         if (static_cast<int64_t>(metaShape.size()) != extType.getRank())
-          return;
+          return plan;
       }
     }
   }
@@ -159,7 +221,7 @@ static void stampAbiReshapeAttrs(AllocOutputOp allocOutput, Value retVal,
     }
     if (total != rootType.getRank() ||
         static_cast<int64_t>(groups.size()) != extType.getRank())
-      return;
+      return plan;
   } else {
     int64_t total = 0;
     for (ArrayRef<int64_t> g : expand.getReassociationIndices()) {
@@ -168,13 +230,24 @@ static void stampAbiReshapeAttrs(AllocOutputOp allocOutput, Value retVal,
     }
     if (total != extType.getRank() ||
         static_cast<int64_t>(groups.size()) != rootType.getRank())
-      return;
+      return plan;
   }
 
+  plan.kind = AbiReshapePlan::Kind::Stamp;
+  plan.shape.assign(extType.getShape().begin(), extType.getShape().end());
+  plan.groups = std::move(groups);
+  return plan;
+}
+
+static void stampAbiReshapeAttrs(AllocOutputOp allocOutput,
+                                 const AbiReshapePlan &plan,
+                                 OpBuilder &builder) {
+  if (plan.kind != AbiReshapePlan::Kind::Stamp)
+    return;
   allocOutput->setAttr(kAbiShapeAttrName,
-                       builder.getDenseI64ArrayAttr(extType.getShape()));
+                       builder.getDenseI64ArrayAttr(plan.shape));
   allocOutput->setAttr(kAbiGroupsAttrName,
-                       builder.getDenseI64ArrayAttr(groups));
+                       builder.getDenseI64ArrayAttr(plan.groups));
 }
 
 /// Return the single rank-increasing expand_shape in the view chain from
@@ -203,6 +276,18 @@ static memref::ExpandShapeOp findSingleExpandShape(Value root, Value retVal) {
   return expand;
 }
 
+/// Whether some reassociation group of \p expand holds more than one dynamic
+/// extent of its result.
+static bool hasMultiDynamicGroup(memref::ExpandShapeOp expand) {
+  auto externalType = expand.getResultType();
+  return llvm::any_of(expand.getReassociationIndices(),
+                      [&](ArrayRef<int64_t> group) {
+                        return llvm::count_if(group, [&](int64_t dim) {
+                                 return externalType.isDynamicDim(dim);
+                               }) > 1;
+                      });
+}
+
 /// The output-allocator callback can rebuild a rank-increasing expand when
 /// every reassociation group holds at most one dynamic extent. A
 /// memref.reshape that splits one runtime extent into several, such as
@@ -217,45 +302,31 @@ static bool expandAbiCoversReturn(memref::AllocOp allocOp, Value retVal) {
   auto externalType = expand.getResultType();
   if (externalType.getRank() <= allocOp.getType().getRank())
     return false;
-  return llvm::none_of(expand.getReassociationIndices(),
-                       [&](ArrayRef<int64_t> group) {
-                         return llvm::count_if(group, [&](int64_t dim) {
-                                  return externalType.isDynamicDim(dim);
-                                }) > 1;
-                       });
+  return !hasMultiDynamicGroup(expand);
 }
 
-/// A rank-increasing expand can split one internal dynamic dimension into
-/// multiple external dynamic dimensions. The existing abi_groups lowering
-/// cannot reconstruct those individual extents from their product. Allocate
-/// the graph output at the external rank instead, then collapse it back to the
-/// internal compute rank. Both descriptors alias the same contiguous storage:
-///
-///   alloc_output [B, S, H] -> collapse [B*S, H] -> compute -> expand [B,S,H]
-///
-/// Returns null when the ordinary internal-rank allocation + abi_groups path
-/// remains sufficient, or failure when the matched rewrite is invalid.
-static FailureOr<Value> createExternalRankAllocationForMultiDynExpand(
-    memref::AllocOp allocOp, Value retVal, Value ctx, int64_t outIdx,
-    DominanceInfo &dominance, OpBuilder &builder) {
+/// The expand_shape that the external-rank allocation (see
+/// createExternalRankAllocation) applies to, or null when the ordinary
+/// internal-rank allocation + abi_groups path remains sufficient.
+static memref::ExpandShapeOp
+findMultiDynExpandForExternalRank(memref::AllocOp allocOp, Value retVal) {
   memref::ExpandShapeOp expand =
       findSingleExpandShape(allocOp.getResult(), retVal);
-  if (!expand)
-    return Value{};
+  if (!expand ||
+      expand.getResultType().getRank() <= allocOp.getType().getRank() ||
+      !hasMultiDynamicGroup(expand))
+    return {};
+  return expand;
+}
 
+/// Check, without touching the IR, that the external-rank rewrite of \p expand
+/// is valid. Run during planning so a failure leaves the function unchanged.
+static LogicalResult
+validateExternalRankAllocation(memref::AllocOp allocOp,
+                               memref::ExpandShapeOp expand,
+                               DominanceInfo &dominance) {
   auto internalType = allocOp.getType();
   auto externalType = expand.getResultType();
-  if (externalType.getRank() <= internalType.getRank())
-    return Value{};
-
-  bool hasMultiDynamicGroup = llvm::any_of(
-      expand.getReassociationIndices(), [&](ArrayRef<int64_t> group) {
-        return llvm::count_if(group, [&](int64_t dim) {
-                 return externalType.isDynamicDim(dim);
-               }) > 1;
-      });
-  if (!hasMultiDynamicGroup)
-    return Value{};
 
   ValueRange externalDynamicSizes = expand.getOutputShape();
   if (static_cast<int64_t>(externalDynamicSizes.size()) !=
@@ -282,6 +353,27 @@ static FailureOr<Value> createExternalRankAllocationForMultiDynExpand(
                         << internalType;
     return failure();
   }
+  return success();
+}
+
+/// A rank-increasing expand can split one internal dynamic dimension into
+/// multiple external dynamic dimensions. The existing abi_groups lowering
+/// cannot reconstruct those individual extents from their product. Allocate
+/// the graph output at the external rank instead, then collapse it back to the
+/// internal compute rank. Both descriptors alias the same contiguous storage:
+///
+///   alloc_output [B, S, H] -> collapse [B*S, H] -> compute -> expand [B,S,H]
+///
+/// Applies the rewrite validated by validateExternalRankAllocation; cannot
+/// fail.
+static Value createExternalRankAllocation(memref::AllocOp allocOp,
+                                          memref::ExpandShapeOp expand,
+                                          Value ctx, int64_t outIdx,
+                                          OpBuilder &builder) {
+  auto internalType = allocOp.getType();
+  auto externalType = expand.getResultType();
+  ValueRange externalDynamicSizes = expand.getOutputShape();
+  auto collapsedType = expand.getSrcType();
 
   builder.setInsertionPoint(allocOp);
   auto allocOutput = AllocOutputOp::create(
@@ -313,31 +405,122 @@ static Value skipViews(Value value) {
   return value;
 }
 
-/// Copy a returned buffer that is not rooted at `hip.alloc_output` into a new
-/// one and return the copy. The source is typically a graph input returned
-/// directly or through a view. The copy is what makes the output allocator run
-/// for this output index.
-static void materializePassthroughOutput(func::ReturnOp returnOp, Value ctx,
-                                         int64_t outIdx, OpBuilder &builder) {
-  Value source = returnOp.getOperand(outIdx);
-  if (skipViews(source).getDefiningOp<AllocOutputOp>())
-    return;
+/// The buffer the output allocator hands out has the identity layout, even when
+/// the returned type carries a layout (for example after a cast).
+static MemRefType identityAllocTypeFor(MemRefType returned) {
+  return MemRefType::get(returned.getShape(), returned.getElementType(),
+                         MemRefLayoutAttrInterface{},
+                         returned.getMemorySpace());
+}
 
-  auto type = dyn_cast<MemRefType>(source.getType());
-  if (!type)
-    return;
+/// Whether an output-allocator buffer can be returned as \p returned: either
+/// it already has the identity layout, or a memref.cast converts to it. A view
+/// with static non-identity strides (for example a subview) cannot be.
+static LogicalResult checkReturnableFromAllocator(func::ReturnOp returnOp,
+                                                  int64_t outIdx) {
+  auto returned = dyn_cast<MemRefType>(returnOp.getOperand(outIdx).getType());
+  if (!returned)
+    return success();
+  MemRefType allocType = identityAllocTypeFor(returned);
+  if (allocType == returned ||
+      memref::CastOp::areCastCompatible(allocType, returned))
+    return success();
+  return returnOp.emitError()
+         << "cannot return output " << outIdx << " of type " << returned
+         << " from an identity-layout output allocation";
+}
+
+/// Whether the value returned in slot \p outIdx is a view of that slot's own
+/// `hip.alloc_output`, so the callback is already requested for it and phase 3
+/// leaves it alone.
+static bool isRequestedForSlot(Value returned, int64_t outIdx) {
+  auto root = skipViews(returned).getDefiningOp<AllocOutputOp>();
+  return root && root.getOutIdx() == outIdx;
+}
+
+/// How phase 2 treats one graph-output alloc. Decided once, before any rewrite,
+/// so the slot pre-check and phase 2 cannot disagree about which slots end up
+/// requested from the allocator, and so every failure is reported while the IR
+/// is still unchanged.
+struct OutputPlan {
+  enum class Kind {
+    Internal,     // hip.alloc_output at the alloc's own shape.
+    ExternalRank, // hip.alloc_output at the external rank + collapse_shape.
+    Keep,         // Stays a memref.alloc; phase 3 copies the returned views.
+  };
+  memref::AllocOp allocOp;
+  int64_t outIdx = -1;
+  Kind kind = Kind::Internal;
+  memref::ExpandShapeOp expand; // ExternalRank only.
+  AbiReshapePlan abi;           // Internal only.
+};
+
+static FailureOr<OutputPlan> planOutput(memref::AllocOp allocOp, int64_t outIdx,
+                                        Value retVal,
+                                        DominanceInfo &dominance) {
+  OutputPlan plan;
+  plan.allocOp = allocOp;
+  plan.outIdx = outIdx;
+  if (!retVal)
+    return plan;
+
+  if (memref::ExpandShapeOp expand =
+          findMultiDynExpandForExternalRank(allocOp, retVal)) {
+    if (failed(validateExternalRankAllocation(allocOp, expand, dominance)))
+      return failure();
+    plan.kind = OutputPlan::Kind::ExternalRank;
+    plan.expand = expand;
+    return plan;
+  }
+
+  plan.abi = planAbiReshape(allocOp.getResult(), retVal, outIdx);
+  // The callback cannot describe the returned shape, or a rank-increasing view
+  // has extents known only at the view: keep the compute buffer internal.
+  auto retType = dyn_cast<MemRefType>(retVal.getType());
+  if (plan.abi.kind == AbiReshapePlan::Kind::NeedsCopy ||
+      (retType && retType.getRank() > allocOp.getType().getRank() &&
+       !expandAbiCoversReturn(allocOp, retVal)))
+    plan.kind = OutputPlan::Kind::Keep;
+  return plan;
+}
+
+/// Copy a returned buffer that is not this slot's `hip.alloc_output` into a new
+/// one and return the copy. The source is typically a graph input returned
+/// directly or through a view, or a view of another output's buffer (a buffer
+/// returned in several slots is requested from the allocator only for its
+/// lowest slot). The copy is what makes the output allocator run for this
+/// output index.
+static LogicalResult materializePassthroughOutput(func::ReturnOp returnOp,
+                                                  Value ctx, int64_t outIdx,
+                                                  OpBuilder &builder) {
+  Value source = returnOp.getOperand(outIdx);
+  if (isRequestedForSlot(source, outIdx))
+    return success();
+
+  auto sourceType = dyn_cast<MemRefType>(source.getType());
+  if (!sourceType)
+    return success();
+
+  if (failed(checkReturnableFromAllocator(returnOp, outIdx)))
+    return failure();
+  MemRefType allocType = identityAllocTypeFor(sourceType);
 
   builder.setInsertionPoint(returnOp);
   Location loc = returnOp.getLoc();
   SmallVector<Value> dynamicSizes;
-  for (int64_t dim = 0; dim < type.getRank(); ++dim)
-    if (type.isDynamicDim(dim))
+  for (int64_t dim = 0; dim < sourceType.getRank(); ++dim)
+    if (sourceType.isDynamicDim(dim))
       dynamicSizes.push_back(memref::DimOp::create(builder, loc, source, dim));
 
-  auto allocOutput = AllocOutputOp::create(
-      builder, loc, type, ctx, dynamicSizes, builder.getI64IntegerAttr(outIdx));
+  auto allocOutput =
+      AllocOutputOp::create(builder, loc, allocType, ctx, dynamicSizes,
+                            builder.getI64IntegerAttr(outIdx));
   memref::CopyOp::create(builder, loc, source, allocOutput.getResult());
-  returnOp.setOperand(outIdx, allocOutput.getResult());
+  Value result = allocOutput.getResult();
+  if (allocType != sourceType)
+    result = memref::CastOp::create(builder, loc, sourceType, result);
+  returnOp.setOperand(outIdx, result);
+  return success();
 }
 
 struct UseOutputAllocatorPass
@@ -407,33 +590,65 @@ struct UseOutputAllocatorPass
     func::ReturnOp returnOp;
     funcOp.walk([&](func::ReturnOp r) { returnOp = r; });
 
-    // Phase 2 -- rewrite (IR mutation only; the analysis is no longer queried).
-    OpBuilder builder(funcOp.getContext());
+    // Plan every output before rewriting anything. This is where all failures
+    // that depend on the input IR are reported, so a failed pass leaves the IR
+    // unchanged.
     DominanceInfo dominance(funcOp);
+    SmallVector<OutputPlan> plans;
     for (auto [allocOp, outIdx] : outputs) {
       Value retVal =
           returnOp && outIdx >= 0 &&
                   outIdx < static_cast<int64_t>(returnOp.getNumOperands())
               ? returnOp.getOperand(outIdx)
               : Value{};
-      Value replacement;
-      if (retVal) {
-        FailureOr<Value> result = createExternalRankAllocationForMultiDynExpand(
-            allocOp, retVal, ctx, outIdx, dominance, builder);
-        if (failed(result)) {
+      FailureOr<OutputPlan> plan =
+          planOutput(allocOp, outIdx, retVal, dominance);
+      if (failed(plan)) {
+        signalPassFailure();
+        return;
+      }
+      plans.push_back(std::move(*plan));
+    }
+
+    // Reject a slot that phase 3 is certain to copy but cannot return as an
+    // allocator buffer. A slot is requested from the allocator, and so not
+    // copied, exactly when a plan above rewrites an alloc into a
+    // hip.alloc_output for it (or it already is one). A view chain that
+    // needs a copy is also copied, but its type is identity-layout or
+    // castable, so it cannot fail the check.
+    if (returnOp)
+      for (int64_t slot = 0;
+           slot < static_cast<int64_t>(returnOp.getNumOperands()); ++slot) {
+        Value returned = returnOp.getOperand(slot);
+        Value root = skipViews(returned);
+        bool requested = isRequestedForSlot(returned, slot) ||
+                         llvm::any_of(plans, [&](OutputPlan &p) {
+                           return p.kind != OutputPlan::Kind::Keep &&
+                                  p.outIdx == slot &&
+                                  root == p.allocOp.getResult();
+                         });
+        if (!requested &&
+            failed(checkReturnableFromAllocator(returnOp, slot))) {
           signalPassFailure();
           return;
         }
-        replacement = *result;
       }
 
+    // Phase 2 -- rewrite (IR mutation only; the analysis is no longer queried
+    // and every failure was reported above).
+    OpBuilder builder(funcOp.getContext());
+    for (OutputPlan &plan : plans) {
+      if (plan.kind == OutputPlan::Kind::Keep)
+        continue;
+      memref::AllocOp allocOp = plan.allocOp;
+      int64_t outIdx = plan.outIdx;
+
+      Value replacement;
       AllocOutputOp allocOutput;
-      if (!replacement) {
-        auto retType =
-            retVal ? dyn_cast<MemRefType>(retVal.getType()) : MemRefType();
-        if (retType && retType.getRank() > allocOp.getType().getRank() &&
-            !expandAbiCoversReturn(allocOp, retVal))
-          continue;
+      if (plan.kind == OutputPlan::Kind::ExternalRank) {
+        replacement = createExternalRankAllocation(allocOp, plan.expand, ctx,
+                                                   outIdx, builder);
+      } else {
         builder.setInsertionPoint(allocOp);
         allocOutput = AllocOutputOp::create(
             builder, allocOp.getLoc(), allocOp.getType(), ctx,
@@ -455,8 +670,8 @@ struct UseOutputAllocatorPass
       // the internal compute buffer, so the lowering issues the
       // output-allocator callback at the returned graph rank (see
       // stampAbiReshapeAttrs).
-      if (allocOutput && retVal)
-        stampAbiReshapeAttrs(allocOutput, retVal, builder);
+      if (allocOutput)
+        stampAbiReshapeAttrs(allocOutput, plan.abi, builder);
 
       allocOp.erase();
     }
@@ -467,7 +682,11 @@ struct UseOutputAllocatorPass
     if (returnOp)
       for (int64_t outIdx = 0;
            outIdx < static_cast<int64_t>(returnOp.getNumOperands()); ++outIdx)
-        materializePassthroughOutput(returnOp, ctx, outIdx, builder);
+        if (failed(
+                materializePassthroughOutput(returnOp, ctx, outIdx, builder))) {
+          signalPassFailure();
+          return;
+        }
   }
 };
 

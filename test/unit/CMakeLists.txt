@@ -132,7 +132,8 @@ set_target_properties(test-adaptive-benchmark PROPERTIES
   FOLDER "mlir/Test/Compiler"
 )
 
-# GPU-free check that rock.elementwise selects the elementwise pipeline.
+# GPU-free rocMLIR checks: elementwise pipeline selection, and how the target
+# (arch, rock.num_cu, artifact suffixes) is resolved.
 if(ENABLE_ROCMLIRTRITON)
   if(CMAKE_LINK_GROUP_USING_RESCAN_SUPPORTED)
     set(_rocmlir_link_closure "$<LINK_GROUP:RESCAN,${HIPDNN_ROCMLIR_LINK_LIBS}>")
@@ -141,7 +142,8 @@ if(ENABLE_ROCMLIRTRITON)
   endif()
 
   foreach(_rocmlir_test IN ITEMS
-      "test-rocmlir-elementwise-pipeline;test_rocmlir_elementwise_pipeline.cpp;RocMlirElementwisePipelineUnit")
+      "test-rocmlir-elementwise-pipeline;test_rocmlir_elementwise_pipeline.cpp;RocMlirElementwisePipelineUnit"
+      "test-rocmlir-target;test_rocmlir_target.cpp;RocMlirTargetUnit")
     list(GET _rocmlir_test 0 _target)
     list(GET _rocmlir_test 1 _source)
     list(GET _rocmlir_test 2 _ctest_name)
@@ -175,4 +177,30 @@ if(ENABLE_ROCMLIRTRITON)
       FOLDER "mlir/Test/Dialect/Hipsr"
     )
   endforeach()
+endif()
+
+# Problem-cache lookup. GPU-free: the test builds an RCAL buffer in memory
+# and checks exact string hits, nearest tiles, and group mismatches.
+add_executable(test-nearest-conv-tune
+  test_nearest_conv_tune.cpp
+  ${CMAKE_SOURCE_DIR}/tools/problem-cache/nearest_conv_tune.cpp
+)
+
+target_compile_features(test-nearest-conv-tune PRIVATE cxx_std_17)
+
+target_include_directories(test-nearest-conv-tune PRIVATE
+  ${CMAKE_SOURCE_DIR}/tools/problem-cache
+)
+
+target_link_libraries(test-nearest-conv-tune PRIVATE HipSchemasLib)
+
+add_test(NAME NearestConvTuneUnit COMMAND test-nearest-conv-tune)
+
+set_target_properties(test-nearest-conv-tune PROPERTIES
+  FOLDER "mlir/Test/Dialect/Hipsr"
+)
+
+# libhipep_backend (HIPDNN_EP_BUILD_GGML).
+if(HIPDNN_EP_BUILD_GGML)
+  add_subdirectory(hipep_backend)
 endif()
