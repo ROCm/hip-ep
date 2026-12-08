@@ -19,9 +19,11 @@ make clean
 
 ## Shape coverage (3 tiers)
 
-`test_gqa_decode.cpp`'s `main()` has 17 named categorical situations (real
+`test_gqa_decode.cpp`'s `main()` has 19 named categorical situations (real
 models -- gpt-oss-20b full/sliding/smooth, llama-3.1-8b, llama-3.2-1b,
-qwen2.5-14b, phi-3-mini full/sliding (d=96) -- plus a geometry sweep over MHA
+qwen2.5-14b, phi-3-mini full/sliding (d=96), Mistral-Small-4 absorbed latent
+attention (HpG 32, d=320) with separate and with shared K/V buffers -- plus a
+geometry sweep over MHA
 (HpG==1) and GQA (HpG in {2,4,8,16}) x head_dim in {64,96,128,256}), which
 run in full at **every**
 `COVERAGE` tier. Crossed with that is `kLens`, a typical context-length list

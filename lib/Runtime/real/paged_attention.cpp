@@ -26,15 +26,26 @@ namespace {
 // in the result. Partially overlapping buffers have no defined copy result and
 // are rejected.
 int resolve_cache_target(hipStream_t stream, void *cache, void *cache_out,
-                         size_t bytes, void **target) {
+                         size_t bytes, const char *name, void **target) {
   *target = cache;
   if (cache_out == cache)
     return 0;
   const uintptr_t src = reinterpret_cast<uintptr_t>(cache);
   const uintptr_t dst = reinterpret_cast<uintptr_t>(cache_out);
   if (!cache || !cache_out || bytes > UINTPTR_MAX - src ||
-      bytes > UINTPTR_MAX - dst || (src < dst + bytes && dst < src + bytes))
+      bytes > UINTPTR_MAX - dst) {
+    fprintf(stderr,
+            "error: [REAL] wrap_paged_attention: invalid %s cache range\n",
+            name);
     return -1;
+  }
+  if (src < dst + bytes && dst < src + bytes) {
+    fprintf(stderr,
+            "error: [REAL] wrap_paged_attention: %s cache input and output "
+            "partially overlap\n",
+            name);
+    return -1;
+  }
   // std::call_once is avoided: this file is also compiled to bitcode that the
   // JIT links without the C++ runtime library.
   static std::atomic_flag warned = ATOMIC_FLAG_INIT;
@@ -72,6 +83,7 @@ int wrap_paged_attention(RuntimeState *state, void *query, void *key,
                              hipdnn_ep_state_get_error_flag_device_ptr(state))
                        : nullptr;
   auto fail = [&](int code) {
+    fprintf(stderr, "error: [REAL] wrap_paged_attention: status=%d\n", code);
     if (stream && status)
       (void)hip_paged_attention_latch_status(stream, status, code);
     return code;
@@ -115,10 +127,10 @@ int wrap_paged_attention(RuntimeState *state, void *query, void *key,
   }
   void *key_target = nullptr;
   void *value_target = nullptr;
-  if (resolve_cache_target(stream, key_cache, key_cache_out, cache_bytes,
+  if (resolve_cache_target(stream, key_cache, key_cache_out, cache_bytes, "key",
                            &key_target) ||
       resolve_cache_target(stream, value_cache, value_cache_out, cache_bytes,
-                           &value_target))
+                           "value", &value_target))
     return fail(HIP_PAGED_ATTENTION_INVALID_ARGUMENT);
   if (!num_tokens) {
     const int rc = hip_paged_attention_copy_cache_checked(

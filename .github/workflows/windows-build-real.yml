@@ -44,6 +44,7 @@ jobs:
       ACTIONS_ALLOW_USE_UNSECURE_NODE_VERSION: "true"
       HIP_ARCHITECTURES: "gfx11-generic;gfx11-7-generic"
       SCCACHE_CACHE_SIZE: "200M"
+      VLM_BENCHMARK_REF: f02a82c8312224ef3e2f673c4c6569d487d47e64
 
     steps:
       # MorphiZen is vendored in-tree as a git subtree under morphizen,
@@ -55,17 +56,7 @@ jobs:
           fetch-depth: 1
           show-progress: false
 
-      # Caches are the fast path. The prebuild always uploads this run's copy,
-      # so download-artifact still works after a later cache eviction.
-      - name: Restore llvm-install
-        id: restore-llvm
-        uses: actions/cache/restore@9255dc7a253b0ccc959486e2bca901246202afeb # v5.0.1
-        with:
-          path: ${{ runner.workspace }}/llvm-install
-          key: ${{ inputs.llvm_cache_key }}
-
       - name: Download llvm-install
-        if: steps.restore-llvm.outputs.cache-hit != 'true'
         uses: actions/download-artifact@v4
         with:
           name: ${{ inputs.llvm_cache_key }}
@@ -135,9 +126,9 @@ jobs:
         uses: actions/cache/restore@9255dc7a253b0ccc959486e2bca901246202afeb # v5.0.1
         with:
           path: ${{ runner.workspace }}/sccache-dir
-          key: sccache-windows-real-${{ env.SCCACHE_KEY_DATE }}
+          key: sccache-windows-real-v2-${{ env.SCCACHE_KEY_DATE }}
           restore-keys: |
-            sccache-windows-real-
+            sccache-windows-real-v2-
 
       - name: Setup sccache
         uses: mozilla-actions/sccache-action@v0.0.9
@@ -269,6 +260,8 @@ jobs:
           cp "${{ runner.workspace }}/oga-artifacts/onnxruntime-genai.dll" staging/bin/
           cp "${{ runner.workspace }}/oga-artifacts/model_mm.exe" staging/bin/
           cp "${{ runner.workspace }}/oga-artifacts/benchmark_multimodal.py" staging/bin/
+          curl -fsSL --retry 3 -o staging/bin/vlm_benchmark.py \
+            "https://raw.githubusercontent.com/amd/RyzenAI-SW/$VLM_BENCHMARK_REF/LLM-examples/VLM/vlm_benchmark.py"
 
           # ---------------------------------------------------------------
           # Python wheels (ORT + OGA cp314) bundled into the artifact under
@@ -394,8 +387,6 @@ jobs:
 
       - name: Stage Python wheel package
         shell: bash
-        env:
-          VLM_BENCHMARK_REF: f02a82c8312224ef3e2f673c4c6569d487d47e64
         run: |
           mkdir -p wheelpkg/wheels
           ORT_WHEEL=$(find "${{ runner.workspace }}/ort-install/wheels" \
@@ -427,9 +418,9 @@ jobs:
           retention-days: ${{ (github.ref == 'refs/heads/main' || contains(github.ref, 'release')) && 90 || 3 }}
 
       - name: Save sccache directory
-        if: always() && github.ref_name == 'main'
+        if: always() && github.event_name == 'push' && github.ref == 'refs/heads/main'
         continue-on-error: true
         uses: actions/cache/save@9255dc7a253b0ccc959486e2bca901246202afeb # v5.0.1
         with:
           path: ${{ runner.workspace }}/sccache-dir
-          key: sccache-windows-real-${{ env.SCCACHE_KEY_DATE }}
+          key: sccache-windows-real-v2-${{ env.SCCACHE_KEY_DATE }}

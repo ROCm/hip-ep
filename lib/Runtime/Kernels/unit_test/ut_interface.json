@@ -341,6 +341,20 @@
             "exe_default": false,
             "make_default": "",
             "description": "Omit zero points (make: NO_ZEROS=1)."
+          },
+          {
+            "name": "zp_format",
+            "flag": "--zp-format",
+            "make": "ZP_FORMAT",
+            "type": "enum",
+            "exe_default": "raw",
+            "make_default": "raw",
+            "choices": [
+              "raw",
+              "packed",
+              "fp16"
+            ],
+            "description": "Raw uint8, packed 2-bit or fractional fp16 zero points."
           }
         ]
       },
@@ -351,6 +365,12 @@
             "shape": "1x2880x5120",
             "group_size": 32
           }
+        }
+      ],
+      "diagnostic_flags": [
+        {
+          "flag": "--cases",
+          "description": "Run ordinary actual lookup for a native workload CSV; candidate config fields are ignored."
         }
       ],
       "gaps": []
@@ -667,6 +687,20 @@
             "exe_default": false,
             "make_default": "",
             "description": "Omit zero points (make: NO_ZEROS=1)."
+          },
+          {
+            "name": "zp_format",
+            "flag": "--zp-format",
+            "make": "ZP_FORMAT",
+            "type": "enum",
+            "exe_default": "raw",
+            "make_default": "raw",
+            "choices": [
+              "raw",
+              "packed",
+              "fp16"
+            ],
+            "description": "Raw uint8, packed 2-bit or fractional fp16 zero points."
           }
         ]
       },
@@ -677,6 +711,12 @@
             "shape": "1x2880x5120",
             "group_size": 32
           }
+        }
+      ],
+      "diagnostic_flags": [
+        {
+          "flag": "--cases",
+          "description": "Run ordinary actual lookup for a native workload CSV; candidate config fields are ignored."
         }
       ],
       "gaps": []
@@ -1164,7 +1204,11 @@
           "coverage": 1
         }
       ],
-      "gaps": ["custom_shape", "coverage", "make_api"]
+      "gaps": [
+        "custom_shape",
+        "coverage",
+        "make_api"
+      ]
     },
     {
       "leaf": "gather_block_quantized/Xi64_Wu4_Yfp16",
@@ -1293,7 +1337,9 @@
         "rank": false
       },
       "suite": {
-        "args": ["--coverage"],
+        "args": [
+          "--coverage"
+        ],
         "coverage_default": "HIPDNN_UT_COVERAGE, else 3"
       },
       "custom": {
@@ -1325,8 +1371,16 @@
         ]
       },
       "examples": [
-        {"name": "suite_tier1", "coverage": 1},
-        {"name": "hidden_4096_x_128_tokens", "values": {"n": 524288}}
+        {
+          "name": "suite_tier1",
+          "coverage": 1
+        },
+        {
+          "name": "hidden_4096_x_128_tokens",
+          "values": {
+            "n": 524288
+          }
+        }
       ],
       "gaps": []
     },
