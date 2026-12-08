@@ -19,13 +19,16 @@
 //   channels past r itself. With q in [b, s, n, d] the rope reads the slice
 //   collapsed to [b, s, n * r], and the result is expanded back.
 //
-// - A scale of the rotated result by one element, `hip.rope(q) * c`, when
-//   every channel rotates: each output element is a sum of two products with
-//   cos and sin, so the scale moves onto the [batch, seq, d / 2] tables
-//   instead of the whole of q.
+// - A scale of the rotated result by one constant, `hip.rope(q) * c`, when
+//   every channel rotates and the tables are constants: each output element
+//   is a sum of two products with cos and sin, so the scale is folded into
+//   the tables at compile time and the multiply goes away. With tables known
+//   only at run time the multiply stays: scaling them there would cost two
+//   launches, where the multiply can ride in the kernel that reads it.
 //
 //===----------------------------------------------------------------------===//
 
+#include "hip/Dialect/IR/HipConstantData.h"
 #include "hip/Dialect/IR/HipDialect.h"
 
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
@@ -234,9 +237,37 @@ struct AbsorbInsertPassThrough
   }
 };
 
-// hip.mul(rope(q), c) with c one element and every channel rotating ->
-// rope(q) with cos * c and sin * c. The rope result may be expanded back from
-// [b, s, n * d] first.
+// The largest table the scale is folded into at compile time.
+constexpr int64_t kMaxScaledTableElements = int64_t(1) << 22;
+
+/// `table` times `factor` as a new constant, when the table is a constant
+/// whose data can be read and every product is finite.
+Value scaleConstantTable(PatternRewriter &rewriter, Location loc, Value table,
+                         const APFloat &factor) {
+  auto constant = table.getDefiningOp<ConstantOp>();
+  auto type = dyn_cast<RankedTensorType>(table.getType());
+  if (!constant || !type || !type.hasStaticShape() ||
+      type.getNumElements() > kMaxScaledTableElements)
+    return {};
+  FailureOr<DenseElementsAttr> data = readConstantData(constant, type);
+  if (failed(data))
+    return {};
+  SmallVector<APFloat> scaled;
+  scaled.reserve(type.getNumElements());
+  for (APFloat value : data->getValues<APFloat>()) {
+    value.multiply(factor, APFloat::rmNearestTiesToEven);
+    if (!value.isFinite())
+      return {};
+    scaled.push_back(value);
+  }
+  return ConstantOp::create(rewriter, loc, type,
+                            DenseElementsAttr::get(type, scaled))
+      .getResult();
+}
+
+// hip.mul(rope(q), c) with c one constant, every channel rotating and
+// constant tables -> rope(q) with the tables cos * c and sin * c. The rope
+// result may be expanded back from [b, s, n * d] first.
 struct FoldScaleIntoRope : public OpRewritePattern<MulOp> {
   using OpRewritePattern::OpRewritePattern;
 
@@ -247,8 +278,10 @@ struct FoldScaleIntoRope : public OpRewritePattern<MulOp> {
     for (auto [data, scale] : {std::pair(mul.getLhs(), mul.getRhs()),
                                std::pair(mul.getRhs(), mul.getLhs())}) {
       auto scaleType = dyn_cast<RankedTensorType>(scale.getType());
+      auto scaleConstant = scale.getDefiningOp<ConstantOp>();
       if (!scaleType || !scaleType.hasStaticShape() ||
-          scaleType.getNumElements() != 1 ||
+          scaleType.getNumElements() != 1 || !scaleConstant ||
+          !isa<FloatType>(scaleType.getElementType()) ||
           data.getType() != mul->getResult(0).getType() || !data.hasOneUse())
         continue;
       auto expand = data.getDefiningOp<tensor::ExpandShapeOp>();
@@ -263,16 +296,19 @@ struct FoldScaleIntoRope : public OpRewritePattern<MulOp> {
           cosType != rope.getSinCache().getType() ||
           scaleType.getElementType() != cosType.getElementType())
         continue;
+      FailureOr<DenseElementsAttr> factor =
+          readConstantData(scaleConstant, scaleType);
+      if (failed(factor))
+        continue;
 
       Location loc = mul.getLoc();
-      auto scaled = [&](Value table) {
-        Value init = tensor::EmptyOp::create(rewriter, loc, cosType.getShape(),
-                                             cosType.getElementType());
-        return MulOp::create(rewriter, loc, mul.getCtx(), table, scale, init)
-            ->getResult(0);
-      };
-      Value cos = scaled(rope.getCosCache());
-      Value sin = scaled(rope.getSinCache());
+      APFloat value = *factor->getValues<APFloat>().begin();
+      Value cos = scaleConstantTable(rewriter, loc, rope.getCosCache(), value);
+      if (!cos)
+        continue;
+      Value sin = scaleConstantTable(rewriter, loc, rope.getSinCache(), value);
+      if (!sin)
+        continue;
       auto inputType = cast<RankedTensorType>(rope.getInput().getType());
       Value init = tensor::EmptyOp::create(rewriter, loc, inputType.getShape(),
                                            inputType.getElementType());
@@ -289,7 +325,8 @@ struct FoldScaleIntoRope : public OpRewritePattern<MulOp> {
       rewriter.replaceOp(mul, result);
       return success();
     }
-    return rewriter.notifyMatchFailure(mul, "not a rope scaled by one element");
+    return rewriter.notifyMatchFailure(
+        mul, "not a rope with constant tables scaled by one constant");
   }
 };
 

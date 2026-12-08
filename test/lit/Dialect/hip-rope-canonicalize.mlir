@@ -54,18 +54,39 @@ func.func @partial_bsnh(%ctx: !hip.context, %q: tensor<1x8x2x16xf16>,
   return %y : tensor<1x8x2x16xf16>
 }
 
-// A rope of all channels scaled by one element: the scale moves onto the
-// tables.
+// A rope of all channels with constant tables, scaled by one constant: the
+// scale is folded into the tables and the multiply goes away.
 // CHECK-LABEL: func.func @scaled
-// CHECK-SAME: %[[Q:[a-z0-9]+]]: tensor<1x4x8x16xf32>, %[[COS:[a-z0-9]+]]: tensor<1x8x8xf32>, %[[SIN:[a-z0-9]+]]: tensor<1x8x8xf32>, %[[C:[a-z0-9]+]]: tensor<f32>
-// CHECK: %[[CS:.*]] = hip.mul(%{{.*}}) ins(%[[COS]], %[[C]] : tensor<1x8x8xf32>, tensor<f32>) outs(%{{.*}} : tensor<1x8x8xf32>)
-// CHECK: %[[SS:.*]] = hip.mul(%{{.*}}) ins(%[[SIN]], %[[C]] : tensor<1x8x8xf32>, tensor<f32>) outs(%{{.*}} : tensor<1x8x8xf32>)
-// CHECK: %[[Y:.*]] = hip.rope(%{{.*}}) ins(%[[Q]], %[[CS]], %[[SS]] : tensor<1x4x8x16xf32>, tensor<1x8x8xf32>, tensor<1x8x8xf32>)
+// CHECK-SAME: %[[Q:[a-z0-9]+]]: tensor<1x2x2x4xf32>
+// CHECK-DAG: %[[CS:.*]] = hip.constant {value = dense<{{\[\[\[}}5.000000e-01, 1.000000e+00], [1.500000e+00, 2.000000e+00]]]> : tensor<1x2x2xf32>}
+// CHECK-DAG: %[[SS:.*]] = hip.constant {value = dense<{{\[\[\[}}2.500000e+00, 3.000000e+00], [3.500000e+00, 4.000000e+00]]]> : tensor<1x2x2xf32>}
+// CHECK: %[[Y:.*]] = hip.rope(%{{.*}}) ins(%[[Q]], %[[CS]], %[[SS]] : tensor<1x2x2x4xf32>, tensor<1x2x2xf32>, tensor<1x2x2xf32>)
 // CHECK-NOT: hip.mul
 // CHECK: return %[[Y]]
-func.func @scaled(%ctx: !hip.context, %q: tensor<1x4x8x16xf32>,
-                  %cos: tensor<1x8x8xf32>, %sin: tensor<1x8x8xf32>,
-                  %c: tensor<f32>) -> tensor<1x4x8x16xf32> {
+func.func @scaled(%ctx: !hip.context, %q: tensor<1x2x2x4xf32>)
+    -> tensor<1x2x2x4xf32> {
+  %cos = hip.constant {value = dense<[[[1.0, 2.0], [3.0, 4.0]]]> : tensor<1x2x2xf32>} : tensor<1x2x2xf32>
+  %sin = hip.constant {value = dense<[[[5.0, 6.0], [7.0, 8.0]]]> : tensor<1x2x2xf32>} : tensor<1x2x2xf32>
+  %c = hip.constant {value = dense<5.000000e-01> : tensor<f32>} : tensor<f32>
+  %e = tensor.empty() : tensor<1x2x2x4xf32>
+  %r = hip.rope(%ctx) ins(%q, %cos, %sin : tensor<1x2x2x4xf32>, tensor<1x2x2xf32>, tensor<1x2x2xf32>) outs(%e : tensor<1x2x2x4xf32>)
+      {interleaved = 0 : i64, num_heads = 2 : i64, rotary_embedding_dim = 4 : i64} : tensor<1x2x2x4xf32>
+  %em = tensor.empty() : tensor<1x2x2x4xf32>
+  %y = hip.mul(%ctx) ins(%r, %c : tensor<1x2x2x4xf32>, tensor<f32>) outs(%em : tensor<1x2x2x4xf32>) -> tensor<1x2x2x4xf32>
+  return %y : tensor<1x2x2x4xf32>
+}
+
+// KEEP: tables known only at run time. Scaling them would be two launches
+// on every inference, where the multiply can ride in the kernel that reads
+// it.
+// CHECK-LABEL: func.func @scaled_runtime_tables_kept
+// CHECK: %[[R:.*]] = hip.rope
+// CHECK: %[[Y:.*]] = hip.mul(%{{.*}}) ins(%[[R]],
+// CHECK: return %[[Y]]
+func.func @scaled_runtime_tables_kept(%ctx: !hip.context, %q: tensor<1x4x8x16xf32>,
+                  %cos: tensor<1x8x8xf32>, %sin: tensor<1x8x8xf32>)
+    -> tensor<1x4x8x16xf32> {
+  %c = hip.constant {value = dense<5.000000e-01> : tensor<f32>} : tensor<f32>
   %e = tensor.empty() : tensor<1x4x8x16xf32>
   %r = hip.rope(%ctx) ins(%q, %cos, %sin : tensor<1x4x8x16xf32>, tensor<1x8x8xf32>, tensor<1x8x8xf32>) outs(%e : tensor<1x4x8x16xf32>)
       {interleaved = 0 : i64, num_heads = 4 : i64, rotary_embedding_dim = 16 : i64} : tensor<1x4x8x16xf32>
@@ -80,9 +101,11 @@ func.func @scaled(%ctx: !hip.context, %q: tensor<1x4x8x16xf32>,
 // CHECK: hip.rope
 // CHECK: hip.mul
 // CHECK-SAME: tensor<1x4x8x16xf32>, tensor<f32>
-func.func @scaled_partial_kept(%ctx: !hip.context, %q: tensor<1x4x8x16xf32>,
-                               %cos: tensor<1x8x4xf32>, %sin: tensor<1x8x4xf32>,
-                               %c: tensor<f32>) -> tensor<1x4x8x16xf32> {
+func.func @scaled_partial_kept(%ctx: !hip.context, %q: tensor<1x4x8x16xf32>)
+    -> tensor<1x4x8x16xf32> {
+  %cos = hip.constant {value = dense<1.000000e+00> : tensor<1x8x4xf32>} : tensor<1x8x4xf32>
+  %sin = hip.constant {value = dense<2.000000e+00> : tensor<1x8x4xf32>} : tensor<1x8x4xf32>
+  %c = hip.constant {value = dense<5.000000e-01> : tensor<f32>} : tensor<f32>
   %e = tensor.empty() : tensor<1x4x8x16xf32>
   %r = hip.rope(%ctx) ins(%q, %cos, %sin : tensor<1x4x8x16xf32>, tensor<1x8x4xf32>, tensor<1x8x4xf32>) outs(%e : tensor<1x4x8x16xf32>)
       {interleaved = 0 : i64, num_heads = 4 : i64, rotary_embedding_dim = 8 : i64} : tensor<1x4x8x16xf32>
