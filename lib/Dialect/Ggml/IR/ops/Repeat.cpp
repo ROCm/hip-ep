@@ -46,10 +46,14 @@ LogicalResult RepeatOp::verify() {
   for (int64_t axis = 0; axis < static_cast<int64_t>(kGgmlRank); ++axis) {
     const int64_t from = input.getDimSize(axis);
     const int64_t to = result.getDimSize(axis);
-    if (ShapedType::isDynamic(from) != ShapedType::isDynamic(to))
+    // (One broadcast as many times as the request has: a scale a row,
+    // repeated a token.)
+    if (ShapedType::isDynamic(from) != ShapedType::isDynamic(to) &&
+        !(from == 1 && ShapedType::isDynamic(to)))
       return emitOpError("repeats a varying extent to a fixed one, or the "
                          "other way");
-    if (!ShapedType::isDynamic(from) && (from <= 0 || to % from != 0))
+    if (!ShapedType::isDynamic(from) && !ShapedType::isDynamic(to) &&
+        (from <= 0 || to % from != 0))
       return emitOpError("requires each result extent a multiple of the "
                          "input's");
   }
