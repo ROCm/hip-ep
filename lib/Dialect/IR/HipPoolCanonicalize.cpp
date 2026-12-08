@@ -196,9 +196,17 @@ struct MergeChainedMaxPools : OpRewritePattern<PoolOp> {
     }
     if (mergedReads > innerReads + innerOutputs * (1 + outerReads))
       return rewriter.notifyMatchFailure(outer, "merged window reads more");
-
     SmallVector<int64_t> pads(padBegin);
     llvm::append_range(pads, padEnd);
+    // A pool that runs on the small-window kernel must not merge into one
+    // that does not: the generic kernel costs more than the saved launch.
+    unsigned bits = inputType.getElementTypeBitWidth();
+    if ((takesSmallWindowKernel(k1, s1, p1, bits) ||
+         takesSmallWindowKernel(k2, s2, p2, bits)) &&
+        !takesSmallWindowKernel(kernel, strides, pads, bits))
+      return rewriter.notifyMatchFailure(outer,
+                                         "merged window has no fast kernel");
+
     rewriter.modifyOpInPlace(outer, [&] {
       outer.getInputMutable().assign(inner.getInput());
       outer.setKernelShapeAttr(rewriter.getI64ArrayAttr(kernel));
@@ -209,6 +217,19 @@ struct MergeChainedMaxPools : OpRewritePattern<PoolOp> {
   }
 
 private:
+  // The pool kernel's small-window path (trySmallPool): two spatial axes, a
+  // square window of 2 to 7, one stride for both axes, pads smaller than the
+  // window, elements of at most four bytes.
+  static bool takesSmallWindowKernel(ArrayRef<int64_t> kernel,
+                                     ArrayRef<int64_t> strides,
+                                     ArrayRef<int64_t> pads, unsigned bits) {
+    return kernel.size() == 2 && kernel[0] == kernel[1] && kernel[0] >= 2 &&
+           kernel[0] * kernel[0] < 64 && strides[0] == strides[1] &&
+           bits <= 32 && llvm::all_of(pads, [&](int64_t pad) {
+             return pad >= 0 && pad < kernel[0];
+           });
+  }
+
   static bool isPlainMaxPool(PoolOp op) {
     return static_cast<int64_t>(op.getPoolMode()) == kPoolMax &&
            op->getNumResults() == 1 && op.getOutputs().size() == 1 &&

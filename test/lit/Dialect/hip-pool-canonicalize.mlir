@@ -325,4 +325,48 @@ module {
 
   // CHECK-LABEL: func.func @skipping_inner_kept
   // CHECK-COUNT-2: hip.pool
+
+  // KEEP: a 4x4 / 4 pool and a 2x2 / 2 pool would merge into an 8x8 window,
+  // which the small-window kernel of the two does not take.
+  // CHECK-LABEL: func.func @merged_window_too_large_kept
+  // CHECK: %[[P:.*]] = hip.pool
+  // CHECK-SAME: kernel_shape = [4, 4]
+  // CHECK: hip.pool(%{{.*}}) ins(%[[P]] :
+  // CHECK-SAME: kernel_shape = [2, 2]
+  func.func @merged_window_too_large_kept(%ctx: !hip.context, %x: tensor<1x4x64x64xf32>)
+      -> tensor<1x4x8x8xf32> {
+    %i0 = tensor.empty() : tensor<1x4x16x16xf32>
+    %p = hip.pool(%ctx) ins(%x : tensor<1x4x64x64xf32>) outs(%i0 : tensor<1x4x16x16xf32>)
+        {pool_mode = 1 : i64, kernel_shape = [4, 4], strides = [4, 4], pads = [0, 0, 0, 0],
+         dilations = [1, 1], ceil_mode = 0 : i64, storage_order = 0 : i64}
+        : tensor<1x4x16x16xf32>
+    %i1 = tensor.empty() : tensor<1x4x8x8xf32>
+    %y = hip.pool(%ctx) ins(%p : tensor<1x4x16x16xf32>) outs(%i1 : tensor<1x4x8x8xf32>)
+        {pool_mode = 1 : i64, kernel_shape = [2, 2], strides = [2, 2], pads = [0, 0, 0, 0],
+         dilations = [1, 1], ceil_mode = 0 : i64, storage_order = 0 : i64}
+        : tensor<1x4x8x8xf32>
+    return %y : tensor<1x4x8x8xf32>
+  }
+
+  // KEEP: a 2x2 / 2 pool and a 1x2 / (1, 2) pool would merge into a 2x4
+  // window, which is not square.
+  // CHECK-LABEL: func.func @merged_window_not_square_kept
+  // CHECK: %[[P:.*]] = hip.pool
+  // CHECK-SAME: kernel_shape = [2, 2]
+  // CHECK: hip.pool(%{{.*}}) ins(%[[P]] :
+  // CHECK-SAME: kernel_shape = [1, 2]
+  func.func @merged_window_not_square_kept(%ctx: !hip.context, %x: tensor<1x4x32x32xf32>)
+      -> tensor<1x4x16x8xf32> {
+    %i0 = tensor.empty() : tensor<1x4x16x16xf32>
+    %p = hip.pool(%ctx) ins(%x : tensor<1x4x32x32xf32>) outs(%i0 : tensor<1x4x16x16xf32>)
+        {pool_mode = 1 : i64, kernel_shape = [2, 2], strides = [2, 2], pads = [0, 0, 0, 0],
+         dilations = [1, 1], ceil_mode = 0 : i64, storage_order = 0 : i64}
+        : tensor<1x4x16x16xf32>
+    %i1 = tensor.empty() : tensor<1x4x16x8xf32>
+    %y = hip.pool(%ctx) ins(%p : tensor<1x4x16x16xf32>) outs(%i1 : tensor<1x4x16x8xf32>)
+        {pool_mode = 1 : i64, kernel_shape = [1, 2], strides = [1, 2], pads = [0, 0, 0, 0],
+         dilations = [1, 1], ceil_mode = 0 : i64, storage_order = 0 : i64}
+        : tensor<1x4x16x8xf32>
+    return %y : tensor<1x4x16x8xf32>
+  }
 }
