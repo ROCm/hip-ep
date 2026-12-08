@@ -246,6 +246,48 @@ int main() {
       mlir::hip::findNearestConvTune(gegProblem(96, 128, 64, 64, "true"), gegs);
   expect(!hit.has_value(), "gemm-elementwise-gemm transC is a different group");
 
+  const std::string gemv = gemmProblem("f32", 1, 4096, 9216, "true");
+  expect(mlir::hip::plainGemmDims(gemv, dimM, dimN, dimK) && dimM == 1 &&
+             dimN == 4096 && dimK == 9216,
+         "plain gemm problem string reports M, N, and K");
+  expect(!mlir::hip::plainGemmDims(exact, dimM, dimN, dimK) && dimM == 0 &&
+             dimN == 0 && dimK == 0,
+         "a conv is not a plain gemm");
+  expect(!mlir::hip::plainGemmDims(attnQuery, dimM, dimN, dimK),
+         "attention is not a plain gemm");
+  expect(!mlir::hip::plainGemmDims(gegQuery, dimM, dimN, dimK),
+         "gemm-elementwise-gemm is not a plain gemm");
+
+  const std::string gemvBase =
+      "gemm:mPerBlock=16,nPerBlock=32,kPerBlock=16,kpack=1,numCTAs=1,"
+      "numWaves=4,matrixInstrNonkdim=0,splitKFactor=4,numStages=3,wavesPerEU=0";
+  const std::vector<std::string> gemvTiles =
+      mlir::hip::gemvPerfConfigs(gemv, gemvBase);
+  expect(gemvTiles.size() == 3, "a one-row gemm gets three GEMV tiles");
+  expect(!gemvTiles.empty() &&
+             gemvTiles.front() ==
+                 "gemm:mPerBlock=1,nPerBlock=8,kPerBlock=256,kpack=1,"
+                 "numCTAs=1,numWaves=2,matrixInstrNonkdim=0,splitKFactor=1,"
+                 "numStages=2,wavesPerEU=0",
+         "a GEMV tile overrides only the tile, pipeline, wave, and split-K "
+         "fields of the base");
+  const std::vector<std::string> shortK = mlir::hip::gemvPerfConfigs(
+      gemmProblem("f32", 1, 4096, 128, "true"), gemvBase);
+  expect(shortK.size() == 2 &&
+             shortK.front().find("kPerBlock=128,") != std::string::npos,
+         "a GEMV tile longer than K is left out");
+  expect(mlir::hip::gemvPerfConfigs(gemmProblem("f32", 2, 4096, 9216, "true"),
+                                    gemvBase)
+             .empty(),
+         "a two-row gemm gets no GEMV tiles");
+  expect(mlir::hip::gemvPerfConfigs(exact, gemvBase).empty(),
+         "a conv gets no GEMV tiles");
+  expect(mlir::hip::gemvPerfConfigs(gemv, "gemm:v4:32,64,16,1,1,4,16,1,2,0,0")
+             .empty(),
+         "a positional base perfConfig gets no GEMV tiles");
+  expect(mlir::hip::gemvPerfConfigs(gemv, gemmFar).empty(),
+         "a base perfConfig without numWaves gets no GEMV tiles");
+
   namespace fbs = hipdnn_ep::rocmlir_autotune::fbs;
   flatbuffers::FlatBufferBuilder builder;
   auto tileOff = builder.CreateString(tile32);

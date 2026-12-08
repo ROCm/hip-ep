@@ -100,7 +100,12 @@ Options use MLIR's pipeline-option syntax:
 
 `hip-rocmlir-compiler` defaults to quick autotune: it enumerates the rocMLIR
 quick space, compiles every applicable candidate, benchmarks them on the
-current HIP device, and embeds the fastest binary. The ONNX Runtime provider
+current HIP device, and embeds the fastest binary. A plain gemm with one
+output row, such as a fully connected layer at batch 1, also benchmarks a few
+one-row, narrow-N, long-K tiles without split-K (`gemvPerfConfigs` in
+`tools/problem-cache/nearest_conv_tune.h`): such a gemm only streams its
+weights, and without matrix instructions the rocMLIR spaces have no K tile
+long enough for it to reach the memory bandwidth. The ONNX Runtime provider
 does the same whenever `HIPDNN_EP_ROCMLIR` is on. Both honor
 `HIP_ROCMLIR_SKIP_BENCHMARKING`: unset or `0` benchmarks. A present empty
 value skips, and so does any other value, keeping rocMLIR's default perfConfig.

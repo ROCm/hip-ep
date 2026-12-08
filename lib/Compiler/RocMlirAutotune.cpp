@@ -1086,13 +1086,25 @@ bool RocMlirAutotuner::Impl::autotuneKernel(ModuleOp module,
     return false;
   }
 
-  const unsigned numConfigs = space->tuningRange.size();
-  std::vector<CompiledCandidate> candidates(numConfigs);
+  std::vector<CompiledCandidate> candidates(space->tuningRange.size());
   for (auto [index, tuningAttr] : llvm::enumerate(space->tuningRange)) {
     llvm::SmallString<1024> perfConfig;
     tuningAttr.getPerfConfigStr(perfConfig);
     candidates[index].perfConfig = perfConfig.str().str();
   }
+  // Without matrix instructions, the tuning spaces have no K tile long enough
+  // for a one-row gemm to reach the memory bandwidth; such a gemm also
+  // benchmarks a few GEMV tiles.
+  for (std::string &perfConfig :
+       gemvPerfConfigs(std::string_view(problem.data(), problem.size()),
+                       candidates.front().perfConfig)) {
+    if (llvm::any_of(candidates, [&](const CompiledCandidate &candidate) {
+          return candidate.perfConfig == perfConfig;
+        }))
+      continue;
+    candidates.emplace_back().perfConfig = std::move(perfConfig);
+  }
+  const unsigned numConfigs = static_cast<unsigned>(candidates.size());
 
   // The fallback path (deferCacheHits == false) compiles this kernel on its
   // own. The normal path queues every candidate and returns; one pool compiles
