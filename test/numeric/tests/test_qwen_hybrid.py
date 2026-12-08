@@ -34,8 +34,8 @@ def hybrid_sessions(request, tmp_path_factory):
     root = tmp_path_factory.mktemp("qwen_hybrid")
     sessions = {}
 
-    def create(kind, shapes, outputs, *, node_inputs=None, **attrs):
-        key = json.dumps([kind, shapes, outputs, node_inputs, attrs], sort_keys=True)
+    def create(kind, shapes, outputs, *, node_inputs=None, domain="com.microsoft", **attrs):
+        key = json.dumps([kind, shapes, outputs, node_inputs, domain, attrs], sort_keys=True)
         if key not in sessions:
             infos = [
                 helper.make_tensor_value_info(name, dtype, shape)
@@ -52,7 +52,7 @@ def hybrid_sessions(request, tmp_path_factory):
                             kind,
                             list(shapes) if node_inputs is None else node_inputs,
                             list(outputs),
-                            domain="com.microsoft",
+                            domain=domain,
                             **attrs,
                         )
                     ],
@@ -63,6 +63,7 @@ def hybrid_sessions(request, tmp_path_factory):
                 opset_imports=[
                     helper.make_opsetid("", 21),
                     helper.make_opsetid("com.microsoft", 1),
+                    helper.make_opsetid("com.amd", 1),
                 ],
             )
             model.ir_version = 10
@@ -132,7 +133,11 @@ def run_bound(session, device, inputs, expected, alias=False, invalid=False):
             session.run_with_iobinding(binding)
         for name, tensor in tensors.items():
             np.testing.assert_array_equal(tensor.numpy(), inputs[name])
-        assert np.isnan(outputs["output"].numpy()).all()
+        for name, output in outputs.items():
+            if name == "present" and alias:
+                np.testing.assert_array_equal(output.numpy(), inputs["past"])
+            else:
+                assert np.isnan(output.numpy()).all()
     else:
         session.run_with_iobinding(binding)
         for name, data in expected.items():
@@ -144,6 +149,85 @@ def run_bound(session, device, inputs, expected, alias=False, invalid=False):
         if not alias and "past" in inputs:
             np.testing.assert_array_equal(tensors["past"].numpy(), inputs["past"])
     return {name: tensor.numpy() for name, tensor in outputs.items()}
+
+
+@pytest.mark.parametrize("kept", [1, 3, 7])
+@pytest.mark.parametrize("alias,destination_extra", [(False, 0), (False, 23), (True, 0)])
+def test_gated_delta_state_replay(hybrid_sessions, kept, alias, destination_extra):
+    rng = np.random.default_rng(413)
+    heads, key_heads, capacity = 4, 2, 7
+    width = 128
+    offset = 19
+    state_count = heads * width * width
+    total = state_count + 2 * offset
+    decay_offset = 13
+    key_offset = decay_offset + capacity * heads
+    delta_offset = key_offset + capacity * key_heads * width
+    capsule = rng.normal(
+        0, 0.1, delta_offset + capacity * heads * width + 11
+    ).astype(np.float32)
+    capsule[decay_offset:key_offset] = rng.uniform(
+        0.8, 1, capacity * heads
+    ).astype(np.float32)
+    past = rng.normal(0, 0.2, total).astype(np.float32)
+    destination = past.copy() if alias else rng.normal(
+        0, 0.2, total + destination_extra
+    ).astype(np.float32)
+    expected = destination.copy()
+    state = past[offset:offset + state_count].reshape(heads, width, width).copy()
+    decay = capsule[decay_offset:key_offset].reshape(capacity, heads)
+    key = capsule[key_offset:delta_offset].reshape(capacity, key_heads, width)
+    delta = capsule[delta_offset:delta_offset + capacity * heads * width].reshape(
+        capacity, heads, width
+    )
+    for token in range(kept):
+        state *= decay[token, :, None, None]
+        state += delta[token, :, :, None] * np.repeat(
+            key[token], heads // key_heads, axis=0
+        )[:, None, :]
+    expected[offset:offset + state_count] = state.ravel()
+    metadata = np.array([
+        offset, offset, decay_offset, key_offset, delta_offset,
+        heads, width, width, key_heads, capacity, kept,
+    ], dtype=np.int64)
+    shapes = {
+        "past": (TensorProto.FLOAT, [total]),
+        "capsule": (TensorProto.FLOAT, [len(capsule)]),
+        "destination": (TensorProto.FLOAT, [len(destination)]),
+        "metadata": (TensorProto.INT64, [11]),
+    }
+    session, device = hybrid_sessions(
+        "GatedDeltaNetStateReplay", shapes, {"present": shapes["destination"]},
+        domain="com.amd",
+    )
+    run_bound(session, device, {
+        "past": past, "capsule": capsule, "destination": destination,
+        "metadata": metadata,
+    }, {"present": expected}, alias=alias)
+
+
+@pytest.mark.parametrize("index,value,alias", [
+    (0, -1, False), (2, 100000, False), (5, 0, False),
+    (8, 3, False), (10, 8, False), (1, 1, True),
+])
+def test_gated_delta_state_replay_invalid(hybrid_sessions, index, value, alias):
+    size = 4 * 128 * 128 + 1
+    shapes = {
+        "past": (TensorProto.FLOAT, [size]),
+        "capsule": (TensorProto.FLOAT, [size]),
+        "destination": (TensorProto.FLOAT, [size]),
+        "metadata": (TensorProto.INT64, [11]),
+    }
+    metadata = np.array([0, 0, 0, 28, 1820, 4, 128, 128, 2, 7, 3], dtype=np.int64)
+    metadata[index] = value
+    session, device = hybrid_sessions(
+        "GatedDeltaNetStateReplay", shapes, {"present": shapes["past"]},
+        domain="com.amd",
+    )
+    run_bound(session, device, {
+        "past": np.zeros(size, np.float32), "capsule": np.zeros(size, np.float32),
+        "destination": np.zeros(size, np.float32), "metadata": metadata,
+    }, {"present": np.zeros(size, np.float32)}, invalid=True, alias=alias)
 
 
 @pytest.mark.parametrize("alias", [False, True])
@@ -310,7 +394,9 @@ def run_capture(session, device, inputs, output_shapes, *, alias=False, invalid=
 
 
 @pytest.mark.parametrize("dtype", [np.float16, np.float32])
-@pytest.mark.parametrize("alias,lengths", [(False, [3, 0, 5]), (True, [65, 1])])
+@pytest.mark.parametrize(
+    "alias,lengths", [(False, [3, 0, 5]), (True, [65, 1]), (True, [65])]
+)
 def test_gated_delta_packed_qkv(hybrid_sessions, dtype, alias, lengths):
     activation = helper.np_dtype_to_tensor_dtype(np.dtype(dtype))
     f32, i32 = TensorProto.FLOAT, TensorProto.INT32
@@ -501,7 +587,8 @@ def test_convolution_compact_prefixes(hybrid_sessions, dtype, alias, capacity):
 @pytest.mark.parametrize("dtype", [np.float16, np.float32])
 @pytest.mark.parametrize("alias", [False, True])
 @pytest.mark.parametrize("capacity", [1, 7])
-def test_gated_delta_compact_prefixes(hybrid_sessions, dtype, alias, capacity):
+@pytest.mark.parametrize("lengths", [[8, 0, 11], [65]])
+def test_gated_delta_compact_prefixes(hybrid_sessions, dtype, alias, capacity, lengths):
     activation = helper.np_dtype_to_tensor_dtype(np.dtype(dtype))
     f32, i32 = TensorProto.FLOAT, TensorProto.INT32
     heads, key_heads, width = 48, 16, 128
@@ -537,7 +624,6 @@ def test_gated_delta_compact_prefixes(hybrid_sessions, dtype, alias, capacity):
         state_update_capacity=capacity,
     )
     rng = np.random.default_rng(5012)
-    lengths = [8, 0, 11]
     batch, tokens = len(lengths), sum(lengths)
     inputs = {
         "query": rng.normal(0, 0.3, (tokens, key_heads, width)).astype(dtype),
@@ -550,6 +636,9 @@ def test_gated_delta_compact_prefixes(hybrid_sessions, dtype, alias, capacity):
         "a_log": rng.normal(-2, 0.5, heads).astype(np.float32),
         "dt_bias": rng.normal(0, 0.5, heads).astype(np.float32),
     }
+    # A gate that underflows to zero must not affect later in-chunk decays.
+    if batch == 1:
+        inputs["decay"][5, ::4] = 1e6
     expected = delta_reference(inputs)
     baseline = run_bound(base_session, device, inputs, expected)
     controlled = dict(
@@ -560,7 +649,14 @@ def test_gated_delta_compact_prefixes(hybrid_sessions, dtype, alias, capacity):
     outputs = dict(expected, updates=np.empty((batch, capsule_width), np.float32))
     captured = run_capture(session, device, controlled, outputs, alias=alias)
     for name in baseline:
-        np.testing.assert_array_equal(captured[name], baseline[name])
+        if batch == 1 and dtype == np.float16:
+            # Prefill may use WMMA; active capture still uses the recurrence.
+            tolerance = 0.002 if name == "output" else 0.00002
+            np.testing.assert_allclose(
+                captured[name], expected[name], atol=tolerance, rtol=tolerance
+            )
+        else:
+            np.testing.assert_array_equal(captured[name], baseline[name])
     decay_end = capacity * heads
     key_end = decay_end + capacity * key_heads * width
     decays = captured["updates"][:, :decay_end].reshape(batch, capacity, heads)
@@ -592,11 +688,15 @@ def test_gated_delta_compact_prefixes(hybrid_sessions, dtype, alias, capacity):
         actual = run_bound(base_session, device, prefix, reference)
         np.testing.assert_array_equal(replayed, actual["present"])
     inactive = run_capture(
-        session, device, dict(controlled, active=np.array([0], np.int32)), outputs
+        session,
+        device,
+        dict(controlled, active=np.array([0], np.int32)),
+        outputs,
+        alias=alias,
     )
     np.testing.assert_array_equal(inactive["updates"], 0)
     for name in baseline:
-        np.testing.assert_array_equal(inactive[name], captured[name])
+        np.testing.assert_array_equal(inactive[name], baseline[name])
     high = run_capture(
         session,
         device,
@@ -625,11 +725,17 @@ def test_gated_delta_compact_prefixes(hybrid_sessions, dtype, alias, capacity):
                     :count
                 ],
             )
+    invalid_cu = (
+        np.array([1, tokens], np.int32)
+        if batch == 1
+        else np.array([0, 8, 7, tokens], np.int32)
+    )
     for bad in (
         dict(controlled, counts=controlled["counts"][:-1]),
         dict(controlled, active=np.array([1, 0], np.int32)),
         dict(controlled, key=controlled["key"][:-1]),
-        dict(controlled, cu=np.array([0, 8, 7, tokens], np.int32)),
+        dict(controlled, cu=invalid_cu),
+        dict(controlled, active=np.array([0], np.int32), cu=invalid_cu),
     ):
         run_capture(session, device, bad, outputs, alias=alias, invalid=True)
     run_capture(session, device, controlled, outputs, alias=alias)

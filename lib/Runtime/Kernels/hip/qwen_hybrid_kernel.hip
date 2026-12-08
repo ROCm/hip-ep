@@ -10,7 +10,19 @@
 
 #include <climits>
 #include <cmath>
+#include <cstdlib>
 #include <type_traits>
+
+namespace hipdnn {
+
+hipError_t TryLaunchPagedChunkedGdn(
+    hipStream_t stream, const void *query, const void *key, const void *value,
+    const float *decay, const float *beta, const float *past, const float *aLog,
+    const float *dtBias, void *output, float *present, int tokens, int keyHeads,
+    int valueHeads, bool packed, float scale, const int *error,
+    const int32_t *captureActive, float *updates, int capacity, bool &launched);
+
+} // namespace hipdnn
 
 namespace {
 
@@ -84,9 +96,12 @@ __global__ void GatedDelta(
     const float *past, const float *a_log, const float *dt_bias,
     T *output, float *present, int key_heads, int value_heads, bool packed_qkv,
     float scale, const int *error, const int32_t *capture_count,
-    const int32_t *active, float *updates, int capacity) {
+    const int32_t *active, float *updates, int capacity, bool only_capture) {
   if (*error)
     return;
+  if constexpr (Capture)
+    if (only_capture && !*active)
+      return;
   const int lane = threadIdx.x % warpSize;
   const int row = blockIdx.x * (kThreads / warpSize) + threadIdx.x / warpSize;
   if (row >= 128)
@@ -181,6 +196,151 @@ __global__ void GatedDelta(
     present[state_base + d] = state[i];
 }
 
+// Wave32 variant: each wave owns 8 state rows, 4 lanes per row with a
+// 32-wide key slice per lane, so per-token reductions need 2 shuffles.
+constexpr int kRowsThreads = 128;
+constexpr int kRowsPerWave = 8;
+constexpr int kSlice = 32;
+
+__device__ __forceinline__ float QuadSum(float value) {
+  value += __shfl_xor(value, 1);
+  value += __shfl_xor(value, 2);
+  return value;
+}
+
+template <typename T, bool Capture = false>
+__global__ void __launch_bounds__(kRowsThreads) GatedDeltaRows(
+    const T *query, const T *key, const T *value,
+    const int32_t *cu, const float *decay, const float *beta,
+    const float *past, const float *a_log, const float *dt_bias,
+    T *output, float *present, int key_heads, int value_heads, bool packed_qkv,
+    float scale, const int *error, const int32_t *capture_count,
+    const int32_t *active, float *updates, int capacity, bool only_capture) {
+  if (*error)
+    return;
+  if constexpr (Capture)
+    if (only_capture && !*active)
+      return;
+  const int lane = threadIdx.x % 32;
+  const int wave = threadIdx.x / 32;
+  const int slice = lane % 4;
+  const int row =
+      (blockIdx.x * (kRowsThreads / 32) + wave) * kRowsPerWave + lane / 4;
+  const int h = blockIdx.y, b = blockIdx.z;
+  const int kh = h / (value_heads / key_heads);
+  const bool key_owner = row == 0 && h % (value_heads / key_heads) == 0;
+  const int d0 = slice * kSlice;
+  int captured = 0;
+  float *update_decay = nullptr, *update_key = nullptr, *update_delta = nullptr;
+  if constexpr (Capture) {
+    const int64_t row_width =
+        static_cast<int64_t>(capacity) * (value_heads + key_heads * 128 + value_heads * 128);
+    update_decay = updates + b * row_width;
+    update_key = update_decay + capacity * value_heads;
+    update_delta = update_key + capacity * key_heads * 128;
+    if (*active) {
+      captured = CaptureCount(capture_count, b, capacity, cu[b + 1] - cu[b]);
+    } else {
+      for (int t = 0; t < capacity; ++t) {
+        if (row == 0 && slice == 0)
+          update_decay[t * value_heads + h] = 0;
+        if (key_owner)
+          for (int j = 0; j < kSlice; ++j)
+            update_key[(t * key_heads + kh) * 128 + d0 + j] = 0;
+        if (slice == 0)
+          update_delta[(t * value_heads + h) * 128 + row] = 0;
+      }
+    }
+  }
+  const int64_t state_base =
+      ((static_cast<int64_t>(b) * value_heads + h) * 128 + row) * 128 + d0;
+  float state[kSlice];
+#pragma unroll
+  for (int j = 0; j < kSlice; ++j)
+    state[j] = past[state_base + j];
+  const float decay_scale = expf(a_log[h]);
+  const float bias = dt_bias[h];
+  for (int t = cu[b]; t < cu[b + 1]; ++t) {
+    const int64_t qbase = (static_cast<int64_t>(t) *
+                           (packed_qkv ? 2 * key_heads + value_heads : key_heads) +
+                           kh) * 128 + d0;
+    const int64_t kbase = qbase + (packed_qkv ? key_heads * 128 : 0);
+    const int64_t output_base =
+        (static_cast<int64_t>(t) * value_heads + h) * 128;
+    const int64_t vbase = packed_qkv
+                              ? static_cast<int64_t>(t) *
+                                        (2 * key_heads + value_heads) * 128 +
+                                    (2 * key_heads + h) * 128
+                              : output_base;
+    const int64_t gate_index = static_cast<int64_t>(t) * value_heads + h;
+    const float v = static_cast<float>(value[vbase + row]);
+    const float z = decay[gate_index] + bias;
+    const float g = beta[gate_index];
+    float q[kSlice], k[kSlice], qnorm = 0, knorm = 0;
+#pragma unroll
+    for (int j = 0; j < kSlice; ++j) {
+      q[j] = static_cast<float>(query[qbase + j]);
+      k[j] = static_cast<float>(key[kbase + j]);
+      qnorm += q[j] * q[j];
+      knorm += k[j] * k[j];
+    }
+    qnorm = rsqrtf(QuadSum(qnorm) + 1e-12f);
+    knorm = rsqrtf(QuadSum(knorm) + 1e-12f);
+    const float softplus = fmaxf(z, 0.0f) + log1pf(expf(-fabsf(z)));
+    const float factor = expf(-decay_scale * softplus);
+    float retrieved = 0;
+#pragma unroll
+    for (int j = 0; j < kSlice; ++j) {
+      q[j] *= qnorm;
+      k[j] *= knorm;
+      state[j] *= factor;
+      retrieved += state[j] * k[j];
+    }
+    retrieved = QuadSum(retrieved);
+    const float delta = (v - retrieved) / (1.0f + expf(-g));
+    if constexpr (Capture) {
+      const int step = t - cu[b];
+      if (step < captured) {
+        if (row == 0 && slice == 0)
+          update_decay[step * value_heads + h] = factor;
+        if (key_owner)
+          for (int j = 0; j < kSlice; ++j)
+            update_key[(step * key_heads + kh) * 128 + d0 + j] = k[j];
+        if (slice == 0)
+          update_delta[(step * value_heads + h) * 128 + row] = delta;
+      }
+    }
+    float result = 0;
+#pragma unroll
+    for (int j = 0; j < kSlice; ++j) {
+      state[j] += k[j] * delta;
+      result += state[j] * q[j];
+    }
+    result = QuadSum(result);
+    if (slice == 0)
+      output[output_base + row] = static_cast<T>(result * scale);
+  }
+#pragma unroll
+  for (int j = 0; j < kSlice; ++j)
+    present[state_base + j] = state[j];
+}
+
+bool GatedDeltaRowsEnabled() {
+  static const bool enabled = [] {
+    const char *value = std::getenv("HIPDNN_EP_EXPERIMENTAL_GDN_ROWS");
+    return value && value[0] == '1' && value[1] == '\0';
+  }();
+  return enabled;
+}
+
+bool GatedDeltaChunkedEnabled() {
+  static const bool enabled = [] {
+    const char *value = std::getenv("HIPDNN_EP_EXPERIMENTAL_GDN_CHUNKED");
+    return value && value[0] == '1' && value[1] == '\0';
+  }();
+  return enabled;
+}
+
 template <typename T>
 __global__ void GatedNorm(const T *input, const T *weight,
                           const T *gate, T *output, float epsilon,
@@ -251,7 +411,92 @@ int ValidatePacked(void *stream, const int32_t *cu, int64_t tokens,
   return hipdnn_device_execution_status(hipGetLastError());
 }
 
+__global__ void ValidateReplay(const int64_t *m, int64_t source_count,
+                                int64_t capsule_count, int64_t output_count,
+                                const float *source, const float *capsule,
+                                const float *output,
+                                int *error) {
+  if (*error)
+    return;
+  const int64_t heads = m[5], width = m[6], key_width = m[7], key_heads = m[8];
+  const int64_t capacity = m[9], kept = m[10];
+  if (heads <= 0 || heads > 65535 || key_heads <= 0 || key_heads > heads ||
+      heads % key_heads || width != 128 || key_width != 128 ||
+      capacity <= 0 || capacity > 7 || kept <= 0 || kept > capacity) {
+    *error = 1;
+    return;
+  }
+  const int64_t state = heads * width * key_width;
+  const int64_t offsets[] = {m[0], m[1], m[2], m[3], m[4]};
+  const int64_t extents[] = {state, state, capacity * heads,
+                             capacity * key_heads * key_width,
+                             capacity * heads * width};
+  const int64_t sizes[] = {source_count, output_count, capsule_count,
+                           capsule_count, capsule_count};
+  for (int i = 0; i < 5; ++i) {
+    if (offsets[i] < 0 || offsets[i] > sizes[i] ||
+        extents[i] > sizes[i] - offsets[i]) {
+      *error = 1;
+      return;
+    }
+  }
+  if ((source == output && m[0] != m[1]) || capsule == output)
+    *error = 1;
+}
+
+__global__ void ReplayGatedDelta(const float *source, const float *capsule,
+                                 const float *destination, float *output,
+                                 int64_t output_count, const int64_t *m,
+                                 const int *error) {
+  if (*error)
+    return;
+  const int64_t out = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (out >= output_count)
+    return;
+  const int64_t heads = m[5], width = m[6], key_width = m[7], key_heads = m[8];
+  const int64_t index = out - m[1];
+  if (index < 0 || index >= heads * width * key_width) {
+    if (destination != output)
+      output[out] = destination[out];
+    return;
+  }
+  const int64_t head = index / (width * key_width);
+  const int64_t row = index / key_width % width, column = index % key_width;
+  const int64_t key_head = head * key_heads / heads;
+  float state = source[m[0] + index];
+  for (int64_t t = 0; t < m[10]; ++t) {
+    state *= capsule[m[2] + t * heads + head];
+    state = fmaf(capsule[m[3] + (t * key_heads + key_head) * key_width + column],
+                 capsule[m[4] + (t * heads + head) * width + row], state);
+  }
+  output[out] = state;
+}
+
 } // namespace
+
+extern "C" HIP_KERNEL_API int hip_gated_delta_net_state_replay(
+    void *stream, const float *source, const float *capsule,
+    const float *destination, float *output,
+    const int64_t *metadata, int64_t source_count, int64_t capsule_count,
+    int64_t output_count, void *error_flag) {
+  if (!stream || !source || !capsule || !destination || !output || !metadata || !error_flag ||
+      source_count <= 0 || capsule_count <= 0 || output_count <= 0 ||
+      output_count > INT32_MAX)
+    return hipErrorInvalidValue;
+  auto hip_stream = static_cast<hipStream_t>(stream);
+  auto *error = static_cast<int *>(error_flag);
+  (void)hipGetLastError();
+  hipLaunchKernelGGL(ValidateReplay, dim3(1), dim3(1), 0, hip_stream,
+                     metadata, source_count, capsule_count, output_count,
+                     source, capsule, output, error);
+  auto status = hipGetLastError();
+  if (status != hipSuccess)
+    return hipdnn_device_execution_status(status);
+  hipLaunchKernelGGL(ReplayGatedDelta, dim3((output_count + 255) / 256),
+                     dim3(256), 0, hip_stream, source, capsule, destination,
+                     output, output_count, metadata, error);
+  return hipdnn_device_execution_status(hipGetLastError());
+}
 
 template <bool Capture>
 int RunCausalConv(
@@ -325,8 +570,39 @@ int RunGatedDelta(
     return status;
   if (wave_size != 32 && wave_size != 64)
     return hipErrorInvalidValue;
+  bool chunked = false;
+  if (wave_size == 32 && batch == 1 && input_dtype == HIP_DTYPE_FLOAT16 &&
+      GatedDeltaChunkedEnabled()) {
+    // After ValidatePacked, a single sequence spans [0, tokens). Capture
+    // activation is device-side: the chunked and recurrent launches use
+    // complementary predicates so replay retains the same exact transitions.
+    status = hipdnn::TryLaunchPagedChunkedGdn(
+        static_cast<hipStream_t>(stream), query, key, value, decay, beta, past,
+        a_log, dt_bias, output, present, static_cast<int>(tokens),
+        static_cast<int>(key_heads), static_cast<int>(value_heads),
+        packed_qkv != 0, scale, static_cast<const int *>(error_flag), active,
+        updates, static_cast<int>(capacity), chunked);
+    if (status != hipSuccess || (chunked && !Capture))
+      return hipdnn_device_execution_status(status);
+  }
   const auto launch = [&](auto *type) {
     using T = std::remove_pointer_t<decltype(type)>;
+    if (wave_size == 32 && GatedDeltaRowsEnabled()) {
+      hipLaunchKernelGGL((GatedDeltaRows<T, Capture>),
+                       dim3(128 / (kRowsThreads / 32 * kRowsPerWave), value_heads, batch),
+                       dim3(kRowsThreads), 0, static_cast<hipStream_t>(stream),
+                       static_cast<const T *>(query),
+                       static_cast<const T *>(key),
+                       static_cast<const T *>(value), cumulative, decay,
+                       beta, past, a_log, dt_bias,
+                       static_cast<T *>(output), present,
+                       static_cast<int>(key_heads), static_cast<int>(value_heads),
+                       packed_qkv != 0,
+                       scale, static_cast<const int *>(error_flag),
+                       capture_count, active, updates, static_cast<int>(capacity),
+                       chunked);
+      return;
+    }
     hipLaunchKernelGGL((GatedDelta<T, Capture>),
                      dim3(128 / (kThreads / wave_size), value_heads, batch),
                      dim3(kThreads), 0, static_cast<hipStream_t>(stream),
@@ -338,7 +614,8 @@ int RunGatedDelta(
                      static_cast<int>(key_heads), static_cast<int>(value_heads),
                      packed_qkv != 0,
                      scale, static_cast<const int *>(error_flag),
-                     capture_count, active, updates, static_cast<int>(capacity));
+                     capture_count, active, updates, static_cast<int>(capacity),
+                     chunked);
   };
   if (input_dtype == HIP_DTYPE_FLOAT32)
     launch(static_cast<float *>(nullptr));

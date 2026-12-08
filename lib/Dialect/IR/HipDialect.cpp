@@ -3793,6 +3793,15 @@ MutableOperandRange VarlenGatedDeltaNetUpdatesOp::getDpsInitsMutable() {
   return MutableOperandRange(*this, 12, 3);
 }
 
+MutableOperandRange GatedDeltaNetStateReplayOp::getDpsInitsMutable() {
+  return MutableOperandRange(*this, 5, 1);
+}
+
+void GatedDeltaNetStateReplayOp::getEffects(
+    SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>> &effects) {
+  emitDpsMemoryEffects(getDpsInputOperands(), getDpsInitsMutable(), effects);
+}
+
 void VarlenGatedDeltaNetUpdatesOp::getEffects(
     SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>>
         &effects) {

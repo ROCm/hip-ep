@@ -52,7 +52,24 @@ With that path enabled, `HIPDNN_EP_PAGED_WMMA_LAYOUT=16x2` experimentally
 shares each key/value tile across two query heads in the same KV-head group.
 The default is `16x1`; a group with an odd number of query heads uses that
 default even when `16x2` is requested. Other layout values are rejected before
-the cache is modified. This setting does not affect decode or scalar fallback.
+the cache is modified. This setting does not affect scalar fallback.
+
+`HIPDNN_EP_EXPERIMENTAL_PAGED_DECODE_WMMA=1` separately enables the same
+matrix-core computation for 1-8 query tokens with the same FP16, gfx1151,
+single-request and alignment requirements. It partitions the KV context into
+32 workgroups per query tile/head group and merges FP32 online-softmax partials.
+The existing `16x1`/`16x2` layout setting also applies to this path. Scratch is
+`tokens * heads * 32 * 258 * sizeof(float)` bytes, using the existing bounded
+per-session attention allocation. Both flags default off.
+
+`com.amd:GatedDeltaNetStateReplay` replays 1-7 retained FP32 compact recurrent
+updates for head/key width 128. Its flat source, capsule and destination inputs
+use an int64 metadata vector of length 11; the output has the destination shape.
+GPU validation checks geometry and all offsets before mutation. Destination
+elements outside the replayed state are preserved, including for separate
+source/destination allocations; in-place replay at equal source/destination
+offsets is supported. A shifted source/output alias or capsule/output alias is
+rejected before writing.
 
 Single-request INT8-cache validation uses a 128-byte shared bitmap when the
 cache contains at most 1,024 physical pages. It checks the same sequence bounds,

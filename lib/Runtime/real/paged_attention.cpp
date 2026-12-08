@@ -438,12 +438,26 @@ int wrap_paged_attention_separate(
                  "Q/K/V and caller-bound cache aliases\n");
     return RecordFailure(stream, error);
   }
+  void *decode_scratch = nullptr;
+  const char *decode_wmma = std::getenv("HIPDNN_EP_EXPERIMENTAL_PAGED_DECODE_WMMA");
+  if (decode_wmma && std::string(decode_wmma) == "1" &&
+      input_dtype == HIP_DTYPE_FLOAT16 && batch == 1 &&
+      tokens > 0 && tokens <= 8 && heads > 0 && heads <= 65535) {
+    const size_t bytes = static_cast<size_t>(tokens) * heads *
+                         HIP_PAGED_DECODE_SPLITS * HIP_PAGED_DECODE_PARTIAL_WIDTH * sizeof(float);
+    decode_scratch = hipdnn_ep_state_ensure_paged_attention_scratch(state, bytes);
+    if (!decode_scratch) {
+      std::fprintf(stderr, "HIP paged decode WMMA scratch allocation failed\n");
+      return RecordFailure(stream, error);
+    }
+  }
   int status = hip_paged_attention_separate(
       stream, query, key, value, past_key, past_value,
       static_cast<const int32_t *>(cumulative),
       static_cast<const int32_t *>(past_lengths),
       static_cast<const int32_t *>(table), output, tokens, batch, table_columns,
-      key_blocks, key_page_size, heads, kv_heads, scale, error, input_dtype);
+      key_blocks, key_page_size, heads, kv_heads, scale, error, input_dtype,
+      decode_scratch);
   hipdnn_ep_state_record_execution_status(state, status);
   if (status != 0) {
     std::fprintf(stderr, "HIP separate PagedAttention failed: %d\n", status);

@@ -2738,7 +2738,7 @@ gqa_flash_decode_wmma_kernel(
 // Block: D threads. Each thread reduces one element of the d-dimension.
 //===----------------------------------------------------------------------===//
 
-template <int D>
+template <int D, bool CHECK_ERROR = false>
 __global__ void __launch_bounds__(D)
 gqa_flash_decode_reduce_kernel(
     const float* __restrict__ partials,    // [B, H, K_SPLITS, D+2]
@@ -2747,7 +2747,9 @@ gqa_flash_decode_reduce_kernel(
     const __half* __restrict__ head_sink,  // [num_heads] or null
     int num_heads,
     int use_smooth_softmax,
-    int K_SPLITS) {  // runtime split-K count (was a template param)
+    int K_SPLITS, const int* error = nullptr) {
+  if constexpr (CHECK_ERROR)
+    if (*error) return;
   const int linear = __builtin_amdgcn_readfirstlane(blockIdx.x);
   const int batch  = __builtin_amdgcn_readfirstlane(linear / H);
   const int head_q = __builtin_amdgcn_readfirstlane(linear % H);
@@ -4433,7 +4435,7 @@ gqa_flash_prefill_v6x_kernel(
 // softmax itself and keeps P^T in registers for O^T = V^T P^T over its own D
 // rows. K and V tiles are staged once per block for all HB heads.
 // ---------------------------------------------------------------------
-template <int BKV, int ND, int HB, int D = 256, bool PAGED = false>
+template <int BKV, int ND, int HB, int D = 256, bool PAGED = false, bool SPLIT = false>
 __global__ void __launch_bounds__(32 * ND * HB)
 gqa_flash_prefill_v8x_kernel(
     const _Float16* __restrict__ Q,       // [B, sq, Hq, D]
@@ -4445,7 +4447,7 @@ gqa_flash_prefill_v8x_kernel(
     const _Float16* __restrict__ head_sink,  // [num_heads] or null
     int num_heads, int smooth_softmax,
     const int32_t* paged_past, const int32_t* paged_table,
-    int page_size, const int* paged_error)
+    int page_size, const int* paged_error, float* split_scratch = nullptr)
 {
     if constexpr (PAGED) {
         if (*paged_error) return;
@@ -4513,6 +4515,10 @@ gqa_flash_prefill_v8x_kernel(
     const int kv_max    = (skv - 1 < past_len + q_start + ROWS - 1)
                               ? (skv - 1) : (past_len + q_start + ROWS - 1);
     const int num_tiles = kv_max / BKV + 1;
+    constexpr int splits = HIP_PAGED_DECODE_SPLITS;
+    const int tiles_per_split = (num_tiles + splits - 1) / splits;
+    const int first_tile = SPLIT ? static_cast<int>(blockIdx.y) * tiles_per_split : 0;
+    const int last_tile = SPLIT ? min(first_tile + tiles_per_split, num_tiles) : num_tiles;
 
     // K/V staging (KvStage) as in v6x (kGqaSplitKv: the next tile's K in
     // flight through the scores, its V through the softmax and the value
@@ -4608,17 +4614,17 @@ gqa_flash_prefill_v8x_kernel(
     const _Float16* K_frag_base = &K_lds[wmma_lane * K_STR + dt0 * 16];
     const _Float16* V_frag_base = &V_lds[(dt0 * 16 + wmma_lane) * VT_STR];
     Chunks pf, pv;
-    load_k(pf, 0);
-    load_v(pv, 0);
-    commit_k(pf, 0);
-    commit_v(pv, 0);
+    load_k(pf, first_tile * BKV);
+    load_v(pv, first_tile * BKV);
+    commit_k(pf, first_tile * BKV);
+    commit_v(pv, first_tile * BKV);
     __syncthreads();
-    if (num_tiles > 1) {
-        load_k(pf, BKV);
-        if constexpr (!kGqaSplitKv) load_v(pv, BKV);
+    if (first_tile + 1 < last_tile) {
+        load_k(pf, (first_tile + 1) * BKV);
+        if constexpr (!kGqaSplitKv) load_v(pv, (first_tile + 1) * BKV);
     }
 
-    for (int t = 0; t < num_tiles; ++t) {
+    for (int t = first_tile; t < last_tile; ++t) {
         const int kv0 = t * BKV;
 
         float8_t S_reg[S_TILES_J];
@@ -4647,7 +4653,7 @@ gqa_flash_prefill_v8x_kernel(
         }
         __syncthreads();
         if constexpr (kGqaSplitKv) {
-            if (t + 1 < num_tiles) {
+            if (t + 1 < last_tile) {
                 commit_k(pf, kv0 + BKV);
                 load_v(pf, kv0 + BKV);
             }
@@ -4687,7 +4693,8 @@ gqa_flash_prefill_v8x_kernel(
             for (int e = 0; e < kAcc; ++e) rmax = fmaxf(rmax, S_reg[sj][e]);
         rmax = fmaxf(rmax, v6_swap_halves(rmax));
         const float m_new = fmaxf(m_reg, rmax * c);
-        const float corr  = __builtin_amdgcn_exp2f(m_reg - m_new);
+        const float corr = SPLIT && m_new == -INFINITY
+                               ? 0.0f : __builtin_amdgcn_exp2f(m_reg - m_new);
         float rsum = 0.0f;
         #pragma unroll
         for (int sj = 0; sj < S_TILES_J; ++sj) {
@@ -4695,7 +4702,9 @@ gqa_flash_prefill_v8x_kernel(
             _Float16 own_low[kAcc];
             #pragma unroll
             for (int e = 0; e < kAcc; ++e) {
-                const float p = __builtin_amdgcn_exp2f(fmaf(S_reg[sj][e], c, -m_new));
+                const float p = SPLIT && m_new == -INFINITY
+                                    ? 0.0f
+                                    : __builtin_amdgcn_exp2f(fmaf(S_reg[sj][e], c, -m_new));
                 rsum += p;
                 own[e] = static_cast<_Float16>(p);
                 if constexpr (PAGED)
@@ -4764,16 +4773,16 @@ gqa_flash_prefill_v8x_kernel(
         }
         __syncthreads();   // WAR: V_lds and Sp reused by the next tile
         if constexpr (kGqaSplitKv) {
-            if (t + 1 < num_tiles) {
+            if (t + 1 < last_tile) {
                 commit_v(pf, kv0 + BKV);
-                if (t + 2 < num_tiles) load_k(pf, kv0 + 2 * BKV);
+                if (t + 2 < last_tile) load_k(pf, kv0 + 2 * BKV);
             }
         } else {
-            if (t + 1 < num_tiles) {
+            if (t + 1 < last_tile) {
                 commit_k(pf, kv0 + BKV);
                 commit_v(pv, kv0 + BKV);
                 __syncthreads();   // RAW: the next tile's K and V
-                if (t + 2 < num_tiles) {
+                if (t + 2 < last_tile) {
                     load_k(pf, kv0 + 2 * BKV);
                     load_v(pv, kv0 + 2 * BKV);
                 }
@@ -4791,6 +4800,23 @@ gqa_flash_prefill_v8x_kernel(
     }
     const float inv_l = 1.0f / fmaxf(l, 1e-6f);
     const int q_pos = q_start + wmma_lane;
+    if constexpr (SPLIT) {
+        if (q_pos < sq) {
+            const size_t base =
+                ((static_cast<size_t>(q_pos) * Hq + head_q) * splits + blockIdx.y) * (D + 2);
+            if (g == 0 && pair == 0) {
+                split_scratch[base] = m_reg;
+                split_scratch[base + 1] = l_reg;
+            }
+            #pragma unroll
+            for (int tj = 0; tj < DT; ++tj)
+                #pragma unroll
+                for (int e = 0; e < kAcc; ++e)
+                    split_scratch[base + 2 + (dt0 + tj) * 16 + hipdnn_wmma_acc_row(pair, e)] =
+                        O_frag[tj][e];
+        }
+        return;
+    }
     if (q_pos < sq) {
         _Float16* o_row = &O[(static_cast<size_t>(batch * sq + q_pos) * Hq + head_q) * D];
         #pragma unroll
@@ -5211,7 +5237,7 @@ extern "C" int hip_paged_attention_wmma(
     void* stream, const void* query, const void* key_cache,
     const void* value_cache, const int32_t* past, const int32_t* table,
     void* output, int tokens, int heads, int kv_heads, int page_size,
-    float scale, const int* error, int heads_per_block)
+    float scale, const int* error, int heads_per_block, float* decode_scratch)
 {
     if ((reinterpret_cast<uintptr_t>(query) |
          reinterpret_cast<uintptr_t>(key_cache) |
@@ -5232,21 +5258,33 @@ extern "C" int hip_paged_attention_wmma(
     }
     if (!supported) return hipErrorNotSupported;
     const int tiles = (tokens + 15) / 16;
-#define LAUNCH_PAGED_V8X(BKV, HB)                                                \
+#define LAUNCH_PAGED_V8X(BKV, HB, SPLIT)                                         \
     do {                                                                         \
         constexpr int nd = 2;                                                    \
-        gqa_flash_prefill_v8x_kernel<BKV, nd, HB, 256, true>                      \
-            <<<dim3(heads / HB * tiles), 32 * nd * HB,                           \
+        gqa_flash_prefill_v8x_kernel<BKV, nd, HB, 256, true, SPLIT>               \
+            <<<dim3(heads / HB * tiles, SPLIT ? HIP_PAGED_DECODE_SPLITS : 1), 32 * nd * HB, \
                prefillV8xSmemBytes({nd, HB, BKV}), static_cast<hipStream_t>(stream)>>>( \
                 static_cast<const _Float16*>(query), static_cast<const _Float16*>(key_cache), \
                 static_cast<const _Float16*>(value_cache), static_cast<_Float16*>(output), \
                 1, heads, kv_heads, tokens, 0, 0, 0, scale, nullptr, heads, 0,      \
-                past, table, page_size, error);                                   \
+                past, table, page_size, error, decode_scratch);                   \
     } while (0)
-    if (heads_per_block == 2 && (heads / kv_heads) % 2 == 0)
-        LAUNCH_PAGED_V8X(16, 2);
-    else
-        LAUNCH_PAGED_V8X(16, 1);
+    if (decode_scratch) {
+        if (heads_per_block == 2 && (heads / kv_heads) % 2 == 0)
+            LAUNCH_PAGED_V8X(16, 2, true);
+        else
+            LAUNCH_PAGED_V8X(16, 1, true);
+        status = hipGetLastError();
+        if (status != hipSuccess) return status;
+        gqa_flash_decode_reduce_kernel<256, true>
+            <<<dim3(tokens * heads), 256, 0, static_cast<hipStream_t>(stream)>>>(
+                decode_scratch, static_cast<__half*>(output), heads,
+                nullptr, heads, 0, HIP_PAGED_DECODE_SPLITS, error);
+    } else if (heads_per_block == 2 && (heads / kv_heads) % 2 == 0) {
+        LAUNCH_PAGED_V8X(16, 2, false);
+    } else {
+        LAUNCH_PAGED_V8X(16, 1, false);
+    }
 #undef LAUNCH_PAGED_V8X
     return hipGetLastError();
 }

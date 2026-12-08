@@ -156,6 +156,8 @@ registerHipBufferizableOpInterfaceModels(DialectRegistry &registry) {
         HipDstBufferizableModel<VarlenCausalConvUpdatesOp>>(*ctx);
     VarlenGatedDeltaNetUpdatesOp::attachInterface<
         HipDstBufferizableModel<VarlenGatedDeltaNetUpdatesOp>>(*ctx);
+    GatedDeltaNetStateReplayOp::attachInterface<
+        HipDstBufferizableModel<GatedDeltaNetStateReplayOp>>(*ctx);
     HybridGatedRmsNormOp::attachInterface<
         HipDstBufferizableModel<HybridGatedRmsNormOp>>(*ctx);
     PackedMRotaryEmbeddingOp::attachInterface<

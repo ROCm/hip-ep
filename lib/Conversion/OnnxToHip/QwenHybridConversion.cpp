@@ -42,9 +42,33 @@ struct QwenHybridToHip : RewritePattern {
                                 PatternRewriter &rewriter) const override {
     auto name = op->getAttrOfType<StringAttr>("function_name");
     auto domain = op->getAttrOfType<StringAttr>("domain_name");
-    if (!name || !domain || domain.getValue() != "com.microsoft")
+    if (!name || !domain)
       return failure();
     StringRef kind = name.getValue();
+    if (domain.getValue() == "com.amd" && kind == "GatedDeltaNetStateReplay") {
+      if (op->getNumOperands() != 4 || op->getNumResults() != 1 ||
+          !tensorMatches(op->getOperand(0), rewriter.getF32Type(), {-1}) ||
+          !tensorMatches(op->getOperand(1), rewriter.getF32Type(), {-1}) ||
+          !tensorMatches(op->getOperand(2), rewriter.getF32Type(), {-1}) ||
+          !tensorMatches(op->getOperand(3), rewriter.getI64Type(), {11}) ||
+          !compatibleShape(op->getResult(0), op->getOperand(2)))
+        return op->emitError("HIP state replay requires FP32 flat buffers and "
+                             "int64 metadata[11]");
+      auto context = getContextArg(op, rewriter);
+      if (failed(context))
+        return op->emitError("HIP state replay requires runtime context");
+      OperationState state(op->getLoc(), "hip.gated_delta_net_state_replay");
+      state.addOperands(*context);
+      state.addOperands(op->getOperands());
+      auto type = cast<RankedTensorType>(op->getResult(0).getType());
+      state.addOperands(createEmptyTensor(rewriter, op->getLoc(), type,
+                                          op->getOperand(2)));
+      state.addTypes(type);
+      rewriter.replaceOp(op, rewriter.create(state)->getResults());
+      return success();
+    }
+    if (domain.getValue() != "com.microsoft")
+      return failure();
     if (kind != "VarlenCausalConvWithState" && kind != "GatedDeltaNet" &&
         kind != "GatedRMSNorm" && kind != "MRotaryEmbedding")
       return failure();

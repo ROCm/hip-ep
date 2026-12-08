@@ -169,6 +169,30 @@ int wrap_varlen_causal_conv_updates(
                 "VarlenCausalConvWithState compact capture");
 }
 
+int wrap_gated_delta_net_state_replay(
+    RuntimeState *state, void *source, void *capsule, void *destination,
+    void *metadata, void *output, int64_t source_count, int64_t capsule_count,
+    int64_t destination_count, int64_t output_count) {
+  if (!state)
+    return -1;
+  auto stream = hipdnn_ep_state_get_stream(state);
+  auto error = hipdnn_ep_state_get_error_flag_device_ptr(state);
+  if (!stream || !error)
+    return -1;
+  int status = hipErrorInvalidValue;
+  if (source && capsule && destination && metadata && output &&
+      source_count > 0 && capsule_count > 0 && output_count > 0 &&
+      destination_count == output_count) {
+    status = hip_gated_delta_net_state_replay(
+        stream, static_cast<const float *>(source),
+        static_cast<const float *>(capsule),
+        static_cast<const float *>(destination), static_cast<float *>(output),
+        static_cast<const int64_t *>(metadata), source_count, capsule_count,
+        output_count, error);
+  }
+  return finish(state, stream, error, status, "GatedDeltaNetStateReplay");
+}
+
 int wrap_varlen_gated_delta_net_updates(
     RuntimeState *state, void *query, void *key, void *value, void *cumulative,
     void *decay, void *beta, void *past, void *a_log, void *dt_bias,

@@ -9,6 +9,7 @@
 #include "hip_arch_compat.h"
 #include "hip_custom_kernels.h"
 
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -263,12 +264,21 @@ __device__ __forceinline__ void gdnMma(gdnFloat8 &acc, int lane, FA a, FB b) {
 // initial_state and v. The state stays in fp32 accumulators for the whole
 // sequence. Each block reads its own state slice before writing it, so
 // initial_state may alias final_state.
+template <bool Paged>
 __global__ void __launch_bounds__(kBlockSize) gatedDeltaNetChunkedKernel(
-    const __half *__restrict__ qkv, const float *__restrict__ decay,
+    const __half *__restrict__ query, const __half *__restrict__ key,
+    const __half *__restrict__ value, int64_t qkStride, int64_t vStride,
+    const float *__restrict__ decay,
     const float *__restrict__ beta, const float *initialState,
     const float *__restrict__ aLog, const float *__restrict__ dtBias,
     __half *__restrict__ output, float *finalState, int seqLen,
-    int numHeadsQk, int numHeadsV, int headSizeV, float scale) {
+    int numHeadsQk, int numHeadsV, int headSizeV, float scale,
+    const int *error, const int32_t *captureActive, float *updates,
+    int captureCapacity) {
+  if constexpr (Paged) {
+    if (*error || (captureActive && *captureActive))
+      return;
+  }
   constexpr int DK = kChunkDk;
   constexpr int kWaves = kBlockSize / kLanes;
   constexpr int kTokensPerWave = kChunk / kWaves;
@@ -277,7 +287,8 @@ __global__ void __launch_bounds__(kBlockSize) gatedDeltaNetChunkedKernel(
   const int slice = static_cast<int>(blockIdx.x) % slices;
   const int hv = (static_cast<int>(blockIdx.x) / slices) % numHeadsV;
   const int b = static_cast<int>(blockIdx.x) / (slices * numHeadsV);
-  const int hq = hv * numHeadsQk / numHeadsV;
+  const int group = numHeadsV / numHeadsQk;
+  const int hq = hv / group;
   const int tid = static_cast<int>(threadIdx.x);
   const int lane = tid % kLanes;
   const int wave = tid / kLanes;
@@ -299,11 +310,26 @@ __global__ void __launch_bounds__(kBlockSize) gatedDeltaNetChunkedKernel(
   __shared__ float qNorm[kChunk];
   __shared__ float wLast[kChunk];
 
-  const int64_t packed = static_cast<int64_t>(2) * numHeadsQk * DK +
-                         static_cast<int64_t>(numHeadsV) * headSizeV;
-  const int64_t vOffset = static_cast<int64_t>(2) * numHeadsQk * DK +
-                          static_cast<int64_t>(hv) * headSizeV +
-                          slice * kSliceV;
+  if constexpr (Paged) {
+    // Match the inactive compact-capture contract without a separate clear.
+    if (updates) {
+      float *keys = updates + captureCapacity * numHeadsV;
+      float *deltas = keys + captureCapacity * numHeadsQk * DK;
+      if (slice == 0) {
+        if (tid < captureCapacity)
+          updates[tid * numHeadsV + hv] = 0.0f;
+        if (hv % group == 0)
+          for (int i = tid; i < captureCapacity * DK; i += kBlockSize)
+            keys[((i / DK) * numHeadsQk + hq) * DK + i % DK] = 0.0f;
+      }
+      for (int i = tid; i < captureCapacity * kSliceV; i += kBlockSize)
+        deltas[((i / kSliceV) * numHeadsV + hv) * headSizeV +
+               slice * kSliceV + i % kSliceV] = 0.0f;
+    }
+  }
+  const int64_t qkOffset = static_cast<int64_t>(hq) * DK;
+  const int64_t vOffset =
+      static_cast<int64_t>(hv) * headSizeV + slice * kSliceV;
   const float headDecay = -expf(aLog[hv]);
   const float headBias = dtBias[hv];
   const int64_t stateBase =
@@ -347,11 +373,10 @@ __global__ void __launch_bounds__(kBlockSize) gatedDeltaNetChunkedKernel(
       pk[j] = gdnHalf4{};
       if (c < n) {
         const int64_t tok = static_cast<int64_t>(b) * seqLen + t0 + c;
-        const __half *rowPtr = qkv + tok * packed;
         pq[j] = *reinterpret_cast<const gdnHalf4 *>(
-            rowPtr + static_cast<int64_t>(hq) * DK + lane * 4);
+            query + tok * qkStride + qkOffset + lane * 4);
         pk[j] = *reinterpret_cast<const gdnHalf4 *>(
-            rowPtr + static_cast<int64_t>(numHeadsQk + hq) * DK + lane * 4);
+            key + tok * qkStride + qkOffset + lane * 4);
       }
     }
     // Unconditional loads from a clamped row, masked only when consumed: a
@@ -366,13 +391,13 @@ __global__ void __launch_bounds__(kBlockSize) gatedDeltaNetChunkedKernel(
         const int i = ti * kWt + gdnAccRow(pr, e);
         const int64_t tok =
             static_cast<int64_t>(b) * seqLen + t0 + min(i, n - 1);
-        pv[e] = __half2float(qkv[tok * packed + vOffset + tc * kWt + ln]);
+        pv[e] = __half2float(value[tok * vStride + vOffset + tc * kWt + ln]);
       }
     }
   };
   prefetch(0);
 
-  for (int t0 = 0; t0 < seqLen; t0 += kChunk) {
+  for (int t0 = 0; t0 < seqLen;) {
     const int n = min(kChunk, seqLen - t0);
 
 #pragma unroll
@@ -397,8 +422,13 @@ __global__ void __launch_bounds__(kBlockSize) gatedDeltaNetChunkedKernel(
       }
     }
     const bool laneValid = lane < n;
-    const float gTok =
-        laneValid ? headDecay * softplus(pDecay + headBias) : 0.0f;
+    float gTok = laneValid ? headDecay * softplus(pDecay + headBias) : 0.0f;
+    if constexpr (Paged) {
+      // A gate below exp(-104) rounds to zero in FP32. Keep its log
+      // finite so later rows in this chunk can still subtract prefixes.
+      if (gTok < -104.0f)
+        gTok = -104.0f;
+    }
     const float betaTok = laneValid ? 1.0f / (1.0f + expf(-pBeta)) : 0.0f;
     float vReg[8];
 #pragma unroll
@@ -407,7 +437,7 @@ __global__ void __launch_bounds__(kBlockSize) gatedDeltaNetChunkedKernel(
       vReg[e] = side == 0 && i < n ? pv[e] : 0.0f;
     }
     __syncthreads();
-    if (t0 + kChunk < seqLen) {
+    if (t0 + n < seqLen) {
       prefetch(t0 + kChunk);
     }
 
@@ -554,6 +584,7 @@ __global__ void __launch_bounds__(kBlockSize) gatedDeltaNetChunkedKernel(
       storeStateCopy(q);
     }
     __syncthreads();
+    t0 += n;
   }
 
 #pragma unroll
@@ -573,7 +604,7 @@ __global__ void __launch_bounds__(kBlockSize) gatedDeltaNetChunkedKernel(
 bool chunkedDevice() {
   constexpr int kMaxCachedDevices = 16;
   // 0 == not probed yet, 1 == no, 2 == yes.
-  static int cached[kMaxCachedDevices] = {};
+  static std::atomic<int> cached[kMaxCachedDevices]{};
   auto probe = [](int d) {
     hipDeviceProp_t p;
     if (hipGetDeviceProperties(&p, d) != hipSuccess) {
@@ -589,10 +620,12 @@ bool chunkedDevice() {
   if (dev >= kMaxCachedDevices) {
     return probe(dev);
   }
-  if (cached[dev] == 0) {
-    cached[dev] = probe(dev) ? 2 : 1;
+  int value = cached[dev].load(std::memory_order_relaxed);
+  if (value == 0) {
+    value = probe(dev) ? 2 : 1;
+    cached[dev].store(value, std::memory_order_relaxed);
   }
-  return cached[dev] == 2;
+  return value == 2;
 }
 
 hipError_t launchChunked(hipStream_t stream, const void *qkv,
@@ -603,11 +636,15 @@ hipError_t launchChunked(hipStream_t stream, const void *qkv,
                          int headSizeV, float scale) {
   const dim3 grid(
       static_cast<unsigned>(batch * numHeadsV * (headSizeV / kSliceV)));
-  hipLaunchKernelGGL(gatedDeltaNetChunkedKernel, grid, dim3(kBlockSize), 0,
-                     stream, static_cast<const __half *>(qkv), decay, beta,
-                     initialState, aLog, dtBias, static_cast<__half *>(output),
-                     finalState, seqLen, numHeadsQk, numHeadsV, headSizeV,
-                     scale);
+  const auto *query = static_cast<const __half *>(qkv);
+  const int64_t qk = static_cast<int64_t>(numHeadsQk) * kChunkDk;
+  const int64_t stride = 2 * qk + static_cast<int64_t>(numHeadsV) * headSizeV;
+  hipLaunchKernelGGL((gatedDeltaNetChunkedKernel<false>), grid,
+                     dim3(kBlockSize), 0, stream, query, query + qk,
+                     query + 2 * qk, stride, stride, decay, beta, initialState,
+                     aLog, dtBias, static_cast<__half *>(output), finalState,
+                     seqLen, numHeadsQk, numHeadsV, headSizeV, scale, nullptr,
+                     nullptr, nullptr, 0);
   return hipGetLastError();
 }
 
@@ -674,6 +711,40 @@ hipError_t dispatchHeadSize(hipStream_t stream, int64_t headSizeQk,
 }
 
 } // namespace
+
+namespace hipdnn {
+
+hipError_t TryLaunchPagedChunkedGdn(
+    hipStream_t stream, const void *query, const void *key, const void *value,
+    const float *decay, const float *beta, const float *past, const float *aLog,
+    const float *dtBias, void *output, float *present, int tokens, int keyHeads,
+    int valueHeads, bool packed, float scale, const int *error,
+    const int32_t *captureActive, float *updates, int capacity, bool &launched) {
+  const auto *q = static_cast<const __half *>(query);
+  const auto *k = static_cast<const __half *>(key);
+  const auto *v = static_cast<const __half *>(value);
+  launched = tokens >= kChunk &&
+             ((reinterpret_cast<uintptr_t>(q) | reinterpret_cast<uintptr_t>(k)) %
+                  alignof(gdnHalf4) == 0) &&
+             chunkedDevice();
+  if (!launched)
+    return hipSuccess;
+
+  const int qkWidth = keyHeads * kChunkDk;
+  const int vWidth = valueHeads * kChunkDk;
+  const int packedWidth = 2 * qkWidth + vWidth;
+  const dim3 grid(valueHeads * (kChunkDk / kSliceV));
+  hipLaunchKernelGGL(
+      (gatedDeltaNetChunkedKernel<true>), grid, dim3(kBlockSize), 0, stream, q,
+      packed ? q + qkWidth : k, packed ? q + 2 * qkWidth : v,
+      static_cast<int64_t>(packed ? packedWidth : qkWidth),
+      static_cast<int64_t>(packed ? packedWidth : vWidth), decay, beta, past,
+      aLog, dtBias, static_cast<__half *>(output), present, tokens, keyHeads,
+      valueHeads, kChunkDk, scale, error, captureActive, updates, capacity);
+  return hipGetLastError();
+}
+
+} // namespace hipdnn
 
 extern "C" int hip_gated_delta_net(
     void *stream, const void *qkv, const float *decay, const float *beta,

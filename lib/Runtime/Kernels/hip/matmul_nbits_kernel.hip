@@ -8771,6 +8771,27 @@ __global__ void matmul_u4_block32_typed_small_m(
                      sizeof(packed));
     const Scale stored_scale = scales[channel * groups + column / 32];
     const float scale = static_cast<float>(stored_scale);
+    // FP16 weights are row-invariant: dequantize once per step, not per row.
+    [[maybe_unused]] float fp16_weights[8];
+    if constexpr (std::is_same_v<Activation, _Float16> &&
+                  std::is_same_v<Scale, _Float16>) {
+      const __half2 scale_pair =
+          __half2half2(__builtin_bit_cast(__half, stored_scale));
+#pragma unroll
+      for (int i = 0; i < 8; i += 2) {
+        const uint32_t byte = packed >> (i * 4);
+        // 0x6400 | q is exactly 1024 + q in FP16. Subtraction is exact;
+        // the packed multiply retains the original FP16 weight rounding.
+        const uint32_t encoded =
+            0x64006400u | (byte & 15u) | ((byte & 240u) << 12);
+        const __half2 integers =
+            __hsub2(__builtin_bit_cast(__half2, encoded),
+                    __builtin_bit_cast(__half2, uint32_t{0x64086408u}));
+        const float2 pair = __half22float2(__hmul2(integers, scale_pair));
+        fp16_weights[i] = pair.x;
+        fp16_weights[i + 1] = pair.y;
+      }
+    }
 #pragma unroll
     for (int r = 0; r < Rows; ++r) {
       if constexpr (Rows > 1) {
@@ -8813,31 +8834,20 @@ __global__ void matmul_u4_block32_typed_small_m(
       }
       if constexpr (std::is_same_v<Activation, _Float16> &&
                     std::is_same_v<Scale, _Float16>) {
-        const __half2 scale_pair =
-            __half2half2(__builtin_bit_cast(__half, stored_scale));
 #pragma unroll
         for (int i = 0; i < 8; i += 2) {
-          const uint32_t byte = packed >> (i * 4);
-          // 0x6400 | q is exactly 1024 + q in FP16. Subtraction is exact;
-          // the packed multiply retains the original FP16 weight rounding.
-          const uint32_t encoded =
-              0x64006400u | (byte & 15u) | ((byte & 240u) << 12);
-          const __half2 integers =
-              __hsub2(__builtin_bit_cast(__half2, encoded),
-                      __builtin_bit_cast(__half2, uint32_t{0x64086408u}));
-          const float2 pair = __half22float2(__hmul2(integers, scale_pair));
           if (AlignedK || column + i < k) {
             const float value =
                 AlignedK ? values[i] :
                 static_cast<float>(activations[(row + r) * k + column + i]);
-            sums[r][i % 4] = fmaf(value, pair.x, sums[r][i % 4]);
+            sums[r][i % 4] = fmaf(value, fp16_weights[i], sums[r][i % 4]);
           }
           if (AlignedK || column + i + 1 < k) {
             const float value =
                 AlignedK ? values[i + 1] :
                 static_cast<float>(activations[(row + r) * k + column + i + 1]);
             sums[r][(i + 1) % 4] =
-                fmaf(value, pair.y, sums[r][(i + 1) % 4]);
+                fmaf(value, fp16_weights[i + 1], sums[r][(i + 1) % 4]);
           }
         }
       } else if constexpr (std::is_same_v<Activation, __hip_bfloat16>) {
@@ -8898,6 +8908,95 @@ __global__ void matmul_u4_block32_typed_small_m(
   }
 }
 
+__device__ inline float fp16_pair_dot_acc(uint32_t a, uint32_t b, float c) {
+#if defined(__GFX11__) || defined(__GFX12__)
+  using half2_vec = _Float16 __attribute__((ext_vector_type(2)));
+  return __builtin_amdgcn_fdot2(__builtin_bit_cast(half2_vec, a),
+                                __builtin_bit_cast(half2_vec, b), c, false);
+#else
+  const float2 fa = __half22float2(__builtin_bit_cast(__half2, a));
+  const float2 fb = __half22float2(__builtin_bit_cast(__half2, b));
+  return fmaf(fa.y, fb.y, fmaf(fa.x, fb.x, c));
+#endif
+}
+
+// Small-M FP16 x symmetric INT4/block-32 GEMV for speculative verify. Each
+// 32-lane group owns `Channels` output channels so every activation load is
+// reused `Channels` times; the per-channel kernel above re-reads all M rows of
+// activations for each channel, which makes M=8 cache-bandwidth bound. The
+// arithmetic per (row, channel) is independent of M, so M=1 decode and M=8
+// verify produce identical logits for the same token.
+template <int Rows, int Channels>
+__global__ __launch_bounds__(256) void matmul_u4_block32_fp16_shared_act(
+    const _Float16 *__restrict__ activations,
+    const uint8_t *__restrict__ weights, const _Float16 *__restrict__ scales,
+    const _Float16 *__restrict__ bias, _Float16 *__restrict__ output, int m,
+    int n, int k) {
+  constexpr int width = 32;
+  const int lane = threadIdx.x % width;
+  const int64_t base =
+      (static_cast<int64_t>(blockIdx.x) * (256 / width) + threadIdx.x / width) *
+      Channels;
+  if (base >= n)
+    return;
+  const int64_t groups = k / 32;
+  const int64_t row = static_cast<int64_t>(blockIdx.y) * Rows;
+  float acc[Channels][Rows] = {};
+  for (int64_t column = lane * 8; column < k; column += width * 8) {
+    uint32_t a[Rows][4];
+#pragma unroll
+    for (int r = 0; r < Rows; ++r) {
+      if (Rows == 1 || row + r < m) {
+        const uint4 v = *reinterpret_cast<const uint4 *>(
+            activations + (row + r) * k + column);
+        a[r][0] = v.x; a[r][1] = v.y; a[r][2] = v.z; a[r][3] = v.w;
+      } else {
+        a[r][0] = a[r][1] = a[r][2] = a[r][3] = 0;
+      }
+    }
+#pragma unroll
+    for (int c = 0; c < Channels; ++c) {
+      const int64_t channel = base + c;
+      if (channel >= n)
+        break;
+      uint32_t packed;
+      __builtin_memcpy(&packed, weights + channel * groups * 16 + column / 2,
+                       sizeof(packed));
+      const __half2 scale_pair = __half2half2(
+          __builtin_bit_cast(__half, scales[channel * groups + column / 32]));
+      uint32_t w[4];
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        const uint32_t byte = packed >> (j * 8);
+        const uint32_t encoded =
+            0x64006400u | (byte & 15u) | ((byte & 240u) << 12);
+        const __half2 integers =
+            __hsub2(__builtin_bit_cast(__half2, encoded),
+                    __builtin_bit_cast(__half2, uint32_t{0x64086408u}));
+        w[j] = __builtin_bit_cast(uint32_t, __hmul2(integers, scale_pair));
+      }
+#pragma unroll
+      for (int r = 0; r < Rows; ++r)
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+          acc[c][r] = fp16_pair_dot_acc(a[r][j], w[j], acc[c][r]);
+    }
+  }
+#pragma unroll
+  for (int c = 0; c < Channels; ++c) {
+    const int64_t channel = base + c;
+#pragma unroll
+    for (int r = 0; r < Rows; ++r) {
+      float sum = acc[c][r];
+      for (int offset = width / 2; offset > 0; offset /= 2)
+        sum += __shfl_down(sum, offset, width);
+      if (lane == 0 && channel < n && (Rows == 1 || row + r < m))
+        output[(row + r) * n + channel] = static_cast<_Float16>(
+            sum + (bias ? static_cast<float>(bias[channel]) : 0.0f));
+    }
+  }
+}
+
 extern "C" HIP_KERNEL_API int hip_matmul_nbits_gemv_typed(
     void *stream, const void *activations, const void *weights,
     const void *scales, const void *bias, void *output, int m, int n, int k,
@@ -8917,6 +9016,29 @@ extern "C" HIP_KERNEL_API int hip_matmul_nbits_gemv_typed(
     constexpr bool aligned = decltype(aligned_tag)::value;
     constexpr int rows = decltype(rows_tag)::value;
     const dim3 grid((static_cast<int64_t>(n) + 7) / 8, (m + rows - 1) / rows);
+    if constexpr (aligned && std::is_same_v<Activation, _Float16> &&
+                  std::is_same_v<Scale, _Float16>) {
+      static const bool shared_act = [] {
+        const char *v = std::getenv("HIPDNN_EP_MATMUL_FP16_DOT2");
+        return v && v[0] == '1';
+      }();
+      if (shared_act) {
+        constexpr int channels = rows == 1 ? 1 : 4;
+        constexpr int shared_rows = rows == 1 ? 1 : (rows <= 4 ? 4 : 8);
+        const dim3 shared_grid(
+            (static_cast<int64_t>(n) + 8 * channels - 1) / (8 * channels),
+            (m + shared_rows - 1) / shared_rows);
+        hipLaunchKernelGGL(
+            HIP_KERNEL_NAME(matmul_u4_block32_fp16_shared_act<shared_rows, channels>),
+            shared_grid, dim3(256), 0, static_cast<hipStream_t>(stream),
+            static_cast<const _Float16 *>(activations),
+            static_cast<const uint8_t *>(weights),
+            static_cast<const _Float16 *>(scales),
+            static_cast<const _Float16 *>(bias),
+            static_cast<_Float16 *>(output), m, n, k);
+        return;
+      }
+    }
     hipLaunchKernelGGL(
         HIP_KERNEL_NAME(matmul_u4_block32_typed_small_m<Scale, aligned, rows, Activation>),
         grid, dim3(256), 0, static_cast<hipStream_t>(stream),
@@ -8929,8 +9051,11 @@ extern "C" HIP_KERNEL_API int hip_matmul_nbits_gemv_typed(
     // Two-row sharing regresses full-model decode despite isolated GEMV wins.
     if (m <= 2)
       launch(activation_tag, scale_tag, aligned_tag, std::integral_constant<int, 1>{});
-    else
+    else if (m <= 4)
       launch(activation_tag, scale_tag, aligned_tag, std::integral_constant<int, 4>{});
+    else
+      // One pass over the weights for speculative verify (5-8 rows).
+      launch(activation_tag, scale_tag, aligned_tag, std::integral_constant<int, 8>{});
   };
   const auto launch_scale = [&](auto activation_tag, auto scale_tag) {
     if (k % 32 == 0 && reinterpret_cast<uintptr_t>(activations) % alignof(uint4) == 0)

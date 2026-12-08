@@ -77,6 +77,10 @@ template <typename Op> struct QwenHybridLowering : ConvertOpToLLVMPattern<Op> {
       if constexpr (capture)
         integer(op.getStateUpdateCapacity());
       floating(op.getScaleAttr());
+    } else if constexpr (std::is_same_v<Op, GatedDeltaNetStateReplayOp>) {
+      functionName = "wrap_gated_delta_net_state_replay";
+      for (unsigned operand : {1u, 2u, 3u, 5u})
+        dim(operand, 0);
     } else if constexpr (std::is_same_v<Op, HybridGatedRmsNormOp>) {
       functionName = "wrap_hybrid_gated_rms_norm";
       for (unsigned operand : {1u, 3u, 4u})
@@ -92,7 +96,8 @@ template <typename Op> struct QwenHybridLowering : ConvertOpToLLVMPattern<Op> {
       dim(5, 1);
       integer(op.getNumHeads());
     }
-    if constexpr (!std::is_same_v<Op, PackedMRotaryEmbeddingOp>)
+    if constexpr (!std::is_same_v<Op, PackedMRotaryEmbeddingOp> &&
+                  !std::is_same_v<Op, GatedDeltaNetStateReplayOp>)
       integer(getHipdnnDataType(
           cast<MemRefType>(op->getOperand(1).getType()).getElementType()));
     auto function = LLVM::lookupOrCreateFn(
@@ -114,6 +119,7 @@ void populateQwenHybridLoweringPatterns(const LLVMTypeConverter &converter,
                QwenHybridLowering<VarlenGatedDeltaNetOp>,
                QwenHybridLowering<VarlenCausalConvUpdatesOp>,
                QwenHybridLowering<VarlenGatedDeltaNetUpdatesOp>,
+               QwenHybridLowering<GatedDeltaNetStateReplayOp>,
                QwenHybridLowering<HybridGatedRmsNormOp>,
                QwenHybridLowering<PackedMRotaryEmbeddingOp>>(converter);
 }

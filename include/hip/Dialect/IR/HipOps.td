@@ -4173,6 +4173,18 @@ def Hip_VarlenGatedDeltaNetUpdatesOp : Hip_DpsOp_AutoReify<"varlen_gated_delta_n
   );
 }
 
+def Hip_GatedDeltaNetStateReplayOp : Hip_DpsOp_AutoReify<"gated_delta_net_state_replay"> {
+  let summary = "Replay a retained compact Qwen state-update prefix";
+  let arguments = (ins
+    Hip_ContextType:$ctx,
+    Hip_TensorOrMemRef:$source_state,
+    Hip_TensorOrMemRef:$capsule,
+    Hip_TensorOrMemRef:$destination_state,
+    Hip_TensorOrMemRef:$metadata,
+    Hip_TensorOrMemRef:$output
+  );
+}
+
 def Hip_HybridGatedRmsNormOp : Hip_DpsOp_AutoReify<"hybrid_gated_rms_norm"> {
   let summary = "FP16/FP32 per-head RMS normalization with an FP32 SiLU gate";
   let arguments = (ins

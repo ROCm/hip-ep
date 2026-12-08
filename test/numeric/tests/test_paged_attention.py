@@ -773,8 +773,38 @@ def _run_grouped_attention_in_subprocess(prefix, scale, heads, kv_heads, launch_
     assert child.returncode == 0, child.stdout + child.stderr
 
 
+@pytest.mark.parametrize("layout", ["16x1", "16x2"])
+@pytest.mark.parametrize(
+    "prefix,length,multiplier,unaligned",
+    [(0, 1, 20, ""), (0, 8, 1, ""), (15, 8, 20, ""), (255, 7, 0, ""),
+     (4095, 8, 20, ""), (32760, 8, 1, ""), (32767, 1, 0, ""),
+     (32768, 1, 20, ""), (63, 3, 20, "query"),
+     (63, 3, 20, "past_key"), (63, 3, 20, "past_value")],
+)
+def test_fp16_cache_attention_decode_split_direct(
+    prefix, length, multiplier, unaligned, layout, monkeypatch
+):
+    if not os.environ.get("HIP_CUSTOM_KERNEL_LIBRARY"):
+        pytest.skip("Set HIP_CUSTOM_KERNEL_LIBRARY to the device's custom-kernel library")
+    monkeypatch.setenv("HIPDNN_EP_EXPERIMENTAL_PAGED_DECODE_WMMA", "1")
+    monkeypatch.setenv("HIPDNN_EP_PAGED_WMMA_LAYOUT", layout)
+    code = (
+        "import runpy, sys, numpy as np; sys.path.insert(0, sys.argv[1]); "
+        "runpy.run_path(sys.argv[2])['_run_fp16_cache_attention_long_context_direct']"
+        "(int(sys.argv[3]), int(sys.argv[4]), np.float16, 0.125, sys.argv[6], "
+        "geometry=(4, 2, 256), query_multiplier=float(sys.argv[5]))"
+    )
+    child = subprocess.run(
+        [sys.executable, "-c", code, str(Path(__file__).resolve().parents[1]),
+         str(Path(__file__).resolve()), str(prefix), str(length), str(multiplier), unaligned],
+        capture_output=True, text=True, timeout=180,
+    )
+    assert child.returncode == 0, child.stdout + child.stderr
+
+
 def _run_fp16_cache_attention_long_context_direct(
-    prefix, length, dtype, scale=0, unaligned="", geometry=None, launch_error=False
+    prefix, length, dtype, scale=0, unaligned="", geometry=None, launch_error=False,
+    query_multiplier=20,
 ):
     library = os.environ["HIP_CUSTOM_KERNEL_LIBRARY"]
     hip = ctypes.CDLL(
@@ -796,16 +826,19 @@ def _run_fp16_cache_attention_long_context_direct(
     kernel.argtypes = (
         [ctypes.c_void_p] * 10
         + [ctypes.c_int64] * 7
-        + [ctypes.c_float, ctypes.c_void_p, ctypes.c_int64]
+        + [ctypes.c_float, ctypes.c_void_p, ctypes.c_int64, ctypes.c_void_p]
     )
     kernel.restype = ctypes.c_int
     geometry = geometry or ((2, 1, 256) if length >= 16 else None)
     inputs = make_inputs([prefix], [length], True, dtype, head_geometry=geometry)
-    inputs["query"] *= 20
+    inputs["query"] *= query_multiplier
     expected = reference(inputs, scale or None) if prefix + length <= 32768 else None
     output = np.full(inputs["query"].shape, np.nan, dtype)
     error = np.zeros(1, np.int32)
     arrays = {**inputs, "output": output, "error": error}
+    if os.environ.get("HIPDNN_EP_EXPERIMENTAL_PAGED_DECODE_WMMA") == "1" and length <= 8:
+        heads = inputs["query"].shape[1] // 256
+        arrays["decode_scratch"] = np.full((length, heads, 32, 258), np.nan, np.float32)
     pointers = {}
     allocations = []
     stream = ctypes.c_void_p()
@@ -833,6 +866,7 @@ def _run_fp16_cache_attention_long_context_direct(
             inputs["past_key"].shape[1],
             inputs["query"].shape[1] // 256, inputs["past_key"].shape[2], scale,
             pointers["error"], 1 if dtype == np.float16 else 0,
+            pointers.get("decode_scratch"),
         )
         assert (status != 0) if launch_error else (status == 0)
         assert hip.hipStreamSynchronize(stream) == 0
