@@ -728,6 +728,40 @@ void testRecurrentStateWrites() {
   check(module.count("ggml.store") == 2, "both rows' writes are stores");
 }
 
+/// Views of nothing: one inside a state of elements (a window of no states
+/// a step copies nothing into) is nothing, the split computable as it is;
+/// one of rows of nothing (a step's rows past its last layer when it
+/// outputs none) is made one row, as those rows are.
+void testEmptyViews() {
+  constexpr int64_t width = 8, cells = 4;
+  const size_t row = width * typeSize(kF32);
+  const auto padded = [](const SplitDescBuilder &split, const Tensor *t) {
+    hipep_backend::Graph graph(split.desc());
+    return std::count(graph.padded.begin(), graph.padded.end(),
+                      split.indexOf(t)) != 0;
+  };
+  {
+    Context c;
+    Tensor *state = c.named(c.tensor(kF32, {width, cells}), "cache_s_l0");
+    Tensor *nothing = c.named(c.tensor(kF32, {width, 0}), "ROCm0#none#0");
+    Tensor *window = c.view2d(state, width, 0, row, 2 * row);
+    Tensor *none = c.cpy(nothing, window);
+    SplitDescBuilder split(Context::forward({none}), {}, {"cache_s_l0"});
+    check(!padded(split, window),
+          "a view of no rows inside a state is nothing");
+  }
+  {
+    Context c;
+    Tensor *table = c.named(c.tensor(kF32, {width, 6}), "ROCm0#rows#0");
+    Tensor *ids = c.named(c.tensor(kI32, {0}), "ROCm0#ids#0");
+    Tensor *kept = c.getRows(table, ids);
+    Tensor *flat = c.reshape2d(kept, width, 0);
+    SplitDescBuilder split(Context::forward({flat}));
+    check(padded(split, kept) && padded(split, flat),
+          "a view of rows of nothing is one row, as they are");
+  }
+}
+
 /// Rows written through a view of a state that arranges each row otherwise
 /// (llama.cpp's convolution states: [columns, slot, channel] over rows of
 /// [channel, column]): the updates arranged as the state's rows are, then
@@ -1038,6 +1072,7 @@ int main() {
   testViewsBoundSymbol();
   testPooledRows();
   testRecurrentStateWrites();
+  testEmptyViews();
   testRearrangedStateRows();
   testColumnRowWrites();
   testCastIsItsOwnDestination();
