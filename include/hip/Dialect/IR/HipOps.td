@@ -6128,6 +6128,62 @@ def Hip_ScatterNDOp : Hip_DpsOp_AutoReifyInfer<"scatter_nd"> {
   }];
 }
 
+def Hip_TensorScatterOp : Hip_DpsOp_AutoReifyInfer<"tensor_scatter"> {
+  let summary = "Write a block of rows into a copy of a buffer at per-batch offsets";
+  let description = [{
+    `output` is `data` with the rows of `updates` written along `axis`
+    (normalized, 1 <= axis < rank), starting at a per-batch offset:
+
+      output[b, ..., w(b, t), ...] = updates[b, ..., t, ...]
+
+    with w(b, t) = offsets[b] + t, taken modulo the axis size when
+    `circular`. Without `offsets` every batch writes from row 0. `updates`
+    matches `data` in every dim but `axis`, where it can be shorter.
+
+    ONNX TensorScatter (opset 24) lowers to this op, with its past cache as
+    `data`, update as `updates` and write_indices as `offsets`; a KV cache
+    append is the main use.
+
+    The op reads `data` and writes `output` as separate operands, and IR
+    passes may treat them as distinct buffers. The runtime additionally
+    accepts `data` and `output` bound to the same buffer by the caller (a
+    function argument and a function result sharing storage) and then
+    writes only the `updates` rows. That aliasing is not visible in the IR:
+    it is only correct when no operation reads `data` after this op, which
+    the caller that binds the shared buffer must guarantee. Any other
+    overlap with `output` (a `data` that is not exactly `output`, `updates`,
+    or `offsets`) fails at runtime.
+
+    Example:
+    ```mlir
+    hip.tensor_scatter(%ctx) ins(%data, %updates : tensor<2x4x16x8xf16>,
+                                 tensor<2x4x?x8xf16>)
+        offsets(%offsets : tensor<2xi64>)
+        outs(%out : tensor<2x4x16x8xf16>) {axis = 2 : i64}
+    ```
+  }];
+
+  let arguments = (ins
+    Hip_ContextType:$ctx,
+    Hip_TensorOrMemRef:$data,
+    Hip_TensorOrMemRef:$updates,
+    Optional<Hip_TensorOrMemRef>:$offsets, // [B] i64
+    Hip_TensorOrMemRef:$output,
+    I64Attr:$axis,
+    DefaultValuedAttr<BoolAttr, "false">:$circular
+  );
+
+  let assemblyFormat = [{
+    `(` $ctx `)` `ins` `(` $data `,` $updates `:` type($data) `,`
+        type($updates) `)`
+    (`offsets` `(` $offsets^ `:` type($offsets) `)`)?
+    `outs` `(` $output `:` type($output) `)`
+    attr-dict (`:` type($result_tensors)^)?
+  }];
+
+  let hasVerifier = 1;
+}
+
 def Hip_SignOp : Hip_DpsOp_AutoReifyInfer<"sign", "Y"> {
   let summary = "Element-wise sign: y = sign(x)";
   let description = [{
@@ -7501,6 +7557,114 @@ def Hip_KQuantSwigluQ8_1Op : Hip_DpsOp_AutoReifyInfer<"kquant_swiglu_q8_1"> {
     `(` $ctx `)` `ins` `(` $quantized_activation `,` $gate_weights `,`
     $up_weights `:` type($quantized_activation) `,` type($gate_weights) `,`
     type($up_weights) `)` `outs` `(` $output `:` type($output) `)`
+    attr-dict (`:` type($result_tensors)^)?
+  }];
+  let hasVerifier = 1;
+}
+
+def Hip_KQuantMulMatIdQ8_1Op :
+    Hip_DpsOp_AutoReifyInfer<"kquant_mul_mat_id_q8_1"> {
+  let summary = "Expert-indexed K-quant products of Q8_1 activations";
+  let description = [{
+    A mixture of experts' products: `packed_weights` holds `expert_count`
+    matrices `[N, K]` of one format one after another (`[E, N, K]`), and
+    `expert_ids` `[1, 1, T, S]` (i32) chooses an expert per route of each
+    token. Route `s` of token `t` multiplies Q8_1 activation row
+    `(t, s % R)` of `quantized_activation` `[1, T, R, (K / 32) * 36]` by
+    its expert's matrix into F32 `output` `[1, T, S, N]`; `S` is a multiple
+    of `R` (one activation for every route, or one for each). An expert id
+    out of range sets the runtime's error flag.
+
+    Example:
+    ```mlir
+    hip.kquant_mul_mat_id_q8_1(%ctx)
+        ins(%q, %w, %ids : memref<1x4x1x576xui8, 1>,
+            memref<9437184xui8, 1>, memref<1x1x4x8xi32, 1>)
+        outs(%y : memref<1x4x8x768xf32, 1>)
+        {K = 2048 : i64, N = 768 : i64, expert_count = 128 : i64,
+         format = "q4_k"}
+    ```
+  }];
+  let arguments = (ins
+    Hip_ContextType:$ctx,
+    Hip_TensorOrMemRef:$quantized_activation,
+    Hip_TensorOrMemRef:$packed_weights,
+    Hip_TensorOrMemRef:$expert_ids,
+    Hip_TensorOrMemRef:$output,
+    I64Attr:$K,
+    I64Attr:$N,
+    I64Attr:$expert_count,
+    StrAttr:$format
+  );
+  let assemblyFormat = [{
+    `(` $ctx `)` `ins` `(` $quantized_activation `,` $packed_weights `,`
+    $expert_ids `:` type($quantized_activation) `,` type($packed_weights) `,`
+    type($expert_ids) `)` `outs` `(` $output `:` type($output) `)`
+    attr-dict (`:` type($result_tensors)^)?
+  }];
+  let hasVerifier = 1;
+}
+
+def Hip_KQuantMulMatIdSwigluQ8_1Op :
+    Hip_DpsOp_AutoReifyInfer<"kquant_mul_mat_id_swiglu_q8_1"> {
+  let summary = "Expert-indexed gate and up K-quant projections, SwiGLU";
+  let description = [{
+    `hip.kquant_mul_mat_id_q8_1` by an expert's gate and up matrices
+    (`gate_weights`, `up_weights`, each `[E, N, K]` of "q4_k" or "q6_k") of
+    the same route, returning `(gate * sigmoid(gate)) * up` as F32
+    `[1, T, S, N]`: an expert feed-forward block's first half in one call.
+  }];
+  let arguments = (ins
+    Hip_ContextType:$ctx,
+    Hip_TensorOrMemRef:$quantized_activation,
+    Hip_TensorOrMemRef:$gate_weights,
+    Hip_TensorOrMemRef:$up_weights,
+    Hip_TensorOrMemRef:$expert_ids,
+    Hip_TensorOrMemRef:$output,
+    I64Attr:$K,
+    I64Attr:$N,
+    I64Attr:$expert_count,
+    StrAttr:$gate_format,
+    StrAttr:$up_format
+  );
+  let assemblyFormat = [{
+    `(` $ctx `)` `ins` `(` $quantized_activation `,` $gate_weights `,`
+    $up_weights `,` $expert_ids `:` type($quantized_activation) `,`
+    type($gate_weights) `,` type($up_weights) `,` type($expert_ids) `)`
+    `outs` `(` $output `:` type($output) `)`
+    attr-dict (`:` type($result_tensors)^)?
+  }];
+  let hasVerifier = 1;
+}
+
+def Hip_KQuantMulMatIdWeightedSumQ8_1Op :
+    Hip_DpsOp_AutoReifyInfer<"kquant_mul_mat_id_weighted_sum_q8_1"> {
+  let summary = "Expert-indexed K-quant projections summed by route weights";
+  let description = [{
+    Each token's routes (`quantized_activation` `[1, T, S, (K / 32) * 36]`,
+    a row per route) by their experts' matrices (`[E, N, K]`), each times its
+    `route_weights` `[1, 1, T, S]` (f32), added in route order into F32
+    `output` `[1, 1, T, N]`: an expert feed-forward block's second half and
+    the experts' combination in one call. The order of the additions is part
+    of the operation: it is GGML's.
+  }];
+  let arguments = (ins
+    Hip_ContextType:$ctx,
+    Hip_TensorOrMemRef:$quantized_activation,
+    Hip_TensorOrMemRef:$packed_weights,
+    Hip_TensorOrMemRef:$expert_ids,
+    Hip_TensorOrMemRef:$route_weights,
+    Hip_TensorOrMemRef:$output,
+    I64Attr:$K,
+    I64Attr:$N,
+    I64Attr:$expert_count,
+    StrAttr:$format
+  );
+  let assemblyFormat = [{
+    `(` $ctx `)` `ins` `(` $quantized_activation `,` $packed_weights `,`
+    $expert_ids `,` $route_weights `:` type($quantized_activation) `,`
+    type($packed_weights) `,` type($expert_ids) `,` type($route_weights) `)`
+    `outs` `(` $output `:` type($output) `)`
     attr-dict (`:` type($result_tensors)^)?
   }];
   let hasVerifier = 1;
