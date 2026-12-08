@@ -54,13 +54,13 @@ func.func @main_graph(%ctx: !hip.context, %q: tensor<1x1x16xf16>,
 
 // Cross attention with query sequence 1. A longer query would be f16 prefill
 // and would stay on the runtime op; decode still builds the [1, heads, 1, 6]
-// score tensor.
-// CHECK-LABEL: func.func @cross
+// score tensor. Named main_graph: f16 splits only there, where the fusion runs.
+// CHECK-LABEL: func.func @main_graph({{.*}}tensor<1x6x16xf16>
 // DECOMPOSE-NOT: hip.multi_head_attention
 // DECOMPOSE: tensor<1x2x1x6xf16>
 // DECOMPOSE: hip.miopen.softmax
-func.func @cross(%ctx: !hip.context, %q: tensor<1x1x16xf16>,
-                 %k: tensor<1x6x16xf16>, %v: tensor<1x6x16xf16>)
+func.func @main_graph(%ctx: !hip.context, %q: tensor<1x1x16xf16>,
+                      %k: tensor<1x6x16xf16>, %v: tensor<1x6x16xf16>)
     -> tensor<1x1x16xf16> {
   %empty = tensor.empty() : tensor<1x1x16xf16>
   %r = hip.multi_head_attention(%ctx) ins(%q, %k, %v : tensor<1x1x16xf16>,
@@ -74,11 +74,11 @@ func.func @cross(%ctx: !hip.context, %q: tensor<1x1x16xf16>,
 
 // A scale of 0 means 1/sqrt(head_dim). Head dim 8 prints as this f16.
 // Query sequence 1 so the f16 prefill gate does not keep the op.
-// CHECK-LABEL: func.func @default_scale
+// CHECK-LABEL: func.func @main_graph({{.*}}tensor<1x1x16xf16>, {{.*}}tensor<1x1x16xf16>, {{.*}}tensor<1x1x16xf16>)
 // DECOMPOSE: dense<3.535160e-01>
 // DECOMPOSE: hip.miopen.softmax
-func.func @default_scale(%ctx: !hip.context, %q: tensor<1x1x16xf16>,
-                         %k: tensor<1x1x16xf16>, %v: tensor<1x1x16xf16>)
+func.func @main_graph(%ctx: !hip.context, %q: tensor<1x1x16xf16>,
+                      %k: tensor<1x1x16xf16>, %v: tensor<1x1x16xf16>)
     -> tensor<1x1x16xf16> {
   %empty = tensor.empty() : tensor<1x1x16xf16>
   %r = hip.multi_head_attention(%ctx) ins(%q, %k, %v : tensor<1x1x16xf16>,
@@ -132,6 +132,59 @@ func.func @main_graph(%ctx: !hip.context, %q: tensor<1x2x272xf16>,
       outs(%empty : tensor<1x2x272xf16>)
       {num_heads = 1 : i64, scale = 5.000000e-01 : f32} : tensor<1x2x272xf16>
   return %r : tensor<1x2x272xf16>
+}
+
+// -----
+
+// The attention fusion only runs on the top level of main_graph, so f16 in any
+// other function (an outlined If or Loop body) stays on the runtime kernel.
+// CHECK-LABEL: func.func @outlined_decode
+// CHECK: hip.multi_head_attention
+// CHECK-NOT: hip.matmul
+func.func @outlined_decode(%ctx: !hip.context, %q: tensor<1x1x16xf16>,
+                           %k: tensor<1x4x16xf16>, %v: tensor<1x4x16xf16>)
+    -> tensor<1x1x16xf16> {
+  %empty = tensor.empty() : tensor<1x1x16xf16>
+  %r = hip.multi_head_attention(%ctx) ins(%q, %k, %v : tensor<1x1x16xf16>,
+      tensor<1x4x16xf16>, tensor<1x4x16xf16>)
+      outs(%empty : tensor<1x1x16xf16>)
+      {num_heads = 2 : i64, scale = 5.000000e-01 : f32} : tensor<1x1x16xf16>
+  return %r : tensor<1x1x16xf16>
+}
+
+// -----
+
+// A scale that rounds to zero in f16 would zero every score, where the runtime
+// kernel scales in fp32. Named main_graph so only the scale keeps the op.
+// CHECK-LABEL: func.func @main_graph({{.*}}tensor<1x3x16xf16>
+// CHECK: hip.multi_head_attention
+// CHECK-NOT: hip.matmul
+func.func @main_graph(%ctx: !hip.context, %q: tensor<1x1x16xf16>,
+                      %k: tensor<1x3x16xf16>, %v: tensor<1x3x16xf16>)
+    -> tensor<1x1x16xf16> {
+  %empty = tensor.empty() : tensor<1x1x16xf16>
+  %r = hip.multi_head_attention(%ctx) ins(%q, %k, %v : tensor<1x1x16xf16>,
+      tensor<1x3x16xf16>, tensor<1x3x16xf16>)
+      outs(%empty : tensor<1x1x16xf16>)
+      {num_heads = 2 : i64, scale = 1.000000e-08 : f32} : tensor<1x1x16xf16>
+  return %r : tensor<1x1x16xf16>
+}
+
+// -----
+
+// A scale above the f16 maximum (65504) rounds to infinity.
+// CHECK-LABEL: func.func @main_graph({{.*}}tensor<1x5x16xf16>
+// CHECK: hip.multi_head_attention
+// CHECK-NOT: hip.matmul
+func.func @main_graph(%ctx: !hip.context, %q: tensor<1x1x16xf16>,
+                      %k: tensor<1x5x16xf16>, %v: tensor<1x5x16xf16>)
+    -> tensor<1x1x16xf16> {
+  %empty = tensor.empty() : tensor<1x1x16xf16>
+  %r = hip.multi_head_attention(%ctx) ins(%q, %k, %v : tensor<1x1x16xf16>,
+      tensor<1x5x16xf16>, tensor<1x5x16xf16>)
+      outs(%empty : tensor<1x1x16xf16>)
+      {num_heads = 2 : i64, scale = 1.000000e+05 : f32} : tensor<1x1x16xf16>
+  return %r : tensor<1x1x16xf16>
 }
 
 // -----

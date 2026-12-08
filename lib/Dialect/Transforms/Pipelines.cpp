@@ -592,8 +592,14 @@ void mlir::hip::buildRocMlirPipeline(
   // hip-mlir-opt's implicit nesting would paper over addPass, but the default
   // PassManager rejects that anchor mismatch.
   pm.addNestedPass<func::FuncOp>(mlir::hip::createDecomposeConvTransposePass());
+  // This pipeline hands the fusion an empty accel-types list, so the attention
+  // fusion merges no f16 pair. Splitting f16 attention here would leave f16
+  // scores in memory, where a large dot product overflows. Keep f16 on the
+  // runtime kernel; f32 still splits.
+  DecomposeMultiHeadAttentionPassOptions mhaOptions;
+  mhaOptions.decomposeF16 = false;
   pm.addNestedPass<func::FuncOp>(
-      mlir::hip::createDecomposeMultiHeadAttentionPass());
+      mlir::hip::createDecomposeMultiHeadAttentionPass(mhaOptions));
   addRocMlirFusionPasses(pm, FuseRocMlirAnchorPassOptions());
   pm.addNestedPass<func::FuncOp>(mlir::hip::createConvertHipToTosaPass());
   pm.addPass(mlir::createCanonicalizerPass());

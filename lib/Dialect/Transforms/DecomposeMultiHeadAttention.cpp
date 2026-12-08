@@ -115,6 +115,16 @@ public:
     if (elementType.isF16() && !decomposeF16)
       return rewriter.notifyMatchFailure(
           op, "f16 stays on the runtime kernel without attention fusion");
+    // The fusion outlines and merges only the top level of main_graph (see
+    // FuseRocMlirAnchor). An f16 op in another function, such as an outlined
+    // If or Loop body, or nested in a region, would split into f16 scores that
+    // are never merged.
+    if (elementType.isF16()) {
+      auto parent = dyn_cast<func::FuncOp>(op->getParentOp());
+      if (!parent || parent.getSymName() != "main_graph")
+        return rewriter.notifyMatchFailure(
+            op, "f16 outside the top level of main_graph is not fused");
+    }
 
     int64_t numHeads = op.getNumHeads();
     int64_t batch = queryType.getDimSize(0);
@@ -162,6 +172,22 @@ public:
             op, "f16 prefill stays on the runtime flash path");
     }
 
+    // The scale attribute is f32; the split multiplies in the element type. An
+    // f16 scale that rounds to zero, infinity, or a subnormal would change the
+    // result (1e-8 becomes 0), where the runtime kernel scales in fp32. Check
+    // before creating any IR.
+    double scale = op.getScale().convertToFloat();
+    if (scale == 0.0)
+      scale = 1.0 / std::sqrt(static_cast<double>(headDim));
+    APFloat scaleValue(scale);
+    bool losesInfo = false;
+    scaleValue.convert(cast<FloatType>(elementType).getFloatSemantics(),
+                       APFloat::rmNearestTiesToEven, &losesInfo);
+    if (scaleValue.isInfinity() || scaleValue.isNaN() ||
+        (scale != 0.0 && (scaleValue.isZero() || scaleValue.isDenormal())))
+      return rewriter.notifyMatchFailure(
+          op, "scale does not survive conversion to the element type");
+
     Location loc = op.getLoc();
     Value ctx = op.getCtx();
     SmallVector<ReassociationIndices> splitLast{{0}, {1}, {2, 3}};
@@ -192,14 +218,7 @@ public:
                          emptyTensor(rewriter, loc, scoresType))
             .getResult(0);
 
-    double scale = op.getScale().convertToFloat();
-    if (scale == 0.0)
-      scale = 1.0 / std::sqrt(static_cast<double>(headDim));
     auto scaleType = RankedTensorType::get({}, elementType);
-    APFloat scaleValue(scale);
-    bool losesInfo = false;
-    scaleValue.convert(cast<FloatType>(elementType).getFloatSemantics(),
-                       APFloat::rmNearestTiesToEven, &losesInfo);
     Value scaleConst =
         ConstantOp::create(rewriter, loc, scaleType,
                            DenseElementsAttr::get(scaleType, scaleValue));

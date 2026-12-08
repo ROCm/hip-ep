@@ -22,7 +22,9 @@
 // of INT64_MAX is far above 16, so it keeps the op too: the ceiling division
 // behind the comparison must not overflow. decompose-f16=false keeps it even
 // at 16.
-// CHECK-LABEL: func.func @prefill
+// All f16 cases are named main_graph: f16 splits only there, where the fusion
+// runs.
+// CHECK-LABEL: func.func @main_graph({{.*}}tensor<1x4x16xf16>
 // DEFAULT: hip.multi_head_attention
 // DEFAULT-NOT: hip.matmul
 // MIN16-NOT: hip.multi_head_attention
@@ -35,8 +37,8 @@
 // HUGE-NOT: hip.matmul
 // NOF16: hip.multi_head_attention
 // NOF16-NOT: hip.matmul
-func.func @prefill(%ctx: !hip.context, %q: tensor<1x4x16xf16>,
-                   %k: tensor<1x4x16xf16>, %v: tensor<1x4x16xf16>)
+func.func @main_graph(%ctx: !hip.context, %q: tensor<1x4x16xf16>,
+                      %k: tensor<1x4x16xf16>, %v: tensor<1x4x16xf16>)
     -> tensor<1x4x16xf16> {
   %empty = tensor.empty() : tensor<1x4x16xf16>
   %r = hip.multi_head_attention(%ctx) ins(%q, %k, %v : tensor<1x4x16xf16>,
@@ -50,15 +52,15 @@ func.func @prefill(%ctx: !hip.context, %q: tensor<1x4x16xf16>,
 
 // f16 decode splits by default. With decompose-f16=false it stays on the
 // runtime kernel, whose scores are fp32; the split would write them as f16.
-// CHECK-LABEL: func.func @decode
+// CHECK-LABEL: func.func @main_graph({{.*}}tensor<1x1x16xf16>
 // SPLIT-NOT: hip.multi_head_attention
 // SPLIT: hip.matmul
 // SPLIT: hip.miopen.softmax
 // SPLIT: hip.matmul
 // KEEP: hip.multi_head_attention
 // KEEP-NOT: hip.matmul
-func.func @decode(%ctx: !hip.context, %q: tensor<1x1x16xf16>,
-                  %k: tensor<1x4x16xf16>, %v: tensor<1x4x16xf16>)
+func.func @main_graph(%ctx: !hip.context, %q: tensor<1x1x16xf16>,
+                      %k: tensor<1x4x16xf16>, %v: tensor<1x4x16xf16>)
     -> tensor<1x1x16xf16> {
   %empty = tensor.empty() : tensor<1x1x16xf16>
   %r = hip.multi_head_attention(%ctx) ins(%q, %k, %v : tensor<1x1x16xf16>,
@@ -90,11 +92,11 @@ func.func @f32(%ctx: !hip.context, %q: tensor<1x4x16xf32>,
 // -----
 
 // Causal masking is not decomposed, whatever the score count.
-// CHECK-LABEL: func.func @causal
+// CHECK-LABEL: func.func @main_graph({{.*}}tensor<1x4x16xf16>
 // CHECK: hip.multi_head_attention
 // CHECK-NOT: hip.matmul
-func.func @causal(%ctx: !hip.context, %q: tensor<1x4x16xf16>,
-                  %k: tensor<1x4x16xf16>, %v: tensor<1x4x16xf16>)
+func.func @main_graph(%ctx: !hip.context, %q: tensor<1x4x16xf16>,
+                      %k: tensor<1x4x16xf16>, %v: tensor<1x4x16xf16>)
     -> tensor<1x4x16xf16> {
   %empty = tensor.empty() : tensor<1x4x16xf16>
   %r = hip.multi_head_attention(%ctx) ins(%q, %k, %v : tensor<1x4x16xf16>,

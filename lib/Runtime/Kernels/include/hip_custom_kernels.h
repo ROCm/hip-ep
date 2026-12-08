@@ -1405,8 +1405,9 @@ HIP_KERNEL_API int hip_mha_add_bias(void *stream, const void *src,
                                     const void *bias, void *dst, int64_t rows,
                                     int hidden);
 
-/* hip_mha_key_padding_mask_f32: sets masked scores of the fp32 matrix
- * S[B*N, sq, skv] to `fill` (the op's mask_filter_value). int32 mask layouts:
+/* hip_mha_key_padding_mask_f32: adds `fill` (the op's mask_filter_value, a
+ * penalty as in ORT) to the masked scores of the fp32 matrix S[B*N, sq, skv].
+ * int32 mask layouts:
  *   mask_rank 1: [B] valid key length per batch; keys j >= len[b] are masked
  *   mask_rank 2: [B, skv]     0 = masked key
  *   mask_rank 3: [B, sq, skv] 0 = masked (query, key) pair

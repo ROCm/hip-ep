@@ -89,35 +89,68 @@ void testArtifactTarget() {
   setEnv("HIP_ROCMLIR_SKIP_BENCHMARKING", nullptr);
   setEnv("ROCK_ARCH", "gfx9999");
   setEnv("HIPDNN_EP_ROCMLIR", "1");
+  // The attention suffix depends on these three, so pin them. The f32 score
+  // threshold defaults to the device L2 size, which is 0 for an arch that is
+  // not the device.
+  setEnv("HIPDNN_EP_ROCMLIR_NO_ATTENTION", nullptr);
+  setEnv("HIPDNN_EP_ROCMLIR_ATTENTION_F32_MIN_SCORE_BYTES", nullptr);
+  setEnv("HIPDNN_EP_MHA_DECOMPOSE_PREFILL_MIN_SCORES", nullptr);
+  // 2^24 scores per head, the default f16 prefill threshold.
+  const std::string attn = "+attention-mha=16777216";
 
   setEnv("HIPDNN_EP_ROCMLIR_AUTOTUNE", nullptr);
   setEnv("HIPDNN_EP_ROCMLIR_SPLITK", nullptr);
-  expectEq(rocMlirArtifactTarget(), "gfx9999+autotune=quick",
+  expectEq(rocMlirArtifactTarget(), "gfx9999+autotune=quick" + attn,
            "no +cu= suffix when ROCK_ARCH is not the device");
-  expectEq(rocMlirArtifactTargetFor(&noCU), "gfx9999+autotune=quick",
+  expectEq(rocMlirArtifactTargetFor(&noCU), "gfx9999+autotune=quick" + attn,
            "no +cu= suffix without a known count");
 
-  expectEq(rocMlirArtifactTargetFor(&twentyCU), "gfx9999+autotune=quick+cu=20",
+  expectEq(rocMlirArtifactTargetFor(&twentyCU),
+           "gfx9999+autotune=quick+cu=20" + attn,
            "+cu= suffix carries the count");
 
   setEnv("HIPDNN_EP_ROCMLIR_SPLITK", "1");
-  expectEq(rocMlirArtifactTargetFor(&twentyCU), "gfx9999+autotune=quick+cu=20",
+  expectEq(rocMlirArtifactTargetFor(&twentyCU),
+           "gfx9999+autotune=quick+cu=20" + attn,
            "quick tuning has no +splitk suffix");
 
   setEnv("HIPDNN_EP_ROCMLIR_AUTOTUNE", "exhaustive");
   expectEq(
       rocMlirArtifactTargetFor(&twentyCU),
-      "gfx9999+autotune=exhaustive+cu=20+splitk",
+      "gfx9999+autotune=exhaustive+cu=20+splitk" + attn,
       "+splitk suffix for exhaustive tuning with HIPDNN_EP_ROCMLIR_SPLITK");
 
   setEnv("HIPDNN_EP_ROCMLIR_SPLITK", nullptr);
   expectEq(rocMlirArtifactTargetFor(&twentyCU),
-           "gfx9999+autotune=exhaustive+cu=20",
+           "gfx9999+autotune=exhaustive+cu=20" + attn,
            "no +splitk suffix without HIPDNN_EP_ROCMLIR_SPLITK");
 
   setEnv("HIP_ROCMLIR_SKIP_BENCHMARKING", "1");
-  expectEq(rocMlirArtifactTargetFor(&twentyCU), "gfx9999+cu=20",
+  expectEq(rocMlirArtifactTargetFor(&twentyCU), "gfx9999+cu=20" + attn,
            "an untuned artifact still records the count");
+
+  // Attention suffix: +attention, then -f32=<bytes>, then -mha=<scores>.
+  setEnv("HIPDNN_EP_MHA_DECOMPOSE_PREFILL_MIN_SCORES", "4096");
+  expectEq(rocMlirArtifactTargetFor(&twentyCU),
+           "gfx9999+cu=20+attention-mha=4096",
+           "the prefill threshold env var is recorded as -mha=");
+  setEnv("HIPDNN_EP_MHA_DECOMPOSE_PREFILL_MIN_SCORES", "0");
+  expectEq(rocMlirArtifactTargetFor(&twentyCU), "gfx9999+cu=20+attention",
+           "a zero prefill threshold records +attention alone");
+  setEnv("HIPDNN_EP_ROCMLIR_ATTENTION_F32_MIN_SCORE_BYTES", "1048576");
+  expectEq(rocMlirArtifactTargetFor(&twentyCU),
+           "gfx9999+cu=20+attention-f32=1048576",
+           "the f32 score threshold is recorded as -f32=");
+  setEnv("HIPDNN_EP_MHA_DECOMPOSE_PREFILL_MIN_SCORES", "4096");
+  expectEq(rocMlirArtifactTargetFor(&twentyCU),
+           "gfx9999+cu=20+attention-f32=1048576-mha=4096",
+           "-mha= follows -f32=");
+  setEnv("HIPDNN_EP_ROCMLIR_NO_ATTENTION", "1");
+  expectEq(rocMlirArtifactTargetFor(&twentyCU), "gfx9999+cu=20",
+           "NO_ATTENTION drops the attention suffix whatever the thresholds");
+  setEnv("HIPDNN_EP_ROCMLIR_NO_ATTENTION", nullptr);
+  setEnv("HIPDNN_EP_ROCMLIR_ATTENTION_F32_MIN_SCORE_BYTES", nullptr);
+  setEnv("HIPDNN_EP_MHA_DECOMPOSE_PREFILL_MIN_SCORES", nullptr);
 
   setEnv("HIPDNN_EP_ROCMLIR", nullptr);
   expectEq(rocMlirArtifactTarget(), "", "empty target with rocMLIR off");

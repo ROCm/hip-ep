@@ -426,8 +426,10 @@ __global__ void mha_key_padding_mask_f32_kernel(float *__restrict__ S,
     masked = mask[(int64_t)b * skv + j] == 0;
   else
     masked = mask[((int64_t)b * sq + i) * skv + j] == 0;
+  // Additive, like ORT: mask_filter_value is a penalty on the score, not a
+  // replacement. A score already at -inf (causal mask) stays there.
   if (masked)
-    S[(int64_t)bn * per_head + idx] = fill;
+    S[(int64_t)bn * per_head + idx] += fill;
 }
 
 }  // namespace

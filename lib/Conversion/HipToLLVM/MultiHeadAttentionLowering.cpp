@@ -5,6 +5,9 @@
 
 #include "HipToLLVMUtils.h"
 
+#include <algorithm>
+#include <array>
+
 namespace mlir {
 namespace hip {
 namespace {
@@ -35,6 +38,14 @@ struct MultiHeadAttentionOpLowering
     if (bf16)
       return rewriter.notifyMatchFailure(op,
                                          "bf16 would be reinterpreted as f16");
+
+    // The runtime reads key and value as [B, seq_kv, hidden]. A rank-4 BNSH or
+    // rank-5 packed layout would take its dims from the wrong axes, so refuse
+    // it here rather than run on misread extents.
+    for (Value operand : {op.getKey(), op.getValue()})
+      if (operand && cast<MemRefType>(operand.getType()).getRank() != 3)
+        return rewriter.notifyMatchFailure(
+            op, "runtime supports only rank-3 [B, S, hidden] key and value");
 
     Location loc = op.getLoc();
     ModuleOp module = op->getParentOfType<ModuleOp>();
@@ -167,27 +178,42 @@ struct MultiHeadAttentionOpLowering
     Value elemSizeVal = createI64Const(elementSizeBytes);
     Value queryRankVal = createI64Const(queryRank);
 
-    // key_padding_mask rank and dim 0 let the runtime tell [B] key lengths
+    // key_padding_mask rank and extents let the runtime tell [B] key lengths
     // from [B, seq_kv] / [B, seq_q, seq_kv] masks and from the unsupported
-    // [2B] / [3B] forms. Rank -1 marks a non-int32 mask for the runtime to
-    // reject.
+    // [2B] / [3B] forms, and check that each extent matches the problem.
+    // Extents past the rank are 0. Rank -1 marks a non-int32 mask for the
+    // runtime to reject.
     Value maskRankVal = createI64Const(0);
-    Value maskDim0 = createI64Const(0);
+    std::array<Value, 3> maskDims = {createI64Const(0), createI64Const(0),
+                                     createI64Const(0)};
     if (op.getKeyPaddingMask()) {
       auto maskType = cast<MemRefType>(op.getKeyPaddingMask().getType());
       if (!maskType.getElementType().isInteger(32)) {
         maskRankVal = createI64Const(-1);
       } else {
         maskRankVal = createI64Const(maskType.getRank());
-        if (maskType.getRank() >= 1)
-          maskDim0 =
-              getMemRefDimSize(maskType, /*dimIdx=*/0,
-                               adaptor.getKeyPaddingMask(), rewriter, loc);
+        for (int64_t d = 0; d < std::min<int64_t>(maskType.getRank(), 3); ++d)
+          maskDims[d] = getMemRefDimSize(
+              maskType, d, adaptor.getKeyPaddingMask(), rewriter, loc);
       }
     }
 
+    // The runtime reads the bias as 3 * hidden elements of the query type.
+    // Pass its length when it is a rank-1 tensor of that type, and -1 for
+    // anything else so the runtime rejects it.
+    Value biasLen = createI64Const(0);
+    if (op.getBias()) {
+      auto biasType = cast<MemRefType>(op.getBias().getType());
+      if (biasType.getRank() == 1 &&
+          biasType.getElementType() == queryType.getElementType())
+        biasLen = getMemRefDimSize(biasType, /*dimIdx=*/0, adaptor.getBias(),
+                                   rewriter, loc);
+      else
+        biasLen = createI64Const(-1);
+    }
+
     // === Build call ===
-    // wrap_multi_head_attention signature (declared in hipdnn_ep_runtime.h).
+    // wrap_multi_head_attention_v2 signature (declared in hipdnn_ep_runtime.h).
     SmallVector<Type> paramTypes = {
         ptrType, // state
         i32Type, // op_state_slot
@@ -212,7 +238,7 @@ struct MultiHeadAttentionOpLowering
         f32Type, // mask_filter_value
         f32Type, // scale
         i64Type, // unidirectional
-        // Shape info (10 values)
+        // Shape info (13 values)
         i64Type, // batch_size
         i64Type, // seq_len_q
         i64Type, // seq_len_kv
@@ -222,7 +248,10 @@ struct MultiHeadAttentionOpLowering
         i64Type, // query_rank
         i64Type, // element_size_bytes
         i64Type, // key_padding_mask_rank
-        i64Type  // key_padding_mask_dim0
+        i64Type, // key_padding_mask_dim0
+        i64Type, // key_padding_mask_dim1
+        i64Type, // key_padding_mask_dim2
+        i64Type  // bias_len
     };
 
     FailureOr<LLVM::LLVMFuncOp> funcOp = LLVM::lookupOrCreateFn(
@@ -243,9 +272,10 @@ struct MultiHeadAttentionOpLowering
         outputPtr, presentKeyPtr, presentValuePtr, qkPtr,
         // Attributes (4)
         numHeads, maskFilterValue, scale, unidirectional,
-        // Shape info (10)
+        // Shape info (13)
         batchSize, seqLenQ, seqLenKV, queryHidden, vHidden, headSize,
-        queryRankVal, elemSizeVal, maskRankVal, maskDim0};
+        queryRankVal, elemSizeVal, maskRankVal, maskDims[0], maskDims[1],
+        maskDims[2], biasLen};
 
     LLVM::CallOp::create(rewriter, loc, *funcOp, args);
 

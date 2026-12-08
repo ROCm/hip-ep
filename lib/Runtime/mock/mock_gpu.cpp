@@ -703,7 +703,7 @@ int wrap_group_query_attention_v5(
       key_bias_len);
 }
 
-int wrap_multi_head_attention(
+int wrap_multi_head_attention_v2(
     RuntimeState *state, int op_state_slot,
     // Inputs (10)
     void *query, void *key, void *value, void *bias, void *key_padding_mask,
@@ -714,13 +714,15 @@ int wrap_multi_head_attention(
     // Attributes (4)
     int64_t num_heads, float mask_filter_value, float scale,
     int64_t unidirectional,
-    // Shape info (10)
+    // Shape info (13)
     int64_t batch_size, int64_t seq_len_q, int64_t seq_len_kv,
     int64_t query_hidden, int64_t v_hidden, int64_t head_size,
     int64_t query_rank, int64_t element_size_bytes,
-    int64_t key_padding_mask_rank, int64_t key_padding_mask_dim0) {
+    int64_t key_padding_mask_rank, int64_t key_padding_mask_dim0,
+    int64_t key_padding_mask_dim1, int64_t key_padding_mask_dim2,
+    int64_t bias_len) {
   if (!state) {
-    fprintf(stderr, "Invalid state in wrap_multi_head_attention\n");
+    fprintf(stderr, "Invalid state in wrap_multi_head_attention_v2\n");
     return -1;
   }
   (void)op_state_slot;
@@ -737,7 +739,7 @@ int wrap_multi_head_attention(
   (void)present_value;
   (void)qk;
 
-  MOCK_PRINT("[MOCK] wrap_multi_head_attention(\n");
+  MOCK_PRINT("[MOCK] wrap_multi_head_attention_v2(\n");
   MOCK_PRINT("[MOCK]   num_heads=%lld, mask_filter_value=%f, scale=%f, "
              "unidirectional=%lld,\n",
              (long long)num_heads, (double)mask_filter_value, (double)scale,
@@ -751,12 +753,36 @@ int wrap_multi_head_attention(
              "query_rank=%lld, elem_size=%lld,\n",
              (long long)query_hidden, (long long)v_hidden, (long long)head_size,
              (long long)query_rank, (long long)element_size_bytes);
-  MOCK_PRINT("[MOCK]   bias=%s, key_padding_mask_rank=%lld, "
-             "key_padding_mask_dim0=%lld)\n",
-             bias ? "yes" : "null", (long long)key_padding_mask_rank,
-             (long long)key_padding_mask_dim0);
+  MOCK_PRINT("[MOCK]   bias=%s, bias_len=%lld, key_padding_mask_rank=%lld, "
+             "key_padding_mask_dims=%lld,%lld,%lld)\n",
+             bias ? "yes" : "null", (long long)bias_len,
+             (long long)key_padding_mask_rank, (long long)key_padding_mask_dim0,
+             (long long)key_padding_mask_dim1,
+             (long long)key_padding_mask_dim2);
 
   return 0;
+}
+
+// The earlier entry point (8 shape values, no bias or mask), kept for bitcode
+// compiled before wrap_multi_head_attention_v2.
+int wrap_multi_head_attention(
+    RuntimeState *state, int op_state_slot, void *query, void *key, void *value,
+    void *bias, void *key_padding_mask, void *attention_bias, void *past_key,
+    void *past_value, void *past_sequence_length, void *cache_indirection,
+    void *output, void *present_key, void *present_value, void *qk,
+    int64_t num_heads, float mask_filter_value, float scale,
+    int64_t unidirectional, int64_t batch_size, int64_t seq_len_q,
+    int64_t seq_len_kv, int64_t query_hidden, int64_t v_hidden,
+    int64_t head_size, int64_t query_rank, int64_t element_size_bytes) {
+  if (bias || key_padding_mask)
+    return -1;
+  return wrap_multi_head_attention_v2(
+      state, op_state_slot, query, key, value, bias, key_padding_mask,
+      attention_bias, past_key, past_value, past_sequence_length,
+      cache_indirection, output, present_key, present_value, qk, num_heads,
+      mask_filter_value, scale, unidirectional, batch_size, seq_len_q,
+      seq_len_kv, query_hidden, v_hidden, head_size, query_rank,
+      element_size_bytes, 0, 0, 0, 0, 0);
 }
 
 int wrap_paged_attention(RuntimeState *state, void *query, void *key,

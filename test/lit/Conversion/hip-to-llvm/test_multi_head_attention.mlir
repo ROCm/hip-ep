@@ -29,7 +29,7 @@ module {
 }
 
 // CHECK-LABEL: llvm.func @test_multi_head_attention_lowering
-// CHECK: llvm.call @wrap_multi_head_attention
+// CHECK: llvm.call @wrap_multi_head_attention_v2
 // CHECK-SAME: -> i32
 
 // Verify signature:
@@ -39,9 +39,10 @@ module {
 //                output, present_key(NULL), present_value(NULL), qk(NULL)
 // - 4 attributes: num_heads=32, mask_filter_value=-10000.0, scale=0.0883883461,
 //                 unidirectional=0
-// - 8 shape params: batch_size=1, seq_len_q=128, seq_len_kv=128,
+// - 13 shape params: batch_size=1, seq_len_q=128, seq_len_kv=128,
 //                   query_hidden=4096, v_hidden=4096, head_size=0,
-//                   query_rank=3, element_size_bytes=2
+//                   query_rank=3, element_size_bytes=2, then the mask rank,
+//                   mask dims 0-2 and bias_len (all 0 here: no mask, no bias)
 // - 1 i32: op_state_slot (per-instance MhaState; threaded by
 //          --assign-op-state-slots, replaces shared RuntimeState::mha_gemm_cache)
 
@@ -73,12 +74,13 @@ module {
 // CHECK: llvm.extractvalue {{.*}}[3, 0]
 // CHECK: llvm.extractvalue {{.*}}[3, 1]
 // CHECK: llvm.extractvalue {{.*}}[3, 2]
-// CHECK: llvm.call @wrap_multi_head_attention
+// CHECK: llvm.call @wrap_multi_head_attention_v2
 // CHECK-SAME: -> i32
 
 // =============================================================================
-// bias + 1-D key_padding_mask ([B] valid key lengths). The call carries two
-// trailing i64 args, the mask rank and mask dim 0 (the batch size).
+// bias + 1-D key_padding_mask ([B] valid key lengths). The call carries five
+// trailing i64 args: the mask rank, mask dims 0-2 (extents past the rank are
+// 0), and the bias length.
 // =============================================================================
 module {
   func.func @test_multi_head_attention_bias_padding_mask(
@@ -103,5 +105,5 @@ module {
 }
 
 // CHECK-LABEL: llvm.func @test_multi_head_attention_bias_padding_mask
-// CHECK: llvm.call @wrap_multi_head_attention
-// CHECK-SAME: f32, f32, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) -> i32
+// CHECK: llvm.call @wrap_multi_head_attention_v2
+// CHECK-SAME: f32, f32, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) -> i32

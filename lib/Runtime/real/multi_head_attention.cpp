@@ -45,7 +45,8 @@
 //   3. V transpose [B, S_kv, N, H] -> [B, N, S_kv, H]   (skipped when S_kv==1)
 //   4. Score GEMM: S_f32 = (Q @ K^T) * scale   (fp16->fp32, batched B*N)
 //   5. Causal mask  (only if unidirectional == 1), then key padding mask
-//      (only if key_padding_mask is present; masked scores = mask_filter_value)
+//      (only if key_padding_mask is present; masked scores +=
+//      mask_filter_value)
 //   6. Softmax:    P_f16 = softmax(S_f32)      (fp32->fp16)
 //   7. Value GEMM: O_BNSH = P_f16 @ V          (fp16, batched B*N)
 //   8. O transpose [B, N, S_q, H] -> [B, S_q, N, H]    (skipped when S_q==1)
@@ -326,7 +327,9 @@ static int multi_head_attention_impl(
     int64_t unidirectional, int64_t batch_size, int64_t seq_len_q,
     int64_t seq_len_kv, int64_t query_hidden, int64_t v_hidden,
     int64_t head_size, int64_t query_rank, int64_t element_size_bytes,
-    int64_t key_padding_mask_rank, int64_t key_padding_mask_dim0) {
+    int64_t key_padding_mask_rank, int64_t key_padding_mask_dim0,
+    int64_t key_padding_mask_dim1, int64_t key_padding_mask_dim2,
+    int64_t bias_len) {
   OP_PROFILE(
       "multi_head_attention",
       [&] {
@@ -400,17 +403,27 @@ static int multi_head_attention_impl(
   }
   // Only the per-batch forms index cleanly: [B] lengths, [B,Skv], [B,Sq,Skv].
   // A rank-1 mask of 2B / 3B elements carries start offsets as well and is
-  // not implemented.
-  if (key_padding_mask &&
-      (key_padding_mask_rank < 1 || key_padding_mask_rank > 3 ||
-       key_padding_mask_dim0 != batch_size)) {
-    fprintf(stderr,
-            "error: [multi_head_attention] unsupported key_padding_mask "
-            "(rank=%lld dim0=%lld batch=%lld); only int32 [B], [B,Skv] and "
-            "[B,Sq,Skv] are implemented\n",
-            (long long)key_padding_mask_rank, (long long)key_padding_mask_dim0,
-            (long long)batch_size);
-    return -1;
+  // not implemented. The kernel indexes the mask with these extents, so every
+  // one must match the problem, not only the batch.
+  if (key_padding_mask) {
+    bool mask_ok = key_padding_mask_rank >= 1 && key_padding_mask_rank <= 3 &&
+                   key_padding_mask_dim0 == batch_size;
+    if (mask_ok && key_padding_mask_rank == 2)
+      mask_ok = key_padding_mask_dim1 == seq_len_kv;
+    if (mask_ok && key_padding_mask_rank == 3)
+      mask_ok = key_padding_mask_dim1 == seq_len_q &&
+                key_padding_mask_dim2 == seq_len_kv;
+    if (!mask_ok) {
+      fprintf(
+          stderr,
+          "error: [multi_head_attention] unsupported key_padding_mask "
+          "(rank=%lld dims=%lld,%lld,%lld; batch=%lld sq=%lld skv=%lld); "
+          "only int32 [B], [B,Skv] and [B,Sq,Skv] are implemented\n",
+          (long long)key_padding_mask_rank, (long long)key_padding_mask_dim0,
+          (long long)key_padding_mask_dim1, (long long)key_padding_mask_dim2,
+          (long long)batch_size, (long long)seq_len_q, (long long)seq_len_kv);
+      return -1;
+    }
   }
   if (present_key || present_value || qk) {
     fprintf(stderr,
@@ -465,6 +478,15 @@ static int multi_head_attention_impl(
             "%lld) != query_hidden (%lld)\n",
             (long long)N, (long long)H, (long long)hidden,
             (long long)query_hidden);
+    return -1;
+  }
+  // The bias is read as 3 * hidden elements of the query's type (the lowering
+  // passes -1 for a bias of another rank or element type).
+  if (bias && bias_len != 3 * hidden) {
+    fprintf(stderr,
+            "error: [multi_head_attention] bias must be a rank-1 tensor of "
+            "3*hidden=%lld elements of the query type (got length %lld)\n",
+            (long long)(3 * hidden), (long long)bias_len);
     return -1;
   }
 
@@ -830,7 +852,9 @@ cleanup:
   return result;
 }
 
-extern "C" int wrap_multi_head_attention(
+// The lowering emits wrap_multi_head_attention_v2. Its signature carries the
+// full mask extents and the bias length, so the runtime can validate them.
+extern "C" int wrap_multi_head_attention_v2(
     RuntimeState *state,
     // Per-instance op-state slot (MhaState: this layer's GEMM descriptor cache)
     int op_state_slot, void *query, void *key, void *value, void *bias,
@@ -841,15 +865,51 @@ extern "C" int wrap_multi_head_attention(
     int64_t unidirectional, int64_t batch_size, int64_t seq_len_q,
     int64_t seq_len_kv, int64_t query_hidden, int64_t v_hidden,
     int64_t head_size, int64_t query_rank, int64_t element_size_bytes,
-    int64_t key_padding_mask_rank, int64_t key_padding_mask_dim0) {
+    int64_t key_padding_mask_rank, int64_t key_padding_mask_dim0,
+    int64_t key_padding_mask_dim1, int64_t key_padding_mask_dim2,
+    int64_t bias_len) {
   int status = multi_head_attention_impl(
       state, op_state_slot, query, key, value, bias, key_padding_mask,
       attention_bias, past_key, past_value, past_sequence_length,
       cache_indirection, output, present_key, present_value, qk, num_heads,
       mask_filter_value, scale, unidirectional, batch_size, seq_len_q,
       seq_len_kv, query_hidden, v_hidden, head_size, query_rank,
-      element_size_bytes, key_padding_mask_rank, key_padding_mask_dim0);
+      element_size_bytes, key_padding_mask_rank, key_padding_mask_dim0,
+      key_padding_mask_dim1, key_padding_mask_dim2, bias_len);
   if (status != 0 && state)
     hipdnn_ep_state_set_error_flag(state, status);
   return status;
+}
+
+// The earlier ABI: no bias or key_padding_mask. Bitcode compiled before
+// wrap_multi_head_attention_v2 (a cached artifact) calls it with that
+// signature, and the 10-value form this symbol briefly had would read garbage
+// from those calls, so the symbol keeps the original one. A caller that passes
+// a bias or a mask is refused, as it was then.
+extern "C" int wrap_multi_head_attention(
+    RuntimeState *state, int op_state_slot, void *query, void *key, void *value,
+    void *bias, void *key_padding_mask, void *attention_bias, void *past_key,
+    void *past_value, void *past_sequence_length, void *cache_indirection,
+    void *output, void *present_key, void *present_value, void *qk,
+    int64_t num_heads, float mask_filter_value, float scale,
+    int64_t unidirectional, int64_t batch_size, int64_t seq_len_q,
+    int64_t seq_len_kv, int64_t query_hidden, int64_t v_hidden,
+    int64_t head_size, int64_t query_rank, int64_t element_size_bytes) {
+  if (bias || key_padding_mask) {
+    fprintf(stderr,
+            "error: [multi_head_attention] bias / key_padding_mask need the "
+            "wrap_multi_head_attention_v2 entry point; recompile the model\n");
+    if (state)
+      hipdnn_ep_state_set_error_flag(state, -1);
+    return -1;
+  }
+  return wrap_multi_head_attention_v2(
+      state, op_state_slot, query, key, value, bias, key_padding_mask,
+      attention_bias, past_key, past_value, past_sequence_length,
+      cache_indirection, output, present_key, present_value, qk, num_heads,
+      mask_filter_value, scale, unidirectional, batch_size, seq_len_q,
+      seq_len_kv, query_hidden, v_hidden, head_size, query_rank,
+      element_size_bytes, /*key_padding_mask_rank=*/0,
+      /*key_padding_mask_dim0=*/0, /*key_padding_mask_dim1=*/0,
+      /*key_padding_mask_dim2=*/0, /*bias_len=*/0);
 }
