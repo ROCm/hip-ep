@@ -21,6 +21,7 @@
 
 #include "hip/Dialect/Ggml/IR/GgmlShapeExpr.h"
 
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/StringRef.h"
@@ -29,8 +30,10 @@
 
 #include <functional>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 
 namespace mlir {
 namespace ggml {
@@ -114,9 +117,17 @@ public:
   /// multiply those two, and divide the product by either.
   void declareProduct(llvm::StringRef product, llvm::StringRef a,
                       llvm::StringRef b) {
-    products.push_back({product, a, b});
+    // Copies share the table they were made with; a declaration into a
+    // shared one copies it first.
+    if (!products)
+      products = std::make_shared<Products>();
+    else if (products.use_count() > 1)
+      products = std::make_shared<Products>(*products);
+    products->factors.try_emplace(product, a, b);
+    products->byFactors.try_emplace(std::make_pair(a, b), product);
+    products->byFactors.try_emplace(std::make_pair(b, a), product);
   }
-  bool hasProducts() const { return !products.empty(); }
+  bool hasProducts() const { return products && !products->factors.empty(); }
 
   /// What a product no affine expression holds is instead, where whoever
   /// derives has a name for it: an unknown of its own, equal to the product,
@@ -136,7 +147,7 @@ public:
       return *product;
     // Sums multiply term by term, each pair of symbols a declared product:
     // (columns + 1) x rows is blocks + rows.
-    if (!products.empty()) {
+    if (hasProducts()) {
       Expr result = normalize({}, 0);
       const auto parts = [&](const Expr &e) {
         llvm::SmallVector<Expr, 4> split;
@@ -219,38 +230,28 @@ public:
     const int64_t coefficient = n->second / d->second;
     if (n->first == d->first)
       return constant(coefficient);
-    for (const Product &p : products) {
-      if (p.product != n->first)
-        continue;
-      if (p.a == d->first)
-        return normalize({{p.b, coefficient}}, 0);
-      if (p.b == d->first)
-        return normalize({{p.a, coefficient}}, 0);
-    }
+    std::optional<Factors> top = factorsOf(n->first);
+    if (top && top->first == d->first)
+      return normalize({{top->second, coefficient}}, 0);
+    if (top && top->second == d->first)
+      return normalize({{top->first, coefficient}}, 0);
     // Two declared products of a factor alike (the cells times the step's
     // tokens over the cells times a sequence's): the others' quotient.
-    for (const Product &top : products) {
-      if (top.product != n->first)
-        continue;
-      for (const Product &bottom : products) {
-        if (bottom.product != d->first)
-          continue;
-        std::optional<llvm::StringRef> over, under;
-        if (top.a == bottom.a)
-          over = top.b, under = bottom.b;
-        else if (top.a == bottom.b)
-          over = top.b, under = bottom.a;
-        else if (top.b == bottom.a)
-          over = top.a, under = bottom.b;
-        else if (top.b == bottom.b)
-          over = top.a, under = bottom.a;
-        if (!over)
-          continue;
+    if (std::optional<Factors> bottom = factorsOf(d->first); top && bottom) {
+      std::optional<llvm::StringRef> over, under;
+      if (top->first == bottom->first)
+        over = top->second, under = bottom->second;
+      else if (top->first == bottom->second)
+        over = top->second, under = bottom->first;
+      else if (top->second == bottom->first)
+        over = top->first, under = bottom->second;
+      else if (top->second == bottom->second)
+        over = top->first, under = bottom->first;
+      if (over)
         if (std::optional<Expr> rest =
                 quotient(normalize({{*over, coefficient}}, 0),
                          normalize({{*under, 1}}, 0)))
           return rest;
-      }
     }
     return std::nullopt;
   }
@@ -261,26 +262,38 @@ public:
   /// the step's tokens).
   std::optional<llvm::StringRef> regrouped(llvm::StringRef whole,
                                            llvm::StringRef c) const {
-    for (const Product &p : products) {
-      if (p.product != whole)
-        continue;
-      if (std::optional<llvm::StringRef> bc = productOf(p.b, c))
-        if (std::optional<llvm::StringRef> all = productOf(p.a, *bc))
-          return all;
-      if (std::optional<llvm::StringRef> ac = productOf(p.a, c))
-        if (std::optional<llvm::StringRef> all = productOf(p.b, *ac))
-          return all;
-    }
+    std::optional<Factors> p = factorsOf(whole);
+    if (!p)
+      return std::nullopt;
+    if (std::optional<llvm::StringRef> bc = productOf(p->second, c))
+      if (std::optional<llvm::StringRef> all = productOf(p->first, *bc))
+        return all;
+    if (std::optional<llvm::StringRef> ac = productOf(p->first, c))
+      if (std::optional<llvm::StringRef> all = productOf(p->second, *ac))
+        return all;
     return std::nullopt;
   }
 
   /// The declared product of `a` and `b`, in either order.
   std::optional<llvm::StringRef> productOf(llvm::StringRef a,
                                            llvm::StringRef b) const {
-    for (const Product &p : products)
-      if ((p.a == a && p.b == b) || (p.a == b && p.b == a))
-        return p.product;
-    return std::nullopt;
+    if (!products)
+      return std::nullopt;
+    auto found = products->byFactors.find(std::make_pair(a, b));
+    if (found == products->byFactors.end())
+      return std::nullopt;
+    return found->second;
+  }
+
+  using Factors = std::pair<llvm::StringRef, llvm::StringRef>;
+  /// The factors of the declared product `product`.
+  std::optional<Factors> factorsOf(llvm::StringRef product) const {
+    if (!products)
+      return std::nullopt;
+    auto found = products->factors.find(product);
+    if (found == products->factors.end())
+      return std::nullopt;
+    return found->second;
   }
 
   /// Divides an extent exactly. GGML's integer division would round, so a
@@ -365,8 +378,12 @@ private:
     return nonAffine("product of two request-dependent extents is not affine");
   }
 
-  struct Product {
-    llvm::StringRef product, a, b;
+  /// The declared products, by name and by factors (in both orders).
+  struct Products {
+    llvm::DenseMap<llvm::StringRef, std::pair<llvm::StringRef, llvm::StringRef>>
+        factors;
+    llvm::DenseMap<std::pair<llvm::StringRef, llvm::StringRef>, llvm::StringRef>
+        byFactors;
   };
 
   static bool divisionOverflows(int64_t numerator, int64_t denominator) {
@@ -385,7 +402,8 @@ private:
 
   FailureKind failureKind = FailureKind::None;
   std::string failure;
-  llvm::SmallVector<Product, 1> products;
+  // Shared by copies (a rule's scratch arithmetic copies this one often).
+  std::shared_ptr<Products> products;
 };
 
 /// The attribute spelling of `expression`: an integer when it does not vary,
