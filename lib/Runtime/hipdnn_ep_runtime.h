@@ -452,7 +452,8 @@ bool hipdnn_ep_op_states_alloc(RuntimeState *state, int64_t n);
 // after the graph by inference_compute). Intended for operators that detect
 // runtime-invalid inputs (e.g. Range delta==0, ArgMax of an empty axis) and
 // need to propagate an error code back through main_graph. Generated graphs
-// discard most wrap_* statuses, so a nonzero status must also be stored here.
+// now handle wrap_* return values; host wrappers keep setting this flag so
+// artifacts compiled before that change still report failures.
 void *hipdnn_ep_state_get_error_flag_device_ptr(RuntimeState *state);
 int hipdnn_ep_state_reset_error_flag(RuntimeState *state);
 int hipdnn_ep_state_set_error_flag(RuntimeState *state, int code);
@@ -656,6 +657,13 @@ void hipdnn_ep_tensor_free_input(RuntimeState *state, TensorBuffer *buffer);
 // Synchronize the GPU stream and print PERF/profile timing (if enabled).
 // Called by generated code after compute, before free_input.
 int hipdnn_ep_stream_sync(RuntimeState *state);
+
+// Host temporaries in generated graphs with early exits. The caller owns a
+// null-initialized head slot; free accepts only pointers from this allocator.
+void *hipdnn_ep_graph_host_alloc(void **head, size_t bytes);
+void hipdnn_ep_graph_host_free(void *ptr);
+// Drain work that may still use the host buffers, then clear the list.
+void hipdnn_ep_graph_host_cleanup(RuntimeState *state, void **head);
 
 // Per-operator profiling state accessor (OpProfileState*, gated on
 // HIPDNN_EP_PERF)
@@ -2205,6 +2213,34 @@ int wrap_kquant_swiglu_q8_1(RuntimeState *state,
                             int64_t output_dim1, int64_t output_dim2, int64_t K,
                             int64_t N, int64_t gate_format_id,
                             int64_t up_format_id);
+
+// A mixture of experts' products. Packed weights are [expert_count, N, K];
+// expert_ids [T, S] i32 choose an expert per route; route s of token t reads
+// Q8_1 activation row (t, s % R) of [T, R, K].
+int wrap_kquant_mul_mat_id_q8_1(RuntimeState *state,
+                                const void *quantized_activations,
+                                const void *packed_weights,
+                                const int32_t *expert_ids, float *output,
+                                int64_t token_count, int64_t activation_routes,
+                                int64_t selected_experts, int64_t expert_count,
+                                int64_t N, int64_t K, int64_t format_id);
+
+// SiLU(gate projection) * up projection of each route, [T, S, N].
+int wrap_kquant_mul_mat_id_swiglu_q8_1(
+    RuntimeState *state, const void *quantized_activations,
+    const void *gate_weights, const void *up_weights, const int32_t *expert_ids,
+    float *output, int64_t token_count, int64_t activation_routes,
+    int64_t selected_experts, int64_t expert_count, int64_t N, int64_t K,
+    int64_t gate_format_id, int64_t up_format_id);
+
+// Activations [T, S, K] by their routes' experts, times route_weights [T, S],
+// added in route order: [T, N].
+int wrap_kquant_mul_mat_id_weighted_sum_q8_1(
+    RuntimeState *state, const void *quantized_activations,
+    const void *packed_weights, const int32_t *expert_ids,
+    const float *route_weights, float *output, int64_t token_count,
+    int64_t selected_experts, int64_t expert_count, int64_t N, int64_t K,
+    int64_t format_id);
 
 // query and output [B, S, H, D] f32; caches [B, C, G, D] f16; mask
 // [1|B, 1, S, C] f16. written_rows (nullable) holds written_row_count i64

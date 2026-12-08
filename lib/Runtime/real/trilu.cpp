@@ -38,13 +38,13 @@ int wrap_trilu(RuntimeState *state, void *input, void *output,
       },
       state);
   if (!state || !input || !output) {
-    fprintf(stderr, "[REAL] wrap_trilu: null argument\n");
+    fprintf(stderr, "error: [REAL] wrap_trilu: null argument\n");
     return -1;
   }
 
   int hip_dtype = hipdnn_ep_to_hip_dtype_trilu(data_type);
   if (hip_dtype < 0) {
-    fprintf(stderr, "[REAL] wrap_trilu: unsupported data_type %lld\n",
+    fprintf(stderr, "error: [REAL] wrap_trilu: unsupported data_type %lld\n",
             (long long)data_type);
     return -1;
   }
@@ -53,7 +53,8 @@ int wrap_trilu(RuntimeState *state, void *input, void *output,
   int result = hip_trilu(stream, input, output, input_elements, num_elements,
                          rows, cols, k, upper, hip_dtype);
   if (result != 0) {
-    fprintf(stderr, "[REAL] wrap_trilu: kernel launch failed (%d)\n", result);
+    fprintf(stderr, "error: [REAL] wrap_trilu: kernel launch failed (%d)\n",
+            result);
     return -1;
   }
   return 0;

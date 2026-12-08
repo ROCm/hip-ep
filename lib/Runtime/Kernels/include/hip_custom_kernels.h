@@ -4683,6 +4683,33 @@ HIP_KERNEL_API int hip_kquant_swiglu_q8_1(
     int64_t batch_count, int gate_format_id, int up_format_id,
     void *output_scratch, size_t output_scratch_size);
 
+/* A mixture of experts' products (GGML's MUL_MAT_ID). Packed weights are
+ * [E, N, K]: expert_count matrices one after another. expert_ids [T, S] chose
+ * an expert per route; route s of token t reads Q8_1 activation row
+ * (t, s % activation_routes) of [T, R, K]. Expert ids out of range set
+ * `device_error_flag` (an int on the device) and write NaN. */
+HIP_KERNEL_API int hip_kquant_mul_mat_id_q8_1(
+    void *stream, const void *quantized_activations, const void *packed_weights,
+    const int32_t *expert_ids, float *output, int64_t token_count,
+    int64_t activation_routes, int64_t selected_experts, int64_t expert_count,
+    int64_t N, int64_t K, int format_id, void *device_error_flag);
+
+/* SiLU(gate projection) * up projection of each route, output [T, S, N]. */
+HIP_KERNEL_API int hip_kquant_mul_mat_id_swiglu_q8_1(
+    void *stream, const void *quantized_activations, const void *gate_weights,
+    const void *up_weights, const int32_t *expert_ids, float *output,
+    int64_t token_count, int64_t activation_routes, int64_t selected_experts,
+    int64_t expert_count, int64_t N, int64_t K, int gate_format_id,
+    int up_format_id, void *device_error_flag);
+
+/* Each token's S routes (activations [T, S, K]) by their experts, each times
+ * route_weights [T, S], added in route order: output [T, N]. */
+HIP_KERNEL_API int hip_kquant_mul_mat_id_weighted_sum_q8_1(
+    void *stream, const void *quantized_activations, const void *packed_weights,
+    const int32_t *expert_ids, const float *route_weights, float *output,
+    int64_t token_count, int64_t selected_experts, int64_t expert_count,
+    int64_t N, int64_t K, int format_id, void *device_error_flag);
+
 /* The F32 activation is quantized into `q8_1_scratch` on the way. */
 HIP_KERNEL_API int hip_kquant_matmul(
     void *stream, const float *activation, const void *packed_weights,

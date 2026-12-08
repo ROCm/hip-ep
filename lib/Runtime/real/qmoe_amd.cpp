@@ -79,37 +79,40 @@ int wrap_qmoe_amd(
       !fc1_latent_scales || !fc2_latent_weights || !fc2_latent_scales ||
       !shared_fc1_weights || !shared_fc1_scales || !shared_fc2_weights ||
       !shared_fc2_scales || !router_weight || !output) {
-    fprintf(stderr, "wrap_qmoe_amd: null argument\n");
+    fprintf(stderr, "error: wrap_qmoe_amd: null argument\n");
     return -1;
   }
   if (use_correction_bias && !correction_bias) {
-    fprintf(stderr,
-            "wrap_qmoe_amd: use_correction_bias=1 but correction_bias is "
-            "null\n");
+    fprintf(
+        stderr,
+        "error: wrap_qmoe_amd: use_correction_bias=1 but correction_bias is "
+        "null\n");
     return -1;
   }
 
   // The compiler constrains both modes before emitting this call, so these are
   // a backstop against a caller that bypassed it rather than the primary gate.
   if (activation_type != HIPDNN_EP_QMOE_AMD_ACTIVATION_RELU2) {
-    fprintf(stderr,
-            "wrap_qmoe_amd: unsupported activation_type=%lld (only relu2 is "
-            "implemented)\n",
-            (long long)activation_type);
+    fprintf(
+        stderr,
+        "error: wrap_qmoe_amd: unsupported activation_type=%lld (only relu2 is "
+        "implemented)\n",
+        (long long)activation_type);
     return -1;
   }
   if (routing_type != HIPDNN_EP_QMOE_AMD_ROUTING_SIGMOID) {
-    fprintf(stderr,
-            "wrap_qmoe_amd: unsupported routing_type=%lld (only sigmoid is "
-            "implemented)\n",
-            (long long)routing_type);
+    fprintf(
+        stderr,
+        "error: wrap_qmoe_amd: unsupported routing_type=%lld (only sigmoid is "
+        "implemented)\n",
+        (long long)routing_type);
     return -1;
   }
 
   // fp16 only -- matches every QMoE sub-kernel this wrapper calls.
   if (elem_size != 2) {
     fprintf(stderr,
-            "wrap_qmoe_amd: only fp16 (elem_size=2) supported, got "
+            "error: wrap_qmoe_amd: only fp16 (elem_size=2) supported, got "
             "%lld\n",
             (long long)elem_size);
     return -1;
@@ -120,14 +123,14 @@ int wrap_qmoe_amd(
   // index the wrong expert slice instead of failing.
   if (expert_weight_bits != 4) {
     fprintf(stderr,
-            "wrap_qmoe_amd: only 4-bit expert weights supported, got "
+            "error: wrap_qmoe_amd: only 4-bit expert weights supported, got "
             "expert_weight_bits=%lld\n",
             (long long)expert_weight_bits);
     return -1;
   }
   if (block_size <= 0 || (block_size & 1) != 0) {
     fprintf(stderr,
-            "wrap_qmoe_amd: invalid block_size=%lld (must be a positive "
+            "error: wrap_qmoe_amd: invalid block_size=%lld (must be a positive "
             "even value matching the weights' quant block layout)\n",
             (long long)block_size);
     return -1;
@@ -136,7 +139,7 @@ int wrap_qmoe_amd(
       moe_intermediate_size <= 0 || shared_intermediate_size <= 0 ||
       num_experts <= 0 || k <= 0 || k > num_experts) {
     fprintf(stderr,
-            "wrap_qmoe_amd: invalid sizes (tokens=%lld hidden=%lld "
+            "error: wrap_qmoe_amd: invalid sizes (tokens=%lld hidden=%lld "
             "latent=%lld moe_inter=%lld shared_inter=%lld experts=%lld "
             "k=%lld)\n",
             (long long)num_tokens, (long long)hidden_size,
@@ -157,7 +160,7 @@ int wrap_qmoe_amd(
 
   void *stream = hipdnn_ep_state_get_stream(state);
   if (!stream) {
-    fprintf(stderr, "wrap_qmoe_amd: null stream\n");
+    fprintf(stderr, "error: wrap_qmoe_amd: null stream\n");
     return -1;
   }
   hipStream_t hip_stream = static_cast<hipStream_t>(stream);
@@ -246,7 +249,8 @@ int wrap_qmoe_amd(
   size_t total_scratch = off_shared_buf + sz_shared_buf;
 
   if (hipdnn_ep_state_ensure_qmoe_amd_scratch(state, total_scratch) != 0) {
-    fprintf(stderr, "wrap_qmoe_amd: ensure_qmoe_amd_scratch(%zu) failed\n",
+    fprintf(stderr,
+            "error: wrap_qmoe_amd: ensure_qmoe_amd_scratch(%zu) failed\n",
             total_scratch);
     return -1;
   }
@@ -339,9 +343,10 @@ int wrap_qmoe_amd(
 
     size_t total_host = align_up_64(num_experts * sizeof(int32_t));
     if (hipdnn_ep_state_ensure_qmoe_amd_host_scratch(state, total_host) != 0) {
-      fprintf(stderr,
-              "wrap_qmoe_amd: ensure_qmoe_amd_host_scratch(%zu) failed\n",
-              total_host);
+      fprintf(
+          stderr,
+          "error: wrap_qmoe_amd: ensure_qmoe_amd_host_scratch(%zu) failed\n",
+          total_host);
       return -1;
     }
     int32_t *h_counts = static_cast<int32_t *>(
