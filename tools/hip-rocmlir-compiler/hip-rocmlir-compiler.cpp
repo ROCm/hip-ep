@@ -414,13 +414,6 @@ int main(int argc, char **argv) {
   // plain convolutions before the rocMLIR fusion outlines a kernel around it.
   pm.addNestedPass<mlir::func::FuncOp>(
       mlir::hip::createDecomposeConvTransposePass());
-  // As in CompilerDriver: a large f16 prefill is split into an attention
-  // kernel.
-  mlir::hip::DecomposeMultiHeadAttentionPassOptions mhaOpts;
-  mhaOpts.prefillMinScores = mlir::hip::resolveRocMlirMhaPrefillMinScores();
-  pm.addNestedPass<mlir::func::FuncOp>(
-      mlir::hip::createDecomposeMultiHeadAttentionPass(mhaOpts));
-  pm.addPass(mlir::createCanonicalizerPass());
   // The same arch and gemm accelerated types as CompilerDriver, so an offline
   // compile forms the same kernels (gemm-elementwise-gemm needs the types).
   const std::string arch = mlir::hip::resolveRocMlirArch();
@@ -430,6 +423,14 @@ int main(int argc, char **argv) {
   std::vector<std::string> accelTypes =
       mlir::hip::getRocMlirGemmAccelTypes(*module->getContext(), arch);
   fuseOpts.gemmGemmAccelTypes.assign(accelTypes.begin(), accelTypes.end());
+  // As in CompilerDriver: a large f16 prefill is split into an attention
+  // kernel, and f16 is split only where that fusion will run.
+  mlir::hip::DecomposeMultiHeadAttentionPassOptions mhaOpts;
+  mhaOpts.prefillMinScores = mlir::hip::resolveRocMlirMhaPrefillMinScores();
+  mhaOpts.decomposeF16 = mlir::hip::rocMlirMhaDecomposesF16(accelTypes);
+  pm.addNestedPass<mlir::func::FuncOp>(
+      mlir::hip::createDecomposeMultiHeadAttentionPass(mhaOpts));
+  pm.addPass(mlir::createCanonicalizerPass());
   fuseOpts.standaloneElementwise =
       !hip_env_is_on("HIPDNN_EP_ROCMLIR_NO_STANDALONE_ELEMENTWISE");
   // As in CompilerDriver: an i4 filter compiles only under some perfConfigs,

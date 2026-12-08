@@ -35,9 +35,6 @@ fused kernel does.
 
 from __future__ import annotations
 
-import json
-from pathlib import Path
-
 import numpy as np
 import pytest
 from onnx import TensorProto, helper
@@ -50,98 +47,16 @@ _TOL = {
     np.float32: dict(atol=1e-4, rtol=1e-3, cos_threshold=0.99999),
 }
 
-# Present only when LibHipCompiler is built with ENABLE_ROCMLIRTRITON; a build
-# without it ignores HIPDNN_EP_ROCMLIR and would pass on the HIP kernels.
-_ROCMLIR_BUILD_MARKER = b"rocMLIR kernel compilation failed"
-
 _F32_MIN_SCORE_BYTES = 2 * 1024 * 1024
 
 
-def _dll_contains(path: Path, needle: bytes) -> bool:
-    if not path.is_file():
-        return False
-    overlap = b""
-    with path.open("rb") as handle:
-        while True:
-            chunk = handle.read(1 << 20)
-            if not chunk:
-                return False
-            if needle in overlap + chunk:
-                return True
-            overlap = chunk[1 - len(needle) :]
-
-
-class _RocMlirSession:
-    """Runs models with the rocMLIR path on and reads back its fusion."""
-
-    def __init__(self, model_runner, monkeypatch, root: Path):
-        self._runner = model_runner
-        self._monkeypatch = monkeypatch
-        self._root = root
-        self._runs = 0
-        self.records: list[dict] = []
-        self.accel_types: list[str] = []
-
-    def run(self, model, feeds):
-        self._runs += 1
-        report = self._root / f"report{self._runs}.jsonl"
-        dump = self._root / f"pre-fusion{self._runs}"
-        self._monkeypatch.setenv("HIPDNN_EP_ROCMLIR_FUSION_REPORT", str(report))
-        self._monkeypatch.setenv("HIPDNN_EP_ROCMLIR_PRE_FUSION_DUMP", str(dump))
-        path = self._runner._next_subdir() / "model.onnx"
-        path.write_bytes(model.SerializeToString())
-        outputs = self._runner.backend.run(str(path), feeds)
-        if not report.is_file():
-            pytest.fail("the rocMLIR fusion wrote no report, so it did not run")
-        self.records = [
-            json.loads(line) for line in report.read_text().splitlines() if line
-        ]
-        header = next(iter(sorted(dump.glob("*.mlir"))), None)
-        if header is None:
-            pytest.fail("the rocMLIR fusion wrote no pre-fusion dump")
-        self.accel_types = []
-        first = header.read_text(errors="replace").splitlines()[0]
-        for field in first.split():
-            if field.startswith("gemm-gemm-accel-types="):
-                self.accel_types = [t for t in field.split("=", 1)[1].split(",") if t]
-        return outputs
-
-    def softmax_counts(self) -> tuple[int, int]:
-        """(merged kernels holding a softmax, softmaxes left on the host)."""
-        merged = sum(
-            1
-            for r in self.records
-            if r.get("kind") == "kernel" and "hip.miopen.softmax" in r.get("ops", {})
-        )
-        host = sum(
-            r.get("ops", {}).get("hip.miopen.softmax", 0)
-            for r in self.records
-            if r.get("kind") == "host"
-        )
-        return merged, host
-
-    def expect(self, merged: int, host: int):
-        actual = self.softmax_counts()
-        assert actual == (merged, host), (
-            f"expected {merged} merged attention kernel(s) and {host} host "
-            f"softmax(es), the fusion report shows {actual}"
-        )
-
-
 @pytest.fixture
-def rocmlir(model_runner, monkeypatch, request, tmp_path):
-    dll = request.config.getoption("--ep-dll")
-    if not dll or not _dll_contains(Path(dll), _ROCMLIR_BUILD_MARKER):
-        pytest.skip(
-            "EP was built without ENABLE_ROCMLIRTRITON; "
-            "HIPDNN_EP_ROCMLIR would not run the attention merge"
-        )
-    monkeypatch.setenv("HIPDNN_EP_ROCMLIR", "1")
+def rocmlir(rocmlir_session, monkeypatch):
+    """The shared rocMLIR session (see conftest.py) with the f32 cutoff pinned."""
     monkeypatch.setenv(
         "HIPDNN_EP_ROCMLIR_ATTENTION_F32_MIN_SCORE_BYTES", str(_F32_MIN_SCORE_BYTES)
     )
-    monkeypatch.delenv("HIPDNN_EP_ROCMLIR_NO_ATTENTION", raising=False)
-    return _RocMlirSession(model_runner, monkeypatch, tmp_path)
+    return rocmlir_session
 
 
 def _attention_nodes(

@@ -127,6 +127,14 @@ int64_t resolveRocMlirAttentionF32MinScoreBytes(StringRef arch);
 // records the value.
 int64_t resolveRocMlirMhaPrefillMinScores();
 
+// The decompose-f16 option of hip-decompose-multi-head-attention. The runtime
+// kernel keeps f16 scores in fp32; the split keeps them in fp32 only inside
+// the merged rock.attention. True when the attention merge is on
+// (HIPDNN_EP_ROCMLIR_NO_ATTENTION unset) and `accelTypes`, from
+// getRocMlirGemmAccelTypes, lists f16. Otherwise f16 stays on the runtime
+// kernel, so a large dot product cannot overflow an f16 score matrix.
+bool rocMlirMhaDecomposesF16(ArrayRef<std::string> accelTypes);
+
 // The attention options of the rocMLIR fusion, shared by CompilerDriver and
 // hip-rocmlir-compiler so both form the same kernels for the same target:
 // HIPDNN_EP_ROCMLIR_NO_ATTENTION=1 keeps attention as two gemm kernels and a

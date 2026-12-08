@@ -512,17 +512,20 @@ bool CompilerDriver::runMLIRPasses(
       // rocMLIR never sees hip.multi_head_attention: HipToTosa's converter
       // runs only inside an outlined kernel, and this op is not an anchor.
       // Split the static separate-QKV form into matmuls first. A large f16
-      // prefill is split too, so it becomes one rocMLIR attention kernel.
-      mlir::hip::DecomposeMultiHeadAttentionPassOptions mhaOpts;
-      mhaOpts.prefillMinScores = mlir::hip::resolveRocMlirMhaPrefillMinScores();
-      headPm.addNestedPass<mlir::func::FuncOp>(
-          mlir::hip::createDecomposeMultiHeadAttentionPass(mhaOpts));
-      headPm.addPass(mlir::createCanonicalizerPass());
+      // prefill is split too, so it becomes one rocMLIR attention kernel. f16
+      // is split only where that fusion will run, so its scores stay in fp32
+      // as they do in the runtime kernel.
       mlir::hip::FuseRocMlirAnchorPassOptions fuseOpts;
       fuseOpts.arch = mlir::hip::resolveRocMlirArch();
       std::vector<std::string> accelTypes = mlir::hip::getRocMlirGemmAccelTypes(
           *module.getContext(), fuseOpts.arch);
       fuseOpts.gemmGemmAccelTypes.assign(accelTypes.begin(), accelTypes.end());
+      mlir::hip::DecomposeMultiHeadAttentionPassOptions mhaOpts;
+      mhaOpts.prefillMinScores = mlir::hip::resolveRocMlirMhaPrefillMinScores();
+      mhaOpts.decomposeF16 = mlir::hip::rocMlirMhaDecomposesF16(accelTypes);
+      headPm.addNestedPass<mlir::func::FuncOp>(
+          mlir::hip::createDecomposeMultiHeadAttentionPass(mhaOpts));
+      headPm.addPass(mlir::createCanonicalizerPass());
       // HIPDNN_EP_ROCMLIR_NO_STANDALONE_ELEMENTWISE=1 runs every elementwise
       // module that no anchor takes as HIP ops, to compare the two paths.
       fuseOpts.standaloneElementwise =

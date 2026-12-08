@@ -465,6 +465,13 @@ int64_t resolveRocMlirMhaPrefillMinScores() {
   return int64_t(1) << 24;
 }
 
+bool rocMlirMhaDecomposesF16(ArrayRef<std::string> accelTypes) {
+  // Only the attention merge keeps f16 scores on chip in fp32. It needs the
+  // merge on and an f16 target that accelerates the gemms.
+  return !hip_env_is_on("HIPDNN_EP_ROCMLIR_NO_ATTENTION") &&
+         llvm::is_contained(accelTypes, "f16");
+}
+
 void setRocMlirAttentionOptions(FuseRocMlirAnchorPassOptions &options) {
   options.attention = !hip_env_is_on("HIPDNN_EP_ROCMLIR_NO_ATTENTION");
   options.attentionF32MinScoreBytes =

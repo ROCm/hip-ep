@@ -431,6 +431,12 @@ def DecomposeMultiHeadAttentionPass
     instead of the runtime flash kernel. Packed
     QKV, bias, masks, past key or value, causal masking, dynamic shapes, and
     any other float type stay on that runtime kernel too.
+
+    The runtime kernel keeps f16 scores in fp32 through the scale and the
+    softmax. The split writes them as f16 unless the attention fusion merges
+    it into one rock.attention, so decompose-f16=false keeps every f16 op on
+    the runtime kernel for a caller whose target or settings rule that fusion
+    out. f32 is not affected: the runtime kernel cannot run it.
   }];
   let options = [
     Option<"prefillMinScores", "prefill-min-scores", "int64_t",
@@ -438,7 +444,12 @@ def DecomposeMultiHeadAttentionPass
            "An f16 prefill (query sequence longer than one, padded head dim at "
            "most 256) is decomposed when its query sequence times its key "
            "sequence is at least this many scores per head. 0 keeps every "
-           "f16 prefill on the runtime flash kernel.">
+           "f16 prefill on the runtime flash kernel.">,
+    Option<"decomposeF16", "decompose-f16", "bool", /*default=*/"true",
+           "Decompose f16 attention. False keeps every f16 op on the runtime "
+           "kernel, whose scores stay in fp32. Set it false when the "
+           "attention fusion will not merge the split, since f16 scores "
+           "would overflow in memory.">
   ];
   let dependentDialects = [
     "mlir::hip::HipDialect",

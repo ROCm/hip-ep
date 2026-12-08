@@ -63,8 +63,11 @@ public:
   // prefillMinScores: an f16 prefill whose query sequence times key sequence
   // reaches it is decomposed instead of staying on the runtime flash kernel.
   // 0 keeps every f16 prefill on the runtime kernel.
-  DecomposeMultiHeadAttention(MLIRContext *ctx, int64_t prefillMinScores)
-      : OpRewritePattern(ctx), prefillMinScores(prefillMinScores) {}
+  // decomposeF16: false keeps every f16 op on the runtime kernel.
+  DecomposeMultiHeadAttention(MLIRContext *ctx, int64_t prefillMinScores,
+                              bool decomposeF16)
+      : OpRewritePattern(ctx), prefillMinScores(prefillMinScores),
+        decomposeF16(decomposeF16) {}
 
   LogicalResult matchAndRewrite(MultiHeadAttentionOp op,
                                 PatternRewriter &rewriter) const override {
@@ -103,6 +106,16 @@ public:
       return rewriter.notifyMatchFailure(
           op, "expected f16 or f32 on Q, K, V, and the output");
 
+    // The runtime kernel keeps f16 scores in fp32 through the scale and the
+    // softmax. The split writes them as f16 unless the attention fusion merges
+    // the two matmuls and the softmax into one rock.attention, whose scores
+    // stay on chip in fp32. Without that fusion a large dot product overflows
+    // to infinity and the softmax returns NaN, so the caller turns f16 off
+    // when it knows the fusion will not run.
+    if (elementType.isF16() && !decomposeF16)
+      return rewriter.notifyMatchFailure(
+          op, "f16 stays on the runtime kernel without attention fusion");
+
     int64_t numHeads = op.getNumHeads();
     int64_t batch = queryType.getDimSize(0);
     int64_t seqQ = queryType.getDimSize(1);
@@ -135,8 +148,15 @@ public:
     int64_t paddedHeadDim = ((headDim + 15) / 16) * 16;
     if (elementType.isF16() && seqQ > 1 && headDimV == headDim &&
         paddedHeadDim <= 256) {
-      bool largeScores = prefillMinScores > 0 && seqKv > 0 &&
-                         seqQ >= (prefillMinScores + seqKv - 1) / seqKv;
+      // seqQ * seqKv >= prefillMinScores, as a ceiling division by quotient
+      // and remainder: adding seqKv - 1 to a threshold near INT64_MAX would
+      // overflow.
+      bool largeScores = false;
+      if (prefillMinScores > 0 && seqKv > 0) {
+        int64_t neededQ =
+            prefillMinScores / seqKv + (prefillMinScores % seqKv != 0 ? 1 : 0);
+        largeScores = seqQ >= neededQ;
+      }
       if (!largeScores)
         return rewriter.notifyMatchFailure(
             op, "f16 prefill stays on the runtime flash path");
@@ -206,6 +226,7 @@ public:
 
 private:
   int64_t prefillMinScores;
+  bool decomposeF16;
 };
 
 static bool isBf16(Type type) {
@@ -242,7 +263,8 @@ struct DecomposeMultiHeadAttentionPass
 
   void runOnOperation() override {
     RewritePatternSet patterns(&getContext());
-    patterns.add<DecomposeMultiHeadAttention>(&getContext(), prefillMinScores);
+    patterns.add<DecomposeMultiHeadAttention>(&getContext(), prefillMinScores,
+                                              decomposeF16);
     if (failed(applyPatternsGreedily(getOperation(), std::move(patterns))) ||
         rejectBf16Attention(getOperation()))
       signalPassFailure();
