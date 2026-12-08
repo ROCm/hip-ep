@@ -482,10 +482,12 @@ bool CompilerDriver::runMLIRPasses(
         compiledGraphs_ =
             std::make_shared<llvm::StringMap<mlir::hip::OwnedGraph>>();
         mlir::hip::buildOnnxToHipPipelineHead(
-            headPm, static_cast<hipdnnHandle_t>(hipdnnHandle_),
-            compiledGraphs_);
+            headPm, static_cast<hipdnnHandle_t>(hipdnnHandle_), compiledGraphs_,
+            /*readMemoryConstants=*/fileSystem_ != nullptr);
       } else {
-        mlir::hip::buildOnnxToHipPipelineHead(headPm);
+        mlir::hip::buildOnnxToHipPipelineHead(
+            headPm, /*handle=*/nullptr, /*output_graphs=*/{},
+            /*readMemoryConstants=*/fileSystem_ != nullptr);
       }
       // rocMLIR has no transposed-convolution anchor, so split
       // conv_transpose into plain convolutions before anything tries to

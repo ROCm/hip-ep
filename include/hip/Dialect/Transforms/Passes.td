@@ -438,6 +438,31 @@ def DecomposeConvTransposePass
   ];
 }
 
+def FoldConstantElementwisePass
+    : Pass<"hip-fold-constant-elementwise", "mlir::func::FuncOp"> {
+  let summary = "Fold float hip.add/sub/mul/div of two constants into one constant";
+  let description = [{
+    A binary elementwise op whose operands are both readable `hip.constant`s
+    computes the same tensor on every run. Exports emit such ops for
+    parameters stored in a different form than the one used, e.g. a
+    zero-centred RMSNorm weight stored as `w` and applied as `w + 1`, and
+    without folding each one launches a kernel per forward pass.
+
+    The result is computed in double from the operands broadcast numpy-style
+    to the static result shape and rounded to nearest-even, which is
+    bit-identical to the runtime's fp32-then-round kernels for f16, bf16 and
+    f32. It replaces the op as a new inline `hip.constant`; an operand left
+    without users disappears with it.
+
+    Only static f16, bf16, f32 and f64 shapes of at most 16 MiB fold. Inline
+    and file-backed carriers are read. Memory-address carriers (initializers
+    stored inside the model rather than in external data) are read only by
+    the production pipeline, which builds the pass with
+    `createFoldConstantElementwisePass(true)` when constants get a
+    FileSystem; the textual pass never dereferences an address.
+  }];
+}
+
 def FoldBatchNormPass
     : Pass<"hip-fold-batchnorm", "mlir::func::FuncOp"> {
   let summary = "Fold constant-parameter hip.batch_norm into hip.conv weights";

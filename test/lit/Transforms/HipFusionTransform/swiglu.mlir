@@ -395,3 +395,60 @@ func.func @swiglu_keeps_side_effecting_init(%ctx: !hip.context,
        outs(%e2 : tensor<8x16xf16>) -> tensor<8x16xf16>
   return %y : tensor<8x16xf16>
 }
+
+// -----
+
+// ONNX Swish lowers the SiLU to one hip.swish; up * swish(gate) is the same
+// SwiGLU.
+// CHECK-LABEL: func.func @swiglu_from_swish
+// CHECK-SAME: (%[[CTX:.*]]: !hip.context, %[[GATE:.*]]: tensor<8x16xf16>, %[[UP:.*]]: tensor<8x16xf16>)
+// CHECK-NOT: hip.swish
+// CHECK-NOT: hip.mul
+// CHECK: hip.swiglu(%[[CTX]]) ins(%[[GATE]], %[[UP]] : tensor<8x16xf16>, tensor<8x16xf16>)
+func.func @swiglu_from_swish(%ctx: !hip.context, %gate: tensor<8x16xf16>,
+                             %up: tensor<8x16xf16>) -> tensor<8x16xf16> {
+  %e0 = tensor.empty() : tensor<8x16xf16>
+  %s = hip.swish(%ctx) ins(%gate : tensor<8x16xf16>)
+       outs(%e0 : tensor<8x16xf16>) : tensor<8x16xf16>
+  %e1 = tensor.empty() : tensor<8x16xf16>
+  %y = hip.mul(%ctx) ins(%up, %s : tensor<8x16xf16>, tensor<8x16xf16>)
+       outs(%e1 : tensor<8x16xf16>) -> tensor<8x16xf16>
+  return %y : tensor<8x16xf16>
+}
+
+// -----
+
+// QuickGelu is hip.swish with alpha 1.702, not SiLU.
+// CHECK-LABEL: func.func @swish_alpha_not_swiglu
+// CHECK: hip.swish
+// CHECK: hip.mul
+// CHECK-NOT: hip.swiglu
+func.func @swish_alpha_not_swiglu(%ctx: !hip.context, %gate: tensor<8x16xf16>,
+                                  %up: tensor<8x16xf16>) -> tensor<8x16xf16> {
+  %e0 = tensor.empty() : tensor<8x16xf16>
+  %s = hip.swish(%ctx) ins(%gate : tensor<8x16xf16>)
+       outs(%e0 : tensor<8x16xf16>) {alpha = 1.702 : f64} : tensor<8x16xf16>
+  %e1 = tensor.empty() : tensor<8x16xf16>
+  %y = hip.mul(%ctx) ins(%s, %up : tensor<8x16xf16>, tensor<8x16xf16>)
+       outs(%e1 : tensor<8x16xf16>) -> tensor<8x16xf16>
+  return %y : tensor<8x16xf16>
+}
+
+// -----
+
+// The swish result also leaves the function: fusing would drop it.
+// CHECK-LABEL: func.func @swish_multi_use_not_swiglu
+// CHECK: hip.swish
+// CHECK: hip.mul
+// CHECK-NOT: hip.swiglu
+func.func @swish_multi_use_not_swiglu(%ctx: !hip.context, %gate: tensor<8x16xf16>,
+                                      %up: tensor<8x16xf16>)
+    -> (tensor<8x16xf16>, tensor<8x16xf16>) {
+  %e0 = tensor.empty() : tensor<8x16xf16>
+  %s = hip.swish(%ctx) ins(%gate : tensor<8x16xf16>)
+       outs(%e0 : tensor<8x16xf16>) : tensor<8x16xf16>
+  %e1 = tensor.empty() : tensor<8x16xf16>
+  %y = hip.mul(%ctx) ins(%s, %up : tensor<8x16xf16>, tensor<8x16xf16>)
+       outs(%e1 : tensor<8x16xf16>) -> tensor<8x16xf16>
+  return %y, %s : tensor<8x16xf16>, tensor<8x16xf16>
+}

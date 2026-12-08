@@ -400,7 +400,8 @@ void mlir::hip::buildGgmlToHipPipeline(OpPassManager &pm,
 
 void mlir::hip::buildOnnxToHipPipelineHead(OpPassManager &pm,
                                            hipdnnHandle_t handle,
-                                           CompiledGraphMap output_graphs) {
+                                           CompiledGraphMap output_graphs,
+                                           bool readMemoryConstants) {
   // Pre-lowering ONNX-dialect simplifications (currently: CastLike -> Cast
   // + drop dead type-donor function arguments). Pure ONNX dialect; runs
   // BEFORE hip-add-context-arg so it operates in the original ONNX
@@ -465,6 +466,12 @@ void mlir::hip::buildOnnxToHipPipelineHead(OpPassManager &pm,
 
   pm.addPass(createConvertOnnxToHipPass());
 
+  // Arithmetic on constants only (e.g. an exported `norm_weight + 1`) becomes
+  // one constant before the folds below match against their parameters, and
+  // before the rocMLIR flow outlines it into an elementwise kernel.
+  pm.addNestedPass<func::FuncOp>(
+      createFoldConstantElementwisePass(readMemoryConstants));
+
   // Fold constant-parameter BatchNorm into the producing convolutions while
   // the conv -> add -> batch_norm chain is still as converted: this head is
   // shared with the rocMLIR flow, so it runs before any conv rewrite or kernel
@@ -490,7 +497,8 @@ void mlir::hip::buildOnnxToHipPipelineHead(OpPassManager &pm,
 void mlir::hip::buildOnnxToHipPipeline(OpPassManager &pm,
                                        const OnnxToHipPipelineOptions &options,
                                        morphizen::FileSystem *fs) {
-  buildOnnxToHipPipelineHead(pm);
+  buildOnnxToHipPipelineHead(pm, /*handle=*/nullptr, /*output_graphs=*/{},
+                             /*readMemoryConstants=*/fs != nullptr);
   buildOnnxToHipPipelineTail(pm, options, fs);
 }
 
@@ -499,7 +507,8 @@ void mlir::hip::buildOnnxToHipPipeline(OpPassManager &pm,
                                        morphizen::FileSystem *fs,
                                        hipdnnHandle_t handle,
                                        CompiledGraphMap output_graphs) {
-  buildOnnxToHipPipelineHead(pm, handle, std::move(output_graphs));
+  buildOnnxToHipPipelineHead(pm, handle, std::move(output_graphs),
+                             /*readMemoryConstants=*/fs != nullptr);
   buildOnnxToHipPipelineTail(pm, options, fs);
 }
 
