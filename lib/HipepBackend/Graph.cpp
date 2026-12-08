@@ -102,13 +102,21 @@ Graph::Graph(const hipep_backend_split_desc &desc) {
   // A write of nothing (llama.cpp zeroing no recurrent state, copying no
   // extra states), and the views of nothing only such writes read, stay as
   // they are: the code writes nothing for them.
+  // (A view of nothing inside memory of elements - a window of no states -
+  // is nothing; one of rows of nothing - a step's h_nextn rows when it
+  // outputs none - is made one row like the rows it views.)
   std::set<const hip::ggml::Tensor *> inert;
-  for (hip::ggml::Tensor &tensor : storage_)
-    if (hip::ggml::nelements(tensor) == 0 &&
-        (tensor.op == "VIEW" || tensor.op == "RESHAPE" ||
-         ((tensor.op == "CPY" || tensor.op == "FILL") &&
-          tensor.viewSrc != nullptr)))
+  for (size_t i = 0; i < n; ++i) {
+    hip::ggml::Tensor &tensor = storage_[i];
+    if (hip::ggml::nelements(tensor) != 0)
+      continue;
+    const bool view = tensor.op == "VIEW" || tensor.op == "RESHAPE";
+    const bool ofNothing =
+        tensor.src[0] != nullptr && hip::ggml::nelements(*tensor.src[0]) == 0;
+    if ((view && !ofNothing) || ((tensor.op == "CPY" || tensor.op == "FILL") &&
+                                 tensor.viewSrc != nullptr))
       inert.insert(&tensor);
+  }
   for (bool changed = true; changed;) {
     changed = false;
     for (hip::ggml::Tensor &reader : storage_)
