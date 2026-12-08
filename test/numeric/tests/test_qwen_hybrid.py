@@ -34,8 +34,8 @@ def hybrid_sessions(request, tmp_path_factory):
     root = tmp_path_factory.mktemp("qwen_hybrid")
     sessions = {}
 
-    def create(kind, shapes, outputs, **attrs):
-        key = json.dumps([kind, shapes, outputs, attrs], sort_keys=True)
+    def create(kind, shapes, outputs, *, node_inputs=None, **attrs):
+        key = json.dumps([kind, shapes, outputs, node_inputs, attrs], sort_keys=True)
         if key not in sessions:
             infos = [
                 helper.make_tensor_value_info(name, dtype, shape)
@@ -50,7 +50,7 @@ def hybrid_sessions(request, tmp_path_factory):
                     [
                         helper.make_node(
                             kind,
-                            list(shapes),
+                            list(shapes) if node_inputs is None else node_inputs,
                             list(outputs),
                             domain="com.microsoft",
                             **attrs,
@@ -307,6 +307,96 @@ def run_capture(session, device, inputs, output_shapes, *, alias=False, invalid=
         tensors.clear()
         outputs.clear()
         del binding, session
+
+
+@pytest.mark.parametrize("dtype", [np.float16, np.float32])
+@pytest.mark.parametrize("alias,lengths", [(False, [3, 0, 5]), (True, [65, 1])])
+def test_gated_delta_packed_qkv(hybrid_sessions, dtype, alias, lengths):
+    activation = helper.np_dtype_to_tensor_dtype(np.dtype(dtype))
+    f32, i32 = TensorProto.FLOAT, TensorProto.INT32
+    heads, key_heads, width, capacity = 48, 16, 128, 1
+    tokens, batch = sum(lengths), len(lengths)
+    shapes = {
+        "query": (activation, ["tokens", key_heads, width]),
+        "key": (activation, ["tokens", key_heads, width]),
+        "value": (activation, ["tokens", heads, width]),
+        "cu": (i32, ["batch_plus_one"]),
+        "decay": (f32, ["tokens", heads]),
+        "beta": (f32, ["tokens", heads]),
+        "past": (f32, ["batch", heads, width, width]),
+        "a_log": (f32, [heads]),
+        "dt_bias": (f32, [heads]),
+    }
+    results = {"output": shapes["value"], "present": shapes["past"]}
+    attrs = dict(
+        update_rule="gated_delta",
+        gate_activation="qwen",
+        beta_activation="sigmoid",
+        qk_l2_norm=1,
+        chunk_size=64,
+        scale=0.0,
+    )
+    packed_shapes = {
+        "qkv": (activation, ["tokens", (2 * key_heads + heads) * width]),
+        **{name: spec for name, spec in shapes.items() if name not in ("query", "key", "value")},
+    }
+    node_inputs = ["qkv", "", "", *list(packed_shapes)[1:]]
+    separate, device = hybrid_sessions("GatedDeltaNet", shapes, results, **attrs)
+    packed, _ = hybrid_sessions(
+        "GatedDeltaNet", packed_shapes, results, node_inputs=node_inputs, **attrs
+    )
+    rng = np.random.default_rng(5050)
+    inputs = {
+        "query": rng.normal(0, 0.3, (tokens, key_heads, width)).astype(dtype),
+        "key": rng.normal(0, 0.3, (tokens, key_heads, width)).astype(dtype),
+        "value": rng.normal(0, 0.3, (tokens, heads, width)).astype(dtype),
+        "cu": np.cumsum([0, *lengths], dtype=np.int32),
+        "decay": rng.normal(-1, 1, (tokens, heads)).astype(np.float32),
+        "beta": rng.normal(0, 1, (tokens, heads)).astype(np.float32),
+        "past": rng.normal(0, 0.03, (batch, heads, width, width)).astype(np.float32),
+        "a_log": rng.normal(-2, 0.5, heads).astype(np.float32),
+        "dt_bias": rng.normal(0, 0.5, heads).astype(np.float32),
+    }
+    packed_inputs = {
+        "qkv": np.concatenate(
+            [inputs[name].reshape(tokens, -1) for name in ("query", "key", "value")],
+            axis=1,
+        ),
+        **{name: value for name, value in inputs.items() if name not in ("query", "key", "value")},
+    }
+    expected = delta_reference(inputs)
+    separate_result = run_bound(separate, device, inputs, expected, alias)
+    packed_result = run_bound(packed, device, packed_inputs, expected, alias)
+    for name in expected:
+        np.testing.assert_array_equal(packed_result[name], separate_result[name])
+    bad = dict(packed_inputs, cu=np.array([0] * batch + [tokens - 1], np.int32))
+    run_bound(packed, device, bad, expected, alias, True)
+
+    capsule_width = capacity * (heads + key_heads * width + heads * width)
+    controls = {"counts": (i32, ["batch"]), "active": (i32, [1])}
+    capture_results = dict(results, updates=(f32, ["batch", capsule_width]))
+    separate_capture, _ = hybrid_sessions(
+        "GatedDeltaNet", dict(shapes, **controls), capture_results,
+        state_update_capacity=capacity, **attrs,
+    )
+    packed_capture, _ = hybrid_sessions(
+        "GatedDeltaNet", dict(packed_shapes, **controls), capture_results,
+        node_inputs=[*node_inputs, "counts", "active"],
+        state_update_capacity=capacity, **attrs,
+    )
+    counts = np.full(batch, capacity, np.int32)
+    active = np.array([1], np.int32)
+    capture_expected = dict(expected, updates=np.empty((batch, capsule_width), np.float32))
+    separate_captured = run_capture(
+        separate_capture, device, dict(inputs, counts=counts, active=active),
+        capture_expected, alias=alias,
+    )
+    packed_captured = run_capture(
+        packed_capture, device, dict(packed_inputs, counts=counts, active=active),
+        capture_expected, alias=alias,
+    )
+    for name in capture_expected:
+        np.testing.assert_array_equal(packed_captured[name], separate_captured[name])
 
 
 @pytest.mark.parametrize("dtype", [np.float16, np.float32])

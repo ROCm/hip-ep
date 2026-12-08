@@ -2,6 +2,11 @@
  * Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
  * Licensed under the MIT License.
  */
+// HIP must precede LLVM headers to avoid MSVC intrinsic conflicts.
+#ifdef HIPDNN_EP_LINK_HIP_HOST
+#include <hip/hip_runtime_api.h>
+#endif
+
 #include "MlirCustomOp.h"
 
 // CRITICAL: morphizen.hpp must be included before other morphizen headers
@@ -22,10 +27,6 @@
 #include "hip/init_config_abi.h"
 #include "hip/native_artifacts.h"
 
-// HIPDNN_EP_PERF instrumentation dependencies
-#ifdef HIPDNN_EP_LINK_HIP_HOST
-#include <hip/hip_runtime_api.h>
-#endif
 #include <algorithm>
 #include <chrono>
 #include <cstdio>

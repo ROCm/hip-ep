@@ -10,11 +10,12 @@
 // runtime wrapper. The shape_lambda is a callable returning std::string,
 // invoked only when profiling or ROCTx is active — zero overhead when disabled.
 //
-// Timing model (single, low-distortion): per inference one "epoch" event is
-// recorded on the stream, then one fenceless marker event per op. Each op's GPU
-// time is the gap between its marker and the previous one on the (in-order)
-// stream, resolved in bulk after the per-inference stream sync -- one fenceless
-// record per op, no per-op start/stop pair and no per-op stream sync.
+// Timing model: per inference one "epoch" event is recorded on the stream, then
+// a fenceless start and end marker per instrumented op. Each op's GPU time is
+// end - start on the (in-order) stream; the gap between the previous op's end
+// and this op's start (uninstrumented kernels or GPU idle) is reported as
+// "[unattributed]" rather than charged to the op. Resolved in bulk after the
+// per-inference stream sync; no per-op stream sync.
 
 #include "debug_log.h"
 #include "hipdnn_ep_runtime.h"
@@ -33,7 +34,8 @@ void op_profile_resolve_and_print(OpProfileState *ps);
 void op_profile_add_pending(OpProfileState *ps, const std::string &name,
                             const std::string &shape, int markerIndex,
                             double cpuMs, int64_t bytes = 0,
-                            double cpuStartUs = 0.0);
+                            double cpuStartUs = 0.0,
+                            int startMarkerIndex = -1);
 // Add H2D/Compute/D2H pipeline spans (ms) for the most recently resolved
 // inference to the chrome trace's dedicated tracks. No-op unless tracing is on.
 void op_profile_add_io_spans(OpProfileState *ps, double h2dMs, int64_t h2dBytes,
@@ -136,6 +138,7 @@ struct OpProfileScope {
   OpProfileState *ps;
   std::string name;
   std::string shape;
+  int startMarkerIndex;
   int markerIndex;
   hipStream_t stream;
   int64_t bytes;
@@ -143,25 +146,23 @@ struct OpProfileScope {
   std::chrono::steady_clock::time_point cpuStart;
 
   OpProfileScope(OpProfileState *p, std::string n, std::string sh,
-                 hipStream_t s, int mkIdx, int64_t b = 0)
-      : ps(p), name(std::move(n)), shape(std::move(sh)), markerIndex(mkIdx),
-        stream(s), bytes(b) {
+                 hipStream_t s, int startIdx, int mkIdx, int64_t b = 0)
+      : ps(p), name(std::move(n)), shape(std::move(sh)),
+        startMarkerIndex(startIdx), markerIndex(mkIdx), stream(s), bytes(b) {
     cpuStart = std::chrono::steady_clock::now();
     cpuTsUs = op_profile_us_since_epoch(cpuStart);
-    // The epoch is recorded by the macro before this op's kernels are enqueued;
-    // the op's GPU time is derived from the marker recorded in the destructor.
-    // Nothing to enqueue here -- no start event, no stream sync.
+    (void)hipEventRecord(op_profile_get_marker_event(ps, startMarkerIndex),
+                         stream);
   }
 
   ~OpProfileScope() {
-    // Single fenceless marker at the end of the op; no stream sync. Per-op
-    // GPU duration = this marker minus the previous one (resolved at print).
     (void)hipEventRecord(op_profile_get_marker_event(ps, markerIndex), stream);
     double ms = std::chrono::duration<double, std::milli>(
                     std::chrono::steady_clock::now() - cpuStart)
                     .count();
     if (ps)
-      op_profile_add_pending(ps, name, shape, markerIndex, ms, bytes, cpuTsUs);
+      op_profile_add_pending(ps, name, shape, markerIndex, ms, bytes, cpuTsUs,
+                             startMarkerIndex);
   }
 
   OpProfileScope(const OpProfileScope &) = delete;
@@ -197,8 +198,9 @@ struct OpProfileScope {
         static_cast<hipStream_t>(hipdnn_ep_state_get_stream(state_arg));       \
     if (_ps && _stream && op_profile_is_active(_ps)) {                         \
       op_profile_ensure_epoch(_ps, _stream);                                   \
+      int _startIdx = op_profile_acquire_marker(_ps);                          \
       int _mkIdx = op_profile_acquire_marker(_ps);                             \
-      _opProf.emplace(_ps, opname, (shape_fn)(), _stream, _mkIdx,              \
+      _opProf.emplace(_ps, opname, (shape_fn)(), _stream, _startIdx, _mkIdx,   \
                       (int64_t)(bytes_fn)());                                  \
     }                                                                          \
   }

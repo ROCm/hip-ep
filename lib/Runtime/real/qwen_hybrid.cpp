@@ -4,11 +4,13 @@
  */
 
 #include "../hipdnn_ep_runtime.h"
+#include "../op_profile.h"
 #include "hip_custom_kernels.h"
 #include "runtime_types.h"
 
 #include <climits>
 #include <cstdio>
+#include <string>
 #include <cstdlib>
 #include <initializer_list>
 #include <limits>
@@ -60,6 +62,14 @@ int wrap_varlen_causal_conv(RuntimeState *state, void *input, void *weight,
   auto error = hipdnn_ep_state_get_error_flag_device_ptr(state);
   if (!stream || !error)
     return -1;
+  OP_PROFILE(
+      "varlen_causal_conv",
+      [&] {
+        char b[96];
+        snprintf(b, sizeof(b), "t=%lld,b=%lld,c=%lld", (long long)tokens, (long long)batch, (long long)channels);
+        return std::string(b);
+      },
+      state);
   int status = -1;
   if (batch > 0 && batch < INT64_MAX && present_batch == batch &&
       cumulative_count == batch + 1 && output_tokens == tokens)
@@ -75,7 +85,8 @@ int wrap_varlen_gated_delta_net(
     void *output, void *present, int64_t tokens, int64_t key_tokens,
     int64_t value_tokens, int64_t decay_tokens, int64_t beta_tokens,
     int64_t cumulative_count, int64_t batch, int64_t present_batch,
-    int64_t output_tokens, int64_t key_heads, int64_t value_heads, float scale,
+    int64_t output_tokens, int64_t key_heads, int64_t value_heads,
+    int64_t packed_qkv, float scale,
     int64_t input_dtype) {
   if (!state)
     return -1;
@@ -83,6 +94,14 @@ int wrap_varlen_gated_delta_net(
   auto error = hipdnn_ep_state_get_error_flag_device_ptr(state);
   if (!stream || !error)
     return -1;
+  OP_PROFILE(
+      "varlen_gated_delta_net",
+      [&] {
+        char b[96];
+        snprintf(b, sizeof(b), "t=%lld,b=%lld,hk=%lld,hv=%lld", (long long)tokens, (long long)batch, (long long)key_heads, (long long)value_heads);
+        return std::string(b);
+      },
+      state);
   int status = -1;
   if (batch > 0 && batch < INT64_MAX && batch == present_batch &&
       cumulative_count == batch + 1 && key_tokens == tokens &&
@@ -94,7 +113,7 @@ int wrap_varlen_gated_delta_net(
         static_cast<const float *>(past), static_cast<const float *>(a_log),
         static_cast<const float *>(dt_bias), output,
         static_cast<float *>(present), tokens, batch, key_heads, value_heads,
-        scale, error, input_dtype);
+        packed_qkv, scale, error, input_dtype);
   return finish(state, stream, error, status, "GatedDeltaNet");
 }
 
@@ -112,6 +131,14 @@ int wrap_varlen_causal_conv_updates(
   auto error = hipdnn_ep_state_get_error_flag_device_ptr(state);
   if (!stream || !error)
     return -1;
+  OP_PROFILE(
+      "varlen_causal_conv_capture",
+      [&] {
+        char b[96];
+        snprintf(b, sizeof(b), "t=%lld,b=%lld,c=%lld", (long long)tokens, (long long)batch, (long long)channels);
+        return std::string(b);
+      },
+      state);
   int status = -1;
   if (tokens > 0 && tokens <= INT_MAX && batch > 0 && batch <= 65535 &&
       channels > 0 && channels <= INT_MAX / 4 && present_batch == batch &&
@@ -150,7 +177,7 @@ int wrap_varlen_gated_delta_net_updates(
     int64_t decay_tokens, int64_t beta_tokens, int64_t cumulative_count,
     int64_t batch, int64_t present_batch, int64_t output_tokens,
     int64_t capture_batch, int64_t active_count, int64_t update_batch,
-    int64_t update_width, int64_t key_heads, int64_t value_heads,
+    int64_t update_width, int64_t key_heads, int64_t value_heads, int64_t packed_qkv,
     int64_t capacity, float scale, int64_t input_dtype) {
   if (!state)
     return -1;
@@ -158,6 +185,14 @@ int wrap_varlen_gated_delta_net_updates(
   auto error = hipdnn_ep_state_get_error_flag_device_ptr(state);
   if (!stream || !error)
     return -1;
+  OP_PROFILE(
+      "varlen_gated_delta_net_capture",
+      [&] {
+        char b[96];
+        snprintf(b, sizeof(b), "t=%lld,b=%lld,hk=%lld,hv=%lld", (long long)tokens, (long long)batch, (long long)key_heads, (long long)value_heads);
+        return std::string(b);
+      },
+      state);
   int status = -1;
   if (tokens > 0 && tokens <= INT_MAX && batch > 0 && batch <= 65535 &&
       batch == present_batch && cumulative_count == batch + 1 &&
@@ -171,7 +206,8 @@ int wrap_varlen_gated_delta_net_updates(
           capacity * (value_heads + key_heads * 128 + value_heads * 128) &&
       (input_dtype == HIP_DTYPE_FLOAT16 || input_dtype == HIP_DTYPE_FLOAT32)) {
     const uint64_t bytes = input_dtype == HIP_DTYPE_FLOAT32 ? 4 : 2;
-    const uint64_t query_bytes = tokens * key_heads * 128 * bytes;
+    const uint64_t query_bytes =
+        tokens * (packed_qkv ? 2 * key_heads + value_heads : key_heads) * 128 * bytes;
     const uint64_t value_bytes = tokens * value_heads * 128 * bytes;
     const uint64_t state_bytes =
         batch * value_heads * 128 * 128 * sizeof(float);
@@ -198,7 +234,7 @@ int wrap_varlen_gated_delta_net_updates(
           static_cast<const int32_t *>(capture_count),
           static_cast<const int32_t *>(active), output,
           static_cast<float *>(present), static_cast<float *>(updates), tokens,
-          batch, key_heads, value_heads, capacity, scale, error, input_dtype);
+          batch, key_heads, value_heads, packed_qkv, capacity, scale, error, input_dtype);
   }
   return finish(state, stream, error, status, "GatedDeltaNet compact capture");
 }
@@ -214,6 +250,14 @@ int wrap_hybrid_gated_rms_norm(RuntimeState *state, void *input, void *weight,
   auto error = hipdnn_ep_state_get_error_flag_device_ptr(state);
   if (!stream || !error)
     return -1;
+  OP_PROFILE(
+      "gated_rms_norm",
+      [&] {
+        char b[96];
+        snprintf(b, sizeof(b), "%lldx%lld", (long long)rows, (long long)width);
+        return std::string(b);
+      },
+      state);
   int status = -1;
   if (rows == gate_rows && rows == output_rows)
     status =
@@ -234,6 +278,14 @@ int wrap_packed_mrotary_embedding(RuntimeState *state, void *input,
   auto error = hipdnn_ep_state_get_error_flag_device_ptr(state);
   if (!stream || !error)
     return -1;
+  OP_PROFILE(
+      "mrotary_embedding",
+      [&] {
+        char b[96];
+        snprintf(b, sizeof(b), "t=%lld,h=%lld", (long long)tokens, (long long)heads);
+        return std::string(b);
+      },
+      state);
   int status = -1;
   if (tokens == position_tokens && tokens == output_tokens &&
       cos_length == sin_length)

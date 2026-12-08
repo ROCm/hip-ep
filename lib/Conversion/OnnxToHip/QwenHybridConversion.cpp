@@ -94,6 +94,7 @@ struct QwenHybridToHip : RewritePattern {
     const auto activationType = inputType.getElementType();
     SmallVector<unsigned> anchors;
     SmallVector<NamedAttribute> attributes;
+    SmallVector<Value> operands(op->getOperands());
     StringRef target;
     const int64_t updateCapacity = integer("state_update_capacity", 0);
     if (updateCapacity < 0 || updateCapacity > 7)
@@ -143,22 +144,46 @@ struct QwenHybridToHip : RewritePattern {
             "state_update_active and a third output with positive capacity");
       auto q = dyn_cast<RankedTensorType>(op->getOperand(0).getType());
       auto v = dyn_cast<RankedTensorType>(op->getOperand(2).getType());
-      if (!q || !v || q.getRank() != 3 || v.getRank() != 3)
-        return reject("requires rank-three packed Q/K/V");
-      const int64_t kh = q.getDimSize(1), vh = v.getDimSize(1);
+      bool packed = q && q.getRank() == 2 &&
+                    isa<NoneType>(op->getOperand(1).getType()) &&
+                    isa<NoneType>(op->getOperand(2).getType());
+      int64_t kh = 0, vh = 0;
+      if (packed) {
+        auto state = dyn_cast<RankedTensorType>(op->getOperand(6).getType());
+        if (!state || state.getRank() != 4 || state.getDimSize(1) <= 0 ||
+            state.getDimSize(1) > 65535 || q.isDynamicDim(1))
+          return reject("packed QKV requires static width and value heads");
+        vh = state.getDimSize(1);
+        const int64_t qkWidth = q.getDimSize(1) - vh * 128;
+        if (qkWidth <= 0 || qkWidth % 256 != 0)
+          return reject("packed QKV width must equal (2 * key_heads + "
+                        "value_heads) * 128");
+        kh = qkWidth / 256;
+        operands[1] = operands[0];
+        operands[2] = operands[0];
+      } else {
+        if (!q || !v || q.getRank() != 3 || v.getRank() != 3)
+          return reject("requires separate rank-three Q/K/V or rank-two "
+                        "packed QKV with key and value omitted");
+        kh = q.getDimSize(1);
+        vh = v.getDimSize(1);
+      }
       const double scale = floating("scale", 0);
       if (kh <= 0 || vh <= 0 || vh > 65535 || kh > vh || vh % kh != 0 ||
           !std::isfinite(scale) || scale < 0 ||
-          !tensorMatches(op->getOperand(0), activationType, {-1, kh, 128}) ||
-          !tensorMatches(op->getOperand(1), activationType, {-1, kh, 128}) ||
-          !tensorMatches(op->getOperand(2), activationType, {-1, vh, 128}) ||
+          (!packed &&
+           (!tensorMatches(op->getOperand(0), activationType, {-1, kh, 128}) ||
+            !tensorMatches(op->getOperand(1), activationType, {-1, kh, 128}) ||
+            !tensorMatches(op->getOperand(2), activationType, {-1, vh, 128}))) ||
           !tensorMatches(op->getOperand(3), i32, {-1}) ||
           !tensorMatches(op->getOperand(4), f32, {-1, vh}) ||
           !tensorMatches(op->getOperand(5), f32, {-1, vh}) ||
           !tensorMatches(op->getOperand(6), f32, {-1, vh, 128, 128}) ||
           !tensorMatches(op->getOperand(7), f32, {vh}) ||
           !tensorMatches(op->getOperand(8), f32, {vh}) ||
-          !compatibleShape(op->getResult(0), op->getOperand(2)) ||
+          (packed
+               ? !tensorMatches(op->getResult(0), activationType, {-1, vh, 128})
+               : !compatibleShape(op->getResult(0), op->getOperand(2))) ||
           !compatibleShape(op->getResult(1), op->getOperand(6)) ||
           !stringIs("update_rule", "gated_delta", "gated_delta") ||
           !stringIs("gate_activation", "qwen", "none") ||
@@ -168,10 +193,11 @@ struct QwenHybridToHip : RewritePattern {
             "requires Qwen gated-delta, matching normalized FP16/FP32 Q/K, "
             "head size 128 and FP32 V-major recurrence");
       target = "hip.varlen_gated_delta_net";
-      anchors = {2, 6};
+      anchors = {packed ? 0u : 2u, 6};
       attributes = {
           rewriter.getNamedAttr("key_heads", rewriter.getI64IntegerAttr(kh)),
           rewriter.getNamedAttr("value_heads", rewriter.getI64IntegerAttr(vh)),
+          rewriter.getNamedAttr("packed_qkv", rewriter.getI64IntegerAttr(packed)),
           rewriter.getNamedAttr(
               "scale", rewriter.getF32FloatAttr(
                            scale == 0 ? 1.0 / std::sqrt(128.0) : scale))};
@@ -258,7 +284,7 @@ struct QwenHybridToHip : RewritePattern {
       return reject("missing runtime context");
     OperationState state(op->getLoc(), target);
     state.addOperands(*context);
-    state.addOperands(op->getOperands());
+    state.addOperands(operands);
     for (auto [result, anchor] : llvm::zip(op->getResults(), anchors)) {
       auto type = cast<RankedTensorType>(result.getType());
       state.addTypes(type);

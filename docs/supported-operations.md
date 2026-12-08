@@ -13,10 +13,11 @@ The conversion registrations in `lib/Conversion/OnnxToHip/OnnxToHip.cpp` and the
 `com.microsoft::PagedAttention` currently accepts packed FP16 QKV, head size 64,
 grouped query heads, full causal attention, and fused non-interleaved RoPE with
 FP16 cosine/sine tables. Its int32 cumulative lengths, past lengths and block
-table are device-resident. FP16-cache sequence length is limited to 4,096 tokens; page size
-must be a power of two from 16 through 4,096. A second route accepts separate
+table are device-resident. Its FP16-cache sequence length is limited to 4,096
+tokens; page size must be a power of two from 16 through 4,096. A second route accepts separate
 packed FP16 or FP32 Q/K/V with head size 256 and pre-applied RoPE; cosine/sine inputs
-must then be absent. Both routes accept an optional `int32[3]` attention
+must then be absent. Its FP16-cache sequence length is limited to 32,768 tokens.
+Both routes accept an optional `int32[3]` attention
 metadata hint, while validating the authoritative device sequence/page metadata.
 The separate-input route also accepts signed INT8 caches with positive finite
 FP32 per-channel scales. Optional residual8 stores a signed INT8 correction plane
@@ -40,6 +41,18 @@ extents, duplicate pages, and cross-request writes that would overlap a peer's
 live state. Shared read-only prefix pages are allowed. Malformed metadata returns
 an execution error without modifying caches; the same session can then run valid
 inputs.
+
+`HIPDNN_EP_EXPERIMENTAL_PAGED_WMMA=1` enables a matrix-core prefill path for
+gfx1151 with one request, FP16 separate Q/K/V, at least 16 query tokens, and
+32-byte-aligned query and cache buffers. Other cases retain the scalar path.
+The experimental path changes floating-point summation order and uses a scaled
+FP16 residual to retain small softmax probabilities in the value product;
+numerical and model-quality validation remain necessary for each workload.
+With that path enabled, `HIPDNN_EP_PAGED_WMMA_LAYOUT=16x2` experimentally
+shares each key/value tile across two query heads in the same KV-head group.
+The default is `16x1`; a group with an odd number of query heads uses that
+default even when `16x2` is requested. Other layout values are rejected before
+the cache is modified. This setting does not affect decode or scalar fallback.
 
 Single-request INT8-cache validation uses a 128-byte shared bitmap when the
 cache contains at most 1,024 physical pages. It checks the same sequence bounds,
@@ -119,7 +132,7 @@ continues to support sigmoid gating.
 | Operation (`com.microsoft`) | Contract |
 |---|---|
 | VarlenCausalConvWithState | Matching FP16 or FP32 `[tokens, channels]`, kernel-4 depthwise weights, bias, SiLU, int32 cumulative lengths, and same-type `[batch, channels, 3]` carry. |
-| GatedDeltaNet | Matching FP16 or FP32 Q/K/V, head size 128, value-head count divisible by key-head count, Qwen decay and sigmoid beta, FP32 V-major `[batch, value_heads, 128, 128]` recurrent state. Q/K L2 normalization uses the ORT operator's `1e-12` epsilon. |
+| GatedDeltaNet | Matching FP16 or FP32 separate Q/K/V `[tokens, heads, 128]`, or packed QKV `[tokens, (2 * key_heads + value_heads) * 128]` with key and value omitted; head size 128, value-head count divisible by key-head count, Qwen decay and sigmoid beta, FP32 V-major `[batch, value_heads, 128, 128]` recurrent state. Q/K L2 normalization uses the ORT operator's `1e-12` epsilon. |
 | GatedRMSNorm | Matching FP16 or FP32 input/gate with a statically known common width, 128-element groups, FP32 variance/SiLU gating arithmetic, and a positive finite epsilon. Sigmoid gating is unsupported. |
 | MRotaryEmbedding | Packed FP32 `[1, tokens, heads * 256]`, int64 `[3, 1, tokens]` positions, partial rotary width 64, unit scale, layout 1, sections `[11, 11, 10]`, and FP32 caches of statically known width 32. Remaining head dimensions pass through unchanged. |
 
@@ -237,11 +250,11 @@ matching-weight logit checks pass.
 | GroupQueryAttention (`com.microsoft`) | Custom HIP kernels and hipBLASLt |
 | SparseAttentionIndexer (`com.microsoft`) | Custom HIP kernels, wave32 (RDNA) only. `qsa` policy with packed QK, head size 128, up to 8 heads, `token_budget / compress_ratio` ≤ 512, f16/f32. With `past_sequence_length`, `past_key` / `present_key` are max-capacity caches that may share one buffer. An MRoPE cos/sin table subgraph with constant section masks is folded into the op, which then reads the base tables through the position ids. The exported per-row counts subgraph (`ReduceSum(Where(selected_indices >= 0, 1, 0))`) is folded into an extra op output. Without a mask, an indexer whose selection only feeds DynamicSparseAttention is paired with it: rows that select every position skip scoring, and the rest are listed in block order |
 | DynamicSparseAttention (`com.microsoft`) | Custom HIP kernel (WMMA), wave32 (RDNA) only. `selected_only` over the main KV cache, head size 128 or 256, up to 16 query heads per KV head, f16; the op's own rotary, q/k norm and `head_sink` inputs are not supported. A surrounding packed-QKV `Split`, per-head `SimplifiedLayerNormalization` + `MRotaryEmbedding` of q/k and `Mul(output, Sigmoid(gate))` are folded into the kernel. Paired with its indexer, an unsplit call runs the dense rows of a long enough prompt on the GQA flash prefill |
-| PagedAttention (`com.microsoft`) | FP16 packed rank-2 QKV with head size 64 and fused non-interleaved RoPE, or matching FP16/FP32 separate Q/K/V with head size 256 and pre-applied RoPE. FP16 or signed INT8 per-channel caches (optionally residual8) must be caller-bound as identical past/present GPU buffers. Int32 cumulative lengths, past lengths and block table reside on device. Context is limited to 4096 tokens for FP16 caches or 262144 for INT8 caches, with power-of-two page sizes 16–4096. Metadata is validated before any cache write. QK norm inputs, sinks, windows and rotated caches are rejected. |
+| PagedAttention (`com.microsoft`) | FP16 packed rank-2 QKV with head size 64 and fused non-interleaved RoPE, or matching FP16/FP32 separate Q/K/V with head size 256 and pre-applied RoPE. FP16 or signed INT8 per-channel caches (optionally residual8) must be caller-bound as identical past/present GPU buffers. Int32 cumulative lengths, past lengths and block table reside on device. Context is limited to 4096 tokens for packed FP16 caches, 32768 for separate FP16 caches, or 262144 for INT8 caches, with power-of-two page sizes 16–4096. Metadata is validated before any cache write. QK norm inputs, sinks, windows and rotated caches are rejected. |
 | MultiHeadAttention (`com.microsoft`) | Lowered to GroupQueryAttention or decomposed hipBLASLt/custom-kernel paths |
 | Attention (`com.microsoft`) | Fused QKV split into GroupQueryAttention. Equal Q/K/V sizes may be inferred from a `[H, 3H]` weight. Bidirectional and causal, with static or dynamic batch and sequence. A rank-1 length or rank-2 padding mask becomes an additive attention bias. |
 | Attention (`ai.onnx`, opset 23/24) | Lowered to GroupQueryAttention for supported rank-3/rank-4, causal/masked, output, and KV-cache forms. With `is_causal = 1`, a mask built as `Where(And(key padding, causal [, window]), 0, fill)` keeps the fused flash kernels: only the key-padding conjunct is kept, as a per-key bias. The kernels clamp that bias at -65504, so a `-inf` fill (including fp32 `-3.4e38` cast to fp16) masks a key the way -65504 does and a fully masked row stays finite. The causal conjunct is dropped only when both of its sides read one position `CumSum` or `Range` with the same constant offset. Fused prefill applies that bias at head dim 128; other head dims run the decomposed path. On a sliding-window layer with a separate past buffer, `present` rows older than the window (rounded down to 64 keys) are not written, since no later step reads them |
-| MatMulNBits (`com.microsoft`) | Raw blockwise weights; CUDA `weight_prepacked` layouts are rejected. Custom HIP kernels, with hipBLASLt for eligible wave64 INT4 prefill using one reusable FP16 weight scratch per session. Set `HIPDNN_EP_MATMUL_DP4A=0` before initialization to preserve FP16 activations instead of default-on narrow-M activation requantization. |
+| MatMulNBits (`com.microsoft`) | Raw blockwise weights; CUDA `weight_prepacked` layouts are rejected. Custom HIP kernels, with hipBLASLt for eligible wave64 INT4 prefill using one reusable FP16 weight scratch per session. Set `HIPDNN_EP_MATMUL_DP4A=0` before initialization to preserve FP16 activations instead of default-on narrow-M activation requantization. `HIPDNN_EP_EXPERIMENTAL_QWEN_PREFILL_GEMM=1` opts into measured gfx1151 WMMA configurations for symmetric INT4 Qwen prefill with M=256, group size 32 and (N,K) of (34816,5120), (5120,17408), or padded (5120,6144); other shapes and decode retain normal selection. The existing forced-WMMA override takes precedence. |
 | MatMulBnb4 (`com.microsoft`) | HIP dequant of FP4 (`quant_type` 0) or NF4 (`quant_type` 1) into `[N, K]`, then `hip.matmul` with `transB = 1`. The first packed value is the high nibble. Static shapes pull that dequant into the rocMLIR matmul kernel. A dynamic activation leaves the dequant on HIP and the GEMM on hipBLASLt. Block size 16, 32, 64, 128, or 256. `transB` must be 1 and `training_mode` must be 0 |
 | QMoE (`com.microsoft`) | Custom HIP kernel. FP16 activations with 2-bit or 4-bit expert weights in the schema `[E, N, K/pack]` layout. Block size must be a power of two and at least 32. SwiGLU intermediates beyond the fp16 range do not overflow, as in the CPU reference: decode keeps them in fp32, and prefill stores such a row divided by a power of two, which is exact except for elements pushed into fp16 subnormals. The fc2 bias of a scaled row is added after the rescale. Sigmoid + correction-bias routing built outside the op (`TopK` over `Sigmoid(logits) + bias`, renormalized and scaled weights, two `ScatterElements` into the dense router inputs) is folded into the op and routed on the device from the fp32 logits |
 | PagedAttention (`com.microsoft`) | FP16 packed rank-2 QKV, head size 64, grouped heads, causal attention and non-interleaved fused RoPE. FP16 `[blocks, page_size, kv_heads, 64]` caches must be caller-bound as identical past/present GPU buffers. Int32 cumulative lengths, past lengths and block table reside on device; rotary tables are FP16. Context is limited to 4096 tokens, with power-of-two page sizes 16–4096. Metadata is validated before any cache write. Separate Q/K/V, QK norm, sinks, windows and quantized/rotated caches are rejected. |

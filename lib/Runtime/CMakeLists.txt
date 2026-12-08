@@ -558,15 +558,27 @@ endif()
 # STEP 4: Link Bitcode Modules into Single runtime.bc
 # ============================================================================
 
+if(WIN32)
+    set(RUNTIME_BC_RESPONSE_FILE "${CMAKE_CURRENT_BINARY_DIR}/runtime-bc-inputs.rsp")
+    set(RUNTIME_BC_RESPONSE_CONTENT "")
+    foreach(MODULE IN LISTS RUNTIME_BC_MODULES)
+        string(APPEND RUNTIME_BC_RESPONSE_CONTENT "\"${MODULE}\"\n")
+    endforeach()
+    file(GENERATE OUTPUT "${RUNTIME_BC_RESPONSE_FILE}" CONTENT "${RUNTIME_BC_RESPONSE_CONTENT}")
+    set(RUNTIME_BC_LINK_INPUTS "@${RUNTIME_BC_RESPONSE_FILE}")
+else()
+    set(RUNTIME_BC_LINK_INPUTS ${RUNTIME_BC_MODULES})
+endif()
+
 add_custom_command(
     OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/runtime.bc
 
     # Combine all bitcode modules into single runtime.bc
     COMMAND ${LLVM_LINK_EXECUTABLE}
-            ${RUNTIME_BC_MODULES}
+            ${RUNTIME_BC_LINK_INPUTS}
             -o ${CMAKE_CURRENT_BINARY_DIR}/runtime.bc
 
-    DEPENDS ${RUNTIME_BC_MODULES}
+    DEPENDS ${RUNTIME_BC_MODULES} ${RUNTIME_BC_RESPONSE_FILE}
 
     COMMENT "Linking runtime modules into runtime.bc"
     VERBATIM

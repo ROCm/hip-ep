@@ -12,12 +12,22 @@
 #include <algorithm>
 #include <climits>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <type_traits>
+
+extern "C" int hip_paged_attention_wmma(
+    void *stream, const void *query, const void *key_cache,
+    const void *value_cache, const int32_t *past, const int32_t *table,
+    void *output, int tokens, int heads, int kv_heads, int page_size,
+    float scale, const int *error, int heads_per_block);
 
 namespace {
 
 constexpr int kHeadSize = 64;
 constexpr int kMaximumContext = 4096;
+constexpr int kMaximumSeparateContext = 32768;
 constexpr int kThreads = 128;
 
 template <int MaximumContext = kMaximumContext>
@@ -623,46 +633,60 @@ __global__ void Attend(
   __syncthreads();
 
   float maximum = -INFINITY;
-  for (int key = thread; key < length; key += kThreads) {
-    const int physical = table[static_cast<int64_t>(request) * columns + key / page_size];
-    const int64_t slot = (static_cast<int64_t>(physical) * page_size + key % page_size) * kv_heads + kv_head;
-    float dot = 0;
-    for (int dimension = 0; dimension < HeadSize; ++dimension)
-      dot += q[dimension] * __half2float(key_cache[slot * HeadSize + dimension]);
-    scores[key] = dot * scale;
-    maximum = fmaxf(maximum, scores[key]);
-  }
-  reduction[thread] = maximum;
-  __syncthreads();
-  for (int width = kThreads / 2; width > 0; width /= 2) {
-    if (thread < width)
-      reduction[thread] = fmaxf(reduction[thread], reduction[thread + width]);
-    __syncthreads();
-  }
-  maximum = reduction[0];
-  __syncthreads();
   float sum = 0;
-  for (int key = thread; key < length; key += kThreads) {
-    scores[key] = expf(scores[key] - maximum);
-    sum += scores[key];
-  }
-  reduction[thread] = sum;
-  __syncthreads();
-  for (int width = kThreads / 2; width > 0; width /= 2) {
-    if (thread < width)
-      reduction[thread] += reduction[thread + width];
+  float accumulated[(HeadSize + kThreads - 1) / kThreads] = {};
+  for (int begin = 0; begin < length; begin += kMaximumContext) {
+    const int count = min(kMaximumContext, length - begin);
+    float tile_maximum = -INFINITY;
+    for (int key = thread; key < count; key += kThreads) {
+      const int position = begin + key;
+      const int physical = table[static_cast<int64_t>(request) * columns + position / page_size];
+      const int64_t slot = (static_cast<int64_t>(physical) * page_size + position % page_size) * kv_heads + kv_head;
+      float dot = 0;
+      for (int dimension = 0; dimension < HeadSize; ++dimension)
+        dot += q[dimension] * __half2float(key_cache[slot * HeadSize + dimension]);
+      scores[key] = dot * scale;
+      tile_maximum = fmaxf(tile_maximum, scores[key]);
+    }
+    reduction[thread] = tile_maximum;
+    __syncthreads();
+    for (int width = kThreads / 2; width > 0; width /= 2) {
+      if (thread < width)
+        reduction[thread] = fmaxf(reduction[thread], reduction[thread + width]);
+      __syncthreads();
+    }
+    const float next_maximum = fmaxf(maximum, reduction[0]);
+    const float correction = expf(maximum - next_maximum);
+    __syncthreads();
+    float tile_sum = 0;
+    for (int key = thread; key < count; key += kThreads) {
+      scores[key] = expf(scores[key] - next_maximum);
+      tile_sum += scores[key];
+    }
+    reduction[thread] = tile_sum;
+    __syncthreads();
+    for (int width = kThreads / 2; width > 0; width /= 2) {
+      if (thread < width)
+        reduction[thread] += reduction[thread + width];
+      __syncthreads();
+    }
+    sum = sum * correction + reduction[0];
+    for (int d = thread; d < HeadSize; d += kThreads) {
+      float value = 0;
+      for (int key = 0; key < count; ++key) {
+        const int position = begin + key;
+        const int physical = table[static_cast<int64_t>(request) * columns + position / page_size];
+        const int64_t slot = (static_cast<int64_t>(physical) * page_size + position % page_size) * kv_heads + kv_head;
+        value += scores[key] * __half2float(value_cache[slot * HeadSize + d]);
+      }
+      accumulated[d / kThreads] = accumulated[d / kThreads] * correction + value;
+    }
+    maximum = next_maximum;
     __syncthreads();
   }
-  for (int d = thread; d < HeadSize; d += kThreads) {
-    float value = 0;
-    for (int key = 0; key < length; ++key) {
-      const int physical = table[static_cast<int64_t>(request) * columns + key / page_size];
-      const int64_t slot = (static_cast<int64_t>(physical) * page_size + key % page_size) * kv_heads + kv_head;
-      value += scores[key] * __half2float(value_cache[slot * HeadSize + d]);
-    }
+  for (int d = thread; d < HeadSize; d += kThreads)
     output[(static_cast<int64_t>(token) * heads + head) * HeadSize + d] =
-        static_cast<T>(value / reduction[0]);
-  }
+        static_cast<T>(accumulated[d / kThreads] / sum);
 }
 
 } // namespace
@@ -818,17 +842,34 @@ extern "C" HIP_KERNEL_API int hip_paged_attention_separate(
       !std::isfinite(scale) || scale < 0 ||
       (input_dtype != HIP_DTYPE_FLOAT16 && input_dtype != HIP_DTYPE_FLOAT32))
     return hipErrorInvalidValue;
+  const char *wmma = std::getenv("HIPDNN_EP_EXPERIMENTAL_PAGED_WMMA");
+  const bool try_wmma = wmma && std::strcmp(wmma, "1") == 0 &&
+      input_dtype == HIP_DTYPE_FLOAT16 && batch == 1 && tokens >= 16 &&
+      tokens <= kMaximumSeparateContext;
+  int heads_per_block = 1;
+  if (try_wmma) {
+    const char *layout = std::getenv("HIPDNN_EP_PAGED_WMMA_LAYOUT");
+    if (layout && std::strcmp(layout, "16x2") == 0)
+      heads_per_block = 2;
+    else if (layout && std::strcmp(layout, "16x1") != 0) {
+      std::fprintf(stderr, "Unsupported HIPDNN_EP_PAGED_WMMA_LAYOUT: %s\n", layout);
+      return hipErrorInvalidValue;
+    }
+  }
   auto hip_stream = static_cast<hipStream_t>(stream);
   auto error = static_cast<int *>(error_flag);
   (void)hipGetLastError();
-  hipLaunchKernelGGL((Validate<>), dim3(batch), dim3(kThreads), 0, hip_stream,
+  hipLaunchKernelGGL((Validate<kMaximumSeparateContext>), dim3(batch), dim3(kThreads), 0, hip_stream,
                      cumulative, past_lengths, table, static_cast<int>(tokens),
                      static_cast<int>(batch), static_cast<int>(table_columns),
                      static_cast<int>(blocks), static_cast<int>(page_size),
-                     kMaximumContext, error);
+                     kMaximumSeparateContext, error);
   auto status = hipGetLastError();
-  if (status != hipSuccess)
+  if (status != hipSuccess) {
+    std::fprintf(stderr, "HIP separate PagedAttention validation launch: %s\n",
+                 hipGetErrorString(status));
     return hipdnn_device_execution_status(status);
+  }
   const auto launch = [&](auto *type) {
     using T = std::remove_pointer_t<decltype(type)>;
     hipLaunchKernelGGL(
@@ -840,8 +881,26 @@ extern "C" HIP_KERNEL_API int hip_paged_attention_separate(
       static_cast<int>(table_columns), static_cast<int>(page_size),
       static_cast<int>(heads), static_cast<int>(kv_heads), error);
     auto launch_status = hipGetLastError();
-    if (launch_status != hipSuccess)
+    if (launch_status != hipSuccess) {
+      std::fprintf(stderr, "HIP separate PagedAttention append launch: %s\n",
+                   hipGetErrorString(launch_status));
       return hipdnn_device_execution_status(launch_status);
+    }
+    if constexpr (std::is_same<T, __half>::value) {
+      if (try_wmma) {
+        const auto wmma_status = static_cast<hipError_t>(hip_paged_attention_wmma(
+            hip_stream, query, key_cache, value_cache, past_lengths, table,
+            output, static_cast<int>(tokens), static_cast<int>(heads),
+            static_cast<int>(kv_heads), static_cast<int>(page_size),
+            scale == 0 ? 0.0625f : scale, error, heads_per_block));
+        if (wmma_status != hipErrorNotSupported) {
+          if (wmma_status != hipSuccess)
+            std::fprintf(stderr, "HIP separate PagedAttention WMMA launch: %s\n",
+                         hipGetErrorString(wmma_status));
+          return hipdnn_device_execution_status(wmma_status);
+        }
+      }
+    }
     hipLaunchKernelGGL(
       (Attend<256, true, T>), dim3(tokens, heads), dim3(kThreads), 0, hip_stream,
       static_cast<const T *>(query), static_cast<const __half *>(key_cache),
@@ -850,7 +909,11 @@ extern "C" HIP_KERNEL_API int hip_paged_attention_separate(
       static_cast<int>(table_columns), static_cast<int>(page_size),
       static_cast<int>(heads), static_cast<int>(kv_heads),
       scale == 0 ? 0.0625f : scale, error);
-    return hipdnn_device_execution_status(hipGetLastError());
+    launch_status = hipGetLastError();
+    if (launch_status != hipSuccess)
+      std::fprintf(stderr, "HIP separate PagedAttention attention launch: %s\n",
+                   hipGetErrorString(launch_status));
+    return hipdnn_device_execution_status(launch_status);
   };
   if (input_dtype == HIP_DTYPE_FLOAT32)
     return launch(static_cast<float *>(nullptr));

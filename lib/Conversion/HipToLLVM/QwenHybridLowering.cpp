@@ -73,6 +73,7 @@ template <typename Op> struct QwenHybridLowering : ConvertOpToLLVMPattern<Op> {
       }
       integer(op.getKeyHeads());
       integer(op.getValueHeads());
+      integer(op.getPackedQkv());
       if constexpr (capture)
         integer(op.getStateUpdateCapacity());
       floating(op.getScaleAttr());

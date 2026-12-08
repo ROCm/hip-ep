@@ -5298,7 +5298,6 @@ static bool wmmaExtDevice() {
     X(128, 128, 4, 4, 32,   3,  1)              \
     X(128, 128, 2, 4, 64, 225,  1)              \
     X(128,  64, 2, 4, 64,   3,  1)
-
 static constexpr WmmaConfig kWmmaConfigs[] = {
     // --- fused dequant + GEMM ---
     { 64,  64,  2, true}, { 64,  64,  4, true}, { 64,  64,  8, true}, { 64,  64, 16, true},
@@ -6127,6 +6126,39 @@ static int forcedWmmaConfig() {
     return forced;
 }
 
+static int qwenPrefillWmmaConfig(int M, int N, int K, int gs, bool has_zp,
+                                 int b_row_bytes) {
+    static const bool enabled = [] {
+        const char* value = std::getenv("HIPDNN_EP_EXPERIMENTAL_QWEN_PREFILL_GEMM");
+        if (!value || std::strcmp(value, "0") == 0) return false;
+        if (std::strcmp(value, "1") == 0) return true;
+        std::fprintf(stderr,
+                     "Invalid HIPDNN_EP_EXPERIMENTAL_QWEN_PREFILL_GEMM '%s'; "
+                     "using the normal WMMA configuration selection\n", value);
+        return false;
+    }();
+    if (!enabled || M != 256 || gs != 32 || has_zp)
+        return -1;
+    const bool large_extended = b_row_bytes == 0 &&
+        ((N == 34816 && K == 5120) || (N == 5120 && K == 17408));
+    const bool padded = N == 5120 && K == 6144 && b_row_bytes == K / 2 + 128;
+    if ((!large_extended && !padded) || !wmmaExtDevice())
+        return -1;
+    for (int id = 0; id < kNumWmmaConfigs; ++id) {
+        const auto& c = kWmmaConfigs[id];
+        const bool match = large_extended
+            ? c.ext && c.variant == 65 && c.bm == 128 && c.bn == 128 &&
+              c.wt_m == 4 && c.wt_n == 4 && wmmaBk(c) == 32 && c.swizzle_n == 4
+            : !c.ext && c.bm == 128 && c.bn == 256 && c.wt_m == 2 &&
+              c.wt_n == 2 && wmmaBk(c) == 32 && c.swizzle_n == 32;
+        if (match && c.fused && wmmaConfigLaunchable(c, M, N, K, gs, b_row_bytes))
+            return id;
+    }
+    std::fprintf(stderr, "Experimental Qwen prefill WMMA configuration unavailable "
+                         "for M=%d N=%d K=%d; using normal selection\n", M, N, K);
+    return -1;
+}
+
 static int getOrTuneWmmaConfig(
     hipStream_t stream,
     int M, int N, int K,
@@ -6142,6 +6174,14 @@ static int getOrTuneWmmaConfig(
     if (forced >= 0 && wmmaConfigApplies(kWmmaConfigs[forced], N, gs) &&
         (b_row_bytes == 0 || kWmmaConfigs[forced].fused))
         return forced;
+
+    const int qwen = qwenPrefillWmmaConfig(M, N, K, gs, has_zp, b_row_bytes);
+    if (qwen >= 0) {
+        MATMUL_NBITS_AUTOTUNE_LOG(
+            "[custom_kernels] experimental Qwen prefill M=%d N=%d K=%d "
+            "stride=%d -> config[%d]\n", M, N, K, b_row_bytes, qwen);
+        return qwen;
+    }
 
     std::string key = wmmaCacheKey(M, N, K, gs, has_zp, b_row_bytes);
 

@@ -1562,7 +1562,8 @@ int wrap_varlen_gated_delta_net(
     void *output, void *present, int64_t tokens, int64_t key_tokens,
     int64_t value_tokens, int64_t decay_tokens, int64_t beta_tokens,
     int64_t cumulative_count, int64_t batch, int64_t present_batch,
-    int64_t output_tokens, int64_t key_heads, int64_t value_heads, float scale,
+    int64_t output_tokens, int64_t key_heads, int64_t value_heads,
+    int64_t packed_qkv, float scale,
     int64_t input_dtype);
 int wrap_varlen_causal_conv_updates(
     RuntimeState *state, void *input, void *weight, void *cumulative,
@@ -1580,7 +1581,7 @@ int wrap_varlen_gated_delta_net_updates(
     int64_t decay_tokens, int64_t beta_tokens, int64_t cumulative_count,
     int64_t batch, int64_t present_batch, int64_t output_tokens,
     int64_t capture_batch, int64_t active_count, int64_t update_batch,
-    int64_t update_width, int64_t key_heads, int64_t value_heads,
+    int64_t update_width, int64_t key_heads, int64_t value_heads, int64_t packed_qkv,
     int64_t capacity, float scale, int64_t input_dtype);
 int wrap_hybrid_gated_rms_norm(RuntimeState *state, void *input, void *weight,
                                void *gate, void *output, int64_t rows,

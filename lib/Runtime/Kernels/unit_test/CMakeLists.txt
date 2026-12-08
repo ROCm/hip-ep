@@ -50,7 +50,10 @@ function(add_kernel_package_ut arch executable_name source_file)
   # command, so defines and include paths must go through its own
   # COMPILE_OPTIONS / INCLUDE_DIRECTORIES; target_compile_definitions and
   # target_include_directories would never reach hipcc.
-  set(ut_includes ${CMAKE_SOURCE_DIR}/lib/Runtime/Kernels/include)
+  set(ut_includes
+    ${CMAKE_SOURCE_DIR}/lib/Runtime/Kernels/include
+    ${CMAKE_SOURCE_DIR}/include
+  )
   set(ut_options
     -O3
     -std=c++17

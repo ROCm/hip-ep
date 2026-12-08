@@ -4,6 +4,7 @@
  */
 
 #include "../hipdnn_ep_runtime.h"
+#include "../op_profile.h"
 #include "hip_custom_kernels.h"
 #include "runtime_types.h"
 
@@ -11,6 +12,7 @@
 #include <climits>
 #include <cmath>
 #include <cstdio>
+#include <string>
 #include <cstdlib>
 #include <limits>
 #include <vector>
@@ -50,6 +52,14 @@ int wrap_paged_attention_int8(
       static_cast<int *>(hipdnn_ep_state_get_error_flag_device_ptr(state));
   if (!stream || !error)
     return -1;
+  OP_PROFILE(
+      "paged_attention_int8",
+      [&] {
+        char b[96];
+        snprintf(b, sizeof(b), "t=%lld,b=%lld,h=%lld,kvh=%lld", (long long)tokens, (long long)batch, (long long)heads, (long long)kv_heads);
+        return std::string(b);
+      },
+      state);
   const auto fail = [&](const char *message) {
     std::fprintf(stderr, "HIP INT8 PagedAttention: %s\n", message);
     return RecordFailure(stream, error);
@@ -279,6 +289,14 @@ static int RunPagedAttentionBf16(
   auto error = hipdnn_ep_state_get_error_flag_device_ptr(state);
   if (!stream || !error)
     return -1;
+  OP_PROFILE(
+      "paged_attention_bf16",
+      [&] {
+        char b[96];
+        snprintf(b, sizeof(b), "t=%lld,b=%lld", (long long)tokens, (long long)batch);
+        return std::string(b);
+      },
+      state);
   const auto fail = [&](const char *message) {
     std::fprintf(stderr, "HIP BF16 PagedAttention: %s\n", message);
     return RecordFailure(stream, error);
@@ -399,6 +417,14 @@ int wrap_paged_attention_separate(
   auto error = hipdnn_ep_state_get_error_flag_device_ptr(state);
   if (!stream || !error)
     return -1;
+  OP_PROFILE(
+      "paged_attention",
+      [&] {
+        char b[96];
+        snprintf(b, sizeof(b), "t=%lld,b=%lld,h=%lld,kvh=%lld", (long long)tokens, (long long)batch, (long long)heads, (long long)kv_heads);
+        return std::string(b);
+      },
+      state);
   if (batch <= 0 || batch >= INT64_MAX || cumulative_count != batch + 1 ||
       table_rows != batch || key_tokens != tokens || value_tokens != tokens ||
       output_tokens != tokens || value_blocks != key_blocks ||
@@ -443,6 +469,14 @@ int wrap_paged_attention(RuntimeState *state, void *query, void *past_key,
   auto error_flag = hipdnn_ep_state_get_error_flag_device_ptr(state);
   if (!stream || !error_flag)
     return -1;
+  OP_PROFILE(
+      "paged_attention_fused",
+      [&] {
+        char b[96];
+        snprintf(b, sizeof(b), "t=%lld,b=%lld,h=%lld,kvh=%lld", (long long)tokens, (long long)batch, (long long)num_heads, (long long)kv_num_heads);
+        return std::string(b);
+      },
+      state);
   if (batch <= 0 || batch >= INT64_MAX || cumulative_count != batch + 1 ||
       table_rows != batch || value_blocks != num_blocks ||
       value_block_size != block_size || sin_length != rotary_length ||

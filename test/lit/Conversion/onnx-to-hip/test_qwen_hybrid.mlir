@@ -46,6 +46,30 @@ module {
     return %y#0, %y#1 : tensor<?x48x128xf16>, tensor<?x48x128x128xf32>
   }
 
+  func.func @gdn_packed(%qkv: tensor<?x10240xf16>, %cu: tensor<?xi32>,
+                        %decay: tensor<?x48xf32>, %beta: tensor<?x48xf32>,
+                        %past: tensor<?x48x128x128xf32>,
+                        %a: tensor<48xf32>, %dt: tensor<48xf32>)
+      -> (tensor<?x48x128xf16>, tensor<?x48x128x128xf32>) {
+    %none = "onnx.NoValue"() {value} : () -> none
+    %y:2 = "onnx.Custom"(%qkv, %none, %none, %cu, %decay, %beta, %past, %a, %dt) {
+      function_name = "GatedDeltaNet", domain_name = "com.microsoft",
+      update_rule = "gated_delta", gate_activation = "qwen",
+      beta_activation = "sigmoid", qk_l2_norm = 1 : si64,
+      chunk_size = 64 : si64, scale = 0.0 : f32
+    } : (tensor<?x10240xf16>, none, none, tensor<?xi32>, tensor<?x48xf32>,
+         tensor<?x48xf32>, tensor<?x48x128x128xf32>, tensor<48xf32>, tensor<48xf32>)
+        -> (tensor<?x48x128xf16>, tensor<?x48x128x128xf32>)
+    // CHECK-LABEL: func.func @gdn_packed
+    // CHECK: hip.varlen_gated_delta_net
+    // CHECK-SAME: key_heads = 16
+    // CHECK-SAME: packed_qkv = 1
+    // CHECK-SAME: value_heads = 48
+    // LLVM-LABEL: llvm.func @gdn_packed
+    // LLVM: llvm.call @wrap_varlen_gated_delta_net
+    return %y#0, %y#1 : tensor<?x48x128xf16>, tensor<?x48x128x128xf32>
+  }
+
   func.func @norm(%x: tensor<?x6144xf16>, %w: tensor<128xf16>,
                   %gate: tensor<?x6144xf16>) -> tensor<?x6144xf16> {
     %y = "onnx.Custom"(%x, %w, %gate) {

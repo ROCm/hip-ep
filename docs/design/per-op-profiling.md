@@ -35,9 +35,9 @@ All operators pass a shape-producing lambda as the second parameter. The profili
 
 GPU events are recorded but not synchronized per-operator. Instead:
 
-1. Each `OpProfileScope` records `hipEventRecord(start)` in its constructor and `hipEventRecord(stop)` in its destructor, both on the existing HIP stream.
-2. Pending entries (name, shape, event pool index, CPU time) are stored in a vector inside `OpProfileState`.
-3. After `hipStreamSynchronize` completes, all pending events are resolved in bulk via `hipEventElapsedTime` and accumulated into a two-level profile map (op → shapes). Resolve+print is invoked by the EP through `hipdnn_ep_runtime_flush_op_profile()` AFTER the `MlirCustomOp::Compute` wall-clock window closes — see "Resolve placement" below.
+1. Each `OpProfileScope` records a start marker in its constructor and an end marker in its destructor, both on the existing HIP stream. A per-inference epoch event anchors the timeline.
+2. Pending entries (name, shape, start/end marker indices, CPU time) are stored in a vector inside `OpProfileState`.
+3. After `hipStreamSynchronize` completes, all pending events are resolved in bulk via `hipEventElapsedTime` and accumulated into a two-level profile map (op → shapes). An op's GPU time is `end - max(start, previous op's end)`, so nested scopes stay exclusive. The gap between the previous op's end and this op's start — uninstrumented kernels or stream idle time — is reported as `[unattributed]` rather than charged to the next instrumented op. Resolve+print is invoked by the EP through `hipdnn_ep_runtime_flush_op_profile()` AFTER the `MlirCustomOp::Compute` wall-clock window closes — see "Resolve placement" below.
 
 This avoids per-operator GPU synchronization overhead.
 

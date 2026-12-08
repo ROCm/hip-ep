@@ -85,6 +85,21 @@ module {
     return %y#0, %y#1 : tensor<?x48x128xbf16>, tensor<?x48x128x128xf32>
   }
 
+  func.func @gdn_invalid_packed_width(%qkv: tensor<?x10241xf16>, %cu: tensor<?xi32>,
+                                      %decay: tensor<?x48xf32>, %beta: tensor<?x48xf32>,
+                                      %past: tensor<?x48x128x128xf32>,
+                                      %a: tensor<48xf32>, %dt: tensor<48xf32>)
+      -> (tensor<?x48x128xf16>, tensor<?x48x128x128xf32>) {
+    %none = "onnx.NoValue"() {value} : () -> none
+    // expected-error @+1 {{packed QKV width must equal (2 * key_heads + value_heads) * 128}}
+    %y:2 = "onnx.Custom"(%qkv, %none, %none, %cu, %decay, %beta, %past, %a, %dt) {
+      function_name = "GatedDeltaNet", domain_name = "com.microsoft"
+    } : (tensor<?x10241xf16>, none, none, tensor<?xi32>, tensor<?x48xf32>,
+         tensor<?x48xf32>, tensor<?x48x128x128xf32>, tensor<48xf32>, tensor<48xf32>)
+        -> (tensor<?x48x128xf16>, tensor<?x48x128x128xf32>)
+    return %y#0, %y#1 : tensor<?x48x128xf16>, tensor<?x48x128x128xf32>
+  }
+
   func.func @norm_group(%x: tensor<?x6144xf16>, %w: tensor<256xf16>,
                         %gate: tensor<?x6144xf16>) -> tensor<?x6144xf16> {
     %y = "onnx.Custom"(%x, %w, %gate) {

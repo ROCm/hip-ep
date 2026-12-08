@@ -4125,6 +4125,7 @@ def Hip_VarlenGatedDeltaNetOp : Hip_DpsOp_AutoReify<"varlen_gated_delta_net"> {
     Hip_TensorOrMemRef:$present_state,
     I64Attr:$key_heads,
     I64Attr:$value_heads,
+    DefaultValuedAttr<I64Attr, "0">:$packed_qkv,
     F32Attr:$scale
   );
 }
@@ -4166,6 +4167,7 @@ def Hip_VarlenGatedDeltaNetUpdatesOp : Hip_DpsOp_AutoReify<"varlen_gated_delta_n
     Hip_TensorOrMemRef:$state_updates,
     I64Attr:$key_heads,
     I64Attr:$value_heads,
+    DefaultValuedAttr<I64Attr, "0">:$packed_qkv,
     I64Attr:$state_update_capacity,
     F32Attr:$scale
   );

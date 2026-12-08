@@ -10,6 +10,8 @@ import gc
 import json
 import os
 from pathlib import Path
+import subprocess
+import sys
 
 import numpy as np
 import onnx
@@ -186,12 +188,15 @@ def make_inputs(
     quantized=False,
     residual_bits=0,
     head_geometry=None,
+    page_size=256,
 ):
     heads, kv_heads, head_size = head_geometry or (
         (24, 4, 256) if separate else (14, 2, 64)
     )
     rng = np.random.default_rng(1701)
-    columns = max(16, (max(p + q for p, q in zip(prefixes, lengths)) + 255) // 256)
+    columns = max(
+        16, (max(p + q for p, q in zip(prefixes, lengths)) + page_size - 1) // page_size
+    )
     capacity = max(2, len(prefixes))
     blocks = capacity * columns
     table = (
@@ -202,12 +207,14 @@ def make_inputs(
     cache_dtype = np.int8 if quantized else np.float16
     cache_width = head_size * (2 if residual_bits else 1)
     key = np.full(
-        (blocks, 256, kv_heads, cache_width), -128 if quantized else np.nan, cache_dtype
+        (blocks, page_size, kv_heads, cache_width),
+        -128 if quantized else np.nan,
+        cache_dtype,
     )
     value = np.full_like(key, -128 if quantized else np.nan)
     for row, prefix in enumerate(prefixes):
         for position in range(prefix):
-            slot = (table[row, position // 256], position % 256)
+            slot = (table[row, position // page_size], position % page_size)
             if quantized:
                 key[slot] = rng.integers(
                     -64, 64, (kv_heads, cache_width), dtype=np.int8
@@ -249,7 +256,7 @@ def make_inputs(
     return inputs
 
 
-def reference(inputs):
+def reference(inputs, scale=None):
     separate = "key" in inputs
     quantized = "key_scale" in inputs
     heads, kv_heads, head_size = (24, 4, 256) if separate else (14, 2, 64)
@@ -330,7 +337,8 @@ def reference(inputs):
                 .astype(np.float32)
                 .repeat(heads // kv_heads, axis=1)
             )
-            scores = np.einsum("hd,lhd->hl", query, keys) / np.sqrt(head_size)
+            scores = np.einsum("hd,lhd->hl", query, keys)
+            scores = scores / np.sqrt(head_size) if scale is None else scores * scale
             scores = np.exp(scores - scores.max(axis=1, keepdims=True))
             scores /= scores.sum(axis=1, keepdims=True)
             output.append(
@@ -462,7 +470,13 @@ def test_int8_single_query_matches_packed_peer(paged_session, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "prefixes,lengths", [([0], [7]), ([255, 510], [3, 5]), ([4095, 127], [1, 128])]
+    "prefixes,lengths",
+    [
+        ([0], [7]),
+        ([255, 510], [3, 5]),
+        ([13, 253], [31, 33]),
+        ([4095, 127], [1, 128]),
+    ],
 )
 def test_paged_attention_aliases(paged_session, prefixes, lengths):
     session, device = paged_session["session"], paged_session["device"]
@@ -488,6 +502,367 @@ def test_paged_attention_aliases(paged_session, prefixes, lengths):
         tensors["past_key"].numpy(), key, atol=0.0005, rtol=0.005, equal_nan=True
     )
     np.testing.assert_array_equal(tensors["past_value"].numpy(), value)
+
+
+@pytest.mark.parametrize("prefix,length", [(0, 16), (15, 17), (250, 33), (4094, 17)])
+@pytest.mark.parametrize("enabled", ["0", "1"])
+def test_fp16_cache_attention_prefill_tiles(
+    paged_session, prefix, length, enabled, monkeypatch
+):
+    if not paged_session["separate"] or paged_session["quantized"]:
+        pytest.skip("Separate Q/K/V with FP16 cache only")
+    monkeypatch.setenv("HIPDNN_EP_EXPERIMENTAL_PAGED_WMMA", enabled)
+    inputs = make_inputs([prefix], [length], True, paged_session["dtype"])
+    inputs["query"] *= 8
+    expected, key, value = reference(inputs)
+    binding, tensors, output = bind(
+        paged_session["session"], paged_session["device"], inputs
+    )
+    paged_session["session"].run_with_iobinding(binding)
+    tolerance = 0.00002 if paged_session["dtype"] == np.float32 else 0.005
+    np.testing.assert_allclose(
+        output.numpy(), expected, atol=tolerance / 10, rtol=tolerance
+    )
+    np.testing.assert_array_equal(tensors["past_key"].numpy(), key)
+    np.testing.assert_array_equal(tensors["past_value"].numpy(), value)
+
+
+@pytest.mark.parametrize("delta", [18, 24, 32])
+def test_fp16_cache_attention_prefill_small_probabilities(
+    paged_session, delta, monkeypatch
+):
+    if not paged_session["separate"] or paged_session["quantized"]:
+        pytest.skip("Separate Q/K/V with FP16 cache only")
+    monkeypatch.setenv("HIPDNN_EP_EXPERIMENTAL_PAGED_WMMA", "1")
+    inputs = make_inputs([0], [17], True, paged_session["dtype"])
+    inputs["query"].fill(0)
+    inputs["query"].reshape(17, 24, 256)[:, :, 0] = 16
+    inputs["key"].fill(0)
+    inputs["key"].reshape(17, 4, 256)[:, :, 0] = -delta
+    inputs["key"][0] = 0
+    inputs["value"].fill(60000)
+    inputs["value"][0] = 0
+    expected, _, _ = reference(inputs)
+    binding, _, output = bind(
+        paged_session["session"], paged_session["device"], inputs
+    )
+    paged_session["session"].run_with_iobinding(binding)
+    np.testing.assert_allclose(output.numpy(), expected, atol=0.000002, rtol=0.001)
+
+
+@pytest.mark.parametrize("page_size", [16, 32, 512])
+def test_fp16_cache_attention_prefill_page_sizes(paged_session, page_size, monkeypatch):
+    if not paged_session["separate"] or paged_session["quantized"]:
+        pytest.skip("Separate Q/K/V with FP16 cache only")
+    monkeypatch.setenv("HIPDNN_EP_EXPERIMENTAL_PAGED_WMMA", "1")
+    inputs = make_inputs(
+        [31], [19], True, paged_session["dtype"], page_size=page_size
+    )
+    expected, key, value = reference(inputs)
+    binding, tensors, output = bind(
+        paged_session["session"], paged_session["device"], inputs
+    )
+    paged_session["session"].run_with_iobinding(binding)
+    tolerance = 0.00002 if paged_session["dtype"] == np.float32 else 0.005
+    np.testing.assert_allclose(
+        output.numpy(), expected, atol=tolerance / 10, rtol=tolerance
+    )
+    np.testing.assert_array_equal(tensors["past_key"].numpy(), key)
+    np.testing.assert_array_equal(tensors["past_value"].numpy(), value)
+
+
+@pytest.mark.parametrize("page_size", [16, 32, 256, 512])
+def test_fp16_cache_attention_grouped_wmma(paged_session, page_size, monkeypatch):
+    if not paged_session["separate"] or paged_session["quantized"] or paged_session["dtype"] != np.float16:
+        pytest.skip("Separate FP16 Q/K/V with FP16 cache only")
+    monkeypatch.setenv("HIPDNN_EP_EXPERIMENTAL_PAGED_WMMA", "1")
+    monkeypatch.setenv("HIPDNN_EP_PAGED_WMMA_LAYOUT", "16x2")
+    inputs = make_inputs([page_size - 1], [19], True, np.float16, page_size=page_size)
+    inputs["query"] *= 20
+    expected, key, value = reference(inputs)
+    binding, tensors, output = bind(paged_session["session"], paged_session["device"], inputs)
+    paged_session["session"].run_with_iobinding(binding)
+    np.testing.assert_allclose(output.numpy(), expected, atol=0.0005, rtol=0.005)
+    np.testing.assert_array_equal(tensors["past_key"].numpy(), key)
+    np.testing.assert_array_equal(tensors["past_value"].numpy(), value)
+
+
+@pytest.mark.parametrize("invalid", ["page", "duplicate", "cumulative", "context"])
+def test_fp16_cache_attention_prefill_invalid_is_atomic(
+    paged_session, invalid, monkeypatch
+):
+    if not paged_session["separate"] or paged_session["quantized"]:
+        pytest.skip("Separate Q/K/V with FP16 cache only")
+    monkeypatch.setenv("HIPDNN_EP_EXPERIMENTAL_PAGED_WMMA", "1")
+    inputs = make_inputs([255], [17], True, paged_session["dtype"])
+    if invalid == "page":
+        inputs["table"][0, 0] = len(inputs["past_key"])
+    elif invalid == "duplicate":
+        inputs["table"][0, 1] = inputs["table"][0, 0]
+    elif invalid == "cumulative":
+        inputs["cumulative"][1] = 16
+    else:
+        inputs["past"][0] = 32768
+    binding, tensors, output = bind(
+        paged_session["session"], paged_session["device"], inputs
+    )
+    with pytest.raises(RuntimeError, match="inference_compute .* failed with code: -1"):
+        paged_session["session"].run_with_iobinding(binding)
+    np.testing.assert_array_equal(tensors["past_key"].numpy(), inputs["past_key"])
+    np.testing.assert_array_equal(tensors["past_value"].numpy(), inputs["past_value"])
+    assert np.isnan(output.numpy()).all()
+
+
+@pytest.mark.parametrize(
+    "prefixes,lengths",
+    [
+        ([4094], [4]),
+        ([8191], [2]),
+        ([16383], [2]),
+        ([32766], [2]),
+        ([4095, 8191], [2, 3]),
+    ],
+)
+def test_fp16_cache_attention_long_context(paged_session, prefixes, lengths):
+    if not paged_session["separate"] or paged_session["quantized"]:
+        pytest.skip("Separate Q/K/V with FP16 cache only")
+    inputs = make_inputs(prefixes, lengths, True, paged_session["dtype"])
+    inputs["query"] *= 20
+    expected, key, value = reference(inputs)
+    binding, tensors, output = bind(
+        paged_session["session"], paged_session["device"], inputs
+    )
+    paged_session["session"].run_with_iobinding(binding)
+    tolerance = 0.00002 if paged_session["dtype"] == np.float32 else 0.005
+    np.testing.assert_allclose(
+        output.numpy(), expected, atol=tolerance / 10, rtol=tolerance
+    )
+    np.testing.assert_array_equal(tensors["past_key"].numpy(), key)
+    np.testing.assert_array_equal(tensors["past_value"].numpy(), value)
+
+
+@pytest.mark.parametrize("last_key", [-8, 8])
+def test_fp16_cache_attention_long_context_softmax(paged_session, last_key):
+    if not paged_session["separate"] or paged_session["quantized"]:
+        pytest.skip("Separate Q/K/V with FP16 cache only")
+    inputs = make_inputs([4096], [1], True, paged_session["dtype"])
+    inputs["query"].fill(1)
+    inputs["key"].fill(last_key)
+    expected, _, _ = reference(inputs)
+    binding, _, output = bind(
+        paged_session["session"], paged_session["device"], inputs
+    )
+    paged_session["session"].run_with_iobinding(binding)
+    tolerance = 0.00002 if paged_session["dtype"] == np.float32 else 0.005
+    np.testing.assert_allclose(
+        output.numpy(), expected, atol=tolerance / 10, rtol=tolerance
+    )
+
+
+def test_fp16_cache_attention_rejects_context_above_32k(paged_session):
+    if not paged_session["separate"] or paged_session["quantized"]:
+        pytest.skip("Separate Q/K/V with FP16 cache only")
+    inputs = make_inputs([32768], [1], True, paged_session["dtype"])
+    binding, tensors, output = bind(
+        paged_session["session"], paged_session["device"], inputs
+    )
+    with pytest.raises(RuntimeError, match="inference_compute .* failed with code: -1"):
+        paged_session["session"].run_with_iobinding(binding)
+    np.testing.assert_array_equal(tensors["past_key"].numpy(), inputs["past_key"])
+    np.testing.assert_array_equal(tensors["past_value"].numpy(), inputs["past_value"])
+    assert np.isnan(output.numpy()).all()
+
+
+@pytest.mark.parametrize(
+    "prefix,length",
+    [
+        (4094, 4),
+        (8191, 2),
+        (8191, 17),
+        (16383, 2),
+        (32766, 2),
+        (32752, 16),
+        (32768, 1),
+    ],
+)
+@pytest.mark.parametrize("dtype", [np.float16, np.float32])
+def test_fp16_cache_attention_long_context_direct(prefix, length, dtype, monkeypatch):
+    if not os.environ.get("HIP_CUSTOM_KERNEL_LIBRARY"):
+        pytest.skip("Set HIP_CUSTOM_KERNEL_LIBRARY to the device's custom-kernel library")
+    monkeypatch.setenv("HIPDNN_EP_EXPERIMENTAL_PAGED_WMMA", "1")
+    # A fresh process avoids reusing HIP modules unloaded by the EP's JIT.
+    code = (
+        "import runpy, sys, numpy as np; sys.path.insert(0, sys.argv[1]); "
+        "runpy.run_path(sys.argv[2])['_run_fp16_cache_attention_long_context_direct']"
+        "(int(sys.argv[3]), int(sys.argv[4]), np.dtype(sys.argv[5]).type)"
+    )
+    child = subprocess.run(
+        [
+            sys.executable, "-c", code, str(Path(__file__).resolve().parents[1]),
+            str(Path(__file__).resolve()), str(prefix), str(length), np.dtype(dtype).name,
+        ],
+        capture_output=True, text=True, timeout=180,
+    )
+    assert child.returncode == 0, child.stdout + child.stderr
+
+
+@pytest.mark.parametrize(
+    "scale,unaligned",
+    [(0.03125, ""), (0.125, "query"), (0.0625, "past_key"), (0.03125, "past_value")],
+)
+def test_fp16_cache_attention_prefill_direct_scale_alignment(scale, unaligned, monkeypatch):
+    if not os.environ.get("HIP_CUSTOM_KERNEL_LIBRARY"):
+        pytest.skip("Set HIP_CUSTOM_KERNEL_LIBRARY to the device's custom-kernel library")
+    monkeypatch.setenv("HIPDNN_EP_EXPERIMENTAL_PAGED_WMMA", "1")
+    code = (
+        "import runpy, sys, numpy as np; sys.path.insert(0, sys.argv[1]); "
+        "runpy.run_path(sys.argv[2])['_run_fp16_cache_attention_long_context_direct']"
+        "(31, 17, np.float16, float(sys.argv[3]), sys.argv[4])"
+    )
+    child = subprocess.run(
+        [
+            sys.executable, "-c", code, str(Path(__file__).resolve().parents[1]),
+            str(Path(__file__).resolve()), str(scale), unaligned,
+        ],
+        capture_output=True, text=True, timeout=180,
+    )
+    assert child.returncode == 0, child.stdout + child.stderr
+
+
+@pytest.mark.parametrize("prefix,scale", [(257, 0.03125), (2049, 0.125)])
+def test_fp16_cache_attention_grouped_wmma_long_context(prefix, scale, monkeypatch):
+    if not os.environ.get("HIP_CUSTOM_KERNEL_LIBRARY"):
+        pytest.skip("Set HIP_CUSTOM_KERNEL_LIBRARY to the device's custom-kernel library")
+    monkeypatch.setenv("HIPDNN_EP_EXPERIMENTAL_PAGED_WMMA", "1")
+    monkeypatch.setenv("HIPDNN_EP_PAGED_WMA_LAYOUT", "16x2")
+    _run_grouped_attention_in_subprocess(prefix, scale, 24, 4)
+
+
+def test_fp16_cache_attention_grouped_wmma_odd_ratio_fallback(monkeypatch):
+    if not os.environ.get("HIP_CUSTOM_KERNEL_LIBRARY"):
+        pytest.skip("Set HIP_CUSTOM_KERNEL_LIBRARY to the device's custom-kernel library")
+    monkeypatch.setenv("HIPDNN_EP_EXPERIMENTAL_PAGED_WMMA", "1")
+    monkeypatch.setenv("HIPDNN_EP_PAGED_WMMA_LAYOUT", "16x2")
+    _run_grouped_attention_in_subprocess(31, 0, 3, 1)
+
+
+def test_fp16_cache_attention_invalid_wmma_layout_is_atomic(monkeypatch):
+    if not os.environ.get("HIP_CUSTOM_KERNEL_LIBRARY"):
+        pytest.skip("Set HIP_CUSTOM_KERNEL_LIBRARY to the device's custom-kernel library")
+    monkeypatch.setenv("HIPDNN_EP_EXPERIMENTAL_PAGED_WMMA", "1")
+    monkeypatch.setenv("HIPDNN_EP_PAGED_WMMA_LAYOUT", "invalid")
+    _run_grouped_attention_in_subprocess(31, 0, 24, 4, launch_error=True)
+
+
+def _run_grouped_attention_in_subprocess(prefix, scale, heads, kv_heads, launch_error=False):
+    code = (
+        "import runpy, sys, numpy as np; sys.path.insert(0, sys.argv[1]); "
+        "runpy.run_path(sys.argv[2])['_run_fp16_cache_attention_long_context_direct']"
+        "(int(sys.argv[3]), 19, np.float16, float(sys.argv[4]), "
+        "geometry=(int(sys.argv[5]), int(sys.argv[6]), 256), "
+        "launch_error=bool(int(sys.argv[7])))"
+    )
+    child = subprocess.run(
+        [
+            sys.executable, "-c", code, str(Path(__file__).resolve().parents[1]),
+            str(Path(__file__).resolve()), str(prefix), str(scale), str(heads),
+            str(kv_heads), str(int(launch_error)),
+        ],
+        capture_output=True, text=True, timeout=180,
+    )
+    assert child.returncode == 0, child.stdout + child.stderr
+
+
+def _run_fp16_cache_attention_long_context_direct(
+    prefix, length, dtype, scale=0, unaligned="", geometry=None, launch_error=False
+):
+    library = os.environ["HIP_CUSTOM_KERNEL_LIBRARY"]
+    hip = ctypes.CDLL(
+        os.environ.get(
+            "HIP_RUNTIME_LIBRARY",
+            "amdhip64.dll" if os.name == "nt" else "libamdhip64.so",
+        )
+    )
+    hip.hipMalloc.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_size_t]
+    hip.hipFree.argtypes = [ctypes.c_void_p]
+    hip.hipMemcpy.argtypes = [
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int,
+    ]
+    hip.hipStreamCreate.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
+    hip.hipStreamSynchronize.argtypes = [ctypes.c_void_p]
+    hip.hipStreamDestroy.argtypes = [ctypes.c_void_p]
+    kernels = ctypes.CDLL(str(Path(library).resolve()))
+    kernel = kernels.hip_paged_attention_separate
+    kernel.argtypes = (
+        [ctypes.c_void_p] * 10
+        + [ctypes.c_int64] * 7
+        + [ctypes.c_float, ctypes.c_void_p, ctypes.c_int64]
+    )
+    kernel.restype = ctypes.c_int
+    geometry = geometry or ((2, 1, 256) if length >= 16 else None)
+    inputs = make_inputs([prefix], [length], True, dtype, head_geometry=geometry)
+    inputs["query"] *= 20
+    expected = reference(inputs, scale or None) if prefix + length <= 32768 else None
+    output = np.full(inputs["query"].shape, np.nan, dtype)
+    error = np.zeros(1, np.int32)
+    arrays = {**inputs, "output": output, "error": error}
+    pointers = {}
+    allocations = []
+    stream = ctypes.c_void_p()
+    try:
+        for name, data in arrays.items():
+            pointer = ctypes.c_void_p()
+            offset = 2 if name == unaligned else 0
+            assert hip.hipMalloc(ctypes.byref(pointer), data.nbytes + offset) == 0
+            allocations.append(pointer)
+            pointer = ctypes.c_void_p(pointer.value + offset)
+            pointers[name] = pointer
+            assert hip.hipMemcpy(
+                pointer, ctypes.c_void_p(data.ctypes.data), data.nbytes, 1
+            ) == 0
+        assert hip.hipStreamCreate(ctypes.byref(stream)) == 0
+        arguments = [
+            pointers[name] for name in (
+                "query", "key", "value", "past_key", "past_value",
+                "cumulative", "past", "table", "output",
+            )
+        ]
+        status = kernel(
+            stream, *arguments,
+            length, 1, inputs["table"].shape[1], inputs["past_key"].shape[0],
+            inputs["past_key"].shape[1],
+            inputs["query"].shape[1] // 256, inputs["past_key"].shape[2], scale,
+            pointers["error"], 1 if dtype == np.float16 else 0,
+        )
+        assert (status != 0) if launch_error else (status == 0)
+        assert hip.hipStreamSynchronize(stream) == 0
+        actual_key = np.empty_like(inputs["past_key"])
+        actual_value = np.empty_like(inputs["past_value"])
+        for name, data in (
+            ("output", output), ("error", error),
+            ("past_key", actual_key), ("past_value", actual_value),
+        ):
+            assert hip.hipMemcpy(
+                ctypes.c_void_p(data.ctypes.data), pointers[name], data.nbytes, 2
+            ) == 0
+        if expected is None or launch_error:
+            assert error[0] == (0 if launch_error else -1)
+            assert np.isnan(output).all()
+            np.testing.assert_array_equal(actual_key, inputs["past_key"])
+            np.testing.assert_array_equal(actual_value, inputs["past_value"])
+        else:
+            assert error[0] == 0
+            tolerance = 0.00002 if dtype == np.float32 else 0.005
+            np.testing.assert_allclose(
+                output, expected[0], atol=tolerance / 10, rtol=tolerance
+            )
+            np.testing.assert_array_equal(actual_key, expected[1])
+            np.testing.assert_array_equal(actual_value, expected[2])
+    finally:
+        if stream.value:
+            assert hip.hipStreamDestroy(stream) == 0
+        for pointer in allocations:
+            assert hip.hipFree(pointer) == 0
 
 
 @pytest.mark.parametrize(

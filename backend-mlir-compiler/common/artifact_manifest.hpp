@@ -5,6 +5,11 @@
 
 #pragma once
 
+// HIP must precede LLVM headers to avoid MSVC intrinsic conflicts.
+#ifdef HIPDNN_EP_LINK_HIP_HOST
+#include <hip/hip_runtime_api.h>
+#endif
+
 #include "hip/Compiler/RocMlirArtifactTarget.h"
 #include "hip/env.h"
 #include "morphizen/morphizen.hpp"
@@ -19,10 +24,6 @@
 #include <google/protobuf/io/zero_copy_stream_impl_lite.h>
 #include <map>
 #include <string>
-
-#ifdef HIPDNN_EP_LINK_HIP_HOST
-#include <hip/hip_runtime_api.h>
-#endif
 
 extern "C" const unsigned char runtime_bc_data[];
 extern "C" const std::size_t runtime_bc_data_size;

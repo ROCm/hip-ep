@@ -82,7 +82,7 @@ __global__ void GatedDelta(
     const T *query, const T *key, const T *value,
     const int32_t *cu, const float *decay, const float *beta,
     const float *past, const float *a_log, const float *dt_bias,
-    T *output, float *present, int key_heads, int value_heads,
+    T *output, float *present, int key_heads, int value_heads, bool packed_qkv,
     float scale, const int *error, const int32_t *capture_count,
     const int32_t *active, float *updates, int capacity) {
   if (*error)
@@ -122,12 +122,21 @@ __global__ void GatedDelta(
   for (int d = lane, i = 0; d < 128; d += warpSize, ++i)
     state[i] = past[state_base + d];
   for (int t = cu[b]; t < cu[b + 1]; ++t) {
-    const int64_t qbase = (static_cast<int64_t>(t) * key_heads + kh) * 128;
-    const int64_t vbase = (static_cast<int64_t>(t) * value_heads + h) * 128;
+    const int64_t qbase = (static_cast<int64_t>(t) *
+                           (packed_qkv ? 2 * key_heads + value_heads : key_heads) +
+                           kh) * 128;
+    const int64_t kbase = qbase + (packed_qkv ? key_heads * 128 : 0);
+    const int64_t output_base =
+        (static_cast<int64_t>(t) * value_heads + h) * 128;
+    const int64_t vbase = packed_qkv
+                              ? static_cast<int64_t>(t) *
+                                        (2 * key_heads + value_heads) * 128 +
+                                    (2 * key_heads + h) * 128
+                              : output_base;
     float q[4], k[4], qnorm = 0, knorm = 0;
     for (int d = lane, i = 0; d < 128; d += warpSize, ++i) {
       q[i] = static_cast<float>(query[qbase + d]);
-      k[i] = static_cast<float>(key[qbase + d]);
+      k[i] = static_cast<float>(key[kbase + d]);
       qnorm += q[i] * q[i];
       knorm += k[i] * k[i];
     }
@@ -166,7 +175,7 @@ __global__ void GatedDelta(
     }
     result = WaveSum(result);
     if (lane == 0)
-      output[vbase + row] = static_cast<T>(result * scale);
+      output[output_base + row] = static_cast<T>(result * scale);
   }
   for (int d = lane, i = 0; d < 128; d += warpSize, ++i)
     present[state_base + d] = state[i];
@@ -288,7 +297,8 @@ int RunGatedDelta(
     const int32_t *cumulative, const float *decay, const float *beta,
     const float *past, const float *a_log, const float *dt_bias,
     void *output, float *present, int64_t tokens, int64_t batch,
-    int64_t key_heads, int64_t value_heads, float scale, void *error_flag,
+    int64_t key_heads, int64_t value_heads, int64_t packed_qkv,
+    float scale, void *error_flag,
     int64_t input_dtype, const int32_t *capture_count,
     const int32_t *active, float *updates, int64_t capacity) {
   if constexpr (Capture)
@@ -297,7 +307,9 @@ int RunGatedDelta(
   if (!query || !key || !value || !decay || !beta || !past || !a_log ||
       !dt_bias || !output || !present || key_heads <= 0 ||
       value_heads < key_heads || value_heads > 65535 ||
-      value_heads % key_heads != 0 || !std::isfinite(scale) || scale <= 0 ||
+      value_heads % key_heads != 0 || (packed_qkv != 0 && packed_qkv != 1) ||
+      (packed_qkv && (query != key || query != value)) ||
+      !std::isfinite(scale) || scale <= 0 ||
       (input_dtype != HIP_DTYPE_FLOAT16 && input_dtype != HIP_DTYPE_FLOAT32))
     return hipErrorInvalidValue;
   auto status = ValidatePacked(stream, cumulative, tokens, batch, error_flag);
@@ -324,6 +336,7 @@ int RunGatedDelta(
                      beta, past, a_log, dt_bias,
                      static_cast<T *>(output), present,
                      static_cast<int>(key_heads), static_cast<int>(value_heads),
+                     packed_qkv != 0,
                      scale, static_cast<const int *>(error_flag),
                      capture_count, active, updates, static_cast<int>(capacity));
   };
@@ -360,11 +373,11 @@ extern "C" HIP_KERNEL_API int hip_varlen_gated_delta_net(
     const int32_t *cumulative, const float *decay, const float *beta,
     const float *past, const float *a_log, const float *dt_bias,
     void *output, float *present, int64_t tokens, int64_t batch,
-    int64_t key_heads, int64_t value_heads, float scale, void *error_flag,
-    int64_t input_dtype) {
+    int64_t key_heads, int64_t value_heads, int64_t packed_qkv,
+    float scale, void *error_flag, int64_t input_dtype) {
   return RunGatedDelta<false>(stream, query, key, value, cumulative, decay, beta,
                               past, a_log, dt_bias, output, present, tokens, batch,
-                              key_heads, value_heads, scale, error_flag, input_dtype,
+                              key_heads, value_heads, packed_qkv, scale, error_flag, input_dtype,
                               nullptr, nullptr, nullptr, 0);
 }
 
@@ -374,11 +387,12 @@ extern "C" HIP_KERNEL_API int hip_varlen_gated_delta_net_updates(
     const float *past, const float *a_log, const float *dt_bias,
     const int32_t *capture_count, const int32_t *active,
     void *output, float *present, float *updates, int64_t tokens, int64_t batch,
-    int64_t key_heads, int64_t value_heads, int64_t capacity, float scale,
+    int64_t key_heads, int64_t value_heads, int64_t packed_qkv,
+    int64_t capacity, float scale,
     void *error_flag, int64_t input_dtype) {
   return RunGatedDelta<true>(stream, query, key, value, cumulative, decay, beta,
                              past, a_log, dt_bias, output, present, tokens, batch,
-                             key_heads, value_heads, scale, error_flag, input_dtype,
+                             key_heads, value_heads, packed_qkv, scale, error_flag, input_dtype,
                              capture_count, active, updates, capacity);
 }
 
