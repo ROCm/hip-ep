@@ -754,3 +754,36 @@ func.func @split_beside_ungroupable_sibling(
        accuracy_level = 4 : i64, zp_elem_size = 0 : i64} : tensor<1x?x32xf16>
   return %a, %g, %v : tensor<1x?x8xf16>, tensor<1x?x4xf16>, tensor<1x?x32xf16>
 }
+
+// -----
+
+// The sliced projection must wait for the earlier sibling to form the group.
+// CHECK-LABEL: func.func @sliced_later_sibling
+// CHECK:         %[[G:.*]]:3 = hip.matmul_nbits_group(
+// CHECK-SAME:      weights(%arg4, %arg2, %arg2 :
+// CHECK-SAME:      N = [16, 32, 32]
+// CHECK-SAME:      row_offsets = array<i64: 0, 0, 32>
+// CHECK-NOT:     tensor.extract_slice
+// CHECK:         return %[[G]]#1, %[[G]]#2, %[[G]]#0
+func.func @sliced_later_sibling(%ctx: !hip.context, %x: tensor<1x1x64xf16>,
+                               %b0: tensor<64x2x16xui8>, %s0: tensor<64x2xf16>,
+                               %b1: tensor<16x2x16xui8>, %s1: tensor<16x2xf16>)
+    -> (tensor<1x1x32xf16>, tensor<1x1x32xf16>, tensor<1x1x16xf16>) {
+  %e1 = tensor.empty() : tensor<1x1x16xf16>
+  %z = hip.matmul_nbits(%ctx) ins(%x, %b1, %s1 :
+      tensor<1x1x64xf16>, tensor<16x2x16xui8>, tensor<16x2xf16>)
+      outs(%e1 : tensor<1x1x16xf16>)
+      {K = 64 : i64, N = 16 : i64, bits = 4 : i64, block_size = 32 : i64,
+       accuracy_level = 4 : i64, zp_elem_size = 0 : i64} : tensor<1x1x16xf16>
+  %e0 = tensor.empty() : tensor<1x1x64xf16>
+  %y = hip.matmul_nbits(%ctx) ins(%x, %b0, %s0 :
+      tensor<1x1x64xf16>, tensor<64x2x16xui8>, tensor<64x2xf16>)
+      outs(%e0 : tensor<1x1x64xf16>)
+      {K = 64 : i64, N = 64 : i64, bits = 4 : i64, block_size = 32 : i64,
+       accuracy_level = 4 : i64, zp_elem_size = 0 : i64} : tensor<1x1x64xf16>
+  %lo = tensor.extract_slice %y[0, 0, 0] [1, 1, 32] [1, 1, 1]
+      : tensor<1x1x64xf16> to tensor<1x1x32xf16>
+  %hi = tensor.extract_slice %y[0, 0, 32] [1, 1, 32] [1, 1, 1]
+      : tensor<1x1x64xf16> to tensor<1x1x32xf16>
+  return %lo, %hi, %z : tensor<1x1x32xf16>, tensor<1x1x32xf16>, tensor<1x1x16xf16>
+}
