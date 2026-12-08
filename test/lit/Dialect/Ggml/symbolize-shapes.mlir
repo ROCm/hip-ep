@@ -15,6 +15,9 @@
 // RUN: hip-mlir-opt %t/window.mlir --ggml-symbolize-shapes | FileCheck %s --check-prefix=WINDOW
 // RUN: hip-mlir-opt %t/repeat-one.mlir --ggml-symbolize-shapes | FileCheck %s --check-prefix=REPEAT-ONE
 // RUN: hip-mlir-opt %t/permuted-free.mlir --ggml-symbolize-shapes | FileCheck %s --check-prefix=PERMUTED-FREE
+// RUN: hip-mlir-opt %t/top-k-whole.mlir --ggml-symbolize-shapes | FileCheck %s --check-prefix=TOP-K-WHOLE
+// RUN: hip-mlir-opt %t/reshape-two.mlir --ggml-symbolize-shapes | FileCheck %s --check-prefix=RESHAPE-TWO
+// RUN: hip-mlir-opt %t/rows-in-blocks.mlir --ggml-symbolize-shapes | FileCheck %s --check-prefix=ROWS-IN-BLOCKS
 
 //--- derive.mlir
 // The capture ran four tokens through a two-wide embedding of eight rows and
@@ -537,5 +540,88 @@ func.func @main_graph(%rows: tensor<1x2x3x4xf32, #rows> {
     ggml.value_id = 1 : i64
   } : (tensor<1x2x3x4xf32, #rows>) -> tensor<1x3x2x4xf32, #swapped>
   return %swapped : tensor<1x3x2x4xf32, #swapped>
+}
+}
+
+//--- top-k-whole.mlir
+// A top-k captured as long as its row (llama.cpp's min(blocks, budget), the
+// blocks fewer than the budget) keeps the whole row at any length the graph is
+// reused for: its k is the row's, not the eight the capture saw.
+
+// TOP-K-WHOLE: #[[PICKS:layout[0-9]*]] = #ggml.layout<ne = [1*blocks, 2, 1, 1], nb = [4, 4*blocks, 8*blocks, 8*blocks], offset = 0>
+// TOP-K-WHOLE-LABEL: func.func @main_graph(
+// TOP-K-WHOLE: ggml.top_k
+// TOP-K-WHOLE-SAME: -> tensor<1x1x2x?xi32, #[[PICKS]]>
+
+#scores = #ggml.layout<ne = [8, 2, 1, 1], nb = [4, 32, 64, 64], offset = 0>
+#picks = #ggml.layout<ne = [8, 2, 1, 1], nb = [4, 32, 64, 64], offset = 0>
+
+module attributes {ggml.symbols = [{name = "blocks", type = "index",
+    minimum = 1 : i64, maximum = 8 : i64,
+    inputs = [{input = "scores", dimension = 0 : i64, scale = 1 : i64}]}]} {
+func.func @main_graph(
+    %scores: tensor<1x1x2x8xf32, #scores> {ggml.source_name = "scores", ggml.value_id = 0 : i64})
+    -> tensor<1x1x2x8xi32, #picks> {
+  %picks = "ggml.top_k"(%scores) {
+    ggml.value_id = 1 : i64
+  } : (tensor<1x1x2x8xf32, #scores>) -> tensor<1x1x2x8xi32, #picks>
+  return %picks : tensor<1x1x2x8xi32, #picks>
+}
+}
+
+//--- reshape-two.mlir
+// A reshape that keeps two guessed extents as they were (a mask of the
+// cells by the step's rows) has as many elements either way at any sizes:
+// it says nothing of either.
+
+// RESHAPE-TWO: ggml.inferred = {g0 = "g0", g1 = "g1"}
+
+#m = #ggml.layout<ne = [8, 3, 1, 1], nb = [2, 16, 48, 48], offset = 0>
+
+module attributes {ggml.infer_symbols, ggml.symbols = [
+    {name = "g0", inputs = [{input = "m", dimension = 0 : i64}]},
+    {name = "g1", inputs = [{input = "m", dimension = 1 : i64}]}]} {
+func.func @main_graph(%m: tensor<1x1x3x8xf16, #m> {
+      ggml.source_name = "m", ggml.value_id = 0 : i64})
+    -> tensor<1x1x3x8xf16, #m> {
+  %r = "ggml.reshape"(%m) {
+    ggml.value_id = 1 : i64
+  } : (tensor<1x1x3x8xf16, #m>) -> tensor<1x1x3x8xf16, #m>
+  return %r : tensor<1x1x3x8xf16, #m>
+}
+}
+
+//--- rows-in-blocks.mlir
+// A run of rows split into blocks of four (a sparse attention's keys
+// pooled): no extent of the reshape is one of its source's, so the blocks
+// are a size of their own - the other input's, the rows four times it - not
+// the numbers the capture saw.
+
+// ROWS-IN-BLOCKS: ggml.inferred = {g0 = "g0", g1 = "g1"}
+
+#rows = #ggml.layout<ne = [4, 8, 1, 1], nb = [4, 16, 128, 128], offset = 0>
+#blocks = #ggml.layout<ne = [4, 4, 2, 1], nb = [4, 16, 64, 128], offset = 0>
+#first = #ggml.layout<ne = [4, 2, 1, 1], nb = [4, 64, 128, 128], offset = 0>
+#dense = #ggml.layout<ne = [4, 2, 1, 1], nb = [4, 16, 32, 32], offset = 0>
+
+module attributes {ggml.infer_symbols, ggml.symbols = [
+    {name = "g0", inputs = [{input = "rows", dimension = 1 : i64}]},
+    {name = "g1", inputs = [{input = "pooled", dimension = 1 : i64}]}]} {
+func.func @main_graph(%rows: tensor<1x1x8x4xf32, #rows> {
+      ggml.source_name = "rows", ggml.value_id = 0 : i64},
+    %pooled: tensor<1x1x2x4xf32, #dense> {
+      ggml.source_name = "pooled", ggml.value_id = 1 : i64})
+    -> tensor<1x1x2x4xf32, #dense> {
+  %blocks = "ggml.reshape"(%rows) {
+    ggml.value_id = 2 : i64
+  } : (tensor<1x1x8x4xf32, #rows>) -> tensor<1x2x4x4xf32, #blocks>
+  %first = "ggml.view"(%blocks) {
+    ggml.value_id = 3 : i64
+  } : (tensor<1x2x4x4xf32, #blocks>) -> tensor<1x1x2x4xf32, #first>
+  %sum = "ggml.add"(%pooled, %first) {
+    ggml.value_id = 4 : i64
+  } : (tensor<1x1x2x4xf32, #dense>, tensor<1x1x2x4xf32, #first>)
+    -> tensor<1x1x2x4xf32, #dense>
+  return %sum : tensor<1x1x2x4xf32, #dense>
 }
 }
