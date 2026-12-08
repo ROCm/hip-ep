@@ -934,6 +934,8 @@ private:
         return false;
       if (splitK && !isSplitKEpilogueOp(op, fromKernel))
         return false;
+      if (isa<PReluOp>(op) && keepsPReluOutOfEpilogue(anchor))
+        return false;
       ArrayRef<int64_t> shape =
           cast<ShapedType>(op.getResult(0).getType()).getShape();
       if (llvm::any_of(derived, [&](Value v) {
