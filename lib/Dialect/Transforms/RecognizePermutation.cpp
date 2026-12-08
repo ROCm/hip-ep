@@ -47,6 +47,9 @@ namespace mlir::hip {
 
 namespace {
 
+// The rank limit of the transpose kernel (kTransposeMaxRank).
+constexpr size_t kMaxTransposeRank = 8;
+
 // The group is followed element by element, so its tensors are bounded, and
 // so is the number of its ops.
 constexpr int64_t kMaxElements = int64_t(1) << 24;
@@ -551,6 +554,10 @@ bool rewriteGroup(IRRewriter &rewriter, const Group &group) {
   // One transpose for a group that already is one transpose and its
   // reshapes gains nothing.
   if (transposes && groupCopies < 2)
+    return false;
+  // The transpose kernel handles up to kMaxTransposeRank axes; a permutation
+  // of more factors stays the ops it is.
+  if (transposes && permutation->perm.size() > kMaxTransposeRank)
     return false;
   Value context = getContext(group);
   if (transposes && !context)

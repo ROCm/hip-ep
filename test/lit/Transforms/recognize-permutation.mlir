@@ -223,3 +223,21 @@ func.func @partly_written(%ctx: !hip.context, %x: tensor<6x4xf16>) -> tensor<4x8
   %t = hip.transpose(%ctx) ins(%i1 : tensor<8x4xf16>) outs(%et : tensor<4x8xf16>) {perm = [1, 0]} : tensor<4x8xf16>
   return %t : tensor<4x8xf16>
 }
+
+// KEEP: two transposes of nine axes that compose to the reversal of all nine,
+// nine factors where the transpose kernel takes eight.
+// CHECK-LABEL: func.func @nine_axes
+// CHECK: %[[A:.*]] = hip.transpose(%{{.*}}) ins(%{{.*}} : tensor<2x2x2x2x2x2x2x2x2xf32>)
+// CHECK-SAME: perm = [1, 0, 3, 2, 5, 4, 7, 6, 8]
+// CHECK: hip.transpose(%{{.*}}) ins(%[[A]] : tensor<2x2x2x2x2x2x2x2x2xf32>)
+// CHECK-SAME: perm = [8, 6, 7, 4, 5, 2, 3, 0, 1]
+func.func @nine_axes(%ctx: !hip.context, %x: tensor<2x2x2x2x2x2x2x2x2xf32>)
+    -> tensor<2x2x2x2x2x2x2x2x2xf32> {
+  %e0 = tensor.empty() : tensor<2x2x2x2x2x2x2x2x2xf32>
+  %a = hip.transpose(%ctx) ins(%x : tensor<2x2x2x2x2x2x2x2x2xf32>) outs(%e0 : tensor<2x2x2x2x2x2x2x2x2xf32>)
+      {perm = [1, 0, 3, 2, 5, 4, 7, 6, 8]} : tensor<2x2x2x2x2x2x2x2x2xf32>
+  %e1 = tensor.empty() : tensor<2x2x2x2x2x2x2x2x2xf32>
+  %b = hip.transpose(%ctx) ins(%a : tensor<2x2x2x2x2x2x2x2x2xf32>) outs(%e1 : tensor<2x2x2x2x2x2x2x2x2xf32>)
+      {perm = [8, 6, 7, 4, 5, 2, 3, 0, 1]} : tensor<2x2x2x2x2x2x2x2x2xf32>
+  return %b : tensor<2x2x2x2x2x2x2x2x2xf32>
+}
