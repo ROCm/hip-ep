@@ -504,7 +504,7 @@ kernel. f32 always splits, because the runtime kernel cannot run it. A split
 that the merge still declines, a head dim above 256 for one, keeps f16 scores in
 memory.
 
-The fusion outlines and merges only the top level of `main_graph`, so the pass
+The fusion outlines and merges only the entry block of `main_graph`, so the pass
 splits an f16 op only there. An f16 op in an outlined If or Loop body stays on
 the runtime kernel. The pass also keeps an f16 op whose scale does not survive
 the conversion to f16 (zero, infinity, or a subnormal result): the runtime

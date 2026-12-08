@@ -115,15 +115,16 @@ public:
     if (elementType.isF16() && !decomposeF16)
       return rewriter.notifyMatchFailure(
           op, "f16 stays on the runtime kernel without attention fusion");
-    // The fusion outlines and merges only the top level of main_graph (see
+    // The fusion outlines and merges only the entry block of main_graph (see
     // FuseRocMlirAnchor). An f16 op in another function, such as an outlined
-    // If or Loop body, or nested in a region, would split into f16 scores that
-    // are never merged.
+    // If or Loop body, nested in a region, or in a later block of main_graph,
+    // would split into f16 scores that are never merged.
     if (elementType.isF16()) {
       auto parent = dyn_cast<func::FuncOp>(op->getParentOp());
-      if (!parent || parent.getSymName() != "main_graph")
+      if (!parent || parent.getSymName() != "main_graph" ||
+          op->getBlock() != &parent.getBody().front())
         return rewriter.notifyMatchFailure(
-            op, "f16 outside the top level of main_graph is not fused");
+            op, "f16 outside the entry block of main_graph is not fused");
     }
 
     int64_t numHeads = op.getNumHeads();

@@ -154,6 +154,26 @@ func.func @outlined_decode(%ctx: !hip.context, %q: tensor<1x1x16xf16>,
 
 // -----
 
+// The fusion processes only the entry block of main_graph, so an f16 op in a
+// later block stays on the runtime kernel too.
+// CHECK-LABEL: func.func @main_graph({{.*}}tensor<1x7x16xf16>
+// CHECK: hip.multi_head_attention
+// CHECK-NOT: hip.matmul
+func.func @main_graph(%ctx: !hip.context, %q: tensor<1x1x16xf16>,
+                      %k: tensor<1x7x16xf16>, %v: tensor<1x7x16xf16>)
+    -> tensor<1x1x16xf16> {
+  cf.br ^bb1
+^bb1:
+  %empty = tensor.empty() : tensor<1x1x16xf16>
+  %r = hip.multi_head_attention(%ctx) ins(%q, %k, %v : tensor<1x1x16xf16>,
+      tensor<1x7x16xf16>, tensor<1x7x16xf16>)
+      outs(%empty : tensor<1x1x16xf16>)
+      {num_heads = 2 : i64, scale = 5.000000e-01 : f32} : tensor<1x1x16xf16>
+  return %r : tensor<1x1x16xf16>
+}
+
+// -----
+
 // A scale that rounds to zero in f16 would zero every score, where the runtime
 // kernel scales in fp32. Named main_graph so only the scale keeps the op.
 // CHECK-LABEL: func.func @main_graph({{.*}}tensor<1x3x16xf16>
