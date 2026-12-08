@@ -4,9 +4,9 @@
  */
 
 // Runtime wrappers of hip.quantize_q8_1, hip.skip_rms_norm_q8_1,
-// hip.kquant_matmul, hip.kquant_matmul_q8_1 and hip.kquant_swiglu_q8_1: the
-// operands' extents checked, scratch taken from the session, and the MMQ tile
-// product chosen where it takes the shape.
+// hip.kquant_matmul, hip.kquant_matmul_q8_1, hip.kquant_swiglu_q8_1 and the
+// routed hip.kquant_mul_mat_id_*: the operands' extents checked, scratch taken
+// from the session, and the MMQ tile product chosen where it takes the shape.
 
 #include "../hipdnn_ep_runtime.h"
 #include "hip/kquant_abi.h"
@@ -17,6 +17,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <initializer_list>
 #include <limits>
 
 // A failed call's status is also left in the state's error flag
@@ -512,5 +513,105 @@ int wrap_kquant_matmul(RuntimeState *state, const float *activation,
     return hip_kquant_matmul(stream, activation, packedWeights, output, M, N, K,
                              batchCount, mappedFormat, q8Scratch,
                              q8ScratchBytes);
+  }());
+}
+
+namespace {
+
+/// The checks the routed wrappers share; `name` for the message.
+bool validRoutedCall(const char *name, RuntimeState *state, int64_t token_count,
+                     int64_t activation_routes, int64_t selected_experts,
+                     int64_t expert_count, int64_t N, int64_t K,
+                     std::initializer_list<int64_t> formats) {
+  int64_t rows = 0;
+  bool valid =
+      state && expert_count > 0 && N > 0 && K > 0 && activation_routes > 0 &&
+      selected_experts > 0 && selected_experts % activation_routes == 0 &&
+      hipdnn_ep::kquant::checkedMultiply(token_count, selected_experts, rows);
+  for (int64_t format : formats) {
+    int64_t blockElements = 0;
+    valid = valid && kernelFormat(format) >= 0 &&
+            hipdnn_ep::kquant::getKQuantBlockElements(format, blockElements) &&
+            K % blockElements == 0;
+  }
+  if (!valid)
+    std::fprintf(stderr,
+                 "%s: dimensions must be positive, the routes a multiple of "
+                 "the activation's, and K whole blocks of a K-quant\n",
+                 name);
+  return valid;
+}
+
+} // namespace
+
+int wrap_kquant_mul_mat_id_q8_1(RuntimeState *state,
+                                const void *quantized_activations,
+                                const void *packed_weights,
+                                const int32_t *expert_ids, float *output,
+                                int64_t token_count, int64_t activation_routes,
+                                int64_t selected_experts, int64_t expert_count,
+                                int64_t N, int64_t K, int64_t format_id) {
+  return flagFailure(state, [&]() -> int {
+    if (!quantized_activations || !packed_weights || !expert_ids || !output ||
+        !validRoutedCall("wrap_kquant_mul_mat_id_q8_1", state, token_count,
+                         activation_routes, selected_experts, expert_count, N,
+                         K, {format_id}))
+      return -1;
+    void *stream = hipdnn_ep_state_get_stream(state);
+    void *flag = hipdnn_ep_state_get_error_flag_device_ptr(state);
+    if (!stream || !flag)
+      return -1;
+    return hip_kquant_mul_mat_id_q8_1(
+        stream, quantized_activations, packed_weights, expert_ids, output,
+        token_count, activation_routes, selected_experts, expert_count, N, K,
+        kernelFormat(format_id), flag);
+  }());
+}
+
+int wrap_kquant_mul_mat_id_swiglu_q8_1(
+    RuntimeState *state, const void *quantized_activations,
+    const void *gate_weights, const void *up_weights, const int32_t *expert_ids,
+    float *output, int64_t token_count, int64_t activation_routes,
+    int64_t selected_experts, int64_t expert_count, int64_t N, int64_t K,
+    int64_t gate_format_id, int64_t up_format_id) {
+  return flagFailure(state, [&]() -> int {
+    if (!quantized_activations || !gate_weights || !up_weights || !expert_ids ||
+        !output ||
+        !validRoutedCall("wrap_kquant_mul_mat_id_swiglu_q8_1", state,
+                         token_count, activation_routes, selected_experts,
+                         expert_count, N, K, {gate_format_id, up_format_id}))
+      return -1;
+    void *stream = hipdnn_ep_state_get_stream(state);
+    void *flag = hipdnn_ep_state_get_error_flag_device_ptr(state);
+    if (!stream || !flag)
+      return -1;
+    return hip_kquant_mul_mat_id_swiglu_q8_1(
+        stream, quantized_activations, gate_weights, up_weights, expert_ids,
+        output, token_count, activation_routes, selected_experts, expert_count,
+        N, K, kernelFormat(gate_format_id), kernelFormat(up_format_id), flag);
+  }());
+}
+
+int wrap_kquant_mul_mat_id_weighted_sum_q8_1(
+    RuntimeState *state, const void *quantized_activations,
+    const void *packed_weights, const int32_t *expert_ids,
+    const float *route_weights, float *output, int64_t token_count,
+    int64_t selected_experts, int64_t expert_count, int64_t N, int64_t K,
+    int64_t format_id) {
+  return flagFailure(state, [&]() -> int {
+    if (!quantized_activations || !packed_weights || !expert_ids ||
+        !route_weights || !output ||
+        !validRoutedCall("wrap_kquant_mul_mat_id_weighted_sum_q8_1", state,
+                         token_count, selected_experts, selected_experts,
+                         expert_count, N, K, {format_id}))
+      return -1;
+    void *stream = hipdnn_ep_state_get_stream(state);
+    void *flag = hipdnn_ep_state_get_error_flag_device_ptr(state);
+    if (!stream || !flag)
+      return -1;
+    return hip_kquant_mul_mat_id_weighted_sum_q8_1(
+        stream, quantized_activations, packed_weights, expert_ids,
+        route_weights, output, token_count, selected_experts, expert_count, N,
+        K, kernelFormat(format_id), flag);
   }());
 }
