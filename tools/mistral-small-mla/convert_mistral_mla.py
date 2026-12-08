@@ -105,6 +105,14 @@ def read_tensor(t, ddir):
 # ---------------------------------------------------------------------------
 
 
+def is_within(path, root):
+    path, root = os.path.realpath(path), os.path.realpath(root)
+    try:
+        return os.path.commonpath([root, path]) == root
+    except ValueError:  # different drives on Windows
+        return False
+
+
 def link_or_copy(src, dst, copy):
     if copy:
         shutil.copyfile(src, dst)
@@ -459,8 +467,7 @@ def main():
     src, dst = os.path.abspath(a.src), os.path.abspath(a.dst)
     sdec = os.path.join(src, "decoder")
     # A dst inside src would show up in src's listing and be linked into itself.
-    rsrc = os.path.realpath(src)
-    if os.path.commonpath([rsrc, os.path.realpath(dst)]) == rsrc:
+    if is_within(dst, src):
         fail(f"{dst} is {src} or inside it; choose a directory outside the source")
     m = onnx.load(os.path.join(sdec, "model.onnx"), load_external_data=False)
     g = m.graph
