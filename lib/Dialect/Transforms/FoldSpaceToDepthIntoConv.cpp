@@ -350,6 +350,38 @@ getPhases(const Origins &origins, ArrayRef<int64_t> xShape, int64_t r) {
   return phases;
 }
 
+/// Every phase of every channel of x is read by at least one channel. A
+/// missing phase is a block of zero taps in the folded filter: the convolution
+/// would do the arithmetic of the whole block for the part that is read.
+bool coversEveryPhase(ArrayRef<Phase> phases, int64_t xChannels, int64_t r) {
+  SmallVector<bool> seen(xChannels * r * r, false);
+  for (const Phase &phase : phases)
+    seen[(phase.channel * r + phase.dy) * r + phase.dx] = true;
+  return llvm::all_of(seen, [](bool s) { return s; });
+}
+
+/// The moves between x and `value` have no reader but each other, so they go
+/// away with the fold. With another reader the copy would stay next to the
+/// larger convolution.
+bool movesHaveOneReader(Value value, Value x) {
+  if (value == x || value.getDefiningOp<tensor::EmptyOp>())
+    return true;
+  Operation *def = value.getDefiningOp();
+  std::optional<SmallVector<Value>> moved = getMovedOperands(def);
+  if (!moved)
+    return false;
+  // One reader, which may read it more than once (a concat of a slice with
+  // itself).
+  Operation *reader = nullptr;
+  for (Operation *user : value.getUsers()) {
+    if (reader && user != reader)
+      return false;
+    reader = user;
+  }
+  return llvm::all_of(
+      *moved, [&](Value operand) { return movesHaveOneReader(operand, x); });
+}
+
 SmallVector<int64_t> getI64s(ArrayAttr attr) {
   SmallVector<int64_t> out;
   for (Attribute a : attr)
@@ -400,6 +432,11 @@ struct FoldSpaceToDepthIntoConv : public OpRewritePattern<ConvOp> {
     std::optional<SmallVector<Phase>> phases = getPhases(origins, xShape, r);
     if (!phases)
       return rewriter.notifyMatchFailure(conv, "not a space-to-depth");
+    if (!coversEveryPhase(*phases, xShape[1], r))
+      return rewriter.notifyMatchFailure(conv, "a phase of x is not read");
+    if (!movesHaveOneReader(conv.getInput(), x))
+      return rewriter.notifyMatchFailure(conv, "the moved tensor has another "
+                                               "reader");
 
     FailureOr<DenseElementsAttr> data =
         readConstantData(weightConst, weightType);

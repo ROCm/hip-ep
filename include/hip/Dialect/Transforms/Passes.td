@@ -1179,8 +1179,10 @@ def FoldSpaceToDepthIntoConvPass
     c of x and an offset (dy, dx) < r, with x's spatial extents exactly r
     times the input's; the filter weight w[o, c', i, j] moves to
     [o, c, r*i + dy, r*j + dx] (weights of two input channels that read the
-    same phase add up). The multiply-adds stay the same and the copy that
-    rearranges x goes away.
+    same phase add up). Every phase of every channel of x must be read, so
+    that the multiply-adds stay the same (a missing phase would be a block of
+    zero taps), and the moves in between must have no other reader, so that
+    the copy that rearranges x goes away.
 
     Which element of x each input element is follows from applying the
     static slices, insert_slices, reshapes, transposes and concatenations in

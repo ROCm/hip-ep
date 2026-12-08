@@ -64,23 +64,86 @@ func.func @space_to_depth(%ctx: !hip.context, %x: tensor<2x3x8x8xf16>,
   return %y : tensor<2x16x4x4xf16>
 }
 
-// The same phase read by two channels: their weights add up (5 + 6 at tap
-// (0, 0)), and a phase no channel reads gets zeros.
+// A phase read by two channels: their weights add up (1 + 5 at tap (0, 0)).
 // CHECK-LABEL: func.func @repeated_phase
-// CHECK: hip.constant {value = dense<{{\[\[\[\[}}1.100000e+01, 0.000000e+00], [0.000000e+00, 7.000000e+00]]]]> : tensor<1x1x2x2xf32>}
+// CHECK: hip.constant {value = dense<{{\[\[\[\[}}6.000000e+00, 3.000000e+00], [2.000000e+00, 4.000000e+00]]]]> : tensor<1x1x2x2xf32>}
+// CHECK-NOT: hip.concat
 func.func @repeated_phase(%ctx: !hip.context, %x: tensor<1x1x4x4xf32>)
     -> tensor<1x1x2x2xf32> {
   %s0 = tensor.extract_slice %x[0, 0, 0, 0] [1, 1, 2, 2] [1, 1, 2, 2] : tensor<1x1x4x4xf32> to tensor<1x1x2x2xf32>
-  %s1 = tensor.extract_slice %x[0, 0, 1, 1] [1, 1, 2, 2] [1, 1, 2, 2] : tensor<1x1x4x4xf32> to tensor<1x1x2x2xf32>
-  %ec = tensor.empty() : tensor<1x3x2x2xf32>
-  %f = hip.concat(%ctx) ins(%s0, %s0, %s1 : tensor<1x1x2x2xf32>, tensor<1x1x2x2xf32>, tensor<1x1x2x2xf32>)
-      outs(%ec : tensor<1x3x2x2xf32>) {axis = 1 : i64} : tensor<1x3x2x2xf32>
-  %w = hip.constant {value = dense<[[[[5.0]], [[6.0]], [[7.0]]]]> : tensor<1x3x1x1xf32>} : tensor<1x3x1x1xf32>
+  %s1 = tensor.extract_slice %x[0, 0, 1, 0] [1, 1, 2, 2] [1, 1, 2, 2] : tensor<1x1x4x4xf32> to tensor<1x1x2x2xf32>
+  %s2 = tensor.extract_slice %x[0, 0, 0, 1] [1, 1, 2, 2] [1, 1, 2, 2] : tensor<1x1x4x4xf32> to tensor<1x1x2x2xf32>
+  %s3 = tensor.extract_slice %x[0, 0, 1, 1] [1, 1, 2, 2] [1, 1, 2, 2] : tensor<1x1x4x4xf32> to tensor<1x1x2x2xf32>
+  %ec = tensor.empty() : tensor<1x5x2x2xf32>
+  %f = hip.concat(%ctx) ins(%s0, %s1, %s2, %s3, %s0 : tensor<1x1x2x2xf32>, tensor<1x1x2x2xf32>, tensor<1x1x2x2xf32>, tensor<1x1x2x2xf32>, tensor<1x1x2x2xf32>)
+      outs(%ec : tensor<1x5x2x2xf32>) {axis = 1 : i64} : tensor<1x5x2x2xf32>
+  %w = hip.constant {value = dense<[[[[1.0]], [[2.0]], [[3.0]], [[4.0]], [[5.0]]]]> : tensor<1x5x1x1xf32>} : tensor<1x5x1x1xf32>
   %e = tensor.empty() : tensor<1x1x2x2xf32>
-  %y = hip.conv(%ctx) ins(%f, %w : tensor<1x3x2x2xf32>, tensor<1x3x1x1xf32>) outs(%e : tensor<1x1x2x2xf32>)
+  %y = hip.conv(%ctx) ins(%f, %w : tensor<1x5x2x2xf32>, tensor<1x5x1x1xf32>) outs(%e : tensor<1x1x2x2xf32>)
       {kernel_shape = [1, 1], strides = [1, 1], pads = [0, 0, 0, 0], dilations = [1, 1], group = 1 : i64}
       : tensor<1x1x2x2xf32>
   return %y : tensor<1x1x2x2xf32>
+}
+
+// KEEP: two of the four phases. The folded filter would be half zeros, twice
+// the arithmetic of the convolution it replaces.
+// CHECK-LABEL: func.func @missing_phases
+// CHECK: hip.concat
+// CHECK: hip.conv
+// CHECK-SAME: kernel_shape = [1, 1]
+func.func @missing_phases(%ctx: !hip.context, %x: tensor<1x1x4x4xf32>)
+    -> tensor<1x1x2x2xf32> {
+  %s0 = tensor.extract_slice %x[0, 0, 0, 0] [1, 1, 2, 2] [1, 1, 2, 2] : tensor<1x1x4x4xf32> to tensor<1x1x2x2xf32>
+  %s1 = tensor.extract_slice %x[0, 0, 1, 1] [1, 1, 2, 2] [1, 1, 2, 2] : tensor<1x1x4x4xf32> to tensor<1x1x2x2xf32>
+  %ec = tensor.empty() : tensor<1x2x2x2xf32>
+  %f = hip.concat(%ctx) ins(%s0, %s1 : tensor<1x1x2x2xf32>, tensor<1x1x2x2xf32>)
+      outs(%ec : tensor<1x2x2x2xf32>) {axis = 1 : i64} : tensor<1x2x2x2xf32>
+  %w = hip.constant {value = dense<[[[[5.0]], [[7.0]]]]> : tensor<1x2x1x1xf32>} : tensor<1x2x1x1xf32>
+  %e = tensor.empty() : tensor<1x1x2x2xf32>
+  %y = hip.conv(%ctx) ins(%f, %w : tensor<1x2x2x2xf32>, tensor<1x2x1x1xf32>) outs(%e : tensor<1x1x2x2xf32>)
+      {kernel_shape = [1, 1], strides = [1, 1], pads = [0, 0, 0, 0], dilations = [1, 1], group = 1 : i64}
+      : tensor<1x1x2x2xf32>
+  return %y : tensor<1x1x2x2xf32>
+}
+
+// KEEP: one strided slice in front of a convolution is one phase of four.
+// CHECK-LABEL: func.func @single_slice
+// CHECK: tensor.extract_slice
+// CHECK: hip.conv
+// CHECK-SAME: kernel_shape = [1, 1]
+func.func @single_slice(%ctx: !hip.context, %x: tensor<1x1x4x4xf32>)
+    -> tensor<1x1x2x2xf32> {
+  %s0 = tensor.extract_slice %x[0, 0, 0, 0] [1, 1, 2, 2] [1, 1, 2, 2] : tensor<1x1x4x4xf32> to tensor<1x1x2x2xf32>
+  %w = hip.constant {value = dense<[[[[5.0]]]]> : tensor<1x1x1x1xf32>} : tensor<1x1x1x1xf32>
+  %e = tensor.empty() : tensor<1x1x2x2xf32>
+  %y = hip.conv(%ctx) ins(%s0, %w : tensor<1x1x2x2xf32>, tensor<1x1x1x1xf32>) outs(%e : tensor<1x1x2x2xf32>)
+      {kernel_shape = [1, 1], strides = [1, 1], pads = [0, 0, 0, 0], dilations = [1, 1], group = 1 : i64}
+      : tensor<1x1x2x2xf32>
+  return %y : tensor<1x1x2x2xf32>
+}
+
+// KEEP: the Focus of the first case with a second reader of the concat, which
+// would stay next to the larger convolution.
+// CHECK-LABEL: func.func @second_reader
+// CHECK: %[[F:.*]] = hip.concat
+// CHECK: %[[Y:.*]] = hip.conv(%{{.*}}) ins(%[[F]],
+// CHECK-SAME: kernel_shape = [1, 1]
+// CHECK: return %[[Y]], %[[F]]
+func.func @second_reader(%ctx: !hip.context, %x: tensor<1x1x4x4xf32>)
+    -> (tensor<1x1x2x2xf32>, tensor<1x4x2x2xf32>) {
+  %s0 = tensor.extract_slice %x[0, 0, 0, 0] [1, 1, 2, 2] [1, 1, 2, 2] : tensor<1x1x4x4xf32> to tensor<1x1x2x2xf32>
+  %s1 = tensor.extract_slice %x[0, 0, 1, 0] [1, 1, 2, 2] [1, 1, 2, 2] : tensor<1x1x4x4xf32> to tensor<1x1x2x2xf32>
+  %s2 = tensor.extract_slice %x[0, 0, 0, 1] [1, 1, 2, 2] [1, 1, 2, 2] : tensor<1x1x4x4xf32> to tensor<1x1x2x2xf32>
+  %s3 = tensor.extract_slice %x[0, 0, 1, 1] [1, 1, 2, 2] [1, 1, 2, 2] : tensor<1x1x4x4xf32> to tensor<1x1x2x2xf32>
+  %ec = tensor.empty() : tensor<1x4x2x2xf32>
+  %f = hip.concat(%ctx) ins(%s0, %s1, %s2, %s3 : tensor<1x1x2x2xf32>, tensor<1x1x2x2xf32>, tensor<1x1x2x2xf32>, tensor<1x1x2x2xf32>)
+      outs(%ec : tensor<1x4x2x2xf32>) {axis = 1 : i64} : tensor<1x4x2x2xf32>
+  %w = hip.constant {value = dense<[[[[1.0]], [[2.0]], [[3.0]], [[4.0]]]]> : tensor<1x4x1x1xf32>} : tensor<1x4x1x1xf32>
+  %e = tensor.empty() : tensor<1x1x2x2xf32>
+  %y = hip.conv(%ctx) ins(%f, %w : tensor<1x4x2x2xf32>, tensor<1x4x1x1xf32>) outs(%e : tensor<1x1x2x2xf32>)
+      {kernel_shape = [1, 1], strides = [1, 1], pads = [0, 0, 0, 0], dilations = [1, 1], group = 1 : i64}
+      : tensor<1x1x2x2xf32>
+  return %y, %f : tensor<1x1x2x2xf32>, tensor<1x4x2x2xf32>
 }
 
 // KEEP: the slices start at 0 and 2 on the rows, which is not one phase of
