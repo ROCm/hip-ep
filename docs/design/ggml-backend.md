@@ -87,7 +87,8 @@ head, on llama.cpp's tile kernel), the views (`VIEW`,
 `RESHAPE`, `PERMUTE`, `TRANSPOSE`), a router's `SOFT_MAX`, `ARGSORT`, `TOP_K`,
 `SUM_ROWS`, `SUB`, `DIV`, `SCALE` and `CLAMP`, the experts' `MUL_MAT_ID`
 and their biases' `ADD_ID`, `PAD` (zeros; llama.cpp's backend sampling
-pads the logits by a row) and `REPEAT`; and hybrid models' recurrent layers
+pads the logits by a row) and `REPEAT` (also of one to the
+step's rows); and hybrid models' recurrent layers
 (Qwen3.5/3.6, Mamba-2): `SSM_CONV`, `GATED_DELTA_NET` (a gate per value head),
 `SSM_SCAN` (one decay a head, states of up to 256), `UNARY`
 (SiLU, sigmoid, softplus, exp, neg, tanh, abs, sign, ReLU, GELU, floor,
