@@ -3203,8 +3203,8 @@ HIP_KERNEL_API int hip_matmul_nbits_u4_wmma_padrow(
  *   dequantized into the shared dq+GEMM scratch before the GEMM.
  *   Returns -1 without launching when the shape or device does not fit (wave64,
  *   K % 32 != 0, group_size % 8 != 0, 4 * hidden above the dequant grid limit)
- *   or the scratch cannot be allocated, in which case the caller runs the
- *   unfused pair. */
+ *   or dequant_scratch is null. After launch, returns 0 on success or the
+ *   positive HIP error from the first failed launch. */
 HIP_KERNEL_API int hip_matmul_nbits_u4_hc_pre_mix(
     void* stream, int M, int hidden, int K, int group_size, const void* A,
     const void* B, const void* scales, const void* streams, void* output,

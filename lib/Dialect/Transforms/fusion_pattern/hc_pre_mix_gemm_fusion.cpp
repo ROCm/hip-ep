@@ -63,6 +63,13 @@ struct HcPreMixGemmFusion
     auto gemm = preMix.getPreMix().getDefiningOp<mlir::hip::MatMulNBitsOp>();
     if (!gemm || gemm->getNumResults() != 1)
       return rewriter.notifyMatchFailure(preMix, "gate is not a matmul_nbits");
+    if (gemm.getHandle() != preMix.getCtx())
+      return rewriter.notifyMatchFailure(
+          preMix, "gemm and pre_mix use different contexts");
+    // The fused kernel starts at weight row zero.
+    auto offset = gemm->getAttrOfType<mlir::IntegerAttr>("row_offset");
+    if (offset && offset.getInt() != 0)
+      return rewriter.notifyMatchFailure(gemm, "nonzero weight row offset");
     if (gemm.getZeroPoints() || gemm.getGIdx() || gemm.getBias())
       return rewriter.notifyMatchFailure(
           gemm, "zero points, g_idx and bias are not fused");

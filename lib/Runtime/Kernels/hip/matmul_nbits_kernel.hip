@@ -7827,6 +7827,9 @@ extern "C" int hip_matmul_nbits_u4_hc_pre_mix(
     launchDequant(s, static_cast<const unsigned char*>(B),
                   static_cast<const _Float16*>(scales), nullptr, b_fp16, N, K,
                   group_size, ngk);
+    const hipError_t dequantStatus = hipGetLastError();
+    if (dequantStatus != hipSuccess)
+        return static_cast<int>(dequantStatus);
     hipLaunchKernelGGL(
         HIP_KERNEL_NAME(MatMulNBitsWMMA_HcPreMix<kBM, kBN, kWtM, kWtN, 6, kBK>),
         grid, dim3(kThreads), 0, s, M, hidden, K,
