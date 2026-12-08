@@ -288,6 +288,7 @@ std::optional<RocMlirDevice> queryHipDevice() {
   if (auto colon = found.arch.find(':'); colon != std::string::npos)
     found.arch.resize(colon); // "gfx1100:xnack-" -> "gfx1100"
   found.numCU = prop.multiProcessorCount > 0 ? prop.multiProcessorCount : 0;
+  found.l2CacheBytes = prop.l2CacheSize > 0 ? prop.l2CacheSize : 0;
   // Empty gcnArchName has been seen on some Windows TheRock builds; without an
   // arch the CU count cannot be attributed to a target either.
   if (!found.arch.empty())
@@ -413,9 +414,9 @@ std::string resolveRocMlirArch() {
     return device->arch;
   }
 
+#ifdef HIPDNN_ROCMLIR_DEFAULT_ARCH
   // Whatever this build was configured for (HIP_ARCHITECTURES), which at
   // least matches the kernels shipped beside it.
-#ifdef HIPDNN_ROCMLIR_DEFAULT_ARCH
   return HIPDNN_ROCMLIR_DEFAULT_ARCH;
 #else
   return "gfx1151";
@@ -437,6 +438,36 @@ int64_t resolveRocMlirNumCU() {
 
 bool rocMlirSplitKTuningEnabled() {
   return hip_env_is_on("HIPDNN_EP_ROCMLIR_SPLITK");
+}
+
+int64_t resolveRocMlirL2CacheBytes() {
+  std::optional<RocMlirDevice> device = queryRocMlirDevice();
+  return device ? device->l2CacheBytes : 0;
+}
+
+int64_t resolveRocMlirAttentionF32MinScoreBytes(StringRef arch) {
+  std::string env =
+      hip_get_env("HIPDNN_EP_ROCMLIR_ATTENTION_F32_MIN_SCORE_BYTES");
+  if (!env.empty()) {
+    int64_t bytes = 0;
+    if (!StringRef(env).getAsInteger(10, bytes) && bytes >= 0)
+      return bytes;
+    llvm::errs() << "warning: ignoring "
+                    "HIPDNN_EP_ROCMLIR_ATTENTION_F32_MIN_SCORE_BYTES='"
+                 << env << "' (expected a byte count)\n";
+  }
+  // Another chip's cache says nothing about the target's. Compare chips only:
+  // a ROCK_ARCH such as "gfx1100:xnack-" still targets the device's gfx1100.
+  std::optional<RocMlirDevice> device = queryRocMlirDevice();
+  if (!device || device->arch != arch.split(':').first)
+    return 0;
+  return device->l2CacheBytes;
+}
+
+void setRocMlirAttentionOptions(FuseRocMlirAnchorPassOptions &options) {
+  options.attention = !hip_env_is_on("HIPDNN_EP_ROCMLIR_NO_ATTENTION");
+  options.attentionF32MinScoreBytes =
+      resolveRocMlirAttentionF32MinScoreBytes(options.arch);
 }
 
 std::vector<std::string> getRocMlirGemmAccelTypes(MLIRContext &context,
