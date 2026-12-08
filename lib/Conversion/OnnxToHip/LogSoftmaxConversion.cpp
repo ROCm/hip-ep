@@ -2,10 +2,12 @@
  * Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
  * Licensed under the MIT License.
  */
-//===- LogSoftmaxConversion.cpp - Decompose onnx.LogSoftmax ---------------===//
+//===- LogSoftmaxConversion.cpp - onnx.LogSoftmax -------------------------===//
 //
-// `onnx.LogSoftmax` over the last axis is rewritten to ops that already have
-// HIP converters:
+// `onnx.LogSoftmax` over the last axis in f16, bf16 or f32 becomes
+// `hip.miopen.softmax {log_output = true}`: the softmax kernels compute
+// x - max - log(sum(exp(x - max))) in fp32 in one pass over the row. Another
+// float type is rewritten to ops that already have HIP converters:
 //
 //   %m = onnx.ReduceMax(%x, [-1]) {keepdims = 1}
 //   %d = onnx.Sub(%x, %m)                    // <= 0, and 0 at the maximum
@@ -25,6 +27,11 @@
 // not carry its opset. A missing `axis` defaults to 1 before opset 13 and to
 // -1 from it, which is the last axis under both only for rank 2.
 //
+// `onnx.Log(onnx.Softmax(x))` over the last axis, the softmax read by the log
+// only, becomes `onnx.LogSoftmax(x)`. It is the same value wherever the
+// probability is representable; where it rounds to zero the log of it is
+// -inf, and the log softmax gives the finite value instead.
+//
 // Like LpNormalization, this lives in the convert-onnx-to-hip pre-lowering
 // loop: the main compute-op driver is single-shot and would leave the freshly
 // created onnx.* ops unconverted.
@@ -37,6 +44,18 @@ namespace mlir {
 namespace hip {
 
 namespace {
+
+// Whether a (Log)Softmax `op` of a rank-`rank` operand normalizes over the
+// last axis under both the opset < 13 and the opset >= 13 rule.
+bool isLastAxisSoftmax(mlir::Operation *op, int64_t rank) {
+  if (auto axisAttr = op->getAttrOfType<mlir::IntegerAttr>("axis")) {
+    int64_t axis = axisAttr.getSInt();
+    if (axis < 0)
+      axis += rank;
+    return axis == rank - 1;
+  }
+  return rank == 2;
+}
 
 struct LogSoftmaxDecompose : public mlir::RewritePattern {
   LogSoftmaxDecompose(mlir::MLIRContext *ctx)
@@ -54,18 +73,23 @@ struct LogSoftmaxDecompose : public mlir::RewritePattern {
         op->getResult(0).getType() != type)
       return rewriter.notifyMatchFailure(op, "log_softmax.type");
     int64_t rank = type.getRank();
-    if (auto axisAttr = op->getAttrOfType<mlir::IntegerAttr>("axis")) {
-      int64_t axis = axisAttr.getSInt();
-      if (axis < 0)
-        axis += rank;
-      if (axis != rank - 1)
-        return rewriter.notifyMatchFailure(op, "log_softmax.axis_not_last");
-    } else if (rank != 2) {
-      return rewriter.notifyMatchFailure(op,
-                                         "log_softmax.default_axis_ambiguous");
-    }
+    if (!isLastAxisSoftmax(op, rank))
+      return rewriter.notifyMatchFailure(op, "log_softmax.axis_not_last");
 
     mlir::Location loc = op->getLoc();
+    mlir::Type elem = type.getElementType();
+    if (elem.isF16() || elem.isBF16() || elem.isF32()) {
+      auto ctxOrFailure = getContextArg(op, rewriter);
+      if (mlir::failed(ctxOrFailure))
+        return rewriter.notifyMatchFailure(op, "missing context argument");
+      mlir::Value init = createEmptyTensor(rewriter, loc, type, x);
+      rewriter.replaceOp(op, mlir::hip::MiopenSoftmaxOp::create(
+                                 rewriter, loc, *ctxOrFailure, x, init,
+                                 /*log_output=*/true)
+                                 ->getResult(0));
+      return mlir::success();
+    }
+
     // The row-wise maximum and sum keep the reduced axis, so they broadcast
     // back onto the rows.
     llvm::SmallVector<int64_t> reducedShape(type.getShape());
@@ -105,11 +129,44 @@ struct LogSoftmaxDecompose : public mlir::RewritePattern {
   }
 };
 
+// onnx.Log(onnx.Softmax(x)) -> onnx.LogSoftmax(x), both over the last axis.
+struct LogOfSoftmax : public mlir::RewritePattern {
+  LogOfSoftmax(mlir::MLIRContext *ctx)
+      : RewritePattern("onnx.Log", /*benefit=*/1, ctx) {}
+
+  mlir::LogicalResult
+  matchAndRewrite(mlir::Operation *op,
+                  mlir::PatternRewriter &rewriter) const override {
+    if (op->getNumOperands() != 1 || op->getNumResults() != 1)
+      return rewriter.notifyMatchFailure(op, "log.arity");
+    mlir::Operation *softmax = op->getOperand(0).getDefiningOp();
+    if (!softmax || softmax->getName().getStringRef() != "onnx.Softmax" ||
+        softmax->getNumOperands() != 1 || !softmax->getResult(0).hasOneUse())
+      return rewriter.notifyMatchFailure(op, "log.not_of_a_softmax");
+    mlir::Value x = softmax->getOperand(0);
+    auto type = mlir::dyn_cast<mlir::RankedTensorType>(x.getType());
+    if (!type || type.getRank() < 1 || op->getResult(0).getType() != type ||
+        softmax->getResult(0).getType() != type ||
+        !isLastAxisSoftmax(softmax, type.getRank()))
+      return rewriter.notifyMatchFailure(op, "log.softmax_not_last_axis");
+    mlir::OperationState state(op->getLoc(), "onnx.LogSoftmax");
+    state.addOperands(x);
+    state.addTypes(type);
+    auto si64 = mlir::IntegerType::get(rewriter.getContext(), 64,
+                                       mlir::IntegerType::Signed);
+    state.addAttribute("axis",
+                       rewriter.getIntegerAttr(si64, type.getRank() - 1));
+    rewriter.replaceOp(op, rewriter.create(state)->getResult(0));
+    rewriter.eraseOp(softmax);
+    return mlir::success();
+  }
+};
+
 } // namespace
 
 void populateLogSoftmaxConversionPatterns(RewritePatternSet &patterns,
                                           MLIRContext *ctx) {
-  patterns.add<LogSoftmaxDecompose>(ctx);
+  patterns.add<LogSoftmaxDecompose, LogOfSoftmax>(ctx);
 }
 
 } // namespace hip

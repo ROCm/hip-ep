@@ -51,12 +51,13 @@ static int hipdnn_ep_to_hip_dtype_elementwise_unary(int64_t data_type) {
 // that kernel is column-wise over a GQA-specific layout AND its launcher
 // only spawns `total_head_queries` blocks, not `total_head_queries * cols`.
 // A standalone softmax wired to that path produces NaN downstream.
-extern "C" int hip_softmax_typed(RuntimeState *state, const void *input,
-                                 void *output, int64_t rows, int64_t cols,
-                                 int64_t data_type) {
+static int softmax_typed(RuntimeState *state, const void *input, void *output,
+                         int64_t rows, int64_t cols, int64_t data_type,
+                         bool log) {
   RuntimeState *st = state;
+  const char *name = log ? "hip_log_softmax_typed" : "hip_softmax_typed";
   OP_PROFILE(
-      "softmax",
+      log ? "log_softmax" : "softmax",
       [&] {
         char b[64];
         snprintf(b, sizeof(b), "%lldx%lld", (long long)rows, (long long)cols);
@@ -77,21 +78,20 @@ extern "C" int hip_softmax_typed(RuntimeState *state, const void *input,
   if (rows == 0 || cols == 0)
     return 0;
   if (!state || !input || !output) {
-    fprintf(stderr, "[REAL] hip_softmax_typed: null argument\n");
+    fprintf(stderr, "[REAL] %s: null argument\n", name);
     return finish(-1);
   }
   if (rows < 0 || cols < 0 || rows > INT_MAX || cols > INT_MAX) {
-    fprintf(stderr,
-            "[REAL] hip_softmax_typed: invalid dims rows=%lld cols=%lld\n",
+    fprintf(stderr, "[REAL] %s: invalid dims rows=%lld cols=%lld\n", name,
             (long long)rows, (long long)cols);
     return finish(-1);
   }
 
   void *stream = hipdnn_ep_state_get_stream(st);
 
-  RUNTIME_DEBUG_LOG(
-      "[REAL] hip_softmax_typed: rows=%lld cols=%lld data_type=%s\n",
-      (long long)rows, (long long)cols, hipdnn_ep_datatype_name(data_type));
+  RUNTIME_DEBUG_LOG("[REAL] %s: rows=%lld cols=%lld data_type=%s\n", name,
+                    (long long)rows, (long long)cols,
+                    hipdnn_ep_datatype_name(data_type));
 
   // The kernel reads `input` and writes `output` directly, and tolerates the
   // two being the same buffer, so no staging copy is needed either way. This
@@ -102,17 +102,35 @@ extern "C" int hip_softmax_typed(RuntimeState *state, const void *input,
   const int c = static_cast<int>(cols);
   switch (data_type) {
   case HIPDNN_EP_DATATYPE_FLOAT:
-    return finish(hip_softmax_row_2d_fp32(stream, input, output, r, c));
+    return finish(log ? hip_log_softmax_row_2d_fp32(stream, input, output, r, c)
+                      : hip_softmax_row_2d_fp32(stream, input, output, r, c));
   case HIPDNN_EP_DATATYPE_HALF:
-    return finish(hip_softmax_row_2d(stream, input, output, r, c));
+    return finish(log ? hip_log_softmax_row_2d(stream, input, output, r, c)
+                      : hip_softmax_row_2d(stream, input, output, r, c));
   case HIPDNN_EP_DATATYPE_BFLOAT16:
-    return finish(hip_softmax_row_2d_bf16(stream, input, output, r, c));
+    return finish(log ? hip_log_softmax_row_2d_bf16(stream, input, output, r, c)
+                      : hip_softmax_row_2d_bf16(stream, input, output, r, c));
   default:
-    fprintf(stderr,
-            "[REAL] hip_softmax_typed: unsupported data_type=%s(%lld)\n",
+    fprintf(stderr, "[REAL] %s: unsupported data_type=%s(%lld)\n", name,
             hipdnn_ep_datatype_name(data_type), (long long)data_type);
     return finish(-1);
   }
+}
+
+extern "C" int hip_softmax_typed(RuntimeState *state, const void *input,
+                                 void *output, int64_t rows, int64_t cols,
+                                 int64_t data_type) {
+  return softmax_typed(state, input, output, rows, cols, data_type,
+                       /*log=*/false);
+}
+
+// Log softmax over the last axis, x - max - log(sum(exp(x - max))), with the
+// contract of hip_softmax_typed.
+extern "C" int hip_log_softmax_typed(RuntimeState *state, const void *input,
+                                     void *output, int64_t rows, int64_t cols,
+                                     int64_t data_type) {
+  return softmax_typed(state, input, output, rows, cols, data_type,
+                       /*log=*/true);
 }
 
 // hip.scaled_masked_softmax: softmax over the last axis of [outer, R, C]
