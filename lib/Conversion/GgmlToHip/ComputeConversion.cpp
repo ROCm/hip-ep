@@ -530,6 +530,72 @@ struct FuseArgsortPrefix final : OpRewritePattern<ggml::ArgsortOp> {
   }
 };
 
+/// GGML's PAD with zeros: the input written into zeros of the result's
+/// extents, past what is added before it on each dimension.
+struct PadToHip final : OpRewritePattern<ggml::PadOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(ggml::PadOp op,
+                                PatternRewriter &rewriter) const override {
+    auto resultType = dyn_cast<RankedTensorType>(op.getResult().getType());
+    if (!resultType || resultType.getRank() != 4)
+      return op.emitOpError("HIP lowering requires a rank-4 tensor");
+    // hip.expand copies elements whatever their type, so the zeros are of
+    // the input's element type.
+    Type elementType = getElementTypeOrSelf(op.getInput().getType());
+    TypedAttr zeroElement = rewriter.getZeroAttr(elementType);
+    if (!zeroElement)
+      return op.emitOpError("HIP lowering requires a zero of the element type");
+    FailureOr<Value> context = getHipContext(op, rewriter);
+    if (failed(context))
+      return failure();
+    ArrayAttr padding = op.getPaddingAttr();
+    const Location loc = op.getLoc();
+    SmallVector<OpFoldResult> sizes, offsets, inputSizes;
+    SmallVector<Value> dynamicSizes, shape;
+    for (int64_t dimension : llvm::seq<int64_t>(4)) {
+      // The tensor type spells GGML's dimensions outermost first.
+      const int64_t axis = 3 - dimension;
+      const int64_t before = cast<IntegerAttr>(padding[2 * axis]).getInt();
+      const int64_t after = cast<IntegerAttr>(padding[2 * axis + 1]).getInt();
+      inputSizes.push_back(
+          tensor::getMixedSize(rewriter, loc, op.getInput(), dimension));
+      offsets.push_back(rewriter.getIndexAttr(before));
+      Value size;
+      if (resultType.isDynamicDim(dimension)) {
+        size = arith::AddIOp::create(
+            rewriter, loc,
+            getValueOrCreateConstantIndexOp(rewriter, loc, inputSizes.back()),
+            arith::ConstantIndexOp::create(rewriter, loc, before + after));
+        dynamicSizes.push_back(size);
+        sizes.push_back(size);
+      } else {
+        size = arith::ConstantIndexOp::create(rewriter, loc,
+                                              resultType.getDimSize(dimension));
+        sizes.push_back(
+            rewriter.getIndexAttr(resultType.getDimSize(dimension)));
+      }
+      shape.push_back(arith::IndexCastOp::create(rewriter, loc,
+                                                 rewriter.getI64Type(), size));
+    }
+    Value shapeTensor = tensor::FromElementsOp::create(
+        rewriter, loc, RankedTensorType::get({4}, rewriter.getI64Type()),
+        shape);
+    auto zeroType = RankedTensorType::get({1, 1, 1, 1}, elementType);
+    Value zero = hip::ConstantOp::create(
+        rewriter, loc, zeroType, DenseElementsAttr::get(zeroType, zeroElement));
+    Value init = tensor::EmptyOp::create(rewriter, loc, resultType.getShape(),
+                                         elementType, dynamicSizes);
+    Value zeros =
+        hip::ExpandOp::create(rewriter, loc, *context, zero, shapeTensor, init)
+            ->getResult(0);
+    rewriter.replaceOpWithNewOp<tensor::InsertSliceOp>(
+        op, op.getInput(), zeros, offsets, inputSizes,
+        SmallVector<OpFoldResult>(4, rewriter.getIndexAttr(1)));
+    return success();
+  }
+};
+
 struct GluToHip final : OpRewritePattern<ggml::GluOp> {
   using OpRewritePattern::OpRewritePattern;
 
@@ -962,7 +1028,7 @@ void populateGgmlArgsortPrefixFusionPatterns(RewritePatternSet &patterns) {
 
 void populateGgmlComputeConversionPatterns(RewritePatternSet &patterns) {
   patterns.add<SumRowsToHip, ClampToHip, ScaleToHip, SoftMaxToHip, ArgsortToHip,
-               TopKToHip, GluToHip, SetRowsToHip, RopeToHip>(
+               TopKToHip, GluToHip, PadToHip, SetRowsToHip, RopeToHip>(
       patterns.getContext());
 }
 
