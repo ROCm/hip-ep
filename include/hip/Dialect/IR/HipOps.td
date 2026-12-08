@@ -1055,6 +1055,101 @@ def Hip_DequantBnb4Op : Hip_DpsOp_AutoReifyInfer<"dequant_bnb4"> {
   let hasVerifier = 1;
 }
 
+def Hip_MatMulNBitsGroupOp : Hip_DpsOp_AutoReify<"matmul_nbits_group",
+                                       /*traits=*/[AttrSizedOperandSegments,
+                                                   OpStateOpInterface]> {
+  let summary = "MatMulNBits projections that read the same activation";
+  let description = [{
+    Formed by fusion from 1-4 hip.matmul_nbits ops that share `A`, have no
+    g_idx and no bias, and the same K, bits and block_size. `weights[i]` /
+    `scales[i]` are the B / scales operands of the i-th original op and
+    `N[i]` its output width. `zero_points` is empty for symmetric weights,
+    or holds one packed uint8 zero_points operand per weight
+    (zp_elem_size = 1) when every original op had one.
+
+    `epilogue` selects how the projections are written:
+      0 (concat):   outputs[i] = A @ dequant(weights[i])^T, one output per
+                    weight.
+      1 (silu_mul): two weights with equal N and a single output,
+                    outputs[0] = silu(A @ dequant(weights[0])^T)
+                               * (A @ dequant(weights[1])^T).
+
+    For a single activation row the runtime quantizes A once and computes
+    every projection in one launch; other shapes run each projection
+    through the MatMulNBits kernels.
+
+    Optional `quantized(%a_quant, %a_scale)` names a quantized copy of A
+    written by its producer (the quant_outputs of hip.skip_rms_norm,
+    hip.hyper_connection_pre_mix or hip.hyper_connection_post_mix_norm). The runtime
+    reads it instead of quantizing A whenever hip_norm_quant_supported()
+    holds for A's shape, the same test the producer used to write it.
+
+    Optional `row_offsets` (one per weight) makes member i read rows
+    [row_offsets[i], row_offsets[i] + N[i]) of `weights[i]`, `scales[i]` and
+    `zero_points[i]` instead of rows [0, N[i]). Several members may name the
+    same weight: a projection whose output is only consumed in column slices
+    becomes one member per slice, each writing its slice as a separate
+    contiguous output.
+
+    Example:
+    ```mlir
+    hip.matmul_nbits_group(%handle) ins(%A : memref<1x1x5120xf16, 1>)
+        weights(%Bq, %Bk, %Bv : memref<5120x160x16xui8, 1>,
+                memref<5120x160x16xui8, 1>, memref<5120x160x16xui8, 1>)
+        scales(%Sq, %Sk, %Sv : memref<5120x160xf16, 1>,
+               memref<5120x160xf16, 1>, memref<5120x160xf16, 1>)
+        outs(%q, %k, %v : memref<1x1x5120xf16, 1>, memref<1x1x5120xf16, 1>,
+             memref<1x1x5120xf16, 1>)
+        {K = 5120, N = [5120, 5120, 5120], bits = 4, block_size = 32,
+         accuracy_level = 4, epilogue = 0}
+    ```
+  }];
+
+  let arguments = (ins
+    Hip_ContextType:$handle,
+    Hip_TensorOrMemRef:$A,                      // activation [..., K]
+    Variadic<Hip_TensorOrMemRef>:$weights,      // packed uint8 [N_i, k_blocks, blob_size]
+    Variadic<Hip_TensorOrMemRef>:$scales,       // dequant scales [N_i, k_blocks]
+    Variadic<Hip_TensorOrMemRef>:$zero_points,  // packed uint8 zero points (none, or one per weight)
+    Optional<Hip_TensorOrMemRef>:$a_quant,      // int8 copy of A (optional)
+    Optional<Hip_TensorOrMemRef>:$a_scale,      // its group scales (optional)
+    Variadic<Hip_TensorOrMemRef>:$outputs,      // results [..., N_i] (silu_mul: one)
+    I64Attr:$K,
+    I64ArrayAttr:$N,
+    I64Attr:$bits,
+    I64Attr:$block_size,
+    I64Attr:$accuracy_level,
+    DefaultValuedAttr<I64Attr, "2">:$scale_elem_size, // 2=fp16, 4=fp32
+    DefaultValuedAttr<I64Attr, "0">:$epilogue,         // 0=concat, 1=silu_mul
+    OptionalAttr<DenseI64ArrayAttr>:$row_offsets       // first weight row per member
+  );
+
+  let assemblyFormat = [{
+    `(` $handle `)` `ins` `(` $A `:` type($A) `)`
+    `weights` `(` $weights `:` type($weights) `)`
+    `scales` `(` $scales `:` type($scales) `)`
+    (`zero_points` `(` $zero_points^ `:` type($zero_points) `)`)?
+    (`quantized` `(` $a_quant^ `,` $a_scale `:` type($a_quant) `,`
+        type($a_scale) `)`)?
+    `outs` `(` $outputs `:` type($outputs) `)`
+    attr-dict (`:` type($result_tensors)^)?
+  }];
+  let hasVerifier = 1;
+
+  // Shares MatMulNBits' per-session state: its zero-point unpack cache serves
+  // the grouped kernel, and the per-projection fallback goes through the same
+  // entry point as hip.matmul_nbits.
+  let extraClassDeclaration = [{
+    ::mlir::Value generateOpStateInit(::mlir::OpBuilder &builder,
+                                      ::mlir::Location loc,
+                                      ::mlir::Value statePtr, int32_t slot) {
+      return ::mlir::hip::emitOpStateConstruct(
+          builder, loc, statePtr, slot,
+          "hipdnn_ep_op_state_construct_matmul_nbits", {});
+    }
+  }];
+}
+
 def Hip_QMoEOp : Hip_DpsOp_WithInfer<"qmoe", "Output", [AttrSizedOperandSegments]> {
   let summary = "Quantized Mixture-of-Experts (com.microsoft QMoE)";
   let description = [{
@@ -1736,7 +1831,9 @@ def Hip_EngramGateOp : Hip_DpsOp_AutoReify<"engram_gate", [AttrSizedOperandSegme
 }
 
 def Hip_HyperConnectionPreMixOp :
-    Hip_DpsOp_AutoReifyInfer<"hyper_connection_pre_mix"> {
+    Hip_DpsOp<"hyper_connection_pre_mix", [
+        DeclareOpInterfaceMethods<InferTypeOpInterface, ["inferReturnTypes"]>
+    ]> {
   let summary = "com.microsoft HyperConnectionPreMix";
   let description = [{
     Reduces C streams to one feature tensor. `gate_sigmoid` 0 multiplies the
@@ -1751,6 +1848,10 @@ def Hip_HyperConnectionPreMixOp :
     when the gate is (..., C, H) or flattened (..., C * H), and `branch`
     when it is (..., C) or (..., C, 1). The product is accumulated in FP32
     and rounded to the element type once. f16 and f32 only.
+
+    Optional quantized copy of `output` (0 or 2 buffers in `quant_outputs`),
+    attached by fusion when the output feeds hip.matmul_nbits_group, with the
+    layout and contract of hip.skip_rms_norm's quant_outputs.
 
     Example:
     ```mlir
@@ -1767,12 +1868,15 @@ def Hip_HyperConnectionPreMixOp :
     Hip_TensorOrMemRef:$streams,
     Hip_TensorOrMemRef:$pre_mix,
     Hip_TensorOrMemRef:$output,
+    // Optional quantized output: [] or [a_quant, a_scale]
+    Variadic<Hip_TensorOrMemRef>:$quant_outputs,
     I64Attr:$branches,
     I64Attr:$hidden,
     I64Attr:$flattened,
     StrAttr:$gate_layout,
     F32Attr:$reduction_scale,
-    DefaultValuedAttr<I64Attr, "0">:$gate_sigmoid
+    DefaultValuedAttr<I64Attr, "0">:$gate_sigmoid,
+    DefaultValuedAttr<I64Attr, "0">:$quant_block_size
   );
 
   let assemblyFormat = [{
@@ -1780,9 +1884,34 @@ def Hip_HyperConnectionPreMixOp :
         $streams `,` $pre_mix `:` type($streams) `,` type($pre_mix)
     `)`
     `outs` `(` $output `:` type($output) `)`
+    (`quant_outs` `(` $quant_outputs^ `:` type($quant_outputs) `)`)?
     attr-dict (`:` type($result_tensors)^)?
   }];
   let hasVerifier = 1;
+
+  // Results follow the inits: output, then the quantized copy if present.
+  let extraClassDefinition = [{
+    ::mlir::LogicalResult $cppClass::reifyResultShapes(
+        ::mlir::OpBuilder &b,
+        ::mlir::ReifiedRankedShapedTypeDims &reified) {
+      return ::llvm::cast<::mlir::hip::HipDpsOp>(getOperation())
+          .reifyResultShapes(b, reified);
+    }
+    ::llvm::LogicalResult $cppClass::inferReturnTypes(
+        ::mlir::MLIRContext *, ::std::optional<::mlir::Location>,
+        ::mlir::ValueRange operands, ::mlir::DictionaryAttr attrs,
+        ::mlir::PropertyRef props, ::mlir::RegionRange regions,
+        ::llvm::SmallVectorImpl<::mlir::Type> &results) {
+      $cppClass::Adaptor adaptor(operands, attrs, props, regions);
+      if (auto t = ::llvm::dyn_cast<::mlir::RankedTensorType>(
+              adaptor.getOutput().getType()))
+        results.push_back(t);
+      for (::mlir::Value q : adaptor.getQuantOutputs())
+        if (auto t = ::llvm::dyn_cast<::mlir::RankedTensorType>(q.getType()))
+          results.push_back(t);
+      return ::mlir::success();
+    }
+  }];
 }
 
 def Hip_HyperConnectionPostMixOp :
@@ -1860,6 +1989,16 @@ def Hip_HyperConnectionPostMixNormOp : Hip_DpsOp_AutoReify<
 
     `outputs` is [residual, normed], both the streams shape. `norm_scale` is
     1-D of length branches * hidden, one hidden-vector per branch.
+
+    Calls with at most 64 (row, branch) pairs and hidden <= 4096, as at
+    decode, reduce the sum of squares in a 1024-thread block; larger calls
+    use 256 threads. The reduction order differs, so `normed` for a given
+    row may differ by one fp16 ulp (fp32: a few ulps) depending on how many
+    rows the call has. `residual` does not depend on it.
+
+    Optional quantized copy of `normed` over its flattened (branches * hidden)
+    row (0 or 2 buffers in `quant_outputs`), with the layout and contract of
+    hip.skip_rms_norm's quant_outputs.
   }];
 
   let arguments = (ins
@@ -1870,12 +2009,15 @@ def Hip_HyperConnectionPostMixNormOp : Hip_DpsOp_AutoReify<
     Hip_TensorOrMemRef:$norm_scale,
     Optional<Hip_TensorOrMemRef>:$stream_mix,
     Variadic<Hip_TensorOrMemRef>:$outputs,
+    // Optional quantized normed: [] or [a_quant, a_scale]
+    Variadic<Hip_TensorOrMemRef>:$quant_outputs,
     I64Attr:$branches,
     I64Attr:$hidden,
     I64Attr:$flattened,
     StrAttr:$gate_layout,
     DefaultValuedAttr<I64Attr, "0">:$gate_activation,
-    F32Attr:$epsilon
+    F32Attr:$epsilon,
+    DefaultValuedAttr<I64Attr, "0">:$quant_block_size
   );
 
   let assemblyFormat = [{
@@ -1885,6 +2027,7 @@ def Hip_HyperConnectionPostMixNormOp : Hip_DpsOp_AutoReify<
         type($norm_scale) (`,` type($stream_mix)^)?
     `)`
     `outs` `(` $outputs `:` type($outputs) `)`
+    (`quant_outs` `(` $quant_outputs^ `:` type($quant_outputs) `)`)?
     attr-dict (`:` type($result_tensors)^)?
   }];
   let hasVerifier = 1;
@@ -1912,6 +2055,17 @@ def Hip_SkipRmsNormOp :
     DPS output buffers (1-2, passed as Variadic `outputs`):
       outputs[0] = output             (required, T) - normalized result
       outputs[1] = input_skip_bias_sum (optional, T) - residual sum (input + skip [+ bias])
+
+    Optional quantized copy of `output` (0 or 2 buffers in `quant_outputs`),
+    attached by fusion when the normalized row feeds hip.matmul_nbits_group:
+      quant_outputs[0] = int8 [..., hidden] in the dp4a deinterleaved layout
+      quant_outputs[1] = f32  [..., hidden / quant_block_size] group scales
+    quant_block_size must be 32, the only group the producer kernels write.
+    The runtime fills them only for the shapes hip_norm_quant_supported()
+    accepts; the consumer applies the same test before reading them. The
+    buffers are sized for every row regardless, so for other shapes
+    (prefill, where the consumer quantizes per projection) they are
+    allocated but neither written nor read.
 
     Uses destination-passing style: output buffers are provided as arguments.
 
@@ -1950,9 +2104,12 @@ def Hip_SkipRmsNormOp :
 
     // DPS output buffers: [output] or [output, input_skip_bias_sum]
     Variadic<Hip_TensorOrMemRef>:$outputs,
+    // Optional quantized output: [] or [a_quant, a_scale]
+    Variadic<Hip_TensorOrMemRef>:$quant_outputs,
 
     // Attributes
-    F32Attr:$epsilon
+    F32Attr:$epsilon,
+    DefaultValuedAttr<I64Attr, "0">:$quant_block_size
   );
 
   let assemblyFormat = [{
@@ -1963,6 +2120,7 @@ def Hip_SkipRmsNormOp :
         ( `,` type($bias)^ )?
     `)`
     `outs` `(` $outputs `:` type($outputs) `)`
+    (`quant_outs` `(` $quant_outputs^ `:` type($quant_outputs) `)`)?
     attr-dict (`:` type($result_tensors)^)?
   }];
 
@@ -2109,8 +2267,8 @@ def Hip_RopeOp : Hip_DpsOp_WithInfer<"rope"> {
 def Hip_MRotaryEmbeddingOp : Hip_DpsOp_AutoReifyInfer<"mrotary_embedding"> {
   let summary = "Multimodal rotary position embedding (M-RoPE)";
   let description = [{
-    com.microsoft MRotaryEmbedding restricted to rank-3 input,
-    interleaved = 0 and is_packed_batching = 0.
+    com.microsoft MRotaryEmbedding restricted to rank-3 input and
+    interleaved = 0.
 
     Shapes, with T = f16 or f32:
       input, output        [B, S, num_heads * head_size]          T
@@ -2409,6 +2567,76 @@ def Hip_TransposeOp : Hip_DpsOp_WithInfer<"transpose", "Output",
   }];
   let hasVerifier = 1;
   let hasCanonicalizer = 1;
+}
+
+def Hip_ReverseOp : Hip_DpsOp_AutoReifyInfer<"reverse"> {
+  let summary = "Reverse the element order along the given axes";
+  let description = [{
+    Copies `input` to `output` with the element order reversed along every
+    axis in `axes`: output[..., i, ...] = input[..., n - 1 - i, ...].
+    `input` and `output` have the same shape and element type.
+
+    A constant negative-step ONNX Slice becomes a positive-step
+    `tensor.extract_slice` over the same elements followed by this op, so the
+    slice needs neither its parameters on the device nor a host
+    synchronization.
+
+    The input may keep a strided layout after bufferization (for example a
+    `memref.subview` of the sliced tensor): the lowering reads the view through
+    its descriptor, so no identity-layout copy is made first. The lowering is
+    one `wrap_strided_copy_nd` call with negated source strides on the
+    reversed axes.
+
+    Example:
+    ```mlir
+    hip.reverse(%ctx) ins(%x : memref<2x49xf32, strided<[51, 1], offset: 1>, 1>)
+                      outs(%y : memref<2x49xf32, 1>) {axes = [1]}
+    ```
+  }];
+  let arguments = (ins
+    Hip_ContextType:$ctx,
+    Hip_TensorOrMemRef:$input,
+    Hip_TensorOrMemRef:$output,
+    I64ArrayAttr:$axes
+  );
+  let assemblyFormat = [{
+    `(` $ctx `)` `ins` `(` $input `:` type($input) `)`
+    `outs` `(` $output `:` type($output) `)`
+    attr-dict (`:` type($result_tensors)^)?
+  }];
+  let hasVerifier = 1;
+}
+
+def Hip_ConcatOp : Hip_DpsOp_AutoReifyInfer<"concat"> {
+  let summary = "Concatenate tensors along an axis in one kernel launch";
+  let description = [{
+    Writes `inputs` side by side along `axis` into `output`. Every input has
+    the output's rank and element type and matches it on every other axis.
+
+    Each input and the output are viewed as [outer, width], where `outer` is
+    the product of the dims before `axis`; one kernel reads every input and
+    writes the joined rows. ONNX Concat uses this op when `outer` is greater
+    than one, where copying each input on its own would need one strided copy
+    per input; other concats keep the `tensor.insert_slice` form.
+
+    Example:
+    ```mlir
+    hip.concat(%ctx) ins(%a, %b : memref<4x3xf32, 1>, memref<4x5xf32, 1>)
+                     outs(%r : memref<4x8xf32, 1>) {axis = 1 : i64}
+    ```
+  }];
+  let arguments = (ins
+    Hip_ContextType:$ctx,
+    Variadic<Hip_TensorOrMemRef>:$inputs,
+    Hip_TensorOrMemRef:$output,
+    I64Attr:$axis
+  );
+  let assemblyFormat = [{
+    `(` $ctx `)` `ins` `(` $inputs `:` type($inputs) `)`
+    `outs` `(` $output `:` type($output) `)`
+    attr-dict (`:` type($result_tensors)^)?
+  }];
+  let hasVerifier = 1;
 }
 
 def Hip_GatherOp : Hip_DpsOp_WithInfer<"gather"> {
@@ -3054,6 +3282,10 @@ def Hip_SwishOp : Hip_DpsOp_AutoReify<"swish"> {
     Applies the ONNX Swish activation element-wise. com.microsoft QuickGelu
     is the same formula; its alpha defaults to 1.702 rather than 1.
 
+    `input_scale` first replaces x with z = input_scale * x, rounded to the
+    element type, then computes z * sigmoid(alpha * z). That is
+    com.microsoft ScaledSiLU with alpha = 1; the default of 1 leaves x as is.
+
     Uses destination-passing style: the output buffer is provided as an
     argument. The fused runtime kernel supports f16, f32, bf16, and f64.
 
@@ -3069,7 +3301,8 @@ def Hip_SwishOp : Hip_DpsOp_AutoReify<"swish"> {
     Hip_ContextType:$ctx,
     Hip_TensorOrMemRef:$input,
     Hip_TensorOrMemRef:$output,
-    DefaultValuedAttr<F64Attr, "1.0">:$alpha
+    DefaultValuedAttr<F64Attr, "1.0">:$alpha,
+    DefaultValuedAttr<F64Attr, "1.0">:$input_scale
   );
 
   let assemblyFormat = [{
@@ -4262,6 +4495,69 @@ def Hip_CausalConvWithStateOp : Hip_DpsOp_AutoReify<"causal_conv_with_state", [A
   }];
 }
 
+// Packed, token-major sibling of causal_conv_with_state.
+def Hip_VarlenCausalConvWithStateOp :
+    Hip_DpsOp_AutoReify<"varlen_causal_conv_with_state"> {
+  let summary = "Packed variable-length stateful causal depthwise convolution";
+  let description = [{
+    Depthwise causal convolution over a packed, token-major batch of
+    variable-length sequences.
+
+    `input` and `output` are [total_tokens, channels].
+    `cumulative_sequence_length` is [batch + 1]: sequence b occupies the
+    half-open token range
+    [cumulative_sequence_length[b], cumulative_sequence_length[b + 1]), with
+    cumulative_sequence_length[0] = 0, cumulative_sequence_length[batch] =
+    total_tokens and non-decreasing entries. An empty sequence produces no
+    output and its `final_state` equals its `initial_state`. `weight` is
+    [channels, 1, kernel_size] and `bias`, when present, is [channels]. The
+    convolution never reads across a sequence boundary.
+
+    `initial_state` is the carry state before each sequence and `final_state`
+    the carry state after its last token. A carry state is the state_len most
+    recent raw input samples, oldest first. Both are
+    [batch, channels, state_len] with
+    state_len = (kernel_size - 1) * dilation, `final_state` is fully written,
+    and the two may share one allocation.
+
+    Tap j of local token t reads local position
+    t - (kernel_size - 1 - j) * dilation; positions before the sequence's
+    first token are taken from `initial_state`. `activation` is none, silu,
+    or swish.
+  }];
+
+  let arguments = (ins
+    Hip_ContextType:$ctx,
+    Hip_TensorOrMemRef:$input,
+    Hip_TensorOrMemRef:$weight,
+    Hip_TensorOrMemRef:$cumulative_sequence_length,
+    Optional<Hip_TensorOrMemRef>:$bias,
+    Hip_TensorOrMemRef:$initial_state,
+    Hip_TensorOrMemRef:$output,
+    Hip_TensorOrMemRef:$final_state,
+    DefaultValuedAttr<StrAttr, "\"none\"">:$activation,
+    DefaultValuedAttr<I64Attr, "1">:$dilation
+  );
+
+  let assemblyFormat = [{
+    `(` $ctx `)` `ins` `(`
+        $input `,` $weight `,` $cumulative_sequence_length `,` $initial_state
+        `:`
+        type($input) `,` type($weight) `,` type($cumulative_sequence_length)
+        `,` type($initial_state)
+    `)`
+    (`bias` `(` $bias^ `:` type($bias) `)`)?
+    `outs` `(`
+        $output `,` $final_state
+        `:`
+        type($output) `,` type($final_state)
+    `)`
+    attr-dict (`:` type($result_tensors)^)?
+  }];
+
+  let hasVerifier = 1;
+}
+
 // ===== N-gram Hash Mapping ===================================================
 
 def Hip_NGramHashMappingOp : Hip_DpsOp_AutoReify<"ngram_hash_mapping",
@@ -4506,6 +4802,99 @@ def Hip_GqaOp : Hip_DpsOp_AutoReify<"gqa", [AttrSizedOperandSegments, OpStateOpI
       return ::mlir::hip::emitOpStateConstruct(
           builder, loc, statePtr, slot, "hipdnn_ep_op_state_construct_gqa", {});
     }
+  }];
+
+  let hasVerifier = 1;
+}
+
+// ===== Paged Attention (com.microsoft) =======================================
+
+def Hip_PagedAttentionOp : Hip_DpsOp_AutoReify<"paged_attention",
+    [AttrSizedOperandSegments]> {
+  let summary = "PagedAttention (com.microsoft)";
+  let description = [{
+    Causal attention over a block-based KV cache for packed, variable-length
+    requests. Tokens of all requests share one axis: request b owns query rows
+    [cumulative_sequence_length[b], cumulative_sequence_length[b + 1]) and has
+    past_seqlens[b] tokens already in the cache.
+
+    Shapes, with head_size = key_cache dim 3. query, key, value, output and
+    the caches share one element type (f16):
+      query         [T, num_heads * head_size], or, when key and value are
+                    absent, query, key and value packed along dim 1 as
+                    [T, (num_heads + 2 * kv_num_heads) * head_size]
+      key, value    [T, kv_num_heads * head_size]
+      key_cache,
+      value_cache   [num_blocks, block_size, kv_num_heads, head_size]
+      cumulative_sequence_length  i32 [B + 1]
+      past_seqlens                i32 [B]
+      block_table                 i32 [B, max_blocks_per_sequence]
+      output        [T, num_heads * head_size]
+
+    The new keys and values of request b are written to cache positions
+    past_seqlens[b] + i, resolved through block_table. `key_cache_out` and
+    `value_cache_out` are the updated caches, with the same shape and element
+    type as `key_cache` and `value_cache`. They may be the same buffers as
+    the inputs, in which case the update is done in place. Otherwise each holds
+    the whole updated cache, including the blocks this op does not write.
+    `attention_metadata` is an optional host-side hint that does not change
+    the result.
+
+    `cos_cache` and `sin_cache` are [max_total_seqlen, head_size / 2] tables
+    that are read only when `do_rotary` is 1, in which case both are required.
+    `rotary_interleaved` selects the interleaved rotation pattern.
+    `local_window_size` >= 0 limits each token to that many preceding tokens,
+    and -1 means unused. `scale` = 0 means 1 / sqrt(head_size).
+  }];
+
+  let arguments = (ins
+    Hip_ContextType:$ctx,
+
+    Hip_TensorOrMemRef:$query,
+    Optional<Hip_TensorOrMemRef>:$key,
+    Optional<Hip_TensorOrMemRef>:$value,
+    Hip_TensorOrMemRef:$key_cache,
+    Hip_TensorOrMemRef:$value_cache,
+    Hip_TensorOrMemRef:$cumulative_sequence_length,
+    Hip_TensorOrMemRef:$past_seqlens,
+    Hip_TensorOrMemRef:$block_table,
+    Optional<Hip_TensorOrMemRef>:$cos_cache,
+    Optional<Hip_TensorOrMemRef>:$sin_cache,
+    Optional<Hip_TensorOrMemRef>:$attention_metadata,
+
+    Hip_TensorOrMemRef:$output,
+    Hip_TensorOrMemRef:$key_cache_out,
+    Hip_TensorOrMemRef:$value_cache_out,
+
+    I64Attr:$num_heads,
+    I64Attr:$kv_num_heads,
+    DefaultValuedAttr<I64Attr, "0">:$do_rotary,
+    DefaultValuedAttr<I64Attr, "0">:$rotary_interleaved,
+    DefaultValuedAttr<I64Attr, "-1">:$local_window_size,
+    DefaultValuedAttr<F32Attr, "0.0">:$scale
+  );
+
+  let assemblyFormat = [{
+    `(` $ctx `)` `ins` `(`
+        $query `,` $key_cache `,` $value_cache `,`
+        $cumulative_sequence_length `,` $past_seqlens `,` $block_table
+        `:`
+        type($query) `,` type($key_cache) `,` type($value_cache) `,`
+        type($cumulative_sequence_length) `,` type($past_seqlens) `,`
+        type($block_table)
+    `)`
+    (`key` `(` $key^ `:` type($key) `)`)?
+    (`value` `(` $value^ `:` type($value) `)`)?
+    (`cos` `(` $cos_cache^ `:` type($cos_cache) `)`)?
+    (`sin` `(` $sin_cache^ `:` type($sin_cache) `)`)?
+    (`metadata` `(` $attention_metadata^ `:` type($attention_metadata) `)`)?
+    `outs` `(`
+        $output `,` $key_cache_out `,` $value_cache_out
+        `:`
+        type($output) `,` type($key_cache_out) `,`
+        type($value_cache_out)
+    `)`
+    attr-dict (`:` type($result_tensors)^)?
   }];
 
   let hasVerifier = 1;
@@ -4950,6 +5339,14 @@ def Hip_GatedDeltaNetOp : Hip_DpsOp_AutoReify<"gated_delta_net"> {
       o     = scale * S^T q
     `scale` = 0 means 1 / sqrt(dk).
 
+    With cumulative_sequence_length (i32 [B + 1], the exclusive prefix sums of
+    the per-request token counts) the requests are packed along a single token
+    axis instead of the [B, L] pair: qkv is [T, P], decay and beta are
+    [T, Hv] and output is [T, Hv, dv]. Request b owns tokens
+    [cu[b], cu[b+1]) and starts from its own slice of initial_state; a request
+    with no tokens passes its state through unchanged. B is then the first
+    dim of initial_state.
+
     Example:
     ```mlir
     hip.gated_delta_net(%ctx)
@@ -4968,6 +5365,7 @@ def Hip_GatedDeltaNetOp : Hip_DpsOp_AutoReify<"gated_delta_net"> {
     Hip_TensorOrMemRef:$qkv,
     Hip_TensorOrMemRef:$decay,
     Hip_TensorOrMemRef:$beta,
+    Optional<Hip_TensorOrMemRef>:$cumulative_sequence_length,
     Hip_TensorOrMemRef:$initial_state,
     Hip_TensorOrMemRef:$a_log,
     Hip_TensorOrMemRef:$dt_bias,
@@ -4982,6 +5380,8 @@ def Hip_GatedDeltaNetOp : Hip_DpsOp_AutoReify<"gated_delta_net"> {
         `:` type($qkv) `,` type($decay) `,` type($beta) `,`
         type($initial_state) `,` type($a_log) `,` type($dt_bias)
     `)`
+    (`cu` `(` $cumulative_sequence_length^ `:`
+              type($cumulative_sequence_length) `)`)?
     `outs` `(` $output `,` $final_state `:`
               type($output) `,` type($final_state) `)`
     attr-dict (`:` type($result_tensors)^)?
@@ -5721,6 +6121,62 @@ def Hip_ScatterNDOp : Hip_DpsOp_AutoReifyInfer<"scatter_nd"> {
   }];
 }
 
+def Hip_TensorScatterOp : Hip_DpsOp_AutoReifyInfer<"tensor_scatter"> {
+  let summary = "Write a block of rows into a copy of a buffer at per-batch offsets";
+  let description = [{
+    `output` is `data` with the rows of `updates` written along `axis`
+    (normalized, 1 <= axis < rank), starting at a per-batch offset:
+
+      output[b, ..., w(b, t), ...] = updates[b, ..., t, ...]
+
+    with w(b, t) = offsets[b] + t, taken modulo the axis size when
+    `circular`. Without `offsets` every batch writes from row 0. `updates`
+    matches `data` in every dim but `axis`, where it can be shorter.
+
+    ONNX TensorScatter (opset 24) lowers to this op, with its past cache as
+    `data`, update as `updates` and write_indices as `offsets`; a KV cache
+    append is the main use.
+
+    The op reads `data` and writes `output` as separate operands, and IR
+    passes may treat them as distinct buffers. The runtime additionally
+    accepts `data` and `output` bound to the same buffer by the caller (a
+    function argument and a function result sharing storage) and then
+    writes only the `updates` rows. That aliasing is not visible in the IR:
+    it is only correct when no operation reads `data` after this op, which
+    the caller that binds the shared buffer must guarantee. Any other
+    overlap with `output` (a `data` that is not exactly `output`, `updates`,
+    or `offsets`) fails at runtime.
+
+    Example:
+    ```mlir
+    hip.tensor_scatter(%ctx) ins(%data, %updates : tensor<2x4x16x8xf16>,
+                                 tensor<2x4x?x8xf16>)
+        offsets(%offsets : tensor<2xi64>)
+        outs(%out : tensor<2x4x16x8xf16>) {axis = 2 : i64}
+    ```
+  }];
+
+  let arguments = (ins
+    Hip_ContextType:$ctx,
+    Hip_TensorOrMemRef:$data,
+    Hip_TensorOrMemRef:$updates,
+    Optional<Hip_TensorOrMemRef>:$offsets, // [B] i64
+    Hip_TensorOrMemRef:$output,
+    I64Attr:$axis,
+    DefaultValuedAttr<BoolAttr, "false">:$circular
+  );
+
+  let assemblyFormat = [{
+    `(` $ctx `)` `ins` `(` $data `,` $updates `:` type($data) `,`
+        type($updates) `)`
+    (`offsets` `(` $offsets^ `:` type($offsets) `)`)?
+    `outs` `(` $output `:` type($output) `)`
+    attr-dict (`:` type($result_tensors)^)?
+  }];
+
+  let hasVerifier = 1;
+}
+
 def Hip_SignOp : Hip_DpsOp_AutoReifyInfer<"sign", "Y"> {
   let summary = "Element-wise sign: y = sign(x)";
   let description = [{
@@ -5955,6 +6411,14 @@ def Hip_PoolOp : Hip_DpsOp_AutoReify<"pool"> {
     sum). For LP, `p` is the norm exponent (>= 1). For MAX, both attributes
     are ignored.
 
+    Canonicalization rewrites an AVERAGE pool whose one window covers the
+    whole input (static spatial extents, kernel >= extent, no padding or
+    dilation, f16 / f32) to `hip.reduce_mean` over the spatial dims: the mean
+    of the H * W input elements, as ONNX Runtime and PyTorch define such a
+    pool. That includes a kernel larger than the input, which only
+    `ceil_mode` allows: the window positions past the input are not pad
+    cells, so neither divisor counts them.
+
     Only MAX may produce a second output `Indices` of element type i64
     holding the flattened input index of each selected element (per the ONNX
     spec, indices are a flat 1-D tensor of size `N * C * D_1 * ... * D_k`,
@@ -6009,6 +6473,10 @@ def Hip_PoolOp : Hip_DpsOp_AutoReify<"pool"> {
     `outs` `(` $outputs `:` type($outputs) `)`
     attr-dict (`:` type($result_tensors)^)?
   }];
+
+  // Whole-input average pool -> hip.reduce_mean.
+  // See lib/Dialect/IR/HipPoolCanonicalize.cpp.
+  let hasCanonicalizer = 1;
 }
 
 def Hip_ResizeOp : Hip_DpsOp_AutoReify<"resize",
@@ -7082,6 +7550,114 @@ def Hip_KQuantSwigluQ8_1Op : Hip_DpsOp_AutoReifyInfer<"kquant_swiglu_q8_1"> {
     `(` $ctx `)` `ins` `(` $quantized_activation `,` $gate_weights `,`
     $up_weights `:` type($quantized_activation) `,` type($gate_weights) `,`
     type($up_weights) `)` `outs` `(` $output `:` type($output) `)`
+    attr-dict (`:` type($result_tensors)^)?
+  }];
+  let hasVerifier = 1;
+}
+
+def Hip_KQuantMulMatIdQ8_1Op :
+    Hip_DpsOp_AutoReifyInfer<"kquant_mul_mat_id_q8_1"> {
+  let summary = "Expert-indexed K-quant products of Q8_1 activations";
+  let description = [{
+    A mixture of experts' products: `packed_weights` holds `expert_count`
+    matrices `[N, K]` of one format one after another (`[E, N, K]`), and
+    `expert_ids` `[1, 1, T, S]` (i32) chooses an expert per route of each
+    token. Route `s` of token `t` multiplies Q8_1 activation row
+    `(t, s % R)` of `quantized_activation` `[1, T, R, (K / 32) * 36]` by
+    its expert's matrix into F32 `output` `[1, T, S, N]`; `S` is a multiple
+    of `R` (one activation for every route, or one for each). An expert id
+    out of range sets the runtime's error flag.
+
+    Example:
+    ```mlir
+    hip.kquant_mul_mat_id_q8_1(%ctx)
+        ins(%q, %w, %ids : memref<1x4x1x576xui8, 1>,
+            memref<9437184xui8, 1>, memref<1x1x4x8xi32, 1>)
+        outs(%y : memref<1x4x8x768xf32, 1>)
+        {K = 2048 : i64, N = 768 : i64, expert_count = 128 : i64,
+         format = "q4_k"}
+    ```
+  }];
+  let arguments = (ins
+    Hip_ContextType:$ctx,
+    Hip_TensorOrMemRef:$quantized_activation,
+    Hip_TensorOrMemRef:$packed_weights,
+    Hip_TensorOrMemRef:$expert_ids,
+    Hip_TensorOrMemRef:$output,
+    I64Attr:$K,
+    I64Attr:$N,
+    I64Attr:$expert_count,
+    StrAttr:$format
+  );
+  let assemblyFormat = [{
+    `(` $ctx `)` `ins` `(` $quantized_activation `,` $packed_weights `,`
+    $expert_ids `:` type($quantized_activation) `,` type($packed_weights) `,`
+    type($expert_ids) `)` `outs` `(` $output `:` type($output) `)`
+    attr-dict (`:` type($result_tensors)^)?
+  }];
+  let hasVerifier = 1;
+}
+
+def Hip_KQuantMulMatIdSwigluQ8_1Op :
+    Hip_DpsOp_AutoReifyInfer<"kquant_mul_mat_id_swiglu_q8_1"> {
+  let summary = "Expert-indexed gate and up K-quant projections, SwiGLU";
+  let description = [{
+    `hip.kquant_mul_mat_id_q8_1` by an expert's gate and up matrices
+    (`gate_weights`, `up_weights`, each `[E, N, K]` of "q4_k" or "q6_k") of
+    the same route, returning `(gate * sigmoid(gate)) * up` as F32
+    `[1, T, S, N]`: an expert feed-forward block's first half in one call.
+  }];
+  let arguments = (ins
+    Hip_ContextType:$ctx,
+    Hip_TensorOrMemRef:$quantized_activation,
+    Hip_TensorOrMemRef:$gate_weights,
+    Hip_TensorOrMemRef:$up_weights,
+    Hip_TensorOrMemRef:$expert_ids,
+    Hip_TensorOrMemRef:$output,
+    I64Attr:$K,
+    I64Attr:$N,
+    I64Attr:$expert_count,
+    StrAttr:$gate_format,
+    StrAttr:$up_format
+  );
+  let assemblyFormat = [{
+    `(` $ctx `)` `ins` `(` $quantized_activation `,` $gate_weights `,`
+    $up_weights `,` $expert_ids `:` type($quantized_activation) `,`
+    type($gate_weights) `,` type($up_weights) `,` type($expert_ids) `)`
+    `outs` `(` $output `:` type($output) `)`
+    attr-dict (`:` type($result_tensors)^)?
+  }];
+  let hasVerifier = 1;
+}
+
+def Hip_KQuantMulMatIdWeightedSumQ8_1Op :
+    Hip_DpsOp_AutoReifyInfer<"kquant_mul_mat_id_weighted_sum_q8_1"> {
+  let summary = "Expert-indexed K-quant projections summed by route weights";
+  let description = [{
+    Each token's routes (`quantized_activation` `[1, T, S, (K / 32) * 36]`,
+    a row per route) by their experts' matrices (`[E, N, K]`), each times its
+    `route_weights` `[1, 1, T, S]` (f32), added in route order into F32
+    `output` `[1, 1, T, N]`: an expert feed-forward block's second half and
+    the experts' combination in one call. The order of the additions is part
+    of the operation: it is GGML's.
+  }];
+  let arguments = (ins
+    Hip_ContextType:$ctx,
+    Hip_TensorOrMemRef:$quantized_activation,
+    Hip_TensorOrMemRef:$packed_weights,
+    Hip_TensorOrMemRef:$expert_ids,
+    Hip_TensorOrMemRef:$route_weights,
+    Hip_TensorOrMemRef:$output,
+    I64Attr:$K,
+    I64Attr:$N,
+    I64Attr:$expert_count,
+    StrAttr:$format
+  );
+  let assemblyFormat = [{
+    `(` $ctx `)` `ins` `(` $quantized_activation `,` $packed_weights `,`
+    $expert_ids `,` $route_weights `:` type($quantized_activation) `,`
+    type($packed_weights) `,` type($expert_ids) `,` type($route_weights) `)`
+    `outs` `(` $output `:` type($output) `)`
     attr-dict (`:` type($result_tensors)^)?
   }];
   let hasVerifier = 1;

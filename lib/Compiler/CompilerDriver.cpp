@@ -43,6 +43,7 @@
 #include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/Support/FileSystem.h"
+#include "llvm/Support/Format.h"
 #include "llvm/Support/JSON.h"
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/Path.h"
@@ -119,6 +120,71 @@ void dumpPreFusionIR(mlir::ModuleOp module,
      << (fuseOpts.standaloneElementwise ? "true" : "false")
      << " int4-weights=" << (fuseOpts.int4Weights ? "true" : "false") << "\n";
   module->print(os);
+}
+
+// What HIPDNN_EP_ROCMLIR_DUMP_IR asks for in one compile. The value is the
+// stage to dump, `hip` or `tosa` (case-insensitive); they are the provider's
+// counterparts of hip-rocmlir-compiler's --dump-hip and --dump-tosa. The file
+// is written to the current working directory as hip.<N>.mlir or
+// tosa.<N>.mlir.
+//
+// ORT can invoke the compiler more than once per session, and a single sink
+// would be overwritten by each call, so every compile that asks for a dump
+// takes a process-wide sequence number: hip.0.mlir, hip.1.mlir, ...
+struct RocMlirDump {
+  enum class Kind { None, Hip, Tosa };
+  Kind kind = Kind::None;
+  std::string path;
+};
+
+RocMlirDump rocMlirDumpFromEnv() {
+  RocMlirDump dump;
+  std::string value = hip_get_env("HIPDNN_EP_ROCMLIR_DUMP_IR");
+  if (value.empty())
+    return dump;
+  std::string lower = llvm::StringRef(value).lower();
+  if (lower == "hip")
+    dump.kind = RocMlirDump::Kind::Hip;
+  else if (lower == "tosa")
+    dump.kind = RocMlirDump::Kind::Tosa;
+  else {
+    llvm::errs() << "[CompilerDriver] ignoring HIPDNN_EP_ROCMLIR_DUMP_IR='"
+                 << value << "': expected 'hip' or 'tosa'\n";
+    return dump;
+  }
+  static std::atomic<unsigned> sDumpSeq{0};
+  dump.path = (llvm::Twine(lower) + "." +
+               std::to_string(sDumpSeq.fetch_add(1)) + ".mlir")
+                  .str();
+  return dump;
+}
+
+// Write a module as MLIR text. These dumps are diagnostics, so a failure is
+// reported and the compile goes on, as in hip-rocmlir-compiler.
+void dumpModuleText(mlir::ModuleOp module, llvm::StringRef label,
+                    llvm::StringRef path) {
+  llvm::StringRef parent = llvm::sys::path::parent_path(path);
+  if (!parent.empty())
+    llvm::sys::fs::create_directories(parent);
+  std::error_code ec;
+  llvm::raw_fd_ostream os(path, ec);
+  if (ec) {
+    llvm::errs() << "[CompilerDriver] cannot open '" << path << "' to dump "
+                 << label << " MLIR: " << ec.message() << "\n";
+    return;
+  }
+  module->print(os);
+  os << "\n";
+  // A full disk shows up only when the stream is flushed.
+  os.flush();
+  if (os.has_error()) {
+    llvm::errs() << "[CompilerDriver] failed writing " << label << " MLIR to "
+                 << path << ": " << os.error().message() << "\n";
+    os.clear_error();
+    return;
+  }
+  llvm::errs() << "[CompilerDriver] wrote " << label << " MLIR to " << path
+               << "\n";
 }
 #endif
 
@@ -471,6 +537,9 @@ bool CompilerDriver::runMLIRPasses(
     // in that dump.
     mlir::hip::registerRocMlirDialects(*module.getContext());
 
+    // HIPDNN_EP_ROCMLIR_DUMP_IR=hip|tosa: see RocMlirDump.
+    const RocMlirDump dump = rocMlirDumpFromEnv();
+
     {
       mlir::PassManager headPm(module.getContext());
       // Same handle plumbing as the default arm below. rocMLIR only claims
@@ -520,6 +589,23 @@ bool CompilerDriver::runMLIRPasses(
         error_message = "rocMLIR fusion passes failed";
         return false;
       }
+      // HIPDNN_EP_ROCMLIR_DUMP_IR=hip: the hip MLIR after the ONNX->HIP head
+      // and the rocMLIR fusion, as --dump-hip writes it.
+      if (dump.kind == RocMlirDump::Kind::Hip)
+        dumpModuleText(module, "hip", dump.path);
+      // HIPDNN_EP_ROCMLIR_DUMP_IR=tosa: the hip->tosa conversion of the whole
+      // module, as --dump-tosa writes it. It clones the entire model, which
+      // the compile path below never does, so it is debug-only cost.
+      if (dump.kind == RocMlirDump::Kind::Tosa) {
+        mlir::OwningOpRef<mlir::ModuleOp> tosaModule =
+            mlir::hip::buildRocMlirTosaClone(module);
+        if (tosaModule)
+          dumpModuleText(*tosaModule, "tosa", dump.path);
+        else
+          llvm::errs() << "[CompilerDriver] hip->tosa conversion failed; no "
+                          "TOSA dump written to "
+                       << dump.path << "\n";
+      }
     }
 
     mlir::hip::RocMlirEmbedOptions embedOpts;
@@ -560,6 +646,9 @@ bool CompilerDriver::runMLIRPasses(
       mlir::hip::rocMlirAutotuneBenchmarkFromEnv(autotuneOpts.benchmark);
       autotuneOpts.log = embedOpts.log;
       autotuneOpts.logPrefix = "[CompilerDriver/rocmlir-autotune]";
+      // HIPDNN_EP_ROCMLIR_VERBOSE also turns on the per-candidate lines, one
+      // per config per kernel, which hip-rocmlir-compiler --verbose prints.
+      autotuneOpts.verbose = embedOpts.log != nullptr;
       // problemCachePath stays empty here. The shipped LUT is skipped only
       // when HIPDNN_EP_ROCMLIR_AUTOTUNE is set explicitly.
       autotuneOpts.tuningTypeProvided =
@@ -581,8 +670,22 @@ bool CompilerDriver::runMLIRPasses(
       autotuner->installInto(embedOpts);
     }
 
-    if (mlir::failed(
-            mlir::hip::compileAndEmbedRocMlirKernels(module, embedOpts))) {
+    const bool embedOk =
+        mlir::hip::compileAndEmbedRocMlirKernels(module, embedOpts).succeeded();
+    // HIPDNN_EP_ROCMLIR_VERBOSE: where the autotune time went, as
+    // hip-rocmlir-compiler prints it at exit. Printed whether or not the embed
+    // succeeded, since a slow failed compile is the one most worth reading.
+    // Only the two times the autotuner measures are printed; the HIP-to-LLVM
+    // lowering runs later in the tail and is not timed here.
+    if (autotuner && embedOpts.log) {
+      const mlir::hip::AutotunePhaseTimes &times = autotuner->phaseTimes();
+      *embedOpts.log << "[CompilerDriver/rocmlir-autotune] perfConfig compile "
+                        "wall: "
+                     << llvm::format("%.1f", times.perfConfigCompileMs)
+                     << " ms, benchmark: "
+                     << llvm::format("%.1f", times.benchmarkMs) << " ms\n";
+    }
+    if (!embedOk) {
       error_message = "rocMLIR kernel compilation failed";
       return false;
     }

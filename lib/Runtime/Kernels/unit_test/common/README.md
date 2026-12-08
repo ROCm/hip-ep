@@ -81,8 +81,10 @@ warm-up sample of a microsecond kernel do not abort the leaf. After warm-up the
 cell fails when its invalid batches exceed max(2, 1% of the batches attempted
 so far) (`invalid_retry_limit`, `invalid_batch_fraction`), so a sporadic driver
 timing glitch in a long `confirm` measurement no longer aborts the leaf, while a
-timer that is invalid for a large share of batches still fails. HIP errors fail the
-measurement. Spread decides only whether the first round may end the
+timer that is invalid for a large share of batches still fails. A single-config
+measurement that fails this way is measured again from the start, up to twice,
+since a microsecond op can read a run of invalid intervals by chance; a timer
+that keeps failing still fails the cell. HIP errors fail the measurement. Spread decides only whether the first round may end the
 measurement; neither spread nor soft-limit overshoot rejects data or acts as a
 thermal/clock gate. No fixed steady-clock percentage
 is required by this timer.
@@ -251,7 +253,7 @@ synthetic validated old-config-winner evidence, and imported with full parsed
 JSON equality. It also checks filtering/sampling/skips, report decisions,
 geometry resolution and default deduplication.
 
-The FP16 W4 MatMulNBits and FP16 KV GQA decode/prefill leaves support an
+The FP16 W4 and both u2 MatMulNBits leaves, and FP16 KV GQA decode/prefill leaves, support an
 optional launcher handshake, `HIPDNN_UT_GPU_ADMISSION=<private-prefix>`.
 After CPU input/reference preparation, case N writes `<prefix>.N.request`
 and waits for `.grant` before device allocation/work. After device cleanup

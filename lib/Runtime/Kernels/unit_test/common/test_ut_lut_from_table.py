@@ -7,12 +7,14 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import shutil
 import tempfile
 import time
 import unittest
 
 import ut_lut_from_table as table
 import ut_rank_tools as rank
+import matmul_nbits_lut_format as nbits_format
 
 HERE = Path(__file__).resolve().parent
 AUTOTUNE = HERE.parents[1] / 'hip/autotune'
@@ -77,8 +79,102 @@ class TableTests(unittest.TestCase):
             self.assertEqual(len(rank.evidence([log])), len(points))
             output = self.root / (op + '-rebuilt.json')
             self.cli(op, 'rank-build', '--base', source, '--rank-log', log, '--out', output)
-            self.assertEqual(json.loads(output.read_text()), doc)
+            self.assertEqual(json.loads(output.read_text()), nbits_format.pack(doc) if op == 'matmul_nbits' else doc)
             print(f'ROUNDTRIP {op}: {len(points)} representable, {len(seed["skipped"])} skipped, full JSON equality PASS')
+
+    def test_compact_real_tables_and_flatc_roundtrip(self):
+        flatc = os.environ.get('FLATC') or shutil.which('flatc')
+        for source in sorted((AUTOTUNE / 'matmul_nbits/lut').glob('*.json')):
+            logical = table.read_table(source)
+            packed = nbits_format.pack(logical)
+            restored = nbits_format.normalize(packed)
+            def sequences(doc):
+                groups = {}
+                for p in doc['points']:
+                    groups.setdefault(tuple(p[k] for k in nbits_format.CATEGORY), []).append(p)
+                return groups
+            self.assertEqual(sequences(restored), sequences(logical))
+            for key in ('configs', 'fallbacks', 'extended_configs', 'm_intervals',
+                        'kernel_abi', 'model_key', 'gpu_arch', 'rocm_version',
+                        'weight_m', 'weight_n', 'weight_k'):
+                self.assertEqual(restored.get(key), logical.get(key))
+            self.assertEqual(nbits_format.pack(restored), packed)
+            output = self.root / source.name
+            nbits_format.write(output, logical)
+            self.assertEqual(json.loads(output.read_text()), packed)
+            self.cli('matmul_nbits', 'validate', '--from-lut', output)
+            if not flatc:
+                continue
+            binary = output.with_suffix('.fb')
+            self.cli('matmul_nbits', 'compile', '--out', output, '--flatc', flatc)
+            if json.loads(source.read_text()).get('schema_version', 4) == 6:
+                self.assertEqual(binary.read_bytes(), source.with_suffix('.fb').read_bytes())
+            decoded = self.root / (source.stem + '-decoded')
+            decoded.mkdir()
+            schema = AUTOTUNE / 'matmul_nbits/matmul_nbits_autotune.fbs'
+            result = subprocess.run([flatc, '--json', '--strict-json', '--defaults-json',
+                                     '-o', str(decoded), str(schema), '--', str(binary)],
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            decoded_json = decoded / source.name
+            self.assertEqual(nbits_format.pack(json.loads(decoded_json.read_text())), packed)
+            self.cli('matmul_nbits', 'compact', '--from-lut', decoded_json, '--out', decoded_json)
+            self.cli('matmul_nbits', 'compile', '--out', decoded_json, '--flatc', flatc)
+            self.assertEqual(binary.read_bytes(), decoded_json.with_suffix('.fb').read_bytes())
+        if not flatc:
+            print('flatc wire roundtrip not run: set FLATC to the maintained compiler')
+
+    def test_compact_rejects_malformed_and_unrepresentable(self):
+        doc = table.read_table(AUTOTUNE / 'matmul_nbits/lut/gfx1151.json')
+        doc['points'] = doc['points'][:2]
+        packed = nbits_format.pack(doc)
+        for mutate in (
+            lambda d: d.update(points=[]),
+            lambda d: d.update(schema_version=5),
+            lambda d: d.update(shape_pool=None),
+            lambda d: d.update(point_groups=None),
+            lambda d: d['point_groups'][0].update(choices=None),
+            lambda d: d['point_groups'][0].update(bits='Unknown'),
+            lambda d: d['point_groups'][0]['choices'][0].update(shape=65536),
+            lambda d: d['point_groups'][0]['choices'][0].update(config=256),
+            lambda d: d['shape_pool'][0].update(m=0),
+            lambda d: d['shape_pool'][0].update(k=65536),
+            lambda d: d['shape_pool'][0].update(n=2**32),
+            lambda d: d['point_groups'].append(copy.deepcopy(d['point_groups'][0])),
+            lambda d: d.update(unknown_metadata='must not disappear'),
+            lambda d: d.update(weight_m=0),
+            lambda d: d.update(weight_n=float('nan')),
+            lambda d: d.update(rocm_version=2**31),
+            lambda d: d['fallbacks'][0].update(config=256),
+            lambda d: d['fallbacks'][0].update(bits='Any'),
+            lambda d: d['extended_configs'][0].update(variant=256),
+            lambda d: d['m_intervals'][0].update(m_hi=65536),
+        ):
+            bad = copy.deepcopy(packed)
+            mutate(bad)
+            with self.assertRaises(ValueError):
+                nbits_format.pack(bad)
+        annotated = copy.deepcopy(doc)
+        annotated['points'][0]['extra_annotation'] = 'retain in logical tooling'
+        self.assertEqual(nbits_format.normalize(annotated), annotated)
+        with self.assertRaisesRegex(ValueError, 'extra_annotation'):
+            nbits_format.pack(annotated)
+        empty = copy.deepcopy(packed)
+        empty.update(shape_pool=[], point_groups=[])
+        self.assertEqual(nbits_format.normalize(empty)['points'], [])
+        doc['configs'] = [copy.deepcopy(doc['configs'][0]) for _ in range(256)]
+        doc['points'][0]['config'] = 255
+        self.assertEqual(nbits_format.normalize(nbits_format.pack(doc))['points'][0]['config'], 255)
+        doc['points'][0]['config'] = 0
+        self.assertEqual(nbits_format.normalize(nbits_format.pack(doc))['points'][0]['config'], 0)
+        point = dict(doc['points'][0], m=1, k=1)
+        doc['points'] = [dict(point, n=i + 1) for i in range(65536)]
+        full = nbits_format.pack(doc)
+        self.assertEqual(full['point_groups'][0]['choices'][-1]['shape'], 65535)
+        self.assertEqual(len(nbits_format.normalize(full)['points']), 65536)
+        doc['points'].append(dict(point, n=65537))
+        with self.assertRaisesRegex(ValueError, '65536'):
+            nbits_format.pack(doc)
 
     def test_sampling_filters_and_keys(self):
         for op in ('matmul_nbits', 'gqa'):
@@ -263,6 +359,75 @@ int main() {
             deadline = time.monotonic() + 2
             while list(self.root.glob('.nfs*')) and time.monotonic() < deadline:
                 time.sleep(.02)
+
+    def test_b2_append_preserves_b4(self):
+        doc = table.read_table(AUTOTUNE / 'matmul_nbits/lut/gfx1151.json')
+        before = copy.deepcopy(doc)
+        config = next(i for i, c in enumerate(doc['configs']) if c['kind'] == 'Gemv')
+        for m in (1, 8):
+            p = dict(phase='Decode', bits='B2', group_size='G32', zero_point='Asymmetric',
+                     row_stride='Any', m=m, n=9872, k=43008, config=config)
+            source = dict(doc, points=[p])
+            point = table.inventory('matmul_nbits', source)[0][0]
+            result = table.update_points('matmul_nbits', doc, [synthetic(point, singleton=True)])
+            self.assertEqual(result['skipped'], [])
+        for key, value in before.items():
+            self.assertEqual(doc[key][:len(value)] if key in ('points', 'configs') else doc[key], value)
+        self.assertEqual(len(doc['points']), len(before['points']) + 2)
+        self.assertEqual([p['bits'] for p in doc['points'][-2:]], ['B2', 'B2'])
+
+    def test_actual_u2_lut_catalog_validation(self):
+        # Compile the production catalog/bridge itself with the resolver seam
+        # stubbed; no HIP kernel or GPU is needed to check geometry legality.
+        kernel = (HERE.parents[1] / 'hip/matmul_nbits_kernel.hip').read_text()
+        catalog = kernel[kernel.index('struct WmmaConfigU2 {'):kernel.index('template <typename ZPT = unsigned char>\nstatic void launchWmmaConfigU2(')]
+        context = kernel[kernel.index('struct MatmulNbitsWmmaLutCtx {'):kernel.index('static int wmmaConfigFromGeometry(')]
+        source = self.root / 'u2_bridge.cpp'
+        source.write_text('''
+#include "matmul_nbits_autotune.h"
+#include <cassert>
+#include <initializer_list>
+namespace matmul_lut = hipdnn_ep::matmul_nbits_autotune;
+constexpr int kBlockDim = 16;
+static int dequantMaxGridY() { return 65536; }
+static bool enabled = true;
+static bool matmulNbitsLutLookupEnabled() { return enabled; }
+#define MATMUL_NBITS_AUTOTUNE_LOG(...) ((void)0)
+static matmul_lut::Request last;
+namespace hipdnn_ep { namespace matmul_nbits_autotune {
+Result resolve(const Request& req, WmmaValidator validate, GemvValidator, void* ctx) {
+  last = req;
+  Result r; r.wmma = {128,128,2,2,2,8,true,false,0};
+  if (validate(ctx, r.wmma)) r.source = Source::Exact;
+  return r;
+}
+}}
+''' + context + catalog + '''
+int main() {
+  for (int id=0; id<kNumWmmaU2Configs; ++id) {
+    const auto& c=kWmmaU2Configs[id];
+    matmul_lut::WmmaAnswer g{c.bm,c.bn,c.swizzle_n,c.wt_m,c.wt_n,c.wt_m==4?6:8,c.fused,false,0};
+    MatmulNbitsWmmaLutCtx ctx{128,5120,17920,32,0};
+    assert(wmmaU2ConfigFromGeometry(g,ctx)==id);
+    g.ext=true; assert(wmmaU2ConfigFromGeometry(g,ctx)<0); g.ext=false;
+    g.variant=1; assert(wmmaU2ConfigFromGeometry(g,ctx)<0); g.variant=0;
+    ++g.bk; assert(wmmaU2ConfigFromGeometry(g,ctx)<0); --g.bk;
+    ctx.b_row_bytes=128; assert(wmmaU2ConfigFromGeometry(g,ctx)<0); ctx.b_row_bytes=0;
+    ctx.n=128256; assert((wmmaU2ConfigFromGeometry(g,ctx)>=0)==c.fused);
+    for (int small_n : {1,16,31}) {
+      ctx.n=small_n; assert((wmmaU2ConfigFromGeometry(g,ctx)>=0)==(id==12));
+    }
+  }
+  assert(matmulNbitsLutWmmaConfigU2(128,5120,17920,32,true)==12);
+  assert(last.bits==2 && last.phase==matmul_lut::Phase::Prefill && last.b_row_bytes==0 && last.has_zp);
+  assert(matmulNbitsLutWmmaConfigU2(8,5120,17920,32,false)<0);
+  enabled=false; assert(matmulNbitsLutWmmaConfigU2(128,5120,17920,32,true)<0);
+}
+''')
+        binary = self.root / 'u2_bridge'
+        subprocess.run([os.environ.get('CXX', 'c++'), '-std=c++17', '-Wall', '-Wextra', '-Werror',
+                        '-I', str(AUTOTUNE / 'matmul_nbits'), str(source), '-o', str(binary)], check=True)
+        subprocess.run([str(binary)], check=True)
 
 
 if __name__ == '__main__':
