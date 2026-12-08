@@ -40,10 +40,10 @@ ShapeSolver::Expr ShapeSolver::declare(StringRef name, int64_t value,
 }
 
 void ShapeSolver::declareProduct(StringRef product, StringRef a, StringRef b) {
-  products.push_back({saver.save(product), saver.save(a), saver.save(b)});
+  StringRef name = saver.save(product), x = saver.save(a), y = saver.save(b);
+  products.try_emplace(name, x, y);
   for (shape_expr::Arithmetic *into : {&arithmetic, &resolving, &multiplying})
-    into->declareProduct(products.back()[0], products.back()[1],
-                         products.back()[2]);
+    into->declareProduct(name, x, y);
 }
 
 std::optional<int64_t> ShapeSolver::valueOf(StringRef name) const {
@@ -84,15 +84,13 @@ ShapeSolver::Expr ShapeSolver::resolve(const Expr &expression) const {
       value = found->second;
     } else if (isProductName(name)) {
       // A declared product of factors since solved is what they make.
-      for (const auto &[product, a, b] : products) {
-        if (product != name || (!solved.count(a) && !solved.count(b)))
-          continue;
+      const auto &[a, b] = products.find(name)->second;
+      if (solved.count(a) || solved.count(b)) {
         shape_expr::Arithmetic multiply = arithmetic;
         multiply.clearFailure();
         Expr made = multiply.multiply(resolve(symbol(a)), resolve(symbol(b)));
         if (!multiply.hasFailure())
           value = made;
-        break;
       }
     }
     for (auto [term, factor] : value.terms) {
@@ -110,8 +108,7 @@ ShapeSolver::Expr ShapeSolver::resolve(const Expr &expression) const {
 }
 
 bool ShapeSolver::isProductName(StringRef name) const {
-  return llvm::any_of(products,
-                      [&](const auto &entry) { return entry[0] == name; });
+  return products.count(name) != 0;
 }
 
 std::optional<ShapeSolver::Expr>
@@ -254,17 +251,24 @@ void ShapeSolver::substitute(StringRef name, const Expr &value) {
   }
   solved[name] = value;
   changed = true;
+  ++substitutions;
 }
 
 void ShapeSolver::retryPending() {
+  if (retriedAt == substitutions)
+    return;
   bool progress = true;
   while (progress) {
     progress = false;
-    for (size_t i = 0; i < pending.size(); ++i) {
+    // One pass over them all, again while one became linear (what it
+    // solved may make an earlier one linear too).
+    for (size_t i = 0; i < pending.size();) {
       std::optional<Expr> l = linearize(pending[i].lhs),
                           r = linearize(pending[i].rhs);
-      if (!l || !r)
+      if (!l || !r) {
+        ++i;
         continue;
+      }
       pending.erase(pending.begin() + i);
       shape_expr::Arithmetic local = arithmetic;
       local.clearFailure();
@@ -272,9 +276,9 @@ void ShapeSolver::retryPending() {
       if (!local.hasFailure())
         (void)eliminate(difference);
       progress = true;
-      break;
     }
   }
+  retriedAt = substitutions;
 }
 
 bool ShapeSolver::fix(StringRef name) {
