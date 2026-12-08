@@ -666,58 +666,6 @@ reuseFamilyAlgo(GemmAlgoTable &table, const GemmCacheKey &key,
   return true;
 }
 
-// Included immediately before wrap_gemm. Prototype limited to the measured
-// FP16/NN/fused-bias family.
-static bool offlineVisualAlgo(const GemmCacheKey &key, hipblasLtHandle_t handle,
-                              hipblasLtMatmulDesc_t desc,
-                              hipblasLtMatrixLayout_t a,
-                              hipblasLtMatrixLayout_t b,
-                              hipblasLtMatrixLayout_t c, float alpha,
-                              GemmCacheEntry &entry) {
-  const char *path = std::getenv("HIP_EP_EXPERIMENT_VISUAL_TABLE");
-  if (!path || !*path || key.typeCode != 0 || key.transA || key.transB ||
-      !key.bias_epilogue || alpha != 1.0f)
-    return false;
-  FILE *f = std::fopen(path, "r");
-  if (!f)
-    return false;
-  char line[256], arch[64] = {}, revision[64] = {};
-  bool header = std::fgets(line, sizeof(line), f) &&
-                std::sscanf(line, "visual-v1 %63s %63s", arch, revision) == 2;
-  char runtimeRevision[128] = {};
-  int device = -1;
-  hipDeviceProp_t prop{};
-  bool compatible = header && hipGetDevice(&device) == hipSuccess &&
-                    hipGetDeviceProperties(&prop, device) == hipSuccess &&
-                    !std::strcmp(prop.gcnArchName, arch) &&
-                    hipblasLtGetGitRevision(handle, runtimeRevision) ==
-                        HIPBLAS_STATUS_SUCCESS &&
-                    !std::strcmp(runtimeRevision, revision);
-  int solution = -1;
-  long long m, n, k;
-  int index;
-  while (compatible && std::fgets(line, sizeof(line), f)) {
-    if (std::sscanf(line, "%lld %lld %lld %d", &m, &n, &k, &index) == 4 &&
-        m == key.M && n == key.N && k == key.K) {
-      solution = index;
-      break;
-    }
-  }
-  std::fclose(f);
-  if (solution < 0)
-    return false;
-  GemmCacheEntry listed{};
-  if (!gemmEntryFromSolution(handle, desc, a, b, c, alpha, solution, listed) ||
-      listed.workspace_size != 0)
-    return false;
-  listed.tuned_M = key.M;
-  entry = listed;
-  if (std::getenv("HIP_EP_EXPERIMENT_TABLE_DIAG"))
-    std::fprintf(stderr, "VISUAL_TABLE_HIT %lld %lld %lld %d\n", m, n, k,
-                 solution);
-  return true;
-}
-
 // Cold-path selection for a unique problem shape: enumerate candidates,
 // benchmark them (when more than one), and build the cache entry. Falls back to
 // hipBLASLt's internal default kernel (use_default_algo, algo=nullptr at call
@@ -986,14 +934,8 @@ int wrap_gemm(RuntimeState *state, int op_state_slot, const void *A,
     // mark keeps them apart from the op's own GEMM (run.hipblaslt below).
     OP_ROCTX_MARK("hip_ep.op.gemm.select.benchmark");
     GemmCacheEntry entry{};
-    const bool table_hit =
-        offlineVisualAlgo(key, handle, matmul_desc, matA_layout, matB_layout,
-                          matC_layout, alpha, entry);
-    const bool family_hit =
-        !table_hit &&
-        reuseFamilyAlgo(table, key, handle, matmul_desc, matA_layout,
-                        matB_layout, matC_layout, alpha, entry);
-    if (!table_hit && !family_hit)
+    if (!reuseFamilyAlgo(table, key, handle, matmul_desc, matA_layout,
+                         matB_layout, matC_layout, alpha, entry))
       entry =
           selectGemmAlgo(state, handle, matmul_desc, matA_layout, matB_layout,
                          matC_layout, A, B, alpha, M, N, K, transA, transB,
@@ -1003,31 +945,7 @@ int wrap_gemm(RuntimeState *state, int op_state_slot, const void *A,
       // Another thread may have inserted this key meanwhile; try_emplace keeps
       // the existing entry in that case. Either way `cached` ends up holding a
       // valid algo for this problem.
-      auto published = table.map.try_emplace(key, entry);
-      cached = published.first->second;
-      if (published.second && std::getenv("HIP_EP_EXPERIMENT_AUDIT_WINNERS") &&
-          typeCode == 0 && !transA && !transB && use_bias_epilogue &&
-          alpha == 1.0f &&
-          ((K == 4608 && (N == 1024 || N == 4608 || N == 17216)) ||
-           (K == 17216 && N == 1152))) {
-        int device = -1;
-        hipDeviceProp_t prop{};
-        char revision[128] = {};
-        const bool info =
-            hipGetDevice(&device) == hipSuccess &&
-            hipGetDeviceProperties(&prop, device) == hipSuccess &&
-            hipblasLtGetGitRevision(handle, revision) == HIPBLAS_STATUS_SUCCESS;
-        int id = cached.use_default_algo
-                     ? -1
-                     : hipblaslt_ext::getIndexFromAlgo(cached.algo);
-        std::fprintf(
-            stderr, "VISUAL_RUNTIME_WINNER %s %s %lld %lld %lld %d %zu %s\n",
-            info ? prop.gcnArchName : "unknown", info ? revision : "unknown",
-            (long long)M, (long long)N, (long long)K, id, cached.workspace_size,
-            table_hit    ? "hit"
-            : family_hit ? "family"
-                         : "dynamic");
-      }
+      cached = table.map.try_emplace(key, entry).first->second;
     }
     have_cached = true;
 
