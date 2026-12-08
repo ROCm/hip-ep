@@ -27,10 +27,16 @@
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/IR/BuiltinOps.h"
+#include "mlir/IR/SymbolTable.h"
 #include "mlir/Pass/Pass.h"
 #include "model_metadata_generated.h"
 #include "model_metadata_schema.h"
+#include "llvm/ADT/MapVector.h"
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/Sequence.h"
+#include "llvm/ADT/StringSwitch.h"
+
+#include <iterator>
 
 using namespace mlir;
 
@@ -351,6 +357,177 @@ static void emitErrorCheckedCall(OpBuilder &builder, Location loc,
   builder.setInsertionPointToStart(continueBlock);
 }
 
+static bool isGraphStatusCall(LLVM::CallOp call) {
+  if (call.getNumResults() != 1 || !call.getResult().getType().isInteger(32))
+    return false;
+  if (call->hasAttr("hip.runtime_status"))
+    return true;
+  auto callee = call.getCallee();
+  return callee &&
+         (callee->starts_with("wrap_") ||
+          llvm::StringSwitch<bool>(*callee)
+              .Cases({"hipdnn_ep_run_if", "hipdnn_ep_run_loop",
+                      "hipdnn_ep_run_counted_loop", "hipdnn_ep_run_scan"},
+                     true)
+              .Default(false));
+}
+
+/// The main-graph wrapper and control-flow trampolines only forward buffers:
+/// they discard the body's old result and return a constant success code.
+/// Give their private bodies a status result and forward it instead.
+static LogicalResult propagateGraphErrors(ModuleOp module) {
+  auto main = module.lookupSymbol<LLVM::LLVMFuncOp>("main_graph");
+  if (!main || main.isExternal())
+    return success();
+
+  llvm::MapVector<Operation *, SmallVector<LLVM::CallOp>> bodyCalls;
+  module.walk([&](LLVM::CallOp call) {
+    auto callee = call.getCallee();
+    if (!callee)
+      return;
+    if ((call->getParentOp() == main.getOperation() &&
+         *callee == "main_graph_internal") ||
+        call->hasAttr("hip.forward_graph_status")) {
+      if (auto body = module.lookupSymbol<LLVM::LLVMFuncOp>(*callee))
+        bodyCalls[body].push_back(call);
+    }
+  });
+
+  OpBuilder builder(module.getContext());
+  Type i32 = builder.getI32Type();
+  Type ptr = LLVM::LLVMPointerType::get(module.getContext());
+  Type i64 = builder.getI64Type();
+  SmallVector<LLVM::LLVMFuncOp> graphs{main};
+  for (auto &[op, calls] : bodyCalls) {
+    auto body = cast<LLVM::LLVMFuncOp>(op);
+    auto uses = SymbolTable::getSymbolUses(body, module);
+    if (!uses || body.isExternal() ||
+        (!body.isPrivate() && body.getLinkage() != LLVM::Linkage::Private &&
+         body.getLinkage() != LLVM::Linkage::Internal) ||
+        llvm::any_of(*uses, [&](SymbolTable::SymbolUse use) {
+          return llvm::none_of(calls, [&](LLVM::CallOp call) {
+            return call.getOperation() == use.getUser();
+          });
+        }))
+      return body.emitError("graph status requires a private graph body");
+
+    for (LLVM::CallOp call : calls) {
+      auto ret =
+          dyn_cast_or_null<LLVM::ReturnOp>(call->getBlock()->getTerminator());
+      if (!ret || ret->getNumOperands() != 1 ||
+          ret->getOperand(0).getType() != i32 ||
+          (call.getNumResults() && !call.getResult().use_empty()))
+        return call.emitError("expected a graph ABI forwarding call");
+      auto zero = ret->getOperand(0).getDefiningOp<LLVM::ConstantOp>();
+      auto value =
+          zero ? dyn_cast<IntegerAttr>(zero.getValue()) : IntegerAttr{};
+      if (!value || value.getInt() != 0)
+        return call.emitError("expected a graph ABI success return");
+    }
+
+    auto type = body.getFunctionType();
+    body.setFunctionType(
+        LLVM::LLVMFunctionType::get(i32, type.getParams(), type.isVarArg()));
+    body.removeResAttrsAttr();
+    for (Block &block : body.getBody()) {
+      if (auto ret = dyn_cast<LLVM::ReturnOp>(block.getTerminator())) {
+        builder.setInsertionPoint(ret);
+        Value zero = LLVM::ZeroOp::create(builder, ret.getLoc(), i32);
+        ret->setOperands(ValueRange{zero});
+      }
+    }
+    for (LLVM::CallOp call : calls) {
+      builder.setInsertionPoint(call);
+      Value status = LLVM::CallOp::create(builder, call.getLoc(), body,
+                                          call.getArgOperands())
+                         .getResult();
+      Operation *ret = call->getBlock()->getTerminator();
+      Value previous = ret->getOperand(0);
+      ret->setOperands(ValueRange{status});
+      if (auto constant = previous.getDefiningOp<LLVM::ConstantOp>();
+          constant && previous.use_empty())
+        constant.erase();
+      call.erase();
+    }
+    graphs.push_back(body);
+  }
+
+  // Only HIPSR has generated host malloc/free temporaries. Track them in the
+  // current graph invocation so an early return can reclaim outstanding ones.
+  auto getHelper = [&](StringRef name, Type result, ArrayRef<Type> params) {
+    if (auto func = module.lookupSymbol<LLVM::LLVMFuncOp>(name))
+      return func;
+    OpBuilder::InsertionGuard guard(builder);
+    builder.setInsertionPointToStart(module.getBody());
+    return LLVM::LLVMFuncOp::create(
+        builder, module.getLoc(), name,
+        LLVM::LLVMFunctionType::get(result, params));
+  };
+  for (auto graph : graphs) {
+    SmallVector<LLVM::CallOp> checked, heapCalls;
+    bool hasMalloc = false;
+    graph.walk([&](LLVM::CallOp call) {
+      if (isGraphStatusCall(call))
+        checked.push_back(call);
+      if (auto name = call.getCallee(); name == "malloc" || name == "free") {
+        heapCalls.push_back(call);
+        hasMalloc |= name == "malloc";
+      }
+    });
+    if (checked.empty())
+      continue;
+    if (graph.getFunctionType().getReturnType() != i32)
+      return graph.emitError("checked graph must return an i32 status");
+
+    Location loc = graph.getLoc();
+    Block *failBlock = graph.addBlock();
+    Value status = failBlock->addArgument(i32, loc);
+    builder.setInsertionPointToStart(failBlock);
+    if (hasMalloc) {
+      auto vd = LLVM::LLVMVoidType::get(module.getContext());
+      auto alloc = getHelper("hipdnn_ep_graph_host_alloc", ptr, {ptr, i64});
+      auto free = getHelper("hipdnn_ep_graph_host_free", vd, {ptr});
+      auto cleanup = getHelper("hipdnn_ep_graph_host_cleanup", vd, {ptr, ptr});
+      Block &entry = graph.getBody().front();
+      builder.setInsertionPointToStart(&entry);
+      Value one = LLVM::ConstantOp::create(builder, loc, i64,
+                                           builder.getI64IntegerAttr(1));
+      Value head = LLVM::AllocaOp::create(builder, loc, ptr, ptr, one, 0);
+      Value null = LLVM::ZeroOp::create(builder, loc, ptr);
+      LLVM::StoreOp::create(builder, loc, null, head);
+      for (LLVM::CallOp call : heapCalls) {
+        builder.setInsertionPoint(call);
+        Value arg = call.getArgOperands().front();
+        if (call.getCallee() == "malloc") {
+          auto replacement = LLVM::CallOp::create(builder, call.getLoc(), alloc,
+                                                  ValueRange{head, arg});
+          call.getResult().replaceAllUsesWith(replacement.getResult());
+        } else {
+          LLVM::CallOp::create(builder, call.getLoc(), free, ValueRange{arg});
+        }
+        call.erase();
+      }
+      builder.setInsertionPointToStart(failBlock);
+      LLVM::CallOp::create(builder, loc, cleanup,
+                           ValueRange{entry.getArgument(0), head});
+    }
+    LLVM::ReturnOp::create(builder, loc, status);
+    for (LLVM::CallOp call : llvm::reverse(checked)) {
+      Block *block = call->getBlock();
+      Block *next = block->splitBlock(std::next(call->getIterator()));
+      builder.setInsertionPointToEnd(block);
+      Value rc = call.getResult();
+      Value zero = LLVM::ZeroOp::create(builder, call.getLoc(), i32);
+      Value failed = LLVM::ICmpOp::create(builder, call.getLoc(),
+                                          LLVM::ICmpPredicate::ne, rc, zero);
+      LLVM::CondBrOp::create(builder, call.getLoc(), failed, failBlock,
+                             ValueRange{rc}, next, ValueRange{});
+      call->removeAttr("hip.runtime_status");
+    }
+  }
+  return success();
+}
+
 // Generates the four C-ABI interface functions (inference_init,
 // inference_compute, inference_cleanup, inference_get_metadata_json) for a
 // lowered module. inference_compute has the (state, inputs) -> i32 signature;
@@ -383,7 +560,8 @@ public:
   void runOnOperation() override {
     ModuleOp module = getOperation();
 
-    if (failed(verifyPrerequisites(module))) {
+    if (failed(verifyPrerequisites(module)) ||
+        failed(propagateGraphErrors(module))) {
       signalPassFailure();
       return;
     }
@@ -842,19 +1020,23 @@ private:
     // runtime is ported into this repo.
     constexpr int64_t kTensorBufferSizeBytes = 48;
 
-    Type i8Type = builder.getI8Type();
-    Value tensorBufferSize = LLVM::ConstantOp::create(
-        builder, loc, i64Type,
-        builder.getI64IntegerAttr(kTensorBufferSizeBytes));
+    Type storageType =
+        LLVM::LLVMArrayType::get(builder.getI8Type(), kTensorBufferSizeBytes);
+    Value emptyBuffer;
+    if (numInputs)
+      emptyBuffer = LLVM::ZeroOp::create(builder, loc, storageType);
 
     for (auto i : llvm::seq<size_t>(0, numInputs)) {
       (void)i;
-      Value bufferPtr = LLVM::AllocaOp::create(builder, loc, ptrType, i8Type,
-                                               tensorBufferSize, 0);
+      Value bufferPtr =
+          LLVM::AllocaOp::create(builder, loc, ptrType, storageType, c1_i64, 8);
+      // Input preparation can fail before populating this or later buffers.
+      LLVM::StoreOp::create(builder, loc, emptyBuffer, bufferPtr);
       inputBuffers.push_back(bufferPtr);
     }
 
     Block *errorCleanupBlock = funcOp.addBlock();
+    Block *drainOnErrorBlock = funcOp.addBlock();
 
     for (auto i : llvm::seq<size_t>(0, numInputs)) {
       Value bufferPtr = inputBuffers[i];
@@ -870,7 +1052,7 @@ private:
       emitErrorCheckedCall(
           builder, loc, prepareInputFunc,
           ValueRange{state, inputsSpanPtr, indexVal, rankVal, bufferPtr},
-          errorCodePtr, errorCleanupBlock, funcOp);
+          errorCodePtr, drainOnErrorBlock, funcOp);
     }
 
     // Build memref structs for @main call
@@ -907,7 +1089,7 @@ private:
 
     // Reset kernel-side runtime error flag before graph execution.
     emitErrorCheckedCall(builder, loc, resetErrorFlagFunc, ValueRange{state},
-                         errorCodePtr, errorCleanupBlock, funcOp);
+                         errorCodePtr, drainOnErrorBlock, funcOp);
 
     // Call @main_graph with arrays of pointers
     Block *mainSuccessBlock;
@@ -924,7 +1106,7 @@ private:
       // there is no outputs arg.
       SmallVector<Value> mainArgs = {state, inputMemrefArray};
       emitErrorCheckedCall(builder, loc, mainFunc, mainArgs, errorCodePtr,
-                           errorCleanupBlock, funcOp);
+                           drainOnErrorBlock, funcOp);
       LLVM::BrOp::create(builder, loc, mainSuccessBlock);
     }
 
@@ -948,6 +1130,12 @@ private:
     }
 
     LLVM::ReturnOp::create(builder, loc, c0_i32);
+
+    // Admission or graph failure may leave uploads or kernels in flight.
+    // Keep the original error code, even if draining also reports an error.
+    builder.setInsertionPointToStart(drainOnErrorBlock);
+    LLVM::CallOp::create(builder, loc, streamSyncFunc, ValueRange{state});
+    LLVM::BrOp::create(builder, loc, errorCleanupBlock);
 
     // Error cleanup block
     builder.setInsertionPointToStart(errorCleanupBlock);

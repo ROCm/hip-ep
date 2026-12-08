@@ -669,7 +669,7 @@ int wrap_gemm(RuntimeState *state, int op_state_slot, const void *A,
       },
       state);
   if (!state || !A || !B || !output) {
-    fprintf(stderr, "wrap_gemm: invalid arguments\n");
+    fprintf(stderr, "error: wrap_gemm: invalid arguments\n");
     return -1;
   }
 
@@ -679,13 +679,14 @@ int wrap_gemm(RuntimeState *state, int op_state_slot, const void *A,
       static_cast<hipStream_t>(hipdnn_ep_state_get_stream(state));
 
   if (!handle || !stream) {
-    fprintf(stderr, "wrap_gemm: null handle or stream\n");
+    fprintf(stderr, "error: wrap_gemm: null handle or stream\n");
     return -1;
   }
 
   GemmState *gs = GemmState::get_op_state(state, op_state_slot);
   if (!gs || !gs->table) {
-    fprintf(stderr, "wrap_gemm: missing op-state for slot %d\n", op_state_slot);
+    fprintf(stderr, "error: wrap_gemm: missing op-state for slot %d\n",
+            op_state_slot);
     return -1;
   }
   GemmAlgoTable &table = *gs->table;
@@ -694,7 +695,7 @@ int wrap_gemm(RuntimeState *state, int op_state_slot, const void *A,
   hipblasComputeType_t computeType;
   hipDataType scaleType;
   if (!resolveGemmTypes(typeCode, dataType, computeType, scaleType)) {
-    fprintf(stderr, "wrap_gemm: unsupported typeCode %lld\n",
+    fprintf(stderr, "error: wrap_gemm: unsupported typeCode %lld\n",
             (long long)typeCode);
     return -1;
   }

@@ -21,9 +21,8 @@
 #include <initializer_list>
 #include <limits>
 
-// A failed call's status is also left in the state's error flag: generated
-// graphs do not read a wrapper's return value, and inference_compute returns
-// the flag (hipdnn_ep_state_set_error_flag).
+// A failed call's status is also left in the state's error flag
+// (hipdnn_ep_state_set_error_flag) for compatibility with older artifacts.
 static int flagFailure(RuntimeState *state, int status) {
   if (status != 0)
     hipdnn_ep_state_set_error_flag(state, status);
@@ -127,25 +126,26 @@ int wrap_quantize_q8_1(RuntimeState *state, const float *activation,
                        int64_t batchCount) {
   return flagFailure(state, [&]() -> int {
     if (!state || !activation || !quantizedActivation) {
-      std::fprintf(stderr, "wrap_quantize_q8_1: null required argument\n");
+      std::fprintf(stderr,
+                   "error: wrap_quantize_q8_1: null required argument\n");
       return -1;
     }
     if (!hasPositiveRows(M, batchCount) || K <= 0 ||
         K % HIP_Q8_1_BLOCK_ELEMENTS != 0) {
       std::fprintf(stderr,
-                   "wrap_quantize_q8_1: dimensions must be positive and "
+                   "error: wrap_quantize_q8_1: dimensions must be positive and "
                    "K must be divisible by 32\n");
       return -1;
     }
     if (!hipdnn_ep::kquant::hasQ8Alignment(quantizedActivation)) {
       std::fprintf(stderr,
-                   "wrap_quantize_q8_1: output has invalid alignment\n");
+                   "error: wrap_quantize_q8_1: output has invalid alignment\n");
       return -1;
     }
 
     void *stream = hipdnn_ep_state_get_stream(state);
     if (!stream) {
-      std::fprintf(stderr, "wrap_quantize_q8_1: null HIP stream\n");
+      std::fprintf(stderr, "error: wrap_quantize_q8_1: null HIP stream\n");
       return -1;
     }
     return hip_quantize_q8_1(stream, activation, quantizedActivation, M, K,
@@ -164,12 +164,13 @@ int wrap_skip_rms_norm_q8_1(RuntimeState *state, const float *lhs,
                             int64_t quantizedDim2, int64_t K, float epsilon) {
   return flagFailure(state, [&]() -> int {
     if (!state || !lhs || !rhs || !scale || !residual || !quantizedActivation) {
-      std::fprintf(stderr, "wrap_skip_rms_norm_q8_1: null required argument\n");
+      std::fprintf(stderr,
+                   "error: wrap_skip_rms_norm_q8_1: null required argument\n");
       return -1;
     }
     if (scaleElements != K || !std::isfinite(epsilon) || epsilon < 0.0f) {
       std::fprintf(stderr,
-                   "wrap_skip_rms_norm_q8_1: inconsistent dimensions or "
+                   "error: wrap_skip_rms_norm_q8_1: inconsistent dimensions or "
                    "invalid epsilon\n");
       return -1;
     }
@@ -178,27 +179,30 @@ int wrap_skip_rms_norm_q8_1(RuntimeState *state, const float *lhs,
             {lhsDim0, lhsDim1, lhsDim2}, {rhsDim0, rhsDim1, rhsDim2},
             {residualDim0, residualDim1, residualDim2},
             {quantizedDim0, quantizedDim1, quantizedDim2}, K, layout)) {
-      std::fprintf(stderr, "wrap_skip_rms_norm_q8_1: mismatched or overflowing "
-                           "tensor dimensions\n");
+      std::fprintf(stderr,
+                   "error: wrap_skip_rms_norm_q8_1: mismatched or overflowing "
+                   "tensor dimensions\n");
       return -1;
     }
     if (reinterpret_cast<uintptr_t>(quantizedActivation) %
             HIP_Q8_1_BLOCK_ALIGNMENT !=
         0) {
-      std::fprintf(stderr,
-                   "wrap_skip_rms_norm_q8_1: output has invalid alignment\n");
+      std::fprintf(
+          stderr,
+          "error: wrap_skip_rms_norm_q8_1: output has invalid alignment\n");
       return -1;
     }
     if (!hipdnn_ep::kquant::hasDisjointAddRmsNormQ8Outputs(
             lhs, rhs, scale, residual, quantizedActivation, layout)) {
-      std::fprintf(stderr, "wrap_skip_rms_norm_q8_1: output buffers must not "
-                           "overlap inputs or each other\n");
+      std::fprintf(stderr,
+                   "error: wrap_skip_rms_norm_q8_1: output buffers must not "
+                   "overlap inputs or each other\n");
       return -1;
     }
 
     void *stream = hipdnn_ep_state_get_stream(state);
     if (!stream) {
-      std::fprintf(stderr, "wrap_skip_rms_norm_q8_1: null HIP stream\n");
+      std::fprintf(stderr, "error: wrap_skip_rms_norm_q8_1: null HIP stream\n");
       return -1;
     }
     return hip_skip_rms_norm_q8_1(stream, lhs, rhs, scale, residual,
@@ -214,30 +218,32 @@ int wrap_kquant_matmul_q8_1(RuntimeState *state,
                             int64_t formatId) {
   return flagFailure(state, [&]() -> int {
     if (!state || !quantizedActivation || !packedWeights || !output) {
-      std::fprintf(stderr, "wrap_kquant_matmul_q8_1: null required argument\n");
+      std::fprintf(stderr,
+                   "error: wrap_kquant_matmul_q8_1: null required argument\n");
       return -1;
     }
     int64_t blockElements = 0;
     if (!hasPositiveRows(M, batchCount) || N <= 0 || K <= 0 ||
         !hipdnn_ep::kquant::getKQuantBlockElements(formatId, blockElements) ||
         K % blockElements != 0) {
-      std::fprintf(stderr,
-                   "wrap_kquant_matmul_q8_1: dimensions must be positive "
-                   "and K must be divisible by the selected format's block "
-                   "size\n");
+      std::fprintf(
+          stderr, "error: wrap_kquant_matmul_q8_1: dimensions must be positive "
+                  "and K must be divisible by the selected format's block "
+                  "size\n");
       return -1;
     }
     const int mappedFormat = kernelFormat(formatId);
     if (mappedFormat < 0) {
-      std::fprintf(stderr,
-                   "wrap_kquant_matmul_q8_1: unsupported format_id=%lld\n",
-                   static_cast<long long>(formatId));
+      std::fprintf(
+          stderr,
+          "error: wrap_kquant_matmul_q8_1: unsupported format_id=%lld\n",
+          static_cast<long long>(formatId));
       return -1;
     }
 
     void *stream = hipdnn_ep_state_get_stream(state);
     if (!stream) {
-      std::fprintf(stderr, "wrap_kquant_matmul_q8_1: null HIP stream\n");
+      std::fprintf(stderr, "error: wrap_kquant_matmul_q8_1: null HIP stream\n");
       return -1;
     }
     if (hip_kquant_mmq_is_supported(M, N, K, batchCount, mappedFormat)) {
@@ -248,7 +254,7 @@ int wrap_kquant_matmul_q8_1(RuntimeState *state,
       if (!getMatmulBufferBytes(M, N, K, batchCount, formatId, q8Bytes,
                                 packedWeightBytes, outputBytes) ||
           !getMmqWorkspaceBytes(q8Bytes, mmqWorkspaceBytes)) {
-        std::fprintf(stderr, "wrap_kquant_matmul_q8_1: buffer size "
+        std::fprintf(stderr, "error: wrap_kquant_matmul_q8_1: buffer size "
                              "overflow\n");
         return -1;
       }
@@ -277,22 +283,25 @@ int wrap_kquant_swiglu_q8_1(RuntimeState *state,
   return flagFailure(state, [&]() -> int {
     if (!state || !quantizedActivation || !gateWeights || !upWeights ||
         !output) {
-      std::fprintf(stderr, "wrap_kquant_swiglu_q8_1: null required argument\n");
+      std::fprintf(stderr,
+                   "error: wrap_kquant_swiglu_q8_1: null required argument\n");
       return -1;
     }
     if (activation != HIP_KQUANT_GLU_SILU &&
         activation != HIP_KQUANT_GLU_GELU_TANH) {
-      std::fprintf(stderr, "wrap_kquant_swiglu_q8_1: unknown activation %lld\n",
+      std::fprintf(stderr,
+                   "error: wrap_kquant_swiglu_q8_1: unknown activation %lld\n",
                    static_cast<long long>(activation));
       return -1;
     }
     if (!hipdnn_ep::kquant::isKQuantSwiGluFormatPair(gateFormatId,
                                                      upFormatId)) {
-      std::fprintf(stderr,
-                   "wrap_kquant_swiglu_q8_1: no fused kernel for formats "
-                   "%lld and %lld\n",
-                   static_cast<long long>(gateFormatId),
-                   static_cast<long long>(upFormatId));
+      std::fprintf(
+          stderr,
+          "error: wrap_kquant_swiglu_q8_1: no fused kernel for formats "
+          "%lld and %lld\n",
+          static_cast<long long>(gateFormatId),
+          static_cast<long long>(upFormatId));
       return -1;
     }
     hipdnn_ep::kquant::KQuantSwiGluQ8Layout layout{};
@@ -300,8 +309,9 @@ int wrap_kquant_swiglu_q8_1(RuntimeState *state,
             {q8Dim0, q8Dim1, q8Dim2}, gateWeightBytes, upWeightBytes,
             {outputDim0, outputDim1, outputDim2}, K, N, gateFormatId,
             upFormatId, layout)) {
-      std::fprintf(stderr, "wrap_kquant_swiglu_q8_1: invalid or overflowing "
-                           "shape, format, or packed byte count\n");
+      std::fprintf(stderr,
+                   "error: wrap_kquant_swiglu_q8_1: invalid or overflowing "
+                   "shape, format, or packed byte count\n");
       return -1;
     }
     if (!hipdnn_ep::kquant::hasQ8Alignment(quantizedActivation) ||
@@ -310,14 +320,14 @@ int wrap_kquant_swiglu_q8_1(RuntimeState *state,
         !hipdnn_ep::kquant::hasKQuantWeightAlignment(upWeights, upFormatId) ||
         !hipdnn_ep::kquant::hasF32Alignment(output)) {
       std::fprintf(stderr,
-                   "wrap_kquant_swiglu_q8_1: invalid input alignment\n");
+                   "error: wrap_kquant_swiglu_q8_1: invalid input alignment\n");
       return -1;
     }
     if (!hipdnn_ep::kquant::hasDisjointKQuantSwiGluQ8Output(
             quantizedActivation, gateWeights, upWeights, output,
             /*scratch=*/nullptr, layout)) {
-      std::fprintf(stderr,
-                   "wrap_kquant_swiglu_q8_1: output overlaps an input\n");
+      std::fprintf(
+          stderr, "error: wrap_kquant_swiglu_q8_1: output overlaps an input\n");
       return -1;
     }
 
@@ -328,7 +338,7 @@ int wrap_kquant_swiglu_q8_1(RuntimeState *state,
       if (hipdnn_ep_state_ensure_matmul_dp4a_scratch(state, scratchBytes) !=
           0) {
         std::fprintf(stderr,
-                     "wrap_kquant_swiglu_q8_1: cannot allocate fallback "
+                     "error: wrap_kquant_swiglu_q8_1: cannot allocate fallback "
                      "scratch\n");
         return -1;
       }
@@ -337,15 +347,16 @@ int wrap_kquant_swiglu_q8_1(RuntimeState *state,
           !hipdnn_ep::kquant::hasDisjointKQuantSwiGluQ8Output(
               quantizedActivation, gateWeights, upWeights, output, scratch,
               layout)) {
-        std::fprintf(stderr, "wrap_kquant_swiglu_q8_1: invalid or overlapping "
-                             "fallback scratch\n");
+        std::fprintf(stderr,
+                     "error: wrap_kquant_swiglu_q8_1: invalid or overlapping "
+                     "fallback scratch\n");
         return -1;
       }
     }
 
     void *stream = hipdnn_ep_state_get_stream(state);
     if (!stream) {
-      std::fprintf(stderr, "wrap_kquant_swiglu_q8_1: null HIP stream\n");
+      std::fprintf(stderr, "error: wrap_kquant_swiglu_q8_1: null HIP stream\n");
       return -1;
     }
     const int mappedGateFormat = kernelFormat(gateFormatId);
@@ -355,8 +366,9 @@ int wrap_kquant_swiglu_q8_1(RuntimeState *state,
                                     mappedGateFormat)) {
       size_t mmqWorkspaceBytes = 0;
       if (!getMmqWorkspaceBytes(layout.q8Bytes, mmqWorkspaceBytes)) {
-        std::fprintf(stderr, "wrap_kquant_swiglu_q8_1: MMQ workspace size "
-                             "overflow\n");
+        std::fprintf(stderr,
+                     "error: wrap_kquant_swiglu_q8_1: MMQ workspace size "
+                     "overflow\n");
         return -1;
       }
       void *mmqWorkspace = getMmqWorkspace(
@@ -405,7 +417,8 @@ int wrap_kquant_matmul(RuntimeState *state, const float *activation,
                        int64_t formatId) {
   return flagFailure(state, [&]() -> int {
     if (!state || !activation || !packedWeights || !output) {
-      std::fprintf(stderr, "wrap_kquant_matmul: null required argument\n");
+      std::fprintf(stderr,
+                   "error: wrap_kquant_matmul: null required argument\n");
       return -1;
     }
     int64_t blockElements = 0;
@@ -413,20 +426,21 @@ int wrap_kquant_matmul(RuntimeState *state, const float *activation,
         !hipdnn_ep::kquant::getKQuantBlockElements(formatId, blockElements) ||
         K % blockElements != 0) {
       std::fprintf(stderr,
-                   "wrap_kquant_matmul: dimensions must be positive and "
+                   "error: wrap_kquant_matmul: dimensions must be positive and "
                    "K must be divisible by the selected format's block size\n");
       return -1;
     }
     const int mappedFormat = kernelFormat(formatId);
     if (mappedFormat < 0) {
-      std::fprintf(stderr, "wrap_kquant_matmul: unsupported format_id=%lld\n",
+      std::fprintf(stderr,
+                   "error: wrap_kquant_matmul: unsupported format_id=%lld\n",
                    static_cast<long long>(formatId));
       return -1;
     }
 
     void *stream = hipdnn_ep_state_get_stream(state);
     if (!stream) {
-      std::fprintf(stderr, "wrap_kquant_matmul: null HIP stream\n");
+      std::fprintf(stderr, "error: wrap_kquant_matmul: null HIP stream\n");
       return -1;
     }
     void *q8Scratch = nullptr;
@@ -435,7 +449,8 @@ int wrap_kquant_matmul(RuntimeState *state, const float *activation,
     size_t outputBytes = 0;
     if (!getMatmulBufferBytes(M, N, K, batchCount, formatId, q8DataBytes,
                               packedWeightBytes, outputBytes)) {
-      std::fprintf(stderr, "wrap_kquant_matmul: Q8_1 scratch size overflow\n");
+      std::fprintf(stderr,
+                   "error: wrap_kquant_matmul: Q8_1 scratch size overflow\n");
       return -1;
     }
     bool useMmq =
@@ -455,7 +470,7 @@ int wrap_kquant_matmul(RuntimeState *state, const float *activation,
     size_t q8ScratchBytes = q8DataBytes;
     if (useMmq && !mmqFromQ8) {
       if (!getMmqWorkspaceBytes(q8DataBytes, q8ScratchBytes)) {
-        std::fprintf(stderr, "wrap_kquant_matmul: MMQ scratch size "
+        std::fprintf(stderr, "error: wrap_kquant_matmul: MMQ scratch size "
                              "overflow\n");
         return -1;
       }
@@ -466,8 +481,9 @@ int wrap_kquant_matmul(RuntimeState *state, const float *activation,
         0) {
       if (!useMmq || q8ScratchBytes == q8DataBytes ||
           hipdnn_ep_state_ensure_matmul_dp4a_scratch(state, q8DataBytes) != 0) {
-        std::fprintf(stderr,
-                     "wrap_kquant_matmul: cannot allocate Q8_1 scratch\n");
+        std::fprintf(
+            stderr,
+            "error: wrap_kquant_matmul: cannot allocate Q8_1 scratch\n");
         return -1;
       }
       useMmq = false;
@@ -475,20 +491,22 @@ int wrap_kquant_matmul(RuntimeState *state, const float *activation,
     }
     q8Scratch = hipdnn_ep_state_get_matmul_dp4a_scratch(state);
     if (!q8Scratch) {
-      std::fprintf(stderr,
-                   "wrap_kquant_matmul: allocated Q8_1 scratch is null\n");
+      std::fprintf(
+          stderr,
+          "error: wrap_kquant_matmul: allocated Q8_1 scratch is null\n");
       return -1;
     }
     if (reinterpret_cast<uintptr_t>(q8Scratch) % HIP_Q8_1_BLOCK_ALIGNMENT !=
         0) {
-      std::fprintf(stderr, "wrap_kquant_matmul: Q8_1 scratch has invalid "
-                           "alignment\n");
+      std::fprintf(stderr,
+                   "error: wrap_kquant_matmul: Q8_1 scratch has invalid "
+                   "alignment\n");
       return -1;
     }
     if (useMmq && mmqFromQ8) {
       size_t mmqWorkspaceBytes = 0;
       if (!getMmqWorkspaceBytes(q8DataBytes, mmqWorkspaceBytes)) {
-        std::fprintf(stderr, "wrap_kquant_matmul: MMQ workspace size "
+        std::fprintf(stderr, "error: wrap_kquant_matmul: MMQ workspace size "
                              "overflow\n");
         return -1;
       }
