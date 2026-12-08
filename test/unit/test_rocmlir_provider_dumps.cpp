@@ -19,6 +19,11 @@
 //     the earlier ones in place;
 //   - a dump that cannot be written is reported and does not fail the
 //     compile, and its number is not reused.
+//
+// HIPDNN_EP_ROCMLIR_PROBLEM_CACHE_RW needs a device to read or update its
+// file, so that is covered by test-nearest-conv-tune (the merge) and the
+// numeric tests. Here it is covered only for the no-device case: it is
+// ignored, with a message, when autotune is skipped.
 
 #include "compilation_options_generated.h"
 #include "hip/Compiler/CompilerDriver.h"
@@ -317,6 +322,27 @@ int main() {
   CompileResult after = compileOnce(scratch);
   check(after.ok && hipNumbers() == std::set<unsigned>{0, 2, 3, 6},
         "a dump after failed ones gets a number not used before");
+
+  // HIPDNN_EP_ROCMLIR_PROBLEM_CACHE_RW without a device: autotune is skipped,
+  // so the file is neither read nor created, the driver says so, and the
+  // compile succeeds. Its read and update paths need a device and are covered
+  // by test-nearest-conv-tune (the merge) and the numeric tests.
+  unsetEnv(kDumpVar);
+  const fs::path rwFile = root / "rw" / "cache.json";
+  setEnv("HIPDNN_EP_ROCMLIR_PROBLEM_CACHE_RW", rwFile.string());
+  CompileResult rw = compileOnce(scratch);
+  check(rw.ok && rw.outputWritten,
+        "problem cache rw, autotune skipped: the compile succeeds");
+  check(contains(rw.log, "HIPDNN_EP_ROCMLIR_PROBLEM_CACHE_RW ignored") &&
+            contains(rw.log, rwFile.string()),
+        "problem cache rw, autotune skipped: the driver says the file is "
+        "ignored");
+  check(!fs::exists(rwFile) && !fs::exists(rwFile.parent_path()),
+        "problem cache rw, autotune skipped: nothing is created");
+  unsetEnv("HIPDNN_EP_ROCMLIR_PROBLEM_CACHE_RW");
+  CompileResult rwOff = compileOnce(scratch);
+  check(rwOff.ok && !contains(rwOff.log, "PROBLEM_CACHE_RW"),
+        "problem cache rw unset: the driver says nothing about it");
 
   unsetEnv(kDumpVar);
   unsetEnv("HIP_ROCMLIR_SKIP_BENCHMARKING");
