@@ -30,11 +30,15 @@
 
 #include "hip/Dialect/IR/HipDialect.h"
 
+#include "batch_norm_fusion.hpp"
+#include "fusion_utils.hpp"
 #include "gelu_fusion.hpp"
 #include "linear_attention_group_fold.hpp"
+#include "matmul_nbits_group.hpp"
 #include "patch_embed_conv_to_gemm.hpp"
 #include "scaled_masked_softmax_fusion.hpp"
 #include "swiglu_fusion.hpp"
+#include "transpose_removal/transpose_removal.hpp"
 
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/PDL/IR/PDL.h"
@@ -667,30 +671,16 @@ createRequantizedLayoutOp(mlir::PatternRewriter &rewriter,
   auto resultType =
       mlir::cast<mlir::RankedTensorType>(q->getResult(0).getType());
 
+  mlir::Value newInit;
+  if (auto dps = mlir::dyn_cast<mlir::DestinationStyleOpInterface>(layout))
+    newInit = buildInitValue(rewriter, resultType, dps.getDpsInits()[0]);
+
   // The dequantized float is the only operand whose meaning changes. Whatever
   // else the op carries describes the layout -- a permutation, a reassociation,
   // an output extent -- and the rewrite moves the same elements, so all of it
   // carries over untouched.
-  llvm::SmallVector<mlir::Value> operands(layout->getOperands());
-  for (mlir::Value &operand : operands)
-    if (operand == dq.getResult(0))
-      operand = dq.getInput();
-
-  // Done after the substitution above rather than folded into it: the init is
-  // never the dequantized value, so the two never touch the same operand.
-  if (auto dps = mlir::dyn_cast<mlir::DestinationStyleOpInterface>(layout)) {
-    mlir::OpOperand &init = dps.getDpsInitsMutable()[0];
-    operands[init.getOperandNumber()] =
-        buildInitValue(rewriter, resultType, init.get());
-  }
-
-  // Built generically because the mechanism is not tied to one op: the name,
-  // the attributes and the layout operands are all taken from the matched op.
-  mlir::OperationState state(layout->getLoc(), layout->getName());
-  state.addOperands(operands);
-  state.addTypes(resultType);
-  state.addAttributes(layout->getAttrs());
-  results.push_back(rewriter.create(state)->getResult(0));
+  results.push_back(rebuildOnInputValue(rewriter, layout, dq.getResult(0),
+                                        dq.getInput(), newInit, resultType));
   return mlir::success();
 }
 
@@ -844,6 +834,8 @@ inline void registerNativeHelpers(mlir::PDLPatternModule &pdlPatterns) {
                                          canRequantizeLayoutOp);
   pdlPatterns.registerRewriteFunction("CreateRequantizedLayoutOp",
                                       createRequantizedLayoutOp);
+
+  registerTransposeRemovalHelpers(pdlPatterns);
 }
 
 /// Benefit of the native patterns added alongside the PDLL ones.
@@ -856,6 +848,8 @@ inline void registerNativeHelpers(mlir::PDLPatternModule &pdlPatterns) {
 /// declines -- which is the whole reason QConvFusion roots at `hip.conv`
 /// rather than at the `hip.quantize_linear` it replaces.
 constexpr unsigned kPatchEmbedConvToGemmBenefit = 5;
+/// No other pattern roots at `hip.matmul_nbits`.
+constexpr unsigned kMatMulNBitsGroupBenefit = 1;
 
 /// The SwiGLU and GELU fusions are rooted at `hip.mul` but match disjoint
 /// chains (a sigmoid gate, a tanh or erf activation), so their benefits are
@@ -863,6 +857,10 @@ constexpr unsigned kPatchEmbedConvToGemmBenefit = 5;
 /// it roots at the `hip.quantize_linear` that consumes it.
 constexpr unsigned kSwigluFusionBenefit = 2;
 constexpr unsigned kGeluFusionBenefit = 2;
+
+/// Rooted at the last op of the chain: the bias add, else the last multiply or
+/// divide.
+constexpr unsigned kBatchNormFusionBenefit = 2;
 
 /// The only pattern rooted at `hip.linear_attention`.
 constexpr unsigned kLinearAttentionGroupFoldBenefit = 1;
@@ -883,9 +881,13 @@ inline mlir::LogicalResult run(mlir::ModuleOp module,
   // add c++ patterns here
   populatePatchEmbedConvToGemmPattern(
       patterns, mlir::PatternBenefit(kPatchEmbedConvToGemmBenefit));
+  populateMatMulNBitsGroupPattern(
+      patterns, mlir::PatternBenefit(kMatMulNBitsGroupBenefit));
   populateSwigluFusionPattern(patterns,
                               mlir::PatternBenefit(kSwigluFusionBenefit));
   populateGeluFusionPattern(patterns, mlir::PatternBenefit(kGeluFusionBenefit));
+  populateBatchNormFusionPattern(patterns,
+                                 mlir::PatternBenefit(kBatchNormFusionBenefit));
   populateLinearAttentionGroupFoldPattern(
       patterns, mlir::PatternBenefit(kLinearAttentionGroupFoldBenefit));
   populateScaledMaskedSoftmaxFusionPattern(

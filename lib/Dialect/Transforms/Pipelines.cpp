@@ -7,6 +7,9 @@
 #include "hip/Compiler/PluginRegistry.h"
 #include "hip/Conversion/OnnxToHip/Passes.h"
 #include "hip/Conversion/OnnxToHipDNN/Passes.h"
+#ifdef HIPDNN_EP_BUILD_GGML
+#include "hip/Conversion/GgmlToHip/Passes.h"
+#endif
 #include "hip/Dialect/IR/HipDialect.h"
 #include "hip/Dialect/Transforms/Passes.h"
 #include "hip/debug_log.h"
@@ -143,6 +146,11 @@ void mlir::hip::buildOnnxToHipPipelineTail(
 
   // 1b*. HIP-to-HIP pattern rewriting, Such as Q/DQ fusion
   pm.addPass(mlir::hip::createHipFusionTransformPass());
+
+  // Fold the hip.batch_norm ops that hip-fusion-transform recovered from
+  // elementwise chains. It must precede externalization, which turns the
+  // inline and file-backed parameters it reads into memory-backed ones.
+  pm.addNestedPass<func::FuncOp>(mlir::hip::createFoldBatchNormPass());
 
   // Apply constant storage policy only after HIP shape inference has consumed
   // every inspectable dense carrier payload. This keeps compile-time shape
@@ -380,6 +388,16 @@ void mlir::hip::buildOnnxToHipPipelineTail(
   pm.addPass(createCanonicalizerPass());
 }
 
+#ifdef HIPDNN_EP_BUILD_GGML
+void mlir::hip::buildGgmlToHipPipeline(OpPassManager &pm,
+                                       const OnnxToHipPipelineOptions &options,
+                                       morphizen::FileSystem *fs) {
+  pm.addPass(createHipAddContextArgPass());
+  pm.addPass(createConvertGgmlToHipPass());
+  buildOnnxToHipPipelineTail(pm, options, fs);
+}
+#endif
+
 void mlir::hip::buildOnnxToHipPipelineHead(OpPassManager &pm,
                                            hipdnnHandle_t handle,
                                            CompiledGraphMap output_graphs) {
@@ -452,6 +470,14 @@ void mlir::hip::buildOnnxToHipPipelineHead(OpPassManager &pm,
   // shared with the rocMLIR flow, so it runs before any conv rewrite or kernel
   // outlining there.
   pm.addNestedPass<func::FuncOp>(createFoldBatchNormPass());
+  // Fold primitive LayerNorm chains here too: in the tail, the rocMLIR flow
+  // has already outlined their elementwise ops into kernels.
+  pm.addNestedPass<func::FuncOp>(createFoldLayerNormPass());
+
+  // Concat lowering builds a channel stack with insert_slice. A transpose that
+  // reads such a stack composes with a view of its source. Runs in the same
+  // head, before any rocMLIR fusion sees the transpose.
+  pm.addNestedPass<func::FuncOp>(createFoldSliceStackTransposePass());
 
   // Plugin slot: AfterConvertOnnxToHip. The most common slot for
   // vendor lowerings of `onnx.Custom` ops or vendor-specific hip.*
@@ -579,6 +605,7 @@ void mlir::hip::addRocMlirFusionPasses(
   pm.addNestedPass<func::FuncOp>(createHoistPointwiseOverViewsPass());
   pm.addNestedPass<func::FuncOp>(createRocMlirPrepareQuantPass());
   pm.addNestedPass<func::FuncOp>(createFuseRocMlirElementwisePass());
+  pm.addNestedPass<func::FuncOp>(createRocMlirPreFusionPass());
   pm.addNestedPass<func::FuncOp>(createFuseRocMlirAnchorPass(fuseOptions));
   pm.addPass(func::createDuplicateFunctionEliminationPass());
   if (!reportPath.empty()) {
@@ -602,6 +629,15 @@ void mlir::hip::buildRocMlirFusionPipeline(
 }
 
 void mlir::hip::registerHipPipelines() {
+#ifdef HIPDNN_EP_BUILD_GGML
+  PassPipelineRegistration<OnnxToHipPipelineOptions>(
+      "ggml-to-hip-pipeline",
+      "Lower a ggml-dialect module to bufferized, pooled HIP memref IR",
+      [](OpPassManager &pm, const OnnxToHipPipelineOptions &opts) {
+        buildGgmlToHipPipeline(pm, opts);
+      });
+#endif
+
   PassPipelineRegistration<OnnxToHipPipelineOptions>(
       "onnx-to-hip-pipeline",
       "Lower ONNX IR to bufferized HIP memref IR with optional constant "

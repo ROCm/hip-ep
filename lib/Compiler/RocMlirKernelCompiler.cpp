@@ -41,7 +41,7 @@
 #include "llvm/ADT/StringSet.h"
 
 #ifdef HIPDNN_EP_LINK_HIP_HOST
-// Headers only -- see loadHipGetDeviceProperties below for why the HIP runtime
+// Headers only -- see loadHipRuntimeSymbol below for why the HIP runtime
 // is resolved at call time rather than linked. Reached through rocMLIR's
 // portable wrapper, not <hip/hip_runtime.h> directly: HIP's headers use
 // GCC/Clang attribute syntax unguarded, and the LLVM headers above define
@@ -67,7 +67,10 @@ extern "C" __declspec(dllimport) void *__stdcall GetProcAddress(void *,
 #endif
 #endif
 
+#include <map>
 #include <memory>
+#include <mutex>
+#include <optional>
 
 namespace mlir {
 namespace hip {
@@ -225,14 +228,12 @@ bool extractCompiledKernel(ModuleOp mod, CompiledKernel &out) {
 // compiles, and a load-time HIP import stops it starting where no driver is
 // installed. (hip-rocmlir-compiler links HIP itself for autotuning, by design.)
 using HipGetDevicePropsFn = hipError_t (*)(hipDeviceProp_t *, int);
+using HipGetDeviceFn = hipError_t (*)(int *);
 
 #define HIPDNN_STRINGIFY_(x) #x
 #define HIPDNN_STRINGIFY(x) HIPDNN_STRINGIFY_(x)
 
-HipGetDevicePropsFn loadHipGetDeviceProperties() {
-  // Stringified through the macro: the header #defines this to the versioned
-  // export (hipGetDevicePropertiesR0600), which is what the runtime exports.
-  static const char *kSymbol = HIPDNN_STRINGIFY(hipGetDeviceProperties);
+void *loadHipRuntimeSymbol(const char *symbol) {
 #ifdef _WIN32
   void *mod = GetModuleHandleA(HIPDNN_HIP_RUNTIME_LIB);
   if (!mod)
@@ -250,10 +251,49 @@ HipGetDevicePropsFn loadHipGetDeviceProperties() {
   if (!mod)
     return nullptr;
 #ifdef _WIN32
-  return reinterpret_cast<HipGetDevicePropsFn>(GetProcAddress(mod, kSymbol));
+  return GetProcAddress(mod, symbol);
 #else
-  return reinterpret_cast<HipGetDevicePropsFn>(dlsym(mod, kSymbol));
+  return dlsym(mod, symbol);
 #endif
+}
+
+// One query per device: the answer cannot change while the process runs, and
+// every compile asks (arch, CU count, artifact target).
+std::optional<RocMlirDevice> queryHipDevice() {
+  // Stringified through the macro: the header #defines this to the versioned
+  // export (hipGetDevicePropertiesR0600), which is what the runtime exports.
+  static auto getProps = reinterpret_cast<HipGetDevicePropsFn>(
+      loadHipRuntimeSymbol(HIPDNN_STRINGIFY(hipGetDeviceProperties)));
+  static auto getDevice =
+      reinterpret_cast<HipGetDeviceFn>(loadHipRuntimeSymbol("hipGetDevice"));
+  if (!getProps)
+    return std::nullopt;
+  // The calling thread's current device is the one the runtime dispatches to;
+  // device 0 when the runtime cannot say.
+  int device = 0;
+  if (!getDevice || getDevice(&device) != hipSuccess)
+    device = 0;
+
+  static std::mutex mutex;
+  static std::map<int, std::optional<RocMlirDevice>> cache;
+  std::lock_guard<std::mutex> lock(mutex);
+  auto [it, inserted] = cache.try_emplace(device);
+  if (!inserted)
+    return it->second;
+  hipDeviceProp_t prop{};
+  if (getProps(&prop, device) != hipSuccess)
+    return it->second;
+  RocMlirDevice found;
+  found.arch = prop.gcnArchName;
+  if (auto colon = found.arch.find(':'); colon != std::string::npos)
+    found.arch.resize(colon); // "gfx1100:xnack-" -> "gfx1100"
+  found.numCU = prop.multiProcessorCount > 0 ? prop.multiProcessorCount : 0;
+  found.l2CacheBytes = prop.l2CacheSize > 0 ? prop.l2CacheSize : 0;
+  // Empty gcnArchName has been seen on some Windows TheRock builds; without an
+  // arch the CU count cannot be attributed to a target either.
+  if (!found.arch.empty())
+    it->second = std::move(found);
+  return it->second;
 }
 #endif
 
@@ -349,21 +389,12 @@ bool hasRocMlirComputation(ModuleOp kernelModule) {
   return found.wasInterrupted();
 }
 
-// The arch of device 0 without target features, or "" when there is no HIP
-// runtime or device to ask.
-static std::string queryDeviceArch() {
+std::optional<RocMlirDevice> queryRocMlirDevice() {
 #if defined(HIPDNN_EP_LINK_HIP_HOST) && defined(HIPDNN_HIP_RUNTIME_LIB)
-  static HipGetDevicePropsFn getProps = loadHipGetDeviceProperties();
-  hipDeviceProp_t prop{};
-  if (getProps && getProps(&prop, 0) == hipSuccess) {
-    // Empty gcnArchName has been seen on some Windows TheRock builds.
-    std::string deviceArch = prop.gcnArchName;
-    if (auto colon = deviceArch.find(':'); colon != std::string::npos)
-      deviceArch.resize(colon); // "gfx1100:xnack-" -> "gfx1100"
-    return deviceArch;
-  }
+  return queryHipDevice();
+#else
+  return std::nullopt;
 #endif
-  return "";
 }
 
 std::string resolveRocMlirArch() {
@@ -379,8 +410,9 @@ std::string resolveRocMlirArch() {
   // image is available for execution on the device" at the first dispatch.
   // Mirrors LlvmIrJit::detectCustomKernelArch. A machine with no HIP runtime
   // (or no device) just falls through to the build's target below.
-  if (std::string deviceArch = queryDeviceArch(); !deviceArch.empty())
-    return deviceArch;
+  if (std::optional<RocMlirDevice> device = queryRocMlirDevice()) {
+    return device->arch;
+  }
 
   // Whatever this build was configured for (HIP_ARCHITECTURES), which at
   // least matches the kernels shipped beside it.
@@ -392,13 +424,8 @@ std::string resolveRocMlirArch() {
 }
 
 int64_t resolveRocMlirL2CacheBytes() {
-#if defined(HIPDNN_EP_LINK_HIP_HOST) && defined(HIPDNN_HIP_RUNTIME_LIB)
-  static HipGetDevicePropsFn getProps = loadHipGetDeviceProperties();
-  hipDeviceProp_t prop{};
-  if (getProps && getProps(&prop, 0) == hipSuccess && prop.l2CacheSize > 0)
-    return prop.l2CacheSize;
-#endif
-  return 0;
+  std::optional<RocMlirDevice> device = queryRocMlirDevice();
+  return device ? device->l2CacheBytes : 0;
 }
 
 int64_t resolveRocMlirAttentionF32MinScoreBytes(StringRef arch) {
@@ -413,10 +440,11 @@ int64_t resolveRocMlirAttentionF32MinScoreBytes(StringRef arch) {
                  << env << "' (expected a byte count)\n";
   }
   // Another chip's cache says nothing about the target's. Compare chips only:
-  // a ROCK_ARCH such as "gfx1100:xnack-" still targets device 0's gfx1100.
-  if (queryDeviceArch() != arch.split(':').first)
+  // a ROCK_ARCH such as "gfx1100:xnack-" still targets the device's gfx1100.
+  std::optional<RocMlirDevice> device = queryRocMlirDevice();
+  if (!device || device->arch != arch.split(':').first)
     return 0;
-  return resolveRocMlirL2CacheBytes();
+  return device->l2CacheBytes;
 }
 
 int64_t resolveRocMlirMhaPrefillMinScores() {
@@ -441,6 +469,23 @@ void setRocMlirAttentionOptions(FuseRocMlirAnchorPassOptions &options) {
   options.attention = !hip_env_is_on("HIPDNN_EP_ROCMLIR_NO_ATTENTION");
   options.attentionF32MinScoreBytes =
       resolveRocMlirAttentionF32MinScoreBytes(options.arch);
+}
+
+int64_t selectRocMlirNumCU(StringRef targetArch,
+                           const std::optional<RocMlirDevice> &device) {
+  if (!device || device->numCU <= 0)
+    return 0;
+  // Compare the processor only: ROCK_ARCH may carry target features.
+  StringRef target = targetArch.split(':').first;
+  return target == device->arch ? device->numCU : 0;
+}
+
+int64_t resolveRocMlirNumCU() {
+  return selectRocMlirNumCU(resolveRocMlirArch(), queryRocMlirDevice());
+}
+
+bool rocMlirSplitKTuningEnabled() {
+  return hip_env_is_on("HIPDNN_EP_ROCMLIR_SPLITK");
 }
 
 std::vector<std::string> getRocMlirGemmAccelTypes(MLIRContext &context,
@@ -484,8 +529,9 @@ OwningOpRef<ModuleOp> buildRocMlirTosaClone(ModuleOp module) {
   return tosaModule;
 }
 
-OwningOpRef<ModuleOp> takeRocMlirKernelsAsTosaModule(ModuleOp module,
-                                                     StringRef arch) {
+OwningOpRef<ModuleOp>
+takeRocMlirKernelsAsTosaModule(ModuleOp module, StringRef arch, int64_t numCU) {
+  const bool splitKTuning = rocMlirSplitKTuningEnabled();
   OpBuilder builder(module.getContext());
   OwningOpRef<ModuleOp> kernels = ModuleOp::create(builder.getUnknownLoc());
 
@@ -504,6 +550,16 @@ OwningOpRef<ModuleOp> takeRocMlirKernelsAsTosaModule(ModuleOp module,
     // chosen for a different chip than the backend emits code for.
     if (!arch.empty())
       func->setAttr("rock.arch", builder.getStringAttr(arch));
+    // The full and exhaustive spaces always contain the quick list (some of
+    // its entries are split-K), but rocMLIR adds split-K variants of the other
+    // tiles only with rock.enable_splitk_for_tuning, and only where the tile
+    // grid leaves rock.num_cu unbalanced (work imbalance >= 1.2). Without
+    // rock.num_cu rocMLIR assumes the arch minimum (2 on RDNA), where only
+    // grids of 1, 3 or 5 workgroups qualify.
+    if (numCU > 0)
+      func->setAttr("rock.num_cu", builder.getI64IntegerAttr(numCU));
+    if (splitKTuning)
+      func->setAttr("rock.enable_splitk_for_tuning", builder.getUnitAttr());
     func->remove();
     kernels->getBody()->push_back(func);
   }
@@ -715,7 +771,7 @@ compileAndEmbedRocMlirKernels(ModuleOp module,
   // dlopen boundary; it is built in-tree now, so the kernels can simply be
   // re-parented.
   OwningOpRef<ModuleOp> kernels =
-      takeRocMlirKernelsAsTosaModule(module, options.arch);
+      takeRocMlirKernelsAsTosaModule(module, options.arch, options.numCU);
   if (!kernels)
     return module.emitError() << "hip->tosa conversion failed";
 

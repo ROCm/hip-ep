@@ -198,6 +198,32 @@ def HoistPointwiseOverViewsPass
   let dependentDialects = ["mlir::tensor::TensorDialect"];
 }
 
+def RocMlirPreFusionPass
+    : Pass<"hip-rocmlir-pre-fusion", "mlir::func::FuncOp"> {
+  let summary = "Rewrite main_graph into forms the rocMLIR fusion can take";
+  let description = [{
+    Applies the pre-fusion patterns to the ops of the top-level block of
+    main_graph, the block that the anchor fusion plans, without folding. It
+    runs after hip-fuse-rocmlir-elementwise, so a pattern can see which
+    pointwise readers are grouped into hip.rocmlir_elementwise modules. The
+    patterns:
+
+    - A hip.gather of one constant in-range index on static floating-point
+      data becomes a tensor.extract_slice of the gathered axis, plus a
+      tensor.collapse_shape that drops the axis for a scalar index, when its
+      result has one reader that will likely run in a rocMLIR kernel: an
+      anchor, a module next to an anchor, a module that the anchor pass makes
+      into a kernel of its own (the test of its outlinesAlone), or a fusable
+      view whose result in turn has such a reader. A module
+      takes each input once, so one op inside it must read the input. The
+      fusion absorbs the view into that kernel, so the gather launch goes
+      away. A slice that a kernel reads through several readers, or that the
+      fusion declines, would become a copy for each HIP reader; a gather with
+      an identical sibling is skipped, since CSE would merge the two slices.
+  }];
+  let dependentDialects = ["mlir::tensor::TensorDialect"];
+}
+
 def RocMlirPrepareQuantPass
     : Pass<"hip-rocmlir-prepare-quant", "mlir::func::FuncOp"> {
   let summary = "Prepare the quantize trees of main_graph for rocMLIR kernels";
@@ -485,6 +511,53 @@ def FoldBatchNormPass
   }];
 }
 
+def FoldSliceStackTransposePass
+    : Pass<"hip-fold-slice-stack-transpose", "mlir::func::FuncOp"> {
+  let summary = "Express a concat of slices of one tensor as a transpose of a view of that tensor";
+  let description = [{
+    A stack built by a `tensor.insert_slice` chain, where every piece is a
+    unit-expanded chunk of one source tensor along one axis and the chunks tile
+    that axis in order, is a view of the source with the axis split into
+    `{count, chunk}`, permuted so the count sits at the stack dimension. The
+    stack is replaced by `expand_shape` of the source followed by a
+    `hip.transpose`. When the user is a `hip.transpose`, the transpose
+    canonicalization composes the two; for other users the new transpose
+    replaces the per-piece copies of the stack. The slices, expansions and
+    inserts are removed when unused.
+
+    The stack must have a single user, which must not be its destination
+    (outs). Stacks from several sources, unequal chunks, non-unit strides, and
+    dynamic shapes are left unchanged.
+  }];
+}
+
+def FoldLayerNormPass
+    : Pass<"hip-fold-layer-norm", "mlir::func::FuncOp"> {
+  let summary = "Fold primitive last-axis LayerNorm chains and residual adds into one norm op";
+  let description = [{
+    A LayerNorm written as primitive HIP ops (ReduceMean, Sub, a square,
+    ReduceMean, an epsilon Add, Sqrt or a reciprocal square root, and an
+    optional per-channel Mul and Add) over the last axis is replaced by one
+    hip.layer_norm with that epsilon, which accumulates in fp32. The square may
+    be hip.mul(d, d) or hip.pow {2}; the normalization hip.div by hip.sqrt or
+    hip.pow {0.5}, or hip.mul by hip.reciprocal(hip.sqrt), hip.div(1, sqrt) or
+    hip.pow {-0.5}. Without a per-channel scale the norm gets a scale of ones.
+    A same-shape hip.add that produces the norm input (a residual) folds with
+    it into hip.skip_layer_norm, which also writes the sum for later users.
+
+    Only f16 and f32 chains with a static last dimension and a scalar constant
+    epsilon fold; an intermediate with other users stays for them. It runs
+    in the shared ONNX->HIP head right after hip-fold-batchnorm, so any
+    frontend that emits these HIP ops gets the fold, and on the rocMLIR path
+    it runs before the fusion outlines the chain into elementwise kernels or
+    the residual add into the producing GEMM.
+  }];
+  let dependentDialects = [
+    "mlir::hip::HipDialect",
+    "mlir::arith::ArithDialect",
+    "mlir::tensor::TensorDialect"
+  ];
+}
 def ForwardConcatSlotsPass : Pass<"hip-forward-concat-slots", "mlir::func::FuncOp"> {
   let summary = "Write a packed concat slot in place and share it with its readers";
   let description = [{
@@ -533,6 +606,15 @@ def PromoteStridedHipOperandsPass
     // consumer is rewritten to read from %tmp instead of %strided
     memref.dealloc %tmp : memref<...identity-layout...>
     ```
+
+    `hip.reverse` is skipped: its lowering reads the input through the memref
+    descriptor, so promoting it would only add a copy.
+
+    `hip.concat` reads each input from an offset-aware pointer, so contiguous
+    views (identity strides with any offset) are not promoted. When promoting
+    its strided inputs would launch at least one copy per input, the concat
+    is instead rewritten to one `memref.copy` per input into a
+    `memref.subview` of its output slot.
 
     DPS-init operands are intentionally left untouched because promoting a
     write target requires copy-back and must preserve read-before-write
