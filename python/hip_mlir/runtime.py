@@ -78,9 +78,10 @@ class TensorInfo:
 
 
 def _tensor_infos(entries) -> tuple[TensorInfo, ...]:
+    # FlatBuffers packs an empty vector as absent: a 0-d tensor has no "shape".
     return tuple(
         TensorInfo(
-            tuple(None if extent < 0 else extent for extent in entry["shape"]),
+            tuple(None if extent < 0 else extent for extent in entry.get("shape", ())),
             entry["element_size"],
         )
         for entry in entries

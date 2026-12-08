@@ -18,7 +18,12 @@ import numpy as np
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "Inputs"))
 
-from hip_graphs import build_logical_not, build_mlp, mlp_reference  # noqa: E402
+from hip_graphs import (  # noqa: E402
+    build_logical_not,
+    build_mlp,
+    build_scale,
+    mlp_reference,
+)
 
 from hip_mlir import compiler, runtime  # noqa: E402
 from hip_mlir.ir import Context, Location  # noqa: E402
@@ -91,3 +96,17 @@ def testLogicalNot():
     (output,) = runtime.run(artifact, mask)
     # CHECK: [False, True, True, False, False, True] bool
     print(output.tolist(), output.dtype)
+
+
+# A 0-d input has an empty shape (its metadata entry has no "shape" at all).
+# CHECK-LABEL: TEST: testScalarInput
+@run
+def testScalarInput():
+    artifact = compiler.compile(build_scale(), os.path.join(OUTPUT_DIR, "scale.bc"))
+    model = runtime.Model(artifact)
+    # CHECK: inputs: [((4,), 4), ((), 4)]
+    print("inputs:", [(info.shape, info.element_size) for info in model.inputs])
+    x = np.arange(4, dtype=np.float32)
+    (output,) = model.run(x, np.array(2.5, np.float32))
+    # CHECK: [0.0, 2.5, 5.0, 7.5]
+    print(output.tolist())

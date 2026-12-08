@@ -24,6 +24,7 @@ from hip_mlir.dialects.hip import (
     ContextType,
     GeluOp,
     MatmulOp,
+    MulOp,
     NotOp,
     TransposeOp,
 )
@@ -33,6 +34,7 @@ from hip_mlir.ir import (
     DictAttr,
     InsertionPoint,
     Module,
+    RankedTensorType,
     ShapedType,
     StringAttr,
 )
@@ -113,4 +115,18 @@ def build_logical_not(count=6) -> Module:
 
     module = Module.create()
     _main_graph(module, [("mask", mask)], [mask], body)
+    return module
+
+
+def build_scale(count=4) -> Module:
+    """x * s for a vector x and a 0-d tensor s that hip.mul broadcasts."""
+    f32 = T.f32()
+    vector = T.tensor(count, f32)
+
+    def body(ctx, x, s):
+        return [MulOp(ctx, x, s, _empty((count,), f32), results=[vector]).result]
+
+    module = Module.create()
+    scalar = RankedTensorType.get([], f32)
+    _main_graph(module, [("x", vector), ("s", scalar)], [vector], body)
     return module
