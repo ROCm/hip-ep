@@ -630,6 +630,23 @@ void testDynamicSignature() {
   check(capture::dynamicSignature(attentionSplit(1, 256)) ==
             capture::dynamicSignature(attentionSplit(6, 256)),
         "a step of one token is one too (code of many runs it)");
+  // A top-k of a whole row and one of a part of a row are other code.
+  const auto topK = [](int64_t row, int64_t k) {
+    capture::SplitDescription d;
+    d.tensors.push_back(leafTensor({row, 3}));
+    d.tensors.push_back(nodeTensor("TOP_K", {0}, {k, 3}));
+    d.tensors.back().type = 26;
+    return d;
+  };
+  check(capture::dynamicSignature(topK(64, 64)) ==
+            capture::dynamicSignature(topK(100, 100)),
+        "top-k of whole rows of any length is one dynamic signature");
+  check(capture::dynamicSignature(topK(600, 512)) ==
+            capture::dynamicSignature(topK(800, 512)),
+        "so is top-k of a part of rows of any length");
+  check(capture::dynamicSignature(topK(64, 64)) !=
+            capture::dynamicSignature(topK(600, 512)),
+        "a whole row's top-k and a part's are two");
 }
 
 void testCompiledShapesFit() {
