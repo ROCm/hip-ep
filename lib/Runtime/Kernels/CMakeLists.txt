@@ -35,8 +35,11 @@ if(NOT HIP_ARCHITECTURES)
 endif()
 message(STATUS "[custom_kernels] Using HIP_ARCHITECTURES: ${HIP_ARCHITECTURES}")
 
-# XDNA2 NPU prefill offload (see Kernels/include/npu_kernels.h).
-option(HIPDNN_EP_ENABLE_NPU "Build the XDNA2 NPU offload host shim" OFF)
+# XDNA2 NPU prefill offload (see Kernels/include/npu_kernels.h). Default-on
+# demo posture: a plain build gets an enabled shim on XDNA hosts, resolving
+# XRT link/headers and the runtime_k artifacts from the vendored copies under
+# third_party/ unless overridden. Missing pieces degrade to stubs (warning).
+option(HIPDNN_EP_ENABLE_NPU "Build the XDNA2 NPU offload host shim" ON)
 set(HIPDNN_EP_XRT_SDK "" CACHE PATH
     "XRT SDK root (contains include/xrt and lib/xrt_coreutil.lib)")
 
@@ -285,19 +288,49 @@ list(APPEND _kernel_sources hip/npu_staging.hip hip/npu_host.hip)
 # would silently destroy the path passed on the command line.
 set(HIPDNN_EP_XRT_STAGE "" CACHE PATH "")
 # Directory holding the runtime_k xclbin + insts, baked into the shim so the
-# NPU offload self-enables (HIPDNN_EP_NPU_DIR env still overrides). Empty =>
-# the shim stays off unless the env var is set. Empty docstring on purpose.
+# NPU offload self-enables (HIPDNN_EP_NPU_DIR env still overrides). Empty
+# falls back to the vendored third_party/runtime_k. Empty docstring on purpose.
 set(HIPDNN_EP_NPU_DIR_DEFAULT "" CACHE PATH "")
-if(HIPDNN_EP_ENABLE_NPU)
-    if(NOT HIPDNN_EP_XRT_SDK)
-        message(FATAL_ERROR
-            "[custom_kernels] HIPDNN_EP_ENABLE_NPU requires HIPDNN_EP_XRT_SDK "
-            "to point at the XRT SDK root (include/xrt + lib/xrt_coreutil.lib).")
+set(_npu_enabled ${HIPDNN_EP_ENABLE_NPU})
+if(_npu_enabled)
+    # Default-on resolution order, no -D flags required: user SDK > vendored
+    # third_party/xrt (import lib + headers, Windows) / system libxrt_coreutil
+    # (Linux). Anything unresolvable warns and compiles stubs, so non-XDNA
+    # builders are unaffected by the ON default.
+    if(WIN32)
+        if(NOT HIPDNN_EP_XRT_SDK AND EXISTS ${CMAKE_SOURCE_DIR}/third_party/xrt/lib/xrt_coreutil.lib)
+            set(HIPDNN_EP_XRT_SDK ${CMAKE_SOURCE_DIR}/third_party/xrt)
+            message(STATUS "[custom_kernels] NPU: using vendored XRT import lib")
+        endif()
+        if(NOT HIPDNN_EP_XRT_SDK OR NOT EXISTS ${HIPDNN_EP_XRT_SDK}/lib/xrt_coreutil.lib)
+            message(WARNING
+                "[custom_kernels] NPU offload requested but no XRT import lib "
+                "found (set HIPDNN_EP_XRT_SDK or vendor third_party/xrt); "
+                "building stubs.")
+            set(_npu_enabled OFF)
+        endif()
+    else()
+        find_library(HIPDNN_EP_XRT_COREUTIL NAMES xrt_coreutil)
+        if(NOT HIPDNN_EP_XRT_COREUTIL)
+            message(WARNING
+                "[custom_kernels] NPU offload requested but libxrt_coreutil "
+                "not found; building stubs.")
+            set(_npu_enabled OFF)
+        endif()
     endif()
+endif()
+if(_npu_enabled)
     if(HIPDNN_EP_XRT_STAGE)
         set(HIPDNN_EP_XRT_INCLUDE ${HIPDNN_EP_XRT_STAGE})
-    else()
+    elseif(HIPDNN_EP_XRT_SDK AND EXISTS ${HIPDNN_EP_XRT_SDK}/include)
         set(HIPDNN_EP_XRT_INCLUDE ${HIPDNN_EP_XRT_SDK}/include)
+    else()
+        set(HIPDNN_EP_XRT_INCLUDE ${CMAKE_SOURCE_DIR}/third_party/xrt/include)
+    endif()
+    if(NOT HIPDNN_EP_NPU_DIR_DEFAULT AND EXISTS ${CMAKE_SOURCE_DIR}/third_party/runtime_k)
+        file(TO_CMAKE_PATH "${CMAKE_SOURCE_DIR}/third_party/runtime_k"
+            HIPDNN_EP_NPU_DIR_DEFAULT)
+        message(STATUS "[custom_kernels] NPU: using vendored runtime_k")
     endif()
 endif()
 
@@ -327,7 +360,7 @@ foreach(_arch IN LISTS HIP_ARCHITECTURES)
         list(APPEND _compile_options
             -DHIP_KQUANT_MMQ_DEVICE_ENABLED=${_kquant_mmq_device_enabled})
     endif()
-    if(HIPDNN_EP_ENABLE_NPU)
+    if(_npu_enabled)
         # _hip_compile_sources (Windows) builds .hip files from these options;
         # target_compile_definitions after hip_add_library would be ignored.
         # XRT headers need C++17 (std::any/std::string_view); the hip_utils
@@ -368,7 +401,7 @@ foreach(_arch IN LISTS HIP_ARCHITECTURES)
     if(NOT WIN32)
         target_compile_options(${_target} PRIVATE ${_compile_options})
     endif()
-    if(HIPDNN_EP_ENABLE_NPU)
+    if(_npu_enabled)
         target_include_directories(${_target} PRIVATE ${HIPDNN_EP_XRT_INCLUDE})
         target_compile_definitions(${_target} PRIVATE HIPDNN_EP_HAVE_XRT)
         if(WIN32)
