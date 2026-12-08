@@ -78,8 +78,8 @@ MXFP4) or dense F32/F16, F16 KV caches, and the operations
 packed, F32, F16 or BF16 weights; a packed weight of a matrix per head, a
 latent attention's, decoded each run for a dense batched product), `ROPE` (normal, NEOX and multi-section,
 with YaRN), `GLU` (SwiGLU, SWIGLU_OAI, GEGLU and GEGLU_ERF,
-of two operands or the halves of one), `GET_ROWS` (F32 or I32, or the rows
-of one packed table, decoded), `SET_ROWS` (F32 rows
+of two operands or the halves of one), `GET_ROWS` (F32 or I32, F16 by one
+vector of indices, or the rows of one packed table, decoded), `SET_ROWS` (F32 rows
 into an F16 cache, or an F32 state), `FLASH_ATTN_EXT` (masked, with or without attention sinks,
 head widths 40 to 128, 256 and, grouped, 512, and a latent attention's
 320-wide keys whose first 256 columns are its values, 32 query heads a key
@@ -91,8 +91,8 @@ pads the logits by a row) and `REPEAT`; and hybrid models' recurrent layers
 (Qwen3.5/3.6, Mamba-2): `SSM_CONV`, `GATED_DELTA_NET` (a gate per value head),
 `SSM_SCAN` (one decay a head, states of up to 256), `UNARY`
 (SiLU, sigmoid, softplus, exp, neg, tanh, abs, sign, ReLU, GELU, floor,
-ceil), `CONT`, `CPY`, `FILL`, `CONCAT` and `ARANGE`, their states updated in
-place; and `SQR`, `SQRT`, `LOG` and `POOL_1D` (windows that tile a row:
+ceil), `CONT`, `CPY`, `FILL` (F32 or F16), `CONCAT` and `ARANGE`, their
+states updated in place; and `SQR`, `SQRT`, `LOG` and `POOL_1D` (windows that tile a row:
 attention temperature tuning, a squared ReLU). Several sequences are
 taken over one KV cache (`-kvu`); a cache of a stream per sequence is refused.
 With them it takes DFlash speculative decoding (`--spec-type draft-dflash`):
@@ -101,7 +101,14 @@ into column ranges of one F32 state, and the draft's steps; multi-token
 prediction (`draft-mtp`, the target's own next-token layer); and DFlash2's
 (`draft-dflash2`), whose draft adds token-wise convolutions (`REPEAT`,
 left-padded views) and a selector over the top candidates (rows of packed
-selector embeddings, a batched product). Whatever it does not
+selector embeddings, a batched product). It takes Qwen3.8-Flash's
+hyper-connections and sparse attention too: `DSV4_HC_PRE` and `DSV4_HC_POST`
+(the streams mixed into a block's input and its output back into them, as
+`hip.hyper_connection_pre_mix` and `hip.hyper_connection_post_mix`),
+`LIGHTNING_INDEXER` (the indexer's scores: two products around a ReLU, plus the
+mask) and `TOP_K_MASK` (a mask that keeps the picked blocks' cells, a scatter
+of the picks into each row), with `TOP_K` of more than 32 a row (each row
+sorted whole) or as many as the row (each row's indices). Whatever it does not
 compile, ggml-hip runs (`HIPEP_BACKEND_OPS` narrows what it compiles, as a
 model it takes in part).
 
@@ -186,8 +193,8 @@ what it views, depth first), then the node -, and the library checks it;
    raw ones in one cache row) are written whole too: the rows' other columns
    read back (`ggml.get_rows` of the state's column ranges) and joined with the
    new ones. A view of a state's columns built before a write and read after it
-   reads what the state holds then, rebuilt from it. The state's last write
-   hands it on. A state leaves as all of it also where
+   reads what the state holds then, rebuilt from it. The
+   state's last write hands it on. A state leaves as all of it also where
    that write (`SET_ROWS`, `CPY`) wrote some of it: the code's output is the
    whole state, at the state's memory. The gated delta rule's kept states,
    copied into a recurrent state's slots (llama.cpp's speculative decoding

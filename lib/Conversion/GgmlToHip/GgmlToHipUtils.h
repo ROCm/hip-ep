@@ -676,6 +676,8 @@ void populateGgmlLayoutConversionPatterns(RewritePatternSet &patterns);
 void populateGgmlComputeConversionPatterns(RewritePatternSet &patterns);
 void populateGgmlMatmulConversionPatterns(RewritePatternSet &patterns);
 void populateGgmlRecurrentConversionPatterns(RewritePatternSet &patterns);
+void populateGgmlHyperConnectionConversionPatterns(RewritePatternSet &patterns);
+void populateGgmlSparseAttentionConversionPatterns(RewritePatternSet &patterns);
 
 /// A rank-1 i64 shape tensor of `dimensions`, static or not.
 inline Value shapeTensor(PatternRewriter &rewriter, Location loc,
