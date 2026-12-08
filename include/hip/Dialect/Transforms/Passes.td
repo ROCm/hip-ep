@@ -519,6 +519,11 @@ def DecomposeConvTransposePass
     convolution each, with the bias, and one strided `tensor.insert_slice`
     each, which bufferizes to a `memref.subview` plus a copy.
 
+    A rank-4 grouped transposed convolution becomes grouped residue
+    convolutions with the same `group` (depthwise ones when the group is the
+    channel count); the stacked filter keeps a group's residues together and
+    its result is viewed as [N, G, S0, S1, M/G, Ht0, Ht1].
+
     Rank-4 inputs must be statically shaped. A rank-3 input is expanded to
     rank 4 with a unit height so dynamic batch and width stay legal; the
     filter and residue geometry stay static. Grouped, dilated, and
