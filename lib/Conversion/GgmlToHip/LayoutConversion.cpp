@@ -982,9 +982,11 @@ static bool isSupportedCpyCast(Type source, Type destination) {
     return true;
   }
 
+  // (I64 to I32: a state write's row indices read back by GET_ROWS.)
   return (source.isF32() &&
           (destination.isF16() || destination.isInteger(32))) ||
-         (destination.isF32() && (source.isF16() || source.isInteger(32)));
+         (destination.isF32() && (source.isF16() || source.isInteger(32))) ||
+         (source.isInteger(64) && destination.isInteger(32));
 }
 
 static bool isStaticallyEmpty(RankedTensorType type) {

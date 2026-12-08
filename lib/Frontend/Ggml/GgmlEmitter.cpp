@@ -679,6 +679,63 @@ mlir::ModuleOp emitModule(mlir::MLIRContext &context,
     }
   }
 
+  // Rows written into some of a state's columns, the rest of each row kept
+  // (an indexer's pooled keys beside the raw ones in one cache row): the
+  // state is carried whole, so the write becomes one of whole rows - each
+  // row's kept columns read back (GET_ROWS of the state's column ranges),
+  // joined with the new ones in column order (CONCAT).
+  struct ColumnWrite {
+    int64_t storage = 0;
+    int64_t updates = 0;
+    int64_t indices = 0;
+    // The written columns: the first and how many.
+    int64_t first = 0;
+    int64_t width = 0;
+  };
+  std::unordered_map<int64_t, ColumnWrite> columnWrites;
+  for (const capture::Node &node : graph.nodes) {
+    if (node.operation != "SET_ROWS" || !node.writeSlot ||
+        mergedWrites.count(node.id) != 0)
+      continue;
+    const capture::Value &part = *valueDescriptors.at(node.id);
+    if (!mutableStorage.count(part.storageId) || writesNothing(part) ||
+        coversWholeStorage(part))
+      continue;
+    const capture::Value &storage = *valueDescriptors.at(part.storageId);
+    ColumnWrite write;
+    write.storage = part.storageId;
+    write.updates = write.indices = -1;
+    for (const capture::Operand &operand : node.operands) {
+      if (operand.slot == 0)
+        write.updates = operand.value;
+      if (operand.slot == 1)
+        write.indices = operand.value;
+    }
+    if (write.updates < 0 || write.indices < 0)
+      continue;
+    const capture::Value &updates = *valueDescriptors.at(write.updates);
+    const capture::Value &indices = *valueDescriptors.at(write.indices);
+    const int64_t element = storage.nb[0];
+    // A dense state of one plane of rows, the part its rows' columns, the
+    // updates one dense row an index of one vector.
+    bool fits = element > 0 && storage.ne[2] == 1 && storage.ne[3] == 1 &&
+                storage.nb[1] == storage.ne[0] * element &&
+                part.nb[0] == element && part.nb[1] == storage.nb[1] &&
+                part.ne[1] == storage.ne[1] && part.ne[2] == 1 &&
+                part.ne[3] == 1 && part.storageOffset % element == 0 &&
+                updates.ne[0] == part.ne[0] && updates.ne[2] == 1 &&
+                updates.ne[3] == 1 &&
+                updates.nb[1] == updates.ne[0] * updates.nb[0] &&
+                indices.ne[0] == updates.ne[1] && indices.ne[1] == 1 &&
+                indices.ne[2] == 1 && indices.ne[3] == 1;
+    write.first = fits ? part.storageOffset / element : 0;
+    write.width = part.ne[0];
+    fits = fits && write.first + write.width <= storage.ne[0] &&
+           write.first < storage.ne[0];
+    if (fits)
+      columnWrites.emplace(node.id, write);
+  }
+
   // The buffer a value occupies is the one its aliased operand occupies: a
   // view hands back its source's bytes and a write hands back its
   // destination's. Those edges are the module's operands, so the recorded
@@ -690,6 +747,9 @@ mlir::ModuleOp emitModule(mlir::MLIRContext &context,
   // write), numbered below every captured value, and the write each stands
   // for.
   int64_t nextMadeId = -1;
+  // Views of a state rebuilt from what it holds after a write: by the view,
+  // the state they were rebuilt from and the rebuilt view.
+  std::unordered_map<int64_t, std::pair<int64_t, int64_t>> rebuiltViews;
   std::unordered_map<int64_t, int64_t> stateOfWrite;
   const auto stateAfter = [&](int64_t writeId) {
     const auto found = stateOfWrite.find(writeId);
@@ -846,6 +906,111 @@ mlir::ModuleOp emitModule(mlir::MLIRContext &context,
       continue;
     }
 
+    if (const auto columns = columnWrites.find(outputId);
+        columns != columnWrites.end()) {
+      const ColumnWrite &write = columns->second;
+      const capture::Value &storage = *valueDescriptors.at(write.storage);
+      const capture::Value &updates = *valueDescriptors.at(write.updates);
+      // A value of its own bytes, dense, shaped like `like` otherwise.
+      const auto made = [&](const capture::Value &like, llvm::StringRef suffix,
+                            llvm::StringRef type, capture::Extents ne) {
+        capture::Value value = like;
+        value.id = nextMadeId--;
+        value.name = suffix.str() + "." + node.name;
+        value.ggmlType = type.str();
+        value.ne = ne;
+        value.nb[0] = type == "f16" ? 2 : type == "i64" ? 8 : 4;
+        for (int d = 1; d < 4; ++d)
+          value.nb[d] = value.nb[d - 1] * value.ne[d - 1];
+        value.byteCount = value.nb[3] * value.ne[3];
+        value.storageId = value.id;
+        value.storageOffset = 0;
+        storageRoots.emplace(value.id, value.id);
+        return value;
+      };
+      const auto emit =
+          [&](llvm::StringRef name, mlir::ValueRange operands,
+              const capture::Value &value,
+              llvm::ArrayRef<mlir::NamedAttribute> attributes) -> mlir::Value {
+        mlir::OperationState op(
+            mlir::NameLoc::get(builder.getStringAttr(value.name)),
+            mlir::OperationName(name, &context));
+        op.addOperands(operands);
+        op.addTypes(emittedTensorType(value));
+        op.addAttributes(attributes);
+        op.addAttribute("ggml.source_name", builder.getStringAttr(value.name));
+        mlir::Value created = builder.create(op)->getResult(0);
+        values.emplace(value.id, created);
+        return created;
+      };
+      const int64_t rows = updates.ne[1];
+      // GET_ROWS takes I32 indices, SET_ROWS I64 ones too.
+      mlir::Value rowIndices = values.at(write.indices);
+      if (const capture::Value &indices = *valueDescriptors.at(write.indices);
+          indices.ggmlType != "i32")
+        rowIndices = emit("ggml.cpy", {rowIndices},
+                          made(indices, "row_indices", "i32", indices.ne),
+                          {builder.getNamedAttr("implicit_destination",
+                                                builder.getBoolAttr(true))});
+      // Columns [first, first + width) of each indexed row of the state, as
+      // GET_ROWS hands them back (F32, but for an I32 state).
+      const auto keptColumns = [&](int64_t first, int64_t width,
+                                   llvm::StringRef suffix) -> mlir::Value {
+        capture::Value columnsView = storage;
+        columnsView.id = nextMadeId--;
+        columnsView.name = (suffix + "_view." + node.name).str();
+        columnsView.ne = {width, storage.ne[1], 1, 1};
+        columnsView.storageOffset = first * storage.nb[0];
+        columnsView.byteCount =
+            (storage.ne[1] - 1) * storage.nb[1] + width * storage.nb[0];
+        mlir::Value view =
+            emit("ggml.view", {values.at(currentState.at(write.storage))},
+                 columnsView, {});
+        storageRoots.emplace(columnsView.id, write.storage);
+        return emit("ggml.get_rows", {view, rowIndices},
+                    made(updates, suffix,
+                         storage.ggmlType == "i32" ? "i32" : "f32",
+                         {width, rows, 1, 1}),
+                    {});
+      };
+      mlir::Value joined = values.at(write.updates);
+      int64_t joinedWidth = write.width;
+      const auto join = [&](mlir::Value part, int64_t width, bool before) {
+        joinedWidth += width;
+        joined = emit(
+            "ggml.concat",
+            before ? mlir::ValueRange{part, joined}
+                   : mlir::ValueRange{joined, part},
+            made(updates, "joined_columns", updates.ggmlType,
+                 {joinedWidth, rows, 1, 1}),
+            {builder.getNamedAttr("dimension", builder.getI64IntegerAttr(0))});
+      };
+      if (write.first > 0)
+        join(keptColumns(0, write.first, "kept_before"), write.first,
+             /*before=*/true);
+      if (const int64_t after = storage.ne[0] - write.first - write.width;
+          after > 0)
+        join(keptColumns(write.first + write.width, after, "kept_after"), after,
+             /*before=*/false);
+      capture::Value written = storage;
+      written.id = nextMadeId--;
+      mlir::OperationState rowsWrite(
+          mlir::NameLoc::get(builder.getStringAttr(node.name)),
+          mlir::OperationName("ggml.set_rows", &context));
+      rowsWrite.addOperands({joined, values.at(write.indices),
+                             values.at(currentState.at(write.storage))});
+      rowsWrite.addTypes(emittedTensorType(storage));
+      rowsWrite.addAttribute("ggml.source_name",
+                             builder.getStringAttr(storage.name));
+      values.emplace(written.id, builder.create(rowsWrite)->getResult(0));
+      storageRoots.emplace(written.id, write.storage);
+      storageRoots.emplace(outputId, write.storage);
+      stateOfWrite.emplace(outputId, written.id);
+      currentState[write.storage] = written.id;
+      lastWrite[write.storage] = static_cast<int64_t>(executionIndex);
+      continue;
+    }
+
     // Rows written through a view of a whole state that arranges each of its
     // rows otherwise (llama.cpp's convolution states of several snapshots:
     // [columns, slot, channel] over rows of [channel, column]): the same
@@ -959,13 +1124,41 @@ mlir::ModuleOp emitModule(mlir::MLIRContext &context,
         operand.value = currentState.at(storageId);
         continue;
       }
-      // A partial alias built before the write still describes the old bytes,
-      // and rebuilding it is not something this emitter can do.
+      // A partial alias built before the write still describes the old bytes.
+      // A view of the state itself is rebuilt from what the state holds now
+      // (an indexer reading back the keys this step wrote into some of its
+      // cache's columns); other aliases are not.
       auto producer = nodesById.find(valueId);
       if (producer == nodesById.end() ||
           nodeOrder.at(producer->second->id) < lastWrite.at(storageId)) {
-        fail("state alias ", valueId, " is read after storage ", storageId,
-             " changed, but the alias was not rebuilt from the updated state");
+        const bool viewOfState =
+            producer != nodesById.end() &&
+            producer->second->operation == "VIEW" &&
+            producer->second->operands.size() == 1 &&
+            producer->second->operands.front().value == storageId;
+        if (!viewOfState)
+          fail("state alias ", valueId, " is read after storage ", storageId,
+               " changed, but the alias was not rebuilt from the updated "
+               "state");
+        const int64_t state = currentState.at(storageId);
+        auto rebuilt = rebuiltViews.find(valueId);
+        if (rebuilt == rebuiltViews.end() || rebuilt->second.first != state) {
+          capture::Value view = *valueDescriptors.at(valueId);
+          view.id = nextMadeId--;
+          view.name = "rebuilt." + view.name;
+          mlir::OperationState op(
+              mlir::NameLoc::get(builder.getStringAttr(view.name)),
+              mlir::OperationName("ggml.view", &context));
+          op.addOperands({values.at(state)});
+          op.addTypes(emittedTensorType(view));
+          op.addAttribute("ggml.source_name", builder.getStringAttr(view.name));
+          values.emplace(view.id, builder.create(op)->getResult(0));
+          storageRoots.emplace(view.id, storageId);
+          rebuilt =
+              rebuiltViews.insert_or_assign(valueId, std::pair{state, view.id})
+                  .first;
+        }
+        operand.value = rebuilt->second.second;
       }
     }
 

@@ -181,3 +181,19 @@ func.func @cast_ids(%ids: tensor<1x1x1x4xi32, #ids>) -> tensor<1x1x1x4xf32, #ids
     : (tensor<1x1x1x4xi32, #ids>) -> tensor<1x1x1x4xf32, #ids>
   return %f : tensor<1x1x1x4xf32, #ids>
 }
+
+// -----
+
+// ggml_cast of I64 row indices to I32 (a state write's, read back by
+// GET_ROWS).
+
+#ids64 = #ggml.layout<ne = [4, 1, 1, 1], nb = [8, 32, 32, 32], offset = 0>
+#ids32 = #ggml.layout<ne = [4, 1, 1, 1], nb = [4, 16, 16, 16], offset = 0>
+
+// CHECK-LABEL: func.func @narrow_ids(
+// CHECK: hip.cast{{.*}}outs(%{{.*}} : tensor<1x1x1x4xi32>)
+func.func @narrow_ids(%ids: tensor<1x1x1x4xi64, #ids64>) -> tensor<1x1x1x4xi32, #ids32> {
+  %n = ggml.cpy %ids {implicit_destination = true}
+    : (tensor<1x1x1x4xi64, #ids64>) -> tensor<1x1x1x4xi32, #ids32>
+  return %n : tensor<1x1x1x4xi32, #ids32>
+}
