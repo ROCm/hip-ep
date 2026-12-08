@@ -128,6 +128,22 @@ Work with reviewers to resolve correctness, design, testing, documentation, and 
 
 Maintainers may request additional tests, documentation, a smaller scope, or a design discussion before approving a change. Keep the conversation focused on the code, its behavior, and the evidence needed to merge it safely.
 
+### Copilot review gate
+
+Copilot automatically reviews PRs to the default branch, and the `copilot_review_gate` check ([workflow](.github/workflows/copilot-review-gate.yml)) turns the verdict in its latest review into a pass or fail:
+
+| Copilot verdict | Check result |
+|---|---|
+| 🟢 Approval recommended | Pass |
+| 🔵 Needs a closer look | Pass with a warning |
+| 🟡 Changes recommended | Fail |
+| No review yet, or the review is for an older commit | Fail until Copilot reviews the current head |
+| Copilot could not review the PR (for example, the diff is too large) | Pass with a warning |
+
+Copilot re-reviews on every push, and the check re-runs when a Copilot review arrives. To request a review manually, run `gh pr edit <number> --add-reviewer @copilot` or pick **Copilot** under **Reviewers**. Draft PRs are not reviewed automatically.
+
+Copilot can be wrong. If a reviewer agrees that the remaining comments are false positives, or Copilot does not review the PR, a maintainer other than the PR author can add the `copilot-review-override` label to bypass the check. Explain the reason in a PR comment.
+
 ## Merging
 
 The default branch is protected by a merge queue. Once a PR is approved and its required checks pass, select **Merge when ready** to add it to the queue instead of merging directly. The queue squash-merges the PR after the required checks pass again on a temporary `gh-readonly-queue/<base>/pr-<number>-<sha>` branch that combines the PR with the current default branch and any PRs ahead of it in the queue. If those checks fail, the PR is removed from the queue; update it and add it again.

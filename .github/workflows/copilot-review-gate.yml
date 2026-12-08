@@ -1,0 +1,123 @@
+##
+## Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+## Licensed under the MIT License.
+##
+
+# Turns Copilot's automatic code review into a status check that can be
+# made required in the `main-branch protection` ruleset.
+#
+# Copilot never submits "Request changes"; every review is a COMMENTED
+# review whose overview starts with a verdict line:
+#   ### 🟢 Approval recommended   -> pass
+#   ### 🔵 Needs a closer look    -> pass with warning (BLOCK_ON_CLOSER_LOOK=true to block)
+#   ### 🟡 Changes recommended    -> fail
+# This job reads the latest Copilot review on the PR and maps the verdict
+# to pass/fail. It only reads PR data and never checks out PR code.
+#
+# Escape hatch: a maintainer other than the PR author adds the
+# `copilot-review-override` label (for false positives, or when Copilot
+# cannot or will not review the PR).
+
+name: Copilot review gate
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, ready_for_review, labeled, unlabeled]
+  pull_request_review:
+    types: [submitted, dismissed]
+  # Required checks must also report on merge-queue runs. The PR was already
+  # gated before it entered the queue, so the merge_group run just passes.
+  merge_group:
+
+permissions:
+  contents: read
+  pull-requests: read
+  issues: read
+
+concurrency:
+  group: copilot-review-gate-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  copilot_review_gate:
+    name: copilot_review_gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check Copilot review verdict
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+          IS_DRAFT: ${{ github.event.pull_request.draft }}
+          # --- policy knobs ---
+          OVERRIDE_LABEL: copilot-review-override
+          # Require Copilot's verdict to be for the current head commit.
+          REQUIRE_LATEST_COMMIT: "true"
+          # Treat "🔵 Needs a closer look" as blocking.
+          BLOCK_ON_CLOSER_LOOK: "false"
+          # "Copilot wasn't able to review..." (diff too large, all files
+          # excluded): pass with a warning, or fail.
+          UNREVIEWABLE_POLICY: pass
+        run: |
+          set -euo pipefail
+          SUMMARY="${GITHUB_STEP_SUMMARY:-/dev/null}"
+          pass() { echo "PASS: $1"; printf '### ✅ Copilot review gate: passed\n\n%s\n' "$1" >> "$SUMMARY"; exit 0; }
+          warn_pass() { echo "::warning title=Copilot review gate::$1"; printf '### ⚠️ Copilot review gate: passed with warning\n\n%s\n' "$1" >> "$SUMMARY"; exit 0; }
+          fail() { echo "::error title=Copilot review gate::$1"; printf '### ❌ Copilot review gate: blocked\n\n%s\n\n%s\n' "$1" "$HELP" >> "$SUMMARY"; exit 1; }
+
+          if [ "$EVENT" = "merge_group" ]; then
+            pass "merge_group run: the PR was gated before entering the merge queue."
+          fi
+
+          BOT='copilot-pull-request-reviewer[bot]'
+          HELP="Request a (re-)review: \`gh pr edit $PR --repo $REPO --add-reviewer @copilot\`, or the Reviewers menu → Copilot. After Copilot reviews, this check re-runs automatically. A maintainer other than the author can add the \`$OVERRIDE_LABEL\` label to bypass this gate."
+
+          # 1. Maintainer override label (ignored if the PR author applied it).
+          if gh api "repos/$REPO/issues/$PR/labels" --jq '.[].name' | grep -qxF "$OVERRIDE_LABEL"; then
+            actor=$(gh api --paginate "repos/$REPO/issues/$PR/events" \
+              --jq ".[] | select(.event==\"labeled\" and .label.name==\"$OVERRIDE_LABEL\") | .actor.login" | tail -n1)
+            if [ -n "$actor" ] && [ "$actor" != "$PR_AUTHOR" ]; then
+              pass "Bypassed: \`$OVERRIDE_LABEL\` label applied by $actor."
+            fi
+            echo "::warning::\`$OVERRIDE_LABEL\` was applied by the PR author ($actor); ignoring it."
+          fi
+
+          if [ "$IS_DRAFT" = "true" ]; then
+            fail "PR is a draft. Copilot does not auto-review drafts; mark it Ready for review."
+          fi
+
+          # 2. Latest Copilot review.
+          # One line per Copilot review: submitted_at, commit, url, base64(body).
+          latest=$(gh api --paginate "repos/$REPO/pulls/$PR/reviews?per_page=100" \
+                     --jq ".[] | select(.user.login==\"$BOT\") | [.submitted_at, .commit_id, .html_url, (.body | @base64)] | @tsv" \
+                   | sort | tail -n1)
+          if [ -z "$latest" ]; then
+            fail "Copilot has not reviewed this PR yet."
+          fi
+          IFS=$'\t' read -r _ commit url body_b64 <<<"$latest"
+          body=$(base64 -d <<<"$body_b64" | tr -d '\r')
+
+          if grep -q "wasn't able to review" <<<"$body"; then
+            msg="Copilot could not review this PR ([review]($url)): $(head -n1 <<<"$body")"
+            if [ "$UNREVIEWABLE_POLICY" = "pass" ]; then warn_pass "$msg"; else fail "$msg"; fi
+          fi
+
+          if [ "$REQUIRE_LATEST_COMMIT" = "true" ] && [ "$commit" != "$HEAD_SHA" ]; then
+            fail "Copilot's latest review ([link]($url)) is for ${commit:0:8}, but the PR head is ${HEAD_SHA:0:8}. Waiting for Copilot to review the new commits."
+          fi
+
+          # 3. Map the verdict.
+          verdict=$(grep -m1 '^### ' <<<"$body" | sed 's/^### *//' || true)
+          issues=$(grep -m1 -oE '[0-9]+ open issues?' <<<"$body" || true)
+          detail="Copilot verdict: **${verdict:-none}**${issues:+ ($issues)} — [review]($url)"
+          case "$verdict" in
+            *"Approval recommended"*) pass "$detail" ;;
+            *"Changes recommended"*)  fail "$detail. Address the comments and push; Copilot re-reviews on push." ;;
+            *"Needs a closer look"*)
+              if [ "$BLOCK_ON_CLOSER_LOOK" = "true" ]; then fail "$detail"; else warn_pass "$detail — human reviewers should look closely."; fi ;;
+            *) fail "Could not find a recognised verdict in Copilot's latest review ([link]($url)). The review format may have changed; ask a maintainer to check or apply \`$OVERRIDE_LABEL\`." ;;
+          esac

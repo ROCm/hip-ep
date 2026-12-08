@@ -119,6 +119,7 @@
 /docs/design/                   @fhanuman @amd-mingw @edelaye @wcy123 @qianglin-amd @amd-bqiao @asparkhi @sambanerxilinxamd @CaymanYang @pschlan-amd @akj10 @ayanshul-amd @Vandana9628 @mingyueliuh
 
 # ---------------------------------------------------------------------------
-# Ownership rules: this file.
+# Ownership rules: this file and the Copilot review gate workflow.
 # ---------------------------------------------------------------------------
 /.github/CODEOWNERS                     @fhanuman @edelaye @qianglin-amd @amd-bqiao @mingyueliuh
+/.github/workflows/copilot-review-gate.yml @fhanuman @edelaye @qianglin-amd @amd-bqiao @mingyueliuh
