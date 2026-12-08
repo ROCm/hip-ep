@@ -291,7 +291,8 @@ bool CompilerDriver::compileImpl(mlir::ModuleOp module,
     logPhase("linkRuntime");
   }
 
-  optimizeLLVMIR(llvmModule.get(), options.opt_level);
+  optimizeLLVMIR(llvmModule.get(), options.opt_level,
+                 options.skip_called_value_propagation);
   logPhase("optimizeLLVMIR");
 
   if (!native) {
@@ -771,9 +772,10 @@ CompilerDriver::translateToLLVMIR(mlir::ModuleOp module,
   return llvmModule;
 }
 
-void CompilerDriver::optimizeLLVMIR(llvm::Module *llvmModule, int optLevel) {
+void CompilerDriver::optimizeLLVMIR(llvm::Module *llvmModule, int optLevel,
+                                    bool skipCalledValuePropagation) {
   hipdnn::LLVMBackend backend;
-  backend.optimizeLLVMIR(llvmModule, optLevel);
+  backend.optimizeLLVMIR(llvmModule, optLevel, skipCalledValuePropagation);
 }
 
 bool CompilerDriver::emitLlvmIr(llvm::Module *llvmModule,

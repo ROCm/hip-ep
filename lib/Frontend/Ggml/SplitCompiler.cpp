@@ -560,6 +560,9 @@ void compileSplit(const SplitCapture &captured,
   // hip-ep's compiler, in this process: LLVM bitcode, its constants in
   // constants.bin beside it.
   mlir::hip::CompilationOptionsT options;
+  // A split's code is one function of thousands of calls, which
+  // CalledValuePropagation takes most of the optimization's time over.
+  options.skip_called_value_propagation = true;
   mlir::hip::DiskFileSystem files(directory.string().c_str());
   hip::compiler::CompilerDriver driver;
   driver.setFileSystem(&files);

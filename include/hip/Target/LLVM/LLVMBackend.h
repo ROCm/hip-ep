@@ -38,8 +38,9 @@ public:
                         llvm::LLVMContext &llvmContext);
 
   // Target-independent PerModule optimization pipeline at level 0-3 (used by
-  // both backends).
-  void optimizeLLVMIR(llvm::Module *module, int optLevel);
+  // both backends), CalledValuePropagation left out when asked.
+  void optimizeLLVMIR(llvm::Module *module, int optLevel,
+                      bool skipCalledValuePropagation = false);
 
   // ---- Bitcode backend (default) -------------------------------------------
   // Emits OS-portable LLVM bitcode (triple + data layout stripped). Consumed

@@ -89,7 +89,8 @@ private:
   translateToLLVMIR(mlir::ModuleOp module, llvm::LLVMContext &llvmContext,
                     std::string &error_message);
 
-  void optimizeLLVMIR(llvm::Module *llvmModule, int optLevel);
+  void optimizeLLVMIR(llvm::Module *llvmModule, int optLevel,
+                      bool skipCalledValuePropagation = false);
 
   // ---- Bitcode backend (default) ----
   bool emitLlvmIr(llvm::Module *llvmModule, const std::string &outputPath,
