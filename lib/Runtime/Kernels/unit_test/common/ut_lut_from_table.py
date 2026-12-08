@@ -10,6 +10,7 @@ import statistics
 from pathlib import Path
 
 import ut_rank_tools as rank
+import matmul_nbits_lut_format as nbits_format
 
 NBITS_KEY = ('phase', 'bits', 'group_size', 'zero_point', 'row_stride', 'm', 'n', 'k')
 GQA_KEY = ('phase', 'head_dim', 'kv_dtype', 'num_heads', 'kv_num_heads', 'batch', 'seq_q', 'seq_kv')
@@ -283,6 +284,8 @@ def point_input(op, doc, point, activation='fp16', prefill_kv='fp16'):
 
 def inventory(op, doc, activation='fp16', prefill_kv='fp16'):
     if op=='paged_attention': paged_header(doc); validate_paged_runtime_aliases(doc)
+    if op == 'matmul_nbits':
+        doc = nbits_format.normalize(doc)
     points, skipped, seen = [], [], set()
     for p in doc['points']:
         key = table_key(op, p)
@@ -302,7 +305,8 @@ def inventory(op, doc, activation='fp16', prefill_kv='fp16'):
 def read_table(path):
     if Path(path).suffix.lower() != '.json':
         raise ValueError('--from-lut accepts JSON only; FB is compiled from JSON')
-    return json.loads(Path(path).read_text(encoding='utf-8'))
+    doc = json.loads(Path(path).read_text(encoding='utf-8'))
+    return nbits_format.normalize(doc) if doc.get('kernel_abi') == 'matmul_nbits-v1' else doc
 
 
 def seed(args, installed):
@@ -393,6 +397,10 @@ def record_point(op, record):
 
 def update_points(op, doc, records):
     """Preserve original point order, fields and duplicate config indices."""
+    if op == 'matmul_nbits':
+        logical = nbits_format.normalize(doc)
+        doc.clear()
+        doc.update(logical)
     skipped, seen = [], set()
     by_key = {table_key(op, p): p for p in doc['points']}
     if len(by_key) != len(doc['points']):

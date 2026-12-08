@@ -24,8 +24,10 @@
 //
 // Coverage spans MHA (HpG==1) and GQA (HpG in {2,4,5,8,16}) x head_dim in
 // {64,96,128,256} x context length in {512..32768}, plus gpt-oss-20b
-// full/sliding (head_sink), Phi-3-mini full/sliding (d=96) and a
-// smooth-softmax variant. Pass --md to emit a Markdown table.
+// full/sliding (head_sink), Phi-3-mini full/sliding (d=96), a
+// smooth-softmax variant and absorbed multi-head latent attention (HpG 32 at
+// d=320, the wide kernel, with separate and with shared K/V buffers). Pass
+// --md to emit a Markdown table.
 //
 // To benchmark one build against another, add --prod-only (times just the
 // autotuned config, so the fixed-config runs cannot disturb the clock state
@@ -221,15 +223,16 @@ inline bool warmTiming() {
 // c * (hi - lo) rows further into each plane of a buffer whose plane stride is
 // rows(), so the copies cost what a launch reads rather than the whole cache
 // (a sliding window reads a small part of it). A launch on copy c passes k(c),
-// v(c) and rows() in place of the cache pointers and their max_seq.
+// v(c) and rows() in place of the cache pointers and their max_seq. When k and
+// v are one buffer, the copies are too: v(c) is k(c).
 class ColdKvCopies {
  public:
   ColdKvCopies(const void* k, const void* v, int planes, int rows,
                size_t row_bytes, int lo, int hi)
-      : k_(k), v_(v), rows_(rows), row_bytes_(row_bytes) {
+      : k_(k), v_(v), shared_(k == v), rows_(rows), row_bytes_(row_bytes) {
     lo = std::max(0, lo - kColdRowMargin);
     span_ = hi - lo;
-    bytes_ = 2 * static_cast<size_t>(planes) * span_ * row_bytes;
+    bytes_ = (shared_ ? 1 : 2) * static_cast<size_t>(planes) * span_ * row_bytes;
     if (warmTiming() || bytes_ == 0) return;
     const int n = 1 + static_cast<int>(std::min<size_t>(
                           kColdMaxCopies - 1,
@@ -237,13 +240,13 @@ class ColdKvCopies {
     const int copy_rows = hi + (n - 1) * span_;
     const size_t buf_bytes = static_cast<size_t>(planes) * copy_rows * row_bytes;
     if (hipMalloc(&kbuf_, buf_bytes) != hipSuccess ||
-        hipMalloc(&vbuf_, buf_bytes) != hipSuccess) {
+        (!shared_ && hipMalloc(&vbuf_, buf_bytes) != hipSuccess)) {
       std::fprintf(stderr, "cold-cache copies do not fit; timing on warm caches\n");
       release();
       return;
     }
     (void)hipMemset(kbuf_, 0, buf_bytes);
-    (void)hipMemset(vbuf_, 0, buf_bytes);
+    if (vbuf_) (void)hipMemset(vbuf_, 0, buf_bytes);
     // The copies sit back to back from row lo of every plane: copy 0 comes
     // from the cache, then the run of filled copies doubles until all n are.
     const size_t src_pitch = static_cast<size_t>(rows) * row_bytes;
@@ -252,16 +255,19 @@ class ColdKvCopies {
     const size_t span_bytes = static_cast<size_t>(span_) * row_bytes;
     (void)hipMemcpy2D(kbuf_ + off, dst_pitch, static_cast<const char*>(k) + off,
                       src_pitch, span_bytes, planes, hipMemcpyDeviceToDevice);
-    (void)hipMemcpy2D(vbuf_ + off, dst_pitch, static_cast<const char*>(v) + off,
-                      src_pitch, span_bytes, planes, hipMemcpyDeviceToDevice);
+    if (vbuf_)
+      (void)hipMemcpy2D(vbuf_ + off, dst_pitch,
+                        static_cast<const char*>(v) + off, src_pitch,
+                        span_bytes, planes, hipMemcpyDeviceToDevice);
     for (int filled = 1; filled < n;) {
       const int more = std::min(filled, n - filled);
       (void)hipMemcpy2D(kbuf_ + off + filled * span_bytes, dst_pitch,
                         kbuf_ + off, dst_pitch, more * span_bytes, planes,
                         hipMemcpyDeviceToDevice);
-      (void)hipMemcpy2D(vbuf_ + off + filled * span_bytes, dst_pitch,
-                        vbuf_ + off, dst_pitch, more * span_bytes, planes,
-                        hipMemcpyDeviceToDevice);
+      if (vbuf_)
+        (void)hipMemcpy2D(vbuf_ + off + filled * span_bytes, dst_pitch,
+                          vbuf_ + off, dst_pitch, more * span_bytes, planes,
+                          hipMemcpyDeviceToDevice);
       filled += more;
     }
     count_ = n;
@@ -275,7 +281,10 @@ class ColdKvCopies {
   size_t bytes() const { return bytes_; }
   int rows() const { return rows_; }
   const void* k(int c) const { return kbuf_ ? kbuf_ + offset(c) : k_; }
-  const void* v(int c) const { return vbuf_ ? vbuf_ + offset(c) : v_; }
+  const void* v(int c) const {
+    if (shared_) return k(c);
+    return vbuf_ ? vbuf_ + offset(c) : v_;
+  }
 
  private:
   size_t offset(int c) const {
@@ -289,6 +298,7 @@ class ColdKvCopies {
 
   const void* k_;
   const void* v_;
+  bool shared_;
   int rows_;
   size_t row_bytes_;
   int span_ = 0;
@@ -427,11 +437,14 @@ struct Case {
   // -inf (and -3.4e38, which rounds to -inf in fp16) must not turn a fully
   // masked KV split into NaN.
   float pad_value = -65504.0f;
+  // 1: one buffer is passed as both the K and the V cache, as absorbed latent
+  // attention passes its latent cache.
+  int shared_kv = 0;
   int copy = 0, copy_splits = 0;
 };
 
 // results.csv shape: the parameters that tell any two cases apart. The window,
-// sink, smooth and pad fields appear only when set.
+// sink, smooth, pad, COPY and shared-KV fields appear only when set.
 static std::string case_shape(const Case& c) {
   std::string s = "B" + std::to_string(c.B) + "_H" + std::to_string(c.H) +
                   "_G" + std::to_string(c.G) + "_D" + std::to_string(c.D) +
@@ -443,6 +456,7 @@ static std::string case_shape(const Case& c) {
   if (c.pad > 0 && std::isinf(c.pad_value)) s += "_ninf";
   else if (c.pad > 0 && c.pad_value < -65504.0f) s += "_m3e38";
   if (c.copy) s += "_copy_splits" + std::to_string(c.copy_splits);
+  if (c.shared_kv) s += "_sharedkv";
   return s;
 }
 
@@ -752,6 +766,7 @@ static int run_case(const Case& c, int iters, unsigned seed, bool verbose, const
   for (auto& x : K) x = dist(rng);
   for (auto& x : Vv) x = dist(rng);
   for (auto& x : Sink) x = dist(rng);  // natural-unit sink logits
+  if (c.shared_kv) Vv = K;
 
   const std::vector<float> Kb = make_key_bias(c);
   std::vector<float> ref;
@@ -777,14 +792,16 @@ static int run_case(const Case& c, int iters, unsigned seed, bool verbose, const
   hipdnn_ep_test::GpuExecutionScope gpu_execution([] { HIP_CHECK(hipDeviceSynchronize()); });
   HIP_CHECK(hipMalloc(&dQ, hQ.size() * sizeof(__half)));
   HIP_CHECK(hipMalloc(&dK, hK.size() * sizeof(__half)));
-  HIP_CHECK(hipMalloc(&dV, hV.size() * sizeof(__half)));
+  if (c.shared_kv) dV = dK;
+  else HIP_CHECK(hipMalloc(&dV, hV.size() * sizeof(__half)));
   HIP_CHECK(hipMalloc(&dO, (size_t)B * H * D * sizeof(__half)));
   HIP_CHECK(hipMalloc(&dSink, hSink.size() * sizeof(__half)));
   HIP_CHECK(hipMalloc(&dSeq, (size_t)B * sizeof(int)));
   HIP_CHECK(hipMalloc(&dPart, (size_t)B * H * MAX_SPLITS * (D + 2) * sizeof(float)));
   HIP_CHECK(hipMemcpy(dQ, hQ.data(), hQ.size() * sizeof(__half), hipMemcpyHostToDevice));
   HIP_CHECK(hipMemcpy(dK, hK.data(), hK.size() * sizeof(__half), hipMemcpyHostToDevice));
-  HIP_CHECK(hipMemcpy(dV, hV.data(), hV.size() * sizeof(__half), hipMemcpyHostToDevice));
+  if (dV != dK)
+    HIP_CHECK(hipMemcpy(dV, hV.data(), hV.size() * sizeof(__half), hipMemcpyHostToDevice));
   HIP_CHECK(hipMemcpy(dSink, hSink.data(), hSink.size() * sizeof(__half), hipMemcpyHostToDevice));
   HIP_CHECK(hipMemcpy(dSeq, Seq.data(), Seq.size() * sizeof(int), hipMemcpyHostToDevice));
   __half* dKb = nullptr;
@@ -803,7 +820,7 @@ static int run_case(const Case& c, int iters, unsigned seed, bool verbose, const
   const auto& kv = *kv_owner;
   auto finish_device = [&] {
     kv_owner.reset();
-    hipFree(dQ); hipFree(dK); hipFree(dV); hipFree(dO);
+    hipFree(dQ); hipFree(dK); if (dV != dK) hipFree(dV); hipFree(dO);
     hipFree(dSink); hipFree(dSeq); hipFree(dPart);
     if (dKb) hipFree(dKb);
     gpu_execution.finish();
@@ -1218,9 +1235,9 @@ int main(int argc, char** argv) try {
   int fails = 0;
   if (all || !have_single) {
     // B=1 single-stream decode. Categorical situations -- real models, a
-    // geometry sweep over MHA (HpG==1) and GQA (HpG in {2,4,5,8,16}) x
+    // geometry sweep over MHA (HpG==1) and GQA (HpG in {2,4,5,6,8,9,16,32}) x
     // head_dim in {64,96,128,256}, sliding-window/head-sink/smooth-softmax --
-    // are all 17 named rows below and run at EVERY tier. kLens is the
+    // are all 31 named rows below and run at EVERY tier. kLens is the
     // typical-context-length list (widened to also cover a short/interactive
     // decode length, not just medium/long); COVERAGE only thins that
     // (tier3=all 4, tier2=3, tier1=1), NOT the full {512..32768}
@@ -1289,6 +1306,11 @@ int main(int argc, char** argv) try {
       full_cases.push_back({"GQA hpg8 D64 pad -inf",     2, 64, 8,  64, L, L,   0, 0, 0, L / 4, -INFINITY});
       full_cases.push_back({"GQA hpg4 D96 pad -inf",     2, 32, 8,  96, L, L,   0, 0, 0, L / 4, -INFINITY});
       full_cases.push_back({"GQA hpg4 D96 pad -3.4e38",  2, 32, 8,  96, L, L,   0, 0, 0, L / 4, -3.4e38f});
+      // ---- Absorbed latent attention (Mistral-Small-4): one KV head of
+      // 256 latent + 64 RoPE dims shared by 32 query heads ----
+      full_cases.push_back({"mistral-small-4 mla", 1, 32,  1, 320, L, L,   0, 0, 0});
+      // The latent cache as both K and V: the wide kernel then stages only K.
+      full_cases.push_back({"mistral-small-4 mla shared", 1, 32, 1, 320, L, L, 0, 0, 0, 0, -65504.0f, 1});
     }
 
     full_cases.push_back({"scalar-hpg3", 1, 12, 4, 64, 544, 513, 127, 0, 0, 0});
