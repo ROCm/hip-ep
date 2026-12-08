@@ -1405,6 +1405,33 @@ def SplitDuplicateDpsInitsPass
   ];
 }
 
+def FoldSpaceToDepthIntoConvPass
+    : Pass<"hip-fold-space-to-depth-into-conv", "mlir::func::FuncOp"> {
+  let summary = "Fold a space-to-depth in front of a hip.conv into its filter";
+  let description = [{
+    A space-to-depth of block r in front of a convolution, written as strided
+    slices and a concatenation (a YOLOv5 Focus layer) or as reshape /
+    transpose / reshape (an ONNX SpaceToDepth), becomes a convolution of the
+    original tensor with kernel r*k, stride r*s and pads r*p. Channel c' of
+    the convolution input must be x[:, c, r*u + dy, r*v + dx] for one channel
+    c of x and an offset (dy, dx) < r, with x's spatial extents exactly r
+    times the input's; the filter weight w[o, c', i, j] moves to
+    [o, c, r*i + dy, r*j + dx] (weights of two input channels that read the
+    same phase add up). The multiply-adds stay the same and the copy that
+    rearranges x goes away.
+
+    Which element of x each input element is follows from applying the
+    static slices, insert_slices, reshapes, transposes and concatenations in
+    between to a tensor of element numbers at compile time; x has at most
+    2^24 elements. Ungrouped, undilated 2-D convolutions with a readable
+    constant filter (inline or file-backed carriers) only.
+  }];
+  let dependentDialects = [
+    "mlir::hip::HipDialect",
+    "mlir::tensor::TensorDialect"
+  ];
+}
+
 def FoldPointwiseConvPairPass
     : Pass<"hip-fold-pointwise-conv-pair", "mlir::func::FuncOp"> {
   let summary = "Merge a 1x1 hip.conv into the hip.conv it reads or feeds";
