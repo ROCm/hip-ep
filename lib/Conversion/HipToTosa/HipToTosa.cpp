@@ -2153,6 +2153,51 @@ struct LeakyReluConverter final : public OpConversionPattern<LeakyReluOp> {
   }
 };
 
+// hip.prelu is y = x >= 0 ? x : slope * x, with a slope that broadcasts onto
+// x: one value, or one per channel as 1xCx1x1 or Cx1x1. TOSA has no matching
+// op, and the slope is a tensor of any sign, so the maximum form of
+// hip.leaky_relu does not apply:
+//   tosa.select(tosa.greater(0, x), tosa.mul(x, slope), x).
+struct PReluConverter final : public OpConversionPattern<PReluOp> {
+  using OpConversionPattern<PReluOp>::OpConversionPattern;
+
+  LogicalResult
+  matchAndRewrite(PReluOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    if (op.getNumResults() != 1)
+      return rewriter.notifyMatchFailure(op, "expected tensor mode");
+
+    auto resultType = dyn_cast<RankedTensorType>(op.getResult(0).getType());
+    if (!resultType || !resultType.hasStaticShape())
+      return rewriter.notifyMatchFailure(op, "expected a static ranked tensor");
+    Value x = adaptor.getX();
+    if (x.getType() != resultType)
+      return rewriter.notifyMatchFailure(
+          op, "operand and result types must match exactly");
+    if (!isa<FloatType>(resultType.getElementType()))
+      return rewriter.notifyMatchFailure(op, "tosa op requires a float tensor");
+
+    // The slope rank-extends the way ONNX does; TOSA needs it at the result's
+    // rank and broadcasts its size-1 dimensions.
+    Location loc = op.getLoc();
+    Value slope = reshapeUnitToResult(adaptor.getSlope(), resultType, rewriter);
+    if (failed(tosa::EqualizeRanks(rewriter, loc, x, slope)))
+      return rewriter.notifyMatchFailure(op, "slope rank not equalizable");
+    if (!isTosaCompatibleOperand(slope, resultType))
+      return rewriter.notifyMatchFailure(op, "slope not tosa-broadcastable");
+
+    Value scaled = tosa::MulOp::create(rewriter, loc, resultType, x, slope,
+                                       createZeroMulShift(rewriter, loc));
+    Value zero = createSplatFloat(rewriter, loc, resultType, 0.0);
+    auto predType =
+        RankedTensorType::get(resultType.getShape(), rewriter.getI1Type());
+    Value negative = tosa::GreaterOp::create(rewriter, loc, predType, zero, x);
+    rewriter.replaceOpWithNewOp<tosa::SelectOp>(op, resultType, negative,
+                                                scaled, x);
+    return success();
+  }
+};
+
 bool extractConstantInts(Value v, SmallVectorImpl<int64_t> &out) {
   out.clear();
   IntegerAttr intAttr;
@@ -8758,12 +8803,12 @@ class HipToTosaPass : public impl::ConvertHipToTosaPassBase<HipToTosaPass> {
         SubOp, MinOp, MaxOp, MulOp, DivOp, AbsOp, NegOp, CeilOp, FloorOp, ExpOp,
         LogOp, SinOp, CosOp, TanhOp, ErfOp, SigmoidOp, ReciprocalOp, SqrtOp,
         SoftplusOp, GeluOp, BiasGeluOp, FastGeluOp, SiluOp, SwishOp, WhereOp,
-        LeakyReluOp, MiopenSoftmaxOp, ReduceSumOp, ReduceMeanOp, CastOp,
-        QuantizeLinearOp, DequantizeLinearOp, QuantConvOp, QuantMatmulOp,
-        MatMulNBitsOp, UnpackInt4Op, DequantBnb4Op, GatherOp, GatherElementsOp,
-        GatherNDOp, GridSampleOp, SizeOp, OneHotOp, RangeOp, RopeOp, GqaOp,
-        MultiHeadAttentionOp, IfOp, LoopOp, RoundOp, ModOp, AtanOp, RmsNormOp,
-        LayerNormOp, InstanceNormOp, SkipRmsNormOp>();
+        LeakyReluOp, PReluOp, MiopenSoftmaxOp, ReduceSumOp, ReduceMeanOp,
+        CastOp, QuantizeLinearOp, DequantizeLinearOp, QuantConvOp,
+        QuantMatmulOp, MatMulNBitsOp, UnpackInt4Op, DequantBnb4Op, GatherOp,
+        GatherElementsOp, GatherNDOp, GridSampleOp, SizeOp, OneHotOp, RangeOp,
+        RopeOp, GqaOp, MultiHeadAttentionOp, IfOp, LoopOp, RoundOp, ModOp,
+        AtanOp, RmsNormOp, LayerNormOp, InstanceNormOp, SkipRmsNormOp>();
     // tosa.matmul (and other tosa ops) are not destination-passing, so
     // MatMulConverter drops each hip op's DPS `outs` operand. The
     // `tensor.empty` that fed it is then dead, but a full conversion still
@@ -8912,7 +8957,7 @@ class HipToTosaPass : public impl::ConvertHipToTosaPassBase<HipToTosaPass> {
         LogicalNotConverter, RoundConverter, ModConverter, AtanConverter,
         SqrtConverter, SoftplusConverter, GeluConverter, BiasGeluConverter,
         FastGeluConverter, SiluConverter, SwishConverter, SignConverter,
-        WhereConverter, LeakyReluConverter, SoftmaxConverter,
+        WhereConverter, LeakyReluConverter, PReluConverter, SoftmaxConverter,
         ReduceConverter<ReduceSumOp, tosa::ReduceSumOp>,
         ReduceConverter<ReduceMaxOp, tosa::ReduceMaxOp>,
         ReduceConverter<ReduceMinOp, tosa::ReduceMinOp>,
@@ -9126,6 +9171,10 @@ bool isTosaExpressiblePointwiseOp(Operation *op) {
           [&](auto unary) { return isFloat && sameType(unary.getX()); })
       .Case<SiluOp, LeakyReluOp>(
           [&](auto unary) { return isFloat && sameType(unary.getInput()); })
+      .Case([&](PReluOp prelu) {
+        return isFloat && sameType(prelu.getX()) &&
+               broadcasts(prelu.getSlope());
+      })
       .Case([&](GeluOp gelu) {
         StringRef approximate = gelu.getApproximate();
         return isFloat && sameType(gelu.getInput()) &&

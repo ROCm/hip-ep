@@ -152,6 +152,11 @@ every init is a `tensor.empty`:
   becomes an integer anchor gets no role, because the anchor pass reads its
   integer operand directly.
 
+`hip.prelu` is such a compute op: its slope, one value per channel
+(`1xCx1x1` or `Cx1x1`) or one value in all, broadcasts onto its input and
+becomes a kernel argument, so a convolution takes a per-channel PRelu into
+its epilogue like a LeakyRelu.
+
 A broadcast, a slice, a dynamic reshape and a rank-0 value get no role and
 stay outside as module inputs. A rank-0 value, such as the dequantize of a
 scalar constant, is recomputed in each kernel that reads it. Inline scalar
