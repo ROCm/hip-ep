@@ -658,9 +658,28 @@ struct RepeatToHip final : OpRewritePattern<ggml::RepeatOp> {
     bool broadcast = true;
     SmallVector<int64_t> repeats;
     SmallVector<Value> dynamicSizes, shape;
+    std::optional<SymbolValues> symbols;
     for (int64_t dimension = 0; dimension < 4; ++dimension) {
       const int64_t from = inputType.getDimSize(dimension);
       const int64_t to = resultType.getDimSize(dimension);
+      if (ShapedType::isDynamic(to) && from == 1) {
+        // One broadcast as many times as the request has: the result's
+        // extent, read off the symbols its layout names.
+        std::optional<mlir::ggml::ShapeExprView> extent =
+            mlir::ggml::getShapeExprView(
+                getGgmlDimensionExpression(op.getResult(), dimension, 4));
+        if (!symbols)
+          symbols.emplace(op, rewriter);
+        Value size = extent ? symbols->materialize(*extent) : Value();
+        if (!size)
+          return op.emitOpError(
+              "HIP lowering cannot read the extent a value is repeated to");
+        dynamicSizes.push_back(size);
+        shape.push_back(arith::IndexCastOp::create(
+            rewriter, loc, rewriter.getI64Type(), size));
+        repeats.push_back(1);
+        continue;
+      }
       if (ShapedType::isDynamic(to)) {
         if (!haveEquivalentGgmlDimensionExtent(op.getInput(), dimension,
                                                op.getResult(), dimension))
