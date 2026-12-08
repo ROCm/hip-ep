@@ -3033,8 +3033,7 @@
   {"bits": "B4", "config": 57, "group_size": "G32", "k": 6144, "m": 8192, "n": 2560, "phase": "Prefill", "row_stride": "Padded", "zero_point": "Symmetric"},
   {"bits": "B4", "config": 58, "group_size": "G32", "k": 10240, "m": 16384, "n": 320, "phase": "Prefill", "row_stride": "Padded", "zero_point": "Symmetric"},
   {"bits": "B4", "config": 78, "group_size": "G32", "k": 10240, "m": 16384, "n": 324, "phase": "Prefill", "row_stride": "Padded", "zero_point": "Symmetric"},
-  {"bits": "B4", "config": 78, "group_size": "G32", "k": 6144, "m": 16384, "n": 2560, "phase": "Prefill", "row_stride": "Padded", "zero_point": "Symmetric"},
-  {"bits": "B4", "config": 117, "group_size": "G128", "k": 5120, "m": 512, "n": 34816, "phase": "Prefill", "row_stride": "Arrival", "zero_point": "Asymmetric"}
+  {"bits": "B4", "config": 78, "group_size": "G32", "k": 6144, "m": 16384, "n": 2560, "phase": "Prefill", "row_stride": "Padded", "zero_point": "Symmetric"}
  ],
  "extended_configs": [
   {"config": 38, "variant": 129},
