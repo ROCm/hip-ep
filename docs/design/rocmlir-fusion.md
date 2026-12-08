@@ -17,6 +17,8 @@ fusion for the EP, `hip-rocmlir-compiler`, `rocmlir-pipeline` and the
 `hip-rocmlir-fusion` pipeline of `hip-mlir-opt`:
 
 ```
+func.func(hip-winograd-conv)           (only with HIPDNN_EP_WINOGRAD=1)
+func.func(hip-merge-sibling-matmuls)
 func.func(hip-hoist-pointwise-over-views)
 func.func(hip-rocmlir-prepare-quant)
 func.func(hip-fuse-rocmlir-elementwise)
@@ -28,6 +30,35 @@ hip-rocmlir-fusion-report        (only with a report file)
 
 The passes change only `main_graph`. `hip-decompose-conv-transpose` runs
 before the fusion, because rocMLIR has no transposed-convolution anchor.
+
+## hip-merge-sibling-matmuls
+
+Matmuls, gemms (with or without `transB`), 4-bit matmul_nbits ops and ungrouped
+convolutions that apply constant weights to one activation become one op over
+the weights concatenated along N (a convolution's output channels), and each
+result becomes a `tensor.extract_slice` of the merged result (a channel slice
+for a convolution). Convolutions must have equal kernel shape, strides, pads and
+dilations. The slices are strided views, so the merge pays only when the
+readers take them in place. A sibling therefore joins only in the entry block of
+`main_graph`, and only when its one reader is an anchor, through fusable views
+and pointwise ops that each have one reader. Each pointwise op takes the slice
+as an input; its other tensor inputs (a bias, say) must be static, since the
+prologue module takes them as kernel inputs. The anchor reads the slice as data
+(a filter, bias or gemm C does not count) and has only static operands. The anchor pass then
+takes the slice as a view of the anchor operand or inside a prologue module. A
+graph output, a reader in a nested region, or a HIP-op reader would copy it.
+
+The pointwise ops that follow every member of a group in the same way, such as
+a Relu after each convolution, run once on the merged result, before the slices.
+The kernel of the wide op then takes them as its epilogue, and the readers take
+plain slices that carry no pointwise work of their own. Only the leading ops
+that all members share move, and each member's remaining ops stay on its slice.
+An epilogue op must map one tensor operand element by element, take only inline
+scalar constants besides it, keep the type, and be the only reader of the op
+before it.
+
+The pass runs first so that `hip-rocmlir-prepare-quant` splits a merged
+matmul_nbits like any other.
 
 The fusion has two steps. The first step groups the pointwise ops into
 `hip.rocmlir_elementwise` modules without any anchor. The second step plans
@@ -349,6 +380,13 @@ as HIP transposes when the input innermost dimension has at least 8 elements
 (`peel-min-output-elements`). These limits are where peeling starts to win in a
 sweep of 2 to 256 elements on gfx1151; the crossover was the same for f16, f32
 and i8.
+A transpose that reads its source through an `expand_shape` is judged on the
+input side by the stride at which it reads its output innermost dimension
+instead of by the input innermost extent. This is the form the canonicalizer
+gives two transposes separated by a reshape once it composes them into one
+(`lib/Dialect/IR/HipTransposeReshapeCanonicalize.cpp`): the input innermost
+dimension is often a short fragment left in place, while the output innermost
+dimension is gathered at a large stride.
 The peeled transposes are:
 
 - a result transpose, with the static reshapes around it, that only module
@@ -448,17 +486,69 @@ the A operand of the second gemm through pointwise ops and row-only reshapes
   g <= 64) or a skinny-k MLP bottom (m >= 98304, n >= 512, k <= 13,
   g <= 256).
 
+### Attention
+
+Before the gemm-elementwise-gemm merge, a gemm kernel, the
+`hip.miopen.softmax` that reads its only result, and the gemm kernel that
+reads the softmax as its A operand merge into one kernel, which rocMLIR
+lowers to `rock.attention`. The gates are:
+
+- Q, K and V share one float element type. Each gemm reads a type in
+  `gemm-gemm-accel-types`, or f32 with a score matrix strictly larger than
+  `attention-f32-min-score-bytes`.
+- Both head dims (k of Q·Kᵀ and g of P·V) are static and at most 256.
+  rocMLIR tiles larger head dims, but none are tested, so they keep the
+  three kernels.
+- Lowered to rank-3 `tosa.matmul` the way HipToTosa does (a B with only
+  unit batch dims folds A's batch dims into m), both gemms have the same
+  batch and m and the second reduces over the first's n. A K shared across
+  batches with a batched V, or a reshape before the softmax that regroups
+  the score rows, keeps the three kernels.
+- The scores and the probabilities have no other reader, and the second gemm
+  does not transpose the probabilities.
+- Between the first gemm and the softmax sit only pointwise ops and
+  reshapes, in the first kernel or (reshapes) on the host, and the softmax's
+  last dim is the first gemm's n with as many elements as the gemm result.
+  A reshape keeps the row-major order, so each softmax row is still one score
+  row; this admits a relative-position bias added to the scores viewed as
+  [batch, rows, h, w] (rocMLIR folds the views and adds into the attention's
+  pre-softmax region). A transpose, slice or broadcast of the scores keeps
+  the three kernels.
+- Between the softmax and the second gemm sit only reshapes that regroup the
+  batch dims (rows and columns unchanged, in the second kernel or on the
+  host) and at most one cast. A cast there
+  must be matched by a cast to the softmax type in the first kernel (f16
+  gemm, cast to f32, f32 softmax, cast to f16, f16 gemm). Those are the
+  chains rocMLIR's attention matcher takes. It rejects others, and a gemm
+  kernel that fails to compile has no fallback.
+
+HipToTosa lowers an f16 or bf16 `hip.miopen.softmax` between casts to and
+from f32, so the merged attention's softmax (rocMLIR reads the casts as its
+softmax type) and every other rocMLIR softmax accumulate the exp and the row
+sum in f32; long score rows lose accuracy in f16.
+
+The f32 cutoff is the L2 size that the HIP runtime reports for device 0,
+used only when device 0 is the target chip (target features such as
+`:xnack-` are ignored). On a chip with a larger last-level cache behind L2,
+scores between the two sizes stay on chip unfused as well, so the L2 size is
+a lower bound and not a tuned threshold.
+A target that accelerates f32 lists it in `gemm-gemm-accel-types` and never
+reaches the cutoff. f16 and bf16 merge at every score size.
+
 ## Options
 
-`arch` and `gemm-gemm-accel-types` describe the target. `standalone-elementwise`
-and `int4-weights` are the fusion switches.
+`arch`, `gemm-gemm-accel-types` and `attention-f32-min-score-bytes` describe
+the target. `standalone-elementwise`, `int4-weights` and `attention` are the
+fusion switches.
 
 | Option | EP value | Effect |
 |---|---|---|
 | `arch=<gfx>` | detected | Stamps `rock.arch` on each kernel. |
-| `gemm-gemm-accel-types=<types>` | detected | The element types for the gemm-gemm gate. |
+| `gemm-gemm-accel-types=<types>` | detected | The element types for the gemm-gemm and attention gates. |
 | `standalone-elementwise=<bool>` | `true`; `false` with `HIPDNN_EP_ROCMLIR_NO_STANDALONE_ELEMENTWISE=1` | Outlines a module that no anchor takes as an elementwise kernel. |
 | `int4-weights=<bool>` | on when rocMLIR autotuning is on | Takes packed-int4 weight dequantizes into the kernel. |
+| `attention=<bool>` | on, off with `HIPDNN_EP_ROCMLIR_NO_ATTENTION=1` | Merges gemm -> softmax -> gemm into one attention kernel. |
+| `attention-f32-min-score-bytes=<n>` | `HIPDNN_EP_ROCMLIR_ATTENTION_F32_MIN_SCORE_BYTES`, else the L2 cache size of device 0 when it is the target arch, else 0 | When `gemm-gemm-accel-types` lacks f32, f32 attention merges only when its score matrix is strictly larger than `n` bytes, and `n = 0` keeps it apart. An f32 listed there merges at any size, like f16. |
 
 ## Tests and tools
 
@@ -480,6 +570,22 @@ and `int4-weights` are the fusion switches.
   session, so each compile that dumps takes the next sequence number `<N>`,
   counted across both kinds. Any other value is reported and ignored. A dump
   that cannot be written is reported and the compile goes on.
+- `HIPDNN_EP_ROCMLIR_PROBLEM_CACHE_RW=<file.json>` is the provider's
+  counterpart of `hip-rocmlir-compiler --enable-problem-cache-rw`. The file is
+  the external problem cache for the compile's autotune, and once the kernels
+  are embedded the winners the search benchmarked are merged into it (tiles
+  borrowed from the file are not written back). It is one table across
+  compiles, so unlike the dumps its path is not numbered. It needs autotune on;
+  with `HIP_ROCMLIR_SKIP_BENCHMARKING` it is ignored and says so. The file is
+  checked before the compile: one the rewrite would refuse (not a LUT, another
+  `gpu_arch`, malformed, read-only, not a regular file, in a directory it
+  cannot write to, or a `.fb`) is reported, then neither read nor updated, and
+  the compile goes on. A failed write is reported the same way.
+- `HIPDNN_EP_ROCMLIR_NEAREST_CONFIG=1` lets a problem-cache miss borrow the
+  tile of the nearest measured problem of the same kernel kind, instead of
+  searching. It is off by default, so the shipped LUT and an external problem
+  cache answer only for identical problem strings. `hip-rocmlir-compiler` reads
+  the same variable and also takes `--enable-nearest-config` for one run.
 - `HIPDNN_EP_ROCMLIR_FUSION_REPORT=<file>` (pipeline option `report`)
   appends one JSON line for each kernel and each host function. Two runs make
   the same kernels when their records are equal as multisets.

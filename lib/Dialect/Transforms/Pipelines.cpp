@@ -359,6 +359,13 @@ void mlir::hip::buildOnnxToHipPipelineTail(
   pm.addNestedPass<func::FuncOp>(
       mlir::hip::createPromoteStridedHipOperandsPass());
 
+  // 6b. Correctness: the Winograd kernel reads a few bytes around its input,
+  //     which is only safe inside a runtime pool (allocated with slack at
+  //     both ends). Copy any other input into a fresh alloc, which
+  //     hip-pool-allocs then pools. After promote-strided, whose copies are
+  //     already pooled allocs.
+  pm.addNestedPass<func::FuncOp>(mlir::hip::createWinogradGuardInputsPass());
+
   // 6c. Pool quality: normalize dynamic allocation sizes after all view and
   //     allocation rewrites, immediately before hip-pool-allocs.
   addPoolAllocsShapePreconditionPasses(pm);
@@ -400,7 +407,8 @@ void mlir::hip::buildGgmlToHipPipeline(OpPassManager &pm,
 
 void mlir::hip::buildOnnxToHipPipelineHead(OpPassManager &pm,
                                            hipdnnHandle_t handle,
-                                           CompiledGraphMap output_graphs) {
+                                           CompiledGraphMap output_graphs,
+                                           bool convIntegerQuantConv) {
   // Pre-lowering ONNX-dialect simplifications (currently: CastLike -> Cast
   // + drop dead type-donor function arguments). Pure ONNX dialect; runs
   // BEFORE hip-add-context-arg so it operates in the original ONNX
@@ -463,7 +471,13 @@ void mlir::hip::buildOnnxToHipPipelineHead(OpPassManager &pm,
     pm.addPass(createCompileHipDNNGraphsPass(handle, std::move(output_graphs)));
   }
 
-  pm.addPass(createConvertOnnxToHipPass());
+  if (convIntegerQuantConv) {
+    ConvertOnnxToHipPassOptions options;
+    options.convIntegerQuantConv = true;
+    pm.addPass(createConvertOnnxToHipPass(options));
+  } else {
+    pm.addPass(createConvertOnnxToHipPass());
+  }
 
   // Fold constant-parameter BatchNorm into the producing convolutions while
   // the conv -> add -> batch_norm chain is still as converted: this head is
@@ -587,15 +601,28 @@ void mlir::hip::buildRocMlirPipeline(
     OpPassManager &pm, const mlir::hip::RocMlirPipelineOptions &options) {
   // rocMLIR has no transposed-convolution anchor, so split conv_transpose into
   // plain convolutions before anything tries to outline a kernel around it.
-  pm.addPass(mlir::hip::createDecomposeConvTransposePass());
+  // The pipeline is registered on builtin.module and these passes are anchored
+  // on func.func. Nest them here, the same way the compiler driver does.
+  // hip-mlir-opt's implicit nesting would paper over addPass, but the default
+  // PassManager rejects that anchor mismatch.
+  pm.addNestedPass<func::FuncOp>(mlir::hip::createDecomposeConvTransposePass());
+  pm.addNestedPass<func::FuncOp>(
+      mlir::hip::createDecomposeMultiHeadAttentionPass());
   addRocMlirFusionPasses(pm, FuseRocMlirAnchorPassOptions());
-  pm.addPass(mlir::hip::createConvertHipToTosaPass());
+  pm.addNestedPass<func::FuncOp>(mlir::hip::createConvertHipToTosaPass());
   pm.addPass(mlir::createCanonicalizerPass());
 }
 
 void mlir::hip::addRocMlirFusionPasses(
     OpPassManager &pm, const FuseRocMlirAnchorPassOptions &fuseOptions,
-    llvm::StringRef reportPath) {
+    llvm::StringRef reportPath, bool winograd) {
+  if (winograd)
+    pm.addNestedPass<func::FuncOp>(createWinogradConvPass());
+  // After Winograd, which takes single convs by shape, so merging never
+  // changes which convs it rewrites. Before the quantize preparation, which
+  // splits hip.matmul_nbits into the chain the anchor fusion outlines: the
+  // merged op is split the same way.
+  pm.addNestedPass<func::FuncOp>(createMergeSiblingMatmulsPass());
   pm.addNestedPass<func::FuncOp>(createHoistPointwiseOverViewsPass());
   pm.addNestedPass<func::FuncOp>(createRocMlirPrepareQuantPass());
   pm.addNestedPass<func::FuncOp>(createFuseRocMlirElementwisePass());
@@ -617,6 +644,8 @@ void mlir::hip::buildRocMlirFusionPipeline(
                                         options.gemmGemmAccelTypes.end());
   fuseOptions.standaloneElementwise = options.standaloneElementwise;
   fuseOptions.int4Weights = options.int4Weights;
+  fuseOptions.attention = options.attention;
+  fuseOptions.attentionF32MinScoreBytes = options.attentionF32MinScoreBytes;
   addRocMlirFusionPasses(pm, fuseOptions, options.report);
 }
 

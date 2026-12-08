@@ -3604,6 +3604,21 @@
     },
     {
       "perf_config": "attn:mPerBlockG0=16,nPerBlockG0=16,nPerBlockG1=0,kPerBlock=64,kpack=1,numCTAs=1,numWaves=1,matrixInstrNonkdim=0,splitKFactor=1,numStages=2,wavesPerEU=0,gridGroupSize=0,useAsyncCopy=-1,useBlockPingpong=-1,useInThreadTranspose=-1,useBufferOps=-1,useBufferAtomics=-1,useReductionLayout=-1,useOptimizeEpilogue=-1,useBf16x3ForF32=-1"
+    },
+    {
+      "perf_config": "attn:mPerBlockG0=32,nPerBlockG0=32,nPerBlockG1=0,kPerBlock=16,kpack=1,numCTAs=1,numWaves=2,matrixInstrNonkdim=0,splitKFactor=1,numStages=1,wavesPerEU=0,gridGroupSize=0,useAsyncCopy=-1,useBlockPingpong=-1,useInThreadTranspose=-1,useBufferOps=-1,useBufferAtomics=-1,useReductionLayout=-1,useOptimizeEpilogue=-1,useBf16x3ForF32=-1"
+    },
+    {
+      "perf_config": "attn:mPerBlockG0=128,nPerBlockG0=32,nPerBlockG1=0,kPerBlock=16,kpack=1,numCTAs=1,numWaves=8,matrixInstrNonkdim=0,splitKFactor=1,numStages=2,wavesPerEU=0,gridGroupSize=0,useAsyncCopy=-1,useBlockPingpong=-1,useInThreadTranspose=-1,useBufferOps=-1,useBufferAtomics=-1,useReductionLayout=-1,useOptimizeEpilogue=-1,useBf16x3ForF32=-1"
+    },
+    {
+      "perf_config": "attn:mPerBlockG0=64,nPerBlockG0=32,nPerBlockG1=0,kPerBlock=16,kpack=1,numCTAs=1,numWaves=2,matrixInstrNonkdim=0,splitKFactor=1,numStages=1,wavesPerEU=0,gridGroupSize=0,useAsyncCopy=-1,useBlockPingpong=-1,useInThreadTranspose=-1,useBufferOps=-1,useBufferAtomics=-1,useReductionLayout=-1,useOptimizeEpilogue=-1,useBf16x3ForF32=-1"
+    },
+    {
+      "perf_config": "gemm:mPerBlock=16,nPerBlock=256,kPerBlock=4,kpack=1,numCTAs=1,numWaves=2,matrixInstrNonkdim=0,splitKFactor=4,numStages=2,wavesPerEU=0,gridGroupSize=0,useAsyncCopy=-1,useBlockPingpong=-1,useInThreadTranspose=-1,useBufferOps=-1,useBufferAtomics=-1,useReductionLayout=-1,useOptimizeEpilogue=-1,useBf16x3ForF32=-1"
+    },
+    {
+      "perf_config": "gemm:mPerBlock=16,nPerBlock=32,kPerBlock=8,kpack=1,numCTAs=1,numWaves=2,matrixInstrNonkdim=0,splitKFactor=1,numStages=2,wavesPerEU=0,gridGroupSize=0,useAsyncCopy=-1,useBlockPingpong=-1,useInThreadTranspose=-1,useBufferOps=-1,useBufferAtomics=-1,useReductionLayout=-1,useOptimizeEpilogue=-1,useBf16x3ForF32=-1"
     }
   ],
   "points": [
@@ -59011,6 +59026,90 @@
       "m": 1,
       "n": 256,
       "k": 92
+    },
+    {
+      "problem": "gfx1151\t20\t1\t-t f32 -out_datatype f32 -transA false -transB false -transO false -g 1 -m 1024 -n 1920 -k 640 -supportsSplitK true",
+      "config": 399,
+      "m": 1024,
+      "n": 1920,
+      "k": 640
+    },
+    {
+      "problem": "gfx1151\t20\t1\t-t f32 -out_datatype f32 -transA false -transB false -transO false -g 1 -m 256 -n 3840 -k 1280 -supportsSplitK true",
+      "config": 504,
+      "m": 256,
+      "n": 3840,
+      "k": 1280
+    },
+    {
+      "problem": "gfx1151\t20\t1\t-t f32 -out_datatype f32 -transA false -transB false -transO false -g 1 -m 4096 -n 960 -k 320 -inputFusions=addf,sqrt,divf,mulf,mulf,addf -supportsSplitK true",
+      "config": 233,
+      "m": 4096,
+      "n": 960,
+      "k": 320
+    },
+    {
+      "problem": "gfx1151\t20\t1\t-t f32 -out_datatype f32 -transA false -transB false -transO false -g 1 -m 77 -n 13440 -k 768 -supportsSplitK true",
+      "config": 372,
+      "m": 77,
+      "n": 13440,
+      "k": 768
+    },
+    {
+      "problem": "gfx1151\t20\t1\t-t f32 -out_datatype f32 -transA false -transB false -transO false -g 8 -m 256 -n 256 -k 160 -inputFusions=mulf,mulf -supportsSplitK true",
+      "config": 187,
+      "m": 256,
+      "n": 256,
+      "k": 160
+    },
+    {
+      "problem": "gfx1151\t20\t1\t-t f32 -out_datatype f32 -transA false -transB false -transO false -g 8 -m 256 -n 77 -k 160 -inputFusions=mulf -supportsSplitK true",
+      "config": 1056,
+      "m": 256,
+      "n": 77,
+      "k": 160
+    },
+    {
+      "problem": "gfx1151\t20\t1\t-t f32 -transQ false -transK false -transV false -transO false -causal false -return_lse false -split_kv 1 -num_heads_q 1 -num_heads_kv 1 -g 8 -seq_len_q 1024 -seq_len_k 1024 -head_dim_qk 80 -head_dim_v 80 -with-attn-scale false -with-attn-bias false -transBias false -inputFusions=mulf,mulf -supportsSplitK false",
+      "config": 1199,
+      "m": 1024,
+      "n": 1024,
+      "k": 80
+    },
+    {
+      "problem": "gfx1151\t20\t1\t-t f32 -transQ false -transK false -transV false -transO false -causal false -return_lse false -split_kv 1 -num_heads_q 1 -num_heads_kv 1 -g 8 -seq_len_q 1024 -seq_len_k 77 -head_dim_qk 80 -head_dim_v 80 -with-attn-scale false -with-attn-bias false -transBias false -inputFusions=mulf -supportsSplitK false",
+      "config": 1200,
+      "m": 1024,
+      "n": 77,
+      "k": 80
+    },
+    {
+      "problem": "gfx1151\t20\t1\t-t f32 -transQ false -transK false -transV false -transO false -causal false -return_lse false -split_kv 1 -num_heads_q 1 -num_heads_kv 1 -g 8 -seq_len_q 4096 -seq_len_k 77 -head_dim_qk 40 -head_dim_v 40 -with-attn-scale false -with-attn-bias false -transBias false -inputFusions=mulf -supportsSplitK false",
+      "config": 1201,
+      "m": 4096,
+      "n": 77,
+      "k": 40
+    },
+    {
+      "problem": "gfx1151\t20\t1\t-t f32 -out_datatype f32 -transA false -transB false -transO false -g 1 -m 77 -n 2304 -k 768 -outputFusions=addf -supportsSplitK true",
+      "config": 1202,
+      "m": 77,
+      "n": 2304,
+      "k": 768
+    },
+    {
+      "problem": "gfx1151\t20\t1\t-t f32 -out_datatype f32 -transA false -transB true -transO false -g 12 -m 77 -n 77 -k 64 -inputFusions=mulf -outputFusions=addf -supportsSplitK true",
+      "config": 1203,
+      "m": 77,
+      "n": 77,
+      "k": 64
+    },
+    {
+      "problem": "gfx1151\t20\t1\t-t f32 -out_datatype f32 -transA false -transB true -transO false -g 12 -m 77 -n 77 -k 64 -outputFusions=mulf,addf -supportsSplitK true",
+      "config": 888,
+      "m": 77,
+      "n": 77,
+      "k": 64
     }
   ],
   "fallbacks": []
