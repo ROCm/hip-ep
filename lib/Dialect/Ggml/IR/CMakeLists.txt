@@ -18,8 +18,8 @@ add_library(GgmlDialectIR STATIC
   ops/FlashAttentionExt.cpp
   ops/GatedDeltaNet.cpp
   ops/GetRows.cpp
-  ops/Glu.cpp
   ops/HyperConnection.cpp
+  ops/Glu.cpp
   ops/MulMat.cpp
   ops/Math.cpp
   ops/MulMatId.cpp
@@ -33,6 +33,7 @@ add_library(GgmlDialectIR STATIC
   ops/SoftMax.cpp
   ops/SsmConv.cpp
   ops/SsmScan.cpp
+  ops/SparseAttention.cpp
   ops/Store.cpp
   ops/SumRows.cpp
   ops/TopK.cpp

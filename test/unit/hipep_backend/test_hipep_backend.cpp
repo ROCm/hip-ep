@@ -929,6 +929,13 @@ void testDynamicSignature() {
   check(capture::dynamicSignature(attentionSplit(1, 256)) ==
             capture::dynamicSignature(attentionSplit(6, 256)),
         "a step of one token is one too (code of many runs it)");
+  // A sparse attention's bound on the cells a row keeps follows the context.
+  capture::SplitDescription small = attentionSplit(6, 256);
+  capture::SplitDescription large = attentionSplit(6, 512);
+  small.tensors[9].opParams[4] = 259;
+  large.tensors[9].opParams[4] = 2051;
+  check(capture::dynamicSignature(small) == capture::dynamicSignature(large),
+        "a sparse attention's cell bound is no other dynamic signature");
 }
 
 void testCompiledShapesFit() {
