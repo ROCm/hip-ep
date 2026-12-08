@@ -112,6 +112,7 @@ inline constexpr const char *kWrapSwish = "wrap_swish";   // hip.swish
 inline constexpr const char *kWrapPow = "wrap_pow";       // hip.pow
 inline constexpr const char *kWrapSwiglu = "wrap_swiglu"; // hip.swiglu
 inline constexpr const char *kWrapSwigluPromoted = "wrap_swiglu_promoted";
+inline constexpr const char *kWrapSwigluClamped = "wrap_swiglu_clamped";
 inline constexpr const char *kWrapSoftplus = "wrap_softplus"; // hip.softplus
 inline constexpr const char *kWrapElementwiseSub = "wrap_elementwise_sub";
 inline constexpr const char *kWrapRotaryEmbedding = "wrap_rotary_embedding";
@@ -134,6 +135,7 @@ inline constexpr const char *kWrapMultiHeadAttention =
     "wrap_multi_head_attention";
 inline constexpr const char *kWrapMatMulNBits = "wrap_matmul_nbits";
 inline constexpr const char *kWrapDequantBnb4 = "wrap_dequant_bnb4";
+inline constexpr const char *kWrapMatMulNBitsGroup = "wrap_matmul_nbits_group";
 inline constexpr const char *kWrapQMoE = "wrap_qmoe";
 inline constexpr const char *kWrapQMoEAmd = "wrap_qmoe_amd";
 inline constexpr const char *kWrapGatherBlockQuantized =
