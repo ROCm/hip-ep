@@ -35,13 +35,10 @@ env:
   # external/llvm-project is not built.
   ONNXRUNTIME_VERSION: "1.31.0"
   ONNXRUNTIME_PR_PATCHES: ""
-  OGA_VERSION: "0.19.0"
+  OGA_REF: "oga-v0.19.0-prs-2875-2593-2794-2795"
   # Space-separated microsoft/onnxruntime-genai PR numbers fetched from
-  # pull/<n>.diff and applied on top of v<OGA_VERSION>. Part of the OGA cache
-  # key. Remove a PR once it lands in the pinned OGA release.
-  # NOTE: Temporarily use a onnxruntime-genai fork until issues with original repo availability are resolved.
-  #       The fork has PR 2875 applied in v0.19.0 branch.
-  # OGA_PR_PATCHES: "2875"
+  # pull/<n>.diff and applied on top of OGA_REF. Part of the OGA cache key.
+  # Keep empty because OGA_REF already contains the required PR changes.
   OGA_PR_PATCHES: ""
   ACTIONS_ALLOW_USE_UNSECURE_NODE_VERSION: "true"
   AMDGPU_EP_REF: "f3dccce2a142567da050da1032617fb39db4086a"
@@ -534,7 +531,7 @@ jobs:
       - name: Compute cache key
         id: key
         shell: bash
-        run: echo "value=windows-oga-${{ env.OGA_VERSION }}-pr${{ env.OGA_PR_PATCHES }}-ort${{ env.ONNXRUNTIME_VERSION }}-ortpr${{ env.ONNXRUNTIME_PR_PATCHES }}" >> "$GITHUB_OUTPUT"
+        run: echo "value=windows-oga-${{ env.OGA_REF }}-pr${{ env.OGA_PR_PATCHES }}-ort${{ env.ONNXRUNTIME_VERSION }}-ortpr${{ env.ONNXRUNTIME_PR_PATCHES }}" >> "$GITHUB_OUTPUT"
 
       # Same as amdgpu: materialize a cache hit so the upload below always
       # publishes this run's copy. A later eviction must not strand the build.
@@ -601,10 +598,8 @@ jobs:
         if: steps.cache-oga.outputs.cache-hit != 'true'
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
-          # NOTE: Temporarily use a onnxruntime-genai fork until issues with original repo availability are resolved.
-          #repository: microsoft/onnxruntime-genai
-          repository: pschlan-amd/onnxruntime-genai
-          ref: v${{ env.OGA_VERSION }}
+          repository: cliu1003/onnxruntime-genai
+          ref: ${{ env.OGA_REF }}
           path: source-oga
           submodules: true
           # Full history: `git apply --3way` below resolves each hunk against the
@@ -650,6 +645,22 @@ jobs:
               throw "PR #$pr failed to apply (exit $LASTEXITCODE)"
             }
           }
+
+      - name: Redirect OGA extensions dependency
+        if: steps.cache-oga.outputs.cache-hit != 'true'
+        shell: pwsh
+        working-directory: ${{ github.workspace }}\source-oga
+        run: |
+          $path = "cmake/deps.txt"
+          $oldUrl = "https://github.com/microsoft/onnxruntime-extensions.git"
+          $newUrl = "https://github.com/cliu1003/onnxruntime_extensions-bak.git"
+          $content = Get-Content -Raw $path
+          if (-not $content.Contains($oldUrl)) {
+            throw "Expected OGA extensions dependency URL was not found in $path"
+          }
+          $content = $content.Replace($oldUrl, $newUrl)
+          Set-Content -Path $path -Value $content -NoNewline
+          Write-Host "Using OGA extensions dependency: $newUrl"
 
       - name: Prepare ORT_HOME for OGA
         if: steps.cache-oga.outputs.cache-hit != 'true'
