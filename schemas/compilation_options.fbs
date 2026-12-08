@@ -14,6 +14,10 @@ table CompilationOptions {
   verbose: bool = false;
   constants_file: string = "constants.bin";
   skip_constant_data: bool = false;
+  // Leave CalledValuePropagation out of the LLVM pipeline: it only annotates
+  // indirect calls, and is slow on one huge function of direct calls (a
+  // ggml split's).
+  skip_called_value_propagation: bool = false;
 }
 
 root_type CompilationOptions;
