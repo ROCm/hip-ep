@@ -926,6 +926,59 @@ int wrap_kquant_matmul(RuntimeState *state, const float *activation,
   return 0;
 }
 
+int wrap_kquant_mul_mat_id_q8_1(RuntimeState *state,
+                                const void *quantized_activations,
+                                const void *packed_weights,
+                                const int32_t *expert_ids, float *output,
+                                int64_t token_count, int64_t activation_routes,
+                                int64_t selected_experts, int64_t expert_count,
+                                int64_t N, int64_t K, int64_t format_id) {
+  (void)activation_routes, (void)expert_count;
+  if (!state || !quantized_activations || !packed_weights || !expert_ids ||
+      !output)
+    return -1;
+  MOCK_PRINT("[MOCK] wrap_kquant_mul_mat_id_q8_1(T=%lld, S=%lld, N=%lld, "
+             "K=%lld, format=%lld)\n",
+             (long long)token_count, (long long)selected_experts, (long long)N,
+             (long long)K, (long long)format_id);
+  return 0;
+}
+
+int wrap_kquant_mul_mat_id_swiglu_q8_1(
+    RuntimeState *state, const void *quantized_activations,
+    const void *gate_weights, const void *up_weights, const int32_t *expert_ids,
+    float *output, int64_t token_count, int64_t activation_routes,
+    int64_t selected_experts, int64_t expert_count, int64_t N, int64_t K,
+    int64_t gate_format_id, int64_t up_format_id) {
+  (void)activation_routes, (void)expert_count, (void)gate_format_id;
+  (void)up_format_id;
+  if (!state || !quantized_activations || !gate_weights || !up_weights ||
+      !expert_ids || !output)
+    return -1;
+  MOCK_PRINT("[MOCK] wrap_kquant_mul_mat_id_swiglu_q8_1(T=%lld, S=%lld, "
+             "N=%lld, K=%lld)\n",
+             (long long)token_count, (long long)selected_experts, (long long)N,
+             (long long)K);
+  return 0;
+}
+
+int wrap_kquant_mul_mat_id_weighted_sum_q8_1(
+    RuntimeState *state, const void *quantized_activations,
+    const void *packed_weights, const int32_t *expert_ids,
+    const float *route_weights, float *output, int64_t token_count,
+    int64_t selected_experts, int64_t expert_count, int64_t N, int64_t K,
+    int64_t format_id) {
+  (void)expert_count, (void)format_id;
+  if (!state || !quantized_activations || !packed_weights || !expert_ids ||
+      !route_weights || !output)
+    return -1;
+  MOCK_PRINT("[MOCK] wrap_kquant_mul_mat_id_weighted_sum_q8_1(T=%lld, "
+             "S=%lld, N=%lld, K=%lld)\n",
+             (long long)token_count, (long long)selected_experts, (long long)N,
+             (long long)K);
+  return 0;
+}
+
 int wrap_kquant_matmul_q8_1(RuntimeState *state,
                             const void *quantized_activation,
                             const void *packed_weights, float *output,
@@ -3438,6 +3491,27 @@ int wrap_scatter_nd(RuntimeState *state, void *data, void *indices,
              (long long)updates_rank, (long long)output_rank,
              (long long)reduction_id, hipdnn_ep_datatype_name(data_type),
              (long long)data_type, count_ptr != nullptr);
+  return 0;
+}
+
+int wrap_tensor_scatter(RuntimeState *state, void *data, void *updates,
+                        void *offsets, void *output, int64_t elem_bytes,
+                        int64_t batch, int64_t outer, int64_t axis_size,
+                        int64_t update_len, int64_t inner, int64_t circular,
+                        int64_t shape_mismatch) {
+  if (!state) {
+    fprintf(stderr, "Invalid state in wrap_tensor_scatter\n");
+    return -1;
+  }
+  (void)updates;
+  MOCK_PRINT("[MOCK] wrap_tensor_scatter(elem_bytes=%lld, batch=%lld, "
+             "outer=%lld, axis_size=%lld, update_len=%lld, inner=%lld, "
+             "circular=%lld, shape_mismatch=%lld, in_place=%d, "
+             "has_offsets=%d)\n",
+             (long long)elem_bytes, (long long)batch, (long long)outer,
+             (long long)axis_size, (long long)update_len, (long long)inner,
+             (long long)circular, (long long)shape_mismatch, data == output,
+             offsets != nullptr);
   return 0;
 }
 

@@ -30,6 +30,7 @@
 
 #include "hip/Dialect/IR/HipDialect.h"
 
+#include "batch_norm_fusion.hpp"
 #include "fusion_utils.hpp"
 #include "gelu_fusion.hpp"
 #include "hc_pre_mix_gemm_fusion.hpp"
@@ -860,6 +861,10 @@ constexpr unsigned kMatMulNBitsGroupBenefit = 1;
 constexpr unsigned kSwigluFusionBenefit = 2;
 constexpr unsigned kGeluFusionBenefit = 2;
 
+/// Rooted at the last op of the chain: the bias add, else the last multiply or
+/// divide.
+constexpr unsigned kBatchNormFusionBenefit = 2;
+
 /// The only pattern rooted at `hip.linear_attention`.
 constexpr unsigned kLinearAttentionGroupFoldBenefit = 1;
 
@@ -895,6 +900,8 @@ inline mlir::LogicalResult run(mlir::ModuleOp module,
   populateSwigluFusionPattern(patterns,
                               mlir::PatternBenefit(kSwigluFusionBenefit));
   populateGeluFusionPattern(patterns, mlir::PatternBenefit(kGeluFusionBenefit));
+  populateBatchNormFusionPattern(patterns,
+                                 mlir::PatternBenefit(kBatchNormFusionBenefit));
   populateLinearAttentionGroupFoldPattern(
       patterns, mlir::PatternBenefit(kLinearAttentionGroupFoldBenefit));
   populateScaledMaskedSoftmaxFusionPattern(
