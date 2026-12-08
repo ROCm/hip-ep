@@ -27,8 +27,10 @@ add_library(HipDialectTransforms STATIC
   # instantiates the driver, only ever sees their populate declarations.
   fusion_pattern/linear_attention_group_fold.cpp
   fusion_pattern/matmul_nbits_group.cpp
+  fusion_pattern/pad_pad_fusion.cpp
   fusion_pattern/patch_embed_conv_to_gemm.cpp
   fusion_pattern/gelu_fusion.cpp
+  fusion_pattern/reduce_chain_fusion.cpp
   fusion_pattern/runtime_shape.cpp
   fusion_pattern/swiglu_fusion.cpp
   fusion_pattern/scaled_masked_softmax_fusion.cpp
@@ -44,6 +46,7 @@ add_library(HipDialectTransforms STATIC
   FoldBatchNorm.cpp
   FoldLayerNorm.cpp
   FoldConstantExtracts.cpp
+  FoldExtractSlices.cpp
   ForwardConcatSlots.cpp
   FuseRocMlirAnchor.cpp
   FuseROCMlirReport.cpp
@@ -59,6 +62,7 @@ add_library(HipDialectTransforms STATIC
   LoopBodyToOutParams.cpp
   LowerAllocs.cpp
   MergeSiblingMatmuls.cpp
+  HoistPointwiseOverUpsample.cpp
   HoistPointwiseOverViews.cpp
   WinogradConv.cpp
   WinogradGuardInputs.cpp
@@ -70,12 +74,14 @@ add_library(HipDialectTransforms STATIC
   QLinearPlan.cpp
   QuantizedEpilogue.cpp
   RebiasUnsignedQuantize.cpp
+  RecognizeNearestUpsample.cpp
   RelaxMultiDynExpandShape.cpp
   RocMlirPreFusion.cpp
   RocMlirPrepareQuant.cpp
   ResolveExternConstants.cpp
   ResolveMemRefDims.cpp
   ResolveTensorDims.cpp
+  RecognizePermutation.cpp
   SinkQuantize.cpp
   SplitDuplicateDpsInits.cpp
   UseOutputAllocator.cpp

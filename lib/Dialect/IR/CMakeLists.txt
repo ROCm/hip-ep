@@ -6,21 +6,30 @@
 add_library(HipDialectIR STATIC
   HipCastCanonicalize.cpp
   HipCausalConvCanonicalize.cpp
+  HipGatherCanonicalize.cpp
   HipConstantData.cpp
   HipDialect.cpp
   HipDpsOpInterface.cpp
+  HipMulCanonicalize.cpp
   HipElementMoveInterface.cpp
   HipKQuantOps.cpp
+  HipPReluCanonicalize.cpp
   HipOpStateInterface.cpp
+  HipPadCanonicalize.cpp
   HipPoolCanonicalize.cpp
   RuntimeAccessOpInterface.cpp
   HipReadbackCanonicalize.cpp
+  HipReduceCanonicalize.cpp
   HipReifyResultShapesImpl.cpp
+  HipResizeCanonicalize.cpp
   HipShapeUtils.cpp
   HipShapeUtilsGather.cpp
+  HipGatherElementsCanonicalize.cpp
   HipShapeUtilsMatmulGemm.cpp
   HipShapeUtilsReduction.cpp
+  HipSqrtCanonicalize.cpp
   HipShapeUtilsShapeOps.cpp
+  HipTileExpandCanonicalize.cpp
   HipTransposeCanonicalize.cpp
   HipTransposeUnitDimCanonicalize.cpp
   HipTransposeReshapeCanonicalize.cpp
