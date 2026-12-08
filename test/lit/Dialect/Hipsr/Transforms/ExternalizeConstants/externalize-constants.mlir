@@ -11,7 +11,7 @@
 // CHECK-NEXT: }
 // CHECK-NEXT: }
 func.func @inline_value() -> tensor<4xf32, #hipsr.mem<device>> {
-  %0 = hipsr.constant {index = 3 : i64, offset = 999 : i64, size = 16 : i64, value = dense<[1.0, 2.0, 3.0, 4.0]> : tensor<4xf32>} : tensor<4xf32, #hipsr.mem<device>>
+  %0 = hipsr.constant {value = dense<[1.0, 2.0, 3.0, 4.0]> : tensor<4xf32>} : tensor<4xf32, #hipsr.mem<device>>
   return %0 : tensor<4xf32, #hipsr.mem<device>>
 }
 
@@ -114,7 +114,7 @@ module attributes {
   hipdnn.constant_sizes = array<i64: 16, 8>
 } {
   func.func @restamps_existing() -> tensor<4xf32, #hipsr.mem<device>> {
-    %0 = hipsr.constant {value = dense<[1.0, 2.0, 3.0, 4.0]> : tensor<4xf32>} : tensor<4xf32, #hipsr.mem<device>>
+    %0 = hipsr.constant {value = dense<[1.0, 2.0, 3.0, 4.0]> : tensor<4xf32>, offset = 999 : i64, size = 16 : i64, index = 3 : i64} : tensor<4xf32, #hipsr.mem<device>>
     return %0 : tensor<4xf32, #hipsr.mem<device>>
   }
 }

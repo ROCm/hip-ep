@@ -13,8 +13,8 @@ func.func @missing_steps(
   %result = hipsr.slice(%ctx)
       ins(%data : tensor<8xf16, #hipsr.mem<device>>)
       outs(%init : tensor<3xf16, #hipsr.mem<device>>)
-      <{starts_attr = array<i64: 1>, ends_attr = array<i64: 4>,
-       axes_attr = array<i64: 0>}>
+      {starts_attr = array<i64: 1>, ends_attr = array<i64: 4>,
+       axes_attr = array<i64: 0>}
       : tensor<3xf16, #hipsr.mem<device>>
   return %result : tensor<3xf16, #hipsr.mem<device>>
 }
@@ -32,8 +32,8 @@ func.func @starts_twice(
       ins(%data : tensor<8xf16, #hipsr.mem<device>>)
       starts(%starts : tensor<1xi64, #hipsr.mem<host>>)
       outs(%init : tensor<3xf16, #hipsr.mem<device>>)
-      <{starts_attr = array<i64: 1>, ends_attr = array<i64: 4>,
-       axes_attr = array<i64: 0>, steps_attr = array<i64: 1>}>
+      {starts_attr = array<i64: 1>, ends_attr = array<i64: 4>,
+       axes_attr = array<i64: 0>, steps_attr = array<i64: 1>}
       : tensor<3xf16, #hipsr.mem<device>>
   return %result : tensor<3xf16, #hipsr.mem<device>>
 }
@@ -52,8 +52,8 @@ func.func @dynamic_window_length(
       ins(%data : tensor<8xf16, #hipsr.mem<device>>)
       starts(%starts : tensor<?xi64, #hipsr.mem<host>>)
       outs(%init : tensor<3xf16, #hipsr.mem<device>>)
-      <{ends_attr = array<i64: 4>, axes_attr = array<i64: 0>,
-       steps_attr = array<i64: 1>}>
+      {ends_attr = array<i64: 4>, axes_attr = array<i64: 0>,
+       steps_attr = array<i64: 1>}
       : tensor<3xf16, #hipsr.mem<device>>
   return %result : tensor<3xf16, #hipsr.mem<device>>
 }
@@ -70,7 +70,7 @@ func.func @window_length_mismatch(
   %result = hipsr.slice(%ctx)
       ins(%data : tensor<8xf16, #hipsr.mem<device>>)
       outs(%init : tensor<3xf16, #hipsr.mem<device>>)
-      <{starts_attr = array<i64: 1, 2>, ends_attr = array<i64: 4>}>
+      {starts_attr = array<i64: 1, 2>, ends_attr = array<i64: 4>}
       : tensor<3xf16, #hipsr.mem<device>>
   return %result : tensor<3xf16, #hipsr.mem<device>>
 }
@@ -89,7 +89,7 @@ func.func @window_on_device(
       ins(%data : tensor<8xf16, #hipsr.mem<device>>)
       starts(%starts : tensor<1xi64, #hipsr.mem<device>>)
       outs(%init : tensor<3xf16, #hipsr.mem<device>>)
-      <{ends_attr = array<i64: 4>}>
+      {ends_attr = array<i64: 4>}
       : tensor<3xf16, #hipsr.mem<device>>
   return %result : tensor<3xf16, #hipsr.mem<device>>
 }
@@ -106,7 +106,7 @@ func.func @output_rank_mismatch(
   %result = hipsr.slice(%ctx)
       ins(%data : tensor<8x4xf16, #hipsr.mem<device>>)
       outs(%init : tensor<3xf16, #hipsr.mem<device>>)
-      <{starts_attr = array<i64: 1>, ends_attr = array<i64: 4>}>
+      {starts_attr = array<i64: 1>, ends_attr = array<i64: 4>}
       : tensor<3xf16, #hipsr.mem<device>>
   return %result : tensor<3xf16, #hipsr.mem<device>>
 }
@@ -123,8 +123,8 @@ func.func @output_longer_than_data(
   %result = hipsr.slice(%ctx)
       ins(%data : tensor<8x4xf16, #hipsr.mem<device>>)
       outs(%init : tensor<8x5xf16, #hipsr.mem<device>>)
-      <{starts_attr = array<i64: 1>, ends_attr = array<i64: 4>,
-       axes_attr = array<i64: 1>, steps_attr = array<i64: 1>}>
+      {starts_attr = array<i64: 1>, ends_attr = array<i64: 4>,
+       axes_attr = array<i64: 1>, steps_attr = array<i64: 1>}
       : tensor<8x5xf16, #hipsr.mem<device>>
   return %result : tensor<8x5xf16, #hipsr.mem<device>>
 }

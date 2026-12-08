@@ -28,7 +28,7 @@ def Hipsr_ConstantOp : Hipsr_Op<"constant", [ConstantLike, Pure]> {
 
   let results = (outs Hipsr_DeviceTensorOrMemRef:$result);
 
-  let assemblyFormat = "`{` (`index` `=` $index^ `,` `offset` `=` $offset `,` `size` `=` $size `,`)? `value` `=` $value `}` `:` type($result)";
+  let assemblyFormat = "attr-dict `:` type($result)";
 
   let hasFolder = 1;
   let hasVerifier = 1;

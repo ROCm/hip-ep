@@ -54,6 +54,6 @@ def Hipsr_PoolDomainOp : Hipsr_Op<"pool_domain", [
   // prints cleanly.
   let assemblyFormat = [{
     `(` ($operands^ `:` type($operands))? `)` $body
-    (`->` type($results)^)? `{` `domain_id` `=` $domain_id `}` attr-dict
+    (`->` type($results)^)? attr-dict
   }];
 }

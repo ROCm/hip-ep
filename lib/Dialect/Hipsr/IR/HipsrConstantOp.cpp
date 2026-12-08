@@ -16,16 +16,6 @@ using namespace mlir;
 using namespace mlir::hipsr;
 
 LogicalResult ConstantOp::verify() {
-  // index, offset and size describe one externalized blob and are printed as
-  // a single group, so they must be set together or not at all.
-  bool hasIndex = getIndexAttr() != nullptr;
-  bool hasOffset = getOffsetAttr() != nullptr;
-  bool hasSize = getSizeAttr() != nullptr;
-  if ((hasIndex || hasOffset || hasSize) &&
-      !(hasIndex && hasOffset && hasSize)) {
-    return emitOpError("index, offset and size must be set together");
-  }
-
   ElementsAttr value = getValue();
   if (auto dense = dyn_cast<DenseElementsAttr>(value)) {
     if (dense.isSplat() && dense.getNumElements() > 1) {

@@ -27,8 +27,8 @@ func.func @runtime_bound_without_barrier(%ctx: !hipsr.context,
       ins(%data : tensor<8xf16, #hipsr.mem<device>>)
       ends(%ends : tensor<1xi64, #hipsr.mem<host>>)
       outs(%init : tensor<?xf16, #hipsr.mem<device>>)
-      <{starts_attr = array<i64: 0>, axes_attr = array<i64: 0>,
-       steps_attr = array<i64: 1>}>
+      {starts_attr = array<i64: 0>, axes_attr = array<i64: 0>,
+       steps_attr = array<i64: 1>}
       : tensor<?xf16, #hipsr.mem<device>>
   return
 }
@@ -50,8 +50,8 @@ func.func @runtime_axes(%ctx: !hipsr.context,
       ins(%data : tensor<8x4xf16, #hipsr.mem<device>>)
       axes(%axes : tensor<1xi64, #hipsr.mem<host>>)
       outs(%init : tensor<?x?xf16, #hipsr.mem<device>>)
-      <{starts_attr = array<i64: 1>, ends_attr = array<i64: 4>,
-       steps_attr = array<i64: 1>}>
+      {starts_attr = array<i64: 1>, ends_attr = array<i64: 4>,
+       steps_attr = array<i64: 1>}
       : tensor<?x?xf16, #hipsr.mem<device>>
   return
 }
@@ -69,8 +69,8 @@ func.func @zero_step(%ctx: !hipsr.context,
   %result = hipsr.slice(%ctx)
       ins(%data : tensor<8xf16, #hipsr.mem<device>>)
       outs(%init : tensor<3xf16, #hipsr.mem<device>>)
-      <{starts_attr = array<i64: 1>, ends_attr = array<i64: 4>,
-       axes_attr = array<i64: 0>, steps_attr = array<i64: 0>}>
+      {starts_attr = array<i64: 1>, ends_attr = array<i64: 4>,
+       axes_attr = array<i64: 0>, steps_attr = array<i64: 0>}
       : tensor<3xf16, #hipsr.mem<device>>
   return
 }
@@ -89,8 +89,8 @@ func.func @repeated_axis(%ctx: !hipsr.context,
   %result = hipsr.slice(%ctx)
       ins(%data : tensor<8xf16, #hipsr.mem<device>>)
       outs(%init : tensor<3xf16, #hipsr.mem<device>>)
-      <{starts_attr = array<i64: 1, 2>, ends_attr = array<i64: 4, 5>,
-       axes_attr = array<i64: 0, -1>, steps_attr = array<i64: 1, 1>}>
+      {starts_attr = array<i64: 1, 2>, ends_attr = array<i64: 4, 5>,
+       axes_attr = array<i64: 0, -1>, steps_attr = array<i64: 1, 1>}
       : tensor<3xf16, #hipsr.mem<device>>
   return
 }
@@ -108,8 +108,8 @@ func.func @axis_out_of_range(%ctx: !hipsr.context,
   %result = hipsr.slice(%ctx)
       ins(%data : tensor<8xf16, #hipsr.mem<device>>)
       outs(%init : tensor<3xf16, #hipsr.mem<device>>)
-      <{starts_attr = array<i64: 1>, ends_attr = array<i64: 4>,
-       axes_attr = array<i64: 2>, steps_attr = array<i64: 1>}>
+      {starts_attr = array<i64: 1>, ends_attr = array<i64: 4>,
+       axes_attr = array<i64: 2>, steps_attr = array<i64: 1>}
       : tensor<3xf16, #hipsr.mem<device>>
   return
 }

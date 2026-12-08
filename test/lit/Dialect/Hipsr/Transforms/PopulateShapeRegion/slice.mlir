@@ -38,10 +38,10 @@ func.func @slice_constant_window(%ctx: !hipsr.context,
   %result = hipsr.slice(%ctx)
       ins(%data : tensor<8x?x6x?xf16, #hipsr.mem<device>>)
       outs(%init : tensor<3x?x2x?xf16, #hipsr.mem<device>>)
-      <{starts_attr = array<i64: 6, 1, -4>,
+      {starts_attr = array<i64: 6, 1, -4>,
        ends_attr = array<i64: 1, 5, 9223372036854775807>,
        axes_attr = array<i64: 0, 1, -2>,
-       steps_attr = array<i64: -2, 1, 2>}>
+       steps_attr = array<i64: -2, 1, 2>}
       : tensor<3x?x2x?xf16, #hipsr.mem<device>>
   return
 }
@@ -102,8 +102,8 @@ func.func @slice_runtime_bound(%ctx: !hipsr.context,
       ins(%data : tensor<?xf16, #hipsr.mem<device>>)
       ends(%ends : tensor<1xi64, #hipsr.mem<host>>)
       outs(%init : tensor<?xf16, #hipsr.mem<device>>)
-      <{starts_attr = array<i64: 0>, axes_attr = array<i64: 0>,
-       steps_attr = array<i64: 1>}>
+      {starts_attr = array<i64: 0>, axes_attr = array<i64: 0>,
+       steps_attr = array<i64: 1>}
       : tensor<?xf16, #hipsr.mem<device>>
   return
 }

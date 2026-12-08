@@ -75,7 +75,7 @@ def Hipsr_PlaceholderOp : Hipsr_Op<
 
   let assemblyFormat = [{
     `(` $ctx `)` (`ins` `(` $inputs^ `:` type($inputs) `)`)?
-    `{` `placeholder_type` `=` $placeholder_type `}` attr-dict `:` type($results) (`shape_region` $shape_region^)?
+    attr-dict `:` type($results) (`shape_region` $shape_region^)?
   }];
 
   let hasVerifier = 1;

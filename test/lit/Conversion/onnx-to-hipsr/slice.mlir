@@ -22,7 +22,7 @@
 // CHECK-NEXT:    %{{.+}} = hipsr.constant {value = dense<0> : tensor<1xi64>} : tensor<1xi64, #hipsr.mem<device>>
 // CHECK-NEXT:    %{{.+}} = hipsr.constant {value = dense<2> : tensor<1xi64>} : tensor<1xi64, #hipsr.mem<device>>
 // CHECK-NEXT:    %[[INIT:.+]] = hipsr.placeholder(%[[CTX]]) ins(%[[DATA]] : tensor<8x4xf16, #hipsr.mem<device>>) {placeholder_type = #hipsr.placeholder_type<normal>} : tensor<3x4xf16, #hipsr.mem<device>>
-// CHECK-NEXT:    %[[RESULT:.+]] = hipsr.slice(%[[CTX]]) ins(%[[DATA]] : tensor<8x4xf16, #hipsr.mem<device>>) outs(%[[INIT]] : tensor<3x4xf16, #hipsr.mem<device>>) <{axes_attr = array<i64: 0>, ends_attr = array<i64: 7>, starts_attr = array<i64: 1>, steps_attr = array<i64: 2>}> : tensor<3x4xf16, #hipsr.mem<device>>
+// CHECK-NEXT:    %[[RESULT:.+]] = hipsr.slice(%[[CTX]]) ins(%[[DATA]] : tensor<8x4xf16, #hipsr.mem<device>>) outs(%[[INIT]] : tensor<3x4xf16, #hipsr.mem<device>>) {axes_attr = array<i64: 0>, ends_attr = array<i64: 7>, starts_attr = array<i64: 1>, steps_attr = array<i64: 2>} : tensor<3x4xf16, #hipsr.mem<device>>
 // CHECK-NEXT:    return %[[RESULT]] : tensor<3x4xf16, #hipsr.mem<device>>
 // CHECK-NEXT:  }
 func.func @strided_window(%ctx: !hipsr.context,
@@ -66,7 +66,7 @@ func.func @strided_window(%ctx: !hipsr.context,
 // CHECK-NEXT:    } : tensor<1xi64, #hipsr.mem<host>>
 // CHECK-NEXT:    %{{.+}} = hipsr.constant {value = dense<0> : tensor<1xi64>} : tensor<1xi64, #hipsr.mem<device>>
 // CHECK-NEXT:    %[[INIT:.+]] = hipsr.placeholder(%[[CTX]]) ins(%[[DATA]], %[[ENDS]] : tensor<8xf16, #hipsr.mem<device>>, tensor<1xi64, #hipsr.mem<host>>) {placeholder_type = #hipsr.placeholder_type<barrier>} : tensor<?xf16, #hipsr.mem<device>>
-// CHECK-NEXT:    %[[RESULT:.+]] = hipsr.slice(%[[CTX]]) ins(%[[DATA]] : tensor<8xf16, #hipsr.mem<device>>) ends(%[[ENDS]] : tensor<1xi64, #hipsr.mem<host>>) outs(%[[INIT]] : tensor<?xf16, #hipsr.mem<device>>) <{axes_attr = array<i64: 0>, starts_attr = array<i64: 0>, steps_attr = array<i64: 1>}> : tensor<?xf16, #hipsr.mem<device>>
+// CHECK-NEXT:    %[[RESULT:.+]] = hipsr.slice(%[[CTX]]) ins(%[[DATA]] : tensor<8xf16, #hipsr.mem<device>>) ends(%[[ENDS]] : tensor<1xi64, #hipsr.mem<host>>) outs(%[[INIT]] : tensor<?xf16, #hipsr.mem<device>>) {axes_attr = array<i64: 0>, starts_attr = array<i64: 0>, steps_attr = array<i64: 1>} : tensor<?xf16, #hipsr.mem<device>>
 // CHECK-NEXT:    return %[[RESULT]] : tensor<?xf16, #hipsr.mem<device>>
 // CHECK-NEXT:  }
 func.func @computed_bound(%ctx: !hipsr.context, %data: tensor<8xf16>,
