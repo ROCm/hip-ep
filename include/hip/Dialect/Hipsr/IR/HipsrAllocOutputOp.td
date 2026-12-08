@@ -24,7 +24,7 @@ def Hipsr_AllocOutputOp : Hipsr_Op<"alloc_output",
                        I64Attr:$out_idx);
   let results = (outs AnyMemRef:$memref);
   let assemblyFormat = [{
-    `(` $ctx (`,` $dynamicSizes^ )? `)` `{` `out_idx` `=` $out_idx `}` attr-dict `:` type($memref)
+    `(` $ctx (`,` $dynamicSizes^ )? `)` attr-dict `:` type($memref)
   }];
   let hasVerifier = 1;
 }
