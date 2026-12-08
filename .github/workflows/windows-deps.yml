@@ -304,6 +304,10 @@ jobs:
           VCPKG="$(cygpath -u "$VCPKG_INSTALLATION_ROOT")"
           "$VCPKG/vcpkg.exe" install zstd:x64-windows-static
           ZSTD_PREFIX="$(cygpath -m "$VCPKG_INSTALLATION_ROOT")/installed/x64-windows-static"
+          # LLVM's Findzstd only treats an MSVC library as static when it is
+          # named zstd_static.lib; vcpkg's static triplet names it zstd.lib.
+          cp "$VCPKG/installed/x64-windows-static/lib/zstd.lib" \
+             "$VCPKG/installed/x64-windows-static/lib/zstd_static.lib"
 
           SRC="${{ runner.workspace }}/device-llvm-project"
           BUILD="${{ runner.workspace }}/build-device-llvm"
@@ -316,6 +320,7 @@ jobs:
             -DCMAKE_BUILD_TYPE=Release \
             -DLLVM_ENABLE_PROJECTS="clang;lld" \
             -DLLVM_TARGETS_TO_BUILD="AMDGPU;X86" \
+            -DCLANG_ENABLE_CIR=OFF \
             -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded \
             -DCMAKE_PREFIX_PATH="$ZSTD_PREFIX" \
             -DLLVM_ENABLE_ZLIB=OFF \
