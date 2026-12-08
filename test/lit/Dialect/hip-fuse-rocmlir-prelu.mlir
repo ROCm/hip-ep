@@ -3,8 +3,9 @@
 
 // A hip.prelu with a slope per channel is a pointwise op that lowers inside a
 // rocMLIR kernel, so the fusion takes it into the epilogue of the convolution
-// that produces its input, with the slope as a kernel argument, and a PRelu
-// with no anchor next to it stays a HIP op.
+// that produces its input, with the slope as a kernel argument, unless that
+// convolution keeps it outside for split-K, and a PRelu with no anchor next
+// to it stays a HIP op.
 
 // RUN: hip-mlir-opt --split-input-file --hip-rocmlir-fusion %s | FileCheck %s
 // RUN: hip-mlir-opt --split-input-file --hip-rocmlir-fusion \
@@ -96,4 +97,91 @@ func.func @main_graph(%ctx: !hip.context, %x: tensor<1x16x16x16xf32>,
   %p = hip.prelu(%ctx) ins(%x, %slope : tensor<1x16x16x16xf32>, tensor<16x1x1xf32>)
       outs(%ep : tensor<1x16x16x16xf32>) : tensor<1x16x16x16xf32>
   return %p : tensor<1x16x16x16xf32>
+}
+
+// -----
+
+// A convolution with a deep reduction and a small output next to it keeps the
+// PRelu outside (576 products per output, 12544 outputs): its bare kernel can
+// use split-K, which a PRelu in the epilogue would rule out.
+
+// CHECK-LABEL: func.func @mlir_conv_{{[0-9]+}}
+// CHECK-NOT: hip.prelu
+// CHECK-LABEL: func.func @main_graph
+// CHECK: %[[C:.*]] = hip.rocmlir(%{{.*}}) @mlir_conv_{{[0-9]+}} ins(
+// CHECK: %[[P:.*]] = hip.prelu(%{{.*}}) ins(%[[C]],
+// CHECK: return %[[P]]
+
+func.func @main_graph(%ctx: !hip.context, %x: tensor<1x64x14x14xf32>,
+                      %w: tensor<64x64x3x3xf32>, %slope: tensor<64x1x1xf32>)
+    -> tensor<1x64x14x14xf32> {
+  %e = tensor.empty() : tensor<1x64x14x14xf32>
+  %c = hip.conv(%ctx) ins(%x, %w : tensor<1x64x14x14xf32>, tensor<64x64x3x3xf32>)
+      outs(%e : tensor<1x64x14x14xf32>)
+      {dilations = [1, 1], group = 1 : i64, kernel_shape = [3, 3], pads = [1, 1, 1, 1], strides = [1, 1]} : tensor<1x64x14x14xf32>
+  %ep = tensor.empty() : tensor<1x64x14x14xf32>
+  %p = hip.prelu(%ctx) ins(%c, %slope : tensor<1x64x14x14xf32>, tensor<64x1x1xf32>)
+      outs(%ep : tensor<1x64x14x14xf32>) : tensor<1x64x14x14xf32>
+  return %p : tensor<1x64x14x14xf32>
+}
+
+// -----
+
+// The same convolution on a 64x64 map has 262144 outputs, more than 256 per
+// product of the reduction: the PRelu goes into the epilogue.
+
+// CHECK-LABEL: func.func @mlir_conv_prelu_{{[0-9]+}}
+// CHECK: hip.conv
+// CHECK: hip.prelu
+// CHECK-LABEL: func.func @main_graph
+// CHECK-NOT: hip.prelu
+// CHECK: hip.rocmlir(%{{.*}}) @mlir_conv_prelu_{{[0-9]+}}
+// CHECK-NOT: hip.prelu
+// CHECK: return
+
+func.func @main_graph(%ctx: !hip.context, %x: tensor<1x64x64x64xf32>,
+                      %w: tensor<64x64x3x3xf32>, %slope: tensor<64x1x1xf32>)
+    -> tensor<1x64x64x64xf32> {
+  %e = tensor.empty() : tensor<1x64x64x64xf32>
+  %c = hip.conv(%ctx) ins(%x, %w : tensor<1x64x64x64xf32>, tensor<64x64x3x3xf32>)
+      outs(%e : tensor<1x64x64x64xf32>)
+      {dilations = [1, 1], group = 1 : i64, kernel_shape = [3, 3], pads = [1, 1, 1, 1], strides = [1, 1]} : tensor<1x64x64x64xf32>
+  %ep = tensor.empty() : tensor<1x64x64x64xf32>
+  %p = hip.prelu(%ctx) ins(%c, %slope : tensor<1x64x64x64xf32>, tensor<64x1x1xf32>)
+      outs(%ep : tensor<1x64x64x64xf32>) : tensor<1x64x64x64xf32>
+  return %p : tensor<1x64x64x64xf32>
+}
+
+// -----
+
+// A PRelu that the first convolution keeps outside can still go in front of
+// the convolution that reads it, whose epilogue stays linear.
+
+// CHECK-LABEL: func.func @mlir_conv_{{[0-9]+}}
+// CHECK-NOT: hip.prelu
+// CHECK-LABEL: func.func @mlir_prelu_conv_{{[0-9]+}}
+// CHECK: %[[P:.*]] = hip.prelu
+// CHECK: hip.conv(%{{.*}}) ins(%[[P]],
+// CHECK-LABEL: func.func @main_graph
+// CHECK-NOT: hip.prelu
+// CHECK: %[[A:.*]] = hip.rocmlir(%{{.*}}) @mlir_conv_{{[0-9]+}} ins(
+// CHECK: hip.rocmlir(%{{.*}}) @mlir_prelu_conv_{{[0-9]+}} ins(%[[A]],
+// CHECK-NOT: hip.prelu
+// CHECK: return
+
+func.func @main_graph(%ctx: !hip.context, %x: tensor<1x64x14x14xf32>,
+                      %w: tensor<64x64x3x3xf32>, %slope: tensor<64x1x1xf32>,
+                      %w2: tensor<64x64x3x3xf32>) -> tensor<1x64x14x14xf32> {
+  %e = tensor.empty() : tensor<1x64x14x14xf32>
+  %c = hip.conv(%ctx) ins(%x, %w : tensor<1x64x14x14xf32>, tensor<64x64x3x3xf32>)
+      outs(%e : tensor<1x64x14x14xf32>)
+      {dilations = [1, 1], group = 1 : i64, kernel_shape = [3, 3], pads = [1, 1, 1, 1], strides = [1, 1]} : tensor<1x64x14x14xf32>
+  %ep = tensor.empty() : tensor<1x64x14x14xf32>
+  %p = hip.prelu(%ctx) ins(%c, %slope : tensor<1x64x14x14xf32>, tensor<64x1x1xf32>)
+      outs(%ep : tensor<1x64x14x14xf32>) : tensor<1x64x14x14xf32>
+  %e2 = tensor.empty() : tensor<1x64x14x14xf32>
+  %d = hip.conv(%ctx) ins(%p, %w2 : tensor<1x64x14x14xf32>, tensor<64x64x3x3xf32>)
+      outs(%e2 : tensor<1x64x14x14xf32>)
+      {dilations = [1, 1], group = 1 : i64, kernel_shape = [3, 3], pads = [1, 1, 1, 1], strides = [1, 1]} : tensor<1x64x14x14xf32>
+  return %d : tensor<1x64x14x14xf32>
 }
