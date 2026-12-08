@@ -175,7 +175,7 @@ public:
     // The scale attribute is f32; the split multiplies in the element type. An
     // f16 scale that rounds to zero, infinity, or a subnormal would change the
     // result (1e-8 becomes 0), where the runtime kernel scales in fp32. Check
-    // before creating any IR.
+    // before creating any IR. f32 does not narrow, so any f32 scale is kept.
     double scale = op.getScale().convertToFloat();
     if (scale == 0.0)
       scale = 1.0 / std::sqrt(static_cast<double>(headDim));
@@ -183,8 +183,9 @@ public:
     bool losesInfo = false;
     scaleValue.convert(cast<FloatType>(elementType).getFloatSemantics(),
                        APFloat::rmNearestTiesToEven, &losesInfo);
-    if (scaleValue.isInfinity() || scaleValue.isNaN() ||
-        (scale != 0.0 && (scaleValue.isZero() || scaleValue.isDenormal())))
+    if (elementType.isF16() &&
+        (scaleValue.isInfinity() || scaleValue.isNaN() ||
+         (scale != 0.0 && (scaleValue.isZero() || scaleValue.isDenormal()))))
       return rewriter.notifyMatchFailure(
           op, "scale does not survive conversion to the element type");
 

@@ -18,8 +18,12 @@ implements:
     scale  (default 1/sqrt(head_size) when 0.0)
     unidirectional  (0 = no mask, 1 = causal mask)
 
+  also exercised: the projection bias [3 * hidden] and the int32
+  key_padding_mask in its [B], [B, S_kv] and [B, S_q, S_kv] layouts, plus
+  malformed bias and mask extents, which the runtime must reject.
+
   not yet exercised here (validated by runtime to fail loudly):
-    bias / key_padding_mask / attention_bias
+    attention_bias
     past_key / past_value / past_sequence_length / cache_indirection
     present_key / present_value / qk outputs
     packed QKV layouts (rank-5 query, rank-5 key)
@@ -48,6 +52,8 @@ def _make_mha_model(
     scale: float = 0.0,
     unidirectional: int = 0,
     fp32: bool = False,
+    bias_len: int | None = None,
+    mask_shape: list[int] | None = None,
 ):
     """Build a self-/cross-attention MHA ONNX model (Q_K_V_BSNH).
 
@@ -55,6 +61,8 @@ def _make_mha_model(
     the runtime default (``1/sqrt(head_dim)``) -- matches GQA's convention
     and the LIT e2e test. ``fp32=True`` selects float tensors. The runtime
     kernel accepts fp16 only; float runs through the rocMLIR decomposition.
+    ``bias_len`` adds an fp16 ``bias`` input of that length (3 * hidden is the
+    valid size) and ``mask_shape`` an int32 ``key_padding_mask`` input.
     """
     hidden = num_heads * head_dim
     dtype = TensorProto.FLOAT if fp32 else TensorProto.FLOAT16
@@ -69,9 +77,24 @@ def _make_mha_model(
     # default the lowering propagates when the attribute is absent).
     eff_scale = scale if scale != 0.0 else float(1.0 / np.sqrt(head_dim))
 
+    graph_inputs = [query, key, value]
+    node_inputs = ["query", "key", "value"]
+    if bias_len is not None:
+        graph_inputs.append(helper.make_tensor_value_info("bias", dtype, [bias_len]))
+        node_inputs.append("bias")
+    if mask_shape is not None:
+        if bias_len is None:
+            node_inputs.append("")
+        graph_inputs.append(
+            helper.make_tensor_value_info(
+                "key_padding_mask", TensorProto.INT32, mask_shape
+            )
+        )
+        node_inputs.append("key_padding_mask")
+
     node = helper.make_node(
         "MultiHeadAttention",
-        ["query", "key", "value"],
+        node_inputs,
         ["output"],
         domain="com.microsoft",
         num_heads=num_heads,
@@ -82,7 +105,7 @@ def _make_mha_model(
     ms_opset = helper.make_opsetid("com.microsoft", 1)
     return make_model_from_nodes(
         [node],
-        [query, key, value],
+        graph_inputs,
         [output],
         extra_opsets=[ms_opset],
     )
@@ -103,6 +126,36 @@ def _qkv_inputs(
     k = rng.uniform(-scale, scale, [batch, seq_kv, hidden]).astype(dtype)
     v = rng.uniform(-scale, scale, [batch, seq_kv, hidden]).astype(dtype)
     return q, k, v
+
+
+def _bias_input(hidden, seed=7):
+    """A [3 * hidden] bias whose Q, K and V slices differ in value and scale.
+
+    The slices are scaled 0.5, 1 and 2, so a wrong slice offset in the runtime
+    changes the result well beyond the comparison tolerance.
+    """
+    rng = np.random.default_rng(seed)
+    bias = rng.uniform(-1.0, 1.0, 3 * hidden)
+    bias *= np.repeat([0.5, 1.0, 2.0], hidden)
+    return bias.astype(np.float16)
+
+
+def _mask_input(layout, batch, seq_q, seq_kv, seed=11):
+    """An int32 key_padding_mask in one of the three supported layouts.
+
+    Key 0 stays valid for every query, so no row is fully masked and the
+    reference and the runtime agree on the result under causal masking too.
+    """
+    rng = np.random.default_rng(seed)
+    if layout == "1d":
+        # Valid key length per batch entry; the last entry is unpadded.
+        lengths = rng.integers(1, seq_kv, batch)
+        lengths[-1] = seq_kv
+        return lengths.astype(np.int32)
+    shape = [batch, seq_kv] if layout == "2d" else [batch, seq_q, seq_kv]
+    mask = rng.integers(0, 2, shape).astype(np.int32)
+    mask[..., 0] = 1
+    return mask
 
 
 class TestMultiHeadAttention:
@@ -310,6 +363,142 @@ class TestMultiHeadAttention:
         actual, expected = rocmlir_session.run_sample(model, [q, k, v])
         _expect_path(rocmlir_session, decomposed=False)
         compare_outputs(actual, expected, atol=1e-2, rtol=1e-2, cos_threshold=0.999)
+
+
+class TestMultiHeadAttentionBiasAndMask:
+    """Projection bias and key_padding_mask, checked against ORT on the CPU.
+
+    The model runner disables CPU fallback, so the runtime kernel computes the
+    actual values.
+    """
+
+    @pytest.mark.parametrize(
+        "seq_q,seq_kv",
+        [
+            (1, 8),  # decode
+            (16, 16),  # prefill, self-attention
+            (4, 6),  # cross-attention
+        ],
+    )
+    def test_projection_bias(self, model_runner, seq_q, seq_kv):
+        """Distinct Q, K and V bias slices, on decode and prefill, batched."""
+        batch, num_heads, head_dim = 2, 4, 16
+        hidden = num_heads * head_dim
+        model = _make_mha_model(
+            batch, seq_q, seq_kv, num_heads, head_dim, bias_len=3 * hidden
+        )
+        q, k, v = _qkv_inputs(batch, seq_q, seq_kv, num_heads, head_dim)
+        actual, expected = model_runner.run_sample(
+            model, [q, k, v, _bias_input(hidden)]
+        )
+        compare_outputs(actual, expected, atol=1e-2, rtol=1e-2, cos_threshold=0.999)
+
+    @pytest.mark.parametrize("layout", ["1d", "2d", "3d"])
+    @pytest.mark.parametrize(
+        "seq_q,seq_kv,unidirectional",
+        [
+            (4, 6, 0),  # batched cross-attention
+            (8, 8, 1),  # batched self-attention with the causal mask
+        ],
+    )
+    def test_key_padding_mask(
+        self, model_runner, layout, seq_q, seq_kv, unidirectional
+    ):
+        """Each mask layout on a batch of two, with and without causal masking."""
+        batch, num_heads, head_dim = 2, 4, 16
+        mask = _mask_input(layout, batch, seq_q, seq_kv)
+        model = _make_mha_model(
+            batch,
+            seq_q,
+            seq_kv,
+            num_heads,
+            head_dim,
+            unidirectional=unidirectional,
+            mask_shape=list(mask.shape),
+        )
+        q, k, v = _qkv_inputs(batch, seq_q, seq_kv, num_heads, head_dim)
+        actual, expected = model_runner.run_sample(model, [q, k, v, mask])
+        compare_outputs(actual, expected, atol=1e-2, rtol=1e-2, cos_threshold=0.999)
+
+    def test_bias_with_key_padding_mask(self, model_runner):
+        """Both inputs together: the bias must not disturb the mask indexing."""
+        batch, seq_q, seq_kv, num_heads, head_dim = 2, 4, 6, 4, 16
+        hidden = num_heads * head_dim
+        mask = _mask_input("2d", batch, seq_q, seq_kv)
+        model = _make_mha_model(
+            batch,
+            seq_q,
+            seq_kv,
+            num_heads,
+            head_dim,
+            bias_len=3 * hidden,
+            mask_shape=list(mask.shape),
+        )
+        q, k, v = _qkv_inputs(batch, seq_q, seq_kv, num_heads, head_dim)
+        actual, expected = model_runner.run_sample(
+            model, [q, k, v, _bias_input(hidden), mask]
+        )
+        compare_outputs(actual, expected, atol=1e-2, rtol=1e-2, cos_threshold=0.999)
+
+    @pytest.mark.parametrize(
+        "case",
+        [
+            "short_bias",  # 3 * hidden - 1 elements: the V slice would overrun
+            "short_mask_2d",  # [B, S_kv - 1]
+            "short_mask_3d",  # [B, S_q, S_kv - 1]
+            "wrong_sq_mask_3d",  # [B, S_q + 1, S_kv]
+        ],
+    )
+    def test_malformed_extents_rejected(self, model_runner, case):
+        """A bias or mask whose extents do not match the problem must fail.
+
+        A well-formed twin of each model runs first, so a failure below comes
+        from the extents and not from the model or the setup.
+        """
+        batch, seq_q, seq_kv, num_heads, head_dim = 2, 4, 6, 4, 16
+        hidden = num_heads * head_dim
+        q, k, v = _qkv_inputs(batch, seq_q, seq_kv, num_heads, head_dim)
+
+        def build(bad):
+            bias_len = None
+            mask = None
+            if case == "short_bias":
+                bias_len = 3 * hidden - (1 if bad else 0)
+            elif case == "short_mask_2d":
+                mask = _mask_input("2d", batch, seq_q, seq_kv - (1 if bad else 0))
+            else:
+                mask = _mask_input(
+                    "3d",
+                    batch,
+                    seq_q + (1 if (bad and case == "wrong_sq_mask_3d") else 0),
+                    seq_kv - (1 if (bad and case == "short_mask_3d") else 0),
+                )
+            model = _make_mha_model(
+                batch,
+                seq_q,
+                seq_kv,
+                num_heads,
+                head_dim,
+                bias_len=bias_len,
+                mask_shape=None if mask is None else list(mask.shape),
+            )
+            feeds = [q, k, v]
+            if bias_len is not None:
+                feeds.append(_bias_input(hidden)[:bias_len])
+            if mask is not None:
+                feeds.append(mask)
+            return model, feeds
+
+        model, feeds = build(bad=False)
+        actual, expected = model_runner.run_sample(model, feeds, name=f"{case}_ok")
+        compare_outputs(actual, expected, atol=1e-2, rtol=1e-2, cos_threshold=0.999)
+
+        model, feeds = build(bad=True)
+        sub = model_runner._next_subdir(f"{case}_bad")
+        path = sub / "model.onnx"
+        path.write_bytes(model.SerializeToString())
+        with pytest.raises(Exception):
+            model_runner.backend.run(str(path), feeds)
 
 
 def _f16_merges(session) -> bool:

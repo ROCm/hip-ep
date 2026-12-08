@@ -172,6 +172,24 @@ func.func @main_graph(%ctx: !hip.context, %q: tensor<1x1x16xf16>,
 
 // -----
 
+// An f32 scale does not narrow, so even a subnormal one splits. Not named
+// main_graph: f32 splits in any function.
+// CHECK-LABEL: func.func @f32_subnormal_scale
+// CHECK-NOT: hip.multi_head_attention
+// CHECK: hip.matmul
+func.func @f32_subnormal_scale(%ctx: !hip.context, %q: tensor<1x4x16xf32>,
+                               %k: tensor<1x4x16xf32>, %v: tensor<1x4x16xf32>)
+    -> tensor<1x4x16xf32> {
+  %empty = tensor.empty() : tensor<1x4x16xf32>
+  %r = hip.multi_head_attention(%ctx) ins(%q, %k, %v : tensor<1x4x16xf32>,
+      tensor<1x4x16xf32>, tensor<1x4x16xf32>)
+      outs(%empty : tensor<1x4x16xf32>)
+      {num_heads = 2 : i64, scale = 1.000000e-40 : f32} : tensor<1x4x16xf32>
+  return %r : tensor<1x4x16xf32>
+}
+
+// -----
+
 // A scale above the f16 maximum (65504) rounds to infinity.
 // CHECK-LABEL: func.func @main_graph({{.*}}tensor<1x5x16xf16>
 // CHECK: hip.multi_head_attention
