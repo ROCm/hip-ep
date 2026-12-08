@@ -11,6 +11,13 @@ on:
         description: Cache key of the prebuilt LLVM/MLIR/LLD install prefix.
         required: true
         type: string
+      device_llvm_cache_key:
+        description: >-
+          Cache key of the device clang/lld from deps.txt device_llvm_project.
+          Empty compiles the HIP kernels with the TheRock SDK clang.
+        required: false
+        type: string
+        default: ""
       ort_cache_key:
         description: Cache key of the prebuilt ONNX Runtime install prefix.
         required: true
@@ -142,6 +149,69 @@ jobs:
       - name: Setup sccache
         uses: mozilla-actions/sccache-action@v0.0.9
 
+      - name: Restore device-llvm
+        id: restore-device-llvm
+        if: inputs.device_llvm_cache_key != ''
+        uses: actions/cache/restore@9255dc7a253b0ccc959486e2bca901246202afeb # v5.0.1
+        with:
+          path: ${{ runner.workspace }}/device-llvm
+          key: ${{ inputs.device_llvm_cache_key }}
+
+      - name: Download device-llvm
+        if: inputs.device_llvm_cache_key != '' && steps.restore-device-llvm.outputs.cache-hit != 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ inputs.device_llvm_cache_key }}
+          path: ${{ runner.workspace }}/device-llvm
+
+      # Extract the pinned SDK where cmake/deps.cmake expects its auto-download
+      # (<build>/_therock plus the pin stamp, so configure keeps it), then copy
+      # the device tools over the SDK's own. hipcc resolves clang from the SDK
+      # bin/, so only the HIP kernels change; host LLVM/MLIR is llvm-install.
+      - name: Overlay device LLVM onto TheRock SDK
+        if: inputs.device_llvm_cache_key != ''
+        shell: bash
+        run: |
+          set -euo pipefail
+          BUILD="../build/$(basename "$PWD")"
+          ROOT="$BUILD/_therock"
+          DEV="$(cygpath -u '${{ runner.workspace }}')/device-llvm"
+          LINE=$(grep -E '^therock_windows;' cmake/deps.txt)
+          URL=$(echo "$LINE" | cut -d';' -f2)
+          BASE=$(echo "$LINE" | cut -d';' -f3)
+          mkdir -p "$ROOT"
+          curl -sSL --fail -o "$BUILD/$BASE.tar.gz" "$URL/$BASE.tar.gz"
+          ( cd "$BUILD" && tar -xzf "$BASE.tar.gz" -C _therock --strip-components=1 )
+          printf '%s\n' "$BASE" > "$ROOT/.hip-ep-therock-pin"
+
+          echo "SDK clang before overlay:"
+          "$ROOT/bin/clang.exe" --version | head -1
+          for exe in "$DEV"/bin/*.exe; do
+            name=$(basename "$exe")
+            if [ -f "$ROOT/bin/$name" ]; then
+              cp -f "$exe" "$ROOT/bin/$name"
+              echo "  replaced bin/$name"
+            fi
+          done
+          # clang looks for its resource headers in ../lib/clang/<major>. Keep
+          # the SDK's lib/ and share/ under the device major if it differs.
+          DEV_VER=$(ls "$DEV/lib/clang")
+          SDK_VER=$(ls "$ROOT/lib/clang")
+          if [ "$DEV_VER" != "$SDK_VER" ]; then
+            mkdir -p "$ROOT/lib/clang/$DEV_VER"
+            cp -r "$ROOT/lib/clang/$SDK_VER/." "$ROOT/lib/clang/$DEV_VER/"
+          fi
+          rm -rf "$ROOT/lib/clang/$DEV_VER/include"
+          cp -r "$DEV/lib/clang/$DEV_VER/include" "$ROOT/lib/clang/$DEV_VER/include"
+
+          COMMIT=$(grep -E '^device_llvm_project;' cmake/deps.txt | cut -d';' -f3)
+          echo "SDK clang after overlay:"
+          "$ROOT/bin/clang.exe" --version | head -1
+          if ! "$ROOT/bin/clang.exe" --version | grep -q "$COMMIT"; then
+            echo "ERROR: SDK clang does not report device_llvm_project $COMMIT" >&2
+            exit 1
+          fi
+
       - name: Build hip-ep
         shell: bash
         run: |
@@ -151,6 +221,15 @@ jobs:
             --hip_arch "${{ env.HIP_ARCHITECTURES }}" \
             --cmake_prefix_path "${{ runner.workspace }}/ort-install;${{ runner.workspace }}/llvm-install" \
             --cmake_extra_defines CMAKE_DISABLE_FIND_PACKAGE_OpenSSL=ON
+
+      # Record which clang compiled the HIP kernels (SDK or device_llvm_project
+      # overlay) next to the package, so a perf diff can be traced to it.
+      - name: Report HIP device compiler
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p staging
+          "../build/$(basename "$PWD")/_therock/bin/clang.exe" --version | tee staging/hip-device-compiler.txt
 
       # -----------------------------------------------------------------------
       # Stage GPU test package:
