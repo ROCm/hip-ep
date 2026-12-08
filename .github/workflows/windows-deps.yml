@@ -17,10 +17,23 @@ name: Windows Deps
 # same github.sha, which on a pull request is the test merge commit.
 on:
   workflow_call:
+    inputs:
+      build_device_llvm:
+        description: >-
+          Build the device clang/lld from deps.txt device_llvm_project. Only
+          the Windows real build consumes it.
+        required: false
+        type: boolean
+        default: false
     outputs:
       llvm_cache_key:
         description: Cache key holding the LLVM/MLIR/LLD install prefix.
         value: ${{ jobs.llvm.outputs.cache_key }}
+      device_llvm_cache_key:
+        description: >-
+          Cache key holding the device clang/lld built from deps.txt
+          device_llvm_project. Empty when that row is absent.
+        value: ${{ jobs.device_llvm.outputs.cache_key }}
       ort_cache_key:
         description: Cache key holding the ONNX Runtime install prefix.
         value: ${{ jobs.ort.outputs.cache_key }}
@@ -193,6 +206,171 @@ jobs:
         with:
           path: ${{ runner.workspace }}/sccache-dir
           key: sccache-windows-deps-llvm-${{ env.SCCACHE_KEY_DATE }}
+
+  # Device-side clang/lld for the HIP kernels, built only when deps.txt has a
+  # device_llvm_project row. The tree holds just the tools the TheRock SDK
+  # ships in bin/ plus the clang resource headers; windows-build-real.yml
+  # copies them over the SDK. AMDGPU is the point of this build; X86 covers
+  # the host half of each HIP compile.
+  device_llvm:
+    if: inputs.build_device_llvm
+    runs-on: windows-2022
+    timeout-minutes: 360
+    concurrency:
+      group: deps-device-llvm-${{ github.ref }}-${{ github.sha }}
+      cancel-in-progress: false
+
+    outputs:
+      cache_key: ${{ steps.key.outputs.value }}
+
+    steps:
+      - name: Checkout deps manifest
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          path: source-hip-ep
+          sparse-checkout: cmake
+          fetch-depth: 1
+          show-progress: false
+
+      - name: Compute cache key
+        id: key
+        shell: bash
+        working-directory: source-hip-ep
+        run: |
+          set -euo pipefail
+          LINE=$(grep -E '^device_llvm_project;' cmake/deps.txt || true)
+          if [ -z "$LINE" ]; then
+            echo "deps.txt has no device_llvm_project; HIP kernels use the TheRock SDK clang"
+            echo "value=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          URL=$(echo "$LINE" | cut -d';' -f2)
+          COMMIT=$(echo "$LINE" | cut -d';' -f3)
+          if ! [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "ERROR: deps.txt device_llvm_project must pin a full commit, got '$COMMIT'" >&2
+            exit 1
+          fi
+          echo "url=$URL" >> "$GITHUB_OUTPUT"
+          echo "commit=$COMMIT" >> "$GITHUB_OUTPUT"
+          echo "value=windows-device-llvm-${COMMIT}" >> "$GITHUB_OUTPUT"
+
+      - name: Probe device-llvm
+        id: cache-device-llvm
+        if: steps.key.outputs.value != ''
+        uses: actions/cache/restore@9255dc7a253b0ccc959486e2bca901246202afeb # v5.0.1
+        with:
+          path: ${{ runner.workspace }}/device-llvm
+          key: ${{ steps.key.outputs.value }}
+
+      - name: Setup Python 3.14
+        if: steps.key.outputs.value != '' && steps.cache-device-llvm.outputs.cache-hit != 'true'
+        uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # v6.0.0
+        with:
+          python-version: "3.14"
+
+      - name: Setup MSVC environment
+        if: steps.key.outputs.value != '' && steps.cache-device-llvm.outputs.cache-hit != 'true'
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
+
+      - name: Prepare sccache local cache
+        if: steps.key.outputs.value != '' && steps.cache-device-llvm.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          echo "SCCACHE_DIR=${{ runner.workspace }}/sccache-dir" >> $GITHUB_ENV
+          echo "SCCACHE_KEY_DATE=$(date -u +'%Y%m%d')" >> $GITHUB_ENV
+
+      - name: Restore sccache directory
+        if: steps.key.outputs.value != '' && steps.cache-device-llvm.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@9255dc7a253b0ccc959486e2bca901246202afeb # v5.0.1
+        with:
+          path: ${{ runner.workspace }}/sccache-dir
+          key: sccache-windows-deps-device-llvm-${{ env.SCCACHE_KEY_DATE }}
+          restore-keys: |
+            sccache-windows-deps-device-llvm-
+
+      - name: Setup sccache
+        if: steps.key.outputs.value != '' && steps.cache-device-llvm.outputs.cache-hit != 'true'
+        uses: mozilla-actions/sccache-action@v0.0.9
+
+      - name: Build device clang/lld from source
+        if: steps.key.outputs.value != '' && steps.cache-device-llvm.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          # hip_utils.cmake passes --offload-compress, which needs a zstd-enabled
+          # clang-offload-bundler. Static zstd matches the static MSVC runtime.
+          VCPKG="$(cygpath -u "$VCPKG_INSTALLATION_ROOT")"
+          "$VCPKG/vcpkg.exe" install zstd:x64-windows-static
+          ZSTD_PREFIX="$(cygpath -m "$VCPKG_INSTALLATION_ROOT")/installed/x64-windows-static"
+
+          SRC="${{ runner.workspace }}/device-llvm-project"
+          BUILD="${{ runner.workspace }}/build-device-llvm"
+          OUT="${{ runner.workspace }}/device-llvm"
+          git init "$SRC"
+          git -C "$SRC" remote add origin "${{ steps.key.outputs.url }}"
+          git -C "$SRC" fetch --depth 1 origin "${{ steps.key.outputs.commit }}"
+          git -C "$SRC" checkout FETCH_HEAD
+          cmake -G Ninja -S "$SRC/llvm" -B "$BUILD" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DLLVM_ENABLE_PROJECTS="clang;lld" \
+            -DLLVM_TARGETS_TO_BUILD="AMDGPU;X86" \
+            -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded \
+            -DCMAKE_PREFIX_PATH="$ZSTD_PREFIX" \
+            -DLLVM_ENABLE_ZLIB=OFF \
+            -DLLVM_ENABLE_ZSTD=FORCE_ON \
+            -DLLVM_USE_STATIC_ZSTD=ON \
+            -DLLVM_INCLUDE_TESTS=OFF \
+            -DLLVM_INCLUDE_EXAMPLES=OFF \
+            -DLLVM_INCLUDE_BENCHMARKS=OFF \
+            -DCLANG_INCLUDE_TESTS=OFF \
+            -DCMAKE_C_COMPILER_LAUNCHER=sccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=sccache
+          # llvm-offload-binary only exists in newer LLVM trees.
+          TARGETS="clang clang-resource-headers lld clang-offload-bundler clang-linker-wrapper llvm-objcopy"
+          if ninja -C "$BUILD" -t query llvm-offload-binary >/dev/null 2>&1; then
+            TARGETS="$TARGETS llvm-offload-binary"
+          fi
+          cmake --build "$BUILD" --target $TARGETS
+
+          mkdir -p "$OUT/bin" "$OUT/lib/clang"
+          for t in clang lld clang-offload-bundler clang-linker-wrapper llvm-objcopy llvm-offload-binary; do
+            if [ -f "$BUILD/bin/$t.exe" ]; then
+              cp "$BUILD/bin/$t.exe" "$OUT/bin/"
+            fi
+          done
+          # clang and lld pick their mode from argv[0]; the alias targets are
+          # not built above, so copy the binaries under the alias names.
+          cp "$OUT/bin/clang.exe" "$OUT/bin/clang++.exe"
+          cp "$OUT/bin/lld.exe" "$OUT/bin/ld.lld.exe"
+          cp "$OUT/bin/lld.exe" "$OUT/bin/lld-link.exe"
+          cp -r "$BUILD/lib/clang/." "$OUT/lib/clang/"
+          "$OUT/bin/clang.exe" --version
+          ls -l "$OUT/bin" "$OUT/lib/clang"
+
+      - name: Save device-llvm
+        if: steps.key.outputs.value != '' && steps.cache-device-llvm.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@9255dc7a253b0ccc959486e2bca901246202afeb # v5.0.1
+        with:
+          path: ${{ runner.workspace }}/device-llvm
+          key: ${{ steps.key.outputs.value }}
+
+      - name: Upload device-llvm
+        if: steps.key.outputs.value != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.key.outputs.value }}
+          path: ${{ runner.workspace }}/device-llvm
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Save sccache directory
+        if: always() && steps.key.outputs.value != '' && steps.cache-device-llvm.outputs.cache-hit != 'true' && github.ref_name == 'main'
+        continue-on-error: true
+        uses: actions/cache/save@9255dc7a253b0ccc959486e2bca901246202afeb # v5.0.1
+        with:
+          path: ${{ runner.workspace }}/sccache-dir
+          key: sccache-windows-deps-device-llvm-${{ env.SCCACHE_KEY_DATE }}
 
   ort:
     runs-on: windows-2022
