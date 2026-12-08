@@ -140,7 +140,8 @@ class Model:
         if len(inputs) != len(self.inputs):
             raise ValueError(f"expected {len(self.inputs)} inputs, got {len(inputs)}")
         arrays = [
-            np.ascontiguousarray(array) if isinstance(array, np.ndarray) else array
+            # Not np.ascontiguousarray, which makes a 0-d array 1-d.
+            np.asarray(array, order="C") if isinstance(array, np.ndarray) else array
             for array in inputs
         ]
         for index, (array, info) in enumerate(zip(arrays, self.inputs)):
