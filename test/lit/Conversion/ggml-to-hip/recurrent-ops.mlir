@@ -60,6 +60,22 @@ func.func @fill_arange(%x: tensor<1x1x2x8xf32, #x>)
 
 // -----
 
+// An F16 fill (a mask's): the value broadcast in F16.
+
+#mask = #ggml.layout<ne = [8, 1, 1, 1], nb = [2, 16, 16, 16], offset = 0>
+
+// CHECK-LABEL: func.func @fill_half(
+// CHECK: hip.constant {value = dense<0.000000e+00> : tensor<1x1x1x1xf16>}
+// CHECK: hip.expand
+// CHECK-SAME: outs(%{{.*}} : tensor<1x1x1x8xf16>)
+func.func @fill_half(%x: tensor<1x1x1x8xf16, #mask>) -> tensor<1x1x1x8xf16, #mask> {
+  %filled = ggml.fill %x {value = 0.0 : f32}
+    : (tensor<1x1x1x8xf16, #mask>) -> tensor<1x1x1x8xf16, #mask>
+  return %filled : tensor<1x1x1x8xf16, #mask>
+}
+
+// -----
+
 // Rows of a state written through a view of them (llama.cpp zeroing a
 // recurrent state's cell): the state with those rows scattered in.
 
