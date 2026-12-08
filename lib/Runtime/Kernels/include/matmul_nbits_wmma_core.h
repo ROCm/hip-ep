@@ -111,6 +111,37 @@ void GemmFp16U4Impl(
     constexpr int PAD_K   = 8;
     constexpr int K_STR   = BK_T + PAD_K;
     constexpr int K_STEPS = BK_T / WMMA_TILE;
+    /* K-step order of the fenced dense loop (see there) for the two WT2x4 tiles,
+     * whose LLVM 121a4fbc schedule lost against ROCm 7.16 (a2529029).
+     * kWide24: 512-thread 128x256 WT2x4 tile; kNarrow24: 256-thread 128x128 WT2x4.
+     * kPackInBranch: pack the quant-group constants in the group branch, as the
+     *   original source does: the branch then waits for the scale load and, with
+     *   vmcnt counting in issue order, for the K-step's own A/B prefetch. The
+     *   WT4x4/WT4x2 tiles, and the full zero-point 128x256 / symmetric 128x128
+     *   WT2x4 tiles; other fenced tiles defer the packing to the dequant.
+     * kMidStepWait: the 128x256 WT2x4 tile waits for the prefetch after the
+     *   first K sub-step's WMMA (on GS > BK steps that skip the group branch).
+     * kPinnedDequant: full zero-point 128x256 WT2x4 tiles dequantize B word w
+     *   right before streamed row R - B_U32 + w (between the last WMMA rows,
+     *   where ROCm 7.16 put it) and store the next tile after all WMMA.
+     * kPinnedUnpiped: full symmetric 128x128 WT2x4 tiles keep the computeWMMA
+     *   order (B fragments of a sub-step, then the A rows) and dequantize word 0
+     *   before the last A row and the rest after its WT_N/2-th WMMA (7.16 order). */
+    constexpr bool kWide24   = WT_M == 2 && WT_N == 4 && THR_L >= 512;
+    constexpr bool kNarrow24 = WT_M == 2 && WT_N == 4 && THR_L < 512;
+    constexpr bool kPinnedDequant = kWide24 && USE_ZEROS && !BOUNDS_CHECK;
+    constexpr bool kPinnedUnpiped = kNarrow24 && !USE_ZEROS && !BOUNDS_CHECK;
+    constexpr bool kPackInBranch  = (WT_M == 4 && (WT_N == 4 || WT_N == 2)) ||
+                                    kPinnedDequant || kPinnedUnpiped;
+    /* Unchecked symmetric WT2x2 tiles with a single 16-deep sub-step (64x64 /
+     * 64x128 BK16) keep the K-step's WMMA ahead of the dequant: with only the
+     * dequant fence, LLVM 121a4fbc moved the WMMA behind the dequant VALU and
+     * so behind the prefetch's global wait (1.06x 7.16 at M64 K12288 N4096
+     * GS32). ROCm 7.16's dequant-first order fixed that row but cost the short-K
+     * rows of the same tiles up to 1.06x. */
+    constexpr bool kSingleStep22 = WT_M == 2 && WT_N == 2 && K_STEPS == 1 &&
+                                   !USE_ZEROS && !BOUNDS_CHECK;
+    constexpr bool kMidStepWait   = kWide24;
 
     /* A staging: one thread moves A_CH *contiguous* halfs of a single row, so
      * the tile costs one global load and one LDS store per chunk. The previous
@@ -332,6 +363,12 @@ void GemmFp16U4Impl(
      * predicate is needed here already because those tiles also defer the
      * quant-group constant packing (see loadGroupConstants). */
     constexpr bool kFencedLoop = !HIPDNN_WMMA_GFX12 && FUSED_DQ &&
+                                 /* Symmetric full WT2x2 tiles with two sub-steps and at most
+                                  * 512 threads keep the compiler's own loop: their stock
+                                  * LLVM 121a4fbc code did not regress, and the fenced order
+                                  * stored the next tile after the last WMMA pair. */
+                                 !(!USE_ZEROS && !BOUNDS_CHECK && WT_M == 2 && WT_N == 2 &&
+                                   K_STEPS >= 2 && THR_L <= 512) &&
                                  !EXPLICIT_TILE &&
                                  !CHECK_K_TAIL && !RUNTIME_OPTIONAL &&
                                  WT_M >= 2 && WT_N >= 2;
@@ -369,7 +406,7 @@ void GemmFp16U4Impl(
     };
     auto loadGroupConstants = [&](int grp) __attribute__((always_inline))
     {
-        if constexpr (kFencedLoop) {
+        if constexpr (kFencedLoop && !kPackInBranch) {
             grp_s16 = s_src[grp];
             if constexpr (USE_ZEROS) {
                 if constexpr (ZEROS_U8)
@@ -505,7 +542,7 @@ void GemmFp16U4Impl(
     {
         if (b_valid) {
             if constexpr (FUSED_DQ) {
-                if constexpr (kFencedLoop) packGroup();
+                if constexpr (kFencedLoop && !kPackInBranch) packGroup();
                 /* uint4 -> fp16 without a single v_cvt.
                  *
                  * OR-ing a nibble into the mantissa of fp16 1024.0 gives exactly
@@ -658,6 +695,52 @@ void GemmFp16U4Impl(
         }
     };
 
+    /* Plain-GEMM split (full plain tiles with the prefetch fence and two or
+     * more K sub-steps; the single-sub-step 64-row tiles keep the stock order,
+     * where the split measured up to 1.08x): the last sub-step reads
+     * all of its fragments, issues the WMMA of rows 0..WT_M-2, then runs
+     * mid() (the next tile's LDS store) and only then the last row's WMMA,
+     * so the store's latency overlaps Matrix Core work as with ROCm 7.16. */
+    auto computeSplitLast = [&](auto buf, auto&& mid) __attribute__((always_inline))
+    {
+        if constexpr (K_STEPS > 1) computeWMMA(buf, 0, K_STEPS - 1);
+        constexpr int ks = K_STEPS - 1;
+        const int k_off = hipdnn_wmma_k_off(sub);
+        half16 b_frag[WT_N];
+        half16 a_frag[WT_M];
+#pragma unroll
+        for(int wn = 0; wn < WT_N; wn++) {
+            int noff = (wcol * WT_N + wn) * WMMA_TILE;
+            u32x4* dst = reinterpret_cast<u32x4*>(&b_frag[wn]);
+            const u32x4* src = reinterpret_cast<const u32x4*>(stageB(buf, noff + lane, ks * WMMA_TILE + k_off));
+#pragma unroll
+            for(int i = 0; i < HIPDNN_WMMA_FRAG_ELEMS / 8; i++) dst[i] = src[i];
+        }
+#pragma unroll
+        for(int wm = 0; wm < WT_M; wm++) {
+            int moff = (wrow * WT_M + wm) * WMMA_TILE;
+            u32x4* dst = reinterpret_cast<u32x4*>(&a_frag[wm]);
+            const u32x4* src = reinterpret_cast<const u32x4*>(stageA(buf, moff + lane, ks * WMMA_TILE + k_off));
+#pragma unroll
+            for(int i = 0; i < HIPDNN_WMMA_FRAG_ELEMS / 8; i++) dst[i] = src[i];
+        }
+#pragma unroll
+        for(int wm = 0; wm < WT_M - 1; wm++)
+#pragma unroll
+            for(int wn = 0; wn < WT_N; wn++)
+                acc[wm][wn] = HIPDNN_WMMA_F32_16X16X16_F16(a_frag[wm], b_frag[wn], acc[wm][wn]);
+#if defined(__HIP_DEVICE_COMPILE__) && __has_builtin(__builtin_amdgcn_sched_barrier)
+        __builtin_amdgcn_sched_barrier(0);
+#endif
+        mid();
+#if defined(__HIP_DEVICE_COMPILE__) && __has_builtin(__builtin_amdgcn_sched_barrier)
+        __builtin_amdgcn_sched_barrier(0);
+#endif
+#pragma unroll
+        for(int wn = 0; wn < WT_N; wn++)
+            acc[WT_M - 1][wn] = HIPDNN_WMMA_F32_16X16X16_F16(a_frag[WT_M - 1], b_frag[wn], acc[WT_M - 1][wn]);
+    };
+
     /* Pipelined fragment schedule (fenced K loop with K_STEPS >= 2 or a
      * streamed B operand).
      *
@@ -695,7 +778,8 @@ void GemmFp16U4Impl(
         __builtin_amdgcn_sched_barrier(0x0676);
 #endif
     };
-    auto computePiped = [&](auto buf) __attribute__((always_inline))
+    /* dqWord(w): pinned dequant of B word w (kPinnedDequant only). */
+    auto computePiped = [&](auto buf, auto&& dqWord) __attribute__((always_inline))
     {
         const int k_off = hipdnn_wmma_k_off(sub);
         constexpr int R = K_STEPS * kPipeS;  // streamed rows per K-step
@@ -728,6 +812,17 @@ void GemmFp16U4Impl(
         for (int j = 0; j < R; j++) {
             const int ks = j / kPipeS;
             const int s  = j % kPipeS;
+            if constexpr (kPinnedDequant) {
+              if (j >= R - B_U32) {
+#if defined(__HIP_DEVICE_COMPILE__) && __has_builtin(__builtin_amdgcn_sched_barrier)
+                __builtin_amdgcn_sched_barrier(0);
+#endif
+                dqWord(j - (R - B_U32));
+#if defined(__HIP_DEVICE_COMPILE__) && __has_builtin(__builtin_amdgcn_sched_barrier)
+                __builtin_amdgcn_sched_barrier(0);
+#endif
+              }
+            }
 #pragma unroll
             for (int h = 0; h < kPipeH; h++) {
                 if constexpr (kStreamB)
@@ -742,6 +837,11 @@ void GemmFp16U4Impl(
                     fragFence();
                 }
             }
+            if constexpr (kMidStepWait && kFencedLoop) {
+#if defined(__HIP_DEVICE_COMPILE__)
+                if (j == kPipeS - 1) asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
+#endif
+            }
             if (j + kPipeD < R) {
                 fragFence();
                 ldStrm(j + kPipeD < R ? j + kPipeD : j);
@@ -755,7 +855,7 @@ void GemmFp16U4Impl(
     auto dequantRegs = [&](u32x4 (&dq)[B_U32]) __attribute__((always_inline))
     {
         if (b_valid) {
-            if constexpr (kFencedLoop) packGroup();
+            if constexpr (kFencedLoop && !kPackInBranch) packGroup();
             const half2v bias2 = __builtin_bit_cast(half2v, bias_pk);
             const half2v scale2 = __builtin_bit_cast(half2v, s_pk);
 #pragma unroll
@@ -778,6 +878,75 @@ void GemmFp16U4Impl(
         } else {
 #pragma unroll
             for (int w = 0; w < B_U32; w++) dq[w] = u32x4{0, 0, 0, 0};
+        }
+    };
+    /* One B word of dequantRegs (pinned dequant; group constants already packed). */
+    auto dequantWord = [&](u32x4 (&dq)[B_U32], int w) __attribute__((always_inline))
+    {
+        const half2v bias2 = __builtin_bit_cast(half2v, bias_pk);
+        const half2v scale2 = __builtin_bit_cast(half2v, s_pk);
+        const uint32_t packed = pf_b4[w];
+        const uint32_t lo = packed & 0x0F0F0F0Fu;
+        const uint32_t hi = (packed >> 4) & 0x0F0F0F0Fu;
+        u32x4 raw;
+        raw[0] = __builtin_amdgcn_perm(hi, lo, 0x0C040C00u);
+        raw[1] = __builtin_amdgcn_perm(hi, lo, 0x0C050C01u);
+        raw[2] = __builtin_amdgcn_perm(hi, lo, 0x0C060C02u);
+        raw[3] = __builtin_amdgcn_perm(hi, lo, 0x0C070C03u);
+#pragma unroll
+        for (int i = 0; i < 4; i++) {
+            const half2v q = __builtin_bit_cast(half2v, raw[i] | kMagicPk);
+            dq[w][i] = __builtin_bit_cast(uint32_t, (q + bias2) * scale2);
+        }
+    };
+    /* Unpipelined K-step with the dequant pinned between the last A row's WMMA
+     * (kPinnedUnpiped). */
+    auto computeWMMAPinned = [&](auto buf, u32x4 (&dq)[B_U32]) __attribute__((always_inline))
+    {
+        if constexpr (K_STEPS > 1) computeWMMA(buf, 0, K_STEPS - 1);
+        constexpr int ks = K_STEPS - 1;
+        const int k_off = hipdnn_wmma_k_off(sub);
+        half16 b_frag[WT_N];
+#pragma unroll
+        for(int wn = 0; wn < WT_N; wn++) {
+            int noff = (wcol * WT_N + wn) * WMMA_TILE;
+            u32x4* dst = reinterpret_cast<u32x4*>(&b_frag[wn]);
+            const u32x4* src = reinterpret_cast<const u32x4*>(stageB(buf, noff + lane, ks * WMMA_TILE + k_off));
+#pragma unroll
+            for(int i = 0; i < HIPDNN_WMMA_FRAG_ELEMS / 8; i++) dst[i] = src[i];
+        }
+#pragma unroll
+        for(int wm = 0; wm < WT_M; wm++) {
+            int moff = (wrow * WT_M + wm) * WMMA_TILE;
+            half16 a_frag;
+            u32x4* dst = reinterpret_cast<u32x4*>(&a_frag);
+            const u32x4* src = reinterpret_cast<const u32x4*>(stageA(buf, moff + lane, ks * WMMA_TILE + k_off));
+#pragma unroll
+            for(int i = 0; i < HIPDNN_WMMA_FRAG_ELEMS / 8; i++) dst[i] = src[i];
+            if (wm == WT_M - 1) {
+#if defined(__HIP_DEVICE_COMPILE__) && __has_builtin(__builtin_amdgcn_sched_barrier)
+                __builtin_amdgcn_sched_barrier(0);
+#endif
+                if constexpr (!kPackInBranch) packGroup();
+                dequantWord(dq, 0);
+#if defined(__HIP_DEVICE_COMPILE__) && __has_builtin(__builtin_amdgcn_sched_barrier)
+                __builtin_amdgcn_sched_barrier(0);
+#endif
+            }
+#pragma unroll
+            for(int wn = 0; wn < WT_N; wn++) {
+                acc[wm][wn] = HIPDNN_WMMA_F32_16X16X16_F16(a_frag, b_frag[wn], acc[wm][wn]);
+                if (wm == WT_M - 1 && wn == WT_N / 2 - 1) {
+#if defined(__HIP_DEVICE_COMPILE__) && __has_builtin(__builtin_amdgcn_sched_barrier)
+                    __builtin_amdgcn_sched_barrier(0);
+#endif
+#pragma unroll
+                    for (int w = 1; w < B_U32; w++) dequantWord(dq, w);
+#if defined(__HIP_DEVICE_COMPILE__) && __has_builtin(__builtin_amdgcn_sched_barrier)
+                    __builtin_amdgcn_sched_barrier(0);
+#endif
+                }
+            }
         }
     };
     auto storeRegs = [&](auto buf, const u32x4 (&dq)[B_U32]) __attribute__((always_inline))
@@ -931,9 +1100,23 @@ void GemmFp16U4Impl(
         {
             issueLoads(t + b_k8);
             prefetchFence();
-            if (warp_rows_live) computePiped(rd);
-            dequantFence();
-            storeToShared(wr);
+            if constexpr (kPinnedUnpiped) {
+                u32x4 dq[B_U32];
+                computeWMMAPinned(rd, dq);
+                dequantFence();
+                storeRegs(wr, dq);
+            } else if constexpr (kPinnedDequant) {
+                u32x4 dq[B_U32];
+                auto dqw = [&](int w) __attribute__((always_inline)) { dequantWord(dq, w); };
+                if (warp_rows_live) computePiped(rd, dqw);
+                else { for (int w = 0; w < B_U32; w++) dequantWord(dq, w); }
+                dequantFence();
+                storeRegs(wr, dq);
+            } else {
+                if (warp_rows_live) computePiped(rd, [](int) {});
+                dequantFence();
+                storeToShared(wr);
+            }
             HIPDNN_LDS_BARRIER();
             const StageOff read = rd;
             rd = wr;
@@ -966,7 +1149,8 @@ void GemmFp16U4Impl(
                 storeRegs(wr, dq);
             } else {
                 if (warp_rows_live) computeWMMA(rd, 0, K_STEPS);
-                dequantFence();
+                if constexpr (kSingleStep22) stepFence();
+                else dequantFence();
                 storeToShared(wr);
             }
             HIPDNN_LDS_BARRIER();
@@ -1002,8 +1186,12 @@ void GemmFp16U4Impl(
             if constexpr (kPlainPrefetchFence)
                 __builtin_amdgcn_sched_barrier(0x07C6);
 #endif
-            if (warp_rows_live) computeWMMA(buf, 0, K_STEPS);
-            storeToShared(nxt);
+            if constexpr (kPlainPrefetchFence && K_STEPS >= 2) {
+                computeSplitLast(buf, [&]() __attribute__((always_inline)) { storeToShared(nxt); });
+            } else {
+                if (warp_rows_live) computeWMMA(buf, 0, K_STEPS);
+                storeToShared(nxt);
+            }
             HIPDNN_LDS_BARRIER();
             buf = nxt;
         }

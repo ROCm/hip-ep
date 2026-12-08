@@ -738,9 +738,15 @@ void matmul_nbits_gemv_kernel(
                        ? 1
                        : static_cast<int>((M - m0) < TILE_M ? (M - m0) : TILE_M);
 
-    const int64_t k_blocks = (K + block_size - 1) / block_size;
+    /* block_size is a power of two (the group index below is k >> bs_shift),
+     * so the group count is a shift rather than a 64-bit division. With the PR
+     * build option -structurizecfg-skip-uniform-regions=false the division's
+     * 32-bit fast path was structurized out of line; decode blocks whose
+     * threads run at most one K iteration (K/32 < BLOCK_SIZE) pay it in full.
+     * Same value. */
     const int     bs_shift = __builtin_ctzll(
                                  static_cast<unsigned long long>(block_size));
+    const int64_t k_blocks = (K + block_size - 1) >> bs_shift;
 
     const __half* a_base;
     int64_t       a_stride;  // step between consecutive k
@@ -868,11 +874,38 @@ void matmul_nbits_gemv_kernel(
         // threadblock per row streams all of it once per row.
         uint4   b_pk[TILE_N];
         float   sv[TILE_N];
+        if constexpr (TILE_M == 1 && TILE_N == 1) {
+            /* Decode path, one column: the B word, then (fenced) the scale.
+             * With the PR build option -structurizecfg-skip-uniform-regions=false
+             * the unfenced order ran a 512-thread symmetric row 1.056x ROCm 7.16
+             * (0.974x with the fence). Same loads, same arithmetic. */
+            b_pk[0] = *reinterpret_cast<const uint4*>(&b_ptr(0)[idx * 16]);
+#if defined(__HIP_DEVICE_COMPILE__) && __has_builtin(__builtin_amdgcn_sched_barrier)
+            __builtin_amdgcn_sched_barrier(0);
+#endif
+            sv[0] = static_cast<float>(s_ptr(0)[grp]);
+        } else if constexpr (TILE_M == 1) {
+            /* Decode path, several columns: the scales first, then the B words.
+             * With the PR build option the scheduler kept the interleaved source
+             * order and split the B loads into short memory clauses around the
+             * scale address arithmetic (some symmetric M = 1 rows 1.05-1.07x
+             * ROCm 7.16); a fence after the B loads instead pinned the A window
+             * behind B (1.12x on TILE_N = 2). With the scale loads ahead, the
+             * loads issue as A, B and scale clauses, as with the default new
+             * compiler. Same loads, same arithmetic. */
+#pragma unroll
+            for (int tn = 0; tn < TILE_N; tn++)
+                sv[tn] = static_cast<float>(s_ptr(tn)[grp]);
+#pragma unroll
+            for (int tn = 0; tn < TILE_N; tn++)
+                b_pk[tn] = *reinterpret_cast<const uint4*>(&b_ptr(tn)[idx * 16]);
+        } else {
 #pragma unroll
         for (int tn = 0; tn < TILE_N; tn++) {
             b_pk[tn] = *reinterpret_cast<const uint4*>(
                             &b_ptr(tn)[idx * 16]);
             sv[tn]   = static_cast<float>(s_ptr(tn)[grp]);
+        }
         }
         // Hoisting the zero point costs TILE_N registers, which is only worth it
         // when there are rows to amortise it over; at TILE_M == 1 it stays where
@@ -4492,12 +4525,23 @@ constexpr int kWmmaVariantCuMode = 128;
 // spreading over the WGP. It changes the kernel attributes only, so each
 // entry point is defined once per mode from the same body. waves_per_eu is 1,
 // as in the measurements: on gfx11 every value up to 6 allows 256 VGPRs.
+/* With the PR build option -structurizecfg-skip-uniform-regions=false, LLVM
+ * 121a4fbc schedules the two-step store-first loop of the 512-thread 128x256
+ * WT2x4 BK32 entries (variant bit 2) with all 24 fragment reads of a step
+ * hoisted: 221-223 VGPRs, one workgroup per WGP, up to 1.29x ROCm 7.16 (which
+ * kept 191-192 VGPRs, two workgroups) and the default new compiler (153-158).
+ * waves_per_eu(6) bounds them at 168 VGPRs on the gfx11-generic register
+ * model, two workgroups per WGP on gfx1151 again. Other entries keep 1. */
+#define WMMAX_WAVES_EU(BM, BN, WM, WN, BK, V)                                   \
+    (((BM) == 128 && (BN) == 256 && (WM) == 2 && (WN) == 4 && (BK) == 32 &&     \
+      (((V) >> 2) & 1)) ? 6 : 1)
 #define MATMUL_NBITS_WMMAX_KERNEL(NAME, USE_ZEROS, MODE_ATTR)                    \
     template <int BM_T, int BN_T, int WT_M, int WT_N, bool BC, int BK_T,        \
               int VARIANT>                                                      \
     __global__ __attribute__((amdgpu_flat_work_group_size(                      \
         GEMM_WG_SZ(BM_T, BN_T, WT_M, WT_N), GEMM_WG_SZ(BM_T, BN_T, WT_M, WT_N)))) \
-    __attribute__((amdgpu_waves_per_eu(1))) MODE_ATTR void NAME(               \
+    __attribute__((amdgpu_waves_per_eu(WMMAX_WAVES_EU(BM_T, BN_T, WT_M, WT_N, BK_T, VARIANT)))) \
+    MODE_ATTR void NAME(                                                        \
         int M, int N, int K, const _Float16* __restrict__ A, int lda,           \
         const unsigned char* __restrict__ B_packed,                             \
         const _Float16* __restrict__ scales, const _Float16* __restrict__ zeros, \
@@ -4505,7 +4549,8 @@ constexpr int kWmmaVariantCuMode = 128;
         int swizzle_n, int b_row_bytes)                                         \
     {                                                                           \
         GemmFp16U4ImplX<BM_T, BN_T, WT_M, WT_N, USE_ZEROS, BC, BK_T,            \
-                        WMMAX_VARIANT_ARGS(VARIANT)>(                           \
+                        WMMAX_VARIANT_ARGS(VARIANT), false,                     \
+                        ((VARIANT) & kWmmaVariantCuMode) != 0>(                 \
             M, N, K, A, lda, B_packed, scales, zeros, group_size, num_groups_k, \
             C, ldc, swizzle_n, b_row_bytes);                                    \
     }
@@ -4522,6 +4567,7 @@ MATMUL_NBITS_WMMAX_KERNEL(MatMulNBitsWMMAX_ZP_CU, true, MATMUL_NBITS_CU_MODE)
 #undef MATMUL_NBITS_CU_MODE
 #undef MATMUL_NBITS_WMMAX_KERNEL
 #undef WMMAX_VARIANT_ARGS
+#undef WMMAX_WAVES_EU
 
 // Specialized ragged-batch WMMA entry for QMoE prefill. Each z slice is one
 // expert whose A/C rows begin at expert_row_offsets[e], while expert_counts
