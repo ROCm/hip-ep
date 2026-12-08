@@ -74,26 +74,6 @@ struct NearestConvTuneHit {
 bool implicitGemmDims(std::string_view problem, int64_t &m, int64_t &n,
                       int64_t &k);
 
-// M, N, and K of a plain gemm problem string: not a conv, attention, or
-// gemm-elementwise-gemm problem. False, and m/n/k left at 0, for any other
-// string.
-bool plainGemmDims(std::string_view problem, int64_t &m, int64_t &n,
-                   int64_t &k);
-
-// Extra perfConfigs to benchmark for a plain gemm with one output row, such
-// as a fully connected layer at batch 1. Such a gemm only streams its
-// weights. Without matrix instructions, the rocMLIR tuning spaces stop at K
-// tiles too short to keep enough loads in flight to fill the memory
-// bandwidth, and a fused epilogue such as a ReLU rules out split-K. Each
-// result is `base`
-// (a named `gemm:` perfConfig of the same problem) with a one-row,
-// narrow-N, long-K tile, its own numStages and numWaves, and no split-K;
-// tiles longer than the problem's K are left out. Empty for any other
-// problem, or when `base` is not a named `gemm:` perfConfig that has every
-// field these tiles set.
-std::vector<std::string> gemvPerfConfigs(std::string_view problem,
-                                         std::string_view base);
-
 // Rows whose perfConfig is gemm:/attn:. Anything else is skipped.
 bool loadProblemCacheLut(const uint8_t *data, size_t size, ProblemCacheLut &lut,
                          std::string &error);
