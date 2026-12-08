@@ -104,8 +104,7 @@ Graph::Graph(const hipep_backend_split_desc &desc) {
   // they are: the code writes nothing for them.
   // (A view of nothing inside memory of elements - a window of no states -
   // is nothing; one of rows of nothing - a step's h_nextn rows when it
-  // outputs none -, or one the split hands out, is made one row like the
-  // rows it views.)
+  // outputs none - is made one row like the rows it views.)
   std::set<const hip::ggml::Tensor *> inert;
   for (size_t i = 0; i < n; ++i) {
     hip::ggml::Tensor &tensor = storage_[i];
@@ -114,9 +113,8 @@ Graph::Graph(const hipep_backend_split_desc &desc) {
     const bool view = tensor.op == "VIEW" || tensor.op == "RESHAPE";
     const bool ofNothing =
         tensor.src[0] != nullptr && hip::ggml::nelements(*tensor.src[0]) == 0;
-    if ((view && !ofNothing && !tensorAt(desc, i).exported) ||
-        ((tensor.op == "CPY" || tensor.op == "FILL") &&
-         tensor.viewSrc != nullptr))
+    if ((view && !ofNothing) || ((tensor.op == "CPY" || tensor.op == "FILL") &&
+                                 tensor.viewSrc != nullptr))
       inert.insert(&tensor);
   }
   for (bool changed = true; changed;) {
