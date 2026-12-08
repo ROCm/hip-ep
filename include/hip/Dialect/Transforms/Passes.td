@@ -179,20 +179,25 @@ def OptimizeMemRefsPass : Pass<"hip-optimize-memrefs", "mlir::func::FuncOp"> {
 
 def RocMlirMaxPoolAsViewsPass
     : Pass<"hip-rocmlir-max-pool-as-views", "mlir::func::FuncOp"> {
-  let summary = "Spell a channels-last tiling max pool as views and hip.max";
+  let summary =
+      "Spell a channels-last tiling max pool as views and a compare chain";
   let description = [{
     hip.pool reads NCHW, so a max pool over a channels-last tensor arrives as
     transpose [0, 3, 1, 2] -> hip.pool -> transpose [0, 2, 3, 1]. When the
     window tiles the input (strides equal to kernel_shape, the kernel divides
     H and W, no padding or dilation, at most 16 window elements) and the
-    tensors are static floats, the pass rewrites the three ops on the
-    channels-last input: an expand_shape to [N, Ho, kh, Wo, kw, C], one
-    unit-stride extract_slice and collapse_shape per window offset, and a
-    chain of hip.max. The rocMLIR fusion folds those views into the kernel
-    that reads them, so neither transpose, the pool nor a copy of a sliced
-    input runs on its own. The pass looks only at the top-level block of
-    main_graph and runs before hip-fuse-rocmlir-elementwise, which groups the
-    hip.max chain.
+    tensors are static, non-empty and f16, bf16 or f32, the pass rewrites the
+    three ops on the channels-last input: an expand_shape to
+    [N, Ho, kh, Wo, kw, C], one unit-stride extract_slice and collapse_shape
+    per window offset, and the pool's reduction over those views. The
+    reduction starts from the pool's seed (-FLT_MAX stored in the element
+    type) and takes each view where hip.less finds it above the running
+    value, through hip.where, so it skips a NaN and gives the seed for a
+    window of NaN or -inf alone, as hip.pool does. The rocMLIR fusion folds
+    those views into the kernel that reads them, so neither transpose, the
+    pool nor a copy of a sliced input runs on its own. The pass looks only at
+    the top-level block of main_graph and runs before
+    hip-fuse-rocmlir-elementwise, which groups the reduction.
   }];
   let dependentDialects = ["mlir::tensor::TensorDialect"];
 }

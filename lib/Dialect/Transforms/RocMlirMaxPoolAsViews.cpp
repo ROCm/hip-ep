@@ -10,14 +10,21 @@
 //                                strides = [kh, kw], pads = 0, dilations = 1}
 //   %y = hip.transpose(%ctx) ins(%p) {perm = [0, 2, 3, 1]}
 //
-// becomes the max over the kh * kw window offsets of %x, each a unit-stride
-// view:
+// becomes the pool's reduction over the kh * kw window offsets of %x, each a
+// unit-stride view:
 //
 //   %e = tensor.expand_shape %x [[0], [1, 2], [3, 4], [5]]
 //       : tensor<NxHxWxC> into tensor<NxHoxkhxWoxkwxC>
+//   %m = hip.constant {value = dense<seed>}
 //   %s_ij = tensor.extract_slice %e[0, 0, i, 0, j, 0] [N, Ho, 1, Wo, 1, C]
 //   %v_ij = tensor.collapse_shape %s_ij [[0], [1, 2], [3, 4], [5]]
-//   %y = hip.max(... hip.max(%v_00, %v_01) ..., %v_ij)
+//   %c_ij = hip.less(%m, %v_ij)
+//   %m = hip.where(%c_ij, %v_ij, %m)
+//
+// with %y the last %m. This is the pool kernel's `if (v > best) best = v`
+// from its own seed (see getPoolSeed), not a hip.max chain: hip.max propagates
+// a NaN and has no seed, so a window that holds a NaN, or only -inf, would
+// change value.
 //
 // When %x reshapes another value, as a query sliced from a fused QKV and
 // regrouped into windows does, the views expand that value instead, through
@@ -28,6 +35,8 @@
 // kernel or the prologue of the kernel that reads %y. A window that tiles the
 // input (stride equal to the kernel, no padding or dilation) reads each
 // element once, as the pool does.
+
+#include "KernelOutline.h"
 
 #include "hip/Dialect/IR/HipDialect.h"
 #include "hip/Dialect/Transforms/Passes.h"
@@ -45,8 +54,8 @@ namespace mlir::hip {
 namespace {
 
 constexpr int64_t kPoolMax = 1;
-// Each window offset is one view and one hip.max; a larger window stays a
-// pool.
+// Each window offset is one view, one hip.less and one hip.where; a larger
+// window stays a pool.
 constexpr int64_t kMaxWindowElements = 16;
 
 SmallVector<int64_t> getI64Values(ArrayAttr attr) {
@@ -139,6 +148,18 @@ Value getReshapeSource(Value v) {
   return v;
 }
 
+// The value the pool kernels start a max from and return for a window with no
+// element above it: from_float<T>(-FLT_MAX) in
+// lib/Runtime/Kernels/hip/pool_kernel.hip, which rounds to -inf in f16 and
+// bf16.
+APFloat getPoolSeed(FloatType type) {
+  APFloat seed = APFloat::getLargest(APFloat::IEEEsingle(), /*Negative=*/true);
+  bool losesInfo = false;
+  seed.convert(type.getFloatSemantics(), APFloat::rmNearestTiesToEven,
+               &losesInfo);
+  return seed;
+}
+
 struct MaxPoolAsViews : OpRewritePattern<TransposeOp> {
   using OpRewritePattern::OpRewritePattern;
 
@@ -170,10 +191,14 @@ struct MaxPoolAsViews : OpRewritePattern<TransposeOp> {
     Value x = toNchw.getInput();
     auto xType = dyn_cast<RankedTensorType>(x.getType());
     auto yType = dyn_cast<RankedTensorType>(toNhwc->getResult(0).getType());
+    // A kernel takes f16, bf16 and f32. An f64 pool has a host kernel, which
+    // the reduction would not: it keeps the pool.
     if (!xType || !yType || !xType.hasStaticShape() ||
         !yType.hasStaticShape() || !isa<FloatType>(xType.getElementType()) ||
+        !isKernelIOType(xType) ||
         yType.getElementType() != xType.getElementType())
-      return rewriter.notifyMatchFailure(pool, "not static float tensors");
+      return rewriter.notifyMatchFailure(pool, "not static tensors of a "
+                                               "kernel float type");
     int64_t n = xType.getDimSize(0), h = xType.getDimSize(1),
             w = xType.getDimSize(2), c = xType.getDimSize(3);
     // ceil_mode adds a partial window only when the kernel does not divide
@@ -197,6 +222,9 @@ struct MaxPoolAsViews : OpRewritePattern<TransposeOp> {
     }
     if (!refinement)
       refinement = getCommonRefinement(xType.getShape(), xType.getShape());
+    // An empty tensor has no refinement, and no window to read.
+    if (!refinement)
+      return rewriter.notifyMatchFailure(pool, "empty input");
     // The refined dim that holds all of H (or W), so it can be split.
     auto spatialDim = [&](int64_t xDim) -> std::optional<int64_t> {
       for (int64_t r : refinement->bGroups[xDim])
@@ -255,7 +283,15 @@ struct MaxPoolAsViews : OpRewritePattern<TransposeOp> {
     SmallVector<OpFoldResult> strides(sliceShape.size(),
                                       rewriter.getIndexAttr(1));
 
-    Value result;
+    auto seedType = RankedTensorType::get({}, elementType);
+    APFloat seed = getPoolSeed(cast<FloatType>(elementType));
+    Value result = ConstantOp::create(
+                       rewriter, loc, seedType,
+                       DenseElementsAttr::get(
+                           seedType, rewriter.getFloatAttr(elementType, seed)))
+                       .getResult();
+    Type i1 = rewriter.getI1Type();
+    auto maskType = RankedTensorType::get(yType.getShape(), i1);
     for (int64_t i = 0; i < kh; ++i) {
       for (int64_t j = 0; j < kw; ++j) {
         SmallVector<OpFoldResult> offsets(sliceShape.size(),
@@ -266,14 +302,17 @@ struct MaxPoolAsViews : OpRewritePattern<TransposeOp> {
             rewriter, loc, sliceType, windowed, offsets, sizes, strides);
         Value view = tensor::CollapseShapeOp::create(rewriter, loc, yType,
                                                      slice, groups);
-        if (!result) {
-          result = view;
-          continue;
-        }
+        // An ordered compare is false for a NaN on either side, and the
+        // seed is not one, so a NaN in the window is skipped.
+        Value maskInit =
+            tensor::EmptyOp::create(rewriter, loc, yType.getShape(), i1);
+        Value greater = LessOp::create(rewriter, loc, TypeRange{maskType},
+                                       pool.getCtx(), result, view, maskInit)
+                            .getResult(0);
         Value init = tensor::EmptyOp::create(rewriter, loc, yType.getShape(),
                                              elementType);
-        result = MaxOp::create(rewriter, loc, TypeRange{yType}, pool.getCtx(),
-                               result, view, init)
+        result = WhereOp::create(rewriter, loc, TypeRange{yType}, pool.getCtx(),
+                                 greater, view, result, init)
                      .getResult(0);
       }
     }

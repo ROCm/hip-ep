@@ -6,9 +6,10 @@
 """Channels-last MaxPool (Transpose -> MaxPool -> Transpose) with rocMLIR forced on.
 
 hip-rocmlir-max-pool-as-views spells a pool whose window tiles the input as
-unit-stride views of the channels-last input and a chain of Max, which the
-rocMLIR fusion runs in one kernel, so neither transpose nor the pool runs on
-its own. The reference is ONNX Runtime's CPU EP running the original ops.
+unit-stride views of the channels-last input and the pool's reduction over
+them, which the rocMLIR fusion runs in one kernel, so neither transpose nor
+the pool runs on its own. The reference is ONNX Runtime's CPU EP running the
+original ops; for NaN and infinite inputs it is hip.pool's own reduction.
 """
 
 from __future__ import annotations
@@ -99,8 +100,8 @@ def _assert_pool_absorbed(dump_dir: Path) -> None:
             "HIPDNN_EP_IR_DUMP_PATH produced no IR, so the pool rewrite was not confirmed"
         )
     ir = "\n".join(path.read_text(encoding="utf-8", errors="replace") for path in dumps)
-    # The tail dump starts after rocMLIR fusion: the maxima run in a kernel,
-    # and no pool or transpose is left on the host.
+    # The tail dump starts after rocMLIR fusion: the reduction runs in a
+    # kernel, and no pool or transpose is left on the host.
     if "hip.rocmlir" not in ir:
         pytest.fail("no rocMLIR kernel ran, so the pool rewrite was not exercised")
     for op in ("hip.pool", "wrap_pool", "hip.transpose", "wrap_transpose"):
@@ -136,3 +137,48 @@ def test_max_pool_as_views_rocmlir(
     assert np.isfinite(actual[0]).all()
     tol = 2e-2 if dtype == np.float16 else 1e-4
     compare_outputs(actual, expected, atol=tol, rtol=tol)
+
+
+def _pool_reference(x, kernel, dtype):
+    """hip.pool's max: a NaN is skipped, and the running value starts at -FLT_MAX."""
+    n, h, w, c = x.shape
+    kh, kw = kernel
+    windows = x.astype(np.float32).reshape(n, h // kh, kh, w // kw, kw, c)
+    seed = np.float32(-np.finfo(np.float32).max)
+    best = np.fmax.reduce(windows, axis=(2, 4), initial=seed)
+    # -FLT_MAX is stored as -inf in f16.
+    with np.errstate(over="ignore"):
+        return best.astype(dtype)
+
+
+@pytest.mark.parametrize("dtype", [np.float16, np.float32], ids=["f16", "f32"])
+def test_max_pool_as_views_rocmlir_nonfinite(model_runner, monkeypatch, request, dtype):
+    """The rewrite keeps hip.pool's result for NaN and infinite elements.
+
+    ONNX Runtime's CPU MaxPool is not the reference here: what it returns for
+    a window that holds a NaN depends on where the NaN sits.
+    """
+    _require_rocmlir_build(request)
+    monkeypatch.setenv("HIPDNN_EP_ROCMLIR", "1")
+    x_shape, kernel = [1, 8, 8, 16], [2, 2]
+    nan, inf = np.nan, np.inf
+    # The window at the top left of one channel each, in row-major order.
+    windows = [
+        [nan, 1, 2, 3],
+        [1, 2, 3, nan],
+        [nan, nan, nan, nan],
+        [-inf, -inf, -inf, -inf],
+        [-inf, nan, nan, -inf],
+        [nan, -inf, -4, nan],
+        [inf, nan, 0, 1],
+    ]
+    with tempfile.TemporaryDirectory(prefix="max-pool-views-rocmlir-") as dump_dir:
+        monkeypatch.setenv("HIPDNN_EP_IR_DUMP_PATH", str(Path(dump_dir) / "ir.mlir"))
+        monkeypatch.setenv("HIPDNN_EP_IR_DUMP_AFTER_ONLY", "1")
+        model, in_shape = _make_model(x_shape, kernel, False, "none", dtype, seed=7)
+        x = np.random.default_rng(3).uniform(-1, 1, in_shape).astype(dtype)
+        for channel, window in enumerate(windows):
+            x[0, 0:2, 0:2, channel] = np.reshape(window, (2, 2))
+        actual, _ = model_runner.run_sample(model, [x])
+        _assert_pool_absorbed(Path(dump_dir))
+    np.testing.assert_array_equal(actual[0], _pool_reference(x, kernel, dtype))
