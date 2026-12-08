@@ -1862,6 +1862,15 @@ static int gqa_forward_hipblaslt(
                        present_value &&
                        (sq == 1 || gqa_no_expand_prefill_enabled());
   bool need_transpose = (sq > 1);
+  // hip_gqa_expand_kv takes the cache's per-group stride, present_seq * d, as
+  // an int; kv_span * d, its other int argument, is no larger.
+  if (!use_no_expand && present_seq * d > INT32_MAX) {
+    fprintf(stderr,
+            "GQA: %lld cache rows of head dim %lld exceed the KV expand's int "
+            "stride\n",
+            (long long)present_seq, (long long)d);
+    return -1;
+  }
 
   //===--------------------------------------------------------------------===//
   // Sliding-window narrowing of the decode key range
