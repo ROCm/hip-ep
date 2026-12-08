@@ -167,6 +167,25 @@ struct MultiHeadAttentionOpLowering
     Value elemSizeVal = createI64Const(elementSizeBytes);
     Value queryRankVal = createI64Const(queryRank);
 
+    // key_padding_mask rank and dim 0 let the runtime tell [B] key lengths
+    // from [B, seq_kv] / [B, seq_q, seq_kv] masks and from the unsupported
+    // [2B] / [3B] forms. Rank -1 marks a non-int32 mask for the runtime to
+    // reject.
+    Value maskRankVal = createI64Const(0);
+    Value maskDim0 = createI64Const(0);
+    if (op.getKeyPaddingMask()) {
+      auto maskType = cast<MemRefType>(op.getKeyPaddingMask().getType());
+      if (!maskType.getElementType().isInteger(32)) {
+        maskRankVal = createI64Const(-1);
+      } else {
+        maskRankVal = createI64Const(maskType.getRank());
+        if (maskType.getRank() >= 1)
+          maskDim0 =
+              getMemRefDimSize(maskType, /*dimIdx=*/0,
+                               adaptor.getKeyPaddingMask(), rewriter, loc);
+      }
+    }
+
     // === Build call ===
     // wrap_multi_head_attention signature (declared in hipdnn_ep_runtime.h).
     SmallVector<Type> paramTypes = {
@@ -193,7 +212,7 @@ struct MultiHeadAttentionOpLowering
         f32Type, // mask_filter_value
         f32Type, // scale
         i64Type, // unidirectional
-        // Shape info (7 values)
+        // Shape info (10 values)
         i64Type, // batch_size
         i64Type, // seq_len_q
         i64Type, // seq_len_kv
@@ -201,7 +220,9 @@ struct MultiHeadAttentionOpLowering
         i64Type, // v_hidden
         i64Type, // head_size
         i64Type, // query_rank
-        i64Type  // element_size_bytes
+        i64Type, // element_size_bytes
+        i64Type, // key_padding_mask_rank
+        i64Type  // key_padding_mask_dim0
     };
 
     FailureOr<LLVM::LLVMFuncOp> funcOp = LLVM::lookupOrCreateFn(
@@ -209,22 +230,22 @@ struct MultiHeadAttentionOpLowering
     if (failed(funcOp))
       return failure();
 
-    SmallVector<Value> args = {statePtr,
-                               // Per-instance op-state slot (threaded by
-                               // --assign-op-state-slots)
-                               getOpStateSlotValue(op, rewriter, loc),
-                               // Inputs (10)
-                               queryPtr, keyPtr, valuePtr, biasPtr,
-                               keyPaddingMaskPtr, attentionBiasPtr, pastKeyPtr,
-                               pastValuePtr, pastSequenceLengthPtr,
-                               cacheIndirectionPtr,
-                               // Outputs (4)
-                               outputPtr, presentKeyPtr, presentValuePtr, qkPtr,
-                               // Attributes (4)
-                               numHeads, maskFilterValue, scale, unidirectional,
-                               // Shape info (7)
-                               batchSize, seqLenQ, seqLenKV, queryHidden,
-                               vHidden, headSize, queryRankVal, elemSizeVal};
+    SmallVector<Value> args = {
+        statePtr,
+        // Per-instance op-state slot (threaded by
+        // --assign-op-state-slots)
+        getOpStateSlotValue(op, rewriter, loc),
+        // Inputs (10)
+        queryPtr, keyPtr, valuePtr, biasPtr, keyPaddingMaskPtr,
+        attentionBiasPtr, pastKeyPtr, pastValuePtr, pastSequenceLengthPtr,
+        cacheIndirectionPtr,
+        // Outputs (4)
+        outputPtr, presentKeyPtr, presentValuePtr, qkPtr,
+        // Attributes (4)
+        numHeads, maskFilterValue, scale, unidirectional,
+        // Shape info (10)
+        batchSize, seqLenQ, seqLenKV, queryHidden, vHidden, headSize,
+        queryRankVal, elemSizeVal, maskRankVal, maskDim0};
 
     LLVM::CallOp::create(rewriter, loc, *funcOp, args);
 

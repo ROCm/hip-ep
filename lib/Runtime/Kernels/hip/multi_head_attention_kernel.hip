@@ -391,3 +391,78 @@ extern "C" int hip_mha_flash_prefill(void *stream, const void *Q,
     return -1;
   }
 }
+
+namespace {
+
+constexpr int kMhaEltThreads = 256;
+
+__global__ void mha_add_bias_kernel(const _Float16 *__restrict__ src,
+                                    const _Float16 *__restrict__ bias,
+                                    _Float16 *__restrict__ dst, int64_t total,
+                                    int hidden) {
+  const int64_t stride = (int64_t)gridDim.x * blockDim.x;
+  for (int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; i < total;
+       i += stride)
+    dst[i] = (_Float16)((float)src[i] + (float)bias[i % hidden]);
+}
+
+// grid.y = B*N (one score matrix per head), grid.x covers sq*skv.
+__global__ void mha_key_padding_mask_f32_kernel(float *__restrict__ S,
+                                                const int32_t *__restrict__ mask,
+                                                int mask_rank, int N, int sq,
+                                                int skv, float fill) {
+  const int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+  const int64_t per_head = (int64_t)sq * skv;
+  if (idx >= per_head)
+    return;
+  const int bn = blockIdx.y;
+  const int b = bn / N;
+  const int i = (int)(idx / skv);
+  const int j = (int)(idx % skv);
+  bool masked;
+  if (mask_rank == 1)
+    masked = j >= mask[b];
+  else if (mask_rank == 2)
+    masked = mask[(int64_t)b * skv + j] == 0;
+  else
+    masked = mask[((int64_t)b * sq + i) * skv + j] == 0;
+  if (masked)
+    S[(int64_t)bn * per_head + idx] = fill;
+}
+
+}  // namespace
+
+extern "C" int hip_mha_add_bias(void *stream, const void *src, const void *bias,
+                                void *dst, int64_t rows, int hidden) {
+  if (rows <= 0 || hidden <= 0)
+    return -1;
+  const int64_t total = rows * hidden;
+  int64_t blocks = (total + kMhaEltThreads - 1) / kMhaEltThreads;
+  if (blocks > 65535)
+    blocks = 65535;
+  (void)hipGetLastError();
+  mha_add_bias_kernel<<<(unsigned)blocks, kMhaEltThreads, 0,
+                        reinterpret_cast<hipStream_t>(stream)>>>(
+      reinterpret_cast<const _Float16 *>(src),
+      reinterpret_cast<const _Float16 *>(bias),
+      reinterpret_cast<_Float16 *>(dst), total, hidden);
+  return (hipGetLastError() == hipSuccess) ? 0 : -1;
+}
+
+extern "C" int hip_mha_key_padding_mask_f32(void *stream, void *S,
+                                            const void *mask, int mask_rank,
+                                            int B, int N, int sq, int skv,
+                                            float fill) {
+  if (mask_rank < 1 || mask_rank > 3 || B <= 0 || N <= 0 || sq <= 0 ||
+      skv <= 0 || (int64_t)B * N > 65535)
+    return -1;
+  const int64_t per_head = (int64_t)sq * skv;
+  const int64_t blocks = (per_head + kMhaEltThreads - 1) / kMhaEltThreads;
+  (void)hipGetLastError();
+  mha_key_padding_mask_f32_kernel<<<dim3((unsigned)blocks, B * N),
+                                    kMhaEltThreads, 0,
+                                    reinterpret_cast<hipStream_t>(stream)>>>(
+      reinterpret_cast<float *>(S), reinterpret_cast<const int32_t *>(mask),
+      mask_rank, N, sq, skv, fill);
+  return (hipGetLastError() == hipSuccess) ? 0 : -1;
+}
