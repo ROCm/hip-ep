@@ -25489,7 +25489,7 @@
    "seq_q": 8136,
    "seq_kv": 16328,
    "splits": 0,
-   "config": 15
+   "config": 10
   },
   {
    "phase": "PrefillV8x",
@@ -25813,6 +25813,18 @@
    "seq_q": 256,
    "seq_kv": 16640,
    "config": 16,
+   "splits": 0
+  },
+  {
+   "batch": 1,
+   "config": 10,
+   "head_dim": "D128",
+   "kv_dtype": "Fp16",
+   "kv_num_heads": 8,
+   "num_heads": 40,
+   "phase": "PrefillV6x",
+   "seq_kv": 8192,
+   "seq_q": 8192,
    "splits": 0
   }
  ],
