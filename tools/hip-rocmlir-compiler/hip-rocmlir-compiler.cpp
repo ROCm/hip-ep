@@ -414,7 +414,8 @@ int main(int argc, char **argv) {
   // plain convolutions before the rocMLIR fusion outlines a kernel around it.
   pm.addNestedPass<mlir::func::FuncOp>(
       mlir::hip::createDecomposeConvTransposePass());
-  // As in CompilerDriver: a large f16 prefill is split into an attention kernel.
+  // As in CompilerDriver: a large f16 prefill is split into an attention
+  // kernel.
   mlir::hip::DecomposeMultiHeadAttentionPassOptions mhaOpts;
   mhaOpts.prefillMinScores = mlir::hip::resolveRocMlirMhaPrefillMinScores();
   pm.addNestedPass<mlir::func::FuncOp>(
