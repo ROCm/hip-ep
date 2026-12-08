@@ -98,6 +98,22 @@ func.func @decline_zero_points(%ctx: !hip.context, %a: tensor<1x8x320xf16>,
 
 // -----
 
+// CHECK-LABEL: func.func @decline_different_contexts
+// CHECK: hip.matmul_nbits(
+// CHECK: hip.hyper_connection_pre_mix
+// CHECK-NOT: hip.matmul_nbits_hc_pre_mix
+func.func @decline_different_contexts(%ctx: !hip.context, %other: !hip.context, %a: tensor<1x8x320xf16>,
+                              %b: tensor<10240x10x16xui8>, %s: tensor<10240x10xf16>,
+                              %x: tensor<1x8x10240xf16>) -> tensor<1x8x2560xf16> {
+  %e0 = tensor.empty() : tensor<1x8x10240xf16>
+  %g = hip.matmul_nbits(%ctx) ins(%a, %b, %s : tensor<1x8x320xf16>, tensor<10240x10x16xui8>, tensor<10240x10xf16>) outs(%e0 : tensor<1x8x10240xf16>) {K = 320 : i64, N = 10240 : i64, accuracy_level = 4 : i64, bits = 4 : i64, block_size = 32 : i64, zp_elem_size = 0 : i64} : tensor<1x8x10240xf16>
+  %e1 = tensor.empty() : tensor<1x8x2560xf16>
+  %y = hip.hyper_connection_pre_mix(%other) ins(%x, %g : tensor<1x8x10240xf16>, tensor<1x8x10240xf16>) outs(%e1 : tensor<1x8x2560xf16>) {branches = 4 : i64, flattened = 1 : i64, gate_layout = "feature", gate_sigmoid = 1 : i64, hidden = 2560 : i64, reduction_scale = 2.500000e-01 : f32} : tensor<1x8x2560xf16>
+  return %y : tensor<1x8x2560xf16>
+}
+
+// -----
+
 // CHECK-LABEL: func.func @decline_row_offset
 // CHECK: hip.matmul_nbits(
 // CHECK-SAME: row_offset = 8 : i64

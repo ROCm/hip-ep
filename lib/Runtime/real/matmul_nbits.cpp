@@ -595,7 +595,7 @@ int wrap_matmul_nbits_hc_pre_mix(
   if (!state || !A || !B || !scales || !streams || !output || rows < 0 ||
       branches <= 0 || hidden <= 0 || N != branches * hidden) {
     fprintf(stderr,
-            "wrap_matmul_nbits_hc_pre_mix: invalid arguments (rows=%lld "
+            "error: wrap_matmul_nbits_hc_pre_mix: invalid arguments (rows=%lld "
             "N=%lld branches=%lld hidden=%lld)\n",
             (long long)rows, (long long)N, (long long)branches,
             (long long)hidden);
@@ -621,10 +621,12 @@ int wrap_matmul_nbits_hc_pre_mix(
         static_cast<int>(hidden), static_cast<int>(K),
         static_cast<int>(block_size), A, B, scales, streams, output,
         reduction_scale, hipdnn_ep_state_get_hc_gate_scratch(state));
-    if (rc == 0)
-      return 0;
-    RUNTIME_DEBUG_LOG(
-        "[REAL] matmul_nbits_hc_pre_mix fused rc=%d, running the pair\n", rc);
+    if (rc > 0)
+      fprintf(stderr,
+              "error: wrap_matmul_nbits_hc_pre_mix: launch failed: %s\n",
+              hipGetErrorString(static_cast<hipError_t>(rc)));
+    if (rc != -1)
+      return rc;
   }
 
   const size_t gate_bytes = static_cast<size_t>(rows) * static_cast<size_t>(N) *
