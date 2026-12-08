@@ -872,6 +872,8 @@ public:
       if (std::optional<Decomposition> kind = getAnchorKind(&op, int4Weights))
         plans.push_back({&op, *kind, {}, {}});
     for (KernelPlan &plan : plans)
+      claimInputViews(plan);
+    for (KernelPlan &plan : plans)
       planEpilogue(plan);
     for (KernelPlan &plan : plans)
       planPrologue(plan);
@@ -965,7 +967,8 @@ private:
            op->hasOneUse()) {
       path.push_back(op);
       op = *op->user_begin();
-      if (op->getBlock() != &block || taken.contains(op))
+      if (op->getBlock() != &block || taken.contains(op) ||
+          inputViews.contains(op))
         return nullptr;
     }
     return op;
@@ -989,9 +992,45 @@ private:
     return inputs && llvm::all_of(*inputs, fromKernel);
   }
 
+  // The views that only this anchor reads, back from each of its operands.
+  // rocMLIR reads every kernel input through transform maps, so the anchor
+  // takes such a view as an index remap, and the anchor that produces the
+  // value keeps its natural layout. The epilogue planning runs after this
+  // claim and leaves these views alone: taken there, a transpose between two
+  // anchors would make the first store through the inverted view, a strided
+  // write, for a read that the second does at no cost. Only views are claimed
+  // here. A module between two anchors still goes to the epilogue of the
+  // first, which computes it once, and not to the prologue of the second,
+  // which recomputes it on every reload (planPrologue).
+  void claimInputViews(const KernelPlan &plan) {
+    DenseSet<Operation *> readers = {plan.anchor};
+    SmallVector<Value> worklist;
+    for (auto [root, allowPointwise] : getPrologueRoots(plan.anchor, plan.kind))
+      worklist.push_back(root);
+    while (!worklist.empty()) {
+      Operation *view = worklist.pop_back_val().getDefiningOp();
+      if (!view || view->getBlock() != &block || view->getNumResults() != 1 ||
+          !allowsInputView(view) || inputViews.contains(view))
+        continue;
+      Value result = view->getResult(0);
+      if (!isStaticTensor(result) || !isKernelIOValue(result) ||
+          !isSignlessSafeUnderUnsigned(view) ||
+          !llvm::all_of(view->getUsers(), [&](Operation *user) {
+            return readers.contains(user);
+          }))
+        continue;
+      inputViews.insert(view);
+      readers.insert(view);
+      if (std::optional<SmallVector<Value>> inputs =
+              getDataInputs(view, Value()))
+        llvm::append_range(worklist, *inputs);
+    }
+  }
+
   // Producer anchors first: a module that one anchor takes is not available
   // to the next. A quantized anchor continues through the modules that read
-  // the modules it took, past each quantize and dequantize.
+  // the modules it took, past each quantize and dequantize. The views that
+  // another anchor reads stay out of it (claimInputViews).
   void planEpilogue(KernelPlan &plan) {
     SetVector<Operation *> kernel;
     kernel.insert(plan.anchor);
@@ -1003,7 +1042,7 @@ private:
       for (Operation *op : kernel)
         for (Operation *user : op->getUsers())
           if (user->getBlock() == &block && !kernel.contains(user) &&
-              !taken.contains(user))
+              !taken.contains(user) && !inputViews.contains(user))
             candidates.push_back(user);
       sortByBlockOrder(candidates);
       candidates.erase(llvm::unique(candidates), candidates.end());
@@ -1099,6 +1138,9 @@ private:
   Block &block;
   bool int4Weights;
   DenseSet<Operation *> taken;
+  // The views that an anchor reads as its input, which no epilogue takes. They
+  // are not in `taken`: the outline absorbs them like any input view.
+  DenseSet<Operation *> inputViews;
 };
 
 // The chain of `plan` on the current IR: the anchor, then its epilogue
