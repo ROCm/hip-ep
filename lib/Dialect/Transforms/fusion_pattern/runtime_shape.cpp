@@ -65,6 +65,9 @@ std::optional<Extent> stepProjection(mlir::Operation *op, int64_t outDim) {
       return Extent{false, 0, b, bDim};
     }
 
+    // A batch axis broadcasts: the result takes one operand's extent only
+    // when the other operand lacks the axis or is statically 1 there. Two
+    // dynamic axes may be 1 and 2 at runtime, so neither one is the result.
     int64_t aPad = batchRank - (aRank - 2);
     int64_t bPad = batchRank - (bRank - 2);
     int64_t aExtent =
@@ -73,12 +76,12 @@ std::optional<Extent> stepProjection(mlir::Operation *op, int64_t outDim) {
     int64_t bExtent =
         outDim < bPad ? 1
                       : bType.getDimSize(static_cast<unsigned>(outDim - bPad));
-    bool aCanonical = outDim >= aPad && aExtent != 1;
-    bool bCanonical = outDim >= bPad && bExtent != 1;
-    bool pickA = aCanonical || (!bCanonical && outDim >= aPad);
-    if (pickA && outDim >= aPad)
+    for (int64_t extent : {aExtent, bExtent})
+      if (!mlir::ShapedType::isDynamic(extent) && extent != 1)
+        return Extent{true, extent, {}, 0};
+    if (bExtent == 1 && outDim >= aPad)
       return Extent{false, 0, a, outDim - aPad};
-    if (!pickA && outDim >= bPad)
+    if (aExtent == 1 && outDim >= bPad)
       return Extent{false, 0, b, outDim - bPad};
     return std::nullopt;
   };
@@ -253,6 +256,21 @@ bool sameRuntimeShape(mlir::Value lhs, mlir::Value rhs) {
       return false;
   }
   return true;
+}
+
+bool sizeIsExtent(mlir::OpFoldResult size, mlir::Value value, int64_t dim) {
+  std::optional<Extent> declared = shapeSizeExtent(size);
+  if (!declared)
+    return false;
+  llvm::SmallVector<Extent> lhs =
+      declared->isStatic || declared->dim == -1
+          ? llvm::SmallVector<Extent>{*declared}
+          : traceExtents(declared->value, declared->dim);
+  for (const auto &l : lhs)
+    for (const auto &r : traceExtents(value, dim))
+      if (l == r)
+        return true;
+  return false;
 }
 
 } // namespace fusion_transform
