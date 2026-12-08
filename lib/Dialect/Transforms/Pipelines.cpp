@@ -618,6 +618,11 @@ void mlir::hip::addRocMlirFusionPasses(
     llvm::StringRef reportPath, bool winograd) {
   if (winograd)
     pm.addNestedPass<func::FuncOp>(createWinogradConvPass());
+  // After Winograd, which takes single convs by shape, so merging never
+  // changes which convs it rewrites. Before the quantize preparation, which
+  // splits hip.matmul_nbits into the chain the anchor fusion outlines: the
+  // merged op is split the same way.
+  pm.addNestedPass<func::FuncOp>(createMergeSiblingMatmulsPass());
   pm.addNestedPass<func::FuncOp>(createHoistPointwiseOverViewsPass());
   pm.addNestedPass<func::FuncOp>(createRocMlirPrepareQuantPass());
   pm.addNestedPass<func::FuncOp>(createFuseRocMlirElementwisePass());
