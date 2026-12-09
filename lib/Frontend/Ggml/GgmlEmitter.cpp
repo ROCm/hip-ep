@@ -16,11 +16,14 @@
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/DialectRegistry.h"
 #include "mlir/IR/Verifier.h"
+#include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/Sequence.h"
 #include "llvm/Support/raw_ostream.h"
 
 #include <algorithm>
 #include <cstdint>
 #include <map>
+#include <optional>
 #include <set>
 #include <string>
 #include <type_traits>
@@ -339,6 +342,214 @@ void addValueProvenance(mlir::OperationState &state, mlir::OpBuilder &builder,
   state.addAttribute("ggml.source_name", builder.getStringAttr(value.name));
 }
 
+using ValueDescriptors = std::unordered_map<int64_t, const capture::Value *>;
+
+/// The value `node` reads in operand slot `slot`, or -1.
+int64_t operandAt(const capture::Node &node, int64_t slot) {
+  for (const capture::Operand &operand : node.operands)
+    if (operand.slot == slot)
+      return operand.value;
+  return -1;
+}
+
+/// Whether a value's elements are its bytes back to back.
+bool isDense(const capture::Value &value) {
+  int64_t next = value.nb[0] * value.ne[0];
+  for (int d : llvm::seq(1, 4)) {
+    if (value.ne[d] != 1 && value.nb[d] != next)
+      return false;
+    next *= value.ne[d];
+  }
+  return true;
+}
+
+/// Writes of rows of part of a state that together write its rows whole:
+/// llama.cpp's DFlash target writes each of several layers' input rows into
+/// that layer's columns of one buffer, a SET_ROWS per layer through a view of
+/// its columns. The code carries a state as a whole, so they become one write
+/// of the rows - the layers' rows joined (CONCAT) in column order - where the
+/// last of them is, as a capture of the joined rows would have them.
+struct RowWrites {
+  int64_t storage = 0;
+  int64_t indices = 0;
+  // The parts' rows, in the order of their columns.
+  std::vector<int64_t> rows;
+};
+
+/// Every merged group, by its last write, and the storage of every write
+/// that belongs to one.
+struct MergedRowWrites {
+  std::unordered_map<int64_t, RowWrites> byLastWrite;
+  std::unordered_map<int64_t, int64_t> storageOfWrite;
+};
+
+/// `writes`, the partial SET_ROWS of storage `storageId` in execution order,
+/// as one write - or nothing unless:
+/// - the storage is dense, and each part is a view of its rows' columns, of
+///   the same indices and the same rows, the parts tiling every row from its
+///   first byte;
+/// - nothing reads the parts or the storage but the views they write
+///   through, and only the last part leaves the step.
+std::optional<RowWrites>
+mergeRowWrites(const capture::CapturedGraph &graph,
+               const ValueDescriptors &descriptors, int64_t storageId,
+               llvm::ArrayRef<const capture::Node *> writes,
+               const std::unordered_set<int64_t> &exported) {
+  const capture::Value &storage = *descriptors.at(storageId);
+  if (!isDense(storage))
+    return std::nullopt;
+
+  const int64_t indices = operandAt(*writes.front(), 1);
+  const int64_t firstRowsId = operandAt(*writes.front(), 0);
+  std::vector<std::pair<int64_t, int64_t>> byOffset; // offset, rows
+  std::unordered_set<int64_t> parts, views;
+  for (const capture::Node *write : writes) {
+    const capture::Value &part = *descriptors.at(write->id);
+    const int64_t rowsId = operandAt(*write, 0);
+    if (rowsId < 0 || firstRowsId < 0 || operandAt(*write, 1) != indices ||
+        part.nb[0] != storage.nb[0])
+      return std::nullopt;
+    for (int d : llvm::seq(1, 4))
+      if (part.ne[d] != storage.ne[d] || part.nb[d] != storage.nb[d])
+        return std::nullopt;
+    const capture::Value &rows = *descriptors.at(rowsId);
+    const capture::Value &first = *descriptors.at(firstRowsId);
+    if (!isDense(rows) || rows.ggmlType != first.ggmlType ||
+        rows.ne[0] != part.ne[0] || rows.ne[1] != first.ne[1] ||
+        rows.ne[2] != first.ne[2] || rows.ne[3] != first.ne[3])
+      return std::nullopt;
+    byOffset.emplace_back(part.storageOffset, rowsId);
+    parts.insert(write->id);
+    views.insert(operandAt(*write, 2));
+  }
+
+  // The parts side by side from each row's first byte to its last.
+  std::sort(byOffset.begin(), byOffset.end());
+  int64_t covered = 0;
+  for (const auto &[offset, rowsId] : byOffset) {
+    if (offset != covered)
+      return std::nullopt;
+    covered += descriptors.at(rowsId)->ne[0] * storage.nb[0];
+  }
+  if (covered != storage.nb[1])
+    return std::nullopt;
+
+  for (const capture::Node &node : graph.nodes) {
+    if (parts.count(node.id) != 0)
+      continue;
+    for (const capture::Operand &operand : node.operands) {
+      const bool readsPart = parts.count(operand.value) != 0;
+      const bool readsStorage =
+          descriptors.at(operand.value)->storageId == storageId &&
+          !(views.count(node.id) != 0 && node.operation == "VIEW");
+      if (readsPart || readsStorage)
+        return std::nullopt;
+    }
+  }
+  for (const capture::Node *write : llvm::drop_end(writes))
+    if (exported.count(write->id) != 0)
+      return std::nullopt;
+
+  RowWrites merged;
+  merged.storage = storageId;
+  merged.indices = indices;
+  for (const auto &entry : byOffset)
+    merged.rows.push_back(entry.second);
+  return merged;
+}
+
+/// The groups of partial row writes of one state that can be one write.
+/// `isPartialStateWrite` says which SET_ROWS write part of a mutable state.
+MergedRowWrites findMergedRowWrites(
+    const capture::CapturedGraph &graph, const ValueDescriptors &descriptors,
+    llvm::function_ref<bool(const capture::Value &)> isPartialStateWrite) {
+  std::map<int64_t, std::vector<const capture::Node *>> partial;
+  for (const capture::Node &node : graph.nodes) {
+    if (node.operation != "SET_ROWS" || !node.writeSlot)
+      continue;
+    const capture::Value &result = *descriptors.at(node.id);
+    if (isPartialStateWrite(result))
+      partial[result.storageId].push_back(&node);
+  }
+  std::unordered_set<int64_t> exported;
+  for (const capture::Output &output : graph.outputs)
+    exported.insert(output.id);
+
+  MergedRowWrites merged;
+  for (const auto &[storageId, writes] : partial) {
+    std::optional<RowWrites> group =
+        mergeRowWrites(graph, descriptors, storageId, writes, exported);
+    if (!group)
+      continue;
+    for (const capture::Node *write : writes)
+      merged.storageOfWrite.emplace(write->id, storageId);
+    merged.byLastWrite.emplace(writes.back()->id, std::move(*group));
+  }
+  return merged;
+}
+
+/// The rows of `group` joined along their width (GGML dimension 0) by a
+/// chain of ggml.concat, then written into the state `currentStateId` holds
+/// by one ggml.set_rows, named after `node`, the last write. Returns the id
+/// of the state that write leaves. The values made here are numbered from
+/// `nextMadeId` down, below every captured value, and are added to `values`
+/// and `storageRoots`.
+int64_t emitMergedRowWrite(
+    mlir::OpBuilder &builder, const capture::Node &node, const RowWrites &group,
+    const ValueDescriptors &descriptors,
+    llvm::function_ref<mlir::Type(const capture::Value &)> typeOf,
+    std::unordered_map<int64_t, mlir::Value> &values,
+    std::unordered_map<int64_t, int64_t> &storageRoots, int64_t currentStateId,
+    int64_t &nextMadeId) {
+  mlir::MLIRContext &context = *builder.getContext();
+  const auto made = [&](const capture::Value &like, llvm::StringRef suffix) {
+    capture::Value value = like;
+    value.id = nextMadeId--;
+    // Named after no captured tensor: shapes are recorded by tensor name.
+    value.name = suffix.str() + "." + node.name;
+    value.storageId = value.id;
+    value.storageOffset = 0;
+    return value;
+  };
+  const auto denseStrides = [](capture::Value &value) {
+    for (int d : llvm::seq(1, 4))
+      value.nb[d] = value.nb[d - 1] * value.ne[d - 1];
+    value.byteCount = value.nb[3] * value.ne[3];
+  };
+
+  capture::Value joined = *descriptors.at(group.rows.front());
+  mlir::Value joinedValue = values.at(group.rows.front());
+  for (int64_t rowsId : llvm::drop_begin(group.rows)) {
+    joined = made(joined, "joined_rows");
+    joined.ne[0] += descriptors.at(rowsId)->ne[0];
+    denseStrides(joined);
+    mlir::OperationState concat(
+        mlir::NameLoc::get(builder.getStringAttr(joined.name)),
+        mlir::OperationName("ggml.concat", &context));
+    concat.addOperands({joinedValue, values.at(rowsId)});
+    concat.addTypes(typeOf(joined));
+    concat.addAttribute("dimension", builder.getI64IntegerAttr(0));
+    concat.addAttribute("ggml.source_name", builder.getStringAttr(joined.name));
+    joinedValue = builder.create(concat)->getResult(0);
+    values.emplace(joined.id, joinedValue);
+    storageRoots.emplace(joined.id, joined.id);
+  }
+
+  const capture::Value &storage = *descriptors.at(group.storage);
+  mlir::OperationState write(
+      mlir::NameLoc::get(builder.getStringAttr(node.name)),
+      mlir::OperationName("ggml.set_rows", &context));
+  write.addOperands(
+      {joinedValue, values.at(group.indices), values.at(currentStateId)});
+  write.addTypes(typeOf(storage));
+  // The whole state, as its storage is named.
+  write.addAttribute("ggml.source_name", builder.getStringAttr(storage.name));
+  const int64_t state = nextMadeId--;
+  values.emplace(state, builder.create(write)->getResult(0));
+  storageRoots.emplace(state, group.storage);
+  return state;
+}
+
 mlir::ModuleOp emitModule(mlir::MLIRContext &context,
                           const capture::CapturedGraph &graph,
                           const hip::ggml::emit::Options &options) {
@@ -499,115 +710,12 @@ mlir::ModuleOp emitModule(mlir::MLIRContext &context,
     return result.storageOffset == 0 && result.byteCount == root.byteCount;
   };
 
-  // Writes of rows of part of a state that together write its rows whole:
-  // llama.cpp's DFlash target writes each of several layers' input rows into
-  // that layer's columns of one buffer, a SET_ROWS per layer through a view of
-  // its columns. The code carries a state as a whole, so they become one write
-  // of the rows - the layers' rows joined (CONCAT) in column order - where the
-  // last of them is, as a capture of the joined rows would have them.
-  struct RowWrites {
-    int64_t storage = 0;
-    int64_t indices = 0;
-    // The parts' rows, in the order of their columns.
-    std::vector<int64_t> rows;
-  };
-  std::unordered_map<int64_t, RowWrites> rowWritesAt; // by the last write
-  std::unordered_map<int64_t, int64_t> mergedWrites;  // every write: storage
-  {
-    std::map<int64_t, std::vector<const capture::Node *>> partial;
-    for (const capture::Node &node : graph.nodes) {
-      if (node.operation != "SET_ROWS" || !node.writeSlot)
-        continue;
-      const capture::Value &result = *valueDescriptors.at(node.id);
-      if (mutableStorage.count(result.storageId) && !writesNothing(result) &&
-          !coversWholeStorage(result))
-        partial[result.storageId].push_back(&node);
-    }
-    std::unordered_set<int64_t> exported;
-    for (const capture::Output &output : graph.outputs)
-      exported.insert(output.id);
-    for (const auto &[storageId, writes] : partial) {
-      const capture::Value &storage = *valueDescriptors.at(storageId);
-      const auto operandAt = [](const capture::Node &node, int64_t slot) {
-        for (const capture::Operand &operand : node.operands)
-          if (operand.slot == slot)
-            return operand.value;
-        return int64_t{-1};
-      };
-      const auto isDense = [](const capture::Value &value) {
-        int64_t next = value.nb[0] * value.ne[0];
-        for (int d = 1; d < 4; ++d) {
-          if (value.ne[d] != 1 && value.nb[d] != next)
-            return false;
-          next *= value.ne[d];
-        }
-        return true;
-      };
-      // The storage dense, and the parts each a view of its rows' columns,
-      // of the same indices and rows, tiling every row from its first byte.
-      bool whole = isDense(storage);
-      const int64_t indices = operandAt(*writes.front(), 1);
-      std::vector<std::pair<int64_t, int64_t>> byOffset; // offset, rows
-      std::unordered_set<int64_t> parts, views;
-      for (const capture::Node *write : writes) {
-        const capture::Value &part = *valueDescriptors.at(write->id);
-        const int64_t rowsId = operandAt(*write, 0);
-        whole = whole && rowsId >= 0 && operandAt(*write, 1) == indices &&
-                part.nb[0] == storage.nb[0];
-        for (int d = 1; d < 4 && whole; ++d)
-          whole = part.ne[d] == storage.ne[d] && part.nb[d] == storage.nb[d];
-        if (!whole)
-          break;
-        const capture::Value &rows = *valueDescriptors.at(rowsId);
-        const capture::Value &first =
-            *valueDescriptors.at(operandAt(*writes.front(), 0));
-        whole = isDense(rows) && rows.ggmlType == first.ggmlType &&
-                rows.ne[0] == part.ne[0] && rows.ne[1] == first.ne[1] &&
-                rows.ne[2] == first.ne[2] && rows.ne[3] == first.ne[3];
-        byOffset.emplace_back(part.storageOffset, rowsId);
-        parts.insert(write->id);
-        views.insert(operandAt(*write, 2));
-      }
-      std::sort(byOffset.begin(), byOffset.end());
-      int64_t covered = 0;
-      for (const auto &[offset, rowsId] : byOffset) {
-        if (!whole || offset != covered)
-          whole = false;
-        else
-          covered += valueDescriptors.at(rowsId)->ne[0] * storage.nb[0];
-      }
-      whole = whole && covered == storage.nb[1];
-      // Nothing reads the parts or the storage but the views they write
-      // through, and only the last part leaves the step.
-      for (const capture::Node &node : graph.nodes) {
-        if (!whole)
-          break;
-        if (parts.count(node.id) != 0)
-          continue;
-        for (const capture::Operand &operand : node.operands) {
-          const bool readsPart = parts.count(operand.value) != 0;
-          const bool readsStorage =
-              valueDescriptors.at(operand.value)->storageId == storageId &&
-              !(views.count(node.id) != 0 && node.operation == "VIEW");
-          if (readsPart || readsStorage)
-            whole = false;
-        }
-      }
-      for (const capture::Node *write : writes)
-        if (write != writes.back() && exported.count(write->id) != 0)
-          whole = false;
-      if (!whole)
-        continue;
-      RowWrites merged;
-      merged.storage = storageId;
-      merged.indices = indices;
-      for (const auto &entry : byOffset)
-        merged.rows.push_back(entry.second);
-      for (const capture::Node *write : writes)
-        mergedWrites.emplace(write->id, storageId);
-      rowWritesAt.emplace(writes.back()->id, std::move(merged));
-    }
-  }
+  // Partial row writes of one state that become one write (RowWrites).
+  const MergedRowWrites rowWrites = findMergedRowWrites(
+      graph, valueDescriptors, [&](const capture::Value &result) {
+        return mutableStorage.count(result.storageId) != 0 &&
+               !writesNothing(result) && !coversWholeStorage(result);
+      });
 
   // The buffer a value occupies is the one its aliased operand occupies: a
   // view hands back its source's bytes and a write hands back its
@@ -629,61 +737,16 @@ mlir::ModuleOp emitModule(mlir::MLIRContext &context,
   for (auto [executionIndex, node] : llvm::enumerate(graph.nodes)) {
     const int64_t outputId = node.id;
 
-    if (const auto merged = mergedWrites.find(outputId);
-        merged != mergedWrites.end()) {
+    if (const auto merged = rowWrites.storageOfWrite.find(outputId);
+        merged != rowWrites.storageOfWrite.end()) {
       const int64_t storageId = merged->second;
       storageRoots.emplace(outputId, storageId);
-      const auto group = rowWritesAt.find(outputId);
-      if (group == rowWritesAt.end())
+      const auto group = rowWrites.byLastWrite.find(outputId);
+      if (group == rowWrites.byLastWrite.end())
         continue; // A part before the last: written with the last.
-      // The parts' rows joined along their width, then written as one.
-      const auto made = [&](const capture::Value &like,
-                            llvm::StringRef suffix) {
-        capture::Value value = like;
-        value.id = nextMadeId--;
-        // Named after no captured tensor: shapes are recorded by tensor name.
-        value.name = suffix.str() + "." + node.name;
-        value.storageId = value.id;
-        value.storageOffset = 0;
-        return value;
-      };
-      const auto denseStrides = [](capture::Value &value) {
-        for (int d = 1; d < 4; ++d)
-          value.nb[d] = value.nb[d - 1] * value.ne[d - 1];
-        value.byteCount = value.nb[3] * value.ne[3];
-      };
-      const std::vector<int64_t> &rows = group->second.rows;
-      capture::Value joined = *valueDescriptors.at(rows.front());
-      mlir::Value joinedValue = values.at(rows.front());
-      for (size_t part = 1; part < rows.size(); ++part) {
-        joined = made(joined, "joined_rows");
-        joined.ne[0] += valueDescriptors.at(rows[part])->ne[0];
-        denseStrides(joined);
-        mlir::OperationState concat(
-            mlir::NameLoc::get(builder.getStringAttr(joined.name)),
-            mlir::OperationName("ggml.concat", &context));
-        concat.addOperands({joinedValue, values.at(rows[part])});
-        concat.addTypes(emittedTensorType(joined));
-        concat.addAttribute("dimension", builder.getI64IntegerAttr(0));
-        concat.addAttribute("ggml.source_name",
-                            builder.getStringAttr(joined.name));
-        joinedValue = builder.create(concat)->getResult(0);
-        values.emplace(joined.id, joinedValue);
-        storageRoots.emplace(joined.id, joined.id);
-      }
-      const capture::Value &storage = *valueDescriptors.at(storageId);
-      mlir::OperationState write(
-          mlir::NameLoc::get(builder.getStringAttr(node.name)),
-          mlir::OperationName("ggml.set_rows", &context));
-      write.addOperands({joinedValue, values.at(group->second.indices),
-                         values.at(currentState.at(storageId))});
-      write.addTypes(emittedTensorType(storage));
-      // The whole state, as its storage is named.
-      write.addAttribute("ggml.source_name",
-                         builder.getStringAttr(storage.name));
-      const int64_t state = nextMadeId--;
-      values.emplace(state, builder.create(write)->getResult(0));
-      storageRoots.emplace(state, storageId);
+      const int64_t state = emitMergedRowWrite(
+          builder, node, group->second, valueDescriptors, emittedTensorType,
+          values, storageRoots, currentState.at(storageId), nextMadeId);
       stateOfWrite.emplace(outputId, state);
       currentState[storageId] = state;
       lastWrite[storageId] = static_cast<int64_t>(executionIndex);
