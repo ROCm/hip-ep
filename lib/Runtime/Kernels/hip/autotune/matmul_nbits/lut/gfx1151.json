@@ -268,7 +268,8 @@
   {"phase": "Prefill", "bits": "B4", "group_size": "G32", "zero_point": "Symmetric", "row_stride": "Padded", "config": 108, "m_lo": 15, "m_hi": 256, "k": 8192, "n": 260},
   {"phase": "Prefill", "bits": "B4", "group_size": "G32", "zero_point": "Symmetric", "row_stride": "Padded", "config": 113, "m_lo": 256, "m_hi": 512, "k": 8192, "n": 260},
   {"phase": "Prefill", "bits": "B4", "group_size": "G32", "zero_point": "Symmetric", "row_stride": "Padded", "config": 121, "m_lo": 512, "m_hi": 1024, "k": 8192, "n": 260},
-  {"phase": "Prefill", "bits": "B4", "group_size": "G32", "zero_point": "Symmetric", "row_stride": "Padded", "config": 119, "m_lo": 1024, "m_hi": 16384, "k": 8192, "n": 260}
+  {"phase": "Prefill", "bits": "B4", "group_size": "G32", "zero_point": "Symmetric", "row_stride": "Padded", "config": 119, "m_lo": 1024, "m_hi": 16384, "k": 8192, "n": 260},
+  {"phase": "DecodeDp4a", "bits": "B4", "group_size": "G32", "zero_point": "Symmetric", "row_stride": "Any", "config": 1, "m_lo": 0, "m_hi": 1, "k": 8192, "n": 256}
  ],
  "shape_pool": [
   {"m": 1, "k": 256, "n": 1536},
