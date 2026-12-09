@@ -2888,7 +2888,8 @@ static bool classify_kv_cache(int64_t k_quant_type, int64_t v_quant_type,
   // K and V share one typed cache buffer, so they must use the same scheme.
   if (k_quant_type != v_quant_type) {
     fprintf(stderr,
-            "wrap_group_query_attention: mixed KV quantization not supported "
+            "error: wrap_group_query_attention: mixed KV quantization not "
+            "supported "
             "(k_quant_type=%lld v_quant_type=%lld)\n",
             (long long)k_quant_type, (long long)v_quant_type);
     return false;
@@ -2904,7 +2905,7 @@ static bool classify_kv_cache(int64_t k_quant_type, int64_t v_quant_type,
   // Future schemes (int4 per-channel, fp8, per-tensor, ...) would add branches
   // above. Anything not matched is rejected.
   fprintf(stderr,
-          "wrap_group_query_attention: unsupported KV quantization "
+          "error: wrap_group_query_attention: unsupported KV quantization "
           "(k_quant_type=%lld v_quant_type=%lld bit_width=%lld "
           "k_scale=%d v_scale=%d); only symmetric per-channel int8 "
           "(quant_type=PER_CHANNEL=2, bit_width=8) is supported\n",
@@ -3111,18 +3112,20 @@ int wrap_group_query_attention_host_length(
       state);
 
   if (!state) {
-    fprintf(stderr, "wrap_group_query_attention: null state\n");
+    fprintf(stderr, "error: wrap_group_query_attention: null state\n");
     return -1;
   }
   if (!query || !output) {
-    fprintf(stderr, "wrap_group_query_attention: null required argument\n");
+    fprintf(stderr,
+            "error: wrap_group_query_attention: null required argument\n");
     return -1;
   }
   if (kv_num_heads <= 0 || num_heads % kv_num_heads != 0) {
-    fprintf(stderr,
-            "wrap_group_query_attention: num_heads (%lld) must be divisible "
-            "by kv_num_heads (%lld)\n",
-            (long long)num_heads, (long long)kv_num_heads);
+    fprintf(
+        stderr,
+        "error: wrap_group_query_attention: num_heads (%lld) must be divisible "
+        "by kv_num_heads (%lld)\n",
+        (long long)num_heads, (long long)kv_num_heads);
     return -1;
   }
 
@@ -3134,7 +3137,8 @@ int wrap_group_query_attention_host_length(
   // legacy decomposed pipeline reads/writes them as the BNSD KV cache).
   //===------------------------------------------------------------------===//
   if (position_ids != nullptr) {
-    fprintf(stderr, "wrap_group_query_attention: position_ids not supported\n");
+    fprintf(stderr,
+            "error: wrap_group_query_attention: position_ids not supported\n");
     return -1;
   }
   // rotary_dim is twice the cos/sin cache width. Dims [rotary_dim, head_dim)
@@ -3166,7 +3170,8 @@ int wrap_group_query_attention_host_length(
     return -1;
   const bool kv_quantized = (kv_format != KvCacheFormat::Fp16);
   if (output_qk != nullptr || qk_output != 0) {
-    fprintf(stderr, "wrap_group_query_attention: qk_output not supported\n");
+    fprintf(stderr,
+            "error: wrap_group_query_attention: qk_output not supported\n");
     return -1;
   }
   // key_bias rows are read at every key below the present length, so a shorter
@@ -3176,7 +3181,7 @@ int wrap_group_query_attention_host_length(
        (key_bias_batch != 1 && key_bias_batch != batch_size) ||
        key_bias_len < seq_len_kv)) {
     fprintf(stderr,
-            "wrap_group_query_attention: invalid key_bias [%lld, %lld] "
+            "error: wrap_group_query_attention: invalid key_bias [%lld, %lld] "
             "(batch=%lld seq_len_kv=%lld attention_bias=%d no_causal=%d)\n",
             (long long)key_bias_batch, (long long)key_bias_len,
             (long long)batch_size, (long long)seq_len_kv,
@@ -3193,14 +3198,15 @@ int wrap_group_query_attention_host_length(
   // end of key/value.
   if (key != nullptr && past_key != nullptr && no_causal == 0 &&
       seq_len_new_kv != 0 && seq_len_new_kv != seq_len_q) {
-    fprintf(stderr,
-            "wrap_group_query_attention: key/value length %lld must be 0 or "
-            "match the query length %lld when a causal past cache is given\n",
-            (long long)seq_len_new_kv, (long long)seq_len_q);
+    fprintf(
+        stderr,
+        "error: wrap_group_query_attention: key/value length %lld must be 0 or "
+        "match the query length %lld when a causal past cache is given\n",
+        (long long)seq_len_new_kv, (long long)seq_len_q);
     return -1;
   }
   if (!reuse_past_kv && (!present_key || !present_value)) {
-    fprintf(stderr, "wrap_group_query_attention: GQA requires "
+    fprintf(stderr, "error: wrap_group_query_attention: GQA requires "
                     "present_key/present_value KV cache\n");
     return -1;
   }
@@ -3208,7 +3214,7 @@ int wrap_group_query_attention_host_length(
   hipStream_t stream =
       static_cast<hipStream_t>(hipdnn_ep_state_get_stream(state));
   if (!stream) {
-    fprintf(stderr, "wrap_group_query_attention: null stream\n");
+    fprintf(stderr, "error: wrap_group_query_attention: null stream\n");
     return -1;
   }
 
@@ -3271,8 +3277,9 @@ int wrap_group_query_attention_host_length(
   // Only the decomposed pipeline implements reuse_past_kv, so it bypasses
   // fused below.
   if (reuse_past_kv && kv_quantized) {
-    fprintf(stderr, "wrap_group_query_attention: a zero-length key/value over "
-                    "a quantized KV cache is not supported\n");
+    fprintf(stderr,
+            "error: wrap_group_query_attention: a zero-length key/value over "
+            "a quantized KV cache is not supported\n");
     return -1;
   }
   const bool fused_geometry = !reuse_past_kv && no_causal == 0 && window_ok &&
@@ -3296,11 +3303,11 @@ int wrap_group_query_attention_host_length(
   // would only report fused_supported=0, pointing a reader at the feature gates
   // (causal / window / sink / bias) instead of the real reason.
   if (kv_quantized && hipdnn_device_is_wave64()) {
-    fprintf(
-        stderr,
-        "wrap_group_query_attention: quantized KV cache is not supported on "
-        "wave64 devices (CDNA, e.g. MI350) -- its kernels are on the WMMA "
-        "fused path, which is RDNA-only. Use an fp16 KV cache.\n");
+    fprintf(stderr,
+            "error: wrap_group_query_attention: quantized KV cache is not "
+            "supported on "
+            "wave64 devices (CDNA, e.g. MI350) -- its kernels are on the WMMA "
+            "fused path, which is RDNA-only. Use an fp16 KV cache.\n");
     return -1;
   }
 
@@ -3312,7 +3319,8 @@ int wrap_group_query_attention_host_length(
       (!fused_supported ||
        (head_dim != 64 && head_dim != 96 && head_dim != 128))) {
     fprintf(stderr,
-            "wrap_group_query_attention: quantized KV cache requires the fused "
+            "error: wrap_group_query_attention: quantized KV cache requires "
+            "the fused "
             "path (fp16 or fp32-cast-to-fp16, causal, no attention bias, any "
             "window/sink only where the fused kernels implement it, head_dim "
             "64, 96 or 128); got fused_supported=%d fp32_adapter=%d elem=%lld "
@@ -3348,7 +3356,8 @@ int wrap_group_query_attention_host_length(
     hipblasLtHandle_t ltHandle = static_cast<hipblasLtHandle_t>(
         hipdnn_ep_state_get_hipblas_handle(state));
     if (!ltHandle) {
-      fprintf(stderr, "wrap_group_query_attention: null hipblas handle\n");
+      fprintf(stderr,
+              "error: wrap_group_query_attention: null hipblas handle\n");
       return -1;
     }
     RUNTIME_DEBUG_LOG(

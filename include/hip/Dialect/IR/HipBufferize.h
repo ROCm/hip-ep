@@ -160,6 +160,7 @@ registerHipBufferizableOpInterfaceModels(DialectRegistry &registry) {
     SwigluOp::attachInterface<HipDstBufferizableModel<SwigluOp>>(*ctx);
     ScaledMaskedSoftmaxOp::attachInterface<
         HipDstBufferizableModel<ScaledMaskedSoftmaxOp>>(*ctx);
+    GegluOp::attachInterface<HipDstBufferizableModel<GegluOp>>(*ctx);
     QuantizeQ8_1Op::attachInterface<HipDstBufferizableModel<QuantizeQ8_1Op>>(
         *ctx);
     SkipRmsNormQ8_1Op::attachInterface<
@@ -170,6 +171,12 @@ registerHipBufferizableOpInterfaceModels(DialectRegistry &registry) {
         HipDstBufferizableModel<KQuantMatmulQ8_1Op>>(*ctx);
     KQuantSwigluQ8_1Op::attachInterface<
         HipDstBufferizableModel<KQuantSwigluQ8_1Op>>(*ctx);
+    KQuantMulMatIdQ8_1Op::attachInterface<
+        HipDstBufferizableModel<KQuantMulMatIdQ8_1Op>>(*ctx);
+    KQuantMulMatIdSwigluQ8_1Op::attachInterface<
+        HipDstBufferizableModel<KQuantMulMatIdSwigluQ8_1Op>>(*ctx);
+    KQuantMulMatIdWeightedSumQ8_1Op::attachInterface<
+        HipDstBufferizableModel<KQuantMulMatIdWeightedSumQ8_1Op>>(*ctx);
     TokenMajorGqaOp::attachInterface<HipDstBufferizableModel<TokenMajorGqaOp>>(
         *ctx);
     ResizeOp::attachInterface<HipDstBufferizableModel<ResizeOp>>(*ctx);
