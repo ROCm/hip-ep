@@ -16,6 +16,7 @@
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/DialectRegistry.h"
 #include "mlir/IR/Verifier.h"
+#include "llvm/ADT/Sequence.h"
 #include "llvm/Support/raw_ostream.h"
 
 #include <algorithm>
@@ -917,7 +918,7 @@ mlir::ModuleOp emitModule(mlir::MLIRContext &context,
         value.ggmlType = type.str();
         value.ne = ne;
         value.nb[0] = type == "f16" ? 2 : type == "i64" ? 8 : 4;
-        for (int d = 1; d < 4; ++d)
+        for (int d : llvm::seq<int>(1, 4))
           value.nb[d] = value.nb[d - 1] * value.ne[d - 1];
         value.byteCount = value.nb[3] * value.ne[3];
         value.storageId = value.id;
