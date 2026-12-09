@@ -479,6 +479,14 @@ def DecomposeConvTransposePass
     filter and residue geometry stay static. Grouped, dilated, and
     `stride > kernel` cases, and filters that are not readable at compile
     time, are left for the MIOpen path.
+
+    Before any of that, a transposed convolution that only copies becomes a
+    nearest `hip.resize` (asymmetric, floor): rank 4, static shapes, one
+    group per channel, `stride == kernel`, no padding, output padding,
+    dilation or bias, and a readable filter whose every tap is 1. Each input
+    element then fills a `kernel`-sized block of the output. An output beyond
+    the resize kernel's limits (an extent above 2^24, more than INT32_MAX rows
+    of N * C * H) stays a transposed convolution.
   }];
   let dependentDialects = [
     "mlir::arith::ArithDialect",
