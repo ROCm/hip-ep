@@ -820,6 +820,8 @@ __global__ void softmax_inplace_kernel(
   }
   __syncthreads();
   float max_val = smem[0];
+  // Every wave must read the max before wave 0 overwrites smem[0] with its sum.
+  __syncthreads();
 
   // Pass 2: exp2f + sum
   float local_sum = 0.0f;
@@ -1435,6 +1437,8 @@ __global__ void softmax_f32_to_out_kernel(
   }
   __syncthreads();
   float max_val = smem[0];
+  // Every wave must read the max before wave 0 overwrites smem[0] with its sum.
+  __syncthreads();
 
   // Pass 2: exp2f + sum (fp32 throughout, values recomputed in Pass 3)
   float local_sum = 0.0f;
