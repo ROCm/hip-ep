@@ -919,6 +919,59 @@ int wrap_kquant_matmul(RuntimeState *state, const float *activation,
   return 0;
 }
 
+int wrap_kquant_mul_mat_id_q8_1(RuntimeState *state,
+                                const void *quantized_activations,
+                                const void *packed_weights,
+                                const int32_t *expert_ids, float *output,
+                                int64_t token_count, int64_t activation_routes,
+                                int64_t selected_experts, int64_t expert_count,
+                                int64_t N, int64_t K, int64_t format_id) {
+  (void)activation_routes, (void)expert_count;
+  if (!state || !quantized_activations || !packed_weights || !expert_ids ||
+      !output)
+    return -1;
+  MOCK_PRINT("[MOCK] wrap_kquant_mul_mat_id_q8_1(T=%lld, S=%lld, N=%lld, "
+             "K=%lld, format=%lld)\n",
+             (long long)token_count, (long long)selected_experts, (long long)N,
+             (long long)K, (long long)format_id);
+  return 0;
+}
+
+int wrap_kquant_mul_mat_id_swiglu_q8_1(
+    RuntimeState *state, const void *quantized_activations,
+    const void *gate_weights, const void *up_weights, const int32_t *expert_ids,
+    float *output, int64_t token_count, int64_t activation_routes,
+    int64_t selected_experts, int64_t expert_count, int64_t N, int64_t K,
+    int64_t gate_format_id, int64_t up_format_id) {
+  (void)activation_routes, (void)expert_count, (void)gate_format_id;
+  (void)up_format_id;
+  if (!state || !quantized_activations || !gate_weights || !up_weights ||
+      !expert_ids || !output)
+    return -1;
+  MOCK_PRINT("[MOCK] wrap_kquant_mul_mat_id_swiglu_q8_1(T=%lld, S=%lld, "
+             "N=%lld, K=%lld)\n",
+             (long long)token_count, (long long)selected_experts, (long long)N,
+             (long long)K);
+  return 0;
+}
+
+int wrap_kquant_mul_mat_id_weighted_sum_q8_1(
+    RuntimeState *state, const void *quantized_activations,
+    const void *packed_weights, const int32_t *expert_ids,
+    const float *route_weights, float *output, int64_t token_count,
+    int64_t selected_experts, int64_t expert_count, int64_t N, int64_t K,
+    int64_t format_id) {
+  (void)expert_count, (void)format_id;
+  if (!state || !quantized_activations || !packed_weights || !expert_ids ||
+      !route_weights || !output)
+    return -1;
+  MOCK_PRINT("[MOCK] wrap_kquant_mul_mat_id_weighted_sum_q8_1(T=%lld, "
+             "S=%lld, N=%lld, K=%lld)\n",
+             (long long)token_count, (long long)selected_experts, (long long)N,
+             (long long)K);
+  return 0;
+}
+
 int wrap_kquant_matmul_q8_1(RuntimeState *state,
                             const void *quantized_activation,
                             const void *packed_weights, float *output,
@@ -1874,6 +1927,25 @@ int wrap_swiglu(RuntimeState *state, void *gate, void *up, void *output,
   MOCK_PRINT("[MOCK] wrap_swiglu(num_elements=%lld, data_type=%s(%lld))\n",
              (long long)num_elements, hipdnn_ep_datatype_name(data_type),
              (long long)data_type);
+  return 0;
+}
+
+int wrap_geglu(RuntimeState *state, void *input, void *output, int64_t rows,
+               int64_t half_cols, int64_t data_type) {
+  if (!state) {
+    fprintf(stderr, "Invalid argument in wrap_geglu\n");
+    return -1;
+  }
+  if (rows <= 0 || half_cols <= 0)
+    return 0;
+  if (!input || !output) {
+    fprintf(stderr, "Invalid argument in wrap_geglu\n");
+    return -1;
+  }
+  MOCK_PRINT(
+      "[MOCK] wrap_geglu(rows=%lld, half_cols=%lld, data_type=%s(%lld))\n",
+      (long long)rows, (long long)half_cols, hipdnn_ep_datatype_name(data_type),
+      (long long)data_type);
   return 0;
 }
 

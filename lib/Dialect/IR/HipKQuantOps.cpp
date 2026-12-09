@@ -4,8 +4,9 @@
  */
 
 // hip.quantize_q8_1, hip.skip_rms_norm_q8_1, hip.kquant_matmul,
-// hip.kquant_matmul_q8_1, hip.kquant_swiglu_q8_1, hip.moe_route and
-// hip.token_major_gqa: their destinations, memory effects and verifiers.
+// hip.kquant_matmul_q8_1, hip.kquant_swiglu_q8_1, the routed
+// hip.kquant_mul_mat_id_*, hip.moe_route and hip.token_major_gqa: their
+// destinations, memory effects and verifiers.
 
 #include "hip/Dialect/IR/HipDialect.h"
 #include "hip/Dialect/IR/HipKQuant.h"
@@ -173,6 +174,56 @@ LogicalResult verifyPackedWeights(Operation *operation, ShapedType type,
   return success();
 }
 
+/// What the routed products share: a ui8 Q8_1 activation [1, T, R, bytes],
+/// i32 expert ids [1, 1, T, S] and an f32 output [1, T | 1, ..., N] of the
+/// same tokens, S a multiple of R, and E positive.
+LogicalResult verifyRoutedOperands(Operation *operation, Value activation,
+                                   Value expertIds, Value output, int64_t k,
+                                   int64_t n, int64_t expertCount,
+                                   bool weightedSum) {
+  auto activationType = cast<ShapedType>(activation.getType());
+  auto idsType = cast<ShapedType>(expertIds.getType());
+  auto outputType = cast<ShapedType>(output.getType());
+  if (!activationType.getElementType().isUnsignedInteger(8) ||
+      !idsType.getElementType().isInteger(32) ||
+      !outputType.getElementType().isF32())
+    return operation->emitOpError(
+        "requires a ui8 Q8_1 activation, i32 expert ids and an f32 output");
+  if (activationType.getRank() != 4 || idsType.getRank() != 4 ||
+      outputType.getRank() != 4)
+    return operation->emitOpError("requires rank-4 operands");
+  if (n <= 0 || expertCount <= 0)
+    return operation->emitOpError("requires positive N and expert_count");
+  if (failed(verifyQ8Activation(operation, activationType, k)))
+    return failure();
+  const int64_t tokens = activationType.getDimSize(1);
+  const int64_t routes = activationType.getDimSize(2);
+  const int64_t selected = idsType.getDimSize(3);
+  if (activationType.getDimSize(0) != 1 || idsType.getDimSize(0) != 1 ||
+      idsType.getDimSize(1) != 1 || outputType.getDimSize(0) != 1 ||
+      !areCompatibleDimensions(idsType.getDimSize(2), tokens))
+    return operation->emitOpError(
+        "requires an activation [1, T, R, bytes] and expert ids [1, 1, T, S]");
+  if (!ShapedType::isDynamic(selected) && !ShapedType::isDynamic(routes) &&
+      (routes <= 0 || selected % routes != 0))
+    return operation->emitOpError(
+        "requires the selected routes to be a multiple of the activation's");
+  if (weightedSum
+          ? (outputType.getDimSize(1) != 1 ||
+             !areCompatibleDimensions(outputType.getDimSize(2), tokens) ||
+             !areCompatibleDimensions(routes, selected))
+          : (!areCompatibleDimensions(outputType.getDimSize(1), tokens) ||
+             !areCompatibleDimensions(outputType.getDimSize(2), selected)))
+    return operation->emitOpError()
+           << "requires an output "
+           << (weightedSum ? "[1, 1, T, N] and a row per route"
+                           : "[1, T, S, N]");
+  if (outputType.getDimSize(3) != n)
+    return operation->emitOpError(
+        "requires the output's innermost dimension to be N");
+  return success();
+}
+
 } // namespace
 
 #define DEFINE_DPS_METHODS(OpType, Inits)                                      \
@@ -186,6 +237,9 @@ DEFINE_DPS_METHODS(SkipRmsNormQ8_1Op, getOutputsMutable)
 DEFINE_DPS_METHODS(KQuantMatmulOp, getOutputMutable)
 DEFINE_DPS_METHODS(KQuantMatmulQ8_1Op, getOutputMutable)
 DEFINE_DPS_METHODS(KQuantSwigluQ8_1Op, getOutputMutable)
+DEFINE_DPS_METHODS(KQuantMulMatIdQ8_1Op, getOutputMutable)
+DEFINE_DPS_METHODS(KQuantMulMatIdSwigluQ8_1Op, getOutputMutable)
+DEFINE_DPS_METHODS(KQuantMulMatIdWeightedSumQ8_1Op, getOutputMutable)
 DEFINE_DPS_METHODS(MoeRouteOp, getOutputsMutable)
 DEFINE_DPS_METHODS(TokenMajorGqaOp, getOutputMutable)
 
@@ -420,6 +474,75 @@ LogicalResult TokenMajorGqaOp::verify() {
   const llvm::APFloat &scale = getScaleAttr().getValue();
   if (!scale.isFinite() || !(scale.convertToDouble() > 0.0))
     return emitOpError("requires a finite positive scale");
+  return success();
+}
+
+LogicalResult KQuantMulMatIdQ8_1Op::verify() {
+  if (failed(verifyDpsMode(*this)))
+    return failure();
+  if (!hasIdentityMemRefLayout(getOutput()))
+    return emitOpError("requires an identity-layout output memref");
+  int64_t rows = 0;
+  if (llvm::MulOverflow(static_cast<int64_t>(getExpertCount()),
+                        static_cast<int64_t>(getN()), rows))
+    return emitOpError("expert matrix rows overflow int64");
+  if (failed(verifyRoutedOperands(*this, getQuantizedActivation(),
+                                  getExpertIds(), getOutput(), getK(), getN(),
+                                  getExpertCount(), /*weightedSum=*/false)) ||
+      failed(verifyPackedWeights(*this,
+                                 cast<ShapedType>(getPackedWeights().getType()),
+                                 rows, getK(), getFormat(), "packed_weights")))
+    return failure();
+  return success();
+}
+
+LogicalResult KQuantMulMatIdSwigluQ8_1Op::verify() {
+  if (failed(verifyDpsMode(*this)))
+    return failure();
+  if (!hasIdentityMemRefLayout(getOutput()))
+    return emitOpError("requires an identity-layout output memref");
+  for (StringRef format : {getGateFormat(), getUpFormat()}) {
+    if (format != "q4_k" && format != "q6_k")
+      return emitOpError("requires q4_k or q6_k gate and up formats");
+  }
+  int64_t rows = 0;
+  if (llvm::MulOverflow(static_cast<int64_t>(getExpertCount()),
+                        static_cast<int64_t>(getN()), rows))
+    return emitOpError("expert matrix rows overflow int64");
+  if (failed(verifyRoutedOperands(*this, getQuantizedActivation(),
+                                  getExpertIds(), getOutput(), getK(), getN(),
+                                  getExpertCount(), /*weightedSum=*/false)) ||
+      failed(verifyPackedWeights(
+          *this, cast<ShapedType>(getGateWeights().getType()), rows, getK(),
+          getGateFormat(), "gate_weights")) ||
+      failed(verifyPackedWeights(*this,
+                                 cast<ShapedType>(getUpWeights().getType()),
+                                 rows, getK(), getUpFormat(), "up_weights")))
+    return failure();
+  return success();
+}
+
+LogicalResult KQuantMulMatIdWeightedSumQ8_1Op::verify() {
+  if (failed(verifyDpsMode(*this)))
+    return failure();
+  if (!hasIdentityMemRefLayout(getOutput()))
+    return emitOpError("requires an identity-layout output memref");
+  auto weightsType = cast<ShapedType>(getRouteWeights().getType());
+  auto idsType = cast<ShapedType>(getExpertIds().getType());
+  if (!weightsType.getElementType().isF32() ||
+      weightsType.getShape() != idsType.getShape())
+    return emitOpError("requires f32 route weights shaped as the expert ids");
+  int64_t rows = 0;
+  if (llvm::MulOverflow(static_cast<int64_t>(getExpertCount()),
+                        static_cast<int64_t>(getN()), rows))
+    return emitOpError("expert matrix rows overflow int64");
+  if (failed(verifyRoutedOperands(*this, getQuantizedActivation(),
+                                  getExpertIds(), getOutput(), getK(), getN(),
+                                  getExpertCount(), /*weightedSum=*/true)) ||
+      failed(verifyPackedWeights(*this,
+                                 cast<ShapedType>(getPackedWeights().getType()),
+                                 rows, getK(), getFormat(), "packed_weights")))
+    return failure();
   return success();
 }
 

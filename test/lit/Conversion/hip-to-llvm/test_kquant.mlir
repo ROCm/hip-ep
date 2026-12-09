@@ -72,6 +72,38 @@ func.func @format_id(%ctx: !hip.context, %x: memref<4x512xf32, 1>,
   return
 }
 
+// The routed products take the tokens and activation routes from the
+// activation, the selected routes from the expert ids, and the experts, N, K
+// and the formats from the operation.
+// CHECK-LABEL: llvm.func @routed
+// CHECK: llvm.call @wrap_kquant_mul_mat_id_q8_1({{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64, i64, i64) -> i32
+// CHECK: llvm.call @wrap_kquant_mul_mat_id_swiglu_q8_1({{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64, i64, i64, i64) -> i32
+// CHECK: llvm.call @wrap_kquant_mul_mat_id_weighted_sum_q8_1({{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64, i64) -> i32
+func.func @routed(
+    %ctx: !hip.context, %q: memref<1x?x1x576xui8, 1>,
+    %qr: memref<1x?x2x576xui8, 1>, %q4: memref<1728xui8, 1>,
+    %q6: memref<2520xui8, 1>, %ids: memref<1x1x?x2xi32, 1>,
+    %w: memref<1x1x?x2xf32, 1>, %y: memref<1x?x2x3xf32, 1>,
+    %z: memref<1x1x?x3xf32, 1>) {
+  hip.kquant_mul_mat_id_q8_1(%ctx)
+    ins(%q, %q4, %ids : memref<1x?x1x576xui8, 1>, memref<1728xui8, 1>,
+        memref<1x1x?x2xi32, 1>)
+    outs(%y : memref<1x?x2x3xf32, 1>)
+    {K = 512 : i64, N = 3 : i64, expert_count = 2 : i64, format = "q4_k"}
+  hip.kquant_mul_mat_id_swiglu_q8_1(%ctx)
+    ins(%q, %q4, %q6, %ids : memref<1x?x1x576xui8, 1>, memref<1728xui8, 1>,
+        memref<2520xui8, 1>, memref<1x1x?x2xi32, 1>)
+    outs(%y : memref<1x?x2x3xf32, 1>)
+    {K = 512 : i64, N = 3 : i64, expert_count = 2 : i64,
+     gate_format = "q4_k", up_format = "q6_k"}
+  hip.kquant_mul_mat_id_weighted_sum_q8_1(%ctx)
+    ins(%qr, %q6, %ids, %w : memref<1x?x2x576xui8, 1>, memref<2520xui8, 1>,
+        memref<1x1x?x2xi32, 1>, memref<1x1x?x2xf32, 1>)
+    outs(%z : memref<1x1x?x3xf32, 1>)
+    {K = 512 : i64, N = 3 : i64, expert_count = 2 : i64, format = "q6_k"}
+  return
+}
+
 // CHECK-LABEL: llvm.func @routing
 // CHECK-DAG: %[[EXPERTS:.*]] = llvm.mlir.constant(128 : i64) : i64
 // CHECK-DAG: %[[K:.*]] = llvm.mlir.constant(8 : i64) : i64
