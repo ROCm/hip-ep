@@ -7,6 +7,7 @@
 # incremental-development, AI-tool-use, and compiler pass guidelines.
 # Also labels PRs above the soft size threshold as `large-pr`. The bot
 # does not generate review content; it only posts static guidance and a label.
+# The separate pr-ai-review.yml workflow produces the automated first-round review.
 
 name: PR policy reminder
 

@@ -188,3 +188,20 @@ def test_render_markdown_flags_missing_ci_and_stale_head_ci(repo: Path):
     )
     assert "older base" in with_ci
     assert "no failing checks" in with_ci
+
+
+def test_diff_base_ref_excludes_parent_pr_changes(repo: Path):
+    if not _merge_tree_supported(repo):
+        pytest.skip("git merge-tree --write-tree requires git >= 2.38")
+    _git(repo, "checkout", "-q", "-b", "parent")
+    _commit_file(repo, "docs/parent.md", "p\n", "parent change")
+    _git(repo, "checkout", "-q", "-b", "child")
+    head = _commit_file(repo, "docs/child.md", "c\n", "child change")
+
+    stacked = preflight.compute_facts(repo, "main", head, diff_base_ref="parent")
+    assert stacked.changed_files == ["docs/child.md"]
+    # Facts relative to the default branch still see both commits.
+    assert stacked.ahead_by == 2
+
+    default = preflight.compute_facts(repo, "main", head)
+    assert default.changed_files == ["docs/child.md", "docs/parent.md"]
