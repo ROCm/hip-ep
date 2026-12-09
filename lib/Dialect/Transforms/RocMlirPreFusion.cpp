@@ -32,26 +32,34 @@ namespace mlir::hip {
 namespace {
 
 //===----------------------------------------------------------------------===//
-// Constant single-index gather -> slice
+// Constant-index gather -> slice
 //===----------------------------------------------------------------------===//
 
-// The single in-range index of a constant scalar or one-element `indices`,
-// normalized against `axisSize`, if it is that.
-std::optional<int64_t> singleConstantIndex(Value indices, int64_t axisSize) {
+// The first index of constant `indices` that select consecutive in-range
+// positions of an axis of `axisSize`, each normalized against it, if they are
+// that. A scalar or one-element `indices` is a run of one.
+std::optional<int64_t> constantIndexRun(Value indices, int64_t axisSize) {
   Attribute attr;
   if (auto carrier = indices.getDefiningOp<ConstantOp>())
     attr = carrier.getValueAttr();
   else
     matchPattern(indices, m_Constant(&attr));
   auto ints = dyn_cast_or_null<DenseIntElementsAttr>(attr);
-  if (!ints || ints.getNumElements() != 1)
+  if (!ints || ints.getNumElements() == 0)
     return std::nullopt;
-  int64_t index = (*ints.getValues<APInt>().begin()).getSExtValue();
-  if (index < 0)
-    index += axisSize;
-  if (index < 0 || index >= axisSize)
-    return std::nullopt;
-  return index;
+  std::optional<int64_t> first;
+  int64_t expected = 0;
+  for (const APInt &value : ints.getValues<APInt>()) {
+    int64_t index = value.getSExtValue();
+    if (index < 0)
+      index += axisSize;
+    if (index < 0 || index >= axisSize || (first && index != expected))
+      return std::nullopt;
+    if (!first)
+      first = index;
+    expected = index + 1;
+  }
+  return first;
 }
 
 // Whether the anchor pass makes `module` a kernel of its own. This follows
@@ -136,8 +144,8 @@ bool feedsFusionCandidate(Value value) {
          feedsFusionCandidate(reader->getResult(0));
 }
 
-// A gather of one constant index reads a size-1 slice of the gathered axis,
-// which a kernel that reads it absorbs as a view:
+// A gather of constant consecutive indices reads a slice of the gathered
+// axis, which a kernel that reads it absorbs as a view. For one index:
 //
 //   %y = hip.gather(%ctx) ins(%x, %c1 : tensor<2x3x5x2xf32>, tensor<i64>)
 //                         outs(%e : tensor<2x3x5xf32>) {axis = 3}
@@ -147,9 +155,11 @@ bool feedsFusionCandidate(Value value) {
 //   %s = tensor.extract_slice %x[0, 0, 0, 1] [2, 3, 5, 1] [1, 1, 1, 1]
 //   %y = tensor.collapse_shape %s [[0], [1], [2, 3]]  // tensor<2x3x5xf32>
 //
-// A one-element 1-D index keeps the unit dim, so only the slice is emitted.
-// Integer data stays a gather: rocMLIR kernels take floating-point data. An
-// identical gather is skipped too: CSE would merge the two slices into one
+// A 1-D index keeps the gathered axis, so only the slice is emitted; N
+// consecutive indices starting at K give [.., K, ..] [.., N, ..]. Indices
+// that are not consecutive stay a gather: a kernel takes unstrided slices
+// only. Integer data stays a gather: rocMLIR kernels take floating-point data.
+// An identical gather is skipped too: CSE would merge the two slices into one
 // value with two readers.
 struct GatherAsSlice : OpRewritePattern<GatherOp> {
   using OpRewritePattern::OpRewritePattern;
@@ -167,9 +177,9 @@ struct GatherAsSlice : OpRewritePattern<GatherOp> {
         !resultType.hasStaticShape() ||
         !isa<FloatType>(dataType.getElementType()) ||
         resultType.getElementType() != dataType.getElementType() ||
-        indicesType.getNumElements() != 1 || indicesType.getRank() > 1)
+        indicesType.getRank() > 1)
       return rewriter.notifyMatchFailure(gather, "not a static float gather "
-                                                 "of one index");
+                                                 "of a scalar or 1-D index");
     int64_t rank = dataType.getRank();
     int64_t axis = gather.getAxis();
     if (axis < 0)
@@ -178,9 +188,10 @@ struct GatherAsSlice : OpRewritePattern<GatherOp> {
       return rewriter.notifyMatchFailure(gather, "axis out of range");
     int64_t axisSize = dataType.getDimSize(axis);
     std::optional<int64_t> index =
-        singleConstantIndex(gather.getIndices(), axisSize);
+        constantIndexRun(gather.getIndices(), axisSize);
     if (!index)
-      return rewriter.notifyMatchFailure(gather, "no constant in-range index");
+      return rewriter.notifyMatchFailure(gather, "no constant in-range run "
+                                                 "of consecutive indices");
     if (!feedsFusionCandidate(gather->getResult(0)))
       return rewriter.notifyMatchFailure(gather, "no single fusable reader");
     for (Operation *user : data.getUsers()) {
@@ -188,15 +199,15 @@ struct GatherAsSlice : OpRewritePattern<GatherOp> {
       if (other && other != gather && other.getData() == data &&
           other.getAxis() == gather.getAxis() &&
           other.getIndices().getType() == indicesType &&
-          singleConstantIndex(other.getIndices(), axisSize) == index)
+          constantIndexRun(other.getIndices(), axisSize) == index)
         return rewriter.notifyMatchFailure(gather, "identical gather");
     }
 
     SmallVector<int64_t> sliceShape(dataType.getShape());
-    sliceShape[axis] = 1;
-    bool keepsUnitDim = indicesType.getRank() == 1;
+    sliceShape[axis] = indicesType.getNumElements();
+    bool keepsAxis = indicesType.getRank() == 1;
     SmallVector<int64_t> expectedShape(sliceShape);
-    if (!keepsUnitDim)
+    if (!keepsAxis)
       expectedShape.erase(expectedShape.begin() + axis);
     if (ArrayRef<int64_t>(expectedShape) != resultType.getShape())
       return rewriter.notifyMatchFailure(gather, "unexpected result shape");
@@ -212,7 +223,7 @@ struct GatherAsSlice : OpRewritePattern<GatherOp> {
         RankedTensorType::get(sliceShape, dataType.getElementType());
     Value result = tensor::ExtractSliceOp::create(
         rewriter, loc, sliceType, data, offsets, sizes, strides);
-    if (!keepsUnitDim) {
+    if (!keepsAxis) {
       // Fold the unit dim into a neighbour; a rank-1 slice collapses to
       // rank 0.
       SmallVector<ReassociationIndices> groups;

@@ -812,3 +812,32 @@ func.func @main_graph(%ctx: !hip.context, %q: tensor<2x16x32xf16>,
       outs(%e4 : tensor<2x16x32xf16>) : tensor<2x16x32xf16>
   return %y : tensor<2x16x32xf16>
 }
+
+// -----
+
+// A log softmax between the two gemms is not an attention: it stays a HIP op
+// between the two kernels.
+
+// CHECK-LABEL: func.func @main_graph
+// CHECK: %[[S:.*]] = hip.rocmlir
+// CHECK: %[[P:.*]] = hip.miopen.softmax(%{{.*}}) ins(%[[S]] :
+// CHECK-SAME: log_output = true
+// CHECK: hip.rocmlir(%{{.*}}) @mlir_matmul_{{[0-9]+}} ins(%[[P]],
+func.func @main_graph(%ctx: !hip.context, %q: tensor<1x2x64x32xf16>,
+                      %k: tensor<1x2x32x64xf16>, %v: tensor<1x2x64x32xf16>)
+    -> tensor<1x2x64x32xf16> {
+  %scale = hip.constant {value = dense<1.767580e-01> : tensor<f16>} : tensor<f16>
+  %e0 = tensor.empty() : tensor<1x2x64x64xf16>
+  %s = hip.matmul(%ctx) ins(%q, %k : tensor<1x2x64x32xf16>, tensor<1x2x32x64xf16>)
+      outs(%e0 : tensor<1x2x64x64xf16>) : tensor<1x2x64x64xf16>
+  %e1 = tensor.empty() : tensor<1x2x64x64xf16>
+  %m = hip.mul(%ctx) ins(%s, %scale : tensor<1x2x64x64xf16>, tensor<f16>)
+      outs(%e1 : tensor<1x2x64x64xf16>) -> tensor<1x2x64x64xf16>
+  %e2 = tensor.empty() : tensor<1x2x64x64xf16>
+  %p = hip.miopen.softmax(%ctx) ins(%m : tensor<1x2x64x64xf16>)
+      outs(%e2 : tensor<1x2x64x64xf16>) {log_output = true} -> tensor<1x2x64x64xf16>
+  %e3 = tensor.empty() : tensor<1x2x64x32xf16>
+  %y = hip.matmul(%ctx) ins(%p, %v : tensor<1x2x64x64xf16>, tensor<1x2x64x32xf16>)
+      outs(%e3 : tensor<1x2x64x32xf16>) : tensor<1x2x64x32xf16>
+  return %y : tensor<1x2x64x32xf16>
+}

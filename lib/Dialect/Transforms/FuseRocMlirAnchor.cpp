@@ -576,34 +576,39 @@ void KernelRegion::absorbInputProducers(
   operands = std::move(ordered);
 }
 
-// A nearest integer upsample in front of this convolution is a view of the
+// A nearest integer upsample that only this kernel reads is a view of the
 // smaller tensor. Pass that tensor in and rebuild the view inside the kernel;
-// leaving hip.resize outside would still write the expanded copy. Only the
-// convolution input is absorbed, and only when that resize has no other user.
+// leaving hip.resize outside would still write the expanded copy. This takes
+// the upsample in front of a convolution's input, and one that the epilogue
+// reads, such as the upsampled operand of the Add behind a convolution.
 void KernelRegion::absorbNearestUpsamples() {
-  auto conv = dyn_cast<ConvOp>(anchor);
-  if (!conv)
-    return;
-  Value input = conv.getInput();
-  if (!operands.contains(input))
-    return;
-  auto resize = input.getDefiningOp<ResizeOp>();
-  if (!resize || !resize->hasOneUse() || !isNearestRepeatResize(resize))
-    return;
-  if (!llvm::all_of(resize->getUsers(),
-                    [&](Operation *user) { return ops.contains(user); }))
-    return;
-  Value root = resize.getInput();
-  if (!isStaticTensor(root) || !isKernelIOValue(root))
-    return;
+  SmallVector<Value> candidates;
+  if (auto conv = dyn_cast<ConvOp>(anchor))
+    candidates.push_back(conv.getInput());
+  llvm::append_range(candidates, epilogueInputs);
 
-  SmallVector<Value> ordered(operands.begin(), operands.end());
-  for (Value &operand : ordered)
-    if (operand == input)
-      operand = root;
-  operands.clear();
-  operands.insert_range(ordered);
-  nearestUpsamples.push_back(resize);
+  for (Value input : candidates) {
+    if (!operands.contains(input))
+      continue;
+    auto resize = input.getDefiningOp<ResizeOp>();
+    if (!resize || !resize->hasOneUse() || !isNearestRepeatResize(resize) ||
+        llvm::is_contained(nearestUpsamples, resize))
+      continue;
+    if (!llvm::all_of(resize->getUsers(),
+                      [&](Operation *user) { return ops.contains(user); }))
+      continue;
+    Value root = resize.getInput();
+    if (!isStaticTensor(root) || !isKernelIOValue(root))
+      continue;
+
+    SmallVector<Value> ordered(operands.begin(), operands.end());
+    for (Value &operand : ordered)
+      if (operand == input)
+        operand = root;
+    operands.clear();
+    operands.insert_range(ordered);
+    nearestUpsamples.push_back(resize);
+  }
 }
 
 // `ops` is cloned into an IsolatedFromAbove func, so every value it reads has
@@ -944,6 +949,8 @@ private:
       if (isa<DequantizeLinearOp>(op) && !quantized)
         return false;
       if (splitK && !isSplitKEpilogueOp(op, fromKernel))
+        return false;
+      if (isa<PReluOp>(op) && keepsPReluOutOfEpilogue(anchor))
         return false;
       ArrayRef<int64_t> shape =
           cast<ShapedType>(op.getResult(0).getType()).getShape();

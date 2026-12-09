@@ -583,6 +583,11 @@ bool CompilerDriver::runMLIRPasses(
         mlir::hip::buildOnnxToHipPipelineHead(headPm, /*handle=*/nullptr, {},
                                               /*convIntegerQuantConv=*/true);
       }
+      // rocMLIR convolutions run in proportion to their outputs, so here a
+      // slice that steps over output positions also becomes the stride of
+      // the convolution it reads (the shared head leaves the step).
+      headPm.addNestedPass<mlir::func::FuncOp>(
+          mlir::hip::createFoldSliceIntoConvPass());
       // rocMLIR has no transposed-convolution anchor, so split
       // conv_transpose into plain convolutions before anything tries to
       // outline a kernel around it.

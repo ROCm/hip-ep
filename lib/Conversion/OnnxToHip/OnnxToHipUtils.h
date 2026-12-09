@@ -897,6 +897,12 @@ void populateProjectorOpsRewritePatterns(RewritePatternSet &patterns,
 void populateHardSigmoidConversionPatterns(RewritePatternSet &patterns,
                                            MLIRContext *ctx);
 
+/// onnx.LogSoftmax over the last axis -> ReduceMax / Sub / Exp / ReduceSum /
+/// Log / Sub, the form that keeps every intermediate in range. Pre-lowering,
+/// for the same reason as PowDecompose. See LogSoftmaxConversion.cpp.
+void populateLogSoftmaxConversionPatterns(RewritePatternSet &patterns,
+                                          MLIRContext *ctx);
+
 /// Pre-lowering pattern set: decompose `onnx.LpNormalization` into a small
 /// chain of already-supported ONNX primitives (Mul / Sqrt / ReduceSum /
 /// Div). Lives in the pre-lowering loop next to FastGeluFusion /
@@ -912,6 +918,12 @@ void populateLpNormalizationConversionPatterns(RewritePatternSet &patterns,
 /// ReduceSumSquareConversion.cpp.
 void populateReduceSumSquareConversionPatterns(RewritePatternSet &patterns,
                                                MLIRContext *ctx);
+
+/// Pre-lowering pattern set: decompose `onnx.ReduceL1` (ReduceSum of Abs),
+/// `onnx.ReduceLogSum` (Log of ReduceSum) and `onnx.ReduceLogSumExp` (with the
+/// maximum subtracted first). See ReduceL1LogSumConversion.cpp.
+void populateReduceL1LogSumConversionPatterns(RewritePatternSet &patterns,
+                                              MLIRContext *ctx);
 
 } // namespace hip
 } // namespace mlir

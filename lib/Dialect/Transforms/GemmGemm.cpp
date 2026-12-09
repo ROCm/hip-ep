@@ -482,8 +482,9 @@ static std::optional<SoftmaxLink> getSoftmaxLink(Value input, Block *block) {
     def = value.getDefiningOp();
   }
   auto softmax = dyn_cast_if_present<MiopenSoftmaxOp>(def);
+  // A log softmax is not the softmax of an attention.
   if (!softmax || softmax->getNumResults() != 1 || !value.hasOneUse() ||
-      softmax->getBlock() != block)
+      softmax->getBlock() != block || softmax.getLogOutput())
     return std::nullopt;
   SmallVector<Operation *> before;
   value = softmax.getInput();

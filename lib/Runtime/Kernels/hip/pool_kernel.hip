@@ -272,9 +272,10 @@ __global__ void pool_wide_kernel(const T* __restrict__ input,
   output[tid] = from_float<T>(result);
 }
 
-// Small 2-D windows (2x2, 3x3): with a handful of taps per output, pool_kernel
-// is bound by its per-output index decode and window-loop overhead rather than
-// by memory. A thread here produces V adjacent outputs of one row with the
+// Small square 2-D windows (2x2 to 7x7, below the wide kernel's
+// kWideMinWindow taps): with a handful of taps per output, pool_kernel is bound
+// by its per-output index decode and window-loop overhead rather than by
+// memory. A thread here produces V adjacent outputs of one row with the
 // window size fixed at compile time and 32-bit index math. Average and Max
 // only, no argmax indices; same semantics as pool_kernel.
 constexpr int kSmallBlock = 256;
@@ -341,14 +342,15 @@ pool_small_kernel(const T* __restrict__ input, T* __restrict__ output, int mode,
   }
 }
 
-// 2x2 stride-2 windows that tile the input exactly (no padding, OW == W / 2,
-// OH <= H / 2): each input row segment of a thread's outputs is one aligned
-// 16-byte load and its V = 8 / sizeof(T) outputs one 8-byte store. The host
-// checks the row pitches keep every access aligned.
-template <typename T>
+// KxK stride-K windows (K even) that tile the input exactly (no padding,
+// OW == W / K, OH <= H / K): each input row segment of a thread's outputs is
+// K / 2 aligned 16-byte loads and its V = 8 / sizeof(T) outputs one 8-byte
+// store. The host checks the row pitches keep every access aligned.
+template <typename T, int K>
 __global__ void __launch_bounds__(kSmallBlock)
-pool_2x2_vec_kernel(const T* __restrict__ input, T* __restrict__ output,
-                    int mode, SmallShape s) {
+pool_tile_vec_kernel(const T* __restrict__ input, T* __restrict__ output,
+                     int mode, SmallShape s) {
+  static_assert(K % 2 == 0, "a row segment is whole 16-byte loads");
   constexpr int V = 8 / sizeof(T);
   const int g = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
   if (g >= s.groups) return;
@@ -357,39 +359,45 @@ pool_2x2_vec_kernel(const T* __restrict__ input, T* __restrict__ output,
   const int oh = t % s.OH;
   const int nc = t / s.OH;
   const int ow0 = og * V;
-  const T* r0 = input + (static_cast<size_t>(nc) * s.H + 2 * oh) * s.W + 2 * ow0;
-  alignas(16) T a[2 * V];
-  alignas(16) T b[2 * V];
-  *reinterpret_cast<uint4*>(a) = *reinterpret_cast<const uint4*>(r0);
-  *reinterpret_cast<uint4*>(b) = *reinterpret_cast<const uint4*>(r0 + s.W);
+  const T* r0 = input + (static_cast<size_t>(nc) * s.H + K * oh) * s.W + K * ow0;
+  alignas(16) T a[K][K * V];
+#pragma unroll
+  for (int r = 0; r < K; ++r)
+#pragma unroll
+    for (int l = 0; l < K / 2; ++l)
+      reinterpret_cast<uint4*>(a[r])[l] =
+          reinterpret_cast<const uint4*>(r0 + r * s.W)[l];
   alignas(8) T res[V];
 #pragma unroll
   for (int v = 0; v < V; ++v) {
-    const float x0 = to_float<T>(a[2 * v]), x1 = to_float<T>(a[2 * v + 1]);
-    const float x2 = to_float<T>(b[2 * v]), x3 = to_float<T>(b[2 * v + 1]);
     // Max starts from -FLT_MAX like the other pool kernels, so an all-NaN or
     // all -inf window gives the same value on every path.
-    const float r =
-        mode == kPoolMax
-            ? fmaxf(fmaxf(fmaxf(-FLT_MAX, x0), x1), fmaxf(x2, x3))
-            : (0.0f + x0 + x1 + x2 + x3) * 0.25f;
-    res[v] = from_float<T>(r);
+    float best = -FLT_MAX, sum = 0.0f;
+#pragma unroll
+    for (int r = 0; r < K; ++r)
+#pragma unroll
+      for (int c = 0; c < K; ++c) {
+        const float x = to_float<T>(a[r][K * v + c]);
+        best = fmaxf(best, x);
+        sum += x;
+      }
+    res[v] = from_float<T>(mode == kPoolMax ? best : sum * (1.0f / (K * K)));
   }
   *reinterpret_cast<uint2*>(output + (static_cast<size_t>(nc) * s.OH + oh) * s.OW +
                             ow0) = *reinterpret_cast<const uint2*>(res);
 }
 
-template <typename T, int K, int V>
+template <typename T, int K, int V, bool Vec = false>
 static hipError_t launchSmall(hipStream_t stream, const void* input,
                               void* output, int mode, int count_include_pad,
-                              SmallShape s, bool vec) {
+                              SmallShape s) {
   s.owg = (s.OW + V - 1) / V;
   const int64_t groups = static_cast<int64_t>(s.groups) * s.owg;
   s.groups = static_cast<int>(groups);
   const dim3 grid(static_cast<unsigned>((groups + kSmallBlock - 1) / kSmallBlock));
   (void)hipGetLastError();
-  if (vec)
-    hipLaunchKernelGGL(pool_2x2_vec_kernel<T>, grid, dim3(kSmallBlock), 0,
+  if constexpr (Vec)
+    hipLaunchKernelGGL((pool_tile_vec_kernel<T, K>), grid, dim3(kSmallBlock), 0,
                        stream, static_cast<const T*>(input),
                        static_cast<T*>(output), mode, s);
   else
@@ -414,7 +422,8 @@ static bool trySmallPool(hipStream_t stream, const void* input, void* output,
     if (indices || (mode != kPoolAverage && mode != kPoolMax)) return false;
     if (in2 != 1 || out2 != 1 || k2 != 1 || p2 != 0 || d0 != 1 || d1 != 1)
       return false;
-    if (k0 != k1 || (k0 != 2 && k0 != 3) || s0 != s1 || s0 < 1) return false;
+    if (k0 != k1 || k0 < 2 || k0 * k0 >= kWideMinWindow || s0 != s1 || s0 < 1)
+      return false;
     if (p0 < 0 || p1 < 0 || p0 >= k0 || p1 >= k1) return false;
     // A zero extent has no element 0 for the masked load below. pool_kernel
     // skips those taps before loading.
@@ -433,25 +442,32 @@ static bool trySmallPool(hipStream_t stream, const void* input, void* output,
     s.p1 = static_cast<int>(p1);
     s.groups = static_cast<int>(planes * out0);
     constexpr int kVecOut = 8 / sizeof(T);
-    const bool vec = k0 == 2 && s0 == 2 && p0 == 0 && p1 == 0 &&
-                     2 * out1 == in1 && 2 * out0 <= in0 &&
+    const bool vec = (k0 == 2 || k0 == 4) && s0 == k0 && p0 == 0 && p1 == 0 &&
+                     k0 * out1 == in1 && k0 * out0 <= in0 &&
                      out1 % kVecOut == 0 &&
                      (in1 * sizeof(T)) % 16 == 0 &&
                      (out1 * sizeof(T)) % 8 == 0 &&
                      reinterpret_cast<uintptr_t>(input) % 16 == 0 &&
                      reinterpret_cast<uintptr_t>(output) % 8 == 0;
-    if (vec)
-      *err = launchSmall<T, 2, kVecOut>(stream, input, output, mode,
-                                        count_include_pad, s, true);
+    const int cip = count_include_pad;
+    if (vec && k0 == 2)
+      *err = launchSmall<T, 2, kVecOut, true>(stream, input, output, mode, cip, s);
+    else if (vec)
+      *err = launchSmall<T, 4, kVecOut, true>(stream, input, output, mode, cip, s);
     else if (k0 == 2)
-      *err = launchSmall<T, 2, 2>(stream, input, output, mode,
-                                  count_include_pad, s, false);
-    else if (s0 == 1)
-      *err = launchSmall<T, 3, 4>(stream, input, output, mode,
-                                  count_include_pad, s, false);
+      *err = launchSmall<T, 2, 2>(stream, input, output, mode, cip, s);
+    else if (k0 == 3 && s0 == 1)
+      *err = launchSmall<T, 3, 4>(stream, input, output, mode, cip, s);
+    else if (k0 == 3)
+      *err = launchSmall<T, 3, 2>(stream, input, output, mode, cip, s);
+    else if (k0 == 4)
+      *err = launchSmall<T, 4, 2>(stream, input, output, mode, cip, s);
+    else if (k0 == 5)
+      *err = launchSmall<T, 5, 2>(stream, input, output, mode, cip, s);
+    else if (k0 == 6)
+      *err = launchSmall<T, 6, 2>(stream, input, output, mode, cip, s);
     else
-      *err = launchSmall<T, 3, 2>(stream, input, output, mode,
-                                  count_include_pad, s, false);
+      *err = launchSmall<T, 7, 2>(stream, input, output, mode, cip, s);
     return true;
   }
 }
