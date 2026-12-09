@@ -12,6 +12,9 @@
 // 5. A reordered outer product inserts the unit axes in output order
 // 6. Rank 5 stays onnx.Einsum because hip.mul's ABI stops at rank 4
 // 7. A single-operand reduction stays onnx.Einsum
+// 8. bhk,bhkv->bhv   (no M letter: unit M axis, vector-matrix)
+// 9. bhmk,bhk->bhm   (no N letter: unit N axis, matrix-vector)
+// 10. bk,bk->b       (dot product: no M or N letter) stays onnx.Einsum
 // ============================================================================
 
 // RUN: hip-mlir-opt --hip-add-context-arg --convert-onnx-to-hip %s | FileCheck %s
@@ -110,6 +113,40 @@ module {
   }
 
   // CHECK-LABEL: func.func @einsum_reduce
+  // CHECK: onnx.Einsum
+  // CHECK-NOT: hip.matmul
+
+  func.func @einsum_vecmat(%A: tensor<1x8x32xf32>, %B: tensor<1x8x32x16xf32>) -> tensor<1x8x16xf32> {
+    %Y = "onnx.Einsum"(%A, %B) {equation = "bhk,bhkv->bhv"} : (tensor<1x8x32xf32>, tensor<1x8x32x16xf32>) -> tensor<1x8x16xf32>
+    return %Y : tensor<1x8x16xf32>
+  }
+
+  // CHECK-LABEL: func.func @einsum_vecmat
+  // CHECK-NOT: onnx.Einsum
+  // CHECK-NOT: hip.transpose
+  // CHECK: tensor.expand_shape %{{.*}} {{\[}}[0], [1], [2, 3]] output_shape [1, 8, 1, 32] : tensor<1x8x32xf32> into tensor<1x8x1x32xf32>
+  // CHECK: hip.matmul(%{{.*}}) ins(%{{.*}}, %{{.*}} : tensor<1x8x1x32xf32>, tensor<1x8x32x16xf32>) outs(%{{.*}} : tensor<1x8x1x16xf32>) : tensor<1x8x1x16xf32>
+  // CHECK: tensor.collapse_shape %{{.*}} {{\[}}[0], [1], [2, 3]] : tensor<1x8x1x16xf32> into tensor<1x8x16xf32>
+  // CHECK-NOT: hip.transpose
+  // CHECK: return
+
+  func.func @einsum_matvec(%A: tensor<2x4x6x5xf32>, %B: tensor<2x4x5xf32>) -> tensor<2x4x6xf32> {
+    %Y = "onnx.Einsum"(%A, %B) {equation = "bhmk,bhk->bhm"} : (tensor<2x4x6x5xf32>, tensor<2x4x5xf32>) -> tensor<2x4x6xf32>
+    return %Y : tensor<2x4x6xf32>
+  }
+
+  // CHECK-LABEL: func.func @einsum_matvec
+  // CHECK-NOT: onnx.Einsum
+  // CHECK: tensor.expand_shape %{{.*}} {{\[}}[0], [1], [2, 3]] output_shape [2, 4, 1, 5] : tensor<2x4x5xf32> into tensor<2x4x1x5xf32>
+  // CHECK: hip.matmul(%{{.*}}) ins(%{{.*}}, %{{.*}} : tensor<2x4x6x5xf32>, tensor<2x4x1x5xf32>) outs(%{{.*}} : tensor<2x4x6x1xf32>) {transB = 1 : i64} : tensor<2x4x6x1xf32>
+  // CHECK: tensor.collapse_shape %{{.*}} {{\[}}[0], [1], [2, 3]] : tensor<2x4x6x1xf32> into tensor<2x4x6xf32>
+
+  func.func @einsum_dot(%A: tensor<2x3xf32>, %B: tensor<2x3xf32>) -> tensor<2xf32> {
+    %Y = "onnx.Einsum"(%A, %B) {equation = "bk,bk->b"} : (tensor<2x3xf32>, tensor<2x3xf32>) -> tensor<2xf32>
+    return %Y : tensor<2xf32>
+  }
+
+  // CHECK-LABEL: func.func @einsum_dot
   // CHECK: onnx.Einsum
   // CHECK-NOT: hip.matmul
 }
