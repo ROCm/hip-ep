@@ -17,11 +17,11 @@ def _const(name, array):
     return numpy_helper.from_array(np.asarray(array), name=name)
 
 
-def _make_geglu_model(rows, hidden, onnx_dtype, numpy_dtype):
+def _make_geglu_model(rows, hidden, onnx_dtype, numpy_dtype, batch=2):
     projection = helper.make_tensor_value_info(
-        "projection", onnx_dtype, [2, rows, 2 * hidden]
+        "projection", onnx_dtype, [batch, rows, 2 * hidden]
     )
-    output = helper.make_tensor_value_info("output", onnx_dtype, [2, rows, hidden])
+    output = helper.make_tensor_value_info("output", onnx_dtype, [batch, rows, hidden])
     initializers = [
         _const("zero", np.array([0], np.int64)),
         _const("hidden", np.array([hidden], np.int64)),
@@ -81,3 +81,11 @@ class TestGeglu:
             compare_outputs(actual, expected, atol=2e-2, rtol=1e-2)
         else:
             compare_outputs(actual, expected, atol=2e-5, rtol=2e-5)
+
+    def test_empty_dynamic_batch(self, model_runner):
+        """A dynamic leading dimension of zero runs GEGLU over no rows."""
+        model = _make_geglu_model(16, 320, TensorProto.FLOAT16, np.float16, "batch")
+        projection = np.empty((0, 16, 640), dtype=np.float16)
+        actual, expected = model_runner.run_sample(model, [projection])
+        assert actual[0].shape == (0, 16, 320)
+        compare_outputs(actual, expected, atol=0)

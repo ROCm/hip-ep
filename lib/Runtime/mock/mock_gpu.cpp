@@ -1864,7 +1864,13 @@ int wrap_swiglu(RuntimeState *state, void *gate, void *up, void *output,
 
 int wrap_geglu(RuntimeState *state, void *input, void *output, int64_t rows,
                int64_t half_cols, int64_t data_type) {
-  if (!state || !input || !output) {
+  if (!state) {
+    fprintf(stderr, "Invalid argument in wrap_geglu\n");
+    return -1;
+  }
+  if (rows <= 0 || half_cols <= 0)
+    return 0;
+  if (!input || !output) {
     fprintf(stderr, "Invalid argument in wrap_geglu\n");
     return -1;
   }

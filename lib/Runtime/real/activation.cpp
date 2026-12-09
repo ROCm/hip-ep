@@ -467,20 +467,27 @@ int wrap_geglu(RuntimeState *state, void *input, void *output, int64_t rows,
         return std::string(b);
       },
       state);
-  if (!state || !input || !output) {
-    fprintf(stderr, "[REAL] wrap_geglu: null argument\n");
+  if (!state) {
+    fprintf(stderr, "error: [REAL] wrap_geglu: null argument\n");
+    return -1;
+  }
+  if (rows <= 0 || half_cols <= 0)
+    return 0;
+  if (!input || !output) {
+    fprintf(stderr, "error: [REAL] wrap_geglu: null argument\n");
     return -1;
   }
   int hip_dtype = hipdnn_ep_to_hip_dtype_elementwise_unary(data_type);
   if (hip_dtype != HIP_DTYPE_FLOAT16 && hip_dtype != HIP_DTYPE_FLOAT32) {
-    fprintf(stderr, "[REAL] wrap_geglu: unsupported data_type %lld\n",
+    fprintf(stderr, "error: [REAL] wrap_geglu: unsupported data_type %lld\n",
             (long long)data_type);
     return -1;
   }
   int result = hip_geglu(hipdnn_ep_state_get_stream(state), input, output, rows,
                          half_cols, hip_dtype);
   if (result != 0) {
-    fprintf(stderr, "[REAL] wrap_geglu: kernel launch failed (%d)\n", result);
+    fprintf(stderr, "error: [REAL] wrap_geglu: kernel launch failed (%d)\n",
+            result);
     return -1;
   }
   return 0;
