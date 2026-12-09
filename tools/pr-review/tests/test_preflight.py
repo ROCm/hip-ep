@@ -1,5 +1,7 @@
+#
 # Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
 # Licensed under the MIT License.
+#
 """GPU-free tests for tools/pr-review/preflight.py."""
 
 from __future__ import annotations
