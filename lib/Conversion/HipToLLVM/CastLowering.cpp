@@ -56,9 +56,13 @@ struct CastOpLowering : public ConvertOpToLLVMPattern<CastOp> {
       numElements = LLVM::MulOp::create(rewriter, loc, numElements, dimSize);
     }
 
-    // Get source and destination data type enums
+    // Get source and destination data type enums.
     int64_t srcDataType = getHipdnnDataType(inputType.getElementType());
     int64_t dstDataType = getHipdnnDataType(outputType.getElementType());
+    if (inputType.getElementType().isInteger(1))
+      srcDataType = HIPDNN_EP_DATATYPE_BOOL;
+    if (outputType.getElementType().isInteger(1) || op.getTo() == 9)
+      dstDataType = HIPDNN_EP_DATATYPE_BOOL;
 
     if (srcDataType < 0 || dstDataType < 0)
       return rewriter.notifyMatchFailure(

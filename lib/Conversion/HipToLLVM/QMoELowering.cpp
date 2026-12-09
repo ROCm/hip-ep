@@ -74,7 +74,7 @@ struct QMoEOpLowering : public ConvertOpToLLVMPattern<QMoEOp> {
     auto inputType = cast<MemRefType>(op.getInput().getType());
     auto routerType = cast<MemRefType>(op.getRouterProbs().getType());
     auto fc1Type = cast<MemRefType>(op.getFc1ExpertsWeights().getType());
-    int64_t elemSize = inputType.getElementType().getIntOrFloatBitWidth() / 8;
+    int64_t elemSize = getElementSizeBytes(inputType.getElementType());
 
     // input shape: [batch, seq, ..., hidden] — numTokens = product of all
     // dims except the last (hidden), supporting dynamic batch/seq dimensions.

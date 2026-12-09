@@ -112,6 +112,7 @@ typedef enum {
     HIP_DTYPE_UINT8    = 7,
     HIP_DTYPE_INT8     = 8,
     HIP_DTYPE_UINT16   = 9,
+    HIP_DTYPE_BOOL     = 10,
 } hip_dtype_t;
 
 /* =========================================================================
