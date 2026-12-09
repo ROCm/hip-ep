@@ -13,6 +13,18 @@
 
 message(STATUS "Configuring MLIR dialect/pass unit tests")
 
+add_executable(test-memory-trace test_memory_trace.cpp)
+target_include_directories(test-memory-trace PRIVATE ${CMAKE_SOURCE_DIR}/include)
+target_compile_features(test-memory-trace PRIVATE cxx_std_17)
+add_test(NAME MemoryTraceEnabled COMMAND test-memory-trace)
+set_tests_properties(MemoryTraceEnabled PROPERTIES
+  ENVIRONMENT "HIPDNN_EP_MEMORY_TRACE=1"
+  PASS_REGULAR_EXPRESSION "action=oom.*bytes=128")
+add_test(NAME MemoryTraceDisabled COMMAND test-memory-trace)
+set_tests_properties(MemoryTraceDisabled PROPERTIES
+  ENVIRONMENT "HIPDNN_EP_MEMORY_TRACE=0"
+  FAIL_REGULAR_EXPRESSION "\\[MEMORY\\]")
+
 add_executable(test-runtime-lowering-contracts
   test_runtime_lowering_contracts.cpp
 )
