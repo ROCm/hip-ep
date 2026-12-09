@@ -3365,6 +3365,128 @@ void matmul_nbits_gemv_dp4a_smallk_kernel(
     }
 }
 
+/* -----------------------------------------------------------------------
+ * Single-row fp16 GEMV for short K (decode, M == 1).
+ *
+ * At K <= 512 a column holds at most 16 chunks of 32 weights, too few for the
+ * K-parallel dp4a kernels to give a block's threads work, and those kernels
+ * also need an activation-quantization launch first. The column-per-thread
+ * kernel above loses at one row because its lanes read 16-byte pieces of
+ * different columns, K/2 bytes apart. Here thread t of a block takes chunk
+ * t % ch of column t / ch (ch = K / 32): a column's packed weights are K/2
+ * contiguous bytes, so a block's weights are one contiguous, fully coalesced
+ * read, as are its scales at block_size 32. The fp16 activation row is staged
+ * in LDS, and a column's ch partial sums meet in LDS.
+ * ----------------------------------------------------------------------- */
+static constexpr int kM1SmallKMaxK = 512;
+static constexpr int kM1SmallKCols = 16;
+
+// Default ON; HIPDNN_EP_MATMUL_M1_SMALLK=0 restores the dp4a / fp GEMV paths.
+static bool m1SmallKEnabled() {
+    static const bool enabled = [] {
+#ifdef _WIN32
+        char buf[8];
+        unsigned long n = GetEnvironmentVariableA(
+            "HIPDNN_EP_MATMUL_M1_SMALLK", buf, sizeof(buf));
+        return !(n > 0 && buf[0] == '0');
+#else
+        const char* v = getenv("HIPDNN_EP_MATMUL_M1_SMALLK");
+        return !(v && v[0] == '0');
+#endif
+    }();
+    return enabled;
+}
+
+__global__ __launch_bounds__(kM1SmallKCols * (kM1SmallKMaxK / 32))
+void matmul_nbits_gemv_m1_smallk_kernel(
+    const __half*  __restrict__ A,
+    const uint8_t* __restrict__ B,
+    const __half*  __restrict__ scales,
+    const uint8_t* __restrict__ zp,
+    const __half*  __restrict__ bias,
+    __half*        __restrict__ output,
+    int N, int K, int bs_shift)
+{
+    __shared__ __align__(16) __half s_a[kM1SmallKMaxK];
+    __shared__ float s_part[kM1SmallKCols * (kM1SmallKMaxK / 32)];
+
+    const int ch       = K >> 5;
+    const int threads  = kM1SmallKCols * ch;
+    const int tid      = threadIdx.x;
+    const int k_blocks = (K + (1 << bs_shift) - 1) >> bs_shift;
+    for (int i = tid; i < K; i += threads)
+        s_a[i] = A[i];
+
+    const int col = tid / ch;
+    const int c   = tid - col * ch;
+    const int n   = blockIdx.x * kM1SmallKCols + col;
+    uint4 b = make_uint4(0u, 0u, 0u, 0u);
+    float sv = 0.0f, zv = 8.0f;
+    if (n < N) {
+        b = reinterpret_cast<const uint4*>(B)[
+            static_cast<int64_t>(blockIdx.x) * threads + tid];
+        const int64_t g = static_cast<int64_t>(n) * k_blocks + ((c * 32) >> bs_shift);
+        sv = static_cast<float>(scales[g]);
+        if (zp) zv = static_cast<float>(zp[g]);
+    }
+    __syncthreads();
+
+    // Byte j of the chunk holds weights 2j (low nibble) and 2j + 1 (high).
+    const unsigned w[4] = {b.x, b.y, b.z, b.w};
+    const __half2* a2 = reinterpret_cast<const __half2*>(s_a + c * 32);
+    float acc = 0.0f, asum = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 4; j++) {
+#pragma unroll
+        for (int h = 0; h < 4; h++) {
+            const unsigned byte = (w[j] >> (8 * h)) & 0xFFu;
+            const float2 av = __half22float2(a2[j * 4 + h]);
+            acc  += av.x * static_cast<float>(byte & 0xFu) +
+                    av.y * static_cast<float>(byte >> 4);
+            asum += av.x + av.y;
+        }
+    }
+    s_part[tid] = (n < N) ? sv * (acc - zv * asum) : 0.0f;
+    __syncthreads();
+
+    if (tid < kM1SmallKCols) {
+        const int nn = blockIdx.x * kM1SmallKCols + tid;
+        if (nn < N) {
+            float s = bias ? static_cast<float>(bias[nn]) : 0.0f;
+            for (int j = 0; j < ch; j++)
+                s += s_part[tid * ch + j];
+            output[nn] = static_cast<__half>(s);
+        }
+    }
+}
+
+extern "C" int hip_matmul_nbits_m1_smallk(
+    void* stream_v,
+    const void* A, const void* B, const void* scales, const void* zp_u8,
+    const void* bias, void* out,
+    int64_t N, int64_t K, int64_t block_size)
+{
+    if (!m1SmallKEnabled()) return hipErrorNotSupported;
+    if (K < 32 || K % 32 != 0 || K > kM1SmallKMaxK || N < 1 ||
+        block_size < 32 || (block_size & (block_size - 1)))
+        return hipErrorInvalidValue;
+    const int ch = static_cast<int>(K / 32);
+    (void)hipGetLastError();
+    hipLaunchKernelGGL(matmul_nbits_gemv_m1_smallk_kernel,
+                       dim3(static_cast<unsigned>((N + kM1SmallKCols - 1) / kM1SmallKCols)),
+                       dim3(static_cast<unsigned>(kM1SmallKCols * ch)), 0,
+                       static_cast<hipStream_t>(stream_v),
+                       static_cast<const __half*>(A),
+                       static_cast<const uint8_t*>(B),
+                       static_cast<const __half*>(scales),
+                       static_cast<const uint8_t*>(zp_u8),
+                       static_cast<const __half*>(bias),
+                       static_cast<__half*>(out),
+                       static_cast<int>(N), static_cast<int>(K),
+                       __builtin_ctzll(static_cast<unsigned long long>(block_size)));
+    return hipGetLastError();
+}
+
 // Per-group int8 quantization of M activation rows, the first launch of every
 // dp4a matmul: one thread per (row, K-group) for block_size 32, else one
 // 128-thread block per (K-group, row) (bs in {64, 128, 256}). Both write the
