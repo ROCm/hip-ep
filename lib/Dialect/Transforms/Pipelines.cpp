@@ -473,6 +473,9 @@ void mlir::hip::buildOnnxToHipPipelineHead(OpPassManager &pm,
   // Fold primitive LayerNorm chains here too: in the tail, the rocMLIR flow
   // has already outlined their elementwise ops into kernels.
   pm.addNestedPass<func::FuncOp>(createFoldLayerNormPass());
+  // Read a slice of an assembled tensor (a Slice or Split of a Concat operand)
+  // from the part it reads, before either flow fuses around the concatenation.
+  pm.addNestedPass<func::FuncOp>(createFoldExtractSlicesPass());
 
   // Concat lowering builds a channel stack with insert_slice. A transpose that
   // reads such a stack composes with a view of its source. Runs in the same

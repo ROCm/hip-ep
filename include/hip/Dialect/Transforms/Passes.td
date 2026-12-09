@@ -926,6 +926,37 @@ def FoldConstantExtractsPass
   ];
 }
 
+def FoldExtractSlicesPass
+    : Pass<"hip-fold-extract-slices", "mlir::func::FuncOp"> {
+  let summary = "Resolve `tensor.extract_slice` through the "
+                "`tensor.insert_slice` chain it reads";
+  let description = [{
+    Resolves a `tensor.extract_slice` through a chain of `tensor.insert_slice`
+    ops to the value it reads. A slice that lies inside what one
+    `insert_slice` wrote is read from the inserted value; a slice that
+    `insert_slice` did not touch is read from the tensor it wrote into. The
+    slice is replaced by the value the walk ends in when it reads all of it,
+    and by a slice of that value otherwise. The producers this leaves without
+    a reader are erased.
+
+    The canonical case is an ONNX `Slice` or `Split` that reads back an
+    operand of a `Concat`: the upstream folder resolves a slice only against
+    the `insert_slice` that produced its source, the last operand, so a read
+    of any other operand copies every operand into the concatenation first.
+
+    Only static, unit-stride, rank-preserving slices are resolved. A slice
+    that reads from more than one inserted value, an empty slice, and a
+    function without a resolvable slice are left unchanged.
+
+    Pipeline placement: in the shared ONNX-to-HIP head, after
+    `--convert-onnx-to-hip`, so that the fusion passes of both flows see the
+    reader next to the value it reads. Idempotent.
+  }];
+  let dependentDialects = [
+    "mlir::tensor::TensorDialect"
+  ];
+}
+
 def InferShapesPass : Pass<"hip-infer-shapes", "mlir::ModuleOp"> {
   let summary = "Refine dynamic dims in HIP DPS op result types via "
                 "`ReifyRankedShapedTypeOpInterface`";
