@@ -232,6 +232,8 @@ registerHipBufferizableOpInterfaceModels(DialectRegistry &registry) {
     EngramGateOp::attachInterface<HipDstBufferizableModel<EngramGateOp>>(*ctx);
     HyperConnectionPreMixOp::attachInterface<
         HipDstBufferizableModel<HyperConnectionPreMixOp>>(*ctx);
+    HyperConnectionUpPreMixOp::attachInterface<
+        HipDstBufferizableModel<HyperConnectionUpPreMixOp>>(*ctx);
     HyperConnectionPostMixOp::attachInterface<
         HipDstBufferizableModel<HyperConnectionPostMixOp>>(*ctx);
     HyperConnectionPostMixNormOp::attachInterface<

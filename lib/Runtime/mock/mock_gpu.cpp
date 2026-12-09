@@ -2107,6 +2107,46 @@ int wrap_hyper_connection_pre_mix(
   return 0;
 }
 
+int wrap_hyper_connection_up_pre_mix(
+    RuntimeState *state, int op_state_slot, void *x, void *weights,
+    void *scales, void *zero_points, void *bias, void *streams, void *silu_out,
+    void *gate, void *output, void *a_quant, void *a_scale, int64_t M,
+    int64_t batch_count, int64_t K, int64_t N, int64_t bits, int64_t block_size,
+    int64_t zp_elem_size, int64_t scale_elem_size, int64_t data_type,
+    double silu_alpha, double silu_scale, int64_t stream_num_elements,
+    int64_t branches, int64_t hidden, int64_t gate_sigmoid,
+    float reduction_scale) {
+  (void)op_state_slot;
+  (void)x;
+  (void)weights;
+  (void)scales;
+  (void)bias;
+  (void)streams;
+  (void)silu_out;
+  (void)gate;
+  (void)output;
+  (void)a_scale;
+  (void)zp_elem_size;
+  (void)scale_elem_size;
+  (void)data_type;
+  (void)silu_alpha;
+  (void)gate_sigmoid;
+  (void)stream_num_elements;
+  if (!state) {
+    fprintf(stderr, "Invalid state in wrap_hyper_connection_up_pre_mix\n");
+    return -1;
+  }
+  MOCK_PRINT("[MOCK] wrap_hyper_connection_up_pre_mix(M=%lld, batch=%lld, "
+             "K=%lld, N=%lld, bits=%lld, block_size=%lld, zp=%s, "
+             "silu_scale=%f, branches=%lld, hidden=%lld, scale=%f, "
+             "quant=%s)\n",
+             (long long)M, (long long)batch_count, (long long)K, (long long)N,
+             (long long)bits, (long long)block_size, zero_points ? "yes" : "no",
+             silu_scale, (long long)branches, (long long)hidden,
+             (double)reduction_scale, a_quant ? "yes" : "no");
+  return 0;
+}
+
 int wrap_hyper_connection_post_mix(RuntimeState *state, void *streams,
                                    void *block_output, void *post_mix,
                                    void *stream_mix, void *output,

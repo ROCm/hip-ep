@@ -1295,6 +1295,81 @@ static void preMix() {
       }
 }
 
+// hip_hyper_connection_up_pre_mix_m1 against hip_swish,
+// hip_matmul_nbits_m1_smallk and hip_hyper_connection_pre_mix(_quant) run in
+// turn: output and quantized copy byte for byte. K 32 and 512 are the ends of
+// the served range, 512 with 4 branches the largest block, and K 32 with 4
+// branches a block with fewer threads than GEMV columns.
+static void upPreMix() {
+  struct Shape { int64_t K, B, H, bs; };
+  const Shape shapes[] = {{320, 4, 2560, 32}, {32, 4, 64, 32}, {512, 4, 96, 32},
+                          {320, 2, 64, 64}, {256, 3, 64, 128}};
+  unsigned seed = 9500;
+  for (const Shape& sh : shapes)
+    for (double siluScale : {1.0, 2.0})
+      for (int bias : {0, 1})
+        for (int sig : {0, 1})
+          for (int quant : {0, 1}) {
+            const int64_t K = sh.K, B = sh.B, H = sh.H, N = B * H;
+            const int64_t kb = K / sh.bs;
+            std::mt19937 rng(++seed);
+            std::vector<uint8_t> w(N * K / 2);
+            for (auto& v : w) v = static_cast<uint8_t>(rng());
+            void* dX = upload(randHalf(K, ++seed, -3.f, 3.f));
+            void* dW = upload(w);
+            void* dSc = upload(randHalf(N * kb, ++seed, -0.05f, 0.05f));
+            void* dBias = upload(randHalf(N, ++seed, -1.f, 1.f));
+            void* dS = upload(randHalf(N, ++seed, -2.f, 2.f));
+            void* silu = alloc(K * sizeof(__half));
+            void* gate = alloc(N * sizeof(__half));
+            const size_t bytes = H * sizeof(__half);
+            void *outRef = alloc(bytes), *outF = alloc(bytes);
+            void *qRef = alloc(H), *sRef = alloc(H / 32 * sizeof(float));
+            void *qF = alloc(H), *sF = alloc(H / 32 * sizeof(float));
+            const void* b = bias ? dBias : nullptr;
+            int rc0 = hip_swish(nullptr, dX, silu, K, HIP_DTYPE_FLOAT16, 1.0, siluScale);
+            if (rc0 == 0)
+              rc0 = hip_matmul_nbits_m1_smallk(nullptr, silu, dW, dSc, nullptr, b, gate, N,
+                                               K, sh.bs);
+            if (rc0 == 0)
+              rc0 = quant ? hip_hyper_connection_pre_mix_quant(nullptr, dS, gate, outRef, 1,
+                                                               B, H, 1, sig, 0.5f, qRef,
+                                                               sRef)
+                          : hip_hyper_connection_pre_mix(nullptr, dS, gate, outRef, 1, B,
+                                                         H, 1, sig, 0.5f,
+                                                         HIP_DTYPE_FLOAT16);
+            const int rc1 = hip_hyper_connection_up_pre_mix_m1(
+                nullptr, dX, dW, dSc, b, dS, outF, quant ? qF : nullptr,
+                quant ? sF : nullptr, K, B, H, sh.bs, 1.0, siluScale, sig, 0.5f);
+            const bool pass = rc0 == 0 && rc1 == 0 &&
+                              download(outRef, bytes) == download(outF, bytes) &&
+                              (!quant || copyBytes(qRef, sRef, H) == copyBytes(qF, sF, H));
+            char what[160];
+            std::snprintf(what, sizeof(what),
+                          "hc_up_pre_mix K=%lld B=%lld H=%lld bs=%lld scale=%.0f bias=%d "
+                          "sigmoid=%d quant=%d rc=%d/%d",
+                          (long long)K, (long long)B, (long long)H, (long long)sh.bs,
+                          siluScale, bias, sig, quant, rc0, rc1);
+            verdict(pass, what);
+            for (void* p : {dX, dW, dSc, dBias, dS, silu, gate, outRef, outF, qRef, sRef, qF,
+                            sF})
+              HIP_CHECK(hipFree(p));
+          }
+  // Shapes the kernel declines.
+  const Shape bad[] = {{48, 4, 64, 32}, {544, 1, 64, 32}, {512, 5, 64, 32},
+                       {320, 4, 48, 32}, {320, 4, 64, 16}};
+  void* dummy = reinterpret_cast<void*>(16);
+  for (const Shape& sh : bad) {
+    const int rc = hip_hyper_connection_up_pre_mix_m1(nullptr, dummy, dummy, dummy, nullptr,
+                                                      dummy, dummy, nullptr, nullptr, sh.K,
+                                                      sh.B, sh.H, sh.bs, 1.0, 1.0, 1, 0.5f);
+    char what[128];
+    std::snprintf(what, sizeof(what), "hc_up_pre_mix refuses K=%lld B=%lld H=%lld bs=%lld",
+                  (long long)sh.K, (long long)sh.B, (long long)sh.H, (long long)sh.bs);
+    verdict(rc == hipErrorInvalidValue, what);
+  }
+}
+
 struct PostMixInputs {
   void *streams, *block, *gate, *mix, *scale;
   void free() {
@@ -1820,6 +1895,7 @@ static int run() {
   cases_run = cases_failed = 0;
   skipRmsNorm();
   preMix();
+  upPreMix();
   postMixNormQuant();
   postMixNormRowCounts();
   siluMul();

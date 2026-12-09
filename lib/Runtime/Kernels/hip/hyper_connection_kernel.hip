@@ -8,10 +8,12 @@
  * that layout with no extra transpose.
  */
 
+#include "hip_arch_compat.h"
 #include "hip_custom_kernels.h"
 
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 
@@ -621,6 +623,185 @@ extern "C" int hip_hyper_connection_pre_mix_quant(
   if (err != hipSuccess) {
     fprintf(stderr,
             "[custom_kernels] hip_hyper_connection_pre_mix_quant launch "
+            "failed: %s\n",
+            hipGetErrorString(err));
+  }
+  return static_cast<int>(err);
+}
+
+namespace {
+
+constexpr int kUpPreMixMaxK = 512;
+constexpr int kUpPreMixMaxBranches = 16;
+// (column, chunk) work items per block, up to four per thread.
+constexpr int kUpPreMixMaxItems = 2048;
+constexpr int kUpPreMixItemsPerThread = 4;
+constexpr int kUpPreMixMaxThreads = kUpPreMixMaxItems / kUpPreMixItemsPerThread;
+
+// ScaledSiLU -> int4 MatMulNBits (K <= 512) -> HyperConnectionPreMix with a
+// feature gate, for one fp16 row. Block b owns hidden [32b, 32b + 32) of every
+// branch: the 32 * branches GEMV columns c * hidden + h that its pre-mix
+// outputs read, so the gate never leaves the block. The GEMV is
+// matmul_nbits_gemv_m1_smallk_kernel's: a work item (column, chunk) reads one
+// 16-byte chunk of 32 weights, and a column's chunk partials are summed in
+// chunk order. Each intermediate is rounded to fp16 where the unfused ops
+// store it, so the results match hip_swish, hip_matmul_nbits_m1_smallk and
+// hip_hyper_connection_pre_mix(_quant) bit for bit.
+__global__ __launch_bounds__(kUpPreMixMaxThreads) void hip_hc_up_pre_mix_m1_kernel(
+    const __half *__restrict__ x, const uint8_t *__restrict__ weights,
+    const __half *__restrict__ scales, const __half *__restrict__ bias,
+    const __half *__restrict__ streams, __half *__restrict__ output,
+    int8_t *__restrict__ a_quant, float *__restrict__ a_scale, int K,
+    int branches, int hidden, int bs_shift, float silu_alpha,
+    float silu_scale, int gate_sigmoid, float reduction_scale) {
+  __shared__ __align__(16) __half s_a[kUpPreMixMaxK];
+  __shared__ float s_part[kUpPreMixMaxItems];
+  __shared__ float s_gate[32 * kUpPreMixMaxBranches];
+  __shared__ float s_streams[32 * kUpPreMixMaxBranches];
+  __shared__ float s_bias[32 * kUpPreMixMaxBranches];
+
+  const int tid = threadIdx.x;
+  const int threads = blockDim.x;
+  const int ch = K >> 5;
+  const int cols = branches * 32;
+  const int items = cols * ch;
+  const int k_blocks = (K + (1 << bs_shift) - 1) >> bs_shift;
+  const int h0 = blockIdx.x * 32;
+
+  // The launch gives each thread at most one activation and one pre-mix
+  // column.
+  const __half xv = tid < K ? x[tid] : __half(0.f);
+
+  uint4 b[kUpPreMixItemsPerThread];
+  float sv[kUpPreMixItemsPerThread];
+#pragma unroll
+  for (int it = 0; it < kUpPreMixItemsPerThread; ++it) {
+    const int item = tid + it * threads;
+    b[it] = make_uint4(0u, 0u, 0u, 0u);
+    sv[it] = 0.f;
+    if (item < items) {
+      const int col = item / ch;
+      const int c = item - col * ch;
+      const int64_t n = static_cast<int64_t>(col >> 5) * hidden + h0 + (col & 31);
+      b[it] = reinterpret_cast<const uint4 *>(weights)[n * ch + c];
+      sv[it] = __half2float(scales[n * k_blocks + ((c * 32) >> bs_shift)]);
+    }
+  }
+
+  float stream_v = 0.f, bias_v = 0.f;
+  if (tid < cols) {
+    const int64_t n = static_cast<int64_t>(tid >> 5) * hidden + h0 + (tid & 31);
+    stream_v = hc_load(streams + n);
+    if (bias)
+      bias_v = __half2float(bias[n]);
+  }
+
+  // hip_swish's scaledSwishKernel; input_scale 1 is its plain swishKernel.
+  if (tid < K) {
+    const float s = __half2float(__float2half(silu_scale));
+    const float alpha = __half2float(__float2half(silu_alpha));
+    const float z = __half2float(__float2half(s * __half2float(xv)));
+    const float scaled = __half2float(__float2half(alpha * z));
+    float sig = 1.f / (1.f + expf(-scaled));
+    sig = __half2float(__float2half(sig));
+    s_a[tid] = __float2half(z * sig);
+  }
+  // Only LDS is shared between the threads: __syncthreads() would also wait
+  // for every weight read before the first chunk could be summed.
+  HIPDNN_LDS_BARRIER();
+
+#pragma unroll
+  for (int it = 0; it < kUpPreMixItemsPerThread; ++it) {
+    const int item = tid + it * threads;
+    if (item >= items)
+      continue;
+    const int c = item % ch;
+    // Byte j of the chunk holds weights 2j (low nibble) and 2j + 1 (high).
+    const unsigned w[4] = {b[it].x, b[it].y, b[it].z, b[it].w};
+    const __half2 *a2 = reinterpret_cast<const __half2 *>(s_a + c * 32);
+    float acc = 0.0f, asum = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 4; j++) {
+#pragma unroll
+      for (int h = 0; h < 4; h++) {
+        const unsigned byte = (w[j] >> (8 * h)) & 0xFFu;
+        const float2 av = __half22float2(a2[j * 4 + h]);
+        acc += av.x * static_cast<float>(byte & 0xFu) +
+               av.y * static_cast<float>(byte >> 4);
+        asum += av.x + av.y;
+      }
+    }
+    s_part[item] = sv[it] * (acc - 8.0f * asum);
+  }
+  if (tid < cols) {
+    s_streams[tid] = stream_v;
+    s_bias[tid] = bias_v;
+  }
+  HIPDNN_LDS_BARRIER();
+
+  for (int col = tid; col < cols; col += threads) {
+    float g = s_bias[col];
+    for (int j = 0; j < ch; j++)
+      g += s_part[col * ch + j];
+    s_gate[col] = hc_round<__half>(g);
+  }
+  HIPDNN_LDS_BARRIER();
+
+  if (tid < 32) {
+    const int64_t h = h0 + tid;
+    float sum = 0.f;
+    for (int c = 0; c < branches; ++c) {
+      float g = s_gate[c * 32 + tid];
+      if (gate_sigmoid)
+        g = hc_sigmoid<__half>(g);
+      sum += s_streams[c * 32 + tid] * g;
+    }
+    hc_store(output + h, sum * reduction_scale);
+    if (a_quant)
+      hc_quant32(hc_round<__half>(sum * reduction_scale), h, a_quant, a_scale);
+  }
+}
+
+} // namespace
+
+extern "C" int hip_hyper_connection_up_pre_mix_m1(
+    void *stream, const void *x, const void *weights, const void *scales,
+    const void *bias, const void *streams, void *output, void *a_quant,
+    void *a_scale, int64_t K, int64_t branches, int64_t hidden,
+    int64_t block_size, double silu_alpha, double silu_scale,
+    int gate_sigmoid, float reduction_scale) {
+  if (!x || !weights || !scales || !streams || !output ||
+      (a_quant == nullptr) != (a_scale == nullptr))
+    return static_cast<int>(hipErrorInvalidValue);
+  if (K < 32 || K % 32 != 0 || K > kUpPreMixMaxK || branches < 1 ||
+      branches > kUpPreMixMaxBranches || hidden < 32 || hidden % 32 != 0 ||
+      branches * (K / 32) * 32 > kUpPreMixMaxItems || block_size < 32 ||
+      (block_size & (block_size - 1)))
+    return static_cast<int>(hipErrorInvalidValue);
+  const int items = static_cast<int>(branches * K);
+  const int cols = static_cast<int>(branches * 32);
+  const int per_items =
+      (items + kUpPreMixItemsPerThread - 1) / kUpPreMixItemsPerThread;
+  const int threads =
+      (std::max({per_items, static_cast<int>(K), cols}) + 31) / 32 * 32;
+  hipStream_t hip_stream = static_cast<hipStream_t>(stream);
+  (void)hipGetLastError();
+  hipLaunchKernelGGL(
+      hip_hc_up_pre_mix_m1_kernel, dim3(static_cast<unsigned>(hidden / 32)),
+      dim3(static_cast<unsigned>(threads)), 0, hip_stream,
+      static_cast<const __half *>(x), static_cast<const uint8_t *>(weights),
+      static_cast<const __half *>(scales), static_cast<const __half *>(bias),
+      static_cast<const __half *>(streams), static_cast<__half *>(output),
+      static_cast<int8_t *>(a_quant), static_cast<float *>(a_scale),
+      static_cast<int>(K), static_cast<int>(branches),
+      static_cast<int>(hidden),
+      __builtin_ctzll(static_cast<unsigned long long>(block_size)),
+      static_cast<float>(silu_alpha), static_cast<float>(silu_scale),
+      gate_sigmoid, reduction_scale);
+  hipError_t err = hipGetLastError();
+  if (err != hipSuccess) {
+    fprintf(stderr,
+            "[custom_kernels] hip_hyper_connection_up_pre_mix_m1 launch "
             "failed: %s\n",
             hipGetErrorString(err));
   }

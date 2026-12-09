@@ -2612,6 +2612,44 @@ HIP_KERNEL_API int hip_hyper_connection_post_mix_norm_quant(
     void* a_quant,
     void* a_scale);
 
+/*
+ * One fp16 row of hip.hyper_connection_up_pre_mix in a single launch:
+ *   gate   = MatMulNBits(ScaledSiLU(x))   int4, symmetric (zero point 8)
+ *   output = HyperConnectionPreMix(streams, gate), feature gate
+ *   x       : fp16 [K]
+ *   weights : packed int4 [branches * hidden, K/2]
+ *   scales  : fp16 [branches * hidden, ceil(K / block_size)]
+ *   bias    : fp16 [branches * hidden] or nullptr
+ *   streams : fp16 [branches, hidden]
+ *   output  : fp16 [hidden]
+ *   a_quant, a_scale : output quantized per 32 as
+ *                      hip_hyper_connection_pre_mix_quant writes it, or both
+ *                      nullptr
+ * Bit-identical to hip_swish, hip_matmul_nbits_m1_smallk and
+ * hip_hyper_connection_pre_mix(_quant) run in turn. Returns
+ * hipErrorInvalidValue unless K % 32 == 0, K <= 512, hidden % 32 == 0,
+ * branches <= 16, branches * K <= 2048 and block_size is a power of two
+ * >= 32.
+ */
+HIP_KERNEL_API int hip_hyper_connection_up_pre_mix_m1(
+    void* stream,
+    const void* x,
+    const void* weights,
+    const void* scales,
+    const void* bias,
+    const void* streams,
+    void* output,
+    void* a_quant,
+    void* a_scale,
+    int64_t K,
+    int64_t branches,
+    int64_t hidden,
+    int64_t block_size,
+    double silu_alpha,
+    double silu_scale,
+    int gate_sigmoid,
+    float reduction_scale);
+
 /* =========================================================================
  * Skip RMS Normalization (com.microsoft SkipSimplifiedLayerNormalization)
  * =========================================================================
