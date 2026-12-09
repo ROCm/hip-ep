@@ -76,6 +76,33 @@ func.func @scaled(%ctx: !hip.context, %q: tensor<1x2x2x4xf32>)
   return %y : tensor<1x2x2x4xf32>
 }
 
+// The tables as the recognition of the rotate-half form leaves them: the
+// first half of each row of a [1, 1, seq, head_dim] constant, read through a
+// slice and a reshape. The scaled tables are new constants of the half rows.
+// CHECK-LABEL: func.func @scaled_tables_behind_views
+// CHECK-SAME: %[[Q:[a-z0-9]+]]: tensor<1x2x2x4xf32>
+// CHECK-DAG: %[[CS:.*]] = hip.constant {value = dense<{{\[\[\[}}5.000000e-01, 1.000000e+00], [2.500000e+00, 3.000000e+00]]]> : tensor<1x2x2xf32>}
+// CHECK-DAG: %[[SS:.*]] = hip.constant {value = dense<{{\[\[\[}}4.500000e+00, 5.000000e+00], [6.500000e+00, 7.000000e+00]]]> : tensor<1x2x2xf32>}
+// CHECK: %[[Y:.*]] = hip.rope(%{{.*}}) ins(%[[Q]], %[[CS]], %[[SS]] : tensor<1x2x2x4xf32>, tensor<1x2x2xf32>, tensor<1x2x2xf32>)
+// CHECK-NOT: hip.mul
+// CHECK: return %[[Y]]
+func.func @scaled_tables_behind_views(%ctx: !hip.context, %q: tensor<1x2x2x4xf32>)
+    -> tensor<1x2x2x4xf32> {
+  %cos4 = hip.constant {value = dense<[[[[1.0, 2.0, 3.0, 4.0], [5.0, 6.0, 7.0, 8.0]]]]> : tensor<1x1x2x4xf32>} : tensor<1x1x2x4xf32>
+  %sin4 = hip.constant {value = dense<[[[[9.0, 10.0, 11.0, 12.0], [13.0, 14.0, 15.0, 16.0]]]]> : tensor<1x1x2x4xf32>} : tensor<1x1x2x4xf32>
+  %cosh = tensor.extract_slice %cos4[0, 0, 0, 0] [1, 1, 2, 2] [1, 1, 1, 1] : tensor<1x1x2x4xf32> to tensor<1x1x2x2xf32>
+  %cos = tensor.collapse_shape %cosh [[0, 1], [2], [3]] : tensor<1x1x2x2xf32> into tensor<1x2x2xf32>
+  %sinh = tensor.extract_slice %sin4[0, 0, 0, 0] [1, 1, 2, 2] [1, 1, 1, 1] : tensor<1x1x2x4xf32> to tensor<1x1x2x2xf32>
+  %sin = tensor.collapse_shape %sinh [[0, 1], [2], [3]] : tensor<1x1x2x2xf32> into tensor<1x2x2xf32>
+  %c = hip.constant {value = dense<5.000000e-01> : tensor<f32>} : tensor<f32>
+  %e = tensor.empty() : tensor<1x2x2x4xf32>
+  %r = hip.rope(%ctx) ins(%q, %cos, %sin : tensor<1x2x2x4xf32>, tensor<1x2x2xf32>, tensor<1x2x2xf32>) outs(%e : tensor<1x2x2x4xf32>)
+      {interleaved = 0 : i64, num_heads = 2 : i64, rotary_embedding_dim = 4 : i64} : tensor<1x2x2x4xf32>
+  %em = tensor.empty() : tensor<1x2x2x4xf32>
+  %y = hip.mul(%ctx) ins(%r, %c : tensor<1x2x2x4xf32>, tensor<f32>) outs(%em : tensor<1x2x2x4xf32>) -> tensor<1x2x2x4xf32>
+  return %y : tensor<1x2x2x4xf32>
+}
+
 // KEEP: tables known only at run time. Scaling them would be two launches
 // on every inference, where the multiply can ride in the kernel that reads
 // it.

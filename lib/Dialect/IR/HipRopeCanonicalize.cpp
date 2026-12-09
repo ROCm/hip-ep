@@ -34,6 +34,8 @@
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/IR/PatternMatch.h"
 
+#include "llvm/ADT/STLExtras.h"
+
 #include <optional>
 
 using namespace mlir;
@@ -240,28 +242,78 @@ struct AbsorbInsertPassThrough
 // The largest table the scale is folded into at compile time.
 constexpr int64_t kMaxScaledTableElements = int64_t(1) << 22;
 
-/// `table` times `factor` as a new constant, when the table is a constant
-/// whose data can be read and every product is finite.
+/// The elements of `table` in row-major order, when it is a constant whose
+/// data can be read, or static slices and reshapes of one: the recognized
+/// rotation reads the first half of each table row through such views.
+std::optional<SmallVector<APFloat>> readTableData(Value table) {
+  auto type = dyn_cast<RankedTensorType>(table.getType());
+  if (!type || !type.hasStaticShape() ||
+      type.getNumElements() > kMaxScaledTableElements)
+    return std::nullopt;
+  if (auto constant = table.getDefiningOp<ConstantOp>()) {
+    FailureOr<DenseElementsAttr> data = readConstantData(constant, type);
+    if (failed(data))
+      return std::nullopt;
+    auto values = data->getValues<APFloat>();
+    return SmallVector<APFloat>(values.begin(), values.end());
+  }
+  if (auto collapse = table.getDefiningOp<tensor::CollapseShapeOp>())
+    return readTableData(collapse.getSrc());
+  if (auto expand = table.getDefiningOp<tensor::ExpandShapeOp>())
+    return readTableData(expand.getSrc());
+  auto slice = table.getDefiningOp<tensor::ExtractSliceOp>();
+  if (!slice)
+    return std::nullopt;
+  auto sourceType = dyn_cast<RankedTensorType>(slice.getSource().getType());
+  ArrayRef<int64_t> offsets = slice.getStaticOffsets();
+  ArrayRef<int64_t> sizes = slice.getStaticSizes();
+  ArrayRef<int64_t> strides = slice.getStaticStrides();
+  auto isDynamic = [](int64_t value) { return ShapedType::isDynamic(value); };
+  if (!sourceType || !sourceType.hasStaticShape() ||
+      llvm::any_of(offsets, isDynamic) || llvm::any_of(sizes, isDynamic) ||
+      llvm::any_of(strides, isDynamic))
+    return std::nullopt;
+  std::optional<SmallVector<APFloat>> source = readTableData(slice.getSource());
+  if (!source)
+    return std::nullopt;
+  // Row-major walk over the box of `sizes`; a rank-reducing slice drops unit
+  // extents only, which leaves the order unchanged.
+  int64_t rank = sourceType.getRank();
+  SmallVector<int64_t> weights(rank, 1);
+  for (int64_t axis = rank - 2; axis >= 0; --axis)
+    weights[axis] = weights[axis + 1] * sourceType.getDimSize(axis + 1);
+  SmallVector<APFloat> values;
+  values.reserve(type.getNumElements());
+  SmallVector<int64_t> index(rank, 0);
+  for (int64_t count = type.getNumElements(); count > 0; --count) {
+    int64_t flat = 0;
+    for (int64_t axis = 0; axis < rank; ++axis)
+      flat += (offsets[axis] + index[axis] * strides[axis]) * weights[axis];
+    values.push_back((*source)[flat]);
+    for (int64_t axis = rank - 1; axis >= 0; --axis) {
+      if (++index[axis] < sizes[axis])
+        break;
+      index[axis] = 0;
+    }
+  }
+  return values;
+}
+
+/// `table` times `factor` as a new constant, when the table's data can be
+/// read (readTableData) and every product is finite.
 Value scaleConstantTable(PatternRewriter &rewriter, Location loc, Value table,
                          const APFloat &factor) {
-  auto constant = table.getDefiningOp<ConstantOp>();
   auto type = dyn_cast<RankedTensorType>(table.getType());
-  if (!constant || !type || !type.hasStaticShape() ||
-      type.getNumElements() > kMaxScaledTableElements)
+  std::optional<SmallVector<APFloat>> data = readTableData(table);
+  if (!type || !data)
     return {};
-  FailureOr<DenseElementsAttr> data = readConstantData(constant, type);
-  if (failed(data))
-    return {};
-  SmallVector<APFloat> scaled;
-  scaled.reserve(type.getNumElements());
-  for (APFloat value : data->getValues<APFloat>()) {
+  for (APFloat &value : *data) {
     value.multiply(factor, APFloat::rmNearestTiesToEven);
     if (!value.isFinite())
       return {};
-    scaled.push_back(value);
   }
   return ConstantOp::create(rewriter, loc, type,
-                            DenseElementsAttr::get(type, scaled))
+                            DenseElementsAttr::get(type, *data))
       .getResult();
 }
 
