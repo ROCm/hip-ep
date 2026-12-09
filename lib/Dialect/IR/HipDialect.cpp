@@ -3068,6 +3068,47 @@ LogicalResult ScaledMaskedSoftmaxOp::verify() {
 }
 
 //===----------------------------------------------------------------------===//
+// GegluOp: ins(input [.., 2F]), outs(output [.., F])
+//===----------------------------------------------------------------------===//
+
+MutableOperandRange GegluOp::getDpsInitsMutable() { return getOutputMutable(); }
+
+void GegluOp::getEffects(
+    SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>>
+        &effects) {
+  emitDpsMemoryEffects(getDpsInputOperands(), getDpsInitsMutable(), effects);
+}
+
+LogicalResult GegluOp::verify() {
+  if (failed(verifyDpsComputeOp(*this, {getInput(), getOutput()},
+                                /*numInits=*/1)))
+    return failure();
+  auto inputType = dyn_cast<ShapedType>(getInput().getType());
+  auto outputType = dyn_cast<ShapedType>(getOutput().getType());
+  if (!inputType || !outputType || !inputType.hasRank() ||
+      !outputType.hasRank() || inputType.getRank() < 1 ||
+      inputType.getRank() != outputType.getRank())
+    return emitOpError("expected input and output of the same rank >= 1");
+  if (inputType.getElementType() != outputType.getElementType())
+    return emitOpError("input and output element types must match");
+  const int64_t rank = inputType.getRank();
+  for (int64_t d : llvm::seq<int64_t>(0, rank - 1)) {
+    const int64_t in = inputType.getDimSize(d), out = outputType.getDimSize(d);
+    if (!ShapedType::isDynamic(in) && !ShapedType::isDynamic(out) && in != out)
+      return emitOpError("leading extent ")
+             << d << " differs between input (" << in << ") and output (" << out
+             << ")";
+  }
+  const int64_t in = inputType.getDimSize(rank - 1);
+  const int64_t out = outputType.getDimSize(rank - 1);
+  if (!ShapedType::isDynamic(in) && !ShapedType::isDynamic(out) &&
+      in != 2 * out)
+    return emitOpError("input last extent ")
+           << in << " must be twice the output's " << out;
+  return success();
+}
+
+//===----------------------------------------------------------------------===//
 // PoolOp: ins(input), outs([output] or [output, indices])
 //===----------------------------------------------------------------------===//
 
@@ -5303,6 +5344,56 @@ void ScatterNDOp::getEffects(
     SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>>
         &effects) {
   emitDpsMemoryEffects(getDpsInputOperands(), getDpsInitsMutable(), effects);
+}
+
+//===----------------------------------------------------------------------===//
+// TensorScatterOp: ins(data, updates, [offsets]), outs(output)
+//===----------------------------------------------------------------------===//
+
+MutableOperandRange TensorScatterOp::getDpsInitsMutable() {
+  return getOutputMutable();
+}
+
+void TensorScatterOp::getEffects(
+    SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>>
+        &effects) {
+  emitDpsMemoryEffects(getDpsInputOperands(), getDpsInitsMutable(), effects);
+}
+
+LogicalResult TensorScatterOp::verify() {
+  auto data = cast<ShapedType>(getData().getType());
+  auto updates = cast<ShapedType>(getUpdates().getType());
+  auto out = cast<ShapedType>(getOutput().getType());
+  const int64_t rank = data.getRank();
+  const int64_t axis = getAxis();
+  if (axis < 1 || axis >= rank)
+    return emitOpError("axis must be in [1, rank)");
+  if (updates.getRank() != rank || out.getRank() != rank)
+    return emitOpError("data, updates and output must have the same rank");
+  if (data.getElementType() != updates.getElementType() ||
+      data.getElementType() != out.getElementType())
+    return emitOpError("data, updates and output must share an element type");
+  for (int64_t d = 0; d < rank; ++d) {
+    auto compatible = [&](ShapedType t) {
+      return t.isDynamicDim(d) || data.isDynamicDim(d) ||
+             t.getDimSize(d) == data.getDimSize(d);
+    };
+    if (!compatible(out) || (d != axis && !compatible(updates)))
+      return emitOpError("updates and output must match data outside axis, "
+                         "output everywhere");
+  }
+  if (!updates.isDynamicDim(axis) && !data.isDynamicDim(axis) &&
+      updates.getDimSize(axis) > data.getDimSize(axis))
+    return emitOpError("updates must have at most as many rows along axis as "
+                       "data");
+  if (Value offsets = getOffsets()) {
+    auto t = cast<ShapedType>(offsets.getType());
+    if (t.getRank() != 1 || !t.getElementType().isInteger(64) ||
+        (!t.isDynamicDim(0) && !data.isDynamicDim(0) &&
+         t.getDimSize(0) != data.getDimSize(0)))
+      return emitOpError("offsets must be [B] int64");
+  }
+  return success();
 }
 
 //===----------------------------------------------------------------------===//

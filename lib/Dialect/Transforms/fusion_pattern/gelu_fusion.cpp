@@ -35,8 +35,10 @@
 //
 // Every multiply and add commutes, so each operand order is matched. A scalar
 // constant is a rank-0 or one-element tensor that is a hip.constant, an
-// arith.constant, a tensor.splat of one, or a hip.cast, arith.truncf or
-// arith.extf of any of those.
+// arith.constant, a tensor.splat of one, or a hip.cast, arith.truncf,
+// arith.extf, hip.reciprocal or hip.sqrt of any of those. The factor 0.5 may
+// multiply x first, multiply x * (1 + activation), or multiply the activation
+// factor first.
 //
 // Safety: each intermediate must have a single value use (a tensor.dim query
 // is not a value use; it is retargeted to x). Every intermediate must have the
@@ -97,14 +99,6 @@ mlir::Value otherThanConstant(BinaryOp op, double expected) {
   if (lhsConst == rhsConst)
     return {};
   return lhsConst ? op.getRhs() : op.getLhs();
-}
-
-/// The op that defines `value` when it is an `OpTy` whose only value use is
-/// `consumer`.
-template <typename OpTy>
-OpTy singleUseDef(mlir::Value value, mlir::Operation *consumer) {
-  auto op = value.getDefiningOp<OpTy>();
-  return op && hasSingleValueUse(value, consumer) ? op : OpTy();
 }
 
 struct Chain {
@@ -198,7 +192,32 @@ struct GeluFusion : public mlir::OpRewritePattern<mlir::hip::MulOp> {
                   mlir::PatternRewriter &rewriter) const override {
     Chain chain;
     bool matched = false;
-    // root = (0.5 * x) * (1 + tanh(...) | 1 + erf(...)), either operand order.
+    // `activation` is either the supported tanh or erf GELU form.
+    auto completeActivation = [&](mlir::Value x, mlir::hip::AddOp plusOne,
+                                  Chain attempt) {
+      mlir::Value activation = otherThanConstant(plusOne, kOne);
+      if (!x || !activation)
+        return false;
+      attempt.x = x;
+      if (auto tanh = singleUseDef<mlir::hip::TanhOp>(activation, plusOne)) {
+        attempt.ops.push_back(tanh);
+        attempt.approximate = "tanh";
+        if (!matchTanhArgument(tanh.getX(), tanh, x, attempt))
+          return false;
+      } else if (auto erf =
+                     singleUseDef<mlir::hip::ErfOp>(activation, plusOne)) {
+        attempt.ops.push_back(erf);
+        attempt.approximate = "none";
+        if (!matchErfArgument(erf.getX(), erf, x, attempt))
+          return false;
+      } else {
+        return false;
+      }
+      chain = std::move(attempt);
+      return true;
+    };
+
+    // root = (0.5 * x) * (1 + activation), either operand order.
     for (auto [halfValue, restValue] :
          {std::pair(root.getLhs(), root.getRhs()),
           std::pair(root.getRhs(), root.getLhs())}) {
@@ -207,31 +226,50 @@ struct GeluFusion : public mlir::OpRewritePattern<mlir::hip::MulOp> {
       if (!half || !plusOne)
         continue;
       mlir::Value x = otherThanConstant(half, kHalf);
-      mlir::Value activation = otherThanConstant(plusOne, kOne);
-      if (!x || !activation)
-        continue;
-
       Chain attempt;
-      attempt.x = x;
       attempt.ops.push_back(half);
       attempt.ops.push_back(plusOne);
-      if (auto tanh = singleUseDef<mlir::hip::TanhOp>(activation, plusOne)) {
-        attempt.ops.push_back(tanh);
-        attempt.approximate = "tanh";
-        if (!matchTanhArgument(tanh.getX(), tanh, x, attempt))
-          continue;
-      } else if (auto erf =
-                     singleUseDef<mlir::hip::ErfOp>(activation, plusOne)) {
-        attempt.ops.push_back(erf);
-        attempt.approximate = "none";
-        if (!matchErfArgument(erf.getX(), erf, x, attempt))
-          continue;
-      } else {
-        continue;
+      if ((matched = completeActivation(x, plusOne, std::move(attempt))))
+        break;
+    }
+
+    // root = (x * (1 + activation)) * 0.5, either inner operand order.
+    if (!matched) {
+      mlir::Value combined = otherThanConstant(root, kHalf);
+      auto inner = singleUseDef<mlir::hip::MulOp>(combined, root);
+      if (inner) {
+        for (auto [x, plusValue] :
+             {std::pair(inner.getLhs(), inner.getRhs()),
+              std::pair(inner.getRhs(), inner.getLhs())}) {
+          auto plusOne = singleUseDef<mlir::hip::AddOp>(plusValue, inner);
+          if (!plusOne)
+            continue;
+          Chain attempt;
+          attempt.ops.push_back(inner);
+          attempt.ops.push_back(plusOne);
+          if ((matched = completeActivation(x, plusOne, std::move(attempt))))
+            break;
+        }
       }
-      chain = std::move(attempt);
-      matched = true;
-      break;
+    }
+
+    // root = x * ((1 + activation) * 0.5), either outer operand order.
+    if (!matched) {
+      for (auto [x, halfValue] : {std::pair(root.getLhs(), root.getRhs()),
+                                  std::pair(root.getRhs(), root.getLhs())}) {
+        auto half = singleUseDef<mlir::hip::MulOp>(halfValue, root);
+        if (!half)
+          continue;
+        mlir::Value plusValue = otherThanConstant(half, kHalf);
+        auto plusOne = singleUseDef<mlir::hip::AddOp>(plusValue, half);
+        if (!plusOne)
+          continue;
+        Chain attempt;
+        attempt.ops.push_back(half);
+        attempt.ops.push_back(plusOne);
+        if ((matched = completeActivation(x, plusOne, std::move(attempt))))
+          break;
+      }
     }
     if (!matched)
       return rewriter.notifyMatchFailure(root, "not a GELU chain");
