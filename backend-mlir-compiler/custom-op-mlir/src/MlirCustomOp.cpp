@@ -296,14 +296,20 @@ customop::ArtifactKind determine_artifact_kind(const std::string &format_str) {
 }
 
 // The cache / EPContext identity is derived from the graph only, so a cached
-// artifact is reused regardless of GPU or HIPDNN_EP_ROCMLIR. One that embeds
+// artifact is reused regardless of GPU or the rocMLIR switch. One that embeds
 // rocMLIR code objects for another chip would load and then fail at the first
-// dispatch, and one built with another HIPDNN_EP_ROCMLIR,
-// HIPDNN_EP_ROCMLIR_AUTOTUNE, HIPDNN_EP_ROCMLIR_NO_ATTENTION or f32 attention
-// cutoff silently ignores the switch. Refuse all of them instead of running a
-// stale artifact.
-void check_rocmlir_arch(const std::string &recorded) {
-  const std::string current = hip::compiler::rocMlirArtifactTarget();
+// dispatch, and one built with the opposite rocmlir / HIPDNN_EP_ROCMLIR or
+// rocmlir_autotune / HIPDNN_EP_ROCMLIR_AUTOTUNE setting, another
+// HIPDNN_EP_ROCMLIR_NO_ATTENTION or f32 attention cutoff, silently ignores the
+// switch. Refuse all of them instead of running a stale artifact. The current
+// target is resolved from this session's provider options, as the level-1
+// pass did when it recorded the artifact's.
+void check_rocmlir_arch(const morphizen::PassContext &context,
+                         const std::string &recorded) {
+  const std::string current = hip::compiler::rocMlirArtifactTarget(
+      hip::compiler::resolveRocMlirSettings(
+          context.get_provider_option(hip::compiler::kRocMlirOption),
+          context.get_provider_option(hip::compiler::kRocMlirAutotuneOption)));
   if (recorded == current)
     return;
   auto describe = [](const std::string &arch) {
@@ -311,7 +317,8 @@ void check_rocmlir_arch(const std::string &recorded) {
   };
   LOG(FATAL) << "Cached MLIR artifact was compiled with " << describe(recorded)
              << ", but this session requests " << describe(current)
-             << " (HIPDNN_EP_ROCMLIR / HIPDNN_EP_ROCMLIR_AUTOTUNE / "
+             << " (provider options rocmlir / rocmlir_autotune, "
+                "HIPDNN_EP_ROCMLIR / HIPDNN_EP_ROCMLIR_AUTOTUNE / "
                 "HIPDNN_EP_ROCMLIR_SPLITK / HIPDNN_EP_ROCMLIR_NO_ATTENTION / "
                 "HIPDNN_EP_ROCMLIR_ATTENTION_F32_MIN_SCORE_BYTES / "
                 "HIPDNN_EP_MHA_DECOMPOSE_PREFILL_MIN_SCORES / ROCK_ARCH / "
@@ -687,7 +694,7 @@ MlirCustomOp::MlirCustomOp(
 
   // Parse metadata from JSON
   metadata_ = parse_metadata_from_metadef(context, meta_def);
-  check_rocmlir_arch(metadata_.rocmlir_arch());
+  check_rocmlir_arch(*context, metadata_.rocmlir_arch());
   // Precompute index mappings (compiler order -> ORT kernel context order)
   input_index_map_ = build_input_index_map(*meta_def);
   output_index_map_ = build_output_index_map(metadata_.outputs(), *meta_def);
