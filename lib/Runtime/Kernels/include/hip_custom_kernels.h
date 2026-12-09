@@ -4360,7 +4360,9 @@ HIP_KERNEL_API int hip_varlen_causal_conv(
 // com.microsoft GatedDeltaNet with packed QKV, gate_activation=qwen,
 // beta_activation=sigmoid, qk_l2_norm=1, update_rule=gated_delta.
 //   qkv           [T, 2*Hqk*dk + Hv*dv]      T = fp16 / fp32 (element_size_bytes)
-//   decay, beta   [T, Hv]                    fp32, raw projections
+//   decay, beta   [T, Hv]                    fp32 or fp16
+//                                            (gate_element_size_bytes), raw
+//                                            projections
 //   initial_state [B, Hv, dv, dk]            fp32, may alias final_state
 //   a_log, dt_bias [Hv]                      fp32
 //   output        [T, Hv, dv]                T
@@ -4373,8 +4375,8 @@ HIP_KERNEL_API int hip_varlen_causal_conv(
 HIP_KERNEL_API int hip_gated_delta_net(
     void* stream,
     const void* qkv,
-    const float* decay,
-    const float* beta,
+    const void* decay,
+    const void* beta,
     const void* cumulative_sequence_length,
     const float* initial_state,
     const float* a_log,
@@ -4388,7 +4390,8 @@ HIP_KERNEL_API int hip_gated_delta_net(
     int64_t head_size_qk,
     int64_t head_size_v,
     float scale,
-    int element_size_bytes);
+    int element_size_bytes,
+    int gate_element_size_bytes);
 
 /* Exact int32 matmul. A is [batch, M, K]. b_batch_stride is 0 when every
  * batch reuses one [K, N] matrix and K*N when B is batch-contiguous.

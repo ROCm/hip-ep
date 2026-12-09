@@ -32,6 +32,7 @@
 
 #include "batch_norm_fusion.hpp"
 #include "fusion_utils.hpp"
+#include "gated_delta_net_f16_gates.hpp"
 #include "geglu_fusion.hpp"
 #include "gelu_fusion.hpp"
 #include "hyper_connection_up_pre_mix.hpp"
@@ -873,6 +874,9 @@ constexpr unsigned kScaledMaskedSoftmaxFusionBenefit = 1;
 /// The only pattern rooted at `hip.hyper_connection_pre_mix`.
 constexpr unsigned kHyperConnectionUpPreMixBenefit = 1;
 
+/// The only pattern rooted at `hip.gated_delta_net`.
+constexpr unsigned kGatedDeltaNetF16GatesBenefit = 1;
+
 /// apply this directory's patterns to every function body in module, failure
 /// means the embedded PDLL patterns will not parse or the driver failed
 ///
@@ -902,6 +906,8 @@ inline mlir::LogicalResult run(mlir::ModuleOp module,
       patterns, mlir::PatternBenefit(kScaledMaskedSoftmaxFusionBenefit));
   populateHyperConnectionUpPreMixPattern(
       patterns, mlir::PatternBenefit(kHyperConnectionUpPreMixBenefit));
+  populateGatedDeltaNetF16GatesPattern(
+      patterns, mlir::PatternBenefit(kGatedDeltaNetF16GatesBenefit));
 
   // pdl patterns here
   if (pdlBuffer.getBufferSize() != 0) {

@@ -29,6 +29,7 @@ add_library(HipDialectTransforms STATIC
   fusion_pattern/matmul_nbits_group.cpp
   fusion_pattern/patch_embed_conv_to_gemm.cpp
   fusion_pattern/batch_norm_fusion.cpp
+  fusion_pattern/gated_delta_net_f16_gates.cpp
   fusion_pattern/geglu_fusion.cpp
   fusion_pattern/gelu_fusion.cpp
   fusion_pattern/hyper_connection_up_pre_mix.cpp
