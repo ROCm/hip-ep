@@ -114,6 +114,11 @@ python tools/pr-review/run_review.py --diff-file /tmp/pr.diff --facts-md /tmp/fa
     --pr-meta-json /tmp/meta.json --out-md /tmp/review.md
 ```
 
+## Enabling it
+
+See [pr_ai_review_enablement.md](pr_ai_review_enablement.md) for the maintainer
+runbook: prerequisites, the order of steps, and how to turn it off.
+
 ## Measuring the review
 
 See [pr_ai_review_calibration.md](pr_ai_review_calibration.md) for replaying the

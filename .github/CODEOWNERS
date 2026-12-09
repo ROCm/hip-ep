@@ -119,6 +119,19 @@
 /docs/design/                   @fhanuman @amd-mingw @edelaye @wcy123 @qianglin-amd @amd-bqiao @asparkhi @sambanerxilinxamd @CaymanYang @pschlan-amd @akj10 @ayanshul-amd @Vandana9628 @mingyueliuh
 
 # ---------------------------------------------------------------------------
+# Automated PR review: a workflow that runs with repository secrets, its
+# scripts and prompt, and the review rubric it loads at run time. Owned by the
+# same group as this file because changing any of them changes what runs with
+# those secrets or what the review checks.
+# ---------------------------------------------------------------------------
+/.github/workflows/pr-ai-review.yml         @fhanuman @edelaye @qianglin-amd @amd-bqiao @mingyueliuh
+/tools/pr-review/                           @fhanuman @edelaye @qianglin-amd @amd-bqiao @mingyueliuh
+/docs/pr_review_checklist.md                @fhanuman @edelaye @qianglin-amd @amd-bqiao @mingyueliuh
+/docs/pr_ai_review.md                       @fhanuman @edelaye @qianglin-amd @amd-bqiao @mingyueliuh
+/docs/pr_ai_review_calibration.md           @fhanuman @edelaye @qianglin-amd @amd-bqiao @mingyueliuh
+/docs/pr_ai_review_enablement.md            @fhanuman @edelaye @qianglin-amd @amd-bqiao @mingyueliuh
+
+# ---------------------------------------------------------------------------
 # Ownership rules: this file.
 # ---------------------------------------------------------------------------
 /.github/CODEOWNERS                     @fhanuman @edelaye @qianglin-amd @amd-bqiao @mingyueliuh
