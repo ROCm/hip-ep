@@ -12,6 +12,7 @@
 #include "GgmlToHipUtils.h"
 #include "hip/moe_route_abi.h"
 
+#include "llvm/ADT/Sequence.h"
 #include <iterator>
 
 namespace mlir {
@@ -149,7 +150,7 @@ static LogicalResult matchSelection(ggml::ReshapeOp selected,
       !hasDenseOutputEvidence(argsort) || !hasDenseOutputEvidence(gates) ||
       !hasDenseOutputEvidence(gather) || !hasDenseOutputEvidence(selected))
     return failure();
-  for (int64_t dimension = 0; dimension < 3; ++dimension)
+  for (int64_t dimension : llvm::seq<int64_t>(3))
     if (!haveEquivalentGgmlDimensionExtent(argsort.getResult(), dimension,
                                            prefix.getResult(), dimension))
       return failure();
