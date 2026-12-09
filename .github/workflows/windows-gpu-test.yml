@@ -17,6 +17,12 @@ name: Windows GPU Test
 # The required checks are gpu_test / test and gpu_test / genai_accuracy_gate.
 # A skipped caller never reports these inner names, so a documentation diff
 # has to record success here.
+#
+# Merge-queue runs use the StrixHalo-MQ runner label instead of StrixHalo.
+# GitHub has no job priority for self-hosted runners, so without a reserved
+# runner a merge-queue job waits behind every queued pull-request job and can
+# hit the merge queue's check timeout before it starts. A StrixHalo-MQ runner
+# must have the same models staged as the StrixHalo runners.
 on:
   workflow_call:
     inputs:
@@ -33,7 +39,7 @@ permissions:
 
 jobs:
   test:
-    runs-on: ${{ inputs.docs_only && 'ubuntu-latest' || 'StrixHalo' }}
+    runs-on: ${{ inputs.docs_only && 'ubuntu-latest' || (github.event_name == 'merge_group' && 'StrixHalo-MQ' || 'StrixHalo') }}
     # Queue newer runs of the same ref behind an in-progress GPU run instead
     # of cancelling it from here. A superseded pull-request run is cancelled
     # as a whole by the Windows Build workflow's concurrency group.
@@ -806,7 +812,7 @@ jobs:
   # each model in its VLM_MODELS without a directory as missing.
   vlm_benchmark:
     if: ${{ !inputs.docs_only }}
-    runs-on: StrixHalo
+    runs-on: ${{ github.event_name == 'merge_group' && 'StrixHalo-MQ' || 'StrixHalo' }}
     concurrency:
       group: gpu-test-vlm-${{ github.ref }}
       cancel-in-progress: false
@@ -1294,7 +1300,8 @@ jobs:
   # GenAI accuracy on each self-hosted GPU runner in parallel, gated per runner
   # against that runner's latest main results. To add a runner, add a matrix
   # entry with its label, a unique artifact name, and the models (space
-  # separated) that fit in its GPU memory.
+  # separated) that fit in its GPU memory. merge_queue_runner, when set, is the
+  # label used instead of runner for merge-queue runs.
   # See test/genai_accuracy/README.md.
   genai_accuracy:
     if: ${{ !inputs.docs_only }}
@@ -1313,11 +1320,12 @@ jobs:
           # Qwen3.8-27B fails there with a GPU fault (hip error 719) while
           # loading its weights.
           - runner: StrixHalo
+            merge_queue_runner: StrixHalo-MQ
             artifact_name: genai-accuracy-results-strixhalo
             models: >-
               Qwen3.8-Flash-Next
               Qwen3.8-27B-fp16-ve-fp16-int4-k_quant-gs128-text-dml-onnx
-    runs-on: ${{ matrix.runner }}
+    runs-on: ${{ github.event_name == 'merge_group' && matrix.merge_queue_runner || matrix.runner }}
     # Queue newer runs of the same ref on the same runner behind an
     # in-progress accuracy run. A superseded pull-request run is cancelled as
     # a whole by the Windows Build workflow's concurrency group; an

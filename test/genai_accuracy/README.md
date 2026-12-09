@@ -30,6 +30,12 @@ Each runner is gated and reported on its own. To add a runner, add a matrix
 entry with its label, a unique artifact name, and its space-separated model
 list; the legs run in parallel.
 
+Merge-queue runs send the `StrixHalo` leg to the `StrixHalo-MQ` runner label
+(the leg's `merge_queue_runner` field) instead, so a merge-queue run does not
+wait behind queued pull-request jobs. The other jobs on `StrixHalo` (`test`,
+`vlm_benchmark` and `kernel_ut / run`) do the same. A `StrixHalo-MQ` runner
+needs the same staged models as a `StrixHalo` runner.
+
 ## What runs
 
 Each leg runs its models in matrix order, each through the same steps. The test
