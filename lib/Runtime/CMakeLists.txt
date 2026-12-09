@@ -237,6 +237,7 @@ macro(compile_to_bitcode SOURCE_FILE OUTPUT_BC)
         list(APPEND IMPL_DEPS
             ${CMAKE_CURRENT_SOURCE_DIR}/real/runtime_types.h
             ${CMAKE_CURRENT_SOURCE_DIR}/real/cache_utils.h
+            ${CMAKE_CURRENT_SOURCE_DIR}/real/code_object.h
             ${CMAKE_SOURCE_DIR}/lib/Runtime/Kernels/hip/autotune/gqa/gqa_autotune.h
             ${CMAKE_CURRENT_SOURCE_DIR}/real/zp_unpack_cache.h
             ${CMAKE_CURRENT_SOURCE_DIR}/real/kquant_contract.h
@@ -313,6 +314,7 @@ if(NOT BUILD_MOCK_RUNTIME)
     compile_to_bitcode(real/power.cpp runtime_power.bc)
     compile_to_bitcode(real/matmul.cpp runtime_matmul.bc)
     compile_to_bitcode(real/rocmlir.cpp runtime_rocmlir.bc)
+    compile_to_bitcode(real/code_object.cpp runtime_code_object.bc)
     compile_to_bitcode(real/activation.cpp runtime_activation.bc)
     compile_to_bitcode(real/trilu.cpp runtime_trilu.bc)
     compile_to_bitcode(real/bias_gelu.cpp runtime_bias_gelu.bc)
@@ -426,6 +428,7 @@ if(NOT BUILD_MOCK_RUNTIME)
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_power.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_matmul.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_rocmlir.bc
+        ${CMAKE_CURRENT_BINARY_DIR}/runtime_code_object.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_activation.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_trilu.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_bias_gelu.bc
