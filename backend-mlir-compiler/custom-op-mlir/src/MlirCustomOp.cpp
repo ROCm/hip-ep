@@ -305,7 +305,7 @@ customop::ArtifactKind determine_artifact_kind(const std::string &format_str) {
 // target is resolved from this session's provider options, as the level-1
 // pass did when it recorded the artifact's.
 void check_rocmlir_arch(const morphizen::PassContext &context,
-                         const std::string &recorded) {
+                        const std::string &recorded) {
   const std::string current = hip::compiler::rocMlirArtifactTarget(
       hip::compiler::resolveRocMlirSettings(
           context.get_provider_option(hip::compiler::kRocMlirOption),
