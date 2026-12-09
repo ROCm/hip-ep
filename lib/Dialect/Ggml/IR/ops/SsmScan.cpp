@@ -10,6 +10,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "OpsShared.h"
+#include "llvm/ADT/Sequence.h"
 
 using namespace mlir;
 using namespace mlir::ggml;
@@ -74,7 +75,7 @@ LogicalResult SsmScanOp::verify() {
   const int64_t heads = xType.getDimSize(2);
   const int64_t width = xType.getDimSize(3);
   const int64_t stateWidth = stateType.getDimSize(3);
-  for (int64_t dimension = 0; dimension < kShapeRank; ++dimension)
+  for (int64_t dimension : llvm::seq<int64_t>(kShapeRank))
     if (!alike(bType.getDimSize(dimension), cType.getDimSize(dimension)))
       return emitOpError("requires B and C of one shape");
   if (!alike(stateType.getDimSize(1), heads) ||
