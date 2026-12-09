@@ -436,6 +436,8 @@ int hipdnn_ep_state_ensure_la_scratch(RuntimeState *state, size_t needed_size);
 // shrunk, freed in hipdnn_ep_state_cleanup, shared by all attention layers
 // because the stream is serialised.
 void *hipdnn_ep_state_get_paged_attention_scratch(RuntimeState *state);
+void *hipdnn_ep_state_get_paged_attention_info_host(RuntimeState *state);
+void *hipdnn_ep_state_get_paged_attention_info_device(RuntimeState *state);
 int hipdnn_ep_state_ensure_paged_attention_scratch(RuntimeState *state,
                                                    size_t needed_size);
 
