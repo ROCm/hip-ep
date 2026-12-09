@@ -1232,7 +1232,7 @@ lowerStaticRectangularView(mlir::ggml::ViewOp op, Value source, Value input,
   reassociation.reserve(matchedGroups.size());
   SmallVector<OpFoldResult> outputShape(kGgmlRank);
   int64_t groupStart = 0;
-  for (size_t index = 0; index < matchedGroups.size(); ++index) {
+  for (size_t index : llvm::seq<size_t>(matchedGroups.size())) {
     const int64_t groupEnd = index + 1 < matchedGroups.size()
                                  ? matchedGroups[index + 1].first - 1
                                  : kGgmlRank - 1;
