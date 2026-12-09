@@ -1566,7 +1566,7 @@ static size_t sum_live_pools(void **base, const size_t *sizes, int n) {
   return total;
 }
 
-static size_t disk_resident_bytes(const RuntimeState *state) {
+static size_t sum_disk_constant_bytes(const RuntimeState *state) {
   if (!state->disk_constants) {
     return 0;
   }
@@ -1618,7 +1618,7 @@ void hipdnn_ep_log_device_memory(RuntimeState *state) {
       state->matmul_dp4a_scratch_size + state->matmul_group_scratch_size +
       state->la_scratch_size + state->paged_attention_scratch_size +
       state->gqa_fp32_adapter_scratch_size;
-  const size_t disk = disk_resident_bytes(state);
+  const size_t disk = sum_disk_constant_bytes(state);
   const size_t pinned_host =
       state->host_scratch_size + state->disk_gather_staging_size +
       state->qmoe_host_scratch_size + state->qmoe_amd_host_scratch_size;
@@ -1628,33 +1628,24 @@ void hipdnn_ep_log_device_memory(RuntimeState *state) {
                             ? constants + arena + arena_direct_bytes(state)
                             : constants + pools + caches;
 
+  char mem_info[64] = "";
+#if defined(HIPDNN_EP_REAL_RUNTIME)
   size_t free_bytes = 0;
   size_t total_bytes = 0;
-  bool have_info = false;
-#if defined(HIPDNN_EP_REAL_RUNTIME)
   if (hipMemGetInfo(&free_bytes, &total_bytes) == hipSuccess) {
-    have_info = true;
+    snprintf(mem_info, sizeof(mem_info), " free_mb=%.1f total_mb=%.1f",
+             free_bytes / kMiB, total_bytes / kMiB);
   } else {
     (void)hipGetLastError();
   }
 #endif
-  const void *state_ptr = static_cast<const void *>(state);
-  if (have_info) {
-    fprintf(stderr,
-            "[RESIDENCY] state=%p device_mb=%.1f constants_mb=%.1f "
-            "arena_mb=%.1f pools_mb=%.1f caches_mb=%.1f disk_mb=%.1f "
-            "pinned_host_mb=%.1f free_mb=%.1f total_mb=%.1f\n",
-            state_ptr, device / kMiB, constants / kMiB, arena / kMiB,
-            pools / kMiB, caches / kMiB, disk / kMiB, pinned_host / kMiB,
-            free_bytes / kMiB, total_bytes / kMiB);
-  } else {
-    fprintf(stderr,
-            "[RESIDENCY] state=%p device_mb=%.1f constants_mb=%.1f "
-            "arena_mb=%.1f pools_mb=%.1f caches_mb=%.1f disk_mb=%.1f "
-            "pinned_host_mb=%.1f\n",
-            state_ptr, device / kMiB, constants / kMiB, arena / kMiB,
-            pools / kMiB, caches / kMiB, disk / kMiB, pinned_host / kMiB);
-  }
+  fprintf(stderr,
+          "[RESIDENCY] state=%p device_mb=%.1f constants_mb=%.1f "
+          "arena_mb=%.1f pools_mb=%.1f caches_mb=%.1f disk_mb=%.1f "
+          "pinned_host_mb=%.1f%s\n",
+          static_cast<const void *>(state), device / kMiB, constants / kMiB,
+          arena / kMiB, pools / kMiB, caches / kMiB, disk / kMiB,
+          pinned_host / kMiB, mem_info);
 }
 
 int hipdnn_ep_pool_init(RuntimeState *state, size_t pool_size,
