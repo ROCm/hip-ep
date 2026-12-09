@@ -259,8 +259,9 @@ def RocMlirPreFusionPass
     pointwise readers are grouped into hip.rocmlir_elementwise modules. The
     patterns:
 
-    - A hip.gather of one constant in-range index on static floating-point
-      data becomes a tensor.extract_slice of the gathered axis, plus a
+    - A hip.gather of one constant in-range index, or of a 1-D constant of
+      consecutive in-range indices, on static floating-point data becomes a
+      tensor.extract_slice of the gathered axis, plus a
       tensor.collapse_shape that drops the axis for a scalar index, when its
       result has one reader that will likely run in a rocMLIR kernel: an
       anchor, a module next to an anchor, a module that the anchor pass makes

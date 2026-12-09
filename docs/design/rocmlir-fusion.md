@@ -184,9 +184,10 @@ inside a module from one that stays a HIP op, and it applies its patterns to
 the top-level block only, without folding.
 
 A `hip.gather` of one constant in-range index on static floating-point data
-reads a size-1 slice of the gathered axis. The pattern replaces it with a
-`tensor.extract_slice`, plus a `tensor.collapse_shape` that drops the axis for
-a scalar index, which a kernel absorbs as a view. A slice that stays in the
+reads a size-1 slice of the gathered axis, and one of a 1-D constant of N
+consecutive in-range indices reads a slice of N positions. The pattern
+replaces it with a `tensor.extract_slice`, plus a `tensor.collapse_shape` that
+drops the axis for a scalar index, which a kernel absorbs as a view. A slice that stays in the
 graph becomes a copy for each HIP reader instead, which costs more than the
 gather once there are two, so the pattern rewrites a gather only when its one
 reader will likely run in a rocMLIR kernel:
@@ -207,8 +208,9 @@ Two readers inside a module that the anchor pass then inlines would each copy
 the slice. A gather with an identical sibling is skipped, because a later CSE would merge
 the two slices into one value with two readers. When the anchor pass still
 declines the reader, the slice costs one copy for its one reader, about what
-the gather cost. Integer data, a runtime index and an out-of-range index keep
-the gather.
+the gather cost. Integer data, a runtime index, an out-of-range index and
+indices that are not consecutive keep the gather: a kernel takes unstrided
+slices only.
 
 ## hip-fuse-rocmlir-anchor
 
