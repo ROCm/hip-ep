@@ -481,6 +481,13 @@ int hipdnn_ep_state_read_and_clear_error_flag(RuntimeState *state);
 // hipdnn_ep_runtime_begin_compute" -- greppable across logs and code.
 void hipdnn_ep_runtime_begin_compute(RuntimeState *state);
 
+// Host value of a tiny device input of the current Compute (the EP copied it
+// from the host). Called after hipdnn_ep_runtime_begin_compute; an int32 is
+// taken as the past_sequence_length read by the sparse-attention ops, so they
+// need no read-back. Optional: absent on older model.dlls.
+void hipdnn_ep_runtime_note_input_value(RuntimeState *state, const void *ptr,
+                                        const void *value, int64_t bytes);
+
 // Resolve and print the per-op profile table (HIPDNN_EP_PERF).
 //
 // Contract: the EP must invoke this AFTER the Compute() wall-clock window

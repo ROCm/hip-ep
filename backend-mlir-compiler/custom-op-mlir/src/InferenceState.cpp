@@ -57,6 +57,9 @@ void InferenceState::resolveEntryPoints(const LoadedArtifact &artifact) {
           hipdnn::abi::kSetOutputAllocator);
   flush_op_profile_fn_ =
       artifact.get_method<void, void *>(hipdnn::abi::kRuntimeFlushOpProfile);
+  note_input_value_fn_ =
+      artifact.get_method<void, void *, const void *, const void *, int64_t>(
+          hipdnn::abi::kRuntimeNoteInputValue);
   // Perf-only hook; its name is a plain literal (not an artifact_abi.h
   // constant) since it is not part of the functional model ABI.
   add_cpu_profile_fn_ =
@@ -69,7 +72,7 @@ InferenceState::InferenceState(PrivateTag, void *state,
     : state_(state), artifact_(std::move(artifact)), compute_fn_(nullptr),
       cleanup_fn_(nullptr), begin_compute_fn_(nullptr),
       set_output_allocator_fn_(nullptr), flush_op_profile_fn_(nullptr),
-      add_cpu_profile_fn_(nullptr) {
+      note_input_value_fn_(nullptr), add_cpu_profile_fn_(nullptr) {
   resolveEntryPoints(*artifact_);
 
   MY_LOG(2) << "begin_compute symbol "
@@ -197,6 +200,13 @@ void InferenceState::set_output_allocator(
 void InferenceState::begin_compute() const {
   if (begin_compute_fn_ && state_) {
     begin_compute_fn_(state_);
+  }
+}
+
+void InferenceState::note_input_value(const void *ptr, const void *value,
+                                      int64_t bytes) const {
+  if (note_input_value_fn_ && state_) {
+    note_input_value_fn_(state_, ptr, value, bytes);
   }
 }
 

@@ -86,6 +86,12 @@ public:
   // warns when the symbol is absent.
   void begin_compute() const;
 
+  // Hands the runtime the host value of a tiny device input of the next
+  // compute() (optional `hipdnn_ep_runtime_note_input_value` hook; a no-op on
+  // artifacts that predate it). Call after begin_compute().
+  void note_input_value(const void *ptr, const void *value,
+                        int64_t bytes) const;
+
   // Flush per-op profile (HIPDNN_EP_PERF). Called by the EP AFTER its
   // wall_ms timing window closes, so the resolve + std::map + fprintf cost
   // no longer pollutes Compute() latency. No-op when the model.dll predates
@@ -153,6 +159,12 @@ private:
   // present.
   using FlushOpProfileFn = void (*)(void *);
   FlushOpProfileFn flush_op_profile_fn_;
+
+  // hipdnn_ep_runtime_note_input_value, same resolve-once / null-when-absent
+  // contract.
+  using NoteInputValueFn = void (*)(void *, const void *, const void *,
+                                    int64_t);
+  NoteInputValueFn note_input_value_fn_;
 
   // Cached function pointer for hipdnn_ep_runtime_add_cpu_profile. Same
   // resolve-once / null-when-absent contract as flush_op_profile_fn_ above.
