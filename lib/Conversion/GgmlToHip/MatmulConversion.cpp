@@ -180,12 +180,13 @@ static LogicalResult packedMatmul(ggml::MulMatOp op, PatternRewriter &rewriter,
   return success();
 }
 
-/// `op` by a dense f32 or f16 weight (a router's gate, a model kept in
-/// f16): hip.matmul against the weight's rows, the weight widened to the
-/// activation's f32 first as GGML's f32 product computes it. hip.matmul
-/// pairs the weight's matrices with the input's batches one to one, or
-/// repeats a single matrix across all of them; GGML's repeat along one batch
-/// dimension but not the other is neither.
+/// `op` by a dense f32, f16 or bf16 weight (a router's gate, a model kept in
+/// f16, a multi-token prediction layer's gates kept in bf16): hip.matmul
+/// against the weight's rows, the weight widened to the activation's f32 first
+/// as GGML's f32 product computes it. hip.matmul pairs the weight's matrices
+/// with the input's batches one to one, or repeats a single matrix across all
+/// of them; GGML's repeat along one batch dimension but not the other is
+/// neither.
 static LogicalResult denseMatmul(ggml::MulMatOp op, PatternRewriter &rewriter,
                                  Value context, Value input,
                                  Value weightOperand) {
@@ -193,8 +194,9 @@ static LogicalResult denseMatmul(ggml::MulMatOp op, PatternRewriter &rewriter,
   auto weightType = cast<RankedTensorType>(weightOperand.getType());
   auto resultType = cast<RankedTensorType>(op.getResult().getType());
   if (!weightType.getElementType().isF16() &&
+      !weightType.getElementType().isBF16() &&
       !weightType.getElementType().isF32())
-    return op.emitOpError("HIP lowering requires a dense f16/f32 weight");
+    return op.emitOpError("HIP lowering requires a dense f16/bf16/f32 weight");
   const bool oneMatrix =
       weightType.getDimSize(0) == 1 && weightType.getDimSize(1) == 1;
   for (int64_t dimension = 0; dimension < 2 && !oneMatrix; ++dimension) {

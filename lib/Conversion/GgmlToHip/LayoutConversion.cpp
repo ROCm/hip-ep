@@ -20,6 +20,7 @@
 
 #include "GgmlToHipUtils.h"
 #include "hip/Dialect/Ggml/IR/GgmlSymbols.h"
+#include "llvm/ADT/Sequence.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/MathExtras.h"
 
@@ -346,6 +347,33 @@ static bool expressionsMatchTensorType(ArrayRef<OneSymbolAffine> dimensions,
 static SmallVector<OneSymbolAffine>
 reverseDimensions(ArrayRef<OneSymbolAffine> dimensions) {
   return SmallVector<OneSymbolAffine>(dimensions.rbegin(), dimensions.rend());
+}
+
+static bool hasAffineDenseByteStrides(Operation *op, Value value,
+                                      ArrayRef<Attribute> byteStrides,
+                                      RankedTensorType type) {
+  std::optional<SmallVector<OneSymbolAffine>> dimensions =
+      getDimensionExpressions(value, type);
+  if (!dimensions || !expressionsMatchTensorType(*dimensions, type)) {
+    return false;
+  }
+
+  StringAttr symbol;
+  for (const OneSymbolAffine &expression : *dimensions) {
+    if (!mergeExpressionSymbol(symbol, expression)) {
+      return false;
+    }
+  }
+  std::optional<SymbolBounds> bounds = getSymbolBounds(op, symbol);
+  Type elementType = type.getElementType();
+  const unsigned bitWidth =
+      elementType.isIntOrFloat() ? elementType.getIntOrFloatBitWidth() : 0;
+  if (!bounds || bitWidth == 0 || bitWidth % 8 != 0) {
+    return false;
+  }
+  SmallVector<OneSymbolAffine> ggmlDimensions = reverseDimensions(*dimensions);
+  return hasAffineDenseByteStrides(byteStrides, ggmlDimensions, bitWidth / 8,
+                                   symbol, *bounds);
 }
 
 /// Lower the bounded affine subset of dense GGML views as a contiguous slice
@@ -1309,6 +1337,583 @@ static Value tryLowerPrefixSlice(mlir::ggml::ViewOp op, Value input,
                                         input, offsets, sizes, unitStrides);
 }
 
+/// Whether a view's varying dimensions read its input's dimensions in order:
+/// each as one input dimension of its stride and at least its extent, or,
+/// with the dimensions inside it that it steps over whole (heads of one
+/// row), as one together - what a rectangle of the input is.
+static bool stepsAsInputDimensions(mlir::ggml::ViewOp op,
+                                   RankedTensorType inputType,
+                                   RankedTensorType resultType) {
+  ArrayRef<Attribute> inputStrides = getConvertedGgmlStrides(op.getInput());
+  ArrayRef<Attribute> resultStrides = getConvertedGgmlStrides(op.getResult());
+  if (inputStrides.size() != kGgmlRank || resultStrides.size() != kGgmlRank)
+    return true;
+  SmallVector<int64_t> varying;
+  for (int64_t dimension : llvm::seq<int64_t>(kGgmlRank))
+    if (resultType.getDimSize(dimension) != 1)
+      varying.push_back(dimension);
+  const auto strideOf = [&](int64_t dimension) {
+    return resultStrides[kGgmlRank - 1 - dimension];
+  };
+  const auto matches = [&](int64_t extent, Attribute stride) {
+    for (int64_t input : llvm::seq<int64_t>(kGgmlRank)) {
+      const int64_t inputExtent = inputType.getDimSize(input);
+      if (inputExtent == 1 || !haveEquivalentByteStride(
+                                  stride, inputStrides[kGgmlRank - 1 - input]))
+        continue;
+      if (ShapedType::isDynamic(extent) || ShapedType::isDynamic(inputExtent))
+        return ShapedType::isDynamic(extent) ==
+               ShapedType::isDynamic(inputExtent);
+      return extent <= inputExtent;
+    }
+    return false;
+  };
+  for (size_t index = 0; index < varying.size(); ++index) {
+    int64_t extent = resultType.getDimSize(varying[index]);
+    bool found = matches(extent, strideOf(varying[index]));
+    size_t last = index;
+    while (!found && last + 1 < varying.size()) {
+      auto outer = dyn_cast<IntegerAttr>(strideOf(varying[last]));
+      auto inner = dyn_cast<IntegerAttr>(strideOf(varying[last + 1]));
+      const int64_t innerExtent = resultType.getDimSize(varying[last + 1]);
+      if (!outer || !inner || ShapedType::isDynamic(extent) ||
+          ShapedType::isDynamic(innerExtent) ||
+          outer.getInt() != inner.getInt() * innerExtent)
+        break;
+      extent *= innerExtent;
+      ++last;
+      found = matches(extent, strideOf(varying[last]));
+    }
+    if (!found)
+      return false;
+    index = last;
+  }
+  return true;
+}
+
+/// A dense view of a dense input at a fixed offset (the states a gated delta
+/// rule's packed result holds after its attention rows): the input's
+/// elements from there on, as many as the view holds, in the view's extents.
+static Value tryLowerContiguousRange(mlir::ggml::ViewOp op, Value input,
+                                     ConversionPatternRewriter &rewriter) {
+  auto inputType = dyn_cast<RankedTensorType>(input.getType());
+  auto resultType = dyn_cast<RankedTensorType>(op.getResult().getType());
+  if (!inputType || !resultType || inputType.getRank() != kGgmlRank ||
+      resultType.getRank() != kGgmlRank || !resultType.hasStaticShape() ||
+      inputType.getElementType() != resultType.getElementType() ||
+      !hasDenseInputEvidence(op.getInput()) ||
+      !hasDenseByteStrides(getConvertedGgmlStrides(op.getInput()), inputType) ||
+      !hasDenseByteStrides(getConvertedGgmlStrides(op.getResult()), resultType))
+    return {};
+  Type element = inputType.getElementType();
+  const unsigned bitWidth =
+      element.isIntOrFloat() ? element.getIntOrFloatBitWidth() : 0;
+  if (bitWidth == 0 || bitWidth % 8 != 0)
+    return {};
+  const int64_t elementBytes = bitWidth / 8;
+  std::optional<int64_t> inputOffset =
+      mlir::ggml::getShapeExprConstant(getConvertedGgmlOffset(op.getInput()));
+  if (!inputOffset && !op.getInput().getDefiningOp<mlir::ggml::ViewOp>())
+    inputOffset = 0;
+  std::optional<int64_t> resultOffset =
+      mlir::ggml::getShapeExprConstant(getConvertedGgmlOffset(op.getResult()));
+  if (!inputOffset || !resultOffset || *resultOffset < *inputOffset ||
+      (*resultOffset - *inputOffset) % elementBytes != 0)
+    return {};
+  const int64_t offset = (*resultOffset - *inputOffset) / elementBytes;
+  const int64_t elements = resultType.getNumElements();
+  std::optional<int64_t> inputElements = getStaticDimensionProduct(inputType);
+  if (!inputType.hasStaticShape() || !inputElements ||
+      offset + elements > *inputElements)
+    return {};
+  const Location loc = op.getLoc();
+  Value flat = tensor::CollapseShapeOp::create(
+      rewriter, loc, RankedTensorType::get({*inputElements}, element), input,
+      SmallVector<ReassociationIndices>{{0, 1, 2, 3}});
+  Value range = tensor::ExtractSliceOp::create(
+      rewriter, loc, RankedTensorType::get({elements}, element), flat,
+      ArrayRef<OpFoldResult>{rewriter.getIndexAttr(offset)},
+      ArrayRef<OpFoldResult>{rewriter.getIndexAttr(elements)},
+      ArrayRef<OpFoldResult>{rewriter.getIndexAttr(1)});
+  return tensor::ExpandShapeOp::create(
+      rewriter, loc, resultType, range,
+      SmallVector<ReassociationIndices>{{0, 1, 2, 3}});
+}
+
+/// A view of a dense input at a fixed offset whose strides nest - each a
+/// multiple of the next smaller one (a head's query, the first half of each
+/// head's interleaved query and gate) - as a rectangle of the input's
+/// elements laid out by those strides: the elements flattened, split by the
+/// strides, sliced. The outermost split may be as long as a dynamic extent of
+/// the input, which the view's outermost dimension then is.
+static Value tryLowerNestedStrideView(mlir::ggml::ViewOp op, Value input,
+                                      ConversionPatternRewriter &rewriter) {
+  auto inputType = dyn_cast<RankedTensorType>(input.getType());
+  auto resultType = dyn_cast<RankedTensorType>(op.getResult().getType());
+  if (!inputType || !resultType || inputType.getRank() != kGgmlRank ||
+      resultType.getRank() != kGgmlRank ||
+      inputType.getElementType() != resultType.getElementType() ||
+      !hasDenseInputEvidence(op.getInput()) ||
+      !hasDenseByteStrides(getConvertedGgmlStrides(op.getInput()), inputType))
+    return {};
+  Type element = inputType.getElementType();
+  const unsigned bitWidth =
+      element.isIntOrFloat() ? element.getIntOrFloatBitWidth() : 0;
+  if (bitWidth == 0 || bitWidth % 8 != 0)
+    return {};
+  const int64_t elementBytes = bitWidth / 8;
+  std::optional<int64_t> inputOffset =
+      mlir::ggml::getShapeExprConstant(getConvertedGgmlOffset(op.getInput()));
+  if (!inputOffset && !op.getInput().getDefiningOp<mlir::ggml::ViewOp>())
+    inputOffset = 0;
+  std::optional<int64_t> resultOffset =
+      mlir::ggml::getShapeExprConstant(getConvertedGgmlOffset(op.getResult()));
+  if (!inputOffset || !resultOffset || *resultOffset < *inputOffset ||
+      (*resultOffset - *inputOffset) % elementBytes != 0)
+    return {};
+  int64_t offset = (*resultOffset - *inputOffset) / elementBytes;
+
+  // The varying dimensions, outermost first, and their element strides.
+  ArrayRef<Attribute> resultStrides = getConvertedGgmlStrides(op.getResult());
+  if (resultStrides.size() != kGgmlRank)
+    return {};
+  SmallVector<int64_t> dimensions, strides;
+  for (int64_t dimension : llvm::seq<int64_t>(kGgmlRank)) {
+    if (resultType.getDimSize(dimension) == 1)
+      continue;
+    auto stride =
+        dyn_cast<IntegerAttr>(resultStrides[kGgmlRank - 1 - dimension]);
+    if (!stride || stride.getInt() <= 0 || stride.getInt() % elementBytes)
+      return {};
+    dimensions.push_back(dimension);
+    strides.push_back(stride.getInt() / elementBytes);
+  }
+  if (dimensions.empty())
+    return {};
+  for (size_t i : llvm::seq<size_t>(1, strides.size()))
+    if (strides[i] >= strides[i - 1] || strides[i - 1] % strides[i] != 0)
+      return {};
+  // Only the outermost varying dimension may vary with the request.
+  for (size_t i : llvm::seq<size_t>(1, dimensions.size()))
+    if (resultType.isDynamicDim(dimensions[i]))
+      return {};
+
+  // The input's elements: a static part, times the one dynamic extent.
+  int64_t staticElements = 1;
+  int64_t dynamicDimension = -1;
+  for (int64_t dimension : llvm::seq<int64_t>(kGgmlRank)) {
+    if (inputType.isDynamicDim(dimension)) {
+      if (dynamicDimension >= 0)
+        return {};
+      dynamicDimension = dimension;
+      continue;
+    }
+    if (!checkedMultiply(staticElements, inputType.getDimSize(dimension),
+                         staticElements))
+      return {};
+  }
+  // The splits: the outermost as many as the outermost stride goes into the
+  // elements, then each stride into the one above it, then the elements
+  // below the smallest stride.
+  SmallVector<int64_t> radices{ShapedType::kDynamic};
+  for (size_t i : llvm::seq<size_t>(1, strides.size()))
+    radices.push_back(strides[i - 1] / strides[i]);
+  const bool below = strides.back() > 1;
+  if (below)
+    radices.push_back(strides.back());
+  const Location loc = op.getLoc();
+  Value outer;
+  if (dynamicDimension >= 0) {
+    // The outermost split is the dynamic extent itself, which the view's
+    // outermost dimension carries whole.
+    if (staticElements != strides.front() || offset >= strides.front() ||
+        !resultType.isDynamicDim(dimensions.front()) ||
+        !haveEquivalentGgmlDimensionExtent(op.getInput(), dynamicDimension,
+                                           op.getResult(), dimensions.front()))
+      return {};
+    outer = tensor::DimOp::create(rewriter, loc, input, dynamicDimension);
+  } else {
+    if (staticElements % strides.front() != 0 ||
+        resultType.isDynamicDim(dimensions.front()))
+      return {};
+    radices.front() = staticElements / strides.front();
+  }
+
+  // The offset's coordinate in each split, and the view's extent there.
+  SmallVector<int64_t> coordinates(radices.size()), extents(radices.size(), 1);
+  int64_t remaining = offset;
+  if (below) {
+    coordinates.back() = remaining % strides.back();
+    remaining /= strides.back();
+  }
+  for (size_t i = strides.size(); i-- > 0;) {
+    const int64_t radix = radices[i];
+    coordinates[i] = i == 0 ? remaining : remaining % radix;
+    remaining = i == 0 ? 0 : remaining / radix;
+    extents[i] = resultType.getDimSize(dimensions[i]);
+    if (!ShapedType::isDynamic(radix) && (coordinates[i] + extents[i] > radix))
+      return {};
+  }
+  if (dynamicDimension >= 0 && coordinates.front() != 0)
+    return {};
+
+  // input -> [elements] -> the splits -> the slice -> the view's extents.
+  ReassociationIndices all;
+  for (int64_t dimension : llvm::seq<int64_t>(kGgmlRank))
+    all.push_back(dimension);
+  Value flat = tensor::CollapseShapeOp::create(
+      rewriter, loc,
+      RankedTensorType::get(
+          {dynamicDimension >= 0 ? ShapedType::kDynamic : staticElements},
+          element),
+      input, SmallVector<ReassociationIndices>{all});
+  ReassociationIndices splitAll;
+  SmallVector<OpFoldResult> splitShape;
+  for (size_t i : llvm::seq<size_t>(radices.size())) {
+    splitAll.push_back(static_cast<int64_t>(i));
+    splitShape.push_back(ShapedType::isDynamic(radices[i])
+                             ? OpFoldResult(outer)
+                             : OpFoldResult(rewriter.getIndexAttr(radices[i])));
+  }
+  Value split = tensor::ExpandShapeOp::create(
+      rewriter, loc, RankedTensorType::get(radices, element), flat,
+      SmallVector<ReassociationIndices>{splitAll}, splitShape);
+  SmallVector<int64_t> sliceShape;
+  SmallVector<OpFoldResult> offsets, sizes;
+  for (size_t i : llvm::seq<size_t>(radices.size())) {
+    offsets.push_back(rewriter.getIndexAttr(coordinates[i]));
+    sizes.push_back(ShapedType::isDynamic(extents[i])
+                        ? OpFoldResult(outer)
+                        : OpFoldResult(rewriter.getIndexAttr(extents[i])));
+    if (i < strides.size())
+      sliceShape.push_back(extents[i]);
+  }
+  Value slice = tensor::ExtractSliceOp::create(
+      rewriter, loc, RankedTensorType::get(sliceShape, element), split, offsets,
+      sizes,
+      SmallVector<OpFoldResult>(radices.size(), rewriter.getIndexAttr(1)));
+  // Each varying dimension takes the unit dimensions before it, the last
+  // also those after it.
+  SmallVector<ReassociationIndices> groups;
+  SmallVector<OpFoldResult> resultShape;
+  int64_t next = 0;
+  for (size_t i : llvm::seq<size_t>(dimensions.size())) {
+    const int64_t end =
+        i + 1 < dimensions.size() ? dimensions[i] : kGgmlRank - 1;
+    ReassociationIndices group;
+    for (; next <= end; ++next)
+      group.push_back(next);
+    groups.push_back(std::move(group));
+  }
+  for (int64_t dimension : llvm::seq<int64_t>(kGgmlRank))
+    resultShape.push_back(resultType.isDynamicDim(dimension)
+                              ? OpFoldResult(outer)
+                              : OpFoldResult(rewriter.getIndexAttr(
+                                    resultType.getDimSize(dimension))));
+  return tensor::ExpandShapeOp::create(rewriter, loc, resultType, slice, groups,
+                                       resultShape);
+}
+
+/// A view of overlapping windows along the rows of a dense input [1, 1, C,
+/// L] (llama.cpp keeping a convolution's state after each of a step's last
+/// tokens): GGML [n, W, C, 1] where both the n columns of a window and the W
+/// windows step by one element - window w is columns start + w ... start +
+/// w + n - 1. Each column of the windows is a slice of the rows; the n
+/// slices stacked. The windows begin at a fixed column, or end at the rows'
+/// end.
+static Value tryLowerWindowView(mlir::ggml::ViewOp op, Value input,
+                                ConversionPatternRewriter &rewriter) {
+  auto inputType = dyn_cast<RankedTensorType>(input.getType());
+  auto resultType = dyn_cast<RankedTensorType>(op.getResult().getType());
+  if (!inputType || !resultType || inputType.getRank() != kGgmlRank ||
+      resultType.getRank() != kGgmlRank ||
+      inputType.getElementType() != resultType.getElementType() ||
+      inputType.getDimSize(0) != 1 || inputType.getDimSize(1) != 1 ||
+      resultType.getDimSize(0) != 1 || !hasDenseInputEvidence(op.getInput()))
+    return {};
+  const int64_t columns = resultType.getDimSize(3);
+  const int64_t windows = resultType.getDimSize(2);
+  const int64_t channels = resultType.getDimSize(1);
+  if (ShapedType::isDynamic(columns) || columns <= 0 ||
+      (!ShapedType::isDynamic(windows) && windows <= 0) ||
+      channels != inputType.getDimSize(2) || ShapedType::isDynamic(channels))
+    return {};
+  Type element = inputType.getElementType();
+  const unsigned bitWidth =
+      element.isIntOrFloat() ? element.getIntOrFloatBitWidth() : 0;
+  if (bitWidth == 0 || bitWidth % 8 != 0)
+    return {};
+  const int64_t elementBytes = bitWidth / 8;
+  ArrayRef<Attribute> inputStrides = getConvertedGgmlStrides(op.getInput());
+  ArrayRef<Attribute> resultStrides = getConvertedGgmlStrides(op.getResult());
+  if (inputStrides.size() != kGgmlRank || resultStrides.size() != kGgmlRank)
+    return {};
+  auto columnStride = dyn_cast<IntegerAttr>(resultStrides[0]);
+  auto windowStride = dyn_cast<IntegerAttr>(resultStrides[1]);
+  if (!columnStride || !windowStride || columnStride.getInt() != elementBytes ||
+      windowStride.getInt() != elementBytes ||
+      !haveEquivalentByteStride(resultStrides[2], inputStrides[1]))
+    return {};
+  // Where the windows begin, in elements of a row.
+  std::optional<OneSymbolAffine> inputOffset =
+      parseOneSymbolAffine(getConvertedGgmlOffset(op.getInput()));
+  if (!inputOffset && !op.getInput().getDefiningOp<mlir::ggml::ViewOp>())
+    inputOffset = OneSymbolAffine{};
+  std::optional<OneSymbolAffine> resultOffset =
+      parseOneSymbolAffine(getConvertedGgmlOffset(op.getResult()));
+  std::optional<OneSymbolAffine> relativeBytes =
+      inputOffset && resultOffset
+          ? addExpressions(*resultOffset, *inputOffset, -1)
+          : std::nullopt;
+  std::optional<OneSymbolAffine> start =
+      relativeBytes ? divideExpressionExactly(*relativeBytes, elementBytes)
+                    : std::nullopt;
+  std::optional<SmallVector<OneSymbolAffine>> inputDimensions =
+      getDimensionExpressions(op.getInput(), inputType);
+  if (!start || !inputDimensions)
+    return {};
+  const Location loc = op.getLoc();
+  // As many windows as the request makes: those that end at the rows' end,
+  // from a fixed column.
+  std::optional<SmallVector<OneSymbolAffine>> resultDimensions =
+      getDimensionExpressions(op.getResult(), resultType);
+  if (ShapedType::isDynamic(windows)) {
+    std::optional<OneSymbolAffine> toEnd = addExpressions(
+        inputDimensions->back(),
+        OneSymbolAffine{StringAttr(), 0, start->offset + columns - 1}, -1);
+    if (start->symbol || !resultDimensions || !toEnd ||
+        !sameExpression((*resultDimensions)[2], *toEnd))
+      return {};
+  }
+  const OpFoldResult windowCount =
+      ShapedType::isDynamic(windows)
+          ? OpFoldResult(arith::SubIOp::create(
+                             rewriter, loc,
+                             tensor::DimOp::create(rewriter, loc, input, 3),
+                             arith::ConstantIndexOp::create(
+                                 rewriter, loc, start->offset + columns - 1))
+                             .getResult())
+          : OpFoldResult(rewriter.getIndexAttr(windows));
+  Value first;
+  const int64_t span =
+      ShapedType::isDynamic(windows) ? 0 : windows + columns - 1;
+  if (!start->symbol) {
+    if (start->offset < 0 || (span > 0 && !inputType.isDynamicDim(3) &&
+                              start->offset + span > inputType.getDimSize(3)))
+      return {};
+    first = arith::ConstantIndexOp::create(rewriter, loc, start->offset);
+  } else {
+    if (span == 0)
+      return {};
+    // Ending at the rows' end: the first column is their length less the span.
+    std::optional<OneSymbolAffine> fromEnd = addExpressions(
+        inputDimensions->back(), OneSymbolAffine{StringAttr(), 0, span}, -1);
+    if (!fromEnd || !sameExpression(*fromEnd, *start))
+      return {};
+    first = arith::SubIOp::create(
+        rewriter, loc, tensor::DimOp::create(rewriter, loc, input, 3),
+        arith::ConstantIndexOp::create(rewriter, loc, span));
+  }
+  auto sliceType = RankedTensorType::get({channels, windows}, element);
+  auto columnType = RankedTensorType::get({1, channels, windows, 1}, element);
+  SmallVector<Value> parts;
+  for (int64_t column : llvm::seq<int64_t>(columns)) {
+    Value at = arith::AddIOp::create(
+        rewriter, loc, first,
+        arith::ConstantIndexOp::create(rewriter, loc, column));
+    Value slice = tensor::ExtractSliceOp::create(
+        rewriter, loc, sliceType, input,
+        SmallVector<OpFoldResult>{rewriter.getIndexAttr(0),
+                                  rewriter.getIndexAttr(0),
+                                  rewriter.getIndexAttr(0), OpFoldResult(at)},
+        SmallVector<OpFoldResult>{rewriter.getIndexAttr(1),
+                                  rewriter.getIndexAttr(1),
+                                  rewriter.getIndexAttr(channels), windowCount},
+        SmallVector<OpFoldResult>(kGgmlRank, rewriter.getIndexAttr(1)));
+    parts.push_back(tensor::ExpandShapeOp::create(
+        rewriter, loc, columnType, slice,
+        SmallVector<ReassociationIndices>{{0, 1}, {2, 3}},
+        SmallVector<OpFoldResult>{rewriter.getIndexAttr(1),
+                                  rewriter.getIndexAttr(channels), windowCount,
+                                  rewriter.getIndexAttr(1)}));
+  }
+  if (parts.size() == 1)
+    return parts.front();
+  return tensor::ConcatOp::create(rewriter, loc, resultType, /*dim=*/3, parts);
+}
+
+/// The value of `symbol` at run time, read off an argument of the function
+/// one of whose extents is it.
+static Value readSymbolFromArguments(Operation *op, StringAttr symbol,
+                                     ConversionPatternRewriter &rewriter) {
+  auto function = op->getParentOfType<func::FuncOp>();
+  if (!function)
+    return {};
+  for (BlockArgument argument : function.getArguments()) {
+    auto argumentType = dyn_cast<RankedTensorType>(argument.getType());
+    if (!argumentType || argumentType.getRank() != kGgmlRank)
+      continue;
+    std::optional<SmallVector<OneSymbolAffine>> dimensions =
+        getDimensionExpressions(argument, argumentType);
+    for (int64_t dimension = 0; dimensions && dimension < kGgmlRank;
+         ++dimension) {
+      const OneSymbolAffine &expression = (*dimensions)[dimension];
+      if (!argumentType.isDynamicDim(dimension) ||
+          expression.symbol != symbol || expression.coefficient != 1)
+        continue;
+      Value extent =
+          tensor::DimOp::create(rewriter, op->getLoc(), argument, dimension);
+      return arith::SubIOp::create(
+          rewriter, op->getLoc(), extent,
+          arith::ConstantIndexOp::create(rewriter, op->getLoc(),
+                                         expression.offset));
+    }
+  }
+  return {};
+}
+
+/// A view of the last elements of a dense one-row input of a fixed size,
+/// as many as the request makes (the slots of a step's snapshots, the last
+/// of a fixed number): a slice from the input's length less that many.
+static Value tryLowerSymbolicTail(mlir::ggml::ViewOp op, Value input,
+                                  ConversionPatternRewriter &rewriter) {
+  auto inputType = dyn_cast<RankedTensorType>(input.getType());
+  auto resultType = dyn_cast<RankedTensorType>(op.getResult().getType());
+  if (!inputType || !resultType || inputType.getRank() != kGgmlRank ||
+      resultType.getRank() != kGgmlRank || !inputType.hasStaticShape() ||
+      inputType.getElementType() != resultType.getElementType() ||
+      !hasDenseInputEvidence(op.getInput()))
+    return {};
+  for (int64_t dimension : llvm::seq<int64_t>(kGgmlRank - 1))
+    if (inputType.getDimSize(dimension) != 1 ||
+        resultType.getDimSize(dimension) != 1)
+      return {};
+  std::optional<SmallVector<OneSymbolAffine>> resultDimensions =
+      getDimensionExpressions(op.getResult(), resultType);
+  if (!resultDimensions)
+    return {};
+  const OneSymbolAffine &length = resultDimensions->back();
+  if (!length.symbol || length.coefficient != 1)
+    return {};
+  Type element = inputType.getElementType();
+  const unsigned bitWidth =
+      element.isIntOrFloat() ? element.getIntOrFloatBitWidth() : 0;
+  ArrayRef<Attribute> resultStrides = getConvertedGgmlStrides(op.getResult());
+  auto stride = resultStrides.empty() ? IntegerAttr()
+                                      : dyn_cast<IntegerAttr>(resultStrides[0]);
+  std::optional<OneSymbolAffine> offset =
+      parseOneSymbolAffine(getConvertedGgmlOffset(op.getResult()));
+  std::optional<int64_t> inputOffset =
+      mlir::ggml::getShapeExprConstant(getConvertedGgmlOffset(op.getInput()));
+  if (!inputOffset && !op.getInput().getDefiningOp<mlir::ggml::ViewOp>())
+    inputOffset = 0;
+  if (bitWidth == 0 || bitWidth % 8 != 0 || !stride ||
+      stride.getInt() != bitWidth / 8 || !offset || !inputOffset)
+    return {};
+  // It ends where the input does: begins its length before the end.
+  const int64_t elementBytes = bitWidth / 8;
+  const int64_t total = inputType.getDimSize(3);
+  std::optional<OneSymbolAffine> expected = addExpressions(
+      OneSymbolAffine{StringAttr(), 0, (*inputOffset / elementBytes) + total},
+      length, -1);
+  std::optional<OneSymbolAffine> begins =
+      divideExpressionExactly(*offset, elementBytes);
+  if (!expected || !begins || !sameExpression(*expected, *begins))
+    return {};
+  Value symbolValue = readSymbolFromArguments(op, length.symbol, rewriter);
+  if (!symbolValue)
+    return {};
+  const Location loc = op.getLoc();
+  Value size = arith::AddIOp::create(
+      rewriter, loc, symbolValue,
+      arith::ConstantIndexOp::create(rewriter, loc, length.offset));
+  Value start = arith::SubIOp::create(
+      rewriter, loc, arith::ConstantIndexOp::create(rewriter, loc, total),
+      size);
+  SmallVector<OpFoldResult> offsets(kGgmlRank - 1, rewriter.getIndexAttr(0));
+  offsets.push_back(start);
+  SmallVector<OpFoldResult> sizes(kGgmlRank - 1, rewriter.getIndexAttr(1));
+  sizes.push_back(size);
+  return tensor::ExtractSliceOp::create(
+      rewriter, loc, resultType, input, offsets, sizes,
+      SmallVector<OpFoldResult>(kGgmlRank, rewriter.getIndexAttr(1)));
+}
+
+/// A view of the last columns of each row of a dense input, walking its
+/// strides (llama.cpp publishing a convolution's state: the last K - 1 of
+/// T + K - 1 columns, at an offset as varying as T): a slice from the
+/// columns before them.
+static Value tryLowerTrailingSlice(mlir::ggml::ViewOp op, Value input,
+                                   ConversionPatternRewriter &rewriter) {
+  auto inputType = dyn_cast<RankedTensorType>(input.getType());
+  auto resultType = dyn_cast<RankedTensorType>(op.getResult().getType());
+  if (!inputType || !resultType || inputType.getRank() != kGgmlRank ||
+      resultType.getRank() != kGgmlRank ||
+      inputType.getElementType() != resultType.getElementType() ||
+      !hasDenseInputEvidence(op.getInput()))
+    return {};
+  Type element = inputType.getElementType();
+  const unsigned bitWidth =
+      element.isIntOrFloat() ? element.getIntOrFloatBitWidth() : 0;
+  if (bitWidth == 0 || bitWidth % 8 != 0)
+    return {};
+  std::optional<SmallVector<OneSymbolAffine>> inputDimensions =
+      getDimensionExpressions(op.getInput(), inputType);
+  std::optional<SmallVector<OneSymbolAffine>> resultDimensions =
+      getDimensionExpressions(op.getResult(), resultType);
+  if (!inputDimensions || !resultDimensions)
+    return {};
+  for (int64_t dimension : llvm::seq<int64_t>(kGgmlRank - 1))
+    if (!sameExpression((*inputDimensions)[dimension],
+                        (*resultDimensions)[dimension]))
+      return {};
+  const OneSymbolAffine &columns = resultDimensions->back();
+  if (columns.coefficient != 0 || columns.offset <= 0)
+    return {};
+  ArrayRef<Attribute> inputStrides = getConvertedGgmlStrides(op.getInput());
+  ArrayRef<Attribute> resultStrides = getConvertedGgmlStrides(op.getResult());
+  if (inputStrides.size() != kGgmlRank || resultStrides.size() != kGgmlRank)
+    return {};
+  for (int64_t dimension : llvm::seq<int64_t>(kGgmlRank))
+    if (!haveEquivalentByteStride(inputStrides[dimension],
+                                  resultStrides[dimension]))
+      return {};
+  std::optional<OneSymbolAffine> inputOffset =
+      parseOneSymbolAffine(getConvertedGgmlOffset(op.getInput()));
+  std::optional<OneSymbolAffine> resultOffset =
+      parseOneSymbolAffine(getConvertedGgmlOffset(op.getResult()));
+  if (!inputOffset || !resultOffset)
+    return {};
+  std::optional<OneSymbolAffine> relativeBytes =
+      addExpressions(*resultOffset, *inputOffset, -1);
+  std::optional<OneSymbolAffine> relative =
+      relativeBytes ? divideExpressionExactly(*relativeBytes, bitWidth / 8)
+                    : std::nullopt;
+  std::optional<OneSymbolAffine> skipped =
+      addExpressions(inputDimensions->back(), columns, -1);
+  if (!relative || !skipped || !sameExpression(*relative, *skipped))
+    return {};
+  const Location loc = op.getLoc();
+  SmallVector<OpFoldResult> offsets(kGgmlRank - 1, rewriter.getIndexAttr(0));
+  Value inputColumns = tensor::DimOp::create(rewriter, loc, input, 3);
+  offsets.push_back(arith::SubIOp::create(rewriter, loc, inputColumns,
+                                          arith::ConstantIndexOp::create(
+                                              rewriter, loc, columns.offset))
+                        .getResult());
+  SmallVector<OpFoldResult> sizes;
+  for (int64_t dimension : llvm::seq<int64_t>(kGgmlRank - 1))
+    sizes.push_back(resultType.isDynamicDim(dimension)
+                        ? OpFoldResult(tensor::DimOp::create(rewriter, loc,
+                                                             input, dimension)
+                                           .getResult())
+                        : OpFoldResult(rewriter.getIndexAttr(
+                              resultType.getDimSize(dimension))));
+  sizes.push_back(rewriter.getIndexAttr(columns.offset));
+  return tensor::ExtractSliceOp::create(
+      rewriter, loc, resultType, input, offsets, sizes,
+      SmallVector<OpFoldResult>(kGgmlRank, rewriter.getIndexAttr(1)));
+}
+
 struct ViewConversion final : OpConversionPattern<mlir::ggml::ViewOp> {
   using OpConversionPattern::OpConversionPattern;
 
@@ -1330,6 +1935,19 @@ struct ViewConversion final : OpConversionPattern<mlir::ggml::ViewOp> {
       return lowerAffineContiguousView(op, adaptor.getInput(), rewriter);
     }
     if (!byteOffset) {
+      if (Value window = tryLowerWindowView(op, adaptor.getInput(), rewriter)) {
+        rewriter.replaceOp(op, window);
+        return success();
+      }
+      if (Value tail = tryLowerSymbolicTail(op, adaptor.getInput(), rewriter)) {
+        rewriter.replaceOp(op, tail);
+        return success();
+      }
+      if (Value suffix =
+              tryLowerTrailingSlice(op, adaptor.getInput(), rewriter)) {
+        rewriter.replaceOp(op, suffix);
+        return success();
+      }
       return op.emitOpError(
           "HIP lowering does not support symbolic GGML view byte offsets");
     }
@@ -1347,6 +1965,23 @@ struct ViewConversion final : OpConversionPattern<mlir::ggml::ViewOp> {
         inputType && resultType && inputType.hasStaticShape() &&
         resultType.hasStaticShape() &&
         inputType.getNumElements() != resultType.getNumElements();
+    if (Value window = tryLowerWindowView(op, adaptor.getInput(), rewriter)) {
+      rewriter.replaceOp(op, window);
+      return success();
+    }
+    if (inputType && resultType &&
+        !stepsAsInputDimensions(op, inputType, resultType)) {
+      if (Value range =
+              tryLowerContiguousRange(op, adaptor.getInput(), rewriter)) {
+        rewriter.replaceOp(op, range);
+        return success();
+      }
+      if (Value nested =
+              tryLowerNestedStrideView(op, adaptor.getInput(), rewriter)) {
+        rewriter.replaceOp(op, nested);
+        return success();
+      }
+    }
     if (byteOffset.getInt() != 0 || !hasDenseOutputEvidence(op) || window) {
       // A view of a strided view reads the bytes the chain's root holds,
       // where GGML measures both from: it is a rectangle of the nearest
@@ -1424,11 +2059,374 @@ struct ConcatConversion final : OpConversionPattern<mlir::ggml::ConcatOp> {
   }
 };
 
+/// Check the intersection of scalar conversions implemented by pinned GGML
+/// CPY and the current HIP cast runtime. Equal-type CPY is a byte-preserving
+/// materialization and is supported for every scalar type known to hip.cast.
+static bool isSupportedCpyCast(Type source, Type destination) {
+  if (!getHipCastElementTypeCode(source) ||
+      !getHipCastElementTypeCode(destination)) {
+    return false;
+  }
+  if (source == destination) {
+    return true;
+  }
+
+  return (source.isF32() &&
+          (destination.isF16() || destination.isInteger(32))) ||
+         (destination.isF32() && (source.isF16() || source.isInteger(32)));
+}
+
+static bool isStaticallyEmpty(RankedTensorType type) {
+  return llvm::is_contained(type.getShape(), 0);
+}
+
+/// GGML CPY walks the source and destination in their respective logical
+/// element orders. Prove that those walks have the same length before lowering
+/// to a pointer-only HIP operation. Anonymous MLIR dynamic dimensions are not
+/// sufficient evidence: the GGUF frontend's symbolic shape expressions must
+/// also agree.
+static bool hasProvenCpyCardinality(mlir::ggml::CpyOp op, Value source,
+                                    RankedTensorType sourceType,
+                                    RankedTensorType resultType) {
+  const bool sourceEmpty = isStaticallyEmpty(sourceType);
+  const bool resultEmpty = isStaticallyEmpty(resultType);
+  if (sourceEmpty || resultEmpty) {
+    return sourceEmpty && resultEmpty;
+  }
+
+  if (sourceType.getRank() == resultType.getRank() &&
+      sourceType.getShape() == resultType.getShape()) {
+    for (int64_t dimension : llvm::seq<int64_t>(sourceType.getRank())) {
+      if (!haveEquivalentGgmlDimensionExtent(source, dimension, op.getResult(),
+                                             dimension)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  std::optional<int64_t> sourceStaticProduct =
+      getStaticDimensionProduct(sourceType);
+  std::optional<int64_t> resultStaticProduct =
+      getStaticDimensionProduct(resultType);
+  if (!sourceStaticProduct || !resultStaticProduct ||
+      *sourceStaticProduct != *resultStaticProduct) {
+    return false;
+  }
+
+  SmallVector<int64_t> sourceDynamic = getDynamicDimensions(sourceType);
+  SmallVector<int64_t> resultDynamic = getDynamicDimensions(resultType);
+  if (sourceDynamic.empty() && resultDynamic.empty()) {
+    return true;
+  }
+  return sourceDynamic.size() == 1 && resultDynamic.size() == 1 &&
+         haveEquivalentGgmlDynamicExtent(op, source, sourceType, resultType);
+}
+
+/// The functional GGML IR represents CPY as a fresh result while retaining the
+/// destination as a layout/state prototype: the region's new contents. Where
+/// it is part of a state, the emitter writes it back into the whole
+/// (ggml.store).
+static bool hasProvenDenseCpyDestination(Value destination) {
+  if (std::optional<mlir::ggml::Contiguity> derived =
+          deriveConvertedContiguity(destination)) {
+    return *derived == mlir::ggml::Contiguity::Dense;
+  }
+  if (Attribute contiguous =
+          ggml::getProvenanceAttr(destination, "ggml.contiguous")) {
+    auto flag = dyn_cast<BoolAttr>(contiguous);
+    return flag && flag.getValue();
+  }
+
+  // The production pipeline assigns identity layouts at function boundaries.
+  // Fresh tensor allocations are likewise dense. Other standard tensor
+  // producers (notably extract_slice) may bufferize to an offset or strided
+  // descriptor and are not safe as pointer-only HIP outputs without proof.
+  return isa<BlockArgument>(destination) ||
+         isa_and_nonnull<tensor::EmptyOp, bufferization::AllocTensorOp>(
+             destination.getDefiningOp());
+}
+
+static LogicalResult
+verifyCpyDestinationLayout(mlir::ggml::CpyOp op,
+                           RankedTensorType destinationType) {
+  Value destination = op.getDestination();
+  if (!destination) {
+    return success();
+  }
+  if (!hasProvenDenseCpyDestination(destination)) {
+    return op.emitOpError(
+        "HIP lowering requires a dense explicit destination layout");
+  }
+
+  if (ArrayRef<Attribute> byteStrides = getConvertedGgmlStrides(destination);
+      !byteStrides.empty() &&
+      !hasAffineDenseByteStrides(op, destination, byteStrides,
+                                 destinationType)) {
+    return op.emitOpError(
+        "HIP lowering requires dense explicit destination byte strides");
+  }
+
+  if (deriveConvertedContiguity(op.getResult()) ==
+      mlir::ggml::Contiguity::Strided) {
+    return op.emitOpError("HIP lowering requires a dense CPY result layout");
+  }
+  if (ArrayRef<Attribute> byteStrides = getConvertedGgmlStrides(op.getResult());
+      !byteStrides.empty() &&
+      !hasAffineDenseByteStrides(op, op.getResult(), byteStrides,
+                                 destinationType)) {
+    return op.emitOpError("HIP lowering requires dense CPY result byte "
+                          "strides");
+  }
+  return success();
+}
+
+struct CpyConversion final : OpConversionPattern<mlir::ggml::CpyOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult
+  matchAndRewrite(mlir::ggml::CpyOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    auto sourceType = dyn_cast<RankedTensorType>(adaptor.getSource().getType());
+    auto resultType = dyn_cast<RankedTensorType>(op.getResult().getType());
+    if (!sourceType || !resultType || sourceType.getRank() != kGgmlRank ||
+        resultType.getRank() != kGgmlRank || sourceType.getEncoding() ||
+        resultType.getEncoding()) {
+      return op.emitOpError(
+          "HIP lowering requires dense rank-4 source and result tensors");
+    }
+
+    Type sourceElementType = sourceType.getElementType();
+    Type resultElementType = resultType.getElementType();
+    if (!isSupportedCpyCast(sourceElementType, resultElementType)) {
+      return op.emitOpError("HIP lowering does not support GGML CPY element "
+                            "conversion from ")
+             << sourceElementType << " to " << resultElementType;
+    }
+    if (!hasProvenCpyCardinality(op, op.getSource(), sourceType, resultType)) {
+      return op.emitOpError(
+          "HIP lowering cannot prove equal source and result element counts");
+    }
+
+    Value destination = adaptor.getDestination();
+    if (destination) {
+      auto destinationType = dyn_cast<RankedTensorType>(destination.getType());
+      if (!destinationType || destinationType != resultType) {
+        return op.emitOpError(
+            "HIP lowering requires the explicit destination and result to "
+            "have identical tensor types");
+      }
+      if (!hasProvenCpyCardinality(op, op.getDestination(), destinationType,
+                                   resultType)) {
+        return op.emitOpError(
+            "HIP lowering cannot prove that the explicit destination and "
+            "result have equal dynamic element counts");
+      }
+    }
+
+    // A copy between two statically empty tensors performs no memory access.
+    // Avoid routing it through wrap_cast, whose runtime ABI requires non-null
+    // pointers even when the element count is zero.
+    if (isStaticallyEmpty(sourceType) && isStaticallyEmpty(resultType)) {
+      if (destination) {
+        rewriter.replaceOp(op, destination);
+      } else {
+        rewriter.replaceOpWithNewOp<tensor::EmptyOp>(
+            op, resultType.getShape(), resultElementType, ValueRange{});
+      }
+      return success();
+    }
+
+    if (destination && failed(verifyCpyDestinationLayout(op, resultType))) {
+      return failure();
+    }
+
+    FailureOr<Value> context = getHipContext(op, rewriter);
+    if (failed(context)) {
+      return failure();
+    }
+
+    Value copyInput = adaptor.getSource();
+    if (sourceType.getShape() != resultType.getShape()) {
+      // tensor.reshape may reinterpret an already-dense source directly. A
+      // source without that proof still needs an identity transpose to
+      // materialize dense logical order. The hip.cast below remains the CPY
+      // materialization and preserves a distinct result/state buffer.
+      if (!hasDenseInputEvidence(op.getSource())) {
+        Value denseInit = createGgmlEmptyTensor(
+            rewriter, op.getLoc(), sourceType, adaptor.getSource());
+        if (!denseInit) {
+          return failure();
+        }
+        SmallVector<int64_t> identityPermutation;
+        identityPermutation.reserve(sourceType.getRank());
+        for (int64_t dimension = 0; dimension < sourceType.getRank();
+             ++dimension) {
+          identityPermutation.push_back(dimension);
+        }
+        auto materialized = hip::TransposeOp::create(
+            rewriter, op.getLoc(), TypeRange{sourceType}, *context,
+            adaptor.getSource(), denseInit,
+            rewriter.getI64ArrayAttr(identityPermutation));
+        materialized->setAttr("ggml.contiguous", rewriter.getBoolAttr(true));
+        copyInput = materialized.getResultTensors().front();
+      }
+
+      auto reshapedSourceType =
+          RankedTensorType::get(resultType.getShape(), sourceElementType);
+      FailureOr<Value> shape = buildSafeReshapeShape(
+          op, copyInput, sourceType, reshapedSourceType, rewriter);
+      if (failed(shape)) {
+        return op.emitOpError(
+            "HIP lowering cannot materialize the requested CPY result shape");
+      }
+      copyInput = tensor::ReshapeOp::create(
+          rewriter, op.getLoc(), reshapedSourceType, copyInput, *shape);
+    }
+
+    Value output =
+        createGgmlEmptyTensor(rewriter, op.getLoc(), resultType, copyInput);
+    if (!output) {
+      return failure();
+    }
+
+    // hip.cast is intentionally used even when the element types match. GGML
+    // CPY always materializes a new functional result; forwarding the source
+    // would erase the copy and allow later state aliases to observe stale data.
+    auto copied =
+        hip::CastOp::create(rewriter, op.getLoc(), TypeRange{resultType},
+                            *context, copyInput, output,
+                            rewriter.getI64IntegerAttr(
+                                *getHipCastElementTypeCode(resultElementType)));
+    copied->setAttr("ggml.contiguous", rewriter.getBoolAttr(true));
+    if (copied.getResultTensors().size() != 1) {
+      return op.emitOpError(
+          "hip.cast materialization produced an unexpected result count");
+    }
+    rewriter.replaceOp(op, copied.getResultTensors());
+    return success();
+  }
+};
+
+struct PermuteConversion final : OpConversionPattern<mlir::ggml::PermuteOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult
+  matchAndRewrite(mlir::ggml::PermuteOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    auto inputType = dyn_cast<RankedTensorType>(adaptor.getInput().getType());
+    auto resultType = dyn_cast<RankedTensorType>(op.getResult().getType());
+    if (!inputType || !resultType) {
+      return rewriter.notifyMatchFailure(op, "expected ranked tensor types");
+    }
+    if (inputType.getRank() != kGgmlRank || resultType.getRank() != kGgmlRank) {
+      return rewriter.notifyMatchFailure(op,
+                                         "requires fixed rank-4 tensor types");
+    }
+    if (inputType.getElementType() != resultType.getElementType()) {
+      return rewriter.notifyMatchFailure(op, "element type mismatch");
+    }
+
+    ArrayAttr axes = op.getAxes();
+    if (static_cast<int64_t>(axes.size()) != kGgmlRank) {
+      return rewriter.notifyMatchFailure(op,
+                                         "expected four GGML permutation axes");
+    }
+
+    SmallVector<int64_t> ggmlAxes;
+    ggmlAxes.reserve(kGgmlRank);
+    SmallVector<bool> seen(kGgmlRank, false);
+    for (Attribute axisAttribute : axes) {
+      auto axis = dyn_cast<IntegerAttr>(axisAttribute);
+      if (!axis) {
+        return rewriter.notifyMatchFailure(op,
+                                           "GGML permutation axis is not i64");
+      }
+      int64_t value = axis.getInt();
+      if (value < 0 || value >= kGgmlRank || seen[value]) {
+        return rewriter.notifyMatchFailure(
+            op, "GGML axes must be a permutation of [0, 4)");
+      }
+      seen[value] = true;
+      ggmlAxes.push_back(value);
+    }
+
+    // ggml_permute interprets axes as a source-to-output map:
+    //   dst.ne[ggmlAxes[g]] = src.ne[g].
+    // hip.transpose instead wants an output-to-input map, and MLIR reverses
+    // GGML's dimension order. If inverseAxes[dst] = src, then:
+    //   mlirPerm[m] = 3 - inverseAxes[3-m].
+    SmallVector<int64_t> inverseAxes(kGgmlRank);
+    for (int64_t ggmlInputDim : llvm::seq<int64_t>(kGgmlRank)) {
+      inverseAxes[ggmlAxes[ggmlInputDim]] = ggmlInputDim;
+    }
+    SmallVector<int64_t> mlirPermutation(kGgmlRank);
+    for (int64_t mlirDim : llvm::seq<int64_t>(kGgmlRank)) {
+      mlirPermutation[mlirDim] =
+          kGgmlRank - 1 - inverseAxes[kGgmlRank - 1 - mlirDim];
+    }
+
+    for (int64_t outputDim : llvm::seq<int64_t>(kGgmlRank)) {
+      int64_t inputDim = mlirPermutation[outputDim];
+      int64_t inputExtent = inputType.getDimSize(inputDim);
+      int64_t resultExtent = resultType.getDimSize(outputDim);
+      if (!haveEquivalentGgmlDimensionExtent(op.getInput(), inputDim,
+                                             op.getResult(), outputDim)) {
+        return op.emitOpError()
+               << "result dimension " << outputDim << " and mapped input "
+               << "dimension " << inputDim
+               << " lack matching static or symbolic GGML shape provenance";
+      }
+    }
+
+    bool isIdentity = true;
+    for (int64_t i : llvm::seq<int64_t>(kGgmlRank)) {
+      isIdentity &= mlirPermutation[i] == i;
+    }
+    if (isIdentity) {
+      rewriter.replaceOp(op, adaptor.getInput());
+      return success();
+    }
+
+    FailureOr<Value> context = getHipContext(op, rewriter);
+    if (failed(context)) {
+      return failure();
+    }
+
+    SmallVector<Value> dynamicSizes;
+    for (int64_t outputDim : llvm::seq<int64_t>(kGgmlRank)) {
+      if (!resultType.isDynamicDim(outputDim)) {
+        continue;
+      }
+      dynamicSizes.push_back(tensor::DimOp::create(rewriter, op->getLoc(),
+                                                   adaptor.getInput(),
+                                                   mlirPermutation[outputDim]));
+    }
+    Value output =
+        tensor::EmptyOp::create(rewriter, op->getLoc(), resultType.getShape(),
+                                resultType.getElementType(), dynamicSizes);
+    auto transpose = mlir::hip::TransposeOp::create(
+        rewriter, op->getLoc(), *context, adaptor.getInput(), output,
+        rewriter.getI64ArrayAttr(mlirPermutation));
+    // The transpose keeps the conclusion: after conversion its extents and
+    // strides are gone, and a later reader still has to know whether these
+    // bytes are dense.
+    if (std::optional<mlir::ggml::Contiguity> derived =
+            deriveConvertedContiguity(op.getResult())) {
+      transpose->setAttr(
+          "ggml.contiguous",
+          rewriter.getBoolAttr(*derived == mlir::ggml::Contiguity::Dense));
+    }
+    rewriter.replaceOp(op, transpose->getResult(0));
+    return success();
+  }
+};
+
 } // namespace
 
 void populateGgmlLayoutConversionPatterns(RewritePatternSet &patterns) {
-  patterns.add<ConcatConversion, ReshapeConversion, ViewConversion>(
-      patterns.getContext());
+  patterns.add<ConcatConversion, CpyConversion, PermuteConversion,
+               ReshapeConversion, ViewConversion>(patterns.getContext());
 }
 
 } // namespace mlir::hip

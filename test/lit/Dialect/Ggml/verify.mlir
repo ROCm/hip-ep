@@ -317,3 +317,95 @@ func.func @pad_circular(%input: tensor<1x1x3x6xf32>) {
     : (tensor<1x1x3x6xf32>) -> tensor<1x1x4x6xf32>
   return
 }
+
+// -----
+
+// A copy into a destination is the destination, shape and type.
+
+func.func @cpy_destination(%source: tensor<1x1x2x3xf32>,
+                           %destination: tensor<1x1x2x3xf16>) {
+  // expected-error @below {{requires the result shape and element type to equal the explicit destination}}
+  %0 = ggml.cpy %source, %destination
+    : (tensor<1x1x2x3xf32>, tensor<1x1x2x3xf16>) -> tensor<1x1x2x3xf32>
+  return
+}
+
+// -----
+
+func.func @cpy_one_destination(%source: tensor<1x1x2x3xf32>) {
+  // expected-error @below {{requires exactly one of an explicit destination or `implicit_destination = true`}}
+  %0 = ggml.cpy %source : (tensor<1x1x2x3xf32>) -> tensor<1x1x2x3xf16>
+  return
+}
+
+// -----
+
+func.func @cont_count(%input: tensor<1x1x2x3xf32>) {
+  // expected-error @below {{requires equal input and result element counts}}
+  %0 = ggml.cont %input : (tensor<1x1x2x3xf32>) -> tensor<1x1x1x5xf32>
+  return
+}
+
+// -----
+
+func.func @fill_value(%input: tensor<1x1x2x3xf32>) {
+  // expected-error @below {{requires `value` to be a number}}
+  %0 = ggml.fill %input {value = 0x7FC00000 : f32}
+    : (tensor<1x1x2x3xf32>) -> tensor<1x1x2x3xf32>
+  return
+}
+
+// -----
+
+func.func @repeat_multiple(%input: tensor<1x1x2x3xf32>) {
+  // expected-error @below {{requires each result extent a multiple of the input's}}
+  %0 = ggml.repeat %input : (tensor<1x1x2x3xf32>) -> tensor<1x1x2x4xf32>
+  return
+}
+
+// -----
+
+func.func @arange_count() {
+  // expected-error @below {{requires ceil((stop - start) / step) values}}
+  %0 = ggml.arange {start = 0.0 : f32, stop = 4.0 : f32, step = 1.5 : f32}
+    : () -> tensor<1x1x1x2xf32>
+  return
+}
+
+// -----
+
+// [L, C, B, 1] by [K, C, 1, 1] is [C, L - K + 1, B, 1].
+
+func.func @ssm_conv_tokens(%input: tensor<1x1x8x6xf32>,
+                           %kernel: tensor<1x1x8x4xf32>) {
+  // expected-error @below {{requires result token count to equal input length - kernel size + 1}}
+  %0 = ggml.ssm_conv %input, %kernel
+    : (tensor<1x1x8x6xf32>, tensor<1x1x8x4xf32>) -> tensor<1x1x2x8xf32>
+  return
+}
+
+// -----
+
+func.func @gated_delta_net_beta(%q: tensor<1x2x1x32xf32>,
+                                %v: tensor<1x2x2x32xf32>,
+                                %g: tensor<1x2x2x1xf32>,
+                                %b: tensor<1x2x2x2xf32>,
+                                %s: tensor<1x2x32x32xf32>) {
+  // expected-error @below {{requires one beta per value head and token}}
+  %0 = ggml.gated_delta_net %q, %q, %v, %g, %b, %s
+    {state_snapshot_count = 1 : i64}
+    : (tensor<1x2x1x32xf32>, tensor<1x2x1x32xf32>, tensor<1x2x2x32xf32>,
+       tensor<1x2x2x1xf32>, tensor<1x2x2x2xf32>, tensor<1x2x32x32xf32>)
+      -> tensor<1x1x34x64xf32>
+  return
+}
+
+// -----
+
+func.func @store_type(%storage: tensor<1x1x4x8xf32>,
+                      %value: tensor<1x1x1x8xf16>) {
+  // expected-error @below {{requires the value of the storage's element type}}
+  %0 = ggml.store %storage, %value
+    : (tensor<1x1x4x8xf32>, tensor<1x1x1x8xf16>) -> tensor<1x1x4x8xf32>
+  return
+}

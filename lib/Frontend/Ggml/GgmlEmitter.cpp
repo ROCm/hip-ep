@@ -16,11 +16,14 @@
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/DialectRegistry.h"
 #include "mlir/IR/Verifier.h"
+#include "llvm/ADT/Sequence.h"
 #include "llvm/Support/raw_ostream.h"
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <map>
+#include <optional>
 #include <set>
 #include <string>
 #include <type_traits>
@@ -206,6 +209,9 @@ std::string dialectOperationName(mlir::MLIRContext &context,
 std::optional<size_t> aliasedOperandSlot(const capture::Node &node) {
   if (node.operation == "TRANSPOSE")
     return 0;
+  // Only the in-place fill writes its operand's bytes.
+  if (const auto *fill = std::get_if<capture::FillParameters>(&node.parameters))
+    return fill->inPlace ? std::optional<size_t>(0) : std::nullopt;
 #include "hip/Dialect/Ggml/IR/GgmlAliasing.inc"
   return std::nullopt;
 }
@@ -273,6 +279,9 @@ void addDeclaredParameters(mlir::OperationState &state,
     } else if (name == "mode") {
       if (auto value = mlir::ggml::symbolizeRopeMode(spelling))
         symbol = mlir::ggml::RopeModeAttr::get(builder.getContext(), *value);
+    } else if (name == "unary_kind") {
+      if (auto value = mlir::ggml::symbolizeUnaryKind(spelling))
+        symbol = mlir::ggml::UnaryKindAttr::get(builder.getContext(), *value);
     } else if (name == "order") {
       if (auto value = mlir::ggml::symbolizeSortOrder(spelling))
         symbol = mlir::ggml::SortOrderAttr::get(builder.getContext(), *value);
@@ -337,6 +346,65 @@ void addValueProvenance(mlir::OperationState &state, mlir::OpBuilder &builder,
   // The extents, the strides, and the offset are the result type's encoding,
   // and how far the buffer reaches follows from the root's.
   state.addAttribute("ggml.source_name", builder.getStringAttr(value.name));
+}
+
+/// Whether a write's result is whole rows of a dense storage of rows, one
+/// after another (a recurrent state's cell, a step's last states).
+bool writesWholeRows(const capture::Value &result,
+                     const capture::Value &storage) {
+  const int64_t row = storage.nb[1];
+  if (storage.ne[2] != 1 || storage.ne[3] != 1 || row <= 0 ||
+      storage.nb[0] * storage.ne[0] != row || result.storageOffset % row != 0 ||
+      result.byteCount % row != 0)
+    return false;
+  // Dense: its elements one after another.
+  int64_t next = result.nb[0];
+  for (int d : llvm::seq<int>(4)) {
+    if (result.ne[d] == 1)
+      continue;
+    if (result.nb[d] != next)
+      return false;
+    next *= result.ne[d];
+  }
+  return result.nb[0] == storage.nb[0];
+}
+
+/// How a view of a whole dense storage of rows (GGML dimension 1 its rows,
+/// as the storage's) arranges each row: for each of the view's dimensions, its
+/// place in the order that walks a row densely, innermost first, with the
+/// rows last - or nothing when the view's other dimensions do not tile each
+/// row exactly.
+std::optional<std::array<int, 4>>
+rowArrangement(const capture::Value &view, const capture::Value &storage) {
+  if (view.storageOffset != 0 || view.nb[1] != storage.nb[1] ||
+      view.ne[1] != storage.ne[1] || storage.ne[2] != 1 || storage.ne[3] != 1)
+    return std::nullopt;
+  // The row's dimensions by stride; those of one element keep their place.
+  std::array<int, 3> inner{0, 2, 3};
+  std::sort(inner.begin(), inner.end(), [&](int a, int b) {
+    if (view.ne[a] == 1 || view.ne[b] == 1)
+      return view.ne[a] != 1 && view.ne[b] == 1;
+    return view.nb[a] < view.nb[b];
+  });
+  // Innermost an element apart, each next as far as the one inside it
+  // reaches, the last reaching the row's end.
+  int64_t expected = storage.nb[0];
+  for (int d : inner) {
+    if (view.ne[d] == 1)
+      continue;
+    if (view.nb[d] != expected)
+      return std::nullopt;
+    expected *= view.ne[d];
+  }
+  if (expected != storage.nb[1])
+    return std::nullopt;
+  std::array<int, 4> order{};
+  order[0] = inner[0];
+  order[1] = inner[1];
+  order[2] = inner[2];
+  order[3] = 1;
+  // order[k] is the view dimension that goes k-th.
+  return order;
 }
 
 mlir::ModuleOp emitModule(mlir::MLIRContext &context,
@@ -626,8 +694,94 @@ mlir::ModuleOp emitModule(mlir::MLIRContext &context,
     return found == stateOfWrite.end() ? writeId : found->second;
   };
 
+  // Writes of nothing into a state (llama.cpp zeroing no recurrent state,
+  // copying no extra states) and the views of nothing only they read: no
+  // operation; the state stays what it was.
+  std::unordered_set<int64_t> inert;
+  {
+    for (const capture::Node &node : graph.nodes) {
+      const capture::Value &value = *valueDescriptors.at(node.id);
+      const bool aWrite =
+          (node.operation == "CPY" || node.operation == "FILL") &&
+          node.writeSlot;
+      if (writesNothing(value) &&
+          (node.operation == "VIEW" || node.operation == "RESHAPE" || aWrite))
+        inert.insert(node.id);
+    }
+    // What the split hands on is made - but for a state's last write, which
+    // hands on the state (a write of nothing: as it was).
+    std::unordered_set<int64_t> exported;
+    for (const capture::Output &output : graph.outputs)
+      if (output.kind != "state")
+        exported.insert(output.id);
+    for (bool changed = true; changed;) {
+      changed = false;
+      for (const capture::Node &node : graph.nodes)
+        for (const capture::Operand &operand : node.operands)
+          if (inert.count(operand.value) != 0 && inert.count(node.id) == 0)
+            changed = inert.erase(operand.value) != 0 || changed;
+      for (int64_t id : exported)
+        changed = inert.erase(id) != 0 || changed;
+    }
+  }
+  // Rows written through a view of a state arranged otherwise are written
+  // into the state itself (below): the view, when nothing else reads it, is
+  // no operation either.
+  std::unordered_set<int64_t> rearranged;
+  for (const capture::Node &node : graph.nodes) {
+    if (node.operation != "SET_ROWS" || !node.writeSlot)
+      continue;
+    const capture::Value &result = *valueDescriptors.at(node.id);
+    if (!mutableStorage.count(result.storageId) || !coversWholeStorage(result))
+      continue;
+    const capture::Value &storage = *valueDescriptors.at(result.storageId);
+    int64_t updatesId = -1, indicesId = -1, destinationId = -1;
+    for (const capture::Operand &operand : node.operands) {
+      if (operand.slot == 0)
+        updatesId = operand.value;
+      if (operand.slot == 1)
+        indicesId = operand.value;
+      if (operand.slot == 2)
+        destinationId = operand.value;
+    }
+    if (updatesId < 0 || indicesId < 0 || destinationId < 0 ||
+        (result.ne == storage.ne && result.nb == storage.nb))
+      continue;
+    // The view's other dimensions are a row's only where one index vector
+    // serves them all (SET_ROWS broadcasts its indices over dimensions 2
+    // and 3).
+    const capture::Value &updates = *valueDescriptors.at(updatesId);
+    const capture::Value &indices = *valueDescriptors.at(indicesId);
+    if (updates.ne[0] != result.ne[0] || updates.ne[2] != result.ne[2] ||
+        updates.ne[3] != result.ne[3] || indices.ne[1] != 1 ||
+        indices.ne[2] != 1 || indices.ne[3] != 1 ||
+        !rowArrangement(result, storage))
+      continue;
+    rearranged.insert(node.id);
+    bool onlyRead = nodesById.count(destinationId) != 0 &&
+                    std::none_of(graph.outputs.begin(), graph.outputs.end(),
+                                 [&](const capture::Output &output) {
+                                   return output.id == destinationId;
+                                 });
+    for (const capture::Node &reader : graph.nodes)
+      for (const capture::Operand &operand : reader.operands)
+        if (operand.value == destinationId && reader.id != node.id)
+          onlyRead = false;
+    if (onlyRead)
+      inert.insert(destinationId);
+  }
+
   for (auto [executionIndex, node] : llvm::enumerate(graph.nodes)) {
     const int64_t outputId = node.id;
+
+    if (inert.count(outputId) != 0) {
+      const int64_t storageId = valueDescriptors.at(outputId)->storageId;
+      storageRoots.emplace(outputId, storageId);
+      // A write of nothing leaves its state what it was.
+      if (node.writeSlot && mutableStorage.count(storageId))
+        stateOfWrite.emplace(outputId, currentState.at(storageId));
+      continue;
+    }
 
     if (const auto merged = mergedWrites.find(outputId);
         merged != mergedWrites.end()) {
@@ -688,6 +842,105 @@ mlir::ModuleOp emitModule(mlir::MLIRContext &context,
       currentState[storageId] = state;
       lastWrite[storageId] = static_cast<int64_t>(executionIndex);
       continue;
+    }
+
+    // Rows written through a view of a whole state that arranges each of its
+    // rows otherwise (llama.cpp's convolution states of several snapshots:
+    // [columns, slot, channel] over rows of [channel, column]): the same
+    // rows written into the state itself, the updates arranged as its rows
+    // are.
+    if (node.operation == "SET_ROWS" && node.writeSlot &&
+        mutableStorage.count(valueDescriptors.at(outputId)->storageId)) {
+      const capture::Value &result = *valueDescriptors.at(outputId);
+      const capture::Value &storage = *valueDescriptors.at(result.storageId);
+      int64_t updatesId = -1, indicesId = -1;
+      for (const capture::Operand &operand : node.operands) {
+        if (operand.slot == 0)
+          updatesId = operand.value;
+        if (operand.slot == 1)
+          indicesId = operand.value;
+      }
+      std::optional<std::array<int, 4>> order;
+      if (rearranged.count(outputId) != 0 && updatesId >= 0 && indicesId >= 0)
+        order = rowArrangement(result, storage);
+      if (order) {
+        const capture::Value &updates = *valueDescriptors.at(updatesId);
+        const auto made = [&](const capture::Value &like,
+                              llvm::StringRef suffix) {
+          capture::Value value = like;
+          value.id = nextMadeId--;
+          value.name = suffix.str() + "." + node.name;
+          return value;
+        };
+        const auto emit = [&](llvm::StringRef name, mlir::ValueRange operands,
+                              const capture::Value &value,
+                              llvm::ArrayRef<mlir::NamedAttribute> attributes)
+            -> mlir::Value {
+          mlir::OperationState op(
+              mlir::NameLoc::get(builder.getStringAttr(value.name)),
+              mlir::OperationName(name, &context));
+          op.addOperands(operands);
+          op.addTypes(emittedTensorType(value));
+          op.addAttributes(attributes);
+          op.addAttribute("ggml.source_name",
+                          builder.getStringAttr(value.name));
+          mlir::Value created = builder.create(op)->getResult(0);
+          values.emplace(value.id, created);
+          return created;
+        };
+        // The updates' row dimension outermost, the others as the state's
+        // row holds them, innermost first (GGML's permute: source dimension
+        // i becomes axes[i]).
+        std::array<int64_t, 4> axes{};
+        for (int d : llvm::seq<int>(4))
+          axes[(*order)[d]] = d;
+        capture::Value permuted = made(updates, "state_rows");
+        for (int d : llvm::seq<int>(4)) {
+          permuted.ne[d] = updates.ne[(*order)[d]];
+          permuted.nb[d] = updates.nb[(*order)[d]];
+        }
+        permuted.storageId = updates.storageId;
+        permuted.storageOffset = updates.storageOffset;
+        mlir::Value permutedValue =
+            emit("ggml.permute", {values.at(updatesId)}, permuted,
+                 {builder.getNamedAttr(
+                     "axes", builder.getI64ArrayAttr(llvm::ArrayRef<int64_t>(
+                                 axes.data(), axes.size())))});
+        storageRoots.emplace(permuted.id, permuted.storageId);
+        capture::Value dense = made(permuted, "state_rows_dense");
+        dense.storageId = dense.id;
+        dense.storageOffset = 0;
+        for (int d : llvm::seq<int>(1, 4))
+          dense.nb[d] = dense.nb[d - 1] * dense.ne[d - 1];
+        dense.byteCount = dense.nb[3] * dense.ne[3];
+        mlir::Value denseValue = emit("ggml.cont", {permutedValue}, dense, {});
+        storageRoots.emplace(dense.id, dense.id);
+        // [row width, rows]: what was dimension 1 is now the outermost.
+        capture::Value rows = made(dense, "state_rows_flat");
+        rows.ne = {storage.ne[0], dense.ne[3], 1, 1};
+        rows.nb = {dense.nb[0], storage.nb[1], storage.nb[1] * dense.ne[3],
+                   storage.nb[1] * dense.ne[3]};
+        mlir::Value rowsValue = emit("ggml.reshape", {denseValue}, rows, {});
+        storageRoots.emplace(rows.id, dense.id);
+        capture::Value written = storage;
+        written.id = nextMadeId--;
+        written.name = storage.name;
+        mlir::OperationState write(
+            mlir::NameLoc::get(builder.getStringAttr(node.name)),
+            mlir::OperationName("ggml.set_rows", &context));
+        write.addOperands({rowsValue, values.at(indicesId),
+                           values.at(currentState.at(storage.id))});
+        write.addTypes(emittedTensorType(storage));
+        write.addAttribute("ggml.source_name",
+                           builder.getStringAttr(storage.name));
+        values.emplace(written.id, builder.create(write)->getResult(0));
+        storageRoots.emplace(written.id, storage.id);
+        storageRoots.emplace(outputId, storage.id);
+        stateOfWrite.emplace(outputId, written.id);
+        currentState[storage.id] = written.id;
+        lastWrite[storage.id] = static_cast<int64_t>(executionIndex);
+        continue;
+      }
     }
 
     // A read of mutable storage names the value that storage last held, not
@@ -792,12 +1045,60 @@ mlir::ModuleOp emitModule(mlir::MLIRContext &context,
     // write that covers no elements leaves it as it was, so the state keeps
     // its identity rather than gaining a result nothing produced.
     if (written && !writesNothing(outputValue)) {
+      // Whole rows of a dense state written through a view of them: the
+      // state with those rows replaced.
+      const capture::Value &storage = *valueDescriptors.at(*written);
+      if (!coversWholeStorage(outputValue) &&
+          (node.operation == "FILL" || node.operation == "CPY") &&
+          writesWholeRows(outputValue, storage)) {
+        capture::Value stored = storage;
+        stored.id = nextMadeId--;
+        mlir::OperationState store(
+            mlir::NameLoc::get(builder.getStringAttr(node.name)),
+            mlir::OperationName("ggml.store", &context));
+        store.addOperands(
+            {values.at(currentState.at(*written)), values.at(outputId)});
+        store.addTypes(emittedTensorType(storage));
+        store.addAttribute("ggml.source_name",
+                           builder.getStringAttr(storage.name));
+        values.emplace(stored.id, builder.create(store)->getResult(0));
+        storageRoots.emplace(stored.id, *written);
+        stateOfWrite.emplace(outputId, stored.id);
+        currentState[*written] = stored.id;
+        lastWrite[*written] = static_cast<int64_t>(executionIndex);
+        continue;
+      }
       if (!coversWholeStorage(outputValue)) {
-        fail("node ", node.id, " partially updates mutable storage ", *written,
+        const capture::Value &root = *valueDescriptors.at(*written);
+        fail("node ", node.id, " (", node.operation, " ", node.name,
+             ") partially updates mutable storage ", *written, " (", root.name,
+             "): ", outputValue.byteCount, " bytes at ",
+             outputValue.storageOffset, " of ", root.byteCount,
              "; full-storage MemorySSA materialization is not implemented");
       }
       currentState[*written] = outputId;
       lastWrite[*written] = static_cast<int64_t>(executionIndex);
+      // A write of all of a state through a view of other extents (a
+      // recurrent state's slots, [row, sequence, slot]): the state in its
+      // own, the same bytes.
+      if (emittedTensorType(outputValue) != emittedTensorType(storage)) {
+        capture::Value whole = storage;
+        whole.id = nextMadeId--;
+        mlir::OperationState reshape(
+            mlir::NameLoc::get(builder.getStringAttr(node.name)),
+            mlir::OperationName("ggml.reshape", &context));
+        reshape.addOperands({values.at(outputId)});
+        reshape.addTypes(emittedTensorType(storage));
+        reshape.addAttribute("ggml.source_name",
+                             builder.getStringAttr(storage.name));
+        values.emplace(whole.id, builder.create(reshape)->getResult(0));
+        storageRoots.emplace(whole.id, *written);
+        stateOfWrite.emplace(outputId, whole.id);
+        currentState[*written] = whole.id;
+      }
+    } else if (written) {
+      // A write of nothing leaves its state what it was.
+      stateOfWrite.emplace(outputId, currentState.at(*written));
     }
   }
 
