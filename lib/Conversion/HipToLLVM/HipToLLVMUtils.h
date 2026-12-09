@@ -198,6 +198,7 @@ inline constexpr const char *kWrapTanh = "wrap_tanh";
 inline constexpr const char *kWrapLog = "wrap_log";
 inline constexpr const char *kWrapDiv = "wrap_div";
 inline constexpr const char *kWrapCumSum = "wrap_cumsum";
+inline constexpr const char *kWrapCumSumStaticAxis = "wrap_cumsum_static_axis";
 inline constexpr const char *kWrapPad = "wrap_pad";
 inline constexpr const char *kWrapPadStatic = "wrap_pad_static";
 inline constexpr const char *kWrapTile = "wrap_tile";
