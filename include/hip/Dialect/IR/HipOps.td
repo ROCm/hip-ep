@@ -3572,6 +3572,10 @@ def Hip_SqrtOp : Hip_DpsOp_AutoReifyInfer<"sqrt", "Y"> {
     `outs` `(` $y `:` type($y) `)`
     attr-dict (`:` type($result_tensors)^)?
   }];
+
+  // Recognizes Sqrt(ReduceSum(x * x)) as hip.reduce_l2. See
+  // lib/Dialect/IR/HipSqrtCanonicalize.cpp.
+  let hasCanonicalizer = 1;
 }
 
 def Hip_PowOp : Hip_DpsOp_AutoReify<"pow"> {
