@@ -35,6 +35,7 @@
 #ifndef HIP_COMPILER_ROCMLIRAUTOTUNE_H
 #define HIP_COMPILER_ROCMLIRAUTOTUNE_H
 
+#include "hip/Compiler/RocMlirArtifactTarget.h"
 #include "hip/Compiler/RocMlirKernelCompiler.h"
 
 #include "mlir/IR/BuiltinOps.h"
@@ -197,20 +198,23 @@ private:
 // default perfConfig.
 bool rocMlirSkipBenchmarking();
 
-// Reads HIPDNN_EP_ROCMLIR_AUTOTUNE for the search space only. Unset or empty
-// selects quick. "quick", "full", and "exhaustive" are the only accepted
-// values. Anything else warns and selects quick. A tuning type skips the
-// shipped problem-cache LUT. An external --enable-problem-cache-rw file still
-// takes priority. Skipping the search is rocMlirSkipBenchmarking(), not a
-// value of this variable.
+// The search space for \p settings.autotune (the provider option
+// rocmlir_autotune, else HIPDNN_EP_ROCMLIR_AUTOTUNE; see
+// hip::compiler::resolveRocMlirSettings). Empty selects quick. "quick",
+// "full", and "exhaustive" are the only accepted values. Anything else warns
+// and selects quick. A tuning type skips the shipped problem-cache LUT
+// (rocMlirTuningTypeProvided). An external --enable-problem-cache-rw file
+// still takes priority. Skipping the search is rocMlirSkipBenchmarking(), not
+// a value of this setting.
 // Returns false, leaving \p out alone, only when that skip flag is set.
-//
-// Env-only on purpose for now. The custom-kernel autotuners also accept a
-// provider option, but those are read in the Runtime, which already has the
-// option map; CompilationOptions carries no rocMLIR autotune field, and adding
-// one means touching the compilation schema. Worth doing when a caller needs
-// per-session control -- an env var is process-wide.
-bool rocMlirAutotuneFromEnv(AutotuneSpace &out);
+bool rocMlirAutotuneSpace(const ::hip::compiler::RocMlirSettings &settings,
+                          AutotuneSpace &out);
+
+// True when \p settings names a tuning type, which skips the shipped LUT.
+inline bool
+rocMlirTuningTypeProvided(const ::hip::compiler::RocMlirSettings &settings) {
+  return !settings.autotune.empty();
+}
 
 // Reads HIPDNN_EP_ROCMLIR_AUTOTUNE_BENCH ("adaptive" or "simple"). Leaves
 // \p out alone when unset or unparseable.
