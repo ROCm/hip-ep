@@ -44,7 +44,7 @@ int wrap_isnan(RuntimeState *state, void *input, void *output,
       state);
 
   if (!state || !input || !output) {
-    RUNTIME_DEBUG_LOG("[REAL] wrap_isnan: null argument\n");
+    fprintf(stderr, "error: [REAL] wrap_isnan: null argument\n");
     return -1;
   }
   if (num_elements <= 0)
@@ -53,7 +53,7 @@ int wrap_isnan(RuntimeState *state, void *input, void *output,
   int hip_dtype = isnan_hipdnn_to_hip_dtype(data_type);
   if (hip_dtype < 0) {
     fprintf(stderr,
-            "[REAL] wrap_isnan: unsupported data_type=%s(%lld) "
+            "error: [REAL] wrap_isnan: unsupported data_type=%s(%lld) "
             "(supported: f16, bf16, f32, f64)\n",
             hipdnn_ep_datatype_name(data_type), (long long)data_type);
     return -1;
