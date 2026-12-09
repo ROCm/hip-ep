@@ -44,6 +44,7 @@
 
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/Sequence.h"
 #include "llvm/ADT/StringMap.h"
 
 #include <algorithm>
@@ -164,7 +165,7 @@ std::optional<SmallVector<int64_t>> operandSlots(Operation *op) {
       slots.append(count, static_cast<int64_t>(group));
     return slots;
   }
-  for (unsigned index = 0; index < op->getNumOperands(); ++index)
+  for (unsigned index : llvm::seq<unsigned>(op->getNumOperands()))
     slots.push_back(index);
   return slots;
 }
@@ -955,7 +956,7 @@ std::optional<Shape> Symbolizer::redraw(Operation *op, const Shape &source,
     // its own, which what else the graph requires decides.
     arithmetic.clearFailure();
     Shape chosen;
-    for (unsigned dimension = 0; dimension < kGgmlRank; ++dimension)
+    for (unsigned dimension : llvm::seq<unsigned>(kGgmlRank))
       chosen.push_back(choose(op, 'r', dimension, observed[dimension]));
     result = std::move(chosen);
   }
@@ -964,11 +965,11 @@ std::optional<Shape> Symbolizer::redraw(Operation *op, const Shape &source,
   if (failed(equate(op, {Product(source.begin(), source.end())},
                     {Product(result->begin(), result->end())})))
     return std::nullopt;
-  for (unsigned dimension = 0; dimension < kGgmlRank; ++dimension) {
+  for (unsigned dimension : llvm::seq<unsigned>(kGgmlRank)) {
     const Expr &kept = (*result)[dimension];
     if (isConstant(kept))
       continue;
-    for (unsigned from = 0; from < kGgmlRank; ++from) {
+    for (unsigned from : llvm::seq<unsigned>(kGgmlRank)) {
       if (!kept.hasSameTerms(source[from]) ||
           kept.offset != source[from].offset)
         continue;
@@ -1018,7 +1019,7 @@ Symbolizer::walkView(Operation *op, ArrayRef<int64_t> extents,
   // how it would walk them, and an empty dimension is empty at every request.
   if (llvm::is_contained(extents, 0)) {
     ViewWalk empty;
-    for (unsigned dimension = 0; dimension < kGgmlRank; ++dimension) {
+    for (unsigned dimension : llvm::seq<unsigned>(kGgmlRank)) {
       empty.walk.extents.push_back(constant(extents[dimension]));
       empty.walk.strides.push_back(constant(strides[dimension]));
     }
@@ -1054,7 +1055,7 @@ Symbolizer::walkAlong(Operation *op, const Derived &source,
   // The source dimensions a view may step along: those of more than one
   // element, by stride.
   SmallVector<unsigned, kGgmlRank> dims;
-  for (unsigned k = 0; k < kGgmlRank; ++k)
+  for (unsigned k : llvm::seq<unsigned>(kGgmlRank))
     if (size[k] > 1)
       dims.push_back(k);
   llvm::stable_sort(dims, [&](unsigned a, unsigned b) {
@@ -1086,7 +1087,7 @@ Symbolizer::walkAlong(Operation *op, const Derived &source,
     int64_t positions;
   };
   SmallVector<Along, kGgmlRank> along;
-  for (unsigned d = 0; d < kGgmlRank; ++d) {
+  for (unsigned d : llvm::seq<unsigned>(kGgmlRank)) {
     if (extents[d] <= 1 || strides[d] == 0)
       continue;
     std::optional<unsigned> target;
@@ -1134,7 +1135,7 @@ Symbolizer::walkAlong(Operation *op, const Derived &source,
     }
     return span;
   };
-  for (size_t g = 0; g < groups.size(); ++g) {
+  for (size_t g : llvm::seq<size_t>(groups.size())) {
     while (true) {
       std::optional<int64_t> span = spanOf(groups[g]);
       if (!span)
@@ -1169,7 +1170,7 @@ Symbolizer::walkAlong(Operation *op, const Derived &source,
         along, [&](const Along &entry) { return entry.dimension == d; });
   };
   Shape length(kGgmlRank, constant(1));
-  for (unsigned d = 0; d < kGgmlRank; ++d) {
+  for (unsigned d : llvm::seq<unsigned>(kGgmlRank)) {
     if (auto a = alongOf(d); a != along.end())
       length[d] = unknown(op, 'e', d, extents[d], Origin::Extent);
     else if (extents[d] > 1)
@@ -1297,7 +1298,7 @@ Symbolizer::walkAlong(Operation *op, const Derived &source,
   // what GGML makes it, the span of those under it, one of the source's, or
   // the number.
   result.stridesPending = !source.strides;
-  for (unsigned d = 0; d < kGgmlRank; ++d) {
+  for (unsigned d : llvm::seq<unsigned>(kGgmlRank)) {
     result.walk.extents.push_back(length[d]);
     const Along *a = alongOf(d);
     if (a != along.end()) {
@@ -1368,7 +1369,7 @@ Symbolizer::walkFlat(Operation *op, const Derived &source,
   // A quantized run, or one not starting at an element: the numbers the
   // capture saw.
   if (layout.blockElements > 1 || relative % typeSize != 0) {
-    for (unsigned d = 0; d < kGgmlRank; ++d) {
+    for (unsigned d : llvm::seq<unsigned>(kGgmlRank)) {
       result.walk.extents.push_back(constant(extents[d]));
       result.walk.strides.push_back(constant(strides[d]));
     }
@@ -1378,7 +1379,7 @@ Symbolizer::walkFlat(Operation *op, const Derived &source,
   }
 
   const Expr start = unknown(op, 'f', 0, relative / typeSize, Origin::Start);
-  for (unsigned d = 0; d < kGgmlRank; ++d) {
+  for (unsigned d : llvm::seq<unsigned>(kGgmlRank)) {
     result.walk.extents.push_back(
         extents[d] <= 1 ? constant(extents[d])
                         : unknown(op, 'e', d, extents[d], Origin::Extent));
@@ -1405,7 +1406,7 @@ Symbolizer::walkFlat(Operation *op, const Derived &source,
   // reaches it at every size, unless the source is kept memory.
   bool dense = true;
   int64_t expected = typeSize;
-  for (unsigned k = 0; k < kGgmlRank; ++k) {
+  for (unsigned k : llvm::seq<unsigned>(kGgmlRank)) {
     if (size[k] > 1 && step[k] != expected)
       dense = false;
     expected *= size[k];
@@ -1414,7 +1415,7 @@ Symbolizer::walkFlat(Operation *op, const Derived &source,
     return result;
   SmallVector<Product, kGgmlRank + 2> end{Product{start}, Product{constant(1)}};
   int64_t reach = relative / typeSize + 1;
-  for (unsigned d = 0; d < kGgmlRank; ++d) {
+  for (unsigned d : llvm::seq<unsigned>(kGgmlRank)) {
     if (extents[d] <= 1)
       continue;
     Arithmetic local = arithmetic;
@@ -1443,7 +1444,7 @@ Shape Symbolizer::denseStrides(const Shape &shape, BlockLayout layout,
   strides.push_back(arithmetic.scale(
       arithmetic.divide(shape[0], layout.blockElements), layout.typeSize));
   bool free = false;
-  for (unsigned dimension = 2; dimension < kGgmlRank; ++dimension) {
+  for (unsigned dimension : llvm::seq<unsigned>(2, kGgmlRank)) {
     // Dimensions of one element step nowhere, so their strides say nothing
     // (GGML's own contiguity ignores them). Past two request-dependent
     // extents - a mask as wide as the session's cache and as tall as the
@@ -1499,7 +1500,7 @@ std::optional<Shape> Symbolizer::permutedDenseStrides(BlockArgument argument,
   for (auto [position, dimension] : llvm::enumerate(order))
     strides[dimension] = dense[position];
   // A dimension of one element steps nowhere: its stride is anything.
-  for (unsigned dimension = 0; dimension < kGgmlRank; ++dimension)
+  for (unsigned dimension : llvm::seq<unsigned>(kGgmlRank))
     if (at(shape[dimension]) != 1 &&
         at(strides[dimension]) != (*observed)[dimension])
       arithmetic.unresolved("not a permuted dense layout");
@@ -1529,7 +1530,7 @@ std::optional<Shape> Symbolizer::relayout(const Shape &source,
 
   Shape result;
   running = 1;
-  for (unsigned dimension = 0; dimension < kGgmlRank; ++dimension) {
+  for (unsigned dimension : llvm::seq<unsigned>(kGgmlRank)) {
     const int64_t extent = observed[dimension];
     SmallVector<const Expr *, 2> matches;
     for (const Expr &candidate : source) {
@@ -1589,11 +1590,11 @@ std::optional<Shape> Symbolizer::relayout(const Shape &source,
                                         : std::nullopt;
     std::optional<unsigned> symbolDimension;
     if (symbolValue && *symbolValue > 1) {
-      for (unsigned dimension = 0; dimension < kGgmlRank; ++dimension) {
+      for (unsigned dimension : llvm::seq<unsigned>(kGgmlRank)) {
         if (observed[dimension] != *symbolValue)
           continue;
         int64_t rest = 1;
-        for (unsigned other = 0; other < kGgmlRank; ++other)
+        for (unsigned other : llvm::seq<unsigned>(kGgmlRank))
           rest *= other == dimension ? 1 : observed[other];
         if (rest != term->second)
           continue;
@@ -1605,7 +1606,7 @@ std::optional<Shape> Symbolizer::relayout(const Shape &source,
       }
     }
     if (symbolDimension) {
-      for (unsigned dimension = 0; dimension < kGgmlRank; ++dimension) {
+      for (unsigned dimension : llvm::seq<unsigned>(kGgmlRank)) {
         result[dimension] = dimension == *symbolDimension
                                 ? shape_expr::symbol(term->first)
                                 : constant(observed[dimension]);
@@ -1659,7 +1660,7 @@ Symbolizer::relayoutByBoundaries(const Shape &source,
   // Where the dimension below ends inside a source extent (a sequence's
   // tokens in the step's): that extent and the factor of it below.
   std::optional<std::pair<unsigned, Expr>> inside;
-  for (unsigned dimension = 0; dimension < kGgmlRank; ++dimension) {
+  for (unsigned dimension : llvm::seq<unsigned>(kGgmlRank)) {
     int64_t reach = 0;
     if (llvm::MulOverflow(belowValue, observed[dimension], reach)) {
       arithmetic.overflow("reinterpreted shape overflows int64");
@@ -1719,7 +1720,7 @@ Symbolizer::relayoutByBoundaries(const Shape &source,
     }
     if (!extent || at(*extent) != observed[dimension]) {
       std::string sizes;
-      for (unsigned d = 0; d < kGgmlRank; ++d)
+      for (unsigned d : llvm::seq<unsigned>(kGgmlRank))
         sizes += (d ? "," : "") + std::to_string(at(source[d])) + "/" +
                  std::to_string(observed[d]);
       arithmetic.unresolved("dimension " + Twine(dimension) +
