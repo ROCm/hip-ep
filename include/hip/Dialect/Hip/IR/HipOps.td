@@ -5339,7 +5339,7 @@ def Hip_GatedDeltaNetOp : Hip_DpsOp_AutoReify<"gated_delta_net"> {
     Hqk = (P - Hv*dv) / (2*dk):
       qkv           [B, L, P]          T = f16 or f32, row = [q | k | v]
                                        with Hqk*dk, Hqk*dk, Hv*dv elements
-      decay, beta   [B, L, Hv]         f32
+      decay, beta   [B, L, Hv]         f32, or both f16 (read as f32)
       initial_state [B, Hv, dv, dk]    f32, V-major
       a_log, dt_bias [Hv]              f32
       output        [B, L, Hv, dv]     T

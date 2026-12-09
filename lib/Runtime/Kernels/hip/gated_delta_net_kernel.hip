@@ -60,10 +60,10 @@ __device__ __forceinline__ float softplus(float x) {
 // unchanged.
 constexpr int kRecurrentBlockSize = 64;
 
-template <typename T, int DK>
+template <typename T, typename G, int DK>
 __global__ void __launch_bounds__(kRecurrentBlockSize) gatedDeltaNetRecurrentKernel(
-    const T *__restrict__ qkv, const float *__restrict__ decay,
-    const float *__restrict__ beta, const float *initialState,
+    const T *__restrict__ qkv, const G *__restrict__ decay,
+    const G *__restrict__ beta, const float *initialState,
     const float *__restrict__ aLog, const float *__restrict__ dtBias,
     T *__restrict__ output, float *finalState, int seqLenArg, int numHeadsQk,
     int numHeadsV, int headSizeV, float scale, const int *cuSeqlens,
@@ -133,8 +133,8 @@ __global__ void __launch_bounds__(kRecurrentBlockSize) gatedDeltaNetRecurrentKer
         kv[e] = toF32(kh[lane + e * kLanes]);
       }
       if (lane == 0) {
-        rawDecay = decay[tok * numHeadsV + hv];
-        rawBeta = beta[tok * numHeadsV + hv];
+        rawDecay = toF32(decay[tok * numHeadsV + hv]);
+        rawBeta = toF32(beta[tok * numHeadsV + hv]);
       }
     }
     vNext = active ? toF32(row[vOffset + v]) : 0.0f;
@@ -285,9 +285,10 @@ __device__ __forceinline__ void gdnMma(gdnFloat8 &acc, int lane, FA a, FB b) {
 // initial_state and v. The state stays in fp32 accumulators for the whole
 // sequence. Each block reads its own state slice before writing it, so
 // initial_state may alias final_state.
+template <typename G>
 __global__ void __launch_bounds__(kBlockSize) gatedDeltaNetChunkedKernel(
-    const __half *__restrict__ qkv, const float *__restrict__ decay,
-    const float *__restrict__ beta, const float *initialState,
+    const __half *__restrict__ qkv, const G *__restrict__ decay,
+    const G *__restrict__ beta, const float *initialState,
     const float *__restrict__ aLog, const float *__restrict__ dtBias,
     __half *__restrict__ output, float *finalState, int seqLen,
     int numHeadsQk, int numHeadsV, int headSizeV, float scale) {
@@ -380,8 +381,8 @@ __global__ void __launch_bounds__(kBlockSize) gatedDeltaNetChunkedKernel(
     // per-lane guard here would make each load wait for the previous one.
     const int64_t gateTok =
         static_cast<int64_t>(b) * seqLen + t0 + min(lane, n - 1);
-    pDecay = decay[gateTok * numHeadsV + hv];
-    pBeta = beta[gateTok * numHeadsV + hv];
+    pDecay = toF32(decay[gateTok * numHeadsV + hv]);
+    pBeta = toF32(beta[gateTok * numHeadsV + hv]);
     if (side == 0) {
 #pragma unroll
       for (int e = 0; e < 8; ++e) {
@@ -617,15 +618,16 @@ bool chunkedDevice() {
   return cached[dev] == 2;
 }
 
-hipError_t launchChunked(hipStream_t stream, const void *qkv,
-                         const float *decay, const float *beta,
-                         const float *initialState, const float *aLog,
-                         const float *dtBias, void *output, float *finalState,
-                         int batch, int seqLen, int numHeadsQk, int numHeadsV,
-                         int headSizeV, float scale) {
+template <typename G>
+hipError_t launchChunked(hipStream_t stream, const void *qkv, const G *decay,
+                         const G *beta, const float *initialState,
+                         const float *aLog, const float *dtBias, void *output,
+                         float *finalState, int batch, int seqLen,
+                         int numHeadsQk, int numHeadsV, int headSizeV,
+                         float scale) {
   const dim3 grid(
       static_cast<unsigned>(batch * numHeadsV * (headSizeV / kSliceV)));
-  hipLaunchKernelGGL(gatedDeltaNetChunkedKernel, grid, dim3(kBlockSize), 0,
+  hipLaunchKernelGGL(gatedDeltaNetChunkedKernel<G>, grid, dim3(kBlockSize), 0,
                      stream, static_cast<const __half *>(qkv), decay, beta,
                      initialState, aLog, dtBias, static_cast<__half *>(output),
                      finalState, seqLen, numHeadsQk, numHeadsV, headSizeV,
@@ -633,9 +635,9 @@ hipError_t launchChunked(hipStream_t stream, const void *qkv,
   return hipGetLastError();
 }
 
-template <typename T, int DK>
+template <typename T, typename G, int DK>
 hipError_t launchRecurrent(hipStream_t stream, const void *qkv,
-                           const float *decay, const float *beta,
+                           const G *decay, const G *beta,
                            const float *initialState, const float *aLog,
                            const float *dtBias, void *output, float *finalState,
                            int batch, int seqLen, int numHeadsQk,
@@ -647,7 +649,7 @@ hipError_t launchRecurrent(hipStream_t stream, const void *qkv,
   const int rowGroups = (headSizeV + kRowsPerBlock - 1) / kRowsPerBlock;
   const dim3 grid(static_cast<unsigned>(batch * numHeadsV * rowGroups));
   (void)hipGetLastError();
-  hipLaunchKernelGGL((gatedDeltaNetRecurrentKernel<T, DK>), grid,
+  hipLaunchKernelGGL((gatedDeltaNetRecurrentKernel<T, G, DK>), grid,
                      dim3(kRecurrentBlockSize), 0, stream,
                      static_cast<const T *>(qkv),
                      decay, beta, initialState, aLog, dtBias,
@@ -658,10 +660,10 @@ hipError_t launchRecurrent(hipStream_t stream, const void *qkv,
 
 // A ragged batch (cuSeqlens set) always uses the recurrent kernel: the chunked
 // kernel's prefetch assumes every request has at least one token.
-template <typename T>
+template <typename T, typename G>
 hipError_t dispatchHeadSize(hipStream_t stream, int64_t headSizeQk,
-                            const void *qkv, const float *decay,
-                            const float *beta, const int *cuSeqlens,
+                            const void *qkv, const G *decay, const G *beta,
+                            const int *cuSeqlens,
                             const float *initialState, const float *aLog,
                             const float *dtBias, void *output,
                             float *finalState, int totalTokens, int batch,
@@ -669,12 +671,12 @@ hipError_t dispatchHeadSize(hipStream_t stream, int64_t headSizeQk,
                             int headSizeV, float scale) {
   switch (headSizeQk) {
   case 32:
-    return launchRecurrent<T, 32>(stream, qkv, decay, beta, initialState,
+    return launchRecurrent<T, G, 32>(stream, qkv, decay, beta, initialState,
                                   aLog, dtBias, output, finalState, batch,
                                   seqLen, numHeadsQk, numHeadsV, headSizeV,
                                   scale, cuSeqlens, totalTokens);
   case 64:
-    return launchRecurrent<T, 64>(stream, qkv, decay, beta, initialState,
+    return launchRecurrent<T, G, 64>(stream, qkv, decay, beta, initialState,
                                   aLog, dtBias, output, finalState, batch,
                                   seqLen, numHeadsQk, numHeadsV, headSizeV,
                                   scale, cuSeqlens, totalTokens);
@@ -687,12 +689,12 @@ hipError_t dispatchHeadSize(hipStream_t stream, int64_t headSizeQk,
                              numHeadsQk, numHeadsV, headSizeV, scale);
       }
     }
-    return launchRecurrent<T, 128>(stream, qkv, decay, beta, initialState,
+    return launchRecurrent<T, G, 128>(stream, qkv, decay, beta, initialState,
                                    aLog, dtBias, output, finalState, batch,
                                    seqLen, numHeadsQk, numHeadsV, headSizeV,
                                    scale, cuSeqlens, totalTokens);
   case 256:
-    return launchRecurrent<T, 256>(stream, qkv, decay, beta, initialState,
+    return launchRecurrent<T, G, 256>(stream, qkv, decay, beta, initialState,
                                    aLog, dtBias, output, finalState, batch,
                                    seqLen, numHeadsQk, numHeadsV, headSizeV,
                                    scale, cuSeqlens, totalTokens);
@@ -704,12 +706,12 @@ hipError_t dispatchHeadSize(hipStream_t stream, int64_t headSizeQk,
 } // namespace
 
 extern "C" int hip_gated_delta_net(
-    void *stream, const void *qkv, const float *decay, const float *beta,
+    void *stream, const void *qkv, const void *decay, const void *beta,
     const void *cumulative_sequence_length, const float *initial_state,
     const float *a_log, const float *dt_bias, void *output, float *final_state,
     int64_t total_tokens, int64_t batch, int64_t num_heads_qk,
     int64_t num_heads_v, int64_t head_size_qk, int64_t head_size_v, float scale,
-    int element_size_bytes) {
+    int element_size_bytes, int gate_element_size_bytes) {
   if (!qkv || !decay || !beta || !initial_state || !a_log || !dt_bias ||
       !output || !final_state) {
     fprintf(stderr, "[custom_kernels] hip_gated_delta_net: null pointer\n");
@@ -745,28 +747,37 @@ extern "C" int hip_gated_delta_net(
 
   hipStream_t s = static_cast<hipStream_t>(stream);
   const int *cu = static_cast<const int *>(cumulative_sequence_length);
-  const int T = static_cast<int>(total_tokens);
+  const int tokens = static_cast<int>(total_tokens);
   const int B = static_cast<int>(batch);
-  const int L = T / B;
+  const int L = tokens / B;
   const int Hqk = static_cast<int>(num_heads_qk);
   const int Hv = static_cast<int>(num_heads_v);
   const int Dv = static_cast<int>(head_size_v);
-  hipError_t err;
-  if (element_size_bytes == 2) {
-    err = dispatchHeadSize<__half>(s, head_size_qk, qkv, decay, beta, cu,
-                                   initial_state, a_log, dt_bias, output,
-                                   final_state, T, B, L, Hqk, Hv, Dv, scale);
-  } else if (element_size_bytes == 4) {
-    err = dispatchHeadSize<float>(s, head_size_qk, qkv, decay, beta, cu,
-                                  initial_state, a_log, dt_bias, output,
-                                  final_state, T, B, L, Hqk, Hv, Dv, scale);
-  } else {
+  if ((element_size_bytes != 2 && element_size_bytes != 4) ||
+      (gate_element_size_bytes != 2 && gate_element_size_bytes != 4)) {
     fprintf(stderr,
             "[custom_kernels] hip_gated_delta_net: unsupported "
-            "element_size_bytes=%d (expect 2 or 4)\n",
-            element_size_bytes);
+            "element_size_bytes=%d gate_element_size_bytes=%d (expect 2 or "
+            "4)\n",
+            element_size_bytes, gate_element_size_bytes);
     return -1;
   }
+  auto dispatch = [&](auto elemTag, auto gateTag) {
+    using T = decltype(elemTag);
+    using G = decltype(gateTag);
+    return dispatchHeadSize<T, G>(s, head_size_qk, qkv,
+                                  static_cast<const G *>(decay),
+                                  static_cast<const G *>(beta), cu,
+                                  initial_state, a_log, dt_bias, output,
+                                  final_state, tokens, B, L, Hqk, Hv, Dv, scale);
+  };
+  hipError_t err;
+  if (element_size_bytes == 2)
+    err = gate_element_size_bytes == 2 ? dispatch(__half(), __half())
+                                       : dispatch(__half(), 0.0f);
+  else
+    err = gate_element_size_bytes == 2 ? dispatch(0.0f, __half())
+                                       : dispatch(0.0f, 0.0f);
   if (err != hipSuccess) {
     fprintf(stderr, "[custom_kernels] hip_gated_delta_net: launch failed (%s)\n",
             hipGetErrorString(err));
