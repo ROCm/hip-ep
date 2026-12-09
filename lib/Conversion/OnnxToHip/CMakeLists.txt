@@ -53,6 +53,7 @@ add_library(OnnxToHip STATIC
   GatherShapeFold.cpp
   TransposeMatMulFold.cpp
   SkipNormCastFold.cpp
+  RoundedRmsNormFusion.cpp
   ReshapeShapeFold.cpp
   PadShapeFold.cpp
   SliceShapeFold.cpp

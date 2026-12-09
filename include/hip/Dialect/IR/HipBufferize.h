@@ -115,6 +115,8 @@ registerHipBufferizableOpInterfaceModels(DialectRegistry &registry) {
     MatmulOp::attachInterface<HipDstBufferizableModel<MatmulOp>>(*ctx);
     RocMlirOp::attachInterface<HipDstBufferizableModel<RocMlirOp>>(*ctx);
     RmsNormOp::attachInterface<HipDstBufferizableModel<RmsNormOp>>(*ctx);
+    RoundedRmsNormOp::attachInterface<
+        HipDstBufferizableModel<RoundedRmsNormOp>>(*ctx);
     SkipRmsNormOp::attachInterface<HipDstBufferizableModel<SkipRmsNormOp>>(
         *ctx);
     SkipLayerNormOp::attachInterface<HipDstBufferizableModel<SkipLayerNormOp>>(

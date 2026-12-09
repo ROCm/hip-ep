@@ -130,6 +130,34 @@ __global__ void hip_rms_norm_kernel(const T *__restrict__ input,
   }
 }
 
+// One logical wave per 64-element row on both wave32 and wave64. Pairing
+// columns l and l+32 reproduces the first stride of reduce_mean_f32_kernel;
+// five shuffles reproduce the rest. Scalar half accesses stay coalesced and
+// need no extra alignment (including at an odd half offset in a subview).
+constexpr int kRoundedRmsLanes = 32;
+constexpr int kRoundedRmsRows = kRmsNormBlockSize / kRoundedRmsLanes;
+
+__global__ __launch_bounds__(kRmsNormBlockSize) void hip_rounded_rms_norm_kernel(
+    const __half *__restrict__ input, const __half *__restrict__ gain,
+    __half *__restrict__ output, int64_t rows, float epsilon) {
+  const int lane = threadIdx.x % kRoundedRmsLanes;
+  const int64_t row = static_cast<int64_t>(blockIdx.x) * kRoundedRmsRows +
+                      threadIdx.x / kRoundedRmsLanes;
+  if (row >= rows)
+    return;
+  const int64_t i = row * 64 + lane;
+  const float a = __half2float(input[i]), b = __half2float(input[i + 32]);
+  // The squares of finite FP16 values are exactly representable in FP32.
+  float sum = a * a + b * b;
+#pragma unroll
+  for (int d = 16; d > 0; d >>= 1)
+    sum += __shfl_down(sum, d, kRoundedRmsLanes);
+  sum = __shfl(sum, 0, kRoundedRmsLanes);
+  const float rms = sqrtf(sum * (1.0f / 64) + epsilon);
+  output[i] = __hmul(__float2half_rn(a / rms), gain[lane]);
+  output[i + 32] = __hmul(__float2half_rn(b / rms), gain[lane + 32]);
+}
+
 // One logical wave per narrow row, eight rows per block. The shuffle tree
 // reproduces the original 256-thread VEC2 reduction: unused lanes contributed
 // zero, then offsets64/32 (width256) or32 (width128) joined each lane's pairs.
@@ -403,6 +431,26 @@ static bool rms_narrow_enabled() {
     cached_device = device;
   }
   return supported;
+}
+
+extern "C" int hip_rounded_rms_norm(void *stream, const void *input,
+                                    const void *gain, void *output,
+                                    int64_t rows, float epsilon) {
+  if (rows == 0)
+    return 0;
+  if (rows < 0 || !input || !gain || !output)
+    return -1;
+  const int64_t blocks = 1 + (rows - 1) / kRoundedRmsRows;
+  if (blocks > 0x7fffffff)
+    return -1;
+  (void)hipGetLastError();
+  hipLaunchKernelGGL(hip_rounded_rms_norm_kernel,
+                     dim3(static_cast<unsigned>(blocks)), dim3(kRmsNormBlockSize),
+                     0, static_cast<hipStream_t>(stream),
+                     static_cast<const __half *>(input),
+                     static_cast<const __half *>(gain),
+                     static_cast<__half *>(output), rows, epsilon);
+  return static_cast<int>(hipGetLastError());
 }
 
 extern "C" int hip_rms_norm(void *stream, const void *input, const void *scale,
