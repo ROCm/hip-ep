@@ -22,12 +22,31 @@ bool hipdnn_ep_read_past_sequence_length(RuntimeState *state, void *stream,
     return true;
   }
   int32_t value = 0;
-  auto s = static_cast<hipStream_t>(stream);
-  if (hipMemcpyAsync(&value, ptr, sizeof(value), hipMemcpyDeviceToHost, s) !=
-          hipSuccess ||
-      hipStreamSynchronize(s) != hipSuccess) {
-    return false;
+  if (state->sai_past_len_prefetched &&
+      state->sai_past_len_prefetch_ptr == ptr) {
+    if (hipEventSynchronize(state->sai_past_len_event) != hipSuccess) {
+      return false;
+    }
+    value = *state->sai_past_len_host;
+  } else {
+    auto s = static_cast<hipStream_t>(stream);
+    if (hipMemcpyAsync(&value, ptr, sizeof(value), hipMemcpyDeviceToHost, s) !=
+            hipSuccess ||
+        hipStreamSynchronize(s) != hipSuccess) {
+      return false;
+    }
+    if (!state->sai_past_len_host &&
+        hipHostMalloc(reinterpret_cast<void **>(&state->sai_past_len_host),
+                      sizeof(int32_t), hipHostMallocDefault) != hipSuccess) {
+      state->sai_past_len_host = nullptr;
+    }
+    if (!state->sai_past_len_event &&
+        hipEventCreateWithFlags(&state->sai_past_len_event,
+                                hipEventDisableTiming) != hipSuccess) {
+      state->sai_past_len_event = nullptr;
+    }
   }
+  state->sai_past_len_prefetch_ptr = ptr;
   state->sai_past_len_cached_val = value;
   state->sai_past_len_cached_ptr = ptr;
   state->sai_past_len_cached_valid = true;
