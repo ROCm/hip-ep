@@ -202,6 +202,13 @@ struct RuntimeState {
   void *matmul_dp4a_scratch;
   size_t matmul_dp4a_scratch_size;
 
+  // Per-session scratch for hip.matmul_nbits_group's multi-row path: holds the
+  // up projection that the SiLU epilogue combines with the gate. Same policy as
+  // matmul_dp4a_scratch. Kept apart from it because the per-segment matmuls
+  // that fill it use matmul_dp4a_scratch themselves.
+  void *matmul_group_scratch;
+  size_t matmul_group_scratch_size;
+
   // Per-session scratch for the linear-attention chunk-parallel gated_delta
   // prefill (hip_linear_attention_prefill_chunked). One contiguous device
   // buffer holding the per-(head,chunk) Uloc/W/rlast/alast tiles and the
@@ -216,6 +223,13 @@ struct RuntimeState {
   // released on teardown.
   void *la_scratch;
   size_t la_scratch_size;
+
+  // Per-session scratch for hip_paged_attention: int32 metadata staging plus
+  // the key-range slice partials of the attention kernels. Same grow-on-demand
+  // / never-shrink policy as la_scratch; freed in hipdnn_ep_state_cleanup. One
+  // buffer serves every attention layer because the HIP stream is serialised.
+  void *paged_attention_scratch;
+  size_t paged_attention_scratch_size;
 
   // NOTE: the GQA GEMM descriptor cache (GqaGemmCache) formerly lived here as
   // gqa_gemm_cache. It is now per-op-instance: each gqa instance owns one in

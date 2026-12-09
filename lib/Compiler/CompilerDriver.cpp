@@ -43,6 +43,7 @@
 #include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/Support/FileSystem.h"
+#include "llvm/Support/Format.h"
 #include "llvm/Support/JSON.h"
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/Path.h"
@@ -120,6 +121,71 @@ void dumpPreFusionIR(mlir::ModuleOp module,
      << " int4-weights=" << (fuseOpts.int4Weights ? "true" : "false") << "\n";
   module->print(os);
 }
+
+// What HIPDNN_EP_ROCMLIR_DUMP_IR asks for in one compile. The value is the
+// stage to dump, `hip` or `tosa` (case-insensitive); they are the provider's
+// counterparts of hip-rocmlir-compiler's --dump-hip and --dump-tosa. The file
+// is written to the current working directory as hip.<N>.mlir or
+// tosa.<N>.mlir.
+//
+// ORT can invoke the compiler more than once per session, and a single sink
+// would be overwritten by each call, so every compile that asks for a dump
+// takes a process-wide sequence number: hip.0.mlir, hip.1.mlir, ...
+struct RocMlirDump {
+  enum class Kind { None, Hip, Tosa };
+  Kind kind = Kind::None;
+  std::string path;
+};
+
+RocMlirDump rocMlirDumpFromEnv() {
+  RocMlirDump dump;
+  std::string value = hip_get_env("HIPDNN_EP_ROCMLIR_DUMP_IR");
+  if (value.empty())
+    return dump;
+  std::string lower = llvm::StringRef(value).lower();
+  if (lower == "hip")
+    dump.kind = RocMlirDump::Kind::Hip;
+  else if (lower == "tosa")
+    dump.kind = RocMlirDump::Kind::Tosa;
+  else {
+    llvm::errs() << "[CompilerDriver] ignoring HIPDNN_EP_ROCMLIR_DUMP_IR='"
+                 << value << "': expected 'hip' or 'tosa'\n";
+    return dump;
+  }
+  static std::atomic<unsigned> sDumpSeq{0};
+  dump.path = (llvm::Twine(lower) + "." +
+               std::to_string(sDumpSeq.fetch_add(1)) + ".mlir")
+                  .str();
+  return dump;
+}
+
+// Write a module as MLIR text. These dumps are diagnostics, so a failure is
+// reported and the compile goes on, as in hip-rocmlir-compiler.
+void dumpModuleText(mlir::ModuleOp module, llvm::StringRef label,
+                    llvm::StringRef path) {
+  llvm::StringRef parent = llvm::sys::path::parent_path(path);
+  if (!parent.empty())
+    llvm::sys::fs::create_directories(parent);
+  std::error_code ec;
+  llvm::raw_fd_ostream os(path, ec);
+  if (ec) {
+    llvm::errs() << "[CompilerDriver] cannot open '" << path << "' to dump "
+                 << label << " MLIR: " << ec.message() << "\n";
+    return;
+  }
+  module->print(os);
+  os << "\n";
+  // A full disk shows up only when the stream is flushed.
+  os.flush();
+  if (os.has_error()) {
+    llvm::errs() << "[CompilerDriver] failed writing " << label << " MLIR to "
+                 << path << ": " << os.error().message() << "\n";
+    os.clear_error();
+    return;
+  }
+  llvm::errs() << "[CompilerDriver] wrote " << label << " MLIR to " << path
+               << "\n";
+}
 #endif
 
 OnnxDialectKind onnxDialectKind() {
@@ -128,7 +194,7 @@ OnnxDialectKind onnxDialectKind() {
 }
 } // namespace
 
-std::string rocMlirArtifactTarget() {
+std::string rocMlirArtifactTargetFor(int64_t (*numCU)()) {
 #ifdef ENABLE_ROCMLIRTRITON
   // Mirror the dispatch order in compileImpl: HIPDNN_EP_PIPELINE and
   // HIPDNN_EP_HIPSR take precedence, so the rocMLIR arm (and its HSACO) is
@@ -143,8 +209,18 @@ std::string rocMlirArtifactTarget() {
     // built with another space must not be reused: the cache is keyed on the
     // graph alone.
     mlir::hip::AutotuneSpace space;
-    if (!target.empty() && mlir::hip::rocMlirAutotuneFromEnv(space))
+    const bool autotune =
+        !target.empty() && mlir::hip::rocMlirAutotuneFromEnv(space);
+    if (autotune)
       target += std::string("+autotune=") + mlir::hip::autotuneSpaceName(space);
+    // rock.num_cu changes tile grouping and which split-K variants exist, and
+    // split-K variants enter only the full and exhaustive spaces, so an
+    // artifact tuned for another CU count or split-K setting is not reused.
+    if (int64_t cu = target.empty() ? 0 : numCU(); cu > 0)
+      target += "+cu=" + std::to_string(cu);
+    if (autotune && space != mlir::hip::AutotuneSpace::Quick &&
+        mlir::hip::rocMlirSplitKTuningEnabled())
+      target += "+splitk";
     // The same holds for the kernel plan: without standalone elementwise
     // kernels the leftover modules run as HIP ops, a different artifact.
     if (!target.empty() &&
@@ -152,8 +228,18 @@ std::string rocMlirArtifactTarget() {
       target += "+no-standalone-ew";
     return target;
   }
+#else
+  (void)numCU;
 #endif
   return "";
+}
+
+std::string rocMlirArtifactTarget() {
+#ifdef ENABLE_ROCMLIRTRITON
+  return rocMlirArtifactTargetFor(&mlir::hip::resolveRocMlirNumCU);
+#else
+  return rocMlirArtifactTargetFor(nullptr);
+#endif
 }
 
 bool CompilerDriver::compile(llvm::StringRef input_mlir,
@@ -451,6 +537,9 @@ bool CompilerDriver::runMLIRPasses(
     // in that dump.
     mlir::hip::registerRocMlirDialects(*module.getContext());
 
+    // HIPDNN_EP_ROCMLIR_DUMP_IR=hip|tosa: see RocMlirDump.
+    const RocMlirDump dump = rocMlirDumpFromEnv();
+
     {
       mlir::PassManager headPm(module.getContext());
       // Same handle plumbing as the default arm below. rocMLIR only claims
@@ -500,10 +589,28 @@ bool CompilerDriver::runMLIRPasses(
         error_message = "rocMLIR fusion passes failed";
         return false;
       }
+      // HIPDNN_EP_ROCMLIR_DUMP_IR=hip: the hip MLIR after the ONNX->HIP head
+      // and the rocMLIR fusion, as --dump-hip writes it.
+      if (dump.kind == RocMlirDump::Kind::Hip)
+        dumpModuleText(module, "hip", dump.path);
+      // HIPDNN_EP_ROCMLIR_DUMP_IR=tosa: the hip->tosa conversion of the whole
+      // module, as --dump-tosa writes it. It clones the entire model, which
+      // the compile path below never does, so it is debug-only cost.
+      if (dump.kind == RocMlirDump::Kind::Tosa) {
+        mlir::OwningOpRef<mlir::ModuleOp> tosaModule =
+            mlir::hip::buildRocMlirTosaClone(module);
+        if (tosaModule)
+          dumpModuleText(*tosaModule, "tosa", dump.path);
+        else
+          llvm::errs() << "[CompilerDriver] hip->tosa conversion failed; no "
+                          "TOSA dump written to "
+                       << dump.path << "\n";
+      }
     }
 
     mlir::hip::RocMlirEmbedOptions embedOpts;
     embedOpts.arch = mlir::hip::resolveRocMlirArch();
+    embedOpts.numCU = mlir::hip::resolveRocMlirNumCU();
     if (hip_env_is_on("HIPDNN_EP_ROCMLIR_VERBOSE")) {
       embedOpts.log = &llvm::errs();
       embedOpts.logPrefix = "[CompilerDriver/rocmlir]";
@@ -533,14 +640,32 @@ bool CompilerDriver::runMLIRPasses(
     // function_refs into it.
     std::optional<mlir::hip::RocMlirAutotuner> autotuner;
     mlir::hip::AutotuneSpace autotuneSpace;
+    const std::string problemCacheRw =
+        hip_get_env("HIPDNN_EP_ROCMLIR_PROBLEM_CACHE_RW");
+    bool updateProblemCache = !problemCacheRw.empty();
     if (mlir::hip::rocMlirAutotuneFromEnv(autotuneSpace)) {
       mlir::hip::AutotuneOptions autotuneOpts;
       autotuneOpts.space = autotuneSpace;
       mlir::hip::rocMlirAutotuneBenchmarkFromEnv(autotuneOpts.benchmark);
+      // HIPDNN_EP_ROCMLIR_NEAREST_CONFIG: borrow a neighbour's tile on a
+      // problem-cache miss. Off unless set, so a table answers only for the
+      // exact problems it holds.
+      autotuneOpts.nearestConfig = mlir::hip::rocMlirNearestConfigFromEnv();
       autotuneOpts.log = embedOpts.log;
       autotuneOpts.logPrefix = "[CompilerDriver/rocmlir-autotune]";
-      // problemCachePath stays empty here. The shipped LUT is skipped only
-      // when HIPDNN_EP_ROCMLIR_AUTOTUNE is set explicitly.
+      // HIPDNN_EP_ROCMLIR_VERBOSE also turns on the per-candidate lines, one
+      // per config per kernel, which hip-rocmlir-compiler --verbose prints.
+      autotuneOpts.verbose = embedOpts.log != nullptr;
+      // HIPDNN_EP_ROCMLIR_PROBLEM_CACHE_RW=<file.json>: the provider's
+      // counterpart of hip-rocmlir-compiler --enable-problem-cache-rw. The
+      // file is read as the external problem cache, and this compile's
+      // benchmarked winners are merged back into it once the kernels are
+      // embedded. Without it problemCachePath stays empty, and the shipped
+      // LUT is skipped only when HIPDNN_EP_ROCMLIR_AUTOTUNE is set explicitly.
+      if (!problemCacheRw.empty()) {
+        autotuneOpts.problemCachePath = problemCacheRw;
+        autotuneOpts.problemCacheRewrite = true;
+      }
       autotuneOpts.tuningTypeProvided =
           !hip_get_env("HIPDNN_EP_ROCMLIR_AUTOTUNE").empty();
       autotuner.emplace(embedOpts.arch, autotuneOpts);
@@ -557,14 +682,52 @@ bool CompilerDriver::runMLIRPasses(
                         "default perfConfig";
         return false;
       }
+      // Before the compile, so a file the rewrite would refuse is found now.
+      // As with every update failure here, it does not fail the compile: the
+      // file is not used and not updated.
+      std::string cacheError;
+      if (!problemCacheRw.empty() &&
+          !autotuner->checkProblemCacheFile(cacheError)) {
+        llvm::errs() << "[CompilerDriver] HIPDNN_EP_ROCMLIR_PROBLEM_CACHE_RW "
+                        "ignored, not read or updated: "
+                     << cacheError << "\n";
+        updateProblemCache = false;
+      }
       autotuner->installInto(embedOpts);
     }
+    if (!autotuner && !problemCacheRw.empty())
+      llvm::errs() << "[CompilerDriver] HIPDNN_EP_ROCMLIR_PROBLEM_CACHE_RW "
+                      "ignored: rocMLIR autotune is off, so "
+                   << problemCacheRw << " is not read or updated\n";
 
-    if (mlir::failed(
-            mlir::hip::compileAndEmbedRocMlirKernels(module, embedOpts))) {
+    const bool embedOk =
+        mlir::hip::compileAndEmbedRocMlirKernels(module, embedOpts).succeeded();
+    // HIPDNN_EP_ROCMLIR_VERBOSE: where the autotune time went, as
+    // hip-rocmlir-compiler prints it at exit. Printed whether or not the embed
+    // succeeded, since a slow failed compile is the one most worth reading.
+    // Only the two times the autotuner measures are printed; the HIP-to-LLVM
+    // lowering runs later in the tail and is not timed here.
+    if (autotuner && embedOpts.log) {
+      const mlir::hip::AutotunePhaseTimes &times = autotuner->phaseTimes();
+      *embedOpts.log << "[CompilerDriver/rocmlir-autotune] perfConfig compile "
+                        "wall: "
+                     << llvm::format("%.1f", times.perfConfigCompileMs)
+                     << " ms, benchmark: "
+                     << llvm::format("%.1f", times.benchmarkMs) << " ms\n";
+    }
+    if (!embedOk) {
       error_message = "rocMLIR kernel compilation failed";
       return false;
     }
+
+    // HIPDNN_EP_ROCMLIR_PROBLEM_CACHE_RW=<file.json>: merge the winners this
+    // compile benchmarked into the file, after a successful embed so a failed
+    // compile adds nothing. The file is one table across compiles, so unlike
+    // the dumps it is not numbered. A failure to update it is reported and
+    // does not fail the compile, as with the dumps.
+    if (autotuner && updateProblemCache && !autotuner->updateProblemCacheFile())
+      llvm::errs() << "[CompilerDriver] failed to update problem cache "
+                   << problemCacheRw << "\n";
 
     mlir::hip::OnnxToHipPipelineOptions tailOpts;
     tailOpts.externalizeMinNumElements =
@@ -577,6 +740,27 @@ bool CompilerDriver::runMLIRPasses(
     mlir::hip::buildHipToLLVMPipeline(pm, rocMlirLlvmOpts);
 
     COMPILER_DEBUG_LOG("[CompilerDriver] HIPDNN_EP_ROCMLIR set\n");
+#endif
+#ifdef HIPDNN_EP_BUILD_GGML
+  } else if (module->hasAttr("ggml.schema")) {
+    // A ggml graph (a ggml backend's split): the ggml-to-hip pipeline, for
+    // the graphs of the schema the frontend emits.
+    constexpr llvm::StringLiteral ggmlSchema = "hip-ggml-graph-v1";
+    auto schema = module->getAttrOfType<mlir::StringAttr>("ggml.schema");
+    if (!schema || schema.getValue() != ggmlSchema) {
+      error_message = "the ggml-to-hip pipeline requires ggml.schema = \"" +
+                      ggmlSchema.str() + "\"";
+      return false;
+    }
+    mlir::hip::OnnxToHipPipelineOptions ggmlOpts;
+    ggmlOpts.externalizeMinNumElements =
+        mlir::hip::kDefaultExternalizeMinNumElements;
+    ggmlOpts.skipConstantData = options.skip_constant_data;
+    mlir::hip::buildGgmlToHipPipeline(pm, ggmlOpts, fileSystem_);
+
+    mlir::hip::HipToLLVMPipelineOptions hipToLlvmOpts;
+    hipToLlvmOpts.constantsFile = options.constants_file;
+    mlir::hip::buildHipToLLVMPipeline(pm, hipToLlvmOpts);
 #endif
   } else {
     mlir::hip::OnnxToHipPipelineOptions onnxToHipOpts;

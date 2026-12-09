@@ -117,6 +117,8 @@ registerHipBufferizableOpInterfaceModels(DialectRegistry &registry) {
     RmsNormOp::attachInterface<HipDstBufferizableModel<RmsNormOp>>(*ctx);
     SkipRmsNormOp::attachInterface<HipDstBufferizableModel<SkipRmsNormOp>>(
         *ctx);
+    SkipLayerNormOp::attachInterface<HipDstBufferizableModel<SkipLayerNormOp>>(
+        *ctx);
     RopeOp::attachInterface<HipDstBufferizableModel<RopeOp>>(*ctx);
     MRotaryEmbeddingOp::attachInterface<
         HipDstBufferizableModel<MRotaryEmbeddingOp>>(*ctx);
@@ -126,6 +128,8 @@ registerHipBufferizableOpInterfaceModels(DialectRegistry &registry) {
     MiopenSoftmaxOp::attachInterface<HipDstBufferizableModel<MiopenSoftmaxOp>>(
         *ctx);
     TransposeOp::attachInterface<HipDstBufferizableModel<TransposeOp>>(*ctx);
+    ReverseOp::attachInterface<HipDstBufferizableModel<ReverseOp>>(*ctx);
+    ConcatOp::attachInterface<HipDstBufferizableModel<ConcatOp>>(*ctx);
     GatherOp::attachInterface<HipDstBufferizableModel<GatherOp>>(*ctx);
     GatherElementsOp::attachInterface<
         HipDstBufferizableModel<GatherElementsOp>>(*ctx);
@@ -138,6 +142,8 @@ registerHipBufferizableOpInterfaceModels(DialectRegistry &registry) {
     RangeOp::attachInterface<HipDstBufferizableModel<RangeOp>>(*ctx);
     SiluOp::attachInterface<HipDstBufferizableModel<SiluOp>>(*ctx);
     GqaOp::attachInterface<HipDstBufferizableModel<GqaOp>>(*ctx);
+    PagedAttentionOp::attachInterface<
+        HipDstBufferizableModel<PagedAttentionOp>>(*ctx);
     CastOp::attachInterface<HipDstBufferizableModel<CastOp>>(*ctx);
     SigmoidOp::attachInterface<HipDstBufferizableModel<SigmoidOp>>(*ctx);
     TanhOp::attachInterface<HipDstBufferizableModel<TanhOp>>(*ctx);
@@ -154,6 +160,24 @@ registerHipBufferizableOpInterfaceModels(DialectRegistry &registry) {
     SwigluOp::attachInterface<HipDstBufferizableModel<SwigluOp>>(*ctx);
     ScaledMaskedSoftmaxOp::attachInterface<
         HipDstBufferizableModel<ScaledMaskedSoftmaxOp>>(*ctx);
+    QuantizeQ8_1Op::attachInterface<HipDstBufferizableModel<QuantizeQ8_1Op>>(
+        *ctx);
+    SkipRmsNormQ8_1Op::attachInterface<
+        HipDstBufferizableModel<SkipRmsNormQ8_1Op>>(*ctx);
+    KQuantMatmulOp::attachInterface<HipDstBufferizableModel<KQuantMatmulOp>>(
+        *ctx);
+    KQuantMatmulQ8_1Op::attachInterface<
+        HipDstBufferizableModel<KQuantMatmulQ8_1Op>>(*ctx);
+    KQuantSwigluQ8_1Op::attachInterface<
+        HipDstBufferizableModel<KQuantSwigluQ8_1Op>>(*ctx);
+    KQuantMulMatIdQ8_1Op::attachInterface<
+        HipDstBufferizableModel<KQuantMulMatIdQ8_1Op>>(*ctx);
+    KQuantMulMatIdSwigluQ8_1Op::attachInterface<
+        HipDstBufferizableModel<KQuantMulMatIdSwigluQ8_1Op>>(*ctx);
+    KQuantMulMatIdWeightedSumQ8_1Op::attachInterface<
+        HipDstBufferizableModel<KQuantMulMatIdWeightedSumQ8_1Op>>(*ctx);
+    TokenMajorGqaOp::attachInterface<HipDstBufferizableModel<TokenMajorGqaOp>>(
+        *ctx);
     ResizeOp::attachInterface<HipDstBufferizableModel<ResizeOp>>(*ctx);
     GridSampleOp::attachInterface<HipDstBufferizableModel<GridSampleOp>>(*ctx);
     RoiAlignOp::attachInterface<HipDstBufferizableModel<RoiAlignOp>>(*ctx);
@@ -171,6 +195,8 @@ registerHipBufferizableOpInterfaceModels(DialectRegistry &registry) {
         *ctx);
     DequantBnb4Op::attachInterface<HipDstBufferizableModel<DequantBnb4Op>>(
         *ctx);
+    MatMulNBitsGroupOp::attachInterface<
+        HipDstBufferizableModel<MatMulNBitsGroupOp>>(*ctx);
     QMoEOp::attachInterface<HipDstBufferizableModel<QMoEOp>>(*ctx);
     QMoEAmdOp::attachInterface<HipDstBufferizableModel<QMoEAmdOp>>(*ctx);
     GatherBlockQuantizedOp::attachInterface<
@@ -181,6 +207,8 @@ registerHipBufferizableOpInterfaceModels(DialectRegistry &registry) {
         HipDstBufferizableModel<DequantizeLinearOp>>(*ctx);
     CausalConvWithStateOp::attachInterface<
         HipDstBufferizableModel<CausalConvWithStateOp>>(*ctx);
+    VarlenCausalConvWithStateOp::attachInterface<
+        HipDstBufferizableModel<VarlenCausalConvWithStateOp>>(*ctx);
     NGramHashMappingOp::attachInterface<
         HipDstBufferizableModel<NGramHashMappingOp>>(*ctx);
     HipDNNGraphOp::attachInterface<HipDstBufferizableModel<HipDNNGraphOp>>(
@@ -239,6 +267,8 @@ registerHipBufferizableOpInterfaceModels(DialectRegistry &registry) {
     ModOp::attachInterface<HipDstBufferizableModel<ModOp>>(*ctx);
     SliceOp::attachInterface<HipDstBufferizableModel<SliceOp>>(*ctx);
     ScatterNDOp::attachInterface<HipDstBufferizableModel<ScatterNDOp>>(*ctx);
+    TensorScatterOp::attachInterface<HipDstBufferizableModel<TensorScatterOp>>(
+        *ctx);
     MultiHeadAttentionOp::attachInterface<
         HipDstBufferizableModel<MultiHeadAttentionOp>>(*ctx);
     NonZeroOp::attachInterface<HipDstBufferizableModel<NonZeroOp>>(*ctx);
