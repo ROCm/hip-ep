@@ -538,6 +538,34 @@ def DecomposeConvTransposePass
   ];
 }
 
+def RecognizeNearestUpsamplePass
+    : Pass<"hip-recognize-nearest-upsample", "mlir::func::FuncOp"> {
+  let summary = "Replace a nearest upsample written as reshapes, broadcasts "
+                "and transposes by one hip.resize";
+  let description = [{
+    Exporters write an integer nearest-neighbour upsample as a chain of
+    reshapes, broadcasts (ONNX Tile or Expand, both hip.expand) and
+    transposes. Every result element of such a chain is a copy of one input
+    element. The pass takes each chain of static tensor.expand_shape,
+    tensor.collapse_shape, hip.transpose and hip.expand ops in which every op
+    is the only reader of the one before, follows which input element each
+    result element copies, and replaces the longest run of the chain that
+    copies what a nearest upsample reads, result element (n, c, i, j) from
+    input element (n, c, i / fi, j / fj), by
+
+      hip.resize {mode = nearest, coord_transform = asymmetric,
+                  nearest_mode = floor}
+
+    The run must contain a broadcast, keep the first two axes, scale each of
+    the other one to three axes by an integer factor, and have one of the
+    float types hip.resize takes. The chain is recognized by what it
+    computes, not by its shape, so the order and the number of its ops do
+    not matter. Tensors of more than 2^24 elements are left alone, since the
+    chain is followed element by element at compile time.
+  }];
+  let dependentDialects = ["mlir::tensor::TensorDialect"];
+}
+
 def WinogradConvPass : Pass<"hip-winograd-conv", "mlir::func::FuncOp"> {
   let summary = "Run eligible fp16 3x3 convs as fused Winograd F(2x2, 3x3) kernels";
   let description = [{
