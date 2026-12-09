@@ -256,7 +256,8 @@ extern "C" int hipdnn_ep_roctx_range_push(const char *name);
 extern "C" void hipdnn_ep_roctx_range_pop(void);
 extern "C" int hipdnn_ep_roctx_enabled(void);
 extern "C" void hipdnn_ep_roctx_mark(const char *name);
-extern "C" void hipdnn_ep_residency_budget_init(size_t budget_bytes);
+extern "C" void hipdnn_ep_residency_budget_init(size_t budget_bytes,
+                                                int is_default);
 extern "C" int hipdnn_ep_residency_budget_reserve(size_t bytes);
 extern "C" void hipdnn_ep_residency_budget_release(size_t bytes);
 extern "C" void hipdnn_ep_residency_budget_stats(size_t *budget,

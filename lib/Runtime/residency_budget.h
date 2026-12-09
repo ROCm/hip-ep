@@ -24,10 +24,12 @@ extern "C" {
 #endif
 
 // Set the process budget in bytes. 0 means "accounting only, never reject",
-// which is the default when no budget is configured. The first call wins: a
-// later call with a different value keeps the first and warns, because two
-// sessions of one process sharing a device must agree on one number.
-void hipdnn_ep_residency_budget_init(size_t budget_bytes);
+// which is also the state before the first call. The first call wins: a later
+// explicit value that differs keeps the first and warns, because two sessions
+// of one process sharing a device must agree on one number. A later call with
+// `is_default` non-zero is ignored silently: a default derived from free device
+// memory shrinks as earlier sessions allocate.
+void hipdnn_ep_residency_budget_init(size_t budget_bytes, int is_default);
 
 // Charge `bytes` against the budget. Returns 0 when the charge was taken and
 // non-zero when it would exceed the budget (nothing is charged in that case).
