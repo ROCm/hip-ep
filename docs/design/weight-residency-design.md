@@ -487,7 +487,7 @@ Each step can merge on its own.
 |------|--------|--------|
 | 1 | Log device memory use at `inference_init` ([#1834](https://github.com/ROCm/hip-ep/pull/1834)) | Baseline for later steps |
 | 2 | Process-wide budget; existing caches reserve through it ([#1871](https://github.com/ROCm/hip-ep/pull/1871)) | Sessions and partitions stop over-committing each other |
-| 3 | Per-constant metadata in the model metadata, no behavior change | EPContext no longer fixes placement |
+| 3 | Per-constant metadata in the model metadata, no behavior change ([#1914](https://github.com/ROCm/hip-ep/pull/1914)) | EPContext no longer fixes placement |
 | 4 | Microbenchmarks on a discrete GPU and an APU: host-to-device copy, zero-copy GEMV, and device-side fill bandwidth from pinned memory; whether pinned memory counts against the shared limit; WDDM behavior when device memory is over-committed; the cost of one stream synchronization per MoE op | Decides the T1 read mode, the pinned budget, and the margin |
 | 5 | Derived weight caches keyed by constant index | Constant pointers may change without stale cache hits |
 | 6 | Residency manager behind `hipdnn_ep_constant_get`, T1 tier, expert accessor with device-side fill (absorbs #1712; zero points and biases stay in T0, so zero-point QMoE is covered) | MoE models larger than device memory run with experts in host memory |
