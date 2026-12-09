@@ -29,6 +29,24 @@ enum class ConstantMetadataSourceKind : int32_t {
   DiskFile = 4,
 };
 
+/// Same values as ConstantAccessPattern in schemas/model_metadata.fbs.
+enum class ConstantMetadataAccessPattern : int32_t {
+  Unknown = 0,
+  Dense = 1,
+  RowGather = 2,
+  ExpertIndexed = 3,
+  ControlFlow = 4,
+};
+
+/// Bits of ConstantInfo.allowed_tiers in schemas/model_metadata.fbs.
+enum ConstantMetadataTier : int32_t {
+  kConstantTierDevice = 1 << 0,
+  kConstantTierPinnedHost = 1 << 1,
+  kConstantTierFile = 1 << 2,
+  kConstantTierAll =
+      kConstantTierDevice | kConstantTierPinnedHost | kConstantTierFile,
+};
+
 #define GEN_PASS_DECL
 #include "hip/Dialect/Transforms/Passes.h.inc"
 

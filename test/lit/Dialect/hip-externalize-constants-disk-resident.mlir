@@ -4,6 +4,7 @@
 // RUN: hip-mlir-opt --hip-externalize-constants='externalize-min-num-elements=1 skip-constant-data=true' %s | FileCheck %s
 
 // CHECK: module attributes
+// CHECK-SAME: hipdnn.constant_access_patterns = array<i32: 2, 2, 1, 1, 2, 2, 1>
 // CHECK-SAME: hipdnn.constant_offsets = array<i64: 0, 0, 2819260416, 6845792256, 0, 10872324096, 11878957056>
 // CHECK-SAME: hipdnn.constant_source_kinds = array<i32: 4, 2, 2, 2, 4, 2, 2>
 // CHECK-DAG: memref.global "private" @hip_ext_constant_ple_0 {{.*}}hip.external_data = {disk_resident, index = 0 : i64
