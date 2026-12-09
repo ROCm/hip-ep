@@ -139,6 +139,10 @@ struct Npu {
   std::unordered_map<std::uint64_t, Stage> weights; // Bptr ^ slice
   std::unordered_map<int, Stage> w_scratch; // uncached (shape,slice,par)
   std::size_t weight_bytes = 0;
+  // All cached weight packs and their SDMA copies use pack_s in FIFO order.
+  // Only the XRT mappings survive per weight; the device workspace is shared.
+  void *weight_pack_dev = nullptr;
+  std::size_t weight_pack_bytes = 0;
   hipStream_t pack_s = nullptr;
   hipStream_t decode_s = nullptr;
   hipEvent_t ev_in = nullptr;   // main-stream inputs ready
@@ -233,7 +237,7 @@ bool SyncFromNpu(Npu *n, Stage &s) {
   }
 }
 
-bool StageAlloc(Npu *n, Stage &s, std::size_t bytes) {
+bool StageAlloc(Npu *n, Stage &s, std::size_t bytes, bool device_scratch = true) {
   // xrt::bo construction throws on OOM or run/bo pool exhaustion (seen at
   // slices=12 on this 32 GB unified-memory machine): degrade, never crash.
   try {
@@ -243,11 +247,17 @@ bool StageAlloc(Npu *n, Stage &s, std::size_t bytes) {
     fprintf(stderr, "npu: stage alloc %zu B failed (%s)\n", bytes, e.what());
     return false;
   }
-  if (hipMalloc(&s.dev, bytes) != hipSuccess) {
+  if (device_scratch && hipMalloc(&s.dev, bytes) != hipSuccess) {
     s.dev = nullptr;
     return false;
   }
-  return RegisterGpu(s.ptr, bytes);
+  if (!RegisterGpu(s.ptr, bytes)) {
+    if (s.dev)
+      hipFree(s.dev);
+    s.dev = nullptr;
+    return false;
+  }
+  return true;
 }
 
 // Worker thread body (WS3): for each submitted job, wait the NPU runs,
@@ -551,6 +561,7 @@ Stage *WeightSliceFor(Npu *n, void *stream, const void *B, const void *scales,
   const std::size_t bytes = StreamBytes(kSliceCols, K);
   const std::uint64_t key = reinterpret_cast<std::uintptr_t>(B) * 31u +
                             static_cast<std::uint32_t>(slice);
+  Stage pending;
   Stage *slot = nullptr;
   if (scratch_key >= 0) {
     auto it = n->w_scratch.find(scratch_key);
@@ -573,20 +584,24 @@ Stage *WeightSliceFor(Npu *n, void *stream, const void *B, const void *scales,
     if (!pack)
       return nullptr;
     if (n->weight_bytes + bytes > kWeightCacheCap) {
-      // Budget exhausted mid-model: per-call fallback would keep paying the
-      // trailing-GEMM split for nothing, so latch the NPU off instead.
       n->disabled = true;
       fprintf(stderr,
               "npu: weight cache cap reached (%zu GB), NPU offload disabled\n",
               kWeightCacheCap >> 30);
       return nullptr;
     }
-    Stage s;
-    if (!StageAlloc(n, s, bytes))
+    if (!n->weight_pack_dev) {
+      if (hipMalloc(&n->weight_pack_dev, bytes) != hipSuccess)
+        return nullptr;
+      n->weight_pack_bytes = bytes;
+    }
+    // Cached weights are currently gate/up with one fixed K. Reject a larger
+    // request rather than resizing storage still referenced by queued copies.
+    if (bytes > n->weight_pack_bytes || !StageAlloc(n, pending, bytes, false))
       return nullptr;
-    slot = &n->weights.emplace(key, std::move(s)).first->second;
-    n->weight_bytes += bytes;
+    slot = &pending;
   }
+  void *pack_dev = scratch_key < 0 ? n->weight_pack_dev : slot->dev;
   const int ngk = K / block_size;
   const int rc = hip_npu_pack_b_q4(
       stream,
@@ -597,15 +612,32 @@ Stage *WeightSliceFor(Npu *n, void *stream, const void *B, const void *scales,
       zeros ? static_cast<const __half *>(zeros) +
                   static_cast<std::size_t>(slice) * kSliceCols * ngk
             : nullptr,
-      K, block_size, slot->dev);
-  if (rc != 0 || !CopyToBo(*slot, bytes, static_cast<hipStream_t>(stream))) {
-    if (scratch_key < 0)
-      n->weights.erase(key);
-    else
+      K, block_size, pack_dev);
+  if (rc != 0 ||
+      hipMemcpyAsync(slot->ptr, pack_dev, bytes, hipMemcpyDeviceToHost,
+                     static_cast<hipStream_t>(stream)) != hipSuccess) {
+    // The failed pack may already have queued work. Drain it before releasing
+    // its destination or letting a fallback consume the original inputs.
+    hipStreamSynchronize(static_cast<hipStream_t>(stream));
+    hipHostUnregister(slot->ptr);
+    if (scratch_key >= 0) {
+      hipFree(slot->dev);
       n->w_scratch.erase(scratch_key);
+    }
     return nullptr;
   }
-  slot->dirty = true; // memcpy fed the mapping on `stream`; sync before launch
+  slot->dirty = true;
+  if (scratch_key < 0) {
+    // Publish only after both the pack and the ordered copy were enqueued.
+    // The caller drains pack_s and syncs this BO before launching any reader.
+    slot = &n->weights.emplace(key, std::move(pending)).first->second;
+    n->weight_bytes += bytes;
+    if (std::getenv("HIPDNN_EP_NPU_MEMORY") &&
+        (n->weights.size() == 1 || n->weights.size() % 128 == 0))
+      fprintf(stderr,
+              "npu: cached weights slices=%zu xrt_bytes=%zu hip_pack_bytes=%zu\n",
+              n->weights.size(), n->weight_bytes, n->weight_pack_bytes);
+  }
   return slot;
 }
 
