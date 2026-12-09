@@ -1586,6 +1586,18 @@ static size_t arena_capacity_bytes(const RuntimeState *state) {
   return arena ? arena->blocks.size() : 0;
 }
 
+static size_t arena_direct_bytes(const RuntimeState *state) {
+  const auto *arena =
+      static_cast<const TransientArena *>(state->transient_arena);
+  size_t total = 0;
+  if (arena) {
+    for (const auto &kv : arena->direct_live) {
+      total += kv.second;
+    }
+  }
+  return total;
+}
+
 extern "C" {
 
 void hipdnn_ep_log_device_memory(RuntimeState *state) {
@@ -1603,13 +1615,18 @@ void hipdnn_ep_log_device_memory(RuntimeState *state) {
       state->workspace_size + state->qmoe_scratch_size +
       state->qmoe_amd_scratch_size + state->conv_scratch_size +
       state->qlpnormalization_scratch_size + state->qsigmoid_scratch_size +
-      state->matmul_dp4a_scratch_size + state->la_scratch_size +
+      state->matmul_dp4a_scratch_size + state->matmul_group_scratch_size +
+      state->la_scratch_size + state->paged_attention_scratch_size +
       state->gqa_fp32_adapter_scratch_size;
   const size_t disk = disk_resident_bytes(state);
   const size_t pinned_host =
       state->host_scratch_size + state->disk_gather_staging_size +
       state->qmoe_host_scratch_size + state->qmoe_amd_host_scratch_size;
-  const size_t device = constants + arena + pools + caches;
+  // With an arena, pools and caches are carved from it or tracked in
+  // direct_live; adding them again would double count.
+  const size_t device = state->transient_arena
+                            ? constants + arena + arena_direct_bytes(state)
+                            : constants + pools + caches;
 
   size_t free_bytes = 0;
   size_t total_bytes = 0;
