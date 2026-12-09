@@ -570,3 +570,35 @@ func.func @main_graph(%ctx: !hip.context, %a: tensor<4x2048xf32>,
       outs(%ae : tensor<4x32xf32>) -> tensor<4x32xf32>
   return %r : tensor<4x32xf32>
 }
+
+// -----
+
+// A transpose that feeds a slice with SSA offsets, and the slice feeds the next
+// matmul. The slice reads its offsets as kernel arguments, which the kernel
+// cannot take, so the slice stays outside. The transpose is then not the
+// kernel's input view either: the producer keeps it as its epilogue.
+
+// CHECK-LABEL: func.func @mlir_matmul_transpose_{{[0-9]+}}
+// CHECK: hip.transpose
+// CHECK-LABEL: func.func @main_graph
+// CHECK-NOT: hip.transpose
+// CHECK: tensor.extract_slice
+// CHECK: hip.rocmlir
+
+func.func @main_graph(%ctx: !hip.context, %x: tensor<4x16xf16>,
+                      %y: tensor<16x8xf16>, %a: tensor<6x4xf16>)
+    -> tensor<6x4xf16> {
+  %c0 = arith.constant 0 : index
+  %e = tensor.empty() : tensor<4x8xf16>
+  %mm = hip.matmul(%ctx) ins(%x, %y : tensor<4x16xf16>, tensor<16x8xf16>)
+      outs(%e : tensor<4x8xf16>) : tensor<4x8xf16>
+  %te = tensor.empty() : tensor<8x4xf16>
+  %t = hip.transpose(%ctx) ins(%mm : tensor<4x8xf16>)
+      outs(%te : tensor<8x4xf16>) {perm = [1, 0]} : tensor<8x4xf16>
+  %s = tensor.extract_slice %t[%c0, %c0] [4, 4] [1, 1]
+      : tensor<8x4xf16> to tensor<4x4xf16>
+  %e2 = tensor.empty() : tensor<6x4xf16>
+  %mm2 = hip.matmul(%ctx) ins(%a, %s : tensor<6x4xf16>, tensor<4x4xf16>)
+      outs(%e2 : tensor<6x4xf16>) : tensor<6x4xf16>
+  return %mm2 : tensor<6x4xf16>
+}

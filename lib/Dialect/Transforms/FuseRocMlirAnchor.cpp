@@ -1036,11 +1036,20 @@ private:
             return readers.contains(user);
           }))
         continue;
+      // absorbInputProducers takes a view only when each data input that is
+      // not an inline scalar is a static, kernel-typed tensor. A view it would
+      // refuse must not be claimed: the transpose behind it would then be left
+      // outside with no epilogue to take it. The context is not data.
+      std::optional<SmallVector<Value>> inputs = getDataInputs(view, Value());
+      if (!inputs || !llvm::all_of(*inputs, [](Value input) {
+            return isa<ContextType>(input.getType()) ||
+                   isInlineScalarConstant(input) ||
+                   (isStaticTensor(input) && isKernelIOValue(input));
+          }))
+        continue;
       inputViews.insert(view);
       readers.insert(view);
-      if (std::optional<SmallVector<Value>> inputs =
-              getDataInputs(view, Value()))
-        llvm::append_range(worklist, *inputs);
+      llvm::append_range(worklist, *inputs);
     }
   }
 
