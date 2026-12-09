@@ -28,6 +28,7 @@ add_library(HipDialectTransforms STATIC
   fusion_pattern/linear_attention_group_fold.cpp
   fusion_pattern/matmul_nbits_group.cpp
   fusion_pattern/patch_embed_conv_to_gemm.cpp
+  fusion_pattern/batch_norm_fusion.cpp
   fusion_pattern/gelu_fusion.cpp
   fusion_pattern/runtime_shape.cpp
   fusion_pattern/swiglu_fusion.cpp
@@ -40,7 +41,7 @@ add_library(HipDialectTransforms STATIC
   DecomposeMatMulNBits.cpp
   ExternalizeConstants.cpp
   FixLoopAccumulatorOffset.cpp
-  FoldBatchNorm.cpp
+  FoldIntoConv.cpp
   FoldLayerNorm.cpp
   FoldConstantExtracts.cpp
   ForwardConcatSlots.cpp

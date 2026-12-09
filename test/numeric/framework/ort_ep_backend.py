@@ -128,12 +128,28 @@ class OrtEpBackend(Backend):
             )
         return ep_device
 
-    def create_session(self, model_path: str) -> ort.InferenceSession:
-        """Session for tests that need IO binding instead of :meth:`run`."""
+    def create_session(
+        self,
+        model_path: str,
+        *,
+        graph_optimization_level: ort.GraphOptimizationLevel | None = None,
+        provider_options: dict[str, str] | None = None,
+    ) -> ort.InferenceSession:
+        """Session for tests that need more control than :meth:`run`.
+
+        ``graph_optimization_level`` overrides ORT's default, e.g.
+        ``ORT_DISABLE_ALL`` so that ORT's own fusions do not rewrite the
+        graph before the EP sees it. ``provider_options`` are added to (and
+        override) the ``--ep-option`` values. CPU fallback stays disabled.
+        """
         opts = ort.SessionOptions()
         opts.log_severity_level = 3
+        if graph_optimization_level is not None:
+            opts.graph_optimization_level = graph_optimization_level
         opts.add_session_config_entry("session.disable_cpu_ep_fallback", "1")
-        opts.add_provider_for_devices([self._ep_device], dict(self._provider_options))
+        options = dict(self._provider_options)
+        options.update(provider_options or {})
+        opts.add_provider_for_devices([self._ep_device], options)
         return ort.InferenceSession(model_path, sess_options=opts)
 
     def run(

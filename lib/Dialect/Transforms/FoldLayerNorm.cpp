@@ -31,7 +31,7 @@
 // the norm, read the sum the kernel writes. A broadcasting add, or one whose
 // dynamic extents are not proven equal, is left alone.
 //
-// The pass runs in the shared ONNX->HIP head, after hip-fold-batchnorm, so
+// The pass runs in the shared ONNX->HIP head, after hip-fold-into-conv, so
 // every frontend that lowers to these HIP ops gets the fold, and on the
 // rocMLIR path it runs before the fusion outlines the chain's elementwise
 // ops into kernels or the residual add into the producing GEMM.
