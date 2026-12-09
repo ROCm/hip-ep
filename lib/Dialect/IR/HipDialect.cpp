@@ -4727,6 +4727,30 @@ LogicalResult GqaOp::verify() {
            << ", sin_cache=" << (hasSinCache ? "present" : "absent") << ")";
   }
 
+  // cos/sin are [max_pos, rotary_dim / 2]; the rotated width cannot exceed
+  // head_dim. Checked here when the extents are static.
+  if (hasCosCache) {
+    auto cosType = dyn_cast<ShapedType>(getCosCache().getType());
+    auto sinType = dyn_cast<ShapedType>(getSinCache().getType());
+    if (cosType && sinType && cosType.hasStaticShape() &&
+        sinType.hasStaticShape() && cosType.getShape() != sinType.getShape())
+      return emitOpError("cos_cache and sin_cache shapes differ");
+    auto queryType = dyn_cast<ShapedType>(getQuery().getType());
+    int64_t heads =
+        getKey() ? getNumHeads() : getNumHeads() + 2 * getKvNumHeads();
+    if (cosType && cosType.hasRank() && cosType.getRank() >= 1 && queryType &&
+        queryType.hasRank() && queryType.getRank() == 3 && heads > 0 &&
+        !cosType.isDynamicDim(cosType.getRank() - 1) &&
+        !queryType.isDynamicDim(2)) {
+      int64_t width = cosType.getDimSize(cosType.getRank() - 1);
+      int64_t headDim = queryType.getDimSize(2) / heads;
+      if (width <= 0 || 2 * width > headDim)
+        return emitOpError("cos_cache width ")
+               << width << " gives rotary_dim " << 2 * width
+               << ", which must be in (0, head_dim = " << headDim << "]";
+    }
+  }
+
   // Verify paired optional inputs: key/value must both be present or both
   // absent
   bool hasKey = getKey() != nullptr;
@@ -5279,6 +5303,56 @@ void ScatterNDOp::getEffects(
     SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>>
         &effects) {
   emitDpsMemoryEffects(getDpsInputOperands(), getDpsInitsMutable(), effects);
+}
+
+//===----------------------------------------------------------------------===//
+// TensorScatterOp: ins(data, updates, [offsets]), outs(output)
+//===----------------------------------------------------------------------===//
+
+MutableOperandRange TensorScatterOp::getDpsInitsMutable() {
+  return getOutputMutable();
+}
+
+void TensorScatterOp::getEffects(
+    SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>>
+        &effects) {
+  emitDpsMemoryEffects(getDpsInputOperands(), getDpsInitsMutable(), effects);
+}
+
+LogicalResult TensorScatterOp::verify() {
+  auto data = cast<ShapedType>(getData().getType());
+  auto updates = cast<ShapedType>(getUpdates().getType());
+  auto out = cast<ShapedType>(getOutput().getType());
+  const int64_t rank = data.getRank();
+  const int64_t axis = getAxis();
+  if (axis < 1 || axis >= rank)
+    return emitOpError("axis must be in [1, rank)");
+  if (updates.getRank() != rank || out.getRank() != rank)
+    return emitOpError("data, updates and output must have the same rank");
+  if (data.getElementType() != updates.getElementType() ||
+      data.getElementType() != out.getElementType())
+    return emitOpError("data, updates and output must share an element type");
+  for (int64_t d = 0; d < rank; ++d) {
+    auto compatible = [&](ShapedType t) {
+      return t.isDynamicDim(d) || data.isDynamicDim(d) ||
+             t.getDimSize(d) == data.getDimSize(d);
+    };
+    if (!compatible(out) || (d != axis && !compatible(updates)))
+      return emitOpError("updates and output must match data outside axis, "
+                         "output everywhere");
+  }
+  if (!updates.isDynamicDim(axis) && !data.isDynamicDim(axis) &&
+      updates.getDimSize(axis) > data.getDimSize(axis))
+    return emitOpError("updates must have at most as many rows along axis as "
+                       "data");
+  if (Value offsets = getOffsets()) {
+    auto t = cast<ShapedType>(offsets.getType());
+    if (t.getRank() != 1 || !t.getElementType().isInteger(64) ||
+        (!t.isDynamicDim(0) && !data.isDynamicDim(0) &&
+         t.getDimSize(0) != data.getDimSize(0)))
+      return emitOpError("offsets must be [B] int64");
+  }
+  return success();
 }
 
 //===----------------------------------------------------------------------===//

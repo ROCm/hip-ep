@@ -157,6 +157,12 @@ inline constexpr const char *kWrapSkipRmsNormQ8_1 = "wrap_skip_rms_norm_q8_1";
 inline constexpr const char *kWrapKQuantMatmul = "wrap_kquant_matmul";
 inline constexpr const char *kWrapKQuantMatmulQ8_1 = "wrap_kquant_matmul_q8_1";
 inline constexpr const char *kWrapKQuantSwigluQ8_1 = "wrap_kquant_swiglu_q8_1";
+inline constexpr const char *kWrapKQuantMulMatIdQ8_1 =
+    "wrap_kquant_mul_mat_id_q8_1";
+inline constexpr const char *kWrapKQuantMulMatIdSwigluQ8_1 =
+    "wrap_kquant_mul_mat_id_swiglu_q8_1";
+inline constexpr const char *kWrapKQuantMulMatIdWeightedSumQ8_1 =
+    "wrap_kquant_mul_mat_id_weighted_sum_q8_1";
 inline constexpr const char *kWrapTokenMajorGqa = "wrap_token_major_gqa";
 inline constexpr const char *kWrapDynamicSparseAttention =
     "wrap_dynamic_sparse_attention";
@@ -208,6 +214,7 @@ inline constexpr const char *kWrapMod = "wrap_mod";
 inline constexpr const char *kWrapSlice = "wrap_slice_typed";
 inline constexpr const char *kWrapSliceStatic = "wrap_slice_static";
 inline constexpr const char *kWrapScatterND = "wrap_scatter_nd";
+inline constexpr const char *kWrapTensorScatter = "wrap_tensor_scatter";
 inline constexpr const char *kWrapNonZero = "wrap_nonzero";
 inline constexpr const char *kWrapNonMaxSuppression =
     "wrap_non_max_suppression";
@@ -251,12 +258,8 @@ inline constexpr int64_t kQMoEActivationRelu2 = 5;
 inline constexpr int64_t kQMoERoutingSoftmax = 0;
 inline constexpr int64_t kQMoERoutingSigmoidBias = 1;
 
-// Window-pool reduction mode constants (hip.pool / wrap_pool).
-// Values must match HIPDNN_EP_POOL_* in lib/Runtime/hipdnn_ep_runtime.h
-// and the `pool_mode` constants used in OnnxToHip/PoolConversion.cpp.
-inline constexpr int64_t kPoolAverage = 0;
-inline constexpr int64_t kPoolMax = 1;
-inline constexpr int64_t kPoolLp = 2;
+// The window-pool modes (hip.pool / wrap_pool), kPoolAverage, kPoolMax and
+// kPoolLp, are defined in hip/Dialect/IR/HipDialect.h.
 // Global-pool reduction mode constants.
 // Values must match HIPDNN_EP_GLOBAL_POOL_* in lib/Runtime/hipdnn_ep_runtime.h
 // and the `mode` constants used in OnnxToHip/GlobalPoolConversion.cpp.
@@ -614,6 +617,8 @@ void populateSliceLoweringPatterns(const LLVMTypeConverter &converter,
                                    RewritePatternSet &patterns);
 void populateScatterNDLoweringPatterns(const LLVMTypeConverter &converter,
                                        RewritePatternSet &patterns);
+void populateTensorScatterLoweringPatterns(const LLVMTypeConverter &converter,
+                                           RewritePatternSet &patterns);
 void populateNonZeroLoweringPatterns(const LLVMTypeConverter &converter,
                                      RewritePatternSet &patterns);
 void populateNonMaxSuppressionLoweringPatterns(
