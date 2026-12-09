@@ -53,10 +53,36 @@ is not read, so an op with one keeps its layout. One transpose of the moved
 op's result serves all of its readers. The original transpose stays for its
 other readers, and a transpose left without readers is dead code.
 
+The transpose that a move creates goes back on the worklist, so one transpose
+keeps moving down a chain of pointwise ops until it reaches an op that cannot
+be pushed through (a reader that is not pointwise, or a pointwise op with an
+operand that is not permutable), or the end of the graph. Every step moves a
+transpose strictly down, so the pass terminates.
+
+The pass moves a transpose only when a fusable pointwise op produces its input,
+possibly through `tensor.collapse_shape` or `tensor.expand_shape`. MIGraphX's
+`find_op_shape_transform_op` is gated the same way: it fires only for pointwise,
+shape transform, pointwise. A transpose that reads a function input, a slice or
+a reduction is left where it is, because the rewrite has no producer to share
+the layout with and only relocates the transpose.
+
 The pass skips a transpose whose input is an anchor or a view of one. The
 anchor planning decides those, so the epilogues and input views of anchors keep
 their current form. It runs only on static shapes, in the top-level block of
 `main_graph`.
+
+Differences from MIGraphX that are on purpose. MIGraphX also moves a transform
+up, onto the inputs of the pointwise op that produces it. This pass does not:
+a moved-up transpose lands on the producer's other operands, which can be an
+anchor result or a function input, where it cannot be absorbed and is a real
+copy, whereas in MIGraphX a transpose is a free view. In measurements that
+variant slowed models that have a transpose between elementwise kernels by up to
+about 20%, even with the pointwise-on-both-sides gate. The pass also keeps the
+original transpose when only some of its readers can move. MIGraphX's
+`is_private_chain` check guards a similar case, but declining it here removed
+the gains on the models that benefit from this pass. Likewise a constant that
+other ops also read is copied in its permuted layout, so the model carries both
+copies.
 
 The pass matters for a transpose between two pointwise ops. Inside an
 elementwise module, such a transpose has a reader in the module, so it is not

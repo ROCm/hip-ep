@@ -646,7 +646,11 @@ def PushTransposeThroughPointwisePass
     result. Every other input of P must be an inline dense float constant, a
     scalar, or a transpose with the same permutation, so that it can be
     permuted to R's layout. The original transpose stays for its other
-    readers. The pass looks only at the top-level block of main_graph, before
+    readers. The transpose that P's move creates is moved in turn, so one
+    transpose travels down a chain of pointwise ops. A transpose moves only
+    when a pointwise op, possibly behind a collapse_shape or expand_shape,
+    produces R, as in MIGraphX's find_op_shape_transform_op. The pass looks
+    only at the top-level block of main_graph, before
     the rocMLIR elementwise grouping: a transpose between two pointwise ops
     would otherwise stay inside a module as a strided access, while one at a
     module's edge can run as a HIP transpose. A transpose of an anchor result

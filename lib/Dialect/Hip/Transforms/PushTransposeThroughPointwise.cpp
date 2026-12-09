@@ -14,6 +14,11 @@
 // stays inside their elementwise module as a strided access; at the module's
 // edge, the anchor pass can peel it into a HIP transpose, and the module
 // stores its natural layout.
+//
+// The new transpose is moved in turn, so one transpose travels down a whole
+// chain of pointwise ops. Like MIGraphX's find_op_shape_transform_op, the pass
+// only fires between two pointwise ops: a pointwise op must produce the
+// transpose's input.
 
 #include "KernelOutline.h"
 #include "RocMlirFusionPredicates.h"
@@ -174,12 +179,35 @@ bool canPushThrough(Operation *user, Value transposed,
   return true;
 }
 
+// Erases `op`, its init when that is a now-unused tensor.empty, and the
+// constants that only it read. A dead constant would otherwise still be
+// externalized into the model artifact.
+void eraseWithInit(IRRewriter &rewriter, Operation *op) {
+  Value init;
+  if (auto dps = dyn_cast<DestinationStyleOpInterface>(op))
+    if (dps.getNumDpsInits() == 1)
+      init = dps.getDpsInits().front();
+  SmallVector<Operation *> constants;
+  for (Value operand : op->getOperands())
+    if (auto def = operand.getDefiningOp<ConstantOp>())
+      if (!llvm::is_contained(constants, def.getOperation()))
+        constants.push_back(def);
+  rewriter.eraseOp(op);
+  if (init && init.use_empty())
+    if (auto empty = init.getDefiningOp<tensor::EmptyOp>())
+      rewriter.eraseOp(empty);
+  for (Operation *constant : constants)
+    if (constant->use_empty())
+      rewriter.eraseOp(constant);
+}
+
 // Rewrites `user` to run on R's layout, then routes its readers through one
-// transpose of the result.
-void pushThrough(IRRewriter &rewriter, Operation *user, Value transposed,
-                 Value input, TransposeOp transpose,
-                 RankedTensorType resultType, RankedTensorType inputType,
-                 ArrayRef<int64_t> perm) {
+// transpose of the result, which it returns (null when nothing read the
+// result).
+TransposeOp pushThrough(IRRewriter &rewriter, Operation *user, Value transposed,
+                        Value input, TransposeOp transpose,
+                        RankedTensorType resultType, RankedTensorType inputType,
+                        ArrayRef<int64_t> perm) {
   // The new operands and the init are created before the moved op, so that
   // they dominate it.
   rewriter.setInsertionPoint(user);
@@ -214,6 +242,7 @@ void pushThrough(IRRewriter &rewriter, Operation *user, Value transposed,
   // All readers of the old result want the same layout, so one copy serves
   // them. Placed right after the moved op, it dominates every reader, since
   // each reader came after `user`.
+  TransposeOp result;
   if (!user->use_empty()) {
     Value movedResult = moved->getResult(0);
     rewriter.setInsertionPointAfter(moved);
@@ -225,8 +254,29 @@ void pushThrough(IRRewriter &rewriter, Operation *user, Value transposed,
     copyDps.getDpsInitsMutable()[0].set(copyInit);
     copy->getResult(0).setType(resultType);
     rewriter.replaceAllUsesWith(user->getResult(0), copy->getResult(0));
+    result = cast<TransposeOp>(copy);
   }
-  rewriter.eraseOp(user);
+  eraseWithInit(rewriter, user);
+  return result;
+}
+
+// Whether `value` is produced by a fusable pointwise op, possibly through
+// collapse/expand views. MIGraphX's find_op_shape_transform_op only fires for
+// pointwise -> shape transform -> pointwise, so a transpose that reads a
+// function input, a slice or a reduction is left where it is. The rewrite then
+// has no pointwise op to share the layout with, and only relocates the
+// transpose.
+bool hasPointwiseProducer(Value value, Block *block) {
+  while (Operation *def = value.getDefiningOp()) {
+    if (def->getBlock() != block)
+      return false;
+    if (isFusablePointwise(def))
+      return true;
+    if (!isa<tensor::CollapseShapeOp, tensor::ExpandShapeOp>(def))
+      return false;
+    value = def->getOperand(0);
+  }
+  return false;
 }
 
 struct PushTransposeThroughPointwisePass
@@ -238,30 +288,44 @@ struct PushTransposeThroughPointwisePass
       return;
     Block &block = funcOp.getBody().front();
     IRRewriter rewriter(&getContext());
-    SmallVector<TransposeOp> transposes =
+    // The worklist grows with the transposes the rewrites create, so a
+    // transpose keeps moving down a chain of pointwise ops. Only an op that has
+    // been popped is ever erased, so every entry that is still queued is live.
+    SmallVector<TransposeOp> worklist =
         llvm::to_vector(block.getOps<TransposeOp>());
-    for (TransposeOp transpose : transposes) {
+    for (size_t next = 0; next < worklist.size(); ++next) {
+      TransposeOp transpose = worklist[next];
       Value transposed = transpose->getResult(0);
+      if (transposed.use_empty()) {
+        eraseWithInit(rewriter, transpose);
+        continue;
+      }
       Value input = transpose.getInput();
       auto resultType = dyn_cast<RankedTensorType>(transposed.getType());
       auto inputType = dyn_cast<RankedTensorType>(input.getType());
       if (!resultType || !inputType || !resultType.hasStaticShape() ||
           !inputType.hasStaticShape() ||
-          inputType.getElementType() != resultType.getElementType() ||
-          readsAnchor(input))
+          inputType.getElementType() != resultType.getElementType())
+        continue;
+      if (readsAnchor(input) || !hasPointwiseProducer(input, &block))
         continue;
       SmallVector<int64_t> perm = getPermutation(transpose);
-
       // The readers are collected first, since the rewrite changes the uses.
       SmallVector<Operation *> readers;
       for (OpOperand &use : transposed.getUses())
         if (!llvm::is_contained(readers, use.getOwner()))
           readers.push_back(use.getOwner());
-      for (Operation *user : readers)
-        if (canPushThrough(user, transposed, resultType, inputType, perm,
-                           &block))
-          pushThrough(rewriter, user, transposed, input, transpose, resultType,
-                      inputType, perm);
+      for (Operation *user : readers) {
+        if (!canPushThrough(user, transposed, resultType, inputType, perm,
+                            &block))
+          continue;
+        TransposeOp copy = pushThrough(rewriter, user, transposed, input,
+                                       transpose, resultType, inputType, perm);
+        if (copy)
+          worklist.push_back(copy);
+      }
+      if (transposed.use_empty())
+        eraseWithInit(rewriter, transpose);
     }
   }
 };
