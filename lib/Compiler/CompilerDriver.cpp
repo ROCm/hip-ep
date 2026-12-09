@@ -640,6 +640,9 @@ bool CompilerDriver::runMLIRPasses(
     // function_refs into it.
     std::optional<mlir::hip::RocMlirAutotuner> autotuner;
     mlir::hip::AutotuneSpace autotuneSpace;
+    const std::string problemCacheRw =
+        hip_get_env("HIPDNN_EP_ROCMLIR_PROBLEM_CACHE_RW");
+    bool updateProblemCache = !problemCacheRw.empty();
     if (mlir::hip::rocMlirAutotuneFromEnv(autotuneSpace)) {
       mlir::hip::AutotuneOptions autotuneOpts;
       autotuneOpts.space = autotuneSpace;
@@ -649,8 +652,16 @@ bool CompilerDriver::runMLIRPasses(
       // HIPDNN_EP_ROCMLIR_VERBOSE also turns on the per-candidate lines, one
       // per config per kernel, which hip-rocmlir-compiler --verbose prints.
       autotuneOpts.verbose = embedOpts.log != nullptr;
-      // problemCachePath stays empty here. The shipped LUT is skipped only
-      // when HIPDNN_EP_ROCMLIR_AUTOTUNE is set explicitly.
+      // HIPDNN_EP_ROCMLIR_PROBLEM_CACHE_RW=<file.json>: the provider's
+      // counterpart of hip-rocmlir-compiler --enable-problem-cache-rw. The
+      // file is read as the external problem cache, and this compile's
+      // benchmarked winners are merged back into it once the kernels are
+      // embedded. Without it problemCachePath stays empty, and the shipped
+      // LUT is skipped only when HIPDNN_EP_ROCMLIR_AUTOTUNE is set explicitly.
+      if (!problemCacheRw.empty()) {
+        autotuneOpts.problemCachePath = problemCacheRw;
+        autotuneOpts.problemCacheRewrite = true;
+      }
       autotuneOpts.tuningTypeProvided =
           !hip_get_env("HIPDNN_EP_ROCMLIR_AUTOTUNE").empty();
       autotuner.emplace(embedOpts.arch, autotuneOpts);
@@ -667,8 +678,23 @@ bool CompilerDriver::runMLIRPasses(
                         "default perfConfig";
         return false;
       }
+      // Before the compile, so a file the rewrite would refuse is found now.
+      // As with every update failure here, it does not fail the compile: the
+      // file is not used and not updated.
+      std::string cacheError;
+      if (!problemCacheRw.empty() &&
+          !autotuner->checkProblemCacheFile(cacheError)) {
+        llvm::errs() << "[CompilerDriver] HIPDNN_EP_ROCMLIR_PROBLEM_CACHE_RW "
+                        "ignored, not read or updated: "
+                     << cacheError << "\n";
+        updateProblemCache = false;
+      }
       autotuner->installInto(embedOpts);
     }
+    if (!autotuner && !problemCacheRw.empty())
+      llvm::errs() << "[CompilerDriver] HIPDNN_EP_ROCMLIR_PROBLEM_CACHE_RW "
+                      "ignored: rocMLIR autotune is off, so "
+                   << problemCacheRw << " is not read or updated\n";
 
     const bool embedOk =
         mlir::hip::compileAndEmbedRocMlirKernels(module, embedOpts).succeeded();
@@ -689,6 +715,15 @@ bool CompilerDriver::runMLIRPasses(
       error_message = "rocMLIR kernel compilation failed";
       return false;
     }
+
+    // HIPDNN_EP_ROCMLIR_PROBLEM_CACHE_RW=<file.json>: merge the winners this
+    // compile benchmarked into the file, after a successful embed so a failed
+    // compile adds nothing. The file is one table across compiles, so unlike
+    // the dumps it is not numbered. A failure to update it is reported and
+    // does not fail the compile, as with the dumps.
+    if (autotuner && updateProblemCache && !autotuner->updateProblemCacheFile())
+      llvm::errs() << "[CompilerDriver] failed to update problem cache "
+                   << problemCacheRw << "\n";
 
     mlir::hip::OnnxToHipPipelineOptions tailOpts;
     tailOpts.externalizeMinNumElements =
