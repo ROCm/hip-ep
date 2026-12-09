@@ -21,7 +21,7 @@ Licensed under the MIT License.
   - [Compile Time: Describe, Do Not Place](#compile-time-describe-do-not-place)
   - [Runtime: Residency Manager](#runtime-residency-manager)
   - [Placement Policy](#placement-policy)
-  - [Dense Layer Streaming](#dense-layer-streaming)
+  - [Dense Streaming](#dense-streaming)
   - [Access Patterns](#access-patterns)
   - [Expert Accessor](#expert-accessor)
 - [Invariants](#invariants)
@@ -94,14 +94,20 @@ Properties of the current runtime that this design relies on or must change:
 - All ops of a session run on one stream and no HIP graph capture is used, so a
   copy enqueued on the stream after a kernel cannot overwrite data that kernel
   reads.
-- The order in which dense weights are read is fixed at compile time.
+- Outside `hip.loop` and `hip.if` bodies, the order in which dense weights are
+  read is fixed at compile time.
 - **Constant device pointers are assumed stable for the session.** Derived
-  weight caches are keyed by the constant's device pointer: the dequantized
-  fp16 weights and fp16 scales in `MatmulNbitsState`, and `ZpUnpackCache` used
-  by `matmul_nbits` and `qmoe`. If a streaming buffer that held one constant is
-  reused for another, such a cache returns the first constant's derived data.
-  These caches also hold device memory outside any shared budget; a
-  dequantized fp16 copy is up to four times the size of its int4 source.
+  weight caches are keyed by the constant's device pointer: the fp16 scales in
+  `MatmulNbitsState`, `ZpUnpackCache` used by `matmul_nbits` and `qmoe`, and on
+  the CDNA (wave64) prefill path the dequantized fp16 weights. If a streaming
+  buffer that held one constant is reused for another, such a cache returns the
+  first constant's derived data. These caches also hold device memory outside
+  any shared budget. On gfx11 they hold only zero points and scales and are
+  small; the CDNA dequantized fp16 copy is up to four times the size of its
+  int4 source.
+- QMoE decode reads nothing back to the host. The slot cache of
+  [#1712](https://github.com/ROCm/hip-ep/pull/1712) copies the routed expert ids
+  back and synchronizes the stream on every call.
 
 ---
 
@@ -116,8 +122,8 @@ Properties of the current runtime that this design relies on or must change:
  │  tiers                       │            │  T0 device │ T1 pinned │ T2 file   │
  ├──────────────────────────────┤            └──────────┬─────────────────────────┘
  │ hip-schedule-constants       │                       │ pointer / accessor
- │  sink hip.get_constant,      │            ┌──────────▼─────────────────────────┐
- │  insert prefetch hints       │  call      │ hipdnn_ep_constant_get(state, i)   │
+ │  sink hip.get_constant into  │            ┌──────────▼─────────────────────────┐
+ │  stage order                 │  call      │ hipdnn_ep_constant_get(state, i)   │
  └──────────────────────────────┘───────────▶│ row accessor │ expert accessor     │
                                              └────────────────────────────────────┘
 ```
@@ -222,10 +228,26 @@ externalized constant it records in the model metadata
 
 - byte size;
 - stage: the topological position of its first use;
-- access pattern: `dense`, `row_gather` (axis-0 gather data), or
-  `expert_indexed` (leading dimension selected by routing);
-- allowed tiers, derived from the access pattern. A constant with uses of
-  several patterns gets the intersection of their allowed tiers.
+- access pattern: `dense`, `row_gather` (axis-0 gather data),
+  `expert_indexed` (leading dimension selected by routing), or `control_flow`
+  (used inside a `hip.loop` or `hip.if` body);
+- for `expert_indexed`, the op it belongs to (its expert group);
+- allowed tiers, derived from the access pattern.
+
+Rules:
+
+- **Expert groups.** The operands of one MoE op that are indexed by expert id
+  form one group. Weights and scales are slot-mapped and share the op's slot
+  table: an expert is resident only when all of its slot-mapped operands are.
+  Zero points and biases are small, stay in T0, and keep being indexed by the
+  original expert id, so the reduce kernel's bias indexing and the zero-point
+  unpack cache are unchanged.
+- **Mixed use.** Allowed tiers are intersected over all uses of a constant, and
+  over all slot-mapped operands of an expert group.
+- **Control flow.** A `hip.loop` body reads its constants once per iteration
+  and a `hip.if` body only on one branch, so their read order and count are not
+  fixed at compile time. `control_flow` constants are placed in T0 and never
+  streamed or offloaded.
 
 The EPContext stores this metadata and no placement decision, so one EPContext
 yields different placements on machines with different device memory. EPContext
@@ -234,11 +256,17 @@ places entries one by one by their recorded offsets instead, like the streaming
 path.
 
 A new pass, `hip-schedule-constants`, runs after
-`hip-resolve-extern-constants`:
+`hip-resolve-extern-constants` and sinks each `hip.get_constant` to
+immediately before its first use, so that outside control-flow bodies dense
+constants are requested in stage order. `hip.get_constant` declares a memory
+effect on a residency resource, so later CSE, canonicalization, or hoisting
+cannot merge two requests for the same index (for example the gather and the
+lm_head use of a tied embedding) or move a request across another one.
 
-1. Sinks each `hip.get_constant` to immediately before its first use.
-2. Inserts `hip.prefetch_constant(index)` before the layer that precedes the
-   use of each streamed `dense` constant.
+**Streaming windows.** The flat ONNX graph has no layer boundary the compiler
+can rely on. Dense streaming therefore works on windows: runs of consecutive
+stages that the runtime cuts by bytes to fit its streaming buffers. Expert
+streaming works per MoE op, which is one model layer's experts.
 
 ### Runtime: Residency Manager
 
@@ -250,8 +278,14 @@ caches.
 
 **Budget definition.**
 
-- Discrete GPU: device memory reported by HIP, minus a margin.
-- APU: the GPU-allocatable pool (dedicated plus shared), minus a margin.
+- The budget is a provider option, or else the free device memory that
+  `hipMemGetInfo` reports at the first `inference_init` of the process, minus
+  a margin. On an APU, free memory covers the GPU-allocatable pool (dedicated
+  plus shared).
+- The ledger sees only this process. Memory that other processes (the desktop
+  compositor, a browser) take after that point is not visible; whether WDDM
+  then fails an allocation or pages device memory is measured in
+  [Rollout](#rollout) step 4.
 - Pinned host memory is tracked as a second budget, capped by the shared GPU
   memory limit if pinned memory counts against it.
 - The T2 page cache is not budgeted.
@@ -261,22 +295,28 @@ caches.
 - the budget and the reservations of other sessions;
 - an upper bound on transient memory: arena, pools, and op scratch at a maximum
   sequence length and prefill chunk size, from a provider option;
-- a KV cache estimate passed as a provider option (the host application
-  allocates the KV cache outside the EP);
+- a KV cache estimate passed as a provider option. The host application
+  allocates the KV cache; if it allocates through the EP's device allocator,
+  the ledger records the actual size and the option is only the planning
+  estimate;
 - per-constant metadata.
 
-When transient demand exceeds its bound at run time, the manager shrinks
-expert slot pools and streaming buffers to make room before failing the call.
+**Shrinking only between calls.** At the start of a call the host estimates
+its transient demand from the input shapes. If that exceeds the bound, the
+manager shrinks expert slot pools and streaming buffers before the call: it
+synchronizes the stream, invalidates the affected slot table entries, and
+releases the memory. Pools never shrink during a call, so a call always sees
+the streaming buffers its plan was checked against.
 
 **`hipdnn_ep_constant_get` as the single entry point.**
 
 - T0 constant: returns the device pointer.
 - Streamed constant: returns the T0 streaming buffer that holds it, waiting on
-  the copy event if the copy is in flight, or issuing the copy on a miss.
+  the copy event if the copy is in flight, or issuing the copy on a miss. The
+  first request of a window also issues the copy of the next window on the
+  copy stream, so prefetch needs no compiler hint.
 - Zero-copy constant: returns the device-visible address of the pinned host
   memory.
-- `hip.prefetch_constant`: issues the copy early on the copy stream and records
-  an event the compute stream waits on.
 
 **Observability.** `inference_init` logs the plan: bytes per tier, the budgets,
 and the expected bytes moved per token
@@ -293,14 +333,17 @@ time.
 
 T0 is filled in this order:
 
-1. Transient bound, KV cache estimate, and derived weight caches.
+1. Transient bound, KV cache estimate, derived weight caches, `control_flow`
+   constants, and the zero points and biases of expert groups.
 2. Small `dense` constants read every token: norms, attention, routers, shared
    experts, convolution states.
-3. Remaining `dense` constants, by whole layer in stage order. Layers that do
-   not fit are streamed ([Dense Layer Streaming](#dense-layer-streaming)) and
-   their double buffer is reserved here.
-4. For each MoE layer, at least `k` expert slots.
-5. Remaining budget: more expert slots, spread evenly across MoE layers or by a
+3. Remaining `dense` constants in stage order. Constants that do not fit are
+   streamed by window ([Dense Streaming](#dense-streaming)) and the double
+   buffer is reserved here.
+4. For each MoE op, `min(E, k x S)` expert slots, where `E` is the number of
+   experts and `S` the maximum number of tokens in one decode step (batch size
+   times one plus the speculative or multi-token-prediction tokens).
+5. Remaining budget: more expert slots, spread evenly across MoE ops or by a
    routing-frequency profile.
 
 Constants not in T0 go to T1 up to the pinned budget, then to T2. `row_gather`
@@ -308,14 +351,16 @@ tables are placed last and default to T2, since each call reads only a few
 rows. When everything fits, every constant is in T0 and the runtime behaves as
 it does today.
 
-### Dense Layer Streaming
+### Dense Streaming
 
-Dense weights that overflow T0 stream by whole layer through two layer-sized T0
-buffers from T1: while layer `L` computes from one buffer, the copy stream
-fills the other with layer `L + 1`. Prefill reads each streamed layer once per
-pass at device-memory speed after the copy. Decode pays the full PCIe transfer
-of every streamed layer per token; zero-copy GEMV from T1 is the alternative
-for decode and is chosen by measurement.
+Dense weights that overflow T0 stream by window through two window-sized T0
+buffers from T1: while window `w` computes from one buffer, the copy stream
+fills the other with window `w + 1`. Before the copy into a buffer starts, the
+copy stream waits on an event recorded after the last kernel that reads the
+buffer's previous window. Prefill reads each streamed window once per pass at
+device-memory speed after the copy. Decode pays the full PCIe transfer of every
+streamed window per token; zero-copy GEMV from T1 is the alternative for decode
+and is chosen by measurement.
 
 ### Access Patterns
 
@@ -333,24 +378,34 @@ that consumes weights through a plain pointer needs no residency code.
 
 ### Expert Accessor
 
-Decode reads `k` experts per layer per token; prefill reads nearly all experts
-of each layer. The accessor treats them separately. Experts not in a slot are
-read from T1 when the pinned budget holds them, else from T2. The slot cache of
+Decode reads `k` experts per MoE op per token; prefill of a long prompt reads
+nearly all of them. Experts not in a slot are read from T1 when the pinned
+budget holds them, else from T2. The slot cache of
 [#1712](https://github.com/ROCm/hip-ep/pull/1712) is the first implementation;
-it reads misses from the mapped file and moves to a T1 backing store here.
+it reads misses from the mapped file and synchronizes on every call, and moves
+to the device-side fill below.
 
 **Decode.**
 
 1. The expert-to-slot table lives in device memory. A kernel rewrites routed
-   expert ids to slot rows. When every expert hits, the host is not involved
-   and the stream is not synchronized.
-2. On a miss, the kernel writes the missing expert ids to pinned host memory.
-   The host waits on an event, copies the missing experts into free slots, and
-   the stream continues.
-3. Each layer owns a fixed slot range so that one layer's misses do not evict
-   another layer's experts. Experts can be pinned in their slots at
+   expert ids to slot rows.
+2. **T1 misses are filled on the device.** A fill kernel, launched on every
+   call, assigns slots to missing experts from the op's slot range (replacement
+   state also lives in device memory) and copies their slot-mapped operands
+   from pinned host memory into those slots by reading T1 directly. With no
+   misses it exits immediately. The host does not read anything back and the
+   stream is not synchronized, whether experts hit or miss.
+3. **T2 misses need the host.** When an op has experts backed by T2, the kernel
+   writes the missing ids to pinned host memory and the host waits on an event,
+   copies those experts through pinned staging into slots, and continues. Such
+   ops pay one synchronization per token; the plan logs which ops are
+   T2-backed.
+4. Each MoE op owns a fixed slot range so that one op's misses do not evict
+   another op's experts. Experts can be pinned in their slots at
    `inference_init` from a routing-frequency profile.
-4. A decode pool needs at least `k` slots per layer, not one slot per expert.
+5. A slot is reused only after the kernels that read its previous expert have
+   completed. Fills on the compute stream get this from stream order; a copy
+   on another stream waits on an event recorded after those kernels.
 
 **Cross-layer prefetch (optional).** Applying layer `L + 1`'s router weights
 to the hidden states that feed layer `L`'s router predicts layer `L + 1`'s
@@ -363,17 +418,27 @@ outputs are unchanged.
 1. The compiler pairs each `hip.qmoe` with the next layer's router weight
    constant and emits a prediction (GEMV and top-`k`) next to layer `L`'s
    router. A layer without a pairing gets no prediction.
-2. The prediction kernel checks predicted ids against the expert-to-slot
-   table and writes only non-resident ones to the pinned miss buffer, next to
-   layer `L`'s misses. The all-hit path stays host-free.
+2. The prediction kernel checks predicted ids against layer `L + 1`'s
+   expert-to-slot table and fills the non-resident T1-backed ones on the
+   device, as in a decode miss. Prediction never involves the host; predicted
+   experts backed by T2 are not prefetched.
 3. Prefetched experts land in a staging pool shared by all layers and do not
    evict resident experts. A staged expert moves into layer `L + 1`'s slot
-   range only when layer `L + 1` routes to it.
+   range only when layer `L + 1` routes to it. A staging entry is reused only
+   after the kernels that read it have completed.
 
-**Prefill.** Prefill bypasses the decode slots and streams one layer's expert
-tables at a time through two layer-sized buffers, loading layer `L + 1` while
-layer `L` computes. When two layers do not fit in the budget, it falls back to
-per-expert loading.
+**Prefill.** The host knows the number of prompt tokens `T` of a call without
+reading anything back, and chooses per MoE op from the expected number of
+experts touched, `E x (1 - (1 - k / E)^T)`:
+
+- Expected count fits the op's slot range (short prompt): the decode path.
+- Most experts touched: whole-table streaming through two table-sized buffers,
+  loading op `L + 1` while op `L` computes. Experts already resident in slots
+  are not copied again; the fill kernel copies only the non-resident ones and
+  the mapping sends each expert id either to its slot row or to its row in the
+  streaming buffer. When two tables do not fit in the budget, the chunk is
+  split into sub-chunks whose expected count fits the slot range, and each
+  takes the decode path.
 
 **Accumulation order.** The prefill reduction orders contributions by routed
 expert id. When ids are rewritten to slot rows, the reduction receives the
@@ -388,13 +453,25 @@ accumulates in top-`k` slot order and is unaffected.
   `hipdnn_ep_constant_get` or an accessor; generated code does not cache a
   pointer across a `hip.get_constant` boundary inserted by
   `hip-schedule-constants`.
+- `hip.get_constant` is never merged or reordered with another
+  `hip.get_constant`; its declared memory effect guarantees this, not the pass
+  order.
 - Derived weight caches are keyed by constant index, or invalidated when the
   constant's residency changes, and reserve their memory through the process
   budget.
+- All slot-mapped operands of an expert group share one slot table; zero points
+  and biases stay in T0 and are indexed by the original expert id.
+- Constants used inside `hip.loop` or `hip.if` bodies stay in T0.
 - All constants used by one op fit in the streaming buffers at the same time;
   the plan is rejected otherwise.
-- Copies into a T0 buffer are enqueued on the session stream, or on a copy
-  stream the session stream waits on, before the kernels that read them.
+- Read after write: a copy into a T0 buffer is enqueued on the session stream,
+  or on a copy stream the session stream waits on, before the kernels that read
+  it.
+- Write after read: a copy into a streaming buffer, staging entry, or expert
+  slot starts only after the kernels that read its previous occupant have
+  completed, either by stream order or by waiting on an event recorded after
+  the last of them.
+- Slot pools and streaming buffers change size only between calls.
 - HIP graph capture of `inference_compute` is incompatible with streamed
   constants, because their pointers change between calls.
 - When the plan places every constant in T0, `hipdnn_ep_constant_get` is an
@@ -411,11 +488,11 @@ Each step can merge on its own.
 | 1 | Log device memory use at `inference_init` ([#1834](https://github.com/ROCm/hip-ep/pull/1834)) | Baseline for later steps |
 | 2 | Process-wide budget; existing caches reserve through it ([#1871](https://github.com/ROCm/hip-ep/pull/1871)) | Sessions and partitions stop over-committing each other |
 | 3 | Per-constant metadata in the model metadata, no behavior change | EPContext no longer fixes placement |
-| 4 | Microbenchmarks: host-to-device copy and zero-copy GEMV bandwidth, and whether pinned memory counts against the shared limit, on a discrete GPU and an APU | Decides the T1 read mode and the pinned budget |
-| 5 | Residency manager behind `hipdnn_ep_constant_get`, T1 tier, expert accessor (absorbs #1712) | MoE models larger than device memory run with experts in host memory |
-| 6 | Row accessor replaces the two disk gather wrappers | No per-op gather offload code |
-| 7 | Derived weight caches keyed by constant index | Prerequisite for streaming dense weights |
-| 8 | Dense layer streaming and `hip-schedule-constants` | Dense models larger than device memory run |
+| 4 | Microbenchmarks on a discrete GPU and an APU: host-to-device copy, zero-copy GEMV, and device-side fill bandwidth from pinned memory; whether pinned memory counts against the shared limit; WDDM behavior when device memory is over-committed; the cost of one stream synchronization per MoE op | Decides the T1 read mode, the pinned budget, and the margin |
+| 5 | Derived weight caches keyed by constant index | Constant pointers may change without stale cache hits |
+| 6 | Residency manager behind `hipdnn_ep_constant_get`, T1 tier, expert accessor with device-side fill (absorbs #1712; zero points and biases stay in T0, so zero-point QMoE is covered) | MoE models larger than device memory run with experts in host memory |
+| 7 | Row accessor replaces the two disk gather wrappers | No per-op gather offload code |
+| 8 | Dense window streaming and `hip-schedule-constants` | Dense models larger than device memory run |
 
 ---
 
@@ -427,7 +504,10 @@ Each step can merge on its own.
 - On a discrete GPU, is DMA copy or zero-copy faster for decode GEMV from T1?
 - How should the host application pass the KV cache size, maximum sequence
   length, and prefill chunk size: a provider option, or values derived from the
-  model metadata?
+  model metadata? Does OGA allocate the KV cache through the EP's device
+  allocator, and does it allocate it for the full maximum length up front?
+- Expert replacement policy inside a slot range, kept in device memory and
+  updated by the fill kernel.
 - Cross-layer prefetch is decided at implementation time, from measurements:
   - Prediction recall on the target models. The cited paper measures only
     Mixtral-8x7B (8 experts, top-2); models with many experts and larger `k`
@@ -435,8 +515,8 @@ Each step can merge on its own.
   - Whether it pays off per tier: a miss from T2 costs far more than one from
     T1.
   - Experts prefetched per layer and the staging pool size.
-  - Whether issuing a prefetch makes the host wait on layer `L`'s prediction,
-    and whether that wait costs less than the miss it avoids.
+  - The cost of the prediction GEMV and the fill traffic of wrong predictions
+    against the decode-miss time it hides.
 
 ---
 
