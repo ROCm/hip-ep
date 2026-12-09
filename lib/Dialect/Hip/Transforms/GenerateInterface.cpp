@@ -711,7 +711,6 @@ private:
     return success();
   }
 
-  // A nonzero rc returns immediately. The log runs only on the success path.
   void returnAfterDeviceMemoryLog(OpBuilder &builder, Location loc,
                                   ModuleOp module, LLVM::LLVMFuncOp funcOp,
                                   Value rc, Value outStatePtr) {
