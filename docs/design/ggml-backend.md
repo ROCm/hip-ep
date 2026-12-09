@@ -72,9 +72,11 @@ It takes what a Llama-style dense decoder needs with `-fa on`: weights Q4_K,
 Q5_K or Q6_K, F16 KV caches, and the operations `lib/HipepBackend/Ops.cpp`
 lists - `ADD`, `MUL`, `RMS_NORM`, `MUL_MAT`, `ROPE`, `GLU` (SwiGLU), `GET_ROWS`
 (F32), `SET_ROWS` (F32 rows into an F16 cache, or an F32 state),
-`FLASH_ATTN_EXT` (masked, head widths 40 to 128 and 256, on llama.cpp's tile
-kernel), the views (`VIEW`, `RESHAPE`, `PERMUTE`, `TRANSPOSE`), a router's `SOFT_MAX`, `ARGSORT`, `TOP_K`,
-`SUM_ROWS`, `SUB`, `DIV`, `SCALE` and `CLAMP`. Several sequences are taken over
+`FLASH_ATTN_EXT` (masked, head
+widths 40 to 128 and 256, on llama.cpp's tile kernel), the views (`VIEW`,
+`RESHAPE`, `PERMUTE`, `TRANSPOSE`), a router's `SOFT_MAX`, `ARGSORT`, `TOP_K`,
+`SUM_ROWS`, `SUB`, `DIV`, `SCALE`, `CLAMP` and `PAD` (zeros; llama.cpp's
+backend sampling pads the logits by a row). Several sequences are taken over
 one KV cache (`-kvu`); a cache of a stream per sequence is refused. Whatever it
 does not compile, ggml-hip runs (`HIPEP_BACKEND_OPS` narrows what it compiles,
 as a model it takes in part).
