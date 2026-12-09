@@ -6,6 +6,7 @@
 // RUN: not hip-mlir-opt %t/contradiction.mlir --ggml-symbolize-shapes 2>&1 | FileCheck %s --check-prefix=CONTRADICTION
 // RUN: not hip-mlir-opt %t/no-seed.mlir --ggml-symbolize-shapes 2>&1 | FileCheck %s --check-prefix=NO-SEED
 // RUN: hip-mlir-opt %t/sliced.mlir --ggml-symbolize-shapes | FileCheck %s --check-prefix=SLICED
+// RUN: hip-mlir-opt %t/nested.mlir --ggml-symbolize-shapes | FileCheck %s --check-prefix=NESTED
 
 //--- derive.mlir
 // The capture ran four tokens through a two-wide embedding of eight rows and
@@ -172,5 +173,47 @@ func.func @main_graph(%tokens: tensor<1x1x1x4xi32, #tokens> {
     ggml.value_id = 4 : i64
   } : (tensor<1x1x4x2xf32, #gathered>) -> tensor<1x1x4x1xf32, #second>
   return %first, %second : tensor<1x1x4x1xf32, #first>, tensor<1x1x4x1xf32, #second>
+}
+}
+
+//--- nested.mlir
+// A view of a view. GGML measures both offsets from the storage they share,
+// but the second view's operand is the first: it begins four bytes into the
+// first, which begins eight bytes into the rows, so it is at twelve -- not at
+// the twenty its own offset added to its operand's would make.
+
+// NESTED-DAG: #[[TAIL:layout[0-9]*]] = #ggml.layout<ne = [2, 1*token_count, 1, 1], nb = [4, 16, 16*token_count, 16*token_count], offset = 8>
+// NESTED-DAG: #[[LAST:layout[0-9]*]] = #ggml.layout<ne = [1, 1*token_count, 1, 1], nb = [4, 16, 16*token_count, 16*token_count], offset = 12>
+
+// NESTED-LABEL: func.func @main_graph(
+// NESTED: ggml.view
+// NESTED-SAME: -> tensor<1x1x?x2xf32, #[[TAIL]]>
+// NESTED: ggml.view
+// NESTED-SAME: -> tensor<1x1x?x1xf32, #[[LAST]]>
+
+#tokens = #ggml.layout<ne = [4, 1, 1, 1], nb = [4, 16, 16, 16], offset = 0>
+#table = #ggml.layout<ne = [4, 8, 1, 1], nb = [4, 16, 128, 128], offset = 0>
+#gathered = #ggml.layout<ne = [4, 4, 1, 1], nb = [4, 16, 64, 64], offset = 0>
+#tail = #ggml.layout<ne = [2, 4, 1, 1], nb = [4, 16, 64, 64], offset = 8>
+#last = #ggml.layout<ne = [1, 4, 1, 1], nb = [4, 16, 64, 64], offset = 12>
+
+module attributes {ggml.symbols = [{name = "token_count", type = "index",
+    minimum = 1 : i64, maximum = 512 : i64,
+    inputs = [{input = "tokens", dimension = 0 : i64, scale = 1 : i64}]}]} {
+func.func @main_graph(%tokens: tensor<1x1x1x4xi32, #tokens> {
+      ggml.source_name = "tokens", ggml.value_id = 1 : i64},
+    %table: tensor<1x1x8x4xf32, #table> {
+      ggml.source_name = "token_embd.weight", ggml.value_id = 0 : i64})
+    -> tensor<1x1x4x1xf32, #last> {
+  %gathered = "ggml.get_rows"(%table, %tokens) {
+    ggml.value_id = 2 : i64
+  } : (tensor<1x1x8x4xf32, #table>, tensor<1x1x1x4xi32, #tokens>) -> tensor<1x1x4x4xf32, #gathered>
+  %tail = "ggml.view"(%gathered) {
+    ggml.value_id = 3 : i64
+  } : (tensor<1x1x4x4xf32, #gathered>) -> tensor<1x1x4x2xf32, #tail>
+  %last = "ggml.view"(%tail) {
+    ggml.value_id = 4 : i64
+  } : (tensor<1x1x4x2xf32, #tail>) -> tensor<1x1x4x1xf32, #last>
+  return %last : tensor<1x1x4x1xf32, #last>
 }
 }

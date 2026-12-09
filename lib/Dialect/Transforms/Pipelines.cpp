@@ -147,6 +147,11 @@ void mlir::hip::buildOnnxToHipPipelineTail(
   // 1b*. HIP-to-HIP pattern rewriting, Such as Q/DQ fusion
   pm.addPass(mlir::hip::createHipFusionTransformPass());
 
+  // Fold the hip.batch_norm ops that hip-fusion-transform recovered from
+  // elementwise chains. It must precede externalization, which turns the
+  // inline and file-backed parameters it reads into memory-backed ones.
+  pm.addNestedPass<func::FuncOp>(mlir::hip::createFoldBatchNormPass());
+
   // Apply constant storage policy only after HIP shape inference has consumed
   // every inspectable dense carrier payload. This keeps compile-time shape
   // values visible through conversion and reification while still replacing
@@ -471,6 +476,11 @@ void mlir::hip::buildOnnxToHipPipelineHead(OpPassManager &pm,
   // Fold primitive LayerNorm chains here too: in the tail, the rocMLIR flow
   // has already outlined their elementwise ops into kernels.
   pm.addNestedPass<func::FuncOp>(createFoldLayerNormPass());
+
+  // Concat lowering builds a channel stack with insert_slice. A transpose that
+  // reads such a stack composes with a view of its source. Runs in the same
+  // head, before any rocMLIR fusion sees the transpose.
+  pm.addNestedPass<func::FuncOp>(createFoldSliceStackTransposePass());
 
   // Plugin slot: AfterConvertOnnxToHip. The most common slot for
   // vendor lowerings of `onnx.Custom` ops or vendor-specific hip.*

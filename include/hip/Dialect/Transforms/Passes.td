@@ -495,6 +495,26 @@ def FoldBatchNormPass
   }];
 }
 
+def FoldSliceStackTransposePass
+    : Pass<"hip-fold-slice-stack-transpose", "mlir::func::FuncOp"> {
+  let summary = "Express a concat of slices of one tensor as a transpose of a view of that tensor";
+  let description = [{
+    A stack built by a `tensor.insert_slice` chain, where every piece is a
+    unit-expanded chunk of one source tensor along one axis and the chunks tile
+    that axis in order, is a view of the source with the axis split into
+    `{count, chunk}`, permuted so the count sits at the stack dimension. The
+    stack is replaced by `expand_shape` of the source followed by a
+    `hip.transpose`. When the user is a `hip.transpose`, the transpose
+    canonicalization composes the two; for other users the new transpose
+    replaces the per-piece copies of the stack. The slices, expansions and
+    inserts are removed when unused.
+
+    The stack must have a single user, which must not be its destination
+    (outs). Stacks from several sources, unequal chunks, non-unit strides, and
+    dynamic shapes are left unchanged.
+  }];
+}
+
 def FoldLayerNormPass
     : Pass<"hip-fold-layer-norm", "mlir::func::FuncOp"> {
   let summary = "Fold primitive last-axis LayerNorm chains and residual adds into one norm op";
