@@ -84,12 +84,21 @@ existing `--convert-hip-to-llvm` pipeline.
 | `HyperConnectionPostMix` (`com.microsoft`) | `hip.hyper_connection_post_mix` | `hyper_connection_kernel.hip` |
 | `HyperConnectionPostMix` + `BranchwiseRMSNorm` | `hip.hyper_connection_post_mix_norm` | `hyper_connection_kernel.hip` |
 | LpNorm+Mul pattern (fused) | `hip.rms_norm` | `rms_norm_kernel.hip` |
+| Primitive FP32 RMS on widened FP16 input, narrowed before gain | `hip.rounded_rms_norm` | `rms_norm_kernel.hip`; one kernel for the FP16 row and gain |
 
 `SkipSimplifiedLayerNormalization` fuses Add + RMSNorm into one kernel:
 `residual = x + skip [+ bias]; output = RMSNorm(residual) * weight`.
 
 Both RMS-norm kernels are block-per-row with FP32 accumulation, and take a
 packed `__half2` path for fp16 rows of even width.
+
+`hip.rounded_rms_norm` matches `cast_f16(x32 / sqrt(mean(x32²) + eps)) * gain`
+when the last dimension is statically 64, the mean keeps that dimension,
+`x32` is the same widened input on both paths, and `gain` is FP16 `[64]`.
+The epsilon must be a positive finite FP32 scalar constant. The kernel uses
+32 logical lanes per row and keeps the rounded values in registers. Supplying
+the gain to ordinary `hip.rms_norm` instead would move the multiplication before
+the FP16 cast and can change the output.
 
 A LayerNorm over the last axis written as primitives
 (`ReduceMean`, `Sub`, `Pow(., 2)` or `Mul(d, d)`, `ReduceMean`, `Add(eps)`,

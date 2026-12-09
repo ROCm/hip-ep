@@ -1559,6 +1559,30 @@ LogicalResult RmsNormOp::verify() {
                             /*numInits=*/1);
 }
 
+MutableOperandRange RoundedRmsNormOp::getDpsInitsMutable() {
+  return getOutputMutable();
+}
+
+void RoundedRmsNormOp::getEffects(
+    SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>>
+        &effects) {
+  emitDpsMemoryEffects(getDpsInputOperands(), getDpsInitsMutable(), effects);
+}
+
+LogicalResult RoundedRmsNormOp::verify() {
+  auto x = cast<ShapedType>(getInput().getType());
+  auto g = cast<ShapedType>(getGain().getType());
+  auto y = cast<ShapedType>(getOutput().getType());
+  if (!x.getElementType().isF16() || !g.getElementType().isF16() ||
+      !y.getElementType().isF16() || x.getRank() == 0 ||
+      x.getShape().back() != 64 || x.getShape() != y.getShape() ||
+      g.getRank() != 1 || g.getDimSize(0) != 64)
+    return emitOpError("requires matching width-64 f16 input/output shapes "
+                       "and a 64-element f16 gain");
+  return verifyDpsComputeOp(*this, {getInput(), getGain(), getOutput()},
+                            /*numInits=*/1);
+}
+
 //===----------------------------------------------------------------------===//
 // SkipRmsNormOp: ins(input, skip, gamma, [bias])  outs(...variadic...)
 //===----------------------------------------------------------------------===//

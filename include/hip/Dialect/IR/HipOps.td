@@ -1504,6 +1504,25 @@ def Hip_RmsNormOp : Hip_DpsOp_WithInfer<"rms_norm", "Output"> {
   let hasVerifier = 1;
 }
 
+def Hip_RoundedRmsNormOp : Hip_DpsOp_AutoReifyInfer<"rounded_rms_norm"> {
+  let summary = "Width-64 FP16 RMS norm with rounding before the gain";
+  let description = [{
+    For each 64-element row, widen the input to FP32 and compute
+    `rms = sqrt(mean(x*x) + epsilon)`. Round `x / rms` to FP16, then
+    multiply by the shared 64-element FP16 gain in FP16. Unlike `rms_norm`,
+    the first rounding is observable even when the gain is not one.
+  }];
+  let arguments = (ins Hip_ContextType:$ctx, Hip_TensorOrMemRef:$input,
+                       Hip_TensorOrMemRef:$gain, Hip_TensorOrMemRef:$output,
+                       F32Attr:$epsilon);
+  let assemblyFormat = [{
+    `(` $ctx `)` `ins` `(` $input `,` $gain `:` type($input) `,` type($gain) `)`
+    `outs` `(` $output `:` type($output) `)`
+    attr-dict (`:` type($result_tensors)^)?
+  }];
+  let hasVerifier = 1;
+}
+
 def Hip_LayerNormOp : Hip_DpsOp_AutoReify<"layer_norm", [AttrSizedOperandSegments]> {
   let summary = "Standard layer normalization (ONNX LayerNormalization opset 17)";
   let description = [{

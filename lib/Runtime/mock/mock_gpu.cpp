@@ -2026,6 +2026,13 @@ int wrap_rms_norm(RuntimeState *state, void *input, void *scale, void *output,
   return 0;
 }
 
+int wrap_rounded_rms_norm(RuntimeState *state, void *input, void *gain,
+                          void *output, int64_t rows, float epsilon) {
+  MOCK_PRINT("[MOCK] wrap_rounded_rms_norm(rows=%lld, epsilon=%f)\n",
+             (long long)rows, (double)epsilon);
+  return state && rows >= 0 ? 0 : -1;
+}
+
 int wrap_gated_rms_norm(RuntimeState *state, void *input, void *scale,
                         void *gate, void *output, int64_t input_num_elements,
                         int64_t norm_size, int64_t element_size_bytes,

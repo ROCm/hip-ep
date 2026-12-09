@@ -2463,6 +2463,11 @@ HIP_KERNEL_API int hip_rms_norm(
     float epsilon,
     int hip_dtype);
 
+/* FP16 [rows,64] -> FP32 RMS -> FP16 round -> FP16 [64] gain multiply. */
+HIP_KERNEL_API int hip_rounded_rms_norm(void *stream, const void *input,
+                                        const void *gain, void *output,
+                                        int64_t rows, float epsilon);
+
 /* =========================================================================
  * Gated RMS Normalization (com.microsoft GatedRMSNorm)
  * =========================================================================
