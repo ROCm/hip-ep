@@ -12,6 +12,7 @@
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/IR/Dominance.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/Sequence.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/MathExtras.h"
 
@@ -658,7 +659,7 @@ struct RepeatToHip final : OpRewritePattern<ggml::RepeatOp> {
     bool broadcast = true;
     SmallVector<int64_t> repeats;
     SmallVector<Value> dynamicSizes, shape;
-    for (int64_t dimension = 0; dimension < 4; ++dimension) {
+    for (int64_t dimension : llvm::seq<int64_t>(4)) {
       const int64_t from = inputType.getDimSize(dimension);
       const int64_t to = resultType.getDimSize(dimension);
       if (ShapedType::isDynamic(to)) {
@@ -714,7 +715,7 @@ struct ArangeToHip final : OpRewritePattern<ggml::ArangeOp> {
     SmallVector<float> values;
     const float start = op.getStart().convertToFloat();
     const float step = op.getStep().convertToFloat();
-    for (int64_t i = 0; i < type.getNumElements(); ++i)
+    for (int64_t i : llvm::seq<int64_t>(type.getNumElements()))
       values.push_back(start + static_cast<float>(i) * step);
     auto plain = RankedTensorType::get(type.getShape(), type.getElementType());
     rewriter.replaceOpWithNewOp<hip::ConstantOp>(
@@ -792,7 +793,7 @@ static std::optional<int64_t> staticDimensionProduct(RankedTensorType type) {
 
 static SmallVector<int64_t> dynamicDimensions(RankedTensorType type) {
   SmallVector<int64_t> dimensions;
-  for (int64_t dimension = 0; dimension < type.getRank(); ++dimension)
+  for (int64_t dimension : llvm::seq<int64_t>(type.getRank()))
     if (type.isDynamicDim(dimension))
       dimensions.push_back(dimension);
   return dimensions;
@@ -833,7 +834,7 @@ static FailureOr<Value> contResultShape(ggml::ContOp op, Value input,
     return failure();
   }
   SmallVector<Value> extents;
-  for (int64_t dimension = 0; dimension < resultType.getRank(); ++dimension) {
+  for (int64_t dimension : llvm::seq<int64_t>(resultType.getRank())) {
     Value extent = resultType.isDynamicDim(dimension)
                        ? dynamicExtent
                        : arith::ConstantIndexOp::create(
@@ -865,7 +866,7 @@ struct ContToHip final : OpRewritePattern<ggml::ContOp> {
       return op.emitOpError("HIP lowering requires rank-4 tensors of one "
                             "element type");
     if (inputType == resultType)
-      for (int64_t dimension = 0; dimension < inputType.getRank(); ++dimension)
+      for (int64_t dimension : llvm::seq<int64_t>(inputType.getRank()))
         if (!haveEquivalentGgmlDimensionExtent(op.getInput(), dimension,
                                                op.getResult(), dimension))
           return op.emitOpError("cannot prove dimension ")
@@ -920,7 +921,7 @@ struct FillToHip final : OpRewritePattern<ggml::FillOp> {
       return failure();
     const Location loc = op.getLoc();
     SmallVector<Value> extents, dynamicSizes;
-    for (int64_t dimension = 0; dimension < resultType.getRank(); ++dimension) {
+    for (int64_t dimension : llvm::seq<int64_t>(resultType.getRank())) {
       Value extent =
           resultType.isDynamicDim(dimension)
               ? tensor::DimOp::create(rewriter, loc, op.getInput(), dimension)
@@ -1048,7 +1049,7 @@ struct StoreToHip final : OpRewritePattern<ggml::StoreOp> {
     // The value's elements: a static part, times at most one varying extent.
     int64_t staticElements = 1;
     int64_t dynamicDimension = -1;
-    for (int64_t dimension = 0; dimension < valueType.getRank(); ++dimension) {
+    for (int64_t dimension : llvm::seq<int64_t>(valueType.getRank())) {
       if (!valueType.isDynamicDim(dimension)) {
         staticElements *= valueType.getDimSize(dimension);
         continue;
@@ -1101,7 +1102,7 @@ struct StoreToHip final : OpRewritePattern<ggml::StoreOp> {
     Value indices;
     if (!rows) {
       SmallVector<int64_t> rowIndices;
-      for (int64_t row = 0; row < staticRows; ++row)
+      for (int64_t row : llvm::seq<int64_t>(staticRows))
         rowIndices.push_back(first + row);
       indices = hip::ConstantOp::create(
           rewriter, loc, indicesType,
@@ -1522,7 +1523,7 @@ static FailureOr<Value> sectionPositions(PatternRewriter &rewriter,
                           "positions");
   int64_t sections[4];
   int64_t sectionDims = 0;
-  for (int i = 0; i < 4; ++i) {
+  for (int i : llvm::seq<int>(4)) {
     sections[i] = cast<IntegerAttr>(sectionsAttr[i]).getInt();
     sectionDims += sections[i];
   }
@@ -1532,7 +1533,7 @@ static FailureOr<Value> sectionPositions(PatternRewriter &rewriter,
   const bool interleaved = op.getMode() == ggml::RopeMode::Imrope;
   // ggml's rope_multi: the section of each rotary pair.
   SmallVector<SmallVector<float>> masks(4, SmallVector<float>(pairs, 0.0f));
-  for (int64_t pair = 0; pair < pairs; ++pair) {
+  for (int64_t pair : llvm::seq<int64_t>(pairs)) {
     const int64_t sector = pair % sectionDims;
     int section = 3;
     if (interleaved) {
@@ -1569,7 +1570,7 @@ static FailureOr<Value> sectionPositions(PatternRewriter &rewriter,
   if (rowType.isDynamicDim(1))
     dynamicRows.push_back(cast<Value>(tokens));
   Value total;
-  for (int section = 0; section < 4; ++section) {
+  for (int section : llvm::seq<int>(4)) {
     if (llvm::all_of(masks[section], [](float m) { return m == 0.0f; }))
       continue;
     Value slice = tensor::ExtractSliceOp::create(

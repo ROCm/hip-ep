@@ -28,6 +28,7 @@
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/Sequence.h"
 #include "llvm/ADT/SmallSet.h"
 #include "llvm/ADT/StringMap.h"
 
@@ -1595,7 +1596,7 @@ bool Symbolizer::endsInsideSource(Value view, const Expr &extent,
     // Dense: its last byte is its elements' count of its element's size.
     int64_t bytes = (*viewStrides)[0];
     int64_t elements = 1;
-    for (unsigned k = 0; k < kGgmlRank; ++k) {
+    for (unsigned k : llvm::seq<unsigned>(kGgmlRank)) {
       bytes += ((*viewExtents)[k] - 1) * (*viewStrides)[k];
       elements *= (*viewExtents)[k];
     }
@@ -1689,7 +1690,7 @@ std::optional<Expr> Symbolizer::viewOrigin(Value view, int64_t byteOffset) {
         !isConstant(extents[dimension]))
       return std::nullopt;
     std::optional<unsigned> along;
-    for (unsigned k = 0; k < kGgmlRank; ++k)
+    for (unsigned k : llvm::seq<unsigned>(kGgmlRank))
       if ((*viewStrides)[k] == stride && (*viewExtents)[k] != 1)
         along = along ? kGgmlRank : k;
     if (!along || *along == kGgmlRank || isConstant(own->second.shape[*along]))

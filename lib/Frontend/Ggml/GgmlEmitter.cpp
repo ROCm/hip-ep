@@ -16,6 +16,7 @@
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/DialectRegistry.h"
 #include "mlir/IR/Verifier.h"
+#include "llvm/ADT/Sequence.h"
 #include "llvm/Support/raw_ostream.h"
 
 #include <algorithm>
@@ -358,7 +359,7 @@ bool writesWholeRows(const capture::Value &result,
     return false;
   // Dense: its elements one after another.
   int64_t next = result.nb[0];
-  for (int d = 0; d < 4; ++d) {
+  for (int d : llvm::seq<int>(4)) {
     if (result.ne[d] == 1)
       continue;
     if (result.nb[d] != next)
@@ -891,10 +892,10 @@ mlir::ModuleOp emitModule(mlir::MLIRContext &context,
         // row holds them, innermost first (GGML's permute: source dimension
         // i becomes axes[i]).
         std::array<int64_t, 4> axes{};
-        for (int d = 0; d < 4; ++d)
+        for (int d : llvm::seq<int>(4))
           axes[(*order)[d]] = d;
         capture::Value permuted = made(updates, "state_rows");
-        for (int d = 0; d < 4; ++d) {
+        for (int d : llvm::seq<int>(4)) {
           permuted.ne[d] = updates.ne[(*order)[d]];
           permuted.nb[d] = updates.nb[(*order)[d]];
         }
@@ -909,7 +910,7 @@ mlir::ModuleOp emitModule(mlir::MLIRContext &context,
         capture::Value dense = made(permuted, "state_rows_dense");
         dense.storageId = dense.id;
         dense.storageOffset = 0;
-        for (int d = 1; d < 4; ++d)
+        for (int d : llvm::seq<int>(1, 4))
           dense.nb[d] = dense.nb[d - 1] * dense.ne[d - 1];
         dense.byteCount = dense.nb[3] * dense.ne[3];
         mlir::Value denseValue = emit("ggml.cont", {permutedValue}, dense, {});

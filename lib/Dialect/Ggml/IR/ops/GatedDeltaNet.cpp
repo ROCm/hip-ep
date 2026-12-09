@@ -10,6 +10,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "OpsShared.h"
+#include "llvm/ADT/Sequence.h"
 
 using namespace mlir;
 using namespace mlir::ggml;
@@ -41,12 +42,12 @@ void GatedDeltaNetOp::constrainOperands(ShapeConstraints &constraints) {
     equateCaptured(operands[slot], slot, dimension, operands[other], other,
                    otherDimension, constraints);
   };
-  for (unsigned dimension = 0; dimension < kGgmlRank; ++dimension)
+  for (unsigned dimension : llvm::seq<unsigned>(kGgmlRank))
     equate(0, dimension, 1, dimension);
   for (unsigned dimension : {0u, 2u, 3u})
     equate(0, dimension, 2, dimension);
   for (int64_t slot : {3, 4})
-    for (unsigned dimension = 1; dimension < kGgmlRank; ++dimension)
+    for (unsigned dimension : llvm::seq<unsigned>(1, kGgmlRank))
       equate(slot, dimension, 2, dimension);
   equate(5, 0, 2, 0);
   equate(5, 1, 2, 0);
@@ -76,7 +77,7 @@ LogicalResult GatedDeltaNetOp::verify() {
   if (getStateSnapshotCount() <= 0)
     return emitOpError("requires a positive `state_snapshot_count`");
   const auto &[query, key, value, decay, beta, state] = inputs;
-  for (int64_t dimension = 0; dimension < kGgmlRank; ++dimension)
+  for (int64_t dimension : llvm::seq<int64_t>(kGgmlRank))
     if (!compatibleDimensions(query.getDimSize(dimension),
                               key.getDimSize(dimension)))
       return emitOpError("requires matching query and key shapes");
