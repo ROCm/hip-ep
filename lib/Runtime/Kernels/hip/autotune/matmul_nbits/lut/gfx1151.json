@@ -386,7 +386,8 @@
   {"phase": "Prefill", "bits": "B4", "group_size": "G32", "zero_point": "Asymmetric", "row_stride": "Padded", "config": 57, "m_lo": 2176, "m_hi": 2278, "k": 10240, "n": 2560},
   {"phase": "Prefill", "bits": "B4", "group_size": "G32", "zero_point": "Asymmetric", "row_stride": "Padded", "config": 57, "m_lo": 2279, "m_hi": 2304, "k": 10240, "n": 2560},
   {"phase": "Prefill", "bits": "B4", "group_size": "G32", "zero_point": "Symmetric", "row_stride": "Padded", "config": 62, "m_lo": 1920, "m_hi": 2048, "k": 8192, "n": 4096},
-  {"phase": "Prefill", "bits": "B4", "group_size": "G32", "zero_point": "Symmetric", "row_stride": "Padded", "config": 62, "m_lo": 2048, "m_hi": 2176, "k": 8192, "n": 4096},
+  {"phase": "Prefill", "bits": "B4", "group_size": "G32", "zero_point": "Symmetric", "row_stride": "Padded", "config": 62, "m_lo": 2048, "m_hi": 2100, "k": 8192, "n": 4096},
+  {"phase": "Prefill", "bits": "B4", "group_size": "G32", "zero_point": "Symmetric", "row_stride": "Padded", "config": 62, "m_lo": 2101, "m_hi": 2176, "k": 8192, "n": 4096},
   {"phase": "Prefill", "bits": "B4", "group_size": "G32", "zero_point": "Asymmetric", "row_stride": "Arrival", "config": 88, "m_lo": 2176, "m_hi": 2283, "k": 3840, "n": 4096},
   {"phase": "Prefill", "bits": "B4", "group_size": "G32", "zero_point": "Asymmetric", "row_stride": "Padded", "config": 56, "m_lo": 2176, "m_hi": 2282, "k": 4096, "n": 3840},
   {"phase": "Prefill", "bits": "B4", "group_size": "G32", "zero_point": "Asymmetric", "row_stride": "Padded", "config": 56, "m_lo": 2283, "m_hi": 2304, "k": 4096, "n": 3840},
@@ -518,7 +519,10 @@
   {"phase": "Prefill", "bits": "B4", "group_size": "G128", "zero_point": "Asymmetric", "row_stride": "Arrival", "config": 117, "m_lo": 8135, "m_hi": 8136, "k": 13824, "n": 5120},
   {"phase": "Prefill", "bits": "B4", "group_size": "G32", "zero_point": "Asymmetric", "row_stride": "Padded", "config": 115, "m_lo": 2278, "m_hi": 2279, "k": 10240, "n": 2560},
   {"phase": "Prefill", "bits": "B4", "group_size": "G128", "zero_point": "Symmetric", "row_stride": "Padded", "config": 59, "m_lo": 120, "m_hi": 121, "k": 8192, "n": 2048},
-  {"phase": "Prefill", "bits": "B4", "group_size": "G128", "zero_point": "Symmetric", "row_stride": "Padded", "config": 55, "m_lo": 120, "m_hi": 121, "k": 2048, "n": 8192}
+  {"phase": "Prefill", "bits": "B4", "group_size": "G128", "zero_point": "Symmetric", "row_stride": "Padded", "config": 55, "m_lo": 120, "m_hi": 121, "k": 2048, "n": 8192},
+  {"phase": "Prefill", "bits": "B4", "group_size": "G32", "zero_point": "Symmetric", "row_stride": "Padded", "config": 122, "m_lo": 2100, "m_hi": 2101, "k": 8192, "n": 4096},
+  {"phase": "Prefill", "bits": "B4", "group_size": "G32", "zero_point": "Symmetric", "row_stride": "Padded", "config": 122, "m_lo": 18754, "m_hi": 18755, "k": 6144, "n": 5120},
+  {"phase": "Prefill", "bits": "B4", "group_size": "G128", "zero_point": "Symmetric", "row_stride": "Padded", "config": 115, "m_lo": 7911, "m_hi": 7912, "k": 4096, "n": 1024}
  ],
  "shape_pool": [
   {"m": 1, "k": 256, "n": 1536},
