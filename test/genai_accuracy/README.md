@@ -71,7 +71,7 @@ would fall back to the CPU EP. A passing run therefore measured the GPU path.
    that ran. Otherwise the `Run GenAI accuracy` step fails. A skipped model (see
    below) does not fail the step.
 2. On pull requests and merge groups, each model's perplexity may rise by at
-   most 2% over its `<model>/result.json` in the same runner's results
+   most 5% over its `<model>/result.json` in the same runner's results
    artifact of the latest successful `Windows Build` push run on `main` that
    has one. Lower perplexity is better. A model's baseline is used only when its
    model revision, framework commit, and test parameters match this run. Pushes
