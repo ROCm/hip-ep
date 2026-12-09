@@ -172,8 +172,13 @@ what it views, depth first), then the node -, and the library checks it;
    in place is handed its memory, and only its new rows are written. Rows
    written by parts - each a column range of the same rows of one state, the
    ranges side by side across it, nothing else reading the parts - are one
-   write of the parts joined (`ggml.concat`), as the state's whole; the
-   state's last write hands it on. A state leaves as all of it also where
+   write of the parts joined (`ggml.concat`), as the state's whole. Rows
+   written into one column range alone (an indexer's pooled keys beside its
+   raw ones in one cache row) are written whole too: the rows' other columns
+   read back (`ggml.get_rows` of the state's column ranges) and joined with the
+   new ones. A view of a state's columns built before a write and read after it
+   reads what the state holds then, rebuilt from it. The state's last write
+   hands it on. A state leaves as all of it also where
    that write (`SET_ROWS`, `CPY`) wrote some of it: the code's output is the
    whole state, at the state's memory. The gated delta rule's kept states,
    copied into a recurrent state's slots (llama.cpp's speculative decoding
