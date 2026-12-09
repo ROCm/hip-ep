@@ -205,6 +205,10 @@ design, rewrite examples, and testing.
 - Rebuild and invalidate cached model artifacts before testing.
 - Add a GPU-free runtime unit test when the contract can be exercised without HIP libraries.
 
+### Review a pull request
+
+- Use [docs/pr_review_checklist.md](docs/pr_review_checklist.md) as the review rubric and report every section.
+
 ### Validate correctness
 
 - Use LIT for IR transformations and ABI lowering.
