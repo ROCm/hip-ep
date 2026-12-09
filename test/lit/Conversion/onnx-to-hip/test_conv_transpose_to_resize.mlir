@@ -26,7 +26,8 @@ module {
   // KEEP: the filter scales by 0.25.
   // CHECK-LABEL: func.func @scaling_filter
   // CHECK-NOT: hip.resize
-  // CHECK: hip.conv_transpose
+  // CHECK-NOT: hip.conv_transpose
+  // CHECK: hip.conv(
   func.func @scaling_filter(%x: tensor<1x4x8x8xf32>) -> tensor<1x4x16x16xf32> {
     %w = "onnx.Constant"() {value = dense<0.25> : tensor<4x1x2x2xf32>} : () -> tensor<4x1x2x2xf32>
     %none = "onnx.NoValue"() {value} : () -> none

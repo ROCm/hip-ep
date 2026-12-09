@@ -52,7 +52,8 @@ func.func @upsample_three_by_two(%ctx: !hip.context, %x: tensor<2x4x8x8xf32>)
 // KEEP: every tap is 2, so the op scales as well as copies.
 // CHECK-LABEL: func.func @taps_of_two
 // CHECK-NOT: hip.resize
-// CHECK: hip.conv_transpose
+// CHECK-NOT: hip.conv_transpose
+// CHECK: hip.conv(
 func.func @taps_of_two(%ctx: !hip.context, %x: tensor<1x4x8x8xf16>)
     -> tensor<1x4x16x16xf16> {
   %w = hip.constant {value = dense<2.0> : tensor<4x1x2x2xf16>} : tensor<4x1x2x2xf16>
@@ -68,7 +69,8 @@ func.func @taps_of_two(%ctx: !hip.context, %x: tensor<1x4x8x8xf16>)
 // KEEP: one tap of the 16 is 0.5.
 // CHECK-LABEL: func.func @one_tap_differs
 // CHECK-NOT: hip.resize
-// CHECK: hip.conv_transpose
+// CHECK-NOT: hip.conv_transpose
+// CHECK: hip.conv(
 func.func @one_tap_differs(%ctx: !hip.context, %x: tensor<1x4x8x8xf16>)
     -> tensor<1x4x16x16xf16> {
   %w = hip.constant {value = dense<[[[[1.0, 1.0], [1.0, 1.0]]], [[[1.0, 1.0], [1.0, 1.0]]], [[[1.0, 0.5], [1.0, 1.0]]], [[[1.0, 1.0], [1.0, 1.0]]]]> : tensor<4x1x2x2xf16>} : tensor<4x1x2x2xf16>
@@ -85,7 +87,8 @@ func.func @one_tap_differs(%ctx: !hip.context, %x: tensor<1x4x8x8xf16>)
 // elements are sums.
 // CHECK-LABEL: func.func @windows_overlap
 // CHECK-NOT: hip.resize
-// CHECK: hip.conv_transpose
+// CHECK-NOT: hip.conv_transpose
+// CHECK: hip.conv(
 func.func @windows_overlap(%ctx: !hip.context, %x: tensor<1x4x8x8xf16>)
     -> tensor<1x4x9x9xf16> {
   %w = hip.constant {value = dense<1.0> : tensor<4x1x2x2xf16>} : tensor<4x1x2x2xf16>
@@ -101,7 +104,8 @@ func.func @windows_overlap(%ctx: !hip.context, %x: tensor<1x4x8x8xf16>)
 // KEEP: a pad of 1 crops the border of the upsampled tensor.
 // CHECK-LABEL: func.func @cropped
 // CHECK-NOT: hip.resize
-// CHECK: hip.conv_transpose
+// CHECK-NOT: hip.conv_transpose
+// CHECK: hip.conv(
 func.func @cropped(%ctx: !hip.context, %x: tensor<1x4x8x8xf16>)
     -> tensor<1x4x14x14xf16> {
   %w = hip.constant {value = dense<1.0> : tensor<4x1x2x2xf16>} : tensor<4x1x2x2xf16>
@@ -117,7 +121,8 @@ func.func @cropped(%ctx: !hip.context, %x: tensor<1x4x8x8xf16>)
 // KEEP: a bias is added to the copy.
 // CHECK-LABEL: func.func @with_bias
 // CHECK-NOT: hip.resize
-// CHECK: hip.conv_transpose
+// CHECK-NOT: hip.conv_transpose
+// CHECK: hip.conv(
 func.func @with_bias(%ctx: !hip.context, %x: tensor<1x4x8x8xf16>, %b: tensor<4xf16>)
     -> tensor<1x4x16x16xf16> {
   %w = hip.constant {value = dense<1.0> : tensor<4x1x2x2xf16>} : tensor<4x1x2x2xf16>
@@ -134,7 +139,8 @@ func.func @with_bias(%ctx: !hip.context, %x: tensor<1x4x8x8xf16>, %b: tensor<4xf
 // kernel samples.
 // CHECK-LABEL: func.func @wider_than_resize
 // CHECK-NOT: hip.resize
-// CHECK: hip.conv_transpose
+// CHECK-NOT: hip.conv_transpose
+// CHECK: hip.conv(
 func.func @wider_than_resize(%ctx: !hip.context, %x: tensor<1x2x1x8388609xf32>)
     -> tensor<1x2x1x16777218xf32> {
   %w = hip.constant {value = dense<1.0> : tensor<2x1x1x2xf32>} : tensor<2x1x1x2xf32>
@@ -150,7 +156,8 @@ func.func @wider_than_resize(%ctx: !hip.context, %x: tensor<1x2x1x8388609xf32>)
 // KEEP: N * C * H = 65536 * 32768 output rows, beyond INT32_MAX.
 // CHECK-LABEL: func.func @more_rows_than_resize
 // CHECK-NOT: hip.resize
-// CHECK: hip.conv_transpose
+// CHECK-NOT: hip.conv_transpose
+// CHECK: hip.conv(
 func.func @more_rows_than_resize(%ctx: !hip.context, %x: tensor<1x65536x16384x1xf16>)
     -> tensor<1x65536x32768x1xf16> {
   %w = hip.constant {value = dense<1.0> : tensor<65536x1x2x1xf16>} : tensor<65536x1x2x1xf16>
