@@ -46,7 +46,7 @@ int wrap_scatter_elements(RuntimeState *state, void *data, void *indices,
 
   if (!state || !data || !indices || !updates || !output || !data_shape ||
       !indices_shape) {
-    RUNTIME_DEBUG_LOG("[REAL] wrap_scatter_elements: null argument\n");
+    fprintf(stderr, "error: [REAL] wrap_scatter_elements: null argument\n");
     return -1;
   }
 
