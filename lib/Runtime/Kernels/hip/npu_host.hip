@@ -118,6 +118,8 @@ struct Job {
   std::vector<xrt::run> runs;
   std::vector<std::pair<Stage *, void *>> decodes; // C stage -> out column base
   int ldc = 0;                                     // out row stride (N)
+  int rows = 0;
+  int reduction = 0;
   std::uint32_t seq = 0;
 };
 
@@ -254,6 +256,7 @@ bool StageAlloc(Npu *n, Stage &s, std::size_t bytes) {
 // sync failure latches the NPU off but still releases the gate: the affected
 // call's leading columns are stale, later calls fall back to the GPU path.
 void WorkerLoop(Npu *n) {
+  bool reported_completion = false;
   for (;;) {
     Job job;
     {
@@ -268,11 +271,12 @@ void WorkerLoop(Npu *n) {
     bool failed = false;
     try {
       for (auto &r : job.runs) {
-        if (r.wait(std::chrono::milliseconds(kNpuWaitMs)) ==
-            ERT_CMD_STATE_TIMEOUT) {
+        const auto status = r.wait(std::chrono::milliseconds(kNpuWaitMs));
+        if (status != ERT_CMD_STATE_COMPLETED) {
           n->disabled = true;
-          fprintf(stderr, "npu: launch %d ms timeout, NPU offload disabled\n",
-                  kNpuWaitMs);
+          fprintf(stderr,
+                  "npu: launch failed with XRT state %d, NPU offload disabled\n",
+                  static_cast<int>(status));
           failed = true;
           break;
         }
@@ -308,13 +312,20 @@ void WorkerLoop(Npu *n) {
         hipStreamSynchronize(n->decode_s) != hipSuccess) {
       n->disabled = true;
       fprintf(stderr, "npu: decode stream failed, NPU offload disabled\n");
+      failed = true;
+    }
+    if (!reported_completion && !failed && !job.runs.empty() &&
+        job.runs.size() == job.decodes.size()) {
+      reported_completion = true;
+      fprintf(stderr,
+              "npu: first split completed: M=%d N=%d K=%d launches=%zu\n",
+              job.rows, job.ldc, job.reduction, job.runs.size());
     }
     {
       std::lock_guard<std::mutex> lk(n->q_mu);
       n->worker_done = job.seq;
     }
     n->q_cv.notify_all();
-    (void)failed;
   }
 }
 
@@ -815,6 +826,8 @@ extern "C" int npu_matmul_split(void *stream, const void *A, const void *B,
   //    no runs in flight, so seq (and the parity gate) stays consistent.
   Job job;
   job.ldc = N;
+  job.rows = M;
+  job.reduction = K;
   job.seq = seq;
   for (int rb = 0; rb < nb; ++rb) {
     Stage *ar = AStageFor(n, (K * 64 + rb) * 2 + par, K);
