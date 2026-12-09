@@ -38,16 +38,10 @@ inline bool isFusablePointwise(Operation *op) {
            llvm::all_of(cast->getResultTypes(), isRocMlirCastEndpoint);
   return isa_and_present<
       MulOp, AddOp, MinOp, MaxOp, SiluOp, SigmoidOp, TanhOp, SoftplusOp, GeluOp,
-      BiasGeluOp, FastGeluOp, LeakyReluOp, ReciprocalOp, SqrtOp, DivOp, EqualOp,
-      AndOp, OrOp, NotOp, CosOp, ErfOp, SinOp, CeilOp, RoundOp, AtanOp, FloorOp,
-      ExpOp, LogOp, AbsOp, NegOp, SubOp, LessOp, SignOp, ModOp, WhereOp>(op);
-  return isa_and_present<MulOp, AddOp, MinOp, MaxOp, SiluOp, SigmoidOp, TanhOp,
-                         SoftplusOp, GeluOp, BiasGeluOp, FastGeluOp,
-                         LeakyReluOp, PReluOp, ReciprocalOp, SqrtOp, DivOp,
-                         EqualOp, AndOp, OrOp, NotOp, CosOp, ErfOp, SinOp,
-                         CeilOp, RoundOp, AtanOp, FloorOp, ExpOp, LogOp, AbsOp,
-                         NegOp, SubOp, CastOp, LessOp, SignOp, ModOp, WhereOp>(
-      op);
+      BiasGeluOp, FastGeluOp, LeakyReluOp, PReluOp, ReciprocalOp, SqrtOp, DivOp,
+      EqualOp, AndOp, OrOp, NotOp, CosOp, ErfOp, SinOp, CeilOp, RoundOp, AtanOp,
+      FloorOp, ExpOp, LogOp, AbsOp, NegOp, SubOp, LessOp, SignOp, ModOp,
+      WhereOp>(op);
 }
 
 // View ops that rocMLIR folds into rock.transform maps instead of running as a

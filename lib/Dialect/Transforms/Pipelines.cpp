@@ -478,7 +478,6 @@ void mlir::hip::buildOnnxToHipPipelineHead(OpPassManager &pm,
   } else {
     pm.addPass(createConvertOnnxToHipPass());
   }
-  pm.addPass(createConvertOnnxToHipPass());
   // Turn a nearest upsample written as reshapes, broadcasts and transposes
   // into one hip.resize, before either flow fuses around its parts.
   pm.addNestedPass<func::FuncOp>(createRecognizeNearestUpsamplePass());
