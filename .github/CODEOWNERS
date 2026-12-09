@@ -78,8 +78,8 @@
 /lib/Conversion/HipToTosa/              @asparkhi @sambanerxilinxamd @ayanshul-amd @fhanuman @amd-mingw @edelaye @mingyueliuh
 /include/hip/Conversion/HipToTosa/      @asparkhi @sambanerxilinxamd @ayanshul-amd @fhanuman @amd-mingw @edelaye @mingyueliuh
 /test/lit/Conversion/hip-to-tosa/       @asparkhi @sambanerxilinxamd @ayanshul-amd @fhanuman @amd-mingw @edelaye @mingyueliuh
-/lib/Compiler/RocMlir*                  @asparkhi @sambanerxilinxamd @ayanshul-amd @fhanuman @amd-mingw @edelaye @mingyueliuh
-/include/hip/Compiler/RocMlir*          @asparkhi @sambanerxilinxamd @ayanshul-amd @fhanuman @amd-mingw @edelaye @mingyueliuh
+/lib/Compiler/RocMlir/                  @asparkhi @sambanerxilinxamd @ayanshul-amd @fhanuman @amd-mingw @edelaye @mingyueliuh
+/include/hip/Compiler/RocMlir/          @asparkhi @sambanerxilinxamd @ayanshul-amd @fhanuman @amd-mingw @edelaye @mingyueliuh
 /tools/hip-rocmlir-compiler/            @asparkhi @sambanerxilinxamd @ayanshul-amd @fhanuman @amd-mingw @edelaye @mingyueliuh
 
 # ---------------------------------------------------------------------------

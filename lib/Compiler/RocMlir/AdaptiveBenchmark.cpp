@@ -6,7 +6,7 @@
 // See AdaptiveBenchmark.h. Kept free of HIP and MLIR includes so the GPU-free
 // unit test compiles this file directly.
 
-#include "hip/Compiler/AdaptiveBenchmark.h"
+#include "hip/Compiler/RocMlir/AdaptiveBenchmark.h"
 
 #include <algorithm>
 #include <chrono>

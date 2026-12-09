@@ -6,7 +6,7 @@
 // Moved out of tools/hip-rocmlir-compiler/hip-rocmlir-compiler.cpp so the EP's
 // in-process CompilerDriver can run the same flow. See the header for why.
 
-#include "hip/Compiler/RocMlirKernelCompiler.h"
+#include "hip/Compiler/RocMlir/RocMlirKernelCompiler.h"
 
 #include "hip/Dialect/Hip/IR/HipDialect.h"
 #include "hip/Dialect/Hip/Transforms/Passes.h"

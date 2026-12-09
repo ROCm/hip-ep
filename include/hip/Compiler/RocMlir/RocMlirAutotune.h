@@ -35,8 +35,8 @@
 #ifndef HIP_COMPILER_ROCMLIRAUTOTUNE_H
 #define HIP_COMPILER_ROCMLIRAUTOTUNE_H
 
-#include "hip/Compiler/RocMlirArtifactTarget.h"
-#include "hip/Compiler/RocMlirKernelCompiler.h"
+#include "hip/Compiler/RocMlir/RocMlirArtifactTarget.h"
+#include "hip/Compiler/RocMlir/RocMlirKernelCompiler.h"
 
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/Support/LLVM.h"

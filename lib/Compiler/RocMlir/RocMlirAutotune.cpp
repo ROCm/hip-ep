@@ -6,10 +6,10 @@
 // Benchmarked perfConfig selection. See RocMlirAutotune.h for why this lives
 // in LibHipCompiler rather than in hip-rocmlir-compiler's main().
 
-#include "hip/Compiler/RocMlirAutotune.h"
+#include "hip/Compiler/RocMlir/RocMlirAutotune.h"
 
-#include "hip/Compiler/AdaptiveBenchmark.h"
-#include "hip/Compiler/RocMlirKernelCompiler.h"
+#include "hip/Compiler/RocMlir/AdaptiveBenchmark.h"
+#include "hip/Compiler/RocMlir/RocMlirKernelCompiler.h"
 #include "hip/InitAllPasses.h"
 #include "nearest_conv_tune.h"
 // hip_get_env, not std::getenv: this runs inside the static-CRT EP DLL, whose

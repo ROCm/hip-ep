@@ -12,7 +12,7 @@
 // computation folds away, or that rocMLIR cannot compile, goes back to its
 // hip ops; with strictElementwise only the folded one does.
 
-#include "hip/Compiler/RocMlirKernelCompiler.h"
+#include "hip/Compiler/RocMlir/RocMlirKernelCompiler.h"
 #include "hip/Dialect/Hip/IR/HipDialect.h"
 #include "hip/InitAllPasses.h"
 

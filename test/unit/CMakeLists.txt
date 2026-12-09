@@ -143,7 +143,7 @@ set_target_properties(test-qlpnormalization-ref PROPERTIES
 # file has no HIP or MLIR dependency, so it compiles here directly.
 add_executable(test-adaptive-benchmark
   test_adaptive_benchmark.cpp
-  ${CMAKE_SOURCE_DIR}/lib/Compiler/AdaptiveBenchmark.cpp
+  ${CMAKE_SOURCE_DIR}/lib/Compiler/RocMlir/AdaptiveBenchmark.cpp
 )
 
 target_compile_features(test-adaptive-benchmark PRIVATE cxx_std_17)
