@@ -30,6 +30,7 @@
 #include "hip/Frontend/Ggml/CapturedGraph.h"
 #include "hip/Frontend/Ggml/Error.h"
 #include "hip/Frontend/Ggml/GgmlEmitter.h"
+#include "hip/Frontend/Ggml/GgmlTensor.h"
 #include "hip/Frontend/Ggml/SplitGraph.h"
 
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -257,17 +258,13 @@ void nameValues(
 // Which extents are symbols
 //===----------------------------------------------------------------------===//
 //
-// The split alone says which of its extents are one size: each extent of what
-// it reads (a leaf) and each length of a view the host chose (a run along an
-// extent of its source) is a candidate, a guess of its own. ggml-symbolize-
-// shapes derives the split from the guesses in its order and learns as it
-// goes: where an operation requires two extents equal (a product's shared
-// dimension, the keys as many as the mask is wide, a position per token, a
-// reshape's elements), two guesses are one, or a guess is the number the
-// model's side leaves it (a weight's, a cache's, one an operation makes). A
-// candidate of one is one (a broadcast; a step of one token is code for one
-// row). Each class left that an input carries is a symbol, read where it
-// enters.
+// Each extent of what the split reads that is not the model's (a weight's, a
+// cache's) is a guess, a size of its own; an extent of one is one (a
+// broadcast; a step of one token is code for one row). ggml-symbolize-shapes
+// derives the split from the guesses and the lengths and starts of its views
+// as unknowns, and learns from what the operations require which guesses are
+// one size and which a number. Each class left is a symbol, read where it
+// enters, bounded where the split's views stay inside their sources.
 
 /// Where a symbol is put before the symbolizer derives the rest.
 struct Seed {
@@ -306,62 +303,19 @@ callerSymbols(const std::vector<Seed> &seeds,
 }
 
 /// What ggml-symbolize-shapes inferred of guesses: each guess's class, none
-/// for one it fixed at a number.
-using InferredClasses = std::map<std::string, std::optional<std::string>>;
-
-/// The least value of each symbol at which every view of `module` lies inside
-/// the storage it views. A view at a fixed offset into storage as long as a
-/// symbol (one row of a step's logits) is in bounds only from some length on,
-/// which the code is then compiled - and its guard checks - for.
-std::map<std::string, int64_t> viewMinimums(mlir::ModuleOp module) {
-  std::map<std::string, int64_t> minimums;
-  module.walk([&](mlir::ggml::ViewOp view) {
-    mlir::Value result = view.getResult();
-    mlir::ggml::LayoutAttr arrangement = mlir::ggml::getGgmlLayout(result);
-    std::optional<mlir::ggml::BlockLayout> layout =
-        mlir::ggml::getStorageLayout(result);
-    if (!arrangement || !layout)
-      return;
-    std::optional<mlir::ggml::ShapeExprView> length =
-        mlir::ggml::getShapeExprView(
-            mlir::ggml::deriveStorageByteLength(result));
-    std::optional<mlir::ggml::ShapeExprView> offset =
-        mlir::ggml::getShapeExprView(arrangement.getOffset());
-    std::optional<mlir::ggml::ShapeExprView> span =
-        mlir::ggml::getShapeExprView(mlir::ggml::deriveByteSpan(
-            module.getContext(), arrangement, *layout, view));
-    if (!length || !offset || !span)
-      return;
-    // length - offset - span = slack, which must not be negative.
-    std::map<std::string, int64_t> slack;
-    for (const auto &[symbol, coefficient] : length->terms)
-      slack[symbol.str()] += coefficient;
-    for (const mlir::ggml::ShapeExprView *end : {&*offset, &*span})
-      for (const auto &[symbol, coefficient] : end->terms)
-        slack[symbol.str()] -= coefficient;
-    for (auto it = slack.begin(); it != slack.end();)
-      it = it->second == 0 ? slack.erase(it) : std::next(it);
-    const int64_t constant = length->offset - offset->offset - span->offset;
-    if (slack.size() != 1 || constant >= 0)
-      return;
-    const auto &[symbol, coefficient] = *slack.begin();
-    if (coefficient <= 0)
-      return;
-    int64_t &minimum = minimums.emplace(symbol, 1).first->second;
-    minimum = std::max(minimum, (-constant + coefficient - 1) / coefficient);
-  });
-  return minimums;
-}
+/// for one it fixed at a number, and the least and greatest size of each
+/// class its views allow.
+struct Inferred {
+  std::map<std::string, std::optional<std::string>> classes;
+  std::map<std::string, std::pair<int64_t, int64_t>> bounds;
+};
 
 /// ggml-symbolize-shapes on the split with `seeds`: whether every extent
 /// follows from them (fails as the pass does), or, inferring, which of them
-/// are one size. Not inferring, `minimums` takes the least value of each
-/// symbol its views stay in bounds at.
-InferredClasses symbolize(const capture::CapturedGraph &graph,
-                          const std::vector<Seed> &seeds,
-                          const std::map<std::string, int64_t> &bounds,
-                          bool infer,
-                          std::map<std::string, int64_t> *minimums = nullptr) {
+/// are one size.
+Inferred symbolize(const capture::CapturedGraph &graph,
+                   const std::vector<Seed> &seeds,
+                   const std::map<std::string, int64_t> &bounds, bool infer) {
   hip::ggml::emit::Options options;
   options.callerSymbols = callerSymbols(seeds, bounds, /*products=*/!infer);
   mlir::DialectRegistry registry;
@@ -386,16 +340,21 @@ InferredClasses symbolize(const capture::CapturedGraph &graph,
   manager.addPass(mlir::ggml::createGgmlSymbolizeShapesPass());
   if (mlir::failed(manager.run(*module)))
     fail("the extents do not follow: ", diagnostics);
-  if (minimums)
-    *minimums = viewMinimums(*module);
-  InferredClasses inferred;
-  if (auto inferredAttr =
+  Inferred inferred;
+  if (auto classes =
           (*module)->getAttrOfType<mlir::DictionaryAttr>("ggml.inferred"))
-    for (mlir::NamedAttribute entry : inferredAttr) {
+    for (mlir::NamedAttribute entry : classes) {
       auto root = llvm::dyn_cast<mlir::StringAttr>(entry.getValue());
-      inferred[entry.getName().str()] =
+      inferred.classes[entry.getName().str()] =
           root ? std::optional<std::string>(root.str()) : std::nullopt;
     }
+  if (auto ranges = (*module)->getAttrOfType<mlir::DictionaryAttr>(
+          "ggml.inferred_bounds"))
+    for (mlir::NamedAttribute entry : ranges)
+      if (auto range =
+              llvm::dyn_cast<mlir::DenseI64ArrayAttr>(entry.getValue());
+          range && range.size() == 2)
+        inferred.bounds[entry.getName().str()] = {range[0], range[1]};
   return inferred;
 }
 
@@ -408,212 +367,77 @@ std::vector<bool> modelMemory(const capture::SplitDescription &description) {
   return isModelMemory;
 }
 
-/// The longest a view may be along extent `d` and stay inside
-/// its source, the other extents as they are.
-int64_t viewBound(const capture::SplitDescription &description, int32_t t,
-                  int d) {
-  const capture::SplitDescription::Tensor &x =
-      description.tensors[static_cast<size_t>(t)];
-  int32_t root = x.viewSrc;
-  while (root >= 0 &&
-         description.tensors[static_cast<size_t>(root)].viewSrc >= 0)
-    root = description.tensors[static_cast<size_t>(root)].viewSrc;
-  if (root < 0)
-    return kUnbounded;
-  const capture::SplitDescription::Tensor &storage =
-      description.tensors[static_cast<size_t>(root)];
-  int64_t room =
-      static_cast<int64_t>(storage.nb[3]) * storage.ne[3] -
-      static_cast<int64_t>(x.viewOffs) -
-      hip::ggml::typeLayout(x.type).value_or(hip::ggml::TypeLayout{}).typeSize;
-  for (int e = 0; e < 4; ++e)
-    if (e != d)
-      room -= (x.ne[e] - 1) * static_cast<int64_t>(x.nb[e]);
-  if (x.nb[d] == 0 || room < 0)
-    return kUnbounded;
-  return std::min(kUnbounded, room / static_cast<int64_t>(x.nb[d]) + 1);
-}
-
-/// A candidate: an extent of a leaf that is not the model's, or a length of
-/// a view of a leaf that runs along an extent of it (as stepped as it): a
-/// window into a cache's cells at any length, into anything else short of
-/// all of it (all of it is that extent). A view of a weight, or of what the
-/// split computes, is as long as its structure says.
-bool isCandidate(const capture::SplitDescription &description,
-                 const std::vector<bool> &isModelMemory, int32_t t, int d) {
-  const capture::SplitDescription::Tensor &x =
-      description.tensors[static_cast<size_t>(t)];
-  if (x.op == "NONE")
-    return !isModelMemory[static_cast<size_t>(t)];
-  if (x.op != "VIEW" || x.viewSrc < 0)
-    return false;
-  const capture::SplitDescription::Tensor &from =
-      description.tensors[static_cast<size_t>(x.viewSrc)];
-  // The tail of what the split computes along one dimension (the last of a
-  // fixed number of snapshot slots, as many as a step's tokens): as long as
-  // the request makes it.
-  if (from.op != "NONE" && !from.weight) {
-    int64_t bytes = static_cast<int64_t>(x.nb[0]);
-    for (int e = 0; e < 4; ++e)
-      bytes += (x.ne[e] - 1) * static_cast<int64_t>(x.nb[e]);
-    int64_t fromBytes = static_cast<int64_t>(from.nb[0]);
-    for (int e = 0; e < 4; ++e)
-      fromBytes += (from.ne[e] - 1) * static_cast<int64_t>(from.nb[e]);
-    int64_t varying = 0;
-    for (int e = 0; e < 4; ++e)
-      varying += x.ne[e] != 1;
-    if (varying == 1 && x.ne[d] > 1 && x.nb[d] == from.nb[0] &&
-        x.ne[d] < from.ne[0] &&
-        static_cast<int64_t>(x.viewOffs) + bytes == fromBytes)
-      return true;
-    // Or the first steps of a dimension it has room for more of (the step's
-    // states a gated delta rule keeps, after its rows): as many as the
-    // request makes, its outermost.
-    for (int e = d + 1; e < 4; ++e)
-      if (x.ne[e] != 1)
-        return false;
-    return x.ne[d] > 1 && viewBound(description, t, d) > x.ne[d];
-  }
-  if (from.op != "NONE" || from.weight)
-    return false;
-  const bool cache = isModelMemory[static_cast<size_t>(x.viewSrc)];
-  bool along = false;
-  // A cache's window runs along its cells; what a row holds (a head's
-  // width) the model fixes.
-  for (int e = cache ? 1 : 0; e < 4; ++e)
-    along = along || (from.nb[e] == x.nb[d] &&
-                      (cache ? from.ne[e] >= x.ne[d] : from.ne[e] > x.ne[d]));
-  return along;
-}
-
 /// The symbols of a split (SplitCompiler.h). Empty when no extent is free:
 /// compiled for its sizes.
 capture::SymbolSpec deriveSymbols(const capture::SplitDescription &description,
                                   const capture::CapturedGraph &graph) {
   const std::vector<bool> isModelMemory = modelMemory(description);
-  const auto extent = [&](int32_t t, int d) {
-    return description.tensors[static_cast<size_t>(t)]
-        .ne[static_cast<size_t>(d)];
-  };
   // Only what the capture holds: a tensor it left out is no value to place
   // a guess on.
+  std::vector<Seed> guesses;
+  std::map<std::string, int64_t> guessBounds;
   std::set<int32_t> captured;
   for (const capture::Value &value : graph.values)
     captured.insert(static_cast<int32_t>(describedIndex(value)));
-  std::vector<Seed> guesses;
-  std::map<std::string, int64_t> guessBounds;
-  for (int32_t t : captured)
+  for (int32_t t : captured) {
+    const capture::SplitDescription::Tensor &x =
+        description.tensors[static_cast<size_t>(t)];
+    if (x.op != "NONE" || isModelMemory[static_cast<size_t>(t)])
+      continue;
+    // An extent of one is one - a broadcast, or the one row a decode step
+    // has, the two alike in a capture - except an index list's: rows,
+    // positions, cells, which count whatever they count and never broadcast
+    // (the one row of logits a prompt asks for).
+    const std::optional<std::string> type = hip::ggml::typeName(x.type);
+    const bool indices = type && (*type == "i32" || *type == "i64");
     for (int d = 0; d < 4; ++d)
-      if (isCandidate(description, isModelMemory, t, d) && extent(t, d) > 1) {
+      if (x.ne[static_cast<size_t>(d)] > 1 ||
+          (indices && d == 0 && x.ne[0] == 1)) {
         guesses.push_back({t, d, "g" + std::to_string(guesses.size())});
         guessBounds[guesses.back().symbol] = kUnbounded;
       }
+  }
   if (guesses.empty())
     return {};
-  const InferredClasses inferred =
+  const Inferred inferred =
       symbolize(graph, guesses, guessBounds, /*infer=*/true);
-  const auto classOf = [&](const Seed &guess) -> std::optional<std::string> {
-    auto found = inferred.find(guess.symbol);
-    return found == inferred.end() ? std::nullopt : found->second;
-  };
 
-  // A size the code reads from an input of its: one only views have is no
-  // value the code could know.
-  std::set<std::string> inputClasses;
-  for (const Seed &guess : guesses)
-    if (std::optional<std::string> c = classOf(guess);
-        c &&
-        description.tensors[static_cast<size_t>(guess.tensor)].op == "NONE")
-      inputClasses.insert(*c);
-
-  // A class only views have, as large at this size as an input's (a step's
-  // kept states, as many as its tokens up to their number): that input's,
-  // while the two agree - which the guard checks before code of it runs
-  // another split. Of inputs alike, the one most extents are (the step's
-  // tokens, rather than the rows it returns).
-  std::map<std::string, int64_t> inputValues;
-  std::map<std::string, int> inputMembers;
-  for (const Seed &guess : guesses)
-    if (std::optional<std::string> c = classOf(guess);
-        c && inputClasses.count(*c)) {
-      inputValues.emplace(*c, extent(guess.tensor, guess.dimension));
-      ++inputMembers[*c];
-    }
-  // Only a class a cache's window is of: what the step writes into its
-  // cache is what it computed.
-  std::set<std::string> cacheWindows;
-  for (const Seed &guess : guesses) {
-    const capture::SplitDescription::Tensor &x =
-        description.tensors[static_cast<size_t>(guess.tensor)];
-    if (std::optional<std::string> c = classOf(guess);
-        c && x.op == "VIEW" && x.viewSrc >= 0 &&
-        isModelMemory[static_cast<size_t>(x.viewSrc)])
-      cacheWindows.insert(*c);
-  }
-  std::map<std::string, std::string> adopted;
-  for (const Seed &guess : guesses) {
-    std::optional<std::string> c = classOf(guess);
-    if (!c || inputClasses.count(*c) || !cacheWindows.count(*c) ||
-        description.tensors[static_cast<size_t>(guess.tensor)].op != "VIEW")
-      continue;
-    const int64_t value = extent(guess.tensor, guess.dimension);
-    std::optional<std::string> best;
-    for (const auto &[input, inputValue] : inputValues)
-      if (inputValue == value &&
-          (!best || inputMembers[input] > inputMembers[*best]))
-        best = input;
-    if (best)
-      adopted.emplace(*c, *best);
-  }
-
-  // Each class left a symbol, s0, s1, ... in the order they are read.
+  // Each class a symbol, s0, s1, ... in the order they are read.
   std::map<std::string, std::string> names;
   std::vector<Seed> seeds;
-  std::map<std::string, int64_t> bounds;
+  std::map<std::string, int64_t> maxima;
+  std::map<std::string, int64_t> minima;
   for (const Seed &guess : guesses) {
-    std::optional<std::string> c = classOf(guess);
-    if (c && adopted.count(*c))
-      c = adopted.at(*c);
-    if (!c || !inputClasses.count(*c))
+    auto found = inferred.classes.find(guess.symbol);
+    if (found == inferred.classes.end() || !found->second)
       continue;
-    auto [name, inserted] = names.emplace(*c, "");
-    if (inserted)
+    const std::string &root = *found->second;
+    auto [name, inserted] = names.emplace(root, "");
+    if (inserted) {
       name->second = "s" + std::to_string(names.size() - 1);
-    seeds.push_back({guess.tensor, guess.dimension, name->second});
-    int64_t &maximum = bounds.emplace(name->second, kUnbounded).first->second;
-    const capture::SplitDescription::Tensor &viewed =
-        description.tensors[static_cast<size_t>(guess.tensor)];
-    if (viewed.op == "VIEW") {
-      const capture::SplitDescription::Tensor &from =
-          description.tensors[static_cast<size_t>(viewed.viewSrc)];
-      // A tail moves its start with its length: at most all of its source.
-      int64_t bytes = static_cast<int64_t>(viewed.nb[0]);
-      int64_t fromBytes = static_cast<int64_t>(from.nb[0]);
-      for (int e = 0; e < 4; ++e) {
-        bytes += (viewed.ne[e] - 1) * static_cast<int64_t>(viewed.nb[e]);
-        fromBytes += (from.ne[e] - 1) * static_cast<int64_t>(from.nb[e]);
+      int64_t minimum = 1, maximum = kUnbounded;
+      if (auto range = inferred.bounds.find(root);
+          range != inferred.bounds.end()) {
+        minimum = std::max(minimum, range->second.first);
+        maximum = std::min(maximum, range->second.second);
       }
-      const bool tail =
-          from.op != "NONE" && !from.weight &&
-          static_cast<int64_t>(viewed.viewOffs) + bytes == fromBytes &&
-          viewed.nb[guess.dimension] == from.nb[0];
-      maximum = std::min(maximum, tail ? from.ne[0]
-                                       : viewBound(description, guess.tensor,
-                                                   guess.dimension));
+      minima[name->second] = minimum;
+      maxima[name->second] = maximum;
     }
+    seeds.push_back({guess.tensor, guess.dimension, name->second});
   }
   if (seeds.empty())
     return {};
-  std::map<std::string, int64_t> minimums;
-  symbolize(graph, seeds, bounds, /*infer=*/false, &minimums);
+  // As the code is compiled: what does not follow from them is compiled for
+  // its sizes.
+  symbolize(graph, seeds, maxima, /*infer=*/false);
 
   std::map<std::string, capture::SymbolSpec::Symbol> symbols;
   for (const Seed &seed : seeds) {
     capture::SymbolSpec::Symbol &symbol = symbols[seed.symbol];
     symbol.name = seed.symbol;
-    if (auto found = minimums.find(seed.symbol); found != minimums.end())
-      symbol.minimum = found->second;
-    symbol.maximum = bounds.at(seed.symbol);
+    symbol.minimum = minima.at(seed.symbol);
+    symbol.maximum = maxima.at(seed.symbol);
     symbol.places.push_back({seed.tensor, seed.dimension, 1});
   }
   capture::SymbolSpec spec;

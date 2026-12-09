@@ -454,11 +454,10 @@ void testAttentionLayerSymbols() {
         "a row per token is written");
   check(symbolAt(spec, layer.leafIndex("ROCm0#node_1#0"), 1) == tokens,
         "the copy's rows are the positions RoPE turns");
-  check(symbolAt(spec, layer.cacheWindowIndex(), 2) == slots,
-        "the window is as wide as the mask");
-  check(symbolAt(spec, layer.leafIndex("ROCm0#node_1#0"), 0) == nullptr &&
-            symbolAt(spec, layer.cacheWindowIndex(), 0) == nullptr,
-        "a product's shared extent and a head are the weight's");
+  check(symbolAt(spec, layer.leafIndex("ROCm0#node_1#0"), 0) == nullptr,
+        "a product's shared extent is the weight's");
+  check(symbolAt(spec, layer.cacheWindowIndex(), 2) == nullptr,
+        "the window's width is derived, not read");
   for (int d = 0; d < 4; ++d) {
     check(symbolAt(spec, layer.leafIndex("blk.0.attn_q.weight"), d) == nullptr,
           "the weight is fixed");
@@ -466,7 +465,8 @@ void testAttentionLayerSymbols() {
           "the cache is fixed");
   }
   check(slots->maximum == 1024,
-        "the window is bounded by the cache it is a window of");
+        "the mask is as wide as the window, bounded by the cache it is a "
+        "window of");
 }
 
 void testEqualExtentsAreSeparateSymbols() {
@@ -476,8 +476,6 @@ void testEqualExtentsAreSeparateSymbols() {
   const auto *slots = symbolAt(spec, layer.leafIndex("kq_mask"), 0);
   check(tokens && slots && tokens != slots,
         "256 tokens and 256 slots are two symbols");
-  check(symbolAt(spec, layer.cacheWindowIndex(), 2) == slots,
-        "the window is the slots");
   check(symbolAt(spec, layer.leafIndex("ROCm0#node_1#0"), 1) == tokens,
         "the copy's rows are the tokens");
 }
@@ -488,9 +486,7 @@ void testSingleTokenIsStatic() {
   check(symbolAt(spec, layer.leafIndex("inp_pos"), 0) == nullptr,
         "one token is no symbol");
   const auto *slots = symbolAt(spec, layer.leafIndex("kq_mask"), 0);
-  check(slots != nullptr &&
-            symbolAt(spec, layer.cacheWindowIndex(), 2) == slots,
-        "the slots still are");
+  check(slots != nullptr, "the slots still are");
 }
 
 /// A split reading a copy the scheduler made of a tensor computed elsewhere:

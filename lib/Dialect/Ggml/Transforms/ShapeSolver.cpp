@@ -1,0 +1,360 @@
+/*
+ * Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+ * Licensed under the MIT License.
+ */
+
+//===- ShapeSolver.cpp - Equations over a captured graph's sizes ---------===//
+//
+// Gaussian elimination over the integers, kept exact: an equation eliminates
+// an unknown whose coefficient divides the rest of it, which every equation of
+// one unknown has (it holds at the captured sizes) and every equation the
+// graph makes of two extents being one has. One where no coefficient divides
+// teaches nothing, and is dropped rather than approximated.
+//
+//===----------------------------------------------------------------------===//
+
+#include "hip/Dialect/Ggml/Transforms/ShapeSolver.h"
+
+#include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/Sequence.h"
+#include "llvm/Support/MathExtras.h"
+
+#include <cstdlib>
+#include <tuple>
+
+namespace mlir::ggml {
+
+using shape_expr::constant;
+using shape_expr::symbol;
+
+ShapeSolver::Expr ShapeSolver::declare(StringRef name, int64_t value,
+                                       Origin origin) {
+  auto existing = unknowns.find(name);
+  if (existing != unknowns.end())
+    return symbol(existing->first());
+  auto [entry, inserted] = unknowns.try_emplace(
+      saver.save(name),
+      Unknown{value, origin, static_cast<unsigned>(order.size())});
+  (void)inserted;
+  order.push_back(entry->first());
+  return symbol(entry->first());
+}
+
+void ShapeSolver::declareProduct(StringRef product, StringRef a, StringRef b) {
+  products.push_back({saver.save(product), saver.save(a), saver.save(b)});
+  for (shape_expr::Arithmetic *into : {&arithmetic, &resolving, &multiplying})
+    into->declareProduct(products.back()[0], products.back()[1],
+                         products.back()[2]);
+}
+
+std::optional<int64_t> ShapeSolver::valueOf(StringRef name) const {
+  auto found = unknowns.find(name);
+  if (found == unknowns.end())
+    return std::nullopt;
+  return found->second.value;
+}
+
+FailureOr<int64_t> ShapeSolver::evaluate(const Expr &expression) const {
+  int64_t total = expression.offset;
+  for (auto [name, coefficient] : expression.terms) {
+    std::optional<int64_t> value = valueOf(name);
+    int64_t scaled = 0;
+    if (!value || llvm::MulOverflow(coefficient, *value, scaled) ||
+        llvm::AddOverflow(total, scaled, total))
+      return failure();
+  }
+  return total;
+}
+
+bool ShapeSolver::isFree(StringRef name) const {
+  return unknowns.count(name) && !solved.count(name);
+}
+
+ShapeSolver::Expr ShapeSolver::resolve(const Expr &expression) const {
+  // Most extents name no unknown that was solved: nothing to do.
+  if (llvm::none_of(expression.terms, [&](const auto &term) {
+        return solved.count(term.first) || isProductName(term.first);
+      }))
+    return expression;
+  SmallVector<std::pair<StringRef, int64_t>, 4> terms;
+  int64_t offset = expression.offset;
+  bool overflow = false;
+  for (auto [name, coefficient] : expression.terms) {
+    Expr value = symbol(name);
+    if (auto found = solved.find(name); found != solved.end()) {
+      value = found->second;
+    } else if (isProductName(name)) {
+      // A declared product of factors since solved is what they make.
+      for (const auto &[product, a, b] : products) {
+        if (product != name || (!solved.count(a) && !solved.count(b)))
+          continue;
+        shape_expr::Arithmetic multiply = arithmetic;
+        multiply.clearFailure();
+        Expr made = multiply.multiply(resolve(symbol(a)), resolve(symbol(b)));
+        if (!multiply.hasFailure())
+          value = made;
+        break;
+      }
+    }
+    for (auto [term, factor] : value.terms) {
+      int64_t scaled = 0;
+      overflow |= llvm::MulOverflow(factor, coefficient, scaled);
+      terms.emplace_back(term, scaled);
+    }
+    int64_t scaled = 0;
+    overflow |= llvm::MulOverflow(value.offset, coefficient, scaled) ||
+                llvm::AddOverflow(offset, scaled, offset);
+  }
+  resolving.clearFailure();
+  Expr result = resolving.normalize(terms, offset);
+  return overflow || resolving.hasFailure() ? expression : result;
+}
+
+bool ShapeSolver::isProductName(StringRef name) const {
+  return llvm::any_of(products,
+                      [&](const auto &entry) { return entry[0] == name; });
+}
+
+std::optional<ShapeSolver::Expr>
+ShapeSolver::linearize(ArrayRef<Product> sum) const {
+  multiplying.clearFailure();
+  Expr total = constant(0);
+  for (const Product &product : sum) {
+    Expr made = constant(1);
+    for (const Expr &factor : product)
+      made = multiplying.multiply(made, resolve(factor));
+    total = multiplying.add(total, made);
+  }
+  if (multiplying.hasFailure())
+    return std::nullopt;
+  return total;
+}
+
+LogicalResult ShapeSolver::equate(const Expr &lhs, const Expr &rhs,
+                                  std::string &reason) {
+  return equate(ArrayRef<Product>{Product{lhs}},
+                ArrayRef<Product>{Product{rhs}}, reason);
+}
+
+LogicalResult ShapeSolver::equate(ArrayRef<Product> lhs, ArrayRef<Product> rhs,
+                                  std::string &reason) {
+  // Both sides at the captured sizes: the one solution every equation has.
+  const auto value = [&](ArrayRef<Product> sum) -> FailureOr<int64_t> {
+    int64_t total = 0;
+    for (const Product &product : sum) {
+      int64_t made = 1;
+      for (const Expr &factor : product) {
+        FailureOr<int64_t> at = evaluate(factor);
+        if (failed(at) || llvm::MulOverflow(made, *at, made))
+          return failure();
+      }
+      if (llvm::AddOverflow(total, made, total))
+        return failure();
+    }
+    return total;
+  };
+  FailureOr<int64_t> left = value(lhs), right = value(rhs);
+  if (failed(left) || failed(right)) {
+    reason = "an extent cannot be evaluated at the captured sizes";
+    return failure();
+  }
+  if (*left != *right) {
+    reason = "requires " + std::to_string(*left) + " to be " +
+             std::to_string(*right);
+    return failure();
+  }
+
+  Pending equation{SmallVector<Product, 2>(lhs.begin(), lhs.end()),
+                   SmallVector<Product, 2>(rhs.begin(), rhs.end())};
+  std::optional<Expr> l = linearize(lhs), r = linearize(rhs);
+  if (!l || !r) {
+    pending.push_back(std::move(equation));
+    return success();
+  }
+  shape_expr::Arithmetic local = arithmetic;
+  local.clearFailure();
+  const Expr difference = local.add(*l, local.scale(*r, -1));
+  if (!local.hasFailure())
+    (void)eliminate(difference);
+  retryPending();
+  return success();
+}
+
+bool ShapeSolver::eliminate(const Expr &difference) {
+  if (difference.terms.empty())
+    return false;
+  // The unknown to eliminate: one whose coefficient divides the rest, a
+  // view's start before its length before an input's extent, and of alike
+  // the one declared last, so that the first of a class names it. An input's
+  // extent is never made what a view's start or length is: those are fixed
+  // at a number when nothing else decides them, the input's would be too.
+  const auto divides = [&](int64_t coefficient) {
+    if (difference.offset % coefficient != 0)
+      return false;
+    return llvm::all_of(difference.terms, [&](const auto &term) {
+      return term.second % coefficient == 0;
+    });
+  };
+  const auto originOf = [&](StringRef name) {
+    auto unknown = unknowns.find(name);
+    return unknown == unknowns.end() ? Origin::Input : unknown->second.origin;
+  };
+  const auto rank = [&](StringRef name, int64_t coefficient) {
+    auto unknown = unknowns.find(name);
+    return std::make_tuple(static_cast<int>(originOf(name)),
+                           std::abs(coefficient),
+                           -static_cast<int64_t>(unknown->second.ordinal));
+  };
+  const bool onlyInputs = llvm::all_of(difference.terms, [&](const auto &t) {
+    return originOf(t.first) == Origin::Input;
+  });
+  std::optional<std::pair<StringRef, int64_t>> pivot;
+  for (const auto &[name, coefficient] : difference.terms) {
+    if (!unknowns.count(name) || !divides(coefficient) ||
+        (originOf(name) == Origin::Input && !onlyInputs))
+      continue;
+    if (!pivot || rank(name, coefficient) < rank(pivot->first, pivot->second))
+      pivot = std::make_pair(name, coefficient);
+  }
+  if (!pivot)
+    return false;
+
+  // difference = coefficient * x + rest = 0, so x = -rest / coefficient.
+  shape_expr::Arithmetic local = arithmetic;
+  local.clearFailure();
+  SmallVector<std::pair<StringRef, int64_t>, 4> rest;
+  for (const auto &term : difference.terms)
+    if (term.first != pivot->first)
+      rest.push_back(term);
+  Expr value = local.divide(
+      local.scale(local.normalize(rest, difference.offset), -1), pivot->second);
+  if (local.hasFailure())
+    return false;
+  substitute(pivot->first, value);
+  return true;
+}
+
+void ShapeSolver::substitute(StringRef name, const Expr &value) {
+  shape_expr::Arithmetic local = arithmetic;
+  for (auto &entry : solved) {
+    Expr &expression = entry.second;
+    auto term = llvm::find_if(expression.terms,
+                              [&](const auto &t) { return t.first == name; });
+    if (term == expression.terms.end())
+      continue;
+    const int64_t coefficient = term->second;
+    SmallVector<std::pair<StringRef, int64_t>, 4> rest;
+    for (const auto &t : expression.terms)
+      if (t.first != name)
+        rest.push_back(t);
+    local.clearFailure();
+    Expr replaced = local.add(local.normalize(rest, expression.offset),
+                              local.scale(value, coefficient));
+    if (!local.hasFailure())
+      expression = replaced;
+  }
+  solved[name] = value;
+  changed = true;
+}
+
+void ShapeSolver::retryPending() {
+  bool progress = true;
+  while (progress) {
+    progress = false;
+    for (size_t i : llvm::seq<size_t>(pending.size())) {
+      std::optional<Expr> l = linearize(pending[i].lhs),
+                          r = linearize(pending[i].rhs);
+      if (!l || !r)
+        continue;
+      pending.erase(pending.begin() + i);
+      shape_expr::Arithmetic local = arithmetic;
+      local.clearFailure();
+      const Expr difference = local.add(*l, local.scale(*r, -1));
+      if (!local.hasFailure())
+        (void)eliminate(difference);
+      progress = true;
+      break;
+    }
+  }
+}
+
+bool ShapeSolver::fix(StringRef name) {
+  std::optional<int64_t> value = valueOf(name);
+  if (!value)
+    return false;
+  const Expr resolved = resolve(symbol(name));
+  if (resolved.isConstant())
+    return false;
+  shape_expr::Arithmetic local = arithmetic;
+  local.clearFailure();
+  const Expr difference = local.add(resolved, constant(-*value));
+  if (local.hasFailure() || !eliminate(difference))
+    return false;
+  retryPending();
+  return true;
+}
+
+bool ShapeSolver::pin(Origin origin, bool zeroOnly, bool undecidedOnly) {
+  bool any = false;
+  for (StringRef name : order) {
+    const Unknown &unknown = unknowns.find(name)->second;
+    if (unknown.origin != origin || (zeroOnly && unknown.value != 0))
+      continue;
+    if (undecidedOnly &&
+        llvm::all_of(resolve(symbol(name)).terms, [&](const auto &term) {
+          auto other = unknowns.find(term.first);
+          return other == unknowns.end() ||
+                 other->second.origin == Origin::Input;
+        }))
+      continue;
+    any = fix(name) || any;
+  }
+  return any;
+}
+
+bool ShapeSolver::fixInputProducts() {
+  SmallVector<StringRef> inputs;
+  for (const Pending &equation : pending) {
+    // The equation's linear part, which must be a number, and the free
+    // inputs its other products multiply.
+    shape_expr::Arithmetic local = arithmetic;
+    local.clearFailure();
+    Expr linear = constant(0);
+    SmallVector<StringRef> multiplied;
+    bool numbers = true;
+    for (auto [sum, sign] :
+         {std::make_pair(ArrayRef<Product>(equation.lhs), int64_t{1}),
+          std::make_pair(ArrayRef<Product>(equation.rhs), int64_t{-1})}) {
+      for (const Product &product : sum) {
+        if (std::optional<Expr> made = linearize(ArrayRef<Product>{product})) {
+          linear = local.add(linear, local.scale(*made, sign));
+          continue;
+        }
+        for (const Expr &factor : product)
+          for (const auto &[name, coefficient] : resolve(factor).terms) {
+            auto unknown = unknowns.find(name);
+            if (unknown == unknowns.end() ||
+                unknown->second.origin != Origin::Input)
+              numbers = false;
+            multiplied.push_back(name);
+          }
+      }
+    }
+    if (numbers && !local.hasFailure() && linear.isConstant())
+      inputs.append(multiplied);
+  }
+  bool any = false;
+  for (StringRef name : inputs)
+    any = fix(name) || any;
+  return any;
+}
+
+SmallVector<StringRef> ShapeSolver::getFree(Origin origin) const {
+  SmallVector<StringRef> free;
+  for (StringRef name : order)
+    if (unknowns.find(name)->second.origin == origin && isFree(name))
+      free.push_back(name);
+  return free;
+}
+
+} // namespace mlir::ggml
