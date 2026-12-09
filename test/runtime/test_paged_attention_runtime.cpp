@@ -17,6 +17,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <set>
 #include <string>
 
@@ -423,7 +424,49 @@ static void testRuntimeTuningClassKey() {
   CHECK(differs(base, info, &m, false));
   CHECK(std::strstr(other, "_mrope_r64_t11_h11_w10_layout1_scale0.5_rows4096"));
 }
+void testGenericRuntimeCacheCapacity() {
+  hip_paged_attention_f16_desc d{};
+  d.phase = HIP_PAGED_ATTENTION_DECODE;
+  d.batch = 1;
+  d.tokens = 1;
+  d.num_heads = 8;
+  d.kv_num_heads = 2;
+  d.head_dim = 80; // Generic compatibility geometry.
+  d.num_pages = 4096;
+  d.page_size = 32;
+  d.table_columns = 4096;
+  d.local_window_size = -1;
+  constexpr size_t limit = 256;
+  std::map<std::string, int> cache;
+  std::set<std::string> observed;
+  char key[768];
+  for (int length = 1; length <= 1024; ++length) {
+    const hip_paged_attention_runtime_info info{0, 1, length, length};
+    CHECK(
+        hipdnn_ep::pagedRuntimeKey(key, sizeof(key), d, info, nullptr, false));
+    observed.insert(key);
+    auto entry =
+        hipdnn_ep::detail::pagedRuntimeCacheEntry<limit>(cache, key, length);
+    CHECK(entry->second == length);
+    CHECK(cache.size() <= limit);
+  }
+  CHECK(observed.size() == 1024);
+  CHECK(cache.size() == limit);
+  const auto snapshot = cache;
+  for (int hit = 0; hit < 8; ++hit) {
+    auto entry =
+        hipdnn_ep::detail::pagedRuntimeCacheEntry<limit>(cache, key, -1);
+    CHECK(entry->second == 1024);
+    CHECK(cache == snapshot); // A hit must neither evict nor replace a value.
+  }
+  std::map<std::string, int> singleton;
+  hipdnn_ep::detail::pagedRuntimeCacheEntry<1>(singleton, "a", 1);
+  hipdnn_ep::detail::pagedRuntimeCacheEntry<1>(singleton, "b", 2);
+  CHECK(singleton.size() == 1 && singleton.count("b") == 1);
+}
+
 int main() {
+  testGenericRuntimeCacheCapacity();
   testRuntimeLutKey();
   testRuntimeTuningClassKey();
   testCompiledPageBoundary();

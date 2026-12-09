@@ -859,8 +859,9 @@ static int runtime_impl(
     return HIP_PAGED_ATTENTION_INVALID_ARGUMENT;
   const std::string key(key_buffer), cache_key = std::to_string(device) + ":" + key;
   if (!mrope_input && !gqa_paged_fast_geometry(d)) {
-    auto generic=runtime_configs.emplace(cache_key,
-        hipdnn_ep::PagedAttentionResult{GqaPagedConfig{},"fallback:main-generic"}).first;
+    auto generic = hipdnn_ep::detail::pagedRuntimeCacheEntry<kRuntimeConfigCapacity>(
+        runtime_configs, cache_key,
+        hipdnn_ep::PagedAttentionResult{GqaPagedConfig{}, "fallback:main-generic"});
     runtime_last_key=generic->first.c_str()+cache_key.size()-key.size();
     runtime_last_source=generic->second.source.c_str();
     return launch(generic->second.config);

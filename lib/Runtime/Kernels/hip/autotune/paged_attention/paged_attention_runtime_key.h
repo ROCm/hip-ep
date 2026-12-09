@@ -6,9 +6,23 @@
 #include "hip_custom_kernels.h"
 #include <cmath>
 #include <cstdio>
+#include <utility>
 
 namespace hipdnn_ep {
 namespace detail {
+// The generic compatibility route has exact length keys too. Keep its
+// scalar configurations bounded, and leave existing entries intact on hits.
+template <size_t MaxEntries, typename Cache>
+inline typename Cache::iterator pagedRuntimeCacheEntry(
+    Cache &cache, const typename Cache::key_type &key,
+    typename Cache::mapped_type initial) {
+  static_assert(MaxEntries > 0, "Page runtime cache must have positive capacity");
+  auto found = cache.find(key);
+  if (found != cache.end()) return found;
+  if (cache.size() >= MaxEntries) cache.erase(cache.begin());
+  return cache.emplace(key, std::move(initial)).first;
+}
+
 inline bool pagedFormatKey(char *buffer, size_t capacity,
     const hip_paged_attention_f16_desc &d, const hip_paged_attention_runtime_info &info,
     const hip_paged_attention_mrope_f16_desc *mrope, bool online,
