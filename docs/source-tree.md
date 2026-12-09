@@ -6,8 +6,10 @@ Licensed under the MIT License.
 # Source tree and ownership
 
 Public C++ declarations live under `include/hip`; implementations live under
-the matching component in `lib`. Compiler C declarations use `include/hip-c`
-and their implementation uses `lib/CAPI`, following MLIR and torch-mlir.
+the matching component in `lib`. Each dialect has its own `Dialect/<Name>`
+directory: GGML, HIP, HIPSR and ONNX. Compiler C declarations use
+`include/hip-c` and their implementation uses `lib/CAPI`, following MLIR and
+torch-mlir.
 
 | Component | Current owner |
 |---|---|
@@ -18,6 +20,8 @@ and their implementation uses `lib/CAPI`, following MLIR and torch-mlir.
 | Compiler C API | [Public headers](../include/hip-c) and [implementation](../lib/CAPI) |
 | Host LLVM translation and artifact linking | [Target/LLVM](../lib/Target/LLVM) |
 | Runtime wrappers and current device kernels | [Runtime](../lib/Runtime) |
+| ggml split capture and emission as the ggml dialect | [Public headers](../include/hip/Frontend/Ggml) and [implementation](../lib/Frontend/Ggml) |
+| llama.cpp ggml backend library (`libhipep_backend`) | [HipepBackend](../lib/HipepBackend) |
 | MorphiZen and ONNX Runtime adapter | [EP integration](../backend-mlir-compiler) |
 
 Use `hip/Dialect/Hip/{IR,Transforms}` and `hip-c/compiler_api.h` for new code.

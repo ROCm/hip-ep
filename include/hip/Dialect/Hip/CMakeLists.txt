@@ -9,6 +9,7 @@ foreach(header IN ITEMS
     IR/HipBufferize.h
     IR/HipConstantData.h
     IR/HipDialect.h
+    IR/HipKQuant.h
     IR/HipShapeUtils.h
     IR/RuntimeAccessOpInterface.h
     Transforms/BufferUtils.h
