@@ -305,6 +305,11 @@ Practical implications:
 - **Prefix your symbols.** Use `vendor_wrap_alloc` rather than
   `wrap_alloc`, `amd_internal_kernel_x` rather than `kernel_x`. This
   keeps deliberate overrides explicit and accidents impossible.
+- For a vendor-prefixed runtime call emitted directly in an inference graph
+  body, attach the `hip.runtime_status` unit attribute to the `llvm.call`
+  before `GenerateInterface`. Use it only on calls returning `i32` with
+  zero meaning success; a nonzero result stops the graph and is returned
+  to the caller.
 - **Audit your bitcode's symbol table** before shipping. `nm`,
   `llvm-nm`, or `dumpbin /symbols` will list everything your
   bitcode defines; cross-check against the in-tree runtime's
