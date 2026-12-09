@@ -160,6 +160,24 @@ inline int hipdnn_ep_gemm_family_reuse_max_ratio() {
   return ratio;
 }
 
+// Take wrap_gemm's algo for a new problem from the offline LUT
+// (real/gemm_lut/README.md) before family reuse and the benchmark. Default on;
+// HIPDNN_EP_GEMM_LUT=0 selects as before, which is the A/B control.
+inline bool hipdnn_ep_gemm_lut_enabled() {
+  static const bool enabled =
+      hipdnn_ep::env_enabled_default_on("HIPDNN_EP_GEMM_LUT");
+  return enabled;
+}
+
+// HIPDNN_EP_GEMM_LUT_LOG=1 (or HIPDNN_EP_DEBUG=1) logs which LUT wrap_gemm
+// uses and whether each new problem hits, misses or rejects its row.
+inline bool hipdnn_ep_gemm_lut_log_enabled() {
+  static const bool enabled =
+      hipdnn_ep::env_enabled("HIPDNN_EP_GEMM_LUT_LOG") ||
+      hipdnn_ep_debug_enabled();
+  return enabled;
+}
+
 inline bool hipdnn_ep_perf_enabled() {
   // PERF intentionally does NOT inherit from HIPDNN_EP_DEBUG: enabling PERF
   // forces a hipStreamSynchronize on every inference (so hipEventElapsedTime

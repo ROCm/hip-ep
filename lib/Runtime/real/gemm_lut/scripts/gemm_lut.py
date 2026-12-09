@@ -1,0 +1,795 @@
+#!/usr/bin/env python3
+
+#
+# Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+# Licensed under the MIT License.
+#
+
+"""Maintain wrap_gemm's offline hipBLASLt LUT (see ../README.md).
+
+    collect    HIPDNN_EP_DEBUG=1 logs of model runs -> problem inventory
+    extract    ONNX graphs -> problem inventory, for models that cannot be run
+    measure    run gemm-lut-sweep over the inventory -> sweep results
+    finalists  sweep results -> the inventory with each problem's finalists
+    build      sweep results (of a run over the finalists) -> lut/<arch>.json
+    check      validate lut/<arch>.json as lib/Runtime/CMakeLists.txt reads it
+
+The inventory (shapes/*.csv) lists one wrap_gemm problem per row, keyed like
+wrap_gemm's algo cache: m, n, k, trans_a, trans_b, type, bias (the fused
+bias epilogue), plus the models that issue it.
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import math
+import re
+import subprocess
+import sys
+from collections import Counter, defaultdict
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+LUT_DIR = HERE.parent / "lut"
+SCHEMA_VERSION = 1
+
+# wrap_gemm typeCode (gemm.cpp) <-> inventory / LUT type names.
+TYPE_CODES = {"f16": 0, "f32": 1, "f64": 2, "bf16": 3}
+TYPE_NAMES = {v: k for k, v in TYPE_CODES.items()}
+# ONNX TensorProto element types wrap_gemm can be handed. BFLOAT16 is left
+# out: the importer maps it to f32, so a bf16 Gemm never compiles.
+ONNX_TYPES = {1: "f32", 10: "f16", 11: "f64"}
+
+KEY_FIELDS = ("m", "n", "k", "trans_a", "trans_b", "type", "bias")
+INVENTORY_FIELDS = KEY_FIELDS + ("models",)
+
+
+def bias_epilogue(has_c, beta, c_dim0, c_dim1, n, type_name):
+    """wrap_gemm's use_bias_epilogue: a [N] / [1, N] C added with beta 1."""
+    return (
+        has_c
+        and beta == 1.0
+        and c_dim0 == 1
+        and c_dim1 == n
+        and type_name in ("f16", "f32", "bf16")
+    )
+
+
+# ---------------------------------------------------------------------------
+# Inventory
+# ---------------------------------------------------------------------------
+
+
+def key_tuple(row):
+    return tuple(row[f] if f == "type" else int(row[f]) for f in KEY_FIELDS)
+
+
+def read_inventory(path):
+    inv = {}
+    if path and Path(path).exists():
+        with open(path, newline="") as f:
+            for row in csv.DictReader(line for line in f if not line.startswith("#")):
+                inv[key_tuple(row)] = set(filter(None, row["models"].split(";")))
+    return inv
+
+
+def write_inventory(path, inv):
+    def order(key):
+        m, n, k, ta, tb, t, bias = key
+        return (t, bias, ta, tb, n, k, m)
+
+    with open(path, "w", newline="") as f:
+        f.write(
+            "# wrap_gemm problems for the offline LUT; see lib/Runtime/real/gemm_lut/README.md.\n"
+        )
+        w = csv.writer(f, lineterminator="\n")
+        w.writerow(INVENTORY_FIELDS)
+        for key in sorted(inv, key=order):
+            w.writerow(list(key) + [";".join(sorted(inv[key]))])
+
+
+def merge(inv, keys, model):
+    added = 0
+    for key in keys:
+        if key not in inv:
+            inv[key] = set()
+            added += 1
+        inv[key].add(model)
+    return added
+
+
+def print_keys(keys, label):
+    print(f"{label}: {len(keys)} problems")
+    for key in sorted(keys, key=lambda k: (k[5], k[6], k[3], k[4], k[1], k[2], k[0])):
+        m, n, k, ta, tb, t, bias = key
+        print(f"  M={m:<6} N={n:<6} K={k:<6} transA={ta} transB={tb} {t} bias={bias}")
+
+
+# ---------------------------------------------------------------------------
+# collect: HIPDNN_EP_DEBUG=1 logs
+# ---------------------------------------------------------------------------
+
+WRAP_GEMM_RE = re.compile(
+    r"wrap_gemm: M=(\d+), N=(\d+), K=(\d+), transA=(\d+), transB=(\d+), alpha=([-\d.e+]+), "
+    r"beta=([-\d.e+]+), typeCode=(\d+), C=(\S+), cDim0=(\d+), cDim1=(\d+)"
+)
+
+
+CACHED_RE = re.compile(
+    r"wrap_gemm: cached algo for M=(\d+) N=(\d+) K=(\d+) transA=(\d+) transB=(\d+) \(ws=\d+, solution=(-?\d+)\)"
+)
+
+
+def key_from_line(line):
+    """The key of a `[REAL] wrap_gemm: M=...` debug line, else None."""
+    mt = WRAP_GEMM_RE.search(line)
+    if not mt:
+        return None
+    m, n, k, ta, tb = (int(mt.group(i)) for i in range(1, 6))
+    beta = float(mt.group(7))
+    type_name = TYPE_NAMES.get(int(mt.group(8)))
+    if type_name is None:
+        return None
+    c = mt.group(9).rstrip(",")
+    has_c = not (re.fullmatch(r"(0x)?0+", c) or c in ("(nil)", "nil"))
+    bias = bias_epilogue(
+        has_c, beta, int(mt.group(10)), int(mt.group(11)), n, type_name
+    )
+    return (m, n, k, ta, tb, type_name, int(bias))
+
+
+def counts_from_log(path):
+    """{key: wrap_gemm calls} of a HIPDNN_EP_DEBUG=1 log."""
+    counts = Counter()
+    with open(path, errors="replace") as f:
+        for line in f:
+            key = key_from_line(line)
+            if key:
+                counts[key] += 1
+    return counts
+
+
+def picks_from_log(path):
+    """{key: solutions} wrap_gemm selected in a HIPDNN_EP_DEBUG=1 log: each `cached algo` line
+    belongs to the call logged before it."""
+    picks, last = defaultdict(set), None
+    with open(path, errors="replace") as f:
+        for line in f:
+            key = key_from_line(line)
+            if key:
+                last = key
+                continue
+            mt = CACHED_RE.search(line)
+            if (
+                mt
+                and last
+                and tuple(int(x) for x in mt.groups()[:5]) == last[:5]
+                and int(mt.group(6)) >= 0
+            ):
+                picks[last].add(int(mt.group(6)))
+    return picks
+
+
+def keys_from_log(path):
+    return set(counts_from_log(path))
+
+
+def cmd_collect(args):
+    keys = set()
+    for log in args.log:
+        keys |= keys_from_log(log)
+    print_keys(keys, f"{args.model} (from {len(args.log)} log(s))")
+    if args.shapes:
+        inv = read_inventory(args.shapes)
+        added = merge(inv, keys, args.model)
+        write_inventory(args.shapes, inv)
+        print(f"{args.shapes}: {added} new, {len(inv)} total")
+
+
+# ---------------------------------------------------------------------------
+# extract: ONNX graphs
+# ---------------------------------------------------------------------------
+
+
+class GraphShapes:
+    """Element types and dims (int, dim_param string or None) of a graph's values, as ONNX
+    Runtime sees them when it loads the model: saved value_info plus ONNX shape inference.
+    Data propagation stands in for ONNX Runtime's own, which resolves exported
+    Shape -> Gather -> Concat -> Reshape chains to static dims.
+    """
+
+    def __init__(self, model):
+        import onnx
+
+        try:
+            inferred = onnx.shape_inference.infer_shapes(
+                model, strict_mode=False, data_prop=True
+            )
+        except (
+            Exception
+        ) as e:  # contrib ops or a >2 GB proto: keep the saved value_info
+            print(
+                f"  shape inference skipped ({type(e).__name__}); using saved value_info"
+            )
+            inferred = model
+        self.info = {}
+        g = inferred.graph
+        for vi in list(g.input) + list(g.output) + list(g.value_info):
+            t = vi.type.tensor_type
+            dims = None
+            if t.HasField("shape"):
+                dims = [
+                    d.dim_value
+                    if d.HasField("dim_value")
+                    else (d.dim_param if d.HasField("dim_param") else None)
+                    for d in t.shape.dim
+                ]
+            self.info[vi.name] = (t.elem_type, dims)
+        for init in model.graph.initializer:
+            self.info[init.name] = (init.data_type, list(init.dims))
+        for node in model.graph.node:
+            if node.op_type == "Constant":
+                for a in node.attribute:
+                    if a.name == "value":
+                        self.info[node.output[0]] = (a.t.data_type, list(a.t.dims))
+
+    def type(self, name):
+        return self.info.get(name, (0, None))[0]
+
+    def dims(self, name):
+        return self.info.get(name, (0, None))[1]
+
+
+def is_static(dims):
+    return dims is not None and all(isinstance(d, int) and d > 0 for d in dims)
+
+
+def same_dim(a, b):
+    """TensorShapeProto dimension equality: both values equal, or both params equal."""
+    return a is not None and b is not None and a == b
+
+
+def resolve(dim, overrides):
+    if isinstance(dim, int) and dim > 0:
+        return dim
+    if isinstance(dim, str) and dim in overrides:
+        return overrides[dim]
+    return None
+
+
+def gemm_attrs(node):
+    attrs = {"alpha": 1.0, "beta": 1.0, "transA": 0, "transB": 0}
+    for a in node.attribute:
+        if a.name in ("alpha", "beta"):
+            attrs[a.name] = a.f
+        elif a.name in ("transA", "transB"):
+            attrs[a.name] = a.i
+    return attrs
+
+
+def extract_keys(model_path, overrides):
+    counts, unresolved = extract_counts(model_path, overrides)
+    return set(counts), unresolved
+
+
+def extract_counts(model_path, overrides):
+    """{key: Gemm nodes} of the wrap_gemm problems a model issues: its Gemm nodes plus the MatMul + Add pairs ONNX
+    Runtime's level-1 MatMulAddFusion (onnxruntime/core/optimizer/matmul_add_fusion.cc, 1.31)
+    rewrites to Gemm before the graph reaches the execution provider. `overrides` gives values
+    for symbolic dims, used only to size the problem: like ONNX Runtime, the fusion decision sees
+    the graph's own shapes, so a symbolic dim still blocks fusing an N-D MatMul.
+    """
+    import onnx
+
+    model = onnx.load(model_path, load_external_data=False)
+    shapes = GraphShapes(model)
+    g = model.graph
+    producer = {o: n for n in g.node for o in n.output}
+    consumers = defaultdict(list)  # value -> one entry per (node, input slot) edge
+    for n in g.node:
+        for name in n.input:
+            if name:
+                consumers[name].append(n)
+    graph_outputs = {o.name for o in g.output}
+    keys, unresolved = Counter(), []
+
+    def add_key(m, n, k, ta, tb, type_name, has_c, beta, c_dims, where):
+        if None in (m, n, k):
+            unresolved.append(where)
+            return
+        c_dim0, c_dim1 = 1, 1
+        if has_c and c_dims is not None:
+            if len(c_dims) == 1:
+                c_dim0, c_dim1 = 1, resolve(c_dims[0], overrides)
+            elif len(c_dims) == 2:
+                c_dim0, c_dim1 = (
+                    resolve(c_dims[0], overrides),
+                    resolve(c_dims[1], overrides),
+                )
+        bias = bias_epilogue(has_c, beta, c_dim0, c_dim1, n, type_name)
+        keys[(m, n, k, ta, tb, type_name, int(bias))] += 1
+
+    # Level-1 MatMulAddFusion keeps the Q/K/V and output projections of a post-LN attention
+    # block apart for AttentionFusion (its AttentionPatternCache), for N-D MatMuls only.
+    attn_ln, attn_add = set(), set()
+
+    def attention_pattern(matmul, add):
+        parent = producer.get(matmul.input[0])
+        if (parent is not None and id(parent) in attn_ln) or id(add) in attn_add:
+            return True
+        if parent is None or parent.op_type != "LayerNormalization":
+            return False
+        edges = [c for o in parent.output if o for c in consumers.get(o, [])]
+        adds = [c for c in edges if c.op_type == "Add"]
+        n_mm = sum(c.op_type == "MatMul" for c in edges)
+        n_shape = sum(c.op_type == "Shape" for c in edges)
+        if len(adds) == 1 and n_mm == 3 and n_shape == len(edges) - 4:
+            ln_add = adds[0]
+            other = (
+                ln_add.input[1]
+                if ln_add.input[0] == parent.output[0]
+                else ln_add.input[0]
+            )
+            attn_add_node = producer.get(other)
+            if attn_add_node is not None and attn_add_node.op_type == "Add":
+                attn_ln.add(id(parent))
+                attn_add.add(id(attn_add_node))
+                return True
+        return False
+
+    for node in g.node:
+        if node.op_type == "Gemm" and node.domain in ("", "ai.onnx"):
+            type_name = ONNX_TYPES.get(shapes.type(node.input[0]))
+            a, b = shapes.dims(node.input[0]), shapes.dims(node.input[1])
+            if (
+                type_name is None
+                or a is None
+                or b is None
+                or len(a) != 2
+                or len(b) != 2
+            ):
+                continue
+            at = gemm_attrs(node)
+            ta, tb = at["transA"], at["transB"]
+            m = resolve(a[1] if ta else a[0], overrides)
+            k = resolve(a[0] if ta else a[1], overrides)
+            n = resolve(b[0] if tb else b[1], overrides)
+            has_c = len(node.input) > 2 and bool(node.input[2])
+            c_dims = shapes.dims(node.input[2]) if has_c else None
+            add_key(m, n, k, ta, tb, type_name, has_c, at["beta"], c_dims, node.name)
+            continue
+
+        if node.op_type != "MatMul" or node.domain not in ("", "ai.onnx"):
+            continue
+        out = node.output[0]
+        edges = consumers.get(out, [])
+        if len(edges) != 1 or out in graph_outputs:
+            continue
+        add = edges[0]
+        if add.op_type != "Add" or add.domain not in ("", "ai.onnx"):
+            continue
+        if shapes.type(node.input[0]) != shapes.type(add.input[0]):
+            continue
+        type_name = ONNX_TYPES.get(shapes.type(node.input[0]))
+        a, b = shapes.dims(node.input[0]), shapes.dims(node.input[1])
+        if type_name is None or a is None or b is None or len(b) != 2:
+            continue
+        need_reshape = len(a) != 2
+        if need_reshape:
+            if attention_pattern(node, add):
+                continue
+            if (
+                not is_static(a)
+                or not isinstance(b[0], int)
+                or not isinstance(b[1], int)
+            ):
+                continue
+        bias_name = add.input[1] if add.input[0] == out else add.input[0]
+        c = shapes.dims(bias_name)
+        if c is None:
+            continue
+        valid = (
+            (len(c) == 1 and same_dim(c[0], b[1]))
+            or (not need_reshape and len(c) == 2 and c[0] == 1 and same_dim(c[1], b[1]))
+            or (
+                not need_reshape
+                and len(c) == 2
+                and same_dim(c[0], a[0])
+                and (c[1] == 1 or same_dim(c[1], b[1]))
+            )
+        )
+        if not valid:
+            continue
+        if need_reshape:
+            m = math.prod(a[:-1])
+        else:
+            m = resolve(a[0], overrides)
+        add_key(
+            m,
+            resolve(b[1], overrides),
+            resolve(b[0], overrides),
+            0,
+            0,
+            type_name,
+            True,
+            1.0,
+            c,
+            node.name,
+        )
+
+    return keys, unresolved
+
+
+def parse_dims(items):
+    out = {}
+    for item in items or []:
+        name, _, value = item.partition("=")
+        out[name] = int(value)
+    return out
+
+
+def cmd_extract(args):
+    overrides = parse_dims(args.dim)
+    keys = set()
+    for path in args.onnx:
+        k, unresolved = extract_keys(path, overrides)
+        print_keys(k, f"{path}")
+        if unresolved:
+            print(
+                f"  {len(unresolved)} Gemm(s) with a symbolic dim not given by --dim, e.g. {unresolved[0]}"
+            )
+        keys |= k
+    if args.shapes:
+        inv = read_inventory(args.shapes)
+        added = merge(inv, keys, args.model)
+        write_inventory(args.shapes, inv)
+        print(f"{args.shapes}: {added} new, {len(inv)} total")
+
+
+# ---------------------------------------------------------------------------
+# measure: gemm_lut_sweep
+# ---------------------------------------------------------------------------
+
+
+def cmd_measure(args):
+    cmd = [args.sweep, "--shapes", args.shapes, "--out", args.out] + (
+        args.sweep_args or []
+    )
+    print(" ".join(cmd), flush=True)
+    return subprocess.call(cmd)
+
+
+# ---------------------------------------------------------------------------
+# build / check: lut/<arch>.json
+# ---------------------------------------------------------------------------
+
+
+def kernel_hash(name):
+    """64-bit FNV-1a, as gemmLutKernelHash in lib/Runtime/real/gemm_lut.h."""
+    h = 0xCBF29CE484222325
+    for byte in name.encode():
+        h = ((h ^ byte) * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
+    return f"0x{h:016x}"
+
+
+def read_results(path):
+    meta, rows = {}, []
+    with open(path, newline="") as f:
+        lines = []
+        for line in f:
+            if line.startswith("#"):
+                name, _, value = line[1:].strip().partition("=")
+                meta[name] = value
+            else:
+                lines.append(line)
+        rows = list(csv.DictReader(lines))
+    return meta, rows
+
+
+def results_by_key(paths):
+    """{key: [result rows]} over sweep runs that must share one hipBLASLt stamp."""
+    meta, runs = None, defaultdict(list)
+    for path in paths:
+        m, rows = read_results(path)
+        stamp = {
+            k: m.get(k) for k in ("gpu_arch", "hipblaslt_version", "hipblaslt_revision")
+        }
+        if meta is None:
+            meta = stamp
+        elif stamp != meta:
+            sys.exit(f"{path} was measured on {stamp}, not {meta}")
+        for row in rows:
+            runs[key_tuple(row)].append(row)
+    return meta, runs
+
+
+def cmd_finalists(args):
+    """The inventory plus, per problem, the leaders of earlier runs: each run's fastest
+    `--top` confirmed solutions, its wrap_gemm best and the heuristic's first pick, plus the
+    solutions wrap_gemm picked in the sessions of `--picks` logs. A sweep over it times those
+    against each other and against wrap_gemm's own leaders, which differ between processes
+    because getAllAlgos does not return a fixed order."""
+    _, runs = results_by_key(args.results)
+    inv = read_inventory(args.shapes)
+    picked = defaultdict(set)
+    for log in args.picks or []:
+        for key, sols in picks_from_log(log).items():
+            picked[key] |= sols
+    with open(args.out, "w", newline="") as f:
+        f.write(f"# finalists of {len(args.results)} sweep run(s) over {args.shapes}\n")
+        w = csv.writer(f, lineterminator="\n")
+        w.writerow(INVENTORY_FIELDS + ("finalists",))
+        for key in inv:
+            sols = set(picked.get(key, ()))
+            for row in runs.get(key, []):
+                sols |= {
+                    int(row[c])
+                    for c in ("solution", "main_solution", "heuristic_solution")
+                }
+                sols |= {
+                    int(item.split(":")[0])
+                    for item in row["top"].split(";")[: args.top]
+                    if item
+                }
+            sols.discard(-1)
+            w.writerow(
+                list(key)
+                + [";".join(sorted(inv[key])), ";".join(map(str, sorted(sols)))]
+            )
+    print(
+        f"{args.out}: {len(inv)} problems, {sum(1 for k in inv if k in runs)} with finalists"
+    )
+
+
+def parse_top(row):
+    return {
+        int(s): float(us)
+        for s, us in (item.split(":") for item in row.get("top", "").split(";") if item)
+    }
+
+
+def cmd_build(args):
+    meta, runs = results_by_key(args.results)
+    entries, slower, split = [], [], []
+    for key, rows in runs.items():
+        # Runs disagree when candidates are within noise of each other. Of the solutions
+        # some run picked (their kernel names are known), keep the one that stays closest
+        # to each run's fastest, by the rounds every run timed it in; without those, the
+        # one most runs picked.
+        by_solution = defaultdict(list)
+        for row in rows:
+            by_solution[int(row["solution"])].append(row)
+        tops = [parse_top(row) for row in rows]
+
+        def spread(sol):
+            return [t[sol] / min(t.values()) for t in tops]
+
+        timed = [s for s in by_solution if all(s in t for t in tops)]
+        if timed:
+            solution = min(timed, key=lambda s: (max(spread(s)), sum(spread(s))))
+            us_runs = [t[solution] for t in tops]
+        else:
+            solution = min(
+                by_solution,
+                key=lambda s: (
+                    -len(by_solution[s]),
+                    sum(float(r["us"]) for r in by_solution[s]),
+                ),
+            )
+            us_runs = [float(r["us"]) for r in by_solution[solution]]
+        picks = by_solution[solution]
+        us = sorted(us_runs)[len(us_runs) // 2]
+        # Each run against the best of wrap_gemm's own candidates in that process.
+        gains = [
+            float(r["main_us"]) / t.get(solution, float(r["us"]))
+            for r, t in zip(rows, tops)
+        ]
+        main_us = sorted(float(r["main_us"]) for r in rows)[len(rows) // 2]
+        m, n, k, ta, tb, t, bias = key
+        entries.append(
+            {
+                "m": m,
+                "n": n,
+                "k": k,
+                "trans_a": ta,
+                "trans_b": tb,
+                "type": t,
+                "bias": bool(bias),
+                "solution": solution,
+                "kernel_hash": kernel_hash(picks[0]["kernel"]),
+                "us": round(us, 2),
+                "main_us": round(main_us, 2),
+                "agree": f"{len(picks)}/{len(rows)}",
+                "models": picks[0]["models"],
+                "kernel": picks[0]["kernel"],
+            }
+        )
+        entries[-1]["_gains"] = gains
+        if min(gains) < 1.0:
+            slower.append(entries[-1])
+        if len(picks) < len(rows):
+            split.append(entries[-1])
+
+    entries.sort(
+        key=lambda e: (
+            e["type"],
+            e["bias"],
+            e["trans_a"],
+            e["trans_b"],
+            e["n"],
+            e["k"],
+            e["m"],
+        )
+    )
+    gains = sorted(g for e in entries for g in e.pop("_gains"))
+    doc = {
+        "schema_version": SCHEMA_VERSION,
+        "gpu_arch": meta["gpu_arch"],
+        "hipblaslt_version": int(meta["hipblaslt_version"]),
+        "hipblaslt_revision": meta["hipblaslt_revision"],
+        "sdk": args.sdk,
+        "entries": entries,
+    }
+    out = Path(args.out) if args.out else LUT_DIR / f"{meta['gpu_arch']}.json"
+    write_lut(out, doc)
+    check_lut(out)
+    print(
+        f"{out}: {len(entries)} entries for {meta['gpu_arch']} (hipBLASLt {meta['hipblaslt_version']} "
+        f"{meta['hipblaslt_revision']}); per run, the best of wrap_gemm's own candidates over the "
+        f"entry: min {gains[0]:.3f}x, median {gains[len(gains) // 2]:.3f}x, max {gains[-1]:.3f}x"
+    )
+    for e in slower:
+        print(
+            f"  slower than wrap_gemm's best in a run: M={e['m']} N={e['n']} K={e['k']} ({e['us']} us)"
+        )
+    for e in split:
+        print(
+            f"  runs split ({e['agree']}): M={e['m']} N={e['n']} K={e['k']} -> solution {e['solution']}"
+        )
+
+
+def write_lut(path, doc):
+    """One entry per line, the kilobyte kernel name last, so diffs stay readable."""
+    head = {k: v for k, v in doc.items() if k != "entries"}
+    lines = ["{"]
+    lines += [f"  {json.dumps(k)}: {json.dumps(v)}," for k, v in head.items()]
+    lines.append('  "entries": [')
+    body = [f"    {json.dumps(e)}" for e in doc["entries"]]
+    lines.append(",\n".join(body))
+    lines.append("  ]")
+    lines.append("}")
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    Path(path).write_text("\n".join(lines) + "\n", newline="\n")
+
+
+def check_lut(path):
+    """Reject a table lib/Runtime/CMakeLists.txt or the runtime would read differently."""
+    doc = json.loads(Path(path).read_text())
+    errors = []
+    if doc.get("schema_version") != SCHEMA_VERSION:
+        errors.append(
+            f"schema_version {doc.get('schema_version')}, expected {SCHEMA_VERSION}"
+        )
+    arch = doc.get("gpu_arch", "")
+    if not re.fullmatch(r"gfx[0-9a-f]+", arch):
+        errors.append(f"gpu_arch {arch!r}")
+    if (
+        not isinstance(doc.get("hipblaslt_version"), int)
+        or doc["hipblaslt_version"] <= 0
+    ):
+        errors.append(f"hipblaslt_version {doc.get('hipblaslt_version')!r}")
+    if not doc.get("hipblaslt_revision") or '"' in doc["hipblaslt_revision"]:
+        errors.append(f"hipblaslt_revision {doc.get('hipblaslt_revision')!r}")
+    seen = set()
+    for i, e in enumerate(doc.get("entries", [])):
+        where = f"entry {i}"
+        for f in ("m", "n", "k", "solution"):
+            if (
+                not isinstance(e.get(f), int)
+                or isinstance(e.get(f), bool)
+                or e[f] < (1 if f != "solution" else 0)
+            ):
+                errors.append(f"{where}: {f} {e.get(f)!r}")
+        for f in ("trans_a", "trans_b"):
+            if e.get(f) not in (0, 1) or isinstance(e.get(f), bool):
+                errors.append(f"{where}: {f} {e.get(f)!r}")
+        if e.get("type") not in TYPE_CODES:
+            errors.append(f"{where}: type {e.get('type')!r}")
+        if not isinstance(e.get("bias"), bool) or (
+            e["bias"] and e.get("type") == "f64"
+        ):
+            errors.append(
+                f"{where}: bias {e.get('bias')!r} with type {e.get('type')!r}"
+            )
+        if not re.fullmatch(r"0x[0-9a-f]{16}", str(e.get("kernel_hash"))):
+            errors.append(f"{where}: kernel_hash {e.get('kernel_hash')!r}")
+        elif e.get("kernel") and kernel_hash(e["kernel"]) != e["kernel_hash"]:
+            errors.append(f"{where}: kernel_hash does not match kernel")
+        key = tuple(e.get(f) for f in KEY_FIELDS)
+        if key in seen:
+            errors.append(f"{where}: duplicate key {key}")
+        seen.add(key)
+    if errors:
+        sys.exit(f"{path}:\n  " + "\n  ".join(errors))
+    return doc
+
+
+def cmd_check(args):
+    for path in args.lut or sorted(LUT_DIR.glob("*.json")):
+        doc = check_lut(path)
+        print(f"{path}: ok, {len(doc['entries'])} entries")
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    c = sub.add_parser("collect", help="HIPDNN_EP_DEBUG=1 logs -> inventory")
+    c.add_argument("--log", nargs="+", required=True)
+    c.add_argument(
+        "--model", required=True, help="tag recorded for these problems, e.g. sd15"
+    )
+    c.add_argument("--shapes", help="inventory csv to merge into (omit to only print)")
+    c.set_defaults(func=cmd_collect)
+
+    e = sub.add_parser("extract", help="ONNX graphs -> inventory")
+    e.add_argument("--onnx", nargs="+", required=True)
+    e.add_argument("--model", required=True)
+    e.add_argument(
+        "--dim", nargs="*", help="name=value for symbolic dims, to size 2-D Gemms"
+    )
+    e.add_argument("--shapes")
+    e.set_defaults(func=cmd_extract)
+
+    m = sub.add_parser("measure", help="run gemm-lut-sweep over an inventory")
+    m.add_argument("--sweep", required=True, help="the gemm-lut-sweep executable")
+    m.add_argument("--shapes", required=True)
+    m.add_argument("--out", required=True, help="results csv")
+    m.add_argument(
+        "--sweep-args", nargs=argparse.REMAINDER, help="passed through to the sweep"
+    )
+    m.set_defaults(func=cmd_measure)
+
+    f = sub.add_parser(
+        "finalists", help="sweep results -> inventory with finalists, for a final run"
+    )
+    f.add_argument("--results", nargs="+", required=True)
+    f.add_argument("--shapes", required=True, help="the inventory the runs measured")
+    f.add_argument("--top", type=int, default=4, help="leaders taken from each run")
+    f.add_argument(
+        "--picks",
+        nargs="*",
+        help="HIPDNN_EP_DEBUG=1 logs of HIPDNN_EP_GEMM_LUT=0 sessions",
+    )
+    f.add_argument("--out", required=True)
+    f.set_defaults(func=cmd_finalists)
+
+    b = sub.add_parser("build", help="sweep results -> lut/<arch>.json")
+    b.add_argument(
+        "--results", nargs="+", required=True, help="results of one or more sweep runs"
+    )
+    b.add_argument(
+        "--sdk", required=True, help="the ROCm SDK package measured, for the record"
+    )
+    b.add_argument("--out", help="default: lut/<gpu_arch>.json")
+    b.set_defaults(func=cmd_build)
+
+    k = sub.add_parser("check", help="validate lut/*.json")
+    k.add_argument("--lut", nargs="*")
+    k.set_defaults(func=cmd_check)
+
+    args = p.parse_args(argv)
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
