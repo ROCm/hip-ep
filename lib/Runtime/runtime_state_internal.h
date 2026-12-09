@@ -408,7 +408,7 @@ hipError_t hipdnn_ep_state_device_free(RuntimeState *state, void *ptr);
 // (residency_budget.h). Reserve BEFORE the allocation and release exactly the
 // bytes that were allocated. reserve_device_bytes returns false when the charge
 // would exceed a configured budget, in which case nothing was charged and the
-// caller must not allocate. With no budget configured it only accounts.
+// caller must not allocate. With an unlimited budget it only accounts.
 bool hipdnn_ep_state_reserve_device_bytes(RuntimeState *state, size_t bytes);
 void hipdnn_ep_state_release_device_bytes(size_t bytes);
 

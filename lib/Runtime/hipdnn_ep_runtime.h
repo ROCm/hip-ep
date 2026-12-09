@@ -536,9 +536,9 @@ void hipdnn_ep_log_device_memory(RuntimeState *state);
 // and partitions stop over-committing each other. See
 // docs/design/weight-residency-design.md, rollout step 2.
 
-// Set the process budget in bytes; 0 means unlimited (accounting only), which
-// is the default. The first call wins.
-void hipdnn_ep_residency_budget_init(size_t budget_bytes);
+// Set the process budget in bytes; 0 means unlimited (accounting only). The
+// first call wins; a later `is_default` call is ignored without a warning.
+void hipdnn_ep_residency_budget_init(size_t budget_bytes, int is_default);
 
 // Charge `bytes`. Returns 0 when charged, non-zero when it would exceed the
 // budget (nothing charged).
