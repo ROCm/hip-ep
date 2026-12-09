@@ -80,11 +80,12 @@ namespace {
 /// broadcast copies each input element along the axes it grows. hip.expand
 /// does not implement the interface, whose other users would also rebuild
 /// it on 8-bit types; this pass keeps the element type.
-static OpOperand *getMovedOperand(Operation *move) {
+/// With `overBroadcasts` false a hip.expand is not a move.
+static OpOperand *getMovedOperand(Operation *move, bool overBroadcasts = true) {
   if (!move || move->getNumResults() != 1)
     return nullptr;
   if (auto expand = dyn_cast<ExpandOp>(move))
-    return &expand.getInputMutable();
+    return overBroadcasts ? &expand.getInputMutable() : nullptr;
   auto interface = dyn_cast<ElementMoveOpInterface>(move);
   if (!interface || !interface.movesElements())
     return nullptr;
@@ -153,11 +154,12 @@ static bool isSameMove(Operation *lhs, Operation *rhs) {
 /// The moves that produce `value`, from the last one back, while each moves
 /// the elements of one static operand and has `reader` (for the last one) or
 /// the move after it as its only reader.
-static SmallVector<Operation *> getMoveChain(Value value, Operation *reader) {
+static SmallVector<Operation *> getMoveChain(Value value, Operation *reader,
+                                             bool overBroadcasts) {
   SmallVector<Operation *> chain;
   while (Operation *move = value.getDefiningOp()) {
     auto type = dyn_cast<RankedTensorType>(value.getType());
-    OpOperand *moved = getMovedOperand(move);
+    OpOperand *moved = getMovedOperand(move, overBroadcasts);
     if (!moved || !type || !type.hasStaticShape() ||
         !llvm::all_of(value.getUsers(),
                       [&](Operation *user) { return user == reader; }))
@@ -172,7 +174,7 @@ static SmallVector<Operation *> getMoveChain(Value value, Operation *reader) {
 /// Rebuilds `op` on the inputs of the move chains that feed it and replays
 /// one chain on its result. Returns false, leaving the IR unchanged, when
 /// `op` does not commute with its producers or would not gain.
-static bool hoist(Operation *op, RewriterBase &rewriter) {
+static bool hoist(Operation *op, RewriterBase &rewriter, bool overBroadcasts) {
   auto dps = dyn_cast<DestinationStyleOpInterface>(op);
   if (!dps || dps.getNumDpsInits() != 1 || op->getNumResults() != 1)
     return false;
@@ -198,7 +200,7 @@ static bool hoist(Operation *op, RewriterBase &rewriter) {
       continue;
     if (type != resultType)
       return false;
-    chains.push_back(getMoveChain(input->get(), op));
+    chains.push_back(getMoveChain(input->get(), op, overBroadcasts));
     if (chains.back().empty())
       return false;
     movedInputs.push_back(input);
@@ -294,7 +296,7 @@ void HoistPointwiseOverUpsamplePass::runOnOperation() {
   });
   IRRewriter rewriter(&getContext());
   for (Operation *op : candidates)
-    if (hoist(op, rewriter))
+    if (hoist(op, rewriter, hoistOverBroadcasts))
       ++NumOpsHoisted;
 }
 

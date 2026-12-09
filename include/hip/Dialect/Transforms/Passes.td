@@ -237,8 +237,18 @@ def HoistPointwiseOverUpsamplePass
 
     Pipeline placement: in the shared ONNX-to-HIP head, after
     `--convert-onnx-to-hip`, so that on the rocMLIR path the fusion sees the
-    op next to the producer of the upsample input.
+    op next to the producer of the upsample input. The head runs it with
+    `over-broadcasts=false`: a rocMLIR kernel reads a broadcast as a view, so
+    an op on the broadcast tensor costs no launch there, while the hoisted op
+    leaves the epilogue of the kernel it was in and becomes a kernel of its
+    own (matmul + mask arithmetic behind an Expand: +7% on gfx1151). The
+    default flow runs the pass once more behind the head with broadcasts
+    taken.
   }];
+  let options = [
+    Option<"hoistOverBroadcasts", "over-broadcasts", "bool", /*default=*/"true",
+           "Also move a pointwise op in front of a hip.expand">,
+  ];
   let dependentDialects = ["mlir::tensor::TensorDialect"];
 }
 
