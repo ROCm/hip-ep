@@ -496,11 +496,12 @@ on the runtime flash kernel, so it never reaches this merge.
 f16 prefill (value head dim equal to the query's, padded head dim at most 256)
 whose query sequence times key sequence is at least that many scores per head
 is split into the two matmuls and the softmax, and then merges here. The EP
-sets it to `HIPDNN_EP_MHA_DECOMPOSE_PREFILL_MIN_SCORES`, else 2^24 (4096 x
-4096). `0` keeps every f16 prefill on the runtime kernel, and so does
+sets it to `HIPDNN_EP_MHA_DECOMPOSE_PREFILL_MIN_SCORES`, else `0`, until a
+large prefill is measured against the runtime kernel for accuracy and speed.
+`0` keeps every f16 prefill on the runtime kernel, and so does
 `HIPDNN_EP_ROCMLIR_NO_ATTENTION=1`, since a split without the merge would write
-the score matrix to memory. The artifact target records the value as `-mha=<n>`
-after `+attention`.
+the score matrix to memory. The artifact target records a nonzero value as
+`-mha=<n>` after `+attention`.
 
 The runtime kernel keeps f16 scores in fp32 through the scale and the softmax;
 a split writes them as f16 unless this merge keeps them on chip. The pass option

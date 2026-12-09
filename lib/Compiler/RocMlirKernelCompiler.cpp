@@ -461,8 +461,8 @@ int64_t resolveRocMlirMhaPrefillMinScores() {
                     "HIPDNN_EP_MHA_DECOMPOSE_PREFILL_MIN_SCORES='"
                  << env << "' (expected a score count)\n";
   }
-  // 4096 x 4096 scores per head.
-  return int64_t(1) << 24;
+  // Off: no prefill size has been measured to beat the runtime flash kernel.
+  return 0;
 }
 
 bool rocMlirMhaDecomposesF16(ArrayRef<std::string> accelTypes) {

@@ -95,8 +95,8 @@ void testArtifactTarget() {
   setEnv("HIPDNN_EP_ROCMLIR_NO_ATTENTION", nullptr);
   setEnv("HIPDNN_EP_ROCMLIR_ATTENTION_F32_MIN_SCORE_BYTES", nullptr);
   setEnv("HIPDNN_EP_MHA_DECOMPOSE_PREFILL_MIN_SCORES", nullptr);
-  // 2^24 scores per head, the default f16 prefill threshold.
-  const std::string attn = "+attention-mha=16777216";
+  // The f16 prefill threshold defaults to 0, which records no -mha=.
+  const std::string attn = "+attention";
 
   setEnv("HIPDNN_EP_ROCMLIR_AUTOTUNE", nullptr);
   setEnv("HIPDNN_EP_ROCMLIR_SPLITK", nullptr);

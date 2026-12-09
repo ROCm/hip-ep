@@ -358,7 +358,7 @@ class TestMultiHeadAttention:
         [
             # Threshold 0 keeps every f16 prefill on the runtime kernel.
             ("0", False),
-            # The default threshold (2^24 scores) is far above this shape.
+            # The default threshold is 0.
             (None, False),
             # No attention merge: the split would write the score matrix.
             ("1", True),
@@ -367,7 +367,7 @@ class TestMultiHeadAttention:
     def test_f16_prefill_keeps_runtime_kernel(
         self, rocmlir_session, monkeypatch, min_scores, no_attention
     ):
-        """Threshold 0, a small prefill, and NO_ATTENTION keep the runtime op."""
+        """Threshold 0, the default, and NO_ATTENTION keep the runtime op."""
         if min_scores is not None:
             monkeypatch.setenv("HIPDNN_EP_MHA_DECOMPOSE_PREFILL_MIN_SCORES", min_scores)
         if no_attention:
