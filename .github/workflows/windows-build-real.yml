@@ -187,11 +187,13 @@ jobs:
           # kernel DLLs so the shim's module-relative lookup finds them on
           # test machines (the CMake-baked default path only exists on this
           # build runner).
-          if [ -d third_party/runtime_k ]; then
-            mkdir -p staging/bin/runtime_k
-            cp third_party/runtime_k/*.xclbin \
-               third_party/runtime_k/insts_*.txt staging/bin/runtime_k/
-          fi
+          for runtime in runtime_k runtime_q4; do
+            if [ -d "third_party/$runtime" ]; then
+              mkdir -p "staging/bin/$runtime"
+              cp third_party/$runtime/*.xclbin \
+                 third_party/$runtime/*.txt "staging/bin/$runtime/"
+            fi
+          done
 
           # Smoke: every per-arch kernel DLL must be present in staging/bin/
           # (LlvmIrJit dlopens custom_kernels_<gcnArchName>.dll at runtime).
