@@ -27,6 +27,14 @@
 // Here the norm runs on 8 rows instead of 1576. A classifier that normalizes
 // every token and then reads the class token has this form.
 //
+// The gather becomes a kernel of its own, where in the rocMLIR flow a gather
+// of one constant index behind the norm was a slice inside the kernel that
+// reads it. The norm of the rows left out must cost more than that launch:
+// on gfx1151 (f16, rows of 768, one token of T read by a Gemm) the rewrite
+// costs 6-9% up to T = 400, is even at T = 800 and gains 5% at T = 1500 and
+// 19% at T = 3000 with rocMLIR; without rocMLIR it is even up to T = 400 and
+// gains 10% at T = 1500. So it is taken from 2^20 input elements on.
+//
 // The pattern runs in the tensor domain, on the canonicalizer Pipelines.cpp
 // schedules before bufferization and CompilerDriver.cpp schedules before the
 // rocMLIR fusion. It reads types and attributes only, no constant payload.
@@ -49,6 +57,18 @@ namespace {
 bool broadcastsBehindAxis(Value value, int64_t rank, int64_t axis) {
   auto type = dyn_cast<RankedTensorType>(value.getType());
   return type && type.getRank() <= rank - 1 - axis;
+}
+
+/// The smallest layer_norm input the gather is moved in front of, in elements.
+constexpr int64_t kMinNormElements = int64_t(1) << 20;
+
+/// The number of elements of `type`, with every dynamic extent counted as 1.
+int64_t getMinNumElements(RankedTensorType type) {
+  int64_t count = 1;
+  for (int64_t extent : type.getShape())
+    if (!ShapedType::isDynamic(extent))
+      count *= extent;
+  return count;
 }
 
 struct GatherBeforeLayerNorm : public OpRewritePattern<GatherOp> {
@@ -95,6 +115,9 @@ struct GatherBeforeLayerNorm : public OpRewritePattern<GatherOp> {
     if (!indexType.hasStaticShape() || inputType.isDynamicDim(gatherAxis) ||
         indexType.getNumElements() >= inputType.getDimSize(gatherAxis))
       return rewriter.notifyMatchFailure(gather, "gather does not shrink");
+    if (getMinNumElements(inputType) < kMinNormElements)
+      return rewriter.notifyMatchFailure(
+          gather, "the norm is too small to pay for a gather kernel");
 
     Location loc = gather.getLoc();
     Value gathered =

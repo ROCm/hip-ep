@@ -83,6 +83,15 @@ class TestGatherBeforeLayerNorm:
         actual, expected = model_runner.run_sample(model, [_input(dtype, shape)])
         compare_outputs(actual, expected, atol=_TOL[dtype], rtol=_TOL[dtype])
 
+    @pytest.mark.parametrize("dtype", [np.float32, np.float16])
+    def test_class_token_of_large_norm(self, model_runner, dtype):
+        """2^20 elements and more: the size from which the gather moves in
+        front of the norm (the smaller cases here keep their order)."""
+        shape = [8, 197, 768]
+        model = _model(dtype, shape, -1, 1, np.array(0, np.int64))
+        actual, expected = model_runner.run_sample(model, [_input(dtype, shape)])
+        compare_outputs(actual, expected, atol=_TOL[dtype], rtol=_TOL[dtype])
+
     @pytest.mark.parametrize(
         "index",
         [

@@ -35,34 +35,34 @@ func.func @one_token(%ctx: !hip.context, %x: tensor<8x197x768xf16>,
 // no bias. The gather drops axis 1, so the same two axes are axis -2 of the
 // gathered tensor.
 // CHECK-LABEL: func.func @two_normalized_axes
-// CHECK: %[[G:.*]] = hip.gather(%{{.*}}) ins(%{{.*}}, %{{.*}} : tensor<4x16x8x32xf32>, tensor<i64>) outs(%{{.*}} : tensor<4x8x32xf32>) {axis = 1 : i64} : tensor<4x8x32xf32>
-// CHECK: hip.layer_norm(%{{.*}}) ins(%[[G]], %{{.*}} : tensor<4x8x32xf32>, tensor<8x32xf32>) outs(%{{.*}} : tensor<4x8x32xf32>) {axis = -2 : i64} : tensor<4x8x32xf32>
-func.func @two_normalized_axes(%ctx: !hip.context, %x: tensor<4x16x8x32xf32>,
-    %scale: tensor<8x32xf32>, %index: tensor<i64>) -> tensor<4x8x32xf32> {
-  %e0 = tensor.empty() : tensor<4x16x8x32xf32>
-  %n = hip.layer_norm(%ctx) ins(%x, %scale : tensor<4x16x8x32xf32>, tensor<8x32xf32>)
-      outs(%e0 : tensor<4x16x8x32xf32>) {axis = 2 : i64} : tensor<4x16x8x32xf32>
-  %e1 = tensor.empty() : tensor<4x8x32xf32>
-  %y = hip.gather(%ctx) ins(%n, %index : tensor<4x16x8x32xf32>, tensor<i64>)
-      outs(%e1 : tensor<4x8x32xf32>) {axis = 1 : i64} : tensor<4x8x32xf32>
-  return %y : tensor<4x8x32xf32>
+// CHECK: %[[G:.*]] = hip.gather(%{{.*}}) ins(%{{.*}}, %{{.*}} : tensor<4x16x128x128xf32>, tensor<i64>) outs(%{{.*}} : tensor<4x128x128xf32>) {axis = 1 : i64} : tensor<4x128x128xf32>
+// CHECK: hip.layer_norm(%{{.*}}) ins(%[[G]], %{{.*}} : tensor<4x128x128xf32>, tensor<128x128xf32>) outs(%{{.*}} : tensor<4x128x128xf32>) {axis = -2 : i64} : tensor<4x128x128xf32>
+func.func @two_normalized_axes(%ctx: !hip.context, %x: tensor<4x16x128x128xf32>,
+    %scale: tensor<128x128xf32>, %index: tensor<i64>) -> tensor<4x128x128xf32> {
+  %e0 = tensor.empty() : tensor<4x16x128x128xf32>
+  %n = hip.layer_norm(%ctx) ins(%x, %scale : tensor<4x16x128x128xf32>, tensor<128x128xf32>)
+      outs(%e0 : tensor<4x16x128x128xf32>) {axis = 2 : i64} : tensor<4x16x128x128xf32>
+  %e1 = tensor.empty() : tensor<4x128x128xf32>
+  %y = hip.gather(%ctx) ins(%n, %index : tensor<4x16x128x128xf32>, tensor<i64>)
+      outs(%e1 : tensor<4x128x128xf32>) {axis = 1 : i64} : tensor<4x128x128xf32>
+  return %y : tensor<4x128x128xf32>
 }
 
 // Three tokens, and a batch known only at run time: the new destination of the
 // norm is sized like the gather's.
 // CHECK-LABEL: func.func @dynamic_batch
-// CHECK-SAME: (%[[CTX:[^:, ]+]]: !hip.context, %[[X:[^:, ]+]]: tensor<?x197x768xf16>, %{{[^:, ]+}}: tensor<768xf16>, %{{[^:, ]+}}: tensor<3xi64>, %[[N:[^:, ]+]]: index)
-// CHECK: %[[G:.*]] = hip.gather(%[[CTX]]) ins(%[[X]], %{{.*}} : tensor<?x197x768xf16>, tensor<3xi64>) outs(%{{.*}} : tensor<?x3x768xf16>) {axis = 1 : i64} : tensor<?x3x768xf16>
+// CHECK-SAME: (%[[CTX:[^:, ]+]]: !hip.context, %[[X:[^:, ]+]]: tensor<?x1576x768xf16>, %{{[^:, ]+}}: tensor<768xf16>, %{{[^:, ]+}}: tensor<3xi64>, %[[N:[^:, ]+]]: index)
+// CHECK: %[[G:.*]] = hip.gather(%[[CTX]]) ins(%[[X]], %{{.*}} : tensor<?x1576x768xf16>, tensor<3xi64>) outs(%{{.*}} : tensor<?x3x768xf16>) {axis = 1 : i64} : tensor<?x3x768xf16>
 // CHECK: %[[E:.*]] = tensor.empty(%[[N]]) : tensor<?x3x768xf16>
 // CHECK: hip.layer_norm(%[[CTX]]) ins(%[[G]], %{{.*}} : tensor<?x3x768xf16>, tensor<768xf16>) outs(%[[E]] : tensor<?x3x768xf16>) : tensor<?x3x768xf16>
-func.func @dynamic_batch(%ctx: !hip.context, %x: tensor<?x197x768xf16>,
+func.func @dynamic_batch(%ctx: !hip.context, %x: tensor<?x1576x768xf16>,
     %scale: tensor<768xf16>, %index: tensor<3xi64>, %batch: index)
     -> tensor<?x3x768xf16> {
-  %e0 = tensor.empty(%batch) : tensor<?x197x768xf16>
-  %n = hip.layer_norm(%ctx) ins(%x, %scale : tensor<?x197x768xf16>, tensor<768xf16>)
-      outs(%e0 : tensor<?x197x768xf16>) : tensor<?x197x768xf16>
+  %e0 = tensor.empty(%batch) : tensor<?x1576x768xf16>
+  %n = hip.layer_norm(%ctx) ins(%x, %scale : tensor<?x1576x768xf16>, tensor<768xf16>)
+      outs(%e0 : tensor<?x1576x768xf16>) : tensor<?x1576x768xf16>
   %e1 = tensor.empty(%batch) : tensor<?x3x768xf16>
-  %y = hip.gather(%ctx) ins(%n, %index : tensor<?x197x768xf16>, tensor<3xi64>)
+  %y = hip.gather(%ctx) ins(%n, %index : tensor<?x1576x768xf16>, tensor<3xi64>)
       outs(%e1 : tensor<?x3x768xf16>) {axis = 1 : i64} : tensor<?x3x768xf16>
   return %y : tensor<?x3x768xf16>
 }
@@ -146,4 +146,20 @@ func.func @gather_of_sigmoid(%ctx: !hip.context, %x: tensor<8x197x768xf16>,
   %y = hip.gather(%ctx) ins(%n, %index : tensor<8x197x768xf16>, tensor<i64>)
       outs(%e1 : tensor<8x768xf16>) {axis = 1 : i64} : tensor<8x768xf16>
   return %y : tensor<8x768xf16>
+}
+
+// KEEP: the norm reads 2 * 197 * 768 elements, fewer than the 2^20 from which
+// the rows left out cost more than the gather kernel the rewrite adds.
+// CHECK-LABEL: func.func @small_norm
+// CHECK: %[[N:.*]] = hip.layer_norm
+// CHECK: hip.gather(%{{.*}}) ins(%[[N]],
+func.func @small_norm(%ctx: !hip.context, %x: tensor<2x197x768xf16>,
+    %scale: tensor<768xf16>, %index: tensor<i64>) -> tensor<2x768xf16> {
+  %e0 = tensor.empty() : tensor<2x197x768xf16>
+  %n = hip.layer_norm(%ctx) ins(%x, %scale : tensor<2x197x768xf16>, tensor<768xf16>)
+      outs(%e0 : tensor<2x197x768xf16>) : tensor<2x197x768xf16>
+  %e1 = tensor.empty() : tensor<2x768xf16>
+  %y = hip.gather(%ctx) ins(%n, %index : tensor<2x197x768xf16>, tensor<i64>)
+      outs(%e1 : tensor<2x768xf16>) {axis = 1 : i64} : tensor<2x768xf16>
+  return %y : tensor<2x768xf16>
 }
