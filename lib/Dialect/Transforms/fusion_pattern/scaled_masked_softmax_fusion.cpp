@@ -84,6 +84,9 @@ struct ScaledMaskedSoftmaxFusion
   mlir::LogicalResult
   matchAndRewrite(mlir::hip::MiopenSoftmaxOp softmax,
                   mlir::PatternRewriter &rewriter) const override {
+    // The fused kernel writes probabilities, not their logarithm.
+    if (softmax.getLogOutput())
+      return rewriter.notifyMatchFailure(softmax, "log softmax");
     auto where = softmax.getInput().getDefiningOp<mlir::hip::WhereOp>();
     if (!where)
       return rewriter.notifyMatchFailure(softmax, "input is not hip.where");
