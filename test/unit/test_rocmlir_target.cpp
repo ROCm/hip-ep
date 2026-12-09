@@ -5,8 +5,10 @@
 
 // GPU-free checks of how the rocMLIR target is chosen: which compute-unit count
 // is stamped as rock.num_cu (and so keys the problem cache), and the artifact
-// target string a model cache or EPContext is checked against. ROCK_ARCH names
-// an arch no device reports, so the result does not depend on the machine.
+// target string a model cache or EPContext is checked against, from the env
+// vars and from the rocmlir / rocmlir_autotune provider options. ROCK_ARCH
+// names an arch no device reports, so the result does not depend on the
+// machine.
 
 #include "hip/Compiler/RocMlirArtifactTarget.h"
 #include "hip/Compiler/RocMlirKernelCompiler.h"
@@ -80,9 +82,20 @@ void testResolveNumCU() {
 int64_t noCU() { return 0; }
 int64_t twentyCU() { return 20; }
 
+// The env-only selection: no provider options, as hip-compiler resolves it.
+hip::compiler::RocMlirSettings envSettings() {
+  return hip::compiler::resolveRocMlirSettings(std::nullopt, std::nullopt);
+}
+
+std::string rocMlirArtifactTarget() {
+  return hip::compiler::rocMlirArtifactTarget(envSettings());
+}
+
+std::string rocMlirArtifactTargetFor(int64_t (*numCU)()) {
+  return hip::compiler::rocMlirArtifactTargetFor(envSettings(), numCU);
+}
+
 void testArtifactTarget() {
-  using hip::compiler::rocMlirArtifactTarget;
-  using hip::compiler::rocMlirArtifactTargetFor;
   setEnv("HIPDNN_EP_PIPELINE", nullptr);
   setEnv("HIPDNN_EP_HIPSR", nullptr);
   setEnv("HIPDNN_EP_ROCMLIR_NO_STANDALONE_ELEMENTWISE", nullptr);
@@ -125,12 +138,61 @@ void testArtifactTarget() {
            "empty target with rocMLIR off, whatever the count");
 }
 
+// The provider options reach the target string: the level-1 pass and the
+// custom op build it from the session's options, so an artifact compiled with
+// rocmlir=1 or another rocmlir_autotune is keyed apart from one without.
+void testArtifactTargetFromOptions() {
+  using hip::compiler::resolveRocMlirSettings;
+  using hip::compiler::rocMlirArtifactTargetFor;
+  setEnv("HIPDNN_EP_PIPELINE", nullptr);
+  setEnv("HIPDNN_EP_HIPSR", nullptr);
+  setEnv("HIPDNN_EP_ROCMLIR_NO_STANDALONE_ELEMENTWISE", nullptr);
+  setEnv("HIPDNN_EP_ROCMLIR_SPLITK", nullptr);
+  setEnv("HIP_ROCMLIR_SKIP_BENCHMARKING", nullptr);
+  setEnv("ROCK_ARCH", "gfx9999");
+  setEnv("HIPDNN_EP_ROCMLIR", nullptr);
+  setEnv("HIPDNN_EP_ROCMLIR_AUTOTUNE", nullptr);
+
+  expectEq(rocMlirArtifactTargetFor(
+               resolveRocMlirSettings(std::nullopt, std::nullopt), &twentyCU),
+           "", "no option and no env: rocMLIR off, empty target");
+  expectEq(
+      rocMlirArtifactTargetFor(
+          resolveRocMlirSettings(std::string("1"), std::nullopt), &twentyCU),
+      "gfx9999+autotune=quick+cu=20",
+      "rocmlir=1 with no env turns the target on");
+  expectEq(rocMlirArtifactTargetFor(
+               resolveRocMlirSettings(std::string("1"), std::string("full")),
+               &twentyCU),
+           "gfx9999+autotune=full+cu=20",
+           "rocmlir_autotune=full is recorded in the target");
+
+  setEnv("HIPDNN_EP_ROCMLIR", "1");
+  setEnv("HIPDNN_EP_ROCMLIR_AUTOTUNE", "exhaustive");
+  expectEq(
+      rocMlirArtifactTargetFor(
+          resolveRocMlirSettings(std::string("0"), std::nullopt), &twentyCU),
+      "", "rocmlir=0 beats HIPDNN_EP_ROCMLIR=1");
+  expectEq(rocMlirArtifactTargetFor(
+               resolveRocMlirSettings(std::nullopt, std::string("quick")),
+               &twentyCU),
+           "gfx9999+autotune=quick+cu=20",
+           "rocmlir_autotune=quick beats HIPDNN_EP_ROCMLIR_AUTOTUNE");
+  expectEq(rocMlirArtifactTargetFor(
+               resolveRocMlirSettings(std::nullopt, std::nullopt), &twentyCU),
+           "gfx9999+autotune=exhaustive+cu=20",
+           "no options: the env vars decide");
+  setEnv("HIPDNN_EP_ROCMLIR", nullptr);
+  setEnv("HIPDNN_EP_ROCMLIR_AUTOTUNE", nullptr);
+}
+
 } // namespace
 
 int main() {
   testSelectNumCU();
   testResolveNumCU();
   testArtifactTarget();
+  testArtifactTargetFromOptions();
   if (g_failures) {
     llvm::errs() << g_failures << " check(s) failed\n";
     return 1;
