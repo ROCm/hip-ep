@@ -13,17 +13,6 @@
 #include <cstdlib>
 #include <type_traits>
 
-namespace hipdnn {
-
-hipError_t TryLaunchPagedChunkedGdn(
-    hipStream_t stream, const void *query, const void *key, const void *value,
-    const float *decay, const float *beta, const float *past, const float *aLog,
-    const float *dtBias, void *output, float *present, int tokens, int keyHeads,
-    int valueHeads, bool packed, float scale, const int *error,
-    const int32_t *captureActive, float *updates, int capacity, bool &launched);
-
-} // namespace hipdnn
-
 namespace {
 
 constexpr int kThreads = 256;
@@ -96,12 +85,9 @@ __global__ void GatedDelta(
     const float *past, const float *a_log, const float *dt_bias,
     T *output, float *present, int key_heads, int value_heads, bool packed_qkv,
     float scale, const int *error, const int32_t *capture_count,
-    const int32_t *active, float *updates, int capacity, bool only_capture) {
+    const int32_t *active, float *updates, int capacity) {
   if (*error)
     return;
-  if constexpr (Capture)
-    if (only_capture && !*active)
-      return;
   const int lane = threadIdx.x % warpSize;
   const int row = blockIdx.x * (kThreads / warpSize) + threadIdx.x / warpSize;
   if (row >= 128)
@@ -215,12 +201,9 @@ __global__ void __launch_bounds__(kRowsThreads) GatedDeltaRows(
     const float *past, const float *a_log, const float *dt_bias,
     T *output, float *present, int key_heads, int value_heads, bool packed_qkv,
     float scale, const int *error, const int32_t *capture_count,
-    const int32_t *active, float *updates, int capacity, bool only_capture) {
+    const int32_t *active, float *updates, int capacity) {
   if (*error)
     return;
-  if constexpr (Capture)
-    if (only_capture && !*active)
-      return;
   const int lane = threadIdx.x % 32;
   const int wave = threadIdx.x / 32;
   const int slice = lane % 4;
@@ -328,14 +311,6 @@ __global__ void __launch_bounds__(kRowsThreads) GatedDeltaRows(
 bool GatedDeltaRowsEnabled() {
   static const bool enabled = [] {
     const char *value = std::getenv("HIPDNN_EP_EXPERIMENTAL_GDN_ROWS");
-    return value && value[0] == '1' && value[1] == '\0';
-  }();
-  return enabled;
-}
-
-bool GatedDeltaChunkedEnabled() {
-  static const bool enabled = [] {
-    const char *value = std::getenv("HIPDNN_EP_EXPERIMENTAL_GDN_CHUNKED");
     return value && value[0] == '1' && value[1] == '\0';
   }();
   return enabled;
@@ -570,21 +545,6 @@ int RunGatedDelta(
     return status;
   if (wave_size != 32 && wave_size != 64)
     return hipErrorInvalidValue;
-  bool chunked = false;
-  if (wave_size == 32 && batch == 1 && input_dtype == HIP_DTYPE_FLOAT16 &&
-      GatedDeltaChunkedEnabled()) {
-    // After ValidatePacked, a single sequence spans [0, tokens). Capture
-    // activation is device-side: the chunked and recurrent launches use
-    // complementary predicates so replay retains the same exact transitions.
-    status = hipdnn::TryLaunchPagedChunkedGdn(
-        static_cast<hipStream_t>(stream), query, key, value, decay, beta, past,
-        a_log, dt_bias, output, present, static_cast<int>(tokens),
-        static_cast<int>(key_heads), static_cast<int>(value_heads),
-        packed_qkv != 0, scale, static_cast<const int *>(error_flag), active,
-        updates, static_cast<int>(capacity), chunked);
-    if (status != hipSuccess || (chunked && !Capture))
-      return hipdnn_device_execution_status(status);
-  }
   const auto launch = [&](auto *type) {
     using T = std::remove_pointer_t<decltype(type)>;
     if (wave_size == 32 && GatedDeltaRowsEnabled()) {
@@ -599,8 +559,7 @@ int RunGatedDelta(
                        static_cast<int>(key_heads), static_cast<int>(value_heads),
                        packed_qkv != 0,
                        scale, static_cast<const int *>(error_flag),
-                       capture_count, active, updates, static_cast<int>(capacity),
-                       chunked);
+                       capture_count, active, updates, static_cast<int>(capacity));
       return;
     }
     hipLaunchKernelGGL((GatedDelta<T, Capture>),
@@ -614,8 +573,7 @@ int RunGatedDelta(
                      static_cast<int>(key_heads), static_cast<int>(value_heads),
                      packed_qkv != 0,
                      scale, static_cast<const int *>(error_flag),
-                     capture_count, active, updates, static_cast<int>(capacity),
-                     chunked);
+                     capture_count, active, updates, static_cast<int>(capacity));
   };
   if (input_dtype == HIP_DTYPE_FLOAT32)
     launch(static_cast<float *>(nullptr));
