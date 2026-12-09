@@ -654,6 +654,7 @@ int hipdnn_ep_stream_sync(RuntimeState *state) {
     fprintf(stderr, "hipdnn_ep_stream_sync: stream sync failed\n");
     return HIPDNN_EP_ERR_STREAM_SYNC_FAILED;
   }
+  state->pending_sync = false;
 
   // PERF: compute and log timing breakdown
   if (hipdnn_ep_perf_enabled() && g_perf.initialized) {

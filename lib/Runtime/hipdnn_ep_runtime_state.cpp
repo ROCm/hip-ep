@@ -582,6 +582,7 @@ static int initialize_state_handles(RuntimeState **out_state) {
   state->provider_options = nullptr;
   state->device_error_flag = nullptr;
   state->host_error_flag = nullptr;
+  state->pending_sync = false;
   state->hipdnn_handle = nullptr;
   state->hipdnn_graph_registry = nullptr;
   state->seqlens_k_cached_valid = false;
@@ -2355,8 +2356,16 @@ int hipdnn_ep_state_reset_error_flag(RuntimeState *state) {
     return -1;
   }
   if (state->host_error_flag) {
-    // Called before this inference queues any kernel; the previous one ended
-    // with a stream sync, so nothing on the GPU can be writing the flag.
+    // Called before this inference queues any kernel. The previous inference
+    // normally ended with a completed stream sync: the generated code syncs
+    // before it reads the flag and, when the inference fails, drains the
+    // stream before returning. If that sync did not complete, kernels of the
+    // previous inference may still be queued and could set the flag after the
+    // host clears it, so drain the stream first.
+    if (state->pending_sync &&
+        hipStreamSynchronize(state->stream) != hipSuccess)
+      return -1;
+    state->pending_sync = true;
     *(volatile int *)state->host_error_flag = 0;
     return 0;
   }

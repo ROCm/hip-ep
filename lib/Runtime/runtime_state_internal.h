@@ -287,6 +287,11 @@ struct RuntimeState {
   // synchronization is queued for it. Otherwise it is device memory.
   int *device_error_flag;
   int *host_error_flag;
+  // Set when hipdnn_ep_state_reset_error_flag clears the host-mapped flag and
+  // cleared by the hipdnn_ep_stream_sync that completes. Still set at the next
+  // reset means the previous inference returned without a completed sync, so
+  // its kernels may still write the flag; that reset drains the stream first.
+  bool pending_sync;
 
   // hipDNN graph execution support.
   // Set by EP via hipdnn_graph_runtime_attach() after inference_init().

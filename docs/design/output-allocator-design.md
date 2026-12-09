@@ -261,7 +261,8 @@ MlirCustomOp::Compute(context)
    ├─ inference_state_->compute(&inputs.span)
    │  └─ inference_compute(state, inputs)        2-arg ABI, NO outputs span
    │     ├─ hipdnn_ep_tensor_prepare_input(...) x N   -> input memref descriptors
-   │     ├─ hipdnn_ep_state_reset_error_flag(state)   host store (flag is host-mapped; device-memory fallback: memset)
+   │     ├─ hipdnn_ep_state_reset_error_flag(state)   host store (flag is host-mapped; device-memory fallback: memset);
+   │     │                                            drains the stream first if the previous inference's sync did not complete
    │     ├─ main_graph(state, inputs)            thin wrapper: unpacks input descriptors,
    │     │  └─ main_graph_internal(...)          calls body, DISCARDS its returned descriptor
    │     │     ├─ hipdnn_ep_get_pool_base(state, domain_id, size)   grow-on-demand GPU pool
