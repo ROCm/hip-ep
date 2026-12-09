@@ -15,8 +15,12 @@
 #include <mlir/Support/LLVM.h>
 #include <mlir/Transforms/GreedyPatternRewriteDriver.h>
 
+#include <llvm/Support/CheckedArithmetic.h>
+
 #include <algorithm>
+#include <limits>
 #include <numeric>
+#include <optional>
 
 namespace mlir::hip {
 #define GEN_PASS_DEF_DECOMPOSECONVTRANSPOSEPASS
@@ -1040,10 +1044,121 @@ DecomposeConvTranspose::matchAndRewrite(ConvTransposeOp op,
   return success();
 }
 
+/// A transposed convolution whose filter only copies is a nearest upsample.
+///
+/// With stride == kernel and no padding the output windows of the input
+/// elements tile the output without overlap, and with one group per channel
+/// each output element is one input element of its own channel times one
+/// filter tap. When every tap is 1, that product is the input element:
+///
+///   %y = hip.conv_transpose(%ctx) ins(%x, %ones : tensor<1x64x40x40xf16>,
+///            tensor<64x1x2x2xf16>) outs(%e : tensor<1x64x80x80xf16>)
+///            {group = 64, kernel_shape = [2, 2], strides = [2, 2], ...}
+///
+/// is `y[n, c, i, j] = x[n, c, i / 2, j / 2]`, which is
+///
+///   %y = hip.resize(%ctx) ins(%x : tensor<1x64x40x40xf16>)
+///            outs(%e : tensor<1x64x80x80xf16>)
+///            {mode = 0 (nearest), coord_transform = 1 (asymmetric),
+///             nearest_mode = 2 (floor)}
+///
+/// A copy instead of a transposed convolution that multiplies by one. Some
+/// exporters write a nearest upsample this way. It is matched before the
+/// decomposition, which does not take a grouped transposed convolution at all.
+class CopyingConvTransposeToResize : public OpRewritePattern<ConvTransposeOp> {
+public:
+  CopyingConvTransposeToResize(MLIRContext *context)
+      : OpRewritePattern<ConvTransposeOp>(context, /*benefit=*/2) {}
+
+  LogicalResult matchAndRewrite(ConvTransposeOp op,
+                                PatternRewriter &rewriter) const override {
+    if (op.getNumResults() != 1)
+      return rewriter.notifyMatchFailure(op, "expected tensor mode");
+    auto inputType = dyn_cast<RankedTensorType>(op.getInput().getType());
+    auto weightType = dyn_cast<RankedTensorType>(op.getWeights().getType());
+    auto resultType = dyn_cast<RankedTensorType>(op.getResult(0).getType());
+    if (!inputType || !weightType || !resultType ||
+        !inputType.hasStaticShape() || !weightType.hasStaticShape() ||
+        !resultType.hasStaticShape() || inputType.getRank() != 4 ||
+        weightType.getRank() != 4 || resultType.getRank() != 4)
+      return rewriter.notifyMatchFailure(op, "expected static 2D tensors");
+    // hip.resize takes these float types; the copy needs no arithmetic.
+    Type elementType = resultType.getElementType();
+    if (!(elementType.isF16() || elementType.isBF16() || elementType.isF32() ||
+          elementType.isF64()) ||
+        inputType.getElementType() != elementType ||
+        weightType.getElementType() != elementType)
+      return rewriter.notifyMatchFailure(op, "expected one float type");
+    if (op.getBias())
+      return rewriter.notifyMatchFailure(op, "has a bias");
+
+    // The output windows tile the output: stride == kernel, nothing cropped
+    // or added.
+    SmallVector<int64_t> kernel = getI64Values(op.getKernelShapeAttr());
+    SmallVector<int64_t> strides = getI64Values(op.getStridesAttr());
+    SmallVector<int64_t> pads = getI64Values(op.getPadsAttr());
+    SmallVector<int64_t> dilations = getI64Values(op.getDilationsAttr());
+    SmallVector<int64_t> outputPadding =
+        getI64Values(op.getOutputPaddingAttr());
+    auto isAll = [](ArrayRef<int64_t> values, int64_t expected) {
+      return llvm::all_of(values, [=](int64_t v) { return v == expected; });
+    };
+    ArrayRef<int64_t> weightShape = weightType.getShape();
+    if (kernel.size() != 2 || strides != kernel || !isAll(pads, 0) ||
+        !isAll(dilations, 1) || !isAll(outputPadding, 0) ||
+        weightShape[2] != kernel[0] || weightShape[3] != kernel[1])
+      return rewriter.notifyMatchFailure(op, "windows do not tile the output");
+
+    // Weights are [C, M / group, kH, kW]. One group per channel and one
+    // output channel per group: no output element sums over channels, so a
+    // tap of 1 copies even an infinity or a NaN unchanged.
+    int64_t channels = weightShape[0];
+    if (static_cast<int64_t>(op.getGroup()) != channels || weightShape[1] != 1)
+      return rewriter.notifyMatchFailure(op, "not one group per channel");
+    if (inputType.getDimSize(1) != channels ||
+        resultType.getDimSize(0) != inputType.getDimSize(0) ||
+        resultType.getDimSize(1) != channels ||
+        resultType.getDimSize(2) != inputType.getDimSize(2) * kernel[0] ||
+        resultType.getDimSize(3) != inputType.getDimSize(3) * kernel[1])
+      return rewriter.notifyMatchFailure(op, "unexpected result shape");
+    // The resize kernel samples extents up to 2^24 and writes at most
+    // INT32_MAX output rows (N * C * H); a larger copy stays a transposed
+    // convolution.
+    constexpr int64_t kMaxResizeExtent = int64_t{1} << 24;
+    std::optional<int64_t> rows =
+        llvm::checkedMul(resultType.getDimSize(0), channels);
+    if (rows)
+      rows = llvm::checkedMul(*rows, resultType.getDimSize(2));
+    if (resultType.getDimSize(2) > kMaxResizeExtent ||
+        resultType.getDimSize(3) > kMaxResizeExtent || !rows ||
+        *rows > std::numeric_limits<int32_t>::max())
+      return rewriter.notifyMatchFailure(op, "too large for the resize kernel");
+
+    FailureOr<DenseElementsAttr> weightData =
+        filterData(op.getWeights(), weightType);
+    if (failed(weightData))
+      return rewriter.notifyMatchFailure(op,
+                                         "weights are not a readable constant");
+    APFloat one(cast<FloatType>(elementType).getFloatSemantics(), 1);
+    if (!llvm::all_of(
+            weightData->getValues<APFloat>(),
+            [&](const APFloat &tap) { return tap.bitwiseIsEqual(one); }))
+      return rewriter.notifyMatchFailure(op, "filter does more than copy");
+
+    rewriter.replaceOpWithNewOp<ResizeOp>(
+        op, resultType, op.getCtx(), op.getInput(), ValueRange{},
+        op.getOutput(), rewriter.getI64IntegerAttr(/*nearest=*/0),
+        rewriter.getI64IntegerAttr(/*asymmetric=*/1),
+        rewriter.getI64IntegerAttr(/*floor=*/2), ArrayAttr());
+    return success();
+  }
+};
+
 struct DecomposeConvTransposePass
     : public impl::DecomposeConvTransposePassBase<DecomposeConvTransposePass> {
   void runOnOperation() override {
     RewritePatternSet patterns(&getContext());
+    patterns.add<CopyingConvTransposeToResize>(&getContext());
     patterns.add<DecomposeConvTranspose>(&getContext());
     if (failed(applyPatternsGreedily(getOperation(), std::move(patterns))))
       signalPassFailure();

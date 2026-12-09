@@ -208,8 +208,9 @@ def RocMlirPreFusionPass
     pointwise readers are grouped into hip.rocmlir_elementwise modules. The
     patterns:
 
-    - A hip.gather of one constant in-range index on static floating-point
-      data becomes a tensor.extract_slice of the gathered axis, plus a
+    - A hip.gather of one constant in-range index, or of a 1-D constant of
+      consecutive in-range indices, on static floating-point data becomes a
+      tensor.extract_slice of the gathered axis, plus a
       tensor.collapse_shape that drops the axis for a scalar index, when its
       result has one reader that will likely run in a rocMLIR kernel: an
       anchor, a module next to an anchor, a module that the anchor pass makes
@@ -431,6 +432,14 @@ def DecomposeConvTransposePass
     filter and residue geometry stay static. Grouped, dilated, and
     `stride > kernel` cases, and filters that are not readable at compile
     time, are left for the MIOpen path.
+
+    Before any of that, a transposed convolution that only copies becomes a
+    nearest `hip.resize` (asymmetric, floor): rank 4, static shapes, one
+    group per channel, `stride == kernel`, no padding, output padding,
+    dilation or bias, and a readable filter whose every tap is 1. Each input
+    element then fills a `kernel`-sized block of the output. An output beyond
+    the resize kernel's limits (an extent above 2^24, more than INT32_MAX rows
+    of N * C * H) stays a transposed convolution.
   }];
   let dependentDialects = [
     "mlir::arith::ArithDialect",
@@ -926,6 +935,37 @@ def FoldConstantExtractsPass
   ];
 }
 
+def FoldExtractSlicesPass
+    : Pass<"hip-fold-extract-slices", "mlir::func::FuncOp"> {
+  let summary = "Resolve `tensor.extract_slice` through the "
+                "`tensor.insert_slice` chain it reads";
+  let description = [{
+    Resolves a `tensor.extract_slice` through a chain of `tensor.insert_slice`
+    ops to the value it reads. A slice that lies inside what one
+    `insert_slice` wrote is read from the inserted value; a slice that
+    `insert_slice` did not touch is read from the tensor it wrote into. The
+    slice is replaced by the value the walk ends in when it reads all of it,
+    and by a slice of that value otherwise. The producers this leaves without
+    a reader are erased.
+
+    The canonical case is an ONNX `Slice` or `Split` that reads back an
+    operand of a `Concat`: the upstream folder resolves a slice only against
+    the `insert_slice` that produced its source, the last operand, so a read
+    of any other operand copies every operand into the concatenation first.
+
+    Only static, unit-stride, rank-preserving slices are resolved. A slice
+    that reads from more than one inserted value, an empty slice, and a
+    function without a resolvable slice are left unchanged.
+
+    Pipeline placement: in the shared ONNX-to-HIP head, after
+    `--convert-onnx-to-hip`, so that the fusion passes of both flows see the
+    reader next to the value it reads. Idempotent.
+  }];
+  let dependentDialects = [
+    "mlir::tensor::TensorDialect"
+  ];
+}
+
 def InferShapesPass : Pass<"hip-infer-shapes", "mlir::ModuleOp"> {
   let summary = "Refine dynamic dims in HIP DPS op result types via "
                 "`ReifyRankedShapedTypeOpInterface`";
@@ -1185,6 +1225,28 @@ def SplitDuplicateDpsInitsPass
     "mlir::bufferization::BufferizationDialect",
     "mlir::tensor::TensorDialect"
   ];
+}
+
+def RecognizePermutationPass
+    : Pass<"hip-recognize-permutation", "mlir::func::FuncOp"> {
+  let summary = "Replace data movement that only permutes one tensor by one "
+                "transpose";
+  let description = [{
+    Takes each group of static tensor.extract_slice, tensor.insert_slice,
+    tensor.expand_shape, tensor.collapse_shape, hip.transpose and hip.concat
+    ops that end in one op and read one tensor, each op read only by ops of
+    the group (an insert_slice may also write into a tensor.empty). It follows
+    at compile time which element of that tensor each result element is.
+    When the result is the tensor reshaped and its axes permuted, the group
+    is replaced by reshapes around at most one hip.transpose: a split into
+    equal pieces that are stacked on a new axis and transposed, as exporters
+    write a layout change, becomes one transpose.
+
+    The group is replaced when it copies at least twice, or copies once and
+    the result is a plain reshape. Tensors are limited to 2^24 elements and a
+    group to 256 ops, since the group is followed element by element.
+  }];
+  let dependentDialects = ["mlir::tensor::TensorDialect"];
 }
 
 #endif // HIP_PASSES
