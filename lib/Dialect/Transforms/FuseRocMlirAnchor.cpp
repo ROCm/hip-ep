@@ -1298,8 +1298,8 @@ public:
       FuseRocMlirAnchorPass>::FuseRocMlirAnchorPassBase;
 
   void runOnOperation() override {
-    func::FuncOp funcOp = getOperation();
-    if (funcOp.getSymName() != "main_graph" || funcOp.isExternal())
+    auto funcOp = getOperation().lookupSymbol<func::FuncOp>("main_graph");
+    if (!funcOp || funcOp.isExternal())
       return;
     Block &block = funcOp.getBody().front();
     AnchorPlanner planner(block, int4Weights);

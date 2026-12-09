@@ -21,7 +21,7 @@ func.func(hip-hoist-pointwise-over-views)
 func.func(hip-rocmlir-prepare-quant)
 func.func(hip-fuse-rocmlir-elementwise)
 func.func(hip-rocmlir-pre-fusion)
-func.func(hip-fuse-rocmlir-anchor)
+hip-fuse-rocmlir-anchor
 duplicate-function-elimination
 hip-rocmlir-fusion-report        (only with a report file)
 ```

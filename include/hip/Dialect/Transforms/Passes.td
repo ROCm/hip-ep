@@ -283,7 +283,7 @@ def InlineRocMlirElementwisePass
 }
 
 def FuseRocMlirAnchorPass
-    : Pass<"hip-fuse-rocmlir-anchor", "mlir::func::FuncOp"> {
+    : Pass<"hip-fuse-rocmlir-anchor", "mlir::ModuleOp"> {
   let summary = "Outline each convolution, matmul and gemm anchor of "
                 "main_graph with its hip.rocmlir_elementwise modules into a "
                 "rocMLIR kernel";
@@ -311,8 +311,10 @@ def FuseRocMlirAnchorPass
     attention kernel. Then a
     matmul or gemm kernel whose only result feeds the A operand of the next
     gemm merges into it when the gemm-elementwise-gemm shape gates pass.
-    Only main_graph is changed. Run hip-rocmlir-prepare-quant and
-    hip-fuse-rocmlir-elementwise before it.
+    Only main_graph is changed. The pass runs on the module because it adds
+    kernel functions next to main_graph and erases the ones a merge leaves
+    unused, which a function pass may not do. Run hip-rocmlir-prepare-quant
+    and hip-fuse-rocmlir-elementwise before it.
   }];
   let options = [
     Option<"arch", "arch", "std::string", /*default=*/"\"\"",
