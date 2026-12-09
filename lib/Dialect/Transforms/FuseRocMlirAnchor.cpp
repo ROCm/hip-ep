@@ -490,12 +490,17 @@ void KernelRegion::absorbInt4Weights() {
 // Pulls the producers of kernel inputs into the kernel: the prologue modules
 // of the plan, any input view, and on a root that permits it a unary
 // pointwise op. A producer is absorbed only when the kernel is its only
-// reader; one that keeps running for another reader saves nothing.
+// reader; one that keeps running for another reader saves nothing. The
+// decomposition of a convolution of dequantizes leaves its dequantizes behind,
+// dead until the pass erases them. They still read the integer input, but they
+// never run, so an input view does not count them as readers.
 void KernelRegion::absorbInputProducers(
     ArrayRef<std::pair<Value, bool>> roots) {
   auto onlyReadInKernel = [&](Operation *op) {
-    return llvm::all_of(op->getUsers(),
-                        [&](Operation *user) { return ops.contains(user); });
+    bool view = allowsInputView(op);
+    return llvm::all_of(op->getUsers(), [&](Operation *user) {
+      return ops.contains(user) || (view && isOpTriviallyDead(user));
+    });
   };
   SmallVector<Value> original(operands.begin(), operands.end());
   DenseMap<Value, SmallVector<Value>> replacedBy;
@@ -1002,8 +1007,20 @@ private:
   // here. A module between two anchors still goes to the epilogue of the
   // first, which computes it once, and not to the prologue of the second,
   // which recomputes it on every reload (planPrologue).
+  //
+  // A convolution of dequantizes reads the integer inputs of the dequantizes
+  // once it is decomposed. A dequantize that only this convolution reads is
+  // then dead, so it counts as one of the anchor's readers; one that another
+  // op reads keeps running, and so keeps reading the view.
   void claimInputViews(const KernelPlan &plan) {
     DenseSet<Operation *> readers = {plan.anchor};
+    if (plan.kind == Decomposition::DequantizedConv) {
+      auto conv = cast<ConvOp>(plan.anchor);
+      for (Value operand : {conv.getInput(), conv.getWeights()})
+        if (auto dequantize = operand.getDefiningOp<DequantizeLinearOp>();
+            dequantize && dequantize->hasOneUse())
+          readers.insert(dequantize);
+    }
     SmallVector<Value> worklist;
     for (auto [root, allowPointwise] : getPrologueRoots(plan.anchor, plan.kind))
       worklist.push_back(root);
