@@ -63,6 +63,11 @@ Constraint IsHipQdqIdentityRoundTrip(dq: Op, q: Op);
 Constraint CanRequantizeLayoutOp(layout: Op, resultType: Type);
 Rewrite CreateRequantizedLayoutOp(dq: Op, layout: Op, q: Op) -> Value;
 
+// A Relu that the quantize reading it makes redundant.
+Constraint IsHipReluOf(relu: Op, x: Value, zero: Value);
+Constraint QuantizeSaturatesNegativesToZeropoint(q: Op);
+Rewrite CreateHipQuantizeOf(q: Op, x: Value) -> Value;
+
 #include "QAddFusion.pdll"
 #include "QMulFusion.pdll"
 #include "QMatMulFusion.pdll"
