@@ -656,12 +656,12 @@ const void *unpackForTest(ZpUnpackCache &cache, void *stream,
     cache.u8.emplace(packed, std::make_pair(dst, bytes));
   return dst;
 }
-const void *lookup_or_unpack_zp_u8(ZpUnpackCache &c, void *s, const void *p,
-                                   int n, int g) {
+const void *lookup_or_unpack_zp_u8(ZpUnpackCache &c, RuntimeState *, void *s,
+                                   const void *p, int n, int g) {
   return unpackForTest(c, s, p, n, g, false);
 }
-const void *lookup_or_unpack_zp_u8_2bit(ZpUnpackCache &c, void *s,
-                                        const void *p, int n, int g) {
+const void *lookup_or_unpack_zp_u8_2bit(ZpUnpackCache &c, RuntimeState *,
+                                        void *s, const void *p, int n, int g) {
   return unpackForTest(c, s, p, n, g, true);
 }
 } // namespace hipdnn_ep_real

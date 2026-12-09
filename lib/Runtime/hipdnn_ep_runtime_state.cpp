@@ -112,9 +112,7 @@ constexpr double kMiB = 1024.0 * 1024.0;
 //
 // Every device buffer this file hands out reserves through the ledger defined
 // in residency_budget.h, so two sessions or partitions of one process cannot
-// each size themselves from the free memory they happen to observe. Accounting
-// only: with no budget configured (the default) reserve never fails and
-// behaviour is unchanged.
+// each size themselves from the free memory they happen to observe.
 //
 // reserve is called BEFORE the buffer it pays for, and the bytes released are
 // the ones actually allocated, so the ledger always covers the live set the
@@ -122,9 +120,10 @@ constexpr double kMiB = 1024.0 * 1024.0;
 // wrappers in other TUs (real/gqa.cpp) grow RuntimeState-owned scratch through
 // them, and are declared in runtime_state_internal.h.
 
-// Configured budget in bytes, or 0 for "accounting only". Provider option
-// first, then the environment, mirroring transient_arena_mb's precedence.
-static size_t configured_budget_bytes(RuntimeState *state) {
+// Explicitly configured budget: provider option first, then the environment,
+// mirroring transient_arena_mb's precedence. 0 disables the limit. Returns
+// false when neither is set (or the value is malformed).
+static bool configured_budget_bytes(RuntimeState *state, size_t *bytes) {
   const char *v =
       hipdnn_ep_runtime_get_provider_option(state, "residency_budget_mb");
   const char *source = "provider option residency_budget_mb";
@@ -133,15 +132,33 @@ static size_t configured_budget_bytes(RuntimeState *state) {
     source = "HIPDNN_EP_RESIDENCY_BUDGET_MB";
   }
   if (!v || !v[0]) {
-    return 0;
+    return false;
   }
   char *end = nullptr;
   const unsigned long long mib = strtoull(v, &end, 10);
   if (end == v || *end != '\0') {
     fprintf(stderr, "[RESIDENCY] ignoring malformed %s='%s'\n", source, v);
+    return false;
+  }
+  *bytes = static_cast<size_t>(mib) << 20;
+  return true;
+}
+
+// Default budget: free device memory minus max(5% of total, 512 MiB), or 0
+// (unlimited) when the query fails or leaves nothing above the margin.
+static size_t default_budget_bytes() {
+#if defined(HIPDNN_EP_REAL_RUNTIME)
+  size_t free_bytes = 0;
+  size_t total_bytes = 0;
+  if (hipMemGetInfo(&free_bytes, &total_bytes) != hipSuccess) {
+    (void)hipGetLastError();
     return 0;
   }
-  return static_cast<size_t>(mib) << 20;
+  const size_t margin = std::max<size_t>(total_bytes / 20, size_t{512} << 20);
+  return free_bytes > margin ? free_bytes - margin : 0;
+#else
+  return 0;
+#endif
 }
 
 struct TransientArena {
@@ -250,7 +267,7 @@ bool hipdnn_ep_state_reserve_device_bytes(RuntimeState *state, size_t bytes) {
   fprintf(stderr,
           "[RESIDENCY] budget exhausted: %zu bytes requested, %zu of %zu "
           "already reserved (state=%p). Raise residency_budget_mb or "
-          "HIPDNN_EP_RESIDENCY_BUDGET_MB.\n",
+          "HIPDNN_EP_RESIDENCY_BUDGET_MB (0 disables the limit).\n",
           bytes, reserved, budget, static_cast<void *>(state));
   return false;
 }
@@ -509,7 +526,12 @@ int hipdnn_ep_state_init_with_fs(RuntimeState **out_state, void *fs,
   // One budget per process: the ledger keeps the first value it sees and warns
   // on a later disagreement, because two sessions sharing one device must size
   // themselves against the same number.
-  hipdnn_ep_residency_budget_init(configured_budget_bytes(*out_state));
+  size_t budget_bytes = 0;
+  if (configured_budget_bytes(*out_state, &budget_bytes)) {
+    hipdnn_ep_residency_budget_init(budget_bytes, 0);
+  } else {
+    hipdnn_ep_residency_budget_init(default_budget_bytes(), 1);
+  }
 
 #if defined(HIPDNN_EP_REAL_RUNTIME)
   // The GQA autotune table is embedded in custom_kernels_<arch> now, so the

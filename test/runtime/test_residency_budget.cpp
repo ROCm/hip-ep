@@ -63,7 +63,7 @@ static void testReleaseUnderflowClamps() {
 // A configured budget rejects a charge that would exceed it, and charges
 // nothing when it does.
 static void testBudgetRejects() {
-  hipdnn_ep_residency_budget_init(4096);
+  hipdnn_ep_residency_budget_init(4096, 1);
   CHECK(stats().budget == 4096, "budget is recorded");
   const size_t rejects_before = stats().rejects;
 
@@ -82,12 +82,17 @@ static void testBudgetRejects() {
   hipdnn_ep_residency_budget_release(4096);
 }
 
-// The first configured budget wins: a second session must not silently resize
-// the shared number underneath the first.
+// The first budget wins, whether it was a default or explicit: a second session
+// must not resize the shared number underneath the first. A later default
+// (derived from free memory the first session already shrank) is dropped.
 static void testFirstBudgetWins() {
-  hipdnn_ep_residency_budget_init(8192);
-  CHECK(stats().budget == 4096, "a later differing budget is ignored");
-  hipdnn_ep_residency_budget_init(4096);
+  hipdnn_ep_residency_budget_init(2048, 1);
+  CHECK(stats().budget == 4096, "a later default is ignored");
+  hipdnn_ep_residency_budget_init(8192, 0);
+  CHECK(stats().budget == 4096, "a later differing explicit budget is ignored");
+  hipdnn_ep_residency_budget_init(0, 0);
+  CHECK(stats().budget == 4096, "a later explicit unlimited is ignored");
+  hipdnn_ep_residency_budget_init(4096, 0);
   CHECK(stats().budget == 4096, "repeating the same budget is a no-op");
 }
 

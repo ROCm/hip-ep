@@ -11,6 +11,7 @@ namespace {
 
 struct Ledger {
   std::mutex mutex;
+  bool initialized = false;
   size_t budget = 0;   // 0: unlimited (accounting only)
   size_t reserved = 0; // bytes currently charged
   size_t peak = 0;     // high-water mark of `reserved`
@@ -27,20 +28,22 @@ Ledger &ledger() {
 
 } // namespace
 
-extern "C" void hipdnn_ep_residency_budget_init(size_t budget_bytes) {
+extern "C" void hipdnn_ep_residency_budget_init(size_t budget_bytes,
+                                                int is_default) {
   Ledger &l = ledger();
   std::lock_guard<std::mutex> lock(l.mutex);
-  if (l.budget == budget_bytes) {
+  if (!l.initialized) {
+    l.initialized = true;
+    l.budget = budget_bytes;
     return;
   }
-  if (l.budget != 0) {
-    fprintf(stderr,
-            "[RESIDENCY] budget already set to %zu bytes; ignoring the new %zu "
-            "byte request. One process shares one device budget.\n",
-            l.budget, budget_bytes);
+  if (is_default || l.budget == budget_bytes) {
     return;
   }
-  l.budget = budget_bytes;
+  fprintf(stderr,
+          "[RESIDENCY] budget already set to %zu bytes; ignoring the new %zu "
+          "byte request. One process shares one device budget.\n",
+          l.budget, budget_bytes);
 }
 
 extern "C" int hipdnn_ep_residency_budget_reserve(size_t bytes) {
