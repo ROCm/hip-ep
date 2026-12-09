@@ -151,7 +151,7 @@ void create_transient_arena(RuntimeState *state, size_t constants_bytes) {
   if (bytes == 0)
     return;
   void *p = nullptr;
-  if (hipMalloc(&p, bytes) != hipSuccess) {
+  if (traced_device_alloc(state, "transient_arena", &p, bytes) != hipSuccess) {
     (void)hipGetLastError();
     fprintf(stderr,
             "[ARENA] hipMalloc(%zu) for the transient arena failed; "
@@ -162,6 +162,7 @@ void create_transient_arena(RuntimeState *state, size_t constants_bytes) {
   auto *a = new TransientArena();
   a->base = static_cast<char *>(p);
   a->blocks.init(bytes);
+  hipdnn_ep::memory_trace::event("free", state, "unknown", "device", p);
   state->transient_arena = a;
   RUNTIME_DEBUG_LOG("[ARENA] create state=%p base=%p bytes=%zu\n",
                     static_cast<void *>(state), p, bytes);
@@ -177,24 +178,31 @@ void destroy_transient_arena(RuntimeState *state) {
                     a->blocks.highWaterMark() / kMiB, a->live_hwm / kMiB,
                     a->blocks.hits(), a->blocks.misses(),
                     a->blocks.missBytes() / kMiB);
-  HIP_CLEANUP(hipFree(a->base));
+  const auto arena_rc = hipFree(a->base);
+  if (arena_rc == hipSuccess)
+    hipdnn_ep::memory_trace::event("release", state, "transient_arena",
+                                   "device", a->base);
+  HIP_CLEANUP(arena_rc);
   delete a;
   state->transient_arena = nullptr;
 }
 } // namespace
 
 hipError_t hipdnn_ep_state_device_alloc(RuntimeState *state, void **ptr,
-                                        size_t size) {
+                                        size_t size, const char *category,
+                                        int64_t index) {
   auto *a =
       state ? static_cast<TransientArena *>(state->transient_arena) : nullptr;
   if (!a)
-    return hipMalloc(ptr, size);
+    return traced_device_alloc(state, category, ptr, size, index);
   if (std::optional<size_t> offset = a->blocks.allocate(size)) {
     *ptr = a->base + *offset;
     a->track(state, a->blocks.blockBytes(*offset), true);
+    hipdnn_ep::memory_trace::event("alloc", state, category, "arena", *ptr,
+                                   size, index);
     return hipSuccess;
   }
-  const hipError_t err = hipMalloc(ptr, size);
+  const hipError_t err = traced_device_alloc(state, category, ptr, size, index);
   if (err == hipSuccess) {
     a->direct_live[*ptr] = size;
     a->track(state, size, false);
@@ -208,7 +216,7 @@ hipError_t hipdnn_ep_state_device_free(RuntimeState *state, void *ptr) {
   auto *a =
       state ? static_cast<TransientArena *>(state->transient_arena) : nullptr;
   if (!a)
-    return hipFree(ptr);
+    return traced_device_free(state, ptr);
   char *p = static_cast<char *>(ptr);
   if (p < a->base || p >= a->base + a->blocks.size()) {
     auto d = a->direct_live.find(ptr);
@@ -216,11 +224,12 @@ hipError_t hipdnn_ep_state_device_free(RuntimeState *state, void *ptr) {
       a->live -= d->second;
       a->direct_live.erase(d);
     }
-    return hipFree(ptr);
+    return traced_device_free(state, ptr);
   }
   // hipFree synchronizes the device; returning a block must too, or the next
   // allocation could hand the region to new work while kernels still use it.
   const hipError_t err = hipDeviceSynchronize();
+  hipdnn_ep::memory_trace::event("free", state, "unknown", "arena", ptr);
   const size_t offset = static_cast<size_t>(p - a->base);
   a->live -= a->blocks.blockBytes(offset);
   if (!a->blocks.release(offset))
@@ -649,7 +658,7 @@ static int initialize_state_handles(RuntimeState **out_state) {
     *out_state = state;
     return 0;
   }
-  if (hipMalloc((void **)&state->device_error_flag, sizeof(int)) !=
+  if (traced_device_alloc(state, "device_error_flag", (void **)&state->device_error_flag, sizeof(int)) !=
       hipSuccess) {
     fprintf(stderr, "Failed to allocate device error flag\n");
     if (state->hipblas_handle)
@@ -662,7 +671,7 @@ static int initialize_state_handles(RuntimeState **out_state) {
   if (hipMemsetAsync(state->device_error_flag, 0, sizeof(int), state->stream) !=
       hipSuccess) {
     fprintf(stderr, "Failed to initialize device error flag\n");
-    HIP_CLEANUP(hipFree(state->device_error_flag));
+    HIP_CLEANUP(traced_device_free(state, state->device_error_flag));
     state->device_error_flag = nullptr;
     if (state->hipblas_handle)
       hipblasLtDestroy(state->hipblas_handle);
@@ -722,7 +731,9 @@ static int hipmalloc_and_fixup(RuntimeState *state,
                                const mlir::hip::HipModelMetaInfo *meta,
                                size_t total_size) {
   auto t_prev = timing_now();
-  if (hipMalloc(&state->gpu_constants_blob, total_size) != hipSuccess) {
+  if (traced_device_alloc(state, "gpu_constants_blob",
+                          &state->gpu_constants_blob,
+                          total_size) != hipSuccess) {
     fprintf(stderr, "hipMalloc failed for constants blob (%zu bytes)\n",
             total_size);
     return 1;
@@ -1167,7 +1178,7 @@ int hipdnn_ep_state_cleanup(RuntimeState *state) {
     HIP_CLEANUP(hipdnn_ep_state_device_free(state, state->qmoe_scratch));
   }
   if (state->qmoe_host_scratch) {
-    HIP_CLEANUP(hipHostFree(state->qmoe_host_scratch));
+    HIP_CLEANUP(traced_host_free(state, state->qmoe_host_scratch));
   }
 
   // Free com.amd qmoe device scratch + pinned host mirror (if allocated)
@@ -1175,7 +1186,7 @@ int hipdnn_ep_state_cleanup(RuntimeState *state) {
     HIP_CLEANUP(hipdnn_ep_state_device_free(state, state->qmoe_amd_scratch));
   }
   if (state->qmoe_amd_host_scratch) {
-    HIP_CLEANUP(hipHostFree(state->qmoe_amd_host_scratch));
+    HIP_CLEANUP(traced_host_free(state, state->qmoe_amd_host_scratch));
   }
 
   // Free the convolution workspace pool (if allocated). The stream
@@ -1260,12 +1271,12 @@ int hipdnn_ep_state_cleanup(RuntimeState *state) {
   if (state->host_error_flag) {
     HIP_CLEANUP(hipHostFree(state->host_error_flag));
   } else if (state->device_error_flag) {
-    HIP_CLEANUP(hipFree(state->device_error_flag));
+    HIP_CLEANUP(traced_device_free(state, state->device_error_flag));
   }
 
   // Free host-mapped scratch buffer (if allocated)
   if (state->host_scratch_base) {
-    HIP_CLEANUP(hipHostFree(state->host_scratch_base));
+    HIP_CLEANUP(traced_host_free(state, state->host_scratch_base));
   }
 
   // Free memory pools (if allocated) — one hipFree per non-null domain — then
@@ -1311,7 +1322,7 @@ int hipdnn_ep_state_cleanup(RuntimeState *state) {
 
   // Free the single constants blob and the pointer array.
   if (state->gpu_constants_blob) {
-    HIP_CLEANUP(hipFree(state->gpu_constants_blob));
+    HIP_CLEANUP(traced_device_free(state, state->gpu_constants_blob));
   }
   if (state->gpu_constants)
     free(state->gpu_constants);
@@ -1325,7 +1336,7 @@ int hipdnn_ep_state_cleanup(RuntimeState *state) {
     free(state->disk_constants);
   }
   if (state->disk_gather_staging) {
-    HIP_CLEANUP(hipHostFree(state->disk_gather_staging));
+    HIP_CLEANUP(traced_host_free(state, state->disk_gather_staging));
   }
 
   // (The GQA GEMM descriptor cache is no longer freed here: it moved into each
@@ -1394,12 +1405,13 @@ static int ensure_disk_gather_staging(RuntimeState *state, size_t size) {
     return 0;
   }
   if (state->disk_gather_staging) {
-    HIP_CLEANUP(hipHostFree(state->disk_gather_staging));
+    HIP_CLEANUP(traced_host_free(state, state->disk_gather_staging));
     state->disk_gather_staging = nullptr;
     state->disk_gather_staging_size = 0;
   }
-  if (hipHostMalloc(&state->disk_gather_staging, size, hipHostMallocDefault) !=
-      hipSuccess) {
+  if (traced_host_alloc(state, "disk_gather_staging",
+                        &state->disk_gather_staging, size,
+                        hipHostMallocDefault) != hipSuccess) {
     fprintf(stderr, "disk-resident gather: hipHostMalloc(%zu) failed\n", size);
     state->disk_gather_staging = nullptr;
     return 1;
@@ -1712,8 +1724,8 @@ int hipdnn_ep_pool_init(RuntimeState *state, size_t pool_size,
   // time. Multi-domain functions leave domains 1..N empty here; those are grown
   // on first hip.get_pool call (lazy init).
   if (pool_size > 0) {
-    if (hipdnn_ep_state_device_alloc(state, &state->pool_base[0], pool_size) !=
-        hipSuccess) {
+    if (hipdnn_ep_state_device_alloc(state, &state->pool_base[0], pool_size,
+                                     "pool_base", 0) != hipSuccess) {
       fprintf(stderr, "Failed to allocate memory pool of size %zu bytes\n",
               pool_size);
       return 2; // Pool allocation failed
@@ -1820,8 +1832,8 @@ void *hipdnn_ep_get_pool_base(RuntimeState *state, int domain_id,
           hipdnn_ep_state_device_free(state, state->pool_base[domain_id]));
     }
     void *new_base = nullptr;
-    if (hipdnn_ep_state_device_alloc(state, &new_base, needed_size) !=
-        hipSuccess) {
+    if (hipdnn_ep_state_device_alloc(state, &new_base, needed_size,
+                                     "graph_pool", domain_id) != hipSuccess) {
       fprintf(stderr,
               "hipdnn_ep_get_pool_base: hipMalloc failed for pool[%d] grow "
               "(%zu -> %zu bytes)\n",
@@ -1859,11 +1871,11 @@ void *hipdnn_ep_get_host_scratch_base(RuntimeState *state, size_t needed_size) {
               "%zu -> %zu bytes (rare; first time this large)\n",
               state->host_scratch_size, needed_size);
       fflush(stderr);
-      HIP_CLEANUP(hipHostFree(state->host_scratch_base));
+      HIP_CLEANUP(traced_host_free(state, state->host_scratch_base));
     }
     void *new_base = nullptr;
-    if (hipHostMalloc(&new_base, needed_size, hipHostMallocMapped) !=
-        hipSuccess) {
+    if (traced_host_alloc(state, "host_scratch", &new_base, needed_size,
+                          hipHostMallocMapped) != hipSuccess) {
       fprintf(stderr,
               "hipdnn_ep_get_host_scratch_base: hipHostMalloc failed "
               "(%zu -> %zu bytes)\n",
@@ -1926,8 +1938,8 @@ int hipdnn_ep_state_ensure_workspace(RuntimeState *state, size_t needed_size) {
     state->workspace_size = 0;
   }
 
-  if (hipdnn_ep_state_device_alloc(state, &state->workspace, alloc_size) !=
-      hipSuccess) {
+  if (hipdnn_ep_state_device_alloc(state, &state->workspace, alloc_size,
+                                   "workspace", -1) != hipSuccess) {
     fprintf(
         stderr,
         "hipdnn_ep_state_ensure_workspace: hipMalloc failed for %zu bytes\n",
@@ -1988,8 +2000,8 @@ int hipdnn_ep_state_ensure_qmoe_scratch(RuntimeState *state,
     state->qmoe_scratch_size = 0;
   }
 
-  if (hipdnn_ep_state_device_alloc(state, &state->qmoe_scratch, alloc_size) !=
-      hipSuccess) {
+  if (hipdnn_ep_state_device_alloc(state, &state->qmoe_scratch, alloc_size,
+                                   "qmoe_scratch", -1) != hipSuccess) {
     fprintf(stderr,
             "hipdnn_ep_state_ensure_qmoe_scratch: hipMalloc failed for %zu "
             "bytes\n",
@@ -2031,13 +2043,13 @@ int hipdnn_ep_state_ensure_qmoe_host_scratch(RuntimeState *state,
     if (state->stream) {
       HIP_CLEANUP(hipStreamSynchronize(state->stream));
     }
-    HIP_CLEANUP(hipHostFree(state->qmoe_host_scratch));
+    HIP_CLEANUP(traced_host_free(state, state->qmoe_host_scratch));
     state->qmoe_host_scratch = nullptr;
     state->qmoe_host_scratch_size = 0;
   }
 
-  if (hipHostMalloc(&state->qmoe_host_scratch, alloc_size,
-                    hipHostMallocDefault) != hipSuccess) {
+  if (traced_host_alloc(state, "qmoe_host_scratch", &state->qmoe_host_scratch,
+                        alloc_size, hipHostMallocDefault) != hipSuccess) {
     fprintf(stderr,
             "hipdnn_ep_state_ensure_qmoe_host_scratch: hipHostMalloc failed "
             "for %zu bytes\n",
@@ -2084,8 +2096,8 @@ int hipdnn_ep_state_ensure_qmoe_amd_scratch(RuntimeState *state,
     state->qmoe_amd_scratch_size = 0;
   }
 
-  if (hipdnn_ep_state_device_alloc(state, &state->qmoe_amd_scratch,
-                                   alloc_size) != hipSuccess) {
+  if (hipdnn_ep_state_device_alloc(state, &state->qmoe_amd_scratch, alloc_size,
+                                   "qmoe_amd_scratch", -1) != hipSuccess) {
     fprintf(stderr,
             "hipdnn_ep_state_ensure_qmoe_amd_scratch: hipMalloc failed for "
             "%zu bytes\n",
@@ -2121,13 +2133,14 @@ int hipdnn_ep_state_ensure_qmoe_amd_host_scratch(RuntimeState *state,
     if (state->stream) {
       HIP_CLEANUP(hipStreamSynchronize(state->stream));
     }
-    HIP_CLEANUP(hipHostFree(state->qmoe_amd_host_scratch));
+    HIP_CLEANUP(traced_host_free(state, state->qmoe_amd_host_scratch));
     state->qmoe_amd_host_scratch = nullptr;
     state->qmoe_amd_host_scratch_size = 0;
   }
 
-  if (hipHostMalloc(&state->qmoe_amd_host_scratch, alloc_size,
-                    hipHostMallocDefault) != hipSuccess) {
+  if (traced_host_alloc(state, "qmoe_amd_host_scratch",
+                        &state->qmoe_amd_host_scratch, alloc_size,
+                        hipHostMallocDefault) != hipSuccess) {
     fprintf(stderr,
             "hipdnn_ep_state_ensure_qmoe_amd_host_scratch: hipHostMalloc "
             "failed for %zu bytes\n",
@@ -2175,8 +2188,8 @@ int hipdnn_ep_state_ensure_conv_scratch(RuntimeState *state,
     state->conv_scratch_size = 0;
   }
 
-  if (hipdnn_ep_state_device_alloc(state, &state->conv_scratch, alloc_size) !=
-      hipSuccess) {
+  if (hipdnn_ep_state_device_alloc(state, &state->conv_scratch, alloc_size,
+                                   "conv_scratch", -1) != hipSuccess) {
     fprintf(stderr,
             "hipdnn_ep_state_ensure_conv_scratch: hipMalloc failed for %zu "
             "bytes\n",
@@ -2219,7 +2232,8 @@ int hipdnn_ep_state_ensure_qlpnormalization_scratch(RuntimeState *state,
   }
 
   if (hipdnn_ep_state_device_alloc(state, &state->qlpnormalization_scratch,
-                                   alloc_size) != hipSuccess) {
+                                   alloc_size, "qlpnormalization_scratch",
+                                   -1) != hipSuccess) {
     fprintf(stderr,
             "hipdnn_ep_state_ensure_qlpnormalization_scratch: hipMalloc "
             "failed for %zu bytes\n",
@@ -2260,8 +2274,8 @@ int hipdnn_ep_state_ensure_qsigmoid_scratch(RuntimeState *state,
     state->qsigmoid_scratch_size = 0;
   }
 
-  if (hipdnn_ep_state_device_alloc(state, &state->qsigmoid_scratch,
-                                   alloc_size) != hipSuccess) {
+  if (hipdnn_ep_state_device_alloc(state, &state->qsigmoid_scratch, alloc_size,
+                                   "qsigmoid_scratch", -1) != hipSuccess) {
     fprintf(stderr,
             "hipdnn_ep_state_ensure_qsigmoid_scratch: hipMalloc failed for "
             "%zu bytes\n",
@@ -2306,7 +2320,8 @@ int hipdnn_ep_state_ensure_matmul_dp4a_scratch(RuntimeState *state,
   }
 
   if (hipdnn_ep_state_device_alloc(state, &state->matmul_dp4a_scratch,
-                                   alloc_size) != hipSuccess) {
+                                   alloc_size, "matmul_dp4a_scratch",
+                                   -1) != hipSuccess) {
     fprintf(stderr,
             "hipdnn_ep_state_ensure_matmul_dp4a_scratch: hipMalloc failed for "
             "%zu bytes\n",
@@ -2347,7 +2362,8 @@ int hipdnn_ep_state_ensure_matmul_group_scratch(RuntimeState *state,
   }
 
   if (hipdnn_ep_state_device_alloc(state, &state->matmul_group_scratch,
-                                   alloc_size) != hipSuccess) {
+                                   alloc_size, "matmul_group_scratch",
+                                   -1) != hipSuccess) {
     fprintf(stderr,
             "hipdnn_ep_state_ensure_matmul_group_scratch: hipMalloc failed for "
             "%zu bytes\n",
@@ -2396,8 +2412,8 @@ int hipdnn_ep_state_ensure_la_scratch(RuntimeState *state, size_t needed_size) {
     state->la_scratch_size = 0;
   }
 
-  if (hipdnn_ep_state_device_alloc(state, &state->la_scratch, alloc_size) !=
-      hipSuccess) {
+  if (hipdnn_ep_state_device_alloc(state, &state->la_scratch, alloc_size,
+                                   "la_scratch", -1) != hipSuccess) {
     fprintf(stderr,
             "hipdnn_ep_state_ensure_la_scratch: hipMalloc failed for %zu "
             "bytes\n",
@@ -2463,7 +2479,8 @@ int hipdnn_ep_state_ensure_paged_attention_scratch(RuntimeState *state,
   }
 
   if (hipdnn_ep_state_device_alloc(state, &state->paged_attention_scratch,
-                                   alloc_size) != hipSuccess) {
+                                   alloc_size, "paged_attention_scratch",
+                                   -1) != hipSuccess) {
     fprintf(stderr,
             "hipdnn_ep_state_ensure_paged_attention_scratch: allocation failed "
             "for %zu bytes\n",

@@ -50,7 +50,7 @@ size_t bytesForSlots(int64_t slots, const int64_t seg_bytes[kSegments]) {
 // Largest single hipMalloc that succeeds right now. Each attempt is freed, so
 // the result is a budget, not a held allocation. hipMemGetInfo reports 0 free
 // on some iGPUs that can still allocate.
-size_t probeContiguousDeviceBytes(size_t upper) {
+size_t probeContiguousDeviceBytes(RuntimeState *state, size_t upper) {
   constexpr size_t kStep = 16u << 20;
   if (upper < kStep) {
     return 0;
@@ -66,8 +66,8 @@ size_t probeContiguousDeviceBytes(size_t upper) {
       mid = lo;
     }
     void *ptr = nullptr;
-    if (hipMalloc(&ptr, mid) == hipSuccess) {
-      (void)hipFree(ptr);
+    if (traced_device_alloc(state, "expert_probe", &ptr, mid) == hipSuccess) {
+      (void)traced_device_free(state, ptr);
       best = mid;
       if (mid >= hi) {
         break;
@@ -194,35 +194,36 @@ void destroyCache(RuntimeState *state) {
   }
   for (Pool &p : c->pools) {
     if (p.base) {
-      (void)hipFree(p.base);
+      (void)traced_device_free(state, p.base);
     }
   }
   for (void *base : c->node_base) {
     if (base) {
-      (void)hipFree(base);
+      (void)traced_device_free(state, base);
     }
   }
   if (c->host_idx) {
-    (void)hipHostFree(c->host_idx);
+    (void)traced_host_free(state, c->host_idx);
   }
   if (c->staging) {
-    (void)hipHostFree(c->staging);
+    (void)traced_host_free(state, c->staging);
   }
   delete c;
   state->qmoe_expert_cache = nullptr;
   state->qmoe_expert_cache_destroy = nullptr;
 }
 
-int growPinned(void **buf, size_t *cap, size_t need) {
+int growPinned(RuntimeState *state, void **buf, size_t *cap, size_t need) {
   if (need <= *cap) {
     return 0;
   }
   if (*buf) {
-    (void)hipHostFree(*buf);
+    (void)traced_host_free(state, *buf);
     *buf = nullptr;
     *cap = 0;
   }
-  if (hipHostMalloc(buf, need, hipHostMallocDefault) != hipSuccess) {
+  if (traced_host_alloc(state, "expert_staging", buf, need,
+                        hipHostMallocDefault) != hipSuccess) {
     *buf = nullptr;
     return -1;
   }
@@ -284,7 +285,7 @@ Cache *createCache(RuntimeState *state, const int64_t constants[kSegments],
       (!reported_resident && !reported_cache)) {
     const size_t upper =
         total_bytes > 0 ? total_bytes : static_cast<size_t>(16ull << 30);
-    const size_t probed = probeContiguousDeviceBytes(upper);
+    const size_t probed = probeContiguousDeviceBytes(state, upper);
     budget = static_cast<int64_t>(probed) - kReserveBytes;
   }
   c->resident = budget > 0 && static_cast<size_t>(budget) >= resident_bytes;
@@ -325,7 +326,8 @@ Cache *createCache(RuntimeState *state, const int64_t constants[kSegments],
     for (int j = 0; j < kSegments; ++j) {
       bytes += alignUp(static_cast<size_t>(pool.slots * c->seg_bytes[j]));
     }
-    if (hipMalloc(&pool.base, bytes) != hipSuccess) {
+    if (traced_device_alloc(state, "expert_cache", &pool.base, bytes) !=
+        hipSuccess) {
       fprintf(stderr, "[QMoE offload] pool alloc of %zu bytes failed\n", bytes);
       pool.base = nullptr;
       state->qmoe_expert_cache = c;
@@ -382,7 +384,8 @@ int registerNode(RuntimeState *state, Cache *c, int64_t node,
     for (int j = 0; j < kSegments; ++j) {
       bytes += alignUp(static_cast<size_t>(c->num_experts * c->seg_bytes[j]));
     }
-    if (hipMalloc(&c->node_base[node], bytes) != hipSuccess) {
+    if (traced_device_alloc(state, "expert_cache", &c->node_base[node],
+                            bytes) != hipSuccess) {
       c->node_base[node] = nullptr;
       fprintf(stderr, "[QMoE offload] expert alloc of %zu bytes failed\n",
               bytes);
@@ -400,7 +403,7 @@ int registerNode(RuntimeState *state, Cache *c, int64_t node,
         if (hipMemcpy(cursor, dc.data, table, hipMemcpyHostToDevice) !=
             hipSuccess) {
           fprintf(stderr, "[QMoE offload] expert upload failed\n");
-          (void)hipFree(c->node_base[node]);
+          (void)traced_device_free(state, c->node_base[node]);
           c->node_base[node] = nullptr;
           return -1;
         }
@@ -449,7 +452,7 @@ int loadMmap(RuntimeState *state, Cache *c, int64_t node, Pool &pool,
     seg_off[j] = need;
     need += alignUp(nm * static_cast<size_t>(c->seg_bytes[j]));
   }
-  if (growPinned(reinterpret_cast<void **>(&c->staging), &c->staging_cap,
+  if (growPinned(state, reinterpret_cast<void **>(&c->staging), &c->staging_cap,
                  need) != 0) {
     fprintf(stderr, "[QMoE offload] staging alloc of %zu bytes failed\n", need);
     return -1;
@@ -500,8 +503,8 @@ int prepare(void *ctx_ptr, void *d_expert_indices, void *d_order_ids,
   const int64_t routes = num_tokens * k;
   const size_t idx_bytes = static_cast<size_t>(routes) * sizeof(int32_t);
 
-  if (growPinned(reinterpret_cast<void **>(&c->host_idx), &c->host_idx_cap,
-                 idx_bytes) != 0 ||
+  if (growPinned(state, reinterpret_cast<void **>(&c->host_idx),
+                 &c->host_idx_cap, idx_bytes) != 0 ||
       hipMemcpyAsync(c->host_idx, d_expert_indices, idx_bytes,
                      hipMemcpyDeviceToHost, stream) != hipSuccess ||
       hipStreamSynchronize(stream) != hipSuccess) {
@@ -592,6 +595,8 @@ int wrap_qmoe_offload(RuntimeState *state, const void *input,
   }
   const int64_t constants[kSegments] = {fc1_weights, fc1_scales, fc1_bias,
                                         fc2_weights, fc2_scales, fc2_bias};
+  hipdnn_ep::memory_trace::event("op", state, "qmoe", "none", nullptr, 0, node,
+                                 -1, num_tokens);
   if (state->qmoe_expert_cache_failed) {
     return -1;
   }
