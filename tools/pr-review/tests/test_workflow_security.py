@@ -1,5 +1,7 @@
+#
 # Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
 # Licensed under the MIT License.
+#
 """Guardrails for .github/workflows/pr-ai-review.yml.
 
 The workflow runs from the default branch with repository secrets, so a careless

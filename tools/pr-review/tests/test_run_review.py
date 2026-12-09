@@ -1,5 +1,7 @@
+#
 # Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
 # Licensed under the MIT License.
+#
 """GPU-free, network-free tests for tools/pr-review/run_review.py."""
 
 from __future__ import annotations
