@@ -5,6 +5,7 @@
 
 #include "Graph.h"
 
+#include "llvm/ADT/Sequence.h"
 #include <algorithm>
 #include <cstring>
 #include <map>
@@ -106,7 +107,7 @@ Graph::Graph(const hipep_backend_split_desc &desc) {
   // is nothing; one of rows of nothing - a step's h_nextn rows when it
   // outputs none - is made one row like the rows it views.)
   std::set<const hip::ggml::Tensor *> inert;
-  for (size_t i = 0; i < n; ++i) {
+  for (size_t i : llvm::seq<size_t>(n)) {
     hip::ggml::Tensor &tensor = storage_[i];
     if (hip::ggml::nelements(tensor) != 0)
       continue;
