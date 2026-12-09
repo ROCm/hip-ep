@@ -763,7 +763,7 @@ LogicalResult SsmScanOp::verify() {
         "requires static heads, widths and groups, heads a multiple of groups");
   if (statesType.getDimSize(1) != heads || statesType.getDimSize(2) != width)
     return emitOpError("requires states [rows, H, D, S]");
-  for (int64_t dimension = 0; dimension < 2; ++dimension)
+  for (int64_t dimension : llvm::seq<int64_t>(2))
     if (!areCompatibleDimensions(bType.getDimSize(dimension),
                                  xType.getDimSize(dimension)) ||
         !areCompatibleDimensions(dtType.getDimSize(dimension + 1),
