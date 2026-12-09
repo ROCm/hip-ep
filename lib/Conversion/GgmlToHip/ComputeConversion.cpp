@@ -13,6 +13,7 @@
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/IR/Dominance.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/Sequence.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/MathExtras.h"
 
@@ -430,7 +431,7 @@ struct TopKToHip final : OpRewritePattern<ggml::TopKOp> {
             tensor::EmptyOp::create(rewriter, loc, {k}, rewriter.getI64Type()))
             ->getResult(0);
     SmallVector<OpFoldResult> sizes;
-    for (int64_t dimension = 0; dimension < inputType.getRank(); ++dimension)
+    for (int64_t dimension : llvm::seq<int64_t>(inputType.getRank()))
       sizes.push_back(
           dimension == axis
               ? OpFoldResult(rewriter.getIndexAttr(k))
@@ -497,7 +498,7 @@ struct TopKToHip final : OpRewritePattern<ggml::TopKOp> {
       Value indices = castTensor(rewriter, loc, *context, range,
                                  resultType.getElementType());
       SmallVector<OpFoldResult> sizes;
-      for (int64_t dimension = 0; dimension < resultType.getRank(); ++dimension)
+      for (int64_t dimension : llvm::seq<int64_t>(resultType.getRank()))
         sizes.push_back(
             tensor::getMixedSize(rewriter, loc, op.getInput(), dimension));
       Value init =
