@@ -12,6 +12,7 @@
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/IR/Dominance.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/Sequence.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/MathExtras.h"
 
@@ -544,7 +545,7 @@ splitHalves(ggml::GluOp op, PatternRewriter &rewriter, bool swapped) {
     return rewriter.notifyMatchFailure(
         op, "requires a one-operand GLU of a static width twice the result's");
   }
-  for (int64_t dimension = 0; dimension < 3; ++dimension) {
+  for (int64_t dimension : llvm::seq<int64_t>(3)) {
     if (!haveEquivalentGgmlDimensionExtent(input, dimension, op.getResult(),
                                            dimension)) {
       return op.emitOpError()
@@ -554,7 +555,7 @@ splitHalves(ggml::GluOp op, PatternRewriter &rewriter, bool swapped) {
   }
   const int64_t width = resultType.getDimSize(3);
   SmallVector<OpFoldResult> sizes;
-  for (int64_t dimension = 0; dimension < 3; ++dimension) {
+  for (int64_t dimension : llvm::seq<int64_t>(3)) {
     sizes.push_back(
         inputType.isDynamicDim(dimension)
             ? OpFoldResult(
