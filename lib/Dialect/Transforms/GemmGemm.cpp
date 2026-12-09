@@ -448,8 +448,9 @@ static bool isAttentionSupported(Operation *anchor,
 // on chip. Scale, bias and cast epilogues of the first gemm ride along as its
 // pointwise ops. Between the softmax and the second gemm only batch reshapes
 // and one cast may sit, and that cast must undo a cast to the softmax type in
-// the first kernel: rocMLIR fails to compile a merged kernel its attention
-// matcher rejects, with no fallback.
+// the first kernel, which must be f32: HipToTosa already wraps a half-precision
+// softmax in casts to f32. rocMLIR fails to compile a merged kernel its
+// attention matcher rejects, with no fallback.
 //
 // Before:
 //   %s = hip.rocmlir @mlir_matmul_mul_0 ins(%q, %k) outs(%e0)
@@ -515,6 +516,12 @@ static bool fuseAttentionTriple(RocMlirOp second, int &counter,
       continue;
     if (*probsCast &&
         !castsResultTo(firstKernel, firstAnchor, scoresType.getElementType()))
+      continue;
+    // HipToTosa computes a half-precision softmax in f32 between casts of its
+    // own, so that pair of casts would sit next to a second pair (f32 -> f16
+    // -> f32 on both sides), which rocMLIR's attention matcher rejects.
+    Type softmaxType = scoresType.getElementType();
+    if (*probsCast && (softmaxType.isF16() || softmaxType.isBF16()))
       continue;
     std::optional<std::array<int64_t, 4>> firstDims =
         getTosaGemmDims(firstAnchor);

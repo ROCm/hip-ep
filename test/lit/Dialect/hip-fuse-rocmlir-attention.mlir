@@ -430,6 +430,37 @@ func.func @main_graph(%ctx: !hip.context, %q: tensor<1x16x1024x64xf16>,
 
 // -----
 
+// f32 gemms around an f16 softmax with a cast on each side. The casts pair
+// up, but HipToTosa computes the f16 softmax in f32 between casts of its own,
+// which would leave f32 -> f16 -> f32 on both sides of the softmax.
+
+// CHECK-LABEL: func.func @main_graph
+// CHECK: hip.rocmlir
+// CHECK: hip.miopen.softmax
+// CHECK: hip.rocmlir
+func.func @main_graph(%ctx: !hip.context, %q: tensor<1x16x1024x64xf32>,
+                      %k: tensor<1x16x64x1024xf32>, %v: tensor<1x16x1024x64xf32>)
+    -> tensor<1x16x1024x64xf32> {
+  %e0 = tensor.empty() : tensor<1x16x1024x1024xf32>
+  %s = hip.matmul(%ctx) ins(%q, %k : tensor<1x16x1024x64xf32>, tensor<1x16x64x1024xf32>)
+      outs(%e0 : tensor<1x16x1024x1024xf32>) : tensor<1x16x1024x1024xf32>
+  %ec = tensor.empty() : tensor<1x16x1024x1024xf16>
+  %s16 = hip.cast(%ctx) ins(%s : tensor<1x16x1024x1024xf32>)
+      outs(%ec : tensor<1x16x1024x1024xf16>) {to = 10 : i64} : tensor<1x16x1024x1024xf16>
+  %e2 = tensor.empty() : tensor<1x16x1024x1024xf16>
+  %p = hip.miopen.softmax(%ctx) ins(%s16 : tensor<1x16x1024x1024xf16>)
+      outs(%e2 : tensor<1x16x1024x1024xf16>) -> tensor<1x16x1024x1024xf16>
+  %ed = tensor.empty() : tensor<1x16x1024x1024xf32>
+  %p32 = hip.cast(%ctx) ins(%p : tensor<1x16x1024x1024xf16>)
+      outs(%ed : tensor<1x16x1024x1024xf32>) {to = 1 : i64} : tensor<1x16x1024x1024xf32>
+  %e3 = tensor.empty() : tensor<1x16x1024x64xf32>
+  %y = hip.matmul(%ctx) ins(%p32, %v : tensor<1x16x1024x1024xf32>, tensor<1x16x1024x64xf32>)
+      outs(%e3 : tensor<1x16x1024x64xf32>) : tensor<1x16x1024x64xf32>
+  return %y : tensor<1x16x1024x64xf32>
+}
+
+// -----
+
 // A pointwise op between the softmax and the second gemm is not a link
 // rocMLIR's attention matcher skips.
 

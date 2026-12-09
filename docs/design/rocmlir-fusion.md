@@ -471,9 +471,11 @@ lowers to `rock.attention`. The gates are:
 - Between the softmax and the second gemm sit only reshapes that regroup the
   batch dims (rows and columns unchanged) and at most one cast. A cast there
   must be matched by a cast to the softmax type in the first kernel (f16
-  gemm, cast to f32, f32 softmax, cast to f16, f16 gemm). Those are the
-  chains rocMLIR's attention matcher takes. It rejects others, and a gemm
-  kernel that fails to compile has no fallback.
+  gemm, cast to f32, f32 softmax, cast to f16, f16 gemm), and the softmax
+  type must then be f32: HipToTosa computes an f16 or bf16 softmax in f32
+  between casts of its own, so a cast pair around it would put two casts in
+  a row. Those are the chains rocMLIR's attention matcher takes. It rejects
+  others, and a gemm kernel that fails to compile has no fallback.
 
 HipToTosa lowers an f16 or bf16 `hip.miopen.softmax` between casts to and
 from f32, so the merged attention's softmax (rocMLIR reads the casts as its
