@@ -14,8 +14,9 @@ name: Windows GPU Test
 #
 # docs_only still runs the test job, on a hosted runner, and skips the suites;
 # vlm_benchmark, perf_summary and genai_accuracy are skipped.
-# The required check is gpu_test / test. A skipped caller never reports
-# that inner name, so a documentation diff has to record success here.
+# The required checks are gpu_test / test and gpu_test / genai_accuracy_gate.
+# A skipped caller never reports these inner names, so a documentation diff
+# has to record success here.
 on:
   workflow_call:
     inputs:
@@ -1558,3 +1559,31 @@ jobs:
               exit 1
             }
           }
+
+  # Single required check for the GenAI accuracy matrix: gpu_test /
+  # genai_accuracy_gate. The matrix job names embed the model list, so
+  # requiring them directly would break whenever the models change. This
+  # job fails unless every matrix leg succeeded. On a docs_only run the
+  # matrix is skipped and the gate records success.
+  genai_accuracy_gate:
+    needs: genai_accuracy
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Check GenAI accuracy results
+        env:
+          DOCS_ONLY: ${{ inputs.docs_only }}
+          RESULT: ${{ needs.genai_accuracy.result }}
+        run: |
+          if [ "$DOCS_ONLY" = "true" ]; then
+            echo "Documentation-only change: GenAI accuracy skipped."
+            exit 0
+          fi
+          if [ "$RESULT" = "success" ]; then
+            echo "All GenAI accuracy runners passed."
+            exit 0
+          fi
+          echo "::error title=GenAI accuracy gate::genai_accuracy result is '$RESULT'. Open the failed genai_accuracy job in this run for the regression report or error."
+          exit 1
