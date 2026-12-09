@@ -329,7 +329,9 @@ static int multi_head_attention_impl(
     int64_t head_size, int64_t query_rank, int64_t element_size_bytes,
     int64_t key_padding_mask_rank, int64_t key_padding_mask_dim0,
     int64_t key_padding_mask_dim1, int64_t key_padding_mask_dim2,
-    int64_t bias_len) {
+    int64_t bias_len, int64_t key_batch, int64_t key_hidden,
+    int64_t value_batch, int64_t value_seq_len, int64_t output_batch,
+    int64_t output_seq_len, int64_t output_hidden) {
   OP_PROFILE(
       "multi_head_attention",
       [&] {
@@ -458,8 +460,8 @@ static int multi_head_attention_impl(
     }
     H = query_hidden / num_heads;
   }
-  // v_hidden==0 sentinel means "value matches Q"; otherwise require equal Hv.
-  if (v_hidden > 0 && v_hidden != query_hidden) {
+  // Hq == Hv only: value carries v_hidden = N * H as well.
+  if (v_hidden != query_hidden) {
     fprintf(stderr,
             "error: [multi_head_attention] v_hidden (%lld) != query_hidden "
             "(%lld); different Hq and Hv is not yet implemented\n",
@@ -478,6 +480,28 @@ static int multi_head_attention_impl(
             "%lld) != query_hidden (%lld)\n",
             (long long)N, (long long)H, (long long)hidden,
             (long long)query_hidden);
+    return -1;
+  }
+  // Every path (bias add, mask, flash, decomposed) reads key and value as
+  // [B, Skv, hidden] using the query's batch, so their own extents must match.
+  if (key_batch != B || key_hidden != hidden || value_batch != B ||
+      value_seq_len != Skv) {
+    fprintf(stderr,
+            "error: [multi_head_attention] key [%lld,%lld,%lld] / value "
+            "[%lld,%lld,%lld] do not match [B=%lld, Skv=%lld, hidden=%lld]\n",
+            (long long)key_batch, (long long)Skv, (long long)key_hidden,
+            (long long)value_batch, (long long)value_seq_len,
+            (long long)v_hidden, (long long)B, (long long)Skv,
+            (long long)hidden);
+    return -1;
+  }
+  if (output_batch != B || output_seq_len != Sq || output_hidden != hidden) {
+    fprintf(stderr,
+            "error: [multi_head_attention] output [%lld,%lld,%lld] does not "
+            "match [B=%lld, Sq=%lld, hidden=%lld]\n",
+            (long long)output_batch, (long long)output_seq_len,
+            (long long)output_hidden, (long long)B, (long long)Sq,
+            (long long)hidden);
     return -1;
   }
   // The bias is read as 3 * hidden elements of the query's type (the lowering
@@ -853,7 +877,8 @@ cleanup:
 }
 
 // The lowering emits wrap_multi_head_attention_v2. Its signature carries the
-// full mask extents and the bias length, so the runtime can validate them.
+// full mask extents, the bias length and the key, value and output extents,
+// so the runtime can validate them.
 extern "C" int wrap_multi_head_attention_v2(
     RuntimeState *state,
     // Per-instance op-state slot (MhaState: this layer's GEMM descriptor cache)
@@ -867,7 +892,9 @@ extern "C" int wrap_multi_head_attention_v2(
     int64_t head_size, int64_t query_rank, int64_t element_size_bytes,
     int64_t key_padding_mask_rank, int64_t key_padding_mask_dim0,
     int64_t key_padding_mask_dim1, int64_t key_padding_mask_dim2,
-    int64_t bias_len) {
+    int64_t bias_len, int64_t key_batch, int64_t key_hidden,
+    int64_t value_batch, int64_t value_seq_len, int64_t output_batch,
+    int64_t output_seq_len, int64_t output_hidden) {
   int status = multi_head_attention_impl(
       state, op_state_slot, query, key, value, bias, key_padding_mask,
       attention_bias, past_key, past_value, past_sequence_length,
@@ -875,7 +902,9 @@ extern "C" int wrap_multi_head_attention_v2(
       mask_filter_value, scale, unidirectional, batch_size, seq_len_q,
       seq_len_kv, query_hidden, v_hidden, head_size, query_rank,
       element_size_bytes, key_padding_mask_rank, key_padding_mask_dim0,
-      key_padding_mask_dim1, key_padding_mask_dim2, bias_len);
+      key_padding_mask_dim1, key_padding_mask_dim2, bias_len, key_batch,
+      key_hidden, value_batch, value_seq_len, output_batch, output_seq_len,
+      output_hidden);
   if (status != 0 && state)
     hipdnn_ep_state_set_error_flag(state, status);
   return status;
@@ -885,7 +914,9 @@ extern "C" int wrap_multi_head_attention_v2(
 // wrap_multi_head_attention_v2 (a cached artifact) calls it with that
 // signature, and the 10-value form this symbol briefly had would read garbage
 // from those calls, so the symbol keeps the original one. A caller that passes
-// a bias or a mask is refused, as it was then.
+// a bias or a mask is refused, as it was then. It never received the key,
+// value and output extents, so it passes the problem's own and leaves them
+// unchecked as before.
 extern "C" int wrap_multi_head_attention(
     RuntimeState *state, int op_state_slot, void *query, void *key, void *value,
     void *bias, void *key_padding_mask, void *attention_bias, void *past_key,
@@ -911,5 +942,8 @@ extern "C" int wrap_multi_head_attention(
       seq_len_kv, query_hidden, v_hidden, head_size, query_rank,
       element_size_bytes, /*key_padding_mask_rank=*/0,
       /*key_padding_mask_dim0=*/0, /*key_padding_mask_dim1=*/0,
-      /*key_padding_mask_dim2=*/0, /*bias_len=*/0);
+      /*key_padding_mask_dim2=*/0, /*bias_len=*/0, /*key_batch=*/batch_size,
+      /*key_hidden=*/query_hidden, /*value_batch=*/batch_size,
+      /*value_seq_len=*/seq_len_kv, /*output_batch=*/batch_size,
+      /*output_seq_len=*/seq_len_q, /*output_hidden=*/v_hidden);
 }

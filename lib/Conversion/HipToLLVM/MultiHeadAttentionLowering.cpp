@@ -42,10 +42,11 @@ struct MultiHeadAttentionOpLowering
     // The runtime reads key and value as [B, seq_kv, hidden]. A rank-4 BNSH or
     // rank-5 packed layout would take its dims from the wrong axes, so refuse
     // it here rather than run on misread extents.
-    for (Value operand : {op.getKey(), op.getValue()})
+    for (Value operand : {op.getKey(), op.getValue(), op.getOutput()})
       if (operand && cast<MemRefType>(operand.getType()).getRank() != 3)
         return rewriter.notifyMatchFailure(
-            op, "runtime supports only rank-3 [B, S, hidden] key and value");
+            op, "runtime supports only rank-3 [B, S, hidden] key, value and "
+                "output");
 
     Location loc = op.getLoc();
     ModuleOp module = op->getParentOfType<ModuleOp>();
@@ -160,18 +161,25 @@ struct MultiHeadAttentionOpLowering
       seqLenKV = createI64Const(0);
     }
 
-    // v_hidden derived from value (rank-3 [B, seq_kv, v_hidden]) when present.
-    Value vHidden;
-    if (op.getValue()) {
-      auto valueType = cast<MemRefType>(op.getValue().getType());
-      if (valueType.getRank() >= 3)
-        vHidden = getMemRefDimSize(valueType, /*dimIdx=*/2, adaptor.getValue(),
-                                   rewriter, loc);
-      else
-        vHidden = createI64Const(0);
-    } else {
-      vHidden = createI64Const(0);
-    }
+    // Key [B, seq_kv, hidden], value [B, seq_kv, v_hidden] and output
+    // [B, seq_q, v_hidden] extents (all rank 3, checked above), so the runtime
+    // can match them against the query's batch, sequence and hidden and the
+    // key's sequence. 0 when absent.
+    auto dimOrZero = [&](Value operand, Value adapted,
+                         int64_t dimIdx) -> Value {
+      if (!operand)
+        return createI64Const(0);
+      return getMemRefDimSize(cast<MemRefType>(operand.getType()), dimIdx,
+                              adapted, rewriter, loc);
+    };
+    Value keyBatch = dimOrZero(op.getKey(), adaptor.getKey(), 0);
+    Value keyHidden = dimOrZero(op.getKey(), adaptor.getKey(), 2);
+    Value valueBatch = dimOrZero(op.getValue(), adaptor.getValue(), 0);
+    Value valueSeqLen = dimOrZero(op.getValue(), adaptor.getValue(), 1);
+    Value vHidden = dimOrZero(op.getValue(), adaptor.getValue(), 2);
+    Value outputBatch = dimOrZero(op.getOutput(), adaptor.getOutput(), 0);
+    Value outputSeqLen = dimOrZero(op.getOutput(), adaptor.getOutput(), 1);
+    Value outputHidden = dimOrZero(op.getOutput(), adaptor.getOutput(), 2);
 
     unsigned elementSizeBytes =
         queryType.getElementType().getIntOrFloatBitWidth() / 8;
@@ -238,7 +246,7 @@ struct MultiHeadAttentionOpLowering
         f32Type, // mask_filter_value
         f32Type, // scale
         i64Type, // unidirectional
-        // Shape info (13 values)
+        // Shape info (20 values)
         i64Type, // batch_size
         i64Type, // seq_len_q
         i64Type, // seq_len_kv
@@ -251,7 +259,14 @@ struct MultiHeadAttentionOpLowering
         i64Type, // key_padding_mask_dim0
         i64Type, // key_padding_mask_dim1
         i64Type, // key_padding_mask_dim2
-        i64Type  // bias_len
+        i64Type, // bias_len
+        i64Type, // key_batch
+        i64Type, // key_hidden
+        i64Type, // value_batch
+        i64Type, // value_seq_len
+        i64Type, // output_batch
+        i64Type, // output_seq_len
+        i64Type  // output_hidden
     };
 
     FailureOr<LLVM::LLVMFuncOp> funcOp = LLVM::lookupOrCreateFn(
@@ -272,10 +287,11 @@ struct MultiHeadAttentionOpLowering
         outputPtr, presentKeyPtr, presentValuePtr, qkPtr,
         // Attributes (4)
         numHeads, maskFilterValue, scale, unidirectional,
-        // Shape info (13)
+        // Shape info (20)
         batchSize, seqLenQ, seqLenKV, queryHidden, vHidden, headSize,
         queryRankVal, elemSizeVal, maskRankVal, maskDims[0], maskDims[1],
-        maskDims[2], biasLen};
+        maskDims[2], biasLen, keyBatch, keyHidden, valueBatch, valueSeqLen,
+        outputBatch, outputSeqLen, outputHidden};
 
     LLVM::CallOp::create(rewriter, loc, *funcOp, args);
 

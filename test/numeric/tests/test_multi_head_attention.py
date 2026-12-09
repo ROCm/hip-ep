@@ -20,7 +20,7 @@ implements:
 
   also exercised: the projection bias [3 * hidden] and the int32
   key_padding_mask in its [B], [B, S_kv] and [B, S_q, S_kv] layouts, plus
-  malformed bias and mask extents, which the runtime must reject.
+  malformed bias, mask, key and value extents, which the runtime must reject.
 
   not yet exercised here (validated by runtime to fail loudly):
     attention_bias
@@ -54,6 +54,8 @@ def _make_mha_model(
     fp32: bool = False,
     bias_len: int | None = None,
     mask_shape: list[int] | None = None,
+    key_shape: list[int] | None = None,
+    value_shape: list[int] | None = None,
 ):
     """Build a self-/cross-attention MHA ONNX model (Q_K_V_BSNH).
 
@@ -63,13 +65,18 @@ def _make_mha_model(
     kernel accepts fp16 only; float runs through the rocMLIR decomposition.
     ``bias_len`` adds an fp16 ``bias`` input of that length (3 * hidden is the
     valid size) and ``mask_shape`` an int32 ``key_padding_mask`` input.
+    ``key_shape`` and ``value_shape`` override ``[batch, seq_kv, hidden]``.
     """
     hidden = num_heads * head_dim
     dtype = TensorProto.FLOAT if fp32 else TensorProto.FLOAT16
 
     query = helper.make_tensor_value_info("query", dtype, [batch, seq_q, hidden])
-    key = helper.make_tensor_value_info("key", dtype, [batch, seq_kv, hidden])
-    value = helper.make_tensor_value_info("value", dtype, [batch, seq_kv, hidden])
+    key = helper.make_tensor_value_info(
+        "key", dtype, key_shape or [batch, seq_kv, hidden]
+    )
+    value = helper.make_tensor_value_info(
+        "value", dtype, value_shape or [batch, seq_kv, hidden]
+    )
     output = helper.make_tensor_value_info("output", dtype, [batch, seq_q, hidden])
 
     # Effective scale forwarded to the runtime: 0.0 means "auto-compute
@@ -126,6 +133,11 @@ def _qkv_inputs(
     k = rng.uniform(-scale, scale, [batch, seq_kv, hidden]).astype(dtype)
     v = rng.uniform(-scale, scale, [batch, seq_kv, hidden]).astype(dtype)
     return q, k, v
+
+
+def _uniform(rng, shape):
+    """An fp16 tensor of ``shape`` in [-1, 1]."""
+    return rng.uniform(-1.0, 1.0, shape).astype(np.float16)
 
 
 def _bias_input(hidden, seed=7):
@@ -466,32 +478,47 @@ class TestMultiHeadAttentionBiasAndMask:
             "short_mask_2d",  # [B, S_kv - 1]
             "short_mask_3d",  # [B, S_q, S_kv - 1]
             "wrong_sq_mask_3d",  # [B, S_q + 1, S_kv]
+            "kv_batch_1",  # key and value [1, S_kv, hidden] under a batch of 2
+            "short_value_seq",  # value [B, S_kv - 1, hidden]
+            "wide_key_hidden",  # key [B, S_kv, hidden + head_dim]
         ],
     )
     def test_malformed_extents_rejected(self, model_runner, case):
-        """A bias or mask whose extents do not match the problem must fail.
+        """A bias, mask, key or value whose extents do not match must fail.
 
         A well-formed twin of each model runs first, so a failure below comes
-        from the extents and not from the model or the setup.
+        from the extents and not from the model or the setup. The key and value
+        cases carry the bias, so the bias add would read past those buffers.
         """
         batch, seq_q, seq_kv, num_heads, head_dim = 2, 4, 6, 4, 16
         hidden = num_heads * head_dim
         q, k, v = _qkv_inputs(batch, seq_q, seq_kv, num_heads, head_dim)
+        rng = np.random.default_rng(7)
 
         def build(bad):
             bias_len = None
             mask = None
+            key_shape = [batch, seq_kv, hidden]
+            value_shape = [batch, seq_kv, hidden]
             if case == "short_bias":
                 bias_len = 3 * hidden - (1 if bad else 0)
             elif case == "short_mask_2d":
                 mask = _mask_input("2d", batch, seq_q, seq_kv - (1 if bad else 0))
-            else:
+            elif case in ("short_mask_3d", "wrong_sq_mask_3d"):
                 mask = _mask_input(
                     "3d",
                     batch,
                     seq_q + (1 if (bad and case == "wrong_sq_mask_3d") else 0),
                     seq_kv - (1 if (bad and case == "short_mask_3d") else 0),
                 )
+            else:
+                bias_len = 3 * hidden
+                if bad and case == "kv_batch_1":
+                    key_shape[0] = value_shape[0] = 1
+                elif bad and case == "short_value_seq":
+                    value_shape[1] = seq_kv - 1
+                elif bad:
+                    key_shape[2] = hidden + head_dim
             model = _make_mha_model(
                 batch,
                 seq_q,
@@ -500,8 +527,12 @@ class TestMultiHeadAttentionBiasAndMask:
                 head_dim,
                 bias_len=bias_len,
                 mask_shape=None if mask is None else list(mask.shape),
+                key_shape=key_shape,
+                value_shape=value_shape,
             )
-            feeds = [q, k, v]
+            kk = k if list(k.shape) == key_shape else _uniform(rng, key_shape)
+            vv = v if list(v.shape) == value_shape else _uniform(rng, value_shape)
+            feeds = [q, kk, vv]
             if bias_len is not None:
                 feeds.append(_bias_input(hidden)[:bias_len])
             if mask is not None:
