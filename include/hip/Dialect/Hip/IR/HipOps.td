@@ -5648,6 +5648,8 @@ def Hip_CumSumOp : Hip_DpsOp_AutoReifyInfer<"cumsum", "Y"> {
     The `axis` input is a 0-D scalar tensor selecting the reduction axis. The
     `exclusive` attribute (0 / 1) toggles inclusive vs exclusive accumulation,
     and `reverse` (0 / 1) reverses the accumulation direction along the axis.
+    `static_axis`, when present, is the value of a constant `axis`; the
+    runtime then uses it instead of reading `axis` back from the device.
 
     Uses destination-passing style: output buffer is provided as argument.
 
@@ -5665,7 +5667,8 @@ def Hip_CumSumOp : Hip_DpsOp_AutoReifyInfer<"cumsum", "Y"> {
     Hip_TensorOrMemRef:$axis,
     Hip_TensorOrMemRef:$y,
     DefaultValuedAttr<I64Attr, "0">:$exclusive,
-    DefaultValuedAttr<I64Attr, "0">:$reverse
+    DefaultValuedAttr<I64Attr, "0">:$reverse,
+    OptionalAttr<I64Attr>:$static_axis
   );
 
   let assemblyFormat = [{

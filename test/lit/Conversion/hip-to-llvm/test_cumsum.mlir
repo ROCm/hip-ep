@@ -47,6 +47,25 @@ module {
     return
   }
 
+  // A constant axis calls wrap_cumsum_static_axis with the value instead of
+  // the axis pointer and dtype.
+  func.func @cumsum_static_axis(
+      %ctx: !hip.context,
+      %x: memref<3x4xf32, 1>,
+      %axis: memref<i64, 1>,
+      %y: memref<3x4xf32, 1>) {
+    // CHECK-LABEL: llvm.func @cumsum_static_axis
+
+    hip.cumsum(%ctx) ins(%x, %axis : memref<3x4xf32, 1>, memref<i64, 1>)
+                     outs(%y : memref<3x4xf32, 1>)
+                     {reverse = 1 : i64, static_axis = -1 : i64}
+
+    // CHECK: %[[AXIS:.*]] = llvm.mlir.constant(-1 : i64) : i64
+    // CHECK-NOT: llvm.call @wrap_cumsum(
+    // CHECK: llvm.call @wrap_cumsum_static_axis({{.*}}, %[[AXIS]], {{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64, i64) -> i32
+    return
+  }
+
   // Dynamic shape.
   func.func @cumsum_dynamic(
       %ctx: !hip.context,

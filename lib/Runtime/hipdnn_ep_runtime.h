@@ -2466,6 +2466,14 @@ int wrap_cumsum(RuntimeState *state, void *x, void *axis, void *y,
                 int64_t num_elements, int64_t data_type, int64_t axis_dtype,
                 int64_t exclusive, int64_t reverse);
 
+// wrap_cumsum for an axis the compiler folded from a constant (hip.cumsum
+// static_axis): `axis` is the value itself, in [-data_rank, data_rank), so
+// no device scalar is read.
+int wrap_cumsum_static_axis(RuntimeState *state, void *x, void *y,
+                            const int64_t *data_shape, int64_t data_rank,
+                            int64_t num_elements, int64_t data_type,
+                            int64_t axis, int64_t exclusive, int64_t reverse);
+
 // Pad operation wrapper (constant / reflect / edge / wrap modes).
 // pads:           int64 1-D tensor [2 * num_axes]
 //                 -- formatted as [x1_begin, ..., x1_end, ...]
