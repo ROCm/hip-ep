@@ -98,7 +98,7 @@ jobs:
         run: hipdnn-kernel-ut.exe --mode lookup --coverage 1
 
       - name: Upload kernel unit-test report
-        if: always()
+        if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
         with:
           name: kernel-ut-results
@@ -106,7 +106,7 @@ jobs:
           if-no-files-found: warn
 
       - name: Publish kernel unit-test results
-        if: always()
+        if: ${{ !cancelled() }}
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
