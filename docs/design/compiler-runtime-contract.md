@@ -221,6 +221,10 @@ Dynamic dimensions are encoded as `-1`.
 | `constants[i].size` | `int64` | Byte size of constant `i` |
 | `constants[i].offset` | `int64` | Byte offset of constant `i` in the constants file |
 | `constants[i].disk_resident` | `bool` | Constant `i` is read on demand from its `FileRefSource`; it has no GPU copy |
+| `constants[i].stage` | `int64` | Module-order position of the first top-level op that reads constant `i`; `-1` = no use |
+| `constants[i].access_pattern` | `ConstantAccessPattern` | `Dense`, `RowGather`, `ExpertIndexed`, or `ControlFlow`; `Unknown` when the compiler did not record it |
+| `constants[i].expert_group` | `int32` | Ordinal of the MoE op an `ExpertIndexed` constant belongs to; `-1` otherwise |
+| `constants[i].allowed_tiers` | `ubyte` | Bit 0 device memory, bit 1 pinned host memory, bit 2 source file; default `1` (device only) |
 | `input_count` | `int64` | Number of model inputs the graph reads. An unread function argument is omitted |
 | `output_count` | `int64` | Number of model outputs |
 | `inputs[i].shape` | `[int64]` | Tensor dimensions of input `i`; `-1` = dynamic |

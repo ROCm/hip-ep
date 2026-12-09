@@ -31,12 +31,28 @@ table MemSource {
 }
 union ConstantSource { SplatSource, FileRefSource, MemSource }
 
+enum ConstantAccessPattern : byte {
+  Unknown = 0,
+  Dense = 1,
+  RowGather = 2,
+  ExpertIndexed = 3,
+  ControlFlow = 4,
+}
+
 table ConstantInfo {
   size:   int64;
   offset: int64;
   source: ConstantSource;
   // Read from its FileRefSource on demand; no GPU copy is allocated.
   disk_resident: bool = false;
+  // Module-order position of the first top-level op that reads the constant;
+  // -1 when it has no use.
+  stage: int64 = -1;
+  access_pattern: ConstantAccessPattern = Unknown;
+  // Ordinal of the MoE op an ExpertIndexed constant belongs to; -1 otherwise.
+  expert_group: int32 = -1;
+  // Bit 0: device memory, bit 1: pinned host memory, bit 2: the source file.
+  allowed_tiers: ubyte = 1;
 }
 
 table HipModelMetaInfo {

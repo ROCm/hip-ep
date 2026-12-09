@@ -99,6 +99,14 @@ buildMetadataNative(ModuleOp module, const std::string &constantsFile) {
       module->getAttrOfType<DenseI64ArrayAttr>("hipdnn.constant_file_offsets");
   auto memOffsetsAttr =
       module->getAttrOfType<DenseI64ArrayAttr>("hipdnn.constant_mem_offsets");
+  auto stagesAttr =
+      module->getAttrOfType<DenseI64ArrayAttr>("hipdnn.constant_stages");
+  auto accessPatternsAttr = module->getAttrOfType<DenseI32ArrayAttr>(
+      "hipdnn.constant_access_patterns");
+  auto expertGroupsAttr =
+      module->getAttrOfType<DenseI32ArrayAttr>("hipdnn.constant_expert_groups");
+  auto allowedTiersAttr =
+      module->getAttrOfType<DenseI32ArrayAttr>("hipdnn.constant_allowed_tiers");
 
   mlir::hip::HipModelMetaInfoT meta;
   meta.version = 1;
@@ -118,10 +126,30 @@ buildMetadataNative(ModuleOp module, const std::string &constantsFile) {
         fileOffsetsAttr ? fileOffsetsAttr.asArrayRef() : ArrayRef<int64_t>{};
     auto memOffsets =
         memOffsetsAttr ? memOffsetsAttr.asArrayRef() : ArrayRef<int64_t>{};
+    auto stages = stagesAttr ? stagesAttr.asArrayRef() : ArrayRef<int64_t>{};
+    auto accessPatterns = accessPatternsAttr ? accessPatternsAttr.asArrayRef()
+                                             : ArrayRef<int32_t>{};
+    auto expertGroups =
+        expertGroupsAttr ? expertGroupsAttr.asArrayRef() : ArrayRef<int32_t>{};
+    auto allowedTiers =
+        allowedTiersAttr ? allowedTiersAttr.asArrayRef() : ArrayRef<int32_t>{};
     for (auto i : llvm::seq<size_t>(0, sizes.size())) {
       auto ci = std::make_unique<mlir::hip::ConstantInfoT>();
       ci->size = sizes[i];
       ci->offset = (i < offsets.size()) ? offsets[i] : 0;
+      if (i < stages.size()) {
+        ci->stage = stages[i];
+      }
+      if (i < accessPatterns.size()) {
+        ci->access_pattern =
+            static_cast<mlir::hip::ConstantAccessPattern>(accessPatterns[i]);
+      }
+      if (i < expertGroups.size()) {
+        ci->expert_group = expertGroups[i];
+      }
+      if (i < allowedTiers.size()) {
+        ci->allowed_tiers = static_cast<uint8_t>(allowedTiers[i]);
+      }
       auto kind = static_cast<mlir::hip::ConstantMetadataSourceKind>(
           (i < kinds.size())
               ? kinds[i]

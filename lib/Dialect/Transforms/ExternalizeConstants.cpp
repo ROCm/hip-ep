@@ -96,6 +96,11 @@ struct ConstantPlan {
   /// Offset in the partial constants blob used by streaming memory sources.
   int64_t partialBlobOffset = 0;
   int64_t splatElementSize = 0;
+  int64_t stage = -1;
+  ConstantMetadataAccessPattern accessPattern =
+      ConstantMetadataAccessPattern::Dense;
+  int32_t expertGroup = -1;
+  int32_t allowedTiers = kConstantTierAll;
   std::string filePath;
   std::string symbolName;
   std::string constantName;
@@ -289,6 +294,220 @@ collectOrderedCarriers(ModuleOp module) {
   return result;
 }
 
+struct ConstantResidency {
+  int64_t stage = -1;
+  ConstantMetadataAccessPattern pattern = ConstantMetadataAccessPattern::Dense;
+  int32_t expertGroup = -1;
+  int32_t allowedTiers = kConstantTierAll;
+  bool rowGatherOnly = false;
+  int64_t logicalElementsPerStored = 1;
+};
+
+bool isOperandIn(OpOperand &use, MutableOperandRange range) {
+  return llvm::any_of(range,
+                      [&](OpOperand &operand) { return &operand == &use; });
+}
+
+bool isAxis0RowGather(OpOperand &use, int64_t rank,
+                      int64_t &logicalElementsPerStored) {
+  auto isAxis0 = [rank](int64_t axis) {
+    return (axis < 0 ? axis + rank : axis) == 0;
+  };
+  logicalElementsPerStored = 1;
+  Operation *user = use.getOwner();
+  if (auto gather = dyn_cast<hip::GatherOp>(user)) {
+    return &use == &gather.getDataMutable() &&
+           isAxis0(static_cast<int64_t>(gather.getAxis()));
+  }
+  if (auto gbq = dyn_cast<hip::GatherBlockQuantizedOp>(user)) {
+    if (&use != &gbq.getDataMutable() ||
+        !isAxis0(static_cast<int64_t>(gbq.getGatherAxis()))) {
+      return false;
+    }
+    if (gbq.getBits() == 4) {
+      // Packed along quantize_axis: on axis 0 a stored row holds two table
+      // rows, so rows cannot be read independently.
+      if (isAxis0(static_cast<int64_t>(gbq.getQuantizeAxis()))) {
+        return false;
+      }
+      logicalElementsPerStored = 2;
+    }
+    return true;
+  }
+  return false;
+}
+
+class ResidencyClassifier {
+public:
+  explicit ResidencyClassifier(ModuleOp module) {
+    module.walk([&](Operation *op) {
+      if (isa<hip::LoopOp, hip::ScanOp, hip::IfOp>(op)) {
+        for (Operation *body : bodiesOf(op)) {
+          bodyFuncs.insert(body);
+        }
+      } else if (isa<hip::QMoEOp, hip::QMoEAmdOp>(op)) {
+        int32_t group = static_cast<int32_t>(expertGroups.size());
+        expertGroups[op] = group;
+      }
+    });
+
+    SmallVector<std::pair<Operation *, int64_t>> worklist;
+    int64_t stage = 0;
+    for (func::FuncOp func : module.getOps<func::FuncOp>()) {
+      if (bodyFuncs.contains(func)) {
+        continue;
+      }
+      for (Block &block : func.getBody()) {
+        for (Operation &op : block) {
+          stages[&op] = stage;
+          if (isa<hip::LoopOp, hip::ScanOp, hip::IfOp>(op)) {
+            for (Operation *body : bodiesOf(&op)) {
+              worklist.push_back({body, stage});
+            }
+          }
+          ++stage;
+        }
+      }
+    }
+    for (size_t i = 0; i < worklist.size(); ++i) {
+      auto [body, bodyStage] = worklist[i];
+      auto [it, inserted] = bodyStages.try_emplace(body, bodyStage);
+      if (!inserted) {
+        if (it->second <= bodyStage) {
+          continue;
+        }
+        it->second = bodyStage;
+      }
+      body->walk([&](Operation *op) {
+        if (isa<hip::LoopOp, hip::ScanOp, hip::IfOp>(op)) {
+          for (Operation *nested : bodiesOf(op)) {
+            worklist.push_back({nested, bodyStage});
+          }
+        }
+      });
+    }
+  }
+
+  ConstantResidency classify(hip::ConstantOp op) const {
+    ConstantResidency result;
+    Value value = op.getResult();
+    if (value.use_empty()) {
+      return result;
+    }
+    int64_t rank = op.getResult().getType().getRank();
+    result.rowGatherOnly = true;
+    bool first = true;
+    for (OpOperand &use : value.getUses()) {
+      ConstantResidency u = classifyUse(use, rank);
+      result.allowedTiers &= u.allowedTiers;
+      if (u.stage >= 0 && (result.stage < 0 || u.stage < result.stage)) {
+        result.stage = u.stage;
+      }
+      result.rowGatherOnly &= u.rowGatherOnly;
+      result.logicalElementsPerStored =
+          std::max(result.logicalElementsPerStored, u.logicalElementsPerStored);
+      if (first) {
+        result.pattern = u.pattern;
+        result.expertGroup = u.expertGroup;
+        first = false;
+      } else if (result.pattern == ConstantMetadataAccessPattern::ControlFlow) {
+        continue;
+      } else if (u.pattern == ConstantMetadataAccessPattern::ControlFlow) {
+        result.pattern = u.pattern;
+        result.expertGroup = -1;
+      } else if (u.pattern != result.pattern ||
+                 u.expertGroup != result.expertGroup) {
+        result.pattern = ConstantMetadataAccessPattern::Dense;
+        result.expertGroup = -1;
+      }
+    }
+    return result;
+  }
+
+private:
+  SmallVector<Operation *> bodiesOf(Operation *op) {
+    SmallVector<Operation *> bodies;
+    for (NamedAttribute attr : op->getAttrs()) {
+      if (auto ref = dyn_cast<FlatSymbolRefAttr>(attr.getValue())) {
+        if (auto body =
+                symbols.lookupNearestSymbolFrom<func::FuncOp>(op, ref)) {
+          bodies.push_back(body);
+        }
+      }
+    }
+    return bodies;
+  }
+
+  int64_t stageOf(Operation *user) const {
+    auto func = user->getParentOfType<func::FuncOp>();
+    if (!func) {
+      return -1;
+    }
+    if (bodyFuncs.contains(func)) {
+      return bodyStages.lookup_or(func, -1);
+    }
+    Operation *top = func.getBody().findAncestorOpInRegion(*user);
+    return top ? stages.lookup_or(top, -1) : -1;
+  }
+
+  ConstantResidency classifyUse(OpOperand &use, int64_t rank) const {
+    using Pattern = ConstantMetadataAccessPattern;
+    Operation *user = use.getOwner();
+    ConstantResidency u;
+    u.stage = stageOf(user);
+    u.rowGatherOnly = isAxis0RowGather(use, rank, u.logicalElementsPerStored);
+
+    auto func = user->getParentOfType<func::FuncOp>();
+    if (isa<hip::LoopOp, hip::ScanOp, hip::IfOp>(user) ||
+        (func && bodyFuncs.contains(func))) {
+      u.pattern = Pattern::ControlFlow;
+      u.allowedTiers = kConstantTierDevice;
+      return u;
+    }
+    if (u.rowGatherOnly) {
+      u.pattern = Pattern::RowGather;
+      return u;
+    }
+
+    auto expertOperand = [&](int32_t tiers) {
+      u.pattern = Pattern::ExpertIndexed;
+      u.expertGroup = expertGroups.lookup(user);
+      u.allowedTiers = tiers;
+    };
+    if (auto qmoe = dyn_cast<hip::QMoEOp>(user)) {
+      if (isOperandIn(use, qmoe.getFc1ExpertsWeightsMutable()) ||
+          isOperandIn(use, qmoe.getFc1ScalesMutable()) ||
+          isOperandIn(use, qmoe.getFc2ExpertsWeightsMutable()) ||
+          isOperandIn(use, qmoe.getFc2ScalesMutable()) ||
+          isOperandIn(use, qmoe.getFc3ExpertsWeightsMutable()) ||
+          isOperandIn(use, qmoe.getFc3ScalesMutable())) {
+        expertOperand(kConstantTierAll);
+      } else if (isOperandIn(use, qmoe.getFc1ExpertsBiasMutable()) ||
+                 isOperandIn(use, qmoe.getFc2ExpertsBiasMutable()) ||
+                 isOperandIn(use, qmoe.getFc3ExpertsBiasMutable()) ||
+                 isOperandIn(use, qmoe.getFc1ZeroPointsMutable()) ||
+                 isOperandIn(use, qmoe.getFc2ZeroPointsMutable()) ||
+                 isOperandIn(use, qmoe.getFc3ZeroPointsMutable())) {
+        expertOperand(kConstantTierDevice);
+      }
+    } else if (auto amd = dyn_cast<hip::QMoEAmdOp>(user)) {
+      if (isOperandIn(use, amd.getFc1ExpertsWeightsMutable()) ||
+          isOperandIn(use, amd.getFc1ExpertsScalesMutable()) ||
+          isOperandIn(use, amd.getFc2ExpertsWeightsMutable()) ||
+          isOperandIn(use, amd.getFc2ExpertsScalesMutable())) {
+        expertOperand(kConstantTierAll);
+      }
+    }
+    return u;
+  }
+
+  SymbolTableCollection symbols;
+  llvm::DenseSet<Operation *> bodyFuncs;
+  llvm::DenseMap<Operation *, int64_t> stages;
+  llvm::DenseMap<Operation *, int64_t> bodyStages;
+  llvm::DenseMap<Operation *, int32_t> expertGroups;
+};
+
 class ConstantExternalizer {
 public:
   ConstantExternalizer(ModuleOp module, morphizen::FileSystem &fs,
@@ -310,10 +529,11 @@ public:
     if (failed(constants))
       return failure();
 
+    ResidencyClassifier classifier(module);
     llvm::StringSet<> plannedSymbols;
     int64_t currentOffset = 0;
     for (hip::ConstantOp op : *constants)
-      if (failed(planConstant(op, currentOffset, plannedSymbols)))
+      if (failed(planConstant(op, classifier, currentOffset, plannedSymbols)))
         return failure();
 
     totalBlobSize = currentOffset;
@@ -341,7 +561,9 @@ public:
   }
 
 private:
-  LogicalResult planConstant(hip::ConstantOp op, int64_t &currentOffset,
+  LogicalResult planConstant(hip::ConstantOp op,
+                             const ResidencyClassifier &classifier,
+                             int64_t &currentOffset,
                              llvm::StringSet<> &plannedSymbols) {
     ConstantPlan plan;
     plan.op = op;
@@ -375,7 +597,12 @@ private:
       return failure();
     }
 
-    plan.diskResident = isDiskResidentGatherTable(plan);
+    ConstantResidency residency = classifier.classify(op);
+    plan.stage = residency.stage;
+    plan.accessPattern = residency.pattern;
+    plan.expertGroup = residency.expertGroup;
+    plan.allowedTiers = residency.allowedTiers;
+    plan.diskResident = isDiskResidentGatherTable(plan, residency);
     if (plan.externalize &&
         failed(assignExternalStorage(plan, currentOffset, plannedSymbols)))
       return failure();
@@ -383,46 +610,14 @@ private:
     return success();
   }
 
-  bool isDiskResidentGatherTable(ConstantPlan &plan) const {
+  bool isDiskResidentGatherTable(const ConstantPlan &plan,
+                                 const ConstantResidency &residency) const {
     if (!skipData || !plan.externalize || plan.source != SourceKind::File) {
       return false;
     }
-    Value result = plan.op.getResult();
-    if (result.use_empty()) {
-      return false;
-    }
-    int64_t rank = plan.type.getRank();
-    auto isAxis0 = [rank](int64_t axis) {
-      return (axis < 0 ? axis + rank : axis) == 0;
-    };
-    int64_t elementsPerStored = 1;
-    for (OpOperand &use : result.getUses()) {
-      Operation *user = use.getOwner();
-      if (auto gather = dyn_cast<hip::GatherOp>(user)) {
-        if (use.getOperandNumber() !=
-                gather.getDataMutable().getOperandNumber() ||
-            !isAxis0(static_cast<int64_t>(gather.getAxis()))) {
-          return false;
-        }
-      } else if (auto gbq = dyn_cast<hip::GatherBlockQuantizedOp>(user)) {
-        if (use.getOperandNumber() != gbq.getDataMutable().getOperandNumber() ||
-            !isAxis0(static_cast<int64_t>(gbq.getGatherAxis()))) {
-          return false;
-        }
-        if (gbq.getBits() == 4) {
-          // Packed along quantize_axis: on axis 0 a stored row holds two
-          // table rows, so rows cannot be read independently.
-          if (isAxis0(static_cast<int64_t>(gbq.getQuantizeAxis()))) {
-            return false;
-          }
-          elementsPerStored = 2;
-        }
-      } else {
-        return false;
-      }
-    }
-    return plan.numElements * elementsPerStored >=
-           kMinDiskResidentGatherElements;
+    return residency.rowGatherOnly &&
+           plan.numElements * residency.logicalElementsPerStored >=
+               kMinDiskResidentGatherElements;
   }
 
   LogicalResult planInlineSource(ConstantPlan &plan) {
@@ -554,6 +749,10 @@ private:
     SmallVector<Attribute> filePaths;
     SmallVector<int64_t> fileOffsets;
     SmallVector<int64_t> memOffsets;
+    SmallVector<int64_t> stages;
+    SmallVector<int32_t> accessPatterns;
+    SmallVector<int32_t> expertGroups;
+    SmallVector<int32_t> allowedTiers;
     sizes.reserve(externalizedCount);
     offsets.reserve(externalizedCount);
 
@@ -564,6 +763,10 @@ private:
         continue;
       sizes.push_back(plan.size);
       offsets.push_back(plan.blobOffset);
+      stages.push_back(plan.stage);
+      accessPatterns.push_back(static_cast<int32_t>(plan.accessPattern));
+      expertGroups.push_back(plan.expertGroup);
+      allowedTiers.push_back(plan.allowedTiers);
       if (!skipData)
         continue;
 
@@ -595,6 +798,14 @@ private:
                     DenseI64ArrayAttr::get(ctx, sizes));
     module->setAttr("hipdnn.constant_offsets",
                     DenseI64ArrayAttr::get(ctx, offsets));
+    module->setAttr("hipdnn.constant_stages",
+                    DenseI64ArrayAttr::get(ctx, stages));
+    module->setAttr("hipdnn.constant_access_patterns",
+                    DenseI32ArrayAttr::get(ctx, accessPatterns));
+    module->setAttr("hipdnn.constant_expert_groups",
+                    DenseI32ArrayAttr::get(ctx, expertGroups));
+    module->setAttr("hipdnn.constant_allowed_tiers",
+                    DenseI32ArrayAttr::get(ctx, allowedTiers));
     if (!skipData)
       return;
     module->setAttr("hipdnn.constant_source_kinds",
@@ -622,6 +833,10 @@ private:
         "hipdnn.constant_file_paths",
         "hipdnn.constant_file_offsets",
         "hipdnn.constant_mem_offsets",
+        "hipdnn.constant_stages",
+        "hipdnn.constant_access_patterns",
+        "hipdnn.constant_expert_groups",
+        "hipdnn.constant_allowed_tiers",
     };
     for (const char *attr : attrs)
       if (module->hasAttr(attr))

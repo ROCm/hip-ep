@@ -1126,6 +1126,23 @@ def ExternalizeConstantsPass
     `hip.external_data`, takes no range in the GPU constants layout, and is
     recorded with source kind `DiskFile`.
 
+    In both modes each externalized constant also records residency metadata
+    in `hipdnn.constant_stages`, `hipdnn.constant_access_patterns`,
+    `hipdnn.constant_expert_groups`, and `hipdnn.constant_allowed_tiers`
+    (bit 0 device memory, bit 1 pinned host memory, bit 2 source file):
+
+      - stage: module-order position of the first top-level op that reads it.
+        A use inside a `hip.loop` / `hip.scan` / `hip.if` body takes the
+        position of that control-flow op; an unused constant records -1.
+      - access pattern per use: `ControlFlow` (device only) for a use inside a
+        control-flow body or as a control-flow operand; `RowGather` for the
+        axis-0 `data` operand of the gathers above; `ExpertIndexed` for the
+        expert weights and scales of `hip.qmoe` / `hip.qmoe_amd`, and (device
+        only) for the expert biases and zero points of `hip.qmoe`, with the
+        MoE op's walk-order ordinal as its expert group; `Dense` otherwise.
+      - across uses, allowed tiers intersect and any `ControlFlow` use wins.
+        Differing patterns or expert groups otherwise combine to `Dense`.
+
     This pass preserves full-sidecar, streaming, and hybrid skip-data behavior.
     It must run after all constant producers and shape inference, and before
     canonicalization and bufferization.
