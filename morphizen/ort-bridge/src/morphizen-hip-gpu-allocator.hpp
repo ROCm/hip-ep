@@ -97,18 +97,22 @@ inline constexpr SizeClassTable kSizeClassTable = BuildSizeClasses();
 inline constexpr const size_t *kSizeClasses = detail::kSizeClassTable.data;
 inline constexpr size_t kNumSizeClasses = detail::kSizeClassTable.count;
 
+// HIP device ordinal the EP runs on, resolved by the host's "hip_device"
+// plugin (symbol "select_hip_device"). `luids` are the LUIDs of the devices ORT
+// selected for the EP, if any; the host fixes the device on its first
+// resolution. Returns -1 when the host registers no such plugin.
+int SelectHipDevice(const uint64_t *luids = nullptr, size_t count = 0) noexcept;
+
 // hipHostMalloc(Mapped|Coherent) backed OrtAllocator. The factory keeps one
 // instance per (device memory type, device id) (typically one DEFAULT GPU
 // info and one HOST_ACCESSIBLE info — both currently route to the same
 // mapped pinned allocator, since AMD APU iGPU shares physical memory with
 // the host) and shares it across sessions.
 struct HipGpuAllocator : OrtAllocator {
-  // memory_info ownership stays with the factory. The OrtMemoryInfo's
-  // device_id (extracted via OrtApi::MemoryInfoGetId at construction time)
-  // is what the allocator passes to hipSetDevice; this is how a single
-  // factory serving multiple AMD GPUs keeps each allocator pinned to the
-  // GPU that the OrtEpDevice actually represents (instead of always hitting
-  // device 0).
+  // memory_info ownership stays with the factory. Allocations go to
+  // SelectHipDevice(); without a host plugin they fall back to the
+  // OrtMemoryInfo's device id. A host EP such as the AMD GPU umbrella numbers
+  // its memory infos by DXGI adapter, which need not match the HIP ordinal.
   HipGpuAllocator(const OrtMemoryInfo *memory_info, const OrtApi &api);
   // Frees every pinned buffer this allocator ever handed out (both the
   // currently-free pool entries and any still checked out). Runs when the
@@ -220,11 +224,14 @@ private:
   // working set rather than the largest one this allocator ever served.
   size_t peak_live_count_ = 0;
 
+  // SelectHipDevice(), else memory_info_device_id_. -1 leaves the current HIP
+  // device alone.
+  int DeviceId() const noexcept;
+
   const OrtMemoryInfo *memory_info_;
-  // Cached at construction time. -1 means "couldn't read it from memory_info"
-  // (e.g. degenerate / fake OrtMemoryInfo); AllocImpl falls back to the
-  // current HIP device in that case rather than failing the allocation.
-  int device_id_;
+  // -1 means "couldn't read it from memory_info" (e.g. degenerate / fake
+  // OrtMemoryInfo).
+  int memory_info_device_id_;
   // DEFAULT memory comes from hipMalloc (not host-dereferenceable) unless
   // MORPHIZEN_DEFAULT_HIPMALLOC=0; HOST_ACCESSIBLE stays hipHostMalloc.
   bool device_only_;

@@ -17,9 +17,11 @@
 #if defined(MORPHIZEN_ENABLE_HIP_GPU_ALLOCATOR) &&                             \
     MORPHIZEN_ENABLE_HIP_GPU_ALLOCATOR
 #include "./morphizen-hip-gpu-allocator.hpp"
+#include <cstdlib>
 #include <cstring>
 #include <hip/hip_runtime.h>
 #include <string>
+#include <vector>
 #endif
 
 DEF_ENV_PARAM(MORPHIZEN_DEBUG_MORPHIZEN_EP_FACTORY, "0")
@@ -334,7 +336,7 @@ OrtStatus *ORT_API_CALL MorphiZenEpFactory::GetSupportedDevicesImpl(
 
 OrtStatus *ORT_API_CALL MorphiZenEpFactory::CreateEpImpl(
     OrtEpFactory *this_ptr,
-    _In_reads_(num_devices) const OrtHardwareDevice *const * /*devices*/,
+    _In_reads_(num_devices) const OrtHardwareDevice *const *devices,
     _In_reads_(num_devices) const OrtKeyValuePairs *const *ep_metadata,
     _In_ size_t num_devices, _In_ const OrtSessionOptions *session_options,
     _In_ const OrtLogger *logger, _Out_ OrtEp **ep) noexcept {
@@ -342,10 +344,26 @@ OrtStatus *ORT_API_CALL MorphiZenEpFactory::CreateEpImpl(
   auto *factory = static_cast<MorphiZenEpFactory *>(this_ptr);
   *ep = nullptr;
 
-  // MorphiZen does not use the selected-device array: it compiles for and runs
-  // on the default / currently-selected HIP device. Any num_devices is
-  // accepted, including a parent EP (e.g. the AMD GPU umbrella) that creates
-  // the EP without forwarding the selection.
+  // MorphiZen runs on one HIP device per process, chosen among the selected
+  // devices by their LUIDs. Any num_devices is accepted, including a parent EP
+  // (e.g. the AMD GPU umbrella) that forwards no selection.
+#if defined(MORPHIZEN_ENABLE_HIP_GPU_ALLOCATOR) &&                             \
+    MORPHIZEN_ENABLE_HIP_GPU_ALLOCATOR
+  std::vector<uint64_t> luids;
+  for (size_t i = 0; devices != nullptr && i < num_devices; ++i) {
+    if (devices[i] == nullptr) {
+      continue;
+    }
+    const OrtKeyValuePairs *metadata =
+        factory->ort_api.HardwareDevice_Metadata(devices[i]);
+    if (const char *luid = factory->ort_api.GetKeyValue(metadata, "LUID")) {
+      luids.push_back(std::strtoull(luid, nullptr, 10));
+    }
+  }
+  const int hip_device = SelectHipDevice(luids.data(), luids.size());
+  MY_LOG(1) << "CreateEpImpl: " << luids.size()
+            << " selected device LUID(s) -> HIP device " << hip_device;
+#endif
 
   // Create the execution provider
   factory->throw_if_error(factory->ort_api.Logger_LogMessage(

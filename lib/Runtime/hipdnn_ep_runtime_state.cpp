@@ -584,11 +584,7 @@ static int initialize_state_handles(RuntimeState **out_state) {
     return 2;
   }
 
-  if (hipSetDevice(0) != hipSuccess) {
-    fprintf(stderr, "Failed to set HIP device 0\n");
-    free(state);
-    return 3;
-  }
+  // Runs on the caller's current HIP device; the host selects it.
 
   TIMING_LOG("[Session] HIP device init: %.3fs\n", record_elapsed(t_prev));
 
