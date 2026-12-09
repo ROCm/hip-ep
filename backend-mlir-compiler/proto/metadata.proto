@@ -20,6 +20,11 @@ message Metadata {
   // cache identity does not cover the arch or HIPDNN_EP_ROCMLIR, so the EP
   // refuses to load an artifact whose value differs from the current one.
   string rocmlir_arch = 5;
+  // True when the artifact embeds hip.dump_tensor observers, i.e. when
+  // HIP_EP_TENSOR_DUMP_DIR was set at compile time (see
+  // hip::compiler::tensorDumpRequestedAtCompile). The cache identity does not
+  // cover it either, so the EP checks it on load the same way as rocmlir_arch.
+  bool tensor_dump = 6;
 }
 
 message Input {

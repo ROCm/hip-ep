@@ -8,6 +8,7 @@
 #include "RocMlirFusionPredicates.h"
 
 #include "hip/Dialect/IR/HipDialect.h"
+#include "hip/Dialect/Transforms/TensorDumpNames.h"
 
 #include <mlir/Dialect/Tensor/IR/Tensor.h>
 #include <mlir/IR/BuiltinOps.h>
@@ -259,6 +260,8 @@ static bool fuseGemmGemmPair(RocMlirOp second, int &counter,
         RocMlirOp::create(builder, second.getLoc(), second->getResultTypes(),
                           SymbolRefAttr::get(merged), second.getCtx(), operands,
                           SmallVector<Value>(second.getOutputs()));
+    mergeRmtDumpNames(first.getOperation(), second.getOperation(), index,
+                      fused.getOperation());
     second->replaceAllUsesWith(fused);
     second->erase();
     first->erase();

@@ -1187,4 +1187,39 @@ def SplitDuplicateDpsInitsPass
   ];
 }
 
+def InsertTensorDumpsPass
+    : Pass<"hip-insert-tensor-dumps", "mlir::func::FuncOp"> {
+  let summary = "Insert hip.dump_tensor snapshots around rocMLIR and custom "
+                "kernel dispatches";
+  let description = [{
+    Active only when HIP_EP_TENSOR_DUMP_DIR is set in the compiler's
+    environment. Otherwise the pass does nothing and the IR is unchanged.
+
+    For each dispatch it inserts one `hip.dump_tensor` per data input before
+    the dispatch and one per result after it. The dispatches are every
+    `hip.rocmlir` (kind RMT) and every other hip destination-style op outside
+    a kernel region (kind CUSTOM). Context operands, DPS init buffers that
+    are not results, scalars, and constant inputs without an ONNX name are
+    never dumped. Each snapshot carries the ONNX name and the provenance of
+    its value, when the value has one.
+
+    Run after the last fusion and before One-Shot Bufferize. Functions that
+    are rock kernels are skipped.
+
+    Before:
+
+        %y = hip.rocmlir(%ctx) ins(%x : tensor<1x128xf32>)
+                               outs(%e : tensor<1x128xf32>)
+
+    After:
+
+        hip.dump_tensor(%ctx, %x : tensor<1x128xf32>) {stage = "input", ...}
+        %y = hip.rocmlir(%ctx) ins(%x ...) outs(%e ...)
+        hip.dump_tensor(%ctx, %y : tensor<1x128xf32>) {stage = "output", ...}
+  }];
+  let dependentDialects = [
+    "mlir::hip::HipDialect"
+  ];
+}
+
 #endif // HIP_PASSES

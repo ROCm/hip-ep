@@ -217,6 +217,11 @@ void mlir::hip::buildOnnxToHipPipelineTail(
   addPluginPassesForSlot(pm,
                          ::hip::compiler::PipelineSlot::BeforeBufferization);
 
+  // Tensor-dump observers, only when HIP_EP_TENSOR_DUMP_DIR is set at compile
+  // time (the pass is a no-op otherwise). After every fusion and before
+  // bufferization, so each snapshot brackets the final dispatch boundaries.
+  pm.addNestedPass<func::FuncOp>(mlir::hip::createInsertTensorDumpsPass());
+
   // A BeforeBufferization plugin runs after the supported constant-producer
   // boundary. Diagnose any carrier it introduced before One-Shot Bufferize
   // reports the much less actionable "op was not bufferized".

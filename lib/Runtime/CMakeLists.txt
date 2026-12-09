@@ -297,6 +297,8 @@ compile_to_bitcode(output_allocator.cpp runtime_output_allocator.bc)
 # Op-state slots ABI + reference constructors. Shared (host-only allocation),
 # so the same TU serves both the real and mock runtimes.
 compile_to_bitcode(op_state.cpp runtime_op_state.bc)
+# hip.dump_tensor file output, shared by the real and mock dump entry points.
+compile_to_bitcode(tensor_dump_io.cpp runtime_tensor_dump_io.bc)
 
 # Compile implementation-specific files
 if(NOT BUILD_MOCK_RUNTIME)
@@ -313,6 +315,7 @@ if(NOT BUILD_MOCK_RUNTIME)
     compile_to_bitcode(real/power.cpp runtime_power.bc)
     compile_to_bitcode(real/matmul.cpp runtime_matmul.bc)
     compile_to_bitcode(real/rocmlir.cpp runtime_rocmlir.bc)
+    compile_to_bitcode(real/tensor_dump.cpp runtime_tensor_dump.bc)
     compile_to_bitcode(real/activation.cpp runtime_activation.bc)
     compile_to_bitcode(real/trilu.cpp runtime_trilu.bc)
     compile_to_bitcode(real/bias_gelu.cpp runtime_bias_gelu.bc)
@@ -419,6 +422,7 @@ if(NOT BUILD_MOCK_RUNTIME)
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_chrome_trace.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_output_allocator.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_op_state.bc
+        ${CMAKE_CURRENT_BINARY_DIR}/runtime_tensor_dump_io.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_memory.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_hip.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_hipblas.bc
@@ -426,6 +430,7 @@ if(NOT BUILD_MOCK_RUNTIME)
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_power.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_matmul.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_rocmlir.bc
+        ${CMAKE_CURRENT_BINARY_DIR}/runtime_tensor_dump.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_activation.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_trilu.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_bias_gelu.bc
@@ -539,6 +544,7 @@ else()
     # Mock runtime for testing without GPU
     compile_to_bitcode(mock/mock_gpu.cpp runtime_mock.bc)
     compile_to_bitcode(mock/memory.cpp runtime_memory.bc)
+    compile_to_bitcode(mock/tensor_dump.cpp runtime_tensor_dump_mock.bc)
     compile_to_bitcode(mock/test_hip_from_dll.cpp test_hip_from_dll.bc)
     # Mock per-op state constructors (real ones live in each op's real/ TU).
     compile_to_bitcode(mock/op_state_stubs.cpp runtime_op_state_stubs.bc)
@@ -553,6 +559,8 @@ else()
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_output_allocator.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_op_state.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_op_state_stubs.bc
+        ${CMAKE_CURRENT_BINARY_DIR}/runtime_tensor_dump_io.bc
+        ${CMAKE_CURRENT_BINARY_DIR}/runtime_tensor_dump_mock.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_memory.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_mock.bc
         ${CMAKE_CURRENT_BINARY_DIR}/test_hip_from_dll.bc

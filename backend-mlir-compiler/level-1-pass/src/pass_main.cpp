@@ -5,6 +5,7 @@
 
 #include "MlirCompiler.h"
 #include "hip/Compiler/RocMlirArtifactTarget.h"
+#include "hip/Compiler/TensorDump.h"
 
 // Morphizen headers
 #include "hip/native_artifacts.h"
@@ -175,6 +176,9 @@ static std::string build_metadata_json(const CompilationArtifact &artifact,
   // Same process and env as the compile that just ran, so this is the arch
   // CompilerDriver embedded rocMLIR kernels for (empty if it did not).
   metadata.set_rocmlir_arch(hip::compiler::rocMlirArtifactTarget());
+  // Same process and env as the compile that just ran: true when the pipeline
+  // embedded hip.dump_tensor observers (checked on load by MlirCustomOp).
+  metadata.set_tensor_dump(hip::compiler::tensorDumpRequestedAtCompile());
 
   GraphRef graphRef(graph);
 

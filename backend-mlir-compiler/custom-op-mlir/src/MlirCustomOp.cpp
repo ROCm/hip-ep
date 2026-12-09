@@ -17,6 +17,7 @@
 // Component headers
 #include "InferenceState.h"
 #include "hip/Compiler/RocMlirArtifactTarget.h"
+#include "hip/Compiler/TensorDump.h"
 #include "hip/env.h" // shared cross-platform env reader (single Win32 call)
 #include "hip/init_config_abi.h"
 #include "hip/native_artifacts.h"
@@ -314,6 +315,26 @@ void check_rocmlir_arch(const std::string &recorded) {
                 "HIPDNN_EP_ROCMLIR_SPLITK / ROCK_ARCH / active "
                 "GPU). Delete the model cache or EPContext model and "
                 "recompile.";
+}
+
+// HIP_EP_TENSOR_DUMP_DIR is read at compile time (it decides whether the
+// hip.dump_tensor observers are emitted), and the cache identity does not
+// cover it. An artifact built without the observers cannot produce dumps, so
+// asking for them against it is refused. The reverse only warns: the artifact
+// still carries its observers, and they skip output when the directory is
+// unset.
+void check_tensor_dump(bool recorded) {
+  const bool current = hip::compiler::tensorDumpRequestedAtCompile();
+  if (recorded == current)
+    return;
+  if (current)
+    LOG(FATAL) << "Cached MLIR artifact was compiled without tensor dumps, but "
+                  "HIP_EP_TENSOR_DUMP_DIR is set in this session. Delete the "
+                  "model cache or EPContext model and recompile with the "
+                  "variable set.";
+  LOG(WARNING) << "Cached MLIR artifact was compiled with tensor dumps, but "
+                  "HIP_EP_TENSOR_DUMP_DIR is not set in this session; its dump "
+                  "calls will be skipped.";
 }
 } // anonymous namespace
 
@@ -685,6 +706,7 @@ MlirCustomOp::MlirCustomOp(
   // Parse metadata from JSON
   metadata_ = parse_metadata_from_metadef(context, meta_def);
   check_rocmlir_arch(metadata_.rocmlir_arch());
+  check_tensor_dump(metadata_.tensor_dump());
   // Precompute index mappings (compiler order -> ORT kernel context order)
   input_index_map_ = build_input_index_map(*meta_def);
   output_index_map_ = build_output_index_map(metadata_.outputs(), *meta_def);
