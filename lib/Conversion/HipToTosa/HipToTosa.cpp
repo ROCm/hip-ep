@@ -2266,31 +2266,19 @@ struct SoftmaxConverter final : public OpConversionPattern<MiopenSoftmaxOp> {
       return rewriter.notifyMatchFailure(
           op, "tosa softmax requires a float tensor");
 
-    // A half-precision softmax is computed in f32: an f16 exp and row sum over
-    // a long row lose accuracy. rocMLIR's attention matcher reads the casts
-    // around it as the softmax type.
-    Type elemType = resultType.getElementType();
-    bool widen = elemType.isF16() || elemType.isBF16();
-    Location loc = op.getLoc();
-    auto workType =
-        widen ? resultType.clone(rewriter.getF32Type()) : resultType;
-    Value x = widen ? emitTosaCast(rewriter, loc, input, rewriter.getF32Type())
-                    : input;
     int32_t axis = static_cast<int32_t>(resultType.getRank() - 1);
-    auto reducedTy = keepdimsReduceType(workType, axis);
+    auto reducedTy = keepdimsReduceType(resultType, axis);
+    Location loc = op.getLoc();
     IntegerAttr axisAttr = rewriter.getI32IntegerAttr(axis);
     auto rmax =
-        tosa::ReduceMaxOp::create(rewriter, loc, reducedTy, x, axisAttr);
-    auto sub = tosa::SubOp::create(rewriter, loc, workType, x, rmax);
-    auto exp = tosa::ExpOp::create(rewriter, loc, workType, sub);
+        tosa::ReduceMaxOp::create(rewriter, loc, reducedTy, input, axisAttr);
+    auto sub = tosa::SubOp::create(rewriter, loc, resultType, input, rmax);
+    auto exp = tosa::ExpOp::create(rewriter, loc, resultType, sub);
     auto rsum =
         tosa::ReduceSumOp::create(rewriter, loc, reducedTy, exp, axisAttr);
     auto rec = tosa::ReciprocalOp::create(rewriter, loc, reducedTy, rsum);
-    Value result = tosa::MulOp::create(rewriter, loc, workType, exp, rec,
-                                       createZeroMulShift(rewriter, loc));
-    if (widen)
-      result = emitTosaCast(rewriter, loc, result, elemType);
-    rewriter.replaceOp(op, result);
+    rewriter.replaceOpWithNewOp<tosa::MulOp>(op, resultType, exp, rec,
+                                             createZeroMulShift(rewriter, loc));
     return success();
   }
 };
