@@ -115,8 +115,7 @@ constexpr double kMiB = 1024.0 * 1024.0;
 // each size themselves from the free memory they happen to observe.
 //
 // reserve is called BEFORE the buffer it pays for, and the bytes released are
-// the ones actually allocated. The transient arena is charged whole when it is
-// created, so blocks carved from it are not charged again.
+// the ones actually allocated.
 
 // Explicitly configured budget: provider option first, then the environment,
 // mirroring transient_arena_mb's precedence. 0 disables the limit. Returns
@@ -299,8 +298,7 @@ static void hipdnn_ep_log_residency_release(const RuntimeState *state) {
 
 using DeviceCharges = std::unordered_map<void *, size_t>;
 
-// Arena blocks are not charged: the arena was reserved whole when it was
-// created. Every other allocation is charged before its hipMalloc.
+// Arena blocks are not charged: the arena is charged whole when it is created.
 hipError_t hipdnn_ep_state_device_alloc(RuntimeState *state, void **ptr,
                                         size_t size) {
   if (!state) {
