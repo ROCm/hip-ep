@@ -114,6 +114,12 @@ python tools/pr-review/run_review.py --diff-file /tmp/pr.diff --facts-md /tmp/fa
     --pr-meta-json /tmp/meta.json --out-md /tmp/review.md
 ```
 
+## Measuring the review
+
+See [pr_ai_review_calibration.md](pr_ai_review_calibration.md) for replaying the
+reviewer over labeled PRs and scoring recall, precision, and blocking false
+positives before enabling posting.
+
 ## Changing the review
 
 Edit [pr_review_checklist.md](pr_review_checklist.md) to change what is checked.
