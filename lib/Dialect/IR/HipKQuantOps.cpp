@@ -15,6 +15,7 @@
 #include "hip/moe_route_abi.h"
 
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/Sequence.h"
 #include "llvm/Support/MathExtras.h"
 
 #include <array>
@@ -665,7 +666,7 @@ static LogicalResult verifyGatedDeltaNetGgml(Operation *op, Value query,
       keyHeads <= 0 || valueHeads % keyHeads != 0)
     return op->emitOpError(
         "requires static value heads, a multiple of the query's");
-  for (int64_t dimension = 0; dimension < 4; ++dimension)
+  for (int64_t dimension : llvm::seq<int64_t>(4))
     if (!areCompatibleDimensions(queryType.getDimSize(dimension),
                                  keyType.getDimSize(dimension)))
       return op->emitOpError("requires the query's and key's shapes alike");
