@@ -841,6 +841,11 @@ void populateErfGeluFusionPatterns(RewritePatternSet &patterns,
 void populateGroupNormDecompositionFusionPatterns(RewritePatternSet &patterns,
                                                   MLIRContext *ctx);
 
+/// Fold a widened last-axis RMS norm ending in a narrowing Cast, before
+/// the primitive Pow / Div decompositions split its ONNX chain.
+void populateRoundedRmsNormPatterns(RewritePatternSet &patterns,
+                                    MLIRContext *ctx);
+
 /// Pre-lowering pattern set: decompose vision/projector ops that have no
 /// direct MorphiZen converter into supported primitives —
 /// AveragePool(kernel==stride) → Reshape/Transpose/ReduceMean, Pow(x, c) →

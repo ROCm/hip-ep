@@ -539,14 +539,16 @@ void ConvertOnnxToHipPass::runOnOperation() {
   // QLinearConcat / QLinearGlobalAveragePool / QLinearAveragePool /
   // QLinearLeakyRelu into native ONNX ops, so that QdqConversion below can
   // lower them; nothing downstream matches the onnx.Custom spelling.
+  // Recover explicitly rounded RMS norms here too, before the per-function
+  // primitive rewrites can split Pow and broadcasting Div.
   {
-    mlir::RewritePatternSet customQdqPatterns(ctx);
-    populateCustomQdqCanonicalizationPatterns(customQdqPatterns, ctx);
-    if (mlir::failed(
-            mlir::applyPatternsGreedily(module, std::move(customQdqPatterns))))
+    mlir::RewritePatternSet patterns(ctx);
+    populateCustomQdqCanonicalizationPatterns(patterns, ctx);
+    populateRoundedRmsNormPatterns(patterns, ctx);
+    if (mlir::failed(mlir::applyPatternsGreedily(module, std::move(patterns))))
       return signalPassFailure();
   }
-  logSubpass("custom QDQ canonicalization");
+  logSubpass("custom QDQ + rounded RMS norm canonicalization");
 
   int64_t constantOrder = 0;
   for (auto funcOp :
