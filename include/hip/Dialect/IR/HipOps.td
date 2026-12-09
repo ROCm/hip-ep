@@ -2867,6 +2867,10 @@ def Hip_GatherElementsOp : Hip_DpsOp_WithInfer<"gather_elements"> {
     `outs` `(` $output `:` type($output) `)`
     attr-dict (`:` type($result_tensors)^)?
   }];
+
+  // Turns a GatherElements with one index vector broadcast over the other
+  // axes into a hip.gather. See lib/Dialect/IR/HipGatherElementsCanonicalize.cpp.
+  let hasCanonicalizer = 1;
 }
 
 def Hip_TopKOp : Hip_DpsOp<"top_k"> {
