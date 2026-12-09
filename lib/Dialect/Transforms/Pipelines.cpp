@@ -491,6 +491,9 @@ void mlir::hip::buildOnnxToHipPipelineHead(OpPassManager &pm,
   // Run a pointwise op on the input of a nearest upsample instead of on its
   // larger result, before either flow fuses around the upsample.
   pm.addNestedPass<func::FuncOp>(createHoistPointwiseOverUpsamplePass());
+  // After the batch norms are in the filters, a 1x1 convolution next to
+  // another convolution with nothing left between them merges into it.
+  pm.addNestedPass<func::FuncOp>(createFoldPointwiseConvPairPass());
   // Fold primitive LayerNorm chains here too: in the tail, the rocMLIR flow
   // has already outlined their elementwise ops into kernels.
   pm.addNestedPass<func::FuncOp>(createFoldLayerNormPass());
