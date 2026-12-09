@@ -4,8 +4,11 @@
 // Attention merges dispatches whose kernels other dispatches may also call.
 // A merge erases a kernel only once nothing calls it any more, and erases a
 // kernel that both gemms of the triple call once.
+//
+// The kernels exist before the pass here, so with threading the pass manager
+// would verify them on other threads while the merge erases them.
 
-// RUN: hip-mlir-opt --split-input-file \
+// RUN: hip-mlir-opt --split-input-file --mlir-disable-threading \
 // RUN:   --hip-fuse-rocmlir-anchor="gemm-gemm-accel-types=f16,bf16" %s \
 // RUN:   | FileCheck %s
 
