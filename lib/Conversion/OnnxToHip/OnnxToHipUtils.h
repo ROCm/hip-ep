@@ -919,6 +919,12 @@ void populateLpNormalizationConversionPatterns(RewritePatternSet &patterns,
 void populateReduceSumSquareConversionPatterns(RewritePatternSet &patterns,
                                                MLIRContext *ctx);
 
+/// Pre-lowering pattern set: decompose `onnx.ReduceL1` (ReduceSum of Abs),
+/// `onnx.ReduceLogSum` (Log of ReduceSum) and `onnx.ReduceLogSumExp` (with the
+/// maximum subtracted first). See ReduceL1LogSumConversion.cpp.
+void populateReduceL1LogSumConversionPatterns(RewritePatternSet &patterns,
+                                              MLIRContext *ctx);
+
 } // namespace hip
 } // namespace mlir
 
