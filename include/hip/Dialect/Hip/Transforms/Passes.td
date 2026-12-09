@@ -637,6 +637,24 @@ def PoolAllocsPass : Pass<"hip-pool-allocs", "mlir::func::FuncOp"> {
   ];
 }
 
+def PushTransposeThroughPointwisePass
+    : Pass<"hip-push-transpose-through-pointwise", "mlir::func::FuncOp"> {
+  let summary = "Move a transpose below the pointwise ops that read it";
+  let description = [{
+    A transpose T of R that a pointwise op P reads moves below P: P then runs
+    on R's layout, and one transpose after P serves all readers of P's
+    result. Every other input of P must be an inline dense float constant, a
+    scalar, or a transpose with the same permutation, so that it can be
+    permuted to R's layout. The original transpose stays for its other
+    readers. The pass looks only at the top-level block of main_graph, before
+    the rocMLIR elementwise grouping: a transpose between two pointwise ops
+    would otherwise stay inside a module as a strided access, while one at a
+    module's edge can run as a HIP transpose. A transpose of an anchor result
+    is left alone, so the anchor's epilogue planning is unchanged.
+  }];
+  let dependentDialects = ["mlir::tensor::TensorDialect"];
+}
+
 def HoistAllocSizeArithPass
     : Pass<"hip-hoist-alloc-size-arith", "mlir::func::FuncOp"> {
   let summary = "Hoist pure allocation-size producers to dependency-safe "
