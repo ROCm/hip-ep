@@ -14,6 +14,7 @@
 #include "./morphizen-hip-gpu-allocator.hpp"
 
 #include "./ort-api-version.hpp"
+#include "hip/memory_trace.h"
 #include <glog/logging.h>
 #include <hip/hip_runtime.h>
 #ifdef _WIN32
@@ -112,13 +113,17 @@ static_assert(LargeCapacity(64ull << 20) - (64ull << 20) >= 512 * 4096,
 // pinned them, so holding the lock would serialize every other allocation
 // behind it.
 void ReleaseToDriver(const std::vector<void *> &buffers, int device_id,
-                     bool device_only) {
+                     bool device_only, const void *owner) {
   if (buffers.empty()) {
     return;
   }
   ScopedDevice _(device_id);
   for (void *p : buffers) {
-    (void)(device_only ? hipFree(p) : hipHostFree(p));
+    const auto rc = device_only ? hipFree(p) : hipHostFree(p);
+    if (rc == hipSuccess)
+      hipdnn_ep::memory_trace::event("release", owner, "ort_buffer",
+                                     device_only ? "device" : "pinned", p, 0,
+                                     -1, device_id);
   }
 }
 
@@ -310,6 +315,9 @@ void *ORT_API_CALL HipGpuAllocator::AllocImpl(OrtAllocator *this_,
       if (!fl.empty()) {
         void *ptr = fl.back();
         fl.pop_back();
+        hipdnn_ep::memory_trace::event("alloc", self, "ort_buffer",
+                                       self->device_only_ ? "device" : "pinned",
+                                       ptr, size, -1, self->device_id_);
         return ptr;
       }
     } else {
@@ -328,6 +336,9 @@ void *ORT_API_CALL HipGpuAllocator::AllocImpl(OrtAllocator *this_,
         if (it->second.free.empty()) {
           self->large_free_.erase(it);
         }
+        hipdnn_ep::memory_trace::event("alloc", self, "ort_buffer",
+                                       self->device_only_ ? "device" : "pinned",
+                                       ptr, size, -1, self->device_id_);
         return ptr;
       }
       grown = self->ReplacesLiveBuffer(size);
@@ -340,7 +351,7 @@ void *ORT_API_CALL HipGpuAllocator::AllocImpl(OrtAllocator *this_,
       self->TrimLarge(stale);
     }
   }
-  ReleaseToDriver(stale, self->device_id_, self->device_only_);
+  ReleaseToDriver(stale, self->device_id_, self->device_only_, self);
 
   ScopedDevice _(self->device_id_);
 
@@ -359,11 +370,14 @@ void *ORT_API_CALL HipGpuAllocator::AllocImpl(OrtAllocator *this_,
       self->DrainLarge(drained);
     }
     if (!drained.empty()) {
-      ReleaseToDriver(drained, self->device_id_, self->device_only_);
+      ReleaseToDriver(drained, self->device_id_, self->device_only_, self);
       err = DriverAlloc(&ptr, alloc_size, self->device_only_);
     }
   }
   if (err != hipSuccess) {
+    hipdnn_ep::memory_trace::event("oom", self, "ort_buffer",
+                                   self->device_only_ ? "device" : "pinned",
+                                   nullptr, alloc_size, -1, self->device_id_);
     LOG(ERROR) << "[MorphiZen HIP] "
                << (self->device_only_ ? "hipMalloc" : "hipHostMalloc")
                << " failed for " << alloc_size << " bytes (device "
@@ -372,6 +386,12 @@ void *ORT_API_CALL HipGpuAllocator::AllocImpl(OrtAllocator *this_,
   }
   {
     std::lock_guard<std::mutex> lk(self->pool_mutex_);
+    hipdnn_ep::memory_trace::event("reserve", self, "ort_buffer",
+                                   self->device_only_ ? "device" : "pinned",
+                                   ptr, alloc_size, -1, self->device_id_);
+    hipdnn_ep::memory_trace::event("alloc", self, "ort_buffer",
+                                   self->device_only_ ? "device" : "pinned",
+                                   ptr, size, -1, self->device_id_);
     self->ptr_to_size_[ptr] = alloc_size;
     if (cls < 0) {
       self->NoteLargeCheckedOut(ptr, size, grown);
@@ -389,6 +409,9 @@ void ORT_API_CALL HipGpuAllocator::FreeImpl(OrtAllocator *this_, void *p) {
   std::vector<void *> to_release;
   {
     std::lock_guard<std::mutex> lk(self->pool_mutex_);
+    hipdnn_ep::memory_trace::event("free", self, "ort_buffer",
+                                   self->device_only_ ? "device" : "pinned", p,
+                                   0, -1, self->device_id_);
     auto it = self->ptr_to_size_.find(p);
     if (it == self->ptr_to_size_.end()) {
       // Defensive: a pointer we never handed out. Release rather than leak.
@@ -434,7 +457,7 @@ void ORT_API_CALL HipGpuAllocator::FreeImpl(OrtAllocator *this_, void *p) {
       }
     }
   }
-  ReleaseToDriver(to_release, self->device_id_, self->device_only_);
+  ReleaseToDriver(to_release, self->device_id_, self->device_only_, self);
 }
 
 HipGpuAllocator::~HipGpuAllocator() {
@@ -446,6 +469,10 @@ HipGpuAllocator::~HipGpuAllocator() {
   std::lock_guard<std::mutex> lk(pool_mutex_);
   for (const auto &kv : ptr_to_size_) {
     hipError_t err = device_only_ ? hipFree(kv.first) : hipHostFree(kv.first);
+    if (err == hipSuccess)
+      hipdnn_ep::memory_trace::event("release", this, "ort_buffer",
+                                     device_only_ ? "device" : "pinned",
+                                     kv.first, 0, -1, device_id_);
     if (err != hipSuccess) {
       LOG(WARNING) << "[MorphiZen HIP] driver free failed (device "
                    << device_id_ << "): " << hipGetErrorString(err);

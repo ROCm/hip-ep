@@ -17,6 +17,7 @@
 #ifndef HIPDNN_EP_RUNTIME_STATE_INTERNAL_H
 #define HIPDNN_EP_RUNTIME_STATE_INTERNAL_H
 
+#include "hip/memory_trace.h"
 #include "runtime_types.h"
 // For hipdnn_output_allocator_t (the output_allocator field below). Acyclic:
 // hipdnn_ep_runtime.h only forward-declares RuntimeState; it does not include
@@ -410,8 +411,39 @@ struct RuntimeState {
 // hipMalloc/hipFree semantics, including the device synchronization on free.
 // The QMoE expert slot pools and resident tables live for the whole session
 // and are hipMalloc'd directly, not through these.
+// Internal allocation diagnostics; no generated-model ABI is changed.
+inline hipError_t traced_device_alloc(RuntimeState *state, const char *category,
+                                      void **ptr, size_t size,
+                                      int64_t index = -1) {
+  const auto rc = hipMalloc(ptr, size);
+  hipdnn_ep::memory_trace::allocation(state, category, "device",
+                                      rc == hipSuccess ? *ptr : nullptr, size,
+                                      rc == hipSuccess, index);
+  return rc;
+}
+inline hipError_t traced_device_free(RuntimeState *state, void *ptr) {
+  const auto rc = hipFree(ptr);
+  hipdnn_ep::memory_trace::deallocation(state, "device", ptr, rc == hipSuccess);
+  return rc;
+}
+inline hipError_t traced_host_alloc(RuntimeState *state, const char *category,
+                                    void **ptr, size_t size, unsigned flags) {
+  const auto rc = hipHostMalloc(ptr, size, flags);
+  hipdnn_ep::memory_trace::allocation(state, category, "pinned",
+                                      rc == hipSuccess ? *ptr : nullptr, size,
+                                      rc == hipSuccess);
+  return rc;
+}
+inline hipError_t traced_host_free(RuntimeState *state, void *ptr) {
+  const auto rc = hipHostFree(ptr);
+  hipdnn_ep::memory_trace::deallocation(state, "pinned", ptr, rc == hipSuccess);
+  return rc;
+}
+
 hipError_t hipdnn_ep_state_device_alloc(RuntimeState *state, void **ptr,
-                                        size_t size);
+                                        size_t size,
+                                        const char *category = "runtime",
+                                        int64_t index = -1);
 hipError_t hipdnn_ep_state_device_free(RuntimeState *state, void *ptr);
 
 #endif // HIPDNN_EP_RUNTIME_STATE_INTERNAL_H
