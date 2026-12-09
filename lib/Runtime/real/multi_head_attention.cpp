@@ -579,14 +579,19 @@ static int multi_head_attention_impl(
   // in registers and never writes S: only K/V need transposing to BNSD; Q and
   // O stay in their native BSND layout (no Q/O transpose). Always on for
   // eligible shapes; the decomposed path below still handles the ineligible
-  // cases (decode Sq==1, causal/unidirectional, head-dim>256).
+  // cases (decode Sq==1, causal/unidirectional, and a padded head dim the
+  // kernel has no specialization for: 144..240 and above 256).
   //
   // The kernel is built on the RDNA-only wave32 WMMA intrinsic, which compiles
   // to __builtin_trap() on CDNA (wave64, e.g. MI350) and aborts the HSA queue
   // on launch, so wave64 takes the decomposed path instead. The kernel has no
   // key padding mask, so masked calls take the decomposed path too.
-  if (Sq > 1 && unidirectional != 1 && !key_padding_mask &&
-      (((H + 15) / 16) * 16) <= 256 && !hipdnn_device_is_wave64()) {
+  // hip_mha_flash_prefill is specialized for padded head dims 16..128 and 256;
+  // 144..240 would reach it and fail, so they take the decomposed path.
+  const int64_t flash_head_pad = ((H + 15) / 16) * 16;
+  const bool flash_head_dim_ok = flash_head_pad <= 128 || flash_head_pad == 256;
+  if (Sq > 1 && unidirectional != 1 && !key_padding_mask && flash_head_dim_ok &&
+      !hipdnn_device_is_wave64()) {
     const size_t sz_kv = align_up((size_t)B * N * Skv * H * 2);
     const size_t fa_ws = sz_bias + sz_kv * 2;
     if (hipdnn_ep_state_ensure_workspace(state, fa_ws) != 0) {

@@ -185,6 +185,13 @@ void testArtifactTargetFromOptions() {
   setEnv("ROCK_ARCH", "gfx9999");
   setEnv("HIPDNN_EP_ROCMLIR", nullptr);
   setEnv("HIPDNN_EP_ROCMLIR_AUTOTUNE", nullptr);
+  // An enabled target ends in the attention suffix, so pin its three inputs
+  // as testArtifactTarget does: the f32 score threshold is 0 for an arch that
+  // is not the device, and the f16 prefill threshold defaults to 0.
+  setEnv("HIPDNN_EP_ROCMLIR_NO_ATTENTION", nullptr);
+  setEnv("HIPDNN_EP_ROCMLIR_ATTENTION_F32_MIN_SCORE_BYTES", nullptr);
+  setEnv("HIPDNN_EP_MHA_DECOMPOSE_PREFILL_MIN_SCORES", nullptr);
+  const std::string attn = "+attention";
 
   expectEq(rocMlirArtifactTargetFor(
                resolveRocMlirSettings(std::nullopt, std::nullopt), &twentyCU),
@@ -192,12 +199,12 @@ void testArtifactTargetFromOptions() {
   expectEq(
       rocMlirArtifactTargetFor(
           resolveRocMlirSettings(std::string("1"), std::nullopt), &twentyCU),
-      "gfx9999+autotune=quick+cu=20",
+      "gfx9999+autotune=quick+cu=20" + attn,
       "rocmlir=1 with no env turns the target on");
   expectEq(rocMlirArtifactTargetFor(
                resolveRocMlirSettings(std::string("1"), std::string("full")),
                &twentyCU),
-           "gfx9999+autotune=full+cu=20",
+           "gfx9999+autotune=full+cu=20" + attn,
            "rocmlir_autotune=full is recorded in the target");
 
   setEnv("HIPDNN_EP_ROCMLIR", "1");
@@ -209,11 +216,11 @@ void testArtifactTargetFromOptions() {
   expectEq(rocMlirArtifactTargetFor(
                resolveRocMlirSettings(std::nullopt, std::string("quick")),
                &twentyCU),
-           "gfx9999+autotune=quick+cu=20",
+           "gfx9999+autotune=quick+cu=20" + attn,
            "rocmlir_autotune=quick beats HIPDNN_EP_ROCMLIR_AUTOTUNE");
   expectEq(rocMlirArtifactTargetFor(
                resolveRocMlirSettings(std::nullopt, std::nullopt), &twentyCU),
-           "gfx9999+autotune=exhaustive+cu=20",
+           "gfx9999+autotune=exhaustive+cu=20" + attn,
            "no options: the env vars decide");
   setEnv("HIPDNN_EP_ROCMLIR", nullptr);
   setEnv("HIPDNN_EP_ROCMLIR_AUTOTUNE", nullptr);
