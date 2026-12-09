@@ -132,8 +132,9 @@ set_target_properties(test-adaptive-benchmark PROPERTIES
   FOLDER "mlir/Test/Compiler"
 )
 
-# GPU-free rocMLIR checks: elementwise pipeline selection, and how the target
-# (arch, rock.num_cu, artifact suffixes) is resolved.
+# GPU-free rocMLIR checks: elementwise pipeline selection, how the target
+# (arch, rock.num_cu, artifact suffixes) is resolved, and how the rocmlir /
+# rocmlir_autotune provider options combine with their env vars.
 if(ENABLE_ROCMLIRTRITON)
   if(CMAKE_LINK_GROUP_USING_RESCAN_SUPPORTED)
     set(_rocmlir_link_closure "$<LINK_GROUP:RESCAN,${HIPDNN_ROCMLIR_LINK_LIBS}>")
@@ -143,7 +144,8 @@ if(ENABLE_ROCMLIRTRITON)
 
   foreach(_rocmlir_test IN ITEMS
       "test-rocmlir-elementwise-pipeline;test_rocmlir_elementwise_pipeline.cpp;RocMlirElementwisePipelineUnit"
-      "test-rocmlir-target;test_rocmlir_target.cpp;RocMlirTargetUnit")
+      "test-rocmlir-target;test_rocmlir_target.cpp;RocMlirTargetUnit"
+      "test-rocmlir-settings;test_rocmlir_settings.cpp;RocMlirSettingsUnit")
     list(GET _rocmlir_test 0 _target)
     list(GET _rocmlir_test 1 _source)
     list(GET _rocmlir_test 2 _ctest_name)
@@ -215,7 +217,10 @@ if(ENABLE_ROCMLIRTRITON)
 endif()
 
 # Problem-cache lookup. GPU-free: the test builds an RCAL buffer in memory
-# and checks exact string hits, nearest tiles, and group mismatches.
+# and checks exact string hits, nearest tiles, and group mismatches. It also
+# loads the same table as the external LUT JSON that
+# --enable-problem-cache-rw reads and writes, which is why it links LLVMSupport
+# (llvm::json).
 add_executable(test-nearest-conv-tune
   test_nearest_conv_tune.cpp
   ${CMAKE_SOURCE_DIR}/tools/problem-cache/nearest_conv_tune.cpp
@@ -227,7 +232,7 @@ target_include_directories(test-nearest-conv-tune PRIVATE
   ${CMAKE_SOURCE_DIR}/tools/problem-cache
 )
 
-target_link_libraries(test-nearest-conv-tune PRIVATE HipSchemasLib)
+target_link_libraries(test-nearest-conv-tune PRIVATE HipSchemasLib LLVMSupport)
 
 add_test(NAME NearestConvTuneUnit COMMAND test-nearest-conv-tune)
 
