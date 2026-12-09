@@ -902,6 +902,91 @@ struct HyperConnectionPreMixOpLowering
   }
 };
 
+// hip.hyper_connection_up_pre_mix -> wrap_hyper_connection_up_pre_mix
+struct HyperConnectionUpPreMixOpLowering
+    : public ConvertOpToLLVMPattern<HyperConnectionUpPreMixOp> {
+  using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
+
+  LogicalResult
+  matchAndRewrite(HyperConnectionUpPreMixOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Location loc = op.getLoc();
+    ModuleOp module = op->getParentOfType<ModuleOp>();
+    Type ptrType = getPtrType();
+    Type i32Type = rewriter.getI32Type();
+    Type i64Type = rewriter.getI64Type();
+    Type f32Type = rewriter.getF32Type();
+    Type f64Type = rewriter.getF64Type();
+    auto i64Const = [&](int64_t v) -> Value {
+      return LLVM::ConstantOp::create(rewriter, loc, i64Type,
+                                      rewriter.getI64IntegerAttr(v));
+    };
+    auto f64Const = [&](FloatAttr attr) -> Value {
+      return LLVM::ConstantOp::create(
+          rewriter, loc, f64Type,
+          rewriter.getF64FloatAttr(attr.getValue().convertToDouble()));
+    };
+
+    // x is [..., M, K], as hip.matmul_nbits's A.
+    auto xType = cast<MemRefType>(op.getX().getType());
+    int64_t xRank = xType.getRank();
+    Value m = xRank >= 2 ? getMemRefDimSize(xType, xRank - 2, adaptor.getX(),
+                                            rewriter, loc)
+                         : i64Const(1);
+    Value batch = i64Const(1);
+    for (int64_t i = 0; i < xRank - 2; ++i)
+      batch = LLVM::MulOp::create(
+          rewriter, loc, batch,
+          getMemRefDimSize(xType, i, adaptor.getX(), rewriter, loc));
+    auto streamsType = cast<MemRefType>(op.getStreams().getType());
+
+    SmallVector<Type> paramTypes = {
+        ptrType, i32Type, ptrType, ptrType, ptrType, ptrType, ptrType, ptrType,
+        ptrType, ptrType, ptrType, ptrType, ptrType, i64Type, i64Type, i64Type,
+        i64Type, i64Type, i64Type, i64Type, i64Type, i64Type, f64Type, f64Type,
+        i64Type, i64Type, i64Type, i64Type, f32Type};
+    FailureOr<LLVM::LLVMFuncOp> funcOp = LLVM::lookupOrCreateFn(
+        rewriter, module, kWrapHyperConnectionUpPreMix, paramTypes, i32Type);
+    if (failed(funcOp))
+      return failure();
+    ValueRange quant = adaptor.getQuantOutputs();
+    SmallVector<Value> args = {
+        adaptor.getCtx(),
+        getOpStateSlotValue(op, rewriter, loc),
+        extractContiguousMemRefPtr(adaptor.getX(), rewriter, loc),
+        extractContiguousMemRefPtr(adaptor.getB(), rewriter, loc),
+        extractContiguousMemRefPtr(adaptor.getScales(), rewriter, loc),
+        extractOptionalMemRefPtr(adaptor.getZeroPoints(), rewriter, loc),
+        extractOptionalMemRefPtr(adaptor.getBias(), rewriter, loc),
+        extractContiguousMemRefPtr(adaptor.getStreams(), rewriter, loc),
+        extractContiguousMemRefPtr(adaptor.getSiluOut(), rewriter, loc),
+        extractContiguousMemRefPtr(adaptor.getGate(), rewriter, loc),
+        extractContiguousMemRefPtr(adaptor.getOutput(), rewriter, loc),
+        getNullableMemRefPtr(quant.empty() ? Value() : quant[0], rewriter, loc),
+        getNullableMemRefPtr(quant.empty() ? Value() : quant[1], rewriter, loc),
+        m,
+        batch,
+        i64Const(op.getK()),
+        i64Const(op.getN()),
+        i64Const(op.getBits()),
+        i64Const(op.getBlockSize()),
+        i64Const(op.getZpElemSize()),
+        i64Const(op.getScaleElemSize()),
+        i64Const(getHipdnnDataType(xType.getElementType())),
+        f64Const(op.getSiluAlphaAttr()),
+        f64Const(op.getSiluScaleAttr()),
+        computeNumElements(streamsType, adaptor.getStreams(), rewriter, loc),
+        i64Const(op.getBranches()),
+        i64Const(op.getHidden()),
+        i64Const(op.getGateSigmoid()),
+        LLVM::ConstantOp::create(rewriter, loc, f32Type,
+                                 op.getReductionScaleAttr())};
+    LLVM::CallOp::create(rewriter, loc, *funcOp, args);
+    rewriter.eraseOp(op);
+    return success();
+  }
+};
+
 // hip.hyper_connection_post_mix -> wrap_hyper_connection_post_mix
 struct HyperConnectionPostMixOpLowering
     : public ConvertOpToLLVMPattern<HyperConnectionPostMixOp> {
@@ -1011,7 +1096,8 @@ void populateNormLoweringPatterns(const LLVMTypeConverter &converter,
       .add<RmsNormOpLowering, SkipRmsNormOpLowering, LayerNormOpLowering,
            SkipLayerNormOpLowering, InstanceNormOpLowering, BatchNormOpLowering,
            GroupNormOpLowering, GatedRmsNormOpLowering, EngramGateOpLowering,
-           HyperConnectionPreMixOpLowering, HyperConnectionPostMixOpLowering,
+           HyperConnectionPreMixOpLowering, HyperConnectionUpPreMixOpLowering,
+           HyperConnectionPostMixOpLowering,
            HyperConnectionPostMixNormOpLowering>(converter);
 }
 
