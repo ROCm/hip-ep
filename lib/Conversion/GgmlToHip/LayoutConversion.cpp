@@ -1001,7 +1001,7 @@ struct ConcatConversion final : OpConversionPattern<mlir::ggml::ConcatOp> {
     if (!lhsType || !rhsType || lhsType.getRank() != kGgmlRank ||
         rhsType.getRank() != kGgmlRank)
       return op.emitOpError("HIP lowering requires rank-4 tensor operands");
-    for (int64_t current = 0; current < kGgmlRank; ++current) {
+    for (int64_t current : llvm::seq<int64_t>(kGgmlRank)) {
       if (current != axis) {
         if (!haveEquivalentGgmlDimensionExtent(op.getLhs(), current,
                                                op.getRhs(), current) ||
