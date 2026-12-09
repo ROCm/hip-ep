@@ -176,6 +176,16 @@ jobs:
 
           cp "${{ runner.workspace }}/amdgpu-artifacts/bin/"* staging/bin/
 
+          # XDNA2 NPU: stage the vendored runtime_k artifacts next to the
+          # kernel DLLs so the shim's module-relative lookup finds them on
+          # test machines (the CMake-baked default path only exists on this
+          # build runner).
+          if [ -d third_party/runtime_k ]; then
+            mkdir -p staging/bin/runtime_k
+            cp third_party/runtime_k/*.xclbin \
+               third_party/runtime_k/insts_*.txt staging/bin/runtime_k/
+          fi
+
           # Smoke: every per-arch kernel DLL must be present in staging/bin/
           # (LlvmIrJit dlopens custom_kernels_<gcnArchName>.dll at runtime).
           # Failure here means the install rule in lib/Runtime/Kernels/CMakeLists.txt

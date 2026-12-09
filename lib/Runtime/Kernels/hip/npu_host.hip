@@ -417,12 +417,41 @@ Npu *Init() {
   g_slices = auto_mode ? 9999 : std::atoi(slices_env); // 9999 = no cap
   if (g_slices <= 0)
     return nullptr;
-  const char *dir = std::getenv("HIPDNN_EP_NPU_DIR");
-  if (!dir || !*dir)
-    dir = NPU_DEFAULT_DIR; // build-time deployed runtime_k (may be "")
-  if (!dir || !*dir) {
+  // Resolve the runtime_k directory: env > build-time default > a runtime_k
+  // folder next to this dll. The co-located fallback is what makes a CI
+  // artifact self-contained: the baked default is an absolute path on the
+  // build runner and meaningless on test machines.
+  const char *dir_env = std::getenv("HIPDNN_EP_NPU_DIR");
+  std::string dir = (dir_env && *dir_env) ? dir_env : NPU_DEFAULT_DIR;
+#ifdef _WIN32
+  auto has_xclbin = [](const std::string &d) {
+    const std::string p = d + "\\final_4096xKx1024_128x64x128.xclbin";
+    return ::GetFileAttributesA(p.c_str()) != INVALID_FILE_ATTRIBUTES;
+  };
+  if (!dir.empty() && !has_xclbin(dir))
+    dir.clear(); // stale path from another machine: prefer co-located copy
+  if (dir.empty()) {
+    char mod[MAX_PATH] = "";
+    HMODULE self = nullptr;
+    if (::GetModuleHandleExA(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            reinterpret_cast<LPCSTR>(&Init), &self) &&
+        ::GetModuleFileNameA(self, mod, MAX_PATH) > 0) {
+      char *last = std::max(std::strrchr(mod, '\\'), std::strrchr(mod, '/'));
+      if (last) {
+        *last = '\0';
+        std::string own = std::string(mod) + "\\runtime_k";
+        if (has_xclbin(own))
+          dir = own;
+      }
+    }
+  }
+#endif
+  if (dir.empty()) {
     fprintf(stderr,
-            "npu: no runtime_k dir (env or default), NPU offload off\n");
+            "npu: no runtime_k dir (env, default or co-located), NPU offload "
+            "off\n");
     return nullptr;
   }
   // XRT is delay-linked (CMake /DELAYLOAD), so this dll loads fine without
@@ -482,7 +511,7 @@ Npu *Init() {
   Npu *out = n.release();
   g_npu = out;
   fprintf(stderr, "npu: XDNA2 offload ready, %s, dir=%s\n",
-          auto_mode ? "auto" : "fixed-slices", dir);
+          auto_mode ? "auto" : "fixed-slices", dir.c_str());
   return out;
 }
 
