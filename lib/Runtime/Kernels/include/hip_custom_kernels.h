@@ -3205,6 +3205,26 @@ HIP_KERNEL_API int hip_matmul_nbits_dp4a(
     void* a_qb_scratch, void* a_scale_scratch);
 
 /**
+ * Single-row (M == 1) fp16 int4 GEMV for short K, without activation
+ * quantization.
+ *   A      : fp16 activations [K]
+ *   B      : packed int4 weights [N, K/2]
+ *   scales : fp16 [N, ceil(K / block_size)]
+ *   zp_u8  : pre-unpacked uint8 zero points [N, ceil(K / block_size)] or
+ *            nullptr (symmetric, zero point 8)
+ *   bias   : fp16 [N] or nullptr
+ *   out    : fp16 [N]
+ * Returns hipSuccess, hipErrorInvalidValue when the shape is not served
+ * (K % 32 != 0, K > 512, block_size not a power of two >= 32), or
+ * hipErrorNotSupported when disabled with HIPDNN_EP_MATMUL_M1_SMALLK=0.
+ */
+HIP_KERNEL_API int hip_matmul_nbits_m1_smallk(
+    void* stream,
+    const void* A, const void* B, const void* scales, const void* zp_u8,
+    const void* bias, void* out,
+    int64_t N, int64_t K, int64_t block_size);
+
+/**
  * Per-group int8 quantization of fp16 activations into the deinterleaved
  * layout hip_matmul_nbits_dp4a and hip_matmul_nbits_dp4a_group consume.
  *   A : fp16 [M, K], K % 32 == 0

@@ -725,6 +725,16 @@ int run_matmul_nbits(RuntimeState *state, int op_state_slot, const void *A,
 
   int result = 0;
 
+  // A single row with short K skips the activation quantization below; the
+  // kernel library declines shapes it does not serve.
+  if (M == 1 && batch_count == 1 && bits == 4 && elem_size == 2 &&
+      (!zero_points || (zp_elem_size == 1 && pre_zp_u8)) &&
+      hip_matmul_nbits_m1_smallk(stream, A, B, scales, pre_zp_u8, bias, output,
+                                 N, K, block_size) == 0) {
+    result = 0;
+    goto cleanup;
+  }
+
   // Opt-in W4A8 dp4a fast path for narrow GEMV. Eligibility:
   //   - HIPDNN_EP_MATMUL_DP4A=1
   //   - 1 <= M <= HIPDNN_EP_MATMUL_DP4A_MAX_M && batch_count==1
