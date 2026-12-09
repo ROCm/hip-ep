@@ -47,6 +47,7 @@ add_library(HipDialectTransforms STATIC
   FoldSliceStackTranspose.cpp
   FoldLayerNorm.cpp
   FoldConstantExtracts.cpp
+  FoldExtractSlices.cpp
   ForwardConcatSlots.cpp
   FuseRocMlirAnchor.cpp
   FuseROCMlirReport.cpp
