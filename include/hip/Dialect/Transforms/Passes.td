@@ -436,7 +436,10 @@ def DecomposeMultiHeadAttentionPass
     softmax. The split writes them as f16 unless the attention fusion merges
     it into one rock.attention, so decompose-f16=false keeps every f16 op on
     the runtime kernel for a caller whose target or settings rule that fusion
-    out. f32 is not affected: the runtime kernel cannot run it.
+    out. f32 is not affected: the runtime kernel cannot run it. An f16 op
+    whose scale f16 does not hold exactly as a normal number stays on the
+    runtime kernel, which scales in fp32; the default 1/sqrt(head_dim) is
+    exact only for head dims that are powers of four.
   }];
   let options = [
     Option<"prefillMinScores", "prefill-min-scores", "int64_t",

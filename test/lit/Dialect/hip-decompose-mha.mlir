@@ -72,10 +72,10 @@ func.func @main_graph(%ctx: !hip.context, %q: tensor<1x1x16xf16>,
 
 // -----
 
-// A scale of 0 means 1/sqrt(head_dim). Head dim 8 prints as this f16.
+// A scale of 0 means 1/sqrt(head_dim). Head dim 16 gives 0.25, exact in f16.
 // Query sequence 1 so the f16 prefill gate does not keep the op.
 // CHECK-LABEL: func.func @main_graph({{.*}}tensor<1x1x16xf16>, {{.*}}tensor<1x1x16xf16>, {{.*}}tensor<1x1x16xf16>)
-// DECOMPOSE: dense<3.535160e-01>
+// DECOMPOSE: dense<2.500000e-01>
 // DECOMPOSE: hip.miopen.softmax
 func.func @main_graph(%ctx: !hip.context, %q: tensor<1x1x16xf16>,
                       %k: tensor<1x1x16xf16>, %v: tensor<1x1x16xf16>)
@@ -84,7 +84,7 @@ func.func @main_graph(%ctx: !hip.context, %q: tensor<1x1x16xf16>,
   %r = hip.multi_head_attention(%ctx) ins(%q, %k, %v : tensor<1x1x16xf16>,
       tensor<1x1x16xf16>, tensor<1x1x16xf16>)
       outs(%empty : tensor<1x1x16xf16>)
-      {num_heads = 2 : i64, scale = 0.000000e+00 : f32} : tensor<1x1x16xf16>
+      {num_heads = 1 : i64, scale = 0.000000e+00 : f32} : tensor<1x1x16xf16>
   return %r : tensor<1x1x16xf16>
 }
 
@@ -187,6 +187,42 @@ func.func @main_graph(%ctx: !hip.context, %q: tensor<1x1x16xf16>,
       tensor<1x3x16xf16>, tensor<1x3x16xf16>)
       outs(%empty : tensor<1x1x16xf16>)
       {num_heads = 2 : i64, scale = 1.000000e-08 : f32} : tensor<1x1x16xf16>
+  return %r : tensor<1x1x16xf16>
+}
+
+// -----
+
+// The default scale for head dim 128, 1/sqrt(128), is not exact in f16, so
+// the op keeps the runtime kernel, which scales in fp32.
+// CHECK-LABEL: func.func @main_graph({{.*}}tensor<1x1x128xf16>
+// CHECK: hip.multi_head_attention
+// CHECK-NOT: hip.matmul
+func.func @main_graph(%ctx: !hip.context, %q: tensor<1x1x128xf16>,
+                      %k: tensor<1x8x128xf16>, %v: tensor<1x8x128xf16>)
+    -> tensor<1x1x128xf16> {
+  %empty = tensor.empty() : tensor<1x1x128xf16>
+  %r = hip.multi_head_attention(%ctx) ins(%q, %k, %v : tensor<1x1x128xf16>,
+      tensor<1x8x128xf16>, tensor<1x8x128xf16>)
+      outs(%empty : tensor<1x1x128xf16>)
+      {num_heads = 1 : i64, scale = 0.000000e+00 : f32} : tensor<1x1x128xf16>
+  return %r : tensor<1x1x128xf16>
+}
+
+// -----
+
+// A normal scale that f16 rounds (0.12506103515625 = 2^-3 * (1 + 2^-11)
+// becomes 0.125) keeps the runtime kernel too.
+// CHECK-LABEL: func.func @main_graph({{.*}}tensor<1x9x16xf16>
+// CHECK: hip.multi_head_attention
+// CHECK-NOT: hip.matmul
+func.func @main_graph(%ctx: !hip.context, %q: tensor<1x1x16xf16>,
+                      %k: tensor<1x9x16xf16>, %v: tensor<1x9x16xf16>)
+    -> tensor<1x1x16xf16> {
+  %empty = tensor.empty() : tensor<1x1x16xf16>
+  %r = hip.multi_head_attention(%ctx) ins(%q, %k, %v : tensor<1x1x16xf16>,
+      tensor<1x9x16xf16>, tensor<1x9x16xf16>)
+      outs(%empty : tensor<1x1x16xf16>)
+      {num_heads = 2 : i64, scale = 0.12506103515625 : f32} : tensor<1x1x16xf16>
   return %r : tensor<1x1x16xf16>
 }
 

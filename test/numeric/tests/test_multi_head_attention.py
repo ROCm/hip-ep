@@ -263,8 +263,10 @@ class TestMultiHeadAttention:
         the runtime flash path and is covered by the other tests. f16 splits
         only where the attention merge keeps its scores in fp32, so on a
         target that does not accelerate f16 that case stays on the runtime op.
+        Head dim 16 makes the default scale (0.25) exact in f16, which the f16
+        split requires.
         """
-        batch, num_heads, head_dim = 1, 2, 8
+        batch, num_heads, head_dim = 1, 2, 16
         model = _make_mha_model(
             batch,
             seq_q,
@@ -286,15 +288,16 @@ class TestMultiHeadAttention:
     ):
         """An f16 score that overflows f16 must not turn the output into NaN.
 
-        head_dim=8, q = 128 everywhere, keys 128 and 0: the first dot product
-        is 131072, which f16 cannot hold, but the runtime kernel (and the
-        merged rock.attention) keep scores in fp32 and the softmax then picks
-        the first key. A split that wrote f16 scores would return NaN. With
-        the attention merge off the op must stay on the runtime kernel.
+        head_dim=16, q = 128 everywhere, keys 128 and 0: the first dot product
+        is 262144 (65536 after the exact f16 scale 0.25), which f16 cannot
+        hold, but the runtime kernel (and the merged rock.attention) keep
+        scores in fp32 and the softmax then picks the first key. A split that
+        wrote f16 scores would return NaN. With the attention merge off the
+        op must stay on the runtime kernel.
         """
         if no_attention:
             monkeypatch.setenv("HIPDNN_EP_ROCMLIR_NO_ATTENTION", "1")
-        batch, num_heads, head_dim, seq_kv = 1, 1, 8, 2
+        batch, num_heads, head_dim, seq_kv = 1, 1, 16, 2
         model = _make_mha_model(batch, 1, seq_kv, num_heads, head_dim)
         q = np.full((batch, 1, head_dim), 128, np.float16)
         k = np.stack([np.full(head_dim, 128), np.zeros(head_dim)]).astype(np.float16)
@@ -360,6 +363,22 @@ class TestMultiHeadAttention:
         batch, seq, num_heads, head_dim = 1, 16, 4, 16
         model = _make_mha_model(batch, seq, seq, num_heads, head_dim)
         q, k, v = _qkv_inputs(batch, seq, seq, num_heads, head_dim)
+        actual, expected = rocmlir_session.run_sample(model, [q, k, v])
+        _expect_path(rocmlir_session, decomposed=False)
+        compare_outputs(actual, expected, atol=1e-2, rtol=1e-2, cos_threshold=0.999)
+
+    @pytest.mark.parametrize("head_dim,scale", [(128, 0.0), (16, 0.12506103515625)])
+    def test_f16_inexact_scale_keeps_runtime_kernel(
+        self, rocmlir_session, head_dim, scale
+    ):
+        """An f16 decode whose scale f16 would round stays on the runtime op.
+
+        1/sqrt(128) and 0.12506103515625 (0.125 in f16) are not exact in f16;
+        the runtime kernel scales in fp32.
+        """
+        batch, seq_kv, num_heads = 1, 8, 2
+        model = _make_mha_model(batch, 1, seq_kv, num_heads, head_dim, scale=scale)
+        q, k, v = _qkv_inputs(batch, 1, seq_kv, num_heads, head_dim)
         actual, expected = rocmlir_session.run_sample(model, [q, k, v])
         _expect_path(rocmlir_session, decomposed=False)
         compare_outputs(actual, expected, atol=1e-2, rtol=1e-2, cos_threshold=0.999)

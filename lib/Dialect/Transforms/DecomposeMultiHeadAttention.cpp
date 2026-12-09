@@ -173,22 +173,24 @@ public:
             op, "f16 prefill stays on the runtime flash path");
     }
 
-    // The scale attribute is f32; the split multiplies in the element type. An
-    // f16 scale that rounds to zero, infinity, or a subnormal would change the
-    // result (1e-8 becomes 0), where the runtime kernel scales in fp32. Check
+    // The scale attribute is f32; the split multiplies in the element type,
+    // where the runtime kernel scales in fp32. An f16 scale is kept only when
+    // f16 holds it exactly as a normal number: any rounding changes the
+    // scores (0.12506103515625 becomes 0.125, and a large logit gap scales
+    // the difference). That includes the default 1/sqrt(head_dim), which is
+    // exact only for head dims that are powers of four (64, not 128). Check
     // before creating any IR. f32 does not narrow, so any f32 scale is kept.
-    double scale = op.getScale().convertToFloat();
-    if (scale == 0.0)
-      scale = 1.0 / std::sqrt(static_cast<double>(headDim));
+    float scale = op.getScale().convertToFloat();
+    if (scale == 0.0f)
+      scale = 1.0f / std::sqrt(static_cast<float>(headDim));
     APFloat scaleValue(scale);
     bool losesInfo = false;
     scaleValue.convert(cast<FloatType>(elementType).getFloatSemantics(),
                        APFloat::rmNearestTiesToEven, &losesInfo);
     if (elementType.isF16() &&
-        (scaleValue.isInfinity() || scaleValue.isNaN() ||
-         (scale != 0.0 && (scaleValue.isZero() || scaleValue.isDenormal()))))
+        (losesInfo || !scaleValue.isFiniteNonZero() || scaleValue.isDenormal()))
       return rewriter.notifyMatchFailure(
-          op, "scale does not survive conversion to the element type");
+          op, "scale is not exactly representable in the element type");
 
     Location loc = op.getLoc();
     Value ctx = op.getCtx();

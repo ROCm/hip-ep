@@ -506,10 +506,12 @@ memory.
 
 The fusion outlines and merges only the entry block of `main_graph`, so the pass
 splits an f16 op only there. An f16 op in an outlined If or Loop body stays on
-the runtime kernel. The pass also keeps an f16 op whose scale does not survive
-the conversion to f16 (zero, infinity, or a subnormal result): the runtime
-kernel scales in fp32. The standalone `rocmlir-pipeline` passes the fusion no
-accel types, so it runs the pass with `decompose-f16=false`.
+the runtime kernel. The pass also keeps an f16 op whose scale f16 cannot hold
+exactly as a normal number, since the runtime kernel scales in fp32. That
+includes the default 1/sqrt(head_dim) unless the head dim is a power of four:
+head dim 64 (0.125) splits, head dim 128 does not. The standalone
+`rocmlir-pipeline` passes the fusion no accel types, so it runs the pass with
+`decompose-f16=false`.
 
 The merge keeps the scores in fp32 on chip. It skips the f16 rounding of the
 score matrix that the same graph written as separate matmuls would apply, so
