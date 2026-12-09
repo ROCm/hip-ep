@@ -45,9 +45,10 @@ int hipdnn_ep_disk_constant_gather_rows(RuntimeState *state,
                                         int64_t row_bytes, void *dst);
 
 // Host value of a qsa SparseAttentionIndexer's device int32
-// past_sequence_length. The first read of `ptr` in a Compute copies it to the
-// host and synchronizes `stream`; later reads, including the paired
-// DynamicSparseAttention's, hit sai_past_len_cached_*.
+// past_sequence_length. The first read of `ptr` in a Compute waits on the copy
+// begin_compute issued when `ptr` is the previous Compute's pointer, and
+// otherwise copies it to the host and synchronizes `stream`; later reads,
+// including the paired DynamicSparseAttention's, hit sai_past_len_cached_*.
 bool hipdnn_ep_read_past_sequence_length(RuntimeState *state, void *stream,
                                          const void *ptr, int64_t *out);
 
@@ -306,6 +307,15 @@ struct RuntimeState {
   bool sai_past_len_cached_valid;
   int32_t sai_past_len_cached_val;
   const void *sai_past_len_cached_ptr;
+  // The past_sequence_length pointer of the previous Compute. Graph inputs are
+  // final when Compute starts, so begin_compute copies that pointer's value
+  // to pinned sai_past_len_host while the stream is still empty; the first
+  // read waits on sai_past_len_event instead of draining the layers queued
+  // before it. A read of any other pointer takes the synchronous path.
+  const void *sai_past_len_prefetch_ptr;
+  int32_t *sai_past_len_host;
+  hipEvent_t sai_past_len_event;
+  bool sai_past_len_prefetched;
 
   // ONNX Loop driver state. Lazily allocated by hipdnn_ep_run_counted_loop /
   // hipdnn_ep_run_loop on first call; freed in hipdnn_ep_state_cleanup.

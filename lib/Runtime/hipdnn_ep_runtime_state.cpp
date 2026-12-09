@@ -563,6 +563,10 @@ static int initialize_state_handles(RuntimeState **out_state) {
   state->sai_past_len_cached_valid = false;
   state->sai_past_len_cached_val = 0;
   state->sai_past_len_cached_ptr = nullptr;
+  state->sai_past_len_prefetch_ptr = nullptr;
+  state->sai_past_len_host = nullptr;
+  state->sai_past_len_event = nullptr;
+  state->sai_past_len_prefetched = false;
   state->loop_iter_cpu_buf = nullptr;
   state->loop_iter_capacity = 0;
   state->loop_iter_dev = nullptr;
@@ -1212,6 +1216,12 @@ int hipdnn_ep_state_cleanup(RuntimeState *state) {
   if (state->loop_cond_host) {
     HIP_CLEANUP(hipHostFree(state->loop_cond_host));
   }
+  if (state->sai_past_len_event) {
+    HIP_CLEANUP(hipEventDestroy(state->sai_past_len_event));
+  }
+  if (state->sai_past_len_host) {
+    HIP_CLEANUP(hipHostFree(state->sai_past_len_host));
+  }
 
   if (state->device_error_flag) {
     HIP_CLEANUP(hipFree(state->device_error_flag));
@@ -1464,6 +1474,18 @@ extern "C"
   state->seqlens_k_cached_ptr = nullptr;
   state->sai_past_len_cached_valid = false;
   state->sai_past_len_cached_ptr = nullptr;
+  // The previous Compute's buffer may have been freed since; only a pointer
+  // the runtime still knows is copied.
+  hipPointerAttribute_t sai_attr;
+  state->sai_past_len_prefetched =
+      state->sai_past_len_prefetch_ptr && state->sai_past_len_host &&
+      state->sai_past_len_event &&
+      hipPointerGetAttributes(&sai_attr, state->sai_past_len_prefetch_ptr) ==
+          hipSuccess &&
+      hipMemcpyAsync(state->sai_past_len_host, state->sai_past_len_prefetch_ptr,
+                     sizeof(int32_t), hipMemcpyDeviceToHost,
+                     state->stream) == hipSuccess &&
+      hipEventRecord(state->sai_past_len_event, state->stream) == hipSuccess;
   // Publish the session stream for ABI-fixed helpers (memrefCopy) that run
   // before/within main_graph and otherwise default to stream 0.
   hipdnn_ep_set_current_stream(static_cast<void *>(state->stream));
