@@ -84,7 +84,7 @@ jobs:
   # skipped), so the gate always reports.
   rmt_test:
     needs: [build_required, build_rmt]
-    if: ${{ always() && needs.build_required.result == 'success' }}
+    if: ${{ !cancelled() && needs.build_required.result == 'success' }}
     uses: ./.github/workflows/windows-rmt-test.yml
     with:
       docs_only: ${{ needs.build_required.outputs.run == 'false' }}

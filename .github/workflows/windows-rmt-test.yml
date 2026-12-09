@@ -128,7 +128,7 @@ jobs:
 
       # Newest successful main push run that uploaded rmt-perf-results.
       - name: Download main RMT perf baseline
-        if: ${{ always() }}
+        if: ${{ !cancelled() }}
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
@@ -162,7 +162,7 @@ jobs:
       # summary (and the PR comment on pull requests), and records the
       # regressions that the gate step below fails on.
       - name: Publish RMT perf results
-        if: ${{ always() }}
+        if: ${{ !cancelled() }}
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
@@ -260,7 +260,7 @@ jobs:
           }
 
       - name: Upload RMT perf results
-        if: ${{ always() }}
+        if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
         with:
           name: rmt-perf-results
@@ -269,7 +269,7 @@ jobs:
           retention-days: ${{ github.ref == 'refs/heads/main' && 90 || 7 }}
 
       - name: Check RMT QPS vs main
-        if: ${{ always() }}
+        if: ${{ !cancelled() }}
         shell: pwsh
         run: |
           if (-not (Test-Path -LiteralPath "rmt-perf-regressions.txt")) {
@@ -287,7 +287,7 @@ jobs:
   # never stalls a PR or the merge queue.
   windows_rmt_performance_gate:
     needs: performance
-    if: ${{ always() }}
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions: {}
