@@ -127,3 +127,48 @@ func.func @memref_form(%ctx: !hip.context, %x: memref<2x3xf32>,
       outs(%y : memref<2x3xf32>)
   return
 }
+
+// KEEP: x is the result of a convolution whose filters read 256 * 3 * 3
+// inputs for 256 * 14 * 14 outputs. The rocMLIR tuning can run it with
+// split-K, which a LeakyRelu in its kernel would rule out.
+// CHECK-LABEL: func.func @behind_split_k_conv
+// CHECK: hip.conv
+// CHECK-NOT: hip.leaky_relu
+// CHECK: hip.prelu
+func.func @behind_split_k_conv(%ctx: !hip.context,
+    %x: tensor<1x256x14x14xf32>, %w: tensor<256x256x3x3xf32>)
+    -> tensor<1x256x14x14xf32> {
+  %slope = hip.constant {value = dense<0.25> : tensor<256x1x1xf32>}
+      : tensor<256x1x1xf32>
+  %e0 = tensor.empty() : tensor<1x256x14x14xf32>
+  %h = hip.conv(%ctx) ins(%x, %w : tensor<1x256x14x14xf32>, tensor<256x256x3x3xf32>)
+      outs(%e0 : tensor<1x256x14x14xf32>)
+      {dilations = [1, 1], group = 1 : i64, kernel_shape = [3, 3], pads = [1, 1, 1, 1], strides = [1, 1]}
+      : tensor<1x256x14x14xf32>
+  %e1 = tensor.empty() : tensor<1x256x14x14xf32>
+  %y = hip.prelu(%ctx) ins(%h, %slope : tensor<1x256x14x14xf32>, tensor<256x1x1xf32>)
+      outs(%e1 : tensor<1x256x14x14xf32>) : tensor<1x256x14x14xf32>
+  return %y : tensor<1x256x14x14xf32>
+}
+
+// The same behind a convolution whose filters read 16 * 3 * 3 inputs: no
+// split-K there, and the LeakyRelu joins the kernel.
+// CHECK-LABEL: func.func @behind_shallow_conv
+// CHECK: hip.conv
+// CHECK-NOT: hip.prelu
+// CHECK: hip.leaky_relu
+func.func @behind_shallow_conv(%ctx: !hip.context,
+    %x: tensor<1x16x112x112xf32>, %w: tensor<64x16x3x3xf32>)
+    -> tensor<1x64x112x112xf32> {
+  %slope = hip.constant {value = dense<0.25> : tensor<64x1x1xf32>}
+      : tensor<64x1x1xf32>
+  %e0 = tensor.empty() : tensor<1x64x112x112xf32>
+  %h = hip.conv(%ctx) ins(%x, %w : tensor<1x16x112x112xf32>, tensor<64x16x3x3xf32>)
+      outs(%e0 : tensor<1x64x112x112xf32>)
+      {dilations = [1, 1], group = 1 : i64, kernel_shape = [3, 3], pads = [1, 1, 1, 1], strides = [1, 1]}
+      : tensor<1x64x112x112xf32>
+  %e1 = tensor.empty() : tensor<1x64x112x112xf32>
+  %y = hip.prelu(%ctx) ins(%h, %slope : tensor<1x64x112x112xf32>, tensor<64x1x1xf32>)
+      outs(%e1 : tensor<1x64x112x112xf32>) : tensor<1x64x112x112xf32>
+  return %y : tensor<1x64x112x112xf32>
+}

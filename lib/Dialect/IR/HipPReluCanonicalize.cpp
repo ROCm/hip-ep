@@ -28,6 +28,10 @@
 // single parameter and broadcast per channel, or was never trained per
 // channel.
 //
+// A PRelu behind a convolution that the rocMLIR tuning can run with split-K
+// stays a PRelu: as a LeakyRelu it would become the epilogue of that kernel,
+// which then cannot use split-K (see isProducedBySplitKConv).
+//
 // The pattern runs in the tensor domain, on the canonicalizer
 // CompilerDriver.cpp schedules before the rocMLIR fusion, while the slope is
 // still an inline constant. Once hip-externalize-constants has moved the slope
@@ -76,6 +80,30 @@ std::optional<APFloat> getUniformSlope(Value slope) {
   return first;
 }
 
+/// Whether `value` is the result of a convolution that the rocMLIR tuning can
+/// run with split-K: each filter reads at least 256 inputs and the result has
+/// at most 256 elements per input read. Split-K needs a linear epilogue, so
+/// such a convolution is faster with the activation left out of its kernel
+/// (f32 3x3 256 -> 256 at 14x14 on gfx1151: 0.090 ms with the activation as
+/// its own kernel, 0.117 ms with a LeakyRelu epilogue). A PRelu stays out of
+/// the kernel; a LeakyRelu would be taken into it. The limits are those of
+/// keepsPReluOutOfEpilogue in the rocMLIR fusion (RocMlirFusionPredicates.h).
+bool isProducedBySplitKConv(Value value) {
+  auto conv = value.getDefiningOp<ConvOp>();
+  if (!conv)
+    return false;
+  auto weights = dyn_cast<ShapedType>(conv.getWeights().getType());
+  auto result = dyn_cast<ShapedType>(value.getType());
+  if (!weights || !weights.hasStaticShape() || weights.getRank() < 3 ||
+      !result || !result.hasStaticShape())
+    return false;
+  int64_t depth = 1;
+  for (int64_t extent : weights.getShape().drop_front())
+    depth *= extent;
+  int64_t group = std::max<int64_t>(static_cast<int64_t>(conv.getGroup()), 1);
+  return depth >= 256 && result.getNumElements() / group <= 256 * depth;
+}
+
 struct UniformSlopePReluToLeakyRelu : public OpRewritePattern<PReluOp> {
   using OpRewritePattern::OpRewritePattern;
 
@@ -94,6 +122,9 @@ struct UniformSlopePReluToLeakyRelu : public OpRewritePattern<PReluOp> {
     Type elementType = inputType.getElementType();
     if (!elementType.isF16() && !elementType.isF32() && !elementType.isF64())
       return rewriter.notifyMatchFailure(prelu, "no LeakyRelu kernel");
+    if (isProducedBySplitKConv(prelu.getX()))
+      return rewriter.notifyMatchFailure(
+          prelu, "behind a convolution that can use split-K");
     std::optional<APFloat> slope = getUniformSlope(prelu.getSlope());
     if (!slope)
       return rewriter.notifyMatchFailure(prelu, "slope is not one constant");
