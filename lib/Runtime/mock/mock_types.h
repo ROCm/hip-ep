@@ -25,6 +25,7 @@ struct hipDeviceProp_t {
 };
 
 #define hipSuccess 0
+#define hipErrorOutOfMemory 2
 #define HIPBLAS_STATUS_SUCCESS 0
 #define hipMemcpyHostToDevice 0
 #define hipMemcpyDeviceToHost 1

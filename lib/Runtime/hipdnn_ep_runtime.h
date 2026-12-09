@@ -521,35 +521,6 @@ void hipdnn_ep_runtime_add_cpu_profile(RuntimeState *state, const char *name,
 // No-op unless HIPDNN_EP_DEBUG=1; does not allocate.
 void hipdnn_ep_log_device_memory(RuntimeState *state);
 
-//===----------------------------------------------------------------------===//
-// Process-wide device-memory budget
-//===----------------------------------------------------------------------===//
-//
-// Storage is native (residency_budget.h, linked into hipdnn-ep-tls): runtime.bc
-// is JIT'd once per model artifact, so a static inside it cannot be shared
-// across sessions. These declarations exist so the JIT'd runtime can reference
-// the ledger; LlvmIrJit::installRuntimeNativeShims resolves them to the native
-// definitions.
-//
-// Every RuntimeState's device buffers reserve through this ledger, so sessions
-// and partitions stop over-committing each other. See
-// docs/design/weight-residency-design.md, rollout step 2.
-
-// Set the process budget in bytes; 0 means unlimited (accounting only). The
-// first call wins; a later `is_default` call is ignored without a warning.
-void hipdnn_ep_residency_budget_init(size_t budget_bytes, int is_default);
-
-// Charge `bytes`. Returns 0 when charged, non-zero when it would exceed the
-// budget (nothing charged).
-int hipdnn_ep_residency_budget_reserve(size_t bytes);
-
-// Return `bytes`; releasing more than is reserved warns and clamps to 0.
-void hipdnn_ep_residency_budget_release(size_t bytes);
-
-// Snapshot; any output pointer may be null.
-void hipdnn_ep_residency_budget_stats(size_t *budget, size_t *reserved,
-                                      size_t *peak, size_t *rejects);
-
 // Initialize memory pool in runtime state
 // Called by generated inference_init after creating RuntimeState
 // Parameters:

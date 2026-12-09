@@ -394,30 +394,29 @@ struct RuntimeState {
   // constants blob so the weights keep placement priority over it; null when
   // the session runs without an arena.
   void *transient_arena;
+
+  // Bytes charged to the device budget per live hipdnn_ep_state_device_alloc
+  // allocation that is not an arena block; null until the first one.
+  void *device_charges;
 };
 
 // Every session-owned device transient (pools, workspace, op scratch) must be
 // allocated and freed through these, never with raw hipMalloc/hipFree, so it
-// is served from the transient arena when one exists and has room. Both keep
-// hipMalloc/hipFree semantics, including the device synchronization on free.
+// is served from the transient arena when one exists and has room, and charged
+// to the process-wide device budget otherwise. Both keep hipMalloc/hipFree
+// semantics, including the device synchronization on free; alloc returns
+// hipErrorOutOfMemory without allocating when the budget refuses the charge.
 hipError_t hipdnn_ep_state_device_alloc(RuntimeState *state, void **ptr,
                                         size_t size);
 hipError_t hipdnn_ep_state_device_free(RuntimeState *state, void *ptr);
 
-// Charge / return session-owned device bytes against the process-wide budget
-// (residency_budget.h). Reserve BEFORE the allocation and release exactly the
-// bytes that were allocated. reserve_device_bytes returns false when the charge
-// would exceed a configured budget, in which case nothing was charged and the
-// caller must not allocate. With an unlimited budget it only accounts.
+// Charge / return device bytes against the process-wide budget
+// (residency_budget.h) for buffers allocated with raw hipMalloc. Reserve BEFORE
+// the allocation and release exactly the bytes that were allocated.
+// reserve_device_bytes returns false when the charge would exceed a configured
+// budget, in which case nothing was charged and the caller must not allocate.
+// With an unlimited budget it only accounts.
 bool hipdnn_ep_state_reserve_device_bytes(RuntimeState *state, size_t bytes);
 void hipdnn_ep_state_release_device_bytes(size_t bytes);
-
-// Account for replacing a buffer of `old_size` bytes with one of `new_size`.
-// The old charge is dropped first, so a grow is checked against the space it
-// actually needs rather than the sum of the old and new buffers. Returns false
-// when the new size does not fit, with the ledger restored to `old_size`; the
-// caller must then leave its current buffer untouched.
-bool hipdnn_ep_state_resize_device_bytes(RuntimeState *state, size_t old_size,
-                                         size_t new_size);
 
 #endif // HIPDNN_EP_RUNTIME_STATE_INTERNAL_H
