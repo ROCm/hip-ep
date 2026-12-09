@@ -12,6 +12,7 @@
 #include "GgmlToHipUtils.h"
 #include "mlir/Dialect/Utils/ReshapeOpsUtils.h"
 #include "mlir/Dialect/Utils/StaticValueUtils.h"
+#include "llvm/ADT/Sequence.h"
 #include "llvm/Support/MathExtras.h"
 
 namespace mlir {
@@ -118,7 +119,7 @@ static bool readInColumnSlices(Value product, int64_t n,
       return false;
     SmallVector<OpFoldResult> offsets = slice.getMixedOffsets();
     SmallVector<OpFoldResult> sizes = slice.getMixedSizes();
-    for (int64_t dimension = 0; dimension < 3; ++dimension) {
+    for (int64_t dimension : llvm::seq<int64_t>(3)) {
       if (getConstantIntValue(offsets[dimension]) != 0 ||
           !spansDimension(sizes[dimension], product, dimension))
         return false;
@@ -303,7 +304,7 @@ static LogicalResult fuseGatedProjections(
     return rewriter.notifyMatchFailure(
         root, "requires valid Q8_1 and projection dimensions");
   }
-  for (int64_t dimension = 0; dimension < 3; ++dimension) {
+  for (int64_t dimension : llvm::seq<int64_t>(3)) {
     if (q8Type.getDimSize(dimension) != gateType.getDimSize(dimension)) {
       return rewriter.notifyMatchFailure(
           root, "requires matching prepared-Q8 and output prefixes");
