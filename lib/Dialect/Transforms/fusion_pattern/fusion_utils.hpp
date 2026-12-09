@@ -19,6 +19,7 @@
 #include "llvm/ADT/APFloat.h"
 #include "llvm/ADT/SmallVector.h"
 
+#include <cmath>
 #include <optional>
 
 namespace hip {
@@ -50,6 +51,8 @@ inline bool hasSingleValueUse(mlir::Value value, mlir::Operation *consumer) {
 /// `consumer`.
 template <typename OpTy>
 OpTy singleUseDef(mlir::Value value, mlir::Operation *consumer) {
+  if (!value)
+    return {};
   auto op = value.getDefiningOp<OpTy>();
   return op && hasSingleValueUse(value, consumer) ? op : OpTy();
 }
@@ -132,8 +135,22 @@ getScalarFloatConstantValue(mlir::Value value) {
 }
 
 /// Read a scalar or statically one-element floating-point constant, applying
-/// supported casts before returning its value in double precision.
+/// supported casts before returning its value in double precision. A
+/// hip.reciprocal or hip.sqrt of such a constant is evaluated too, except the
+/// reciprocal of zero and the square root of a negative value.
 inline std::optional<double> getScalarFloatConstant(mlir::Value value) {
+  if (auto reciprocal = value.getDefiningOp<mlir::hip::ReciprocalOp>()) {
+    std::optional<double> input = getScalarFloatConstant(reciprocal.getX());
+    if (!input || *input == 0.0)
+      return std::nullopt;
+    return 1.0 / *input;
+  }
+  if (auto sqrt = value.getDefiningOp<mlir::hip::SqrtOp>()) {
+    std::optional<double> input = getScalarFloatConstant(sqrt.getX());
+    if (!input || *input < 0.0)
+      return std::nullopt;
+    return std::sqrt(*input);
+  }
   std::optional<llvm::APFloat> result = getScalarFloatConstantValue(value);
   if (!result)
     return std::nullopt;
