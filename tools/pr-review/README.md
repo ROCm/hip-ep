@@ -4,7 +4,7 @@ Licensed under the MIT License.
 -->
 # pr-review
 
-Tooling for the automated first-round pull request review. The rubric lives in
+Tooling around the automated first-round pull request review. The rubric lives in
 [docs/pr_review_checklist.md](../../docs/pr_review_checklist.md).
 
 | File | Purpose |
