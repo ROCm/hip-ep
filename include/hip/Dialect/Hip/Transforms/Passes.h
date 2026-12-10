@@ -46,6 +46,12 @@ createExternalizeConstantsPass(morphizen::FileSystem *fs,
 #define GEN_PASS_REGISTRATION
 #include "hip/Dialect/Hip/Transforms/Passes.h.inc"
 
+/// The GPU of this machine that hip-convert-conv-to-winograd selects kernels
+/// for when its `arch` option is empty, as "<gfx>+cu=<n>" (e.g.
+/// "gfx1151+cu=20"): AMDMLSS sizes the launch grid from the compute-unit
+/// count. Empty in a build without AMDMLSS or when no GPU is found.
+std::string resolveWinogradDeviceTarget();
+
 /// Creates a pass that generates the C interface for the compiled module.
 /// Transforms @main_graph to produce four C-ABI wrapper functions:
 /// inference_init, inference_compute, inference_cleanup,

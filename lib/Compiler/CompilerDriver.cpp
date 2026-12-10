@@ -72,6 +72,13 @@ bool hipsrPipelineRequested() {
   return !hip_get_env("HIPDNN_EP_HIPSR").empty();
 }
 
+// Run 3x3 convolutions on AMDMLSS Winograd kernels (hip-convert-conv-to-
+// winograd) in the ONNX arms, ahead of the rocMLIR fusion. Opt-in: AMDMLSS
+// decides per convolution, and its kernels round differently from the HIP
+// convolution kernel. A build without HIPDNN_EP_ENABLE_AMDMLSS fails the
+// compile when this is on, rather than silently ignoring the switch.
+bool winogradRequested() { return hip_env_is_on("HIPDNN_EP_WINOGRAD"); }
+
 // Offload eligible subgraphs to rocMLIR instead of the hipBLASLt/hipDNN
 // library path. Opt-in because it compiles GPU kernels during session
 // creation: a graph with many outlined kernels pays that serially, once per
@@ -223,13 +230,15 @@ resolveRocMlirSettings(const std::optional<std::string> &rocmlirOption,
 
 std::string rocMlirArtifactTargetFor(const RocMlirSettings &settings,
                                      int64_t (*numCU)()) {
-#ifdef ENABLE_ROCMLIRTRITON
   // Mirror the dispatch order in compileImpl: HIPDNN_EP_PIPELINE and
-  // HIPDNN_EP_HIPSR take precedence, so the rocMLIR arm (and its HSACO) is
-  // not reached under either.
-  if (hip_get_env("HIPDNN_EP_PIPELINE").empty() && !hipsrPipelineRequested() &&
-      rocMlirPipelineRequested(settings)) {
-    std::string target = mlir::hip::resolveRocMlirArch();
+  // HIPDNN_EP_HIPSR take precedence, so neither the rocMLIR arm (and its
+  // HSACO) nor the Winograd pass is reached under either.
+  const bool builtinOnnxPipeline =
+      hip_get_env("HIPDNN_EP_PIPELINE").empty() && !hipsrPipelineRequested();
+  std::string target;
+#ifdef ENABLE_ROCMLIRTRITON
+  if (builtinOnnxPipeline && rocMlirPipelineRequested(settings)) {
+    target = mlir::hip::resolveRocMlirArch();
     // Which perfConfig each kernel was tuned to is baked into the embedded
     // HSACO. Autotune runs unless HIP_ROCMLIR_SKIP_BENCHMARKING is set, so
     // the target string records the space. There is no +lut= suffix. An
@@ -254,13 +263,16 @@ std::string rocMlirArtifactTargetFor(const RocMlirSettings &settings,
     if (!target.empty() &&
         hip_env_is_on("HIPDNN_EP_ROCMLIR_NO_STANDALONE_ELEMENTWISE"))
       target += "+no-standalone-ew";
-    return target;
   }
 #else
   (void)settings;
   (void)numCU;
 #endif
-  return "";
+  // The Winograd code objects are linked for one GPU, and AMDMLSS sizes their
+  // grid from its compute-unit count.
+  if (builtinOnnxPipeline && winogradRequested())
+    target += "+winograd=" + mlir::hip::resolveWinogradDeviceTarget();
+  return target;
 }
 
 std::string rocMlirArtifactTarget(const RocMlirSettings &settings) {
@@ -594,6 +606,13 @@ bool CompilerDriver::runMLIRPasses(
       headPm.addNestedPass<mlir::func::FuncOp>(
           mlir::hip::createDecomposeConvTransposePass());
       headPm.addPass(mlir::createCanonicalizerPass());
+      // Before the fusion, so the rocMLIR anchors do not take the convolutions
+      // that AMDMLSS has Winograd kernels for.
+      if (winogradRequested()) {
+        mlir::hip::ConvertConvToWinogradPassOptions winogradOptions;
+        headPm.addNestedPass<mlir::func::FuncOp>(
+            mlir::hip::createConvertConvToWinogradPass(winogradOptions));
+      }
       mlir::hip::FuseRocMlirAnchorPassOptions fuseOpts;
       fuseOpts.arch = mlir::hip::resolveRocMlirArch();
       std::vector<std::string> accelTypes = mlir::hip::getRocMlirGemmAccelTypes(
@@ -801,6 +820,7 @@ bool CompilerDriver::runMLIRPasses(
     onnxToHipOpts.externalizeMinNumElements =
         mlir::hip::kDefaultExternalizeMinNumElements;
     onnxToHipOpts.skipConstantData = options.skip_constant_data;
+    onnxToHipOpts.winograd = winogradRequested();
 
     if (hipdnnHandle_) {
       compiledGraphs_ =

@@ -4,10 +4,14 @@
  */
 #include "code_object.h"
 
+#include "../debug_log.h"
 #include "../hipdnn_ep_runtime.h"
+#include "../op_profile.h"
+#include "runtime_types.h"
 
 #include <cstdio>
 #include <mutex>
+#include <string>
 #include <unordered_map>
 
 #include <hip/hip_runtime.h>
@@ -94,3 +98,45 @@ int launch_code_object(RuntimeState *state, const void *code_object,
 }
 
 } // namespace hipdnn_ep_real
+
+// hip.winograd_conv dispatch: the compiler embedded the code object and packed
+// the whole argument buffer, so this only launches it.
+int wrap_launch_code_object(RuntimeState *state, const void *code_object,
+                            const char *func_name, int64_t block_size,
+                            int64_t grid_size, void *kernargs, size_t size) {
+  if (!state) {
+    fprintf(stderr, "Invalid state in wrap_launch_code_object\n");
+    return -1;
+  }
+  // The generated code drops this status, so a failure must also land in the
+  // device error flag that inference_compute reads after the stream sync.
+  // Otherwise a missed launch leaves stale outputs that look valid.
+  auto finish = [&](int status) {
+    if (status != 0)
+      hipdnn_ep_state_set_error_flag(state, status);
+    return status;
+  };
+  if (!code_object || !func_name || !kernargs || block_size <= 0 ||
+      grid_size <= 0) {
+    fprintf(stderr, "Invalid arguments in wrap_launch_code_object\n");
+    return finish(-1);
+  }
+
+  OP_PROFILE(
+      "code_object",
+      [&] {
+        char b[96];
+        snprintf(b, sizeof(b), "%s,grid=%lld,block=%lld", func_name,
+                 (long long)grid_size, (long long)block_size);
+        return std::string(b);
+      },
+      state);
+
+  RUNTIME_DEBUG_LOG("[REAL] wrap_launch_code_object(func=%s, block_size=%lld, "
+                    "grid_size=%lld, kernargs_size=%zu)\n",
+                    func_name, (long long)block_size, (long long)grid_size,
+                    size);
+
+  return finish(hipdnn_ep_real::launch_code_object(
+      state, code_object, func_name, block_size, grid_size, kernargs, size));
+}

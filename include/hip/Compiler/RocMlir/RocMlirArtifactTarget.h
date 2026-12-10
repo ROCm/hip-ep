@@ -51,18 +51,20 @@ RocMlirSettings
 resolveRocMlirSettings(const std::optional<std::string> &rocmlirOption,
                        const std::optional<std::string> &autotuneOption);
 
-/// What CompilerDriver embeds rocMLIR code objects for under \p settings, or
-/// "" when the rocMLIR path is off (settings.enabled false, or a build
-/// without ENABLE_ROCMLIRTRITON).
+/// What CompilerDriver embeds rocMLIR and Winograd code objects for under
+/// \p settings, or "" when it embeds none (the rocMLIR path off, or a build
+/// without ENABLE_ROCMLIRTRITON, and HIPDNN_EP_WINOGRAD off).
 ///
-/// The string is the GPU arch, plus `+autotune=<space>` when benchmarking is
-/// on. There is no `+lut=` suffix, whether or not the shipped problem-cache
-/// LUT was consulted. The model cache / EPContext identity is derived
-/// from the graph alone, so an artifact that carries an arch-specific HSACO
-/// could otherwise be reused on a different GPU, or after the rocMLIR switch
-/// or the autotune space changes. The level-1 pass records this value and the
-/// custom op refuses a mismatch; both resolve \p settings from their session's
-/// provider options.
+/// The rocMLIR part is the GPU arch, plus `+autotune=<space>` when
+/// benchmarking is on. There is no `+lut=` suffix, whether or not the shipped
+/// problem-cache LUT was consulted. HIPDNN_EP_WINOGRAD appends
+/// `+winograd=<gfx>+cu=<n>` (resolveWinogradDeviceTarget), the GPU the
+/// AMDMLSS kernels are linked and sized for. The model cache / EPContext
+/// identity is derived from the graph alone, so an artifact that carries an
+/// arch-specific code object could otherwise be reused on a different GPU, or
+/// after the rocMLIR or Winograd switch or the autotune space changes. The
+/// level-1 pass records this value and the custom op refuses a mismatch; both
+/// resolve \p settings from their session's provider options.
 std::string rocMlirArtifactTarget(const RocMlirSettings &settings);
 
 /// rocMlirArtifactTarget() with the compute-unit count taken from \p numCU

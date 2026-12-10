@@ -487,10 +487,26 @@ void mlir::hip::buildOnnxToHipPipelineHead(OpPassManager &pm,
                          ::hip::compiler::PipelineSlot::AfterConvertOnnxToHip);
 }
 
+// AMDMLSS Winograd kernels for 3x3 convolutions, when requested. Between the
+// head and the tail: the head has folded BatchNorm into the convolutions'
+// weights and bias, and the tail's fusions and bufferization then see the
+// hip.winograd_conv like any other DPS op.
+static void
+addWinogradPass(OpPassManager &pm,
+                const mlir::hip::OnnxToHipPipelineOptions &options) {
+  if (!options.winograd)
+    return;
+  mlir::hip::ConvertConvToWinogradPassOptions winogradOptions;
+  winogradOptions.arch = options.winogradArch;
+  pm.addNestedPass<func::FuncOp>(
+      mlir::hip::createConvertConvToWinogradPass(winogradOptions));
+}
+
 void mlir::hip::buildOnnxToHipPipeline(OpPassManager &pm,
                                        const OnnxToHipPipelineOptions &options,
                                        morphizen::FileSystem *fs) {
   buildOnnxToHipPipelineHead(pm);
+  addWinogradPass(pm, options);
   buildOnnxToHipPipelineTail(pm, options, fs);
 }
 
@@ -500,6 +516,7 @@ void mlir::hip::buildOnnxToHipPipeline(OpPassManager &pm,
                                        hipdnnHandle_t handle,
                                        CompiledGraphMap output_graphs) {
   buildOnnxToHipPipelineHead(pm, handle, std::move(output_graphs));
+  addWinogradPass(pm, options);
   buildOnnxToHipPipelineTail(pm, options, fs);
 }
 

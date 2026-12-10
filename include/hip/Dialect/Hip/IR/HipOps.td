@@ -684,6 +684,63 @@ def Hip_RocMlirOp : Hip_DpsOp_AutoReify<"rocmlir", [AttrSizedOperandSegments]> {
   let hasVerifier = 1;
 }
 
+def Hip_WinogradConvOp : Hip_DpsOp_AutoReifyInfer<"winograd_conv"> {
+  let summary = "2D convolution on a pre-selected Winograd code object";
+  let description = [{
+    Runs one forward NCHW convolution through a Winograd kernel that
+    `hip-convert-conv-to-winograd` selected at compile time. The op carries
+    everything the launch needs, so the lowering interprets no convolution
+    attribute:
+
+    - `code_object`: the loadable (ET_DYN) HSA code object of the kernel.
+    - `kernel_name`: the kernel symbol in `code_object`.
+    - `grid_size`, `block_size`: the 1-D launch geometry, in blocks and in
+      threads per block.
+    - `kernargs`: the kernel argument buffer with every immediate in place
+      and each pointer slot zero.
+    - `pointer_offsets`: the byte offset in `kernargs` of the pointer of each
+      operand after `ctx`, in operand order: input, weights, bias (when
+      present), then output.
+
+    The kernel reads dense NCHW input, KCRS weights and a dense output, so
+    every operand must be contiguous from its first element.
+
+    Example:
+    ```mlir
+    %y = hip.winograd_conv(%ctx) ins(%x, %w, %b :
+                                     tensor<1x64x56x56xf32>,
+                                     tensor<64x64x3x3xf32>, tensor<64xf32>)
+                                 outs(%o : tensor<1x64x56x56xf32>)
+         {code_object = "...", kernel_name = "main", grid_size = 20 : i64,
+          block_size = 256 : i64, kernargs = array<i8: ...>,
+          pointer_offsets = array<i64: 32, 40, 88, 48>}
+         : tensor<1x64x56x56xf32>
+    ```
+  }];
+
+  let arguments = (ins
+    Hip_ContextType:$ctx,
+    Hip_TensorOrMemRef:$input,
+    Hip_TensorOrMemRef:$weights,
+    Optional<Hip_TensorOrMemRef>:$bias,
+    Hip_TensorOrMemRef:$output,
+    StrAttr:$code_object,
+    StrAttr:$kernel_name,
+    I64Attr:$grid_size,
+    I64Attr:$block_size,
+    DenseI8ArrayAttr:$kernargs,
+    DenseI64ArrayAttr:$pointer_offsets
+  );
+
+  let assemblyFormat = [{
+    `(` $ctx `)` `ins` `(` $input `,` $weights (`,` $bias^)? `:`
+    type($input) `,` type($weights) (`,` type($bias)^)? `)`
+    `outs` `(` $output `:` type($output) `)`
+    attr-dict (`:` type($result_tensors)^ )?
+  }];
+  let hasVerifier = 1;
+}
+
 // ===== MIOpen DNN Operations =================================================
 
 def Hip_ConvOp : Hip_DpsOp_AutoReifyInfer<
