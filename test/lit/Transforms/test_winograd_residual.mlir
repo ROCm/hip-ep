@@ -21,6 +21,8 @@
 // 9. two_convs       - add(conv, conv): exactly one takes the add
 // 10. view_residual  - a transposed residual stays an add
 // 11. scale_not_splat - a per-channel scale stops the chain
+// 12. sliced_group   - a conv read only through slices stays a hip.conv
+// 13. sliced_group_relu - also through a shared pointwise op
 // The second RUN line turns the residual fusion off.
 // ============================================================================
 
@@ -277,4 +279,44 @@ func.func @scale_not_splat(%ctx: !hip.context, %x: tensor<1x64x32x32xf16>, %r: t
   %ey = tensor.empty() : tensor<1x64x32x32xf16>
   %y = hip.add(%ctx) ins(%m, %r : tensor<1x64x32x32xf16>, tensor<1x64x32x32xf16>) outs(%ey : tensor<1x64x32x32xf16>) -> tensor<1x64x32x32xf16>
   return %y : tensor<1x64x32x32xf16>
+}
+
+// -----
+
+// A conv whose every reader slices it is a merged sibling group: rocMLIR.
+// CHECK-LABEL: func.func @sliced_group
+// CHECK-NOT: hip.winograd_conv
+// CHECK: hip.conv
+func.func @sliced_group(%ctx: !hip.context, %x: tensor<1x64x32x32xf16>, %r: tensor<1x64x32x32xf16>)
+    -> tensor<1x32x32x32xf16> {
+  %wc = hip.constant {value = dense<0.5> : tensor<64x64x3x3xf16>} : tensor<64x64x3x3xf16>
+  %bc = hip.constant {value = dense<1.0> : tensor<64xf16>} : tensor<64xf16>
+  %i0 = tensor.empty() : tensor<1x64x32x32xf16>
+  %c = hip.conv(%ctx) ins(%x, %wc, %bc : tensor<1x64x32x32xf16>, tensor<64x64x3x3xf16>, tensor<64xf16>) outs(%i0 : tensor<1x64x32x32xf16>)
+      {kernel_shape = [3, 3], strides = [1, 1], pads = [1, 1, 1, 1],
+       dilations = [1, 1], group = 1 : i64} : tensor<1x64x32x32xf16>
+  %y = tensor.extract_slice %c[0, 0, 0, 0] [1, 32, 32, 32] [1, 1, 1, 1] : tensor<1x64x32x32xf16> to tensor<1x32x32x32xf16>
+  return %y : tensor<1x32x32x32xf16>
+}
+
+// -----
+
+// The merge applies the members' shared Relu to the merged result before the
+// slices: still a merged group.
+// CHECK-LABEL: func.func @sliced_group_relu
+// CHECK-NOT: hip.winograd_conv
+// CHECK: hip.conv
+func.func @sliced_group_relu(%ctx: !hip.context, %x: tensor<1x64x32x32xf16>)
+    -> tensor<1x32x32x32xf16> {
+  %wc = hip.constant {value = dense<0.5> : tensor<64x64x3x3xf16>} : tensor<64x64x3x3xf16>
+  %bc = hip.constant {value = dense<1.0> : tensor<64xf16>} : tensor<64xf16>
+  %i0 = tensor.empty() : tensor<1x64x32x32xf16>
+  %c = hip.conv(%ctx) ins(%x, %wc, %bc : tensor<1x64x32x32xf16>, tensor<64x64x3x3xf16>, tensor<64xf16>) outs(%i0 : tensor<1x64x32x32xf16>)
+      {kernel_shape = [3, 3], strides = [1, 1], pads = [1, 1, 1, 1],
+       dilations = [1, 1], group = 1 : i64} : tensor<1x64x32x32xf16>
+  %z = hip.constant {value = dense<0.0> : tensor<1xf16>} : tensor<1xf16>
+  %e = tensor.empty() : tensor<1x64x32x32xf16>
+  %a = hip.max(%ctx) ins(%c, %z : tensor<1x64x32x32xf16>, tensor<1xf16>) outs(%e : tensor<1x64x32x32xf16>) : tensor<1x64x32x32xf16>
+  %y = tensor.extract_slice %a[0, 0, 0, 0] [1, 32, 32, 32] [1, 1, 1, 1] : tensor<1x64x32x32xf16> to tensor<1x32x32x32xf16>
+  return %y : tensor<1x32x32x32xf16>
 }

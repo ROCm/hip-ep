@@ -354,6 +354,24 @@ bool hasResidualInstance(const WinogradKernelDigits &k) {
           (k.waves == 8 && k.foldAtEnd != k.fullTransform));
 }
 
+// A conv whose result, after the pointwise ops that read it alone, is read
+// only through slices is a merged sibling group (hip-merge-sibling-matmuls
+// applies the members' shared leading pointwise ops to the merged result,
+// then slices it): the rocMLIR kernel reads those slices in place, and the
+// group is wide only in K, so it stays on rocMLIR.
+bool isSlicedGroup(ConvOp conv) {
+  Value result = conv->getResult(0);
+  while (Operation *user = soleReader(result)) {
+    if (user->getNumOperands() == 0 || isa<tensor::ExtractSliceOp>(user))
+      break;
+    result = user->getResult(0);
+  }
+  return !result.use_empty() &&
+         llvm::all_of(result.getUsers(), [](Operation *user) {
+           return isa<tensor::ExtractSliceOp>(user);
+         });
+}
+
 struct WinogradConvPass : public impl::WinogradConvPassBase<WinogradConvPass> {
   using impl::WinogradConvPassBase<WinogradConvPass>::WinogradConvPassBase;
 
@@ -367,7 +385,7 @@ struct WinogradConvPass : public impl::WinogradConvPassBase<WinogradConvPass> {
         findWarpCoordinateConvs(getOperation());
     SmallVector<std::pair<ConvOp, ShapeDecision>> convs;
     getOperation().walk([&](ConvOp op) {
-      if (warpConvs.contains(op))
+      if (warpConvs.contains(op) || isSlicedGroup(op))
         return;
       if (std::optional<ShapeDecision> d = isEligible(op, rows, specialize))
         convs.emplace_back(op, *d);

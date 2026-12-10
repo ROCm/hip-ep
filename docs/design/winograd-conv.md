@@ -136,6 +136,10 @@ residual needs no guard bytes, and a contiguous view of it (a packed concat
 slot) is passed as pointer + offset without a copy. The output never shares
 the residual's buffer.
 
+A conv whose every reader is a `tensor.extract_slice` (a sibling group merged
+by `hip-merge-sibling-matmuls`) stays on rocMLIR, which reads the slices in
+place.
+
 ## Guard bytes
 
 The kernel loads each input row of a 2x2 output tile with one 4-wide vector

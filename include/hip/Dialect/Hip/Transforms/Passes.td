@@ -463,6 +463,8 @@ def WinogradConvPass : Pass<"hip-winograd-conv", "mlir::func::FuncOp"> {
     and W, K and C multiples of 16) and `r` has the result's type: `r` becomes
     the op's `residual`, the constant its `post_scale` and the last activation
     its `post_activation`. Every value in the chain must have one reader.
+    A conv whose every reader is a `tensor.extract_slice` (a merged sibling
+    group) stays on rocMLIR.
 
     With `table=<name>` the shape decision comes from that built-in per-arch
     table (WinogradTable.h): a row compiled as a shape-specialized kernel
