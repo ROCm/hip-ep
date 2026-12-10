@@ -220,11 +220,14 @@ channel counts. A table row's `CFG` (or `SPEC`) overrides the rule's choice.
 When rocMLIR autotuning is on (the default; `HIP_ROCMLIR_SKIP_BENCHMARKING`
 turns it off) the convs that no table row covers are timed at compile time:
 for each distinct shape and bias, `assignWinogradConfigs` loads the arch's
-kernel library (next to the EP; Linux only for now), builds both filter
-stores from a constant filter, and times the rule's pick, `4,1,1,1,0`,
-`8,1,1,0,1` and `8,1,1,1,0` (shape-class instances where the shape allows)
-with HIP events. The fastest replaces the rule's pick only when it is more
-than 3% faster. The pick is part of the compiled artifact, so a reload does
+kernel library (`custom_kernels_<arch>.dll` or `libcustom_kernels_<arch>.so`
+next to the EP, as the runtime finds it), builds both filter stores from a
+constant filter, and times the rule's pick, `4,1,1,1,0`, `8,1,1,0,1` and
+`8,1,1,1,0` (shape-class instances where the shape allows) with HIP events:
+three warm-up launches each, then seven interleaved rounds of three launches
+per candidate, so other work on a shared GPU slows every candidate alike, and
+the median per candidate. The fastest replaces the rule's pick only when it is
+more than 3% faster. The pick is part of the compiled artifact, so a reload does
 not time again. `HIPDNN_EP_WINOGRAD_TUNE=0` keeps the rule's pick.
 `HIPDNN_EP_WINOGRAD_CONFIG="waves,out_blocks,channel_split,
 fold_at_end,full_transform"` forces one runtime-shape instance for every

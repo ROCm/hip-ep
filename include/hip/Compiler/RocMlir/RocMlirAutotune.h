@@ -239,13 +239,27 @@ using HostLaunch =
 
 // Times host-launched kernels on the device. Allocates one device buffer per
 // `bytes` entry, with `guard` readable bytes before and after each, filled
-// with fp16 0.0625 (0x2C00); runs `setup` once, then each of `launches`
-// (warmup, then several bundles), and returns each launch's interquartile
-// mean ms, nullopt where it failed. All nullopt without a usable device.
+// with fp16 0.0625 (0x2C00); runs `setup` once, warms each of `launches` up,
+// then times them in interleaved rounds (one bundle of launches per launch
+// per round, so a burst of other work on a shared GPU hits every launch
+// alike), and returns each launch's median ms per launch, nullopt where it
+// failed. All nullopt without a usable device.
 std::vector<std::optional<double>>
 benchmarkHostLaunches(llvm::ArrayRef<size_t> bytes, size_t guard,
                       const HostLaunch &setup,
                       llvm::ArrayRef<HostLaunch> launches);
+
+// Opens the first of `names` (file names such as custom_kernels_<arch>.dll)
+// that loads from the directory of the module that holds this code -- the EP
+// library, which the custom kernel libraries install next to, as the runtime
+// resolves them -- reusing an already-loaded copy. LoadLibraryExW with a
+// wide-char path on Windows, dlopen elsewhere. The library stays loaded; null
+// when none loads or without a HIP runtime to time with.
+void *openLibraryNextToModule(llvm::ArrayRef<std::string> names);
+
+// The address of `symbol` in a library from openLibraryNextToModule; null
+// when it has none.
+void *librarySymbol(void *library, const char *symbol);
 
 } // namespace hip
 } // namespace mlir

@@ -58,6 +58,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <filesystem>
 #include <functional>
 #include <limits>
 #include <memory>
@@ -181,6 +182,19 @@ extern "C" __declspec(dllimport) void *__stdcall LoadLibraryExA(const char *,
                                                                 unsigned long);
 extern "C" __declspec(dllimport) void *__stdcall GetProcAddress(void *,
                                                                 const char *);
+extern "C" __declspec(dllimport) int __stdcall GetModuleHandleExW(
+    unsigned long, const wchar_t *, void **);
+extern "C" __declspec(dllimport) unsigned long __stdcall GetModuleFileNameW(
+    void *, wchar_t *, unsigned long);
+extern "C" __declspec(dllimport) void *__stdcall GetModuleHandleW(
+    const wchar_t *);
+extern "C" __declspec(dllimport) void *__stdcall LoadLibraryExW(const wchar_t *,
+                                                                void *,
+                                                                unsigned long);
+#define HIPDNN_MODULE_FROM_ADDRESS 0x00000004
+#define HIPDNN_MODULE_UNCHANGED_REFCOUNT 0x00000002
+// The loaded DLL's own directory first for its dependencies.
+#define HIPDNN_LOADER_SEARCH_DLL_LOAD_DIR 0x00000100
 // From libloaderapi.h. System32 plus the application/AddDllDirectory set;
 // notably excludes the working directory and PATH, which users can write to.
 #define HIPDNN_LOADER_SEARCH_SYSTEM32 0x00000800
@@ -1451,6 +1465,69 @@ void RocMlirAutotuner::installInto(RocMlirEmbedOptions &opts) {
   opts.finishCompiles = state->finishFn;
 }
 
+void *openLibraryNextToModule(llvm::ArrayRef<std::string> names) {
+  // The directory of the module that holds this function, as the runtime's
+  // LlvmIrJit finds custom_kernels_<arch> (thisModuleDirectory), but as a
+  // wide-char path on Windows so a non-ASCII install directory works.
+#ifdef _WIN32
+  void *self = nullptr;
+  if (!GetModuleHandleExW(
+          HIPDNN_MODULE_FROM_ADDRESS | HIPDNN_MODULE_UNCHANGED_REFCOUNT,
+          reinterpret_cast<const wchar_t *>(&openLibraryNextToModule), &self))
+    return nullptr;
+  std::wstring file(260, L'\0');
+  for (;;) {
+    const unsigned long n = GetModuleFileNameW(
+        self, file.data(), static_cast<unsigned long>(file.size()));
+    if (n == 0)
+      return nullptr;
+    if (n < file.size()) {
+      file.resize(n);
+      break;
+    }
+    if (file.size() >= 32768) // the longest path Windows has
+      return nullptr;
+    file.resize(file.size() * 2);
+  }
+#else
+  Dl_info info{};
+  if (!dladdr(reinterpret_cast<void *>(&openLibraryNextToModule), &info) ||
+      !info.dli_fname)
+    return nullptr;
+  const std::string file = info.dli_fname;
+#endif
+  const std::filesystem::path dir = std::filesystem::path(file).parent_path();
+  for (const std::string &name : names) {
+    const std::filesystem::path path = dir / name;
+#ifdef _WIN32
+    if (void *mod = GetModuleHandleW(path.c_str()))
+      return mod;
+    // An absolute path; its dependencies (amdhip64) come from its own
+    // directory and the default set, not the working directory or PATH.
+    if (void *mod = LoadLibraryExW(path.c_str(), nullptr,
+                                   HIPDNN_LOADER_SEARCH_DLL_LOAD_DIR |
+                                       HIPDNN_LOADER_SEARCH_DEFAULT_DIRS))
+      return mod;
+#else
+    if (void *mod = dlopen(path.c_str(), RTLD_LAZY | RTLD_NOLOAD))
+      return mod;
+    if (void *mod = dlopen(path.c_str(), RTLD_LAZY))
+      return mod;
+#endif
+  }
+  return nullptr;
+}
+
+void *librarySymbol(void *library, const char *symbol) {
+  if (!library)
+    return nullptr;
+#ifdef _WIN32
+  return GetProcAddress(library, symbol);
+#else
+  return dlsym(library, symbol);
+#endif
+}
+
 std::vector<std::optional<double>>
 benchmarkHostLaunches(llvm::ArrayRef<size_t> bytes, size_t guard,
                       const HostLaunch &setup,
@@ -1481,39 +1558,58 @@ benchmarkHostLaunches(llvm::ArrayRef<size_t> bytes, size_t guard,
   }
   if (!setup(stream, buffers) || fns.hipStreamSynchronize(stream) != hipSuccess)
     return out;
-  constexpr unsigned kWarmup = 2, kBundle = 3, kRuns = 6;
-  for (size_t c = 0; c < launches.size(); ++c) {
-    bool ok = true;
-    for (unsigned i = 0; ok && i < kWarmup; ++i)
-      ok = launches[c](stream, buffers);
-    ok = ok && fns.hipStreamSynchronize(stream) == hipSuccess;
-    std::vector<double> samples;
-    hipEvent_t start = nullptr, stop = nullptr;
-    ok = ok && fns.hipEventCreate(&start) == hipSuccess &&
-         fns.hipEventCreate(&stop) == hipSuccess;
-    for (unsigned r = 0; ok && r < kRuns; ++r) {
-      ok = fns.hipEventRecord(start, stream) == hipSuccess;
-      for (unsigned j = 0; ok && j < kBundle; ++j)
-        ok = launches[c](stream, buffers);
-      ok = ok && fns.hipEventRecord(stop, stream) == hipSuccess &&
-           fns.hipStreamSynchronize(stream) == hipSuccess;
-      float ms = 0.0f;
-      ok = ok && fns.hipEventElapsedTime(&ms, start, stop) == hipSuccess;
-      if (ok)
-        samples.push_back(static_cast<double>(ms) / kBundle);
-    }
+  // Warm-up, then interleaved rounds: each round times one bundle of every
+  // candidate in turn, so load from other processes on a shared GPU (a busy
+  // client machine) lands on all of them rather than on whichever ran
+  // during it, and the median drops the rounds it disturbed.
+  constexpr unsigned kWarmup = 3, kBundle = 3, kRounds = 7;
+  const size_t count = launches.size();
+  std::vector<bool> ok(count, true);
+  for (size_t c = 0; c < count; ++c) {
+    for (unsigned i = 0; ok[c] && i < kWarmup; ++i)
+      ok[c] = launches[c](stream, buffers);
+    ok[c] = ok[c] && fns.hipStreamSynchronize(stream) == hipSuccess;
+    // A failed candidate must not leave its error for the next one.
+    if (!ok[c])
+      (void)fns.hipGetLastError();
+  }
+  hipEvent_t start = nullptr, stop = nullptr;
+  llvm::scope_exit events([&] {
     if (start)
       (void)fns.hipEventDestroy(start);
     if (stop)
       (void)fns.hipEventDestroy(stop);
-    // A failed candidate must not leave its error for the next one.
-    (void)fns.hipGetLastError();
-    if (!ok || samples.empty())
+  });
+  if (fns.hipEventCreate(&start) != hipSuccess ||
+      fns.hipEventCreate(&stop) != hipSuccess)
+    return out;
+  std::vector<std::vector<double>> samples(count);
+  for (unsigned r = 0; r < kRounds; ++r) {
+    for (size_t c = 0; c < count; ++c) {
+      if (!ok[c])
+        continue;
+      bool good = fns.hipEventRecord(start, stream) == hipSuccess;
+      for (unsigned j = 0; good && j < kBundle; ++j)
+        good = launches[c](stream, buffers);
+      good = good && fns.hipEventRecord(stop, stream) == hipSuccess &&
+             fns.hipStreamSynchronize(stream) == hipSuccess;
+      float ms = 0.0f;
+      good = good && fns.hipEventElapsedTime(&ms, start, stop) == hipSuccess;
+      if (good) {
+        samples[c].push_back(static_cast<double>(ms) / kBundle);
+      } else {
+        ok[c] = false;
+        (void)fns.hipGetLastError();
+      }
+    }
+  }
+  for (size_t c = 0; c < count; ++c) {
+    std::vector<double> &s = samples[c];
+    if (!ok[c] || s.empty())
       continue;
-    std::sort(samples.begin(), samples.end());
-    const size_t trim = samples.size() / 4;
-    auto first = samples.begin() + trim, last = samples.end() - trim;
-    out[c] = std::accumulate(first, last, 0.0) / std::distance(first, last);
+    std::sort(s.begin(), s.end());
+    const size_t mid = s.size() / 2;
+    out[c] = s.size() % 2 ? s[mid] : 0.5 * (s[mid - 1] + s[mid]);
   }
   return out;
 }
@@ -1525,6 +1621,10 @@ benchmarkHostLaunches(llvm::ArrayRef<size_t>, size_t, const HostLaunch &,
                       llvm::ArrayRef<HostLaunch> launches) {
   return std::vector<std::optional<double>>(launches.size());
 }
+
+void *openLibraryNextToModule(llvm::ArrayRef<std::string>) { return nullptr; }
+
+void *librarySymbol(void *, const char *) { return nullptr; }
 
 struct RocMlirAutotuner::Impl {
   AutotunePhaseTimes times;

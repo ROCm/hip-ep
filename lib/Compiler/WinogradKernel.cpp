@@ -25,10 +25,6 @@
 #include <llvm/Support/FormatVariadic.h>
 #include <mlir/IR/BuiltinAttributes.h>
 
-#if !defined(_WIN32)
-#include <dlfcn.h>
-#endif
-
 #include <algorithm>
 #include <mutex>
 #include <optional>
@@ -110,7 +106,7 @@ WinogradConfig makeConfig(int64_t waves, int64_t outBlocks, bool foldAtEnd,
 
 // The custom kernel library's Winograd entry points, resolved from the
 // library the EP loads (next to this module: custom_kernels_<arch>, else its
-// generic family's). Only on Linux for now; elsewhere nothing is timed.
+// generic family's), on Windows and Linux alike.
 using ConvFn = int (*)(void *, const void *, const void *, const void *, void *,
                        int64_t, int64_t, int64_t, int64_t, int64_t, int, int,
                        int, int, int, int, float, int);
@@ -128,36 +124,28 @@ const KernelLib &kernelLib(llvm::StringRef arch) {
   auto [it, inserted] = libs.try_emplace(arch);
   if (!inserted)
     return it->second;
-#if !defined(_WIN32)
-  Dl_info info{};
-  if (!dladdr(reinterpret_cast<void *>(&winogradKernelSupportsArch), &info) ||
-      !info.dli_fname)
-    return it->second;
-  llvm::StringRef self(info.dli_fname);
-  const std::string dir = self.rsplit('/').first.str();
-  llvm::SmallVector<std::string, 2> names = {arch.str()};
+  // The names the runtime loads (LlvmIrJit): the arch's library, else its
+  // generic family's.
+  llvm::SmallVector<std::string, 2> archs = {arch.str()};
   if (arch.starts_with("gfx11"))
-    names.push_back("gfx11-generic");
+    archs.push_back("gfx11-generic");
   else if (arch.starts_with("gfx12"))
-    names.push_back("gfx12-generic");
-  for (const std::string &name : names) {
-    const std::string path = dir + "/libcustom_kernels_" + name + ".so";
-    void *handle = dlopen(path.c_str(), RTLD_LAZY | RTLD_NOLOAD);
-    if (!handle)
-      handle = dlopen(path.c_str(), RTLD_LAZY);
-    if (!handle)
-      continue;
-    it->second.conv =
-        reinterpret_cast<ConvFn>(dlsym(handle, "hip_winograd_f23_conv_f16"));
+    archs.push_back("gfx12-generic");
+  for (const std::string &name : archs) {
+#ifdef _WIN32
+    void *handle = openLibraryNextToModule({"custom_kernels_" + name + ".dll"});
+#else
+    void *handle =
+        openLibraryNextToModule({"libcustom_kernels_" + name + ".so"});
+#endif
+    it->second.conv = reinterpret_cast<ConvFn>(
+        librarySymbol(handle, "hip_winograd_f23_conv_f16"));
     it->second.transform = reinterpret_cast<TransformFn>(
-        dlsym(handle, "hip_winograd_f23_weight_transform_f16"));
+        librarySymbol(handle, "hip_winograd_f23_weight_transform_f16"));
     if (it->second.conv && it->second.transform)
       break;
     it->second = KernelLib();
   }
-#else
-  (void)arch;
-#endif
   return it->second;
 }
 

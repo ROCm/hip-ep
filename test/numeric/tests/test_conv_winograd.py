@@ -524,3 +524,37 @@ class TestConvWinogradShapeClass:
             np.asarray(cls_out[0]).view(np.uint16),
             np.asarray(gen_out[0]).view(np.uint16),
         ), "shape-class and general instances differ"
+
+
+def _config_text(config):
+    """A config as "nw=4 kw=1 sk=1 fe=1 ft=0" -> "4,1,1,1,0" (HIPDNN_EP_WINOGRAD_CONFIG)."""
+    return ",".join(item.partition("=")[2] for item in config.split())
+
+
+@pytest.mark.skipif(
+    os.environ.get("HIP_ROCMLIR_SKIP_BENCHMARKING") not in (None, "", "0"),
+    reason="compile-time tuning runs only with rocMLIR autotuning on",
+)
+class TestConvWinogradTune:
+    """With rocMLIR autotuning on (the default), a conv no table row covers is
+    timed at compile time (assignWinogradConfigs, on Windows and Linux): the
+    pick is the rule's (HIPDNN_EP_WINOGRAD_TUNE=0) or one of the timed
+    runtime-shape configurations, and the result matches."""
+
+    def test_tuned_pick(self, model_runner, monkeypatch, tmp_path):
+        c, k, h, w = 32, 48, 20, 24
+        model = _make_class_model(c, k, h, w, "relu")
+        x = np.random.default_rng(101).uniform(-1.0, 1.0, [1, c, h, w])
+        x = x.astype(np.float16)
+        monkeypatch.setenv("HIPDNN_EP_WINOGRAD_TUNE", "0")
+        _, _, rule = _run_expecting_one_winograd(
+            model_runner, monkeypatch, tmp_path, model, x
+        )
+        monkeypatch.delenv("HIPDNN_EP_WINOGRAD_TUNE")
+        actual, expected, tuned = _run_expecting_one_winograd(
+            model_runner, monkeypatch, tmp_path, model, x
+        )
+        allowed = {_config_text(rule), *_CLASS_INSTANCES}
+        assert _config_text(tuned) in allowed, (tuned, rule)
+        compare_outputs(actual, expected, atol=2e-2, rtol=2e-2, cos_threshold=0.999)
+        _check_corner_tiles(actual[0], expected[0], 1, h, w)
