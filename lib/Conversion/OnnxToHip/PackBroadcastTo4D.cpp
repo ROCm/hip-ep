@@ -276,6 +276,11 @@ struct PackBroadcastPattern : public RewritePattern {
       anyTrailingPresent = true;
     }
 
+    // Clip-6 carries its bounds as `min` / `max` attributes, which
+    // addAttributes below copies onto the packed op.
+    if (op->hasAttr("min") || op->hasAttr("max"))
+      anyTrailingPresent = true;
+
     // An op whose optional operands are all absent is an identity: onnx.Clip
     // with neither bound does nothing, so packing it would churn reshapes and
     // inflate the statistic for no gain.

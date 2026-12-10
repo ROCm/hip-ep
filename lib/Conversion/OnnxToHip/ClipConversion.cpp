@@ -8,6 +8,11 @@
 // operands `min` and `max`. When either is absent the spec defaults it to
 // `numeric_limits::lowest()` / `numeric_limits::max()` of the element type.
 //
+// Clip-6 (opsets 6..10) has a single operand and carries the bounds as float
+// attributes `min` / `max` instead; the importer keeps them on the op. A bound
+// missing as an operand is taken from its attribute as a 0-D `onnx.Constant`,
+// so both spellings lower the same way.
+//
 // Decompose:
 //   clip(x, lo, hi) == min(max(x, lo), hi)
 // We emit the HIP-dialect ops directly (hip.max then hip.min) rather than
@@ -45,6 +50,26 @@ static bool isNoValue(mlir::Value v) {
   if (mlir::Operation *def = v.getDefiningOp())
     return def->getName().getStringRef() == "onnx.NoValue";
   return false;
+}
+
+/// Clip-6 bound: the float attribute `name` as a 0-D `onnx.Constant` of the
+/// input's float element type, or null when the attribute is absent.
+static mlir::Value boundFromAttr(mlir::PatternRewriter &rewriter,
+                                 mlir::Operation *op, llvm::StringRef name,
+                                 mlir::Type elemType) {
+  auto attr = op->getAttrOfType<mlir::FloatAttr>(name);
+  auto fpType = mlir::dyn_cast<mlir::FloatType>(elemType);
+  if (!attr || !fpType)
+    return nullptr;
+  llvm::APFloat value = attr.getValue();
+  bool losesInfo = false;
+  value.convert(fpType.getFloatSemantics(), llvm::APFloat::rmNearestTiesToEven,
+                &losesInfo);
+  auto scalarType = mlir::RankedTensorType::get({}, fpType);
+  mlir::OperationState state(op->getLoc(), "onnx.Constant");
+  state.addTypes(scalarType);
+  state.addAttribute("value", mlir::DenseElementsAttr::get(scalarType, value));
+  return rewriter.create(state)->getResult(0);
 }
 
 struct ClipToHipMinMax : public mlir::RewritePattern {
@@ -92,6 +117,12 @@ struct ClipToHipMinMax : public mlir::RewritePattern {
       rewriter.replaceOp(op, value);
       return mlir::success();
     };
+
+    mlir::Type elemType = resultType.getElementType();
+    if (!loV)
+      loV = boundFromAttr(rewriter, op, "min", elemType);
+    if (!hiV)
+      hiV = boundFromAttr(rewriter, op, "max", elemType);
 
     // Both bounds missing: pure identity.
     if (!loV && !hiV)
