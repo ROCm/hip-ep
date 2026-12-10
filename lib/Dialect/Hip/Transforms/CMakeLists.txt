@@ -38,6 +38,7 @@ add_library(HipDialectTransforms STATIC
   AddHipContextArg.cpp
   AssignOpStateSlots.cpp
   BufferUtils.cpp
+  ConvertConvToWinograd.cpp
   DecomposeConvTranspose.cpp
   DecomposeMatMulNBits.cpp
   ExternalizeConstants.cpp
@@ -133,4 +134,13 @@ target_link_libraries(HipDialectTransforms PUBLIC
 # The ggml-to-hip pipeline (HIPDNN_EP_BUILD_GGML).
 if(HIPDNN_EP_BUILD_GGML)
   target_link_libraries(HipDialectTransforms PUBLIC GgmlToHip)
+endif()
+
+# hip-convert-conv-to-winograd selects its kernels through AMDMLSS, and reads
+# each code object's ELF header to check its processor.
+if(HIPDNN_EP_ENABLE_AMDMLSS)
+  target_compile_definitions(HipDialectTransforms PRIVATE
+    HIPDNN_EP_ENABLE_AMDMLSS)
+  target_link_libraries(HipDialectTransforms PRIVATE amdmlss::amdmlss
+    LLVMObject)
 endif()

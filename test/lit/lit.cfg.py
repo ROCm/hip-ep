@@ -101,6 +101,11 @@ config.substitutions.append(("%python", sys.executable))
 if getattr(config, "hip_static_plugins", False):
     config.available_features.add("hip_static_plugins")
 
+# hip-convert-conv-to-winograd selects kernels through AMDMLSS, which only a
+# HIPDNN_EP_ENABLE_AMDMLSS build links.
+if getattr(config, "hip_amdmlss", False):
+    config.available_features.add("amdmlss")
+
 # What llama.cpp's ggml path builds (HIPDNN_EP_BUILD_GGML): its tests, and the
 # tools they read the compiled code and the ggml analyses with.
 if getattr(config, "hip_ggml", False):

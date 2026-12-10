@@ -159,6 +159,54 @@ if(HIPDNN_EP_BUILD_GGML)
   add_compile_definitions(HIPDNN_EP_BUILD_GGML)
 endif()
 
+# AMDMLSS (https://github.com/amd/AMDMLSS) Winograd convolution kernels for
+# hip-convert-conv-to-winograd. The pass asks AMDMLSS for a kernel at compile
+# time, so the compiler links the AMDMLSS shared library; the generated model
+# only embeds the selected code object. Point AMDMLSS_ROOT (or
+# CMAKE_PREFIX_PATH) at an AMDMLSS install built against the same ROCm SDK.
+# See docs/design/winograd-conv.md.
+option(HIPDNN_EP_ENABLE_AMDMLSS
+  "Link AMDMLSS and enable the hip-convert-conv-to-winograd pass (HIPDNN_EP_WINOGRAD)"
+  OFF)
+if(HIPDNN_EP_ENABLE_AMDMLSS)
+  if(BUILD_MOCK_RUNTIME)
+    message(FATAL_ERROR "HIPDNN_EP_ENABLE_AMDMLSS=ON needs the real runtime "
+                        "(BUILD_MOCK_RUNTIME=OFF): AMDMLSS needs the ROCm SDK.")
+  endif()
+  set(AMDMLSS_ROOT "" CACHE PATH "AMDMLSS install prefix")
+  find_package(amdmlss CONFIG REQUIRED HINTS "${AMDMLSS_ROOT}")
+  find_package(amd_comgr CONFIG REQUIRED)
+  get_target_property(_amdmlss_library amdmlss::amdmlss LOCATION)
+  cmake_path(GET _amdmlss_library PARENT_PATH AMDMLSS_LIBRARY_DIR)
+  # libamdmlss.so needs HIP, comgr and DXC, and a Linux AMDMLSS install ships
+  # none of them: its RUNPATH is only $ORIGIN. DXC is found beside it. Every
+  # consumer links HIP and comgr from this build's ROCm SDK itself, so the
+  # loader has them before it resolves libamdmlss.so's own dependencies and the
+  # process loads one HIP runtime. --as-needed would drop them from a consumer
+  # that calls neither directly, so they are linked without it.
+  find_library(AMDMLSS_DXCOMPILER dxcompiler PATHS "${AMDMLSS_LIBRARY_DIR}"
+               NO_DEFAULT_PATH)
+  find_library(AMDMLSS_DXIL dxil PATHS "${AMDMLSS_LIBRARY_DIR}" NO_DEFAULT_PATH)
+  if(NOT AMDMLSS_DXCOMPILER OR NOT AMDMLSS_DXIL)
+    message(FATAL_ERROR "AMDMLSS: libdxcompiler and libdxil must sit beside "
+                        "${_amdmlss_library}; copy them from the AMDMLSS "
+                        "build's DXC (_deps/dxc-src/*/lib).")
+  endif()
+  get_target_property(_amdmlss_hip hip::amdhip64 LOCATION)
+  get_target_property(_amdmlss_comgr amd_comgr LOCATION)
+  # Plain paths, not the hip::amdhip64 / amd_comgr targets: a consumer that
+  # also links those targets keeps its own link items, and these stay inside
+  # the --no-as-needed group in this order.
+  set_property(TARGET amdmlss::amdmlss APPEND PROPERTY INTERFACE_LINK_LIBRARIES
+    "-Wl,--push-state,--no-as-needed" "${_amdmlss_hip}" "${_amdmlss_comgr}"
+    "-Wl,--pop-state")
+  set_property(TARGET amdmlss::amdmlss APPEND PROPERTY
+    INTERFACE_LINK_OPTIONS "LINKER:-rpath-link,${AMDMLSS_LIBRARY_DIR}")
+  install(FILES "${_amdmlss_library}" "${AMDMLSS_DXCOMPILER}" "${AMDMLSS_DXIL}"
+          DESTINATION lib)
+  message(STATUS "AMDMLSS: ${_amdmlss_library}")
+endif()
+
 option(HIPDNN_EP_LINK_HIP_HOST
        "Link hip::host into the EP DLL (enables HIP host APIs in EP code)" ON)
 option(HIPDNN_EP_LOAD_KERNEL_DLLS
