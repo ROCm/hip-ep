@@ -179,20 +179,13 @@ static mlir::Value subtractZeroPoint(mlir::PatternRewriter &rewriter,
 }
 
 /// hip.quant_matmul takes signless i8 for B. uint8 is shifted by 128 into that
-/// range and a signed int8 tensor is the same bits under a different type.
+/// range.
 static mlir::Value toSigned8(mlir::PatternRewriter &rewriter,
                              mlir::Location loc, mlir::Value context,
                              mlir::Value value) {
   auto type = mlir::cast<mlir::RankedTensorType>(value.getType());
-  mlir::Type elem = type.getElementType();
-  if (elem.isSignlessInteger(8))
+  if (type.getElementType().isSignlessInteger(8))
     return value;
-  if (elem.isSignedInteger(8)) {
-    auto dstType =
-        mlir::RankedTensorType::get(type.getShape(), rewriter.getI8Type());
-    return mlir::tensor::BitcastOp::create(rewriter, loc, dstType, value)
-        .getResult();
-  }
   mlir::Value wide = castTo(rewriter, loc, context, value,
                             rewriter.getI32Type(), /*onnxTo=*/6);
   auto offsetType = mlir::RankedTensorType::get({}, rewriter.getI32Type());
@@ -289,6 +282,11 @@ tryLowerQuantMatmul(mlir::PatternRewriter &rewriter, mlir::Operation *op,
       !resultType.hasStaticShape() || bType.getRank() != 2 ||
       !resultType.getElementType().isSignlessInteger(32))
     return mlir::failure();
+  // Retyping si8 to signless i8 needs a tensor.bitcast, which rocMLIR leaves
+  // outside the kernel and One-Shot Bufferize cannot handle.
+  if (aType.getElementType().isSignedInteger(8) ||
+      bType.getElementType().isSignedInteger(8))
+    return mlir::failure();
 
   const int64_t rank = aType.getRank();
   const int64_t k = bType.getDimSize(0);
@@ -360,9 +358,7 @@ tryLowerQuantMatmul(mlir::PatternRewriter &rewriter, mlir::Operation *op,
                                               reassoc)
             .getResult();
   }
-  // The quant op takes ui8 or signless i8 for A; a signed int8 is a bitcast.
-  if (aType.getElementType().isSignedInteger(8))
-    a = toSigned8(rewriter, loc, context, a);
+  // The quant op takes A as ui8 or i8 and rebases a ui8 A itself.
   b = toSigned8(rewriter, loc, context, b);
 
   mlir::Type i32 = rewriter.getI32Type();

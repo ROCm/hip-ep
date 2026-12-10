@@ -210,6 +210,24 @@ module {
 
 // -----
 
+// si8 operands stay on hip.matmul: retyping them to i8 would need a
+// tensor.bitcast that rocMLIR cannot bufferize.
+module {
+  func.func @main_graph(%a: tensor<4x8xsi8>, %b: tensor<8x6xsi8>)
+      -> tensor<4x6xi32> {
+    %y = "onnx.MatMulInteger"(%a, %b) : (tensor<4x8xsi8>, tensor<8x6xsi8>)
+        -> tensor<4x6xi32>
+    return %y : tensor<4x6xi32>
+  }
+}
+
+// CHECK-LABEL: func.func @main_graph
+// CHECK-NOT: tensor.bitcast
+// CHECK-NOT: hip.quant_matmul
+// CHECK: hip.matmul
+
+// -----
+
 // Outside @main_graph's entry block hip.quant_matmul has no lowering, so a
 // MatMulInteger in any other function stays on hip.matmul.
 module {

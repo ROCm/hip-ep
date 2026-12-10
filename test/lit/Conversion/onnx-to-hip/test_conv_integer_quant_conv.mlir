@@ -15,10 +15,12 @@ module {
       %xu: tensor<1x1x2x2xui8>, %wu: tensor<1x1x1x1xui8>,
       %xd: tensor<?x1x2x2xi8>, %xzp: tensor<i8>,
       %x1: tensor<1x1x4xi8>, %w1: tensor<2x1x2xi8>, %wz1: tensor<2x1x1xi8>,
-      %xm: tensor<1x1x2x2xui8>, %wm: tensor<1x1x1x1xi8>) -> (
+      %xm: tensor<1x1x2x2xui8>, %wm: tensor<1x1x1x1xi8>,
+      %xs: tensor<1x1x2x2xsi8>, %ws: tensor<1x1x1x1xsi8>,
+      %xc: tensor<1x1x1x1xi8>) -> (
         tensor<1x1x2x2xi32>, tensor<1x1x2x2xi32>, tensor<?x1x2x2xi32>,
         tensor<1x1x2x2xi32>, tensor<1x2x3xi32>, tensor<1x1x2x2xi32>,
-        tensor<1x1x2x2xsi32>) {
+        tensor<1x1x2x2xsi32>, tensor<1x1x2x2xi32>, tensor<1x1x1x1xi32>) {
     %none = "onnx.NoValue"() {value} : () -> none
     %signed = "onnx.ConvInteger"(%x, %w) {
       kernel_shape = [1, 1], strides = [1, 1], dilations = [1, 1],
@@ -50,11 +52,20 @@ module {
       kernel_shape = [1, 1], strides = [1, 1], dilations = [1, 1],
       group = 1 : i64, auto_pad = "NOTSET"
     } : (tensor<1x1x2x2xi8>, tensor<1x1x1x1xi8>) -> tensor<1x1x2x2xsi32>
+    %signed_i8 = "onnx.ConvInteger"(%xs, %ws) {
+      kernel_shape = [1, 1], strides = [1, 1], dilations = [1, 1],
+      group = 1 : i64, auto_pad = "NOTSET"
+    } : (tensor<1x1x2x2xsi8>, tensor<1x1x1x1xsi8>) -> tensor<1x1x2x2xi32>
+    // H: (1 + 2 - 1) / 3 + 1 = 1 output row, and its window is all padding.
+    %pad_only = "onnx.ConvInteger"(%xc, %w) {
+      kernel_shape = [1, 1], strides = [3, 1], dilations = [1, 1],
+      pads = [2, 0, 0, 0], group = 1 : i64, auto_pad = "NOTSET"
+    } : (tensor<1x1x1x1xi8>, tensor<1x1x1x1xi8>) -> tensor<1x1x1x1xi32>
     return %signed, %omitted, %dynamic, %with_zp, %rank3_zp, %mixed,
-           %signed_i32 :
+           %signed_i32, %signed_i8, %pad_only :
         tensor<1x1x2x2xi32>, tensor<1x1x2x2xi32>, tensor<?x1x2x2xi32>,
         tensor<1x1x2x2xi32>, tensor<1x2x3xi32>, tensor<1x1x2x2xi32>,
-        tensor<1x1x2x2xsi32>
+        tensor<1x1x2x2xsi32>, tensor<1x1x2x2xi32>, tensor<1x1x1x1xi32>
   }
 
   // CHECK-LABEL: func.func @main_graph
@@ -91,9 +102,11 @@ module {
   // CHECK-NOT: tensor.reshape {{.*}}tensor<2x1x1xi8>
 
   // Only the unsigned operand of a mixed pair gets a materialized zero point,
-  // so there are two convolutions and no third.
-  // CHECK: hip.cast
-  // CHECK: hip.quant_conv
+  // so there are two convolutions and no third. The uint8 input reaches
+  // hip.quant_conv uncast, since the op rebases it.
+  // CHECK: hip.constant {value = dense<0> : tensor<ui8>}
+  // CHECK-NOT: hip.cast
+  // CHECK: hip.quant_conv{{.*}}tensor<1x1x2x2xui8>, tensor<1x1x1x1xi8>
   // CHECK: hip.quant_conv
   // CHECK: hip.sub
   // CHECK-NOT: hip.quant_conv
@@ -104,6 +117,22 @@ module {
   // CHECK: tensor<1x1x2x2xsi32>
   // CHECK-NOT: hip.quant_conv
 
+  // si8 operands stay on hip.conv: retyping them to i8 would need a
+  // tensor.bitcast that rocMLIR cannot bufferize.
+  // CHECK-NOT: tensor.bitcast
+  // CHECK: hip.cast{{.*}}tensor<1x1x2x2xsi8>
+  // CHECK-NOT: hip.quant_conv
+  // CHECK: = hip.conv
+
+  // A window that reads only padding stays on hip.conv: the TOSA lowering
+  // would have to crop the whole input.
+  // CHECK-NOT: hip.quant_conv
+  // CHECK: hip.cast{{.*}}tensor<1x1x1x1xi8>
+  // CHECK-NOT: hip.quant_conv
+  // CHECK: = hip.conv
+  // CHECK-NOT: hip.quant_conv
+  // CHECK-LABEL: func.func @conv_integer_not_in_main
+
   func.func @conv_integer_not_in_main(
       %x: tensor<1x1x2x2xi8>, %w: tensor<1x1x1x1xi8>) -> tensor<1x1x2x2xi32> {
     %y = "onnx.ConvInteger"(%x, %w) {
@@ -113,7 +142,6 @@ module {
     return %y : tensor<1x1x2x2xi32>
   }
 
-  // CHECK-LABEL: func.func @conv_integer_not_in_main
   // CHECK: = hip.conv
   // CHECK-NOT: quant_conv
 }

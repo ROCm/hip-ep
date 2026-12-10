@@ -1,0 +1,296 @@
+#
+# Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+# Licensed under the MIT License.
+#
+
+"""Static ConvInteger and MatMulInteger on the rocMLIR quantized ops.
+
+With HIPDNN_EP_ROCMLIR=1, convert-onnx-to-hip lowers a static ConvInteger to
+hip.quant_conv and a static MatMulInteger to hip.quant_matmul, each followed by
+one correction product per zero point that is not the rebase offset. Each test
+checks the compiled IR, so a fallback to the f32/i32 hip.conv or hip.matmul
+lowering fails the test instead of hiding a wrong correction. The reference is
+ONNX Runtime's CPU EP.
+"""
+
+from __future__ import annotations
+
+import tempfile
+from pathlib import Path
+
+import numpy as np
+import pytest
+from onnx import TensorProto, helper, numpy_helper
+
+from framework.comparator import compare_outputs
+from framework.onnx_utils import make_model_from_nodes
+
+# Present only when LibHipCompiler is built with ENABLE_ROCMLIRTRITON.
+# CompilerDriver.cpp emits it from the rocMLIR arm; a build without that
+# arm ignores HIPDNN_EP_ROCMLIR and would pass on the ordinary kernels.
+_ROCMLIR_BUILD_MARKER = b"rocMLIR kernel compilation failed"
+
+
+def _dll_contains(path: Path, needle: bytes) -> bool:
+    if not path.is_file():
+        return False
+    overlap = b""
+    with path.open("rb") as handle:
+        while True:
+            chunk = handle.read(1 << 20)
+            if not chunk:
+                return False
+            if needle in overlap + chunk:
+                return True
+            overlap = chunk[1 - len(needle) :]
+
+
+def _onnx_type(array: np.ndarray) -> int:
+    return TensorProto.INT8 if array.dtype == np.int8 else TensorProto.UINT8
+
+
+def _conv_integer(
+    x, w, *, x_zp=None, w_zp=None, runtime_x_zp=False, strides, pads, group=1
+):
+    """ConvInteger with w and the zero points as initializers.
+
+    A zero point of None is omitted. With ``runtime_x_zp`` the x zero point is
+    a graph input instead, so its correction cannot fold to a constant.
+    """
+    spatial = x.ndim - 2
+    out = [x.shape[0], w.shape[0]]
+    for i in range(spatial):
+        padded = x.shape[2 + i] + pads[i] + pads[spatial + i]
+        out.append((padded - w.shape[2 + i]) // strides[i] + 1)
+    inputs = [helper.make_tensor_value_info("x", _onnx_type(x), list(x.shape))]
+    inits = [numpy_helper.from_array(w, "w")]
+    names = ["x", "w"]
+    if x_zp is not None or w_zp is not None:
+        names.append("x_zp" if x_zp is not None else "")
+        if x_zp is not None:
+            if runtime_x_zp:
+                inputs.append(helper.make_tensor_value_info("x_zp", _onnx_type(x), []))
+            else:
+                inits.append(
+                    numpy_helper.from_array(np.asarray(x_zp, dtype=x.dtype), "x_zp")
+                )
+    if w_zp is not None:
+        names.append("w_zp")
+        inits.append(numpy_helper.from_array(np.asarray(w_zp, dtype=w.dtype), "w_zp"))
+    node = helper.make_node(
+        "ConvInteger",
+        names,
+        ["y"],
+        kernel_shape=list(w.shape[2:]),
+        strides=strides,
+        pads=pads,
+        dilations=[1] * spatial,
+        group=group,
+    )
+    y_info = helper.make_tensor_value_info("y", TensorProto.INT32, out)
+    return make_model_from_nodes([node], inputs, [y_info], initializers=inits, opset=13)
+
+
+def _conv_reference_f32(x, w, x_zp, w_zp, *, strides, pads):
+    """The ConvInteger as an f32 Conv for references the CPU EP lacks.
+
+    ORT's CPU ConvInteger rejects a per-channel w_zero_point. Every partial
+    sum of these small tests stays below 2**24, so f32 is exact.
+    """
+    out_shape = [x.shape[0], w.shape[0]]
+    spatial = x.ndim - 2
+    for i in range(spatial):
+        padded = x.shape[2 + i] + pads[i] + pads[spatial + i]
+        out_shape.append((padded - w.shape[2 + i]) // strides[i] + 1)
+    w_zp = np.asarray(w_zp, dtype=np.float32).reshape(-1, *([1] * (w.ndim - 1)))
+    w_f = w.astype(np.float32) - w_zp
+    nodes = [
+        helper.make_node("Cast", ["x"], ["xf"], to=TensorProto.FLOAT),
+        helper.make_node("Sub", ["xf", "x_zp"], ["xd"]),
+        helper.make_node(
+            "Conv",
+            ["xd", "w"],
+            ["yf"],
+            kernel_shape=list(w.shape[2:]),
+            strides=strides,
+            pads=pads,
+        ),
+        helper.make_node("Cast", ["yf"], ["y"], to=TensorProto.INT32),
+    ]
+    inits = [
+        numpy_helper.from_array(np.asarray(x_zp, dtype=np.float32), "x_zp"),
+        numpy_helper.from_array(w_f, "w"),
+    ]
+    x_info = helper.make_tensor_value_info("x", _onnx_type(x), list(x.shape))
+    y_info = helper.make_tensor_value_info("y", TensorProto.INT32, out_shape)
+    return make_model_from_nodes(
+        nodes, [x_info], [y_info], initializers=inits, opset=13
+    )
+
+
+def _matmul_integer(a, b, *, a_zp=None, b_zp=None):
+    out = list(a.shape[:-1]) + [b.shape[-1]]
+    a_info = helper.make_tensor_value_info("A", _onnx_type(a), list(a.shape))
+    y_info = helper.make_tensor_value_info("Y", TensorProto.INT32, out)
+    names = ["A", "B"]
+    inits = [numpy_helper.from_array(b, "B")]
+    if a_zp is not None or b_zp is not None:
+        names.append("a_zp" if a_zp is not None else "")
+        if a_zp is not None:
+            inits.append(
+                numpy_helper.from_array(np.asarray(a_zp, dtype=a.dtype), "a_zp")
+            )
+    if b_zp is not None:
+        names.append("b_zp")
+        inits.append(numpy_helper.from_array(np.asarray(b_zp, dtype=b.dtype), "b_zp"))
+    node = helper.make_node("MatMulInteger", names, ["Y"])
+    return make_model_from_nodes(
+        [node], [a_info], [y_info], initializers=inits, opset=13
+    )
+
+
+def _random(rng, shape, dtype):
+    info = np.iinfo(dtype)
+    return rng.integers(info.min, info.max + 1, shape, dtype=dtype)
+
+
+@pytest.fixture
+def rocmlir_ir(request, monkeypatch):
+    """Force the rocMLIR pipeline and return a reader for the compiled IR."""
+    dll = request.config.getoption("--ep-dll")
+    if not dll or not _dll_contains(Path(dll), _ROCMLIR_BUILD_MARKER):
+        pytest.skip(
+            "EP was built without ENABLE_ROCMLIRTRITON; "
+            "HIPDNN_EP_ROCMLIR would not run the quantized ops"
+        )
+    monkeypatch.setenv("HIPDNN_EP_ROCMLIR", "1")
+    with tempfile.TemporaryDirectory(prefix="integer-quant-rocmlir-") as dump_dir:
+        monkeypatch.setenv("HIPDNN_EP_IR_DUMP_PATH", str(Path(dump_dir) / "ir.mlir"))
+        monkeypatch.setenv("HIPDNN_EP_IR_DUMP_AFTER_ONLY", "1")
+
+        def read() -> str:
+            dumps = sorted(Path(dump_dir).glob("*.mlir"))
+            if not dumps:
+                pytest.fail("HIPDNN_EP_IR_DUMP_PATH produced no IR")
+            return "\n".join(
+                p.read_text(encoding="utf-8", errors="replace") for p in dumps
+            )
+
+        yield read
+
+
+def _assert_on_rocmlir(ir: str, fallback: tuple[str, ...]) -> None:
+    if "hip.rocmlir" not in ir and "wrap_rocmlir" not in ir:
+        pytest.fail("compiled IR never dispatched rocMLIR")
+    for op in fallback:
+        if op in ir:
+            pytest.fail(f"compiled IR contains {op}, so the quantized op fell back")
+
+
+_CONV_FALLBACK = ("hip.conv ", "hip.conv(", "wrap_conv")
+_MATMUL_FALLBACK = ("hip.matmul ", "hip.matmul(", "wrap_hipblasLtMatmul")
+
+
+class TestConvIntegerRocMlir:
+    def test_uint8_zero_points_omitted(self, model_runner, rocmlir_ir):
+        # Omitted uint8 zero points are 0, which is -128 once rebased, so both
+        # correction convolutions and their product term must run.
+        rng = np.random.default_rng(1)
+        x = _random(rng, (1, 8, 6, 6), np.uint8)
+        w = _random(rng, (16, 8, 3, 3), np.uint8)
+        model = _conv_integer(x, w, strides=[1, 1], pads=[1, 1, 1, 1])
+        actual, expected = model_runner.run_sample(model, [x])
+        _assert_on_rocmlir(rocmlir_ir(), _CONV_FALLBACK)
+        compare_outputs(actual, expected, atol=0, rtol=0)
+
+    def test_mixed_uint8_input_int8_weight(self, model_runner, rocmlir_ir):
+        rng = np.random.default_rng(2)
+        x = _random(rng, (2, 8, 7, 7), np.uint8)
+        w = _random(rng, (8, 8, 3, 3), np.int8)
+        model = _conv_integer(
+            x, w, x_zp=np.uint8(97), w_zp=np.int8(-5), strides=[1, 1], pads=[0] * 4
+        )
+        actual, expected = model_runner.run_sample(model, [x])
+        _assert_on_rocmlir(rocmlir_ir(), _CONV_FALLBACK)
+        compare_outputs(actual, expected, atol=0, rtol=0)
+
+    def test_runtime_zero_point_padded_strided(self, model_runner, rocmlir_ir):
+        # A graph-input x zero point keeps conv(x_zp, w) as a real correction
+        # convolution. Asymmetric pads and stride 2 put padding in its window.
+        rng = np.random.default_rng(3)
+        x = _random(rng, (1, 8, 9, 8), np.uint8)
+        w = _random(rng, (16, 8, 3, 3), np.uint8)
+        model = _conv_integer(
+            x,
+            w,
+            x_zp=np.uint8(0),
+            w_zp=np.uint8(131),
+            runtime_x_zp=True,
+            strides=[2, 2],
+            pads=[1, 2, 0, 1],
+        )
+        x_zp = np.asarray(113, dtype=np.uint8)
+        actual, expected = model_runner.run_sample(model, [x, x_zp])
+        _assert_on_rocmlir(rocmlir_ir(), _CONV_FALLBACK)
+        compare_outputs(actual, expected, atol=0, rtol=0)
+
+    def test_per_channel_weight_zero_point(self, model_runner, rocmlir_ir):
+        rng = np.random.default_rng(4)
+        x = _random(rng, (1, 8, 6, 6), np.uint8)
+        w = _random(rng, (16, 8, 3, 3), np.uint8)
+        w_zp = _random(rng, (16,), np.uint8)
+        x_zp = np.uint8(101)
+        window = {"strides": [1, 1], "pads": [1, 1, 1, 1]}
+        model = _conv_integer(x, w, x_zp=x_zp, w_zp=w_zp, **window)
+        reference = _conv_reference_f32(x, w, x_zp, w_zp, **window)
+        actual, expected = model_runner.run_sample(
+            model, [x], reference="cpu", reference_model=reference
+        )
+        _assert_on_rocmlir(rocmlir_ir(), _CONV_FALLBACK)
+        compare_outputs(actual, expected, atol=0, rtol=0)
+
+    def test_window_reads_only_padding(self, model_runner, rocmlir_ir):
+        # H=1 with pads [2, 0, 0, 0] and stride 3 has one output row whose
+        # window is all padding. The TOSA lowering of hip.quant_conv cannot
+        # crop the whole input, so this stays on hip.conv and must compile.
+        # 259 channels exceed the exact-f32 reduction, so that hip.conv is i32.
+        rng = np.random.default_rng(8)
+        x = _random(rng, (1, 259, 1, 1), np.uint8)
+        w = _random(rng, (4, 259, 1, 1), np.uint8)
+        model = _conv_integer(
+            x, w, x_zp=np.uint8(3), w_zp=np.uint8(5), strides=[3, 1], pads=[2, 0, 0, 0]
+        )
+        actual, expected = model_runner.run_sample(model, [x])
+        compare_outputs(actual, expected, atol=0, rtol=0)
+
+
+class TestMatMulIntegerRocMlir:
+    def test_per_column_zero_point(self, model_runner, rocmlir_ir):
+        rng = np.random.default_rng(5)
+        a = _random(rng, (16, 64), np.uint8)
+        b = _random(rng, (64, 32), np.uint8)
+        b_zp = _random(rng, (32,), np.uint8)
+        model = _matmul_integer(a, b, a_zp=np.uint8(7), b_zp=b_zp)
+        actual, expected = model_runner.run_sample(model, [a])
+        _assert_on_rocmlir(rocmlir_ir(), _MATMUL_FALLBACK)
+        compare_outputs(actual, expected, atol=0, rtol=0)
+
+    def test_batched_mixed_types(self, model_runner, rocmlir_ir):
+        # A's batch folds into M; a uint8 A with an int8 B and both zero
+        # points needs the row-sum, column-sum, and constant corrections.
+        rng = np.random.default_rng(6)
+        a = _random(rng, (2, 8, 64), np.uint8)
+        b = _random(rng, (64, 32), np.int8)
+        model = _matmul_integer(a, b, a_zp=np.uint8(200), b_zp=np.int8(-3))
+        actual, expected = model_runner.run_sample(model, [a])
+        _assert_on_rocmlir(rocmlir_ir(), _MATMUL_FALLBACK)
+        compare_outputs(actual, expected, atol=0, rtol=0)
+
+    def test_uint8_zero_points_omitted(self, model_runner, rocmlir_ir):
+        rng = np.random.default_rng(7)
+        a = _random(rng, (16, 64), np.uint8)
+        b = _random(rng, (64, 32), np.uint8)
+        model = _matmul_integer(a, b)
+        actual, expected = model_runner.run_sample(model, [a])
+        _assert_on_rocmlir(rocmlir_ir(), _MATMUL_FALLBACK)
+        compare_outputs(actual, expected, atol=0, rtol=0)
