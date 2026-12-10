@@ -501,8 +501,6 @@ static int initialize_state_handles(RuntimeState **out_state) {
   state->device_error_flag = nullptr;
   state->host_error_flag = 0;
   state->execution_status = 0;
-  state->hipdnn_handle = nullptr;
-  state->hipdnn_graph_registry = nullptr;
   state->seqlens_k_cached_valid = false;
   state->seqlens_k_cached_val = 0;
   state->seqlens_k_cached_ptr = nullptr;
