@@ -79,11 +79,6 @@ extern "C" const size_t               kMatmulNbitsLutBlobCount    = 1;
 #include <string>
 #include <thread>
 #include <vector>
-#ifdef _WIN32
-#include <io.h>
-#else
-#include <unistd.h>
-#endif
 
 // ---- Tiny inline coverage-tier resolver + CSV writer (replaces
 // unit_test/common/coverage.h + csv_writer.h) ----
@@ -286,7 +281,7 @@ static std::string beside_exe(const char* name) {
 // handle this process started with, so freopen() here would not move it.
 // hipdnn-kernel-ut.exe starts each leaf with stderr on the file named in
 // HIPDNN_KERNEL_UT_STDERR, and this reads back what `fn` appended. Started any
-// other way, the leaf redirects its descriptor, which captures the kernels only
+// other way, the leaf falls back to freopen(), which captures the kernels only
 // when they are linked into this executable (the local make build).
 template <typename Fn>
 static std::vector<std::string> capture_stderr(Fn&& fn) {
@@ -296,62 +291,20 @@ static std::vector<std::string> capture_stderr(Fn&& fn) {
   const bool redirect = !leaf_stderr || !leaf_stderr[0];
   const char* path = redirect ? kCapture : leaf_stderr;
   std::streamoff start = 0;
-  int saved_stderr = -1;
   std::fflush(stderr);
   if (redirect) {
-#ifdef _WIN32
-    saved_stderr = _dup(_fileno(stderr));
-#else
-    saved_stderr = dup(fileno(stderr));
-#endif
-    if (saved_stderr < 0) throw std::runtime_error("UT capture: cannot save stderr");
-    FILE* capture_file = std::fopen(kCapture, "w");
-    if (!capture_file) {
-#ifdef _WIN32
-      _close(saved_stderr);
-#else
-      close(saved_stderr);
-#endif
-      throw std::runtime_error("UT capture: cannot open capture file");
-    }
-#ifdef _WIN32
-    const int redirected = _dup2(_fileno(capture_file), _fileno(stderr));
-#else
-    const int redirected = dup2(fileno(capture_file), fileno(stderr));
-#endif
-    std::fclose(capture_file);
-    if (redirected < 0) {
-#ifdef _WIN32
-      _close(saved_stderr);
-#else
-      close(saved_stderr);
-#endif
-      throw std::runtime_error("UT capture: cannot redirect stderr");
+    if (!std::freopen(kCapture, "w", stderr)) {
+      std::freopen("CON", "w", stderr);  // the failed freopen closed it
+      fn();
+      return {};
     }
   } else {
     std::ifstream log(path, std::ios::binary | std::ios::ate);
     if (log) start = log.tellg();
   }
-  auto restore_stderr = [&]() {
-    std::fflush(stderr);
-    if (saved_stderr >= 0) {
-#ifdef _WIN32
-      _dup2(saved_stderr, _fileno(stderr));
-      _close(saved_stderr);
-#else
-      dup2(saved_stderr, fileno(stderr));
-      close(saved_stderr);
-#endif
-      saved_stderr = -1;
-    }
-  };
-  try {
-    fn();
-  } catch (...) {
-    restore_stderr();
-    throw;
-  }
-  restore_stderr();
+  fn();
+  std::fflush(stderr);
+  if (redirect) std::freopen("CON", "w", stderr);
 
   std::vector<std::string> lines;
   {
@@ -530,22 +483,6 @@ static void genCase(int M, int K, int N, int gs, bool zero, bool fp32,
     for (size_t i = 0; i < zerosF.size(); ++i) out.zeros[i] = float_to_half(zerosF[i]);
   }
 
-  // Reference the values supplied to the kernel, after dtype conversion.
-  // Preserve random draw order, nibble packing and all device input bytes.
-  if (fp32) {
-    out.A32 = A;
-  } else {
-    out.A16.resize(A.size());
-    for (size_t i = 0; i < A.size(); ++i) {
-      out.A16[i] = float_to_half(A[i]);
-      A[i] = half_to_float(out.A16[i]);
-    }
-  }
-  for (size_t i = 0; i < scalesF.size(); ++i)
-    scalesF[i] = half_to_float(out.scales[i]);
-  for (size_t i = 0; i < zerosF.size(); ++i)
-    zerosF[i] = half_to_float(out.zeros[i]);
-
   // fp32 reference: C[m,n] = sum_k A[m,k] * (Bq[n,k] - zp) * scale. Threaded
   // over N (each output column is independent, no cross-column state) so the
   // wider M/K/N shapes in the coverage sweep (buildCases() below) stay
@@ -589,8 +526,12 @@ static void genCase(int M, int K, int N, int gs, bool zero, bool fp32,
   }
 
   if (fp32) {
+    out.A32.resize(A.size());
+    for (size_t i = 0; i < A.size(); ++i) out.A32[i] = A[i];
     out.Cref32 = std::move(Cref);
   } else {
+    out.A16.resize(A.size());
+    for (size_t i = 0; i < A.size(); ++i) out.A16[i] = float_to_half(A[i]);
     out.Cref16.resize(Cref.size());
     for (size_t i = 0; i < Cref.size(); ++i) out.Cref16[i] = float_to_half(Cref[i]);
   }

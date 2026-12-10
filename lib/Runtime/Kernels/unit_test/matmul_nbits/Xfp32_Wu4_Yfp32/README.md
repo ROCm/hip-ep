@@ -8,12 +8,6 @@ generated in-process, no python, no data files, no `unit_test/common/`.
 Activations (`A`) and the output (`C`) are fp32; otherwise this is
 `matmul_nbits/Xfp16_Wu4_Yfp16`.
 
-The CPU reference reads activation, scale and zero-point values after their
-conversion to the types supplied to the kernel. Random draw order, nibble
-packing and generated device input bytes are preserved. Standalone stderr
-capture restores the inherited descriptor so later errors remain in the
-launcher log.
-
 ```
 make test        OFFLOAD=--offload-arch=%GFX% HIP_SDK=%HIP_SDK% [COVERAGE=1|2|3]
 make test_custom OFFLOAD=... HIP_SDK=... SIZE=128x2880x5120 GS=128 [NO_ZEROS=1]

@@ -8,10 +8,7 @@
 // The adapter compiles the unchanged production source and adjusts its existing
 // in-process selection maps. Calls still enter hip_matmul_nbits, including all
 // fp32 cast, zero-point conversion, K-pad, transpose and dequant wrappers.
-struct UtNbitsShape {
-  int m, n, k, bits, gs, zero, zp_bytes;
-  int b_row_bytes = 0;
-};
+struct UtNbitsShape { int m, n, k, bits, gs, zero, zp_bytes; };
 struct UtNbitsConfig {
   int route = 0;  // 1 WMMA, 2 GEMV, 3 M-blocked heuristic, 4 naive
   int id = -1;

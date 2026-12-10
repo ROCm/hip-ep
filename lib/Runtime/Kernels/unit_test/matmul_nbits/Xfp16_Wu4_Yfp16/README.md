@@ -10,12 +10,6 @@ CPU reference remain in this leaf.
 Activations (`A`) and the output (`C`) are fp16; `matmul_nbits/Xfp32_Wu4_Yfp32` is
 the same test with fp32 activations.
 
-The CPU reference reads activation, scale and zero-point values after their
-conversion to the types supplied to the kernel. Random draw order, nibble
-packing and generated device input bytes are preserved. Standalone stderr
-capture restores the inherited descriptor so later errors remain in the
-launcher log.
-
 ```
 make test        OFFLOAD=--offload-arch=%GFX% HIP_SDK=%HIP_SDK% [COVERAGE=1|2|3]
 make test_custom OFFLOAD=... HIP_SDK=... SIZE=128x2880x5120 GS=128 [NO_ZEROS=1]
@@ -180,9 +174,3 @@ The model-shape CLI also accepts `--route nbits|dp4a|padrow` and
 spellings remain available; conflicting route selections are rejected.
 `--list-configs` and pinned WMMA/DP4A configuration environment variables
 remain supported. Environment pinning cannot be combined with LUT ranking.
-
-Native ranking also accepts `M_N_K_gs` shapes with `_padrow_p<K/2+128>`
-after the optional `_noz` suffix. Candidates update the padded cache key and
-execute `hip_matmul_nbits_u4_wmma_padrow`, including its per-call repack.
-Only full quantization groups and legal fused WMMA configurations qualify;
-the importer keeps `row_stride=Padded` separate from arrival points.

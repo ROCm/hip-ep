@@ -193,7 +193,7 @@ def fields(text):
     out = {}
     for token in text.split('_'):
         n = next((i for i, c in enumerate(token) if c.isdigit()), len(token))
-        out[token[:n]] = (float(token[n:]) if token[:n] == 'scale' else int(token[n:])) if n < len(token) else 1
+        out[token[:n]] = int(token[n:]) if n < len(token) else 1
     return out
 
 

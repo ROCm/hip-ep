@@ -214,8 +214,9 @@ class TableTests(unittest.TestCase):
         self.cli('matmul_nbits', 'rank-seed', '--from-lut', source, '--sample', 99999, '--out', self.root / 'bad.csv', success=False)
         doc = table.read_table(source)
         points, skipped = table.inventory('matmul_nbits', doc)
-        self.assertEqual(len(skipped), 157)
-        self.assertEqual({s['reason'] for s in skipped}, {'DecodeDp4a activation/entry is not covered by these leaves'})
+        self.assertEqual(len(skipped), 924)
+        self.assertEqual({s['reason'] for s in skipped}, {'padded row stride is not expressible by the leaf',
+                                                         'DecodeDp4a activation/entry is not covered by these leaves'})
         bad = copy.deepcopy(doc)
         bad['points'].append(copy.deepcopy(bad['points'][0]))
         with self.assertRaisesRegex(ValueError, 'duplicate'):
@@ -226,19 +227,6 @@ class TableTests(unittest.TestCase):
         log.write_text('UT_RANK ' + json.dumps(record) + '\n')
         with self.assertRaisesRegex(ValueError, 'paired ratios'):
             rank.evidence([log])
-
-    def test_padded_entry_keeps_its_key(self):
-        doc = table.read_table(AUTOTUNE / 'matmul_nbits/lut/gfx1151.json')
-        point = next(p for p in doc['points'] if p['row_stride'] == 'Padded')
-        native = table.point_input('matmul_nbits', doc, point)
-        self.assertTrue(native['shape'].endswith(f"_padrow_p{point['k'] // 2 + 128}"))
-        imported = table.record_point('matmul_nbits', synthetic(native))
-        self.assertEqual(table.table_key('matmul_nbits', imported), table.table_key('matmul_nbits', point))
-        with self.assertRaisesRegex(ValueError, 'FP16/W4'):
-            table.point_input('matmul_nbits', doc, point, activation='fp32')
-        partial = dict(point, k=point['k'] + 1)
-        with self.assertRaisesRegex(ValueError, 'complete quantization groups'):
-            table.point_input('matmul_nbits', doc, partial)
 
     def test_preserves_duplicate_config_index_and_fields(self):
         for op in ('matmul_nbits', 'gqa'):
@@ -351,14 +339,6 @@ int main() {
             if worker.poll() is None:
                 worker.terminate()
                 worker.wait()
-            # NFS may defer removal of an executed file after waitpid returns.
-            # Unlink it before TemporaryDirectory cleanup and allow the pending
-            # silly-rename deletion to settle; ordinary cleanup still fails if
-            # the directory remains busy after this bounded wait.
-            binary.unlink()
-            deadline = time.monotonic() + 2
-            while list(self.root.glob('.nfs*')) and time.monotonic() < deadline:
-                time.sleep(.02)
 
     def test_b2_append_preserves_b4(self):
         doc = table.read_table(AUTOTUNE / 'matmul_nbits/lut/gfx1151.json')
