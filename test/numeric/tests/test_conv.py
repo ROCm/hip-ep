@@ -148,9 +148,9 @@ class TestConv:
 
 
 class TestConvScalarTiles:
-    """fp32 shapes that run on the scalar tiles with a grid far short of the
-    device, plus the narrow-Cout fallback. fp16 is not covered here: it takes
-    the matrix cores, never the scalar tiles.
+    """fp32 shapes that run on the scalar tiles, from a grid far short of the
+    device to one that fills it, plus the narrow-Cout fallback. fp16 is not
+    covered here: it takes the matrix cores, never the scalar tiles.
 
     Rows below 32 output channels per group used to fall back to the
     one-thread-per-output direct kernel; they now run on a 64x64 tile with dead
@@ -161,21 +161,28 @@ class TestConvScalarTiles:
     in most rows, so the last slice is partial and exercises the masked filter
     loads and the invalid-K sentinel next to leading padding; K = 27 and 9 are
     shorter than two slices. The narrow rows are large enough (>= 1M
-    multiply-accumulates) to leave the direct kernel behind."""
+    multiply-accumulates) to leave the direct kernel behind. The 128-channel row
+    makes 32 blocks of the 128x128 tile, enough to cover a device of up to 32
+    units."""
 
     @pytest.mark.parametrize(
-        "n,in_c,hw,out_c,k,group",
+        "n,in_c,hw,out_c,k,group,stride,bias",
         [
-            (1, 3, 128, 3, 3, 1),  # 3 channels, K = 27
-            (1, 256, 24, 16, 1, 1),  # 1x1, K = 256
-            (1, 50, 32, 24, 3, 1),  # K = 450
-            (2, 7, 28, 30, 3, 1),  # batch > 1, one row short of a tile, K = 63
-            (1, 64, 40, 24, 3, 2),  # grouped: 12 channels per group, K = 288
-            (1, 3, 9, 32, 3, 1),  # 32x32 tile, K = 27
-            (1, 1, 8, 40, 3, 1),  # 32x128 tile, K = 9 (< one slice)
+            (1, 3, 128, 3, 3, 1, 1, True),  # 3 channels, K = 27
+            (1, 256, 24, 16, 1, 1, 1, True),  # 1x1, K = 256
+            (1, 50, 32, 24, 3, 1, 1, True),  # K = 450
+            (2, 7, 28, 30, 3, 1, 1, True),  # batch > 1, one row short of a tile, K = 63
+            (1, 64, 40, 24, 3, 2, 1, True),  # grouped: 12 channels per group, K = 288
+            (1, 3, 9, 32, 3, 1, 1, True),  # 32x32 tile, K = 27
+            (1, 1, 8, 40, 3, 1, 1, True),  # 32x128 tile, K = 9 (< one slice)
+            (1, 64, 64, 128, 3, 1, 1, True),  # 128x128 tile, K = 576
+            (1, 32, 33, 16, 3, 1, 2, True),  # stride 2 on an odd input, K = 288
+            (1, 50, 32, 24, 3, 1, 1, False),  # the K = 450 row without a bias
         ],
     )
-    def test_conv_scalar_tiles(self, model_runner, n, in_c, hw, out_c, k, group):
+    def test_conv_scalar_tiles(
+        self, model_runner, n, in_c, hw, out_c, k, group, stride, bias
+    ):
         model = _make_conv_model(
             in_c,
             out_c,
@@ -185,6 +192,8 @@ class TestConvScalarTiles:
             seed=11,
             dtype=TensorProto.FLOAT,
             n=n,
+            stride=stride,
+            bias=bias,
         )
         rng = np.random.default_rng(9)
         x = rng.uniform(-1.0, 1.0, [n, in_c, hw, hw]).astype(np.float32)
