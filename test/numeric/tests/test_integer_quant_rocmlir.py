@@ -8,13 +8,16 @@
 With HIPDNN_EP_ROCMLIR=1, convert-onnx-to-hip lowers a static ConvInteger to
 hip.quant_conv and a static MatMulInteger to hip.quant_matmul, each followed by
 one correction product per zero point that is not the rebase offset. Each test
-checks the compiled IR, so a fallback to the f32/i32 hip.conv or hip.matmul
-lowering fails the test instead of hiding a wrong correction. The reference is
-ONNX Runtime's CPU EP.
+counts those products in the IR the rocMLIR fusion reads, where a fallback
+would still be a hip.conv or hip.matmul, and checks that the compiled IR
+dispatches rocMLIR. The tail IR alone cannot tell the two apart: an f32
+hip.conv is outlined into a rocMLIR kernel too. The reference is ONNX
+Runtime's CPU EP.
 """
 
 from __future__ import annotations
 
+import re
 import tempfile
 from pathlib import Path
 
@@ -154,9 +157,51 @@ def _random(rng, shape, dtype):
     return rng.integers(info.min, info.max + 1, shape, dtype=dtype)
 
 
+def _read_dumps(directory: Path, env: str) -> str:
+    dumps = sorted(directory.glob("*.mlir"))
+    if not dumps:
+        pytest.fail(f"{env} produced no IR")
+    return "\n".join(p.read_text(encoding="utf-8", errors="replace") for p in dumps)
+
+
+class _RocMlirIR:
+    """The IR before the rocMLIR fusion and after the whole pipeline."""
+
+    def __init__(self, root: Path):
+        self.pre_fusion_dir = root / "pre-fusion"
+        self.tail_dir = root / "tail"
+        self.pre_fusion_dir.mkdir()
+        self.tail_dir.mkdir()
+
+    def _count_before_fusion(self, op: str) -> int:
+        pre = _read_dumps(self.pre_fusion_dir, "HIPDNN_EP_ROCMLIR_PRE_FUSION_DUMP")
+        return len(re.findall(rf"= {re.escape(op)}\(", pre))
+
+    def assert_quantized(self, quant_op: str, count: int, fallback: str) -> None:
+        """Exactly `count` quant products and no fallback op reach the rocMLIR
+        fusion, and the compiled IR dispatches rocMLIR."""
+        found = self._count_before_fusion(quant_op)
+        if found != count:
+            pytest.fail(
+                f"expected {count} {quant_op} before the rocMLIR fusion, found {found}"
+            )
+        if self._count_before_fusion(fallback):
+            pytest.fail(f"{fallback} before the rocMLIR fusion: the lowering fell back")
+        tail = _read_dumps(self.tail_dir, "HIPDNN_EP_IR_DUMP_PATH")
+        if "hip.rocmlir" not in tail and "wrap_rocmlir" not in tail:
+            pytest.fail("compiled IR never dispatched rocMLIR")
+
+    def assert_fell_back(self, quant_op: str, fallback: str) -> None:
+        """The op reached the rocMLIR fusion as `fallback`, not `quant_op`."""
+        if self._count_before_fusion(quant_op):
+            pytest.fail(f"{quant_op} before the rocMLIR fusion")
+        if not self._count_before_fusion(fallback):
+            pytest.fail(f"no {fallback} before the rocMLIR fusion")
+
+
 @pytest.fixture
 def rocmlir_ir(request, monkeypatch):
-    """Force the rocMLIR pipeline and return a reader for the compiled IR."""
+    """Force the rocMLIR pipeline and dump its IR before fusion and at the end."""
     dll = request.config.getoption("--ep-dll")
     if not dll or not _dll_contains(Path(dll), _ROCMLIR_BUILD_MARKER):
         pytest.skip(
@@ -165,30 +210,18 @@ def rocmlir_ir(request, monkeypatch):
         )
     monkeypatch.setenv("HIPDNN_EP_ROCMLIR", "1")
     with tempfile.TemporaryDirectory(prefix="integer-quant-rocmlir-") as dump_dir:
-        monkeypatch.setenv("HIPDNN_EP_IR_DUMP_PATH", str(Path(dump_dir) / "ir.mlir"))
+        ir = _RocMlirIR(Path(dump_dir))
+        monkeypatch.setenv("HIPDNN_EP_ROCMLIR_PRE_FUSION_DUMP", str(ir.pre_fusion_dir))
+        monkeypatch.setenv("HIPDNN_EP_IR_DUMP_PATH", str(ir.tail_dir / "ir.mlir"))
         monkeypatch.setenv("HIPDNN_EP_IR_DUMP_AFTER_ONLY", "1")
-
-        def read() -> str:
-            dumps = sorted(Path(dump_dir).glob("*.mlir"))
-            if not dumps:
-                pytest.fail("HIPDNN_EP_IR_DUMP_PATH produced no IR")
-            return "\n".join(
-                p.read_text(encoding="utf-8", errors="replace") for p in dumps
-            )
-
-        yield read
+        yield ir
 
 
-def _assert_on_rocmlir(ir: str, fallback: tuple[str, ...]) -> None:
-    if "hip.rocmlir" not in ir and "wrap_rocmlir" not in ir:
-        pytest.fail("compiled IR never dispatched rocMLIR")
-    for op in fallback:
-        if op in ir:
-            pytest.fail(f"compiled IR contains {op}, so the quantized op fell back")
-
-
-_CONV_FALLBACK = ("hip.conv ", "hip.conv(", "wrap_conv")
-_MATMUL_FALLBACK = ("hip.matmul ", "hip.matmul(", "wrap_hipblasLtMatmul")
+# Every case below has both zero points away from the rebase offset. A conv
+# then needs conv(x, w) and three corrections; a matmul needs the product, a
+# column sum, and a row sum, since the za * zb * K term is elementwise.
+_CONV_PRODUCTS = 4
+_MATMUL_PRODUCTS = 3
 
 
 class TestConvIntegerRocMlir:
@@ -200,7 +233,7 @@ class TestConvIntegerRocMlir:
         w = _random(rng, (16, 8, 3, 3), np.uint8)
         model = _conv_integer(x, w, strides=[1, 1], pads=[1, 1, 1, 1])
         actual, expected = model_runner.run_sample(model, [x])
-        _assert_on_rocmlir(rocmlir_ir(), _CONV_FALLBACK)
+        rocmlir_ir.assert_quantized("hip.quant_conv", _CONV_PRODUCTS, "hip.conv")
         compare_outputs(actual, expected, atol=0, rtol=0)
 
     def test_mixed_uint8_input_int8_weight(self, model_runner, rocmlir_ir):
@@ -211,7 +244,7 @@ class TestConvIntegerRocMlir:
             x, w, x_zp=np.uint8(97), w_zp=np.int8(-5), strides=[1, 1], pads=[0] * 4
         )
         actual, expected = model_runner.run_sample(model, [x])
-        _assert_on_rocmlir(rocmlir_ir(), _CONV_FALLBACK)
+        rocmlir_ir.assert_quantized("hip.quant_conv", _CONV_PRODUCTS, "hip.conv")
         compare_outputs(actual, expected, atol=0, rtol=0)
 
     def test_runtime_zero_point_padded_strided(self, model_runner, rocmlir_ir):
@@ -231,7 +264,7 @@ class TestConvIntegerRocMlir:
         )
         x_zp = np.asarray(113, dtype=np.uint8)
         actual, expected = model_runner.run_sample(model, [x, x_zp])
-        _assert_on_rocmlir(rocmlir_ir(), _CONV_FALLBACK)
+        rocmlir_ir.assert_quantized("hip.quant_conv", _CONV_PRODUCTS, "hip.conv")
         compare_outputs(actual, expected, atol=0, rtol=0)
 
     def test_per_channel_weight_zero_point(self, model_runner, rocmlir_ir):
@@ -246,7 +279,7 @@ class TestConvIntegerRocMlir:
         actual, expected = model_runner.run_sample(
             model, [x], reference="cpu", reference_model=reference
         )
-        _assert_on_rocmlir(rocmlir_ir(), _CONV_FALLBACK)
+        rocmlir_ir.assert_quantized("hip.quant_conv", _CONV_PRODUCTS, "hip.conv")
         compare_outputs(actual, expected, atol=0, rtol=0)
 
     def test_window_reads_only_padding(self, model_runner, rocmlir_ir):
@@ -261,6 +294,7 @@ class TestConvIntegerRocMlir:
             x, w, x_zp=np.uint8(3), w_zp=np.uint8(5), strides=[3, 1], pads=[2, 0, 0, 0]
         )
         actual, expected = model_runner.run_sample(model, [x])
+        rocmlir_ir.assert_fell_back("hip.quant_conv", "hip.conv")
         compare_outputs(actual, expected, atol=0, rtol=0)
 
 
@@ -272,7 +306,7 @@ class TestMatMulIntegerRocMlir:
         b_zp = _random(rng, (32,), np.uint8)
         model = _matmul_integer(a, b, a_zp=np.uint8(7), b_zp=b_zp)
         actual, expected = model_runner.run_sample(model, [a])
-        _assert_on_rocmlir(rocmlir_ir(), _MATMUL_FALLBACK)
+        rocmlir_ir.assert_quantized("hip.quant_matmul", _MATMUL_PRODUCTS, "hip.matmul")
         compare_outputs(actual, expected, atol=0, rtol=0)
 
     def test_batched_mixed_types(self, model_runner, rocmlir_ir):
@@ -283,7 +317,7 @@ class TestMatMulIntegerRocMlir:
         b = _random(rng, (64, 32), np.int8)
         model = _matmul_integer(a, b, a_zp=np.uint8(200), b_zp=np.int8(-3))
         actual, expected = model_runner.run_sample(model, [a])
-        _assert_on_rocmlir(rocmlir_ir(), _MATMUL_FALLBACK)
+        rocmlir_ir.assert_quantized("hip.quant_matmul", _MATMUL_PRODUCTS, "hip.matmul")
         compare_outputs(actual, expected, atol=0, rtol=0)
 
     def test_uint8_zero_points_omitted(self, model_runner, rocmlir_ir):
@@ -292,5 +326,5 @@ class TestMatMulIntegerRocMlir:
         b = _random(rng, (64, 32), np.uint8)
         model = _matmul_integer(a, b)
         actual, expected = model_runner.run_sample(model, [a])
-        _assert_on_rocmlir(rocmlir_ir(), _MATMUL_FALLBACK)
+        rocmlir_ir.assert_quantized("hip.quant_matmul", _MATMUL_PRODUCTS, "hip.matmul")
         compare_outputs(actual, expected, atol=0, rtol=0)
