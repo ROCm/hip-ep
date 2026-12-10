@@ -65,7 +65,6 @@ struct RoundedRmsNormFusion : RewritePattern {
     if (!out || !out.getElementType().isF16() || out.getRank() == 0 ||
         out.getShape().back() != 64)
       return failure();
-    auto gainType = RankedTensorType::get({64}, out.getElementType());
     auto wideType =
         RankedTensorType::get(out.getShape(), rewriter.getF32Type());
     auto rowType = reducedType(wideType, {out.getRank() - 1}, /*keepdims=*/1);
@@ -73,7 +72,13 @@ struct RoundedRmsNormFusion : RewritePattern {
       Value gain = mul->getOperand(1 - i);
       Value rounded = mul->getOperand(i);
       auto *round = singleUseProducer(rounded, "onnx.Cast", 1);
-      if (!round || rounded.getType() != out || gain.getType() != gainType)
+      auto gainType = dyn_cast<RankedTensorType>(gain.getType());
+      if (!round || rounded.getType() != out || !gainType ||
+          gainType.getEncoding() || !gainType.getElementType().isF16() ||
+          gainType.getRank() == 0 || gainType.getRank() > out.getRank() ||
+          gainType.getShape().back() != 64 ||
+          !llvm::all_of(gainType.getShape().drop_back(),
+                        [](int64_t dim) { return dim == 1; }))
         continue;
       auto *div = singleUseProducer(round->getOperand(0), "onnx.Div", 2);
       if (!div || div->getResult(0).getType() != wideType)
@@ -121,6 +126,14 @@ struct RoundedRmsNormFusion : RewritePattern {
       auto ctx = getContextArg(mul, rewriter);
       if (failed(ctx))
         return failure();
+      // [1, ..., 1, 64] indexes exactly the same gain as [64] for every
+      // row. Drop only the broadcast axes with a view, even for an SSA gain.
+      if (gainType.getRank() > 1) {
+        SmallVector<ReassociationIndices> groups = {
+            llvm::to_vector(llvm::seq(gainType.getRank()))};
+        gain = tensor::CollapseShapeOp::create(rewriter, mul->getLoc(), gain,
+                                               groups);
+      }
       Value x = cast->getOperand(0);
       Value init = createEmptyTensor(rewriter, mul->getLoc(), out, x);
       rewriter.replaceOpWithNewOp<RoundedRmsNormOp>(
