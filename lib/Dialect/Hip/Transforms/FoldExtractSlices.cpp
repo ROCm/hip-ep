@@ -36,7 +36,7 @@
 //
 //===----------------------------------------------------------------------===//
 
-#include "hip/Dialect/Transforms/Passes.h"
+#include "hip/Dialect/Hip/Transforms/Passes.h"
 
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
@@ -58,7 +58,7 @@ STATISTIC(NumSlicesResolved,
 namespace mlir::hip {
 
 #define GEN_PASS_DEF_FOLDEXTRACTSLICESPASS
-#include "hip/Dialect/Transforms/Passes.h.inc"
+#include "hip/Dialect/Hip/Transforms/Passes.h.inc"
 
 namespace {
 
