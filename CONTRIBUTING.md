@@ -109,18 +109,19 @@ When using AI tools:
 
 Automated review output is advisory. Two kinds are in scope:
 
-- **Repository-run first-round review.** The workflow described in [Automated first-round review](#automated-first-round-review) may post a clearly labeled comment on a PR. It never approves, requests changes, or blocks merging, and it does not replace human review.
-- **Review tools run privately by a reviewer.** Comments or verdicts from these tools must be reviewed and approved by a human before they are posted under that person's name.
+- **Repository-enabled first-round review.** GitHub Copilot code review may comment on pull requests, and a workflow may post one comment of script-computed merge-state facts. Both are described in [Automated first-round review](#automated-first-round-review). Neither approves, requests changes, or blocks merging, and neither replaces human review.
+- **Review tools run privately by a reviewer.** Comments or verdicts from these tools must be reviewed and approved by a human before they are posted under that person's name. Do not send repository code to an external model service other than GitHub Copilot for review without maintainer approval.
 
 ## Automated first-round review
 
-When enabled by the maintainers, an automated reviewer posts one comment on a pull request, labeled as AI-generated, that follows the [PR review checklist](docs/pr_review_checklist.md). Comment `/review` on a PR to refresh it after new commits.
+When enabled by the maintainers, GitHub Copilot code review reviews pull requests using the repository's [Copilot instructions](.github/copilot-instructions.md), which condense the [PR review checklist](docs/pr_review_checklist.md). A workflow also posts one comment of merge-state facts.
 
-- The comment is a first pass for the author and human reviewers. It is not an approval, a change request, or a required check, and it cannot merge or block a PR.
-- Findings cite `file:line` locations. Verify each one before acting on it; the reviewer can be wrong.
-- Merge-state facts (behind-main, merge conflicts, CI on the PR head) are computed by a script, not by the model.
-- The reviewer is read-only with respect to the code. It reads the diff as data and never builds or runs PR code.
-- Disagree with a finding by replying in the thread. Human reviewers decide.
+- Copilot's comments are a first pass for the author and human reviewers. They are not an approval, a change request, or a required check, and they cannot merge or block a PR.
+- Copilot can be wrong. Verify each comment against the code before acting on it.
+- Merge-state facts (behind-main, merge conflicts, CI on the PR head) are computed by a script, not by a model.
+- The facts workflow reads the diff as data and never builds or runs PR code. It uses only the job token and no model API key.
+- Copilot reads the instructions from the PR head branch, so a PR that changes them is reviewed under the changed instructions.
+- Disagree with a comment by replying in the thread. Human reviewers decide.
 
 ## Commit message trailers
 
