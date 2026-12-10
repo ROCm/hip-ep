@@ -546,17 +546,21 @@ int wrap_rocmlir(RuntimeState *state, const char *kernel_binary,
 // embedded code object on, so it only reports the launch.
 int wrap_launch_code_object(RuntimeState *state, const void *code_object,
                             const char *func_name, int64_t block_size,
-                            int64_t grid_size, void *kernargs, size_t size) {
+                            int64_t grid_size, void *kernargs, size_t size,
+                            void *const *zero_buffers,
+                            const int64_t *zero_bytes, int64_t num_zero) {
   (void)code_object;
   (void)kernargs;
+  (void)zero_buffers;
+  (void)zero_bytes;
   if (!state) {
     fprintf(stderr, "Invalid state in wrap_launch_code_object\n");
     return -1;
   }
   MOCK_PRINT("[MOCK] wrap_launch_code_object(func=%s, block_size=%lld, "
-             "grid_size=%lld, kernargs_size=%zu)\n",
+             "grid_size=%lld, kernargs_size=%zu, zero_fills=%lld)\n",
              func_name ? func_name : "(null)", (long long)block_size,
-             (long long)grid_size, size);
+             (long long)grid_size, size, (long long)num_zero);
   return 0;
 }
 

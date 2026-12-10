@@ -56,6 +56,33 @@ func.func @conv3x3_no_bias(%ctx: !hip.context, %x: tensor<1x64x56x56xf32>,
 
 // -----
 
+// The Base f16 kernel needs two zeroed scratch buffers: a u32 counter per
+// workgroup group (80 bytes for gfx1151's 20) and an f32 accumulator per
+// output element. They follow the output in `outs`, with their pointer slots
+// at 208 and 216.
+
+// CHECK-LABEL: func.func @conv3x3_f16_scratch
+// CHECK-DAG:     %[[OUT:.*]] = tensor.empty() : tensor<1x64x56x56xf16>
+// CHECK-DAG:     %[[SYNC:.*]] = tensor.empty() : tensor<80xi8>
+// CHECK-DAG:     %[[ACC:.*]] = tensor.empty() : tensor<802816xi8>
+// CHECK:         %[[Y:.*]]:3 = hip.winograd_conv(%{{.*}}) ins({{.*}}) outs(%[[OUT]], %[[SYNC]], %[[ACC]] : tensor<1x64x56x56xf16>, tensor<80xi8>, tensor<802816xi8>)
+// CHECK-SAME:      pointer_offsets = array<i64: 32, 40, 88, 48, 208, 216>
+// CHECK-SAME:      scratch_zero_init = array<i1: true, true>
+// CHECK:         return %[[Y]]#0
+func.func @conv3x3_f16_scratch(%ctx: !hip.context, %x: tensor<1x64x56x56xf16>,
+                               %w: tensor<64x64x3x3xf16>, %b: tensor<64xf16>)
+    -> tensor<1x64x56x56xf16> {
+  %init = tensor.empty() : tensor<1x64x56x56xf16>
+  %y = hip.conv(%ctx) ins(%x, %w, %b : tensor<1x64x56x56xf16>,
+                          tensor<64x64x3x3xf16>, tensor<64xf16>)
+      outs(%init : tensor<1x64x56x56xf16>)
+      {kernel_shape = [3, 3], strides = [1, 1], pads = [1, 1, 1, 1],
+       dilations = [1, 1], group = 1} : tensor<1x64x56x56xf16>
+  return %y : tensor<1x64x56x56xf16>
+}
+
+// -----
+
 // Two convolutions of one shape select one kernel: both carry the same code
 // object, which the lowering then embeds once.
 

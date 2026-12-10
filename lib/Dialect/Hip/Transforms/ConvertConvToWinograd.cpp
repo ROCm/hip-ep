@@ -31,6 +31,7 @@
 #include "hip/Dialect/Hip/Transforms/Passes.h"
 
 #include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinTypes.h"
@@ -64,15 +65,22 @@ namespace hip {
 
 namespace {
 
+/// A scratch buffer the kernel needs besides the convolution's operands.
+struct WinogradScratch {
+  int64_t bytes;
+  bool zeroInit;
+};
+
 /// A selected kernel and its packed argument buffer. `pointerOffsets` holds
-/// the byte offset of the input, weights, bias (when the problem has one)
-/// and output pointers, in that order.
+/// the byte offset of the input, weights, bias (when the problem has one),
+/// output and scratch pointers, in that order.
 struct WinogradKernel {
   std::string codeObject;
   std::string kernelName;
   int64_t gridSize = 0;
   int64_t blockSize = 0;
   SmallVector<int8_t> kernargs;
+  SmallVector<WinogradScratch, 2> scratch;
   SmallVector<int64_t, 4> pointerOffsets;
 };
 
@@ -232,6 +240,10 @@ bool targetsGfx(StringRef codeObject, StringRef gfx) {
   return processor && *processor == gfx;
 }
 
+/// Byte alignment of the buffers hip-pool-allocs hands out (its default
+/// `alignment`), and so of a scratch buffer.
+constexpr uint32_t kPoolAlignment = 256;
+
 /// Byte width of an argument of AMDMLSS type `type`, or 0 when it has none.
 unsigned argBytes(const MLSSarg &arg) {
   if (arg.m_isPointer)
@@ -296,6 +308,10 @@ std::optional<WinogradKernel> packKernel(const MLSSbinary &binary, bool hasBias,
   constexpr int64_t kUnset = -1;
   std::array<int64_t, 4> slots = {kUnset, kUnset, kUnset, kUnset};
   constexpr size_t kOutputSlot = 3;
+  // Scratch buffers by allocation id, in argument order, with their slots.
+  SmallVector<int32_t, 2> scratchIds;
+  SmallVector<int64_t, 2> scratchSlots;
+  SmallVector<WinogradScratch, 2> scratch;
   SmallVector<int8_t> buffer;
   for (const MLSSarg *arg : args) {
     unsigned bytes = argBytes(*arg);
@@ -334,9 +350,24 @@ std::optional<WinogradKernel> packKernel(const MLSSbinary &binary, bool hasBias,
       slots[slot] = static_cast<int64_t>(offset);
       break;
     }
+    case MLSS_ARG_VALUE_SCRATCH: {
+      // Pooled buffers start on a kPoolAlignment boundary, and the lowering
+      // can only zero them; one allocation feeds one argument.
+      const bool aligned = arg->m_alignment <= kPoolAlignment &&
+                           llvm::isPowerOf2_32(std::max(arg->m_alignment, 1u));
+      if (!arg->m_isPointer || arg->m_sizeInBytes == 0 ||
+          arg->m_sizeInBytes > static_cast<uint64_t>(INT64_MAX) || !aligned ||
+          (arg->m_flags & ~MLSS_ARG_FLAG_ZERO_INITIALIZE) != 0 ||
+          llvm::is_contained(scratchIds, arg->m_sourceIndex))
+        return std::nullopt;
+      scratchIds.push_back(arg->m_sourceIndex);
+      scratchSlots.push_back(static_cast<int64_t>(offset));
+      scratch.push_back({static_cast<int64_t>(arg->m_sizeInBytes),
+                         (arg->m_flags & MLSS_ARG_FLAG_ZERO_INITIALIZE) != 0});
+      break;
+    }
     default:
-      // Unspecified values and scratch buffers: this kernel needs more than
-      // the operands, which hip.winograd_conv does not carry.
+      // Unspecified values: the descriptor does not say what to pass.
       return std::nullopt;
     }
   }
@@ -358,6 +389,8 @@ std::optional<WinogradKernel> packKernel(const MLSSbinary &binary, bool hasBias,
   if (slots[kOutputSlot] == kUnset)
     return std::nullopt;
   kernel.pointerOffsets.push_back(slots[kOutputSlot]);
+  llvm::append_range(kernel.pointerOffsets, scratchSlots);
+  kernel.scratch = std::move(scratch);
 
   kernel.codeObject = codeObject.str();
   kernel.kernelName = binary.m_pKernelName;
@@ -519,12 +552,26 @@ struct ConvertConvToWinogradPass
 
   static void rewrite(ConvOp conv, const WinogradKernel &kernel) {
     OpBuilder builder(conv);
+    Location loc = conv.getLoc();
+    // Scratch buffers are byte tensors the kernel writes, like the output:
+    // tensor.empty bufferizes to an allocation that hip-pool-allocs pools.
+    SmallVector<Type> resultTypes(conv->getResultTypes());
+    SmallVector<Value, 2> scratch;
+    SmallVector<bool, 2> zeroInit;
+    for (const WinogradScratch &buffer : kernel.scratch) {
+      auto type = RankedTensorType::get({buffer.bytes}, builder.getI8Type());
+      scratch.push_back(tensor::EmptyOp::create(builder, loc, type.getShape(),
+                                                type.getElementType()));
+      resultTypes.push_back(type);
+      zeroInit.push_back(buffer.zeroInit);
+    }
     auto winograd = WinogradConvOp::create(
-        builder, conv.getLoc(), conv->getResultTypes(), conv.getCtx(),
-        conv.getInput(), conv.getWeights(), conv.getBias(), conv.getOutput(),
+        builder, loc, resultTypes, conv.getCtx(), conv.getInput(),
+        conv.getWeights(), conv.getBias(), conv.getOutput(), scratch,
         kernel.codeObject, kernel.kernelName, kernel.gridSize, kernel.blockSize,
-        kernel.kernargs, kernel.pointerOffsets);
-    conv->replaceAllUsesWith(winograd->getResults());
+        kernel.kernargs, kernel.pointerOffsets, zeroInit);
+    conv->replaceAllUsesWith(
+        winograd->getResults().take_front(conv->getNumResults()));
     conv->erase();
   }
 };

@@ -471,12 +471,14 @@ def ConvertConvToWinogradPass
     object of a Winograd backend (Rage, then Fury, then Base, the order
     AMDMLSS itself tries) and takes the first one that is built for exactly
     the target processor and whose argument descriptor is fully resolved:
-    every argument is an immediate, a null pointer, or a pointer to an
-    operand. AMDMLSS decides which shapes, data types and GPUs
-    it supports; a convolution it declines, or whose kernel needs scratch
-    buffers, stays a `hip.conv`. The pass packs the descriptor into the
-    kernel argument buffer that `hip.winograd_conv` carries, so the HIP-to-LLVM
-    lowering only stores the operand pointers into it.
+    every argument is an immediate, a null pointer, a pointer to an operand,
+    or a scratch buffer of static size, which may need zeros before each
+    launch. AMDMLSS decides which shapes, data types and GPUs it supports; a
+    convolution it declines stays a `hip.conv`. The pass packs the descriptor
+    into the kernel argument buffer that `hip.winograd_conv` carries and adds
+    each scratch buffer as a `tensor.empty` `outs` operand after the output,
+    so the HIP-to-LLVM lowering only stores the operand pointers into the
+    buffer and zeroes the scratch that asks for it.
 
     Each distinct convolution queries AMDMLSS once per pass run. Run it on
     tensor IR, before the rocMLIR fusion, so the rocMLIR anchors do not claim
@@ -488,6 +490,7 @@ def ConvertConvToWinogradPass
            "Target GPU architecture, e.g. gfx1151. Empty selects the GPU of "
            "this machine.">
   ];
+  let dependentDialects = ["mlir::tensor::TensorDialect"];
 }
 
 def FoldSliceStackTransposePass

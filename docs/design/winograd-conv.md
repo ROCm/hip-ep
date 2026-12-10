@@ -66,43 +66,55 @@ that:
   processor, which the HIP runtime would refuse at the first launch;
 - has a 1-D grid and block and no dynamic shared memory;
 - has an argument descriptor whose every entry is an immediate, a null
-  pointer, or the pointer of the input, the weights, the bias or the output.
-  A kernel that needs scratch buffers (the Base kernel's synchronized or
-  accumulating variants) is not taken.
+  pointer, the pointer of the input, the weights, the bias or the output, or
+  a scratch buffer of static size (the Base kernel's synchronization counters
+  and f32 accumulators for f16 data), which may need zeros before each launch.
 
 AMDMLSS decides which shapes, data types and GPUs it supports, so a
-convolution it declines stays a `hip.conv`. Today the Base backend resolves its
-descriptor for f32 data with an identity activation, so in practice f32
-convolutions convert. Convolutions of one shape query AMDMLSS once per pass
-run.
+convolution it declines stays a `hip.conv`. Convolutions of one shape query
+AMDMLSS once per pass run.
+
+On gfx1151, AMDMLSS links the Base backend's code for the target processor, so
+Base kernels are taken for f32 and f16. Rage declines these problems, and Fury
+returns f16 code objects whose ELF header names no processor (code object ABI
+version 0, no `amdhsa.target`), which the HIP runtime cannot load; those
+convolutions fall through to Base.
 
 The pass packs the descriptor the way the HSA kernel argument segment lays it
 out: arguments in order, each aligned to its own size, immediates in
 little-endian, null pointers as zero. The op keeps the buffer and the byte
-offset of each operand's pointer slot.
+offset of each operand's pointer slot. Each scratch buffer becomes a
+`tensor.empty` of `i8` of its size, an extra `outs` operand after the output,
+so it bufferizes and pools like any transient. AMDMLSS asks for 256-byte
+alignment at most, which the pool gives.
 
 ## `hip.winograd_conv`
 
 ```mlir
-%y = hip.winograd_conv(%ctx) ins(%x, %w, %b : tensor<1x64x56x56xf32>,
-                                 tensor<64x64x3x3xf32>, tensor<64xf32>)
-                             outs(%o : tensor<1x64x56x56xf32>)
+%y:3 = hip.winograd_conv(%ctx) ins(%x, %w, %b : tensor<1x64x56x56xf16>,
+                                   tensor<64x64x3x3xf16>, tensor<64xf16>)
+                               outs(%o, %sync, %acc : tensor<1x64x56x56xf16>,
+                                    tensor<80xi8>, tensor<802816xi8>)
      {code_object = "\7FELF...", kernel_name = "main", grid_size = 20 : i64,
       block_size = 256 : i64, kernargs = array<i8: 1, 0, 0, 0, 64, ...>,
-      pointer_offsets = array<i64: 32, 40, 88, 48>} : tensor<1x64x56x56xf32>
+      pointer_offsets = array<i64: 32, 40, 88, 48, 208, 216>,
+      scratch_zero_init = array<i1: true, true>}
+     : tensor<1x64x56x56xf16>, tensor<80xi8>, tensor<802816xi8>
 ```
 
 A DPS op like `hip.conv`: it bufferizes, pools and takes an output allocation
-like any other. `pointer_offsets` lists the input, weights, bias (when present)
-and output slots; the verifier checks that each is an 8-byte slot inside
-`kernargs`.
+like any other. `pointer_offsets` lists the input, weights, bias (when present),
+output and scratch slots; the verifier checks that each is an 8-byte slot inside
+`kernargs`, that each scratch operand is a static 1-D `i8` buffer, and that
+`scratch_zero_init` has one entry per scratch operand.
 
 ## Lowering and runtime
 
 `convert-hip-to-llvm` copies `kernargs` from a module constant into an 8-byte
 aligned stack buffer, stores the operand pointers at their offsets, and calls
 `wrap_launch_code_object(state, code_object, func_name, block_size,
-grid_size, kernargs, size)` (see
+grid_size, kernargs, size, zero_buffers, zero_bytes, num_zero)` with the
+scratch buffers marked in `scratch_zero_init` and their sizes (see
 [compiler-runtime-contract.md](compiler-runtime-contract.md#pre-compiled-code-object-dispatch)).
 Code objects are module constants named by content, so convolutions that
 selected the same kernel share one copy and one loaded module.

@@ -684,7 +684,8 @@ def Hip_RocMlirOp : Hip_DpsOp_AutoReify<"rocmlir", [AttrSizedOperandSegments]> {
   let hasVerifier = 1;
 }
 
-def Hip_WinogradConvOp : Hip_DpsOp_AutoReifyInfer<"winograd_conv"> {
+def Hip_WinogradConvOp : Hip_DpsOp_AutoReify<"winograd_conv",
+                                             [AttrSizedOperandSegments]> {
   let summary = "2D convolution on a pre-selected Winograd code object";
   let description = [{
     Runs one forward NCHW convolution through a Winograd kernel that
@@ -700,21 +701,32 @@ def Hip_WinogradConvOp : Hip_DpsOp_AutoReifyInfer<"winograd_conv"> {
       and each pointer slot zero.
     - `pointer_offsets`: the byte offset in `kernargs` of the pointer of each
       operand after `ctx`, in operand order: input, weights, bias (when
-      present), then output.
+      present), output, then each scratch buffer.
+    - `scratch_zero_init`: one entry per scratch buffer; a true entry fills
+      that buffer with zeros before every launch.
+
+    Scratch buffers are device memory the kernel needs besides the
+    convolution's operands, such as its synchronization counters and its
+    accumulators. They are `outs` operands after the output, so they are
+    pooled like any transient, and the op has one result per `outs` operand;
+    only the first, the output, has readers.
 
     The kernel reads dense NCHW input, KCRS weights and a dense output, so
     every operand must be contiguous from its first element.
 
     Example:
     ```mlir
-    %y = hip.winograd_conv(%ctx) ins(%x, %w, %b :
-                                     tensor<1x64x56x56xf32>,
-                                     tensor<64x64x3x3xf32>, tensor<64xf32>)
-                                 outs(%o : tensor<1x64x56x56xf32>)
+    %y:3 = hip.winograd_conv(%ctx) ins(%x, %w, %b :
+                                       tensor<1x64x56x56xf16>,
+                                       tensor<64x64x3x3xf16>, tensor<64xf16>)
+                                   outs(%o, %sync, %acc :
+                                        tensor<1x64x56x56xf16>,
+                                        tensor<80xi8>, tensor<802816xi8>)
          {code_object = "...", kernel_name = "main", grid_size = 20 : i64,
           block_size = 256 : i64, kernargs = array<i8: ...>,
-          pointer_offsets = array<i64: 32, 40, 88, 48>}
-         : tensor<1x64x56x56xf32>
+          pointer_offsets = array<i64: 32, 40, 88, 48, 208, 216>,
+          scratch_zero_init = array<i1: true, true>}
+         : tensor<1x64x56x56xf16>, tensor<80xi8>, tensor<802816xi8>
     ```
   }];
 
@@ -724,18 +736,21 @@ def Hip_WinogradConvOp : Hip_DpsOp_AutoReifyInfer<"winograd_conv"> {
     Hip_TensorOrMemRef:$weights,
     Optional<Hip_TensorOrMemRef>:$bias,
     Hip_TensorOrMemRef:$output,
+    Variadic<Hip_TensorOrMemRef>:$scratch,
     StrAttr:$code_object,
     StrAttr:$kernel_name,
     I64Attr:$grid_size,
     I64Attr:$block_size,
     DenseI8ArrayAttr:$kernargs,
-    DenseI64ArrayAttr:$pointer_offsets
+    DenseI64ArrayAttr:$pointer_offsets,
+    DefaultValuedAttr<DenseBoolArrayAttr, "{}">:$scratch_zero_init
   );
 
   let assemblyFormat = [{
     `(` $ctx `)` `ins` `(` $input `,` $weights (`,` $bias^)? `:`
     type($input) `,` type($weights) (`,` type($bias)^)? `)`
-    `outs` `(` $output `:` type($output) `)`
+    `outs` `(` $output (`,` $scratch^)? `:` type($output)
+    (`,` type($scratch)^)? `)`
     attr-dict (`:` type($result_tensors)^ )?
   }];
   let hasVerifier = 1;

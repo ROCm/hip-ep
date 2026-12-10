@@ -47,14 +47,18 @@ def _require_amdmlss_build(request) -> None:
         pytest.skip("EP was built without HIPDNN_EP_ENABLE_AMDMLSS")
 
 
-def _make_conv_model(in_shape: list[int], out_channels: int, bias: bool, relu: bool, seed: int):
+def _make_conv_model(
+    in_shape: list[int], out_channels: int, bias: bool, relu: bool, dtype, seed: int
+):
     rng = np.random.default_rng(seed)
-    w = rng.uniform(-0.5, 0.5, [out_channels, in_shape[1], 3, 3]).astype(np.float32)
-    initializers = [helper.make_tensor("W", TensorProto.FLOAT, w.shape, w.ravel())]
+    elem = TensorProto.FLOAT16 if dtype == np.float16 else TensorProto.FLOAT
+    # Small weights keep the f16 sums of 576 products well inside range.
+    w = rng.uniform(-0.1, 0.1, [out_channels, in_shape[1], 3, 3]).astype(dtype)
+    initializers = [helper.make_tensor("W", elem, w.shape, w.ravel())]
     inputs = ["X", "W"]
     if bias:
-        b = rng.uniform(-0.5, 0.5, [out_channels]).astype(np.float32)
-        initializers.append(helper.make_tensor("B", TensorProto.FLOAT, b.shape, b))
+        b = rng.uniform(-0.5, 0.5, [out_channels]).astype(dtype)
+        initializers.append(helper.make_tensor("B", elem, b.shape, b.ravel()))
         inputs.append("B")
     conv_out = "C" if relu else "Y"
     nodes = [
@@ -72,8 +76,8 @@ def _make_conv_model(in_shape: list[int], out_channels: int, bias: bool, relu: b
     out_shape = [in_shape[0], out_channels, *in_shape[2:]]
     return make_model_from_nodes(
         nodes,
-        [helper.make_tensor_value_info("X", TensorProto.FLOAT, in_shape)],
-        [helper.make_tensor_value_info("Y", TensorProto.FLOAT, out_shape)],
+        [helper.make_tensor_value_info("X", elem, in_shape)],
+        [helper.make_tensor_value_info("Y", elem, out_shape)],
         initializers=initializers,
         opset=13,
     )
@@ -92,6 +96,11 @@ def _assert_winograd_launched(dump_dir: Path) -> None:
         pytest.fail("a convolution still runs on the HIP convolution kernel")
 
 
+# f32 takes the Base kernel with no scratch. f16 takes the Base kernel with
+# two zeroed scratch buffers (sync counters and f32 accumulators), pooled like
+# any transient; the two f16 convolutions in a row check that a reused buffer
+# is zeroed again before the second launch.
+@pytest.mark.parametrize("dtype", [np.float32, np.float16], ids=["f32", "f16"])
 @pytest.mark.parametrize(
     "in_shape,out_channels,bias,relu",
     [
@@ -104,15 +113,64 @@ def _assert_winograd_launched(dump_dir: Path) -> None:
     ],
     ids=["bias", "no_bias", "bias_relu", "batch2"],
 )
-def test_conv3x3_winograd(model_runner, monkeypatch, request, in_shape, out_channels, bias, relu):
+def test_conv3x3_winograd(
+    model_runner, monkeypatch, request, in_shape, out_channels, bias, relu, dtype
+):
     _require_amdmlss_build(request)
     monkeypatch.setenv("HIPDNN_EP_WINOGRAD", "1")
     monkeypatch.setenv("HIPDNN_EP_STRICT", "1")
     with tempfile.TemporaryDirectory(prefix="conv-winograd-") as dump_dir:
         monkeypatch.setenv("HIPDNN_EP_IR_DUMP_PATH", str(Path(dump_dir) / "ir.mlir"))
         monkeypatch.setenv("HIPDNN_EP_IR_DUMP_AFTER_ONLY", "1")
-        model = _make_conv_model(in_shape, out_channels, bias, relu, seed=3)
-        x = np.random.default_rng(7).uniform(-1, 1, in_shape).astype(np.float32)
+        model = _make_conv_model(in_shape, out_channels, bias, relu, dtype, seed=3)
+        x = np.random.default_rng(7).uniform(-1, 1, in_shape).astype(dtype)
         actual, expected = model_runner.run_sample(model, [x])
         _assert_winograd_launched(Path(dump_dir))
-    compare_outputs(actual, expected, atol=1e-3, rtol=1e-3)
+    tolerance = 1e-2 if dtype == np.float16 else 1e-3
+    compare_outputs(actual, expected, atol=tolerance, rtol=tolerance)
+
+
+def _make_two_conv_model(shape: list[int], seed: int):
+    rng = np.random.default_rng(seed)
+    channels = shape[1]
+    initializers = []
+    nodes = []
+    for index, (src, dst) in enumerate([("X", "C"), ("C", "Y")]):
+        w = rng.uniform(-0.1, 0.1, [channels, channels, 3, 3]).astype(np.float16)
+        b = rng.uniform(-0.5, 0.5, [channels]).astype(np.float16)
+        initializers += [
+            helper.make_tensor(f"W{index}", TensorProto.FLOAT16, w.shape, w.ravel()),
+            helper.make_tensor(f"B{index}", TensorProto.FLOAT16, b.shape, b),
+        ]
+        nodes.append(
+            helper.make_node(
+                "Conv",
+                [src, f"W{index}", f"B{index}"],
+                [dst],
+                kernel_shape=[3, 3],
+                pads=[1, 1, 1, 1],
+                strides=[1, 1],
+            )
+        )
+    return make_model_from_nodes(
+        nodes,
+        [helper.make_tensor_value_info("X", TensorProto.FLOAT16, shape)],
+        [helper.make_tensor_value_info("Y", TensorProto.FLOAT16, shape)],
+        initializers=initializers,
+        opset=13,
+    )
+
+
+def test_conv3x3_winograd_f16_chain(model_runner, monkeypatch, request):
+    _require_amdmlss_build(request)
+    monkeypatch.setenv("HIPDNN_EP_WINOGRAD", "1")
+    monkeypatch.setenv("HIPDNN_EP_STRICT", "1")
+    shape = [1, 64, 56, 56]
+    with tempfile.TemporaryDirectory(prefix="conv-winograd-") as dump_dir:
+        monkeypatch.setenv("HIPDNN_EP_IR_DUMP_PATH", str(Path(dump_dir) / "ir.mlir"))
+        monkeypatch.setenv("HIPDNN_EP_IR_DUMP_AFTER_ONLY", "1")
+        model = _make_two_conv_model(shape, seed=5)
+        x = np.random.default_rng(9).uniform(-1, 1, shape).astype(np.float16)
+        actual, expected = model_runner.run_sample(model, [x])
+        _assert_winograd_launched(Path(dump_dir))
+    compare_outputs(actual, expected, atol=1e-2, rtol=1e-2)

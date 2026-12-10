@@ -938,10 +938,14 @@ int wrap_rocmlir_prefill(RuntimeState *state, void *buffer, int64_t count,
 // module-level constant, over a 1-D grid of `grid_size` blocks of
 // `block_size` threads. `kernargs` is the kernel's packed argument buffer of
 // `size` bytes, laid out by the compiler (immediates and operand pointers).
-// A failure also sets the device error flag.
+// Before the launch, on the same stream, each of the `num_zero` device buffers
+// `zero_buffers[i]` is filled with `zero_bytes[i]` zero bytes: scratch the
+// kernel requires to start at zero. A failure also sets the device error flag.
 int wrap_launch_code_object(RuntimeState *state, const void *code_object,
                             const char *func_name, int64_t block_size,
-                            int64_t grid_size, void *kernargs, size_t size);
+                            int64_t grid_size, void *kernargs, size_t size,
+                            void *const *zero_buffers,
+                            const int64_t *zero_bytes, int64_t num_zero);
 
 // GroupQueryAttention operation wrapper (Full MS spec)
 // Called by generated IR for onnx.Custom(GroupQueryAttention) lowering

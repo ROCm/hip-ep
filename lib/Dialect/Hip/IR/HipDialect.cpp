@@ -905,11 +905,13 @@ void RocMlirOp::getEffects(
 }
 
 //===----------------------------------------------------------------------===//
-// WinogradConvOp: ins(input, weights, bias), outs(output)
+// WinogradConvOp: ins(input, weights, bias), outs(output, scratch...)
 //===----------------------------------------------------------------------===//
 
+// The output and the scratch buffers are adjacent, the last operands.
 MutableOperandRange WinogradConvOp::getDpsInitsMutable() {
-  return getOutputMutable();
+  unsigned first = getOutputMutable().getOperandNumber();
+  return MutableOperandRange(getOperation(), first, 1 + getScratch().size());
 }
 
 void WinogradConvOp::getEffects(
@@ -926,10 +928,21 @@ LogicalResult WinogradConvOp::verify() {
     return emitOpError("requires a code object and a kernel name");
   if (getGridSize() <= 0 || getBlockSize() <= 0)
     return emitOpError("requires a positive grid and block size");
+  // The lowering zero-fills each such buffer over its whole static size.
+  if (getScratchZeroInit().size() != getScratch().size())
+    return emitOpError("requires one scratch_zero_init entry per scratch "
+                       "buffer");
+  for (Value scratch : getScratch()) {
+    auto type = cast<ShapedType>(scratch.getType());
+    if (!type.hasStaticShape() || !type.getElementType().isIntOrFloat() ||
+        type.getElementTypeBitWidth() % 8 != 0)
+      return emitOpError("requires statically shaped scratch buffers of "
+                         "whole-byte elements");
+  }
   // The lowering stores one 8-byte pointer per operand into the argument
   // buffer, so each slot has to lie inside it on a pointer boundary.
   ArrayRef<int64_t> offsets = getPointerOffsets();
-  const size_t numPointers = getBias() ? 4 : 3;
+  const size_t numPointers = (getBias() ? 4 : 3) + getScratch().size();
   if (offsets.size() != numPointers)
     return emitOpError("requires one pointer offset per operand (")
            << numPointers << "), got " << offsets.size();
@@ -939,6 +952,13 @@ LogicalResult WinogradConvOp::verify() {
       return emitOpError("pointer offset ")
              << offset << " is not an 8-byte slot inside the " << kernargsSize
              << "-byte argument buffer";
+  // One result per outs operand on tensors, none on memrefs.
+  ValueRange inits = OperandRange(getDpsInitsMutable());
+  if (!isa<RankedTensorType>(getOutput().getType()))
+    return getNumResults() == 0 ? success()
+                                : emitOpError("on memrefs has no results");
+  if (!llvm::equal(getResultTypes(), inits.getTypes()))
+    return emitOpError("requires one result per outs operand, of its type");
   return success();
 }
 

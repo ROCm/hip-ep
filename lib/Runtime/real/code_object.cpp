@@ -103,7 +103,9 @@ int launch_code_object(RuntimeState *state, const void *code_object,
 // the whole argument buffer, so this only launches it.
 int wrap_launch_code_object(RuntimeState *state, const void *code_object,
                             const char *func_name, int64_t block_size,
-                            int64_t grid_size, void *kernargs, size_t size) {
+                            int64_t grid_size, void *kernargs, size_t size,
+                            void *const *zero_buffers,
+                            const int64_t *zero_bytes, int64_t num_zero) {
   if (!state) {
     fprintf(stderr, "Invalid state in wrap_launch_code_object\n");
     return -1;
@@ -117,7 +119,8 @@ int wrap_launch_code_object(RuntimeState *state, const void *code_object,
     return status;
   };
   if (!code_object || !func_name || !kernargs || block_size <= 0 ||
-      grid_size <= 0) {
+      grid_size <= 0 || num_zero < 0 ||
+      (num_zero > 0 && (!zero_buffers || !zero_bytes))) {
     fprintf(stderr, "Invalid arguments in wrap_launch_code_object\n");
     return finish(-1);
   }
@@ -136,6 +139,20 @@ int wrap_launch_code_object(RuntimeState *state, const void *code_object,
                     "grid_size=%lld, kernargs_size=%zu)\n",
                     func_name, (long long)block_size, (long long)grid_size,
                     size);
+
+  // Pooled scratch holds whatever the previous op left, so the fills run on
+  // every launch, on the launch's stream.
+  hipStream_t stream =
+      static_cast<hipStream_t>(hipdnn_ep_state_get_stream(state));
+  for (int64_t i = 0; i < num_zero; ++i) {
+    hipError_t err = hipMemsetAsync(zero_buffers[i], 0,
+                                    static_cast<size_t>(zero_bytes[i]), stream);
+    if (err != hipSuccess) {
+      fprintf(stderr, "wrap_launch_code_object: hipMemsetAsync failed: %s\n",
+              hipGetErrorString(err));
+      return finish(-1);
+    }
+  }
 
   return finish(hipdnn_ep_real::launch_code_object(
       state, code_object, func_name, block_size, grid_size, kernargs, size));

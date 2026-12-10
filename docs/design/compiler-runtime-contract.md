@@ -319,9 +319,10 @@ call:
 
 ```text
 memcpy(kernargs, kernargs_template, size)
-store operand_ptr, kernargs + pointer_offsets[i]     (input, weights[, bias], output)
+store operand_ptr, kernargs + pointer_offsets[i]
+      (input, weights[, bias], output, scratch...)
 wrap_launch_code_object(state, code_object, func_name, block_size, grid_size,
-                        kernargs, size)
+                        kernargs, size, zero_buffers, zero_bytes, num_zero)
 ```
 
 - `code_object` is the loadable (ET_DYN) HSA code object that
@@ -335,6 +336,12 @@ wrap_launch_code_object(state, code_object, func_name, block_size, grid_size,
   chose them. `wrap_launch_code_object` calls the runtime's
   `launch_code_object`, which `wrap_rocmlir` shares, and also sets the device
   error flag on failure.
+- `zero_buffers[i]` is filled with `zero_bytes[i]` zero bytes on the session
+  stream before the launch: the scratch buffers whose `scratch_zero_init` entry
+  is set (synchronization counters and accumulators the kernel expects at
+  zero). Pooled scratch holds whatever its previous user left, so the fill runs
+  on every launch. `zero_buffers` and `zero_bytes` are null when `num_zero` is
+  0.
 
 See [winograd-conv.md](winograd-conv.md).
 
