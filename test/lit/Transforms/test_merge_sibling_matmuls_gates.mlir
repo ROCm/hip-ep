@@ -381,3 +381,141 @@ func.func @main_graph(%ctx: !hip.context, %x: tensor<4x2xf32>)
   %r1 = hip.matmul(%ctx) ins(%m, %w2 : tensor<4x1xf32>, tensor<1x3xf32>) outs(%e3 : tensor<4x3xf32>) : tensor<4x3xf32>
   return %r0, %r1 : tensor<4x3xf32>, tensor<4x3xf32>
 }
+
+// -----
+
+// The merged matmul has 64 columns and a reduction of 1024, which rocMLIR
+// splits across workgroups, and that keeps only linear epilogue ops. A relu on
+// the merged result would be a kernel of its own; on the slices it is the
+// prologue of each reader. The merge stays and the relus stay on the slices.
+// CHECK-LABEL: func.func @main_graph
+// CHECK:         hip.matmul(%arg0) ins(%arg1, %{{.*}} : tensor<4x1024xf32>, tensor<1024x64xf32>)
+// CHECK-NOT:     hip.max
+// CHECK:         tensor.extract_slice
+// CHECK:         hip.max
+func.func @main_graph(%ctx: !hip.context, %x: tensor<4x1024xf32>)
+    -> (tensor<4x3xf32>, tensor<4x3xf32>) {
+  %w0 = hip.constant {value = dense<1.0> : tensor<1024x32xf32>} : tensor<1024x32xf32>
+  %w1 = hip.constant {value = dense<2.0> : tensor<1024x32xf32>} : tensor<1024x32xf32>
+  %w2 = hip.constant {value = dense<3.0> : tensor<32x3xf32>} : tensor<32x3xf32>
+  %zero = hip.constant {value = dense<0.0> : tensor<f32>} : tensor<f32>
+  %e0 = tensor.empty() : tensor<4x32xf32>
+  %e1 = tensor.empty() : tensor<4x32xf32>
+  %p = hip.matmul(%ctx) ins(%x, %w0 : tensor<4x1024xf32>, tensor<1024x32xf32>) outs(%e0 : tensor<4x32xf32>) : tensor<4x32xf32>
+  %q = hip.matmul(%ctx) ins(%x, %w1 : tensor<4x1024xf32>, tensor<1024x32xf32>) outs(%e1 : tensor<4x32xf32>) : tensor<4x32xf32>
+  %pe = tensor.empty() : tensor<4x32xf32>
+  %qe = tensor.empty() : tensor<4x32xf32>
+  %pr = hip.max(%ctx) ins(%p, %zero : tensor<4x32xf32>, tensor<f32>) outs(%pe : tensor<4x32xf32>) : tensor<4x32xf32>
+  %qr = hip.max(%ctx) ins(%q, %zero : tensor<4x32xf32>, tensor<f32>) outs(%qe : tensor<4x32xf32>) : tensor<4x32xf32>
+  %e2 = tensor.empty() : tensor<4x3xf32>
+  %e3 = tensor.empty() : tensor<4x3xf32>
+  %r0 = hip.matmul(%ctx) ins(%pr, %w2 : tensor<4x32xf32>, tensor<32x3xf32>) outs(%e2 : tensor<4x3xf32>) : tensor<4x3xf32>
+  %r1 = hip.matmul(%ctx) ins(%qr, %w2 : tensor<4x32xf32>, tensor<32x3xf32>) outs(%e3 : tensor<4x3xf32>) : tensor<4x3xf32>
+  return %r0, %r1 : tensor<4x3xf32>, tensor<4x3xf32>
+}
+
+// -----
+
+// The anchor fusion splits a prologue at a broadcast, so the add before the
+// expand and the add after it are two modules, and the second one's two
+// full-size loads are repeated on each of the five reloads of the 640-column
+// reader: 2 x 5 loads exceed the budget although neither add alone has a full
+// bias. The slice would be copied, so the sibling stays.
+// CHECK-LABEL: func.func @main_graph
+// CHECK-NOT:     tensor.extract_slice
+func.func @main_graph(%ctx: !hip.context, %x: tensor<4x2xf32>,
+                      %b: tensor<4x1xf32>, %c: tensor<4x4xf32>)
+    -> (tensor<4x640xf32>, tensor<4x640xf32>) {
+  %w0 = hip.constant {value = dense<1.0> : tensor<2x1xf32>} : tensor<2x1xf32>
+  %w1 = hip.constant {value = dense<2.0> : tensor<2x1xf32>} : tensor<2x1xf32>
+  %w2 = hip.constant {value = dense<3.0> : tensor<1x640xf32>} : tensor<1x640xf32>
+  %w3 = hip.constant {value = dense<4.0> : tensor<4x640xf32>} : tensor<4x640xf32>
+  %shape = arith.constant dense<[4, 4]> : tensor<2xi64>
+  %e0 = tensor.empty() : tensor<4x1xf32>
+  %e1 = tensor.empty() : tensor<4x1xf32>
+  %p = hip.matmul(%ctx) ins(%x, %w0 : tensor<4x2xf32>, tensor<2x1xf32>) outs(%e0 : tensor<4x1xf32>) : tensor<4x1xf32>
+  %q = hip.matmul(%ctx) ins(%x, %w1 : tensor<4x2xf32>, tensor<2x1xf32>) outs(%e1 : tensor<4x1xf32>) : tensor<4x1xf32>
+  %e2 = tensor.empty() : tensor<4x640xf32>
+  %r0 = hip.matmul(%ctx) ins(%p, %w2 : tensor<4x1xf32>, tensor<1x640xf32>) outs(%e2 : tensor<4x640xf32>) : tensor<4x640xf32>
+  %ae = tensor.empty() : tensor<4x1xf32>
+  %a = hip.add(%ctx) ins(%q, %b : tensor<4x1xf32>, tensor<4x1xf32>) outs(%ae : tensor<4x1xf32>) -> tensor<4x1xf32>
+  %xe = tensor.empty() : tensor<4x4xf32>
+  %x4 = hip.expand(%ctx) ins(%a, %shape : tensor<4x1xf32>, tensor<2xi64>) outs(%xe : tensor<4x4xf32>) : tensor<4x4xf32>
+  %se = tensor.empty() : tensor<4x4xf32>
+  %s = hip.add(%ctx) ins(%x4, %c : tensor<4x4xf32>, tensor<4x4xf32>) outs(%se : tensor<4x4xf32>) -> tensor<4x4xf32>
+  %e3 = tensor.empty() : tensor<4x640xf32>
+  %r1 = hip.matmul(%ctx) ins(%s, %w3 : tensor<4x4xf32>, tensor<4x640xf32>) outs(%e3 : tensor<4x640xf32>) : tensor<4x640xf32>
+  return %r0, %r1 : tensor<4x640xf32>, tensor<4x640xf32>
+}
+
+// -----
+
+// An expand to a shape computed at run time cannot be cloned into the kernel,
+// so it stays in main_graph and copies the slice it reads.
+// CHECK-LABEL: func.func @main_graph
+// CHECK-NOT:     tensor.extract_slice
+func.func @main_graph(%ctx: !hip.context, %x: tensor<4x2xf32>,
+                      %shape: tensor<2xi64>)
+    -> (tensor<4x3xf32>, tensor<4x3xf32>) {
+  %w0 = hip.constant {value = dense<1.0> : tensor<2x1xf32>} : tensor<2x1xf32>
+  %w1 = hip.constant {value = dense<2.0> : tensor<2x1xf32>} : tensor<2x1xf32>
+  %w2 = hip.constant {value = dense<3.0> : tensor<1x3xf32>} : tensor<1x3xf32>
+  %w3 = hip.constant {value = dense<4.0> : tensor<3x3xf32>} : tensor<3x3xf32>
+  %e0 = tensor.empty() : tensor<4x1xf32>
+  %e1 = tensor.empty() : tensor<4x1xf32>
+  %p = hip.matmul(%ctx) ins(%x, %w0 : tensor<4x2xf32>, tensor<2x1xf32>) outs(%e0 : tensor<4x1xf32>) : tensor<4x1xf32>
+  %q = hip.matmul(%ctx) ins(%x, %w1 : tensor<4x2xf32>, tensor<2x1xf32>) outs(%e1 : tensor<4x1xf32>) : tensor<4x1xf32>
+  %e2 = tensor.empty() : tensor<4x3xf32>
+  %r0 = hip.matmul(%ctx) ins(%p, %w2 : tensor<4x1xf32>, tensor<1x3xf32>) outs(%e2 : tensor<4x3xf32>) : tensor<4x3xf32>
+  %xe = tensor.empty() : tensor<4x3xf32>
+  %x3 = hip.expand(%ctx) ins(%q, %shape : tensor<4x1xf32>, tensor<2xi64>) outs(%xe : tensor<4x3xf32>) : tensor<4x3xf32>
+  %e3 = tensor.empty() : tensor<4x3xf32>
+  %r1 = hip.matmul(%ctx) ins(%x3, %w3 : tensor<4x3xf32>, tensor<3x3xf32>) outs(%e3 : tensor<4x3xf32>) : tensor<4x3xf32>
+  return %r0, %r1 : tensor<4x3xf32>, tensor<4x3xf32>
+}
+
+// -----
+
+// A pointwise op that takes a second tensor joins an elementwise module only
+// when its init is a tensor.empty. This add writes into a graph input, so it
+// stays a HIP op that needs a contiguous copy of the slice.
+// CHECK-LABEL: func.func @main_graph
+// CHECK-NOT:     tensor.extract_slice
+func.func @main_graph(%ctx: !hip.context, %x: tensor<4x2xf32>,
+                      %b: tensor<4x1xf32>, %init: tensor<4x1xf32>)
+    -> (tensor<4x3xf32>, tensor<4x3xf32>) {
+  %w0 = hip.constant {value = dense<1.0> : tensor<2x1xf32>} : tensor<2x1xf32>
+  %w1 = hip.constant {value = dense<2.0> : tensor<2x1xf32>} : tensor<2x1xf32>
+  %w2 = hip.constant {value = dense<3.0> : tensor<1x3xf32>} : tensor<1x3xf32>
+  %e0 = tensor.empty() : tensor<4x1xf32>
+  %e1 = tensor.empty() : tensor<4x1xf32>
+  %p = hip.matmul(%ctx) ins(%x, %w0 : tensor<4x2xf32>, tensor<2x1xf32>) outs(%e0 : tensor<4x1xf32>) : tensor<4x1xf32>
+  %q = hip.matmul(%ctx) ins(%x, %w1 : tensor<4x2xf32>, tensor<2x1xf32>) outs(%e1 : tensor<4x1xf32>) : tensor<4x1xf32>
+  %a = hip.add(%ctx) ins(%q, %b : tensor<4x1xf32>, tensor<4x1xf32>) outs(%init : tensor<4x1xf32>) -> tensor<4x1xf32>
+  %e2 = tensor.empty() : tensor<4x3xf32>
+  %e3 = tensor.empty() : tensor<4x3xf32>
+  %r0 = hip.matmul(%ctx) ins(%p, %w2 : tensor<4x1xf32>, tensor<1x3xf32>) outs(%e2 : tensor<4x3xf32>) : tensor<4x3xf32>
+  %r1 = hip.matmul(%ctx) ins(%a, %w2 : tensor<4x1xf32>, tensor<1x3xf32>) outs(%e3 : tensor<4x3xf32>) : tensor<4x3xf32>
+  return %r0, %r1 : tensor<4x3xf32>, tensor<4x3xf32>
+}
+
+// -----
+
+// A kernel carries no f64 tensor, so the slices would be copied.
+// CHECK-LABEL: func.func @main_graph
+// CHECK-NOT:     tensor.extract_slice
+func.func @main_graph(%ctx: !hip.context, %x: tensor<4x2xf64>)
+    -> (tensor<4x3xf64>, tensor<4x3xf64>) {
+  %w0 = hip.constant {value = dense<1.0> : tensor<2x1xf64>} : tensor<2x1xf64>
+  %w1 = hip.constant {value = dense<2.0> : tensor<2x1xf64>} : tensor<2x1xf64>
+  %w2 = hip.constant {value = dense<3.0> : tensor<1x3xf64>} : tensor<1x3xf64>
+  %e0 = tensor.empty() : tensor<4x1xf64>
+  %e1 = tensor.empty() : tensor<4x1xf64>
+  %p = hip.matmul(%ctx) ins(%x, %w0 : tensor<4x2xf64>, tensor<2x1xf64>) outs(%e0 : tensor<4x1xf64>) : tensor<4x1xf64>
+  %q = hip.matmul(%ctx) ins(%x, %w1 : tensor<4x2xf64>, tensor<2x1xf64>) outs(%e1 : tensor<4x1xf64>) : tensor<4x1xf64>
+  %e2 = tensor.empty() : tensor<4x3xf64>
+  %e3 = tensor.empty() : tensor<4x3xf64>
+  %r0 = hip.matmul(%ctx) ins(%p, %w2 : tensor<4x1xf64>, tensor<1x3xf64>) outs(%e2 : tensor<4x3xf64>) : tensor<4x3xf64>
+  %r1 = hip.matmul(%ctx) ins(%q, %w2 : tensor<4x1xf64>, tensor<1x3xf64>) outs(%e3 : tensor<4x3xf64>) : tensor<4x3xf64>
+  return %r0, %r1 : tensor<4x3xf64>, tensor<4x3xf64>
+}

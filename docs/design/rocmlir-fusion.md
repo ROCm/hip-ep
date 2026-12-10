@@ -45,8 +45,12 @@ kernel (a floating-point mod does not) and takes the slice as an input; its othe
 tensor inputs (a bias, say) must be static, since the prologue module takes them
 as kernel inputs. Their full-size loads, repeated on each reload of the anchor
 operand, must fit the same budget the anchor planner applies to a prologue
-(itsPrologueLoadBudget); otherwise the planner leaves the op outside the
-kernel and the slice is copied. The anchor reads the slice as data
+((its prologue load budget), applied per prologue module: a broadcast or a slice
+ends one module and starts the next, and an expand to a run-time shape stays
+outside. A pointwise op with a second tensor input must start from a
+`tensor.empty`, and every tensor on the path must be a kernel I/O type (not
+f64). Otherwise the planner leaves the op outside the kernel and the slice is
+copied. The anchor reads the slice as data
 (a filter, bias or gemm C does not count) and has only static operands. The anchor pass then
 takes the slice as a view of the anchor operand or inside a prologue module. A
 graph output, a reader in a nested region, or a HIP-op reader would copy it.
@@ -60,7 +64,10 @@ An epilogue op must map one tensor operand element by element, take only inline
 scalar constants besides it, keep the type, lower inside a kernel, and be the
 only reader of the op before it. An op is cloned before the first member, so any
 other operand it keeps (a context, say) must be defined before that member;
-otherwise the op and the ops after it stay on the slices.
+otherwise the op and the ops after it stay on the slices. A float matmul or
+gemm that the merge widens to at most 64 columns over a reduction at least 16
+times as deep relies on split-K (see the anchor planning below), so only the
+leading ops it keeps under split-K move.
 
 The pass runs first so that `hip-rocmlir-prepare-quant` splits a merged
 matmul_nbits like any other.

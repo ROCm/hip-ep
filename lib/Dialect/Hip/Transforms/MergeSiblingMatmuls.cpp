@@ -483,6 +483,34 @@ size_t hoistablePrefix(ArrayRef<Operation *> epilogue, size_t count,
   return count;
 }
 
+/// How many of the first `count` ops of `epilogue` the merged op's kernel can
+/// take as its epilogue. A float matmul or gemm with few columns and a long
+/// reduction relies on split-K, which the anchor fusion keeps only for linear
+/// epilogue ops and f32/f16 outputs. Merging widens the columns, so a group
+/// whose members each relied on split-K may still rely on it, or may start
+/// to: hoisting an op the kernel then cannot take would leave it a kernel of
+/// its own, where on the slices it was a prologue of the readers.
+size_t splitKEpiloguePrefix(ArrayRef<Operation *> epilogue, size_t count,
+                            const Sibling &first, int64_t totalN) {
+  if (first.kind != Kind::Matmul && first.kind != Kind::Gemm)
+    return count;
+  if (!isa<FloatType>(first.elementType) || totalN > kSplitKMaxColumns ||
+      first.k < kSplitKMinDepthPerColumn * totalN)
+    return count;
+  DenseSet<Value> fromKernel{first.op->getResult(0)};
+  size_t prefix = 0;
+  for (size_t n : llvm::seq<size_t>(count)) {
+    Operation *op = epilogue[n];
+    if (!isSplitKEpilogueOp(*op, fromKernel))
+      break;
+    fromKernel.insert(op->getResult(0));
+    Type type = getElementTypeOrSelf(op->getResult(0).getType());
+    if (type.isF32() || type.isF16())
+      prefix = n + 1;
+  }
+  return prefix;
+}
+
 /// Merges `group` (two or more members, in block order). Returns false,
 /// leaving the IR unchanged, when a weight or bias cannot be read.
 bool mergeGroup(const Group &group, IRRewriter &rewriter,
@@ -602,8 +630,9 @@ bool mergeGroup(const Group &group, IRRewriter &rewriter,
   SmallVector<SmallVector<Operation *>> epilogues;
   for (const Sibling &s : group.members)
     epilogues.push_back(getEpilogue(s.op->getResult(0), s.op->getBlock()));
-  const size_t common = hoistablePrefix(
+  size_t common = hoistablePrefix(
       epilogues.front(), commonEpilogueLength(epilogues), first.op, dominance);
+  common = splitKEpiloguePrefix(epilogues.front(), common, first, totalN);
   Value mergedValue = merged->getResult(0);
   for (Operation *op : ArrayRef(epilogues.front()).take_front(common)) {
     OpOperand *data = getDataOperand(op);
@@ -697,13 +726,29 @@ bool mergeGroup(const Group &group, IRRewriter &rewriter,
 /// read the slice as a data root (a filter, bias or gemm C is not) and have
 /// only static operands, since the anchor fusion outlines no anchor with a
 /// dynamic operand.
+///
+/// Every value on the path, and every tensor the pointwise ops add, is a
+/// kernel input or output, so its type must be one the kernel can carry.
 bool readByKernel(Value value, Block *block) {
-  // The tensors the prologue loads besides the path itself, and the largest
-  // result along it. The anchor fusion refuses a prologue whose full-size
-  // loads, repeated on every reload of the operand, cost more than computing
-  // it once in a kernel of its own, and then the slice is copied.
-  SmallVector<Value> loads{value};
-  int64_t resultSize = 0;
+  // The prologue is planned as modules of pointwise ops. A broadcast or a
+  // slice stays outside a module, so it ends one and its result starts the
+  // next. Each module records the tensors it loads and its largest result:
+  // the anchor fusion refuses a prologue whose full-size loads, repeated on
+  // every reload of the operand, cost more than computing it once in a kernel
+  // of its own, and then the slice is copied. A module of several inputs
+  // needs the ops that form it to start from an empty destination.
+  struct Module {
+    SmallVector<Value> loads;
+    int64_t resultSize = 0;
+    bool fixedInit = false;
+  };
+  SmallVector<Module> modules(1);
+  modules.back().loads.push_back(value);
+  auto numElements = [](Value v) {
+    return cast<ShapedType>(v.getType()).getNumElements();
+  };
+  if (!isKernelIOValue(value))
+    return false;
   while (value.hasOneUse()) {
     OpOperand &use = *value.use_begin();
     Operation *reader = use.getOwner();
@@ -723,31 +768,66 @@ bool readByKernel(Value value, Block *block) {
           });
       if (!dataRoot)
         return false;
-      return loads.size() == 1 ||
-             fitsPrologueLoadBudget(1, countFullSizeLoads(loads, resultSize),
-                                    estimateActivationReloads(reader));
-    }
-    if (getFusableViewKind(reader)) {
-      if (reader->getNumResults() != 1)
+      if (!isKernelIOValue(reader->getResult(0)))
         return false;
+      // The planner takes the modules from the anchor outwards, each module's
+      // loads repeating on every reload of the ones nearer the anchor.
+      modules.back().resultSize =
+          std::max(modules.back().resultSize, numElements(value));
+      int64_t reloads = estimateActivationReloads(reader);
+      int64_t fullSizeLoads = 1;
+      for (const Module &module : llvm::reverse(modules)) {
+        if (module.loads.size() == 1)
+          continue;
+        if (module.fixedInit)
+          return false;
+        int64_t moduleLoads =
+            countFullSizeLoads(module.loads, module.resultSize);
+        if (!fitsPrologueLoadBudget(fullSizeLoads, moduleLoads, reloads))
+          return false;
+        fullSizeLoads += moduleLoads - 1;
+      }
+      return true;
+    }
+    if (std::optional<ViewKind> kind = getFusableViewKind(reader)) {
+      // A view the kernel cannot absorb, an expand to a shape computed at run
+      // time, is copied, and so is the slice it reads.
+      if (reader->getNumResults() != 1 || !getDataInputs(reader, Value()))
+        return false;
+      if (*kind == ViewKind::Broadcast || *kind == ViewKind::Slice) {
+        modules.back().resultSize =
+            std::max(modules.back().resultSize, numElements(value));
+        modules.emplace_back();
+        modules.back().loads.push_back(reader->getResult(0));
+      }
     } else if (isFusablePointwise(reader) && isTosaLowerableInKernel(reader)) {
       // Other tensor inputs (a bias, an attention mask) become kernel inputs
       // of the prologue module, so the slice need not be their only tensor.
       auto dps = dyn_cast<DestinationStyleOpInterface>(reader);
       if (reader->getNumResults() != 1 || !dps || dps.isDpsInit(&use))
         return false;
+      Module &module = modules.back();
       // The context is a DPS input too, but loads nothing.
-      for (Value input : dps.getDpsInputs())
-        if (isa<ShapedType>(input.getType()) && input != value &&
-            !isInlineScalarConstant(input))
-          loads.push_back(input);
-      resultSize = std::max(
-          resultSize,
-          cast<ShapedType>(reader->getResult(0).getType()).getNumElements());
+      for (Value input : dps.getDpsInputs()) {
+        if (!isa<ShapedType>(input.getType()) || input == value ||
+            isInlineScalarConstant(input))
+          continue;
+        if (!isKernelIOValue(input))
+          return false;
+        module.loads.push_back(input);
+      }
+      // The elementwise module takes only ops whose init is a tensor.empty.
+      module.fixedInit |= llvm::any_of(dps.getDpsInits(), [](Value init) {
+        return !init.getDefiningOp<tensor::EmptyOp>();
+      });
+      module.resultSize =
+          std::max(module.resultSize, numElements(reader->getResult(0)));
     } else {
       return false;
     }
     value = reader->getResult(0);
+    if (!isKernelIOValue(value))
+      return false;
   }
   return false;
 }
