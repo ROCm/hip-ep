@@ -421,6 +421,96 @@ __global__ void softmax_row_2d_general_kernel(const T* in, T* out, int rows,
         exp2f((SoftmaxIO<T>::load(in_row[j]) - row_max) * LOG2E) * inv);
 }
 
+// The general kernel's three passes for a row too long to cache, over
+// `VEC`-element vectors with a `MAXT`-thread block. Each pass keeps `kInFlight`
+// vector loads of a thread in flight, so a decode-sized call (one row of a
+// vocabulary) is not bound by one load's latency per step. The aliasing
+// argument of the general kernel holds: a thread reads in pass 3 exactly the
+// vectors it then writes.
+template <typename T, int MAXT, int VEC>
+__global__ void __launch_bounds__(MAXT)
+    softmax_row_2d_long_kernel(const T* in, T* out, int rows, int cols) {
+  constexpr int kInFlight = 4;
+  using Raw = typename RawVec<VEC * sizeof(T)>::type;
+  const int row = blockIdx.x;
+  if (row >= rows)
+    return;
+  const Raw* in_vec = reinterpret_cast<const Raw*>(in + (size_t)row * cols);
+  Raw* out_vec = reinterpret_cast<Raw*>(out + (size_t)row * cols);
+  const int tid = threadIdx.x;
+  const int threads = blockDim.x;
+  const int num_waves = threads / HIPDNN_WAVE_SIZE;
+  const int row_vecs = cols / VEC;
+
+  extern __shared__ float smem[];
+
+  float local_max = -INFINITY;
+  for (int v0 = tid; v0 < row_vecs; v0 += kInFlight * threads) {
+    Raw raw[kInFlight];
+#pragma unroll
+    for (int k = 0; k < kInFlight; ++k) {
+      const int v = v0 + k * threads;
+      if (v < row_vecs)
+        raw[k] = in_vec[v];
+    }
+#pragma unroll
+    for (int k = 0; k < kInFlight; ++k) {
+      if (v0 + k * threads < row_vecs) {
+        const T* h = reinterpret_cast<const T*>(&raw[k]);
+#pragma unroll
+        for (int e = 0; e < VEC; ++e)
+          local_max = fmaxf(local_max, SoftmaxIO<T>::load(h[e]));
+      }
+    }
+  }
+  const float row_max =
+      block_reduce_max_f(local_max, smem, tid, num_waves, num_waves);
+
+  float local_sum = 0.0f;
+  for (int v0 = tid; v0 < row_vecs; v0 += kInFlight * threads) {
+    Raw raw[kInFlight];
+#pragma unroll
+    for (int k = 0; k < kInFlight; ++k) {
+      const int v = v0 + k * threads;
+      if (v < row_vecs)
+        raw[k] = in_vec[v];
+    }
+#pragma unroll
+    for (int k = 0; k < kInFlight; ++k) {
+      if (v0 + k * threads < row_vecs) {
+        const T* h = reinterpret_cast<const T*>(&raw[k]);
+#pragma unroll
+        for (int e = 0; e < VEC; ++e)
+          local_sum += exp2f((SoftmaxIO<T>::load(h[e]) - row_max) * LOG2E);
+      }
+    }
+  }
+  const float inv =
+      1.0f / block_reduce_sum_f(local_sum, smem, tid, num_waves, num_waves + 1);
+
+  for (int v0 = tid; v0 < row_vecs; v0 += kInFlight * threads) {
+    Raw raw[kInFlight];
+#pragma unroll
+    for (int k = 0; k < kInFlight; ++k) {
+      const int v = v0 + k * threads;
+      if (v < row_vecs)
+        raw[k] = in_vec[v];
+    }
+#pragma unroll
+    for (int k = 0; k < kInFlight; ++k) {
+      const int v = v0 + k * threads;
+      if (v < row_vecs) {
+        T* h = reinterpret_cast<T*>(&raw[k]);
+#pragma unroll
+        for (int e = 0; e < VEC; ++e)
+          h[e] = SoftmaxIO<T>::store(
+              exp2f((SoftmaxIO<T>::load(h[e]) - row_max) * LOG2E) * inv);
+        out_vec[v] = raw[k];
+      }
+    }
+  }
+}
+
 // --- Host dispatch ------------------------------------------------------
 
 size_t smem_bytes_for(int threads, int wave) {
@@ -577,6 +667,27 @@ int launch_softmax(void* stream_ptr, const void* input, void* output, int rows,
     } else {
       return launch_block_vec<T, kWideRowThreads, kBlockMaxElems>(
           stream, in, out, rows, cols, kWideRowThreads, wave, vec_bytes);
+    }
+  }
+
+  // Longer rows: three passes with the 1024-thread block and vector loads.
+  // The 256-thread scalar kernel took 85 us on one 65536-wide fp16 row
+  // (gfx1151), against 4.4 us for a 32768-wide row in registers.
+  if (cols <= INT_MAX - kWideRowThreads * 16) {
+    const int vec_bytes =
+        pick_vec_bytes(in, out, cols, static_cast<int>(sizeof(T)));
+    const size_t smem = smem_bytes_for(kWideRowThreads, wave);
+    auto go = [&](auto kernel) {
+      kernel<<<rows, kWideRowThreads, smem, stream>>>(in, out, rows, cols);
+      return hipGetLastError();
+    };
+    switch (vec_bytes) {
+    case 16:
+      return go(softmax_row_2d_long_kernel<T, kWideRowThreads, 16 / sizeof(T)>);
+    case 8:
+      return go(softmax_row_2d_long_kernel<T, kWideRowThreads, 8 / sizeof(T)>);
+    default:
+      return go(softmax_row_2d_long_kernel<T, kWideRowThreads, 1>);
     }
   }
 
