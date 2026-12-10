@@ -347,7 +347,7 @@ jobs:
 
           shopt -s nullglob
           # Each pattern must match at least one file in staging/bin.
-          for pat in amdgpu-ep.dll hip-backend.dll hipgpu.dll \
+          for pat in amdgpu-ep.dll hip-backend.dll amdmlss.dll hipgpu.dll \
                      'custom_kernels_*.dll' onnxruntime.dll onnxruntime-genai.dll \
                      'amdhip64*.dll' 'amd_comgr*.dll' 'hiprtc*.dll' \
                      hipblaslt.dll tensilelite-host.dll; do
