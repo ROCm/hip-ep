@@ -473,6 +473,7 @@ struct ConvertGgmlToHipPass
 
     RewritePatternSet fusionPatterns(&context);
     populateGgmlFusionPatterns(fusionPatterns);
+    populateGgmlArgsortPrefixFusionPatterns(fusionPatterns);
     populateGgmlRmsNormScaleFusionPatterns(fusionPatterns);
     if (failed(applyPatternsGreedily(module, std::move(fusionPatterns)))) {
       signalPassFailure();

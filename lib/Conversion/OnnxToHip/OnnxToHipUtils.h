@@ -16,9 +16,9 @@
 
 #include "hip/Conversion/HipConversionUtils.h"
 #include "hip/Conversion/OnnxToHip/Passes.h"
-#include "hip/Dialect/IR/HipDialect.h"
-#include "hip/Dialect/IR/HipShapeUtils.h"
-#include "hip/Dialect/Transforms/Passes.h"
+#include "hip/Dialect/Hip/IR/HipDialect.h"
+#include "hip/Dialect/Hip/IR/HipShapeUtils.h"
+#include "hip/Dialect/Hip/Transforms/Passes.h"
 #include "hip/datatype_abi.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
@@ -454,6 +454,8 @@ void populateAttentionConversionPatterns(RewritePatternSet &patterns,
                                          MLIRContext *ctx);
 void populateOnnxAttentionConversionPatterns(RewritePatternSet &patterns,
                                              MLIRContext *ctx);
+void populatePagedAttentionConversionPatterns(RewritePatternSet &patterns,
+                                              MLIRContext *ctx);
 void populateGatherConversionPatterns(RewritePatternSet &patterns,
                                       MLIRContext *ctx);
 void populateCompressConversionPatterns(RewritePatternSet &patterns,
@@ -559,6 +561,8 @@ void populateSliceConversionPatterns(RewritePatternSet &patterns,
                                      MLIRContext *ctx);
 void populateScatterNDConversionPatterns(RewritePatternSet &patterns,
                                          MLIRContext *ctx);
+void populateTensorScatterConversionPatterns(RewritePatternSet &patterns,
+                                             MLIRContext *ctx);
 void populateIdentityConversionPatterns(RewritePatternSet &patterns,
                                         MLIRContext *ctx);
 void populateOrConversionPatterns(RewritePatternSet &patterns,

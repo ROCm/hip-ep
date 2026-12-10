@@ -41,19 +41,19 @@ HIPDNN_EP_RT_EXPORT int wrap_bias_gelu(RuntimeState *state, void *data,
       state);
 
   if (!state || !data || !bias || !output) {
-    fprintf(stderr, "[REAL] wrap_bias_gelu: null argument\n");
+    fprintf(stderr, "error: [REAL] wrap_bias_gelu: null argument\n");
     return -1;
   }
   if (num_elements <= 0 || bias_len <= 0) {
     fprintf(stderr,
-            "[REAL] wrap_bias_gelu: invalid shape num_elements=%lld "
+            "error: [REAL] wrap_bias_gelu: invalid shape num_elements=%lld "
             "bias_len=%lld\n",
             (long long)num_elements, (long long)bias_len);
     return -1;
   }
   if (num_elements % bias_len != 0) {
     fprintf(stderr,
-            "[REAL] wrap_bias_gelu: num_elements (%lld) must be a "
+            "error: [REAL] wrap_bias_gelu: num_elements (%lld) must be a "
             "multiple of bias_len (%lld)\n",
             (long long)num_elements, (long long)bias_len);
     return -1;
@@ -62,7 +62,8 @@ HIPDNN_EP_RT_EXPORT int wrap_bias_gelu(RuntimeState *state, void *data,
   void *stream = hipdnn_ep_state_get_stream(state);
   int hip_dtype = hipdnn_ep_to_hip_dtype_bias_gelu(data_type);
   if (hip_dtype < 0) {
-    fprintf(stderr, "[REAL] wrap_bias_gelu: unsupported data_type %lld\n",
+    fprintf(stderr,
+            "error: [REAL] wrap_bias_gelu: unsupported data_type %lld\n",
             (long long)data_type);
     return -1;
   }
@@ -75,7 +76,7 @@ HIPDNN_EP_RT_EXPORT int wrap_bias_gelu(RuntimeState *state, void *data,
   int result = hip_bias_gelu(stream, data, bias, output, num_elements, bias_len,
                              hip_dtype);
   if (result != 0) {
-    fprintf(stderr, "[REAL] wrap_bias_gelu: kernel launch failed (%d)\n",
+    fprintf(stderr, "error: [REAL] wrap_bias_gelu: kernel launch failed (%d)\n",
             result);
     return -1;
   }
