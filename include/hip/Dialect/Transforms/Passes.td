@@ -555,6 +555,30 @@ def PoolAllocsPass : Pass<"hip-pool-allocs", "mlir::func::FuncOp"> {
   ];
 }
 
+def GlobalizePoolDomainsPass
+    : Pass<"hip-globalize-pool-domains", "mlir::ModuleOp"> {
+  let summary = "Make hip.get_pool domain ids unique across the whole module";
+  let description = [{
+    hip-pool-allocs runs per function and numbers each function's pool domains
+    from 0, so at runtime every function maps its domain 0 to the same session
+    pool slot (pool_base[0]). That aliases pools whenever a function stays live
+    across a call into another function that also pools -- the outlined body of
+    a hip.if / hip.loop / hip.scan. The callee's domain-0 temporaries then
+    overwrite (or, when the callee's pool is larger, grow/realloc out from under)
+    the caller values the callee reads through captures or writes through
+    outputs.
+
+    This pass shifts each function's domain ids by a running base so no two
+    functions share a runtime pool slot. The first function (the entry graph)
+    keeps base 0, so the domain 0 that hipdnn_ep_pool_init eagerly sizes is
+    unchanged and single-function models stay bit-identical. Runtime pool slots
+    grow on demand, so unused ids cost nothing.
+
+    Run after hip-pool-allocs and before convert-hip-to-llvm bakes each domain
+    id into its hipdnn_ep_get_pool_base call.
+  }];
+}
+
 def HoistAllocSizeArithPass
     : Pass<"hip-hoist-alloc-size-arith", "mlir::func::FuncOp"> {
   let summary = "Hoist pure allocation-size producers to dependency-safe "

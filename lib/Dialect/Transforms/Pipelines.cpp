@@ -357,6 +357,16 @@ void mlir::hip::buildOnnxToHipPipelineTail(
 
   pm.addNestedPass<func::FuncOp>(mlir::hip::createPoolAllocsPass());
 
+  // 6b. Make per-function pool domain ids unique across the module so an
+  //     outlined hip.if / hip.loop / hip.scan body never shares a runtime pool
+  //     slot (pool_base[d]) with a function that stays live across the call.
+  //     Otherwise the body's domain-0 temporaries clobber -- or a larger body
+  //     pool grows/reallocs out from under -- the parent values the callee
+  //     reads through captures or writes through outputs. Module pass; runs
+  //     after pool-allocs and before convert-hip-to-llvm bakes each domain id
+  //     into its hipdnn_ep_get_pool_base call.
+  pm.addPass(mlir::hip::createGlobalizePoolDomainsPass());
+
   // Plugin slot: AfterPoolAllocs. Useful for vendor passes that
   // analyze or transform memref allocations after pooling
   // (e.g., custom allocator tagging).

@@ -46,6 +46,7 @@ add_library(HipDialectTransforms STATIC
   GemmGemm.cpp
   GenerateInterface.cpp
   GenerateOpStateInit.cpp
+  GlobalizePoolDomains.cpp
   HipFusionTransform.cpp
   HoistAllocSizeArith.cpp
   InferLoopBodyShapesPass.cpp
