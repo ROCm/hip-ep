@@ -289,6 +289,12 @@ foreach(_arch IN LISTS HIP_ARCHITECTURES)
             -DHIP_EP_RING_DEVICE_ENABLED=${_ring_device_enabled})
     endif()
     set(_compile_options ${_ring_compile_options})
+    if(WIN32)
+        # hipcc defaults to C++14 on Windows; the kernels are C++17 (constexpr
+        # function pointers as template arguments, inline variables, if
+        # constexpr), as on Linux where clang's default already is.
+        list(APPEND _compile_options -std=c++17)
+    endif()
     if(HIPDNN_EP_BUILD_GGML)
         # MMQ runs on gfx1151 only, from either slice a gfx1151 loads: its own
         # or the gfx11-generic release one. kquant_mmq_device.h generates the
