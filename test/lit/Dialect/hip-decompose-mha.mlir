@@ -294,3 +294,105 @@ func.func @causal(%ctx: !hip.context, %q: tensor<1x4x16xf16>,
       : tensor<1x4x16xf16>
   return %r : tensor<1x4x16xf16>
 }
+
+// -----
+
+// The projection bias adds to Q, K, and V before the head split, and 1-D key
+// lengths become an additive mask on the scaled scores: keys at or past the
+// length take the filter, which f16 clamps from -FLT_MAX to -65504.
+// CHECK-LABEL: func.func @main_graph({{.*}}tensor<1x1x16xf16>, {{.*}}tensor<1x10x16xf16>
+// DECOMPOSE-NOT: hip.multi_head_attention
+// DECOMPOSE: tensor.extract_slice %{{.*}}[0] [16] [1]
+// DECOMPOSE: hip.add
+// DECOMPOSE: tensor.extract_slice %{{.*}}[16] [16] [1]
+// DECOMPOSE: hip.add
+// DECOMPOSE: tensor.extract_slice %{{.*}}[32] [16] [1]
+// DECOMPOSE: hip.add
+// DECOMPOSE: hip.matmul
+// DECOMPOSE: hip.mul
+// DECOMPOSE: dense<-6.550400e+04> : tensor<f16>
+// DECOMPOSE: tensor.expand_shape {{.*}} : tensor<1xi32> into tensor<1x1x1x1xi32>
+// DECOMPOSE: dense<{{\[\[\[\[}}0, 1, 2, 3, 4, 5, 6, 7, 8, 9]]]]> : tensor<1x1x1x10xi32>
+// DECOMPOSE: hip.less
+// DECOMPOSE: hip.where
+// DECOMPOSE-SAME: tensor<1x1x1x10xf16>
+// DECOMPOSE: hip.add
+// DECOMPOSE-SAME: tensor<1x2x1x10xf16>
+// DECOMPOSE: hip.miopen.softmax
+// FUSE-NOT: hip.multi_head_attention
+func.func @main_graph(%ctx: !hip.context, %q: tensor<1x1x16xf16>,
+                      %k: tensor<1x10x16xf16>, %v: tensor<1x10x16xf16>,
+                      %bias: tensor<48xf16>, %lengths: tensor<1xi32>)
+    -> tensor<1x1x16xf16> {
+  %empty = tensor.empty() : tensor<1x1x16xf16>
+  %r = hip.multi_head_attention(%ctx) ins(%q, %k, %v, %bias, %lengths :
+      tensor<1x1x16xf16>, tensor<1x10x16xf16>, tensor<1x10x16xf16>,
+      tensor<48xf16>, tensor<1xi32>)
+      outs(%empty : tensor<1x1x16xf16>)
+      {num_heads = 2 : i64, mask_filter_value = -3.40282347e+38 : f32,
+       scale = 5.000000e-01 : f32} : tensor<1x1x16xf16>
+  return %r : tensor<1x1x16xf16>
+}
+
+// -----
+
+// A [B, Sk] mask marks padded keys with 0; they take the filter value.
+// CHECK-LABEL: func.func @main_graph({{.*}}tensor<1x1x16xf16>, {{.*}}tensor<1x11x16xf16>
+// DECOMPOSE-NOT: hip.multi_head_attention
+// DECOMPOSE: hip.mul
+// DECOMPOSE: dense<-1.000000e+04> : tensor<f16>
+// DECOMPOSE: tensor.expand_shape {{.*}} : tensor<1x11xi32> into tensor<1x1x1x11xi32>
+// DECOMPOSE: hip.equal
+// DECOMPOSE: hip.where
+// DECOMPOSE: hip.add
+// DECOMPOSE: hip.miopen.softmax
+func.func @main_graph(%ctx: !hip.context, %q: tensor<1x1x16xf16>,
+                      %k: tensor<1x11x16xf16>, %v: tensor<1x11x16xf16>,
+                      %flags: tensor<1x11xi32>) -> tensor<1x1x16xf16> {
+  %empty = tensor.empty() : tensor<1x1x16xf16>
+  %r = "hip.multi_head_attention"(%ctx, %q, %k, %v, %flags, %empty) {
+      operandSegmentSizes = array<i32: 1, 1, 1, 1, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0>,
+      num_heads = 2 : i64, scale = 5.000000e-01 : f32
+    } : (!hip.context, tensor<1x1x16xf16>, tensor<1x11x16xf16>,
+         tensor<1x11x16xf16>, tensor<1x11xi32>, tensor<1x1x16xf16>)
+      -> tensor<1x1x16xf16>
+  return %r : tensor<1x1x16xf16>
+}
+
+// -----
+
+// The 2 * B start and end form of a 1-D mask stays on the runtime kernel.
+// CHECK-LABEL: func.func @main_graph({{.*}}tensor<1x1x16xf16>, {{.*}}tensor<1x12x16xf16>
+// CHECK: hip.multi_head_attention
+// CHECK-NOT: hip.matmul
+func.func @main_graph(%ctx: !hip.context, %q: tensor<1x1x16xf16>,
+                      %k: tensor<1x12x16xf16>, %v: tensor<1x12x16xf16>,
+                      %bounds: tensor<2xi32>) -> tensor<1x1x16xf16> {
+  %empty = tensor.empty() : tensor<1x1x16xf16>
+  %r = "hip.multi_head_attention"(%ctx, %q, %k, %v, %bounds, %empty) {
+      operandSegmentSizes = array<i32: 1, 1, 1, 1, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0>,
+      num_heads = 2 : i64, scale = 5.000000e-01 : f32
+    } : (!hip.context, tensor<1x1x16xf16>, tensor<1x12x16xf16>,
+         tensor<1x12x16xf16>, tensor<2xi32>, tensor<1x1x16xf16>)
+      -> tensor<1x1x16xf16>
+  return %r : tensor<1x1x16xf16>
+}
+
+// -----
+
+// A [B, Sq, Sk] mask stays on the runtime kernel.
+// CHECK-LABEL: func.func @main_graph({{.*}}tensor<1x1x16xf16>, {{.*}}tensor<1x13x16xf16>
+// CHECK: hip.multi_head_attention
+// CHECK-NOT: hip.matmul
+func.func @main_graph(%ctx: !hip.context, %q: tensor<1x1x16xf16>,
+                      %k: tensor<1x13x16xf16>, %v: tensor<1x13x16xf16>,
+                      %mask: tensor<1x1x13xi32>) -> tensor<1x1x16xf16> {
+  %empty = tensor.empty() : tensor<1x1x16xf16>
+  %r = "hip.multi_head_attention"(%ctx, %q, %k, %v, %mask, %empty) {
+      operandSegmentSizes = array<i32: 1, 1, 1, 1, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0>,
+      num_heads = 2 : i64, scale = 5.000000e-01 : f32
+    } : (!hip.context, tensor<1x1x16xf16>, tensor<1x13x16xf16>,
+         tensor<1x13x16xf16>, tensor<1x1x13xi32>, tensor<1x1x16xf16>)
+      -> tensor<1x1x16xf16>
+  return %r : tensor<1x1x16xf16>
+}

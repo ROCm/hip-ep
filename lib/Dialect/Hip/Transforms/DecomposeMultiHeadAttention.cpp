@@ -55,8 +55,84 @@ Value transposeTensor(PatternRewriter &rewriter, Location loc, Value ctx,
       .getResult(0);
 }
 
-// Static separate query, key, and value only. Everything else keeps the
-// runtime hip.multi_head_attention kernel.
+Value sliceBias(PatternRewriter &rewriter, Location loc, Value bias,
+                 int64_t offset, int64_t size) {
+  auto biasType = cast<RankedTensorType>(bias.getType());
+  auto sliceType = RankedTensorType::get({size}, biasType.getElementType());
+  SmallVector<OpFoldResult> offsets{rewriter.getIndexAttr(offset)};
+  SmallVector<OpFoldResult> sizes{rewriter.getIndexAttr(size)};
+  SmallVector<OpFoldResult> strides{rewriter.getIndexAttr(1)};
+  return tensor::ExtractSliceOp::create(rewriter, loc, sliceType, bias,
+                                        offsets, sizes, strides)
+      .getResult();
+}
+
+Value addTensors(PatternRewriter &rewriter, Location loc, Value ctx,
+                 RankedTensorType type, Value lhs, Value rhs) {
+  return AddOp::create(rewriter, loc, type, ctx, lhs, rhs,
+                       emptyTensor(rewriter, loc, type))
+      .getResult(0);
+}
+
+// [B, 1, 1, Sk] additive mask in the element type: 0 where a key is kept and
+// the filter value where it is padded. A 1-D mask holds the number of valid
+// keys per batch, a 2-D mask holds 1 for a kept key and 0 for a padded one.
+Value additiveKeyMask(PatternRewriter &rewriter, Location loc, Value ctx,
+                      Value mask, int64_t batch, int64_t seqKv,
+                      Type elementType, const APFloat &filter) {
+  auto maskType = cast<RankedTensorType>(mask.getType());
+  Type i32 = maskType.getElementType();
+  auto condType =
+      RankedTensorType::get({batch, 1, 1, seqKv}, rewriter.getI1Type());
+  auto scalarType = RankedTensorType::get({}, elementType);
+  Value zero = ConstantOp::create(
+      rewriter, loc, scalarType,
+      DenseElementsAttr::get(
+          scalarType,
+          APFloat::getZero(cast<FloatType>(elementType).getFloatSemantics())));
+  Value fill = ConstantOp::create(rewriter, loc, scalarType,
+                                  DenseElementsAttr::get(scalarType, filter));
+  auto additiveType = RankedTensorType::get({batch, 1, 1, seqKv}, elementType);
+  auto select = [&](Value cond, Value whenTrue, Value whenFalse) {
+    return WhereOp::create(rewriter, loc, additiveType, ctx, cond, whenTrue,
+                           whenFalse, emptyTensor(rewriter, loc, additiveType))
+        .getResult(0);
+  };
+
+  if (maskType.getRank() == 1) {
+    auto lengthsType = RankedTensorType::get({batch, 1, 1, 1}, i32);
+    SmallVector<ReassociationIndices> toBatch{{0, 1, 2, 3}};
+    Value lengths =
+        reshapeByExpand(rewriter, loc, mask, lengthsType, toBatch);
+    auto keyIndexType = RankedTensorType::get({1, 1, 1, seqKv}, i32);
+    SmallVector<int32_t> keyIndices(seqKv);
+    for (int64_t i = 0; i < seqKv; ++i)
+      keyIndices[i] = static_cast<int32_t>(i);
+    Value keyIndex = ConstantOp::create(
+        rewriter, loc, keyIndexType,
+        DenseElementsAttr::get(keyIndexType, ArrayRef<int32_t>(keyIndices)));
+    Value kept = LessOp::create(rewriter, loc, condType, ctx, keyIndex,
+                                lengths, emptyTensor(rewriter, loc, condType))
+                     .getResult(0);
+    return select(kept, zero, fill);
+  }
+
+  auto flagsType = RankedTensorType::get({batch, 1, 1, seqKv}, i32);
+  SmallVector<ReassociationIndices> toBatchKeys{{0, 1, 2}, {3}};
+  Value flags = reshapeByExpand(rewriter, loc, mask, flagsType, toBatchKeys);
+  auto flagZeroType = RankedTensorType::get({}, i32);
+  Value flagZero = ConstantOp::create(
+      rewriter, loc, flagZeroType,
+      DenseElementsAttr::get(flagZeroType, ArrayRef<int32_t>{0}));
+  Value padded = EqualOp::create(rewriter, loc, condType, ctx, flags, flagZero,
+                                 emptyTensor(rewriter, loc, condType))
+                     .getResult(0);
+  return select(padded, fill, zero);
+}
+
+// Static separate query, key, and value, with an optional 1-D projection bias
+// and an optional key padding mask of per-batch lengths or [B, Sk] flags.
+// Everything else keeps the runtime hip.multi_head_attention kernel.
 class DecomposeMultiHeadAttention
     : public OpRewritePattern<MultiHeadAttentionOp> {
 public:
@@ -73,11 +149,11 @@ public:
                                 PatternRewriter &rewriter) const override {
     if (op.getNumResults() != 1)
       return rewriter.notifyMatchFailure(op, "present key, value, or qk");
-    if (op.getBias() || op.getKeyPaddingMask() || op.getAttentionBias() ||
-        op.getPastKey() || op.getPastValue() || op.getPastSequenceLength() ||
-        op.getCacheIndirection() || op.getUnidirectional() != 0)
+    if (op.getAttentionBias() || op.getPastKey() || op.getPastValue() ||
+        op.getPastSequenceLength() || op.getCacheIndirection() ||
+        op.getUnidirectional() != 0)
       return rewriter.notifyMatchFailure(
-          op, "bias, mask, past, or causal attention");
+          op, "attention bias, past, or causal attention");
     if (!op.getKey() || !op.getValue())
       return rewriter.notifyMatchFailure(op, "packed QKV");
 
@@ -147,6 +223,32 @@ public:
         outputType.getDimSize(2) != valueHidden)
       return rewriter.notifyMatchFailure(op, "output shape mismatch");
 
+    Value bias = op.getBias();
+    if (bias) {
+      auto biasType = dyn_cast<RankedTensorType>(bias.getType());
+      if (!biasType || biasType.getRank() != 1 ||
+          biasType.getDimSize(0) != 2 * queryHidden + valueHidden ||
+          biasType.getElementType() != elementType)
+        return rewriter.notifyMatchFailure(
+            op, "bias is not a static 1-D Q, K, and V bias");
+    }
+
+    // The 3 * B + 2 left-padding form, the 2 * B start and end form, and 3-D
+    // masks stay on the runtime kernel.
+    Value mask = op.getKeyPaddingMask();
+    if (mask) {
+      auto maskType = dyn_cast<RankedTensorType>(mask.getType());
+      bool lengths = maskType && maskType.getRank() == 1 &&
+                     maskType.getDimSize(0) == batch;
+      bool flags = maskType && maskType.getRank() == 2 &&
+                   maskType.getDimSize(0) == batch &&
+                   maskType.getDimSize(1) == seqKv;
+      if (!maskType || !maskType.hasStaticShape() ||
+          !maskType.getElementType().isInteger(32) || !(lengths || flags))
+        return rewriter.notifyMatchFailure(
+            op, "key padding mask is not i32 lengths or [B, Sk] flags");
+    }
+
     // hip_mha_flash_prefill is the f16 non-causal prefill path: query sequence
     // longer than one, and a head dim that still fits after rounding up to a
     // multiple of 16 (the kernel rejects a padded dim above 256). Wave32 takes
@@ -192,8 +294,31 @@ public:
       return rewriter.notifyMatchFailure(
           op, "scale is not exactly representable in the element type");
 
+    // A filter beyond the element type's range, such as -FLT_MAX in f16,
+    // clamps to the largest finite value so a fully padded row stays finite
+    // through the softmax instead of turning into NaN.
+    APFloat filter(op.getMaskFilterValue().convertToFloat());
+    filter.convert(cast<FloatType>(elementType).getFloatSemantics(),
+                   APFloat::rmNearestTiesToEven, &losesInfo);
+    if (filter.isInfinity())
+      filter = APFloat::getLargest(
+          cast<FloatType>(elementType).getFloatSemantics(),
+          filter.isNegative());
+
     Location loc = op.getLoc();
     Value ctx = op.getCtx();
+    Value query = op.getQuery();
+    Value key = op.getKey();
+    Value value = op.getValue();
+    if (bias) {
+      query = addTensors(rewriter, loc, ctx, queryType, query,
+                         sliceBias(rewriter, loc, bias, 0, queryHidden));
+      key = addTensors(rewriter, loc, ctx, keyType, key,
+                       sliceBias(rewriter, loc, bias, queryHidden, queryHidden));
+      value = addTensors(
+          rewriter, loc, ctx, valueType, value,
+          sliceBias(rewriter, loc, bias, 2 * queryHidden, valueHidden));
+    }
     SmallVector<ReassociationIndices> splitLast{{0}, {1}, {2, 3}};
     auto queryHeadsType =
         RankedTensorType::get({batch, seqQ, numHeads, headDim}, elementType);
@@ -202,12 +327,12 @@ public:
     auto valueHeadsType =
         RankedTensorType::get({batch, seqKv, numHeads, headDimV}, elementType);
 
-    Value queryHeads = reshapeByExpand(rewriter, loc, op.getQuery(),
-                                       queryHeadsType, splitLast);
+    Value queryHeads =
+        reshapeByExpand(rewriter, loc, query, queryHeadsType, splitLast);
     Value keyHeads =
-        reshapeByExpand(rewriter, loc, op.getKey(), keyHeadsType, splitLast);
-    Value valueHeads = reshapeByExpand(rewriter, loc, op.getValue(),
-                                       valueHeadsType, splitLast);
+        reshapeByExpand(rewriter, loc, key, keyHeadsType, splitLast);
+    Value valueHeads =
+        reshapeByExpand(rewriter, loc, value, valueHeadsType, splitLast);
     // [B, N, Sq, D], [B, N, D, Sk], [B, N, Sk, Dv].
     Value queryBnsh =
         transposeTensor(rewriter, loc, ctx, queryHeads, {0, 2, 1, 3});
@@ -229,6 +354,10 @@ public:
     scores = MulOp::create(rewriter, loc, scoresType, ctx, scores, scaleConst,
                            emptyTensor(rewriter, loc, scoresType))
                  .getResult(0);
+    if (mask)
+      scores = addTensors(rewriter, loc, ctx, scoresType, scores,
+                          additiveKeyMask(rewriter, loc, ctx, mask, batch,
+                                          seqKv, elementType, filter));
     scores = MiopenSoftmaxOp::create(rewriter, loc, scoresType, ctx, scores,
                                      emptyTensor(rewriter, loc, scoresType))
                  .getResult(0);
