@@ -769,6 +769,7 @@ else()
   find_package(hip CONFIG QUIET)
 endif()
 
+hipdnn_msvc_ninja_host_launcher()
 add_subdirectory(morphizen)
 
 # flatbuffers (the schemas/ + lib/* targets consume flatbuffers::flatbuffers +
