@@ -4,6 +4,8 @@
 // RUN: split-file %s %t
 // RUN: hip-mlir-opt %t/single.mlir --hip-add-context-arg --convert-ggml-to-hip | FileCheck %s --check-prefix=LOWERED
 // RUN: hip-mlir-opt %t/shared.mlir --hip-add-context-arg --convert-ggml-to-hip --cse | FileCheck %s --check-prefix=SHARED
+// RUN: hip-mlir-opt %t/shared.mlir --hip-add-context-arg --convert-ggml-to-hip | FileCheck %s --check-prefix=SHARED
+// RUN: hip-mlir-opt %t/unshared.mlir --hip-add-context-arg --convert-ggml-to-hip | FileCheck %s --check-prefix=UNSHARED
 // RUN: hip-mlir-opt %t/yarn.mlir --hip-add-context-arg --convert-ggml-to-hip | FileCheck %s --check-prefix=YARN
 // RUN: hip-mlir-opt %t/imrope.mlir --hip-add-context-arg --convert-ggml-to-hip | FileCheck %s --check-prefix=IMROPE
 
@@ -25,12 +27,19 @@
 // LOWERED-SAME: interleaved = 1 : i64
 // LOWERED-NOT: ggml.rope
 
-// Rotations by the same positions share their constants, and so (CSE) one
-// computation of the cosines and sines.
+// Rotations by the same positions and parameters share one computation of
+// the cosines and sines, made as the first is converted.
 // SHARED-LABEL: func.func @shared
-// SHARED-COUNT-1: hip.cos
+// SHARED: %[[COS:.*]] = hip.cos
+// SHARED: %[[SIN:.*]] = hip.sin
 // SHARED-NOT: hip.cos
-// SHARED-COUNT-2: hip.rope
+// SHARED: hip.rope(%{{.*}}) ins(%{{.*}}, %[[COS]], %[[SIN]] :
+// SHARED-NOT: hip.cos
+// SHARED: hip.rope(%{{.*}}) ins(%{{.*}}, %[[COS]], %[[SIN]] :
+
+// Rotations by other parameters (here the base) make their own.
+// UNSHARED-LABEL: func.func @unshared
+// UNSHARED-COUNT-2: hip.cos
 
 //--- single.mlir
 module {
@@ -65,6 +74,31 @@ module {
       attention_factor = 1.0 : f32, beta_fast = 32.0 : f32,
       beta_slow = 1.0 : f32, dimensions = 4 : i64,
       extension_factor = 0.0 : f32, frequency_base = 10000.0 : f32,
+      frequency_scale = 1.0 : f32, mode = #ggml.rope_mode<neox>,
+      original_context = 8 : i64
+    }> : (tensor<1x2x1x4xf32>, tensor<1x1x1x2xi32>)
+      -> tensor<1x2x1x4xf32>
+    return %q, %k : tensor<1x2x2x4xf32>, tensor<1x2x1x4xf32>
+  }
+}
+
+//--- unshared.mlir
+module {
+  func.func @unshared(%query: tensor<1x2x2x4xf32>, %key: tensor<1x2x1x4xf32>,
+                      %positions: tensor<1x1x1x2xi32>)
+      -> (tensor<1x2x2x4xf32>, tensor<1x2x1x4xf32>) {
+    %q = "ggml.rope"(%query, %positions) <{
+      attention_factor = 1.0 : f32, beta_fast = 32.0 : f32,
+      beta_slow = 1.0 : f32, dimensions = 4 : i64,
+      extension_factor = 0.0 : f32, frequency_base = 10000.0 : f32,
+      frequency_scale = 1.0 : f32, mode = #ggml.rope_mode<neox>,
+      original_context = 8 : i64
+    }> : (tensor<1x2x2x4xf32>, tensor<1x1x1x2xi32>)
+      -> tensor<1x2x2x4xf32>
+    %k = "ggml.rope"(%key, %positions) <{
+      attention_factor = 1.0 : f32, beta_fast = 32.0 : f32,
+      beta_slow = 1.0 : f32, dimensions = 4 : i64,
+      extension_factor = 0.0 : f32, frequency_base = 500000.0 : f32,
       frequency_scale = 1.0 : f32, mode = #ggml.rope_mode<neox>,
       original_context = 8 : i64
     }> : (tensor<1x2x1x4xf32>, tensor<1x1x1x2xi32>)
