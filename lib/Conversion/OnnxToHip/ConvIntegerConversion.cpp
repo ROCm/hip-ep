@@ -39,14 +39,18 @@
 //   After, only when convert-onnx-to-hip is given conv-integer-quant-conv
 //   (the rocMLIR pipeline), every dimension is static, and the op is in
 //   the entry block of @main_graph:
-//     hip.quant_conv of the int8 operands, plus one hip.quant_conv per
-//     zero point that is not the rebase offset. uint8 is rebased to int8
-//     by subtracting 128. An omitted uint8 zero point is numeric 0, which
-//     rebases to -128, so it is materialized and still corrected.
+//     hip.quant_conv of the 8-bit operands, plus one hip.quant_conv per
+//     zero point that is not the rebase offset. hip.quant_conv subtracts
+//     128 from a uint8 input itself, so the input and x_zero_point keep
+//     their type; uint8 weights and w_zero_point are rebased to int8 here.
+//     An omitted uint8 zero point is numeric 0, which rebases to -128, so it
+//     is materialized and still corrected.
 //     Anywhere else, including an outlined Loop/Scan/If body, and a
 //     dynamic batch stay on hip.conv: FuseRocMlirAnchorPass only outlines
 //     anchors in @main_graph's entry block, and an unoutlined
-//     hip.quant_conv has no lowering.
+//     hip.quant_conv has no lowering. So do explicitly signed si8 operands,
+//     whose conversion to signless i8 rocMLIR cannot bufferize, and windows
+//     that read only padding, which the TOSA lowering cannot crop.
 //
 //===----------------------------------------------------------------------===//
 
@@ -184,21 +188,14 @@ static mlir::Value subtractZeroPoint(mlir::PatternRewriter &rewriter,
       ->getResult(0);
 }
 
-/// hip.quant_conv takes signless i8. uint8 is shifted by 128 into that range.
+/// hip.quant_conv weights are signless i8. uint8 is shifted by 128 into that
+/// range.
 static mlir::Value toSigned8(mlir::PatternRewriter &rewriter,
                              mlir::Location loc, mlir::Value context,
                              mlir::Value value) {
   auto type = mlir::cast<mlir::RankedTensorType>(value.getType());
   if (type.getElementType().isSignlessInteger(8))
     return value;
-  // hip.quant_conv weights must be signless i8. A signed int8 tensor is the
-  // same bits; only the type changes.
-  if (type.getElementType().isSignedInteger(8)) {
-    auto dstType =
-        mlir::RankedTensorType::get(type.getShape(), rewriter.getI8Type());
-    return mlir::tensor::BitcastOp::create(rewriter, loc, dstType, value)
-        .getResult();
-  }
   if (!type.getElementType().isUnsignedInteger(8))
     return {};
   mlir::Value wide = castTo(rewriter, loc, context, value,
@@ -248,6 +245,28 @@ materializeOmittedUnsignedZeroPoint(mlir::PatternRewriter &rewriter,
       mlir::DenseElementsAttr::get(zpType, rewriter.getIntegerAttr(elem, 0)));
 }
 
+/// The TOSA lowering of hip.quant_conv absorbs ONNX's floored output size by
+/// first shrinking the trailing pad, then cropping trailing input elements no
+/// window reads. It rejects a crop that would remove the whole input, which
+/// happens when every window lands in padding.
+static bool windowReadsInput(mlir::RankedTensorType inputType,
+                             llvm::ArrayRef<int64_t> kernelShape,
+                             llvm::ArrayRef<int64_t> strides,
+                             llvm::ArrayRef<int64_t> dilations,
+                             llvm::ArrayRef<int64_t> pads) {
+  const int64_t spatialDims = inputType.getRank() - 2;
+  for (int64_t dim : llvm::seq<int64_t>(spatialDims)) {
+    const int64_t inputSize = inputType.getDimSize(2 + dim);
+    const int64_t after = pads[spatialDims + dim];
+    const int64_t span = inputSize - 1 + pads[dim] + after -
+                         (kernelShape[dim] - 1) * dilations[dim];
+    const int64_t remainder = span % strides[dim];
+    if (remainder - std::min(after, remainder) >= inputSize)
+      return false;
+  }
+  return true;
+}
+
 /// Static ConvInteger as int8 hip.quant_conv. Returns failure when the conv
 /// cannot be formed, and the caller keeps the cast/sub/hip.conv lowering.
 static mlir::LogicalResult tryLowerQuantConv(
@@ -264,10 +283,19 @@ static mlir::LogicalResult tryLowerQuantConv(
   // casts back to that type.
   if (!resultType.getElementType().isSignlessInteger(32))
     return mlir::failure();
+  // Retyping si8 to signless i8 needs a tensor.bitcast, which rocMLIR leaves
+  // outside the kernel and One-Shot Bufferize cannot handle. The zero points
+  // share their operand's type.
+  if (inputType.getElementType().isSignedInteger(8) ||
+      weightType.getElementType().isSignedInteger(8))
+    return mlir::failure();
   for (int64_t pad : padsIn) {
     if (pad < 0)
       return mlir::failure();
   }
+  if (!windowReadsInput(inputType, kernelShapeIn, stridesIn, dilationsIn,
+                        padsIn))
+    return mlir::failure();
 
   llvm::SmallVector<int64_t> kernelShape(kernelShapeIn);
   llvm::SmallVector<int64_t> strides(stridesIn);
@@ -315,20 +343,18 @@ static mlir::LogicalResult tryLowerQuantConv(
 
   xZp = materializeOmittedUnsignedZeroPoint(rewriter, loc, input, xZp);
   wZp = materializeOmittedUnsignedZeroPoint(rewriter, loc, weight, wZp);
-  input = toSigned8(rewriter, loc, context, input);
   weight = toSigned8(rewriter, loc, context, weight);
-  if (!input || !weight)
+  if (!weight)
     return mlir::failure();
-  inputType = mlir::cast<mlir::RankedTensorType>(input.getType());
   weightType = mlir::cast<mlir::RankedTensorType>(weight.getType());
   if (xZp && rebasedZeroPointIsZero(xZp))
     xZp = {};
   if (wZp && rebasedZeroPointIsZero(wZp))
     wZp = {};
+  // hip.quant_conv rebases a uint8 input by 128 itself. A uint8 x_zero_point
+  // broadcast to the input shape gets the same rebase in its correction
+  // convolution, so neither needs a cast here.
   if (xZp) {
-    xZp = toSigned8(rewriter, loc, context, xZp);
-    if (!xZp)
-      return mlir::failure();
     xZp = alignZeroPoint(rewriter, loc, xZp, inputType, /*perChannel=*/false);
     xZp = broadcastTo(rewriter, loc, context, xZp, inputType);
   }
