@@ -7,6 +7,7 @@
 // quantized(...) operand pair.
 
 // RUN: hip-mlir-opt --assign-op-state-slots --convert-hip-to-llvm %s | FileCheck %s
+// RUN: hip-mlir-opt --assign-op-state-slots --convert-hip-to-llvm --cse %s | FileCheck %s --check-prefix=IDX
 
 module {
   func.func @group_qkv(%ctx: !hip.context,
@@ -42,7 +43,8 @@ module {
   // CHECK-SAME:  !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr,
   // CHECK-SAME:  !llvm.ptr,
   // CHECK-SAME:  i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64,
-  // CHECK-SAME:  !llvm.ptr, !llvm.ptr) -> i32
+  // CHECK-SAME:  !llvm.ptr, !llvm.ptr,
+  // CHECK-SAME:  i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) -> i32
 
   func.func @group_silu(%ctx: !hip.context,
                         %A: memref<1x?x5120xf16, 1>,
@@ -87,7 +89,7 @@ module {
     return
   }
 
-  // The quantized row's pointers are the last two arguments. The only null
+  // The quantized row's pointers are the last two pointer arguments. The only null
   // pointers are the absent third and fourth segments' weight, scale and
   // output, and the four absent zero points.
   // CHECK-LABEL: llvm.func @group_quantized
@@ -96,7 +98,7 @@ module {
   // CHECK:       %[[AQ:.*]] = llvm.addrspacecast %{{.*}} : !llvm.ptr<1> to !llvm.ptr
   // CHECK-NEXT:  llvm.extractvalue
   // CHECK-NEXT:  %[[AS:.*]] = llvm.addrspacecast %{{.*}} : !llvm.ptr<1> to !llvm.ptr
-  // CHECK-NEXT:  llvm.call @wrap_matmul_nbits_group({{.*}}, %[[AQ]], %[[AS]]) :
+  // CHECK:       llvm.call @wrap_matmul_nbits_group({{.*}}, %[[AQ]], %[[AS]], %{{.*}}) :
 
   func.func @group_zero_points(%ctx: !hip.context,
                                %A: memref<1x1x64xf16, 1>,
@@ -179,4 +181,32 @@ module {
   // CHECK:       %[[SOFF:.*]] = llvm.mlir.constant(40000000 : i64) : i64
   // CHECK-NEXT:  llvm.getelementptr inbounds %{{.*}}[%[[SOFF]]] : (!llvm.ptr, i64) -> !llvm.ptr, i8
   // CHECK:       llvm.call @wrap_matmul_nbits_group(
+
+  // Both members read rows of the same weight and scale constants, so they
+  // share an index; the absent zero points and segments pass -1.
+  func.func @group_constant_indices(%ctx: !hip.context,
+                                    %A: memref<1x1x64xf16, 1>,
+                                    %a: memref<1x1x8xf16, 1>,
+                                    %b: memref<1x1x4xf16, 1>) {
+    %c3 = arith.constant 3 : i64
+    %c4 = arith.constant 4 : i64
+    %B = hip.get_constant(%ctx, %c3) : memref<12x2x16xui8, 1>
+    %S = hip.get_constant(%ctx, %c4) : memref<12x2xf16, 1>
+    hip.matmul_nbits_group(%ctx) ins(%A : memref<1x1x64xf16, 1>)
+        weights(%B, %B : memref<12x2x16xui8, 1>, memref<12x2x16xui8, 1>)
+        scales(%S, %S : memref<12x2xf16, 1>, memref<12x2xf16, 1>)
+        outs(%a, %b : memref<1x1x8xf16, 1>, memref<1x1x4xf16, 1>)
+        {K = 64 : i64, N = [8, 4], bits = 4 : i64, block_size = 32 : i64,
+         accuracy_level = 4 : i64, row_offsets = array<i64: 0, 8>}
+    return
+  }
+
+  // IDX-LABEL: llvm.func @group_constant_indices
+  // IDX-DAG:   %[[C3:.*]] = llvm.mlir.constant(3 : i64) : i64
+  // IDX-DAG:   %[[C4:.*]] = llvm.mlir.constant(4 : i64) : i64
+  // IDX-DAG:   %[[NONE:.*]] = llvm.mlir.constant(-1 : i64) : i64
+  // IDX:       llvm.call @wrap_matmul_nbits_group(
+  // IDX-SAME:  %[[C3]], %[[C3]], %[[NONE]], %[[NONE]],
+  // IDX-SAME:  %[[C4]], %[[C4]], %[[NONE]], %[[NONE]],
+  // IDX-SAME:  %[[NONE]], %[[NONE]], %[[NONE]], %[[NONE]]) :
 }

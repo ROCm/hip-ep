@@ -1852,7 +1852,10 @@ int wrap_matmul_nbits(
     int64_t block_size,      // quantization block size
     int64_t elem_size,       // element size in bytes
     int64_t zp_elem_size,    // zero_points element size: 1=uint8 packed, 2=fp16
-    int64_t scale_elem_size); // scales element size in bytes: 2=fp16, 4=fp32
+    int64_t scale_elem_size, // scales element size in bytes: 2=fp16, 4=fp32
+    // Constant index each pointer was read from (hipdnn_ep_constant_get), or
+    // -1 when it is not an externalized constant.
+    int64_t B_index, int64_t scales_index, int64_t zero_points_index);
 
 // Bitsandbytes FP4/NF4 weight dequant. Writes row-major [N, K] f32.
 // quant_type 0 is FP4 and 1 is NF4. Even indices read the high nibble.
@@ -1870,7 +1873,7 @@ int wrap_dequant_bnb4(RuntimeState *state, void *packed, void *absmax,
 // out0 = silu(A @ dequant(B0)^T) * (A @ dequant(B1)^T). Unused segments pass
 // nullptr and N = 0. a_quant/a_scale (nullable) hold A already quantized by
 // its producer; they are read only when hip_norm_quant_supported() accepts
-// the shape.
+// the shape. The *_index<s> arguments are as in wrap_matmul_nbits.
 int wrap_matmul_nbits_group(
     RuntimeState *state, int op_state_slot, const void *A, int64_t nseg,
     const void *B0, const void *B1, const void *B2, const void *B3,
@@ -1880,7 +1883,11 @@ int wrap_matmul_nbits_group(
     void *out2, void *out3, int64_t N0, int64_t N1, int64_t N2, int64_t N3,
     int64_t M, int64_t K, int64_t batch_count, int64_t bits, int64_t block_size,
     int64_t elem_size, int64_t scale_elem_size, int64_t epilogue,
-    const void *a_quant, const void *a_scale);
+    const void *a_quant, const void *a_scale, int64_t B_index0,
+    int64_t B_index1, int64_t B_index2, int64_t B_index3, int64_t scales_index0,
+    int64_t scales_index1, int64_t scales_index2, int64_t scales_index3,
+    int64_t zero_points_index0, int64_t zero_points_index1,
+    int64_t zero_points_index2, int64_t zero_points_index3);
 
 // GatherBlockQuantized operation wrapper (com.microsoft).
 // Gather + block-wise dequantize: gather rows from `data` along
@@ -2038,7 +2045,9 @@ int wrap_qmoe(
     int64_t normalize_routing_weights, int64_t elem_size,
     const void *correction_bias, // (nullable) [num_experts] fp32
     int64_t routing_type,        // HIPDNN_EP_QMOE_ROUTING_*
-    float routed_scaling_factor, float routing_norm_eps);
+    float routed_scaling_factor, float routing_norm_eps,
+    // As the *_index arguments of wrap_matmul_nbits.
+    int64_t fc1_zero_points_index, int64_t fc2_zero_points_index);
 
 // com.amd QMoE operation wrapper (LatentMoE).
 //

@@ -16,6 +16,7 @@
 // ============================================================================
 
 // RUN: hip-mlir-opt --assign-op-state-slots --convert-hip-to-llvm %s | FileCheck %s
+// RUN: hip-mlir-opt --assign-op-state-slots --convert-hip-to-llvm --cse %s | FileCheck %s --check-prefix=IDX
 
 module {
   // ===== Test 1: Basic MatMulNBits (no optional operands) =====
@@ -91,4 +92,33 @@ module {
   // CHECK-SAME: (!llvm.ptr, i32, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr,
   // CHECK-SAME:  i64, i64, i64, i64, i64, i64, i64, i64) -> i32
   // M=128, batch_count=1 (2D: no batch dims)
+
+  // ===== Test 4: constant indices of B, scales and zero_points =====
+
+  func.func @test_matmul_nbits_constant_indices(%ctx: !hip.context,
+                                                %A: memref<1x128x2880xf16, 1>,
+                                                %zp: memref<5120x90xui8, 1>,
+                                                %output: memref<1x128x5120xf16, 1>) {
+    %c7 = arith.constant 7 : i64
+    %c8 = arith.constant 8 : i64
+    %b_flat = hip.get_constant(%ctx, %c7) : memref<5120x1440xui8, 1>
+    %B = memref.expand_shape %b_flat [[0], [1, 2]] output_shape [5120, 90, 16]
+        : memref<5120x1440xui8, 1> into memref<5120x90x16xui8, 1>
+    %scales = hip.get_constant(%ctx, %c8) : memref<5120x90xf16, 1>
+    hip.matmul_nbits(%ctx) ins(%A, %B, %scales :
+        memref<1x128x2880xf16, 1>, memref<5120x90x16xui8, 1>,
+        memref<5120x90xf16, 1>)
+        zero_points(%zp : memref<5120x90xui8, 1>)
+        outs(%output : memref<1x128x5120xf16, 1>)
+        {K = 2880 : i64, N = 5120 : i64, bits = 4 : i64,
+         block_size = 32 : i64, accuracy_level = 4 : i64,
+         zp_elem_size = 1 : i64}
+    return
+  }
+
+  // IDX-LABEL: llvm.func @test_matmul_nbits_constant_indices
+  // IDX-DAG:   %[[C7:.*]] = llvm.mlir.constant(7 : i64) : i64
+  // IDX-DAG:   %[[C8:.*]] = llvm.mlir.constant(8 : i64) : i64
+  // IDX-DAG:   %[[NONE:.*]] = llvm.mlir.constant(-1 : i64) : i64
+  // IDX:       llvm.call @wrap_matmul_nbits({{.*}}, %[[C7]], %[[C8]], %[[NONE]]) :
 }

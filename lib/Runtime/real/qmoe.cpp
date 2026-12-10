@@ -30,7 +30,8 @@ int wrap_qmoe(RuntimeState *state, const void *input, const void *router_probs,
               float activation_alpha, float activation_beta, float swiglu_limit,
               int64_t normalize_routing_weights, int64_t elem_size,
               const void *correction_bias, int64_t routing_type,
-              float routed_scaling_factor, float routing_norm_eps) {
+              float routed_scaling_factor, float routing_norm_eps,
+              int64_t fc1_zero_points_index, int64_t fc2_zero_points_index) {
   OP_PROFILE(
       "qmoe",
       [&] {
@@ -488,8 +489,10 @@ int wrap_qmoe(RuntimeState *state, const void *input, const void *router_probs,
       }
       if (fc1_zero_points) {
         fc1_pre_zp_u8 = hipdnn_ep_real::lookup_or_unpack_zp_u8(
-            *zpc, state, stream, fc1_zero_points,
-            static_cast<int>(num_experts * fusion_inter),
+            *zpc, state, stream,
+            hipdnn_ep_real::const_key(state, fc1_zero_points_index,
+                                      fc1_zero_points),
+            fc1_zero_points, static_cast<int>(num_experts * fusion_inter),
             static_cast<int>(k_blocks_fc1));
         if (!fc1_pre_zp_u8) {
           result = -1;
@@ -498,8 +501,10 @@ int wrap_qmoe(RuntimeState *state, const void *input, const void *router_probs,
       }
       if (fc2_zero_points) {
         fc2_pre_zp_u8 = hipdnn_ep_real::lookup_or_unpack_zp_u8(
-            *zpc, state, stream, fc2_zero_points,
-            static_cast<int>(num_experts * hidden_size),
+            *zpc, state, stream,
+            hipdnn_ep_real::const_key(state, fc2_zero_points_index,
+                                      fc2_zero_points),
+            fc2_zero_points, static_cast<int>(num_experts * hidden_size),
             static_cast<int>(k_blocks_fc2));
         if (!fc2_pre_zp_u8) {
           result = -1;

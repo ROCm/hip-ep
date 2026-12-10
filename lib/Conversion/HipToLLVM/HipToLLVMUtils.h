@@ -30,7 +30,9 @@
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/DialectRegistry.h"
+#include "mlir/IR/Matchers.h"
 #include "mlir/IR/PatternMatch.h"
+#include "mlir/Interfaces/ViewLikeInterface.h"
 #include "mlir/Pass/Pass.h"
 #include "mlir/Transforms/DialectConversion.h"
 #include "llvm/ADT/Sequence.h"
@@ -413,6 +415,27 @@ inline Value getOpStateSlotValue(Operation *op,
     slot = static_cast<int32_t>(attr.getInt());
   return LLVM::ConstantOp::create(rewriter, loc, rewriter.getI32Type(),
                                   rewriter.getI32IntegerAttr(slot));
+}
+
+// Index of the hip.get_constant that \p memref views, or -1 when it does not
+// view one. Takes the original (unconverted) operand.
+inline int64_t traceConstantIndex(Value memref) {
+  while (memref) {
+    Operation *def = memref.getDefiningOp();
+    if (auto getConst = dyn_cast_or_null<GetConstantOp>(def)) {
+      llvm::APInt index;
+      if (!matchPattern(getConst.getIndex(), m_ConstantInt(&index))) {
+        return -1;
+      }
+      return index.getSExtValue();
+    }
+    auto view = dyn_cast_or_null<ViewLikeOpInterface>(def);
+    if (!view) {
+      return -1;
+    }
+    memref = view.getViewSource();
+  }
+  return -1;
 }
 
 // Helper: get a single memref dimension as an i64 Value, using a compile-time

@@ -53,7 +53,7 @@ module {
   // CHECK: llvm.call @wrap_qmoe({{.*}}) :
   // CHECK-SAME: (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr,
   // CHECK-SAME:  !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr,
-  // CHECK-SAME:  i64, i64, i64, i64, i64, i64, i64, i64, i64, f32, f32, f32, i64, i64, !llvm.ptr, i64, f32, f32) -> i32
+  // CHECK-SAME:  i64, i64, i64, i64, i64, i64, i64, i64, i64, f32, f32, f32, i64, i64, !llvm.ptr, i64, f32, f32, i64, i64) -> i32
   // Verify 34 parameters:
   // - 17 pointers: state, input, router, router_weights(null), fc1_w, fc1_s, fc1_b,
   //                fc2_w, fc2_s, fc2_b, fc3_w(null), fc3_s(null), fc3_b(null),
@@ -95,7 +95,7 @@ module {
   // CHECK: llvm.call @wrap_qmoe({{.*}}) :
   // CHECK-SAME: (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr,
   // CHECK-SAME:  !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr,
-  // CHECK-SAME:  i64, i64, i64, i64, i64, i64, i64, i64, i64, f32, f32, f32, i64, i64, !llvm.ptr, i64, f32, f32) -> i32
+  // CHECK-SAME:  i64, i64, i64, i64, i64, i64, i64, i64, i64, f32, f32, f32, i64, i64, !llvm.ptr, i64, f32, f32, i64, i64) -> i32
   // Optional pointers (fc1_b, fc2_b, fc3_*, zero_points) should be null
 
   // ===== Test 3: unfused relu2: inter_size is fc1 dim 1, not halved =====
@@ -193,6 +193,6 @@ module {
   // CHECK: %[[SCALE:.*]] = llvm.mlir.constant(3.125000e-01 : f32) : f32
   // CHECK-NEXT: %[[EPS:.*]] = llvm.mlir.constant(1.250000e-01 : f32) : f32
   // CHECK-NEXT: %[[RT:.*]] = llvm.mlir.constant(1 : i64) : i64
-  // CHECK-NEXT: llvm.call @wrap_qmoe({{.*}}, %{{[^,]+}}, %[[RT]], %[[SCALE]], %[[EPS]]) :
-  // CHECK-SAME: !llvm.ptr, i64, f32, f32) -> i32
+  // CHECK:      llvm.call @wrap_qmoe({{.*}}, %{{[^,]+}}, %[[RT]], %[[SCALE]], %[[EPS]], %{{[^,]+}}, %{{[^,]+}}) :
+  // CHECK-SAME: !llvm.ptr, i64, f32, f32, i64, i64) -> i32
 }
