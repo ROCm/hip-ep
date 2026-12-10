@@ -84,11 +84,12 @@ in every process, and a lucky window can hold the fastest one. So the target is
 the fastest of all supported algorithms, found in two stages:
 
 1. Three sweeps over the inventory, each screening every candidate.
-2. `finalists` collects each sweep's 4 fastest, its wrap_gemm best and the
-   heuristic pick, plus with `--picks` every solution wrap_gemm picked in the
-   hip-ep sessions of `HIPDNN_EP_DEBUG=1 HIPDNN_EP_GEMM_LUT=0` logs. Two final
-   runs time just those head to head, in 15 rounds of about 40 ms, together
-   with the final process's own wrap_gemm leaders.
+2. `picks` runs every problem once in three hip-ep sessions with
+   `HIPDNN_EP_GEMM_LUT=0`, so each draws its own window, and logs the solution
+   wrap_gemm picked. `finalists` collects each sweep's 4 fastest, its wrap_gemm
+   best and the heuristic pick, plus those picks. Two final runs time just
+   those head to head, in 15 rounds of about 40 ms, together with the final
+   process's own wrap_gemm leaders.
 
 For single-row problems (M of 1 or 2, a few tens of microseconds) the
 candidates are within run-to-run noise of each other. Their rows mostly save
@@ -98,8 +99,7 @@ the cold-path benchmark.
 one that stays closest to each run's fastest; `agree` says how many runs picked
 it. `main_us` is the best of the final process's own wrap_gemm candidates,
 timed in the same rounds. That window is only a sample, because wrap_gemm in a
-hip-ep session draws its own; the `--picks` solutions are what such sessions
-actually chose.
+hip-ep session draws its own; the picks are what such sessions actually chose.
 
 Measure the SDK that ships, `therock_windows` in `cmake/deps.txt`, on an idle
 machine. The table only applies to the hipBLASLt build it was measured with.
@@ -114,15 +114,25 @@ python scripts/gemm_lut.py extract --onnx <model.onnx ...> --model sdxl --shapes
 
 # 2. Measure on the target GPU with the build's gemm-lut-sweep (installed to
 #    bin/, built against THEROCK_DIST), with <rocm>/bin on PATH. Three sweeps
-#    (r1..r3, --seed 1..3), the finalists, two final runs (f1, f2), then build.
-#    picks*.log: HIPDNN_EP_DEBUG=1 HIPDNN_EP_GEMM_LUT=0 runs of the problems in
-#    separate hip-ep processes (their "cached algo ... solution=" lines).
+#    (r1..r3, --seed 1..3), the picks of three hip-ep sessions, the finalists,
+#    two final runs (f1, f2, --seed 1..2), then build. picks needs onnx and the
+#    onnxruntime hip-ep is built against.
 $sweep = "<install>/bin/gemm-lut-sweep.exe"
 python scripts/gemm_lut.py measure --sweep $sweep --shapes shapes/sd_family.csv --out r1.csv --sweep-args --seed 1
-python scripts/gemm_lut.py finalists --results r1.csv r2.csv r3.csv --picks picks*.log --shapes shapes/sd_family.csv --out finalists.csv
-python scripts/gemm_lut.py measure --sweep $sweep --shapes finalists.csv --out f1.csv --sweep-args --rounds 15 --round-ms 40
+python scripts/gemm_lut.py picks --ep-dir <install>/bin --rocm-bin <rocm>/bin --shapes shapes/sd_family.csv --out picks
+python scripts/gemm_lut.py finalists --results r1.csv r2.csv r3.csv --picks "picks*.log" --shapes shapes/sd_family.csv --out finalists.csv
+python scripts/gemm_lut.py measure --sweep $sweep --shapes finalists.csv --out f1.csv --sweep-args --rounds 15 --round-ms 40 --seed 1
 python scripts/gemm_lut.py build --results f1.csv f2.csv --sdk <SDK package name>
 ```
+
+### On the CI runners
+
+The `gemm_lut_sweep` job of `.github/workflows/windows-gpu-test.yml` runs
+step 2 on a StrixHalo runner, with the gpu-test-package of the same CI run,
+for a pull request labelled `gemm-lut-sweep`. Adding the label does not start
+a run; the next push does. Its `gemm-lut-strixhalo` artifact holds the runs,
+the picks logs and `lut.json`. Check `lut.json`, commit it as `lut/<arch>.json`
+and remove the label.
 
 `build` writes `lut/<gpu_arch>.json` and checks it; `check` validates every
 committed table. When `cmake/deps.txt` moves to another TheRock, the hipBLASLt

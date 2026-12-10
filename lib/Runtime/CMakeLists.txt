@@ -249,10 +249,12 @@ message(STATUS "wrap_gemm LUT: ${_gemm_lut_count} table(s) from real/gemm_lut/lu
 # The sweep that measures those tables, built against the runtime's SDK so it
 # times the hipBLASLt that ships; installed with the other developer tools.
 # The hipBLASLt headers need clang (MSVC rejects hipblaslt-ext.hpp), so it is
-# compiled like the runtime bitcode, by CLANG_EXECUTABLE.
+# compiled like the runtime bitcode, by CLANG_EXECUTABLE. The binary goes to
+# gemm_lut/: without an executable suffix it would otherwise share its path
+# with the gemm-lut-sweep target.
 if(NOT BUILD_MOCK_RUNTIME AND NOT HIPDNN_EP_DISABLE_VENDOR_BLAS AND THEROCK_DIST)
     set(GEMM_LUT_SWEEP
-        ${CMAKE_CURRENT_BINARY_DIR}/gemm-lut-sweep${CMAKE_EXECUTABLE_SUFFIX})
+        ${GEMM_LUT_INC_DIR}/gemm-lut-sweep${CMAKE_EXECUTABLE_SUFFIX})
     add_custom_command(
         OUTPUT ${GEMM_LUT_SWEEP}
         COMMAND ${CLANG_EXECUTABLE} --driver-mode=g++ -O2 -std=c++17

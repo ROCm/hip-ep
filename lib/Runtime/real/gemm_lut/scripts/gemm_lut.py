@@ -10,7 +10,8 @@
     collect    HIPDNN_EP_DEBUG=1 logs of model runs -> problem inventory
     extract    ONNX graphs -> problem inventory, for models that cannot be run
     measure    run gemm-lut-sweep over the inventory -> sweep results
-    finalists  sweep results -> the inventory with each problem's finalists
+    picks      the solutions wrap_gemm picks in hip-ep sessions -> logs
+    finalists  sweep results (+ picks) -> the inventory with each problem's finalists
     build      sweep results (of a run over the finalists) -> lut/<arch>.json
     check      validate lut/<arch>.json as lib/Runtime/CMakeLists.txt reads it
 
@@ -23,8 +24,10 @@ from __future__ import annotations
 
 import argparse
 import csv
+import glob
 import json
 import math
+import os
 import re
 import subprocess
 import sys
@@ -449,7 +452,127 @@ def cmd_extract(args):
 
 
 # ---------------------------------------------------------------------------
-# measure: gemm_lut_sweep
+# picks: wrap_gemm's own selection inside hip-ep
+# ---------------------------------------------------------------------------
+
+
+def probe_model(key, rng):
+    """One wrap_gemm problem as a model: x[1] -> A = A0 + x -> Gemm(A, W[, C]) -> Slice
+    [0:1, 0:1]. The input keeps ONNX Runtime from folding the Gemm into a constant."""
+    import numpy as np
+    from onnx import TensorProto, helper, numpy_helper
+
+    m, n, k, ta, tb, t, bias = key
+    np_type = {"f16": np.float16, "f32": np.float32, "f64": np.float64}[t]
+    elem = {
+        "f16": TensorProto.FLOAT16,
+        "f32": TensorProto.FLOAT,
+        "f64": TensorProto.DOUBLE,
+    }[t]
+    inits = [
+        numpy_helper.from_array(
+            rng.uniform(-1, 1, (k, m) if ta else (m, k)).astype(np_type), "a0"
+        ),
+        numpy_helper.from_array(
+            rng.uniform(-1, 1, (n, k) if tb else (k, n)).astype(np_type), "w"
+        ),
+        numpy_helper.from_array(np.array([0, 0], np.int64), "starts"),
+        numpy_helper.from_array(np.array([1, 1], np.int64), "ends"),
+    ]
+    gemm_inputs = ["a", "w"]
+    if bias:
+        inits.append(
+            numpy_helper.from_array(rng.uniform(-1, 1, (n,)).astype(np_type), "c")
+        )
+        gemm_inputs.append("c")
+    nodes = [
+        helper.make_node("Add", ["a0", "x"], ["a"]),
+        helper.make_node("Gemm", gemm_inputs, ["g"], transA=ta, transB=tb),
+        helper.make_node("Slice", ["g", "starts", "ends"], ["y"]),
+    ]
+    graph = helper.make_graph(
+        nodes,
+        "gemm_lut_probe",
+        [helper.make_tensor_value_info("x", elem, [1])],
+        [helper.make_tensor_value_info("y", elem, [1, 1])],
+        inits,
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)])
+    model.ir_version = 10
+    return model
+
+
+def cmd_picks_one(args):
+    """One hip-ep process: run every inventory problem once, so wrap_gemm selects its algo
+    and the HIPDNN_EP_DEBUG=1 log names the solution."""
+    import ctypes
+    import tempfile
+
+    dll_dirs = []  # closing a handle drops its directory from the search path
+    for d in dict.fromkeys([args.rocm_bin or args.ep_dir, args.ep_dir]):
+        dll_dirs.append(os.add_dll_directory(d))
+        os.environ["PATH"] = d + os.pathsep + os.environ.get("PATH", "")
+    # The onnxruntime.dll hip-ep was built against, when it ships next to it, ahead of
+    # the copy in the wheel.
+    if os.path.exists(os.path.join(args.ep_dir, "onnxruntime.dll")):
+        ctypes.CDLL(os.path.join(args.ep_dir, "onnxruntime.dll"))
+    import numpy as np
+    import onnx
+    import onnxruntime as ort
+
+    ort.register_execution_provider_library(
+        "hipgpu", os.path.join(args.ep_dir, "hipgpu.dll")
+    )
+    device = next(d for d in ort.get_ep_devices() if d.ep_name == "hipgpu")
+    rng = np.random.default_rng(args.seed)
+    np_types = {"f16": np.float16, "f32": np.float32, "f64": np.float64}
+    tmp = tempfile.mkdtemp()
+    for i, key in enumerate(read_inventory(args.shapes)):
+        path = os.path.join(tmp, f"probe{i}.onnx")
+        onnx.save(probe_model(key, rng), path)
+        so = ort.SessionOptions()
+        so.log_severity_level = 3
+        so.add_session_config_entry("session.disable_cpu_ep_fallback", "1")
+        so.add_provider_for_devices([device], {})
+        sess = ort.InferenceSession(path, so)
+        sess.run(None, {"x": np.zeros(1, np_types[key[5]])})
+        del sess
+        print(f"probe {i}: {key}", flush=True)
+
+
+def cmd_picks(args):
+    """Run picks-one in `--processes` hip-ep processes with HIPDNN_EP_GEMM_LUT=0: each draws
+    its own window of wrap_gemm candidates. Writes <out>1.log, <out>2.log, ...: the
+    --picks input of finalists."""
+    env = dict(
+        os.environ, HIPDNN_EP_DEBUG="1", HIPDNN_EP_GEMM_LUT="0", HIPDNN_EP_STRICT="1"
+    )
+    env.pop("HIPDNN_EP_PERF", None)
+    for p in range(1, args.processes + 1):
+        log = Path(f"{args.out}{p}.log")
+        cmd = [
+            sys.executable,
+            __file__,
+            "picks-one",
+            "--ep-dir",
+            args.ep_dir,
+            "--shapes",
+            args.shapes,
+        ]
+        cmd += ["--seed", str(p)] + (
+            ["--rocm-bin", args.rocm_bin] if args.rocm_bin else []
+        )
+        with open(log, "w") as f:
+            code = subprocess.call(cmd, env=env, stdout=f, stderr=subprocess.STDOUT)
+        picks = picks_from_log(log)
+        print(f"{log}: exit {code}, picks for {len(picks)} problems", flush=True)
+        if code:
+            return code
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# measure: gemm-lut-sweep
 # ---------------------------------------------------------------------------
 
 
@@ -514,7 +637,7 @@ def cmd_finalists(args):
     _, runs = results_by_key(args.results)
     inv = read_inventory(args.shapes)
     picked = defaultdict(set)
-    for log in args.picks or []:
+    for log in [p for pattern in args.picks or [] for p in sorted(glob.glob(pattern))]:
         for key, sols in picks_from_log(log).items():
             picked[key] |= sols
     with open(args.out, "w", newline="") as f:
@@ -749,6 +872,27 @@ def main(argv=None):
     )
     e.add_argument("--shapes")
     e.set_defaults(func=cmd_extract)
+
+    for name, help_text in (
+        (
+            "picks",
+            "the solutions wrap_gemm picks in hip-ep sessions -> logs for finalists",
+        ),
+        ("picks-one", "one hip-ep process of picks (run by picks)"),
+    ):
+        k = sub.add_parser(name, help=help_text)
+        k.add_argument("--ep-dir", required=True, help="the folder with hipgpu.dll")
+        k.add_argument("--rocm-bin", help="the TheRock bin folder, if not --ep-dir")
+        k.add_argument("--shapes", required=True)
+        if name == "picks":
+            k.add_argument("--processes", type=int, default=3)
+            k.add_argument(
+                "--out", required=True, help="log prefix: <out>1.log, <out>2.log, ..."
+            )
+            k.set_defaults(func=cmd_picks)
+        else:
+            k.add_argument("--seed", type=int, default=1)
+            k.set_defaults(func=cmd_picks_one)
 
     m = sub.add_parser("measure", help="run gemm-lut-sweep over an inventory")
     m.add_argument("--sweep", required=True, help="the gemm-lut-sweep executable")
