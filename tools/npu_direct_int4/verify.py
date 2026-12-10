@@ -12,7 +12,11 @@ parser.add_argument("reference_exe", type=Path)
 parser.add_argument("--runtime-q4", type=Path, required=True)
 parser.add_argument("--runtime-k", type=Path, required=True)
 parser.add_argument("--model", type=Path, help="Qwen ONNX directory for a real gate weight slice")
+parser.add_argument("--raw-exe", type=Path, help="also time the row-major direct kernel")
+parser.add_argument("--runtime-raw", type=Path, help="artifact directory for --raw-exe")
 args = parser.parse_args()
+if bool(args.raw_exe) != bool(args.runtime_raw):
+    parser.error("--raw-exe and --runtime-raw must be supplied together")
 with tempfile.TemporaryDirectory(prefix="npu-q4-verify-") as work:
     if args.model:
         import numpy as np
@@ -52,17 +56,23 @@ with tempfile.TemporaryDirectory(prefix="npu-q4-verify-") as work:
             environment["NPU_Q4_WEIGHT_PREFIX"] = str(prefix)
         errors = []
         outputs = []
-        for name, exe, runtime, binary, instructions in (
+        arms = [
             ("direct", args.direct_exe, args.runtime_q4, "direct.xclbin", "direct.txt"),
             ("reference", args.reference_exe, args.runtime_k,
              "final_4096xKx1024_128x64x128.xclbin", "insts_4096x5120x1024_128x64x128.txt"),
-        ):
+        ]
+        if args.raw_exe:
+            arms.append(("row-major", args.raw_exe, args.runtime_raw, "direct.xclbin", "direct.txt"))
+        for name, exe, runtime, binary, instructions in arms:
             output = Path(work) / f"{fixture}-{name}.bfp"
+            print(f"FIXTURE {fixture} ARM {name}", flush=True)
             result = subprocess.run([str(exe.resolve()), str((runtime / binary).resolve()),
                             str((runtime / instructions).resolve()),
                             "4096", "5120", "1024", "1", "check", str(output)],
-                           env=environment, check=True, timeout=120, capture_output=True, text=True)
+                           env=environment, timeout=120, capture_output=True, text=True)
             print(result.stdout, end="", flush=True)
+            if result.returncode:
+                raise RuntimeError(f"{name} failed with {result.returncode}: {result.stderr}")
             errors.append(float(re.search(r"CHECK rel_fro=([0-9.eE+-]+)", result.stdout)[1]))
             outputs.append(output.read_bytes())
         if fixture == "model":

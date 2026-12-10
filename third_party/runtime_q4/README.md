@@ -58,6 +58,43 @@ A narrow two-byte metadata-copy implementation was also abandoned during a
 slow first request. The current host copies metadata contiguously and
 interleaves FP16 scale/zero pairs on the CPU.
 
+## Standalone tile-ordered INT4
+
+The tile-ordered experiment arranges four adjacent 8×8 BFP blocks into the
+nibbles of 64 consecutive 16-bit lanes. Each tile carries its 128 FP16 scales
+and zeros. The HIP probe preserves those bits and generates the default zero
+of 8 for symmetric data. The AIE program fetches contiguous tile pairs,
+applies the metadata and emits BFP blocks directly in matrix order.
+
+| `4096 × 5120 × 1024` on Strix Halo | Warm launch and wait | Four warm launches |
+| --- | ---: | ---: |
+| Prepacked BFP | 1.50 ms | 6.0 ms |
+| Row-major INT4 | 18.53 ms | 74.1 ms |
+| Tile-ordered INT4 | 7.58 ms | 30.3 ms |
+| Tile-ordered DMA control | 2.44 ms | 9.8 ms |
+
+The model-slice timing uses the median of four launches after the first.
+HIP reorder and copy took about 0.20 ms, and XRT weight sync took 0.025 ms.
+Staging plus four warm launches was about 30.5 ms. Each staged slice takes
+2.8125 MiB, including FP16 metadata. The isolated DMA control uses the same
+transfers and matrix instructions while reusing the first unpacked tile. Its
+outputs differ by design. The 5.1 ms delta estimates the cost of repeated
+conversion in this graph. The compact kernel takes about 243 ms of serialized
+NPU launch time per eight-slice gate/up projection with four full row blocks.
+That misses the GPU overlap window at the matched 16k split, so this variant
+is a standalone experiment.
+
+The exact, asymmetric and symmetric fixtures matched all 4,718,592 output
+bytes from BFP. The one-hot exact fixture also selects K indices 127 and 128.
+Relative error on the real model slice was 0.01596545 versus 0.01914095 for BFP.
+
+Build with `build.sh <output> --tile-ordered` using the same toolchain and
+packaging steps below. Use `--tile-ordered-dma-control` for the timing control.
+Build the Windows verifier with `build.ps1 -RocmDirectory <rocm>` and pass the
+resulting `tile-ordered.exe` and tile-ordered artifact directory to `verify.py`.
+Add `--raw-exe <direct.exe> --runtime-raw <runtime_q4>` for the row-major
+control. The tile-ordered binary and DMA control are local benchmark artifacts.
+
 ## Accuracy smoke
 
 The existing Wikitext2 runner was exercised at window length 8192 using the

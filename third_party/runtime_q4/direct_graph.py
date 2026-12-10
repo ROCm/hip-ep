@@ -33,13 +33,14 @@ def main():
     argparser.add_argument("-m", type=int, default=0)
     argparser.add_argument("-k", type=int, default=0)
     argparser.add_argument("-n", type=int, default=0)
+    argparser.add_argument("--tile-ordered", action="store_true")
     args = argparser.parse_args()
     with mlir_mod_ctx() as ctx:
-        my_matmul(args.M, args.K, args.N, args.m, args.k, args.n)
+        my_matmul(args.M, args.K, args.N, args.m, args.k, args.n, args.tile_ordered)
         print(ctx.module)
 
 
-def my_matmul(M, K, N, m, k, n):
+def my_matmul(M, K, N, m, k, n, tile_ordered):
 
     assert (M, K, N, m, k, n) == (4096, 5120, 1024, 128, 64, 128)
     DIV = 4
@@ -77,7 +78,9 @@ def my_matmul(M, K, N, m, k, n):
     @device(dev_ty)
     def device_body():
         A_l2_ty = np.ndarray[(m, k // 8), np.dtype[dtype_in]]
-        B_l2_ty = np.ndarray[(2 * n, k // 2), np.dtype[np.uint8]]  # Full B matrix in memory
+        pair_bytes = n * (k + 8)
+        B_l2_shape = (pair_bytes,) if tile_ordered else (2 * n, k // 2)
+        B_l2_ty = np.ndarray[B_l2_shape, np.dtype[np.uint8]]
         C_l2_ty = np.ndarray[(n_aie_rows * m, n // 8), np.dtype[dtype_out]]
 
         A_l1_ty = np.ndarray[(m // DIV, k // 8), np.dtype[dtype_in]]
@@ -151,15 +154,18 @@ def my_matmul(M, K, N, m, k, n):
         for pair in range(4):
             mem = mem_tiles[2 * pair + 1]
             weights = object_fifo(f"B_L3L2_{pair}", shim_tiles[2 * pair], mem, 2, B_l2_ty)
-            metadata = object_fifo(f"Meta_L3L2_{pair}", shim_tiles[2 * pair + 1], mem, 2, Meta_l2_ty)
             combined = object_fifo(f"B_L2L1_{pair}", mem,
                 [core_tiles[row][col] for row in range(4) for col in (2 * pair, 2 * pair + 1)],
                 1, B_l1_ty)
-            object_fifo_link([weights, metadata], combined, [0, n * k], [])
+            if tile_ordered:
+                object_fifo_link(weights, combined)
+            else:
+                metadata = object_fifo(f"Meta_L3L2_{pair}", shim_tiles[2 * pair + 1], mem, 2, Meta_l2_ty)
+                object_fifo_link([weights, metadata], combined, [0, n * k], [])
+                Meta_l3l2_fifos.append(metadata)
             B_l3l2_fifos[pair] = weights
             B_l2l1_fifos[2 * pair] = combined
             B_l2l1_fifos[2 * pair + 1] = combined
-            Meta_l3l2_fifos.append(metadata)
 
         # Output C
         for col in range(n_aie_cols):
@@ -238,7 +244,7 @@ def my_matmul(M, K, N, m, k, n):
         # To/from AIE-array data movement
         @runtime_sequence(
             np.ndarray[(M * K // 8,), np.dtype[dtype_in]],
-            np.ndarray[(K * N // 2,), np.dtype[np.uint8]],  # B0 for core1 (odd columns)
+            np.ndarray[((N // (2 * n)) * (K // k) * pair_bytes if tile_ordered else K * N // 2,), np.dtype[np.uint8]],
             np.ndarray[(M * N // 8,), np.dtype[dtype_out]],
             np.ndarray[(2 * N * (K // 128),), np.dtype[np.uint32]],
         )
@@ -282,22 +288,29 @@ def my_matmul(M, K, N, m, k, n):
                     input_task_groups[group_idx % tb_max_n_rows].append(a_task)
 
                 # Create B tasks for this group (8 tasks per group)
-                b_base_idx = (group_idx % num_col_tile) * n_aie_cols
                 for col in range(4):
+                    if tile_ordered:
+                        offset = col * (K // k) * pair_bytes
+                        sizes = [1, 1, 1, (K // k) * pair_bytes]
+                        strides = [0, 0, 0, 1]
+                    else:
+                        offset = col * 2 * n * (K // 2)
+                        sizes = [1, K // k, 2 * n, k // 2]
+                        strides = [0, k // 2, K // 2, 1]
                     b_task = shim_dma_single_bd_task(
                         B_l3l2_fifos[col],
                         B,
-                        offset=col * 2 * n * (K // 2),
-                        sizes=[1, K // k, 2 * n, k // 2],
-                        strides=[0, k // 2, K // 2, 1],
+                        offset=offset,
+                        sizes=sizes,
+                        strides=strides,
                         issue_token=False,
                     )
                     dma_start_task(b_task)
                     input_task_groups[group_idx % tb_max_n_rows].append(b_task)
 
-                for pair in range(4):
+                for pair, fifo in enumerate(Meta_l3l2_fifos):
                     task = shim_dma_single_bd_task(
-                        Meta_l3l2_fifos[pair], Meta,
+                        fifo, Meta,
                         offset=pair * 2 * n * (K // 128),
                         sizes=[K // 128, 2, 1, 2 * n],
                         strides=[1, N * (K // 128), 2 * n * (K // 128), K // 128],

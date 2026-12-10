@@ -20,6 +20,11 @@
 #include "xrt/xrt_hw_context.h"
 #include "xrt/xrt_kernel.h"
 
+#ifdef TILE_ORDERED_Q4
+void StageTileOrdered(const uint8_t *q, const uint16_t *metadata, bool symmetric,
+                      void *xrt_mapping);
+#endif
+
 namespace {
 
 constexpr int kOpcode = 3;
@@ -81,8 +86,10 @@ int main(int argc, char** argv) {
 
     // Operands (host-only, arg group 3).
     const std::size_t a_bytes = BytesRows(tokens, k);
-    #ifdef REFERENCE_BFP
+#ifdef REFERENCE_BFP
     const std::size_t b_bytes = BytesRows(k, n);
+#elif defined(TILE_ORDERED_Q4)
+    const std::size_t b_bytes = size_t(k) * n / 2 + size_t(k / 64) * n * 4;
 #else
     const std::size_t b_bytes = size_t(k) * n / 2;
 #endif
@@ -112,8 +119,9 @@ int main(int argc, char** argv) {
         for (auto& v : A_f) v = rnd();
       if (std::getenv("NPU_Q4_EXACT")) {
         std::fill(A_f.begin(), A_f.end(), 0.0f);
+        const size_t columns[] = {0, 1, 127, 128};
         for (size_t row = 0; row < tokens; ++row)
-          A_f[row * k] = 1.0f;
+          A_f[row * k + columns[row % 4]] = 1.0f;
       }
       atb::PackA(A_f.data(), tokens, k,
                  static_cast<std::uint8_t*>(A.map<void*>()));
@@ -173,9 +181,19 @@ int main(int argc, char** argv) {
       }
 #ifdef REFERENCE_BFP
       atb::PackB(W_f.data(), n, k, static_cast<uint8_t *>(B.map<void *>()));
+#elif defined(TILE_ORDERED_Q4)
+      std::vector<uint16_t> planar(2 * metadata_count);
+      for (size_t i = 0; i < metadata_count; ++i) {
+        planar[i] = metadata[2 * i];
+        planar[metadata_count + i] = metadata[2 * i + 1];
+      }
+      StageTileOrdered(q, planar.data(), std::getenv("NPU_Q4_SYMMETRIC") != nullptr, q);
 #endif
       A.sync(XCL_BO_SYNC_BO_TO_DEVICE);
+      const auto sync_start = std::chrono::steady_clock::now();
       B.sync(XCL_BO_SYNC_BO_TO_DEVICE);
+      std::printf("STAGE weight_sync_ms=%.3f\n", std::chrono::duration<double, std::milli>(
+          std::chrono::steady_clock::now() - sync_start).count());
       Meta.sync(XCL_BO_SYNC_BO_TO_DEVICE);
     }
 
@@ -183,11 +201,13 @@ int main(int argc, char** argv) {
 
       for (int trial = 0; trial < 5; ++trial) {
       const auto compute_start = std::chrono::steady_clock::now();
-      #ifdef REFERENCE_BFP
-      kernel(kOpcode, insts, word_count, A, B, C).wait();
+#ifdef REFERENCE_BFP
+      auto run = kernel(kOpcode, insts, word_count, A, B, C);
 #else
-      kernel(kOpcode, insts, word_count, A, B, C, Meta).wait();
+      auto run = kernel(kOpcode, insts, word_count, A, B, C, Meta);
 #endif
+      if (run.wait(std::chrono::seconds(20)) != ERT_CMD_STATE_COMPLETED)
+        Die("NPU launch did not complete");
       std::printf("COMPUTE ms=%.3f\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - compute_start).count());
       }
       C.sync(XCL_BO_SYNC_BO_FROM_DEVICE);
