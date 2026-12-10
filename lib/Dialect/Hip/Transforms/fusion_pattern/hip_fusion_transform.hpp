@@ -58,6 +58,7 @@
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/MemoryBufferRef.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -441,6 +442,80 @@ isHipQdqIdentityRoundTrip(mlir::PatternRewriter &, mlir::PDLResultList &,
   return mlir::success(dq.getInput().getType() == q.getOutput().getType());
 }
 
+/// The code a quantize of `scale`, `zeroPoint` and `storage` gives `value`:
+/// round to nearest even, add the zero point, saturate. Nullopt when the
+/// value or the scale is not finite or the scale is not positive.
+inline std::optional<int64_t> quantizeToCode(double value, float scale,
+                                             int64_t zeroPoint,
+                                             mlir::IntegerType storage) {
+  if (!std::isfinite(value) || !std::isfinite(scale) || !(scale > 0.0f))
+    return std::nullopt;
+  // In f32, as the quantize kernel divides.
+  float scaled = static_cast<float>(value) / scale;
+  if (!std::isfinite(scaled))
+    return std::nullopt;
+  double code = std::nearbyint(static_cast<double>(scaled)) +
+                static_cast<double>(zeroPoint);
+  unsigned width = storage.getWidth();
+  double low = storage.isUnsigned() ? 0.0 : -std::ldexp(1.0, width - 1);
+  double high = storage.isUnsigned() ? std::ldexp(1.0, width) - 1.0
+                                     : std::ldexp(1.0, width - 1) - 1.0;
+  return static_cast<int64_t>(std::clamp(code, low, high));
+}
+
+/// The fill value of a constant-mode pad as a float: its
+/// `static_constant_value`, else its constant `constant_value` operand, else
+/// 0. Nullopt when the operand is not a readable float constant of one
+/// element.
+inline std::optional<double> tryPadFillValue(mlir::hip::PadOp pad) {
+  if (mlir::Attribute attr = pad.getStaticConstantValueAttr()) {
+    auto value = mlir::dyn_cast<mlir::FloatAttr>(attr);
+    if (!value)
+      return std::nullopt;
+    return value.getValueAsDouble();
+  }
+  mlir::Value operand = pad.getConstantValue();
+  if (!operand)
+    return 0.0;
+  mlir::DenseElementsAttr payload = tryHipConstantPayload(operand);
+  if (!payload || payload.getNumElements() != 1 ||
+      !mlir::isa<mlir::FloatType>(payload.getElementType()))
+    return std::nullopt;
+  return (*payload.value_begin<llvm::APFloat>()).convertToDouble();
+}
+
+/// The code that fills the pad cells when `pad`, read by the quantize `q`,
+/// runs on the codes instead: the code `q` gives the float fill value.
+/// Nullopt when that code cannot be told or cannot be passed to the pad.
+///
+/// A pad copies its input elements and writes one value into the others, so
+/// between a dequantize and a quantize of one set of parameters the copied
+/// elements keep their codes and the pad cells get the code of the fill
+/// value. The modes other than "constant" only copy.
+inline std::optional<int64_t> tryPadFillCode(mlir::hip::PadOp pad,
+                                             mlir::hip::QuantizeLinearOp q) {
+  mlir::IntegerType storage = getQdqQuantizedElementType(q);
+  // The 8- and 16-bit storage the pad kernel copies.
+  if (!storage || (storage.getWidth() != 8 && storage.getWidth() != 16))
+    return std::nullopt;
+  if (pad.getMode() != "constant")
+    return 0;
+  std::optional<double> fill = tryPadFillValue(pad);
+  std::optional<float> scale = tryHipSplatScale(q.getScale());
+  std::optional<int64_t> zeroPoint = tryHipQdqZeropoint(q, /*absentValue=*/0);
+  if (!fill || !scale || !zeroPoint)
+    return std::nullopt;
+  std::optional<int64_t> code =
+      quantizeToCode(*fill, *scale, *zeroPoint, storage);
+  // Without a fill operand or attribute the kernel fills with 0. An operand
+  // cannot be added to a pad that has none; the attribute goes with
+  // `static_lower_pads` only.
+  if (code && *code != 0 && !pad.getConstantValue() &&
+      !pad.getStaticConstantValueAttr() && !pad.getStaticLowerPadsAttr())
+    return std::nullopt;
+  return code;
+}
+
 /// layout only moves or relabels elements, and a copy of it producing
 /// resultType can be built
 inline mlir::LogicalResult
@@ -460,9 +535,18 @@ canRequantizeLayoutOp(mlir::PatternRewriter &, mlir::PDLResultList &,
   // narrow integer storage, since this rewrite creates no quantized-specific
   // op or kernel. Extending the mechanism is an entry here.
   llvm::StringRef name = layout->getName().getStringRef();
-  if (name != "hip.transpose" && name != "tensor.collapse_shape" &&
-      name != "tensor.expand_shape")
+  if (auto pad = mlir::dyn_cast<mlir::hip::PadOp>(layout)) {
+    // Copies elements and fills the rest with one value, which becomes a
+    // code; the quantize that reads the pad supplies the parameters.
+    auto q = pad->hasOneUse() ? mlir::dyn_cast<mlir::hip::QuantizeLinearOp>(
+                                    *pad->getResult(0).user_begin())
+                              : mlir::hip::QuantizeLinearOp();
+    if (!q || !tryPadFillCode(pad, q))
+      return mlir::failure();
+  } else if (name != "hip.transpose" && name != "tensor.collapse_shape" &&
+             name != "tensor.expand_shape") {
     return mlir::failure();
+  }
 
   // A DPS op's init decides its result type, so a retyped result needs a
   // retyped init and the existing one supplies the extents. Ops outside DPS
@@ -680,8 +764,36 @@ createRequantizedLayoutOp(mlir::PatternRewriter &rewriter,
   // else the op carries describes the layout -- a permutation, a reassociation,
   // an output extent -- and the rewrite moves the same elements, so all of it
   // carries over untouched.
-  results.push_back(rebuildOnInputValue(rewriter, layout, dq.getResult(0),
-                                        dq.getInput(), newInit, resultType));
+  mlir::Value rebuilt = rebuildOnInputValue(rewriter, layout, dq.getResult(0),
+                                            dq.getInput(), newInit, resultType);
+  // A constant-mode pad fills with the code of its float fill value.
+  auto oldPad = mlir::dyn_cast<mlir::hip::PadOp>(layout);
+  auto newPad = rebuilt.getDefiningOp<mlir::hip::PadOp>();
+  if (oldPad && newPad && oldPad.getMode() == "constant") {
+    auto storage = mlir::cast<mlir::IntegerType>(resultType.getElementType());
+    int64_t code =
+        *tryPadFillCode(oldPad, mlir::cast<mlir::hip::QuantizeLinearOp>(q));
+    llvm::APInt bits = llvm::APInt(64, static_cast<uint64_t>(code),
+                                   /*isSigned=*/true)
+                           .trunc(storage.getWidth());
+    if (mlir::Value operand = oldPad.getConstantValue()) {
+      auto operandType = mlir::cast<mlir::RankedTensorType>(operand.getType());
+      auto codeType = operandType.clone(storage);
+      // In front of the pad that reads it.
+      mlir::OpBuilder::InsertionGuard guard(rewriter);
+      rewriter.setInsertionPoint(newPad);
+      mlir::Value codeValue = mlir::hip::ConstantOp::create(
+                                  rewriter, layout->getLoc(), codeType,
+                                  mlir::DenseElementsAttr::get(codeType, bits))
+                                  .getResult();
+      newPad.getConstantValueMutable().assign(codeValue);
+    }
+    if (oldPad.getStaticConstantValueAttr() ||
+        (!oldPad.getConstantValue() && oldPad.getStaticLowerPadsAttr() &&
+         code != 0))
+      newPad.setStaticConstantValueAttr(mlir::IntegerAttr::get(storage, bits));
+  }
+  results.push_back(rebuilt);
   return mlir::success();
 }
 
