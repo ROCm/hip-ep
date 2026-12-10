@@ -30,7 +30,7 @@ int wrap_qmoe(RuntimeState *state, const void *input, const void *router_probs,
               float activation_alpha, float activation_beta, float swiglu_limit,
               int64_t normalize_routing_weights, int64_t elem_size,
               const void *correction_bias, int64_t routing_type,
-              float routed_scaling_factor) {
+              float routed_scaling_factor, float routing_norm_eps) {
   OP_PROFILE(
       "qmoe",
       [&] {
@@ -42,7 +42,7 @@ int wrap_qmoe(RuntimeState *state, const void *input, const void *router_probs,
       },
       state);
   if (!state || !input || !router_probs || !output) {
-    fprintf(stderr, "wrap_qmoe: null argument\n");
+    fprintf(stderr, "error: wrap_qmoe: null argument\n");
     return -1;
   }
 
@@ -51,10 +51,11 @@ int wrap_qmoe(RuntimeState *state, const void *input, const void *router_probs,
   const bool relu2 =
       swiglu_fusion == 0 && activation_type == HIPDNN_EP_QMOE_ACTIVATION_RELU2;
   if (!swiglu && !relu2) {
-    fprintf(stderr,
-            "wrap_qmoe: unsupported swiglu_fusion=%lld activation_type=%lld "
-            "(supported: swiglu_fusion=1, or swiglu_fusion=0 with relu2)\n",
-            (long long)swiglu_fusion, (long long)activation_type);
+    fprintf(
+        stderr,
+        "error: wrap_qmoe: unsupported swiglu_fusion=%lld activation_type=%lld "
+        "(supported: swiglu_fusion=1, or swiglu_fusion=0 with relu2)\n",
+        (long long)swiglu_fusion, (long long)activation_type);
     return -1;
   }
 
@@ -62,7 +63,7 @@ int wrap_qmoe(RuntimeState *state, const void *input, const void *router_probs,
   if ((routing_type != HIPDNN_EP_QMOE_ROUTING_SOFTMAX && !sigmoid_bias) ||
       (sigmoid_bias && (!correction_bias || router_weights))) {
     fprintf(stderr,
-            "wrap_qmoe: invalid routing_type=%lld (correction_bias=%s, "
+            "error: wrap_qmoe: invalid routing_type=%lld (correction_bias=%s, "
             "router_weights=%s)\n",
             (long long)routing_type, correction_bias ? "yes" : "null",
             router_weights ? "yes" : "null");
@@ -70,7 +71,7 @@ int wrap_qmoe(RuntimeState *state, const void *input, const void *router_probs,
   }
 
   if (fc3_weights || fc3_scales || fc3_bias || fc3_zero_points) {
-    fprintf(stderr, "wrap_qmoe: fc3 (unfused SwiGLU) not supported, "
+    fprintf(stderr, "error: wrap_qmoe: fc3 (unfused SwiGLU) not supported, "
                     "use swiglu_fusion=1\n");
     return -1;
   }
@@ -83,28 +84,28 @@ int wrap_qmoe(RuntimeState *state, const void *input, const void *router_probs,
                     (long long)elem_size);
 
   if (expert_weight_bits != 2 && expert_weight_bits != 4) {
-    fprintf(stderr, "wrap_qmoe: expert_weight_bits must be 2 or 4\n");
+    fprintf(stderr, "error: wrap_qmoe: expert_weight_bits must be 2 or 4\n");
     return -1;
   }
   if (block_size < 32 || (block_size & (block_size - 1)) != 0) {
-    fprintf(stderr,
-            "wrap_qmoe: block_size must be a power of two and at least 32\n");
+    fprintf(stderr, "error: wrap_qmoe: block_size must be a power of two and "
+                    "at least 32\n");
     return -1;
   }
   if (hidden_size <= 0 || inter_size <= 0 || num_experts <= 0 || k <= 0 ||
       num_tokens <= 0 || elem_size <= 0) {
-    fprintf(stderr,
-            "wrap_qmoe: invalid sizes (tokens=%lld hidden=%lld inter=%lld "
-            "experts=%lld k=%lld elem=%lld)\n",
-            (long long)num_tokens, (long long)hidden_size,
-            (long long)inter_size, (long long)num_experts, (long long)k,
-            (long long)elem_size);
+    fprintf(
+        stderr,
+        "error: wrap_qmoe: invalid sizes (tokens=%lld hidden=%lld inter=%lld "
+        "experts=%lld k=%lld elem=%lld)\n",
+        (long long)num_tokens, (long long)hidden_size, (long long)inter_size,
+        (long long)num_experts, (long long)k, (long long)elem_size);
     return -1;
   }
 
   void *stream = hipdnn_ep_state_get_stream(state);
   if (!stream) {
-    fprintf(stderr, "wrap_qmoe: null stream\n");
+    fprintf(stderr, "error: wrap_qmoe: null stream\n");
     return -1;
   }
 
@@ -241,6 +242,11 @@ int wrap_qmoe(RuntimeState *state, const void *input, const void *router_probs,
       align_up_64(num_tokens * k * inter_size * sizeof(int8_t));
   size_t sz_a_scale_mid =
       align_up_64(num_tokens * k * k_blocks_fc2 * sizeof(float));
+  // W2A8 decode: int8 sums per 64-element chunk of the same activations.
+  size_t sz_a_sum_in =
+      align_up_64(num_tokens * (hidden_size / 64) * sizeof(int32_t));
+  size_t sz_a_sum_mid =
+      align_up_64(num_tokens * k * (inter_size / 64) * sizeof(int32_t));
   // Grouped prefill only: the row-tile lists (3 int32 per tile) and their
   // device-side lengths.
   size_t tile_list_off[HIP_QMOE_MAX_ROW_TILE_CLASSES] = {};
@@ -270,13 +276,15 @@ int wrap_qmoe(RuntimeState *state, const void *input, const void *router_probs,
   size_t off_a_scale_in = off_a_qb_in + sz_a_qb_in;
   size_t off_a_qb_mid = off_a_scale_in + sz_a_scale_in;
   size_t off_a_scale_mid = off_a_qb_mid + sz_a_qb_mid;
-  size_t off_tile_lists = off_a_scale_mid + sz_a_scale_mid;
+  size_t off_a_sum_in = off_a_scale_mid + sz_a_scale_mid;
+  size_t off_a_sum_mid = off_a_sum_in + sz_a_sum_in;
+  size_t off_tile_lists = off_a_sum_mid + sz_a_sum_mid;
   size_t off_num_tiles = off_tile_lists + sz_tile_lists;
   size_t off_row_scale = off_num_tiles + sz_num_tiles;
   size_t total_scratch = off_row_scale + sz_row_scale;
 
   if (hipdnn_ep_state_ensure_qmoe_scratch(state, total_scratch) != 0) {
-    fprintf(stderr, "wrap_qmoe: ensure_qmoe_scratch(%zu) failed\n",
+    fprintf(stderr, "error: wrap_qmoe: ensure_qmoe_scratch(%zu) failed\n",
             total_scratch);
     return -1;
   }
@@ -308,6 +316,8 @@ int wrap_qmoe(RuntimeState *state, const void *input, const void *router_probs,
   void *d_a_scale_in = scratch_base + off_a_scale_in;
   void *d_a_qb_mid = scratch_base + off_a_qb_mid;
   void *d_a_scale_mid = scratch_base + off_a_scale_mid;
+  void *d_a_sum_in = scratch_base + off_a_sum_in;
+  void *d_a_sum_mid = scratch_base + off_a_sum_mid;
   void *d_tile_lists[HIP_QMOE_MAX_ROW_TILE_CLASSES] = {};
   for (int c = 0; c < num_tile_classes; c++)
     d_tile_lists[c] = scratch_base + off_tile_lists + tile_list_off[c];
@@ -327,7 +337,7 @@ int wrap_qmoe(RuntimeState *state, const void *input, const void *router_probs,
     HIP_CHECK(hip_qmoe_sigmoid_bias_routing(
         stream, router_probs, correction_bias, d_expert_indices,
         d_expert_weights, num_tokens, num_experts, k, normalize_routing_weights,
-        routed_scaling_factor, elem_size));
+        routed_scaling_factor, routing_norm_eps, elem_size));
   } else {
     OP_ROCTX_MARK("hip_ep.op.qmoe.route.topk");
     HIP_CHECK(hip_qmoe_topk_routing(stream, router_probs, router_weights,
@@ -348,6 +358,33 @@ int wrap_qmoe(RuntimeState *state, const void *input, const void *router_probs,
   // into that token's output row -- and iterations are serialized on the
   // stream, so the k-slot buffers are reused across iterations.
   if (num_tokens <= hipdnn_ep_qmoe_fused_max_tokens() && swiglu) {
+    // 2-bit experts: W2A8 dp4a, the whole burst in one set of launches.
+    const bool dp4a_u2 =
+        expert_weight_bits == 2 && hipdnn_ep_matmul_dp4a_enabled() &&
+        hipdnn_ep_qmoe_dp4a_u2_enabled() && elem_size == 2 &&
+        block_size >= 64 && block_size <= 512 &&
+        hidden_size % block_size == 0 && inter_size % block_size == 0;
+    if (dp4a_u2) {
+      OP_ROCTX_MARK("hip_ep.op.qmoe.decode.dp4a_u2");
+      // HIPDNN_EP_QMOE_BURST=0 gives each token its own launches, as on the
+      // 4-bit path.
+      const int64_t step = hipdnn_ep_qmoe_burst_enabled() ? num_tokens : 1;
+      for (int64_t t = 0; t < num_tokens; t += step) {
+        HIP_CHECK(hip_qmoe_decode_fused_dp4a_u2(
+            stream,
+            static_cast<const char *>(input) + t * hidden_size * elem_size,
+            static_cast<const char *>(d_expert_indices) +
+                t * k * sizeof(int32_t),
+            static_cast<const char *>(d_expert_weights) + t * k * elem_size,
+            fc1_weights, fc1_scales, fc1_zero_points, fc1_bias, fc2_weights,
+            fc2_scales, fc2_zero_points, fc2_bias, d_fc2_buf, d_act_buf,
+            static_cast<char *>(output) + t * hidden_size * elem_size,
+            d_a_qb_in, d_a_scale_in, d_a_sum_in, d_a_qb_mid, d_a_scale_mid,
+            d_a_sum_mid, hidden_size, inter_size, k, block_size,
+            activation_alpha, activation_beta, swiglu_limit, step));
+      }
+      return 0;
+    }
     // W4A8 dp4a decode variant (env-gated). Requires fp16 and 32-aligned
     // block_size / hidden / inter (all true for the MoE targets: block_size
     // 32, hidden/inter multiples of 32). Quantizes the shared input + the k
@@ -434,42 +471,36 @@ int wrap_qmoe(RuntimeState *state, const void *input, const void *router_probs,
                                 inter_size, elem_size);
     };
 
-    // The small-M kernel reads the packed zero points directly; only the
-    // ragged GEMM needs them unpacked.
-    const void *fc1_pre_zp_u8 = nullptr;
-    const void *fc2_pre_zp_u8 = nullptr;
-    if (!grouped && (fc1_zero_points || fc2_zero_points)) {
+    // The small-M kernel and the 2-bit ragged GEMM read the packed zero points
+    // directly; only the 4-bit ragged GEMM needs them unpacked.
+    const void *fc1_pre_zp_u8 =
+        expert_weight_bits == 2 ? fc1_zero_points : nullptr;
+    const void *fc2_pre_zp_u8 =
+        expert_weight_bits == 2 ? fc2_zero_points : nullptr;
+    if (!grouped && expert_weight_bits == 4 &&
+        (fc1_zero_points || fc2_zero_points)) {
       hipdnn_ep_real::ZpUnpackCache *zpc =
           hipdnn_ep_real::get_or_create_zp_cache(state);
       if (!zpc) {
-        fprintf(stderr, "wrap_qmoe: failed to create zero-point cache\n");
+        fprintf(stderr,
+                "error: wrap_qmoe: failed to create zero-point cache\n");
         return -1;
       }
       if (fc1_zero_points) {
-        fc1_pre_zp_u8 = expert_weight_bits == 2
-                            ? hipdnn_ep_real::lookup_or_unpack_zp_u8_2bit(
-                                  *zpc, stream, fc1_zero_points,
-                                  static_cast<int>(num_experts * fusion_inter),
-                                  static_cast<int>(k_blocks_fc1))
-                            : hipdnn_ep_real::lookup_or_unpack_zp_u8(
-                                  *zpc, stream, fc1_zero_points,
-                                  static_cast<int>(num_experts * fusion_inter),
-                                  static_cast<int>(k_blocks_fc1));
+        fc1_pre_zp_u8 = hipdnn_ep_real::lookup_or_unpack_zp_u8(
+            *zpc, stream, fc1_zero_points,
+            static_cast<int>(num_experts * fusion_inter),
+            static_cast<int>(k_blocks_fc1));
         if (!fc1_pre_zp_u8) {
           result = -1;
           goto cleanup;
         }
       }
       if (fc2_zero_points) {
-        fc2_pre_zp_u8 = expert_weight_bits == 2
-                            ? hipdnn_ep_real::lookup_or_unpack_zp_u8_2bit(
-                                  *zpc, stream, fc2_zero_points,
-                                  static_cast<int>(num_experts * hidden_size),
-                                  static_cast<int>(k_blocks_fc2))
-                            : hipdnn_ep_real::lookup_or_unpack_zp_u8(
-                                  *zpc, stream, fc2_zero_points,
-                                  static_cast<int>(num_experts * hidden_size),
-                                  static_cast<int>(k_blocks_fc2));
+        fc2_pre_zp_u8 = hipdnn_ep_real::lookup_or_unpack_zp_u8(
+            *zpc, stream, fc2_zero_points,
+            static_cast<int>(num_experts * hidden_size),
+            static_cast<int>(k_blocks_fc2));
         if (!fc2_pre_zp_u8) {
           result = -1;
           goto cleanup;

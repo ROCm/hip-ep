@@ -2,7 +2,9 @@
 
 Unit test for `hip_cast` (`hip/cast_kernel.hip`) when one side of the cast is
 bf16: bf16 <-> {f32, f16, f64, i64, i32, i16, i8, u8} (16 pairs), plus
-f64 <-> {f32, f16, i64, i32, i16, i8, u8} (14 pairs). 30 pairs in all.
+f64 <-> {f32, f16, i64, i32, i16, i8, u8} (14 pairs); and for the
+integer <-> integer fallback: every ordered pair of distinct
+{i64, i32, i16, i8, u8} (20 pairs). 50 pairs in all.
 
 ## Why one leaf for many dtypes
 
@@ -27,6 +29,8 @@ test with plain integer bit operations (it does not use the HIP intrinsics):
 - f64 <-> integer is a direct static_cast of the double (truncation toward
   zero), and integer -> f64 is one rounding to double. Neither goes through
   fp32, so integers wider than 24 bits keep their value.
+- Integer -> integer keeps the destination's low bits (two's complement wrap),
+  as C++ and PyTorch do.
 - Special values: +-0, +-inf, NaN (any NaN matches a NaN reference), rounding
   ties, fp32/fp16/bf16 subnormals, the largest finite bf16, overflow to inf.
   16-bit sources enumerate every bit pattern at the 70001-element size.

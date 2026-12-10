@@ -49,19 +49,21 @@ int wrap_where(RuntimeState *state, void *condition, void *x, void *y,
       },
       state);
   if (!state || !condition || !x || !y || !output) {
-    fprintf(stderr, "wrap_where: null tensor argument\n");
+    fprintf(stderr, "error: wrap_where: null tensor argument\n");
     return -1;
   }
   // Shape pointers may be null only when the corresponding rank is 0 (scalar).
   if ((cond_rank > 0 && !cond_shape) || (x_rank > 0 && !x_shape) ||
       (y_rank > 0 && !y_shape) || (out_rank > 0 && !out_shape)) {
-    fprintf(stderr, "wrap_where: null shape argument with non-zero rank\n");
+    fprintf(stderr,
+            "error: wrap_where: null shape argument with non-zero rank\n");
     return -1;
   }
 
   int hip_dtype = hipdnn_to_hip_dtype_where(data_type);
   if (hip_dtype < 0) {
-    fprintf(stderr, "[REAL] wrap_where: unsupported data_type %lld (%s)\n",
+    fprintf(stderr,
+            "error: [REAL] wrap_where: unsupported data_type %lld (%s)\n",
             (long long)data_type, hipdnn_ep_datatype_name(data_type));
     return -1;
   }
