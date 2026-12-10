@@ -4,7 +4,7 @@
  */
 #include "matmul_nbits_autotune.h"
 
-#include "matmul_nbits_autotune_generated.h"
+#include "matmul_nbits_lut_format.h"
 
 #include <algorithm>
 #include <atomic>
@@ -32,7 +32,7 @@ namespace {
 
 namespace fbs = hipdnn_ep::matmul_nbits_autotune::fbs;
 
-constexpr uint32_t kSchemaVersion = 5;
+constexpr uint32_t kSchemaVersion = 6;
 constexpr uint32_t kLegacySchemaVersion = 4;
 // Bump when the config tables or the meaning of a stored geometry changes.
 // A table stamped with an older ABI is rejected outright rather than allowed to
@@ -168,8 +168,12 @@ std::string currentGpuArch() {
  * one it does. */
 bool pointConsistent(const fbs::MatmulNbitsTunePoint& p, fbs::MatmulNbitsConfigKind kind) {
   if (p.phase() == fbs::MatmulNbitsPhase::Any || p.bits() == fbs::MatmulNbitsBits::Any ||
+      p.phase() > fbs::MatmulNbitsPhase::MAX ||
+      p.bits() > fbs::MatmulNbitsBits::MAX ||
       p.group_size() == fbs::MatmulNbitsGroupSize::Any ||
-      p.zero_point() == fbs::MatmulNbitsZeroPoint::Any)
+      p.group_size() > fbs::MatmulNbitsGroupSize::MAX ||
+      p.zero_point() == fbs::MatmulNbitsZeroPoint::Any ||
+      p.zero_point() > fbs::MatmulNbitsZeroPoint::MAX)
     return false;
   if (p.m() == 0 || p.n() == 0 || p.k() == 0) return false;
 
@@ -185,6 +189,7 @@ bool pointConsistent(const fbs::MatmulNbitsTunePoint& p, fbs::MatmulNbitsConfigK
 
 bool compatible(const fbs::MatmulNbitsAutotuneLut* lut) {
   if ((lut->schema_version() != kSchemaVersion &&
+       lut->schema_version() != 5 &&
        lut->schema_version() != kLegacySchemaVersion) ||
       (lut->schema_version() == kLegacySchemaVersion && lut->m_intervals() &&
        lut->m_intervals()->size() != 0)) {
@@ -226,7 +231,8 @@ void loadBuffer(Table& t, const unsigned char* data, size_t size) {
     return;
   }
   const fbs::MatmulNbitsAutotuneLut* lut = fbs::GetMatmulNbitsAutotuneLut(data);
-  if (!lut || !lut->points() || !lut->configs() || !compatible(lut)) {
+  if (!lut || !lut->configs() || lut->configs()->size() > 256 ||
+      !compatible(lut) || !detail::validPointStorage(*lut)) {
     if (logOn())
       fprintf(stderr, "[matmul-lut] table present (%zu bytes) but unusable "
                       "(malformed or incompatible); shapes will autotune\n",
@@ -284,15 +290,16 @@ void loadBuffer(Table& t, const unsigned char* data, size_t size) {
     }
   }
 
-  for (const fbs::MatmulNbitsTunePoint* p : *lut->points()) {
+  detail::forEachPoint(*lut, [&](const fbs::MatmulNbitsTunePoint& value) {
+    const auto* p = &value;
     const unsigned idx = p->config();
     if (idx >= t.pool.size()) {   // dangling index: same treatment as a bad key
       ++t.invalid_points;
-      continue;
+      return;
     }
     if (!pointConsistent(*p, t.pool[idx].kind)) {
       ++t.invalid_points;
-      continue;
+      return;
     }
     Point point;
     point.m = p->m();
@@ -306,7 +313,7 @@ void loadBuffer(Table& t, const unsigned char* data, size_t size) {
                       p->row_stride())]
         .push_back(point);
     ++t.points;
-  }
+  });
 
   // Validate range keys independently. Malformed or overlapping ranges cannot
   // override old points. The ordinary point/fallback table remains available.
@@ -358,7 +365,9 @@ void loadBuffer(Table& t, const unsigned char* data, size_t size) {
     for (const fbs::MatmulNbitsFallback* f : *lut->fallbacks()) {
       const unsigned idx = f->config();
       if (idx >= t.pool.size() || f->phase() == fbs::MatmulNbitsPhase::Any ||
-          f->bits() == fbs::MatmulNbitsBits::Any)
+          f->phase() > fbs::MatmulNbitsPhase::MAX ||
+          f->bits() == fbs::MatmulNbitsBits::Any ||
+          f->bits() > fbs::MatmulNbitsBits::MAX)
         continue;
       const bool prefill = f->phase() == fbs::MatmulNbitsPhase::Prefill;
       if (t.pool[idx].kind !=

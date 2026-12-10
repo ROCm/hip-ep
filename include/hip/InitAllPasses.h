@@ -11,15 +11,20 @@
 #include "hip/Conversion/HipToLLVM/Passes.h"
 #include "hip/Conversion/OnnxToHip/Passes.h"
 #include "hip/Conversion/Passes.h"
+#include "hip/Dialect/Hip/IR/HipBufferize.h"
+#include "hip/Dialect/Hip/IR/HipDialect.h"
+#include "hip/Dialect/Hip/Transforms/Passes.h"
+#include "hip/Dialect/Hip/Transforms/Pipelines.h"
 #include "hip/Dialect/Hipsr/IR/HipsrDialect.h"
 #include "hip/Dialect/Hipsr/Pipelines/Pipelines.h"
 #include "hip/Dialect/Hipsr/Transforms/BufferizableOpInterfaceImpl.h"
 #include "hip/Dialect/Hipsr/Transforms/Passes.h"
-#include "hip/Dialect/IR/HipBufferize.h"
-#include "hip/Dialect/IR/HipDialect.h"
 #include "hip/Dialect/Onnx/IR/OnnxDialect.h"
-#include "hip/Dialect/Transforms/Passes.h"
-#include "hip/Dialect/Transforms/Pipelines.h"
+#ifdef HIPDNN_EP_BUILD_GGML
+#include "hip/Conversion/GgmlToHip/Passes.h"
+#include "hip/Dialect/Ggml/IR/GgmlDialect.h"
+#include "hip/Dialect/Ggml/Transforms/Passes.h"
+#endif
 
 #include "mlir/Conversion/ArithToLLVM/ArithToLLVM.h"
 #include "mlir/Conversion/ControlFlowToLLVM/ControlFlowToLLVM.h"
@@ -33,6 +38,7 @@
 #include "mlir/Dialect/Arith/Transforms/BufferizableOpInterfaceImpl.h"
 #include "mlir/Dialect/Bufferization/IR/Bufferization.h"
 #include "mlir/Dialect/Bufferization/Pipelines/Passes.h"
+#include "mlir/Dialect/Bufferization/Transforms/BufferizableOpInterfaceImpl.h"
 #include "mlir/Dialect/Bufferization/Transforms/FuncBufferizableOpInterfaceImpl.h"
 #include "mlir/Dialect/Bufferization/Transforms/Passes.h"
 #include "mlir/Dialect/ControlFlow/IR/ControlFlow.h"
@@ -101,6 +107,10 @@ inline void
 registerAllDialects(mlir::DialectRegistry &registry,
                     OnnxDialectKind onnxDialect = OnnxDialectKind::Stub) {
   registry.insert<mlir::BuiltinDialect>();
+#ifdef HIPDNN_EP_BUILD_GGML
+  // ggml graphs (the ggml-to-hip pipeline).
+  registry.insert<mlir::ggml::GgmlDialect>();
+#endif
   registry.insert<mlir::affine::AffineDialect>();
   registry.insert<mlir::arith::ArithDialect>();
   registry.insert<mlir::cf::ControlFlowDialect>();
@@ -133,6 +143,9 @@ registerAllDialects(mlir::DialectRegistry &registry,
   mlir::tensor::registerInferTypeOpInterfaceExternalModels(registry);
   mlir::linalg::registerBufferizableOpInterfaceExternalModels(registry);
   mlir::scf::registerBufferizableOpInterfaceExternalModels(registry);
+  // bufferization.alloc_tensor, to_tensor and to_buffer, which tensor.empty
+  // and the function boundaries bufferize through.
+  mlir::bufferization::registerBufferizableOpInterfaceExternalModels(registry);
   mlir::bufferization::func_ext::registerBufferizableOpInterfaceExternalModels(
       registry);
   mlir::memref::registerAllocationOpInterfaceExternalModels(registry);
@@ -176,7 +189,7 @@ loadAllDialects(mlir::MLIRContext &context,
 /// nameable passes can never drift between the EP and the tool.
 ///
 /// The authoritative name lists live with the passes themselves
-/// (`Dialect/Transforms/Passes.td`, each conversion pass's `getArgument()`)
+/// (`Dialect/Hip/Transforms/Passes.td`, each conversion pass's `getArgument()`)
 /// and are catalogued in `docs/pipeline_pass_menu.md`; this function only
 /// triggers their registration, so it deliberately does not re-enumerate them.
 ///
@@ -185,9 +198,9 @@ loadAllDialects(mlir::MLIRContext &context,
 /// takes a runtime handle, and a handful of MLIR utility passes are added only
 /// inside the pipeline builders. A textual override that needs the C-ABI entry
 /// point therefore composes the registered *pipeline* names
-/// (`onnx-to-hip-pipeline`, `hip-to-llvm-pipeline`, `hipdnn-pipeline`), which
-/// embed those passes. See docs/design/plugin-interface.md "Pipeline
-/// composition".
+/// (`onnx-to-hip-pipeline`, `ggml-to-hip-pipeline`, `hip-to-llvm-pipeline`,
+/// `hipdnn-pipeline`), which embed those passes. See
+/// docs/design/plugin-interface.md "Pipeline composition".
 inline void registerAllPasses() {
   // Register exactly once per process. PassPipelineRegistration (used by
   // registerHipPipelines for `onnx-to-hip-pipeline` etc.) writes into MLIR's
@@ -215,6 +228,11 @@ inline void registerAllPasses() {
     // are hand-written, not in the .td set, so they are registered separately
     // below.
     registerConversionPasses();
+#ifdef HIPDNN_EP_BUILD_GGML
+    // ggml-symbolize-shapes, convert-ggml-to-hip.
+    mlir::ggml::registerGgmlTransformsPasses();
+    mlir::hip::registerGgmlToHipPasses();
+#endif
     mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> {
       return mlir::hip::createOnnxLoopOutlinePass();
     });

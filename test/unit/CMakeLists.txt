@@ -13,6 +13,34 @@
 
 message(STATUS "Configuring MLIR dialect/pass unit tests")
 
+# Downstream projects can use a legacy .td path as the main mlir-tblgen input.
+# A forwarding include alone exits successfully but emits no C++ interface.
+set(hip_build_includes "${PROJECT_BINARY_DIR}/include")
+set(hip_tablegen_includes "${PROJECT_SOURCE_DIR}/include" "${hip_build_includes}"
+  ${MLIR_INCLUDE_DIRS} ${LLVM_INCLUDE_DIRS})
+list(REMOVE_DUPLICATES hip_tablegen_includes)
+list(TRANSFORM hip_tablegen_includes PREPEND "-I")
+foreach(interface IN ITEMS
+    "HipDpsOpInterface;HipDpsOp"
+    "HipElementMoveInterface;ElementMoveOpInterface"
+    "HipOpStateInterface;OpStateOpInterface"
+    "RuntimeAccessOpInterface;RuntimeAccessOpInterface")
+  list(GET interface 0 td_name)
+  list(GET interface 1 cpp_name)
+  foreach(output IN ITEMS decls defs)
+    set(test_name "HipLegacyTableGen.${td_name}.${output}")
+    add_test(NAME ${test_name} COMMAND ${MLIR_TABLEGEN_EXE}
+      ${hip_tablegen_includes} -gen-op-interface-${output}
+      "${hip_build_includes}/hip/Dialect/IR/${td_name}.td")
+    if(output STREQUAL "decls")
+      set(expected "class ${cpp_name}[^a-zA-Z0-9_]")
+    else()
+      set(expected "mlir::hip::${cpp_name}::")
+    endif()
+    set_tests_properties(${test_name} PROPERTIES PASS_REGULAR_EXPRESSION "${expected}")
+  endforeach()
+endforeach()
+
 add_executable(test-runtime-lowering-contracts
   test_runtime_lowering_contracts.cpp
 )
@@ -115,7 +143,7 @@ set_target_properties(test-qlpnormalization-ref PROPERTIES
 # file has no HIP or MLIR dependency, so it compiles here directly.
 add_executable(test-adaptive-benchmark
   test_adaptive_benchmark.cpp
-  ${CMAKE_SOURCE_DIR}/lib/Compiler/AdaptiveBenchmark.cpp
+  ${CMAKE_SOURCE_DIR}/lib/Compiler/RocMlir/AdaptiveBenchmark.cpp
 )
 
 target_compile_features(test-adaptive-benchmark PRIVATE cxx_std_17)
@@ -132,7 +160,9 @@ set_target_properties(test-adaptive-benchmark PROPERTIES
   FOLDER "mlir/Test/Compiler"
 )
 
-# GPU-free check that rock.elementwise selects the elementwise pipeline.
+# GPU-free rocMLIR checks: elementwise pipeline selection, how the target
+# (arch, rock.num_cu, artifact suffixes) is resolved, and how the rocmlir /
+# rocmlir_autotune provider options combine with their env vars.
 if(ENABLE_ROCMLIRTRITON)
   if(CMAKE_LINK_GROUP_USING_RESCAN_SUPPORTED)
     set(_rocmlir_link_closure "$<LINK_GROUP:RESCAN,${HIPDNN_ROCMLIR_LINK_LIBS}>")
@@ -141,7 +171,9 @@ if(ENABLE_ROCMLIRTRITON)
   endif()
 
   foreach(_rocmlir_test IN ITEMS
-      "test-rocmlir-elementwise-pipeline;test_rocmlir_elementwise_pipeline.cpp;RocMlirElementwisePipelineUnit")
+      "test-rocmlir-elementwise-pipeline;test_rocmlir_elementwise_pipeline.cpp;RocMlirElementwisePipelineUnit"
+      "test-rocmlir-target;test_rocmlir_target.cpp;RocMlirTargetUnit"
+      "test-rocmlir-settings;test_rocmlir_settings.cpp;RocMlirSettingsUnit")
     list(GET _rocmlir_test 0 _target)
     list(GET _rocmlir_test 1 _source)
     list(GET _rocmlir_test 2 _ctest_name)
@@ -175,10 +207,48 @@ if(ENABLE_ROCMLIRTRITON)
       FOLDER "mlir/Test/Dialect/Hipsr"
     )
   endforeach()
+
+  # GPU-free check of the provider's HIPDNN_EP_ROCMLIR_DUMP_* variables. It
+  # runs CompilerDriver::compile several times in one process, because the dump
+  # counter is process-wide.
+  add_executable(test-rocmlir-provider-dumps test_rocmlir_provider_dumps.cpp)
+  target_compile_features(test-rocmlir-provider-dumps PRIVATE cxx_std_17)
+  target_include_directories(test-rocmlir-provider-dumps PRIVATE
+    ${CMAKE_SOURCE_DIR}/include
+    ${CMAKE_BINARY_DIR}/include
+    ${CMAKE_BINARY_DIR}/schemas
+    ${MLIR_INCLUDE_DIRS}
+    ${LLVM_INCLUDE_DIRS}
+  )
+  add_dependencies(test-rocmlir-provider-dumps
+    HipDialectIncGen
+    HipTypesIncGen
+    HipOpsIncGen
+    HipPassesIncGen
+  )
+  target_link_libraries(test-rocmlir-provider-dumps PRIVATE
+    LibHipCompiler
+    LLVMSupport
+    HipSupport
+  )
+  # After LibHipCompiler so the GNU ld rescan group is the last link item.
+  hip_link_rocmlir_closure(test-rocmlir-provider-dumps)
+  add_test(NAME RocMlirProviderDumpsUnit COMMAND test-rocmlir-provider-dumps)
+  # TritonToHsaco dlopens triton_amd_codegen by bare name (see deps.cmake).
+  if(NOT WIN32)
+    set_tests_properties(RocMlirProviderDumpsUnit PROPERTIES
+      ENVIRONMENT "LD_LIBRARY_PATH=${CMAKE_BINARY_DIR}/lib")
+  endif()
+  set_target_properties(test-rocmlir-provider-dumps PROPERTIES
+    FOLDER "mlir/Test/Dialect/Hipsr"
+  )
 endif()
 
 # Problem-cache lookup. GPU-free: the test builds an RCAL buffer in memory
-# and checks exact string hits, nearest tiles, and group mismatches.
+# and checks exact string hits, nearest tiles, and group mismatches. It also
+# loads the same table as the external LUT JSON that
+# --enable-problem-cache-rw reads and writes, which is why it links LLVMSupport
+# (llvm::json).
 add_executable(test-nearest-conv-tune
   test_nearest_conv_tune.cpp
   ${CMAKE_SOURCE_DIR}/tools/problem-cache/nearest_conv_tune.cpp
@@ -190,10 +260,15 @@ target_include_directories(test-nearest-conv-tune PRIVATE
   ${CMAKE_SOURCE_DIR}/tools/problem-cache
 )
 
-target_link_libraries(test-nearest-conv-tune PRIVATE HipSchemasLib)
+target_link_libraries(test-nearest-conv-tune PRIVATE HipSchemasLib LLVMSupport)
 
 add_test(NAME NearestConvTuneUnit COMMAND test-nearest-conv-tune)
 
 set_target_properties(test-nearest-conv-tune PROPERTIES
   FOLDER "mlir/Test/Dialect/Hipsr"
 )
+
+# libhipep_backend (HIPDNN_EP_BUILD_GGML).
+if(HIPDNN_EP_BUILD_GGML)
+  add_subdirectory(hipep_backend)
+endif()

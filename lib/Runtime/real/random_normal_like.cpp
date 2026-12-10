@@ -51,7 +51,7 @@ int wrap_random_normal_like(RuntimeState *state, void *output, int64_t rank,
       state);
 
   if (!state || (rank > 0 && !shape)) {
-    RUNTIME_DEBUG_LOG("[REAL] wrap_random_normal_like: null argument\n");
+    fprintf(stderr, "error: [REAL] wrap_random_normal_like: null argument\n");
     return -1;
   }
   // Match the kernel: a zero extent is a successful no-op, and the output
@@ -66,15 +66,16 @@ int wrap_random_normal_like(RuntimeState *state, void *output, int64_t rank,
     }
   }
   if (!output) {
-    RUNTIME_DEBUG_LOG("[REAL] wrap_random_normal_like: null argument\n");
+    fprintf(stderr, "error: [REAL] wrap_random_normal_like: null argument\n");
     return -1;
   }
 
   int hip_dtype = random_normal_hipdnn_to_hip_dtype(data_type);
   if (hip_dtype < 0) {
-    fprintf(stderr,
-            "[REAL] wrap_random_normal_like: unsupported data_type=%lld\n",
-            (long long)data_type);
+    fprintf(
+        stderr,
+        "error: [REAL] wrap_random_normal_like: unsupported data_type=%lld\n",
+        (long long)data_type);
     return -1;
   }
 

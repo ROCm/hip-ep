@@ -5,11 +5,11 @@
 
 // Slice (ONNX-13+) -- non-constant indices / negative-step fallback.
 //
-// The compile-time-constant + positive-stride case is folded upstream to
-// `tensor.extract_slice` (see lib/Conversion/OnnxToHip/SliceConversion.cpp
-// ::SliceDecompose), so this entry point only fires for slices whose
-// `starts` / `ends` / `axes` / `steps` are not graph-constant (or that
-// use negative steps).
+// Compile-time-constant slices are folded upstream to `tensor.extract_slice`,
+// plus `hip.reverse` for a negative step (see
+// lib/Conversion/OnnxToHip/SliceConversion.cpp::SliceDecompose), so this entry
+// point only fires for slices whose `starts` / `ends` / `axes` / `steps` are
+// not graph-constant, or that take a negative step on a dynamic axis.
 //
 // Per ONNX-13+ Slice spec:
 //
@@ -81,14 +81,14 @@ int wrap_slice_typed(RuntimeState *state, void *data, void *starts, void *ends,
       state);
 
   if (!state || !starts || !ends || !data_shape || !output_shape) {
-    RUNTIME_DEBUG_LOG("[REAL] wrap_slice: null required argument\n");
+    fprintf(stderr, "error: [REAL] wrap_slice: null required argument\n");
     return -1;
   }
   if (data_rank <= 0 || data_rank != output_rank) {
-    fprintf(
-        stderr,
-        "[REAL] wrap_slice: invalid ranks (data_rank=%lld, output_rank=%lld)\n",
-        (long long)data_rank, (long long)output_rank);
+    fprintf(stderr,
+            "error: [REAL] wrap_slice: invalid ranks (data_rank=%lld, "
+            "output_rank=%lld)\n",
+            (long long)data_rank, (long long)output_rank);
     return -1;
   }
   // Empty tensors can have a null data pointer. Check the output shape before
@@ -96,13 +96,13 @@ int wrap_slice_typed(RuntimeState *state, void *data, void *starts, void *ends,
   bool empty_output = false;
   for (int64_t d = 0; d < output_rank; ++d) {
     if (output_shape[d] < 0) {
-      fprintf(stderr, "[REAL] wrap_slice: negative output extent\n");
+      fprintf(stderr, "error: [REAL] wrap_slice: negative output extent\n");
       return -1;
     }
     empty_output |= output_shape[d] == 0;
   }
   if (!output && !empty_output) {
-    RUNTIME_DEBUG_LOG("[REAL] wrap_slice: null nonempty output\n");
+    fprintf(stderr, "error: [REAL] wrap_slice: null nonempty output\n");
     return -1;
   }
   // Empty input fast path: ORT passes a null `data` pointer for a tensor
@@ -125,7 +125,7 @@ int wrap_slice_typed(RuntimeState *state, void *data, void *starts, void *ends,
     int64_t elem_size = hipdnn_ep_datatype_size(data_type);
     if (elem_size <= 0) {
       fprintf(stderr,
-              "[REAL] wrap_slice: empty-input path -- unsupported "
+              "error: [REAL] wrap_slice: empty-input path -- unsupported "
               "data_type=%s(%lld)\n",
               hipdnn_ep_datatype_name(data_type), (long long)data_type);
       return -1;
@@ -138,9 +138,10 @@ int wrap_slice_typed(RuntimeState *state, void *data, void *starts, void *ends,
                                           static_cast<size_t>(elem_size),
                                       s);
       if (err != hipSuccess) {
-        fprintf(stderr,
-                "[REAL] wrap_slice: empty-input hipMemsetAsync failed: %s\n",
-                hipGetErrorString(err));
+        fprintf(
+            stderr,
+            "error: [REAL] wrap_slice: empty-input hipMemsetAsync failed: %s\n",
+            hipGetErrorString(err));
         return -1;
       }
     }
@@ -151,12 +152,13 @@ int wrap_slice_typed(RuntimeState *state, void *data, void *starts, void *ends,
     return 0;
   }
   if (data_rank > kSliceRuntimeMaxRank) {
-    fprintf(stderr, "[REAL] wrap_slice: data_rank=%lld exceeds max %d\n",
+    fprintf(stderr, "error: [REAL] wrap_slice: data_rank=%lld exceeds max %d\n",
             (long long)data_rank, kSliceRuntimeMaxRank);
     return -1;
   }
   if (starts_num_elements <= 0) {
-    fprintf(stderr, "[REAL] wrap_slice: starts_num_elements=%lld must be > 0\n",
+    fprintf(stderr,
+            "error: [REAL] wrap_slice: starts_num_elements=%lld must be > 0\n",
             (long long)starts_num_elements);
     return -1;
   }
@@ -164,7 +166,7 @@ int wrap_slice_typed(RuntimeState *state, void *data, void *starts, void *ends,
   int hip_dtype = slice_hipdnn_to_hip_dtype(data_type);
   if (hip_dtype < 0) {
     fprintf(stderr,
-            "[REAL] wrap_slice: unsupported data_type=%s(%lld) "
+            "error: [REAL] wrap_slice: unsupported data_type=%s(%lld) "
             "(supported: f16, f32, i32, i64)\n",
             hipdnn_ep_datatype_name(data_type), (long long)data_type);
     return -1;
@@ -172,9 +174,10 @@ int wrap_slice_typed(RuntimeState *state, void *data, void *starts, void *ends,
 
   if (index_type != HIPDNN_EP_DATATYPE_INT32 &&
       index_type != HIPDNN_EP_DATATYPE_INT64) {
-    fprintf(stderr,
-            "[REAL] wrap_slice: index_type=%s(%lld) must be i32 or i64\n",
-            hipdnn_ep_datatype_name(index_type), (long long)index_type);
+    fprintf(
+        stderr,
+        "error: [REAL] wrap_slice: index_type=%s(%lld) must be i32 or i64\n",
+        hipdnn_ep_datatype_name(index_type), (long long)index_type);
     return -1;
   }
   const bool narrow = index_type == HIPDNN_EP_DATATYPE_INT32;
@@ -198,7 +201,7 @@ int wrap_slice_typed(RuntimeState *state, void *data, void *starts, void *ends,
         hipMemcpyAsync(dst, src, static_cast<size_t>(count) * indexBytes,
                        hipMemcpyDeviceToHost, hip_stream);
     if (copyErr != hipSuccess) {
-      fprintf(stderr, "[REAL] wrap_slice: %s D2H failed: %s\n", what,
+      fprintf(stderr, "error: [REAL] wrap_slice: %s D2H failed: %s\n", what,
               hipGetErrorString(copyErr));
       return false;
     }
@@ -221,7 +224,7 @@ int wrap_slice_typed(RuntimeState *state, void *data, void *starts, void *ends,
   if (axes && axes_num_elements > 0) {
     if (axes_num_elements != K) {
       fprintf(stderr,
-              "[REAL] wrap_slice: axes_num_elements(%lld) != "
+              "error: [REAL] wrap_slice: axes_num_elements(%lld) != "
               "starts_num_elements(%lld)\n",
               (long long)axes_num_elements, (long long)K);
       return -1;
@@ -233,7 +236,7 @@ int wrap_slice_typed(RuntimeState *state, void *data, void *starts, void *ends,
   if (steps && steps_num_elements > 0) {
     if (steps_num_elements != K) {
       fprintf(stderr,
-              "[REAL] wrap_slice: steps_num_elements(%lld) != "
+              "error: [REAL] wrap_slice: steps_num_elements(%lld) != "
               "starts_num_elements(%lld)\n",
               (long long)steps_num_elements, (long long)K);
       return -1;
@@ -244,7 +247,8 @@ int wrap_slice_typed(RuntimeState *state, void *data, void *starts, void *ends,
 
   hipError_t err = hipStreamSynchronize(hip_stream);
   if (err != hipSuccess) {
-    fprintf(stderr, "[REAL] wrap_slice: stream sync after D2H failed: %s\n",
+    fprintf(stderr,
+            "error: [REAL] wrap_slice: stream sync after D2H failed: %s\n",
             hipGetErrorString(err));
     return -1;
   }
@@ -278,12 +282,13 @@ int wrap_slice_typed(RuntimeState *state, void *data, void *starts, void *ends,
     if (axis < 0)
       axis += data_rank;
     if (axis < 0 || axis >= data_rank) {
-      fprintf(stderr, "[REAL] wrap_slice: axis=%lld out of range [0, %lld)\n",
+      fprintf(stderr,
+              "error: [REAL] wrap_slice: axis=%lld out of range [0, %lld)\n",
               (long long)axis, (long long)data_rank);
       return -1;
     }
     if (axis_set[axis]) {
-      fprintf(stderr, "[REAL] wrap_slice: duplicate axis %lld\n",
+      fprintf(stderr, "error: [REAL] wrap_slice: duplicate axis %lld\n",
               (long long)axis);
       return -1;
     }
@@ -295,7 +300,7 @@ int wrap_slice_typed(RuntimeState *state, void *data, void *starts, void *ends,
     int64_t step = steps_host.empty() ? 1 : steps_host[k];
 
     if (step == 0) {
-      fprintf(stderr, "[REAL] wrap_slice: zero step on axis %lld\n",
+      fprintf(stderr, "error: [REAL] wrap_slice: zero step on axis %lld\n",
               (long long)axis);
       return -1;
     }
@@ -373,7 +378,7 @@ int wrap_slice_typed(RuntimeState *state, void *data, void *starts, void *ends,
     //       any axis) and remains a hard error.
     if (expected > output_shape[d]) {
       fprintf(stderr,
-              "[REAL] wrap_slice: derived output extent on axis %d "
+              "error: [REAL] wrap_slice: derived output extent on axis %d "
               "(%lld) > IR output_shape (%lld) -- aborting "
               "(start=%lld end=%lld step=%lld dim=%lld data_rank=%lld "
               "K=%lld)\n",
@@ -437,7 +442,7 @@ int wrap_slice_static(RuntimeState *state, void *data, void *output,
 
   if (!state || !data_shape || !output_shape || !starts || !steps ||
       rank <= 0 || rank > kSliceRuntimeMaxRank) {
-    fprintf(stderr, "[REAL] wrap_slice_static: invalid arguments\n");
+    fprintf(stderr, "error: [REAL] wrap_slice_static: invalid arguments\n");
     return -1;
   }
   int64_t out_num_elements = 1;
@@ -446,13 +451,14 @@ int wrap_slice_static(RuntimeState *state, void *data, void *output,
   if (out_num_elements == 0)
     return 0;
   if (!data || !output) {
-    RUNTIME_DEBUG_LOG("[REAL] wrap_slice_static: null data/output pointer\n");
+    fprintf(stderr,
+            "error: [REAL] wrap_slice_static: null data/output pointer\n");
     return -1;
   }
   int hip_dtype = slice_hipdnn_to_hip_dtype(data_type);
   if (hip_dtype < 0) {
     fprintf(stderr,
-            "[REAL] wrap_slice_static: unsupported data_type=%s(%lld) "
+            "error: [REAL] wrap_slice_static: unsupported data_type=%s(%lld) "
             "(supported: f16, f32, i32, i64)\n",
             hipdnn_ep_datatype_name(data_type), (long long)data_type);
     return -1;

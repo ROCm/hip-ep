@@ -18,6 +18,7 @@ Licensed under the MIT License.
 - [Embedding Mechanism](#embedding-mechanism)
 - [Current Fields](#current-fields)
 - [Generated-Code Runtime Inputs](#generated-code-runtime-inputs)
+- [Inference Failure Propagation](#inference-failure-propagation)
 - [Consumers](#consumers)
 - [Design Principles](#design-principles)
 - [Related Documents](#related-documents)
@@ -72,34 +73,64 @@ opening the artifact. `NATIVE` is available only when the EP is built with
 setup throws `std::runtime_error`. See [native-vs-ir-comparison.md](../native-vs-ir-comparison.md).
 
 `Metadata.rocmlir_arch` records what the embedded rocMLIR code objects were
-built for, not only the GPU arch: it is `hip::compiler::rocMlirArtifactTarget()`,
-which is empty when `HIPDNN_EP_ROCMLIR` was off, the arch with an
-`+autotune=<space>+lut=<fingerprint>` suffix when rocMLIR benchmarked
-perfConfigs (`gfx1151+autotune=quick+lut=0123456789abcdef`), and the arch
-alone when `HIP_ROCMLIR_SKIP_BENCHMARKING` compiled the default perfConfig
-(`gfx1151`). The fingerprint is FNV-1a of the shipped
-`tools/problem-cache/lut/*.fb` bytes embedded in that build. It is omitted
-when benchmarking is skipped, because that path does not consult the table.
-`hip-rocmlir-compiler` and the ONNX Runtime provider both read that variable:
-unset or `0` benchmarks. A present empty value skips, and so does any other
-value. Autotune otherwise runs for a rocMLIR session. Unset `HIPDNN_EP_ROCMLIR_AUTOTUNE`
+built for, not only the GPU arch: it is `hip::compiler::rocMlirArtifactTarget()`
+of the session's rocMLIR settings (provider options `rocmlir` /
+`rocmlir_autotune` over `HIPDNN_EP_ROCMLIR` / `HIPDNN_EP_ROCMLIR_AUTOTUNE`, see
+[compilation-options.md](compilation-options.md#rocmlir-selection)),
+which is empty when rocMLIR was off, the arch with an
+`+autotune=<space>` suffix when rocMLIR benchmarked perfConfigs
+(`gfx1151+autotune=quick`, `gfx1151+autotune=full`), and the arch alone when
+`HIP_ROCMLIR_SKIP_BENCHMARKING` compiled the default perfConfig (`gfx1151`).
+There is no `+lut=` fingerprint. A non-empty `rocmlir_autotune` /
+`HIPDNN_EP_ROCMLIR_AUTOTUNE` skips the shipped `tools/problem-cache/lut/*.fb`; when it is unset, the shipped
+table is consulted before the search. Either table answers only for an
+identical problem string. A miss borrows the nearest measured tile of the same
+kernel kind only when nearest-config lookup is on:
+`HIPDNN_EP_ROCMLIR_NEAREST_CONFIG=1` in either binary, or
+`--enable-nearest-config` on `hip-rocmlir-compiler`. It is off by default, and
+the artifact suffix does not record it. `hip-rocmlir-compiler` still honors
+`--enable-problem-cache-rw` ahead of the search.
+The flag names a LUT JSON file (the document it writes) and merges the
+compile's search winners back into it; a file it would refuse to rewrite stops
+the compile before it starts; an external `.fb` is never accepted. The
+provider's counterpart of the flag is
+`HIPDNN_EP_ROCMLIR_PROBLEM_CACHE_RW=<file.json>`, which reads and updates the
+file the same way, except that a file it cannot use or update is reported and
+the compile still succeeds. The variable is ignored, with a message, when autotune is off.
+`hip-rocmlir-compiler` and
+the ONNX Runtime provider both read the skip variable: unset or `0`
+benchmarks. A present empty value skips, and so does any other value. Autotune
+otherwise runs for a rocMLIR session. Unset `HIPDNN_EP_ROCMLIR_AUTOTUNE`
 selects `quick`. `quick`, `full`, and `exhaustive` are the only accepted
-values; anything else warns and stays on quick. Before
-benchmarking, the provider applies the shipped
-`tools/problem-cache/lut/<gpu_arch>.fb` whose `gpu_arch` matches the device.
-It does not read `HIP_ROCMLIR_PROBLEM_CACHE`. `hip-rocmlir-compiler` does, via
-that variable or `--problem-cache`, and that file replaces the shipped table.
+values; anything else warns and stays on quick.
 That tool writes LLVM bitcode; it does not stamp `Metadata.rocmlir_arch`.
 The perfConfig a kernel was tuned to is baked into its code object, so a tuned
-and an untuned artifact are not interchangeable even on the same GPU. Two
-provider artifacts whose shipped LUT bytes differ are not interchangeable
-either: the `+lut=` fingerprint makes the load check fail.
+and an untuned artifact are not interchangeable even on the same GPU.
+Every rocMLIR kernel carries `rock.num_cu` when a compute-unit count is known.
+The arch and the count come from the same device: the calling thread's current
+HIP device, the one the runtime dispatches to (`multiProcessorCount`, WGPs on
+RDNA). There is no override: the device's count is used only when the device
+is the target arch; with `ROCK_ARCH` naming another chip (or no device) the
+count is not set (0) and rocMLIR assumes the arch's minimum, so a count read
+from one chip never tunes, or keys the problem cache for, another. The count
+changes the tile grouping and which split-K variants the tuning space holds,
+and it is the second field of every problem-cache key, so a known count adds a
+`+cu=<n>` suffix (`gfx1151+autotune=quick+cu=20`). Full and
+exhaustive tuning add split-K variants of every tile
+(`rock.enable_splitk_for_tuning`) only with `HIPDNN_EP_ROCMLIR_SPLITK=1`, which
+adds `+splitk` to those spaces; quick tuning always searches the quick list as
+is, including its split-K entries. A split-K candidate is timed with
+the zero fill of its output, as at inference.
+`HIPDNN_EP_ROCMLIR_NO_STANDALONE_ELEMENTWISE` adds a `+no-standalone-ew` suffix
+after that, because it changes which ops run as rocMLIR kernels
+(`gfx1151+autotune=quick+cu=20+no-standalone-ew`).
 
 The model cache / EPContext identity is derived from the graph alone, so the EP
 refuses to load an artifact whose recorded value differs from the current one;
-delete the cache and recompile after changing GPUs, replacing a shipped LUT,
-or toggling either `HIPDNN_EP_ROCMLIR`, `HIP_ROCMLIR_SKIP_BENCHMARKING`, or
-`HIPDNN_EP_ROCMLIR_AUTOTUNE`. Compilation fails outright
+delete the cache and recompile after changing GPUs, or toggling either
+`HIPDNN_EP_ROCMLIR`,
+`HIP_ROCMLIR_SKIP_BENCHMARKING`,
+`HIPDNN_EP_ROCMLIR_AUTOTUNE`, or `HIPDNN_EP_ROCMLIR_SPLITK`. Compilation fails outright
 if autotune is on but no HIP device could be reached, so the suffix never
 claims tuning that did not happen.
 
@@ -107,7 +138,7 @@ claims tuning that did not happen.
 part of the suffix: both modes search the same space and record the same kind
 of artifact. `adaptive` (default) is MIGraphX's `adaptive_topk_benchmark`: a
 short coarse pass over every candidate, then bundled launches for the ten
-fastest within 4x of the best (see `include/hip/Compiler/AdaptiveBenchmark.h`).
+fastest within 4x of the best (see `include/hip/Compiler/RocMlir/AdaptiveBenchmark.h`).
 `simple` gives every candidate 20 warmup and 100 timed launches. Benchmark
 inputs hold generated data (floats in [-1, 1), small integers), not zeros.
 
@@ -138,7 +169,7 @@ See [Current Fields](#current-fields) for the purpose of each field.
 
 ## Embedding Mechanism
 
-The `GenerateInterface` pass (`lib/Dialect/Transforms/GenerateInterface.cpp`)
+The `GenerateInterface` pass (`lib/Dialect/Hip/Transforms/GenerateInterface.cpp`)
 builds the FlatBuffers blob from MLIR module attributes and emits two globals
 into the LLVM module with **internal linkage** (not visible to JITted callers
 outside `model.bc`):
@@ -282,6 +313,29 @@ The autotuner fills the same arguments before every candidate launch, so a
 split-K config is timed with its fill.
 
 ---
+
+## Inference Failure Propagation
+
+Generated inference graphs check `i32` results from `wrap_*` calls and the
+If/Loop/Scan runtime drivers. Zero continues execution; a nonzero result
+exits the current graph body and travels through any control-flow callback
+and then through `main_graph` and `inference_compute`. The first status is
+preserved even if stream synchronization also fails. The EP reports failure
+without publishing or copying graph outputs. Runtime wrappers should return
+status codes rather than throw through generated code. Other runtime calls,
+including void-declared calls and pointer-returning allocations, are not
+checked by this mechanism.
+
+The failure path stops submitting graph operations; it does not cancel work
+already queued on the GPU. It drains that work before returning input buffers
+to the pool. HIPSR also tracks its graph-local host heap temporaries so the
+early exit can release any whose normal deallocations were skipped. Device
+errors that occur after a successful launch still use the final stream sync
+and device error flag checks.
+
+The public `inference_compute(state, inputs) -> i32` ABI does not change.
+Existing compiled artifacts retain their old graph code and must be
+regenerated to pick up the status checks.
 
 ## Consumers
 
