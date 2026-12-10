@@ -8,9 +8,9 @@
 The review checklist's "Merge to latest main" section asks questions that have
 exact answers: how far behind main the PR is, whether merging main produces
 textual conflicts, which layers the diff touches, and whether CI ran on the PR
-head. A language model should be handed those answers, not asked to guess them,
-so this script computes them from git and from check-run JSON supplied by the
-caller.
+head. A reviewer, human or model, should be handed those answers, not asked to
+guess them, so this script computes them from git and from check-run JSON
+supplied by the caller.
 
 The script only reads. It never checks out, builds, or executes PR content.
 
@@ -262,7 +262,7 @@ def _short(sha: str) -> str:
 
 
 def render_markdown(facts: Facts) -> str:
-    """Render the facts as the block the review comment embeds verbatim."""
+    """Render the facts as markdown for the facts comment."""
     lines: list[str] = ["**Merge-state facts (computed by script)**", ""]
     lines.append(
         f"- PR head `{_short(facts.head_sha)}` is {facts.behind_by} commit(s) behind and "
