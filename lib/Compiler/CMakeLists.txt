@@ -28,9 +28,9 @@ if(ENABLE_ROCMLIRTRITON)
   # ever compile position 0 of the tuning space. It resolves HIP at call time
   # (see the file header), so it adds no import-table dependency.
   target_sources(LibHipCompiler PRIVATE
-    AdaptiveBenchmark.cpp
-    RocMlirKernelCompiler.cpp
-    RocMlirAutotune.cpp
+    RocMlir/AdaptiveBenchmark.cpp
+    RocMlir/RocMlirKernelCompiler.cpp
+    RocMlir/RocMlirAutotune.cpp
     ${CMAKE_SOURCE_DIR}/tools/problem-cache/nearest_conv_tune.cpp
   )
   target_include_directories(LibHipCompiler PRIVATE
