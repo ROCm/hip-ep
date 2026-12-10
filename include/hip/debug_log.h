@@ -95,13 +95,18 @@ inline bool hip_env_lookup(const char *name, std::string &value) {
 // Interpret an env var as a boolean switch. Unset or empty means off, and so
 // do the usual negatives -- so `FOO=0` turns a feature off rather than on,
 // which is what anyone flipping a toggle expects. Anything else is on.
-inline bool hip_env_is_on(const char *name) {
-  std::string v = hip_get_env(name);
+// hip_value_is_on applies the same rule to a value from elsewhere, such as an
+// EP provider option, so both spellings of one switch agree.
+inline bool hip_value_is_on(std::string v) {
   if (v.empty())
     return false;
   for (char &c : v)
     c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
   return !(v == "0" || v == "false" || v == "off" || v == "no");
+}
+
+inline bool hip_env_is_on(const char *name) {
+  return hip_value_is_on(hip_get_env(name));
 }
 
 inline bool hipdnn_ep_debug_enabled() {
