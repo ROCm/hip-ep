@@ -1,0 +1,9 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+# Licensed under the MIT License.
+# Dependency key;upstream path;local path;SHA256. Versions are in deps.txt.
+hipblaslt_headers;library/include/hipblaslt/hipblaslt.h;include/hipblaslt/hipblaslt.h;029e4b8537bfa7630ac7312a2b8118067f01b6fa8d8b591df5ed1ed3be414941
+hipblaslt_headers;library/include/hipblaslt/hipblaslt-ext.hpp;include/hipblaslt/hipblaslt-ext.hpp;060fa56df23c6b4b9ea8f41755d0911c541b52197ab700762216be1c714cab58
+hipblaslt_headers;library/include/hipblaslt/hipblaslt-types.h;include/hipblaslt/hipblaslt-types.h;86b28df00d16b7eea7dca8f3e7a98b4f9e1ce82af785e9e9cfc225cd918a956c
+hipblaslt_headers;library/include/hipblaslt/hipblaslt_float8.h;include/hipblaslt/hipblaslt_float8.h;613cd52372de676ae35240a434778d0ab69b117597ff69558b0d1d8e992e28ef
+hipblaslt_headers;library/include/hipblaslt-version.h.in;hipblaslt-version.h.in;cc6cd9f1ff9a5bb8a17b684167bc00976112fd499ea4ef8cc38b531bcbd1d9f7
+hipblas_common_headers;library/include/hipblas-common/hipblas-common.h;include/hipblas-common/hipblas-common.h;9d92c7d9662b7030c579fcfd6b4f29db280ff9869820ebb152239b1afc173d3b
