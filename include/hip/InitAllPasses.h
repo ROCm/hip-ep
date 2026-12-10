@@ -15,7 +15,6 @@
 #include "hip/Dialect/Hip/IR/HipDialect.h"
 #include "hip/Dialect/Hip/Transforms/Passes.h"
 #include "hip/Dialect/Hip/Transforms/Pipelines.h"
-#include "hip/Dialect/Onnx/IR/OnnxDialect.h"
 #ifdef HIPDNN_EP_BUILD_GGML
 #include "hip/Conversion/GgmlToHip/Passes.h"
 #include "hip/Dialect/Ggml/IR/GgmlDialect.h"
@@ -81,9 +80,6 @@ public:
 };
 } // namespace detail
 
-/// Which dialect claims the `onnx` namespace.
-enum class OnnxDialectKind { Stub, Modeled };
-
 inline void registerConvertToLLVMInterfaces(mlir::DialectRegistry &registry) {
   mlir::hip::registerRuntimeAccessOpInterfaceExternalModels(registry);
   mlir::registerConvertFuncToLLVMInterface(registry);
@@ -98,9 +94,7 @@ inline void registerConvertToLLVMInterfaces(mlir::DialectRegistry &registry) {
 }
 
 /// Register all required dialects into a DialectRegistry.
-inline void
-registerAllDialects(mlir::DialectRegistry &registry,
-                    OnnxDialectKind onnxDialect = OnnxDialectKind::Stub) {
+inline void registerAllDialects(mlir::DialectRegistry &registry) {
   registry.insert<mlir::BuiltinDialect>();
 #ifdef HIPDNN_EP_BUILD_GGML
   // ggml graphs (the ggml-to-hip pipeline).
@@ -122,11 +116,7 @@ registerAllDialects(mlir::DialectRegistry &registry,
 
   registerConvertToLLVMInterfaces(registry);
 
-  if (onnxDialect == OnnxDialectKind::Modeled) {
-    registry.insert<mlir::onnx::OnnxDialect>();
-  } else {
-    registry.insert<detail::OnnxStubDialect>();
-  }
+  registry.insert<detail::OnnxStubDialect>();
 
   mlir::arith::registerBufferizableOpInterfaceExternalModels(registry);
   // The built-in pipeline omits ownership-based buffer deallocation, but the
@@ -160,11 +150,9 @@ registerAllDialects(mlir::DialectRegistry &registry,
 /// when no plugin contributes a dialect. Callers (e.g. CompilerDriver) invoke
 /// `dispatchPluginRegistrationsOnce()` before this; the accessor is
 /// also defensively idempotent.
-inline void
-loadAllDialects(mlir::MLIRContext &context,
-                OnnxDialectKind onnxDialect = OnnxDialectKind::Stub) {
+inline void loadAllDialects(mlir::MLIRContext &context) {
   mlir::DialectRegistry registry;
-  registerAllDialects(registry, onnxDialect);
+  registerAllDialects(registry);
   for (auto registerFn : pluginDialectRegistrations())
     registerFn(registry);
   context.appendDialectRegistry(registry);

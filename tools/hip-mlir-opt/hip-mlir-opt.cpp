@@ -12,7 +12,6 @@
 #endif
 #include "hip/Dialect/Hip/Transforms/Passes.h"
 #include "hip/Dialect/Hip/Transforms/Pipelines.h"
-#include "hip/Dialect/Onnx/IR/OnnxDialect.h"
 
 #include "mlir/Conversion/ArithToLLVM/ArithToLLVM.h"
 #include "mlir/Conversion/ControlFlowToLLVM/ControlFlowToLLVM.h"
@@ -53,25 +52,9 @@
 #include "hip/Conversion/OnnxToHip/Passes.h"
 #include "hip/InitAllPasses.h"
 
-#include "llvm/Support/CommandLine.h"
-
 #ifdef HIPDNN_EP_INCLUDE_TEST_PASSES
 #include "Dialect/Hip/TestHipPasses.h"
 #endif
-
-namespace {
-/// Which dialect claims the `onnx` namespace.
-enum class OnnxDialectKind { Stub, Modeled };
-
-llvm::cl::opt<OnnxDialectKind> onnxDialectKind(
-    "onnx-dialect", llvm::cl::desc("Dialect that claims the `onnx` namespace"),
-    llvm::cl::init(OnnxDialectKind::Stub),
-    llvm::cl::values(
-        clEnumValN(OnnxDialectKind::Stub, "stub",
-                   "Namespace only; every onnx.* op stays unregistered"),
-        clEnumValN(OnnxDialectKind::Modeled, "modeled",
-                   "ODS-modeled ops, verified as they are parsed")));
-} // namespace
 
 int main(int argc, char **argv) {
   hip::install_crash_handlers("hip-mlir-opt");
@@ -96,7 +79,7 @@ int main(int argc, char **argv) {
   registry.insert<mlir::ggml::GgmlDialect>();
 #endif
   hip::compiler::registerConvertToLLVMInterfaces(registry);
-  // `onnx` is claimed further down, once --onnx-dialect is parsed.
+  registry.insert<hip::compiler::detail::OnnxStubDialect>();
 
   mlir::arith::registerBufferizableOpInterfaceExternalModels(registry);
   mlir::arith::registerBufferDeallocationOpInterfaceExternalModels(registry);
@@ -158,20 +141,6 @@ int main(int argc, char **argv) {
   for (auto registerFn : hip::compiler::pluginDialectRegistrations())
     registerFn(registry);
 
-  // A registry holds one dialect per namespace, so --onnx-dialect has to be
-  // read before `onnx` is claimed. Splitting the parse from the run is what
-  // MlirOptMain.h documents for that.
-  auto [inputFilename, outputFilename] = mlir::registerAndParseCLIOptions(
-      argc, argv, "hip-mlir-opt: HIP dialect compiler driver\n", registry);
-
-  // Only convert-onnx-to-hipsr matches generated op classes. Everything else,
-  // including the EP, reads onnx operations by name.
-  if (onnxDialectKind == OnnxDialectKind::Modeled) {
-    registry.insert<mlir::onnx::OnnxDialect>();
-  } else {
-    registry.insert<hip::compiler::detail::OnnxStubDialect>();
-  }
-
-  return mlir::asMainReturnCode(
-      mlir::MlirOptMain(argc, argv, inputFilename, outputFilename, registry));
+  return mlir::asMainReturnCode(mlir::MlirOptMain(
+      argc, argv, "hip-mlir-opt: HIP dialect compiler driver\n", registry));
 }
