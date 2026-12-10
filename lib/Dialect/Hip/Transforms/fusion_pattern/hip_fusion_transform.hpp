@@ -441,8 +441,9 @@ isHipQdqIdentityRoundTrip(mlir::PatternRewriter &, mlir::PDLResultList &,
   return mlir::success(dq.getInput().getType() == q.getOutput().getType());
 }
 
-/// layout only moves or relabels elements, and a copy of it producing
-/// resultType can be built
+/// layout moves or relabels elements, or picks one of them in a way that
+/// commutes with quantization, and a copy of it producing resultType can be
+/// built
 inline mlir::LogicalResult
 canRequantizeLayoutOp(mlir::PatternRewriter &, mlir::PDLResultList &,
                       llvm::ArrayRef<mlir::PDLValue> args) {
@@ -460,9 +461,18 @@ canRequantizeLayoutOp(mlir::PatternRewriter &, mlir::PDLResultList &,
   // narrow integer storage, since this rewrite creates no quantized-specific
   // op or kernel. Extending the mechanism is an entry here.
   llvm::StringRef name = layout->getName().getStringRef();
-  if (name != "hip.transpose" && name != "tensor.collapse_shape" &&
-      name != "tensor.expand_shape")
+  if (name == "hip.reduce_max" || name == "hip.reduce_min") {
+    // Not layout ops: they pick the largest or smallest element of each
+    // slice, which is the element with the largest or smallest code. The
+    // reduce kernels compare 8- and 16-bit storage in its own type.
+    auto storage =
+        mlir::dyn_cast<mlir::IntegerType>(resultType.getElementType());
+    if (!storage || (storage.getWidth() != 8 && storage.getWidth() != 16))
+      return mlir::failure();
+  } else if (name != "hip.transpose" && name != "tensor.collapse_shape" &&
+             name != "tensor.expand_shape") {
     return mlir::failure();
+  }
 
   // A DPS op's init decides its result type, so a retyped result needs a
   // retyped init and the existing one supplies the extents. Ops outside DPS
