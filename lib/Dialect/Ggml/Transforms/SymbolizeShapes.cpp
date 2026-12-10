@@ -248,6 +248,10 @@ private:
   /// fall alike, else unknowns of their own; either way as many elements.
   std::optional<Shape> redraw(Operation *op, const Shape &source,
                               ArrayRef<int64_t> observed);
+  /// The dimensions the last `relayout` drew at their captured extents
+  /// though it could not total its source's elements (a product of two
+  /// unknowns): sizes of their own, not numbers.
+  SmallVector<unsigned, kGgmlRank> unmatchedExtents;
 
   /// A view's walk of its source (`op`'s operand).
   std::optional<ViewWalk> walkView(Operation *op, ArrayRef<int64_t> extents,
@@ -950,7 +954,14 @@ bool Symbolizer::fixInputsOf(Operation *op) {
 
 std::optional<Shape> Symbolizer::redraw(Operation *op, const Shape &source,
                                         ArrayRef<int64_t> observed) {
+  unmatchedExtents.clear();
   std::optional<Shape> result = relayout(source, observed);
+  // (One too: blocks of rows a step of few tokens has only one of are as
+  // many as another step has.)
+  if (result)
+    for (unsigned dimension : unmatchedExtents)
+      (*result)[dimension] =
+          unknown(op, 'r', dimension, observed[dimension], Origin::Extent);
   if (!result) {
     // No source extent survives where it is clear which: each is a size of
     // its own, which what else the graph requires decides.
@@ -1529,6 +1540,7 @@ std::optional<Shape> Symbolizer::relayout(const Shape &source,
     return std::nullopt;
 
   Shape result;
+  SmallVector<unsigned, kGgmlRank> unmatched;
   running = 1;
   for (unsigned dimension : llvm::seq<unsigned>(kGgmlRank)) {
     const int64_t extent = observed[dimension];
@@ -1561,6 +1573,8 @@ std::optional<Shape> Symbolizer::relayout(const Shape &source,
       result.push_back(*matches.front());
     } else {
       result.push_back(constant(extent));
+      if (extent > 0)
+        unmatched.push_back(dimension);
     }
     running *= extent;
   }
@@ -1571,6 +1585,7 @@ std::optional<Shape> Symbolizer::relayout(const Shape &source,
   const Expr resultTotal = arithmetic.product(result);
   if (arithmetic.getFailureKind() == Arithmetic::FailureKind::NonAffine) {
     arithmetic.clearFailure();
+    unmatchedExtents = std::move(unmatched);
     return result;
   }
   const int64_t recovered = at(resultTotal);
@@ -1618,6 +1633,10 @@ std::optional<Shape> Symbolizer::relayout(const Shape &source,
     if (std::optional<Shape> merged = relayoutByBoundaries(source, observed))
       return merged;
     arithmetic.clearFailure();
+    // What the source's varying extents became, its numbers do not say (a
+    // run of rows split into blocks of them): the result's other extents
+    // are sizes of their own.
+    unmatchedExtents = std::move(unmatched);
   }
   if (recovered != expected) {
     arithmetic.nonAffine("reinterpreted shape holds " + Twine(recovered) +
