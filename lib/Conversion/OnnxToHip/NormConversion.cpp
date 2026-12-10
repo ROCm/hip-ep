@@ -1999,6 +1999,11 @@ mlir::LogicalResult matchNormProducer(mlir::Value value, GroupNormParams &p) {
 /// once the rocMLIR fusion has taken the ones it outlines, so the norm's
 /// ReLU (+0 for a NaN) only stands for a hip.max with that result.
 ///
+/// A LeakyRelu is folded here, before the rocMLIR fusion. The norm applies
+/// the f32 slope as the hip.leaky_relu kernel does, where a hip.leaky_relu
+/// inside a rocMLIR kernel rounds the slope to the element type (see
+/// FoldNormEpilogue.cpp).
+///
 /// The norm (and the Add, when folded) must have no other user, the norm must
 /// not already carry an activation, and r must have exactly the norm's type,
 /// which must be static (no broadcasting). hip-fold-norm-epilogue folds a

@@ -120,10 +120,11 @@ In fp16 and bf16 the kernel rounds the norm to the element type before it
 adds the residual, and the sum before a LeakyRelu slope, so the result is
 that of the separate ops. The statistics still accumulate in fp32.
 
-The fused activation gives the separate op's result on every input. The fused
-ReLU is `hip.max(y, +0)` as the HIP elementwise kernel computes it, which is
-what `Relu` converts to: a NaN or -0 `y` gives +0. `hip.max(+0, y)` returns
-such a `y`, so `hip-fold-norm-epilogue` leaves that operand order alone.
+The fused activation gives the result of the separate op's HIP kernel on every
+input. The fused ReLU is `hip.max(y, +0)` as the HIP elementwise kernel
+computes it, which is what `Relu` converts to: a NaN or -0 `y` gives +0.
+`hip.max(+0, y)` returns such a `y`, so `hip-fold-norm-epilogue` leaves that
+operand order alone.
 
 On the rocMLIR path the fusion can outline a `hip.max` into a kernel, where it
 is a maximum that returns a NaN operand. The Relu must then stay in that
@@ -135,6 +136,19 @@ library path the tail follows the head directly. `hip.group_norm` holds the Leak
 an f32, where `hip.leaky_relu` multiplies f64 elements by an f64 slope, so a
 LeakyRelu over f64 elements folds only when its slope is an f32 value; the
 0.01 of a missing `alpha` attribute is not.
+
+A LeakyRelu folds before the rocMLIR fusion. The fused LeakyReLU multiplies
+by the f32 slope and rounds the product once, which is what the
+`hip.leaky_relu` kernel and the ONNX Runtime CPU kernel compute. A
+`hip.leaky_relu` that the rocMLIR fusion outlines multiplies by the slope
+rounded to the element type instead, so in fp16 and bf16 its result can
+differ in the last place, and it is -0 for every negative value when the
+slope is below the type's range. On the rocMLIR path a LeakyRelu over a norm
+therefore has the library path's result, not that of a LeakyRelu inside a
+rocMLIR kernel. Folding it only after the fusion, as for the Relu, would keep
+that kernel's rounding, but the kernel of a following convolution would then
+apply the LeakyRelu as a prologue, which costs more than the norm's output
+pass.
 
 `SkipSimplifiedLayerNormalization` fuses Add + RMSNorm into one kernel:
 `residual = x + skip [+ bias]; output = RMSNorm(residual) * weight`.
