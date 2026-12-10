@@ -7,7 +7,7 @@ name: Windows GPU Test
 # Runs the perf / smoke / OGA suites (job test, on StrixHalo), the VLM
 # benchmark (job vlm_benchmark, in parallel with test on its own runner) and
 # the GenAI accuracy suite (job genai_accuracy, on the runners in its matrix,
-# currently Strix and StrixHalo) on the self-hosted AMD GPU boxes against the
+# currently Strix and GptHalo) on the self-hosted AMD GPU boxes against the
 # gpu-test-package and hip-python-package artifacts of the same run.
 # perf_summary then combines the OGA and VLM results into one TTFT / TPS
 # vs main report and gates on it.
@@ -1307,12 +1307,12 @@ jobs:
               gpt-oss-20b-webgpu-int4-rtn-block-32
               Llama-3.1-8B-awq-g128-int4-asym-fp16-onnx-dml
               gemma-4-E4B-it-fp16-int4-kquant-prune-logits
-          # The large models run on StrixHalo: Qwen3.8-Flash-Next's text
+          # The large models run on GptHalo: Qwen3.8-Flash-Next's text
           # weights (~66 GiB, one allocation) do not fit on Strix, and
           # Qwen3.8-27B fails there with a GPU fault (hip error 719) while
           # loading its weights.
-          - runner: StrixHalo
-            artifact_name: genai-accuracy-results-strixhalo
+          - runner: GptHalo
+            artifact_name: genai-accuracy-results-gpthalo
             models: >-
               Qwen3.8-Flash-Next
               Qwen3.8-27B-fp16-ve-fp16-int4-k_quant-gs128-text-dml-onnx
