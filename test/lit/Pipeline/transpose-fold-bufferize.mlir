@@ -3,7 +3,7 @@
 
 // RUN: hip-mlir-opt --canonicalize --one-shot-bufferize="bufferize-function-boundaries function-boundary-type-conversion=identity-layout-map" --hip-promote-strided-operands --hip-use-output-allocator --split-input-file %s | FileCheck %s
 
-// What this file tests: the `hip.transpose` fold (lib/Dialect/IR/HipTransposeCanonicalize.cpp)
+// What this file tests: the `hip.transpose` fold (lib/Dialect/Hip/IR/HipTransposeCanonicalize.cpp)
 // through the buffer passes that follow it in buildOnnxToHipPipelineTail.
 //
 // Cancelling a pair hands the consumer the first Transpose's input, which was

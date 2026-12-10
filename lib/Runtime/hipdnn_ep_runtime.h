@@ -143,7 +143,7 @@ static inline const char *hipdnn_ep_global_pool_mode_name(int64_t mode) {
 
 //===----------------------------------------------------------------------===//
 // Window-pool reduction modes (must match kPool* in
-// include/hip/Dialect/IR/HipDialect.h).
+// include/hip/Dialect/Hip/IR/HipDialect.h).
 //===----------------------------------------------------------------------===//
 
 #define HIPDNN_EP_POOL_AVERAGE 0
@@ -452,7 +452,8 @@ bool hipdnn_ep_op_states_alloc(RuntimeState *state, int64_t n);
 // after the graph by inference_compute). Intended for operators that detect
 // runtime-invalid inputs (e.g. Range delta==0, ArgMax of an empty axis) and
 // need to propagate an error code back through main_graph. Generated graphs
-// discard most wrap_* statuses, so a nonzero status must also be stored here.
+// now handle wrap_* return values; host wrappers keep setting this flag so
+// artifacts compiled before that change still report failures.
 void *hipdnn_ep_state_get_error_flag_device_ptr(RuntimeState *state);
 int hipdnn_ep_state_reset_error_flag(RuntimeState *state);
 int hipdnn_ep_state_set_error_flag(RuntimeState *state, int code);
@@ -656,6 +657,13 @@ void hipdnn_ep_tensor_free_input(RuntimeState *state, TensorBuffer *buffer);
 // Synchronize the GPU stream and print PERF/profile timing (if enabled).
 // Called by generated code after compute, before free_input.
 int hipdnn_ep_stream_sync(RuntimeState *state);
+
+// Host temporaries in generated graphs with early exits. The caller owns a
+// null-initialized head slot; free accepts only pointers from this allocator.
+void *hipdnn_ep_graph_host_alloc(void **head, size_t bytes);
+void hipdnn_ep_graph_host_free(void *ptr);
+// Drain work that may still use the host buffers, then clear the list.
+void hipdnn_ep_graph_host_cleanup(RuntimeState *state, void **head);
 
 // Per-operator profiling state accessor (OpProfileState*, gated on
 // HIPDNN_EP_PERF)
@@ -1554,6 +1562,12 @@ int wrap_swiglu_clamped(RuntimeState *state, void *gate, void *up, void *output,
                         int64_t num_elements, int64_t data_type, float alpha,
                         float beta, float limit);
 
+// GEGLU over [rows, 2 * half_cols] -> [rows, half_cols]:
+// output[r, j] = input[r, j] * gelu_erf(input[r, half_cols + j]).
+// data_type: HIPDNN_EP_DATATYPE_* (FLOAT, HALF).
+int wrap_geglu(RuntimeState *state, void *input, void *output, int64_t rows,
+               int64_t half_cols, int64_t data_type);
+
 // Window-pool wrapper (uses custom HIP kernel).
 // Generic ONNX MaxPool / AveragePool / LpPool over (N, C, D_1[, D_2[, D_3]])
 // input with row-major output layout.  `pool_mode` (HIPDNN_EP_POOL_*) selects
@@ -2005,7 +2019,7 @@ int wrap_qmoe(
 // correction-bias routing (vs softmax), relu2 activation (vs SwiGLU), and a
 // mandatory latent projection + shared-expert branch. Shares only sub-kernels
 // with lib/Runtime/real/qmoe.cpp, not any code path. Hip_QMoEAmdOp in
-// include/hip/Dialect/IR/HipOps.td carries the full op semantics.
+// include/hip/Dialect/Hip/IR/HipOps.td carries the full op semantics.
 //
 // activation_type / routing_type use the HIPDNN_EP_QMOE_AMD_* identifiers
 // below. Only relu2 and sigmoid are implemented; any other value is rejected
