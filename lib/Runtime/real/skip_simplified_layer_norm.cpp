@@ -26,12 +26,11 @@
 
 #include <cstdio>
 
-int wrap_skip_simplified_layer_norm(RuntimeState *state, void *input,
-                                    void *skip, void *gamma, void *bias,
-                                    void *output, void *input_skip_bias_sum,
-                                    int64_t input_num_elements,
-                                    int64_t gamma_num_elements,
-                                    int64_t element_size_bytes, float epsilon) {
+int wrap_skip_simplified_layer_norm(
+    RuntimeState *state, void *input, void *skip, void *gamma, void *bias,
+    void *output, void *input_skip_bias_sum, int64_t input_num_elements,
+    int64_t gamma_num_elements, int64_t element_size_bytes, float epsilon,
+    void *a_quant, void *a_scale, int64_t quant_block_size) {
   OP_PROFILE(
       "skip_layernorm",
       [&] {
@@ -47,12 +46,12 @@ int wrap_skip_simplified_layer_norm(RuntimeState *state, void *input,
 
   if (!state || !input || !skip || !gamma || !output) {
     fprintf(stderr,
-            "wrap_skip_simplified_layer_norm: null required argument\n");
+            "error: wrap_skip_simplified_layer_norm: null required argument\n");
     return -1;
   }
   if (gamma_num_elements <= 0) {
     fprintf(stderr,
-            "wrap_skip_simplified_layer_norm: gamma_num_elements=%lld\n",
+            "error: wrap_skip_simplified_layer_norm: gamma_num_elements=%lld\n",
             (long long)gamma_num_elements);
     return -1;
   }
@@ -63,10 +62,11 @@ int wrap_skip_simplified_layer_norm(RuntimeState *state, void *input,
   else if (element_size_bytes == 4)
     hip_dtype = HIP_DTYPE_FLOAT32;
   else {
-    fprintf(stderr,
-            "wrap_skip_simplified_layer_norm: unsupported element_size %lld "
-            "(supported: 2=fp16, 4=fp32)\n",
-            (long long)element_size_bytes);
+    fprintf(
+        stderr,
+        "error: wrap_skip_simplified_layer_norm: unsupported element_size %lld "
+        "(supported: 2=fp16, 4=fp32)\n",
+        (long long)element_size_bytes);
     return -1;
   }
 
@@ -79,6 +79,12 @@ int wrap_skip_simplified_layer_norm(RuntimeState *state, void *input,
                     (long long)num_rows, (long long)hidden_dim,
                     (element_size_bytes == 2) ? "f16" : "f32", (double)epsilon,
                     bias ? "yes" : "no", input_skip_bias_sum ? "yes" : "no");
+
+  if (a_quant && a_scale && element_size_bytes == 2 &&
+      hip_norm_quant_supported(num_rows, hidden_dim, quant_block_size))
+    return hip_skip_rms_norm_quant(
+        hipdnn_ep_state_get_stream(state), input, skip, gamma, bias, output,
+        input_skip_bias_sum, num_rows, hidden_dim, epsilon, a_quant, a_scale);
 
   return hip_skip_rms_norm(hipdnn_ep_state_get_stream(state), input, skip,
                            gamma, bias, output, input_skip_bias_sum, num_rows,
@@ -113,13 +119,14 @@ int wrap_skip_simplified_layer_norm_mixed(
       state);
 
   if (!state || !input || !skip || !gamma || !output) {
-    fprintf(stderr,
-            "wrap_skip_simplified_layer_norm_mixed: null required argument\n");
+    fprintf(stderr, "error: wrap_skip_simplified_layer_norm_mixed: null "
+                    "required argument\n");
     return -1;
   }
   if (gamma_num_elements <= 0) {
     fprintf(stderr,
-            "wrap_skip_simplified_layer_norm_mixed: gamma_num_elements=%lld\n",
+            "error: wrap_skip_simplified_layer_norm_mixed: "
+            "gamma_num_elements=%lld\n",
             (long long)gamma_num_elements);
     return -1;
   }
@@ -132,7 +139,8 @@ int wrap_skip_simplified_layer_norm_mixed(
       input_skip_bias_sum ? floatDtypeForSize(sum_element_size) : in_dt;
   if (in_dt < 0 || skip_dt < 0 || gamma_dt < 0 || out_dt < 0 || sum_dt < 0) {
     fprintf(stderr,
-            "wrap_skip_simplified_layer_norm_mixed: unsupported element sizes "
+            "error: wrap_skip_simplified_layer_norm_mixed: unsupported element "
+            "sizes "
             "in/skip/gamma/out/sum=%lld/%lld/%lld/%lld/%lld\n",
             (long long)input_element_size, (long long)skip_element_size,
             (long long)gamma_element_size, (long long)output_element_size,

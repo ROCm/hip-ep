@@ -8,12 +8,29 @@ enum OutputMode : int {
   NATIVE = 1
 }
 
+// The rocMLIR selection of one session, already resolved by the caller
+// (hip::compiler::resolveRocMlirSettings: provider option > env > default).
+// See include/hip/Compiler/RocMlir/RocMlirArtifactTarget.h.
+table RocMlirSelection {
+  enabled: bool = false;
+  // "" = shipped LUT, then the quick space on a miss; quick | full |
+  // exhaustive skip the LUT and tune that space.
+  autotune: string;
+  // autotune came from the provider option rather than the env var; only
+  // changes the wording of the warning for an unknown value.
+  autotune_from_option: bool = false;
+}
+
 table CompilationOptions {
   opt_level: int = 2;
   output_mode: OutputMode = LLVM_IR;
   verbose: bool = false;
   constants_file: string = "constants.bin";
   skip_constant_data: bool = false;
+  // Absent: CompilerDriver resolves the rocMLIR selection from the env vars
+  // HIPDNN_EP_ROCMLIR and HIPDNN_EP_ROCMLIR_AUTOTUNE (hip-compiler and other
+  // callers without provider options).
+  rocmlir: RocMlirSelection;
 }
 
 root_type CompilationOptions;
