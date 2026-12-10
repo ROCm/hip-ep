@@ -233,6 +233,31 @@ struct Context {
     r->src[0] = a;
     return r;
   }
+  /// ggml_pool_1d over windows of `kernel`, as many apart (GGML_OP_POOL_MAX:
+  /// 0).
+  Tensor *pool1d(const Tensor *a, int32_t kind, int32_t kernel) {
+    Tensor *r =
+        tensor(a->type, {a->ne[0] / kernel, a->ne[1], a->ne[2], a->ne[3]});
+    r->opParams[0] = kind, r->opParams[1] = kernel, r->opParams[2] = kernel;
+    r->op = "POOL_1D";
+    r->src[0] = a;
+    return r;
+  }
+  /// ggml_unary of GGML_UNARY_OP `kind`.
+  Tensor *unary(const Tensor *a, int32_t kind) {
+    Tensor *r = like(a);
+    r->opParams[0] = kind;
+    r->op = "UNARY";
+    r->src[0] = a;
+    return r;
+  }
+  /// One of ggml_sqr, ggml_sqrt, ggml_log.
+  Tensor *function(const char *op, const Tensor *a) {
+    Tensor *r = like(a);
+    r->op = op;
+    r->src[0] = a;
+    return r;
+  }
   /// ggml_fill_inplace: `value` into `a`'s own bytes.
   Tensor *fillInPlace(const Tensor *a, float value) {
     Tensor *r = viewOf(a);
@@ -648,6 +673,33 @@ Emitted emit(const SplitDescBuilder &split) {
 /// states copied into rows of it, and a copy of no states last. Each write
 /// of whole rows is the state with them replaced (ggml.store); the write of
 /// nothing leaves it as it was, the state the step hands on.
+/// Whole rows pooled and the functions GGML spells as operations of their own
+/// (attention temperature tuning, a squared ReLU): the module has them all.
+void testPooledRows() {
+  Context c;
+  Tensor *x = c.named(c.tensor(kF32, {64, 3}), "ROCm0#x#0");
+  Tensor *pooled = c.pool1d(x, /*GGML_OP_POOL_MAX=*/0, 64);
+  Tensor *squared = c.function("SQR", c.unary(x, /*RELU=*/6));
+  Tensor *rooted =
+      c.function("LOG", c.function("SQRT", c.unary(x, /*CEIL=*/19)));
+  SplitDescBuilder split(Context::forward({pooled, squared, rooted}), {});
+  bool emitted = true;
+  Emitted module;
+  try {
+    module = emit(split);
+  } catch (const std::exception &e) {
+    std::printf("    %s\n", e.what());
+    emitted = false;
+  }
+  check(emitted, "pooled rows and the functions are emitted");
+  check(module.count("ggml.pool_1d") == 1 &&
+            module.count("#ggml.pool_kind<maximum>") == 1,
+        "a pool of the rows' maximum");
+  check(module.count("ggml.sqr ") == 1 && module.count("ggml.sqrt ") == 1 &&
+            module.count("ggml.log") == 1,
+        "SQR, SQRT and LOG");
+}
+
 void testRecurrentStateWrites() {
   constexpr int64_t width = 8, cells = 4;
   const size_t row = width * typeSize(kF32);
@@ -859,6 +911,15 @@ void testSupportedOps() {
   Tensor *circular = c.padRows(b, 1);
   circular->opParams[8] = 1;
   check(!supported(circular), "no circular pad");
+  check(supported(c.pool1d(b, 0, 256)) && supported(c.pool1d(b, 1, 64)),
+        "whole windows pooled");
+  check(!supported(c.pool1d(b, 0, 100)), "no window that leaves a remainder");
+  check(supported(c.unary(b, 6)) && supported(c.unary(b, 19)) &&
+            supported(c.unary(b, 8)) && !supported(c.unary(b, 3)),
+        "ReLU, ceil and GELU, not step");
+  check(supported(c.function("SQR", b)) && supported(c.function("SQRT", b)) &&
+            supported(c.function("LOG", b)),
+        "SQR, SQRT and LOG");
   check(supported(c.softMax(b)) && supported(c.argsortDescending(b)) &&
             supported(c.sumRows(b)) && supported(c.div(b, c.sumRows(b))),
         "a router's softmax, sort, sum and division");
@@ -929,6 +990,7 @@ int main() {
   testRoutingSymbols();
   testPartialRowWrites();
   testViewsBoundSymbol();
+  testPooledRows();
   testRecurrentStateWrites();
   testRearrangedStateRows();
   testCastIsItsOwnDestination();
