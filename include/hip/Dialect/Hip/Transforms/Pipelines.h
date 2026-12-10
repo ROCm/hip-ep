@@ -65,6 +65,10 @@ struct OnnxToHipPipelineOptions
       llvm::cl::desc("Skip writing constant data to constants.bin (metadata "
                      "only). Used for ORT EP live-compile path."),
       llvm::cl::init(false)};
+  /// Lets hip-resolve-if-result-dims read shape tensors held by memory-address
+  /// carriers. Deliberately not a textual option: only an in-process caller
+  /// that owns the importer's storage may set it.
+  bool allowMemoryShapeConstants = false;
 };
 
 /// Pipeline options for the HIP-to-LLVM lowering pipeline.

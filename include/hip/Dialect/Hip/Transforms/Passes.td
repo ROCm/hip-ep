@@ -991,6 +991,36 @@ def InferShapesPass : Pass<"hip-infer-shapes", "mlir::ModuleOp"> {
   ];
 }
 
+def ResolveIfResultDimsPass
+    : Pass<"hip-resolve-if-result-dims", "mlir::ModuleOp"> {
+  let summary = "Replace hip.if_result_dim with host size arithmetic selected "
+                "between the then and else branches";
+  let description = [{
+    `onnx-if-outline` sizes each `?` dimension of a hip.if o_init with a
+    `hip.if_result_dim` placeholder, because the branch bodies are still
+    ONNX there. Once they are lowered, this pass rebuilds each branch's
+    output size from its captures as host arithmetic in the caller and
+    selects between the then and else sizes on the hip.if condition. A
+    size that depends on tensor data (e.g. NonZero) is reported as an
+    error naming the If output.
+
+    Runs after `convert-onnx-to-hip` and before
+    `hip-externalize-constants`, which moves the shape constants the
+    arithmetic reads out of the IR. The rocMLIR flow also runs it before
+    the rocMLIR fusion, which would otherwise hide caller-side shape
+    arithmetic inside opaque `hip.rocmlir` kernels.
+
+    Memory-address shape carriers are rejected here; only the in-process
+    production pipeline, which owns the importer's storage, creates the
+    pass with them enabled.
+  }];
+  let dependentDialects = [
+    "mlir::affine::AffineDialect",
+    "mlir::arith::ArithDialect",
+    "mlir::tensor::TensorDialect"
+  ];
+}
+
 def InferLoopBodyShapesPass
     : Pass<"hip-infer-loop-body-shapes", "mlir::ModuleOp"> {
   let summary = "Rank-establish unranked tensors inside outlined hip.loop "

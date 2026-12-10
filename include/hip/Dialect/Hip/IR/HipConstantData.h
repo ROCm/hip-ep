@@ -22,14 +22,20 @@ namespace hip {
 /// reaches the compiler as a file-backed byte range or a memory-address range
 /// rather than an inline attribute.
 ///
-/// Memory-address carriers are never resolved. That address is process-local
-/// and valid only while the producer that recorded it is live, which a pass
-/// cannot establish; textual pass invocation would dereference it blind.
+/// Memory-address carriers are resolved only when `allowMemorySource` is set.
+/// That address is process-local and valid only while the producer that
+/// recorded it is live, which a pass cannot establish on its own; textual pass
+/// invocation would dereference it blind. Only an in-process caller that owns
+/// the importer's storage (the production EP compile, which injects a
+/// FileSystem) may set it.
+///
+/// External i1 bytes (one byte per element) are normalized to one-bit values.
 ///
 /// Fails (without diagnostics) when the payload does not match `type` or the
 /// source cannot be read.
 FailureOr<DenseElementsAttr> readConstantData(ConstantOp constant,
-                                              RankedTensorType type);
+                                              RankedTensorType type,
+                                              bool allowMemorySource = false);
 
 } // namespace hip
 } // namespace mlir
