@@ -15,6 +15,19 @@ on:
 permissions:
   contents: read
 
+# A new commit on a pull request cancels that pull request's older Windows
+# Build run, builds and GPU tests included. Every other event gets a group of
+# its own, so push and merge-queue runs are never cancelled or replaced: their
+# artifacts are the baselines later runs compare against. The callees run
+# their after-failure steps with !cancelled() rather than always() so that a
+# cancelled run stops instead of going on to the next GPU suite.
+concurrency:
+  group: >-
+    ${{ github.event_name == 'pull_request'
+    && format('{0}-pr-{1}', github.workflow, github.event.pull_request.number)
+    || format('{0}-run-{1}', github.workflow, github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   build_required:
     uses: ./.github/workflows/build-required.yml
@@ -46,7 +59,7 @@ jobs:
   gpu_test:
     needs: [build_required, build_real]
     if: >-
-      always() &&
+      !cancelled() &&
       (needs.build_real.result == 'success' ||
        (needs.build_required.result == 'success' &&
         needs.build_required.outputs.run == 'false'))

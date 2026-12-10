@@ -12,7 +12,7 @@
 
 #include "HipToLLVMUtils.h"
 
-#include "hip/Dialect/IR/HipKQuant.h"
+#include "hip/Dialect/Hip/IR/HipKQuant.h"
 #include "hip/moe_route_abi.h"
 
 namespace mlir {

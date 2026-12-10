@@ -4,7 +4,7 @@
  */
 
 #include "MlirCompiler.h"
-#include "hip/Compiler/RocMlirArtifactTarget.h"
+#include "hip/Compiler/RocMlir/RocMlirArtifactTarget.h"
 
 // Morphizen headers
 #include "hip/native_artifacts.h"
