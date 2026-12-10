@@ -740,7 +740,7 @@ def test_fp16_cache_attention_grouped_wmma_long_context(prefix, scale, monkeypat
     if not os.environ.get("HIP_CUSTOM_KERNEL_LIBRARY"):
         pytest.skip("Set HIP_CUSTOM_KERNEL_LIBRARY to the device's custom-kernel library")
     monkeypatch.setenv("HIPDNN_EP_EXPERIMENTAL_PAGED_WMMA", "1")
-    monkeypatch.setenv("HIPDNN_EP_PAGED_WMA_LAYOUT", "16x2")
+    monkeypatch.setenv("HIPDNN_EP_PAGED_WMMA_LAYOUT", "16x2")
     _run_grouped_attention_in_subprocess(prefix, scale, 24, 4)
 
 

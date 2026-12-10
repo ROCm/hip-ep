@@ -230,6 +230,48 @@ def test_gated_delta_state_replay_invalid(hybrid_sessions, index, value, alias):
     }, {"present": np.zeros(size, np.float32)}, invalid=True, alias=alias)
 
 
+@pytest.mark.parametrize("overlap_input", ["past", "capsule", "destination"])
+def test_gated_delta_state_replay_rejects_partial_overlap(hybrid_sessions, overlap_input):
+    from onnxruntime.capi.onnxruntime_inference_collection import OrtDevice
+
+    size = 4 * 128 * 128 + 1
+    inputs = {
+        "past": np.full(size, 1, np.float32),
+        "capsule": np.full(size, 2, np.float32),
+        "destination": np.full(size, 3, np.float32),
+        "metadata": np.array([0, 0, 0, 28, 1820, 4, 128, 128, 2, 7, 3], np.int64),
+    }
+    shapes = {name: (TensorProto.FLOAT, [size]) for name in inputs if name != "metadata"}
+    shapes["metadata"] = (TensorProto.INT64, [11])
+    session, device = hybrid_sessions(
+        "GatedDeltaNetStateReplay", shapes, {"present": shapes["destination"]},
+        domain="com.amd",
+    )
+    memory = device.memory_info(ort.OrtDeviceMemoryType.DEFAULT)
+    gpu = OrtDevice.make("gpu", memory.device_id, memory.device_vendor_id)._get_c_device()
+    binding = session.io_binding()
+    tensors = {}
+    shift = 4
+    for name, data in inputs.items():
+        storage = np.pad(data, (0, shift), constant_values=-1) if name == overlap_input else data
+        tensor = ort.OrtValue.ortvalue_from_shape_and_type(
+            storage.shape, data.dtype, memory_info=memory
+        )
+        tensor.update_inplace(storage)
+        tensors[name] = (tensor, storage)
+        if name == overlap_input:
+            binding._iobinding.bind_input(name, gpu, np.float32, [size], tensor.data_ptr())
+            binding._iobinding.bind_output(
+                "present", gpu, np.float32, [size], tensor.data_ptr() + shift * data.itemsize
+            )
+        else:
+            binding.bind_ortvalue_input(name, tensor)
+    with pytest.raises(RuntimeError, match="inference_compute .* failed"):
+        session.run_with_iobinding(binding)
+    for tensor, storage in tensors.values():
+        np.testing.assert_array_equal(tensor.numpy(), storage)
+
+
 @pytest.mark.parametrize("alias", [False, True])
 @pytest.mark.parametrize("dtype", [np.float16, np.float32])
 def test_varlen_convolution_carry(hybrid_sessions, alias, dtype):

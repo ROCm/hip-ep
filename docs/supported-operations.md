@@ -72,9 +72,10 @@ updates for head/key width 128. Its flat source, capsule and destination inputs
 use an int64 metadata vector of length 11; the output has the destination shape.
 GPU validation checks geometry and all offsets before mutation. Destination
 elements outside the replayed state are preserved, including for separate
-source/destination allocations; in-place replay at equal source/destination
-offsets is supported. A shifted source/output alias or capsule/output alias is
-rejected before writing.
+source/destination allocations. The replayed source range may alias its exact
+output range, and destination may alias the entire output. Shifted
+source/output or destination/output overlaps and any capsule/output overlap
+are rejected before writing.
 
 Single-request INT8-cache validation uses a 128-byte shared bitmap when the
 cache contains at most 1,024 physical pages. It checks the same sequence bounds,

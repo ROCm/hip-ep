@@ -381,8 +381,10 @@ constexpr int kKeys = 32;
 constexpr int kKeyStride = 128 + 16;
 constexpr int kValueStride = kKeys + 16;
 
+// gfx117x is part of gfx11 but only provides the gfx12-style WMMA encoding.
 __device__ __forceinline__ F8 Mma(V16 a, V16 b, F8 c) {
-#if defined(__GFX11__)
+#if defined(__HIP_DEVICE_COMPILE__) &&                                         \
+    __has_builtin(__builtin_amdgcn_wmma_f32_16x16x16_bf16_w32)
   return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, c);
 #else
   (void)a;
@@ -865,7 +867,7 @@ __global__ void Attend(
 } // namespace
 
 // Opt-in matrix-core drafter attention: HIPDNN_EP_EXPERIMENTAL_PAGED_BF16_WMMA=1
-// on gfx11 devices (BF16 WMMA, wave32).
+// on gfx11 devices with the original WMMA encoding (BF16 WMMA, wave32).
 static bool Bf16WmmaEnabled() {
   static const bool requested = [] {
     const char *flag = std::getenv("HIPDNN_EP_EXPERIMENTAL_PAGED_BF16_WMMA");
@@ -882,7 +884,8 @@ static bool Bf16WmmaEnabled() {
     hipDeviceProp_t properties;
     if (hipGetDeviceProperties(&properties, device) != hipSuccess)
       return false;
-    supported = std::strncmp(properties.gcnArchName, "gfx11", 5) == 0;
+    supported = std::strncmp(properties.gcnArchName, "gfx11", 5) == 0 &&
+                std::strncmp(properties.gcnArchName, "gfx117", 6) != 0;
     cached_device = device;
   }
   return supported;

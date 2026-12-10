@@ -386,10 +386,18 @@ int ValidatePacked(void *stream, const int32_t *cu, int64_t tokens,
   return hipdnn_device_execution_status(hipGetLastError());
 }
 
+__device__ bool Overlaps(const float *a, int64_t a_count, const float *b,
+                         int64_t b_count) {
+  const auto a0 = reinterpret_cast<uintptr_t>(a);
+  const auto b0 = reinterpret_cast<uintptr_t>(b);
+  return a0 < b0 + static_cast<uintptr_t>(b_count) * sizeof(float) &&
+         b0 < a0 + static_cast<uintptr_t>(a_count) * sizeof(float);
+}
+
 __global__ void ValidateReplay(const int64_t *m, int64_t source_count,
                                 int64_t capsule_count, int64_t output_count,
                                 const float *source, const float *capsule,
-                                const float *output,
+                                const float *destination, const float *output,
                                 int *error) {
   if (*error)
     return;
@@ -415,7 +423,13 @@ __global__ void ValidateReplay(const int64_t *m, int64_t source_count,
       return;
     }
   }
-  if ((source == output && m[0] != m[1]) || capsule == output)
+  // Only an exact element-for-element mapping avoids cross-thread aliasing.
+  const bool source_in_place = source + m[0] == output + m[1];
+  if ((!source_in_place &&
+       Overlaps(source + m[0], state, output, output_count)) ||
+      (destination != output &&
+       Overlaps(destination, output_count, output, output_count)) ||
+      Overlaps(capsule, capsule_count, output, output_count))
     *error = 1;
 }
 
@@ -463,7 +477,7 @@ extern "C" HIP_KERNEL_API int hip_gated_delta_net_state_replay(
   (void)hipGetLastError();
   hipLaunchKernelGGL(ValidateReplay, dim3(1), dim3(1), 0, hip_stream,
                      metadata, source_count, capsule_count, output_count,
-                     source, capsule, output, error);
+                     source, capsule, destination, output, error);
   auto status = hipGetLastError();
   if (status != hipSuccess)
     return hipdnn_device_execution_status(status);
