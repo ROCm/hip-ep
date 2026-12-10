@@ -921,11 +921,11 @@ jobs:
           $npuLog = "vlm-results\npu-prefill-smoke.txt"
           & $py $launcher $bin $npuSmoke $npuModel $vlmImage 2>&1 | Tee-Object -FilePath $npuLog
           $smokeExit = $LASTEXITCODE
-          $split = Select-String -Path $npuLog -Pattern '^npu: first split completed: M=(\d+) (?:N=17408 K=5120|N=5120 K=17408) launches=[1-9][0-9]*$'
+          $split = Select-String -Path $npuLog -Pattern '^npu: bounded BFP first split completed: M=(\d+) N=17408 K=5120 launches=[1-9][0-9]*$'
           if ($smokeExit -ne 0 -or
               -not (Select-String -Quiet -Path $npuLog -Pattern '^NPU smoke generated first token$') -or
               -not $split -or [int]$split.Matches[0].Groups[1].Value -lt 4096) {
-            throw "NPU smoke did not complete an eligible FFN split and generate a token"
+            throw "NPU smoke did not complete the default bounded BFP gate/up split and generate a token"
           }
 
           $failed = 0
