@@ -24,7 +24,7 @@
 // rocMLIR fusion. In memref form a Resize has no result, so it fails closed.
 //===----------------------------------------------------------------------===//
 
-#include "hip/Dialect/IR/HipDialect.h"
+#include "hip/Dialect/Hip/IR/HipDialect.h"
 
 #include "mlir/IR/PatternMatch.h"
 
