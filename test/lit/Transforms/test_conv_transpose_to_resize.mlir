@@ -8,7 +8,7 @@
 
 // hip-decompose-conv-transpose turns a transposed convolution whose filter
 // only copies into a nearest hip.resize
-// (CopyingConvTransposeToResize in lib/Dialect/Transforms/DecomposeConvTranspose.cpp):
+// (CopyingConvTransposeToResize in lib/Dialect/Hip/Transforms/DecomposeConvTranspose.cpp):
 // one group per channel, stride == kernel, no padding, every tap 1. Each KEEP
 // case below differs from a rewritten one in the single fact that makes the op
 // more than a copy.

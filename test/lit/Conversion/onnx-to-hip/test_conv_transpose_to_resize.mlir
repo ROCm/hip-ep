@@ -5,7 +5,7 @@
 
 // An ONNX ConvTranspose that only copies (one group per channel, stride ==
 // kernel, no padding, a filter of ones) becomes a nearest hip.resize
-// (CopyingConvTransposeToResize in lib/Dialect/Transforms/DecomposeConvTranspose.cpp).
+// (CopyingConvTransposeToResize in lib/Dialect/Hip/Transforms/DecomposeConvTranspose.cpp).
 
 module {
   func.func @main_graph(%arg0: tensor<4xf32>) -> tensor<4xf32> {

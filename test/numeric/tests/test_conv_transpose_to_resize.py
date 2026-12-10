@@ -7,7 +7,7 @@
 
 With one group per channel, stride == kernel, no padding and a filter of ones,
 hip-decompose-conv-transpose turns it into a nearest Resize
-(CopyingConvTransposeToResize in lib/Dialect/Transforms/DecomposeConvTranspose.cpp)
+(CopyingConvTransposeToResize in lib/Dialect/Hip/Transforms/DecomposeConvTranspose.cpp)
 when it can read the filter. The filters here are small enough to reach the
 compiler inline, except in `test_filter_by_address`. The models whose filter
 is not all ones, or that add a bias, stay transposed convolutions.
