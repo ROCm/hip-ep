@@ -107,8 +107,8 @@ void testArtifactTarget() {
   setEnv("HIPDNN_EP_ROCMLIR_NO_ATTENTION", nullptr);
   setEnv("HIPDNN_EP_ROCMLIR_ATTENTION_F32_MIN_SCORE_BYTES", nullptr);
   setEnv("HIPDNN_EP_MHA_DECOMPOSE_PREFILL_MIN_SCORES", nullptr);
-  // The f16 prefill threshold defaults to 0, which records no -mha=.
-  const std::string attn = "+attention";
+  // The f16 prefill threshold defaults to 1, recorded as -mha=1.
+  const std::string attn = "+attention-mha=1";
 
   setEnv("HIPDNN_EP_ROCMLIR_AUTOTUNE", nullptr);
   setEnv("HIPDNN_EP_ROCMLIR_SPLITK", nullptr);
@@ -185,11 +185,11 @@ void testArtifactTargetFromOptions() {
   setEnv("HIPDNN_EP_ROCMLIR_AUTOTUNE", nullptr);
   // An enabled target ends in the attention suffix, so pin its three inputs
   // as testArtifactTarget does: the f32 score threshold is 0 for an arch that
-  // is not the device, and the f16 prefill threshold defaults to 0.
+  // is not the device, and the f16 prefill threshold defaults to 1.
   setEnv("HIPDNN_EP_ROCMLIR_NO_ATTENTION", nullptr);
   setEnv("HIPDNN_EP_ROCMLIR_ATTENTION_F32_MIN_SCORE_BYTES", nullptr);
   setEnv("HIPDNN_EP_MHA_DECOMPOSE_PREFILL_MIN_SCORES", nullptr);
-  const std::string attn = "+attention";
+  const std::string attn = "+attention-mha=1";
 
   expectEq(rocMlirArtifactTargetFor(
                resolveRocMlirSettings(std::nullopt, std::nullopt), &twentyCU),

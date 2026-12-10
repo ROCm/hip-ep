@@ -271,8 +271,7 @@ class TestMultiHeadAttention:
         """Static attention with the rocMLIR pipeline forced on.
 
         FileCheck covers the split. This runs it: f16 query sequence 1, and
-        an f32 self-attention. An f16 prefill with a small head dim stays on
-        the runtime flash path and is covered by the other tests. f16 splits
+        an f32 self-attention. f16 prefill is covered by the other tests. f16 splits
         only where the attention merge keeps its scores in fp32, so on a
         target that does not accelerate f16 that case stays on the runtime op.
         """
@@ -326,6 +325,7 @@ class TestMultiHeadAttention:
         expected = v[:, :1, :]
         compare_outputs(actual, [expected], atol=1e-2, rtol=1e-2, cos_threshold=0.999)
 
+    @pytest.mark.parametrize("min_scores", [None, "1"])
     @pytest.mark.parametrize(
         "seq_q,seq_kv",
         [
@@ -334,18 +334,19 @@ class TestMultiHeadAttention:
         ],
     )
     def test_f16_prefill_decomposed_and_fused(
-        self, rocmlir_session, monkeypatch, seq_q, seq_kv
+        self, rocmlir_session, monkeypatch, seq_q, seq_kv, min_scores
     ):
-        """A forced low threshold splits an f16 prefill and merges it.
+        """The default threshold splits an f16 prefill and merges it.
 
-        The threshold is 1 score per head, so any prefill is eligible. On a
-        target that accelerates f16 the split must end as one merged
-        attention kernel (the fusion report shows a softmax inside a kernel
-        and none left on the host) and match the reference. Elsewhere the
-        split would keep f16 scores in memory, so the op stays on the
-        runtime kernel.
+        The default, like an explicit 1, is 1 score per head, so any prefill
+        is eligible. On a target that accelerates f16 the split must end as
+        one merged attention kernel (the fusion report shows a softmax inside
+        a kernel and none left on the host) and match the reference.
+        Elsewhere the split would keep f16 scores in memory, so the op stays
+        on the runtime kernel.
         """
-        monkeypatch.setenv("HIPDNN_EP_MHA_DECOMPOSE_PREFILL_MIN_SCORES", "1")
+        if min_scores is not None:
+            monkeypatch.setenv("HIPDNN_EP_MHA_DECOMPOSE_PREFILL_MIN_SCORES", min_scores)
         batch, num_heads, head_dim = 1, 4, 16
         model = _make_mha_model(batch, seq_q, seq_kv, num_heads, head_dim)
         q, k, v = _qkv_inputs(batch, seq_q, seq_kv, num_heads, head_dim)
@@ -361,8 +362,6 @@ class TestMultiHeadAttention:
         [
             # Threshold 0 keeps every f16 prefill on the runtime kernel.
             ("0", False),
-            # The default threshold is 0.
-            (None, False),
             # No attention merge: the split would write the score matrix.
             ("1", True),
         ],
@@ -370,9 +369,8 @@ class TestMultiHeadAttention:
     def test_f16_prefill_keeps_runtime_kernel(
         self, rocmlir_session, monkeypatch, min_scores, no_attention
     ):
-        """Threshold 0, the default, and NO_ATTENTION keep the runtime op."""
-        if min_scores is not None:
-            monkeypatch.setenv("HIPDNN_EP_MHA_DECOMPOSE_PREFILL_MIN_SCORES", min_scores)
+        """Threshold 0 and NO_ATTENTION keep the runtime op."""
+        monkeypatch.setenv("HIPDNN_EP_MHA_DECOMPOSE_PREFILL_MIN_SCORES", min_scores)
         if no_attention:
             monkeypatch.setenv("HIPDNN_EP_ROCMLIR_NO_ATTENTION", "1")
         batch, seq, num_heads, head_dim = 1, 16, 4, 16

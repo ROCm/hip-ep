@@ -567,15 +567,18 @@ a lower bound and not a tuned threshold.
 A target that accelerates f32 lists it in `gemm-gemm-accel-types` and never
 reaches the cutoff. f16 and bf16 merge at every score size.
 
-An f16 `hip.multi_head_attention` with a query sequence above 1 normally stays
-on the runtime flash kernel, so it never reaches this merge.
-`hip-decompose-multi-head-attention` has a `prefill-min-scores` option: a static
-f16 prefill (value head dim equal to the query's, padded head dim at most 256)
-whose query sequence times key sequence is at least that many scores per head
-is split into the two matmuls and the softmax, and then merges here. The EP
-sets it to `HIPDNN_EP_MHA_DECOMPOSE_PREFILL_MIN_SCORES`, else `0`, until a
-large prefill is measured against the runtime kernel for accuracy and speed.
-`0` keeps every f16 prefill on the runtime kernel, and so does
+An f16 `hip.multi_head_attention` with a query sequence above 1 reaches this
+merge through the `prefill-min-scores` option of
+`hip-decompose-multi-head-attention`: a static f16 prefill (value head dim equal
+to the query's, padded head dim at most 256) whose query sequence times key
+sequence is at least that many scores per head is split into the two matmuls
+and the softmax, and then merges here. A projection bias and a key padding mask
+of per-batch lengths or `[B, S_kv]` flags split too: the bias adds ride into the
+merged kernel ahead of the first matmul, and the mask becomes an additive input
+of the scores epilogue, computed by one small elementwise kernel. The EP sets
+the option to `HIPDNN_EP_MHA_DECOMPOSE_PREFILL_MIN_SCORES`, else `1`: the merged
+kernel beats the runtime kernel for 12 heads of dim 64 from 16 to 1500 queries,
+masked or not. `0` keeps every f16 prefill on the runtime kernel, and so does
 `HIPDNN_EP_ROCMLIR_NO_ATTENTION=1`, since a split without the merge would write
 the score matrix to memory. The artifact target records a nonzero value as
 `-mha=<n>` after `+attention`.

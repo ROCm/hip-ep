@@ -462,9 +462,11 @@ def DecomposeMultiHeadAttentionPass
     prefill-min-scores option lifts that for a large score matrix: an f16
     prefill whose query sequence times key sequence reaches the option is
     split too, so the fusion can merge it into one rocMLIR attention kernel
-    instead of the runtime flash kernel. Packed
-    QKV, bias, masks, past key or value, causal masking, dynamic shapes, and
-    any other float type stay on that runtime kernel too.
+    instead of the runtime flash kernel. A rank-1 Q, K, and V bias is added
+    before the head split, and an i32 key padding mask of [B] lengths or
+    [B, Sk] flags becomes an additive mask on the scaled scores. Packed QKV,
+    an attention bias, other mask forms, past key or value, causal masking,
+    dynamic shapes, and any other float type stay on that runtime kernel too.
 
     An f16 split casts the scores to f32 directly after the first matmul,
     scales them with an f32 constant and runs the softmax in f32, then casts

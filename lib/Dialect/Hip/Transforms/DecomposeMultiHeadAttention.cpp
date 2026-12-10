@@ -258,7 +258,7 @@ public:
     // would drop the flash path. Decode and a wider head stay eligible, and
     // so does a prefill whose score matrix is large enough (prefillMinScores):
     // there the fusion keeps the scores on chip in one rocMLIR attention
-    // kernel, which beats the runtime flash kernel.
+    // kernel, which beats the runtime flash kernel. The EP defaults it to 1.
     int64_t paddedHeadDim = ((headDim + 15) / 16) * 16;
     if (elementType.isF16() && seqQ > 1 && headDimV == headDim &&
         paddedHeadDim <= 256) {
