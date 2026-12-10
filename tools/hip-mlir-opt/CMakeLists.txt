@@ -32,7 +32,6 @@ target_link_libraries(hip-mlir-opt PRIVATE
   MLIRMemRefDialect
   MLIRMemRefTransforms
   MLIRSCFDialect
-  MLIRShapeDialect
   MLIRTensorDialect
   MLIRTensorInferTypeOpInterfaceImpl
   MLIRDestinationStyleOpInterface
