@@ -25,8 +25,8 @@
 // rocMLIR fusion. In memref form an op has no result, so they fail closed.
 //===----------------------------------------------------------------------===//
 
-#include "hip/Dialect/IR/HipDialect.h"
-#include "hip/Dialect/IR/HipShapeUtils.h"
+#include "hip/Dialect/Hip/IR/HipDialect.h"
+#include "hip/Dialect/Hip/IR/HipShapeUtils.h"
 
 #include "mlir/IR/PatternMatch.h"
 
