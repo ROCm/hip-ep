@@ -213,9 +213,11 @@ fold_at_end, full_transform) are `4,1,1,1,0`, `4,3,1,0,1`, `8,1,1,0,1` and
 shape, without the two that split the channel sum across waves (1.3-2.2x
 slower than the best configuration on every shape timed) and `2,1,1,1,0`
 (never the best). `chooseWinogradConfig` picks by shape: four waves with
-fold-at-end and the `T` store by default, three output blocks with the raw
-filter for a narrow output over a large image, and eight waves for large
-channel counts. A table row's `CFG` (or `SPEC`) overrides the rule's choice.
+fold-at-end and the `T` store by default, and eight waves when N * C * K is
+very large, with the filter store chosen by MIGraphX's bound (the raw filter
+unless min(C, K) * min(H, W) is large and C * K is not). The rule never picks
+`4,3,1,0,1` (never the fastest where timed); only a forced configuration
+runs it. A table row's `CFG` (or `SPEC`) overrides the rule's choice.
 
 When rocMLIR autotuning is on (the default; `HIP_ROCMLIR_SKIP_BENCHMARKING`
 turns it off) the convs that no table row covers are timed at compile time:

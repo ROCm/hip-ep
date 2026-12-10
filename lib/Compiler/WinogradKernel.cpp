@@ -39,23 +39,25 @@ bool winogradKernelSupportsArch(llvm::StringRef arch) {
 
 WinogradConfig chooseWinogradConfig(int64_t n, int64_t c, int64_t h, int64_t w,
                                     int64_t k) {
-  (void)n;
+  // The fallback when the configuration is neither in a table row nor timed
+  // (tuning off). From per-shape timings of the compiled instances on gfx1151
+  // over the shapes that the gate admits: four waves with fold-at-end and the
+  // T store win on nearly every shape, including small C over a large image.
+  // Eight waves win only when the work per output tile times the tile count
+  // is very large (N * C * K about 3M and up, beyond 1.6M four waves still
+  // win); their filter store follows MIGraphX's bound (the raw filter unless
+  // min(C, K) * min(H, W) is large and C * K is not). Three output blocks
+  // (4,3,1,0,1) are never the best and spill most, so the rule does not pick
+  // them. Every configuration returned here must be one of the instances
+  // compiled in lib/Runtime/Kernels/hip/winograd/winograd_conv_nw<waves>.hip.
   WinogradConfig config;
-  const int64_t spatial = std::min(h, w);
-  // From a sweep of the 20 MIGraphX fp16 configurations on gfx1151 over the
-  // shapes that the gate admits: fold-at-end with the T store wins most; a
-  // narrow output over a large image prefers three output blocks per group
-  // and the raw filter; large channel counts prefer eight waves. Every
-  // configuration returned here must be one of the instances compiled in
-  // lib/Runtime/Kernels/hip/winograd/winograd_conv_nw<waves>.hip.
-  if (k <= 32 && spatial >= 256) {
-    config.outBlocks = 3;
-    config.foldAtEnd = false;
-    config.fullTransform = true;
-  } else if (std::min(c, k) >= 448) {
+  constexpr int64_t kEightWaveWork = 2300000;
+  if (n * c * k >= kEightWaveWork) {
+    const bool rawFilter =
+        k > 16 && (c * k >= 700000 || std::min(c, k) * std::min(h, w) < 17000);
     config.waves = 8;
-    config.foldAtEnd = false;
-    config.fullTransform = true;
+    config.foldAtEnd = !rawFilter;
+    config.fullTransform = rawFilter;
   }
   return config;
 }
@@ -151,7 +153,7 @@ const KernelLib &kernelLib(llvm::StringRef arch) {
 
 // The configurations timed for a conv: the rule's pick, then the
 // runtime-shape instances that win somewhere (4,1,1,1,0, 8,1,1,0,1 and
-// 8,1,1,1,0; 4,3,1,0,1 only when the rule picks it, it spills).
+// 8,1,1,1,0).
 SmallVector<WinogradConfig> tuningCandidates(const WinogradConfig &pick) {
   SmallVector<WinogradConfig> out = {pick};
   for (const WinogradConfig &c :
