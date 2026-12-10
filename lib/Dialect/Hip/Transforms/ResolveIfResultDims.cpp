@@ -60,6 +60,9 @@ namespace hip {
 namespace {
 
 constexpr unsigned kMaxDepth = 512;
+// A Gather with a host-computed index is rebuilt as one select per data
+// element, so only shape-sized data takes that path.
+constexpr int64_t kMaxSelectedGatherElements = 16;
 
 /// Rebuilds sizes of values in one branch function as caller-side host
 /// arithmetic on the hip.if captures. Branch argument 0 is the context;
@@ -680,7 +683,8 @@ private:
       return arith::SelectOp::create(b, loc, pick, *x, *y).getResult();
     }
 
-    // Gather(Shape(x), k): 1-D data along axis 0 with constant indices.
+    // Gather(Shape(x), k): 1-D data along axis 0. A constant index picks one
+    // element; a host-computed one selects among all of them.
     if (isa<GatherOp>(def) && ins.size() == 2) {
       auto dataTy = dyn_cast<RankedTensorType>(ins[0].getType());
       if (!dataTy || dataTy.getRank() != 1 || !dataTy.hasStaticShape())
@@ -691,14 +695,37 @@ private:
       FailureOr<Value> k = operandElement(ins[1]);
       if (failed(k))
         return failure();
-      std::optional<APInt> kc = foldedConstant(*k, depth + 1);
-      if (!kc || kc->getSignificantBits() > 64)
-        return failure();
       int64_t n = dataTy.getDimSize(0);
-      int64_t at = kc->getSExtValue();
-      if (at < 0)
-        at += n;
-      return element(ins[0], at, depth + 1);
+      if (std::optional<APInt> kc = foldedConstant(*k, depth + 1)) {
+        if (kc->getSignificantBits() > 64)
+          return failure();
+        int64_t at = kc->getSExtValue();
+        if (at < 0)
+          at += n;
+        return element(ins[0], at, depth + 1);
+      }
+      if (n < 1 || n > kMaxSelectedGatherElements)
+        return failure();
+      Value negative =
+          arith::CmpIOp::create(b, loc, arith::CmpIPredicate::slt, *k,
+                                constant(0));
+      Value at = arith::SelectOp::create(
+                     b, loc, negative,
+                     b.createOrFold<arith::AddIOp>(loc, *k, constant(n)), *k)
+                     .getResult();
+      FailureOr<Value> picked = element(ins[0], 0, depth + 1);
+      if (failed(picked))
+        return failure();
+      Value result = *picked;
+      for (int64_t i = 1; i < n; ++i) {
+        FailureOr<Value> e = element(ins[0], i, depth + 1);
+        if (failed(e))
+          return failure();
+        Value hit = arith::CmpIOp::create(b, loc, arith::CmpIPredicate::eq,
+                                          at, constant(i));
+        result = arith::SelectOp::create(b, loc, hit, *e, result).getResult();
+      }
+      return result;
     }
     return failure();
   }
