@@ -69,7 +69,7 @@ struct MatMulNBitsOpLowering : public ConvertOpToLLVMPattern<MatMulNBitsOp> {
     Value zpElemSizeVal = createI64Const(op.getZpElemSize());
     Value scaleElemSizeVal = createI64Const(op.getScaleElemSize());
 
-    SmallVector<Type, 18> paramTypes = {
+    SmallVector<Type, 21> paramTypes = {
         ptrType, // state
         i32Type, // op_state_slot
         ptrType, // A
@@ -87,7 +87,10 @@ struct MatMulNBitsOpLowering : public ConvertOpToLLVMPattern<MatMulNBitsOp> {
         i64Type, // block_size
         i64Type, // elem_size
         i64Type, // zp_elem_size
-        i64Type  // scale_elem_size
+        i64Type, // scale_elem_size
+        i64Type, // B_index
+        i64Type, // scales_index
+        i64Type  // zero_points_index
     };
 
     FailureOr<LLVM::LLVMFuncOp> funcOp = LLVM::lookupOrCreateFn(
@@ -96,7 +99,10 @@ struct MatMulNBitsOpLowering : public ConvertOpToLLVMPattern<MatMulNBitsOp> {
       return failure();
     }
 
-    SmallVector<Value, 18> args = {statePtr,
+    Value bIndex = createI64Const(traceConstantIndex(op.getB()));
+    Value scalesIndex = createI64Const(traceConstantIndex(op.getScales()));
+    Value zpIndex = createI64Const(traceConstantIndex(op.getZeroPoints()));
+    SmallVector<Value, 21> args = {statePtr,
                                    getOpStateSlotValue(op, rewriter, loc),
                                    APtr,
                                    BPtr,
@@ -113,7 +119,10 @@ struct MatMulNBitsOpLowering : public ConvertOpToLLVMPattern<MatMulNBitsOp> {
                                    blockSize,
                                    elemSizeVal,
                                    zpElemSizeVal,
-                                   scaleElemSizeVal};
+                                   scaleElemSizeVal,
+                                   bIndex,
+                                   scalesIndex,
+                                   zpIndex};
 
     LLVM::CallOp::create(rewriter, loc, *funcOp, args);
     rewriter.eraseOp(op);
@@ -220,6 +229,16 @@ struct MatMulNBitsGroupOpLowering
         extractOptionalMemRefPtr(adaptor.getAQuant(), rewriter, loc));
     args.push_back(
         extractOptionalMemRefPtr(adaptor.getAScale(), rewriter, loc));
+    // B_index<s>, scales_index<s>, zero_points_index<s>
+    for (ValueRange vals :
+         {op.getWeights(), op.getScales(), op.getZeroPoints()}) {
+      for (int64_t i = 0; i < kMaxSegments; ++i) {
+        paramTypes.push_back(i64Type);
+        args.push_back(createI64Const(i < static_cast<int64_t>(vals.size())
+                                          ? traceConstantIndex(vals[i])
+                                          : -1));
+      }
+    }
 
     FailureOr<LLVM::LLVMFuncOp> funcOp = LLVM::lookupOrCreateFn(
         rewriter, module, kWrapMatMulNBitsGroup, paramTypes, i32Type);

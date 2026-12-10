@@ -18,6 +18,7 @@
 // ============================================================================
 
 // RUN: hip-mlir-opt --convert-hip-to-llvm %s | FileCheck %s
+// RUN: hip-mlir-opt --convert-hip-to-llvm --cse %s | FileCheck %s --check-prefix=IDX
 
 module {
   // ===== Test 1: QMoE with fc1 + fc2 zero_points (no biases) =====
@@ -56,7 +57,7 @@ module {
   // CHECK: llvm.call @wrap_qmoe({{.*}}) :
   // CHECK-SAME: (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr,
   // CHECK-SAME:  !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr,
-  // CHECK-SAME:  i64, i64, i64, i64, i64, i64, i64, i64, i64, f32, f32, f32, i64, i64, !llvm.ptr, i64, f32, f32) -> i32
+  // CHECK-SAME:  i64, i64, i64, i64, i64, i64, i64, i64, i64, f32, f32, f32, i64, i64, !llvm.ptr, i64, f32, f32, i64, i64) -> i32
   // Verify 30 parameters (same shape as test_qmoe.mlir):
   // - 16 pointers: state, input, router, fc1_w, fc1_s, fc1_b(null), fc2_w, fc2_s, fc2_b(null),
   //                fc3_w(null), fc3_s(null), fc3_b(null), fc1_zp, fc2_zp, fc3_zp(null), output
@@ -105,6 +106,42 @@ module {
   // CHECK: llvm.call @wrap_qmoe({{.*}}) :
   // CHECK-SAME: (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr,
   // CHECK-SAME:  !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr,
-  // CHECK-SAME:  i64, i64, i64, i64, i64, i64, i64, i64, i64, f32, f32, f32, i64, i64, !llvm.ptr, i64, f32, f32) -> i32
+  // CHECK-SAME:  i64, i64, i64, i64, i64, i64, i64, i64, i64, f32, f32, f32, i64, i64, !llvm.ptr, i64, f32, f32, i64, i64) -> i32
   // 16 pointers, four of which (fc1_b, fc2_b, fc1_zp, fc2_zp) must be non-null.
+
+  // ===== Test 3: constant indices of the zero points =====
+
+  func.func @test_qmoe_zp_constant_indices(%ctx: !hip.context,
+      %input: memref<1x128x2880xf16, 1>,
+      %router: memref<128x32xf16, 1>,
+      %fc1_w: memref<32x5760x1440xui8, 1>,
+      %fc1_s: memref<32x5760x90xf16, 1>,
+      %fc2_w: memref<32x2880x1440xui8, 1>,
+      %fc2_s: memref<32x2880x90xf16, 1>,
+      %fc2_zp: memref<32x2880x45xui8, 1>,
+      %output: memref<1x128x2880xf16, 1>) {
+    %c5 = arith.constant 5 : i64
+    %fc1_zp = hip.get_constant(%ctx, %c5) : memref<32x5760x45xui8, 1>
+    hip.qmoe(%ctx) ins(
+        %input, %router,
+        %fc1_w, %fc1_s,
+        %fc2_w, %fc2_s :
+        memref<1x128x2880xf16, 1>, memref<128x32xf16, 1>,
+        memref<32x5760x1440xui8, 1>, memref<32x5760x90xf16, 1>,
+        memref<32x2880x1440xui8, 1>, memref<32x2880x90xf16, 1>)
+        fc1_zero_points(%fc1_zp : memref<32x5760x45xui8, 1>)
+        fc2_zero_points(%fc2_zp : memref<32x2880x45xui8, 1>)
+        outs(%output : memref<1x128x2880xf16, 1>)
+        {expert_weight_bits = 4 : i64, k = 4 : i64, block_size = 32 : i64,
+         normalize_routing_weights = 1 : i64, swiglu_fusion = 1 : i64,
+         use_sparse_mixer = 0 : i64,
+         activation_alpha = 1.702000e+00 : f32, activation_beta = 1.000000e+00 : f32,
+         swiglu_limit = 7.000000e+00 : f32, activation_type = "swiglu"}
+    return
+  }
+
+  // IDX-LABEL: llvm.func @test_qmoe_zp_constant_indices
+  // IDX-DAG:   %[[C5:.*]] = llvm.mlir.constant(5 : i64) : i64
+  // IDX-DAG:   %[[NONE:.*]] = llvm.mlir.constant(-1 : i64) : i64
+  // IDX:       llvm.call @wrap_qmoe({{.*}}, %[[C5]], %[[NONE]]) :
 }

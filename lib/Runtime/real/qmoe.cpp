@@ -30,7 +30,8 @@ int wrap_qmoe(RuntimeState *state, const void *input, const void *router_probs,
               float activation_alpha, float activation_beta, float swiglu_limit,
               int64_t normalize_routing_weights, int64_t elem_size,
               const void *correction_bias, int64_t routing_type,
-              float routed_scaling_factor, float routing_norm_eps) {
+              float routed_scaling_factor, float routing_norm_eps,
+              int64_t fc1_zero_points_index, int64_t fc2_zero_points_index) {
   OP_PROFILE(
       "qmoe",
       [&] {

@@ -136,7 +136,7 @@ struct QMoEOpLowering : public ConvertOpToLLVMPattern<QMoEOp> {
                                               ? kQMoERoutingSigmoidBias
                                               : kQMoERoutingSoftmax);
 
-    SmallVector<Type, 35> paramTypes = {
+    SmallVector<Type, 37> paramTypes = {
         ptrType, // state
         ptrType, // input
         ptrType, // router_probs
@@ -171,7 +171,9 @@ struct QMoEOpLowering : public ConvertOpToLLVMPattern<QMoEOp> {
         ptrType, // correction_bias (nullable)
         i64Type, // routing_type
         f32Type, // routed_scaling_factor
-        f32Type  // routing_norm_eps
+        f32Type, // routing_norm_eps
+        i64Type, // fc1_zero_points_index
+        i64Type  // fc2_zero_points_index
     };
 
     FailureOr<LLVM::LLVMFuncOp> funcOp = LLVM::lookupOrCreateFn(
@@ -180,7 +182,11 @@ struct QMoEOpLowering : public ConvertOpToLLVMPattern<QMoEOp> {
       return failure();
     }
 
-    SmallVector<Value, 35> args = {statePtr,
+    Value fc1ZpIndex =
+        createI64Const(traceConstantIndex(op.getFc1ZeroPoints()));
+    Value fc2ZpIndex =
+        createI64Const(traceConstantIndex(op.getFc2ZeroPoints()));
+    SmallVector<Value, 37> args = {statePtr,
                                    inputPtr,
                                    routerPtr,
                                    routerWeightsPtr,
@@ -214,7 +220,9 @@ struct QMoEOpLowering : public ConvertOpToLLVMPattern<QMoEOp> {
                                    correctionBiasPtr,
                                    routingTypeVal,
                                    routedScaleVal,
-                                   routingNormEpsVal};
+                                   routingNormEpsVal,
+                                   fc1ZpIndex,
+                                   fc2ZpIndex};
 
     LLVM::CallOp::create(rewriter, loc, *funcOp, args);
     rewriter.eraseOp(op);

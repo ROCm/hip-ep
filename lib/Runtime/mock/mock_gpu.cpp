@@ -2194,7 +2194,9 @@ int wrap_matmul_nbits(RuntimeState *state, int op_state_slot, const void *A,
                       const void *bias, void *output, int64_t M, int64_t N,
                       int64_t K, int64_t batch_count, int64_t bits,
                       int64_t block_size, int64_t elem_size,
-                      int64_t zp_elem_size, int64_t scale_elem_size) {
+                      int64_t zp_elem_size, int64_t scale_elem_size,
+                      int64_t /*B_index*/, int64_t /*scales_index*/,
+                      int64_t /*zero_points_index*/) {
   (void)op_state_slot;
   (void)scale_elem_size;
   if (!state) {
@@ -2239,7 +2241,12 @@ int wrap_matmul_nbits_group(
     void *out2, void *out3, int64_t N0, int64_t N1, int64_t N2, int64_t N3,
     int64_t M, int64_t K, int64_t batch_count, int64_t bits, int64_t block_size,
     int64_t elem_size, int64_t scale_elem_size, int64_t epilogue,
-    const void *a_quant, const void *a_scale) {
+    const void *a_quant, const void *a_scale, int64_t /*B_index0*/,
+    int64_t /*B_index1*/, int64_t /*B_index2*/, int64_t /*B_index3*/,
+    int64_t /*scales_index0*/, int64_t /*scales_index1*/,
+    int64_t /*scales_index2*/, int64_t /*scales_index3*/,
+    int64_t /*zero_points_index0*/, int64_t /*zero_points_index1*/,
+    int64_t /*zero_points_index2*/, int64_t /*zero_points_index3*/) {
   (void)op_state_slot;
   (void)zero_points1;
   (void)zero_points2;
@@ -2424,7 +2431,9 @@ int wrap_qmoe(RuntimeState *state, const void *input, const void *router_probs,
               float activation_alpha, float activation_beta, float swiglu_limit,
               int64_t normalize_routing_weights, int64_t elem_size,
               const void *correction_bias, int64_t routing_type,
-              float routed_scaling_factor, float routing_norm_eps) {
+              float routed_scaling_factor, float routing_norm_eps,
+              int64_t /*fc1_zero_points_index*/,
+              int64_t /*fc2_zero_points_index*/) {
   if (!state) {
     fprintf(stderr, "Invalid state in wrap_qmoe\n");
     return -1;
