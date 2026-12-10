@@ -138,6 +138,23 @@ set_tests_properties(MatMulNBitsAutotuneUnitTest PROPERTIES
     ENVIRONMENT "HIPDNN_EP_MATMUL_NBITS_ARCH=gfx1151")
 set_target_properties(test-matmul-nbits-autotune PROPERTIES FOLDER "runtime-tests")
 
+# The vendor-off hipBLASLt shim, compiled against the SDK's official headers.
+# It links no HIP or hipBLASLt library, so it runs without a GPU. MSVC cannot
+# parse the GNU attributes in hipblaslt-ext.hpp, so this is not built there.
+if(NOT BUILD_MOCK_RUNTIME AND HIPDNN_EP_DISABLE_VENDOR_BLAS AND NOT MSVC)
+    add_executable(test-vendor-blas-stub
+        test_vendor_blas_stub.cpp
+        ${CMAKE_SOURCE_DIR}/lib/Runtime/real/vendor_blas_stub.cpp
+    )
+    target_compile_features(test-vendor-blas-stub PRIVATE cxx_std_17)
+    target_compile_definitions(test-vendor-blas-stub PRIVATE
+        HIPDNN_EP_DISABLE_VENDOR_BLAS __HIP_PLATFORM_AMD__)
+    target_include_directories(test-vendor-blas-stub PRIVATE
+        ${THEROCK_DIST}/include)
+    add_test(NAME VendorBlasStubUnitTest COMMAND test-vendor-blas-stub)
+    set_target_properties(test-vendor-blas-stub PROPERTIES FOLDER "runtime-tests")
+endif()
+
 # The K-quant, Q8_1 and token-major GQA custom kernels, on a GPU.
 if(HIPDNN_EP_BUILD_GGML AND NOT BUILD_MOCK_RUNTIME)
   add_subdirectory(custom_kernels)
