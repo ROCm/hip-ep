@@ -23,8 +23,8 @@
 // rocMLIR fusion. In memref form a Pad has no result, so it fails closed.
 //===----------------------------------------------------------------------===//
 
-#include "hip/Dialect/IR/HipDialect.h"
-#include "hip/Dialect/IR/HipShapeUtils.h"
+#include "hip/Dialect/Hip/IR/HipDialect.h"
+#include "hip/Dialect/Hip/IR/HipShapeUtils.h"
 
 #include "mlir/IR/PatternMatch.h"
 

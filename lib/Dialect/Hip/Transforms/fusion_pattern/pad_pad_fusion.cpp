@@ -31,8 +31,8 @@
 
 #include "pad_pad_fusion.hpp"
 
-#include "hip/Dialect/IR/HipDialect.h"
-#include "hip/Dialect/IR/HipShapeUtils.h"
+#include "hip/Dialect/Hip/IR/HipDialect.h"
+#include "hip/Dialect/Hip/IR/HipShapeUtils.h"
 
 #include "mlir/IR/Matchers.h"
 
