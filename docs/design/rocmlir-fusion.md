@@ -40,9 +40,13 @@ for a convolution). Convolutions must have equal kernel shape, strides, pads and
 dilations. The slices are strided views, so the merge pays only when the
 readers take them in place. A sibling therefore joins only in the entry block of
 `main_graph`, and only when its one reader is an anchor, through fusable views
-and pointwise ops that each have one reader. Each pointwise op takes the slice
-as an input; its other tensor inputs (a bias, say) must be static, since the
-prologue module takes them as kernel inputs. The anchor reads the slice as data
+and pointwise ops that each have one reader. Each pointwise op lowers inside a
+kernel (a floating-point mod does not) and takes the slice as an input; its other
+tensor inputs (a bias, say) must be static, since the prologue module takes them
+as kernel inputs. Their full-size loads, repeated on each reload of the anchor
+operand, must fit the same budget the anchor planner applies to a prologue
+(itsPrologueLoadBudget); otherwise the planner leaves the op outside the
+kernel and the slice is copied. The anchor reads the slice as data
 (a filter, bias or gemm C does not count) and has only static operands. The anchor pass then
 takes the slice as a view of the anchor operand or inside a prologue module. A
 graph output, a reader in a nested region, or a HIP-op reader would copy it.
@@ -53,8 +57,10 @@ The kernel of the wide op then takes them as its epilogue, and the readers take
 plain slices that carry no pointwise work of their own. Only the leading ops
 that all members share move, and each member's remaining ops stay on its slice.
 An epilogue op must map one tensor operand element by element, take only inline
-scalar constants besides it, keep the type, and be the only reader of the op
-before it.
+scalar constants besides it, keep the type, lower inside a kernel, and be the
+only reader of the op before it. An op is cloned before the first member, so any
+other operand it keeps (a context, say) must be defined before that member;
+otherwise the op and the ops after it stay on the slices.
 
 The pass runs first so that `hip-rocmlir-prepare-quant` splits a merged
 matmul_nbits like any other.

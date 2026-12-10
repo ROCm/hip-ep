@@ -64,6 +64,7 @@
 #include "KernelOutline.h"
 #include "RocMlirFusionPredicates.h"
 
+#include "hip/Conversion/HipToTosa/HipToTosaLegality.h"
 #include "hip/Dialect/Hip/IR/HipConstantData.h"
 #include "hip/Dialect/Hip/IR/HipDialect.h"
 #include "hip/Dialect/Hip/Transforms/Passes.h"
@@ -71,6 +72,7 @@
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/IR/Builders.h"
+#include "mlir/IR/Dominance.h"
 #include "mlir/IR/OperationSupport.h"
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/Interfaces/DestinationStyleOpInterface.h"
@@ -389,12 +391,16 @@ OpOperand *getDataOperand(Operation *op) {
 /// the one before, mapping its data operand element by element and keeping the
 /// type. This is what the kernel of the sibling would take as its epilogue.
 /// Ops in a nested region are not taken: hoisting them would move a use of a
-/// region argument out of its scope, and run them unconditionally.
+/// region argument out of its scope, and run them unconditionally. Nor is an
+/// op that does not lower inside a kernel (a floating-point mod, say): moved
+/// onto the merged result it would still run as a HIP op, and the slices that
+/// feed the readers would then be copied.
 SmallVector<Operation *> getEpilogue(Value value, Block *block) {
   SmallVector<Operation *> ops;
   while (value.hasOneUse()) {
     Operation *user = *value.getUsers().begin();
-    if (user->getBlock() != block || !isFusablePointwise(user))
+    if (user->getBlock() != block || !isFusablePointwise(user) ||
+        !isTosaLowerableInKernel(user))
       break;
     OpOperand *data = getDataOperand(user);
     if (!data || data->get() != value ||
@@ -452,9 +458,35 @@ size_t commonEpilogueLength(ArrayRef<SmallVector<Operation *>> epilogues) {
   return common;
 }
 
+/// How many of the first `count` ops of `epilogue` can be cloned right before
+/// `insertion`. A clone keeps every operand but its data, its init and its
+/// scalar constants, which are cloned with it (a context, say), and those must
+/// be defined before `insertion`: a context made by a call between the
+/// siblings, or a loop argument, would be used out of scope. The ops past the
+/// first that cannot move depend on it, so they stay too.
+size_t hoistablePrefix(ArrayRef<Operation *> epilogue, size_t count,
+                       Operation *insertion, DominanceInfo &dominance) {
+  for (size_t n : llvm::seq<size_t>(count)) {
+    Operation *op = epilogue[n];
+    OpOperand *data = getDataOperand(op);
+    auto dps = cast<DestinationStyleOpInterface>(op);
+    for (OpOperand &operand : op->getOpOperands()) {
+      if (&operand == data || dps.isDpsInit(&operand))
+        continue;
+      Value value = operand.get();
+      if (dps.isDpsInput(&operand) && value.getDefiningOp<ConstantOp>())
+        continue;
+      if (!dominance.properlyDominates(value, insertion))
+        return n;
+    }
+  }
+  return count;
+}
+
 /// Merges `group` (two or more members, in block order). Returns false,
 /// leaving the IR unchanged, when a weight or bias cannot be read.
-bool mergeGroup(const Group &group, IRRewriter &rewriter) {
+bool mergeGroup(const Group &group, IRRewriter &rewriter,
+                DominanceInfo &dominance) {
   // Copies: op accessors are non-const.
   Sibling first = group.members.front();
   const int64_t k = first.k;
@@ -570,7 +602,8 @@ bool mergeGroup(const Group &group, IRRewriter &rewriter) {
   SmallVector<SmallVector<Operation *>> epilogues;
   for (const Sibling &s : group.members)
     epilogues.push_back(getEpilogue(s.op->getResult(0), s.op->getBlock()));
-  const size_t common = commonEpilogueLength(epilogues);
+  const size_t common = hoistablePrefix(
+      epilogues.front(), commonEpilogueLength(epilogues), first.op, dominance);
   Value mergedValue = merged->getResult(0);
   for (Operation *op : ArrayRef(epilogues.front()).take_front(common)) {
     OpOperand *data = getDataOperand(op);
@@ -665,6 +698,12 @@ bool mergeGroup(const Group &group, IRRewriter &rewriter) {
 /// only static operands, since the anchor fusion outlines no anchor with a
 /// dynamic operand.
 bool readByKernel(Value value, Block *block) {
+  // The tensors the prologue loads besides the path itself, and the largest
+  // result along it. The anchor fusion refuses a prologue whose full-size
+  // loads, repeated on every reload of the operand, cost more than computing
+  // it once in a kernel of its own, and then the slice is copied.
+  SmallVector<Value> loads{value};
+  int64_t resultSize = 0;
   while (value.hasOneUse()) {
     OpOperand &use = *value.use_begin();
     Operation *reader = use.getOwner();
@@ -682,17 +721,29 @@ bool readByKernel(Value value, Block *block) {
           llvm::any_of(getInputRoots(reader), [&](std::pair<Value, bool> root) {
             return root.first == value && root.second;
           });
-      return dataRoot;
+      if (!dataRoot)
+        return false;
+      return loads.size() == 1 ||
+             fitsPrologueLoadBudget(1, countFullSizeLoads(loads, resultSize),
+                                    estimateActivationReloads(reader));
     }
     if (getFusableViewKind(reader)) {
       if (reader->getNumResults() != 1)
         return false;
-    } else if (isFusablePointwise(reader)) {
+    } else if (isFusablePointwise(reader) && isTosaLowerableInKernel(reader)) {
       // Other tensor inputs (a bias, an attention mask) become kernel inputs
       // of the prologue module, so the slice need not be their only tensor.
       auto dps = dyn_cast<DestinationStyleOpInterface>(reader);
       if (reader->getNumResults() != 1 || !dps || dps.isDpsInit(&use))
         return false;
+      // The context is a DPS input too, but loads nothing.
+      for (Value input : dps.getDpsInputs())
+        if (isa<ShapedType>(input.getType()) && input != value &&
+            !isInlineScalarConstant(input))
+          loads.push_back(input);
+      resultSize = std::max(
+          resultSize,
+          cast<ShapedType>(reader->getResult(0).getType()).getNumElements());
     } else {
       return false;
     }
@@ -750,10 +801,11 @@ struct MergeSiblingMatmulsPass
     }
 
     IRRewriter rewriter(&getContext());
+    DominanceInfo dominance(funcOp);
     for (auto &[block, groups] : blocks)
       for (Group &group : groups)
         if (static_cast<int64_t>(group.members.size()) >= minSiblings)
-          (void)mergeGroup(group, rewriter);
+          (void)mergeGroup(group, rewriter, dominance);
   }
 };
 

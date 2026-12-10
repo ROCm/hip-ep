@@ -465,4 +465,59 @@ module {
     %qr = hip.max(%ctx2) ins(%q, %zero1 : tensor<4x1xf32>, tensor<f32>) outs(%e3 : tensor<4x1xf32>) : tensor<4x1xf32>
     return %pr, %qr : tensor<4x1xf32>, tensor<4x1xf32>
   }
+
+  // Both members apply the same Relu, but with a context that a call returns
+  // after the siblings. The clone would sit before the call, so the Relus stay
+  // on the slices.
+  // CHECK-LABEL: func.func @merge_epilogue_context_after_siblings
+  // CHECK:         hip.matmul(%arg0)
+  // CHECK-NOT:     hip.max
+  // CHECK:         call @make_ctx
+  // CHECK:         hip.max(%{{.*}}) ins(
+  // CHECK:         hip.max(%{{.*}}) ins(
+  func.func private @make_ctx() -> !hip.context
+  func.func @merge_epilogue_context_after_siblings(%ctx: !hip.context,
+                                                   %x: tensor<4x2xf32>)
+      -> (tensor<4x1xf32>, tensor<4x1xf32>) {
+    %w0 = hip.constant {value = dense<[[1.0], [2.0]]> : tensor<2x1xf32>} : tensor<2x1xf32>
+    %w1 = hip.constant {value = dense<[[3.0], [4.0]]> : tensor<2x1xf32>} : tensor<2x1xf32>
+    %zero0 = hip.constant {value = dense<0.0> : tensor<f32>} : tensor<f32>
+    %zero1 = hip.constant {value = dense<0.0> : tensor<f32>} : tensor<f32>
+    %e0 = tensor.empty() : tensor<4x1xf32>
+    %e1 = tensor.empty() : tensor<4x1xf32>
+    %p = hip.matmul(%ctx) ins(%x, %w0 : tensor<4x2xf32>, tensor<2x1xf32>) outs(%e0 : tensor<4x1xf32>) : tensor<4x1xf32>
+    %q = hip.matmul(%ctx) ins(%x, %w1 : tensor<4x2xf32>, tensor<2x1xf32>) outs(%e1 : tensor<4x1xf32>) : tensor<4x1xf32>
+    %late = func.call @make_ctx() : () -> !hip.context
+    %e2 = tensor.empty() : tensor<4x1xf32>
+    %e3 = tensor.empty() : tensor<4x1xf32>
+    %pr = hip.max(%late) ins(%p, %zero0 : tensor<4x1xf32>, tensor<f32>) outs(%e2 : tensor<4x1xf32>) : tensor<4x1xf32>
+    %qr = hip.max(%late) ins(%q, %zero1 : tensor<4x1xf32>, tensor<f32>) outs(%e3 : tensor<4x1xf32>) : tensor<4x1xf32>
+    return %pr, %qr : tensor<4x1xf32>, tensor<4x1xf32>
+  }
+
+  // A floating-point mod does not lower inside a kernel, so it is not hoisted
+  // onto the merged result even though both members apply it.
+  // CHECK-LABEL: func.func @merge_epilogue_float_mod_stays
+  // CHECK:         %[[M:.*]] = hip.matmul(%arg0)
+  // CHECK:         %[[P:.*]] = tensor.extract_slice %[[M]][0, 0]
+  // CHECK:         %[[Q:.*]] = tensor.extract_slice %[[M]][0, 1]
+  // CHECK:         hip.mod(%arg0) ins(%[[P]],
+  // CHECK:         hip.mod(%arg0) ins(%[[Q]],
+  func.func @merge_epilogue_float_mod_stays(%ctx: !hip.context,
+                                            %x: tensor<4x2xf32>)
+      -> (tensor<4x1xf32>, tensor<4x1xf32>) {
+    %w0 = hip.constant {value = dense<[[1.0], [2.0]]> : tensor<2x1xf32>} : tensor<2x1xf32>
+    %w1 = hip.constant {value = dense<[[3.0], [4.0]]> : tensor<2x1xf32>} : tensor<2x1xf32>
+    %d0 = hip.constant {value = dense<3.0> : tensor<f32>} : tensor<f32>
+    %d1 = hip.constant {value = dense<3.0> : tensor<f32>} : tensor<f32>
+    %e0 = tensor.empty() : tensor<4x1xf32>
+    %e1 = tensor.empty() : tensor<4x1xf32>
+    %p = hip.matmul(%ctx) ins(%x, %w0 : tensor<4x2xf32>, tensor<2x1xf32>) outs(%e0 : tensor<4x1xf32>) : tensor<4x1xf32>
+    %q = hip.matmul(%ctx) ins(%x, %w1 : tensor<4x2xf32>, tensor<2x1xf32>) outs(%e1 : tensor<4x1xf32>) : tensor<4x1xf32>
+    %e2 = tensor.empty() : tensor<4x1xf32>
+    %e3 = tensor.empty() : tensor<4x1xf32>
+    %pm = hip.mod(%ctx) ins(%p, %d0 : tensor<4x1xf32>, tensor<f32>) outs(%e2 : tensor<4x1xf32>) {fmod = 1 : i64} : tensor<4x1xf32>
+    %qm = hip.mod(%ctx) ins(%q, %d1 : tensor<4x1xf32>, tensor<f32>) outs(%e3 : tensor<4x1xf32>) {fmod = 1 : i64} : tensor<4x1xf32>
+    return %pm, %qm : tensor<4x1xf32>, tensor<4x1xf32>
+  }
 }

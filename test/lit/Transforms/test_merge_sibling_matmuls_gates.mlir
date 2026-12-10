@@ -329,3 +329,55 @@ func.func @main_graph(%ctx: !hip.context, %x: tensor<4x2xf32>) -> tensor<4x3xf32
   }
   return %r : tensor<4x3xf32>
 }
+
+// -----
+
+// A full-size runtime bias on the pointwise add costs two full loads, and the
+// reader matmul has 640 columns, so the anchor fusion reloads each activation
+// element five times: 2 x 5 loads exceed its budget. The add would stay a HIP
+// op and need a contiguous copy of the slice, so the sibling stays.
+// CHECK-LABEL: func.func @main_graph
+// CHECK-NOT:     tensor.extract_slice
+func.func @main_graph(%ctx: !hip.context, %x: tensor<4x2xf32>,
+                      %b: tensor<4x1xf32>) -> (tensor<4x640xf32>, tensor<4x640xf32>) {
+  %w0 = hip.constant {value = dense<1.0> : tensor<2x1xf32>} : tensor<2x1xf32>
+  %w1 = hip.constant {value = dense<2.0> : tensor<2x1xf32>} : tensor<2x1xf32>
+  %w2 = hip.constant {value = dense<3.0> : tensor<1x640xf32>} : tensor<1x640xf32>
+  %w3 = hip.constant {value = dense<4.0> : tensor<1x640xf32>} : tensor<1x640xf32>
+  %e0 = tensor.empty() : tensor<4x1xf32>
+  %e1 = tensor.empty() : tensor<4x1xf32>
+  %p = hip.matmul(%ctx) ins(%x, %w0 : tensor<4x2xf32>, tensor<2x1xf32>) outs(%e0 : tensor<4x1xf32>) : tensor<4x1xf32>
+  %q = hip.matmul(%ctx) ins(%x, %w1 : tensor<4x2xf32>, tensor<2x1xf32>) outs(%e1 : tensor<4x1xf32>) : tensor<4x1xf32>
+  %e2 = tensor.empty() : tensor<4x640xf32>
+  %r0 = hip.matmul(%ctx) ins(%p, %w2 : tensor<4x1xf32>, tensor<1x640xf32>) outs(%e2 : tensor<4x640xf32>) : tensor<4x640xf32>
+  %ae = tensor.empty() : tensor<4x1xf32>
+  %a = hip.add(%ctx) ins(%q, %b : tensor<4x1xf32>, tensor<4x1xf32>) outs(%ae : tensor<4x1xf32>) -> tensor<4x1xf32>
+  %e3 = tensor.empty() : tensor<4x640xf32>
+  %r1 = hip.matmul(%ctx) ins(%a, %w3 : tensor<4x1xf32>, tensor<1x640xf32>) outs(%e3 : tensor<4x640xf32>) : tensor<4x640xf32>
+  return %r0, %r1 : tensor<4x640xf32>, tensor<4x640xf32>
+}
+
+// -----
+
+// A floating-point mod does not lower inside a kernel, so it stays a HIP op
+// whose slice would be copied: that sibling stays and the other is alone.
+// CHECK-LABEL: func.func @main_graph
+// CHECK-NOT:     tensor.extract_slice
+func.func @main_graph(%ctx: !hip.context, %x: tensor<4x2xf32>)
+    -> (tensor<4x3xf32>, tensor<4x3xf32>) {
+  %w0 = hip.constant {value = dense<[[1.0], [2.0]]> : tensor<2x1xf32>} : tensor<2x1xf32>
+  %w1 = hip.constant {value = dense<[[3.0], [4.0]]> : tensor<2x1xf32>} : tensor<2x1xf32>
+  %w2 = hip.constant {value = dense<[[5.0, 6.0, 7.0]]> : tensor<1x3xf32>} : tensor<1x3xf32>
+  %d = hip.constant {value = dense<3.0> : tensor<f32>} : tensor<f32>
+  %e0 = tensor.empty() : tensor<4x1xf32>
+  %e1 = tensor.empty() : tensor<4x1xf32>
+  %p = hip.matmul(%ctx) ins(%x, %w0 : tensor<4x2xf32>, tensor<2x1xf32>) outs(%e0 : tensor<4x1xf32>) : tensor<4x1xf32>
+  %q = hip.matmul(%ctx) ins(%x, %w1 : tensor<4x2xf32>, tensor<2x1xf32>) outs(%e1 : tensor<4x1xf32>) : tensor<4x1xf32>
+  %me = tensor.empty() : tensor<4x1xf32>
+  %m = hip.mod(%ctx) ins(%q, %d : tensor<4x1xf32>, tensor<f32>) outs(%me : tensor<4x1xf32>) {fmod = 1 : i64} : tensor<4x1xf32>
+  %e2 = tensor.empty() : tensor<4x3xf32>
+  %e3 = tensor.empty() : tensor<4x3xf32>
+  %r0 = hip.matmul(%ctx) ins(%p, %w2 : tensor<4x1xf32>, tensor<1x3xf32>) outs(%e2 : tensor<4x3xf32>) : tensor<4x3xf32>
+  %r1 = hip.matmul(%ctx) ins(%m, %w2 : tensor<4x1xf32>, tensor<1x3xf32>) outs(%e3 : tensor<4x3xf32>) : tensor<4x3xf32>
+  return %r0, %r1 : tensor<4x3xf32>, tensor<4x3xf32>
+}

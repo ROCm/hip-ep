@@ -1213,14 +1213,19 @@ def MergeSiblingMatmulsPass
     before the slices, where the kernel of the wide op takes them as its
     epilogue. Only the leading ops that all members share move, and each must
     map one tensor operand element by element, take only inline scalar
-    constants besides it, keep the type, and be the only reader of the op
-    before it. Any other op stays on its member's slice.
+    constants besides it, keep the type, lower inside a kernel (a
+    floating-point mod does not), and be the only reader of the op before it.
+    An op is also cloned before the first member, so any other operand it
+    keeps (a context, say) must be defined before that member; otherwise the
+    op and those after it stay. Any other op stays on its member's slice.
 
     The slices are strided views, so by default (require-kernel-readers) a
     sibling joins only in the entry block of `main_graph`, and only when its
     one reader path reaches an anchor (conv, matmul, gemm) through fusable
-    views and pointwise ops. Each pointwise op takes the slice as an input and
-    may take other static tensors (a bias, say) that become prologue inputs.
+    views and pointwise ops. Each pointwise op lowers inside a kernel, takes the
+    slice as an input and may take other static tensors (a bias, say) that
+    become prologue inputs, as long as the prologue's full-size loads, repeated
+    on each reload of the anchor operand, fit the anchor fusion's budget.
     The anchor must read the slice as data (a filter, bias or gemm C does not
     count) and have only static operands. The rocMLIR anchor
     fusion then reads the slice in place. Any other reader, a graph output
