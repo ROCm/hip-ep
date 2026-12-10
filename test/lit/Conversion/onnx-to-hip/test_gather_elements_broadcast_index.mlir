@@ -5,7 +5,7 @@
 
 // An ONNX GatherElements whose indices are one index vector, broadcast to the
 // data by Expand or Tile, becomes a hip.gather with the vector after
-// conversion (lib/Dialect/IR/HipGatherElementsCanonicalize.cpp).
+// conversion (lib/Dialect/Hip/IR/HipGatherElementsCanonicalize.cpp).
 
 module {
   func.func @main_graph(%arg0: tensor<4xf32>) -> tensor<4xf32> {

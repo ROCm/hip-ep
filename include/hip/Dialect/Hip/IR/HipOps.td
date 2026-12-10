@@ -2797,7 +2797,7 @@ def Hip_GatherElementsOp : Hip_DpsOp_WithInfer<"gather_elements"> {
   }];
 
   // Turns a GatherElements with one index vector broadcast over the other
-  // axes into a hip.gather. See lib/Dialect/IR/HipGatherElementsCanonicalize.cpp.
+  // axes into a hip.gather. See lib/Dialect/Hip/IR/HipGatherElementsCanonicalize.cpp.
   let hasCanonicalizer = 1;
 }
 

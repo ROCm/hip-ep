@@ -4,7 +4,7 @@
 // RUN: hip-mlir-opt --canonicalize --one-shot-bufferize="bufferize-function-boundaries function-boundary-type-conversion=identity-layout-map" --hip-promote-strided-operands --hip-use-output-allocator --split-input-file %s | FileCheck %s
 
 // What this file tests: the hip.gather that replaces a hip.gather_elements
-// with a broadcast index vector (lib/Dialect/IR/HipGatherElementsCanonicalize.cpp)
+// with a broadcast index vector (lib/Dialect/Hip/IR/HipGatherElementsCanonicalize.cpp)
 // through the buffer passes that follow it in buildOnnxToHipPipelineTail.
 //
 // The gather reads the index vector the broadcast read, collapsed to rank 1.

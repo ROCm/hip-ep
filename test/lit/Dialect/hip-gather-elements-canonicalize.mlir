@@ -8,7 +8,7 @@
 
 // A hip.gather_elements whose indices are one index vector along the gather
 // axis, broadcast over the other axes by a hip.expand, becomes a hip.gather
-// with that vector (lib/Dialect/IR/HipGatherElementsCanonicalize.cpp). Each
+// with that vector (lib/Dialect/Hip/IR/HipGatherElementsCanonicalize.cpp). Each
 // KEEP case below differs from a rewritten one in the single fact that makes
 // the indices more than one vector, or that leaves the rewrite unproven.
 

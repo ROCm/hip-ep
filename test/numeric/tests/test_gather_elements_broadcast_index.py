@@ -6,7 +6,7 @@
 """GatherElements whose indices are one index vector broadcast to the data.
 
 The canonicalizer turns it into a Gather with the vector
-(lib/Dialect/IR/HipGatherElementsCanonicalize.cpp). The models whose indices
+(lib/Dialect/Hip/IR/HipGatherElementsCanonicalize.cpp). The models whose indices
 differ along another axis, or do not span the data, stay a GatherElements.
 """
 
