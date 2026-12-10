@@ -121,6 +121,12 @@ bool isEligible(ConvOp conv) {
       (int64_t{1} << 31))
     return false;
   ArrayRef<int64_t> x = input.getShape(), w = weights.getShape();
+  // An odd input channel count (concat-fed convs) loses accuracy in this
+  // kernel: per-conv rel_l2 vs an fp32 reference is 3-15x the fp16 rounding
+  // floor for C = 49, 51, 403, 635, 659, 727 and 1091, against 2.6-2.8x for
+  // every even C measured (50 and 52 included), on gfx1150 and gfx1151.
+  if (x[1] % 2 != 0)
+    return false;
   return isProfitable(x[1], w[0], x[2], x[3]);
 }
 

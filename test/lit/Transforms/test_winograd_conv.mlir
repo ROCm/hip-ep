@@ -84,6 +84,23 @@ func.func @bias_only(%ctx: !hip.context, %x: tensor<1x48x32x32xf16>)
 
 // -----
 
+// An odd input channel count stays a hip.conv (accuracy gate).
+// CHECK-LABEL: func.func @odd_channels
+// CHECK-NOT: hip.winograd_conv
+// CHECK: hip.conv
+func.func @odd_channels(%ctx: !hip.context, %x: tensor<1x51x32x32xf16>)
+    -> tensor<1x48x32x32xf16> {
+  %w = hip.constant {value = dense<0.5> : tensor<48x51x3x3xf16>} : tensor<48x51x3x3xf16>
+  %i0 = tensor.empty() : tensor<1x48x32x32xf16>
+  %c = hip.conv(%ctx) ins(%x, %w : tensor<1x51x32x32xf16>,
+      tensor<48x51x3x3xf16>) outs(%i0 : tensor<1x48x32x32xf16>)
+      {kernel_shape = [3, 3], strides = [1, 1], pads = [1, 1, 1, 1],
+       dilations = [1, 1], group = 1 : i64} : tensor<1x48x32x32xf16>
+  return %c : tensor<1x48x32x32xf16>
+}
+
+// -----
+
 // CHECK-LABEL: func.func @memory_filter
 // CHECK: hip.winograd_conv
 func.func @memory_filter(%ctx: !hip.context, %x: tensor<1x48x32x32xf16>)
