@@ -83,6 +83,12 @@ git fetch origin main
 python tools/pr-review/preflight.py --base-ref origin/main --head-ref HEAD
 ```
 
+## Measuring the review
+
+See [pr_ai_review_calibration.md](pr_ai_review_calibration.md) for replaying the
+reviewer over labeled PRs and scoring recall, precision, and blocking false
+positives before enabling posting.
+
 ## Changing the review
 
 - Edit [pr_review_checklist.md](pr_review_checklist.md) and
