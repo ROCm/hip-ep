@@ -4,119 +4,93 @@ Licensed under the MIT License.
 -->
 # Automated first-round PR review
 
-An advisory, AI-generated review comment that follows the
-[PR review checklist](pr_review_checklist.md). It gives the author and human
-reviewers a first pass. It never approves, requests changes, blocks, or merges.
-The policy is in [CONTRIBUTING.md](../CONTRIBUTING.md#automated-first-round-review).
+Two advisory tools give a pull request a first pass. Neither approves, requests
+changes, blocks, or merges, and neither replaces human review. The policy is in
+[CONTRIBUTING.md](../CONTRIBUTING.md#automated-first-round-review).
 
-## What runs
+| Tool | Who runs it | What it reports |
+|---|---|---|
+| GitHub Copilot code review | GitHub, with the repository's Copilot settings | Inline comments on the diff, guided by [`.github/copilot-instructions.md`](../.github/copilot-instructions.md). |
+| [`pr-merge-facts.yml`](../.github/workflows/pr-merge-facts.yml) | This repository's workflow | One comment of merge-state facts computed by [`preflight.py`](../tools/pr-review/preflight.py). |
 
-[`.github/workflows/pr-ai-review.yml`](../.github/workflows/pr-ai-review.yml)
-runs these steps for one PR:
+Copilot reads the code. The script answers the questions that have exact answers
+and that a model cannot check reliably: how far behind `main` the head is, whether
+merging `main` conflicts textually, which layers the diff touches, and CI state on
+the head and on `main`.
 
-1. Check out the **default branch**. All scripts and the prompt come from here.
-2. Read the PR through the API and write its title/description to a file.
-   Collect check runs for the PR head and for the default branch.
-3. Fetch the PR head into a ref and read it with `git diff`. The PR head is never
-   checked out, built, or executed.
-4. [`preflight.py`](../tools/pr-review/preflight.py) computes the facts that have
-   exact answers: commits behind/ahead, a `git merge-tree` simulation with
-   conflicted files, layers touched, files that can change the wrapper ABI or
-   compiled artifact, and CI state on the head and on the base.
-5. [`run_review.py`](../tools/pr-review/run_review.py) sends the checklist, the
-   prompt ([`prompt.md`](../tools/pr-review/prompt.md)), the facts, and the
-   diff to an OpenAI-compatible chat endpoint, validates the reply, and renders
-   one comment.
-6. The comment is posted, or updated in place, when posting is enabled.
-   Otherwise it is written to the job summary.
+## Code review with GitHub Copilot
 
-## Triggers
+- The instructions are a condensed copy of the [PR review checklist](pr_review_checklist.md)
+  plus the repository invariants that a reviewer must check. Copilot cannot follow
+  links, so the rules are inline. When the checklist changes, change the instructions
+  in the same pull request.
+- Copilot reads the instructions from the pull request's head branch, so a PR that
+  edits them is reviewed under the edited version.
+- Copilot is a reviewer for the repository's Copilot settings, not a required
+  check. Copilot comments cannot block a merge.
+- GitHub Copilot is the only model service that reads this repository's code for
+  the first-round review. Sending code to any other service needs separate
+  maintainer approval (see [CONTRIBUTING.md](../CONTRIBUTING.md#automated-first-round-review)).
 
-| Trigger | Condition |
-|---|---|
-| PR `opened`, `reopened`, `ready_for_review` | Not a draft, and the PR author is `OWNER`, `MEMBER` or `COLLABORATOR`. |
-| `/review` comment on a PR | The commenter is `OWNER`, `MEMBER` or `COLLABORATOR`. Use it to refresh after new commits or to review a PR from an external contributor. |
-| `workflow_dispatch` | A user with write access supplies the PR number. |
+## Merge-state facts workflow
 
-There is deliberately no run on every push. Use `/review` when you want a fresh
-pass.
+[`pr-merge-facts.yml`](../.github/workflows/pr-merge-facts.yml) runs on a
+non-draft PR when it opens, is reopened, is marked ready, or receives a new commit.
+It posts or updates one comment marked `<!-- hip-ep-merge-facts -->`.
 
-## Design rules
-
-- **Facts come from a script, not the model.** The model is told the merge-state
-  facts and must not contradict them. When CI JSON is missing the output says
-  "not checked".
-- **Findings must be verifiable.** A finding is kept only if its `file:line` is on
-  the new side of the diff. Anything else is shown as a question for the author.
-- **Every checklist section is reported**, including "nothing found". A section
-  the model omits is marked "not checked".
-- **No verdict.** The prompt forbids approval or merge verdicts, and the rendered
-  comment is labeled advisory.
-- **The model sees only the diff.** It is told not to claim facts about code
-  outside the diff and to phrase such points as questions.
+1. Check out the **default branch**. The script comes from here.
+2. Read the PR's check runs on its head and on `main`.
+3. Fetch the PR head into a ref and read it with `git diff` and `git merge-tree`.
+   The PR head is never checked out, built, or executed.
+4. [`preflight.py`](../tools/pr-review/preflight.py) computes the facts and writes
+   markdown.
+5. The comment is posted or updated when `PR_MERGE_FACTS_POST` is `true`. Otherwise
+   it is written to the job summary (dry run).
 
 ## Security model
 
-The workflow runs from the default branch with repository secrets, so it must not
-run pull request code.
+The workflow runs from the default branch with a write-scoped job token, so it
+must not run pull request code.
 
-- The PR head is read as data through `git diff --no-ext-diff --no-textconv`.
-  Nothing from the PR is checked out, installed, built, or sourced.
-- PR title, description and diff reach the model as delimited `<untrusted_*>`
-  blocks with forged delimiters neutralized. The model has no tools, so prompt
-  injection can at worst change the comment text. The prompt tells the model to
-  ignore instructions in that data.
-- Model output is escaped before posting: `@`-mentions are defanged and raw HTML
-  is escaped outside code spans.
+- The PR head is read as data through `git diff --no-ext-diff --no-textconv` and
+  `git merge-tree`. Nothing from the PR is checked out, installed, built, or sourced.
+- The workflow holds no secrets beyond the job token and calls no model API.
 - PR text reaches shell steps only through files, never through `${{ }}`
   interpolation.
-- Automatic runs and `/review` are limited by `author_association`. Fork PRs get
-  no special treatment because the workflow never executes their content.
-- The job token has `contents: read`, `pull-requests: write`, `issues: write`,
-  and `checks: read`. The comment is updated only when it carries the marker and
-  was authored by a bot.
-- The API key is used by one step and is never printed.
-- `tools/pr-review/tests/test_workflow_security.py` fails if a change checks out
-  the PR head, splices untrusted context into a shell step, or builds PR content.
-
-Source code in the diff is sent to the configured model endpoint. Configure an
-endpoint that is approved for this repository's code.
+- The job token has `contents: read`, `pull-requests: write`, `issues: write`, and
+  `checks: read`. The comment is updated only when it carries the marker and was
+  authored by a bot.
+- `tools/pr-review/tests/test_workflow_security.py` fails if a change checks out the
+  PR head, splices untrusted context into a shell step, builds PR content, or adds
+  a model or secret dependency.
 
 ## Configuration
 
-Repository **variables** and **secrets** (Settings > Secrets and variables > Actions):
-
 | Name | Kind | Purpose |
 |---|---|---|
-| `PR_AI_REVIEW_ENABLED` | variable | `true` turns the workflow on. Anything else leaves it inert. |
-| `PR_AI_REVIEW_POST` | variable | `true` posts the comment. Otherwise the review goes to the job summary only (dry run). |
-| `PR_REVIEW_API_URL` | variable | Base URL of an OpenAI-compatible API, for example `https://host/v1`. |
-| `PR_REVIEW_MODEL` | variable | Model name sent in the request. |
-| `PR_REVIEW_API_KEY` | secret | API key. |
+| `PR_MERGE_FACTS_ENABLED` | variable | `true` turns the facts workflow on. Anything else leaves it inert. |
+| `PR_MERGE_FACTS_POST` | variable | `true` posts the comment. Otherwise the comment goes to the job summary only. |
 
-## Running locally
+Enabling Copilot code review is a repository setting, not a file. See
+[pr_ai_review_enablement.md](pr_ai_review_enablement.md).
+
+## Running the facts locally
 
 ```bash
 python -m pytest tools/pr-review/tests -v
 
 git fetch origin main
-python tools/pr-review/preflight.py --base-ref origin/main --head-ref HEAD --md-out /tmp/facts.md
-git diff origin/main...HEAD > /tmp/pr.diff
-echo '{"title": "t", "author": "me", "body": ""}' > /tmp/meta.json
-
-# Offline, with a canned model reply:
-python tools/pr-review/run_review.py --diff-file /tmp/pr.diff --facts-md /tmp/facts.md \
-    --pr-meta-json /tmp/meta.json --model-response-file reply.json --out-md /tmp/review.md
-
-# Live, with the same variables as CI:
-PR_REVIEW_API_URL=... PR_REVIEW_API_KEY=... PR_REVIEW_MODEL=... \
-python tools/pr-review/run_review.py --diff-file /tmp/pr.diff --facts-md /tmp/facts.md \
-    --pr-meta-json /tmp/meta.json --out-md /tmp/review.md
+python tools/pr-review/preflight.py --base-ref origin/main --head-ref HEAD
 ```
 
 ## Changing the review
 
-Edit [pr_review_checklist.md](pr_review_checklist.md) to change what is checked.
-It is loaded at run time from the default branch. Edit
-[`prompt.md`](../tools/pr-review/prompt.md) to change the output contract. If you
-add or rename a section, update `SECTIONS` in `run_review.py` and its tests.
+- Edit [pr_review_checklist.md](pr_review_checklist.md) and
+  [`.github/copilot-instructions.md`](../.github/copilot-instructions.md) together.
+  `test_copilot_instructions.py` checks that the required sections match.
+- To change which facts are reported, edit `tools/pr-review/preflight.py`.
+
+## Measuring the review
+
+See [pr_ai_review_calibration.md](pr_ai_review_calibration.md) for how to record
+whether Copilot's comments were correct on real pull requests.
