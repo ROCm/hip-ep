@@ -52,24 +52,25 @@ int wrap_sparse_attention_indexer(
       !cos_cache || !sin_cache || (past_rows > 0 && !past_key) ||
       !selected_indices || !present_key ||
       (rotary_position_ids && !rotary_sections)) {
-    fprintf(stderr, "wrap_sparse_attention_indexer: null required argument\n");
+    fprintf(stderr,
+            "error: wrap_sparse_attention_indexer: null required argument\n");
     return -1;
   }
   if (pair_format && (mask || !past_sequence_length || !selected_counts)) {
-    fprintf(stderr, "wrap_sparse_attention_indexer: pair_format needs "
+    fprintf(stderr, "error: wrap_sparse_attention_indexer: pair_format needs "
                     "past_sequence_length and selected_counts and no mask\n");
     return -1;
   }
   if (past_batch != batch) {
     fprintf(stderr,
-            "wrap_sparse_attention_indexer: past_key batch %lld must be "
+            "error: wrap_sparse_attention_indexer: past_key batch %lld must be "
             "B=%lld\n",
             (long long)past_batch, (long long)batch);
     return -1;
   }
   void *stream = hipdnn_ep_state_get_stream(state);
   if (!stream) {
-    fprintf(stderr, "wrap_sparse_attention_indexer: null stream\n");
+    fprintf(stderr, "error: wrap_sparse_attention_indexer: null stream\n");
     return -1;
   }
 
@@ -77,14 +78,14 @@ int wrap_sparse_attention_indexer(
   if (past_sequence_length) {
     if (!hipdnn_ep_read_past_sequence_length(state, stream,
                                              past_sequence_length, &past_len)) {
-      fprintf(stderr, "wrap_sparse_attention_indexer: failed to read "
+      fprintf(stderr, "error: wrap_sparse_attention_indexer: failed to read "
                       "past_sequence_length\n");
       return -1;
     }
     if (past_len < 0 || past_len > past_rows ||
         past_len + seq_len > present_rows) {
       fprintf(stderr,
-              "wrap_sparse_attention_indexer: past_sequence_length %lld "
+              "error: wrap_sparse_attention_indexer: past_sequence_length %lld "
               "with S=%lld does not fit past_key (%lld rows) and "
               "present_key (%lld rows)\n",
               (long long)past_len, (long long)seq_len, (long long)past_rows,
@@ -93,14 +94,14 @@ int wrap_sparse_attention_indexer(
     }
   } else if (present_rows != past_rows + seq_len) {
     fprintf(stderr,
-            "wrap_sparse_attention_indexer: present_key has %lld rows, "
+            "error: wrap_sparse_attention_indexer: present_key has %lld rows, "
             "expected P+S=%lld\n",
             (long long)present_rows, (long long)(past_rows + seq_len));
     return -1;
   }
   if (mask && (mask_batch != batch || mask_len != past_len + seq_len)) {
     fprintf(stderr,
-            "wrap_sparse_attention_indexer: mask [%lld, %lld] must be "
+            "error: wrap_sparse_attention_indexer: mask [%lld, %lld] must be "
             "[B=%lld, P+S=%lld]\n",
             (long long)mask_batch, (long long)mask_len, (long long)batch,
             (long long)(past_len + seq_len));
@@ -109,7 +110,8 @@ int wrap_sparse_attention_indexer(
   if (sin_rows != rotary_rows ||
       (rotary_batched && (cos_batch != batch || sin_batch != batch))) {
     fprintf(stderr,
-            "wrap_sparse_attention_indexer: cos_cache (batch %lld, rows %lld) "
+            "error: wrap_sparse_attention_indexer: cos_cache (batch %lld, rows "
+            "%lld) "
             "and sin_cache (batch %lld, rows %lld) must match, with batch "
             "B=%lld when rank 3\n",
             (long long)cos_batch, (long long)rotary_rows, (long long)sin_batch,
@@ -119,7 +121,7 @@ int wrap_sparse_attention_indexer(
   if (rotary_position_ids &&
       (rotary_batched || id_batch != batch || id_sections < 1 || id_rows < 1)) {
     fprintf(stderr,
-            "wrap_sparse_attention_indexer: rotary_position_ids "
+            "error: wrap_sparse_attention_indexer: rotary_position_ids "
             "[%lld, %lld, %lld] must be [M >= 1, B=%lld, X >= 1] over rank 2 "
             "base tables\n",
             (long long)id_sections, (long long)id_batch, (long long)id_rows,
@@ -158,7 +160,7 @@ int wrap_sparse_attention_indexer(
   if (ws_bytes > 0) {
     if (hipdnn_ep_state_ensure_workspace(state, ws_bytes) != 0) {
       fprintf(stderr,
-              "wrap_sparse_attention_indexer: workspace of %zu bytes "
+              "error: wrap_sparse_attention_indexer: workspace of %zu bytes "
               "unavailable\n",
               ws_bytes);
       return -1;
@@ -177,10 +179,11 @@ int wrap_sparse_attention_indexer(
       static_cast<const uint8_t *>(rotary_sections), id_sections, id_rows,
       static_cast<int32_t *>(selected_counts), pair_format ? 1 : 0);
   if (rc != 0) {
-    fprintf(stderr,
-            "wrap_sparse_attention_indexer: hip_sparse_attention_indexer "
-            "failed (%d)\n",
-            rc);
+    fprintf(
+        stderr,
+        "error: wrap_sparse_attention_indexer: hip_sparse_attention_indexer "
+        "failed (%d)\n",
+        rc);
     return -1;
   }
   return 0;
