@@ -4352,7 +4352,7 @@ extern "C" int hip_matmul_nbits_dp4a_group_rows_supported(
 extern "C" int hip_matmul_nbits_dp4a_group_rows(
     void* stream_v, const void* A, int64_t M, int nseg, const void* const* B,
     const void* const* scales, const void* const* zp_u8, void* const* out,
-    const int64_t* N, int64_t K, int64_t block_size,
+    const int64_t* N, int64_t K, int64_t block_size, int quantize_a,
     void* a_qb_scratch, void* a_scale_scratch)
 {
     if (nseg < 1 || nseg > HIP_MATMUL_GROUP_MAX_SEGMENTS ||
@@ -4376,8 +4376,9 @@ extern "C" int hip_matmul_nbits_dp4a_group_rows(
     }
 
     (void)hipGetLastError();
-    launchDp4aQuantAct(stream, static_cast<const __half*>(A), a_qb, a_sc, M, K,
-                       block_size);
+    if (quantize_a)
+        launchDp4aQuantAct(stream, static_cast<const __half*>(A), a_qb, a_sc,
+                           M, K, block_size);
     launchDp4aGroupRows(stream, a_qb, a_sc, g, static_cast<int>(M), K,
                         block_size);
     return hipGetLastError();

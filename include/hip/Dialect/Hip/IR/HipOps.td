@@ -1931,9 +1931,10 @@ def Hip_HyperConnectionUpPreMixOp : Hip_DpsOp_AutoReify<
     with each step rounding as the op it replaces. The attributes are those
     of the three ops. fp16 only.
 
-    `silu_out` and `gate` are the destinations of the two intermediates. A
-    single row with symmetric int4 weights runs as one kernel and leaves them
-    unwritten; other shapes run the three ops in turn through them.
+    `silu_out` and `gate` are the destinations of the two intermediates. Up
+    to 4 rows (decode or a speculative verify call) with symmetric int4
+    weights run as one kernel and leave them unwritten; other shapes run the
+    three ops in turn through them.
 
     Optional quantized copy of `output` (0 or 2 buffers in `quant_outputs`),
     with the layout and contract of hip.hyper_connection_pre_mix's.

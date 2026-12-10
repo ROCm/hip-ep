@@ -637,49 +637,69 @@ constexpr int kUpPreMixMaxBranches = 16;
 constexpr int kUpPreMixMaxItems = 2048;
 constexpr int kUpPreMixItemsPerThread = 4;
 constexpr int kUpPreMixMaxThreads = kUpPreMixMaxItems / kUpPreMixItemsPerThread;
+// A decode row or the rows of a speculative verify call.
+constexpr int kUpPreMixMaxRows = 4;
 
 // ScaledSiLU -> int4 MatMulNBits (K <= 512) -> HyperConnectionPreMix with a
-// feature gate, for one fp16 row. Block b owns hidden [32b, 32b + 32) of every
+// feature gate, for R fp16 rows. Block b owns hidden [32b, 32b + 32) of every
 // branch: the 32 * branches GEMV columns c * hidden + h that its pre-mix
 // outputs read, so the gate never leaves the block. The GEMV is
-// matmul_nbits_gemv_m1_smallk_kernel's: a work item (column, chunk) reads one
-// 16-byte chunk of 32 weights, and a column's chunk partials are summed in
-// chunk order. Each intermediate is rounded to fp16 where the unfused ops
-// store it, so the results match hip_swish, hip_matmul_nbits_m1_smallk and
-// hip_hyper_connection_pre_mix(_quant) bit for bit.
-__global__ __launch_bounds__(kUpPreMixMaxThreads) void hip_hc_up_pre_mix_m1_kernel(
+// matmul_nbits_gemv_m1_smallk_kernel's, applied to each row with the weights
+// read once: a work item (column, chunk) reads one 16-byte chunk of 32
+// weights, and a column's chunk partials are summed in chunk order. Each
+// intermediate is rounded to fp16 where the unfused ops store it, so every
+// row matches hip_swish, hip_matmul_nbits_m1_smallk and
+// hip_hyper_connection_pre_mix(_quant) run on that row alone, bit for bit.
+// Dynamic LDS: R * branches * (K + 64) floats, the chunk partials, gates and
+// streams of every row.
+template <int R>
+__global__ __launch_bounds__(kUpPreMixMaxThreads) void hip_hc_up_pre_mix_kernel(
     const __half *__restrict__ x, const uint8_t *__restrict__ weights,
     const __half *__restrict__ scales, const __half *__restrict__ bias,
     const __half *__restrict__ streams, __half *__restrict__ output,
     int8_t *__restrict__ a_quant, float *__restrict__ a_scale, int K,
     int branches, int hidden, int bs_shift, float silu_alpha,
     float silu_scale, int gate_sigmoid, float reduction_scale) {
-  __shared__ __align__(16) __half s_a[kUpPreMixMaxK];
-  __shared__ float s_part[kUpPreMixMaxItems];
-  __shared__ float s_gate[32 * kUpPreMixMaxBranches];
-  __shared__ float s_streams[32 * kUpPreMixMaxBranches];
+  constexpr int IPT = kUpPreMixItemsPerThread;
+  // A chunk's 32 activations, 17 words apart: the chunks a wave reads at once
+  // fall in different LDS banks.
+  constexpr int kChunk = 34;
+  constexpr int kRow = kUpPreMixMaxK / 32 * kChunk;
+  __shared__ __align__(16) __half s_a[R * kRow];
   __shared__ float s_bias[32 * kUpPreMixMaxBranches];
+  __shared__ float s_asum[R * (kUpPreMixMaxK / 32)];
+  extern __shared__ float s_dyn[];
 
   const int tid = threadIdx.x;
   const int threads = blockDim.x;
   const int ch = K >> 5;
   const int cols = branches * 32;
   const int items = cols * ch;
+  float *s_part = s_dyn;
+  float *s_gate = s_part + R * items;
+  float *s_streams = s_gate + R * cols;
   const int k_blocks = (K + (1 << bs_shift) - 1) >> bs_shift;
   const int h0 = blockIdx.x * 32;
+  const int64_t n_cols = static_cast<int64_t>(branches) * hidden;
 
   // The launch gives each thread at most one activation and one pre-mix
-  // column.
-  const __half xv = tid < K ? x[tid] : __half(0.f);
-
-  uint4 b[kUpPreMixItemsPerThread];
-  float sv[kUpPreMixItemsPerThread];
+  // column per row.
+  __half xv[R];
 #pragma unroll
-  for (int it = 0; it < kUpPreMixItemsPerThread; ++it) {
-    const int item = tid + it * threads;
+  for (int r = 0; r < R; ++r)
+    xv[r] = tid < K ? x[static_cast<int64_t>(r) * K + tid] : __half(0.f);
+
+  // Thread t < per owns items t + per * i, i < IPT. per is a multiple of ch,
+  // so they share chunk t % ch and its activations are read from LDS once.
+  const int per = items / IPT;
+  uint4 b[IPT];
+  float sv[IPT];
+#pragma unroll
+  for (int it = 0; it < IPT; ++it) {
+    const int item = tid + it * per;
     b[it] = make_uint4(0u, 0u, 0u, 0u);
     sv[it] = 0.f;
-    if (item < items) {
+    if (tid < per) {
       const int col = item / ch;
       const int c = item - col * ch;
       const int64_t n = static_cast<int64_t>(col >> 5) * hidden + h0 + (col & 31);
@@ -688,10 +708,15 @@ __global__ __launch_bounds__(kUpPreMixMaxThreads) void hip_hc_up_pre_mix_m1_kern
     }
   }
 
-  float stream_v = 0.f, bias_v = 0.f;
+  float stream_v[R], bias_v = 0.f;
+#pragma unroll
+  for (int r = 0; r < R; ++r)
+    stream_v[r] = 0.f;
   if (tid < cols) {
     const int64_t n = static_cast<int64_t>(tid >> 5) * hidden + h0 + (tid & 31);
-    stream_v = hc_load(streams + n);
+#pragma unroll
+    for (int r = 0; r < R; ++r)
+      stream_v[r] = hc_load(streams + r * n_cols + n);
     if (bias)
       bias_v = __half2float(bias[n]);
   }
@@ -700,109 +725,173 @@ __global__ __launch_bounds__(kUpPreMixMaxThreads) void hip_hc_up_pre_mix_m1_kern
   if (tid < K) {
     const float s = __half2float(__float2half(silu_scale));
     const float alpha = __half2float(__float2half(silu_alpha));
-    const float z = __half2float(__float2half(s * __half2float(xv)));
-    const float scaled = __half2float(__float2half(alpha * z));
-    float sig = 1.f / (1.f + expf(-scaled));
-    sig = __half2float(__float2half(sig));
-    s_a[tid] = __float2half(z * sig);
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+      const float z = __half2float(__float2half(s * __half2float(xv[r])));
+      const float scaled = __half2float(__float2half(alpha * z));
+      float sig = 1.f / (1.f + expf(-scaled));
+      sig = __half2float(__float2half(sig));
+      s_a[r * kRow + (tid >> 5) * kChunk + (tid & 31)] = __float2half(z * sig);
+    }
   }
   // Only LDS is shared between the threads: __syncthreads() would also wait
   // for every weight read before the first chunk could be summed.
   HIPDNN_LDS_BARRIER();
 
+  // A chunk's activation sum does not depend on the column: one per (row,
+  // chunk), added in the order the GEMV kernel adds it.
+  if (tid < R * ch) {
+    const __half2 *a2 = reinterpret_cast<const __half2 *>(
+        s_a + (tid / ch) * kRow + (tid % ch) * kChunk);
+    float asum = 0.0f;
 #pragma unroll
-  for (int it = 0; it < kUpPreMixItemsPerThread; ++it) {
-    const int item = tid + it * threads;
-    if (item >= items)
-      continue;
-    const int c = item % ch;
-    // Byte j of the chunk holds weights 2j (low nibble) and 2j + 1 (high).
-    const unsigned w[4] = {b[it].x, b[it].y, b[it].z, b[it].w};
-    const __half2 *a2 = reinterpret_cast<const __half2 *>(s_a + c * 32);
-    float acc = 0.0f, asum = 0.0f;
-#pragma unroll
-    for (int j = 0; j < 4; j++) {
-#pragma unroll
-      for (int h = 0; h < 4; h++) {
-        const unsigned byte = (w[j] >> (8 * h)) & 0xFFu;
-        const float2 av = __half22float2(a2[j * 4 + h]);
-        acc += av.x * static_cast<float>(byte & 0xFu) +
-               av.y * static_cast<float>(byte >> 4);
-        asum += av.x + av.y;
-      }
+    for (int j = 0; j < 16; j++) {
+      const float2 av = __half22float2(a2[j]);
+      asum += av.x + av.y;
     }
-    s_part[item] = sv[it] * (acc - 8.0f * asum);
+    s_asum[tid] = asum;
+  }
+  HIPDNN_LDS_BARRIER();
+
+  if (tid < per) {
+    const int c = tid % ch;
+    __half2 a[R][16];
+    float asum[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+      const __half2 *a2 =
+          reinterpret_cast<const __half2 *>(s_a + r * kRow + c * kChunk);
+#pragma unroll
+      for (int j = 0; j < 16; j++)
+        a[r][j] = a2[j];
+      asum[r] = s_asum[r * ch + c];
+    }
+#pragma unroll
+    for (int it = 0; it < IPT; ++it) {
+      // Byte j of the chunk holds weights 2j (low nibble) and 2j + 1 (high).
+      const unsigned w[4] = {b[it].x, b[it].y, b[it].z, b[it].w};
+      float acc[R];
+#pragma unroll
+      for (int r = 0; r < R; ++r)
+        acc[r] = 0.0f;
+#pragma unroll
+      for (int j = 0; j < 4; j++) {
+#pragma unroll
+        for (int h = 0; h < 4; h++) {
+          const unsigned byte = (w[j] >> (8 * h)) & 0xFFu;
+          const float lo = static_cast<float>(byte & 0xFu);
+          const float hi = static_cast<float>(byte >> 4);
+#pragma unroll
+          for (int r = 0; r < R; ++r) {
+            const float2 av = __half22float2(a[r][j * 4 + h]);
+            acc[r] += av.x * lo + av.y * hi;
+          }
+        }
+      }
+#pragma unroll
+      for (int r = 0; r < R; ++r)
+        s_part[r * items + tid + it * per] =
+            sv[it] * (acc[r] - 8.0f * asum[r]);
+    }
   }
   if (tid < cols) {
-    s_streams[tid] = stream_v;
+#pragma unroll
+    for (int r = 0; r < R; ++r)
+      s_streams[r * cols + tid] = stream_v[r];
     s_bias[tid] = bias_v;
   }
   HIPDNN_LDS_BARRIER();
 
-  for (int col = tid; col < cols; col += threads) {
+  for (int rc = tid; rc < R * cols; rc += threads) {
+    const int r = rc / cols;
+    const int col = rc - r * cols;
+    const float *part = s_part + r * items + col * ch;
     float g = s_bias[col];
     for (int j = 0; j < ch; j++)
-      g += s_part[col * ch + j];
-    s_gate[col] = hc_round<__half>(g);
+      g += part[j];
+    s_gate[rc] = hc_round<__half>(g);
   }
   HIPDNN_LDS_BARRIER();
 
-  if (tid < 32) {
-    const int64_t h = h0 + tid;
+  // 32 aligned lanes per row, as hc_quant32 needs.
+  if (tid < R * 32) {
+    const int r = tid >> 5;
+    const int lane = tid & 31;
+    const int64_t i = static_cast<int64_t>(r) * hidden + h0 + lane;
     float sum = 0.f;
     for (int c = 0; c < branches; ++c) {
-      float g = s_gate[c * 32 + tid];
+      float g = s_gate[r * cols + c * 32 + lane];
       if (gate_sigmoid)
         g = hc_sigmoid<__half>(g);
-      sum += s_streams[c * 32 + tid] * g;
+      sum += s_streams[r * cols + c * 32 + lane] * g;
     }
-    hc_store(output + h, sum * reduction_scale);
+    hc_store(output + i, sum * reduction_scale);
     if (a_quant)
-      hc_quant32(hc_round<__half>(sum * reduction_scale), h, a_quant, a_scale);
+      hc_quant32(hc_round<__half>(sum * reduction_scale), i, a_quant, a_scale);
   }
 }
 
 } // namespace
 
-extern "C" int hip_hyper_connection_up_pre_mix_m1(
+extern "C" int hip_hyper_connection_up_pre_mix(
     void *stream, const void *x, const void *weights, const void *scales,
     const void *bias, const void *streams, void *output, void *a_quant,
-    void *a_scale, int64_t K, int64_t branches, int64_t hidden,
+    void *a_scale, int64_t rows, int64_t K, int64_t branches, int64_t hidden,
     int64_t block_size, double silu_alpha, double silu_scale,
     int gate_sigmoid, float reduction_scale) {
   if (!x || !weights || !scales || !streams || !output ||
       (a_quant == nullptr) != (a_scale == nullptr))
     return static_cast<int>(hipErrorInvalidValue);
-  if (K < 32 || K % 32 != 0 || K > kUpPreMixMaxK || branches < 1 ||
-      branches > kUpPreMixMaxBranches || hidden < 32 || hidden % 32 != 0 ||
+  if (rows < 1 || rows > kUpPreMixMaxRows || K < 32 || K % 32 != 0 ||
+      K > kUpPreMixMaxK || branches < 1 || branches > kUpPreMixMaxBranches ||
+      hidden < 32 || hidden % 32 != 0 ||
       branches * (K / 32) * 32 > kUpPreMixMaxItems || block_size < 32 ||
       (block_size & (block_size - 1)))
     return static_cast<int>(hipErrorInvalidValue);
   const int items = static_cast<int>(branches * K);
   const int cols = static_cast<int>(branches * 32);
-  const int per_items =
-      (items + kUpPreMixItemsPerThread - 1) / kUpPreMixItemsPerThread;
-  const int threads =
-      (std::max({per_items, static_cast<int>(K), cols}) + 31) / 32 * 32;
+  const int per_items = items / kUpPreMixItemsPerThread;
+  const int threads = (std::max({per_items, static_cast<int>(K), cols,
+                                 static_cast<int>(rows * 32)}) +
+                       31) /
+                      32 * 32;
+  const size_t lds =
+      static_cast<size_t>(rows) * (items + 2 * cols) * sizeof(float);
   hipStream_t hip_stream = static_cast<hipStream_t>(stream);
+  auto go = [&](auto kernel) {
+    hipLaunchKernelGGL(
+        kernel, dim3(static_cast<unsigned>(hidden / 32)),
+        dim3(static_cast<unsigned>(threads)), lds, hip_stream,
+        static_cast<const __half *>(x), static_cast<const uint8_t *>(weights),
+        static_cast<const __half *>(scales), static_cast<const __half *>(bias),
+        static_cast<const __half *>(streams), static_cast<__half *>(output),
+        static_cast<int8_t *>(a_quant), static_cast<float *>(a_scale),
+        static_cast<int>(K), static_cast<int>(branches),
+        static_cast<int>(hidden),
+        __builtin_ctzll(static_cast<unsigned long long>(block_size)),
+        static_cast<float>(silu_alpha), static_cast<float>(silu_scale),
+        gate_sigmoid, reduction_scale);
+  };
   (void)hipGetLastError();
-  hipLaunchKernelGGL(
-      hip_hc_up_pre_mix_m1_kernel, dim3(static_cast<unsigned>(hidden / 32)),
-      dim3(static_cast<unsigned>(threads)), 0, hip_stream,
-      static_cast<const __half *>(x), static_cast<const uint8_t *>(weights),
-      static_cast<const __half *>(scales), static_cast<const __half *>(bias),
-      static_cast<const __half *>(streams), static_cast<__half *>(output),
-      static_cast<int8_t *>(a_quant), static_cast<float *>(a_scale),
-      static_cast<int>(K), static_cast<int>(branches),
-      static_cast<int>(hidden),
-      __builtin_ctzll(static_cast<unsigned long long>(block_size)),
-      static_cast<float>(silu_alpha), static_cast<float>(silu_scale),
-      gate_sigmoid, reduction_scale);
+  switch (rows) {
+  case 1:
+    go(hip_hc_up_pre_mix_kernel<1>);
+    break;
+  case 2:
+    go(hip_hc_up_pre_mix_kernel<2>);
+    break;
+  case 3:
+    go(hip_hc_up_pre_mix_kernel<3>);
+    break;
+  default:
+    go(hip_hc_up_pre_mix_kernel<4>);
+    break;
+  }
   hipError_t err = hipGetLastError();
   if (err != hipSuccess) {
     fprintf(stderr,
-            "[custom_kernels] hip_hyper_connection_up_pre_mix_m1 launch "
-            "failed: %s\n",
+            "[custom_kernels] hip_hyper_connection_up_pre_mix launch failed: "
+            "%s\n",
             hipGetErrorString(err));
   }
   return static_cast<int>(err);

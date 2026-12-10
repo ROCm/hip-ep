@@ -13,9 +13,9 @@
 // At decode each step is a launch of its own, and the swish and pre-mix
 // kernels do almost no work. This pattern replaces the chain with
 // hip.hyper_connection_up_pre_mix, which the runtime serves with one kernel
-// for a single row.
+// for a decode row and the few rows of a speculative verify call.
 //
-// It fires only when that kernel can serve the decode row: fp16, symmetric
+// It fires only when that kernel can serve those rows: fp16, symmetric
 // int4 weights with fp16 scales, no g_idx, K % 32 == 0, K <= 512,
 // hidden % 32 == 0, at most 16 branches and branches * K <= 2048. The swish
 // and the matmul must have no other users than tensor.dim ops, which are
