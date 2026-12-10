@@ -10,8 +10,20 @@ arguments; see `docs/design/winograd-conv.md`.
 - Commit: `013f7fe7c` ("Prevent FP16 GroupNorm overflow with float intermediates (#5474)")
 - License: MIT, see `LICENSE` in this directory.
 
-The files are byte-identical to upstream except for three local patches in
+The files are byte-identical to upstream except for four local patches in
 `include/migraphx/kernels/winograd_conv.hpp`.
+
+`patches/0004-winograd-grid-2d-row-masks.patch`:
+
+- `MIGRAPHX_WINOGRAD_GRID_2D` (default 0, the upstream 1-D grid): 1 takes the
+  K block from the x work-group id and the tile group from y (continued in z
+  past 65535: y + 65535 * z), so the kernel does not divide its work-group id
+  by the K block count. The caller launches the matching grid.
+- The NCHW stride-1 input path loads each 4-half row as before and applies
+  the W bounds with two 32-bit AND masks (computed once per lane) instead of
+  a select per half. Same values (+0 for a column outside W); with runtime
+  shapes it saves about 150 instructions per channel block and the register
+  spills of the fold-at-end configurations.
 
 `patches/0003-winograd-shape-class.patch`: two template parameters of
 `winograd_conv_f23_wmma`, both false by default (the upstream kernel):

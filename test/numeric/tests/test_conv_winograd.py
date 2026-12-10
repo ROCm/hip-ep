@@ -458,8 +458,8 @@ class TestConvWinogradSpecialized:
 
 def _make_class_model(c, k, h, w, activation, seed=13):
     """Relu -> fp16 Conv 3x3 + bias (+ activation): a pooled input and a shape
-    in the class of the shape-class instances when C, K are multiples of 16
-    and H, W even."""
+    in the class of the shape-class instances when K is a multiple of 16 and
+    H, W even."""
     rng = np.random.default_rng(seed)
     scale = 1.0 / np.sqrt(9.0 * c)
     nodes = [
@@ -493,16 +493,18 @@ def _make_class_model(c, k, h, w, activation, seed=13):
 
 
 class TestConvWinogradShapeClass:
-    """A conv in the shape class (bias, even H and W, C and K multiples of 16)
-    runs the shape-class instance of its configuration, whose output is
+    """A conv in the shape class (bias, even H and W, K a multiple of 16)
+    runs the shape-class instance of its configuration (with the C16 flag for
+    C a multiple of 16, without it for another C), whose output is
     bit-identical to the general instance (HIPDNN_EP_WINOGRAD_CLASS=0)."""
 
     @pytest.mark.parametrize("config", _CLASS_INSTANCES)
     @pytest.mark.parametrize("activation", ["none", "relu", "leaky_relu"])
+    @pytest.mark.parametrize("c", [32, 24])
     def test_class_instance(
-        self, model_runner, monkeypatch, tmp_path, config, activation
+        self, model_runner, monkeypatch, tmp_path, config, activation, c
     ):
-        c, k, h, w = 32, 48, 20, 24
+        k, h, w = 48, 20, 24
         model = _make_class_model(c, k, h, w, activation)
         x = np.random.default_rng(97).uniform(-1.0, 1.0, [1, c, h, w])
         x = x.astype(np.float16)

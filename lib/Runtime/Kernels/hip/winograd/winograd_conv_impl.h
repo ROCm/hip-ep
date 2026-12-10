@@ -45,6 +45,9 @@
 // hipdnn::abi::kWinogradInputGuardBytes, which the compiler and the pool
 // slack use.
 #define MIGRAPHX_WINOGRAD_X_GUARD_BYTES 16
+// A 2-D launch grid, (K blocks, tile groups) (hip_winograd_grid): the
+// work-group ids replace the kernel's division by the K block count.
+#define MIGRAPHX_WINOGRAD_GRID_2D 1
 // Every gfx11 target takes the template's gfx11 WMMA operand path (gfx11
 // generic code runs on gfx1100-gfx1153); the other path is gfx12's. Device
 // pass only: the host pass parses the device functions but never runs them.
@@ -146,10 +149,12 @@ struct winograd_cls_post {
 
 // MIGRAPHX_GLOBAL fixes the work-group size at MIGRAPHX_NLOCAL, as MIGraphX
 // builds the kernel; the register allocation depends on it. CLS is the
-// shape-class instance: an even H and W, K a multiple of 16 * KW, C a multiple
-// of 16 and a bias (hip_winograd_shape_class), so the template's bounds tests
-// and the epilogue's branches fold away.
-template <index_int NW, index_int KW, index_int SK, bool FE, bool FT, bool CLS>
+// shape-class instance: an even H and W, K a multiple of 16 * KW and a bias
+// (hip_winograd_shape_class), so the template's output bounds tests and the
+// epilogue's branches fold away; with C16 (C a multiple of 16) also the
+// channel test of the input load.
+template <index_int NW, index_int KW, index_int SK, bool FE, bool FT, bool CLS,
+          bool C16>
 MIGRAPHX_GLOBAL void hip_winograd_f23_conv_kernel(half *__restrict__ px, half *__restrict__ pu,
                                  const half *__restrict__ pb,
                                  half *__restrict__ py, index_int n,
@@ -170,9 +175,10 @@ MIGRAPHX_GLOBAL void hip_winograd_f23_conv_kernel(half *__restrict__ px, half *_
            array<index_int, 4>{k * h * w, h * w, w, 1}}};
   if constexpr (CLS) {
     (void)act;
-    winograd_conv_f23_wmma<NW, 16, KW, SK, FE, FT, false, float, true, true>(
+    winograd_conv_f23_wmma<NW, 16, KW, SK, FE, FT, false, float, true, C16>(
         winograd_cls_post{alpha}, y, x, u, winograd_cls_bias<half>{pb});
   } else {
+    static_assert(!C16, "C16 is a shape-class flag");
     winograd_conv_f23_wmma<NW, 16, KW, SK, FE, FT, false, float>(
         winograd_rt_post{alpha, act, pb != nullptr}, y, x, u,
         winograd_rt_bias<half>{pb});
@@ -210,15 +216,23 @@ MIGRAPHX_GLOBAL void hip_winograd_f23_conv_spec_kernel(
 
 } // namespace migraphx
 
-// The launch grid of a configuration: K blocks of 16 * KW output channels
-// times groups of 16 * NW / SK output tiles.
+// The launch grid of a configuration (MIGRAPHX_WINOGRAD_GRID_2D): x = K
+// blocks of 16 * KW output channels, y = groups of 16 * NW / SK output tiles,
+// continued in z past 65535 groups. False when it is empty or too large.
 template <unsigned NW, unsigned KW, unsigned SK>
-static uint64_t hip_winograd_grid(const HipWinogradArgs &a) {
+static bool hip_winograd_grid(const HipWinogradArgs &a, dim3 &grid) {
   const uint64_t groupTiles = 16 * (NW / SK);
   const uint64_t tiles = static_cast<uint64_t>(a.n) * ((a.h + 1) / 2) *
                          ((a.w + 1) / 2);
-  return ((a.k + 16 * KW - 1) / (16 * KW)) *
-         ((tiles + groupTiles - 1) / groupTiles);
+  const uint64_t kBlocks = (a.k + 16 * KW - 1) / (16 * KW);
+  const uint64_t tBlocks = (tiles + groupTiles - 1) / groupTiles;
+  constexpr uint64_t kMaxY = 65535;
+  if (kBlocks == 0 || tBlocks == 0 || kBlocks * tBlocks > 0x7fffffffu)
+    return false;
+  grid = dim3(static_cast<unsigned>(kBlocks),
+              static_cast<unsigned>(tBlocks < kMaxY ? tBlocks : kMaxY),
+              static_cast<unsigned>((tBlocks + kMaxY - 1) / kMaxY));
+  return true;
 }
 
 // The alpha of the branch-free epilogue: 1 (identity) without an activation.
@@ -234,14 +248,14 @@ static int hip_winograd_launch_spec(const HipWinogradArgs &a) {
   static_assert(NW * 32 == MIGRAPHX_NLOCAL, "instance waves != TU block size");
   if (a.n != N || a.c != C || a.h != H || a.w != W || a.k != K || !a.bias)
     return -2;
-  const uint64_t grid = hip_winograd_grid<NW, KW, SK>(a);
-  if (grid == 0 || grid > 0x7fffffffu)
+  dim3 grid;
+  if (!hip_winograd_grid<NW, KW, SK>(a, grid))
     return -3;
   (void)hipGetLastError();
   hipLaunchKernelGGL(
       (migraphx::hip_winograd_f23_conv_spec_kernel<NW, KW, SK, FE, FT, N, C, H,
                                                    W, K>),
-      dim3(static_cast<unsigned>(grid)), dim3(NW * 32), 0,
+      grid, dim3(NW * 32), 0,
       static_cast<hipStream_t>(a.stream),
       static_cast<migraphx::half *>(const_cast<void *>(a.x)),
       static_cast<migraphx::half *>(const_cast<void *>(a.store)),
@@ -251,18 +265,19 @@ static int hip_winograd_launch_spec(const HipWinogradArgs &a) {
 }
 
 // Launches one instance; NW must equal this TU's MIGRAPHX_NLOCAL / 32. With
-// CLS the caller has checked hip_winograd_shape_class.
+// CLS the caller has checked hip_winograd_shape_class, with C16 also
+// C % 16 == 0.
 template <unsigned NW, unsigned KW, unsigned SK, bool FE, bool FT,
-          bool CLS = false>
+          bool CLS = false, bool C16 = false>
 static int hip_winograd_launch_instance(const HipWinogradArgs &a) {
   static_assert(NW * 32 == MIGRAPHX_NLOCAL, "instance waves != TU block size");
-  const uint64_t grid = hip_winograd_grid<NW, KW, SK>(a);
-  if (grid == 0 || grid > 0x7fffffffu)
+  dim3 grid;
+  if (!hip_winograd_grid<NW, KW, SK>(a, grid))
     return -3;
   (void)hipGetLastError();
   hipLaunchKernelGGL(
-      (migraphx::hip_winograd_f23_conv_kernel<NW, KW, SK, FE, FT, CLS>),
-      dim3(static_cast<unsigned>(grid)), dim3(NW * 32), 0,
+      (migraphx::hip_winograd_f23_conv_kernel<NW, KW, SK, FE, FT, CLS, C16>),
+      grid, dim3(NW * 32), 0,
       static_cast<hipStream_t>(a.stream),
       static_cast<migraphx::half *>(const_cast<void *>(a.x)),
       static_cast<migraphx::half *>(const_cast<void *>(a.store)),

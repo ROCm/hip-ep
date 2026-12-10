@@ -50,15 +50,28 @@ and epilogue (110 conv shapes, gfx1151 and gfx1150).
 
 So each configuration that wins somewhere (`4,1,1,1,0`, `8,1,1,0,1`,
 `8,1,1,1,0`) also has a shape-class instance, taken when the conv has a bias,
-an even H and W, K a multiple of 16 * `out_blocks` and C a multiple of 16
-(87% of the eligible conv work of a set of fp16 image models): the vendored
-template's `FULL_TILES` and `C16` parameters (patch 0003) drop the bounds
-tests, and the epilogue is branch-free, `max(s + b, (s + b) * alpha)` with
+an even H and W and K a multiple of 16 * `out_blocks` (93% of the eligible
+conv work of a set of fp16 image models): the vendored template's
+`FULL_TILES` parameter (patch 0003) drops the output bounds tests, and the
+epilogue is branch-free, `max(s + b, (s + b) * alpha)` with
 alpha 1 without an activation (exact: `max(s, s)` is `s`) and 0 for ReLU. A
 conv without a bias keeps the general instance, since a zero bias would turn
 -0 into +0. The output is bit-identical to the general instance. The op's
 `shape_class` attribute allows it; `hip_winograd_f23_conv_f16` checks the
-shape. `4,3,1,0,1` has no shape-class instance (it spills more with one).
+shape. Each shape-class instance comes in two variants: with the template's
+`C16` parameter for C a multiple of 16 (87% of the work), which also drops
+the channel test of the input load, and without it for any other C (such as
+216 or 24); `8,1,1,1,0` has only the `C16` variant, other C runs its general
+instance. `4,3,1,0,1` has no shape-class instance (it spills more with one).
+
+Patch 0004 removes two costs of runtime shapes that the per-shape build does
+not have: the kernel library launches a 2-D grid (K blocks, tile groups), so
+the work-group ids replace a division by the K block count
+(`MIGRAPHX_WINOGRAD_GRID_2D`), and the W bounds of the input rows are applied
+as two AND masks over each 4-half row load instead of a select per half. The
+loaded values are the same (+0 for a column outside W). This removes about
+150 of the 830 instructions of the channel loop of `4,1,1,1,0` and every
+register spill of `4,1,1,1,0` and `8,1,1,1,0` (gfx1151).
 
 The hot shapes of an arch's table can also get instances compiled for exactly
 that shape (see "Shape-specialized instances"). The template's gfx11 WMMA path was keyed on
@@ -201,7 +214,7 @@ The op's `specialized` attribute reaches `hip_winograd_f23_conv_f16`, which
 launches the instance with that exact shape and configuration. A library
 without one (another slice, another build) runs the runtime-shape instance of
 the configuration, or the default instance that reads the same filter store
-(4,1,1,1,0 for `T`, 4,3,1,0,1 for the raw filter). `HIPDNN_EP_WINOGRAD_SPEC=0`
+(4,1,1,1,0 for `T`, 8,1,1,0,1 for the raw filter). `HIPDNN_EP_WINOGRAD_SPEC=0`
 ignores `SPEC` (exact rows then use `USE` and `CFG`), to measure the
 specialized instances against the runtime-shape ones.
 
