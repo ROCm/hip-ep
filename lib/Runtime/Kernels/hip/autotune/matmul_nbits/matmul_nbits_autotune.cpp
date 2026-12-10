@@ -153,8 +153,9 @@ std::string currentGpuArch() {
   int device = 0;
   hipDeviceProp_t props;
   if (hipGetDevice(&device) != hipSuccess ||
-      hipGetDeviceProperties(&props, device) != hipSuccess)
+      hipGetDeviceProperties(&props, device) != hipSuccess) {
     return std::string();
+  }
   std::string arch(props.gcnArchName);
   // gcnArchName carries feature suffixes like "gfx1151:xnack-"; the table is
   // stamped with the bare arch.

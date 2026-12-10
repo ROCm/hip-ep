@@ -76,32 +76,37 @@ const std::vector<HipDeviceCandidate> &candidates() {
   return result;
 }
 
+int autoDevice() {
+  static const int device = pickHipDevice(candidates(), {}, {});
+  return device;
+}
+
 std::mutex g_mutex;
 std::optional<int> g_locked;
+// Buffers allocated before the device is fixed stay on autoDevice(); fixing a
+// different device afterwards only logs a warning.
 bool g_auto_used = false;
 
 } // namespace
 
 int selectHipDevice(const uint64_t *luids, size_t luid_count,
                     const int *ordinals, size_t ordinal_count) {
-  const std::vector<uint64_t> luid_list(luids, luids + luid_count);
-  const std::vector<int> ordinal_list(ordinals, ordinals + ordinal_count);
   std::lock_guard<std::mutex> lock(g_mutex);
-  const int auto_device = pickHipDevice(candidates(), {}, {});
-
-  if (luid_list.empty() && ordinal_list.empty()) {
+  if (luid_count == 0 && ordinal_count == 0) {
     if (g_locked) {
       return *g_locked;
     }
     g_auto_used = true;
-    return auto_device;
+    return autoDevice();
   }
 
+  const std::vector<uint64_t> luid_list(luids, luids + luid_count);
+  const std::vector<int> ordinal_list(ordinals, ordinals + ordinal_count);
   if (!g_locked) {
     g_locked = pickHipDevice(candidates(), luid_list, ordinal_list);
-    if (g_auto_used && *g_locked != auto_device) {
+    if (g_auto_used && *g_locked != autoDevice()) {
       LOG(WARNING) << "HIP device " << *g_locked << " selected, but HIP device "
-                   << auto_device << " was already used before the selection";
+                   << autoDevice() << " was already used before the selection";
     }
     if (hipdnn_ep::env_enabled("HIPDNN_EP_DEBUG")) {
       LOG(INFO) << "HIP device " << *g_locked << " selected from "
