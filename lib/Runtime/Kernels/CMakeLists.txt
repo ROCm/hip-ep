@@ -117,12 +117,26 @@ set(_kernel_sources
     hip/gather_block_quantized_kernel.hip
     hip/qdq_kernel.hip
     hip/softmax_kernel.hip
+    hip/winograd_weight_kernel.hip
+    # Winograd F(2x2, 3x3) conv instances (third_party/migraphx template).
+    hip/winograd/winograd_conv_kernel.hip
+    hip/winograd/winograd_conv_nw2.hip
+    hip/winograd/winograd_conv_nw4.hip
+    hip/winograd/winograd_conv_nw8.hip
     hip/scaled_masked_softmax_kernel.hip
     hip/nonzero_kernel.hip
     hip/strided_copy_kernel.hip
     hip/concat_kernel.hip
     hip/tensor_scatter_kernel.hip
 )
+# The Winograd instances build at -O3, as MIGraphX and the measurements behind
+# the instance list do; their register allocation sits at the 256-VGPR limit.
+# The MIGraphX headers need C++17 (hipcc defaults to C++14 here).
+set_source_files_properties(
+    hip/winograd/winograd_conv_nw2.hip
+    hip/winograd/winograd_conv_nw4.hip
+    hip/winograd/winograd_conv_nw8.hip
+    PROPERTIES COMPILE_OPTIONS "-O3;-std=c++17")
 # The kernels of llama.cpp's ggml path, built with it (HIPDNN_EP_BUILD_GGML).
 set(_ggml_kernel_sources
     hip/kquant/kquant_matmul_kernel.hip
@@ -284,6 +298,20 @@ foreach(_arch IN LISTS HIP_ARCHITECTURES)
             -DHIP_EP_RING_DEVICE_ENABLED=${_ring_device_enabled})
     endif()
     set(_compile_options ${_ring_compile_options})
+    # The Winograd conv template has WMMA code for gfx11 and gfx12 only; other
+    # slices build hip_winograd_f23_conv_f16 without instances (it returns -2),
+    # and the compiler never emits Winograd for them.
+    set(_winograd_device_enabled 0)
+    set(_winograd_device_gfx11 0)
+    if(_arch MATCHES "^gfx11-generic$|^gfx110[0-3]$|^gfx115[0-3]$")
+        set(_winograd_device_enabled 1)
+        set(_winograd_device_gfx11 1)
+    elseif(_arch MATCHES "^gfx12-generic$|^gfx120[01]$")
+        set(_winograd_device_enabled 1)
+    endif()
+    list(APPEND _compile_options
+        -DHIP_WINOGRAD_DEVICE_ENABLED=${_winograd_device_enabled}
+        -DHIP_WINOGRAD_DEVICE_GFX11=${_winograd_device_gfx11})
     if(HIPDNN_EP_BUILD_GGML)
         # MMQ runs on gfx1151 only, from either slice a gfx1151 loads: its own
         # or the gfx11-generic release one. kquant_mmq_device.h generates the
@@ -308,6 +336,8 @@ foreach(_arch IN LISTS HIP_ARCHITECTURES)
             ${CMAKE_CURRENT_SOURCE_DIR}/include
             # hip/kquant_abi.h, shared with the compiler.
             ${PROJECT_SOURCE_DIR}/include
+            # migraphx/kernels/winograd_conv.hpp for hip/winograd.
+            ${PROJECT_SOURCE_DIR}/third_party/migraphx/include
             # matmul_nbits_autotune_generated.h and gqa_autotune_generated.h;
             # flatbuffers is header-only for reading, so no link library needed.
             ${CMAKE_BINARY_DIR}/schemas

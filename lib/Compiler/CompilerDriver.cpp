@@ -17,6 +17,7 @@
 #ifdef ENABLE_ROCMLIRTRITON
 #include "hip/Compiler/RocMlir/RocMlirAutotune.h"
 #include "hip/Compiler/RocMlir/RocMlirKernelCompiler.h"
+#include "hip/Compiler/WinogradKernel.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Func/Transforms/Passes.h"
 #include <optional>
@@ -205,6 +206,14 @@ OnnxDialectKind onnxDialectKind() {
   return hipsrPipelineRequested() ? OnnxDialectKind::Modeled
                                   : OnnxDialectKind::Stub;
 }
+
+#ifdef ENABLE_ROCMLIRTRITON
+// The Winograd kernels exist for gfx1151 and the gfx12 family only.
+bool winogradRequested(llvm::StringRef arch) {
+  return hip_env_is_on("HIPDNN_EP_WINOGRAD") &&
+         mlir::hip::winogradKernelSupportsArch(arch);
+}
+#endif
 } // namespace
 
 RocMlirSettings
@@ -254,6 +263,14 @@ std::string rocMlirArtifactTargetFor(const RocMlirSettings &settings,
     if (!target.empty() &&
         hip_env_is_on("HIPDNN_EP_ROCMLIR_NO_STANDALONE_ELEMENTWISE"))
       target += "+no-standalone-ew";
+    // Winograd changes which convs run as rocMLIR kernels, so it is a
+    // different artifact.
+    if (!target.empty() && winogradRequested(mlir::hip::resolveRocMlirArch())) {
+      target += "+winograd";
+      if (std::string forced = hip_get_env("HIPDNN_EP_WINOGRAD_CONFIG");
+          !forced.empty())
+        target += "=" + forced;
+    }
     return target;
   }
 #else
@@ -616,11 +633,39 @@ bool CompilerDriver::runMLIRPasses(
       mlir::PassManager fusePm(module.getContext());
       // HIPDNN_EP_ROCMLIR_FUSION_REPORT=<file> appends one JSON line per
       // kernel, to compare the kernels of two fusion pipelines.
+      // HIPDNN_EP_WINOGRAD=1 runs the gated fp16 3x3 convs with the
+      // ahead-of-time Winograd F(2x2, 3x3) kernels; see
+      // docs/design/winograd-conv.md.
+      const bool winograd = winogradRequested(fuseOpts.arch);
       mlir::hip::addRocMlirFusionPasses(
-          fusePm, fuseOpts, hip_get_env("HIPDNN_EP_ROCMLIR_FUSION_REPORT"));
+          fusePm, fuseOpts, hip_get_env("HIPDNN_EP_ROCMLIR_FUSION_REPORT"),
+          winograd);
       if (mlir::failed(fusePm.run(module))) {
         error_message = "rocMLIR fusion passes failed";
         return false;
+      }
+      if (winograd) {
+        // HIPDNN_EP_WINOGRAD_CONFIG="nw,kw,sk,fe,ft" runs every Winograd conv
+        // with that compiled instance instead of the rule's choice (tests and
+        // offline sweeps).
+        const std::string forcedText = hip_get_env("HIPDNN_EP_WINOGRAD_CONFIG");
+        mlir::hip::WinogradConfig forced;
+        if (!forcedText.empty() &&
+            !mlir::hip::parseWinogradConfig(forcedText, forced)) {
+          error_message = "HIPDNN_EP_WINOGRAD_CONFIG must be "
+                          "\"waves,out_blocks,channel_split,fold_at_end,"
+                          "full_transform\", got \"" +
+                          forcedText + "\"";
+          return false;
+        }
+        if (mlir::failed(mlir::hip::assignWinogradConfigs(
+                module,
+                hip_env_is_on("HIPDNN_EP_ROCMLIR_VERBOSE") ? &llvm::errs()
+                                                           : nullptr,
+                forcedText.empty() ? nullptr : &forced))) {
+          error_message = "Winograd configuration failed";
+          return false;
+        }
       }
       // HIPDNN_EP_ROCMLIR_DUMP_IR=hip: the hip MLIR after the ONNX->HIP head
       // and the rocMLIR fusion, as --dump-hip writes it.

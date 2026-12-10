@@ -1,0 +1,173 @@
+/*
+ * Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+ * Licensed under the MIT License.
+ */
+//===- winograd_conv_impl.h - AOT Winograd F(2x2, 3x3) conv instances -----===//
+//
+// Device side of hip_winograd_f23_conv_f16 (winograd_conv_kernel.hip): the
+// vendored MIGraphX template (third_party/migraphx winograd_conv.hpp)
+// instantiated ahead of time with the shape as kernel arguments. N, C, H, W
+// and K arrive at launch; the packed NCHW strides are rebuilt from them in the
+// kernel, so the innermost stride stays the constant 1 and only the template's
+// stride-1 paths are live. The bias, the activation and its slope are
+// arguments too, so one instance serves every conv of its configuration.
+//
+// MIGraphX's flat work-group size attribute comes from MIGRAPHX_NLOCAL, a
+// per-translation-unit define, so each waves-per-group value has its own TU
+// (winograd_conv_nw<N>.hip) that defines it before including this header.
+//
+//===----------------------------------------------------------------------===//
+
+#pragma once
+
+// The HIP headers come first so that MIGRAPHX_WINOGRAD_GFX11 below reaches only
+// the MIGraphX template.
+#include <hip/hip_fp16.h>
+#include <hip/hip_runtime.h>
+#include <hip/math_functions.h>
+
+#include "winograd_conv.h"
+
+#ifndef MIGRAPHX_NLOCAL
+#error "define MIGRAPHX_NLOCAL (waves * 32) before including winograd_conv_impl.h"
+#endif
+#define MIGRAPHX_HAS_CONST_LOCAL 1
+#define MIGRAPHX_WAVEFRONTSIZE 32
+// The kernel reads up to 2 bytes before and 4 bytes after the input; this
+// many guard bytes keep those loads inside its buffer descriptor (see "Guard
+// bytes" in docs/design/winograd-conv.md). Equal to
+// hipdnn::abi::kWinogradInputGuardBytes, which the compiler and the pool
+// slack use.
+#define MIGRAPHX_WINOGRAD_X_GUARD_BYTES 16
+// Every gfx11 target takes the template's gfx11 WMMA operand path (gfx11
+// generic code runs on gfx1100-gfx1153); the other path is gfx12's. Device
+// pass only: the host pass parses the device functions but never runs them.
+#if defined(__HIP_DEVICE_COMPILE__) && HIP_WINOGRAD_DEVICE_GFX11
+#define MIGRAPHX_WINOGRAD_GFX11 1
+#endif
+
+#if HIP_WINOGRAD_DEVICE_ENABLED
+// The MIGraphX headers rely on unannotated constexpr functions being
+// __host__ __device__ (clang's default); the kernel library
+// builds with -fno-cuda-host-device-constexpr (hip_utils.cmake), so restore
+// that for these headers only.
+#pragma clang force_cuda_host_device begin
+#include <migraphx/kernels/winograd_conv.hpp>
+#include <migraphx/kernels/integral_constant.hpp>
+#include <migraphx/kernels/math.hpp>
+#include <migraphx/kernels/ops.hpp>
+#include <migraphx/kernels/types.hpp>
+#pragma clang force_cuda_host_device end
+
+namespace migraphx {
+
+struct winograd_rt_shape {
+  array<index_int, 4> lens;
+  array<index_int, 4> strides;
+  __device__ index_int element_space() const {
+    return strides[0] * (lens[0] - 1) + strides[1] * (lens[1] - 1) +
+           strides[2] * (lens[2] - 1) + strides[3] * (lens[3] - 1) + 1;
+  }
+};
+
+template <class T>
+struct winograd_rt_view {
+  using type = T;
+  T *p;
+  winograd_rt_shape s;
+  __device__ winograd_rt_shape get_shape() const { return s; }
+  __device__ T *data() const { return p; }
+  __device__ T &operator[](array<index_int, 4> i) const {
+    return p[i[0] * s.strides[0] + i[1] * s.strides[1] +
+             i[2] * s.strides[2] + i[3] * s.strides[3]];
+  }
+};
+
+// The [K] bias read at every (n, k, h, w) output position; 0 without a bias
+// (the epilogue then skips the add).
+template <class T>
+struct winograd_rt_bias {
+  using type = T;
+  const T *p;
+  __device__ T operator[](array<index_int, 4> i) const {
+    return p ? p[i[1]] : static_cast<T>(0);
+  }
+};
+
+// The fused epilogue with its constants as arguments. The kernel hands it the
+// fp32 accumulator (PostInput = float), as ONNX and the CPU EP compute: v (+ b
+// converted up), then max(s, s * alpha) for ReLU (alpha 0) and LeakyRelu with
+// the fp32 alpha, rounded to half once. v is a float or a vec<float, N> and b
+// a half or a vec<half, N>, so the body uses operations both support. Without
+// a bias or an activation this is the plain half store of the accumulator.
+struct winograd_rt_post {
+  float alpha;
+  int act;
+  int bias;
+  template <class T, class B>
+  __device__ auto operator()(T v, B b) const {
+    auto s = v;
+    if (bias)
+      s = v + migraphx::convert<float>(b);
+    if (act)
+      s = migraphx::max(s, s * alpha);
+    return migraphx::convert<half>(s);
+  }
+};
+
+// MIGRAPHX_GLOBAL fixes the work-group size at MIGRAPHX_NLOCAL, as MIGraphX
+// builds the kernel; the register allocation depends on it.
+template <index_int NW, index_int KW, index_int SK, bool FE, bool FT>
+MIGRAPHX_GLOBAL void hip_winograd_f23_conv_kernel(half *__restrict__ px, half *__restrict__ pu,
+                                 const half *__restrict__ pb,
+                                 half *__restrict__ py, index_int n,
+                                 index_int c, index_int h, index_int w,
+                                 index_int k, float alpha, int act) {
+  // Device pass only: instantiating the template on the host makes the
+  // Microsoft C++ ABI mangle __amdgpu_buffer_rsrc_t, which it cannot.
+#if defined(__HIP_DEVICE_COMPILE__)
+  constexpr index_int rows = FT ? 3 : 4;
+  const winograd_rt_view<half> x{
+      px, {array<index_int, 4>{n, c, h, w},
+           array<index_int, 4>{c * h * w, h * w, w, 1}}};
+  const winograd_rt_view<half> u{
+      pu, {array<index_int, 4>{rows, 3, k, c},
+           array<index_int, 4>{3 * k * c, k * c, c, 1}}};
+  const winograd_rt_bias<half> b{pb};
+  const winograd_rt_view<half> y{
+      py, {array<index_int, 4>{n, k, h, w},
+           array<index_int, 4>{k * h * w, h * w, w, 1}}};
+  winograd_conv_f23_wmma<NW, 16, KW, SK, FE, FT, false, float>(
+      winograd_rt_post{alpha, act, pb != nullptr}, y, x, u, b);
+#else
+  (void)px, (void)pu, (void)pb, (void)py, (void)n, (void)c, (void)h, (void)w,
+      (void)k, (void)alpha, (void)act;
+#endif
+}
+
+} // namespace migraphx
+
+// Launches one instance; NW must equal this TU's MIGRAPHX_NLOCAL / 32.
+template <unsigned NW, unsigned KW, unsigned SK, bool FE, bool FT>
+static int hip_winograd_launch_instance(const HipWinogradArgs &a) {
+  static_assert(NW * 32 == MIGRAPHX_NLOCAL, "instance waves != TU block size");
+  const uint64_t groupTiles = 16 * (NW / SK);
+  const uint64_t tiles = static_cast<uint64_t>(a.n) * ((a.h + 1) / 2) *
+                         ((a.w + 1) / 2);
+  const uint64_t grid = ((a.k + 16 * KW - 1) / (16 * KW)) *
+                        ((tiles + groupTiles - 1) / groupTiles);
+  if (grid == 0 || grid > 0x7fffffffu)
+    return -3;
+  (void)hipGetLastError();
+  hipLaunchKernelGGL(
+      (migraphx::hip_winograd_f23_conv_kernel<NW, KW, SK, FE, FT>),
+      dim3(static_cast<unsigned>(grid)), dim3(NW * 32), 0,
+      static_cast<hipStream_t>(a.stream),
+      static_cast<migraphx::half *>(const_cast<void *>(a.x)),
+      static_cast<migraphx::half *>(const_cast<void *>(a.store)),
+      static_cast<const migraphx::half *>(a.bias),
+      static_cast<migraphx::half *>(a.y), a.n, a.c, a.h, a.w, a.k, a.alpha,
+      a.act);
+  return static_cast<int>(hipGetLastError());
+}
+#endif // HIP_WINOGRAD_DEVICE_ENABLED

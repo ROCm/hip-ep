@@ -522,6 +522,31 @@ int wrap_rocmlir_prefill(RuntimeState *state, void *buffer, int64_t count,
 // RocMLIR dispatch (hip.rocmlir). Empty for now: the generated IR builds the
 // kernargs buffer and passes the embedded GPU binary + launch geometry, but
 // this wrapper does not yet load the module or launch the kernel.
+int wrap_winograd_conv_aot(RuntimeState *state, int32_t op_state_slot,
+                           const void *input, const void *weights,
+                           const void *bias, void *output, int64_t N, int64_t C,
+                           int64_t H, int64_t W, int64_t K, int64_t waves,
+                           int64_t out_blocks, int64_t channel_split,
+                           int64_t fold_at_end, int64_t full_transform,
+                           int64_t act, double alpha) {
+  (void)op_state_slot;
+  (void)input;
+  (void)weights;
+  (void)output;
+  if (!state) {
+    fprintf(stderr, "Invalid state in wrap_winograd_conv_aot\n");
+    return -1;
+  }
+  MOCK_PRINT("[MOCK] wrap_winograd_conv_aot(%lldx%lldx%lldx%lld->%lld, "
+             "nw=%lld kw=%lld sk=%lld fe=%lld ft=%lld, bias=%d, act=%lld, "
+             "alpha=%g)\n",
+             (long long)N, (long long)C, (long long)H, (long long)W,
+             (long long)K, (long long)waves, (long long)out_blocks,
+             (long long)channel_split, (long long)fold_at_end,
+             (long long)full_transform, bias ? 1 : 0, (long long)act, alpha);
+  return 0;
+}
+
 int wrap_rocmlir(RuntimeState *state, const char *kernel_binary,
                  char *func_name, int64_t block_size, int64_t grid_size,
                  void *kernargs, size_t size) {

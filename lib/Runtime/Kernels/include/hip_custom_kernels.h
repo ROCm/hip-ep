@@ -1236,6 +1236,28 @@ HIP_KERNEL_API int hip_gqa_softmax_inplace(
  * equal `output`. Used by the standalone `hip_softmax_typed` runtime entry
  * point, which is destination-passing and would otherwise have to copy its
  * input over its output before running an in-place kernel. */
+/* Rewrite a [K, C, 3, 3] fp16 conv filter into the Winograd F(2x2, 3x3) store
+ * that the generated Winograd conv kernel reads, C innermost: T = G g as
+ * [4, 3, K, C] (full_transform = 0) or the raw g as [3, 3, K, C]
+ * (full_transform = 1). `store` holds (full_transform ? 9 : 12) * K * C
+ * halves. Returns the launch status. */
+HIP_KERNEL_API int hip_winograd_f23_weight_transform_f16(void* stream, const void* weights, void* store,
+                                                         int64_t K, int64_t C, int full_transform);
+
+/* Winograd F(2x2, 3x3) fp16 conv, stride 1, pad 1, NCHW: x [N, C, H, W] ->
+ * y [N, K, H, W], from the filter store above. The configuration
+ * (waves, out_blocks, channel_split, fold_at_end, full_transform) picks one of
+ * the instances compiled into this library; full_transform must match the
+ * store. Optional bias [K] (null: none); act != 0 applies max(s, s * alpha)
+ * after the bias (alpha 0 is ReLU). The kernel reads up to 16 bytes before and
+ * after x, which must be readable. Returns 0, the launch status, -1 for a bad
+ * argument, -2 when this library has no such instance (or no Winograd code for
+ * its arch), -3 when the shape is out of range. */
+HIP_KERNEL_API int hip_winograd_f23_conv_f16(void* stream, const void* x, const void* store, const void* bias,
+                                             void* y, int64_t N, int64_t C, int64_t H, int64_t W, int64_t K,
+                                             int waves, int out_blocks, int channel_split, int fold_at_end,
+                                             int full_transform, int act, float alpha);
+
 HIP_KERNEL_API int hip_softmax_row_2d(void* stream, const void* input, void* output, int rows, int cols);
 
 /* fp32 and bf16 variants of the above, with the same contract. All three
