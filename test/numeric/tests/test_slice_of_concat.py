@@ -6,7 +6,7 @@
 """A Slice or Split that reads back operands of a Concat.
 
 hip-fold-extract-slices reads such a slice from the operand
-(lib/Dialect/Transforms/FoldExtractSlices.cpp). Slices that read from two
+(lib/Dialect/Hip/Transforms/FoldExtractSlices.cpp). Slices that read from two
 operands stay slices of the concatenation.
 """
 

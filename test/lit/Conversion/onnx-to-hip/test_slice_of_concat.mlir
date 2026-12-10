@@ -4,7 +4,7 @@
 // RUN: hip-mlir-opt --hip-add-context-arg --convert-onnx-to-hip --hip-fold-extract-slices %s | FileCheck %s
 
 // An ONNX Slice or Split that reads back operands of a Concat reads the
-// operands after conversion (lib/Dialect/Transforms/FoldExtractSlices.cpp).
+// operands after conversion (lib/Dialect/Hip/Transforms/FoldExtractSlices.cpp).
 
 module {
   func.func @main_graph(%arg0: tensor<4xf32>) -> tensor<4xf32> {

@@ -7,7 +7,7 @@
 // RUN: diff %t %t.again
 
 // hip-fold-extract-slices reads a tensor.extract_slice of a tensor.insert_slice
-// chain from the value it reads (lib/Dialect/Transforms/FoldExtractSlices.cpp).
+// chain from the value it reads (lib/Dialect/Hip/Transforms/FoldExtractSlices.cpp).
 // Each KEEP case below differs from a resolved one in the single fact that
 // leaves the slice reading more than one value, or the walk without a static
 // answer.

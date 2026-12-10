@@ -4,7 +4,7 @@
 // RUN: hip-mlir-opt --onnx-to-hip-pipeline --verify-each --split-input-file %s | FileCheck %s
 
 // What this file tests: hip-fold-extract-slices
-// (lib/Dialect/Transforms/FoldExtractSlices.cpp) where
+// (lib/Dialect/Hip/Transforms/FoldExtractSlices.cpp) where
 // buildOnnxToHipPipelineHead runs it, through the buffer passes of the tail.
 //
 // The fold hands the reader of a Slice the Concat operand the Slice read. An
