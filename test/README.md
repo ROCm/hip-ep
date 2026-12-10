@@ -96,7 +96,7 @@ See [test/numeric/README.md](numeric/) for backends, CLI options, and the "Bring
 See [test/genai_accuracy/README.md](genai_accuracy/README.md) for pins, pass criteria, and local runs.
 
 ### Kernel compile-time guards (`test/kernel_guards/`)
-- **GPU-free checks on device-kernel source**: `LdsBarrierArchGate` compiles the `HIPDNN_LDS_BARRIER` gate in `lib/Runtime/Kernels/include/hip_arch_compat.h` for gfx9 to gfx12 and checks the barrier each architecture emits.
+- **GPU-free checks on device-kernel source**: `LdsBarrierArchGate` compiles the `HIPDNN_LDS_BARRIER` gate in `lib/Runtime/Kernels/include/hip_arch_compat.h` for gfx9 to gfx12 and checks the barrier each architecture emits. `QconvWaveSize` compiles `qconv_kernel.hip` for wave64 (gfx90a, gfx942, gfx950) and wave32 targets.
 
 The per-op kernel unit tests, which need a GPU, live in [lib/Runtime/Kernels/unit_test/](../lib/Runtime/Kernels/unit_test/README.md).
 
