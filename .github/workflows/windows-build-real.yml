@@ -262,6 +262,8 @@ jobs:
           cp "${{ runner.workspace }}/oga-artifacts/benchmark_multimodal.py" staging/bin/
           curl -fsSL --retry 3 -o staging/bin/vlm_benchmark.py \
             "https://raw.githubusercontent.com/amd/RyzenAI-SW/$VLM_BENCHMARK_REF/LLM-examples/VLM/vlm_benchmark.py"
+          cp "${{ runner.workspace }}/oga-artifacts/engine_benchmark.exe" staging/bin/
+          cp "${{ runner.workspace }}/oga-artifacts/versions.json" staging/bin/
 
           # ---------------------------------------------------------------
           # Python wheels (ORT + OGA cp314) bundled into the artifact under
