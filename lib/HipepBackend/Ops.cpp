@@ -116,9 +116,11 @@ bool supports(const hipep_backend_split_desc &desc) {
     return false;
   // The functions hip-ep has: GGML_UNARY_OP_NEG, TANH, SIGMOID, SILU, EXP,
   // SOFTPLUS and ABS.
-  // F32 only, as the lowerings take them.
-  if ((op == "UNARY" || op == "FILL") &&
-      hip::ggml::typeName(node.type).value_or("") != "f32")
+  // F32 only, as the lowerings take them (FILL F16 too: an attention mask).
+  const std::string nodeType = hip::ggml::typeName(node.type).value_or("");
+  if (op == "UNARY" && nodeType != "f32")
+    return false;
+  if (op == "FILL" && nodeType != "f32" && nodeType != "f16")
     return false;
   if (op == "UNARY") {
     const int32_t kind = node.op_params[0];
