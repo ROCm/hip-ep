@@ -41,6 +41,7 @@ add_library(HipDialectTransforms STATIC
   ConvertConvToWinograd.cpp
   DecomposeConvTranspose.cpp
   DecomposeMatMulNBits.cpp
+  DecomposeMultiHeadAttention.cpp
   ExternalizeConstants.cpp
   FixLoopAccumulatorOffset.cpp
   FoldBatchNorm.cpp
