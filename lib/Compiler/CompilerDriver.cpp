@@ -16,6 +16,7 @@
 #ifdef ENABLE_ROCMLIRTRITON
 #include "hip/Compiler/RocMlir/RocMlirAutotune.h"
 #include "hip/Compiler/RocMlir/RocMlirKernelCompiler.h"
+#include "hip/Compiler/RocMlir/RocMlirProblemCache.h"
 #include "hip/Compiler/WinogradKernel.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Func/Transforms/Passes.h"
@@ -696,8 +697,12 @@ bool CompilerDriver::runMLIRPasses(
     // function_refs into it.
     std::optional<mlir::hip::RocMlirAutotuner> autotuner;
     mlir::hip::AutotuneSpace autotuneSpace;
-    const std::string problemCacheRw =
-        hip_get_env("HIPDNN_EP_ROCMLIR_PROBLEM_CACHE_RW");
+    // HIPDNN_EP_ROCMLIR_PROBLEM_CACHE_RW, on by default; see
+    // hip/Compiler/RocMlir/RocMlirProblemCache.h.
+    const mlir::hip::ProblemCacheRwSetting problemCacheSetting =
+        mlir::hip::resolveProblemCacheRw(embedOpts.arch,
+                                         mlir::hip::problemCacheRwEnv());
+    const std::string &problemCacheRw = problemCacheSetting.path;
     bool updateProblemCache = !problemCacheRw.empty();
     if (mlir::hip::rocMlirAutotuneSpace(rocMlir, autotuneSpace)) {
       mlir::hip::AutotuneOptions autotuneOpts;
@@ -712,13 +717,16 @@ bool CompilerDriver::runMLIRPasses(
       // HIPDNN_EP_ROCMLIR_VERBOSE also turns on the per-candidate lines, one
       // per config per kernel, which hip-rocmlir-compiler --verbose prints.
       autotuneOpts.verbose = embedOpts.log != nullptr;
-      // HIPDNN_EP_ROCMLIR_PROBLEM_CACHE_RW=<file.json>: the provider's
-      // counterpart of hip-rocmlir-compiler --enable-problem-cache-rw. The
-      // file is read as the external problem cache, and this compile's
-      // benchmarked winners are merged back into it once the kernels are
-      // embedded. Without it problemCachePath stays empty, and the shipped
-      // LUT is skipped only when rocmlir_autotune / HIPDNN_EP_ROCMLIR_AUTOTUNE
-      // names a space.
+      // HIPDNN_EP_ROCMLIR_PROBLEM_CACHE_RW: the provider's counterpart of
+      // hip-rocmlir-compiler --enable-problem-cache-rw. On unless set to 0,
+      // with a generated per-arch file reused by every later run. The file is
+      // read as the external problem cache, and this compile's benchmarked
+      // winners are merged back into it once the kernels are embedded. When
+      // it is off problemCachePath stays empty. Lookup order: shipped LUT,
+      // this session's winners, the file, then the search. When
+      // rocmlir_autotune / HIPDNN_EP_ROCMLIR_AUTOTUNE names a space the
+      // shipped LUT and the file are not read for hits: the search runs and
+      // its winners overwrite the file's rows for those problems.
       if (!problemCacheRw.empty()) {
         autotuneOpts.problemCachePath = problemCacheRw;
         autotuneOpts.problemCacheRewrite = true;
@@ -752,7 +760,8 @@ bool CompilerDriver::runMLIRPasses(
       }
       autotuner->installInto(embedOpts);
     }
-    if (!autotuner && !problemCacheRw.empty())
+    if (!autotuner && problemCacheSetting.requested &&
+        !problemCacheRw.empty())
       llvm::errs() << "[CompilerDriver] HIPDNN_EP_ROCMLIR_PROBLEM_CACHE_RW "
                       "ignored: rocMLIR autotune is off, so "
                    << problemCacheRw << " is not read or updated\n";
@@ -777,8 +786,8 @@ bool CompilerDriver::runMLIRPasses(
       return false;
     }
 
-    // HIPDNN_EP_ROCMLIR_PROBLEM_CACHE_RW=<file.json>: merge the winners this
-    // compile benchmarked into the file, after a successful embed so a failed
+    // HIPDNN_EP_ROCMLIR_PROBLEM_CACHE_RW (on by default): merge the winners
+    // this compile benchmarked into the file, after a successful embed so a failed
     // compile adds nothing. The file is one table across compiles, so unlike
     // the dumps it is not numbered. A failure to update it is reported and
     // does not fail the compile, as with the dumps.
