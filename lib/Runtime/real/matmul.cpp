@@ -504,10 +504,9 @@ int wrap_hipblasLtMatmul(RuntimeState *state, int op_state_slot, const void *A,
   // one-row call would give, which a GEMM does not promise. Rows are
   // contiguous only without transA.
   if (data_type == HIPDNN_EP_DATATYPE_HALF && M >= 1 &&
-      M <= hipdnn_ep_matmul_gemv_max_m() &&
-      (M == 1 || !transA) && batch_count == 1 && !transB && N > 0 && N <= 512 &&
-      K > 0 && K <= 8192 && N % 8 == 0 &&
-      reinterpret_cast<uintptr_t>(B) % 16 == 0) {
+      M <= hipdnn_ep_matmul_gemv_max_m() && (M == 1 || !transA) &&
+      batch_count == 1 && !transB && N > 0 && N <= 512 && K > 0 && K <= 8192 &&
+      N % 8 == 0 && reinterpret_cast<uintptr_t>(B) % 16 == 0) {
     RUNTIME_DEBUG_LOG("[REAL] wrap_hipblasLtMatmul: GEMV N=%lld K=%lld\n",
                       (long long)N, (long long)K);
     OP_ROCTX_MARK("hip_ep.op.matmul.run.gemv");

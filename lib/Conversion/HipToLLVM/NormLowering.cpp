@@ -304,13 +304,11 @@ struct SkipRmsNormOpLowering : public ConvertOpToLLVMPattern<SkipRmsNormOp> {
     if (failed(funcOp))
       return failure();
 
-    SmallVector<Value> args = {statePtr,         inputPtr,
-                               skipPtr,          gammaPtr,
-                               biasPtr,          outputPtr,
-                               skipOutputPtr,    inputNumElements,
-                               gammaNumElements, dataTypeVal,
-                               epsilonVal,       aQuantPtr,
-                               aScalePtr,        quantBlockSizeVal};
+    SmallVector<Value> args = {
+        statePtr,         inputPtr,         skipPtr,       gammaPtr,
+        biasPtr,          outputPtr,        skipOutputPtr, inputNumElements,
+        gammaNumElements, dataTypeVal,      epsilonVal,    aQuantPtr,
+        aScalePtr,        quantBlockSizeVal};
 
     LLVM::CallOp::create(rewriter, loc, *funcOp, args);
     rewriter.eraseOp(op);

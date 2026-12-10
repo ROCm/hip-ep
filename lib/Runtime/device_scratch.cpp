@@ -158,7 +158,7 @@ int hipdnn_ep_state_ensure_workspace(RuntimeState *state, size_t needed_size) {
 
 #if defined(HIPDNN_EP_REAL_RUNTIME)
 int hipdnn_ep_state_ensure_paged_attention_scratch(RuntimeState *state,
-                                                 size_t bytes) {
+                                                   size_t bytes) {
   if (!state) {
     fprintf(stderr, "paged_attention scratch: null state\n");
     return -1;
@@ -173,7 +173,7 @@ int hipdnn_ep_state_ensure_paged_attention_scratch(RuntimeState *state,
 }
 
 void *hipdnn_ep_state_reserve_paged_attention_scratch(RuntimeState *state,
-                                                     size_t bytes) {
+                                                      size_t bytes) {
   if (!state || bytes == 0 || bytes > 256 * 1024 * 1024) {
     fprintf(stderr, "paged_attention: invalid or excessive scratch size\n");
     if (state)

@@ -61,8 +61,8 @@ struct QwenHybridToHip : RewritePattern {
       state.addOperands(*context);
       state.addOperands(op->getOperands());
       auto type = cast<RankedTensorType>(op->getResult(0).getType());
-      state.addOperands(createEmptyTensor(rewriter, op->getLoc(), type,
-                                          op->getOperand(2)));
+      state.addOperands(
+          createEmptyTensor(rewriter, op->getLoc(), type, op->getOperand(2)));
       state.addTypes(type);
       rewriter.replaceOp(op, rewriter.create(state)->getResults());
       return success();
@@ -198,7 +198,8 @@ struct QwenHybridToHip : RewritePattern {
           (!packed &&
            (!tensorMatches(op->getOperand(0), activationType, {-1, kh, 128}) ||
             !tensorMatches(op->getOperand(1), activationType, {-1, kh, 128}) ||
-            !tensorMatches(op->getOperand(2), activationType, {-1, vh, 128}))) ||
+            !tensorMatches(op->getOperand(2), activationType,
+                           {-1, vh, 128}))) ||
           !tensorMatches(op->getOperand(3), i32, {-1}) ||
           !tensorMatches(op->getOperand(4), f32, {-1, vh}) ||
           !tensorMatches(op->getOperand(5), f32, {-1, vh}) ||
@@ -221,7 +222,8 @@ struct QwenHybridToHip : RewritePattern {
       attributes = {
           rewriter.getNamedAttr("key_heads", rewriter.getI64IntegerAttr(kh)),
           rewriter.getNamedAttr("value_heads", rewriter.getI64IntegerAttr(vh)),
-          rewriter.getNamedAttr("packed_qkv", rewriter.getI64IntegerAttr(packed)),
+          rewriter.getNamedAttr("packed_qkv",
+                                rewriter.getI64IntegerAttr(packed)),
           rewriter.getNamedAttr(
               "scale", rewriter.getF32FloatAttr(
                            scale == 0 ? 1.0 / std::sqrt(128.0) : scale))};

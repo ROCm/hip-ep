@@ -28,9 +28,8 @@ struct PagedAttentionToHip : RewritePattern {
       auto query = dyn_cast<RankedTensorType>(op->getOperand(0).getType());
       auto cache = dyn_cast<RankedTensorType>(op->getOperand(3).getType());
       if (query && cache && cache.getRank() == 4) {
-        const bool separate =
-            !isa<NoneType>(op->getOperand(1).getType()) ||
-            !isa<NoneType>(op->getOperand(2).getType());
+        const bool separate = !isa<NoneType>(op->getOperand(1).getType()) ||
+                              !isa<NoneType>(op->getOperand(2).getType());
         const auto integer = [&](StringRef key, int64_t fallback) {
           auto attr = op->getAttrOfType<IntegerAttr>(key);
           return attr ? attr.getInt() : fallback;
@@ -288,9 +287,8 @@ struct PagedAttentionGenericToHip : public mlir::RewritePattern {
                   mlir::PatternRewriter &rewriter) const override;
 };
 
-mlir::LogicalResult
-PagedAttentionGenericToHip::matchAndRewrite(mlir::Operation *op,
-                                     mlir::PatternRewriter &rewriter) const {
+mlir::LogicalResult PagedAttentionGenericToHip::matchAndRewrite(
+    mlir::Operation *op, mlir::PatternRewriter &rewriter) const {
   auto funcNameAttr = op->getAttrOfType<mlir::StringAttr>("function_name");
   if (!funcNameAttr || funcNameAttr.getValue() != "PagedAttention")
     return rewriter.notifyMatchFailure(op, "not a PagedAttention operation");
@@ -412,10 +410,8 @@ PagedAttentionGenericToHip::matchAndRewrite(mlir::Operation *op,
       !stringAttrIs("k_cache_dtype", "") ||
       !stringAttrIs("v_cache_dtype", "") ||
       !stringAttrIs("kv_cache_layout", "SEPARATE") ||
-      !intAttrIs("v_head_size", 0) ||
-      !intAttrIs("kv_cache_residual_bits", 0) ||
-      !intAttrIs("rotary_offset", 0) ||
-      !stringAttrIs("qk_rotation", "NONE") ||
+      !intAttrIs("v_head_size", 0) || !intAttrIs("kv_cache_residual_bits", 0) ||
+      !intAttrIs("rotary_offset", 0) || !stringAttrIs("qk_rotation", "NONE") ||
       !stringAttrIs("v_rotation", "NONE"))
     return rewriter.notifyMatchFailure(
         op, "PagedAttention variant is not supported");

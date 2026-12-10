@@ -190,9 +190,7 @@ struct MatMulNBitsGroupOpLowering
          !cast<MemRefType>(op.getAQuant().getType())
               .getElementType()
               .isInteger(8) ||
-         !cast<MemRefType>(op.getAScale().getType())
-              .getElementType()
-              .isF32()))
+         !cast<MemRefType>(op.getAScale().getType()).getElementType().isF32()))
       return op.emitOpError(
           "grouped MatMulNBits prequantized inputs require f16 activation, "
           "i8 a_quant and f32 a_scale");

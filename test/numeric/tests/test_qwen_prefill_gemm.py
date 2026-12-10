@@ -35,9 +35,18 @@ def test_qwen_prefill_gemm(n, k, padded, m, asymmetric, tuned, monkeypatch):
     monkeypatch.setenv("HIPDNN_MATMUL_AUTOTUNE_LOG", "1")
     monkeypatch.delenv("HIPDNN_MATMUL_NBITS_WMMA_CFG", raising=False)
     child = subprocess.run(
-        [sys.executable, __file__, str(n), str(k), str(int(padded)),
-         str(m), str(int(asymmetric))],
-        capture_output=True, text=True, timeout=180,
+        [
+            sys.executable,
+            __file__,
+            str(n),
+            str(k),
+            str(int(padded)),
+            str(m),
+            str(int(asymmetric)),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=180,
     )
     if child.returncode == 77:
         pytest.skip("Qwen prefill choices are specific to gfx1151")
@@ -67,8 +76,11 @@ def run_qwen_prefill_gemm(n, k, padded, m, asymmetric):
     hip.hipStreamSynchronize.argtypes = [pointer]
     kernel = kernels.hip_matmul_nbits_u4_wmma_stride
     kernel.argtypes = (
-        [pointer] + [ctypes.c_int] * 5 + [pointer, ctypes.c_int]
-        + [pointer] * 4 + [ctypes.c_int] * 2
+        [pointer]
+        + [ctypes.c_int] * 5
+        + [pointer, ctypes.c_int]
+        + [pointer] * 4
+        + [ctypes.c_int] * 2
     )
     rng = np.random.default_rng(2026)
     gs = 32
@@ -90,21 +102,45 @@ def run_qwen_prefill_gemm(n, k, padded, m, asymmetric):
             addresses[name] = address
             assert hip.hipMemcpy(address, array.ctypes.data, array.nbytes, 1) == 0
         assert hip.hipStreamCreate(ctypes.byref(stream)) == 0
-        assert kernel(
-            stream, -1, m, n, k, gs, addresses["a"], k, addresses["b"],
-            addresses["scales"], addresses.get("zeros"), addresses["output"], n,
-            stride if padded else 0
-        ) == 0
+        assert (
+            kernel(
+                stream,
+                -1,
+                m,
+                n,
+                k,
+                gs,
+                addresses["a"],
+                k,
+                addresses["b"],
+                addresses["scales"],
+                addresses.get("zeros"),
+                addresses["output"],
+                n,
+                stride if padded else 0,
+            )
+            == 0
+        )
         assert hip.hipStreamSynchronize(stream) == 0
-        assert hip.hipMemcpy(
-            arrays["output"].ctypes.data, addresses["output"], arrays["output"].nbytes, 2
-        ) == 0
+        assert (
+            hip.hipMemcpy(
+                arrays["output"].ctypes.data,
+                addresses["output"],
+                arrays["output"].nbytes,
+                2,
+            )
+            == 0
+        )
         assert np.isfinite(arrays["output"]).all()
         rows = np.array([0, 1, 31, 127, 128, m - 1])
         cols = np.array([0, 1, 31, 127, 128, n // 2, n - 1])
         packed = arrays["b"][cols, : k // 2]
         weights = np.stack((packed & 15, packed >> 4), axis=-1).reshape(len(cols), k)
-        zero = np.repeat(arrays["zeros"][cols].astype(np.float32), gs, axis=1) if asymmetric else 8
+        zero = (
+            np.repeat(arrays["zeros"][cols].astype(np.float32), gs, axis=1)
+            if asymmetric
+            else 8
+        )
         weights = (weights.astype(np.float32) - zero) * np.repeat(
             arrays["scales"][cols].astype(np.float32), gs, axis=1
         )
@@ -120,5 +156,10 @@ def run_qwen_prefill_gemm(n, k, padded, m, asymmetric):
 
 
 if __name__ == "__main__":
-    run_qwen_prefill_gemm(int(sys.argv[1]), int(sys.argv[2]), bool(int(sys.argv[3])),
-                          int(sys.argv[4]), bool(int(sys.argv[5])))
+    run_qwen_prefill_gemm(
+        int(sys.argv[1]),
+        int(sys.argv[2]),
+        bool(int(sys.argv[3])),
+        int(sys.argv[4]),
+        bool(int(sys.argv[5])),
+    )

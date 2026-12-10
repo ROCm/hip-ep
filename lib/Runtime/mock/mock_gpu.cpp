@@ -561,7 +561,8 @@ int wrap_varlen_gated_delta_net(RuntimeState *state, void *, void *, void *,
                                 void *, void *, void *, void *, void *, void *,
                                 void *, void *, int64_t, int64_t, int64_t,
                                 int64_t, int64_t, int64_t, int64_t, int64_t,
-                                int64_t, int64_t, int64_t, int64_t, float, int64_t) {
+                                int64_t, int64_t, int64_t, int64_t, float,
+                                int64_t) {
   return RejectQwenHybrid(state);
 }
 
@@ -579,9 +580,9 @@ int wrap_varlen_causal_conv_updates(RuntimeState *state, void *, void *, void *,
   return RejectQwenHybrid(state);
 }
 
-int wrap_gated_delta_net_state_replay(
-    RuntimeState *state, void *, void *, void *, void *, void *,
-    int64_t, int64_t, int64_t, int64_t) {
+int wrap_gated_delta_net_state_replay(RuntimeState *state, void *, void *,
+                                      void *, void *, void *, int64_t, int64_t,
+                                      int64_t, int64_t) {
   return RejectQwenHybrid(state);
 }
 
@@ -589,7 +590,8 @@ int wrap_varlen_gated_delta_net_updates(
     RuntimeState *state, void *, void *, void *, void *, void *, void *, void *,
     void *, void *, void *, void *, void *, void *, void *, int64_t, int64_t,
     int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t,
-    int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, float, int64_t) {
+    int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, float,
+    int64_t) {
   return RejectQwenHybrid(state);
 }
 
@@ -863,18 +865,16 @@ int wrap_multi_head_attention(
   return 0;
 }
 
-int wrap_paged_attention_generic(RuntimeState *state, void *query, void *key,
-                         void *value, void *key_cache, void *value_cache,
-                         void *cumulative_sequence_length, void *past_seqlens,
-                         void *block_table, void *cos_cache, void *sin_cache,
-                         void *output, void *key_cache_out,
-                         void *value_cache_out, int64_t num_heads,
-                         int64_t kv_num_heads, int64_t do_rotary,
-                         int64_t rotary_interleaved, int64_t local_window_size,
-                         float scale, int64_t num_tokens, int64_t query_dim1,
-                         int64_t element_size_bytes, int64_t batch,
-                         int64_t num_blocks, int64_t block_size,
-                         int64_t head_size, int64_t max_blocks) {
+int wrap_paged_attention_generic(
+    RuntimeState *state, void *query, void *key, void *value, void *key_cache,
+    void *value_cache, void *cumulative_sequence_length, void *past_seqlens,
+    void *block_table, void *cos_cache, void *sin_cache, void *output,
+    void *key_cache_out, void *value_cache_out, int64_t num_heads,
+    int64_t kv_num_heads, int64_t do_rotary, int64_t rotary_interleaved,
+    int64_t local_window_size, float scale, int64_t num_tokens,
+    int64_t query_dim1, int64_t element_size_bytes, int64_t batch,
+    int64_t num_blocks, int64_t block_size, int64_t head_size,
+    int64_t max_blocks) {
   (void)batch;
   (void)num_blocks;
   (void)block_size;
@@ -2271,8 +2271,8 @@ int wrap_hyper_connection_post_mix_norm(
 int wrap_skip_simplified_layer_norm(
     RuntimeState *state, void *input, void *skip, void *gamma, void *bias,
     void *output, void *input_skip_bias_sum, int64_t input_num_elements,
-    int64_t gamma_num_elements, int64_t data_type, float epsilon,
-    void *a_quant, void *a_scale, int64_t quant_block_size) {
+    int64_t gamma_num_elements, int64_t data_type, float epsilon, void *a_quant,
+    void *a_scale, int64_t quant_block_size) {
   (void)a_scale;
   if (!state) {
     fprintf(stderr, "Invalid state in wrap_skip_simplified_layer_norm\n");
@@ -2284,9 +2284,9 @@ int wrap_skip_simplified_layer_norm(
              "bias=%s, input_skip_bias_sum=%s, quant=%s, "
              "quant_block_size=%lld)\n",
              (long long)input_num_elements, (long long)gamma_num_elements,
-             (long long)data_type, (double)epsilon,
-             bias ? "yes" : "no", input_skip_bias_sum ? "yes" : "no",
-             a_quant ? "yes" : "no", (long long)quant_block_size);
+             (long long)data_type, (double)epsilon, bias ? "yes" : "no",
+             input_skip_bias_sum ? "yes" : "no", a_quant ? "yes" : "no",
+             (long long)quant_block_size);
 
   return 0;
 }

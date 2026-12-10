@@ -1088,18 +1088,16 @@ int wrap_multi_head_attention(
 // updated in place; a distinct buffer receives a copy of its input cache
 // first. scale == 0 means 1 / sqrt(head_size). The last five integers are
 // batch, num_blocks, block_size, head_size, and block_table columns.
-int wrap_paged_attention_generic(RuntimeState *state, void *query, void *key,
-                         void *value, void *key_cache, void *value_cache,
-                         void *cumulative_sequence_length, void *past_seqlens,
-                         void *block_table, void *cos_cache, void *sin_cache,
-                         void *output, void *key_cache_out,
-                         void *value_cache_out, int64_t num_heads,
-                         int64_t kv_num_heads, int64_t do_rotary,
-                         int64_t rotary_interleaved, int64_t local_window_size,
-                         float scale, int64_t num_tokens, int64_t query_dim1,
-                         int64_t element_size_bytes, int64_t batch,
-                         int64_t num_blocks, int64_t block_size,
-                         int64_t head_size, int64_t max_blocks);
+int wrap_paged_attention_generic(
+    RuntimeState *state, void *query, void *key, void *value, void *key_cache,
+    void *value_cache, void *cumulative_sequence_length, void *past_seqlens,
+    void *block_table, void *cos_cache, void *sin_cache, void *output,
+    void *key_cache_out, void *value_cache_out, int64_t num_heads,
+    int64_t kv_num_heads, int64_t do_rotary, int64_t rotary_interleaved,
+    int64_t local_window_size, float scale, int64_t num_tokens,
+    int64_t query_dim1, int64_t element_size_bytes, int64_t batch,
+    int64_t num_blocks, int64_t block_size, int64_t head_size,
+    int64_t max_blocks);
 
 // Generic element-wise tensor operation wrapper with per-operand 4D shapes.
 // Computes output = op(lhs, rhs) element-wise via the custom HIP kernels
@@ -1677,8 +1675,7 @@ int wrap_varlen_gated_delta_net(
     int64_t value_tokens, int64_t decay_tokens, int64_t beta_tokens,
     int64_t cumulative_count, int64_t batch, int64_t present_batch,
     int64_t output_tokens, int64_t key_heads, int64_t value_heads,
-    int64_t packed_qkv, float scale,
-    int64_t input_dtype);
+    int64_t packed_qkv, float scale, int64_t input_dtype);
 int wrap_varlen_causal_conv_updates(
     RuntimeState *state, void *input, void *weight, void *cumulative,
     void *bias, void *past, void *capture_count, void *output, void *present,
@@ -1699,8 +1696,8 @@ int wrap_varlen_gated_delta_net_updates(
     int64_t decay_tokens, int64_t beta_tokens, int64_t cumulative_count,
     int64_t batch, int64_t present_batch, int64_t output_tokens,
     int64_t capture_batch, int64_t active_count, int64_t update_batch,
-    int64_t update_width, int64_t key_heads, int64_t value_heads, int64_t packed_qkv,
-    int64_t capacity, float scale, int64_t input_dtype);
+    int64_t update_width, int64_t key_heads, int64_t value_heads,
+    int64_t packed_qkv, int64_t capacity, float scale, int64_t input_dtype);
 int wrap_hybrid_gated_rms_norm(RuntimeState *state, void *input, void *weight,
                                void *gate, void *output, int64_t rows,
                                int64_t gate_rows, int64_t output_rows,
@@ -1765,7 +1762,7 @@ int wrap_paged_attention_separate(
     float scale, int64_t input_dtype);
 
 void *hipdnn_ep_state_reserve_paged_attention_scratch(RuntimeState *state,
-                                                     size_t bytes);
+                                                      size_t bytes);
 int wrap_paged_attention_int8(
     RuntimeState *state, int op_state_slot, void *query, void *key, void *value,
     void *past_key, void *past_value, void *cumulative, void *past_lengths,
@@ -1908,8 +1905,8 @@ int wrap_hyper_connection_post_mix_norm(
 int wrap_skip_simplified_layer_norm(
     RuntimeState *state, void *input, void *skip, void *gamma, void *bias,
     void *output, void *input_skip_bias_sum, int64_t input_num_elements,
-    int64_t gamma_num_elements, int64_t data_type, float epsilon,
-    void *a_quant, void *a_scale, int64_t quant_block_size);
+    int64_t gamma_num_elements, int64_t data_type, float epsilon, void *a_quant,
+    void *a_scale, int64_t quant_block_size);
 
 // Same op with an element size per tensor (bias shares skip's); emitted only
 // when they differ, e.g. an fp32 residual with fp16 skip/gamma/output. A

@@ -549,9 +549,7 @@ def test_fp16_cache_attention_prefill_small_probabilities(
     inputs["value"].fill(60000)
     inputs["value"][0] = 0
     expected, _, _ = reference(inputs)
-    binding, _, output = bind(
-        paged_session["session"], paged_session["device"], inputs
-    )
+    binding, _, output = bind(paged_session["session"], paged_session["device"], inputs)
     paged_session["session"].run_with_iobinding(binding)
     np.testing.assert_allclose(output.numpy(), expected, atol=0.000002, rtol=0.001)
 
@@ -561,9 +559,7 @@ def test_fp16_cache_attention_prefill_page_sizes(paged_session, page_size, monke
     if not paged_session["separate"] or paged_session["quantized"]:
         pytest.skip("Separate Q/K/V with FP16 cache only")
     monkeypatch.setenv("HIPDNN_EP_EXPERIMENTAL_PAGED_WMMA", "1")
-    inputs = make_inputs(
-        [31], [19], True, paged_session["dtype"], page_size=page_size
-    )
+    inputs = make_inputs([31], [19], True, paged_session["dtype"], page_size=page_size)
     expected, key, value = reference(inputs)
     binding, tensors, output = bind(
         paged_session["session"], paged_session["device"], inputs
@@ -579,14 +575,20 @@ def test_fp16_cache_attention_prefill_page_sizes(paged_session, page_size, monke
 
 @pytest.mark.parametrize("page_size", [16, 32, 256, 512])
 def test_fp16_cache_attention_grouped_wmma(paged_session, page_size, monkeypatch):
-    if not paged_session["separate"] or paged_session["quantized"] or paged_session["dtype"] != np.float16:
+    if (
+        not paged_session["separate"]
+        or paged_session["quantized"]
+        or paged_session["dtype"] != np.float16
+    ):
         pytest.skip("Separate FP16 Q/K/V with FP16 cache only")
     monkeypatch.setenv("HIPDNN_EP_EXPERIMENTAL_PAGED_WMMA", "1")
     monkeypatch.setenv("HIPDNN_EP_PAGED_WMMA_LAYOUT", "16x2")
     inputs = make_inputs([page_size - 1], [19], True, np.float16, page_size=page_size)
     inputs["query"] *= 20
     expected, key, value = reference(inputs)
-    binding, tensors, output = bind(paged_session["session"], paged_session["device"], inputs)
+    binding, tensors, output = bind(
+        paged_session["session"], paged_session["device"], inputs
+    )
     paged_session["session"].run_with_iobinding(binding)
     np.testing.assert_allclose(output.numpy(), expected, atol=0.0005, rtol=0.005)
     np.testing.assert_array_equal(tensors["past_key"].numpy(), key)
@@ -655,9 +657,7 @@ def test_fp16_cache_attention_long_context_softmax(paged_session, last_key):
     inputs["query"].fill(1)
     inputs["key"].fill(last_key)
     expected, _, _ = reference(inputs)
-    binding, _, output = bind(
-        paged_session["session"], paged_session["device"], inputs
-    )
+    binding, _, output = bind(paged_session["session"], paged_session["device"], inputs)
     paged_session["session"].run_with_iobinding(binding)
     tolerance = 0.00002 if paged_session["dtype"] == np.float32 else 0.005
     np.testing.assert_allclose(
@@ -694,7 +694,9 @@ def test_fp16_cache_attention_rejects_context_above_32k(paged_session):
 @pytest.mark.parametrize("dtype", [np.float16, np.float32])
 def test_fp16_cache_attention_long_context_direct(prefix, length, dtype, monkeypatch):
     if not os.environ.get("HIP_CUSTOM_KERNEL_LIBRARY"):
-        pytest.skip("Set HIP_CUSTOM_KERNEL_LIBRARY to the device's custom-kernel library")
+        pytest.skip(
+            "Set HIP_CUSTOM_KERNEL_LIBRARY to the device's custom-kernel library"
+        )
     monkeypatch.setenv("HIPDNN_EP_EXPERIMENTAL_PAGED_WMMA", "1")
     # A fresh process avoids reusing HIP modules unloaded by the EP's JIT.
     code = (
@@ -704,10 +706,18 @@ def test_fp16_cache_attention_long_context_direct(prefix, length, dtype, monkeyp
     )
     child = subprocess.run(
         [
-            sys.executable, "-c", code, str(Path(__file__).resolve().parents[1]),
-            str(Path(__file__).resolve()), str(prefix), str(length), np.dtype(dtype).name,
+            sys.executable,
+            "-c",
+            code,
+            str(Path(__file__).resolve().parents[1]),
+            str(Path(__file__).resolve()),
+            str(prefix),
+            str(length),
+            np.dtype(dtype).name,
         ],
-        capture_output=True, text=True, timeout=180,
+        capture_output=True,
+        text=True,
+        timeout=180,
     )
     assert child.returncode == 0, child.stdout + child.stderr
 
@@ -716,9 +726,13 @@ def test_fp16_cache_attention_long_context_direct(prefix, length, dtype, monkeyp
     "scale,unaligned",
     [(0.03125, ""), (0.125, "query"), (0.0625, "past_key"), (0.03125, "past_value")],
 )
-def test_fp16_cache_attention_prefill_direct_scale_alignment(scale, unaligned, monkeypatch):
+def test_fp16_cache_attention_prefill_direct_scale_alignment(
+    scale, unaligned, monkeypatch
+):
     if not os.environ.get("HIP_CUSTOM_KERNEL_LIBRARY"):
-        pytest.skip("Set HIP_CUSTOM_KERNEL_LIBRARY to the device's custom-kernel library")
+        pytest.skip(
+            "Set HIP_CUSTOM_KERNEL_LIBRARY to the device's custom-kernel library"
+        )
     monkeypatch.setenv("HIPDNN_EP_EXPERIMENTAL_PAGED_WMMA", "1")
     code = (
         "import runpy, sys, numpy as np; sys.path.insert(0, sys.argv[1]); "
@@ -727,10 +741,17 @@ def test_fp16_cache_attention_prefill_direct_scale_alignment(scale, unaligned, m
     )
     child = subprocess.run(
         [
-            sys.executable, "-c", code, str(Path(__file__).resolve().parents[1]),
-            str(Path(__file__).resolve()), str(scale), unaligned,
+            sys.executable,
+            "-c",
+            code,
+            str(Path(__file__).resolve().parents[1]),
+            str(Path(__file__).resolve()),
+            str(scale),
+            unaligned,
         ],
-        capture_output=True, text=True, timeout=180,
+        capture_output=True,
+        text=True,
+        timeout=180,
     )
     assert child.returncode == 0, child.stdout + child.stderr
 
@@ -738,7 +759,9 @@ def test_fp16_cache_attention_prefill_direct_scale_alignment(scale, unaligned, m
 @pytest.mark.parametrize("prefix,scale", [(257, 0.03125), (2049, 0.125)])
 def test_fp16_cache_attention_grouped_wmma_long_context(prefix, scale, monkeypatch):
     if not os.environ.get("HIP_CUSTOM_KERNEL_LIBRARY"):
-        pytest.skip("Set HIP_CUSTOM_KERNEL_LIBRARY to the device's custom-kernel library")
+        pytest.skip(
+            "Set HIP_CUSTOM_KERNEL_LIBRARY to the device's custom-kernel library"
+        )
     monkeypatch.setenv("HIPDNN_EP_EXPERIMENTAL_PAGED_WMMA", "1")
     monkeypatch.setenv("HIPDNN_EP_PAGED_WMMA_LAYOUT", "16x2")
     _run_grouped_attention_in_subprocess(prefix, scale, 24, 4)
@@ -746,7 +769,9 @@ def test_fp16_cache_attention_grouped_wmma_long_context(prefix, scale, monkeypat
 
 def test_fp16_cache_attention_grouped_wmma_odd_ratio_fallback(monkeypatch):
     if not os.environ.get("HIP_CUSTOM_KERNEL_LIBRARY"):
-        pytest.skip("Set HIP_CUSTOM_KERNEL_LIBRARY to the device's custom-kernel library")
+        pytest.skip(
+            "Set HIP_CUSTOM_KERNEL_LIBRARY to the device's custom-kernel library"
+        )
     monkeypatch.setenv("HIPDNN_EP_EXPERIMENTAL_PAGED_WMMA", "1")
     monkeypatch.setenv("HIPDNN_EP_PAGED_WMMA_LAYOUT", "16x2")
     _run_grouped_attention_in_subprocess(31, 0, 3, 1)
@@ -754,13 +779,17 @@ def test_fp16_cache_attention_grouped_wmma_odd_ratio_fallback(monkeypatch):
 
 def test_fp16_cache_attention_invalid_wmma_layout_is_atomic(monkeypatch):
     if not os.environ.get("HIP_CUSTOM_KERNEL_LIBRARY"):
-        pytest.skip("Set HIP_CUSTOM_KERNEL_LIBRARY to the device's custom-kernel library")
+        pytest.skip(
+            "Set HIP_CUSTOM_KERNEL_LIBRARY to the device's custom-kernel library"
+        )
     monkeypatch.setenv("HIPDNN_EP_EXPERIMENTAL_PAGED_WMMA", "1")
     monkeypatch.setenv("HIPDNN_EP_PAGED_WMMA_LAYOUT", "invalid")
     _run_grouped_attention_in_subprocess(31, 0, 24, 4, launch_error=True)
 
 
-def _run_grouped_attention_in_subprocess(prefix, scale, heads, kv_heads, launch_error=False):
+def _run_grouped_attention_in_subprocess(
+    prefix, scale, heads, kv_heads, launch_error=False
+):
     code = (
         "import runpy, sys, numpy as np; sys.path.insert(0, sys.argv[1]); "
         "runpy.run_path(sys.argv[2])['_run_fp16_cache_attention_long_context_direct']"
@@ -770,11 +799,20 @@ def _run_grouped_attention_in_subprocess(prefix, scale, heads, kv_heads, launch_
     )
     child = subprocess.run(
         [
-            sys.executable, "-c", code, str(Path(__file__).resolve().parents[1]),
-            str(Path(__file__).resolve()), str(prefix), str(scale), str(heads),
-            str(kv_heads), str(int(launch_error)),
+            sys.executable,
+            "-c",
+            code,
+            str(Path(__file__).resolve().parents[1]),
+            str(Path(__file__).resolve()),
+            str(prefix),
+            str(scale),
+            str(heads),
+            str(kv_heads),
+            str(int(launch_error)),
         ],
-        capture_output=True, text=True, timeout=180,
+        capture_output=True,
+        text=True,
+        timeout=180,
     )
     assert child.returncode == 0, child.stdout + child.stderr
 
@@ -782,16 +820,27 @@ def _run_grouped_attention_in_subprocess(prefix, scale, heads, kv_heads, launch_
 @pytest.mark.parametrize("layout", ["16x1", "16x2"])
 @pytest.mark.parametrize(
     "prefix,length,multiplier,unaligned",
-    [(0, 1, 20, ""), (0, 8, 1, ""), (15, 8, 20, ""), (255, 7, 0, ""),
-     (4095, 8, 20, ""), (32760, 8, 1, ""), (32767, 1, 0, ""),
-     (32768, 1, 20, ""), (63, 3, 20, "query"),
-     (63, 3, 20, "past_key"), (63, 3, 20, "past_value")],
+    [
+        (0, 1, 20, ""),
+        (0, 8, 1, ""),
+        (15, 8, 20, ""),
+        (255, 7, 0, ""),
+        (4095, 8, 20, ""),
+        (32760, 8, 1, ""),
+        (32767, 1, 0, ""),
+        (32768, 1, 20, ""),
+        (63, 3, 20, "query"),
+        (63, 3, 20, "past_key"),
+        (63, 3, 20, "past_value"),
+    ],
 )
 def test_fp16_cache_attention_decode_split_direct(
     prefix, length, multiplier, unaligned, layout, monkeypatch
 ):
     if not os.environ.get("HIP_CUSTOM_KERNEL_LIBRARY"):
-        pytest.skip("Set HIP_CUSTOM_KERNEL_LIBRARY to the device's custom-kernel library")
+        pytest.skip(
+            "Set HIP_CUSTOM_KERNEL_LIBRARY to the device's custom-kernel library"
+        )
     monkeypatch.setenv("HIPDNN_EP_EXPERIMENTAL_PAGED_DECODE_WMMA", "1")
     monkeypatch.setenv("HIPDNN_EP_PAGED_WMMA_LAYOUT", layout)
     code = (
@@ -801,15 +850,32 @@ def test_fp16_cache_attention_decode_split_direct(
         "geometry=(4, 2, 256), query_multiplier=float(sys.argv[5]))"
     )
     child = subprocess.run(
-        [sys.executable, "-c", code, str(Path(__file__).resolve().parents[1]),
-         str(Path(__file__).resolve()), str(prefix), str(length), str(multiplier), unaligned],
-        capture_output=True, text=True, timeout=180,
+        [
+            sys.executable,
+            "-c",
+            code,
+            str(Path(__file__).resolve().parents[1]),
+            str(Path(__file__).resolve()),
+            str(prefix),
+            str(length),
+            str(multiplier),
+            unaligned,
+        ],
+        capture_output=True,
+        text=True,
+        timeout=180,
     )
     assert child.returncode == 0, child.stdout + child.stderr
 
 
 def _run_fp16_cache_attention_long_context_direct(
-    prefix, length, dtype, scale=0, unaligned="", geometry=None, launch_error=False,
+    prefix,
+    length,
+    dtype,
+    scale=0,
+    unaligned="",
+    geometry=None,
+    launch_error=False,
     query_multiplier=20,
 ):
     library = os.environ["HIP_CUSTOM_KERNEL_LIBRARY"]
@@ -822,7 +888,10 @@ def _run_fp16_cache_attention_long_context_direct(
     hip.hipMalloc.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_size_t]
     hip.hipFree.argtypes = [ctypes.c_void_p]
     hip.hipMemcpy.argtypes = [
-        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.c_int,
     ]
     hip.hipStreamCreate.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
     hip.hipStreamSynchronize.argtypes = [ctypes.c_void_p]
@@ -842,7 +911,10 @@ def _run_fp16_cache_attention_long_context_direct(
     output = np.full(inputs["query"].shape, np.nan, dtype)
     error = np.zeros(1, np.int32)
     arrays = {**inputs, "output": output, "error": error}
-    if os.environ.get("HIPDNN_EP_EXPERIMENTAL_PAGED_DECODE_WMMA") == "1" and length <= 8:
+    if (
+        os.environ.get("HIPDNN_EP_EXPERIMENTAL_PAGED_DECODE_WMMA") == "1"
+        and length <= 8
+    ):
         heads = inputs["query"].shape[1] // 256
         arrays["decode_scratch"] = np.full((length, heads, 32, 258), np.nan, np.float32)
     pointers = {}
@@ -856,22 +928,40 @@ def _run_fp16_cache_attention_long_context_direct(
             allocations.append(pointer)
             pointer = ctypes.c_void_p(pointer.value + offset)
             pointers[name] = pointer
-            assert hip.hipMemcpy(
-                pointer, ctypes.c_void_p(data.ctypes.data), data.nbytes, 1
-            ) == 0
+            assert (
+                hip.hipMemcpy(
+                    pointer, ctypes.c_void_p(data.ctypes.data), data.nbytes, 1
+                )
+                == 0
+            )
         assert hip.hipStreamCreate(ctypes.byref(stream)) == 0
         arguments = [
-            pointers[name] for name in (
-                "query", "key", "value", "past_key", "past_value",
-                "cumulative", "past", "table", "output",
+            pointers[name]
+            for name in (
+                "query",
+                "key",
+                "value",
+                "past_key",
+                "past_value",
+                "cumulative",
+                "past",
+                "table",
+                "output",
             )
         ]
         status = kernel(
-            stream, *arguments,
-            length, 1, inputs["table"].shape[1], inputs["past_key"].shape[0],
+            stream,
+            *arguments,
+            length,
+            1,
+            inputs["table"].shape[1],
+            inputs["past_key"].shape[0],
             inputs["past_key"].shape[1],
-            inputs["query"].shape[1] // 256, inputs["past_key"].shape[2], scale,
-            pointers["error"], 1 if dtype == np.float16 else 0,
+            inputs["query"].shape[1] // 256,
+            inputs["past_key"].shape[2],
+            scale,
+            pointers["error"],
+            1 if dtype == np.float16 else 0,
             pointers.get("decode_scratch"),
         )
         assert (status != 0) if launch_error else (status == 0)
@@ -879,12 +969,17 @@ def _run_fp16_cache_attention_long_context_direct(
         actual_key = np.empty_like(inputs["past_key"])
         actual_value = np.empty_like(inputs["past_value"])
         for name, data in (
-            ("output", output), ("error", error),
-            ("past_key", actual_key), ("past_value", actual_value),
+            ("output", output),
+            ("error", error),
+            ("past_key", actual_key),
+            ("past_value", actual_value),
         ):
-            assert hip.hipMemcpy(
-                ctypes.c_void_p(data.ctypes.data), pointers[name], data.nbytes, 2
-            ) == 0
+            assert (
+                hip.hipMemcpy(
+                    ctypes.c_void_p(data.ctypes.data), pointers[name], data.nbytes, 2
+                )
+                == 0
+            )
         if expected is None or launch_error:
             assert error[0] == (0 if launch_error else -1)
             assert np.isnan(output).all()

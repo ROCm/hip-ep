@@ -34,8 +34,12 @@ def hybrid_sessions(request, tmp_path_factory):
     root = tmp_path_factory.mktemp("qwen_hybrid")
     sessions = {}
 
-    def create(kind, shapes, outputs, *, node_inputs=None, domain="com.microsoft", **attrs):
-        key = json.dumps([kind, shapes, outputs, node_inputs, domain, attrs], sort_keys=True)
+    def create(
+        kind, shapes, outputs, *, node_inputs=None, domain="com.microsoft", **attrs
+    ):
+        key = json.dumps(
+            [kind, shapes, outputs, node_inputs, domain, attrs], sort_keys=True
+        )
         if key not in sessions:
             infos = [
                 helper.make_tensor_value_info(name, dtype, shape)
@@ -152,7 +156,9 @@ def run_bound(session, device, inputs, expected, alias=False, invalid=False):
 
 
 @pytest.mark.parametrize("kept", [1, 3, 7])
-@pytest.mark.parametrize("alias,destination_extra", [(False, 0), (False, 23), (True, 0)])
+@pytest.mark.parametrize(
+    "alias,destination_extra", [(False, 0), (False, 23), (True, 0)]
+)
 def test_gated_delta_state_replay(hybrid_sessions, kept, alias, destination_extra):
     rng = np.random.default_rng(413)
     heads, key_heads, capacity = 4, 2, 7
@@ -163,33 +169,48 @@ def test_gated_delta_state_replay(hybrid_sessions, kept, alias, destination_extr
     decay_offset = 13
     key_offset = decay_offset + capacity * heads
     delta_offset = key_offset + capacity * key_heads * width
-    capsule = rng.normal(
-        0, 0.1, delta_offset + capacity * heads * width + 11
-    ).astype(np.float32)
-    capsule[decay_offset:key_offset] = rng.uniform(
-        0.8, 1, capacity * heads
-    ).astype(np.float32)
+    capsule = rng.normal(0, 0.1, delta_offset + capacity * heads * width + 11).astype(
+        np.float32
+    )
+    capsule[decay_offset:key_offset] = rng.uniform(0.8, 1, capacity * heads).astype(
+        np.float32
+    )
     past = rng.normal(0, 0.2, total).astype(np.float32)
-    destination = past.copy() if alias else rng.normal(
-        0, 0.2, total + destination_extra
-    ).astype(np.float32)
+    destination = (
+        past.copy()
+        if alias
+        else rng.normal(0, 0.2, total + destination_extra).astype(np.float32)
+    )
     expected = destination.copy()
-    state = past[offset:offset + state_count].reshape(heads, width, width).copy()
+    state = past[offset : offset + state_count].reshape(heads, width, width).copy()
     decay = capsule[decay_offset:key_offset].reshape(capacity, heads)
     key = capsule[key_offset:delta_offset].reshape(capacity, key_heads, width)
-    delta = capsule[delta_offset:delta_offset + capacity * heads * width].reshape(
+    delta = capsule[delta_offset : delta_offset + capacity * heads * width].reshape(
         capacity, heads, width
     )
     for token in range(kept):
         state *= decay[token, :, None, None]
-        state += delta[token, :, :, None] * np.repeat(
-            key[token], heads // key_heads, axis=0
-        )[:, None, :]
-    expected[offset:offset + state_count] = state.ravel()
-    metadata = np.array([
-        offset, offset, decay_offset, key_offset, delta_offset,
-        heads, width, width, key_heads, capacity, kept,
-    ], dtype=np.int64)
+        state += (
+            delta[token, :, :, None]
+            * np.repeat(key[token], heads // key_heads, axis=0)[:, None, :]
+        )
+    expected[offset : offset + state_count] = state.ravel()
+    metadata = np.array(
+        [
+            offset,
+            offset,
+            decay_offset,
+            key_offset,
+            delta_offset,
+            heads,
+            width,
+            width,
+            key_heads,
+            capacity,
+            kept,
+        ],
+        dtype=np.int64,
+    )
     shapes = {
         "past": (TensorProto.FLOAT, [total]),
         "capsule": (TensorProto.FLOAT, [len(capsule)]),
@@ -197,19 +218,36 @@ def test_gated_delta_state_replay(hybrid_sessions, kept, alias, destination_extr
         "metadata": (TensorProto.INT64, [11]),
     }
     session, device = hybrid_sessions(
-        "GatedDeltaNetStateReplay", shapes, {"present": shapes["destination"]},
+        "GatedDeltaNetStateReplay",
+        shapes,
+        {"present": shapes["destination"]},
         domain="com.amd",
     )
-    run_bound(session, device, {
-        "past": past, "capsule": capsule, "destination": destination,
-        "metadata": metadata,
-    }, {"present": expected}, alias=alias)
+    run_bound(
+        session,
+        device,
+        {
+            "past": past,
+            "capsule": capsule,
+            "destination": destination,
+            "metadata": metadata,
+        },
+        {"present": expected},
+        alias=alias,
+    )
 
 
-@pytest.mark.parametrize("index,value,alias", [
-    (0, -1, False), (2, 100000, False), (5, 0, False),
-    (8, 3, False), (10, 8, False), (1, 1, True),
-])
+@pytest.mark.parametrize(
+    "index,value,alias",
+    [
+        (0, -1, False),
+        (2, 100000, False),
+        (5, 0, False),
+        (8, 3, False),
+        (10, 8, False),
+        (1, 1, True),
+    ],
+)
 def test_gated_delta_state_replay_invalid(hybrid_sessions, index, value, alias):
     size = 4 * 128 * 128 + 1
     shapes = {
@@ -221,17 +259,30 @@ def test_gated_delta_state_replay_invalid(hybrid_sessions, index, value, alias):
     metadata = np.array([0, 0, 0, 28, 1820, 4, 128, 128, 2, 7, 3], dtype=np.int64)
     metadata[index] = value
     session, device = hybrid_sessions(
-        "GatedDeltaNetStateReplay", shapes, {"present": shapes["past"]},
+        "GatedDeltaNetStateReplay",
+        shapes,
+        {"present": shapes["past"]},
         domain="com.amd",
     )
-    run_bound(session, device, {
-        "past": np.zeros(size, np.float32), "capsule": np.zeros(size, np.float32),
-        "destination": np.zeros(size, np.float32), "metadata": metadata,
-    }, {"present": np.zeros(size, np.float32)}, invalid=True, alias=alias)
+    run_bound(
+        session,
+        device,
+        {
+            "past": np.zeros(size, np.float32),
+            "capsule": np.zeros(size, np.float32),
+            "destination": np.zeros(size, np.float32),
+            "metadata": metadata,
+        },
+        {"present": np.zeros(size, np.float32)},
+        invalid=True,
+        alias=alias,
+    )
 
 
 @pytest.mark.parametrize("overlap_input", ["past", "capsule", "destination"])
-def test_gated_delta_state_replay_rejects_partial_overlap(hybrid_sessions, overlap_input):
+def test_gated_delta_state_replay_rejects_partial_overlap(
+    hybrid_sessions, overlap_input
+):
     from onnxruntime.capi.onnxruntime_inference_collection import OrtDevice
 
     size = 4 * 128 * 128 + 1
@@ -241,28 +292,44 @@ def test_gated_delta_state_replay_rejects_partial_overlap(hybrid_sessions, overl
         "destination": np.full(size, 3, np.float32),
         "metadata": np.array([0, 0, 0, 28, 1820, 4, 128, 128, 2, 7, 3], np.int64),
     }
-    shapes = {name: (TensorProto.FLOAT, [size]) for name in inputs if name != "metadata"}
+    shapes = {
+        name: (TensorProto.FLOAT, [size]) for name in inputs if name != "metadata"
+    }
     shapes["metadata"] = (TensorProto.INT64, [11])
     session, device = hybrid_sessions(
-        "GatedDeltaNetStateReplay", shapes, {"present": shapes["destination"]},
+        "GatedDeltaNetStateReplay",
+        shapes,
+        {"present": shapes["destination"]},
         domain="com.amd",
     )
     memory = device.memory_info(ort.OrtDeviceMemoryType.DEFAULT)
-    gpu = OrtDevice.make("gpu", memory.device_id, memory.device_vendor_id)._get_c_device()
+    gpu = OrtDevice.make(
+        "gpu", memory.device_id, memory.device_vendor_id
+    )._get_c_device()
     binding = session.io_binding()
     tensors = {}
     shift = 4
     for name, data in inputs.items():
-        storage = np.pad(data, (0, shift), constant_values=-1) if name == overlap_input else data
+        storage = (
+            np.pad(data, (0, shift), constant_values=-1)
+            if name == overlap_input
+            else data
+        )
         tensor = ort.OrtValue.ortvalue_from_shape_and_type(
             storage.shape, data.dtype, memory_info=memory
         )
         tensor.update_inplace(storage)
         tensors[name] = (tensor, storage)
         if name == overlap_input:
-            binding._iobinding.bind_input(name, gpu, np.float32, [size], tensor.data_ptr())
+            binding._iobinding.bind_input(
+                name, gpu, np.float32, [size], tensor.data_ptr()
+            )
             binding._iobinding.bind_output(
-                "present", gpu, np.float32, [size], tensor.data_ptr() + shift * data.itemsize
+                "present",
+                gpu,
+                np.float32,
+                [size],
+                tensor.data_ptr() + shift * data.itemsize,
             )
         else:
             binding.bind_ortvalue_input(name, tensor)
@@ -466,7 +533,11 @@ def test_gated_delta_packed_qkv(hybrid_sessions, dtype, alias, lengths):
     )
     packed_shapes = {
         "qkv": (activation, ["tokens", (2 * key_heads + heads) * width]),
-        **{name: spec for name, spec in shapes.items() if name not in ("query", "key", "value")},
+        **{
+            name: spec
+            for name, spec in shapes.items()
+            if name not in ("query", "key", "value")
+        },
     }
     node_inputs = ["qkv", "", "", *list(packed_shapes)[1:]]
     separate, device = hybrid_sessions("GatedDeltaNet", shapes, results, **attrs)
@@ -490,7 +561,11 @@ def test_gated_delta_packed_qkv(hybrid_sessions, dtype, alias, lengths):
             [inputs[name].reshape(tokens, -1) for name in ("query", "key", "value")],
             axis=1,
         ),
-        **{name: value for name, value in inputs.items() if name not in ("query", "key", "value")},
+        **{
+            name: value
+            for name, value in inputs.items()
+            if name not in ("query", "key", "value")
+        },
     }
     expected = delta_reference(inputs)
     separate_result = run_bound(separate, device, inputs, expected, alias)
@@ -504,24 +579,38 @@ def test_gated_delta_packed_qkv(hybrid_sessions, dtype, alias, lengths):
     controls = {"counts": (i32, ["batch"]), "active": (i32, [1])}
     capture_results = dict(results, updates=(f32, ["batch", capsule_width]))
     separate_capture, _ = hybrid_sessions(
-        "GatedDeltaNet", dict(shapes, **controls), capture_results,
-        state_update_capacity=capacity, **attrs,
+        "GatedDeltaNet",
+        dict(shapes, **controls),
+        capture_results,
+        state_update_capacity=capacity,
+        **attrs,
     )
     packed_capture, _ = hybrid_sessions(
-        "GatedDeltaNet", dict(packed_shapes, **controls), capture_results,
+        "GatedDeltaNet",
+        dict(packed_shapes, **controls),
+        capture_results,
         node_inputs=[*node_inputs, "counts", "active"],
-        state_update_capacity=capacity, **attrs,
+        state_update_capacity=capacity,
+        **attrs,
     )
     counts = np.full(batch, capacity, np.int32)
     active = np.array([1], np.int32)
-    capture_expected = dict(expected, updates=np.empty((batch, capsule_width), np.float32))
+    capture_expected = dict(
+        expected, updates=np.empty((batch, capsule_width), np.float32)
+    )
     separate_captured = run_capture(
-        separate_capture, device, dict(inputs, counts=counts, active=active),
-        capture_expected, alias=alias,
+        separate_capture,
+        device,
+        dict(inputs, counts=counts, active=active),
+        capture_expected,
+        alias=alias,
     )
     packed_captured = run_capture(
-        packed_capture, device, dict(packed_inputs, counts=counts, active=active),
-        capture_expected, alias=alias,
+        packed_capture,
+        device,
+        dict(packed_inputs, counts=counts, active=active),
+        capture_expected,
+        alias=alias,
     )
     for name in capture_expected:
         np.testing.assert_array_equal(packed_captured[name], separate_captured[name])

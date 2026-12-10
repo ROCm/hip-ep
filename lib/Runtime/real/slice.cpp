@@ -487,9 +487,8 @@ int wrap_slice_static(RuntimeState *state, void *data, void *output,
     return -1;
   }
   return execution_status.Finish(hip_slice(
-                   hipdnn_ep_state_get_stream(state), data, output, data_shape,
-                   output_shape, output_shape, starts, steps,
-                   static_cast<int>(rank), hip_dtype));
+      hipdnn_ep_state_get_stream(state), data, output, data_shape, output_shape,
+      output_shape, starts, steps, static_cast<int>(rank), hip_dtype));
 }
 
 int wrap_slice(RuntimeState *state, void *data, void *starts, void *ends,

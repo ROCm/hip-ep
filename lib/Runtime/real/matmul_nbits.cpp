@@ -593,10 +593,10 @@ int wrap_matmul_nbits(RuntimeState *state, int op_state_slot, const void *A,
         return std::string(b);
       },
       state);
-  return execution_status.Finish(run_matmul_nbits(
-                          state, op_state_slot, A, B, scales, zero_points,
-                          g_idx, bias, output, M, N, K, batch_count, bits,
-                          block_size, data_type, zp_elem_size, scale_data_type));
+  return execution_status.Finish(
+      run_matmul_nbits(state, op_state_slot, A, B, scales, zero_points, g_idx,
+                       bias, output, M, N, K, batch_count, bits, block_size,
+                       data_type, zp_elem_size, scale_data_type));
 }
 
 namespace {
@@ -1117,14 +1117,13 @@ int wrap_matmul_nbits_group(
 
   if (!silu) {
     for (int64_t s = 0; s < nseg; ++s) {
-      int rc = run_matmul_nbits(state, op_state_slot, A, Bs[s], Ss[s], Zs[s],
-                                nullptr, nullptr, Os[s], M, Ns[s], K,
-                                batch_count, bits, block_size,
-                                elem_size == 2 ? HIPDNN_EP_DATATYPE_HALF
-                                               : HIPDNN_EP_DATATYPE_FLOAT,
-                                /*zp_elem_size=*/1,
-                                scale_elem_size == 2 ? HIPDNN_EP_DATATYPE_HALF
-                                                     : HIPDNN_EP_DATATYPE_FLOAT);
+      int rc = run_matmul_nbits(
+          state, op_state_slot, A, Bs[s], Ss[s], Zs[s], nullptr, nullptr, Os[s],
+          M, Ns[s], K, batch_count, bits, block_size,
+          elem_size == 2 ? HIPDNN_EP_DATATYPE_HALF : HIPDNN_EP_DATATYPE_FLOAT,
+          /*zp_elem_size=*/1,
+          scale_elem_size == 2 ? HIPDNN_EP_DATATYPE_HALF
+                               : HIPDNN_EP_DATATYPE_FLOAT);
       if (rc != 0)
         return execution_status.Finish(rc);
     }
@@ -1140,14 +1139,13 @@ int wrap_matmul_nbits_group(
   void *up = hipdnn_ep_state_get_matmul_group_scratch(state);
   void *proj[2] = {out0, up};
   for (int s = 0; s < 2; ++s) {
-    int rc = run_matmul_nbits(state, op_state_slot, A, Bs[s], Ss[s], Zs[s],
-                              nullptr, nullptr, proj[s], M, N0, K, batch_count,
-                              bits, block_size,
-                              elem_size == 2 ? HIPDNN_EP_DATATYPE_HALF
-                                             : HIPDNN_EP_DATATYPE_FLOAT,
-                              /*zp_elem_size=*/1,
-                              scale_elem_size == 2 ? HIPDNN_EP_DATATYPE_HALF
-                                                   : HIPDNN_EP_DATATYPE_FLOAT);
+    int rc = run_matmul_nbits(
+        state, op_state_slot, A, Bs[s], Ss[s], Zs[s], nullptr, nullptr, proj[s],
+        M, N0, K, batch_count, bits, block_size,
+        elem_size == 2 ? HIPDNN_EP_DATATYPE_HALF : HIPDNN_EP_DATATYPE_FLOAT,
+        /*zp_elem_size=*/1,
+        scale_elem_size == 2 ? HIPDNN_EP_DATATYPE_HALF
+                             : HIPDNN_EP_DATATYPE_FLOAT);
     if (rc != 0)
       return execution_status.Finish(rc);
   }

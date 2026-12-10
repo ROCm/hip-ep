@@ -4778,7 +4778,8 @@ MutableOperandRange GatedDeltaNetStateReplayOp::getDpsInitsMutable() {
 }
 
 void GatedDeltaNetStateReplayOp::getEffects(
-    SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>> &effects) {
+    SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>>
+        &effects) {
   emitDpsMemoryEffects(getDpsInputOperands(), getDpsInitsMutable(), effects);
 }
 

@@ -3,21 +3,21 @@
  * Licensed under the MIT License.
  */
 
+#include "../execution_status.h"
 #include "../hipdnn_ep_runtime.h"
 #include "../op_profile.h"
-#include "../execution_status.h"
 #include "hip_custom_kernels.h"
-#include "runtime_types.h"
 #include "runtime_state_internal.h"
+#include "runtime_types.h"
 
 #include <algorithm>
 #include <atomic>
 #include <climits>
 #include <cmath>
 #include <cstdio>
-#include <string>
 #include <cstdlib>
 #include <limits>
+#include <string>
 #include <vector>
 
 namespace {
@@ -99,7 +99,9 @@ int wrap_paged_attention_int8(
       "paged_attention_int8",
       [&] {
         char b[96];
-        snprintf(b, sizeof(b), "t=%lld,b=%lld,h=%lld,kvh=%lld", (long long)tokens, (long long)batch, (long long)heads, (long long)kv_heads);
+        snprintf(b, sizeof(b), "t=%lld,b=%lld,h=%lld,kvh=%lld",
+                 (long long)tokens, (long long)batch, (long long)heads,
+                 (long long)kv_heads);
         return std::string(b);
       },
       state);
@@ -336,7 +338,8 @@ static int RunPagedAttentionBf16(
       "paged_attention_bf16",
       [&] {
         char b[96];
-        snprintf(b, sizeof(b), "t=%lld,b=%lld", (long long)tokens, (long long)batch);
+        snprintf(b, sizeof(b), "t=%lld,b=%lld", (long long)tokens,
+                 (long long)batch);
         return std::string(b);
       },
       state);
@@ -464,7 +467,9 @@ int wrap_paged_attention_separate(
       "paged_attention",
       [&] {
         char b[96];
-        snprintf(b, sizeof(b), "t=%lld,b=%lld,h=%lld,kvh=%lld", (long long)tokens, (long long)batch, (long long)heads, (long long)kv_heads);
+        snprintf(b, sizeof(b), "t=%lld,b=%lld,h=%lld,kvh=%lld",
+                 (long long)tokens, (long long)batch, (long long)heads,
+                 (long long)kv_heads);
         return std::string(b);
       },
       state);
@@ -492,18 +497,20 @@ int wrap_paged_attention_separate(
     return wrap_paged_attention_generic(
         state, query, key, value, past_key, past_value, cumulative,
         past_lengths, table, nullptr, nullptr, output, present_key,
-        present_value, heads, kv_heads, 0, 0, -1, scale, tokens,
-        heads * 256, sizeof(uint16_t), batch, key_blocks, key_page_size,
-        256, table_columns);
+        present_value, heads, kv_heads, 0, 0, -1, scale, tokens, heads * 256,
+        sizeof(uint16_t), batch, key_blocks, key_page_size, 256, table_columns);
   }
   void *decode_scratch = nullptr;
-  const char *decode_wmma = std::getenv("HIPDNN_EP_EXPERIMENTAL_PAGED_DECODE_WMMA");
+  const char *decode_wmma =
+      std::getenv("HIPDNN_EP_EXPERIMENTAL_PAGED_DECODE_WMMA");
   if (decode_wmma && std::string(decode_wmma) == "1" &&
-      input_dtype == HIP_DTYPE_FLOAT16 && batch == 1 &&
-      tokens > 0 && tokens <= 8 && heads > 0 && heads <= 65535) {
+      input_dtype == HIP_DTYPE_FLOAT16 && batch == 1 && tokens > 0 &&
+      tokens <= 8 && heads > 0 && heads <= 65535) {
     const size_t bytes = static_cast<size_t>(tokens) * heads *
-                         HIP_PAGED_DECODE_SPLITS * HIP_PAGED_DECODE_PARTIAL_WIDTH * sizeof(float);
-    decode_scratch = hipdnn_ep_state_reserve_paged_attention_scratch(state, bytes);
+                         HIP_PAGED_DECODE_SPLITS *
+                         HIP_PAGED_DECODE_PARTIAL_WIDTH * sizeof(float);
+    decode_scratch =
+        hipdnn_ep_state_reserve_paged_attention_scratch(state, bytes);
     if (!decode_scratch) {
       std::fprintf(stderr, "HIP paged decode WMMA scratch allocation failed\n");
       return RecordFailure(stream, error);
@@ -545,7 +552,9 @@ int wrap_paged_attention(RuntimeState *state, void *query, void *past_key,
       "paged_attention_fused",
       [&] {
         char b[96];
-        snprintf(b, sizeof(b), "t=%lld,b=%lld,h=%lld,kvh=%lld", (long long)tokens, (long long)batch, (long long)num_heads, (long long)kv_num_heads);
+        snprintf(b, sizeof(b), "t=%lld,b=%lld,h=%lld,kvh=%lld",
+                 (long long)tokens, (long long)batch, (long long)num_heads,
+                 (long long)kv_num_heads);
         return std::string(b);
       },
       state);
@@ -575,18 +584,16 @@ int wrap_paged_attention(RuntimeState *state, void *query, void *past_key,
   return status;
 }
 
-int wrap_paged_attention_generic(RuntimeState *state, void *query, void *key,
-                         void *value, void *key_cache, void *value_cache,
-                         void *cumulative_sequence_length, void *past_seqlens,
-                         void *block_table, void *cos_cache, void *sin_cache,
-                         void *output, void *key_cache_out,
-                         void *value_cache_out, int64_t num_heads,
-                         int64_t kv_num_heads, int64_t do_rotary,
-                         int64_t rotary_interleaved, int64_t local_window_size,
-                         float scale, int64_t num_tokens, int64_t query_dim1,
-                         int64_t element_size_bytes, int64_t batch,
-                         int64_t num_blocks, int64_t block_size,
-                         int64_t head_size, int64_t max_blocks) {
+int wrap_paged_attention_generic(
+    RuntimeState *state, void *query, void *key, void *value, void *key_cache,
+    void *value_cache, void *cumulative_sequence_length, void *past_seqlens,
+    void *block_table, void *cos_cache, void *sin_cache, void *output,
+    void *key_cache_out, void *value_cache_out, int64_t num_heads,
+    int64_t kv_num_heads, int64_t do_rotary, int64_t rotary_interleaved,
+    int64_t local_window_size, float scale, int64_t num_tokens,
+    int64_t query_dim1, int64_t element_size_bytes, int64_t batch,
+    int64_t num_blocks, int64_t block_size, int64_t head_size,
+    int64_t max_blocks) {
   ExecutionStatusGuard execution_status(state);
   (void)cos_cache;
   (void)sin_cache;

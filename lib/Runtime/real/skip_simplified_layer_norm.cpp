@@ -30,8 +30,8 @@
 int wrap_skip_simplified_layer_norm(
     RuntimeState *state, void *input, void *skip, void *gamma, void *bias,
     void *output, void *input_skip_bias_sum, int64_t input_num_elements,
-    int64_t gamma_num_elements, int64_t data_type, float epsilon,
-    void *a_quant, void *a_scale, int64_t quant_block_size) {
+    int64_t gamma_num_elements, int64_t data_type, float epsilon, void *a_quant,
+    void *a_scale, int64_t quant_block_size) {
   ExecutionStatusGuard execution_status(state);
   OP_PROFILE(
       "skip_layernorm",

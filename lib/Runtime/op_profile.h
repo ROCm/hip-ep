@@ -34,8 +34,7 @@ void op_profile_resolve_and_print(OpProfileState *ps);
 void op_profile_add_pending(OpProfileState *ps, const std::string &name,
                             const std::string &shape, int markerIndex,
                             double cpuMs, int64_t bytes = 0,
-                            double cpuStartUs = 0.0,
-                            int startMarkerIndex = -1);
+                            double cpuStartUs = 0.0, int startMarkerIndex = -1);
 // Add H2D/Compute/D2H pipeline spans (ms) for the most recently resolved
 // inference to the chrome trace's dedicated tracks. No-op unless tracing is on.
 void op_profile_add_io_spans(OpProfileState *ps, double h2dMs, int64_t h2dBytes,
@@ -182,8 +181,7 @@ struct OpProfileScope {
 #define OP_ROCTX_MARK(step) hipdnn_ep_roctx_mark(step)
 
 #define OP_PROFILE(opname, shape_fn, state_arg)                                \
-  OP_PROFILE_BYTES(                                                            \
-      opname, shape_fn, [] { return (int64_t)0; }, state_arg)
+  OP_PROFILE_BYTES(opname, shape_fn, [] { return (int64_t)0; }, state_arg)
 
 // Like OP_PROFILE but also records the op's data footprint (bytes moved) so the
 // [PERF] table can report achieved GB/s and % of the memory roofline. bytes_fn
