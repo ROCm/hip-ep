@@ -50,9 +50,10 @@ int wrap_nonzero(RuntimeState *state, void *input, void *output,
     hipStream_t s = static_cast<hipStream_t>(hipdnn_ep_state_get_stream(state));
     hipError_t err = hipMemsetAsync(count_ptr, 0, sizeof(int32_t), s);
     if (err != hipSuccess) {
-      fprintf(stderr,
-              "[REAL] wrap_nonzero: empty-input hipMemsetAsync failed: %s\n",
-              hipGetErrorString(err));
+      fprintf(
+          stderr,
+          "error: [REAL] wrap_nonzero: empty-input hipMemsetAsync failed: %s\n",
+          hipGetErrorString(err));
       return -1;
     }
     RUNTIME_DEBUG_LOG("[REAL] wrap_nonzero: empty input -- count=0\n");
@@ -60,21 +61,22 @@ int wrap_nonzero(RuntimeState *state, void *input, void *output,
   }
 
   if (!state || !input || !output || !count_ptr || !input_dims) {
-    RUNTIME_DEBUG_LOG("[REAL] wrap_nonzero: null required argument\n");
+    fprintf(stderr, "error: [REAL] wrap_nonzero: null required argument\n");
     return -1;
   }
   if (input_num_elements < 0 || input_rank <= 0) {
-    RUNTIME_DEBUG_LOG("[REAL] wrap_nonzero: invalid dimensions "
-                      "(input_num_elements=%lld, input_rank=%lld)\n",
-                      (long long)input_num_elements, (long long)input_rank);
+    fprintf(stderr,
+            "error: [REAL] wrap_nonzero: invalid dimensions "
+            "(input_num_elements=%lld, input_rank=%lld)\n",
+            (long long)input_num_elements, (long long)input_rank);
     return -1;
   }
 
   int hip_dtype = nonzero_hipdnn_to_hip_dtype(input_data_type);
   if (hip_dtype < 0) {
-    fprintf(stderr, "[REAL] wrap_nonzero: unsupported data_type=%s(%lld)\n",
-            hipdnn_ep_datatype_name(input_data_type),
-            (long long)input_data_type);
+    fprintf(
+        stderr, "error: [REAL] wrap_nonzero: unsupported data_type=%s(%lld)\n",
+        hipdnn_ep_datatype_name(input_data_type), (long long)input_data_type);
     return -1;
   }
 
