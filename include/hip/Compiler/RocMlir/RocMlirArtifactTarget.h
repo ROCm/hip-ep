@@ -56,8 +56,9 @@ resolveRocMlirSettings(const std::optional<std::string> &rocmlirOption,
 /// without ENABLE_ROCMLIRTRITON, and HIPDNN_EP_WINOGRAD off).
 ///
 /// The rocMLIR part is the GPU arch, plus `+autotune=<space>` when
-/// benchmarking is on. There is no `+lut=` suffix, whether or not the shipped
-/// problem-cache LUT was consulted. HIPDNN_EP_WINOGRAD appends
+/// benchmarking is on, and `+attention` (`+attention-f32=<bytes>` with an f32
+/// cutoff) when attention merges. There is no `+lut=` suffix, whether or not
+/// the shipped problem-cache LUT was consulted. HIPDNN_EP_WINOGRAD appends
 /// `+winograd=<gfx>+cu=<n>` (resolveWinogradDeviceTarget), the GPU the
 /// AMDMLSS kernels are linked and sized for. The model cache / EPContext
 /// identity is derived from the graph alone, so an artifact that carries an
