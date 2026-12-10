@@ -75,7 +75,8 @@ weights in any of GGML's block formats but the ternary ones
 the I-quants IQ1_S to IQ4_XS, and Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, IQ4_NL and
 MXFP4) or dense F32/F16, F16 KV caches, and the operations
 `lib/HipepBackend/Ops.cpp` lists - `ADD`, `MUL`, `RMS_NORM`, `MUL_MAT` (by
-packed, F32, F16 or BF16 weights), `ROPE` (normal, NEOX and multi-section,
+packed, F32, F16 or BF16 weights; a packed weight of a matrix per head, a
+latent attention's, decoded each run for a dense batched product), `ROPE` (normal, NEOX and multi-section,
 with YaRN), `GLU` (SwiGLU, SWIGLU_OAI, GEGLU and GEGLU_ERF,
 of two operands or the halves of one), `GET_ROWS` (F32, or the rows of one
 packed table, decoded), `SET_ROWS` (F32 rows
