@@ -573,6 +573,12 @@ bool CompilerDriver::runMLIRPasses(
       // outline a kernel around it.
       headPm.addNestedPass<mlir::func::FuncOp>(
           mlir::hip::createDecomposeConvTransposePass());
+      // Size dynamic hip.if outputs while the caller-side shape arithmetic is
+      // still plain HIP ops; the rocMLIR fusion may outline it into opaque
+      // hip.rocmlir kernels. The tail's run is then a no-op.
+      headPm.addPass(mlir::hip::createInferShapesPass());
+      headPm.addPass(
+          mlir::hip::createResolveIfResultDimsPass(fileSystem_ != nullptr));
       headPm.addPass(mlir::createCanonicalizerPass());
       mlir::hip::FuseRocMlirAnchorPassOptions fuseOpts;
       fuseOpts.arch = mlir::hip::resolveRocMlirArch();
@@ -760,6 +766,7 @@ bool CompilerDriver::runMLIRPasses(
         mlir::hip::kDefaultExternalizeMinNumElements;
     tailOpts.skipConstantData = options.skip_constant_data;
     tailOpts.qmoeExpertOffload = options.qmoe_expert_offload;
+    tailOpts.allowMemoryShapeConstants = fileSystem_ != nullptr;
     mlir::hip::buildOnnxToHipPipelineTail(pm, tailOpts, fileSystem_);
 
     mlir::hip::HipToLLVMPipelineOptions rocMlirLlvmOpts;
@@ -796,6 +803,9 @@ bool CompilerDriver::runMLIRPasses(
         mlir::hip::kDefaultExternalizeMinNumElements;
     onnxToHipOpts.skipConstantData = options.skip_constant_data;
     onnxToHipOpts.qmoeExpertOffload = options.qmoe_expert_offload;
+    // The EP injects a FileSystem and keeps the importer's memory-backed
+    // initializers alive for the whole compile.
+    onnxToHipOpts.allowMemoryShapeConstants = fileSystem_ != nullptr;
 
     mlir::hip::buildOnnxToHipPipeline(pm, onnxToHipOpts, fileSystem_);
 

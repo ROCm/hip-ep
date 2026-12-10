@@ -69,6 +69,10 @@ struct OnnxToHipPipelineOptions
       llvm::cl::desc("With skip-constant-data, serve eligible hip.qmoe expert "
                      "tables from disk through the runtime expert cache"),
       llvm::cl::init(true)};
+  /// Lets hip-resolve-if-result-dims read shape tensors held by memory-address
+  /// carriers. Deliberately not a textual option: only an in-process caller
+  /// that owns the importer's storage may set it.
+  bool allowMemoryShapeConstants = false;
 };
 
 /// Pipeline options for the HIP-to-LLVM lowering pipeline.
