@@ -1629,6 +1629,16 @@ HIP_KERNEL_API int hip_top_k(void* stream, const void* data, void* values,
                              int hip_dtype, void* workspace,
                              size_t workspace_bytes);
 
+// Optional synchronous token selection for one contiguous FP16 vocabulary row.
+// Query support on the current HIP device. A zero scratch size rejects a shape.
+// Caller supplies device scratch and consumes the host token before reuse.
+// A successful call returning token -1 requests the caller's reference sampler.
+HIP_KERNEL_API int hip_token_selection_supported_v1();
+HIP_KERNEL_API size_t hip_token_selection_scratch_v1(int64_t vocab, int k, int excluded);
+HIP_KERNEL_API int hip_token_selection_pick_v1(
+    const void* logits, int64_t vocab, int k, float p, float temperature, double uniform,
+    const int32_t* masked, int nmask, void* storage, size_t capacity, int32_t* host_id);
+
 // Fill `output` with Normal(mean, scale) samples. `shape` has `rank` dims
 // (rank 0 is one element). `seed` selects the counter-hash generator.
 // `hip_dtype` is f16, bf16, f32, or f64.
