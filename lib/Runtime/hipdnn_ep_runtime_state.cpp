@@ -462,8 +462,6 @@ static int initialize_state_handles(RuntimeState **out_state) {
   state->workspace_size = 0;
   state->matmul_nbits_fp16_scratch = nullptr;
   state->matmul_nbits_fp16_scratch_size = 0;
-  state->paged_attention_scratch = nullptr;
-  state->paged_attention_scratch_size = 0;
   state->host_scratch_base = nullptr;
   state->host_scratch_size = 0;
   // Start with no output allocator (null context + callback). The EP installs
@@ -488,8 +486,12 @@ static int initialize_state_handles(RuntimeState **out_state) {
   state->qsigmoid_scratch_size = 0;
   state->matmul_dp4a_scratch = nullptr;
   state->matmul_dp4a_scratch_size = 0;
+  state->matmul_group_scratch = nullptr;
+  state->matmul_group_scratch_size = 0;
   state->la_scratch = nullptr;
   state->la_scratch_size = 0;
+  state->paged_attention_scratch = nullptr;
+  state->paged_attention_scratch_size = 0;
   state->gqa_fp32_adapter_scratch = nullptr;
   state->gqa_fp32_adapter_scratch_size = 0;
   state->zp_unpack_cache = nullptr;
@@ -1072,11 +1074,6 @@ int hipdnn_ep_state_cleanup(RuntimeState *state) {
     HIP_CLEANUP(
         hipdnn_ep_state_device_free(state, state->matmul_nbits_fp16_scratch));
   }
-  if (state->paged_attention_scratch) {
-    HIP_CLEANUP(
-        hipdnn_ep_state_device_free(state, state->paged_attention_scratch));
-  }
-
   // Free qmoe device scratch + pinned host mirror (if allocated)
   if (state->qmoe_scratch) {
     HIP_CLEANUP(hipdnn_ep_state_device_free(state, state->qmoe_scratch));
@@ -1113,11 +1110,20 @@ int hipdnn_ep_state_cleanup(RuntimeState *state) {
   if (state->matmul_dp4a_scratch) {
     HIP_CLEANUP(hipdnn_ep_state_device_free(state, state->matmul_dp4a_scratch));
   }
+  if (state->matmul_group_scratch) {
+    HIP_CLEANUP(
+        hipdnn_ep_state_device_free(state, state->matmul_group_scratch));
+  }
 
   // Free the linear-attention chunk-parallel prefill scratch (if allocated).
   // The stream sync above has drained any in-flight prefill still reading it.
   if (state->la_scratch) {
     HIP_CLEANUP(hipdnn_ep_state_device_free(state, state->la_scratch));
+  }
+
+  if (state->paged_attention_scratch) {
+    HIP_CLEANUP(
+        hipdnn_ep_state_device_free(state, state->paged_attention_scratch));
   }
 
   if (state->gqa_fp32_adapter_scratch) {
@@ -2054,6 +2060,47 @@ int hipdnn_ep_state_ensure_matmul_dp4a_scratch(RuntimeState *state,
   return 0;
 }
 
+void *hipdnn_ep_state_get_matmul_group_scratch(RuntimeState *state) {
+  return state ? state->matmul_group_scratch : nullptr;
+}
+
+int hipdnn_ep_state_ensure_matmul_group_scratch(RuntimeState *state,
+                                                size_t needed_size) {
+  if (!state)
+    return -1;
+  if (needed_size == 0 || state->matmul_group_scratch_size >= needed_size)
+    return 0;
+
+  size_t alloc_size = needed_size;
+  if (state->matmul_group_scratch_size > 0) {
+    size_t grown =
+        state->matmul_group_scratch_size + state->matmul_group_scratch_size / 2;
+    if (grown > alloc_size)
+      alloc_size = grown;
+  }
+
+  if (state->matmul_group_scratch) {
+    if (state->stream) {
+      hipStreamSynchronize(state->stream);
+    }
+    HIP_CLEANUP(
+        hipdnn_ep_state_device_free(state, state->matmul_group_scratch));
+    state->matmul_group_scratch = nullptr;
+    state->matmul_group_scratch_size = 0;
+  }
+
+  if (hipdnn_ep_state_device_alloc(state, &state->matmul_group_scratch,
+                                   alloc_size) != hipSuccess) {
+    fprintf(stderr,
+            "hipdnn_ep_state_ensure_matmul_group_scratch: hipMalloc failed for "
+            "%zu bytes\n",
+            alloc_size);
+    return -1;
+  }
+  state->matmul_group_scratch_size = alloc_size;
+  return 0;
+}
+
 // Linear-attention chunk-parallel prefill scratch pool. Same grow-on-demand /
 // never-shrink policy as conv_scratch / qmoe_scratch, freed in cleanup. Holds
 // the per-(head,chunk) Uloc/W/rlast/alast tiles + chunk-start states for one
@@ -2102,6 +2149,10 @@ int hipdnn_ep_state_ensure_la_scratch(RuntimeState *state, size_t needed_size) {
   }
   state->la_scratch_size = alloc_size;
   return 0;
+}
+
+void *hipdnn_ep_state_get_paged_attention_scratch(RuntimeState *state) {
+  return state ? state->paged_attention_scratch : nullptr;
 }
 
 void *hipdnn_ep_state_get_error_flag_device_ptr(RuntimeState *state) {

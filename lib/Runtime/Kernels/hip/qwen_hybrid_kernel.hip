@@ -582,7 +582,7 @@ int RunGatedDelta(
   return hipdnn_device_execution_status(hipGetLastError());
 }
 
-extern "C" HIP_KERNEL_API int hip_varlen_causal_conv(
+extern "C" HIP_KERNEL_API int hip_varlen_causal_conv_bounded(
     void *stream, const void *input, const void *weight,
     const int32_t *cumulative, const void *bias, const void *past,
     void *output, void *present, int64_t tokens, int64_t batch,

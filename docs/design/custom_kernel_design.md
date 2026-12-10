@@ -311,6 +311,27 @@ What the measurements behind these options showed (gfx1151, int4 prefill shapes 
 
 Every extended entry is forced by index in the `Xfp16_Wu4_Yfp16` kernel unit test through `hip_matmul_nbits_u4_wmma_run_config`, which runs exactly the requested config or fails. On any device other than gfx1151 (`hip_matmul_nbits_u4_wmma_ext_device` returns 0), it launches nothing and the test skips that phase. `update_lut.py` rejects a table naming an entry that `WMMA_EXT_CONFIGS` does not compile.
 
+**Grouped dp4a GEMV** (`hip.matmul_nbits_group`, `hip_matmul_nbits_dp4a_group`). `hip-fusion-transform` groups 2-4 int4 `hip.matmul_nbits` ops that read the same fp16 activation, such as a layer's q/k/v or its MLP gate and up. A projection read only through column slices becomes one member per slice. To be grouped, members need no `g_idx` and no bias, the same K, block_size and scale type, and either no zero points or packed uint8 zero points on every member. For one activation row, the runtime quantizes the row to int8 once (`hip_matmul_nbits_quant_act_i8`, one scale per quantization block) and computes every projection in one launch:
+
+- Epilogue 0 (concat) writes each projection to its own output. Each segment keeps the column tiles it would have alone.
+- Epilogue 1 (silu_mul) applies when two weights have equal N and their only consumer is SiLU(gate) * up. It computes the same columns of both weights and writes silu(gate) * up. Each intermediate is rounded to fp16, as in the unfused Sigmoid and Mul graph.
+
+Other row counts run each projection through the MatMulNBits kernels. The silu_mul form writes gate into the output and up into `matmul_group_scratch`, then applies `hip_matmul_nbits_silu_mul` in place. That scratch is M * N * 2 bytes, owned by the session, grown by 1.5x and freed at session destroy.
+
+The launch config is one of the 29 dp4a GEMV configs (`kGemvConfigs`: 32-1024 threads, tile_n 1-16; the silu_mul form halves tile_n). It is tuned on the grouped kernel itself, per group shape (`getOrTuneDp4aGroupConfig`), with the widest segment's single-weight config as the seed, and cached in-process only. The tuner keeps the seed when the seed runs under 0.1 ms, or when no candidate beats it by 5%. `HIPDNN_EP_MATMUL_DP4A_CFG` pins it, as it pins the other dp4a GEMVs. A session's first decode step pays for this tuning once.
+
+**Producer-written activation copies.** When a group's activation comes straight from `hip.skip_rms_norm`, `hip.hyper_connection_pre_mix` or `hip.hyper_connection_post_mix_norm`, that producer also writes the int8 copy (`quant_outputs`, `quant_block_size = 32`). Its layout and rounding match `hip_matmul_nbits_quant_act_i8`, and the group reads it (`quantized(...)`) instead of quantizing the row. Both sides test `hip_norm_quant_supported(rows, K, 32)` (one fp16 row, K % 32 == 0), so they agree without a flag between them. A shape outside that test falls back to the plain producer plus the group's own quantization. The post-mix norm's copy covers the flattened `branches * hidden` row. A branch that does not start on a 32-element boundary takes the plain kernel plus the standalone quantizer, which writes the same bytes.
+
+The post-mix norm serves calls of up to 64 (row, branch) pairs with hidden <= 4096 from a 1024-thread block per pair, and larger calls from 256 threads. The two kernels sum the squares in different orders, so `normed` for a row can differ by one fp16 ulp, or a few fp32 ulps, depending on the call's row count. `residual` does not depend on it.
+
+The `group` phase of the `Xfp16_Wu4_Yfp16` kernel unit test runs on every coverage tier and checks these contracts directly:
+
+- every producer copy equals `hip_matmul_nbits_quant_act_i8` of the producer's fp16 output, byte for byte;
+- every producer's fp16 outputs equal its plain entry point's;
+- the group's result from a prefilled copy equals its result from its own quantization;
+- the grouped outputs match the CPU reference;
+- the 1024-thread post-mix norm stays within the ulp bound of the 256-thread kernel across row counts.
+
 ## Key Design Decisions
 
 - **Per-arch SHARED library, not static lib**: One `custom_kernels_<arch>.{dll,so}` per arch in `HIP_ARCHITECTURES`, each with a single fatbin slice. Co-located with the EP binary; `LlvmIrJit::create` `dlopen`s the matching variant at JIT init based on `gcnArchName`. Per-model bitcode stays free of GPU code, which is what keeps it OS-portable and bytewise-stable across model recompiles when only the host CRT changes.

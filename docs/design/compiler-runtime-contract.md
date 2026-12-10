@@ -18,6 +18,8 @@ Licensed under the MIT License.
 - [Embedding Mechanism](#embedding-mechanism)
 - [Current Fields](#current-fields)
 - [Generated-Code Runtime Inputs](#generated-code-runtime-inputs)
+- [Operation Runtime Calls](#operation-runtime-calls)
+- [Inference Failure Propagation](#inference-failure-propagation)
 - [Consumers](#consumers)
 - [Design Principles](#design-principles)
 - [Related Documents](#related-documents)
@@ -72,17 +74,66 @@ opening the artifact. `NATIVE` is available only when the EP is built with
 setup throws `std::runtime_error`. See [native-vs-ir-comparison.md](../native-vs-ir-comparison.md).
 
 `Metadata.rocmlir_arch` records what the embedded rocMLIR code objects were
-built for, not only the GPU arch: it is `hip::compiler::rocMlirArtifactTarget()`,
-which is empty when `HIPDNN_EP_ROCMLIR` was off, the arch alone when rocMLIR
-compiled with default perfConfigs (`gfx1151`), and the arch with an
-`+autotune=<space>` suffix when `HIPDNN_EP_ROCMLIR_AUTOTUNE` selected
-benchmarked ones (`gfx1151+autotune=quick`). The perfConfig a kernel was tuned
-to is baked into its code object, so a tuned and an untuned artifact are not
-interchangeable even on the same GPU.
+built for, not only the GPU arch: it is `hip::compiler::rocMlirArtifactTarget(settings)`
+of the session's rocMLIR settings (provider options `rocmlir` /
+`rocmlir_autotune` over `HIPDNN_EP_ROCMLIR` / `HIPDNN_EP_ROCMLIR_AUTOTUNE`, see
+[compilation-options.md](compilation-options.md#rocmlir-selection)),
+which is empty when rocMLIR was off, the arch with an
+`+autotune=<space>` suffix when rocMLIR benchmarked perfConfigs
+(`gfx1151+autotune=quick`, `gfx1151+autotune=full`), and the arch alone when
+`HIP_ROCMLIR_SKIP_BENCHMARKING` compiled the default perfConfig (`gfx1151`).
+There is no `+lut=` fingerprint. A non-empty `rocmlir_autotune` /
+`HIPDNN_EP_ROCMLIR_AUTOTUNE` skips the shipped `tools/problem-cache/lut/*.fb`; when it is unset, the shipped
+table is consulted before the search. Either table answers only for an
+identical problem string. A miss borrows the nearest measured tile of the same
+kernel kind only when nearest-config lookup is on:
+`HIPDNN_EP_ROCMLIR_NEAREST_CONFIG=1` in either binary, or
+`--enable-nearest-config` on `hip-rocmlir-compiler`. It is off by default, and
+the artifact suffix does not record it. `hip-rocmlir-compiler` still honors
+`--enable-problem-cache-rw` ahead of the search.
+The flag names a LUT JSON file (the document it writes) and merges the
+compile's search winners back into it; a file it would refuse to rewrite stops
+the compile before it starts; an external `.fb` is never accepted. The
+provider's counterpart of the flag is
+`HIPDNN_EP_ROCMLIR_PROBLEM_CACHE_RW=<file.json>`, which reads and updates the
+file the same way, except that a file it cannot use or update is reported and
+the compile still succeeds. The variable is ignored, with a message, when autotune is off.
+`hip-rocmlir-compiler` and
+the ONNX Runtime provider both read the skip variable: unset or `0`
+benchmarks. A present empty value skips, and so does any other value. Autotune
+otherwise runs for a rocMLIR session. Unset `HIPDNN_EP_ROCMLIR_AUTOTUNE`
+selects `quick`. `quick`, `full`, and `exhaustive` are the only accepted
+values; anything else warns and stays on quick.
+That tool writes LLVM bitcode; it does not stamp `Metadata.rocmlir_arch`.
+The perfConfig a kernel was tuned to is baked into its code object, so a tuned
+and an untuned artifact are not interchangeable even on the same GPU.
+Every rocMLIR kernel carries `rock.num_cu` when a compute-unit count is known.
+The arch and the count come from the same device: the calling thread's current
+HIP device, the one the runtime dispatches to (`multiProcessorCount`, WGPs on
+RDNA). There is no override: the device's count is used only when the device
+is the target arch; with `ROCK_ARCH` naming another chip (or no device) the
+count is not set (0) and rocMLIR assumes the arch's minimum, so a count read
+from one chip never tunes, or keys the problem cache for, another. The count
+changes the tile grouping and which split-K variants the tuning space holds,
+and it is the second field of every problem-cache key, so a known count adds a
+`+cu=<n>` suffix (`gfx1151+autotune=quick+cu=20`). Full and
+exhaustive tuning add split-K variants of every tile
+(`rock.enable_splitk_for_tuning`) only with `HIPDNN_EP_ROCMLIR_SPLITK=1`, which
+adds `+splitk` to those spaces; quick tuning always searches the quick list as
+is, including its split-K entries. A split-K candidate is timed with
+the zero fill of its output, as at inference.
+`HIPDNN_EP_ROCMLIR_NO_STANDALONE_ELEMENTWISE` adds a `+no-standalone-ew` suffix
+after that, because it changes which ops run as rocMLIR kernels
+(`gfx1151+autotune=quick+cu=20+no-standalone-ew`).
 
 The EP refuses to load an artifact whose recorded value differs from the current
-one. Compilation fails outright if autotuning was requested but no HIP device
-could be reached, so the suffix never claims tuning that did not happen.
+one, using the effective session `rocmlir` / `rocmlir_autotune` provider options
+and environment defaults for both compilation and validation. Recompile after
+changing the target GPU, provider settings, `HIPDNN_EP_ROCMLIR`,
+`HIP_ROCMLIR_SKIP_BENCHMARKING`, `HIPDNN_EP_ROCMLIR_AUTOTUNE`, or
+`HIPDNN_EP_ROCMLIR_SPLITK`. Compilation fails outright if autotuning was requested
+but no HIP device could be reached, so the suffix never claims tuning that did
+not happen.
 
 ### Reusable artifact compatibility
 
@@ -94,6 +145,8 @@ ABI, selected GPU ISA/HIP runtime, compiler/provider options, and precision and
 pipeline environment switches. Changing any recorded execution contract
 requires recompilation; unknown or missing manifest fields fail closed.
 Increment `runtime_abi` when changing an incompatible generated-code contract.
+The merged dtype/optional-output and generic-attention contracts use ABI
+identity `7`; older artifacts must be regenerated.
 
 `ContextProto.source_model_sha256` hashes the source ONNX file, effective graph
 input/output element types and shapes, and sorted initializer contents, including
@@ -137,7 +190,7 @@ manifest rather than interpreting them with a newer runtime.
 part of the suffix: both modes search the same space and record the same kind
 of artifact. `adaptive` (default) is MIGraphX's `adaptive_topk_benchmark`: a
 short coarse pass over every candidate, then bundled launches for the ten
-fastest within 4x of the best (see `include/hip/Compiler/AdaptiveBenchmark.h`).
+fastest within 4x of the best (see `include/hip/Compiler/RocMlir/AdaptiveBenchmark.h`).
 `simple` gives every candidate 20 warmup and 100 timed launches. Benchmark
 inputs hold generated data (floats in [-1, 1), small integers), not zeros.
 
@@ -168,7 +221,7 @@ See [Current Fields](#current-fields) for the purpose of each field.
 
 ## Embedding Mechanism
 
-The `GenerateInterface` pass (`lib/Dialect/Transforms/GenerateInterface.cpp`)
+The `GenerateInterface` pass (`lib/Dialect/Hip/Transforms/GenerateInterface.cpp`)
 builds the FlatBuffers blob from MLIR module attributes and emits two globals
 into the LLVM module with **internal linkage** (not visible to JITted callers
 outside `model.bc`):
@@ -529,7 +582,128 @@ Dequantized tile geometry and the bounded attention scratch are unchanged.
 Residual arithmetic and provider support require separate numerical and
 capacity qualification; successful conversion alone establishes neither.
 
+### rocMLIR kernel dispatch
+
+Each `hip.rocmlir` op lowers to one call:
+
+```text
+wrap_rocmlir(state, kernel_binary, func_name, block_size, grid_size,
+             kernargs, N * sizeof(void*))
+```
+
+- `kernel_binary` is the code object that `hip-fuse-rocmlir-anchor` outlined and
+  rocMLIR compiled. `func_name`, `block_size` and `grid_size` come from the
+  same compile.
+- `kernargs` holds `N` bare device pointers: the `ins` operands in order, then
+  the `outs` operands in order.
+- A kernel can have more than one result. rocMLIR appends one output argument
+  per kernel function result, in result order, so the `outs` order is the
+  result order. Extra results are chain values that are also read outside the
+  kernel.
+- Every operand must be contiguous; the lowering passes no layout metadata.
+
+The runtime wrapper does not depend on the operand count, so a kernel with
+more results needs no runtime change.
+
+A kernel argument that rocMLIR marks `rock.prefill` must hold a given value
+before every launch. A split-K kernel adds its partial sums into its output
+with atomics, so it asks for that output to start at 0. The compile stamps
+these arguments on the op as `prefill` (argument index, bytes per element,
+element bit pattern), and each one lowers to a call before the launch, on the
+same stream:
+
+```text
+wrap_rocmlir_prefill(state, kernargs[index], num_elements, bytes, pattern)
+```
+
+The autotuner fills the same arguments before every candidate launch, so a
+split-K config is timed with its fill.
+
 ---
+
+## Operation Runtime Calls
+
+Typed normalization, matmul, and softmax entry points use runtime dtype codes,
+not element byte widths, to distinguish f16, bf16, and f32. In particular,
+`wrap_skip_simplified_layer_norm` retains its dtype argument and appends optional
+`a_quant`, `a_scale`, and `quant_block_size` arguments. Absent quantized outputs
+are passed as null, null, and zero; quantized copies require uniform f16
+operands. The mixed f16/f32 skip-normalization entry point and the grouped
+matmul entry point retain their explicit per-buffer byte-width contracts.
+The grouped MatMulNBits byte-size ABI represents only f16/f32 activations and
+scales. BF16 projections or BF16 scales remain on the dtype-coded single-op
+path rather than being fused into an indistinguishable two-byte group.
+`hip_softmax_typed` uses dtype codes; `wrap_swish` also receives `input_scale`.
+
+Paged attention has distinct generated-code contracts:
+
+- The bounded optimized paths retain `hip.paged_attention`,
+  `hip.paged_attention_separate`, `hip.paged_attention_int8`, and the BF16
+  variants, along with their corresponding `wrap_paged_attention*` symbols.
+- `hip.paged_attention_generic` uses the upstream general f16 contract,
+  including optional separate K/V, optional rotary tables and metadata,
+  configurable rotary layout/window, and independently allocated cache outputs.
+  Its runtime symbol is `wrap_paged_attention_generic`, not the incompatible
+  optimized packed-query symbol. Arguments are state; query, key, value,
+  key/value caches, cumulative lengths, past lengths, block table, cosine/sine
+  tables, output and output caches; five i64 attributes (heads, KV heads,
+  rotary, interleaved, window); f32 scale; then eight i64 values (token count,
+  query width, element bytes, batch, cache blocks, block size, head size,
+  block-table columns). Missing optional pointers are null.
+  Forwarding rotary/window attributes does not bypass runtime admission:
+  unimplemented generic variants return failure rather than ignoring them.
+
+The converter prefers supported bounded variants and otherwise considers the
+generic f16 path without dropping unsupported optional semantics. Both paths
+return i32 status for the generated failure-propagation machinery.
+Separate-head256 f16 variants remain on `wrap_paged_attention_separate`
+independent of static page size; runtime decides whether to execute the
+optimized aliasing path or delegate distinct-output cases to the generic ABI.
+For overlapping packed-head-64 f16 variants, lowering
+uses the bounded wrapper only when both output caches alias their input caches.
+Identical SSA cache operands prove this statically; otherwise runtime pointer
+equality guards select the bounded call for aliased model bindings and
+`wrap_paged_attention_generic` for distinct outputs. Before the generic call,
+lowering checks metadata lengths, token counts, and cache extents omitted from
+the generic ABI against the bounded contract. Malformed distinct-output
+bindings retain the bounded wrapper's admission failure, never its kernel.
+Eligible separate-head-256 f16 variants always retain
+`wrap_paged_attention_separate`, including graphs with eight inputs and omitted
+rotary tables. Its runtime supports distinct cache outputs by copying unchanged
+cache contents through `wrap_paged_attention_generic`, and keeps the optimized
+no-copy path for aliased model bindings. Both retain the separate wrapper's
+local profiling; experimental decode-WMMA controls apply to the aliased path,
+not the generic fallback. A compiler-level generic conversion would bypass
+that optimized model path. FP32-query, BF16 and INT8
+variants retain their existing bounded contracts and validation.
+
+Slice retains three runtime paths: fully resolved static starts/steps use
+`wrap_slice_static`; constant bounds needing dynamic clamping use host arrays
+and `wrap_slice_host`; device-resident dynamic bounds use `wrap_slice_typed`.
+The converter preserves exact-result views independently of this dispatch.
+
+## Inference Failure Propagation
+
+Generated inference graphs check `i32` results from `wrap_*` calls and the
+If/Loop/Scan runtime drivers. Zero continues execution; a nonzero result
+exits the current graph body and travels through any control-flow callback
+and then through `main_graph` and `inference_compute`. The first status is
+preserved even if stream synchronization also fails. The EP reports failure
+without publishing or copying graph outputs. Runtime wrappers should return
+status codes rather than throw through generated code. Other runtime calls,
+including void-declared calls and pointer-returning allocations, are not
+checked by this mechanism.
+
+The failure path stops submitting graph operations; it does not cancel work
+already queued on the GPU. It drains that work before returning input buffers
+to the pool. HIPSR also tracks its graph-local host heap temporaries so the
+early exit can release any whose normal deallocations were skipped. Device
+errors that occur after a successful launch still use the final stream sync
+and device error flag checks.
+
+The public `inference_compute(state, inputs) -> i32` ABI does not change.
+Existing compiled artifacts retain their old graph code and must be
+regenerated to pick up the status checks.
 
 ## Consumers
 

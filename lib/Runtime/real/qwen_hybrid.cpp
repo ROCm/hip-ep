@@ -73,7 +73,7 @@ int wrap_varlen_causal_conv(RuntimeState *state, void *input, void *weight,
   int status = -1;
   if (batch > 0 && batch < INT64_MAX && present_batch == batch &&
       cumulative_count == batch + 1 && output_tokens == tokens)
-    status = hip_varlen_causal_conv(
+    status = hip_varlen_causal_conv_bounded(
         stream, input, weight, static_cast<const int32_t *>(cumulative), bias,
         past, output, present, tokens, batch, channels, error, input_dtype);
   return finish(state, stream, error, status, "VarlenCausalConvWithState");

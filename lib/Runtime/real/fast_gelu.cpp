@@ -42,25 +42,27 @@ HIPDNN_EP_RT_EXPORT int wrap_fast_gelu(RuntimeState *state, void *input,
       state);
 
   if (!state || !input || !output) {
-    fprintf(stderr, "[REAL] wrap_fast_gelu: null argument\n");
+    fprintf(stderr, "error: [REAL] wrap_fast_gelu: null argument\n");
     return -1;
   }
   if (num_elements <= 0) {
     return 0;
   }
   if (bias_len < 0) {
-    fprintf(stderr, "[REAL] wrap_fast_gelu: invalid bias_len=%lld\n",
+    fprintf(stderr, "error: [REAL] wrap_fast_gelu: invalid bias_len=%lld\n",
             (long long)bias_len);
     return -1;
   }
   if (bias_len > 0) {
     if (!bias) {
-      fprintf(stderr, "[REAL] wrap_fast_gelu: bias required when bias_len>0\n");
+      fprintf(stderr,
+              "error: [REAL] wrap_fast_gelu: bias required when bias_len>0\n");
       return -1;
     }
     if (num_elements % bias_len != 0) {
       fprintf(stderr,
-              "[REAL] wrap_fast_gelu: num_elements (%lld) must be a multiple "
+              "error: [REAL] wrap_fast_gelu: num_elements (%lld) must be a "
+              "multiple "
               "of bias_len (%lld)\n",
               (long long)num_elements, (long long)bias_len);
       return -1;
@@ -70,7 +72,8 @@ HIPDNN_EP_RT_EXPORT int wrap_fast_gelu(RuntimeState *state, void *input,
   void *stream = hipdnn_ep_state_get_stream(state);
   int hip_dtype = hipdnn_ep_to_hip_dtype_fast_gelu(data_type);
   if (hip_dtype < 0) {
-    fprintf(stderr, "[REAL] wrap_fast_gelu: unsupported data_type %lld\n",
+    fprintf(stderr,
+            "error: [REAL] wrap_fast_gelu: unsupported data_type %lld\n",
             (long long)data_type);
     return -1;
   }
@@ -83,7 +86,7 @@ HIPDNN_EP_RT_EXPORT int wrap_fast_gelu(RuntimeState *state, void *input,
   int result = hip_fast_gelu(stream, input, bias, output, num_elements,
                              bias_len, hip_dtype);
   if (result != 0) {
-    fprintf(stderr, "[REAL] wrap_fast_gelu: kernel launch failed (%d)\n",
+    fprintf(stderr, "error: [REAL] wrap_fast_gelu: kernel launch failed (%d)\n",
             result);
     return -1;
   }

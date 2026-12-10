@@ -157,7 +157,22 @@ int hipdnn_ep_state_ensure_workspace(RuntimeState *state, size_t needed_size) {
 }
 
 #if defined(HIPDNN_EP_REAL_RUNTIME)
-void *hipdnn_ep_state_ensure_paged_attention_scratch(RuntimeState *state,
+int hipdnn_ep_state_ensure_paged_attention_scratch(RuntimeState *state,
+                                                 size_t bytes) {
+  if (!state) {
+    fprintf(stderr, "paged_attention scratch: null state\n");
+    return -1;
+  }
+  if (grow_device_buffer(state, state->stream, state->paged_attention_scratch,
+                         state->paged_attention_scratch_size, bytes,
+                         "paged_attention scratch") != 0) {
+    state->host_error_flag = -1;
+    return -1;
+  }
+  return 0;
+}
+
+void *hipdnn_ep_state_reserve_paged_attention_scratch(RuntimeState *state,
                                                      size_t bytes) {
   if (!state || bytes == 0 || bytes > 256 * 1024 * 1024) {
     fprintf(stderr, "paged_attention: invalid or excessive scratch size\n");
@@ -165,12 +180,8 @@ void *hipdnn_ep_state_ensure_paged_attention_scratch(RuntimeState *state,
       state->host_error_flag = -1;
     return nullptr;
   }
-  if (grow_device_buffer(state, state->stream, state->paged_attention_scratch,
-                         state->paged_attention_scratch_size, bytes,
-                         "paged_attention scratch") != 0) {
-    state->host_error_flag = -1;
+  if (hipdnn_ep_state_ensure_paged_attention_scratch(state, bytes) != 0)
     return nullptr;
-  }
   return state->paged_attention_scratch;
 }
 

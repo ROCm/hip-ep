@@ -7,7 +7,7 @@
 // --------------------
 // `CausalConvWithStateOp::getCanonicalizationPatterns` -- the fold that absorbs
 // a [0,2,1] Transpose pair around a causal convolution into its `channels_last`
-// attribute. See lib/Dialect/IR/HipCausalConvCanonicalize.cpp.
+// attribute. See lib/Dialect/Hip/IR/HipCausalConvCanonicalize.cpp.
 //
 // The exporter emits Transpose/Conv/Transpose because ONNX Conv is
 // channels-first, not because the kernel needs that layout. Both transposes are
@@ -47,9 +47,9 @@ module {
     %e1 = tensor.empty() : tensor<1x64x128xf16>
     %e2 = tensor.empty() : tensor<1x64x3xf16>
     %y, %s = hip.causal_conv_with_state(%ctx)
-        ins(%t0, %w, %b, %past :
-            tensor<1x64x128xf16>, tensor<64x1x4xf16>,
-            tensor<64xf16>, tensor<1x64x3xf16>)
+        ins(%t0, %w : tensor<1x64x128xf16>, tensor<64x1x4xf16>)
+        bias(%b : tensor<64xf16>)
+        past_state(%past : tensor<1x64x3xf16>)
         outs(%e1, %e2 : tensor<1x64x128xf16>, tensor<1x64x3xf16>)
         {activation = "silu", ndim = 1 : i64}
         : tensor<1x64x128xf16>, tensor<1x64x3xf16>
@@ -134,32 +134,32 @@ module {
   // --------------------------------------------------------------------------
   func.func @no_fold_wrong_permutation(
       %ctx: !hip.context,
-      %x: tensor<128x1x64xf16>,
+      %x: tensor<128x2x64xf16>,
       %w: tensor<1x1x4xf16>)
-      -> (tensor<128x1x64xf16>, tensor<1x128x3xf16>) {
+      -> (tensor<128x2x64xf16>, tensor<2x128x3xf16>) {
     // CHECK-LABEL: func.func @no_fold_wrong_permutation
     // CHECK: hip.transpose
     // CHECK-NOT: channels_last
 
-    %e0 = tensor.empty() : tensor<1x128x64xf16>
-    %t0 = hip.transpose(%ctx) ins(%x : tensor<128x1x64xf16>)
-        outs(%e0 : tensor<1x128x64xf16>) {perm = [1, 0, 2]}
-        : tensor<1x128x64xf16>
+    %e0 = tensor.empty() : tensor<2x128x64xf16>
+    %t0 = hip.transpose(%ctx) ins(%x : tensor<128x2x64xf16>)
+        outs(%e0 : tensor<2x128x64xf16>) {perm = [1, 0, 2]}
+        : tensor<2x128x64xf16>
 
-    %e1 = tensor.empty() : tensor<1x128x64xf16>
-    %e2 = tensor.empty() : tensor<1x128x3xf16>
+    %e1 = tensor.empty() : tensor<2x128x64xf16>
+    %e2 = tensor.empty() : tensor<2x128x3xf16>
     %y, %s = hip.causal_conv_with_state(%ctx)
-        ins(%t0, %w : tensor<1x128x64xf16>, tensor<1x1x4xf16>)
-        outs(%e1, %e2 : tensor<1x128x64xf16>, tensor<1x128x3xf16>)
+        ins(%t0, %w : tensor<2x128x64xf16>, tensor<1x1x4xf16>)
+        outs(%e1, %e2 : tensor<2x128x64xf16>, tensor<2x128x3xf16>)
         {ndim = 1 : i64}
-        : tensor<1x128x64xf16>, tensor<1x128x3xf16>
+        : tensor<2x128x64xf16>, tensor<2x128x3xf16>
 
-    %e3 = tensor.empty() : tensor<128x1x64xf16>
-    %z = hip.transpose(%ctx) ins(%y : tensor<1x128x64xf16>)
-        outs(%e3 : tensor<128x1x64xf16>) {perm = [1, 0, 2]}
-        : tensor<128x1x64xf16>
+    %e3 = tensor.empty() : tensor<128x2x64xf16>
+    %z = hip.transpose(%ctx) ins(%y : tensor<2x128x64xf16>)
+        outs(%e3 : tensor<128x2x64xf16>) {perm = [1, 0, 2]}
+        : tensor<128x2x64xf16>
 
-    return %z, %s : tensor<128x1x64xf16>, tensor<1x128x3xf16>
+    return %z, %s : tensor<128x2x64xf16>, tensor<2x128x3xf16>
   }
 
   // --------------------------------------------------------------------------

@@ -87,18 +87,19 @@ int wrap_scatter_nd(RuntimeState *state, void *data, void *indices,
   (void)output_rank;
 
   if (!state || !data || !output || !data_shape || !indices_shape) {
-    RUNTIME_DEBUG_LOG("[REAL] wrap_scatter_nd: null required argument\n");
+    fprintf(stderr, "error: [REAL] wrap_scatter_nd: null required argument\n");
     return -1;
   }
   if (data_rank <= 0 || indices_rank <= 0) {
     fprintf(stderr,
-            "[REAL] wrap_scatter_nd: zero-rank input "
+            "error: [REAL] wrap_scatter_nd: zero-rank input "
             "(data_rank=%lld, indices_rank=%lld)\n",
             (long long)data_rank, (long long)indices_rank);
     return -1;
   }
   if (reduction_id < 0 || reduction_id > 4) {
-    fprintf(stderr, "[REAL] wrap_scatter_nd: invalid reduction_id=%lld\n",
+    fprintf(stderr,
+            "error: [REAL] wrap_scatter_nd: invalid reduction_id=%lld\n",
             (long long)reduction_id);
     return -1;
   }
@@ -106,7 +107,7 @@ int wrap_scatter_nd(RuntimeState *state, void *data, void *indices,
   int hip_dtype = scatter_nd_hipdnn_to_hip_dtype(data_type);
   if (hip_dtype < 0) {
     fprintf(stderr,
-            "[REAL] wrap_scatter_nd: unsupported data_type=%s(%lld) "
+            "error: [REAL] wrap_scatter_nd: unsupported data_type=%s(%lld) "
             "(supported: f16, f32, i32, i64)\n",
             hipdnn_ep_datatype_name(data_type), (long long)data_type);
     return -1;
@@ -132,7 +133,7 @@ int wrap_scatter_nd(RuntimeState *state, void *data, void *indices,
     for (int64_t d = 0; d < data_rank; ++d)
       data_num_elements *= data_shape[d];
     int64_t elem_size = hipdnn_ep_datatype_size(data_type);
-    if (data_num_elements > 0 && elem_size > 0) {
+    if (data_num_elements > 0 && elem_size > 0 && output != data) {
       hipError_t err = hipMemcpyAsync(output, data,
                                       static_cast<size_t>(data_num_elements) *
                                           static_cast<size_t>(elem_size),
@@ -140,7 +141,8 @@ int wrap_scatter_nd(RuntimeState *state, void *data, void *indices,
                                       static_cast<hipStream_t>(stream));
       if (err != hipSuccess) {
         fprintf(stderr,
-                "[REAL] wrap_scatter_nd: empty-updates D2D copy failed: %s\n",
+                "error: [REAL] wrap_scatter_nd: empty-updates D2D copy failed: "
+                "%s\n",
                 hipGetErrorString(err));
         return -1;
       }

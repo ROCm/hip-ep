@@ -50,7 +50,7 @@
 // - The hip context and the DPS outs operand are both dropped
 // - The pass is a no-op on functions without rock.kernel
 // - Dynamic shapes, un-broadcastable operands, mismatched operand element
-//   types, non-i1 operands to the logical ops, ui8 booleans, unsigned
+//   types, non-i1 operands to the logical ops, ui8 booleans, ui32 and ui64
 //   comparison operands, and the float and integer widths outside the TOSA
 //   allow-lists (f64, f8, i4) all stay hip ops without failing the pass
 // ============================================================================
@@ -122,7 +122,7 @@ func.func @or(%ctx: !hip.context, %x: tensor<2x8xi1>, %y: tensor<2x8xi1>,
 // `!x` is `x ^ true`, because neither tosa.logical_not nor tosa.bitwise_not
 // has a rocMLIR lowering while tosa.bitwise_xor does.
 // CHECK-LABEL: func.func @not
-// CHECK: %[[ONES:.*]] = "tosa.const"() <{values = dense<true> : tensor<2x8xi1>}>
+// CHECK: %[[ONES:.*]] = tosa.const values(dense<true> : tensor<2x8xi1>)
 // CHECK: tosa.bitwise_xor %arg1, %[[ONES]] : (tensor<2x8xi1>, tensor<2x8xi1>) -> tensor<2x8xi1>
 // CHECK-NOT: hip.not
 // CHECK-NOT: tosa.logical_not
@@ -174,12 +174,12 @@ func.func @equal_broadcast_rank(%ctx: !hip.context, %x: tensor<2x8xf32>,
 // The checks follow emission order, in which each constant is materialized at
 // its first use and so is interleaved with the comparisons.
 // CHECK-LABEL: func.func @sign
-// CHECK: %[[ZERO:.*]] = "tosa.const"() <{values = dense<0.000000e+00> : tensor<2x8xf32>}>
+// CHECK: %[[ZERO:.*]] = tosa.const values(dense<0.000000e+00> : tensor<2x8xf32>)
 // CHECK: %[[POS:.*]] = tosa.greater %arg1, %[[ZERO]]
 // CHECK: %[[ISNEG:.*]] = tosa.greater %[[ZERO]], %arg1
-// CHECK: %[[NEG:.*]] = "tosa.const"() <{values = dense<-1.000000e+00> : tensor<2x8xf32>}>
+// CHECK: %[[NEG:.*]] = tosa.const values(dense<-1.000000e+00> : tensor<2x8xf32>)
 // CHECK: %[[INNER:.*]] = tosa.select %[[ISNEG]], %[[NEG]], %[[ZERO]]
-// CHECK: %[[ONE:.*]] = "tosa.const"() <{values = dense<1.000000e+00> : tensor<2x8xf32>}>
+// CHECK: %[[ONE:.*]] = tosa.const values(dense<1.000000e+00> : tensor<2x8xf32>)
 // CHECK: %[[SIGNUM:.*]] = tosa.select %[[POS]], %[[ONE]], %[[INNER]]
 // Both comparisons above are false for NaN, so the selects alone would return
 // zero. ONNX defines sign(NaN) = NaN and lib/Runtime/real/sign.cpp propagates
@@ -200,12 +200,12 @@ func.func @sign(%ctx: !hip.context, %x: tensor<2x8xf32>,
 // integer rather than float splats. Integers have no NaN, so the self-compare
 // guard is float-only and must not appear here.
 // CHECK-LABEL: func.func @sign_i32
-// CHECK: %[[ZERO:.*]] = "tosa.const"() <{values = dense<0> : tensor<4xi32>}>
+// CHECK: %[[ZERO:.*]] = tosa.const values(dense<0> : tensor<4xi32>)
 // CHECK: %[[POS:.*]] = tosa.greater %arg1, %[[ZERO]]
 // CHECK: %[[ISNEG:.*]] = tosa.greater %[[ZERO]], %arg1
-// CHECK: %[[NEG:.*]] = "tosa.const"() <{values = dense<-1> : tensor<4xi32>}>
+// CHECK: %[[NEG:.*]] = tosa.const values(dense<-1> : tensor<4xi32>)
 // CHECK: %[[INNER:.*]] = tosa.select %[[ISNEG]], %[[NEG]], %[[ZERO]]
-// CHECK: %[[ONE:.*]] = "tosa.const"() <{values = dense<1> : tensor<4xi32>}>
+// CHECK: %[[ONE:.*]] = tosa.const values(dense<1> : tensor<4xi32>)
 // CHECK: tosa.select %[[POS]], %[[ONE]], %[[INNER]]
 // CHECK-NOT: tosa.equal
 func.func @sign_i32(%ctx: !hip.context, %x: tensor<4xi32>,
@@ -284,14 +284,16 @@ func.func @less_ui8_result(%ctx: !hip.context, %x: tensor<2x8xf32>,
 }
 
 // ONNX Equal/Less also accept unsigned operands. TOSA integers are signless,
-// so comparing them as TOSA would read a ui8 255 as -1.
+// so comparing them as TOSA would read a ui32 4294967295 as -1. ui8 and ui16
+// compare in i32 (test_unsigned_widen.mlir); ui32 has no wider type that
+// rocMLIR takes, so it stays a hip op.
 // CHECK-LABEL: func.func @equal_unsigned_operands
 // CHECK: hip.equal
 // CHECK-NOT: tosa.equal
-func.func @equal_unsigned_operands(%ctx: !hip.context, %x: tensor<2x8xui8>,
-                                   %y: tensor<2x8xui8>, %init: tensor<2x8xi1>)
+func.func @equal_unsigned_operands(%ctx: !hip.context, %x: tensor<2x8xui32>,
+                                   %y: tensor<2x8xui32>, %init: tensor<2x8xi1>)
     -> tensor<2x8xi1> attributes {rock.kernel} {
-  %r = hip.equal(%ctx) ins(%x, %y : tensor<2x8xui8>, tensor<2x8xui8>)
+  %r = hip.equal(%ctx) ins(%x, %y : tensor<2x8xui32>, tensor<2x8xui32>)
                        outs(%init : tensor<2x8xi1>) : tensor<2x8xi1>
   return %r : tensor<2x8xi1>
 }

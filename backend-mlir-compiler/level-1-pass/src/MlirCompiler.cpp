@@ -69,6 +69,24 @@ struct CompilerError {
   char message[1024];
 };
 
+// A JSON string literal for \p value. Only the autotune mode, which comes from
+// a user-set provider option, needs it.
+std::string json_string(const std::string &value) {
+  std::ostringstream out;
+  out << '"';
+  for (unsigned char c : value) {
+    if (c == '"' || c == '\\')
+      out << '\\' << c;
+    else if (c < 0x20)
+      out << "\\u00"
+          << "0123456789abcdef"[c >> 4] << "0123456789abcdef"[c & 0xf];
+    else
+      out << c;
+  }
+  out << '"';
+  return out.str();
+}
+
 // Build JSON options string from compilation config
 std::string build_compiler_options_json(const CompilationConfig &config) {
   std::ostringstream json;
@@ -83,6 +101,13 @@ std::string build_compiler_options_json(const CompilationConfig &config) {
        << (config.artifactFormat == ArtifactFormat::NATIVE ? "NATIVE"
                                                            : "LLVM_IR")
        << "\"";
+  // Always sent, so the compiler uses this session's resolved selection rather
+  // than re-reading the process env (schemas/compilation_options.fbs).
+  json << ", \"rocmlir\": {\"enabled\": "
+       << (config.rocMlir.enabled ? "true" : "false")
+       << ", \"autotune\": " << json_string(config.rocMlir.autotune)
+       << ", \"autotune_from_option\": "
+       << (config.rocMlir.autotuneFromOption ? "true" : "false") << "}";
   json << "}";
   return json.str();
 }

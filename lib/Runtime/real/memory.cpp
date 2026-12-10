@@ -17,7 +17,7 @@ int wrap_hipMemcpyAsync(RuntimeState *state, void *dst_ptr, const void *src_ptr,
   OP_PROFILE_CPU_SHAPE(
       "memcpy_d2d", [&] { return std::to_string(size_bytes) + "B"; }, state);
   if (!state) {
-    fprintf(stderr, "wrap_hipMemcpyAsync: null state\n");
+    fprintf(stderr, "error: wrap_hipMemcpyAsync: null state\n");
     return -1;
   }
   // An empty tensor is a null pointer with a zero byte count. Copying
@@ -25,7 +25,7 @@ int wrap_hipMemcpyAsync(RuntimeState *state, void *dst_ptr, const void *src_ptr,
   if (size_bytes == 0)
     return 0;
   if (!dst_ptr || !src_ptr) {
-    fprintf(stderr, "wrap_hipMemcpyAsync: null pointer\n");
+    fprintf(stderr, "error: wrap_hipMemcpyAsync: null pointer\n");
     return -1;
   }
 
@@ -38,7 +38,7 @@ int wrap_hipMemcpyAsync(RuntimeState *state, void *dst_ptr, const void *src_ptr,
                                   hipMemcpyDeviceToDevice, stream);
 
   if (err != hipSuccess) {
-    fprintf(stderr, "wrap_hipMemcpyAsync: copy failed (%zu bytes): %s\n",
+    fprintf(stderr, "error: wrap_hipMemcpyAsync: copy failed (%zu bytes): %s\n",
             size_bytes, hipGetErrorString(err));
     return hipdnn_device_execution_status(err);
   }
@@ -58,11 +58,11 @@ int wrap_hipMemcpy2DAsync(RuntimeState *state, void *dst_ptr, size_t dst_pitch,
       },
       state);
   if (!state) {
-    fprintf(stderr, "wrap_hipMemcpy2DAsync: null state\n");
+    fprintf(stderr, "error: wrap_hipMemcpy2DAsync: null state\n");
     return -1;
   }
   if (!dst_ptr || !src_ptr) {
-    fprintf(stderr, "wrap_hipMemcpy2DAsync: null pointer\n");
+    fprintf(stderr, "error: wrap_hipMemcpy2DAsync: null pointer\n");
     return -1;
   }
   if (width == 0 || height == 0) {
@@ -84,7 +84,8 @@ int wrap_hipMemcpy2DAsync(RuntimeState *state, void *dst_ptr, size_t dst_pitch,
 
   if (err != hipSuccess) {
     fprintf(stderr,
-            "wrap_hipMemcpy2DAsync: copy failed (width=%zu height=%zu): %s\n",
+            "error: wrap_hipMemcpy2DAsync: copy failed (width=%zu height=%zu): "
+            "%s\n",
             width, height, hipGetErrorString(err));
     return hipdnn_device_execution_status(err);
   }
@@ -120,11 +121,11 @@ int wrap_strided_copy(RuntimeState *state, void *dst_ptr, const void *src_ptr,
       },
       state);
   if (!state) {
-    fprintf(stderr, "wrap_strided_copy: null state\n");
+    fprintf(stderr, "error: wrap_strided_copy: null state\n");
     return -1;
   }
   if (!dst_ptr || !src_ptr) {
-    fprintf(stderr, "wrap_strided_copy: null pointer\n");
+    fprintf(stderr, "error: wrap_strided_copy: null pointer\n");
     return -1;
   }
   if (height == 0 || row_elems == 0)
@@ -166,9 +167,106 @@ int wrap_strided_copy(RuntimeState *state, void *dst_ptr, const void *src_ptr,
                                     width_bytes, static_cast<size_t>(height),
                                     hipMemcpyDeviceToDevice, stream);
   if (err != hipSuccess) {
-    fprintf(stderr, "wrap_strided_copy: fallback 2D copy failed: %s\n",
+    fprintf(stderr, "error: wrap_strided_copy: fallback 2D copy failed: %s\n",
             hipGetErrorString(err));
     return hipdnn_device_execution_status(err);
+  }
+  return 0;
+}
+
+int wrap_strided_copy_nd(RuntimeState *state, void *dst_ptr,
+                         const void *src_ptr, int64_t elem_bytes, int64_t rank,
+                         const int64_t *sizes, const int64_t *src_strides,
+                         const int64_t *dst_strides) {
+  OP_PROFILE(
+      "strided_copy_nd",
+      [&] {
+        std::string s = "r" + std::to_string(rank) + ":";
+        for (int64_t i = 0; i < rank; ++i)
+          s += (i ? "x" : "") + std::to_string(sizes[i]);
+        return s + ":es" + std::to_string(elem_bytes);
+      },
+      state);
+  if (!state || (rank > 0 && (!sizes || !src_strides || !dst_strides))) {
+    fprintf(stderr, "error: wrap_strided_copy_nd: null argument\n");
+    return -1;
+  }
+  int64_t total = 1;
+  for (int64_t i = 0; i < rank; ++i)
+    total *= sizes[i];
+  if (total == 0)
+    return 0;
+  if (!dst_ptr || !src_ptr) {
+    fprintf(stderr, "error: wrap_strided_copy_nd: null pointer\n");
+    return -1;
+  }
+  hipStream_t stream =
+      static_cast<hipStream_t>(hipdnn_ep_state_get_stream(state));
+  int rc = hip_strided_copy_nd(static_cast<void *>(stream), dst_ptr, src_ptr,
+                               elem_bytes, static_cast<int>(rank), sizes,
+                               src_strides, dst_strides);
+  if (rc != 0)
+    fprintf(stderr,
+            "wrap_strided_copy_nd: kernel failed (rc=%d, rank=%lld, "
+            "elem_bytes=%lld)\n",
+            rc, (long long)rank, (long long)elem_bytes);
+  return rc;
+}
+
+int wrap_concat(RuntimeState *state, void *dst_ptr, int64_t num_inputs,
+                void *const *src_ptrs, const int64_t *src_widths, int64_t outer,
+                int64_t elem_bytes) {
+  OP_PROFILE(
+      "concat",
+      [&] {
+        char b[64];
+        snprintf(b, sizeof(b), "n=%lld outer=%lld es=%lld",
+                 (long long)num_inputs, (long long)outer,
+                 (long long)elem_bytes);
+        return std::string(b);
+      },
+      state);
+  if (!state || num_inputs <= 0 || !src_ptrs || !src_widths) {
+    fprintf(stderr, "error: wrap_concat: invalid argument\n");
+    return -1;
+  }
+  int64_t dst_width = 0;
+  for (int64_t i = 0; i < num_inputs; ++i)
+    dst_width += src_widths[i];
+  if (outer == 0 || dst_width == 0)
+    return 0;
+  if (!dst_ptr) {
+    fprintf(stderr, "error: wrap_concat: null output\n");
+    return -1;
+  }
+  hipStream_t stream =
+      static_cast<hipStream_t>(hipdnn_ep_state_get_stream(state));
+  int rc = hip_concat(
+      static_cast<void *>(stream), dst_ptr, static_cast<int>(num_inputs),
+      const_cast<const void *const *>(src_ptrs), src_widths, outer, elem_bytes);
+  if (rc == 0)
+    return 0;
+
+  // Element size the kernel does not handle: one pitched copy per input.
+  RUNTIME_DEBUG_LOG("[REAL] wrap_concat: kernel rc=%d, falling back to "
+                    "hipMemcpy2DAsync per input\n",
+                    rc);
+  const size_t dst_pitch = static_cast<size_t>(dst_width) * elem_bytes;
+  size_t col_bytes = 0;
+  for (int64_t i = 0; i < num_inputs; ++i) {
+    const size_t width = static_cast<size_t>(src_widths[i]) * elem_bytes;
+    if (width != 0) {
+      hipError_t err = hipMemcpy2DAsync(
+          static_cast<char *>(dst_ptr) + col_bytes, dst_pitch, src_ptrs[i],
+          width, width, static_cast<size_t>(outer), hipMemcpyDeviceToDevice,
+          stream);
+      if (err != hipSuccess) {
+        fprintf(stderr, "error: wrap_concat: fallback 2D copy failed: %s\n",
+                hipGetErrorString(err));
+        return -1;
+      }
+    }
+    col_bytes += width;
   }
   return 0;
 }
@@ -270,7 +368,7 @@ int wrap_copy_d2h(RuntimeState *state, void *dst_ptr, const void *src_ptr,
   OP_PROFILE_CPU_SHAPE(
       "copy_d2h", [&] { return std::to_string(size_bytes) + "B"; }, state);
   if (!state || !dst_ptr || !src_ptr || size_bytes < 0) {
-    fprintf(stderr, "wrap_copy_d2h: invalid argument\n");
+    fprintf(stderr, "error: wrap_copy_d2h: invalid argument\n");
     return -1;
   }
   if (size_bytes == 0) {
@@ -285,7 +383,7 @@ int wrap_copy_d2h(RuntimeState *state, void *dst_ptr, const void *src_ptr,
       hipMemcpyAsync(dst_ptr, src_ptr, static_cast<size_t>(size_bytes),
                      hipMemcpyDefault, stream);
   if (err != hipSuccess) {
-    fprintf(stderr, "wrap_copy_d2h: D2H copy failed (%lld bytes): %s\n",
+    fprintf(stderr, "error: wrap_copy_d2h: D2H copy failed (%lld bytes): %s\n",
             static_cast<long long>(size_bytes), hipGetErrorString(err));
     return hipdnn_device_execution_status(err);
   }

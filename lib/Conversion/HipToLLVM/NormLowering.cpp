@@ -161,6 +161,14 @@ struct SkipRmsNormOpLowering : public ConvertOpToLLVMPattern<SkipRmsNormOp> {
         elementTypeOf(op.getBias()) != elementTypeOf(op.getSkip()))
       return rewriter.notifyMatchFailure(
           op, "skip_rms_norm bias and skip dtypes must match");
+    if (!op.getQuantOutputs().empty() &&
+        (!elementType.isF16() || !elementTypeOf(op.getSkip()).isF16() ||
+         !elementTypeOf(op.getGamma()).isF16() ||
+         llvm::any_of(op.getOutputs(), [&](Value output) {
+           return !elementTypeOf(output).isF16();
+         })))
+      return op.emitOpError(
+          "quant_outputs require uniform fp16 skip-rms-norm operands");
 
     Location loc = op.getLoc();
     ModuleOp module = op->getParentOfType<ModuleOp>();
@@ -206,7 +214,9 @@ struct SkipRmsNormOpLowering : public ConvertOpToLLVMPattern<SkipRmsNormOp> {
 
     // Per-tensor element sizes: an fp32 residual can carry fp16 skip, gamma
     // and output (the Casts around the norm folded away), which takes the
-    // _mixed runtime entry. Bias shares skip's type.
+    // _mixed runtime entry. Bias shares skip's type. Quantized outputs are
+    // an fp16-only contract, so a mixed-dtype norm that also asks for them
+    // is rejected rather than dropping the copy.
     auto elemBytes = [](Value v) -> unsigned {
       return cast<MemRefType>(v.getType()).getElementTypeBitWidth() / 8;
     };
@@ -219,8 +229,10 @@ struct SkipRmsNormOpLowering : public ConvertOpToLLVMPattern<SkipRmsNormOp> {
     const unsigned sumBytes = op.getOutputs().size() > 1
                                   ? elemBytes(op.getOutputs()[1])
                                   : elementSizeBytes;
-    if (skipBytes != elementSizeBytes || gammaBytes != elementSizeBytes ||
-        outBytes != elementSizeBytes || sumBytes != elementSizeBytes) {
+    const bool mixed =
+        skipBytes != elementSizeBytes || gammaBytes != elementSizeBytes ||
+        outBytes != elementSizeBytes || sumBytes != elementSizeBytes;
+    if (mixed) {
       auto i64Const = [&](unsigned v) -> Value {
         return LLVM::ConstantOp::create(rewriter, loc, i64Type,
                                         rewriter.getI64IntegerAttr(v));
@@ -254,7 +266,21 @@ struct SkipRmsNormOpLowering : public ConvertOpToLLVMPattern<SkipRmsNormOp> {
       return success();
     }
 
-    // Runtime function signature (11 params)
+    auto quantOutputs = adaptor.getQuantOutputs();
+    Value aQuantPtr =
+        quantOutputs.empty()
+            ? nullPtr
+            : extractContiguousMemRefPtr(quantOutputs[0], rewriter, loc);
+    Value aScalePtr =
+        quantOutputs.empty()
+            ? nullPtr
+            : extractContiguousMemRefPtr(quantOutputs[1], rewriter, loc);
+    Value quantBlockSizeVal = LLVM::ConstantOp::create(
+        rewriter, loc, i64Type,
+        rewriter.getI64IntegerAttr(
+            quantOutputs.empty() ? 0 : op.getQuantBlockSize()));
+
+    // Runtime function signature (14 params)
     SmallVector<Type> paramTypes = {
         ptrType, // state
         ptrType, // input
@@ -266,7 +292,10 @@ struct SkipRmsNormOpLowering : public ConvertOpToLLVMPattern<SkipRmsNormOp> {
         i64Type, // input_num_elements
         i64Type, // gamma_num_elements
         i64Type, // data_type
-        f32Type  // epsilon
+        f32Type, // epsilon
+        ptrType, // a_quant (may be nullptr)
+        ptrType, // a_scale (may be nullptr)
+        i64Type  // quant_block_size
     };
 
     FailureOr<LLVM::LLVMFuncOp> funcOp =
@@ -275,10 +304,13 @@ struct SkipRmsNormOpLowering : public ConvertOpToLLVMPattern<SkipRmsNormOp> {
     if (failed(funcOp))
       return failure();
 
-    SmallVector<Value> args = {
-        statePtr,         inputPtr,    skipPtr,       gammaPtr,
-        biasPtr,          outputPtr,   skipOutputPtr, inputNumElements,
-        gammaNumElements, dataTypeVal, epsilonVal};
+    SmallVector<Value> args = {statePtr,         inputPtr,
+                               skipPtr,          gammaPtr,
+                               biasPtr,          outputPtr,
+                               skipOutputPtr,    inputNumElements,
+                               gammaNumElements, dataTypeVal,
+                               epsilonVal,       aQuantPtr,
+                               aScalePtr,        quantBlockSizeVal};
 
     LLVM::CallOp::create(rewriter, loc, *funcOp, args);
     rewriter.eraseOp(op);
@@ -382,6 +414,82 @@ struct LayerNormOpLowering : public ConvertOpToLLVMPattern<LayerNormOp> {
                                scaleNumElements, elementSizeBytesVal,
                                axisVal,          epsilonVal,
                                stashTypeVal};
+
+    LLVM::CallOp::create(rewriter, loc, *funcOp, args);
+    rewriter.eraseOp(op);
+    return success();
+  }
+};
+
+// hip.skip_layer_norm(%ctx) ins(%input, %skip, %gamma, [beta], [bias])
+//                           outs(%output, [%sum])
+//   -> wrap_skip_layer_norm(state, input, skip, gamma, beta_or_null,
+//        bias_or_null, output, sum_or_null, input_num_elements,
+//        skip_num_elements, gamma_num_elements, element_size_bytes, epsilon,
+//        round_sum)
+struct SkipLayerNormOpLowering
+    : public ConvertOpToLLVMPattern<SkipLayerNormOp> {
+  using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
+
+  LogicalResult
+  matchAndRewrite(SkipLayerNormOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Location loc = op.getLoc();
+    ModuleOp module = op->getParentOfType<ModuleOp>();
+    Type ptrType = getPtrType();
+    Type i64Type = rewriter.getI64Type();
+    Type f32Type = rewriter.getF32Type();
+    Type i32Type = rewriter.getI32Type();
+
+    auto outputs = adaptor.getOutputs();
+    Value sumPtr = outputs.size() > 1
+                       ? extractContiguousMemRefPtr(outputs[1], rewriter, loc)
+                       : LLVM::ZeroOp::create(rewriter, loc, ptrType);
+
+    auto inputType = cast<MemRefType>(op.getInput().getType());
+    auto skipType = cast<MemRefType>(op.getSkip().getType());
+    auto gammaType = cast<MemRefType>(op.getGamma().getType());
+    unsigned elementSizeBytes = inputType.getElementTypeBitWidth() / 8;
+
+    SmallVector<Type> paramTypes = {
+        ptrType, // state
+        ptrType, // input
+        ptrType, // skip
+        ptrType, // gamma
+        ptrType, // beta (may be null)
+        ptrType, // bias (may be null)
+        ptrType, // output
+        ptrType, // input_skip_bias_sum (may be null)
+        i64Type, // input_num_elements
+        i64Type, // skip_num_elements
+        i64Type, // gamma_num_elements
+        i64Type, // element_size_bytes
+        f32Type, // epsilon
+        i32Type  // round_sum
+    };
+    FailureOr<LLVM::LLVMFuncOp> funcOp = LLVM::lookupOrCreateFn(
+        rewriter, module, kWrapSkipLayerNorm, paramTypes, i32Type);
+    if (failed(funcOp))
+      return failure();
+
+    SmallVector<Value> args = {
+        adaptor.getCtx(),
+        extractContiguousMemRefPtr(adaptor.getInput(), rewriter, loc),
+        extractContiguousMemRefPtr(adaptor.getSkip(), rewriter, loc),
+        extractContiguousMemRefPtr(adaptor.getGamma(), rewriter, loc),
+        getNullableMemRefPtr(adaptor.getBeta(), rewriter, loc),
+        getNullableMemRefPtr(adaptor.getBias(), rewriter, loc),
+        extractContiguousMemRefPtr(outputs[0], rewriter, loc),
+        sumPtr,
+        computeNumElements(inputType, adaptor.getInput(), rewriter, loc),
+        computeNumElements(skipType, adaptor.getSkip(), rewriter, loc),
+        computeNumElements(gammaType, adaptor.getGamma(), rewriter, loc),
+        LLVM::ConstantOp::create(rewriter, loc, i64Type,
+                                 rewriter.getI64IntegerAttr(elementSizeBytes)),
+        LLVM::ConstantOp::create(rewriter, loc, f32Type, op.getEpsilonAttr()),
+        LLVM::ConstantOp::create(
+            rewriter, loc, i32Type,
+            rewriter.getI32IntegerAttr(op.getRoundSum() ? 1 : 0))};
 
     LLVM::CallOp::create(rewriter, loc, *funcOp, args);
     rewriter.eraseOp(op);
@@ -799,14 +907,15 @@ struct HyperConnectionPreMixOpLowering
     Value scale = LLVM::ConstantOp::create(rewriter, loc, f32Type,
                                            op.getReductionScaleAttr());
 
-    SmallVector<Type> paramTypes = {ptrType, ptrType, ptrType, ptrType,
-                                    i64Type, i64Type, i64Type, i64Type,
-                                    i64Type, i64Type, f32Type};
+    SmallVector<Type> paramTypes = {ptrType, ptrType, ptrType, ptrType, i64Type,
+                                    i64Type, i64Type, i64Type, i64Type, i64Type,
+                                    f32Type, ptrType, ptrType};
     FailureOr<LLVM::LLVMFuncOp> funcOp =
         LLVM::lookupOrCreateFn(rewriter, module, kWrapHyperConnectionPreMix,
                                paramTypes, rewriter.getI32Type());
     if (failed(funcOp))
       return failure();
+    ValueRange quant = adaptor.getQuantOutputs();
     SmallVector<Value> args = {
         adaptor.getCtx(),
         extractContiguousMemRefPtr(adaptor.getStreams(), rewriter, loc),
@@ -818,7 +927,10 @@ struct HyperConnectionPreMixOpLowering
         featureGate,
         gateSigmoid,
         elementSize,
-        scale};
+        scale,
+        getNullableMemRefPtr(quant.empty() ? Value() : quant[0], rewriter, loc),
+        getNullableMemRefPtr(quant.empty() ? Value() : quant[1], rewriter,
+                             loc)};
     LLVM::CallOp::create(rewriter, loc, *funcOp, args);
     rewriter.eraseOp(op);
     return success();
@@ -889,14 +1001,16 @@ struct HyperConnectionPostMixNormOpLowering
       return LLVM::ConstantOp::create(rewriter, loc, i64Type,
                                       rewriter.getI64IntegerAttr(v));
     };
-    SmallVector<Type> paramTypes = {
-        ptrType, ptrType, ptrType, ptrType, ptrType, ptrType, ptrType, ptrType,
-        i64Type, i64Type, i64Type, i64Type, i64Type, i64Type, f32Type};
+    SmallVector<Type> paramTypes = {ptrType, ptrType, ptrType, ptrType, ptrType,
+                                    ptrType, ptrType, ptrType, i64Type, i64Type,
+                                    i64Type, i64Type, i64Type, i64Type, f32Type,
+                                    ptrType, ptrType};
     FailureOr<LLVM::LLVMFuncOp> funcOp = LLVM::lookupOrCreateFn(
         rewriter, module, kWrapHyperConnectionPostMixNorm, paramTypes,
         rewriter.getI32Type());
     if (failed(funcOp))
       return failure();
+    ValueRange quant = adaptor.getQuantOutputs();
     Value epsilon =
         LLVM::ConstantOp::create(rewriter, loc, f32Type, op.getEpsilonAttr());
     SmallVector<Value> args = {
@@ -914,7 +1028,10 @@ struct HyperConnectionPostMixNormOpLowering
         i64Const(op.getGateLayout() == "feature" ? 1 : 0),
         i64Const(op.getGateActivation()),
         i64Const(streamsType.getElementType().getIntOrFloatBitWidth() / 8),
-        epsilon};
+        epsilon,
+        getNullableMemRefPtr(quant.empty() ? Value() : quant[0], rewriter, loc),
+        getNullableMemRefPtr(quant.empty() ? Value() : quant[1], rewriter,
+                             loc)};
     LLVM::CallOp::create(rewriter, loc, *funcOp, args);
     rewriter.eraseOp(op);
     return success();
@@ -927,8 +1044,8 @@ void populateNormLoweringPatterns(const LLVMTypeConverter &converter,
                                   RewritePatternSet &patterns) {
   patterns
       .add<RmsNormOpLowering, SkipRmsNormOpLowering, LayerNormOpLowering,
-           InstanceNormOpLowering, BatchNormOpLowering, GroupNormOpLowering,
-           GatedRmsNormOpLowering, EngramGateOpLowering,
+           SkipLayerNormOpLowering, InstanceNormOpLowering, BatchNormOpLowering,
+           GroupNormOpLowering, GatedRmsNormOpLowering, EngramGateOpLowering,
            HyperConnectionPreMixOpLowering, HyperConnectionPostMixOpLowering,
            HyperConnectionPostMixNormOpLowering>(converter);
 }

@@ -22,7 +22,7 @@
 // Component headers
 #include "../../common/artifact_manifest.hpp"
 #include "InferenceState.h"
-#include "hip/Compiler/RocMlirArtifactTarget.h"
+#include "hip/Compiler/RocMlir/RocMlirArtifactTarget.h"
 #include "hip/env.h" // shared cross-platform env reader (single Win32 call)
 #include "hip/init_config_abi.h"
 #include "hip/native_artifacts.h"
@@ -34,6 +34,7 @@
 #include <mutex>
 #include <optional>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 // Environment parameters (global scope, before namespace)
@@ -298,8 +299,12 @@ customop::ArtifactKind determine_artifact_kind(const std::string &format_str) {
 }
 
 // Keep the explicit rocMLIR check alongside the full compatibility manifest.
-void check_rocmlir_arch(const std::string &recorded) {
-  const std::string current = hip::compiler::rocMlirArtifactTarget();
+void check_rocmlir_arch(const morphizen::PassContext &context,
+                        const std::string &recorded) {
+  const std::string current = hip::compiler::rocMlirArtifactTarget(
+      hip::compiler::resolveRocMlirSettings(
+          context.get_provider_option(hip::compiler::kRocMlirOption),
+          context.get_provider_option(hip::compiler::kRocMlirAutotuneOption)));
   if (recorded == current)
     return;
   auto describe = [](const std::string &arch) {
@@ -307,8 +312,10 @@ void check_rocmlir_arch(const std::string &recorded) {
   };
   LOG(FATAL) << "Cached MLIR artifact was compiled with " << describe(recorded)
              << ", but this session requests " << describe(current)
-             << " (HIPDNN_EP_ROCMLIR / HIPDNN_EP_ROCMLIR_AUTOTUNE / ROCK_ARCH "
-                "/ active GPU). Delete the model cache or EPContext model and "
+             << " (provider options rocmlir / rocmlir_autotune, "
+                "HIPDNN_EP_ROCMLIR / HIPDNN_EP_ROCMLIR_AUTOTUNE / "
+                "HIPDNN_EP_ROCMLIR_SPLITK / ROCK_ARCH / active "
+                "GPU). Delete the model cache or EPContext model and "
                 "recompile.";
 }
 } // anonymous namespace
@@ -688,7 +695,7 @@ MlirCustomOp::MlirCustomOp(
     throw morphizen::ArtifactCompatibilityError(
         "HIP artifact source model/weight identity differs from its context.");
   }
-  check_rocmlir_arch(metadata_.rocmlir_arch());
+  check_rocmlir_arch(*context, metadata_.rocmlir_arch());
   // Precompute index mappings (compiler order -> ORT kernel context order)
   input_index_map_ = build_input_index_map(*meta_def);
   output_index_map_ = build_output_index_map(metadata_.outputs(), *meta_def);
@@ -861,6 +868,8 @@ void MlirCustomOp::compute_with_output_allocator(
     throw Ort::Exception("HIP compiled device execution failed", ORT_EP_FAIL);
 
   if (ret != 0) {
+    // Do not copy or publish outputs after a runtime admission/kernel failure.
+    // The EP Compute callback converts this exception to an OrtStatus.
     throw std::runtime_error(
         "inference_compute (allocator) failed with code: " +
         std::to_string(ret));

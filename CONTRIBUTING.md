@@ -20,6 +20,7 @@ The sections below describe the project-specific workflow.
 - Coordinate substantial work in a GitHub issue or discussion before implementation. This helps contributors avoid duplicate work and gives maintainers a chance to provide early design feedback.
 - Changes to public compiler/runtime ABIs, dialect semantics, artifact formats, or pipeline architecture should have a documented design discussion before implementation begins.
 - For compiler changes, read the [compiler pass guidelines](COMPILER_PASS_GUIDELINES.md).
+- For kernel unit tests, read the [kernel unit-test leaf guidelines](lib/Runtime/Kernels/unit_test/GUIDELINES.md).
 - Use the [Windows quick start](docs/quick_start.md) or [Linux quick start](docs/quick_start_linux.md) to prepare a development environment.
 
 ## Develop and validate
@@ -63,6 +64,8 @@ If you are unsure how to divide a change, ask in an issue before investing in th
 Maintainers may ask for a PR to be reduced or split when its review cost is disproportionate to the benefit of merging it. This is feedback on the shape of the change, not on the contributor.
 
 ## Pull requests
+
+Push your work to a branch whose name starts with one of the prefixes `feat/`, `fix/`, `perf/`, `docs/`, `ci/`, `test/`, `release/`, `pr/`, `users/`, or `gpuep/` (for example `fix/conv-padding`). A repository rule rejects other branch names.
 
 Target the repository's default branch and use a draft PR while the change is still under development. Mark it ready and request review when:
 
@@ -124,3 +127,9 @@ If a pushed commit is missing attribution, do not rewrite reviewed history solel
 Work with reviewers to resolve correctness, design, testing, documentation, and maintainability concerns. Address each review thread or explain why no change is needed.
 
 Maintainers may request additional tests, documentation, a smaller scope, or a design discussion before approving a change. Keep the conversation focused on the code, its behavior, and the evidence needed to merge it safely.
+
+## Merging
+
+The default branch is protected by a merge queue. Once a PR is approved and its required checks pass, select **Merge when ready** to add it to the queue instead of merging directly. The queue squash-merges the PR after the required checks pass again on a temporary `gh-readonly-queue/<base>/pr-<number>-<sha>` branch that combines the PR with the current default branch and any PRs ahead of it in the queue. If those checks fail, the PR is removed from the queue; update it and add it again.
+
+Workflows that report a required status check must trigger on the `merge_group` event as well as `pull_request`; otherwise the queue waits on a check that never runs.

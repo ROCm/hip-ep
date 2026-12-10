@@ -66,13 +66,16 @@ existing `--convert-hip-to-llvm` pipeline.
 | ONNX / ORT Contrib | HIP | Backend |
 |---|---|---|
 | `LayerNormalization` | `hip.layer_norm` | custom HIP kernel |
-| `InstanceNormalization` | `hip.instance_norm` | custom HIP kernel |
+| `InstanceNormalization` | `hip.instance_norm` | `instance_norm_kernel.hip`; long rows use `group_norm_kernel.hip` |
 | `BatchNormalization` | `hip.batch_norm` | custom HIP kernel; inference only |
 | `GroupNorm` (`com.microsoft`) | `hip.group_norm` | `group_norm_kernel.hip` |
+| `GroupNormalization` (opset 21) | `hip.group_norm` | `group_norm_kernel.hip`; NCHW, per-channel scale and bias only |
 | `RMSNormalization` | `hip.rms_norm` | `rms_norm_kernel.hip` |
 | `SimplifiedLayerNormalization` | `hip.rms_norm` | `rms_norm_kernel.hip` |
 | `GridSample` | `hip.grid_sample` | custom HIP kernel |
-| `SkipLayerNormalization` | `hip.add` + `hip.layer_norm` | decomposed, including the optional input bias |
+| `SkipLayerNormalization` | `hip.skip_layer_norm` | `layer_norm_kernel.hip`, including the optional input bias; a skip of whole trailing rows (`[S, H]` or `[1, S, H]` against `[B, S, H]`) is fused too, any other broadcasting skip falls back to `hip.add` + `hip.layer_norm` |
+| residual `Add` + `LayerNormalization` (fused) | `hip.skip_layer_norm` | `layer_norm_kernel.hip` |
+| primitive LayerNorm chain (fused) | `hip.layer_norm` | `layer_norm_kernel.hip` |
 | `SkipSimplifiedLayerNormalization` | `hip.skip_rms_norm` | `skip_rms_norm_kernel.hip` |
 | `BranchwiseRMSNorm` (`com.microsoft`) | `hip.rms_norm` | `rms_norm_kernel.hip`; per-branch gain via grouped scale |
 | `GatedRMSNorm` (`com.microsoft`) | `hip.gated_rms_norm` | `rms_norm_kernel.hip` |
@@ -87,6 +90,27 @@ existing `--convert-hip-to-llvm` pipeline.
 
 Both RMS-norm kernels are block-per-row with FP32 accumulation, and take a
 packed `__half2` path for fp16 rows of even width.
+
+A LayerNorm over the last axis written as primitives
+(`ReduceMean`, `Sub`, `Pow(., 2)` or `Mul(d, d)`, `ReduceMean`, `Add(eps)`,
+then `Div` by `Sqrt` / `Pow(., 0.5)` or `Mul` by `Reciprocal(Sqrt)` /
+`Pow(., -0.5)` / `Div(1, Sqrt)`, with an optional per-channel scale and bias)
+in f16 or f32 lowers to those HIP ops, and `hip-fold-layer-norm` folds the
+chain into one `hip.layer_norm`, redirecting shape queries on the intermediates
+to the input; a rank above 4 is matched through its collapse/expand pack. The
+pass works on HIP ops and runs in the shared ONNX->HIP head right after
+`hip-fold-batchnorm`, so any frontend that emits these ops gets it, and on the
+rocMLIR path it runs before the fusion outlines the chain into kernels. The
+norm accumulates in fp32. With no per-channel scale
+the norm takes a constant scale of ones. A last-axis `hip.layer_norm` whose input
+is a same-shape `hip.add` becomes `hip.skip_layer_norm`, which also writes
+the sum when later ops read it.
+
+`layer_norm_kernel.hip` normalizes each row with a group of threads (one wave
+up to 256 16-byte chunks, e.g. 2048 fp16 or 1024 fp32 elements) that keeps the
+row in registers, several rows per block. Ragged or unaligned rows, and rows
+wider than the register budget, use a block-per-row fallback. Both use
+shifted two-pass FP32 statistics.
 
 ### Attention
 
@@ -113,7 +137,10 @@ packed `__half2` path for fp16 rows of even width.
 `b` of shape `[K, N]`, with per-tensor f32 scales and zero points. `hip.qmatmul`
 is a different op, the DequantizeLinear + MatMul + QuantizeLinear fusion, and
 does not accept `QLinearMatMul`. Rank other than 2, f16 or bf16 scales, and
-per-row or per-column quantization, stay `onnx.QLinearMatMul`.
+per-row or per-column quantization, stay `onnx.QLinearMatMul`. With
+`HIPDNN_EP_ROCMLIR=1`, `hip-fuse-rocmlir-anchor` moves a `hip.qlinear_matmul`
+with constant parameters to a rocMLIR kernel, in the same form as
+`QLinearConv` below.
 
 `QLinearConv` is the native ONNX op: 8-bit activations and weights, grouped 2D
 windows, and an optional int32 bias. Input and output quantization is
@@ -122,6 +149,11 @@ keeps the `pads` attribute. `VALID` uses no padding. `SAME_UPPER` and
 `SAME_LOWER` split the pad budget, with the extra pad at the end or the
 beginning, and the kernel receives those explicit pads. `hip.qconv` is a
 different op, the W4A16 1x1 QDQ fusion, and does not accept `QLinearConv`.
+With `HIPDNN_EP_ROCMLIR=1`, `hip-fuse-rocmlir-anchor` moves a `hip.qlinear_conv`
+with constant parameters to a rocMLIR kernel; ui8 weights or a non-zero weight
+zero point add a second integer conv (see `docs/design/rocmlir-fusion.md`). Initializers above the ORT bridge clone
+threshold are not inline constants, so large weights need
+`XLNX_ABI_2_0_CLONE_EXTERNAL_DATA_THRESHOLD` raised for this route.
 
 QuantizeLinear and DequantizeLinear storage is int8/uint8/int16/uint16 plus
 int4/uint4. DequantizeLinear additionally accepts int32, which is where a QDQ
@@ -152,7 +184,7 @@ runtime coverage.
 
 | ONNX | HIP | Backend |
 |---|---|---|
-| `Softmax` | `hip.miopen.softmax` | `hip_miopen_softmax`, custom HIP kernel |
+| `Softmax` | `hip.miopen.softmax` | `hip_softmax_typed`, custom HIP kernel. Last axis only (normalized `axis == rank-1`); a missing `axis` is accepted for rank 2 only, where the opset defaults agree. f16/f32; the kernel also takes bf16, but the MorphiZen importer maps ONNX BFLOAT16 to f32 today |
 
 ### Element-wise Tensor Ops
 
@@ -174,7 +206,7 @@ runtime coverage.
 
 | ONNX | HIP | Backend |
 |---|---|---|
-| `Concat` | `tensor.empty` + `tensor.insert_slice` | bufferizes to destination subviews and copies |
+| `Concat` | `hip.concat` or `tensor.empty` + `tensor.insert_slice` | static concats with more than one row before the axis and at least 4096 output elements are one `hip.concat` launch; others bufferize to destination subviews and copies |
 
 ### Zero-cost Metadata Ops (no kernel needed)
 

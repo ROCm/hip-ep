@@ -4,8 +4,8 @@
  *
  * custom_kernels MatMulNBits bits=4 (uint4, nibble-packed) Verification.
  *
- * Unit-test model: this file is entirely self-contained (no unit_test/common/,
- * no python, no on-disk data) -- inputs, the uint4 packing, and the
+ * Unit-test model: inputs and the CPU reference are generated in-process
+ * (no python or on-disk data; timing uses unit_test/common/) -- inputs, the uint4 packing, and the
  * dequant+matmul CPU reference are all generated in-process. The case set is
  * every categorical situation this op supports (group_size in {32,64,128},
  * zero-points on/off) crossed with a comprehensive list of
@@ -19,6 +19,9 @@
  * group_size/zero-points value. The CPU reference is multithreaded
  * (see genCase() below) so the wider shape set stays inside budget.
  *
+ * Every tier also runs the W4A8 dp4a entry (hip_matmul_nbits_dp4a) at 2..9
+ * rows; see dp4a_rows below.
+ *
  * A:        FP16 row-major [M, K]
  * B_packed: uint4 packed [N, K/2]-ish (see kernel_ut spec below), each byte
  *           = 2 values (low nibble first), row padded to
@@ -28,7 +31,19 @@
  *           (optional; default zero point is 8 when absent)
  * C:        FP16 row-major [M, N]
  */
+#include "../../common/ut_gpu_execution_scope.h"
 #include <hip/hip_runtime.h>
+#include "../../common/hip_adaptive_timing.h"
+#include "../../common/ut_case_input.h"
+#include "../../common/ut_matmul_nbits_rank_input.h"
+#ifdef HIPDNN_UT_GPU_PHASE_HEADER
+#include HIPDNN_UT_GPU_PHASE_HEADER
+#elif !defined(HIPDNN_UT_GPU_PHASE_LINKED)
+namespace hipdnn_ep_test {
+struct GpuPhase { void begin() {} void finish(bool = false) {} void timingBegin() {} void timingEnd() {} };
+}
+#endif
+
 #include <hip/hip_fp16.h>
 #include "hip_custom_kernels.h"
 
@@ -116,6 +131,7 @@ class CsvWriter {
   }
   ~CsvWriter() { if (f_) std::fclose(f_); }
   void write(const CsvRow& r) {
+    timing::emitCsvBinding(r.shape, r.config, r.verdict, r.rel_l2, r.time_ms);
     if (!f_) return;
     std::fprintf(f_, "%s,%s,%s,%s,%s,%s,%.6f,%.6e,%s\n",
                  env_or("HIPDNN_RESULTS_OP", "unknown"),
@@ -248,43 +264,15 @@ inline int* holdReleaseFlag() {
   return flag;
 }
 
-// Mean milliseconds per launch over `iters` back-to-back launches on `stream`,
-// launch(c) reading copy c. Untimed launches over the rotation go first, until
-// kColdSettleBytes have been read.
+// The shared UT policy selects the actual call count from a device pilot.
+// launch(c) invokes the complete op with operand copy c.
 template <class Launch>
-double rotatedMeanMs(hipStream_t stream, int iters, const ColdCopies& copies,
-                     Launch&& launch) {
-  const int n = copies.count();
-  int turn = 0;
-  if (n > 1) {
-    const size_t settle = std::min<size_t>(
-        n, (kColdSettleBytes + copies.bytes() - 1) / copies.bytes());
-    for (size_t i = 0; i < settle; ++i) launch(turn++ % n);
-  }
-  // Drained, so the hold below holds the timed launches rather than being
-  // released while earlier launches are still queued ahead of it.
-  (void)hipStreamSynchronize(stream);
-  volatile int* release = holdReleaseFlag();
-  void* release_dev = nullptr;
-  if (release &&
-      hipHostGetDevicePointer(&release_dev, const_cast<int*>(release), 0) ==
-          hipSuccess) {
-    *release = 0;
-    holdStreamKernel<<<1, 1, 0, stream>>>(static_cast<const int*>(release_dev));
-  }
-  hipEvent_t start, stop;
-  (void)hipEventCreate(&start);
-  (void)hipEventCreate(&stop);
-  (void)hipEventRecord(start, stream);
-  for (int i = 0; i < iters; ++i) launch(turn++ % n);
-  (void)hipEventRecord(stop, stream);
-  if (release) *release = 1;
-  (void)hipEventSynchronize(stop);
-  float ms = 0.0f;
-  (void)hipEventElapsedTime(&ms, start, stop);
-  (void)hipEventDestroy(start);
-  (void)hipEventDestroy(stop);
-  return iters > 0 ? ms / iters : 0.0;
+double rotatedMeanMs(hipStream_t stream, int /*legacy_iters*/, const ColdCopies& copies,
+                     Launch&& launch, const timing::RankOptions* ranking = nullptr) {
+  return timing::adaptiveRotatedMeanMs(
+      stream, copies, launch, holdReleaseFlag(),
+      [&](const int* flag) { holdStreamKernel<<<1, 1, 0, stream>>>(flag); },
+      warmTiming(), kColdSettleBytes, "matmul_nbits_fp16_wu4", nullptr, timing::NoPreparation{}, ranking);
 }
 }  // namespace hipdnn_ep_test
 
@@ -364,7 +352,7 @@ static std::string capture_selected_config(const char* tune_key, Fn&& launch) {
       // The op prints the table's Source as a number; name it the way
       // matmul_nbits_autotune.h does.
       static const char* const kSources[] = {"none", "exact", "nearest",
-                                             "fallback"};
+                                             "fallback", "interval"};
       int src = -1;
       double distance = 0.0;
       const size_t tier = line.find("(src=");
@@ -372,7 +360,7 @@ static std::string capture_selected_config(const char* tune_key, Fn&& launch) {
         std::sscanf(line.c_str() + tier, "(src=%d d=%lf)", &src, &distance);
       char source[48];
       std::snprintf(source, sizeof(source), " (%s d=%.3f)",
-                    src >= 0 && src < 4 ? kSources[src] : "unknown", distance);
+                    src >= 0 && src < 5 ? kSources[src] : "unknown", distance);
       lut = "lookup:" + line.substr(line.find("config[")) + source;
     } else if (line.find("best config[") != std::string::npos) {
       tuned = "autotune:" + line.substr(line.find("best config["));
@@ -512,7 +500,7 @@ static void genCase(int M, int K, int N, int gs, bool zero, bool fp32,
   // over N (each output column is independent, no cross-column state) so the
   // wider M/K/N shapes in the coverage sweep (buildCases() below) stay
   // inside the shared ~30 min tier3 budget across all UT leaves -- see
-  // unit_test/README.md "Shape coverage".
+  // unit_test/GUIDELINES.md "Shape coverage".
   std::vector<float> Cref(static_cast<size_t>(M) * N, 0.0f);
   auto refColumns = [&](int n0, int n1) {
     for (int n = n0; n < n1; ++n) {
@@ -613,6 +601,9 @@ static constexpr bool kFp32 = false;
 struct Case {
   int M, K, N, gs;
   bool zero, fp32;
+  int route = 0;  // 0: nbits, 1: dp4a, 2: padrow
+  bool zp_u8 = false;
+  int b_row_bytes = 0;  // legacy explicit padded-stride spelling
 };
 
 static std::vector<Case> buildCases(int tier) {
@@ -628,7 +619,55 @@ static std::vector<Case> buildCases(int tier) {
   return out;
 }
 
-static bool runOne(const Case& c, int idx) {
+static bool runOne(const Case& c, int idx, const hipdnn_ep_test::timing::RankRow* rank_row = nullptr) {
+  char timing_shape[160];
+  std::snprintf(timing_shape, sizeof(timing_shape), "M%d_N%d_K%d_gs%d%s",
+                c.M, c.N, c.K, c.gs, c.zero ? "" : "_noz");
+  if (c.zero && c.zp_u8) std::strcat(timing_shape, "_zpu8");
+  if (c.route == 1) std::strcat(timing_shape, "_dp4a");
+  if (c.route == 2) std::strcat(timing_shape, "_padrow");
+  if (c.b_row_bytes) std::strcat(timing_shape, ("_p" + std::to_string(c.b_row_bytes)).c_str());
+  const char* entry = c.route == 1 ? "hip_matmul_nbits_dp4a" :
+      c.route == 2 ? "hip_matmul_nbits_u4_wmma_padrow" : "hip_matmul_nbits";
+  hipdnn_ep_test::timing::CaseScope timing_case("matmul_nbits/Xfp16_Wu4_Yfp16", timing_shape, entry);
+  const UtNbitsShape rank_shape{c.M, c.N, c.K, 4, c.gs, c.zero ? 1 : 0, 2};
+  if (rank_row && std::getenv("HIPDNN_UT_RANK_CATALOG")) {
+#ifdef HIPDNN_UT_RANK_NBITS_ADAPTER
+    hipdnn_ep_test::timing::printNbitsCatalog(rank_shape);
+    return true;
+#else
+    throw std::runtime_error("UT rank: MatMulNBits catalog requires standalone RANK=1 build");
+#endif
+  }
+  if (rank_row && (c.route || c.zp_u8))
+    throw std::invalid_argument("UT ranking does not represent custom route/zero-point inputs");
+  std::string pinned_config;
+  const char* pin = std::getenv((c.route == 1) ? "HIPDNN_EP_MATMUL_DP4A_CFG" : "HIPDNN_MATMUL_NBITS_WMMA_CFG");
+  if (pin && *pin) {
+    const int cfg = std::atoi(pin);
+    if (!(c.route == 1)) {
+      HipMatmulNBitsWmmaConfigDesc dsc{};
+      if (hip_matmul_nbits_u4_wmma_config_desc(cfg, &dsc) != 0 ||
+          dsc.bk <= 0 || c.K % dsc.bk ||
+          (!dsc.ext && dsc.bn < 64 && c.N > 2 * dsc.bn) ||
+          c.gs % (dsc.bn * dsc.bk / ((dsc.bm / (16 * dsc.wt_m)) * (dsc.bn / (16 * dsc.wt_n)) * 32)) ||
+          (dsc.ext && !hip_matmul_nbits_u4_wmma_ext_device()) ||
+          ((c.route == 2) && !dsc.fused)) {
+        std::fprintf(stderr, "illegal pinned WMMA config %d\n", cfg);
+        return false;
+      } else {
+        char desc[180];
+        std::snprintf(desc, sizeof(desc), "pin_config%d_bm%d_bn%d_sw%d_wt%dx%d_bk%d_fused%d_ext%d_var%d",
+                      cfg, dsc.bm, dsc.bn, dsc.swizzle_n, dsc.wt_m, dsc.wt_n,
+                      dsc.bk, dsc.fused, dsc.ext, dsc.variant);
+        pinned_config = desc;
+      }
+    } else {
+      pinned_config = "dp4a_pin_config" + std::to_string(cfg);
+    }
+  }
+  if (rank_row && !pinned_config.empty())
+    throw std::invalid_argument("UT ranking cannot run with an environment-pinned config");
   CaseData d;
   genCase(c.M, c.K, c.N, c.gs, c.zero, c.fp32, /*seed=*/1000u + idx, d);
 
@@ -636,6 +675,9 @@ static bool runOne(const Case& c, int idx) {
   const size_t countC = static_cast<size_t>(c.M) * c.N;
   const size_t elem = c.fp32 ? 4 : 2;
 
+  hipdnn_ep_test::GpuExecutionScope gpu_execution([] { HIP_CHECK(hipDeviceSynchronize()); });
+  hipdnn_ep_test::GpuPhase gpu_phase;
+  gpu_phase.begin();
   void *dA = nullptr, *dC = nullptr;
   __half* dS = nullptr;
   __half* dZ = nullptr;
@@ -654,12 +696,52 @@ static bool runOne(const Case& c, int idx) {
 
   hipStream_t stream;
   HIP_CHECK(hipStreamCreate(&stream));
-  auto launch = [&]() {
-    return hip_matmul_nbits(stream, dA, dB, dS, c.zero ? dZ : nullptr,
-                            nullptr, dC, c.M, c.N, c.K, /*batch_count=*/1,
-                            /*bits=*/4, c.gs, static_cast<int>(elem),
-                            /*zp_elem_size=*/2, nullptr, nullptr);
+  // Mirror the EP's per-weight packed-zero conversion outside timing.
+  void* zero_u8 = nullptr;
+  if (c.zero && c.zp_u8) {
+    const int groups = (c.K + c.gs - 1) / c.gs;
+    const size_t stride = (static_cast<size_t>(groups) + 1) / 2;
+    std::vector<uint8_t> packed(static_cast<size_t>(c.N) * stride, 0);
+    for (int n = 0; n < c.N; ++n)
+      for (int g = 0; g < groups; ++g) {
+        const auto z = static_cast<uint8_t>(half_to_float(d.zeros[static_cast<size_t>(n) * groups + g]));
+        packed[static_cast<size_t>(n) * stride + g / 2] |= static_cast<uint8_t>(z << (4 * (g & 1)));
+      }
+    void* device_packed = nullptr;
+    HIP_CHECK(hipMalloc(&device_packed, packed.size()));
+    HIP_CHECK(hipMemcpy(device_packed, packed.data(), packed.size(), hipMemcpyHostToDevice));
+    if (c.route == 1) {
+      HIP_CHECK(hipMalloc(&zero_u8, d.zeros.size()));
+      hip_matmul_nbits_unpack_zp_u8(stream, device_packed, zero_u8, c.N, groups);
+    } else {
+      hip_matmul_nbits_convert_zp_fp16(stream, device_packed, dZ, c.N, groups);
+    }
+    HIP_CHECK(hipGetLastError());
+    HIP_CHECK(hipStreamSynchronize(stream));
+    HIP_CHECK(hipFree(device_packed));
+  }
+  void* dp4a_scratch = nullptr;
+  const size_t scale_offset = (static_cast<size_t>(c.M) * c.K + 63) & ~size_t(63);
+  if (c.route == 1)
+    HIP_CHECK(hipMalloc(&dp4a_scratch, scale_offset + static_cast<size_t>(c.M) * ((c.K + c.gs - 1) / c.gs) * sizeof(float)));
+  const void* active_zeros = c.route == 1 ? zero_u8 : static_cast<void*>(dZ);
+  const size_t zero_bytes = c.zero ? d.zeros.size() * (c.route == 1 ? 1 : sizeof(__half)) : 0;
+  auto invoke = [&](const void* b, const void* scales, const void* zeros) {
+    if (c.route == 1)
+      return hip_matmul_nbits_dp4a(stream, dA, b, scales, zeros, nullptr, dC,
+                                  c.M, c.N, c.K, c.gs, dp4a_scratch,
+                                  static_cast<char*>(dp4a_scratch) + scale_offset);
+    if (c.route == 2) {
+      const int rc = hip_matmul_nbits_u4_wmma_padrow(
+          stream, -1, c.M, c.N, c.K, c.gs, dA, c.K, b, scales, zeros, dC, c.N);
+      if (rc != -1) return rc;
+      // Same bounded-scratch/unsupported-config fallback as the EP wrapper.
+    }
+    return hip_matmul_nbits(stream, dA, b, scales, zeros, nullptr, dC,
+                            c.M, c.N, c.K, 1, 4, c.gs,
+                            static_cast<int>(elem), 2, nullptr, nullptr);
   };
+  auto launch = [&]() { return invoke(dB, dS, c.zero ? active_zeros : nullptr); };
 
   // 3 calls: first triggers this shape's autotune search / LUT resolve
   // (cached after), the rest are correctness-check warmup.
@@ -667,11 +749,55 @@ static bool runOne(const Case& c, int idx) {
   char tune_key[64];
   std::snprintf(tune_key, sizeof(tune_key), "%dx%dx%d_gs%d_%s", c.M, c.N, c.K,
                 c.gs, c.zero ? "z" : "noz");
-  const std::string selected_config = capture_selected_config(tune_key, [&] {
+  std::string selected_config = capture_selected_config(tune_key, [&] {
     for (int w = 0; w < 3; ++w) status = launch();
     HIP_CHECK(hipStreamSynchronize(stream));
   });
 
+  if (rank_row) {
+#ifndef HIPDNN_UT_RANK_NBITS_ADAPTER
+    throw std::runtime_error("UT rank: MatMulNBits requires standalone RANK=1 build");
+#else
+    if (status != 0) throw std::runtime_error("UT rank: no-LUT default launch failed");
+    {
+    const hipdnn_ep_test::ColdCopies weights(
+        {{dB, d.Bpacked.size()}, {dS, d.scales.size() * sizeof(__half)},
+         {dZ, c.zero ? d.zeros.size() * sizeof(d.zeros[0]) : 0}});
+    auto validate = [&]() {
+      HIP_CHECK(hipMemset(dC, 0, countC * elem));
+      if (launch() != 0) throw std::runtime_error("UT rank: candidate launch failed");
+      HIP_CHECK(hipStreamSynchronize(stream));
+      std::vector<uint8_t> raw(countC * elem);
+      HIP_CHECK(hipMemcpy(raw.data(), dC, raw.size(), hipMemcpyDeviceToHost));
+      double ssd = 0.0, ssr = 0.0;
+      for (size_t i = 0; i < countC; ++i) {
+        const float g = c.fp32 ? reinterpret_cast<const float*>(raw.data())[i]
+                              : half_to_float(reinterpret_cast<const __half*>(raw.data())[i]);
+        const float r = c.fp32 ? d.Cref32[i] : half_to_float(d.Cref16[i]);
+        const float diff = std::fabs(g - r);
+        if (!(diff <= std::fabs(r) * 0.05f + 0.1f))
+          throw std::runtime_error("UT rank: candidate CPU reference FAIL");
+        ssd += double(diff) * diff; ssr += double(r) * r;
+      }
+      return ssr > 0.0 ? std::sqrt(ssd / ssr) : std::sqrt(ssd);
+    };
+    const auto options = hipdnn_ep_test::timing::nbitsRankOptions(rank_shape, *rank_row, validate);
+    hipdnn_ep_test::rotatedMeanMs(stream, 0, weights, [&](int i) {
+      return hip_matmul_nbits(stream, dA, weights.part(i, 0), weights.part(i, 1),
+                       c.zero ? weights.part(i, 2) : nullptr, nullptr, dC, c.M,
+                       c.N, c.K, /*batch_count=*/1, /*bits=*/4, c.gs,
+                       static_cast<int>(elem), /*zp_elem_size=*/2, nullptr,
+                       nullptr);
+    }, &options);
+    }
+    hipFree(dA); hipFree(dB); hipFree(dS); if (dZ) hipFree(dZ); hipFree(dC);
+    HIP_CHECK(hipStreamDestroy(stream));
+    gpu_phase.finish(true);
+    return true;
+#endif
+  }
+
+  if (!pinned_config.empty()) selected_config = pinned_config;
   double avg_ms = 0.0;
   if (status == 0) {
     constexpr int kIters = 20;
@@ -680,21 +806,31 @@ static bool runOne(const Case& c, int idx) {
     const hipdnn_ep_test::ColdCopies weights(
         {{dB, d.Bpacked.size()},
          {dS, d.scales.size() * sizeof(__half)},
-         {dZ, c.zero ? d.zeros.size() * sizeof(__half) : 0}});
+         {active_zeros, zero_bytes}});
+    gpu_phase.timingBegin();
     avg_ms = hipdnn_ep_test::rotatedMeanMs(stream, kIters, weights, [&](int i) {
-      hip_matmul_nbits(stream, dA, weights.part(i, 0), weights.part(i, 1),
-                       c.zero ? weights.part(i, 2) : nullptr, nullptr, dC, c.M,
-                       c.N, c.K, /*batch_count=*/1, /*bits=*/4, c.gs,
-                       static_cast<int>(elem), /*zp_elem_size=*/2, nullptr,
-                       nullptr);
+      return invoke(weights.part(i, 0), weights.part(i, 1),
+                    c.zero ? weights.part(i, 2) : nullptr);
     });
+    gpu_phase.timingEnd();
   }
 
+  std::vector<uint8_t> raw(countC * elem);
+  if (status == 0)
+    HIP_CHECK(hipMemcpy(raw.data(), dC, countC * elem, hipMemcpyDeviceToHost));
+  hipFree(dA);
+  hipFree(dB);
+  hipFree(dS);
+  if (dZ) hipFree(dZ);
+  if (zero_u8) HIP_CHECK(hipFree(zero_u8));
+  if (dp4a_scratch) HIP_CHECK(hipFree(dp4a_scratch));
+  hipFree(dC);
+  hipStreamDestroy(stream);
+  gpu_phase.finish(true);
+  gpu_execution.finish();
   bool pass = (status == 0);
   double rel_l2 = 0.0;
   if (status == 0) {
-    std::vector<uint8_t> raw(countC * elem);
-    HIP_CHECK(hipMemcpy(raw.data(), dC, countC * elem, hipMemcpyDeviceToHost));
     double ssd = 0.0, ssr = 0.0;
     int errors = 0;
     for (size_t i = 0; i < countC; ++i) {
@@ -703,12 +839,12 @@ static bool runOne(const Case& c, int idx) {
       const float ref_val = c.fp32 ? d.Cref32[i] : half_to_float(d.Cref16[i]);
       const float diff = std::fabs(gpu_val - ref_val);
       const float tol = std::fabs(ref_val) * 0.05f + 0.1f;
-      if (diff > tol) ++errors;
+      if (!(diff <= tol) || !std::isfinite(gpu_val)) ++errors;
       ssd += (double)diff * diff;
       ssr += (double)ref_val * ref_val;
     }
     rel_l2 = ssr > 0.0 ? std::sqrt(ssd / ssr) : std::sqrt(ssd);
-    pass = (errors == 0);
+    pass = (errors == 0) && std::isfinite(rel_l2);
   }
 
   std::printf("  M=%d N=%d K=%d gs=%d zero=%d dtype=%s  status=%d  %.4f ms  relL2=%.3e  %s\n",
@@ -722,7 +858,7 @@ static bool runOne(const Case& c, int idx) {
     std::snprintf(shape_buf, sizeof(shape_buf), "M%d_N%d_K%d_gs%d%s", c.M, c.N,
                  c.K, c.gs, c.zero ? "" : "_noz");
     CsvRow row;
-    row.shape = shape_buf;
+    row.shape = timing_shape;
     row.config = selected_config;
     row.time_ms = avg_ms;
     row.rel_l2 = rel_l2;
@@ -730,12 +866,7 @@ static bool runOne(const Case& c, int idx) {
     csv.write(row);
   }
 
-  hipFree(dA);
-  hipFree(dB);
-  hipFree(dS);
-  if (dZ) hipFree(dZ);
-  hipFree(dC);
-  hipStreamDestroy(stream);
+
   return pass;
 }
 
@@ -870,37 +1001,937 @@ static int run() {
 }  // namespace forced
 
 // ============================================================
+// W4A8 dp4a rows. The sweep above never takes hip_matmul_nbits_dp4a, which
+// sends M > 1 rows to one of two kernels:
+//   - 2..8 rows of K <= 512, and 5..8 rows of K <= 640: one thread per output
+//     column (matmul_nbits_gemv_dp4a_smallk_kernel).
+//   - everything else: the K-parallel kernel on row tiles of 2, 4 or 8 rows.
+//     In lookup mode one tile holds all M rows up to 8. N = 1 is narrower
+//     than every tile and gets the narrowest one of that height (Qwen3.8-
+//     Flash-Next's shared_expert_gate, K = 2560, at the row counts of a
+//     speculative-decoding verify call); N >= 15360 at 5..8 rows gets the
+//     4-column tile of 8 rows. Above 8 rows there are two row tiles, and the
+//     second one once read the first tile's activation rows (the EP sends
+//     that many rows only when HIPDNN_EP_MATMUL_DP4A_MAX_M is raised). At
+//     2..4 rows a block has one thread per 32-wide K chunk (128 threads from
+//     K = 4096, 256 from 8192); other row counts and K keep 64.
+// The shapes below sit on both sides of each of those boundaries. Each runs
+// with every group size that divides K (32 takes the per-group activation
+// quantizer, 64 and 128 the block one), with and without zero points, at
+// every tier, against the CPU reference. Like the forced entries above, these
+// are checked, not timed, and write no results.csv row.
+// ============================================================
+namespace dp4a_rows {
+
+static int run() {
+  static const sweep::Shape kShapes[] = {
+      {2, 2560, 1},     // N = 1: the tile of 2 rows
+      {4, 2560, 1},     // N = 1: the tile of 4 rows
+      {5, 2560, 1},     // N = 1: the tile of 8 rows, 5 of them used
+      {7, 2560, 1},     // N = 1: the tile of 8 rows, 7 of them used
+      {2, 2560, 2560},  // one tile of 2 rows
+      {4, 2560, 2560},  // one tile of 4 rows
+      {7, 2560, 2560},  // one tile of 8 rows, 7 of them used
+      {9, 2560, 2560},  // more rows than the tallest tile: two row tiles
+      {2, 320, 10240},  // column per thread: the fewest rows
+      {8, 320, 10240},  // column per thread: the most rows
+      {3, 512, 1000},   // column per thread: the largest K below 5 rows, and
+                        // an N that ends inside a 64-column block
+      {4, 640, 2560},   // K = 640 below 5 rows: K-parallel
+      {5, 640, 2560},   // K = 640 from 5 rows: column per thread
+      {7, 768, 15360},  // N >= 15360 at 5..8 rows: the 4-column tile of 8 rows
+      {2, 4096, 2048},  // K = 4096 at 2..4 rows: 128-thread blocks
+      {5, 4096, 2048},  // K = 4096 from 5 rows: 64-thread blocks
+      {4, 8192, 326},   // K = 8192 at 2..4 rows: 256-thread blocks, and an N
+                        // that ends inside a 4-column tile
+  };
+  hipStream_t stream;
+  HIP_CHECK(hipStreamCreate(&stream));
+  int cases = 0, fail = 0;
+  for (const sweep::Shape& s : kShapes) {
+    for (int gs : sweep::kGsArray) {
+      if (s.K % gs != 0) continue;  // K = 320 has no whole number of 128-groups
+      for (bool zero : sweep::kZeroArray) {
+        CaseData d;
+        genCase(s.M, s.K, s.N, gs, zero, /*fp32=*/false,
+                /*seed=*/9000u + static_cast<unsigned>(cases), d);
+        const size_t groups = static_cast<size_t>(s.K / gs);
+        const size_t out_count = static_cast<size_t>(s.M) * s.N;
+        // The entry takes zero points as one uint8 per (column, group).
+        std::vector<uint8_t> zeros(d.zeros.size());
+        for (size_t i = 0; i < zeros.size(); ++i)
+          zeros[i] = static_cast<uint8_t>(half_to_float(d.zeros[i]));
+        void *dA = nullptr, *dB = nullptr, *dS = nullptr, *dZ = nullptr, *dC = nullptr;
+        // The entry's scratch: quantized activations and their per-group scales.
+        void *dQ = nullptr, *dQs = nullptr;
+        HIP_CHECK(hipMalloc(&dA, d.A16.size() * sizeof(__half)));
+        HIP_CHECK(hipMalloc(&dB, d.Bpacked.size()));
+        HIP_CHECK(hipMalloc(&dS, d.scales.size() * sizeof(__half)));
+        HIP_CHECK(hipMalloc(&dC, out_count * sizeof(__half)));
+        HIP_CHECK(hipMalloc(&dQ, static_cast<size_t>(s.M) * s.K));
+        HIP_CHECK(hipMalloc(&dQs, static_cast<size_t>(s.M) * groups * sizeof(float)));
+        if (zero) HIP_CHECK(hipMalloc(&dZ, zeros.size()));
+        HIP_CHECK(hipMemcpy(dA, d.A16.data(), d.A16.size() * sizeof(__half),
+                            hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(dB, d.Bpacked.data(), d.Bpacked.size(), hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(dS, d.scales.data(), d.scales.size() * sizeof(__half),
+                            hipMemcpyHostToDevice));
+        if (zero)
+          HIP_CHECK(hipMemcpy(dZ, zeros.data(), zeros.size(), hipMemcpyHostToDevice));
+        // 0xFFFF is an fp16 NaN: an output the kernel never writes fails.
+        HIP_CHECK(hipMemset(dC, 0xFF, out_count * sizeof(__half)));
+        const int rc = hip_matmul_nbits_dp4a(stream, dA, dB, dS, zero ? dZ : nullptr,
+                                             nullptr, dC, s.M, s.N, s.K, gs, dQ, dQs);
+        HIP_CHECK(hipStreamSynchronize(stream));
+        int errors = 0;
+        double ssd = 0.0, ssr = 0.0;
+        if (rc == 0) {
+          std::vector<__half> out(out_count);
+          HIP_CHECK(hipMemcpy(out.data(), dC, out_count * sizeof(__half),
+                              hipMemcpyDeviceToHost));
+          for (size_t i = 0; i < out_count; ++i) {
+            const float g = half_to_float(out[i]);
+            const float r = half_to_float(d.Cref16[i]);
+            const float diff = std::fabs(g - r);
+            if (!(diff <= std::fabs(r) * 0.05f + 0.1f) || !std::isfinite(g)) ++errors;
+            ssd += static_cast<double>(diff) * diff;
+            ssr += static_cast<double>(r) * r;
+          }
+        }
+        hipFree(dA);
+        hipFree(dB);
+        hipFree(dS);
+        if (dZ) hipFree(dZ);
+        hipFree(dC);
+        hipFree(dQ);
+        hipFree(dQs);
+        const bool pass = rc == 0 && errors == 0;
+        ++cases;
+        if (!pass) ++fail;
+        std::printf("  dp4a rows M=%d N=%d K=%d gs=%d zero=%d  rc=%d  relL2=%.3e  %s\n",
+                    s.M, s.N, s.K, gs, zero, rc,
+                    ssr > 0.0 ? std::sqrt(ssd / ssr) : std::sqrt(ssd),
+                    pass ? "PASS" : "*** FAIL ***");
+      }
+    }
+  }
+  HIP_CHECK(hipStreamDestroy(stream));
+  std::printf("\ndp4a rows: %d cases, %d failed\n", cases, fail);
+  return fail == 0 ? 0 : 1;
+}
+
+}  // namespace dp4a_rows
+
+// ============================================================
+// Grouped dp4a GEMV (hip_matmul_nbits_dp4a_group, M = 1) and the kernels that
+// hand it a ready int8 copy of its activation: hip_skip_rms_norm_quant and the
+// two hyper-connection _quant entry points. Every tier runs all of it.
+//
+// A producer's copy and the group's own quantization of the same row give the
+// same bytes, so a model run cannot show which one the group read. Here each
+// copy is compared byte for byte with hip_matmul_nbits_quant_act_i8 on the
+// producer's fp16 output, the producer's fp16 outputs with its plain entry
+// point, and the group's result from a prefilled copy (quantize_a = 0) with
+// its result from quantizing itself. Grouped outputs are checked against the
+// CPU reference, and the 1024-thread post-mix norm, which serves up to 64
+// (row, branch) pairs, against the 256-thread kernel at 68 pairs.
+// ============================================================
+namespace group {
+
+using Bytes = std::vector<uint8_t>;
+static int cases_run = 0, cases_failed = 0;
+
+static void verdict(bool pass, const char* what) {
+  ++cases_run;
+  if (!pass) ++cases_failed;
+  std::printf("  group %s  %s\n", what, pass ? "PASS" : "*** FAIL ***");
+}
+
+static void* upload(const void* src, size_t bytes) {
+  void* p = nullptr;
+  HIP_CHECK(hipMalloc(&p, bytes));
+  HIP_CHECK(hipMemcpy(p, src, bytes, hipMemcpyHostToDevice));
+  return p;
+}
+template <class T>
+static void* upload(const std::vector<T>& v) {
+  return upload(v.data(), v.size() * sizeof(T));
+}
+static void* alloc(size_t bytes) {
+  void* p = nullptr;
+  HIP_CHECK(hipMalloc(&p, bytes));
+  HIP_CHECK(hipMemset(p, 0xA5, bytes));
+  return p;
+}
+static Bytes download(const void* p, size_t bytes) {
+  Bytes out(bytes);
+  HIP_CHECK(hipDeviceSynchronize());
+  HIP_CHECK(hipMemcpy(out.data(), p, bytes, hipMemcpyDeviceToHost));
+  return out;
+}
+static std::vector<float> randFloat(size_t n, unsigned seed, float lo, float hi) {
+  std::mt19937 rng(seed);
+  std::uniform_real_distribution<float> d(lo, hi);
+  std::vector<float> v(n);
+  for (auto& x : v) x = d(rng);
+  return v;
+}
+static std::vector<__half> toHalf(const std::vector<float>& v) {
+  std::vector<__half> h(v.size());
+  for (size_t i = 0; i < v.size(); ++i) h[i] = __float2half(v[i]);
+  return h;
+}
+static std::vector<__half> randHalf(size_t n, unsigned seed, float lo, float hi) {
+  return toHalf(randFloat(n, seed, lo, hi));
+}
+
+// Distance in representable values between same-width IEEE bit patterns.
+static int64_t ulps(uint32_t a, uint32_t b, int bits) {
+  const uint32_t sign = 1u << (bits - 1);
+  auto ord = [&](uint32_t x) {
+    return (x & sign) ? -static_cast<int64_t>(x & (sign - 1)) : static_cast<int64_t>(x);
+  };
+  return std::llabs(ord(a) - ord(b));
+}
+static int64_t maxUlps(const Bytes& a, const Bytes& b, size_t elem) {
+  int64_t worst = 0;
+  for (size_t i = 0; i + elem <= a.size(); i += elem) {
+    uint32_t x = 0, y = 0;
+    std::memcpy(&x, &a[i], elem);
+    std::memcpy(&y, &b[i], elem);
+    worst = std::max(worst, ulps(x, y, static_cast<int>(8 * elem)));
+  }
+  return worst;
+}
+
+// hip_matmul_nbits_quant_act_i8 of an fp16 device row: the bytes a copy must
+// match, int8 values followed by the per-group float scales.
+static Bytes quantRef(const void* row, int64_t K, int64_t gs) {
+  void* q = alloc(K);
+  void* s = alloc(K / gs * sizeof(float));
+  HIP_CHECK(static_cast<hipError_t>(
+      hip_matmul_nbits_quant_act_i8(nullptr, row, 1, K, gs, q, s)));
+  Bytes out = download(q, K);
+  const Bytes sb = download(s, K / gs * sizeof(float));
+  out.insert(out.end(), sb.begin(), sb.end());
+  HIP_CHECK(hipFree(q));
+  HIP_CHECK(hipFree(s));
+  return out;
+}
+static Bytes copyBytes(const void* q, const void* s, int64_t K) {
+  Bytes out = download(q, K);
+  const Bytes sb = download(s, K / 32 * sizeof(float));
+  out.insert(out.end(), sb.begin(), sb.end());
+  return out;
+}
+
+// norm sizes: the row kernel's 256- and 512-thread forms, its widest row
+// (8192), and the two-pass kernel past it. Input byte offsets: 0 keeps those,
+// 4 forces the packed two-pass body, 2 the scalar norm plus the standalone
+// quantizer.
+static void skipRmsNorm() {
+  unsigned seed = 9100;
+  for (int64_t n : {1024, 2560, 8192, 12288})
+    for (int off : {0, 4, 2})
+      for (int bias : {0, 1})
+        for (int sum : {0, 1}) {
+          const auto in = randHalf(n + 2, ++seed, -2.f, 2.f);
+          const auto skip = randHalf(n, ++seed, -2.f, 2.f);
+          const auto gamma = randHalf(n, ++seed, 0.5f, 1.5f);
+          const auto b = randHalf(n, ++seed, -0.5f, 0.5f);
+          void* dIn = upload(in);
+          void* dSkip = upload(skip);
+          void* dG = upload(gamma);
+          void* dB = upload(b);
+          const size_t bytes = n * sizeof(__half);
+          void *outRef = alloc(bytes), *outQ = alloc(bytes);
+          void *sumRef = alloc(bytes), *sumQ = alloc(bytes);
+          void *q = alloc(n), *s = alloc(n / 32 * sizeof(float));
+          const void* x = static_cast<char*>(dIn) + off;
+          const int rc0 = hip_skip_rms_norm(nullptr, x, dSkip, dG, bias ? dB : nullptr,
+                                            outRef, sum ? sumRef : nullptr, 1, n,
+                                            1e-6f, HIP_DTYPE_FLOAT16);
+          const int rc1 = hip_skip_rms_norm_quant(nullptr, x, dSkip, dG,
+                                                  bias ? dB : nullptr, outQ,
+                                                  sum ? sumQ : nullptr, 1, n, 1e-6f, q, s);
+          const bool pass = rc0 == 0 && rc1 == 0 &&
+                            download(outRef, bytes) == download(outQ, bytes) &&
+                            (!sum || download(sumRef, bytes) == download(sumQ, bytes)) &&
+                            copyBytes(q, s, n) == quantRef(outQ, n, 32);
+          char what[128];
+          std::snprintf(what, sizeof(what),
+                        "skip_rms_norm_quant N=%lld off=%d bias=%d sum=%d rc=%d/%d",
+                        (long long)n, off, bias, sum, rc0, rc1);
+          verdict(pass, what);
+          for (void* p : {dIn, dSkip, dG, dB, outRef, outQ, sumRef, sumQ, q, s})
+            HIP_CHECK(hipFree(p));
+        }
+}
+
+static void preMix() {
+  constexpr int64_t B = 4;
+  unsigned seed = 9300;
+  for (int64_t H : {1024, 2560})
+    for (int fg : {0, 1})
+      for (int sig : {0, 1}) {
+        void* dS = upload(randHalf(B * H, ++seed, -2.f, 2.f));
+        void* dG = upload(randHalf(fg ? B * H : B, ++seed, -2.f, 2.f));
+        const size_t bytes = H * sizeof(__half);
+        void *outRef = alloc(bytes), *outQ = alloc(bytes);
+        void *q = alloc(H), *s = alloc(H / 32 * sizeof(float));
+        const int rc0 = hip_hyper_connection_pre_mix(nullptr, dS, dG, outRef, 1, B, H, fg,
+                                                     sig, 0.25f, HIP_DTYPE_FLOAT16);
+        const int rc1 = hip_hyper_connection_pre_mix_quant(nullptr, dS, dG, outQ, 1, B, H,
+                                                           fg, sig, 0.25f, q, s);
+        const bool pass = rc0 == 0 && rc1 == 0 &&
+                          download(outRef, bytes) == download(outQ, bytes) &&
+                          copyBytes(q, s, H) == quantRef(outQ, H, 32);
+        char what[128];
+        std::snprintf(what, sizeof(what),
+                      "hc_pre_mix_quant H=%lld feature_gate=%d sigmoid=%d rc=%d/%d",
+                      (long long)H, fg, sig, rc0, rc1);
+        verdict(pass, what);
+        for (void* p : {dS, dG, outRef, outQ, q, s}) HIP_CHECK(hipFree(p));
+      }
+}
+
+struct PostMixInputs {
+  void *streams, *block, *gate, *mix, *scale;
+  void free() {
+    for (void* p : {streams, block, gate, mix, scale})
+      if (p) HIP_CHECK(hipFree(p));
+  }
+};
+static PostMixInputs postMixInputs(int64_t rows, int64_t B, int64_t H, bool fp32,
+                                   bool mix, bool fg, unsigned seed) {
+  auto up = [&](size_t n, float lo, float hi) {
+    const auto v = randFloat(n, ++seed, lo, hi);
+    return fp32 ? upload(v) : upload(toHalf(v));
+  };
+  PostMixInputs in{};
+  in.streams = up(rows * B * H, -2.f, 2.f);
+  in.block = up(rows * H, -2.f, 2.f);
+  in.gate = up(fg ? rows * B * H : rows * B, -2.f, 2.f);
+  in.mix = mix ? up(rows * B * B, -0.5f, 0.5f) : nullptr;
+  in.scale = up(B * H, 0.5f, 1.5f);
+  return in;
+}
+
+// hidden 1000 starts every branch off a 32-group boundary (plain kernel plus
+// standalone quantizer); 1024..4096 take the 1024-thread kernel at 4 pairs,
+// 5120 the 256-thread one.
+static void postMixNormQuant() {
+  constexpr int64_t B = 4;
+  unsigned seed = 9500;
+  for (int64_t H : {1000, 1024, 2560, 4096, 5120})
+    for (int mix : {0, 1})
+      for (int fg : {0, 1})
+        for (int act : {0, 1}) {
+          PostMixInputs in = postMixInputs(1, B, H, false, mix, fg, seed += 8);
+          const int64_t K = B * H;
+          const size_t bytes = K * sizeof(__half);
+          void *resRef = alloc(bytes), *resQ = alloc(bytes);
+          void *normRef = alloc(bytes), *normQ = alloc(bytes);
+          void *q = alloc(K), *s = alloc(K / 32 * sizeof(float));
+          const int rc0 = hip_hyper_connection_post_mix_norm(
+              nullptr, in.streams, in.block, in.gate, in.mix, in.scale, resRef, normRef,
+              1, B, H, fg, act, 1e-6f, HIP_DTYPE_FLOAT16);
+          const int rc1 = hip_hyper_connection_post_mix_norm_quant(
+              nullptr, in.streams, in.block, in.gate, in.mix, in.scale, resQ, normQ, 1, B,
+              H, fg, act, 1e-6f, q, s);
+          const bool pass = rc0 == 0 && rc1 == 0 &&
+                            download(resRef, bytes) == download(resQ, bytes) &&
+                            download(normRef, bytes) == download(normQ, bytes) &&
+                            copyBytes(q, s, K) == quantRef(normQ, K, 32);
+          char what[160];
+          std::snprintf(what, sizeof(what),
+                        "hc_post_mix_norm_quant H=%lld stream_mix=%d feature_gate=%d "
+                        "gate_act=%d rc=%d/%d",
+                        (long long)H, mix, fg, act, rc0, rc1);
+          verdict(pass, what);
+          for (void* p : {resRef, resQ, normRef, normQ, q, s}) HIP_CHECK(hipFree(p));
+          in.free();
+        }
+}
+
+// The two post-mix norm kernels reduce the sum of squares in different orders.
+// residual must match exactly; normed within kMaxUlps of the output dtype.
+static void postMixNormRowCounts() {
+  constexpr int64_t B = 4, kRows = 17;
+  for (int fp32 : {0, 1})
+    for (int64_t H : {1024, 2560, 4096})
+      for (int variant : {0, 1}) {
+        const bool mix = variant == 0, fg = variant == 1;
+        PostMixInputs in =
+            postMixInputs(kRows, B, H, fp32, mix, fg, 9700u + 16u * variant);
+        const size_t elem = fp32 ? 4 : 2;
+        const int dt = fp32 ? HIP_DTYPE_FLOAT32 : HIP_DTYPE_FLOAT16;
+        auto run = [&](int64_t rows, Bytes& res, Bytes& norm) {
+          const size_t bytes = rows * B * H * elem;
+          void *r = alloc(bytes), *n = alloc(bytes);
+          const int rc = hip_hyper_connection_post_mix_norm(
+              nullptr, in.streams, in.block, in.gate, in.mix, in.scale, r, n, rows, B, H,
+              fg, /*gate_activation=*/mix, 1e-6f, dt);
+          res = download(r, bytes);
+          norm = download(n, bytes);
+          HIP_CHECK(hipFree(r));
+          HIP_CHECK(hipFree(n));
+          return rc;
+        };
+        Bytes res256, norm256;
+        const int rc256 = run(kRows, res256, norm256);
+        for (int64_t rows : {1, 7, 16}) {
+          Bytes res, norm;
+          const int rc = run(rows, res, norm);
+          const size_t bytes = rows * B * H * elem;
+          const bool res_same = std::equal(res.begin(), res.end(), res256.begin());
+          const int64_t worst =
+              maxUlps(norm, Bytes(norm256.begin(), norm256.begin() + bytes), elem);
+          const int64_t bound = fp32 ? 8 : 1;
+          char what[160];
+          std::snprintf(what, sizeof(what),
+                        "hc_post_mix_norm %s H=%lld %s rows %lld vs %lld: residual %s, "
+                        "normed max %lld ulp (<= %lld)",
+                        fp32 ? "fp32" : "fp16", (long long)H,
+                        mix ? "stream_mix" : "feature_gate", (long long)rows,
+                        (long long)kRows, res_same ? "equal" : "DIFFERS", (long long)worst,
+                        (long long)bound);
+          verdict(rc256 == 0 && rc == 0 && res_same && worst <= bound, what);
+        }
+        in.free();
+      }
+}
+
+static float siluMulRef(float gate, float up) {
+  const float s = __half2float(__float2half(1.0f / (1.0f + std::exp(-gate))));
+  const float gs = __half2float(__float2half(gate * s));
+  return __half2float(__float2half(gs * up));
+}
+
+// One element per thread over a length that is not a multiple of the block;
+// the in-place form (out == gate) must give the same bytes.
+static void siluMul() {
+  constexpr int64_t n = 4099;
+  const auto gate = randHalf(n, 9900, -8.f, 8.f);
+  const auto up = randHalf(n, 9901, -4.f, 4.f);
+  void* dG = upload(gate);
+  void* dU = upload(up);
+  void* out = alloc(n * sizeof(__half));
+  const int rc0 = hip_matmul_nbits_silu_mul(nullptr, dG, dU, out, n);
+  const Bytes sep = download(out, n * sizeof(__half));
+  const int rc1 = hip_matmul_nbits_silu_mul(nullptr, dG, dU, dG, n);
+  const Bytes inplace = download(dG, n * sizeof(__half));
+  std::vector<__half> ref(n);
+  for (int64_t i = 0; i < n; ++i)
+    ref[i] = __float2half(siluMulRef(__half2float(gate[i]), __half2float(up[i])));
+  const Bytes refb(reinterpret_cast<const uint8_t*>(ref.data()),
+                   reinterpret_cast<const uint8_t*>(ref.data()) + n * sizeof(__half));
+  // The device expf may differ from the host's in its last fp32 bit.
+  const int64_t worst = maxUlps(sep, refb, 2);
+  char what[128];
+  std::snprintf(what, sizeof(what),
+                "silu_mul n=%lld in-place %s, max %lld ulp vs CPU (<= 1) rc=%d/%d",
+                (long long)n, sep == inplace ? "equal" : "DIFFERS", (long long)worst, rc0,
+                rc1);
+  verdict(rc0 == 0 && rc1 == 0 && sep == inplace && worst <= 1, what);
+  for (void* p : {dG, dU, out}) HIP_CHECK(hipFree(p));
+}
+
+struct Segment {
+  int N;
+  std::vector<uint8_t> B, zp;
+  std::vector<__half> scales;
+  std::vector<float> ref;  // A @ W^T in fp32
+};
+
+// Weights in the MatMulNBits layout (low nibble first), fp16 scales, and when
+// `zero` unpacked uint8 zero points in [7, 9]; otherwise the implied 8.
+static Segment makeSegment(int N, int K, int gs, bool zero, unsigned seed,
+                           const std::vector<__half>& A) {
+  std::mt19937 rng(seed);
+  std::uniform_int_distribution<int> q(0, 15), z(7, 9);
+  std::uniform_real_distribution<float> sc(0.01f, 0.05f);
+  const int groups = K / gs;
+  Segment s{N, std::vector<uint8_t>(static_cast<size_t>(N) * K / 2), {}, {}, {}};
+  std::vector<uint8_t> w(static_cast<size_t>(N) * K);
+  for (auto& v : w) v = static_cast<uint8_t>(q(rng));
+  for (size_t i = 0; i < s.B.size(); ++i)
+    s.B[i] = static_cast<uint8_t>(w[2 * i] | (w[2 * i + 1] << 4));
+  s.scales.resize(static_cast<size_t>(N) * groups);
+  for (auto& v : s.scales) v = __float2half(sc(rng));
+  if (zero) {
+    s.zp.resize(static_cast<size_t>(N) * groups);
+    for (auto& v : s.zp) v = static_cast<uint8_t>(z(rng));
+  }
+  s.ref.assign(N, 0.f);
+  for (int n = 0; n < N; ++n) {
+    float acc = 0.f;
+    for (int k = 0; k < K; ++k) {
+      const size_t g = static_cast<size_t>(n) * groups + k / gs;
+      const float zp = zero ? static_cast<float>(s.zp[g]) : 8.f;
+      acc += __half2float(A[k]) * (w[static_cast<size_t>(n) * K + k] - zp) *
+             __half2float(s.scales[g]);
+    }
+    s.ref[n] = acc;
+  }
+  return s;
+}
+
+// Runs one group with quantize_a = 1, then from a copy hip_matmul_nbits_quant_act_i8
+// prefilled (or `copy_q` / `copy_s` when given) with quantize_a = 0. Returns
+// both outputs, segment after segment, as bytes.
+struct GroupRun {
+  int rc_self = -1, rc_copy = -1;
+  Bytes self, copy;
+};
+static GroupRun runGroup(const void* dA, const std::vector<Segment>& segs, int K, int gs,
+                         int epi, const void* copy_q = nullptr,
+                         const void* copy_s = nullptr) {
+  const int nseg = static_cast<int>(segs.size());
+  const void* B[HIP_MATMUL_GROUP_MAX_SEGMENTS] = {};
+  const void* S[HIP_MATMUL_GROUP_MAX_SEGMENTS] = {};
+  const void* Z[HIP_MATMUL_GROUP_MAX_SEGMENTS] = {};
+  void* O[HIP_MATMUL_GROUP_MAX_SEGMENTS] = {};
+  int64_t N[HIP_MATMUL_GROUP_MAX_SEGMENTS] = {};
+  const int outs = epi == HIP_MATMUL_GROUP_EPI_SILU_MUL ? 1 : nseg;
+  for (int i = 0; i < nseg; ++i) {
+    B[i] = upload(segs[i].B);
+    S[i] = upload(segs[i].scales);
+    Z[i] = segs[i].zp.empty() ? nullptr : upload(segs[i].zp);
+    O[i] = i < outs ? alloc(segs[i].N * sizeof(__half)) : nullptr;
+    N[i] = segs[i].N;
+  }
+  const bool zero = Z[0] != nullptr;
+  void *q = alloc(K), *s = alloc(K / gs * sizeof(float));
+  auto outputs = [&] {
+    Bytes all;
+    for (int i = 0; i < outs; ++i) {
+      const Bytes b = download(O[i], segs[i].N * sizeof(__half));
+      all.insert(all.end(), b.begin(), b.end());
+      HIP_CHECK(hipMemset(O[i], 0xFF, segs[i].N * sizeof(__half)));
+    }
+    return all;
+  };
+  GroupRun r;
+  r.rc_self = hip_matmul_nbits_dp4a_group(nullptr, dA, nseg, B, S, zero ? Z : nullptr, O, N,
+                                          K, gs, epi, 1, q, s);
+  r.self = outputs();
+  HIP_CHECK(hipMemset(q, 0, K));
+  HIP_CHECK(hipMemset(s, 0, K / gs * sizeof(float)));
+  if (copy_q) {
+    HIP_CHECK(hipMemcpy(q, copy_q, K, hipMemcpyDeviceToDevice));
+    HIP_CHECK(hipMemcpy(s, copy_s, K / gs * sizeof(float), hipMemcpyDeviceToDevice));
+  } else {
+    HIP_CHECK(static_cast<hipError_t>(hip_matmul_nbits_quant_act_i8(nullptr, dA, 1, K, gs, q, s)));
+  }
+  r.rc_copy = hip_matmul_nbits_dp4a_group(nullptr, dA, nseg, B, S, zero ? Z : nullptr, O, N,
+                                          K, gs, epi, 0, q, s);
+  r.copy = outputs();
+  for (int i = 0; i < nseg; ++i) {
+    HIP_CHECK(hipFree(const_cast<void*>(B[i])));
+    HIP_CHECK(hipFree(const_cast<void*>(S[i])));
+    if (Z[i]) HIP_CHECK(hipFree(const_cast<void*>(Z[i])));
+    if (O[i]) HIP_CHECK(hipFree(O[i]));
+  }
+  HIP_CHECK(hipFree(q));
+  HIP_CHECK(hipFree(s));
+  return r;
+}
+
+static int refErrors(const Bytes& got, const std::vector<Segment>& segs, int epi,
+                     double& rel_l2) {
+  // A projection's tolerance is the sweep's 5% + 0.1. Through silu(gate) * up
+  // each one's error is scaled by the other factor (silu' <= 1.1), plus the
+  // epilogue's own fp16 roundings.
+  auto tol = [](float x) { return std::fabs(x) * 0.05f + 0.1f; };
+  std::vector<float> ref, bound;
+  if (epi == HIP_MATMUL_GROUP_EPI_SILU_MUL) {
+    for (int n = 0; n < segs[0].N; ++n) {
+      const float gate = segs[0].ref[n], up = segs[1].ref[n];
+      const float r = siluMulRef(__half2float(__float2half(gate)),
+                                 __half2float(__float2half(up)));
+      const float silu = gate / (1.0f + std::exp(-gate));
+      ref.push_back(r);
+      bound.push_back(std::fabs(silu) * tol(up) + 1.1f * (std::fabs(up) + tol(up)) * tol(gate) +
+                      std::fabs(r) * 0.01f + 1e-3f);
+    }
+  } else {
+    for (const auto& s : segs) ref.insert(ref.end(), s.ref.begin(), s.ref.end());
+    for (float r : ref) bound.push_back(tol(r));
+  }
+  int errors = 0;
+  double ssd = 0.0, ssr = 0.0;
+  for (size_t i = 0; i < ref.size(); ++i) {
+    __half h;
+    std::memcpy(&h, &got[2 * i], 2);
+    const float g = __half2float(h), r = ref[i], d = std::fabs(g - r);
+    if (!(d <= bound[i]) && errors++ == 0) {
+      std::printf("    first mismatch [%zu]: got %g ref %g", i, g, r);
+      if (epi == HIP_MATMUL_GROUP_EPI_SILU_MUL)
+        std::printf(" (gate %g up %g)", segs[0].ref[i], segs[1].ref[i]);
+      std::printf("\n");
+    }
+    ssd += double(d) * d;
+    ssr += double(r) * r;
+  }
+  rel_l2 = ssr > 0.0 ? std::sqrt(ssd / ssr) : std::sqrt(ssd);
+  return errors;
+}
+
+// Segment widths include ones that end mid-tile and a 4-segment group;
+// SiLU pairs are gate and up of equal width.
+static void dp4aGroup() {
+  struct Shape { int epi, K; std::vector<int> N; };
+  const Shape shapes[] = {
+      {HIP_MATMUL_GROUP_EPI_CONCAT, 1024, {1024}},
+      {HIP_MATMUL_GROUP_EPI_CONCAT, 1024, {512, 128, 128}},
+      {HIP_MATMUL_GROUP_EPI_CONCAT, 2560, {640, 640}},
+      {HIP_MATMUL_GROUP_EPI_CONCAT, 1024, {512, 136, 136, 264}},
+      {HIP_MATMUL_GROUP_EPI_SILU_MUL, 1024, {640, 640}},
+      {HIP_MATMUL_GROUP_EPI_SILU_MUL, 2560, {1368, 1368}},
+  };
+  unsigned seed = 10000;
+  for (const auto& sh : shapes)
+    for (int gs : {32, 128})
+      for (bool zero : {false, true}) {
+        const auto A = randHalf(sh.K, ++seed, -0.5f, 0.5f);
+        std::vector<Segment> segs;
+        for (int n : sh.N) segs.push_back(makeSegment(n, sh.K, gs, zero, ++seed, A));
+        void* dA = upload(A);
+        const GroupRun r = runGroup(dA, segs, sh.K, gs, sh.epi);
+        double rel_l2 = 0.0;
+        const int errors = r.rc_self == 0 ? refErrors(r.self, segs, sh.epi, rel_l2) : -1;
+        std::string widths;
+        for (int n : sh.N) widths += (widths.empty() ? "" : "+") + std::to_string(n);
+        char what[192];
+        std::snprintf(what, sizeof(what),
+                      "dp4a_group %s N=%s K=%d gs=%d zp=%d rc=%d/%d relL2=%.3e "
+                      "copy %s",
+                      sh.epi == HIP_MATMUL_GROUP_EPI_SILU_MUL ? "silu_mul" : "concat",
+                      widths.c_str(), sh.K, gs, zero, r.rc_self, r.rc_copy, rel_l2,
+                      r.self == r.copy ? "equal" : "DIFFERS");
+        verdict(r.rc_self == 0 && r.rc_copy == 0 && errors == 0 && rel_l2 < 2e-2 &&
+                    r.self == r.copy,
+                what);
+        HIP_CHECK(hipFree(dA));
+      }
+
+  // A producer's copy fed to the group: the norm's output row is A.
+  for (int epi : {HIP_MATMUL_GROUP_EPI_CONCAT, HIP_MATMUL_GROUP_EPI_SILU_MUL}) {
+    constexpr int K = 2560;
+    void* dIn = upload(randHalf(K, ++seed, -2.f, 2.f));
+    void* dSkip = upload(randHalf(K, ++seed, -2.f, 2.f));
+    void* dG = upload(randHalf(K, ++seed, 0.5f, 1.5f));
+    void* dA = alloc(K * sizeof(__half));
+    void *q = alloc(K), *s = alloc(K / 32 * sizeof(float));
+    const int rc = hip_skip_rms_norm_quant(nullptr, dIn, dSkip, dG, nullptr, dA, nullptr, 1,
+                                           K, 1e-6f, q, s);
+    const Bytes a = download(dA, K * sizeof(__half));
+    std::vector<__half> A(K);
+    std::memcpy(A.data(), a.data(), a.size());
+    std::vector<Segment> segs;
+    for (int n : {768, 768}) segs.push_back(makeSegment(n, K, 32, false, ++seed, A));
+    const GroupRun r = runGroup(dA, segs, K, 32, epi, q, s);
+    char what[160];
+    std::snprintf(what, sizeof(what),
+                  "dp4a_group %s from skip_rms_norm_quant copy K=%d rc=%d/%d/%d copy %s",
+                  epi == HIP_MATMUL_GROUP_EPI_SILU_MUL ? "silu_mul" : "concat", K, rc,
+                  r.rc_self, r.rc_copy, r.self == r.copy ? "equal" : "DIFFERS");
+    verdict(rc == 0 && r.rc_self == 0 && r.rc_copy == 0 && r.self == r.copy, what);
+    for (void* p : {dIn, dSkip, dG, dA, q, s}) HIP_CHECK(hipFree(p));
+  }
+
+  // Groups the kernel cannot serve are refused, not run.
+  {
+    const void* B[2] = {};
+    void* O[2] = {};
+    struct Bad { const char* why; int nseg; int64_t N0, N1, K, gs; int epi; };
+    const Bad bad[] = {
+        {"silu_mul unequal N", 2, 640, 512, 1024, 32, HIP_MATMUL_GROUP_EPI_SILU_MUL},
+        {"block_size 48", 1, 640, 0, 960, 48, HIP_MATMUL_GROUP_EPI_CONCAT},
+        {"K not a multiple of block_size", 1, 640, 0, 1056, 64, HIP_MATMUL_GROUP_EPI_CONCAT},
+        {"5 segments", 5, 640, 640, 1024, 32, HIP_MATMUL_GROUP_EPI_CONCAT},
+    };
+    for (const auto& c : bad) {
+      const int64_t N[2] = {c.N0, c.N1};
+      const int rc = hip_matmul_nbits_dp4a_group(nullptr, nullptr, c.nseg, B, B, nullptr, O, N,
+                                                 c.K, c.gs, c.epi, 0, nullptr, nullptr);
+      char what[128];
+      std::snprintf(what, sizeof(what), "dp4a_group refuses %s rc=%d", c.why, rc);
+      verdict(rc == hipErrorInvalidValue, what);
+    }
+  }
+}
+
+// A @ W^T in fp32 for one activation row `a` against a segment's weights.
+static std::vector<float> segmentRef(const Segment& s, int K, int gs, const __half* a) {
+  const int groups = K / gs;
+  std::vector<float> af(K);
+  for (int k = 0; k < K; ++k) af[k] = __half2float(a[k]);
+  std::vector<float> ref(s.N);
+  for (int n = 0; n < s.N; ++n) {
+    float acc = 0.f;
+    for (int g = 0; g < groups; ++g) {
+      const size_t gi = static_cast<size_t>(n) * groups + g;
+      const float scale = __half2float(s.scales[gi]);
+      const float zp = s.zp.empty() ? 8.f : static_cast<float>(s.zp[gi]);
+      for (int k = g * gs; k < (g + 1) * gs; ++k) {
+        const uint8_t byte = s.B[static_cast<size_t>(n) * (K / 2) + k / 2];
+        const int w = (k & 1) ? (byte >> 4) : (byte & 15);
+        acc += af[k] * (w - zp) * scale;
+      }
+    }
+    ref[n] = acc;
+  }
+  return ref;
+}
+
+// hip_matmul_nbits_dp4a_group_rows at 2..8 rows: every tile_m (2, 4, 8) with
+// rows that fill it and rows that do not, segments that end mid-tile, one of a
+// single column, every block size (at 2..4 rows 128 threads from K = 4096 and
+// 256 from 8192, else 64), group sizes 32 and 128, with and without zero
+// points. Each output is checked against the CPU reference. In lookup mode it
+// must also equal, byte for byte, hip_matmul_nbits_dp4a run on that segment
+// alone, which is what the group ran before and launches the same block size;
+// a tuned config (MODE=autotune) may sum a column's chunks in another order.
+static void dp4aGroupRows() {
+  struct Shape { int K; std::vector<int> N; std::vector<int> M; };
+  const Shape shapes[] = {
+      {2048, {256, 512, 512, 1}, {2, 3, 4, 5, 7, 8}},
+      {8192, {256, 4}, {2, 3, 5, 8}},
+      {4096, {300, 5}, {2, 4, 7}},
+      {1024, {512, 136, 136, 264}, {2, 4, 6}},
+      {1024, {2050, 1100}, {2, 3, 4, 8}},
+  };
+  // kernel_ut_main.cpp passes the mode in this variable; unset means lookup.
+  const char* mode_env = std::getenv("HIPDNN_MATMUL_AUTOTUNE_MODE");
+  const bool lookup = !mode_env || std::strcmp(mode_env, "lookup") == 0;
+  unsigned seed = 12000;
+  for (const auto& sh : shapes)
+    for (int gs : {32, 128})
+      for (bool zero : {false, true}) {
+        const int max_m = *std::max_element(sh.M.begin(), sh.M.end());
+        const auto A = randHalf(static_cast<size_t>(max_m) * sh.K, ++seed, -0.5f, 0.5f);
+        std::vector<Segment> segs;
+        for (int n : sh.N) segs.push_back(makeSegment(n, sh.K, gs, zero, ++seed, A));
+        const int nseg = static_cast<int>(segs.size());
+        // refs[s][m]: segment s, row m.
+        std::vector<std::vector<std::vector<float>>> refs(nseg);
+        for (int s = 0; s < nseg; ++s)
+          for (int m = 0; m < max_m; ++m)
+            refs[s].push_back(segmentRef(segs[s], sh.K, gs, A.data() + static_cast<size_t>(m) * sh.K));
+        void* dA = upload(A);
+        const void* B[HIP_MATMUL_GROUP_MAX_SEGMENTS] = {};
+        const void* S[HIP_MATMUL_GROUP_MAX_SEGMENTS] = {};
+        const void* Z[HIP_MATMUL_GROUP_MAX_SEGMENTS] = {};
+        void* O[HIP_MATMUL_GROUP_MAX_SEGMENTS] = {};
+        int64_t N[HIP_MATMUL_GROUP_MAX_SEGMENTS] = {};
+        for (int s = 0; s < nseg; ++s) {
+          B[s] = upload(segs[s].B);
+          S[s] = upload(segs[s].scales);
+          Z[s] = zero ? upload(segs[s].zp) : nullptr;
+          O[s] = alloc(static_cast<size_t>(max_m) * segs[s].N * sizeof(__half));
+          N[s] = segs[s].N;
+        }
+        void* q = alloc(static_cast<size_t>(max_m) * sh.K);
+        void* sc = alloc(static_cast<size_t>(max_m) * sh.K / gs * sizeof(float));
+        std::string widths;
+        for (int n : sh.N) widths += (widths.empty() ? "" : "+") + std::to_string(n);
+        for (int M : sh.M) {
+          // 0xFFFF is an fp16 NaN: an output the kernel never writes fails.
+          for (int s = 0; s < nseg; ++s)
+            HIP_CHECK(hipMemset(O[s], 0xFF, static_cast<size_t>(max_m) * segs[s].N * sizeof(__half)));
+          const int rc = hip_matmul_nbits_dp4a_group_rows(nullptr, dA, M, nseg, B, S,
+                                                          zero ? Z : nullptr, O, N, sh.K, gs,
+                                                          q, sc);
+          std::vector<Bytes> got(nseg);
+          for (int s = 0; s < nseg; ++s)
+            got[s] = download(O[s], static_cast<size_t>(M) * segs[s].N * sizeof(__half));
+          int errors = 0, rc_single = 0;
+          bool same = true;
+          double ssd = 0.0, ssr = 0.0;
+          for (int s = 0; s < nseg; ++s) {
+            for (int m = 0; m < M; ++m)
+              for (int n = 0; n < segs[s].N; ++n) {
+                __half h;
+                std::memcpy(&h, &got[s][2 * (static_cast<size_t>(m) * segs[s].N + n)], 2);
+                const float g = __half2float(h), r = refs[s][m][n], d = std::fabs(g - r);
+                if (!(d <= std::fabs(r) * 0.05f + 0.1f) && errors++ == 0)
+                  std::printf("    first mismatch seg %d row %d [%d]: got %g ref %g\n", s, m, n, g, r);
+                ssd += double(d) * d;
+                ssr += double(r) * r;
+              }
+            HIP_CHECK(hipMemset(O[s], 0xFF, static_cast<size_t>(max_m) * segs[s].N * sizeof(__half)));
+            rc_single |= hip_matmul_nbits_dp4a(nullptr, dA, B[s], S[s], Z[s], nullptr, O[s], M,
+                                               segs[s].N, sh.K, gs, q, sc);
+            same = same &&
+                   got[s] == download(O[s], static_cast<size_t>(M) * segs[s].N * sizeof(__half));
+          }
+          const double rel_l2 = ssr > 0.0 ? std::sqrt(ssd / ssr) : std::sqrt(ssd);
+          char what[192];
+          std::snprintf(what, sizeof(what),
+                        "dp4a_group_rows M=%d N=%s K=%d gs=%d zp=%d rc=%d/%d relL2=%.3e "
+                        "per-segment %s",
+                        M, widths.c_str(), sh.K, gs, zero, rc, rc_single, rel_l2,
+                        same ? "equal" : lookup ? "DIFFERS" : "differs (tuned config)");
+          verdict(rc == 0 && rc_single == 0 && errors == 0 && rel_l2 < 2e-2 && (same || !lookup),
+                  what);
+        }
+        for (int s = 0; s < nseg; ++s) {
+          HIP_CHECK(hipFree(const_cast<void*>(B[s])));
+          HIP_CHECK(hipFree(const_cast<void*>(S[s])));
+          if (Z[s]) HIP_CHECK(hipFree(const_cast<void*>(Z[s])));
+          HIP_CHECK(hipFree(O[s]));
+        }
+        for (void* p : {dA, q, sc}) HIP_CHECK(hipFree(p));
+      }
+
+  // Row counts and shapes it leaves to the other paths are refused, not run.
+  {
+    const void* B[2] = {};
+    void* O[2] = {};
+    struct Bad { const char* why; int64_t M; int nseg; int64_t K, gs; };
+    const Bad bad[] = {
+        {"1 row", 1, 2, 1024, 32},
+        {"9 rows", 9, 2, 1024, 32},
+        {"K 512 at 2 rows (column-per-thread range)", 2, 2, 512, 32},
+        {"K 640 at 5 rows (column-per-thread range)", 5, 2, 640, 32},
+        {"block_size 48", 2, 1, 960, 48},
+        {"K not a multiple of block_size", 2, 1, 1056, 64},
+        {"5 segments", 2, 5, 1024, 32},
+    };
+    for (const auto& c : bad) {
+      const int64_t N[2] = {640, 640};
+      const int rc = hip_matmul_nbits_dp4a_group_rows(nullptr, nullptr, c.M, c.nseg, B, B,
+                                                      nullptr, O, N, c.K, c.gs, nullptr,
+                                                      nullptr);
+      const bool takes = hip_matmul_nbits_dp4a_group_rows_supported(c.M, c.K, c.gs) != 0;
+      char what[160];
+      std::snprintf(what, sizeof(what), "dp4a_group_rows refuses %s rc=%d supported=%d", c.why,
+                    rc, takes);
+      verdict(rc == hipErrorInvalidValue && (c.nseg > 4 || !takes), what);
+    }
+    const bool k640 = hip_matmul_nbits_dp4a_group_rows_supported(4, 640, 32) != 0;
+    verdict(k640, "dp4a_group_rows takes K 640 at 4 rows (K-parallel range)");
+  }
+}
+
+static int run() {
+  cases_run = cases_failed = 0;
+  skipRmsNorm();
+  preMix();
+  postMixNormQuant();
+  postMixNormRowCounts();
+  siluMul();
+  dp4aGroup();
+  dp4aGroupRows();
+  std::printf("\nGrouped dp4a and activation copies: %d cases, %d failed\n", cases_run,
+              cases_failed);
+  return cases_failed == 0 ? 0 : 1;
+}
+
+}  // namespace group
+
+// ============================================================
 // Single-shape convenience path (make test_custom): in-process rng, no data
 // files. SIZE=MxKxN GS=<group_size> [NO_ZEROS=1].
 // ============================================================
-static int runCustom(int M, int N, int K, int gs, bool zero) {
-  return sweep::runOne({M, K, N, gs, zero, sweep::kFp32}, /*idx=*/0) ? 0 : 1;
+static int runCustom(const sweep::Case& c) {
+  return sweep::runOne(c, /*idx=*/0) ? 0 : 1;
 }
 
-int main(int argc, char* argv[]) {
+static int runMain(int argc, char* argv[]) {
+  if (argc == 2 && std::strcmp(argv[1], "--list-configs") == 0) {
+    for (int cfg = 0; cfg < hip_matmul_nbits_u4_wmma_config_count(); ++cfg) {
+      HipMatmulNBitsWmmaConfigDesc d{};
+      if (hip_matmul_nbits_u4_wmma_config_desc(cfg, &d) != 0) return 2;
+      std::printf("WMMA_CONFIG {\"config\":%d,\"bm\":%d,\"bn\":%d,\"swizzle\":%d,\"wt_m\":%d,\"wt_n\":%d,\"bk\":%d,\"fused\":%d,\"ext\":%d,\"variant\":%d}\n",
+                  cfg, d.bm, d.bn, d.swizzle_n, d.wt_m, d.wt_n, d.bk,
+                  d.fused, d.ext, d.variant);
+    }
+    return 0;
+  }
+  if (hipdnn_ep_test::timing::rankRequested()) {
+    try {
+      const auto rows = hipdnn_ep_test::timing::readRankRows("matmul_nbits/Xfp16_Wu4_Yfp16");
+      for (size_t i = 0; i < rows.size(); ++i) {
+        int m = 0, n = 0, k = 0, gs = 0, end = 0;
+        if (std::sscanf(rows[i].shape.c_str(), "M%d_N%d_K%d_gs%d%n", &m, &n, &k, &gs, &end) != 4 ||
+            m <= 0 || n <= 0 || k <= 0 || gs <= 0 ||
+            (rows[i].shape.substr(end) != "" && rows[i].shape.substr(end) != "_noz"))
+          throw std::invalid_argument("UT rank: malformed MatMulNBits shape");
+        if (!sweep::runOne({m, k, n, gs, rows[i].shape.substr(end).empty(), sweep::kFp32},
+                           static_cast<int>(i), &rows[i])) return 1;
+      }
+      HIP_CHECK(hipDeviceSynchronize());
+      return 0;
+    } catch (const std::exception& error) {
+      std::fprintf(stderr, "UT rank: %s\n", error.what()); return 1;
+    }
+  }
+  hipdnn_ep_test::timing::printTimingMode();
   std::printf("custom_kernels MatMulNBits bits=4 (nibble-packed) Verification\n");
   std::printf("===============================================================\n");
 
+  using namespace hipdnn_ep_test::input;
+  sweep::Case single{0, 0, 0, 128, true, sweep::kFp32};
+  bool have_custom = false, semantic_option = false, route_selected = false;
+  auto choose_route = [&](int route) {
+    if (route_selected && single.route != route)
+      throw std::invalid_argument("conflicting --route/--dp4a/--b-row-bytes options");
+    single.route = route;
+    route_selected = true;
+  };
+  for (int i = 1; i < argc; ++i) {
+    const std::string a = argv[i];
+    if (a == "--help") {
+      std::printf("usage: %s [MxKxN --group-size G --no-zeros --zp-type fp16|u8 --route nbits|dp4a|padrow] [--coverage 1|2|3]\n", argv[0]);
+      return 0;
+    }
+    if (a == "--coverage") { (void)integer(value(argc, argv, i), "coverage", 1, 3); continue; }
+    if (a == "--no-zeros") { single.zero = false; semantic_option = true; }
+    else if (a == "--dp4a") { choose_route(1); semantic_option = true; }
+    else if (a == "--b-row-bytes") { single.b_row_bytes = static_cast<int>(integer(value(argc, argv, i), "b-row-bytes")); choose_route(2); semantic_option = true; }
+    else if (a == "--group-size") { single.gs = static_cast<int>(integer(value(argc, argv, i), "group-size")); semantic_option = true; }
+    else if (a == "--zp-type") {
+      const auto v = value(argc, argv, i);
+      if (v != "fp16" && v != "u8") throw std::invalid_argument("--zp-type must be fp16 or u8");
+      single.zp_u8 = v == "u8";
+      semantic_option = true;
+    } else if (a == "--route") {
+      const auto v = value(argc, argv, i);
+      if (v != "nbits" && v != "dp4a" && v != "padrow") throw std::invalid_argument("unknown --route");
+      choose_route(v == "dp4a" ? 1 : v == "padrow" ? 2 : 0);
+      semantic_option = true;
+    } else if (!a.empty() && a[0] != '-') {
+      if (have_custom) throw std::invalid_argument("only one MxKxN may be supplied");
+      shape3(a, single.M, single.K, single.N);
+      have_custom = true;
+    } else throw std::invalid_argument("unknown argument: " + a);
+  }
+  if (semantic_option && !have_custom) throw std::invalid_argument("single-case options require MxKxN");
+  if (have_custom) {
+    const auto& c = single;
+    if (c.K % 2 || c.gs % 2 || static_cast<int64_t>(c.K) + c.gs - 1 > std::numeric_limits<int>::max())
+      throw std::invalid_argument("u4 requires even K/group-size and representable group geometry");
+    (void)bytes({static_cast<uint64_t>(c.M), static_cast<uint64_t>(c.K)}, c.fp32 ? 4 : 2);
+    (void)bytes({static_cast<uint64_t>(c.M), static_cast<uint64_t>(c.N)}, c.fp32 ? 4 : 2);
+    (void)bytes({static_cast<uint64_t>(c.N), static_cast<uint64_t>(c.K)}, 1);
+    if (c.route == 1 && (c.fp32 || c.M > 7 || c.K % 32 || c.K % c.gs || (c.zero && !c.zp_u8)))
+      throw std::invalid_argument("dp4a requires fp16, M=1..7, 32-aligned K divisible by group-size and absent/u8 zero points");
+    if (c.b_row_bytes && (c.route != 2 || c.b_row_bytes != c.K / 2 + 128))
+      throw std::invalid_argument("--b-row-bytes must equal K/2+128 and select padrow");
+    if (c.route == 2 && (c.fp32 || c.M < 2 || c.K % 32 || c.K % c.gs))
+      throw std::invalid_argument("padrow requires fp16, M>=2 and 32-aligned K divisible by group-size");
+  }
   hipDeviceProp_t prop;
   HIP_CHECK(hipGetDeviceProperties(&prop, 0));
   std::printf("GPU: %s (arch: %s)\n", prop.name, prop.gcnArchName);
-
-  int M = 0, N = 0, K = 0;
-  int gs = 128;
-  bool no_zeros = false;
-  bool have_custom = false;
-  for (int i = 1; i < argc; ++i) {
-    std::string a = argv[i];
-    if (a == "--no-zeros") no_zeros = true;
-    else if (a == "--group-size" && i + 1 < argc) gs = std::atoi(argv[++i]);
-    else if (sscanf(argv[i], "%dx%dx%d", &M, &K, &N) == 3) have_custom = true;
-  }
-
-  if (have_custom)
-    return runCustom(M, N, K, gs, !no_zeros);
+  if (have_custom) return runCustom(single);
 
   const int tier = hipdnn_ep_test::resolveCoverageTier(argc, argv);
   const int sweep_rc = sweep::run(tier);
+  const int dp4a_rc = dp4a_rows::run();
   // The extended entries run on gfx1151 only; elsewhere only the sweep above
   // applies.
   int forced_rc = 0;
@@ -909,5 +1940,14 @@ int main(int argc, char* argv[]) {
                 prop.gcnArchName);
   else
     forced_rc = forced::run();
-  return sweep_rc != 0 || forced_rc != 0 ? 1 : 0;
+  const int group_rc = group::run();
+  return sweep_rc != 0 || dp4a_rc != 0 || forced_rc != 0 || group_rc != 0 ? 1 : 0;
+}
+
+int main(int argc, char* argv[]) {
+  try { return runMain(argc, argv); }
+  catch (const std::exception& error) {
+    std::fprintf(stderr, "invalid UT input: %s\n", error.what());
+    return 2;
+  }
 }

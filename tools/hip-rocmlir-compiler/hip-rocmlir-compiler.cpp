@@ -7,7 +7,7 @@
 // the HIP dialect) through the ONNX->HIP head passes and the rocmlir hip->tosa
 // conversion, then run rocMLIR's high-level + backend pipelines on the fused
 // GEMM to produce a GPU binary. HIP-dialect input skips the ONNX->HIP head
-// passes and enters at fuse-rocmlir.
+// passes and enters at the rocMLIR fusion.
 //
 // rocMLIR (rocmlirTriton) is now built in-tree against the SAME LLVM/MLIR as
 // this executable (ENABLE_ROCMLIRTRITON), so its dialects/types share one
@@ -18,18 +18,19 @@
 // ModuleOp -- no serialization, no dlopen, no C-API.
 //
 // The high-level pipeline only rewrites functions marked `rock.kernel` (set by
-// fuse-rocmlir) and asserts on non-kernel funcs, so we still hand it a module
-// containing ONLY the `rock.kernel` funcs (main_graph and its hip.* ops are
-// dropped from the clone we compile).
+// the rocMLIR fusion) and asserts on non-kernel funcs, so we still hand it a
+// module containing ONLY the `rock.kernel` funcs (main_graph and its hip.* ops
+// are dropped from the clone we compile).
 
-#include "hip/Compiler/RocMlirAutotune.h"
-#include "hip/Compiler/RocMlirKernelCompiler.h"
+#include "hip/Compiler/RocMlir/RocMlirAutotune.h"
+#include "hip/Compiler/RocMlir/RocMlirKernelCompiler.h"
 #include "hip/Conversion/OnnxToHip/Passes.h"
-#include "hip/Dialect/Transforms/Passes.h"
-#include "hip/Dialect/Transforms/Pipelines.h"
+#include "hip/Dialect/Hip/Transforms/Passes.h"
+#include "hip/Dialect/Hip/Transforms/Pipelines.h"
 #include "hip/InitAllPasses.h"
 #include "hip/Support/DiskFileSystem.h"
 #include "hip/Target/LLVM/LLVMBackend.h"
+#include "hip/debug_log.h"
 
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Func/Transforms/Passes.h"
@@ -74,7 +75,6 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
-#include <cstring>
 #include <limits>
 #include <memory>
 #include <numeric>
@@ -82,14 +82,6 @@
 #include <string>
 #include <thread>
 #include <vector>
-
-// Same convention as MIGraphX `enabled(MIGRAPHX_SKIP_BENCHMARKING)`: unset or
-// "0" is off; any other value skips GPU benchmarking and affixes the first
-// enumerated perfConfig.
-static bool skipBenchmarking() {
-  const char *env = std::getenv("HIP_ROCMLIR_SKIP_BENCHMARKING");
-  return env && std::strcmp(env, "0") != 0;
-}
 
 using mlir::hip::CompiledKernel;
 
@@ -150,6 +142,117 @@ static void dumpModule(mlir::ModuleOp mod, llvm::StringRef label,
                << path << "\n";
 }
 
+// Usage text for --help, and for an unknown or missing option.
+static void printUsage(llvm::raw_ostream &os, const char *prog) {
+  os << "Usage: " << prog
+     << " <input.onnx.mlir|input.hip.mlir> -o <output> [options]\n"
+     << "  Accepts either an ONNX-dialect module (runs the ONNX->HIP head\n"
+     << "  passes) or a module already in the HIP dialect (skips them).\n"
+     << "  Then compiles the fused GEMM via the rocMLIR pipeline (linked\n"
+     << "  in-tree), embeds the GPU binary into hip.rocmlir, runs the\n"
+     << "  ONNX->HIP tail + HIP->LLVM lowering, and emits LLVM bitcode to\n"
+     << "  <output>.\n"
+     << "\n"
+     << "Options:\n"
+     << "  --autotune[=quick|full|exhaustive]\n"
+     << "                       Override the default quick autotune space "
+        "and\n"
+     << "                       embed the fastest GPU candidate. A given\n"
+     << "                       tuning type skips the shipped "
+        "problem-cache\n"
+     << "                       LUT. --enable-problem-cache-rw is still "
+        "consulted\n"
+     << "                       first.\n"
+     << "  --autotune-bench=adaptive|simple\n"
+     << "                       How candidates are timed (default: "
+        "adaptive, or\n"
+     << "                       HIPDNN_EP_ROCMLIR_AUTOTUNE_BENCH). adaptive "
+        "is\n"
+     << "                       MIGraphX's coarse pass plus bundled "
+        "precise pass\n"
+     << "                       over the fastest candidates; simple times "
+        "every\n"
+     << "                       candidate with the two options below.\n"
+     << "  --autotune-warmup <n>\n"
+     << "                       simple only: warmup launches per "
+        "candidate\n"
+     << "                       (default: 20).\n"
+     << "  --autotune-runs <n> simple only: timed launches per candidate\n"
+     << "                       (default: 100).\n"
+     << "                       Lower values get noisy: at 5/20 the same "
+        "kernel\n"
+     << "                       measured 4.2e-02 to 7.5e-02 ms, wider than "
+        "the\n"
+     << "                       differences being searched for.\n"
+     << "  --enable-problem-cache-rw <file.json>\n"
+     << "                       Read and update this LUT JSON (configs,\n"
+     << "                       points, fallbacks). It takes priority over\n"
+     << "                       the search and replaces the shipped table. An\n"
+     << "                       identical problem string is compiled as\n"
+     << "                       stored; any other problem is searched unless\n"
+     << "                       --enable-nearest-config is on. After a\n"
+     << "                       successful compile the winners that the\n"
+     << "                       search picked are merged into the file\n"
+     << "                       itself, so the next compile reads them back.\n"
+     << "                       Tiles taken from the file are not written as\n"
+     << "                       winners. A missing or empty file is created.\n"
+     << "                       A file that is not a LUT, is malformed, is\n"
+     << "                       for another GPU, is read-only, is not a\n"
+     << "                       regular file, is in a directory that cannot\n"
+     << "                       be written, or is a .fb stops the compile\n"
+     << "                       before it starts, with the file untouched. A\n"
+     << "                       failed write is a warning. The file is\n"
+     << "                       replaced atomically; with several processes\n"
+     << "                       at once the last writer wins. Needs autotune.\n"
+     << "                       problem_cache_to_fb.py compiles the JSON to a\n"
+     << "                       .fb to ship it as a LUT.\n"
+     << "  --enable-nearest-config\n"
+     << "                       Off by default: a problem that the problem\n"
+     << "                       cache (the shipped table, or the --enable-\n"
+     << "                       problem-cache-rw file) has not measured is\n"
+     << "                       searched. With this flag it borrows the tile\n"
+     << "                       of the nearest measured problem instead. A\n"
+     << "                       conv miss requires matching arch, dtype, -F,\n"
+     << "                       layouts, stride, dilation, and fusions, then\n"
+     << "                       the nearest M/N/K tile (weights 1) that fits.\n"
+     << "                       A tile that fails to compile is skipped for\n"
+     << "                       the next nearest; otherwise the search runs.\n"
+     << "                       HIPDNN_EP_ROCMLIR_NEAREST_CONFIG=1 turns it\n"
+     << "                       on for the whole shell, and in the ONNX\n"
+     << "                       Runtime provider.\n"
+     << "  --verbose            Print per-config compile/benchmark lines "
+        "and the\n"
+     << "                       selected perfConfig.\n"
+     << "  --dump-hip <file>    Write the hip MLIR after the ONNX->HIP head "
+        "passes\n"
+     << "                       and the rocMLIR fusion, then keep going.\n"
+     << "  --dump-tosa <file>   Write the TOSA MLIR handed to the rocMLIR "
+        "pipeline,\n"
+     << "                       then keep going.\n"
+     << "  --dump-high-level    Stop after the rocMLIR high-level pipeline "
+        "and\n"
+     << "                       write the rock MLIR (text) to <output> "
+        "instead of\n"
+     << "                       the compiled bitcode.\n"
+     << "  Set ROCK_ARCH to override the target GPU arch (default: "
+     << mlir::hip::resolveRocMlirArch() << ").\n"
+     << "  Set HIPDNN_EP_ROCMLIR_SPLITK=1 to add split-K variants to full "
+        "and\n"
+     << "  exhaustive tuning.\n"
+     << "  Set HIP_ROCMLIR_SKIP_BENCHMARKING=1 to skip autotune and affix "
+        "the\n"
+     << "  first enumerated perfConfig (same role as "
+        "MIGRAPHX_SKIP_BENCHMARKING).\n"
+     << "  Set HIP_ROCMLIR_COMPILE_JOBS to how many perfConfig compiles "
+        "run\n"
+     << "  at once (default: one per hardware thread). Benchmarks stay\n"
+     << "  serial.\n"
+     << "  Every search config in the model is compiled in one pool, then\n"
+     << "  benchmarked. Repeated rocMLIR problems compile only the winning\n"
+     << "  perfConfig, together in a second pool.\n"
+     << "  -h, --help           Print this help and exit.\n";
+}
+
 int main(int argc, char **argv) {
   hip::install_crash_handlers("hip-rocmlir-compiler");
 
@@ -166,6 +269,9 @@ int main(int argc, char **argv) {
   autotune.log = &llvm::errs();
   autotune.logPrefix = "[hip-rocmlir-compiler]";
   mlir::hip::rocMlirAutotuneBenchmarkFromEnv(autotune.benchmark);
+  // Off unless HIPDNN_EP_ROCMLIR_NEAREST_CONFIG is set; --enable-nearest-config
+  // turns it on for this run.
+  autotune.nearestConfig = mlir::hip::rocMlirNearestConfigFromEnv();
   for (int i = 1; i < argc; ++i) {
     std::string arg = argv[i];
     if (arg == "-o" && i + 1 < argc) {
@@ -181,10 +287,12 @@ int main(int argc, char **argv) {
     } else if (arg == "--autotune") {
       autotuneFlagSeen = true;
       autotuneEnabled = true;
+      autotune.tuningTypeProvided = true;
       autotune.space = mlir::hip::AutotuneSpace::Quick;
     } else if (llvm::StringRef(arg).starts_with("--autotune=")) {
       autotuneFlagSeen = true;
       autotuneEnabled = true;
+      autotune.tuningTypeProvided = true;
       llvm::StringRef kind = llvm::StringRef(arg).drop_front(11);
       if (!mlir::hip::parseAutotuneSpace(kind, autotune.space)) {
         llvm::errs() << "error: unknown autotune space '" << kind
@@ -203,89 +311,57 @@ int main(int argc, char **argv) {
         llvm::errs() << "error: invalid --autotune-warmup value\n";
         return 1;
       }
+    } else if (arg == "--enable-problem-cache-rw" && i + 1 < argc &&
+               argv[i + 1][0] != '-') {
+      autotune.problemCachePath = argv[++i];
+      autotune.problemCacheRewrite = true;
+    } else if (arg == "--enable-problem-cache-rw") {
+      // No value, or the next argument is an option:
+      // `--enable-problem-cache-rw -o out` must not take `-o` as the file. A
+      // path that starts with '-' can be given as ./-name.
+      llvm::errs() << "error: --enable-problem-cache-rw needs a JSON file "
+                      "path\n";
+      return 1;
+    } else if (arg == "--enable-nearest-config") {
+      autotune.nearestConfig = true;
     } else if (arg == "--autotune-runs" && i + 1 < argc) {
       if (llvm::StringRef(argv[++i]).getAsInteger(10, autotune.measuredRuns) ||
           autotune.measuredRuns == 0) {
         llvm::errs() << "error: --autotune-runs must be greater than zero\n";
         return 1;
       }
+    } else if (arg == "-h" || arg == "--help") {
+      printUsage(llvm::outs(), argv[0]);
+      return 0;
     } else if (argv[i][0] != '-') {
       inputFilename = argv[i];
+    } else {
+      // Anything else starting with '-' is not an option this tool knows,
+      // including a value option whose value is missing (e.g. a trailing -o).
+      llvm::errs() << "error: unknown option '" << arg << "'\n";
+      printUsage(llvm::errs(), argv[0]);
+      return 1;
     }
   }
-  if (skipBenchmarking())
+  if (mlir::hip::rocMlirSkipBenchmarking())
     autotuneEnabled = false;
 #if !HIP_ROCMLIR_AUTOTUNE
-  if (autotuneFlagSeen && autotuneEnabled) {
+  if ((autotuneFlagSeen && autotuneEnabled) || autotune.problemCacheRewrite) {
     llvm::errs() << "error: autotune requires a real HIP build\n";
     return 1;
   }
   autotuneEnabled = false;
 #endif
+  // After the stub override. A HIP_ROCMLIR_AUTOTUNE=0 build leaves
+  // autotuneEnabled true until that block, and a problem cache without
+  // --autotune would otherwise be ignored with no warning.
+  if (!autotune.problemCachePath.empty() && !autotuneEnabled)
+    llvm::errs() << "warning: problem cache ignored because autotune is off"
+                 << (autotune.problemCacheRewrite
+                         ? "; the file is not updated\n"
+                         : "\n");
   if (inputFilename.empty() || outputPath.empty()) {
-    llvm::errs()
-        << "Usage: " << argv[0]
-        << " <input.onnx.mlir|input.hip.mlir> -o <output> [options]\n"
-        << "  Accepts either an ONNX-dialect module (runs the ONNX->HIP head\n"
-        << "  passes) or a module already in the HIP dialect (skips them).\n"
-        << "  Then compiles the fused GEMM via the rocMLIR pipeline (linked\n"
-        << "  in-tree), embeds the GPU binary into hip.rocmlir, runs the\n"
-        << "  ONNX->HIP tail + HIP->LLVM lowering, and emits LLVM bitcode to\n"
-        << "  <output>.\n"
-        << "\n"
-        << "Options:\n"
-        << "  --autotune[=quick|full|exhaustive]\n"
-        << "                       Override the default quick autotune space "
-           "and\n"
-        << "                       embed the fastest GPU candidate.\n"
-        << "  --autotune-bench=adaptive|simple\n"
-        << "                       How candidates are timed (default: "
-           "adaptive, or\n"
-        << "                       HIPDNN_EP_ROCMLIR_AUTOTUNE_BENCH). adaptive "
-           "is\n"
-        << "                       MIGraphX's coarse pass plus bundled "
-           "precise pass\n"
-        << "                       over the fastest candidates; simple times "
-           "every\n"
-        << "                       candidate with the two options below.\n"
-        << "  --autotune-warmup <n>\n"
-        << "                       simple only: warmup launches per "
-           "candidate\n"
-        << "                       (default: 20).\n"
-        << "  --autotune-runs <n> simple only: timed launches per candidate\n"
-        << "                       (default: 100).\n"
-        << "                       Lower values get noisy: at 5/20 the same "
-           "kernel\n"
-        << "                       measured 4.2e-02 to 7.5e-02 ms, wider than "
-           "the\n"
-        << "                       differences being searched for.\n"
-        << "  --verbose            Print per-config compile/benchmark lines "
-           "and the\n"
-        << "                       selected perfConfig.\n"
-        << "  --dump-hip <file>    Write the hip MLIR after the ONNX->HIP head "
-           "passes\n"
-        << "                       and fuse-rocmlir, then keep going.\n"
-        << "  --dump-tosa <file>   Write the TOSA MLIR handed to the rocMLIR "
-           "pipeline,\n"
-        << "                       then keep going.\n"
-        << "  --dump-high-level    Stop after the rocMLIR high-level pipeline "
-           "and\n"
-        << "                       write the rock MLIR (text) to <output> "
-           "instead of\n"
-        << "                       the compiled bitcode.\n"
-        << "  Set ROCK_ARCH to override the target GPU arch (default: "
-        << mlir::hip::resolveRocMlirArch() << ").\n"
-        << "  Set HIP_ROCMLIR_SKIP_BENCHMARKING=1 to skip autotune and affix "
-           "the\n"
-        << "  first enumerated perfConfig (same role as "
-           "MIGRAPHX_SKIP_BENCHMARKING).\n"
-        << "  Set HIP_ROCMLIR_COMPILE_JOBS to how many perfConfig compiles "
-           "run\n"
-        << "  at once (default: one per hardware thread). Benchmarks stay\n"
-        << "  serial.\n"
-        << "  Every search config in the model is compiled in one pool, then\n"
-        << "  benchmarked. Repeated rocMLIR problems compile only the winning\n"
-        << "  perfConfig, together in a second pool.\n";
+    printUsage(llvm::errs(), argv[0]);
     return 1;
   }
 
@@ -323,8 +399,8 @@ int main(int argc, char **argv) {
   // Detect the input dialect: an `onnx`-dialect module still needs the
   // ONNX->HIP head passes, whereas a module already lowered to the `hip`
   // dialect (e.g. a `--dump-hip` companion or hand-written hip.mlir) skips
-  // straight to fuse-rocmlir. Any op in the `onnx` namespace marks the input as
-  // ONNX; otherwise it is treated as hip.
+  // straight to the rocMLIR fusion. Any op in the `onnx` namespace marks the
+  // input as ONNX; otherwise it is treated as hip.
   bool isOnnxInput = false;
   module->walk([&](mlir::Operation *op) {
     if (op->getName().getDialectNamespace() == "onnx") {
@@ -335,12 +411,12 @@ int main(int argc, char **argv) {
   });
 
   // Stage 1: (ONNX input only) ONNX->HIP head passes, then -- for both input
-  // dialects -- fuse-rocmlir + duplicate-function-elimination. The ONNX head
-  // mirrors buildOnnxToHipPipeline (simplify-onnx, hip-add-context-arg, loop/if
-  // outline, infer-loop-body-shapes, convert-onnx-to-hip; plain path, no hipdnn
-  // handle). fuse-rocmlir outlines the fused GEMM into a `rock.kernel` func and
-  // creates the `hip.rocmlir` dispatch. `module` is LEFT in this hip form: it
-  // is the artifact we mutate at the end.
+  // dialects -- the rocMLIR fusion + duplicate-function-elimination. The ONNX
+  // head mirrors buildOnnxToHipPipeline (simplify-onnx, hip-add-context-arg,
+  // loop/if outline, infer-loop-body-shapes, convert-onnx-to-hip; plain path,
+  // no hipdnn handle). The rocMLIR fusion outlines the fused GEMM into a
+  // `rock.kernel` func and creates the `hip.rocmlir` dispatch. `module` is LEFT
+  // in this hip form: it is the artifact we mutate at the end.
   llvm::errs() << "[hip-rocmlir-compiler] input dialect: "
                << (isOnnxInput ? "onnx" : "hip") << "\n";
   mlir::PassManager pm(module->getContext());
@@ -354,16 +430,30 @@ int main(int argc, char **argv) {
     pm.addPass(mlir::hip::createConvertOnnxToHipPass());
   }
   // rocMLIR has no transposed-convolution anchor, so split conv_transpose into
-  // plain convolutions before fuse-rocmlir outlines a kernel around it.
+  // plain convolutions before the rocMLIR fusion outlines a kernel around it.
   pm.addNestedPass<mlir::func::FuncOp>(
       mlir::hip::createDecomposeConvTransposePass());
   pm.addPass(mlir::createCanonicalizerPass());
-  pm.addNestedPass<mlir::func::FuncOp>(mlir::hip::createFuseROCMlirPass());
-  pm.addPass(mlir::func::createDuplicateFunctionEliminationPass());
+  // The same arch and gemm accelerated types as CompilerDriver, so an offline
+  // compile forms the same kernels (gemm-elementwise-gemm needs the types).
+  const std::string arch = mlir::hip::resolveRocMlirArch();
+  const int64_t numCU = mlir::hip::resolveRocMlirNumCU();
+  mlir::hip::FuseRocMlirAnchorPassOptions fuseOpts;
+  fuseOpts.arch = arch;
+  std::vector<std::string> accelTypes =
+      mlir::hip::getRocMlirGemmAccelTypes(*module->getContext(), arch);
+  fuseOpts.gemmGemmAccelTypes.assign(accelTypes.begin(), accelTypes.end());
+  fuseOpts.standaloneElementwise =
+      !hip_env_is_on("HIPDNN_EP_ROCMLIR_NO_STANDALONE_ELEMENTWISE");
+  // As in CompilerDriver: an i4 filter compiles only under some perfConfigs,
+  // which autotuning finds.
+  fuseOpts.int4Weights = autotuneEnabled && HIP_ROCMLIR_AUTOTUNE;
+  mlir::hip::addRocMlirFusionPasses(pm, fuseOpts);
 
   if (mlir::failed(pm.run(*module))) {
     llvm::errs() << "error: "
-                 << (isOnnxInput ? "ONNX->HIP + fuse-rocmlir" : "fuse-rocmlir")
+                 << (isOnnxInput ? "ONNX->HIP + the rocMLIR fusion"
+                                 : "the rocMLIR fusion")
                  << " passes failed\n";
     return 1;
   }
@@ -387,8 +477,6 @@ int main(int argc, char **argv) {
     dumpModule(*tosaModule, "tosa", dumpTosaPath);
   }
 
-  const std::string arch = mlir::hip::resolveRocMlirArch();
-
   // --dump-high-level: write the rock MLIR (text) and stop, so nothing is
   // embedded. A single kernel writes <output> verbatim so existing tuning
   // scripts keep working; several get one file each because each dump
@@ -397,7 +485,7 @@ int main(int argc, char **argv) {
     llvm::SmallVector<std::string> kernelNames =
         mlir::hip::collectRocMlirKernelNames(*module);
     mlir::OwningOpRef<mlir::ModuleOp> tosaKernels =
-        mlir::hip::takeRocMlirKernelsAsTosaModule(*module, arch);
+        mlir::hip::takeRocMlirKernelsAsTosaModule(*module, arch, numCU);
     if (!tosaKernels) {
       llvm::errs() << "error: hip->tosa conversion failed\n";
       return 1;
@@ -440,12 +528,13 @@ int main(int argc, char **argv) {
   // carrying the GPU binary inline -- what hip-compiler consumes.
   mlir::hip::RocMlirEmbedOptions embedOpts;
   embedOpts.arch = arch;
+  embedOpts.numCU = numCU;
   embedOpts.log = &llvm::errs();
   embedOpts.logPrefix = "[hip-rocmlir-compiler]";
   // Autotune replaces the default perfConfig choice -- position 0 of the
   // tuning space, which rocMLIR orders by applicability rather than speed --
   // with a benchmarked winner. It lives in LibHipCompiler so the EP can reach
-  // it too; see include/hip/Compiler/RocMlirAutotune.h.
+  // it too; see include/hip/Compiler/RocMlir/RocMlirAutotune.h.
   //
   // Declared in this scope because embedOpts only holds function_refs into it.
   std::optional<mlir::hip::RocMlirAutotuner> autotuner;
@@ -454,6 +543,14 @@ int main(int argc, char **argv) {
     autotuner.emplace(arch, autotune);
     if (!autotuner->isUsable()) {
       llvm::errs() << "error: autotune could not reach a HIP device\n";
+      return 1;
+    }
+    // Before the compile, so a file the rewrite would refuse costs nothing
+    // rather than a whole search.
+    std::string cacheError;
+    if (!autotuner->checkProblemCacheFile(cacheError)) {
+      llvm::errs() << "error: --enable-problem-cache-rw: " << cacheError
+                   << "\n";
       return 1;
     }
     autotuner->installInto(embedOpts);
@@ -471,7 +568,9 @@ int main(int argc, char **argv) {
   bool embedOk =
       mlir::hip::compileAndEmbedRocMlirKernels(*module, embedOpts).succeeded();
   // Whether or not the embed succeeded: the pool and benchmark figures explain
-  // where a slow or failed compile spent its time.
+  // where a slow or failed compile spent its time. The LUT is written only
+  // after a successful embed, so a failed compile does not replace a good table
+  // with a partial one.
   if (autotuner) {
     compilePhaseTimes.perfConfigCompileMs +=
         autotuner->phaseTimes().perfConfigCompileMs;
@@ -479,6 +578,15 @@ int main(int argc, char **argv) {
   }
   if (!embedOk)
     return 1;
+  // --enable-problem-cache-rw: only after a successful embed, so a failed
+  // compile adds nothing. The file was checked before the compile, so a
+  // failure here is a write error. It is reported, and the compile still
+  // produces its output: the kernels are good, and the file is replaced
+  // atomically, so the previous table is still in place.
+  if (autotuner && autotune.problemCacheRewrite &&
+      !autotuner->updateProblemCacheFile())
+    llvm::errs() << "warning: the problem cache was not updated; the output "
+                    "is written anyway\n";
 
   // Stage 4: run the standard ONNX-to-HIP tail (shape inference, constant
   // externalization, bufferization, output-allocator rewrite, pooling, extern-

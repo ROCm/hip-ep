@@ -106,11 +106,25 @@ Choose the smallest mechanism that matches the operation's semantics:
 | Permutation | `reifyTransposeByPerm` |
 | Gather/GatherND/GatherElements | Gather-specific helpers or thunks |
 | OneHot, Compress, TopK | Dedicated reification thunks |
-| Pad, Tile, Expand, Slice, Range | Fold-or-bail helpers with fallback to DPS-init shape |
+| Pad, Tile, Expand, Range | Fold-or-bail helpers with fallback to DPS-init shape |
+| Slice | Ranked results fold or fall back to the DPS-init shape. An unranked result gets a rank and an exact extent; see [Slice](#slice) |
 | MatMul/Gemm/MatMulNBits | Dedicated shape logic based on operand dimensions and attributes |
 | Attention or normalization with multiple destinations | One shape vector per DPS init unless an op supplies a dedicated thunk |
 | Convolution, pooling, or resize with converter-computed destinations | DPS-init shape, with semantic validity handled by conversion or verification |
 | Runtime-dependent count, such as NonZero or Compress | DPS-init shape; unresolved dimensions remain dynamic |
+
+### Slice
+
+`Slice` keeps the data rank. A ranked result uses the fold-or-bail path: constant positive steps become `tensor.extract_slice`, and any other `hip.slice` reports its DPS-init shape. A zero length on that path keeps the data dimension as capacity. The init is the allocation, and `FixLoopAccumulatorOffset` appends into a `Slice(x, k, k, axis)` seed on that assumption.
+
+An unranked result has no declared shape, so the destination size would be the only shape consumers see. `SliceToHip` gives it the data rank and an exact extent:
+
+- axes and steps must be constant, steps must be positive, and starts and ends must be integer vectors with one entry per axis;
+- a bound that host arithmetic cannot resolve is read back from the device;
+- a runtime length that can be zero still allocates the data dimension, and a `tensor.extract_slice` of the exact length is the value consumers see;
+- `Slice(x, k, k, axis)`, with one SSA value for both bounds, is empty at compile time and lowers to a bare `tensor.empty` with no `hip.slice`.
+
+An unranked result is never the accumulator seed that needs capacity: `hip.loop` requires a ranked `v_init`, and loop outlining runs before ONNX-to-HIP conversion. A scan loop lowers to `scf.while` in the parent function, where an exact empty seed is correct.
 
 Shared declarations live in `HipShapeUtils.h`; common implementation lives in
 `HipShapeUtils.cpp`, with focused category translation units introduced by the
@@ -121,8 +135,8 @@ a manual-reification family define their member functions in
 `HipReifyResultShapesImpl.cpp`.
 
 Frontend-neutral destination construction lives in
-`hip/Conversion/HipConversionUtils.h`: result-shape compatibility, broadcast
-destination construction, and HIP context
+`hip/Conversion/HipConversionUtils.h`: result-shape compatibility, broadcast,
+reduction and matmul destination construction, and HIP context
 lookup. `OnnxToHipUtils` retains only ONNX import semantics and wrappers, so a
 future frontend can target HIP without depending on the ONNX conversion layer.
 
@@ -177,6 +191,13 @@ chain in a detached block until every pair succeeds.
 Imported and inferred extents follow standard
 shaped-type compatibility: a dynamic extent on either side is compatible,
 while unequal static extents are contradictions.
+
+MatMul destination construction (`createMatmulEmptyTensor`) likewise uses
+`reifyMatmulShape`, the reifier behind `MatmulOp` and `QMatmulOp`
+result-shape queries. The batch dims are right-aligned, and each one comes
+from the operand that carries it: A's, unless A has no such dim or holds a
+1 there, in which case B's. A rank-2 A or a unit-batch A against a B with a
+dynamic batch therefore takes the batch from B and not from A's first dim.
 
 Common DPS verification is similarly centralized in `verifyDpsComputeOp`. It
 checks ranked tensor/memref uniformity, destination count, result count, and
@@ -256,7 +277,7 @@ The changes run within `convert-onnx-to-hip`; they do not add a pass.
 
 ### Pass order
 
-[pipeline_pass_menu.md](../pipeline_pass_menu.md) documents pass names and extension anchors. The order source of truth is `lib/Dialect/Transforms/Pipelines.cpp`; the relevant segment is:
+[pipeline_pass_menu.md](../pipeline_pass_menu.md) documents pass names and extension anchors. The order source of truth is `lib/Dialect/Hip/Transforms/Pipelines.cpp`; the relevant segment is:
 
 ```text
 simplify-onnx
@@ -326,6 +347,7 @@ Primary regression coverage:
 | `test/lit/Conversion/onnx-to-hip/test_broadcast_destination_consistency.mlir` | Equal allocation and reified extents through collapse and bufferization |
 | `test/lit/Conversion/onnx-to-hip/test_broadcast_folded_failure_atomicity.mlir` | No partial destination or variadic chain after a folded shape conflict |
 | `test/lit/Dialect/hip-matmul-reify-shapes.mlir` | Per-op reification through `--resolve-shaped-type-result-dims` |
+| `test/lit/Conversion/onnx-to-hip/test_matmul.mlir` | ONNX MatMul destination: each batch dim comes from the operand that carries it |
 | `test/lit/Dialect/hip-matmul-shape-verifier.mlir` | Static MatMul shape validation |
 | `test/lit/Dialect/hip-loop-verifier.mlir` | Loop-carried type contract |
 | `test/lit/Dialect/hip-resolve-tensor-dims.mlir` | Production pre-bufferization dim folding |

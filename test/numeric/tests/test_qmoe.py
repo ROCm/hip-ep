@@ -283,6 +283,51 @@ class TestQMoE:
         actual, expected = model_runner.run_sample(model, [x, router])
         compare_outputs(actual, expected, atol=1e-1, rtol=2e-2, cos_threshold=0.99)
 
+    @pytest.mark.parametrize("seq_len", [1, 4])
+    @pytest.mark.parametrize("with_zero_points", [False, True])
+    @pytest.mark.parametrize(
+        "hidden,intermediate,block_size", [(128, 256, 64), (256, 512, 128)]
+    )
+    def test_two_bit_dp4a_decode(
+        self,
+        model_runner,
+        seq_len,
+        with_zero_points,
+        hidden,
+        intermediate,
+        block_size,
+    ):
+        """2-bit experts at decode widths (one token and a burst within
+        hipdnn_ep_qmoe_fused_max_tokens) with a block_size of at least 64 that
+        divides hidden and the fc2 input width (intermediate // 2): the shapes
+        the W2A8 dp4a fused decode accepts, so these cases run it rather than
+        the fp fused path.
+
+        Both projections keep at least two blocks per row: the ORT CPU
+        reference reads the zero points of a projection with a single block
+        per row as row-wise packed (num_experts, rows / 4), not as the
+        block-wise (num_experts, rows, 1) layout its shape check accepts.
+        """
+        num_experts = 8
+        model = _make_qmoe_model(
+            1,
+            seq_len,
+            hidden,
+            intermediate,
+            num_experts,
+            top_k=4,
+            block_size=block_size,
+            expert_weight_bits=2,
+            with_zero_points=with_zero_points,
+        )
+
+        rng = np.random.default_rng(29)
+        x = rng.uniform(-1, 1, [1, seq_len, hidden]).astype(np.float16)
+        router = rng.standard_normal([seq_len, num_experts]).astype(np.float16)
+
+        actual, expected = model_runner.run_sample(model, [x, router])
+        compare_outputs(actual, expected, atol=1e-1, rtol=2e-2, cos_threshold=0.99)
+
     @pytest.mark.parametrize("seq_len", [1, 8])
     @pytest.mark.parametrize("expert_weight_bits", [2, 4])
     def test_partial_quantization_block(
@@ -308,6 +353,31 @@ class TestQMoE:
 
         actual, expected = model_runner.run_sample(model, [x, router])
         compare_outputs(actual, expected, atol=1e-1, rtol=2e-2, cos_threshold=0.99)
+
+    def test_four_bit_zero_points_decode(self, model_runner):
+        """4-bit weights with zero points at seq_len=1, the W4A8 fused decode
+        path. Three 32-element blocks per row leave each packed zero-point row
+        with a padded high nibble.
+        """
+        hidden = 96
+        intermediate = 192
+        num_experts = 8
+        model = _make_qmoe_model(
+            1,
+            1,
+            hidden,
+            intermediate,
+            num_experts,
+            top_k=4,
+            with_zero_points=True,
+        )
+
+        rng = np.random.default_rng(41)
+        x = rng.uniform(-1, 1, [1, 1, hidden]).astype(np.float16)
+        router = rng.standard_normal([1, num_experts]).astype(np.float16)
+
+        actual, expected = model_runner.run_sample(model, [x, router])
+        compare_outputs(actual, expected, atol=5e-2, rtol=1e-2, cos_threshold=0.999)
 
     @pytest.mark.parametrize(
         "seq_len,hidden,intermediate,num_experts,top_k",
@@ -377,13 +447,13 @@ class TestQMoE:
         )
 
     @pytest.mark.parametrize("seq_len", [1, 37])
-    @pytest.mark.parametrize("top_k", [4, 8])
-    @pytest.mark.parametrize("num_experts", [64, 128, 256])
+    @pytest.mark.parametrize("top_k", [4, 8, 10])
+    @pytest.mark.parametrize("num_experts", [64, 128, 256, 512])
     def test_qmoe_many_experts(self, model_runner, num_experts, top_k, seq_len):
-        """Expert counts of gpt-oss-120b (128) and Qwen3.5-35B-A3B (256) and
-        between, at small hidden/intermediate sizes. Routing holds 2, 4 or 8
-        experts per wave lane for these counts; seq_len=1 is the fused decode
-        path, 37 the prefill path.
+        """Expert counts of gpt-oss-120b (128), Qwen3.5-35B-A3B (256) and
+        Qwen3.8-Flash-Next (512, top-10) and between, at small hidden and
+        intermediate sizes. Routing holds 2 to 16 experts per wave lane for
+        these counts; seq_len=1 is the fused decode path, 37 the prefill path.
         """
         model = _make_qmoe_model(1, seq_len, 64, 128, num_experts, top_k)
 

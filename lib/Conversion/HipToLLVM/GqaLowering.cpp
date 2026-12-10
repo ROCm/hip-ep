@@ -136,6 +136,15 @@ struct GqaOpLowering : public ConvertOpToLLVMPattern<GqaOp> {
     Value scale = createF32Const(op.getScale().convertToFloat());
     Value doRotary = createI64Const(op.getDoRotary());
     Value rotaryInterleaved = createI64Const(op.getRotaryInterleaved());
+    // rotary_dim is twice the cos_cache width ([max_pos, rotary_dim / 2]), or
+    // 0 without cos/sin. It can be below head_dim (partial rotary).
+    Value rotaryDim = createI64Const(0);
+    if (op.getCosCache()) {
+      auto cosType = cast<MemRefType>(op.getCosCache().getType());
+      Value width = getMemRefDimSize(cosType, cosType.getRank() - 1,
+                                     adaptor.getCosCache(), rewriter, loc);
+      rotaryDim = LLVM::MulOp::create(rewriter, loc, width, createI64Const(2));
+    }
     Value softcap = createF32Const(op.getSoftcap().convertToFloat());
     Value localWindowSize = createI64Const(op.getLocalWindowSize());
     Value smoothSoftmax = createI64Const(op.getSmoothSoftmax());
@@ -269,6 +278,30 @@ struct GqaOpLowering : public ConvertOpToLLVMPattern<GqaOp> {
       }
     }
 
+    // Dynamic or packed cache widths need a separate ABI: the logical head
+    // dimension from Q cannot describe their physical allocation.
+    bool widthABI = queryType.isDynamicDim(2);
+    int64_t logicalWidth =
+        widthABI ? -1 : queryType.getDimSize(2) / headDimDivisor;
+    for (Value cache : {op.getPastKey(), op.getPastValue(), op.getPresentKey(),
+                        op.getPresentValue()}) {
+      if (!cache)
+        continue;
+      auto type = cast<MemRefType>(cache.getType());
+      if (type.getRank() == 4 &&
+          (type.isDynamicDim(3) || type.getDimSize(3) != logicalWidth))
+        widthABI = true;
+    }
+    auto cacheWidth = [&](Value original, Value converted) -> Value {
+      if (!original)
+        return createI64Const(0);
+      auto type = cast<MemRefType>(original.getType());
+      // v1 requires BNSD caches. Other ranks cannot accidentally pass width=66.
+      return type.getRank() == 4
+                 ? getMemRefDimSize(type, 3, converted, rewriter, loc)
+                 : createI64Const(0);
+    };
+
     // key_bias [B or 1, T]: one fp16 row per batch entry, applied by the fused
     // kernels per key. The runtime checks T against the KV length it scores.
     Value keyBiasPtr = nullPtr;
@@ -284,8 +317,8 @@ struct GqaOpLowering : public ConvertOpToLLVMPattern<GqaOp> {
           getMemRefDimSize(kbType, 1, adaptor.getKeyBias(), rewriter, loc);
     }
 
-    // Both runtime entry points accept the optional host length and key_bias.
-    SmallVector<Type, 48> paramTypes = {
+    // Dense arguments plus the packed-width and FP16 contract.
+    SmallVector<Type, 53> paramTypes = {
         ptrType, // state
         i32Type, // op_state_slot
         // Inputs (14 pointers - some may be nullptr)
@@ -308,12 +341,13 @@ struct GqaOpLowering : public ConvertOpToLLVMPattern<GqaOp> {
         ptrType, // present_key
         ptrType, // present_value
         ptrType, // output_qk
-        // Attributes (13 values)
+        // Attributes (14 values)
         i64Type, // num_heads
         i64Type, // kv_num_heads
         f32Type, // scale
         i64Type, // do_rotary
         i64Type, // rotary_interleaved
+        i64Type, // rotary_dim
         f32Type, // softcap
         i64Type, // local_window_size
         i64Type, // smooth_softmax
@@ -341,12 +375,23 @@ struct GqaOpLowering : public ConvertOpToLLVMPattern<GqaOp> {
         i64Type  // key_bias_len
     };
 
-    FailureOr<LLVM::LLVMFuncOp> funcOp =
-        LLVM::lookupOrCreateFn(rewriter, module, callee, paramTypes, i32Type);
+    bool fp16Tensors = true;
+    for (Value value : {op.getQuery(), op.getKey(), op.getValue(),
+                        op.getOutput(), op.getPastKey(), op.getPastValue(),
+                        op.getPresentKey(), op.getPresentValue()})
+      fp16Tensors &=
+          !value || cast<MemRefType>(value.getType()).getElementType().isF16();
+    if (widthABI) {
+      paramTypes.append(4, i64Type);
+      paramTypes.push_back(i32Type);
+    }
+    FailureOr<LLVM::LLVMFuncOp> funcOp = LLVM::lookupOrCreateFn(
+        rewriter, module, widthABI ? "wrap_group_query_attention_v5" : callee,
+        paramTypes, i32Type);
     if (failed(funcOp))
       return failure();
 
-    SmallVector<Value, 45> args = {
+    SmallVector<Value, 53> args = {
         statePtr,
         // Per-instance op-state slot (threaded by --assign-op-state-slots)
         getOpStateSlotValue(op, rewriter, loc),
@@ -356,10 +401,10 @@ struct GqaOpLowering : public ConvertOpToLLVMPattern<GqaOp> {
         attentionBiasPtr, headSinkPtr, kScalePtr, vScalePtr,
         // Outputs (4 pointers)
         outputPtr, presentKeyPtr, presentValuePtr, outputQkPtr,
-        // Attributes (13 values)
-        numHeads, kvNumHeads, scale, doRotary, rotaryInterleaved, softcap,
-        localWindowSize, smoothSoftmax, qkOutput, kQuantType, vQuantType,
-        kvCacheBitWidth, noCausal,
+        // Attributes (14 values)
+        numHeads, kvNumHeads, scale, doRotary, rotaryInterleaved, rotaryDim,
+        softcap, localWindowSize, smoothSoftmax, qkOutput, kQuantType,
+        vQuantType, kvCacheBitWidth, noCausal,
         // Shape info (10 values)
         batchSizeVal, seqLenQVal, seqLenKVVal, pastBufSeqVal, headDimVal,
         elemSizeVal, attnBiasBatchVal, attnBiasNumHeadsVal, kvBnsdVal,
@@ -367,6 +412,16 @@ struct GqaOpLowering : public ConvertOpToLLVMPattern<GqaOp> {
         // Key bias (3 values)
         keyBiasPtr, keyBiasBatchVal, keyBiasLenVal};
 
+    if (widthABI) {
+      args.push_back(cacheWidth(op.getPastKey(), adaptor.getPastKey()));
+      args.push_back(cacheWidth(op.getPastValue(), adaptor.getPastValue()));
+      args.push_back(cacheWidth(op.getPresentKey(), adaptor.getPresentKey()));
+      args.push_back(
+          cacheWidth(op.getPresentValue(), adaptor.getPresentValue()));
+      args.push_back(LLVM::ConstantOp::create(
+          rewriter, loc, i32Type,
+          rewriter.getI32IntegerAttr(fp16Tensors ? 1 : 0)));
+    }
     LLVM::CallOp::create(rewriter, loc, *funcOp, args);
 
     rewriter.eraseOp(op);

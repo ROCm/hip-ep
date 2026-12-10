@@ -14,7 +14,7 @@
  * the BinaryElementWiseNoBroadcastImpl fast-path in the CUDA EP.
  *
  * Type coverage (per-op):
- *   Div   : FP16 + INT64  (vision.onnx Div is FP16 + shape-arith INT64)
+ *   Div   : FP16, FP32, BF16, INT32, INT64
  *   Mod   : INT64 (python-style %), FP16 (fmod) -- per the `fmod` flag
  *   Equal : f16, f32, i8, ui8, i16, ui16, i32, i64 -> bool (1 byte out)
  *   Less  : FP16 + INT64 -> bool (1 byte out)
@@ -24,6 +24,7 @@
 #include "debug_log.h"
 
 #include <cmath>
+#include <hip/hip_bf16.h>
 #include <hip/hip_fp16.h>
 #include <hip/hip_bf16.h>
 #include <hip/hip_runtime.h>
@@ -60,6 +61,22 @@ __global__ void elementwise_div_kernel<__half>(const __half *__restrict__ lhs,
     float a = __half2float(lhs[idx]);
     float b = __half2float(rhs[idx]);
     output[idx] = __float2half(a / b);
+  }
+}
+
+// BF16 specialization: divide in float and round once to bf16 (round to
+// nearest even), as PyTorch does for bf16 tensors.
+template <>
+__global__ void elementwise_div_kernel<__hip_bfloat16>(
+    const __hip_bfloat16 *__restrict__ lhs,
+    const __hip_bfloat16 *__restrict__ rhs, __hip_bfloat16 *__restrict__ output,
+    int64_t num_elements) {
+  int64_t idx =
+      static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx < num_elements) {
+    float a = __bfloat162float(lhs[idx]);
+    float b = __bfloat162float(rhs[idx]);
+    output[idx] = __float2bfloat16(a / b);
   }
 }
 
@@ -897,7 +914,7 @@ extern "C" int hip_elementwise_max(void *stream, const void *lhs,
 //
 // MIOpen's miopenOpTensor was pathologically slow on gfx1151 for the
 // vision-encoder elementwise shapes (measured ~390 ms for a 6.3M-element
-// fp16 op), so wrap_elementwise routes the float/half Add/Mul/Min/Max
+// fp16 op), so wrap_elementwise routes the f32/f16/bf16 Add/Mul/Min/Max
 // path here instead. Operand shapes are 4-D (left-padded with 1 by the
 // HipToLLVM lowering); per-axis broadcast is handled by a 0 stride on any
 // axis whose extent is 1. Output writes are fully coalesced; broadcast
@@ -918,17 +935,11 @@ __device__ __forceinline__ float ew_load(const float *p, uint32_t i) {
 __device__ __forceinline__ float ew_load(const __half *p, uint32_t i) {
   return __half2float(p[i]);
 }
-__device__ __forceinline__ float ew_load(const __hip_bfloat16 *p, uint32_t i) {
-  return static_cast<float>(p[i]);
-}
 __device__ __forceinline__ void ew_store(float *p, uint32_t i, float v) {
   p[i] = v;
 }
 __device__ __forceinline__ void ew_store(__half *p, uint32_t i, float v) {
   p[i] = __float2half(v);
-}
-__device__ __forceinline__ void ew_store(__hip_bfloat16 *p, uint32_t i, float v) {
-  p[i] = __hip_bfloat16(v);
 }
 
 __device__ __forceinline__ float ew_to_float(float v) { return v; }
@@ -942,6 +953,21 @@ template <> __device__ __forceinline__ float ew_cast<float>(float v) {
 }
 template <> __device__ __forceinline__ __half ew_cast<__half>(float v) {
   return __float2half(v);
+}
+
+__device__ __forceinline__ float ew_load(const __hip_bfloat16 *p, uint32_t i) {
+  return __bfloat162float(p[i]);
+}
+__device__ __forceinline__ void ew_store(__hip_bfloat16 *p, uint32_t i,
+                                         float v) {
+  p[i] = __float2bfloat16(v);
+}
+__device__ __forceinline__ float ew_to_float(__hip_bfloat16 v) {
+  return __bfloat162float(v);
+}
+template <>
+__device__ __forceinline__ __hip_bfloat16 ew_cast<__hip_bfloat16>(float v) {
+  return __float2bfloat16(v);
 }
 
 // op: 0=add, 1=mul, 2=min, 3=max
@@ -1256,11 +1282,12 @@ extern "C" int hip_elementwise_binary_bcast(void *stream, const void *lhs,
 
   (void)hipGetLastError();
 
-  // 16 bytes per thread: 8 halves or 4 floats.
+  // 16 bytes per thread: 8 f16/bf16 or 4 f32.
   Bcast4DFastMeta fast{};
-  const int vec = (hip_dtype == HIP_DTYPE_FLOAT16)   ? 8
-                  : (hip_dtype == HIP_DTYPE_FLOAT32) ? 4
-                                                     : 0;
+  const int vec = (hip_dtype == HIP_DTYPE_FLOAT16)    ? 8
+                  : (hip_dtype == HIP_DTYPE_BFLOAT16) ? 8
+                  : (hip_dtype == HIP_DTYPE_FLOAT32)  ? 4
+                                                      : 0;
   if (vec && ew_bcast4d_fast_meta(meta.out, meta, vec, lhs, rhs, output, n,
                                   fast)) {
     const uint32_t num_vectors = n / (uint32_t)vec;
@@ -1272,6 +1299,13 @@ extern "C" int hip_elementwise_binary_bcast(void *stream, const void *lhs,
           dim3(kBlockSize), 0, hip_stream, static_cast<const __half *>(lhs),
           static_cast<const __half *>(rhs), static_cast<__half *>(output),
           num_vectors, op, fast);
+    else if (hip_dtype == HIP_DTYPE_BFLOAT16)
+      hipLaunchKernelGGL(
+          (ew_bcast4d_fast_kernel<__hip_bfloat16, 8>), dim3(fast_grid),
+          dim3(kBlockSize), 0, hip_stream,
+          static_cast<const __hip_bfloat16 *>(lhs),
+          static_cast<const __hip_bfloat16 *>(rhs),
+          static_cast<__hip_bfloat16 *>(output), num_vectors, op, fast);
     else
       hipLaunchKernelGGL(
           (ew_bcast4d_fast_kernel<float, 4>), dim3(fast_grid), dim3(kBlockSize),
@@ -1383,6 +1417,16 @@ extern "C" int hip_elementwise_div(void *stream, const void *lhs,
                        static_cast<const float *>(lhs),
                        static_cast<const float *>(rhs),
                        static_cast<float *>(output), num_elements);
+    break;
+  case HIP_DTYPE_BFLOAT16:
+    CUSTOM_KERNELS_DEBUG_LOG(
+        "[custom_kernels] hip_elementwise_div: bf16, num=%lld\n",
+        (long long)num_elements);
+    hipLaunchKernelGGL(elementwise_div_kernel<__hip_bfloat16>, dim3(grid_size),
+                       dim3(kBlockSize), 0, hip_stream,
+                       static_cast<const __hip_bfloat16 *>(lhs),
+                       static_cast<const __hip_bfloat16 *>(rhs),
+                       static_cast<__hip_bfloat16 *>(output), num_elements);
     break;
   case HIP_DTYPE_INT32:
     CUSTOM_KERNELS_DEBUG_LOG(

@@ -10,7 +10,7 @@
 #include <hip/hip_runtime_api.h>
 #endif
 
-#include "hip/Compiler/RocMlirArtifactTarget.h"
+#include "hip/Compiler/RocMlir/RocMlirArtifactTarget.h"
 #include "hip/env.h"
 #include "morphizen/morphizen.hpp"
 #include "morphizen/util.hpp"
@@ -65,15 +65,18 @@ inline bool artifactOnlyOption(const std::string &key) {
 
 inline ArtifactCompatibility
 artifactCompatibility(const morphizen::PassContext &context) {
+  const auto rocMlir = hip::compiler::resolveRocMlirSettings(
+      context.get_provider_option(hip::compiler::kRocMlirOption),
+      context.get_provider_option(hip::compiler::kRocMlirAutotuneOption));
   ArtifactCompatibility result{
       {"manifest_version", "1"},
-      {"runtime_abi", "6"},
+      {"runtime_abi", "7"},
       {"compiler_build",
        artifactSha256(morphizen_get_build_info(),
                       std::strlen(morphizen_get_build_info()))},
       {"llvm_version", LLVM_VERSION_STRING},
       {"runtime_sha256", artifactSha256(runtime_bc_data, runtime_bc_data_size)},
-      {"rocmlir_target", hip::compiler::rocMlirArtifactTarget()},
+      {"rocmlir_target", hip::compiler::rocMlirArtifactTarget(rocMlir)},
       {"optimization_level",
        context.get_provider_option("optimization_level", "2")},
       {"artifact_format",
@@ -109,7 +112,9 @@ artifactCompatibility(const morphizen::PassContext &context) {
   // workspace. Debug/profiling/output-path switches do not affect identity.
   for (const auto *key :
        {"HIPDNN_EP_PIPELINE", "HIPDNN_EP_HIPSR", "HIPDNN_EP_ROCMLIR",
-        "HIPDNN_EP_ROCMLIR_AUTOTUNE", "ROCK_ARCH", "HIP_CUSTOM_KERNELS_ARCH",
+        "HIPDNN_EP_ROCMLIR_AUTOTUNE", "HIP_ROCMLIR_SKIP_BENCHMARKING",
+        "HIPDNN_EP_ROCMLIR_SPLITK", "HIPDNN_EP_ROCMLIR_NO_STANDALONE_ELEMENTWISE",
+        "ROCK_ARCH", "HIP_CUSTOM_KERNELS_ARCH",
         "HIPDNN_EP_BUFFERIZE_COPY_BEFORE_WRITE", "HIPDNN_EP_MATMUL_DP4A",
         "HIPDNN_EP_MATMUL_DP4A_MAX_M", "HIPDNN_EP_AUTOTUNE"}) {
     result[std::string("env.") + key] = hipdnn_ep::env_string(key);

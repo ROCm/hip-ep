@@ -45,8 +45,8 @@ wrap_instance_normalization(RuntimeState *state, void *input, void *scale,
       state);
 
   if (!state || !input || !scale || !bias || !output) {
-    RUNTIME_DEBUG_LOG(
-        "[REAL] wrap_instance_normalization: null required arg\n");
+    fprintf(stderr,
+            "error: [REAL] wrap_instance_normalization: null required arg\n");
     return -1;
   }
   if (n <= 0 || c <= 0 || spatial <= 0) {
@@ -60,7 +60,8 @@ wrap_instance_normalization(RuntimeState *state, void *input, void *scale,
   int hip_dtype = hipdnn_ep_to_hip_dtype_instance_norm(data_type);
   if (hip_dtype < 0) {
     fprintf(stderr,
-            "[REAL] wrap_instance_normalization: unsupported data_type=%lld\n",
+            "error: [REAL] wrap_instance_normalization: unsupported "
+            "data_type=%lld\n",
             (long long)data_type);
     return -1;
   }
@@ -72,6 +73,18 @@ wrap_instance_normalization(RuntimeState *state, void *input, void *scale,
       (long long)n, (long long)c, (long long)spatial, (long long)data_type,
       (double)epsilon);
 
+  // InstanceNorm is GroupNorm with one channel per group. Rows large enough
+  // for GroupNorm's split reduction take it, so a small N * C still fills the
+  // device; the others keep the one-block-per-row kernel.
+  size_t workspace_bytes = hip_group_norm_workspace_bytes(
+      n, c, spatial, /*groups=*/c, /*channels_last=*/0, hip_dtype);
+  if (workspace_bytes > 0 &&
+      hipdnn_ep_state_ensure_workspace(state, workspace_bytes) == 0) {
+    return hip_group_norm(stream, input, scale, bias, output, n, c, spatial,
+                          /*groups=*/c, /*channels_last=*/0, /*activation=*/0,
+                          epsilon, hipdnn_ep_state_get_workspace(state),
+                          workspace_bytes, hip_dtype);
+  }
   return hip_instance_norm(stream, input, scale, bias, output, n, c, spatial,
                            epsilon, hip_dtype);
 }

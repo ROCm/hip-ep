@@ -25,8 +25,7 @@
 // outright (measured: cfg11 -> cfg3 at N=5120 K=4096). Interpolating across
 // them would be meaningless.
 //
-// Only bits=4 is populated today. The enums reserve the other widths so adding
-// i8/u3/u2 later is a table regeneration, not a schema break.
+// Categories retain independent measurements for every populated bit width.
 
 namespace hipdnn_ep.matmul_nbits_autotune.fbs;
 
@@ -171,6 +170,47 @@ struct MatmulNbitsExtendedConfig {
   variant: ubyte;
 }
 
+// Optional literal-K/N override. The lower M endpoint is exclusive and the
+// upper endpoint is inclusive. Overlapping ranges for the same full key are
+// malformed; a runtime-illegal config falls through to ordinary point lookup.
+struct MatmulNbitsMInterval {
+  phase: MatmulNbitsPhase;
+  bits: MatmulNbitsBits;
+  group_size: MatmulNbitsGroupSize;
+  zero_point: MatmulNbitsZeroPoint;
+  row_stride: MatmulNbitsRowStride;
+  config: ubyte;
+  m_lo: uint16;
+  m_hi: uint16;
+  k: uint16;
+  n: uint32;
+}
+
+// Version 6 shares literal coordinates across independent categories. Keep
+// M/K widths from the legacy point; field order makes this struct 8 bytes.
+struct MatmulNbitsShape {
+  m: uint16;
+  k: uint16;
+  n: uint32;
+}
+
+// 4 bytes including alignment. All 256 config indices remain representable.
+struct MatmulNbitsChoice {
+  shape: uint16;
+  config: ubyte;
+}
+
+// Choices retain the original point order WITHIN this complete category.
+// Equal-distance nearest lookup uses the earlier choice; do not sort choices.
+table MatmulNbitsPointGroup {
+  phase: MatmulNbitsPhase;
+  bits: MatmulNbitsBits;
+  group_size: MatmulNbitsGroupSize;
+  zero_point: MatmulNbitsZeroPoint;
+  row_stride: MatmulNbitsRowStride;
+  choices: [MatmulNbitsChoice];
+}
+
 table MatmulNbitsAutotuneLut {
   schema_version: uint32 = 4;
   gpu_arch: string;         // must equal the running device, e.g. "gfx1151"
@@ -200,6 +240,11 @@ table MatmulNbitsAutotuneLut {
   // Appended, so a table without it loads as before: no config names an
   // extended entry.
   extended_configs: [MatmulNbitsExtendedConfig];
+  // Version 5 writers append ranges; keep the v4 default for old omitted fields.
+  m_intervals: [MatmulNbitsMInterval];
+  // Version 6 only; legacy points must be absent. At most 65536 shapes.
+  shape_pool: [MatmulNbitsShape];
+  point_groups: [MatmulNbitsPointGroup];
 }
 
 root_type MatmulNbitsAutotuneLut;

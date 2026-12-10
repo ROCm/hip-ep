@@ -264,6 +264,22 @@ QWEN_35B_INT8_HIDDEN = 2048
 QWEN_9B_INT8_HIDDEN = 4096
 QWEN_9B_INT8_INTERMEDIATE = 12288
 
+# --- Qwen3.8-Flash-Next (bits=4, block_size=32, symmetric) ---
+# Source: the Qwen3.8-Flash-Next text graph. Speculative verify runs these at
+# M = 1..8 rows, the band the W4A8 dp4a kernels own with
+# HIPDNN_EP_MATMUL_DP4A_MAX_M=8:
+#   (320, 10240) x97  -- hyper-connection input_mix_weight_up (small K)
+#   (2560, 16384) x36 -- linear-attention qkv_z_proj (tile_m=8 band at M>=5)
+#   (640, 2560) x48   -- mlp down_proj (small-K kernel from M=5)
+#   (10240, 324) x96  -- hyper-connection input_mix_down (320 K-groups per row)
+FLASH_NEXT_HC_RANK = 320
+FLASH_NEXT_HC_WIDTH = 10240
+FLASH_NEXT_HIDDEN = 2560
+FLASH_NEXT_QKVZ = 16384
+FLASH_NEXT_MLP_RANK = 640
+FLASH_NEXT_HC_DOWN = 324
+FLASH_NEXT_VERIFY_ROWS = [1, 2, 3, 4, 5, 6, 7, 8]
+
 
 def _make_matmul_nbits_model(
     batch: int,
@@ -276,6 +292,7 @@ def _make_matmul_nbits_model(
     accuracy_level: int = 4,
     seed: int = 42,
     fp32: bool = False,
+    zero_points: np.ndarray | None = None,
 ):
     """Build a MatMulNBits ONNX model with random quantized weights.
 
@@ -296,6 +313,11 @@ def _make_matmul_nbits_model(
     activations with fp32 scales). Regression coverage for the bug where the
     HIP EP always read `scales` as raw fp16 regardless of its actual dtype,
     producing NaN/Inf logits for fp32-scale models.
+
+    ``zero_points``: optional f16 per-block zero points, shape
+    ``[N, ceil(K / block_size)]``. Omitted means the op's default of 8.
+    A uint8 nibble-packed zero point is a different path and is not
+    accepted here.
     """
     if bits not in (4, 8):
         raise ValueError(f"bits must be 4 or 8, got {bits}")
@@ -340,10 +362,20 @@ def _make_matmul_nbits_model(
         numpy_helper.from_array(q_weight, name=weight_name),
         numpy_helper.from_array(scales, name="weight_scales"),
     ]
+    node_inputs = ["X", weight_name, "weight_scales"]
+    if zero_points is not None:
+        if zero_points.shape != (N, n_blocks) or zero_points.dtype != np.float16:
+            raise ValueError(
+                "zero_points must be f16 with shape [N, ceil(K / block_size)]"
+            )
+        initializers.append(
+            numpy_helper.from_array(zero_points, name="weight_zero_points")
+        )
+        node_inputs.append("weight_zero_points")
 
     node = helper.make_node(
         "MatMulNBits",
-        ["X", weight_name, "weight_scales"],
+        node_inputs,
         ["Y"],
         domain="com.microsoft",
         K=K,
@@ -427,6 +459,40 @@ class TestMatMulNBits:
         x = rng.uniform(-1, 1, [1, 4, K]).astype(np.float16)
 
         actual, expected = model_runner.run_sample(model, [x])
+        compare_outputs(actual, expected, atol=1e-2, rtol=1e-2)
+
+    @pytest.mark.parametrize("explicit_zp", [False, True])
+    def test_matmul_nbits_rocmlir_fused(self, model_runner, monkeypatch, explicit_zp):
+        """Static bits=4 MatMulNBits with the rocMLIR pipeline forced on.
+
+        FileCheck covers the outlined IR only. This executes that path,
+        including the omitted zero point (inline 8) and an explicit f16
+        zero point, one value per block. Packed uint8 zero points stay on
+        the custom kernel and are not part of this case.
+        """
+        monkeypatch.setenv("HIPDNN_EP_ROCMLIR", "1")
+        K, N, block_size = 32, 16, 32
+        n_blocks = K // block_size
+        zp = None
+        if explicit_zp:
+            zp = (
+                np.random.default_rng(7)
+                .integers(0, 16, [N, n_blocks])
+                .astype(np.float16)
+            )
+        model = _make_matmul_nbits_model(
+            1,
+            1,
+            K,
+            N,
+            scale_range=(-0.05, 0.05),
+            block_size=block_size,
+            seed=7,
+            zero_points=zp,
+        )
+        x = np.random.default_rng(99).uniform(-1, 1, [1, 1, K]).astype(np.float16)
+        actual, expected = model_runner.run_sample(model, [x])
+        assert np.isfinite(actual[0]).all()
         compare_outputs(actual, expected, atol=1e-2, rtol=1e-2)
 
     @pytest.mark.parametrize("seq_len", [1, 8, 64])
@@ -523,6 +589,22 @@ class TestMatMulNBits:
         actual, expected = model_runner.run_sample(model, [x])
         compare_outputs(actual, expected, atol=2e-2, rtol=1e-2, cos_threshold=0.999)
 
+    @pytest.mark.parametrize("seq_len", range(1, 8))
+    def test_matmul_nbits_single_column(self, model_runner, seq_len):
+        """N=1 projection: [1, S, 2560] -> [1, S, 1] (Qwen3.8-Flash-Next).
+
+        No small-M config is as narrow as N=1, so the dp4a kernel runs its
+        fallback config, whose tile_m=4 needs two row blocks at M=5..7.
+        """
+        K = 2560
+        model = _make_matmul_nbits_model(1, seq_len, K, 1, scale_range=(-0.03, 0.03))
+
+        rng = np.random.default_rng(99)
+        x = rng.uniform(-1, 1, [1, seq_len, K]).astype(np.float16)
+
+        actual, expected = model_runner.run_sample(model, [x])
+        compare_outputs(actual, expected, atol=2e-2, rtol=1e-2, cos_threshold=0.999)
+
     @pytest.mark.parametrize("seq_len", SEQ_LENS)
     def test_matmul_nbits_lm_head_gpt_oss_shape(self, model_runner, seq_len):
         """LM head (vocab projection): [1, S, 2880] -> [1, S, 201088].
@@ -544,6 +626,132 @@ class TestMatMulNBits:
 
         actual, expected = model_runner.run_sample(model, [x])
         compare_outputs(actual, expected, atol=2e-2, rtol=1e-2, cos_threshold=0.999)
+
+    # ------------------------------------------------------------------
+    # Qwen3.8-Flash-Next verify-width shapes (bits=4, block_size=32)
+    # ------------------------------------------------------------------
+
+    @pytest.mark.parametrize("seq_len", FLASH_NEXT_VERIFY_ROWS)
+    def test_matmul_nbits_hc_weight_up_flash_next_shape(self, model_runner, seq_len):
+        """Hyper-connection input_mix_weight_up: [1, S, 320] -> [1, S, 10240].
+
+        K = 320 is 10 dp4a chunks, below the threads of every K-parallel
+        config, so S = 2..8 takes the column-per-thread small-K kernel.
+        """
+        model = _make_matmul_nbits_model(
+            1,
+            seq_len,
+            FLASH_NEXT_HC_RANK,
+            FLASH_NEXT_HC_WIDTH,
+            scale_range=(-0.05, 0.05),
+        )
+
+        rng = np.random.default_rng(99)
+        x = rng.uniform(-1, 1, [1, seq_len, FLASH_NEXT_HC_RANK]).astype(np.float16)
+
+        actual, expected = model_runner.run_sample(model, [x])
+        compare_outputs(actual, expected, atol=2e-2, rtol=1e-2, cos_threshold=0.999)
+
+    @pytest.mark.parametrize("seq_len", FLASH_NEXT_VERIFY_ROWS)
+    def test_matmul_nbits_qkv_z_flash_next_shape(self, model_runner, seq_len):
+        """Linear-attention qkv_z_proj: [1, S, 2560] -> [1, S, 16384].
+
+        S = 5..8 runs on tile_m=8 blocks, whose rows past S are discarded.
+        """
+        model = _make_matmul_nbits_model(
+            1,
+            seq_len,
+            FLASH_NEXT_HIDDEN,
+            FLASH_NEXT_QKVZ,
+            scale_range=(-0.05, 0.05),
+        )
+
+        rng = np.random.default_rng(99)
+        x = rng.uniform(-0.5, 0.5, [1, seq_len, FLASH_NEXT_HIDDEN]).astype(np.float16)
+
+        actual, expected = model_runner.run_sample(model, [x])
+        compare_outputs(actual, expected, atol=5e-2, rtol=1e-2, cos_threshold=0.999)
+
+    @pytest.mark.parametrize("seq_len", FLASH_NEXT_VERIFY_ROWS)
+    def test_matmul_nbits_mlp_down_flash_next_shape(self, model_runner, seq_len):
+        """MLP down_proj: [1, S, 640] -> [1, S, 2560].
+
+        K = 640 stays on the K-parallel kernels at S = 1..4 and takes the
+        column-per-thread small-K kernel at S = 5..8.
+        """
+        model = _make_matmul_nbits_model(
+            1,
+            seq_len,
+            FLASH_NEXT_MLP_RANK,
+            FLASH_NEXT_HIDDEN,
+            scale_range=(-0.05, 0.05),
+        )
+
+        rng = np.random.default_rng(99)
+        x = rng.uniform(-1, 1, [1, seq_len, FLASH_NEXT_MLP_RANK]).astype(np.float16)
+
+        actual, expected = model_runner.run_sample(model, [x])
+        compare_outputs(actual, expected, atol=2e-2, rtol=1e-2, cos_threshold=0.999)
+
+    @pytest.mark.parametrize("seq_len", FLASH_NEXT_VERIFY_ROWS)
+    def test_matmul_nbits_hc_down_flash_next_shape(self, model_runner, seq_len):
+        """Hyper-connection input_mix_down: [1, S, 10240] -> [1, S, 324].
+
+        The widest K of the model: 320 activation groups per row, quantized
+        by the thread-per-group kernel (block_size 32).
+        """
+        model = _make_matmul_nbits_model(
+            1,
+            seq_len,
+            FLASH_NEXT_HC_WIDTH,
+            FLASH_NEXT_HC_DOWN,
+            scale_range=(-0.05, 0.05),
+        )
+
+        rng = np.random.default_rng(99)
+        x = rng.uniform(-0.5, 0.5, [1, seq_len, FLASH_NEXT_HC_WIDTH]).astype(np.float16)
+
+        actual, expected = model_runner.run_sample(model, [x])
+        compare_outputs(actual, expected, atol=1e-1, rtol=1e-2, cos_threshold=0.999)
+
+    @pytest.mark.parametrize("seq_len", FLASH_NEXT_VERIFY_ROWS)
+    def test_matmul_nbits_single_output_flash_next_shape(self, model_runner, seq_len):
+        """MoE shared_expert_gate: [1, S, 2560] -> [1, S, 1].
+
+        N = 1 is narrower than every tile of the M-blocked dp4a table. At
+        S = 5..8 it used to run on two row tiles, and the second one read the
+        activations of rows 0..3: rows 4..7 came out as other rows' values.
+        """
+        model = _make_matmul_nbits_model(
+            1,
+            seq_len,
+            FLASH_NEXT_HIDDEN,
+            1,
+            scale_range=(-0.05, 0.05),
+        )
+
+        rng = np.random.default_rng(99)
+        x = rng.uniform(-1, 1, [1, seq_len, FLASH_NEXT_HIDDEN]).astype(np.float16)
+
+        actual, expected = model_runner.run_sample(model, [x])
+        compare_outputs(actual, expected, atol=1e-1, rtol=2e-2, cos_threshold=0.999)
+
+    @pytest.mark.parametrize("seq_len", [2, 4, 7])
+    def test_matmul_nbits_out_proj_k4096_shape(self, model_runner, seq_len):
+        """An out_proj / o_proj with K = 4096: [1, S, 4096] -> [1, S, 2048].
+
+        K = 4096 is 128 chunks of 32, one per thread of a 128-thread block
+        (hc_down above, K = 10240, takes 256-thread blocks).
+        """
+        model = _make_matmul_nbits_model(
+            1, seq_len, 4096, 2048, scale_range=(-0.05, 0.05)
+        )
+
+        rng = np.random.default_rng(99)
+        x = rng.uniform(-0.5, 0.5, [1, seq_len, 4096]).astype(np.float16)
+
+        actual, expected = model_runner.run_sample(model, [x])
+        compare_outputs(actual, expected, atol=5e-2, rtol=1e-2, cos_threshold=0.999)
 
     # ------------------------------------------------------------------
     # Llama-3.1-8B AWQ-int4-g128 single-node shapes
