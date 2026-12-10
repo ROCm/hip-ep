@@ -19,16 +19,26 @@
 // separately, so either may be absent. The norm is a hip.group_norm or a
 // hip.instance_norm, which is hip.group_norm with groups = C.
 //
-// An activation folds only when the kernel gives the op's own result on every
-// input. That leaves two spellings as they are: hip.max(%zero, %a), which
-// unlike hip.max(%a, %zero) returns a NaN or -0 %a, and a hip.leaky_relu over
-// f64 elements whose slope is not an f32 value, since hip.group_norm holds
-// its slope as an f32.
+// An activation folds only when the kernel gives the result of the op's own
+// HIP kernel on every input. That leaves two spellings as they are:
+// hip.max(%zero, %a), which unlike hip.max(%a, %zero) returns a NaN or -0 %a,
+// and a hip.leaky_relu over f64 elements whose slope is not an f32 value,
+// since hip.group_norm holds its slope as an f32.
 //
 // hip.max(%a, %zero) gives +0 for a NaN %a as a HIP kernel, which is the
 // norm's ReLU, but inside a rocMLIR kernel it is a maximum that returns the
 // NaN. The `relu` option is therefore off where the rocMLIR fusion may still
 // outline the max, and on after it, where every hip.max left is a HIP kernel.
+//
+// A hip.leaky_relu folds in both runs, so before the rocMLIR fusion as well.
+// The norm multiplies by the f32 slope and rounds the product once, which is
+// what the hip.leaky_relu kernel and ONNX Runtime's CPU kernel compute. A
+// hip.leaky_relu that the rocMLIR fusion outlines multiplies by the slope
+// rounded to the element type instead: in fp16 and bf16 its result can differ
+// in the last place, and it is -0 for every negative value when the slope is
+// below the type's range. Folding first keeps the HIP kernel's result on both
+// paths, and the norm's output pass applies the slope where the kernel of a
+// following conv would otherwise apply it as a prologue.
 //
 // The kernel reads r with the output's offsets. Equal dynamic types do not
 // prove equal extents: [4, C, H, W] and [1, C, H, W] are both

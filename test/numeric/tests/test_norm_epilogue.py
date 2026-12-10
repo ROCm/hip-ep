@@ -150,6 +150,17 @@ def _uses_residual(epilogue):
     return epilogue.startswith("add")
 
 
+def _fp16_steps(a, b):
+    """The number of fp16 values between the elements of a and b, both finite.
+    +0 and -0 are 0 steps apart."""
+
+    def ordinal(x):
+        bits = x.view(np.uint16).astype(np.int32)
+        return np.where(bits & 0x8000, -(bits & 0x7FFF), bits)
+
+    return np.abs(ordinal(a) - ordinal(b))
+
+
 def _params(shape, kind, dtype, seed):
     channels = shape[-1] if kind == "ms_nhwc" else shape[1]
     rng = np.random.default_rng(seed)
@@ -401,3 +412,56 @@ class TestNormEpilogue:
         )
         held = ~np.isnan(expected)
         assert np.array_equal(np.signbit(actual[held]), np.signbit(expected[held]))
+
+    @pytest.mark.parametrize(
+        "alpha,scale",
+        [(_LEAKY_ALPHA, None), (1e-8, 32000.0)],
+        ids=["slope-0.2", "slope-below-f16"],
+    )
+    def test_leaky_matches_separate_leaky(self, model_runner, tmp_path, alpha, scale):
+        """An fp16 LeakyRelu fused into the norm gives what the separate
+        hip.leaky_relu kernel gives: the product with the f32 slope, rounded
+        once to fp16.
+
+        A slope rounded to fp16 first moves about a sixth of the elements by
+        one fp16 step for 0.2. The slope 1e-8 is below the fp16 range, so it
+        would return -0 for every negative value. A scale of 32000 puts the
+        norm where the product with the f32 slope is still an fp16 value.
+
+        The separate LeakyRelu reads the norm this test reads, so it is held
+        to the product bit for bit. The fused kernel computes the norm itself,
+        and a norm on an fp16 rounding tie may land one step away from the
+        separate one: the fused result may differ by one step on under 1% of
+        the elements."""
+        shape, kind, groups, dtype = [2, 8, 16, 16], "gn", 4, np.float16
+        seed = zlib.crc32(f"leaky-{alpha}".encode())
+        params = None
+        if scale is not None:
+            params = (np.full([shape[1]], scale, dtype), np.zeros([shape[1]], dtype))
+        fused = _model(shape, kind, groups, "leaky", dtype, seed, params=params)
+        for node in fused.graph.node:
+            if node.op_type == "LeakyRelu":
+                node.attribute[0].f = alpha
+        # Returning the norm too keeps the norm and the LeakyRelu separate ops.
+        separate = onnx.ModelProto()
+        separate.CopyFrom(fused)
+        separate.graph.output.append(
+            helper.make_tensor_value_info("n", _TENSOR_PROTO[dtype], shape)
+        )
+        inputs = [np.random.default_rng(seed).uniform(-1, 1, shape).astype(dtype)]
+        results = {}
+        for name, model in (("fused", fused), ("separate", separate)):
+            path = tmp_path / f"{name}.onnx"
+            path.write_bytes(model.SerializeToString())
+            results[name] = model_runner.backend.run(str(path), inputs)
+        norm = results["separate"][1]
+        with np.errstate(under="ignore"):
+            negative = (norm.astype(np.float32) * np.float32(alpha)).astype(dtype)
+        expected = np.where(norm < 0, negative, norm)
+        assert np.any(expected[norm < 0] != 0), "the slope must not round to 0"
+        assert np.array_equal(
+            results["separate"][0].view(np.uint16), expected.view(np.uint16)
+        ), "the separate LeakyRelu is not the f32-slope product"
+        steps = _fp16_steps(results["fused"][0], expected)
+        assert steps.max() <= 1, "the fused LeakyRelu is not the f32-slope product"
+        assert np.count_nonzero(steps) < steps.size // 100
