@@ -7,7 +7,7 @@
 // RUN: diff %t %t.again
 
 // hip.sqrt of a hip.reduce_sum of a square becomes one hip.reduce_l2
-// (lib/Dialect/IR/HipSqrtCanonicalize.cpp). Each KEEP case below differs from
+// (lib/Dialect/Hip/IR/HipSqrtCanonicalize.cpp). Each KEEP case below differs from
 // a rewritten one in the single fact that makes the chain something else, or
 // that leaves an op of the chain needed.
 

@@ -3530,7 +3530,7 @@ def Hip_SqrtOp : Hip_DpsOp_AutoReifyInfer<"sqrt", "Y"> {
   }];
 
   // Recognizes Sqrt(ReduceSum(x * x)) as hip.reduce_l2. See
-  // lib/Dialect/IR/HipSqrtCanonicalize.cpp.
+  // lib/Dialect/Hip/IR/HipSqrtCanonicalize.cpp.
   let hasCanonicalizer = 1;
 }
 

@@ -6,7 +6,7 @@
 """An L2 norm written as Sqrt(ReduceSum(x * x)).
 
 The canonicalizer turns the three ops into one ReduceL2
-(lib/Dialect/IR/HipSqrtCanonicalize.cpp). The model divides by the norm, as an
+(lib/Dialect/Hip/IR/HipSqrtCanonicalize.cpp). The model divides by the norm, as an
 L2 normalization does, so the output depends on every element of it.
 """
 

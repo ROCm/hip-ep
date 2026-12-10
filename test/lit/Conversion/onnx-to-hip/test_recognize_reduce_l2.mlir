@@ -5,7 +5,7 @@
 
 // The ONNX spellings of an L2 norm that end in Sqrt(ReduceSum(x * x)) after
 // conversion become one hip.reduce_l2
-// (lib/Dialect/IR/HipSqrtCanonicalize.cpp).
+// (lib/Dialect/Hip/IR/HipSqrtCanonicalize.cpp).
 
 module {
   func.func @main_graph(%arg0: tensor<4xf32>) -> tensor<4xf32> {
