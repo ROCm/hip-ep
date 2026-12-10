@@ -1281,7 +1281,7 @@ def ExternalizeConstantsPass
   let description = [{
     Validates every `hip.constant` and the unique compiler-owned absolute order,
     appends unmarked plugin carriers in stable module walk order, plans one
-    64-byte-aligned layout, serializes the current constants.bin/json artifacts,
+    256-byte-aligned layout, serializes the current constants.bin/json artifacts,
     and only then commits IR rewrites and the existing parallel module metadata
     arrays.
 
