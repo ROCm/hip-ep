@@ -236,8 +236,6 @@ registerHipBufferizableOpInterfaceModels(DialectRegistry &registry) {
         HipDstBufferizableModel<VarlenCausalConvWithStateOp>>(*ctx);
     NGramHashMappingOp::attachInterface<
         HipDstBufferizableModel<NGramHashMappingOp>>(*ctx);
-    HipDNNGraphOp::attachInterface<HipDstBufferizableModel<HipDNNGraphOp>>(
-        *ctx);
     GemmOp::attachInterface<HipDstBufferizableModel<GemmOp>>(*ctx);
     WhereOp::attachInterface<HipDstBufferizableModel<WhereOp>>(*ctx);
     LinearAttentionOp::attachInterface<

@@ -293,14 +293,6 @@ struct RuntimeState {
   int host_error_flag;
   int execution_status;
 
-  // hipDNN graph execution support.
-  // Set by EP via hipdnn_graph_runtime_attach() after inference_init().
-  // hipdnn_handle: hipdnnHandle_t cast to void* (owned by EP, not cleaned up
-  // here) hipdnn_graph_registry: opaque GraphRegistry* (owned by EP, not
-  // cleaned up here)
-  void *hipdnn_handle;
-  void *hipdnn_graph_registry;
-
   // Per-Compute() cache for seqlens_k_val (decode hot path).
   //
   // Decode runs 32 GQA layers per token, all reading the same seqlens_k
