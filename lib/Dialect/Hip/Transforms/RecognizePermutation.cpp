@@ -47,6 +47,9 @@ namespace mlir::hip {
 
 namespace {
 
+// The rank limit of the transpose kernel (kTransposeMaxRank).
+constexpr size_t kMaxTransposeRank = 8;
+
 // The group is followed element by element, so its tensors are bounded, and
 // so is the number of its ops.
 constexpr int64_t kMaxElements = int64_t(1) << 24;
@@ -410,55 +413,81 @@ std::optional<IndexTensor> evaluateGroup(const Group &group) {
 }
 
 // A tensor of the root's elements in another order, as the root reshaped to
-// `shape` and transposed by `perm` (result axis k is axis perm[k] of the
-// reshaped root). The result's unit axes are left out of both.
+// `shape` and transposed by `perm` (axis k of the transposed tensor is axis
+// perm[k] of the reshaped root); the transposed tensor is then reshaped to
+// the result. Unit axes are left out.
 struct Permutation {
   SmallVector<int64_t> shape;
   SmallVector<int64_t> perm;
 };
 
 // Whether `result` is the root reshaped and transposed: each element is the
-// root element at an offset that grows by a fixed stride along each axis,
-// and those strides are the row-major strides of some order of the axes.
+// root element at an offset that grows by a fixed stride along each axis of
+// some refinement of the result shape, and those strides are the row-major
+// strides of some order of the axes.
+//
+// A result axis can merge axes of the root in another order: after NCHW ->
+// NHWC and a reshape that merges W and C, one axis of 15 = 5 x 3 steps by 20
+// (C) three times, then by 1 (W). So each result axis, from the innermost,
+// is split into factors: as many steps as keep the first step's stride and
+// divide what is left of the axis. The whole tensor is then checked against
+// those factors, so a split that does not describe it rejects the group.
 std::optional<Permutation> matchPermutation(const IndexTensor &result,
                                             int64_t rootCount) {
   int64_t rank = static_cast<int64_t>(result.shape.size());
   if (getCount(result.shape) != rootCount || result.elements.empty() ||
       result.elements.front() != 0)
     return std::nullopt;
-  // The stride of each axis is the element one step along it.
-  SmallVector<int64_t> resultStrides = getStrides(result.shape);
-  SmallVector<int64_t> strides(rank, 0);
-  for (int64_t d = 0; d < rank; ++d)
-    if (result.shape[d] > 1)
-      strides[d] = result.elements[resultStrides[d]];
+  // The factors, outermost first, and the element one step along each.
+  SmallVector<int64_t> shape, strides;
+  int64_t block = 1;
+  for (int64_t d = rank - 1; d >= 0; --d) {
+    int64_t remaining = result.shape[d];
+    SmallVector<int64_t> factors, factorStrides;
+    while (remaining > 1) {
+      int64_t stride = result.elements[block];
+      int64_t run = 1;
+      while (run < remaining && result.elements[run * block] == run * stride)
+        ++run;
+      int64_t factor = run;
+      while (remaining % factor != 0)
+        --factor;
+      if (factor < 2)
+        return std::nullopt;
+      factors.push_back(factor);
+      factorStrides.push_back(stride);
+      block *= factor;
+      remaining /= factor;
+    }
+    shape.insert(shape.begin(), factors.rbegin(), factors.rend());
+    strides.insert(strides.begin(), factorStrides.rbegin(),
+                   factorStrides.rend());
+  }
   bool affine = true;
-  forEachStrided(result.shape, strides, 0, [&](int64_t i, int64_t offset) {
+  forEachStrided(shape, strides, 0, [&](int64_t i, int64_t offset) {
     affine &= result.elements[i] == offset;
   });
   if (!affine)
     return std::nullopt;
 
-  // The non-unit axes ordered by decreasing stride must tile the root.
-  SmallVector<int64_t> axes;
-  for (int64_t d = 0; d < rank; ++d)
-    if (result.shape[d] > 1)
-      axes.push_back(d);
+  // The factors ordered by decreasing stride must tile the root.
+  int64_t factorCount = static_cast<int64_t>(shape.size());
+  SmallVector<int64_t> axes =
+      llvm::to_vector(llvm::seq<int64_t>(0, factorCount));
   llvm::stable_sort(
       axes, [&](int64_t a, int64_t b) { return strides[a] > strides[b]; });
   int64_t expected = 1;
   for (int64_t d : llvm::reverse(axes)) {
     if (strides[d] != expected)
       return std::nullopt;
-    expected *= result.shape[d];
+    expected *= shape[d];
   }
   Permutation permutation;
   for (int64_t d : axes)
-    permutation.shape.push_back(result.shape[d]);
-  for (int64_t d = 0; d < rank; ++d)
-    if (result.shape[d] > 1)
-      permutation.perm.push_back(
-          std::distance(axes.begin(), llvm::find(axes, d)));
+    permutation.shape.push_back(shape[d]);
+  for (int64_t d = 0; d < factorCount; ++d)
+    permutation.perm.push_back(
+        std::distance(axes.begin(), llvm::find(axes, d)));
   return permutation;
 }
 
@@ -525,6 +554,10 @@ bool rewriteGroup(IRRewriter &rewriter, const Group &group) {
   // One transpose for a group that already is one transpose and its
   // reshapes gains nothing.
   if (transposes && groupCopies < 2)
+    return false;
+  // The transpose kernel handles up to kMaxTransposeRank axes; a permutation
+  // of more factors stays the ops it is.
+  if (transposes && permutation->perm.size() > kMaxTransposeRank)
     return false;
   Value context = getContext(group);
   if (transposes && !context)

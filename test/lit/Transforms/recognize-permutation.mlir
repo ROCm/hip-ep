@@ -148,6 +148,40 @@ func.func @one_transpose(%ctx: !hip.context, %x: tensor<6x4xf32>) -> tensor<12x2
   return %y : tensor<12x2xf32>
 }
 
+// Transpose, Reshape, Transpose around channels-last data: NCHW -> NHWC,
+// merge W and C, move the merged axis forward. Its axis of 15 steps by C
+// three times, then by W; split into those factors, the group is one
+// transpose of x to [N, W, C, H].
+// CHECK-LABEL: func.func @transpose_reshape_transpose
+// CHECK-SAME: (%[[CTX:.*]]: !hip.context, %[[X:.*]]: tensor<2x3x4x5xf32>)
+// CHECK: %[[T:.*]] = hip.transpose(%[[CTX]]) ins(%[[X]] : tensor<2x3x4x5xf32>) outs(%{{.*}} : tensor<2x5x3x4xf32>) {perm = [0, 3, 1, 2]}
+// CHECK-NOT: hip.transpose
+// CHECK: return
+func.func @transpose_reshape_transpose(%ctx: !hip.context, %x: tensor<2x3x4x5xf32>) -> tensor<2x15x4xf32> {
+  %e0 = tensor.empty() : tensor<2x4x5x3xf32>
+  %t0 = hip.transpose(%ctx) ins(%x : tensor<2x3x4x5xf32>) outs(%e0 : tensor<2x4x5x3xf32>) {perm = [0, 2, 3, 1]} : tensor<2x4x5x3xf32>
+  %r = tensor.collapse_shape %t0 [[0], [1], [2, 3]] : tensor<2x4x5x3xf32> into tensor<2x4x15xf32>
+  %e1 = tensor.empty() : tensor<2x15x4xf32>
+  %t1 = hip.transpose(%ctx) ins(%r : tensor<2x4x15xf32>) outs(%e1 : tensor<2x15x4xf32>) {perm = [0, 2, 1]} : tensor<2x15x4xf32>
+  return %t1 : tensor<2x15x4xf32>
+}
+
+// Transpose, Reshape, Transpose that only flattens H and W: a reshape.
+// CHECK-LABEL: func.func @transpose_reshape_transpose_identity
+// CHECK-SAME: (%[[CTX:.*]]: !hip.context, %[[X:.*]]: tensor<1x8x6x4xf32>)
+// CHECK-NOT: hip.transpose
+// CHECK: tensor.collapse_shape %[[X]]
+// CHECK-NOT: hip.transpose
+// CHECK: return
+func.func @transpose_reshape_transpose_identity(%ctx: !hip.context, %x: tensor<1x8x6x4xf32>) -> tensor<1x8x24xf32> {
+  %e0 = tensor.empty() : tensor<1x6x4x8xf32>
+  %t0 = hip.transpose(%ctx) ins(%x : tensor<1x8x6x4xf32>) outs(%e0 : tensor<1x6x4x8xf32>) {perm = [0, 2, 3, 1]} : tensor<1x6x4x8xf32>
+  %r = tensor.collapse_shape %t0 [[0], [1, 2], [3]] : tensor<1x6x4x8xf32> into tensor<1x24x8xf32>
+  %e1 = tensor.empty() : tensor<1x8x24xf32>
+  %t1 = hip.transpose(%ctx) ins(%r : tensor<1x24x8xf32>) outs(%e1 : tensor<1x8x24xf32>) {perm = [0, 2, 1]} : tensor<1x8x24xf32>
+  return %t1 : tensor<1x8x24xf32>
+}
+
 // KEEP: a slice is also a graph output, so the pieces are needed anyway.
 // CHECK-LABEL: func.func @piece_has_another_reader
 // CHECK: hip.concat
@@ -188,4 +222,22 @@ func.func @partly_written(%ctx: !hip.context, %x: tensor<6x4xf16>) -> tensor<4x8
   %et = tensor.empty() : tensor<4x8xf16>
   %t = hip.transpose(%ctx) ins(%i1 : tensor<8x4xf16>) outs(%et : tensor<4x8xf16>) {perm = [1, 0]} : tensor<4x8xf16>
   return %t : tensor<4x8xf16>
+}
+
+// KEEP: two transposes of nine axes that compose to the reversal of all nine,
+// nine factors where the transpose kernel takes eight.
+// CHECK-LABEL: func.func @nine_axes
+// CHECK: %[[A:.*]] = hip.transpose(%{{.*}}) ins(%{{.*}} : tensor<2x2x2x2x2x2x2x2x2xf32>)
+// CHECK-SAME: perm = [1, 0, 3, 2, 5, 4, 7, 6, 8]
+// CHECK: hip.transpose(%{{.*}}) ins(%[[A]] : tensor<2x2x2x2x2x2x2x2x2xf32>)
+// CHECK-SAME: perm = [8, 6, 7, 4, 5, 2, 3, 0, 1]
+func.func @nine_axes(%ctx: !hip.context, %x: tensor<2x2x2x2x2x2x2x2x2xf32>)
+    -> tensor<2x2x2x2x2x2x2x2x2xf32> {
+  %e0 = tensor.empty() : tensor<2x2x2x2x2x2x2x2x2xf32>
+  %a = hip.transpose(%ctx) ins(%x : tensor<2x2x2x2x2x2x2x2x2xf32>) outs(%e0 : tensor<2x2x2x2x2x2x2x2x2xf32>)
+      {perm = [1, 0, 3, 2, 5, 4, 7, 6, 8]} : tensor<2x2x2x2x2x2x2x2x2xf32>
+  %e1 = tensor.empty() : tensor<2x2x2x2x2x2x2x2x2xf32>
+  %b = hip.transpose(%ctx) ins(%a : tensor<2x2x2x2x2x2x2x2x2xf32>) outs(%e1 : tensor<2x2x2x2x2x2x2x2x2xf32>)
+      {perm = [8, 6, 7, 4, 5, 2, 3, 0, 1]} : tensor<2x2x2x2x2x2x2x2x2xf32>
+  return %b : tensor<2x2x2x2x2x2x2x2x2xf32>
 }
