@@ -119,12 +119,13 @@
 /docs/design/                   @fhanuman @amd-mingw @edelaye @wcy123 @qianglin-amd @amd-bqiao @asparkhi @sambanerxilinxamd @CaymanYang @pschlan-amd @akj10 @ayanshul-amd @Vandana9628 @mingyueliuh
 
 # ---------------------------------------------------------------------------
-# Automated PR review: a workflow that runs with repository secrets, its
-# scripts and prompt, and the review rubric it loads at run time. Owned by the
-# same group as this file because changing any of them changes what runs with
-# those secrets or what the review checks.
+# Automated PR review: the merge-state facts workflow, its scripts, the Copilot
+# instructions, and the rubric. Copilot reads the instructions from the PR head,
+# so changing them changes what the review checks. Owned by the same group as
+# this file.
 # ---------------------------------------------------------------------------
-/.github/workflows/pr-ai-review.yml         @fhanuman @edelaye @qianglin-amd @amd-bqiao @mingyueliuh
+/.github/workflows/pr-merge-facts.yml      @fhanuman @edelaye @qianglin-amd @amd-bqiao @mingyueliuh
+/.github/copilot-instructions.md           @fhanuman @edelaye @qianglin-amd @amd-bqiao @mingyueliuh
 /tools/pr-review/                           @fhanuman @edelaye @qianglin-amd @amd-bqiao @mingyueliuh
 /docs/pr_review_checklist.md                @fhanuman @edelaye @qianglin-amd @amd-bqiao @mingyueliuh
 /docs/pr_ai_review.md                       @fhanuman @edelaye @qianglin-amd @amd-bqiao @mingyueliuh
