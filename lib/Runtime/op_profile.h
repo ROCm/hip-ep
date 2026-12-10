@@ -182,7 +182,7 @@ struct OpProfileScope {
 
 #define OP_PROFILE(opname, shape_fn, state_arg)                                \
   OP_PROFILE_BYTES(                                                            \
-    opname, shape_fn, [] { return (int64_t)0; }, state_arg)
+      opname, shape_fn, [] { return (int64_t)0; }, state_arg)
 
 // Like OP_PROFILE but also records the op's data footprint (bytes moved) so the
 // [PERF] table can report achieved GB/s and % of the memory roofline. bytes_fn
