@@ -14,6 +14,7 @@
 #include "../../../common/ut_case_input.h"
 #include <algorithm>
 #include <cmath>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -394,7 +395,7 @@ static Host prepare(const Case& c) {
   else if(e=="nan_softcap"){d.softcap=NAN;h.host_status=HIP_PAGED_ATTENTION_INVALID_ARGUMENT;}
   else if(e=="interleaved"){d.do_rotary=1;d.rotary_interleaved=1;h.host_status=HIP_PAGED_ATTENTION_UNSUPPORTED;}
   else if(e=="partial_rotary"){d.do_rotary=1;d.rotary_dim=c.D/2;h.host_status=HIP_PAGED_ATTENTION_UNSUPPORTED;}
-  else if(e=="d256_window"){d.head_dim=256;d.local_window_size=1;h.host_status=HIP_PAGED_ATTENTION_UNSUPPORTED;}
+  else if(e=="d256_window"){d.local_window_size=1;h.host_status=HIP_PAGED_ATTENTION_UNSUPPORTED;}
   else if(e=="geometry"){d.num_heads=0;h.host_status=HIP_PAGED_ATTENTION_INVALID_ARGUMENT;}
   else if(e=="null_rotary"){d.do_rotary=1;d.rotary_dim=c.D;d.rotary_interleaved=0;h.host_status=HIP_PAGED_ATTENTION_INVALID_ARGUMENT;}
   else if(e=="size_overflow"){d.num_heads=d.kv_num_heads=d.num_pages=d.page_size=INT32_MAX;h.host_status=HIP_PAGED_ATTENTION_INVALID_ARGUMENT;}
@@ -436,7 +437,13 @@ struct Copies { int n;size_t bytes_per_copy;int count()const{return n;}size_t by
 #include "../../../common/ut_paged_runtime.h"
 #endif
 struct CaseResult { bool passed=false;double rel_l2=0,time_ms=0;std::string config; };
-static CaseResult run_case(const Case& c,const timing::RankRow* rank_row=nullptr) {
+static CaseResult run_case(const Case& input_case,const timing::RankRow* rank_row=nullptr) {
+  Case c=input_case;
+  if(c.error=="d256_window") {
+    c.D=256;
+    if(*std::max_element(c.q.begin(),c.q.end())<=1)
+      throw std::invalid_argument("ERROR=d256_window requires a prefill request with Q>1; use a normal decode case for D256+window");
+  }
   const std::string shape=describe_case(c);
   bool runtime=false;
   const char* runtime_entry="wrap_paged_attention";
@@ -497,7 +504,10 @@ CaseResult result;result.config=kDecode?"fixed:gqa-scalar splits=16":c.D==256?"f
       std::unique_ptr<UtPagedRuntime,decltype(&utPagedRuntimeDestroy)> runtime_state(
           runtime?utPagedRuntimeCreate():nullptr,&utPagedRuntimeDestroy);
       if(runtime) {
+        const auto cold_start=std::chrono::steady_clock::now();
         rc=utPagedRuntimeCall(runtime_state.get(),b.desc);
+        const double cold_ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-cold_start).count();
+        std::printf("UT_RUNTIME_COLD shape=%s wall_ms=%.9g source=%s includes=first-scratch-allocation,selection,completion diagnostic=host-wall\n",shape.c_str(),cold_ms,hip_paged_attention_runtime_last_source()?hip_paged_attention_runtime_last_source():"rejected");
         device=utPagedRuntimeStatus(runtime_state.get());
         const int expected=h.host_status?h.host_status:h.device_status;
         if((rc?rc:device)!=expected)throw std::runtime_error("Page runtime rejection/status mismatch");
@@ -897,6 +907,15 @@ int main(int argc,char** argv){
     if(!hip_paged_attention_f16_workspace_size(&probe,&probe_bytes))
       throw std::runtime_error("generic workspace accepted overflowing table indexing");
 #ifdef HIPDNN_UT_PAGED_RUNTIME
+    if(argc==3&&std::string(argv[1])=="--runtime-snapshot-check"){
+#ifdef HIPDNN_UT_PAGED_RUNTIME
+      if(std::string(argv[2])!="1")throw std::invalid_argument("--runtime-snapshot-check expects 1");
+      hipdnn_ep_test::GpuExecutionScope admission([]{check(hipDeviceSynchronize());});
+      utPagedRuntimeCheckSnapshots();return 0;
+#else
+      throw std::invalid_argument("runtime snapshot check requires RUNTIME=1");
+#endif
+    }
     if(argc==3&&std::string(argv[1])=="--runtime-class-reuse"){
       if(std::string(argv[2])!="1")throw std::invalid_argument("--runtime-class-reuse expects 1");
       try{hipdnn_ep_test::GpuExecutionScope admission([]{check(hipDeviceSynchronize());});utPagedRuntimeCheckClassReuse();}

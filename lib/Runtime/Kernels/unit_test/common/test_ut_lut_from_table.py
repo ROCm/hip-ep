@@ -3,6 +3,7 @@
 """Host-only JSON/CSV/native-input/import/report contract checks."""
 import copy
 import csv
+import errno
 import json
 import os
 from pathlib import Path
@@ -44,7 +45,17 @@ class TableTests(unittest.TestCase):
         self.root = Path(self.temp.name)
 
     def tearDown(self):
-        self.temp.cleanup()
+        # NFS can briefly retain an exited test executable as a .nfs file.
+        # Retry only owned temporary cleanup; assertion failures still fail.
+        for attempt in range(10):
+            try:
+                self.temp.cleanup()
+                return
+            except OSError as error:
+                if error.errno not in (errno.ENOTEMPTY, errno.EBUSY) or attempt==9:
+                    raise
+                time.sleep(.1)
+
 
     def cli(self, op, *args, success=True):
         result = subprocess.run([os.environ.get('PYTHON', 'python3'), str(AUTOTUNE / op / 'scripts/update_lut.py'), *map(str, args)],
@@ -188,6 +199,16 @@ class TableTests(unittest.TestCase):
         self.assertEqual(len(table.inventory('paged_attention',collision)[0]),3)
         bad=copy.deepcopy(deployed);bad['points'][0]['runtime_shape']='prefill_model_stale'
         with self.assertRaises(ValueError):table.inventory('paged_attention',bad)
+        capacity=copy.deepcopy(deployed)
+        bound=expected.replace('_maxq17_maxkv35','_qupper20_kvlimit136')
+        capacity['points'][0]['runtime_shape']=bound
+        capacity['points'][1]['runtime_shape']=bound+'_mrope_r64_t11_h11_w10_layout1_scale0.5_rows4096'
+        self.assertEqual(len(table.validate_paged_runtime_aliases(capacity)),2)
+        bad=copy.deepcopy(capacity);bad['points'][0]['runtime_shape']=bound.replace('_kvlimit136','_kvlimit135')
+        with self.assertRaises(ValueError):table.inventory('paged_attention',bad)
+        collision=copy.deepcopy(capacity)
+        collision['points'].append(dict(collision['points'][0],shape=base.replace('_seed1119_','_seed1120_'),config=1))
+        with self.assertRaises(ValueError):table.inventory('paged_attention',collision)
         phase=copy.deepcopy(doc)
         phase['points'][0]['shape']=base.replace('_q3+0+17_','_q1+0+0_')
         recipe=table.point_input('paged_attention',phase,phase['points'][0])

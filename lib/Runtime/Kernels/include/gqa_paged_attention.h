@@ -16,6 +16,11 @@ struct GqaPagedArgs {
   int page_size, columns, kv_heads;
   int page_shift=-1;
   bool adaptive_decode=false;
+  // Runtime phase comes from this invocation's device metadata. A completed
+  // host snapshot may schedule tuning, but never determines which kernel writes.
+  const hip_paged_attention_runtime_info *runtime_info=nullptr;
+  bool runtime_decode=false;
+  bool runtime_adaptive_decode=false;
   int decode_window=0;
   int decode_min_splits=1;
   // Prefill key-range slicing: block group s walks keys [s*keys, (s+1)*keys)
@@ -56,8 +61,11 @@ struct GqaPagedArgs {
     const int page=__builtin_amdgcn_readfirstlane(table[static_cast<size_t>(b)*columns+logical_page]);
     return {((static_cast<size_t>(page)*page_size+row)*kv_heads+h)*d,true};
   }
+  __device__ __forceinline__ bool phase_active() const {
+    return !runtime_info || ((runtime_info->max_queries <= 1) == runtime_decode);
+  }
   __device__ __forceinline__ bool active(int b) const {
-    return *status == 0 && cum[b + 1] > cum[b];
+    return *status == 0 && phase_active() && cum[b + 1] > cum[b];
   }
 #endif
 };

@@ -12,6 +12,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <memory>
 #include <string>
 #include "gqa_paged_attention.h"
 #include "paged_attention_generic.h"
@@ -180,6 +181,49 @@ __global__ void validate_metadata(hip_paged_attention_f16_desc d, int32_t *post,
 __global__ void validate_metadata_checked(hip_paged_attention_f16_desc d, int32_t *post, int32_t *status) {
   if (threadIdx.x || blockIdx.x || *status) return;
   validate_metadata_body(d, post, status);
+}
+
+__device__ __forceinline__ hip_paged_attention_runtime_info runtime_summary(hip_paged_attention_f16_desc d, const int32_t *session_status) {
+  hip_paged_attention_runtime_info info{};
+  info.status = session_status ? *session_status : 0;
+  info.min_kv = INT32_MAX;
+  if (info.status) { return info; }
+  if (d.cum[0] != 0 || d.cum[d.batch] != d.tokens) {
+    info.status = HIP_PAGED_ATTENTION_BAD_CUM; return info;
+  }
+  for (int b = 0; b < d.batch; ++b) {
+    const int begin = d.cum[b], end = d.cum[b + 1], past = d.past_seqlens[b];
+    if (begin < 0 || end < begin || end > d.tokens) {
+      info.status = HIP_PAGED_ATTENTION_BAD_CUM; break;
+    }
+    if (past < 0) { info.status = HIP_PAGED_ATTENTION_BAD_PAST; break; }
+    const int queries = end - begin;
+    if (past > INT32_MAX - queries) {
+      info.status = HIP_PAGED_ATTENTION_POST_OVERFLOW; break;
+    }
+    info.max_queries = max(info.max_queries, queries);
+    if (queries) {
+      info.max_kv = max(info.max_kv, past + queries);
+      info.min_kv = min(info.min_kv, past + queries);
+    }
+  }
+  return info;
+}
+
+__global__ void validate_runtime_metadata(hip_paged_attention_f16_desc d,
+    int32_t *post, int32_t *status, hip_paged_attention_runtime_info *info,
+    bool sticky, hip_paged_attention_runtime_info *snapshot) {
+  if (threadIdx.x || blockIdx.x) return;
+  *info=runtime_summary(d,sticky?status:nullptr);
+  if(info->status) *status=info->status;
+  else {
+    d.phase=info->max_queries<=1 ? HIP_PAGED_ATTENTION_DECODE : HIP_PAGED_ATTENTION_PREFILL;
+    if(d.phase==HIP_PAGED_ATTENTION_PREFILL && d.head_dim==256 && d.local_window_size>0)
+      *status=HIP_PAGED_ATTENTION_UNSUPPORTED;
+    else validate_metadata_body(d,post,status);
+  }
+  info->status=*status;
+  if(snapshot)*snapshot=*info;
 }
 
 __global__ void rotate_append(hip_paged_attention_f16_desc d, GqaPagedArgs pg, __half *q_rotated) {
@@ -392,13 +436,19 @@ extern "C" HIP_KERNEL_API int hip_paged_attention_copy_cache_checked(
 
 static int configured_impl(void *stream_ptr,
     const hip_paged_attention_f16_desc *desc, void *workspace, size_t workspace_bytes, const GqaPagedConfig *config, size_t config_size, int32_t *session_status,
-    const void *key_cache_source = nullptr, const void *value_cache_source = nullptr) {
+    const void *key_cache_source = nullptr, const void *value_cache_source = nullptr,
+    hip_paged_attention_runtime_info *runtime_info = nullptr,
+    const GqaPagedConfig *other_config = nullptr,
+    hip_paged_attention_runtime_info *snapshot = nullptr,
+    bool adaptive_decode = false, bool other_adaptive_decode = false) {
   if (!desc) return HIP_PAGED_ATTENTION_INVALID_ARGUMENT;
-  Layout l; int rc=layout(*desc,l); if(rc) return rc;
+  auto sizing=*desc;
+  if(runtime_info && sizing.head_dim==256 && sizing.local_window_size>0) sizing.local_window_size=-1;
+  Layout l; int rc=layout(sizing,l); if(rc) return rc;
   if(config && config_size!=sizeof(GqaPagedConfig)) return HIP_PAGED_ATTENTION_INVALID_ARGUMENT;
   const bool fast=gqa_paged_fast_geometry(*desc);
   const GqaPagedConfig selected=config ? *config : fast ? gqa_paged_default(*desc) : GqaPagedConfig{};
-  if(fast ? !gqa_paged_config_valid(*desc,selected) :
+  if(fast ? !gqa_paged_config_valid(sizing,selected) :
      (selected.splits||selected.bkv||selected.hb||selected.qw||selected.mt||selected.nd))
     return HIP_PAGED_ATTENTION_UNSUPPORTED;
   last_config=selected;last_config_valid=true;
@@ -409,10 +459,12 @@ static int configured_impl(void *stream_ptr,
   auto *post=reinterpret_cast<int32_t*>(base+l.post);
   auto *status=session_status ? session_status : reinterpret_cast<int32_t*>(base);
   auto *q_rotated=reinterpret_cast<__half*>(base+l.query);
-  const GqaPagedArgs pg={desc->block_table,desc->cum,desc->past_seqlens,post,status,
+  GqaPagedArgs pg={desc->block_table,desc->cum,desc->past_seqlens,post,status,
                         desc->page_size,desc->table_columns,desc->kv_num_heads,gqa_paged_page_shift(desc->page_size)};
   (void)hipGetLastError();
-  if (session_status) validate_metadata_checked<<<1,1,0,stream>>>(*desc,post,status);
+  pg.runtime_info=runtime_info; pg.runtime_adaptive_decode=adaptive_decode;
+  if (runtime_info) validate_runtime_metadata<<<1,1,0,stream>>>(*desc,post,status,runtime_info,session_status!=nullptr,snapshot);
+  else if (session_status) validate_metadata_checked<<<1,1,0,stream>>>(*desc,post,status);
   else validate_metadata<<<1,1,0,stream>>>(*desc,post,status);
   if (hipGetLastError()!=hipSuccess) return HIP_PAGED_ATTENTION_HIP_ERROR;
   if (key_cache_source) {
@@ -427,6 +479,12 @@ static int configured_impl(void *stream_ptr,
   if (hipGetLastError()!=hipSuccess) return HIP_PAGED_ATTENTION_HIP_ERROR;
   rc=gqa_paged_attention_f16_launch(stream_ptr,*desc,desc->do_rotary ? q_rotated : desc->q,
                                   reinterpret_cast<float*>(base+l.partial),pg,selected);
+  if(!rc && other_config) {
+    auto other=*desc; other.phase=desc->phase==HIP_PAGED_ATTENTION_DECODE?HIP_PAGED_ATTENTION_PREFILL:HIP_PAGED_ATTENTION_DECODE;
+    auto other_pg=pg;other_pg.runtime_adaptive_decode=other_adaptive_decode;
+    rc=gqa_paged_attention_f16_launch(stream_ptr,other,desc->do_rotary?q_rotated:desc->q,
+        reinterpret_cast<float*>(base+l.partial),other_pg,*other_config);
+  }
   return rc ? HIP_PAGED_ATTENTION_HIP_ERROR : HIP_PAGED_ATTENTION_SUCCESS;
 }
 
@@ -494,14 +552,20 @@ static int mrope_configured_impl(
     void *stream_ptr, const hip_paged_attention_mrope_f16_desc *desc,
     void *workspace, size_t workspace_bytes, const GqaPagedConfig *config,
     size_t config_size, int32_t *session_status,
-    const void *key_cache_source = nullptr, const void *value_cache_source = nullptr) {
+    const void *key_cache_source = nullptr, const void *value_cache_source = nullptr,
+    hip_paged_attention_runtime_info *runtime_info = nullptr,
+    const GqaPagedConfig *other_config = nullptr,
+    hip_paged_attention_runtime_info *snapshot = nullptr,
+    bool adaptive_decode = false, bool other_adaptive_decode = false) {
   if (!desc) return HIP_PAGED_ATTENTION_INVALID_ARGUMENT;
   Layout l;
-  int rc = mrope_layout(*desc, l);
+  auto sizing=*desc;
+  if(runtime_info && sizing.page.head_dim==256 && sizing.page.local_window_size>0) sizing.page.local_window_size=-1;
+  int rc = mrope_layout(sizing, l);
   if (rc) return rc;
   if (config && config_size != sizeof(GqaPagedConfig)) return HIP_PAGED_ATTENTION_INVALID_ARGUMENT;
   const auto selected = config ? *config : gqa_paged_default(desc->page);
-  if (!gqa_paged_config_valid(desc->page, selected)) return HIP_PAGED_ATTENTION_UNSUPPORTED;
+  if (!gqa_paged_config_valid(sizing.page, selected)) return HIP_PAGED_ATTENTION_UNSUPPORTED;
   last_config = selected; last_config_valid = true;
   if (!desc->page.tokens) return HIP_PAGED_ATTENTION_SUCCESS;
   rc = mrope_storage(*desc, l, workspace, workspace_bytes);
@@ -511,10 +575,12 @@ static int mrope_configured_impl(
   const auto &p = desc->page;
   auto *status = session_status ? session_status : reinterpret_cast<int32_t *>(base);
   auto *post = reinterpret_cast<int32_t *>(base + l.post);
-  const GqaPagedArgs pg = {p.block_table, p.cum, p.past_seqlens, post, status,
+  GqaPagedArgs pg = {p.block_table, p.cum, p.past_seqlens, post, status,
       p.page_size, p.table_columns, p.kv_num_heads, gqa_paged_page_shift(p.page_size)};
   (void)hipGetLastError();
-  if (session_status) validate_metadata_checked<<<1, 1, 0, stream>>>(p, post, status);
+  pg.runtime_info=runtime_info; pg.runtime_adaptive_decode=adaptive_decode;
+  if (runtime_info) validate_runtime_metadata<<<1,1,0,stream>>>(p,post,status,runtime_info,session_status!=nullptr,snapshot);
+  else if (session_status) validate_metadata_checked<<<1, 1, 0, stream>>>(p, post, status);
   else validate_metadata<<<1, 1, 0, stream>>>(p, post, status);
   if (hipGetLastError() != hipSuccess) return HIP_PAGED_ATTENTION_HIP_ERROR;
   if (key_cache_source) {
@@ -532,6 +598,11 @@ static int mrope_configured_impl(
   if (hipGetLastError() != hipSuccess) return HIP_PAGED_ATTENTION_HIP_ERROR;
   rc = gqa_paged_attention_f16_launch(stream_ptr, p, query,
       reinterpret_cast<float *>(base + l.partial), pg, selected);
+  if(!rc && other_config) {
+    auto other=p; other.phase=p.phase==HIP_PAGED_ATTENTION_DECODE?HIP_PAGED_ATTENTION_PREFILL:HIP_PAGED_ATTENTION_DECODE;
+    auto other_pg=pg;other_pg.runtime_adaptive_decode=other_adaptive_decode;
+    rc=gqa_paged_attention_f16_launch(stream_ptr,other,query,reinterpret_cast<float*>(base+l.partial),other_pg,*other_config);
+  }
   return rc ? HIP_PAGED_ATTENTION_HIP_ERROR : HIP_PAGED_ATTENTION_SUCCESS;
 }
 
@@ -612,32 +683,11 @@ int runtime_layout(hip_paged_attention_f16_desc d, RuntimeLayout &r,
 }
 
 __global__ void collect_runtime_info(hip_paged_attention_f16_desc d,
-    const int32_t *session_status, hip_paged_attention_runtime_info *out) {
+    const int32_t *session_status, hip_paged_attention_runtime_info *out,
+    hip_paged_attention_runtime_info *snapshot=nullptr) {
   if (threadIdx.x || blockIdx.x) return;
-  hip_paged_attention_runtime_info info{};
-  info.status = session_status ? *session_status : 0;
-  info.min_kv = INT32_MAX;
-  if (info.status) { *out = info; return; }
-  if (d.cum[0] != 0 || d.cum[d.batch] != d.tokens) {
-    info.status = HIP_PAGED_ATTENTION_BAD_CUM; *out = info; return;
-  }
-  for (int b = 0; b < d.batch; ++b) {
-    const int begin = d.cum[b], end = d.cum[b + 1], past = d.past_seqlens[b];
-    if (begin < 0 || end < begin || end > d.tokens) {
-      info.status = HIP_PAGED_ATTENTION_BAD_CUM; break;
-    }
-    if (past < 0) { info.status = HIP_PAGED_ATTENTION_BAD_PAST; break; }
-    const int queries = end - begin;
-    if (past > INT32_MAX - queries) {
-      info.status = HIP_PAGED_ATTENTION_POST_OVERFLOW; break;
-    }
-    info.max_queries = max(info.max_queries, queries);
-    if (queries) {
-      info.max_kv = max(info.max_kv, past + queries);
-      info.min_kv = min(info.min_kv, past + queries);
-    }
-  }
-  *out = info;
+  const auto info=runtime_summary(d,session_status);
+  *out=info;if(snapshot)*snapshot=info;
 }
 
 __global__ void latch_status(int32_t *status, int code) {
@@ -656,19 +706,43 @@ int stage_runtime_metadata(hipStream_t stream, const int32_t *input, size_t byte
   return 0;
 }
 
-// Configurations are scalar values, never cached request data or GPU pointers.
-// Include the device, mode and the full dynamic runtime key, and bound storage.
-thread_local std::map<std::string, hipdnn_ep::PagedAttentionResult> runtime_configs;
-// Online winners per power-of-two max_kv class (pagedRuntimeTuningKey). An
-// exact key that is new or was evicted reuses its class winner instead of
-// tuning again; the bounded class set grows only logarithmically with length.
-thread_local std::map<std::string, hipdnn_ep::PagedAttentionResult> runtime_tuned;
-// Single-request steady state: the last online selection per descriptor with
-// its max_kv class, keyed without max_kv. Only a performance hint; see the
-// asynchronous path in runtime_impl.
-struct RuntimeHint { int kv_class; GqaPagedConfig config; std::string key, source; };
-thread_local std::map<std::string, RuntimeHint> runtime_hints;
-constexpr size_t kRuntimeConfigCapacity = 256;
+// Stream-scoped scalar configuration families, with an independently owned
+// completion snapshot. No request/workspace/cache pointers are retained.
+struct RuntimeConfig : hipdnn_ep::PagedAttentionResult {
+  bool adaptive_decode=false;
+  RuntimeConfig()=default;
+  RuntimeConfig(const hipdnn_ep::PagedAttentionResult &value) : hipdnn_ep::PagedAttentionResult(value) {}
+};
+struct RuntimeSelection {
+  hip_paged_attention_runtime_info *host=nullptr,*device=nullptr;
+  hipEvent_t event=nullptr;
+  bool pending=false, observed=false;
+  hip_paged_attention_runtime_info completed{};
+  std::map<std::string,RuntimeConfig> classes;
+  std::string key,source;
+  ~RuntimeSelection() {
+    if(pending && event) (void)hipEventSynchronize(event);
+    if(event) (void)hipEventDestroy(event);
+    if(host) (void)hipHostFree(host);
+  }
+  int init() {
+    if(hipHostMalloc(&host,sizeof(*host),hipHostMallocMapped)!=hipSuccess ||
+       hipHostGetDevicePointer(reinterpret_cast<void**>(&device),host,0)!=hipSuccess ||
+       hipEventCreateWithFlags(&event,hipEventDisableTiming)!=hipSuccess)
+      return HIP_PAGED_ATTENTION_HIP_ERROR;
+    return 0;
+  }
+  int poll() {
+    if(!pending)return 0;
+    const auto rc=hipEventQuery(event);
+    if(rc==hipErrorNotReady)return 0;
+    if(rc!=hipSuccess)return HIP_PAGED_ATTENTION_HIP_ERROR;
+    completed=*host; observed=true; pending=false;
+    return 0;
+  }
+};
+thread_local std::map<std::string,std::unique_ptr<RuntimeSelection>> runtime_selections;
+constexpr size_t kRuntimeConfigCapacity=256;
 thread_local const char *runtime_last_key = nullptr;
 thread_local const char *runtime_last_source = nullptr;
 }
@@ -755,189 +829,156 @@ static int runtime_impl(
         reinterpret_cast<int32_t *>(base + runtime.table), &d.block_table);
     if (rc) return rc;
   }
-  hip_paged_attention_runtime_info local_info{};
-  const bool mapped = host_info != nullptr;
-  if (!mapped) {
-    host_info = &local_info;
-    device_info = reinterpret_cast<hip_paged_attention_runtime_info *>(base + runtime.info);
+  // The supplied mapped RuntimeState slots are retained by the ABI but are
+  // never read as live GPU hints. Device phase control uses workspace storage;
+  // host tuning snapshots use an event-owned allocation with no later writer.
+  auto *current=reinterpret_cast<hip_paged_attention_runtime_info*>(base+runtime.info);
+  const char *mode=std::getenv("HIPDNN_PAGED_ATTENTION_AUTOTUNE_MODE");
+  const bool online=mode && std::strcmp(mode,"online")==0;
+  if(mode && *mode && !online && std::strcmp(mode,"lookup") && std::strcmp(mode,"auto"))
+    return HIP_PAGED_ATTENTION_INVALID_ARGUMENT;
+  int device=0;
+  if(hipGetDevice(&device)!=hipSuccess)return HIP_PAGED_ATTENTION_HIP_ERROR;
+  const bool ambiguous=d.tokens>1 && d.tokens<=d.batch;
+  d.phase=d.tokens==1 ? HIP_PAGED_ATTENTION_DECODE : HIP_PAGED_ATTENTION_PREFILL;
+  fused.page=d;
+  char capacity_key[768];
+  if(!hipdnn_ep::pagedRuntimeCapacityKey(capacity_key,sizeof(capacity_key),d,
+      mrope_input?&fused:nullptr,online))return HIP_PAGED_ATTENTION_INVALID_ARGUMENT;
+  // The dispatch identity contains bounds, never current request maxima.
+  const std::string private_key=std::to_string(device)+":"+std::to_string(reinterpret_cast<uintptr_t>(stream))+":"+capacity_key;
+  auto entry=runtime_selections.find(private_key);
+  if(entry==runtime_selections.end()) {
+    if(runtime_selections.size()>=kRuntimeConfigCapacity)runtime_selections.erase(runtime_selections.begin());
+    auto value=std::make_unique<RuntimeSelection>();
+    rc=value->init();if(rc)return rc;
+    value->key=capacity_key;
+    entry=runtime_selections.emplace(private_key,std::move(value)).first;
   }
-  // For one request whose logical table capacity equals T, every valid
-  // invocation has q=T and past=0. Derive geometry from that invariant; the
-  // ordinary device validator still checks every invocation before all writes.
-  // Other layouts continue to read fresh request values on device each call.
-  const bool fixed_context = d.batch == 1 && int64_t(d.table_columns) * d.page_size == d.tokens;
-  auto launch = [&](const GqaPagedConfig &config) {
+  auto &state=*entry->second;
+  rc=state.poll();if(rc)return rc;
+  auto class_key=[&](const hip_paged_attention_runtime_info &info) {
+    return std::string(info.max_queries<=1?"decode:":"prefill:")+std::to_string(hipdnn_ep::pagedRuntimeKvClass(info.max_kv))+":q"+std::to_string(info.max_queries);
+  };
+  const std::string observed=state.observed?class_key(state.completed):"";
+  auto cached=state.classes.find(observed);
+  const bool warm=state.observed && cached!=state.classes.end();
+  // Do not overwrite an in-flight snapshot. Query->copy->enqueue->record is
+  // single-thread/stream ordered; event completion grants the sole host read.
+  const bool snapshot=!state.pending;
+  auto launch=[&](const GqaPagedConfig &config,const GqaPagedConfig *other=nullptr,bool adaptive=false,bool other_adaptive=false) {
+    fused.page=d;
     return mrope_input
-        ? mrope_configured_impl(stream_ptr, &fused, workspace, runtime.native_bytes,
-                                 &config, sizeof(config), session_status, key_cache_source, value_cache_source)
-        : configured_impl(stream_ptr, &d, workspace, runtime.native_bytes,
-                            &config, sizeof(config), session_status, key_cache_source, value_cache_source);
+      ? mrope_configured_impl(stream_ptr,&fused,workspace,runtime.native_bytes,&config,sizeof(config),session_status,
+          key_cache_source,value_cache_source,current,other,warm&&snapshot?state.device:nullptr,adaptive,other_adaptive)
+      : configured_impl(stream_ptr,&d,workspace,runtime.native_bytes,&config,sizeof(config),session_status,
+          key_cache_source,value_cache_source,current,other,warm&&snapshot?state.device:nullptr,adaptive,other_adaptive);
   };
-  const char *mode = std::getenv("HIPDNN_PAGED_ATTENTION_AUTOTUNE_MODE");
-  const bool online = mode && std::strcmp(mode, "online") == 0;
-  if (mode && *mode && !online && std::strcmp(mode, "lookup") && std::strcmp(mode, "auto"))
-    return HIP_PAGED_ATTENTION_INVALID_ARGUMENT;
-  int device = 0;
-  if (hipGetDevice(&device) != hipSuccess) return HIP_PAGED_ATTENTION_HIP_ERROR;
-  // One request: the device validator requires cum = {0, tokens}, so the
-  // phase and query maximum follow from tokens and only the max_kv class is
-  // unknown on the host. The mapped summary still holds an earlier call's
-  // max_kv. When its class equals this descriptor's last online selection,
-  // launch that selection without waiting for a readback. Every legal
-  // configuration is correct for every valid length; a stale class costs
-  // performance only and is replaced on the next call that observes it. The
-  // device validator and sticky status guard each invocation as before, and
-  // this call's summary is still written for the next one. Exact LUT tables,
-  // errors, unmapped summaries and new or changed classes synchronize below.
-  std::string hint_key;
-  if (!fixed_context && mapped && session_status && d.batch == 1) {
-    hip_paged_attention_f16_desc hinted = d;
-    hinted.phase = d.tokens <= 1 ? HIP_PAGED_ATTENTION_DECODE : HIP_PAGED_ATTENTION_PREFILL;
-    hip_paged_attention_mrope_f16_desc hinted_fused = fused;
-    hinted_fused.page = hinted;
-    const hip_paged_attention_runtime_info expected{0, d.tokens, 0, 0};
-    char hint_buffer[768];
-    if (!hipdnn_ep::detail::pagedFormatKey(hint_buffer, sizeof(hint_buffer), hinted, expected,
-                                           mrope_input ? &hinted_fused : nullptr, online, "kvhint", 0))
-      return HIP_PAGED_ATTENTION_INVALID_ARGUMENT;
-    hint_key = std::to_string(device) + ":" + hint_buffer;
-    const auto hint = runtime_hints.find(hint_key);
-    if (hint != runtime_hints.end()) {
-      const int observed_status = __atomic_load_n(&host_info->status, __ATOMIC_ACQUIRE);
-      const int observed_kv = __atomic_load_n(&host_info->max_kv, __ATOMIC_ACQUIRE);
-      if (!observed_status && observed_kv > 0 &&
-          hipdnn_ep::pagedRuntimeKvClass(observed_kv) == hint->second.kv_class &&
-          (mrope_input || gqa_paged_fast_geometry(hinted)) &&
-          gqa_paged_config_valid(hinted, hint->second.config)) {
-        collect_runtime_info<<<1, 1, 0, stream>>>(d, session_status, device_info);
-        if (hipGetLastError() != hipSuccess) return HIP_PAGED_ATTENTION_HIP_ERROR;
-        d = hinted;
-        fused.page = d;
-        runtime_last_key = hint->second.key.c_str();
-        runtime_last_source = hint->second.source.c_str();
-        return launch(hint->second.config);
-      }
+  if(warm) {
+    // Completed snapshots select a performance family only. The current GPU
+    // summary selects writes, even after abrupt lengths or ragged phase changes.
+    d.phase=ambiguous?(state.completed.max_queries<=1?HIP_PAGED_ATTENTION_DECODE:HIP_PAGED_ATTENTION_PREFILL):d.phase;
+    auto sizing=d;
+    if(sizing.head_dim==256 && sizing.local_window_size>0)sizing.local_window_size=-1;
+    const bool fast=gqa_paged_fast_geometry(sizing);
+    GqaPagedConfig config=cached->second.config;
+    if(!fast)config={};
+    else if(!gqa_paged_config_valid(sizing,config))config=gqa_paged_default(sizing);
+    GqaPagedConfig other{};bool other_adaptive=false;
+    if(ambiguous && fast) {
+      auto other_desc=sizing;other_desc.phase=d.phase==HIP_PAGED_ATTENTION_DECODE?HIP_PAGED_ATTENTION_PREFILL:HIP_PAGED_ATTENTION_DECODE;
+      other=gqa_paged_default(other_desc);
+      const std::string prefix=other_desc.phase==HIP_PAGED_ATTENTION_DECODE?"decode:":"prefill:";
+      const auto found=state.classes.find(prefix+std::to_string(hipdnn_ep::pagedRuntimeKvClass(state.completed.max_kv))+":q"+std::to_string(other_desc.phase==HIP_PAGED_ATTENTION_DECODE?1:d.tokens));
+      if(found!=state.classes.end() && gqa_paged_config_valid(other_desc,found->second.config)){other=found->second.config;other_adaptive=found->second.adaptive_decode;}
     }
+    runtime_last_key=state.key.c_str();runtime_last_source=cached->second.source.c_str();
+    rc=launch(config,ambiguous&&fast?&other:nullptr,cached->second.adaptive_decode,other_adaptive);
+    if(rc) { (void)hipStreamSynchronize(stream);return rc; }
+    // The validator publishes the current summary; completion grants its
+    // sole host reader before the next GPU writer can reuse this slot.
+    if(snapshot) {
+      if(hipEventRecord(state.event,stream)!=hipSuccess) {
+        (void)hipStreamSynchronize(stream);return HIP_PAGED_ATTENTION_HIP_ERROR;
+      }
+      state.pending=true;
+    }
+    return 0;
   }
-  // Record a synchronized online selection as the descriptor's hint.
-  auto remember = [&](const hipdnn_ep::PagedAttentionResult &result) {
-    if (hint_key.empty()) return;
-    const std::string &source = result.source;
-    const bool table_free = source.rfind("online", 0) == 0 ||
-        (source.rfind("fallback:", 0) == 0 && source.rfind("fallback:compatible", 0) != 0 &&
-         source.rfind("fallback:invalid-config", 0) != 0);
-    if (!table_free) return;
-    char class_buffer[768];
-    if (!hipdnn_ep::pagedRuntimeTuningKey(class_buffer, sizeof(class_buffer), d, *host_info,
-                                          mrope_input ? &fused : nullptr, online))
-      return;
-    if (runtime_hints.size() >= kRuntimeConfigCapacity && !runtime_hints.count(hint_key))
-      runtime_hints.erase(runtime_hints.begin());
-    runtime_hints[hint_key] = RuntimeHint{hipdnn_ep::pagedRuntimeKvClass(host_info->max_kv), result.config,
-        class_buffer, source.substr(0, source.find("->")) + "->autotune:runtime-class-async"};
-  };
-  if (fixed_context) {
-    *host_info = hip_paged_attention_runtime_info{0, d.tokens, d.tokens, d.tokens};
-  } else {
-    collect_runtime_info<<<1, 1, 0, stream>>>(d, session_status, device_info);
-    if (hipGetLastError() != hipSuccess ||
-        (!mapped && hipMemcpyAsync(host_info, device_info, sizeof(*host_info),
-                                  hipMemcpyDeviceToHost, stream) != hipSuccess) ||
-        hipStreamSynchronize(stream) != hipSuccess)
-      return HIP_PAGED_ATTENTION_HIP_ERROR;
-    if (host_info->status) return host_info->status;
+  collect_runtime_info<<<1,1,0,stream>>>(d,session_status,current,snapshot?state.device:nullptr);
+  if(hipGetLastError()!=hipSuccess)return HIP_PAGED_ATTENTION_HIP_ERROR;
+  if(snapshot) {
+    if(hipEventRecord(state.event,stream)!=hipSuccess) {
+      (void)hipStreamSynchronize(stream);return HIP_PAGED_ATTENTION_HIP_ERROR;
+    }
+    state.pending=true;
   }
-  d.phase = host_info->max_queries <= 1 ? HIP_PAGED_ATTENTION_DECODE : HIP_PAGED_ATTENTION_PREFILL;
+  // First preparation or a newly observed length class may synchronize. This
+  // is distinct from steady calls; previously measured classes are reused.
+  hip_paged_attention_runtime_info info{};
+  if(hipMemcpyAsync(&info,current,sizeof(info),hipMemcpyDeviceToHost,stream)!=hipSuccess ||
+      hipStreamSynchronize(stream)!=hipSuccess)return HIP_PAGED_ATTENTION_HIP_ERROR;
+  rc=state.poll();if(rc)return rc;
+  if(info.status)return info.status;
+  d.phase=info.max_queries<=1?HIP_PAGED_ATTENTION_DECODE:HIP_PAGED_ATTENTION_PREFILL;
+  fused.page=d;
   Layout native;
-  fused.page = d;
-  rc = mrope_input ? mrope_layout(fused, native) : layout(d, native);
-  if (rc) return rc;
-
-  char key_buffer[768];
-  if (!hipdnn_ep::pagedRuntimeKey(key_buffer, sizeof(key_buffer), d, *host_info,
-                                 mrope_input ? &fused : nullptr, online))
+  rc=mrope_input?mrope_layout(fused,native):layout(d,native);if(rc)return rc;
+  char exact_key[768];
+  if(!hipdnn_ep::pagedRuntimeKey(exact_key,sizeof(exact_key),d,info,mrope_input?&fused:nullptr,online))
     return HIP_PAGED_ATTENTION_INVALID_ARGUMENT;
-  const std::string key(key_buffer), cache_key = std::to_string(device) + ":" + key;
-  if (!mrope_input && !gqa_paged_fast_geometry(d)) {
-    auto generic = hipdnn_ep::detail::pagedRuntimeCacheEntry<kRuntimeConfigCapacity>(
-        runtime_configs, cache_key,
-        hipdnn_ep::PagedAttentionResult{GqaPagedConfig{}, "fallback:main-generic"});
-    runtime_last_key=generic->first.c_str()+cache_key.size()-key.size();
-    runtime_last_source=generic->second.source.c_str();
-    return launch(generic->second.config);
+  const auto identity=class_key(info);
+  auto previous=state.classes.find(identity);
+  if(previous!=state.classes.end()) {
+    // Reuse the immutable class record without growing diagnostic strings
+    // after errors or a completed-snapshot class change.
+    state.source=previous->second.source;
+    runtime_last_key=state.key.c_str();runtime_last_source=state.source.c_str();
+    return launch(previous->second.config,nullptr,previous->second.adaptive_decode);
   }
-  auto cached = runtime_configs.find(cache_key);
   hipdnn_ep::PagedAttentionResult selected;
-  if (cached != runtime_configs.end() && gqa_paged_config_valid(d, cached->second.config)) {
-    runtime_last_key = cached->first.c_str() + cache_key.size() - key.size();
-    runtime_last_source = cached->second.source.c_str();
-    // Only the scalar config is needed on a hit. Do not copy or concatenate
-    // diagnostic source strings in every steady-state model invocation.
-    remember(cached->second);
-    return launch(cached->second.config);
-  } else {
-    selected = online ? hipdnn_ep::PagedAttentionResult{gqa_paged_default(d), "online"}
-                      : hipdnn_ep::resolvePagedAttention(d, key);
-    std::string tuning_key;
-    bool class_reuse = false;
-    if (selected.source.rfind("lookup:", 0) != 0) {
-      char class_buffer[768];
-      if (!hipdnn_ep::pagedRuntimeTuningKey(class_buffer, sizeof(class_buffer), d, *host_info,
-                                            mrope_input ? &fused : nullptr, online))
-        return HIP_PAGED_ATTENTION_INVALID_ARGUMENT;
-      tuning_key = std::to_string(device) + ":" + class_buffer;
-      const auto tuned = runtime_tuned.find(tuning_key);
-      if (tuned != runtime_tuned.end() && gqa_paged_config_valid(d, tuned->second.config)) {
-        // Same descriptor class already tuned on this device and thread.
-        selected.config = tuned->second.config;
-        selected.source += "->autotune:runtime-class";
-        class_reuse = true;
-      }
+  if(!mrope_input && !gqa_paged_fast_geometry(d)) selected={{},"fallback:main-generic"};
+  else {
+    // Capacity aliases are explicitly different from legacy actual-length keys.
+    char family_key[768];
+    if(!hipdnn_ep::pagedRuntimeCapacityKey(family_key,sizeof(family_key),d,
+        mrope_input?&fused:nullptr,online))return HIP_PAGED_ATTENTION_INVALID_ARGUMENT;
+    selected=online?hipdnn_ep::PagedAttentionResult{gqa_paged_default(d),"online"}:hipdnn_ep::resolvePagedAttention(d,family_key);
+    if(!online && selected.source.rfind("lookup:",0)!=0)selected=hipdnn_ep::resolvePagedAttention(d,exact_key);
+    if(selected.source.rfind("lookup:",0)!=0) {
+      selected.config=gqa_paged_default(d);
+      rc=launch(selected.config);if(rc)return rc;
+      auto *status=session_status?session_status:reinterpret_cast<int32_t*>(base);
+      int32_t code=0;
+      if(hipMemcpyAsync(&code,status,sizeof(code),hipMemcpyDeviceToHost,stream)!=hipSuccess ||
+          hipStreamSynchronize(stream)!=hipSuccess)return HIP_PAGED_ATTENTION_HIP_ERROR;
+      if(code)return code;
+      GqaPagedArgs pg={d.block_table,d.cum,d.past_seqlens,reinterpret_cast<int32_t*>(base+native.post),status,
+          d.page_size,d.table_columns,d.kv_num_heads,gqa_paged_page_shift(d.page_size)};
+      pg.runtime_adaptive_decode=true;
+      rc=gqa_paged_attention_f16_tune(stream_ptr,d,mrope_input?base+native.query:d.q,
+          reinterpret_cast<float*>(base+native.partial),pg,&selected.config);
+      if(rc)return rc;
+      selected.source+="->autotune:runtime-prepare";
+      if(state.classes.size()>=kRuntimeConfigCapacity && !state.classes.count(identity))state.classes.erase(state.classes.begin());
+      state.classes[identity]=selected;
+      state.classes[identity].adaptive_decode=d.phase==HIP_PAGED_ATTENTION_DECODE;
+      if(state.classes[identity].adaptive_decode)state.classes[identity].source+="->gpu-adaptive-cap";
+      state.classes[identity].source+="->runtime-capacity-steady";
+      state.source=selected.source;runtime_last_key=state.key.c_str();runtime_last_source=state.source.c_str();
+      last_config=selected.config;last_config_valid=true;
+      rc=gqa_paged_attention_f16_launch(stream_ptr,d,mrope_input?base+native.query:d.q,
+          reinterpret_cast<float*>(base+native.partial),pg,selected.config);
+      return rc?HIP_PAGED_ATTENTION_HIP_ERROR:0;
     }
-    if (selected.source.rfind("lookup:", 0) != 0 && !class_reuse) {
-      // Qualify the append with the same sticky device guard, including on
-      // the fixed-context path that needs no metadata readback. Tune only the
-      // existing shared attention launches; never append a second time.
-      selected.config = gqa_paged_default(d);
-      rc = launch(selected.config);
-      if (rc) return rc;
-      auto *status_pointer = session_status ? session_status : reinterpret_cast<int32_t *>(base);
-      int32_t status = 0;
-      if (hipMemcpyAsync(&status, status_pointer, sizeof(status), hipMemcpyDeviceToHost, stream) != hipSuccess ||
-          hipStreamSynchronize(stream) != hipSuccess) return HIP_PAGED_ATTENTION_HIP_ERROR;
-      if (status) return status;
-      const GqaPagedArgs pg = {d.block_table, d.cum, d.past_seqlens,
-          reinterpret_cast<int32_t *>(base + native.post), status_pointer,
-          d.page_size, d.table_columns, d.kv_num_heads, gqa_paged_page_shift(d.page_size)};
-      rc = gqa_paged_attention_f16_tune(stream_ptr, d,
-          mrope_input ? base + native.query : d.q,
-          reinterpret_cast<float *>(base + native.partial), pg, &selected.config);
-      if (rc) return rc;
-      selected.source += "->autotune:runtime-prepare";
-      if (runtime_tuned.size() >= kRuntimeConfigCapacity) runtime_tuned.erase(runtime_tuned.begin());
-      runtime_tuned[tuning_key] = selected;
-      if (runtime_configs.size() >= kRuntimeConfigCapacity) runtime_configs.erase(runtime_configs.begin());
-      runtime_configs[cache_key] = selected;
-      runtime_last_key = runtime_configs.find(cache_key)->first.c_str() + cache_key.size() - key.size();
-      runtime_last_source = runtime_configs.find(cache_key)->second.source.c_str();
-      last_config = selected.config; last_config_valid = true;
-      remember(selected);
-      // Finish cold preparation with the selected attention geometry. Append
-      // and MRoPE were already completed once before tuning.
-      rc = gqa_paged_attention_f16_launch(stream_ptr, d,
-          mrope_input ? base + native.query : d.q,
-          reinterpret_cast<float *>(base + native.partial), pg, selected.config);
-      return rc ? HIP_PAGED_ATTENTION_HIP_ERROR : 0;
-    }
-    if (runtime_configs.size() >= kRuntimeConfigCapacity) runtime_configs.erase(runtime_configs.begin());
-    runtime_configs[cache_key] = selected;
-      runtime_last_key = runtime_configs.find(cache_key)->first.c_str() + cache_key.size() - key.size();
-      runtime_last_source = runtime_configs.find(cache_key)->second.source.c_str();
-    remember(selected);
   }
-  // The graph status is the device guard itself: no per-op status readback or
-  // end-of-op synchronization is necessary. Inference completion consumes it.
+  if(state.classes.size()>=kRuntimeConfigCapacity && !state.classes.count(identity))state.classes.erase(state.classes.begin());
+  state.classes[identity]=selected;
+  state.classes[identity].adaptive_decode=false;
+  state.classes[identity].source+="->runtime-capacity-steady";
+  state.source=selected.source;runtime_last_key=state.key.c_str();runtime_last_source=state.source.c_str();
   return launch(selected.config);
+
 }
 
 extern "C" HIP_KERNEL_API int hip_paged_attention_f16_runtime(

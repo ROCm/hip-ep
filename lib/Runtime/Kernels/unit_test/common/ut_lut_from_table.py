@@ -40,12 +40,22 @@ def paged_runtime_key(shape):
     return key
 
 
+
+def paged_runtime_capacity_key(shape):
+    """Explicit host-bound alias; never silently replace legacy exact keys."""
+    d=paged_shape(shape)
+    exact=paged_runtime_key(shape)
+    maxima=(f"_maxq{max(d['q'])}_maxkv{max(p+q for p,q in zip(d['past'],d['q'])if q)}")
+    bounds=f"_qupper{sum(d['q'])}_kvlimit{min(d['M']*d['S'],(1<<31)-1)}"
+    return exact.replace(maxima,bounds,1)
+
+
 def validate_paged_runtime_aliases(doc):
     aliases={}
     for point in doc['points']:
         alias=point.get('runtime_shape')
         if not alias:continue
-        if doc['schema_version']!=2 or alias!=paged_runtime_key(point['shape']):
+        if doc['schema_version']!=2 or alias not in (paged_runtime_key(point['shape']),paged_runtime_capacity_key(point['shape'])):
             raise ValueError('invalid Page runtime alias or stale key')
         config=native_config('paged_attention',doc,point)
         if alias in aliases and aliases[alias]!=config:

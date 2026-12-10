@@ -229,17 +229,49 @@ the owning shared timer, five groups and operand rotation are unchanged.
 Use native coverage tiers for the full native contract. Runtime execution with
 rank rows, config pins or the original-Flash comparison is rejected.
 
-Without a matching table entry the wrapper tunes online once per descriptor
-class: every field of the exact runtime key except `max_kv`, which is replaced
-by its power-of-two class (the dense GQA tuner buckets skv the same way). New or
-evicted exact keys of a tuned class reuse its winner without synchronization;
-the exact key remains the LUT/alias identity and the reported runtime key.
-`make test_runtime_reuse RUNTIME=1 HIP_SDK=<sdk>` drives one prefill and 300
-growing decode lengths through `wrap_paged_attention` twice (more distinct keys
-than the 256-entry exact cache holds). It fails if online tuning repeats within
-a class or after warm-up, and checks the last output against an FP64-accumulated
-CPU reference, device status and every appended cache byte. It prints
-`RUNTIME_CLASS_REUSE PASS` with the tuning and reuse counts.
+The runtime keeps scalar config families on the current device, thread and
+stream, with at most 256 dispatch descriptors. The dispatch key reports the
+host-known `qupper` (total packed tokens) and `kvlimit` (table capacity capped
+at the largest legal int32 length). It cannot match legacy `maxq`/`maxkv` or
+`kvclass` keys. Cold preparation first tries an explicit capacity alias, then a
+compatible legacy exact key built from a completed current summary. Native LUT
+keys and legacy runtime aliases keep their original formats and config meaning.
+
+Every call gathers current metadata on the same stream. GPU validation selects
+phase from the actual maximum per-request Q before any append or output write.
+T=1 guarantees decode; T>B guarantees prefill. For 1<T<=B both legal attention
+families are submitted, and only the GPU-selected phase writes. D256 window
+prefill rejects before writes; legal D256 window decode remains supported.
+
+A private coherent mapped snapshot has one completion event. The host reads it
+only after a successful event query, copies it, and only then permits a new GPU
+writer. An in-flight slot is not overwritten. It is independent of caller
+metadata/workspace pointers and RuntimeState's mapped slot. Eviction waits for
+that owned event before freeing its allocation. The completed snapshot schedules
+performance-family tuning; current GPU metadata governs validation, append,
+lengths, reducers and phase on every call. It never supplies stale status or
+request data to computation.
+
+On a miss the existing Page tuner measures actual current inputs, then caches
+one scalar winner per phase, actual maximum Q and power-of-two longest-KV
+class, with a bounded family cache for each descriptor. A newly completed
+class triggers current-summary cold preparation. Queued calls can use a previous
+safe family while its owned snapshot is pending; a newly observed completed
+summary schedules preparation of the current class. Warm calls with an observed
+cached class neither synchronize for host readback nor retune. Runtime miss
+decode tunes adaptive split caps and head-group layouts; actual
+split count comes from GPU lengths and stays within the selected cap. A source
+containing `gpu-adaptive-cap` reports that policy; legacy exact-LUT positive
+splits remain fixed. Legacy exact-LUT explicit splits retain their
+original semantics. Prefill tiling remains legal over all lengths in the known
+capacity and reserves slicing partials from that capacity.
+
+`make test_runtime_reuse RUNTIME=1 HIP_SDK=<sdk>` drives a prefill and 300 growing
+decode lengths twice, checking class tuning counts, FP64 CPU output, sticky
+errors and appended cache bytes. The runtime-only `--runtime-snapshot-check 1`
+check queues calls on two streams with ragged phase flips, length jumps, warm
+errors, guards and more descriptors than the cache holds. These are untimed
+correctness checks inside the owning GPU execution phase.
 
 ### Deploying native winners through the model runtime
 
@@ -279,3 +311,36 @@ history, and power-of-two pages of at least 16 tokens. They have one all-zero
 configuration; `default`, `id=0`, and custom input remain available without
 inventing an autotune choice. Coverage includes D1/D31/D32/D257/D512 and ragged
 multi-batch Hq/Hkv=7/17. Optimized cases retain their existing LUT/tuning path.
+
+## Runtime autotune mode
+
+`HIPDNN_PAGED_ATTENTION_AUTOTUNE_MODE` controls the production Page runtime:
+
+- Unset, empty, `lookup`, and `auto` have the same selection policy: use a
+  compatible exact LUT entry; otherwise cold-tune the optimized attention
+  geometry and cache the winner by descriptor class on the current device/thread.
+- `online` bypasses LUT lookup and cold-tunes unseen descriptor classes. It still
+  reuses cached winners; it does not retune every call.
+- Other nonempty values return `HIP_PAGED_ATTENTION_INVALID_ARGUMENT`.
+
+An embedded `unmeasured` empty table cannot supply an architecture-compatible
+hit. On the optimized runtime route that causes cold tuning, rather than a
+permanent default-config selection. The generic compatibility route retains its
+upstream kernel and does not use this GQA tuner. Native leaf `MODE=autotune`
+selects production preparation explicitly; it is a Makefile option, not an
+additional accepted value of the runtime environment variable.
+
+Set mode and diagnostic environment variables before the first call. Dense GQA
+logging retains its process-cached semantics; changing its environment during
+measurement is not a supported way to suppress diagnostics.
+
+Report cold first-call latency separately from steady-state complete-call UT
+latency. First allocation/preparation is excluded by the existing steady-state
+UT timer. Record the actual key, source and selected config, and compare the
+same runtime boundary and workload against the baseline. Historical online
+figures do not qualify the final default mode after runtime changes.
+
+`ERROR=d256_window` constructs D256 storage and requires a request with Q > 1.
+It checks the unsupported prefill combination. Decode D256 with a positive
+window is a normal numerical case, not this rejection case. Requests with Q <= 1
+are classified as decode by the runtime regardless of the native leaf name.

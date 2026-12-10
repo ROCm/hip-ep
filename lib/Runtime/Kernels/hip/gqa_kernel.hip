@@ -3268,7 +3268,7 @@ static inline void launchFlashDecodeConfig(
   const bool use_wmma = cfg.use_wmma && flash_decode_wmma_supported(d, hpg);
   // Diagnostic: print the config actually launched (works in both lookup and
   // online/autotune modes) so a run can be diffed against the other mode.
-  const bool s_log_cfg = gqa_autotune_log_enabled() || custom_kernels_debug_enabled();
+  static const bool s_log_cfg = gqa_autotune_log_enabled() || custom_kernels_debug_enabled();
   if (s_log_cfg)
     fprintf(stderr,
             "[gqa-cfg] decode B=%d H=%d G=%d d=%d hpg=%d maxseq=%d -> "
@@ -4525,7 +4525,7 @@ __device__ __forceinline__ void gqa_flash_prefill_v6x_body(
         num_q_tiles - 1 - qb % num_q_tiles);
     int batch       = __builtin_amdgcn_readfirstlane(qb / num_q_tiles);
     if constexpr (PAGED) {
-        if (*pg.status) return;
+        if (*pg.status || !pg.phase_active()) return;
         int slot=qb;batch=-1;
         // Sum ceil(q_len/rows) <= ceil(T/rows)+B-1. The host launches
         // that bound; only its few unused tail slots return without work.
@@ -5104,7 +5104,7 @@ __device__ __forceinline__ void gqa_flash_prefill_v8x_body(
     int q_tile_idx = __builtin_amdgcn_readfirstlane(num_q_tiles - 1 - qb % num_q_tiles);
     int batch      = __builtin_amdgcn_readfirstlane(qb / num_q_tiles);
     if constexpr (PAGED) {
-        if (*pg.status) return;
+        if (*pg.status || !pg.phase_active()) return;
         int slot=qb;batch=-1;
         // Sum ceil(q_len/rows) <= ceil(T/rows)+B-1. The host launches
         // that bound; only its few unused tail slots return without work.
@@ -5546,9 +5546,8 @@ static inline void dispatchPrefillV6x(
     int local_window_size, const _Float16* key_bias, int key_bias_stride,
     bool log_config = true, GqaPagedArgs pg = {})
 {
-    const bool s_log_cfg = log_config &&
-        (gqa_autotune_log_enabled() || custom_kernels_debug_enabled());
-    if (s_log_cfg)
+    static const bool s_log_cfg = gqa_autotune_log_enabled() || custom_kernels_debug_enabled();
+    if (s_log_cfg && (!PAGED || log_config))
         fprintf(stderr,
                 "[gqa-cfg] prefill v6x B=%d H=%d G=%d d=%d sq=%d skv=%d -> "
                 "hb=%d qw=%d mt=%d bkv=%d key_bias=%d\n",
@@ -5691,9 +5690,8 @@ static inline void dispatchPrefillV8x(
     const _Float16* head_sink, int num_heads, int smooth_softmax,
     bool log_config = true, GqaPagedArgs pg = {})
 {
-    const bool s_log_cfg = log_config &&
-        (gqa_autotune_log_enabled() || custom_kernels_debug_enabled());
-    if (s_log_cfg)
+    static const bool s_log_cfg = gqa_autotune_log_enabled() || custom_kernels_debug_enabled();
+    if (s_log_cfg && (!PAGED || log_config))
         fprintf(stderr,
                 "[gqa-cfg] prefill v8x B=%d H=%d G=%d d=256 sq=%d skv=%d -> "
                 "nd=%d hb=%d bkv=%d\n",
@@ -5736,18 +5734,78 @@ static inline void dispatchPrefillV8x(
     #undef LAUNCH_V8X
 }
 
+// Online autotune: kWarmup launches cycling the candidates, one timed probe
+// launch per candidate, then kRounds timed batches per candidate, min over
+// rounds. A batch is kIters launches, cut down for long kernels to about
+// kBatchMs of work: a long prompt has up to 36 candidates and would otherwise
+// spend minutes tuning, while a short one keeps the full batch the event timer
+// needs. Returns the index of the fastest. Callers launch without the sink: it
+// is one FMA per row in the epilogue, so it cannot change the winner. The
+// window is passed through, because it changes how many KV tiles a block
+// walks.
+template <typename LaunchFn, typename NameFn>
+static int tunePrefillCandidates(hipStream_t stream, int nc, LaunchFn&& launch,
+                                 NameFn&& name, int d, int sq, int skv)
+{
+    if (nc <= 1) return 0;
+    constexpr int kWarmup = 30, kRounds = 4, kIters = 30;
+    constexpr float kBatchMs = 25.0f;
+    for (int w = 0; w < kWarmup; ++w) launch(w % nc);
+    (void)hipDeviceSynchronize();
+
+    hipEvent_t ev0, ev1;
+    (void)hipEventCreate(&ev0);
+    (void)hipEventCreate(&ev1);
+    std::vector<int> iters(nc, kIters);
+    for (int idx = 0; idx < nc; ++idx) {
+        (void)hipEventRecord(ev0, stream);
+        launch(idx);
+        (void)hipEventRecord(ev1, stream);
+        (void)hipEventSynchronize(ev1);
+        float ms = 0.0f;
+        (void)hipEventElapsedTime(&ms, ev0, ev1);
+        if (ms > 0.0f)
+            iters[idx] = std::max(1, std::min(kIters, static_cast<int>(kBatchMs / ms)));
+    }
+    std::vector<float> best_ms(nc, 1.0e30f);
+    for (int r = 0; r < kRounds; ++r) {
+        for (int idx = 0; idx < nc; ++idx) {
+            launch(idx);
+            (void)hipEventRecord(ev0, stream);
+            for (int i = 0; i < iters[idx]; ++i) launch(idx);
+            (void)hipEventRecord(ev1, stream);
+            (void)hipEventSynchronize(ev1);
+            float ms = 0.0f;
+            (void)hipEventElapsedTime(&ms, ev0, ev1);
+            ms /= iters[idx];
+            if (ms < best_ms[idx]) best_ms[idx] = ms;
+        }
+    }
+    (void)hipEventDestroy(ev0);
+    (void)hipEventDestroy(ev1);
+
+    if (envPrefillTuneDebug()) {
+        for (int i = 0; i < nc; ++i)
+            fprintf(stderr, "[prefill-tune] d=%d sq=%d skv=%d %-26s : %.5f ms/call\n",
+                    d, sq, skv, name(i).c_str(), best_ms[i]);
+    }
+    int best = 0;
+    for (int i = 1; i < nc; ++i) if (best_ms[i] < best_ms[best]) best = i;
+    return best;
+}
+
 // A short kernel can finish before the host has submitted the next launch.
 // Queue each timed batch behind the same bounded coherent hold used by the
 // native timing path, then release it before waiting for the stop event. This
 // excludes host submission gaps without changing the candidate set/statistic.
-__global__ void prefill_tune_hold(const volatile int* release) {
+__global__ void paged_prefill_tune_hold(const volatile int* release) {
   for (int spin = 0; spin < (1 << 16) && *release == 0; ++spin)
     __builtin_amdgcn_s_sleep(127);
 }
 
-class PrefillTuneBatchGate {
+class PagedPrefillTuneBatchGate {
  public:
-  explicit PrefillTuneBatchGate(hipStream_t stream) : stream_(stream) {
+  explicit PagedPrefillTuneBatchGate(hipStream_t stream) : stream_(stream) {
     void* host = nullptr;
     if (hipHostMalloc(&host, sizeof(int),
                       hipHostMallocMapped | hipHostMallocCoherent) != hipSuccess)
@@ -5761,18 +5819,18 @@ class PrefillTuneBatchGate {
     device_ = static_cast<const int*>(device);
     *host_ = 1;
   }
-  ~PrefillTuneBatchGate() {
+  ~PagedPrefillTuneBatchGate() {
     if (!host_) return;
     open();
     (void)hipStreamSynchronize(stream_);
     (void)hipHostFree(const_cast<int*>(host_));
   }
-  PrefillTuneBatchGate(const PrefillTuneBatchGate&) = delete;
-  PrefillTuneBatchGate& operator=(const PrefillTuneBatchGate&) = delete;
+  PagedPrefillTuneBatchGate(const PagedPrefillTuneBatchGate&) = delete;
+  PagedPrefillTuneBatchGate& operator=(const PagedPrefillTuneBatchGate&) = delete;
   void close() {
     if (!host_) return;
     *host_ = 0;
-    prefill_tune_hold<<<1, 1, 0, stream_>>>(device_);
+    paged_prefill_tune_hold<<<1, 1, 0, stream_>>>(device_);
   }
   void open() { if (host_) *host_ = 1; }
   bool available() const { return host_ != nullptr; }
@@ -5789,10 +5847,10 @@ class PrefillTuneBatchGate {
 // fresh event resources, as in the native timing path; retries are bounded.
 // prune_ratio > 0 (Page only) drops candidates whose single probe exceeds that
 // multiple of the fastest probe before the median rounds, and warmup < 0 runs
-// one launch per candidate instead of the fixed warm-up. Dense callers keep
-// the defaults and therefore the original schedule.
+// one launch per candidate instead of the fixed warm-up. Dense uses the
+// unchanged tunePrefillCandidates implementation above.
 template <typename LaunchFn, typename NameFn>
-static int tunePrefillCandidates(hipStream_t stream, int nc, LaunchFn&& launch,
+static int tunePagedPrefillCandidates(hipStream_t stream, int nc, LaunchFn&& launch,
                                  NameFn&& name, int d, int sq, int skv,
                                  float prune_ratio = 0.0f, int warmup = 30)
 {
@@ -5820,7 +5878,7 @@ static int tunePrefillCandidates(hipStream_t stream, int nc, LaunchFn&& launch,
         return true;
     };
     if (!renewEvents()) return -1;
-    PrefillTuneBatchGate gate(stream);
+    PagedPrefillTuneBatchGate gate(stream);
     int invalid = 0;
     auto measure = [&](int idx, int count, float& ms) {
         for (int retry = 0; retry <= kInvalidRetries; ++retry) {
@@ -5959,10 +6017,9 @@ static int prefillTunedRun(
                     [&](int i) {
                         dispatchPrefillV8x(cands[i], stream, Q, Kcache, Vcache, O, B, Hq,
                                            G, sq, skv, max_seq, past_len, scale,
-                                           nullptr, Hq, 0, false);
+                                           nullptr, Hq, 0);
                     },
                     [&](int i) { return prefillV8xName(cands[i]); }, d, sq, skv);
-                if (best < 0) return -1;
                 cfg = cands[best];
                 g_v8x_cfg_cache[key] = cfg;
             }
@@ -5986,10 +6043,9 @@ static int prefillTunedRun(
                 [&](int i) {
                     dispatchPrefillV6x(cands[i], d, stream, Q, Kcache, Vcache, O, B, Hq, G,
                                        sq, skv, max_seq, past_len, scale, nullptr, Hq, 0,
-                                       local_window_size, key_bias, key_bias_stride, false);
+                                       local_window_size, key_bias, key_bias_stride);
                 },
                 [&](int i) { return prefillV6xName(cands[i]); }, d, sq, skv);
-            if (best < 0) return -1;
             cfg = cands[best];
             g_v6x_cfg_cache[key] = cfg;
         }
@@ -6375,7 +6431,7 @@ __global__ void __launch_bounds__(D) paged_decode_reduce(
 template <int D>
 __global__ void __launch_bounds__(D) paged_prefill_slice_reduce(
     __half* o, int H, int B, GqaPagedArgs pg) {
-  if (*pg.status) return;
+  if (*pg.status || !pg.phase_active()) return;
   const int token = __builtin_amdgcn_readfirstlane(blockIdx.x);
   const int head = __builtin_amdgcn_readfirstlane(blockIdx.y);
   int request = 0;
@@ -6518,7 +6574,9 @@ int gqa_paged_attention_f16_launch(void* stream_ptr, const hip_paged_attention_f
   const auto stream=static_cast<hipStream_t>(stream_ptr);
   const float scale=d.scale==0 ? 1.0f/std::sqrt(float(d.head_dim)) : d.scale;
   if (d.phase==HIP_PAGED_ATTENTION_DECODE) {
-    pg.adaptive_decode=config.splits==0;
+    pg.runtime_decode=true;
+    const int adaptive_cap=pg.runtime_adaptive_decode && config.splits>0 ? config.splits : 64;
+    pg.adaptive_decode=pg.runtime_adaptive_decode || config.splits==0;
     pg.decode_window=d.local_window_size;
     if(pg.adaptive_decode) {
       // Reuse the production device wave-slot target. Effective lengths are
@@ -6526,9 +6584,9 @@ int gqa_paged_attention_f16_launch(void* stream_ptr, const hip_paged_attention_f
       const int64_t waves_per_split=int64_t(d.batch)*d.num_heads;
       const int target=flashDecodeTargetWaves();
       int floor=1;
-      while(floor<64 && waves_per_split*floor<target)floor*=2;
+      while(floor<adaptive_cap && waves_per_split*floor<target)floor*=2;
       pg.decode_min_splits=floor;
-      config.splits=GqaPagedArgs::effective_splits(INT32_MAX,d.local_window_size,64,floor);
+      config.splits=GqaPagedArgs::effective_splits(INT32_MAX,d.local_window_size,adaptive_cap,floor);
     }
     if (config.hb > 0) {
       const dim3 grid(d.batch * (d.num_heads / config.hb), config.splits);
@@ -6547,6 +6605,7 @@ int gqa_paged_attention_f16_launch(void* stream_ptr, const hip_paged_attention_f
       case 256: dispatchPagedDecode<256>(stream,d,q,partial,scale,pg,config.splits); break;
     }
   } else {
+    pg.runtime_decode=false;
     const auto* Q=static_cast<const _Float16*>(q);const auto* K=static_cast<const _Float16*>(d.k_pool);
     const auto* V=static_cast<const _Float16*>(d.v_pool);auto* O=static_cast<_Float16*>(d.o);
     if(d.head_dim==256||(d.head_dim==128&&config.nd>0)) {
@@ -6580,19 +6639,35 @@ int gqa_paged_attention_f16_launch(void* stream_ptr, const hip_paged_attention_f
 int gqa_paged_attention_f16_tune(void* stream_ptr,const hip_paged_attention_f16_desc& d,
     const void* q,float* partial,GqaPagedArgs pg,GqaPagedConfig* selected) {
   int launch_error=0;
+  const bool adaptive=pg.runtime_adaptive_decode && d.phase==HIP_PAGED_ATTENTION_DECODE;
+  GqaPagedConfig candidates[kPagedMaxConfigs]; int count=0;
+  if(adaptive) {
+    // Tune a bounded split policy as well as head grouping. The cap is a
+    // maximum; GPU current lengths still choose the useful split count.
+    // Exact LUT/native positive splits keep their original fixed semantics.
+    for(int id=0;id<gqa_paged_candidate_count(d);++id) {
+      auto c=gqa_paged_candidate(d,id);
+      if(c.splits==0)c.splits=64;
+      bool duplicate=false;
+      for(int i=0;i<count;++i)if(pagedEqual(c,candidates[i]))duplicate=true;
+      if(!duplicate && gqa_paged_config_valid(d,c))candidates[count++]=c;
+    }
+  }
+  const auto candidate=[&](int id){return adaptive?candidates[id]:gqa_paged_candidate(d,id);};
   const auto launch=[&](int id){
-    const int rc=gqa_paged_attention_f16_launch(stream_ptr,d,q,partial,pg,gqa_paged_candidate(d,id));
+    const int rc=gqa_paged_attention_f16_launch(stream_ptr,d,q,partial,pg,candidate(id));
     if(rc)launch_error=rc;
   };
-  const auto name=[&](int id){const auto c=gqa_paged_candidate(d,id);
+  const auto name=[&](int id){const auto c=candidate(id);
     return std::to_string(c.splits)+"/"+std::to_string(c.bkv)+"/"+std::to_string(c.hb)+"/"+
       std::to_string(c.qw)+"/"+std::to_string(c.mt)+"/"+std::to_string(c.nd);};
   // A long-context Page candidate costs up to a second per launch, and
   // layouts that re-stream every key per query head are several times slower
   // there. One warm-up launch per candidate, then race only the candidates
   // whose probe is within 2x of the fastest.
-  const int id=tunePrefillCandidates(static_cast<hipStream_t>(stream_ptr),gqa_paged_candidate_count(d),launch,name,d.head_dim,d.tokens,0,2.0f,-1);
+  const int id=tunePagedPrefillCandidates(static_cast<hipStream_t>(stream_ptr),adaptive?count:gqa_paged_candidate_count(d),launch,name,d.head_dim,d.tokens,0,2.0f,-1);
   if(launch_error||hipStreamSynchronize(static_cast<hipStream_t>(stream_ptr))!=hipSuccess)return HIP_PAGED_ATTENTION_HIP_ERROR;
-  *selected=gqa_paged_candidate(d,id);
+  if(id<0)return HIP_PAGED_ATTENTION_HIP_ERROR;
+  *selected=candidate(id);
   return HIP_PAGED_ATTENTION_SUCCESS;
 }

@@ -63,7 +63,7 @@ int utPagedRuntimeStatus(UtPagedRuntime *p) {
   checked(hipStreamSynchronize(p->stream));
   return status;
 }
-int utPagedRuntimeCall(UtPagedRuntime *p, const hip_paged_attention_f16_desc &d,
+static int enqueueRuntime(UtPagedRuntime *p, const hip_paged_attention_f16_desc &d,
                        void *key_output, void *value_output) {
   const int rc = wrap_paged_attention(
       reinterpret_cast<RuntimeState *>(p), const_cast<void *>(d.q),
@@ -75,6 +75,11 @@ int utPagedRuntimeCall(UtPagedRuntime *p, const hip_paged_attention_f16_desc &d,
       d.do_rotary, d.rotary_interleaved, d.local_window_size, d.scale, d.tokens,
       int64_t(d.num_heads) * d.head_dim, 2, d.batch, d.num_pages, d.page_size,
       d.head_dim, d.table_columns);
+  return rc;
+}
+int utPagedRuntimeCall(UtPagedRuntime *p, const hip_paged_attention_f16_desc &d,
+                       void *key_output, void *value_output) {
+  const int rc=enqueueRuntime(p,d,key_output,value_output);
   // Explicit completed-consumer boundary, identical to the peer comparison.
   if (!rc) checked(hipStreamSynchronize(p->stream));
   return rc;
@@ -309,16 +314,15 @@ void utPagedRuntimeCheckClassReuse() {
         const auto source = call(i);
         int &count = pass ? second : first;
         count += tuned(source);
-        reused += source.find("->autotune:runtime-class") != std::string::npos;
+        reused += source.find("->runtime-capacity-steady") != std::string::npos;
         async += source.find("->autotune:runtime-class-async") != std::string::npos;
         if (count > kClasses)
           throw std::runtime_error("class reuse: online tuning repeated within a length class (pass " +
                                    std::to_string(pass) + ", call " + std::to_string(i) + ", source " + source + ")");
       }
-    // Each synchronized selection seeds the single-request hint, so steady
-    // decode within a class launches without a metadata readback.
-    if (first < 1 || second > first || reused < steps - kClasses || async < steps)
-      throw std::runtime_error("class reuse: unexpected tuning/reuse/asynchronous counts");
+    // Event-completed snapshots preserve class reuse across actual length changes.
+    if (first != kClasses || second != 0 || reused < steps - kClasses || async != 0)
+      throw std::runtime_error("class reuse: unexpected tuning/reuse counts");
     // Last decode output against an FP64-accumulated CPU reference.
     std::vector<uint16_t> got(size_t(H) * D);
     checked(hipMemcpy(got.data(), out, got.size() * 2, hipMemcpyDeviceToHost));
@@ -355,9 +359,8 @@ void utPagedRuntimeCheckClassReuse() {
           std::memcmp(&vpool[at], &v[size_t(t) * G * D], size_t(G) * D * 2))
         throw std::runtime_error("class reuse: appended cache bytes differ");
     }
-    // Invalid metadata on the asynchronous hinted path: the device validator
-    // must latch the status before any write, and the next call must observe
-    // it synchronously from the summary instead of launching again.
+    // Invalid dynamic metadata is rejected from the completed summary before
+    // any cache/output write. The wrapper latches it for the following call.
     {
       std::vector<uint16_t> out_before(size_t(H) * D);
       checked(hipMemcpy(out_before.data(), out, out_before.size() * 2, hipMemcpyDeviceToHost));
@@ -370,28 +373,105 @@ void utPagedRuntimeCheckClassReuse() {
       d.kv_num_heads = G; d.head_dim = D; d.num_pages = pages; d.page_size = S; d.table_columns = pages;
       d.local_window_size = -1;
       const int bad_rc = utPagedRuntimeCall(p.get(), d);
-      const std::string bad_source = utPagedRuntimeSource();
+      const char* rejected_source = hip_paged_attention_runtime_last_source();
+      const std::string bad_source = rejected_source ? rejected_source : "";
       const int bad_status = utPagedRuntimeStatus(p.get());
       const int next_rc = utPagedRuntimeCall(p.get(), d);
       std::vector<uint16_t> out_after(out_before.size()), kafter(kpool.size()), vafter(vpool.size());
       checked(hipMemcpy(out_after.data(), out, out_after.size() * 2, hipMemcpyDeviceToHost));
       checked(hipMemcpy(kafter.data(), kp, pool_bytes, hipMemcpyDeviceToHost));
       checked(hipMemcpy(vafter.data(), vp, pool_bytes, hipMemcpyDeviceToHost));
-      if (bad_rc || bad_source.find("->autotune:runtime-class-async") == std::string::npos ||
-          bad_status != HIP_PAGED_ATTENTION_BAD_PAST || next_rc != HIP_PAGED_ATTENTION_BAD_PAST ||
+      if (bad_rc != 0 || bad_source.find("->runtime-capacity-steady")==std::string::npos ||
+          bad_status != HIP_PAGED_ATTENTION_BAD_PAST || (next_rc != 0 && next_rc != HIP_PAGED_ATTENTION_BAD_PAST) ||
           out_after != out_before || kafter != kpool || vafter != vpool)
-        throw std::runtime_error("class reuse: asynchronous invalid metadata was not guarded (rc " +
+        throw std::runtime_error("class reuse: current GPU invalid metadata was not guarded (rc " +
                                  std::to_string(bad_rc) + ", status " + std::to_string(bad_status) +
                                  ", next " + std::to_string(next_rc) + ", source " + bad_source + ")");
       utPagedRuntimeSetStatus(p.get(), 0);
     }
     for (void *ptr : owned) checked(hipFree(ptr));
     owned.clear();
-    std::printf("RUNTIME_CLASS_REUSE PASS calls=%d distinct_lengths=%d tuned_first_pass=%d tuned_second_pass=%d class_reuse=%d asynchronous=%d relL2=%.3g async_invalid_guard=PASS\n",
+    std::printf("RUNTIME_CLASS_REUSE PASS calls=%d distinct_lengths=%d tuned_first_pass=%d tuned_second_pass=%d class_reuse=%d asynchronous=%d relL2=%.3g event_snapshot_current_invalid_guard=PASS\n",
                 2 * (steps + 1), steps + 1, first, second, reused, async, rel);
   } catch (...) {
     (void)hipDeviceSynchronize();
     for (void *ptr : owned) (void)hipFree(ptr);
     throw;
   }
+}
+
+// This check deliberately queues calls without the completed-consumer sync.
+// It exercises event-not-ready ownership, same-static-shape ragged phase flips,
+// independent streams, length jumps and GPU errors following warm hits.
+void utPagedRuntimeCheckSnapshots() {
+  constexpr int H=8,G=2,D=128,S=16,M=17,P=2*M,T=2;
+  std::vector<void*> owned;
+  auto alloc=[&](size_t bytes){void* p=nullptr;checked(hipMalloc(&p,bytes));owned.push_back(p);return p;};
+  auto upload=[&](const void* data,size_t bytes){auto p=alloc(bytes);checked(hipMemcpy(p,data,bytes,hipMemcpyHostToDevice));return p;};
+  std::unique_ptr<UtPagedRuntime,decltype(&utPagedRuntimeDestroy)> a(utPagedRuntimeCreate(),&utPagedRuntimeDestroy);
+  std::unique_ptr<UtPagedRuntime,decltype(&utPagedRuntimeDestroy)> b(utPagedRuntimeCreate(),&utPagedRuntimeDestroy);
+  try {
+    const std::vector<uint16_t> q(T*H*D,toHalf(.125f)),k(T*G*D,toHalf(.5f)),v(T*G*D,toHalf(2.f));
+    const auto dq=upload(q.data(),q.size()*2),dk=upload(k.data(),k.size()*2),dv=upload(v.data(),v.size()*2);
+    std::vector<int32_t> table(2*M);for(int i=0;i<2*M;++i)table[i]=2*M-1-i;
+    auto dt=upload(table.data(),table.size()*4);
+    std::vector<int32_t> metadata;
+    for(int n=0;n<32;++n) {
+      const int lengths[]={7,63,127,255};const int past=lengths[(n/2)%4];
+      for(int x:{0,n%2?2:1,2,past,past})metadata.push_back(x);
+    }
+    auto dm=static_cast<int32_t*>(upload(metadata.data(),metadata.size()*4));
+    const size_t pool_elems=size_t(P)*S*G*D,out_elems=size_t(T)*H*D;
+    std::vector<uint16_t> pool(pool_elems,toHalf(1.f)),values(pool_elems,toHalf(2.f));
+    struct Fixture {void* kp;void* vp;void* out;std::vector<uint16_t> expected;};
+    auto fixture=[&](){Fixture f;f.kp=alloc((pool_elems+16)*2);f.vp=alloc((pool_elems+16)*2);f.out=alloc((out_elems+16)*2);
+      checked(hipMemset(f.kp,0xa5,(pool_elems+16)*2));checked(hipMemset(f.vp,0xa5,(pool_elems+16)*2));checked(hipMemset(f.out,0xa5,(out_elems+16)*2));
+      checked(hipMemcpy(static_cast<uint16_t*>(f.kp)+8,pool.data(),pool_elems*2,hipMemcpyHostToDevice));
+      checked(hipMemcpy(static_cast<uint16_t*>(f.vp)+8,values.data(),pool_elems*2,hipMemcpyHostToDevice));f.expected=pool;return f;};
+    auto fa=fixture(),fb=fixture();
+    auto desc=[&](Fixture& f,int n){hip_paged_attention_f16_desc d{};
+      d.q=dq;d.k_new=dk;d.v_new=dv;d.k_pool=static_cast<uint16_t*>(f.kp)+8;d.v_pool=static_cast<uint16_t*>(f.vp)+8;d.o=static_cast<uint16_t*>(f.out)+8;
+      d.cum=dm+5*n;d.past_seqlens=dm+5*n+3;d.block_table=static_cast<int32_t*>(dt);
+      d.batch=2;d.tokens=T;d.num_heads=H;d.kv_num_heads=G;d.head_dim=D;d.num_pages=P;d.page_size=S;d.table_columns=M;d.local_window_size=-1;return d;};
+    auto expected=[&](Fixture& f,int n){for(int request=0;request<2;++request) {
+      const int begin=metadata[5*n+request],end=metadata[5*n+request+1],past=metadata[5*n+3+request];
+      for(int t=begin;t<end;++t){const int pos=past+t-begin,page=table[request*M+pos/S];
+        const size_t at=(size_t(page)*S+pos%S)*G*D;
+        std::fill(f.expected.begin()+at,f.expected.begin()+at+G*D,toHalf(.5f));}
+    }};
+    // Preparation is completed before the asynchronous sequence, for both streams.
+    for(auto pair:{std::pair<UtPagedRuntime*,Fixture*>(a.get(),&fa),{b.get(),&fb}}) {
+      auto d=desc(*pair.second,0);if(utPagedRuntimeCall(pair.first,d)||utPagedRuntimeStatus(pair.first))throw std::runtime_error("snapshot warm preparation failed");expected(*pair.second,0);
+    }
+    for(int n=1;n<32;++n)for(auto pair:{std::pair<UtPagedRuntime*,Fixture*>(a.get(),&fa),{b.get(),&fb}}) {
+      auto d=desc(*pair.second,n);if(enqueueRuntime(pair.first,d,nullptr,nullptr))throw std::runtime_error("snapshot queued call failed");expected(*pair.second,n);
+    }
+    auto download=[&](void* ptr,size_t count){std::vector<uint16_t> x(count);checked(hipMemcpy(x.data(),ptr,count*2,hipMemcpyDeviceToHost));return x;};
+    for(auto pair:{std::pair<UtPagedRuntime*,Fixture*>(a.get(),&fa),{b.get(),&fb}}) {
+      if(utPagedRuntimeStatus(pair.first))throw std::runtime_error("snapshot queued status failed");
+      auto& f=*pair.second;auto kp=download(f.kp,pool_elems+16),vp=download(f.vp,pool_elems+16),out=download(f.out,out_elems+16);
+      if(!std::equal(f.expected.begin(),f.expected.end(),kp.begin()+8)||!std::equal(values.begin(),values.end(),vp.begin()+8))throw std::runtime_error("snapshot queued cache mismatch");
+      for(size_t i=0;i<out_elems;++i)if(std::abs(fromHalf(out[i+8])-2.f)>2e-3)throw std::runtime_error("snapshot ragged phase numeric mismatch");
+      for(auto* raw:{&kp,&vp,&out})for(size_t i=0;i<8;++i)if((*raw)[i]!=0xa5a5||(*raw)[raw->size()-1-i]!=0xa5a5)throw std::runtime_error("snapshot buffer guard changed");
+      auto d=desc(f,31);const int32_t bad[]={-1,0};auto dp=static_cast<int32_t*>(upload(bad,8));d.past_seqlens=dp;
+      const int rc=enqueueRuntime(pair.first,d,nullptr,nullptr);if(rc&&rc!=HIP_PAGED_ATTENTION_BAD_PAST)throw std::runtime_error("snapshot bad metadata return");
+      if(utPagedRuntimeStatus(pair.first)!=HIP_PAGED_ATTENTION_BAD_PAST||download(f.kp,pool_elems+16)!=kp||download(f.vp,pool_elems+16)!=vp||download(f.out,out_elems+16)!=out)throw std::runtime_error("snapshot warm error changed buffers");
+      d=desc(f,0);const int sticky=enqueueRuntime(pair.first,d,nullptr,nullptr);
+      if((sticky&&sticky!=HIP_PAGED_ATTENTION_BAD_PAST)||utPagedRuntimeStatus(pair.first)!=HIP_PAGED_ATTENTION_BAD_PAST||download(f.kp,pool_elems+16)!=kp||download(f.out,out_elems+16)!=out)throw std::runtime_error("snapshot sticky error changed buffers");
+      utPagedRuntimeSetStatus(pair.first,0);
+    }
+    for(int i=0;i<270;++i) {
+      auto d=desc(fa,0);d.scale=.25f+.001f*i;
+      if(utPagedRuntimeCall(a.get(),d)||utPagedRuntimeStatus(a.get()))throw std::runtime_error("snapshot eviction call failed");
+      const std::string source=utPagedRuntimeSource();
+      const auto label=source.find("->runtime-capacity-steady");
+      if(label!=std::string::npos && source.find("->runtime-capacity-steady",label+1)!=std::string::npos)
+        throw std::runtime_error("snapshot class reuse grew diagnostic source");
+    }
+    auto evicted=desc(fa,0);
+    if(utPagedRuntimeCall(a.get(),evicted)||utPagedRuntimeStatus(a.get())||std::string(utPagedRuntimeSource()).find("runtime-capacity-steady")!=std::string::npos)
+      throw std::runtime_error("snapshot eviction did not prepare safely");
+    a.reset();b.reset();for(void* p:owned)checked(hipFree(p));owned.clear();
+    std::puts("RUNTIME_SNAPSHOTS PASS streams=2 queued_calls=62 eviction_keys=270 ragged_phases=decode,prefill maxkv=8,9,64,65,128,129,256,257 current_error=PASS sticky=PASS caches=PASS numeric=PASS guards=PASS");
+  } catch(...) { (void)hipDeviceSynchronize();a.reset();b.reset();for(void* p:owned)(void)hipFree(p);throw; }
 }

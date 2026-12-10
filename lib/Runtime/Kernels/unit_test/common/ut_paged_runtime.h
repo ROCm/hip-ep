@@ -30,3 +30,5 @@ void utPagedRuntimeLogKey(const char *shape);
 // output, device status and appended cache bytes. Throws on failure.
 void utPagedRuntimeCheckClassReuse();
 const char *utPagedRuntimeSource();
+
+void utPagedRuntimeCheckSnapshots();

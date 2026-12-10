@@ -306,6 +306,13 @@ static void testRuntimeLutKey() {
             "lower0_maxq17_maxkv35_window-1_rotary0_scale0.0883883_maxpos0_"
             "modelookup_mrope_r64_t11_h11_w10_layout1_scale0.5_rows4096") == 0);
   CHECK(!hipdnn_ep::pagedRuntimeKey(key, 8, d, info, &m, false));
+  char capacityKey[768];
+  CHECK(hipdnn_ep::pagedRuntimeCapacityKey(capacityKey, sizeof(capacityKey), d,
+                                           nullptr, false));
+  CHECK(std::string(capacityKey).find("_qupper") != std::string::npos);
+  CHECK(std::string(capacityKey).find("_kvlimit") != std::string::npos);
+  CHECK(std::string(capacityKey).find("_maxkv") == std::string::npos);
+  CHECK(std::string(capacityKey).find("_maxq") == std::string::npos);
 }
 // Online-tuning reuse classes for CI-shaped growing contexts: chunk-512
 // prefill then 127 single-token decode steps (Qwen3.8-27B Page geometry and

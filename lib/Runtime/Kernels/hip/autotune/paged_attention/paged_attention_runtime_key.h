@@ -5,6 +5,7 @@
 #pragma once
 #include "hip_custom_kernels.h"
 #include <cmath>
+#include <climits>
 #include <cstdio>
 #include <utility>
 
@@ -26,15 +27,15 @@ inline typename Cache::iterator pagedRuntimeCacheEntry(
 inline bool pagedFormatKey(char *buffer, size_t capacity,
     const hip_paged_attention_f16_desc &d, const hip_paged_attention_runtime_info &info,
     const hip_paged_attention_mrope_f16_desc *mrope, bool online,
-    const char *kv_field, int kv_value) {
+    const char *kv_field, int kv_value, const char *q_field="maxq") {
   if (!buffer || !capacity) return false;
   const float scale = d.scale == 0 ? 1.0f / std::sqrt(float(d.head_dim)) : d.scale;
   const char *phase = d.phase == HIP_PAGED_ATTENTION_DECODE ? "decode" : "prefill";
   const int n = std::snprintf(buffer, capacity,
       "%s_model_b%d_t%d_h%d_g%d_d%d_p%d_s%d_cols%d_qbound0_kvbound0_lower0"
-      "_maxq%d_%s%d_window%d_rotary0_scale%.6g_maxpos0_mode%s",
+      "_%s%d_%s%d_window%d_rotary0_scale%.6g_maxpos0_mode%s",
       phase, d.batch, d.tokens, d.num_heads, d.kv_num_heads, d.head_dim,
-      d.num_pages, d.page_size, d.table_columns, info.max_queries,
+      d.num_pages, d.page_size, d.table_columns, q_field, info.max_queries,
       kv_field, kv_value, d.local_window_size, double(scale), online ? "online" : "lookup");
   if (n < 0 || size_t(n) >= capacity) return false;
   if (!mrope) return true;
@@ -52,6 +53,18 @@ inline bool pagedRuntimeKey(char *buffer, size_t capacity,
     const hip_paged_attention_f16_desc &d, const hip_paged_attention_runtime_info &info,
     const hip_paged_attention_mrope_f16_desc *mrope, bool online) {
   return detail::pagedFormatKey(buffer, capacity, d, info, mrope, online, "maxkv", info.max_kv);
+}
+
+// Host-known capacity dispatch identity. qupper is a bound on per-request Q,
+// kvlimit is the largest legal int32 length the table can hold. These fields
+// never alias legacy maxq/maxkv or kvclass keys. Existing exact tables remain
+// available during completed cold preparation; capacity tables are explicit.
+inline bool pagedRuntimeCapacityKey(char *buffer,size_t capacity,
+    const hip_paged_attention_f16_desc &d,const hip_paged_attention_mrope_f16_desc *mrope,bool online) {
+  const int64_t table=int64_t(d.table_columns)*d.page_size;
+  const int limit=table>INT32_MAX?INT32_MAX:int(table);
+  const hip_paged_attention_runtime_info bounds{0,d.tokens,limit,0};
+  return detail::pagedFormatKey(buffer,capacity,d,bounds,mrope,online,"kvlimit",limit,"qupper");
 }
 
 // Power-of-two class of the longest request: ceil(log2(max_kv)), as the dense
