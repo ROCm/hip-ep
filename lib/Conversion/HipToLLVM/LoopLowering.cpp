@@ -246,7 +246,8 @@ createOrGetTrampoline(OpBuilder &b, ModuleOp module, Location loc, LoopOp op,
   // end of the same partial-conversion pass, via
   // populateFuncToLLVMConversionPatterns).
   LLVM::CallOp::create(b, loc, /*results=*/TypeRange{},
-                       FlatSymbolRefAttr::get(ctx, bodyName), bodyCallArgs);
+                       FlatSymbolRefAttr::get(ctx, bodyName), bodyCallArgs)
+      ->setAttr("hip.forward_graph_status", b.getUnitAttr());
 
   Value zero = LLVM::ConstantOp::create(b, loc, i32Ty, b.getI32IntegerAttr(0));
   LLVM::ReturnOp::create(b, loc, ValueRange{zero});
