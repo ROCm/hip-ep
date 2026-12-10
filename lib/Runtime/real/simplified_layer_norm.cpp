@@ -301,14 +301,17 @@ int wrap_hyper_connection_up_pre_mix(
             "error: Invalid arguments to wrap_hyper_connection_up_pre_mix\n");
     return -1;
   }
-  // HIPDNN_EP_HC_UP_PRE_MIX=0 runs the three unfused ops at every row count.
-  static const bool fused_enabled = [] {
+  // The fused kernel takes a decode row and the rows of a verify call.
+  // HIPDNN_EP_HC_UP_PRE_MIX=0 runs the three unfused ops at every row count,
+  // =1 fuses a single row only.
+  static const int64_t fused_max_rows = [] {
     const char *v = std::getenv("HIPDNN_EP_HC_UP_PRE_MIX");
-    return !(v && v[0] == '0');
+    return v && v[0] == '0' ? int64_t{0} : v && v[0] == '1' ? int64_t{1} : 4;
   }();
-  if (fused_enabled && M * batch_count == 1 && bits == 4 && !zero_points &&
+  const int64_t rows = M * batch_count;
+  if (rows >= 1 && rows <= fused_max_rows && bits == 4 && !zero_points &&
       scale_elem_size == 2 && N == branches * hidden &&
-      stream_num_elements == N) {
+      stream_num_elements == rows * N) {
     OP_PROFILE(
         "hyper_connection",
         [&] {
@@ -318,11 +321,12 @@ int wrap_hyper_connection_up_pre_mix(
           return std::string(b);
         },
         state);
-    if (hip_hyper_connection_up_pre_mix_m1(
+    void *q = hip_norm_quant_supported(rows, hidden, 32) ? a_quant : nullptr;
+    if (hip_hyper_connection_up_pre_mix(
             hipdnn_ep_state_get_stream(state), x, weights, scales, bias,
-            streams, output, a_quant, a_scale, K, branches, hidden, block_size,
-            silu_alpha, silu_scale, static_cast<int>(gate_sigmoid),
-            reduction_scale) == 0)
+            streams, output, q, q ? a_scale : nullptr, rows, K, branches,
+            hidden, block_size, silu_alpha, silu_scale,
+            static_cast<int>(gate_sigmoid), reduction_scale) == 0)
       return 0;
   }
   if (wrap_swish(state, x, silu_out, M * batch_count * K, data_type, silu_alpha,
