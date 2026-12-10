@@ -35,7 +35,7 @@
 // rocMLIR fusion. It reads types only, no constant payload.
 //===----------------------------------------------------------------------===//
 
-#include "hip/Dialect/IR/HipDialect.h"
+#include "hip/Dialect/Hip/IR/HipDialect.h"
 
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/IR/PatternMatch.h"
