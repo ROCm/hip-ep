@@ -37,8 +37,8 @@
 
 #include "RocMlirFusionPredicates.h"
 
-#include "hip/Dialect/IR/HipDialect.h"
-#include "hip/Dialect/Transforms/Passes.h"
+#include "hip/Dialect/Hip/IR/HipDialect.h"
+#include "hip/Dialect/Hip/Transforms/Passes.h"
 
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
@@ -58,7 +58,7 @@ STATISTIC(NumOpsHoisted,
 namespace mlir::hip {
 
 #define GEN_PASS_DEF_HOISTPOINTWISEOVERUPSAMPLEPASS
-#include "hip/Dialect/Transforms/Passes.h.inc"
+#include "hip/Dialect/Hip/Transforms/Passes.h.inc"
 
 namespace {
 
