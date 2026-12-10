@@ -18,6 +18,7 @@
 #include "hip/Compiler/RocMlir/RocMlirAutotune.h"
 #include "hip/Compiler/RocMlir/RocMlirKernelCompiler.h"
 #include "hip/Compiler/WinogradKernel.h"
+#include "hip/Dialect/Hip/Transforms/WinogradTable.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Func/Transforms/Passes.h"
 #include <optional>
@@ -209,9 +210,31 @@ OnnxDialectKind onnxDialectKind() {
 
 #ifdef ENABLE_ROCMLIRTRITON
 // The Winograd kernels exist for gfx1151 and the gfx12 family only.
+// HIPDNN_EP_WINOGRAD unset: on where the arch has a built-in Winograd table;
+// 0 / off: off; anything else: on wherever the kernels exist.
 bool winogradRequested(llvm::StringRef arch) {
-  return hip_env_is_on("HIPDNN_EP_WINOGRAD") &&
-         mlir::hip::winogradKernelSupportsArch(arch);
+  if (!mlir::hip::winogradKernelSupportsArch(arch))
+    return false;
+  if (hip_get_env("HIPDNN_EP_WINOGRAD").empty())
+    return !mlir::hip::winogradTable(arch).empty();
+  return hip_env_is_on("HIPDNN_EP_WINOGRAD");
+}
+
+// The built-in table that gates the Winograd convs: the arch's by default.
+// HIPDNN_EP_WINOGRAD_TABLE=<name> picks another built-in table and "none" the
+// shape rule (tests and offline sweeps). No such table means the rule.
+std::string winogradTableFor(llvm::StringRef arch) {
+  std::string name = hip_get_env("HIPDNN_EP_WINOGRAD_TABLE");
+  if (name.empty())
+    name = arch.str();
+  return mlir::hip::winogradTable(name).empty() ? std::string() : name;
+}
+
+// HIPDNN_EP_WINOGRAD_SPEC=0 ignores the table's shape-specialized kernels
+// (its rows then use their runtime-shape instance), to measure them.
+bool winogradSpecialize() {
+  const std::string value = hip_get_env("HIPDNN_EP_WINOGRAD_SPEC");
+  return value.empty() || hip_value_is_on(value);
 }
 #endif
 } // namespace
@@ -265,8 +288,14 @@ std::string rocMlirArtifactTargetFor(const RocMlirSettings &settings,
       target += "+no-standalone-ew";
     // Winograd changes which convs run as rocMLIR kernels, so it is a
     // different artifact.
-    if (!target.empty() && winogradRequested(mlir::hip::resolveRocMlirArch())) {
-      target += "+winograd";
+    if (const std::string arch = mlir::hip::resolveRocMlirArch();
+        !target.empty() && winogradRequested(arch)) {
+      const std::string table = winogradTableFor(arch);
+      target += "+winograd:" +
+                (table.empty() ? std::string("rule")
+                               : mlir::hip::winogradTableVersion(table).str());
+      if (!table.empty() && !winogradSpecialize())
+        target += ":nospec";
       if (std::string forced = hip_get_env("HIPDNN_EP_WINOGRAD_CONFIG");
           !forced.empty())
         target += "=" + forced;
@@ -633,21 +662,23 @@ bool CompilerDriver::runMLIRPasses(
       mlir::PassManager fusePm(module.getContext());
       // HIPDNN_EP_ROCMLIR_FUSION_REPORT=<file> appends one JSON line per
       // kernel, to compare the kernels of two fusion pipelines.
-      // HIPDNN_EP_WINOGRAD=1 runs the gated fp16 3x3 convs with the
-      // ahead-of-time Winograd F(2x2, 3x3) kernels; see
-      // docs/design/winograd-conv.md.
+      // The gated fp16 3x3 convs run with the ahead-of-time Winograd
+      // F(2x2, 3x3) kernels where the arch's Winograd table (or, without one,
+      // the shape rule) says they win (HIPDNN_EP_WINOGRAD: unset = on where
+      // the arch has a table, 0 = off); see docs/design/winograd-conv.md.
       const bool winograd = winogradRequested(fuseOpts.arch);
       mlir::hip::addRocMlirFusionPasses(
           fusePm, fuseOpts, hip_get_env("HIPDNN_EP_ROCMLIR_FUSION_REPORT"),
-          winograd);
+          winograd, winograd ? winogradTableFor(fuseOpts.arch) : std::string(),
+          winogradSpecialize());
       if (mlir::failed(fusePm.run(module))) {
         error_message = "rocMLIR fusion passes failed";
         return false;
       }
       if (winograd) {
         // HIPDNN_EP_WINOGRAD_CONFIG="nw,kw,sk,fe,ft" runs every Winograd conv
-        // with that compiled instance instead of the rule's choice (tests and
-        // offline sweeps).
+        // with that runtime-shape instance instead of the table's or the
+        // rule's choice (tests and offline sweeps).
         const std::string forcedText = hip_get_env("HIPDNN_EP_WINOGRAD_CONFIG");
         mlir::hip::WinogradConfig forced;
         if (!forcedText.empty() &&

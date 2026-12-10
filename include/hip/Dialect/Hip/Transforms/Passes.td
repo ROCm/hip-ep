@@ -458,10 +458,24 @@ def WinogradConvPass : Pass<"hip-winograd-conv", "mlir::func::FuncOp"> {
     A `hip.leaky_relu`, or a `hip.max` with a zero constant (ReLU), that is the
     only user of the conv result moves into the op as its `activation`.
 
+    With `table=<name>` the shape decision comes from that built-in per-arch
+    table (WinogradTable.h): a row compiled as a shape-specialized kernel
+    (when `specialize`), else the exact row, else the nearest row within
+    range, else the shape rule. A table row also records its kernel
+    configuration (and `specialized`) on the op; convs decided by the rule
+    leave `waves` at 0 for the compiler to choose. Without a table the gate
+    is the shape rule alone.
+
     The compiler builds the kernel later, so the op leaves this pass without
-    a binary. It runs first in the rocMLIR fusion passes when
-    `HIPDNN_EP_WINOGRAD=1`.
+    a binary. It runs first in the rocMLIR fusion passes when Winograd is on.
   }];
+  let options = [
+    Option<"table", "table", "std::string", /*default=*/"\"\"",
+           "Built-in Winograd table to gate with (an arch name); empty = "
+           "the shape rule">,
+    Option<"specialize", "specialize", "bool", /*default=*/"true",
+           "Use the table's shape-specialized kernels">
+  ];
   let dependentDialects = ["mlir::hip::HipDialect"];
 }
 

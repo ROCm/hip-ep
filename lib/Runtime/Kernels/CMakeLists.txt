@@ -25,6 +25,7 @@
 cmake_minimum_required(VERSION 3.18)
 
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/hip_utils.cmake)
+include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/winograd_spec.cmake)
 
 # Require HIP_ARCHITECTURES to be set (no silent defaults that may not match hardware)
 if(NOT HIP_ARCHITECTURES)
@@ -325,9 +326,13 @@ foreach(_arch IN LISTS HIP_ARCHITECTURES)
             -DHIP_KQUANT_MMQ_DEVICE_ENABLED=${_kquant_mmq_device_enabled})
     endif()
     set(_target custom_kernels_${_arch})
+    # The Winograd instances specialized to the hot shapes of the arch's
+    # Winograd table (empty list for slices without one).
+    hip_winograd_spec_sources(${_arch} _winograd_spec_src)
     _matmul_nbits_lut_data_source(${_arch} _matmul_lut_src)
     _gqa_lut_data_source(${_arch} _gqa_lut_src)
     hip_add_library(${_target} SHARED ${_kernel_sources}
+            ${_winograd_spec_src}
             ${_matmul_nbits_autotune_dir}/matmul_nbits_autotune.cpp
             ${_matmul_lut_src}
             ${_gqa_autotune_dir}/gqa_autotune.cpp

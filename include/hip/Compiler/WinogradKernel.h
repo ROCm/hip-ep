@@ -62,7 +62,9 @@ WinogradConfig chooseWinogradConfig(int64_t n, int64_t c, int64_t h, int64_t w,
 bool parseWinogradConfig(llvm::StringRef text, WinogradConfig &config);
 
 /// Record the configuration and the input guard of every hip.winograd_conv in
-/// `module`: `forced` for every conv when given, else chooseWinogradConfig.
+/// `module`: `forced` for every conv when given (which also clears
+/// `specialized`), else the configuration a Winograd table row already set
+/// (waves != 0), else chooseWinogradConfig.
 /// With `log`, one "[winograd] config" line per distinct conv (shape and
 /// epilogue).
 LogicalResult assignWinogradConfigs(ModuleOp module,

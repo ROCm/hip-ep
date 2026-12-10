@@ -16,6 +16,12 @@
 // per-translation-unit define, so each waves-per-group value has its own TU
 // (winograd_conv_nw<N>.hip) that defines it before including this header.
 //
+// The shape-specialized instances (hip_winograd_f23_conv_spec_kernel) take
+// N, C, H, W and K as template parameters and read through MIGraphX
+// compile-time tensor views, as MIGraphX's own per-shape build does; the
+// build generates one TU per shape of the arch's Winograd table
+// (cmake/winograd_spec.cmake), each ending in one HIP_WINOGRAD_SPEC line.
+//
 //===----------------------------------------------------------------------===//
 
 #pragma once
@@ -56,6 +62,8 @@
 #include <migraphx/kernels/integral_constant.hpp>
 #include <migraphx/kernels/math.hpp>
 #include <migraphx/kernels/ops.hpp>
+#include <migraphx/kernels/shape.hpp>
+#include <migraphx/kernels/tensor_view.hpp>
 #include <migraphx/kernels/types.hpp>
 #pragma clang force_cuda_host_device end
 
@@ -145,17 +153,73 @@ MIGRAPHX_GLOBAL void hip_winograd_f23_conv_kernel(half *__restrict__ px, half *_
 #endif
 }
 
+// The same kernel for one shape: N, C, H, W and K are compile-time constants,
+// so the template's index arithmetic folds and its registers go to the
+// pipeline instead (the runtime-shape addressing costs VGPR spills). The
+// bias and the epilogue stay arguments. Same arithmetic as the runtime-shape
+// instance of the same configuration.
+template <index_int NW, index_int KW, index_int SK, bool FE, bool FT,
+          index_int N, index_int C, index_int H, index_int W, index_int K>
+MIGRAPHX_GLOBAL void hip_winograd_f23_conv_spec_kernel(
+    half *__restrict__ px, half *__restrict__ pu, const half *__restrict__ pb,
+    half *__restrict__ py, float alpha, int act) {
+#if defined(__HIP_DEVICE_COMPILE__)
+  constexpr index_int rows = FT ? 3 : 4;
+  auto x = make_tensor_view(px, make_shape(index_ints<N, C, H, W>{},
+                                           index_ints<C * H * W, H * W, W, 1>{}));
+  auto u = make_tensor_view(pu, make_shape(index_ints<rows, 3, K, C>{},
+                                           index_ints<3 * K * C, K * C, C, 1>{}));
+  auto y = make_tensor_view(py, make_shape(index_ints<N, K, H, W>{},
+                                           index_ints<K * H * W, H * W, W, 1>{}));
+  const winograd_rt_bias<half> b{pb};
+  winograd_conv_f23_wmma<NW, 16, KW, SK, FE, FT, false, float>(
+      winograd_rt_post{alpha, act, pb != nullptr}, y, x, u, b);
+#else
+  (void)px, (void)pu, (void)pb, (void)py, (void)alpha, (void)act;
+#endif
+}
+
 } // namespace migraphx
+
+// The launch grid of a configuration: K blocks of 16 * KW output channels
+// times groups of 16 * NW / SK output tiles.
+template <unsigned NW, unsigned KW, unsigned SK>
+static uint64_t hip_winograd_grid(const HipWinogradArgs &a) {
+  const uint64_t groupTiles = 16 * (NW / SK);
+  const uint64_t tiles = static_cast<uint64_t>(a.n) * ((a.h + 1) / 2) *
+                         ((a.w + 1) / 2);
+  return ((a.k + 16 * KW - 1) / (16 * KW)) *
+         ((tiles + groupTiles - 1) / groupTiles);
+}
+
+// Launches one shape-specialized instance; -2 when `a` is another shape.
+template <unsigned NW, unsigned KW, unsigned SK, bool FE, bool FT, unsigned N,
+          unsigned C, unsigned H, unsigned W, unsigned K>
+static int hip_winograd_launch_spec(const HipWinogradArgs &a) {
+  static_assert(NW * 32 == MIGRAPHX_NLOCAL, "instance waves != TU block size");
+  if (a.n != N || a.c != C || a.h != H || a.w != W || a.k != K)
+    return -2;
+  const uint64_t grid = hip_winograd_grid<NW, KW, SK>(a);
+  if (grid == 0 || grid > 0x7fffffffu)
+    return -3;
+  (void)hipGetLastError();
+  hipLaunchKernelGGL(
+      (migraphx::hip_winograd_f23_conv_spec_kernel<NW, KW, SK, FE, FT, N, C, H,
+                                                   W, K>),
+      dim3(static_cast<unsigned>(grid)), dim3(NW * 32), 0,
+      static_cast<hipStream_t>(a.stream),
+      static_cast<migraphx::half *>(const_cast<void *>(a.x)),
+      static_cast<migraphx::half *>(const_cast<void *>(a.store)),
+      static_cast<const migraphx::half *>(a.bias),
+      static_cast<migraphx::half *>(a.y), a.alpha, a.act);
+  return static_cast<int>(hipGetLastError());
+}
 
 // Launches one instance; NW must equal this TU's MIGRAPHX_NLOCAL / 32.
 template <unsigned NW, unsigned KW, unsigned SK, bool FE, bool FT>
 static int hip_winograd_launch_instance(const HipWinogradArgs &a) {
   static_assert(NW * 32 == MIGRAPHX_NLOCAL, "instance waves != TU block size");
-  const uint64_t groupTiles = 16 * (NW / SK);
-  const uint64_t tiles = static_cast<uint64_t>(a.n) * ((a.h + 1) / 2) *
-                         ((a.w + 1) / 2);
-  const uint64_t grid = ((a.k + 16 * KW - 1) / (16 * KW)) *
-                        ((tiles + groupTiles - 1) / groupTiles);
+  const uint64_t grid = hip_winograd_grid<NW, KW, SK>(a);
   if (grid == 0 || grid > 0x7fffffffu)
     return -3;
   (void)hipGetLastError();
@@ -171,3 +235,18 @@ static int hip_winograd_launch_instance(const HipWinogradArgs &a) {
   return static_cast<int>(hipGetLastError());
 }
 #endif // HIP_WINOGRAD_DEVICE_ENABLED
+
+// One generated spec TU: defines NAME, the launcher of the instance with
+// configuration (NW, KW, SK, FE, FT) for [N, C, H, W] -> [N, K, H, W].
+#if HIP_WINOGRAD_DEVICE_ENABLED
+#define HIP_WINOGRAD_SPEC(NAME, NW, KW, SK, FE, FT, N, C, H, W, K)             \
+  int NAME(const HipWinogradArgs &a) {                                         \
+    return hip_winograd_launch_spec<NW, KW, SK, FE, FT, N, C, H, W, K>(a);     \
+  }
+#else
+#define HIP_WINOGRAD_SPEC(NAME, NW, KW, SK, FE, FT, N, C, H, W, K)             \
+  int NAME(const HipWinogradArgs &a) {                                         \
+    (void)a;                                                                   \
+    return -2;                                                                 \
+  }
+#endif

@@ -15,10 +15,10 @@ namespace {
 // hip.winograd_conv(%ctx) ins(%x, %w[, %b]) outs(%y)
 //   -> wrap_winograd_conv_aot(state, slot, x, w, b|null, y, N, C, H, W, K,
 //                             waves, out_blocks, channel_split, fold_at_end,
-//                             full_transform, act, alpha)
+//                             full_transform, act, alpha, specialized)
 // The kernels are compiled ahead of time; the configuration attributes pick
-// the instance at run time. The runtime builds the filter store from %w once
-// per op state.
+// the instance at run time (`specialized`: the one built for this shape). The
+// runtime builds the filter store from %w once per op state.
 struct WinogradConvOpLowering : public ConvertOpToLLVMPattern<WinogradConvOp> {
   using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
 
@@ -65,15 +65,15 @@ struct WinogradConvOpLowering : public ConvertOpToLLVMPattern<WinogradConvOp> {
     Value alphaValue = LLVM::ConstantOp::create(
         rewriter, loc, f64Type, rewriter.getF64FloatAttr(alpha));
 
-    SmallVector<Type, 18> paramTypes = {
-        ptrType, i32Type, ptrType, ptrType, ptrType, ptrType,
-        i64Type, i64Type, i64Type, i64Type, i64Type, i64Type,
-        i64Type, i64Type, i64Type, i64Type, i64Type, f64Type};
+    SmallVector<Type, 19> paramTypes = {
+        ptrType, i32Type, ptrType, ptrType, ptrType, ptrType, i64Type,
+        i64Type, i64Type, i64Type, i64Type, i64Type, i64Type, i64Type,
+        i64Type, i64Type, i64Type, f64Type, i64Type};
     FailureOr<LLVM::LLVMFuncOp> funcOp = LLVM::lookupOrCreateFn(
         rewriter, module, kWrapWinogradConv, paramTypes, i32Type);
     if (failed(funcOp))
       return failure();
-    SmallVector<Value, 18> args = {adaptor.getCtx(),
+    SmallVector<Value, 19> args = {adaptor.getCtx(),
                                    getOpStateSlotValue(op, rewriter, loc),
                                    input,
                                    weights,
@@ -90,7 +90,8 @@ struct WinogradConvOpLowering : public ConvertOpToLLVMPattern<WinogradConvOp> {
                                    i64Const(op.getFoldAtEnd() ? 1 : 0),
                                    i64Const(op.getFullTransform() ? 1 : 0),
                                    i64Const(act ? 1 : 0),
-                                   alphaValue};
+                                   alphaValue,
+                                   i64Const(op.getSpecialized() ? 1 : 0)};
     LLVM::CallOp::create(rewriter, loc, *funcOp, args);
     rewriter.eraseOp(op);
     return success();

@@ -24,6 +24,10 @@ input as a graph output (a runtime-owned buffer, copied).
 
 Winograd accumulates in fp32 through WMMA but transforms the input in fp16,
 so the tolerance is that of an fp16 conv.
+
+These cases gate with the shape rule (HIPDNN_EP_WINOGRAD_TABLE=none), so the
+arch's Winograd table cannot move them off Winograd; TestConvWinogradSpecialized
+runs a shape-specialized instance of the gfx1151 table.
 """
 
 import os
@@ -41,6 +45,12 @@ pytestmark = pytest.mark.skipif(
     or os.environ.get("HIPDNN_EP_WINOGRAD") != "1",
     reason="Winograd convs run only with HIPDNN_EP_ROCMLIR=1 and HIPDNN_EP_WINOGRAD=1",
 )
+
+
+@pytest.fixture(autouse=True)
+def _rule_gate(monkeypatch):
+    """Gate with the shape rule, not the arch's Winograd table."""
+    monkeypatch.setenv("HIPDNN_EP_WINOGRAD_TABLE", "none")
 
 
 def _make_model(n, in_c, out_c, h, w, bias, activation, seed=7):
@@ -184,11 +194,16 @@ def _winograd_config(attrs):
     return " ".join(parts)
 
 
-def _run_expecting_one_winograd(model_runner, monkeypatch, tmp_path, model, x):
+def _run_expecting_one_winograd(
+    model_runner, monkeypatch, tmp_path, model, x, attrs=None
+):
     """Run the sample with the compiled IR dumped, assert that exactly one
-    conv was configured as a Winograd kernel and return its config."""
+    conv was configured as a Winograd kernel and return its config. With
+    `attrs` (a dict), also fill it with that op's raw attributes."""
     dump_dir = tmp_path / "ir"
-    dump_dir.mkdir()
+    dump_dir.mkdir(exist_ok=True)
+    for old in dump_dir.glob("*.mlir"):
+        old.unlink()
     monkeypatch.setenv("HIPDNN_EP_IR_DUMP_PATH", str(dump_dir / "ir.mlir"))
     monkeypatch.setenv("HIPDNN_EP_IR_DUMP_AFTER_ONLY", "1")
     actual, expected = model_runner.run_sample(model, [x])
@@ -199,6 +214,10 @@ def _run_expecting_one_winograd(model_runner, monkeypatch, tmp_path, model, x):
     assert len(configured) == 1, (
         f"expected one Winograd conv, the compiled IR has {len(configured)}"
     )
+    if attrs is not None:
+        for item in configured[0].split(","):
+            name, _, value = item.partition("=")
+            attrs[name.strip()] = value.split(":")[0].strip()
     return actual, expected, _winograd_config(configured[0])
 
 
@@ -355,3 +374,81 @@ class TestConvWinogradRounding:
         compare_outputs(actual, expected, atol=1e-3, rtol=1e-3, cos_threshold=0.999)
         mismatch = float(np.mean(actual[0].astype(np.float16) != expected[0]))
         assert mismatch < 0.01, f"{mismatch:.3f} of the outputs differ from the CPU EP"
+
+
+# The gfx1151 Winograd table; its SPEC rows are compiled into the gfx1151 and
+# gfx11-generic kernel slices as shape-specialized instances.
+_GFX1151_TABLE = os.path.join(
+    os.path.dirname(__file__),
+    "..",
+    "..",
+    "..",
+    "lib",
+    "Dialect",
+    "Hip",
+    "Transforms",
+    "WinogradTables",
+    "gfx1151.inc",
+)
+_ROW = re.compile(r"^WINOGRAD_ROW\(([^)]*)\)", re.M)
+
+
+def _smallest_spec_row():
+    """The cheapest SPEC row of the gfx1151 table, preferring one whose
+    configuration also has a runtime-shape instance (for the bit-identity
+    check): (n, c, k, h, w, "nw,kw,sk,fe,ft") or None."""
+    try:
+        with open(_GFX1151_TABLE, encoding="utf-8") as f:
+            text = f.read()
+    except OSError:
+        return None
+    rows = []
+    for m in _ROW.finditer(text):
+        n, c, k, h, w, _use, _cfg, spec = (int(v) for v in m.group(1).split(","))
+        if spec:
+            config = ",".join(str(spec))
+            rows.append(
+                (config not in _INSTANCES, n * c * k * h * w, (n, c, k, h, w, config))
+            )
+    return min(rows)[2] if rows else None
+
+
+class TestConvWinogradSpecialized:
+    """A conv whose shape has a shape-specialized instance runs it
+    (specialized = true in the compiled IR) and matches the CPU EP; it is
+    bit-identical to the runtime-shape instance of the same configuration."""
+
+    def test_specialized_instance(self, model_runner, monkeypatch, tmp_path):
+        row = _smallest_spec_row()
+        if row is None:
+            pytest.skip("the gfx1151 Winograd table has no specialized shapes")
+        n, c, k, h, w, config = row
+        model = _make_pooled_model(n, c, k, h, w, "relu")
+        x = (
+            np.random.default_rng(2468)
+            .uniform(-1.0, 1.0, [n, c, h, w])
+            .astype(np.float16)
+        )
+        monkeypatch.setenv("HIPDNN_EP_WINOGRAD_TABLE", "gfx1151")
+        attrs = {}
+        spec_out, expected, used = _run_expecting_one_winograd(
+            model_runner, monkeypatch, tmp_path, model, x, attrs
+        )
+        nw, kw, sk, fe, ft = config.split(",")
+        assert used == f"nw={nw} kw={kw} sk={sk} fe={fe} ft={ft}"
+        assert attrs.get("specialized") == "true", attrs
+        compare_outputs(spec_out, expected, atol=2e-2, rtol=2e-2, cos_threshold=0.999)
+        _check_corner_tiles(spec_out[0], expected[0], n, h, w)
+        if config not in _INSTANCES:
+            return
+        # The same configuration as a runtime-shape instance.
+        monkeypatch.setenv("HIPDNN_EP_WINOGRAD_CONFIG", config)
+        attrs = {}
+        generic_out, _, used = _run_expecting_one_winograd(
+            model_runner, monkeypatch, tmp_path, model, x, attrs
+        )
+        assert attrs.get("specialized", "false") == "false", attrs
+        assert np.array_equal(
+            np.asarray(spec_out[0]).view(np.uint16),
+            np.asarray(generic_out[0]).view(np.uint16),
+        ), "specialized and runtime-shape instances differ"

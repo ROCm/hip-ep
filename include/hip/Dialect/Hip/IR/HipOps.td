@@ -842,6 +842,11 @@ def Hip_WinogradConvOp : Hip_DpsOp_AutoReify<
     `full_transform` also says which filter store the kernel reads; the
     runtime builds that store from `weights` once per op state.
 
+    `specialized` asks for the instance compiled for exactly this shape and
+    configuration (generated from the arch's Winograd table); the runtime
+    falls back to a runtime-shape instance with the same filter store when
+    the kernel library has none.
+
     `input_guard_bytes` is the number of bytes before and after `input` that
     the kernel may read (its buffer descriptor is widened by that much so the
     edge tiles' vector loads stay in range). When it is non-zero the input
@@ -875,7 +880,8 @@ def Hip_WinogradConvOp : Hip_DpsOp_AutoReify<
     DefaultValuedAttr<I64Attr, "1">:$channel_split,
     DefaultValuedAttr<BoolAttr, "false">:$fold_at_end,
     DefaultValuedAttr<BoolAttr, "false">:$full_transform,
-    DefaultValuedAttr<I64Attr, "0">:$input_guard_bytes
+    DefaultValuedAttr<I64Attr, "0">:$input_guard_bytes,
+    DefaultValuedAttr<BoolAttr, "false">:$specialized
   );
 
   let assemblyFormat = [{

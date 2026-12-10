@@ -5,10 +5,11 @@
 //===- winograd_conv_kernel.hip - AOT Winograd F(2x2, 3x3) conv entry -----===//
 //
 // hip_winograd_f23_conv_f16 picks the compiled instance for a configuration
-// and launches it. The instances live in winograd_conv_nw<waves>.hip; which
-// configurations exist is the instance list there, and the compiler only
-// assigns configurations from that list (chooseWinogradConfig in
-// lib/Compiler/WinogradKernel.cpp).
+// and launches it. The runtime-shape instances live in
+// winograd_conv_nw<waves>.hip; the rule (chooseWinogradConfig in
+// lib/Compiler/WinogradKernel.cpp) and the Winograd tables' CFG column only
+// assign configurations from that list. The shape-specialized instances are
+// generated from the tables' SPEC column (cmake/winograd_spec.cmake).
 //
 //===----------------------------------------------------------------------===//
 
@@ -19,6 +20,24 @@
 #include "hip_custom_kernels.h"
 #include "winograd_conv.h"
 
+namespace {
+
+int launchRuntimeShape(const HipWinogradArgs &a, int waves, int outBlocks,
+                       int channelSplit, bool fe, bool ft) {
+  switch (waves) {
+  case 2:
+    return hip_winograd_launch_nw2(a, outBlocks, channelSplit, fe, ft);
+  case 4:
+    return hip_winograd_launch_nw4(a, outBlocks, channelSplit, fe, ft);
+  case 8:
+    return hip_winograd_launch_nw8(a, outBlocks, channelSplit, fe, ft);
+  default:
+    return -2;
+  }
+}
+
+} // namespace
+
 extern "C" int hip_winograd_f23_conv_f16(void *stream, const void *x,
                                          const void *store, const void *bias,
                                          void *y, int64_t N, int64_t C,
@@ -26,7 +45,7 @@ extern "C" int hip_winograd_f23_conv_f16(void *stream, const void *x,
                                          int waves, int out_blocks,
                                          int channel_split, int fold_at_end,
                                          int full_transform, int act,
-                                         float alpha) {
+                                         float alpha, int specialized) {
   if (!x || !store || !y || N <= 0 || C <= 0 || H <= 0 || W <= 0 || K <= 0)
     return -1;
   // The kernel indexes with 32-bit unsigned offsets.
@@ -47,14 +66,25 @@ extern "C" int hip_winograd_f23_conv_f16(void *stream, const void *x,
   a.alpha = alpha;
   a.act = act ? 1 : 0;
   const bool fe = fold_at_end != 0, ft = full_transform != 0;
-  switch (waves) {
-  case 2:
-    return hip_winograd_launch_nw2(a, out_blocks, channel_split, fe, ft);
-  case 4:
-    return hip_winograd_launch_nw4(a, out_blocks, channel_split, fe, ft);
-  case 8:
-    return hip_winograd_launch_nw8(a, out_blocks, channel_split, fe, ft);
-  default:
-    return -2;
+  if (specialized) {
+    int count = 0;
+    const HipWinogradSpec *specs = hip_winograd_specs(&count);
+    for (int i = 0; i < count; ++i) {
+      const HipWinogradSpec &s = specs[i];
+      if (s.n == a.n && s.c == a.c && s.h == a.h && s.w == a.w &&
+          s.k == a.k && s.waves == waves && s.outBlocks == out_blocks &&
+          s.channelSplit == channel_split && s.foldAtEnd == fe &&
+          s.fullTransform == ft)
+        return s.launch(a);
+    }
   }
+  int status = launchRuntimeShape(a, waves, out_blocks, channel_split, fe, ft);
+  // A specialized configuration need not have a runtime-shape instance
+  // (channel-split ones do not): fall back to the default instance that reads
+  // the same filter store, so an artifact compiled against another kernel
+  // library (or slice) still runs.
+  if (status == -2 && specialized)
+    status = ft ? launchRuntimeShape(a, 4, 3, 1, false, true)
+                : launchRuntimeShape(a, 4, 1, 1, true, false);
+  return status;
 }

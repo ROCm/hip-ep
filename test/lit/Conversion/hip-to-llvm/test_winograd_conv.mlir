@@ -6,7 +6,8 @@
 // hip.winograd_conv calls wrap_winograd_conv_aot with its op-state slot, the
 // input, filter, bias (null when absent) and output pointers, N, C, H, W, K,
 // the configuration (waves, out_blocks, channel_split, fold_at_end,
-// full_transform) and the activation as (act, alpha).
+// full_transform), the activation as (act, alpha) and `specialized` (1: the
+// instance compiled for this shape).
 
 module {
   // CHECK-LABEL: llvm.func @winograd_bias
@@ -25,12 +26,13 @@ module {
     // CHECK-DAG: %[[NW:.*]] = llvm.mlir.constant(4 : i64) : i64
     // CHECK-DAG: %[[KW:.*]] = llvm.mlir.constant(5 : i64) : i64
     // CHECK-DAG: %[[ALPHA:.*]] = llvm.mlir.constant(1.000000e-01 : f64) : f64
-    // CHECK: llvm.call @wrap_winograd_conv_aot(%[[CTX]], %[[SLOT]], %{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}, %[[N]], %[[C]], %[[H]], %[[W]], %[[K]], %[[NW]], %[[KW]], %{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}, %[[ALPHA]])
+    // CHECK: %[[SPEC:.*]] = llvm.mlir.constant(1 : i64) : i64
+    // CHECK-NEXT: llvm.call @wrap_winograd_conv_aot(%[[CTX]], %[[SLOT]], %{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}, %[[N]], %[[C]], %[[H]], %[[W]], %[[K]], %[[NW]], %[[KW]], %{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}, %[[ALPHA]], %[[SPEC]])
     hip.winograd_conv(%ctx) ins(%x, %w, %b : memref<3x16x6x10xf16, 1>,
                                 memref<48x16x3x3xf16, 1>, memref<48xf16, 1>)
         outs(%y : memref<3x48x6x10xf16, 1>)
         {activation = "leaky_relu", alpha = 0.1 : f64, waves = 4 : i64,
-         out_blocks = 5 : i64, full_transform = true,
+         out_blocks = 5 : i64, full_transform = true, specialized = true,
          hip.op_state_slot = 7 : i32}
     return
   }
@@ -48,7 +50,8 @@ module {
     // CHECK-DAG: %[[NULL:.*]] = llvm.mlir.zero : !llvm.ptr
     // CHECK-DAG: %[[NW:.*]] = llvm.mlir.constant(8 : i64) : i64
     // CHECK-DAG: %[[ZERO:.*]] = llvm.mlir.constant(0.000000e+00 : f64) : f64
-    // CHECK: llvm.call @wrap_winograd_conv_aot(%{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}, %[[NULL]], %{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}, %[[NW]], %{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}, %[[ZERO]])
+    // CHECK: %[[SPEC:.*]] = llvm.mlir.constant(0 : i64) : i64
+    // CHECK-NEXT: llvm.call @wrap_winograd_conv_aot(%{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}, %[[NULL]], %{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}, %[[NW]], %{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}, %[[ZERO]], %[[SPEC]])
     hip.winograd_conv(%ctx) ins(%x, %w : memref<1x16x6x10xf16, 1>,
                                 memref<32x16x3x3xf16, 1>)
         outs(%y : memref<1x32x6x10xf16, 1>)

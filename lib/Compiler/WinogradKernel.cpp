@@ -6,7 +6,8 @@
 //
 // The Winograd conv kernels are compiled ahead of time into
 // custom_kernels_<arch> (lib/Runtime/Kernels/hip/winograd), with the shape as
-// kernel arguments. While a model compiles, each hip.winograd_conv only gets
+// kernel arguments, plus instances specialized to the hot shapes of an arch's
+// Winograd table. While a model compiles, each hip.winograd_conv only gets
 // its configuration (which compiled instance runs it) and its input guard.
 // Nothing is built or timed here.
 //
@@ -80,8 +81,23 @@ LogicalResult assignWinogradConfigs(ModuleOp module, llvm::raw_ostream *log,
   module.walk([&](WinogradConvOp op) {
     auto x = cast<ShapedType>(op.getInput().getType()).getShape();
     const int64_t k = cast<ShapedType>(op.getWeights().getType()).getDimSize(0);
-    const WinogradConfig config =
-        forced ? *forced : chooseWinogradConfig(x[0], x[1], x[2], x[3], k);
+    // hip-winograd-conv already set the configuration of a conv that a
+    // Winograd table row decided (waves != 0); the rest take the rule's.
+    WinogradConfig config;
+    if (forced) {
+      config = *forced;
+    } else if (op.getWaves() != 0) {
+      config.waves = op.getWaves();
+      config.outBlocks = op.getOutBlocks();
+      config.channelSplit = op.getChannelSplit();
+      config.foldAtEnd = op.getFoldAtEnd();
+      config.fullTransform = op.getFullTransform();
+    } else {
+      config = chooseWinogradConfig(x[0], x[1], x[2], x[3], k);
+    }
+    // A forced configuration is a runtime-shape instance.
+    if (forced)
+      op.setSpecializedAttr(BoolAttr::get(ctx, false));
     op.setWavesAttr(IntegerAttr::get(i64, config.waves));
     op.setOutBlocksAttr(IntegerAttr::get(i64, config.outBlocks));
     op.setChannelSplitAttr(IntegerAttr::get(i64, config.channelSplit));
@@ -92,11 +108,11 @@ LogicalResult assignWinogradConfigs(ModuleOp module, llvm::raw_ostream *log,
       return;
     std::string line = llvm::formatv(
         "[winograd] config {0}x{1}x{2}x{3}->{4} {5} {6} {7:f2}: nw={8} "
-        "kw={9} sk={10} fe={11} ft={12}",
+        "kw={9} sk={10} fe={11} ft={12} spec={13}",
         x[0], x[1], x[2], x[3], k, op.getBias() ? "true" : "false",
         op.getActivation(), op.getAlpha().convertToDouble(), config.waves,
         config.outBlocks, config.channelSplit, config.foldAtEnd ? 1 : 0,
-        config.fullTransform ? 1 : 0);
+        config.fullTransform ? 1 : 0, op.getSpecialized() ? 1 : 0);
     if (logged.insert(line).second)
       *log << line << "\n";
   });

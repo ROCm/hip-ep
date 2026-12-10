@@ -4,11 +4,13 @@ Licensed under the MIT License.
 -->
 # Winograd F(2x2, 3x3) fp16 convolution
 
-With `HIPDNN_EP_ROCMLIR=1` and `HIPDNN_EP_WINOGRAD=1`, eligible fp16 3x3
-convolutions run as one fused Winograd F(2x2, 3x3) kernel instead of a rocMLIR
-conv kernel. The kernel is MIGraphX's `winograd_conv_f23_wmma`
-(`third_party/migraphx`, MIT), compiled ahead of time. It needs WMMA, so it is
-enabled for gfx1151 and the gfx12 family only.
+With `HIPDNN_EP_ROCMLIR=1`, eligible fp16 3x3 convolutions can run as one fused
+Winograd F(2x2, 3x3) kernel instead of a rocMLIR conv kernel. The kernel is
+MIGraphX's `winograd_conv_f23_wmma` (`third_party/migraphx`, MIT), compiled
+ahead of time. It needs WMMA, so it exists for gfx1151 and the gfx12 family
+only. Which convs use it, and with which kernel, comes from a per-arch table
+(see "Eligibility and gate"): an arch with a table runs Winograd by default,
+others only with `HIPDNN_EP_WINOGRAD=1`. `HIPDNN_EP_WINOGRAD=0` turns it off.
 
 ## Ahead-of-time kernels
 
@@ -34,6 +36,9 @@ used:
    constant filter into the kernel's store (C innermost: `T = G g` as
    `[4, 3, K, C]`, or the raw `g` as `[3, 3, K, C]`), kept in the op state.
    Each call then launches the instance through `hip_winograd_f23_conv_f16`.
+
+The hot shapes of an arch's table also get instances compiled for exactly
+that shape (see "Shape-specialized instances").
 
 Each instance has its own work-group size (MIGraphX's flat work-group size
 attribute, which the register allocation depends on), so the instances are
@@ -124,17 +129,62 @@ Two accuracy gates keep convs on rocMLIR whatever their shape:
   flow network alone took the model's rel_l2 against the CPU EP from 6.8e-3 to
   1.74e-2.
 
-The performance gate is MIGraphX's NCHW fp16 heuristic
+The performance gate (`admitsShape` in `WinogradConv.cpp`, after the
+accuracy gates, which it cannot reopen) is a per-arch table
+(`lib/Dialect/Hip/Transforms/WinogradTables/<arch>.inc`, `WinogradTable.h`).
+Each row is one conv shape, `WINOGRAD_ROW(N, C, K, H, W, USE, CFG, SPEC)`:
+
+- `USE`: the best runtime-shape instance beats the direct rocMLIR conv by more
+  than 3% (measured per shape on single-conv models fed by a pooled producer,
+  net of that producer);
+- `CFG`: that instance, as the digits `nw kw sk fe ft` (41110 = 4 waves, 1
+  output block, no channel split, fold at end, `T` store); 0 = the rule's
+  choice;
+- `SPEC`: the configuration of a shape-specialized instance compiled for
+  exactly this shape (0 = none), set only where that kernel beats the direct
+  conv by more than 3%.
+
+A conv takes, in order: its exact row's specialized instance; its exact row
+(`USE`, `CFG`); the nearest row whose distance, the sum of the |log2| ratios
+of N, C, K, H and W, is at most 1 (ties go to no; it inherits `USE` and
+`CFG`); with no row in range, the shape rule. The pass records a row's
+configuration on the op; the compiler chooses it for a rule decision.
+
+The shape rule (`isProfitable`; also the gate of an arch without a table, and
+with `HIPDNN_EP_WINOGRAD_TABLE=none`) is MIGraphX's NCHW fp16 heuristic
 (`winograd_f23_profitable`), minus the band where hip-ep's tuned rocMLIR conv
 is faster: both channel counts at least 511 with a spatial side of at most 32.
 That band came from timing the Winograd kernel against hip-ep's tuned rocMLIR
-convs on the conv shapes of a set of fp16 image models. It is one function,
-`admitsShape` in `WinogradConv.cpp`, so a per-arch table of measured in-model
-yes/no verdicts per conv shape can later narrow it (and switch Winograd on by
-default for an arch that has one) without touching the accuracy gates. Such
-verdicts depend on what Winograd displaces in each model (fusions,
-channels-last chains of the surrounding rocMLIR kernels), so they have to be
-measured on the build that ships them.
+convs on the conv shapes of a set of fp16 image models.
+
+`HIPDNN_EP_WINOGRAD_TABLE=<arch>` gates with another arch's built-in table
+(`test` is a fixed table for the LIT tests). Per-shape verdicts can differ
+in a model from what Winograd displaces there (fusions, channels-last chains
+of the surrounding rocMLIR kernels), so a table is confirmed in-model on the
+build that ships it; a shape that loses there is set to no.
+
+## Shape-specialized instances
+
+`lib/Runtime/Kernels/cmake/winograd_spec.cmake` reads the tables at configure
+time and generates one TU per `SPEC` row
+(`winograd_spec/<slice>/hip_winograd_spec_<shape>_<config>.hip`) plus the list
+of them (`winograd_spec_table.hip`). The instance is the same template and
+epilogue as the runtime-shape ones, but N, C, H, W and K are template
+parameters and the input, filter store and output are MIGraphX compile-time
+tensor views, as in MIGraphX's own per-shape build; the bias and the
+activation stay arguments. Any template configuration can be specialized,
+including the channel-split ones that have no runtime-shape instance. A
+table's instances go into every kernel slice its arch may load (gfx1151:
+`gfx1151` and `gfx11-generic`); at most 64 per slice (each about 15 KB of
+compressed code and one -O3 compile).
+
+The op's `specialized` attribute reaches `hip_winograd_f23_conv_f16`, which
+launches the instance with that exact shape and configuration. A library
+without one (another slice, another build) runs the runtime-shape instance of
+the configuration, or the default instance that reads the same filter store
+(4,1,1,1,0 for `T`, 4,3,1,0,1 for the raw filter). `HIPDNN_EP_WINOGRAD_SPEC=0`
+ignores `SPEC` (exact rows then use `USE` and `CFG`), to measure the
+specialized instances against the runtime-shape ones.
 
 ## Configuration
 
@@ -146,16 +196,19 @@ argument they ran about 1.6x slower than the per-shape kernels).
 `chooseWinogradConfig` picks by shape: four waves with fold-at-end and the `T`
 store by default, three output blocks with the raw filter for a narrow output
 over a large image, and eight waves for large channel counts. Nothing is timed
-at session start. `HIPDNN_EP_WINOGRAD_CONFIG="waves,out_blocks,channel_split,
-fold_at_end,full_transform"` forces one instance for every Winograd conv
-(tests, offline sweeps); a configuration that was not compiled fails at run
-time with -2.
+at session start; a table row's `CFG` (or `SPEC`) overrides the rule's choice.
+`HIPDNN_EP_WINOGRAD_CONFIG="waves,out_blocks,channel_split,
+fold_at_end,full_transform"` forces one runtime-shape instance for every
+Winograd conv (tests, offline sweeps; the gate is unchanged); a configuration
+that was not compiled fails at run time with -2.
 
 ## Cache identity
 
-`HIPDNN_EP_WINOGRAD` changes which convolutions run as rocMLIR kernels, so the
-artifact target gets a `+winograd` suffix (`+winograd=<config>` with
-`HIPDNN_EP_WINOGRAD_CONFIG`).
+Winograd changes which convolutions run as rocMLIR kernels, so the artifact
+target gets a `+winograd:<table version>` suffix (`+winograd:rule` for the
+shape rule; `:nospec` appended with `HIPDNN_EP_WINOGRAD_SPEC=0`, `=<config>`
+with `HIPDNN_EP_WINOGRAD_CONFIG`). Every table carries a
+`WINOGRAD_TABLE_VERSION`, bumped with any row change.
 
 ## Not covered
 

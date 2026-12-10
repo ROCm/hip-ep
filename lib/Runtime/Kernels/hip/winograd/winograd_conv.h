@@ -38,3 +38,17 @@ int hip_winograd_launch_nw4(const HipWinogradArgs &a, int outBlocks,
 int hip_winograd_launch_nw8(const HipWinogradArgs &a, int outBlocks,
                             int channelSplit, bool foldAtEnd,
                             bool fullTransform);
+
+// A shape-specialized instance compiled into this library (generated from the
+// arch's Winograd table, see cmake/winograd_spec.cmake): its shape, its
+// configuration and its launcher.
+struct HipWinogradSpec {
+  uint32_t n, c, h, w, k;
+  int waves, outBlocks, channelSplit;
+  bool foldAtEnd, fullTransform;
+  int (*launch)(const HipWinogradArgs &a);
+};
+
+// The shape-specialized instances of this library (generated
+// winograd_spec_table.hip); sets `count`, null when there are none.
+const HipWinogradSpec *hip_winograd_specs(int *count);

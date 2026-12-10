@@ -24,6 +24,7 @@
 #include "hip/Dialect/Hip/IR/HipConstantData.h"
 #include "hip/Dialect/Hip/IR/HipDialect.h"
 #include "hip/Dialect/Hip/Transforms/Passes.h"
+#include "hip/Dialect/Hip/Transforms/WinogradTable.h"
 #include "hip/artifact_abi.h"
 
 #include <llvm/ADT/SmallPtrSet.h>
@@ -32,6 +33,7 @@
 #include <mlir/IR/PatternMatch.h>
 
 #include <algorithm>
+#include <optional>
 
 namespace mlir::hip {
 #define GEN_PASS_DEF_WINOGRADCONVPASS
@@ -119,63 +121,87 @@ llvm::SmallPtrSet<Operation *, 16> findWarpCoordinateConvs(func::FuncOp func) {
   return convs;
 }
 
-// The performance decision for an eligible [n, c, h, w] -> [n, k, h, w] conv.
-// Today this is the shape rule (isProfitable) on every arch. A per-arch table
-// of measured in-model verdicts can narrow it here later (see "Eligibility and
-// gate" in docs/design/winograd-conv.md); the accuracy gates stay in
+// The performance decision for an eligible [n, c, h, w] -> [n, k, h, w] conv,
+// and the kernel when a table row picks one: the per-arch table's
+// specialized, exact or nearest row, else the shape rule (isProfitable, with
+// the configuration left to the compiler). The accuracy gates stay in
 // isEligible and the warp-coordinate check, so a table cannot reopen them.
-bool admitsShape(int64_t n, int64_t c, int64_t k, int64_t h, int64_t w) {
-  (void)n;
-  return isProfitable(c, k, h, w);
+// See "Eligibility and gate" in docs/design/winograd-conv.md.
+struct ShapeDecision {
+  bool use = false;
+  WinogradKernelDigits kernel; // waves 0: the compiler chooses
+  bool specialized = false;
+};
+
+ShapeDecision admitsShape(ArrayRef<WinogradTableRow> table, bool specialize,
+                          int64_t n, int64_t c, int64_t k, int64_t h,
+                          int64_t w) {
+  ShapeDecision d;
+  const WinogradTableDecision row =
+      lookupWinogradTable(table, n, c, k, h, w, specialize);
+  if (row.source == WinogradTableDecision::Source::None) {
+    d.use = isProfitable(c, k, h, w);
+    return d;
+  }
+  d.use = row.use;
+  // A row without a valid kernel leaves the choice to the compiler.
+  if (d.use && decodeWinogradKernel(row.cfg, d.kernel))
+    d.specialized = row.specialized;
+  return d;
 }
 
-bool isEligible(ConvOp conv) {
+std::optional<ShapeDecision>
+isEligible(ConvOp conv, ArrayRef<WinogradTableRow> table, bool specialize) {
   auto input = dyn_cast<RankedTensorType>(conv.getInput().getType());
   auto weights = dyn_cast<RankedTensorType>(conv.getWeights().getType());
   auto output = dyn_cast<RankedTensorType>(conv.getOutput().getType());
   if (!input || !weights || !output || !input.hasStaticShape() ||
       !weights.hasStaticShape() || !output.hasStaticShape() ||
       input.getRank() != 4 || weights.getRank() != 4)
-    return false;
+    return std::nullopt;
   if (!input.getElementType().isF16() || !weights.getElementType().isF16() ||
       !output.getElementType().isF16())
-    return false;
+    return std::nullopt;
   if (!isI64Array(conv.getKernelShape(), {3, 3}) ||
       !isI64Array(conv.getStrides(), {1, 1}) ||
       !isI64Array(conv.getDilations(), {1, 1}) ||
       !isI64Array(conv.getPads(), {1, 1, 1, 1}) || conv.getGroup() != 1)
-    return false;
+    return std::nullopt;
   // The runtime builds the filter store once per session, so the filter must
   // be a model constant.
   if (!conv.getWeights().getDefiningOp<ConstantOp>())
-    return false;
+    return std::nullopt;
   if (Value bias = conv.getBias()) {
     auto b = dyn_cast<RankedTensorType>(bias.getType());
     if (!b || !b.getElementType().isF16())
-      return false;
+      return std::nullopt;
   }
   if (isAbsorbedView(conv.getInput()))
-    return false;
+    return std::nullopt;
   // The kernel reads a few bytes around its input, so the input must sit in
   // a runtime pool (hip-winograd-guard-inputs). hip-pool-allocs only pools
   // allocations in the function's entry block, so a conv in a nested region
   // could not get a pooled copy of its input.
   auto func = conv->getParentOfType<func::FuncOp>();
   if (!func || conv->getBlock() != &func.getBody().front())
-    return false;
+    return std::nullopt;
   // The kernel addresses its input with 32-bit byte offsets, and the
   // descriptor range includes the guard bytes on each side.
   if (input.getNumElements() * 2 + 2 * hipdnn::abi::kWinogradInputGuardBytes >=
       (int64_t{1} << 31))
-    return false;
+    return std::nullopt;
   ArrayRef<int64_t> x = input.getShape(), w = weights.getShape();
   // An odd input channel count (concat-fed convs) loses accuracy in this
   // kernel: per-conv rel_l2 vs an fp32 reference is 3-15x the fp16 rounding
   // floor for C = 49, 51, 403, 635, 659, 727 and 1091, against 2.6-2.8x for
   // every even C measured (50 and 52 included), on gfx1150 and gfx1151.
   if (x[1] % 2 != 0)
-    return false;
-  return admitsShape(x[0], x[1], w[0], x[2], x[3]);
+    return std::nullopt;
+  ShapeDecision d =
+      admitsShape(table, specialize, x[0], x[1], w[0], x[2], x[3]);
+  if (!d.use)
+    return std::nullopt;
+  return d;
 }
 
 // True for a constant whose every element is 0.
@@ -221,16 +247,25 @@ Epilogue findEpilogue(ConvOp conv) {
 }
 
 struct WinogradConvPass : public impl::WinogradConvPassBase<WinogradConvPass> {
+  using impl::WinogradConvPassBase<WinogradConvPass>::WinogradConvPassBase;
+
   void runOnOperation() override {
+    ArrayRef<WinogradTableRow> rows = winogradTable(table);
+    if (!table.empty() && rows.empty()) {
+      getOperation().emitError("no built-in Winograd table '") << table << "'";
+      return signalPassFailure();
+    }
     llvm::SmallPtrSet<Operation *, 16> warpConvs =
         findWarpCoordinateConvs(getOperation());
-    SmallVector<ConvOp> convs;
+    SmallVector<std::pair<ConvOp, ShapeDecision>> convs;
     getOperation().walk([&](ConvOp op) {
-      if (!warpConvs.contains(op) && isEligible(op))
-        convs.push_back(op);
+      if (warpConvs.contains(op))
+        return;
+      if (std::optional<ShapeDecision> d = isEligible(op, rows, specialize))
+        convs.emplace_back(op, *d);
     });
     IRRewriter rewriter(&getContext());
-    for (ConvOp conv : convs) {
+    for (auto [conv, d] : convs) {
       Epilogue e = findEpilogue(conv);
       Operation *replaced = e.op ? e.op : conv.getOperation();
       Value output = e.op ? e.output : conv.getOutput();
@@ -240,11 +275,13 @@ struct WinogradConvPass : public impl::WinogradConvPassBase<WinogradConvPass> {
           conv.getInput(), conv.getWeights(), conv.getBias(), output,
           rewriter.getStringAttr(e.activation),
           rewriter.getF64FloatAttr(e.alpha),
-          /*waves=*/rewriter.getI64IntegerAttr(0),
-          /*out_blocks=*/rewriter.getI64IntegerAttr(1),
-          /*channel_split=*/rewriter.getI64IntegerAttr(1),
-          /*fold_at_end=*/rewriter.getBoolAttr(false),
-          /*full_transform=*/rewriter.getBoolAttr(false));
+          /*waves=*/rewriter.getI64IntegerAttr(d.kernel.waves),
+          /*out_blocks=*/rewriter.getI64IntegerAttr(d.kernel.outBlocks),
+          /*channel_split=*/rewriter.getI64IntegerAttr(d.kernel.channelSplit),
+          /*fold_at_end=*/rewriter.getBoolAttr(d.kernel.foldAtEnd),
+          /*full_transform=*/rewriter.getBoolAttr(d.kernel.fullTransform),
+          /*input_guard_bytes=*/rewriter.getI64IntegerAttr(0),
+          /*specialized=*/rewriter.getBoolAttr(d.specialized));
       rewriter.replaceOp(replaced, wg->getResults());
       if (e.op)
         rewriter.eraseOp(conv);

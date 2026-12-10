@@ -528,7 +528,7 @@ int wrap_winograd_conv_aot(RuntimeState *state, int32_t op_state_slot,
                            int64_t H, int64_t W, int64_t K, int64_t waves,
                            int64_t out_blocks, int64_t channel_split,
                            int64_t fold_at_end, int64_t full_transform,
-                           int64_t act, double alpha) {
+                           int64_t act, double alpha, int64_t specialized) {
   (void)op_state_slot;
   (void)input;
   (void)weights;
@@ -539,11 +539,12 @@ int wrap_winograd_conv_aot(RuntimeState *state, int32_t op_state_slot,
   }
   MOCK_PRINT("[MOCK] wrap_winograd_conv_aot(%lldx%lldx%lldx%lld->%lld, "
              "nw=%lld kw=%lld sk=%lld fe=%lld ft=%lld, bias=%d, act=%lld, "
-             "alpha=%g)\n",
+             "alpha=%g, spec=%lld)\n",
              (long long)N, (long long)C, (long long)H, (long long)W,
              (long long)K, (long long)waves, (long long)out_blocks,
              (long long)channel_split, (long long)fold_at_end,
-             (long long)full_transform, bias ? 1 : 0, (long long)act, alpha);
+             (long long)full_transform, bias ? 1 : 0, (long long)act, alpha,
+             (long long)specialized);
   return 0;
 }
 
