@@ -179,6 +179,44 @@ struct RoundedRmsNormOpLowering : ConvertOpToLLVMPattern<RoundedRmsNormOp> {
   }
 };
 
+struct JointRoundedRmsLowering : ConvertOpToLLVMPattern<JointRoundedRmsOp> {
+  using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
+  LogicalResult matchAndRewrite(JointRoundedRmsOp op, OpAdaptor adaptor,
+                                ConversionPatternRewriter &rw) const override {
+    for (Value v : op->getOperands().drop_front())
+      if (!cast<MemRefType>(v.getType()).getLayout().isIdentity())
+        return rw.notifyMatchFailure(op, "requires contiguous buffers");
+    auto loc = op.getLoc();
+    auto ptr = getPtrType();
+    auto i32 = rw.getI32Type();
+    SmallVector<Type> types(
+        7, ptr); // context, two (input, gain) pairs, scalar, destination
+    types.append(5, i32); // B, H, S0, S1, token_major
+    types.push_back(rw.getF32Type());
+    auto fn = LLVM::lookupOrCreateFn(rw, op->getParentOfType<ModuleOp>(),
+                                     "wrap_joint_rounded_rms", types, i32);
+    if (failed(fn))
+      return failure();
+    SmallVector<Value> args{adaptor.getCtx()};
+    for (Value desc : adaptor.getOperands().drop_front())
+      args.push_back(extractContiguousMemRefPtr(desc, rw, loc));
+    auto dim = [](Value v, int axis) {
+      return cast<MemRefType>(v.getType()).getDimSize(axis);
+    };
+    int seq = op.getTokenMajor() ? 1 : 2;
+    for (int64_t n : {dim(op.getOutput(), 0), dim(op.getOutput(), 1),
+                      dim(op.getFirst(), seq), dim(op.getSecond(), seq),
+                      int64_t(op.getTokenMajor())})
+      args.push_back(
+          LLVM::ConstantOp::create(rw, loc, i32, rw.getI32IntegerAttr(n)));
+    args.push_back(LLVM::ConstantOp::create(rw, loc, rw.getF32Type(),
+                                            op.getEpsilonAttr()));
+    LLVM::CallOp::create(rw, loc, *fn, args);
+    rw.eraseOp(op);
+    return success();
+  }
+};
+
 // hip.skip_rms_norm lowering with dynamic shape support
 struct SkipRmsNormOpLowering : public ConvertOpToLLVMPattern<SkipRmsNormOp> {
   using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
@@ -1059,11 +1097,11 @@ struct HyperConnectionPostMixNormOpLowering
 void populateNormLoweringPatterns(const LLVMTypeConverter &converter,
                                   RewritePatternSet &patterns) {
   patterns
-      .add<RmsNormOpLowering, RoundedRmsNormOpLowering, SkipRmsNormOpLowering,
-           LayerNormOpLowering, SkipLayerNormOpLowering, InstanceNormOpLowering,
-           BatchNormOpLowering, GroupNormOpLowering, GatedRmsNormOpLowering,
-           EngramGateOpLowering, HyperConnectionPreMixOpLowering,
-           HyperConnectionPostMixOpLowering,
+      .add<RmsNormOpLowering, RoundedRmsNormOpLowering, JointRoundedRmsLowering,
+           SkipRmsNormOpLowering, LayerNormOpLowering, SkipLayerNormOpLowering,
+           InstanceNormOpLowering, BatchNormOpLowering, GroupNormOpLowering,
+           GatedRmsNormOpLowering, EngramGateOpLowering,
+           HyperConnectionPreMixOpLowering, HyperConnectionPostMixOpLowering,
            HyperConnectionPostMixNormOpLowering>(converter);
 }
 

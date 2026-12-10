@@ -138,16 +138,12 @@ constexpr int kRoundedRmsLanes = 32;
 constexpr int kRoundedRmsRows = kRmsNormBlockSize / kRoundedRmsLanes;
 
 template <bool Scaled>
-__device__ __forceinline__ void rounded_rms_row(
+__device__ __forceinline__ void store_rounded_rms_row(
     const __half *__restrict__ input, const __half *__restrict__ gain,
-    __half *__restrict__ output, int64_t rows, float epsilon,
-    const __half *post_scale) {
+    __half *__restrict__ output, int64_t inputRow, int64_t outputRow,
+    float epsilon, const __half *post_scale) {
   const int lane = threadIdx.x % kRoundedRmsLanes;
-  const int64_t row = static_cast<int64_t>(blockIdx.x) * kRoundedRmsRows +
-                      threadIdx.x / kRoundedRmsLanes;
-  if (row >= rows)
-    return;
-  const int64_t i = row * 64 + lane;
+  const int64_t i = inputRow * 64 + lane;
   const float a = __half2float(input[i]), b = __half2float(input[i + 32]);
   // The squares of finite FP16 values are exactly representable in FP32.
   float sum = a * a + b * b;
@@ -163,8 +159,21 @@ __device__ __forceinline__ void rounded_rms_row(
     y0 = __hmul(y0, alpha);
     y1 = __hmul(y1, alpha);
   }
-  output[i] = y0;
-  output[i + 32] = y1;
+  const int64_t j = outputRow * 64 + lane;
+  output[j] = y0;
+  output[j + 32] = y1;
+}
+
+template <bool Scaled>
+__device__ __forceinline__ void
+rounded_rms_row(const __half *__restrict__ input,
+                const __half *__restrict__ gain, __half *__restrict__ output,
+                int64_t rows, float epsilon, const __half *post_scale) {
+  const int64_t row = static_cast<int64_t>(blockIdx.x) * kRoundedRmsRows +
+                      threadIdx.x / kRoundedRmsLanes;
+  if (row < rows)
+    store_rounded_rms_row<Scaled>(input, gain, output, row, row, epsilon,
+                                  post_scale);
 }
 
 __global__ __launch_bounds__(kRmsNormBlockSize) void hip_rounded_rms_norm_kernel(
@@ -178,6 +187,28 @@ __global__ __launch_bounds__(kRmsNormBlockSize) void hip_rounded_rms_norm_scaled
     __half *__restrict__ output, int64_t rows, float epsilon,
     const __half *__restrict__ post_scale) {
   rounded_rms_row<true>(input, gain, output, rows, epsilon, post_scale);
+}
+
+// One logical wave owns one complete row in the final contiguous BHSD
+// destination. Grid Y/Z select H/B without a runtime division per row.
+__global__
+__launch_bounds__(kRmsNormBlockSize) void hip_joint_rounded_rms_kernel(
+    const __half *first, const __half *first_gain, const __half *second,
+    const __half *second_gain, const __half *post_scale,
+    __half *__restrict__ output, unsigned s0, unsigned s1, bool token_major,
+    float epsilon) {
+  unsigned t = blockIdx.x * kRoundedRmsRows + threadIdx.x / kRoundedRmsLanes;
+  if (t >= s0 + s1)
+    return;
+  unsigned h = blockIdx.y, b = blockIdx.z, heads = gridDim.y;
+  bool left = t < s0;
+  unsigned length = left ? s0 : s1, local = left ? t : t - s0;
+  unsigned bh = b * heads + h;
+  unsigned src =
+      token_major ? (b * length + local) * heads + h : bh * length + local;
+  store_rounded_rms_row<true>(left ? first : second,
+                              left ? first_gain : second_gain, output, src,
+                              bh * (s0 + s1) + t, epsilon, post_scale);
 }
 
 // One logical wave per narrow row, eight rows per block. The shuffle tree
@@ -494,6 +525,32 @@ extern "C" int hip_rounded_rms_norm_scaled(void *stream, const void *input,
                                            const void *post_scale) {
   return launch_rounded_rms<true>(stream, input, gain, output, rows, epsilon,
                                   post_scale);
+}
+
+extern "C" int hip_joint_rounded_rms(void *stream, const void *first,
+                                     const void *first_gain, const void *second,
+                                     const void *second_gain,
+                                     const void *post_scale, void *output,
+                                     int32_t batch, int32_t heads, int32_t s0,
+                                     int32_t s1, int32_t token_major,
+                                     float epsilon) {
+  const int64_t seq = int64_t(s0) + s1;
+  if (!first || !second || !first_gain || !second_gain || !post_scale ||
+      !output || batch <= 0 || batch > 65535 || heads <= 0 || heads > 65535 ||
+      s0 <= 0 || s1 <= 0 || seq > INT32_MAX / batch / heads ||
+      (token_major != 0 && token_major != 1))
+    return -1;
+  dim3 grid(1 + (seq - 1) / kRoundedRmsRows, heads, batch);
+  (void)hipGetLastError();
+  hipLaunchKernelGGL(
+      hip_joint_rounded_rms_kernel, grid, dim3(kRmsNormBlockSize), 0,
+      static_cast<hipStream_t>(stream), static_cast<const __half *>(first),
+      static_cast<const __half *>(first_gain),
+      static_cast<const __half *>(second),
+      static_cast<const __half *>(second_gain),
+      static_cast<const __half *>(post_scale), static_cast<__half *>(output),
+      unsigned(s0), unsigned(s1), token_major != 0, epsilon);
+  return static_cast<int>(hipGetLastError());
 }
 
 extern "C" int hip_rms_norm(void *stream, const void *input, const void *scale,

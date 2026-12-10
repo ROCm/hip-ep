@@ -2463,6 +2463,15 @@ HIP_KERNEL_API int hip_rms_norm(
     float epsilon,
     int hip_dtype);
 
+/* Two independent dense width-64 RMS inputs, written into disjoint sequence
+ * ranges of one fresh BHSD output. post_scale points to one device FP16. */
+HIP_KERNEL_API int
+hip_joint_rounded_rms(void *stream, const void *first, const void *first_gain,
+                      const void *second, const void *second_gain,
+                      const void *post_scale, void *output, int32_t batch,
+                      int32_t heads, int32_t s0, int32_t s1,
+                      int32_t token_major, float epsilon);
+
 /* FP16 [rows,64] -> FP32 RMS -> FP16 round -> FP16 [64] gain multiply. */
 HIP_KERNEL_API int hip_rounded_rms_norm(void *stream, const void *input,
                                         const void *gain, void *output,

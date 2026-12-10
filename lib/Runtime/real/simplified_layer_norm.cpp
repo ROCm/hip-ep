@@ -121,6 +121,27 @@ int wrap_rms_norm(RuntimeState *state, void *input, void *scale, void *output,
                       num_rows, norm_size, scale_rows, epsilon, hip_dtype);
 }
 
+int wrap_joint_rounded_rms(RuntimeState *state, const void *first,
+                           const void *first_gain, const void *second,
+                           const void *second_gain, const void *post_scale,
+                           void *output, int32_t batch, int32_t heads,
+                           int32_t s0, int32_t s1, int32_t token_major,
+                           float epsilon) {
+  if (!state)
+    return -1;
+  OP_PROFILE(
+      "joint_rounded_rms",
+      [&] {
+        return std::to_string(batch) + "x" + std::to_string(heads) + "x(" +
+               std::to_string(s0) + "+" + std::to_string(s1) + ")x64," +
+               (token_major ? "BSHD" : "BHSD");
+      },
+      state);
+  return hip_joint_rounded_rms(
+      hipdnn_ep_state_get_stream(state), first, first_gain, second, second_gain,
+      post_scale, output, batch, heads, s0, s1, token_major, epsilon);
+}
+
 int wrap_rounded_rms_norm(RuntimeState *state, void *input, void *gain,
                           void *output, int64_t rows, float epsilon) {
   if (!state)

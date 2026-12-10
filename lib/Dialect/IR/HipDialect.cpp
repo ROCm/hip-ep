@@ -1590,6 +1590,58 @@ LogicalResult RoundedRmsNormOp::verify() {
   return verifyDpsComputeOp(*this, buffers, /*numInits=*/1);
 }
 
+MutableOperandRange JointRoundedRmsOp::getDpsInitsMutable() {
+  return getOutputMutable();
+}
+
+void JointRoundedRmsOp::getEffects(
+    SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>>
+        &effects) {
+  emitDpsMemoryEffects(getDpsInputOperands(), getDpsInitsMutable(), effects);
+}
+
+bool JointRoundedRmsOp::supportsOutput(ShapedType ty) {
+  if (!ty || !ty.hasStaticShape() || ty.getRank() != 4 ||
+      !ty.getElementType().isF16() || ty.getDimSize(3) != 64)
+    return false;
+  auto b = ty.getDimSize(0), h = ty.getDimSize(1), s = ty.getDimSize(2);
+  // Grid Z/Y and the kernel's 32-bit row indices, respectively.
+  return b > 0 && b <= 65535 && h > 0 && h <= 65535 && s > 0 &&
+         s <= INT32_MAX / b / h;
+}
+
+LogicalResult JointRoundedRmsOp::verify() {
+  auto type = [](Value v) { return cast<ShapedType>(v.getType()); };
+  auto y = type(getOutput());
+  if (!supportsOutput(y))
+    return emitOpError(
+        "requires a supported static BHSD f16 output of width 64");
+  int seq = getTokenMajor() ? 1 : 2;
+  for (auto v : {getFirst(), getSecond()}) {
+    auto x = type(v);
+    if (!x.hasStaticShape() || x.getRank() != 4 ||
+        !x.getElementType().isF16() || x.getDimSize(0) != y.getDimSize(0) ||
+        x.getDimSize(3) != 64 || x.getDimSize(3 - seq) != y.getDimSize(1) ||
+        x.getDimSize(seq) <= 0 || x.getDimSize(seq) >= y.getDimSize(2))
+      return emitOpError("requires matching batch, head and channel extents");
+  }
+  if (type(getFirst()).getDimSize(seq) + type(getSecond()).getDimSize(seq) !=
+      y.getDimSize(2))
+    return emitOpError("sequence extents must sum to the output length");
+  for (auto v : {getFirstGain(), getSecondGain()})
+    if (type(v).getShape() != ArrayRef<int64_t>({64}) ||
+        !type(v).getElementType().isF16())
+      return emitOpError("requires two 64-element f16 gains");
+  auto scale = type(getPostScale());
+  if (!scale.hasStaticShape() || !scale.getElementType().isF16() ||
+      !llvm::all_of(scale.getShape(), [](int64_t n) { return n == 1; }))
+    return emitOpError("requires a singleton f16 post-scale");
+  return verifyDpsComputeOp(*this,
+                            {getFirst(), getFirstGain(), getSecond(),
+                             getSecondGain(), getPostScale(), getOutput()},
+                            /*numInits=*/1);
+}
+
 //===----------------------------------------------------------------------===//
 // SkipRmsNormOp: ins(input, skip, gamma, [bias])  outs(...variadic...)
 //===----------------------------------------------------------------------===//

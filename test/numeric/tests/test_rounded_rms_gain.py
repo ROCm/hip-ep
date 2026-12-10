@@ -76,3 +76,80 @@ def test_rounded_rms_gain(model_runner, rows, runtime_gain, scaled):
     np.testing.assert_array_equal(
         actual[0].view(np.uint16), early.reshape(shape).view(np.uint16)
     )
+
+
+@pytest.mark.parametrize("token_major", [False, True], ids=["heads", "tokens"])
+@pytest.mark.parametrize("transpose_output", [False, True], ids=["direct", "permuted"])
+def test_joint_rounded_rms(model_runner, token_major, transpose_output):
+    fp16, fp32 = TensorProto.FLOAT16, TensorProto.FLOAT
+    eps = np.float32(0.00001)
+    alpha = np.float16(-0.67)
+    nodes, inputs, feeds, refs = [], [], [], []
+    initializers = [
+        numpy_helper.from_array(np.array(eps), "eps"),
+        numpy_helper.from_array(np.array(alpha), "alpha"),
+    ]
+    # 4224 output elements: the ordinary Concat lowering selects hip.concat;
+    # smaller shape-sized concats deliberately retain their insert_slice form.
+    for i, length in enumerate([5, 6]):
+        b, h, t, c = np.indices([2, 3, length, 64])
+        factors = np.array([1, 0, 4096, 2**-24], np.float32)
+        x = (
+            ((c * 5 + t * 7 + h + b + i) % 17 - 8) * factors[(b + h + t + i) % 4]
+        ).astype(np.float16)
+        gain = np.roll(
+            np.resize(np.array([0, -0.0, 1.3, -1.7, 0.75], np.float16), 64), 1 + i
+        )
+
+        def n(s):
+            return s + str(i)
+
+        physical = np.ascontiguousarray(x.swapaxes(1, 2)) if token_major else x
+        inputs += [
+            helper.make_tensor_value_info(n("x"), fp16, physical.shape),
+            helper.make_tensor_value_info(n("gain"), fp16, gain.shape),
+        ]
+        feeds += [physical, gain]
+        data = n("x")
+        if token_major:
+            nodes.append(
+                helper.make_node("Transpose", [data], [n("bh")], perm=[0, 2, 1, 3])
+            )
+            data = n("bh")
+        node = helper.make_node
+        nodes += [
+            node("Cast", [data], [n("wide")], to=fp32),
+            node("Mul", [n("wide"), n("wide")], [n("square")]),
+            node("ReduceMean", [n("square")], [n("mean")], axes=[-1], keepdims=1),
+            node("Add", [n("mean"), "eps"], [n("e")]),
+            node("Sqrt", [n("e")], [n("rms")]),
+            node("Div", [n("wide"), n("rms")], [n("norm")]),
+            node("Cast", [n("norm")], [n("half")], to=fp16),
+            node("Mul", [n("half"), n("gain")], [n("gained")]),
+        ]
+        wide = x.astype(np.float32)
+        half = (
+            wide / np.sqrt((wide * wide).mean(axis=-1, keepdims=True) + eps)
+        ).astype(np.float16)
+        refs.append((half * gain) * alpha)
+        assert np.any(
+            refs[-1].view(np.uint16) != (half * (gain * alpha)).view(np.uint16)
+        )
+    expected = np.concatenate(refs, axis=2)
+    nodes.append(node("Concat", ["gained0", "gained1"], ["joined"], axis=2))
+    data = "joined"
+    if transpose_output:
+        nodes.append(node("Transpose", [data], ["permuted"], perm=[0, 1, 3, 2]))
+        data = "permuted"
+        expected = expected.swapaxes(2, 3)
+    nodes.append(node("Mul", [data, "alpha"], ["y"]))
+    model = make_model_from_nodes(
+        nodes,
+        inputs,
+        [helper.make_tensor_value_info("y", fp16, expected.shape)],
+        initializers=initializers,
+    )
+    model.ir_version = helper.find_min_ir_version_for(model.opset_import)
+    checker.check_model(model)
+    actual, _ = model_runner.run_sample(model, feeds)
+    np.testing.assert_array_equal(actual[0].view(np.uint16), expected.view(np.uint16))
