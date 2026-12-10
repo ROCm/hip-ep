@@ -7,7 +7,7 @@
 
 hip-recognize-permutation follows which input element each output element is
 and replaces the group by one transpose
-(lib/Dialect/Transforms/RecognizePermutation.cpp). The groups here are one
+(lib/Dialect/Hip/Transforms/RecognizePermutation.cpp). The groups here are one
 NCHW -> NHWC transpose of a convolution result, as an exporter writes it, and
 two groups that are not one transpose. A permutation only copies, so the
 output of the group alone matches exactly.
