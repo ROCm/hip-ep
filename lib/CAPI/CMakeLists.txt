@@ -17,10 +17,6 @@ target_link_libraries(HipCInterface PUBLIC
     morphizen-utils
 )
 
-if(TARGET hipdnn_graph_runtime)
-    target_link_libraries(HipCInterface PUBLIC hipdnn_graph_runtime)
-endif()
-
 install(TARGETS HipCInterface
     ARCHIVE DESTINATION lib
     LIBRARY DESTINATION lib

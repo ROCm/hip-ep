@@ -103,8 +103,8 @@ private:
   /// variable plus libraries contributed by statically-linked plugins.
   /// Plugin contributions are appended after the in-tree libraries
   /// so command-line link order keeps in-tree symbols winning.
-  /// Covers the per-arch custom-kernels import lib and the hipDNN graph
-  /// runtime as well as the core THEROCK_DIST libraries.
+  /// Covers the per-arch custom-kernels import lib as well as the core
+  /// THEROCK_DIST libraries.
   void discoverLibraries(std::vector<std::string> &libraries,
                          std::vector<std::string> &library_paths);
 
