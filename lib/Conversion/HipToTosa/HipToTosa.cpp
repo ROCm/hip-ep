@@ -4,8 +4,8 @@
  */
 
 #include "hip/Conversion/HipToTosa/HipToTosaLegality.h"
-#include "hip/Dialect/IR/HipDialect.h"
-#include "hip/Dialect/Transforms/Passes.h"
+#include "hip/Dialect/Hip/IR/HipDialect.h"
+#include "hip/Dialect/Hip/Transforms/Passes.h"
 #include "hip/debug_log.h"
 
 #include <llvm/ADT/STLFunctionalExtras.h>
@@ -44,7 +44,7 @@
 namespace mlir::hip {
 
 #define GEN_PASS_DEF_CONVERTHIPTOTOSAPASS
-#include "hip/Dialect/Transforms/Passes.h.inc"
+#include "hip/Dialect/Hip/Transforms/Passes.h.inc"
 
 namespace {
 
@@ -1652,6 +1652,12 @@ struct SwishConverter final : public OpConversionPattern<SwishOp> {
       return failure();
     Location loc = op.getLoc();
     Value x = adaptor.getInput();
+    double inputScale = op.getInputScale().convertToDouble();
+    if (inputScale != 1.0)
+      x = tosa::MulOp::create(
+          rewriter, loc, resultType, x,
+          createSplatFloat(rewriter, loc, resultType, inputScale),
+          createZeroMulShift(rewriter, loc));
     double alphaVal = op.getAlpha().convertToDouble();
     Value preSigmoid = x;
     if (alphaVal != 1.0)
@@ -2564,10 +2570,6 @@ struct ReduceL2Converter final : public OpConversionPattern<ReduceL2Op> {
     return success();
   }
 };
-
-constexpr int64_t kPoolAverage = 0;
-constexpr int64_t kPoolMax = 1;
-constexpr int64_t kPoolLp = 2;
 
 Value emitTosaMul(ConversionPatternRewriter &rewriter, Location loc, Value lhs,
                   Value rhs, RankedTensorType resultType) {
