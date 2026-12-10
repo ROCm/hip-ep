@@ -872,15 +872,32 @@ struct HyperConnectionPreMixOpLowering
     Value scale = LLVM::ConstantOp::create(rewriter, loc, f32Type,
                                            op.getReductionScaleAttr());
 
-    SmallVector<Type> paramTypes = {ptrType, ptrType, ptrType, ptrType, i64Type,
-                                    i64Type, i64Type, i64Type, i64Type, i64Type,
-                                    f32Type, ptrType, ptrType};
+    // Fused gate (gate_inputs): x, B, scales, K, block size, swish alpha and
+    // input scale; null pointers and zeros without it.
+    Type f64Type = rewriter.getF64Type();
+    SmallVector<Type> paramTypes = {
+        ptrType, ptrType, ptrType, ptrType, i64Type, i64Type, i64Type,
+        i64Type, i64Type, i64Type, f32Type, ptrType, ptrType, ptrType,
+        ptrType, ptrType, i64Type, i64Type, f64Type, f64Type};
     FailureOr<LLVM::LLVMFuncOp> funcOp =
         LLVM::lookupOrCreateFn(rewriter, module, kWrapHyperConnectionPreMix,
                                paramTypes, rewriter.getI32Type());
     if (failed(funcOp))
       return failure();
     ValueRange quant = adaptor.getQuantOutputs();
+    ValueRange gate = adaptor.getGateInputs();
+    int64_t gateK = 0;
+    if (!gate.empty())
+      gateK =
+          cast<MemRefType>(op.getGateInputs()[0].getType()).getShape().back();
+    auto gatePtr = [&](unsigned i) {
+      return getNullableMemRefPtr(gate.empty() ? Value() : gate[i], rewriter,
+                                  loc);
+    };
+    auto f64Const = [&](double v) {
+      return LLVM::ConstantOp::create(rewriter, loc, f64Type,
+                                      rewriter.getF64FloatAttr(v));
+    };
     SmallVector<Value> args = {
         adaptor.getCtx(),
         extractContiguousMemRefPtr(adaptor.getStreams(), rewriter, loc),
@@ -894,8 +911,14 @@ struct HyperConnectionPreMixOpLowering
         elementSize,
         scale,
         getNullableMemRefPtr(quant.empty() ? Value() : quant[0], rewriter, loc),
-        getNullableMemRefPtr(quant.empty() ? Value() : quant[1], rewriter,
-                             loc)};
+        getNullableMemRefPtr(quant.empty() ? Value() : quant[1], rewriter, loc),
+        gatePtr(0),
+        gatePtr(1),
+        gatePtr(2),
+        i64Const(gateK),
+        i64Const(gate.empty() ? 0 : op.getGateBlockSize()),
+        f64Const(op.getGateSwishAlpha().convertToDouble()),
+        f64Const(op.getGateSwishInputScale().convertToDouble())};
     LLVM::CallOp::create(rewriter, loc, *funcOp, args);
     rewriter.eraseOp(op);
     return success();

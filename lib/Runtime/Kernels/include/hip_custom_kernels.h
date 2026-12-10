@@ -2594,6 +2594,35 @@ HIP_KERNEL_API int hip_hyper_connection_pre_mix_quant(
     void* a_quant,
     void* a_scale);
 
+/*
+ * One-row fp16 pre-mix (feature gate, gate_sigmoid = 1) whose gate is
+ * computed in the same kernel: gate = W4A8 GEMV of swish(x) with the
+ * symmetric 4-bit weight B [branches * hidden, K / 2] and fp16 scales
+ * [branches * hidden, K / 32], bit-identical to hip_swish (alpha,
+ * input_scale), hip_matmul_nbits_dp4a (M = 1, block 32) and
+ * hip_hyper_connection_pre_mix[_quant] run in turn. a_quant / a_scale are
+ * both null or both set (the output quantized as in _quant). Requires
+ * hip_hyper_connection_gate_pre_mix_supported(branches, hidden, K).
+ */
+HIP_KERNEL_API int hip_hyper_connection_gate_pre_mix_supported(int64_t branches,
+                                                               int64_t hidden,
+                                                               int64_t K);
+HIP_KERNEL_API int hip_hyper_connection_gate_pre_mix(
+    void* stream,
+    const void* x,
+    const void* B,
+    const void* scales,
+    const void* streams,
+    void* output,
+    int64_t branches,
+    int64_t hidden,
+    int64_t K,
+    double swish_alpha,
+    double swish_input_scale,
+    float reduction_scale,
+    void* a_quant,
+    void* a_scale);
+
 HIP_KERNEL_API int hip_hyper_connection_post_mix_norm_quant(
     void* stream,
     const void* streams,

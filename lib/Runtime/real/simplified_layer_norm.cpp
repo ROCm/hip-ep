@@ -230,11 +230,21 @@ int wrap_engram_gate(RuntimeState *state, void *key, void *query, void *value,
                          rows, hc, hidden, epsilon, hip_dtype);
 }
 
+bool hipdnn_ep_hc_gate_fused(int64_t k) {
+  // The fusion pattern guarantees 4 branches and hidden % 32 == 0, so only K,
+  // the device and the dp4a settings decide; every caller passes the same K.
+  return hipdnn_ep_matmul_dp4a_enabled() &&
+         hipdnn_ep_matmul_dp4a_max_m() >= 1 &&
+         hip_hyper_connection_gate_pre_mix_supported(4, 32, k);
+}
+
 int wrap_hyper_connection_pre_mix(
     RuntimeState *state, void *streams, void *pre_mix, void *output,
     int64_t stream_num_elements, int64_t branches, int64_t hidden,
     int64_t feature_gate, int64_t gate_sigmoid, int64_t element_size_bytes,
-    float reduction_scale, void *a_quant, void *a_scale) {
+    float reduction_scale, void *a_quant, void *a_scale, void *gate_x,
+    void *gate_b, void *gate_scales, int64_t gate_k, int64_t gate_block_size,
+    double gate_swish_alpha, double gate_swish_input_scale) {
   OP_PROFILE(
       "hyper_connection",
       [&] {
@@ -273,8 +283,19 @@ int wrap_hyper_connection_pre_mix(
     return -1;
   }
   const int64_t rows = stream_num_elements / span;
-  if (a_quant && a_scale && hip_dtype == HIP_DTYPE_FLOAT16 &&
-      hip_norm_quant_supported(rows, hidden, 32))
+  const bool quant = a_quant && a_scale && hip_dtype == HIP_DTYPE_FLOAT16 &&
+                     hip_norm_quant_supported(rows, hidden, 32);
+  if (gate_x && rows == 1 && hipdnn_ep_hc_gate_fused(gate_k)) {
+    // The swish and matmul_nbits that produce pre_mix skipped this row.
+    if (gate_block_size != 32 || !gate_b || !gate_scales)
+      return -1;
+    return hip_hyper_connection_gate_pre_mix(
+        hipdnn_ep_state_get_stream(state), gate_x, gate_b, gate_scales, streams,
+        output, branches, hidden, gate_k, gate_swish_alpha,
+        gate_swish_input_scale, reduction_scale, quant ? a_quant : nullptr,
+        quant ? a_scale : nullptr);
+  }
+  if (quant)
     return hip_hyper_connection_pre_mix_quant(
         hipdnn_ep_state_get_stream(state), streams, pre_mix, output, rows,
         branches, hidden, static_cast<int>(feature_gate),

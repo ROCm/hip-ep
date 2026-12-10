@@ -754,3 +754,75 @@ func.func @split_beside_ungroupable_sibling(
        accuracy_level = 4 : i64, zp_elem_size = 0 : i64} : tensor<1x?x32xf16>
   return %a, %g, %v : tensor<1x?x8xf16>, tensor<1x?x4xf16>, tensor<1x?x32xf16>
 }
+
+// -----
+
+// A pre-mix whose gate is matmul_nbits(swish(x)) takes x, the weight and the
+// scales as gate_ins; the swish and matmul_nbits stay for multi-row calls and
+// are marked decode_fused. tensor.dim users only read the shape.
+// CHECK-LABEL: func.func @pre_mix_fuses_decode_gate
+// CHECK:         %[[S:[^ ]+]] = hip.swish(%{{[^ ]+}}) ins(%[[X:[^ ]+]] : tensor<?x?x64xf16>)
+// CHECK-SAME:      decode_fused_k = 64
+// CHECK:         %[[G:[^ ]+]] = hip.matmul_nbits(%{{[^ ]+}}) ins(%[[S]], %[[B:[^,]+]], %[[SC:[^ ]+]] :
+// CHECK-SAME:      decode_fused = 1
+// CHECK:         hip.hyper_connection_pre_mix(%{{[^ ]+}}) ins(%{{[^ ]+}}, %[[G]] :
+// CHECK-SAME:      gate_ins(%[[X]], %[[B]], %[[SC]] :
+// CHECK-SAME:      gate_block_size = 32
+// CHECK-SAME:      gate_swish_input_scale = 2.500000e-01
+func.func @pre_mix_fuses_decode_gate(%ctx: !hip.context, %streams: tensor<?x?x128xf16>,
+                                     %x: tensor<?x?x64xf16>,
+                                     %b: tensor<128x2x16xui8>, %sc: tensor<128x2xf16>)
+    -> tensor<?x?x32xf16> {
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  %d0 = tensor.dim %x, %c0 : tensor<?x?x64xf16>
+  %d1 = tensor.dim %x, %c1 : tensor<?x?x64xf16>
+  %es = tensor.empty(%d0, %d1) : tensor<?x?x64xf16>
+  %s = hip.swish(%ctx) ins(%x : tensor<?x?x64xf16>) outs(%es : tensor<?x?x64xf16>)
+      {input_scale = 2.500000e-01 : f64} : tensor<?x?x64xf16>
+  %s0 = tensor.dim %s, %c0 : tensor<?x?x64xf16>
+  %s1 = tensor.dim %s, %c1 : tensor<?x?x64xf16>
+  %eg = tensor.empty(%s0, %s1) : tensor<?x?x128xf16>
+  %g = hip.matmul_nbits(%ctx) ins(%s, %b, %sc :
+      tensor<?x?x64xf16>, tensor<128x2x16xui8>, tensor<128x2xf16>)
+      outs(%eg : tensor<?x?x128xf16>)
+      {K = 64 : i64, N = 128 : i64, bits = 4 : i64, block_size = 32 : i64,
+       accuracy_level = 4 : i64, zp_elem_size = 2 : i64} : tensor<?x?x128xf16>
+  %ey = tensor.empty(%d0, %d1) : tensor<?x?x32xf16>
+  %y = hip.hyper_connection_pre_mix(%ctx)
+      ins(%streams, %g : tensor<?x?x128xf16>, tensor<?x?x128xf16>)
+      outs(%ey : tensor<?x?x32xf16>)
+      {branches = 4 : i64, flattened = 1 : i64, gate_layout = "feature",
+       gate_sigmoid = 1 : i64, hidden = 32 : i64,
+       reduction_scale = 2.500000e-01 : f32} : tensor<?x?x32xf16>
+  return %y : tensor<?x?x32xf16>
+}
+
+// -----
+
+// A swish result read by another op as well stays a separate gate.
+// CHECK-LABEL: func.func @pre_mix_keeps_shared_swish
+// CHECK-NOT:     decode_fused
+// CHECK-NOT:     gate_ins
+func.func @pre_mix_keeps_shared_swish(%ctx: !hip.context, %streams: tensor<1x1x128xf16>,
+                                      %x: tensor<1x1x64xf16>,
+                                      %b: tensor<128x2x16xui8>, %sc: tensor<128x2xf16>)
+    -> (tensor<1x1x32xf16>, tensor<1x1x64xf16>) {
+  %es = tensor.empty() : tensor<1x1x64xf16>
+  %s = hip.swish(%ctx) ins(%x : tensor<1x1x64xf16>) outs(%es : tensor<1x1x64xf16>)
+      {input_scale = 2.500000e-01 : f64} : tensor<1x1x64xf16>
+  %eg = tensor.empty() : tensor<1x1x128xf16>
+  %g = hip.matmul_nbits(%ctx) ins(%s, %b, %sc :
+      tensor<1x1x64xf16>, tensor<128x2x16xui8>, tensor<128x2xf16>)
+      outs(%eg : tensor<1x1x128xf16>)
+      {K = 64 : i64, N = 128 : i64, bits = 4 : i64, block_size = 32 : i64,
+       accuracy_level = 4 : i64, zp_elem_size = 2 : i64} : tensor<1x1x128xf16>
+  %ey = tensor.empty() : tensor<1x1x32xf16>
+  %y = hip.hyper_connection_pre_mix(%ctx)
+      ins(%streams, %g : tensor<1x1x128xf16>, tensor<1x1x128xf16>)
+      outs(%ey : tensor<1x1x32xf16>)
+      {branches = 4 : i64, flattened = 1 : i64, gate_layout = "feature",
+       gate_sigmoid = 1 : i64, hidden = 32 : i64,
+       reduction_scale = 2.500000e-01 : f32} : tensor<1x1x32xf16>
+  return %y, %s : tensor<1x1x32xf16>, tensor<1x1x64xf16>
+}

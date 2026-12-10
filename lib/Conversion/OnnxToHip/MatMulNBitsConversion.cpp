@@ -143,7 +143,7 @@ MatMulNBitsToHip::matchAndRewrite(mlir::Operation *op,
   auto hipOp = mlir::hip::MatMulNBitsOp::create(
       rewriter, loc, context, A, B, scales, zeroPoints, gIdx, bias, init, KAttr,
       NAttr, bitsAttr, blockSizeAttr, accuracyLevelAttr, zpElemSizeAttr,
-      scaleElemSizeAttr);
+      scaleElemSizeAttr, /*decode_fused=*/rewriter.getI64IntegerAttr(0));
   rewriter.replaceOp(op, hipOp->getResults());
   return mlir::success();
 }

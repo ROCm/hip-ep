@@ -63,7 +63,8 @@ struct SwishToHip : public mlir::RewritePattern {
     mlir::Value init = createEmptyTensor(rewriter, loc, resultType, input);
     auto swish = mlir::hip::SwishOp::create(
         rewriter, loc, resultType, *ctxOrFailure, input, init,
-        rewriter.getF64FloatAttr(alpha), rewriter.getF64FloatAttr(1.0));
+        rewriter.getF64FloatAttr(alpha), rewriter.getF64FloatAttr(1.0),
+        /*decode_fused_k=*/rewriter.getI64IntegerAttr(0));
     rewriter.replaceOp(op, swish->getResult(0));
     return mlir::success();
   }
@@ -120,7 +121,8 @@ struct MicrosoftQuickGeluToHip : public mlir::RewritePattern {
     mlir::Value init = createEmptyTensor(rewriter, loc, resultType, input);
     auto swish = mlir::hip::SwishOp::create(
         rewriter, loc, resultType, *ctxOrFailure, input, init,
-        rewriter.getF64FloatAttr(alpha), rewriter.getF64FloatAttr(1.0));
+        rewriter.getF64FloatAttr(alpha), rewriter.getF64FloatAttr(1.0),
+        /*decode_fused_k=*/rewriter.getI64IntegerAttr(0));
     rewriter.replaceOp(op, swish->getResult(0));
     return mlir::success();
   }
@@ -213,7 +215,8 @@ struct MicrosoftScaledSiLUToHip : public mlir::RewritePattern {
     mlir::Value init = createEmptyTensor(rewriter, loc, resultType, input);
     auto swish = mlir::hip::SwishOp::create(
         rewriter, loc, resultType, context, scaled, init,
-        rewriter.getF64FloatAttr(1.0), rewriter.getF64FloatAttr(inputScale));
+        rewriter.getF64FloatAttr(1.0), rewriter.getF64FloatAttr(inputScale),
+        /*decode_fused_k=*/rewriter.getI64IntegerAttr(0));
     rewriter.replaceOp(op, swish->getResult(0));
     return mlir::success();
   }

@@ -953,7 +953,10 @@ def Hip_MatMulNBitsOp : Hip_DpsOp_WithInfer<"matmul_nbits", "Output", [AttrSized
     I64Attr:$block_size,
     I64Attr:$accuracy_level,
     I64Attr:$zp_elem_size,  // zero_points element size: 1=uint8 packed, 2=fp16
-    DefaultValuedAttr<I64Attr, "2">:$scale_elem_size // scales element size in bytes: 2=fp16, 4=fp32
+    DefaultValuedAttr<I64Attr, "2">:$scale_elem_size, // scales element size in bytes: 2=fp16, 4=fp32
+    // 1: a hip.hyper_connection_pre_mix computes this op's one-row result
+    // itself (its gate_inputs), so the runtime skips a one-row call.
+    DefaultValuedAttr<I64Attr, "0">:$decode_fused
   );
 
   let assemblyFormat = [{
@@ -1832,6 +1835,7 @@ def Hip_EngramGateOp : Hip_DpsOp_AutoReify<"engram_gate", [AttrSizedOperandSegme
 
 def Hip_HyperConnectionPreMixOp :
     Hip_DpsOp<"hyper_connection_pre_mix", [
+        AttrSizedOperandSegments,
         DeclareOpInterfaceMethods<InferTypeOpInterface, ["inferReturnTypes"]>
     ]> {
   let summary = "com.microsoft HyperConnectionPreMix";
@@ -1853,6 +1857,15 @@ def Hip_HyperConnectionPreMixOp :
     attached by fusion when the output feeds hip.matmul_nbits_group, with the
     layout and contract of hip.skip_rms_norm's quant_outputs.
 
+    Optional `gate_inputs` (0 or 3 buffers: x [..., K], packed weight B and
+    scales of a symmetric 4-bit hip.matmul_nbits with block `gate_block_size`
+    and N = branches * hidden), attached by fusion when `pre_mix` is
+    matmul_nbits(swish(x)) with that swish's `gate_swish_alpha` /
+    `gate_swish_input_scale` and that swish and matmul_nbits carry
+    `decode_fused`. A one-row call then computes the gate from them in the
+    same kernel, bit-identical to the ops it replaces, and those ops skip it;
+    any other call reads `pre_mix` as usual.
+
     Example:
     ```mlir
     hip.hyper_connection_pre_mix(%ctx)
@@ -1867,6 +1880,8 @@ def Hip_HyperConnectionPreMixOp :
     Hip_ContextType:$ctx,
     Hip_TensorOrMemRef:$streams,
     Hip_TensorOrMemRef:$pre_mix,
+    // Optional fused gate: [] or [x, B, scales]
+    Variadic<Hip_TensorOrMemRef>:$gate_inputs,
     Hip_TensorOrMemRef:$output,
     // Optional quantized output: [] or [a_quant, a_scale]
     Variadic<Hip_TensorOrMemRef>:$quant_outputs,
@@ -1876,13 +1891,17 @@ def Hip_HyperConnectionPreMixOp :
     StrAttr:$gate_layout,
     F32Attr:$reduction_scale,
     DefaultValuedAttr<I64Attr, "0">:$gate_sigmoid,
-    DefaultValuedAttr<I64Attr, "0">:$quant_block_size
+    DefaultValuedAttr<I64Attr, "0">:$quant_block_size,
+    DefaultValuedAttr<I64Attr, "0">:$gate_block_size,
+    DefaultValuedAttr<F64Attr, "1.0">:$gate_swish_alpha,
+    DefaultValuedAttr<F64Attr, "1.0">:$gate_swish_input_scale
   );
 
   let assemblyFormat = [{
     `(` $ctx `)` `ins` `(`
         $streams `,` $pre_mix `:` type($streams) `,` type($pre_mix)
     `)`
+    (`gate_ins` `(` $gate_inputs^ `:` type($gate_inputs) `)`)?
     `outs` `(` $output `:` type($output) `)`
     (`quant_outs` `(` $quant_outputs^ `:` type($quant_outputs) `)`)?
     attr-dict (`:` type($result_tensors)^)?
@@ -3286,6 +3305,10 @@ def Hip_SwishOp : Hip_DpsOp_AutoReify<"swish"> {
     element type, then computes z * sigmoid(alpha * z). That is
     com.microsoft ScaledSiLU with alpha = 1; the default of 1 leaves x as is.
 
+    A nonzero `decode_fused_k` is the row width of an input whose one-row
+    result a hip.hyper_connection_pre_mix computes itself (see its
+    gate_inputs); the runtime then skips a one-row call.
+
     Uses destination-passing style: the output buffer is provided as an
     argument. The fused runtime kernel supports f16, f32, bf16, and f64.
 
@@ -3302,7 +3325,8 @@ def Hip_SwishOp : Hip_DpsOp_AutoReify<"swish"> {
     Hip_TensorOrMemRef:$input,
     Hip_TensorOrMemRef:$output,
     DefaultValuedAttr<F64Attr, "1.0">:$alpha,
-    DefaultValuedAttr<F64Attr, "1.0">:$input_scale
+    DefaultValuedAttr<F64Attr, "1.0">:$input_scale,
+    DefaultValuedAttr<I64Attr, "0">:$decode_fused_k
   );
 
   let assemblyFormat = [{

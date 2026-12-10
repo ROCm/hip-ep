@@ -2023,8 +2023,19 @@ void HyperConnectionPreMixOp::getEffects(
 LogicalResult HyperConnectionPreMixOp::verify() {
   if (failed(verifyQuantOutputs(*this, getOutput())))
     return failure();
-  SmallVector<Value> dataOperands{getStreams(), getPreMix(), getOutput()};
+  SmallVector<Value> dataOperands{getStreams(), getPreMix()};
+  llvm::append_range(dataOperands, getGateInputs());
+  dataOperands.push_back(getOutput());
   llvm::append_range(dataOperands, getQuantOutputs());
+  if (!getGateInputs().empty()) {
+    if (getGateInputs().size() != 3)
+      return emitOpError("gate_inputs must be [x, B, scales]");
+    auto x = dyn_cast<ShapedType>(getGateInputs()[0].getType());
+    if (getGateSigmoid() != 1 || getGateLayout() != "feature" || !x ||
+        !x.hasRank() || !x.getElementType().isF16() || getGateBlockSize() != 32)
+      return emitOpError("gate_inputs need gate_sigmoid = 1, a feature gate, "
+                         "an f16 x and gate_block_size = 32");
+  }
   if (failed(verifyDpsComputeOp(*this, dataOperands,
                                 /*numInits=*/1 + getQuantOutputs().size())))
     return failure();

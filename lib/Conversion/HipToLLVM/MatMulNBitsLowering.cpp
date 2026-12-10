@@ -87,7 +87,8 @@ struct MatMulNBitsOpLowering : public ConvertOpToLLVMPattern<MatMulNBitsOp> {
         i64Type, // block_size
         i64Type, // elem_size
         i64Type, // zp_elem_size
-        i64Type  // scale_elem_size
+        i64Type, // scale_elem_size
+        i64Type  // decode_fused
     };
 
     FailureOr<LLVM::LLVMFuncOp> funcOp = LLVM::lookupOrCreateFn(
@@ -113,7 +114,8 @@ struct MatMulNBitsOpLowering : public ConvertOpToLLVMPattern<MatMulNBitsOp> {
                                    blockSize,
                                    elemSizeVal,
                                    zpElemSizeVal,
-                                   scaleElemSizeVal};
+                                   scaleElemSizeVal,
+                                   createI64Const(op.getDecodeFused())};
 
     LLVM::CallOp::create(rewriter, loc, *funcOp, args);
     rewriter.eraseOp(op);

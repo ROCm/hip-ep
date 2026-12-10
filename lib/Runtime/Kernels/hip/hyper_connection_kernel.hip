@@ -8,6 +8,7 @@
  * that layout with no extra transpose.
  */
 
+#include "hip_arch_compat.h"
 #include "hip_custom_kernels.h"
 
 #include <hip/hip_fp16.h>
@@ -482,6 +483,145 @@ int launch_post_norm(hipStream_t stream, const void *streams,
   return 0;
 }
 
+// One-row pre-mix whose gate is computed in place: gate = W4A8 GEMV of
+// swish(x) quantized per 32, as the decode path runs hip.swish (scaledSwish),
+// matmul_nbits_quant_act_i8_g32_kernel and matmul_nbits_gemv_dp4a_kernel, and
+// each step here repeats theirs so the result is bit-identical:
+//   - the swish rounds z, alpha * z, the sigmoid and the product to fp16;
+//   - the group maximum and the quantized sum are exact under any order;
+//   - a GEMV column's group partials meet in the order of that kernel's
+//     32-lane shuffle tree (lane g holds group g, lanes past the last group
+//     add zero): lane l of the 4 here folds (l + l+8) + (l+4 + l+12), and
+//     the 2-1 shuffles finish the tree;
+//   - the column is rounded to fp16 as the GEMV stores it before the
+//     pre-mix kernel's sigmoid and branch sum.
+// A workgroup owns 32 hidden positions (one quantization group of the
+// output) for all kHcGateBranches branches.
+constexpr int kHcGateBranches = 4;
+constexpr int kHcGateTile = 32;
+constexpr int kHcGateLanes = 4;
+constexpr int kHcGateThreads = kHcGateBranches * kHcGateTile * kHcGateLanes;
+constexpr int kHcGateMaxK = 512;
+constexpr int kHcGateMaxGroups = kHcGateMaxK / 32;
+constexpr int kHcGatePerLane = kHcGateMaxGroups / kHcGateLanes;
+
+__device__ inline __half hc_scaled_swish(float x, float alpha,
+                                         float input_scale) {
+  const float s = hc_round<__half>(input_scale);
+  const float z = hc_round<__half>(s * x);
+  const float typed_alpha = hc_round<__half>(alpha);
+  const float scaled = hc_round<__half>(typed_alpha * z);
+  float sig = 1.0f / (1.0f + expf(-scaled));
+  sig = hc_round<__half>(sig);
+  return __float2half(z * sig);
+}
+
+template <bool QUANT>
+__global__ __launch_bounds__(kHcGateThreads) void hip_hc_gate_pre_mix_kernel(
+    const __half *__restrict__ x, const uint8_t *__restrict__ B,
+    const __half *__restrict__ scales, const __half *__restrict__ streams,
+    __half *__restrict__ output, int8_t *__restrict__ a_quant,
+    float *__restrict__ a_scale, int hidden, int K, float alpha,
+    float input_scale, float reduction_scale) {
+  // Activations in the quantizer's deinterleaved layout, read as words.
+  __shared__ int s_q[kHcGateMaxK / 4];
+  __shared__ float s_sc[kHcGateMaxGroups];
+  __shared__ int s_sum[kHcGateMaxGroups];
+  __shared__ __half s_gate[kHcGateBranches * kHcGateTile];
+  const int tid = threadIdx.x;
+  const int groups = K / 32;
+  const int h0 = blockIdx.x * kHcGateTile;
+
+  // Loads in the order they are consumed: vmcnt retires in issue order, so
+  // waiting for x and the streams does not wait for the weights, whose
+  // latency then overlaps the swish. A lane's missing groups re-read group 0
+  // unconditionally rather than behind a branch.
+  const __half xin = x[tid < K ? tid : 0];
+  __half st[kHcGateBranches];
+  if (tid < kHcGateTile) {
+#pragma unroll
+    for (int c = 0; c < kHcGateBranches; ++c)
+      st[c] = streams[static_cast<int64_t>(c) * hidden + h0 + tid];
+  }
+  const int col = tid / kHcGateLanes;
+  const int lane = tid % kHcGateLanes;
+  const int64_t n = static_cast<int64_t>(col / kHcGateTile) * hidden + h0 +
+                    col % kHcGateTile;
+  const uint8_t *brow = B + n * (K / 2);
+  const __half *srow = scales + n * groups;
+  uint4 w[kHcGatePerLane];
+  __half sh[kHcGatePerLane];
+#pragma unroll
+  for (int i = 0; i < kHcGatePerLane; i++) {
+    const int g = lane + kHcGateLanes * i < groups ? lane + kHcGateLanes * i : 0;
+    w[i] = *reinterpret_cast<const uint4 *>(brow + g * 16);
+    sh[i] = srow[g];
+  }
+
+  if (tid < K) {
+    const float v =
+        __half2float(hc_scaled_swish(__half2float(xin), alpha, input_scale));
+    float gmax = fabsf(v);
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1)
+      gmax = fmaxf(gmax, __shfl_xor(gmax, off));
+    const float inv_scale = (gmax > 0.0f) ? (127.0f / gmax) : 0.0f;
+    int q = __float2int_rn(v * inv_scale);
+    q = max(-127, min(127, q));
+    int sum = q;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1)
+      sum += __shfl_xor(sum, off);
+    const int g = tid >> 5, e = tid & 31, p = e & 7;
+    reinterpret_cast<int8_t *>(
+        s_q)[g * 32 + (e >> 3) * 8 + ((p & 1) ? 4 : 0) + (p >> 1)] =
+        static_cast<int8_t>(q);
+    if (e == 0) {
+      s_sc[g] = (gmax > 0.0f) ? (gmax * (1.0f / 127.0f)) : 1.0f;
+      s_sum[g] = sum;
+    }
+  }
+  __syncthreads();
+
+  auto partial = [&](int i) -> float {
+    const int g = lane + kHcGateLanes * i;
+    if (g >= groups)
+      return 0.0f;
+    const unsigned comp[4] = {w[i].x, w[i].y, w[i].z, w[i].w};
+    int dot = 0;
+#pragma unroll
+    for (int j = 0; j < 4; j++) {
+      const int lo_w = static_cast<int>(comp[j] & 0x0F0F0F0Fu);
+      const int hi_w = static_cast<int>((comp[j] >> 4) & 0x0F0F0F0Fu);
+      dot = hipdnn_sudot4(s_q[g * 8 + j * 2], lo_w, dot);
+      dot = hipdnn_sudot4(s_q[g * 8 + j * 2 + 1], hi_w, dot);
+    }
+    float acc = 0.0f;
+    acc += s_sc[g] * static_cast<float>(sh[i]) *
+           static_cast<float>(dot - s_sum[g] * 8);
+    return acc;
+  };
+  float v = (partial(0) + partial(2)) + (partial(1) + partial(3));
+  v += __shfl_down(v, 2, kHcGateLanes);
+  v += __shfl_down(v, 1, kHcGateLanes);
+  if (lane == 0)
+    s_gate[col] = static_cast<__half>(v);
+  __syncthreads();
+
+  if (tid < kHcGateTile) {
+    const int64_t h = h0 + tid;
+    float sum = 0.f;
+    for (int c = 0; c < kHcGateBranches; ++c) {
+      float g = hc_sigmoid<__half>(
+          __half2float(s_gate[c * kHcGateTile + tid]));
+      sum += __half2float(st[c]) * g;
+    }
+    hc_store(output + h, sum * reduction_scale);
+    if constexpr (QUANT)
+      hc_quant32(hc_round<__half>(sum * reduction_scale), h, a_quant, a_scale);
+  }
+}
+
 } // namespace
 
 extern "C" int hip_hyper_connection_pre_mix(
@@ -671,6 +811,54 @@ extern "C" int hip_hyper_connection_post_mix_norm_quant(
   if (err != hipSuccess) {
     fprintf(stderr,
             "[custom_kernels] hip_hyper_connection_post_mix_norm_quant launch "
+            "failed: %s\n",
+            hipGetErrorString(err));
+  }
+  return static_cast<int>(err);
+}
+
+extern "C" int hip_hyper_connection_gate_pre_mix_supported(int64_t branches,
+                                                           int64_t hidden,
+                                                           int64_t K) {
+  return !hipdnn_device_is_wave64() && branches == kHcGateBranches &&
+         hidden > 0 && hidden % kHcGateTile == 0 && K > 0 && K % 32 == 0 &&
+         K <= kHcGateMaxK;
+}
+
+extern "C" int hip_hyper_connection_gate_pre_mix(
+    void *stream, const void *x, const void *B, const void *scales,
+    const void *streams, void *output, int64_t branches, int64_t hidden,
+    int64_t K, double swish_alpha, double swish_input_scale,
+    float reduction_scale, void *a_quant, void *a_scale) {
+  if (!x || !B || !scales || !streams || !output || (!a_quant != !a_scale) ||
+      !hip_hyper_connection_gate_pre_mix_supported(branches, hidden, K))
+    return static_cast<int>(hipErrorInvalidValue);
+  hipStream_t hip_stream = static_cast<hipStream_t>(stream);
+  (void)hipGetLastError();
+  const dim3 grid(static_cast<unsigned>(hidden / kHcGateTile));
+  const float alpha = static_cast<float>(swish_alpha);
+  const float input_scale = static_cast<float>(swish_input_scale);
+  if (a_quant)
+    hipLaunchKernelGGL(
+        HIP_KERNEL_NAME(hip_hc_gate_pre_mix_kernel<true>), grid,
+        dim3(kHcGateThreads), 0, hip_stream, static_cast<const __half *>(x),
+        static_cast<const uint8_t *>(B), static_cast<const __half *>(scales),
+        static_cast<const __half *>(streams), static_cast<__half *>(output),
+        static_cast<int8_t *>(a_quant), static_cast<float *>(a_scale),
+        static_cast<int>(hidden), static_cast<int>(K), alpha, input_scale,
+        reduction_scale);
+  else
+    hipLaunchKernelGGL(
+        HIP_KERNEL_NAME(hip_hc_gate_pre_mix_kernel<false>), grid,
+        dim3(kHcGateThreads), 0, hip_stream, static_cast<const __half *>(x),
+        static_cast<const uint8_t *>(B), static_cast<const __half *>(scales),
+        static_cast<const __half *>(streams), static_cast<__half *>(output),
+        nullptr, nullptr, static_cast<int>(hidden), static_cast<int>(K), alpha,
+        input_scale, reduction_scale);
+  hipError_t err = hipGetLastError();
+  if (err != hipSuccess) {
+    fprintf(stderr,
+            "[custom_kernels] hip_hyper_connection_gate_pre_mix launch "
             "failed: %s\n",
             hipGetErrorString(err));
   }
