@@ -66,7 +66,10 @@ namespace hip {
 
 namespace {
 
-constexpr int64_t kConstantAlignment = 64;
+// 64 leaves weights starting mid cache line, which slows the bandwidth-bound
+// decode GEMVs on gfx1151; 4096 measured slower than 256 (every constant then
+// starts on the same memory channels).
+constexpr int64_t kConstantAlignment = 256;
 // Logical element count (a 4-bit packed byte holds two), so quantization does
 // not move a table across the line. Sits above the largest token embedding of
 // common local LLMs (Gemma-3-27B, 1.41e9) and below per-layer embedding tables
