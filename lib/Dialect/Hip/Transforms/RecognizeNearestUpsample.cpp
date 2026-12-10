@@ -27,8 +27,8 @@
 // element each result element copies, through any chain of these ops, and
 // rewrites when that is the element a nearest upsample reads.
 
-#include "hip/Dialect/IR/HipDialect.h"
-#include "hip/Dialect/Transforms/Passes.h"
+#include "hip/Dialect/Hip/IR/HipDialect.h"
+#include "hip/Dialect/Hip/Transforms/Passes.h"
 
 #include <llvm/ADT/STLExtras.h>
 #include <mlir/Dialect/Func/IR/FuncOps.h>
@@ -40,7 +40,7 @@
 
 namespace mlir::hip {
 #define GEN_PASS_DEF_RECOGNIZENEARESTUPSAMPLEPASS
-#include "hip/Dialect/Transforms/Passes.h.inc"
+#include "hip/Dialect/Hip/Transforms/Passes.h.inc"
 
 namespace {
 
