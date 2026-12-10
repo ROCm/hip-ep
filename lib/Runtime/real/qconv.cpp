@@ -73,12 +73,13 @@ int wrap_qconv(RuntimeState *state, const void *input, const void *weights,
   // three-operand DequantizeLinear, so an absent zero point cannot reach here.
   if (!state || !input || !weights || !weight_scales || !weight_zero_points ||
       !output) {
-    fprintf(stderr, "[REAL] wrap_qconv: null argument\n");
+    fprintf(stderr, "error: [REAL] wrap_qconv: null argument\n");
     return -1;
   }
   if (batch < 1 || in_channels < 1 || out_channels < 1 || spatial_size < 1) {
     fprintf(stderr,
-            "[REAL] wrap_qconv: non-positive extent (N=%lld, K=%lld, M=%lld, "
+            "error: [REAL] wrap_qconv: non-positive extent (N=%lld, K=%lld, "
+            "M=%lld, "
             "P=%lld)\n",
             (long long)batch, (long long)in_channels, (long long)out_channels,
             (long long)spatial_size);
@@ -90,7 +91,7 @@ int wrap_qconv(RuntimeState *state, const void *input, const void *weights,
   // unsupported model.
   if (activation_dtype != HIPDNN_EP_DATATYPE_UINT16) {
     fprintf(stderr,
-            "[REAL] wrap_qconv: unsupported activation_dtype %lld (%s), "
+            "error: [REAL] wrap_qconv: unsupported activation_dtype %lld (%s), "
             "expected UINT16\n",
             (long long)activation_dtype,
             hipdnn_ep_datatype_name(activation_dtype));
@@ -102,7 +103,8 @@ int wrap_qconv(RuntimeState *state, const void *input, const void *weights,
       (weight_dtype != HIPDNN_EP_DATATYPE_INT8 &&
        weight_dtype != HIPDNN_EP_DATATYPE_UINT8)) {
     fprintf(stderr,
-            "[REAL] wrap_qconv: unsupported weight_dtype %lld (%s), expected "
+            "error: [REAL] wrap_qconv: unsupported weight_dtype %lld (%s), "
+            "expected "
             "INT8 or UINT8 storage\n",
             (long long)weight_dtype, hipdnn_ep_datatype_name(weight_dtype));
     return -1;
@@ -110,17 +112,19 @@ int wrap_qconv(RuntimeState *state, const void *input, const void *weights,
   // 4 means two values per byte; 8 means full width. Anything else would hand
   // the kernel a stride nothing agreed on.
   if (weight_bits != 4 && weight_bits != 8) {
-    fprintf(stderr, "[REAL] wrap_qconv: unsupported weight_bits %lld\n",
+    fprintf(stderr, "error: [REAL] wrap_qconv: unsupported weight_bits %lld\n",
             (long long)weight_bits);
     return -1;
   }
   if (bias && bias_dtype != HIPDNN_EP_DATATYPE_FLOAT) {
-    fprintf(stderr, "[REAL] wrap_qconv: bias must be f32, got %lld (%s)\n",
+    fprintf(stderr,
+            "error: [REAL] wrap_qconv: bias must be f32, got %lld (%s)\n",
             (long long)bias_dtype, hipdnn_ep_datatype_name(bias_dtype));
     return -1;
   }
   if (output_scale == 0.0f) {
-    fprintf(stderr, "[REAL] wrap_qconv: output_scale must be non-zero\n");
+    fprintf(stderr,
+            "error: [REAL] wrap_qconv: output_scale must be non-zero\n");
     return -1;
   }
 
@@ -148,7 +152,8 @@ int wrap_qconv(RuntimeState *state, const void *input, const void *weights,
                 hip_act_dtype, hip_weight_dtype, static_cast<int>(weight_bits),
                 act_out_scale_ratio, input_zp, inv_output_scale, output_zp);
   if (rc != 0) {
-    fprintf(stderr, "[REAL] wrap_qconv: kernel launch failed (%d)\n", rc);
+    fprintf(stderr, "error: [REAL] wrap_qconv: kernel launch failed (%d)\n",
+            rc);
     return -1;
   }
 

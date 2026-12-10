@@ -54,6 +54,7 @@ set(_kernel_sources
     hip/swish_kernel.hip
     hip/pow_kernel.hip
     hip/swiglu_kernel.hip
+    hip/geglu_kernel.hip
     hip/softplus_kernel.hip
     hip/elementwise_where_kernel.hip
     hip/qelementwise_kernel.hip
@@ -99,6 +100,7 @@ set(_kernel_sources
     hip/global_pool_kernel.hip
     hip/matmul_nbits_kernel.hip
     hip/gemv_f16_kernel.hip
+    hip/gemv_f32_kernel.hip
     hip/dequant_bnb4_kernel.hip
     hip/qmoe_kernel.hip
     hip/qmoe_ragged_mm_kernel.hip
@@ -119,6 +121,7 @@ set(_kernel_sources
     hip/nonzero_kernel.hip
     hip/strided_copy_kernel.hip
     hip/concat_kernel.hip
+    hip/tensor_scatter_kernel.hip
 )
 # The kernels of llama.cpp's ggml path, built with it (HIPDNN_EP_BUILD_GGML).
 set(_ggml_kernel_sources

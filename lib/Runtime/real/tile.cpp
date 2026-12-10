@@ -51,11 +51,12 @@ int wrap_tile(RuntimeState *state, void *input, void *repeats, void *output,
   (void)repeats;
 
   if (!state || !input || !output || !input_shape || !output_shape) {
-    RUNTIME_DEBUG_LOG("[REAL] wrap_tile: null argument\n");
+    fprintf(stderr, "error: [REAL] wrap_tile: null argument\n");
     return -1;
   }
   if (input_rank != output_rank) {
-    fprintf(stderr, "[REAL] wrap_tile: input_rank(%lld) != output_rank(%lld)\n",
+    fprintf(stderr,
+            "error: [REAL] wrap_tile: input_rank(%lld) != output_rank(%lld)\n",
             (long long)input_rank, (long long)output_rank);
     return -1;
   }
@@ -66,7 +67,7 @@ int wrap_tile(RuntimeState *state, void *input, void *repeats, void *output,
   int hip_dtype = tile_hipdnn_to_hip_dtype(data_type);
   if (hip_dtype < 0) {
     fprintf(stderr,
-            "[REAL] wrap_tile: unsupported data_type=%s(%lld) "
+            "error: [REAL] wrap_tile: unsupported data_type=%s(%lld) "
             "(supported: f16, f32, i32, i64)\n",
             hipdnn_ep_datatype_name(data_type), (long long)data_type);
     return -1;
