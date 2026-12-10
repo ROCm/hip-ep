@@ -207,6 +207,38 @@ bool isPerm(llvm::ArrayRef<int64_t> perm, llvm::ArrayRef<int64_t> expected) {
   return perm == expected;
 }
 
+/// Mul(Transpose(K, [0,1,3,2]), c) can instead multiply K in BNSH when c
+/// has one FP16 element: its broadcast is independent of the axis swap.
+struct PrescaledKey {
+  mlir::Operation *mul;
+  mlir::Operation *transpose;
+  unsigned dataIndex;
+};
+
+std::optional<PrescaledKey> matchPrescaledKey(mlir::Value rhs) {
+  mlir::Operation *mul = rhs.getDefiningOp();
+  if (!isOnnxOp(mul, "onnx.Mul") || mul->getNumOperands() != 2 ||
+      mul->getNumResults() != 1 || !staticF16Rank4(rhs))
+    return std::nullopt;
+  for (unsigned i : {0u, 1u}) {
+    mlir::Value data = mul->getOperand(i);
+    auto factor = mlir::dyn_cast<mlir::RankedTensorType>(
+        mul->getOperand(1 - i).getType());
+    if (data.getType() != rhs.getType() || !factor || factor.getRank() > 4 ||
+        !factor.getElementType().isF16() || !factor.hasStaticShape() ||
+        factor.getNumElements() != 1)
+      continue;
+    mlir::Operation *tr = data.getDefiningOp();
+    if (!isOnnxOp(tr, "onnx.Transpose") || tr->getNumOperands() != 1 ||
+        tr->getNumResults() != 1 || !staticF16Rank4(tr->getOperand(0)))
+      continue;
+    auto perm = getTransposePerm(tr, 4);
+    if (perm && isPerm(*perm, {0, 1, 3, 2}))
+      return PrescaledKey{mul, tr, i};
+  }
+  return std::nullopt;
+}
+
 mlir::IntegerAttr si64Attr(mlir::MLIRContext *ctx, int64_t v) {
   return mlir::IntegerAttr::get(
       mlir::IntegerType::get(ctx, 64, mlir::IntegerType::Signed), v);
@@ -323,9 +355,6 @@ struct DecomposedAttentionToMultiHeadAttention : public mlir::RewritePattern {
         pv->hasAttr("hipdnn.transB"))
       return rewriter.notifyMatchFailure(softmax, "probs.not_value_matmul");
 
-    TracedOperand q = traceOperand(qk->getOperand(0), 4);
-    TracedOperand k = traceOperand(qk->getOperand(1), 4);
-    TracedOperand v = traceOperand(pv->getOperand(1), 4);
     // Each base is either a BSNH projection, which Q and V view as BNSH, or
     // already BNSH: a RoPE or a norm after the head split (FLUX.1) leaves no
     // BSNH tensor to read. K^T is the BNHS view of either, or the BNSH one
@@ -334,6 +363,19 @@ struct DecomposedAttentionToMultiHeadAttention : public mlir::RewritePattern {
     const llvm::SmallVector<int64_t> bsnhToBnsh = {0, 2, 1, 3};
     const llvm::SmallVector<int64_t> bsnhToBnhs = {0, 2, 3, 1};
     const llvm::SmallVector<int64_t> bnshToBnhs = {0, 1, 3, 2};
+    mlir::Value lhs = qk->getOperand(0), rhs = qk->getOperand(1);
+    auto prescaled = kTransposed ? std::nullopt : matchPrescaledKey(rhs);
+    if (prescaled && !rhs.hasOneUse())
+      return rewriter.notifyMatchFailure(softmax, "key.shared_prescale");
+    // Keep the actual, FP16-rounded Q and K inputs, even for a literal
+    // factor. Folding either into the score scale would move its rounding.
+    TracedOperand q =
+        prescaled ? TracedOperand{lhs, identity} : traceOperand(lhs, 4);
+    TracedOperand k =
+        prescaled
+            ? TracedOperand{prescaled->transpose->getOperand(0), bnshToBnhs}
+            : traceOperand(rhs, 4);
+    TracedOperand v = traceOperand(pv->getOperand(1), 4);
     // Whether the base is heads-major, or std::nullopt for another layout.
     auto headsMajor =
         [&](llvm::ArrayRef<int64_t> perm, llvm::ArrayRef<int64_t> fromBsnh,
@@ -436,6 +478,16 @@ struct DecomposedAttentionToMultiHeadAttention : public mlir::RewritePattern {
       kIn = reshapeTo(rewriter, loc, k.base, {batch, skv, hidden});
       vIn = reshapeTo(rewriter, loc, v.base, {batch, skv, hidden});
     }
+    if (prescaled) {
+      // Rebuild only this attention's private Mul, retaining operand order
+      // and the original factor SSA value (which need not be a constant).
+      llvm::SmallVector<mlir::Value, 2> operands(prescaled->mul->getOperands());
+      operands[prescaled->dataIndex] = kIn;
+      mlir::OperationState state(prescaled->mul->getLoc(), "onnx.Mul");
+      state.addOperands(operands);
+      state.addTypes(kIn.getType());
+      kIn = rewriter.create(state)->getResult(0);
+    }
 
     // Everything between the replacement's inputs and the output, collected
     // before any of it is touched.
@@ -444,7 +496,12 @@ struct DecomposedAttentionToMultiHeadAttention : public mlir::RewritePattern {
       stops = {q.base, k.base, v.base};
     llvm::SmallVector<mlir::Operation *> chain = {pv};
     collectChain(probs, stops, chain);
-    collectChain(qk->getOperand(1), stops, chain);
+    if (prescaled) {
+      chain.push_back(prescaled->mul);
+      chain.push_back(prescaled->transpose);
+    } else {
+      collectChain(rhs, stops, chain);
+    }
     collectChain(pv->getOperand(1), stops, chain);
 
     auto mhaType =
