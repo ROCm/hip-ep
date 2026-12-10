@@ -73,13 +73,14 @@ int wrap_causal_conv_with_state(
   // device, so do them before any device work to keep the OP_PROFILE scope
   // tight around the actual GPU work.
   if (!state || !input || !weight || !output || !present_state) {
-    fprintf(stderr, "wrap_causal_conv_with_state: null required argument\n");
+    fprintf(stderr,
+            "error: wrap_causal_conv_with_state: null required argument\n");
     return -1;
   }
 
   if (ndim != 1) {
     fprintf(stderr,
-            "wrap_causal_conv_with_state: ndim=%lld not yet supported "
+            "error: wrap_causal_conv_with_state: ndim=%lld not yet supported "
             "(only ndim=1)\n",
             (long long)ndim);
     return -1;
@@ -87,34 +88,35 @@ int wrap_causal_conv_with_state(
 
   if (element_size_bytes != 2 && element_size_bytes != 4) {
     fprintf(stderr,
-            "wrap_causal_conv_with_state: unsupported element_size %lld "
+            "error: wrap_causal_conv_with_state: unsupported element_size %lld "
             "(expect 2 for fp16 or 4 for fp32)\n",
             (long long)element_size_bytes);
     return -1;
   }
 
   if (seq_len < 1) {
-    fprintf(stderr,
-            "wrap_causal_conv_with_state: seq_len=%lld must be at least 1\n",
-            (long long)seq_len);
+    fprintf(
+        stderr,
+        "error: wrap_causal_conv_with_state: seq_len=%lld must be at least 1\n",
+        (long long)seq_len);
     return -1;
   }
 
   if ((state_channels_last && !channels_last) || dilation < 1 ||
       (dilation != 1 && !state_channels_last)) {
-    fprintf(
-        stderr,
-        "wrap_causal_conv_with_state: unsupported layout channels_last=%lld "
-        "state_channels_last=%lld dilation=%lld\n",
-        (long long)channels_last, (long long)state_channels_last,
-        (long long)dilation);
+    fprintf(stderr,
+            "error: wrap_causal_conv_with_state: unsupported layout "
+            "channels_last=%lld "
+            "state_channels_last=%lld dilation=%lld\n",
+            (long long)channels_last, (long long)state_channels_last,
+            (long long)dilation);
     return -1;
   }
 
   hipStream_t stream =
       static_cast<hipStream_t>(hipdnn_ep_state_get_stream(state));
   if (!stream) {
-    fprintf(stderr, "wrap_causal_conv_with_state: null stream\n");
+    fprintf(stderr, "error: wrap_causal_conv_with_state: null stream\n");
     return -1;
   }
 
@@ -146,7 +148,8 @@ int wrap_causal_conv_with_state(
                                        activation, element_size_bytes);
     if (rc != 0) {
       fprintf(stderr,
-              "wrap_causal_conv_with_state: hip_causal_conv_nlc_state failed "
+              "error: wrap_causal_conv_with_state: hip_causal_conv_nlc_state "
+              "failed "
               "(%d)\n",
               rc);
       return -1;
@@ -173,7 +176,7 @@ int wrap_causal_conv_with_state(
         batch_size, channels, kernel_size, activation, element_size_bytes);
     if (rc != 0) {
       fprintf(stderr,
-              "wrap_causal_conv_with_state: hip_causal_conv_step_decode "
+              "error: wrap_causal_conv_with_state: hip_causal_conv_step_decode "
               "failed (%d)\n",
               rc);
       return -1;
@@ -200,14 +203,62 @@ int wrap_causal_conv_with_state(
                                     seq_len, kernel_size, activation,
                                     element_size_bytes);
   if (rc != 0) {
-    fprintf(stderr,
-            "wrap_causal_conv_with_state: hip_causal_conv_prefill%s failed "
-            "(%d)\n",
-            channels_last ? "_nlc" : "", rc);
+    fprintf(
+        stderr,
+        "error: wrap_causal_conv_with_state: hip_causal_conv_prefill%s failed "
+        "(%d)\n",
+        channels_last ? "_nlc" : "", rc);
     return -1;
   }
   RUNTIME_DEBUG_LOG(
       "[REAL] wrap_causal_conv_with_state: completed via prefill%s\n",
       channels_last ? " (nlc)" : "");
   return 0;
+}
+
+int wrap_varlen_causal_conv_with_state(
+    RuntimeState *state, const void *input, const void *weight,
+    const void *cumulative_sequence_length, const void *bias,
+    const void *initial_state, void *output, void *final_state,
+    int64_t total_tokens, int64_t channels, int64_t batch, int64_t kernel_size,
+    int64_t dilation, int64_t state_len, int64_t activation,
+    int64_t element_size_bytes) {
+  if (!state || !input || !weight || !cumulative_sequence_length ||
+      !initial_state || !output || !final_state) {
+    fprintf(
+        stderr,
+        "error: wrap_varlen_causal_conv_with_state: null required argument\n");
+    return -1;
+  }
+  if (element_size_bytes != 2 && element_size_bytes != 4) {
+    fprintf(stderr,
+            "error: wrap_varlen_causal_conv_with_state: unsupported "
+            "element_size %lld\n",
+            (long long)element_size_bytes);
+    return -1;
+  }
+  if (total_tokens < 1 || channels < 1 || batch < 1 || kernel_size < 1 ||
+      dilation < 1 || state_len < 0 || activation < 0 || activation > 1) {
+    fprintf(stderr,
+            "error: wrap_varlen_causal_conv_with_state: invalid shape\n");
+    return -1;
+  }
+  if (state_len != (kernel_size - 1) * dilation) {
+    fprintf(stderr,
+            "error: wrap_varlen_causal_conv_with_state: state_len=%lld does "
+            "not match "
+            "kernel=%lld dilation=%lld\n",
+            (long long)state_len, (long long)kernel_size, (long long)dilation);
+    return -1;
+  }
+  hipStream_t stream =
+      static_cast<hipStream_t>(hipdnn_ep_state_get_stream(state));
+  if (!stream) {
+    fprintf(stderr, "error: wrap_varlen_causal_conv_with_state: null stream\n");
+    return -1;
+  }
+  return hip_varlen_causal_conv(
+      stream, input, weight, cumulative_sequence_length, bias, initial_state,
+      output, final_state, total_tokens, channels, batch, kernel_size, dilation,
+      state_len, activation, element_size_bytes);
 }

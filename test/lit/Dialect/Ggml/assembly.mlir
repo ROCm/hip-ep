@@ -99,3 +99,36 @@ func.func @attention(%q: tensor<1x2x3x8xf32>, %k: tensor<1x1x4x8xf16>,
   } : (tensor<1x2x3x8xf32>, tensor<1x1x4x8xf16>, tensor<1x1x4x8xf16>, tensor<1x1x3x4xf16>, tensor<2xf32>) -> tensor<1x3x2x8xf32>
   return
 }
+
+// A mixture of experts' routing ops survive both spellings, the sort order
+// and the softmax's optional operands among them.
+// CUSTOM-LABEL: func.func @routing
+// CUSTOM: ggml.soft_max %{{[^ ]+}} {
+// CUSTOM-SAME: max_bias = 0.000000e+00 : f32
+// CUSTOM: ggml.argsort %{{.*}} {order = #ggml.sort_order<descending>}
+// CUSTOM: ggml.top_k
+// CUSTOM: ggml.sum_rows
+// CUSTOM: ggml.div
+// CUSTOM: ggml.sub
+// CUSTOM: ggml.clamp
+// CUSTOM: ggml.scale
+// GENERIC: "ggml.soft_max"
+// GENERIC-SAME: operandSegmentSizes = array<i32: 1, 0, 0>
+// GENERIC: "ggml.argsort"
+func.func @routing(%logits: tensor<1x1x4x8xf32>, %bias: tensor<1x1x1x8xf32>) {
+  %probs = ggml.soft_max %logits {scale = 1.0 : f32, max_bias = 0.0 : f32}
+    : (tensor<1x1x4x8xf32>) -> tensor<1x1x4x8xf32>
+  %sorted = ggml.argsort %probs {order = #ggml.sort_order<descending>}
+    : (tensor<1x1x4x8xf32>) -> tensor<1x1x4x8xi32>
+  %top = ggml.top_k %probs : (tensor<1x1x4x8xf32>) -> tensor<1x1x4x2xi32>
+  %sum = ggml.sum_rows %probs : (tensor<1x1x4x8xf32>) -> tensor<1x1x4x1xf32>
+  %quotient = ggml.div %probs, %sum
+    : (tensor<1x1x4x8xf32>, tensor<1x1x4x1xf32>) -> tensor<1x1x4x8xf32>
+  %difference = ggml.sub %quotient, %bias
+    : (tensor<1x1x4x8xf32>, tensor<1x1x1x8xf32>) -> tensor<1x1x4x8xf32>
+  %floor = ggml.clamp %difference {minimum = 0.0 : f32, maximum = 1.0 : f32}
+    : (tensor<1x1x4x8xf32>) -> tensor<1x1x4x8xf32>
+  %scaled = ggml.scale %floor {scale = 2.0 : f32, bias = 0.0 : f32}
+    : (tensor<1x1x4x8xf32>) -> tensor<1x1x4x8xf32>
+  return
+}
