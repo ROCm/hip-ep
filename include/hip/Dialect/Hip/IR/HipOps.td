@@ -6585,7 +6585,7 @@ def Hip_ResizeOp : Hip_DpsOp_AutoReify<"resize",
   let hasVerifier = 1;
 
   // Forwards the input of a Resize to the input's own extents. See
-  // lib/Dialect/IR/HipResizeCanonicalize.cpp.
+  // lib/Dialect/Hip/IR/HipResizeCanonicalize.cpp.
   let hasCanonicalizer = 1;
 }
 

@@ -7,7 +7,7 @@
 // input extents, whatever the mode and the scales are. The Resize conversion
 // forwards the input in that case and emits no hip.resize. An Upsample lowers
 // to a hip.resize of its own, which the canonicalizer replaces by its input
-// (lib/Dialect/IR/HipResizeCanonicalize.cpp).
+// (lib/Dialect/Hip/IR/HipResizeCanonicalize.cpp).
 
 module {
   func.func @main_graph(%arg0: tensor<4xf32>) -> tensor<4xf32> {

@@ -7,7 +7,7 @@
 // RUN: diff %t %t.again
 
 // A hip.resize to the input's own extents is replaced by its input
-// (lib/Dialect/IR/HipResizeCanonicalize.cpp). Each KEEP case below differs from
+// (lib/Dialect/Hip/IR/HipResizeCanonicalize.cpp). Each KEEP case below differs from
 // a folded one in the single fact that makes the resize resample, or that
 // leaves the fold unproven.
 

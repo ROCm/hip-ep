@@ -7,7 +7,7 @@
 
 ONNX Runtime copies the input of such a Resize, whatever the mode and the
 scales are. The compiler forwards the input (ResizeConversion.cpp, and
-lib/Dialect/IR/HipResizeCanonicalize.cpp for a hip.resize that Upsample
+lib/Dialect/Hip/IR/HipResizeCanonicalize.cpp for a hip.resize that Upsample
 lowers to), so no kernel runs for it. The Resize sits between two ops that
 compute, so each model has an output that only the forwarded value can
 produce.

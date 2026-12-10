@@ -4,7 +4,7 @@
 // RUN: hip-mlir-opt --canonicalize --one-shot-bufferize="bufferize-function-boundaries function-boundary-type-conversion=identity-layout-map" --hip-promote-strided-operands --hip-use-output-allocator --split-input-file %s | FileCheck %s
 
 // What this file tests: the fold of a hip.resize to the input's own extents
-// (lib/Dialect/IR/HipResizeCanonicalize.cpp) through the buffer passes that
+// (lib/Dialect/Hip/IR/HipResizeCanonicalize.cpp) through the buffer passes that
 // follow it in buildOnnxToHipPipelineTail.
 //
 // The fold hands the consumer the Resize's input, which was never the result
