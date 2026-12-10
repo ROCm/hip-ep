@@ -7,7 +7,7 @@
 
 hip-hoist-pointwise-over-upsample runs such an op on the Resize inputs and
 resizes its result once
-(lib/Dialect/Transforms/HoistPointwiseOverUpsample.cpp). A nearest Resize only
+(lib/Dialect/Hip/Transforms/HoistPointwiseOverUpsample.cpp). A nearest Resize only
 copies elements, so the results are exact. The models with a linear Resize, with
 inputs of two sizes, or with an operand that is not resized keep their order.
 """

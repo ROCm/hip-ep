@@ -4,7 +4,7 @@
 // RUN: hip-mlir-opt --hip-add-context-arg --convert-onnx-to-hip --hip-hoist-pointwise-over-upsample %s | FileCheck %s
 
 // ONNX pointwise ops behind nearest Resize ops run in front of one Resize
-// after conversion (lib/Dialect/Transforms/HoistPointwiseOverUpsample.cpp).
+// after conversion (lib/Dialect/Hip/Transforms/HoistPointwiseOverUpsample.cpp).
 
 module {
   func.func @main_graph(%arg0: tensor<4xf32>) -> tensor<4xf32> {

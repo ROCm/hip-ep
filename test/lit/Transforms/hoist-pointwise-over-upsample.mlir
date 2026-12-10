@@ -8,7 +8,7 @@
 
 // hip-hoist-pointwise-over-upsample rebuilds a pointwise op on the inputs of
 // the nearest upsamples that feed it and upsamples the result once
-// (lib/Dialect/Transforms/HoistPointwiseOverUpsample.cpp). Each KEEP case
+// (lib/Dialect/Hip/Transforms/HoistPointwiseOverUpsample.cpp). Each KEEP case
 // below differs from a rewritten one in the single fact that makes the op and
 // the upsample not commute, or the rewrite not a gain.
 
