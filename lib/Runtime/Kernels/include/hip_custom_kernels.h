@@ -4503,6 +4503,20 @@ HIP_KERNEL_API int hip_sparse_attention_indexer(
     int pair_format);
 
 /* =========================================================================
+ * Conv workspace.
+ * =========================================================================
+ * Some shapes are faster with the reduction split across blocks
+ * (split-K), which needs device memory for the partial sums. The kernel asks for
+ * it through `workspace_fn(workspace_ctx, bytes)`: called at most once per
+ * hip_conv call, before any launch, with the size the chosen plan needs. The
+ * returned device pointer must stay valid until the work enqueued on `stream`
+ * has run, and may be reused by a later hip_conv on the same stream (stream
+ * order serialises them). A NULL return, or a NULL `workspace_fn`, is not an
+ * error: the kernel then uses a path that needs no workspace.
+ */
+typedef void* (*hip_conv_workspace_fn)(void* ctx, size_t bytes);
+
+/* =========================================================================
  * Conv — general forward convolution (1D / 2D / 3D spatial)
  * =========================================================================
  *
@@ -4532,18 +4546,8 @@ HIP_KERNEL_API int hip_sparse_attention_indexer(
  * HIP_DTYPE_BFLOAT16, HIP_DTYPE_INT32. All of input / weights / bias / output
  * share the dtype.
  *
- * Workspace. Some shapes are faster with the reduction split across blocks
- * (split-K), which needs device memory for the partial sums. The kernel asks for
- * it through `workspace_fn(workspace_ctx, bytes)`: called at most once per
- * hip_conv call, before any launch, with the size the chosen plan needs. The
- * returned device pointer must stay valid until the work enqueued on `stream`
- * has run, and may be reused by a later hip_conv on the same stream (stream
- * order serialises them). A NULL return, or a NULL `workspace_fn`, is not an
- * error: the kernel then uses a path that needs no workspace.
  * Returns: 0 on success, non-zero on failure.
  */
-typedef void* (*hip_conv_workspace_fn)(void* ctx, size_t bytes);
-
 HIP_KERNEL_API int hip_conv(
     void* stream,
     const void* input,
