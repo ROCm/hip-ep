@@ -465,6 +465,38 @@ def FoldBatchNormPass
   }];
 }
 
+def ConvertConvToWinogradPass
+    : Pass<"hip-convert-conv-to-winograd", "mlir::func::FuncOp"> {
+  let summary = "Run 3x3 hip.conv ops on AMDMLSS Winograd kernels";
+  let description = [{
+    Rewrites each 2D `hip.conv` with a 3x3 filter, unit strides and
+    dilations, one group and static NCHW tensor operands into
+    `hip.winograd_conv`, when AMDMLSS has a Winograd kernel for it on the
+    target GPU.
+
+    For each convolution the pass asks AMDMLSS for the loadable HSA code
+    object of a Winograd backend (Rage, then Fury, then Base, the order
+    AMDMLSS itself tries) and takes the first one that is built for exactly
+    the target processor and whose argument descriptor is fully resolved:
+    every argument is an immediate, a null pointer, or a pointer to an
+    operand. AMDMLSS decides which shapes, data types and GPUs
+    it supports; a convolution it declines, or whose kernel needs scratch
+    buffers, stays a `hip.conv`. The pass packs the descriptor into the
+    kernel argument buffer that `hip.winograd_conv` carries, so the HIP-to-LLVM
+    lowering only stores the operand pointers into it.
+
+    Each distinct convolution queries AMDMLSS once per pass run. Run it on
+    tensor IR, before the rocMLIR fusion, so the rocMLIR anchors do not claim
+    the convolutions first. The pass needs a build with
+    HIPDNN_EP_ENABLE_AMDMLSS=ON and fails otherwise.
+  }];
+  let options = [
+    Option<"arch", "arch", "std::string", /*default=*/"\"\"",
+           "Target GPU architecture, e.g. gfx1151. Empty selects the GPU of "
+           "this machine.">
+  ];
+}
+
 def FoldSliceStackTransposePass
     : Pass<"hip-fold-slice-stack-transpose", "mlir::func::FuncOp"> {
   let summary = "Express a concat of slices of one tensor as a transpose of a view of that tensor";

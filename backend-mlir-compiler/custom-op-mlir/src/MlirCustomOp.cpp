@@ -296,10 +296,11 @@ customop::ArtifactKind determine_artifact_kind(const std::string &format_str) {
 }
 
 // The cache / EPContext identity is derived from the graph only, so a cached
-// artifact is reused regardless of GPU or the rocMLIR switch. One that embeds
-// rocMLIR code objects for another chip would load and then fail at the first
-// dispatch, and one built with the opposite rocmlir / HIPDNN_EP_ROCMLIR or
-// rocmlir_autotune / HIPDNN_EP_ROCMLIR_AUTOTUNE setting silently ignores the
+// artifact is reused regardless of GPU, the rocMLIR switch or the Winograd
+// switch. One that embeds rocMLIR or Winograd code objects for another chip
+// would load and then fail at the first dispatch, and one built with the
+// opposite rocmlir / HIPDNN_EP_ROCMLIR, rocmlir_autotune /
+// HIPDNN_EP_ROCMLIR_AUTOTUNE or HIPDNN_EP_WINOGRAD setting silently ignores the
 // switch. Refuse all of them instead of running a stale artifact. The current
 // target is resolved from this session's provider options, as the level-1
 // pass did when it recorded the artifact's.
@@ -311,15 +312,16 @@ void check_rocmlir_arch(const morphizen::PassContext &context,
           context.get_provider_option(hip::compiler::kRocMlirAutotuneOption)));
   if (recorded == current)
     return;
-  auto describe = [](const std::string &arch) {
-    return arch.empty() ? std::string("rocMLIR off") : "rocMLIR for " + arch;
+  auto describe = [](const std::string &target) {
+    return target.empty() ? std::string("no embedded kernels")
+                          : "embedded kernels for " + target;
   };
   LOG(FATAL) << "Cached MLIR artifact was compiled with " << describe(recorded)
              << ", but this session requests " << describe(current)
              << " (provider options rocmlir / rocmlir_autotune, "
                 "HIPDNN_EP_ROCMLIR / HIPDNN_EP_ROCMLIR_AUTOTUNE / "
-                "HIPDNN_EP_ROCMLIR_SPLITK / ROCK_ARCH / active "
-                "GPU). Delete the model cache or EPContext model and "
+                "HIPDNN_EP_ROCMLIR_SPLITK / ROCK_ARCH / HIPDNN_EP_WINOGRAD / "
+                "active GPU). Delete the model cache or EPContext model and "
                 "recompile.";
 }
 } // anonymous namespace

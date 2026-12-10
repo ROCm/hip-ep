@@ -312,6 +312,32 @@ wrap_rocmlir_prefill(state, kernargs[index], num_elements, bytes, pattern)
 The autotuner fills the same arguments before every candidate launch, so a
 split-K config is timed with its fill.
 
+### Pre-compiled code-object dispatch
+
+Each `hip.winograd_conv` op lowers to a copy of its argument template and one
+call:
+
+```text
+memcpy(kernargs, kernargs_template, size)
+store operand_ptr, kernargs + pointer_offsets[i]     (input, weights[, bias], output)
+wrap_launch_code_object(state, code_object, func_name, block_size, grid_size,
+                        kernargs, size)
+```
+
+- `code_object` is the loadable (ET_DYN) HSA code object that
+  `hip-convert-conv-to-winograd` took from AMDMLSS, and `func_name` its kernel
+  symbol, both NUL-safe module constants. Ops that selected the same kernel
+  share one constant, so the runtime loads each kernel's module once.
+- `kernargs_template` is the kernel's whole argument buffer, packed at compile
+  time from AMDMLSS's argument descriptor; only the operand pointers are
+  stored at launch. Every operand must be contiguous from its first element.
+- The launch is 1-D: `grid_size` blocks of `block_size` threads, as AMDMLSS
+  chose them. `wrap_launch_code_object` calls the runtime's
+  `launch_code_object`, which `wrap_rocmlir` shares, and also sets the device
+  error flag on failure.
+
+See [winograd-conv.md](winograd-conv.md).
+
 ---
 
 ## Inference Failure Propagation

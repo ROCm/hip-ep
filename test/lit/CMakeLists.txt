@@ -67,6 +67,13 @@ if(HIPDNN_EP_BUILD_GGML)
 else()
     set(HIPDNN_GGML_LIT_FEATURE "False")
 endif()
+# Whether hip-convert-conv-to-winograd can reach AMDMLSS
+# (HIPDNN_EP_ENABLE_AMDMLSS): the `amdmlss` lit feature.
+if(HIPDNN_EP_ENABLE_AMDMLSS)
+    set(HIPDNN_AMDMLSS_LIT_FEATURE "True")
+else()
+    set(HIPDNN_AMDMLSS_LIT_FEATURE "False")
+endif()
 if(CMAKE_CONFIGURATION_TYPES)
     # Multi-config (MSVC): mark the mode as a Python format placeholder so
     # lit.site.cfg.py resolves it at runtime from --param build_mode=<cfg>.

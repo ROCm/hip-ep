@@ -65,6 +65,17 @@ struct OnnxToHipPipelineOptions
       llvm::cl::desc("Skip writing constant data to constants.bin (metadata "
                      "only). Used for ORT EP live-compile path."),
       llvm::cl::init(false)};
+  Option<bool> winograd{
+      *this, "winograd",
+      llvm::cl::desc("Run 3x3 convolutions on AMDMLSS Winograd kernels "
+                     "(hip-convert-conv-to-winograd) between the ONNX->HIP "
+                     "head and the tail. Needs HIPDNN_EP_ENABLE_AMDMLSS."),
+      llvm::cl::init(false)};
+  Option<std::string> winogradArch{
+      *this, "winograd-arch",
+      llvm::cl::desc("GPU architecture the Winograd kernels are selected for "
+                     "(empty = the GPU of this machine)"),
+      llvm::cl::init("")};
 };
 
 /// Pipeline options for the HIP-to-LLVM lowering pipeline.
