@@ -194,12 +194,11 @@ loadAllDialects(mlir::MLIRContext &context,
 /// triggers their registration, so it deliberately does not re-enumerate them.
 ///
 /// Override caveat: a few production passes cannot be named individually --
-/// `generate-interface` takes a `CompilationOptionsT`, `compile-hipdnn-graphs`
-/// takes a runtime handle, and a handful of MLIR utility passes are added only
-/// inside the pipeline builders. A textual override that needs the C-ABI entry
-/// point therefore composes the registered *pipeline* names
-/// (`onnx-to-hip-pipeline`, `ggml-to-hip-pipeline`, `hip-to-llvm-pipeline`,
-/// `hipdnn-pipeline`), which embed those passes. See
+/// `generate-interface` takes a `CompilationOptionsT`, and a handful of MLIR
+/// utility passes are added only inside the pipeline builders. A textual
+/// override that needs the C-ABI entry point therefore composes the registered
+/// *pipeline* names (`onnx-to-hip-pipeline`, `ggml-to-hip-pipeline`,
+/// `hip-to-llvm-pipeline`, `hipdnn-pipeline`), which embed those passes. See
 /// docs/design/plugin-interface.md "Pipeline composition".
 inline void registerAllPasses() {
   // Register exactly once per process. PassPipelineRegistration (used by
@@ -223,10 +222,9 @@ inline void registerAllPasses() {
     mlir::hipsr::registerHipsrPasses();
     mlir::hipsr::registerHipsrPipelines();
 
-    // Conversion passes (convert-onnx-to-hip, outline-onnx-to-hipdnn,
-    // convert-hip-to-llvm); onnx-loop-outline and its sibling onnx-if-outline
-    // are hand-written, not in the .td set, so they are registered separately
-    // below.
+    // Conversion passes (convert-onnx-to-hip, convert-hip-to-llvm);
+    // onnx-loop-outline and its sibling onnx-if-outline are hand-written, not
+    // in the .td set, so they are registered separately below.
     registerConversionPasses();
 #ifdef HIPDNN_EP_BUILD_GGML
     // ggml-symbolize-shapes, convert-ggml-to-hip.

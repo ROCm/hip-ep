@@ -100,7 +100,6 @@ target_link_libraries(HipDialectTransforms PUBLIC
   HipToLLVM
   HipToTosa
   OnnxToHip
-  OnnxToHipDNN
   HipSchemasLib
   MLIRPass
   MLIRTransforms

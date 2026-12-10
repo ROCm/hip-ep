@@ -49,15 +49,11 @@
 /test/lit/Conversion/hip-to-llvm/       @fhanuman @edelaye @qianglin-amd @amd-bqiao @asparkhi @pschlan-amd @amd-mingw @CaymanYang @akj10 @mingyueliuh
 
 # ---------------------------------------------------------------------------
-# ONNX-to-HIP and ONNX-to-HipDNN conversions and their lit tests.
+# ONNX-to-HIP conversion and its lit tests.
 # ---------------------------------------------------------------------------
 /lib/Conversion/OnnxToHip/              @fhanuman @amd-mingw @edelaye @wcy123 @qianglin-amd @amd-bqiao @asparkhi @sambanerxilinxamd @CaymanYang @pschlan-amd @akj10 @ayanshul-amd @Vandana9628 @mingyueliuh
 /include/hip/Conversion/OnnxToHip/      @fhanuman @amd-mingw @edelaye @wcy123 @qianglin-amd @amd-bqiao @asparkhi @sambanerxilinxamd @CaymanYang @pschlan-amd @akj10 @ayanshul-amd @Vandana9628 @mingyueliuh
 /test/lit/Conversion/onnx-to-hip/       @fhanuman @amd-mingw @edelaye @wcy123 @qianglin-amd @amd-bqiao @asparkhi @sambanerxilinxamd @CaymanYang @pschlan-amd @akj10 @ayanshul-amd @Vandana9628 @mingyueliuh
-/lib/Conversion/OnnxToHipDNN/           @fhanuman @edelaye @mingyueliuh
-/include/hip/Conversion/OnnxToHipDNN/   @fhanuman @edelaye @mingyueliuh
-/test/lit/Conversion/onnx-to-hipdnn/    @fhanuman @edelaye @mingyueliuh
-
 # ---------------------------------------------------------------------------
 # hipsr dialect, its conversions, and their lit tests.
 # ---------------------------------------------------------------------------

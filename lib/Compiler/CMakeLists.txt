@@ -306,18 +306,6 @@ if(TARGET hipdnn-ep-tls)
     )
 endif()
 
-# OnnxToHipDNN provides the OutlineOnnxToHipDNN / CompileHipDNNGraphs passes,
-# which CompilerDriver uses when a hipDNN handle is set. Gated on the runtime
-# target so a hipDNN-less build (no TheRock SDK) still configures.
-# The native path also links hipdnn_graph_runtime into the model DLL; pass its
-# import-library path via a generator expression.
-if(TARGET hipdnn_graph_runtime)
-    target_compile_definitions(LibHipCompiler PRIVATE
-        "HIPDNN_GRAPH_RUNTIME_LIB_PATH=\"$<TARGET_LINKER_FILE:hipdnn_graph_runtime>\""
-    )
-    target_link_libraries(LibHipCompiler PUBLIC OnnxToHipDNN)
-endif()
-
 # Final binaries take the Triton objects and the non-object closure. Static
 # plugins must not: a second copy in a WHOLE_ARCHIVE input duplicates the
 # objects in hipgpu.dll (LNK2005 / multiple definition).
