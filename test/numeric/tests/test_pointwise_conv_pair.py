@@ -7,7 +7,7 @@
 
 hip-fold-pointwise-conv-pair multiplies the 1x1 filter into the other one at
 compile time and carries its bias through
-(lib/Dialect/Transforms/FoldPointwiseConvPair.cpp). The cases are a 3x3 Conv
+(lib/Dialect/Hip/Transforms/FoldPointwiseConvPair.cpp). The cases are a 3x3 Conv
 followed by a narrowing 1x1, a 1x1 followed by an unpadded 3x3, a bias-free
 1x1 followed by a padded 3x3, and a 1x1 with a bias followed by a padded
 3x3, which stays two convolutions (its padding would see the bias).
