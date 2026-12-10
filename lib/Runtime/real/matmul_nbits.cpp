@@ -29,9 +29,7 @@
 // ---------------------------------------------------------------------------
 // Asym MatMulNBits zero_points unpack cache (ZpUnpackCache).
 //
-// For each unique zero_points input pointer (which is stable for the
-// lifetime of the JITted per-model session — the pointer comes from the
-// constants blob), cache the
+// For each zero_points constant, cache the
 // unpacked uint8 buffer used by GEMV/naive paths and the converted fp16
 // buffer used by the WMMA / col-major-GEMV (M>1) paths. This avoids the
 // per-call unpack/convert kernel launches that were the dominant per-call
@@ -80,6 +78,15 @@ ZpUnpackCache::~ZpUnpackCache() {
     free_cache_entry(v);
 }
 
+ConstKey const_key(RuntimeState *state, int64_t index, const void *ptr) {
+  const auto addr = reinterpret_cast<uintptr_t>(ptr);
+  if (index < 0) {
+    return {index, addr};
+  }
+  return {index,
+          addr - reinterpret_cast<uintptr_t>(state->gpu_constants[index])};
+}
+
 // Lazily create the per-session ZpUnpackCache owned by RuntimeState (used by
 // wrap_qmoe). matmul_nbits itself uses a per-instance cache in its op-state
 // slot; this RuntimeState-owned cache is qmoe's home for the same data.
@@ -89,21 +96,21 @@ ZpUnpackCache *get_or_create_zp_cache(RuntimeState *state) {
   return static_cast<ZpUnpackCache *>(state->zp_unpack_cache);
 }
 
-// Returns the cached u8 buffer for `zp_packed`, or unpacks into a freshly
+// Returns the cached u8 buffer for `key`, or unpacks `zp_packed` into a freshly
 // allocated buffer on miss. Returns nullptr when the device budget refuses the
 // buffer or hipMalloc fails.
 const void *lookup_or_unpack_zp_u8(ZpUnpackCache &cache, RuntimeState *state,
-                                   void *stream, const void *zp_packed, int N,
-                                   int groups_k) {
+                                   void *stream, ConstKey key,
+                                   const void *zp_packed, int N, int groups_k) {
   const size_t need = static_cast<size_t>(N) * static_cast<size_t>(groups_k);
 
   std::lock_guard<std::mutex> lock(cache.mu);
-  auto it = cache.u8.find(zp_packed);
+  auto it = cache.u8.find(key);
   if (it != cache.u8.end() && it->second.second >= need)
     return it->second.first;
 
-  // Miss (or cached buffer too small for an unexpected re-shape on the same
-  // pointer — shouldn't happen for stable model constants, but guard it).
+  // Miss (or cached buffer too small for an unexpected re-shape of the same
+  // constant — shouldn't happen for model constants, but guard it).
   void *dst = alloc_cache_entry(state, need, "zp_u8 cache");
   if (!dst) {
     return nullptr;
@@ -115,23 +122,23 @@ const void *lookup_or_unpack_zp_u8(ZpUnpackCache &cache, RuntimeState *state,
     free_cache_entry(it->second);
     it->second = {dst, need};
   } else {
-    cache.u8.emplace(zp_packed, std::make_pair(dst, need));
+    cache.u8.emplace(key, std::make_pair(dst, need));
   }
   return dst;
 }
 
 // bits=2 variant: unpacks the 4-per-byte packed 2-bit zero_points stream to
-// one uint8 per group. Same pointer-keyed cache as the nibble path — a given
-// zero_points pointer is either 2-bit or 4-bit packed for the life of the
-// session, so keying by pointer keeps the two unambiguous.
+// one uint8 per group. Same cache as the nibble path — a given zero_points
+// constant is either 2-bit or 4-bit packed, so keying by constant keeps the
+// two unambiguous.
 const void *lookup_or_unpack_zp_u8_2bit(ZpUnpackCache &cache,
                                         RuntimeState *state, void *stream,
-                                        const void *zp_packed, int N,
-                                        int groups_k) {
+                                        ConstKey key, const void *zp_packed,
+                                        int N, int groups_k) {
   const size_t need = static_cast<size_t>(N) * static_cast<size_t>(groups_k);
 
   std::lock_guard<std::mutex> lock(cache.mu);
-  auto it = cache.u8.find(zp_packed);
+  auto it = cache.u8.find(key);
   if (it != cache.u8.end() && it->second.second >= need)
     return it->second.first;
 
@@ -145,23 +152,22 @@ const void *lookup_or_unpack_zp_u8_2bit(ZpUnpackCache &cache,
     free_cache_entry(it->second);
     it->second = {dst, need};
   } else {
-    cache.u8.emplace(zp_packed, std::make_pair(dst, need));
+    cache.u8.emplace(key, std::make_pair(dst, need));
   }
   return dst;
 }
 
 // bits=3 variant: unpacks the continuous per-row 3-bit packed zero_points
-// stream to one uint8 per group. Shares the pointer-keyed cache with the
-// nibble/2-bit paths (a given zero_points pointer has a single packing for
-// the life of the session).
+// stream to one uint8 per group. Shares the cache with the nibble/2-bit paths
+// (a given zero_points constant has a single packing).
 const void *lookup_or_unpack_zp_u8_3bit(ZpUnpackCache &cache,
                                         RuntimeState *state, void *stream,
-                                        const void *zp_packed, int N,
-                                        int groups_k) {
+                                        ConstKey key, const void *zp_packed,
+                                        int N, int groups_k) {
   const size_t need = static_cast<size_t>(N) * static_cast<size_t>(groups_k);
 
   std::lock_guard<std::mutex> lock(cache.mu);
-  auto it = cache.u8.find(zp_packed);
+  auto it = cache.u8.find(key);
   if (it != cache.u8.end() && it->second.second >= need)
     return it->second.first;
 
@@ -175,19 +181,20 @@ const void *lookup_or_unpack_zp_u8_3bit(ZpUnpackCache &cache,
     free_cache_entry(it->second);
     it->second = {dst, need};
   } else {
-    cache.u8.emplace(zp_packed, std::make_pair(dst, need));
+    cache.u8.emplace(key, std::make_pair(dst, need));
   }
   return dst;
 }
 
 const void *lookup_or_convert_zp_fp16(ZpUnpackCache &cache, RuntimeState *state,
-                                      void *stream, const void *zp_packed,
-                                      int N, int groups_k) {
+                                      void *stream, ConstKey key,
+                                      const void *zp_packed, int N,
+                                      int groups_k) {
   const size_t need =
       static_cast<size_t>(N) * static_cast<size_t>(groups_k) * sizeof(__fp16);
 
   std::lock_guard<std::mutex> lock(cache.mu);
-  auto it = cache.fp16.find(zp_packed);
+  auto it = cache.fp16.find(key);
   if (it != cache.fp16.end() && it->second.second >= need)
     return it->second.first;
 
@@ -201,7 +208,7 @@ const void *lookup_or_convert_zp_fp16(ZpUnpackCache &cache, RuntimeState *state,
     free_cache_entry(it->second);
     it->second = {dst, need};
   } else {
-    cache.fp16.emplace(zp_packed, std::make_pair(dst, need));
+    cache.fp16.emplace(key, std::make_pair(dst, need));
   }
   return dst;
 }
@@ -223,10 +230,10 @@ struct MatmulNbitsState : OpStateT<MatmulNbitsState> {
   hipdnn_ep_real::ZpUnpackCache zp;
 
   // CDNA/wave64 prefill fast path: dequantized fp16 weights, keyed by the
-  // packed-B device pointer (stable for the model's lifetime, so each weight
-  // is dequantized at most once and reused across every prefill call).
+  // packed-B constant (each weight is dequantized at most once and reused
+  // across every prefill call).
   std::mutex b_mu;
-  std::unordered_map<const void *, std::pair<void *, size_t>> b_fp16;
+  hipdnn_ep_real::DerivedBufferMap b_fp16;
 
   // Per-shape hipBLASLt algo cache for the prefill GEMM. hipBLASLt's default
   // internal kernel (algo=nullptr) is pathologically slow for some transposed
@@ -240,14 +247,14 @@ struct MatmulNbitsState : OpStateT<MatmulNbitsState> {
   std::mutex algo_mu;
   std::unordered_map<uint64_t, PrefillAlgo> prefill_algos;
 
-  // fp32 -> fp16 cast of the `scales` buffer, keyed by the packed-scales
-  // device pointer (stable for the model's lifetime, like `b_fp16` above).
+  // fp32 -> fp16 cast of the `scales` buffer, keyed by the scales constant
+  // (like `b_fp16` above).
   // ONNX MatMulNBits allows scales to be fp16 or fp32 independent of the
   // packed-weight dtype; every dequant kernel below reads `scales` as raw
   // fp16, so a fp32 scales buffer is converted once and reused for every
   // subsequent call. See lookup_or_convert_scale_fp16.
   std::mutex scale_mu;
-  std::unordered_map<const void *, std::pair<void *, size_t>> scale_fp16;
+  hipdnn_ep_real::DerivedBufferMap scale_fp16;
 
   ~MatmulNbitsState() {
     for (auto &[k, v] : b_fp16)
@@ -309,18 +316,18 @@ static bool shouldPadRow(int64_t K) {
 }
 
 // Returns the cached row-major fp16 [N,K] dequant of `B`, dequantizing on the
-// first use for this weight pointer. Returns nullptr when the device budget
-// refuses the buffer or hipMalloc fails.
+// first use of the weight constant `b_key`. Returns nullptr when the device
+// budget refuses the buffer or hipMalloc fails.
 const void *get_or_dequant_b_fp16(MatmulNbitsState *mst, RuntimeState *state,
-                                  void *stream, const void *B,
-                                  const void *scales_fp16,
+                                  void *stream, hipdnn_ep_real::ConstKey b_key,
+                                  const void *B, const void *scales_fp16,
                                   const void *zeros_fp16, int N, int K,
                                   int group_size) {
   const size_t bytes =
       static_cast<size_t>(N) * static_cast<size_t>(K) * sizeof(__fp16);
 
   std::lock_guard<std::mutex> lock(mst->b_mu);
-  auto it = mst->b_fp16.find(B);
+  auto it = mst->b_fp16.find(b_key);
   if (it != mst->b_fp16.end() && it->second.second >= bytes)
     return it->second.first;
 
@@ -335,24 +342,25 @@ const void *get_or_dequant_b_fp16(MatmulNbitsState *mst, RuntimeState *state,
     free_cache_entry(it->second);
     it->second = {dst, bytes};
   } else {
-    mst->b_fp16.emplace(B, std::make_pair(dst, bytes));
+    mst->b_fp16.emplace(b_key, std::make_pair(dst, bytes));
   }
   return dst;
 }
 
 // Returns a cached fp16 cast of `scales_fp32` ([N, num_groups_k] flat, fp32),
-// converting on first use for this weight's scales pointer. scales are model
+// converting on first use of the scales constant `scales_key`. scales are model
 // constants, so the conversion cost is a one-time hit per session (mirrors
 // get_or_dequant_b_fp16 above). Returns nullptr when the device budget refuses
 // the buffer or hipMalloc fails.
 const void *lookup_or_convert_scale_fp16(MatmulNbitsState *mst,
                                          RuntimeState *state, void *stream,
+                                         hipdnn_ep_real::ConstKey scales_key,
                                          const void *scales_fp32,
                                          int64_t n_elems) {
   const size_t bytes = static_cast<size_t>(n_elems) * sizeof(__fp16);
 
   std::lock_guard<std::mutex> lock(mst->scale_mu);
-  auto it = mst->scale_fp16.find(scales_fp32);
+  auto it = mst->scale_fp16.find(scales_key);
   if (it != mst->scale_fp16.end() && it->second.second >= bytes)
     return it->second.first;
 
@@ -367,7 +375,7 @@ const void *lookup_or_convert_scale_fp16(MatmulNbitsState *mst,
     free_cache_entry(it->second);
     it->second = {dst, bytes};
   } else {
-    mst->scale_fp16.emplace(scales_fp32, std::make_pair(dst, bytes));
+    mst->scale_fp16.emplace(scales_key, std::make_pair(dst, bytes));
   }
   return dst;
 }
@@ -586,7 +594,9 @@ int run_matmul_nbits(RuntimeState *state, int op_state_slot, const void *A,
                      const void *g_idx, const void *bias, void *output,
                      int64_t M, int64_t N, int64_t K, int64_t batch_count,
                      int64_t bits, int64_t block_size, int64_t elem_size,
-                     int64_t zp_elem_size, int64_t scale_elem_size);
+                     int64_t zp_elem_size, int64_t scale_elem_size,
+                     int64_t B_index, int64_t scales_index,
+                     int64_t zero_points_index);
 
 } // namespace
 
@@ -610,7 +620,8 @@ int wrap_matmul_nbits(RuntimeState *state, int op_state_slot, const void *A,
       state);
   return run_matmul_nbits(state, op_state_slot, A, B, scales, zero_points,
                           g_idx, bias, output, M, N, K, batch_count, bits,
-                          block_size, elem_size, zp_elem_size, scale_elem_size);
+                          block_size, elem_size, zp_elem_size, scale_elem_size,
+                          B_index, scales_index, zero_points_index);
 }
 
 namespace {
@@ -620,7 +631,9 @@ int run_matmul_nbits(RuntimeState *state, int op_state_slot, const void *A,
                      const void *g_idx, const void *bias, void *output,
                      int64_t M, int64_t N, int64_t K, int64_t batch_count,
                      int64_t bits, int64_t block_size, int64_t elem_size,
-                     int64_t zp_elem_size, int64_t scale_elem_size) {
+                     int64_t zp_elem_size, int64_t scale_elem_size,
+                     int64_t B_index, int64_t scales_index,
+                     int64_t zero_points_index) {
   if (!state || !A || !B || !scales || !output) {
     fprintf(stderr, "wrap_matmul_nbits: null argument\n");
     return -1;
@@ -652,7 +665,7 @@ int run_matmul_nbits(RuntimeState *state, int op_state_slot, const void *A,
   // below (GEMV/naive/WMMA/dp4a/prefill) reads `scales` as a raw fp16 array;
   // without this conversion a fp32 scales buffer's bytes would be
   // misinterpreted as fp16, producing garbage (NaN/Inf) dequantized weights
-  // and logits. Convert once and cache per weight pointer -- scales are model
+  // and logits. Convert once and cache per scales constant -- scales are model
   // constants, so this is a one-time cost per session.
   if (scale_elem_size == 4) {
     if (block_size <= 0) {
@@ -668,8 +681,10 @@ int run_matmul_nbits(RuntimeState *state, int op_state_slot, const void *A,
       return -1;
     }
     const int64_t ngk = (K + block_size - 1) / block_size;
-    const void *scales_fp16 =
-        lookup_or_convert_scale_fp16(mst, state, stream, scales, N * ngk);
+    const void *scales_fp16 = lookup_or_convert_scale_fp16(
+        mst, state, stream,
+        hipdnn_ep_real::const_key(state, scales_index, scales), scales,
+        N * ngk);
     if (!scales_fp16)
       return -1;
     scales = scales_fp16;
@@ -681,9 +696,9 @@ int run_matmul_nbits(RuntimeState *state, int op_state_slot, const void *A,
     return -1;
   }
 
-  // Pre-unpack zero_points (asym path) using this instance's pointer-keyed
-  // cache (owned by its op-state slot). The kernel itself no longer launches
-  // its own unpack/convert.
+  // Pre-unpack zero_points (asym path) using this instance's cache (owned by
+  // its op-state slot). The kernel itself no longer launches its own
+  // unpack/convert.
   const void *pre_zp_u8 = nullptr;
   const void *pre_zp_fp16 = nullptr;
   if (zero_points && zp_elem_size == 1 &&
@@ -706,16 +721,17 @@ int run_matmul_nbits(RuntimeState *state, int op_state_slot, const void *A,
     // already one value per group [N, ngk] and is passed straight through to
     // the u2 kernels, which read it as fp16 (rounding to uint8 would corrupt a
     // fractional zero-point).
-    pre_zp_u8 =
-        (bits == 2)
-            ? hipdnn_ep_real::lookup_or_unpack_zp_u8_2bit(
-                  mst->zp, state, stream, zero_points, static_cast<int>(N), ngk)
-        : (bits == 3)
-            ? hipdnn_ep_real::lookup_or_unpack_zp_u8_3bit(
-                  mst->zp, state, stream, zero_points, static_cast<int>(N), ngk)
-            : hipdnn_ep_real::lookup_or_unpack_zp_u8(mst->zp, state, stream,
-                                                     zero_points,
-                                                     static_cast<int>(N), ngk);
+    const hipdnn_ep_real::ConstKey zp_key =
+        hipdnn_ep_real::const_key(state, zero_points_index, zero_points);
+    pre_zp_u8 = (bits == 2) ? hipdnn_ep_real::lookup_or_unpack_zp_u8_2bit(
+                                  mst->zp, state, stream, zp_key, zero_points,
+                                  static_cast<int>(N), ngk)
+                : (bits == 3) ? hipdnn_ep_real::lookup_or_unpack_zp_u8_3bit(
+                                    mst->zp, state, stream, zp_key, zero_points,
+                                    static_cast<int>(N), ngk)
+                              : hipdnn_ep_real::lookup_or_unpack_zp_u8(
+                                    mst->zp, state, stream, zp_key, zero_points,
+                                    static_cast<int>(N), ngk);
     if (!pre_zp_u8)
       return -1;
     // Every M>1 bits=4 path consumes the FP16 zero_points, not the uint8 one:
@@ -726,14 +742,15 @@ int run_matmul_nbits(RuntimeState *state, int op_state_slot, const void *A,
     // starved the K-pad path (K not a multiple of block_size, e.g. the vision
     // encoder's down_proj K=4304) of its FP16 zp; the kernel then reinterpreted
     // the packed-uint8 zp bytes as FP16 and produced catastrophically wrong
-    // prefill output. Build it for every M>1: the pointer-keyed cache makes it
-    // a one-time cost per weight, and the 1<M<8 K%32!=0 case that ends up on
-    // the row-major GEMV (uint8 zp) simply never reads this buffer. bits=2 WMMA
+    // prefill output. Build it for every M>1: the cache makes it a one-time
+    // cost per weight, and the 1<M<8 K%32!=0 case that ends up on the
+    // row-major GEMV (uint8 zp) simply never reads this buffer. bits=2 WMMA
     // consumes uint8 zp directly and the converter is nibble-specific, so this
     // stays scoped to bits=4.
     if (bits == 4 && batch_count == 1 && M > 1) {
       pre_zp_fp16 = hipdnn_ep_real::lookup_or_convert_zp_fp16(
-          mst->zp, state, stream, zero_points, static_cast<int>(N), ngk);
+          mst->zp, state, stream, zp_key, zero_points, static_cast<int>(N),
+          ngk);
       if (!pre_zp_fp16)
         return -1;
     }
@@ -815,8 +832,9 @@ int run_matmul_nbits(RuntimeState *state, int op_state_slot, const void *A,
           MatmulNbitsState::get_op_state(state, op_state_slot);
       if (mst) {
         const void *b_fp16 = get_or_dequant_b_fp16(
-            mst, state, stream, B, scales, zeros_fp16, static_cast<int>(N),
-            static_cast<int>(K), static_cast<int>(block_size));
+            mst, state, stream, hipdnn_ep_real::const_key(state, B_index, B), B,
+            scales, zeros_fp16, static_cast<int>(N), static_cast<int>(K),
+            static_cast<int>(block_size));
         if (b_fp16) {
           result = matmul_nbits_prefill_hipblaslt(mst, state, A, b_fp16, bias,
                                                   output, M, N, K);
@@ -936,6 +954,13 @@ int wrap_matmul_nbits_group(
                                                    zero_points2, zero_points3};
   void *Os[HIP_MATMUL_GROUP_MAX_SEGMENTS] = {out0, out1, out2, out3};
   const int64_t Ns[HIP_MATMUL_GROUP_MAX_SEGMENTS] = {N0, N1, N2, N3};
+  const int64_t Bi[HIP_MATMUL_GROUP_MAX_SEGMENTS] = {B_index0, B_index1,
+                                                     B_index2, B_index3};
+  const int64_t Si[HIP_MATMUL_GROUP_MAX_SEGMENTS] = {
+      scales_index0, scales_index1, scales_index2, scales_index3};
+  const int64_t Zi[HIP_MATMUL_GROUP_MAX_SEGMENTS] = {
+      zero_points_index0, zero_points_index1, zero_points_index2,
+      zero_points_index3};
   const bool has_zp = zero_points0 != nullptr;
   for (int64_t s = 0; s < nseg; ++s) {
     if (!Bs[s] || !Ss[s] || (!Zs[s] && has_zp) ||
@@ -974,7 +999,9 @@ int wrap_matmul_nbits_group(
     const int ngk = static_cast<int>(K / block_size);
     for (int64_t s = 0; zp_ready && s < nseg; ++s) {
       zp_u8[s] = hipdnn_ep_real::lookup_or_unpack_zp_u8(
-          mst->zp, state, stream, Zs[s], static_cast<int>(Ns[s]), ngk);
+          mst->zp, state, stream,
+          hipdnn_ep_real::const_key(state, Zi[s], Zs[s]), Zs[s],
+          static_cast<int>(Ns[s]), ngk);
       zp_ready = zp_u8[s] != nullptr;
     }
   }
@@ -1037,10 +1064,10 @@ int wrap_matmul_nbits_group(
 
   if (!silu) {
     for (int64_t s = 0; s < nseg; ++s) {
-      int rc = run_matmul_nbits(state, op_state_slot, A, Bs[s], Ss[s], Zs[s],
-                                nullptr, nullptr, Os[s], M, Ns[s], K,
-                                batch_count, bits, block_size, elem_size,
-                                /*zp_elem_size=*/1, scale_elem_size);
+      int rc = run_matmul_nbits(
+          state, op_state_slot, A, Bs[s], Ss[s], Zs[s], nullptr, nullptr, Os[s],
+          M, Ns[s], K, batch_count, bits, block_size, elem_size,
+          /*zp_elem_size=*/1, scale_elem_size, Bi[s], Si[s], Zi[s]);
       if (rc != 0)
         return rc;
     }
@@ -1056,10 +1083,10 @@ int wrap_matmul_nbits_group(
   void *up = hipdnn_ep_state_get_matmul_group_scratch(state);
   void *proj[2] = {out0, up};
   for (int s = 0; s < 2; ++s) {
-    int rc = run_matmul_nbits(state, op_state_slot, A, Bs[s], Ss[s], Zs[s],
-                              nullptr, nullptr, proj[s], M, N0, K, batch_count,
-                              bits, block_size, elem_size,
-                              /*zp_elem_size=*/1, scale_elem_size);
+    int rc = run_matmul_nbits(
+        state, op_state_slot, A, Bs[s], Ss[s], Zs[s], nullptr, nullptr, proj[s],
+        M, N0, K, batch_count, bits, block_size, elem_size,
+        /*zp_elem_size=*/1, scale_elem_size, Bi[s], Si[s], Zi[s]);
     if (rc != 0)
       return rc;
   }

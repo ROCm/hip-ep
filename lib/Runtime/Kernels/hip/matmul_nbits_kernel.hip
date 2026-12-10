@@ -9868,8 +9868,8 @@ __global__ void unpack_zp_3bit_to_u8_kernel(
 }
 
 // Stand-alone launchers (declared in hip_custom_kernels.h). Used by the
-// pointer-keyed cache in lib/Runtime/real/matmul_nbits.cpp so that the
-// unpack/convert kernels run at most once per (zero_points pointer) over
+// zero_points cache in lib/Runtime/real/matmul_nbits.cpp so that the
+// unpack/convert kernels run at most once per zero_points constant over
 // the lifetime of a RuntimeState — instead of once per matmul_nbits call,
 // which on 8B asym decode is ~225 redundant launches per Compute().
 extern "C" void hip_matmul_nbits_unpack_zp_u8(
@@ -10622,7 +10622,7 @@ extern "C" int hip_matmul_nbits(
   // FP16 buffer as raw uint8 bytes there previously produced garbage
   // zero-points.
   // The runtime wrapper (lib/Runtime/real/matmul_nbits.cpp) caches the
-  // unpacked buffers per zero_points pointer and passes them via
+  // unpacked buffers per zero_points constant and passes them via
   // pre_unpacked_zp_{u8,fp16} so we skip the kernel launches here.
   const void* zp_for_fp16_paths = zero_points;
   const void* zp_for_u8_paths = zero_points;

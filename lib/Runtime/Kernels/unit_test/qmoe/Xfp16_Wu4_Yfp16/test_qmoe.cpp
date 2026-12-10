@@ -631,11 +631,14 @@ ZpUnpackCache::~ZpUnpackCache() {
 ZpUnpackCache *get_or_create_zp_cache(RuntimeState *state) {
   return &state->cache;
 }
-const void *unpackForTest(ZpUnpackCache &cache, void *stream,
+ConstKey const_key(RuntimeState *, int64_t index, const void *ptr) {
+  return {index, reinterpret_cast<uintptr_t>(ptr)};
+}
+const void *unpackForTest(ZpUnpackCache &cache, void *stream, ConstKey key,
                           const void *packed, int n, int groups, bool two_bit) {
   std::lock_guard<std::mutex> lock(cache.mu);
   const size_t bytes = static_cast<size_t>(n) * groups;
-  auto found = cache.u8.find(packed);
+  auto found = cache.u8.find(key);
   if (found != cache.u8.end() && found->second.second >= bytes)
     return found->second.first;
   void *dst = nullptr;
@@ -653,16 +656,17 @@ const void *unpackForTest(ZpUnpackCache &cache, void *stream,
     HIP_CHECK(hipFree(found->second.first));
     found->second = {dst, bytes};
   } else
-    cache.u8.emplace(packed, std::make_pair(dst, bytes));
+    cache.u8.emplace(key, std::make_pair(dst, bytes));
   return dst;
 }
 const void *lookup_or_unpack_zp_u8(ZpUnpackCache &c, RuntimeState *, void *s,
-                                   const void *p, int n, int g) {
-  return unpackForTest(c, s, p, n, g, false);
+                                   ConstKey k, const void *p, int n, int g) {
+  return unpackForTest(c, s, k, p, n, g, false);
 }
 const void *lookup_or_unpack_zp_u8_2bit(ZpUnpackCache &c, RuntimeState *,
-                                        void *s, const void *p, int n, int g) {
-  return unpackForTest(c, s, p, n, g, true);
+                                        void *s, ConstKey k, const void *p,
+                                        int n, int g) {
+  return unpackForTest(c, s, k, p, n, g, true);
 }
 } // namespace hipdnn_ep_real
 int wrap_qmoe(RuntimeState *, const void *, const void *, const void *,

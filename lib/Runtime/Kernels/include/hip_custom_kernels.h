@@ -2852,7 +2852,7 @@ HIP_KERNEL_API int hip_matmul_nbits(
     int64_t block_size,
     int64_t element_size_bytes,
     int64_t zp_elem_size,    // 1=uint8 packed nibbles, 2=fp16
-    // Optional pre-unpacked zero_points buffers (matmul_nbits.cpp pointer-keyed
+    // Optional pre-unpacked zero_points buffers (matmul_nbits.cpp zero_points
     // cache). When non-null, the kernel skips its own unpack/convert kernel
     // launches and reads from these directly. zp_u8 must be valid whenever
     // zero_points is non-null and zp_elem_size==1; zp_fp16 is only consumed
