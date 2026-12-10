@@ -19,6 +19,8 @@
 // 7. The transpose reads a function argument or a slice, not a pointwise op:
 //    stays, as in MIGraphX, which fires only between two pointwise ops.
 // 8. The pointwise producer may be behind a collapse_shape.
+// 9. A three-cycle permutation with distinct dimensions: the constant and the
+//    rebuilt transpose both follow the whole permutation, not just a swap.
 // ============================================================================
 
 // RUN: hip-mlir-opt --split-input-file --hip-push-transpose-through-pointwise %s \
@@ -248,4 +250,33 @@ func.func @main_graph(%ctx: !hip.context, %x: tensor<1x2x3xf32>)
   %a = hip.add(%ctx) ins(%t, %c : tensor<3x2xf32>, tensor<3x2xf32>)
       outs(%ae : tensor<3x2xf32>) -> tensor<3x2xf32>
   return %a : tensor<3x2xf32>
+}
+// -----
+
+// A three-cycle permutation with distinct dimensions. The constant is the
+// transposed shape 3x4x2 and the input is 2x3x4, so only the full permutation
+// [1, 2, 0] maps one onto the other. Element [j0][j1][j2] of the new constant
+// is element [j1][j2][j0] of the old one, and the transpose after the add is
+// rebuilt with the same permutation.
+
+// CHECK-LABEL: func.func @main_graph
+// CHECK-NOT: hip.transpose
+// CHECK: hip.constant {value = dense<{{\[\[\[}}1.000000e+00, 3.000000e+00, 5.000000e+00, 7.000000e+00], [9.000000e+00, 1.100000e+01, 1.300000e+01, 1.500000e+01], [1.700000e+01, 1.900000e+01, 2.100000e+01, 2.300000e+01]], {{\[\[}}2.000000e+00, 4.000000e+00, 6.000000e+00, 8.000000e+00], [1.000000e+01, 1.200000e+01, 1.400000e+01, 1.600000e+01], [1.800000e+01, 2.000000e+01, 2.200000e+01, 2.400000e+01]]]> : tensor<2x3x4xf32>} : tensor<2x3x4xf32>
+// CHECK: %[[A:.*]] = hip.add({{.*}}) ins({{.*}}, {{.*}} : tensor<2x3x4xf32>, tensor<2x3x4xf32>)
+// CHECK: %[[O:.*]] = hip.transpose({{.*}}) ins(%[[A]] : tensor<2x3x4xf32>)
+// CHECK-SAME: {perm = [1, 2, 0]}
+// CHECK: return %[[O]] : tensor<3x4x2xf32>
+func.func @main_graph(%ctx: !hip.context, %x: tensor<2x3x4xf32>)
+    -> tensor<3x4x2xf32> {
+  %re = tensor.empty() : tensor<2x3x4xf32>
+  %r = hip.mul(%ctx) ins(%x, %x : tensor<2x3x4xf32>, tensor<2x3x4xf32>)
+      outs(%re : tensor<2x3x4xf32>) -> tensor<2x3x4xf32>
+  %te = tensor.empty() : tensor<3x4x2xf32>
+  %t = hip.transpose(%ctx) ins(%r : tensor<2x3x4xf32>)
+      outs(%te : tensor<3x4x2xf32>) {perm = [1, 2, 0]} : tensor<3x4x2xf32>
+  %c = hip.constant {value = dense<[[[1.0, 2.0], [3.0, 4.0], [5.0, 6.0], [7.0, 8.0]], [[9.0, 10.0], [11.0, 12.0], [13.0, 14.0], [15.0, 16.0]], [[17.0, 18.0], [19.0, 20.0], [21.0, 22.0], [23.0, 24.0]]]> : tensor<3x4x2xf32>} : tensor<3x4x2xf32>
+  %ae = tensor.empty() : tensor<3x4x2xf32>
+  %a = hip.add(%ctx) ins(%t, %c : tensor<3x4x2xf32>, tensor<3x4x2xf32>)
+      outs(%ae : tensor<3x4x2xf32>) -> tensor<3x4x2xf32>
+  return %a : tensor<3x4x2xf32>
 }
