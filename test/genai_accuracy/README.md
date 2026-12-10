@@ -20,7 +20,7 @@ runner's GPU memory:
 | Runner label | Results artifact | Models |
 |--------------|------------------|--------|
 | `Strix` | `genai-accuracy-results-strix` | every model below except the two Qwen3.8 models |
-| `StrixHalo` | `genai-accuracy-results-strixhalo` | `Qwen3.8-Flash-Next`, `Qwen3.8-27B-fp16-ve-fp16-int4-k_quant-gs128-text-dml-onnx` |
+| `GptHalo` | `genai-accuracy-results-gpthalo` | `Qwen3.8-Flash-Next`, `Qwen3.8-27B-fp16-ve-fp16-int4-k_quant-gs128-text-dml-onnx` |
 
 `Qwen3.8-Flash-Next` loads about 66 GiB of text-model weights in one GPU
 allocation, which fails on `Strix`. `Qwen3.8-27B-fp16-ve-fp16-int4-k_quant-gs128-text-dml-onnx`
