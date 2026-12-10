@@ -3,9 +3,9 @@
  * Licensed under the MIT License.
  */
 
-#include "hip/Dialect/IR/HipConstantData.h"
-#include "hip/Dialect/IR/HipDialect.h"
-#include "hip/Dialect/Transforms/Passes.h"
+#include "hip/Dialect/Hip/IR/HipConstantData.h"
+#include "hip/Dialect/Hip/IR/HipDialect.h"
+#include "hip/Dialect/Hip/Transforms/Passes.h"
 
 #include <mlir/Dialect/Func/IR/FuncOps.h>
 #include <mlir/IR/BuiltinAttributes.h>
@@ -20,7 +20,7 @@
 
 namespace mlir::hip {
 #define GEN_PASS_DEF_FOLDPOINTWISECONVPAIRPASS
-#include "hip/Dialect/Transforms/Passes.h.inc"
+#include "hip/Dialect/Hip/Transforms/Passes.h.inc"
 
 namespace {
 
