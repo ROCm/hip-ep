@@ -11,7 +11,7 @@
 
 #include "HipToLLVMUtils.h"
 
-#include "hip/Dialect/IR/HipKQuant.h"
+#include "hip/Dialect/Hip/IR/HipKQuant.h"
 
 namespace mlir {
 namespace hip {

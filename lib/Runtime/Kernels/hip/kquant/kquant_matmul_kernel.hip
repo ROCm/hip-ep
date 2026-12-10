@@ -237,7 +237,8 @@ __global__ void addRmsNormQuantizeQ8_1Kernel(const float *lhs, const float *rhs,
   const int64_t row = blockIdx.x;
   const int64_t rowOffset = row * K;
 
-  __shared__ float reduction[Threads];
+  // A wave's partial sum each: at least 32 lanes a wave.
+  __shared__ float reduction[Threads / 32];
   __shared__ float inverseRms;
 
   // Each thread keeps the sums it makes (columns threadIdx.x + i * blockDim.x)
@@ -268,21 +269,22 @@ __global__ void addRmsNormQuantizeQ8_1Kernel(const float *lhs, const float *rhs,
     }
   }
 
-  reduction[threadIdx.x] = localSumSquares;
-  __syncthreads();
-  for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
-    if (threadIdx.x < stride)
-      reduction[threadIdx.x] += reduction[threadIdx.x + stride];
-    __syncthreads();
-  }
-  if (threadIdx.x == 0) {
-    inverseRms = rsqrtf(reduction[0] / static_cast<float>(K) + epsilon);
-  }
-  __syncthreads();
-
+  // Each wave's sum by shuffles, then the waves' sums by the first wave.
   const int lane = threadIdx.x % warpSize;
   const int waveInBlock = threadIdx.x / warpSize;
   const int wavesPerBlock = blockDim.x / warpSize;
+  const float waveSumSquares = waveReduceSum(localSumSquares);
+  if (lane == 0)
+    reduction[waveInBlock] = waveSumSquares;
+  __syncthreads();
+  if (waveInBlock == 0) {
+    const float blockSumSquares =
+        waveReduceSum(lane < wavesPerBlock ? reduction[lane] : 0.0f);
+    if (lane == 0)
+      inverseRms = rsqrtf(blockSumSquares / static_cast<float>(K) + epsilon);
+  }
+  __syncthreads();
+
   const int64_t q8BlocksPerRow = K / kQ8BlockElements;
   for (int64_t q8Block = waveInBlock, step = 0; q8Block < q8BlocksPerRow;
        q8Block += wavesPerBlock, ++step) {
@@ -1631,14 +1633,17 @@ template <typename Launch> int withMulMatIdLanes(int lanes, Launch &&launch) {
 }
 
 /// The grid of `taskCount` lane groups of `lanes` (0: a wave) in blocks of
-/// `threads`, or 0 when it does not fit.
-int64_t laneGroupGrid(int64_t taskCount, int threads, int lanes, int waveSize) {
+/// `threads`, or 0 (reported for `name`) when it does not fit.
+int64_t laneGroupGrid(const char *name, int64_t taskCount, int threads,
+                      int lanes, int waveSize) {
   const int tasksPerBlock = threads / (lanes ? lanes : waveSize);
   const int64_t grid =
       taskCount / tasksPerBlock + (taskCount % tasksPerBlock != 0);
-  return grid > static_cast<int64_t>(std::numeric_limits<unsigned>::max())
-             ? 0
-             : grid;
+  if (grid > static_cast<int64_t>(std::numeric_limits<unsigned>::max())) {
+    std::fprintf(stderr, "[custom_kernels] %s: grid overflow\n", name);
+    return 0;
+  }
+  return grid;
 }
 
 template <typename Block,
@@ -1655,7 +1660,8 @@ int launchMulMatIdQ8(void *stream, const void *quantizedActivations,
     return -1;
   const int lanes = mulMatIdLanes(K, device.waveSize);
   const int64_t taskCount = tokenCount * selectedExperts * N;
-  const int64_t grid = laneGroupGrid(taskCount, threads, lanes, device.waveSize);
+  const int64_t grid = laneGroupGrid("hip_kquant_mul_mat_id_q8_1", taskCount,
+                                     threads, lanes, device.waveSize);
   if (grid == 0)
     return -1;
   return withMulMatIdLanes(lanes, [&](auto lanesConstant) {
@@ -1699,7 +1705,9 @@ int launchMulMatIdSwiGluQ8(void *stream, const void *quantizedActivations,
   const int lanes = TileN == 1 ? mulMatIdLanes(K, device.waveSize) : 0;
   const int64_t outputTileCount = N / TileN + (N % TileN != 0);
   const int64_t taskCount = tokenCount * selectedExperts * outputTileCount;
-  const int64_t grid = laneGroupGrid(taskCount, threads, lanes, device.waveSize);
+  const int64_t grid =
+      laneGroupGrid("hip_kquant_mul_mat_id_swiglu_q8_1", taskCount, threads,
+                    lanes, device.waveSize);
   if (grid == 0)
     return -1;
   const auto launch = [&](auto lanesConstant) {
@@ -1740,7 +1748,9 @@ int launchMulMatIdWeightedSumQ8(void *stream, const void *quantizedActivations,
   const int lanes = TileN == 1 ? mulMatIdLanes(K, device.waveSize) : 0;
   const int64_t outputTileCount = N / TileN + (N % TileN != 0);
   const int64_t taskCount = tokenCount * outputTileCount;
-  const int64_t grid = laneGroupGrid(taskCount, threads, lanes, device.waveSize);
+  const int64_t grid =
+      laneGroupGrid("hip_kquant_mul_mat_id_weighted_sum_q8_1", taskCount,
+                    threads, lanes, device.waveSize);
   if (grid == 0)
     return -1;
   const auto launch = [&](auto lanesConstant) {
@@ -1892,12 +1902,18 @@ extern "C" int hip_skip_rms_norm_q8_1(
   const int effectiveSumMode =
       resolveQ8SumMode(kSumIntegerForOneRow, rowCount);
   // Few rows (a decode step's one) leave the device idle but for their
-  // workgroups: four times the waves quantize a row's blocks in a quarter
-  // the turns.
+  // workgroups: four (or two) times the waves quantize a row's blocks in a
+  // quarter (a half) of the turns.
   constexpr int kFewRows = 64;
   if (rowCount <= kFewRows && K % (4 * kThreads) == 0)
     hipLaunchKernelGGL(addRmsNormQuantizeQ8_1Kernel<4 * kThreads>,
                        dim3(static_cast<unsigned>(rowCount)), dim3(4 * kThreads),
+                       0, static_cast<hipStream_t>(stream), lhs, rhs, scale,
+                       residual, static_cast<Q8_1Block *>(quantizedActivation),
+                       K, epsilon, effectiveSumMode);
+  else if (rowCount <= kFewRows && K % (2 * kThreads) == 0)
+    hipLaunchKernelGGL(addRmsNormQuantizeQ8_1Kernel<2 * kThreads>,
+                       dim3(static_cast<unsigned>(rowCount)), dim3(2 * kThreads),
                        0, static_cast<hipStream_t>(stream), lhs, rhs, scale,
                        residual, static_cast<Q8_1Block *>(quantizedActivation),
                        K, epsilon, effectiveSumMode);
@@ -2188,8 +2204,11 @@ extern "C" int hip_kquant_mul_mat_id_q8_1(
     return -1;
   }
   DeviceLaunchInfo device{};
-  if (!getDeviceLaunchInfo(device))
+  if (!getDeviceLaunchInfo(device)) {
+    std::fprintf(stderr, "[custom_kernels] hip_kquant_mul_mat_id_q8_1: cannot "
+                         "determine device properties\n");
     return -1;
+  }
   const bool integerSum = token_count * activation_routes == 1;
   int *flag = static_cast<int *>(device_error_flag);
   KQUANT_DISPATCH_ROUTED(launchMulMatIdQ8, integerSum, stream,
@@ -2209,12 +2228,13 @@ extern "C" int hip_kquant_mul_mat_id_swiglu_q8_1(
     int64_t token_count, int64_t activation_routes, int64_t selected_experts,
     int64_t expert_count, int64_t N, int64_t K, int gate_format_id,
     int up_format_id, void *device_error_flag) {
+  const int64_t upBlockElements = formatBlockElements(up_format_id);
   if (!quantized_activations || !gate_weights || !up_weights || !expert_ids ||
       !output || !device_error_flag ||
       !validRoutedShape(token_count, activation_routes, selected_experts,
                         expert_count, N, K,
                         formatBlockElements(gate_format_id)) ||
-      K % formatBlockElements(up_format_id) != 0 ||
+      upBlockElements <= 0 || K % upBlockElements != 0 ||
       !alignedRoutedTensors(quantized_activations, expert_ids, output,
                             device_error_flag) ||
       !alignedForFormat(gate_weights, gate_format_id) ||
@@ -2224,8 +2244,11 @@ extern "C" int hip_kquant_mul_mat_id_swiglu_q8_1(
     return -1;
   }
   DeviceLaunchInfo device{};
-  if (!getDeviceLaunchInfo(device))
+  if (!getDeviceLaunchInfo(device)) {
+    std::fprintf(stderr, "[custom_kernels] hip_kquant_mul_mat_id_swiglu_q8_1: "
+                         "cannot determine device properties\n");
     return -1;
+  }
   const bool wide = useWideExpertOutputTile(token_count, N, device);
   const bool integerSum = token_count * activation_routes == 1;
   int *flag = static_cast<int *>(device_error_flag);
@@ -2287,8 +2310,12 @@ extern "C" int hip_kquant_mul_mat_id_weighted_sum_q8_1(
     return -1;
   }
   DeviceLaunchInfo device{};
-  if (!getDeviceLaunchInfo(device))
+  if (!getDeviceLaunchInfo(device)) {
+    std::fprintf(stderr,
+                 "[custom_kernels] hip_kquant_mul_mat_id_weighted_sum_q8_1: "
+                 "cannot determine device properties\n");
     return -1;
+  }
   const bool integerSum = token_count * selected_experts == 1;
   int *flag = static_cast<int *>(device_error_flag);
   const auto launch = [&](auto tileN) {

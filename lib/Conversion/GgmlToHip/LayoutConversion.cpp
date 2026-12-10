@@ -1028,7 +1028,7 @@ lowerStaticRectangularView(mlir::ggml::ViewOp op, Value source, Value input,
   // nonzero coordinate must have a static source stride; otherwise equality
   // would depend on a runtime symbol and this bounded lowering must reject it.
   int64_t reconstructedOffset = 0;
-  for (int64_t dimension = 0; dimension < kGgmlRank; ++dimension) {
+  for (int64_t dimension : llvm::seq<int64_t>(kGgmlRank)) {
     const int64_t coordinate = sourceOffsets[dimension];
     if (coordinate == 0) {
       continue;
@@ -1157,7 +1157,7 @@ lowerStaticRectangularView(mlir::ggml::ViewOp op, Value source, Value input,
   // Check every fixed and varying source dimension. A dynamic source
   // dimension must be carried through in full; selecting one element from an
   // unconstrained dynamic extent would not have a static bounds proof.
-  for (int64_t dimension = 0; dimension < kGgmlRank; ++dimension) {
+  for (int64_t dimension : llvm::seq<int64_t>(kGgmlRank)) {
     const int64_t inputExtent = inputType.getDimSize(dimension);
     const int64_t sliceExtent = sliceShape[dimension];
     if (ShapedType::isDynamic(inputExtent)) {
@@ -1182,7 +1182,7 @@ lowerStaticRectangularView(mlir::ggml::ViewOp op, Value source, Value input,
   SmallVector<OpFoldResult> strides(kGgmlRank, rewriter.getIndexAttr(1));
   offsets.reserve(kGgmlRank);
   sizes.reserve(kGgmlRank);
-  for (int64_t dimension = 0; dimension < kGgmlRank; ++dimension) {
+  for (int64_t dimension : llvm::seq<int64_t>(kGgmlRank)) {
     offsets.push_back(rewriter.getIndexAttr(sourceOffsets[dimension]));
     if (ShapedType::isDynamic(sliceShape[dimension])) {
       sizes.push_back(
@@ -1226,7 +1226,8 @@ lowerStaticRectangularView(mlir::ggml::ViewOp op, Value source, Value input,
                                  ? matchedGroups[index + 1].first - 1
                                  : kGgmlRank - 1;
     ReassociationIndices group;
-    for (int64_t dimension = groupStart; dimension <= groupEnd; ++dimension) {
+    for (int64_t dimension :
+         llvm::seq_inclusive<int64_t>(groupStart, groupEnd)) {
       group.push_back(dimension);
       // A dynamic dimension is a group of its own: its extent is the slice's.
       outputShape[dimension] =

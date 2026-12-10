@@ -929,6 +929,13 @@ HIP_KERNEL_API int hip_swiglu_clamped(void *stream, const void *gate,
                                       int64_t num_elements, int hip_dtype,
                                       float alpha, float beta, float limit);
 
+/* hip_geglu: output[r, j] = input[r, j] * gelu(input[r, half_cols + j]) with
+ * the exact (erf) GELU, over a contiguous [rows, 2 * half_cols] input and a
+ * [rows, half_cols] output. f16 / f32 storage, f32 math. Returns 0 on
+ * success, non-zero hipError_t (or -1 for an unsupported dtype) on failure. */
+HIP_KERNEL_API int hip_geglu(void *stream, const void *input, void *output,
+                             int64_t rows, int64_t half_cols, int hip_dtype);
+
 /* =========================================================================
  * Softplus activation
  * =========================================================================
@@ -4591,6 +4598,12 @@ HIP_KERNEL_API int hip_conv_transpose(
 // accumulation. For narrow decode MatMuls such as an MoE router (N=128).
 // N must be a multiple of 8 and B 16-byte aligned; returns -1 otherwise.
 HIP_KERNEL_API int hip_gemv_f16_kn(void* stream, const void* a, const void* B,
+                                   void* out, int64_t K, int64_t N);
+
+// fp32 GEMV out[n] = a[K] . B[n, :] with B row-major [N, K] (K contiguous),
+// fp32 accumulation: a one-row MatMul against a transposed B. float4 loads
+// when K is a multiple of 4 and a and B are 16-byte aligned.
+HIP_KERNEL_API int hip_gemv_f32_nk(void* stream, const void* a, const void* B,
                                    void* out, int64_t K, int64_t N);
 
 /* =========================================================================

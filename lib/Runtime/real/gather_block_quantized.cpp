@@ -261,7 +261,7 @@ extern "C" int wrap_gather_block_quantized_from_file(
       (indices_dtype != HIPDNN_EP_DATATYPE_INT32 &&
        indices_dtype != HIPDNN_EP_DATATYPE_INT64)) {
     fprintf(stderr,
-            "[REAL] wrap_gather_block_quantized_from_file: constant "
+            "error: [REAL] wrap_gather_block_quantized_from_file: constant "
             "%lld is not an axis-0 gather of rows packed along another axis "
             "with i32/i64 indices\n",
             (long long)constant_index);
