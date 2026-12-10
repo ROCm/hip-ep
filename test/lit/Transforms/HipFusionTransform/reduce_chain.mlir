@@ -9,7 +9,7 @@
 // hip-fusion-transform merges two reductions of one kind, one reading the
 // other, into one reduction when their axes together are one run of
 // consecutive axes
-// (lib/Dialect/Transforms/fusion_pattern/reduce_chain_fusion.cpp). Each KEEP
+// (lib/Dialect/Hip/Transforms/fusion_pattern/reduce_chain_fusion.cpp). Each KEEP
 // case below differs from a merged one in the single fact that makes one
 // reduction unable to do the work of the two.
 //

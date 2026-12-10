@@ -4,7 +4,7 @@
 // RUN: hip-mlir-opt --onnx-to-hip-pipeline --verify-each %s | FileCheck %s
 
 // What this file tests: the merge of two reductions in a row
-// (lib/Dialect/Transforms/fusion_pattern/reduce_chain_fusion.cpp) where
+// (lib/Dialect/Hip/Transforms/fusion_pattern/reduce_chain_fusion.cpp) where
 // buildOnnxToHipPipelineTail runs hip-fusion-transform, through the buffer
 // passes behind it. The merged reduction takes a new axes operand, which must
 // come out of the pipeline as a buffer like the axes the conversion writes.

@@ -4,7 +4,7 @@
 // RUN: hip-mlir-opt --hip-add-context-arg --convert-onnx-to-hip --hip-fusion-transform %s | FileCheck %s
 
 // Two ONNX reductions of one kind in a row become one hip.reduce_* over both
-// axes (lib/Dialect/Transforms/fusion_pattern/reduce_chain_fusion.cpp). A
+// axes (lib/Dialect/Hip/Transforms/fusion_pattern/reduce_chain_fusion.cpp). A
 // single ONNX reduction over axes that are not one run is converted to a chain
 // and stays one.
 

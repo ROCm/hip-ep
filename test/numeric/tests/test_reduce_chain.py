@@ -7,7 +7,7 @@
 
 hip-fusion-transform merges them into one reduction when their axes together
 are one run of consecutive axes
-(lib/Dialect/Transforms/fusion_pattern/reduce_chain_fusion.cpp). The chains
+(lib/Dialect/Hip/Transforms/fusion_pattern/reduce_chain_fusion.cpp). The chains
 over axes that are not one run, with different keepdims, or of two kinds stay
 chains.
 """
