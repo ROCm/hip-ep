@@ -138,20 +138,64 @@ set_tests_properties(MatMulNBitsAutotuneUnitTest PROPERTIES
     ENVIRONMENT "HIPDNN_EP_MATMUL_NBITS_ARCH=gfx1151")
 set_target_properties(test-matmul-nbits-autotune PROPERTIES FOLDER "runtime-tests")
 
-# The vendor-off hipBLASLt shim, compiled against the SDK's official headers.
-# It links no HIP or hipBLASLt library, so it runs without a GPU. MSVC cannot
-# parse the GNU attributes in hipblaslt-ext.hpp, so this is not built there.
-if(NOT BUILD_MOCK_RUNTIME AND HIPDNN_EP_DISABLE_VENDOR_BLAS AND NOT MSVC)
-    add_executable(test-vendor-blas-stub
-        test_vendor_blas_stub.cpp
-        ${CMAKE_SOURCE_DIR}/lib/Runtime/real/vendor_blas_stub.cpp
-    )
-    target_compile_features(test-vendor-blas-stub PRIVATE cxx_std_17)
-    target_compile_definitions(test-vendor-blas-stub PRIVATE
-        HIPDNN_EP_DISABLE_VENDOR_BLAS __HIP_PLATFORM_AMD__)
-    target_include_directories(test-vendor-blas-stub PRIVATE
-        ${THEROCK_DIST}/include)
-    add_test(NAME VendorBlasStubUnitTest COMMAND test-vendor-blas-stub)
+# The vendor-off hipBLASLt shim, compiled against the official headers (the
+# SDK's, or the pinned header-only copy). It links no HIP or hipBLASLt library,
+# so it runs without a GPU.
+if(NOT BUILD_MOCK_RUNTIME AND HIPDNN_EP_DISABLE_VENDOR_BLAS)
+    include(${CMAKE_SOURCE_DIR}/cmake/VendorBlasHeaders.cmake)
+    hip_ep_resolve_vendor_blas_headers(_blas_test_includes _blas_test_headers)
+    if(MSVC)
+        # hipblaslt-ext.hpp uses GNU packed attributes, which cl.exe rejects.
+        # Build this small test with the runtime's clang in cl mode instead;
+        # the compiler used for the other host targets is unchanged.
+        if(TARGET clang)
+            set(_blas_test_clang clang)
+        else()
+            find_program(_blas_test_clang NAMES clang clang-cl
+                HINTS ${LLVM_TOOLS_BINARY_DIR} ${LLVM_BINARY_DIR}/bin REQUIRED)
+        endif()
+        set(_blas_test_dir "${CMAKE_CURRENT_BINARY_DIR}/vendor-blas-stub/$<CONFIG>")
+        set(_blas_test_exe "${_blas_test_dir}/test-vendor-blas-stub.exe")
+        set(_blas_test_crt "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL")
+        if(CMAKE_MSVC_RUNTIME_LIBRARY)
+            set(_blas_test_crt "${CMAKE_MSVC_RUNTIME_LIBRARY}")
+        endif()
+        add_custom_command(OUTPUT "${_blas_test_exe}"
+            COMMAND ${CMAKE_COMMAND} -E make_directory "${_blas_test_dir}"
+            COMMAND ${_blas_test_clang} --driver-mode=cl /nologo /std:c++17 /EHsc
+                $<$<CONFIG:Debug>:/Od> $<$<NOT:$<CONFIG:Debug>>:/O2>
+                $<$<NOT:$<CONFIG:Debug>>:/DNDEBUG>
+                $<$<STREQUAL:${_blas_test_crt},MultiThreaded>:/MT>
+                $<$<STREQUAL:${_blas_test_crt},MultiThreadedDebug>:/MTd>
+                $<$<STREQUAL:${_blas_test_crt},MultiThreadedDLL>:/MD>
+                $<$<STREQUAL:${_blas_test_crt},MultiThreadedDebugDLL>:/MDd>
+                /DHIPDNN_EP_DISABLE_VENDOR_BLAS /DHIPBLASLT_STATIC_DEFINE
+                /D__HIP_PLATFORM_AMD__
+                "/I${_blas_test_includes}" "/I${THEROCK_DIST}/include"
+                "${CMAKE_CURRENT_SOURCE_DIR}/test_vendor_blas_stub.cpp"
+                "${CMAKE_SOURCE_DIR}/lib/Runtime/real/vendor_blas_stub.cpp"
+                "/Fo${_blas_test_dir}/" "/Fe${_blas_test_exe}"
+            DEPENDS test_vendor_blas_stub.cpp
+                ${CMAKE_SOURCE_DIR}/lib/Runtime/real/vendor_blas_stub.cpp
+                ${_blas_test_headers} ${_blas_test_clang}
+            BYPRODUCTS "${_blas_test_dir}/test_vendor_blas_stub.obj"
+                "${_blas_test_dir}/vendor_blas_stub.obj"
+            COMMENT "Building GPU-free vendor BLAS shim test with runtime Clang"
+            VERBATIM COMMAND_EXPAND_LISTS)
+        add_custom_target(test-vendor-blas-stub ALL DEPENDS "${_blas_test_exe}")
+        add_test(NAME VendorBlasStubUnitTest COMMAND "${_blas_test_exe}")
+    else()
+        add_executable(test-vendor-blas-stub
+            test_vendor_blas_stub.cpp
+            ${CMAKE_SOURCE_DIR}/lib/Runtime/real/vendor_blas_stub.cpp
+        )
+        target_compile_features(test-vendor-blas-stub PRIVATE cxx_std_17)
+        target_compile_definitions(test-vendor-blas-stub PRIVATE
+            HIPDNN_EP_DISABLE_VENDOR_BLAS HIPBLASLT_STATIC_DEFINE __HIP_PLATFORM_AMD__)
+        target_include_directories(test-vendor-blas-stub PRIVATE
+            ${_blas_test_includes} ${THEROCK_DIST}/include)
+        add_test(NAME VendorBlasStubUnitTest COMMAND test-vendor-blas-stub)
+    endif()
     set_target_properties(test-vendor-blas-stub PROPERTIES FOLDER "runtime-tests")
 endif()
 

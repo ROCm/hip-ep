@@ -108,6 +108,8 @@ option(BUILD_MOCK_RUNTIME "Build mock runtime (no GPU required)" ON)
 # Build the REAL runtime without the vendor BLAS backend (hipBLASLt).
 # The hipBLASLt-backed op wrappers compile to error-returning stubs that
 # preserve their ABI, and the model link + package discovery drop that library.
+# The official API headers are still needed; an SDK without them gets a pinned
+# header-only copy (cmake/VendorBlasHeaders.cmake).
 # For targets whose ROCm distribution lacks a usable hipBLASLt (e.g. a
 # pre-silicon functional model, or a stripped SDK): the compiler still links and
 # runs; only gemm/hipBLASLt ops are unavailable (they fail at runtime with a
