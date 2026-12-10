@@ -5078,20 +5078,6 @@ LogicalResult PagedAttentionGenericOp::verify() {
 }
 
 //===----------------------------------------------------------------------===//
-// HipDNNGraphOp: ins(variadic), outs(variadic)
-//===----------------------------------------------------------------------===//
-
-MutableOperandRange HipDNNGraphOp::getDpsInitsMutable() {
-  return getOutputsMutable();
-}
-
-void HipDNNGraphOp::getEffects(
-    SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>>
-        &effects) {
-  emitDpsMemoryEffects(getDpsInputOperands(), getDpsInitsMutable(), effects);
-}
-
-//===----------------------------------------------------------------------===//
 // EqualOp: ins(lhs, rhs), outs(output)
 //===----------------------------------------------------------------------===//
 
