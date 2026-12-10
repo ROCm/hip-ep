@@ -22,6 +22,7 @@
 //    (the default, so not printed)
 // 14. f32 LeakyRelu without `alpha`         -> activation 3, default alpha
 // 15. f64 LeakyRelu, slope an f32 value     -> activation 3, alpha
+// 18. Norm result refined past its input    -> residual of the result's type
 //
 // Negative cases:
 // 7. Norm output with several users         -> no fusion
@@ -351,5 +352,31 @@ module {
   // CHECK-NOT: activation
   // CHECK: %[[Y:.*]] = hip.leaky_relu(%{{[^)]*}}) ins(%[[N]] :
   // CHECK-SAME: alpha = 1.000000e-50 : f64
+  // CHECK: return %[[Y]]
+
+  // --- Case 18: norm result refined past its input ---
+  // The residual is matched against the norm's result type, which is static
+  // here while the input keeps its dynamic batch. The fused op takes the two
+  // differently refined types.
+  func.func @refined_result_residual(%X: tensor<?x8x4x4xf32>, %S: tensor<8xf32>, %B: tensor<8xf32>, %R: tensor<1x8x4x4xf32>) -> tensor<1x8x4x4xf32> {
+    %n = "onnx.InstanceNormalization"(%X, %S, %B) {epsilon = 1.000000e-05 : f32} : (tensor<?x8x4x4xf32>, tensor<8xf32>, tensor<8xf32>) -> tensor<1x8x4x4xf32>
+    %a = "onnx.Add"(%R, %n) : (tensor<1x8x4x4xf32>, tensor<1x8x4x4xf32>) -> tensor<1x8x4x4xf32>
+    %y = "onnx.LeakyRelu"(%a) {alpha = 2.000000e-01 : f32} : (tensor<1x8x4x4xf32>) -> tensor<1x8x4x4xf32>
+    return %y : tensor<1x8x4x4xf32>
+  }
+
+  // CHECK-LABEL: func.func @refined_result_residual
+  // CHECK-SAME: (%[[CTX:.*]]: !hip.context, %[[X:.*]]: tensor<?x8x4x4xf32>, %[[S:.*]]: tensor<8xf32>, %[[B:.*]]: tensor<8xf32>, %[[R:.*]]: tensor<1x8x4x4xf32>)
+  // CHECK-NOT: hip.instance_norm
+  // CHECK-NOT: hip.add
+  // CHECK-NOT: hip.leaky_relu
+  // CHECK: %[[Y:.*]] = hip.group_norm(%[[CTX]]) ins(%[[X]], %[[S]], %[[B]] : tensor<?x8x4x4xf32>,
+  // CHECK-SAME: residual(%[[R]] : tensor<1x8x4x4xf32>)
+  // CHECK-SAME: outs(%{{.*}} : tensor<1x8x4x4xf32>)
+  // CHECK-SAME: activation = 3 : i64
+  // CHECK-SAME: alpha = 2.000000e-01 : f32
+  // CHECK-SAME: groups = 8 : i64
+  // CHECK-NOT: hip.add
+  // CHECK-NOT: hip.leaky_relu
   // CHECK: return %[[Y]]
 }

@@ -93,6 +93,10 @@ none, SiLU, ReLU or LeakyReLU. It matches `Relu(norm)`, `LeakyRelu(norm)`,
 `Add(norm, r)` in either operand order, and `Relu(Add(norm, r))`. The norm, and
 the Add when folded, must have no other user, the norm must not already apply
 an activation, and `r` must have exactly the norm's type (no broadcasting).
+That is the type of the norm's result. Where it is refined past the type of
+the norm's input (a static extent on the result, a dynamic one on the input),
+`hip.group_norm` takes `r` and the input with their own types, which must be
+shape-compatible.
 The conversion folds the LeakyRelu and the Add: its pattern outranks the plain
 LeakyRelu and Add conversions, so the consumer never becomes a separate
 elementwise kernel. A Relu converts to `hip.max(norm, +0)`, which

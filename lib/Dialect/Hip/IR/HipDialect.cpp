@@ -1853,15 +1853,19 @@ LogicalResult GroupNormOp::verify() {
   dataOperands.push_back(getOutput());
   if (failed(verifyDpsComputeOp(*this, dataOperands, /*numInits=*/1)))
     return failure();
-  // The kernel reads the residual with the output's offsets.
+  // The kernel reads the residual with the output's offsets, so the residual
+  // has the input's runtime shape. The two types may still differ in which
+  // extents are static: the residual is matched against the norm's result,
+  // whose type can be refined past the input's.
   if (getResidual()) {
     auto residualType = cast<ShapedType>(getResidual().getType());
     auto inputType = cast<ShapedType>(getInput().getType());
-    if (residualType.getShape() != inputType.getShape() ||
-        residualType.getElementType() != inputType.getElementType())
+    if (residualType.getElementType() != inputType.getElementType() ||
+        failed(verifyCompatibleShape(residualType.getShape(),
+                                     inputType.getShape())))
       return emitOpError("residual type ")
-             << residualType << " must match the input shape and element type "
-             << inputType;
+             << residualType << " must have the element type of the input type "
+             << inputType << " and a shape compatible with it";
   }
 
   auto rankedShape = [](Type t) -> std::optional<int64_t> {
