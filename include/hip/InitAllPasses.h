@@ -15,10 +15,6 @@
 #include "hip/Dialect/Hip/IR/HipDialect.h"
 #include "hip/Dialect/Hip/Transforms/Passes.h"
 #include "hip/Dialect/Hip/Transforms/Pipelines.h"
-#include "hip/Dialect/Hipsr/IR/HipsrDialect.h"
-#include "hip/Dialect/Hipsr/Pipelines/Pipelines.h"
-#include "hip/Dialect/Hipsr/Transforms/BufferizableOpInterfaceImpl.h"
-#include "hip/Dialect/Hipsr/Transforms/Passes.h"
 #include "hip/Dialect/Onnx/IR/OnnxDialect.h"
 #ifdef HIPDNN_EP_BUILD_GGML
 #include "hip/Conversion/GgmlToHip/Passes.h"
@@ -90,7 +86,6 @@ enum class OnnxDialectKind { Stub, Modeled };
 
 inline void registerConvertToLLVMInterfaces(mlir::DialectRegistry &registry) {
   mlir::hip::registerRuntimeAccessOpInterfaceExternalModels(registry);
-  mlir::hipsr::registerConvertHipsrToLLVMInterface(registry);
   mlir::registerConvertFuncToLLVMInterface(registry);
   mlir::registerConvertMemRefToLLVMInterface(registry);
   mlir::arith::registerConvertArithToLLVMInterface(registry);
@@ -124,7 +119,6 @@ registerAllDialects(mlir::DialectRegistry &registry,
   registry.insert<mlir::LLVM::LLVMDialect>();
   registry.insert<mlir::ub::UBDialect>();
   registry.insert<mlir::hip::HipDialect>();
-  registry.insert<mlir::hipsr::HipsrDialect>();
 
   registerConvertToLLVMInterfaces(registry);
 
@@ -150,7 +144,6 @@ registerAllDialects(mlir::DialectRegistry &registry,
       registry);
   mlir::memref::registerAllocationOpInterfaceExternalModels(registry);
   mlir::hip::registerHipBufferizableOpInterfaceModels(registry);
-  mlir::hipsr::registerBufferizableOpInterfaceExternalModels(registry);
   // The hip.cast canonicalizer walks the tensor view ops through this
   // interface, so it must be present in every pipeline, not only in the
   // passes that declare it.
@@ -216,11 +209,6 @@ inline void registerAllPasses() {
     // pipeline names. See docs/pipeline_pass_menu.md for the catalogue.
     mlir::hip::registerHipPasses();
     mlir::hip::registerHipPipelines();
-
-    // hipsr dialect transform passes (TableGen GEN_PASS_REGISTRATION):
-    // hipsr-populate-shape-region, hipsr-externalize-constants, ...
-    mlir::hipsr::registerHipsrPasses();
-    mlir::hipsr::registerHipsrPipelines();
 
     // Conversion passes (convert-onnx-to-hip, convert-hip-to-llvm);
     // onnx-loop-outline and its sibling onnx-if-outline are hand-written, not

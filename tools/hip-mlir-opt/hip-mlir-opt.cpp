@@ -7,8 +7,6 @@
 #include "hip/Compiler/PluginRegistry.h"
 #include "hip/Dialect/Hip/IR/HipBufferize.h"
 #include "hip/Dialect/Hip/IR/HipDialect.h"
-#include "hip/Dialect/Hipsr/IR/HipsrDialect.h"
-#include "hip/Dialect/Hipsr/Transforms/BufferizableOpInterfaceImpl.h"
 #ifdef HIPDNN_EP_BUILD_GGML
 #include "hip/Dialect/Ggml/IR/GgmlDialect.h"
 #endif
@@ -91,7 +89,6 @@ int main(int argc, char **argv) {
   registry.insert<mlir::tensor::TensorDialect>();
   registry.insert<mlir::LLVM::LLVMDialect>();
   registry.insert<mlir::hip::HipDialect>();
-  registry.insert<mlir::hipsr::HipsrDialect>();
   registry.insert<mlir::pdl::PDLDialect>();
   registry.insert<mlir::pdl_interp::PDLInterpDialect>();
   registry.insert<mlir::ub::UBDialect>();
@@ -115,7 +112,6 @@ int main(int argc, char **argv) {
   // in HipBufferize.h so the HIP op bufferization models never drift between
   // the tool and the EP.
   mlir::hip::registerHipBufferizableOpInterfaceModels(registry);
-  mlir::hipsr::registerBufferizableOpInterfaceExternalModels(registry);
   // Same as hip::compiler::registerAllDialects: the hip.cast canonicalizer
   // needs the tensor view ops' ElementMoveOpInterface models.
   mlir::hip::registerElementMoveExternalModels(registry);

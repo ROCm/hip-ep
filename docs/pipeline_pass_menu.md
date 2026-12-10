@@ -272,9 +272,6 @@ The decomposition emits its residues already folded — the sub-filters are
 computed at pass time — so it needs no canonicalize of its own before the fusion
 passes, and none runs there.
 
-> The `hipsr-*` family and `convert-onnx-to-hipsr` are registered but not yet
-> tabulated here.
-
 ### Standard MLIR passes and sub-pipelines
 
 | Name | Anchor | One-liner |

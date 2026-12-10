@@ -7,10 +7,7 @@ add_executable(hip-mlir-opt hip-mlir-opt.cpp)
 
 add_dependencies(hip-mlir-opt
   HipDialectIncGen
-  HipsrDialectIncGen
   OnnxDialectIncGen
-  HipsrConversionPassIncGen
-  HipsrTransformsPassIncGen
   HipTypesIncGen
   HipOpsIncGen
   HipPassesIncGen
@@ -19,14 +16,10 @@ target_link_libraries(hip-mlir-opt PRIVATE
   HipSupport
   LibHipCompiler
   HipDialectIR
-  HipsrDialectIR
   OnnxDialectIR
-  HipsrDialectTransforms
-  HipsrDialectPipelines
   HipDialectTransforms
   HipToLLVM
   OnnxToHip
-  OnnxToHipsr
   MLIROptLib
   MLIRSupport
   MLIRIR

@@ -4,7 +4,6 @@
 ##
 
 add_subdirectory(Hip)
-add_subdirectory(Hipsr)
 add_subdirectory(Onnx)
 if(HIPDNN_EP_BUILD_GGML)
   add_subdirectory(Ggml)

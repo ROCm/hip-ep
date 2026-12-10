@@ -15,7 +15,6 @@ set_target_properties(hip-rocmlir-compiler PROPERTIES
 
 add_dependencies(hip-rocmlir-compiler
   HipDialectIncGen
-  HipsrDialectIncGen
   OnnxDialectIncGen
   HipTypesIncGen
   HipOpsIncGen
@@ -35,7 +34,6 @@ target_link_libraries(hip-rocmlir-compiler PRIVATE
   HipSchemasLib
   LibHipCompiler
   HipDialectIR
-  HipsrDialectIR
   OnnxDialectIR
   HipDialectTransforms
   HipToTosa
