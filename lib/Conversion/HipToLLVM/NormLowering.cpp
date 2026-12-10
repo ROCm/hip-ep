@@ -137,15 +137,20 @@ struct RoundedRmsNormOpLowering : ConvertOpToLLVMPattern<RoundedRmsNormOp> {
     // The kernel accepts flat buffers. The standard pipeline promotes strided
     // DPS inputs before this pass; do not silently flatten a strided memref
     // if this lowering is invoked separately.
-    for (Value v : {op.getInput(), op.getGain(), op.getOutput()})
-      if (!cast<MemRefType>(v.getType()).getLayout().isIdentity())
+    for (Value v :
+         {op.getInput(), op.getGain(), op.getOutput(), op.getPostScale()})
+      if (v && !cast<MemRefType>(v.getType()).getLayout().isIdentity())
         return rewriter.notifyMatchFailure(op, "requires contiguous buffers");
     Location loc = op.getLoc();
     Type ptr = getPtrType();
+    SmallVector<Type> types{
+        ptr, ptr, ptr, ptr, rewriter.getI64Type(), rewriter.getF32Type()};
+    if (op.getPostScale())
+      types.push_back(ptr);
     auto fn = LLVM::lookupOrCreateFn(
-        rewriter, op->getParentOfType<ModuleOp>(), kWrapRoundedRmsNorm,
-        {ptr, ptr, ptr, ptr, rewriter.getI64Type(), rewriter.getF32Type()},
-        rewriter.getI32Type());
+        rewriter, op->getParentOfType<ModuleOp>(),
+        op.getPostScale() ? kWrapRoundedRmsNormScaled : kWrapRoundedRmsNorm,
+        types, rewriter.getI32Type());
     if (failed(fn))
       return failure();
     auto input = cast<MemRefType>(op.getInput().getType());
@@ -160,10 +165,15 @@ struct RoundedRmsNormOpLowering : ConvertOpToLLVMPattern<RoundedRmsNormOp> {
     auto data = [&](Value v) {
       return extractContiguousMemRefPtr(v, rewriter, loc);
     };
-    LLVM::CallOp::create(rewriter, loc, *fn,
-                         ValueRange{adaptor.getCtx(), data(adaptor.getInput()),
-                                    data(adaptor.getGain()),
-                                    data(adaptor.getOutput()), rows, eps});
+    SmallVector<Value> args{adaptor.getCtx(),
+                            data(adaptor.getInput()),
+                            data(adaptor.getGain()),
+                            data(adaptor.getOutput()),
+                            rows,
+                            eps};
+    if (adaptor.getPostScale())
+      args.push_back(data(adaptor.getPostScale()));
+    LLVM::CallOp::create(rewriter, loc, *fn, args);
     rewriter.eraseOp(op);
     return success();
   }

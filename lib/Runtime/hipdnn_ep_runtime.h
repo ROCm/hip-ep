@@ -1685,6 +1685,9 @@ int wrap_rms_norm(RuntimeState *state, void *input, void *scale, void *output,
 
 int wrap_rounded_rms_norm(RuntimeState *state, void *input, void *gain,
                           void *output, int64_t rows, float epsilon);
+int wrap_rounded_rms_norm_scaled(RuntimeState *state, void *input, void *gain,
+                                 void *output, int64_t rows, float epsilon,
+                                 void *post_scale);
 
 // LayerNormalization operation wrapper (standard ONNX opset 17+)
 // bias, mean, inv_std may be nullptr when optional inputs/outputs are absent

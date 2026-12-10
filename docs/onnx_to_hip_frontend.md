@@ -103,6 +103,14 @@ The epsilon must be a positive finite FP32 scalar constant. The kernel uses
 the gain to ordinary `hip.rms_norm` instead would move the multiplication before
 the FP16 cast and can change the output.
 
+A subsequent FP16 multiplication by a singleton constant (or a singleton
+expression derived only from constants) may also run in the rounded kernel,
+after rounding the gain product. The device reads the original scalar; there
+is no host readback or precombined gain. This also applies after a single-use
+concatenation of such rows outside the normalized dimension, provided every
+input is exclusively used there and the scalar is available at every input.
+An unscaled norm retains its original runtime entry and kernel.
+
 A LayerNorm over the last axis written as primitives
 (`ReduceMean`, `Sub`, `Pow(., 2)` or `Mul(d, d)`, `ReduceMean`, `Add(eps)`,
 then `Div` by `Sqrt` / `Pow(., 0.5)` or `Mul` by `Reciprocal(Sqrt)` /

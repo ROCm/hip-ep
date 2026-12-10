@@ -1579,8 +1579,15 @@ LogicalResult RoundedRmsNormOp::verify() {
       g.getRank() != 1 || g.getDimSize(0) != 64)
     return emitOpError("requires matching width-64 f16 input/output shapes "
                        "and a 64-element f16 gain");
-  return verifyDpsComputeOp(*this, {getInput(), getGain(), getOutput()},
-                            /*numInits=*/1);
+  SmallVector<Value> buffers{getInput(), getGain(), getOutput()};
+  if (Value scale = getPostScale()) {
+    auto ty = cast<ShapedType>(scale.getType());
+    if (!ty.getElementType().isF16() || !ty.hasStaticShape() ||
+        ty.getNumElements() != 1)
+      return emitOpError("requires a singleton f16 post-scale");
+    buffers.push_back(scale);
+  }
+  return verifyDpsComputeOp(*this, buffers, /*numInits=*/1);
 }
 
 //===----------------------------------------------------------------------===//

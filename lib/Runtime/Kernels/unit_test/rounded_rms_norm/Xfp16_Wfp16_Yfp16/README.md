@@ -9,6 +9,9 @@ one-half offset, with one row, a partial block, and many rows. Tiers 2 and 3
 add exact-block and longer shapes. Every output bit (including signed zero)
 and both output guards are compared with an independent host reference.
 The inputs include zero, large, subnormal and rounding-sensitive values.
+The same cases check the scaled launcher's separate FP16 multiplication by a
+device singleton, with a witness against precombining gain and post-scale.
+Only the original, unscaled launcher is timed.
 
 `make test_custom HIP_SDK=<sdk> ROWS=257 OFFSET=1` checks and times one case.
 `ROWS` defaults to 257 and must be positive; `OFFSET` is 0 (default) or 1

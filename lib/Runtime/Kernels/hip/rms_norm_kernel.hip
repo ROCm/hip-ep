@@ -137,9 +137,11 @@ __global__ void hip_rms_norm_kernel(const T *__restrict__ input,
 constexpr int kRoundedRmsLanes = 32;
 constexpr int kRoundedRmsRows = kRmsNormBlockSize / kRoundedRmsLanes;
 
-__global__ __launch_bounds__(kRmsNormBlockSize) void hip_rounded_rms_norm_kernel(
+template <bool Scaled>
+__device__ __forceinline__ void rounded_rms_row(
     const __half *__restrict__ input, const __half *__restrict__ gain,
-    __half *__restrict__ output, int64_t rows, float epsilon) {
+    __half *__restrict__ output, int64_t rows, float epsilon,
+    const __half *post_scale) {
   const int lane = threadIdx.x % kRoundedRmsLanes;
   const int64_t row = static_cast<int64_t>(blockIdx.x) * kRoundedRmsRows +
                       threadIdx.x / kRoundedRmsLanes;
@@ -154,8 +156,28 @@ __global__ __launch_bounds__(kRmsNormBlockSize) void hip_rounded_rms_norm_kernel
     sum += __shfl_down(sum, d, kRoundedRmsLanes);
   sum = __shfl(sum, 0, kRoundedRmsLanes);
   const float rms = sqrtf(sum * (1.0f / 64) + epsilon);
-  output[i] = __hmul(__float2half_rn(a / rms), gain[lane]);
-  output[i + 32] = __hmul(__float2half_rn(b / rms), gain[lane + 32]);
+  __half y0 = __hmul(__float2half_rn(a / rms), gain[lane]);
+  __half y1 = __hmul(__float2half_rn(b / rms), gain[lane + 32]);
+  if constexpr (Scaled) {
+    const __half alpha = *post_scale;
+    y0 = __hmul(y0, alpha);
+    y1 = __hmul(y1, alpha);
+  }
+  output[i] = y0;
+  output[i + 32] = y1;
+}
+
+__global__ __launch_bounds__(kRmsNormBlockSize) void hip_rounded_rms_norm_kernel(
+    const __half *__restrict__ input, const __half *__restrict__ gain,
+    __half *__restrict__ output, int64_t rows, float epsilon) {
+  rounded_rms_row<false>(input, gain, output, rows, epsilon, nullptr);
+}
+
+__global__ __launch_bounds__(kRmsNormBlockSize) void hip_rounded_rms_norm_scaled_kernel(
+    const __half *__restrict__ input, const __half *__restrict__ gain,
+    __half *__restrict__ output, int64_t rows, float epsilon,
+    const __half *__restrict__ post_scale) {
+  rounded_rms_row<true>(input, gain, output, rows, epsilon, post_scale);
 }
 
 // One logical wave per narrow row, eight rows per block. The shuffle tree
@@ -433,24 +455,45 @@ static bool rms_narrow_enabled() {
   return supported;
 }
 
-extern "C" int hip_rounded_rms_norm(void *stream, const void *input,
-                                    const void *gain, void *output,
-                                    int64_t rows, float epsilon) {
+template <bool Scaled>
+static int launch_rounded_rms(void *stream, const void *input, const void *gain,
+                              void *output, int64_t rows, float epsilon,
+                              const void *post_scale) {
   if (rows == 0)
     return 0;
-  if (rows < 0 || !input || !gain || !output)
+  if (rows < 0 || !input || !gain || !output || (Scaled && !post_scale))
     return -1;
   const int64_t blocks = 1 + (rows - 1) / kRoundedRmsRows;
   if (blocks > 0x7fffffff)
     return -1;
   (void)hipGetLastError();
-  hipLaunchKernelGGL(hip_rounded_rms_norm_kernel,
-                     dim3(static_cast<unsigned>(blocks)), dim3(kRmsNormBlockSize),
-                     0, static_cast<hipStream_t>(stream),
-                     static_cast<const __half *>(input),
-                     static_cast<const __half *>(gain),
-                     static_cast<__half *>(output), rows, epsilon);
+  dim3 grid(static_cast<unsigned>(blocks)), block(kRmsNormBlockSize);
+  auto s = static_cast<hipStream_t>(stream);
+  auto x = static_cast<const __half *>(input);
+  auto g = static_cast<const __half *>(gain);
+  auto y = static_cast<__half *>(output);
+  if constexpr (Scaled)
+    hipLaunchKernelGGL(hip_rounded_rms_norm_scaled_kernel, grid, block, 0, s, x,
+                       g, y, rows, epsilon, static_cast<const __half *>(post_scale));
+  else
+    hipLaunchKernelGGL(hip_rounded_rms_norm_kernel, grid, block, 0, s, x, g, y,
+                       rows, epsilon);
   return static_cast<int>(hipGetLastError());
+}
+
+extern "C" int hip_rounded_rms_norm(void *stream, const void *input,
+                                    const void *gain, void *output,
+                                    int64_t rows, float epsilon) {
+  return launch_rounded_rms<false>(stream, input, gain, output, rows, epsilon,
+                                   nullptr);
+}
+
+extern "C" int hip_rounded_rms_norm_scaled(void *stream, const void *input,
+                                           const void *gain, void *output,
+                                           int64_t rows, float epsilon,
+                                           const void *post_scale) {
+  return launch_rounded_rms<true>(stream, input, gain, output, rows, epsilon,
+                                  post_scale);
 }
 
 extern "C" int hip_rms_norm(void *stream, const void *input, const void *scale,

@@ -2467,6 +2467,11 @@ HIP_KERNEL_API int hip_rms_norm(
 HIP_KERNEL_API int hip_rounded_rms_norm(void *stream, const void *input,
                                         const void *gain, void *output,
                                         int64_t rows, float epsilon);
+/* As above, then a second FP16 multiply by one device-resident FP16 value. */
+HIP_KERNEL_API int hip_rounded_rms_norm_scaled(void *stream, const void *input,
+                                               const void *gain, void *output,
+                                               int64_t rows, float epsilon,
+                                               const void *post_scale);
 
 /* =========================================================================
  * Gated RMS Normalization (com.microsoft GatedRMSNorm)

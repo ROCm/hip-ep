@@ -13,11 +13,11 @@ from framework.onnx_utils import make_model_from_nodes
 
 
 @pytest.mark.parametrize(
-    "rows,runtime_gain",
-    [(1, False), (19, False), (19, True)],
-    ids=["1", "19", "broadcast-runtime"],
+    "rows,runtime_gain,scaled",
+    [(1, False, False), (19, False, False), (19, True, False), (19, True, True)],
+    ids=["1", "19", "broadcast-runtime", "post-scale"],
 )
-def test_rounded_rms_gain(model_runner, rows, runtime_gain):
+def test_rounded_rms_gain(model_runner, rows, runtime_gain, scaled):
     fp16, fp32 = TensorProto.FLOAT16, TensorProto.FLOAT
     shape = [1, rows, 1, 64] if runtime_gain else [rows, 64]
     row, col = np.indices([rows, 64])
@@ -37,6 +37,9 @@ def test_rounded_rms_gain(model_runner, rows, runtime_gain):
         feeds.append(gain.reshape(gain_shape))
     else:
         initializers.append(numpy_helper.from_array(gain, "gain"))
+    alpha = np.array(0.353515625, np.float16)
+    if scaled:
+        initializers.append(numpy_helper.from_array(alpha, "alpha"))
     node = helper.make_node
     model = make_model_from_nodes(
         [
@@ -47,8 +50,9 @@ def test_rounded_rms_gain(model_runner, rows, runtime_gain):
             node("Sqrt", ["e"], ["s"]),
             node("Div", ["a", "s"], ["n"]),
             node("Cast", ["n"], ["h"], to=fp16),
-            node("Mul", ["h", "gain"], ["y"]),
-        ],
+            node("Mul", ["h", "gain"], ["gained" if scaled else "y"]),
+        ]
+        + ([node("Mul", ["gained", "alpha"], ["y"])] if scaled else []),
         inputs,
         [helper.make_tensor_value_info("y", fp16, shape)],
         initializers=initializers,
@@ -64,6 +68,10 @@ def test_rounded_rms_gain(model_runner, rows, runtime_gain):
     early = normalized.astype(np.float16) * gain
     late = (normalized * gain).astype(np.float16)
     assert early[0, 3] == -1.9609375 and late[0, 3] == -1.9599609375
+    if scaled:
+        early = early * alpha
+        merged = normalized.astype(np.float16) * (gain * alpha)
+        assert np.any(early.view(np.uint16) != merged.view(np.uint16))
     actual, _ = model_runner.run_sample(model, feeds)
     np.testing.assert_array_equal(
         actual[0].view(np.uint16), early.reshape(shape).view(np.uint16)
