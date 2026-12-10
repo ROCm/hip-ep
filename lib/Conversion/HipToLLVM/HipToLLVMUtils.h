@@ -7,8 +7,8 @@
 #define HIP_CONVERSION_HIPTOLLVM_UTILS_H
 
 #include "RuntimeAccess.h"
-#include "hip/Dialect/IR/HipDialect.h"
-#include "hip/Dialect/Transforms/Passes.h"
+#include "hip/Dialect/Hip/IR/HipDialect.h"
+#include "hip/Dialect/Hip/Transforms/Passes.h"
 #include "hip/datatype_abi.h"
 #include "hip/debug_log.h"
 #include "mlir/Conversion/ArithToLLVM/ArithToLLVM.h"
@@ -260,7 +260,7 @@ inline constexpr int64_t kQMoERoutingSoftmax = 0;
 inline constexpr int64_t kQMoERoutingSigmoidBias = 1;
 
 // The window-pool modes (hip.pool / wrap_pool), kPoolAverage, kPoolMax and
-// kPoolLp, are defined in hip/Dialect/IR/HipDialect.h.
+// kPoolLp, are defined in hip/Dialect/Hip/IR/HipDialect.h.
 // Global-pool reduction mode constants.
 // Values must match HIPDNN_EP_GLOBAL_POOL_* in lib/Runtime/hipdnn_ep_runtime.h
 // and the `mode` constants used in OnnxToHip/GlobalPoolConversion.cpp.
