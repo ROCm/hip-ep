@@ -823,8 +823,8 @@ struct alignas(2 * kVec) HalfVec {
 // order is resolved once per token into LDS; each thread then sums kVec
 // contiguous columns, issuing the row loads of each batch of up to
 // kReduceRowBatch rows before its first add.
-template <int kVec>
-__global__ void __launch_bounds__(kReduceBlock) qmoe_reduce_sorted_pairs_kernel(
+template <int kVec, int kBlock = kReduceBlock>
+__global__ void __launch_bounds__(kBlock) qmoe_reduce_sorted_pairs_kernel(
     const __half *__restrict__ sorted_expert_output,
     const int32_t *__restrict__ pair_to_sorted,
     const int32_t *__restrict__ expert_indices,
@@ -870,7 +870,7 @@ __global__ void __launch_bounds__(kReduceBlock) qmoe_reduce_sorted_pairs_kernel(
   const int n = s_count;
   const int64_t vec_cols = width / kVec;
   __half *out_row = output + token * width;
-  for (int64_t c = tid; c < vec_cols; c += kReduceBlock) {
+  for (int64_t c = tid; c < vec_cols; c += kBlock) {
     Vec acc;
 #pragma unroll
     for (int j = 0; j < kVec; ++j) acc.h[j] = __float2half(0.0f);
@@ -1065,7 +1065,22 @@ extern "C" int hip_qmoe_reduce_sorted_pairs(
   hipStream_t hip_stream = static_cast<hipStream_t>(stream);
   const dim3 grid(static_cast<unsigned>(num_tokens));
   (void)hipGetLastError();
-  if (vec8) {
+  // A row of width / 8 16-byte vectors takes one pass of a block that
+  // size, so every thread issues all its row loads together; with 128
+  // threads a 2048-wide row takes two passes whose loads do not overlap.
+  // Each column's arithmetic is unchanged, so the output is the same.
+  if (vec8 && width / 8 >= 256) {
+    hipLaunchKernelGGL(
+        HIP_KERNEL_NAME(qmoe_reduce_sorted_pairs_kernel<8, 256>), grid,
+        dim3(256), 0, hip_stream,
+        static_cast<const __half *>(sorted_expert_output),
+        static_cast<const int32_t *>(pair_to_sorted),
+        static_cast<const int32_t *>(expert_indices),
+        static_cast<const __half *>(expert_weights),
+        static_cast<const float *>(row_scale),
+        static_cast<const __half *>(fc2_bias), static_cast<__half *>(output),
+        num_tokens, width, static_cast<int>(k));
+  } else if (vec8) {
     hipLaunchKernelGGL(
         qmoe_reduce_sorted_pairs_kernel<8>, grid, dim3(kReduceBlock), 0,
         hip_stream, static_cast<const __half *>(sorted_expert_output),
