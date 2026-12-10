@@ -68,6 +68,7 @@ add_library(${LIB_NAME} STATIC
   src/MlirCustomOp.cpp
   src/InferenceState.cpp
   src/HipDevice.cpp
+  src/HipDeviceSelection.cpp
   src/LlvmIrJit.cpp
   src/LoadedArtifact.cpp
 )

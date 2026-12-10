@@ -98,10 +98,13 @@ inline constexpr const size_t *kSizeClasses = detail::kSizeClassTable.data;
 inline constexpr size_t kNumSizeClasses = detail::kSizeClassTable.count;
 
 // HIP device ordinal the EP runs on, resolved by the host's "hip_device"
-// plugin (symbol "select_hip_device"). `luids` are the LUIDs of the devices ORT
-// selected for the EP, if any; the host fixes the device on its first
-// resolution. Returns -1 when the host registers no such plugin.
-int SelectHipDevice(const uint64_t *luids = nullptr, size_t count = 0) noexcept;
+// plugin (symbol "select_hip_device"). `luids` and `ordinals` name the devices
+// ORT selected for the EP, by LUID or by HIP ordinal; the host fixes the device
+// on the first call that names any. Returns -1 when the host registers no such
+// plugin.
+int SelectHipDevice(const uint64_t *luids = nullptr, size_t luid_count = 0,
+                    const int *ordinals = nullptr,
+                    size_t ordinal_count = 0) noexcept;
 
 // hipHostMalloc(Mapped|Coherent) backed OrtAllocator. The factory keeps one
 // instance per (device memory type, device id) (typically one DEFAULT GPU

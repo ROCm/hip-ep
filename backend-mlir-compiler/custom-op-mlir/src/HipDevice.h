@@ -11,12 +11,13 @@
 
 namespace mlir_compilation::customop {
 
-// HIP device ordinal the EP compiles for and runs on. The first call fixes it
-// for the process from `luids`, the LUIDs of the devices selected for the EP:
-// with one, the device that has it; otherwise the device with a loadable
-// custom kernel library and the most memory, among the listed devices when any
-// is present, else device 0. Later calls return that device.
-int selectHipDevice(const uint64_t *luids = nullptr, size_t count = 0);
+// HIP device ordinal the EP compiles for and runs on, chosen by pickHipDevice.
+// The first call that lists devices (by LUID or HIP ordinal) fixes it for the
+// process; later lists that do not include it are ignored with a warning.
+// Until then, a call without a list returns the device picked from all
+// devices without fixing it.
+int selectHipDevice(const uint64_t *luids = nullptr, size_t luid_count = 0,
+                    const int *ordinals = nullptr, size_t ordinal_count = 0);
 
 // Makes selectHipDevice() the calling thread's current HIP device.
 void useSelectedHipDevice();

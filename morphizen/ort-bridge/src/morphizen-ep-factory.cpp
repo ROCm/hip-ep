@@ -345,11 +345,14 @@ OrtStatus *ORT_API_CALL MorphiZenEpFactory::CreateEpImpl(
   *ep = nullptr;
 
   // MorphiZen runs on one HIP device per process, chosen among the selected
-  // devices by their LUIDs. Any num_devices is accepted, including a parent EP
-  // (e.g. the AMD GPU umbrella) that forwards no selection.
+  // devices by their LUIDs, or by their HIP ordinals for the devices
+  // GetOrCreateRuntimeGpuDevices synthesizes. Any num_devices is accepted,
+  // including a parent EP (e.g. the AMD GPU umbrella) that forwards no
+  // selection.
 #if defined(MORPHIZEN_ENABLE_HIP_GPU_ALLOCATOR) &&                             \
     MORPHIZEN_ENABLE_HIP_GPU_ALLOCATOR
   std::vector<uint64_t> luids;
+  std::vector<int> ordinals;
   for (size_t i = 0; devices != nullptr && i < num_devices; ++i) {
     if (devices[i] == nullptr) {
       continue;
@@ -358,11 +361,18 @@ OrtStatus *ORT_API_CALL MorphiZenEpFactory::CreateEpImpl(
         factory->ort_api.HardwareDevice_Metadata(devices[i]);
     if (const char *luid = factory->ort_api.GetKeyValue(metadata, "LUID")) {
       luids.push_back(std::strtoull(luid, nullptr, 10));
+    } else if (const char *ordinal =
+                   factory->ort_api.GetKeyValue(metadata, "hip_device_id")) {
+      ordinals.push_back(std::atoi(ordinal));
     }
   }
-  const int hip_device = SelectHipDevice(luids.data(), luids.size());
-  MY_LOG(1) << "CreateEpImpl: " << luids.size()
-            << " selected device LUID(s) -> HIP device " << hip_device;
+  const int hip_device = SelectHipDevice(luids.data(), luids.size(),
+                                         ordinals.data(), ordinals.size());
+  MY_LOG(1) << "CreateEpImpl: " << luids.size() << " LUID(s), "
+            << ordinals.size() << " HIP ordinal(s) -> HIP device "
+            << hip_device;
+#else
+  (void)devices;
 #endif
 
   // Create the execution provider

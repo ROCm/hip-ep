@@ -162,16 +162,17 @@ int TryGetDeviceId(const OrtMemoryInfo *memory_info) noexcept {
 
 } // namespace
 
-int SelectHipDevice(const uint64_t *luids, size_t count) noexcept {
-  using select_fn = int (*)(const uint64_t *, size_t);
+int SelectHipDevice(const uint64_t *luids, size_t luid_count,
+                    const int *ordinals, size_t ordinal_count) noexcept {
+  using select_fn = int (*)(const uint64_t *, size_t, const int *, size_t);
   // Plugin::get's store is not thread-safe; look the hook up once.
   static const select_fn select = []() -> select_fn {
     Plugin *plugin = Plugin::get("hip_device");
-    return plugin ? plugin->get_method<int, const uint64_t *, size_t>(
-                        "select_hip_device")
+    return plugin ? plugin->get_method<int, const uint64_t *, size_t,
+                                       const int *, size_t>("select_hip_device")
                   : nullptr;
   }();
-  return select ? select(luids, count) : -1;
+  return select ? select(luids, luid_count, ordinals, ordinal_count) : -1;
 }
 
 // =============== HipGpuAllocator ===============

@@ -7,6 +7,7 @@
 #ifdef HIPDNN_EP_LINK_HIP_HOST
 #include <hip/hip_runtime_api.h>
 
+#include "HipDeviceSelection.h"
 #include "LlvmIrJit.h"
 #include "hip/env.h"
 
@@ -16,6 +17,7 @@
 #include <algorithm>
 #include <cstring>
 #include <mutex>
+#include <optional>
 #include <vector>
 #endif
 
@@ -26,8 +28,9 @@ namespace {
 
 std::string archOf(const hipDeviceProp_t &prop) {
   std::string arch = prop.gcnArchName;
-  if (auto colon = arch.find(':'); colon != std::string::npos)
+  if (auto colon = arch.find(':'); colon != std::string::npos) {
     arch.resize(colon); // "gfx1100:sramecc+:xnack-" -> "gfx1100"
+  }
   return arch;
 }
 
@@ -40,8 +43,9 @@ uint64_t luidOf(const hipDeviceProp_t &prop) {
 bool hasCustomKernelLibrary(const std::string &arch) {
 #ifdef HIPDNN_EP_LOAD_KERNEL_DLLS
   for (const std::string &path : customKernelLibraryCandidates(arch)) {
-    if (llvm::sys::fs::exists(path))
+    if (llvm::sys::fs::exists(path)) {
       return true;
+    }
   }
   return false;
 #else
@@ -50,66 +54,71 @@ bool hasCustomKernelLibrary(const std::string &arch) {
 #endif
 }
 
-struct Candidate {
-  int ordinal;
-  uint64_t luid;
-  size_t memory;
-  bool supported;
-};
-
-int pickDevice(const uint64_t *luids, size_t luid_count) {
-  int count = 0;
-  if (hipGetDeviceCount(&count) != hipSuccess || count <= 0) {
-    (void)hipGetLastError();
-    return 0;
-  }
-  std::vector<Candidate> candidates;
-  for (int i = 0; i < count; ++i) {
-    hipDeviceProp_t prop{};
-    if (hipGetDeviceProperties(&prop, i) != hipSuccess) {
+const std::vector<HipDeviceCandidate> &candidates() {
+  static const std::vector<HipDeviceCandidate> result = [] {
+    std::vector<HipDeviceCandidate> found;
+    int count = 0;
+    if (hipGetDeviceCount(&count) != hipSuccess || count <= 0) {
       (void)hipGetLastError();
-      continue;
+      return found;
     }
-    candidates.push_back({i, luidOf(prop), prop.totalGlobalMem,
-                          hasCustomKernelLibrary(archOf(prop))});
-  }
-
-  const auto listed = [&](const Candidate &c) {
-    return std::find(luids, luids + luid_count, c.luid) != luids + luid_count;
-  };
-  if (luid_count == 1) {
-    for (const Candidate &c : candidates) {
-      if (listed(c))
-        return c.ordinal;
+    for (int i = 0; i < count; ++i) {
+      hipDeviceProp_t prop{};
+      if (hipGetDeviceProperties(&prop, i) != hipSuccess) {
+        (void)hipGetLastError();
+        continue;
+      }
+      found.push_back({i, luidOf(prop), prop.totalGlobalMem,
+                       hasCustomKernelLibrary(archOf(prop))});
     }
-  }
-  const bool any_listed =
-      std::any_of(candidates.begin(), candidates.end(), listed);
-
-  const Candidate *best = nullptr;
-  for (const Candidate &c : candidates) {
-    if (!c.supported || (any_listed && !listed(c)))
-      continue;
-    if (best == nullptr || c.memory > best->memory)
-      best = &c;
-  }
-  return best != nullptr ? best->ordinal : 0;
+    return found;
+  }();
+  return result;
 }
 
-std::once_flag g_select_once;
-int g_device = 0;
+std::mutex g_mutex;
+std::optional<int> g_locked;
+bool g_auto_used = false;
 
 } // namespace
 
-int selectHipDevice(const uint64_t *luids, size_t count) {
-  std::call_once(g_select_once, [luids, count] {
-    g_device = pickDevice(luids, count);
-    if (hipdnn_ep::env_enabled("HIPDNN_EP_DEBUG")) {
-      LOG(INFO) << "HIP device " << g_device << " selected from " << count
-                << " listed device(s)";
+int selectHipDevice(const uint64_t *luids, size_t luid_count,
+                    const int *ordinals, size_t ordinal_count) {
+  const std::vector<uint64_t> luid_list(luids, luids + luid_count);
+  const std::vector<int> ordinal_list(ordinals, ordinals + ordinal_count);
+  std::lock_guard<std::mutex> lock(g_mutex);
+  const int auto_device = pickHipDevice(candidates(), {}, {});
+
+  if (luid_list.empty() && ordinal_list.empty()) {
+    if (g_locked) {
+      return *g_locked;
     }
-  });
-  return g_device;
+    g_auto_used = true;
+    return auto_device;
+  }
+
+  if (!g_locked) {
+    g_locked = pickHipDevice(candidates(), luid_list, ordinal_list);
+    if (g_auto_used && *g_locked != auto_device) {
+      LOG(WARNING) << "HIP device " << *g_locked << " selected, but HIP device "
+                   << auto_device << " was already used before the selection";
+    }
+    if (hipdnn_ep::env_enabled("HIPDNN_EP_DEBUG")) {
+      LOG(INFO) << "HIP device " << *g_locked << " selected from "
+                << luid_count + ordinal_count << " listed device(s)";
+    }
+    return *g_locked;
+  }
+
+  const auto locked = std::find_if(
+      candidates().begin(), candidates().end(),
+      [](const HipDeviceCandidate &c) { return c.ordinal == *g_locked; });
+  if (locked != candidates().end() &&
+      !isListedHipDevice(*locked, luid_list, ordinal_list)) {
+    LOG(WARNING) << "The EP already runs on HIP device " << *g_locked
+                 << " in this process; the listed devices are ignored";
+  }
+  return *g_locked;
 }
 
 void useSelectedHipDevice() { (void)hipSetDevice(selectHipDevice()); }
@@ -130,7 +139,7 @@ std::string selectedHipDeviceArch() {
   return arch;
 }
 #else
-int selectHipDevice(const uint64_t *, size_t) { return 0; }
+int selectHipDevice(const uint64_t *, size_t, const int *, size_t) { return 0; }
 
 void useSelectedHipDevice() {}
 
