@@ -4,7 +4,7 @@
 // RUN: hip-mlir-opt --onnx-to-hip-pipeline --verify-each %s | FileCheck %s
 
 // What this file tests: hip-hoist-pointwise-over-upsample
-// (lib/Dialect/Transforms/HoistPointwiseOverUpsample.cpp) where
+// (lib/Dialect/Hip/Transforms/HoistPointwiseOverUpsample.cpp) where
 // buildOnnxToHipPipelineHead runs it, through the buffer passes of the tail.
 //
 // Add(Resize(a), Resize(b)) with nearest resizes: the add runs on the two
