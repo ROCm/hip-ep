@@ -2262,6 +2262,8 @@ def Hip_RopeOp : Hip_DpsOp_WithInfer<"rope"> {
     `outs` `(` $output `:` type($output) `)`
     attr-dict (`:` type($result_tensors)^)?
   }];
+
+  let hasCanonicalizer = 1;
 }
 
 def Hip_MRotaryEmbeddingOp : Hip_DpsOp_AutoReifyInfer<"mrotary_embedding"> {
