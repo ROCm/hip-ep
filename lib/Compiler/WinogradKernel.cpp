@@ -169,20 +169,24 @@ SmallVector<WinogradConfig> tuningCandidates(const WinogradConfig &pick) {
   return out;
 }
 
-// The configurations with a residual instance.
-bool hasResidualInstance(const WinogradConfig &c) {
-  return c.outBlocks == 1 && c.channelSplit == 1 &&
-         ((c.waves == 4 && c.foldAtEnd && !c.fullTransform) ||
-          (c.waves == 8 && c.foldAtEnd != c.fullTransform));
+// The configurations with a residual instance for `channels` input
+// channels: 4,1,1,1,0, and 8,1,1,0,1 and 8,1,1,1,0 when C % 16 == 0.
+bool hasResidualInstance(const WinogradConfig &c, int64_t channels) {
+  if (c.outBlocks != 1 || c.channelSplit != 1)
+    return false;
+  if (c.waves == 4)
+    return c.foldAtEnd && !c.fullTransform;
+  return channels % 16 == 0 && c.waves == 8 && c.foldAtEnd != c.fullTransform;
 }
 
 // A residual conv's configuration: `c` when it has a residual instance, else
-// the one the runtime falls back to for its filter store.
-WinogradConfig residualConfig(const WinogradConfig &c) {
-  if (hasResidualInstance(c))
+// the one the runtime falls back to for its filter store (4,1,1,1,0 when C
+// is not a multiple of 16).
+WinogradConfig residualConfig(const WinogradConfig &c, int64_t channels) {
+  if (hasResidualInstance(c, channels))
     return c;
-  return c.fullTransform ? makeConfig(8, 1, false, true)
-                         : makeConfig(4, 1, true, false);
+  return c.fullTransform && channels % 16 == 0 ? makeConfig(8, 1, false, true)
+                                               : makeConfig(4, 1, true, false);
 }
 
 struct TuneProblem {
@@ -296,12 +300,12 @@ LogicalResult assignWinogradConfigs(ModuleOp module, llvm::raw_ostream *log,
       p.pick = chooseWinogradConfig(x[0], x[1], x[2], x[3], k);
       p.residual = static_cast<bool>(op.getResidual());
       if (p.residual) {
-        p.pick = residualConfig(p.pick);
+        p.pick = residualConfig(p.pick, p.c);
         // The library may predate the residual instances: keep the pick.
         p.candidates = {p.pick};
         if (lib->fused)
           for (const WinogradConfig &c : tuningCandidates(p.pick))
-            if (hasResidualInstance(c) && !sameConfig(c, p.pick))
+            if (hasResidualInstance(c, p.c) && !sameConfig(c, p.pick))
               p.candidates.push_back(c);
       } else {
         p.candidates = tuningCandidates(p.pick);
@@ -309,7 +313,7 @@ LogicalResult assignWinogradConfigs(ModuleOp module, llvm::raw_ostream *log,
     });
     for (auto &entry : problems) {
       TuneProblem &p = entry.second;
-      if (p.residual && !lib->fused)
+      if (p.residual && (!lib->fused || p.candidates.size() < 2))
         continue;
       p.pick = tune(p, *lib);
       if (!log)
@@ -348,7 +352,7 @@ LogicalResult assignWinogradConfigs(ModuleOp module, llvm::raw_ostream *log,
     // A residual conv runs a residual instance (also under a forced
     // configuration).
     if (op.getResidual())
-      config = residualConfig(config);
+      config = residualConfig(config, x[1]);
     // A forced configuration is a runtime-shape instance.
     if (forced)
       op.setSpecializedAttr(BoolAttr::get(ctx, false));

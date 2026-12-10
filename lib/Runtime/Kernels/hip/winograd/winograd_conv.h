@@ -52,13 +52,16 @@ int hip_winograd_launch_nw8(const HipWinogradArgs &a, int outBlocks,
                             int channelSplit, bool foldAtEnd,
                             bool fullTransform, bool cls);
 
-// The residual instances' shape class: the shape class with one output
-// block (the only residual instances), and a residual.
+// The residual instances' class: a residual, a bias, an even H and W, K a
+// multiple of 16 (one output block, the only residual instances) and an even
+// C. C % 16 != 0 has only the 4,1,1,1,0 instance.
 inline bool hip_winograd_fused_class(const HipWinogradArgs &a) {
-  return a.res && hip_winograd_shape_class(a, 1);
+  return a.res && a.bias && a.h % 2 == 0 && a.w % 2 == 0 && a.k % 16 == 0 &&
+         a.c % 2 == 0;
 }
 
-// The residual instances (41110, 81101, 81110); -2 for another configuration.
+// The residual instances (41110, 81101, 81110 with C % 16 == 0; 41110 for
+// any even C); -2 for another configuration.
 int hip_winograd_launch_res_nw4(const HipWinogradArgs &a, int outBlocks,
                                 int channelSplit, bool foldAtEnd,
                                 bool fullTransform);

@@ -460,7 +460,7 @@ def WinogradConvPass : Pass<"hip-winograd-conv", "mlir::func::FuncOp"> {
     With `fuse-residual`, so does the chain
     `[act] -> [hip.mul by a splat constant] -> hip.add(r) -> [act]` when the
     conv has a bias and its shape is in the residual instances' class (even H
-    and W, K and C multiples of 16) and `r` has the result's type: `r` becomes
+    and W, K a multiple of 16) and `r` has the result's type: `r` becomes
     the op's `residual`, the constant its `post_scale` and the last activation
     its `post_activation`. Every value in the chain must have one reader.
     A conv whose every reader is a `tensor.extract_slice` (a merged sibling

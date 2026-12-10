@@ -143,8 +143,8 @@ extern "C" int hip_winograd_f23_conv_f16_fused(
   a.res = residual;
   a.scale = scale;
   a.alpha2 = alpha2;
-  // The residual instances are shape-class kernels; the residual pairs load
-  // as 32-bit words.
+  // The residual instances are shape-class kernels (C16 or 4,1,1,1,0 for any
+  // even C); the residual pairs load as 32-bit words.
   if (!hip_winograd_fused_class(a) ||
       reinterpret_cast<uintptr_t>(residual) % 4 != 0)
     return -1;

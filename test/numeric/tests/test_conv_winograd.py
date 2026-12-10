@@ -167,8 +167,8 @@ def _make_pooled_model(n, in_c, out_c, h, w, pre, input_is_output=False, seed=11
 # guard-byte cases would pass without exercising the guard path. The IR dump
 # is a file the EP writes, unlike its stderr log, which pytest's capture does
 # not see on Windows (the EP's static C runtime keeps its own stderr handle).
-_WINOGRAD_OP = re.compile(r"= hip\.winograd_conv\(.*?\{([^}]*)\}")
-_RESIDUAL_OP = re.compile(r"= hip\.winograd_conv\([^\n]*\bresidual\(")
+_WINOGRAD_OP = re.compile(r"hip\.winograd_conv\(.*?\{([^}]*)\}")
+_RESIDUAL_OP = re.compile(r"hip\.winograd_conv\([^\n]*\bresidual\(")
 _WINOGRAD_ATTRS = [
     ("nw", "waves", "0"),
     ("kw", "out_blocks", "1"),
@@ -212,6 +212,10 @@ def _run_expecting_one_winograd(
     dumps = sorted(dump_dir.glob("*.mlir"))
     assert dumps, "HIPDNN_EP_IR_DUMP_PATH produced no IR"
     ir = dumps[0].read_text(encoding="utf-8", errors="replace")
+    # The dump repeats the module after each pass that changed it; count the
+    # ops in the last one that still has them.
+    sections = [s for s in ir.split("// IR Dump After") if "hip.winograd_conv(" in s]
+    ir = sections[-1] if sections else ir
     configured = _WINOGRAD_OP.findall(ir)
     assert len(configured) == 1, (
         f"expected one Winograd conv, the compiled IR has {len(configured)}"
@@ -706,7 +710,24 @@ class TestConvWinogradResidual:
     @pytest.mark.parametrize("config", _CLASS_INSTANCES)
     @pytest.mark.parametrize("tail", sorted(_RESIDUAL_TAILS))
     def test_residual_instance(self, model_runner, monkeypatch, tmp_path, config, tail):
-        n, c, k, h, w = 2, 32, 48, 20, 24
+        self._check_residual(
+            model_runner, monkeypatch, tmp_path, config, tail, 2, 32, 48, 20, 24
+        )
+
+    @pytest.mark.parametrize("tail", ["add", "add_leaky", "rrdb"])
+    def test_residual_c_not_16(self, model_runner, monkeypatch, tmp_path, tail):
+        """C % 16 == 8 (like 216) runs the 4,1,1,1,0 residual instance
+        without the C16 flag, also when the rule or a forced configuration
+        picks another one."""
+        for config in ("4,1,1,1,0", "8,1,1,0,1"):
+            attrs = self._check_residual(
+                model_runner, monkeypatch, tmp_path, config, tail, 1, 40, 32, 12, 14
+            )
+            assert attrs.get("waves") == "4", attrs
+
+    def _check_residual(
+        self, model_runner, monkeypatch, tmp_path, config, tail, n, c, k, h, w
+    ):
         rng = np.random.default_rng(101)
         x = rng.uniform(-1.0, 1.0, [n, c, h, w]).astype(np.float16)
         r = rng.uniform(-1.0, 1.0, [n, k, h, w]).astype(np.float16)
@@ -720,7 +741,15 @@ class TestConvWinogradResidual:
         compare_outputs(fused, expected, atol=2e-2, rtol=2e-2, cos_threshold=0.999)
 
         # Against the unfused conv output y1 (the same instance's arithmetic,
-        # rounded to half), finished in float64.
+        # rounded to half), finished in float64. The fused op may run another
+        # configuration than `config` (a residual instance): run y1 with it.
+        monkeypatch.setenv(
+            "HIPDNN_EP_WINOGRAD_CONFIG",
+            ",".join(
+                attrs.get(name, default).replace("true", "1").replace("false", "0")
+                for _, name, default in _WINOGRAD_ATTRS
+            ),
+        )
         pre, scale, post = _RESIDUAL_TAILS[tail]
         y1_model = _make_residual_model(n, c, k, h, w, tail, with_residual=False)
         y1, _, _ = _run_expecting_one_winograd(
@@ -741,14 +770,18 @@ class TestConvWinogradResidual:
         assert np.all(err <= bound), (
             f"fused output off by {err[worst]} at {worst} (bound {bound[worst]})"
         )
+        return attrs
 
-    @pytest.mark.parametrize("config", _CLASS_INSTANCES)
+    @pytest.mark.parametrize(
+        "config,c",
+        [(cfg, 16) for cfg in _CLASS_INSTANCES] + [("4,1,1,1,0", 40)],
+    )
     def test_zero_residual_matches_unfused(
-        self, model_runner, monkeypatch, tmp_path, config
+        self, model_runner, monkeypatch, tmp_path, config, c
     ):
         """conv + bias + 0 fused equals the unfused conv + bias (== ignores
         the sign of zero, which the add of +0 changes)."""
-        n, c, k, h, w = 1, 16, 16, 8, 10
+        n, k, h, w = 1, 16, 8, 10
         rng = np.random.default_rng(103)
         x = rng.uniform(-1.0, 1.0, [n, c, h, w]).astype(np.float16)
         r = np.zeros([n, k, h, w], np.float16)

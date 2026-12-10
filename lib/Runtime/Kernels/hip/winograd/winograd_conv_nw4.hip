@@ -33,7 +33,9 @@ int hip_winograd_launch_res_nw4(const HipWinogradArgs &a, int outBlocks,
                                 bool fullTransform) {
 #if HIP_WINOGRAD_DEVICE_ENABLED
   if (outBlocks == 1 && channelSplit == 1 && foldAtEnd && !fullTransform)
-    return hip_winograd_launch_res<4, 1, 1, true, false>(a);
+    return a.c % 16 == 0
+               ? hip_winograd_launch_res<4, 1, 1, true, false, true>(a)
+               : hip_winograd_launch_res<4, 1, 1, true, false, false>(a);
 #else
   (void)a;
   (void)outBlocks;

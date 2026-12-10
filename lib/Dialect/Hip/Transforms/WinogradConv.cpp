@@ -299,13 +299,13 @@ Value otherOperand(Operation *op, Value value) {
 }
 
 // The residual instances are shape-class kernels: a bias, an even H and W,
-// K and C multiples of 16.
+// K a multiple of 16 (C is even: isEligible).
 bool residualShapeOk(ConvOp conv) {
   auto x = cast<RankedTensorType>(conv.getInput().getType()).getShape();
   const int64_t k =
       cast<RankedTensorType>(conv.getWeights().getType()).getDimSize(0);
   return conv.getBias() && x[2] % 2 == 0 && x[3] % 2 == 0 && k % 16 == 0 &&
-         x[1] % 16 == 0;
+         x[1] % 2 == 0;
 }
 
 Epilogue findEpilogue(ConvOp conv, bool fuseResidual) {
@@ -346,12 +346,14 @@ Epilogue findEpilogue(ConvOp conv, bool fuseResidual) {
   return r;
 }
 
-// The configurations with a residual instance (4,1,1,1,0, 8,1,1,0,1 and
-// 8,1,1,1,0).
-bool hasResidualInstance(const WinogradKernelDigits &k) {
-  return k.outBlocks == 1 && k.channelSplit == 1 &&
-         ((k.waves == 4 && k.foldAtEnd && !k.fullTransform) ||
-          (k.waves == 8 && k.foldAtEnd != k.fullTransform));
+// The configurations with a residual instance for C input channels:
+// 4,1,1,1,0, and 8,1,1,0,1 and 8,1,1,1,0 when C % 16 == 0.
+bool hasResidualInstance(const WinogradKernelDigits &k, int64_t c) {
+  if (k.outBlocks != 1 || k.channelSplit != 1)
+    return false;
+  if (k.waves == 4)
+    return k.foldAtEnd && !k.fullTransform;
+  return c % 16 == 0 && k.waves == 8 && k.foldAtEnd != k.fullTransform;
 }
 
 // A conv whose result, after the pointwise ops that read it alone, is read
@@ -396,7 +398,9 @@ struct WinogradConvPass : public impl::WinogradConvPassBase<WinogradConvPass> {
       if (e.residual) {
         // A fused op runs a residual instance: a table row's kernel without
         // one, or a specialized kernel, leaves the choice to the compiler.
-        if (d.kernel.waves != 0 && !hasResidualInstance(d.kernel))
+        const int64_t c =
+            cast<RankedTensorType>(conv.getInput().getType()).getDimSize(1);
+        if (d.kernel.waves != 0 && !hasResidualInstance(d.kernel, c))
           d.kernel = WinogradKernelDigits();
         d.specialized = false;
       }

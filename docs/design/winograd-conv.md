@@ -96,8 +96,8 @@ EP do. A conv without bias or activation stores the rounded accumulator.
 conv -> [LeakyRelu | ReLU] -> [Mul(x, splat constant)] -> Add(x, r) -> [LeakyRelu | ReLU]
 ```
 
-when the conv has a bias, its shape is in the shape class with one output
-block (even H and W, K and C multiples of 16), `r` has the result's type (no
+when the conv has a bias, an even H and W and K a multiple of 16 (the shape
+class with one output block, with any even C), `r` has the result's type (no
 broadcast) and is not a view the rocMLIR kernel would read in place, and
 every value in the chain has one reader. This covers the plain residual add,
 an activation before or after it, and the scaled residual of RRDB blocks
@@ -109,8 +109,9 @@ program order takes the add with the other's result as its residual.
 `:res`).
 
 The residual instances (`hip_winograd_f23_conv_res_kernel`, configurations
-`4,1,1,1,0`, `8,1,1,0,1` and `8,1,1,1,0`) are the shape-class kernels with a
-second epilogue input; the vendored template already passes extra inputs,
+`4,1,1,1,0`, `8,1,1,0,1` and `8,1,1,1,0` for C a multiple of 16, and
+`4,1,1,1,0` without the C16 flag for any even C, such as 216) are the
+shape-class kernels with a second epilogue input; the vendored template already passes extra inputs,
 indexed like the output, to the epilogue. The epilogue is branch-free with
 runtime constants:
 
@@ -123,8 +124,10 @@ and rounded once: the unfused ops round each intermediate to half, so the
 fused result differs from them by at most the rounding of the conv output
 (times the scale and the post-activation slope), and is closer to fp32. Even
 W and a 4-byte aligned residual (checked by the runtime) let each output
-pair's residual load as one 32-bit word. Register use equals the class
-instances' (4,1,1,1,0: 255 VGPRs, no spill; 8,1,1,0,1: 193).
+pair's residual load as one 32-bit word. Register use equals that of the
+instances without the residual (4,1,1,1,0 class: 255 VGPRs, no spill;
+8,1,1,0,1: 193; 8,1,1,1,0: 32 VGPRs spilled against 30; 4,1,1,1,0 without
+C16: 8, as the general instance).
 
 The op lowers to `wrap_winograd_conv_fused` and
 `hip_winograd_f23_conv_f16_fused` (variants bit 2). A fused op never runs an

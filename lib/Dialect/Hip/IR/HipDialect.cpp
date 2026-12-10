@@ -865,9 +865,9 @@ LogicalResult WinogradConvOp::verify() {
     return emitOpError("requires an f16 residual of the output's shape");
   if (!getBias())
     return emitOpError("requires a bias with a residual");
-  if (x[2] % 2 != 0 || x[3] % 2 != 0 || w[0] % 16 != 0 || x[1] % 16 != 0)
-    return emitOpError("requires even H and W, K % 16 == 0 and C % 16 == 0 "
-                       "with a residual");
+  if (x[2] % 2 != 0 || x[3] % 2 != 0 || w[0] % 16 != 0 || x[1] % 2 != 0)
+    return emitOpError("requires even H, W and C and K % 16 == 0 with a "
+                       "residual");
   if (getOutBlocks() != 1 || getChannelSplit() != 1)
     return emitOpError("requires out_blocks 1 and channel_split 1 with a "
                        "residual");

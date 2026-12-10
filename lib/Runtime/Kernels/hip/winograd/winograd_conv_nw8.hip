@@ -39,9 +39,13 @@ int hip_winograd_launch_res_nw8(const HipWinogradArgs &a, int outBlocks,
                                 bool fullTransform) {
 #if HIP_WINOGRAD_DEVICE_ENABLED
   if (outBlocks == 1 && channelSplit == 1 && !foldAtEnd && fullTransform)
-    return hip_winograd_launch_res<8, 1, 1, false, true>(a);
+    return a.c % 16 == 0
+               ? hip_winograd_launch_res<8, 1, 1, false, true, true>(a)
+               : -2;
   if (outBlocks == 1 && channelSplit == 1 && foldAtEnd && !fullTransform)
-    return hip_winograd_launch_res<8, 1, 1, true, false>(a);
+    return a.c % 16 == 0
+               ? hip_winograd_launch_res<8, 1, 1, true, false, true>(a)
+               : -2;
 #else
   (void)a;
   (void)outBlocks;

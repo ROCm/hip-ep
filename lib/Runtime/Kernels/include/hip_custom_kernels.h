@@ -1267,12 +1267,12 @@ HIP_KERNEL_API int hip_winograd_f23_conv_f16(void* stream, const void* x, const 
 /* hip_winograd_f23_conv_f16 with the residual epilogue. variants bits 0 and 1
  * as above; bit 2 (RES): y = act2(act1(conv + bias) * scale + residual), in
  * fp32 and rounded to half once, where act1 is max(t, t * alpha) when act and
- * act2 is max(t, t * alpha2) (alpha2 1: none). RES needs a bias, the shape
- * class with one output block (even H and W, K % 16 == 0, C % 16 == 0) and a
- * 4-byte aligned residual [N, K, H, W] that is not y (-1 otherwise); it runs
- * the residual instance of the configuration (4,1,1,1,0, 8,1,1,0,1 or
- * 8,1,1,1,0), else the one with the same filter store, never an instance
- * without the residual. Bit 3 (an input transform, pre_alpha) is reserved:
+ * act2 is max(t, t * alpha2) (alpha2 1: none). RES needs a bias, even H and W,
+ * K % 16 == 0, an even C and a 4-byte aligned residual [N, K, H, W] that is
+ * not y (-1 otherwise); it runs the residual instance of the configuration
+ * (4,1,1,1,0, 8,1,1,0,1 or 8,1,1,1,0; only 4,1,1,1,0 when C % 16 != 0), else
+ * the one with the same filter store, never an instance without the
+ * residual. Bit 3 (an input transform, pre_alpha) is reserved:
  * -2. Without bit 2 this is hip_winograd_f23_conv_f16. */
 HIP_KERNEL_API int hip_winograd_f23_conv_f16_fused(void* stream, const void* x, const void* store, const void* bias,
                                                    const void* residual, void* y, int64_t N, int64_t C, int64_t H,

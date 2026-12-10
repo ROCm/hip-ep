@@ -188,7 +188,7 @@ module {
                                      %b: memref<16xf16, 1>,
                                      %r: memref<1x16x8x9xf16, 1>,
                                      %y: memref<1x16x8x9xf16, 1>) {
-    // expected-error @+1 {{requires even H and W, K % 16 == 0 and C % 16 == 0 with a residual}}
+    // expected-error @+1 {{requires even H, W and C and K % 16 == 0 with a residual}}
     hip.winograd_conv(%ctx) ins(%x, %w, %b : memref<1x32x8x9xf16, 1>,
                                 memref<16x32x3x3xf16, 1>, memref<16xf16, 1>)
         residual(%r : memref<1x16x8x9xf16, 1>)
