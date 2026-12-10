@@ -318,11 +318,20 @@ double adaptiveRotatedMeanMs(hipStream_t stream, const Copies& copies,
         std::chrono::steady_clock::now() - start).count();
   };
   if (!ranking) {
-    const Result result = measureInterleaved(policy, 1,
-        [&](size_t, uint32_t count) { return runner(count); },
-        [&] { observe_frequency = true; }).front();
-    emitTiming(result, elapsed(wall_start));
-    return result.mean_ms;
+    // A microsecond op can read a run of invalid event intervals by chance;
+    // an invalid-timing failure is measured again, up to twice.
+    for (int attempt = 0;; ++attempt) {
+      try {
+        observe_frequency = false;
+        const Result result = measureInterleaved(policy, 1,
+            [&](size_t, uint32_t count) { return runner(count); },
+            [&] { observe_frequency = true; }).front();
+        emitTiming(result, elapsed(wall_start));
+        return result.mean_ms;
+      } catch (const InvalidTimingShare&) {
+        if (attempt == 2) throw;
+      }
+    }
   }
   const Policy base_policy = policy;
   std::vector<RankPhase> phases;
