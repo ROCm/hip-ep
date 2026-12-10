@@ -188,6 +188,9 @@ static constexpr int kFlashDecodeMaxSplits = 64;
 static inline bool flash_decode_geometry_ok(int64_t H, int64_t G, int64_t d) {
   if (G <= 0)
     return false;
+  // Absorbed multi-head latent attention (gqa_flash_decode_wide_kernel).
+  if (d == 320 && H == 32 * G)
+    return true;
   if (d != 64 && d != 96 && d != 128 && d != 256)
     return false;
   int64_t hpg = H / G;
@@ -485,7 +488,7 @@ static int gqa_forward_fused(
     const void *past_value, const void *seqlens_k_ptr, const void *cos_cache,
     const void *sin_cache, void *output, void *present_key, void *present_value,
     int64_t B, int64_t sq, int64_t skv, int64_t past_buf_seq, int64_t H,
-    int64_t G, int64_t d, float scale, int64_t do_rotary,
+    int64_t G, int64_t d, float scale, int64_t do_rotary, int64_t rotary_dim,
     const void *k_scale = nullptr, const void *v_scale = nullptr,
     KvCacheFormat kv_format = KvCacheFormat::Fp16,
     const void *head_sink = nullptr, bool use_smooth_softmax = false,
@@ -568,8 +571,8 @@ static int gqa_forward_fused(
     if (!flash_decode_geometry_ok(H, G, d)) {
       fprintf(stderr,
               "gqa_forward_fused (decode): unsupported geometry H=%lld G=%lld "
-              "d=%lld (HpG must be 1/2/3/4/5/6/8/16 and d 64/96/128/256, or "
-              "HpG 9 at d 128)\n",
+              "d=%lld (HpG must be 1/2/3/4/5/6/8/16 and d 64/96/128/256, "
+              "HpG 9 at d 128, or HpG 32 at d 320)\n",
               (long long)H, (long long)G, (long long)d);
       return -1;
     }
@@ -612,7 +615,7 @@ static int gqa_forward_fused(
       char *ws = static_cast<char *>(hipdnn_ep_state_get_workspace(state));
       void *d_Qroped = ws + off_rope;
       void *d_Kroped = ws + off_rope + Q_full_bytes;
-      int half_rot = static_cast<int>(d / 2);
+      int half_rot = static_cast<int>(rotary_dim / 2);
       OP_ROCTX_MARK("hip_ep.op.gqa.prep.rope");
       if (hip_gqa_rope(stream, qSrc, d_Qroped, cos_cache, sin_cache,
                        static_cast<int>(B), static_cast<int>(sq),
@@ -857,7 +860,7 @@ static int gqa_forward_fused(
     char *ws = static_cast<char *>(hipdnn_ep_state_get_workspace(state));
     void *d_Qroped = ws + off_rope;
     void *d_Kroped = ws + off_rope + Q_full_bytes;
-    int half_rot = static_cast<int>(d / 2);
+    int half_rot = static_cast<int>(rotary_dim / 2);
     OP_ROCTX_MARK("hip_ep.op.gqa.prep.rope");
     if (hip_gqa_rope(stream, qSrc, d_Qroped, cos_cache, sin_cache,
                      static_cast<int>(B), static_cast<int>(sq),
@@ -1399,8 +1402,8 @@ static int gqa_forward_hipblaslt(
     int64_t attn_bias_num_heads, void *output, void *present_key,
     void *present_value, int64_t B, int64_t sq, int64_t skv,
     int64_t past_buf_seq, int64_t H, int64_t G, int64_t d, float scale,
-    int64_t do_rotary, int64_t local_window_size, bool no_causal,
-    int64_t element_size_bytes, int op_state_slot, bool kv_bnsd,
+    int64_t do_rotary, int64_t rotary_dim, int64_t local_window_size,
+    bool no_causal, int64_t element_size_bytes, int op_state_slot, bool kv_bnsd,
     bool reuse_past_kv = false,
     std::optional<int32_t> host_length = std::nullopt,
     // The bias's own query extent, row stride and element size; 0 means sq,
@@ -1633,7 +1636,7 @@ static int gqa_forward_hipblaslt(
       void *d_Qroped = ws + off_rope;
       void *d_Kroped = ws + off_rope + Q_full_bytes;
 
-      int half_rot = static_cast<int>(d / 2);
+      int half_rot = static_cast<int>(rotary_dim / 2);
       OP_ROCTX_MARK("hip_ep.op.gqa.prep.rope");
       if (hip_gqa_rope(stream, qSrc, d_Qroped, cos_cache, sin_cache,
                        static_cast<int>(B), static_cast<int>(sq),
@@ -2490,7 +2493,7 @@ static int gqa_forward_hipblaslt(
     // ---- Steps 1-2: RoPE (optional) ----
     // Reads qSrc/kSrc so packed-QKV split output feeds RoPE; V is never RoPE'd.
     if (need_rope) {
-      int half_rot = static_cast<int>(d / 2);
+      int half_rot = static_cast<int>(rotary_dim / 2);
       void *d_Qroped = ws + off_Qroped;
       void *d_Kroped = ws + off_Kroped;
 
@@ -2885,7 +2888,8 @@ static bool classify_kv_cache(int64_t k_quant_type, int64_t v_quant_type,
   // K and V share one typed cache buffer, so they must use the same scheme.
   if (k_quant_type != v_quant_type) {
     fprintf(stderr,
-            "wrap_group_query_attention: mixed KV quantization not supported "
+            "error: wrap_group_query_attention: mixed KV quantization not "
+            "supported "
             "(k_quant_type=%lld v_quant_type=%lld)\n",
             (long long)k_quant_type, (long long)v_quant_type);
     return false;
@@ -2901,7 +2905,7 @@ static bool classify_kv_cache(int64_t k_quant_type, int64_t v_quant_type,
   // Future schemes (int4 per-channel, fp8, per-tensor, ...) would add branches
   // above. Anything not matched is rejected.
   fprintf(stderr,
-          "wrap_group_query_attention: unsupported KV quantization "
+          "error: wrap_group_query_attention: unsupported KV quantization "
           "(k_quant_type=%lld v_quant_type=%lld bit_width=%lld "
           "k_scale=%d v_scale=%d); only symmetric per-channel int8 "
           "(quant_type=PER_CHANNEL=2, bit_width=8) is supported\n",
@@ -2979,9 +2983,10 @@ static int gqa_forward_fused_from_fp32(
     void *cos_cache, void *sin_cache, void *output, void *present_key,
     void *present_value, int64_t B, int64_t sq, int64_t skv,
     int64_t past_buf_seq, int64_t H, int64_t G, int64_t d, float scale,
-    int64_t do_rotary, const void *k_scale, const void *v_scale,
-    KvCacheFormat kv_format, const void *head_sink, bool use_smooth_softmax,
-    int local_window_size, std::optional<int32_t> host_length) {
+    int64_t do_rotary, int64_t rotary_dim, const void *k_scale,
+    const void *v_scale, KvCacheFormat kv_format, const void *head_sink,
+    bool use_smooth_softmax, int local_window_size,
+    std::optional<int32_t> host_length) {
   const bool packed_qkv = (!key && !value);
   const bool need_rope = do_rotary && cos_cache && sin_cache;
 
@@ -3002,7 +3007,7 @@ static int gqa_forward_fused_from_fp32(
       packed_qkv ? (B * sq * (H + 2 * G) * d) : (B * sq * H * d);
   const int64_t kv_elems = packed_qkv ? 0 : (B * sq * G * d);
   const int64_t out_elems = B * sq * H * d;
-  const int64_t half_rot = d / 2;
+  const int64_t half_rot = rotary_dim / 2;
   const int64_t rope_elems = need_rope ? ((past_len + sq) * half_rot) : 0;
 
   const size_t q_bytes = static_cast<size_t>(q_elems) * 2;
@@ -3046,7 +3051,7 @@ static int gqa_forward_fused_from_fp32(
       state, stream, q16, k16, v16, past_key, past_value, seqlens_k,
       cos16 ? cos16 : cos_cache, sin16 ? sin16 : sin_cache, out16, present_key,
       present_value, B, sq, skv, past_buf_seq, H, G, d, scale, do_rotary,
-      k_scale, v_scale, kv_format, head_sink, use_smooth_softmax,
+      rotary_dim, k_scale, v_scale, kv_format, head_sink, use_smooth_softmax,
       local_window_size, host_length);
   if (rc != 0)
     return rc;
@@ -3070,11 +3075,12 @@ int wrap_group_query_attention_host_length(
     void *attention_bias, void *head_sink, void *k_scale, void *v_scale,
     // Outputs
     void *output, void *present_key, void *present_value, void *output_qk,
-    // Attributes (13)
+    // Attributes (14)
     int64_t num_heads, int64_t kv_num_heads, float scale, int64_t do_rotary,
-    int64_t rotary_interleaved, float softcap, int64_t local_window_size,
-    int64_t smooth_softmax, int64_t qk_output, int64_t k_quant_type,
-    int64_t v_quant_type, int64_t kv_cache_bit_width, int32_t no_causal,
+    int64_t rotary_interleaved, int64_t rotary_dim, float softcap,
+    int64_t local_window_size, int64_t smooth_softmax, int64_t qk_output,
+    int64_t k_quant_type, int64_t v_quant_type, int64_t kv_cache_bit_width,
+    int32_t no_causal,
     // Shape values (6)
     int64_t batch_size, int64_t seq_len_q, int64_t seq_len_kv,
     int64_t past_buf_seq, int64_t head_dim, int64_t element_size_bytes,
@@ -3106,18 +3112,20 @@ int wrap_group_query_attention_host_length(
       state);
 
   if (!state) {
-    fprintf(stderr, "wrap_group_query_attention: null state\n");
+    fprintf(stderr, "error: wrap_group_query_attention: null state\n");
     return -1;
   }
   if (!query || !output) {
-    fprintf(stderr, "wrap_group_query_attention: null required argument\n");
+    fprintf(stderr,
+            "error: wrap_group_query_attention: null required argument\n");
     return -1;
   }
   if (kv_num_heads <= 0 || num_heads % kv_num_heads != 0) {
-    fprintf(stderr,
-            "wrap_group_query_attention: num_heads (%lld) must be divisible "
-            "by kv_num_heads (%lld)\n",
-            (long long)num_heads, (long long)kv_num_heads);
+    fprintf(
+        stderr,
+        "error: wrap_group_query_attention: num_heads (%lld) must be divisible "
+        "by kv_num_heads (%lld)\n",
+        (long long)num_heads, (long long)kv_num_heads);
     return -1;
   }
 
@@ -3129,7 +3137,23 @@ int wrap_group_query_attention_host_length(
   // legacy decomposed pipeline reads/writes them as the BNSD KV cache).
   //===------------------------------------------------------------------===//
   if (position_ids != nullptr) {
-    fprintf(stderr, "wrap_group_query_attention: position_ids not supported\n");
+    fprintf(stderr,
+            "error: wrap_group_query_attention: position_ids not supported\n");
+    return -1;
+  }
+  // rotary_dim is twice the cos/sin cache width. Dims [rotary_dim, head_dim)
+  // pass through unrotated (partial rotary). The RoPE kernel implements the
+  // half-rotated pairing only.
+  if (do_rotary &&
+      (!cos_cache || !sin_cache || rotary_dim <= 0 || rotary_dim % 2 != 0 ||
+       rotary_dim > head_dim || rotary_interleaved != 0)) {
+    fprintf(stderr,
+            "wrap_group_query_attention: invalid rotary (cos=%d sin=%d "
+            "rotary_dim=%lld head_dim=%lld interleaved=%lld); need cos/sin, an "
+            "even rotary_dim in (0, head_dim] and rotary_interleaved=0\n",
+            static_cast<int>(cos_cache != nullptr),
+            static_cast<int>(sin_cache != nullptr), (long long)rotary_dim,
+            (long long)head_dim, (long long)rotary_interleaved);
     return -1;
   }
   // attention_bias (onnx.Attention external mask) is intentionally NOT rejected
@@ -3146,7 +3170,8 @@ int wrap_group_query_attention_host_length(
     return -1;
   const bool kv_quantized = (kv_format != KvCacheFormat::Fp16);
   if (output_qk != nullptr || qk_output != 0) {
-    fprintf(stderr, "wrap_group_query_attention: qk_output not supported\n");
+    fprintf(stderr,
+            "error: wrap_group_query_attention: qk_output not supported\n");
     return -1;
   }
   // key_bias rows are read at every key below the present length, so a shorter
@@ -3156,7 +3181,7 @@ int wrap_group_query_attention_host_length(
        (key_bias_batch != 1 && key_bias_batch != batch_size) ||
        key_bias_len < seq_len_kv)) {
     fprintf(stderr,
-            "wrap_group_query_attention: invalid key_bias [%lld, %lld] "
+            "error: wrap_group_query_attention: invalid key_bias [%lld, %lld] "
             "(batch=%lld seq_len_kv=%lld attention_bias=%d no_causal=%d)\n",
             (long long)key_bias_batch, (long long)key_bias_len,
             (long long)batch_size, (long long)seq_len_kv,
@@ -3173,14 +3198,15 @@ int wrap_group_query_attention_host_length(
   // end of key/value.
   if (key != nullptr && past_key != nullptr && no_causal == 0 &&
       seq_len_new_kv != 0 && seq_len_new_kv != seq_len_q) {
-    fprintf(stderr,
-            "wrap_group_query_attention: key/value length %lld must be 0 or "
-            "match the query length %lld when a causal past cache is given\n",
-            (long long)seq_len_new_kv, (long long)seq_len_q);
+    fprintf(
+        stderr,
+        "error: wrap_group_query_attention: key/value length %lld must be 0 or "
+        "match the query length %lld when a causal past cache is given\n",
+        (long long)seq_len_new_kv, (long long)seq_len_q);
     return -1;
   }
   if (!reuse_past_kv && (!present_key || !present_value)) {
-    fprintf(stderr, "wrap_group_query_attention: GQA requires "
+    fprintf(stderr, "error: wrap_group_query_attention: GQA requires "
                     "present_key/present_value KV cache\n");
     return -1;
   }
@@ -3188,7 +3214,7 @@ int wrap_group_query_attention_host_length(
   hipStream_t stream =
       static_cast<hipStream_t>(hipdnn_ep_state_get_stream(state));
   if (!stream) {
-    fprintf(stderr, "wrap_group_query_attention: null stream\n");
+    fprintf(stderr, "error: wrap_group_query_attention: null stream\n");
     return -1;
   }
 
@@ -3198,7 +3224,6 @@ int wrap_group_query_attention_host_length(
     scale = 1.0f / sqrtf(static_cast<float>(head_dim));
 
   (void)total_seq_len;      // runtime derives total_seq from seqlens_k
-  (void)rotary_interleaved; // interleaved layout handled inside hip_gqa_rope
   (void)softcap;            // softcap not applied on either path
   (void)kv_cache_bit_width; // validated above for the int8 KV path
 
@@ -3240,9 +3265,10 @@ int wrap_group_query_attention_host_length(
   // supported geometry; prefill implements it at D64, D96 and D128.
   const bool window_ok = is_decode || local_window_size <= 0 ||
                          head_dim == 64 || head_dim == 96 || head_dim == 128;
-  // The per-key bias is applied by every decode kernel and by v6x prefill,
-  // which builds it at D128 only.
-  const bool key_bias_ok = key_bias == nullptr || is_decode || head_dim == 128;
+  // The per-key bias is applied by every decode kernel except the wide one
+  // (D320), and by v6x prefill, which builds it at D128 only.
+  const bool key_bias_ok =
+      key_bias == nullptr || (is_decode && head_dim != 320) || head_dim == 128;
   // The whole fused path (gqa_forward_fused, including the sink and windowed
   // prefill kernels above) is built on the RDNA-only WMMA intrinsics, which
   // trap on CDNA (wave64, e.g. MI350). Route wave64 to the decomposed hipBLASLt
@@ -3251,8 +3277,9 @@ int wrap_group_query_attention_host_length(
   // Only the decomposed pipeline implements reuse_past_kv, so it bypasses
   // fused below.
   if (reuse_past_kv && kv_quantized) {
-    fprintf(stderr, "wrap_group_query_attention: a zero-length key/value over "
-                    "a quantized KV cache is not supported\n");
+    fprintf(stderr,
+            "error: wrap_group_query_attention: a zero-length key/value over "
+            "a quantized KV cache is not supported\n");
     return -1;
   }
   const bool fused_geometry = !reuse_past_kv && no_causal == 0 && window_ok &&
@@ -3276,11 +3303,11 @@ int wrap_group_query_attention_host_length(
   // would only report fused_supported=0, pointing a reader at the feature gates
   // (causal / window / sink / bias) instead of the real reason.
   if (kv_quantized && hipdnn_device_is_wave64()) {
-    fprintf(
-        stderr,
-        "wrap_group_query_attention: quantized KV cache is not supported on "
-        "wave64 devices (CDNA, e.g. MI350) -- its kernels are on the WMMA "
-        "fused path, which is RDNA-only. Use an fp16 KV cache.\n");
+    fprintf(stderr,
+            "error: wrap_group_query_attention: quantized KV cache is not "
+            "supported on "
+            "wave64 devices (CDNA, e.g. MI350) -- its kernels are on the WMMA "
+            "fused path, which is RDNA-only. Use an fp16 KV cache.\n");
     return -1;
   }
 
@@ -3292,7 +3319,8 @@ int wrap_group_query_attention_host_length(
       (!fused_supported ||
        (head_dim != 64 && head_dim != 96 && head_dim != 128))) {
     fprintf(stderr,
-            "wrap_group_query_attention: quantized KV cache requires the fused "
+            "error: wrap_group_query_attention: quantized KV cache requires "
+            "the fused "
             "path (fp16 or fp32-cast-to-fp16, causal, no attention bias, any "
             "window/sink only where the fused kernels implement it, head_dim "
             "64, 96 or 128); got fused_supported=%d fp32_adapter=%d elem=%lld "
@@ -3314,7 +3342,7 @@ int wrap_group_query_attention_host_length(
         state, stream, query, key, value, past_key, past_value, seqlens_k,
         cos_cache, sin_cache, output, present_key, present_value, batch_size,
         seq_len_q, seq_len_kv, past_buf_seq, num_heads, kv_num_heads, head_dim,
-        scale, do_rotary, k_scale, v_scale, kv_format, head_sink,
+        scale, do_rotary, rotary_dim, k_scale, v_scale, kv_format, head_sink,
         has_smooth_softmax, static_cast<int>(local_window_size), host_length);
     if (arc != 0)
       fprintf(stderr,
@@ -3328,7 +3356,8 @@ int wrap_group_query_attention_host_length(
     hipblasLtHandle_t ltHandle = static_cast<hipblasLtHandle_t>(
         hipdnn_ep_state_get_hipblas_handle(state));
     if (!ltHandle) {
-      fprintf(stderr, "wrap_group_query_attention: null hipblas handle\n");
+      fprintf(stderr,
+              "error: wrap_group_query_attention: null hipblas handle\n");
       return -1;
     }
     RUNTIME_DEBUG_LOG(
@@ -3351,7 +3380,7 @@ int wrap_group_query_attention_host_length(
         kb ? key_bias : attention_bias, kb ? key_bias_batch : attn_bias_batch,
         kb ? 1 : attn_bias_num_heads, output, present_key, present_value,
         batch_size, seq_len_q, seq_len_kv, past_buf_seq, num_heads,
-        kv_num_heads, head_dim, scale, do_rotary, local_window_size,
+        kv_num_heads, head_dim, scale, do_rotary, rotary_dim, local_window_size,
         no_causal != 0, element_size_bytes, op_state_slot, kv_bnsd != 0,
         reuse_past_kv, host_length,
         /*attn_bias_sq=*/kb ? 1 : 0, /*attn_bias_total=*/kb ? key_bias_len : 0,
@@ -3376,7 +3405,7 @@ int wrap_group_query_attention_host_length(
       state, stream, query, key, value, past_key, past_value, seqlens_k,
       cos_cache, sin_cache, output, present_key, present_value, batch_size,
       seq_len_q, seq_len_kv, past_buf_seq, num_heads, kv_num_heads, head_dim,
-      scale, do_rotary, k_scale, v_scale, kv_format, head_sink,
+      scale, do_rotary, rotary_dim, k_scale, v_scale, kv_format, head_sink,
       has_smooth_softmax, static_cast<int>(local_window_size), host_length,
       key_bias, key_bias_batch, key_bias_len);
   if (rc != 0)
@@ -3400,11 +3429,12 @@ int wrap_group_query_attention_ring_f16(
     void *attention_bias, void *head_sink, void *k_scale, void *v_scale,
     // Outputs
     void *output, void *present_key, void *present_value, void *output_qk,
-    // Attributes (13)
+    // Attributes (14)
     int64_t num_heads, int64_t kv_num_heads, float scale, int64_t do_rotary,
-    int64_t rotary_interleaved, float softcap, int64_t local_window_size,
-    int64_t smooth_softmax, int64_t qk_output, int64_t k_quant_type,
-    int64_t v_quant_type, int64_t kv_cache_bit_width, int32_t no_causal,
+    int64_t rotary_interleaved, int64_t rotary_dim, float softcap,
+    int64_t local_window_size, int64_t smooth_softmax, int64_t qk_output,
+    int64_t k_quant_type, int64_t v_quant_type, int64_t kv_cache_bit_width,
+    int32_t no_causal,
     // Shape values (6)
     int64_t batch_size, int64_t seq_len_q, int64_t seq_len_kv,
     int64_t past_buf_seq, int64_t head_dim, int64_t element_size_bytes,
@@ -3456,11 +3486,12 @@ int wrap_group_query_attention_ring_f16(
       total_seq_len, cos_cache, sin_cache, position_ids, attention_bias,
       head_sink, k_scale, v_scale, output, present_key, present_value,
       output_qk, num_heads, kv_num_heads, scale, do_rotary, rotary_interleaved,
-      softcap, local_window_size, smooth_softmax, qk_output, k_quant_type,
-      v_quant_type, kv_cache_bit_width, no_causal, batch_size, seq_len_q,
-      seq_len_kv, past_buf_seq, head_dim, element_size_bytes, attn_bias_batch,
-      attn_bias_num_heads, kv_bnsd, seq_len_new_kv, has_host_length,
-      host_length_value, key_bias, key_bias_batch, key_bias_len);
+      rotary_dim, softcap, local_window_size, smooth_softmax, qk_output,
+      k_quant_type, v_quant_type, kv_cache_bit_width, no_causal, batch_size,
+      seq_len_q, seq_len_kv, past_buf_seq, head_dim, element_size_bytes,
+      attn_bias_batch, attn_bias_num_heads, kv_bnsd, seq_len_new_kv,
+      has_host_length, host_length_value, key_bias, key_bias_batch,
+      key_bias_len);
 }
 
 // TurboQuant v1 uses a versioned cache-width ABI. Existing dense callers retain
@@ -3549,11 +3580,12 @@ extern "C" int wrap_group_query_attention_v5(
     void *attention_bias, void *head_sink, void *k_scale, void *v_scale,
     // Outputs
     void *output, void *present_key, void *present_value, void *output_qk,
-    // Attributes (13)
+    // Attributes (14)
     int64_t num_heads, int64_t kv_num_heads, float scale, int64_t do_rotary,
-    int64_t rotary_interleaved, float softcap, int64_t local_window_size,
-    int64_t smooth_softmax, int64_t qk_output, int64_t k_quant_type,
-    int64_t v_quant_type, int64_t kv_cache_bit_width, int32_t no_causal,
+    int64_t rotary_interleaved, int64_t rotary_dim, float softcap,
+    int64_t local_window_size, int64_t smooth_softmax, int64_t qk_output,
+    int64_t k_quant_type, int64_t v_quant_type, int64_t kv_cache_bit_width,
+    int32_t no_causal,
     // Shape values (6)
     int64_t batch_size, int64_t seq_len_q, int64_t seq_len_kv,
     int64_t past_buf_seq, int64_t head_dim, int64_t element_size_bytes,
@@ -3582,7 +3614,7 @@ extern "C" int wrap_group_query_attention_v5(
                  seqlens_k, total_seq_len, cos_cache, sin_cache, position_ids,
                  attention_bias, head_sink, k_scale, v_scale, output,
                  present_key, present_value, output_qk, num_heads, kv_num_heads,
-                 scale, do_rotary, rotary_interleaved, softcap,
+                 scale, do_rotary, rotary_interleaved, rotary_dim, softcap,
                  local_window_size, smooth_softmax, qk_output, k_quant_type,
                  v_quant_type, kv_cache_bit_width, no_causal, batch_size,
                  seq_len_q, seq_len_kv, past_buf_seq, head_dim,

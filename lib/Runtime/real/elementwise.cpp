@@ -94,7 +94,7 @@ int wrap_elementwise(RuntimeState *state, int op_state_slot, void *lhs,
       state);
   if (!state || !lhs || !rhs || !output) {
     fprintf(stderr,
-            "wrap_elementwise: null argument (state=%p lhs=%p rhs=%p "
+            "error: wrap_elementwise: null argument (state=%p lhs=%p rhs=%p "
             "output=%p op=%lld dtype=%lld)\n",
             (void *)state, lhs, rhs, output, (long long)tensor_op,
             (long long)data_type);
@@ -141,7 +141,7 @@ int wrap_elementwise(RuntimeState *state, int op_state_slot, void *lhs,
       return 0;
     int64_t elem_size = hipdnn_ep_datatype_size(data_type);
     if (elem_size <= 0) {
-      fprintf(stderr, "[elementwise-empty] unsupported dtype %lld\n",
+      fprintf(stderr, "error: [elementwise-empty] unsupported dtype %lld\n",
               (long long)data_type);
       return -1;
     }
@@ -159,7 +159,8 @@ int wrap_elementwise(RuntimeState *state, int op_state_slot, void *lhs,
       hipError_t err =
           hipMemcpyAsync(output, src, bytes, hipMemcpyDeviceToDevice, stream);
       if (err != hipSuccess) {
-        fprintf(stderr, "[elementwise-empty] hipMemcpyAsync failed: %s\n",
+        fprintf(stderr,
+                "error: [elementwise-empty] hipMemcpyAsync failed: %s\n",
                 hipGetErrorString(err));
         return -1;
       }
@@ -173,8 +174,11 @@ int wrap_elementwise(RuntimeState *state, int op_state_slot, void *lhs,
     hipStream_t stream =
         static_cast<hipStream_t>(hipdnn_ep_state_get_stream(state));
     hipError_t err = hipMemsetAsync(output, 0, bytes, stream);
-    if (err != hipSuccess)
+    if (err != hipSuccess) {
+      fprintf(stderr, "error: [elementwise-empty] hipMemsetAsync failed: %s\n",
+              hipGetErrorString(err));
       return -1;
+    }
     return 0;
   }
   RUNTIME_DEBUG_LOG("[REAL] wrap_elementwise: op=%s, "
@@ -196,7 +200,7 @@ int wrap_elementwise(RuntimeState *state, int op_state_slot, void *lhs,
         tensor_op != HIPDNN_EP_TENSOR_OP_MIN &&
         tensor_op != HIPDNN_EP_TENSOR_OP_MAX) {
       fprintf(stderr,
-              "wrap_elementwise: integer fallback only supports "
+              "error: wrap_elementwise: integer fallback only supports "
               "MUL/ADD/MIN/MAX (got tensor_op=%lld, data_type=%lld)\n",
               (long long)tensor_op, (long long)data_type);
       return -1;
@@ -204,9 +208,10 @@ int wrap_elementwise(RuntimeState *state, int op_state_slot, void *lhs,
     void *stream = hipdnn_ep_state_get_stream(state);
     int hip_dtype = hipdnn_to_hip_dtype(data_type);
     if (hip_dtype < 0) {
-      fprintf(stderr,
-              "wrap_elementwise: integer fallback unsupported dtype %lld\n",
-              (long long)data_type);
+      fprintf(
+          stderr,
+          "error: wrap_elementwise: integer fallback unsupported dtype %lld\n",
+          (long long)data_type);
       return -1;
     }
     const int64_t elem_bytes = hipdnn_ep_datatype_size(data_type);
@@ -232,10 +237,11 @@ int wrap_elementwise(RuntimeState *state, int op_state_slot, void *lhs,
           per_side * static_cast<size_t>((!lhs_eq_out_ints ? 1 : 0) +
                                          (!rhs_eq_out_ints ? 1 : 0));
       if (hipdnn_ep_state_ensure_workspace(state, needed) != 0) {
-        fprintf(stderr,
-                "wrap_elementwise: integer fallback workspace ensure failed "
-                "(%zu bytes)\n",
-                needed);
+        fprintf(
+            stderr,
+            "error: wrap_elementwise: integer fallback workspace ensure failed "
+            "(%zu bytes)\n",
+            needed);
         return -1;
       }
       ws = hipdnn_ep_state_get_workspace(state);
@@ -248,7 +254,7 @@ int wrap_elementwise(RuntimeState *state, int op_state_slot, void *lhs,
                             hip_dtype);
         if (rc != 0) {
           fprintf(stderr,
-                  "wrap_elementwise: integer fallback hip_expand(lhs) "
+                  "error: wrap_elementwise: integer fallback hip_expand(lhs) "
                   "failed (%d)\n",
                   rc);
           return -1;
@@ -261,7 +267,7 @@ int wrap_elementwise(RuntimeState *state, int op_state_slot, void *lhs,
                             hip_dtype);
         if (rc != 0) {
           fprintf(stderr,
-                  "wrap_elementwise: integer fallback hip_expand(rhs) "
+                  "error: wrap_elementwise: integer fallback hip_expand(rhs) "
                   "failed (%d)\n",
                   rc);
           return -1;
@@ -323,7 +329,7 @@ int wrap_elementwise(RuntimeState *state, int op_state_slot, void *lhs,
       return rc;
   }
 
-  fprintf(stderr, "wrap_elementwise: not support datatype: %s, op: %s\n",
+  fprintf(stderr, "error: wrap_elementwise: not support datatype: %s, op: %s\n",
           type_name, op_name);
   return -1;
 }
@@ -359,7 +365,7 @@ int wrap_elementwise_sub(RuntimeState *state, void *lhs, void *rhs,
       },
       state);
   if (!state || !lhs || !rhs || !output) {
-    fprintf(stderr, "wrap_elementwise_sub: null argument\n");
+    fprintf(stderr, "error: wrap_elementwise_sub: null argument\n");
     return -1;
   }
 
@@ -369,7 +375,8 @@ int wrap_elementwise_sub(RuntimeState *state, void *lhs, void *rhs,
 
   int hip_dtype = sub_hipdnn_to_hip_dtype(data_type);
   if (hip_dtype < 0) {
-    fprintf(stderr, "wrap_elementwise_sub: unsupported data_type=%s(%lld)\n",
+    fprintf(stderr,
+            "error: wrap_elementwise_sub: unsupported data_type=%s(%lld)\n",
             hipdnn_ep_datatype_name(data_type), (long long)data_type);
     return -1;
   }
@@ -390,9 +397,10 @@ int wrap_elementwise_sub(RuntimeState *state, void *lhs, void *rhs,
     const size_t needed = per_side * static_cast<size_t>((!lhs_eq_out ? 1 : 0) +
                                                          (!rhs_eq_out ? 1 : 0));
     if (hipdnn_ep_state_ensure_workspace(state, needed) != 0) {
-      fprintf(stderr,
-              "wrap_elementwise_sub: workspace ensure failed (%zu bytes)\n",
-              needed);
+      fprintf(
+          stderr,
+          "error: wrap_elementwise_sub: workspace ensure failed (%zu bytes)\n",
+          needed);
       return -1;
     }
     void *ws = hipdnn_ep_state_get_workspace(state);
@@ -404,7 +412,8 @@ int wrap_elementwise_sub(RuntimeState *state, void *lhs, void *rhs,
       int rc =
           hip_expand(stream, lhs, ws_byte, in_lhs, 4, out_shape, 4, hip_dtype);
       if (rc != 0) {
-        fprintf(stderr, "wrap_elementwise_sub: hip_expand(lhs) failed (%d)\n",
+        fprintf(stderr,
+                "error: wrap_elementwise_sub: hip_expand(lhs) failed (%d)\n",
                 rc);
         return -1;
       }
@@ -416,7 +425,8 @@ int wrap_elementwise_sub(RuntimeState *state, void *lhs, void *rhs,
       int rc =
           hip_expand(stream, rhs, ws_byte, in_rhs, 4, out_shape, 4, hip_dtype);
       if (rc != 0) {
-        fprintf(stderr, "wrap_elementwise_sub: hip_expand(rhs) failed (%d)\n",
+        fprintf(stderr,
+                "error: wrap_elementwise_sub: hip_expand(rhs) failed (%d)\n",
                 rc);
         return -1;
       }
