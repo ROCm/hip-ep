@@ -723,6 +723,12 @@ mlir::LogicalResult splitStandalone(mlir::hip::MatMulNBitsOp op,
                                     mlir::PatternRewriter &rewriter) {
   if (op->getNumResults() != 1)
     return rewriter.notifyMatchFailure(op, "expected tensor mode");
+  // MatMulNBits lowers A as [..., M, K], with M = 1 for rank-one A.
+  // Preserve one projection when decode is possible.
+  auto aType = mlir::dyn_cast<mlir::RankedTensorType>(op.getA().getType());
+  if (!aType || aType.getRank() < 2 ||
+      aType.getDimSize(aType.getRank() - 2) <= 1)
+    return rewriter.notifyMatchFailure(op, "requires static M greater than 1");
   if (op.getRowOffset() != 0)
     return rewriter.notifyMatchFailure(op, "already a row slice");
   if (op.getGIdx())

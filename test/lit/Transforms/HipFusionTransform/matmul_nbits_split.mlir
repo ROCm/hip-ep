@@ -58,6 +58,53 @@ func.func @split_zp_bias(%ctx: !hip.context, %a: tensor<1x8x2560xf16>,
 
 // -----
 
+// A single row keeps one projection, even with profitable column ranges.
+// CHECK-LABEL: func.func @decline_decode
+// CHECK: hip.matmul_nbits(
+// CHECK-SAME: N = 16384 : i64
+// CHECK-NOT: row_offset
+// CHECK-NOT: hip.matmul_nbits(
+// CHECK: tensor.extract_slice
+// CHECK-NEXT: {{.*}}tensor.extract_slice
+// CHECK: return
+func.func @decline_decode(%ctx: !hip.context, %a: tensor<1x1x2560xf16>,
+                         %b: tensor<16384x80x16xui8>, %s: tensor<16384x80xf16>,
+                         %zp: tensor<655360xui8>, %bias: tensor<16384xf16>)
+    -> (tensor<1x1x10240xf16>, tensor<1x1x6144xf16>) {
+  %e = tensor.empty() : tensor<1x1x16384xf16>
+  %y = hip.matmul_nbits(%ctx) ins(%a, %b, %s : tensor<1x1x2560xf16>, tensor<16384x80x16xui8>, tensor<16384x80xf16>) zero_points(%zp : tensor<655360xui8>) bias(%bias : tensor<16384xf16>) outs(%e : tensor<1x1x16384xf16>) {K = 2560 : i64, N = 16384 : i64, accuracy_level = 4 : i64, bits = 4 : i64, block_size = 32 : i64, zp_elem_size = 1 : i64} : tensor<1x1x16384xf16>
+  %p = tensor.extract_slice %y[0, 0, 0] [1, 1, 10240] [1, 1, 1] : tensor<1x1x16384xf16> to tensor<1x1x10240xf16>
+  %r = tensor.extract_slice %y[0, 0, 10240] [1, 1, 6144] [1, 1, 1] : tensor<1x1x16384xf16> to tensor<1x1x6144xf16>
+  return %p, %r : tensor<1x1x10240xf16>, tensor<1x1x6144xf16>
+}
+
+// -----
+
+// An unknown M can be one at runtime.
+// CHECK-LABEL: func.func @decline_dynamic_m
+// CHECK: hip.matmul_nbits(
+// CHECK-SAME: N = 16384 : i64
+// CHECK-NOT: row_offset
+// CHECK-NOT: hip.matmul_nbits(
+// CHECK: tensor.extract_slice
+// CHECK-NEXT: {{.*}}tensor.extract_slice
+// CHECK: return
+func.func @decline_dynamic_m(%ctx: !hip.context, %a: tensor<1x?x2560xf16>,
+                         %b: tensor<16384x80x16xui8>, %s: tensor<16384x80xf16>,
+                         %zp: tensor<655360xui8>, %bias: tensor<16384xf16>)
+    -> (tensor<1x?x10240xf16>, tensor<1x?x6144xf16>) {
+  %c1 = arith.constant 1 : index
+  %m = tensor.dim %a, %c1 : tensor<1x?x2560xf16>
+  %e = tensor.empty(%m) : tensor<1x?x16384xf16>
+  %y = hip.matmul_nbits(%ctx) ins(%a, %b, %s : tensor<1x?x2560xf16>, tensor<16384x80x16xui8>, tensor<16384x80xf16>) zero_points(%zp : tensor<655360xui8>) bias(%bias : tensor<16384xf16>) outs(%e : tensor<1x?x16384xf16>) {K = 2560 : i64, N = 16384 : i64, accuracy_level = 4 : i64, bits = 4 : i64, block_size = 32 : i64, zp_elem_size = 1 : i64} : tensor<1x?x16384xf16>
+  %ym = tensor.dim %y, %c1 : tensor<1x?x16384xf16>
+  %p = tensor.extract_slice %y[0, 0, 0] [1, %ym, 10240] [1, 1, 1] : tensor<1x?x16384xf16> to tensor<1x?x10240xf16>
+  %r = tensor.extract_slice %y[0, 0, 10240] [1, %ym, 6144] [1, 1, 1] : tensor<1x?x16384xf16> to tensor<1x?x6144xf16>
+  return %p, %r : tensor<1x?x10240xf16>, tensor<1x?x6144xf16>
+}
+
+// -----
+
 // A split at row 10244 would start the bias at byte 20488, which is not
 // 16-byte aligned.
 

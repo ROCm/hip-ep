@@ -928,7 +928,8 @@ class TestMatMulNBitsSlicedOutput:
     """MatMulNBits read only through last-axis Slices (Flash-Next qkv_z).
 
     Groupable projections use the grouped path. Bias selects the standalone
-    fallback, with one GEMM per slice reading its weights through row_offset.
+    fallback for static M > 1. Each slice then reads its weights through
+    row_offset. Single-row biased cases keep the original projection.
     """
 
     @pytest.mark.parametrize("seq_len", [1, 7, 2048])
