@@ -44,6 +44,7 @@
 extern "C" const unsigned char runtime_bc_data[];
 extern "C" const std::size_t runtime_bc_data_size;
 
+#include <cstddef>
 #include <cstdint>
 #include <mutex>
 #include <new>
@@ -244,16 +245,24 @@ inline llvm::Error installPlatformSymbolShims(llvm::orc::LLJIT & /*jit*/) {
 #endif // _WIN32
 
 // Runtime facilities that require host-native state or dynamic loading are
-// defined outside runtime.bc (lib/Runtime/tls_stream.cpp and roctx_shim.cpp).
-// Register them as absolute symbols: this guarantees resolution without
-// export-table/process-generator quirks, and the references force their archive
-// objects into the host image (EP DLL / hip-test / hip-inspect).
+// defined outside runtime.bc (lib/Runtime/tls_stream.cpp, roctx_shim.cpp and
+// residency_budget.cpp). Register them as absolute symbols: this guarantees
+// resolution without export-table/process-generator quirks, and the references
+// force their archive objects into the host image (EP DLL / hip-test /
+// hip-inspect).
 extern "C" void *hipdnn_ep_get_current_stream(void);
 extern "C" void hipdnn_ep_set_current_stream(void *stream);
 extern "C" int hipdnn_ep_roctx_range_push(const char *name);
 extern "C" void hipdnn_ep_roctx_range_pop(void);
 extern "C" int hipdnn_ep_roctx_enabled(void);
 extern "C" void hipdnn_ep_roctx_mark(const char *name);
+extern "C" void hipdnn_ep_residency_budget_init(size_t budget_bytes,
+                                                int is_default);
+extern "C" int hipdnn_ep_residency_budget_reserve(size_t bytes);
+extern "C" void hipdnn_ep_residency_budget_release(size_t bytes);
+extern "C" void hipdnn_ep_residency_budget_stats(size_t *budget,
+                                                 size_t *reserved, size_t *peak,
+                                                 size_t *rejects);
 
 llvm::Error installRuntimeNativeShims(llvm::orc::LLJIT &jit) {
   llvm::orc::SymbolMap syms;
@@ -273,6 +282,14 @@ llvm::Error installRuntimeNativeShims(llvm::orc::LLJIT &jit) {
   add("hipdnn_ep_roctx_enabled",
       reinterpret_cast<void *>(&hipdnn_ep_roctx_enabled));
   add("hipdnn_ep_roctx_mark", reinterpret_cast<void *>(&hipdnn_ep_roctx_mark));
+  add("hipdnn_ep_residency_budget_init",
+      reinterpret_cast<void *>(&hipdnn_ep_residency_budget_init));
+  add("hipdnn_ep_residency_budget_reserve",
+      reinterpret_cast<void *>(&hipdnn_ep_residency_budget_reserve));
+  add("hipdnn_ep_residency_budget_release",
+      reinterpret_cast<void *>(&hipdnn_ep_residency_budget_release));
+  add("hipdnn_ep_residency_budget_stats",
+      reinterpret_cast<void *>(&hipdnn_ep_residency_budget_stats));
   return jit.getMainJITDylib().define(
       llvm::orc::absoluteSymbols(std::move(syms)));
 }
