@@ -7,10 +7,11 @@
 // review, compiled with `flatc --binary --strict-json` to a `.fb`.
 // `tools/problem-cache/lut/<gpu_arch>.fb` is embedded in LibHipCompiler.
 // hip-rocmlir-compiler and the ONNX Runtime provider both check it before the
-// in-process winner cache and the tuning space. An external file replaces this
-// table: hip-rocmlir-compiler takes one through --enable-problem-cache-rw, and
-// the provider through HIPDNN_EP_ROCMLIR_PROBLEM_CACHE_RW. That file is the
-// JSON document itself, rewritten with the compile's search winners
+// in-process winner cache, the external file and the tuning space. The external
+// file is generated per GPU arch and is on by default: hip-rocmlir-compiler
+// (--enable-problem-cache-rw[=value]) and the provider
+// (HIPDNN_EP_ROCMLIR_PROBLEM_CACHE_RW) only switch it on or off. That file is
+// the JSON document itself, rewritten with the compile's search winners
 // (updateProblemCacheJsonFile); an external `.fb` is refused.
 //
 // A lookup answers for an identical problem string. Nearest-config lookup is

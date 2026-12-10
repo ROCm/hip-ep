@@ -79,21 +79,25 @@ which is empty when `HIPDNN_EP_ROCMLIR` was off, the arch with an
 (`gfx1151+autotune=quick`, `gfx1151+autotune=full`), and the arch alone when
 `HIP_ROCMLIR_SKIP_BENCHMARKING` compiled the default perfConfig (`gfx1151`).
 There is no `+lut=` fingerprint. A provided `HIPDNN_EP_ROCMLIR_AUTOTUNE`
-skips the shipped `tools/problem-cache/lut/*.fb`; when it is unset, the shipped
-table is consulted before the search. Either table answers only for an
-identical problem string. A miss borrows the nearest measured tile of the same
+skips the shipped `tools/problem-cache/lut/*.fb` and the external problem-cache
+JSON, so every problem is searched; when it is unset, the lookup order is the
+shipped table, the winner already found in this compile, the external JSON,
+then the search. Either table answers only for an identical problem string. A miss borrows the nearest measured tile of the same
 kernel kind only when nearest-config lookup is on:
 `HIPDNN_EP_ROCMLIR_NEAREST_CONFIG=1` in either binary, or
 `--enable-nearest-config` on `hip-rocmlir-compiler`. It is off by default, and
-the artifact suffix does not record it. `hip-rocmlir-compiler` still honors
-`--enable-problem-cache-rw` ahead of the search.
-The flag names a LUT JSON file (the document it writes) and merges the
-compile's search winners back into it; a file it would refuse to rewrite stops
-the compile before it starts; an external `.fb` is never accepted. The
-provider's counterpart of the flag is
-`HIPDNN_EP_ROCMLIR_PROBLEM_CACHE_RW=<file.json>`, which reads and updates the
-file the same way, except that a file it cannot use or update is reported and
-the compile still succeeds. The variable is ignored, with a message, when autotune is off.
+the artifact suffix does not record it. The external problem-cache JSON is on
+by default in both binaries. It is one generated file per GPU arch,
+`rocmlir_problem_cache_<arch>.json`, in `HIPDNN_EP_ROCMLIR_PROBLEM_CACHE_DIR`
+or, when that is unset, in `hipep/` under the user cache directory, and the
+compile's search winners are merged back into it. The switch only turns it on
+or off and never names a file: `0`, `false`, `off` or `no` turn it off, and
+any other value (an empty one too) leaves it on with a warning. The provider
+reads it from `HIPDNN_EP_ROCMLIR_PROBLEM_CACHE_RW`; `hip-rocmlir-compiler`
+reads the same variable and takes `--enable-problem-cache-rw[=value]`, which
+overrides it. A file that cannot be used or updated (including an external
+`.fb`) is reported and neither read nor updated, and the compile still
+succeeds. The cache is ignored, with a message, when autotune is off.
 `hip-rocmlir-compiler` and
 the ONNX Runtime provider both read the skip variable: unset or `0`
 benchmarks. A present empty value skips, and so does any other value. Autotune
