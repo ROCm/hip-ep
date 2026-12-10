@@ -10,8 +10,8 @@
 // names an arch no device reports, so the result does not depend on the
 // machine.
 
-#include "hip/Compiler/RocMlirArtifactTarget.h"
-#include "hip/Compiler/RocMlirKernelCompiler.h"
+#include "hip/Compiler/RocMlir/RocMlirArtifactTarget.h"
+#include "hip/Compiler/RocMlir/RocMlirKernelCompiler.h"
 #include "llvm/Support/raw_ostream.h"
 #include <cstdlib>
 #include <optional>

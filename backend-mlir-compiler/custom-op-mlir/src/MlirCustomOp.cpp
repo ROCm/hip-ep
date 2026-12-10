@@ -16,7 +16,7 @@
 
 // Component headers
 #include "InferenceState.h"
-#include "hip/Compiler/RocMlirArtifactTarget.h"
+#include "hip/Compiler/RocMlir/RocMlirArtifactTarget.h"
 #include "hip/env.h" // shared cross-platform env reader (single Win32 call)
 #include "hip/init_config_abi.h"
 #include "hip/native_artifacts.h"

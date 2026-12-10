@@ -146,7 +146,7 @@ tuning that did not happen.
 part of the suffix: both modes search the same space and record the same kind
 of artifact. `adaptive` (default) is MIGraphX's `adaptive_topk_benchmark`: a
 short coarse pass over every candidate, then bundled launches for the ten
-fastest within 4x of the best (see `include/hip/Compiler/AdaptiveBenchmark.h`).
+fastest within 4x of the best (see `include/hip/Compiler/RocMlir/AdaptiveBenchmark.h`).
 `simple` gives every candidate 20 warmup and 100 timed launches. Benchmark
 inputs hold generated data (floats in [-1, 1), small integers), not zeros.
 
@@ -177,7 +177,7 @@ See [Current Fields](#current-fields) for the purpose of each field.
 
 ## Embedding Mechanism
 
-The `GenerateInterface` pass (`lib/Dialect/Transforms/GenerateInterface.cpp`)
+The `GenerateInterface` pass (`lib/Dialect/Hip/Transforms/GenerateInterface.cpp`)
 builds the FlatBuffers blob from MLIR module attributes and emits two globals
 into the LLVM module with **internal linkage** (not visible to JITted callers
 outside `model.bc`):

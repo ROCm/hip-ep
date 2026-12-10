@@ -13,7 +13,7 @@
 
 #include <morphizen-foundation/file_io.hpp>
 
-#include "hip/Compiler/RocMlirArtifactTarget.h"
+#include "hip/Compiler/RocMlir/RocMlirArtifactTarget.h"
 
 namespace hipdnn::level1pass {
 
