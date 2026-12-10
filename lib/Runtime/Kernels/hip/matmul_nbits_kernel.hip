@@ -3737,9 +3737,11 @@ static const int* findDp4aGroupConfig(const Dp4aGroupKey& key) {
 // HIPDNN_EP_MATMUL_DP4A_CFG takes the seed as is, as it pins every other dp4a
 // GEMV. Otherwise the candidates are timed, in lookup mode too: the LUT has no
 // group shapes, and decode measured slower on the seed alone than on the timed
-// pick. Another config replaces the seed only when at least 5% faster, so a
-// shape whose candidates time within noise keeps the same config, and the same
-// summation order, from run to run. Segment order follows the graph, so the
+// pick. Candidates keep the seed's block size and vary only tile_n: the block
+// size alone fixes the summation order, so a timing that differs from run to
+// run (other load, pinned clocks under a profiler) changes speed, never the
+// result. Another config replaces the seed only when at least 5% faster.
+// Segment order follows the graph, so the
 // seed is the widest segment's rather than the first's: a narrow first
 // segment's config can leave the whole group slow yet under the 0.1 ms
 // floor below, where no candidate is timed.
@@ -3825,6 +3827,8 @@ static int getOrTuneDp4aGroupConfig(hipStream_t stream, const int8_t* a_qb,
     std::vector<int> cand{seed};
     if (seed_samples[kSeedSamples / 2] >= 0.1f) {
         for (int cid = 0; cid < kNumGemvConfigs; cid++) {
+            if (kGemvConfigs[cid].threads != kGemvConfigs[seed].threads)
+                continue;
             bool dup = false;
             for (int c : cand)
                 dup = dup || kernel_id(c) == kernel_id(cid);
