@@ -8,7 +8,7 @@
 // `UnitDimTransposeToReshape` -- a `hip.transpose` that only moves dimensions
 // of extent 1 keeps the memory layout, so it becomes a collapse/expand pair
 // (views) instead of a copy. See
-// lib/Dialect/IR/HipTransposeUnitDimCanonicalize.cpp.
+// lib/Dialect/Hip/IR/HipTransposeUnitDimCanonicalize.cpp.
 //
 // Negative cases: each guard of the pattern has one -- a transpose that
 // reorders a non-unit dimension, is in memref form, declares a result type that
