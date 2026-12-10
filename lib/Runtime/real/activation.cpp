@@ -63,10 +63,8 @@ extern "C" int hip_softmax_typed(RuntimeState *state, const void *input,
         return std::string(b);
       },
       st);
-  // The generated graph drops this return value, so a nonzero status also
-  // goes to the device error flag, which inference_compute reads after the
-  // stream sync. Otherwise a rejected call leaves the output unwritten and
-  // the inference reports success.
+  // A nonzero status also goes to the device error flag for compatibility
+  // with older artifacts.
   auto finish = [&](int status) {
     if (status != 0)
       hipdnn_ep_state_set_error_flag(state, status);
@@ -177,7 +175,7 @@ int wrap_gelu(RuntimeState *state, void *input, void *output,
       },
       state);
   if (!state || !input || !output) {
-    fprintf(stderr, "[REAL] wrap_gelu: null argument\n");
+    fprintf(stderr, "error: [REAL] wrap_gelu: null argument\n");
     return -1;
   }
 
@@ -185,7 +183,7 @@ int wrap_gelu(RuntimeState *state, void *input, void *output,
   int hip_dtype = hipdnn_ep_to_hip_dtype_elementwise_unary(data_type);
 
   if (hip_dtype < 0) {
-    fprintf(stderr, "[REAL] wrap_gelu: unsupported data_type %lld\n",
+    fprintf(stderr, "error: [REAL] wrap_gelu: unsupported data_type %lld\n",
             (long long)data_type);
     return -1;
   }
@@ -205,7 +203,8 @@ int wrap_gelu(RuntimeState *state, void *input, void *output,
                                     hip_dtype, approximate);
 
   if (result != 0) {
-    fprintf(stderr, "[REAL] wrap_gelu: kernel launch failed (%d)\n", result);
+    fprintf(stderr, "error: [REAL] wrap_gelu: kernel launch failed (%d)\n",
+            result);
     return -1;
   }
 
@@ -234,16 +233,17 @@ int wrap_softplus(RuntimeState *state, void *input, void *output,
       },
       state);
   if (!state || !input || !output) {
-    fprintf(stderr, "[REAL] wrap_softplus: null argument\n");
+    fprintf(stderr, "error: [REAL] wrap_softplus: null argument\n");
     return -1;
   }
 
   int hip_dtype = hipdnn_ep_to_hip_dtype_elementwise_unary(data_type);
   if (hip_dtype != HIP_DTYPE_FLOAT32 && hip_dtype != HIP_DTYPE_FLOAT16) {
-    fprintf(stderr,
-            "[REAL] wrap_softplus: unsupported data_type %s(%lld); only f32 "
-            "and f16 are supported\n",
-            hipdnn_ep_datatype_name(data_type), (long long)data_type);
+    fprintf(
+        stderr,
+        "error: [REAL] wrap_softplus: unsupported data_type %s(%lld); only f32 "
+        "and f16 are supported\n",
+        hipdnn_ep_datatype_name(data_type), (long long)data_type);
     return -1;
   }
 
@@ -255,7 +255,7 @@ int wrap_softplus(RuntimeState *state, void *input, void *output,
 
   int result = hip_softplus(stream, input, output, num_elements, hip_dtype);
   if (result != 0) {
-    fprintf(stderr, "[REAL] wrap_softplus: kernel launch failed (%d)\n",
+    fprintf(stderr, "error: [REAL] wrap_softplus: kernel launch failed (%d)\n",
             result);
     return -1;
   }
@@ -275,7 +275,7 @@ int wrap_leaky_relu(RuntimeState *state, void *input, void *output,
       },
       state);
   if (!state || !input || !output) {
-    fprintf(stderr, "[REAL] wrap_leaky_relu: null argument\n");
+    fprintf(stderr, "error: [REAL] wrap_leaky_relu: null argument\n");
     return -1;
   }
 
@@ -283,7 +283,8 @@ int wrap_leaky_relu(RuntimeState *state, void *input, void *output,
   int hip_dtype = hipdnn_ep_to_hip_dtype_elementwise_unary(data_type);
 
   if (hip_dtype < 0) {
-    fprintf(stderr, "[REAL] wrap_leaky_relu: unsupported data_type %lld\n",
+    fprintf(stderr,
+            "error: [REAL] wrap_leaky_relu: unsupported data_type %lld\n",
             (long long)data_type);
     return -1;
   }
@@ -297,7 +298,8 @@ int wrap_leaky_relu(RuntimeState *state, void *input, void *output,
       hip_leaky_relu(stream, input, output, num_elements, hip_dtype, alpha);
 
   if (result != 0) {
-    fprintf(stderr, "[REAL] wrap_leaky_relu: kernel launch failed (%d)\n",
+    fprintf(stderr,
+            "error: [REAL] wrap_leaky_relu: kernel launch failed (%d)\n",
             result);
     return -1;
   }
@@ -319,14 +321,14 @@ int wrap_prelu(RuntimeState *state, void *x, void *slope, void *output,
       },
       state);
   if (!state || !x || !slope || !output) {
-    fprintf(stderr, "[REAL] wrap_prelu: null argument\n");
+    fprintf(stderr, "error: [REAL] wrap_prelu: null argument\n");
     return -1;
   }
 
   void *stream = hipdnn_ep_state_get_stream(state);
   int hip_dtype = hipdnn_ep_to_hip_dtype_elementwise_unary(data_type);
   if (hip_dtype < 0) {
-    fprintf(stderr, "[REAL] wrap_prelu: unsupported data_type %lld\n",
+    fprintf(stderr, "error: [REAL] wrap_prelu: unsupported data_type %lld\n",
             (long long)data_type);
     return -1;
   }
@@ -334,7 +336,8 @@ int wrap_prelu(RuntimeState *state, void *x, void *slope, void *output,
   int result = hip_prelu(stream, x, slope, output, x_shape, x_rank, slope_shape,
                          slope_rank, out_shape, out_rank, hip_dtype);
   if (result != 0) {
-    fprintf(stderr, "[REAL] wrap_prelu: kernel launch failed (%d)\n", result);
+    fprintf(stderr, "error: [REAL] wrap_prelu: kernel launch failed (%d)\n",
+            result);
     return -1;
   }
   return 0;
@@ -353,17 +356,17 @@ int wrap_lrn(RuntimeState *state, const void *input, void *output, int64_t n,
       },
       state);
   if (!state || !input || !output) {
-    fprintf(stderr, "[REAL] wrap_lrn: null argument\n");
+    fprintf(stderr, "error: [REAL] wrap_lrn: null argument\n");
     return -1;
   }
   if (n < 0 || channels < 0 || spatial < 0 || size < 1) {
-    fprintf(stderr, "[REAL] wrap_lrn: invalid geometry\n");
+    fprintf(stderr, "error: [REAL] wrap_lrn: invalid geometry\n");
     return -1;
   }
 
   int hip_dtype = hipdnn_ep_to_hip_dtype_elementwise_unary(data_type);
   if (hip_dtype < 0) {
-    fprintf(stderr, "[REAL] wrap_lrn: unsupported data_type %lld\n",
+    fprintf(stderr, "error: [REAL] wrap_lrn: unsupported data_type %lld\n",
             (long long)data_type);
     return -1;
   }
@@ -372,7 +375,8 @@ int wrap_lrn(RuntimeState *state, const void *input, void *output, int64_t n,
   int result = hip_lrn(stream, input, output, n, channels, spatial, size, alpha,
                        beta, bias, hip_dtype);
   if (result != 0) {
-    fprintf(stderr, "[REAL] wrap_lrn: kernel launch failed (%d)\n", result);
+    fprintf(stderr, "error: [REAL] wrap_lrn: kernel launch failed (%d)\n",
+            result);
     return -1;
   }
   return 0;
@@ -390,13 +394,13 @@ int wrap_swish(RuntimeState *state, void *input, void *output,
       },
       state);
   if (!state || !input || !output) {
-    fprintf(stderr, "[REAL] wrap_swish: null argument\n");
+    fprintf(stderr, "error: [REAL] wrap_swish: null argument\n");
     return -1;
   }
 
   int hip_dtype = hipdnn_ep_to_hip_dtype_elementwise_unary(data_type);
   if (hip_dtype < 0) {
-    fprintf(stderr, "[REAL] wrap_swish: unsupported data_type %lld\n",
+    fprintf(stderr, "error: [REAL] wrap_swish: unsupported data_type %lld\n",
             (long long)data_type);
     return -1;
   }
@@ -410,7 +414,8 @@ int wrap_swish(RuntimeState *state, void *input, void *output,
   int result = hip_swish(stream, input, output, num_elements, hip_dtype, alpha,
                          input_scale);
   if (result != 0) {
-    fprintf(stderr, "[REAL] wrap_swish: kernel launch failed (%d)\n", result);
+    fprintf(stderr, "error: [REAL] wrap_swish: kernel launch failed (%d)\n",
+            result);
     return -1;
   }
 
@@ -429,13 +434,13 @@ int wrap_swiglu(RuntimeState *state, void *gate, void *up, void *output,
       },
       state);
   if (!state || !gate || !up || !output) {
-    fprintf(stderr, "[REAL] wrap_swiglu: null argument\n");
+    fprintf(stderr, "error: [REAL] wrap_swiglu: null argument\n");
     return -1;
   }
 
   int hip_dtype = hipdnn_ep_to_hip_dtype_elementwise_unary(data_type);
   if (hip_dtype < 0) {
-    fprintf(stderr, "[REAL] wrap_swiglu: unsupported data_type %lld\n",
+    fprintf(stderr, "error: [REAL] wrap_swiglu: unsupported data_type %lld\n",
             (long long)data_type);
     return -1;
   }
@@ -448,11 +453,49 @@ int wrap_swiglu(RuntimeState *state, void *gate, void *up, void *output,
 
   int result = hip_swiglu(stream, gate, up, output, num_elements, hip_dtype);
   if (result != 0) {
-    fprintf(stderr, "[REAL] wrap_swiglu: kernel launch failed (%d)\n", result);
+    fprintf(stderr, "error: [REAL] wrap_swiglu: kernel launch failed (%d)\n",
+            result);
     return -1;
   }
 
   RUNTIME_DEBUG_LOG("[REAL] wrap_swiglu: completed successfully\n");
+  return 0;
+}
+
+int wrap_geglu(RuntimeState *state, void *input, void *output, int64_t rows,
+               int64_t half_cols, int64_t data_type) {
+  OP_PROFILE(
+      "geglu",
+      [&] {
+        char b[64];
+        snprintf(b, sizeof(b), "%lldx%lld", (long long)rows,
+                 (long long)half_cols);
+        return std::string(b);
+      },
+      state);
+  if (!state) {
+    fprintf(stderr, "error: [REAL] wrap_geglu: null argument\n");
+    return -1;
+  }
+  if (rows <= 0 || half_cols <= 0)
+    return 0;
+  if (!input || !output) {
+    fprintf(stderr, "error: [REAL] wrap_geglu: null argument\n");
+    return -1;
+  }
+  int hip_dtype = hipdnn_ep_to_hip_dtype_elementwise_unary(data_type);
+  if (hip_dtype != HIP_DTYPE_FLOAT16 && hip_dtype != HIP_DTYPE_FLOAT32) {
+    fprintf(stderr, "error: [REAL] wrap_geglu: unsupported data_type %lld\n",
+            (long long)data_type);
+    return -1;
+  }
+  int result = hip_geglu(hipdnn_ep_state_get_stream(state), input, output, rows,
+                         half_cols, hip_dtype);
+  if (result != 0) {
+    fprintf(stderr, "error: [REAL] wrap_geglu: kernel launch failed (%d)\n",
+            result);
+    return -1;
+  }
   return 0;
 }
 
@@ -464,7 +507,8 @@ int wrap_swiglu_promoted(RuntimeState *state, void *gate, void *up,
       "swiglu_promoted",
       [&] { return std::string("n=") + std::to_string(num_elements); }, state);
   if (!state || !gate || !up || !output || data_type != 1) {
-    fprintf(stderr, "[REAL] wrap_swiglu_promoted: invalid argument/type\n");
+    fprintf(stderr,
+            "error: [REAL] wrap_swiglu_promoted: invalid argument/type\n");
     return -1;
   }
   return hip_swiglu_promoted(hipdnn_ep_state_get_stream(state), gate, up,
@@ -478,13 +522,14 @@ int wrap_swiglu_clamped(RuntimeState *state, void *gate, void *up, void *output,
       "swiglu_clamped",
       [&] { return std::string("n=") + std::to_string(num_elements); }, state);
   if (!state || !gate || !up || !output) {
-    fprintf(stderr, "[REAL] wrap_swiglu_clamped: null argument\n");
+    fprintf(stderr, "error: [REAL] wrap_swiglu_clamped: null argument\n");
     return -1;
   }
   int hip_dtype = hipdnn_ep_to_hip_dtype_elementwise_unary(data_type);
   if (hip_dtype != HIP_DTYPE_FLOAT32 && hip_dtype != HIP_DTYPE_FLOAT16 &&
       hip_dtype != HIP_DTYPE_BFLOAT16) {
-    fprintf(stderr, "[REAL] wrap_swiglu_clamped: unsupported data_type %lld\n",
+    fprintf(stderr,
+            "error: [REAL] wrap_swiglu_clamped: unsupported data_type %lld\n",
             (long long)data_type);
     return -1;
   }
@@ -492,7 +537,8 @@ int wrap_swiglu_clamped(RuntimeState *state, void *gate, void *up, void *output,
       hip_swiglu_clamped(hipdnn_ep_state_get_stream(state), gate, up, output,
                          num_elements, hip_dtype, alpha, beta, limit);
   if (result != 0) {
-    fprintf(stderr, "[REAL] wrap_swiglu_clamped: kernel launch failed (%d)\n",
+    fprintf(stderr,
+            "error: [REAL] wrap_swiglu_clamped: kernel launch failed (%d)\n",
             result);
     return -1;
   }

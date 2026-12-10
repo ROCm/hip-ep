@@ -25,7 +25,7 @@ int wrap_dequant_bnb4(RuntimeState *state, void *packed, void *absmax,
       state);
   if (!state || !packed || !absmax || !output || n <= 0 || k <= 0 ||
       block_size <= 0) {
-    RUNTIME_DEBUG_LOG("[REAL] wrap_dequant_bnb4: bad argument\n");
+    fprintf(stderr, "error: [REAL] wrap_dequant_bnb4: bad argument\n");
     return -1;
   }
 
