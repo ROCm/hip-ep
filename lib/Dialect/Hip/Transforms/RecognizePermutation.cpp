@@ -28,8 +28,8 @@
 // concatenation and the transpose, and on the rocMLIR path the transpose is a
 // view that a neighbouring kernel takes.
 
-#include "hip/Dialect/IR/HipDialect.h"
-#include "hip/Dialect/Transforms/Passes.h"
+#include "hip/Dialect/Hip/IR/HipDialect.h"
+#include "hip/Dialect/Hip/Transforms/Passes.h"
 
 #include <llvm/ADT/STLExtras.h>
 #include <llvm/ADT/SetVector.h>
@@ -43,7 +43,7 @@
 
 namespace mlir::hip {
 #define GEN_PASS_DEF_RECOGNIZEPERMUTATIONPASS
-#include "hip/Dialect/Transforms/Passes.h.inc"
+#include "hip/Dialect/Hip/Transforms/Passes.h.inc"
 
 namespace {
 
