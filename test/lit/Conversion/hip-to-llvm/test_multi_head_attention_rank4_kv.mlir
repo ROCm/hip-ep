@@ -25,5 +25,6 @@ module {
   }
 }
 
+// CHECK: 'hip.multi_head_attention' op key must be rank-3 [B, S, hidden], got rank 4
 // Either form MLIR prints: the op name before "failed to legalize", or inside it.
 // CHECK: {{failed to legalize operation 'hip\.multi_head_attention'|'hip\.multi_head_attention' op failed to legalize}}

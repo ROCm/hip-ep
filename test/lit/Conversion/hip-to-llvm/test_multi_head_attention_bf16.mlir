@@ -24,5 +24,6 @@ module {
   }
 }
 
+// CHECK: 'hip.multi_head_attention' op bf16 is not supported: the runtime would reinterpret it as f16
 // Either form MLIR prints: the op name before "failed to legalize", or inside it.
 // CHECK: {{failed to legalize operation 'hip\.multi_head_attention'|'hip\.multi_head_attention' op failed to legalize}}

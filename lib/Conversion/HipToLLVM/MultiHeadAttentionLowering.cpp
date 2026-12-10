@@ -36,17 +36,24 @@ struct MultiHeadAttentionOpLowering
     for (Value v : op->getResults())
       bf16 = bf16 || isBf16(v.getType());
     if (bf16)
-      return rewriter.notifyMatchFailure(op,
-                                         "bf16 would be reinterpreted as f16");
+      return op.emitOpError("bf16 is not supported: the runtime would "
+                            "reinterpret it as f16");
 
     // The runtime reads key and value as [B, seq_kv, hidden]. A rank-4 BNSH or
     // rank-5 packed layout would take its dims from the wrong axes, so refuse
     // it here rather than run on misread extents.
-    for (Value operand : {op.getKey(), op.getValue(), op.getOutput()})
-      if (operand && cast<MemRefType>(operand.getType()).getRank() != 3)
-        return rewriter.notifyMatchFailure(
-            op, "runtime supports only rank-3 [B, S, hidden] key, value and "
-                "output");
+    std::array<std::pair<Value, StringRef>, 3> rank3Operands = {
+        {{op.getKey(), "key"},
+         {op.getValue(), "value"},
+         {op.getOutput(), "output"}}};
+    for (auto [operand, name] : rank3Operands) {
+      if (!operand)
+        continue;
+      int64_t rank = cast<MemRefType>(operand.getType()).getRank();
+      if (rank != 3)
+        return op.emitOpError()
+               << name << " must be rank-3 [B, S, hidden], got rank " << rank;
+    }
 
     Location loc = op.getLoc();
     ModuleOp module = op->getParentOfType<ModuleOp>();
