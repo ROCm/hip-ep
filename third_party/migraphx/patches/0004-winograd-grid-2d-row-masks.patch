@@ -1,14 +1,15 @@
 diff --git a/src/targets/gpu/kernels/include/migraphx/kernels/winograd_conv.hpp b/src/targets/gpu/kernels/include/migraphx/kernels/winograd_conv.hpp
 --- a/src/targets/gpu/kernels/include/migraphx/kernels/winograd_conv.hpp
 +++ b/src/targets/gpu/kernels/include/migraphx/kernels/winograd_conv.hpp
-@@ -315,6 +315,14 @@ __device__ inline void winograd_input_transform_f23_vec(const array<T, 16>& d, a
+@@ -315,6 +315,15 @@ __device__ inline void winograd_input_transform_f23_vec(const array<T, 16>& d, a
  #define MIGRAPHX_WINOGRAD_X_GUARD_BYTES 0
  #endif
  
 +// Launch grid. 0 (upstream): a 1-D grid of k_wg_blocks * t_blocks work groups,
 +// the K block fastest. 1: a 2-D grid (k_wg_blocks, t_blocks), so the work-group
-+// ids replace a division by k_wg_blocks; t_blocks above 65535 continue in z
-+// (t_block = y + 65535 * z; work groups past the last t_block have no tiles).
++// ids replace a division by k_wg_blocks; t_blocks past the grid's y size
++// (at most 65535) continue in z (t_block = y + grid_y * z). Work groups past
++// the last t_block return at once.
 +#ifndef MIGRAPHX_WINOGRAD_GRID_2D
 +#define MIGRAPHX_WINOGRAD_GRID_2D 0
 +#endif
@@ -16,14 +17,15 @@ diff --git a/src/targets/gpu/kernels/include/migraphx/kernels/winograd_conv.hpp 
  // WMMA-based winograd F(2x2, 3x3) kernel for gfx12 wave32.
  //
  // Per WMMA call (16x16x16 fp16 -> fp32):
-@@ -402,9 +410,15 @@ __device__ void winograd_conv_f23_wmma(F f, Output output, Input x, Weights u, I
+@@ -402,11 +411,23 @@ __device__ void winograd_conv_f23_wmma(F f, Output output, Input x, Weights u, I
      // Each workgroup covers KW consecutive K_blocks for one t_block. The V
      // transform is shared across all KW k_blocks, so we only pay the
      // V-transform cost once per (t_block, c_block) instead of KW times.
 +#if MIGRAPHX_WINOGRAD_GRID_2D
 +    const index_int k_wg_block = idx.group;
-+    const index_int t_block =
-+        __builtin_amdgcn_workgroup_id_y() + 65535u * __builtin_amdgcn_workgroup_id_z();
++    const index_int wg_z       = __builtin_amdgcn_workgroup_id_z();
++    const index_int t_block    = __builtin_amdgcn_workgroup_id_y() +
++                              (wg_z == 0 ? index_int{0} : wg_z * index_int(gridDim.y));
 +#else
      const auto k_wg_blocks = (out_c + bk_wg - 1) / bk_wg;
      const auto k_wg_block  = idx.group % k_wg_blocks;
@@ -31,8 +33,15 @@ diff --git a/src/targets/gpu/kernels/include/migraphx/kernels/winograd_conv.hpp 
 +#endif
      const auto k_base      = k_wg_block * bk_wg;
      const auto t_base      = t_block * bt;
++#if MIGRAPHX_WINOGRAD_GRID_2D
++    // The z continuation rounds the grid up: surplus work groups have no tiles.
++    if(t_base >= nt_total)
++        return;
++#endif
  
-@@ -569,6 +583,12 @@ __device__ void winograd_conv_f23_wmma(F f, Output output, Input x, Weights u, I
+     const auto lane    = idx.local % 32;
+     const auto wave_id = idx.local / 32;
+@@ -569,6 +590,12 @@ __device__ void winograd_conv_f23_wmma(F f, Output output, Input x, Weights u, I
      const array<bool, 4> hi = {v_hok0, v_hok1, v_hok2, v_hok3};
      const array<bool, 4> wj = {v_wok0, v_wok1, v_wok2, v_wok3};
  
@@ -45,7 +54,7 @@ diff --git a/src/targets/gpu/kernels/include/migraphx/kernels/winograd_conv.hpp 
      for(index_int cb = cb_start; cb < cb_end; ++cb)
      {
          const index_int c_base = cb * CB;
-@@ -645,11 +665,13 @@ __device__ void winograd_conv_f23_wmma(F f, Output output, Input x, Weights u, I
+@@ -645,11 +672,13 @@ __device__ void winograd_conv_f23_wmma(F f, Output output, Input x, Weights u, I
                  {
                      repeat_c<4>([&](auto i) {
                          const int32_t row_off = hi[i] ? off + static_cast<int>(i) * sh_b : oob_byte;

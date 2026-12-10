@@ -62,7 +62,7 @@ shape. Each shape-class instance comes in two variants: with the template's
 `C16` parameter for C a multiple of 16 (87% of the work), which also drops
 the channel test of the input load, and without it for any other C (such as
 216 or 24); `8,1,1,1,0` has only the `C16` variant, other C runs its general
-instance. `4,3,1,0,1` has no shape-class instance (it spills more with one).
+instance.
 
 Patch 0004 removes two costs of runtime shapes that the per-shape build does
 not have: the kernel library launches a 2-D grid (K blocks, tile groups), so
@@ -71,7 +71,10 @@ the work-group ids replace a division by the K block count
 as two AND masks over each 4-half row load instead of a select per half. The
 loaded values are the same (+0 for a column outside W). This removes about
 150 of the 830 instructions of the channel loop of `4,1,1,1,0` and every
-register spill of `4,1,1,1,0` and `8,1,1,1,0` (gfx1151).
+register spill of `4,1,1,1,0` and `8,1,1,1,0` (gfx1151). Tile groups past
+65535 continue in z (`t_block = y + grid_y * z`); the work groups the z
+rounding adds return at once. `HIPDNN_EP_WINOGRAD_GRID_MAX_Y` (tests only)
+lowers the y limit so that a small shape exercises the z continuation.
 
 The hot shapes of an arch's table can also get instances compiled for exactly
 that shape (see "Shape-specialized instances"). The template's gfx11 WMMA path was keyed on
@@ -221,16 +224,17 @@ specialized instances against the runtime-shape ones.
 ## Configuration
 
 The compiled runtime-shape configurations (waves, out_blocks, channel_split,
-fold_at_end, full_transform) are `4,1,1,1,0`, `4,3,1,0,1`, `8,1,1,0,1` and
-`8,1,1,1,0`: the template's fp16 configurations that win when timed per
-shape, without the two that split the channel sum across waves (1.3-2.2x
-slower than the best configuration on every shape timed) and `2,1,1,1,0`
-(never the best). `chooseWinogradConfig` picks by shape: four waves with
-fold-at-end and the `T` store by default, and eight waves when N * C * K is
-very large, with the filter store chosen by MIGraphX's bound (the raw filter
-unless min(C, K) * min(H, W) is large and C * K is not). The rule never picks
-`4,3,1,0,1` (never the fastest where timed); only a forced configuration
-runs it. A table row's `CFG` (or `SPEC`) overrides the rule's choice.
+fold_at_end, full_transform) are `4,1,1,1,0`, `8,1,1,0,1` and `8,1,1,1,0`:
+the template's fp16 configurations that win when timed per shape, without
+the two that split the channel sum across waves (1.3-2.2x slower than the
+best configuration on every shape timed), `2,1,1,1,0` (never the best) and
+`4,3,1,0,1` (never the fastest where timed, and it spills). `chooseWinogradConfig`
+picks by shape: four waves with fold-at-end and the `T` store by default,
+and `8,1,1,1,0` when N * C * K is 1.5M or more (at 1.64M it is 3.6% faster
+in a model). The rule never picks the raw filter store `8,1,1,0,1`: it lost
+to `8,1,1,1,0` by 9-10% on every timed shape of that range; the tuner still
+times it. `WinogradRuleUnit` (test/unit/test_winograd_rule.cpp) pins the
+rule's picks. A table row's `CFG` (or `SPEC`) overrides the rule's choice.
 
 When rocMLIR autotuning is on (the default; `HIP_ROCMLIR_SKIP_BENCHMARKING`
 turns it off) the convs that no table row covers are timed at compile time:

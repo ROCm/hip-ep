@@ -32,6 +32,8 @@
 #include <hip/hip_runtime.h>
 #include <hip/math_functions.h>
 
+#include <cstdlib>
+
 #include "winograd_conv.h"
 
 #ifndef MIGRAPHX_NLOCAL
@@ -216,9 +218,19 @@ MIGRAPHX_GLOBAL void hip_winograd_f23_conv_spec_kernel(
 
 } // namespace migraphx
 
+// The largest y of the launch grid: 65535 (the hardware limit), or for tests
+// HIPDNN_EP_WINOGRAD_GRID_MAX_Y in [1, 65535], so that a small shape
+// continues in z. Read at each launch (not cached): a test sets it per session.
+static inline uint64_t hip_winograd_grid_max_y() {
+  const char *env = std::getenv("HIPDNN_EP_WINOGRAD_GRID_MAX_Y");
+  const long v = env ? std::strtol(env, nullptr, 10) : 0;
+  return v >= 1 && v <= 65535 ? static_cast<uint64_t>(v) : uint64_t{65535};
+}
+
 // The launch grid of a configuration (MIGRAPHX_WINOGRAD_GRID_2D): x = K
 // blocks of 16 * KW output channels, y = groups of 16 * NW / SK output tiles,
-// continued in z past 65535 groups. False when it is empty or too large.
+// continued in z past hip_winograd_grid_max_y() groups (the kernel takes
+// t_block = y + grid_y * z). False when it is empty or too large.
 template <unsigned NW, unsigned KW, unsigned SK>
 static bool hip_winograd_grid(const HipWinogradArgs &a, dim3 &grid) {
   const uint64_t groupTiles = 16 * (NW / SK);
@@ -226,12 +238,14 @@ static bool hip_winograd_grid(const HipWinogradArgs &a, dim3 &grid) {
                          ((a.w + 1) / 2);
   const uint64_t kBlocks = (a.k + 16 * KW - 1) / (16 * KW);
   const uint64_t tBlocks = (tiles + groupTiles - 1) / groupTiles;
-  constexpr uint64_t kMaxY = 65535;
-  if (kBlocks == 0 || tBlocks == 0 || kBlocks * tBlocks > 0x7fffffffu)
+  const uint64_t kMaxY = hip_winograd_grid_max_y();
+  const uint64_t zBlocks = (tBlocks + kMaxY - 1) / kMaxY;
+  if (kBlocks == 0 || tBlocks == 0 || kBlocks * tBlocks > 0x7fffffffu ||
+      zBlocks > 65535)
     return false;
   grid = dim3(static_cast<unsigned>(kBlocks),
               static_cast<unsigned>(tBlocks < kMaxY ? tBlocks : kMaxY),
-              static_cast<unsigned>((tBlocks + kMaxY - 1) / kMaxY));
+              static_cast<unsigned>(zBlocks));
   return true;
 }
 

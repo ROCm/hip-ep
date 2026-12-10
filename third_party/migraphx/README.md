@@ -17,8 +17,10 @@ The files are byte-identical to upstream except for four local patches in
 
 - `MIGRAPHX_WINOGRAD_GRID_2D` (default 0, the upstream 1-D grid): 1 takes the
   K block from the x work-group id and the tile group from y (continued in z
-  past 65535: y + 65535 * z), so the kernel does not divide its work-group id
-  by the K block count. The caller launches the matching grid.
+  past the grid's y size, at most 65535: y + grid_y * z), so the kernel does
+  not divide its work-group id by the K block count. Work groups past the
+  last tile group (the z rounding) return at once. The caller launches the
+  matching grid.
 - The NCHW stride-1 input path loads each 4-half row as before and applies
   the W bounds with two 32-bit AND masks (computed once per lane) instead of
   a select per half. Same values (+0 for a column outside W); with runtime

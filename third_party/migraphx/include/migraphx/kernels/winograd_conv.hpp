@@ -317,8 +317,9 @@ __device__ inline void winograd_input_transform_f23_vec(const array<T, 16>& d, a
 
 // Launch grid. 0 (upstream): a 1-D grid of k_wg_blocks * t_blocks work groups,
 // the K block fastest. 1: a 2-D grid (k_wg_blocks, t_blocks), so the work-group
-// ids replace a division by k_wg_blocks; t_blocks above 65535 continue in z
-// (t_block = y + 65535 * z; work groups past the last t_block have no tiles).
+// ids replace a division by k_wg_blocks; t_blocks past the grid's y size
+// (at most 65535) continue in z (t_block = y + grid_y * z). Work groups past
+// the last t_block return at once.
 #ifndef MIGRAPHX_WINOGRAD_GRID_2D
 #define MIGRAPHX_WINOGRAD_GRID_2D 0
 #endif
@@ -412,8 +413,9 @@ __device__ void winograd_conv_f23_wmma(F f, Output output, Input x, Weights u, I
     // V-transform cost once per (t_block, c_block) instead of KW times.
 #if MIGRAPHX_WINOGRAD_GRID_2D
     const index_int k_wg_block = idx.group;
-    const index_int t_block =
-        __builtin_amdgcn_workgroup_id_y() + 65535u * __builtin_amdgcn_workgroup_id_z();
+    const index_int wg_z       = __builtin_amdgcn_workgroup_id_z();
+    const index_int t_block    = __builtin_amdgcn_workgroup_id_y() +
+                              (wg_z == 0 ? index_int{0} : wg_z * index_int(gridDim.y));
 #else
     const auto k_wg_blocks = (out_c + bk_wg - 1) / bk_wg;
     const auto k_wg_block  = idx.group % k_wg_blocks;
@@ -421,6 +423,11 @@ __device__ void winograd_conv_f23_wmma(F f, Output output, Input x, Weights u, I
 #endif
     const auto k_base      = k_wg_block * bk_wg;
     const auto t_base      = t_block * bt;
+#if MIGRAPHX_WINOGRAD_GRID_2D
+    // The z continuation rounds the grid up: surplus work groups have no tiles.
+    if(t_base >= nt_total)
+        return;
+#endif
 
     const auto lane    = idx.local % 32;
     const auto wave_id = idx.local / 32;

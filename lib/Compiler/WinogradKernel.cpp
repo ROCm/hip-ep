@@ -43,22 +43,19 @@ WinogradConfig chooseWinogradConfig(int64_t n, int64_t c, int64_t h, int64_t w,
   // (tuning off). From per-shape timings of the compiled instances on gfx1151
   // over the shapes that the gate admits: four waves with fold-at-end and the
   // T store win on nearly every shape, including small C over a large image.
-  // Eight waves win only when the work per output tile times the tile count
-  // is very large (N * C * K about 3M and up, beyond 1.6M four waves still
-  // win); their filter store follows MIGraphX's bound (the raw filter unless
-  // min(C, K) * min(H, W) is large and C * K is not). Three output blocks
-  // (4,3,1,0,1) are never the best and spill most, so the rule does not pick
-  // them. Every configuration returned here must be one of the instances
-  // compiled in lib/Runtime/Kernels/hip/winograd/winograd_conv_nw<waves>.hip.
+  // Eight waves with fold-at-end win when the work per output tile times the
+  // tile count is large (N * C * K about 1.5M and up: at 1.64M they win by
+  // 3.6 % in a model). The raw filter store (8,1,1,0,1) lost to fold-at-end
+  // on every timed shape of that range, so the rule does not pick it (the
+  // tuner still times it). Every configuration returned here must be one of
+  // the instances compiled in
+  // lib/Runtime/Kernels/hip/winograd/winograd_conv_nw<waves>.hip.
+  (void)h;
+  (void)w;
   WinogradConfig config;
-  constexpr int64_t kEightWaveWork = 2300000;
-  if (n * c * k >= kEightWaveWork) {
-    const bool rawFilter =
-        k > 16 && (c * k >= 700000 || std::min(c, k) * std::min(h, w) < 17000);
+  constexpr int64_t kEightWaveWork = 1500000;
+  if (n * c * k >= kEightWaveWork)
     config.waves = 8;
-    config.foldAtEnd = !rawFilter;
-    config.fullTransform = rawFilter;
-  }
   return config;
 }
 

@@ -292,15 +292,14 @@ class TestConvWinogradPooledInput:
 # (lib/Runtime/Kernels/hip/winograd/winograd_conv_nw<waves>.hip), forced with
 # HIPDNN_EP_WINOGRAD_CONFIG: "waves,out_blocks,channel_split,fold_at_end,
 # full_transform".
-_INSTANCES = ["4,1,1,1,0", "4,3,1,0,1", "8,1,1,0,1", "8,1,1,1,0"]
+_INSTANCES = ["4,1,1,1,0", "8,1,1,0,1", "8,1,1,1,0"]
 # The configurations that also have a shape-class instance.
 _CLASS_INSTANCES = ["4,1,1,1,0", "8,1,1,0,1", "8,1,1,1,0"]
 
 
 class TestConvWinogradInstances:
-    # Odd sizes and C, K that are not multiples of 16 (or of 48, the 3-block
-    # output group) reach every edge path of each instance; the pooled input
-    # also exercises the guard bytes.
+    # Odd sizes and C, K that are not multiples of 16 reach every edge path of
+    # each instance; the pooled input also exercises the guard bytes.
     @pytest.mark.parametrize("config", _INSTANCES)
     @pytest.mark.parametrize(
         "n,in_c,out_c,h,w,pre",
@@ -456,7 +455,7 @@ class TestConvWinogradSpecialized:
         ), "specialized and runtime-shape instances differ"
 
 
-def _make_class_model(c, k, h, w, activation, seed=13):
+def _make_class_model(c, k, h, w, activation, seed=13, n=1):
     """Relu -> fp16 Conv 3x3 + bias (+ activation): a pooled input and a shape
     in the class of the shape-class instances when K is a multiple of 16 and
     H, W even."""
@@ -479,8 +478,8 @@ def _make_class_model(c, k, h, w, activation, seed=13):
         nodes.append(helper.make_node("Relu", ["c"], ["y"]))
     return make_model_from_nodes(
         nodes,
-        [helper.make_tensor_value_info("x", TensorProto.FLOAT16, [1, c, h, w])],
-        [helper.make_tensor_value_info("y", TensorProto.FLOAT16, [1, k, h, w])],
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT16, [n, c, h, w])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT16, [n, k, h, w])],
         initializers=[
             numpy_helper.from_array(
                 rng.uniform(-scale, scale, [k, c, 3, 3]).astype(np.float16), "w"
@@ -490,6 +489,32 @@ def _make_class_model(c, k, h, w, activation, seed=13):
             ),
         ],
     )
+
+
+def _run_class_vs_general(model_runner, monkeypatch, tmp_path, config, model, x):
+    """Run `model` with the shape-class instance of `config`, then with the
+    general one (HIPDNN_EP_WINOGRAD_CLASS=0); check both against the CPU EP
+    and against each other, bit for bit."""
+    n, _, h, w = x.shape
+    monkeypatch.setenv("HIPDNN_EP_WINOGRAD_CONFIG", config)
+    attrs = {}
+    cls_out, expected, _ = _run_expecting_one_winograd(
+        model_runner, monkeypatch, tmp_path, model, x, attrs
+    )
+    assert attrs.get("shape_class") == "true", attrs
+    compare_outputs(cls_out, expected, atol=2e-2, rtol=2e-2, cos_threshold=0.999)
+    _check_corner_tiles(cls_out[0], expected[0], n, h, w)
+    monkeypatch.setenv("HIPDNN_EP_WINOGRAD_CLASS", "0")
+    attrs = {}
+    gen_out, _, _ = _run_expecting_one_winograd(
+        model_runner, monkeypatch, tmp_path, model, x, attrs
+    )
+    monkeypatch.delenv("HIPDNN_EP_WINOGRAD_CLASS")
+    assert attrs.get("shape_class", "false") == "false", attrs
+    assert np.array_equal(
+        np.asarray(cls_out[0]).view(np.uint16),
+        np.asarray(gen_out[0]).view(np.uint16),
+    ), "shape-class and general instances differ"
 
 
 class TestConvWinogradShapeClass:
@@ -504,28 +529,66 @@ class TestConvWinogradShapeClass:
     def test_class_instance(
         self, model_runner, monkeypatch, tmp_path, config, activation, c
     ):
+        if config == "8,1,1,1,0" and c % 16:
+            pytest.skip("8,1,1,1,0 has no shape-class instance for C % 16 != 0")
         k, h, w = 48, 20, 24
         model = _make_class_model(c, k, h, w, activation)
         x = np.random.default_rng(97).uniform(-1.0, 1.0, [1, c, h, w])
+        _run_class_vs_general(
+            model_runner, monkeypatch, tmp_path, config, model, x.astype(np.float16)
+        )
+
+    # A batch of two (tile groups that span images) and K = 16 (a single K
+    # block), with C a multiple of 16 and not.
+    @pytest.mark.parametrize("config", _CLASS_INSTANCES)
+    @pytest.mark.parametrize(
+        "n,c,k", [(2, 32, 48), (2, 24, 32), (1, 32, 16), (3, 24, 16)]
+    )
+    def test_class_instance_batch_and_k16(
+        self, model_runner, monkeypatch, tmp_path, config, n, c, k
+    ):
+        if config == "8,1,1,1,0" and c % 16:
+            pytest.skip("8,1,1,1,0 has no shape-class instance for C % 16 != 0")
+        h, w = 18, 22
+        model = _make_class_model(c, k, h, w, "leaky_relu", n=n)
+        x = np.random.default_rng(131).uniform(-1.0, 1.0, [n, c, h, w])
+        _run_class_vs_general(
+            model_runner, monkeypatch, tmp_path, config, model, x.astype(np.float16)
+        )
+
+
+class TestConvWinogradGridZ:
+    """Tile groups past the grid's y limit continue in z. With the limit
+    lowered to 3 (HIPDNN_EP_WINOGRAD_GRID_MAX_Y, tests only) a small shape
+    takes several z slices, and the z rounding adds surplus work groups that
+    have no tiles. The output must equal the default launch bit for bit."""
+
+    @pytest.mark.parametrize("config", _INSTANCES)
+    @pytest.mark.parametrize("cls", ["1", "0"])
+    def test_grid_z_continuation(
+        self, model_runner, monkeypatch, tmp_path, config, cls
+    ):
+        # 2 x 20 x 22 = 880 tiles: 14 groups of 64 tiles (4 waves) as 3 x 5,
+        # 7 groups of 128 (8 waves) as 3 x 3.
+        n, c, k, h, w = 2, 32, 48, 40, 44
+        model = _make_class_model(c, k, h, w, "leaky_relu", n=n)
+        x = np.random.default_rng(211).uniform(-1.0, 1.0, [n, c, h, w])
         x = x.astype(np.float16)
         monkeypatch.setenv("HIPDNN_EP_WINOGRAD_CONFIG", config)
-        attrs = {}
-        cls_out, expected, _ = _run_expecting_one_winograd(
-            model_runner, monkeypatch, tmp_path, model, x, attrs
+        monkeypatch.setenv("HIPDNN_EP_WINOGRAD_CLASS", cls)
+        ref_out, expected, _ = _run_expecting_one_winograd(
+            model_runner, monkeypatch, tmp_path, model, x
         )
-        assert attrs.get("shape_class") == "true", attrs
-        compare_outputs(cls_out, expected, atol=2e-2, rtol=2e-2, cos_threshold=0.999)
-        _check_corner_tiles(cls_out[0], expected[0], 1, h, w)
-        monkeypatch.setenv("HIPDNN_EP_WINOGRAD_CLASS", "0")
-        attrs = {}
-        gen_out, _, _ = _run_expecting_one_winograd(
-            model_runner, monkeypatch, tmp_path, model, x, attrs
+        monkeypatch.setenv("HIPDNN_EP_WINOGRAD_GRID_MAX_Y", "3")
+        z_out, _, _ = _run_expecting_one_winograd(
+            model_runner, monkeypatch, tmp_path, model, x
         )
-        assert attrs.get("shape_class", "false") == "false", attrs
+        compare_outputs(z_out, expected, atol=2e-2, rtol=2e-2, cos_threshold=0.999)
+        _check_corner_tiles(z_out[0], expected[0], n, h, w)
         assert np.array_equal(
-            np.asarray(cls_out[0]).view(np.uint16),
-            np.asarray(gen_out[0]).view(np.uint16),
-        ), "shape-class and general instances differ"
+            np.asarray(z_out[0]).view(np.uint16),
+            np.asarray(ref_out[0]).view(np.uint16),
+        ), "the z-continued grid differs from the default launch"
 
 
 def _config_text(config):
