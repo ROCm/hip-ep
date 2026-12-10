@@ -25,7 +25,6 @@ import os
 import sys
 import lit.formats
 import lit.llvm
-import lit.util
 
 # ruff: noqa: F821  (config/lit_config injected by lit framework)
 
@@ -109,10 +108,3 @@ if getattr(config, "hip_ggml", False):
     llvm_config.add_tool_substitutions(
         ["ggml-analyses"], hip_tools_dirs + [config.llvm_tools_dir]
     )
-    # The LLVM packages CI builds (.github/llvm/build*.sh) do not install
-    # llvm-dis, so the tests that disassemble the compiled code require the
-    # `llvm-dis` feature rather than fail on a missing tool.
-    _ggml_tool_dirs = hip_tools_dirs + [config.llvm_tools_dir]
-    if lit.util.which("llvm-dis", os.pathsep.join(_ggml_tool_dirs)):
-        config.available_features.add("llvm-dis")
-        llvm_config.add_tool_substitutions(["llvm-dis"], _ggml_tool_dirs)
