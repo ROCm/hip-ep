@@ -35,11 +35,10 @@ env:
   # external/llvm-project is not built.
   ONNXRUNTIME_VERSION: "1.31.0"
   ONNXRUNTIME_PR_PATCHES: ""
-  OGA_VERSION: "0.19.0"
-  # Space-separated microsoft/onnxruntime-genai PR numbers fetched from
-  # pull/<n>.diff and applied on top of v<OGA_VERSION>. Part of the OGA cache
-  # key. Remove a PR once it lands in the pinned OGA release.
-  OGA_PR_PATCHES: "2875"
+  OGA_COMMIT: "fb3e24e5f4188cc2cf3a42d54537f0a8c7416c71"
+  # This base already pins onnxruntime-extensions past the fix from PR #2875.
+  OGA_PR_PATCHES: "amd-genmingz/onnxruntime-genai#1"
+  OGA_CACHE_NAMESPACE: "dflash"
   ACTIONS_ALLOW_USE_UNSECURE_NODE_VERSION: "true"
   AMDGPU_EP_REF: "f3dccce2a142567da050da1032617fb39db4086a"
   # Space-separated onnxruntime/onnxruntime-ep-amdgpu PR numbers applied on top
@@ -526,10 +525,22 @@ jobs:
       cache_key: ${{ steps.key.outputs.value }}
 
     steps:
-      - name: Compute cache key
+      - name: Checkout OGA PR helper
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          path: oga-patch-inputs
+          sparse-checkout: .github/oga
+          fetch-depth: 1
+          persist-credentials: false
+          show-progress: false
+
+      - name: Prepare PR diffs and compute cache key
         id: key
         shell: bash
-        run: echo "value=windows-oga-${{ env.OGA_VERSION }}-pr${{ env.OGA_PR_PATCHES }}-ort${{ env.ONNXRUNTIME_VERSION }}-ortpr${{ env.ONNXRUNTIME_PR_PATCHES }}" >> "$GITHUB_OUTPUT"
+        working-directory: oga-patch-inputs
+        env:
+          ORT_CACHE_KEY: ${{ needs.ort.outputs.cache_key }}
+        run: bash .github/oga/patches.sh prepare
 
       # Same as amdgpu: materialize a cache hit so the upload below always
       # publishes this run's copy. A later eviction must not strand the build.
@@ -597,7 +608,7 @@ jobs:
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           repository: microsoft/onnxruntime-genai
-          ref: v${{ env.OGA_VERSION }}
+          ref: ${{ env.OGA_COMMIT }}
           path: source-oga
           submodules: true
           # Full history: `git apply --3way` below resolves each hunk against the
@@ -605,44 +616,13 @@ jobs:
           fetch-depth: 0
           show-progress: false
 
-      - name: Apply OGA PR patches
+      - name: Apply OGA PR diffs
         if: steps.cache-oga.outputs.cache-hit != 'true'
-        shell: pwsh
-        working-directory: ${{ github.workspace }}\source-oga
+        shell: bash
+        working-directory: source-oga
         env:
-          OGA_PRS: ${{ env.OGA_PR_PATCHES }}
-        run: |
-          $prs = $env:OGA_PRS.Trim()
-          if (-not $prs) {
-            Write-Host "OGA_PR_PATCHES is empty; nothing to apply"
-            exit 0
-          }
-          # pull/<n>.diff is the PR's net diff against its merge base. Replaying
-          # pull/<n>.patch with `git am` drops the conflict resolution of any
-          # "merge main" commit in the PR.
-          # --3way is required, not an optimization: a PR branched off main
-          # carries context lines that main has since edited but the pinned tag
-          # has not, and a plain apply rejects those hunks. The merge keeps the
-          # tag's version of every line the PR did not touch, so unrelated main
-          # commits stay out; a hunk needing code absent from the tag conflicts
-          # and fails the step. Tests are excluded because OGA does not build
-          # them and their fixtures do conflict; OGA's own CI workflows are
-          # excluded because the build does not use them and some no longer
-          # exist at the pinned tag. Markdown is excluded because the build
-          # does not read it and doc edits across the listed PRs conflict.
-          foreach ($pr in $prs -split '\s+') {
-            if (-not $pr) { continue }
-            $url = "https://github.com/microsoft/onnxruntime-genai/pull/$pr.diff"
-            $tmp = Join-Path $env:RUNNER_TEMP "oga-pr-$pr.diff"
-            Write-Host "Fetching $url"
-            # github.com throttles raw .diff fetches with HTTP 429.
-            Invoke-WebRequest -Uri $url -OutFile $tmp -UseBasicParsing -MaximumRetryCount 6 -RetryIntervalSec 10
-            Write-Host "Applying PR #$pr"
-            git apply --whitespace=nowarn --3way --exclude='test/*' --exclude='.github/*' --exclude='*.md' $tmp
-            if ($LASTEXITCODE -ne 0) {
-              throw "PR #$pr failed to apply (exit $LASTEXITCODE)"
-            }
-          }
+          OGA_PATCH_DIR: ${{ steps.key.outputs.dir }}
+        run: bash ../oga-patch-inputs/.github/oga/patches.sh apply "$OGA_PATCH_DIR"
 
       - name: Prepare ORT_HOME for OGA
         if: steps.cache-oga.outputs.cache-hit != 'true'
@@ -729,7 +709,13 @@ jobs:
             "${{ runner.workspace }}/oga-artifacts/"
 
       - name: Save oga-artifacts
-        if: steps.cache-oga.outputs.cache-hit != 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        if: >-
+          steps.cache-oga.outputs.cache-hit != 'true' &&
+          ((github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+           (env.OGA_CACHE_NAMESPACE == 'dflash' &&
+            (github.ref == 'refs/heads/feat/dflash' ||
+             (github.event_name == 'pull_request' && github.head_ref == 'feat/dflash' &&
+              github.event.pull_request.head.repo.full_name == github.repository))))
         continue-on-error: true
         uses: actions/cache/save@9255dc7a253b0ccc959486e2bca901246202afeb # v5.0.1
         with:

@@ -41,8 +41,6 @@ jobs:
       SCCACHE_CACHE_SIZE: "1G"
       ONNXRUNTIME_VERSION: "1.31.0"
       ONNXRUNTIME_PR_PATCHES: ""
-      OGA_VERSION: "0.19.0"
-      OGA_PR_PATCHES: "2875"
       AMDGPU_EP_REF: "f3dccce2a142567da050da1032617fb39db4086a"
       AMDGPU_PR_PATCHES: ""
 
@@ -61,6 +59,8 @@ jobs:
         if: ${{ !contains(steps.*.outcome, 'failure') }}
         continue-on-error: true
         shell: bash
+        env:
+          OGA_KEY: ${{ inputs.oga_cache_key }}
         run: |
           set -euo pipefail
           DEPS_HASH=$(git rev-parse --short=12 HEAD:cmake/deps.txt)
@@ -70,7 +70,6 @@ jobs:
           # Keys from this run's prebuild. Recompute only if an output is empty.
           ORT_KEY="${{ inputs.ort_cache_key }}"
           AMD_KEY="${{ inputs.amdgpu_cache_key }}"
-          OGA_KEY="${{ inputs.oga_cache_key }}"
           if [ -z "$ORT_KEY" ]; then
             ORT_KEY="dep-ort-${{ env.ONNXRUNTIME_VERSION }}-ortpr-${{ env.ONNXRUNTIME_PR_PATCHES }}"
           fi
@@ -78,7 +77,8 @@ jobs:
             AMD_KEY="windows-amdgpu-${EP_REF:0:7}-amdpr${AMDPR_KEY}-deps${DEPS_HASH}-ort${{ env.ONNXRUNTIME_VERSION }}-ortpr${{ env.ONNXRUNTIME_PR_PATCHES }}"
           fi
           if [ -z "$OGA_KEY" ]; then
-            OGA_KEY="windows-oga-${{ env.OGA_VERSION }}-pr${{ env.OGA_PR_PATCHES }}-ort${{ env.ONNXRUNTIME_VERSION }}-ortpr${{ env.ONNXRUNTIME_PR_PATCHES }}"
+            echo "Missing OGA cache key from Windows Deps." >&2
+            exit 1
           fi
           echo "ort=$ORT_KEY" >> "$GITHUB_OUTPUT"
           echo "amdgpu=$AMD_KEY" >> "$GITHUB_OUTPUT"

@@ -13,3 +13,5 @@
 # Cursor agent skills/scripts: LF in repo so Linux pre-commit (licenseheaders)
 # does not rewrite line endings on every CI run.
 .cursor/** text eol=lf working-tree-encoding=UTF-8
+
+.github/oga/*.sh text eol=lf

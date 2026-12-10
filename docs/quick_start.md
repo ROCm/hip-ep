@@ -265,10 +265,16 @@ for pr in 2875; do
 done
 ```
 
-> **Note**: the upstream tag + PR list are pinned in CI via `OGA_VERSION` and
-> `OGA_PR_PATCHES` in
-> [`.github/workflows/windows-deps.yml`](../.github/workflows/windows-deps.yml);
-> match those for byte-for-byte reproducibility.
+Windows CI checks out `OGA_COMMIT` (a full SHA in `microsoft/onnxruntime-genai`)
+and applies the PR diffs listed in `OGA_PR_PATCHES` from
+[`.github/workflows/windows-deps.yml`](../.github/workflows/windows-deps.yml).
+For example, `OGA_PR_PATCHES: "2875 owner/repo#123"` applies upstream PR 2875
+followed by PR 123 from `owner/repo`. PRs must be publicly accessible and
+their diffs must apply to the OGA source tree. Remove a PR from the list once
+its changes are in the pinned commit. The OGA cache key includes the commit,
+the ordered PR diff contents, and the ORT dependency key.
+`OGA_CACHE_NAMESPACE` can prefix that key to isolate an experimental build
+without losing cache invalidation when one of those inputs changes.
 
 #### 3c. Build OGA
 
