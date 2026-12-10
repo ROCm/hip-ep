@@ -13,6 +13,7 @@
 #include "hip_custom_kernels.h"
 #include "runtime_types.h"
 
+#include <algorithm>
 #include <cassert>
 #include <cmath>
 #include <cstdio>
@@ -798,12 +799,19 @@ static int multi_head_attention_impl(
 
   // ---- Step 5: Optional causal mask (fp32) ------------------------------
   // S has logical shape [B*N, Sq, Skv]; head_stride = Sq*Skv.
+  // The kernel puts one head per grid.y block, and grid.y is capped at 65535,
+  // so launch it over groups of at most that many heads.
   if (unidirectional == 1) {
     OP_ROCTX_MARK("hip_ep.op.multi_head_attention.attn.mask");
-    HIP_CHECK(hip_gqa_causal_mask_f32(
-        stream, d_S_f32, static_cast<int>(B * N), static_cast<int>(Skv),
-        static_cast<int>(Sq), static_cast<int>(Sq * Skv),
-        /*past_len=*/0, /*local_window_size=*/0));
+    constexpr int64_t kMaxMaskHeads = 65535;
+    for (int64_t h0 = 0; h0 < B * N; h0 += kMaxMaskHeads) {
+      const int64_t heads = std::min(kMaxMaskHeads, B * N - h0);
+      HIP_CHECK(hip_gqa_causal_mask_f32(
+          stream, static_cast<float *>(d_S_f32) + h0 * Sq * Skv,
+          static_cast<int>(heads), static_cast<int>(Skv), static_cast<int>(Sq),
+          static_cast<int>(Sq * Skv),
+          /*past_len=*/0, /*local_window_size=*/0));
+    }
   }
   if (key_padding_mask) {
     OP_ROCTX_MARK("hip_ep.op.multi_head_attention.attn.padding_mask");

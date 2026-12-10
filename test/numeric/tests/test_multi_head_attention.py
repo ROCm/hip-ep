@@ -451,9 +451,18 @@ class TestMultiHeadAttentionBiasAndMask:
         actual, expected = model_runner.run_sample(model, [q, k, v, mask])
         compare_outputs(actual, expected, atol=1e-2, rtol=1e-2, cos_threshold=0.999)
 
-    def test_key_padding_mask_many_heads(self, model_runner):
-        """B * N above the 65535 grid.y limit: the mask kernel strides over heads."""
-        batch, seq_q, seq_kv, num_heads, head_dim = 520, 1, 4, 128, 16
+    @pytest.mark.parametrize(
+        "seq_q,seq_kv,unidirectional",
+        [
+            (1, 4, 0),  # padding mask only
+            (4, 4, 1),  # causal mask plus padding mask
+        ],
+    )
+    def test_key_padding_mask_many_heads(
+        self, model_runner, seq_q, seq_kv, unidirectional
+    ):
+        """B * N above the 65535 grid.y limit: both mask launches cover every head."""
+        batch, num_heads, head_dim = 520, 128, 16
         mask = _mask_input("2d", batch, seq_q, seq_kv)
         model = _make_mha_model(
             batch,
@@ -461,6 +470,7 @@ class TestMultiHeadAttentionBiasAndMask:
             seq_kv,
             num_heads,
             head_dim,
+            unidirectional=unidirectional,
             mask_shape=list(mask.shape),
         )
         q, k, v = _qkv_inputs(batch, seq_q, seq_kv, num_heads, head_dim)
