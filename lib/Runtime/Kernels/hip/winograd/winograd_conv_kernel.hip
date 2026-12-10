@@ -23,17 +23,28 @@
 namespace {
 
 int launchRuntimeShape(const HipWinogradArgs &a, int waves, int outBlocks,
-                       int channelSplit, bool fe, bool ft) {
+                       int channelSplit, bool fe, bool ft, bool cls) {
   switch (waves) {
-  case 2:
-    return hip_winograd_launch_nw2(a, outBlocks, channelSplit, fe, ft);
   case 4:
-    return hip_winograd_launch_nw4(a, outBlocks, channelSplit, fe, ft);
+    return hip_winograd_launch_nw4(a, outBlocks, channelSplit, fe, ft, cls);
   case 8:
-    return hip_winograd_launch_nw8(a, outBlocks, channelSplit, fe, ft);
+    return hip_winograd_launch_nw8(a, outBlocks, channelSplit, fe, ft, cls);
   default:
     return -2;
   }
+}
+
+// The shape-class instance of the configuration when the shape is in its
+// class and the library has one, else the general instance.
+int launchConfig(const HipWinogradArgs &a, int waves, int outBlocks,
+                 int channelSplit, bool fe, bool ft, bool allowClass) {
+  if (allowClass && hip_winograd_shape_class(a, outBlocks)) {
+    int status =
+        launchRuntimeShape(a, waves, outBlocks, channelSplit, fe, ft, true);
+    if (status != -2)
+      return status;
+  }
+  return launchRuntimeShape(a, waves, outBlocks, channelSplit, fe, ft, false);
 }
 
 } // namespace
@@ -45,7 +56,7 @@ extern "C" int hip_winograd_f23_conv_f16(void *stream, const void *x,
                                          int waves, int out_blocks,
                                          int channel_split, int fold_at_end,
                                          int full_transform, int act,
-                                         float alpha, int specialized) {
+                                         float alpha, int variants) {
   if (!x || !store || !y || N <= 0 || C <= 0 || H <= 0 || W <= 0 || K <= 0)
     return -1;
   // The kernel indexes with 32-bit unsigned offsets.
@@ -66,7 +77,9 @@ extern "C" int hip_winograd_f23_conv_f16(void *stream, const void *x,
   a.alpha = alpha;
   a.act = act ? 1 : 0;
   const bool fe = fold_at_end != 0, ft = full_transform != 0;
-  if (specialized) {
+  const bool specialized = (variants & 1) != 0;
+  const bool allowClass = (variants & 2) != 0;
+  if (specialized && bias) {
     int count = 0;
     const HipWinogradSpec *specs = hip_winograd_specs(&count);
     for (int i = 0; i < count; ++i) {
@@ -78,13 +91,14 @@ extern "C" int hip_winograd_f23_conv_f16(void *stream, const void *x,
         return s.launch(a);
     }
   }
-  int status = launchRuntimeShape(a, waves, out_blocks, channel_split, fe, ft);
+  int status =
+      launchConfig(a, waves, out_blocks, channel_split, fe, ft, allowClass);
   // A specialized configuration need not have a runtime-shape instance
-  // (channel-split ones do not): fall back to the default instance that reads
-  // the same filter store, so an artifact compiled against another kernel
-  // library (or slice) still runs.
+  // (channel-split ones do not): fall back to a runtime-shape instance that
+  // reads the same filter store (8,1,1,0,1 or 4,1,1,1,0), so an artifact
+  // compiled against another kernel library (or slice) still runs.
   if (status == -2 && specialized)
-    status = ft ? launchRuntimeShape(a, 4, 3, 1, false, true)
-                : launchRuntimeShape(a, 4, 1, 1, true, false);
+    status = ft ? launchConfig(a, 8, 1, 1, false, true, allowClass)
+                : launchConfig(a, 4, 1, 1, true, false, allowClass);
   return status;
 }

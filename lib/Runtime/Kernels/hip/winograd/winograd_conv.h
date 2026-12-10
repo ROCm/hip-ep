@@ -26,18 +26,24 @@ struct HipWinogradArgs {
   int act;     // 1: apply max(s, s * alpha)
 };
 
+// Whether `a` is in the shape class of the CLS instances of a configuration
+// with `outBlocks` output blocks: a bias, an even H and W, K a multiple of
+// 16 * outBlocks and C a multiple of 16.
+inline bool hip_winograd_shape_class(const HipWinogradArgs &a, int outBlocks) {
+  return a.bias && a.h % 2 == 0 && a.w % 2 == 0 &&
+         a.k % (16u * static_cast<uint32_t>(outBlocks)) == 0 && a.c % 16 == 0;
+}
+
 // One per winograd_conv_nw<waves>.hip: launches the instance with this
-// (out_blocks, channel_split, fold_at_end, full_transform), or returns -2 when
-// that TU has none.
-int hip_winograd_launch_nw2(const HipWinogradArgs &a, int outBlocks,
-                            int channelSplit, bool foldAtEnd,
-                            bool fullTransform);
+// (out_blocks, channel_split, fold_at_end, full_transform), its shape-class
+// instance when `cls` (the caller checked hip_winograd_shape_class), or
+// returns -2 when that TU has no such instance.
 int hip_winograd_launch_nw4(const HipWinogradArgs &a, int outBlocks,
                             int channelSplit, bool foldAtEnd,
-                            bool fullTransform);
+                            bool fullTransform, bool cls);
 int hip_winograd_launch_nw8(const HipWinogradArgs &a, int outBlocks,
                             int channelSplit, bool foldAtEnd,
-                            bool fullTransform);
+                            bool fullTransform, bool cls);
 
 // A shape-specialized instance compiled into this library (generated from the
 // arch's Winograd table, see cmake/winograd_spec.cmake): its shape, its

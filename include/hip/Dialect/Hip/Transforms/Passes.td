@@ -460,8 +460,8 @@ def WinogradConvPass : Pass<"hip-winograd-conv", "mlir::func::FuncOp"> {
 
     With `table=<name>` the shape decision comes from that built-in per-arch
     table (WinogradTable.h): a row compiled as a shape-specialized kernel
-    (when `specialize`), else the exact row, else the nearest row within
-    range, else the shape rule. A table row also records its kernel
+    (when `specialize`), else the exact row, else the rows within range
+    when they agree, else the shape rule. A table row also records its kernel
     configuration (and `specialized`) on the op; convs decided by the rule
     leave `waves` at 0 for the compiler to choose. Without a table the gate
     is the shape rule alone.

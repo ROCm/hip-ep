@@ -63,9 +63,9 @@ struct WinogradTableDecision {
 
 /// Look `table` up for an NCHW conv [n, c, h, w] -> [n, k, h, w]: an exact
 /// row with a specialized instance (when `specialize`), else the exact row,
-/// else the nearest row whose distance (the sum of |log2| ratios of N, C, K,
-/// H and W) is at most 1, with ties going to "no". Source::None when no row
-/// is in range.
+/// else the rows whose distance (the sum of |log2| ratios of N, C, K, H and
+/// W) is at most 1 when they all agree (the nearest one's CFG). Source::None
+/// (the shape rule decides) when no row is in range or they disagree.
 WinogradTableDecision
 lookupWinogradTable(llvm::ArrayRef<WinogradTableRow> table, int64_t n,
                     int64_t c, int64_t k, int64_t h, int64_t w,

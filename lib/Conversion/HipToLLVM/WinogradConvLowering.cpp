@@ -15,9 +15,10 @@ namespace {
 // hip.winograd_conv(%ctx) ins(%x, %w[, %b]) outs(%y)
 //   -> wrap_winograd_conv_aot(state, slot, x, w, b|null, y, N, C, H, W, K,
 //                             waves, out_blocks, channel_split, fold_at_end,
-//                             full_transform, act, alpha, specialized)
+//                             full_transform, act, alpha, variants)
 // The kernels are compiled ahead of time; the configuration attributes pick
-// the instance at run time (`specialized`: the one built for this shape). The
+// the instance at run time. variants: 1 = `specialized` (the instance built
+// for this shape), 2 = `shape_class` (the instance built for its class). The
 // runtime builds the filter store from %w once per op state.
 struct WinogradConvOpLowering : public ConvertOpToLLVMPattern<WinogradConvOp> {
   using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
@@ -73,25 +74,26 @@ struct WinogradConvOpLowering : public ConvertOpToLLVMPattern<WinogradConvOp> {
         rewriter, module, kWrapWinogradConv, paramTypes, i32Type);
     if (failed(funcOp))
       return failure();
-    SmallVector<Value, 19> args = {adaptor.getCtx(),
-                                   getOpStateSlotValue(op, rewriter, loc),
-                                   input,
-                                   weights,
-                                   bias,
-                                   output,
-                                   i64Const(x[0]),
-                                   i64Const(x[1]),
-                                   i64Const(x[2]),
-                                   i64Const(x[3]),
-                                   i64Const(K),
-                                   i64Const(op.getWaves()),
-                                   i64Const(op.getOutBlocks()),
-                                   i64Const(op.getChannelSplit()),
-                                   i64Const(op.getFoldAtEnd() ? 1 : 0),
-                                   i64Const(op.getFullTransform() ? 1 : 0),
-                                   i64Const(act ? 1 : 0),
-                                   alphaValue,
-                                   i64Const(op.getSpecialized() ? 1 : 0)};
+    SmallVector<Value, 19> args = {
+        adaptor.getCtx(),
+        getOpStateSlotValue(op, rewriter, loc),
+        input,
+        weights,
+        bias,
+        output,
+        i64Const(x[0]),
+        i64Const(x[1]),
+        i64Const(x[2]),
+        i64Const(x[3]),
+        i64Const(K),
+        i64Const(op.getWaves()),
+        i64Const(op.getOutBlocks()),
+        i64Const(op.getChannelSplit()),
+        i64Const(op.getFoldAtEnd() ? 1 : 0),
+        i64Const(op.getFullTransform() ? 1 : 0),
+        i64Const(act ? 1 : 0),
+        alphaValue,
+        i64Const((op.getSpecialized() ? 1 : 0) | (op.getShapeClass() ? 2 : 0))};
     LLVM::CallOp::create(rewriter, loc, *funcOp, args);
     rewriter.eraseOp(op);
     return success();

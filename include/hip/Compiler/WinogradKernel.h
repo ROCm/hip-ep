@@ -22,6 +22,7 @@
 #include <llvm/Support/raw_ostream.h>
 
 #include <cstdint>
+#include <string>
 
 namespace mlir::hip {
 
@@ -61,15 +62,32 @@ WinogradConfig chooseWinogradConfig(int64_t n, int64_t c, int64_t h, int64_t w,
 /// configuration was compiled is checked at run time, not here.
 bool parseWinogradConfig(llvm::StringRef text, WinogradConfig &config);
 
+/// A timed configuration replaces the rule's pick only when it is faster by
+/// more than this fraction (timing noise must not flip picks).
+inline constexpr double kWinogradTuneMargin = 0.03;
+
+struct WinogradAssignOptions {
+  /// The target arch (names the kernel library the tuning loads).
+  std::string arch;
+  /// Run every conv with this runtime-shape instance (and no specialized
+  /// one); null: the table row's or the rule's configuration.
+  const WinogradConfig *forced = nullptr;
+  /// Allow the shape-class instances (`shape_class`).
+  bool shapeClass = true;
+  /// Time the compiled instances on the device for the convs whose
+  /// configuration no table row fixed (waves 0, the shape rule's convs), and
+  /// keep the fastest when it beats the rule's pick by more than 3%.
+  bool tune = false;
+};
+
 /// Record the configuration and the input guard of every hip.winograd_conv in
-/// `module`: `forced` for every conv when given (which also clears
-/// `specialized`), else the configuration a Winograd table row already set
-/// (waves != 0), else chooseWinogradConfig.
-/// With `log`, one "[winograd] config" line per distinct conv (shape and
-/// epilogue).
-LogicalResult assignWinogradConfigs(ModuleOp module,
-                                    llvm::raw_ostream *log = nullptr,
-                                    const WinogradConfig *forced = nullptr);
+/// `module`: `forced` when given (which also clears `specialized`), else the
+/// configuration a Winograd table row already set (waves != 0), else
+/// chooseWinogradConfig, or with `tune` the timed pick for those. With `log`,
+/// one "[winograd] config" line per distinct conv (shape and epilogue), and the
+/// tuning times.
+LogicalResult assignWinogradConfigs(ModuleOp module, llvm::raw_ostream *log,
+                                    const WinogradAssignOptions &options);
 
 } // namespace mlir::hip
 

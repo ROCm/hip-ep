@@ -101,7 +101,7 @@ lookupWinogradTable(llvm::ArrayRef<WinogradTableRow> table, int64_t n,
   constexpr double kMaxDistance = 1.0;
   double best = std::numeric_limits<double>::infinity();
   const WinogradTableRow *nearest = nullptr;
-  bool use = false;
+  bool anyYes = false, anyNo = false;
   for (const WinogradTableRow &row : table) {
     if (row.n == n && row.c == c && row.k == k && row.h == h && row.w == w) {
       if (specialize && row.spec != 0) {
@@ -119,19 +119,21 @@ lookupWinogradTable(llvm::ArrayRef<WinogradTableRow> table, int64_t n,
     const double dist = logRatio(n, row.n) + logRatio(c, row.c) +
                         logRatio(k, row.k) + logRatio(h, row.h) +
                         logRatio(w, row.w);
+    if (dist > kMaxDistance + 1e-9)
+      continue;
+    (row.use ? anyYes : anyNo) = true;
     if (dist < best - 1e-9) {
       best = dist;
       nearest = &row;
-      use = row.use;
-    } else if (dist <= best + 1e-9) {
-      use = use && row.use;
     }
   }
-  if (!nearest || best > kMaxDistance + 1e-9)
+  // Rows in range that disagree say the verdict is not smooth here: the
+  // shape rule decides.
+  if (!nearest || (anyYes && anyNo))
     return d;
   d.source = Source::Nearest;
-  d.use = use;
-  d.cfg = use ? nearest->cfg : 0;
+  d.use = anyYes;
+  d.cfg = anyYes ? nearest->cfg : 0;
   return d;
 }
 

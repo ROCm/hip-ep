@@ -1451,7 +1451,80 @@ void RocMlirAutotuner::installInto(RocMlirEmbedOptions &opts) {
   opts.finishCompiles = state->finishFn;
 }
 
+std::vector<std::optional<double>>
+benchmarkHostLaunches(llvm::ArrayRef<size_t> bytes, size_t guard,
+                      const HostLaunch &setup,
+                      llvm::ArrayRef<HostLaunch> launches) {
+  std::vector<std::optional<double>> out(launches.size());
+  const HipRuntime &fns = hipRuntime();
+  if (!fns.complete)
+    return out;
+  hipStream_t stream = nullptr;
+  if (fns.hipStreamCreate(&stream) != hipSuccess)
+    return out;
+  std::vector<void *> raw(bytes.size(), nullptr), buffers(bytes.size());
+  llvm::scope_exit cleanup([&] {
+    (void)fns.hipStreamSynchronize(stream);
+    for (void *p : raw)
+      if (p)
+        (void)fns.hipFree(p);
+    (void)fns.hipStreamDestroy(stream);
+  });
+  for (size_t i = 0; i < bytes.size(); ++i) {
+    const size_t total = bytes[i] + 2 * guard;
+    if (fns.hipMalloc(&raw[i], total) != hipSuccess)
+      return out;
+    if (fns.hipMemsetD16Async(static_cast<hipDeviceptr_t>(raw[i]), 0x2C00,
+                              total / 2, stream) != hipSuccess)
+      return out;
+    buffers[i] = static_cast<char *>(raw[i]) + guard;
+  }
+  if (!setup(stream, buffers) || fns.hipStreamSynchronize(stream) != hipSuccess)
+    return out;
+  constexpr unsigned kWarmup = 2, kBundle = 3, kRuns = 6;
+  for (size_t c = 0; c < launches.size(); ++c) {
+    bool ok = true;
+    for (unsigned i = 0; ok && i < kWarmup; ++i)
+      ok = launches[c](stream, buffers);
+    ok = ok && fns.hipStreamSynchronize(stream) == hipSuccess;
+    std::vector<double> samples;
+    hipEvent_t start = nullptr, stop = nullptr;
+    ok = ok && fns.hipEventCreate(&start) == hipSuccess &&
+         fns.hipEventCreate(&stop) == hipSuccess;
+    for (unsigned r = 0; ok && r < kRuns; ++r) {
+      ok = fns.hipEventRecord(start, stream) == hipSuccess;
+      for (unsigned j = 0; ok && j < kBundle; ++j)
+        ok = launches[c](stream, buffers);
+      ok = ok && fns.hipEventRecord(stop, stream) == hipSuccess &&
+           fns.hipStreamSynchronize(stream) == hipSuccess;
+      float ms = 0.0f;
+      ok = ok && fns.hipEventElapsedTime(&ms, start, stop) == hipSuccess;
+      if (ok)
+        samples.push_back(static_cast<double>(ms) / kBundle);
+    }
+    if (start)
+      (void)fns.hipEventDestroy(start);
+    if (stop)
+      (void)fns.hipEventDestroy(stop);
+    // A failed candidate must not leave its error for the next one.
+    (void)fns.hipGetLastError();
+    if (!ok || samples.empty())
+      continue;
+    std::sort(samples.begin(), samples.end());
+    const size_t trim = samples.size() / 4;
+    auto first = samples.begin() + trim, last = samples.end() - trim;
+    out[c] = std::accumulate(first, last, 0.0) / std::distance(first, last);
+  }
+  return out;
+}
+
 #else // no HIP runtime to benchmark against
+
+std::vector<std::optional<double>>
+benchmarkHostLaunches(llvm::ArrayRef<size_t>, size_t, const HostLaunch &,
+                      llvm::ArrayRef<HostLaunch> launches) {
+  return std::vector<std::optional<double>>(launches.size());
+}
 
 struct RocMlirAutotuner::Impl {
   AutotunePhaseTimes times;

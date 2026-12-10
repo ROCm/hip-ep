@@ -41,12 +41,16 @@
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/Support/LLVM.h"
 
+#include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/StringMap.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/Support/raw_ostream.h"
 
+#include <functional>
 #include <memory>
+#include <optional>
 #include <string>
+#include <vector>
 
 namespace mlir {
 namespace hip {
@@ -226,6 +230,22 @@ void rocMlirAutotuneBenchmarkFromEnv(AutotuneBenchmark &out);
 // it on. hip-rocmlir-compiler uses it as the starting value and
 // --enable-nearest-config turns it on for that run.
 bool rocMlirNearestConfigFromEnv();
+
+// One kernel launch through a host entry point (such as the custom kernel
+// library's) on `stream` with the device buffers of benchmarkHostLaunches;
+// false on failure.
+using HostLaunch =
+    std::function<bool(void *stream, llvm::ArrayRef<void *> buffers)>;
+
+// Times host-launched kernels on the device. Allocates one device buffer per
+// `bytes` entry, with `guard` readable bytes before and after each, filled
+// with fp16 0.0625 (0x2C00); runs `setup` once, then each of `launches`
+// (warmup, then several bundles), and returns each launch's interquartile
+// mean ms, nullopt where it failed. All nullopt without a usable device.
+std::vector<std::optional<double>>
+benchmarkHostLaunches(llvm::ArrayRef<size_t> bytes, size_t guard,
+                      const HostLaunch &setup,
+                      llvm::ArrayRef<HostLaunch> launches);
 
 } // namespace hip
 } // namespace mlir

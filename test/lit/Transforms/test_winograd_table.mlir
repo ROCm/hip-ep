@@ -6,7 +6,7 @@
 // Verify the per-arch Winograd table lookup of hip-winograd-conv with the
 // fixed LIT table (lib/Dialect/Hip/Transforms/WinogradTables/test.inc):
 // exact row with a specialized kernel > exact row > nearest row within
-// distance 1 (ties go to no) > the shape rule. A table row records its kernel
+// distance 1 when they agree > the shape rule. A table row records its kernel
 // configuration on the op; a rule decision leaves waves at 0.
 //
 // Test cases:
@@ -16,7 +16,7 @@
 // 3. exact_no           - a no row: rocMLIR (the rule alone admits it)
 // 4. nearest            - 72x80 takes the 72x84 row
 // 5. row_without_kernel - a yes row with CFG 0: the compiler chooses
-// 6. tie_goes_to_no     - equidistant yes and no rows: rocMLIR
+// 6. disagreeing_rows   - a yes and a no row in range: the shape rule
 // 7. far_takes_rule     - no row in range, the rule admits it
 // 8. far_rule_rejects   - no row in range, the rule rejects it
 // ============================================================================
@@ -120,10 +120,11 @@ func.func @row_without_kernel(%ctx: !hip.context, %x: tensor<1x256x64x64xf16>)
 
 // -----
 
-// TABLE-LABEL: func.func @tie_goes_to_no
-// TABLE-NOT: hip.winograd_conv
-// TABLE: hip.conv
-func.func @tie_goes_to_no(%ctx: !hip.context, %x: tensor<1x32x100x200xf16>)
+// TABLE-LABEL: func.func @disagreeing_rows
+// TABLE: hip.winograd_conv
+// TABLE-NOT: waves
+// TABLE: return
+func.func @disagreeing_rows(%ctx: !hip.context, %x: tensor<1x32x100x200xf16>)
     -> tensor<1x32x100x200xf16> {
   %w = hip.constant {value = dense<0.5> : tensor<32x32x3x3xf16>} : tensor<32x32x3x3xf16>
   %i0 = tensor.empty() : tensor<1x32x100x200xf16>

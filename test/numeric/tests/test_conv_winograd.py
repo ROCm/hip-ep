@@ -292,7 +292,9 @@ class TestConvWinogradPooledInput:
 # (lib/Runtime/Kernels/hip/winograd/winograd_conv_nw<waves>.hip), forced with
 # HIPDNN_EP_WINOGRAD_CONFIG: "waves,out_blocks,channel_split,fold_at_end,
 # full_transform".
-_INSTANCES = ["4,1,1,1,0", "4,3,1,0,1", "8,1,1,0,1", "8,1,1,1,0", "2,1,1,1,0"]
+_INSTANCES = ["4,1,1,1,0", "4,3,1,0,1", "8,1,1,0,1", "8,1,1,1,0"]
+# The configurations that also have a shape-class instance.
+_CLASS_INSTANCES = ["4,1,1,1,0", "8,1,1,0,1", "8,1,1,1,0"]
 
 
 class TestConvWinogradInstances:
@@ -452,3 +454,73 @@ class TestConvWinogradSpecialized:
             np.asarray(spec_out[0]).view(np.uint16),
             np.asarray(generic_out[0]).view(np.uint16),
         ), "specialized and runtime-shape instances differ"
+
+
+def _make_class_model(c, k, h, w, activation, seed=13):
+    """Relu -> fp16 Conv 3x3 + bias (+ activation): a pooled input and a shape
+    in the class of the shape-class instances when C, K are multiples of 16
+    and H, W even."""
+    rng = np.random.default_rng(seed)
+    scale = 1.0 / np.sqrt(9.0 * c)
+    nodes = [
+        helper.make_node("Relu", ["x"], ["r"]),
+        helper.make_node(
+            "Conv",
+            ["r", "w", "b"],
+            ["c" if activation != "none" else "y"],
+            kernel_shape=[3, 3],
+            strides=[1, 1],
+            pads=[1, 1, 1, 1],
+        ),
+    ]
+    if activation == "leaky_relu":
+        nodes.append(helper.make_node("LeakyRelu", ["c"], ["y"], alpha=0.1))
+    elif activation == "relu":
+        nodes.append(helper.make_node("Relu", ["c"], ["y"]))
+    return make_model_from_nodes(
+        nodes,
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT16, [1, c, h, w])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT16, [1, k, h, w])],
+        initializers=[
+            numpy_helper.from_array(
+                rng.uniform(-scale, scale, [k, c, 3, 3]).astype(np.float16), "w"
+            ),
+            numpy_helper.from_array(
+                rng.uniform(-0.5, 0.5, [k]).astype(np.float16), "b"
+            ),
+        ],
+    )
+
+
+class TestConvWinogradShapeClass:
+    """A conv in the shape class (bias, even H and W, C and K multiples of 16)
+    runs the shape-class instance of its configuration, whose output is
+    bit-identical to the general instance (HIPDNN_EP_WINOGRAD_CLASS=0)."""
+
+    @pytest.mark.parametrize("config", _CLASS_INSTANCES)
+    @pytest.mark.parametrize("activation", ["none", "relu", "leaky_relu"])
+    def test_class_instance(
+        self, model_runner, monkeypatch, tmp_path, config, activation
+    ):
+        c, k, h, w = 32, 48, 20, 24
+        model = _make_class_model(c, k, h, w, activation)
+        x = np.random.default_rng(97).uniform(-1.0, 1.0, [1, c, h, w])
+        x = x.astype(np.float16)
+        monkeypatch.setenv("HIPDNN_EP_WINOGRAD_CONFIG", config)
+        attrs = {}
+        cls_out, expected, _ = _run_expecting_one_winograd(
+            model_runner, monkeypatch, tmp_path, model, x, attrs
+        )
+        assert attrs.get("shape_class") == "true", attrs
+        compare_outputs(cls_out, expected, atol=2e-2, rtol=2e-2, cos_threshold=0.999)
+        _check_corner_tiles(cls_out[0], expected[0], 1, h, w)
+        monkeypatch.setenv("HIPDNN_EP_WINOGRAD_CLASS", "0")
+        attrs = {}
+        gen_out, _, _ = _run_expecting_one_winograd(
+            model_runner, monkeypatch, tmp_path, model, x, attrs
+        )
+        assert attrs.get("shape_class", "false") == "false", attrs
+        assert np.array_equal(
+            np.asarray(cls_out[0]).view(np.uint16),
+            np.asarray(gen_out[0]).view(np.uint16),
+        ), "shape-class and general instances differ"

@@ -1250,16 +1250,19 @@ HIP_KERNEL_API int hip_winograd_f23_weight_transform_f16(void* stream, const voi
  * the instances compiled into this library; full_transform must match the
  * store. Optional bias [K] (null: none); act != 0 applies max(s, s * alpha)
  * after the bias (alpha 0 is ReLU). The kernel reads up to 16 bytes before and
- * after x, which must be readable. specialized != 0 runs the instance compiled
- * for exactly this shape and configuration when the library has one, else a
- * runtime-shape instance with the same filter store (full_transform).
+ * after x, which must be readable. variants: bit 0 runs the instance compiled
+ * for exactly this shape and configuration when the library has one (a conv
+ * with a bias), else a runtime-shape instance with the same filter store
+ * (full_transform); bit 1 allows the shape-class instance of the
+ * configuration (bias, even H and W, K % (16 * out_blocks) == 0,
+ * C % 16 == 0).
  * Returns 0, the launch status, -1 for a bad
  * argument, -2 when this library has no such instance (or no Winograd code for
  * its arch), -3 when the shape is out of range. */
 HIP_KERNEL_API int hip_winograd_f23_conv_f16(void* stream, const void* x, const void* store, const void* bias,
                                              void* y, int64_t N, int64_t C, int64_t H, int64_t W, int64_t K,
                                              int waves, int out_blocks, int channel_split, int fold_at_end,
-                                             int full_transform, int act, float alpha, int specialized);
+                                             int full_transform, int act, float alpha, int variants);
 
 HIP_KERNEL_API int hip_softmax_row_2d(void* stream, const void* input, void* output, int rows, int cols);
 

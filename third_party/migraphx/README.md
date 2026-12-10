@@ -10,8 +10,16 @@ arguments; see `docs/design/winograd-conv.md`.
 - Commit: `013f7fe7c` ("Prevent FP16 GroupNorm overflow with float intermediates (#5474)")
 - License: MIT, see `LICENSE` in this directory.
 
-The files are byte-identical to upstream except for two local patches in
+The files are byte-identical to upstream except for three local patches in
 `include/migraphx/kernels/winograd_conv.hpp`.
+
+`patches/0003-winograd-shape-class.patch`: two template parameters of
+`winograd_conv_f23_wmma`, both false by default (the upstream kernel):
+`FULL_TILES` (packed NCHW output, even H and W, K a multiple of 16 * KW)
+drops the output-tile and K-block bounds tests of the NCHW writeback, and
+`C16` (C a multiple of 16) drops the channel test of the input load. The
+caller checks the shape. With runtime shapes those tests cost a ladder of
+divergent branches in the writeback and register spills in the channel loop.
 
 `patches/0002-winograd-gfx11-macro.patch`: the gfx11 WMMA operand path is
 keyed on `MIGRAPHX_WINOGRAD_GFX11` instead of `__gfx1151__`. It defaults to 1

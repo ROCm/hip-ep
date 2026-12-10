@@ -937,17 +937,18 @@ int wrap_rocmlir(RuntimeState *state, const char *kernel_binary,
 //                   raw filter g, 0 = T = G g
 //   act, alpha    : act != 0 applies max(s, s * alpha) after the bias
 //                   (alpha 0 = ReLU)
-//   specialized   : 1 = run the instance compiled for exactly this shape and
-//                   configuration (from the arch's Winograd table); the
+//   variants      : bit 0 = run the instance compiled for exactly this shape
+//                   and configuration (from the arch's Winograd table; the
 //                   kernel library falls back to a runtime-shape instance
-//                   with the same filter store when it has none
+//                   with the same filter store when it has none); bit 1 =
+//                   allow the instance built for the shape's class
 int wrap_winograd_conv_aot(RuntimeState *state, int32_t op_state_slot,
                            const void *input, const void *weights,
                            const void *bias, void *output, int64_t N, int64_t C,
                            int64_t H, int64_t W, int64_t K, int64_t waves,
                            int64_t out_blocks, int64_t channel_split,
                            int64_t fold_at_end, int64_t full_transform,
-                           int64_t act, double alpha, int64_t specialized);
+                           int64_t act, double alpha, int64_t variants);
 
 // Fills `count` elements of `element_bytes` (1, 2 or 4) at `buffer` with the
 // low bits of `pattern`, on the state's stream. The generated IR calls it

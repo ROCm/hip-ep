@@ -8,11 +8,14 @@
 
 int hip_winograd_launch_nw4(const HipWinogradArgs &a, int outBlocks,
                             int channelSplit, bool foldAtEnd,
-                            bool fullTransform) {
+                            bool fullTransform, bool cls) {
 #if HIP_WINOGRAD_DEVICE_ENABLED
   if (outBlocks == 1 && channelSplit == 1 && foldAtEnd && !fullTransform)
-    return hip_winograd_launch_instance<4, 1, 1, true, false>(a);
-  if (outBlocks == 3 && channelSplit == 1 && !foldAtEnd && fullTransform)
+    return cls ? hip_winograd_launch_instance<4, 1, 1, true, false, true>(a)
+               : hip_winograd_launch_instance<4, 1, 1, true, false>(a);
+  // No shape-class instance: with three output blocks it spills more.
+  if (outBlocks == 3 && channelSplit == 1 && !foldAtEnd && fullTransform &&
+      !cls)
     return hip_winograd_launch_instance<4, 3, 1, false, true>(a);
 #else
   (void)a;
@@ -20,6 +23,7 @@ int hip_winograd_launch_nw4(const HipWinogradArgs &a, int outBlocks,
   (void)channelSplit;
   (void)foldAtEnd;
   (void)fullTransform;
+  (void)cls;
 #endif
   return -2;
 }

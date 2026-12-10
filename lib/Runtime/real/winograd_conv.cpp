@@ -55,7 +55,7 @@ int wrap_winograd_conv_aot(RuntimeState *state, int32_t op_state_slot,
                            int64_t H, int64_t W, int64_t K, int64_t waves,
                            int64_t out_blocks, int64_t channel_split,
                            int64_t fold_at_end, int64_t full_transform,
-                           int64_t act, double alpha, int64_t specialized) {
+                           int64_t act, double alpha, int64_t variants) {
   // The generated code drops this status, so a failure must also land in the
   // device error flag that inference_compute reads after the stream sync.
   auto finish = [&](int status) {
@@ -68,12 +68,12 @@ int wrap_winograd_conv_aot(RuntimeState *state, int32_t op_state_slot,
       [&] {
         char b[128];
         snprintf(b, sizeof(b),
-                 "nw=%lld kw=%lld sk=%lld fe=%lld ft=%lld spec=%lld,K=%lld,"
+                 "nw=%lld kw=%lld sk=%lld fe=%lld ft=%lld variants=%lld,K=%lld,"
                  "C=%lld",
                  (long long)waves, (long long)out_blocks,
                  (long long)channel_split, (long long)fold_at_end,
-                 (long long)full_transform, (long long)specialized,
-                 (long long)K, (long long)C);
+                 (long long)full_transform, (long long)variants, (long long)K,
+                 (long long)C);
         return std::string(b);
       },
       state);
@@ -110,19 +110,19 @@ int wrap_winograd_conv_aot(RuntimeState *state, int32_t op_state_slot,
   }
 
   RUNTIME_DEBUG_LOG("[REAL] wrap_winograd_conv_aot(%lldx%lldx%lldx%lld->%lld, "
-                    "nw=%lld kw=%lld sk=%lld fe=%lld ft=%lld, spec=%lld, "
+                    "nw=%lld kw=%lld sk=%lld fe=%lld ft=%lld, variants=%lld, "
                     "bias=%d)\n",
                     (long long)N, (long long)C, (long long)H, (long long)W,
                     (long long)K, (long long)waves, (long long)out_blocks,
                     (long long)channel_split, (long long)fold_at_end,
-                    (long long)full_transform, (long long)specialized,
+                    (long long)full_transform, (long long)variants,
                     bias ? 1 : 0);
   int status = hip_winograd_f23_conv_f16(
       stream, input, ws->store, bias, output, N, C, H, W, K,
       static_cast<int>(waves), static_cast<int>(out_blocks),
       static_cast<int>(channel_split), static_cast<int>(fold_at_end),
       static_cast<int>(full_transform), static_cast<int>(act),
-      static_cast<float>(alpha), specialized ? 1 : 0);
+      static_cast<float>(alpha), static_cast<int>(variants));
   if (status != 0) {
     fprintf(stderr,
             "[REAL] wrap_winograd_conv_aot: %lldx%lldx%lldx%lld->%lld with "

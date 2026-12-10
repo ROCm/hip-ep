@@ -845,7 +845,10 @@ def Hip_WinogradConvOp : Hip_DpsOp_AutoReify<
     `specialized` asks for the instance compiled for exactly this shape and
     configuration (generated from the arch's Winograd table); the runtime
     falls back to a runtime-shape instance with the same filter store when
-    the kernel library has none.
+    the kernel library has none. `shape_class` allows the runtime-shape
+    instance built for a shape class (bias, even H and W, K a multiple of 16
+    times `out_blocks`, C a multiple of 16), which the runtime takes when the
+    shape is in that class.
 
     `input_guard_bytes` is the number of bytes before and after `input` that
     the kernel may read (its buffer descriptor is widened by that much so the
@@ -881,7 +884,8 @@ def Hip_WinogradConvOp : Hip_DpsOp_AutoReify<
     DefaultValuedAttr<BoolAttr, "false">:$fold_at_end,
     DefaultValuedAttr<BoolAttr, "false">:$full_transform,
     DefaultValuedAttr<I64Attr, "0">:$input_guard_bytes,
-    DefaultValuedAttr<BoolAttr, "false">:$specialized
+    DefaultValuedAttr<BoolAttr, "false">:$specialized,
+    DefaultValuedAttr<BoolAttr, "false">:$shape_class
   );
 
   let assemblyFormat = [{

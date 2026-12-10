@@ -236,6 +236,21 @@ bool winogradSpecialize() {
   const std::string value = hip_get_env("HIPDNN_EP_WINOGRAD_SPEC");
   return value.empty() || hip_value_is_on(value);
 }
+
+// HIPDNN_EP_WINOGRAD_CLASS=0 keeps the convs off the shape-class instances
+// (general runtime-shape instances only), to measure them.
+bool winogradShapeClass() {
+  const std::string value = hip_get_env("HIPDNN_EP_WINOGRAD_CLASS");
+  return value.empty() || hip_value_is_on(value);
+}
+
+// HIPDNN_EP_WINOGRAD_TUNE=0 keeps the rule's configuration for the convs no
+// table row fixed; otherwise they are timed whenever rocMLIR autotuning is
+// on (the default).
+bool winogradTune() {
+  const std::string value = hip_get_env("HIPDNN_EP_WINOGRAD_TUNE");
+  return value.empty() || hip_value_is_on(value);
+}
 #endif
 } // namespace
 
@@ -296,6 +311,10 @@ std::string rocMlirArtifactTargetFor(const RocMlirSettings &settings,
                                : mlir::hip::winogradTableVersion(table).str());
       if (!table.empty() && !winogradSpecialize())
         target += ":nospec";
+      if (!winogradShapeClass())
+        target += ":nocls";
+      if (autotune && !winogradTune())
+        target += ":notune";
       if (std::string forced = hip_get_env("HIPDNN_EP_WINOGRAD_CONFIG");
           !forced.empty())
         target += "=" + forced;
@@ -689,11 +708,21 @@ bool CompilerDriver::runMLIRPasses(
                           forcedText + "\"";
           return false;
         }
+        // The convs no table row fixed are timed among the compiled
+        // instances when rocMLIR autotuning is on (the default), as their
+        // rocMLIR neighbours are; the pick is part of the artifact.
+        mlir::hip::WinogradAssignOptions assign;
+        assign.arch = fuseOpts.arch;
+        assign.forced = forcedText.empty() ? nullptr : &forced;
+        assign.shapeClass = winogradShapeClass();
+        mlir::hip::AutotuneSpace winogradSpace;
+        assign.tune = winogradTune() &&
+                      mlir::hip::rocMlirAutotuneSpace(rocMlir, winogradSpace);
         if (mlir::failed(mlir::hip::assignWinogradConfigs(
                 module,
                 hip_env_is_on("HIPDNN_EP_ROCMLIR_VERBOSE") ? &llvm::errs()
                                                            : nullptr,
-                forcedText.empty() ? nullptr : &forced))) {
+                assign))) {
           error_message = "Winograd configuration failed";
           return false;
         }

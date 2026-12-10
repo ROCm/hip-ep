@@ -121,7 +121,6 @@ set(_kernel_sources
     hip/winograd_weight_kernel.hip
     # Winograd F(2x2, 3x3) conv instances (third_party/migraphx template).
     hip/winograd/winograd_conv_kernel.hip
-    hip/winograd/winograd_conv_nw2.hip
     hip/winograd/winograd_conv_nw4.hip
     hip/winograd/winograd_conv_nw8.hip
     hip/scaled_masked_softmax_kernel.hip
@@ -134,7 +133,6 @@ set(_kernel_sources
 # the instance list do; their register allocation sits at the 256-VGPR limit.
 # The MIGraphX headers need C++17 (hipcc defaults to C++14 here).
 set_source_files_properties(
-    hip/winograd/winograd_conv_nw2.hip
     hip/winograd/winograd_conv_nw4.hip
     hip/winograd/winograd_conv_nw8.hip
     PROPERTIES COMPILE_OPTIONS "-O3;-std=c++17")

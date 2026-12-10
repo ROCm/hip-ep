@@ -123,9 +123,33 @@ struct winograd_rt_post {
   }
 };
 
+// The shape-class instances' bias and epilogue, without branches: the bias is
+// always present, and the activation is always max(s, s * alpha), with
+// alpha 1 for none (max(s, s) is s exactly), 0 for ReLU. A conv without a
+// bias takes the general instance (a zero bias would turn -0 into +0).
+template <class T>
+struct winograd_cls_bias {
+  using type = T;
+  const T *p;
+  __device__ T operator[](array<index_int, 4> i) const { return p[i[1]]; }
+};
+
+struct winograd_cls_post {
+  float alpha;
+  template <class T, class B>
+  __device__ auto operator()(T v, B b) const {
+    auto s = v + migraphx::convert<float>(b);
+    s = migraphx::max(s, s * alpha);
+    return migraphx::convert<half>(s);
+  }
+};
+
 // MIGRAPHX_GLOBAL fixes the work-group size at MIGRAPHX_NLOCAL, as MIGraphX
-// builds the kernel; the register allocation depends on it.
-template <index_int NW, index_int KW, index_int SK, bool FE, bool FT>
+// builds the kernel; the register allocation depends on it. CLS is the
+// shape-class instance: an even H and W, K a multiple of 16 * KW, C a multiple
+// of 16 and a bias (hip_winograd_shape_class), so the template's bounds tests
+// and the epilogue's branches fold away.
+template <index_int NW, index_int KW, index_int SK, bool FE, bool FT, bool CLS>
 MIGRAPHX_GLOBAL void hip_winograd_f23_conv_kernel(half *__restrict__ px, half *__restrict__ pu,
                                  const half *__restrict__ pb,
                                  half *__restrict__ py, index_int n,
@@ -141,12 +165,18 @@ MIGRAPHX_GLOBAL void hip_winograd_f23_conv_kernel(half *__restrict__ px, half *_
   const winograd_rt_view<half> u{
       pu, {array<index_int, 4>{rows, 3, k, c},
            array<index_int, 4>{3 * k * c, k * c, c, 1}}};
-  const winograd_rt_bias<half> b{pb};
   const winograd_rt_view<half> y{
       py, {array<index_int, 4>{n, k, h, w},
            array<index_int, 4>{k * h * w, h * w, w, 1}}};
-  winograd_conv_f23_wmma<NW, 16, KW, SK, FE, FT, false, float>(
-      winograd_rt_post{alpha, act, pb != nullptr}, y, x, u, b);
+  if constexpr (CLS) {
+    (void)act;
+    winograd_conv_f23_wmma<NW, 16, KW, SK, FE, FT, false, float, true, true>(
+        winograd_cls_post{alpha}, y, x, u, winograd_cls_bias<half>{pb});
+  } else {
+    winograd_conv_f23_wmma<NW, 16, KW, SK, FE, FT, false, float>(
+        winograd_rt_post{alpha, act, pb != nullptr}, y, x, u,
+        winograd_rt_bias<half>{pb});
+  }
 #else
   (void)px, (void)pu, (void)pb, (void)py, (void)n, (void)c, (void)h, (void)w,
       (void)k, (void)alpha, (void)act;
@@ -154,15 +184,15 @@ MIGRAPHX_GLOBAL void hip_winograd_f23_conv_kernel(half *__restrict__ px, half *_
 }
 
 // The same kernel for one shape: N, C, H, W and K are compile-time constants,
-// so the template's index arithmetic folds and its registers go to the
-// pipeline instead (the runtime-shape addressing costs VGPR spills). The
-// bias and the epilogue stay arguments. Same arithmetic as the runtime-shape
-// instance of the same configuration.
+// so the template's index arithmetic and bounds tests fold. It takes the
+// shape-class epilogue (a bias, max(s, s * alpha)), so a conv without a bias
+// runs a runtime-shape instance. Same arithmetic as the runtime-shape
+// instances of the same configuration.
 template <index_int NW, index_int KW, index_int SK, bool FE, bool FT,
           index_int N, index_int C, index_int H, index_int W, index_int K>
 MIGRAPHX_GLOBAL void hip_winograd_f23_conv_spec_kernel(
     half *__restrict__ px, half *__restrict__ pu, const half *__restrict__ pb,
-    half *__restrict__ py, float alpha, int act) {
+    half *__restrict__ py, float alpha) {
 #if defined(__HIP_DEVICE_COMPILE__)
   constexpr index_int rows = FT ? 3 : 4;
   auto x = make_tensor_view(px, make_shape(index_ints<N, C, H, W>{},
@@ -171,11 +201,10 @@ MIGRAPHX_GLOBAL void hip_winograd_f23_conv_spec_kernel(
                                            index_ints<3 * K * C, K * C, C, 1>{}));
   auto y = make_tensor_view(py, make_shape(index_ints<N, K, H, W>{},
                                            index_ints<K * H * W, H * W, W, 1>{}));
-  const winograd_rt_bias<half> b{pb};
   winograd_conv_f23_wmma<NW, 16, KW, SK, FE, FT, false, float>(
-      winograd_rt_post{alpha, act, pb != nullptr}, y, x, u, b);
+      winograd_cls_post{alpha}, y, x, u, winograd_cls_bias<half>{pb});
 #else
-  (void)px, (void)pu, (void)pb, (void)py, (void)alpha, (void)act;
+  (void)px, (void)pu, (void)pb, (void)py, (void)alpha;
 #endif
 }
 
@@ -192,12 +221,18 @@ static uint64_t hip_winograd_grid(const HipWinogradArgs &a) {
          ((tiles + groupTiles - 1) / groupTiles);
 }
 
-// Launches one shape-specialized instance; -2 when `a` is another shape.
+// The alpha of the branch-free epilogue: 1 (identity) without an activation.
+static inline float hip_winograd_cls_alpha(const HipWinogradArgs &a) {
+  return a.act ? a.alpha : 1.0f;
+}
+
+// Launches one shape-specialized instance; -2 when `a` is another shape or
+// has no bias.
 template <unsigned NW, unsigned KW, unsigned SK, bool FE, bool FT, unsigned N,
           unsigned C, unsigned H, unsigned W, unsigned K>
 static int hip_winograd_launch_spec(const HipWinogradArgs &a) {
   static_assert(NW * 32 == MIGRAPHX_NLOCAL, "instance waves != TU block size");
-  if (a.n != N || a.c != C || a.h != H || a.w != W || a.k != K)
+  if (a.n != N || a.c != C || a.h != H || a.w != W || a.k != K || !a.bias)
     return -2;
   const uint64_t grid = hip_winograd_grid<NW, KW, SK>(a);
   if (grid == 0 || grid > 0x7fffffffu)
@@ -211,12 +246,14 @@ static int hip_winograd_launch_spec(const HipWinogradArgs &a) {
       static_cast<migraphx::half *>(const_cast<void *>(a.x)),
       static_cast<migraphx::half *>(const_cast<void *>(a.store)),
       static_cast<const migraphx::half *>(a.bias),
-      static_cast<migraphx::half *>(a.y), a.alpha, a.act);
+      static_cast<migraphx::half *>(a.y), hip_winograd_cls_alpha(a));
   return static_cast<int>(hipGetLastError());
 }
 
-// Launches one instance; NW must equal this TU's MIGRAPHX_NLOCAL / 32.
-template <unsigned NW, unsigned KW, unsigned SK, bool FE, bool FT>
+// Launches one instance; NW must equal this TU's MIGRAPHX_NLOCAL / 32. With
+// CLS the caller has checked hip_winograd_shape_class.
+template <unsigned NW, unsigned KW, unsigned SK, bool FE, bool FT,
+          bool CLS = false>
 static int hip_winograd_launch_instance(const HipWinogradArgs &a) {
   static_assert(NW * 32 == MIGRAPHX_NLOCAL, "instance waves != TU block size");
   const uint64_t grid = hip_winograd_grid<NW, KW, SK>(a);
@@ -224,14 +261,14 @@ static int hip_winograd_launch_instance(const HipWinogradArgs &a) {
     return -3;
   (void)hipGetLastError();
   hipLaunchKernelGGL(
-      (migraphx::hip_winograd_f23_conv_kernel<NW, KW, SK, FE, FT>),
+      (migraphx::hip_winograd_f23_conv_kernel<NW, KW, SK, FE, FT, CLS>),
       dim3(static_cast<unsigned>(grid)), dim3(NW * 32), 0,
       static_cast<hipStream_t>(a.stream),
       static_cast<migraphx::half *>(const_cast<void *>(a.x)),
       static_cast<migraphx::half *>(const_cast<void *>(a.store)),
       static_cast<const migraphx::half *>(a.bias),
-      static_cast<migraphx::half *>(a.y), a.n, a.c, a.h, a.w, a.k, a.alpha,
-      a.act);
+      static_cast<migraphx::half *>(a.y), a.n, a.c, a.h, a.w, a.k,
+      CLS ? hip_winograd_cls_alpha(a) : a.alpha, a.act);
   return static_cast<int>(hipGetLastError());
 }
 #endif // HIP_WINOGRAD_DEVICE_ENABLED

@@ -15,15 +15,25 @@
 
 #include "hip/Compiler/WinogradKernel.h"
 
+#include "hip/Compiler/RocMlir/RocMlirAutotune.h"
 #include "hip/Dialect/Hip/IR/HipDialect.h"
 
+#include <llvm/ADT/STLExtras.h>
 #include <llvm/ADT/SmallVector.h>
+#include <llvm/ADT/StringMap.h>
 #include <llvm/ADT/StringSet.h>
 #include <llvm/Support/FormatVariadic.h>
 #include <mlir/IR/BuiltinAttributes.h>
 
+#if !defined(_WIN32)
+#include <dlfcn.h>
+#endif
+
 #include <algorithm>
+#include <mutex>
+#include <optional>
 #include <string>
+#include <vector>
 
 namespace mlir::hip {
 
@@ -73,16 +83,218 @@ bool parseWinogradConfig(llvm::StringRef text, WinogradConfig &config) {
   return true;
 }
 
+namespace {
+
+std::string configName(const WinogradConfig &c) {
+  return llvm::formatv("nw={0} kw={1} sk={2} fe={3} ft={4}", c.waves,
+                       c.outBlocks, c.channelSplit, c.foldAtEnd ? 1 : 0,
+                       c.fullTransform ? 1 : 0)
+      .str();
+}
+
+bool sameConfig(const WinogradConfig &a, const WinogradConfig &b) {
+  return a.waves == b.waves && a.outBlocks == b.outBlocks &&
+         a.channelSplit == b.channelSplit && a.foldAtEnd == b.foldAtEnd &&
+         a.fullTransform == b.fullTransform;
+}
+
+WinogradConfig makeConfig(int64_t waves, int64_t outBlocks, bool foldAtEnd,
+                          bool fullTransform) {
+  WinogradConfig c;
+  c.waves = waves;
+  c.outBlocks = outBlocks;
+  c.foldAtEnd = foldAtEnd;
+  c.fullTransform = fullTransform;
+  return c;
+}
+
+// The custom kernel library's Winograd entry points, resolved from the
+// library the EP loads (next to this module: custom_kernels_<arch>, else its
+// generic family's). Only on Linux for now; elsewhere nothing is timed.
+using ConvFn = int (*)(void *, const void *, const void *, const void *, void *,
+                       int64_t, int64_t, int64_t, int64_t, int64_t, int, int,
+                       int, int, int, int, float, int);
+using TransformFn = int (*)(void *, const void *, void *, int64_t, int64_t,
+                            int);
+struct KernelLib {
+  ConvFn conv = nullptr;
+  TransformFn transform = nullptr;
+};
+
+const KernelLib &kernelLib(llvm::StringRef arch) {
+  static llvm::StringMap<KernelLib> libs;
+  static std::mutex mutex;
+  std::lock_guard<std::mutex> lock(mutex);
+  auto [it, inserted] = libs.try_emplace(arch);
+  if (!inserted)
+    return it->second;
+#if !defined(_WIN32)
+  Dl_info info{};
+  if (!dladdr(reinterpret_cast<void *>(&winogradKernelSupportsArch), &info) ||
+      !info.dli_fname)
+    return it->second;
+  llvm::StringRef self(info.dli_fname);
+  const std::string dir = self.rsplit('/').first.str();
+  llvm::SmallVector<std::string, 2> names = {arch.str()};
+  if (arch.starts_with("gfx11"))
+    names.push_back("gfx11-generic");
+  else if (arch.starts_with("gfx12"))
+    names.push_back("gfx12-generic");
+  for (const std::string &name : names) {
+    const std::string path = dir + "/libcustom_kernels_" + name + ".so";
+    void *handle = dlopen(path.c_str(), RTLD_LAZY | RTLD_NOLOAD);
+    if (!handle)
+      handle = dlopen(path.c_str(), RTLD_LAZY);
+    if (!handle)
+      continue;
+    it->second.conv =
+        reinterpret_cast<ConvFn>(dlsym(handle, "hip_winograd_f23_conv_f16"));
+    it->second.transform = reinterpret_cast<TransformFn>(
+        dlsym(handle, "hip_winograd_f23_weight_transform_f16"));
+    if (it->second.conv && it->second.transform)
+      break;
+    it->second = KernelLib();
+  }
+#else
+  (void)arch;
+#endif
+  return it->second;
+}
+
+// The configurations timed for a conv: the rule's pick, then the
+// runtime-shape instances that win somewhere (4,1,1,1,0, 8,1,1,0,1 and
+// 8,1,1,1,0; 4,3,1,0,1 only when the rule picks it, it spills).
+SmallVector<WinogradConfig> tuningCandidates(const WinogradConfig &pick) {
+  SmallVector<WinogradConfig> out = {pick};
+  for (const WinogradConfig &c :
+       {makeConfig(4, 1, true, false), makeConfig(8, 1, false, true),
+        makeConfig(8, 1, true, false)})
+    if (llvm::none_of(
+            out, [&](const WinogradConfig &o) { return sameConfig(o, c); }))
+      out.push_back(c);
+  return out;
+}
+
+struct TuneProblem {
+  int64_t n, c, h, w, k;
+  bool bias;
+  float alpha;
+  int variants;
+  WinogradConfig pick;
+  SmallVector<WinogradConfig> candidates;
+  SmallVector<std::optional<double>> ms;
+};
+
+// Times every candidate of `p` and returns the fastest when it beats the
+// pick (candidates[0]) by more than 3%; else the pick. The inputs are
+// constant (fp16 0.0625): the time does not depend on the values.
+WinogradConfig tune(TuneProblem &p, const KernelLib &lib) {
+  const size_t x = p.n * p.c * p.h * p.w * 2, y = p.n * p.k * p.h * p.w * 2;
+  const size_t g = 9 * p.k * p.c * 2, t = 12 * p.k * p.c * 2;
+  // Buffers: x, weights g, store T, store g, bias, y. 256 guard bytes cover
+  // the kernel's 16 around its input.
+  const std::vector<size_t> bytes = {x, g, t, g, static_cast<size_t>(p.k * 2),
+                                     y};
+  HostLaunch setup = [&](void *stream, llvm::ArrayRef<void *> b) {
+    return lib.transform(stream, b[1], b[2], p.k, p.c, 0) == 0 &&
+           lib.transform(stream, b[1], b[3], p.k, p.c, 1) == 0;
+  };
+  std::vector<HostLaunch> launches;
+  for (const WinogradConfig &c : p.candidates)
+    launches.push_back([&p, &lib, c](void *stream, llvm::ArrayRef<void *> b) {
+      return lib.conv(stream, b[0], c.fullTransform ? b[3] : b[2],
+                      p.bias ? b[4] : nullptr, b[5], p.n, p.c, p.h, p.w, p.k,
+                      static_cast<int>(c.waves), static_cast<int>(c.outBlocks),
+                      static_cast<int>(c.channelSplit), c.foldAtEnd ? 1 : 0,
+                      c.fullTransform ? 1 : 0, 1, p.alpha, p.variants) == 0;
+    });
+  std::vector<std::optional<double>> ms =
+      benchmarkHostLaunches(bytes, 256, setup, launches);
+  p.ms.assign(ms.begin(), ms.end());
+  if (!ms[0])
+    return p.pick;
+  size_t best = 0;
+  for (size_t i = 1; i < ms.size(); ++i)
+    if (ms[i] && *ms[i] < *ms[best])
+      best = i;
+  return *ms[best] < *ms[0] * (1.0 - kWinogradTuneMargin) ? p.candidates[best]
+                                                          : p.pick;
+}
+
+} // namespace
+
 LogicalResult assignWinogradConfigs(ModuleOp module, llvm::raw_ostream *log,
-                                    const WinogradConfig *forced) {
+                                    const WinogradAssignOptions &options) {
   MLIRContext *ctx = module.getContext();
   Type i64 = IntegerType::get(ctx, 64);
+  const WinogradConfig *forced = options.forced;
+  // With tuning, time each distinct rule-gated problem once (the epilogue is
+  // part of it: a conv without a bias cannot take a shape-class instance).
+  llvm::StringMap<TuneProblem> problems;
+  const KernelLib *lib = nullptr;
+  if (options.tune && !forced) {
+    lib = &kernelLib(options.arch);
+    if (!lib->conv) {
+      if (log)
+        *log << "[winograd] tune: no custom kernel library for " << options.arch
+             << "; keeping the rule's configurations\n";
+      lib = nullptr;
+    }
+  }
+  auto problemKey = [](WinogradConvOp op) {
+    auto x = cast<ShapedType>(op.getInput().getType()).getShape();
+    const int64_t k = cast<ShapedType>(op.getWeights().getType()).getDimSize(0);
+    return llvm::formatv("{0}x{1}x{2}x{3}->{4} {5}", x[0], x[1], x[2], x[3], k,
+                         op.getBias() ? "bias" : "nobias")
+        .str();
+  };
+  const int variants = options.shapeClass ? 2 : 0;
+  if (lib) {
+    module.walk([&](WinogradConvOp op) {
+      if (op.getWaves() != 0)
+        return;
+      auto x = cast<ShapedType>(op.getInput().getType()).getShape();
+      const int64_t k =
+          cast<ShapedType>(op.getWeights().getType()).getDimSize(0);
+      auto [it, inserted] = problems.try_emplace(problemKey(op));
+      if (!inserted)
+        return;
+      TuneProblem &p = it->second;
+      p.n = x[0];
+      p.c = x[1];
+      p.h = x[2];
+      p.w = x[3];
+      p.k = k;
+      p.bias = static_cast<bool>(op.getBias());
+      p.alpha = op.getActivation() == "leaky_relu"
+                    ? static_cast<float>(op.getAlpha().convertToDouble())
+                    : 0.0f;
+      p.variants = variants;
+      p.pick = chooseWinogradConfig(x[0], x[1], x[2], x[3], k);
+      p.candidates = tuningCandidates(p.pick);
+    });
+    for (auto &entry : problems) {
+      TuneProblem &p = entry.second;
+      p.pick = tune(p, *lib);
+      if (!log)
+        continue;
+      for (size_t i = 0; i < p.candidates.size(); ++i)
+        *log << "[winograd] tune " << entry.first() << " "
+             << configName(p.candidates[i]) << ": "
+             << (i < p.ms.size() && p.ms[i]
+                     ? llvm::formatv("{0:f4} ms", *p.ms[i]).str()
+                     : std::string("n/a"))
+             << "\n";
+    }
+  }
+
   llvm::StringSet<> logged;
   module.walk([&](WinogradConvOp op) {
     auto x = cast<ShapedType>(op.getInput().getType()).getShape();
     const int64_t k = cast<ShapedType>(op.getWeights().getType()).getDimSize(0);
     // hip-winograd-conv already set the configuration of a conv that a
-    // Winograd table row decided (waves != 0); the rest take the rule's.
+    // Winograd table row decided (waves != 0); the rest take the rule's, or
+    // the timed pick.
     WinogradConfig config;
     if (forced) {
       config = *forced;
@@ -92,12 +304,15 @@ LogicalResult assignWinogradConfigs(ModuleOp module, llvm::raw_ostream *log,
       config.channelSplit = op.getChannelSplit();
       config.foldAtEnd = op.getFoldAtEnd();
       config.fullTransform = op.getFullTransform();
+    } else if (auto it = problems.find(problemKey(op)); it != problems.end()) {
+      config = it->second.pick;
     } else {
       config = chooseWinogradConfig(x[0], x[1], x[2], x[3], k);
     }
     // A forced configuration is a runtime-shape instance.
     if (forced)
       op.setSpecializedAttr(BoolAttr::get(ctx, false));
+    op.setShapeClassAttr(BoolAttr::get(ctx, options.shapeClass));
     op.setWavesAttr(IntegerAttr::get(i64, config.waves));
     op.setOutBlocksAttr(IntegerAttr::get(i64, config.outBlocks));
     op.setChannelSplitAttr(IntegerAttr::get(i64, config.channelSplit));
@@ -108,11 +323,12 @@ LogicalResult assignWinogradConfigs(ModuleOp module, llvm::raw_ostream *log,
       return;
     std::string line = llvm::formatv(
         "[winograd] config {0}x{1}x{2}x{3}->{4} {5} {6} {7:f2}: nw={8} "
-        "kw={9} sk={10} fe={11} ft={12} spec={13}",
+        "kw={9} sk={10} fe={11} ft={12} spec={13} cls={14}",
         x[0], x[1], x[2], x[3], k, op.getBias() ? "true" : "false",
         op.getActivation(), op.getAlpha().convertToDouble(), config.waves,
         config.outBlocks, config.channelSplit, config.foldAtEnd ? 1 : 0,
-        config.fullTransform ? 1 : 0, op.getSpecialized() ? 1 : 0);
+        config.fullTransform ? 1 : 0, op.getSpecialized() ? 1 : 0,
+        options.shapeClass ? 1 : 0);
     if (logged.insert(line).second)
       *log << line << "\n";
   });
