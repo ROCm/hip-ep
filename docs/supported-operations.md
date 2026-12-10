@@ -188,3 +188,9 @@ These operations are handled through standard MLIR transformations and generally
 ## Fusion and preprocessing
 
 The frontend also recognizes or simplifies selected patterns before operation conversion, including approximate/FastGelu chains, Erf-based Gelu chains, the exported GroupNorm decomposition (Reshape to `[0, G, -1]`, InstanceNormalization with unit scale and zero bias, Reshape back, per-channel Mul/Add and an optional SiLU, fused into one GroupNorm; the unit scale and zero bias must be inline constants, so an initializer above the ORT bridge copy threshold keeps the unfused form), supported Pow forms, LpNormalization decompositions, CastLike simplification, and model-exporter cleanup patterns.
+
+These exporter spellings of larger blocks are rewritten so the whole block runs as one operation:
+
+| Pattern | Rewritten to | Conditions |
+|---|---|---|
+| Scaled-dot-product attention as primitives: Q/K/V `Transpose`s of `[B, S, N, H]` projections, a scalar scale on Q, K or the scores (`Mul`, `Div` or `Mul(Reciprocal)`), `MatMul`, last-axis `Softmax`, `MatMul`, output `Transpose` | `MultiHeadAttention` (`com.microsoft`), whose flash kernel never materializes the scores | Static fp16 shapes, no mask, `Sq > 1`, head dim `<= 256` |
