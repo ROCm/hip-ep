@@ -4312,11 +4312,16 @@ HIP_KERNEL_API int hip_varlen_causal_conv(
 // request whose range is empty or out of bounds leaves its state unchanged.
 // When it is null every request has T / batch tokens.
 // dk must be 32, 64, 128 or 256 and Hv a multiple of Hqk.
+// gate_f16 = 0: decay and beta are fp32 [T, Hv] (gate_stride and
+// gate_scratch are unused). gate_f16 = 1: they are fp16 with token stride
+// gate_stride >= Hv, e.g. the two halves of one [T, 2 * Hv] projection; when
+// the chunked prefill kernel runs, gate_scratch (2 * T * Hv fp32, or null to
+// use the recurrent kernel instead) receives fp32 copies.
 HIP_KERNEL_API int hip_gated_delta_net(
     void* stream,
     const void* qkv,
-    const float* decay,
-    const float* beta,
+    const void* decay,
+    const void* beta,
     const void* cumulative_sequence_length,
     const float* initial_state,
     const float* a_log,
@@ -4330,7 +4335,10 @@ HIP_KERNEL_API int hip_gated_delta_net(
     int64_t head_size_qk,
     int64_t head_size_v,
     float scale,
-    int element_size_bytes);
+    int element_size_bytes,
+    int gate_f16,
+    int64_t gate_stride,
+    void* gate_scratch);
 
 /* Exact int32 matmul. A is [batch, M, K]. b_batch_stride is 0 when every
  * batch reuses one [K, N] matrix and K*N when B is batch-contiguous.

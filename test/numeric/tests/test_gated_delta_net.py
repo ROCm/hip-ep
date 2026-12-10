@@ -363,3 +363,95 @@ def test_gated_delta_net_cu_seqlens(model_runner, Hq, Hv, dk, dv, seq_lens, dtyp
     out_tol, state_tol = _tolerances(dtype)
     compare_outputs(actual[:1], expected[:1], atol=out_tol[0], rtol=out_tol[1])
     compare_outputs(actual[1:], expected[1:], atol=state_tol[0], rtol=state_tol[1])
+
+
+def _packed_gate_io(Hq, Hv, dk, dv, B, L):
+    inputs, outputs = _io(Hq, Hv, dk, dv, B, L, TP.FLOAT16)
+    gates = helper.make_tensor_value_info("gates", TP.FLOAT16, [B, L, 2 * Hv])
+    return [inputs[0], gates, inputs[3]], outputs
+
+
+def _packed_gate_nodes():
+    """decay, beta = Cast<f32>(Split(gates)), the exporter's form of the gate
+    projection that the GatedDeltaNet gate fold feeds to the op whole."""
+    return [
+        helper.make_node("Split", ["gates", "gsplit"], ["decay16", "beta16"], axis=-1),
+        helper.make_node("Cast", ["decay16"], ["decay"], to=TP.FLOAT),
+        helper.make_node("Cast", ["beta16"], ["beta"], to=TP.FLOAT),
+    ]
+
+
+_PACKED_GATE_CASES = [
+    # (Hq, Hv, dk, dv, B, L): the Qwen4-35B-A3B linear-attention shape at one
+    # decode token, a short multi-token call, the chunked prefill and a batch.
+    (16, 32, 128, 128, 1, 1),
+    (16, 32, 128, 128, 1, 7),
+    (16, 32, 128, 128, 1, 64),
+    (16, 32, 128, 128, 2, 40),
+]
+
+
+@pytest.mark.parametrize(
+    "Hq,Hv,dk,dv,B,L",
+    _PACKED_GATE_CASES,
+    ids=[
+        f"hq{c[0]}_hv{c[1]}_dk{c[2]}_dv{c[3]}_b{c[4]}_l{c[5]}"
+        for c in _PACKED_GATE_CASES
+    ],
+)
+def test_gated_delta_net_packed_gates(model_runner, Hq, Hv, dk, dv, B, L):
+    rng = np.random.default_rng(2468 + L)
+
+    def u(*shape):
+        return rng.uniform(-1, 1, shape).astype(np.float32)
+
+    query = u(B, L, 2 * Hq * dk + Hv * dv).astype(np.float16)
+    gates = np.concatenate([-0.05 * (u(B, L, Hv) + 1.2), u(B, L, Hv)], axis=-1).astype(
+        np.float16
+    )
+    initial_state = (0.05 * u(B, Hv, dv, dk)).astype(np.float32)
+    a_log = (0.1 * u(Hv)).astype(np.float32)
+    dt_bias = (0.1 * u(Hv)).astype(np.float32)
+
+    inputs, outputs = _packed_gate_io(Hq, Hv, dk, dv, B, L)
+    gsplit = helper.make_tensor("gsplit", TP.INT64, [2], [Hv, Hv])
+    model = _finish(
+        make_model_from_nodes(
+            _packed_gate_nodes() + [_gdn_node("")],
+            inputs,
+            outputs,
+            [
+                numpy_helper.from_array(a_log, "a_log"),
+                numpy_helper.from_array(dt_bias, "dt_bias"),
+                gsplit,
+            ],
+            **_OPSETS,
+        )
+    )
+    reference = _finish(
+        make_model_from_nodes(
+            _packed_gate_nodes()
+            + _dense_nodes(
+                "",
+                "query",
+                "decay",
+                "beta",
+                "initial_state",
+                "output",
+                "final_state",
+                Hq,
+                Hv,
+                TP.FLOAT16,
+            ),
+            inputs,
+            outputs,
+            _shared_inits(Hq, Hv, dk, dv, a_log, dt_bias) + [gsplit],
+            **_OPSETS,
+        )
+    )
+    actual, expected = model_runner.run_sample(
+        model, [query, gates, initial_state], reference_model=reference
+    )
+    out_tol, state_tol = _tolerances(np.float16)
+    compare_outputs(actual[:1], expected[:1], atol=out_tol[0], rtol=out_tol[1])
+    compare_outputs(actual[1:], expected[1:], atol=state_tol[0], rtol=state_tol[1])

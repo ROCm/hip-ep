@@ -60,14 +60,16 @@ __device__ __forceinline__ float softplus(float x) {
 // unchanged.
 constexpr int kRecurrentBlockSize = 64;
 
-template <typename T, int DK>
+// decay and beta are G = float [T, Hv], or the f16 halves of one
+// [T, 2 * Hv] projection; gateStride is their token stride either way.
+template <typename T, int DK, typename G = float>
 __global__ void __launch_bounds__(kRecurrentBlockSize) gatedDeltaNetRecurrentKernel(
-    const T *__restrict__ qkv, const float *__restrict__ decay,
-    const float *__restrict__ beta, const float *initialState,
+    const T *__restrict__ qkv, const G *__restrict__ decay,
+    const G *__restrict__ beta, const float *initialState,
     const float *__restrict__ aLog, const float *__restrict__ dtBias,
     T *__restrict__ output, float *finalState, int seqLenArg, int numHeadsQk,
     int numHeadsV, int headSizeV, float scale, const int *cuSeqlens,
-    int totalTokens) {
+    int totalTokens, int gateStride) {
   constexpr int kTpr = DK >= 64 ? DK / 64 : 1;
   constexpr int kE = DK / kTpr;
   constexpr int kRowsPerBlock = kRecurrentBlockSize / kTpr;
@@ -133,8 +135,8 @@ __global__ void __launch_bounds__(kRecurrentBlockSize) gatedDeltaNetRecurrentKer
         kv[e] = toF32(kh[lane + e * kLanes]);
       }
       if (lane == 0) {
-        rawDecay = decay[tok * numHeadsV + hv];
-        rawBeta = beta[tok * numHeadsV + hv];
+        rawDecay = toF32(decay[tok * gateStride + hv]);
+        rawBeta = toF32(beta[tok * gateStride + hv]);
       }
     }
     vNext = active ? toF32(row[vOffset + v]) : 0.0f;
@@ -633,27 +635,46 @@ hipError_t launchChunked(hipStream_t stream, const void *qkv,
   return hipGetLastError();
 }
 
-template <typename T, int DK>
+template <typename T, int DK, typename G = float>
 hipError_t launchRecurrent(hipStream_t stream, const void *qkv,
-                           const float *decay, const float *beta,
+                           const G *decay, const G *beta,
                            const float *initialState, const float *aLog,
                            const float *dtBias, void *output, float *finalState,
                            int batch, int seqLen, int numHeadsQk,
                            int numHeadsV, int headSizeV, float scale,
                            const int *cuSeqlens = nullptr,
-                           int totalTokens = 0) {
+                           int totalTokens = 0, int gateStride = 0) {
   constexpr int kTpr = DK >= 64 ? DK / 64 : 1;
   constexpr int kRowsPerBlock = kRecurrentBlockSize / kTpr;
   const int rowGroups = (headSizeV + kRowsPerBlock - 1) / kRowsPerBlock;
   const dim3 grid(static_cast<unsigned>(batch * numHeadsV * rowGroups));
   (void)hipGetLastError();
-  hipLaunchKernelGGL((gatedDeltaNetRecurrentKernel<T, DK>), grid,
+  hipLaunchKernelGGL((gatedDeltaNetRecurrentKernel<T, DK, G>), grid,
                      dim3(kRecurrentBlockSize), 0, stream,
                      static_cast<const T *>(qkv),
                      decay, beta, initialState, aLog, dtBias,
                      static_cast<T *>(output), finalState, seqLen, numHeadsQk,
-                     numHeadsV, headSizeV, scale, cuSeqlens, totalTokens);
+                     numHeadsV, headSizeV, scale, cuSeqlens, totalTokens,
+                     gateStride > 0 ? gateStride : numHeadsV);
   return hipGetLastError();
+}
+
+// Copies the f16 halves of a packed [T, 2 * Hv] gate projection to f32
+// [T, Hv] decay and beta, for the chunked kernel.
+__global__ void gatedDeltaNetUnpackGatesKernel(const __half *__restrict__ decay,
+                                               const __half *__restrict__ beta,
+                                               float *__restrict__ decayOut,
+                                               float *__restrict__ betaOut,
+                                               int total, int numHeadsV,
+                                               int gateStride) {
+  const int i = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+  if (i >= total) {
+    return;
+  }
+  const int64_t at = static_cast<int64_t>(i / numHeadsV) * gateStride +
+                     i % numHeadsV;
+  decayOut[i] = __half2float(decay[at]);
+  betaOut[i] = __half2float(beta[at]);
 }
 
 // A ragged batch (cuSeqlens set) always uses the recurrent kernel: the chunked
@@ -701,15 +722,44 @@ hipError_t dispatchHeadSize(hipStream_t stream, int64_t headSizeQk,
   }
 }
 
+// The recurrent kernel over the f16 halves of a packed gate projection.
+template <typename T>
+hipError_t dispatchRecurrentPackedGates(
+    hipStream_t stream, int64_t headSizeQk, const void *qkv,
+    const __half *decay, const __half *beta, const int *cuSeqlens,
+    const float *initialState, const float *aLog, const float *dtBias,
+    void *output, float *finalState, int totalTokens, int batch, int seqLen,
+    int numHeadsQk, int numHeadsV, int headSizeV, float scale,
+    int gateStride) {
+#define GDN_PACKED_CASE(DK)                                                    \
+  case DK:                                                                     \
+    return launchRecurrent<T, DK, __half>(                                     \
+        stream, qkv, decay, beta, initialState, aLog, dtBias, output,          \
+        finalState, batch, seqLen, numHeadsQk, numHeadsV, headSizeV, scale,    \
+        cuSeqlens, totalTokens, gateStride);
+  switch (headSizeQk) {
+    GDN_PACKED_CASE(32)
+    GDN_PACKED_CASE(64)
+    GDN_PACKED_CASE(128)
+    GDN_PACKED_CASE(256)
+  default:
+    return hipErrorInvalidValue;
+  }
+#undef GDN_PACKED_CASE
+}
+
 } // namespace
 
 extern "C" int hip_gated_delta_net(
-    void *stream, const void *qkv, const float *decay, const float *beta,
+    void *stream, const void *qkv, const void *decay_v, const void *beta_v,
     const void *cumulative_sequence_length, const float *initial_state,
     const float *a_log, const float *dt_bias, void *output, float *final_state,
     int64_t total_tokens, int64_t batch, int64_t num_heads_qk,
     int64_t num_heads_v, int64_t head_size_qk, int64_t head_size_v, float scale,
-    int element_size_bytes) {
+    int element_size_bytes, int gate_f16, int64_t gate_stride,
+    void *gate_scratch) {
+  const float *decay = static_cast<const float *>(decay_v);
+  const float *beta = static_cast<const float *>(beta_v);
   if (!qkv || !decay || !beta || !initial_state || !a_log || !dt_bias ||
       !output || !final_state) {
     fprintf(stderr, "[custom_kernels] hip_gated_delta_net: null pointer\n");
@@ -752,6 +802,50 @@ extern "C" int hip_gated_delta_net(
   const int Hv = static_cast<int>(num_heads_v);
   const int Dv = static_cast<int>(head_size_v);
   hipError_t err;
+  if (gate_f16) {
+    if (gate_stride < num_heads_v || gate_stride > INT32_MAX) {
+      fprintf(stderr,
+              "[custom_kernels] hip_gated_delta_net: gate_stride=%lld < "
+              "Hv=%lld\n",
+              (long long)gate_stride, (long long)num_heads_v);
+      return -1;
+    }
+    const auto *decayH = static_cast<const __half *>(decay_v);
+    const auto *betaH = static_cast<const __half *>(beta_v);
+    // The chunked prefill kernel reads f32 gates: unpack them into the
+    // caller's scratch ([2, T, Hv] f32) and take the f32 path below.
+    const bool chunked = element_size_bytes == 2 && head_size_qk == 128 &&
+                         !cu && L >= kChunkedMinSeqLen && Dv % kSliceV == 0 &&
+                         chunkedDevice();
+    if (chunked && gate_scratch) {
+      float *decayF = static_cast<float *>(gate_scratch);
+      float *betaF = decayF + static_cast<size_t>(T) * Hv;
+      const int total = T * Hv;
+      hipLaunchKernelGGL(gatedDeltaNetUnpackGatesKernel,
+                         dim3(static_cast<unsigned>((total + 255) / 256)),
+                         dim3(256), 0, s, decayH, betaH, decayF, betaF, total,
+                         Hv, static_cast<int>(gate_stride));
+      decay = decayF;
+      beta = betaF;
+    } else if (element_size_bytes == 2 || element_size_bytes == 4) {
+      err = element_size_bytes == 2
+                ? dispatchRecurrentPackedGates<__half>(
+                      s, head_size_qk, qkv, decayH, betaH, cu, initial_state,
+                      a_log, dt_bias, output, final_state, T, B, L, Hqk, Hv,
+                      Dv, scale, static_cast<int>(gate_stride))
+                : dispatchRecurrentPackedGates<float>(
+                      s, head_size_qk, qkv, decayH, betaH, cu, initial_state,
+                      a_log, dt_bias, output, final_state, T, B, L, Hqk, Hv,
+                      Dv, scale, static_cast<int>(gate_stride));
+      if (err != hipSuccess) {
+        fprintf(stderr,
+                "[custom_kernels] hip_gated_delta_net: launch failed (%s)\n",
+                hipGetErrorString(err));
+        return static_cast<int>(err);
+      }
+      return 0;
+    }
+  }
   if (element_size_bytes == 2) {
     err = dispatchHeadSize<__half>(s, head_size_qk, qkv, decay, beta, cu,
                                    initial_state, a_log, dt_bias, output,
