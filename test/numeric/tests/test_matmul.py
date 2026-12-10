@@ -14,6 +14,8 @@ core, which is exactly where ``reference="cache"`` pays for itself:
 first run computes once, every subsequent run loads from disk.
 """
 
+import os
+
 import numpy as np
 import pytest
 from onnx import TensorProto, helper, numpy_helper
@@ -27,15 +29,18 @@ LLAMA_HIDDEN = 4096
 LLAMA_INTERMEDIATE = 14336
 
 
-def _make_matmul_model(input_shape: list[int], weight_shape: list[int]):
-    """Build a MatMul ONNX model with fp16 input X and constant fp16 weight W."""
-    X = helper.make_tensor_value_info("X", TensorProto.FLOAT16, input_shape)
+def _make_matmul_model(
+    input_shape: list[int], weight_shape: list[int], dtype=np.float16
+):
+    """Build a MatMul ONNX model with input X and constant weight W (fp16 unless given)."""
+    tp = helper.np_dtype_to_tensor_dtype(np.dtype(dtype))
+    X = helper.make_tensor_value_info("X", tp, input_shape)
     output_shape = input_shape[:-1] + [weight_shape[-1]]
-    Y = helper.make_tensor_value_info("Y", TensorProto.FLOAT16, output_shape)
+    Y = helper.make_tensor_value_info("Y", tp, output_shape)
     node = helper.make_node("MatMul", ["X", "W"], ["Y"])
 
     rng = np.random.default_rng(123)
-    w_data = rng.uniform(-0.5, 0.5, weight_shape).astype(np.float16)
+    w_data = rng.uniform(-0.5, 0.5, weight_shape).astype(dtype)
     w_init = numpy_helper.from_array(w_data, name="W")
     return make_model_from_nodes([node], [X], [Y], initializers=[w_init])
 
@@ -85,6 +90,58 @@ class TestMatMul:
         actual, expected = model_runner.run_sample(model, [x], reference="cpu")
         compare_outputs(actual, expected, atol=1e-3)
 
+    @pytest.mark.parametrize("rows", [2, 4, 5])  # 5: above the GEMV row cap
+    @pytest.mark.parametrize(
+        "k,n", [(2048, 32), (2048, 512), (2880, 128)], ids=["n32", "n512", "router"]
+    )
+    def test_matmul_few_rows(self, model_runner, rows, k, n):
+        """A few rows against a narrow weight, the rows of a verify call.
+
+        Up to 4 rows run the one-row GEMV once per row, so a row's output is
+        bit for bit what its own one-row call gives.
+        """
+        model = _make_matmul_model([1, rows, k], [k, n])
+
+        rng = np.random.default_rng(42)
+        x = rng.uniform(-1, 1, [1, rows, k]).astype(np.float16)
+
+        actual, expected = model_runner.run_sample(model, [x], reference="cpu")
+        compare_outputs(actual, expected, atol=1e-3)
+
+        # HIPDNN_EP_MATMUL_GEMV_MAX_M moves the cap (1 sends every row count
+        # above one to hipBLASLt).
+        try:
+            cap = int(os.environ.get("HIPDNN_EP_MATMUL_GEMV_MAX_M", "4"))
+        except ValueError:
+            cap = 4
+        if rows <= min(cap, 8):
+            one_row = _make_matmul_model([1, 1, k], [k, n])
+            for r in (0, rows - 1):
+                alone, _ = model_runner.run_sample(
+                    one_row, [x[:, r : r + 1]], reference="cpu"
+                )
+                np.testing.assert_array_equal(alone[0][0, 0], actual[0][0, r])
+
+    @pytest.mark.parametrize("dtype", [np.float16, np.float32], ids=["fp16", "fp32"])
+    @pytest.mark.parametrize("rows", [2, 3, 5, 8])
+    @pytest.mark.parametrize(
+        "k,n", [(2048, 32), (1024, 2048), (512, 20000)], ids=["n32", "n2048", "wide"]
+    )
+    def test_matmul_one_row_batches(self, model_runner, rows, k, n, dtype):
+        """One-row batches against a shared weight: [rows, 1, K] @ [K, N].
+
+        The runtime runs them as the dense [rows, K] @ [K, N] GEMM
+        (HIPDNN_EP_MATMUL_FOLD_BATCH_ROWS=0 keeps the batched call).
+        """
+        model = _make_matmul_model([rows, 1, k], [k, n], dtype)
+
+        rng = np.random.default_rng(42)
+        x = rng.uniform(-1, 1, [rows, 1, k]).astype(dtype)
+
+        actual, expected = model_runner.run_sample(model, [x], reference="cpu")
+        assert actual[0].shape == (rows, 1, n)
+        compare_outputs(actual, expected, atol=1e-3)
+
     @pytest.mark.parametrize("seq_len", SEQ_LENS)
     def test_matmul_qo_proj_llama_shape(self, model_runner, seq_len):
         """Llama Q/O projection: [1, S, 4096] @ [4096, 4096] -> [1, S, 4096]."""
@@ -112,3 +169,45 @@ class TestMatMul:
 
         actual, expected = model_runner.run_sample(model, [x])
         compare_outputs(actual, expected, atol=1e-3)
+
+    @staticmethod
+    def _model_b_dynamic_batch(a_shape, k, n):
+        """MatMul of a constant A and an input B whose batch dim is dynamic."""
+        tp = TensorProto.FLOAT16
+        rng = np.random.default_rng(654)
+        a = numpy_helper.from_array(
+            rng.uniform(-0.5, 0.5, a_shape).astype(np.float16), name="A"
+        )
+        B = helper.make_tensor_value_info("B", tp, ["batch", k, n])
+        Y = helper.make_tensor_value_info("Y", tp, ["batch", a_shape[-2], n])
+        model = make_model_from_nodes(
+            [helper.make_node("MatMul", ["A", "B"], ["Y"])], [B], [Y], initializers=[a]
+        )
+        return model, rng
+
+    @pytest.mark.parametrize("a_shape", [[24, 16], [1, 24, 16]], ids=["rank2", "unit"])
+    def test_matmul_b_dynamic_batch_one(self, model_runner, a_shape):
+        """A has no batch (or a unit one) and B's dynamic batch is 1 at run time.
+
+        The output must be [1, M, N]. The destination used to take its batch
+        from A's first dim, which is M for a rank-2 A.
+        """
+        model, rng = self._model_b_dynamic_batch(a_shape, 16, 8)
+        b = rng.uniform(-1, 1, [1, 16, 8]).astype(np.float16)
+        actual, expected = model_runner.run_sample(model, [b], reference="cpu")
+        assert actual[0].shape == (1, 24, 8)
+        compare_outputs(actual, expected, atol=1e-3)
+
+    @pytest.mark.parametrize("batch", [2, 3])
+    @pytest.mark.parametrize("a_shape", [[24, 16], [1, 24, 16]], ids=["rank2", "unit"])
+    def test_matmul_b_dynamic_batch_shape(self, model_runner, a_shape, batch):
+        """The output shape follows B's batch, whatever its size.
+
+        Only the shape is compared: the values of a matmul with a shared A
+        and a batch above 1 depend on the matmul lowering, not on the shape
+        of the destination.
+        """
+        model, rng = self._model_b_dynamic_batch(a_shape, 16, 8)
+        b = rng.uniform(-1, 1, [batch, 16, 8]).astype(np.float16)
+        actual, _ = model_runner.run_sample(model, [b], reference="cpu")
+        assert actual[0].shape == (batch, 24, 8)
