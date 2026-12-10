@@ -5,7 +5,7 @@
 
 // An ONNX Tile with repeats of 1, an Expand to the input's own shape and a
 // Cast to the input's own type lower to HIP ops that the canonicalizer
-// replaces by their input (lib/Dialect/IR/HipTileExpandCanonicalize.cpp and
+// replaces by their input (lib/Dialect/Hip/IR/HipTileExpandCanonicalize.cpp and
 // HipCastCanonicalize.cpp).
 
 module {

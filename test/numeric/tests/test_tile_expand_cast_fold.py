@@ -7,7 +7,7 @@
 to the input's own type.
 
 The canonicalizer replaces each by its input
-(lib/Dialect/IR/HipTileExpandCanonicalize.cpp and HipCastCanonicalize.cpp), so
+(lib/Dialect/Hip/IR/HipTileExpandCanonicalize.cpp and HipCastCanonicalize.cpp), so
 no kernel runs for them. The ops sit between two ops that compute, so each
 model has an output that only the forwarded value can produce. ONNX Runtime
 removes an identity Expand and a same-type Cast before the graph reaches the

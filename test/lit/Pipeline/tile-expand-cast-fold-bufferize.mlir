@@ -4,8 +4,8 @@
 // RUN: hip-mlir-opt --canonicalize --one-shot-bufferize="bufferize-function-boundaries function-boundary-type-conversion=identity-layout-map" --hip-promote-strided-operands --hip-use-output-allocator --split-input-file %s | FileCheck %s
 
 // What this file tests: the folds of a hip.expand that broadcasts nothing
-// (lib/Dialect/IR/HipTileExpandCanonicalize.cpp) and of a hip.cast to the
-// input's own type (lib/Dialect/IR/HipCastCanonicalize.cpp) through the buffer
+// (lib/Dialect/Hip/IR/HipTileExpandCanonicalize.cpp) and of a hip.cast to the
+// input's own type (lib/Dialect/Hip/IR/HipCastCanonicalize.cpp) through the buffer
 // passes that follow them in buildOnnxToHipPipelineTail.
 //
 // A fold hands the consumer the op's input, which was never the result of a

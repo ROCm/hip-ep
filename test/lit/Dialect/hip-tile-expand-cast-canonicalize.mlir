@@ -7,8 +7,8 @@
 // RUN: diff %t %t.again
 
 // A hip.tile that repeats nothing, a hip.expand that broadcasts nothing
-// (lib/Dialect/IR/HipTileExpandCanonicalize.cpp) and a hip.cast to the input's
-// own type (lib/Dialect/IR/HipCastCanonicalize.cpp) are replaced by their
+// (lib/Dialect/Hip/IR/HipTileExpandCanonicalize.cpp) and a hip.cast to the input's
+// own type (lib/Dialect/Hip/IR/HipCastCanonicalize.cpp) are replaced by their
 // input. Each KEEP case below differs from a folded one in the single fact
 // that makes the op change its input, or that leaves the fold unproven.
 

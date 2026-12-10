@@ -4207,7 +4207,7 @@ def Hip_CastOp : Hip_DpsOp_AutoReifyInfer<"cast"> {
 
   // Forwards the input of a cast to its own type, and folds a widening and
   // narrowing cast pair around ops that only move elements. See
-  // lib/Dialect/IR/HipCastCanonicalize.cpp.
+  // lib/Dialect/Hip/IR/HipCastCanonicalize.cpp.
   let hasCanonicalizer = 1;
 }
 
@@ -5849,7 +5849,7 @@ def Hip_TileOp : Hip_DpsOp_WithInfer<"tile"> {
   }];
 
   // Forwards the input of a Tile that repeats nothing. See
-  // lib/Dialect/IR/HipTileExpandCanonicalize.cpp.
+  // lib/Dialect/Hip/IR/HipTileExpandCanonicalize.cpp.
   let hasCanonicalizer = 1;
 }
 
@@ -5886,7 +5886,7 @@ def Hip_ExpandOp : Hip_DpsOp_WithInfer<"expand"> {
   }];
 
   // Forwards the input of an Expand that broadcasts nothing. See
-  // lib/Dialect/IR/HipTileExpandCanonicalize.cpp.
+  // lib/Dialect/Hip/IR/HipTileExpandCanonicalize.cpp.
   let hasCanonicalizer = 1;
 }
 
