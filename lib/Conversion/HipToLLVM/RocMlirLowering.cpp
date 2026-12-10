@@ -5,7 +5,10 @@
 
 #include "HipToLLVMUtils.h"
 
+#include "mlir/Dialect/Utils/StaticValueUtils.h"
 #include "mlir/IR/SymbolTable.h"
+
+#include <optional>
 
 namespace mlir {
 namespace hip {
@@ -145,8 +148,12 @@ struct RocMlirOpLowering : public ConvertOpToLLVMPattern<RocMlirOp> {
     //              void* kernargs, size_t size)
     SmallVector<Type, 7> paramTypes = {ptrType, ptrType, ptrType, i64Type,
                                        i64Type, ptrType, i64Type};
+    // annotateRocMlirAnyOrderLaunches cleared this kernel to overlap the
+    // kernels launched since the last ordinary launch.
+    bool anyOrder = prefill.empty() && op->hasAttr(kRocMlirAnyOrderAttr);
     FailureOr<LLVM::LLVMFuncOp> funcOp = LLVM::lookupOrCreateFn(
-        rewriter, module, kWrapRocMlir, paramTypes, i32Type);
+        rewriter, module, anyOrder ? kWrapRocMlirAnyOrder : kWrapRocMlir,
+        paramTypes, i32Type);
     if (failed(funcOp))
       return failure();
 
@@ -163,7 +170,165 @@ struct RocMlirOpLowering : public ConvertOpToLLVMPattern<RocMlirOp> {
   }
 };
 
+// --- any-order launches ------------------------------------------------------
+//
+// On one stream every kernel normally waits for the previous one. A kernel
+// launched with hipExtAnyOrderLaunch does not, while the next ordinary launch
+// still waits for everything before it. So consecutive hip.rocmlir ops form a
+// group that starts with an ordinary launch; a later op may join the group --
+// and overlap its members -- if it touches no bytes a member writes and writes
+// no bytes a member reads. (A fire module's two expand convolutions, which
+// read the same squeeze output and write the two halves of one concat, are
+// the typical case.) Byte ranges come from the bufferized views of each
+// operand; anything that cannot be resolved conflicts with everything.
+
+struct RocMlirAccess {
+  const void *root = nullptr; // identity of the underlying buffer
+  int64_t begin = 0;          // byte range [begin, end) within root
+  int64_t end = 0;
+  bool write = false;
+  bool unknown = false;
+};
+
+static std::optional<int64_t> memrefElementBytes(MemRefType type) {
+  Type element = type.getElementType();
+  if (element.isIndex())
+    return 8;
+  if (!element.isIntOrFloat())
+    return std::nullopt;
+  return (element.getIntOrFloatBitWidth() + 7) / 8;
+}
+
+// Byte range the kernel touches through `value`: rocMLIR kernels read and
+// write their operands densely from the first element.
+static RocMlirAccess resolveRocMlirAccess(Value value, bool write) {
+  RocMlirAccess access;
+  access.write = write;
+  access.unknown = true;
+  auto type = dyn_cast<MemRefType>(value.getType());
+  if (!type || !type.hasStaticShape())
+    return access;
+  std::optional<int64_t> bytes = memrefElementBytes(type);
+  SmallVector<int64_t> strides;
+  int64_t offset = 0;
+  if (!bytes || failed(type.getStridesAndOffset(strides, offset)) ||
+      ShapedType::isDynamic(offset))
+    return access;
+  int64_t begin = offset * *bytes;
+  // Walk to the buffer: memref.view and hip.packed_view move the aligned
+  // pointer (their sources have no offset of their own); the other views keep
+  // it and carry their offset in the result type, already counted above.
+  Value v = value;
+  while (true) {
+    if (auto arg = dyn_cast<BlockArgument>(v)) {
+      access.root = arg.getAsOpaquePointer();
+      break;
+    }
+    Operation *def = v.getDefiningOp();
+    auto noOffset = [](Value src) {
+      auto t = dyn_cast<MemRefType>(src.getType());
+      SmallVector<int64_t> s;
+      int64_t o = 0;
+      return t && succeeded(t.getStridesAndOffset(s, o)) && o == 0;
+    };
+    if (auto view = dyn_cast<memref::ViewOp>(def)) {
+      std::optional<int64_t> shift = getConstantIntValue(view.getByteShift());
+      if (!shift || !noOffset(view.getSource()))
+        return access;
+      begin += *shift;
+      v = view.getSource();
+    } else if (auto packed = dyn_cast<PackedViewOp>(def)) {
+      std::optional<int64_t> elems =
+          getConstantIntValue(packed.getElementOffset());
+      auto srcType = dyn_cast<MemRefType>(packed.getSource().getType());
+      std::optional<int64_t> srcBytes =
+          srcType ? memrefElementBytes(srcType) : std::nullopt;
+      if (!elems || !srcBytes || !noOffset(packed.getSource()))
+        return access;
+      begin += *elems * *srcBytes;
+      v = packed.getSource();
+    } else if (isa<memref::ReinterpretCastOp, memref::SubViewOp, memref::CastOp,
+                   memref::CollapseShapeOp, memref::ExpandShapeOp>(def)) {
+      v = def->getOperand(0);
+    } else if (auto meta = dyn_cast<memref::ExtractStridedMetadataOp>(def)) {
+      if (v != meta.getBaseBuffer())
+        return access;
+      v = meta.getSource();
+    } else if (auto pool = dyn_cast<GetPoolOp>(def)) {
+      // One pool per domain, however many hip.get_pool ops name it. Odd
+      // values never collide with the (aligned) pointers used for others.
+      access.root = reinterpret_cast<const void *>(
+          static_cast<uintptr_t>(pool.getDomainId()) * 2 + 1);
+      break;
+    } else if (isa<GetConstantOp, AllocOutputOp>(def)) {
+      access.root = v.getAsOpaquePointer();
+      break;
+    } else {
+      return access;
+    }
+  }
+  access.unknown = false;
+  access.begin = begin;
+  access.end = begin + type.getNumElements() * *bytes;
+  return access;
+}
+
+static bool rocMlirAccessesConflict(const RocMlirAccess &a,
+                                    const RocMlirAccess &b) {
+  if (a.unknown || b.unknown)
+    return true;
+  if (a.root != b.root || (!a.write && !b.write))
+    return false;
+  return a.begin < b.end && b.begin < a.end;
+}
+
 } // namespace
+
+void annotateRocMlirAnyOrderLaunches(ModuleOp module) {
+  MLIRContext *ctx = module.getContext();
+  module.walk([&](func::FuncOp func) {
+    for (Block &block : func.getBody()) {
+      SmallVector<RocMlirAccess> group;
+      bool open = false;
+      for (Operation &op : block) {
+        if (auto rocmlir = dyn_cast<RocMlirOp>(op)) {
+          SmallVector<RocMlirAccess> accesses;
+          for (Value in : rocmlir.getInputs())
+            accesses.push_back(resolveRocMlirAccess(in, /*write=*/false));
+          for (Value out : rocmlir.getOutputs())
+            accesses.push_back(resolveRocMlirAccess(out, /*write=*/true));
+          // A pre-filled kernel must not overlap the fill queued before it.
+          bool joins =
+              open && rocmlir.getPrefill().empty() &&
+              llvm::none_of(accesses, [&](const RocMlirAccess &a) {
+                return llvm::any_of(group, [&](const RocMlirAccess &b) {
+                  return rocMlirAccessesConflict(a, b);
+                });
+              });
+          if (joins) {
+            rocmlir->setAttr(kRocMlirAnyOrderAttr, UnitAttr::get(ctx));
+            group.append(accesses);
+          } else {
+            rocmlir->removeAttr(kRocMlirAnyOrderAttr);
+            group = std::move(accesses);
+            open = true;
+          }
+          continue;
+        }
+        // Address arithmetic and views queue no GPU work and leave the group
+        // open; any other op may, so the next kernel starts a new group.
+        if (isa<memref::ViewOp, PackedViewOp, memref::ReinterpretCastOp,
+                memref::SubViewOp, memref::CastOp, memref::CollapseShapeOp,
+                memref::ExpandShapeOp, memref::ExtractStridedMetadataOp,
+                GetConstantOp, AllocOutputOp>(op) ||
+            isa<arith::ArithDialect>(op.getDialect()))
+          continue;
+        group.clear();
+        open = false;
+      }
+    }
+  });
+}
 
 void populateRocMlirLoweringPatterns(const LLVMTypeConverter &converter,
                                      RewritePatternSet &patterns) {

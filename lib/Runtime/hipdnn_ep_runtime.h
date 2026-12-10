@@ -925,6 +925,15 @@ int wrap_rocmlir(RuntimeState *state, const char *kernel_binary,
                  char *func_name, int64_t block_size, int64_t grid_size,
                  void *kernargs, size_t size);
 
+// Same as wrap_rocmlir, but launched with hipExtAnyOrderLaunch: the kernel may
+// start before the kernels queued since the last ordinary launch have
+// finished. The compiler emits it only for a kernel that neither reads nor
+// writes anything those kernels write, nor writes what they read; the next
+// ordinary launch still waits for all of them.
+int wrap_rocmlir_any_order(RuntimeState *state, const char *kernel_binary,
+                           char *func_name, int64_t block_size,
+                           int64_t grid_size, void *kernargs, size_t size);
+
 // Fills `count` elements of `element_bytes` (1, 2 or 4) at `buffer` with the
 // low bits of `pattern`, on the state's stream. The generated IR calls it
 // before wrap_rocmlir for each kernel argument that rocMLIR marks
