@@ -713,8 +713,8 @@ jobs:
           steps.cache-oga.outputs.cache-hit != 'true' &&
           ((github.event_name == 'push' && github.ref == 'refs/heads/main') ||
            (env.OGA_CACHE_NAMESPACE == 'dflash' &&
-            (github.ref == 'refs/heads/feat/dflash' ||
-             (github.event_name == 'pull_request' && github.head_ref == 'feat/dflash' &&
+            (github.ref == 'refs/heads/feat/dflash2' ||
+             (github.event_name == 'pull_request' && github.head_ref == 'feat/dflash2' &&
               github.event.pull_request.head.repo.full_name == github.repository))))
         continue-on-error: true
         uses: actions/cache/save@9255dc7a253b0ccc959486e2bca901246202afeb # v5.0.1
