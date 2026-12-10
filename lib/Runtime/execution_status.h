@@ -29,7 +29,8 @@ public:
     if (!stream || !error ||
         hipMemsetAsync(error, 0xff, sizeof(int), stream) != hipSuccess) {
       std::fprintf(stderr, "Cannot record HIP runtime execution failure\n");
-      std::abort();
+      hipdnn_ep_state_record_execution_status(
+          state_, HIPDNN_EP_ERR_DEVICE_EXECUTION_FAILED);
     }
   }
 
