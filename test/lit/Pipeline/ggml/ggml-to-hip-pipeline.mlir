@@ -4,6 +4,7 @@
 // A module of the ggml dialect takes the ggml-to-hip pipeline, of the schema
 // the frontend emits; HIPDNN_EP_PIPELINE may name the pipeline too.
 //
+// REQUIRES: llvm-dis
 // RUN: split-file %s %t
 // RUN: hip-compiler %t/selected.mlir -o %t/selected.bc
 // RUN: llvm-dis %t/selected.bc -o - | FileCheck %s --check-prefix=SELECTED
