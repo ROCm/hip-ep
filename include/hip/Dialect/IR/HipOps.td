@@ -1510,13 +1510,17 @@ def Hip_RoundedRmsNormOp : Hip_DpsOp_AutoReifyInfer<"rounded_rms_norm"> {
     For each 64-element row, widen the input to FP32 and compute
     `rms = sqrt(mean(x*x) + epsilon)`. Round `x / rms` to FP16, then
     multiply by the shared 64-element FP16 gain in FP16. Unlike `rms_norm`,
-    the first rounding is observable even when the gain is not one.
+    the first rounding is observable even when the gain is not one. If a
+    singleton FP16 post-scale is present, multiply the rounded gain result
+    by it in FP16. Neither multiplication may be reassociated.
   }];
   let arguments = (ins Hip_ContextType:$ctx, Hip_TensorOrMemRef:$input,
-                       Hip_TensorOrMemRef:$gain, Hip_TensorOrMemRef:$output,
+                       Hip_TensorOrMemRef:$gain, Optional<Hip_TensorOrMemRef>:$post_scale,
+                       Hip_TensorOrMemRef:$output,
                        F32Attr:$epsilon);
   let assemblyFormat = [{
-    `(` $ctx `)` `ins` `(` $input `,` $gain `:` type($input) `,` type($gain) `)`
+    `(` $ctx `)` `ins` `(` $input `,` $gain (`,` $post_scale^)? `:`
+    type($input) `,` type($gain) (`,` type($post_scale)^)? `)`
     `outs` `(` $output `:` type($output) `)`
     attr-dict (`:` type($result_tensors)^)?
   }];

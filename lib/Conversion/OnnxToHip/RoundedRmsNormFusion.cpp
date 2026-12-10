@@ -137,9 +137,88 @@ struct RoundedRmsNormFusion : RewritePattern {
       Value x = cast->getOperand(0);
       Value init = createEmptyTensor(rewriter, mul->getLoc(), out, x);
       rewriter.replaceOpWithNewOp<RoundedRmsNormOp>(
-          mul, *ctx, x, gain, init, rewriter.getF32FloatAttr(*eps));
+          mul, *ctx, x, gain, Value{}, init, rewriter.getF32FloatAttr(*eps));
       for (Operation *op : {round, div, sqrt, add, mean, square, cast})
         rewriter.eraseOp(op);
+      return success();
+    }
+    return failure();
+  }
+};
+
+// Do not evaluate this expression on the host. Pass its actual device tensor
+// to the kernel so casts, sqrt and division keep their backend semantics.
+bool isConstantScalarExpr(Value v, unsigned depth = 0) {
+  auto ty = dyn_cast<RankedTensorType>(v.getType());
+  if (!ty || ty.getEncoding() || !ty.hasStaticShape() ||
+      ty.getNumElements() != 1 || depth > 8)
+    return false;
+  if (auto c = getConstantDense(v))
+    return c.getType() == ty;
+  Operation *op = v.getDefiningOp();
+  if (!op || op->getNumResults() != 1)
+    return false;
+  StringRef name = op->getName().getStringRef();
+  if (name == "onnx.Unsqueeze" && op->getNumOperands() == 2 &&
+      getConstantDense(op->getOperand(1)))
+    return isConstantScalarExpr(op->getOperand(0), depth + 1);
+  if ((name == "onnx.Sqrt" || name == "onnx.Cast" ||
+       name == "onnx.Transpose") &&
+      op->getNumOperands() == 1)
+    return isConstantScalarExpr(op->getOperand(0), depth + 1);
+  return name == "onnx.Div" && op->getNumOperands() == 2 &&
+         isConstantScalarExpr(op->getOperand(0), depth + 1) &&
+         isConstantScalarExpr(op->getOperand(1), depth + 1);
+}
+
+// A uniform multiply distributes over concatenation without changing row
+// order. Update all leaves atomically; a shared result or unrecognized input
+// leaves the whole multiply in place, including the other concat branches.
+struct RoundedRmsPostScale : RewritePattern {
+  explicit RoundedRmsPostScale(MLIRContext *ctx)
+      : RewritePattern("onnx.Mul", /*benefit=*/1, ctx) {}
+
+  LogicalResult matchAndRewrite(Operation *mul,
+                                PatternRewriter &rewriter) const override {
+    if (mul->getNumOperands() != 2 || mul->getNumResults() != 1 ||
+        !mul->getResult(0).hasOneUse())
+      return failure();
+    auto out = dyn_cast<RankedTensorType>(mul->getResult(0).getType());
+    if (!out || out.getEncoding() || !out.hasStaticShape() ||
+        !out.getElementType().isF16() || !out.getRank() ||
+        out.getShape().back() != 64)
+      return failure();
+    for (unsigned i : {0u, 1u}) {
+      Value data = mul->getOperand(i), scale = mul->getOperand(1 - i);
+      auto ty = dyn_cast<RankedTensorType>(scale.getType());
+      if (data.getType() != out || !data.hasOneUse() || !ty ||
+          !ty.getElementType().isF16() || ty.getRank() > out.getRank() ||
+          !isConstantScalarExpr(scale))
+        continue;
+      SmallVector<Value> leaves{data};
+      if (Operation *cat = onnxProducer(data, "onnx.Concat")) {
+        auto axis = cat->getAttrOfType<IntegerAttr>("axis");
+        if (!axis || cat->getNumOperands() < 2 ||
+            axis.getInt() < -out.getRank() || axis.getInt() >= out.getRank() ||
+            axis.getInt() == -1 || axis.getInt() == out.getRank() - 1)
+          continue;
+        leaves.assign(cat->operand_begin(), cat->operand_end());
+      }
+      if (!llvm::all_of(leaves, [&](Value v) {
+            auto rms = v.getDefiningOp<RoundedRmsNormOp>();
+            auto leafTy = dyn_cast<RankedTensorType>(v.getType());
+            return rms && !rms.getPostScale() && v.hasOneUse() && leafTy &&
+                   !leafTy.getEncoding() && leafTy.hasStaticShape() &&
+                   scale.getDefiningOp()->getBlock() == rms->getBlock() &&
+                   scale.getDefiningOp()->isBeforeInBlock(rms);
+          }))
+        continue;
+      for (Value v : leaves) {
+        auto rms = v.getDefiningOp<RoundedRmsNormOp>();
+        rewriter.modifyOpInPlace(
+            rms, [&] { rms.getPostScaleMutable().assign(scale); });
+      }
+      rewriter.replaceOp(mul, data);
       return success();
     }
     return failure();
@@ -150,6 +229,6 @@ struct RoundedRmsNormFusion : RewritePattern {
 
 void populateRoundedRmsNormFusionPatterns(RewritePatternSet &patterns,
                                           MLIRContext *ctx) {
-  patterns.add<RoundedRmsNormFusion>(ctx);
+  patterns.add<RoundedRmsNormFusion, RoundedRmsPostScale>(ctx);
 }
 } // namespace mlir::hip

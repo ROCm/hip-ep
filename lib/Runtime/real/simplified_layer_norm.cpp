@@ -131,6 +131,18 @@ int wrap_rounded_rms_norm(RuntimeState *state, void *input, void *gain,
                               output, rows, epsilon);
 }
 
+int wrap_rounded_rms_norm_scaled(RuntimeState *state, void *input, void *gain,
+                                 void *output, int64_t rows, float epsilon,
+                                 void *post_scale) {
+  if (!state)
+    return -1;
+  OP_PROFILE(
+      "rounded_rms_norm_scaled", [&] { return std::to_string(rows) + "x64"; },
+      state);
+  return hip_rounded_rms_norm_scaled(hipdnn_ep_state_get_stream(state), input,
+                                     gain, output, rows, epsilon, post_scale);
+}
+
 int wrap_gated_rms_norm(RuntimeState *state, void *input, void *scale,
                         void *gate, void *output, int64_t input_num_elements,
                         int64_t norm_size, int64_t element_size_bytes,
