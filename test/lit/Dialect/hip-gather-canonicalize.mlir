@@ -8,7 +8,7 @@
 
 // A hip.gather that is the only reader of a hip.layer_norm, along an axis in
 // front of the normalized ones, moves in front of the norm
-// (lib/Dialect/IR/HipGatherCanonicalize.cpp). Each KEEP case below differs
+// (lib/Dialect/Hip/IR/HipGatherCanonicalize.cpp). Each KEEP case below differs
 // from a rewritten one in the single fact that makes the two ops not commute,
 // or the rewrite not a gain.
 

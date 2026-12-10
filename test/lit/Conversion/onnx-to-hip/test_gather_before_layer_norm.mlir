@@ -4,7 +4,7 @@
 // RUN: hip-mlir-opt --hip-add-context-arg --convert-onnx-to-hip --canonicalize %s | FileCheck %s
 
 // An ONNX Gather that reads tokens of a LayerNormalization result gathers
-// them first after conversion (lib/Dialect/IR/HipGatherCanonicalize.cpp).
+// them first after conversion (lib/Dialect/Hip/IR/HipGatherCanonicalize.cpp).
 
 module {
   func.func @main_graph(%arg0: tensor<4xf32>) -> tensor<4xf32> {

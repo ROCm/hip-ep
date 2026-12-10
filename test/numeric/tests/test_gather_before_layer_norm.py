@@ -6,7 +6,7 @@
 """A Gather that reads tokens of a LayerNormalization result.
 
 The canonicalizer gathers the tokens first and normalizes only those
-(lib/Dialect/IR/HipGatherCanonicalize.cpp). The models that gather along the
+(lib/Dialect/Hip/IR/HipGatherCanonicalize.cpp). The models that gather along the
 normalized axis, or that also return the normalized tensor, keep their order.
 """
 

@@ -2668,7 +2668,7 @@ def Hip_GatherOp : Hip_DpsOp_WithInfer<"gather"> {
   }];
 
   // Gathers the rows of a hip.layer_norm before normalizing them. See
-  // lib/Dialect/IR/HipGatherCanonicalize.cpp.
+  // lib/Dialect/Hip/IR/HipGatherCanonicalize.cpp.
   let hasCanonicalizer = 1;
 }
 
