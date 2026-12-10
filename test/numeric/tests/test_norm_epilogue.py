@@ -327,6 +327,36 @@ class TestNormEpilogue:
         atol, rtol = _TOLERANCE[dtype]
         compare_outputs(actual, expected, atol=atol, rtol=rtol)
 
+    @pytest.mark.parametrize("epilogue", ["add", "add_leaky"])
+    def test_residual_of_refined_norm_result(self, model_runner, epilogue):
+        """A graph that declares the batch of X as a symbol and annotates the
+        norm's result, like the residual, with its static shape. The residual
+        then has the type of the norm's result but not of the norm's input,
+        and the fused norm takes the two as they are."""
+        shape, kind, groups, dtype = [1, 16, 32, 32], "in", 16, np.float32
+        seed = zlib.crc32(f"refined-{epilogue}".encode())
+        reference = _model(shape, kind, groups, epilogue, dtype, seed, reference=True)
+        model = _model(shape, kind, groups, epilogue, dtype, seed)
+        batch = model.graph.input[0].type.tensor_type.shape.dim[0]
+        batch.ClearField("dim_value")
+        batch.dim_param = "N"
+        stored = {name for node in model.graph.node for name in node.output} - {"Y"}
+        for name in sorted(stored):
+            model.graph.value_info.append(
+                helper.make_tensor_value_info(name, _TENSOR_PROTO[dtype], shape)
+            )
+        rng = np.random.default_rng(seed)
+        offset = rng.uniform(-3, 3, [shape[1], 1, 1])
+        inputs = [
+            (rng.uniform(-1, 1, shape) + offset).astype(dtype),
+            rng.uniform(-1, 1, shape).astype(dtype),
+        ]
+        actual, expected = model_runner.run_sample(
+            model, inputs, reference_model=reference
+        )
+        atol, rtol = _TOLERANCE[dtype]
+        compare_outputs(actual, expected, atol=atol, rtol=rtol)
+
     def test_residual_cancels_rounded_norm(self, model_runner):
         """fp16 Add(norm, r) where r cancels the norm as the fp16 tensor holds
         it. The norm is 1000 + 0.1 * z with |z| < 2, which fp16 (spacing 0.5

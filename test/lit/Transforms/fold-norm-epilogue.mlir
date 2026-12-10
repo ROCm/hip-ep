@@ -14,6 +14,8 @@
 //    3-wide window removes 2, so the norm has x's extents
 // 2. Relu(Add(InstanceNormalization(x), x))      -> residual and activation 2
 // 3. LeakyRelu(Add(x, GroupNormalization(x)))    -> residual and activation 3
+// 6. Norm result (and residual) with a static batch where the input's is
+//    dynamic                                     -> residual
 //
 // Negative cases:
 // 4. Residual from an unrelated argument of the same dynamic type
@@ -121,4 +123,26 @@ module {
   // CHECK: hip.add
   // CHECK-NOT: hip.group_norm
   // CHECK: return
+
+  // --- Case 6: norm result refined past its input ---
+  // The residual has the type of the norm's result, whose batch is static
+  // where the input's is dynamic; H and W trace to x on both sides.
+  func.func @refined_result(%X: tensor<?x8x?x?xf32>, %S: tensor<8xf32>, %B: tensor<8xf32>) -> tensor<1x8x?x?xf32> {
+    %r = "onnx.Relu"(%X) : (tensor<?x8x?x?xf32>) -> tensor<1x8x?x?xf32>
+    %n = "onnx.InstanceNormalization"(%X, %S, %B) {epsilon = 1.000000e-05 : f32} : (tensor<?x8x?x?xf32>, tensor<8xf32>, tensor<8xf32>) -> tensor<1x8x?x?xf32>
+    %y = "onnx.Add"(%n, %r) : (tensor<1x8x?x?xf32>, tensor<1x8x?x?xf32>) -> tensor<1x8x?x?xf32>
+    return %y : tensor<1x8x?x?xf32>
+  }
+
+  // CHECK-LABEL: func.func @refined_result
+  // CHECK-SAME: (%[[CTX:.*]]: !hip.context, %[[X:.*]]: tensor<?x8x?x?xf32>, %[[S:.*]]: tensor<8xf32>, %[[B:.*]]: tensor<8xf32>)
+  // CHECK: %[[R:.*]] = hip.max(%[[CTX]]) ins(%[[X]],
+  // CHECK-NOT: hip.instance_norm
+  // CHECK-NOT: hip.add
+  // CHECK: %[[Y:.*]] = hip.group_norm(%[[CTX]]) ins(%[[X]], %[[S]], %[[B]] : tensor<?x8x?x?xf32>,
+  // CHECK-SAME: residual(%[[R]] : tensor<1x8x?x?xf32>)
+  // CHECK-SAME: outs(%{{.*}} : tensor<1x8x?x?xf32>)
+  // CHECK-SAME: groups = 8 : i64
+  // CHECK-NOT: hip.add
+  // CHECK: return %[[Y]]
 }
