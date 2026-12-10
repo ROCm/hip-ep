@@ -15,18 +15,23 @@
 // and the file for hits: every problem is searched in that space and its
 // winner replaces the file's row.
 //
-// The switch value (HIPDNN_EP_ROCMLIR_PROBLEM_CACHE_RW, or the tool's flag):
-//   - unset or empty: on, with a generated file (the default);
-//   - 0, false, off, no: off, so only the shipped LUT is consulted;
-//   - 1, true, on, yes: on, with a generated file;
-//   - anything else: on, and the value is the JSON file to use.
+// The switch (HIPDNN_EP_ROCMLIR_PROBLEM_CACHE_RW, or --enable-problem-cache-rw
+// [=value] on the tool, which overrides the variable) only turns the cache on
+// or off. It never names the file.
+//   - not set, or a bare --enable-problem-cache-rw: on;
+//   - 1, true, on, yes: on;
+//   - 0, false, off, no: off;
+//   - any other value, including an empty one: on, with a warning.
 //
-// The generated file is <cache dir>/rocmlir_problem_cache_<arch>.json, so
-// every later run on the same GPU finds the winners of the earlier ones. The
-// cache dir is HIPDNN_EP_ROCMLIR_PROBLEM_CACHE_DIR when set, otherwise hipep/
-// in the user cache directory (XDG_CACHE_HOME or ~/.cache on Linux,
-// %LOCALAPPDATA% on Windows). The arch is in the name because a table is for
-// one gpu_arch and a table for another is refused.
+// The file is always <cache dir>/rocmlir_problem_cache_<arch>.json, so every
+// later run on the same GPU finds the winners of the earlier ones. The cache
+// dir is HIPDNN_EP_ROCMLIR_PROBLEM_CACHE_DIR when set, otherwise hipep/ in the
+// user cache directory (XDG_CACHE_HOME or ~/.cache on Linux, %LOCALAPPDATA%
+// on Windows). The arch is in the name because a table is for one gpu_arch
+// and a table for another is refused.
+//
+// The messages below are shared so the provider and the tool say the same
+// thing. Each caller adds its own prefix.
 
 #ifndef HIP_COMPILER_ROCMLIRPROBLEMCACHE_H
 #define HIP_COMPILER_ROCMLIRPROBLEMCACHE_H
@@ -38,50 +43,85 @@
 #include "llvm/ADT/StringRef.h"
 #include "llvm/Support/Path.h"
 
+#include <optional>
 #include <string>
 
 namespace mlir {
 namespace hip {
 
+enum class ProblemCacheRwValue { On, Off, Unrecognized };
+
+// 0, false, off and no turn the cache off. 1, true, on and yes turn it on.
+// Anything else, an empty value included, is Unrecognized: the cache is on,
+// and the caller warns.
+inline ProblemCacheRwValue classifyProblemCacheRw(llvm::StringRef value) {
+  const std::string lowered = value.lower();
+  if (lowered == "0" || lowered == "false" || lowered == "off" ||
+      lowered == "no")
+    return ProblemCacheRwValue::Off;
+  if (lowered == "1" || lowered == "true" || lowered == "on" ||
+      lowered == "yes")
+    return ProblemCacheRwValue::On;
+  return ProblemCacheRwValue::Unrecognized;
+}
+
+// The warning for an Unrecognized value. The cache is on.
+inline std::string problemCacheRwUnrecognizedMessage(llvm::StringRef value) {
+  return "problem cache switch '" + value.str() +
+         "' is not a recognized value; the problem cache stays on. Use 0, "
+         "false, off or no to turn it off";
+}
+
+// The switch is set but autotune is off, so the file is never touched.
+inline std::string problemCacheRwAutotuneOffMessage(llvm::StringRef path) {
+  return "problem cache ignored: autotune is off, so " + path.str() +
+         " is not read or updated";
+}
+
+// The file failed its check before the compile. \p error names the file.
+inline std::string problemCacheRwBadFileMessage(llvm::StringRef error) {
+  return "problem cache ignored, not read or updated: " + error.str();
+}
+
+// The merge after the compile could not write the file.
+inline std::string problemCacheRwUpdateFailedMessage(llvm::StringRef path) {
+  return "failed to update problem cache " + path.str() +
+         "; the output is written anyway";
+}
+
 struct ProblemCacheRwSetting {
   // Empty when the cache is off.
   std::string path;
-  // The user set the switch, or named the file. A default that does not apply
-  // stays silent; a request that does not apply is reported, and a file that
-  // cannot be used stops the tool.
+  // The switch was set. A default that does not apply stays silent; a request
+  // that does not apply is reported.
   bool requested = false;
-  // The file name was generated rather than given.
-  bool generated = false;
+  // Not empty for an Unrecognized value. The cache is on.
+  std::string warning;
 };
 
-// The switch value of HIPDNN_EP_ROCMLIR_PROBLEM_CACHE_RW; "" when unset.
-inline std::string problemCacheRwEnv() {
-  return hip_get_env("HIPDNN_EP_ROCMLIR_PROBLEM_CACHE_RW");
+// The value of HIPDNN_EP_ROCMLIR_PROBLEM_CACHE_RW. std::nullopt when it is
+// not set at all; an empty value is set, and is Unrecognized.
+inline std::optional<std::string> problemCacheRwEnv() {
+  std::string value;
+  if (!hip_env_lookup("HIPDNN_EP_ROCMLIR_PROBLEM_CACHE_RW", value))
+    return std::nullopt;
+  return value;
 }
 
-// False for 0, false, off and no. \p value is the switch value; "" is on.
-inline bool problemCacheRwOn(llvm::StringRef value) {
-  const std::string lowered = value.lower();
-  return !(lowered == "0" || lowered == "false" || lowered == "off" ||
-           lowered == "no");
-}
-
-// Resolves \p value for the GPU \p arch. Creates nothing on disk.
-inline ProblemCacheRwSetting resolveProblemCacheRw(llvm::StringRef arch,
-                                                   llvm::StringRef value) {
+// Resolves \p value for the GPU \p arch. std::nullopt is the default, on, with
+// no warning. Creates nothing on disk.
+inline ProblemCacheRwSetting
+resolveProblemCacheRw(llvm::StringRef arch,
+                      const std::optional<std::string> &value) {
   ProblemCacheRwSetting result;
-  result.requested = !value.empty();
-  if (!problemCacheRwOn(value))
-    return result;
-  const std::string lowered = value.lower();
-  const bool generatedName = lowered.empty() || lowered == "1" ||
-                             lowered == "true" || lowered == "on" ||
-                             lowered == "yes";
-  if (!generatedName) {
-    result.path = value.str();
-    return result;
+  result.requested = value.has_value();
+  if (value) {
+    const ProblemCacheRwValue kind = classifyProblemCacheRw(*value);
+    if (kind == ProblemCacheRwValue::Off)
+      return result;
+    if (kind == ProblemCacheRwValue::Unrecognized)
+      result.warning = problemCacheRwUnrecognizedMessage(*value);
   }
-  result.generated = true;
 
   llvm::SmallString<256> dir(
       hip_get_env("HIPDNN_EP_ROCMLIR_PROBLEM_CACHE_DIR"));
