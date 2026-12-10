@@ -10,7 +10,7 @@ enum OutputMode : int {
 
 // The rocMLIR selection of one session, already resolved by the caller
 // (hip::compiler::resolveRocMlirSettings: provider option > env > default).
-// See include/hip/Compiler/RocMlirArtifactTarget.h.
+// See include/hip/Compiler/RocMlir/RocMlirArtifactTarget.h.
 table RocMlirSelection {
   enabled: bool = false;
   // "" = shipped LUT, then the quick space on a miss; quick | full |
