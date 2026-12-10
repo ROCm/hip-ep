@@ -118,6 +118,7 @@ struct Job {
   std::vector<xrt::run> runs;
   std::vector<std::pair<Stage *, void *>> decodes; // C stage -> out column base
   bool direct_int4 = false;
+  bool bounded_bfp = false;
   int ldc = 0;                                     // out row stride (N)
   int rows = 0;
   int reduction = 0;
@@ -140,10 +141,10 @@ struct Npu {
   std::unordered_map<std::uint64_t, Stage> weights; // Bptr ^ slice
   std::unordered_map<int, Stage> w_scratch; // uncached (shape,slice,par)
   std::size_t weight_bytes = 0;
-  // All cached weight packs and their SDMA copies use pack_s in FIFO order.
-  // Only the XRT mappings survive per weight; the device workspace is shared.
+  // Gate/up weight packs and their SDMA copies use pack_s in FIFO order.
   void *weight_pack_dev = nullptr;
   std::size_t weight_pack_bytes = 0;
+  std::size_t bounded_weight_slots = 0;
   bool direct_active = false;
   std::unique_ptr<xrt::hw_context> direct_ctx;
   std::unique_ptr<xrt::kernel> direct_kern;
@@ -276,6 +277,7 @@ bool StageAlloc(Npu *n, Stage &s, std::size_t bytes, bool device_scratch = true)
 void WorkerLoop(Npu *n) {
   bool reported_completion = false;
   bool reported_direct_completion = false;
+  bool reported_bounded_completion = false;
   for (;;) {
     Job job;
     {
@@ -333,13 +335,16 @@ void WorkerLoop(Npu *n) {
       fprintf(stderr, "npu: decode stream failed, NPU offload disabled\n");
       failed = true;
     }
-    bool &reported = job.direct_int4 ? reported_direct_completion : reported_completion;
+    bool &reported = job.direct_int4 ? reported_direct_completion
+                       : job.bounded_bfp ? reported_bounded_completion
+                                         : reported_completion;
     if (!reported && !failed && !job.runs.empty() &&
         job.runs.size() == job.decodes.size()) {
       reported = true;
       fprintf(stderr,
               "npu: %sfirst split completed: M=%d N=%d K=%d launches=%zu\n",
-              job.direct_int4 ? "direct INT4 " : "", job.rows, job.ldc, job.reduction, job.runs.size());
+              job.direct_int4 ? "direct INT4 " : job.bounded_bfp ? "bounded BFP " : "",
+              job.rows, job.ldc, job.reduction, job.runs.size());
     }
     {
       std::lock_guard<std::mutex> lk(n->q_mu);
@@ -670,6 +675,19 @@ Stage *WeightSliceFor(Npu *n, void *stream, const void *B, const void *scales,
     return DirectWeightFor(n, static_cast<hipStream_t>(stream), B, scales, zeros,
                            slice, pack);
   const std::size_t bytes = StreamBytes(kSliceCols, K);
+  // Scratch keys below 128 belong to shape 0 (gate/up), indexed by slice
+  // and call parity. Down projection keeps its own device scratch per slot.
+  const bool bounded = scratch_key >= 0 && scratch_key < 128;
+  const bool shared_pack = scratch_key < 0 || bounded;
+  if (pack && shared_pack) {
+    if (!n->weight_pack_dev) {
+      if (hipMalloc(&n->weight_pack_dev, bytes) != hipSuccess)
+        return nullptr;
+      n->weight_pack_bytes = bytes;
+    }
+    if (bytes > n->weight_pack_bytes)
+      return nullptr;
+  }
   const std::uint64_t key = reinterpret_cast<std::uintptr_t>(B) * 31u +
                             static_cast<std::uint32_t>(slice);
   Stage pending;
@@ -680,9 +698,16 @@ Stage *WeightSliceFor(Npu *n, void *stream, const void *B, const void *scales,
       if (!pack)
         return nullptr;
       Stage s;
-      if (!StageAlloc(n, s, bytes))
+      if (!StageAlloc(n, s, bytes, !bounded))
         return nullptr;
       slot = &n->w_scratch.emplace(scratch_key, std::move(s)).first->second;
+      if (bounded) {
+        ++n->bounded_weight_slots;
+        if (std::getenv("HIPDNN_EP_NPU_MEMORY"))
+          fprintf(stderr, "npu: bounded BFP pool slots=%zu xrt_bytes=%zu hip_pack_bytes=%zu\n",
+                  n->bounded_weight_slots, n->bounded_weight_slots * bytes,
+                  n->weight_pack_bytes);
+      }
     } else {
       slot = &it->second;
     }
@@ -701,18 +726,11 @@ Stage *WeightSliceFor(Npu *n, void *stream, const void *B, const void *scales,
               kWeightCacheCap >> 30);
       return nullptr;
     }
-    if (!n->weight_pack_dev) {
-      if (hipMalloc(&n->weight_pack_dev, bytes) != hipSuccess)
-        return nullptr;
-      n->weight_pack_bytes = bytes;
-    }
-    // Cached weights are currently gate/up with one fixed K. Reject a larger
-    // request rather than resizing storage still referenced by queued copies.
-    if (bytes > n->weight_pack_bytes || !StageAlloc(n, pending, bytes, false))
+    if (!StageAlloc(n, pending, bytes, false))
       return nullptr;
     slot = &pending;
   }
-  void *pack_dev = scratch_key < 0 ? n->weight_pack_dev : slot->dev;
+  void *pack_dev = shared_pack ? n->weight_pack_dev : slot->dev;
   const int ngk = K / block_size;
   const int rc = hip_npu_pack_b_q4(
       stream,
@@ -730,8 +748,9 @@ Stage *WeightSliceFor(Npu *n, void *stream, const void *B, const void *scales,
     // The failed pack may already have queued work. Drain it before releasing
     // its destination or letting a fallback consume the original inputs.
     hipStreamSynchronize(static_cast<hipStream_t>(stream));
-    hipHostUnregister(slot->ptr);
-    if (scratch_key >= 0) {
+    if (!bounded)
+      hipHostUnregister(slot->ptr);
+    if (scratch_key >= 0 && !bounded) {
       hipFree(slot->dev);
       n->w_scratch.erase(scratch_key);
     }
@@ -841,6 +860,9 @@ extern "C" int npu_matmul_split(void *stream, const void *A, const void *B,
                      direct_env && std::strcmp(direct_env, "1") == 0;
   if (n->direct_active && !LoadDirectInt4(n))
     return -1;
+  const char *bounded_env = std::getenv("HIPDNN_EP_NPU_BOUNDED_BFP");
+  const bool bounded_bfp = shape_id == 0 && !n->direct_active &&
+                           bounded_env && std::strcmp(bounded_env, "1") == 0;
   const Insts &insts = n->direct_active ? n->direct_insts : n->insts.at(K);
   // NPU_DBG timing breakdown (first 20 calls): host-side phase waits.
   const auto NowMs = [] {
@@ -875,8 +897,22 @@ extern "C" int npu_matmul_split(void *stream, const void *A, const void *B,
   }
   t_gate = NowMs();
 
-  // A was produced on the main stream; the pack stream must not read it
-  // before that work is done. (decode_s needs no ordering: the worker only
+  const auto wkey = [&](int j) {
+    return shape_id == 1 || bounded_bfp ? (shape_id * 64 + j) * 2 + par : -1;
+  };
+  const auto pack_weights = [&] {
+    for (int j = 0; j < slices; ++j) {
+      if (!WeightSliceFor(n, n->pack_s, B, scales_f16, zeros_f16, K, block_size,
+                          j, wkey(j))) {
+        (void)hipStreamSynchronize(n->pack_s);
+        NPU_DBG("npu dbg: weight slice %d pack failed/capped\n", j);
+        return false;
+      }
+    }
+    return true;
+  };
+  // The main stream produces A and may also initialize the FP16 quantization
+  // metadata on first use. (decode_s needs no ordering: the worker only
   // enqueues decodes after the runs completed, and decode writes regions of
   // `out` disjoint from the trailing GEMM.)
   if (hipEventRecord(n->ev_in, static_cast<hipStream_t>(stream)) !=
@@ -885,6 +921,10 @@ extern "C" int npu_matmul_split(void *stream, const void *A, const void *B,
     NPU_DBG("npu dbg: ev_in record/wait failed\n");
     return -1;
   }
+  // Queue bounded weight work ahead of the large trailing GPU GEMM. The
+  // input event protects the metadata and the parity wait protects the pool.
+  if (bounded_bfp && !pack_weights())
+    return -1;
 
   // 1. GPU: trailing columns [s0, N) for every row (contiguous B prefix).
   const int rc = hip_matmul_nbits_u4_wmma_stride(
@@ -895,6 +935,8 @@ extern "C" int npu_matmul_split(void *stream, const void *A, const void *B,
       hZeros ? hZeros + static_cast<std::size_t>(s0) * ngk : nullptr, hOut + s0,
       N, /*b_row_bytes=*/0);
   if (rc != 0) {
+    if (bounded_bfp)
+      (void)hipStreamSynchronize(n->pack_s);
     NPU_DBG("npu dbg: trailing GEMM rc=%d (M=%d N-s0=%d K=%d)\n", rc, M, N - s0,
             K);
     return -1; // nothing written yet: clean fallback
@@ -906,6 +948,8 @@ extern "C" int npu_matmul_split(void *stream, const void *A, const void *B,
         hA + static_cast<std::size_t>(nb) * kRows * K, K, B, hScales, hZeros,
         hOut + static_cast<std::size_t>(nb) * kRows * N, N, /*b_row_bytes=*/0);
     if (rc2 != 0) {
+      if (bounded_bfp)
+        (void)hipStreamSynchronize(n->pack_s);
       NPU_DBG("npu dbg: remainder GEMM rc=%d (rem=%d)\n", rc2, rem);
       return 1; // trailing columns already written: caller redoes the GEMM
     }
@@ -920,22 +964,15 @@ extern "C" int npu_matmul_split(void *stream, const void *A, const void *B,
   // Attention shapes must be CACHED — repacking them every call across 64
   // layers saturates the pack stream (measured: pack_wait 100-213 ms/call,
   // TTFT 74 s). shape_id 1 is the sole scratch shape.
-  const auto wkey = [&](int j) {
-    return shape_id == 1 ? (shape_id * 64 + j) * 2 + par : -1;
-  };
-  for (int j = 0; j < slices; ++j) {
-    if (!WeightSliceFor(n, n->pack_s, B, scales_f16, zeros_f16, K, block_size,
-                        j, wkey(j))) {
-      NPU_DBG("npu dbg: weight slice %d pack failed/capped\n", j);
-      return 1;
-    }
-  }
+  if (!bounded_bfp && !pack_weights())
+    return 1;
   // 4. Pack every row block on the pack stream so NPU launches never wait on
   //    the main stream's trailing GEMM. Parity keeps call L+2's packing off
   //    call L's in-flight NPU reads.
   for (int rb = 0; rb < nb; ++rb) {
     Stage *ar = AStageFor(n, (K * 64 + rb) * 2 + par, K);
     if (!ar) {
+      (void)hipStreamSynchronize(n->pack_s);
       NPU_DBG("npu dbg: A stage alloc failed rb=%d\n", rb);
       return 1;
     }
@@ -943,6 +980,7 @@ extern "C" int npu_matmul_split(void *stream, const void *A, const void *B,
                            hA + static_cast<std::size_t>(rb) * kRows * K, K, K,
                            ar->dev) != 0 ||
         !CopyToBo(*ar, StreamBytes(kRows, K), n->pack_s)) {
+      (void)hipStreamSynchronize(n->pack_s);
       NPU_DBG("npu dbg: pack_a failed rb=%d\n", rb);
       return 1;
     }
@@ -950,6 +988,8 @@ extern "C" int npu_matmul_split(void *stream, const void *A, const void *B,
   }
   if (hipEventRecord(n->ev_pack, n->pack_s) != hipSuccess ||
       hipEventSynchronize(n->ev_pack) != hipSuccess) {
+    (void)hipStreamSynchronize(n->pack_s);
+    n->disabled = true;
     NPU_DBG("npu dbg: pack event sync failed\n");
     return 1;
   }
@@ -975,6 +1015,7 @@ extern "C" int npu_matmul_split(void *stream, const void *A, const void *B,
   //    no runs in flight, so seq (and the parity gate) stays consistent.
   Job job;
   job.direct_int4 = n->direct_active;
+  job.bounded_bfp = bounded_bfp;
   job.ldc = N;
   job.rows = M;
   job.reduction = K;
