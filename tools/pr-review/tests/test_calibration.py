@@ -2,7 +2,7 @@
 # Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
 # Licensed under the MIT License.
 #
-"""Tests for tools/pr-review/replay.py and score.py (no network, no model)."""
+"""Tests for tools/pr-review/collect_copilot.py and score.py (no network)."""
 
 from __future__ import annotations
 
@@ -14,9 +14,18 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-import replay  # noqa: E402
-import run_review  # noqa: E402
+import collect_copilot  # noqa: E402
 import score  # noqa: E402
+
+# The sections score.py reviews are keyed by name; the collected Copilot
+# comments use a single "copilot" section, which the fixtures below can reuse.
+SECTION_KEYS = [
+    "functional_risk",
+    "architecture_impact",
+    "security",
+    "merge_to_latest_main",
+    "problem_and_root_cause",
+]
 
 DIFF = """\
 diff --git a/lib/Runtime/foo.cpp b/lib/Runtime/foo.cpp
@@ -33,7 +42,7 @@ diff --git a/lib/Runtime/foo.cpp b/lib/Runtime/foo.cpp
 def _review(findings_by_section: dict[str, list[dict]]) -> dict:
     sections = {
         key: {"missing": False, "summary": "", "findings": [], "questions": []}
-        for key, _ in run_review.SECTIONS
+        for key in SECTION_KEYS
     }
     for key, findings in findings_by_section.items():
         sections[key]["findings"] = findings
@@ -149,80 +158,104 @@ def test_shipped_schema_example_is_valid_json_and_ignored():
     assert all(label["pr"] for label in score.load_labels(labels_dir))
 
 
-def _fake_gh(args: list[str]) -> str:
-    if "Accept: application/vnd.github.v3.diff" in args:
-        return DIFF
-    return json.dumps({"title": "T", "user": {"login": "someone"}, "body": None})
+COPILOT = {"login": "copilot-pull-request-reviewer[bot]"}
+RAW_PAGE_1 = [
+    {
+        "user": COPILOT,
+        "path": "lib/Runtime/foo.cpp",
+        "line": 11,
+        "body": "**Race** on the shared slot. More detail below.",
+    },
+    {
+        "user": {"login": "someone"},
+        "path": "lib/Runtime/foo.cpp",
+        "line": 12,
+        "body": "human comment, not Copilot",
+    },
+]
+RAW_PAGE_2 = [
+    {
+        # Outdated comments have no current line; they must not be guessed.
+        "user": COPILOT,
+        "path": "lib/Runtime/foo.cpp",
+        "line": None,
+        "original_line": 3,
+        "body": "outdated",
+    },
+]
 
 
-def test_fetch_pr_inputs_shapes_metadata():
-    meta, diff = replay.fetch_pr_inputs("o/r", 7, runner=_fake_gh)
-    assert meta == {"title": "T", "author": "someone", "body": ""}
-    assert diff == DIFF
+def _pages() -> str:
+    # gh api --paginate concatenates one JSON array per page.
+    return json.dumps(RAW_PAGE_1) + json.dumps(RAW_PAGE_2)
 
 
-def test_replay_one_validates_locations_and_notes_missing_facts():
-    reply = {
-        "sections": {
-            key: {"summary": "s", "findings": [], "questions": []}
-            for key, _ in run_review.SECTIONS
-        }
-    }
-    reply["sections"]["functional_risk"]["findings"] = [
+def test_parse_paginated_json_joins_pages():
+    assert collect_copilot.parse_paginated_json("[1,2][3]") == [1, 2, 3]
+
+
+def test_fetch_keeps_only_copilot_comments_across_pages():
+    comments = collect_copilot.fetch_copilot_comments(
+        "o/r", 7, runner=lambda args: _pages()
+    )
+    assert [c["body"] for c in comments] == [
+        "**Race** on the shared slot. More detail below.",
+        "outdated",
+    ]
+
+
+def test_to_review_locates_current_lines_and_skips_outdated():
+    comments = collect_copilot.fetch_copilot_comments(
+        "o/r", 7, runner=lambda args: _pages()
+    )
+    data = collect_copilot.to_review(7, comments)
+    assert data["comments_total"] == 2
+    assert data["skipped_unlocated"] == 1
+    findings = data["sections"]["copilot"]["findings"]
+    assert findings == [
         {
             "severity": "warning",
             "file": "lib/Runtime/foo.cpp",
             "line": 11,
-            "text": "ok",
-        },
-        {
-            "severity": "warning",
-            "file": "lib/Runtime/foo.cpp",
-            "line": 500,
-            "text": "not in diff",
-        },
-    ]
-    seen: list[str] = []
-
-    def complete(messages: list[dict[str, str]]) -> str:
-        seen.append(messages[1]["content"])
-        return json.dumps(reply)
-
-    data = replay.replay_one("o/r", 7, complete, "m", runner=_fake_gh)
-    assert data["pr"] == 7
-    assert [f["line"] for f in data["sections"]["functional_risk"]["findings"]] == [11]
-    assert data["demoted"] == 1
-    assert "Not computed" in seen[0]
-
-
-def test_replay_main_offline_end_to_end(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-):
-    reply = {
-        "sections": {
-            key: {"summary": "s", "findings": [], "questions": []}
-            for key, _ in run_review.SECTIONS
+            "text": "**Race** on the shared slot. More detail below.",
         }
-    }
-    (tmp_path / "pr-7.reply.json").write_text(json.dumps(reply), encoding="utf-8")
-    meta = {"title": "T", "author": "a", "body": ""}
-    monkeypatch.setattr(
-        replay, "fetch_pr_inputs", lambda repo, number, runner=None: (meta, DIFF)
+    ]
+
+
+def test_collected_copilot_review_scores_against_a_label():
+    data = collect_copilot.to_review(
+        7, collect_copilot.parse_paginated_json(_pages())
     )
+    data["sections"]["copilot"]["findings"] = [
+        {"severity": "warning", "file": "lib/Runtime/foo.cpp", "line": 11, "text": "x"}
+    ]
+    result = score.score_pr(LABEL, data)
+    assert result.found == ["race"]
+    assert result.false_positives == 0
+
+
+def test_collect_main_offline_writes_scoreable_review(tmp_path: Path):
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    (raw / "pr-7.comments.json").write_text(_pages(), encoding="utf-8")
     out = tmp_path / "out"
-    code = replay.main(
-        ["--prs", "7", "--out-dir", str(out), "--reply-dir", str(tmp_path)]
+    code = collect_copilot.main(
+        ["--prs", "7", "--out-dir", str(out), "--raw-dir", str(raw)]
     )
     assert code == 0
-    assert json.loads((out / "pr-7.json").read_text(encoding="utf-8"))["pr"] == 7
+    written = json.loads((out / "pr-7.json").read_text(encoding="utf-8"))
+    assert written["pr"] == 7
+    assert len(written["sections"]["copilot"]["findings"]) == 1
 
 
-def test_replay_main_requires_api_configuration(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-):
-    for name in ("PR_REVIEW_API_URL", "PR_REVIEW_API_KEY", "PR_REVIEW_MODEL"):
-        monkeypatch.delenv(name, raising=False)
-    assert replay.main(["--prs", "7", "--out-dir", str(tmp_path)]) == 2
+def test_collect_main_reports_a_failed_pr_with_exit_code(tmp_path: Path):
+    # No raw file for PR 8 makes the read fail; the run reports it and exits 1.
+    assert (
+        collect_copilot.main(
+            ["--prs", "8", "--out-dir", str(tmp_path / "out"), "--raw-dir", str(tmp_path)]
+        )
+        == 1
+    )
 
 
 def test_score_main_threshold_exit_codes(

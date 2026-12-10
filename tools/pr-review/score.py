@@ -3,9 +3,9 @@
 # Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
 # Licensed under the MIT License.
 #
-"""Score replayed automated reviews against human-labeled expectations.
+"""Score automated reviews against human-labeled expectations.
 
-Inputs are the ``pr-<n>.json`` files written by ``replay.py`` and label files
+Inputs are the ``pr-<n>.json`` files written by ``collect_copilot.py`` and label files
 (``calibration/labels/*.json``) that record what a correct review of that PR
 contains. A label file looks like:
 
@@ -196,7 +196,7 @@ def main(argv: list[str] | None = None) -> int:
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
     parser.add_argument(
-        "--reviews-dir", required=True, help="directory of pr-<n>.json from replay.py"
+        "--reviews-dir", required=True, help="directory of pr-<n>.json from collect_copilot.py"
     )
     parser.add_argument("--labels-dir", default=str(here / "calibration" / "labels"))
     parser.add_argument(
