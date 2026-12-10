@@ -325,14 +325,61 @@ void GemmFp16U4Impl(
     [[maybe_unused]] uint32_t bias_pk   = 0;
     [[maybe_unused]] uint32_t zp_u4     = BITS == 2 ? 2 : 8;
 
+    /* Without zero points the group constant is the scale alone, and it is
+     * prefetched like A and B: issueLoads fetches the scale of its K-step's
+     * group into a register and storeToShared converts it at the dequant.
+     * Loading and converting it in the group-advance branch instead puts a load
+     * and its wait between the prefetch and the WMMA sequence on every K-step
+     * where the group changes, which with group_size == BK_T is every K-step:
+     * 6% of the matmul time at typical LLM prefill shapes.
+     *
+     * With zero points the same change measured 10% slower than the in-branch
+     * load (two loads per K-step, gfx1151, 128x128 WT4x4), so those kernels
+     * keep it.
+     *
+     * Both this and the sched_barrier in the K-loop apply to BK_T >= 32 tiles
+     * only: the BK_T=16 tiles (64x64, 64x128) were 1-12% slower with them, and
+     * the BN=32 tiles only serve N <= 64 and were not measured. The 2-bit
+     * kernels were not measured either and keep the unpinned schedule. */
+    constexpr bool kPinLoads   = FUSED_DQ && BITS == 4 && BK_T >= 32 && BN_T >= 64;
+    constexpr bool kDeferGroup = kPinLoads && !USE_ZEROS;
+    [[maybe_unused]] uint16_t pf_s_bits = 0;
+    [[maybe_unused]] uint16_t pf_z_bits = 0;
+
     // fp16 1024.0. OR-ing a 4-bit value into the mantissa of 1024.0 yields
     // exactly 1024+q, which is the integer-to-fp16 conversion without any
     // v_cvt: see the dequant in storeToShared.
     constexpr uint32_t kMagicPk = 0x64006400u;
 
-    auto loadGroupConstants = [&](int grp) __attribute__((always_inline))
+    // Only loads for the kernels that defer the group (no zero points):
+    // anything computed from the loaded values here would need their wait
+    // before the WMMA sequence.
+    auto fetchGroupConstants = [&](int grp) __attribute__((always_inline))
     {
-        const _Float16 s16 = s_src[grp];
+        pf_s_bits = __builtin_bit_cast(uint16_t, s_src[grp]);
+        if constexpr (USE_ZEROS) {
+            if constexpr (ZEROS_U8 && ZEROS_PACKED) {
+                if (!RUNTIME_OPTIONAL || z_src_u8)
+                    zp_u4 = (z_src_u8[(grp * BITS) >> 3] >> ((grp * BITS) & 7)) &
+                            ((1u << BITS) - 1u);
+            } else if constexpr (ZEROS_U8) {
+                if constexpr (RUNTIME_OPTIONAL) {
+                    if (z_src_u8) zp_u4 = z_src_u8[grp];
+                } else {
+                    zp_u4 = z_src_u8[grp];
+                }
+            } else {
+                if constexpr (RUNTIME_OPTIONAL) {
+                    if (z_src_f16) pf_z_bits = __builtin_bit_cast(uint16_t, z_src_f16[grp]);
+                } else {
+                    pf_z_bits = __builtin_bit_cast(uint16_t, z_src_f16[grp]);
+                }
+            }
+        }
+    };
+
+    auto applyGroupConstants = [&]() __attribute__((always_inline))
+    {
         // Subtracting (1024 + zp) from (1024 + q) is exact in fp16 -- both
         // operands and the result are exactly representable -- so the magic-bias
         // conversion loses no accuracy. Folding it into the scale instead
@@ -342,33 +389,20 @@ void GemmFp16U4Impl(
         _Float16 zp = (_Float16)(BITS == 2 ? 2 : 8);
         if constexpr (USE_ZEROS) {
             if constexpr (ZEROS_U8 && ZEROS_PACKED) {
-                if (!RUNTIME_OPTIONAL || z_src_u8) {
-                    zp_u4 = (z_src_u8[(grp * BITS) >> 3] >> ((grp * BITS) & 7)) &
-                            ((1u << BITS) - 1u);
-                    zp = static_cast<_Float16>(zp_u4);
-                }
+                if (!RUNTIME_OPTIONAL || z_src_u8) zp = static_cast<_Float16>(zp_u4);
             } else if constexpr (ZEROS_U8) {
-                if constexpr (RUNTIME_OPTIONAL) {
-                    if (z_src_u8) {
-                        zp_u4 = z_src_u8[grp];
-                        zp = static_cast<_Float16>(zp_u4);
-                    }
-                } else {
-                    zp_u4 = z_src_u8[grp];
-                    zp = static_cast<_Float16>(zp_u4);
-                }
+                zp = static_cast<_Float16>(zp_u4);
             } else {
                 if constexpr (RUNTIME_OPTIONAL) {
-                    if (z_src_f16) zp = z_src_f16[grp];
+                    if (z_src_f16) zp = __builtin_bit_cast(_Float16, pf_z_bits);
                 } else {
-                    zp = z_src_f16[grp];
+                    zp = __builtin_bit_cast(_Float16, pf_z_bits);
                 }
             }
         }
         const _Float16 bias = -((_Float16)1024 + zp);
-        const uint16_t s_bits = __builtin_bit_cast(uint16_t, s16);
         const uint16_t b_bits = __builtin_bit_cast(uint16_t, bias);
-        s_pk    = (uint32_t(s_bits) << 16) | s_bits;
+        s_pk    = (uint32_t(pf_s_bits) << 16) | pf_s_bits;
         bias_pk = (uint32_t(b_bits) << 16) | b_bits;
     };
 
@@ -376,12 +410,30 @@ void GemmFp16U4Impl(
         if (b_valid) {
             grp_cur   = b_k8 / group_size;
             grp_k_end = (grp_cur + 1) * group_size;
-            loadGroupConstants(grp_cur);
+            if constexpr (!kDeferGroup) { fetchGroupConstants(grp_cur); applyGroupConstants(); }
         }
     }
 
     auto issueLoads = [&](int k_abs) __attribute__((always_inline))
     {
+        // The group advance comes first so that every load of the K-step
+        // follows the branch: none of them can then be placed ahead of it.
+        if constexpr (kDeferGroup) {
+            if (b_valid) {
+                // This thread's B_NPT nibbles are contiguous in k starting at a
+                // multiple of B_NPT, and group_size is a power of two >= 16 >=
+                // B_NPT for every config that sets B_NPT > 8, so they share one
+                // quant group. The loop form (rather than a single compare)
+                // covers BK_T > group_size, where one K-step spans several
+                // groups: the 128x32 WT2x1 tile has BK_T=64 and would otherwise
+                // decode the upper half with a stale scale.
+                while (k_abs >= grp_k_end) {
+                    grp_cur++;
+                    grp_k_end += group_size;
+                }
+                fetchGroupConstants(grp_cur);
+            }
+        }
 #pragma unroll
         for(int c = 0; c < A_NCH; c++)
         {
@@ -424,19 +476,15 @@ void GemmFp16U4Impl(
                     *reinterpret_cast<u32x4*>(pf_b4) =
                         *reinterpret_cast<const u32x4*>(b_src_u4);
                 b_src_u4 += BK_T * BITS / 8;
-                // This thread's B_NPT nibbles are contiguous in k starting at a
-                // multiple of B_NPT, and group_size is a power of two >= 16 >=
-                // B_NPT for every config that sets B_NPT > 8, so they share one
-                // quant group. The loop form (rather than a single compare)
-                // covers BK_T > group_size, where one K-step spans several
-                // groups: the 128x32 WT2x1 tile has BK_T=64 and would otherwise
-                // decode the upper half with a stale scale.
-                if (__builtin_expect(k_abs >= grp_k_end, 0)) {
-                    do {
-                        grp_cur++;
-                        grp_k_end += group_size;
-                    } while (k_abs >= grp_k_end);
-                    loadGroupConstants(grp_cur);
+                if constexpr (!kDeferGroup) {
+                    if (__builtin_expect(k_abs >= grp_k_end, 0)) {
+                        do {
+                            grp_cur++;
+                            grp_k_end += group_size;
+                        } while (k_abs >= grp_k_end);
+                        fetchGroupConstants(grp_cur);
+                        applyGroupConstants();
+                    }
                 }
                 if constexpr (CHECK_K_TAIL) {
                     if (__builtin_expect(k_abs + B_NPT > K, 0)) {
@@ -477,6 +525,7 @@ void GemmFp16U4Impl(
                  * 8 extracts + 8 v_cvt_f32_ubyte0 + 8 v_cvt_f16_f32 + 4 packs +
                  * 4 pk_fma for the arithmetic conversion the compiler generates
                  * from static_cast<_Float16>(unsigned). */
+                if constexpr (kDeferGroup) applyGroupConstants();
                 const half2v bias2 = __builtin_bit_cast(half2v, bias_pk);
                 const half2v scale2 = __builtin_bit_cast(half2v, s_pk);
                 if constexpr (BITS == 2) {
@@ -671,6 +720,11 @@ void GemmFp16U4Impl(
     {
         int nxt = 1 - buf;
         issueLoads(t + b_k8);
+        // Keeps the K-step's loads ahead of the WMMA sequence they are meant to
+        // overlap. Without it the GCN machine scheduler in recent LLVM AMDGPU
+        // can move each one down to just before its LDS store and wait for it
+        // there.
+        if constexpr (kPinLoads) __builtin_amdgcn_sched_barrier(0);
         computeWMMA(buf, 0, K_STEPS);
         storeToShared(nxt);
         HIPDNN_LDS_BARRIER();
