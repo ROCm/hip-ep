@@ -23,8 +23,8 @@
 #include "KernelOutline.h"
 #include "RocMlirFusionPredicates.h"
 
-#include "hip/Dialect/IR/HipDialect.h"
-#include "hip/Dialect/Transforms/Passes.h"
+#include "hip/Dialect/Hip/IR/HipDialect.h"
+#include "hip/Dialect/Hip/Transforms/Passes.h"
 
 #include <mlir/Dialect/Func/IR/FuncOps.h>
 #include <mlir/Dialect/Tensor/IR/Tensor.h>
@@ -35,7 +35,7 @@
 
 namespace mlir::hip {
 #define GEN_PASS_DEF_PUSHTRANSPOSETHROUGHPOINTWISEPASS
-#include "hip/Dialect/Transforms/Passes.h.inc"
+#include "hip/Dialect/Hip/Transforms/Passes.h.inc"
 
 namespace {
 
@@ -81,21 +81,17 @@ bool readsAnchor(Value value) {
   return false;
 }
 
-// The elements of a constant of the transposed shape `dims`, so that `perm`
-// applied to them gives back the constant. `value` is the constant before the
-// transpose: its dims are `newType`'s dims moved by `perm`.
-std::optional<DenseElementsAttr> permuteConstant(DenseElementsAttr value,
-                                                 RankedTensorType newType,
-                                                 ArrayRef<int64_t> perm) {
-  if (value.isSplat()) {
-    SmallVector<APFloat> splat(newType.getNumElements(),
-                               value.getSplatValue<APFloat>());
-    return DenseElementsAttr::get(newType, splat);
-  }
+// The elements of `value`, a constant of the transposed shape, laid out in
+// `newType`, the shape the transpose reads: applying `perm` to the result gives
+// back `value`. The caller has checked that the ranks match `perm`.
+DenseElementsAttr permuteConstant(DenseElementsAttr value,
+                                  RankedTensorType newType,
+                                  ArrayRef<int64_t> perm) {
+  // A splat stays one stored element, however large the tensor is.
+  if (value.isSplat())
+    return value.resizeSplat(newType);
   ArrayRef<int64_t> dims = cast<ShapedType>(value.getType()).getShape();
   ArrayRef<int64_t> newDims = newType.getShape();
-  if (dims.size() != perm.size() || newDims.size() != perm.size())
-    return std::nullopt;
   // Row-major strides of `value`, whose dim i has size dims[i].
   SmallVector<int64_t> strides(dims.size());
   int64_t stride = 1;
@@ -132,7 +128,7 @@ Value permutedConstant(IRRewriter &rewriter, ConstantOp constant,
                        RankedTensorType newType, ArrayRef<int64_t> perm) {
   auto value = cast<DenseElementsAttr>(constant.getValueAttr());
   return ConstantOp::create(rewriter, constant.getLoc(), newType,
-                            *permuteConstant(value, newType, perm))
+                            permuteConstant(value, newType, perm))
       .getResult();
 }
 
@@ -153,8 +149,11 @@ bool isPermutable(Value operand, Value transposed, RankedTensorType resultType,
   if (auto constant = operand.getDefiningOp<ConstantOp>()) {
     // Checked here, not while rewriting, so that a failure leaves the IR alone.
     auto value = dyn_cast_or_null<DenseElementsAttr>(constant.getValueAttr());
+    // Only the type is checked: the elements are permuted once, when the op
+    // moves, so a reader that fails on another operand costs nothing.
     return value && isa<FloatType>(type.getElementType()) &&
-           permuteConstant(value, inputType, perm).has_value();
+           inputType.getRank() == static_cast<int64_t>(perm.size()) &&
+           type.getRank() == inputType.getRank();
   }
   if (auto other = operand.getDefiningOp<TransposeOp>())
     return getPermutation(other) == SmallVector<int64_t>(perm) &&
