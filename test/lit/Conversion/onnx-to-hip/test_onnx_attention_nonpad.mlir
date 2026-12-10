@@ -17,7 +17,8 @@
 //   - an attn_mask next to nonpad_kv_seqlen,
 //   - a past_key / past_value with used present outputs,
 //   - K and V head dims that differ (the runtime attends with one head dim);
-//     the declined match leaves no K/V transposes behind.
+//     the declined match leaves no K/V transposes behind,
+//   - an unranked output over ranked Q/K/V.
 // ============================================================================
 
 // RUN: hip-mlir-opt %s --hip-add-context-arg --convert-onnx-to-hip --split-input-file | FileCheck %s
@@ -171,5 +172,26 @@ module {
         : (tensor<1x?x1536xf16>, tensor<1x256x384xf16>, tensor<1x256x256xf16>, none, none, none, tensor<1xi64>)
         -> tensor<1x?x1024xf16>
     return %y : tensor<1x?x1024xf16>
+  }
+}
+
+// -----
+
+// ===== Negative: an unranked output over ranked Q/K/V =====
+module {
+  func.func @main_graph(%q: tensor<1x?x1024xf16>, %k: tensor<1x256x256xf16>,
+                        %v: tensor<1x256x256xf16>, %len: tensor<1xi64>)
+      -> tensor<1x?x1024xf16> {
+    // CHECK-LABEL: func.func @main_graph
+    // CHECK-NOT: hip.gqa_cached
+    // CHECK: onnx.Attention
+    // CHECK-NOT: hip.gqa_cached
+    %none = "onnx.NoValue"() {value} : () -> none
+    %y = "onnx.Attention"(%q, %k, %v, %none, %none, %none, %len)
+        {is_causal = 1 : si64, kv_num_heads = 2 : si64, q_num_heads = 8 : si64}
+        : (tensor<1x?x1024xf16>, tensor<1x256x256xf16>, tensor<1x256x256xf16>, none, none, none, tensor<1xi64>)
+        -> tensor<*xf16>
+    %r = tensor.cast %y : tensor<*xf16> to tensor<1x?x1024xf16>
+    return %r : tensor<1x?x1024xf16>
   }
 }

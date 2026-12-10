@@ -150,8 +150,12 @@ mlir::LogicalResult lowerNonpadAttention(
   mlir::Value query = op->getOperand(0);
   auto queryType = mlir::cast<mlir::RankedTensorType>(query.getType());
   const bool rank4 = queryType.getRank() == 4;
+  // UnrankedOpGuard lets an unranked Y through over ranked Q/K/V.
   auto resultType =
-      mlir::cast<mlir::RankedTensorType>(op->getResult(0).getType());
+      mlir::dyn_cast<mlir::RankedTensorType>(op->getResult(0).getType());
+  if (!resultType)
+    return rewriter.notifyMatchFailure(op, "nonpad_kv_seqlen with an unranked "
+                                           "output not supported");
   if (rank4 && (resultType.isDynamicDim(1) || resultType.isDynamicDim(3)))
     return rewriter.notifyMatchFailure(
         op, "rank-4 attention requires static num_heads and head_dim");
