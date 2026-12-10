@@ -6,9 +6,9 @@
 """Pads that the compiler removes or merges.
 
 A Pad whose amounts are all zero is replaced by its input
-(lib/Dialect/IR/HipPadCanonicalize.cpp), and a constant-mode Pad merges into
+(lib/Dialect/Hip/IR/HipPadCanonicalize.cpp), and a constant-mode Pad merges into
 the constant-mode Pad that reads it
-(lib/Dialect/Transforms/fusion_pattern/pad_pad_fusion.cpp). The pads sit
+(lib/Dialect/Hip/Transforms/fusion_pattern/pad_pad_fusion.cpp). The pads sit
 between two ops that compute, so each model has an output that only the
 rewritten value can produce.
 

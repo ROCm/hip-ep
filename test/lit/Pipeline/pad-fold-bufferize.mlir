@@ -4,7 +4,7 @@
 // RUN: hip-mlir-opt --canonicalize --one-shot-bufferize="bufferize-function-boundaries function-boundary-type-conversion=identity-layout-map" --hip-promote-strided-operands --hip-use-output-allocator --split-input-file %s | FileCheck %s
 
 // What this file tests: the fold of a hip.pad that pads nothing
-// (lib/Dialect/IR/HipPadCanonicalize.cpp) through the buffer passes that follow
+// (lib/Dialect/Hip/IR/HipPadCanonicalize.cpp) through the buffer passes that follow
 // it in buildOnnxToHipPipelineTail.
 //
 // The fold hands the consumer the Pad's input, which was never the result of

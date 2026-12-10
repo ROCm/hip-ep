@@ -5816,7 +5816,7 @@ def Hip_PadOp : Hip_DpsOp_WithInfer<"pad", "Output", [AttrSizedOperandSegments]>
   }];
 
   // Forwards the input of a Pad that pads nothing. See
-  // lib/Dialect/IR/HipPadCanonicalize.cpp.
+  // lib/Dialect/Hip/IR/HipPadCanonicalize.cpp.
   let hasCanonicalizer = 1;
 }
 

@@ -4,9 +4,9 @@
 // RUN: hip-mlir-opt --hip-add-context-arg --convert-onnx-to-hip --hip-fusion-transform --canonicalize %s | FileCheck %s
 
 // An ONNX Pad of zeros lowers to a hip.pad that the canonicalizer replaces by
-// its input (lib/Dialect/IR/HipPadCanonicalize.cpp), and two constant ONNX
+// its input (lib/Dialect/Hip/IR/HipPadCanonicalize.cpp), and two constant ONNX
 // Pads in a row lower to two hip.pad ops that hip-fusion-transform merges
-// (lib/Dialect/Transforms/fusion_pattern/pad_pad_fusion.cpp).
+// (lib/Dialect/Hip/Transforms/fusion_pattern/pad_pad_fusion.cpp).
 
 module {
   func.func @main_graph(%arg0: tensor<4xf32>) -> tensor<4xf32> {

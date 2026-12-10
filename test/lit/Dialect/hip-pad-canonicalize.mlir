@@ -7,7 +7,7 @@
 // RUN: diff %t %t.again
 
 // A hip.pad whose amounts are all zero is replaced by its input
-// (lib/Dialect/IR/HipPadCanonicalize.cpp). Each KEEP case below differs from a
+// (lib/Dialect/Hip/IR/HipPadCanonicalize.cpp). Each KEEP case below differs from a
 // folded one in the single fact that makes the pad change its input, or that
 // leaves the fold unproven.
 

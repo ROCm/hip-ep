@@ -4,7 +4,7 @@
 // RUN: hip-mlir-opt %s --hip-fusion-transform --verify-each | FileCheck %s
 
 // A constant-mode hip.pad merges into the constant-mode hip.pad that reads it
-// (lib/Dialect/Transforms/fusion_pattern/pad_pad_fusion.cpp). Each KEEP case
+// (lib/Dialect/Hip/Transforms/fusion_pattern/pad_pad_fusion.cpp). Each KEEP case
 // differs from a merged one in the single fact that makes the sum wrong or
 // unproven.
 
