@@ -34,7 +34,7 @@ The default domain ID is zero and is omitted from textual IR. Additional domains
 
 ## Pipeline relationship
 
-[pipeline_pass_menu.md](../pipeline_pass_menu.md) documents pass names and extension anchors. The order source of truth is `lib/Dialect/Transforms/Pipelines.cpp`; the passes immediately surrounding memory planning have distinct roles:
+[pipeline_pass_menu.md](../pipeline_pass_menu.md) documents pass names and extension anchors. The order source of truth is `lib/Dialect/Hip/Transforms/Pipelines.cpp`; the passes immediately surrounding memory planning have distinct roles:
 
 ```text
 ... hip-infer-shapes
@@ -165,6 +165,8 @@ Each domain is partitioned into:
 
 - fully static allocations, whose byte sizes are compile-time constants;
 - dynamic allocations, whose byte sizes depend on runtime SSA values.
+
+Byte sizes use the storage width of the element type (`getStorageBitWidth`): `i1` occupies one byte per element because the runtime ABI and kernels address bools that way, while other sub-byte types keep their packed width.
 
 ### Phase 3: static packing
 

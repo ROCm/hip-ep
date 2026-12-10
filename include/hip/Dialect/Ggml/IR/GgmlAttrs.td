@@ -27,6 +27,11 @@ def Ggml_GluKindAttr :
   let assemblyFormat = "`<` $value `>`";
 }
 
+def Ggml_SortOrderAttr :
+    EnumAttr<Ggml_Dialect, Ggml_SortOrder, "sort_order"> {
+  let assemblyFormat = "`<` $value `>`";
+}
+
 def Ggml_AffineTerm : AttrDef<Ggml_Dialect, "AffineTerm"> {
   let mnemonic = "affine_term";
   let summary = "One symbol scaled by a nonzero integer coefficient";
