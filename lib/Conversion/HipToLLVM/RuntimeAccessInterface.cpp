@@ -4,8 +4,8 @@
  */
 
 #include "hip/Conversion/HipToLLVM/Passes.h"
-#include "hip/Dialect/IR/HipDialect.h"
-#include "hip/Dialect/IR/RuntimeAccessOpInterface.h"
+#include "hip/Dialect/Hip/IR/HipDialect.h"
+#include "hip/Dialect/Hip/IR/RuntimeAccessOpInterface.h"
 #include "mlir/IR/DialectRegistry.h"
 
 using namespace mlir;
@@ -48,6 +48,6 @@ void mlir::hip::registerRuntimeAccessOpInterfaceExternalModels(
               TanhOp, SoftplusOp, SwishOp, SqrtOp, ReciprocalOp, ReduceMeanOp,
               ReduceSumOp, RmsNormOp, SkipRmsNormOp, SkipLayerNormOp, RopeOp,
               MatmulOp, MatMulNBitsOp, QMoEOp, MiopenSoftmaxOp,
-              ScaledMaskedSoftmaxOp>(ctx);
+              ScaledMaskedSoftmaxOp, ReverseOp, ConcatOp>(ctx);
   });
 }
