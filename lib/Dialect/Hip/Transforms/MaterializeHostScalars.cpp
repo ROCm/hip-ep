@@ -27,7 +27,10 @@
 // with such writers, or used as a memref.copy source, is preceded by
 // hip.stream_wait: the next iteration's host accesses reuse the slot while the
 // previous iteration's work may be pending. Slots in outlined hip.loop and
-// hip.scan bodies, and in functions they reach, count as loop-local.
+// hip.scan bodies, in functions referenced inside a loop, and in functions
+// they reach, count as loop-local. A dynamic memref.reshape whose shape
+// operand follows such a write is also preceded by hip.stream_wait: its
+// lowering loads the extents on the host.
 //
 // Limits: at most 16 elements; context in argument zero, and every HIP user on
 // that context; no unknown consumers.
@@ -306,12 +309,24 @@ static bool isQueuedAccess(Operation *user, Value val) {
   return isAsyncWriter(user, val) || (copy && copy.getSource() == val);
 }
 
-/// Host loads from \p allocOp that may run before queued GPU work writing it,
-/// so a plain memref.load reads the scratch before that work lands.
-/// Ordering is only proven within the allocation's block; a writer or load
+namespace {
+/// Host reads of a slot that may run before queued GPU work writing it, so
+/// they read the scratch before that work lands.
+struct HostReadsAfterAsyncWrites {
+  /// Plain loads, each replaced by a synchronized readback.
+  SmallVector<memref::LoadOp> loads;
+  /// Reshapes with a dynamic result shape that use the slot as their shape
+  /// operand. Their LLVM lowering loads the extents on the host, which a later
+  /// readback cannot repair, so the stream is synchronized before them.
+  SmallVector<memref::ReshapeOp> reshapes;
+};
+} // namespace
+
+/// Host reads of \p allocOp that may follow queued GPU work writing it.
+/// Ordering is only proven within the allocation's block; a writer or read
 /// outside it is assumed to be ordered write-first.
-static SmallVector<memref::LoadOp>
-findLoadsAfterAsyncWrites(memref::AllocOp allocOp) {
+static HostReadsAfterAsyncWrites
+findHostReadsAfterAsyncWrites(memref::AllocOp allocOp) {
   SmallVector<std::pair<Operation *, Value>> uses;
   collectAliasUses(allocOp.getResult(), uses);
   Block *block = allocOp->getBlock();
@@ -320,18 +335,26 @@ findLoadsAfterAsyncWrites(memref::AllocOp allocOp) {
   for (auto [user, val] : uses)
     if (isAsyncWriter(user, val))
       writers.push_back(block->findAncestorOpInBlock(*user));
-  SmallVector<memref::LoadOp> loads;
+  auto followsAsyncWrite = [&](Operation *read) {
+    Operation *at = block->findAncestorOpInBlock(*read);
+    return llvm::any_of(writers, [&](Operation *w) {
+      return !w || !at || w == at || w->isBeforeInBlock(at);
+    });
+  };
+  HostReadsAfterAsyncWrites reads;
   for (auto [user, val] : uses) {
-    auto load = dyn_cast<memref::LoadOp>(user);
-    if (!load || !isa<IntegerType, FloatType, IndexType>(load.getType()))
-      continue;
-    Operation *at = block->findAncestorOpInBlock(*load);
-    if (llvm::any_of(writers, [&](Operation *w) {
-          return !w || !at || w == at || w->isBeforeInBlock(at);
-        }))
-      loads.push_back(load);
+    if (auto load = dyn_cast<memref::LoadOp>(user)) {
+      if (isa<IntegerType, FloatType, IndexType>(load.getType()) &&
+          followsAsyncWrite(load))
+        reads.loads.push_back(load);
+    } else if (auto reshape = dyn_cast<memref::ReshapeOp>(user)) {
+      if (reshape.getShape() == val &&
+          !cast<ShapedType>(reshape.getType()).hasStaticShape() &&
+          followsAsyncWrite(reshape))
+        reads.reshapes.push_back(reshape);
+    }
   }
-  return loads;
+  return reads;
 }
 
 /// Whether a later iteration of an enclosing loop reuses the fixed scratch
@@ -392,10 +415,11 @@ struct FunctionScratch {
   bool repeated = false;
 };
 
-/// Outlined hip.loop and hip.scan bodies, plus every function they reach
+/// Outlined hip.loop and hip.scan bodies, functions referenced from inside a
+/// repetitive region such as an scf.for body, plus every function they reach
 /// through symbol references. These run as separate functions, so their
-/// allocations have no enclosing repetitive region, yet the runtime drivers
-/// invoke them once per iteration without waiting on the stream in between.
+/// allocations have no enclosing repetitive region, yet they are invoked once
+/// per iteration without waiting on the stream in between.
 static llvm::SmallPtrSet<Operation *, 8>
 collectRepeatedFunctions(ModuleOp module) {
   SymbolTable symbols(module);
@@ -411,6 +435,9 @@ collectRepeatedFunctions(ModuleOp module) {
       add(loop.getBodyFuncAttr().getAttr());
     else if (auto scan = dyn_cast<ScanOp>(op))
       add(scan.getBodyFuncAttr().getAttr());
+    if (getEnclosingRepetitiveRegion(op))
+      op->getAttrDictionary().walk(
+          [&](SymbolRefAttr ref) { add(ref.getRootReference()); });
   });
   while (!worklist.empty()) {
     func::FuncOp func = worklist.pop_back_val();
@@ -468,8 +495,13 @@ static void materialize(FunctionScratch &plan, int64_t total) {
   // The runtime owns scratch. Replace allocations and erase their deallocs.
   for (auto [allocOp, offset] : llvm::zip(candidates, offsets)) {
     bool waitForQueuedWork = isReusedWhileQueued(allocOp, plan.repeated);
-    for (memref::LoadOp load : findLoadsAfterAsyncWrites(allocOp))
+    HostReadsAfterAsyncWrites reads = findHostReadsAfterAsyncWrites(allocOp);
+    for (memref::LoadOp load : reads.loads)
       rewriteAsReadback(load, ctx);
+    for (memref::ReshapeOp reshape : reads.reshapes) {
+      builder.setInsertionPoint(reshape);
+      StreamWaitOp::create(builder, reshape.getLoc(), ctx);
+    }
 
     builder.setInsertionPoint(allocOp);
     // Each iteration starts with the slot free of earlier iterations' work.

@@ -51,3 +51,25 @@ func.func @stream_wait(%ctx: !hip.context) {
   hip.stream_wait(%ctx)
   return
 }
+
+// A dynamic reshape loads its extents from the shape buffer on the host. The
+// stream is synchronized before that load, so it sees the copied extent.
+// CHECK-LABEL: llvm.func @reshape_shape_after_copy(
+// CHECK-NOT: llvm.load
+// CHECK: llvm.call @wrap_hipStreamSynchronize
+// CHECK: llvm.load %{{.*}} : !llvm.ptr -> i64
+// CHECK: llvm.return
+func.func @reshape_shape_after_copy(%ctx: !hip.context, %src: memref<1xindex>,
+    %data: memref<?xi64>) -> memref<?x?xi64> {
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  %shape = memref.alloc() : memref<2xindex>
+  memref.store %c1, %shape[%c0] : memref<2xindex>
+  %part = memref.subview %shape[1] [1] [1]
+      : memref<2xindex> to memref<1xindex, strided<[1], offset: 1>>
+  memref.copy %src, %part
+      : memref<1xindex> to memref<1xindex, strided<[1], offset: 1>>
+  %r = memref.reshape %data(%shape)
+      : (memref<?xi64>, memref<2xindex>) -> memref<?x?xi64>
+  return %r : memref<?x?xi64>
+}

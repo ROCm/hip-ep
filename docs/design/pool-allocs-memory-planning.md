@@ -334,9 +334,12 @@ A host load that may follow an async copy or HIP op on the slot becomes a
 synchronized `hip.readback_scalar`. A slot allocated inside a loop with such
 writers is preceded by `hip.stream_wait`: each iteration reuses the same slot,
 so its host accesses would otherwise race with the previous iteration's
-pending work. Outlined `hip.loop` and `hip.scan` bodies, and every function
-they reference, count as loop-local: the runtime drivers call them once per
-iteration without waiting on the stream in between.
+pending work. Outlined `hip.loop` and `hip.scan` bodies, functions referenced
+inside a loop such as an `scf.for` body, and every function they reference,
+count as loop-local: they run once per iteration without waiting on the stream
+in between. A `memref.reshape` with a dynamic result that takes its shape from
+such a slot after an async write is also preceded by `hip.stream_wait`, because
+its lowering loads the extents on the host.
 
 All selected allocations in a function share one `hip.get_host_scratch` buffer. Their offsets are aligned to 64 bytes, independently of PoolAllocs' default 256-byte alignment.
 

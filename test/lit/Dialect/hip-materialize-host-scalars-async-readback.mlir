@@ -199,10 +199,12 @@ func.func @kernel_on_other_context(%ctx: !hip.context, %other: !hip.context,
 // -----
 
 // A reshape that uses the slot as both source and shape is one user. Its
+// lowering loads the extents on the host, so it waits for the copy first. Its
 // downstream load is rewritten exactly once.
 // CHECK-LABEL: func.func @reshape_shared_source_and_shape
 // CHECK: memref.copy
-// CHECK: %[[R:.*]] = memref.reshape %[[A:[[:alnum:]_]+]](%[[A]])
+// CHECK-NEXT: hip.stream_wait(%{{.*}})
+// CHECK-NEXT: %[[R:.*]] = memref.reshape %[[A:[[:alnum:]_]+]](%[[A]])
 // CHECK: %[[ELEM:.*]] = memref.subview %[[R]][%{{.*}}] [1] [1]
 // CHECK: %[[SCALAR:.*]] = memref.collapse_shape %[[ELEM]] []
 // CHECK: %[[V:.*]] = hip.readback_scalar(%{{.*}}, %[[SCALAR]] {{.*}} -> index
@@ -271,6 +273,43 @@ module {
     %b = memref.alloc() : memref<1xi64>
     memref.store %n, %b[%c0] : memref<1xi64>
     memref.copy %b, %dst : memref<1xi64> to memref<1xi64>
+    return
+  }
+}
+
+// -----
+
+// A helper called inside an scf.for runs once per iteration without a wait in
+// between. Its slot is reused while the previous call's copy may be pending, so
+// it waits first.
+// CHECK-LABEL: func.func @scf_loop_calls_helper
+// CHECK-NOT: hip.stream_wait
+// CHECK: scf.for
+// CHECK: call @scf_loop_helper
+// CHECK-LABEL: func.func private @scf_loop_helper
+// CHECK: hip.stream_wait(%{{.*}})
+// CHECK: %[[A:.*]] = memref.view {{.*}} to memref<1xi64>
+// CHECK: memref.store %{{.*}}, %[[A]]
+// CHECK: memref.copy %[[A]]
+module {
+  func.func @scf_loop_calls_helper(%ctx: !hip.context, %dst: memref<1xi64>) {
+    %c0 = arith.constant 0 : index
+    %c1 = arith.constant 1 : index
+    %c4 = arith.constant 4 : index
+    scf.for %i = %c0 to %c4 step %c1 {
+      %n = arith.index_cast %i : index to i64
+      func.call @scf_loop_helper(%ctx, %n, %dst)
+          : (!hip.context, i64, memref<1xi64>) -> ()
+    }
+    return
+  }
+
+  func.func private @scf_loop_helper(%ctx: !hip.context, %n: i64,
+      %dst: memref<1xi64>) {
+    %c0 = arith.constant 0 : index
+    %a = memref.alloc() : memref<1xi64>
+    memref.store %n, %a[%c0] : memref<1xi64>
+    memref.copy %a, %dst : memref<1xi64> to memref<1xi64>
     return
   }
 }
