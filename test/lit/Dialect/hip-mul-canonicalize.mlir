@@ -8,7 +8,7 @@
 
 // A hip.reduce_sum multiplied by the constant 1 / N, N being the number of
 // elements the sum adds into each output element, becomes one hip.reduce_mean
-// (lib/Dialect/IR/HipMulCanonicalize.cpp). Each KEEP case below differs from a
+// (lib/Dialect/Hip/IR/HipMulCanonicalize.cpp). Each KEEP case below differs from a
 // rewritten one in the single fact that makes the pair something other than a
 // mean, or that leaves the rewrite unproven.
 

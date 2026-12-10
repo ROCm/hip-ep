@@ -4,7 +4,7 @@
 // RUN: hip-mlir-opt --hip-add-context-arg --convert-onnx-to-hip --canonicalize %s | FileCheck %s
 
 // An ONNX ReduceSum followed by a Mul with the constant 1 / N becomes one
-// hip.reduce_mean after conversion (lib/Dialect/IR/HipMulCanonicalize.cpp).
+// hip.reduce_mean after conversion (lib/Dialect/Hip/IR/HipMulCanonicalize.cpp).
 
 module {
   func.func @main_graph(%arg0: tensor<4xf32>) -> tensor<4xf32> {

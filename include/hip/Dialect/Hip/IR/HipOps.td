@@ -2386,7 +2386,7 @@ def Hip_MulOp : Hip_DpsOp_Broadcast<"mul", /*operandGetters=*/["Lhs", "Rhs"],
   let hasVerifier = 1;
 
   // Recognizes ReduceSum(x) * (1 / N) as hip.reduce_mean. See
-  // lib/Dialect/IR/HipMulCanonicalize.cpp.
+  // lib/Dialect/Hip/IR/HipMulCanonicalize.cpp.
   let hasCanonicalizer = 1;
 }
 

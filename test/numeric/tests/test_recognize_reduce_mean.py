@@ -6,7 +6,7 @@
 """A mean written as ReduceSum(x) * (1 / N).
 
 Where the factor is still an inline constant when the canonicalizer runs, the
-two ops become one ReduceMean (lib/Dialect/IR/HipMulCanonicalize.cpp). The
+two ops become one ReduceMean (lib/Dialect/Hip/IR/HipMulCanonicalize.cpp). The
 models that scale the sum by another factor stay a sum and a multiply.
 """
 
