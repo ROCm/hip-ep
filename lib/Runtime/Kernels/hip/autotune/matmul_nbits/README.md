@@ -365,3 +365,42 @@ supported. M-blocked GEMV and naive singleton routes are reported as skipped
 because their final geometry cannot be represented by this schema. W4 extended
 config entries reuse the existing writer/checker. Arrival row stride and native
 zero-point semantics are retained; these leaves do not qualify DP4A/padrow routes.
+
+## Version 6 storage
+
+The writer shares a numeric `shape_pool` across full categorical `point_groups`.
+Each group has its own ordered `(shape, config)` choices. Config pool indices,
+extended metadata, metric weights, fallbacks and intervals are unchanged.
+Shapes store `m:uint16`, `k:uint16`, `n:uint32`; shape IDs address at most
+65,536 entries and config IDs address at most 256 entries. Missing group sizes
+remain missing. Choice order preserves nearest-distance ties.
+
+The reader supports legacy versions 4/5 with `points`, and version 6 with
+exclusive `shape_pool`/`point_groups`. The root version default stays 4. New
+writers explicitly emit 6; old readers reject 6, so updated tables and readers
+must ship together. Invalid/mixed storage is rejected, dangling choices and
+invalid categories/dimensions are counted as rejected logical points. Runtime
+stats count logical points, not dictionary shapes. The reader constructs its
+existing runtime point cache once; queries retain their original algorithm.
+
+Migrate a qualified table losslessly with the existing pipeline:
+
+```powershell
+python scripts/update_lut.py compact --from-lut <old.json> --out <compact.json>
+python scripts/update_lut.py validate --from-lut <compact.json>
+python scripts/update_lut.py compile --out <compact.json> --flatc <flatc>
+```
+
+`compact` does not measure, prune, refit or renumber configs. All build/import
+writers emit the canonical compact layout. Native rank tools normalize input
+into logical flat requests and preserve per-category point order. Unknown
+metadata that cannot be represented by the schema is refused explicitly when
+writing. Canonical JSON compiles and decodes directly with `flatc`; decoding
+with `--defaults-json`, canonical packing and recompilation preserves bytes.
+
+Host query `--requests` accepts optional `--validator` probes (`all`, `none`,
+`original`, `fused`, `small-gemv`) for reader-equivalence checks. Actual runtime
+catalog validation remains the production caller's responsibility.
+
+[Storage design](../../../../../../docs/design/matmul-nbits-lut-storage.md)
+records the layout and preservation/verification rationale.
