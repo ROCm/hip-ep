@@ -883,8 +883,8 @@ cleanup:
 // activation, either all symmetric or all with packed uint8 zero points. A
 // single decode row takes the grouped dp4a kernel, which quantizes the row
 // once and runs every segment in one launch. The 2..8 rows of a speculative
-// verify call do the same for a concat group (hip_matmul_nbits_dp4a_group_rows,
-// up to hipdnn_ep_matmul_group_max_m rows). Anything else runs each segment
+// verify call do the same (hip_matmul_nbits_dp4a_group_rows, up to
+// hipdnn_ep_matmul_group_max_m rows). Anything else runs each segment
 // through the ordinary MatMulNBits path, so prefill keeps the kernels it had
 // before the grouping.
 int wrap_matmul_nbits_group(
@@ -953,7 +953,7 @@ int wrap_matmul_nbits_group(
   const bool grouped_kernel = dp4a_shape && M == 1;
   // The rows of a verify call.
   const bool rows_kernel =
-      dp4a_shape && !silu && M >= 2 && M <= hipdnn_ep_matmul_group_max_m() &&
+      dp4a_shape && M >= 2 && M <= hipdnn_ep_matmul_group_max_m() &&
       M <= hipdnn_ep_matmul_dp4a_max_m() &&
       hip_matmul_nbits_dp4a_group_rows_supported(M, K, block_size);
   if ((grouped_kernel || rows_kernel) && has_zp) {
@@ -1003,8 +1003,8 @@ int wrap_matmul_nbits_group(
       hip_norm_quant_supported(M, K, block_size)) {
     int rc = hip_matmul_nbits_dp4a_group_rows(
         stream, A, M, static_cast<int>(nseg), Bs, Ss, has_zp ? zp_u8 : nullptr,
-        Os, Ns, K, block_size, /*quantize_a=*/0, const_cast<void *>(a_quant),
-        const_cast<void *>(a_scale));
+        Os, Ns, K, block_size, static_cast<int>(epilogue), /*quantize_a=*/0,
+        const_cast<void *>(a_quant), const_cast<void *>(a_scale));
     if (rc == 0)
       return 0;
     RUNTIME_DEBUG_LOG(
@@ -1025,7 +1025,8 @@ int wrap_matmul_nbits_group(
         int rc = hip_matmul_nbits_dp4a_group_rows(
             stream, A, M, static_cast<int>(nseg), Bs, Ss,
             has_zp ? zp_u8 : nullptr, Os, Ns, K, block_size,
-            /*quantize_a=*/1, base, base + scale_off);
+            static_cast<int>(epilogue), /*quantize_a=*/1, base,
+            base + scale_off);
         if (rc == 0)
           return 0;
         RUNTIME_DEBUG_LOG("[REAL] matmul_nbits_group dp4a rows rc=%d, running "

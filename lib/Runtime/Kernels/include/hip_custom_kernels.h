@@ -3308,13 +3308,15 @@ HIP_KERNEL_API int hip_matmul_nbits_dp4a_group(
     int quantize_a, void* a_qb_scratch, void* a_scale_scratch);
 
 /**
- * hip_matmul_nbits_dp4a_group (HIP_MATMUL_GROUP_EPI_CONCAT) for 2..8
- * activation rows, the rows of a speculative verify call: one quantization of
- * the M rows into the scratch and one launch for every segment. In lookup
- * mode a segment's output is bit for bit what hip_matmul_nbits_dp4a gives for
- * it alone (the same block size, so the same summation order).
+ * hip_matmul_nbits_dp4a_group for 2..8 activation rows, the rows of a
+ * speculative verify call: one quantization of the M rows into the scratch
+ * and one launch for every segment. In lookup mode a segment's output is bit
+ * for bit what hip_matmul_nbits_dp4a gives for it alone (the same block size,
+ * so the same summation order); with HIP_MATMUL_GROUP_EPI_SILU_MUL out[0] is
+ * hip_matmul_nbits_silu_mul of those two outputs.
  *   A         : fp16 [M, K]
- *   out[s]    : fp16 [M, N[s]]
+ *   out[s]    : fp16 [M, N[s]] (SiLU epilogue: out[0] only)
+ *   epilogue  : as for hip_matmul_nbits_dp4a_group
  *   a_qb_scratch    : >= M*K bytes
  *   a_scale_scratch : >= M*K/block_size floats
  * With quantize_a == 0 the scratch must already hold
@@ -3326,8 +3328,8 @@ HIP_KERNEL_API int hip_matmul_nbits_dp4a_group(
 HIP_KERNEL_API int hip_matmul_nbits_dp4a_group_rows(
     void* stream, const void* A, int64_t M, int nseg, const void* const* B,
     const void* const* scales, const void* const* zp_u8, void* const* out,
-    const int64_t* N, int64_t K, int64_t block_size, int quantize_a,
-    void* a_qb_scratch, void* a_scale_scratch);
+    const int64_t* N, int64_t K, int64_t block_size, int epilogue,
+    int quantize_a, void* a_qb_scratch, void* a_scale_scratch);
 
 /* 1 when hip_matmul_nbits_dp4a_group_rows takes this shape, else 0: 2..8
  * rows, K a multiple of 32 and of a power-of-two block_size >= 32, and K past

@@ -1836,6 +1836,7 @@ static void dp4aGroupRows() {
             HIP_CHECK(hipMemset(O[s], 0xFF, static_cast<size_t>(max_m) * segs[s].N * sizeof(__half)));
           const int rc = hip_matmul_nbits_dp4a_group_rows(nullptr, dA, M, nseg, B, S,
                                                           zero ? Z : nullptr, O, N, sh.K, gs,
+                                                          HIP_MATMUL_GROUP_EPI_CONCAT,
                                                           /*quantize_a=*/1, q, sc);
           std::vector<Bytes> got(nseg);
           for (int s = 0; s < nseg; ++s)
@@ -1853,7 +1854,7 @@ static void dp4aGroupRows() {
             if (rc_copy == 0)
               rc_copy = hip_matmul_nbits_dp4a_group_rows(nullptr, nullptr, M, nseg, B, S,
                                                          zero ? Z : nullptr, O, N, sh.K, gs,
-                                                         /*quantize_a=*/0, q2, s2);
+                                                         HIP_MATMUL_GROUP_EPI_CONCAT, /*quantize_a=*/0, q2, s2);
             for (int s = 0; s < nseg; ++s)
               copy_same = copy_same &&
                           got[s] == download(O[s], static_cast<size_t>(M) * segs[s].N * sizeof(__half));
@@ -1919,6 +1920,7 @@ static void dp4aGroupRows() {
       const int64_t N[2] = {640, 640};
       const int rc = hip_matmul_nbits_dp4a_group_rows(nullptr, nullptr, c.M, c.nseg, B, B,
                                                       nullptr, O, N, c.K, c.gs,
+                                                      HIP_MATMUL_GROUP_EPI_CONCAT,
                                                       /*quantize_a=*/1, nullptr, nullptr);
       const bool takes = hip_matmul_nbits_dp4a_group_rows_supported(c.M, c.K, c.gs) != 0;
       char what[160];
@@ -1928,6 +1930,136 @@ static void dp4aGroupRows() {
     }
     const bool k640 = hip_matmul_nbits_dp4a_group_rows_supported(4, 640, 32) != 0;
     verdict(k640, "dp4a_group_rows takes K 640 at 4 rows (K-parallel range)");
+  }
+}
+
+// hip_matmul_nbits_dp4a_group_rows with the SiLU epilogue (gate, up) at 2..8
+// rows: every tile_m with rows that fill it and rows that do not, every block
+// size (128 threads at 2..4 rows from K = 4096), group sizes 32 and 128, with
+// and without zero points. Checked against silu(gate) * up of the CPU
+// reference, and in lookup mode against the per-segment path it replaces
+// (hip_matmul_nbits_dp4a on each weight, then hip_matmul_nbits_silu_mul) byte
+// for byte, also when it reads a producer's int8 copy instead of quantizing.
+static void dp4aGroupRowsSilu() {
+  struct Shape { int K, N; std::vector<int> M; };
+  const Shape shapes[] = {{2560, 7680, {2, 3, 4}}, {2048, 512, {2, 5, 8}}, {4096, 136, {3, 4, 7}}};
+  const char* mode_env = std::getenv("HIPDNN_MATMUL_AUTOTUNE_MODE");
+  const bool lookup = !mode_env || std::strcmp(mode_env, "lookup") == 0;
+  auto silu = [](float g, float u) {
+    const float s = __half2float(__float2half(1.0f / (1.0f + std::exp(-g))));
+    return __half2float(__float2half(__half2float(__float2half(g * s)) * u));
+  };
+  unsigned seed = 13000;
+  for (const auto& sh : shapes)
+    for (int gs : {32, 128})
+      for (bool zero : {false, true}) {
+        const int max_m = *std::max_element(sh.M.begin(), sh.M.end());
+        const size_t on = static_cast<size_t>(max_m) * sh.N;
+        const auto A = randHalf(static_cast<size_t>(max_m) * sh.K, ++seed, -0.5f, 0.5f);
+        Segment segs[2] = {makeSegment(sh.N, sh.K, gs, zero, ++seed, A),
+                           makeSegment(sh.N, sh.K, gs, zero, ++seed, A)};
+        // ref and its tolerance: the GEMV tolerance of the concat test on each
+        // projection, carried through silu(g) * u to first order.
+        std::vector<std::vector<float>> ref(max_m), tol(max_m);
+        for (int m = 0; m < max_m; ++m) {
+          const __half* a = A.data() + static_cast<size_t>(m) * sh.K;
+          const auto g = segmentRef(segs[0], sh.K, gs, a), u = segmentRef(segs[1], sh.K, gs, a);
+          for (int n = 0; n < sh.N; ++n) {
+            const float gv = __half2float(__float2half(g[n])), uv = __half2float(__float2half(u[n]));
+            const float sig = 1.0f / (1.0f + std::exp(-gv));
+            const float dsilu = std::fabs(sig * (1.0f + gv * (1.0f - sig)));
+            const float dg = std::fabs(gv) * 0.05f + 0.1f, du = std::fabs(uv) * 0.05f + 0.1f;
+            ref[m].push_back(silu(gv, uv));
+            tol[m].push_back(dsilu * std::fabs(uv) * dg + std::fabs(gv * sig) * du + dg * du +
+                             std::fabs(ref[m].back()) * 0.01f + 1e-3f);
+          }
+        }
+        void* dA = upload(A);
+        const void* B[HIP_MATMUL_GROUP_MAX_SEGMENTS] = {upload(segs[0].B), upload(segs[1].B)};
+        const void* S[HIP_MATMUL_GROUP_MAX_SEGMENTS] = {upload(segs[0].scales), upload(segs[1].scales)};
+        const void* Z[HIP_MATMUL_GROUP_MAX_SEGMENTS] = {zero ? upload(segs[0].zp) : nullptr,
+                                                        zero ? upload(segs[1].zp) : nullptr};
+        const int64_t N[HIP_MATMUL_GROUP_MAX_SEGMENTS] = {sh.N, sh.N};
+        void* out = alloc(on * sizeof(__half));
+        void* gate = alloc(on * sizeof(__half));
+        void* up = alloc(on * sizeof(__half));
+        void* q = alloc(static_cast<size_t>(max_m) * sh.K);
+        void* sc = alloc(static_cast<size_t>(max_m) * sh.K / gs * sizeof(float));
+        for (int M : sh.M) {
+          const size_t bytes = static_cast<size_t>(M) * sh.N * sizeof(__half);
+          void* O[HIP_MATMUL_GROUP_MAX_SEGMENTS] = {out, nullptr};
+          HIP_CHECK(hipMemset(out, 0xFF, on * sizeof(__half)));
+          const int rc = hip_matmul_nbits_dp4a_group_rows(nullptr, dA, M, 2, B, S, zero ? Z : nullptr, O,
+                                                          N, sh.K, gs, HIP_MATMUL_GROUP_EPI_SILU_MUL,
+                                                          /*quantize_a=*/1, q, sc);
+          const Bytes got = download(out, bytes);
+          // The path it replaces.
+          int rc_split = hip_matmul_nbits_dp4a(nullptr, dA, B[0], S[0], Z[0], nullptr, gate, M, sh.N,
+                                               sh.K, gs, q, sc);
+          rc_split |= hip_matmul_nbits_dp4a(nullptr, dA, B[1], S[1], Z[1], nullptr, up, M, sh.N, sh.K,
+                                            gs, q, sc);
+          rc_split |= hip_matmul_nbits_silu_mul(nullptr, gate, up, gate, static_cast<int64_t>(M) * sh.N);
+          const bool same = got == download(gate, bytes);
+          // A producer's copy (32-element groups), read without quantizing again.
+          int rc_copy = 0;
+          bool copy_same = true;
+          if (gs == 32) {
+            rc_copy = hip_matmul_nbits_quant_act_i8(nullptr, dA, M, sh.K, 32, q, sc);
+            HIP_CHECK(hipMemset(out, 0xFF, on * sizeof(__half)));
+            if (rc_copy == 0)
+              rc_copy = hip_matmul_nbits_dp4a_group_rows(nullptr, nullptr, M, 2, B, S, zero ? Z : nullptr,
+                                                         O, N, sh.K, gs, HIP_MATMUL_GROUP_EPI_SILU_MUL,
+                                                         /*quantize_a=*/0, q, sc);
+            copy_same = got == download(out, bytes);
+          }
+          int errors = 0;
+          double ssd = 0.0, ssr = 0.0;
+          for (int m = 0; m < M; ++m)
+            for (int n = 0; n < sh.N; ++n) {
+              __half h;
+              std::memcpy(&h, &got[2 * (static_cast<size_t>(m) * sh.N + n)], 2);
+              const float g = __half2float(h), r = ref[m][n], d = std::fabs(g - r);
+              if (!(d <= tol[m][n]) && errors++ == 0)
+                std::printf("    first mismatch row %d [%d]: got %g ref %g tol %g\n", m, n, g, r,
+                            tol[m][n]);
+              ssd += double(d) * d;
+              ssr += double(r) * r;
+            }
+          const double rel_l2 = ssr > 0.0 ? std::sqrt(ssd / ssr) : std::sqrt(ssd);
+          char what[192];
+          std::snprintf(what, sizeof(what),
+                        "dp4a_group_rows silu M=%d N=%d K=%d gs=%d zp=%d rc=%d/%d/%d relL2=%.3e "
+                        "split path %s copy %s",
+                        M, sh.N, sh.K, gs, zero, rc, rc_split, rc_copy, rel_l2,
+                        same ? "equal" : lookup ? "DIFFERS" : "differs (tuned config)",
+                        gs != 32 ? "n/a" : copy_same ? "equal" : "DIFFERS");
+          verdict(rc == 0 && rc_split == 0 && rc_copy == 0 && copy_same && errors == 0 &&
+                      rel_l2 < 2e-2 && (same || !lookup),
+                  what);
+        }
+        for (int s = 0; s < 2; ++s) {
+          HIP_CHECK(hipFree(const_cast<void*>(B[s])));
+          HIP_CHECK(hipFree(const_cast<void*>(S[s])));
+          if (Z[s]) HIP_CHECK(hipFree(const_cast<void*>(Z[s])));
+        }
+        for (void* p : {dA, out, gate, up, q, sc}) HIP_CHECK(hipFree(p));
+      }
+
+  // Groups the SiLU epilogue does not take are refused.
+  {
+    const void* B[3] = {};
+    void* O[3] = {};
+    struct Bad { const char* why; int nseg; int64_t N0, N1; };
+    const Bad bad[] = {{"unequal N", 2, 640, 512}, {"3 segments", 3, 640, 640}, {"1 segment", 1, 640, 640}};
+    for (const auto& c : bad) {
+      const int64_t N[3] = {c.N0, c.N1, c.N1};
+      const int rc = hip_matmul_nbits_dp4a_group_rows(nullptr, nullptr, 3, c.nseg, B, B, nullptr, O, N, 1024,
+                                                      32, HIP_MATMUL_GROUP_EPI_SILU_MUL,
+                                                      /*quantize_a=*/1, nullptr, nullptr);
+      char what[128];
+      std::snprintf(what, sizeof(what), "dp4a_group_rows silu refuses %s rc=%d", c.why, rc);
+      verdict(rc == hipErrorInvalidValue, what);
+    }
   }
 }
 
@@ -1941,6 +2073,7 @@ static int run() {
   siluMul();
   dp4aGroup();
   dp4aGroupRows();
+  dp4aGroupRowsSilu();
   std::printf("\nGrouped dp4a and activation copies: %d cases, %d failed\n", cases_run,
               cases_failed);
   return cases_failed == 0 ? 0 : 1;
