@@ -101,6 +101,7 @@ function(add_kernel_package_ut arch executable_name source_file)
         -o "${_qmoe_host_obj}" ${ut_options} ${_qmoe_include_flags}
       DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/${source_file} ${_ut_common_headers}
         ${_qmoe_runtime_headers} ${CMAKE_SOURCE_DIR}/lib/Runtime/real/qmoe.cpp
+        ${CMAKE_SOURCE_DIR}/include/hip/qmoe_abi.h
       VERBATIM COMMAND_EXPAND_LISTS)
     target_sources(${target} PRIVATE "${_qmoe_host_obj}")
   else()

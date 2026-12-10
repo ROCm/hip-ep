@@ -86,6 +86,10 @@ def _make_qmoe_model(
     with_zero_points: bool = False,
     normalize_routing_weights: int = 1,
     swiglu_limit: float | None = 7.0,
+    activation_type: str = "swiglu",
+    activation_alpha: float | None = 1.702,
+    activation_beta: float | None = 1.0,
+    with_bias: bool = True,
 ):
     """Build a QMoE ONNX model with random quantized expert weights.
 
@@ -198,10 +202,10 @@ def _make_qmoe_model(
         "router_weights",
         "gate_up_qweight",
         "gate_up_scales",
-        "gate_up_bias",
+        "gate_up_bias" if with_bias else "",
         "down_qweight",
         "down_scales",
-        "down_bias",
+        "down_bias" if with_bias else "",
         "",
         "",
         "",
@@ -223,9 +227,7 @@ def _make_qmoe_model(
         )
 
     attributes = {
-        "activation_type": "swiglu",
-        "activation_alpha": 1.702,
-        "activation_beta": 1.0,
+        "activation_type": activation_type,
         "expert_weight_bits": expert_weight_bits,
         "k": top_k,
         "normalize_routing_weights": normalize_routing_weights,
@@ -233,6 +235,10 @@ def _make_qmoe_model(
         "use_sparse_mixer": 0,
         "block_size": block_size,
     }
+    if activation_alpha is not None:
+        attributes["activation_alpha"] = activation_alpha
+    if activation_beta is not None:
+        attributes["activation_beta"] = activation_beta
     if swiglu_limit is not None:
         attributes["swiglu_limit"] = swiglu_limit
     node = helper.make_node(
@@ -251,6 +257,201 @@ def _make_qmoe_model(
         initializers=initializers,
         opset=21,
         extra_opsets=[ms_opset],
+    )
+
+
+def _make_geglu_reference_model(
+    seq_len: int,
+    hidden: int,
+    fused_intermediate: int,
+    num_experts: int,
+    top_k: int,
+    weights: dict[str, np.ndarray],
+    *,
+    with_bias: bool = True,
+):
+    """Build an independent primitive-op reference for interleaved GeGLU QMoE."""
+    inter = fused_intermediate // 2
+    inputs = [
+        helper.make_tensor_value_info(
+            "input", TensorProto.FLOAT16, [1, seq_len, hidden]
+        ),
+        helper.make_tensor_value_info(
+            "router_weights", TensorProto.FLOAT16, [seq_len, num_experts]
+        ),
+    ]
+    output = helper.make_tensor_value_info(
+        "output", TensorProto.FLOAT16, [1, seq_len, hidden]
+    )
+    nodes = []
+    initializers = []
+
+    def const(array: np.ndarray, name: str) -> str:
+        initializers.append(numpy_helper.from_array(array, name=name))
+        return name
+
+    const(np.array([top_k], dtype=np.int64), "top_k")
+    const(np.array([-1], dtype=np.int64), "last_axis")
+    const(np.array([1, seq_len, inter, 2], dtype=np.int64), "fc1_shape")
+    const(np.array([-1], dtype=np.int64), "squeeze_axis")
+    const(np.array([1.0], dtype=np.float32), "one")
+    const(np.array([0.5], dtype=np.float32), "half")
+    const(np.array([0.7978845608], dtype=np.float32), "gelu_scale")
+    const(np.array([0.044715], dtype=np.float32), "gelu_cubic")
+    nodes += [
+        helper.make_node("Cast", ["router_weights"], ["logits"], to=TensorProto.FLOAT),
+        helper.make_node(
+            "TopK",
+            ["logits", "top_k"],
+            ["topk_logits", "selected"],
+            axis=-1,
+            largest=1,
+        ),
+        helper.make_node("Softmax", ["logits"], ["router_softmax"], axis=-1),
+        helper.make_node(
+            "GatherElements",
+            ["router_softmax", "selected"],
+            ["selected_weights"],
+            axis=-1,
+        ),
+        helper.make_node(
+            "ReduceSum",
+            ["selected_weights", "last_axis"],
+            ["weight_sum"],
+            keepdims=1,
+        ),
+        helper.make_node("Div", ["selected_weights", "weight_sum"], ["norm_weights"]),
+        helper.make_node(
+            "Cast", ["norm_weights"], ["slot_weights"], to=TensorProto.FLOAT16
+        ),
+    ]
+
+    def matmul_nbits(out: str, inp: str, prefix: str, k: int, n: int) -> None:
+        nodes.append(
+            helper.make_node(
+                "MatMulNBits",
+                [inp, f"{prefix}_w", f"{prefix}_s"],
+                [out],
+                domain="com.microsoft",
+                K=k,
+                N=n,
+                bits=EXPERT_WEIGHT_BITS,
+                block_size=BLOCK_SIZE,
+            )
+        )
+
+    accumulator = None
+    for expert in range(num_experts):
+        const(
+            weights["gate_up_qweight"][expert].reshape(
+                fused_intermediate, hidden // BLOCK_SIZE, BLOCK_SIZE // 2
+            ),
+            f"e{expert}_fc1_w",
+        )
+        const(
+            weights["gate_up_scales"][expert].reshape(-1),
+            f"e{expert}_fc1_s",
+        )
+        const(
+            weights["down_qweight"][expert].reshape(
+                hidden, inter // BLOCK_SIZE, BLOCK_SIZE // 2
+            ),
+            f"e{expert}_fc2_w",
+        )
+        const(
+            weights["down_scales"][expert].reshape(-1),
+            f"e{expert}_fc2_s",
+        )
+        if with_bias:
+            const(weights["gate_up_bias"][expert], f"e{expert}_fc1_b")
+            const(weights["down_bias"][expert], f"e{expert}_fc2_b")
+
+        fc1 = f"e{expert}_fc1"
+        fc1_bias = f"e{expert}_fc1_biased"
+        reshaped = f"e{expert}_fc1_reshaped"
+        gate_split, up_split = f"e{expert}_gate_split", f"e{expert}_up_split"
+        gate, up = f"e{expert}_gate", f"e{expert}_up"
+        gate32, up32 = f"e{expert}_gate32", f"e{expert}_up32"
+        gate_square, gate_cube = f"e{expert}_gate_square", f"e{expert}_gate_cube"
+        cubic_term, gelu_arg = f"e{expert}_cubic_term", f"e{expert}_gelu_arg"
+        tanh_arg, tanh_out = f"e{expert}_tanh_arg", f"e{expert}_tanh"
+        tanh_shift, gelu_half, gelu = (
+            f"e{expert}_tanh_shift",
+            f"e{expert}_gelu_half",
+            f"e{expert}_gelu",
+        )
+        activation32, activation = f"e{expert}_activation32", f"e{expert}_activation"
+        fc2 = f"e{expert}_fc2"
+        fc2_bias = f"e{expert}_fc2_biased"
+        expert_id = f"e{expert}_id"
+        hit = f"e{expert}_hit"
+        mask = f"e{expert}_mask"
+        masked = f"e{expert}_masked"
+        expert_weight = f"e{expert}_weight"
+        expert_output = f"e{expert}_output"
+
+        matmul_nbits(fc1, "input", f"e{expert}_fc1", hidden, fused_intermediate)
+        if with_bias:
+            nodes.append(helper.make_node("Add", [fc1, f"e{expert}_fc1_b"], [fc1_bias]))
+        else:
+            fc1_bias = fc1
+        nodes += [
+            helper.make_node("Reshape", [fc1_bias, "fc1_shape"], [reshaped]),
+            helper.make_node(
+                "Split", [reshaped], [gate_split, up_split], axis=-1, num_outputs=2
+            ),
+            helper.make_node("Squeeze", [gate_split, "squeeze_axis"], [gate]),
+            helper.make_node("Squeeze", [up_split, "squeeze_axis"], [up]),
+            helper.make_node("Cast", [gate], [gate32], to=TensorProto.FLOAT),
+            helper.make_node("Cast", [up], [up32], to=TensorProto.FLOAT),
+        ]
+        nodes += [
+            helper.make_node("Mul", [gate32, gate32], [gate_square]),
+            helper.make_node("Mul", [gate_square, gate32], [gate_cube]),
+            helper.make_node("Mul", [gate_cube, "gelu_cubic"], [cubic_term]),
+            helper.make_node("Add", [gate32, cubic_term], [gelu_arg]),
+            helper.make_node("Mul", [gelu_arg, "gelu_scale"], [tanh_arg]),
+            helper.make_node("Tanh", [tanh_arg], [tanh_out]),
+            helper.make_node("Add", [tanh_out, "one"], [tanh_shift]),
+            helper.make_node("Mul", [gate32, "half"], [gelu_half]),
+            helper.make_node("Mul", [gelu_half, tanh_shift], [gelu]),
+            helper.make_node("Mul", [gelu, up32], [activation32]),
+            helper.make_node(
+                "Cast", [activation32], [activation], to=TensorProto.FLOAT16
+            ),
+        ]
+        matmul_nbits(fc2, activation, f"e{expert}_fc2", inter, hidden)
+        if with_bias:
+            nodes.append(helper.make_node("Add", [fc2, f"e{expert}_fc2_b"], [fc2_bias]))
+        else:
+            fc2_bias = fc2
+        const(np.array(expert, dtype=np.int64), expert_id)
+        nodes += [
+            helper.make_node("Equal", ["selected", expert_id], [hit]),
+            helper.make_node("Cast", [hit], [mask], to=TensorProto.FLOAT16),
+            helper.make_node("Mul", ["slot_weights", mask], [masked]),
+            helper.make_node(
+                "ReduceSum", [masked, "last_axis"], [expert_weight], keepdims=1
+            ),
+            helper.make_node("Mul", [fc2_bias, expert_weight], [expert_output]),
+        ]
+        if accumulator is None:
+            accumulator = expert_output
+        else:
+            summed = f"acc{expert}"
+            nodes.append(
+                helper.make_node("Add", [accumulator, expert_output], [summed])
+            )
+            accumulator = summed
+
+    nodes.append(helper.make_node("Identity", [accumulator], ["output"]))
+    return make_model_from_nodes(
+        nodes,
+        inputs,
+        [output],
+        initializers=initializers,
+        opset=21,
+        extra_opsets=[helper.make_opsetid("com.microsoft", 1)],
     )
 
 
@@ -607,6 +808,102 @@ class TestQMoE:
 
         actual, expected = model_runner.run_sample(model, [x, router, mix])
         compare_outputs(actual, expected, atol=1e-1, rtol=1e-2, cos_threshold=0.99)
+
+
+class TestQMoEGeglu:
+    @pytest.mark.parametrize(
+        "seq_len,alpha,beta,limit",
+        [
+            (1, 1.0, 0.0, None),
+            (1, 1.3, -0.2, 0.05),
+            (9, 1.0, 0.0, None),
+            (9, 1.3, -0.2, 0.05),
+        ],
+    )
+    def test_geglu_gemma_dimensions(self, model_runner, seq_len, alpha, beta, limit):
+        """Bias-free Gemma decode and the multi-token general-path fallback."""
+        hidden, fused_intermediate, experts, top_k = 2816, 1408, 128, 8
+        model = _make_qmoe_model(
+            1,
+            seq_len,
+            hidden,
+            fused_intermediate,
+            experts,
+            top_k,
+            block_size=32,
+            activation_type="geglu",
+            activation_alpha=alpha,
+            activation_beta=beta,
+            swiglu_limit=limit,
+            with_bias=False,
+            gate_up_scale_range=(0.001, 0.02),
+            down_scale_range=(0.001, 0.01),
+            seed=193,
+        )
+        weights = {i.name: numpy_helper.to_array(i) for i in model.graph.initializer}
+        reference = _make_geglu_reference_model(
+            seq_len,
+            hidden,
+            fused_intermediate,
+            experts,
+            top_k,
+            weights,
+            with_bias=False,
+        )
+        rng = np.random.default_rng(194)
+        x = rng.uniform(-1, 1, (1, seq_len, hidden)).astype(np.float16)
+        router = rng.standard_normal((seq_len, experts)).astype(np.float16)
+        ranked = -np.sort(-router.astype(np.float32), axis=1)
+        assert not (ranked[:, top_k - 1] == ranked[:, top_k]).any()
+        actual, expected = model_runner.run_sample(
+            model, [x, router], reference_model=reference
+        )
+        compare_outputs(actual, expected, atol=1e-2, rtol=2e-2, cos_threshold=0.999)
+
+    @pytest.mark.parametrize("seq_len", [1, 9])
+    def test_geglu_correctness_first_path(self, model_runner, seq_len):
+        """GeGLU uses the general path for both single-token and prefill inputs."""
+        hidden = 64
+        fused_intermediate = 128
+        num_experts = 16
+        top_k = 8
+        model = _make_qmoe_model(
+            1,
+            seq_len,
+            hidden,
+            fused_intermediate,
+            num_experts,
+            top_k,
+            expert_weight_bits=4,
+            seed=71,
+            swiglu_limit=None,
+            activation_type="geglu",
+            activation_alpha=None,
+            activation_beta=None,
+        )
+        weights = {
+            initializer.name: numpy_helper.to_array(initializer)
+            for initializer in model.graph.initializer
+        }
+        reference = _make_geglu_reference_model(
+            seq_len,
+            hidden,
+            fused_intermediate,
+            num_experts,
+            top_k,
+            weights,
+        )
+
+        rng = np.random.default_rng(72)
+        x = rng.uniform(-1, 1, [1, seq_len, hidden]).astype(np.float16)
+        router = rng.standard_normal([seq_len, num_experts]).astype(np.float16)
+        ranked = -np.sort(-router.astype(np.float32), axis=1)
+        assert not (ranked[:, top_k - 1] == ranked[:, top_k]).any()
+
+        actual, expected = model_runner.run_sample(
+            model, [x, router], reference_model=reference
+        )
+        compare_outputs(actual, expected, atol=1e-1, rtol=2e-2, cos_threshold=0.99)
 
 
 @dataclass(frozen=True)

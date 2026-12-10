@@ -522,6 +522,7 @@
           {"name": "normalize", "flag": "--normalize", "type": "int", "choices": [0, 1], "exe_default": 1, "description": "Normalize routing weights."},
           {"name": "router_weights", "flag": "--router-weights", "type": "int", "choices": [0, 1], "exe_default": 0, "description": "External router weights."},
           {"name": "routing_pattern", "flag": "--routing-pattern", "type": "enum", "choices": ["balanced", "skewed", "ties"], "exe_default": "balanced", "description": "Synthetic router logits."},
+          {"name": "geglu_path", "flag": "--geglu-path", "type": "enum", "choices": ["auto", "general", "candidate"], "description": "Run FP16 GeGLU with production dispatch, general dispatch, or a candidate architecture for the Gemma decode shape."},
           {"name": "alpha", "flag": "--alpha", "type": "float", "exe_default": 1.0, "description": "SwiGLU alpha, finite."},
           {"name": "beta", "flag": "--beta", "type": "float", "exe_default": 0.0, "description": "SwiGLU beta, finite."},
           {"name": "limit", "flag": "--limit", "type": "float", "exe_default": "inf", "description": "SwiGLU clamp, > 0."}

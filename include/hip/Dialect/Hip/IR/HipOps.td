@@ -1154,18 +1154,25 @@ def Hip_QMoEOp : Hip_DpsOp_WithInfer<"qmoe", "Output", [AttrSizedOperandSegments
   let summary = "Quantized Mixture-of-Experts (com.microsoft QMoE)";
   let description = [{
     Implements the com.microsoft QMoE operator (ONNX v1.25+ compatible): quantized
-    Mixture-of-Experts with top-k expert routing and optional SwiGLU activation.
+    Mixture-of-Experts with top-k expert routing and expert activation.
 
     Routes each token to its top-k experts, performs quantized linear
     projections (fc1 gate+up, fc2 down) per expert with 2-bit or 4-bit
-    dequantization,
-    applies activation (SwiGLU by default), and combines expert outputs.
+    dequantization, applies the selected activation, and combines expert outputs.
 
-    SwiGLU formula (when swiglu_fusion=1, interleaved in fc1 output):
+    SwiGLU (swiglu_fusion=1, activation_type="swiglu", interleaved FC1 output):
       g, l = interleaved_split(fc1_out)
       G = clamp(g, max=swiglu_limit)
       L = clamp(l, -swiglu_limit, swiglu_limit)
       result = G * sigmoid(activation_alpha * G) * (L + activation_beta)
+
+    GeGLU (swiglu_fusion=1, activation_type="geglu") uses the same
+    interleaved gate/up layout and computes GELU_tanh(gate) * up. The
+    activation_alpha, activation_beta and swiglu_limit attributes apply only
+    to SwiGLU.
+    Gemma decode rounds FC1, the activation and FC2 to FP16, then accumulates
+    weighted expert outputs in ascending expert-ID order with FP16 rounding.
+    Dense hip.geglu uses contiguous value/gate halves and exact erf GELU.
 
     relu2 formula (when swiglu_fusion=0 and activation_type="relu2", so fc1
     has no gate/linear split):

@@ -8175,8 +8175,8 @@ std::optional<QMoEPlan> planQMoE(hip::QMoEOp op) {
     return std::nullopt;
 
   // Only the runtime's interleaved-SwiGLU mode (no fc3) is modelled here.
-  // activation_type is ignored in that mode, so it is not gated.
-  if (op.getSwigluFusion() != 1 || op.getUseSparseMixer() != 0)
+  if (op.getActivationType() != "swiglu" || op.getSwigluFusion() != 1 ||
+      op.getUseSparseMixer() != 0)
     return std::nullopt;
   if (op.getFc3ExpertsWeights() || op.getFc3Scales() ||
       op.getFc3ExpertsBias() || op.getFc3ZeroPoints())

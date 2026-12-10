@@ -15,6 +15,18 @@ make test_custom HIP_SDK=<sdk> ARGS="--tokens 1 --hidden 3072 --inter 1024 --exp
 make clean HIP_SDK=<sdk>
 ```
 
+For single-layer Gemma GeGLU validation, pass
+`--tokens 1 --hidden 2816 --inter 704 --experts 128 --topk 8 --block-size 32 --fc1-bias 0 --fc2-bias 0 --zero-points 0 --geglu-path auto`.
+Use `general` and `candidate` to compare both implementations on the same
+seeded tensors. The candidate overrides only the architecture check in the
+test executable. The driver rotates router logits across 32 expert sets,
+reports GPU event and host submission times per call, and checks two sets
+against a tanh-GeGLU oracle with FP16 rounding and ordered expert reduction.
+Use `--alpha 1.3 --beta -0.2 --limit 0.05` to check that nondefault SwiGLU
+attributes are ignored in GeGLU mode.
+The highest coverage tier includes the Gemma decode shape with automatic
+dispatch. Its fused launch exercises recovery from a stale HIP launch error.
+
 Every tier retains block sizes 32/64/128, all four FC1/FC2 bias combinations,
 zero points on/off, routing normalization on/off, external router weights
 on/off, and balanced/skewed/tied routing. Tied external weights include the

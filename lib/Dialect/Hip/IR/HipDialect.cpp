@@ -4,6 +4,8 @@
  */
 
 #include "hip/Dialect/Hip/IR/HipDialect.h"
+#include "hip/Dialect/Hip/IR/QMoEUtils.h"
+#include "hip/qmoe_abi.h"
 
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/TypeSwitch.h"
@@ -3649,14 +3651,30 @@ LogicalResult MatMulNBitsGroupOp::verify() {
 MutableOperandRange QMoEOp::getDpsInitsMutable() { return getOutputMutable(); }
 
 LogicalResult QMoEOp::verify() {
+  if (!hip_ep::findQMoEActivation(getActivationType(), getSwigluFusion()))
+    return emitOpError(
+               "unsupported activation_type/swiglu_fusion combination: ")
+           << getActivationType() << "/" << getSwigluFusion();
+
   StringRef routing = getRoutingType();
+  auto verifyLayout = [&]() -> LogicalResult {
+    StringRef error = checkQMoEOperandLayout(
+        getFc1ExpertsWeights(), getSwigluFusion(),
+        {getInput(), getOutput(), getFc1Scales(), getFc2Scales(),
+         getFc1ExpertsBias(), getFc2ExpertsBias(),
+         routing == "softmax" ? getRouterProbs() : Value{},
+         getRouterWeights()});
+    if (!error.empty())
+      return emitOpError(error);
+    return success();
+  };
   const float normEps = getRoutingNormEps().convertToFloat();
   if (routing == "softmax") {
     if (getCorrectionBias())
       return emitOpError("correction_bias requires routing_type sigmoid_bias");
     if (normEps != 0.0f)
       return emitOpError("routing_norm_eps requires routing_type sigmoid_bias");
-    return success();
+    return verifyLayout();
   }
   if (routing != "sigmoid_bias")
     return emitOpError("routing_type must be softmax or sigmoid_bias, got ")
@@ -3684,7 +3702,7 @@ LogicalResult QMoEOp::verify() {
       return emitOpError("correction_bias length ")
              << biasLen << " does not match " << experts << " experts";
   }
-  return success();
+  return verifyLayout();
 }
 
 void QMoEOp::getEffects(

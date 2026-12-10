@@ -3457,6 +3457,22 @@ HIP_KERNEL_API int hip_qmoe_swiglu(
     float limit,
     int64_t element_size_bytes);
 
+/* GeGLU activation (interleaved gate/up pairs):
+ *   input  [n, 2*inter_size] -> output [n, inter_size]
+ *   out = GELU_tanh(gate) * up
+ * Alpha, beta and limit are retained in the signature for ABI compatibility.
+ */
+HIP_KERNEL_API int hip_qmoe_geglu(
+    void* stream,
+    const void* input,
+    void* output,
+    int64_t n,
+    int64_t inter_size,
+    float alpha,
+    float beta,
+    float limit,
+    int64_t element_size_bytes);
+
 /* Weighted scatter-add: output[token_ids[i],:] += weights[i] * expert_out[i,:]
  *   token_ids - GPU [count] int32
  *   weights   - GPU [count] (same type as output)
@@ -3680,6 +3696,23 @@ HIP_KERNEL_API int hip_qmoe_decode_fused(
     int64_t k, int64_t expert_weight_bits, int64_t block_size,
     float swiglu_alpha, float swiglu_beta, float swiglu_limit,
     int64_t element_size_bytes);
+
+// Internal GeGLU decode entry. Both scratch buffers use float storage, but
+// preserve FP16 rounding at the FC1, activation, FC2 and reduction boundaries.
+// Caller guarantees a supported device, one token, E128/top8, H2816/I704, INT4/block32,
+// no zero points or biases. Other shapes must use the general path.
+// As with hip_qmoe_geglu, alpha, beta and limit are ignored.
+static inline int hip_qmoe_decode_geglu_matches_shape(
+    int64_t hidden_size, int64_t inter_size, int64_t k) {
+  return hidden_size == 2816 && inter_size == 704 && k == 8;
+}
+HIP_KERNEL_API int hip_qmoe_decode_geglu_supported();
+HIP_KERNEL_API int hip_qmoe_decode_geglu(
+    void* stream, const void* input, const void* expert_indices,
+    const void* expert_weights, const void* fc1_weights, const void* fc1_scales,
+    const void* fc2_weights, const void* fc2_scales, void* slot_buf,
+    void* act_out, void* output, int64_t hidden_size, int64_t inter_size,
+    int64_t k, float alpha, float beta, float limit);
 
 // W4A8 dp4a decode variant of hip_qmoe_decode_fused (env-gated via
 // HIPDNN_EP_MATMUL_DP4A). Additionally takes 4 scratch buffers: quantized
