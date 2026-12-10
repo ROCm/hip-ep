@@ -4,6 +4,16 @@ Licensed under the MIT License.
 -->
 # ROCm hip-ep
 
+> [!WARNING]
+> **Experimental branch, not for production use.** This is a personal
+> experiment branched from `main` at `d8a2877f4` and not rebased since. It has
+> not been reviewed, has no PR, and may be rebased or deleted without notice;
+> use `main` for hip-ep itself. It adds the `hip_mlir` MLIR Python package
+> (`-DBUILD_HIP_MLIR_PYTHON=ON`), a compiler build without ONNX Runtime
+> (`HIP_EP_BUILD_ORT_EP=OFF`), a Linux linker fix that binds an artifact's own
+> function calls locally, and 0-d tensors in `hip_mlir.runtime.Model`, which
+> vllm-hip-plugin uses to compile vLLM's PyTorch graphs into hip-ep artifacts.
+
 **hip-ep** is an ONNX Runtime Execution Provider for AMD GPUs. It compiles ONNX graphs through an MLIR pipeline—from ONNX dialect operations to a custom HIP dialect and LLVM IR—and executes them with hipBLASLt and custom HIP kernels.
 
 The provider integrates with ONNX Runtime through the MorphiZen pass framework. By default, compiled models are emitted as OS-portable LLVM bitcode and JIT-loaded in-process when a session is created. Native per-model libraries remain available as an opt-in artifact format.
