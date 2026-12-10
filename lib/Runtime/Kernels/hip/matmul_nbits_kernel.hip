@@ -74,6 +74,7 @@
 
 #include <hip/hip_runtime.h>
 #include <hip/hip_fp16.h>
+#include <hip/hip_bf16.h>
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -3446,7 +3447,7 @@ extern "C" int hip_matmul_nbits_dp4a(
         launchDp4aMConfig(cfg, stream, a_qb, a_sc, Bp, sc, zp, bi, outp,
                           M, N, K, block_size);
     }
-    return hipGetLastError();
+    return hipdnn_device_execution_status(hipGetLastError());
 }
 
 /* -----------------------------------------------------------------------
@@ -5822,7 +5823,7 @@ extern "C" int hip_matmul_nbits_grouped_wmma(
     fprintf(stderr,
             "[custom_kernels] hip_matmul_nbits_grouped_wmma failed: %s\n",
             hipGetErrorString(err));
-  return static_cast<int>(err);
+  return hipdnn_device_execution_status(static_cast<int>(err));
 }
 
 /* -----------------------------------------------------------------------
@@ -6258,7 +6259,7 @@ extern "C" int hip_matmul_nbits_wmma_smallm_grouped(
     fprintf(stderr,
             "[custom_kernels] hip_matmul_nbits_wmma_smallm_grouped failed: %s\n",
             hipGetErrorString(err));
-  return static_cast<int>(err);
+  return hipdnn_device_execution_status(static_cast<int>(err));
 }
 
 #undef SMALLM_WMMA_CASES
@@ -6476,7 +6477,6 @@ static bool wmmaExtDevice() {
     X(128, 128, 4, 4, 32,   3,  1)              \
     X(128, 128, 2, 4, 64, 225,  1)              \
     X(128,  64, 2, 4, 64,   3,  1)
-
 static constexpr WmmaConfig kWmmaConfigs[] = {
     // --- fused dequant + GEMM ---
     { 64,  64,  2, true}, { 64,  64,  4, true}, { 64,  64,  8, true}, { 64,  64, 16, true},
@@ -7305,6 +7305,39 @@ static int forcedWmmaConfig() {
     return forced;
 }
 
+static int qwenPrefillWmmaConfig(int M, int N, int K, int gs, bool has_zp,
+                                 int b_row_bytes) {
+    static const bool enabled = [] {
+        const char* value = std::getenv("HIPDNN_EP_EXPERIMENTAL_QWEN_PREFILL_GEMM");
+        if (!value || std::strcmp(value, "0") == 0) return false;
+        if (std::strcmp(value, "1") == 0) return true;
+        std::fprintf(stderr,
+                     "Invalid HIPDNN_EP_EXPERIMENTAL_QWEN_PREFILL_GEMM '%s'; "
+                     "using the normal WMMA configuration selection\n", value);
+        return false;
+    }();
+    if (!enabled || M != 256 || gs != 32 || has_zp)
+        return -1;
+    const bool large_extended = b_row_bytes == 0 &&
+        ((N == 34816 && K == 5120) || (N == 5120 && K == 17408));
+    const bool padded = N == 5120 && K == 6144 && b_row_bytes == K / 2 + 128;
+    if ((!large_extended && !padded) || !wmmaExtDevice())
+        return -1;
+    for (int id = 0; id < kNumWmmaConfigs; ++id) {
+        const auto& c = kWmmaConfigs[id];
+        const bool match = large_extended
+            ? c.ext && c.variant == 65 && c.bm == 128 && c.bn == 128 &&
+              c.wt_m == 4 && c.wt_n == 4 && wmmaBk(c) == 32 && c.swizzle_n == 4
+            : !c.ext && c.bm == 128 && c.bn == 256 && c.wt_m == 2 &&
+              c.wt_n == 2 && wmmaBk(c) == 32 && c.swizzle_n == 32;
+        if (match && c.fused && wmmaConfigLaunchable(c, M, N, K, gs, b_row_bytes))
+            return id;
+    }
+    std::fprintf(stderr, "Experimental Qwen prefill WMMA configuration unavailable "
+                         "for M=%d N=%d K=%d; using normal selection\n", M, N, K);
+    return -1;
+}
+
 static int getOrTuneWmmaConfig(
     hipStream_t stream,
     int M, int N, int K,
@@ -7320,6 +7353,14 @@ static int getOrTuneWmmaConfig(
     if (forced >= 0 && wmmaConfigApplies(kWmmaConfigs[forced], N, gs) &&
         (b_row_bytes == 0 || kWmmaConfigs[forced].fused))
         return forced;
+
+    const int qwen = qwenPrefillWmmaConfig(M, N, K, gs, has_zp, b_row_bytes);
+    if (qwen >= 0) {
+        MATMUL_NBITS_AUTOTUNE_LOG(
+            "[custom_kernels] experimental Qwen prefill M=%d N=%d K=%d "
+            "stride=%d -> config[%d]\n", M, N, K, b_row_bytes, qwen);
+        return qwen;
+    }
 
     std::string key = wmmaCacheKey(M, N, K, gs, has_zp, b_row_bytes);
 
@@ -7576,7 +7617,7 @@ extern "C" int hip_matmul_nbits_u4_prepack_padrow(
         dim3(BLK), 0, static_cast<hipStream_t>(stream),
         static_cast<const unsigned char*>(B), static_cast<unsigned char*>(dst),
         N, row_bytes, kU4PadRowBytes);
-    return static_cast<int>(hipGetLastError());
+    return hipdnn_device_execution_status(static_cast<int>(hipGetLastError()));
 }
 
 /* Fused int4 WMMA prefill against a B whose row stride may be padded.
@@ -7611,7 +7652,7 @@ extern "C" int hip_matmul_nbits_u4_wmma_stride(
 
     launchWmmaConfig(id, s, M, N, K, ap, lda, bp, sp, zp, group_size, ngk, cp,
                      ldc, has_zp, nullptr, b_row_bytes);
-    return static_cast<int>(hipGetLastError());
+    return hipdnn_device_execution_status(static_cast<int>(hipGetLastError()));
 }
 
 extern "C" int hip_matmul_nbits_u4_wmma_config_count() {
@@ -9932,6 +9973,413 @@ extern "C" void hip_matmul_nbits_convert_zp_fp16(
                        N, groups_k, packed_cols);
 }
 
+template <typename Scale, bool AlignedK, int Rows, typename Activation>
+__global__ void matmul_u4_block32_typed_small_m(
+    const Activation *__restrict__ activations,
+    const uint8_t *__restrict__ weights,
+    const Scale *__restrict__ scales, const Activation *__restrict__ bias,
+    Activation *__restrict__ output, int m, int n, int k) {
+  // Independent 32-lane reductions also partition a wave64 into two channels.
+  constexpr int reduction_width = 32;
+  constexpr int channels_per_block = 256 / reduction_width;
+  const int lane = threadIdx.x % reduction_width;
+  const int64_t channel =
+      static_cast<int64_t>(blockIdx.x) * channels_per_block +
+      threadIdx.x / reduction_width;
+  if (channel >= n)
+    return;
+  const int64_t groups = (static_cast<int64_t>(k) + 31) / 32;
+  const int64_t row = static_cast<int64_t>(blockIdx.y) * Rows;
+  float sums[Rows][4] = {};
+  for (int64_t column = lane * 8; column < k;
+       column += reduction_width * 8) {
+    // Raw byte-typed weights may be caller-bound at an unaligned address.
+    uint32_t packed;
+    __builtin_memcpy(&packed, weights + channel * groups * 16 + column / 2,
+                     sizeof(packed));
+    const Scale stored_scale = scales[channel * groups + column / 32];
+    const float scale = static_cast<float>(stored_scale);
+    // FP16 weights are row-invariant: dequantize once per step, not per row.
+    [[maybe_unused]] float fp16_weights[8];
+    if constexpr (std::is_same_v<Activation, _Float16> &&
+                  std::is_same_v<Scale, _Float16>) {
+      const __half2 scale_pair =
+          __half2half2(__builtin_bit_cast(__half, stored_scale));
+#pragma unroll
+      for (int i = 0; i < 8; i += 2) {
+        const uint32_t byte = packed >> (i * 4);
+        // 0x6400 | q is exactly 1024 + q in FP16. Subtraction is exact;
+        // the packed multiply retains the original FP16 weight rounding.
+        const uint32_t encoded =
+            0x64006400u | (byte & 15u) | ((byte & 240u) << 12);
+        const __half2 integers =
+            __hsub2(__builtin_bit_cast(__half2, encoded),
+                    __builtin_bit_cast(__half2, uint32_t{0x64086408u}));
+        const float2 pair = __half22float2(__hmul2(integers, scale_pair));
+        fp16_weights[i] = pair.x;
+        fp16_weights[i + 1] = pair.y;
+      }
+    }
+#pragma unroll
+    for (int r = 0; r < Rows; ++r) {
+      if constexpr (Rows > 1) {
+        if (row + r >= m)
+          continue;
+      }
+      float values[8];
+      if constexpr (AlignedK) {
+        if constexpr (std::is_same_v<Activation, float>) {
+          const auto *source = reinterpret_cast<const float4 *>(
+              activations + (row + r) * k + column);
+          const float4 low = source[0];
+          const float4 high = source[1];
+          values[0] = low.x;
+          values[1] = low.y;
+          values[2] = low.z;
+          values[3] = low.w;
+          values[4] = high.x;
+          values[5] = high.y;
+          values[6] = high.z;
+          values[7] = high.w;
+        } else {
+          const uint4 packed_values = *reinterpret_cast<const uint4 *>(
+              activations + (row + r) * k + column);
+          const uint32_t pairs[4] = {
+              packed_values.x, packed_values.y, packed_values.z, packed_values.w};
+#pragma unroll
+          for (int i = 0; i < 4; ++i) {
+            if constexpr (std::is_same_v<Activation, _Float16>) {
+              values[2 * i] = static_cast<float>(__builtin_bit_cast(
+                  _Float16, static_cast<uint16_t>(pairs[i])));
+              values[2 * i + 1] = static_cast<float>(__builtin_bit_cast(
+                  _Float16, static_cast<uint16_t>(pairs[i] >> 16)));
+            } else {
+              values[2 * i] = __uint_as_float(pairs[i] << 16);
+              values[2 * i + 1] = __uint_as_float(pairs[i] & 0xffff0000u);
+            }
+          }
+        }
+      }
+      if constexpr (std::is_same_v<Activation, _Float16> &&
+                    std::is_same_v<Scale, _Float16>) {
+#pragma unroll
+        for (int i = 0; i < 8; i += 2) {
+          if (AlignedK || column + i < k) {
+            const float value =
+                AlignedK ? values[i] :
+                static_cast<float>(activations[(row + r) * k + column + i]);
+            sums[r][i % 4] = fmaf(value, fp16_weights[i], sums[r][i % 4]);
+          }
+          if (AlignedK || column + i + 1 < k) {
+            const float value =
+                AlignedK ? values[i + 1] :
+                static_cast<float>(activations[(row + r) * k + column + i + 1]);
+            sums[r][(i + 1) % 4] =
+                fmaf(value, fp16_weights[i + 1], sums[r][(i + 1) % 4]);
+          }
+        }
+      } else if constexpr (std::is_same_v<Activation, __hip_bfloat16>) {
+        const auto accumulate = [&](auto finite_bfloat_tag) {
+          constexpr bool finite_bfloat = decltype(finite_bfloat_tag)::value;
+#pragma unroll
+          for (int i = 0; i < 8; ++i) {
+            if (AlignedK || column + i < k) {
+              const float unrounded =
+                  (static_cast<int>((packed >> (i * 4)) & 15) - 8) * scale;
+              float weight;
+              if constexpr (finite_bfloat) {
+                // Finite scale times an integer cannot produce NaN. Round in
+                // FP32 bits, avoiding eight repeated BF16 NaN conversions.
+                const uint32_t bits = __float_as_uint(unrounded);
+                weight = __uint_as_float(
+                    (bits + 0x7fffu + ((bits >> 16) & 1u)) & 0xffff0000u);
+              } else {
+                weight = static_cast<float>(Activation(unrounded));
+              }
+              const float value =
+                  AlignedK ? values[i] :
+                  static_cast<float>(activations[(row + r) * k + column + i]);
+              sums[r][i % 4] = fmaf(value, weight, sums[r][i % 4]);
+            }
+          }
+        };
+        if (isfinite(scale))
+          accumulate(std::true_type{});
+        else
+          accumulate(std::false_type{});
+      } else {
+        // Sharing the BF16 lambda regresses FP32 GEMV throughput.
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          if (AlignedK || column + i < k) {
+            const float weight = static_cast<float>(Activation(
+                (static_cast<int>((packed >> (i * 4)) & 15) - 8) * scale));
+            const float value =
+                AlignedK ? values[i] :
+                static_cast<float>(activations[(row + r) * k + column + i]);
+            sums[r][i % 4] = fmaf(value, weight, sums[r][i % 4]);
+          }
+        }
+      }
+    }
+  }
+#pragma unroll
+  for (int r = 0; r < Rows; ++r) {
+    if (Rows == 1 || row + r < m) {
+      float sum = (sums[r][0] + sums[r][1]) + (sums[r][2] + sums[r][3]);
+      for (int offset = reduction_width / 2; offset > 0; offset /= 2)
+        sum += __shfl_down(sum, offset, reduction_width);
+      if (lane == 0)
+        output[(row + r) * n + channel] =
+            Activation(sum + (bias ? static_cast<float>(bias[channel]) : 0.0f));
+    }
+  }
+}
+
+__device__ inline float fp16_pair_dot_acc(uint32_t a, uint32_t b, float c) {
+#if defined(__GFX11__) || defined(__GFX12__)
+  using half2_vec = _Float16 __attribute__((ext_vector_type(2)));
+  return __builtin_amdgcn_fdot2(__builtin_bit_cast(half2_vec, a),
+                                __builtin_bit_cast(half2_vec, b), c, false);
+#else
+  const float2 fa = __half22float2(__builtin_bit_cast(__half2, a));
+  const float2 fb = __half22float2(__builtin_bit_cast(__half2, b));
+  return fmaf(fa.y, fb.y, fmaf(fa.x, fb.x, c));
+#endif
+}
+
+// Small-M FP16 x symmetric INT4/block-32 GEMV for speculative verify. Each
+// 32-lane group owns `Channels` output channels so every activation load is
+// reused `Channels` times; the per-channel kernel above re-reads all M rows of
+// activations for each channel, which makes M=8 cache-bandwidth bound. The
+// arithmetic per (row, channel) is independent of M, so M=1 decode and M=8
+// verify produce identical logits for the same token.
+template <int Rows, int Channels>
+__global__ __launch_bounds__(256) void matmul_u4_block32_fp16_shared_act(
+    const _Float16 *__restrict__ activations,
+    const uint8_t *__restrict__ weights, const _Float16 *__restrict__ scales,
+    const _Float16 *__restrict__ bias, _Float16 *__restrict__ output, int m,
+    int n, int k) {
+  constexpr int width = 32;
+  const int lane = threadIdx.x % width;
+  const int64_t base =
+      (static_cast<int64_t>(blockIdx.x) * (256 / width) + threadIdx.x / width) *
+      Channels;
+  if (base >= n)
+    return;
+  const int64_t groups = k / 32;
+  const int64_t row = static_cast<int64_t>(blockIdx.y) * Rows;
+  float acc[Channels][Rows] = {};
+  for (int64_t column = lane * 8; column < k; column += width * 8) {
+    uint32_t a[Rows][4];
+#pragma unroll
+    for (int r = 0; r < Rows; ++r) {
+      if (Rows == 1 || row + r < m) {
+        const uint4 v = *reinterpret_cast<const uint4 *>(
+            activations + (row + r) * k + column);
+        a[r][0] = v.x; a[r][1] = v.y; a[r][2] = v.z; a[r][3] = v.w;
+      } else {
+        a[r][0] = a[r][1] = a[r][2] = a[r][3] = 0;
+      }
+    }
+#pragma unroll
+    for (int c = 0; c < Channels; ++c) {
+      const int64_t channel = base + c;
+      if (channel >= n)
+        break;
+      uint32_t packed;
+      __builtin_memcpy(&packed, weights + channel * groups * 16 + column / 2,
+                       sizeof(packed));
+      const __half2 scale_pair = __half2half2(
+          __builtin_bit_cast(__half, scales[channel * groups + column / 32]));
+      uint32_t w[4];
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        const uint32_t byte = packed >> (j * 8);
+        const uint32_t encoded =
+            0x64006400u | (byte & 15u) | ((byte & 240u) << 12);
+        const __half2 integers =
+            __hsub2(__builtin_bit_cast(__half2, encoded),
+                    __builtin_bit_cast(__half2, uint32_t{0x64086408u}));
+        w[j] = __builtin_bit_cast(uint32_t, __hmul2(integers, scale_pair));
+      }
+#pragma unroll
+      for (int r = 0; r < Rows; ++r)
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+          acc[c][r] = fp16_pair_dot_acc(a[r][j], w[j], acc[c][r]);
+    }
+  }
+#pragma unroll
+  for (int c = 0; c < Channels; ++c) {
+    const int64_t channel = base + c;
+#pragma unroll
+    for (int r = 0; r < Rows; ++r) {
+      float sum = acc[c][r];
+      for (int offset = width / 2; offset > 0; offset /= 2)
+        sum += __shfl_down(sum, offset, width);
+      if (lane == 0 && channel < n && (Rows == 1 || row + r < m))
+        output[(row + r) * n + channel] = static_cast<_Float16>(
+            sum + (bias ? static_cast<float>(bias[channel]) : 0.0f));
+    }
+  }
+}
+
+extern "C" HIP_KERNEL_API int hip_matmul_nbits_gemv_typed(
+    void *stream, const void *activations, const void *weights,
+    const void *scales, const void *bias, void *output, int m, int n, int k,
+    int activation_dtype, int scale_dtype) {
+  if (!stream || !activations || !weights || !scales || !output || m <= 0 ||
+      m > 16 || n <= 0 || k <= 0 ||
+      (activation_dtype != HIP_DTYPE_FLOAT32 &&
+       activation_dtype != HIP_DTYPE_FLOAT16 &&
+       activation_dtype != HIP_DTYPE_BFLOAT16) ||
+      (scale_dtype != HIP_DTYPE_FLOAT16 && scale_dtype != HIP_DTYPE_FLOAT32 &&
+       scale_dtype != HIP_DTYPE_BFLOAT16))
+    return hipErrorInvalidValue;
+  (void)hipGetLastError();
+  const auto launch = [&](auto activation_tag, auto scale_tag, auto aligned_tag, auto rows_tag) {
+    using Activation = decltype(activation_tag);
+    using Scale = decltype(scale_tag);
+    constexpr bool aligned = decltype(aligned_tag)::value;
+    constexpr int rows = decltype(rows_tag)::value;
+    const dim3 grid((static_cast<int64_t>(n) + 7) / 8, (m + rows - 1) / rows);
+    if constexpr (aligned && std::is_same_v<Activation, _Float16> &&
+                  std::is_same_v<Scale, _Float16>) {
+      static const bool shared_act = [] {
+        const char *v = std::getenv("HIPDNN_EP_MATMUL_FP16_DOT2");
+        return v && v[0] == '1';
+      }();
+      if (shared_act) {
+        constexpr int channels = rows == 1 ? 1 : 4;
+        constexpr int shared_rows = rows == 1 ? 1 : (rows <= 4 ? 4 : 8);
+        const dim3 shared_grid(
+            (static_cast<int64_t>(n) + 8 * channels - 1) / (8 * channels),
+            (m + shared_rows - 1) / shared_rows);
+        hipLaunchKernelGGL(
+            HIP_KERNEL_NAME(matmul_u4_block32_fp16_shared_act<shared_rows, channels>),
+            shared_grid, dim3(256), 0, static_cast<hipStream_t>(stream),
+            static_cast<const _Float16 *>(activations),
+            static_cast<const uint8_t *>(weights),
+            static_cast<const _Float16 *>(scales),
+            static_cast<const _Float16 *>(bias),
+            static_cast<_Float16 *>(output), m, n, k);
+        return;
+      }
+    }
+    hipLaunchKernelGGL(
+        HIP_KERNEL_NAME(matmul_u4_block32_typed_small_m<Scale, aligned, rows, Activation>),
+        grid, dim3(256), 0, static_cast<hipStream_t>(stream),
+        static_cast<const Activation *>(activations),
+        static_cast<const uint8_t *>(weights),
+        static_cast<const Scale *>(scales), static_cast<const Activation *>(bias),
+        static_cast<Activation *>(output), m, n, k);
+  };
+  const auto launch_rows = [&](auto activation_tag, auto scale_tag, auto aligned_tag) {
+    // Two-row sharing regresses full-model decode despite isolated GEMV wins.
+    if (m <= 2)
+      launch(activation_tag, scale_tag, aligned_tag, std::integral_constant<int, 1>{});
+    else if (m <= 4)
+      launch(activation_tag, scale_tag, aligned_tag, std::integral_constant<int, 4>{});
+    else
+      // One pass over the weights for speculative verify (5-8 rows).
+      launch(activation_tag, scale_tag, aligned_tag, std::integral_constant<int, 8>{});
+  };
+  const auto launch_scale = [&](auto activation_tag, auto scale_tag) {
+    if (k % 32 == 0 && reinterpret_cast<uintptr_t>(activations) % alignof(uint4) == 0)
+      launch_rows(activation_tag, scale_tag, std::true_type{});
+    else
+      launch_rows(activation_tag, scale_tag, std::false_type{});
+  };
+  const auto dispatch_scales = [&](auto activation_tag) {
+    if (scale_dtype == HIP_DTYPE_FLOAT32)
+      launch_scale(activation_tag, float{});
+    else if (scale_dtype == HIP_DTYPE_FLOAT16)
+      launch_scale(activation_tag, _Float16{});
+    else
+      launch_scale(activation_tag, __hip_bfloat16{});
+  };
+  if (activation_dtype == HIP_DTYPE_FLOAT32)
+    dispatch_scales(float{});
+  else if (activation_dtype == HIP_DTYPE_FLOAT16)
+    dispatch_scales(_Float16{});
+  else
+    dispatch_scales(__hip_bfloat16{});
+  return hipdnn_device_execution_status(hipGetLastError());
+}
+
+extern "C" HIP_KERNEL_API int hip_matmul_nbits_gemv_fp32(
+    void *stream, const float *activations, const void *weights,
+    const void *scales, const float *bias, float *output, int m, int n, int k,
+    int scale_element_size) {
+  if (scale_element_size != 2 && scale_element_size != 4)
+    return hipErrorInvalidValue;
+  return hip_matmul_nbits_gemv_typed(
+      stream, activations, weights, scales, bias, output, m, n, k,
+      HIP_DTYPE_FLOAT32,
+      scale_element_size == 4 ? HIP_DTYPE_FLOAT32 : HIP_DTYPE_FLOAT16);
+}
+
+template <typename Output, typename Scale>
+__global__ void dequant_u4_block32_typed(
+    const unsigned char *weights, const Scale *scales, Output *output, int k) {
+  const int64_t column = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (column >= k)
+    return;
+  const int64_t row = blockIdx.y;
+  const int64_t groups = (static_cast<int64_t>(k) + 31) / 32;
+  const int64_t group = row * groups + column / 32;
+  const unsigned char packed = weights[group * 16 + (column % 32) / 2];
+  const int value = ((column & 1) ? packed >> 4 : packed & 15) - 8;
+  const float scale = static_cast<float>(scales[group]);
+  output[row * k + column] = Output(value * scale);
+}
+
+extern "C" HIP_KERNEL_API int hip_matmul_nbits_dequant_b_typed(
+    void *stream, const void *weights, const void *scales, void *output,
+    int n, int k, int output_dtype, int scale_dtype) {
+  if (!stream || !weights || !scales || !output || n <= 0 || n > 65535 ||
+      k <= 0 ||
+      (output_dtype != HIP_DTYPE_FLOAT32 && output_dtype != HIP_DTYPE_BFLOAT16) ||
+      (scale_dtype != HIP_DTYPE_FLOAT16 && scale_dtype != HIP_DTYPE_FLOAT32 &&
+       scale_dtype != HIP_DTYPE_BFLOAT16))
+    return hipErrorInvalidValue;
+  (void)hipGetLastError();
+  const auto launch = [&](auto output_tag, auto scale_tag) {
+    using Output = decltype(output_tag);
+    using Scale = decltype(scale_tag);
+    hipLaunchKernelGGL(
+        HIP_KERNEL_NAME(dequant_u4_block32_typed<Output, Scale>),
+        dim3((static_cast<int64_t>(k) + 255) / 256, n), dim3(256), 0,
+        static_cast<hipStream_t>(stream),
+        static_cast<const unsigned char *>(weights),
+        static_cast<const Scale *>(scales), static_cast<Output *>(output), k);
+  };
+  const auto dispatch_scales = [&](auto output_tag) {
+    if (scale_dtype == HIP_DTYPE_FLOAT32)
+      launch(output_tag, float{});
+    else if (scale_dtype == HIP_DTYPE_FLOAT16)
+      launch(output_tag, _Float16{});
+    else
+      launch(output_tag, __hip_bfloat16{});
+  };
+  if (output_dtype == HIP_DTYPE_FLOAT32)
+    dispatch_scales(float{});
+  else
+    dispatch_scales(__hip_bfloat16{});
+  return hipdnn_device_execution_status(hipGetLastError());
+}
+
+extern "C" HIP_KERNEL_API int hip_matmul_nbits_dequant_b_fp32(
+    void *stream, const void *weights, const void *scales, float *output,
+    int n, int k, int scale_element_size) {
+  if (scale_element_size != 2 && scale_element_size != 4)
+    return hipErrorInvalidValue;
+  return hip_matmul_nbits_dequant_b_typed(
+      stream, weights, scales, output, n, k, HIP_DTYPE_FLOAT32,
+      scale_element_size == 4 ? HIP_DTYPE_FLOAT32 : HIP_DTYPE_FLOAT16);
+}
+
 // Full-weight int4 -> fp16 dequantization into a row-major [N, K] buffer, used
 // by the CDNA/wave64 prefill fast path (lib/Runtime/real/matmul_nbits.cpp),
 // which lacks WMMA and instead dequantizes B once (weights are constant) and
@@ -10124,7 +10572,7 @@ extern "C" int hip_matmul_nbits(
               "[custom_kernels] hip_matmul_nbits: fp32 cast convert launch failed: %s\n",
               hipGetErrorString(err));
     }
-    return static_cast<int>(err);
+    return hipdnn_device_execution_status(static_cast<int>(err));
   }
 
   if (element_size_bytes != 2) {
@@ -10290,7 +10738,7 @@ extern "C" int hip_matmul_nbits(
               "[custom_kernels] hip_matmul_nbits int8 launch failed: %s\n",
               hipGetErrorString(err));
     }
-    return static_cast<int>(err);
+    return hipdnn_device_execution_status(static_cast<int>(err));
   }
 
   /* -------------------------------------------------------------------
@@ -10464,7 +10912,7 @@ extern "C" int hip_matmul_nbits(
               "[custom_kernels] hip_matmul_nbits u2 launch failed: %s\n",
               hipGetErrorString(err));
     }
-    return static_cast<int>(err);
+    return hipdnn_device_execution_status(static_cast<int>(err));
   }
 
   /* -------------------------------------------------------------------
@@ -10607,7 +11055,7 @@ extern "C" int hip_matmul_nbits(
               "[custom_kernels] hip_matmul_nbits u3 launch failed: %s\n",
               hipGetErrorString(err));
     }
-    return static_cast<int>(err);
+    return hipdnn_device_execution_status(static_cast<int>(err));
   }
 
   // Packed nibble ZPs [N, ceil(k_blocks/2)] must be unpacked before use:
@@ -10770,7 +11218,7 @@ extern "C" int hip_matmul_nbits(
       fprintf(stderr,
               "[custom_kernels] hip_matmul_nbits WMMA K-pad launch failed: %s\n",
               hipGetErrorString(err));
-      return static_cast<int>(err);
+      return hipdnn_device_execution_status(static_cast<int>(err));
     }
 
     if (bias) {
@@ -10780,7 +11228,7 @@ extern "C" int hip_matmul_nbits(
                          hip_stream, out_ptr,
                          static_cast<const _Float16*>(bias), iM, iN, ldc);
     }
-    return static_cast<int>(hipGetLastError());
+    return hipdnn_device_execution_status(static_cast<int>(hipGetLastError()));
   }
 
   // WMMA is an RDNA3/RDNA4 (wave32) intrinsic. On CDNA (wave64, e.g. MI350)
@@ -10827,7 +11275,7 @@ extern "C" int hip_matmul_nbits(
       fprintf(stderr,
               "[custom_kernels] hip_matmul_nbits WMMA launch failed: %s\n",
               hipGetErrorString(err));
-      return static_cast<int>(err);
+      return hipdnn_device_execution_status(static_cast<int>(err));
     }
 
     if (bias) {
@@ -10844,11 +11292,11 @@ extern "C" int hip_matmul_nbits(
         fprintf(stderr,
                 "[custom_kernels] hip_matmul_nbits bias launch failed: %s\n",
                 hipGetErrorString(err));
-        return static_cast<int>(err);
+        return hipdnn_device_execution_status(static_cast<int>(err));
       }
     }
 
-    return static_cast<int>(hipGetLastError());
+    return hipdnn_device_execution_status(static_cast<int>(hipGetLastError()));
   };
 
   /* -------------------------------------------------------------------
@@ -10904,11 +11352,11 @@ extern "C" int hip_matmul_nbits(
               "[custom_kernels] hip_matmul_nbits GEMV M-blocked launch "
               "failed: %s\n",
               hipGetErrorString(err));
-      return static_cast<int>(err);
+      return hipdnn_device_execution_status(static_cast<int>(err));
     }
 
     launchTranspose2DFp16(hip_stream, o_col, output, iN, iM);
-    return static_cast<int>(hipGetLastError());
+    return hipdnn_device_execution_status(static_cast<int>(hipGetLastError()));
   };
 
   auto run_gemv_col_int4 = [&]() -> int {
@@ -10960,7 +11408,7 @@ extern "C" int hip_matmul_nbits(
               "[custom_kernels] hip_matmul_nbits GEMV col-major launch "
               "failed: %s\n",
               hipGetErrorString(err));
-      return static_cast<int>(err);
+      return hipdnn_device_execution_status(static_cast<int>(err));
     }
 
     // Col-major output -> row-major (skip if M==1)
@@ -10974,7 +11422,7 @@ extern "C" int hip_matmul_nbits(
                 hipGetErrorString(err));
       }
     }
-    return static_cast<int>(err);
+    return hipdnn_device_execution_status(static_cast<int>(err));
   };
 
   /* -------------------------------------------------------------------
@@ -11066,7 +11514,7 @@ extern "C" int hip_matmul_nbits(
               "[custom_kernels] hip_matmul_nbits GEMV launch failed: %s\n",
               hipGetErrorString(err));
     }
-    return static_cast<int>(err);
+    return hipdnn_device_execution_status(static_cast<int>(err));
   }
 
   /* -------------------------------------------------------------------
@@ -11098,5 +11546,5 @@ extern "C" int hip_matmul_nbits(
             "[custom_kernels] hip_matmul_nbits naive launch failed: %s\n",
             hipGetErrorString(err));
   }
-  return static_cast<int>(err);
+  return hipdnn_device_execution_status(static_cast<int>(err));
 }

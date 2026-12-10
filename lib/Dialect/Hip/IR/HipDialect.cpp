@@ -4701,6 +4701,126 @@ MutableOperandRange GqaOp::getDpsInitsMutable() {
   return MutableOperandRange(*this, /*start=*/numInputs, /*length=*/numInits);
 }
 
+MutableOperandRange PagedAttentionOp::getDpsInitsMutable() {
+  return MutableOperandRange(*this, 9, 3);
+}
+
+MutableOperandRange PagedAttentionSeparateOp::getDpsInitsMutable() {
+  return MutableOperandRange(*this, 9, 3);
+}
+
+MutableOperandRange PagedAttentionInt8Op::getDpsInitsMutable() {
+  return MutableOperandRange(*this, 11, 3);
+}
+
+MutableOperandRange PagedAttentionBf16Op::getDpsInitsMutable() {
+  return MutableOperandRange(*this, 11, 3);
+}
+
+void PagedAttentionBf16Op::getEffects(
+    SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>>
+        &effects) {
+  emitDpsMemoryEffects(getDpsInputOperands(), getDpsInitsMutable(), effects);
+}
+
+MutableOperandRange PagedAttentionBf16SeparateOp::getDpsInitsMutable() {
+  return MutableOperandRange(*this, 13, 3);
+}
+
+void PagedAttentionBf16SeparateOp::getEffects(
+    SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>>
+        &effects) {
+  emitDpsMemoryEffects(getDpsInputOperands(), getDpsInitsMutable(), effects);
+}
+
+void PagedAttentionInt8Op::getEffects(
+    SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>>
+        &effects) {
+  emitDpsMemoryEffects(getDpsInputOperands(), getDpsInitsMutable(), effects);
+}
+
+void PagedAttentionSeparateOp::getEffects(
+    SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>>
+        &effects) {
+  emitDpsMemoryEffects(getDpsInputOperands(), getDpsInitsMutable(), effects);
+}
+
+MutableOperandRange VarlenCausalConvOp::getDpsInitsMutable() {
+  return MutableOperandRange(*this, 6, 2);
+}
+
+void VarlenCausalConvOp::getEffects(
+    SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>>
+        &effects) {
+  emitDpsMemoryEffects(getDpsInputOperands(), getDpsInitsMutable(), effects);
+}
+
+MutableOperandRange VarlenGatedDeltaNetOp::getDpsInitsMutable() {
+  return MutableOperandRange(*this, 10, 2);
+}
+
+MutableOperandRange VarlenCausalConvUpdatesOp::getDpsInitsMutable() {
+  return MutableOperandRange(*this, 7, 3);
+}
+
+void VarlenCausalConvUpdatesOp::getEffects(
+    SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>>
+        &effects) {
+  emitDpsMemoryEffects(getDpsInputOperands(), getDpsInitsMutable(), effects);
+}
+
+MutableOperandRange VarlenGatedDeltaNetUpdatesOp::getDpsInitsMutable() {
+  return MutableOperandRange(*this, 12, 3);
+}
+
+MutableOperandRange GatedDeltaNetStateReplayOp::getDpsInitsMutable() {
+  return MutableOperandRange(*this, 5, 1);
+}
+
+void GatedDeltaNetStateReplayOp::getEffects(
+    SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>>
+        &effects) {
+  emitDpsMemoryEffects(getDpsInputOperands(), getDpsInitsMutable(), effects);
+}
+
+void VarlenGatedDeltaNetUpdatesOp::getEffects(
+    SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>>
+        &effects) {
+  emitDpsMemoryEffects(getDpsInputOperands(), getDpsInitsMutable(), effects);
+}
+
+void VarlenGatedDeltaNetOp::getEffects(
+    SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>>
+        &effects) {
+  emitDpsMemoryEffects(getDpsInputOperands(), getDpsInitsMutable(), effects);
+}
+
+MutableOperandRange HybridGatedRmsNormOp::getDpsInitsMutable() {
+  return MutableOperandRange(*this, 4, 1);
+}
+
+void HybridGatedRmsNormOp::getEffects(
+    SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>>
+        &effects) {
+  emitDpsMemoryEffects(getDpsInputOperands(), getDpsInitsMutable(), effects);
+}
+
+MutableOperandRange PackedMRotaryEmbeddingOp::getDpsInitsMutable() {
+  return MutableOperandRange(*this, 5, 1);
+}
+
+void PackedMRotaryEmbeddingOp::getEffects(
+    SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>>
+        &effects) {
+  emitDpsMemoryEffects(getDpsInputOperands(), getDpsInitsMutable(), effects);
+}
+
+void PagedAttentionOp::getEffects(
+    SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>>
+        &effects) {
+  emitDpsMemoryEffects(getDpsInputOperands(), getDpsInitsMutable(), effects);
+}
+
 void GqaOp::getEffects(
     SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>>
         &effects) {
@@ -4822,24 +4942,24 @@ LogicalResult GqaOp::verify() {
 }
 
 //===----------------------------------------------------------------------===//
-// PagedAttentionOp: ins(query, [key, value], key_cache, value_cache,
+// PagedAttentionGenericOp: ins(query, [key, value], key_cache, value_cache,
 //                       cumulative_sequence_length, past_seqlens, block_table,
 //                       [cos_cache, sin_cache], [attention_metadata])
 //                   outs(output, key_cache_out, value_cache_out)
 //===----------------------------------------------------------------------===//
 
-MutableOperandRange PagedAttentionOp::getDpsInitsMutable() {
+MutableOperandRange PagedAttentionGenericOp::getDpsInitsMutable() {
   return MutableOperandRange(
       *this, /*start=*/getOutputMutable().getOperandNumber(), /*length=*/3);
 }
 
-void PagedAttentionOp::getEffects(
+void PagedAttentionGenericOp::getEffects(
     SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>>
         &effects) {
   emitDpsMemoryEffects(getDpsInputOperands(), getDpsInitsMutable(), effects);
 }
 
-LogicalResult PagedAttentionOp::verify() {
+LogicalResult PagedAttentionGenericOp::verify() {
   if (static_cast<bool>(getKey()) != static_cast<bool>(getValue())) {
     return emitOpError("key and value must be both given or both absent");
   }

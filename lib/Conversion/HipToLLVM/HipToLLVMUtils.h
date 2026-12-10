@@ -138,7 +138,8 @@ inline constexpr const char *kWrapGQARingF16 =
     "wrap_group_query_attention_ring_f16";
 inline constexpr const char *kWrapMultiHeadAttention =
     "wrap_multi_head_attention";
-inline constexpr const char *kWrapPagedAttention = "wrap_paged_attention";
+inline constexpr const char *kWrapPagedAttentionGeneric =
+    "wrap_paged_attention_generic";
 inline constexpr const char *kWrapMatMulNBits = "wrap_matmul_nbits";
 inline constexpr const char *kWrapDequantBnb4 = "wrap_dequant_bnb4";
 inline constexpr const char *kWrapMatMulNBitsGroup = "wrap_matmul_nbits_group";
@@ -212,6 +213,7 @@ inline constexpr const char *kWrapGatherND = "wrap_gather_nd";
 inline constexpr const char *kWrapSign = "wrap_sign";
 inline constexpr const char *kWrapMod = "wrap_mod";
 inline constexpr const char *kWrapSlice = "wrap_slice_typed";
+inline constexpr const char *kWrapSliceHost = "wrap_slice_host";
 inline constexpr const char *kWrapSliceStatic = "wrap_slice_static";
 inline constexpr const char *kWrapScatterND = "wrap_scatter_nd";
 inline constexpr const char *kWrapTensorScatter = "wrap_tensor_scatter";
@@ -546,6 +548,10 @@ void populateReduceLoweringPatterns(const LLVMTypeConverter &converter,
                                     RewritePatternSet &patterns);
 void populateTransposeLoweringPatterns(const LLVMTypeConverter &converter,
                                        RewritePatternSet &patterns);
+void populatePagedAttentionLoweringPatterns(const LLVMTypeConverter &converter,
+                                            RewritePatternSet &patterns);
+void populateQwenHybridLoweringPatterns(const LLVMTypeConverter &converter,
+                                        RewritePatternSet &patterns);
 void populateCopyOpsLoweringPatterns(const LLVMTypeConverter &converter,
                                      RewritePatternSet &patterns);
 void populateRopeLoweringPatterns(const LLVMTypeConverter &converter,
@@ -555,8 +561,6 @@ void populateGqaLoweringPatterns(
     const DenseMap<Operation *, Value> &hostScalars);
 void populateMultiHeadAttentionLoweringPatterns(
     const LLVMTypeConverter &converter, RewritePatternSet &patterns);
-void populatePagedAttentionLoweringPatterns(const LLVMTypeConverter &converter,
-                                            RewritePatternSet &patterns);
 void populateMatMulNBitsLoweringPatterns(const LLVMTypeConverter &converter,
                                          RewritePatternSet &patterns);
 void populateDequantBnb4LoweringPatterns(const LLVMTypeConverter &converter,

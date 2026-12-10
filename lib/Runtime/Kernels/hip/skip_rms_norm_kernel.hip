@@ -17,16 +17,14 @@
  * reduction, FP32 accumulators throughout.
  *   Pass A: form sum, accumulate sum^2, and write `input_skip_bias_sum`
  *           when the caller asked for it.
- *   Pass B: re-read sum from `input_skip_bias_sum` if it was written,
- *           otherwise recompute it, then write y.
+ *   Pass B: recompute the FP32 sum, then write y.
  *
  * Being able to recompute is what lets this kernel run with no workspace at
  * all. The MIOpen path it replaces needed a scratch buffer the size of the
  * whole tensor whenever input_skip_bias_sum was absent; two extra reads of
  * already-cached data beat an allocation plus two more full passes over
- * memory. When the buffer does exist, reading it back is both cheaper than
- * recomputing and matches MIOpen, which likewise normalizes the rounded
- * intermediate rather than a full-precision one.
+ * memory. Recomputing also keeps normalization independent of the optional
+ * FP16 residual output, whose rounding must not affect y.
  *
  * The VEC2 template parameter selects a packed __half2 body; this kernel
  * touches up to six tensors per row, so the 2-wide path matters more here
@@ -37,6 +35,7 @@
 #include "debug_log.h"
 
 #include <hip/hip_fp16.h>
+#include <hip/hip_bf16.h>
 #include <hip/hip_runtime.h>
 #include <cstdint>
 #include <cstdio>
@@ -59,19 +58,32 @@ inline int skip_block_size(int64_t norm_size) {
 
 __device__ inline float skip_load(const float *p) { return *p; }
 __device__ inline float skip_load(const __half *p) { return __half2float(*p); }
+__device__ inline float skip_load(const __hip_bfloat16 *p) {
+  return static_cast<float>(*p);
+}
 
 __device__ inline void skip_store(float *p, float v) { *p = v; }
 __device__ inline void skip_store(__half *p, float v) { *p = __float2half(v); }
+__device__ inline void skip_store(__hip_bfloat16 *p, float v) {
+  *p = __hip_bfloat16(v);
+}
 
 __device__ inline float skip_block_sum(float partial, float *s_reduce) {
   s_reduce[threadIdx.x] = partial;
   __syncthreads();
-  for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+  const int width = warpSize;
+  for (int stride = blockDim.x / 2; stride >= width; stride >>= 1) {
     if (threadIdx.x < stride)
       s_reduce[threadIdx.x] += s_reduce[threadIdx.x + stride];
     __syncthreads();
   }
-  return s_reduce[0];
+  float sum = s_reduce[threadIdx.x];
+  if (threadIdx.x < width) {
+    // Keep the original binary-tree addition order; only thread zero consumes it.
+    for (int offset = width / 2; offset > 0; offset >>= 1)
+      sum += __shfl_down(sum, offset, width);
+  }
+  return sum;
 }
 
 // One block per row. blockDim.x is a power of two up to
@@ -162,22 +174,17 @@ hip_skip_rms_norm_kernel(const TIn *__restrict__ input,
     const __half2 *s2 = reinterpret_cast<const __half2 *>(s_row);
     const __half2 *b2 = reinterpret_cast<const __half2 *>(bias);
     const __half2 *g2 = reinterpret_cast<const __half2 *>(gamma);
-    const __half2 *sum2 = reinterpret_cast<const __half2 *>(sum_row);
     __half2 *y2 = reinterpret_cast<__half2 *>(y_row);
     for (int64_t i = threadIdx.x; i < norm_size2; i += blockDim.x) {
+      float2 x = __half22float2(x2[i]);
+      float2 s = __half22float2(s2[i]);
       float2 t;
-      if (sum2) {
-        t = __half22float2(sum2[i]);
-      } else {
-        float2 x = __half22float2(x2[i]);
-        float2 s = __half22float2(s2[i]);
-        t.x = x.x + s.x;
-        t.y = x.y + s.y;
-        if (b2) {
-          float2 b = __half22float2(b2[i]);
-          t.x += b.x;
-          t.y += b.y;
-        }
+      t.x = x.x + s.x;
+      t.y = x.y + s.y;
+      if (b2) {
+        float2 b = __half22float2(b2[i]);
+        t.x += b.x;
+        t.y += b.y;
       }
       float2 g = __half22float2(g2[i]);
       float2 r;
@@ -207,14 +214,9 @@ hip_skip_rms_norm_kernel(const TIn *__restrict__ input,
     }
   } else {
     for (int64_t i = threadIdx.x; i < norm_size; i += blockDim.x) {
-      float t;
-      if (sum_row) {
-        t = skip_load(sum_row + i);
-      } else {
-        t = skip_load(x_row + i) + skip_load(s_row + i);
-        if (bias)
-          t += skip_load(bias + i);
-      }
+      float t = skip_load(x_row + i) + skip_load(s_row + i);
+      if (bias)
+        t += skip_load(bias + i);
       skip_store(y_row + i, t * inv_rms * skip_load(gamma + i));
     }
   }
@@ -238,8 +240,8 @@ hip_skip_rms_norm_kernel(const TIn *__restrict__ input,
 // 2880-wide row and is no slower for many rows. Narrower rows keep 256.
 //
 // Numerics follow the two-pass kernel: sum^2 accumulates the fp32 sum, and
-// when `sum_out` is written the normalization reads the sum rounded to its
-// storage type.
+// the optional residual output is rounded only when stored, not before
+// normalization.
 
 static constexpr int kRowBlockSize = 512;
 static constexpr int kRowSmallBlockSize = 256;
@@ -254,6 +256,11 @@ __device__ inline float4 row_ld4(const __half *p, int64_t i) {
   const float2 b = __half22float2(*reinterpret_cast<const __half2 *>(&u.y));
   return make_float4(a.x, a.y, b.x, b.y);
 }
+__device__ inline float4 row_ld4(const __hip_bfloat16 *p, int64_t i) {
+  p += 4 * i;
+  return make_float4(skip_load(p), skip_load(p + 1), skip_load(p + 2),
+                     skip_load(p + 3));
+}
 __device__ inline void row_st4(float *p, int64_t i, float4 v) {
   reinterpret_cast<float4 *>(p)[i] = v;
 }
@@ -265,12 +272,26 @@ __device__ inline void row_st4(__half *p, int64_t i, float4 v) {
   u.y = *reinterpret_cast<const unsigned *>(&b);
   reinterpret_cast<uint2 *>(p)[i] = u;
 }
+__device__ inline void row_st4(__hip_bfloat16 *p, int64_t i, float4 v) {
+  p += 4 * i;
+  skip_store(p, v.x);
+  skip_store(p + 1, v.y);
+  skip_store(p + 2, v.z);
+  skip_store(p + 3, v.w);
+}
+
 __device__ inline float4 row_round(const float *, float4 v) { return v; }
 __device__ inline float4 row_round(const __half *, float4 v) {
   return make_float4(__half2float(__float2half(v.x)),
                      __half2float(__float2half(v.y)),
                      __half2float(__float2half(v.z)),
                      __half2float(__float2half(v.w)));
+}
+__device__ inline float4 row_round(const __hip_bfloat16 *, float4 v) {
+  return make_float4(__bfloat162float(__float2bfloat16(v.x)),
+                     __bfloat162float(__float2bfloat16(v.y)),
+                     __bfloat162float(__float2bfloat16(v.z)),
+                     __bfloat162float(__float2bfloat16(v.w)));
 }
 
 // One block per row. blockDim.x == BS, norm_size % 4 == 0,
@@ -323,7 +344,6 @@ hip_skip_rms_norm_row_kernel(const TIn *__restrict__ input,
             t[v].w * t[v].w;
       if (sum_out) {
         row_st4(sum_out + base, i, t[v]);
-        t[v] = row_round(sum_out, t[v]);
       }
     }
   }
@@ -522,7 +542,7 @@ int launch_skip_rms_norm(hipStream_t stream, const void *input,
     fprintf(stderr, "[custom_kernels] hip_skip_rms_norm launch failed: %s\n",
             hipGetErrorString(err));
   }
-  return static_cast<int>(err);
+  return hipdnn_device_execution_status(static_cast<int>(err));
 }
 
 } // namespace
@@ -542,6 +562,11 @@ extern "C" int hip_skip_rms_norm(void *stream, const void *input,
         outer, norm_size, epsilon);
   if (hip_dtype == HIP_DTYPE_FLOAT32)
     return launch_skip_rms_norm<float, float, float, float, float>(
+        hip_stream, input, skip, gamma, bias, output, input_skip_bias_sum,
+        outer, norm_size, epsilon);
+  if (hip_dtype == HIP_DTYPE_BFLOAT16)
+    return launch_skip_rms_norm<__hip_bfloat16, __hip_bfloat16, __hip_bfloat16,
+                               __hip_bfloat16, __hip_bfloat16>(
         hip_stream, input, skip, gamma, bias, output, input_skip_bias_sum,
         outer, norm_size, epsilon);
   fprintf(stderr, "[custom_kernels] hip_skip_rms_norm: unsupported dtype=%d\n",

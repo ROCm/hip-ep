@@ -2,6 +2,11 @@
  * Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
  * Licensed under the MIT License.
  */
+// HIP must precede LLVM headers to avoid MSVC intrinsic conflicts.
+#ifdef HIPDNN_EP_LINK_HIP_HOST
+#include <hip/hip_runtime_api.h>
+#endif
+
 #include "MlirCustomOp.h"
 
 // CRITICAL: morphizen.hpp must be included before other morphizen headers
@@ -15,16 +20,13 @@
 #include "metadata.pb.h"
 
 // Component headers
+#include "../../common/artifact_manifest.hpp"
 #include "InferenceState.h"
 #include "hip/Compiler/RocMlir/RocMlirArtifactTarget.h"
 #include "hip/env.h" // shared cross-platform env reader (single Win32 call)
 #include "hip/init_config_abi.h"
 #include "hip/native_artifacts.h"
 
-// HIPDNN_EP_PERF instrumentation dependencies
-#ifdef HIPDNN_EP_LINK_HIP_HOST
-#include <hip/hip_runtime_api.h>
-#endif
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -230,16 +232,16 @@ mlir_metadata::Metadata parse_metadata_from_metadef(
   return metadata;
 }
 
-// Load artifact bytes from EPContext file stream
-// Logs FATAL and terminates on failure
+// Load artifact bytes from EPContext file stream.
 std::vector<uint8_t> load_artifact_from_epcontext(
     const std::shared_ptr<const morphizen::PassContext> &context,
     const std::string &artifact_filename) {
 
   auto artifact_stream = context->open_file_for_read(artifact_filename);
   if (!artifact_stream) {
-    LOG(FATAL) << "Failed to open artifact from EPContext: "
-               << artifact_filename;
+    throw morphizen::ArtifactCompatibilityError(
+        "HIP compiled artifact is missing from EPContext: " +
+        artifact_filename);
   }
 
   std::vector<uint8_t> artifact_bytes;
@@ -263,7 +265,8 @@ std::vector<uint8_t> load_artifact_from_epcontext(
   }
 
   if (artifact_bytes.empty()) {
-    LOG(FATAL) << "Failed to read artifact bytes from EPContext";
+    throw morphizen::ArtifactCompatibilityError(
+        "HIP compiled artifact is empty in EPContext: " + artifact_filename);
   }
 
   MY_LOG(1) << "Loaded artifact: " << total_read << " bytes";
@@ -295,14 +298,7 @@ customop::ArtifactKind determine_artifact_kind(const std::string &format_str) {
   return kind;
 }
 
-// The cache / EPContext identity is derived from the graph only, so a cached
-// artifact is reused regardless of GPU or the rocMLIR switch. One that embeds
-// rocMLIR code objects for another chip would load and then fail at the first
-// dispatch, and one built with the opposite rocmlir / HIPDNN_EP_ROCMLIR or
-// rocmlir_autotune / HIPDNN_EP_ROCMLIR_AUTOTUNE setting silently ignores the
-// switch. Refuse all of them instead of running a stale artifact. The current
-// target is resolved from this session's provider options, as the level-1
-// pass did when it recorded the artifact's.
+// Keep the explicit rocMLIR check alongside the full compatibility manifest.
 void check_rocmlir_arch(const morphizen::PassContext &context,
                         const std::string &recorded) {
   const std::string current = hip::compiler::rocMlirArtifactTarget(
@@ -691,6 +687,14 @@ MlirCustomOp::MlirCustomOp(
 
   // Parse metadata from JSON
   metadata_ = parse_metadata_from_metadef(context, meta_def);
+  mlir_compilation::validateArtifactCompatibility(
+      {metadata_.compatibility().begin(), metadata_.compatibility().end()},
+      mlir_compilation::artifactCompatibility(*context));
+  if (metadata_.source_model_sha256() !=
+      context->get_context_proto().source_model_sha256()) {
+    throw morphizen::ArtifactCompatibilityError(
+        "HIP artifact source model/weight identity differs from its context.");
+  }
   check_rocmlir_arch(*context, metadata_.rocmlir_arch());
   // Precompute index mappings (compiler order -> ORT kernel context order)
   input_index_map_ = build_input_index_map(*meta_def);
@@ -722,6 +726,28 @@ MlirCustomOp::MlirCustomOp(
       }};
   auto artifact_bytes =
       load_artifact_from_epcontext(context, metadata_.artifact_filename());
+  if (metadata_.artifact_sha256() !=
+      mlir_compilation::artifactSha256(artifact_bytes.data(),
+                                       artifact_bytes.size())) {
+    throw morphizen::ArtifactCompatibilityError(
+        "HIP compiled artifact checksum mismatch; regenerate the artifact.");
+  }
+  if (metadata_.external_dependency_count() != metadata_.file_sha256().size()) {
+    throw morphizen::ArtifactCompatibilityError(
+        "HIP artifact externalized-weight identity set is incomplete.");
+  }
+  for (const auto &[filename, digest] : metadata_.file_sha256()) {
+    if (filename.empty() ||
+        std::filesystem::path(filename).filename() != filename) {
+      throw morphizen::ArtifactCompatibilityError(
+          "HIP artifact has an unsupported dependency: " + filename);
+    }
+    auto reader = context->open_file_for_read(filename);
+    if (!reader || mlir_compilation::artifactFileSha256(*reader) != digest) {
+      throw morphizen::ArtifactCompatibilityError(
+          "HIP artifact externalized-weight checksum mismatch: " + filename);
+    }
+  }
   auto kind = determine_artifact_kind(metadata_.artifact_format());
   inference_state_ =
       customop::InferenceState::create(artifact_bytes, fs.get(), &config, kind);
@@ -800,7 +826,34 @@ void MlirCustomOp::compute_with_output_allocator(
     timer->record_start();
 #endif
 
-  int ret = inference_state_->compute(&inputs.span);
+  // ORT owns the bound outputs and can release/reuse them as soon as Compute
+  // returns, including on failure. Drain before either those leases or the
+  // stack-resident output callback are released. A failed drain is fail-stop:
+  // returning an ordinary error would permit recycling live device buffers.
+  const auto drain = [&] {
+#ifdef HIPDNN_EP_LINK_HIP_HOST
+    const auto status = hipStreamSynchronize(
+        static_cast<hipStream_t>(inference_state_->get_stream_raw()));
+    if (status != hipSuccess) {
+      std::fprintf(
+          stderr,
+          "HIP compute drain failed; device buffers cannot be released: %s\n",
+          hipGetErrorString(status));
+      std::abort();
+    }
+#endif
+  };
+  int ret;
+  try {
+    ret = inference_state_->compute(&inputs.span);
+  } catch (...) {
+    drain();
+    inference_state_->set_output_allocator(nullptr);
+    if (inference_state_->device_execution_failed())
+      throw Ort::Exception("HIP compiled device execution failed", ORT_EP_FAIL);
+    throw;
+  }
+  drain();
 
 #ifdef HIPDNN_EP_LINK_HIP_HOST
   if (perf)
@@ -810,6 +863,9 @@ void MlirCustomOp::compute_with_output_allocator(
   // Clear before octx leaves scope so a stale self pointer can never be used by
   // a later call (e.g. the next Compute() before it reinstalls its own ctx).
   inference_state_->set_output_allocator(nullptr);
+
+  if (inference_state_->device_execution_failed())
+    throw Ort::Exception("HIP compiled device execution failed", ORT_EP_FAIL);
 
   if (ret != 0) {
     // Do not copy or publish outputs after a runtime admission/kernel failure.
@@ -826,11 +882,9 @@ void MlirCustomOp::compute_with_output_allocator(
   // silently pass a CPU-vs-CPU comparison).
   for (size_t i = 0; i < octx.allocated.size(); ++i) {
     if (!octx.allocated[i]) {
-      LOG(FATAL) << "output allocator: output '"
-                 << metadata_.outputs()[static_cast<int>(i)].name() << "' (idx "
-                 << i
-                 << ") was never allocated by the model.dll. Passthrough / "
-                    "aliased outputs are not supported yet.";
+      throw std::runtime_error("output allocator: output '" +
+                               metadata_.outputs()[static_cast<int>(i)].name() +
+                               "' was never allocated by the compiled model");
     }
   }
 

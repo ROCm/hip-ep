@@ -144,6 +144,30 @@ registerHipBufferizableOpInterfaceModels(DialectRegistry &registry) {
     GqaOp::attachInterface<HipDstBufferizableModel<GqaOp>>(*ctx);
     PagedAttentionOp::attachInterface<
         HipDstBufferizableModel<PagedAttentionOp>>(*ctx);
+    PagedAttentionGenericOp::attachInterface<
+        HipDstBufferizableModel<PagedAttentionGenericOp>>(*ctx);
+    PagedAttentionSeparateOp::attachInterface<
+        HipDstBufferizableModel<PagedAttentionSeparateOp>>(*ctx);
+    PagedAttentionInt8Op::attachInterface<
+        HipDstBufferizableModel<PagedAttentionInt8Op>>(*ctx);
+    PagedAttentionBf16SeparateOp::attachInterface<
+        HipDstBufferizableModel<PagedAttentionBf16SeparateOp>>(*ctx);
+    PagedAttentionBf16Op::attachInterface<
+        HipDstBufferizableModel<PagedAttentionBf16Op>>(*ctx);
+    VarlenCausalConvOp::attachInterface<
+        HipDstBufferizableModel<VarlenCausalConvOp>>(*ctx);
+    VarlenGatedDeltaNetOp::attachInterface<
+        HipDstBufferizableModel<VarlenGatedDeltaNetOp>>(*ctx);
+    VarlenCausalConvUpdatesOp::attachInterface<
+        HipDstBufferizableModel<VarlenCausalConvUpdatesOp>>(*ctx);
+    VarlenGatedDeltaNetUpdatesOp::attachInterface<
+        HipDstBufferizableModel<VarlenGatedDeltaNetUpdatesOp>>(*ctx);
+    GatedDeltaNetStateReplayOp::attachInterface<
+        HipDstBufferizableModel<GatedDeltaNetStateReplayOp>>(*ctx);
+    HybridGatedRmsNormOp::attachInterface<
+        HipDstBufferizableModel<HybridGatedRmsNormOp>>(*ctx);
+    PackedMRotaryEmbeddingOp::attachInterface<
+        HipDstBufferizableModel<PackedMRotaryEmbeddingOp>>(*ctx);
     CastOp::attachInterface<HipDstBufferizableModel<CastOp>>(*ctx);
     SigmoidOp::attachInterface<HipDstBufferizableModel<SigmoidOp>>(*ctx);
     TanhOp::attachInterface<HipDstBufferizableModel<TanhOp>>(*ctx);

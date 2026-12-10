@@ -55,6 +55,7 @@
 #include "matmul_nbits_group.hpp"
 
 #include "hip/Dialect/Hip/IR/HipDialect.h"
+#include "hip/datatype_abi.h"
 
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/IR/BuiltinAttributes.h"
@@ -75,6 +76,18 @@ constexpr size_t kMaxGroupSize = 4;
 constexpr int64_t kEpilogueConcat = 0;
 constexpr int64_t kEpilogueSiluMul = 1;
 
+std::optional<int64_t> groupScaleBytes(mlir::hip::MatMulNBitsOp op) {
+  auto type = mlir::dyn_cast<mlir::ShapedType>(op.getScales().getType());
+  if (!type)
+    return std::nullopt;
+  auto element = type.getElementType();
+  if (element.isF16() && op.getScaleDataType() == HIPDNN_EP_DATATYPE_HALF)
+    return 2;
+  if (element.isF32() && op.getScaleDataType() == HIPDNN_EP_DATATYPE_FLOAT)
+    return 4;
+  return std::nullopt;
+}
+
 /// A projection the grouped kernel can serve: int4 weights, symmetric or with
 /// packed uint8 zero points, an fp16 activation and a single tensor result.
 bool isGroupable(mlir::hip::MatMulNBitsOp op) {
@@ -88,13 +101,13 @@ bool isGroupable(mlir::hip::MatMulNBitsOp op) {
   auto outType =
       mlir::dyn_cast<mlir::RankedTensorType>(op.getOutput().getType());
   return aType && outType && aType.getElementType().isF16() &&
-         outType.getElementType().isF16();
+         outType.getElementType().isF16() && groupScaleBytes(op).has_value();
 }
 
 bool sameGrouping(mlir::hip::MatMulNBitsOp a, mlir::hip::MatMulNBitsOp b) {
   return a.getK() == b.getK() && a.getBits() == b.getBits() &&
          a.getBlockSize() == b.getBlockSize() &&
-         a.getScaleElemSize() == b.getScaleElemSize() &&
+         a.getScaleDataType() == b.getScaleDataType() &&
          a.getAccuracyLevel() == b.getAccuracyLevel() &&
          static_cast<bool>(a.getZeroPoints()) ==
              static_cast<bool>(b.getZeroPoints());
@@ -331,7 +344,8 @@ struct MatMulNBitsGroup final
         weights, scales, zeroPoints, /*a_quant=*/mlir::Value(),
         /*a_scale=*/mlir::Value(), outputs, root.getKAttr(),
         rewriter.getArrayAttr(ns), root.getBitsAttr(), root.getBlockSizeAttr(),
-        root.getAccuracyLevelAttr(), root.getScaleElemSizeAttr(),
+        root.getAccuracyLevelAttr(),
+        rewriter.getI64IntegerAttr(*groupScaleBytes(root)),
         rewriter.getI64IntegerAttr(silu ? kEpilogueSiluMul : kEpilogueConcat),
         /*row_offsets=*/mlir::DenseI64ArrayAttr());
 
@@ -667,7 +681,7 @@ mlir::LogicalResult splitByColumns(mlir::Operation *op,
         /*a_scale=*/mlir::Value(), outputs, likeSingle.getKAttr(),
         rewriter.getArrayAttr(ns), likeSingle.getBitsAttr(),
         likeSingle.getBlockSizeAttr(), likeSingle.getAccuracyLevelAttr(),
-        likeSingle.getScaleElemSizeAttr(),
+        rewriter.getI64IntegerAttr(*groupScaleBytes(likeSingle)),
         rewriter.getI64IntegerAttr(kEpilogueConcat),
         rewriter.getDenseI64ArrayAttr(rowOffsets));
   }

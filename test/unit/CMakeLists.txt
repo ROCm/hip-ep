@@ -13,6 +13,15 @@
 
 message(STATUS "Configuring MLIR dialect/pass unit tests")
 
+add_executable(test-paged-attention-rewrite test_paged_attention_rewrite.cpp)
+target_compile_features(test-paged-attention-rewrite PRIVATE cxx_std_17)
+target_include_directories(test-paged-attention-rewrite PRIVATE
+  ${CMAKE_SOURCE_DIR}/lib/Conversion/OnnxToHip
+  ${MLIR_INCLUDE_DIRS}
+  ${LLVM_INCLUDE_DIRS}
+)
+target_link_libraries(test-paged-attention-rewrite PRIVATE OnnxToHip MLIRParser)
+add_test(NAME PagedAttentionRewriteUnit COMMAND test-paged-attention-rewrite)
 # Downstream projects can use a legacy .td path as the main mlir-tblgen input.
 # A forwarding include alone exits successfully but emits no C++ interface.
 set(hip_build_includes "${PROJECT_BINARY_DIR}/include")

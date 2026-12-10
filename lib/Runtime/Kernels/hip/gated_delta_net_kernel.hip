@@ -299,7 +299,8 @@ __global__ void __launch_bounds__(kBlockSize) gatedDeltaNetChunkedKernel(
   const int slice = static_cast<int>(blockIdx.x) % slices;
   const int hv = (static_cast<int>(blockIdx.x) / slices) % numHeadsV;
   const int b = static_cast<int>(blockIdx.x) / (slices * numHeadsV);
-  const int hq = hv * numHeadsQk / numHeadsV;
+  const int group = numHeadsV / numHeadsQk;
+  const int hq = hv / group;
   const int tid = static_cast<int>(threadIdx.x);
   const int lane = tid % kLanes;
   const int wave = tid / kLanes;
@@ -321,11 +322,12 @@ __global__ void __launch_bounds__(kBlockSize) gatedDeltaNetChunkedKernel(
   __shared__ float qNorm[kChunk];
   __shared__ float wLast[kChunk];
 
-  const int64_t packed = static_cast<int64_t>(2) * numHeadsQk * DK +
-                         static_cast<int64_t>(numHeadsV) * headSizeV;
-  const int64_t vOffset = static_cast<int64_t>(2) * numHeadsQk * DK +
-                          static_cast<int64_t>(hv) * headSizeV +
-                          slice * kSliceV;
+  const int64_t qkWidth = static_cast<int64_t>(numHeadsQk) * DK;
+  const int64_t qkvStride = 2 * qkWidth +
+                            static_cast<int64_t>(numHeadsV) * headSizeV;
+  const int64_t qkOffset = static_cast<int64_t>(hq) * DK;
+  const int64_t vOffset =
+      static_cast<int64_t>(hv) * headSizeV + slice * kSliceV;
   const float headDecay = -expf(aLog[hv]);
   const float headBias = dtBias[hv];
   const int64_t stateBase =
@@ -369,11 +371,10 @@ __global__ void __launch_bounds__(kBlockSize) gatedDeltaNetChunkedKernel(
       pk[j] = gdnHalf4{};
       if (c < n) {
         const int64_t tok = static_cast<int64_t>(b) * seqLen + t0 + c;
-        const __half *rowPtr = qkv + tok * packed;
         pq[j] = *reinterpret_cast<const gdnHalf4 *>(
-            rowPtr + static_cast<int64_t>(hq) * DK + lane * 4);
+            qkv + tok * qkvStride + qkOffset + lane * 4);
         pk[j] = *reinterpret_cast<const gdnHalf4 *>(
-            rowPtr + static_cast<int64_t>(numHeadsQk + hq) * DK + lane * 4);
+            qkv + tok * qkvStride + qkWidth + qkOffset + lane * 4);
       }
     }
     // Unconditional loads from a clamped row, masked only when consumed: a
@@ -388,13 +389,14 @@ __global__ void __launch_bounds__(kBlockSize) gatedDeltaNetChunkedKernel(
         const int i = ti * kWt + gdnAccRow(pr, e);
         const int64_t tok =
             static_cast<int64_t>(b) * seqLen + t0 + min(i, n - 1);
-        pv[e] = __half2float(qkv[tok * packed + vOffset + tc * kWt + ln]);
+        pv[e] = __half2float(
+            qkv[tok * qkvStride + 2 * qkWidth + vOffset + tc * kWt + ln]);
       }
     }
   };
   prefetch(0);
 
-  for (int t0 = 0; t0 < seqLen; t0 += kChunk) {
+  for (int t0 = 0; t0 < seqLen;) {
     const int n = min(kChunk, seqLen - t0);
 
 #pragma unroll
@@ -419,8 +421,7 @@ __global__ void __launch_bounds__(kBlockSize) gatedDeltaNetChunkedKernel(
       }
     }
     const bool laneValid = lane < n;
-    const float gTok =
-        laneValid ? headDecay * softplus(pDecay + headBias) : 0.0f;
+    float gTok = laneValid ? headDecay * softplus(pDecay + headBias) : 0.0f;
     const float betaTok = laneValid ? 1.0f / (1.0f + expf(-pBeta)) : 0.0f;
     float vReg[8];
 #pragma unroll
@@ -429,7 +430,7 @@ __global__ void __launch_bounds__(kBlockSize) gatedDeltaNetChunkedKernel(
       vReg[e] = side == 0 && i < n ? pv[e] : 0.0f;
     }
     __syncthreads();
-    if (t0 + kChunk < seqLen) {
+    if (t0 + n < seqLen) {
       prefetch(t0 + kChunk);
     }
 
@@ -576,6 +577,7 @@ __global__ void __launch_bounds__(kBlockSize) gatedDeltaNetChunkedKernel(
       storeStateCopy(q);
     }
     __syncthreads();
+    t0 += n;
   }
 
 #pragma unroll

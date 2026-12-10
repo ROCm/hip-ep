@@ -17,7 +17,7 @@ module {
       %output: memref<4x64xf16, 1>,
       %key_cache_out: memref<8x16x2x16xf16, 1>,
       %value_cache_out: memref<8x16x2x16xf16, 1>) {
-    hip.paged_attention(%ctx)
+    hip.paged_attention_generic(%ctx)
         ins(%query, %key_cache, %value_cache, %cum_seq, %past_seqlens,
             %block_table :
             memref<4x64xf16, 1>, memref<8x16x2x16xf16, 1>,
@@ -36,7 +36,7 @@ module {
 // CHECK-LABEL: llvm.func @test_paged_attention_static
 // The default scale 1/sqrt(16) is resolved by the compiler.
 // CHECK: llvm.mlir.constant(2.500000e-01 : f32)
-// CHECK: llvm.call @wrap_paged_attention
+// CHECK: llvm.call @wrap_paged_attention_generic
 
 // -----
 
@@ -54,7 +54,7 @@ module {
       %output: memref<?x64xf16, 1>,
       %key_cache_out: memref<8x16x2x16xf16, 1>,
       %value_cache_out: memref<8x16x2x16xf16, 1>) {
-    hip.paged_attention(%ctx)
+    hip.paged_attention_generic(%ctx)
         ins(%query, %key_cache, %value_cache, %cum_seq, %past_seqlens,
             %block_table :
             memref<?x64xf16, 1>, memref<8x16x2x16xf16, 1>,
@@ -71,7 +71,7 @@ module {
 
 // CHECK-LABEL: llvm.func @test_paged_attention_dynamic_query
 // CHECK: llvm.extractvalue {{.*}}[3, 0]
-// CHECK: llvm.call @wrap_paged_attention
+// CHECK: llvm.call @wrap_paged_attention_generic
 
 // -----
 
@@ -88,7 +88,7 @@ module {
       %output: memref<4x64xf16, 1>,
       %key_cache_out: memref<8x16x2x16xf16, 1>,
       %value_cache_out: memref<8x16x2x16xf16, 1>) {
-    hip.paged_attention(%ctx)
+    hip.paged_attention_generic(%ctx)
         ins(%query, %key_cache, %value_cache, %cum_seq, %past_seqlens,
             %block_table :
             memref<4x128xf16, 1>, memref<8x16x2x16xf16, 1>,
@@ -103,7 +103,7 @@ module {
 
 // CHECK-LABEL: llvm.func @test_paged_attention_packed
 // CHECK: llvm.mlir.zero
-// CHECK: llvm.call @wrap_paged_attention
+// CHECK: llvm.call @wrap_paged_attention_generic
 
 // -----
 
@@ -125,7 +125,7 @@ module {
       %output: memref<4x64xf16, 1>,
       %key_cache_out: memref<8x16x2x16xf16, 1>,
       %value_cache_out: memref<8x16x2x16xf16, 1>) {
-    hip.paged_attention(%ctx)
+    hip.paged_attention_generic(%ctx)
         ins(%query, %key_cache, %value_cache, %cum_seq, %past_seqlens,
             %block_table :
             memref<4x64xf16, 1>, memref<8x16x2x16xf16, 1>,
@@ -146,7 +146,7 @@ module {
 
 // CHECK-LABEL: llvm.func @test_paged_attention_rotary
 // CHECK: llvm.mlir.constant(5.000000e-01 : f32)
-// CHECK: llvm.call @wrap_paged_attention
+// CHECK: llvm.call @wrap_paged_attention_generic
 
 // -----
 
@@ -165,7 +165,7 @@ module {
       %output: memref<4x64xf16, 1>,
       %key_cache_out: memref<8x16x2x?xf16, 1>,
       %value_cache_out: memref<8x16x2x?xf16, 1>) {
-    hip.paged_attention(%ctx)
+    hip.paged_attention_generic(%ctx)
         ins(%query, %key_cache, %value_cache, %cum_seq, %past_seqlens,
             %block_table :
             memref<4x64xf16, 1>, memref<8x16x2x?xf16, 1>,
@@ -182,4 +182,4 @@ module {
 
 // CHECK-LABEL: llvm.func @test_paged_attention_dynamic_head_size
 // CHECK: llvm.mlir.constant(0.000000e+00 : f32)
-// CHECK: llvm.call @wrap_paged_attention
+// CHECK: llvm.call @wrap_paged_attention_generic

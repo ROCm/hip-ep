@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <algorithm>
 #include <mutex>
 #include <string>
@@ -2795,7 +2796,7 @@ gqa_flash_decode_wmma_kernel(
 // Block: D threads. Each thread reduces one element of the d-dimension.
 //===----------------------------------------------------------------------===//
 
-template <int D>
+template <int D, bool CHECK_ERROR = false>
 __global__ void __launch_bounds__(D)
 gqa_flash_decode_reduce_kernel(
     const float* __restrict__ partials,    // [B, H, K_SPLITS, D+2]
@@ -2804,7 +2805,9 @@ gqa_flash_decode_reduce_kernel(
     const __half* __restrict__ head_sink,  // [num_heads] or null
     int num_heads,
     int use_smooth_softmax,
-    int K_SPLITS) {  // runtime split-K count (was a template param)
+    int K_SPLITS, const int* error = nullptr) {
+  if constexpr (CHECK_ERROR)
+    if (*error) return;
   const int linear = __builtin_amdgcn_readfirstlane(blockIdx.x);
   const int batch  = __builtin_amdgcn_readfirstlane(linear / H);
   const int head_q = __builtin_amdgcn_readfirstlane(linear % H);
@@ -4931,7 +4934,7 @@ gqa_flash_prefill_v6x_kernel(
 // softmax itself and keeps P^T in registers for O^T = V^T P^T over its own D
 // rows. K and V tiles are staged once per block for all HB heads.
 // ---------------------------------------------------------------------
-template <int BKV, int ND, int HB, int D = 256>
+template <int BKV, int ND, int HB, int D = 256, bool PAGED = false, bool SPLIT = false>
 __global__ void __launch_bounds__(32 * ND * HB)
 gqa_flash_prefill_v8x_kernel(
     const _Float16* __restrict__ Q,       // [B, sq, Hq, D]
@@ -4941,8 +4944,15 @@ gqa_flash_prefill_v8x_kernel(
     int B_count, int Hq, int G, int sq, int skv, int max_seq, int past_len,
     float scale,
     const _Float16* __restrict__ head_sink,  // [num_heads] or null
-    int num_heads, int smooth_softmax)
+    int num_heads, int smooth_softmax,
+    const int32_t* paged_past, const int32_t* paged_table,
+    int page_size, const int* paged_error, float* split_scratch = nullptr)
 {
+    if constexpr (PAGED) {
+        if (*paged_error) return;
+        past_len = paged_past[0];
+        skv = past_len + sq;
+    }
     constexpr int NW        = ND * HB;
     constexpr int kWmmaTile = 16;
     constexpr int ROWS      = kWmmaTile;
@@ -5004,6 +5014,10 @@ gqa_flash_prefill_v8x_kernel(
     const int kv_max    = (skv - 1 < past_len + q_start + ROWS - 1)
                               ? (skv - 1) : (past_len + q_start + ROWS - 1);
     const int num_tiles = kv_max / BKV + 1;
+    constexpr int splits = HIP_PAGED_DECODE_SPLITS;
+    const int tiles_per_split = (num_tiles + splits - 1) / splits;
+    const int first_tile = SPLIT ? static_cast<int>(blockIdx.y) * tiles_per_split : 0;
+    const int last_tile = SPLIT ? min(first_tile + tiles_per_split, num_tiles) : num_tiles;
 
     // K/V staging (KvStage) as in v6x (kGqaSplitKv: the next tile's K in
     // flight through the scores, its V through the softmax and the value
@@ -5015,10 +5029,30 @@ gqa_flash_prefill_v8x_kernel(
     constexpr int kPf     = kPerThr > 4 ? 4 : kPerThr;
     const Stage st(tid, wave_id);
     typedef half16_raw_t Chunks[kPf];
+    auto paged_chunk = [&](const _Float16* cache, int key, int col, int kv0) {
+        const int pos = kv0 + key;
+        if (pos >= skv) return half16_raw_t{};
+        const int physical = paged_table[pos / page_size];
+        const size_t slot = (static_cast<size_t>(physical) * page_size +
+                             pos % page_size) * G + head_kv;
+        return HALF16_RAW_LOAD(cache + slot * D + col);
+    };
+    auto paged_k = [&](int r, int kv0) {
+        const int chunk = tid + r * 32 * NW;
+        return paged_chunk(Kcache, chunk / D_TILES, (chunk % D_TILES) * 16, kv0);
+    };
+    auto paged_v = [&](int r, int kv0) {
+        return paged_chunk(Vcache, st.vtid % BKV,
+                           (st.vtid / BKV + r * (32 * NW / BKV)) * 16, kv0);
+    };
     auto tile_k = [&](int kv0) { return Kcache + kv_base + static_cast<size_t>(kv0) * D; };
     auto tile_v = [&](int kv0) { return Vcache + kv_base + static_cast<size_t>(kv0) * D; };
     auto load_k = [&](Chunks& dst, int kv0) {
-        if (kv0 + BKV <= skv) {
+        if constexpr (PAGED) {
+            #pragma unroll
+            for (int r = 0; r < kPf; ++r)
+                dst[r] = st.has(r) ? paged_k(r, kv0) : half16_raw_t{};
+        } else if (kv0 + BKV <= skv) {
             #pragma unroll
             for (int r = 0; r < kPf; ++r) dst[r] = st.template loadK<false>(tile_k(kv0), r, 0);
         } else {
@@ -5028,7 +5062,11 @@ gqa_flash_prefill_v8x_kernel(
         }
     };
     auto load_v = [&](Chunks& dst, int kv0) {
-        if (kv0 + BKV <= skv) {
+        if constexpr (PAGED) {
+            #pragma unroll
+            for (int r = 0; r < kPf; ++r)
+                dst[r] = st.hasV(r) ? paged_v(r, kv0) : half16_raw_t{};
+        } else if (kv0 + BKV <= skv) {
             #pragma unroll
             for (int r = 0; r < kPf; ++r) dst[r] = st.template loadV<false>(tile_v(kv0), r, 0);
         } else {
@@ -5044,9 +5082,13 @@ gqa_flash_prefill_v8x_kernel(
             const bool tail = kv0 + BKV > skv;
             const int k_last = (skv - kv0) * D_TILES - 1;
             #pragma unroll
-            for (int r = kPf; r < kPerThr; ++r)
-                st.storeK(K_lds, r, tail ? st.template loadK<true>(tile_k(kv0), r, k_last)
-                                         : st.template loadK<false>(tile_k(kv0), r, 0));
+            for (int r = kPf; r < kPerThr; ++r) {
+                if constexpr (PAGED)
+                    st.storeK(K_lds, r, st.has(r) ? paged_k(r, kv0) : half16_raw_t{});
+                else
+                    st.storeK(K_lds, r, tail ? st.template loadK<true>(tile_k(kv0), r, k_last)
+                                             : st.template loadK<false>(tile_k(kv0), r, 0));
+            }
         }
     };
     auto commit_v = [&](const Chunks& src, int kv0) {
@@ -5055,9 +5097,13 @@ gqa_flash_prefill_v8x_kernel(
         if constexpr (kPerThr > kPf) {
             const bool tail = kv0 + BKV > skv;
             #pragma unroll
-            for (int r = kPf; r < kPerThr; ++r)
-                st.storeV(V_lds, r, tail ? st.template loadV<true>(tile_v(kv0), r, skv - kv0 - 1)
-                                         : st.template loadV<false>(tile_v(kv0), r, 0));
+            for (int r = kPf; r < kPerThr; ++r) {
+                if constexpr (PAGED)
+                    st.storeV(V_lds, r, st.hasV(r) ? paged_v(r, kv0) : half16_raw_t{});
+                else
+                    st.storeV(V_lds, r, tail ? st.template loadV<true>(tile_v(kv0), r, skv - kv0 - 1)
+                                             : st.template loadV<false>(tile_v(kv0), r, 0));
+            }
         }
     };
     // This wave's fragment rows start at a runtime column (dt0); taking its
@@ -5067,17 +5113,17 @@ gqa_flash_prefill_v8x_kernel(
     const _Float16* K_frag_base = &K_lds[wmma_lane * K_STR + dt0 * 16];
     const _Float16* V_frag_base = &V_lds[(dt0 * 16 + wmma_lane) * VT_STR];
     Chunks pf, pv;
-    load_k(pf, 0);
-    load_v(pv, 0);
-    commit_k(pf, 0);
-    commit_v(pv, 0);
+    load_k(pf, first_tile * BKV);
+    load_v(pv, first_tile * BKV);
+    commit_k(pf, first_tile * BKV);
+    commit_v(pv, first_tile * BKV);
     __syncthreads();
-    if (num_tiles > 1) {
-        load_k(pf, BKV);
-        if constexpr (!kGqaSplitKv) load_v(pv, BKV);
+    if (first_tile + 1 < last_tile) {
+        load_k(pf, (first_tile + 1) * BKV);
+        if constexpr (!kGqaSplitKv) load_v(pv, (first_tile + 1) * BKV);
     }
 
-    for (int t = 0; t < num_tiles; ++t) {
+    for (int t = first_tile; t < last_tile; ++t) {
         const int kv0 = t * BKV;
 
         float8_t S_reg[S_TILES_J];
@@ -5106,7 +5152,7 @@ gqa_flash_prefill_v8x_kernel(
         }
         __syncthreads();
         if constexpr (kGqaSplitKv) {
-            if (t + 1 < num_tiles) {
+            if (t + 1 < last_tile) {
                 commit_k(pf, kv0 + BKV);
                 load_v(pf, kv0 + BKV);
             }
@@ -5138,6 +5184,7 @@ gqa_flash_prefill_v8x_kernel(
         // Softmax and P^T packing as in v6x.
         const float c = scale * kLog2e;
         half16_t Pb[S_TILES_J];
+        half16_t Pb_low[S_TILES_J];
         float rmax = -INFINITY;
         #pragma unroll
         for (int sj = 0; sj < S_TILES_J; ++sj)
@@ -5145,20 +5192,30 @@ gqa_flash_prefill_v8x_kernel(
             for (int e = 0; e < kAcc; ++e) rmax = fmaxf(rmax, S_reg[sj][e]);
         rmax = fmaxf(rmax, v6_swap_halves(rmax));
         const float m_new = fmaxf(m_reg, rmax * c);
-        const float corr  = __builtin_amdgcn_exp2f(m_reg - m_new);
+        const float corr = SPLIT && m_new == -INFINITY
+                               ? 0.0f : __builtin_amdgcn_exp2f(m_reg - m_new);
         float rsum = 0.0f;
         #pragma unroll
         for (int sj = 0; sj < S_TILES_J; ++sj) {
             _Float16 own[kAcc];
+            _Float16 own_low[kAcc];
             #pragma unroll
             for (int e = 0; e < kAcc; ++e) {
-                const float p = __builtin_amdgcn_exp2f(fmaf(S_reg[sj][e], c, -m_new));
+                const float p = SPLIT && m_new == -INFINITY
+                                    ? 0.0f
+                                    : __builtin_amdgcn_exp2f(fmaf(S_reg[sj][e], c, -m_new));
                 rsum += p;
                 own[e] = static_cast<_Float16>(p);
+                if constexpr (PAGED)
+                    own_low[e] = static_cast<_Float16>(
+                        (p - static_cast<float>(own[e])) * 16777216.0f);
             }
 #if HIPDNN_WMMA_GFX12
             #pragma unroll
-            for (int e = 0; e < kAcc; ++e) Pb[sj][e] = own[e];
+            for (int e = 0; e < kAcc; ++e) {
+                Pb[sj][e] = own[e];
+                if constexpr (PAGED) Pb_low[sj][e] = own_low[e];
+            }
 #else
             typedef _Float16 half2v_t __attribute__((ext_vector_type(2)));
             typedef int int8v_t __attribute__((ext_vector_type(8)));
@@ -5169,6 +5226,14 @@ gqa_flash_prefill_v8x_kernel(
             #pragma unroll
             for (int j = 0; j < kAcc / 2; ++j) pk[kAcc / 2 + j] = v6_swap_halves(pk[j]);
             Pb[sj] = __builtin_bit_cast(half16_t, pk);
+            if constexpr (PAGED) {
+                #pragma unroll
+                for (int j = 0; j < kAcc / 2; ++j)
+                    pk[j] = __builtin_bit_cast(int, half2v_t{own_low[2 * j], own_low[2 * j + 1]});
+                #pragma unroll
+                for (int j = 0; j < kAcc / 2; ++j) pk[kAcc / 2 + j] = v6_swap_halves(pk[j]);
+                Pb_low[sj] = __builtin_bit_cast(half16_t, pk);
+            }
 #endif
         }
         rsum += v6_swap_halves(rsum);
@@ -5189,18 +5254,34 @@ gqa_flash_prefill_v8x_kernel(
             [&](int f, const half16_t& v_frag) {
                 O_frag[f % DT] = HIPDNN_WMMA_F32_16X16X16_F16(v_frag, Pb[f / DT], O_frag[f % DT]);
             });
+        if constexpr (PAGED) {
+            // Preserve small probabilities and FP32 softmax precision in the
+            // value product using a scaled FP16 residual matrix.
+            float8_t low_frag[DT] = {};
+            v6_frag_stream<DT * S_TILES_J, half16_t, kGqaFragRing>(
+                [&](int f) {
+                    return HALF16_LOAD(&V_frag_base[(f % DT) * 16 * VT_STR + (f / DT) * 16], pair);
+                },
+                [&](int f, const half16_t& v_frag) {
+                    low_frag[f % DT] = HIPDNN_WMMA_F32_16X16X16_F16(
+                        v_frag, Pb_low[f / DT], low_frag[f % DT]);
+                });
+            #pragma unroll
+            for (int tj = 0; tj < DT; ++tj)
+                O_frag[tj] += low_frag[tj] * (1.0f / 16777216.0f);
+        }
         __syncthreads();   // WAR: V_lds and Sp reused by the next tile
         if constexpr (kGqaSplitKv) {
-            if (t + 1 < num_tiles) {
+            if (t + 1 < last_tile) {
                 commit_v(pf, kv0 + BKV);
-                if (t + 2 < num_tiles) load_k(pf, kv0 + 2 * BKV);
+                if (t + 2 < last_tile) load_k(pf, kv0 + 2 * BKV);
             }
         } else {
-            if (t + 1 < num_tiles) {
+            if (t + 1 < last_tile) {
                 commit_k(pf, kv0 + BKV);
                 commit_v(pv, kv0 + BKV);
                 __syncthreads();   // RAW: the next tile's K and V
-                if (t + 2 < num_tiles) {
+                if (t + 2 < last_tile) {
                     load_k(pf, kv0 + 2 * BKV);
                     load_v(pv, kv0 + 2 * BKV);
                 }
@@ -5218,6 +5299,23 @@ gqa_flash_prefill_v8x_kernel(
     }
     const float inv_l = 1.0f / fmaxf(l, 1e-6f);
     const int q_pos = q_start + wmma_lane;
+    if constexpr (SPLIT) {
+        if (q_pos < sq) {
+            const size_t base =
+                ((static_cast<size_t>(q_pos) * Hq + head_q) * splits + blockIdx.y) * (D + 2);
+            if (g == 0 && pair == 0) {
+                split_scratch[base] = m_reg;
+                split_scratch[base + 1] = l_reg;
+            }
+            #pragma unroll
+            for (int tj = 0; tj < DT; ++tj)
+                #pragma unroll
+                for (int e = 0; e < kAcc; ++e)
+                    split_scratch[base + 2 + (dt0 + tj) * 16 + hipdnn_wmma_acc_row(pair, e)] =
+                        O_frag[tj][e];
+        }
+        return;
+    }
     if (q_pos < sq) {
         _Float16* o_row = &O[(static_cast<size_t>(batch * sq + q_pos) * Hq + head_q) * D];
         #pragma unroll
@@ -5457,7 +5555,7 @@ static inline void dispatchPrefillV8x(
         gqa_flash_prefill_v8x_kernel<BKV_, ND_, HB_>                            \
             <<<grid, 32 * ND_ * HB_, smem, stream>>>(                           \
                 Q, Kcache, Vcache, O, B, Hq, G, sq, skv, max_seq, past_len,     \
-                scale, head_sink, num_heads, smooth_softmax)
+                scale, head_sink, num_heads, smooth_softmax, nullptr, nullptr, 0, nullptr)
     #define V8X_LAYOUT(BKV_)                                                    \
         do {                                                                    \
             if      (layout == 22) LAUNCH_V8X(BKV_, 2, 2);                      \
@@ -5633,6 +5731,62 @@ static int prefillTunedRun(
 }
 
 }  // namespace (fused prefill v6x/v8x)
+
+extern "C" int hip_paged_attention_wmma(
+    void* stream, const void* query, const void* key_cache,
+    const void* value_cache, const int32_t* past, const int32_t* table,
+    void* output, int tokens, int heads, int kv_heads, int page_size,
+    float scale, const int* error, int heads_per_block, float* decode_scratch)
+{
+    if ((reinterpret_cast<uintptr_t>(query) |
+         reinterpret_cast<uintptr_t>(key_cache) |
+         reinterpret_cast<uintptr_t>(value_cache)) & 31)
+        return hipErrorNotSupported;
+    int device;
+    hipError_t status = hipGetDevice(&device);
+    if (status != hipSuccess) return status;
+    static thread_local int cached_device = -1;
+    static thread_local bool supported = false;
+    if (device != cached_device) {
+        hipDeviceProp_t prop;
+        status = hipGetDeviceProperties(&prop, device);
+        if (status != hipSuccess) return status;
+        supported = std::strncmp(prop.gcnArchName, "gfx1151", 7) == 0 &&
+                    (prop.gcnArchName[7] == '\0' || prop.gcnArchName[7] == ':');
+        cached_device = device;
+    }
+    if (!supported) return hipErrorNotSupported;
+    const int tiles = (tokens + 15) / 16;
+#define LAUNCH_PAGED_V8X(BKV, HB, SPLIT)                                         \
+    do {                                                                         \
+        constexpr int nd = 2;                                                    \
+        gqa_flash_prefill_v8x_kernel<BKV, nd, HB, 256, true, SPLIT>               \
+            <<<dim3(heads / HB * tiles, SPLIT ? HIP_PAGED_DECODE_SPLITS : 1), 32 * nd * HB, \
+               prefillV8xSmemBytes({nd, HB, BKV}), static_cast<hipStream_t>(stream)>>>( \
+                static_cast<const _Float16*>(query), static_cast<const _Float16*>(key_cache), \
+                static_cast<const _Float16*>(value_cache), static_cast<_Float16*>(output), \
+                1, heads, kv_heads, tokens, 0, 0, 0, scale, nullptr, heads, 0,      \
+                past, table, page_size, error, decode_scratch);                   \
+    } while (0)
+    if (decode_scratch) {
+        if (heads_per_block == 2 && (heads / kv_heads) % 2 == 0)
+            LAUNCH_PAGED_V8X(16, 2, true);
+        else
+            LAUNCH_PAGED_V8X(16, 1, true);
+        status = hipGetLastError();
+        if (status != hipSuccess) return status;
+        gqa_flash_decode_reduce_kernel<256, true>
+            <<<dim3(tokens * heads), 256, 0, static_cast<hipStream_t>(stream)>>>(
+                decode_scratch, static_cast<__half*>(output), heads,
+                nullptr, heads, 0, HIP_PAGED_DECODE_SPLITS, error);
+    } else if (heads_per_block == 2 && (heads / kv_heads) % 2 == 0) {
+        LAUNCH_PAGED_V8X(16, 2, false);
+    } else {
+        LAUNCH_PAGED_V8X(16, 1, false);
+    }
+#undef LAUNCH_PAGED_V8X
+    return hipGetLastError();
+}
 
 
 // Unified fused flash-prefill entry, tuned online on first use per shape: v6x

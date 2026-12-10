@@ -457,7 +457,11 @@ bool hipdnn_ep_op_states_alloc(RuntimeState *state, int64_t n);
 void *hipdnn_ep_state_get_error_flag_device_ptr(RuntimeState *state);
 int hipdnn_ep_state_reset_error_flag(RuntimeState *state);
 int hipdnn_ep_state_set_error_flag(RuntimeState *state, int code);
+// Consume host/device flags without clearing the execution-status latch.
+// Device execution failures remain visible until explicit reset.
 int hipdnn_ep_state_read_and_clear_error_flag(RuntimeState *state);
+void hipdnn_ep_state_record_execution_status(RuntimeState *state, int status);
+int hipdnn_ep_state_get_execution_status(RuntimeState *state);
 // Mark the start of a new Compute() call. Invalidates per-forward-pass
 // runtime caches -- today: the GQA seqlens_k cache (see
 // runtime_state_internal.h for the canonical list).
@@ -896,7 +900,7 @@ int wrap_hipblasLtMatmul(
     int64_t N,              // Columns of B
     int64_t K,              // Columns of A / Rows of B
     int64_t batch_count,    // Number of batches
-    int64_t elem_size,      // Element size in bytes (2=f16, 4=f32)
+    int64_t data_type,      // HIPDNN_EP_DATATYPE_FLOAT/HALF/BFLOAT16
     int64_t b_batch_stride, // 0 = broadcast (any rank); K*N = per-batch
     int64_t transA,         // 1 = swap A's last two dims before multiply
     int64_t transB);        // 1 = swap B's last two dims before multiply
@@ -1084,18 +1088,16 @@ int wrap_multi_head_attention(
 // updated in place; a distinct buffer receives a copy of its input cache
 // first. scale == 0 means 1 / sqrt(head_size). The last five integers are
 // batch, num_blocks, block_size, head_size, and block_table columns.
-int wrap_paged_attention(RuntimeState *state, void *query, void *key,
-                         void *value, void *key_cache, void *value_cache,
-                         void *cumulative_sequence_length, void *past_seqlens,
-                         void *block_table, void *cos_cache, void *sin_cache,
-                         void *output, void *key_cache_out,
-                         void *value_cache_out, int64_t num_heads,
-                         int64_t kv_num_heads, int64_t do_rotary,
-                         int64_t rotary_interleaved, int64_t local_window_size,
-                         float scale, int64_t num_tokens, int64_t query_dim1,
-                         int64_t element_size_bytes, int64_t batch,
-                         int64_t num_blocks, int64_t block_size,
-                         int64_t head_size, int64_t max_blocks);
+int wrap_paged_attention_generic(
+    RuntimeState *state, void *query, void *key, void *value, void *key_cache,
+    void *value_cache, void *cumulative_sequence_length, void *past_seqlens,
+    void *block_table, void *cos_cache, void *sin_cache, void *output,
+    void *key_cache_out, void *value_cache_out, int64_t num_heads,
+    int64_t kv_num_heads, int64_t do_rotary, int64_t rotary_interleaved,
+    int64_t local_window_size, float scale, int64_t num_tokens,
+    int64_t query_dim1, int64_t element_size_bytes, int64_t batch,
+    int64_t num_blocks, int64_t block_size, int64_t head_size,
+    int64_t max_blocks);
 
 // Generic element-wise tensor operation wrapper with per-operand 4D shapes.
 // Computes output = op(lhs, rhs) element-wise via the custom HIP kernels
@@ -1660,6 +1662,120 @@ int wrap_global_pool(RuntimeState *state, void *input, void *output,
 // without position_ids ships cos/sin already position-expanded to
 // [batch, seq_len, rotary_dim/2], and the kernel indexes them by the flat
 // token position b*seq+s instead of looking up position_ids.
+int wrap_varlen_causal_conv(RuntimeState *state, void *input, void *weight,
+                            void *cumulative, void *bias, void *past,
+                            void *output, void *present, int64_t tokens,
+                            int64_t output_tokens, int64_t cumulative_count,
+                            int64_t batch, int64_t present_batch,
+                            int64_t channels, int64_t input_dtype);
+int wrap_varlen_gated_delta_net(
+    RuntimeState *state, void *query, void *key, void *value, void *cumulative,
+    void *decay, void *beta, void *past, void *a_log, void *dt_bias,
+    void *output, void *present, int64_t tokens, int64_t key_tokens,
+    int64_t value_tokens, int64_t decay_tokens, int64_t beta_tokens,
+    int64_t cumulative_count, int64_t batch, int64_t present_batch,
+    int64_t output_tokens, int64_t key_heads, int64_t value_heads,
+    int64_t packed_qkv, float scale, int64_t input_dtype);
+int wrap_varlen_causal_conv_updates(
+    RuntimeState *state, void *input, void *weight, void *cumulative,
+    void *bias, void *past, void *capture_count, void *output, void *present,
+    void *updates, int64_t tokens, int64_t output_tokens,
+    int64_t cumulative_count, int64_t batch, int64_t present_batch,
+    int64_t channels, int64_t capture_batch, int64_t update_batch,
+    int64_t update_capacity, int64_t update_channels, int64_t capacity,
+    int64_t input_dtype);
+int wrap_gated_delta_net_state_replay(
+    RuntimeState *state, void *source, void *capsule, void *destination,
+    void *metadata, void *output, int64_t source_count, int64_t capsule_count,
+    int64_t destination_count, int64_t output_count);
+int wrap_varlen_gated_delta_net_updates(
+    RuntimeState *state, void *query, void *key, void *value, void *cumulative,
+    void *decay, void *beta, void *past, void *a_log, void *dt_bias,
+    void *capture_count, void *active, void *output, void *present,
+    void *updates, int64_t tokens, int64_t key_tokens, int64_t value_tokens,
+    int64_t decay_tokens, int64_t beta_tokens, int64_t cumulative_count,
+    int64_t batch, int64_t present_batch, int64_t output_tokens,
+    int64_t capture_batch, int64_t active_count, int64_t update_batch,
+    int64_t update_width, int64_t key_heads, int64_t value_heads,
+    int64_t packed_qkv, int64_t capacity, float scale, int64_t input_dtype);
+int wrap_hybrid_gated_rms_norm(RuntimeState *state, void *input, void *weight,
+                               void *gate, void *output, int64_t rows,
+                               int64_t gate_rows, int64_t output_rows,
+                               int64_t width, float epsilon,
+                               int64_t input_dtype);
+int wrap_packed_mrotary_embedding(RuntimeState *state, void *input,
+                                  void *positions, void *cos_cache,
+                                  void *sin_cache, void *output, int64_t tokens,
+                                  int64_t position_tokens, int64_t cos_length,
+                                  int64_t sin_length, int64_t output_tokens,
+                                  int64_t heads);
+
+int wrap_paged_attention(RuntimeState *state, void *query, void *past_key,
+                         void *past_value, void *cumulative_lengths,
+                         void *past_lengths, void *block_table, void *cos_cache,
+                         void *sin_cache, void *output, void *present_key,
+                         void *present_value, int64_t tokens, int64_t batch,
+                         int64_t table_columns, int64_t num_blocks,
+                         int64_t block_size, int64_t num_heads,
+                         int64_t kv_num_heads, int64_t rotary_length,
+                         int64_t cumulative_count, int64_t table_rows,
+                         int64_t value_blocks, int64_t value_block_size,
+                         int64_t sin_length, float scale);
+
+int wrap_paged_attention_bf16(
+    RuntimeState *state, void *query, void *past_key, void *past_value,
+    void *cumulative, void *past_lengths, void *table, void *cos_cache,
+    void *sin_cache, void *q_norm_weight, void *k_norm_weight, void *output,
+    void *present_key, void *present_value, int64_t tokens,
+    int64_t output_tokens, int64_t batch, int64_t cumulative_count,
+    int64_t table_rows, int64_t table_columns, int64_t key_blocks,
+    int64_t key_page_size, int64_t value_blocks, int64_t value_page_size,
+    int64_t present_key_blocks, int64_t present_key_page_size,
+    int64_t present_value_blocks, int64_t present_value_page_size,
+    int64_t rotary_length, int64_t sin_length, int64_t heads, int64_t kv_heads,
+    int64_t local_window_size, float scale, float qk_norm_epsilon);
+
+int wrap_paged_attention_bf16_separate(
+    RuntimeState *state, void *query, void *key, void *value, void *past_key,
+    void *past_value, void *cumulative, void *past_lengths, void *table,
+    void *cos_cache, void *sin_cache, void *q_norm_weight, void *k_norm_weight,
+    void *output, void *present_key, void *present_value, int64_t tokens,
+    int64_t key_tokens, int64_t value_tokens, int64_t output_tokens,
+    int64_t batch, int64_t cumulative_count, int64_t table_rows,
+    int64_t table_columns, int64_t key_blocks, int64_t key_page_size,
+    int64_t value_blocks, int64_t value_page_size, int64_t present_key_blocks,
+    int64_t present_key_page_size, int64_t present_value_blocks,
+    int64_t present_value_page_size, int64_t rotary_length, int64_t sin_length,
+    int64_t heads, int64_t kv_heads, int64_t local_window_size, float scale,
+    float qk_norm_epsilon);
+
+int wrap_paged_attention_separate(
+    RuntimeState *state, void *query, void *key, void *value, void *past_key,
+    void *past_value, void *cumulative, void *past_lengths, void *table,
+    void *output, void *present_key, void *present_value, int64_t tokens,
+    int64_t key_tokens, int64_t value_tokens, int64_t output_tokens,
+    int64_t batch, int64_t cumulative_count, int64_t table_rows,
+    int64_t table_columns, int64_t key_blocks, int64_t key_page_size,
+    int64_t value_blocks, int64_t value_page_size, int64_t present_key_blocks,
+    int64_t present_key_page_size, int64_t present_value_blocks,
+    int64_t present_value_page_size, int64_t heads, int64_t kv_heads,
+    float scale, int64_t input_dtype);
+
+void *hipdnn_ep_state_reserve_paged_attention_scratch(RuntimeState *state,
+                                                      size_t bytes);
+int wrap_paged_attention_int8(
+    RuntimeState *state, int op_state_slot, void *query, void *key, void *value,
+    void *past_key, void *past_value, void *cumulative, void *past_lengths,
+    void *table, void *key_scale, void *value_scale, void *output,
+    void *present_key, void *present_value, int64_t tokens, int64_t key_tokens,
+    int64_t value_tokens, int64_t output_tokens, int64_t batch,
+    int64_t cumulative_count, int64_t table_rows, int64_t table_columns,
+    int64_t key_blocks, int64_t key_page_size, int64_t value_blocks,
+    int64_t value_page_size, int64_t present_key_blocks,
+    int64_t present_key_page_size, int64_t present_value_blocks,
+    int64_t present_value_page_size, int64_t heads, int64_t kv_heads,
+    float scale, int64_t residual_bits);
+
 int wrap_rotary_embedding(RuntimeState *state, void *input, void *position_ids,
                           void *cos_cache, void *sin_cache, void *output,
                           int64_t interleaved, int64_t batch_size,
@@ -1686,8 +1802,8 @@ int wrap_mrotary_embedding(RuntimeState *state, void *input, void *position_ids,
 // scale_num_elements, which may cover several rows for a grouped norm.
 int wrap_rms_norm(RuntimeState *state, void *input, void *scale, void *output,
                   int64_t input_num_elements, int64_t scale_num_elements,
-                  int64_t norm_num_elements, int64_t element_size_bytes,
-                  int64_t axis, float epsilon, int64_t stash_type);
+                  int64_t norm_num_elements, int64_t data_type, int64_t axis,
+                  float epsilon, int64_t stash_type);
 
 // LayerNormalization operation wrapper (standard ONNX opset 17+)
 // bias, mean, inv_std may be nullptr when optional inputs/outputs are absent
@@ -1789,8 +1905,8 @@ int wrap_hyper_connection_post_mix_norm(
 int wrap_skip_simplified_layer_norm(
     RuntimeState *state, void *input, void *skip, void *gamma, void *bias,
     void *output, void *input_skip_bias_sum, int64_t input_num_elements,
-    int64_t gamma_num_elements, int64_t element_size_bytes, float epsilon,
-    void *a_quant, void *a_scale, int64_t quant_block_size);
+    int64_t gamma_num_elements, int64_t data_type, float epsilon, void *a_quant,
+    void *a_scale, int64_t quant_block_size);
 
 // Same op with an element size per tensor (bias shares skip's); emitted only
 // when they differ, e.g. an fp32 residual with fp16 skip/gamma/output. A
@@ -1823,9 +1939,9 @@ int wrap_matmul_nbits(
     int64_t batch_count,     // number of batches
     int64_t bits,            // quantization bits (e.g. 4)
     int64_t block_size,      // quantization block size
-    int64_t elem_size,       // element size in bytes
+    int64_t data_type,       // HIPDNN_EP_DATATYPE_* for activation/bias/output
     int64_t zp_elem_size,    // zero_points element size: 1=uint8 packed, 2=fp16
-    int64_t scale_elem_size); // scales element size in bytes: 2=fp16, 4=fp32
+    int64_t scale_data_type); // HIPDNN_EP_DATATYPE_* for scales
 
 // Bitsandbytes FP4/NF4 weight dequant. Writes row-major [N, K] f32.
 // quant_type 0 is FP4 and 1 is NF4. Even indices read the high nibble.
@@ -2561,9 +2677,7 @@ int wrap_mod(RuntimeState *state, void *lhs, void *rhs, void *output,
 // case (compile-time constant starts/ends/axes/steps with positive unit
 // stride) by rewriting onnx.Slice to tensor.extract_slice, so this runtime
 // entry is only called for non-constant-indices or negative-step Slices.
-// The stub only logs its parameters and returns success — models that
-// exercise it will produce incorrect Slice output but will still link and
-// run end-to-end for IR-shape debugging.
+// Runtime clamping also handles constant bounds on dynamic sliced axes.
 //
 // axes / steps may be nullptr when the corresponding optional input is absent.
 // The original entry point is retained for cached bitcode and reads INT64
@@ -2589,6 +2703,15 @@ int wrap_slice_static(RuntimeState *state, void *data, void *output,
                       const int64_t *data_shape, const int64_t *output_shape,
                       const int64_t *starts, const int64_t *steps, int64_t rank,
                       int64_t data_type);
+
+// Same slicing/capacity contract, with compile-time bounds in host arrays.
+int wrap_slice_host(RuntimeState *state, void *data, void *starts, void *ends,
+                    void *axes, void *steps, void *output,
+                    const int64_t *data_shape, int64_t data_rank,
+                    const int64_t *output_shape, int64_t output_rank,
+                    int64_t starts_num_elements, int64_t axes_num_elements,
+                    int64_t steps_num_elements, int64_t data_type,
+                    int64_t index_type);
 
 // ScatterND: output = copy(data), then output[indices[i]] (reduction)
 // updates[i].

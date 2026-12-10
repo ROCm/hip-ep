@@ -270,6 +270,8 @@ macro(compile_to_bitcode SOURCE_FILE OUTPUT_BC)
                 -o ${CMAKE_CURRENT_BINARY_DIR}/${OUTPUT_BC}
         DEPENDS ${SOURCE_FILE}
                 ${CMAKE_CURRENT_SOURCE_DIR}/hipdnn_ep_runtime.h
+                ${CMAKE_CURRENT_SOURCE_DIR}/execution_status.h
+                ${CMAKE_SOURCE_DIR}/include/hip/execution_status_abi.h
                 ${CMAKE_SOURCE_DIR}/include/hip/datatype_abi.h
                 ${CMAKE_SOURCE_DIR}/include/hip/init_config_abi.h
                 ${CMAKE_CURRENT_SOURCE_DIR}/runtime_state_internal.h
@@ -294,6 +296,7 @@ compile_to_bitcode(hipdnn_ep_runtime_if.cpp runtime_if.bc)
 compile_to_bitcode(op_profile.cpp runtime_op_profile.bc)
 compile_to_bitcode(chrome_trace.cpp runtime_chrome_trace.bc)
 compile_to_bitcode(output_allocator.cpp runtime_output_allocator.bc)
+compile_to_bitcode(device_scratch.cpp runtime_device_scratch.bc)
 # Op-state slots ABI + reference constructors. Shared (host-only allocation),
 # so the same TU serves both the real and mock runtimes.
 compile_to_bitcode(op_state.cpp runtime_op_state.bc)
@@ -326,6 +329,7 @@ if(NOT BUILD_MOCK_RUNTIME)
     compile_to_bitcode(real/rotary_embedding.cpp runtime_rotary_embedding.bc)
     compile_to_bitcode(real/gqa.cpp runtime_gqa.bc)
     compile_to_bitcode(real/paged_attention.cpp runtime_paged_attention.bc)
+    compile_to_bitcode(real/qwen_hybrid.cpp runtime_qwen_hybrid.bc)
     compile_to_bitcode(real/cast.cpp runtime_cast.bc)
     compile_to_bitcode(real/range.cpp runtime_range.bc)
     compile_to_bitcode(real/gather.cpp runtime_gather.bc)
@@ -418,6 +422,7 @@ if(NOT BUILD_MOCK_RUNTIME)
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_op_profile.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_chrome_trace.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_output_allocator.bc
+        ${CMAKE_CURRENT_BINARY_DIR}/runtime_device_scratch.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_op_state.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_memory.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_hip.bc
@@ -439,6 +444,7 @@ if(NOT BUILD_MOCK_RUNTIME)
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_rotary_embedding.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_gqa.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_paged_attention.bc
+        ${CMAKE_CURRENT_BINARY_DIR}/runtime_qwen_hybrid.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_cast.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_range.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_gather.bc
@@ -551,6 +557,7 @@ else()
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_op_profile.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_chrome_trace.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_output_allocator.bc
+        ${CMAKE_CURRENT_BINARY_DIR}/runtime_device_scratch.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_op_state.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_op_state_stubs.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_memory.bc
@@ -563,15 +570,27 @@ endif()
 # STEP 4: Link Bitcode Modules into Single runtime.bc
 # ============================================================================
 
+if(WIN32)
+    set(RUNTIME_BC_RESPONSE_FILE "${CMAKE_CURRENT_BINARY_DIR}/runtime-bc-inputs.rsp")
+    set(RUNTIME_BC_RESPONSE_CONTENT "")
+    foreach(MODULE IN LISTS RUNTIME_BC_MODULES)
+        string(APPEND RUNTIME_BC_RESPONSE_CONTENT "\"${MODULE}\"\n")
+    endforeach()
+    file(GENERATE OUTPUT "${RUNTIME_BC_RESPONSE_FILE}" CONTENT "${RUNTIME_BC_RESPONSE_CONTENT}")
+    set(RUNTIME_BC_LINK_INPUTS "@${RUNTIME_BC_RESPONSE_FILE}")
+else()
+    set(RUNTIME_BC_LINK_INPUTS ${RUNTIME_BC_MODULES})
+endif()
+
 add_custom_command(
     OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/runtime.bc
 
     # Combine all bitcode modules into single runtime.bc
     COMMAND ${LLVM_LINK_EXECUTABLE}
-            ${RUNTIME_BC_MODULES}
+            ${RUNTIME_BC_LINK_INPUTS}
             -o ${CMAKE_CURRENT_BINARY_DIR}/runtime.bc
 
-    DEPENDS ${RUNTIME_BC_MODULES}
+    DEPENDS ${RUNTIME_BC_MODULES} ${RUNTIME_BC_RESPONSE_FILE}
 
     COMMENT "Linking runtime modules into runtime.bc"
     VERBATIM

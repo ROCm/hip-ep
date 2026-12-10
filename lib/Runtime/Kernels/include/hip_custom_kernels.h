@@ -5,6 +5,8 @@
 #ifndef HIP_CUSTOM_KERNELS_H
 #define HIP_CUSTOM_KERNELS_H
 
+#include "hip/execution_status_abi.h"
+
 /*
  * Pure C interface for HIP custom kernels.
  *
@@ -89,6 +91,87 @@ HIP_KERNEL_API int hip_gqa_ring_attention(void *stream, const void *query,
                                           int past_length, int capacity,
                                           void *workspace,
                                           size_t workspace_bytes);
+HIP_KERNEL_API int hip_varlen_causal_conv_bounded(
+    void *stream, const void *input, const void *weight,
+    const int32_t *cumulative, const void *bias, const void *past,
+    void *output, void *present, int64_t tokens, int64_t batch,
+    int64_t channels, void *error_flag, int64_t input_dtype);
+HIP_KERNEL_API int hip_varlen_gated_delta_net(
+    void *stream, const void *query, const void *key, const void *value,
+    const int32_t *cumulative, const float *decay, const float *beta,
+    const float *past, const float *a_log, const float *dt_bias,
+    void *output, float *present, int64_t tokens, int64_t batch,
+    int64_t key_heads, int64_t value_heads, int64_t packed_qkv, float scale,
+    void *error_flag, int64_t input_dtype);
+HIP_KERNEL_API int hip_varlen_causal_conv_updates(
+    void *stream, const void *input, const void *weight,
+    const int32_t *cumulative, const void *bias, const void *past,
+    const int32_t *capture_count, void *output, void *present, void *updates,
+    int64_t tokens, int64_t batch, int64_t channels, int64_t capacity,
+    void *error_flag, int64_t input_dtype);
+HIP_KERNEL_API int hip_gated_delta_net_state_replay(
+    void *stream, const float *source, const float *capsule,
+    const float *destination, float *output,
+    const int64_t *metadata, int64_t source_count, int64_t capsule_count,
+    int64_t output_count, void *error_flag);
+HIP_KERNEL_API int hip_varlen_gated_delta_net_updates(
+    void *stream, const void *query, const void *key, const void *value,
+    const int32_t *cumulative, const float *decay, const float *beta,
+    const float *past, const float *a_log, const float *dt_bias,
+    const int32_t *capture_count, const int32_t *active,
+    void *output, float *present, float *updates, int64_t tokens, int64_t batch,
+    int64_t key_heads, int64_t value_heads, int64_t packed_qkv,
+    int64_t capacity, float scale,
+    void *error_flag, int64_t input_dtype);
+HIP_KERNEL_API int hip_hybrid_gated_rms_norm(
+    void *stream, const void *input, const void *weight, const void *gate,
+    void *output, int64_t rows, int64_t width, float epsilon, void *error_flag,
+    int64_t input_dtype);
+HIP_KERNEL_API int hip_packed_mrotary_embedding_fp32(
+    void *stream, const float *input, const int64_t *positions,
+    const float *cos_cache, const float *sin_cache, float *output,
+    int64_t tokens, int64_t cache_length, int64_t heads, void *error_flag);
+enum { HIP_PAGED_DECODE_SPLITS = 32, HIP_PAGED_DECODE_PARTIAL_WIDTH = 258 };
+HIP_KERNEL_API int hip_paged_attention_separate(
+    void *stream, const void *query, const void *key, const void *value,
+    void *key_cache, void *value_cache, const int32_t *cumulative,
+    const int32_t *past_lengths, const int32_t *table, void *output,
+    int64_t tokens, int64_t batch, int64_t table_columns, int64_t blocks,
+    int64_t page_size, int64_t heads, int64_t kv_heads, float scale,
+    void *error_flag, int64_t input_dtype, void *decode_scratch);
+
+HIP_KERNEL_API int hip_paged_int8_append(
+    void *stream, const float *key, const float *value, int8_t *key_cache,
+    int8_t *value_cache, const int32_t *cumulative, const int32_t *past,
+    const int32_t *table, const float *key_scale, const float *value_scale,
+    int tokens, int batch, int columns, int blocks, int page_size, int kv_heads,
+    int *error, int residual_bits);
+// Requires validated single-query, single-request, 24:4:H256 metadata and
+// heads*splits*258 scratch floats. Unsupported devices/alignment leave used=0
+// without submitting work; submitted execution failures must not fall back.
+HIP_KERNEL_API int hip_paged_int8_decode(
+    void *stream, const float *query, const int8_t *key, const int8_t *value,
+    const int32_t *cumulative, const int32_t *past, const int32_t *table,
+    const float *key_scale, const float *value_scale, float *partials,
+    float *output, int columns, int page_size, int splits, float scale,
+    const int *error, int residual, int *used);
+
+HIP_KERNEL_API int hip_paged_int8_pack_query(
+    void *stream, const float *query, float *packed, int queries, int heads,
+    int kv_heads, int *error);
+HIP_KERNEL_API int hip_paged_int8_pack_cache(
+    void *stream, const int8_t *key_cache, const int8_t *value_cache,
+    const int32_t *table, const float *key_scale, const float *value_scale,
+    float *key, float *value, int begin, int count, int page_size, int kv_heads,
+    int *error, int residual_bits);
+HIP_KERNEL_API int hip_paged_int8_softmax(
+    void *stream, float *scores, float *statistics, int queries, int keys,
+    int heads, int kv_heads, int query_position, int key_position, float scale,
+    int *error);
+HIP_KERNEL_API int hip_paged_int8_merge(
+    void *stream, const float *partial, float *accumulator,
+    const float *statistics, float *output, int queries, int heads,
+    int kv_heads, int first, int last, int *error);
 
 /* =========================================================================
  * Data Type Enum
@@ -1006,6 +1089,33 @@ HIP_KERNEL_API int hip_softplus(
  *
  * Returns: 0 on success, non-zero on error
  */
+HIP_KERNEL_API int hip_paged_attention_bf16(
+    void *stream, const void *query, void *key_cache, void *value_cache,
+    const int32_t *cumulative, const int32_t *past_lengths,
+    const int32_t *table, const void *cos_cache, const void *sin_cache,
+    const void *q_norm_weight, const void *k_norm_weight, void *query_scratch,
+    void *output, int tokens, int batch, int columns, int blocks, int page_size,
+    int heads, int kv_heads, int rotary_length, int window, float scale,
+    float epsilon, void *error_flag);
+
+HIP_KERNEL_API int hip_paged_attention_bf16_strided(
+    void *stream, const void *query, const void *key, const void *value,
+    void *key_cache, void *value_cache, const int32_t *cumulative,
+    const int32_t *past_lengths, const int32_t *table, const void *cos_cache,
+    const void *sin_cache, const void *q_norm_weight, const void *k_norm_weight,
+    void *query_scratch, void *output, int tokens, int batch, int columns,
+    int blocks, int page_size, int heads, int kv_heads, int query_stride,
+    int kv_stride, int rotary_length, int window, float scale, float epsilon,
+    void *error_flag);
+
+HIP_KERNEL_API int hip_paged_attention_fp16(
+    void *stream, const void *query, void *key_cache, void *value_cache,
+    const int32_t *cumulative_lengths, const int32_t *past_lengths,
+    const int32_t *block_table, const void *cos_cache, const void *sin_cache,
+    void *output, int64_t tokens, int64_t batch, int64_t table_columns,
+    int64_t num_blocks, int64_t block_size, int64_t num_heads,
+    int64_t kv_num_heads, int64_t rotary_length, float scale, void *error_flag);
+
 HIP_KERNEL_API int hip_rope_forward(
     void* stream,
     const void* input,
@@ -3105,11 +3215,29 @@ HIP_KERNEL_API void hip_matmul_nbits_convert_scale_fp32_to_fp16(
     void* stream, const void* scale_fp32, void* scale_fp16_out,
     int64_t n_elems);
 
+/* Raw symmetric INT4/block-32, FP32 activations/output/bias, FP16 or FP32
+ * scales. Fused small-M path without expanded-weight scratch. */
+HIP_KERNEL_API int hip_matmul_nbits_gemv_fp32(
+    void *stream, const float *activations, const void *weights,
+    const void *scales, const float *bias, float *output, int m, int n, int k,
+    int scale_element_size);
+HIP_KERNEL_API int hip_matmul_nbits_dequant_b_fp32(
+    void *stream, const void *weights, const void *scales, float *output,
+    int n, int k, int scale_element_size);
 /* Dequantize a full packed int4 weight matrix into row-major fp16 [N, K].
  * Used by the CDNA/wave64 prefill fast path (no WMMA): dequantize B once
  * (weights are constant) then run a hipBLASLt fp16 GEMM. scales_fp16 and
  * zeros_fp16 are fp16 [N, ceil(K/group_size)]; zeros_fp16 may be null (ONNX
  * 4-bit default zero-point 8). */
+/* Raw symmetric INT4/block-32, FP16/FP32/BF16 activations/output/bias.
+ * Dtypes are HIP_DTYPE_*; scales may be FP16, BF16 or FP32. */
+HIP_KERNEL_API int hip_matmul_nbits_gemv_typed(
+    void *stream, const void *activations, const void *weights,
+    const void *scales, const void *bias, void *output, int m, int n, int k,
+    int activation_dtype, int scale_dtype);
+HIP_KERNEL_API int hip_matmul_nbits_dequant_b_typed(
+    void *stream, const void *weights, const void *scales, void *output,
+    int n, int k, int output_dtype, int scale_dtype);
 HIP_KERNEL_API void hip_matmul_nbits_dequant_b_fp16(
     void* stream, const void* B_packed, const void* scales_fp16,
     const void* zeros_fp16, void* B_fp16_out, int N, int K, int group_size);

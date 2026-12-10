@@ -36,6 +36,7 @@ struct OpProfileState {
     double cpuMs;
     int64_t bytes;
     double cpuStartUs; // op start, absolute us on the shared trace axis
+    int startMarkerIndex;
   };
 
   // Low-distortion timing: a single fenceless marker event per op plus one
@@ -129,10 +130,12 @@ hipEvent_t op_profile_get_marker_event(OpProfileState *ps, int index) {
 
 void op_profile_add_pending(OpProfileState *ps, const std::string &name,
                             const std::string &shape, int markerIndex,
-                            double cpuMs, int64_t bytes, double cpuStartUs) {
+                            double cpuMs, int64_t bytes, double cpuStartUs,
+                            int startMarkerIndex) {
   if (!ps)
     return;
-  ps->pending.push_back({name, shape, markerIndex, cpuMs, bytes, cpuStartUs});
+  ps->pending.push_back(
+      {name, shape, markerIndex, cpuMs, bytes, cpuStartUs, startMarkerIndex});
 }
 
 void op_profile_add_io_spans(OpProfileState *ps, double h2dMs, int64_t h2dBytes,
@@ -182,12 +185,16 @@ void op_profile_resolve_and_print(OpProfileState *ps) {
   if (!ps)
     return;
 
-  // Timeline mode: each op's GPU time is the gap between its marker and the
-  // previous marker (or the epoch for the first op) on the in-order stream.
-  // pending is in enqueue order, so cumulative-from-epoch differencing yields
-  // per-op durations without any per-op start event.
+  // Timeline mode: each op's GPU time is its end marker minus
+  // max(its start marker, previous op's end marker) on the in-order stream.
+  // The gap between the previous end and this op's start (uninstrumented
+  // kernels or idle stream) is accumulated under "[unattributed]" instead of
+  // being charged to the op. Nested scopes resolve inner-first, so taking the
+  // max keeps the outer scope's time exclusive.
   const bool traceOn = hipdnn_ep_trace_enabled();
   double tlPrevMs = 0.0;
+  double gapMs = 0.0;
+  int64_t gapCount = 0;
   for (auto &ev : ps->pending) {
     float gpuMs = 0.0f;
     double gpuStartMs = -1.0; // epoch-relative start (for trace placement)
@@ -197,11 +204,24 @@ void op_profile_resolve_and_print(OpProfileState *ps) {
                                              ps->markerPool[ev.markerIndex]);
       if (elErr != hipSuccess)
         cumMs = (float)tlPrevMs;
-      gpuMs = (float)(cumMs - tlPrevMs);
+      double startMs = tlPrevMs;
+      if (ev.startMarkerIndex >= 0) {
+        float s = 0.0f;
+        if (hipEventElapsedTime(&s, ps->epoch,
+                                ps->markerPool[ev.startMarkerIndex]) ==
+                hipSuccess &&
+            s > tlPrevMs) {
+          gapMs += s - tlPrevMs;
+          gapCount++;
+          startMs = s;
+        }
+      }
+      gpuMs = (float)(cumMs - startMs);
       if (gpuMs < 0.0f)
-        gpuMs = 0.0f;        // guard against event resolution jitter
-      gpuStartMs = tlPrevMs; // op ran from prev marker to this one
-      tlPrevMs = cumMs;
+        gpuMs = 0.0f; // guard against event resolution jitter
+      gpuStartMs = startMs;
+      if (cumMs > tlPrevMs)
+        tlPrevMs = cumMs;
     }
     if (traceOn) {
       // Absolute timestamps on the shared axis. GPU start = inference's GPU
@@ -229,6 +249,18 @@ void op_profile_resolve_and_print(OpProfileState *ps) {
     op.totalCount++;
   }
   ps->pending.clear();
+  if (gapCount > 0) {
+    auto &op = ps->profile["[unattributed]"];
+    if (op.name.empty())
+      op.name = "[unattributed]";
+    op.hasGpu = true;
+    auto &sh = op.shapes["gaps"];
+    sh.shape = "gaps";
+    sh.gpuMs += gapMs;
+    sh.count += gapCount;
+    op.totalGpuMs += gapMs;
+    op.totalCount += gapCount;
+  }
 
   // The trace file is written once, in op_profile_destroy (ChromeTrace::write
   // rewrites the whole file, so a per-inference write would be O(N^2); the JSON

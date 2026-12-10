@@ -17,6 +17,8 @@ namespace {
 //                       starts_num_elements, axes_num_elements,
 //                       steps_num_elements, data_type, index_type)
 //
+// Constant bounds on dynamic axes still need runtime clamping. Materialize
+// those bounds on the host instead of reading immutable GPU tensors back.
 // With `static_starts`/`static_steps` the call is instead
 //   wrap_slice_static(state, data_ptr, out_ptr, data_shape_ptr,
 //                     output_shape_ptr, starts_ptr, steps_ptr, rank,
@@ -166,6 +168,52 @@ struct SliceOpLowering : public ConvertOpToLLVMPattern<SliceOp> {
     Value outRank = createI64Const(outputType.getRank());
     Value dataTypeVal = createI64Const(hipDtype);
     Value indexTypeVal = createI64Const(indexType);
+    auto constantStarts =
+        op->getAttrOfType<DenseI64ArrayAttr>("hipdnn.constant_starts");
+    auto constantEnds =
+        op->getAttrOfType<DenseI64ArrayAttr>("hipdnn.constant_ends");
+    auto constantAxes =
+        op->getAttrOfType<DenseI64ArrayAttr>("hipdnn.constant_axes");
+    auto constantSteps =
+        op->getAttrOfType<DenseI64ArrayAttr>("hipdnn.constant_steps");
+    bool hostIndices =
+        constantStarts && constantEnds && constantAxes && constantSteps;
+    if ((constantStarts || constantEnds || constantAxes || constantSteps) &&
+        !hostIndices)
+      return rewriter.notifyMatchFailure(op,
+                                         "incomplete constant Slice bounds");
+    if (hostIndices) {
+      indexTypeVal = createI64Const(getHipdnnDataType(rewriter.getI64Type()));
+      auto count = constantStarts.size();
+      if (!count || constantEnds.size() != count ||
+          (op.getAxes() ? constantAxes.size() != count
+                        : !constantAxes.empty()) ||
+          (op.getSteps() ? constantSteps.size() != count
+                         : !constantSteps.empty()))
+        return rewriter.notifyMatchFailure(
+            op, "inconsistent constant Slice bounds");
+      auto emitIndices = [&](DenseI64ArrayAttr values) -> Value {
+        if (values.empty())
+          return LLVM::ZeroOp::create(rewriter, loc, ptrType);
+        auto arrayType = LLVM::LLVMArrayType::get(i64Type, values.size());
+        Value array =
+            LLVM::AllocaOp::create(rewriter, loc, ptrType, arrayType, one, 8);
+        for (auto [index, value] : llvm::enumerate(values.asArrayRef())) {
+          Value offset = createI64Const(index);
+          Value pointer = LLVM::GEPOp::create(rewriter, loc, ptrType, i64Type,
+                                              array, offset);
+          LLVM::StoreOp::create(rewriter, loc, createI64Const(value), pointer);
+        }
+        return array;
+      };
+      startsPtr = emitIndices(constantStarts);
+      endsPtr = emitIndices(constantEnds);
+      axesPtr = emitIndices(constantAxes);
+      stepsPtr = emitIndices(constantSteps);
+      startsNum = createI64Const(count);
+      axesNum = createI64Const(constantAxes.size());
+      stepsNum = createI64Const(constantSteps.size());
+    }
 
     SmallVector<Type, 17> paramTypes = {
         ptrType, ptrType, ptrType, ptrType, // state, data, starts, ends
@@ -177,7 +225,8 @@ struct SliceOpLowering : public ConvertOpToLLVMPattern<SliceOp> {
         i64Type, i64Type};                  // data_type, index_type
 
     FailureOr<LLVM::LLVMFuncOp> funcOp = LLVM::lookupOrCreateFn(
-        rewriter, module, kWrapSlice, paramTypes, i32Type);
+        rewriter, module, hostIndices ? kWrapSliceHost : kWrapSlice, paramTypes,
+        i32Type);
     if (failed(funcOp))
       return failure();
 
