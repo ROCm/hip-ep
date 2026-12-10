@@ -542,6 +542,24 @@ int wrap_rocmlir(RuntimeState *state, const char *kernel_binary,
   return 0;
 }
 
+// Code-object dispatch (hip.winograd_conv). The mock has no GPU to load the
+// embedded code object on, so it only reports the launch.
+int wrap_launch_code_object(RuntimeState *state, const void *code_object,
+                            const char *func_name, int64_t block_size,
+                            int64_t grid_size, void *kernargs, size_t size) {
+  (void)code_object;
+  (void)kernargs;
+  if (!state) {
+    fprintf(stderr, "Invalid state in wrap_launch_code_object\n");
+    return -1;
+  }
+  MOCK_PRINT("[MOCK] wrap_launch_code_object(func=%s, block_size=%lld, "
+             "grid_size=%lld, kernargs_size=%zu)\n",
+             func_name ? func_name : "(null)", (long long)block_size,
+             (long long)grid_size, size);
+  return 0;
+}
+
 int wrap_group_query_attention_host_length(
     RuntimeState *state, int op_state_slot,
     // Inputs 1-7 (core GQA)

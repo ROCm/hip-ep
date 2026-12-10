@@ -933,6 +933,16 @@ int wrap_rocmlir(RuntimeState *state, const char *kernel_binary,
 int wrap_rocmlir_prefill(RuntimeState *state, void *buffer, int64_t count,
                          int64_t element_bytes, uint64_t pattern);
 
+// Pre-compiled code-object dispatch (hip.winograd_conv). Launches `func_name`
+// from the ELF code object `code_object`, which the generated IR embeds as a
+// module-level constant, over a 1-D grid of `grid_size` blocks of
+// `block_size` threads. `kernargs` is the kernel's packed argument buffer of
+// `size` bytes, laid out by the compiler (immediates and operand pointers).
+// A failure also sets the device error flag.
+int wrap_launch_code_object(RuntimeState *state, const void *code_object,
+                            const char *func_name, int64_t block_size,
+                            int64_t grid_size, void *kernargs, size_t size);
+
 // GroupQueryAttention operation wrapper (Full MS spec)
 // Called by generated IR for onnx.Custom(GroupQueryAttention) lowering
 // GQA runtime wrapper following the complete Microsoft ONNX Runtime
