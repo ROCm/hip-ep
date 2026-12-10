@@ -1,0 +1,85 @@
+##
+## Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+## Licensed under the MIT License.
+##
+name: Build Linux LLVM distribution
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    env:
+      SCCACHE_CACHE_SIZE: 1G
+      SCCACHE_DIR: ${{ github.workspace }}/.sccache-llvm
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+      - name: Read LLVM pin and recipe
+        id: key
+        shell: bash
+        run: |
+          set -euo pipefail
+          sha=$(awk -F';' '$1=="llvm_project" && $2=="https://github.com/ROCm/llvm-project.git" {print $3}' cmake/deps.txt)
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "package=linux-ubuntu24-x64-llvm-x86-amdgpu-$sha-$(git hash-object .github/llvm/build.sh)" >> "$GITHUB_OUTPUT"
+          echo "date=$(date -u +%Y%m%d)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore LLVM package
+        id: package
+        uses: actions/cache/restore@9255dc7a253b0ccc959486e2bca901246202afeb
+        with:
+          key: ${{ steps.key.outputs.package }}
+          path: ${{ runner.temp }}/llvm.tar.zst
+
+      - name: Restore LLVM compiler objects
+        if: steps.package.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@9255dc7a253b0ccc959486e2bca901246202afeb
+        with:
+          path: ${{ env.SCCACHE_DIR }}
+          key: sccache-llvm-linux-x86-amdgpu-v2-${{ steps.key.outputs.date }}
+          restore-keys: sccache-llvm-linux-x86-amdgpu-v2-
+
+      - name: Set up LLVM compiler cache
+        if: steps.package.outputs.cache-hit != 'true'
+        uses: mozilla-actions/sccache-action@v0.0.9
+      - name: Free disk space
+        if: steps.package.outputs.cache-hit != 'true'
+        uses: jlumbroso/free-disk-space@54081f138730dfa15788a46383842cd2f914a1be
+        with:
+          tool-cache: false
+          docker-images: true
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: false
+          swap-storage: false
+      - name: Build and pack LLVM
+        if: steps.package.outputs.cache-hit != 'true'
+        run: bash .github/llvm/build.sh "${{ steps.key.outputs.sha }}" x86-amdgpu
+      - name: Save LLVM package
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.package.outputs.cache-hit != 'true'
+        uses: actions/cache/save@9255dc7a253b0ccc959486e2bca901246202afeb
+        with:
+          key: ${{ steps.key.outputs.package }}
+          path: ${{ runner.temp }}/llvm.tar.zst
+
+      - name: Save LLVM compiler objects
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.package.outputs.cache-hit != 'true'
+        uses: actions/cache/save@9255dc7a253b0ccc959486e2bca901246202afeb
+        with:
+          path: ${{ env.SCCACHE_DIR }}
+          key: sccache-llvm-linux-x86-amdgpu-v2-${{ steps.key.outputs.date }}
+
+      - name: Publish LLVM distribution
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-llvm-install
+          path: ${{ runner.temp }}/llvm.tar.zst
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
