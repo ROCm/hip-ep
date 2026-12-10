@@ -8,8 +8,8 @@
 // which override the defaults (rocMLIR off; LUT + quick). Also checks the
 // autotune space and LUT decision derived from the resolved settings.
 
-#include "hip/Compiler/RocMlirArtifactTarget.h"
-#include "hip/Compiler/RocMlirAutotune.h"
+#include "hip/Compiler/RocMlir/RocMlirArtifactTarget.h"
+#include "hip/Compiler/RocMlir/RocMlirAutotune.h"
 #include "llvm/Support/raw_ostream.h"
 #include <cstdlib>
 #include <optional>
