@@ -7,15 +7,16 @@ name: Windows GPU Test
 # Runs the perf / smoke / OGA suites (job test, on StrixHalo), the VLM
 # benchmark (job vlm_benchmark, in parallel with test on its own runner) and
 # the GenAI accuracy suite (job genai_accuracy, on the runners in its matrix,
-# currently Strix and StrixHalo) on the self-hosted AMD GPU boxes against the
+# currently Strix and GptHalo) on the self-hosted AMD GPU boxes against the
 # gpu-test-package and hip-python-package artifacts of the same run.
 # perf_summary then combines the OGA and VLM results into one TTFT / TPS
 # vs main report and gates on it.
 #
 # docs_only still runs the test job, on a hosted runner, and skips the suites;
 # vlm_benchmark, perf_summary and genai_accuracy are skipped.
-# The required check is gpu_test / test. A skipped caller never reports
-# that inner name, so a documentation diff has to record success here.
+# The required checks are gpu_test / test and gpu_test / genai_accuracy_gate.
+# A skipped caller never reports these inner names, so a documentation diff
+# has to record success here.
 on:
   workflow_call:
     inputs:
@@ -1306,12 +1307,12 @@ jobs:
               gpt-oss-20b-webgpu-int4-rtn-block-32
               Llama-3.1-8B-awq-g128-int4-asym-fp16-onnx-dml
               gemma-4-E4B-it-fp16-int4-kquant-prune-logits
-          # The large models run on StrixHalo: Qwen3.8-Flash-Next's text
+          # The large models run on GptHalo: Qwen3.8-Flash-Next's text
           # weights (~66 GiB, one allocation) do not fit on Strix, and
           # Qwen3.8-27B fails there with a GPU fault (hip error 719) while
           # loading its weights.
-          - runner: StrixHalo
-            artifact_name: genai-accuracy-results-strixhalo
+          - runner: GptHalo
+            artifact_name: genai-accuracy-results-gpthalo
             models: >-
               Qwen3.8-Flash-Next
               Qwen3.8-27B-fp16-ve-fp16-int4-k_quant-gs128-text-dml-onnx
@@ -1525,3 +1526,31 @@ jobs:
               exit 1
             }
           }
+
+  # Single required check for the GenAI accuracy matrix: gpu_test /
+  # genai_accuracy_gate. The matrix job names embed the model list, so
+  # requiring them directly would break whenever the models change. This
+  # job fails unless every matrix leg succeeded. On a docs_only run the
+  # matrix is skipped and the gate records success.
+  genai_accuracy_gate:
+    needs: genai_accuracy
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Check GenAI accuracy results
+        env:
+          DOCS_ONLY: ${{ inputs.docs_only }}
+          RESULT: ${{ needs.genai_accuracy.result }}
+        run: |
+          if [ "$DOCS_ONLY" = "true" ]; then
+            echo "Documentation-only change: GenAI accuracy skipped."
+            exit 0
+          fi
+          if [ "$RESULT" = "success" ]; then
+            echo "All GenAI accuracy runners passed."
+            exit 0
+          fi
+          echo "::error title=GenAI accuracy gate::genai_accuracy result is '$RESULT'. Open the failed genai_accuracy job in this run for the regression report or error."
+          exit 1
