@@ -8,7 +8,7 @@
 // `PoolOp::getCanonicalizationPatterns`: an average hip.pool whose one window
 // covers the whole input becomes hip.reduce_mean over the spatial dims, and a
 // max pool of a max pool becomes one max pool (the cases at the end). See
-// lib/Dialect/IR/HipPoolCanonicalize.cpp.
+// lib/Dialect/Hip/IR/HipPoolCanonicalize.cpp.
 //
 // A global average pool (squeeze-and-excitation, a classifier head) is often
 // spelled as a pool with kernel = input extent, or with a larger kernel and
