@@ -41,7 +41,7 @@ env:
   # key. Remove a PR once it lands in the pinned OGA release.
   OGA_PR_PATCHES: "2875"
   ACTIONS_ALLOW_USE_UNSECURE_NODE_VERSION: "true"
-  AMDGPU_EP_REF: "f3dccce2a142567da050da1032617fb39db4086a"
+  AMDGPU_EP_REF: "a1be1f9ac009d00ace5241294ab09b66fbc376f2"
   # Space-separated onnxruntime/onnxruntime-ep-amdgpu PR numbers applied on top
   # of AMDGPU_EP_REF.
   AMDGPU_PR_PATCHES: ""
@@ -483,15 +483,13 @@ jobs:
           cp "$WHEEL" "$ARTIFACTS/"
           echo "Cached $(basename "$WHEEL")"
 
-          for f in "$INSTALL"/*; do
-            [ -f "$f" ] || continue
-            case "$(basename "$f")" in
-              amd_comgr*|amdhip64*|hiprtc*|DirectML.dll) continue ;;
-            esac
-            cp "$f" "$ARTIFACTS/bin/"
+          # The umbrella loads each backend independently and CI only runs
+          # profile=hip, so the DirectX and MIGraphX backends and their
+          # DirectML, D3D12Core, amdmlss and MIGraphX dependencies are not
+          # shipped. The HIP runtime DLLs come from TheRock at staging time.
+          for f in amdgpu-ep.dll hip-backend.dll; do
+            cp "$INSTALL/$f" "$ARTIFACTS/bin/"
           done
-          test -f "$ARTIFACTS/bin/amdgpu-ep.dll"
-          test -f "$ARTIFACTS/bin/hip-backend.dll"
           echo "Cached $(ls -1 "$ARTIFACTS/bin" | wc -l) files into bin/"
 
       - name: Save amdgpu-artifacts
