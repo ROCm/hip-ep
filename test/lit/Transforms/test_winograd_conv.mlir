@@ -20,6 +20,11 @@
 // 10. computed_filter - a filter that is not a constant is not eligible
 // 11. nested_region - a conv inside scf.if is not eligible (its input could
 //     not be pooled for the kernel's guard bytes)
+// 12. odd_channels  - an odd input channel count stays a hip.conv (accuracy)
+// 13. warp_coords   - the conv that makes a grid_sample grid stays on rocMLIR;
+//     the conv after the warp still runs as Winograd
+// 14. gather_coords - the conv whose result becomes gather indices stays on
+//     rocMLIR
 // ============================================================================
 
 // RUN: hip-mlir-opt %s --split-input-file --hip-winograd-conv | FileCheck %s
@@ -239,4 +244,61 @@ func.func @nested_region(%ctx: !hip.context, %cond: i1,
     scf.yield %x : tensor<1x48x32x32xf16>
   }
   return %r : tensor<1x48x32x32xf16>
+}
+
+// -----
+
+// CHECK-LABEL: func.func @warp_coords
+// CHECK: %[[FLOW:.*]] = hip.conv
+// CHECK: hip.transpose(%{{.*}}) ins(%[[FLOW]]
+// CHECK: %[[WARPED:.*]] = hip.grid_sample
+// CHECK: hip.winograd_conv(%{{.*}}) ins(%[[WARPED]]
+func.func @warp_coords(%ctx: !hip.context, %feat: tensor<1x32x64x64xf16>,
+                       %img: tensor<1x32x64x64xf16>)
+    -> tensor<1x32x64x64xf16> {
+  %wf = hip.constant {value = dense<0.5> : tensor<2x32x3x3xf16>} : tensor<2x32x3x3xf16>
+  %i0 = tensor.empty() : tensor<1x2x64x64xf16>
+  %flow = hip.conv(%ctx) ins(%feat, %wf : tensor<1x32x64x64xf16>,
+      tensor<2x32x3x3xf16>) outs(%i0 : tensor<1x2x64x64xf16>)
+      {kernel_shape = [3, 3], strides = [1, 1], pads = [1, 1, 1, 1],
+       dilations = [1, 1], group = 1 : i64} : tensor<1x2x64x64xf16>
+  %i1 = tensor.empty() : tensor<1x64x64x2xf16>
+  %grid = hip.transpose(%ctx) ins(%flow : tensor<1x2x64x64xf16>)
+      outs(%i1 : tensor<1x64x64x2xf16>) {perm = [0, 2, 3, 1]} : tensor<1x64x64x2xf16>
+  %i2 = tensor.empty() : tensor<1x32x64x64xf16>
+  %warped = hip.grid_sample(%ctx) ins(%img, %grid : tensor<1x32x64x64xf16>,
+      tensor<1x64x64x2xf16>) outs(%i2 : tensor<1x32x64x64xf16>)
+      {mode = 1, padding_mode = 0, align_corners = 0} : tensor<1x32x64x64xf16>
+  %wg = hip.constant {value = dense<0.5> : tensor<32x32x3x3xf16>} : tensor<32x32x3x3xf16>
+  %i3 = tensor.empty() : tensor<1x32x64x64xf16>
+  %y = hip.conv(%ctx) ins(%warped, %wg : tensor<1x32x64x64xf16>,
+      tensor<32x32x3x3xf16>) outs(%i3 : tensor<1x32x64x64xf16>)
+      {kernel_shape = [3, 3], strides = [1, 1], pads = [1, 1, 1, 1],
+       dilations = [1, 1], group = 1 : i64} : tensor<1x32x64x64xf16>
+  return %y : tensor<1x32x64x64xf16>
+}
+
+// -----
+
+// CHECK-LABEL: func.func @gather_coords
+// CHECK-NOT: hip.winograd_conv
+// CHECK: %[[FLOW:.*]] = hip.conv
+// CHECK: hip.cast(%{{.*}}) ins(%[[FLOW]]
+// CHECK: hip.gather
+func.func @gather_coords(%ctx: !hip.context, %feat: tensor<1x32x64x64xf16>,
+                         %img: tensor<4096xf16>)
+    -> tensor<1x2x64x64xf16> {
+  %wf = hip.constant {value = dense<0.5> : tensor<2x32x3x3xf16>} : tensor<2x32x3x3xf16>
+  %i0 = tensor.empty() : tensor<1x2x64x64xf16>
+  %flow = hip.conv(%ctx) ins(%feat, %wf : tensor<1x32x64x64xf16>,
+      tensor<2x32x3x3xf16>) outs(%i0 : tensor<1x2x64x64xf16>)
+      {kernel_shape = [3, 3], strides = [1, 1], pads = [1, 1, 1, 1],
+       dilations = [1, 1], group = 1 : i64} : tensor<1x2x64x64xf16>
+  %i1 = tensor.empty() : tensor<1x2x64x64xi64>
+  %idx = hip.cast(%ctx) ins(%flow : tensor<1x2x64x64xf16>)
+      outs(%i1 : tensor<1x2x64x64xi64>) {to = 7 : i64} : tensor<1x2x64x64xi64>
+  %i2 = tensor.empty() : tensor<1x2x64x64xf16>
+  %g = hip.gather(%ctx) ins(%img, %idx : tensor<4096xf16>, tensor<1x2x64x64xi64>)
+      outs(%i2 : tensor<1x2x64x64xf16>) {axis = 0 : i64} : tensor<1x2x64x64xf16>
+  return %g : tensor<1x2x64x64xf16>
 }

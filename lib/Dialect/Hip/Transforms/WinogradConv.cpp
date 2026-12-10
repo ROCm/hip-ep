@@ -5,7 +5,8 @@
 //===- WinogradConv.cpp - fp16 3x3 convs as Winograd F(2x2, 3x3) ----------===//
 //
 // Rewrites an eligible fp16 3x3 conv, and the activation that follows it, into
-// one hip.winograd_conv. The compiler later builds a kernel for each one.
+// one hip.winograd_conv. The compiler later picks a compiled kernel instance
+// for each one (assignWinogradConfigs).
 //
 // Before:
 //   %c = hip.conv(%ctx) ins(%x, %w, %b : tensor<1x64x72x84xf16>,
@@ -25,6 +26,7 @@
 #include "hip/Dialect/Hip/Transforms/Passes.h"
 #include "hip/artifact_abi.h"
 
+#include <llvm/ADT/SmallPtrSet.h>
 #include <mlir/Dialect/Func/IR/FuncOps.h>
 #include <mlir/Dialect/Tensor/IR/Tensor.h>
 #include <mlir/IR/PatternMatch.h>
@@ -81,6 +83,52 @@ bool isAbsorbedView(Value input) {
                     tensor::ExpandShapeOp, tensor::CollapseShapeOp>(def);
 }
 
+// The convs whose results reach the sampling coordinates of a warp: the grid
+// of a hip.grid_sample, or the indices of a gather (a bilinear warp written
+// with Floor and Gather). A warp turns a small flow error into a large image
+// error: on dtd-v4-fgnet 4x, Winograd on the flow network alone took the
+// model's rel_l2 against the CPU EP from 6.8e-3 to 1.74e-2. So these convs,
+// and every conv upstream of them, stay on the exact rocMLIR path. The walk
+// stops at constants and at hip.size, whose result does not depend on the
+// values of its input.
+llvm::SmallPtrSet<Operation *, 16> findWarpCoordinateConvs(func::FuncOp func) {
+  SmallVector<Value> worklist;
+  func.walk([&](Operation *op) {
+    if (auto sample = dyn_cast<GridSampleOp>(op))
+      worklist.push_back(sample.getGrid());
+    else if (auto gather = dyn_cast<GatherOp>(op))
+      worklist.push_back(gather.getIndices());
+    else if (auto gather = dyn_cast<GatherElementsOp>(op))
+      worklist.push_back(gather.getIndices());
+    else if (auto gather = dyn_cast<GatherNDOp>(op))
+      worklist.push_back(gather.getIndices());
+  });
+  llvm::SmallPtrSet<Operation *, 16> convs;
+  // LLVM caps SmallPtrSet's inline size at 32.
+  llvm::SmallPtrSet<Operation *, 32> visited;
+  while (!worklist.empty()) {
+    Operation *def = worklist.pop_back_val().getDefiningOp();
+    if (!def || isa<ConstantOp, SizeOp>(def) || !visited.insert(def).second)
+      continue;
+    if (isa<ConvOp>(def))
+      convs.insert(def);
+    for (Value operand : def->getOperands())
+      if (isa<RankedTensorType>(operand.getType()))
+        worklist.push_back(operand);
+  }
+  return convs;
+}
+
+// The performance decision for an eligible [n, c, h, w] -> [n, k, h, w] conv.
+// Today this is the shape rule (isProfitable) on every arch. A per-arch table
+// of measured in-model verdicts can narrow it here later (see "Eligibility and
+// gate" in docs/design/winograd-conv.md); the accuracy gates stay in
+// isEligible and the warp-coordinate check, so a table cannot reopen them.
+bool admitsShape(int64_t n, int64_t c, int64_t k, int64_t h, int64_t w) {
+  (void)n;
+  return isProfitable(c, k, h, w);
+}
+
 bool isEligible(ConvOp conv) {
   auto input = dyn_cast<RankedTensorType>(conv.getInput().getType());
   auto weights = dyn_cast<RankedTensorType>(conv.getWeights().getType());
@@ -127,7 +175,7 @@ bool isEligible(ConvOp conv) {
   // every even C measured (50 and 52 included), on gfx1150 and gfx1151.
   if (x[1] % 2 != 0)
     return false;
-  return isProfitable(x[1], w[0], x[2], x[3]);
+  return admitsShape(x[0], x[1], w[0], x[2], x[3]);
 }
 
 // True for a constant whose every element is 0.
@@ -174,9 +222,11 @@ Epilogue findEpilogue(ConvOp conv) {
 
 struct WinogradConvPass : public impl::WinogradConvPassBase<WinogradConvPass> {
   void runOnOperation() override {
+    llvm::SmallPtrSet<Operation *, 16> warpConvs =
+        findWarpCoordinateConvs(getOperation());
     SmallVector<ConvOp> convs;
     getOperation().walk([&](ConvOp op) {
-      if (isEligible(op))
+      if (!warpConvs.contains(op) && isEligible(op))
         convs.push_back(op);
     });
     IRRewriter rewriter(&getContext());

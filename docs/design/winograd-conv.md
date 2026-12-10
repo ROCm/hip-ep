@@ -109,11 +109,32 @@ group 1, in the function's entry block. It is left to rocMLIR when its input
 is an upsample, transpose, reshape or slice, which the rocMLIR conv reads as a
 view.
 
-The gate is MIGraphX's NCHW fp16 heuristic (`winograd_f23_profitable`), minus
-the band where hip-ep's tuned rocMLIR conv is faster: both channel counts at
-least 511 with a spatial side of at most 32. That band came from timing the
-Winograd kernel against hip-ep's tuned rocMLIR convs on the conv shapes of a
-set of fp16 image models.
+Two accuracy gates keep convs on rocMLIR whatever their shape:
+
+- An odd input channel count. Per-conv rel_l2 against an fp32 direct-conv
+  reference reads 3-15x the fp16 rounding floor for C = 49, 51, 403, 635, 659,
+  727 and 1091, against 2.6-2.8x for every even C measured (50 and 52
+  included), on gfx1150 and gfx1151. The epilogue precision does not change
+  this; it is the template's fp16 transforms.
+- A conv whose result reaches the sampling coordinates of a warp: the grid of
+  a `hip.grid_sample`, or the indices of a `hip.gather`,
+  `hip.gather_elements` or `hip.gather_nd` (a bilinear warp written with
+  Floor and Gather), and every conv upstream of those. A warp turns a small
+  flow error into a large image error: on dtd-v4-fgnet 4x, Winograd on the
+  flow network alone took the model's rel_l2 against the CPU EP from 6.8e-3 to
+  1.74e-2.
+
+The performance gate is MIGraphX's NCHW fp16 heuristic
+(`winograd_f23_profitable`), minus the band where hip-ep's tuned rocMLIR conv
+is faster: both channel counts at least 511 with a spatial side of at most 32.
+That band came from timing the Winograd kernel against hip-ep's tuned rocMLIR
+convs on the conv shapes of a set of fp16 image models. It is one function,
+`admitsShape` in `WinogradConv.cpp`, so a per-arch table of measured in-model
+yes/no verdicts per conv shape can later narrow it (and switch Winograd on by
+default for an arch that has one) without touching the accuracy gates. Such
+verdicts depend on what Winograd displaces in each model (fusions,
+channels-last chains of the surrounding rocMLIR kernels), so they have to be
+measured on the build that ships them.
 
 ## Configuration
 
