@@ -8,7 +8,7 @@
 sin = Cos, Sin(Concat(freqs, freqs)), as a Llama-style export writes it.
 
 The canonicalization of hip.add recognizes it as one hip.rope
-(lib/Dialect/IR/HipAddCanonicalize.cpp). The models here compute freqs from
+(lib/Dialect/Hip/IR/HipAddCanonicalize.cpp). The models here compute freqs from
 position_ids as the export does, for q in [batch, heads, seq, head_dim], in
 [batch, seq, heads, head_dim] and with one head, and with tables of lower rank
 than q; cos and sin given as inputs
