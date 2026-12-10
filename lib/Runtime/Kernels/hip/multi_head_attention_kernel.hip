@@ -46,6 +46,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <type_traits>
 
 #include "hip_arch_compat.h"
 #include "hip_custom_kernels.h"
@@ -194,8 +195,11 @@ mha_flash_prefill_kernel(
           valid ? mha_load_frag(&Q[q_row], tk, k_off, d) : half16_t{};
   }
 
-  // ---- running softmax state; O carried compactly as fp16 ----
-  float8_t O_h[MT][D_TILES] = {};
+  // Keep unmasked prefill's compact output state. The masked kernel keeps
+  // its unnormalized output in fp32 to avoid overflow before the divide.
+  using OutputScalar = std::conditional_t<MASKED, float, _Float16>;
+  using OutputVector = std::conditional_t<MASKED, float8_t, half8_t>;
+  OutputVector O_h[MT][D_TILES] = {};
   float m_reg[MT][8];
   float l_reg[MT][8];
 #pragma unroll
@@ -362,7 +366,7 @@ mha_flash_prefill_kernel(
 #pragma unroll
         for (int e = 0; e < 8; ++e)
           O_h[mt][tj][e] =
-              O_h[mt][tj][e] * corr_e[e];
+              static_cast<OutputScalar>((float)O_h[mt][tj][e] * corr_e[e]);
     }
     __syncthreads();  // P_lds produced; V_lds staged -> both read below
 
@@ -393,7 +397,7 @@ mha_flash_prefill_kernel(
       for (int mt = 0; mt < MT; ++mt)
 #pragma unroll
         for (int e = 0; e < 8; ++e)
-          O_h[mt][tj][e] = Of[mt][e];
+          O_h[mt][tj][e] = static_cast<OutputScalar>(Of[mt][e]);
     }
     }  // !skip_tile
 
