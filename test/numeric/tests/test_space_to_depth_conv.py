@@ -8,7 +8,7 @@
 hip-fold-space-to-depth-into-conv turns Conv(k, s, p) of a block-r
 space-to-depth of x into a Conv of x with kernel r*k, stride r*s and pads
 r*p, the filter taps moved to the phase that each input channel reads
-(lib/Dialect/Transforms/FoldSpaceToDepthIntoConv.cpp). The cases are a
+(lib/Dialect/Hip/Transforms/FoldSpaceToDepthIntoConv.cpp). The cases are a
 YOLOv5 Focus layer (four strided Slices and a Concat), an ONNX SpaceToDepth,
 the phases in another order, and a block of 4.
 
