@@ -7,7 +7,7 @@
 
 Each output element then reduces one input element, and the canonicalizer
 replaces the reduction by its input, or by a collapse of it without keepdims
-(lib/Dialect/IR/HipReduceCanonicalize.cpp), so no kernel runs for it. The
+(lib/Dialect/Hip/IR/HipReduceCanonicalize.cpp), so no kernel runs for it. The
 reduction sits between two ops that compute, so each model has an output that
 only the forwarded value can produce.
 

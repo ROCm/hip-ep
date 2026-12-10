@@ -4,7 +4,7 @@
 // RUN: hip-mlir-opt --canonicalize --one-shot-bufferize="bufferize-function-boundaries function-boundary-type-conversion=identity-layout-map" --hip-promote-strided-operands --hip-use-output-allocator --split-input-file %s | FileCheck %s
 
 // What this file tests: the fold of a reduction over single elements
-// (lib/Dialect/IR/HipReduceCanonicalize.cpp) through the buffer passes that
+// (lib/Dialect/Hip/IR/HipReduceCanonicalize.cpp) through the buffer passes that
 // follow it in buildOnnxToHipPipelineTail.
 //
 // The fold hands the consumer the reduction's input or a collapse of it, which

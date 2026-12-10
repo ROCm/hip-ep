@@ -8,7 +8,7 @@
 
 // A reduction whose reduced axes all have extent 1 reduces single elements,
 // and is replaced by its input or by a collapse of it
-// (lib/Dialect/IR/HipReduceCanonicalize.cpp). Each KEEP case below differs
+// (lib/Dialect/Hip/IR/HipReduceCanonicalize.cpp). Each KEEP case below differs
 // from a folded one in the single fact that makes the op compute, or that
 // leaves the fold unproven.
 

@@ -5,7 +5,7 @@
 
 // An ONNX reduction over axes of extent 1 lowers to a HIP reduction that the
 // canonicalizer replaces by its input or by a collapse of it
-// (lib/Dialect/IR/HipReduceCanonicalize.cpp).
+// (lib/Dialect/Hip/IR/HipReduceCanonicalize.cpp).
 
 module {
   func.func @main_graph(%arg0: tensor<4xf32>) -> tensor<4xf32> {

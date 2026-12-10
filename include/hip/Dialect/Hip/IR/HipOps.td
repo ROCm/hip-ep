@@ -4250,7 +4250,7 @@ def Hip_ReduceSumOp : Hip_DpsOp_Reduction<"reduce_sum"> {
   }];
 
   // Forwards the input when every reduced axis has extent 1. See
-  // lib/Dialect/IR/HipReduceCanonicalize.cpp.
+  // lib/Dialect/Hip/IR/HipReduceCanonicalize.cpp.
   let hasCanonicalizer = 1;
 }
 
@@ -4302,7 +4302,7 @@ def Hip_ReduceMeanOp : Hip_DpsOp_Reduction<"reduce_mean"> {
   }];
 
   // Forwards the input when every reduced axis has extent 1. See
-  // lib/Dialect/IR/HipReduceCanonicalize.cpp.
+  // lib/Dialect/Hip/IR/HipReduceCanonicalize.cpp.
   let hasCanonicalizer = 1;
 }
 
@@ -4390,7 +4390,7 @@ def Hip_ReduceMaxOp : Hip_DpsOp_Reduction<"reduce_max"> {
   }];
 
   // Forwards the input when every reduced axis has extent 1. See
-  // lib/Dialect/IR/HipReduceCanonicalize.cpp.
+  // lib/Dialect/Hip/IR/HipReduceCanonicalize.cpp.
   let hasCanonicalizer = 1;
 }
 
@@ -4434,7 +4434,7 @@ def Hip_ReduceMinOp : Hip_DpsOp_Reduction<"reduce_min"> {
   }];
 
   // Forwards the input when every reduced axis has extent 1. See
-  // lib/Dialect/IR/HipReduceCanonicalize.cpp.
+  // lib/Dialect/Hip/IR/HipReduceCanonicalize.cpp.
   let hasCanonicalizer = 1;
 }
 
@@ -5983,7 +5983,7 @@ def Hip_ReduceProdOp : Hip_DpsOp_Reduction<"reduce_prod"> {
   }];
 
   // Forwards the input when every reduced axis has extent 1. See
-  // lib/Dialect/IR/HipReduceCanonicalize.cpp.
+  // lib/Dialect/Hip/IR/HipReduceCanonicalize.cpp.
   let hasCanonicalizer = 1;
 }
 
