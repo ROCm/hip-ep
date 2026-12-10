@@ -22,11 +22,11 @@
 // module containing ONLY the `rock.kernel` funcs (main_graph and its hip.* ops
 // are dropped from the clone we compile).
 
-#include "hip/Compiler/RocMlirAutotune.h"
-#include "hip/Compiler/RocMlirKernelCompiler.h"
+#include "hip/Compiler/RocMlir/RocMlirAutotune.h"
+#include "hip/Compiler/RocMlir/RocMlirKernelCompiler.h"
 #include "hip/Conversion/OnnxToHip/Passes.h"
-#include "hip/Dialect/Transforms/Passes.h"
-#include "hip/Dialect/Transforms/Pipelines.h"
+#include "hip/Dialect/Hip/Transforms/Passes.h"
+#include "hip/Dialect/Hip/Transforms/Pipelines.h"
 #include "hip/InitAllPasses.h"
 #include "hip/Support/DiskFileSystem.h"
 #include "hip/Target/LLVM/LLVMBackend.h"
@@ -534,7 +534,7 @@ int main(int argc, char **argv) {
   // Autotune replaces the default perfConfig choice -- position 0 of the
   // tuning space, which rocMLIR orders by applicability rather than speed --
   // with a benchmarked winner. It lives in LibHipCompiler so the EP can reach
-  // it too; see include/hip/Compiler/RocMlirAutotune.h.
+  // it too; see include/hip/Compiler/RocMlir/RocMlirAutotune.h.
   //
   // Declared in this scope because embedOpts only holds function_refs into it.
   std::optional<mlir::hip::RocMlirAutotuner> autotuner;
