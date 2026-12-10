@@ -3171,7 +3171,7 @@ def Hip_PReluOp : Hip_DpsOp_Broadcast<"prelu",
   }];
 
   // Turns a PRelu whose constant slope is one value into a LeakyRelu. See
-  // lib/Dialect/IR/HipPReluCanonicalize.cpp.
+  // lib/Dialect/Hip/IR/HipPReluCanonicalize.cpp.
   let hasCanonicalizer = 1;
 }
 

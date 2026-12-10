@@ -5,7 +5,7 @@
 
 // An ONNX PRelu whose constant slope is one value lowers to a hip.prelu that
 // the canonicalizer turns into a hip.leaky_relu
-// (lib/Dialect/IR/HipPReluCanonicalize.cpp).
+// (lib/Dialect/Hip/IR/HipPReluCanonicalize.cpp).
 
 module {
   func.func @main_graph(%arg0: tensor<4xf32>) -> tensor<4xf32> {

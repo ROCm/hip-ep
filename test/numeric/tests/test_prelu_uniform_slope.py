@@ -6,7 +6,7 @@
 """PRelu whose constant slope is one value for every element.
 
 The canonicalizer turns it into a LeakyRelu with that value as alpha
-(lib/Dialect/IR/HipPReluCanonicalize.cpp) wherever it still sees the slope as
+(lib/Dialect/Hip/IR/HipPReluCanonicalize.cpp) wherever it still sees the slope as
 an inline constant. Both ops multiply a negative element by the same slope in
 the same precision, so the result is exact either way; a PRelu with a slope
 per channel stays a PRelu.

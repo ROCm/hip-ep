@@ -7,7 +7,7 @@
 // RUN: diff %t %t.again
 
 // A hip.prelu whose constant slope is one value for every element becomes a
-// hip.leaky_relu (lib/Dialect/IR/HipPReluCanonicalize.cpp). Each KEEP case
+// hip.leaky_relu (lib/Dialect/Hip/IR/HipPReluCanonicalize.cpp). Each KEEP case
 // below differs from a rewritten one in the single fact that makes the two
 // ops differ, or that leaves the rewrite unproven.
 

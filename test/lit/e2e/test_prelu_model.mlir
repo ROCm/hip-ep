@@ -5,7 +5,7 @@
 
 // onnx.PRelu -> hip.prelu -> wrap_prelu. Per-channel slope broadcasts onto X.
 // The channels have different slopes: one slope for every element would make
-// the op a hip.leaky_relu (lib/Dialect/IR/HipPReluCanonicalize.cpp).
+// the op a hip.leaky_relu (lib/Dialect/Hip/IR/HipPReluCanonicalize.cpp).
 
 // CHECK: module attributes {
 // CHECK-SAME: hipdnn.input_count = 1
