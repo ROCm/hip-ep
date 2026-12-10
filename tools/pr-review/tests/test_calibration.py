@@ -223,9 +223,7 @@ def test_to_review_locates_current_lines_and_skips_outdated():
 
 
 def test_collected_copilot_review_scores_against_a_label():
-    data = collect_copilot.to_review(
-        7, collect_copilot.parse_paginated_json(_pages())
-    )
+    data = collect_copilot.to_review(7, collect_copilot.parse_paginated_json(_pages()))
     data["sections"]["copilot"]["findings"] = [
         {"severity": "warning", "file": "lib/Runtime/foo.cpp", "line": 11, "text": "x"}
     ]
@@ -252,7 +250,14 @@ def test_collect_main_reports_a_failed_pr_with_exit_code(tmp_path: Path):
     # No raw file for PR 8 makes the read fail; the run reports it and exits 1.
     assert (
         collect_copilot.main(
-            ["--prs", "8", "--out-dir", str(tmp_path / "out"), "--raw-dir", str(tmp_path)]
+            [
+                "--prs",
+                "8",
+                "--out-dir",
+                str(tmp_path / "out"),
+                "--raw-dir",
+                str(tmp_path),
+            ]
         )
         == 1
     )

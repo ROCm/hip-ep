@@ -196,7 +196,9 @@ def main(argv: list[str] | None = None) -> int:
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
     parser.add_argument(
-        "--reviews-dir", required=True, help="directory of pr-<n>.json from collect_copilot.py"
+        "--reviews-dir",
+        required=True,
+        help="directory of pr-<n>.json from collect_copilot.py",
     )
     parser.add_argument("--labels-dir", default=str(here / "calibration" / "labels"))
     parser.add_argument(
