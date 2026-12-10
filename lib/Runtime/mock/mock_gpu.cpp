@@ -2026,6 +2026,21 @@ int wrap_rms_norm(RuntimeState *state, void *input, void *scale, void *output,
   return 0;
 }
 
+int wrap_joint_rounded_rms(RuntimeState *state, const void *first,
+                           const void *first_gain, const void *second,
+                           const void *second_gain, const void *post_scale,
+                           void *output, int32_t batch, int32_t heads,
+                           int32_t s0, int32_t s1, int32_t token_major,
+                           float epsilon) {
+  MOCK_PRINT(
+      "[MOCK] wrap_joint_rounded_rms(B=%d,H=%d,S=%d+%d,token_major=%d)\n",
+      batch, heads, s0, s1, token_major);
+  return state && batch > 0 && heads > 0 && s0 > 0 && s1 > 0 &&
+                 (token_major == 0 || token_major == 1)
+             ? 0
+             : -1;
+}
+
 int wrap_rounded_rms_norm(RuntimeState *state, void *input, void *gain,
                           void *output, int64_t rows, float epsilon) {
   MOCK_PRINT("[MOCK] wrap_rounded_rms_norm(rows=%lld, epsilon=%f)\n",

@@ -12,6 +12,9 @@ The inputs include zero, large, subnormal and rounding-sensitive values.
 The same cases check the scaled launcher's separate FP16 multiplication by a
 device singleton, with a witness against precombining gain and post-scale.
 Only the original, unscaled launcher is timed.
+Every suite tier also checks `hip_joint_rounded_rms`: two independent FP16
+gains and a device scalar, BSHD and BHSD inputs, unequal sequences crossing a
+block boundary, contiguous BHSD output, guards and invalid launch arguments.
 
 `make test_custom HIP_SDK=<sdk> ROWS=257 OFFSET=1` checks and times one case.
 `ROWS` defaults to 257 and must be positive; `OFFSET` is 0 (default) or 1

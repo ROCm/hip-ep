@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -164,6 +165,76 @@ bool run(int rows, int skew, hipStream_t stream, int *release) {
   std::printf("%s %s\n", pass ? "PASS" : "FAIL", shape.c_str());
   return pass;
 }
+
+// Two unequal segments cross an eight-row block boundary. Check both source
+// layouts, different gains and a guarded, odd-half-offset BHSD destination.
+bool checkJoint(hipStream_t stream, bool tokenMajor) {
+  constexpr int B = 2, H = 3, S0 = 5, S1 = 6, S = S0 + S1;
+  constexpr int n0 = B * H * S0 * 64, n1 = B * H * S1 * 64;
+  std::vector<_Float16> inputs(n0 + n1 + 129), expect(n0 + n1 + 2, 73);
+  auto x0 = inputs.data(), x1 = x0 + n0, g0 = x1 + n1, g1 = g0 + 64;
+  const _Float16 alpha = g1[64] = _Float16(-0.67f);
+  for (int c = 0; c < 64; ++c) {
+    g0[c] = _Float16(1.05f - float(c % 5));
+    g1[c] = _Float16(-0.95f + float(c % 3));
+  }
+  for (int b = 0; b < B; ++b)
+    for (int h = 0; h < H; ++h)
+      for (int t = 0; t < S; ++t) {
+        const auto len = t < S0 ? S0 : S1, local = t < S0 ? t : t - S0;
+        const auto src =
+            tokenMajor ? (b * len + local) * H + h : (b * H + h) * len + local;
+        auto x = (t < S0 ? x0 : x1) + src * 64;
+        auto g = t < S0 ? g0 : g1;
+        constexpr float factors[] = {1, 0, 0x1p-24f, 4096};
+        float squares = 0;
+        for (int c = 0; c < 64; ++c) {
+          x[c] = _Float16(((c * 5 + t * 7 + h + b) % 17 - 8) *
+                          factors[(b + h + t) % 4]);
+          if (b == 0 && h == 0 && c == 31 && (t == S0 - 1 || t == S0))
+            x[c] = t == S0 ? std::numeric_limits<float>::quiet_NaN()
+                           : -std::numeric_limits<float>::infinity();
+          squares += float(x[c]) * float(x[c]);
+        }
+        float rms = std::sqrt(squares / 64 + kEps);
+        for (int c = 0; c < 64; ++c) {
+          auto normalized = _Float16(float(x[c]) / rms);
+          auto gained = _Float16(float(normalized) * float(g[c]));
+          expect[1 + ((b * H + h) * S + t) * 64 + c] =
+              _Float16(float(gained) * float(alpha));
+        }
+      }
+  Buffer in(inputs.size()), out(expect.size());
+  std::vector<_Float16> actual(expect.size(), 73);
+  auto bytes = actual.size() * sizeof(_Float16);
+  timing::checkHip(hipMemcpy(in.p, inputs.data(),
+                             inputs.size() * sizeof(_Float16),
+                             hipMemcpyHostToDevice),
+                   "upload joint");
+  timing::checkHip(
+      hipMemcpy(out.p, actual.data(), bytes, hipMemcpyHostToDevice),
+      "guard joint");
+  auto launch = [&](int first, int mode) {
+    return hip_joint_rounded_rms(stream, in.p, in.p + n0 + n1, in.p + n0,
+                                 in.p + n0 + n1 + 64, in.p + n0 + n1 + 128,
+                                 out.p + 1, B, H, first, S1, mode, kEps);
+  };
+  if (launch(INT32_MAX, tokenMajor) >= 0 || launch(0, tokenMajor) >= 0 ||
+      launch(S0, 2) >= 0)
+    return false;
+  timing::checkHip(static_cast<hipError_t>(launch(S0, tokenMajor)),
+                   "launch joint");
+  timing::checkHip(hipStreamSynchronize(stream), "synchronize joint");
+  timing::checkHip(
+      hipMemcpy(actual.data(), out.p, bytes, hipMemcpyDeviceToHost),
+      "download joint");
+  for (size_t i = 0; i < actual.size(); ++i)
+    if (std::isnan(float(expect[i]))
+            ? !std::isnan(float(actual[i]))
+            : std::memcmp(&expect[i], &actual[i], sizeof(_Float16)) != 0)
+      return false;
+  return true;
+}
 } // namespace
 
 int main(int argc, char **argv) {
@@ -200,6 +271,8 @@ int main(int argc, char **argv) {
     if (rows)
       ok = run(rows, std::max(0, skew), stream, release) && ok;
     else {
+      for (bool tokenMajor : {false, true})
+        ok = checkJoint(stream, tokenMajor) && ok;
       constexpr int shapes[] = {1, 9, 1024, 8, 257, 7680, 7, 8193, 49152};
       std::printf("coverage=%d: %d row counts x 2 alignments\n", coverage,
                   3 * coverage);

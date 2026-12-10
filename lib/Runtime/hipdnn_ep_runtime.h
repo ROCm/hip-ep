@@ -1683,6 +1683,13 @@ int wrap_rms_norm(RuntimeState *state, void *input, void *scale, void *output,
                   int64_t norm_num_elements, int64_t element_size_bytes,
                   int64_t axis, float epsilon, int64_t stash_type);
 
+int wrap_joint_rounded_rms(RuntimeState *state, const void *first,
+                           const void *first_gain, const void *second,
+                           const void *second_gain, const void *post_scale,
+                           void *output, int32_t batch, int32_t heads,
+                           int32_t s0, int32_t s1, int32_t token_major,
+                           float epsilon);
+
 int wrap_rounded_rms_norm(RuntimeState *state, void *input, void *gain,
                           void *output, int64_t rows, float epsilon);
 int wrap_rounded_rms_norm_scaled(RuntimeState *state, void *input, void *gain,

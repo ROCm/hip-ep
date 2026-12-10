@@ -33,6 +33,7 @@
 #include "batch_norm_fusion.hpp"
 #include "fusion_utils.hpp"
 #include "gelu_fusion.hpp"
+#include "joint_rounded_rms.hpp"
 #include "linear_attention_group_fold.hpp"
 #include "matmul_nbits_group.hpp"
 #include "patch_embed_conv_to_gemm.hpp"
@@ -885,6 +886,7 @@ inline mlir::LogicalResult run(mlir::ModuleOp module,
       patterns, mlir::PatternBenefit(kMatMulNBitsGroupBenefit));
   populateSwigluFusionPattern(patterns,
                               mlir::PatternBenefit(kSwigluFusionBenefit));
+  populateJointRoundedRmsPattern(patterns);
   populateGeluFusionPattern(patterns, mlir::PatternBenefit(kGeluFusionBenefit));
   populateBatchNormFusionPattern(patterns,
                                  mlir::PatternBenefit(kBatchNormFusionBenefit));

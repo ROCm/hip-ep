@@ -1527,6 +1527,32 @@ def Hip_RoundedRmsNormOp : Hip_DpsOp_AutoReifyInfer<"rounded_rms_norm"> {
   let hasVerifier = 1;
 }
 
+def Hip_JointRoundedRmsOp : Hip_DpsOp_AutoReifyInfer<"joint_rounded_rms"> {
+  let summary = "Write two independently normalized row groups into one BHSD tensor";
+  let description = [{
+    Concatenate two width-64 rounded RMS norms along the sequence axis.
+    Inputs are both BHSD, or both BSHD when token_major is true. Each
+    uses its own FP16 channel gain. The FP32 division result is rounded
+    to FP16 before the gain, and again before the singleton FP16 post-scale.
+    The output is always BHSD. The destination must not alias a source.
+  }];
+  let arguments = (ins Hip_ContextType:$ctx,
+                       Hip_TensorOrMemRef:$first, Hip_TensorOrMemRef:$first_gain,
+                       Hip_TensorOrMemRef:$second, Hip_TensorOrMemRef:$second_gain,
+                       Hip_TensorOrMemRef:$post_scale, Hip_TensorOrMemRef:$output,
+                       F32Attr:$epsilon, BoolAttr:$token_major);
+  let assemblyFormat = [{
+    `(` $ctx `)` `ins` `(` $first `,` $first_gain `,` $second `,` $second_gain `,`
+    $post_scale `:` type($first) `,` type($first_gain) `,` type($second) `,`
+    type($second_gain) `,` type($post_scale) `)` `outs` `(` $output `:` type($output) `)`
+    attr-dict (`:` type($result_tensors)^)?
+  }];
+  let extraClassDeclaration = [{
+    static bool supportsOutput(::mlir::ShapedType ty);
+  }];
+  let hasVerifier = 1;
+}
+
 def Hip_LayerNormOp : Hip_DpsOp_AutoReify<"layer_norm", [AttrSizedOperandSegments]> {
   let summary = "Standard layer normalization (ONNX LayerNormalization opset 17)";
   let description = [{

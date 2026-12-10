@@ -109,6 +109,17 @@ after rounding the gain product. The device reads the original scalar; there
 is no host readback or precombined gain. This also applies after a single-use
 concatenation of such rows outside the normalized dimension, provided every
 input is exclusively used there and the scalar is available at every input.
+
+On static FP16 `[B,H,S,64]` tensors, `hip-fusion-transform` can replace two
+single-use rounded norms and their sequence concat with `hip.joint_rounded_rms`.
+The gains remain independent; the kernel writes a single dense BHSD output.
+It reads BSHD directly if both inputs have private `[0,2,1,3]` transposes,
+otherwise it reads the existing BHSD values. The two norms must share epsilon
+and post-scale. For unscaled norms it can instead read a singleton RHS from
+`concat -> transpose([0,1,3,2]) -> mul` if already available at the concat:
+the last transpose stays in the graph and only the scalar multiply moves.
+This HIP tensor rewrite runs in the pipeline tail, after optional projection
+outlining. It does not change attention scales, GEMMs or their output layout.
 An unscaled norm retains its original runtime entry and kernel.
 
 A LayerNorm over the last axis written as primitives
