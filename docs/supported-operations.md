@@ -68,11 +68,11 @@ The conversion registrations in `lib/Conversion/OnnxToHip/OnnxToHip.cpp` and the
 | LessOrEqual | Decomposed to `Not(Less(B, A))` |
 | Min | Custom HIP kernel |
 | Max | Custom HIP kernel |
-| ReduceSum | Custom HIP kernel |
+| ReduceSum | Custom HIP kernel. Between a per-tensor DequantizeLinear and a per-tensor QuantizeLinear of one 8- or 16-bit storage type, the three run as one kernel on the codes (`hip.qreduce`, by `hip-fusion-transform`) |
 | ReduceMax | Custom HIP kernel |
 | ReduceMin | Custom HIP kernel |
 | ReduceProd | Custom HIP kernel |
-| ReduceMean | Custom HIP kernel |
+| ReduceMean | Custom HIP kernel. Between a per-tensor DequantizeLinear and a per-tensor QuantizeLinear of one 8- or 16-bit storage type, the three run as one kernel on the codes (`hip.qreduce`, by `hip-fusion-transform`) |
 | ReduceSumSquare | Decomposed to Mul + ReduceSum, its ONNX function body. Same axes, `keepdims` and `noop_with_empty_axes` handling as ReduceSum |
 | CumSum | Custom HIP kernel |
 | Pad | Custom HIP kernel. The opset<11 form, with `pads` and the fill `value` as attributes, is rewritten to the operand form first |
@@ -153,7 +153,7 @@ The conversion registrations in `lib/Conversion/OnnxToHip/OnnxToHip.cpp` and the
 | Upsample | Lowered through Resize (`asymmetric`, nearest `floor`). Schema 9 passes `scales` as an input; opset 7–8 stores them as an f32 attribute |
 | GridSample | Custom HIP kernel |
 | RoiAlign | Custom HIP kernel. avg and max modes, `half_pixel` and `output_half_pixel` (opset 10 has no attribute and uses `output_half_pixel`), f16/bf16/f32/f64. An out-of-range batch index yields zeros rather than an error. The number of regions and every input extent may be dynamic |
-| GlobalAveragePool | Custom HIP kernel. With static spatial extents and f16/f32 it becomes `hip.reduce_mean` over the spatial dims |
+| GlobalAveragePool | Custom HIP kernel. With static spatial extents and f16/f32 it becomes `hip.reduce_mean` over the spatial dims. Between a per-tensor DequantizeLinear and QuantizeLinear of one 8- or 16-bit storage type it runs as `hip.qreduce` on the codes (see ReduceMean) |
 | GlobalMaxPool | Custom HIP kernel |
 | GlobalLpPool | Custom HIP kernel |
 

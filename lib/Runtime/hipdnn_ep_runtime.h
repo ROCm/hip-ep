@@ -1435,6 +1435,17 @@ int wrap_reduce_mean(RuntimeState *state, void *data, void *axes, void *output,
                      int64_t keepdims, int64_t noop_with_empty_axes,
                      int64_t inner_size);
 
+// Quantized ReduceSum (reduce_mode 0) / ReduceMean (1): Q(reduce(DQ(x))) in one
+// kernel for per-tensor Q/DQ and one 8- or 16-bit integer data_type. The
+// leading arguments are those of wrap_reduce_mean. The codes of a slice are
+// added as integers and converted once with input_scale / output_scale.
+int wrap_qreduce(RuntimeState *state, void *data, void *axes, void *output,
+                 int64_t data_num_elements, int64_t output_num_elements,
+                 int64_t axes_num_elements, int64_t data_type, int64_t keepdims,
+                 int64_t noop_with_empty_axes, int64_t inner_size,
+                 int64_t reduce_mode, float input_scale, int64_t input_zp,
+                 float output_scale, int64_t output_zp);
+
 // ReduceL2 operation wrapper
 // data_type: HIPDNN_EP_DATATYPE_* enum value identifying the element type.
 // Supported types: HIPDNN_EP_DATATYPE_HALF, HIPDNN_EP_DATATYPE_FLOAT.

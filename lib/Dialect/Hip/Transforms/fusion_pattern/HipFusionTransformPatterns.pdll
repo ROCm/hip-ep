@@ -62,6 +62,8 @@ Constraint HasMatchingHipQdqParams(dq: Op, q: Op);
 Constraint IsHipQdqIdentityRoundTrip(dq: Op, q: Op);
 Constraint CanRequantizeLayoutOp(layout: Op, resultType: Type);
 Rewrite CreateRequantizedLayoutOp(dq: Op, layout: Op, q: Op) -> Value;
+Constraint CanFuseHipQReduce(dq: Op, reduce: Op, q: Op);
+Rewrite CreateHipQReduce(dq: Op, reduce: Op, q: Op) -> Value;
 
 #include "QAddFusion.pdll"
 #include "QMulFusion.pdll"
@@ -69,6 +71,7 @@ Rewrite CreateRequantizedLayoutOp(dq: Op, layout: Op, q: Op) -> Value;
 #include "QGemmFusion.pdll"
 #include "QConvFusion.pdll"
 #include "QSigmoidFusion.pdll"
+#include "QReduceFusion.pdll"
 #include "QLpNormalizationFusion.pdll"
 #include "QdqRoundTrip.pdll"
 #include "transpose_removal/TransposeRemoval.pdll"

@@ -3385,6 +3385,20 @@ void ReduceSumOp::getEffects(
 }
 
 //===----------------------------------------------------------------------===//
+// QReduceOp: quantized ins(data, axes), outs(output)
+//===----------------------------------------------------------------------===//
+
+MutableOperandRange QReduceOp::getDpsInitsMutable() {
+  return getOutputMutable();
+}
+
+void QReduceOp::getEffects(
+    SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>>
+        &effects) {
+  emitDpsMemoryEffects(getDpsInputOperands(), getDpsInitsMutable(), effects);
+}
+
+//===----------------------------------------------------------------------===//
 // ReduceMeanOp: ins(data, axes), outs(output)
 //===----------------------------------------------------------------------===//
 

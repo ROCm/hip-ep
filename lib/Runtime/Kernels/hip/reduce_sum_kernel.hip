@@ -1044,6 +1044,281 @@ static int hip_block_reduce_launch(void *stream, const void *data,
   return static_cast<int>(err);
 }
 
+// -----------------------------------------------------------------------------
+// Quantized ReduceSum / ReduceMean: Q(reduce(DQ(x))) in one kernel.
+//
+// A block reduces one slice. The codes are added as 64-bit integers, so the
+// sum is exact for any slice length, and one conversion in double turns it
+// into the output code: round to nearest even, add the zero point, saturate.
+template <typename T>
+__device__ inline T qreduce_code(long long sum, int64_t reduce_size, int mean,
+                                 double multiplier, int64_t input_zp,
+                                 int64_t output_zp, int64_t low, int64_t high);
+
+// ACC is the accumulator of the threads and of the tree reduction: int32_t
+// when no slice can overflow it (the launcher checks), else long long.
+template <typename T, typename ACC>
+__global__ void qreduce_kernel(const T *__restrict__ data,
+                               T *__restrict__ output, int64_t reduce_size,
+                               int64_t inner, int64_t num_output_elements,
+                               int mean, double multiplier, int64_t input_zp,
+                               int64_t output_zp, int64_t low, int64_t high) {
+  extern __shared__ unsigned char sdata_qreduce_raw[];
+  ACC *sdata_qreduce = reinterpret_cast<ACC *>(sdata_qreduce_raw);
+
+  int64_t out_idx = blockIdx.x;
+  if (out_idx >= num_output_elements)
+    return;
+
+  int64_t oo = out_idx / inner;
+  int64_t ii = out_idx - oo * inner;
+  const T *slice = data + oo * reduce_size * inner + ii;
+  int tid = threadIdx.x;
+
+  ACC sum = 0;
+  for (int64_t i = tid; i < reduce_size; i += blockDim.x) {
+    sum += static_cast<ACC>(slice[i * inner]);
+  }
+  sdata_qreduce[tid] = sum;
+  __syncthreads();
+
+  for (unsigned int s = blockDim.x / 2; s > 0; s >>= 1) {
+    if (static_cast<unsigned int>(tid) < s) {
+      sdata_qreduce[tid] += sdata_qreduce[tid + s];
+    }
+    __syncthreads();
+  }
+
+  if (tid == 0) {
+    output[out_idx] =
+        qreduce_code<T>(static_cast<long long>(sdata_qreduce[0]), reduce_size, mean, multiplier,
+                        input_zp, output_zp, low, high);
+  }
+}
+
+template <typename T>
+__device__ inline T qreduce_code(long long sum, int64_t reduce_size, int mean,
+                                 double multiplier, int64_t input_zp,
+                                 int64_t output_zp, int64_t low, int64_t high) {
+  double centered = static_cast<double>(sum) -
+                    static_cast<double>(reduce_size) *
+                        static_cast<double>(input_zp);
+  if (mean)
+    centered /= static_cast<double>(reduce_size);
+  double code =
+      nearbyint(centered * multiplier) + static_cast<double>(output_zp);
+  double lo = static_cast<double>(low), hi = static_cast<double>(high);
+  code = code < lo ? lo : (code > hi ? hi : code);
+  return static_cast<T>(static_cast<long long>(code));
+}
+
+// The sum of the codes of T packed in a 64-bit word, as unsigned values. A
+// signed code is read with its sign bit flipped, which adds
+// qreduce_sign_bias<T>() to it.
+template <typename T>
+__device__ inline unsigned long long qreduce_word_sum(unsigned long long word);
+template <>
+__device__ inline unsigned long long
+qreduce_word_sum<uint8_t>(unsigned long long word) {
+  // Pairs of bytes into 16-bit lanes (at most 510 each), then the four lanes
+  // into the top lane by a multiply (at most 2040).
+  const unsigned long long kLow = 0x00FF00FF00FF00FFull;
+  unsigned long long pairs = (word & kLow) + ((word >> 8) & kLow);
+  return (pairs * 0x0001000100010001ull) >> 48;
+}
+template <>
+__device__ inline unsigned long long
+qreduce_word_sum<int8_t>(unsigned long long word) {
+  return qreduce_word_sum<uint8_t>(word ^ 0x8080808080808080ull);
+}
+template <>
+__device__ inline unsigned long long
+qreduce_word_sum<uint16_t>(unsigned long long word) {
+  const unsigned long long kLow = 0x0000FFFF0000FFFFull;
+  unsigned long long pairs = (word & kLow) + ((word >> 16) & kLow);
+  return (pairs & 0xFFFFFFFFull) + (pairs >> 32);
+}
+template <>
+__device__ inline unsigned long long
+qreduce_word_sum<int16_t>(unsigned long long word) {
+  return qreduce_word_sum<uint16_t>(word ^ 0x8000800080008000ull);
+}
+
+template <typename T> __device__ inline long long qreduce_sign_bias();
+template <> __device__ inline long long qreduce_sign_bias<uint8_t>() {
+  return 0;
+}
+template <> __device__ inline long long qreduce_sign_bias<int8_t>() {
+  return 128;
+}
+template <> __device__ inline long long qreduce_sign_bias<uint16_t>() {
+  return 0;
+}
+template <> __device__ inline long long qreduce_sign_bias<int16_t>() {
+  return 32768;
+}
+
+// Short slices: a thread reduces one slice on its own. A block per slice
+// would spend its time on the launch of the blocks and the tree reduction
+// rather than on the few elements.
+template <typename T>
+__global__ void qreduce_thread_kernel(const T *__restrict__ data,
+                                      T *__restrict__ output,
+                                      int64_t reduce_size, int64_t inner,
+                                      int64_t num_output_elements, int mean,
+                                      double multiplier, int64_t input_zp,
+                                      int64_t output_zp, int64_t low,
+                                      int64_t high) {
+  int64_t out_idx =
+      static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (out_idx >= num_output_elements)
+    return;
+  int64_t oo = out_idx / inner;
+  int64_t ii = out_idx - oo * inner;
+  const T *slice = data + oo * reduce_size * inner + ii;
+  long long sum = 0;
+  int64_t i = 0;
+  if (inner == 1) {
+    // A contiguous slice is read eight bytes at a time and its codes are
+    // added inside the word, which takes an eighth (8-bit) or a quarter
+    // (16-bit) of the loads.
+    constexpr int64_t kPerWord = 8 / static_cast<int64_t>(sizeof(T));
+    int64_t words = reduce_size / kPerWord;
+    const unsigned char *bytes = reinterpret_cast<const unsigned char *>(slice);
+    unsigned long long total = 0;
+    for (int64_t w = 0; w < words; ++w) {
+      unsigned long long word;
+      __builtin_memcpy(&word, bytes + 8 * w, 8);
+      total += qreduce_word_sum<T>(word);
+    }
+    i = words * kPerWord;
+    // Signed codes were added with their sign bit flipped: each is off by
+    // the weight of that bit.
+    sum = static_cast<long long>(total) -
+          static_cast<long long>(i) * qreduce_sign_bias<T>();
+  }
+  for (; i < reduce_size; ++i)
+    sum += static_cast<long long>(slice[i * inner]);
+  output[out_idx] = qreduce_code<T>(sum, reduce_size, mean, multiplier,
+                                    input_zp, output_zp, low, high);
+}
+
+// Slices that one thread reads in up to this many loads take
+// qreduce_thread_kernel: a longer walk takes more time than the block
+// reduction it avoids. A contiguous slice is read in 8-byte words.
+constexpr int64_t kQReduceThreadMaxLoads = 128;
+
+template <typename T>
+static void launch_qreduce(hipStream_t stream, const void *data, void *output,
+                           int64_t reduce_size, int64_t inner_size,
+                           int64_t num_output_elements, int block_size,
+                           int mean, double multiplier, int64_t input_zp,
+                           int64_t output_zp, int64_t low, int64_t high) {
+  (void)hipGetLastError();
+  const int64_t loads =
+      inner_size == 1
+          ? (reduce_size * static_cast<int64_t>(sizeof(T)) + 7) / 8
+          : reduce_size;
+  if (loads <= kQReduceThreadMaxLoads) {
+    constexpr int kThreads = 256;
+    hipLaunchKernelGGL(
+        qreduce_thread_kernel<T>,
+        dim3(static_cast<unsigned>((num_output_elements + kThreads - 1) /
+                                   kThreads)),
+        dim3(kThreads), 0, stream, static_cast<const T *>(data),
+        static_cast<T *>(output), reduce_size, inner_size, num_output_elements,
+        mean, multiplier, input_zp, output_zp, low, high);
+    return;
+  }
+  // The largest magnitude a code of T has, and with it whether the sum of a
+  // slice fits 32 bits.
+  const int64_t max_code = int64_t(1) << (8 * sizeof(T));
+  if (reduce_size <= INT32_MAX / max_code) {
+    hipLaunchKernelGGL((qreduce_kernel<T, int32_t>),
+                       dim3(static_cast<unsigned>(num_output_elements)),
+                       dim3(block_size), block_size * sizeof(int32_t), stream,
+                       static_cast<const T *>(data), static_cast<T *>(output),
+                       reduce_size, inner_size, num_output_elements, mean,
+                       multiplier, input_zp, output_zp, low, high);
+    return;
+  }
+  hipLaunchKernelGGL((qreduce_kernel<T, long long>),
+                     dim3(static_cast<unsigned>(num_output_elements)),
+                     dim3(block_size), block_size * sizeof(long long), stream,
+                     static_cast<const T *>(data), static_cast<T *>(output),
+                     reduce_size, inner_size, num_output_elements, mean,
+                     multiplier, input_zp, output_zp, low, high);
+}
+
+extern "C" int hip_qreduce(void *stream, const void *data, void *output,
+                           int64_t num_input_elements,
+                           int64_t num_output_elements, int64_t inner_size,
+                           int hip_dtype, int mean, float input_scale,
+                           int64_t input_zp, float output_scale,
+                           int64_t output_zp) {
+  if (num_output_elements <= 0)
+    return 0;
+  if (inner_size <= 0)
+    inner_size = 1;
+  if (num_input_elements % num_output_elements != 0) {
+    fprintf(stderr,
+            "[custom_kernels] hip_qreduce: input(%lld) not divisible by "
+            "output(%lld)\n",
+            (long long)num_input_elements, (long long)num_output_elements);
+    return -1;
+  }
+  if (!(output_scale > 0.0f) || !(input_scale > 0.0f)) {
+    fprintf(stderr, "[custom_kernels] hip_qreduce: scales must be positive\n");
+    return -1;
+  }
+  int64_t reduce_size = num_input_elements / num_output_elements;
+  int block_size = 256;
+  if (reduce_size < 256) {
+    block_size = 1;
+    while (block_size < reduce_size)
+      block_size <<= 1;
+  }
+  double multiplier =
+      static_cast<double>(input_scale) / static_cast<double>(output_scale);
+  hipStream_t hip_stream = static_cast<hipStream_t>(stream);
+
+  switch (hip_dtype) {
+  case HIP_DTYPE_INT8:
+    launch_qreduce<int8_t>(hip_stream, data, output, reduce_size, inner_size,
+                           num_output_elements, block_size, mean, multiplier,
+                           input_zp, output_zp, INT8_MIN, INT8_MAX);
+    break;
+  case HIP_DTYPE_UINT8:
+    launch_qreduce<uint8_t>(hip_stream, data, output, reduce_size, inner_size,
+                            num_output_elements, block_size, mean, multiplier,
+                            input_zp, output_zp, 0, UINT8_MAX);
+    break;
+  case HIP_DTYPE_INT16:
+    launch_qreduce<int16_t>(hip_stream, data, output, reduce_size, inner_size,
+                            num_output_elements, block_size, mean, multiplier,
+                            input_zp, output_zp, INT16_MIN, INT16_MAX);
+    break;
+  case HIP_DTYPE_UINT16:
+    launch_qreduce<uint16_t>(hip_stream, data, output, reduce_size, inner_size,
+                             num_output_elements, block_size, mean, multiplier,
+                             input_zp, output_zp, 0, UINT16_MAX);
+    break;
+  default:
+    fprintf(stderr,
+            "[custom_kernels] hip_qreduce: unsupported dtype=%d "
+            "(i8, ui8, i16, ui16)\n",
+            hip_dtype);
+    return -1;
+  }
+
+  hipError_t err = hipGetLastError();
+  if (err != hipSuccess) {
+    fprintf(stderr, "[custom_kernels] hip_qreduce launch failed: %s\n",
+            hipGetErrorString(err));
+  }
+  return static_cast<int>(err);
+}
+
 extern "C" int hip_reduce_max(void *stream, const void *data, void *output,
                               int64_t num_input_elements,
                               int64_t num_output_elements, int64_t inner_size,
