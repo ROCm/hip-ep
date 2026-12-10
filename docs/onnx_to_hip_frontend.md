@@ -94,7 +94,10 @@ packed `__half2` path for fp16 rows of even width.
 
 `hip.rounded_rms_norm` matches `cast_f16(x32 / sqrt(mean(x32²) + eps)) * gain`
 when the last dimension is statically 64, the mean keeps that dimension,
-`x32` is the same widened input on both paths, and `gain` is FP16 `[64]`.
+and `x32` is the same widened input on both paths. The FP16 gain may be a
+constant or a runtime tensor of shape `[64]` with optional leading static
+unit dimensions, up to the input rank. These axes are dropped with a view;
+the kernel still takes one shared `[64]` vector, never a per-row gain.
 The epsilon must be a positive finite FP32 scalar constant. The kernel uses
 32 logical lanes per row and keeps the rounded values in registers. Supplying
 the gain to ordinary `hip.rms_norm` instead would move the multiplication before
