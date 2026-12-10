@@ -315,6 +315,12 @@ bool sizeIsExtent(mlir::OpFoldResult size, mlir::Value value, int64_t dim) {
       declared->isStatic || declared->dim == -1
           ? llvm::SmallVector<Extent>{*declared}
           : traceExtents(declared->value, declared->dim);
+  // The traced anchors describe the tensor dimension alone; the declared
+  // size is that dimension plus the peeled constant.
+  if (!declared->isStatic && declared->dim != -1)
+    for (auto &l : lhs)
+      if (!addOffset(l.offset, declared->offset))
+        return false;
   for (const auto &l : lhs)
     for (const auto &r : traceExtents(value, dim))
       if (l == r)
