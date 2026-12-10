@@ -574,20 +574,7 @@ bool CompilerDriver::runMLIRPasses(
 
     {
       mlir::PassManager headPm(module.getContext());
-      // Same handle plumbing as the default arm below. rocMLIR only claims
-      // the subgraphs the rocMLIR fusion anchors on; everything else still
-      // wants the hipDNN graph passes, and CompilerAPI needs the compiled
-      // graphs to register. Dropping them here would silently move the rest of
-      // the model off hipDNN the moment HIPDNN_EP_ROCMLIR was set.
-      if (hipdnnHandle_) {
-        compiledGraphs_ =
-            std::make_shared<llvm::StringMap<mlir::hip::OwnedGraph>>();
-        mlir::hip::buildOnnxToHipPipelineHead(
-            headPm, static_cast<hipdnnHandle_t>(hipdnnHandle_),
-            compiledGraphs_);
-      } else {
-        mlir::hip::buildOnnxToHipPipelineHead(headPm);
-      }
+      mlir::hip::buildOnnxToHipPipelineHead(headPm);
       // rocMLIR has no transposed-convolution anchor, so split
       // conv_transpose into plain convolutions before anything tries to
       // outline a kernel around it.
@@ -802,15 +789,7 @@ bool CompilerDriver::runMLIRPasses(
         mlir::hip::kDefaultExternalizeMinNumElements;
     onnxToHipOpts.skipConstantData = options.skip_constant_data;
 
-    if (hipdnnHandle_) {
-      compiledGraphs_ =
-          std::make_shared<llvm::StringMap<mlir::hip::OwnedGraph>>();
-      mlir::hip::buildOnnxToHipPipeline(
-          pm, onnxToHipOpts, fileSystem_,
-          static_cast<hipdnnHandle_t>(hipdnnHandle_), compiledGraphs_);
-    } else {
-      mlir::hip::buildOnnxToHipPipeline(pm, onnxToHipOpts, fileSystem_);
-    }
+    mlir::hip::buildOnnxToHipPipeline(pm, onnxToHipOpts, fileSystem_);
 
     mlir::hip::HipToLLVMPipelineOptions hipToLlvmOpts;
     hipToLlvmOpts.constantsFile = options.constants_file;
@@ -1096,26 +1075,6 @@ void CompilerDriver::discoverInTreeLibraries(
     COMPILER_DEBUG_LOG("  Custom kernels (per-arch shared): custom_kernels_"
                        << ck_arch << " from "
                        << (ck_dir.empty() ? "<search path>" : ck_dir) << "\n");
-  }
-
-  // hipDNN graph runtime: only needed when hipDNN graphs are compiled
-  if (hipdnnHandle_) {
-#ifdef HIPDNN_GRAPH_RUNTIME_LIB_PATH
-    {
-      std::string runtime_lib = HIPDNN_GRAPH_RUNTIME_LIB_PATH;
-      if (llvm::sys::fs::exists(runtime_lib)) {
-        libraries.push_back(runtime_lib);
-        COMPILER_DEBUG_LOG("  hipDNN graph runtime: " << runtime_lib << "\n");
-      } else {
-        libraries.push_back("hipdnn_graph_runtime");
-        COMPILER_DEBUG_LOG("  hipDNN graph runtime (name fallback): "
-                           "hipdnn_graph_runtime\n");
-      }
-    }
-#else
-    libraries.push_back("hipdnn_graph_runtime");
-    COMPILER_DEBUG_LOG("  hipDNN graph runtime: hipdnn_graph_runtime\n");
-#endif
   }
 }
 

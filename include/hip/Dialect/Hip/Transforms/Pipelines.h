@@ -5,13 +5,9 @@
 #ifndef HIP_DIALECT_TRANSFORMS_PIPELINES_H
 #define HIP_DIALECT_TRANSFORMS_PIPELINES_H
 
-#include "hip/Conversion/OnnxToHipDNN/Passes.h"
 #include "hip/Dialect/Hip/Transforms/Passes.h"
 #include "mlir/Pass/PassManager.h"
 #include "mlir/Pass/PassOptions.h"
-
-struct hipdnnHandle;
-typedef hipdnnHandle *hipdnnHandle_t;
 
 namespace morphizen {
 class FileSystem;
@@ -103,10 +99,8 @@ void buildGgmlToHipPipeline(OpPassManager &pm,
 /// the OnnxToHip conversion. Split out from the tail so a caller can insert
 /// work between the two -- the rocMLIR path outlines kernels and compiles them
 /// there, which has to happen on tensor-level HIP IR before the tail
-/// bufferizes. \p handle, when non-null, inserts the hipDNN graph passes.
-void buildOnnxToHipPipelineHead(OpPassManager &pm,
-                                hipdnnHandle_t handle = nullptr,
-                                CompiledGraphMap output_graphs = {});
+/// bufferizes.
+void buildOnnxToHipPipelineHead(OpPassManager &pm);
 
 /// Build the ONNX-to-HIP compilation pipeline.
 ///
@@ -118,17 +112,6 @@ void buildOnnxToHipPipelineHead(OpPassManager &pm,
 void buildOnnxToHipPipeline(OpPassManager &pm,
                             const OnnxToHipPipelineOptions &options,
                             morphizen::FileSystem *fs = nullptr);
-
-/// Build the ONNX-to-HIP pipeline with hipDNN graph compilation support.
-///
-/// Same as the FileSystem overload, but additionally inserts the
-/// ConvertOnnxToHipDNN pass when handle is non-null. Supported ONNX ops
-/// are compiled into hipDNN graphs at pass time; unsupported ops pass
-/// through to ConvertOnnxToHip.
-void buildOnnxToHipPipeline(OpPassManager &pm,
-                            const OnnxToHipPipelineOptions &options,
-                            morphizen::FileSystem *fs, hipdnnHandle_t handle,
-                            CompiledGraphMap output_graphs);
 
 /// Build the HIP-to-LLVM lowering pipeline. This is a separate pipeline
 /// (not part of buildOnnxToHipPipeline) because the LLVM lowering is only
