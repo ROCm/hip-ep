@@ -5,13 +5,16 @@ Licensed under the MIT License.
 # Pull request review checklist
 
 This checklist defines what a thorough review of a hip-ep pull request answers.
-Human reviewers can use it directly. The automated first-round review
-(see [pr_ai_review.md](pr_ai_review.md) once enabled) loads this file as its
-review rubric, so changing this file changes what the automated review checks.
+Human reviewers use it directly. GitHub Copilot code review cannot follow links,
+so it reads a condensed copy in `.github/copilot-instructions.md` (see
+[pr_ai_review.md](pr_ai_review.md) once enabled). When this file changes, update
+that copy in the same change.
 
-Every review reports each section below, even when the answer is that nothing
+A human review reports each section below, even when the answer is that nothing
 was found. A review that stays silent on a section is incomplete, because the
-reader cannot tell "checked, clean" from "not checked".
+reader cannot tell "checked, clean" from "not checked". Copilot comments inline
+on the diff and does not follow this structure, so a human still answers every
+section.
 
 Every finding cites a concrete `file:line` that can be verified against the
 diff. A finding without a verifiable location is a question for the author, not
@@ -84,8 +87,8 @@ mergeable or its CI is green on an older base.
 - If the merge cannot be simulated, say so and list what was not checked. Do not
   report a PR as safe to merge on this point without evidence.
 
-The automated review receives these facts from a deterministic script rather than
-inferring them. See [pr_ai_review.md](pr_ai_review.md).
+A workflow posts these facts as a comment, computed by a script rather than
+inferred by a model. See [pr_ai_review.md](pr_ai_review.md).
 
 ## Problem and root cause
 

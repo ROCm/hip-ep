@@ -1,65 +1,54 @@
-##
-## Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
-## Licensed under the MIT License.
-##
-
-# Automated first-round PR review. See docs/pr_ai_review.md.
 #
-# Inert until the repository variable PR_AI_REVIEW_ENABLED is 'true'. Even when
-# enabled, it only posts a comment when PR_AI_REVIEW_POST is 'true'; otherwise it
-# writes the review to the job summary (dry run).
+# Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+# Licensed under the MIT License.
+#
+
+# Posts one comment with merge-state facts computed by tools/pr-review/preflight.py:
+# how far the PR is behind main, whether merging main conflicts, which layers the
+# diff touches, and CI state on the head and on main. Code review comments come
+# from GitHub Copilot code review, not from this workflow. See docs/pr_ai_review.md.
+#
+# Inert until the repository variable PR_MERGE_FACTS_ENABLED is 'true'. Even when
+# enabled, it only posts when PR_MERGE_FACTS_POST is 'true'; otherwise it writes
+# the comment to the job summary (dry run).
 #
 # Security model:
-#   * This workflow runs from the default branch with repository secrets. It
-#     therefore must never build, check out, or execute pull request content.
-#     The PR head is fetched into a ref and read only through `git diff`; all
-#     scripts and the prompt come from the default-branch checkout.
-#   * Automatic runs and `/review` comments are limited to OWNER, MEMBER and
-#     COLLABORATOR authors. Other PRs wait for a trusted `/review` comment.
-#   * PR text and the diff reach shell steps only through files, never through
+#   * This workflow runs from the default branch with a write-scoped job token. It
+#     must never build, check out, or execute pull request content. The PR head is
+#     fetched into a ref and read only through git diff and merge-tree.
+#   * It uses no secrets beyond the job token and no model API. Nothing from the PR
+#     is sent to any external service.
+#   * PR text and branch names reach shell steps only through files, never through
 #     `${{ }}` interpolation into a script.
-#   * The job token cannot approve, request changes, or push; the model has no
-#     tools and its output is a comment.
+#   * The job token cannot approve, request changes, or push.
 
-name: PR AI review
+name: PR merge-state facts
 
 on:
   pull_request_target:
-    types: [opened, ready_for_review, reopened]
-  issue_comment:
-    types: [created]
+    types: [opened, reopened, ready_for_review, synchronize]
   workflow_dispatch:
     inputs:
       pr_number:
-        description: Pull request number to review
+        description: Pull request number
         required: true
         type: string
 
 permissions: {}
 
-# A comment that is not a /review command must not cancel a running review, so
-# it gets a unique group instead of the per-PR one.
 concurrency:
-  group: >-
-    pr-ai-review-${{ github.event.pull_request.number || github.event.issue.number || inputs.pr_number }}-${{
-    (github.event_name != 'issue_comment' || startsWith(github.event.comment.body, '/review')) && 'run' || github.run_id }}
+  group: pr-merge-facts-${{ github.event.pull_request.number || inputs.pr_number }}
   cancel-in-progress: true
 
 jobs:
-  review:
+  facts:
     if: >-
-      vars.PR_AI_REVIEW_ENABLED == 'true' && (
+      vars.PR_MERGE_FACTS_ENABLED == 'true' && (
         github.event_name == 'workflow_dispatch' ||
-        (github.event_name == 'pull_request_target' &&
-          !github.event.pull_request.draft &&
-          contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association)) ||
-        (github.event_name == 'issue_comment' &&
-          github.event.issue.pull_request &&
-          startsWith(github.event.comment.body, '/review') &&
-          contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association))
+        !github.event.pull_request.draft
       )
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 10
     permissions:
       contents: read
       pull-requests: write
@@ -79,7 +68,7 @@ jobs:
         id: pr
         uses: actions/github-script@v7
         env:
-          PR_NUMBER_RAW: ${{ github.event.pull_request.number || github.event.issue.number || inputs.pr_number }}
+          PR_NUMBER_RAW: ${{ github.event.pull_request.number || inputs.pr_number }}
         with:
           script: |
             const fs = require('fs');
@@ -93,17 +82,11 @@ jobs:
             const { owner, repo } = context.repo;
             const { data: pr } = await github.rest.pulls.get({ owner, repo, pull_number: number });
             if (pr.state !== 'open') {
-              core.info(`PR #${number} is ${pr.state}; nothing to review.`);
+              core.info(`PR #${number} is ${pr.state}; nothing to report.`);
               core.setOutput('skip', 'true');
               return;
             }
             const tmp = process.env.RUNNER_TEMP;
-            // PR text is untrusted: it goes to a file, never into a shell command.
-            fs.writeFileSync(path.join(tmp, 'pr-meta.json'), JSON.stringify({
-              title: pr.title,
-              author: pr.user.login,
-              body: pr.body || '',
-            }));
             const collect = async (ref, file) => {
               const runs = await github.paginate(github.rest.checks.listForRef, {
                 owner, repo, ref, per_page: 100,
@@ -134,14 +117,9 @@ jobs:
           git_fetch origin "+refs/pull/${PR_NUMBER}/head:refs/remotes/pr/head"
           git_fetch origin "+refs/heads/${PR_BASE_REF}:refs/remotes/pr/base"
           if [ "$(git rev-parse refs/remotes/pr/head)" != "$HEAD_SHA" ]; then
-            echo "PR head moved while the review was starting; rerun /review." >&2
+            echo "PR head moved while the facts were being computed; the next run will report it." >&2
             exit 1
           fi
-          # Never let a PR-controlled diff driver run: the work tree is the default branch,
-          # but be explicit.
-          git diff --no-ext-diff --no-textconv \
-            "$(git merge-base refs/remotes/pr/base refs/remotes/pr/head)" refs/remotes/pr/head \
-            > "$RUNNER_TEMP/pr.diff"
           python3 tools/pr-review/preflight.py \
             --base-ref "origin/${DEFAULT_BRANCH}" \
             --diff-base-ref refs/remotes/pr/base \
@@ -149,29 +127,16 @@ jobs:
             --checks-json "$RUNNER_TEMP/head-checks.json" \
             --main-checks-json "$RUNNER_TEMP/main-checks.json" \
             --md-out "$RUNNER_TEMP/facts.md"
+          {
+            echo "<!-- hip-ep-merge-facts -->"
+            echo "Facts for head \`${HEAD_SHA:0:10}\`. Computed by a script, not a model. Code review comments come from GitHub Copilot code review. This comment refreshes on each new commit."
+            echo
+            cat "$RUNNER_TEMP/facts.md"
+          } > "$RUNNER_TEMP/comment.md"
+          cat "$RUNNER_TEMP/comment.md" >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Generate the review
-        if: steps.pr.outputs.skip == 'false'
-        env:
-          PR_REVIEW_API_URL: ${{ vars.PR_REVIEW_API_URL }}
-          PR_REVIEW_API_KEY: ${{ secrets.PR_REVIEW_API_KEY }}
-          PR_REVIEW_MODEL: ${{ vars.PR_REVIEW_MODEL }}
-          HEAD_SHA: ${{ steps.pr.outputs.head_sha }}
-          REPO: ${{ github.repository }}
-        run: |
-          set -euo pipefail
-          python3 tools/pr-review/run_review.py \
-            --diff-file "$RUNNER_TEMP/pr.diff" \
-            --facts-md "$RUNNER_TEMP/facts.md" \
-            --pr-meta-json "$RUNNER_TEMP/pr-meta.json" \
-            --head-sha "$HEAD_SHA" \
-            --repo "$REPO" \
-            --out-md "$RUNNER_TEMP/review.md" \
-            --out-json "$RUNNER_TEMP/review.json"
-          cat "$RUNNER_TEMP/review.md" >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Post or update the review comment
-        if: steps.pr.outputs.skip == 'false' && vars.PR_AI_REVIEW_POST == 'true'
+      - name: Post or update the facts comment
+        if: steps.pr.outputs.skip == 'false' && vars.PR_MERGE_FACTS_POST == 'true'
         uses: actions/github-script@v7
         env:
           PR_NUMBER: ${{ steps.pr.outputs.number }}
@@ -181,8 +146,8 @@ jobs:
             const path = require('path');
             const { owner, repo } = context.repo;
             const issue_number = Number(process.env.PR_NUMBER);
-            const body = fs.readFileSync(path.join(process.env.RUNNER_TEMP, 'review.md'), 'utf8');
-            const marker = '<!-- hip-ep-ai-review -->';
+            const body = fs.readFileSync(path.join(process.env.RUNNER_TEMP, 'comment.md'), 'utf8');
+            const marker = '<!-- hip-ep-merge-facts -->';
             const comments = await github.paginate(github.rest.issues.listComments, {
               owner, repo, issue_number, per_page: 100,
             });

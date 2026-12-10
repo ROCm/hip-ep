@@ -2,91 +2,85 @@
 Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
 Licensed under the MIT License.
 -->
-# Calibrating the automated PR review
+# Calibrating the automated code review
 
-Before the [automated first-round review](pr_ai_review.md) posts on real PRs,
-measure it on PRs whose correct review is already known. Repeat the measurement
-whenever the model, `tools/pr-review/prompt.md`, or
-[`docs/pr_review_checklist.md`](pr_review_checklist.md) changes.
+Before relying on GitHub Copilot code review for first-round findings, measure
+its comments on pull requests whose correct review is already known. Repeat the
+measurement when the instructions in
+[`.github/copilot-instructions.md`](../.github/copilot-instructions.md) change.
+
+The measurement reads comments GitHub already posted. It runs no model and sends
+nothing to any service. See [pr_ai_review.md](pr_ai_review.md) for the overall
+design.
 
 ## What is measured
 
 | Metric | Meaning |
 |---|---|
-| Recall | Fraction of human-confirmed findings the reviewer reproduced (same file, line inside the labeled range, at least the labeled severity). |
-| Precision | Fraction of the reviewer's findings that match an expected or acceptable location. |
-| Blocking false positives | `blocking` findings that match nothing in the labels. These cost the most reviewer trust. |
-| Clean PRs with a blocking false positive | Of PRs a human found nothing blocking in, how many the reviewer flagged as blocking. |
+| Recall | Fraction of human-confirmed findings that Copilot commented on (same file, line inside the labeled range). |
+| Precision | Fraction of Copilot's comments that match an expected or acceptable location. |
+| Clean PRs flagged | PRs a human found nothing blocking in, on which Copilot commented at a location that is not acceptable. |
 
-Findings are matched by location, not wording, so the score does not depend on
-how the model phrases a point. The reviewer already guarantees every finding
-cites a line that exists in the diff, so precision measures relevance, not
-validity.
+Copilot does not grade severity, so every comment is recorded as `warning`.
+**Blocking false positives are therefore not meaningful for Copilot.** Use recall
+and precision. The `--max-blocking-fp` gate in `score.py` stays at its default
+and should not be used for Copilot.
+
+Findings are matched by location, not wording, so the score does not depend on how
+a comment is phrased.
 
 ## Build a label set
 
 Labels live in `tools/pr-review/calibration/labels/<pr-number>.json`. See
 `example.schema.json` there for the format.
 
-1. Pick PRs that were reviewed by a human who verified the claims against the
-   code. Include three kinds:
-   - PRs with a real, confirmed defect (the findings the reviewer must catch);
-   - PRs that were clean (`"expect_clean": true`), to measure false positives;
-   - a few PRs that are large or touch several layers, to exercise truncation and
-     the architecture section.
-2. For each confirmed defect, record the file, the line range that a reader would
-   cite, and the minimum severity. Record the section only when it matters.
-3. Add `acceptable` locations for points that are true but optional, so they are
-   not counted as false positives.
-4. Only label what was verified. A label taken from an unverified comment
-   teaches the calibration the wrong answer.
+1. Pick PRs that Copilot reviewed. Check the PR's review list for the Copilot
+   reviewer first. A PR with no Copilot comments scores as zero findings, which is
+   indistinguishable from a clean review, so it must not be used as a clean case
+   unless Copilot actually reviewed it.
+2. Include three kinds of PR: ones with confirmed defects, clean ones
+   (`"expect_clean": true`), and a few large or multi-layer ones.
+3. For each confirmed defect, record the file, the line range a reader would cite,
+   and the section if it matters.
+4. Add `acceptable` locations for true but optional points, so they are not counted
+   as false positives.
+5. Only label what a human verified against the code. A label taken from an
+   unverified comment teaches the measurement the wrong answer.
 
-Do not put an author's name, internal hostnames, or unreleased model names in
-label files; they are reviewed like any other file.
+Do not put an author's name or internal hostnames in label files.
 
 ## Run it
 
 ```bash
-export PR_REVIEW_API_URL=... PR_REVIEW_API_KEY=... PR_REVIEW_MODEL=...
-python tools/pr-review/replay.py --repo ROCm/hip-ep --prs 1234 1235 1236 --out-dir /tmp/replay
-python tools/pr-review/score.py --reviews-dir /tmp/replay
+python tools/pr-review/collect_copilot.py --repo ROCm/hip-ep --prs 1234 1235 1236 --out-dir /tmp/copilot
+python tools/pr-review/score.py --reviews-dir /tmp/copilot
 ```
 
-`replay.py` needs the `gh` CLI with read access and sends the PR diffs to the
-configured model endpoint. It does not compute merge-state facts, because those
-describe the present rather than the PR as it was reviewed; the reviewer is told
-so and reports that section as not checked.
+`collect_copilot.py` needs the `gh` CLI with read access. It keeps only comments
+from the Copilot reviewer, locates each at its current line, and skips outdated
+comments, which it reports as `skipped_unlocated` rather than guessing a location.
 
 `score.py` exits non-zero when a threshold is given and missed:
 
 ```bash
-python tools/pr-review/score.py --reviews-dir /tmp/replay \
-    --min-recall 0.6 --min-precision 0.5 --max-blocking-fp 1
+python tools/pr-review/score.py --reviews-dir /tmp/copilot --min-recall 0.6 --min-precision 0.5
 ```
 
-Run the replay at least three times and compare. The model is called at
-temperature 0 but is not guaranteed to be deterministic, so a metric that changes
-between identical runs is noise, not signal.
+## Gates for relying on the review
 
-## Suggested gates for enabling posting
+These are starting points. Agree on them with the maintainers and record the agreed
+values here before relying on them.
 
-These are starting points; agree on them with the maintainers before relying on
-them, and record the agreed values here.
+1. Label at least ten PRs, including at least three clean ones that Copilot reviewed.
+2. Require the agreed recall and precision floors.
+3. After relying on the review, spot-check its comments periodically and add each
+   disputed comment to the label set as `acceptable` or as a clean-PR case.
 
-1. Run in dry-run mode (`PR_AI_REVIEW_ENABLED=true`, `PR_AI_REVIEW_POST` unset) so
-   the review appears only in job summaries. Read a sample.
-2. Replay a label set of at least ten PRs, including at least three clean ones.
-3. Enable posting only when recall and precision meet the agreed floors and no
-   clean PR gets a blocking false positive.
-4. After enabling, spot-check posted comments periodically and add every
-   disputed finding to the label set as either `acceptable` or a clean-PR case.
+## Limits
 
-## Limits of this measurement
-
-- A small label set measures a few failure modes well and the rest not at all.
-  Treat a high score as "no regression on known cases", not as proof of review
-  quality.
-- Labels encode today's understanding. When the code or the rules change, revisit
-  the labels.
-- The reviewer sees only the diff. Defects that need code outside the diff can
-  surface only as questions, and are not scored as findings.
+- A small label set measures a few cases well and the rest not at all. A high score
+  means no regression on known cases, not proof of review quality.
+- Copilot's comments depend on the diff it saw and on the instructions at the time
+  it reviewed. Re-measure after changes to either.
+- Labels encode today's understanding. Revisit them when the code or the rules
+  change.
