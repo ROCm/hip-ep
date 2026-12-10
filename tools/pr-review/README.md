@@ -9,10 +9,16 @@ Tooling around the automated first-round pull request review. The rubric lives i
 
 | File | Purpose |
 |---|---|
-| `preflight.py` | Computes the facts that have exact answers (behind-main count, merge simulation, layers touched, CI state) so the reviewer is told them instead of guessing. |
-| `tests/` | GPU-free pytest tests. |
+| `preflight.py` | Computes the facts that have exact answers (behind-main count, merge simulation, layers touched, CI state) for the facts comment and for human reviewers. |
+| `tests/` | GPU-free, network-free pytest tests, including guardrails for the workflow's security properties and a check that the Copilot instructions cover the checklist. |
 
-All scripts use only the Python standard library and only read. They never
+The workflow that runs the facts is `.github/workflows/pr-merge-facts.yml`. The
+code review comes from GitHub Copilot code review, configured by
+`.github/copilot-instructions.md`. See
+[docs/pr_ai_review.md](../../docs/pr_ai_review.md) for triggers, the security
+model, and configuration.
+
+The script uses only the Python standard library and only reads. They never
 build, check out, or execute pull request content.
 
 ## Run the tests

@@ -220,7 +220,15 @@ def compute_facts(
     head_ref: str,
     head_checks: Any | None = None,
     main_checks: Any | None = None,
+    diff_base_ref: str | None = None,
 ) -> Facts:
+    """Compute the facts.
+
+    ``base_ref`` is what the PR is compared against for behind/ahead and the merge
+    simulation (normally the default branch). ``diff_base_ref`` is the PR's own
+    base, used to list changed files; it differs from ``base_ref`` for a PR that
+    targets another PR's branch, so the parent's changes are not attributed to it.
+    """
     base_sha = run_git(repo_dir, "rev-parse", base_ref).stdout.strip()
     head_sha = run_git(repo_dir, "rev-parse", head_ref).stdout.strip()
     merge_base = run_git(repo_dir, "merge-base", base_sha, head_sha).stdout.strip()
@@ -234,8 +242,12 @@ def compute_facts(
             repo_dir, "rev-list", "--count", f"{base_sha}..{head_sha}"
         ).stdout.strip()
     )
+    diff_base = run_git(repo_dir, "rev-parse", diff_base_ref or base_ref).stdout.strip()
+    diff_merge_base = run_git(
+        repo_dir, "merge-base", diff_base, head_sha
+    ).stdout.strip()
     changed = run_git(
-        repo_dir, "diff", "--name-only", merge_base, head_sha
+        repo_dir, "diff", "--name-only", diff_merge_base, head_sha
     ).stdout.splitlines()
     changed = sorted(f for f in changed if f)
     areas = classify_files(changed)
@@ -342,6 +354,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--repo-dir", default=".")
     parser.add_argument("--base-ref", default="origin/main")
     parser.add_argument("--head-ref", required=True)
+    parser.add_argument(
+        "--diff-base-ref",
+        help="the PR's own base when it differs from --base-ref (stacked PRs)",
+    )
     parser.add_argument("--checks-json", help="check_runs JSON for the PR head commit")
     parser.add_argument(
         "--main-checks-json", help="check_runs JSON for the base ref head commit"
@@ -356,6 +372,7 @@ def main(argv: list[str] | None = None) -> int:
         args.head_ref,
         head_checks=_load_json(args.checks_json),
         main_checks=_load_json(args.main_checks_json),
+        diff_base_ref=args.diff_base_ref,
     )
     markdown = render_markdown(facts)
     if args.json_out:

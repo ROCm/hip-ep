@@ -1,0 +1,162 @@
+##
+## Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+## Licensed under the MIT License.
+##
+
+# Posts one comment with merge-state facts computed by tools/pr-review/preflight.py:
+# how far the PR is behind main, whether merging main conflicts, which layers the
+# diff touches, and CI state on the head and on main. Code review comments come
+# from GitHub Copilot code review, not from this workflow. See docs/pr_ai_review.md.
+#
+# Inert until the repository variable PR_MERGE_FACTS_ENABLED is 'true'. Even when
+# enabled, it only posts when PR_MERGE_FACTS_POST is 'true'; otherwise it writes
+# the comment to the job summary (dry run).
+#
+# Security model:
+#   * This workflow runs from the default branch with a write-scoped job token. It
+#     must never build, check out, or execute pull request content. The PR head is
+#     fetched into a ref and read only through git diff and merge-tree.
+#   * It uses no secrets beyond the job token and no model API. Nothing from the PR
+#     is sent to any external service.
+#   * PR text and branch names reach shell steps only through files, never through
+#     `${{ }}` interpolation into a script.
+#   * The job token cannot approve, request changes, or push.
+
+name: PR merge-state facts
+
+on:
+  pull_request_target:
+    types: [opened, reopened, ready_for_review, synchronize]
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: Pull request number
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: pr-merge-facts-${{ github.event.pull_request.number || inputs.pr_number }}
+  cancel-in-progress: true
+
+jobs:
+  facts:
+    if: >-
+      vars.PR_MERGE_FACTS_ENABLED == 'true' && (
+        github.event_name == 'workflow_dispatch' ||
+        !github.event.pull_request.draft
+      )
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: write
+      checks: read
+    env:
+      DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+    steps:
+      - name: Check out the default branch (trusted scripts only)
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Resolve the pull request and collect CI state
+        id: pr
+        uses: actions/github-script@v7
+        env:
+          PR_NUMBER_RAW: ${{ github.event.pull_request.number || inputs.pr_number }}
+        with:
+          script: |
+            const fs = require('fs');
+            const path = require('path');
+            const raw = String(process.env.PR_NUMBER_RAW || '');
+            if (!/^[0-9]+$/.test(raw)) {
+              core.setFailed('pull request number is not numeric');
+              return;
+            }
+            const number = Number(raw);
+            const { owner, repo } = context.repo;
+            const { data: pr } = await github.rest.pulls.get({ owner, repo, pull_number: number });
+            if (pr.state !== 'open') {
+              core.info(`PR #${number} is ${pr.state}; nothing to report.`);
+              core.setOutput('skip', 'true');
+              return;
+            }
+            const tmp = process.env.RUNNER_TEMP;
+            const collect = async (ref, file) => {
+              const runs = await github.paginate(github.rest.checks.listForRef, {
+                owner, repo, ref, per_page: 100,
+              });
+              fs.writeFileSync(path.join(tmp, file), JSON.stringify(runs));
+            };
+            const { data: base } = await github.rest.repos.getBranch({
+              owner, repo, branch: process.env.DEFAULT_BRANCH,
+            });
+            await collect(pr.head.sha, 'head-checks.json');
+            await collect(base.commit.sha, 'main-checks.json');
+            core.setOutput('skip', 'false');
+            core.setOutput('number', String(number));
+            core.setOutput('head_sha', pr.head.sha);
+            core.setOutput('base_ref', pr.base.ref);
+
+      - name: Fetch the PR head as data and compute facts
+        if: steps.pr.outputs.skip == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ steps.pr.outputs.number }}
+          HEAD_SHA: ${{ steps.pr.outputs.head_sha }}
+          PR_BASE_REF: ${{ steps.pr.outputs.base_ref }}
+        run: |
+          set -euo pipefail
+          auth="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          git_fetch() { git -c "http.https://github.com/.extraheader=${auth}" fetch --no-tags --quiet "$@"; }
+          git_fetch origin "+refs/pull/${PR_NUMBER}/head:refs/remotes/pr/head"
+          git_fetch origin "+refs/heads/${PR_BASE_REF}:refs/remotes/pr/base"
+          if [ "$(git rev-parse refs/remotes/pr/head)" != "$HEAD_SHA" ]; then
+            echo "PR head moved while the facts were being computed; the next run will report it." >&2
+            exit 1
+          fi
+          python3 tools/pr-review/preflight.py \
+            --base-ref "origin/${DEFAULT_BRANCH}" \
+            --diff-base-ref refs/remotes/pr/base \
+            --head-ref refs/remotes/pr/head \
+            --checks-json "$RUNNER_TEMP/head-checks.json" \
+            --main-checks-json "$RUNNER_TEMP/main-checks.json" \
+            --md-out "$RUNNER_TEMP/facts.md"
+          {
+            echo "<!-- hip-ep-merge-facts -->"
+            echo "Facts for head \`${HEAD_SHA:0:10}\`. Computed by a script, not a model. Code review comments come from GitHub Copilot code review. This comment refreshes on each new commit."
+            echo
+            cat "$RUNNER_TEMP/facts.md"
+          } > "$RUNNER_TEMP/comment.md"
+          cat "$RUNNER_TEMP/comment.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Post or update the facts comment
+        if: steps.pr.outputs.skip == 'false' && vars.PR_MERGE_FACTS_POST == 'true'
+        uses: actions/github-script@v7
+        env:
+          PR_NUMBER: ${{ steps.pr.outputs.number }}
+        with:
+          script: |
+            const fs = require('fs');
+            const path = require('path');
+            const { owner, repo } = context.repo;
+            const issue_number = Number(process.env.PR_NUMBER);
+            const body = fs.readFileSync(path.join(process.env.RUNNER_TEMP, 'comment.md'), 'utf8');
+            const marker = '<!-- hip-ep-merge-facts -->';
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              owner, repo, issue_number, per_page: 100,
+            });
+            // Update only our own comment: marker present and authored by the Actions bot.
+            const existing = comments.find(
+              (c) => c.user && c.user.type === 'Bot' && c.body && c.body.includes(marker),
+            );
+            if (existing) {
+              await github.rest.issues.updateComment({ owner, repo, comment_id: existing.id, body });
+            } else {
+              await github.rest.issues.createComment({ owner, repo, issue_number, body });
+            }
