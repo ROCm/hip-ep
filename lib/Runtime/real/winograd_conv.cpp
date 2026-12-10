@@ -49,13 +49,17 @@ hipdnn_ep_op_state_construct_winograd_conv(RuntimeState *state, int32_t slot) {
   return 0;
 }
 
-int wrap_winograd_conv_aot(RuntimeState *state, int32_t op_state_slot,
-                           const void *input, const void *weights,
-                           const void *bias, void *output, int64_t N, int64_t C,
-                           int64_t H, int64_t W, int64_t K, int64_t waves,
-                           int64_t out_blocks, int64_t channel_split,
-                           int64_t fold_at_end, int64_t full_transform,
-                           int64_t act, double alpha, int64_t variants) {
+namespace {
+
+// wrap_winograd_conv_aot and, with a residual, wrap_winograd_conv_fused.
+int runWinogradConv(RuntimeState *state, int32_t op_state_slot,
+                    const void *input, const void *weights, const void *bias,
+                    const void *residual, void *output, int64_t N, int64_t C,
+                    int64_t H, int64_t W, int64_t K, int64_t waves,
+                    int64_t out_blocks, int64_t channel_split,
+                    int64_t fold_at_end, int64_t full_transform, int64_t act,
+                    double alpha, double post_scale, int64_t post_act,
+                    double post_alpha, int64_t variants) {
   // The generated code drops this status, so a failure must also land in the
   // device error flag that inference_compute reads after the stream sync.
   auto finish = [&](int status) {
@@ -117,12 +121,24 @@ int wrap_winograd_conv_aot(RuntimeState *state, int32_t op_state_slot,
                     (long long)channel_split, (long long)fold_at_end,
                     (long long)full_transform, (long long)variants,
                     bias ? 1 : 0);
-  int status = hip_winograd_f23_conv_f16(
-      stream, input, ws->store, bias, output, N, C, H, W, K,
-      static_cast<int>(waves), static_cast<int>(out_blocks),
-      static_cast<int>(channel_split), static_cast<int>(fold_at_end),
-      static_cast<int>(full_transform), static_cast<int>(act),
-      static_cast<float>(alpha), static_cast<int>(variants));
+  // The residual instances apply max(t, t * alpha2) after the add; alpha2 1
+  // is no activation.
+  int status =
+      residual
+          ? hip_winograd_f23_conv_f16_fused(
+                stream, input, ws->store, bias, residual, output, N, C, H, W, K,
+                static_cast<int>(waves), static_cast<int>(out_blocks),
+                static_cast<int>(channel_split), static_cast<int>(fold_at_end),
+                static_cast<int>(full_transform), static_cast<int>(act),
+                static_cast<float>(alpha), static_cast<float>(post_scale),
+                post_act ? static_cast<float>(post_alpha) : 1.0f, 1.0f,
+                static_cast<int>(variants | 4))
+          : hip_winograd_f23_conv_f16(
+                stream, input, ws->store, bias, output, N, C, H, W, K,
+                static_cast<int>(waves), static_cast<int>(out_blocks),
+                static_cast<int>(channel_split), static_cast<int>(fold_at_end),
+                static_cast<int>(full_transform), static_cast<int>(act),
+                static_cast<float>(alpha), static_cast<int>(variants));
   if (status != 0) {
     fprintf(stderr,
             "[REAL] wrap_winograd_conv_aot: %lldx%lldx%lldx%lld->%lld with "
@@ -135,4 +151,37 @@ int wrap_winograd_conv_aot(RuntimeState *state, int32_t op_state_slot,
     return finish(status);
   }
   return 0;
+}
+
+} // namespace
+
+int wrap_winograd_conv_aot(RuntimeState *state, int32_t op_state_slot,
+                           const void *input, const void *weights,
+                           const void *bias, void *output, int64_t N, int64_t C,
+                           int64_t H, int64_t W, int64_t K, int64_t waves,
+                           int64_t out_blocks, int64_t channel_split,
+                           int64_t fold_at_end, int64_t full_transform,
+                           int64_t act, double alpha, int64_t variants) {
+  return runWinogradConv(state, op_state_slot, input, weights, bias, nullptr,
+                         output, N, C, H, W, K, waves, out_blocks,
+                         channel_split, fold_at_end, full_transform, act, alpha,
+                         1.0, 0, 0.0, variants);
+}
+
+int wrap_winograd_conv_fused(
+    RuntimeState *state, int32_t op_state_slot, const void *input,
+    const void *weights, const void *bias, const void *residual, void *output,
+    int64_t N, int64_t C, int64_t H, int64_t W, int64_t K, int64_t waves,
+    int64_t out_blocks, int64_t channel_split, int64_t fold_at_end,
+    int64_t full_transform, int64_t act, double alpha, double post_scale,
+    int64_t post_act, double post_alpha, int64_t variants) {
+  if (!residual) {
+    fprintf(stderr, "[REAL] wrap_winograd_conv_fused: no residual\n");
+    hipdnn_ep_state_set_error_flag(state, -1);
+    return -1;
+  }
+  return runWinogradConv(state, op_state_slot, input, weights, bias, residual,
+                         output, N, C, H, W, K, waves, out_blocks,
+                         channel_split, fold_at_end, full_transform, act, alpha,
+                         post_scale, post_act, post_alpha, variants);
 }

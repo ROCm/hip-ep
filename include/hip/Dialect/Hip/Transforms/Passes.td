@@ -457,6 +457,12 @@ def WinogradConvPass : Pass<"hip-winograd-conv", "mlir::func::FuncOp"> {
 
     A `hip.leaky_relu`, or a `hip.max` with a zero constant (ReLU), that is the
     only user of the conv result moves into the op as its `activation`.
+    With `fuse-residual`, so does the chain
+    `[act] -> [hip.mul by a splat constant] -> hip.add(r) -> [act]` when the
+    conv has a bias and its shape is in the residual instances' class (even H
+    and W, K and C multiples of 16) and `r` has the result's type: `r` becomes
+    the op's `residual`, the constant its `post_scale` and the last activation
+    its `post_activation`. Every value in the chain must have one reader.
 
     With `table=<name>` the shape decision comes from that built-in per-arch
     table (WinogradTable.h): a row compiled as a shape-specialized kernel
@@ -474,7 +480,10 @@ def WinogradConvPass : Pass<"hip-winograd-conv", "mlir::func::FuncOp"> {
            "Built-in Winograd table to gate with (an arch name); empty = "
            "the shape rule">,
     Option<"specialize", "specialize", "bool", /*default=*/"true",
-           "Use the table's shape-specialized kernels">
+           "Use the table's shape-specialized kernels">,
+    Option<"fuseResidual", "fuse-residual", "bool", /*default=*/"true",
+           "Take a residual add (with an optional scale before it and an "
+           "activation after it) into the op">
   ];
   let dependentDialects = ["mlir::hip::HipDialect"];
 }

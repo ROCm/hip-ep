@@ -111,9 +111,14 @@ using ConvFn = int (*)(void *, const void *, const void *, const void *, void *,
                        int, int, int, int, float, int);
 using TransformFn = int (*)(void *, const void *, void *, int64_t, int64_t,
                             int);
+using FusedFn = int (*)(void *, const void *, const void *, const void *,
+                        const void *, void *, int64_t, int64_t, int64_t,
+                        int64_t, int64_t, int, int, int, int, int, int, float,
+                        float, float, float, int);
 struct KernelLib {
   ConvFn conv = nullptr;
   TransformFn transform = nullptr;
+  FusedFn fused = nullptr; // null in a library without residual instances
 };
 
 const KernelLib &kernelLib(llvm::StringRef arch) {
@@ -141,6 +146,8 @@ const KernelLib &kernelLib(llvm::StringRef arch) {
         librarySymbol(handle, "hip_winograd_f23_conv_f16"));
     it->second.transform = reinterpret_cast<TransformFn>(
         librarySymbol(handle, "hip_winograd_f23_weight_transform_f16"));
+    it->second.fused = reinterpret_cast<FusedFn>(
+        librarySymbol(handle, "hip_winograd_f23_conv_f16_fused"));
     if (it->second.conv && it->second.transform)
       break;
     it->second = KernelLib();
@@ -162,9 +169,26 @@ SmallVector<WinogradConfig> tuningCandidates(const WinogradConfig &pick) {
   return out;
 }
 
+// The configurations with a residual instance.
+bool hasResidualInstance(const WinogradConfig &c) {
+  return c.outBlocks == 1 && c.channelSplit == 1 &&
+         ((c.waves == 4 && c.foldAtEnd && !c.fullTransform) ||
+          (c.waves == 8 && c.foldAtEnd != c.fullTransform));
+}
+
+// A residual conv's configuration: `c` when it has a residual instance, else
+// the one the runtime falls back to for its filter store.
+WinogradConfig residualConfig(const WinogradConfig &c) {
+  if (hasResidualInstance(c))
+    return c;
+  return c.fullTransform ? makeConfig(8, 1, false, true)
+                         : makeConfig(4, 1, true, false);
+}
+
 struct TuneProblem {
   int64_t n, c, h, w, k;
   bool bias;
+  bool residual = false;
   float alpha;
   int variants;
   WinogradConfig pick;
@@ -180,8 +204,11 @@ WinogradConfig tune(TuneProblem &p, const KernelLib &lib) {
   const size_t g = 9 * p.k * p.c * 2, t = 12 * p.k * p.c * 2;
   // Buffers: x, weights g, store T, store g, bias, y. 256 guard bytes cover
   // the kernel's 16 around its input.
-  const std::vector<size_t> bytes = {x, g, t, g, static_cast<size_t>(p.k * 2),
-                                     y};
+  // A residual problem times the residual instances, reading a seventh
+  // buffer of the output's size.
+  std::vector<size_t> bytes = {x, g, t, g, static_cast<size_t>(p.k * 2), y};
+  if (p.residual)
+    bytes.push_back(y);
   HostLaunch setup = [&](void *stream, llvm::ArrayRef<void *> b) {
     return lib.transform(stream, b[1], b[2], p.k, p.c, 0) == 0 &&
            lib.transform(stream, b[1], b[3], p.k, p.c, 1) == 0;
@@ -189,6 +216,14 @@ WinogradConfig tune(TuneProblem &p, const KernelLib &lib) {
   std::vector<HostLaunch> launches;
   for (const WinogradConfig &c : p.candidates)
     launches.push_back([&p, &lib, c](void *stream, llvm::ArrayRef<void *> b) {
+      if (p.residual)
+        return lib.fused(stream, b[0], c.fullTransform ? b[3] : b[2], b[4],
+                         b[6], b[5], p.n, p.c, p.h, p.w, p.k,
+                         static_cast<int>(c.waves),
+                         static_cast<int>(c.outBlocks),
+                         static_cast<int>(c.channelSplit), c.foldAtEnd ? 1 : 0,
+                         c.fullTransform ? 1 : 0, 1, p.alpha, 1.0f, 1.0f, 1.0f,
+                         p.variants | 4) == 0;
       return lib.conv(stream, b[0], c.fullTransform ? b[3] : b[2],
                       p.bias ? b[4] : nullptr, b[5], p.n, p.c, p.h, p.w, p.k,
                       static_cast<int>(c.waves), static_cast<int>(c.outBlocks),
@@ -231,8 +266,9 @@ LogicalResult assignWinogradConfigs(ModuleOp module, llvm::raw_ostream *log,
   auto problemKey = [](WinogradConvOp op) {
     auto x = cast<ShapedType>(op.getInput().getType()).getShape();
     const int64_t k = cast<ShapedType>(op.getWeights().getType()).getDimSize(0);
-    return llvm::formatv("{0}x{1}x{2}x{3}->{4} {5}", x[0], x[1], x[2], x[3], k,
-                         op.getBias() ? "bias" : "nobias")
+    return llvm::formatv("{0}x{1}x{2}x{3}->{4} {5}{6}", x[0], x[1], x[2], x[3],
+                         k, op.getBias() ? "bias" : "nobias",
+                         op.getResidual() ? " residual" : "")
         .str();
   };
   const int variants = options.shapeClass ? 2 : 0;
@@ -258,10 +294,23 @@ LogicalResult assignWinogradConfigs(ModuleOp module, llvm::raw_ostream *log,
                     : 0.0f;
       p.variants = variants;
       p.pick = chooseWinogradConfig(x[0], x[1], x[2], x[3], k);
-      p.candidates = tuningCandidates(p.pick);
+      p.residual = static_cast<bool>(op.getResidual());
+      if (p.residual) {
+        p.pick = residualConfig(p.pick);
+        // The library may predate the residual instances: keep the pick.
+        p.candidates = {p.pick};
+        if (lib->fused)
+          for (const WinogradConfig &c : tuningCandidates(p.pick))
+            if (hasResidualInstance(c) && !sameConfig(c, p.pick))
+              p.candidates.push_back(c);
+      } else {
+        p.candidates = tuningCandidates(p.pick);
+      }
     });
     for (auto &entry : problems) {
       TuneProblem &p = entry.second;
+      if (p.residual && !lib->fused)
+        continue;
       p.pick = tune(p, *lib);
       if (!log)
         continue;
@@ -296,6 +345,10 @@ LogicalResult assignWinogradConfigs(ModuleOp module, llvm::raw_ostream *log,
     } else {
       config = chooseWinogradConfig(x[0], x[1], x[2], x[3], k);
     }
+    // A residual conv runs a residual instance (also under a forced
+    // configuration).
+    if (op.getResidual())
+      config = residualConfig(config);
     // A forced configuration is a runtime-shape instance.
     if (forced)
       op.setSpecializedAttr(BoolAttr::get(ctx, false));

@@ -132,3 +132,83 @@ module {
     return
   }
 }
+
+// -----
+
+module {
+  // A residual calls wrap_winograd_conv_fused: the residual pointer after the
+  // bias, then post_scale, post_act (1) and post_alpha after alpha, and
+  // variants with bit 2 (RES) set.
+  // CHECK-LABEL: llvm.func @winograd_residual
+  func.func @winograd_residual(%ctx: !hip.context,
+                               %x: memref<1x32x8x8xf16, 1>,
+                               %w: memref<16x32x3x3xf16, 1>,
+                               %b: memref<16xf16, 1>,
+                               %r: memref<1x16x8x8xf16, 1>,
+                               %y: memref<1x16x8x8xf16, 1>) {
+    // CHECK-DAG: %[[SCALE:.*]] = llvm.mlir.constant(2.500000e-01 : f64) : f64
+    // CHECK-DAG: %[[PALPHA:.*]] = llvm.mlir.constant(1.000000e-01 : f64) : f64
+    // CHECK-DAG: %[[VAR:.*]] = llvm.mlir.constant(6 : i64) : i64
+    // CHECK: llvm.call @wrap_winograd_conv_fused(%{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}, %[[SCALE]], %{{.*}}, %[[PALPHA]], %[[VAR]])
+    // CHECK-NOT: wrap_winograd_conv_aot(
+    hip.winograd_conv(%ctx) ins(%x, %w, %b : memref<1x32x8x8xf16, 1>,
+                                memref<16x32x3x3xf16, 1>, memref<16xf16, 1>)
+        residual(%r : memref<1x16x8x8xf16, 1>)
+        outs(%y : memref<1x16x8x8xf16, 1>)
+        {waves = 4 : i64, fold_at_end = true, shape_class = true,
+         post_scale = 0.25 : f64, post_activation = "leaky_relu",
+         post_alpha = 0.1 : f64}
+    return
+  }
+}
+
+// -----
+
+module {
+  func.func @winograd_residual_no_bias(%ctx: !hip.context,
+                                       %x: memref<1x32x8x8xf16, 1>,
+                                       %w: memref<16x32x3x3xf16, 1>,
+                                       %r: memref<1x16x8x8xf16, 1>,
+                                       %y: memref<1x16x8x8xf16, 1>) {
+    // expected-error @+1 {{requires a bias with a residual}}
+    hip.winograd_conv(%ctx) ins(%x, %w : memref<1x32x8x8xf16, 1>,
+                                memref<16x32x3x3xf16, 1>)
+        residual(%r : memref<1x16x8x8xf16, 1>)
+        outs(%y : memref<1x16x8x8xf16, 1>)
+    return
+  }
+}
+
+// -----
+
+module {
+  func.func @winograd_residual_odd_w(%ctx: !hip.context,
+                                     %x: memref<1x32x8x9xf16, 1>,
+                                     %w: memref<16x32x3x3xf16, 1>,
+                                     %b: memref<16xf16, 1>,
+                                     %r: memref<1x16x8x9xf16, 1>,
+                                     %y: memref<1x16x8x9xf16, 1>) {
+    // expected-error @+1 {{requires even H and W, K % 16 == 0 and C % 16 == 0 with a residual}}
+    hip.winograd_conv(%ctx) ins(%x, %w, %b : memref<1x32x8x9xf16, 1>,
+                                memref<16x32x3x3xf16, 1>, memref<16xf16, 1>)
+        residual(%r : memref<1x16x8x9xf16, 1>)
+        outs(%y : memref<1x16x8x9xf16, 1>)
+    return
+  }
+}
+
+// -----
+
+module {
+  func.func @winograd_post_without_residual(%ctx: !hip.context,
+                                            %x: memref<1x32x8x8xf16, 1>,
+                                            %w: memref<16x32x3x3xf16, 1>,
+                                            %y: memref<1x16x8x8xf16, 1>) {
+    // expected-error @+1 {{post_scale and post_activation need a residual}}
+    hip.winograd_conv(%ctx) ins(%x, %w : memref<1x32x8x8xf16, 1>,
+                                memref<16x32x3x3xf16, 1>)
+        outs(%y : memref<1x16x8x8xf16, 1>)
+        {post_activation = "relu"}
+    return
+  }
+}

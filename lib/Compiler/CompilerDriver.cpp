@@ -237,6 +237,13 @@ bool winogradSpecialize() {
   return value.empty() || hip_value_is_on(value);
 }
 
+// HIPDNN_EP_WINOGRAD_FUSE=0 leaves the residual adds after the Winograd
+// convs as separate ops (the residual instances off), to measure them.
+bool winogradFuseResidual() {
+  const std::string value = hip_get_env("HIPDNN_EP_WINOGRAD_FUSE");
+  return value.empty() || hip_value_is_on(value);
+}
+
 // HIPDNN_EP_WINOGRAD_CLASS=0 keeps the convs off the shape-class instances
 // (general runtime-shape instances only), to measure them.
 bool winogradShapeClass() {
@@ -313,6 +320,7 @@ std::string rocMlirArtifactTargetFor(const RocMlirSettings &settings,
         target += ":nospec";
       if (!winogradShapeClass())
         target += ":nocls";
+      target += winogradFuseResidual() ? ":res" : ":nores";
       if (autotune && !winogradTune())
         target += ":notune";
       if (std::string forced = hip_get_env("HIPDNN_EP_WINOGRAD_CONFIG");
@@ -689,7 +697,7 @@ bool CompilerDriver::runMLIRPasses(
       mlir::hip::addRocMlirFusionPasses(
           fusePm, fuseOpts, hip_get_env("HIPDNN_EP_ROCMLIR_FUSION_REPORT"),
           winograd, winograd ? winogradTableFor(fuseOpts.arch) : std::string(),
-          winogradSpecialize());
+          winogradSpecialize(), winogradFuseResidual());
       if (mlir::failed(fusePm.run(module))) {
         error_message = "rocMLIR fusion passes failed";
         return false;

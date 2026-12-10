@@ -182,7 +182,8 @@ void addRocMlirFusionPasses(OpPassManager &pm,
                             llvm::StringRef reportPath = "",
                             bool winograd = false,
                             llvm::StringRef winogradTable = "",
-                            bool winogradSpecialize = true);
+                            bool winogradSpecialize = true,
+                            bool winogradFuseResidual = true);
 
 struct RocMlirFusionPipelineOptions
     : PassPipelineOptions<RocMlirFusionPipelineOptions> {

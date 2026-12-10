@@ -950,6 +950,19 @@ int wrap_winograd_conv_aot(RuntimeState *state, int32_t op_state_slot,
                            int64_t fold_at_end, int64_t full_transform,
                            int64_t act, double alpha, int64_t variants);
 
+// wrap_winograd_conv_aot with a residual add after the activation (a
+// hip.winograd_conv with `residual`): output = post_act(act(conv + bias) *
+// post_scale + residual), with post_act max(t, t * post_alpha) when
+// post_act != 0. The residual is [N, K, H, W] like the output and is read
+// only; variants as above, plus bit 2 (set by the compiler).
+int wrap_winograd_conv_fused(
+    RuntimeState *state, int32_t op_state_slot, const void *input,
+    const void *weights, const void *bias, const void *residual, void *output,
+    int64_t N, int64_t C, int64_t H, int64_t W, int64_t K, int64_t waves,
+    int64_t out_blocks, int64_t channel_split, int64_t fold_at_end,
+    int64_t full_transform, int64_t act, double alpha, double post_scale,
+    int64_t post_act, double post_alpha, int64_t variants);
+
 // Fills `count` elements of `element_bytes` (1, 2 or 4) at `buffer` with the
 // low bits of `pattern`, on the state's stream. The generated IR calls it
 // before wrap_rocmlir for each kernel argument that rocMLIR marks

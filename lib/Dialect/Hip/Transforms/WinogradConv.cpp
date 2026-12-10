@@ -218,32 +218,140 @@ bool isZeroSplat(Value value) {
                       [](const APFloat &v) { return v.isZero(); });
 }
 
+// The splat value of a constant with at most 64 elements.
+std::optional<double> splatValue(Value value) {
+  auto constant = value.getDefiningOp<ConstantOp>();
+  auto type = dyn_cast<RankedTensorType>(value.getType());
+  if (!constant || !type || !type.hasStaticShape() ||
+      type.getNumElements() > 64 || !type.getElementType().isF16())
+    return std::nullopt;
+  FailureOr<DenseElementsAttr> data = readConstantData(constant, type);
+  if (failed(data))
+    return std::nullopt;
+  auto values = data->getValues<APFloat>();
+  if (values.empty())
+    return std::nullopt;
+  const APFloat first = *values.begin();
+  if (!llvm::all_of(values,
+                    [&](const APFloat &v) { return v.bitwiseIsEqual(first); }))
+    return std::nullopt;
+  return first.convertToDouble();
+}
+
+// The ops after the conv that the kernel takes:
+//   conv -> [act] -> [Mul(x, scalar)] -> Add(x, r) -> [act]
+// with act a LeakyRelu or a ReLU (hip.max with zero), every intermediate
+// value read once and of the conv result's type. Without the residual part,
+// only the activation.
 struct Epilogue {
-  Operation *op = nullptr;
+  SmallVector<Operation *, 4> ops; // in order; the last one is replaced
   StringRef activation = "none";
   double alpha = 0.0;
-  Value output;
+  Value residual;
+  double scale = 1.0;
+  StringRef postActivation = "none";
+  double postAlpha = 0.0;
 };
 
-// The activation that consumes the conv result alone and keeps its type.
-Epilogue findEpilogue(ConvOp conv) {
-  Epilogue e;
-  Value result = conv->getResult(0);
-  if (!result.hasOneUse())
-    return e;
-  Operation *user = *result.getUsers().begin();
+// The single reader of `value` when it keeps the type, else null.
+Operation *soleReader(Value value) {
+  if (!value.hasOneUse())
+    return nullptr;
+  Operation *user = *value.getUsers().begin();
   if (user->getNumResults() != 1 ||
-      user->getResult(0).getType() != result.getType())
-    return e;
+      user->getResult(0).getType() != value.getType())
+    return nullptr;
+  return user;
+}
+
+// `user` as an activation of `value`: a LeakyRelu or a ReLU (max with 0).
+bool matchActivation(Operation *user, Value value, StringRef &activation,
+                     double &alpha) {
+  if (!user)
+    return false;
   if (auto leaky = dyn_cast<LeakyReluOp>(user)) {
-    e = {user, "leaky_relu", leaky.getAlpha().convertToDouble(),
-         leaky.getOutput()};
-  } else if (auto max = dyn_cast<MaxOp>(user)) {
-    Value other = max.getLhs() == result ? max.getRhs() : max.getLhs();
-    if (isZeroSplat(other))
-      e = {user, "relu", 0.0, max.getOutput()};
+    activation = "leaky_relu";
+    alpha = leaky.getAlpha().convertToDouble();
+    return true;
   }
-  return e;
+  if (auto max = dyn_cast<MaxOp>(user)) {
+    Value other = max.getLhs() == value ? max.getRhs() : max.getLhs();
+    if (isZeroSplat(other)) {
+      activation = "relu";
+      alpha = 0.0;
+      return true;
+    }
+  }
+  return false;
+}
+
+// The other operand of a binary `op` that reads `value`.
+Value otherOperand(Operation *op, Value value) {
+  if (op->getNumOperands() < 3)
+    return {};
+  // Binary hip ops: (ctx, lhs, rhs, output).
+  Value lhs = op->getOperand(1), rhs = op->getOperand(2);
+  if (lhs == value && rhs != value)
+    return rhs;
+  if (rhs == value && lhs != value)
+    return lhs;
+  return {};
+}
+
+// The residual instances are shape-class kernels: a bias, an even H and W,
+// K and C multiples of 16.
+bool residualShapeOk(ConvOp conv) {
+  auto x = cast<RankedTensorType>(conv.getInput().getType()).getShape();
+  const int64_t k =
+      cast<RankedTensorType>(conv.getWeights().getType()).getDimSize(0);
+  return conv.getBias() && x[2] % 2 == 0 && x[3] % 2 == 0 && k % 16 == 0 &&
+         x[1] % 16 == 0;
+}
+
+Epilogue findEpilogue(ConvOp conv, bool fuseResidual) {
+  Epilogue e;
+  Value value = conv->getResult(0);
+  Operation *user = soleReader(value);
+  if (matchActivation(user, value, e.activation, e.alpha)) {
+    e.ops.push_back(user);
+    value = user->getResult(0);
+    user = soleReader(value);
+  }
+  if (!fuseResidual || !user || !residualShapeOk(conv))
+    return e;
+  Epilogue r = e;
+  if (isa<MulOp>(user)) {
+    std::optional<double> scale = splatValue(otherOperand(user, value));
+    if (!scale)
+      return e;
+    r.scale = *scale;
+    r.ops.push_back(user);
+    value = user->getResult(0);
+    user = soleReader(value);
+  }
+  if (!user || !isa<AddOp>(user))
+    return e;
+  Value residual = otherOperand(user, value);
+  // Same shape and type as the result (no broadcast); a view the rocMLIR
+  // kernel would read in place would cost a copy here.
+  if (!residual || residual.getType() != value.getType() ||
+      isAbsorbedView(residual))
+    return e;
+  r.residual = residual;
+  r.ops.push_back(user);
+  value = user->getResult(0);
+  user = soleReader(value);
+  if (matchActivation(user, value, r.postActivation, r.postAlpha))
+    r.ops.push_back(user);
+  return r;
+}
+
+// The configurations with a residual instance (4,1,1,1,0, 8,1,1,0,1 and
+// 8,1,1,1,0).
+bool hasResidualInstance(const WinogradKernelDigits &k) {
+  return k.outBlocks == 1 && k.channelSplit == 1 &&
+         ((k.waves == 4 && k.foldAtEnd && !k.fullTransform) ||
+          (k.waves == 8 && k.foldAtEnd != k.fullTransform));
 }
 
 struct WinogradConvPass : public impl::WinogradConvPassBase<WinogradConvPass> {
@@ -266,14 +374,22 @@ struct WinogradConvPass : public impl::WinogradConvPassBase<WinogradConvPass> {
     });
     IRRewriter rewriter(&getContext());
     for (auto [conv, d] : convs) {
-      Epilogue e = findEpilogue(conv);
-      Operation *replaced = e.op ? e.op : conv.getOperation();
-      Value output = e.op ? e.output : conv.getOutput();
+      Epilogue e = findEpilogue(conv, fuseResidual);
+      if (e.residual) {
+        // A fused op runs a residual instance: a table row's kernel without
+        // one, or a specialized kernel, leaves the choice to the compiler.
+        if (d.kernel.waves != 0 && !hasResidualInstance(d.kernel))
+          d.kernel = WinogradKernelDigits();
+        d.specialized = false;
+      }
+      Operation *replaced = e.ops.empty() ? conv.getOperation() : e.ops.back();
+      auto dps = cast<DestinationStyleOpInterface>(replaced);
+      Value output = dps.getDpsInitOperand(0)->get();
       rewriter.setInsertionPoint(replaced);
       auto wg = WinogradConvOp::create(
           rewriter, conv.getLoc(), replaced->getResultTypes(), conv.getCtx(),
-          conv.getInput(), conv.getWeights(), conv.getBias(), output,
-          rewriter.getStringAttr(e.activation),
+          conv.getInput(), conv.getWeights(), conv.getBias(), e.residual,
+          output, rewriter.getStringAttr(e.activation),
           rewriter.getF64FloatAttr(e.alpha),
           /*waves=*/rewriter.getI64IntegerAttr(d.kernel.waves),
           /*out_blocks=*/rewriter.getI64IntegerAttr(d.kernel.outBlocks),
@@ -281,10 +397,19 @@ struct WinogradConvPass : public impl::WinogradConvPassBase<WinogradConvPass> {
           /*fold_at_end=*/rewriter.getBoolAttr(d.kernel.foldAtEnd),
           /*full_transform=*/rewriter.getBoolAttr(d.kernel.fullTransform),
           /*input_guard_bytes=*/rewriter.getI64IntegerAttr(0),
-          /*specialized=*/rewriter.getBoolAttr(d.specialized));
+          /*specialized=*/rewriter.getBoolAttr(d.specialized),
+          /*shape_class=*/rewriter.getBoolAttr(false),
+          /*post_scale=*/rewriter.getF64FloatAttr(e.scale),
+          /*post_activation=*/rewriter.getStringAttr(e.postActivation),
+          /*post_alpha=*/rewriter.getF64FloatAttr(e.postAlpha));
       rewriter.replaceOp(replaced, wg->getResults());
-      if (e.op)
+      // The other matched ops, last to first (each one's only reader is
+      // gone), then the conv.
+      if (!e.ops.empty()) {
+        for (Operation *op : llvm::reverse(ArrayRef(e.ops).drop_back()))
+          rewriter.eraseOp(op);
         rewriter.eraseOp(conv);
+      }
     }
   }
 };

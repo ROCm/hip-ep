@@ -168,6 +168,7 @@ def _make_pooled_model(n, in_c, out_c, h, w, pre, input_is_output=False, seed=11
 # is a file the EP writes, unlike its stderr log, which pytest's capture does
 # not see on Windows (the EP's static C runtime keeps its own stderr handle).
 _WINOGRAD_OP = re.compile(r"= hip\.winograd_conv\(.*?\{([^}]*)\}")
+_RESIDUAL_OP = re.compile(r"= hip\.winograd_conv\([^\n]*\bresidual\(")
 _WINOGRAD_ATTRS = [
     ("nw", "waves", "0"),
     ("kw", "out_blocks", "1"),
@@ -206,7 +207,8 @@ def _run_expecting_one_winograd(
         old.unlink()
     monkeypatch.setenv("HIPDNN_EP_IR_DUMP_PATH", str(dump_dir / "ir.mlir"))
     monkeypatch.setenv("HIPDNN_EP_IR_DUMP_AFTER_ONLY", "1")
-    actual, expected = model_runner.run_sample(model, [x])
+    inputs = x if isinstance(x, list) else [x]
+    actual, expected = model_runner.run_sample(model, inputs)
     dumps = sorted(dump_dir.glob("*.mlir"))
     assert dumps, "HIPDNN_EP_IR_DUMP_PATH produced no IR"
     ir = dumps[0].read_text(encoding="utf-8", errors="replace")
@@ -215,6 +217,7 @@ def _run_expecting_one_winograd(
         f"expected one Winograd conv, the compiled IR has {len(configured)}"
     )
     if attrs is not None:
+        attrs["_residual"] = len(_RESIDUAL_OP.findall(ir))
         for item in configured[0].split(","):
             name, _, value = item.partition("=")
             attrs[name.strip()] = value.split(":")[0].strip()
@@ -623,3 +626,170 @@ class TestConvWinogradTune:
         assert _config_text(tuned) in allowed, (tuned, rule)
         compare_outputs(actual, expected, atol=2e-2, rtol=2e-2, cos_threshold=0.999)
         _check_corner_tiles(actual[0], expected[0], 1, h, w)
+
+
+# The residual tails that hip-winograd-conv takes into the op, as
+# (activation before the add, scale, activation after the add).
+_RESIDUAL_TAILS = {
+    "add": (None, None, None),
+    "relu_add": ("relu", None, None),
+    "add_leaky": (None, None, "leaky_relu"),
+    "rrdb": ("leaky_relu", 0.2, None),
+    "relu_add_relu": ("relu", None, "relu"),
+    "leaky_scale_add_leaky": ("leaky_relu", 0.5, "leaky_relu"),
+}
+
+
+def _act_node(kind, src, dst):
+    if kind == "relu":
+        return helper.make_node("Relu", [src], [dst])
+    return helper.make_node("LeakyRelu", [src], [dst], alpha=0.1)
+
+
+def _make_residual_model(n, c, k, h, w, tail, with_residual=True, seed=29):
+    """Relu -> fp16 Conv 3x3 + bias, then the tail: [act] -> [Mul scale] ->
+    Add(r) -> [act], r a second input [n, k, h, w]. With_residual False stops
+    after the first activation (the conv output y1 the add would read)."""
+    pre, scale, post = _RESIDUAL_TAILS[tail]
+    rng = np.random.default_rng(seed)
+    wscale = 1.0 / np.sqrt(9.0 * c)
+    inits = [
+        numpy_helper.from_array(
+            rng.uniform(-wscale, wscale, [k, c, 3, 3]).astype(np.float16), "w"
+        ),
+        numpy_helper.from_array(rng.uniform(-0.5, 0.5, [k]).astype(np.float16), "b"),
+    ]
+    nodes = [
+        helper.make_node("Relu", ["x"], ["xr"]),
+        helper.make_node(
+            "Conv", ["xr", "w", "b"], ["c"], kernel_shape=[3, 3], pads=[1, 1, 1, 1]
+        ),
+    ]
+    v = "c"
+    if pre:
+        nodes.append(_act_node(pre, v, "a1"))
+        v = "a1"
+    inputs = [helper.make_tensor_value_info("x", TensorProto.FLOAT16, [n, c, h, w])]
+    if with_residual:
+        if scale is not None:
+            inits.append(numpy_helper.from_array(np.array([scale], np.float16), "s"))
+            nodes.append(helper.make_node("Mul", [v, "s"], ["m"]))
+            v = "m"
+        nodes.append(helper.make_node("Add", [v, "r"], ["s1"]))
+        v = "s1"
+        if post:
+            nodes.append(_act_node(post, v, "a2"))
+            v = "a2"
+        inputs.append(
+            helper.make_tensor_value_info("r", TensorProto.FLOAT16, [n, k, h, w])
+        )
+    nodes.append(helper.make_node("Identity", [v], ["y"]))
+    return make_model_from_nodes(
+        nodes,
+        inputs,
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT16, [n, k, h, w])],
+        initializers=inits,
+    )
+
+
+def _ulp16(values):
+    """The fp16 spacing at |values| (float64)."""
+    return np.spacing(np.abs(values).astype(np.float16)).astype(np.float64)
+
+
+class TestConvWinogradResidual:
+    """conv + bias -> [act] -> [* scale] -> + r -> [act] runs as one residual
+    instance (HIPDNN_EP_WINOGRAD_FUSE, on by default): r = 0 without a scale
+    or activations matches the unfused ops exactly, any r stays within the
+    rounding of the unfused intermediate, and the result matches the CPU EP."""
+
+    @pytest.mark.parametrize("config", _CLASS_INSTANCES)
+    @pytest.mark.parametrize("tail", sorted(_RESIDUAL_TAILS))
+    def test_residual_instance(self, model_runner, monkeypatch, tmp_path, config, tail):
+        n, c, k, h, w = 2, 32, 48, 20, 24
+        rng = np.random.default_rng(101)
+        x = rng.uniform(-1.0, 1.0, [n, c, h, w]).astype(np.float16)
+        r = rng.uniform(-1.0, 1.0, [n, k, h, w]).astype(np.float16)
+        monkeypatch.setenv("HIPDNN_EP_WINOGRAD_CONFIG", config)
+        model = _make_residual_model(n, c, k, h, w, tail)
+        attrs = {}
+        fused, expected, _ = _run_expecting_one_winograd(
+            model_runner, monkeypatch, tmp_path, model, [x, r], attrs
+        )
+        assert attrs["_residual"] == 1, "the residual add was not fused"
+        compare_outputs(fused, expected, atol=2e-2, rtol=2e-2, cos_threshold=0.999)
+
+        # Against the unfused conv output y1 (the same instance's arithmetic,
+        # rounded to half), finished in float64.
+        pre, scale, post = _RESIDUAL_TAILS[tail]
+        y1_model = _make_residual_model(n, c, k, h, w, tail, with_residual=False)
+        y1, _, _ = _run_expecting_one_winograd(
+            model_runner, monkeypatch, tmp_path, y1_model, [x]
+        )
+        y1 = np.asarray(y1[0]).astype(np.float64)
+        s = float(np.float16(scale)) if scale is not None else 1.0
+        ref = y1 * s + r.astype(np.float64)
+        slope = 1.0
+        if post == "relu":
+            ref = np.maximum(ref, 0.0)
+        elif post == "leaky_relu":
+            slope = float(np.float32(0.1))
+            ref = np.maximum(ref, ref * slope)
+        bound = 0.5 * _ulp16(y1) * abs(s) + 0.5 * _ulp16(ref) + 1e-6
+        err = np.abs(np.asarray(fused[0]).astype(np.float64) - ref)
+        worst = np.unravel_index(np.argmax(err - bound), err.shape)
+        assert np.all(err <= bound), (
+            f"fused output off by {err[worst]} at {worst} (bound {bound[worst]})"
+        )
+
+    @pytest.mark.parametrize("config", _CLASS_INSTANCES)
+    def test_zero_residual_matches_unfused(
+        self, model_runner, monkeypatch, tmp_path, config
+    ):
+        """conv + bias + 0 fused equals the unfused conv + bias (== ignores
+        the sign of zero, which the add of +0 changes)."""
+        n, c, k, h, w = 1, 16, 16, 8, 10
+        rng = np.random.default_rng(103)
+        x = rng.uniform(-1.0, 1.0, [n, c, h, w]).astype(np.float16)
+        r = np.zeros([n, k, h, w], np.float16)
+        monkeypatch.setenv("HIPDNN_EP_WINOGRAD_CONFIG", config)
+        attrs = {}
+        fused, _, _ = _run_expecting_one_winograd(
+            model_runner,
+            monkeypatch,
+            tmp_path,
+            _make_residual_model(n, c, k, h, w, "add"),
+            [x, r],
+            attrs,
+        )
+        assert attrs["_residual"] == 1
+        plain, _, _ = _run_expecting_one_winograd(
+            model_runner,
+            monkeypatch,
+            tmp_path,
+            _make_residual_model(n, c, k, h, w, "add", with_residual=False),
+            [x],
+        )
+        assert np.array_equal(
+            np.asarray(fused[0]).astype(np.float32),
+            np.asarray(plain[0]).astype(np.float32),
+        ), "conv + bias + 0 differs from conv + bias"
+
+    def test_fuse_off(self, model_runner, monkeypatch, tmp_path):
+        """HIPDNN_EP_WINOGRAD_FUSE=0 leaves the add as its own op."""
+        n, c, k, h, w = 1, 32, 32, 16, 16
+        rng = np.random.default_rng(107)
+        x = rng.uniform(-1.0, 1.0, [n, c, h, w]).astype(np.float16)
+        r = rng.uniform(-1.0, 1.0, [n, k, h, w]).astype(np.float16)
+        monkeypatch.setenv("HIPDNN_EP_WINOGRAD_FUSE", "0")
+        attrs = {}
+        actual, expected, _ = _run_expecting_one_winograd(
+            model_runner,
+            monkeypatch,
+            tmp_path,
+            _make_residual_model(n, c, k, h, w, "relu_add"),
+            [x, r],
+            attrs,
+        )
+        assert attrs["_residual"] == 0
+        compare_outputs(actual, expected, atol=2e-2, rtol=2e-2, cos_threshold=0.999)

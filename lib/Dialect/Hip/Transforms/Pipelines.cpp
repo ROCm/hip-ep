@@ -603,11 +603,12 @@ void mlir::hip::buildRocMlirPipeline(
 void mlir::hip::addRocMlirFusionPasses(
     OpPassManager &pm, const FuseRocMlirAnchorPassOptions &fuseOptions,
     llvm::StringRef reportPath, bool winograd, llvm::StringRef winogradTable,
-    bool winogradSpecialize) {
+    bool winogradSpecialize, bool winogradFuseResidual) {
   if (winograd) {
     WinogradConvPassOptions winogradOptions;
     winogradOptions.table = winogradTable.str();
     winogradOptions.specialize = winogradSpecialize;
+    winogradOptions.fuseResidual = winogradFuseResidual;
     pm.addNestedPass<func::FuncOp>(createWinogradConvPass(winogradOptions));
   }
   pm.addNestedPass<func::FuncOp>(createHoistPointwiseOverViewsPass());

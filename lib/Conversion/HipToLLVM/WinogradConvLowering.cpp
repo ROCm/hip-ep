@@ -20,6 +20,12 @@ namespace {
 // the instance at run time. variants: 1 = `specialized` (the instance built
 // for this shape), 2 = `shape_class` (the instance built for its class). The
 // runtime builds the filter store from %w once per op state.
+//
+// With a residual %r:
+//   -> wrap_winograd_conv_fused(state, slot, x, w, b, r, y, N, C, H, W, K,
+//                               waves, out_blocks, channel_split, fold_at_end,
+//                               full_transform, act, alpha, post_scale,
+//                               post_act, post_alpha, variants | 4)
 struct WinogradConvOpLowering : public ConvertOpToLLVMPattern<WinogradConvOp> {
   using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
 
@@ -65,6 +71,62 @@ struct WinogradConvOpLowering : public ConvertOpToLLVMPattern<WinogradConvOp> {
         activation == "leaky_relu" ? op.getAlpha().convertToDouble() : 0.0;
     Value alphaValue = LLVM::ConstantOp::create(
         rewriter, loc, f64Type, rewriter.getF64FloatAttr(alpha));
+    const int64_t variants =
+        (op.getSpecialized() ? 1 : 0) | (op.getShapeClass() ? 2 : 0);
+
+    if (op.getResidual()) {
+      // The residual may be a packed concat slot too: alignedPtr + offset.
+      Value residual = extractMemRefDataPtr(
+          adaptor.getResidual(), cast<MemRefType>(op.getResidual().getType()),
+          getTypeConverter(), rewriter, loc);
+      if (!residual)
+        return rewriter.notifyMatchFailure(op,
+                                           "winograd_conv residual pointer");
+      StringRef postActivation = op.getPostActivation();
+      const double postAlpha = postActivation == "leaky_relu"
+                                   ? op.getPostAlpha().convertToDouble()
+                                   : 0.0;
+      auto f64Const = [&](double v) -> Value {
+        return LLVM::ConstantOp::create(rewriter, loc, f64Type,
+                                        rewriter.getF64FloatAttr(v));
+      };
+      SmallVector<Type, 23> fusedTypes = {
+          ptrType, i32Type, ptrType, ptrType, ptrType, ptrType,
+          ptrType, i64Type, i64Type, i64Type, i64Type, i64Type,
+          i64Type, i64Type, i64Type, i64Type, i64Type, i64Type,
+          f64Type, f64Type, i64Type, f64Type, i64Type};
+      FailureOr<LLVM::LLVMFuncOp> fusedFn = LLVM::lookupOrCreateFn(
+          rewriter, module, kWrapWinogradConvFused, fusedTypes, i32Type);
+      if (failed(fusedFn))
+        return failure();
+      SmallVector<Value, 23> fusedArgs = {
+          adaptor.getCtx(),
+          getOpStateSlotValue(op, rewriter, loc),
+          input,
+          weights,
+          bias,
+          residual,
+          output,
+          i64Const(x[0]),
+          i64Const(x[1]),
+          i64Const(x[2]),
+          i64Const(x[3]),
+          i64Const(K),
+          i64Const(op.getWaves()),
+          i64Const(op.getOutBlocks()),
+          i64Const(op.getChannelSplit()),
+          i64Const(op.getFoldAtEnd() ? 1 : 0),
+          i64Const(op.getFullTransform() ? 1 : 0),
+          i64Const(act ? 1 : 0),
+          alphaValue,
+          f64Const(op.getPostScale().convertToDouble()),
+          i64Const(postActivation != "none" ? 1 : 0),
+          f64Const(postAlpha),
+          i64Const(variants | 4)};
+      LLVM::CallOp::create(rewriter, loc, *fusedFn, fusedArgs);
+      rewriter.eraseOp(op);
+      return success();
+    }
 
     SmallVector<Type, 19> paramTypes = {
         ptrType, i32Type, ptrType, ptrType, ptrType, ptrType, i64Type,
@@ -74,26 +136,25 @@ struct WinogradConvOpLowering : public ConvertOpToLLVMPattern<WinogradConvOp> {
         rewriter, module, kWrapWinogradConv, paramTypes, i32Type);
     if (failed(funcOp))
       return failure();
-    SmallVector<Value, 19> args = {
-        adaptor.getCtx(),
-        getOpStateSlotValue(op, rewriter, loc),
-        input,
-        weights,
-        bias,
-        output,
-        i64Const(x[0]),
-        i64Const(x[1]),
-        i64Const(x[2]),
-        i64Const(x[3]),
-        i64Const(K),
-        i64Const(op.getWaves()),
-        i64Const(op.getOutBlocks()),
-        i64Const(op.getChannelSplit()),
-        i64Const(op.getFoldAtEnd() ? 1 : 0),
-        i64Const(op.getFullTransform() ? 1 : 0),
-        i64Const(act ? 1 : 0),
-        alphaValue,
-        i64Const((op.getSpecialized() ? 1 : 0) | (op.getShapeClass() ? 2 : 0))};
+    SmallVector<Value, 19> args = {adaptor.getCtx(),
+                                   getOpStateSlotValue(op, rewriter, loc),
+                                   input,
+                                   weights,
+                                   bias,
+                                   output,
+                                   i64Const(x[0]),
+                                   i64Const(x[1]),
+                                   i64Const(x[2]),
+                                   i64Const(x[3]),
+                                   i64Const(K),
+                                   i64Const(op.getWaves()),
+                                   i64Const(op.getOutBlocks()),
+                                   i64Const(op.getChannelSplit()),
+                                   i64Const(op.getFoldAtEnd() ? 1 : 0),
+                                   i64Const(op.getFullTransform() ? 1 : 0),
+                                   i64Const(act ? 1 : 0),
+                                   alphaValue,
+                                   i64Const(variants)};
     LLVM::CallOp::create(rewriter, loc, *funcOp, args);
     rewriter.eraseOp(op);
     return success();

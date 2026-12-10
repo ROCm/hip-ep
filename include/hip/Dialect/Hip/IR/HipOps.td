@@ -824,7 +824,8 @@ def Hip_ConvTransposeOp : Hip_DpsOp_AutoReify<
 }
 
 def Hip_WinogradConvOp : Hip_DpsOp_AutoReify<
-    "winograd_conv", /*traits=*/[OpStateOpInterface]> {
+    "winograd_conv", /*traits=*/[OpStateOpInterface,
+                                  AttrSizedOperandSegments]> {
   let summary = "fp16 3x3 conv as one fused Winograd F(2x2, 3x3) kernel";
   let description = [{
     A 2D fp16 convolution with a 3x3 filter, stride 1, dilation 1, padding 1
@@ -857,9 +858,17 @@ def Hip_WinogradConvOp : Hip_DpsOp_AutoReify<
     `hip-winograd-guard-inputs` copies any other input into a pooled buffer,
     and the lowering rejects an input that is not a view of `hip.get_pool`.
 
+    `residual` (optional, with a bias and a shape in the class with one
+    output block) adds a tensor of the output's type after the activation:
+    `y = post_act(act(conv + bias) * post_scale + residual)`, in fp32 on the
+    accumulator and rounded to half once. It is read only; the output never
+    shares its buffer.
+
     Attributes:
-    - activation: "none", "relu" or "leaky_relu"
+    - activation: "none", "relu" or "leaky_relu" (before the residual add)
     - alpha: the LeakyRelu slope (unused otherwise)
+    - post_scale: the factor of act(conv + bias) before the residual add
+    - post_activation, post_alpha: the activation after the residual add
 
     Example:
     ```mlir
@@ -875,6 +884,7 @@ def Hip_WinogradConvOp : Hip_DpsOp_AutoReify<
     Hip_TensorOrMemRef:$input,
     Hip_TensorOrMemRef:$weights,
     Optional<Hip_TensorOrMemRef>:$bias,
+    Optional<Hip_TensorOrMemRef>:$residual,
     Hip_TensorOrMemRef:$output,
     DefaultValuedAttr<StrAttr, "\"none\"">:$activation,
     DefaultValuedAttr<F64Attr, "0.0">:$alpha,
@@ -885,12 +895,16 @@ def Hip_WinogradConvOp : Hip_DpsOp_AutoReify<
     DefaultValuedAttr<BoolAttr, "false">:$full_transform,
     DefaultValuedAttr<I64Attr, "0">:$input_guard_bytes,
     DefaultValuedAttr<BoolAttr, "false">:$specialized,
-    DefaultValuedAttr<BoolAttr, "false">:$shape_class
+    DefaultValuedAttr<BoolAttr, "false">:$shape_class,
+    DefaultValuedAttr<F64Attr, "1.0">:$post_scale,
+    DefaultValuedAttr<StrAttr, "\"none\"">:$post_activation,
+    DefaultValuedAttr<F64Attr, "0.0">:$post_alpha
   );
 
   let assemblyFormat = [{
     `(` $ctx `)` `ins` `(` $input `,` $weights (`,` $bias^)? `:`
     type($input) `,` type($weights) (`,` type($bias)^)? `)`
+    (`residual` `(` $residual^ `:` type($residual) `)`)?
     `outs` `(` $output `:` type($output) `)`
     attr-dict (`:` type($result_tensors)^ )?
   }];

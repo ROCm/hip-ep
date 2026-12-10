@@ -149,6 +149,35 @@ struct winograd_cls_post {
   }
 };
 
+// The residual epilogue (RES instances): conv + bias, the activation before
+// the add (alpha1), an optional scale, the residual add and the activation
+// after it (alpha2), all in fp32 on the accumulator and rounded to half once.
+// The identity values are exact: max(t, t * 1) is t and t * 1 is t.
+struct winograd_res_post {
+  float alpha1;
+  float scale;
+  float alpha2;
+  template <class T, class B, class R>
+  __device__ auto operator()(T v, B b, R r) const {
+    auto t = v + migraphx::convert<float>(b);
+    t = migraphx::max(t, t * alpha1);
+    t = t * scale + migraphx::convert<float>(r);
+    t = migraphx::max(t, t * alpha2);
+    return migraphx::convert<half>(t);
+  }
+};
+
+// The residual [N, K, H, W], packed NCHW like the output, read at every
+// output position.
+template <class T> struct winograd_res_view {
+  using type = T;
+  const T *p;
+  index_int k, h, w;
+  __device__ T operator[](array<index_int, 4> i) const {
+    return p[((i[0] * k + i[1]) * h + i[2]) * w + i[3]];
+  }
+};
+
 // MIGRAPHX_GLOBAL fixes the work-group size at MIGRAPHX_NLOCAL, as MIGraphX
 // builds the kernel; the register allocation depends on it. CLS is the
 // shape-class instance: an even H and W, K a multiple of 16 * KW and a bias
@@ -188,6 +217,40 @@ MIGRAPHX_GLOBAL void hip_winograd_f23_conv_kernel(half *__restrict__ px, half *_
 #else
   (void)px, (void)pu, (void)pb, (void)py, (void)n, (void)c, (void)h, (void)w,
       (void)k, (void)alpha, (void)act;
+#endif
+}
+
+// The residual instance: the shape-class kernel (FULL_TILES, C16, a bias)
+// with winograd_res_post and the residual as a second epilogue input. pr is
+// never the output (the compiler gives the output its own buffer).
+template <index_int NW, index_int KW, index_int SK, bool FE, bool FT>
+MIGRAPHX_GLOBAL void hip_winograd_f23_conv_res_kernel(
+    half *__restrict__ px, half *__restrict__ pu, const half *__restrict__ pb,
+    half *__restrict__ py, const half *__restrict__ pr, index_int n,
+    index_int c, index_int h, index_int w, index_int k, float alpha1,
+    float scale, float alpha2) {
+#if defined(__HIP_DEVICE_COMPILE__)
+  // An even W (the class) and a 4-byte aligned residual (the runtime checks
+  // it) make the residual pair of each packed output store one 32-bit load.
+  __builtin_assume((w & 1) == 0);
+  constexpr index_int rows = FT ? 3 : 4;
+  const winograd_rt_view<half> x{px,
+                                 {array<index_int, 4>{n, c, h, w},
+                                  array<index_int, 4>{c * h * w, h * w, w, 1}}};
+  const winograd_rt_view<half> u{pu,
+                                 {array<index_int, 4>{rows, 3, k, c},
+                                  array<index_int, 4>{3 * k * c, k * c, c, 1}}};
+  const winograd_rt_view<half> y{py,
+                                 {array<index_int, 4>{n, k, h, w},
+                                  array<index_int, 4>{k * h * w, h * w, w, 1}}};
+  winograd_conv_f23_wmma<NW, 16, KW, SK, FE, FT, false, float, true, true>(
+      winograd_res_post{alpha1, scale, alpha2}, y, x, u,
+      winograd_cls_bias<half>{pb},
+      winograd_res_view<half>{
+          static_cast<const half *>(__builtin_assume_aligned(pr, 4)), k, h, w});
+#else
+  (void)px, (void)pu, (void)pb, (void)py, (void)pr, (void)n, (void)c, (void)h,
+      (void)w, (void)k, (void)alpha1, (void)scale, (void)alpha2;
 #endif
 }
 
@@ -298,6 +361,28 @@ static int hip_winograd_launch_instance(const HipWinogradArgs &a) {
       static_cast<const migraphx::half *>(a.bias),
       static_cast<migraphx::half *>(a.y), a.n, a.c, a.h, a.w, a.k,
       CLS ? hip_winograd_cls_alpha(a) : a.alpha, a.act);
+  return static_cast<int>(hipGetLastError());
+}
+
+// Launches one residual instance; the caller has checked
+// hip_winograd_fused_class.
+template <unsigned NW, unsigned KW, unsigned SK, bool FE, bool FT>
+static int hip_winograd_launch_res(const HipWinogradArgs &a) {
+  static_assert(NW * 32 == MIGRAPHX_NLOCAL, "instance waves != TU block size");
+  dim3 grid;
+  if (!hip_winograd_grid<NW, KW, SK>(a, grid))
+    return -3;
+  (void)hipGetLastError();
+  hipLaunchKernelGGL(
+      (migraphx::hip_winograd_f23_conv_res_kernel<NW, KW, SK, FE, FT>), grid,
+      dim3(NW * 32), 0,
+      static_cast<hipStream_t>(a.stream),
+      static_cast<migraphx::half *>(const_cast<void *>(a.x)),
+      static_cast<migraphx::half *>(const_cast<void *>(a.store)),
+      static_cast<const migraphx::half *>(a.bias),
+      static_cast<migraphx::half *>(a.y),
+      static_cast<const migraphx::half *>(a.res), a.n, a.c, a.h, a.w, a.k,
+      hip_winograd_cls_alpha(a), a.scale, a.alpha2);
   return static_cast<int>(hipGetLastError());
 }
 #endif // HIP_WINOGRAD_DEVICE_ENABLED

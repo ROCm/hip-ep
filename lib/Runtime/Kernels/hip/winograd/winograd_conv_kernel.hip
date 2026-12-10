@@ -47,23 +47,28 @@ int launchConfig(const HipWinogradArgs &a, int waves, int outBlocks,
   return launchRuntimeShape(a, waves, outBlocks, channelSplit, fe, ft, false);
 }
 
-} // namespace
+int launchResidual(const HipWinogradArgs &a, int waves, int outBlocks,
+                   int channelSplit, bool fe, bool ft) {
+  switch (waves) {
+  case 4:
+    return hip_winograd_launch_res_nw4(a, outBlocks, channelSplit, fe, ft);
+  case 8:
+    return hip_winograd_launch_res_nw8(a, outBlocks, channelSplit, fe, ft);
+  default:
+    return -2;
+  }
+}
 
-extern "C" int hip_winograd_f23_conv_f16(void *stream, const void *x,
-                                         const void *store, const void *bias,
-                                         void *y, int64_t N, int64_t C,
-                                         int64_t H, int64_t W, int64_t K,
-                                         int waves, int out_blocks,
-                                         int channel_split, int fold_at_end,
-                                         int full_transform, int act,
-                                         float alpha, int variants) {
+// Validates the problem and fills the common fields of `a`; 0 or the error.
+int makeArgs(HipWinogradArgs &a, void *stream, const void *x, const void *store,
+             const void *bias, void *y, int64_t N, int64_t C, int64_t H,
+             int64_t W, int64_t K, int act, float alpha) {
   if (!x || !store || !y || N <= 0 || C <= 0 || H <= 0 || W <= 0 || K <= 0)
     return -1;
   // The kernel indexes with 32-bit unsigned offsets.
   constexpr int64_t kMax = INT64_C(0x7fffffff);
   if (N * C * H * W > kMax || N * K * H * W > kMax || 12 * K * C > kMax)
     return -3;
-  HipWinogradArgs a;
   a.stream = stream;
   a.x = x;
   a.store = store;
@@ -76,6 +81,20 @@ extern "C" int hip_winograd_f23_conv_f16(void *stream, const void *x,
   a.k = static_cast<uint32_t>(K);
   a.alpha = alpha;
   a.act = act ? 1 : 0;
+  return 0;
+}
+
+} // namespace
+
+extern "C" int hip_winograd_f23_conv_f16(
+    void *stream, const void *x, const void *store, const void *bias, void *y,
+    int64_t N, int64_t C, int64_t H, int64_t W, int64_t K, int waves,
+    int out_blocks, int channel_split, int fold_at_end, int full_transform,
+    int act, float alpha, int variants) {
+  HipWinogradArgs a;
+  if (int status =
+          makeArgs(a, stream, x, store, bias, y, N, C, H, W, K, act, alpha))
+    return status;
   const bool fe = fold_at_end != 0, ft = full_transform != 0;
   const bool specialized = (variants & 1) != 0;
   const bool allowClass = (variants & 2) != 0;
@@ -84,8 +103,8 @@ extern "C" int hip_winograd_f23_conv_f16(void *stream, const void *x,
     const HipWinogradSpec *specs = hip_winograd_specs(&count);
     for (int i = 0; i < count; ++i) {
       const HipWinogradSpec &s = specs[i];
-      if (s.n == a.n && s.c == a.c && s.h == a.h && s.w == a.w &&
-          s.k == a.k && s.waves == waves && s.outBlocks == out_blocks &&
+      if (s.n == a.n && s.c == a.c && s.h == a.h && s.w == a.w && s.k == a.k &&
+          s.waves == waves && s.outBlocks == out_blocks &&
           s.channelSplit == channel_split && s.foldAtEnd == fe &&
           s.fullTransform == ft)
         return s.launch(a);
@@ -100,5 +119,41 @@ extern "C" int hip_winograd_f23_conv_f16(void *stream, const void *x,
   if (status == -2 && specialized)
     status = ft ? launchConfig(a, 8, 1, 1, false, true, allowClass)
                 : launchConfig(a, 4, 1, 1, true, false, allowClass);
+  return status;
+}
+
+extern "C" int hip_winograd_f23_conv_f16_fused(
+    void *stream, const void *x, const void *store, const void *bias,
+    const void *residual, void *y, int64_t N, int64_t C, int64_t H, int64_t W,
+    int64_t K, int waves, int out_blocks, int channel_split, int fold_at_end,
+    int full_transform, int act, float alpha, float scale, float alpha2,
+    float pre_alpha, int variants) {
+  (void)pre_alpha;
+  // No input transform (bit 3) is compiled yet.
+  if (variants & 8)
+    return -2;
+  if (!(variants & 4))
+    return hip_winograd_f23_conv_f16(
+        stream, x, store, bias, y, N, C, H, W, K, waves, out_blocks,
+        channel_split, fold_at_end, full_transform, act, alpha, variants & 3);
+  HipWinogradArgs a;
+  if (int status =
+          makeArgs(a, stream, x, store, bias, y, N, C, H, W, K, act, alpha))
+    return status;
+  a.res = residual;
+  a.scale = scale;
+  a.alpha2 = alpha2;
+  // The residual instances are shape-class kernels; the residual pairs load
+  // as 32-bit words.
+  if (!hip_winograd_fused_class(a) ||
+      reinterpret_cast<uintptr_t>(residual) % 4 != 0)
+    return -1;
+  const bool fe = fold_at_end != 0, ft = full_transform != 0;
+  int status = launchResidual(a, waves, out_blocks, channel_split, fe, ft);
+  // Never an unfused instance (it would drop the residual): the residual
+  // instance that reads the same filter store.
+  if (status == -2)
+    status = ft ? launchResidual(a, 8, 1, 1, false, true)
+                : launchResidual(a, 4, 1, 1, true, false);
   return status;
 }

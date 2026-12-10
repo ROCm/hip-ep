@@ -24,6 +24,12 @@ struct HipWinogradArgs {
   uint32_t n, c, h, w, k;
   float alpha; // the activation slope (0 for ReLU)
   int act;     // 1: apply max(s, s * alpha)
+  // Residual instances only (hip_winograd_launch_res_nw*): the residual
+  // [N, K, H, W], then t * scale + r and max(t, t * alpha2) (alpha2 1 for no
+  // activation after the add).
+  const void *res = nullptr;
+  float scale = 1.0f;
+  float alpha2 = 1.0f;
 };
 
 // Whether `a` is in the shape class of the CLS instances of a configuration
@@ -45,6 +51,20 @@ int hip_winograd_launch_nw4(const HipWinogradArgs &a, int outBlocks,
 int hip_winograd_launch_nw8(const HipWinogradArgs &a, int outBlocks,
                             int channelSplit, bool foldAtEnd,
                             bool fullTransform, bool cls);
+
+// The residual instances' shape class: the shape class with one output
+// block (the only residual instances), and a residual.
+inline bool hip_winograd_fused_class(const HipWinogradArgs &a) {
+  return a.res && hip_winograd_shape_class(a, 1);
+}
+
+// The residual instances (41110, 81101, 81110); -2 for another configuration.
+int hip_winograd_launch_res_nw4(const HipWinogradArgs &a, int outBlocks,
+                                int channelSplit, bool foldAtEnd,
+                                bool fullTransform);
+int hip_winograd_launch_res_nw8(const HipWinogradArgs &a, int outBlocks,
+                                int channelSplit, bool foldAtEnd,
+                                bool fullTransform);
 
 // A shape-specialized instance compiled into this library (generated from the
 // arch's Winograd table, see cmake/winograd_spec.cmake): its shape, its

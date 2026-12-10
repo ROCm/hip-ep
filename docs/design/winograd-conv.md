@@ -88,6 +88,54 @@ float): it adds the bias converted to fp32, applies ReLU or LeakyRelu with the
 fp32 alpha (`max(s, s * alpha)`) and rounds to half once, as ONNX and the CPU
 EP do. A conv without bias or activation stores the rounded accumulator.
 
+## Residual epilogue
+
+`hip-winograd-conv` also takes the residual tail of a conv into the op:
+
+```
+conv -> [LeakyRelu | ReLU] -> [Mul(x, splat constant)] -> Add(x, r) -> [LeakyRelu | ReLU]
+```
+
+when the conv has a bias, its shape is in the shape class with one output
+block (even H and W, K and C multiples of 16), `r` has the result's type (no
+broadcast) and is not a view the rocMLIR kernel would read in place, and
+every value in the chain has one reader. This covers the plain residual add,
+an activation before or after it, and the scaled residual of RRDB blocks
+(`0.2 * f + x`). `r` becomes the op's `residual` operand, the constant its
+`post_scale` (the fp16 constant's value) and the last activation its
+`post_activation` / `post_alpha`. Of `Add(conv_a, conv_b)`, the first conv in
+program order takes the add with the other's result as its residual.
+`HIPDNN_EP_WINOGRAD_FUSE=0` turns this off (artifact suffix `:nores`, else
+`:res`).
+
+The residual instances (`hip_winograd_f23_conv_res_kernel`, configurations
+`4,1,1,1,0`, `8,1,1,0,1` and `8,1,1,1,0`) are the shape-class kernels with a
+second epilogue input; the vendored template already passes extra inputs,
+indexed like the output, to the epilogue. The epilogue is branch-free with
+runtime constants:
+
+```
+t = s + b;  t = max(t, t * alpha1);  t = t * scale + r;  t = max(t, t * alpha2);  y = half(t)
+```
+
+with the identities alpha 1 and scale 1 exact, in fp32 on the accumulator
+and rounded once: the unfused ops round each intermediate to half, so the
+fused result differs from them by at most the rounding of the conv output
+(times the scale and the post-activation slope), and is closer to fp32. Even
+W and a 4-byte aligned residual (checked by the runtime) let each output
+pair's residual load as one 32-bit word. Register use equals the class
+instances' (4,1,1,1,0: 255 VGPRs, no spill; 8,1,1,0,1: 193).
+
+The op lowers to `wrap_winograd_conv_fused` and
+`hip_winograd_f23_conv_f16_fused` (variants bit 2). A fused op never runs an
+instance without the residual: a configuration without a residual instance
+(a table row's `4,3,1,0,1`, a specialized kernel, a forced configuration) is
+replaced by the residual instance with the same filter store, and the
+compile-time tuner times the residual instances with a residual buffer. The
+residual needs no guard bytes, and a contiguous view of it (a packed concat
+slot) is passed as pointer + offset without a copy. The output never shares
+the residual's buffer.
+
 ## Guard bytes
 
 The kernel loads each input row of a 2x2 output tile with one 4-wide vector
@@ -265,6 +313,8 @@ shape rule; `:nospec` appended with `HIPDNN_EP_WINOGRAD_SPEC=0`, `:nocls` with
 ## Not covered
 
 - fp32 Winograd (`winograd_conv_fp32.hpp`).
-- A residual add or other pointwise ops after the activation: they stay
-  separate ops after the `hip.winograd_conv`.
+- Pointwise tails other than the residual form above (a broadcast add, a
+  second residual level, a tail of a conv outside the class or without a
+  bias): they stay separate ops after the `hip.winograd_conv`.
+- An activation on the conv input (prologue).
 - The default (non-rocMLIR) pipeline.

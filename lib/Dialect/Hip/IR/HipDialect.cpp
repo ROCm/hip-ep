@@ -849,6 +849,28 @@ LogicalResult WinogradConvOp::verify() {
     return emitOpError("activation must be none, relu or leaky_relu");
   if (getOutBlocks() < 1 || getChannelSplit() < 1)
     return emitOpError("requires out_blocks >= 1 and channel_split >= 1");
+  StringRef postAct = getPostActivation();
+  if (postAct != "none" && postAct != "relu" && postAct != "leaky_relu")
+    return emitOpError("post_activation must be none, relu or leaky_relu");
+  Value residual = getResidual();
+  if (!residual) {
+    if (postAct != "none" || getPostScale().convertToDouble() != 1.0)
+      return emitOpError("post_scale and post_activation need a residual");
+    return success();
+  }
+  // The residual instances are shape-class kernels with one output block.
+  ShapedType r = shaped(residual);
+  if (!r.hasStaticShape() || r.getShape() != output.getShape() ||
+      !r.getElementType().isF16())
+    return emitOpError("requires an f16 residual of the output's shape");
+  if (!getBias())
+    return emitOpError("requires a bias with a residual");
+  if (x[2] % 2 != 0 || x[3] % 2 != 0 || w[0] % 16 != 0 || x[1] % 16 != 0)
+    return emitOpError("requires even H and W, K % 16 == 0 and C % 16 == 0 "
+                       "with a residual");
+  if (getOutBlocks() != 1 || getChannelSplit() != 1)
+    return emitOpError("requires out_blocks 1 and channel_split 1 with a "
+                       "residual");
   return success();
 }
 
@@ -967,7 +989,7 @@ void ConvTransposeOp::getEffects(
 }
 
 //===----------------------------------------------------------------------===//
-// WinogradConvOp: ins(input, weights, bias), outs(output)
+// WinogradConvOp: ins(input, weights, bias, residual), outs(output)
 //===----------------------------------------------------------------------===//
 
 MutableOperandRange WinogradConvOp::getDpsInitsMutable() {
