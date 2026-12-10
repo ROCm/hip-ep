@@ -41,6 +41,7 @@ add_library(OnnxToHip STATIC
   AttentionConversion.cpp
   OnnxAttentionConversion.cpp
   HipGqaBuilder.cpp
+  PagedAttentionConversion.cpp
   GatherConversion.cpp
   GatherElementsConversion.cpp
   TopKConversion.cpp
@@ -111,6 +112,7 @@ add_library(OnnxToHip STATIC
   ConstantOfShapeConversion.cpp
   SliceConversion.cpp
   ScatterNDConversion.cpp
+  TensorScatterConversion.cpp
   IdentityConversion.cpp
   OrConversion.cpp
   AndConversion.cpp

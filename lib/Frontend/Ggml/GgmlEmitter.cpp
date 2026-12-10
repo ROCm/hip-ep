@@ -272,6 +272,9 @@ void addDeclaredParameters(mlir::OperationState &state,
     } else if (name == "mode") {
       if (auto value = mlir::ggml::symbolizeRopeMode(spelling))
         symbol = mlir::ggml::RopeModeAttr::get(builder.getContext(), *value);
+    } else if (name == "order") {
+      if (auto value = mlir::ggml::symbolizeSortOrder(spelling))
+        symbol = mlir::ggml::SortOrderAttr::get(builder.getContext(), *value);
     }
     if (!symbol)
       fail("unknown ", name, " '", spelling, "'");
