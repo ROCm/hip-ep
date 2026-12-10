@@ -174,3 +174,9 @@ The model-shape CLI also accepts `--route nbits|dp4a|padrow` and
 spellings remain available; conflicting route selections are rejected.
 `--list-configs` and pinned WMMA/DP4A configuration environment variables
 remain supported. Environment pinning cannot be combined with LUT ranking.
+
+Native ranking also accepts `M_N_K_gs` shapes with `_padrow_p<K/2+128>`
+after the optional `_noz` suffix. Candidates update the padded cache key and
+execute `hip_matmul_nbits_u4_wmma_padrow`, including its per-call repack.
+Only full quantization groups and legal fused WMMA configurations qualify;
+the importer keeps `row_stride=Padded` separate from arrival points.

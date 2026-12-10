@@ -56,8 +56,9 @@ def point_input(op, doc, point, activation='fp16', prefill_kv='fp16'):
             raise ValueError('unsupported zero_point category')
         if point['phase'] == 'DecodeDp4a':
             raise ValueError('DecodeDp4a activation/entry is not covered by these leaves')
-        if point['row_stride'] == 'Padded':
-            raise ValueError('padded row stride is not expressible by the leaf')
+        padded = point['row_stride'] == 'Padded'
+        if padded and (bits != 'u4' or activation != 'fp16'):
+            raise ValueError('padded row stride requires the FP16/W4 leaf')
         m, n, k = (point[x] for x in ('m', 'n', 'k'))
         gs = int(point['group_size'][1:])
         # The lookup-mode family cutoffs in the unchanged production adapter.
@@ -66,14 +67,18 @@ def point_input(op, doc, point, activation='fp16', prefill_kv='fp16'):
             wmma = wmma and k % 32 == 0 and gs >= 32 and gs % 32 == 0
         if (point['phase'] == 'Prefill') != wmma:
             raise ValueError('table phase differs from the leaf lookup-mode route (including M-blocked tile_m)')
-        if point['phase'] not in ('Decode', 'Prefill') or point['row_stride'] != ('Arrival' if wmma else 'Any'):
+        if point['phase'] not in ('Decode', 'Prefill') or point['row_stride'] not in (('Arrival', 'Padded') if wmma else ('Any',)):
             raise ValueError('unsupported phase/row_stride category')
+        if padded and (k % gs or m < 8):
+            raise ValueError('padded row stride requires complete quantization groups and WMMA')
         if not wmma and m > 1 and bits in ('u4', 'i8'):
             raise ValueError('M-blocked tile_m has no table config representation')
         if not wmma and bits in ('u2', 'u3') and (gs < 32 or k % 32):
             raise ValueError('naive route has no table config representation')
         leaf = f'matmul_nbits/X{activation}_W{bits}_Y{activation}'
         shape = f'M{m}_N{n}_K{k}_gs{gs}' + ('_noz' if point['zero_point'] == 'Symmetric' else '')
+        if padded:
+            shape += f'_padrow_p{k // 2 + 128}'
     else:
         d = {'D64': 64, 'D96': 96, 'D128': 128, 'D256': 256}.get(point['head_dim'])
         b, h, g, sq, skv = (point[x] for x in ('batch', 'num_heads', 'kv_num_heads', 'seq_q', 'seq_kv'))
@@ -194,13 +199,13 @@ def seed(args, installed):
 def record_point(op, record):
     d = rank.fields(record['shape'])
     if op == 'matmul_nbits':
-        # The leaf has no dp4a/padded route. A singleton gemv_m/naive stays skipped.
+        # A singleton gemv_m/naive has no table representation.
         c = config_values(record['candidates'][record.get('selected', record['winner'])]['config'])
         if c['route'] not in ('wmma', 'gemv'):
             raise ValueError('route has no schema representation')
         return dict(phase='Prefill' if c['route'] == 'wmma' else 'Decode', bits='B' + record['leaf'].split('_W')[1].lstrip('ui').split('_')[0],
                     group_size='G' + str(d['gs']), zero_point='Symmetric' if d.get('noz') else 'Asymmetric',
-                    row_stride='Arrival' if c['route'] == 'wmma' else 'Any', m=d['M'], n=d['N'], k=d['K'])
+                    row_stride=('Padded' if d.get('padrow') else 'Arrival') if c['route'] == 'wmma' else 'Any', m=d['M'], n=d['N'], k=d['K'])
     decode = '/decode/' in record['leaf']
     return dict(phase='Decode' if decode else 'PrefillV8x' if d['D'] == 256 else 'PrefillV6x', head_dim='D' + str(d['D']),
                 kv_dtype='Int8' if decode and '_Wi8_' in record['leaf'] else 'Fp16', num_heads=d['H'], kv_num_heads=d['G'], batch=d['B'],

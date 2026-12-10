@@ -905,11 +905,25 @@ int main(int argc, char** argv) {
     try {
       const auto rows = hipdnn_ep_test::timing::readRankRows("gqa/prefill/Xfp16_Wfp16_Yfp16");
       for (size_t i = 0; i < rows.size(); ++i) {
-        const auto fields = hipdnn_ep_test::timing::rankShapeFields(rows[i].shape);
+        std::string integer_shape = rows[i].shape;
+        const size_t scale_at = integer_shape.find("_scale");
+        float explicit_scale = 0.0f;
+        if (scale_at != std::string::npos) {
+          const std::string text = integer_shape.substr(scale_at + 6);
+          char* end = nullptr;
+          explicit_scale = std::strtof(text.c_str(), &end);
+          if (text.empty() || *end || !std::isfinite(explicit_scale) || explicit_scale < 0.0f)
+            throw std::invalid_argument("UT rank: invalid GQA scale");
+          integer_shape.erase(scale_at);
+        }
+        const auto fields = hipdnn_ep_test::timing::rankShapeFields(integer_shape);
         auto value = [&](const char* name, int fallback = 0) {
           const auto it = fields.find(name); return it == fields.end() ? fallback : it->second;
         };
-        Case c{"rank", value("B"), value("H"), value("G"), value("D"), value("sq"), value("past"), value("sink") + 2 * value("smooth"), false, value("win"), 0};
+        Case c{"rank", value("B"), value("H"), value("G"), value("D"), value("sq"), value("past"), value("sink") + 2 * value("smooth"), false, value("win"), value("pad")};
+        c.max_seq = value("cap");
+        c.has_scale = scale_at != std::string::npos;
+        c.scale = explicit_scale;
         if (c.B <= 0 || c.H <= 0 || c.G <= 0 || c.H % c.G || c.D <= 0 ||
             case_shape(c) != rows[i].shape)
           throw std::invalid_argument("UT rank: malformed or unsupported GQA shape");

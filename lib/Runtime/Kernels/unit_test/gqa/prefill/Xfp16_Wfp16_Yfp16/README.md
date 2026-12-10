@@ -118,3 +118,8 @@ The v3/ranking merge preserves `--max-seq`, `--scale`, and `--nd/--hb/--bkv`
 from main. Cold KV rotation retains the original capacity/plane stride.
 Default compact-cache/default-scale shapes keep their existing JSON rank
 keys; explicit capacity/scale inputs add distinct shape suffixes.
+Native ranking accepts those same `_cap<capacity>_scale<value>` suffixes and
+uses them for CPU reference and fixed-capacity KV rotation.
+The existing `_pad<step>` key-bias cases also accept native ranking. At batch
+one, `_pad1` (ordinary `--pad 1`) sends a nonnull all-zero key-bias row, which
+represents an all-valid single-batch key-padding mask after lowering.
