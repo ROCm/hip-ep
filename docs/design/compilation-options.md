@@ -29,7 +29,7 @@ Callers may pass `NULL` for `options_json` to accept all defaults when using the
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `opt_level` | `int` | `2` | LLVM optimization level (0–3) |
+| `opt_level` | `int` | `2` | LLVM IR optimization level (0–3), applied before artifact emission. |
 | `verbose` | `bool` | `false` | Enable verbose diagnostic output |
 | `constants_file` | `string` | `"constants.bin"` | Filename (relative to the `FileSystem` root) where constant weight data is written during compilation and read back at `inference_init` time. See [constant-handling-design.md](constant-handling-design.md). |
 | `rocmlir` | `RocMlirSelection` table | absent | The session's resolved rocMLIR selection (`enabled`, `autotune`, `autotune_from_option`). Absent: resolved from `HIPDNN_EP_ROCMLIR` / `HIPDNN_EP_ROCMLIR_AUTOTUNE`. See [rocMLIR selection](#rocmlir-selection). |
@@ -89,6 +89,23 @@ onnxruntime_perf_test --plugin_ep_libs "hipgpu|<install>/lib/libhipgpu.so" \
 ```
 
 ---
+
+## JIT host code generation
+
+`HIPDNN_EP_JIT_CODEGEN_OPT_LEVEL` optionally sets LLVM's host machine-code
+optimization level when a new `LlvmIrJit` instance is created. It accepts one
+digit from `0` through `3`. Unset or empty values retain LLVM's default.
+Invalid values produce a warning and retain the default.
+
+This setting applies to the runtime, plugin, and model bitcode loaded by that
+JIT. It does not change stored bitcode, producer-side `opt_level`, or GPU kernel
+compilation. Native artifacts do not use this setting. The Windows reserving
+memory manager and Linux large code model remain unchanged. The setting also
+applies when `HIPDNN_EP_JIT_UNRESERVED` selects the stock Windows memory manager.
+
+Level `0` can help diagnose expensive host code generation for large functions.
+It can also change inference time. Compare initialization, first inference, and
+output correctness with the same bitcode before choosing a level.
 
 ## Usage
 

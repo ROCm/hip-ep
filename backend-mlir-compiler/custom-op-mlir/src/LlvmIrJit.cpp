@@ -24,6 +24,7 @@
 #include <llvm/ExecutionEngine/SectionMemoryManager.h>
 #include <llvm/IR/LLVMContext.h>
 #include <llvm/IR/Module.h>
+#include <llvm/Support/CodeGen.h>
 #include <llvm/Support/Error.h>
 #include <llvm/Support/FileSystem.h>
 #include <llvm/Support/MemoryBuffer.h>
@@ -47,6 +48,7 @@ extern "C" const std::size_t runtime_bc_data_size;
 #include <cstdint>
 #include <mutex>
 #include <new>
+#include <optional>
 #include <string>
 #include <type_traits>
 #include <typeinfo>
@@ -166,18 +168,38 @@ static_assert(
     "ObjectLinkingLayerCreator arity for LLVM >= 23");
 #endif
 
-llvm::orc::LLJITBuilder makeLLJITBuilder() {
+std::optional<llvm::CodeGenOptLevel> readJitCodeGenOptLevel() {
+  constexpr char name[] = "HIPDNN_EP_JIT_CODEGEN_OPT_LEVEL";
+  char value[8] = {};
+  const auto length = hipdnn_ep::read_env(name, value, sizeof(value));
+  if (length == 0)
+    return std::nullopt;
+  if (length != 1 || value[0] < '0' || value[0] > '3') {
+    LOG(WARNING) << name << " must be a single digit 0..3; using default";
+    return std::nullopt;
+  }
+  return static_cast<llvm::CodeGenOptLevel>(value[0] - '0');
+}
+
+llvm::Expected<llvm::orc::LLJITBuilder> makeLLJITBuilder() {
   llvm::orc::LLJITBuilder builder;
+  const auto codegenOptLevel = readJitCodeGenOptLevel();
 
 #ifdef _WIN32
+  if (codegenOptLevel) {
+    auto jtmb = llvm::orc::JITTargetMachineBuilder::detectHost();
+    if (!jtmb)
+      return jtmb.takeError();
+    jtmb->setCodeGenOptLevel(*codegenOptLevel);
+    builder.setJITTargetMachineBuilder(std::move(*jtmb));
+  }
   if (hipdnn_ep::env_enabled("HIPDNN_EP_JIT_UNRESERVED")) {
     LOG(WARNING) << "LlvmIrJit: HIPDNN_EP_JIT_UNRESERVED=1 -- using the stock "
                     "LLJIT memory manager; IMAGE_REL_AMD64_ADDR32NB aborts are "
                     "possible.";
-    return builder;
+  } else {
+    builder.setObjectLinkingLayerCreator(ReservingObjectLayerCreator{});
   }
-
-  builder.setObjectLinkingLayerCreator(ReservingObjectLayerCreator{});
 #else
   // JITLink maps each linked object on its own, so an object's code can land
   // more than 2 GB from a symbol another object defines -- LLJIT's
@@ -188,12 +210,19 @@ llvm::orc::LLJITBuilder makeLLJITBuilder() {
   // large code model addresses data with 64-bit absolutes, at any distance.
   if (auto jtmb = llvm::orc::JITTargetMachineBuilder::detectHost()) {
     jtmb->setCodeModel(llvm::CodeModel::Large);
+    if (codegenOptLevel)
+      jtmb->setCodeGenOptLevel(*codegenOptLevel);
     builder.setJITTargetMachineBuilder(std::move(*jtmb));
   } else {
+    if (codegenOptLevel)
+      return jtmb.takeError();
     llvm::consumeError(jtmb.takeError());
   }
 #endif
 
+  if (codegenOptLevel)
+    LOG(INFO) << "LlvmIrJit: HIPDNN_EP_JIT_CODEGEN_OPT_LEVEL="
+              << static_cast<int>(*codegenOptLevel);
   return builder;
 }
 
@@ -671,7 +700,13 @@ LlvmIrJit::create(const std::vector<uint8_t> &bitcode,
   // (x86_64 COFF), JITLink on Linux (x86_64 ELF). Both are linked in (see this
   // dir's CMakeLists) for that reason. makeLLJITBuilder keeps that choice but
   // fixes the Windows memory layout; see the comment there.
-  auto jit_or_err = makeLLJITBuilder().create();
+  auto builder_or_err = makeLLJITBuilder();
+  if (!builder_or_err) {
+    LOG(ERROR) << "LlvmIrJit::create: target-machine setup failed: "
+               << llvm::toString(builder_or_err.takeError());
+    return nullptr;
+  }
+  auto jit_or_err = builder_or_err->create();
   if (!jit_or_err) {
     LOG(ERROR) << "LlvmIrJit::create: LLJITBuilder failed: "
                << llvm::toString(jit_or_err.takeError());
