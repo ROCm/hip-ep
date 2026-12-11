@@ -187,7 +187,6 @@
 "_ZN12_GLOBAL__N_117conv_tiled_kernelI12hip_bfloat16Li128ELi128ELi16ELi8ELi8EEEvPKT_S4_S4_PS2_NS_10ConvParamsE":"kernel not changed by this PR: conv_tiled epilogue keeps a register array in private memory (data-dependent break, rocm716 C3); 260 B/lane under ROCm 7.16, 0 under 7.14 (origin/main); known 7.16 regression, see README",
 "_ZN12_GLOBAL__N_117conv_tiled_kernelI6__halfLi128ELi128ELi16ELi8ELi8EEEvPKT_S4_S4_PS2_NS_10ConvParamsE":"kernel not changed by this PR: conv_tiled epilogue keeps a register array in private memory (data-dependent break, rocm716 C3); 260 B/lane under ROCm 7.16, 0 under 7.14 (origin/main); known 7.16 regression, see README",
 "_ZN12_GLOBAL__N_117conv_tiled_kernelIfLi128ELi128ELi16ELi8ELi8EEEvPKT_S3_S3_PS1_NS_10ConvParamsE":"kernel not changed by this PR: conv_tiled epilogue keeps a register array in private memory (data-dependent break, rocm716 C3); 260 B/lane under ROCm 7.16, 0 under 7.14 (origin/main); known 7.16 regression, see README",
-"_ZN12_GLOBAL__N_124mha_flash_prefill_kernelILi4ELi64ELi256ELi1EEEvPKDF16_S2_S2_PDF16_iiiiif":"kernel not changed by this PR: MHA prefill tile at the register limit (pre-7.16); 320 B/lane under ROCm 7.16, 324 under 7.14 (origin/main)",
 "_ZN12_GLOBAL__N_140qmoe_ragged_matmul_nbits_adaptive_kernelILNS_17RaggedQueuePolicyE0ELi2EEEvPKDF16_PKiS5_S5_PjPKhS3_S8_S3_PDF16_xxxxxxii":"QMoE ragged-MM persistent tile, 2-bit weights: GEMV, WMMA16 and WMMA64 task paths share one kernel; 612 B/lane under ROCm 7.16",
 "_ZN12_GLOBAL__N_140qmoe_ragged_matmul_nbits_adaptive_kernelILNS_17RaggedQueuePolicyE0ELi4EEEvPKDF16_PKiS5_S5_PjPKhS3_S8_S3_PDF16_xxxxxxii":"QMoE ragged-MM persistent tile, 4-bit weights: GEMV, WMMA16 and WMMA64 task paths share one kernel; 1060 B/lane under ROCm 7.16 (main's single kernel for both widths: 676)",
 "_ZN12_GLOBAL__N_140qmoe_ragged_matmul_nbits_adaptive_kernelILNS_17RaggedQueuePolicyE1ELi2EEEvPKDF16_PKiS5_S5_PjPKhS3_S8_S3_PDF16_xxxxxxii":"QMoE ragged-MM persistent tile, 2-bit weights: GEMV, WMMA16 and WMMA64 task paths share one kernel; 612 B/lane under ROCm 7.16",
@@ -197,7 +196,9 @@
 "_ZN12_GLOBAL__N_140qmoe_ragged_matmul_nbits_adaptive_kernelILNS_17RaggedQueuePolicyE3ELi2EEEvPKDF16_PKiS5_S5_PjPKhS3_S8_S3_PDF16_xxxxxxii":"QMoE ragged-MM persistent tile, 2-bit weights: GEMV, WMMA16 and WMMA64 task paths share one kernel; 612 B/lane under ROCm 7.16",
 "_ZN12_GLOBAL__N_140qmoe_ragged_matmul_nbits_adaptive_kernelILNS_17RaggedQueuePolicyE3ELi4EEEvPKDF16_PKiS5_S5_PjPKhS3_S8_S3_PDF16_xxxxxxii":"QMoE ragged-MM persistent tile, 4-bit weights: GEMV, WMMA16 and WMMA64 task paths share one kernel; 1060 B/lane under ROCm 7.16 (main's single kernel for both widths: 676)",
 "_ZN12_GLOBAL__N_140qmoe_ragged_matmul_nbits_adaptive_kernelILNS_17RaggedQueuePolicyE4ELi2EEEvPKDF16_PKiS5_S5_PjPKhS3_S8_S3_PDF16_xxxxxxii":"QMoE ragged-MM persistent tile, 2-bit weights: GEMV, WMMA16 and WMMA64 task paths share one kernel; 604 B/lane under ROCm 7.16",
-"_ZN12_GLOBAL__N_140qmoe_ragged_matmul_nbits_adaptive_kernelILNS_17RaggedQueuePolicyE4ELi4EEEvPKDF16_PKiS5_S5_PjPKhS3_S8_S3_PDF16_xxxxxxii":"QMoE ragged-MM persistent tile, 4-bit weights: GEMV, WMMA16 and WMMA64 task paths share one kernel; 1044 B/lane under ROCm 7.16 (main's single kernel for both widths: 668)"
+"_ZN12_GLOBAL__N_140qmoe_ragged_matmul_nbits_adaptive_kernelILNS_17RaggedQueuePolicyE4ELi4EEEvPKDF16_PKiS5_S5_PjPKhS3_S8_S3_PDF16_xxxxxxii":"QMoE ragged-MM persistent tile, 4-bit weights: GEMV, WMMA16 and WMMA64 task paths share one kernel; 1044 B/lane under ROCm 7.16 (main's single kernel for both widths: 668)",
+"_ZN12_GLOBAL__N_124mha_flash_prefill_kernelILi4ELi64ELi256ELi1ELb0EEEvPKDF16_S2_S2_PDF16_iiiiifPKxS5_ii":"MHA prefill tile at the register limit (pre-7.16); 320 B/lane under ROCm 7.16, 324 under 7.14 (origin/main)",
+"_ZN12_GLOBAL__N_124mha_flash_prefill_kernelILi4ELi64ELi256ELi1ELb1EEEvPKDF16_S2_S2_PDF16_iiiiifPKxS5_ii":"Frame-ID masked MHA prefill (D_PAD 256) uses fp32 output to avoid overflow before normalization. 472 B/lane under ROCm 7.16."
 },"kernels":{
 "batch_norm_kernel":{
 "_Z21hip_batch_norm_kernelI14__hip_bfloat16EvPKT_S3_S3_S3_S3_PS1_xxxf":[13,0,0,16,261,0,0],
@@ -1176,7 +1177,11 @@
 "_ZN12_GLOBAL__N_132hip_hc_post_mix_norm_wide_kernelIfLi1ELb0EEEvPKT_S3_S3_S3_S3_PS1_S4_xxxiifPaPf":[12,0,0,16,528,2,8],
 "_ZN12_GLOBAL__N_132hip_hc_post_mix_norm_wide_kernelIfLi2ELb0EEEvPKT_S3_S3_S3_S3_PS1_S4_xxxiifPaPf":[15,0,0,16,677,2,8],
 "_ZN12_GLOBAL__N_132hip_hc_post_mix_norm_wide_kernelIfLi3ELb0EEEvPKT_S3_S3_S3_S3_PS1_S4_xxxiifPaPf":[18,0,0,16,817,2,8],
-"_ZN12_GLOBAL__N_132hip_hc_post_mix_norm_wide_kernelIfLi4ELb0EEEvPKT_S3_S3_S3_S3_PS1_S4_xxxiifPaPf":[21,0,0,16,957,2,8]
+"_ZN12_GLOBAL__N_132hip_hc_post_mix_norm_wide_kernelIfLi4ELb0EEEvPKT_S3_S3_S3_S3_PS1_S4_xxxiifPaPf":[21,0,0,16,957,2,8],
+"_ZN12_GLOBAL__N_131hip_hc_post_mix_norm_row_kernelI6__halfLi1EEEvPKT_S4_S4_S4_PS2_S5_xixif":[53,0,0,16,877,5,20],
+"_ZN12_GLOBAL__N_131hip_hc_post_mix_norm_row_kernelI6__halfLi2EEEvPKT_S4_S4_S4_PS2_S5_xixif":[85,0,0,16,1274,9,36],
+"_ZN12_GLOBAL__N_131hip_hc_post_mix_norm_row_kernelIfLi1EEEvPKT_S3_S3_S3_PS1_S4_xixif":[31,0,0,16,721,5,20],
+"_ZN12_GLOBAL__N_131hip_hc_post_mix_norm_row_kernelIfLi2EEEvPKT_S3_S3_S3_PS1_S4_xixif":[48,0,0,16,1000,9,36]
 },
 "instance_norm_kernel":{
 "_Z24hip_instance_norm_kernelI14__hip_bfloat16EvPKT_S3_S3_PS1_xxxf":[21,0,0,16,512,10,52],
@@ -1685,6 +1690,7 @@
 "_Z24MatMulNBitsWMMAX_NoZP_CUILi128ELi64ELi2ELi4ELb1ELi64ELi131EEviiiPKDF16_iPKhS1_S1_iiPDF16_iii":[256,816,236,2,4680,252,4032],
 "_Z24MatMulNBitsWMMAX_NoZP_CUILi64ELi64ELi2ELi2ELb0ELi32ELi129EEviiiPKDF16_iPKhS1_S1_iiPDF16_iii":[177,0,0,6,1424,80,1280],
 "_Z24MatMulNBitsWMMAX_NoZP_CUILi64ELi64ELi2ELi2ELb1ELi32ELi129EEviiiPKDF16_iPKhS1_S1_iiPDF16_iii":[169,0,0,6,1863,80,1280],
+"_Z24MatMulNBitsWMMA_HcPreMixILi128ELi128ELi2ELi4ELi6ELi32EEviiiPKDF16_S1_S1_PDF16_f":[194,0,0,6,3405,48,768],
 "_Z24cast_fp16_to_fp32_kernelPKDF16_Pfxx":[5,0,0,16,59,0,0],
 "_Z24cast_fp32_to_fp16_kernelPKfPDF16_xx":[5,0,0,16,58,0,0],
 "_Z24matmul_nbits_gemv_kernelILi1024ELi16ELb0ELi1EEvPK6__halfPKhS2_S4_S2_PS0_xxxx":[156,0,0,9,7117,16,64],
@@ -2141,15 +2147,25 @@
 "_Z35matmul_nbits_gemv_dp4a_group_kernelILi64ELi8ELi1ELb1EEvPKaPKf13Dp4aGroupArgsxx":[87,0,0,16,2199,16,64]
 },
 "multi_head_attention_kernel":{
-"_ZN12_GLOBAL__N_124mha_flash_prefill_kernelILi4ELi64ELi112ELi1EEEvPKDF16_S2_S2_PDF16_iiiiif":[176,0,0,8,9131,456,1024],
-"_ZN12_GLOBAL__N_124mha_flash_prefill_kernelILi4ELi64ELi128ELi1EEEvPKDF16_S2_S2_PDF16_iiiiif":[198,0,0,7,10311,520,1152],
-"_ZN12_GLOBAL__N_124mha_flash_prefill_kernelILi4ELi64ELi16ELi1EEEvPKDF16_S2_S2_PDF16_iiiiif":[97,0,0,12,2233,72,256],
-"_ZN12_GLOBAL__N_124mha_flash_prefill_kernelILi4ELi64ELi256ELi1EEEvPKDF16_S2_S2_PDF16_iiiiif":[240,320,463,6,19956,1032,2176],
-"_ZN12_GLOBAL__N_124mha_flash_prefill_kernelILi4ELi64ELi32ELi1EEEvPKDF16_S2_S2_PDF16_iiiiif":[165,0,0,9,3349,136,384],
-"_ZN12_GLOBAL__N_124mha_flash_prefill_kernelILi4ELi64ELi48ELi1EEEvPKDF16_S2_S2_PDF16_iiiiif":[204,0,0,7,4435,200,512],
-"_ZN12_GLOBAL__N_124mha_flash_prefill_kernelILi4ELi64ELi64ELi1EEEvPKDF16_S2_S2_PDF16_iiiiif":[225,0,0,6,5604,264,640],
-"_ZN12_GLOBAL__N_124mha_flash_prefill_kernelILi4ELi64ELi80ELi1EEEvPKDF16_S2_S2_PDF16_iiiiif":[152,0,0,9,6796,328,768],
-"_ZN12_GLOBAL__N_124mha_flash_prefill_kernelILi4ELi64ELi96ELi1EEEvPKDF16_S2_S2_PDF16_iiiiif":[162,0,0,9,7956,392,896]
+"_ZN12_GLOBAL__N_122mha_id_mask_f32_kernelEPfiiiPKxS2_ii":[20,0,0,16,417,0,0],
+"_ZN12_GLOBAL__N_124mha_flash_prefill_kernelILi4ELi64ELi112ELi1ELb0EEEvPKDF16_S2_S2_PDF16_iiiiifPKxS5_ii":[176,0,0,8,9133,456,1024],
+"_ZN12_GLOBAL__N_124mha_flash_prefill_kernelILi4ELi64ELi112ELi1ELb1EEEvPKDF16_S2_S2_PDF16_iiiiifPKxS5_ii":[218,0,0,6,9527,468,1124],
+"_ZN12_GLOBAL__N_124mha_flash_prefill_kernelILi4ELi64ELi128ELi1ELb0EEEvPKDF16_S2_S2_PDF16_iiiiifPKxS5_ii":[198,0,0,7,10312,520,1152],
+"_ZN12_GLOBAL__N_124mha_flash_prefill_kernelILi4ELi64ELi128ELi1ELb1EEEvPKDF16_S2_S2_PDF16_iiiiifPKxS5_ii":[236,0,0,6,10690,532,1252],
+"_ZN12_GLOBAL__N_124mha_flash_prefill_kernelILi4ELi64ELi16ELi1ELb0EEEvPKDF16_S2_S2_PDF16_iiiiifPKxS5_ii":[97,0,0,12,2233,72,256],
+"_ZN12_GLOBAL__N_124mha_flash_prefill_kernelILi4ELi64ELi16ELi1ELb1EEEvPKDF16_S2_S2_PDF16_iiiiifPKxS5_ii":[144,0,0,10,2733,84,356],
+"_ZN12_GLOBAL__N_124mha_flash_prefill_kernelILi4ELi64ELi256ELi1ELb0EEEvPKDF16_S2_S2_PDF16_iiiiifPKxS5_ii":[240,320,463,6,19956,1032,2176],
+"_ZN12_GLOBAL__N_124mha_flash_prefill_kernelILi4ELi64ELi256ELi1ELb1EEEvPKDF16_S2_S2_PDF16_iiiiifPKxS5_ii":[240,472,650,6,20394,1044,2276],
+"_ZN12_GLOBAL__N_124mha_flash_prefill_kernelILi4ELi64ELi32ELi1ELb0EEEvPKDF16_S2_S2_PDF16_iiiiifPKxS5_ii":[165,0,0,9,3350,136,384],
+"_ZN12_GLOBAL__N_124mha_flash_prefill_kernelILi4ELi64ELi32ELi1ELb1EEEvPKDF16_S2_S2_PDF16_iiiiifPKxS5_ii":[134,0,0,10,3957,148,484],
+"_ZN12_GLOBAL__N_124mha_flash_prefill_kernelILi4ELi64ELi48ELi1ELb0EEEvPKDF16_S2_S2_PDF16_iiiiifPKxS5_ii":[204,0,0,7,4435,200,512],
+"_ZN12_GLOBAL__N_124mha_flash_prefill_kernelILi4ELi64ELi48ELi1ELb1EEEvPKDF16_S2_S2_PDF16_iiiiifPKxS5_ii":[205,0,0,7,4836,212,612],
+"_ZN12_GLOBAL__N_124mha_flash_prefill_kernelILi4ELi64ELi64ELi1ELb0EEEvPKDF16_S2_S2_PDF16_iiiiifPKxS5_ii":[225,0,0,6,5605,264,640],
+"_ZN12_GLOBAL__N_124mha_flash_prefill_kernelILi4ELi64ELi64ELi1ELb1EEEvPKDF16_S2_S2_PDF16_iiiiifPKxS5_ii":[239,0,0,6,6084,276,740],
+"_ZN12_GLOBAL__N_124mha_flash_prefill_kernelILi4ELi64ELi80ELi1ELb0EEEvPKDF16_S2_S2_PDF16_iiiiifPKxS5_ii":[152,0,0,9,6796,328,768],
+"_ZN12_GLOBAL__N_124mha_flash_prefill_kernelILi4ELi64ELi80ELi1ELb1EEEvPKDF16_S2_S2_PDF16_iiiiifPKxS5_ii":[180,0,0,8,7237,340,868],
+"_ZN12_GLOBAL__N_124mha_flash_prefill_kernelILi4ELi64ELi96ELi1ELb0EEEvPKDF16_S2_S2_PDF16_iiiiifPKxS5_ii":[162,0,0,9,7956,392,896],
+"_ZN12_GLOBAL__N_124mha_flash_prefill_kernelILi4ELi64ELi96ELi1ELb1EEEvPKDF16_S2_S2_PDF16_iiiiifPKxS5_ii":[197,0,0,7,8373,404,996]
 },
 "nonzero_kernel":{
 "_Z22nonzero_ordered_kernelI6__halfEvPKT_PxPixix11NonZeroDims":[30,0,0,16,405,9,68],

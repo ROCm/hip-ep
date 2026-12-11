@@ -1399,11 +1399,28 @@ HIP_KERNEL_API int hip_gqa_flash_prefill_v3_configured(
  * staged in LDS; score/value GEMMs on the RDNA3.5 WMMA unit. Head dim d need
  * not be a multiple of 16 (padded to next multiple, tail tile masked-loaded).
  * Layout: Q [B,sq,N,d] (BSND); K/V cache [B,N,max_seq,d] (BNSD); O [B,sq,N,d].
- * fp16 only, bidirectional (non-causal), past_len == 0. Returns 0 on success,
- * -1 if the (padded) head dim is unsupported (> 256). */
+ * fp16 only, bidirectional (non-causal), past_len == 0. Optional id mask:
+ * query q keeps key k only when row_ids[q] == col_ids[k] (int64; length sq /
+ * skv, or 1 to broadcast); pass null ids for no mask. Returns 0 on success,
+ * -1 if the (padded) head dim is unsupported (> 256) or an id length is wrong.
+ */
+static inline int hip_mha_flash_prefill_supports_head_dim(int d) {
+  return d > 0 && (d <= 128 || (d > 240 && d <= 256));
+}
+
 HIP_KERNEL_API int hip_mha_flash_prefill(
     void* stream, const void* Q, const void* Kcache, const void* Vcache,
-    void* O, int B, int N, int sq, int skv, int d, int max_seq, float scale);
+    void* O, int B, int N, int sq, int skv, int d, int max_seq, float scale,
+    const void* row_ids, const void* col_ids, int row_ids_len,
+    int col_ids_len);
+
+/* hip_mha_id_mask_f32: the same id mask on a materialized fp32 score matrix
+ * S [heads, sq, skv]: S[h,q,k] = -inf where row_ids[q] != col_ids[k]. Used by
+ * the decomposed MultiHeadAttention path. Returns 0 on success. */
+HIP_KERNEL_API int hip_mha_id_mask_f32(void* stream, void* S, int heads, int sq,
+                                       int skv, const void* row_ids,
+                                       const void* col_ids, int row_ids_len,
+                                       int col_ids_len);
 
 /* FA-2 split-K GQA decode (sq == 1, d in {64, 96, 128, 256},
  * HPG=H/G in {1,2,3,4,5,6,8,16}, and HPG=9 at d == 128):
@@ -3181,6 +3198,24 @@ HIP_KERNEL_API int hip_matmul_nbits_u4_wmma_padrow(
     void* stream, int cfg, int M, int N, int K, int group_size,
     const void* A, int lda, const void* B, const void* scales,
     const void* zeros, void* C, int ldc);
+
+/* hip_matmul_nbits_u4_hc_pre_mix: int4 MatMulNBits without zero points whose
+ *   [M, 4 * hidden] output is the feature gate of a HyperConnectionPreMix,
+ *   fused into one WMMA kernel. Writes
+ *     output[m, h] = reduction_scale *
+ *                    sum_c streams[m, c, h] * sigmoid(A @ W^T)[m, c*hidden + h]
+ *   for c in 0..3, with the gate and the sigmoid rounded to fp16 as the
+ *   unfused pair stores them. A [M, K], streams [M, 4 * hidden] and output
+ *   [M, hidden] are contiguous fp16; B / scales are the MatMulNBits weight,
+ *   dequantized into the shared dq+GEMM scratch before the GEMM.
+ *   Returns -1 without launching when the shape or device does not fit (wave64,
+ *   K % 32 != 0, group_size % 8 != 0, 4 * hidden above the dequant grid limit)
+ *   or dequant_scratch is null. After launch, returns 0 on success or the
+ *   positive HIP error from the first failed launch. */
+HIP_KERNEL_API int hip_matmul_nbits_u4_hc_pre_mix(
+    void* stream, int M, int hidden, int K, int group_size, const void* A,
+    const void* B, const void* scales, const void* streams, void* output,
+    float reduction_scale, void* dequant_scratch);
 
 /* =========================================================================
  * GatherBlockQuantized (com.microsoft)

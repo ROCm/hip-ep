@@ -231,6 +231,12 @@ struct RuntimeState {
   void *paged_attention_scratch;
   size_t paged_attention_scratch_size;
 
+  // Gate tensor of wrap_matmul_nbits_hc_pre_mix's unfused path ([M, N] of the
+  // MatMulNBits it would otherwise keep in registers). Grown on demand, never
+  // shrunk, freed in hipdnn_ep_state_cleanup.
+  void *hc_gate_scratch;
+  size_t hc_gate_scratch_size;
+
   // NOTE: the GQA GEMM descriptor cache (GqaGemmCache) formerly lived here as
   // gqa_gemm_cache. It is now per-op-instance: each gqa instance owns one in
   // its GqaState op-state slot (see op_states below and

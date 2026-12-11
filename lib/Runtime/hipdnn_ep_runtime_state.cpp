@@ -550,6 +550,8 @@ static int initialize_state_handles(RuntimeState **out_state) {
   state->la_scratch_size = 0;
   state->paged_attention_scratch = nullptr;
   state->paged_attention_scratch_size = 0;
+  state->hc_gate_scratch = nullptr;
+  state->hc_gate_scratch_size = 0;
   state->gqa_fp32_adapter_scratch = nullptr;
   state->gqa_fp32_adapter_scratch_size = 0;
   state->zp_unpack_cache = nullptr;
@@ -1175,6 +1177,10 @@ int hipdnn_ep_state_cleanup(RuntimeState *state) {
   if (state->paged_attention_scratch) {
     HIP_CLEANUP(
         hipdnn_ep_state_device_free(state, state->paged_attention_scratch));
+  }
+
+  if (state->hc_gate_scratch) {
+    HIP_CLEANUP(hipdnn_ep_state_device_free(state, state->hc_gate_scratch));
   }
 
   if (state->gqa_fp32_adapter_scratch) {
@@ -2263,6 +2269,51 @@ int hipdnn_ep_state_ensure_la_scratch(RuntimeState *state, size_t needed_size) {
     return -1;
   }
   state->la_scratch_size = alloc_size;
+  return 0;
+}
+
+// Per-session gate buffer for wrap_matmul_nbits_hc_pre_mix when it runs the
+// unfused MatMulNBits + pre_mix pair (decode, or a shape the fused kernel does
+// not take). Same never-shrink policy as la_scratch, freed in cleanup; one
+// buffer serves every call because the stream is serialised.
+void *hipdnn_ep_state_get_hc_gate_scratch(RuntimeState *state) {
+  return state ? state->hc_gate_scratch : nullptr;
+}
+
+int hipdnn_ep_state_ensure_hc_gate_scratch(RuntimeState *state,
+                                           size_t needed_size) {
+  if (!state)
+    return -1;
+  if (needed_size == 0 || state->hc_gate_scratch_size >= needed_size)
+    return 0;
+
+  size_t alloc_size = needed_size;
+  if (state->hc_gate_scratch_size > 0) {
+    size_t grown =
+        state->hc_gate_scratch_size + state->hc_gate_scratch_size / 2;
+    if (grown > alloc_size)
+      alloc_size = grown;
+  }
+
+  if (state->hc_gate_scratch) {
+    // A queued pre_mix may still read the old buffer.
+    if (state->stream) {
+      hipStreamSynchronize(state->stream);
+    }
+    HIP_CLEANUP(hipdnn_ep_state_device_free(state, state->hc_gate_scratch));
+    state->hc_gate_scratch = nullptr;
+    state->hc_gate_scratch_size = 0;
+  }
+
+  if (hipdnn_ep_state_device_alloc(state, &state->hc_gate_scratch,
+                                   alloc_size) != hipSuccess) {
+    fprintf(stderr,
+            "hipdnn_ep_state_ensure_hc_gate_scratch: hipMalloc failed for %zu "
+            "bytes\n",
+            alloc_size);
+    return -1;
+  }
+  state->hc_gate_scratch_size = alloc_size;
   return 0;
 }
 
