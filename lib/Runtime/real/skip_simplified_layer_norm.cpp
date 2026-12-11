@@ -46,12 +46,12 @@ int wrap_skip_simplified_layer_norm(
 
   if (!state || !input || !skip || !gamma || !output) {
     fprintf(stderr,
-            "wrap_skip_simplified_layer_norm: null required argument\n");
+            "error: wrap_skip_simplified_layer_norm: null required argument\n");
     return -1;
   }
   if (gamma_num_elements <= 0) {
     fprintf(stderr,
-            "wrap_skip_simplified_layer_norm: gamma_num_elements=%lld\n",
+            "error: wrap_skip_simplified_layer_norm: gamma_num_elements=%lld\n",
             (long long)gamma_num_elements);
     return -1;
   }
@@ -62,10 +62,11 @@ int wrap_skip_simplified_layer_norm(
   else if (element_size_bytes == 4)
     hip_dtype = HIP_DTYPE_FLOAT32;
   else {
-    fprintf(stderr,
-            "wrap_skip_simplified_layer_norm: unsupported element_size %lld "
-            "(supported: 2=fp16, 4=fp32)\n",
-            (long long)element_size_bytes);
+    fprintf(
+        stderr,
+        "error: wrap_skip_simplified_layer_norm: unsupported element_size %lld "
+        "(supported: 2=fp16, 4=fp32)\n",
+        (long long)element_size_bytes);
     return -1;
   }
 
@@ -118,13 +119,14 @@ int wrap_skip_simplified_layer_norm_mixed(
       state);
 
   if (!state || !input || !skip || !gamma || !output) {
-    fprintf(stderr,
-            "wrap_skip_simplified_layer_norm_mixed: null required argument\n");
+    fprintf(stderr, "error: wrap_skip_simplified_layer_norm_mixed: null "
+                    "required argument\n");
     return -1;
   }
   if (gamma_num_elements <= 0) {
     fprintf(stderr,
-            "wrap_skip_simplified_layer_norm_mixed: gamma_num_elements=%lld\n",
+            "error: wrap_skip_simplified_layer_norm_mixed: "
+            "gamma_num_elements=%lld\n",
             (long long)gamma_num_elements);
     return -1;
   }
@@ -137,7 +139,8 @@ int wrap_skip_simplified_layer_norm_mixed(
       input_skip_bias_sum ? floatDtypeForSize(sum_element_size) : in_dt;
   if (in_dt < 0 || skip_dt < 0 || gamma_dt < 0 || out_dt < 0 || sum_dt < 0) {
     fprintf(stderr,
-            "wrap_skip_simplified_layer_norm_mixed: unsupported element sizes "
+            "error: wrap_skip_simplified_layer_norm_mixed: unsupported element "
+            "sizes "
             "in/skip/gamma/out/sum=%lld/%lld/%lld/%lld/%lld\n",
             (long long)input_element_size, (long long)skip_element_size,
             (long long)gamma_element_size, (long long)output_element_size,

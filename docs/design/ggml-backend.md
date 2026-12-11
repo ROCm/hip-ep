@@ -74,7 +74,8 @@ lists - `ADD`, `MUL`, `RMS_NORM`, `MUL_MAT`, `ROPE`, `GLU` (SwiGLU), `GET_ROWS`
 (F32), `SET_ROWS` (F32 rows into an F16 cache), `FLASH_ATTN_EXT` (masked, head
 widths 40 to 128 and 256, on llama.cpp's tile kernel), the views (`VIEW`,
 `RESHAPE`, `PERMUTE`, `TRANSPOSE`), a router's `SOFT_MAX`, `ARGSORT`, `TOP_K`,
-`SUM_ROWS`, `SUB`, `DIV`, `SCALE` and `CLAMP`, and hyper-connections'
+`SUM_ROWS`, `SUB`, `DIV`, `SCALE`, `CLAMP` and `PAD` (zeros; llama.cpp's
+backend sampling pads the logits by a row), and hyper-connections'
 `DSV4_HC_PRE` and `DSV4_HC_POST` (the streams mixed into a block's input and
 its output back into them, as `hip.hyper_connection_pre_mix` and
 `hip.hyper_connection_post_mix`). Several sequences are taken over
@@ -187,7 +188,7 @@ Built with `HIPDNN_EP_BUILD_GGML`, where hip-ep keeps the like of it:
 | | |
 |---|---|
 | `include/hip/Dialect/Ggml`, `lib/Dialect/Ggml`, `tools/ggml-tblgen` | the `ggml` dialect and its transforms (shape symbolization, the state donation proof) |
-| `include/hip/Conversion/GgmlToHip`, `lib/Conversion/GgmlToHip` | `convert-ggml-to-hip`; the `ggml-to-hip-pipeline` is in `lib/Dialect/Transforms/Pipelines.cpp` |
+| `include/hip/Conversion/GgmlToHip`, `lib/Conversion/GgmlToHip` | `convert-ggml-to-hip`; the `ggml-to-hip-pipeline` is in `lib/Dialect/Hip/Transforms/Pipelines.cpp` |
 | `include/hip/Frontend/Ggml`, `lib/Frontend/Ggml` | the split frontend: a split's tensors (`GgmlTensor.h`) captured and emitted, compiled in-process |
 | `lib/HipepBackend` | `libhipep_backend` |
 | `test/lit/{Dialect/Ggml,Conversion/ggml-to-hip,Pipeline/ggml}`, `test/lib/Dialect/Ggml`, `test/unit/hipep_backend` | its tests |
@@ -197,7 +198,7 @@ Built with `HIPDNN_EP_BUILD_GGML`, where hip-ep keeps the like of it:
 `convert-ggml-to-hip` emits `hip` IR only. Besides hip-ep's element-wise,
 `rms_norm`, `rope`, `gather`, `cast`, `swiglu`, `matmul`, `top_k` and
 `scatter_nd` (a cache's new rows), the ggml splits use these, defined with the
-rest of the dialect (`include/hip/Dialect/IR/HipOps.td`, `HipKQuantOps.cpp`)
+rest of the dialect (`include/hip/Dialect/Hip/IR/HipOps.td`, `HipKQuantOps.cpp`)
 and lowered to the runtime (`lib/Runtime/real/kquant.cpp`,
 `token_major_gqa.cpp`) and its kernels (`lib/Runtime/Kernels/hip/kquant`,
 `token_major_gqa`):

@@ -62,6 +62,8 @@ const std::set<std::string> &supportedOps() {
         // DeepSeek-V4's and Qwen3.8's hyper-connections.
         "DSV4_HC_PRE",
         "DSV4_HC_POST",
+        // Logits padded by a row (llama.cpp's backend sampling).
+        "PAD",
     };
     const char *filter = std::getenv("HIPEP_BACKEND_OPS");
     if (filter == nullptr || *filter == 0)
@@ -93,6 +95,9 @@ bool supports(const hipep_backend_split_desc &desc) {
   if (node.view_src >= 0 && !isView(op) && op != "SET_ROWS")
     return false;
   if (!isDenseType(node.type))
+    return false;
+  // Only GGML's zero padding: the circular one wraps around.
+  if (op == "PAD" && node.op_params[8] != 0)
     return false;
   for (int i = 0; i < 10; ++i) {
     const int32_t s = node.src[i];
