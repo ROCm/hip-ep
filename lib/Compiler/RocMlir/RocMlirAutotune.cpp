@@ -203,6 +203,132 @@ bool rocMlirNearestConfigFromEnv() {
   return hip_env_is_on("HIPDNN_EP_ROCMLIR_NEAREST_CONFIG");
 }
 
+// A fused epilogue op (arith/math on whole tensors) that leaves coordinates
+// unchanged, so the store path can be followed through it.
+static bool isElementwiseEpilogue(Operation *op) {
+  if (!op || op->getNumResults() != 1 || op->getNumRegions() != 0 ||
+      op->getNumOperands() == 0)
+    return false;
+  StringRef dialect = op->getName().getDialectNamespace();
+  return (dialect == "arith" || dialect == "math") &&
+         isa<RankedTensorType>(op->getResult(0).getType());
+}
+
+// True when `value` is computed from the kernel's main rock op (conv, gemm,
+// attention, ...) through views and elementwise epilogue ops only, as opposed
+// to a bias, residual or broadcast constant joined in the epilogue.
+static bool reachesKernelOp(Value value, int depth = 0) {
+  Operation *op = value.getDefiningOp();
+  if (!op || depth > 64)
+    return false;
+  if (auto view = dyn_cast<rock::TransformOp>(op))
+    return reachesKernelOp(view.getInput(), depth + 1);
+  if (isElementwiseEpilogue(op))
+    return llvm::any_of(op->getOperands(), [&](Value operand) {
+      return reachesKernelOp(operand, depth + 1);
+    });
+  return op->getName().getDialectNamespace() == "rock";
+}
+
+std::string rocMlirOutputOrder(ModuleOp module) {
+  Operation *store = nullptr;
+  module.walk([&](Operation *op) {
+    if (op->getName().getStringRef() == "rock.store")
+      store = op;
+  });
+  if (!store || store->getNumOperands() == 0)
+    return {};
+  // Compose the views the stored value is built from: stored coordinates ->
+  // coordinates of the kernel result the views start from. Elementwise
+  // epilogue ops keep coordinates, so the walk continues through the operand
+  // that carries the kernel result (a transpose fused before a trailing mul
+  // sits behind the mul).
+  Value value = store->getOperand(0);
+  std::optional<AffineMap> toResult;
+  while (true) {
+    if (auto view = value.getDefiningOp<rock::TransformOp>()) {
+      AffineMap map = view.getTransform().getMap().getValue();
+      toResult = toResult ? map.compose(*toResult) : map;
+      value = view.getInput();
+      continue;
+    }
+    Operation *op = value.getDefiningOp();
+    if (!isElementwiseEpilogue(op))
+      break;
+    auto main = llvm::find_if(op->getOperands(), [&](Value operand) {
+      return operand.getType() == value.getType() && reachesKernelOp(operand);
+    });
+    if (main == op->getOperands().end())
+      break;
+    value = *main;
+  }
+  auto resultType = dyn_cast<RankedTensorType>(value.getType());
+  auto storedType =
+      dyn_cast<RankedTensorType>(store->getOperand(0).getType());
+  if (!toResult || !resultType || !storedType ||
+      !resultType.hasStaticShape() || storedType.getRank() != 1 ||
+      toResult->getNumDims() != 1 || toResult->getNumSymbols() != 0 ||
+      toResult->getNumResults() != resultType.getRank())
+    return {};
+  // Walk the stored (linear) index up through the dims in the order they
+  // advance: at stride s the next dim to move is the one whose coordinate is
+  // 1 while every other coordinate is 0.
+  ArrayRef<int64_t> shape = resultType.getShape();
+  const int64_t rank = resultType.getRank();
+  SmallVector<int64_t> order;
+  SmallVector<bool> placed(rank, false);
+  int64_t stride = 1;
+  int64_t nonUnit = 0;
+  for (int64_t extent : shape)
+    nonUnit += extent > 1 ? 1 : 0;
+  for (int64_t step = 0; step < nonUnit; ++step) {
+    SmallVector<int64_t> coords = toResult->compose(ArrayRef<int64_t>{stride});
+    int64_t moved = -1;
+    for (int64_t dim = 0; dim < rank; ++dim) {
+      if (coords[dim] == 0)
+        continue;
+      if (coords[dim] != 1 || moved != -1 || placed[dim] || shape[dim] <= 1)
+        return {};
+      moved = dim;
+    }
+    if (moved == -1)
+      return {};
+    order.push_back(moved);
+    placed[moved] = true;
+    stride *= shape[moved];
+  }
+  // Row-major: the non-unit dims advance last dim first.
+  if (llvm::is_sorted(llvm::reverse(order)))
+    return {};
+  std::string text;
+  for (auto [index, dim] : llvm::enumerate(order)) {
+    if (index)
+      text.push_back(',');
+    text += std::to_string(dim);
+  }
+  return text;
+}
+
+LogicalResult rocMlirProblemKey(ModuleOp module,
+                                llvm::SmallVectorImpl<char> &key) {
+  if (failed(rock::getTuningProblemStr(module, key)))
+    return failure();
+  std::string order = rocMlirOutputOrder(module);
+  if (!order.empty()) {
+    StringRef suffix = " -outputOrder=";
+    key.append(suffix.begin(), suffix.end());
+    key.append(order.begin(), order.end());
+  }
+  return success();
+}
+
+// The problem string without the " -outputOrder=..." this autotuner adds:
+// the key the tables held before the suffix existed.
+static StringRef withoutOutputOrder(StringRef problem) {
+  size_t at = problem.find(" -outputOrder=");
+  return at == StringRef::npos ? problem : problem.take_front(at);
+}
+
 #ifdef HIPDNN_EP_HAVE_HIP_RUNTIME
 
 namespace {
@@ -1034,9 +1160,18 @@ RocMlirAutotuner::Impl::searchLut(const ProblemCacheLut &lut, StringRef problem,
                                   const std::vector<std::string> &rejected) {
   if ((!lut.gpuArch.empty() && lut.gpuArch != deviceGfx) || lut.entries.empty())
     return std::nullopt;
-  std::optional<NearestConvTuneHit> hit = findNearestConvTune(
-      std::string_view(problem.data(), problem.size()), lut.entries, rejected,
-      lut.weightM, lut.weightN, lut.weightK, options.nearestConfig);
+  const auto find = [&](StringRef key) {
+    return findNearestConvTune(std::string_view(key.data(), key.size()),
+                               lut.entries, rejected, lut.weightM, lut.weightN,
+                               lut.weightK, options.nearestConfig);
+  };
+  std::optional<NearestConvTuneHit> hit = find(problem);
+  // A kernel with a fused output transpose keys as "<problem>
+  // -outputOrder=...". Rows written before that suffix existed hold the
+  // plain problem: use one when no row names the layout.
+  StringRef plain = withoutOutputOrder(problem);
+  if (!hit && plain.size() != problem.size())
+    hit = find(plain);
   if (!hit)
     return std::nullopt;
   if (log())
@@ -1112,7 +1247,7 @@ bool RocMlirAutotuner::Impl::autotuneKernel(ModuleOp module,
   // perfConfig that fails to compile is dropped and the search runs.
   llvm::SmallString<2048> problem;
   std::string cacheKey;
-  if (succeeded(rock::getTuningProblemStr(module, problem))) {
+  if (succeeded(rocMlirProblemKey(module, problem))) {
     cacheKey = cacheKeyFor(problem);
     const bool cacheActive = problemCacheActive();
     bool retryNearest = true;
