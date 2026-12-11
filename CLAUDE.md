@@ -205,6 +205,10 @@ design, rewrite examples, and testing.
 - Rebuild and invalidate cached model artifacts before testing.
 - Add a GPU-free runtime unit test when the contract can be exercised without HIP libraries.
 
+### Review a pull request
+
+- Use [.github/copilot-instructions.md](.github/copilot-instructions.md) as the review rubric and report every section.
+
 ### Validate correctness
 
 - Use LIT for IR transformations and ABI lowering.
