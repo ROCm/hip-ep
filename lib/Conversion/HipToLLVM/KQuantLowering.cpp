@@ -265,6 +265,19 @@ struct KQuantMatmulOpLowering : public ConvertOpToLLVMPattern<KQuantMatmulOp> {
   }
 };
 
+/// A product's trailing wrapper arguments for its optional Q8_1 copy of the
+/// output: its pointer (null without one) and its activation's id.
+static void appendQuantizedOutput(SmallVectorImpl<Value> &scalars, Value value,
+                                  Value descriptor, StringRef activation,
+                                  int64_t quantizedRows,
+                                  ConversionPatternRewriter &rewriter,
+                                  Location loc) {
+  scalars.push_back(optionalPointer(value, descriptor, rewriter, loc));
+  scalars.push_back(
+      createI64(rewriter, loc, *kquant::getQuantizeActivationId(activation)));
+  scalars.push_back(createI64(rewriter, loc, quantizedRows));
+}
+
 struct KQuantMatmulQ8_1OpLowering
     : public ConvertOpToLLVMPattern<KQuantMatmulQ8_1Op> {
   using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
@@ -282,9 +295,23 @@ struct KQuantMatmulQ8_1OpLowering
          packedWeightPointer(adaptor.getPackedWeights(), op.getFormat(),
                              op.getK(), op.getRowOffset(), rewriter, loc),
          adaptor.getOutput()},
-        {rows, createI64(rewriter, loc, op.getN()),
-         createI64(rewriter, loc, op.getK()), batch,
-         createFormatId(rewriter, loc, op.getFormat())},
+        [&] {
+          SmallVector<Value> scalars{
+              rows, createI64(rewriter, loc, op.getN()),
+              createI64(rewriter, loc, op.getK()), batch,
+              createFormatId(rewriter, loc, op.getFormat())};
+          appendQuantizedOutput(
+              scalars, op.getQuantizedOutput(), adaptor.getQuantizedOutput(),
+              op.getOutputActivation(), op.getQuantizedRows(), rewriter, loc);
+          // A prompt's rows from the F32 values, when there are.
+          scalars.push_back(optionalPointer(op.getActivationValues(),
+                                            adaptor.getActivationValues(),
+                                            rewriter, loc));
+          scalars.push_back(createI64(
+              rewriter, loc,
+              op.getActivationValues() ? kquant::kQuantizedOutputRows : 0));
+          return scalars;
+        }(),
         rewriter);
   }
 };
@@ -354,6 +381,9 @@ struct KQuantSwigluQ8_1OpLowering
     scalars.push_back(createFormatId(rewriter, loc, op.getUpFormat()));
     scalars.push_back(createI64(
         rewriter, loc, *kquant::getGluActivationId(op.getActivation())));
+    appendQuantizedOutput(scalars, op.getQuantizedOutput(),
+                          adaptor.getQuantizedOutput(), "none",
+                          op.getQuantizedRows(), rewriter, loc);
     return callWrapper(
         op, kWrapKQuantSwigluQ8_1, adaptor.getCtx(),
         {adaptor.getQuantizedActivation(),
@@ -399,6 +429,9 @@ struct KQuantMulMatIdQ8_1OpLowering
          createI64(rewriter, loc, op.getK()),
          createFormatId(rewriter, loc, op.getFormat()),
          optionalPointer(op.getBias(), adaptor.getBias(), rewriter, loc)});
+    appendQuantizedOutput(
+        scalars, op.getQuantizedOutput(), adaptor.getQuantizedOutput(),
+        op.getOutputActivation(), op.getQuantizedRows(), rewriter, loc);
     return callWrapper(op, kWrapKQuantMulMatIdQ8_1, adaptor.getCtx(),
                        {adaptor.getQuantizedActivation(),
                         adaptor.getPackedWeights(), adaptor.getExpertIds(),
@@ -430,6 +463,9 @@ struct KQuantMulMatIdSwigluQ8_1OpLowering
          f32Constant(op.getActivationAlphaAttr(), rewriter, loc),
          f32Constant(op.getActivationBetaAttr(), rewriter, loc),
          f32Constant(op.getSwigluLimitAttr(), rewriter, loc)});
+    appendQuantizedOutput(scalars, op.getQuantizedOutput(),
+                          adaptor.getQuantizedOutput(), "none",
+                          op.getQuantizedRows(), rewriter, loc);
     return callWrapper(op, kWrapKQuantMulMatIdSwigluQ8_1, adaptor.getCtx(),
                        {adaptor.getQuantizedActivation(),
                         adaptor.getGateWeights(), adaptor.getUpWeights(),

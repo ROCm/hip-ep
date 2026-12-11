@@ -381,8 +381,10 @@ struct ReadSharedQuantizedRows final : OpRewritePattern<KQuantMatmulOp> {
                           .getResultTensors()[0];
     auto prepared = KQuantMatmulQ8_1Op::create(
         rewriter, matmul.getLoc(), matmul.getCtx(), quantized,
-        matmul.getPackedWeights(), matmul.getOutput(), matmul.getKAttr(),
-        matmul.getNAttr(), matmul.getFormatAttr());
+        matmul.getPackedWeights(), /*activation_values=*/Value(),
+        matmul.getOutput(),
+        /*quantized_output=*/Value(), matmul.getKAttr(), matmul.getNAttr(),
+        matmul.getFormatAttr());
     for (NamedAttribute attribute : matmul->getAttrs())
       if (attribute.getName().getValue().starts_with("ggml."))
         prepared->setAttr(attribute.getName(), attribute.getValue());

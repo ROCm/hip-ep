@@ -560,6 +560,14 @@ struct ConvertGgmlToHipPass
       signalPassFailure();
       return;
     }
+    // The quantizations left of products' outputs, done by the products.
+    RewritePatternSet quantizedOutputPatterns(&context);
+    populateHipQuantizedOutputPatterns(quantizedOutputPatterns);
+    if (failed(applyPatternsGreedily(module,
+                                     std::move(quantizedOutputPatterns)))) {
+      signalPassFailure();
+      return;
+    }
     // Extents read from what the fusions left dead, read from where they come
     // from (a destination-style op's init, a reshape's shape) instead, so that
     // nothing keeps those ops and they go.

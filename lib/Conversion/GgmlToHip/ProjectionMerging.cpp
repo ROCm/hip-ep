@@ -25,7 +25,8 @@ namespace hip {
 namespace {
 
 bool mergeable(KQuantMatmulQ8_1Op op) {
-  return op.hasPureTensorSemantics() && op.getResultTensors().size() == 1;
+  return op.hasPureTensorSemantics() && op.getResultTensors().size() == 1 &&
+         !op.getActivationValues();
 }
 
 /// Whether `value` dominates `point`, or is a reshape in its block of values

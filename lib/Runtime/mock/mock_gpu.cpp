@@ -990,15 +990,15 @@ int wrap_kquant_get_rows(RuntimeState *state, const void *table,
   return 0;
 }
 
-int wrap_kquant_mul_mat_id_q8_1(RuntimeState *state,
-                                const void *quantized_activations,
-                                const void *packed_weights,
-                                const int32_t *expert_ids, float *output,
-                                int64_t token_count, int64_t activation_routes,
-                                int64_t selected_experts, int64_t expert_count,
-                                int64_t N, int64_t K, int64_t format_id,
-                                const void *bias) {
+int wrap_kquant_mul_mat_id_q8_1(
+    RuntimeState *state, const void *quantized_activations,
+    const void *packed_weights, const int32_t *expert_ids, float *output,
+    int64_t token_count, int64_t activation_routes, int64_t selected_experts,
+    int64_t expert_count, int64_t N, int64_t K, int64_t format_id,
+    const void *bias, void *quantized_output, int64_t output_activation,
+    int64_t quantized_rows) {
   (void)activation_routes, (void)expert_count, (void)bias;
+  (void)quantized_output, (void)output_activation, (void)quantized_rows;
   if (!state || !quantized_activations || !packed_weights || !expert_ids ||
       !output)
     return -1;
@@ -1015,7 +1015,10 @@ int wrap_kquant_mul_mat_id_swiglu_q8_1(
     float *output, int64_t token_count, int64_t activation_routes,
     int64_t selected_experts, int64_t expert_count, int64_t N, int64_t K,
     int64_t gate_format_id, int64_t up_format_id, const void *gate_bias,
-    const void *up_bias, float alpha, float beta, float limit) {
+    const void *up_bias, float alpha, float beta, float limit,
+    void *quantized_output, int64_t output_activation, int64_t quantized_rows) {
+  (void)quantized_output, (void)output_activation, (void)quantized_rows;
+  (void)gelu, (void)expert_rows, (void)gate_row_offset, (void)up_row_offset;
   (void)activation_routes, (void)expert_count, (void)gate_format_id;
   (void)up_format_id, (void)gate_bias, (void)up_bias, (void)alpha, (void)beta;
   (void)limit;
@@ -1100,7 +1103,12 @@ int wrap_kquant_matmul_q8_1(RuntimeState *state,
                             const void *quantized_activation,
                             const void *packed_weights, float *output,
                             int64_t M, int64_t N, int64_t K,
-                            int64_t batch_count, int64_t format_id) {
+                            int64_t batch_count, int64_t format_id,
+                            void *quantized_output, int64_t output_activation,
+                            int64_t quantized_rows, const float *values,
+                            int64_t values_rows) {
+  (void)quantized_output, (void)output_activation, (void)quantized_rows,
+      (void)values, (void)values_rows;
   if (!state || !quantized_activation || !packed_weights || !output)
     return -1;
   MOCK_PRINT("[MOCK] wrap_kquant_matmul_q8_1(M=%lld, N=%lld, K=%lld, "
@@ -1110,15 +1118,15 @@ int wrap_kquant_matmul_q8_1(RuntimeState *state,
   return 0;
 }
 
-int wrap_kquant_swiglu_q8_1(RuntimeState *state,
-                            const void *quantized_activation,
-                            const void *gate_weights, const void *up_weights,
-                            float *output, int64_t q8_dim0, int64_t q8_dim1,
-                            int64_t q8_dim2, int64_t gate_weight_bytes,
-                            int64_t up_weight_bytes, int64_t output_dim0,
-                            int64_t output_dim1, int64_t output_dim2, int64_t K,
-                            int64_t N, int64_t gate_format_id,
-                            int64_t up_format_id, int64_t activation) {
+int wrap_kquant_swiglu_q8_1(
+    RuntimeState *state, const void *quantized_activation,
+    const void *gate_weights, const void *up_weights, float *output,
+    int64_t q8_dim0, int64_t q8_dim1, int64_t q8_dim2,
+    int64_t gate_weight_bytes, int64_t up_weight_bytes, int64_t output_dim0,
+    int64_t output_dim1, int64_t output_dim2, int64_t K, int64_t N,
+    int64_t gate_format_id, int64_t up_format_id, int64_t activation,
+    void *quantized_output, int64_t output_activation, int64_t quantized_rows) {
+  (void)quantized_output, (void)output_activation, (void)quantized_rows;
   (void)q8_dim0, (void)q8_dim1, (void)gate_weight_bytes, (void)up_weight_bytes;
   (void)output_dim0, (void)output_dim1, (void)output_dim2;
   (void)gate_format_id, (void)up_format_id, (void)activation;

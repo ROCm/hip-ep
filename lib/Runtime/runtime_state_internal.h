@@ -191,6 +191,13 @@ struct RuntimeState {
   void *qsigmoid_scratch;
   size_t qsigmoid_scratch_size;
 
+  // Per-session counters the K-quant decode products quantizing their own
+  // outputs keep, one a Q8_1 block (hipdnn_ep_state_get_q8_block_counters):
+  // zeroed when allocated, left zero by every kernel that uses them. Grows,
+  // never shrinks; freed in hipdnn_ep_state_cleanup.
+  void *q8_block_counters;
+  size_t q8_block_counters_size;
+
   // Per-session scratch for the W4A8 dp4a matmul_nbits decode path
   // (hip_matmul_nbits_dp4a). One contiguous device buffer holding the
   // per-token quantized activation (int8, K bytes, nibble-deinterleaved) plus

@@ -105,6 +105,37 @@ class Hip_DpsOp_AutoReifyInfer<string mnemonic,
   let extraClassDefinition = reifyClassDefinition # inferClassDefinition;
 }
 
+// A K-quant product whose values may also be written in Q8_1: the result
+// types are the output's and, when there is one, the quantized output's.
+class Hip_DpsOp_AutoReifyInferQ8Out<string mnemonic,
+                                    list<Trait> traits = []> :
+    Hip_DpsOp<mnemonic, !listconcat([
+        DeclareOpInterfaceMethods<InferTypeOpInterface, ["inferReturnTypes"]>
+      ], traits)> {
+  let extraClassDefinition = [{
+    ::mlir::LogicalResult $cppClass::reifyResultShapes(
+        ::mlir::OpBuilder &b,
+        ::mlir::ReifiedRankedShapedTypeDims &reified) {
+      return ::llvm::cast<::mlir::hip::HipDpsOp>(getOperation())
+          .reifyResultShapes(b, reified);
+    }
+    ::llvm::LogicalResult $cppClass::inferReturnTypes(
+        ::mlir::MLIRContext *, ::std::optional<::mlir::Location>,
+        ::mlir::ValueRange operands, ::mlir::DictionaryAttr attrs,
+        ::mlir::PropertyRef props, ::mlir::RegionRange regions,
+        ::llvm::SmallVectorImpl<::mlir::Type> &results) {
+      $cppClass::Adaptor adaptor(operands, attrs, props, regions);
+      for (::mlir::Value outs :
+           {adaptor.getOutput(), adaptor.getQuantizedOutput()})
+        if (outs)
+          if (auto t = ::llvm::dyn_cast<::mlir::RankedTensorType>(
+                  outs.getType()))
+            results.push_back(t);
+      return ::mlir::success();
+    }
+  }];
+}
+
 // Parameterized sub-base for ONNX-style reduction ops (reduce_sum,
 // reduce_max, reduce_prod). Auto-emits a `reifyResultShapes` body
 // that calls `mlir::hip::reifyReductionShape` — which tries
@@ -7619,7 +7650,9 @@ def Hip_KQuantMatmulOp : Hip_DpsOp_AutoReifyInfer<"kquant_matmul"> {
   let hasVerifier = 1;
 }
 
-def Hip_KQuantMatmulQ8_1Op : Hip_DpsOp_AutoReifyInfer<"kquant_matmul_q8_1"> {
+def Hip_KQuantMatmulQ8_1Op :
+    Hip_DpsOp_AutoReifyInferQ8Out<"kquant_matmul_q8_1",
+                                  [AttrSizedOperandSegments]> {
   let summary = "Packed-weight matrix multiplication of a Q8_1 activation";
   let description = [{
     `hip.kquant_matmul` of an activation already in Q8_1
@@ -7627,6 +7660,17 @@ def Hip_KQuantMatmulQ8_1Op : Hip_DpsOp_AutoReifyInfer<"kquant_matmul_q8_1"> {
     `hip.skip_rms_norm_q8_1`). The leading dimensions are 1. The product
     reads `packed_weights`' rows `row_offset` to `row_offset + N` (a part of a
     fused projection's weight); the weight holds whole rows of K values.
+    `activation_values`, optional, is the activation's F32 values: a prompt's
+    rows (more than `kquant::kQuantizedOutputRows`) are read from them, the
+    way hip.kquant_matmul reads them, and the Q8_1 activation is then not
+    read (its producer may leave it unwritten).
+
+    With `quantized_output` (`[..., (N / 32) * 36]` `ui8`, N a multiple of
+    32) the output is also written in Q8_1, as `hip.quantize_q8_1` of it
+    would make it (its `input_activation` `output_activation`: "none" or
+    "relu_sqr"); the F32 output is still written, as the decode kernels'
+    staging. With `quantized_rows` positive, only an output of at most that
+    many rows is quantized (its readers read a prompt's F32 rows).
 
     Example:
     ```mlir
@@ -7640,16 +7684,22 @@ def Hip_KQuantMatmulQ8_1Op : Hip_DpsOp_AutoReifyInfer<"kquant_matmul_q8_1"> {
     Hip_ContextType:$ctx,
     Hip_TensorOrMemRef:$quantized_activation,
     Hip_TensorOrMemRef:$packed_weights,
+    Optional<Hip_TensorOrMemRef>:$activation_values,
     Hip_TensorOrMemRef:$output,
+    Optional<Hip_TensorOrMemRef>:$quantized_output,
     I64Attr:$K,
     I64Attr:$N,
     StrAttr:$format,
-    DefaultValuedAttr<I64Attr, "0">:$row_offset
+    DefaultValuedAttr<I64Attr, "0">:$row_offset,
+    DefaultValuedStrAttr<StrAttr, "none">:$output_activation,
+    DefaultValuedAttr<I64Attr, "0">:$quantized_rows
   );
   let assemblyFormat = [{
     `(` $ctx `)` `ins` `(` $quantized_activation `,` $packed_weights `:`
     type($quantized_activation) `,` type($packed_weights) `)`
+    (`values` `(` $activation_values^ `:` type($activation_values) `)`)?
     `outs` `(` $output `:` type($output) `)`
+    (`quantized` `(` $quantized_output^ `:` type($quantized_output) `)`)?
     attr-dict (`:` type($result_tensors)^)?
   }];
   let hasVerifier = 1;
@@ -7685,7 +7735,8 @@ def Hip_KQuantMatmulQ8_1PartsOp
   let hasVerifier = 1;
 }
 
-def Hip_KQuantSwigluQ8_1Op : Hip_DpsOp_AutoReifyInfer<"kquant_swiglu_q8_1"> {
+def Hip_KQuantSwigluQ8_1Op :
+    Hip_DpsOp_AutoReifyInferQ8Out<"kquant_swiglu_q8_1"> {
   let summary = "Gate and up packed projections of a Q8_1 activation, gated";
   let description = [{
     Projects one rank-4 Q8_1 activation by `gate_weights` and `up_weights`
@@ -7695,6 +7746,11 @@ def Hip_KQuantSwigluQ8_1Op : Hip_DpsOp_AutoReifyInfer<"kquant_swiglu_q8_1"> {
     "silu" (SwiGLU, `gate * sigmoid(gate)`) or "gelu_tanh" (GEGLU, hip.gelu's
     tanh approximation). Each weight's rows are read from `gate_row_offset`
     and `up_row_offset` (gate and up halves of one fused weight).
+    With `quantized_output` (`[..., (N / 32) * 36]` `ui8`, N a multiple of
+    32) the output is also written in Q8_1, as `hip.quantize_q8_1` of it
+    would make it; the F32 output is still written, as the decode kernels'
+    staging. With `quantized_rows` positive, only an output of at most that
+    many rows is quantized (its readers read a prompt's F32 rows).
 
     Example:
     ```mlir
@@ -7712,18 +7768,21 @@ def Hip_KQuantSwigluQ8_1Op : Hip_DpsOp_AutoReifyInfer<"kquant_swiglu_q8_1"> {
     Hip_TensorOrMemRef:$gate_weights,
     Hip_TensorOrMemRef:$up_weights,
     Hip_TensorOrMemRef:$output,
+    Optional<Hip_TensorOrMemRef>:$quantized_output,
     I64Attr:$K,
     I64Attr:$N,
     StrAttr:$gate_format,
     StrAttr:$up_format,
     DefaultValuedAttr<StrAttr, "\"silu\"">:$activation,
     DefaultValuedAttr<I64Attr, "0">:$gate_row_offset,
-    DefaultValuedAttr<I64Attr, "0">:$up_row_offset
+    DefaultValuedAttr<I64Attr, "0">:$up_row_offset,
+    DefaultValuedAttr<I64Attr, "0">:$quantized_rows
   );
   let assemblyFormat = [{
     `(` $ctx `)` `ins` `(` $quantized_activation `,` $gate_weights `,`
     $up_weights `:` type($quantized_activation) `,` type($gate_weights) `,`
     type($up_weights) `)` `outs` `(` $output `:` type($output) `)`
+    (`quantized` `(` $quantized_output^ `:` type($quantized_output) `)`)?
     attr-dict (`:` type($result_tensors)^)?
   }];
   let hasVerifier = 1;
@@ -7805,7 +7864,8 @@ def Hip_StridedGatherOp : Hip_DpsOp_AutoReify<"strided_gather"> {
 }
 
 def Hip_KQuantMulMatIdQ8_1Op :
-    Hip_DpsOp_AutoReifyInfer<"kquant_mul_mat_id_q8_1"> {
+    Hip_DpsOp_AutoReifyInferQ8Out<"kquant_mul_mat_id_q8_1",
+                                  [AttrSizedOperandSegments]> {
   let summary = "Expert-indexed packed products of Q8_1 activations";
   let description = [{
     A mixture of experts' products: `packed_weights` holds `expert_count`
@@ -7818,6 +7878,12 @@ def Hip_KQuantMulMatIdQ8_1Op :
     optional F32 with `E * N` elements, adds each expert's row to its
     products (GGML's ADD_ID). An expert id out of range sets the runtime's
     error flag.
+    With `quantized_output` (`[..., (N / 32) * 36]` `ui8`, N a multiple of
+    32) the output is also written in Q8_1, as `hip.quantize_q8_1` of it
+    would make it (its `input_activation` `output_activation`:
+    "none" or "relu_sqr"); the F32 output is still written, as the decode kernels'
+    staging. With `quantized_rows` positive, only an output of at most that
+    many rows is quantized (its readers read a prompt's F32 rows).
 
     Example:
     ```mlir
@@ -7836,24 +7902,28 @@ def Hip_KQuantMulMatIdQ8_1Op :
     Hip_TensorOrMemRef:$expert_ids,
     Optional<Hip_TensorOrMemRef>:$bias,
     Hip_TensorOrMemRef:$output,
+    Optional<Hip_TensorOrMemRef>:$quantized_output,
     I64Attr:$K,
     I64Attr:$N,
     I64Attr:$expert_count,
-    StrAttr:$format
+    StrAttr:$format,
+    DefaultValuedStrAttr<StrAttr, "none">:$output_activation,
+    DefaultValuedAttr<I64Attr, "0">:$quantized_rows
   );
   let assemblyFormat = [{
     `(` $ctx `)` `ins` `(` $quantized_activation `,` $packed_weights `,`
     $expert_ids `:` type($quantized_activation) `,` type($packed_weights) `,`
     type($expert_ids) `)` (`bias` `(` $bias^ `:` type($bias) `)`)?
     `outs` `(` $output `:` type($output) `)`
+    (`quantized` `(` $quantized_output^ `:` type($quantized_output) `)`)?
     attr-dict (`:` type($result_tensors)^)?
   }];
   let hasVerifier = 1;
 }
 
 def Hip_KQuantMulMatIdSwigluQ8_1Op :
-    Hip_DpsOp_AutoReifyInfer<"kquant_mul_mat_id_swiglu_q8_1", "Output",
-                             [AttrSizedOperandSegments]> {
+    Hip_DpsOp_AutoReifyInferQ8Out<"kquant_mul_mat_id_swiglu_q8_1",
+                                  [AttrSizedOperandSegments]> {
   let summary = "Expert-indexed gate and up packed projections, SwiGLU";
   let description = [{
     `hip.kquant_mul_mat_id_q8_1` by an expert's gate and up matrices
@@ -7865,6 +7935,11 @@ def Hip_KQuantMulMatIdSwigluQ8_1Op :
     expert's rows to its projections first (GGML's ADD_ID), and
     `activation_alpha`, `activation_beta` and `swiglu_limit` select
     `hip.swiglu`'s clamped form (GGML's SWIGLU_OAI) as they do there.
+    With `quantized_output` (`[..., (N / 32) * 36]` `ui8`, N a multiple of
+    32) the output is also written in Q8_1, as `hip.quantize_q8_1` of it
+    would make it; the F32 output is still written, as the decode kernels'
+    staging. With `quantized_rows` positive, only an output of at most that
+    many rows is quantized (its readers read a prompt's F32 rows).
   }];
   let arguments = (ins
     Hip_ContextType:$ctx,
@@ -7875,6 +7950,7 @@ def Hip_KQuantMulMatIdSwigluQ8_1Op :
     Optional<Hip_TensorOrMemRef>:$gate_bias,
     Optional<Hip_TensorOrMemRef>:$up_bias,
     Hip_TensorOrMemRef:$output,
+    Optional<Hip_TensorOrMemRef>:$quantized_output,
     I64Attr:$K,
     I64Attr:$N,
     I64Attr:$expert_count,
@@ -7882,7 +7958,8 @@ def Hip_KQuantMulMatIdSwigluQ8_1Op :
     StrAttr:$up_format,
     DefaultValuedAttr<F32Attr, "1.0f">:$activation_alpha,
     DefaultValuedAttr<F32Attr, "0.0f">:$activation_beta,
-    DefaultValuedAttr<F32Attr, "0.0f">:$swiglu_limit
+    DefaultValuedAttr<F32Attr, "0.0f">:$swiglu_limit,
+    DefaultValuedAttr<I64Attr, "0">:$quantized_rows
   );
   let assemblyFormat = [{
     `(` $ctx `)` `ins` `(` $quantized_activation `,` $gate_weights `,`
@@ -7891,6 +7968,7 @@ def Hip_KQuantMulMatIdSwigluQ8_1Op :
     (`gate_bias` `(` $gate_bias^ `:` type($gate_bias) `)`)?
     (`up_bias` `(` $up_bias^ `:` type($up_bias) `)`)?
     `outs` `(` $output `:` type($output) `)`
+    (`quantized` `(` $quantized_output^ `:` type($quantized_output) `)`)?
     attr-dict (`:` type($result_tensors)^)?
   }];
   let hasVerifier = 1;

@@ -22,6 +22,7 @@ foreach(arch IN ITEMS gfx1151 gfx11-generic)
       hyper_connection_q8_1_test.hip
       kquant_matmul_test.hip
       kquant_mul_mat_id_test.hip
+      kquant_q8_output_test.hip
       kquant_small_block_test.hip
       kquant_swiglu_test.hip
       moe_route_test.hip

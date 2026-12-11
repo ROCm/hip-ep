@@ -4830,6 +4830,41 @@ HIP_KERNEL_API int hip_kquant_mul_mat_id_weighted_sum_q8_1(
     int64_t expert_count, int64_t N, int64_t K, int format_id,
     void *device_error_flag);
 
+/* The products above, with their values quantized as they are written:
+ * `q8_output` receives the output's rows (N a multiple of 32) in Q8_1, as
+ * hip_quantize_q8_1_prologue would make them from `output` with
+ * `output_activation` (0 none, 2 max(v, 0) squared; the GLUs' none), which
+ * is still written. `block_counters` holds one zero counter a Q8_1 block of
+ * the output, left zero: the decode kernels count each block's values in it
+ * and the lane group that completes a block writes it; other paths quantize
+ * the output after. */
+HIP_KERNEL_API int hip_kquant_matmul_q8_1_q8out(
+    void *stream, const void *quantized_activation, const void *packed_weights,
+    float *output, int64_t M, int64_t N, int64_t K, int64_t batch_count,
+    int format_id, void *q8_output, int output_activation,
+    unsigned *block_counters);
+HIP_KERNEL_API int hip_kquant_swiglu_q8_1_q8out(
+    void *stream, const void *quantized_activation, const void *gate_weights,
+    const void *up_weights, float *output, int64_t M, int64_t N, int64_t K,
+    int64_t batch_count, int gate_format_id, int up_format_id, int activation,
+    void *output_scratch, size_t output_scratch_size, void *q8_output,
+    unsigned *block_counters);
+HIP_KERNEL_API int hip_kquant_mul_mat_id_q8_1_q8out(
+    void *stream, const void *quantized_activations, const void *packed_weights,
+    const int32_t *expert_ids, const float *bias, float *output,
+    int64_t token_count, int64_t activation_routes, int64_t selected_experts,
+    int64_t expert_count, int64_t N, int64_t K, int format_id,
+    void *device_error_flag, void *q8_output, int output_activation,
+    unsigned *block_counters);
+HIP_KERNEL_API int hip_kquant_mul_mat_id_swiglu_q8_1_q8out(
+    void *stream, const void *quantized_activations, const void *gate_weights,
+    const void *up_weights, const int32_t *expert_ids, float *output,
+    int64_t token_count, int64_t activation_routes, int64_t selected_experts,
+    int64_t expert_count, int64_t N, int64_t K, int gate_format_id,
+    int up_format_id, const float *gate_bias, const float *up_bias,
+    float alpha, float beta, float limit, void *device_error_flag,
+    void *q8_output, unsigned *block_counters);
+
 /* A mixture of experts' products by MMQ (gfx1151, many tokens): the routed
  * rows sorted by expert into `workspace` (hip_kquant_mmq_moe_workspace_bytes
  * of it) with their activations packed for MMQ by _prepare, then each

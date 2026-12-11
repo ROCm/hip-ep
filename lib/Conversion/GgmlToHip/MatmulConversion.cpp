@@ -164,8 +164,10 @@ static LogicalResult packedMatmul(ggml::MulMatOp op, PatternRewriter &rewriter,
     if (!init)
       return failure();
     auto matmul = KQuantMatmulQ8_1Op::create(
-        rewriter, op.getLoc(), context, quantizedActivation, packed, init,
-        rewriter.getI64IntegerAttr(k), rewriter.getI64IntegerAttr(n),
+        rewriter, op.getLoc(), context, quantizedActivation, packed,
+        /*activation_values=*/Value(), init,
+        /*quantized_output=*/Value(), rewriter.getI64IntegerAttr(k),
+        rewriter.getI64IntegerAttr(n),
         rewriter.getStringAttr(kquant::getFormatName(format.format)));
     rewriter.replaceOp(op, matmul.getResultTensors());
     return success();
@@ -460,8 +462,9 @@ struct MulMatIdToHip final : OpRewritePattern<ggml::MulMatIdOp> {
       return failure();
     auto projected = KQuantMulMatIdQ8_1Op::create(
         rewriter, loc, *context, quantized, packed, op.getExpertIds(),
-        /*bias=*/Value(), init, rewriter.getI64IntegerAttr(k),
-        rewriter.getI64IntegerAttr(n), rewriter.getI64IntegerAttr(expertCount),
+        /*bias=*/Value(), init, /*quantized_output=*/Value(),
+        rewriter.getI64IntegerAttr(k), rewriter.getI64IntegerAttr(n),
+        rewriter.getI64IntegerAttr(expertCount),
         rewriter.getStringAttr(kquant::getFormatName(packedFormat->format)));
     rewriter.replaceOp(op, projected.getResultTensors());
     if (cast->use_empty())

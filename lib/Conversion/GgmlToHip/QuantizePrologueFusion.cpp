@@ -321,8 +321,10 @@ struct FuseKQuantMatmulPrologue final : OpRewritePattern<KQuantMatmulOp> {
       return failure();
     auto prepared = KQuantMatmulQ8_1Op::create(
         rewriter, matmul.getLoc(), matmul.getCtx(), quantized,
-        matmul.getPackedWeights(), matmul.getOutput(), matmul.getKAttr(),
-        matmul.getNAttr(), matmul.getFormatAttr());
+        matmul.getPackedWeights(), /*activation_values=*/Value(),
+        matmul.getOutput(),
+        /*quantized_output=*/Value(), matmul.getKAttr(), matmul.getNAttr(),
+        matmul.getFormatAttr());
     for (NamedAttribute attribute : matmul->getAttrs())
       if (attribute.getName().getValue().starts_with("ggml."))
         prepared->setAttr(attribute.getName(), attribute.getValue());
@@ -515,7 +517,8 @@ struct FuseHyperConnectionKQuantMatmul final
     rewriter.setInsertionPoint(matmul);
     auto prepared = KQuantMatmulQ8_1Op::create(
         rewriter, matmul.getLoc(), matmul.getCtx(), quantized,
-        matmul.getPackedWeights(), matmul.getOutput(), matmul.getKAttr(),
+        matmul.getPackedWeights(), /*activation_values=*/Value(),
+        matmul.getOutput(), /*quantized_output=*/Value(), matmul.getKAttr(),
         matmul.getNAttr(), matmul.getFormatAttr());
     for (NamedAttribute attribute : matmul->getAttrs())
       if (attribute.getName().getValue().starts_with("ggml."))
@@ -634,9 +637,20 @@ struct FuseRmsNormQuantize final : OpRewritePattern<QuantizeQ8_1Op> {
   }
 };
 
-/// A packed projection of an RMS norm's groups: the quantization it does
-/// inside made explicit, for the norm (or a residual's addition and the norm,
-/// which may write the normalized value for its other readers too) to take.
+/// Whether `value` is the output of a K-quant product that can quantize it as
+/// it writes it (populateHipQuantizedOutputPatterns), rows of `k` values.
+static bool madeByQuantizingProduct(Value value, int64_t k) {
+  Operation *producer = value.getDefiningOp();
+  return isa_and_nonnull<KQuantMatmulQ8_1Op, KQuantSwigluQ8_1Op,
+                         KQuantMulMatIdQ8_1Op, KQuantMulMatIdSwigluQ8_1Op>(
+             producer) &&
+         producer->getNumResults() == 1 && k % kquant::kQ8_1BlockElements == 0;
+}
+
+/// A packed projection of an RMS norm's groups, or of a product that can
+/// quantize its output: the quantization it does inside made explicit, for
+/// the norm (or a residual's addition and the norm, which may write the
+/// normalized value for its other readers too) or the product to take.
 struct QuantizeRmsNormForKQuantMatmul final : OpRewritePattern<KQuantMatmulOp> {
   using OpRewritePattern::OpRewritePattern;
 
@@ -649,7 +663,8 @@ struct QuantizeRmsNormForKQuantMatmul final : OpRewritePattern<KQuantMatmulOp> {
     auto activationType = dyn_cast<RankedTensorType>(activation.getType());
     const int64_t k = matmul.getK();
     if (!activationType || activationType.getShape().back() != k ||
-        !matchNormSource(activation, k, /*onlyReader=*/false))
+        (!matchNormSource(activation, k, /*onlyReader=*/false) &&
+         !madeByQuantizingProduct(activation, k)))
       return failure();
     SmallVector<int64_t> q8Shape(activationType.getShape());
     q8Shape.back() = k / kquant::kQ8_1BlockElements * kquant::kQ8_1BlockBytes;
@@ -663,9 +678,12 @@ struct QuantizeRmsNormForKQuantMatmul final : OpRewritePattern<KQuantMatmulOp> {
                           rewriter, matmul.getLoc(), TypeRange{q8Type},
                           matmul.getCtx(), activation, init, matmul.getKAttr())
                           .getResultTensors()[0];
+    // A product's F32 values stay: a prompt's MMQ quantizes them itself.
+    const bool product = madeByQuantizingProduct(activation, k);
     auto prepared = KQuantMatmulQ8_1Op::create(
         rewriter, matmul.getLoc(), matmul.getCtx(), quantized,
-        matmul.getPackedWeights(), matmul.getOutput(), matmul.getKAttr(),
+        matmul.getPackedWeights(), product ? activation : Value(),
+        matmul.getOutput(), /*quantized_output=*/Value(), matmul.getKAttr(),
         matmul.getNAttr(), matmul.getFormatAttr());
     for (NamedAttribute attribute : matmul->getAttrs())
       if (attribute.getName().getValue().starts_with("ggml."))
@@ -675,7 +693,102 @@ struct QuantizeRmsNormForKQuantMatmul final : OpRewritePattern<KQuantMatmulOp> {
   }
 };
 
+/// A plain quantization (or a squared ReLU's, for a projection) of a K-quant
+/// product's whole output, done by the product as it writes it: the product
+/// again with the quantization's rows as its quantized output.
+struct QuantizeProductOutput final : OpRewritePattern<QuantizeQ8_1Op> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(QuantizeQ8_1Op quantize,
+                                PatternRewriter &rewriter) const override {
+    StringRef activation = quantize.getInputActivation();
+    if (quantize.getResultTensors().size() != 1 || quantize.getGate() ||
+        quantize.getInputScale().convertToDouble() != 1.0 ||
+        (activation != "none" && activation != "relu_sqr"))
+      return failure();
+    Value values = quantize.getActivation();
+    Operation *producer = values.getDefiningOp();
+    if (!producer || producer->getNumResults() != 1)
+      return failure();
+    const bool glu =
+        isa<KQuantSwigluQ8_1Op, KQuantMulMatIdSwigluQ8_1Op>(producer);
+    if (!glu && !isa<KQuantMatmulQ8_1Op, KQuantMulMatIdQ8_1Op>(producer))
+      return failure();
+    if (glu && activation != "none")
+      return failure();
+    auto valuesType = cast<RankedTensorType>(values.getType());
+    const int64_t n = valuesType.getShape().back();
+    auto q8Type =
+        cast<RankedTensorType>(quantize.getResultTensors().front().getType());
+    if (quantize.getK() != n || n % kquant::kQ8_1BlockElements != 0 ||
+        q8Type.getRank() != valuesType.getRank())
+      return failure();
+
+    OpBuilder::InsertionGuard guard(rewriter);
+    rewriter.setInsertionPoint(producer);
+    Value f32Init =
+        cast<DestinationStyleOpInterface>(producer).getDpsInitOperand(0)->get();
+    Value q8Init =
+        createGgmlEmptyTensor(rewriter, producer->getLoc(), q8Type, f32Init);
+    if (!q8Init)
+      return failure();
+    StringAttr activationAttr = rewriter.getStringAttr(activation);
+    // Read only by projections that take a prompt's F32 values: quantized
+    // for a decode step's rows only.
+    const bool decodeOnly = llvm::all_of(
+        quantize.getResultTensors().front().getUsers(), [&](Operation *user) {
+          auto reader = dyn_cast<KQuantMatmulQ8_1Op>(user);
+          return reader && reader.getActivationValues() == values;
+        });
+    IntegerAttr rowsAttr = rewriter.getI64IntegerAttr(
+        decodeOnly ? kquant::kQuantizedOutputRows : 0);
+    Operation *rebuilt = nullptr;
+    Location loc = producer->getLoc();
+    if (auto op = dyn_cast<KQuantMatmulQ8_1Op>(producer))
+      rebuilt = KQuantMatmulQ8_1Op::create(
+          rewriter, loc, op.getCtx(), op.getQuantizedActivation(),
+          op.getPackedWeights(), op.getActivationValues(), op.getOutput(),
+          q8Init, op.getKAttr(), op.getNAttr(), op.getFormatAttr(),
+          op.getRowOffsetAttr(), activationAttr, rowsAttr);
+    else if (auto op = dyn_cast<KQuantMulMatIdQ8_1Op>(producer))
+      rebuilt = KQuantMulMatIdQ8_1Op::create(
+          rewriter, loc, op.getCtx(), op.getQuantizedActivation(),
+          op.getPackedWeights(), op.getExpertIds(), op.getBias(),
+          op.getOutput(), q8Init, op.getKAttr(), op.getNAttr(),
+          op.getExpertCountAttr(), op.getFormatAttr(), activationAttr,
+          rowsAttr);
+    else if (auto op = dyn_cast<KQuantSwigluQ8_1Op>(producer))
+      rebuilt = KQuantSwigluQ8_1Op::create(
+          rewriter, loc, op.getCtx(), op.getQuantizedActivation(),
+          op.getGateWeights(), op.getUpWeights(), op.getOutput(), q8Init,
+          op.getKAttr(), op.getNAttr(), op.getGateFormatAttr(),
+          op.getUpFormatAttr(), op.getActivationAttr(),
+          op.getGateRowOffsetAttr(), op.getUpRowOffsetAttr(), rowsAttr);
+    else {
+      auto routed = cast<KQuantMulMatIdSwigluQ8_1Op>(producer);
+      rebuilt = KQuantMulMatIdSwigluQ8_1Op::create(
+          rewriter, loc, routed.getCtx(), routed.getQuantizedActivation(),
+          routed.getGateWeights(), routed.getUpWeights(), routed.getExpertIds(),
+          routed.getGateBias(), routed.getUpBias(), routed.getOutput(), q8Init,
+          routed.getKAttr(), routed.getNAttr(), routed.getExpertCountAttr(),
+          routed.getGateFormatAttr(), routed.getUpFormatAttr(),
+          routed.getActivationAlphaAttr(), routed.getActivationBetaAttr(),
+          routed.getSwigluLimitAttr(), rowsAttr);
+    }
+    for (NamedAttribute attribute : producer->getAttrs())
+      if (attribute.getName().getValue().starts_with("ggml."))
+        rebuilt->setAttr(attribute.getName(), attribute.getValue());
+    rewriter.replaceOp(producer, rebuilt->getResult(0));
+    rewriter.replaceOp(quantize, rebuilt->getResult(1));
+    return success();
+  }
+};
+
 } // namespace
+
+void populateHipQuantizedOutputPatterns(RewritePatternSet &patterns) {
+  patterns.add<QuantizeProductOutput>(patterns.getContext());
+}
 
 void populateHipQuantizePrologueFusionPatterns(RewritePatternSet &patterns) {
   patterns.add<FuseQuantizePrologue, FoldQuantizeInputScale,
