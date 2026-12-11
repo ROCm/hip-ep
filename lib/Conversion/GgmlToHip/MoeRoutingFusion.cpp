@@ -53,6 +53,7 @@ static bool hasGatherShape(Value value, int64_t extent) {
 /// replaces.
 struct RouteMatch {
   Value logits;
+  Value bias; // the sigmoid gate's selection bias
   int64_t gate = HIP_MOE_ROUTE_GATE_SOFTMAX;
   float floor = 0.0F;
   bool additiveFloor = false; // sum + floor, not max(sum, floor)
@@ -71,7 +72,8 @@ struct RouteMatch {
 ///   selected = reshape(get_rows(reshape(gates), ids)) : [1, 1, T, k]
 ///
 /// and how keys and gates come from the logits: softmax(logits) for both;
-/// sigmoid(logits) with keys = gates + bias; or the logits themselves.
+/// sigmoid(logits) with keys = gates + bias (a value an expert); or the
+/// logits themselves.
 static LogicalResult matchSelection(ggml::ReshapeOp selected,
                                     RouteMatch &match) {
   auto gather = selected.getInput().getDefiningOp<ggml::GetRowsOp>();
@@ -88,6 +90,9 @@ static LogicalResult matchSelection(ggml::ReshapeOp selected,
 
   Value gateValues = gates.getInput();
   Value keys = argsort.getInput();
+  auto sigmoid = gateValues.getDefiningOp<ggml::UnaryOp>();
+  if (sigmoid && sigmoid.getUnaryKind() != ggml::UnaryKind::Sigmoid)
+    sigmoid = {};
   if (auto softmax = gateValues.getDefiningOp<ggml::SoftMaxOp>()) {
     if (keys != gateValues || !hasUseCount(gateValues, 2) ||
         softmax.getMask() || softmax.getSinks() ||
@@ -97,6 +102,27 @@ static LogicalResult matchSelection(ggml::ReshapeOp selected,
     match.logits = softmax.getInput();
     match.gate = HIP_MOE_ROUTE_GATE_SOFTMAX;
     match.erased.push_back(softmax);
+  } else if (sigmoid && keys != gateValues) {
+    // keys = sigmoid(logits) + bias, one bias value an expert
+    auto biased = keys.getDefiningOp<ggml::AddOp>();
+    if (!biased || !biased->hasOneUse() || biased.getLhs() != gateValues ||
+        !hasUseCount(gateValues, 2) || !hasDenseOutputEvidence(biased) ||
+        !hasDenseOutputEvidence(sigmoid))
+      return failure();
+    auto biasType = dyn_cast<RankedTensorType>(biased.getRhs().getType());
+    auto gateType = dyn_cast<RankedTensorType>(gateValues.getType());
+    if (!biasType || !gateType || !biasType.getElementType().isF32() ||
+        !biasType.hasStaticShape() || gateType.getRank() != 4 ||
+        gateType.isDynamicDim(3) ||
+        biasType.getNumElements() != gateType.getDimSize(3) ||
+        biasType.getRank() != 4 ||
+        biasType.getDimSize(3) != gateType.getDimSize(3) ||
+        !hasDenseInputEvidence(biased.getRhs()))
+      return failure();
+    match.logits = sigmoid.getInput();
+    match.bias = biased.getRhs();
+    match.gate = HIP_MOE_ROUTE_GATE_SIGMOID;
+    match.erased.append({biased.getOperation(), sigmoid.getOperation()});
   } else {
     if (keys != gateValues || !hasUseCount(gateValues, 2))
       return failure();
@@ -166,7 +192,7 @@ static LogicalResult matchSelection(ggml::ReshapeOp selected,
 /// Recognize llama.cpp's MoE routing subgraphs (build_moe_ffn) and replace
 /// each with one hip.moe_route:
 ///
-///   softmax gate, normalized, possibly scaled
+///   softmax or sigmoid gate, normalized, possibly scaled
 ///     weights = selected / clamp(sum_rows(selected), floor, +inf)
 ///     (or / scale_bias(sum_rows(selected), 1, floor): sum + floor)
 ///   raw logits, softmax over the selection
@@ -294,10 +320,12 @@ struct FuseMoeRouting final : OpRewritePattern<ggml::ReshapeOp> {
 
     auto route = MoeRouteOp::create(
         rewriter, selected.getLoc(), TypeRange{weightsType, idsType}, *context,
-        match.logits, /*bias=*/Value(), ValueRange{weightsInit, idsInit},
+        match.logits, match.bias, ValueRange{weightsInit, idsInit},
         rewriter.getI64IntegerAttr(match.k),
         rewriter.getStringAttr(
-            match.gate == HIP_MOE_ROUTE_GATE_SOFTMAX ? "softmax" : "none"),
+            match.gate == HIP_MOE_ROUTE_GATE_SOFTMAX   ? "softmax"
+            : match.gate == HIP_MOE_ROUTE_GATE_SIGMOID ? "sigmoid"
+                                                       : "none"),
         rewriter.getF32FloatAttr(match.floor),
         rewriter.getBoolAttr(match.delayedSoftmax),
         rewriter.getF32FloatAttr(match.scale),
