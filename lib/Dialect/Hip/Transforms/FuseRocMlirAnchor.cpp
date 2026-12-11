@@ -975,6 +975,31 @@ private:
     return inputs && llvm::all_of(*inputs, fromKernel);
   }
 
+  // A static crop of a kernel value that nothing else reads, such as the
+  // border a ConvTranspose decomposition drops: its depth-to-space conv
+  // computes one extra row and column on each side. The kernel computes the
+  // uncropped tile either way; rocMLIR inverts the slice into a Pad on the
+  // store, so the border is not written and the crop no longer runs as a
+  // strided copy into the concat slot that reads it. With another reader the
+  // kernel would store the full value as well, so that case stays outside. A
+  // crop that another anchor reads as an input view (claimInputViews) never
+  // gets here: that anchor reads it as an index remap at no cost.
+  bool canTakeCrop(Operation *view, const SetVector<Operation *> &kernel,
+                   ArrayRef<Operation *> path) const {
+    // Offsets held in SSA values, even constant ones, would become kernel
+    // arguments, which the outlined kernel cannot take.
+    auto slice = dyn_cast<tensor::ExtractSliceOp>(view);
+    if (!slice || !slice.getOffsets().empty() || !slice.getSizes().empty() ||
+        !slice.getStrides().empty() || !isTosaLowerableSlice(slice) ||
+        !isKernelIOValue(slice.getResult()) ||
+        !isSignlessSafeUnderUnsigned(slice))
+      return false;
+    Value source =
+        path.empty() ? slice.getSource() : path.front()->getOperand(0);
+    Operation *def = source.getDefiningOp();
+    return def && kernel.contains(def) && source.hasOneUse();
+  }
+
   // The views that only this anchor reads, back from each of its operands.
   // rocMLIR reads every kernel input through transform maps, so the anchor
   // takes such a view as an index remap, and the anchor that produces the
@@ -1033,12 +1058,14 @@ private:
 
   // Producer anchors first: a module that one anchor takes is not available
   // to the next. A quantized anchor continues through the modules that read
-  // the modules it took, past each quantize and dequantize. The views that
+  // the modules it took, past each quantize and dequantize; any other anchor
+  // continues only to a crop (canTakeCrop) of what it took. The views that
   // another anchor reads stay out of it (claimInputViews).
   void planEpilogue(KernelPlan &plan) {
     SetVector<Operation *> kernel;
     kernel.insert(plan.anchor);
     bool throughModules = isQuantizedAnchor(plan.anchor);
+    bool cropsOnly = false;
     bool grew = true;
     while (grew) {
       grew = false;
@@ -1058,8 +1085,11 @@ private:
         if (!end)
           continue;
         auto module = dyn_cast<RocMlirElementwiseOp>(end);
-        if (module ? !canTake(plan.anchor, module, kernel, path)
-                   : !canTakeView(end, kernel, path))
+        bool crop = !module && canTakeCrop(end, kernel, path);
+        if (cropsOnly && !crop)
+          continue;
+        if (!crop && (module ? !canTake(plan.anchor, module, kernel, path)
+                             : !canTakeView(end, kernel, path)))
           continue;
         path.push_back(end);
         for (Operation *op : path) {
@@ -1067,8 +1097,9 @@ private:
           taken.insert(op);
           plan.epilogue.push_back(op);
         }
-        grew = throughModules;
+        grew = true;
       }
+      cropsOnly = !throughModules;
     }
     sortByBlockOrder(plan.epilogue);
   }

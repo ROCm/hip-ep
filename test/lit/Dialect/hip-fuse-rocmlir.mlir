@@ -964,17 +964,21 @@ func.func @main_graph(%ctx: !hip.context, %x: tensor<1x8x1x1xf16>,
 
 // -----
 
-// A slice of the conv result would make the kernel compute channels it then
-// drops, so the slice and its reader stay outside.
+// A slice that is the conv result's only reader goes into the kernel: the
+// conv computes every channel either way, and the kernel stores only the ones
+// the slice keeps. The add after the slice stays outside.
 
 // CHECK-LABEL: func.func @mlir_{{[a-z0-9_]+}}
-// CHECK-SAME: -> tensor<1x16x4x4xf16>
-// CHECK-NOT: tensor.extract_slice
+// CHECK-SAME: -> tensor<1x8x4x4xf16>
+// CHECK: hip.conv
+// CHECK: tensor.extract_slice
 // CHECK-NOT: hip.add
+// CHECK: return
 
 // CHECK-LABEL: func.func @main_graph
+// CHECK-NOT: tensor.extract_slice
 // CHECK: hip.rocmlir
-// CHECK: tensor.extract_slice
+// CHECK-NOT: tensor.extract_slice
 // CHECK: hip.add
 func.func @main_graph(%ctx: !hip.context, %x: tensor<1x8x4x4xf16>,
                       %w: tensor<16x8x3x3xf16>, %b: tensor<16xf16>,
