@@ -600,6 +600,12 @@ static int initialize_state_handles(RuntimeState **out_state) {
   state->sai_past_len_host = nullptr;
   state->sai_past_len_event = nullptr;
   state->sai_past_len_prefetched = false;
+  for (int i = 0; i < RuntimeState::kScalarInputSlots; ++i) {
+    state->scalar_input_ptr[i] = nullptr;
+    state->scalar_input_event[i] = nullptr;
+  }
+  state->scalar_input_host = nullptr;
+  state->scalar_input_count = 0;
   state->loop_iter_cpu_buf = nullptr;
   state->loop_iter_capacity = 0;
   state->loop_iter_dev = nullptr;
@@ -1269,6 +1275,14 @@ int hipdnn_ep_state_cleanup(RuntimeState *state) {
   if (state->sai_past_len_host) {
     HIP_CLEANUP(hipHostFree(state->sai_past_len_host));
   }
+  for (int i = 0; i < RuntimeState::kScalarInputSlots; ++i) {
+    if (state->scalar_input_event[i]) {
+      HIP_CLEANUP(hipEventDestroy(state->scalar_input_event[i]));
+    }
+  }
+  if (state->scalar_input_host) {
+    HIP_CLEANUP(hipHostFree(state->scalar_input_host));
+  }
 
   if (state->host_error_flag) {
     HIP_CLEANUP(hipHostFree(state->host_error_flag));
@@ -1523,6 +1537,7 @@ extern "C"
   state->seqlens_k_cached_ptr = nullptr;
   state->sai_past_len_cached_valid = false;
   state->sai_past_len_cached_ptr = nullptr;
+  state->scalar_input_count = 0;
   // The previous Compute's buffer may have been freed since; only a pointer
   // the runtime still knows is copied.
   hipPointerAttribute_t sai_attr;
@@ -1538,6 +1553,32 @@ extern "C"
   // Publish the session stream for ABI-fixed helpers (memrefCopy) that run
   // before/within main_graph and otherwise default to stream 0.
   hipdnn_ep_set_current_stream(static_cast<void *>(state->stream));
+}
+
+void hipdnn_ep_prefetch_scalar_input(RuntimeState *state, const void *ptr) {
+  constexpr int kSlots = RuntimeState::kScalarInputSlots;
+  if (!state || !ptr || !state->stream || state->scalar_input_count >= kSlots)
+    return;
+  if (!state->scalar_input_host &&
+      hipHostMalloc(reinterpret_cast<void **>(&state->scalar_input_host),
+                    kSlots * sizeof(int32_t),
+                    hipHostMallocDefault) != hipSuccess) {
+    state->scalar_input_host = nullptr;
+    return;
+  }
+  const int i = state->scalar_input_count;
+  if (!state->scalar_input_event[i] &&
+      hipEventCreateWithFlags(&state->scalar_input_event[i],
+                              hipEventDisableTiming) != hipSuccess) {
+    state->scalar_input_event[i] = nullptr;
+    return;
+  }
+  if (hipMemcpyAsync(&state->scalar_input_host[i], ptr, sizeof(int32_t),
+                     hipMemcpyDeviceToHost, state->stream) != hipSuccess ||
+      hipEventRecord(state->scalar_input_event[i], state->stream) != hipSuccess)
+    return;
+  state->scalar_input_ptr[i] = ptr;
+  state->scalar_input_count = i + 1;
 }
 
 // Per-op profile flush hook. Moved out of hipdnn_ep_stream_sync (which is on

@@ -52,6 +52,12 @@ int hipdnn_ep_disk_constant_gather_rows(RuntimeState *state,
 bool hipdnn_ep_read_past_sequence_length(RuntimeState *state, void *stream,
                                          const void *ptr, int64_t *out);
 
+// Copies the 4-byte device input at `ptr` to pinned memory on the session
+// stream while it is still empty (called for each such input at the start of
+// a Compute); hipdnn_ep_read_past_sequence_length then waits on that copy
+// instead of draining the layers queued before its read.
+void hipdnn_ep_prefetch_scalar_input(RuntimeState *state, const void *ptr);
+
 // Internal runtime state structure
 // This struct is opaque to generated code (passed as void*)
 struct RuntimeState {
@@ -337,6 +343,15 @@ struct RuntimeState {
   int32_t *sai_past_len_host;
   hipEvent_t sai_past_len_event;
   bool sai_past_len_prefetched;
+  // 4-byte graph inputs read ahead by prepare_input on this Compute's
+  // pointers (hipdnn_ep_prefetch_scalar_input), for frontends that hand over
+  // a new device buffer every call so the pointer above never matches.
+  // scalar_input_host is pinned, kScalarInputSlots int32s.
+  static constexpr int kScalarInputSlots = 4;
+  const void *scalar_input_ptr[kScalarInputSlots];
+  hipEvent_t scalar_input_event[kScalarInputSlots];
+  int32_t *scalar_input_host;
+  int scalar_input_count; // slots filled in this Compute
 
   // ONNX Loop driver state. Lazily allocated by hipdnn_ep_run_counted_loop /
   // hipdnn_ep_run_loop on first call; freed in hipdnn_ep_state_cleanup.
