@@ -56,14 +56,14 @@ Value transposeTensor(PatternRewriter &rewriter, Location loc, Value ctx,
 }
 
 Value sliceBias(PatternRewriter &rewriter, Location loc, Value bias,
-                 int64_t offset, int64_t size) {
+                int64_t offset, int64_t size) {
   auto biasType = cast<RankedTensorType>(bias.getType());
   auto sliceType = RankedTensorType::get({size}, biasType.getElementType());
   SmallVector<OpFoldResult> offsets{rewriter.getIndexAttr(offset)};
   SmallVector<OpFoldResult> sizes{rewriter.getIndexAttr(size)};
   SmallVector<OpFoldResult> strides{rewriter.getIndexAttr(1)};
-  return tensor::ExtractSliceOp::create(rewriter, loc, sliceType, bias,
-                                        offsets, sizes, strides)
+  return tensor::ExtractSliceOp::create(rewriter, loc, sliceType, bias, offsets,
+                                        sizes, strides)
       .getResult();
 }
 
@@ -102,8 +102,7 @@ Value additiveKeyMask(PatternRewriter &rewriter, Location loc, Value ctx,
   if (maskType.getRank() == 1) {
     auto lengthsType = RankedTensorType::get({batch, 1, 1, 1}, i32);
     SmallVector<ReassociationIndices> toBatch{{0, 1, 2, 3}};
-    Value lengths =
-        reshapeByExpand(rewriter, loc, mask, lengthsType, toBatch);
+    Value lengths = reshapeByExpand(rewriter, loc, mask, lengthsType, toBatch);
     auto keyIndexType = RankedTensorType::get({1, 1, 1, seqKv}, i32);
     SmallVector<int32_t> keyIndices(seqKv);
     for (int64_t i = 0; i < seqKv; ++i)
@@ -111,8 +110,8 @@ Value additiveKeyMask(PatternRewriter &rewriter, Location loc, Value ctx,
     Value keyIndex = ConstantOp::create(
         rewriter, loc, keyIndexType,
         DenseElementsAttr::get(keyIndexType, ArrayRef<int32_t>(keyIndices)));
-    Value kept = LessOp::create(rewriter, loc, condType, ctx, keyIndex,
-                                lengths, emptyTensor(rewriter, loc, condType))
+    Value kept = LessOp::create(rewriter, loc, condType, ctx, keyIndex, lengths,
+                                emptyTensor(rewriter, loc, condType))
                      .getResult(0);
     return select(kept, zero, fill);
   }
@@ -288,17 +287,17 @@ public:
     bool widen = elementType.isF16();
     Type softmaxElementType = widen ? rewriter.getF32Type() : elementType;
 
-    // A filter beyond the score type's range, such as -FLT_MAX rounded to
-    // f32 infinity, clamps to the largest finite value so a fully padded row
-    // stays finite through the softmax instead of turning into NaN.
+    // The runtime adds the filter in fp32, and so does the split: the mask
+    // joins the f32 scores after the cast, so the f32 filter attribute is
+    // used as is. A non-finite filter would turn a fully padded row into NaN
+    // here, so leave such masked ops on the runtime kernel.
+    APFloat filter(op.getMaskFilterValue());
     bool losesInfo = false;
-    APFloat filter(op.getMaskFilterValue().convertToFloat());
     filter.convert(cast<FloatType>(softmaxElementType).getFloatSemantics(),
                    APFloat::rmNearestTiesToEven, &losesInfo);
-    if (filter.isInfinity())
-      filter = APFloat::getLargest(
-          cast<FloatType>(softmaxElementType).getFloatSemantics(),
-          filter.isNegative());
+    if (mask && (losesInfo || !filter.isFinite()))
+      return rewriter.notifyMatchFailure(
+          op, "mask filter is not a finite value of the score type");
 
     Location loc = op.getLoc();
     Value ctx = op.getCtx();
@@ -308,8 +307,9 @@ public:
     if (bias) {
       query = addTensors(rewriter, loc, ctx, queryType, query,
                          sliceBias(rewriter, loc, bias, 0, queryHidden));
-      key = addTensors(rewriter, loc, ctx, keyType, key,
-                       sliceBias(rewriter, loc, bias, queryHidden, queryHidden));
+      key =
+          addTensors(rewriter, loc, ctx, keyType, key,
+                     sliceBias(rewriter, loc, bias, queryHidden, queryHidden));
       value = addTensors(
           rewriter, loc, ctx, valueType, value,
           sliceBias(rewriter, loc, bias, 2 * queryHidden, valueHidden));
