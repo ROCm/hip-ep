@@ -143,7 +143,7 @@ static inline const char *hipdnn_ep_global_pool_mode_name(int64_t mode) {
 
 //===----------------------------------------------------------------------===//
 // Window-pool reduction modes (must match kPool* in
-// include/hip/Dialect/IR/HipDialect.h).
+// include/hip/Dialect/Hip/IR/HipDialect.h).
 //===----------------------------------------------------------------------===//
 
 #define HIPDNN_EP_POOL_AVERAGE 0
@@ -780,18 +780,6 @@ int wrap_strided_copy_nd(RuntimeState *state, void *dst_ptr,
 int wrap_concat(RuntimeState *state, void *dst_ptr, int64_t num_inputs,
                 void *const *src_ptrs, const int64_t *src_widths, int64_t outer,
                 int64_t elem_bytes);
-
-/// Copies device memory to host memory on the state's stream. Backs
-/// hipsr.copy_d2h.
-///
-/// Does not wait for the copy to finish, so the host can read `dst_ptr` only
-/// after the stream is synchronized.
-///
-/// Return codes:
-///   0 = success
-///   -1 = invalid argument, or the copy could not be started
-int wrap_copy_d2h(RuntimeState *state, void *dst_ptr, const void *src_ptr,
-                  int64_t size_bytes);
 
 // Forward convolution via the custom HIP kernel (hip_conv). Arbitrary stride,
 // dilation, group and asymmetric padding over 1D / 2D / 3D spatial ranks, with
@@ -2019,7 +2007,7 @@ int wrap_qmoe(
 // correction-bias routing (vs softmax), relu2 activation (vs SwiGLU), and a
 // mandatory latent projection + shared-expert branch. Shares only sub-kernels
 // with lib/Runtime/real/qmoe.cpp, not any code path. Hip_QMoEAmdOp in
-// include/hip/Dialect/IR/HipOps.td carries the full op semantics.
+// include/hip/Dialect/Hip/IR/HipOps.td carries the full op semantics.
 //
 // activation_type / routing_type use the HIPDNN_EP_QMOE_AMD_* identifiers
 // below. Only relu2 and sigmoid are implemented; any other value is rejected
