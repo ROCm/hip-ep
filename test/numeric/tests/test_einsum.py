@@ -3,7 +3,8 @@
 # Licensed under the MIT License.
 #
 
-"""Numeric checks for binary Einsum lowered to batched MatMul."""
+"""Numeric checks for Einsum lowered to transposes, reshapes, slices,
+ReduceSum, MatMul and Mul."""
 
 import numpy as np
 import pytest
@@ -47,3 +48,66 @@ class TestEinsum:
         b = rng.uniform(-1, 1, b_shape).astype(np.float16)
         actual, expected = model_runner.run_sample(model, [a, b])
         compare_outputs(actual, expected, atol=2e-2, rtol=1e-2)
+
+
+def _make_general_model(equation, shapes, y_shape, dtype):
+    tp = {np.float16: TensorProto.FLOAT16, np.float32: TensorProto.FLOAT}[dtype]
+    names = [f"X{i}" for i in range(len(shapes))]
+    inputs = [helper.make_tensor_value_info(n, tp, s) for n, s in zip(names, shapes)]
+    y = helper.make_tensor_value_info("Y", tp, y_shape)
+    node = helper.make_node("Einsum", names, ["Y"], equation=equation)
+    return make_model_from_nodes([node], inputs, [y], opset=12)
+
+
+# Equation, operand shapes, result shape.
+GENERAL_CASES = [
+    pytest.param("ij->i", [[4, 7]], [4], id="row_sum"),
+    pytest.param("ij->", [[4, 7]], [], id="full_sum"),
+    pytest.param("ij->ji", [[4, 7]], [7, 4], id="transpose"),
+    pytest.param("ba", [[4, 7]], [7, 4], id="implicit_transpose"),
+    pytest.param("bii->bi", [[2, 5, 5]], [2, 5], id="diagonal"),
+    pytest.param("ibi->bi", [[5, 3, 5]], [3, 5], id="diagonal_apart"),
+    pytest.param("ii", [[6, 6]], [], id="trace"),
+    pytest.param("ij,j->i", [[4, 9], [9]], [4], id="matvec"),
+    pytest.param("i,i->", [[16], [16]], [], id="dot"),
+    pytest.param("i,j", [[3], [5]], [3, 5], id="implicit_outer"),
+    pytest.param(
+        "...ij,...jk->...ik",
+        [[2, 3, 4, 5], [2, 3, 5, 6]],
+        [2, 3, 4, 6],
+        id="ellipsis",
+    ),
+    pytest.param(
+        "...ij,...jk->...ik",
+        [[2, 1, 4, 5], [2, 3, 5, 6]],
+        [2, 3, 4, 6],
+        id="ellipsis_broadcast",
+    ),
+    # Implicit: b occurs twice, so it is summed like j.
+    pytest.param("bij,bjk", [[2, 4, 5], [2, 5, 3]], [4, 3], id="implicit_two_sums"),
+    pytest.param("ij,jk,kl->il", [[3, 4], [4, 5], [5, 6]], [3, 6], id="three_operands"),
+    pytest.param("ijk,jl->il", [[3, 4, 7], [4, 5]], [3, 5], id="sum_then_matmul"),
+    pytest.param(
+        "bhqd,bhkd->bhqk",
+        [[1, 2, 8, 16], [1, 2, 6, 16]],
+        [1, 2, 8, 6],
+        id="attention_scores",
+    ),
+]
+
+
+class TestEinsumGeneral:
+    """Einsum forms beyond a binary contraction with M, N and K: one or three
+    operands, implicit outputs, ellipsis (with a broadcast unit axis),
+    repeated letters, letters summed out of one operand, and matrix-vector
+    and dot products."""
+
+    @pytest.mark.parametrize("dtype", [np.float32, np.float16])
+    @pytest.mark.parametrize("equation,shapes,y_shape", GENERAL_CASES)
+    def test_general(self, model_runner, dtype, equation, shapes, y_shape):
+        model = _make_general_model(equation, shapes, y_shape, dtype)
+        rng = np.random.default_rng(13)
+        xs = [rng.uniform(-1, 1, s).astype(dtype) for s in shapes]
+        actual, expected = model_runner.run_sample(model, xs)
+        tol = 1e-4 if dtype == np.float32 else 2e-2
+        compare_outputs(actual, expected, atol=tol, rtol=tol)
