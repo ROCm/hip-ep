@@ -66,6 +66,7 @@ add_library(HipDialectTransforms STATIC
   OptimizeMemRefs.cpp
   Pipelines.cpp
   PoolAllocs.cpp
+  PlanPrefillWorkspace.cpp
   PromoteStridedHipOperands.cpp
   QLinearPlan.cpp
   QuantizedEpilogue.cpp

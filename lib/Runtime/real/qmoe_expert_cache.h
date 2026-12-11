@@ -5,6 +5,7 @@
 #ifndef HIPDNN_EP_REAL_QMOE_EXPERT_CACHE_H
 #define HIPDNN_EP_REAL_QMOE_EXPERT_CACHE_H
 
+#include <cstddef>
 #include <cstdint>
 
 struct RuntimeState;
@@ -21,6 +22,12 @@ struct QMoEExpertHook {
   int (*prepare)(void *ctx, void *d_expert_indices, void *d_order_ids,
                  int64_t num_tokens, int64_t k, const void *pools[6]);
   void *ctx;
+};
+
+struct QMoEScratchShape {
+  int64_t tokens, hidden, intermediate, top_k, bits, block, element_bytes;
+  bool swiglu, symmetric;
+  size_t bytes(int64_t experts, bool offload) const;
 };
 
 // wrap_qmoe with an optional expert hook; a null hook is wrap_qmoe.
