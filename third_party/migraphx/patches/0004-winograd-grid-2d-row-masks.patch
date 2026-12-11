@@ -1,0 +1,75 @@
+diff --git a/src/targets/gpu/kernels/include/migraphx/kernels/winograd_conv.hpp b/src/targets/gpu/kernels/include/migraphx/kernels/winograd_conv.hpp
+--- a/src/targets/gpu/kernels/include/migraphx/kernels/winograd_conv.hpp
++++ b/src/targets/gpu/kernels/include/migraphx/kernels/winograd_conv.hpp
+@@ -315,6 +315,15 @@ __device__ inline void winograd_input_transform_f23_vec(const array<T, 16>& d, a
+ #define MIGRAPHX_WINOGRAD_X_GUARD_BYTES 0
+ #endif
+ 
++// Launch grid. 0 (upstream): a 1-D grid of k_wg_blocks * t_blocks work groups,
++// the K block fastest. 1: a 2-D grid (k_wg_blocks, t_blocks), so the work-group
++// ids replace a division by k_wg_blocks; t_blocks past the grid's y size
++// (at most 65535) continue in z (t_block = y + grid_y * z). Work groups past
++// the last t_block return at once.
++#ifndef MIGRAPHX_WINOGRAD_GRID_2D
++#define MIGRAPHX_WINOGRAD_GRID_2D 0
++#endif
++
+ // WMMA-based winograd F(2x2, 3x3) kernel for gfx12 wave32.
+ //
+ // Per WMMA call (16x16x16 fp16 -> fp32):
+@@ -402,11 +411,23 @@ __device__ void winograd_conv_f23_wmma(F f, Output output, Input x, Weights u, I
+     // Each workgroup covers KW consecutive K_blocks for one t_block. The V
+     // transform is shared across all KW k_blocks, so we only pay the
+     // V-transform cost once per (t_block, c_block) instead of KW times.
++#if MIGRAPHX_WINOGRAD_GRID_2D
++    const index_int k_wg_block = idx.group;
++    const index_int wg_z       = __builtin_amdgcn_workgroup_id_z();
++    const index_int t_block    = __builtin_amdgcn_workgroup_id_y() +
++                              (wg_z == 0 ? index_int{0} : wg_z * index_int(gridDim.y));
++#else
+     const auto k_wg_blocks = (out_c + bk_wg - 1) / bk_wg;
+     const auto k_wg_block  = idx.group % k_wg_blocks;
+     const auto t_block     = idx.group / k_wg_blocks;
++#endif
+     const auto k_base      = k_wg_block * bk_wg;
+     const auto t_base      = t_block * bt;
++#if MIGRAPHX_WINOGRAD_GRID_2D
++    // The z continuation rounds the grid up: surplus work groups have no tiles.
++    if(t_base >= nt_total)
++        return;
++#endif
+ 
+     const auto lane    = idx.local % 32;
+     const auto wave_id = idx.local / 32;
+@@ -569,6 +590,12 @@ __device__ void winograd_conv_f23_wmma(F f, Output output, Input x, Weights u, I
+     const array<bool, 4> hi = {v_hok0, v_hok1, v_hok2, v_hok3};
+     const array<bool, 4> wj = {v_wok0, v_wok1, v_wok2, v_wok3};
+ 
++    // The W bounds of the NCHW b64 row loads below as two AND masks over a
++    // row's 4 halves (0 for a column outside W), instead of a select per half:
++    // the same values (+0 for a masked column), with no 16-bit unpacking.
++    const uint32_t w_mask_lo = (v_wok0 ? 0x0000ffffu : 0u) | (v_wok1 ? 0xffff0000u : 0u);
++    const uint32_t w_mask_hi = (v_wok2 ? 0x0000ffffu : 0u) | (v_wok3 ? 0xffff0000u : 0u);
++
+     for(index_int cb = cb_start; cb < cb_end; ++cb)
+     {
+         const index_int c_base = cb * CB;
+@@ -645,11 +672,13 @@ __device__ void winograd_conv_f23_wmma(F f, Output output, Input x, Weights u, I
+                 {
+                     repeat_c<4>([&](auto i) {
+                         const int32_t row_off = hi[i] ? off + static_cast<int>(i) * sh_b : oob_byte;
+-                        auto row              = buffer_load_vec<half, 4>(x_rsrc, row_off);
+-                        d[i * 4 + 0]          = wj[0] ? row.x : hzero;
+-                        d[i * 4 + 1]          = wj[1] ? row.y : hzero;
+-                        d[i * 4 + 2]          = wj[2] ? row.z : hzero;
+-                        d[i * 4 + 3]          = wj[3] ? row.w : hzero;
++                        const auto raw = __builtin_amdgcn_raw_buffer_load_b64(x_rsrc, row_off, 0, 0);
++                        const auto row = __builtin_bit_cast(
++                            vec<half, 4>, vec<uint32_t, 2>{raw[0] & w_mask_lo, raw[1] & w_mask_hi});
++                        d[i * 4 + 0] = row.x;
++                        d[i * 4 + 1] = row.y;
++                        d[i * 4 + 2] = row.z;
++                        d[i * 4 + 3] = row.w;
+                     });
+                 }
+                 else

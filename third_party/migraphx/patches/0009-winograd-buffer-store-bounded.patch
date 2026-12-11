@@ -1,0 +1,63 @@
+diff --git a/src/targets/gpu/kernels/include/migraphx/kernels/winograd_conv.hpp b/src/targets/gpu/kernels/include/migraphx/kernels/winograd_conv.hpp
+--- a/src/targets/gpu/kernels/include/migraphx/kernels/winograd_conv.hpp
++++ b/src/targets/gpu/kernels/include/migraphx/kernels/winograd_conv.hpp
+@@ -1486,6 +1486,12 @@
+         return;
+     }
+ #endif
++#if MIGRAPHX_WINOGRAD_BUFFER_STORE
++    // The bounded writeback stores through a buffer descriptor too: a 32-bit
++    // per-lane offset (base_offset) and the K-row / H-row / W step in soffset.
++    const auto out_rsrc_b = make_oob_buffer_rsrc(
++        out_data, static_cast<uint32_t>(out_shape.element_space()) * sizeof(out_type));
++#endif
+     repeat_c<KW>([&](auto k_idx_val) {
+         constexpr int k_idx         = k_idx_val;
+         const index_int base_offset = n_idx * sn + (k_base + k_idx * bk + k_row_offset) * sk +
+@@ -1529,10 +1535,23 @@
+                                 vec<PostInput, 2> y_pair{
+                                     static_cast<PostInput>(y[k_idx][i * 2 + 0][index_int{ki}]),
+                                     static_cast<PostInput>(y[k_idx][i * 2 + 1][index_int{ki}])};
++#if MIGRAPHX_WINOGRAD_BUFFER_STORE
++                                const vec<out_type, 2> r =
++                                    f(y_pair,
++                                      vec<remove_reference_t<decltype(inputs[idx0])>, 2>{
++                                          inputs[idx0], inputs[idx1]}...);
++                                __builtin_amdgcn_raw_buffer_store_b32(
++                                    __builtin_bit_cast(uint32_t, r),
++                                    out_rsrc_b,
++                                    base_offset * sizeof(out_type),
++                                    (index_int{ki} * k_row_stride * sk + i * sh) * sizeof(out_type),
++                                    0);
++#else
+                                 *as_vec<2>(&out_data[hbase]) =
+                                     f(y_pair,
+                                       vec<remove_reference_t<decltype(inputs[idx0])>, 2>{
+                                           inputs[idx0], inputs[idx1]}...);
++#endif
+                                 return;
+                             }
+                         }
+@@ -1542,6 +1561,22 @@
+                             if(w_out < out_w)
+                             {
+                                 const array<index_int, 4> out_idx{n_idx, k, h_out, w_out};
++#if MIGRAPHX_WINOGRAD_BUFFER_STORE
++                                if constexpr(sizeof(out_type) == 2)
++                                {
++                                    const out_type r = static_cast<out_type>(f(
++                                        static_cast<PostInput>(y[k_idx][i * 2 + j][index_int{ki}]),
++                                        inputs[out_idx]...));
++                                    __builtin_amdgcn_raw_buffer_store_b16(
++                                        __builtin_bit_cast(uint16_t, r),
++                                        out_rsrc_b,
++                                        base_offset * sizeof(out_type),
++                                        (index_int{ki} * k_row_stride * sk + i * sh + j * sw) *
++                                            sizeof(out_type),
++                                        0);
++                                    return;
++                                }
++#endif
+                                 output[out_idx] = static_cast<out_type>(
+                                     f(static_cast<PostInput>(y[k_idx][i * 2 + j][index_int{ki}]),
+                                       inputs[out_idx]...));

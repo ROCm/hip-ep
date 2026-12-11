@@ -1,0 +1,52 @@
+diff --git a/src/targets/gpu/kernels/include/migraphx/kernels/winograd_conv.hpp b/src/targets/gpu/kernels/include/migraphx/kernels/winograd_conv.hpp
+--- a/src/targets/gpu/kernels/include/migraphx/kernels/winograd_conv.hpp
++++ b/src/targets/gpu/kernels/include/migraphx/kernels/winograd_conv.hpp
+@@ -337,6 +337,11 @@
+ // codegen passes that wider type here so we feed `f` the fp32 accumulator
+ // directly instead of round-tripping it through half. The final store still
+ // uses the actual output type (`f` converts to it).
++// FULL_TILES and C16 promise a shape class so that the bounds tests fold away
++// (the caller checks the shape): FULL_TILES, a packed NCHW output with an even
++// H and W and K a multiple of 16 * KW, so every output tile and K block is
++// whole; C16, C a multiple of 16, so every channel block is whole. Both false
++// is the general kernel.
+ template <index_int NW,
+           index_int CB,
+           index_int KW,
+@@ -345,6 +350,8 @@
+           bool FT,
+           bool NHWC,
+           class PostInput,
++          bool FULL_TILES = false,
++          bool C16        = false,
+           class F,
+           class Output,
+           class Input,
+@@ -630,7 +637,7 @@
+             auto load_d = [&](index_int vc, index_int ci) {
+                 const index_int c_in_block = vc * 16 + c_off + ci;
+                 const index_int c          = c_base + c_in_block;
+-                const bool active          = nt_active and (c < in_c);
++                const bool active          = nt_active and (C16 or c < in_c);
+                 const int32_t base_off = n_off + static_cast<int32_t>(c * x_sh[1]) * sizeof(half);
+                 const int32_t off      = active ? (base_off + hw_off) : oob_byte;
+                 array<half, 16> d;
+@@ -1328,15 +1335,15 @@
+         constexpr int k_idx         = k_idx_val;
+         const index_int base_offset = n_idx * sn + (k_base + k_idx * bk + k_row_offset) * sk +
+                                       (2 * th_idx) * sh + (2 * tw_idx) * sw;
+-        const bool w_pair_in = (2 * tw_idx + 1 < out_w) and (sw == 1);
++        const bool w_pair_in = FULL_TILES or ((2 * tw_idx + 1 < out_w) and (sw == 1));
+         repeat_c<8>([&](auto ki) {
+             const index_int k = k_base + k_idx * bk + k_row_offset + index_int{ki} * k_row_stride;
+-            if(k < out_c)
++            if(FULL_TILES or k < out_c)
+             {
+                 const index_int kbase = base_offset + index_int{ki} * k_row_stride * sk;
+                 repeat_c<2>([&](auto i) {
+                     const index_int h_out = 2 * th_idx + i;
+-                    if(h_out < out_h)
++                    if(FULL_TILES or h_out < out_h)
+                     {
+                         const index_int hbase = kbase + i * sh;
+                         // Fast path: both W in-bounds and stride_w=1 — pack

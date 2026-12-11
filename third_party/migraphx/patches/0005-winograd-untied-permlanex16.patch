@@ -1,0 +1,23 @@
+diff --git a/src/targets/gpu/kernels/include/migraphx/kernels/winograd_conv.hpp b/src/targets/gpu/kernels/include/migraphx/kernels/winograd_conv.hpp
+--- a/src/targets/gpu/kernels/include/migraphx/kernels/winograd_conv.hpp
++++ b/src/targets/gpu/kernels/include/migraphx/kernels/winograd_conv.hpp
+@@ -52,10 +52,17 @@
+ #if MIGRAPHX_WINOGRAD_GFX11
+ // Exchange one 32-bit word with the peer half-wave lane (lane ^ 16) using
+ // v_permlanex16_b32 (1-cycle VALU) instead of ds_swizzle (LDS pipe + lgkmcnt
+-// wait).
++// wait). The old value is an undefined register and fi (fetch inactive) is
++// set, so the result never reads it: the destination is not tied to w, which
++// stays live as the lane's own word, and needs no copy of w first. The empty
++// volatile asm gives each exchange its own undefined register (a shared one
++// would be tied again); __builtin_nondeterministic_value does the same but
++// spills the 8-wave fold-at-end instances.
+ __device__ inline uint32_t permlanex16_word_gfx1151(uint32_t w)
+ {
+-    return __builtin_amdgcn_permlanex16(w, w, 0x76543210u, 0xfedcba98u, false, false);
++    uint32_t old;
++    asm volatile("" : "=v"(old));
++    return __builtin_amdgcn_permlanex16(old, w, 0x76543210u, 0xfedcba98u, true, false);
+ }
+ 
+ __device__ inline vec<half, 8> permlanex16_swap_gfx1151(vec<half, 8> x)

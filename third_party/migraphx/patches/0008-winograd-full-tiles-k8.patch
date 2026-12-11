@@ -1,0 +1,87 @@
+diff --git a/src/targets/gpu/kernels/include/migraphx/kernels/winograd_conv.hpp b/src/targets/gpu/kernels/include/migraphx/kernels/winograd_conv.hpp
+--- a/src/targets/gpu/kernels/include/migraphx/kernels/winograd_conv.hpp
++++ b/src/targets/gpu/kernels/include/migraphx/kernels/winograd_conv.hpp
+@@ -377,6 +377,27 @@
+ }
+ #endif
+ 
++// FULL_TILES writeback: whether row ki of a lane's D fragment (K row k) is
++// in K. The K block is whole (k_whole) or, with K a multiple of 8, its first
++// 8 rows. On gfx11 a lane holds rows 2 * ki + lane / 16 of the block, so the
++// first half is ki < 4 on every lane: a test on the uniform k_whole only, and
++// none for ki < 4. On gfx12 a lane holds rows (lane / 16) * 8 + ki.
++template <class Ki>
++__device__ inline bool winograd_full_tiles_k_in(bool k_whole, Ki ki, index_int k, index_int out_c)
++{
++#if MIGRAPHX_WINOGRAD_GFX11
++    (void)k;
++    (void)out_c;
++    if constexpr(Ki::value < 4)
++        return true;
++    else
++        return k_whole;
++#else
++    (void)ki;
++    return k_whole or k < out_c;
++#endif
++}
++
+ // WMMA-based winograd F(2x2, 3x3) kernel for gfx12 wave32.
+ //
+ // Per WMMA call (16x16x16 fp16 -> fp32):
+@@ -401,9 +422,10 @@
+ // uses the actual output type (`f` converts to it).
+ // FULL_TILES and C16 promise a shape class so that the bounds tests fold away
+ // (the caller checks the shape): FULL_TILES, a packed NCHW output with an even
+-// H and W and K a multiple of 16 * KW, so every output tile and K block is
+-// whole; C16, C a multiple of 16, so every channel block is whole. Both false
+-// is the general kernel.
++// H and W and K a multiple of 16 * KW, or with KW = 1 a multiple of 8, so
++// every output tile is whole and every K block whole or its first half (a
++// work-group-uniform test); C16, C a multiple of 16, so every channel block
++// is whole. Both false is the general kernel.
+ template <index_int NW,
+           index_int CB,
+           index_int KW,
+@@ -1428,7 +1450,8 @@
+             const uint32_t voff =
+                 (n_idx * sn + k_row * sk + (2 * th_idx) * sh + (2 * tw_idx) * sw) *
+                 sizeof(out_type);
+-            repeat_c<8>([&](auto ki) {
++            const bool k_whole = k_base + k_idx * bk + bk <= out_c;
++            auto store_row     = [&](auto ki) {
+                 const index_int k = k_row + index_int{ki} * k_row_stride;
+                 repeat_c<2>([&](auto i) {
+                     const uint32_t soff =
+@@ -1446,7 +1469,19 @@
+                     __builtin_amdgcn_raw_buffer_store_b32(
+                         __builtin_bit_cast(uint32_t, r), out_rsrc, voff, soff, 0);
+                 });
++            };
++#if MIGRAPHX_WINOGRAD_GFX11
++            // Rows ki < 4 are in the first half of the K block on every lane
++            // (winograd_full_tiles_k_in); one uniform branch for the rest.
++            repeat_c<4>(store_row);
++            if(k_whole)
++                repeat_c<4>([&](auto kj) { store_row(_c<decltype(kj)::value + 4>); });
++#else
++            repeat_c<8>([&](auto ki) {
++                if(winograd_full_tiles_k_in(k_whole, ki, k_row + index_int{ki} * k_row_stride, out_c))
++                    store_row(ki);
+             });
++#endif
+         });
+         return;
+     }
+@@ -1456,9 +1491,10 @@
+         const index_int base_offset = n_idx * sn + (k_base + k_idx * bk + k_row_offset) * sk +
+                                       (2 * th_idx) * sh + (2 * tw_idx) * sw;
+         const bool w_pair_in = FULL_TILES or ((2 * tw_idx + 1 < out_w) and (sw == 1));
++        const bool k_whole   = k_base + k_idx * bk + bk <= out_c;
+         repeat_c<8>([&](auto ki) {
+             const index_int k = k_base + k_idx * bk + k_row_offset + index_int{ki} * k_row_stride;
+-            if(FULL_TILES or k < out_c)
++            if(FULL_TILES ? winograd_full_tiles_k_in(k_whole, ki, k, out_c) : k < out_c)
+             {
+                 const index_int kbase = base_offset + index_int{ki} * k_row_stride * sk;
+                 repeat_c<2>([&](auto i) {

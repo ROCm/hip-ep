@@ -1,0 +1,89 @@
+diff --git a/src/targets/gpu/kernels/include/migraphx/kernels/winograd_conv.hpp b/src/targets/gpu/kernels/include/migraphx/kernels/winograd_conv.hpp
+--- a/src/targets/gpu/kernels/include/migraphx/kernels/winograd_conv.hpp
++++ b/src/targets/gpu/kernels/include/migraphx/kernels/winograd_conv.hpp
+@@ -343,6 +343,40 @@
+ #define MIGRAPHX_WINOGRAD_GRID_2D 0
+ #endif
+ 
++// Packed NCHW stores of the FULL_TILES writeback. 0 (upstream): through the
++// output pointer (a 64-bit address per store). 1: raw buffer stores with a
++// 32-bit per-lane byte offset and the K-row / H-row step as the uniform
++// soffset; needs the output smaller than 4 GiB (the caller checks it). An
++// extra input with a load_pair(voffset, soffset) member (an input laid out
++// like the output) reads its value pair the same way; others are indexed.
++#ifndef MIGRAPHX_WINOGRAD_BUFFER_STORE
++#define MIGRAPHX_WINOGRAD_BUFFER_STORE 0
++#endif
++
++#if MIGRAPHX_WINOGRAD_BUFFER_STORE
++struct winograd_pair_any
++{
++};
++struct winograd_pair_member : winograd_pair_any
++{
++};
++
++template <class In, class Idx>
++__device__ auto
++winograd_input_pair(winograd_pair_member, const In& in, Idx, Idx, uint32_t voff, uint32_t soff)
++    -> decltype(in.load_pair(voff, soff))
++{
++    return in.load_pair(voff, soff);
++}
++
++template <class In, class Idx>
++__device__ auto
++winograd_input_pair(winograd_pair_any, const In& in, Idx idx0, Idx idx1, uint32_t, uint32_t)
++{
++    return vec<remove_reference_t<decltype(in[idx0])>, 2>{in[idx0], in[idx1]};
++}
++#endif
++
+ // WMMA-based winograd F(2x2, 3x3) kernel for gfx12 wave32.
+ //
+ // Per WMMA call (16x16x16 fp16 -> fp32):
+@@ -1379,6 +1413,44 @@
+         }
+     }
+     constexpr bool packed_store_ok = sizeof(out_type) == 2;
++#if MIGRAPHX_WINOGRAD_BUFFER_STORE
++    if constexpr(FULL_TILES and packed_store_ok)
++    {
++        // Every lane stores whole (j = 0, 1) pairs of its tile: one per K row
++        // and output row, at voff (the lane's tile, first K row) + soff (the
++        // K-row and H-row step, the same for all lanes).
++        const uint32_t out_bytes =
++            static_cast<uint32_t>(out_shape.element_space()) * sizeof(out_type);
++        const auto out_rsrc = make_oob_buffer_rsrc(out_data, out_bytes);
++        repeat_c<KW>([&](auto k_idx_val) {
++            constexpr int k_idx   = k_idx_val;
++            const index_int k_row = k_base + k_idx * bk + k_row_offset;
++            const uint32_t voff =
++                (n_idx * sn + k_row * sk + (2 * th_idx) * sh + (2 * tw_idx) * sw) *
++                sizeof(out_type);
++            repeat_c<8>([&](auto ki) {
++                const index_int k = k_row + index_int{ki} * k_row_stride;
++                repeat_c<2>([&](auto i) {
++                    const uint32_t soff =
++                        (index_int{ki} * k_row_stride * sk + index_int{i} * sh) * sizeof(out_type);
++                    const index_int h_out = 2 * th_idx + i;
++                    const array<index_int, 4> idx0{n_idx, k, h_out, 2 * tw_idx};
++                    const array<index_int, 4> idx1{n_idx, k, h_out, 2 * tw_idx + 1};
++                    vec<PostInput, 2> y_pair{
++                        static_cast<PostInput>(y[k_idx][i * 2 + 0][index_int{ki}]),
++                        static_cast<PostInput>(y[k_idx][i * 2 + 1][index_int{ki}])};
++                    const vec<out_type, 2> r =
++                        f(y_pair,
++                          winograd_input_pair(
++                              winograd_pair_member{}, inputs, idx0, idx1, voff, soff)...);
++                    __builtin_amdgcn_raw_buffer_store_b32(
++                        __builtin_bit_cast(uint32_t, r), out_rsrc, voff, soff, 0);
++                });
++            });
++        });
++        return;
++    }
++#endif
+     repeat_c<KW>([&](auto k_idx_val) {
+         constexpr int k_idx         = k_idx_val;
+         const index_int base_offset = n_idx * sn + (k_base + k_idx * bk + k_row_offset) * sk +

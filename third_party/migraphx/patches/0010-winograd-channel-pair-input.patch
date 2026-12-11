@@ -1,0 +1,202 @@
+diff --git a/src/targets/gpu/kernels/include/migraphx/kernels/winograd_conv.hpp b/src/targets/gpu/kernels/include/migraphx/kernels/winograd_conv.hpp
+--- a/src/targets/gpu/kernels/include/migraphx/kernels/winograd_conv.hpp
++++ b/src/targets/gpu/kernels/include/migraphx/kernels/winograd_conv.hpp
+@@ -605,10 +605,11 @@
+ 
+     const auto cblocks = (in_c + CB - 1) / CB;
+ 
+-    // V-in-registers storage: v_lane[c_chunk][c_in_chunk][wp].
+-    // For CB=16: v_chunks=1, c_in_chunk in 0..7 (lane's 8 c values).
+-    // For CB=32: v_chunks=2 (two c-chunks; one b128 read per chunk for WMMA).
+-    array<array<array<half, wp_count>, 8>, v_chunks> v_lane;
++    // V-in-registers storage: v_pair[c_chunk][pair][wp], the lane's 8 c
++    // values of a c-chunk as 4 channel pairs (c_in_chunk 2 * pair, + 1), one
++    // 32-bit word each: exactly the words of the WMMA B operand.
++    // For CB=16: v_chunks=1. For CB=32: v_chunks=2 (two c-chunks).
++    array<array<array<vec<half, 2>, wp_count>, 4>, v_chunks> v_pair;
+ 
+     // Cached per-wave / per-lane geometry. With SK>1 each NT-group occupies
+     // SK consecutive waves that all map to the SAME nt range, so we use
+@@ -668,8 +669,16 @@
+     // The W bounds of the NCHW b64 row loads below as two AND masks over a
+     // row's 4 halves (0 for a column outside W), instead of a select per half:
+     // the same values (+0 for a masked column), with no 16-bit unpacking.
+-    const uint32_t w_mask_lo = (v_wok0 ? 0x0000ffffu : 0u) | (v_wok1 ? 0xffff0000u : 0u);
+-    const uint32_t w_mask_hi = (v_wok2 ? 0x0000ffffu : 0u) | (v_wok3 ? 0xffff0000u : 0u);
++    // The same rows as channel pairs: v_perm_b32 builds the word (column j
++    // of channel c, column j of channel c + 1) from the two channels' row
++    // words, with byte selector 0x0c (byte 0x00) for a column outside W.
++    // Column 1 (w = 2 * tw_idx < out_w = in_w) is always inside W, and with
++    // FULL_TILES (an even W) so is column 2 (w = 2 * tw_idx + 1): constant
++    // selectors, as many VGPRs as the two masks they replace.
++    const array<uint32_t, 4> w_pair_sel = {v_wok0 ? 0x05040100u : 0x0c0c0c0cu,
++                                           0x07060302u,
++                                           (FULL_TILES or v_wok2) ? 0x05040100u : 0x0c0c0c0cu,
++                                           v_wok3 ? 0x07060302u : 0x0c0c0c0cu};
+ 
+     for(index_int cb = cb_start; cb < cb_end; ++cb)
+     {
+@@ -725,39 +734,73 @@
+                 });
+                 array<vec<half, 8>, 16> v_vec;
+                 winograd_input_transform_f23_vec(d_vec, v_vec);
+-                repeat_c<8>([&](auto ci_val) {
+-                    constexpr index_int ci = ci_val;
++                repeat_c<4>([&](auto pr_val) {
++                    constexpr index_int pr = pr_val;
+                     repeat_c<16>([&](auto wp_val) {
+                         constexpr index_int wp = wp_val;
+-                        v_lane[vc][ci][wp]     = v_vec[wp][index_int{ci}];
++                        v_pair[vc][pr][wp]     = vec<half, 2>{v_vec[wp][index_int{2 * pr}],
++                                                          v_vec[wp][index_int{2 * pr + 1}]};
+                     });
+                 });
+             });
+         }
+         else
+         {
+-            auto load_d = [&](index_int vc, index_int ci) {
++            auto channel_off = [&](index_int vc, index_int ci) {
+                 const index_int c_in_block = vc * 16 + c_off + ci;
+                 const index_int c          = c_base + c_in_block;
+                 const bool active          = nt_active and (C16 or c < in_c);
+                 const int32_t base_off = n_off + static_cast<int32_t>(c * x_sh[1]) * sizeof(half);
+-                const int32_t off      = active ? (base_off + hw_off) : oob_byte;
+-                array<half, 16> d;
+-                if(sw_b == 2)
+-                {
+-                    repeat_c<4>([&](auto i) {
+-                        const int32_t row_off = hi[i] ? off + static_cast<int>(i) * sh_b : oob_byte;
+-                        const auto raw = __builtin_amdgcn_raw_buffer_load_b64(x_rsrc, row_off, 0, 0);
+-                        const auto row = __builtin_bit_cast(
+-                            vec<half, 4>, vec<uint32_t, 2>{raw[0] & w_mask_lo, raw[1] & w_mask_hi});
+-                        d[i * 4 + 0] = row.x;
+-                        d[i * 4 + 1] = row.y;
+-                        d[i * 4 + 2] = row.z;
+-                        d[i * 4 + 3] = row.w;
++                return active ? (base_off + hw_off) : oob_byte;
++            };
++            if(sw_b == 2)
++            {
++                // One b64 per row (4 columns) and channel, H-OOB rows and
++                // inactive channels at the OOB offset (0). Then per channel
++                // pair and row, 4 v_perm_b32 build the (c, c + 1) words of
++                // the 4 columns, masked in W by the selectors, and the
++                // transform runs on those words: each half sees the same
++                // operands as the single-channel transform (bit-identical),
++                // and its outputs are the B operand words.
++                array<array<array<vec<uint32_t, 2>, 4>, 8>, v_chunks> raw;
++                repeat_c<v_chunks>([&](auto vc_val) {
++                    constexpr index_int vc = vc_val;
++                    repeat_c<8>([&](auto ci_val) {
++                        const int32_t off = channel_off(vc, ci_val);
++                        repeat_c<4>([&](auto i) {
++                            const int32_t row_off =
++                                hi[i] ? off + static_cast<int>(i) * sh_b : oob_byte;
++                            raw[vc][ci_val][i] =
++                                __builtin_amdgcn_raw_buffer_load_b64(x_rsrc, row_off, 0, 0);
++                        });
++                    });
++                });
++                repeat_c<v_chunks>([&](auto vc_val) {
++                    constexpr index_int vc = vc_val;
++                    repeat_c<4>([&](auto pr_val) {
++                        constexpr index_int pr = pr_val;
++                        array<vec<half, 2>, 16> d;
++                        repeat_c<4>([&](auto i) {
++                            repeat_c<4>([&](auto j) {
++                                constexpr index_int word = index_int{j} / 2;
++                                d[i * 4 + j]             = __builtin_bit_cast(
++                                    vec<half, 2>,
++                                    __builtin_amdgcn_perm(raw[vc][2 * pr + 1][i][word],
++                                                          raw[vc][2 * pr][i][word],
++                                                          w_pair_sel[j]));
++                            });
++                        });
++                        array<vec<half, 2>, 16> v;
++                        winograd_input_transform_f23_vec(d, v);
++                        repeat_c<16>([&](auto wp) { v_pair[vc][pr][wp] = v[wp]; });
+                     });
+-                }
+-                else
+-                {
++                });
++            }
++            else
++            {
++                auto load_d = [&](index_int vc, index_int ci) {
++                    const int32_t off = channel_off(vc, ci);
++                    array<half, 16> d;
+                     repeat_c<4>([&](auto i) {
+                         repeat_c<4>([&](auto j) {
+                             const int32_t e_off =
+@@ -767,22 +810,24 @@
+                             d[i * 4 + j] = buffer_load<half>(x_rsrc, e_off);
+                         });
+                     });
+-                }
+-                return d;
+-            };
+-            array<array<array<half, 16>, 8>, v_chunks> d_buf;
+-            repeat_c<v_chunks>([&](auto vc_val) {
+-                constexpr index_int vc = vc_val;
+-                repeat_c<8>([&](auto ci_val) { d_buf[vc][ci_val] = load_d(vc, ci_val); });
+-            });
+-            repeat_c<v_chunks>([&](auto vc_val) {
+-                constexpr index_int vc = vc_val;
+-                repeat_c<8>([&](auto ci_val) {
+-                    constexpr index_int ci = ci_val;
+-                    auto v                 = winograd_input_transform_f23(d_buf[vc][ci]);
+-                    repeat_c<16>([&](auto wp) { v_lane[vc][ci][wp] = v[wp]; });
++                    return d;
++                };
++                array<array<array<half, 16>, 8>, v_chunks> d_buf;
++                repeat_c<v_chunks>([&](auto vc_val) {
++                    constexpr index_int vc = vc_val;
++                    repeat_c<8>([&](auto ci_val) { d_buf[vc][ci_val] = load_d(vc, ci_val); });
+                 });
+-            });
++                repeat_c<v_chunks>([&](auto vc_val) {
++                    constexpr index_int vc = vc_val;
++                    repeat_c<4>([&](auto pr_val) {
++                        constexpr index_int pr = pr_val;
++                        auto v0                = winograd_input_transform_f23(d_buf[vc][2 * pr]);
++                        auto v1 = winograd_input_transform_f23(d_buf[vc][2 * pr + 1]);
++                        repeat_c<16>(
++                            [&](auto wp) { v_pair[vc][pr][wp] = vec<half, 2>{v0[wp], v1[wp]}; });
++                    });
++                });
++            }
+         }
+ 
+         // ---- weight loader (dual mode) ----
+@@ -952,21 +997,17 @@
+         // ---- WMMA with fused (or FE-deferred) output transform ----
+         constexpr index_int wmma_chunks = CB / 16;
+ 
+-        // Construct V[wp] for this lane from register-resident v_lane.
++        // Construct V[wp] for this lane from register-resident v_pair.
+         // c_offset selects which c-chunk (0 for CB=16; 0 or 16 for CB=32).
+-        // The 8 fp16 values come from v_lane[vc][0..7][wp] where vc = c_offset/16.
++        // The 8 fp16 values are the 4 words v_pair[vc][0..3][wp], vc = c_offset/16.
+         auto load_v = [&](index_int wp, index_int c_offset) {
+             const index_int vc = c_offset / 16;
+-            vec<half, 8> b;
+-            b.s0 = v_lane[vc][0][wp];
+-            b.s1 = v_lane[vc][1][wp];
+-            b.s2 = v_lane[vc][2][wp];
+-            b.s3 = v_lane[vc][3][wp];
+-            b.s4 = v_lane[vc][4][wp];
+-            b.s5 = v_lane[vc][5][wp];
+-            b.s6 = v_lane[vc][6][wp];
+-            b.s7 = v_lane[vc][7][wp];
+-            return b;
++            return __builtin_bit_cast(
++                vec<half, 8>,
++                vec<uint32_t, 4>{__builtin_bit_cast(uint32_t, v_pair[vc][0][wp]),
++                                 __builtin_bit_cast(uint32_t, v_pair[vc][1][wp]),
++                                 __builtin_bit_cast(uint32_t, v_pair[vc][2][wp]),
++                                 __builtin_bit_cast(uint32_t, v_pair[vc][3][wp])});
+         };
+         // A-operand source: either LDS (cooperative SK==1 path) or computed on
+         // the fly from the weight (SK>1 path, via load_trows + apply_gt).

@@ -1,0 +1,33 @@
+diff --git a/src/targets/gpu/kernels/include/migraphx/kernels/winograd_conv.hpp b/src/targets/gpu/kernels/include/migraphx/kernels/winograd_conv.hpp
+--- a/src/targets/gpu/kernels/include/migraphx/kernels/winograd_conv.hpp
++++ b/src/targets/gpu/kernels/include/migraphx/kernels/winograd_conv.hpp
+@@ -334,6 +334,19 @@
+ #define MIGRAPHX_WINOGRAD_X_GUARD_BYTES 0
+ #endif
+ 
++// Slack bytes after the U (filter) buffer descriptor. U is [rows, 3, K, C]
++// with C innermost and is read as b128 loads of 8 channels at a time, so with
++// C not a multiple of 8 the loads of the last (row, column, k = K - 1) run
++// past the end of U. The descriptor range check is per 32-bit word, so with an
++// odd C the word holding the last weight, which ends 2 bytes past U, reads as
++// 0 and the weight (last row, last column, K - 1, C - 1) is lost. A non-zero
++// value widens the descriptor by this many bytes; the caller must then make
++// that much memory after U readable and finite (the channels past C multiply
++// zero inputs). 0 keeps the upstream behaviour.
++#ifndef MIGRAPHX_WINOGRAD_U_SLACK_BYTES
++#define MIGRAPHX_WINOGRAD_U_SLACK_BYTES 0
++#endif
++
+ // Launch grid. 0 (upstream): a 1-D grid of k_wg_blocks * t_blocks work groups,
+ // the K block fastest. 1: a 2-D grid (k_wg_blocks, t_blocks), so the work-group
+ // ids replace a division by k_wg_blocks; t_blocks past the grid's y size
+@@ -598,7 +611,8 @@
+ 
+     const auto* u_data = u.data();
+     const uint32_t u_byte_count =
+-        static_cast<uint32_t>(u.get_shape().element_space()) * sizeof(half);
++        static_cast<uint32_t>(u.get_shape().element_space()) * sizeof(half) +
++        MIGRAPHX_WINOGRAD_U_SLACK_BYTES;
+     auto u_rsrc = make_oob_buffer_rsrc(u_data, u_byte_count);
+     // U layout: [4 or 3, 3, K, C] -- strides for byte offset computation.
+     const auto u_sh = u.get_shape().strides;

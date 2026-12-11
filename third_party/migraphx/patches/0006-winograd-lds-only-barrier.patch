@@ -1,0 +1,49 @@
+diff --git a/src/targets/gpu/kernels/include/migraphx/kernels/winograd_conv.hpp b/src/targets/gpu/kernels/include/migraphx/kernels/winograd_conv.hpp
+--- a/src/targets/gpu/kernels/include/migraphx/kernels/winograd_conv.hpp
++++ b/src/targets/gpu/kernels/include/migraphx/kernels/winograd_conv.hpp
+@@ -49,6 +49,18 @@
+ #endif
+ #endif
+ 
++// Work-group barrier that orders LDS only: the release/acquire fences are
++// scoped to the "local" (LDS) address space, so unlike __syncthreads() it
++// does not invalidate the vector L0 cache (buffer_gl0_inv), which the
++// work group's waves share for their global reads. The kernel's barriers
++// order its LDS staging only; its global reads are of read-only buffers.
++__device__ inline void winograd_lds_barrier()
++{
++    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
++    __builtin_amdgcn_s_barrier();
++    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
++}
++
+ #if MIGRAPHX_WINOGRAD_GFX11
+ // Exchange one 32-bit word with the peer half-wave lane (lane ^ 16) using
+ // v_permlanex16_b32 (1-cycle VALU) instead of ds_swizzle (LDS pipe + lgkmcnt
+@@ -878,7 +890,7 @@
+             // before reading them for WMMA. NW==1 has only one wave so the
+             // s_wait_dscnt the compiler inserts before the LDS read suffices.
+             if constexpr(NW > 1)
+-                __syncthreads();
++                winograd_lds_barrier();
+         }
+ 
+         // ---- WMMA with fused (or FE-deferred) output transform ----
+@@ -1096,7 +1108,7 @@
+         // WMMA reads first. NW==1 has only one wave; SK>1 streams U direct
+         // and doesn't touch the LDS slots, so neither needs the sync.
+         if constexpr(u_via_lds and NW > 1)
+-            __syncthreads();
++            winograd_lds_barrier();
+     }
+ 
+     // FE: run the deferred output transform once, now that the full (or, for
+@@ -1132,7 +1144,7 @@
+         // aligned), so move each output as one packed vec store/load.
+         repeat_c<4>(
+             [&](auto out_i) { *as_vec<8>(&y_reduce_lds[lane_off + out_i * 8]) = y[0][out_i]; });
+-        __syncthreads();
++        winograd_lds_barrier();
+         // wave_sk_part == 0 waves sum partials from waves 1..SK-1 of their
+         // NT-group into their own y; other waves are now idle for writeback.
+         if(wave_sk_part == 0)
