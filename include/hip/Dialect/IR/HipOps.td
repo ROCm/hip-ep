@@ -7616,6 +7616,38 @@ def Hip_SkipRmsNormQ8_1Op : Hip_DpsOp_AutoReify<"skip_rms_norm_q8_1",
   let hasVerifier = 1;
 }
 
+def Hip_RowProgramOp : Hip_DpsOp_AutoReify<"row_program",
+                                           [AttrSizedOperandSegments]> {
+  let summary = "A chain of row-wise operations, one launch";
+  let description = [{
+    Runs `code` (hip_row_program's instructions, 4 i32 each: an opcode, a
+    destination and two operands; hip_custom_kernels.h) on each row of K
+    values: F32 `rows` (each `[..., K]`, the same rows) loaded into
+    `registers` row registers, RMS norms into scalar slots, products and
+    sums with F32 `vectors` (K values, or one), and stores into `outputs` -
+    F32 rows `[..., K]`, or Q8_1 rows `[..., (K / 32) * 36]` (`ui8`). A
+    sandwich norm's chain of norms, adds and scales and the next norm's
+    quantization, which `convert-ggml-to-hip` gathers from the ops that
+    compute them.
+  }];
+  let arguments = (ins
+    Hip_ContextType:$ctx,
+    Variadic<Hip_TensorOrMemRef>:$rows,
+    Variadic<Hip_TensorOrMemRef>:$vectors,
+    Variadic<Hip_TensorOrMemRef>:$outputs,
+    I64Attr:$K,
+    I64Attr:$registers,
+    DenseI32ArrayAttr:$code
+  );
+  let assemblyFormat = [{
+    `(` $ctx `)` `ins` `(` $rows `:` type($rows) `)`
+    (`vectors` `(` $vectors^ `:` type($vectors) `)`)?
+    `outs` `(` $outputs `:` type($outputs) `)`
+    attr-dict (`:` type($result_tensors)^)?
+  }];
+  let hasVerifier = 1;
+}
+
 def Hip_PrefetchOp : Hip_Op<"prefetch",
     [DeclareOpInterfaceMethods<MemoryEffectsOpInterface>,
      AttrSizedOperandSegments]> {

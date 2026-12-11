@@ -19,6 +19,7 @@ add_library(GgmlToHip STATIC
   RecurrentConversion.cpp
   MoeRoutingFusion.cpp
   RmsNormScaleFusion.cpp
+  RowProgramFusion.cpp
   SparseAttentionConversion.cpp
   WeightPrefetch.cpp)
 add_dependencies(GgmlToHip

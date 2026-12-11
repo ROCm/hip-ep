@@ -364,6 +364,24 @@ int wrap_prefetch(RuntimeState *state, const void *data, int64_t bytes,
   return 0;
 }
 
+int wrap_row_program(RuntimeState *state, const float *const *rows,
+                     const float *const *vectors, void *const *outputs,
+                     const int32_t *code, int64_t row_inputs,
+                     int64_t vector_count, int64_t output_count,
+                     int64_t instructions, int64_t registers,
+                     int64_t rows_count, int64_t K) {
+  void *stream = state ? hipdnn_ep_state_get_stream(state) : nullptr;
+  return flagFailure(
+      state, !stream ? -1
+                     : hip_row_program(stream, rows,
+                                       static_cast<int>(row_inputs), vectors,
+                                       static_cast<int>(vector_count), outputs,
+                                       static_cast<int>(output_count), code,
+                                       static_cast<int>(instructions),
+                                       static_cast<int>(registers), rows_count,
+                                       K));
+}
+
 namespace {
 
 /// The zero counters a product quantizing its `rows` rows of N values as it

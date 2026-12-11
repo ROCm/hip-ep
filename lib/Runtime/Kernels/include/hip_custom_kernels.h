@@ -4853,6 +4853,29 @@ HIP_KERNEL_API int hip_kquant_moe_glu_fused_f32(
     int64_t row_width, int64_t gate_offset, int64_t up_offset, int gelu,
     float alpha, float beta, float limit, void *device_error_flag);
 
+/* A row program (hip.row_program): `rows_count` rows of K values (K a
+ * multiple of 32), each run through `instructions` instructions of 4 int32
+ * (`code`: opcode, destination, a, b) on `registers` row registers and
+ * HIP_ROW_PROGRAM_MAX_SCALARS scalar slots:
+ *   LOAD d, i          register d = row of rows[i]
+ *   RMS s, r, eps      scalar s = 1 / sqrt(mean(r^2) + eps) (eps's F32 bits)
+ *   SCALE d, r, s      d = r * scalar s
+ *   MUL_VECTOR d, r, v d = r * vectors[v] (K values)
+ *   MUL_SCALAR d, r, v d = r * vectors[v][0]
+ *   ADD_VECTOR d, r, v d = r + vectors[v] (K values)
+ *   ADD d, r, q / MUL  d = r + q / r * q
+ *   STORE o, r         outputs[o] (F32 rows) = r
+ *   STORE_Q8 o, r      outputs[o] (Q8_1 rows) = r quantized, as
+ *                      hip_quantize_q8_1 quantizes it. */
+/* (hip/row_program_abi.h: the opcodes and limits.) */
+HIP_KERNEL_API int hip_row_program(void *stream, const float *const *rows,
+                                   int row_count_inputs,
+                                   const float *const *vectors,
+                                   int vector_count, void *const *outputs,
+                                   int output_count, const int32_t *code,
+                                   int instructions, int registers,
+                                   int64_t rows_count, int64_t K);
+
 /* Reads `bytes` of `data` (its whole 16-byte words) on `workgroups`
  * workgroups and drops them: they are then in the last-level cache for
  * whatever reads them next. */
