@@ -300,6 +300,7 @@ if(BUILD_HIP_UNIT_TESTS)
 
   # Kernel compile-time guards (GPU-free; device-kernel arch-gating invariants).
   add_subdirectory(test/kernel_guards/lds_barrier_arch_gate)
+  add_subdirectory(test/kernel_guards/dsa_wave_size)
 endif()
 
 # Out-of-tree plugin dirs (HIPDNN_EP_COMPILER_PLUGIN_PATHS): add each so it can
