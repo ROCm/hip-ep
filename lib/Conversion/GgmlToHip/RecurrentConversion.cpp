@@ -239,10 +239,10 @@ struct SsmScanToHip final : OpRewritePattern<ggml::SsmScanOp> {
     Value init =
         tensor::EmptyOp::create(rewriter, loc, resultType.getShape(),
                                 resultType.getElementType(), dynamicSizes);
-    auto lowered =
-        hip::SsmScanOp::create(rewriter, loc, TypeRange{resultType}, *context,
-                               op.getState(), op.getX(), op.getDt(), op.getA(),
-                               op.getB(), op.getC(), op.getIds(), init);
+    auto lowered = hip::SsmScanOp::create(
+        rewriter, loc, TypeRange{resultType}, *context, op.getState(),
+        op.getX(), op.getDt(), op.getA(), op.getB(), op.getC(), op.getIds(),
+        /*skip=*/Value(), /*dt_bias=*/Value(), ValueRange{init});
     copyGgmlResultProvenanceAttrs(op, lowered);
     lowered->setAttr("ggml.contiguous", rewriter.getBoolAttr(true));
     rewriter.replaceOp(op, lowered.getResultTensors());
