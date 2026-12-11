@@ -182,6 +182,65 @@ struct PrepareSlicedKQuantProjection final : OpRewritePattern<KQuantMatmulOp> {
   }
 };
 
+/// A projection's product scaled by one constant and read only in column
+/// ranges (Qwen4's hyper-connection down-and-inject product, scaled by the
+/// streams' count) as the ranges of the product scaled: the product is then
+/// read only in column ranges, which SliceKQuantProjection splits.
+struct SliceScaledProjection final : OpRewritePattern<MulOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(MulOp mul,
+                                PatternRewriter &rewriter) const override {
+    Value product = mul.getLhs();
+    auto scale = mul.getRhs().getDefiningOp<ConstantOp>();
+    auto scaleType = dyn_cast<RankedTensorType>(mul.getRhs().getType());
+    auto productType = dyn_cast<RankedTensorType>(product.getType());
+    if (!product.getDefiningOp<KQuantMatmulQ8_1Op>() || !scale || !scaleType ||
+        scaleType.getNumElements() != 1 || !productType ||
+        productType.getRank() != 4 || mul.getResultTensors().size() != 1 ||
+        mul.getResultTensors().front().getType() != productType)
+      return rewriter.notifyMatchFailure(
+          mul, "requires a projection's product times one constant");
+    Value scaled = mul.getResultTensors().front();
+    SmallVector<tensor::ExtractSliceOp> slices;
+    SmallVector<tensor::DimOp> shapeUses;
+    if (!readInColumnSlices(scaled, productType.getShape().back(), slices,
+                            shapeUses))
+      return rewriter.notifyMatchFailure(mul, "requires column slices");
+
+    for (tensor::ExtractSliceOp slice : slices) {
+      rewriter.setInsertionPoint(slice);
+      const Location loc = slice.getLoc();
+      Value range = tensor::ExtractSliceOp::create(
+          rewriter, loc, product, slice.getMixedOffsets(),
+          slice.getMixedSizes(), slice.getMixedStrides());
+      auto rangeType = cast<RankedTensorType>(range.getType());
+      Value init = createGgmlEmptyTensor(rewriter, loc, rangeType, range);
+      if (!init)
+        return failure();
+      Value part =
+          MulOp::create(rewriter, loc, mul.getCtx(), range, mul.getRhs(), init)
+              .getResultTensors()
+              .front();
+      if (slice.getType() != rangeType) {
+        std::optional<SmallVector<ReassociationIndices>> reassociation =
+            getReassociationIndicesForCollapse(rangeType.getShape(),
+                                               slice.getType().getShape());
+        if (!reassociation)
+          return failure();
+        part = tensor::CollapseShapeOp::create(rewriter, loc, slice.getType(),
+                                               part, *reassociation);
+      }
+      rewriter.replaceOp(slice, part);
+    }
+    for (tensor::DimOp dim : shapeUses)
+      rewriter.modifyOpInPlace(dim,
+                               [&] { dim.getSourceMutable().assign(product); });
+    rewriter.eraseOp(mul);
+    return success();
+  }
+};
+
 /// A packed projection read only in column ranges (a fused QKV or gate-up
 /// projection's parts) as a projection of each range's weight rows: the rows
 /// are the weight's bytes in order, so each part reads its slice of them in
@@ -502,9 +561,9 @@ struct FuseKQuantMulMatIdSwiGlu final : OpRewritePattern<SwigluOp> {
 } // namespace
 
 void populateHipKQuantSwiGluFusionPatterns(RewritePatternSet &patterns) {
-  patterns.add<PrepareSlicedKQuantProjection, SliceKQuantProjection,
-               FuseKQuantSwiGlu, FuseKQuantGeGlu, FuseKQuantMulMatIdSwiGlu>(
-      patterns.getContext());
+  patterns.add<PrepareSlicedKQuantProjection, SliceScaledProjection,
+               SliceKQuantProjection, FuseKQuantSwiGlu, FuseKQuantGeGlu,
+               FuseKQuantMulMatIdSwiGlu>(patterns.getContext());
 }
 
 } // namespace hip
