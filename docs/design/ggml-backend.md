@@ -218,8 +218,10 @@ and lowered to the runtime (`lib/Runtime/real/kquant.cpp`,
 The packed-weight kernels read the K-quants Q4_K, Q5_K and Q6_K with products
 of their own and every other format through one decoder of 32 values
 (`kquant_group_view.h`); MMQ takes every format but IQ1_M, and a K of 32-value
-blocks that is no whole number of its 256-value steps with the rest added on
-top (`hip_kquant_tail_q8_1`).
+blocks that is no whole number of its 256-value steps with its last step
+shifted back to end with the rows (the activations packed shifted alike, the
+values the earlier steps hold zero; `hip_kquant_mmq_scratch_bytes` sizes the
+packing).
 
 ## Checking it
 

@@ -65,7 +65,7 @@ bool isMmqFormat(int formatId) {
 }
 
 /// Formats of 32-value blocks, whose rows may end in part of a 256-value step
-/// that hip_kquant_tail_q8_1 adds.
+/// (MMQ's last step then shifted back into the rows).
 bool hasReductionTail(int formatId) {
   return kquant_mmq::blockValues(formatId) == HIP_KQUANT_SMALL_BLOCK_ELEMENTS;
 }
@@ -88,7 +88,8 @@ bool isWholeSteps(int64_t K) {
 }
 
 /// Whether MMQ takes K for the format: whole 256-value steps, or for a
-/// 32-value format at least one step and whole blocks, the rest a tail.
+/// 32-value format at least one step and whole blocks, a last part of a step
+/// shifted back into the rows.
 bool reducesK(int64_t K, int formatId) {
   return K >= kquant_mmq::kReductionStep &&
          (isWholeSteps(K) ||
@@ -98,6 +99,22 @@ bool reducesK(int64_t K, int formatId) {
 /// The part of K MMQ reduces: its whole 256-value steps.
 int64_t wholeSteps(int64_t K) {
   return K - K % kquant_mmq::kReductionStep;
+}
+
+/// The part of K MMQ reduces of a format's rows: all of a 32-value format's
+/// (a last part of a 256-value step as mmqKernel shifts it), else whole
+/// 256-value steps.
+int64_t mmqValues(int64_t K, int formatId) {
+  if (!hasReductionTail(formatId))
+    return wholeSteps(K);
+  return K;
+}
+
+/// The activation values MMQ's packed layout holds for rows of K values:
+/// whole 128-value blocks (packMmqQ8_1Kernel's).
+__host__ __device__ int64_t packedValues(int64_t K) {
+  return (K + kActivationBlockValues - 1) / kActivationBlockValues *
+         kActivationBlockValues;
 }
 
 int launchMmq(hipStream_t stream, int formatId, const MmqProblem &problem) {
@@ -132,7 +149,7 @@ __device__ float halfBitsToFloat(uint16_t bits) {
   return __half2float(__half(raw));
 }
 
-/// A dense product over K's whole 256-value steps of rows `rowLength` long:
+/// A dense product over K's packed values of rows `rowLength` long:
 /// one channel, weights shared across samples.
 int launchDense(void *stream, int formatId, const void *mmqActivation,
                 const void *packedWeights, float *output, int64_t M, int64_t N,
@@ -158,24 +175,38 @@ int launchDense(void *stream, int formatId, const void *mmqActivation,
   return status;
 }
 
-/// Copies the first `packedK` values of standard Q8_1 rows `sourceK` long
-/// into the MMQ layout, `[sample][packedK / 128][row]`; row r from source row
-/// sourceRows[r] when given (a mixture of experts' rows sorted by expert).
+/// Copies the first `packedK` values (whole Q8_1 blocks) of standard Q8_1
+/// rows `sourceK` long into the MMQ layout, `[sample][packedValues(packedK)
+/// / 128][row]`; row r from source row sourceRows[r] when given (a mixture
+/// of experts' rows sorted by expert). A last part of a 256-value step is
+/// packed as mmqKernel reads it: the step shifted back to end at packedK, in
+/// the halves of it past the last whole step, the values the whole steps
+/// already hold zero (zero quants and scales).
 template <bool StoreSums>
 __global__ void
 packMmqQ8_1Kernel(const hip_q8_1_block_t *__restrict__ source,
                   ActivationBlock *__restrict__ destination,
                   const int32_t *__restrict__ sourceRows, int64_t M,
                   int64_t packedK, int64_t sourceK) {
+  const int64_t packed = packedValues(packedK);
   const int64_t valueBase =
       (static_cast<int64_t>(blockDim.x) * blockIdx.y + threadIdx.x) * 4;
-  if (valueBase >= packedK)
+  if (valueBase >= packed)
     return;
+
+  // The value this one holds: itself up to the last step, else the shifted
+  // step's.
+  const int64_t lastStep =
+      (packedK - 1) / kquant_mmq::kReductionStep * kquant_mmq::kReductionStep;
+  int64_t value = valueBase;
+  if (valueBase >= lastStep)
+    value = packedK - (packed - lastStep) + (valueBase - lastStep);
+  const bool zero = valueBase >= lastStep && value < lastStep;
 
   const int64_t batch = blockIdx.z;
   const int64_t row = blockIdx.x;
   const int64_t sourceRow = sourceRows ? sourceRows[row] : batch * M + row;
-  const int64_t sourceBlock = valueBase / HIP_Q8_1_BLOCK_ELEMENTS;
+  const int64_t sourceBlock = value / HIP_Q8_1_BLOCK_ELEMENTS;
   const int quantIndex = static_cast<int>(valueBase % kActivationBlockValues);
   const int blockInMmq = quantIndex / HIP_Q8_1_BLOCK_ELEMENTS;
   const int wordInBlock =
@@ -183,28 +214,29 @@ packMmqQ8_1Kernel(const hip_q8_1_block_t *__restrict__ source,
   const hip_q8_1_block_t &sourceValue =
       source[sourceRow * (sourceK / HIP_Q8_1_BLOCK_ELEMENTS) + sourceBlock];
   ActivationBlock &destinationValue =
-      destination[(batch * (packedK / kActivationBlockValues) +
+      destination[(batch * (packed / kActivationBlockValues) +
                    valueBase / kActivationBlockValues) *
                       M +
                   row];
   reinterpret_cast<int *>(destinationValue.qs)[quantIndex / sizeof(int)] =
-      loadWord(sourceValue.qs + wordInBlock * sizeof(int));
+      zero ? 0 : loadWord(sourceValue.qs + wordInBlock * sizeof(int));
   if (wordInBlock == 0) {
     if constexpr (StoreSums) {
       reinterpret_cast<int *>(destinationValue.ds4)[blockInMmq] =
-          loadWord(&sourceValue);
+          zero ? 0 : loadWord(&sourceValue);
     } else {
-      destinationValue.d4[blockInMmq] = halfBitsToFloat(sourceValue.d);
+      destinationValue.d4[blockInMmq] =
+          zero ? 0.0f : halfBitsToFloat(sourceValue.d);
     }
   }
 }
 
 int packMmqQ8_1(void *stream, bool storeSums, const void *quantizedActivation,
                 void *mmqActivation, const int32_t *sourceRows, int64_t M,
-                int64_t K, int64_t batchCount) {
+                int64_t K, int64_t packedK, int64_t batchCount) {
   constexpr int threads = 128;
-  const int64_t packedK = wholeSteps(K);
-  const int64_t gridY = (packedK + threads * 4 - 1) / (threads * 4);
+  const int64_t gridY =
+      (packedValues(packedK) + threads * 4 - 1) / (threads * 4);
   if (gridY <= 0 || gridY > std::numeric_limits<unsigned>::max() ||
       M > std::numeric_limits<unsigned>::max() ||
       batchCount > std::numeric_limits<unsigned>::max())
@@ -318,7 +350,7 @@ extern "C" int hip_kquant_mmq_is_supported(int64_t M, int64_t N,
       batchCount > std::numeric_limits<uint16_t>::max())
     return 0;
   const uint64_t activationStride = static_cast<uint64_t>(M) *
-                                    (wholeSteps(K) / kActivationBlockValues) *
+                                    (packedValues(K) / kActivationBlockValues) *
                                     (sizeof(ActivationBlock) / sizeof(int));
   const uint64_t outputStride = static_cast<uint64_t>(M) * N;
   const uint64_t weightBlocks =
@@ -330,6 +362,20 @@ extern "C" int hip_kquant_mmq_is_supported(int64_t M, int64_t N,
          outputStride * batchCount <=
              static_cast<uint64_t>(std::numeric_limits<int>::max()) &&
          currentDeviceSupportsMmq();
+}
+
+extern "C" size_t hip_kquant_mmq_scratch_bytes(int64_t rows, int64_t K) {
+  if (rows <= 0 || K <= 0)
+    return 0;
+  const uint64_t blocks = static_cast<uint64_t>(packedValues(K)) /
+                          kActivationBlockValues;
+  const uint64_t limit = (std::numeric_limits<size_t>::max() -
+                          HIP_KQUANT_MMQ_PADDING_BYTES) /
+                         sizeof(ActivationBlock);
+  if (blocks > limit / static_cast<uint64_t>(rows))
+    return 0;
+  return static_cast<size_t>(rows) * blocks * sizeof(ActivationBlock) +
+         HIP_KQUANT_MMQ_PADDING_BYTES;
 }
 
 extern "C" int hip_kquant_mmq_reads_q8_1(int64_t K, int formatId) {
@@ -364,22 +410,14 @@ hip_kquant_mmq_from_q8_1(void *stream, const void *quantizedActivation,
                                   batchCount, formatId)) {
     return -1;
   }
-  int status =
+  const int status =
       packMmqQ8_1(stream, kquant_mmq::readsSums(formatId),
                   quantizedActivation, mmqScratch, /*sourceRows=*/nullptr, M,
-                  K, batchCount);
+                  K, K, batchCount);
   if (status != 0)
     return status;
-  const int64_t packedK = wholeSteps(K);
-  status = launchDense(stream, formatId, mmqScratch, packedWeights, output, M,
-                       N, packedK, K, batchCount);
-  if (status != 0 || packedK == K)
-    return status;
-  return hip_kquant_tail_q8_1(stream, quantizedActivation, packedWeights,
-                              /*source_rows=*/nullptr, /*output_rows=*/nullptr,
-                              /*expert_bounds=*/nullptr, output,
-                              M * batchCount, N, K, packedK,
-                              /*expert_count=*/1, M * batchCount, formatId);
+  return launchDense(stream, formatId, mmqScratch, packedWeights, output, M,
+                     N, K, K, batchCount);
 }
 
 extern "C" int hip_kquant_mmq_f32(void *stream, const float *activation,
@@ -421,6 +459,7 @@ struct MoeWorkspaceLayout {
   int64_t idsDst = 0;
   int64_t idsSrc = 0;
   int64_t packed = 0;
+  int64_t tiles = 0;
   int64_t bytes = 0;
 };
 
@@ -437,9 +476,13 @@ MoeWorkspaceLayout moeWorkspaceLayout(int64_t rows, int64_t expertCount,
   layout.idsSrc = offset;
   offset += alignUp(rows * int64_t{sizeof(int32_t)});
   layout.packed = offset;
-  offset += alignUp((rows * (wholeSteps(K) / kActivationBlockValues) +
+  offset += alignUp((rows * (packedValues(K) / kActivationBlockValues) +
                      kquant_mmq::kMaxTileWidth) *
                     int64_t{sizeof(ActivationBlock)});
+  // The routed tiles' table: at most a column tile a narrowest tile of rows
+  // and one more an expert.
+  layout.tiles = offset;
+  offset += alignUp((rows / 16 + 1 + expertCount) * int64_t{sizeof(int32_t)});
   layout.bytes = offset;
   return layout;
 }
@@ -545,7 +588,7 @@ extern "C" int hip_kquant_mmq_moe_prepare(
     return static_cast<int>(error);
   return packMmqQ8_1(stream, kquant_mmq::readsSums(format_id),
                      quantized_activations, base + layout.packed, idsSrc, rows,
-                     K, /*batchCount=*/1);
+                     K, mmqValues(K, format_id), /*batchCount=*/1);
 }
 
 extern "C" int hip_kquant_mmq_moe_matmul(
@@ -568,9 +611,12 @@ extern "C" int hip_kquant_mmq_moe_matmul(
   problem.idsDst = reinterpret_cast<const int32_t *>(base + layout.idsDst);
   problem.expertBounds =
       reinterpret_cast<const int32_t *>(base + layout.expertBounds);
+  // (The matmul lists its tiles in the workspace's last region.)
+  problem.tileTable =
+      reinterpret_cast<int32_t *>(const_cast<char *>(base) + layout.tiles);
   problem.output = output;
   problem.rows = static_cast<int>(N);
-  const int64_t packedK = wholeSteps(K);
+  const int64_t packedK = mmqValues(K, format_id);
   problem.K = static_cast<int>(packedK);
   problem.rowLength = static_cast<int>(K);
   problem.columns = static_cast<int>(rows);
@@ -578,15 +624,5 @@ extern "C" int hip_kquant_mmq_moe_matmul(
   problem.weightChannelStride = N * (K / kquant_mmq::blockValues(format_id));
   problem.columnsForTile = static_cast<int>(std::max<int64_t>(
       (rows + expert_count - 1) / expert_count, kMinInputRows));
-  const int status =
-      launchMmq(static_cast<hipStream_t>(stream), format_id, problem);
-  if (status != 0 || packedK == K)
-    return status;
-  // The tail's row tiles stride over an expert's rows: its grid spans the
-  // rows an expert sees on average, not the most it can.
-  return hip_kquant_tail_q8_1(
-      stream, quantized_activations, packed_weights,
-      reinterpret_cast<const int32_t *>(base + layout.idsSrc), problem.idsDst,
-      problem.expertBounds, output, rows, N, K, packedK, expert_count,
-      problem.columnsForTile, format_id);
+  return launchMmq(static_cast<hipStream_t>(stream), format_id, problem);
 }
