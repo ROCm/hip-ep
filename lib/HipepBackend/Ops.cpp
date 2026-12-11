@@ -59,6 +59,8 @@ const std::set<std::string> &supportedOps() {
         "DIV",
         "SCALE",
         "CLAMP",
+        // Logits padded by a row (llama.cpp's backend sampling).
+        "PAD",
     };
     const char *filter = std::getenv("HIPEP_BACKEND_OPS");
     if (filter == nullptr || *filter == 0)
@@ -104,6 +106,9 @@ bool supports(const hipep_backend_split_desc &desc) {
          indices.ne[1] != 1 || indices.ne[2] != 1 || indices.ne[3] != 1))
       return false;
   }
+  // Only GGML's zero padding: the circular one wraps around.
+  if (op == "PAD" && node.op_params[8] != 0)
+    return false;
   for (int i = 0; i < 10; ++i) {
     const int32_t s = node.src[i];
     if (s < 0 || static_cast<size_t>(s) >= desc.n_tensors)

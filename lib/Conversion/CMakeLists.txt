@@ -29,7 +29,6 @@ set_target_properties(HipConversionUtils PROPERTIES FOLDER "mlir/Conversion")
 
 add_subdirectory(OnnxToHip)
 add_subdirectory(OnnxToHipsr)
-add_subdirectory(OnnxToHipDNN)
 add_subdirectory(HipToLLVM)
 add_subdirectory(HipToTosa)
 
@@ -44,7 +43,6 @@ add_dependencies(HipConversion HipsrConversionPassIncGen)
 target_link_libraries(HipConversion PUBLIC
   OnnxToHip
   OnnxToHipsr
-  OnnxToHipDNN
   HipToLLVM
   HipToTosa
   MLIRIR

@@ -225,6 +225,15 @@ struct Context {
     r->src[0] = a, r->src[1] = b;
     return r;
   }
+  /// ggml_pad: `rows` rows of zeros after the last.
+  Tensor *padRows(const Tensor *a, int32_t rows) {
+    Tensor *r =
+        tensor(a->type, {a->ne[0], a->ne[1] + rows, a->ne[2], a->ne[3]});
+    r->opParams[3] = rows;
+    r->op = "PAD";
+    r->src[0] = a;
+    return r;
+  }
 
   /// ggml_build_forward_expand's nodes: what `roots` compute, sources first.
   static std::vector<const Tensor *>
@@ -683,6 +692,10 @@ void testSupportedOps() {
   check(!supported(c.add(h, h)), "no bf16 sum (the runtime has none)");
   Tensor *dst = c.tensor(kF32, {256, 4});
   check(!supported(c.cpy(b, dst)), "no copy into another tensor");
+  check(supported(c.padRows(b, 1)), "zeros after the rows");
+  Tensor *circular = c.padRows(b, 1);
+  circular->opParams[8] = 1;
+  check(!supported(circular), "no circular pad");
   check(supported(c.softMax(b)) && supported(c.argsortDescending(b)) &&
             supported(c.sumRows(b)) && supported(c.div(b, c.sumRows(b))),
         "a router's softmax, sort, sum and division");
