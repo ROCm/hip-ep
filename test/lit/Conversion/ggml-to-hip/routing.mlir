@@ -282,13 +282,17 @@ func.func @masked(%scores: tensor<1x1x4x8xf32>, %mask: tensor<1x1x4x8xf16>)
 }
 
 // A router's gate is a dense f32 weight, and some models keep theirs in f16:
-// hip.matmul against its rows, an f16 weight widened to f32 first.
+// hip.ggml_dense_matmul, which reads either as stored (an f16 weight's
+// widened scratch beside the output).
 
 // GATE-LABEL: func.func @gate(
-// GATE: hip.matmul
-// GATE-SAME: transB = 1
-// GATE: hip.cast
-// GATE: hip.matmul
+// GATE: hip.ggml_dense_matmul
+// GATE-SAME: ins(%{{.*}}, %{{.*}} : tensor<1x1x4x16xf32>, tensor<1x1x8x16xf32>)
+// GATE-SAME: outs(%{{.*}} : tensor<1x1x4x8xf32>)
+// GATE: hip.ggml_dense_matmul
+// GATE-SAME: tensor<1x1x8x16xf16>
+// GATE-SAME: outs(%{{.*}}, %{{.*}} : tensor<1x1x4x8xf32>, tensor<1x1x8x16xf32>)
+// GATE-NOT: hip.cast
 // GATE-NOT: ggml.
 
 //--- gate.mlir

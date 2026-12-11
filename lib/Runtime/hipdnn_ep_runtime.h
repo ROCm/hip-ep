@@ -2269,6 +2269,16 @@ int wrap_kquant_mul_mat_id_weighted_sum_q8_1(
     int64_t selected_experts, int64_t expert_count, int64_t N, int64_t K,
     int64_t format_id, const void *bias);
 
+// hip.ggml_dense_matmul: `rows` F32 rows of K by `weight` [N, K] (data type
+// `weight_type`: HIPDNN_EP_DATATYPE_FLOAT, _HALF or _BFLOAT16) into output
+// [rows, N]; a few
+// rows, or a weight of few outputs, read the weight as it is, more widen it
+// into `widened` (null for an f32 weight) for hipBLASLt.
+int wrap_ggml_dense_matmul(RuntimeState *state, const float *input,
+                           const void *weight, float *output, float *widened,
+                           int64_t rows, int64_t N, int64_t K,
+                           int64_t weight_type, int32_t op_state_slot);
+
 // GGML's GET_ROWS of a packed table (hip_custom_kernels.h,
 // hip_kquant_get_rows): index_count rows of `width` values decoded into
 // `output`.

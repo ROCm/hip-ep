@@ -1153,6 +1153,20 @@ int wrap_gated_delta_net_ggml_packed(RuntimeState *state, const float *qkv,
              (long long)tokens, (long long)heads_v);
   return 0;
 }
+int wrap_ggml_dense_matmul(RuntimeState *state, const float *input,
+                           const void *weight, float *output, float *widened,
+                           int64_t rows, int64_t N, int64_t K,
+                           int64_t weight_type, int32_t op_state_slot) {
+  (void)widened, (void)op_state_slot;
+  if (!state || !input || !weight || !output)
+    return -1;
+  MOCK_PRINT("[MOCK] wrap_ggml_dense_matmul(rows=%lld, N=%lld, K=%lld, "
+             "type=%lld)\n",
+             (long long)rows, (long long)N, (long long)K,
+             (long long)weight_type);
+  return 0;
+}
+
 int wrap_token_major_gqa(RuntimeState *state, const float *query,
                          const void *key_cache, const void *value_cache,
                          const void *mask, float *output, int64_t batch_count,

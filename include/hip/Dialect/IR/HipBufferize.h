@@ -170,6 +170,8 @@ registerHipBufferizableOpInterfaceModels(DialectRegistry &registry) {
         *ctx);
     KQuantMatmulQ8_1Op::attachInterface<
         HipDstBufferizableModel<KQuantMatmulQ8_1Op>>(*ctx);
+    GgmlDenseMatmulOp::attachInterface<
+        HipDstBufferizableModel<GgmlDenseMatmulOp>>(*ctx);
     KQuantSwigluQ8_1Op::attachInterface<
         HipDstBufferizableModel<KQuantSwigluQ8_1Op>>(*ctx);
     KQuantMulMatIdQ8_1Op::attachInterface<

@@ -451,6 +451,51 @@ int wrap_kquant_swiglu_q8_1(RuntimeState *state,
   }());
 }
 
+int wrap_ggml_dense_matmul(RuntimeState *state, const float *input,
+                           const void *weight, float *output, float *widened,
+                           int64_t rows, int64_t N, int64_t K,
+                           int64_t weight_type, int32_t op_state_slot) {
+  return flagFailure(state, [&]() -> int {
+    const bool f32 = weight_type == HIPDNN_EP_DATATYPE_FLOAT;
+    if (!state || !input || !weight || !output || (!f32 && !widened) ||
+        rows < 0 || N <= 0 || K <= 0 ||
+        (!f32 && weight_type != HIPDNN_EP_DATATYPE_HALF &&
+         weight_type != HIPDNN_EP_DATATYPE_BFLOAT16)) {
+      std::fprintf(stderr,
+                   "error: wrap_ggml_dense_matmul: invalid arguments\n");
+      return -1;
+    }
+    if (rows == 0)
+      return 0;
+    void *stream = hipdnn_ep_state_get_stream(state);
+    if (!stream)
+      return -1;
+    // A few rows (decode) read the weight once, as it is.
+    const int format = f32 ? HIP_GGML_GEMV_F32
+                       : weight_type == HIPDNN_EP_DATATYPE_HALF
+                           ? HIP_GGML_GEMV_F16
+                           : HIP_GGML_GEMV_BF16;
+    if (hip_ggml_gemv_supported(input, weight, rows, N, K, format))
+      return hip_ggml_gemv(stream, input, weight, output, rows, N, K, format);
+    // More rows by a weight of a few outputs: the rows read in order, the
+    // weight as it is.
+    if (hip_ggml_narrow_matmul_supported(input, weight, rows, N, K, format))
+      return hip_ggml_narrow_matmul(stream, input, weight, output, rows, N, K,
+                                    format);
+    const void *matrix = weight;
+    if (!f32) {
+      if (wrap_cast(state, const_cast<void *>(weight), widened, N * K,
+                    weight_type, HIPDNN_EP_DATATYPE_FLOAT) != 0)
+        return -1;
+      matrix = widened;
+    }
+    return wrap_hipblasLtMatmul(state, op_state_slot, input, matrix, output,
+                                rows, N, K, /*batch_count=*/1,
+                                /*elem_size=*/4, /*b_batch_stride=*/0,
+                                /*transA=*/0, /*transB=*/1);
+  }());
+}
+
 int wrap_kquant_matmul(RuntimeState *state, const float *activation,
                        const void *packedWeights, float *output, int64_t M,
                        int64_t N, int64_t K, int64_t batchCount,
