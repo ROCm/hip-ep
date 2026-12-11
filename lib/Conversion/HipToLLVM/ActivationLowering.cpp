@@ -652,6 +652,7 @@ struct SiluOpLowering : public ConvertOpToLLVMPattern<SiluOp> {
 
 // hip.miopen.softmax(%handle) ins(%input) outs(%output)
 //   -> hip_softmax_typed(handle, input, output, rows, cols, data_type)
+// or hip_log_softmax_typed with the same arguments when `log_output` is set.
 // Rank-generic: softmax over last dim. For 3D [B,S,D], rows = B*S, cols = D;
 // a rank-1 input is a single row. data_type is the HIPDNN_EP_DATATYPE_* code
 // of the element type: f16 and bf16 have the same size but need different
@@ -672,7 +673,8 @@ struct MiopenSoftmaxOpLowering
     SmallVector<Type> paramTypes = {ptrType,   ptrType,   ptrType,
                                     indexType, indexType, indexType};
     FailureOr<LLVM::LLVMFuncOp> funcOp = LLVM::lookupOrCreateFn(
-        rewriter, module, kSoftmaxTyped, paramTypes, voidType);
+        rewriter, module, op.getLogOutput() ? kLogSoftmaxTyped : kSoftmaxTyped,
+        paramTypes, voidType);
     if (failed(funcOp))
       return failure();
 
