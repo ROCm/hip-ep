@@ -48,3 +48,34 @@ func.func @main_graph(%ctx: !hip.context, %q: tensor<1x4x16xf16>,
       {num_heads = 2 : i64, scale = 5.000000e-01 : f32} : tensor<1x4x16xf16>
   return %r : tensor<1x4x16xf16>
 }
+
+// -----
+
+// With a projection bias and key lengths, the bias adds ride into the merged
+// kernel as pre-ops of Q, K, and V and the additive mask as an extra input of
+// the scores epilogue. The mask itself is one small elementwise kernel.
+// MERGED: func.func @mlir_{{.*}}matmul_mul_add_miopen.softmax{{.*}}attributes {rock.kernel}
+// MERGED: func.func @mlir_less_where{{.*}}rock.elementwise
+// CHECK-LABEL: func.func @main_graph({{.*}}tensor<48xf16>, {{.*}}tensor<1xi32>)
+// MERGED-NOT: hip.multi_head_attention
+// MERGED-NOT: hip.miopen.softmax
+// MERGED: hip.rocmlir{{.*}}@mlir_less_where
+// MERGED-NOT: hip.miopen.softmax
+// MERGED: hip.rocmlir{{.*}}softmax
+// MERGED-NOT: hip.rocmlir
+// MERGED: return
+// UNMERGED-NOT: hip.multi_head_attention
+// UNMERGED: hip.miopen.softmax
+func.func @main_graph(%ctx: !hip.context, %q: tensor<1x4x16xf16>,
+                      %k: tensor<1x4x16xf16>, %v: tensor<1x4x16xf16>,
+                      %bias: tensor<48xf16>, %lengths: tensor<1xi32>)
+    -> tensor<1x4x16xf16> {
+  %empty = tensor.empty() : tensor<1x4x16xf16>
+  %r = hip.multi_head_attention(%ctx) ins(%q, %k, %v, %bias, %lengths :
+      tensor<1x4x16xf16>, tensor<1x4x16xf16>, tensor<1x4x16xf16>,
+      tensor<48xf16>, tensor<1xi32>)
+      outs(%empty : tensor<1x4x16xf16>)
+      {num_heads = 2 : i64, mask_filter_value = -1.000000e+04 : f32,
+       scale = 5.000000e-01 : f32} : tensor<1x4x16xf16>
+  return %r : tensor<1x4x16xf16>
+}

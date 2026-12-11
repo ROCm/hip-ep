@@ -461,8 +461,9 @@ int64_t resolveRocMlirMhaPrefillMinScores() {
                     "HIPDNN_EP_MHA_DECOMPOSE_PREFILL_MIN_SCORES='"
                  << env << "' (expected a score count)\n";
   }
-  // Off: no prefill size has been measured to beat the runtime flash kernel.
-  return 0;
+  // Every prefill: the merged attention kernel beats the runtime kernel from
+  // 16 to 1500 queries, masked or not.
+  return 1;
 }
 
 bool rocMlirMhaDecomposesF16(ArrayRef<std::string> accelTypes) {
