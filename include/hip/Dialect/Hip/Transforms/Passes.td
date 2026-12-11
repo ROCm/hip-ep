@@ -241,9 +241,8 @@ def HoistPointwiseOverUpsamplePass
     `over-broadcasts=false`: a rocMLIR kernel reads a broadcast as a view, so
     an op on the broadcast tensor costs no launch there, while the hoisted op
     leaves the epilogue of the kernel it was in and becomes a kernel of its
-    own (matmul + mask arithmetic behind an Expand: +7% on gfx1151). The
-    default flow runs the pass once more behind the head with broadcasts
-    taken.
+    own (mask arithmetic behind an Expand next to a matmul, say). The default
+    flow runs the pass once more behind the head with broadcasts taken.
   }];
   let options = [
     Option<"hoistOverBroadcasts", "over-broadcasts", "bool", /*default=*/"true",
