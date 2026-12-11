@@ -173,3 +173,70 @@ def test_nearest_upsample_conv_rocmlir(
         _assert_resize_absorbed(Path(dump_dir))
     assert np.isfinite(actual[0]).all()
     compare_outputs(actual, expected, atol=2e-2, rtol=2e-2)
+
+
+def _make_conv_add_upsample_model(
+    in_shape: list[int], coarse_channels: int, out_channels: int, seed: int
+):
+    """Conv(X) + Resize(P, 2x): the lateral and top-down paths of a feature
+    pyramid level. P has half the spatial extent of X."""
+    rng = np.random.default_rng(seed)
+    w = rng.uniform(-0.5, 0.5, [out_channels, in_shape[1], 1, 1])
+    w_init = helper.make_tensor(
+        "W", TensorProto.FLOAT16, w.shape, w.astype(np.float16).ravel()
+    )
+    coarse_shape = [in_shape[0], coarse_channels] + [d // 2 for d in in_shape[2:]]
+    scales = [1.0, 1.0, 2.0, 2.0]
+    scales_init = helper.make_tensor("scales", TensorProto.FLOAT, [4], scales)
+    nodes = [
+        helper.make_node("Conv", ["X", "W"], ["L"]),
+        helper.make_node(
+            "Resize",
+            ["P", "", "scales"],
+            ["U"],
+            mode="nearest",
+            coordinate_transformation_mode="asymmetric",
+            nearest_mode="floor",
+        ),
+        helper.make_node("Add", ["L", "U"], ["Y"]),
+    ]
+    out_shape = [in_shape[0], out_channels] + in_shape[2:]
+    inputs = [
+        helper.make_tensor_value_info("X", TensorProto.FLOAT16, in_shape),
+        helper.make_tensor_value_info("P", TensorProto.FLOAT16, coarse_shape),
+    ]
+    outputs = [helper.make_tensor_value_info("Y", TensorProto.FLOAT16, out_shape)]
+    model = make_model_from_nodes(
+        nodes, inputs, outputs, initializers=[w_init, scales_init]
+    )
+    return model, coarse_shape
+
+
+@pytest.mark.parametrize(
+    "in_shape,channels",
+    [
+        ([1, 16, 16, 16], 8),
+        ([2, 32, 20, 12], 16),
+    ],
+    ids=["16x16", "batch2_20x12"],
+)
+def test_nearest_upsample_in_epilogue_rocmlir(
+    model_runner, monkeypatch, request, in_shape, channels
+):
+    """The upsampled tensor is read by the convolution's epilogue Add, so the
+    kernel reads the coarse tensor and no resize kernel runs."""
+    _require_rocmlir_build(request)
+    monkeypatch.setenv("HIPDNN_EP_ROCMLIR", "1")
+    with tempfile.TemporaryDirectory(prefix="resize-epilogue-rocmlir-") as dump_dir:
+        monkeypatch.setenv("HIPDNN_EP_IR_DUMP_PATH", str(Path(dump_dir) / "ir.mlir"))
+        monkeypatch.setenv("HIPDNN_EP_IR_DUMP_AFTER_ONLY", "1")
+        model, coarse_shape = _make_conv_add_upsample_model(
+            in_shape, channels, channels, seed=11
+        )
+        rng = np.random.default_rng(12)
+        x = rng.uniform(-1, 1, in_shape).astype(np.float16)
+        p = rng.uniform(-1, 1, coarse_shape).astype(np.float16)
+        actual, expected = model_runner.run_sample(model, [x, p])
+        _assert_resize_absorbed(Path(dump_dir))
+    assert np.isfinite(actual[0]).all()
+    compare_outputs(actual, expected, atol=2e-2, rtol=2e-2)
