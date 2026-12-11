@@ -73,15 +73,16 @@ Q5_K or Q6_K, F16 KV caches, and the operations `lib/HipepBackend/Ops.cpp`
 lists - `ADD`, `MUL`, `RMS_NORM`, `MUL_MAT`, `ROPE`, `GLU` (SwiGLU), `GET_ROWS`
 (F32), `SET_ROWS` (F32 rows into an F16 cache), `FLASH_ATTN_EXT` (masked, head
 widths 40 to 128 and 256, on llama.cpp's tile kernel), the views (`VIEW`,
-`RESHAPE`, `PERMUTE`, `TRANSPOSE`), a router's `SOFT_MAX`, `ARGSORT`, `TOP_K`,
-`SUM_ROWS`, `SUB`, `DIV`, `SCALE`, `CLAMP` and `PAD` (zeros; llama.cpp's
-backend sampling pads the logits by a row), and sparse attention's
+`RESHAPE`, `PERMUTE`, `TRANSPOSE`), a router's `SOFT_MAX`, `ARGSORT`, `TOP_K`
+(more than 32 a row by sorting each row whole; as many as the row, each row's
+indices), `SUM_ROWS`, `SUB`, `DIV`, `SCALE`, `CLAMP` and `PAD` (zeros;
+llama.cpp's backend sampling pads the logits by a row), and sparse attention's
 `LIGHTNING_INDEXER` (the indexer's scores: two products around a ReLU, plus
 the mask) and `TOP_K_MASK` (a mask that keeps the picked blocks' cells, a
-scatter of the picks into each row). Several sequences are taken over
-one KV cache (`-kvu`); a cache of a stream per sequence is refused. Whatever it
-does not compile, ggml-hip runs (`HIPEP_BACKEND_OPS` narrows what it compiles,
-as a model it takes in part).
+scatter of the picks into each row). Several sequences are taken over one KV
+cache (`-kvu`); a cache of a stream per sequence is refused. Whatever it does
+not compile, ggml-hip runs (`HIPEP_BACKEND_OPS` narrows what it compiles, as a
+model it takes in part).
 
 ## The library
 
@@ -117,7 +118,8 @@ what it views, depth first), then the node -, and the library checks it;
    the cache (`<signature>/`), else code compiled with dynamic shapes for its
    *dynamic signature* - the signature without extents, strides and view
    offsets but for the weights' and the written caches', nor a flash
-   attention's bound on the cells a sparse attention keeps - in
+   attention's bound on the cells a sparse attention keeps, and with whether
+   a top-k takes its whole row - in
    `d<dynamic signature>-<n>/`, its `n`th generation, when its shapes
    (`shapes.json`) fit and it hands out every node the split does. A dynamic
    signature keeps a code for each assignment of symbols it was compiled
