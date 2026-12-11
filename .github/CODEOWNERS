@@ -49,27 +49,11 @@
 /test/lit/Conversion/hip-to-llvm/       @fhanuman @edelaye @qianglin-amd @amd-bqiao @asparkhi @pschlan-amd @amd-mingw @CaymanYang @akj10 @mingyueliuh
 
 # ---------------------------------------------------------------------------
-# ONNX-to-HIP and ONNX-to-HipDNN conversions and their lit tests.
+# ONNX-to-HIP conversion and its lit tests.
 # ---------------------------------------------------------------------------
 /lib/Conversion/OnnxToHip/              @fhanuman @amd-mingw @edelaye @wcy123 @qianglin-amd @amd-bqiao @asparkhi @sambanerxilinxamd @CaymanYang @pschlan-amd @akj10 @ayanshul-amd @Vandana9628 @mingyueliuh
 /include/hip/Conversion/OnnxToHip/      @fhanuman @amd-mingw @edelaye @wcy123 @qianglin-amd @amd-bqiao @asparkhi @sambanerxilinxamd @CaymanYang @pschlan-amd @akj10 @ayanshul-amd @Vandana9628 @mingyueliuh
 /test/lit/Conversion/onnx-to-hip/       @fhanuman @amd-mingw @edelaye @wcy123 @qianglin-amd @amd-bqiao @asparkhi @sambanerxilinxamd @CaymanYang @pschlan-amd @akj10 @ayanshul-amd @Vandana9628 @mingyueliuh
-/lib/Conversion/OnnxToHipDNN/           @fhanuman @edelaye @mingyueliuh
-/include/hip/Conversion/OnnxToHipDNN/   @fhanuman @edelaye @mingyueliuh
-/test/lit/Conversion/onnx-to-hipdnn/    @fhanuman @edelaye @mingyueliuh
-
-# ---------------------------------------------------------------------------
-# hipsr dialect, its conversions, and their lit tests.
-# ---------------------------------------------------------------------------
-/lib/Dialect/Hipsr/                     @fhanuman @amd-mingw @edelaye @qianglin-amd @amd-bqiao @asparkhi @pschlan-amd @wcy123 @mingyueliuh
-/include/hip/Dialect/Hipsr/             @fhanuman @amd-mingw @edelaye @qianglin-amd @amd-bqiao @asparkhi @pschlan-amd @wcy123 @mingyueliuh
-/lib/Conversion/OnnxToHipsr/            @fhanuman @amd-mingw @edelaye @qianglin-amd @amd-bqiao @asparkhi @pschlan-amd @wcy123 @mingyueliuh
-/include/hip/Conversion/OnnxToHipsr/    @fhanuman @amd-mingw @edelaye @qianglin-amd @amd-bqiao @asparkhi @pschlan-amd @wcy123 @mingyueliuh
-/include/hip/Conversion/HipsrToLLVM/    @fhanuman @amd-mingw @edelaye @qianglin-amd @amd-bqiao @asparkhi @pschlan-amd @wcy123 @mingyueliuh
-/test/lit/Dialect/Hipsr/                @fhanuman @amd-mingw @edelaye @qianglin-amd @amd-bqiao @asparkhi @pschlan-amd @wcy123 @mingyueliuh
-/test/lit/Conversion/onnx-to-hipsr/     @fhanuman @amd-mingw @edelaye @qianglin-amd @amd-bqiao @asparkhi @pschlan-amd @wcy123 @mingyueliuh
-/test/lit/Conversion/hipsr-to-llvm/     @fhanuman @amd-mingw @edelaye @qianglin-amd @amd-bqiao @asparkhi @pschlan-amd @wcy123 @mingyueliuh
-/test/lit/e2e/*hipsr*                   @fhanuman @amd-mingw @edelaye @qianglin-amd @amd-bqiao @asparkhi @pschlan-amd @wcy123 @mingyueliuh
 
 # ---------------------------------------------------------------------------
 # HIP-to-TOSA conversion, its lit tests, and the rocMLIR kernel compiler
@@ -83,12 +67,11 @@
 /tools/hip-rocmlir-compiler/            @asparkhi @sambanerxilinxamd @ayanshul-amd @fhanuman @amd-mingw @edelaye @mingyueliuh
 
 # ---------------------------------------------------------------------------
-# Runtime: EP runtime state, real/mock GPU backends, graph runtime, runtime
-# test tools that exercise the EP ABI, and the MlirCustomOp marshaller
+# Runtime: EP runtime state, real/mock GPU backends, runtime test tools that
+# exercise the EP ABI, and the MlirCustomOp marshaller
 # (backend-mlir-compiler/custom-op-mlir/), which lives inside the EP DLL.
 # ---------------------------------------------------------------------------
 /lib/Runtime/                           @amd-mingw @CaymanYang @pschlan-amd @asparkhi @fhanuman @edelaye @akj10 @mingyueliuh
-/lib/HipDNNGraphRuntime/                @amd-mingw @CaymanYang @pschlan-amd @asparkhi @fhanuman @edelaye @akj10 @mingyueliuh
 /tools/hip-onnx-runner/                 @amd-mingw @CaymanYang @pschlan-amd @asparkhi @fhanuman @edelaye @akj10 @mingyueliuh
 /tools/hip-test/                        @amd-mingw @CaymanYang @pschlan-amd @asparkhi @fhanuman @edelaye @akj10 @mingyueliuh
 /backend-mlir-compiler/custom-op-mlir/  @amd-mingw @CaymanYang @pschlan-amd @asparkhi @fhanuman @edelaye @akj10 @mingyueliuh
@@ -105,10 +88,9 @@
 /lib/Runtime/real/*rocmlir*                 @amd-mingw @CaymanYang @pschlan-amd @asparkhi @fhanuman @edelaye @akj10 @sambanerxilinxamd @ayanshul-amd @mingyueliuh
 
 # ---------------------------------------------------------------------------
-# Shared: utilities and graph machinery used by both compiler and runtime.
+# Shared: utilities used by both compiler and runtime.
 # ---------------------------------------------------------------------------
 /lib/Support/                   @fhanuman @amd-mingw @edelaye @wcy123 @qianglin-amd @amd-bqiao @asparkhi @sambanerxilinxamd @CaymanYang @pschlan-amd @akj10 @ayanshul-amd @Vandana9628 @mingyueliuh
-/lib/HipDNNGraph/               @fhanuman @edelaye @mingyueliuh
 
 # ---------------------------------------------------------------------------
 # Tests + design docs: integration / accuracy / TPS coverage and
