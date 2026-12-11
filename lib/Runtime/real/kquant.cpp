@@ -157,6 +157,41 @@ int wrap_quantize_q8_1(RuntimeState *state, const float *activation,
   }());
 }
 
+int wrap_rms_norm_q8_1(RuntimeState *state, const float *input,
+                       const float *gamma, void *quantizedActivation, int64_t M,
+                       int64_t batchCount, int64_t K, int64_t groupWidth,
+                       int64_t gammaElements, int64_t inputElements,
+                       float epsilon, const float *gate) {
+  return flagFailure(state, [&]() -> int {
+    if (!state || !input || !gamma || !quantizedActivation) {
+      std::fprintf(stderr,
+                   "error: wrap_rms_norm_q8_1: null required argument\n");
+      return -1;
+    }
+    int64_t rows = 0;
+    if (!hasPositiveRows(M, batchCount) ||
+        __builtin_mul_overflow(M, batchCount, &rows) || K <= 0 ||
+        inputElements / K != rows || inputElements % K != 0 ||
+        (gammaElements != groupWidth && gammaElements != K)) {
+      std::fprintf(stderr, "error: wrap_rms_norm_q8_1: inconsistent "
+                           "dimensions\n");
+      return -1;
+    }
+    if (!hipdnn_ep::kquant::hasQ8Alignment(quantizedActivation)) {
+      std::fprintf(stderr,
+                   "error: wrap_rms_norm_q8_1: output has invalid alignment\n");
+      return -1;
+    }
+    void *stream = hipdnn_ep_state_get_stream(state);
+    if (!stream) {
+      std::fprintf(stderr, "error: wrap_rms_norm_q8_1: null HIP stream\n");
+      return -1;
+    }
+    return hip_rms_norm_q8_1(stream, input, gate, gamma, gammaElements,
+                             quantizedActivation, rows, K, groupWidth, epsilon);
+  }());
+}
+
 int wrap_skip_rms_norm_q8_1(
     RuntimeState *state, const float *lhs, const float *rhs, const float *scale,
     float *residual, void *quantizedActivation, int64_t lhsDim0,

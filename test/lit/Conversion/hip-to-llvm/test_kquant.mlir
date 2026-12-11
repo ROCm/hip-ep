@@ -137,3 +137,18 @@ func.func @quantize_prologue(%ctx: !hip.context, %x: memref<1x1x4x64xf32, 1>,
       {K = 64 : i64, input_activation = "relu_sqr", input_scale = 0.25 : f32}
   return
 }
+
+// A gated norm of groups into Q8_1: the output's rows and batch, K, the group
+// width, gamma's and the input's values, epsilon and the gate.
+// CHECK-LABEL: llvm.func @rms_norm_q8_1(
+// CHECK: llvm.call @wrap_rms_norm_q8_1({{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64, i64, f32, !llvm.ptr) -> i32
+func.func @rms_norm_q8_1(%ctx: !hip.context, %y: memref<1x?x4x64xf32, 1>,
+                         %z: memref<1x?x4x64xf32, 1>,
+                         %w: memref<2x128xf32, 1>,
+                         %q: memref<1x1x?x288xui8, 1>) {
+  hip.rms_norm_q8_1(%ctx) ins(%y, %w : memref<1x?x4x64xf32, 1>, memref<2x128xf32, 1>)
+      gate(%z : memref<1x?x4x64xf32, 1>)
+      outs(%q : memref<1x1x?x288xui8, 1>)
+      {K = 256 : i64, group_width = 128 : i64, epsilon = 1.0e-05 : f32}
+  return
+}

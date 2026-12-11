@@ -154,6 +154,7 @@ inline constexpr const char *kWrapLinearAttention = "wrap_linear_attention";
 inline constexpr const char *kWrapGatedDeltaNet = "wrap_gated_delta_net";
 inline constexpr const char *kWrapQuantizeQ8_1 = "wrap_quantize_q8_1";
 inline constexpr const char *kWrapSkipRmsNormQ8_1 = "wrap_skip_rms_norm_q8_1";
+inline constexpr const char *kWrapRmsNormQ8_1 = "wrap_rms_norm_q8_1";
 inline constexpr const char *kWrapKQuantMatmul = "wrap_kquant_matmul";
 inline constexpr const char *kWrapKQuantMatmulQ8_1 = "wrap_kquant_matmul_q8_1";
 inline constexpr const char *kWrapKQuantMatmulQ8_1Parts =

@@ -470,6 +470,86 @@ bool runSkipNormCase(hipStream_t stream, int64_t rows, int64_t K,
   return passed;
 }
 
+/// hip_rms_norm_q8_1: each `width` values of a row (times the gate's SiLU
+/// first, with a gate) normalized by gamma (a weight a group when
+/// `perGroup`), each Q8_1 value within half a step of the host's and the
+/// block sums the quantized values' (integers for one row).
+bool runGroupNormCase(hipStream_t stream, int64_t rows, int64_t K,
+                      int64_t width, bool gated, bool perGroup,
+                      const char *name) {
+  const size_t count = static_cast<size_t>(rows * K);
+  const int64_t blocks = rows * K / HIP_Q8_1_BLOCK_ELEMENTS;
+  const int64_t gammaCount = perGroup ? K : width;
+  std::vector<float> input(count), gate(count), gamma(gammaCount);
+  for (size_t i = 0; i < count; ++i) {
+    input[i] = 1.5f * std::sin(static_cast<float>(i + 5) * 0.011f);
+    gate[i] = 3.0f * std::cos(static_cast<float>(i + 7) * 0.023f);
+  }
+  for (int64_t i = 0; i < gammaCount; ++i)
+    gamma[i] = 0.5f + 0.001f * static_cast<float>(i % 613);
+  std::vector<double> expected(count);
+  for (int64_t start = 0; start < rows * K; start += width) {
+    double squares = 0.0;
+    for (int64_t i = start; i < start + width; ++i) {
+      double value = input[i];
+      if (gated)
+        value *= gate[i] / (1.0 + std::exp(-double(gate[i])));
+      expected[i] = value;
+      squares += value * value;
+    }
+    const double inverse = 1.0 / std::sqrt(squares / width + kEpsilon);
+    for (int64_t i = start; i < start + width; ++i)
+      expected[i] *= inverse * gamma[i % gammaCount];
+  }
+  DeviceBuffer dInput(count * 4), dGate(count * 4), dGamma(gammaCount * 4),
+      dQ8(blocks * sizeof(Q8_1Block));
+  if (!checkHip(hipMemcpy(dInput.get(), input.data(), count * 4,
+                          hipMemcpyHostToDevice), "input H2D") ||
+      !checkHip(hipMemcpy(dGate.get(), gate.data(), count * 4,
+                          hipMemcpyHostToDevice), "gate H2D") ||
+      !checkHip(hipMemcpy(dGamma.get(), gamma.data(), gammaCount * 4,
+                          hipMemcpyHostToDevice), "gamma H2D"))
+    return false;
+  if (hip_rms_norm_q8_1(stream, static_cast<const float *>(dInput.get()),
+                        gated ? static_cast<const float *>(dGate.get())
+                              : nullptr,
+                        static_cast<const float *>(dGamma.get()), gammaCount,
+                        dQ8.get(), rows, K, width, kEpsilon) != 0 ||
+      !checkHip(hipStreamSynchronize(stream), "group norm sync"))
+    return false;
+  std::vector<Q8_1Block> q8(static_cast<size_t>(blocks));
+  if (!checkHip(hipMemcpy(q8.data(), dQ8.get(), q8.size() * sizeof(Q8_1Block),
+                          hipMemcpyDeviceToHost), "q8 D2H"))
+    return false;
+  bool passed = true;
+  for (int64_t block = 0; block < blocks && passed; ++block) {
+    const float d = halfBitsToFloat(q8[block].d);
+    int sum = 0;
+    for (int lane = 0; lane < HIP_Q8_1_BLOCK_ELEMENTS; ++lane) {
+      const double value = expected[block * HIP_Q8_1_BLOCK_ELEMENTS + lane];
+      sum += q8[block].qs[lane];
+      // Half a step, and the step's own half-precision rounding.
+      if (std::fabs(d * q8[block].qs[lane] - value) > 0.51 * d + 1e-3 * std::fabs(value))
+        passed = false;
+    }
+    int16_t integerSum = 0;
+    std::memcpy(&integerSum, &q8[block].s, sizeof(integerSum));
+    const bool sumOk =
+        rows == 1 ? integerSum == sum
+                  : std::fabs(halfBitsToFloat(q8[block].s) - d * sum) <=
+                        1e-2 * std::max(1.0f, std::fabs(d * sum));
+    if (!sumOk)
+      passed = false;
+    if (!passed)
+      std::fprintf(stderr, "%s: block %lld differs\n", name,
+                   static_cast<long long>(block));
+  }
+  std::printf("%s rows=%lld K=%lld groups of %lld %s\n", name,
+              static_cast<long long>(rows), static_cast<long long>(K),
+              static_cast<long long>(width), passed ? "passed" : "FAILED");
+  return passed;
+}
+
 } // namespace
 
 int main() {
@@ -514,6 +594,16 @@ int main() {
       runSkipNormCase(stream, 40, kHiddenSize, "normalized-addend prefill");
   const bool skipNormWide =
       runSkipNormCase(stream, 3, 16896, "normalized-addend read-back");
+  // Mamba-2's gated norm of 512-value groups, a weight a group; a row's
+  // norm of 2688 values; groups of 1184 (37 blocks) read back.
+  const bool gatedGroups =
+      runGroupNormCase(stream, 1, 4096, 512, true, true, "gated groups");
+  const bool gatedPrefill =
+      runGroupNormCase(stream, 9, 4096, 512, true, true, "gated prefill");
+  const bool rowNorm =
+      runGroupNormCase(stream, 5, 2688, 2688, false, false, "row norm");
+  const bool readBackGroups =
+      runGroupNormCase(stream, 3, 2368, 1184, true, false, "read-back groups");
   const bool rejectsNull =
       hip_skip_rms_norm_q8_1(stream, nullptr, nullptr, nullptr, nullptr,
                                  nullptr, 1, kHiddenSize, kEpsilon,
@@ -538,7 +628,8 @@ int main() {
                  readBack512 && decode256 && prefill256 && decode3072 &&
                  prefill3072 && decode2688 && prefill2880 && skipNorm2880 &&
                  skipNormDecode && skipNormPrefill &&
-                 skipNormWide && rejectsNull && rejectsK && rejectsEpsilon &&
+                 skipNormWide && gatedGroups && gatedPrefill && rowNorm &&
+                 readBackGroups && rejectsNull && rejectsK && rejectsEpsilon &&
                  destroyed
              ? 0
              : 1;
