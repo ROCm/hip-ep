@@ -823,7 +823,7 @@ static FailureOr<RotationConstants> rotationConstants(ggml::RopeOp rotation) {
     const float high = std::min(static_cast<float>(dimensions - 1),
                                 std::ceil(correctionDimension(
                                     rotation.getBetaSlow().convertToFloat())));
-    for (int64_t pair = 0; pair < pairs; ++pair) {
+    for (int64_t pair : llvm::seq<int64_t>(pairs)) {
       const float y =
           (static_cast<float>(pair) - low) / std::max(0.001f, high - low);
       const float ramp = 1.0f - std::min(1.0f, std::max(0.0f, y));
