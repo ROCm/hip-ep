@@ -207,6 +207,11 @@
 // CHECK-NEXT:    llvm.call @hipdnn_ep_graph_host_free(%[[V130]]) : (!llvm.ptr) -> ()
 // CHECK-NEXT:    %[[V131:.*]] = llvm.mlir.constant(0 : i32) : i32
 // CHECK-NEXT:    %[[V132:.*]] = llvm.call @hipdnn_ep_get_pool_base(%[[ARG0]], %[[V131]], %[[V8]]) : (!llvm.ptr, i32, i64) -> !llvm.ptr<1>
+// CHECK-NEXT:    %[[POOL_NULL_0:.*]] = llvm.mlir.zero : !llvm.ptr<1>
+// CHECK-NEXT:    %[[POOL_FAILED_0:.*]] = llvm.icmp "eq" %[[V132]], %[[POOL_NULL_0]] : !llvm.ptr<1>
+// CHECK-NEXT:    %[[POOL_STATUS_0:.*]] = llvm.mlir.constant(-100 : i32) : i32
+// CHECK-NEXT:    llvm.cond_br %[[POOL_FAILED_0]], ^bb14(%[[POOL_STATUS_0]] : i32), ^bb1
+// CHECK-NEXT:    ^bb1:
 // CHECK-NEXT:    %[[V133:.*]] = llvm.mlir.constant(1 : i64) : i64
 // CHECK-NEXT:    %[[V134:.*]] = llvm.mlir.poison : !llvm.struct<(ptr<1>, ptr<1>, i64, array<1 x i64>, array<1 x i64>)>
 // CHECK-NEXT:    %[[V135:.*]] = llvm.insertvalue %[[V132]], %[[V134]][0] : !llvm.struct<(ptr<1>, ptr<1>, i64, array<1 x i64>, array<1 x i64>)>
@@ -284,8 +289,8 @@
 // CHECK-NEXT:    %[[V207:.*]] = llvm.call @wrap_hipblasLtMatmul(%[[ARG0]], %[[V200]], %[[V201]], %[[V202]], %[[V203]], %[[V195]], %[[V197]], %[[V196]], %[[V198]], %[[V204]], %[[V199]], %[[V205]], %[[V206]]) : (!llvm.ptr, i32, !llvm.ptr<1>, !llvm.ptr<1>, !llvm.ptr<1>, i64, i64, i64, i64, i64, i64, i64, i64) -> i32
 // CHECK-NEXT:    %[[ZERO_V207:.*]] = llvm.mlir.zero : i32
 // CHECK-NEXT:    %[[ERROR_V207:.*]] = llvm.icmp "ne" %[[V207]], %[[ZERO_V207]] : i32
-// CHECK-NEXT:    llvm.cond_br %[[ERROR_V207]], ^bb12(%[[V207]] : i32), ^bb1
-// CHECK-NEXT:    ^bb1:
+// CHECK-NEXT:    llvm.cond_br %[[ERROR_V207]], ^bb14(%[[V207]] : i32), ^bb2
+// CHECK-NEXT:    ^bb2:
 // CHECK-NEXT:    %[[V208:.*]] = llvm.mlir.constant(1 : i64) : i64
 // CHECK-NEXT:    %[[V209:.*]] = llvm.mlir.constant(2 : i64) : i64
 // CHECK-NEXT:    %[[V210:.*]] = llvm.mul %[[V208]], %[[V209]] : i64
@@ -298,8 +303,8 @@
 // CHECK-NEXT:    %[[V217:.*]] = llvm.call @wrap_cast(%[[ARG0]], %[[V213]], %[[V214]], %[[V212]], %[[V215]], %[[V216]]) : (!llvm.ptr, !llvm.ptr<1>, !llvm.ptr<1>, i64, i64, i64) -> i32
 // CHECK-NEXT:    %[[ZERO_V217:.*]] = llvm.mlir.zero : i32
 // CHECK-NEXT:    %[[ERROR_V217:.*]] = llvm.icmp "ne" %[[V217]], %[[ZERO_V217]] : i32
-// CHECK-NEXT:    llvm.cond_br %[[ERROR_V217]], ^bb12(%[[V217]] : i32), ^bb2
-// CHECK-NEXT:    ^bb2:
+// CHECK-NEXT:    llvm.cond_br %[[ERROR_V217]], ^bb14(%[[V217]] : i32), ^bb3
+// CHECK-NEXT:    ^bb3:
 // CHECK-NEXT:    %[[V218:.*]] = llvm.extractvalue %[[V194]][1] : !llvm.struct<(ptr, ptr, i64, array<1 x i64>, array<1 x i64>)>
 // CHECK-NEXT:    %[[V219:.*]] = llvm.getelementptr inbounds|nuw %[[V218]][%[[V43]]] : (!llvm.ptr, i64) -> !llvm.ptr, i64
 // CHECK-NEXT:    llvm.store %[[V10]], %[[V219]] : i64, !llvm.ptr
@@ -394,16 +399,16 @@
 // CHECK-NEXT:    %[[V301:.*]] = llvm.insertvalue %[[V300]], %[[V299]][2] : !llvm.struct<(ptr, ptr, i64, array<1 x i64>, array<1 x i64>)>
 // CHECK-NEXT:    %[[V302:.*]] = llvm.insertvalue %[[V282]], %[[V301]][3, 0] : !llvm.struct<(ptr, ptr, i64, array<1 x i64>, array<1 x i64>)>
 // CHECK-NEXT:    %[[V303:.*]] = llvm.insertvalue %[[V283]], %[[V302]][4, 0] : !llvm.struct<(ptr, ptr, i64, array<1 x i64>, array<1 x i64>)>
-// CHECK-NEXT:    llvm.br ^bb3(%[[V43]] : i64)
-// CHECK-NEXT:    ^bb3(%[[V304:.*]]: i64):
+// CHECK-NEXT:    llvm.br ^bb4(%[[V43]] : i64)
+// CHECK-NEXT:    ^bb4(%[[V304:.*]]: i64):
 // CHECK-NEXT:    %[[V305:.*]] = llvm.icmp "slt" %[[V304]], %[[V44]] : i64
-// CHECK-NEXT:    llvm.cond_br %[[V305]], ^bb4, ^bb9
-// CHECK-NEXT:    ^bb4:
-// CHECK-NEXT:    %[[V306:.*]] = llvm.icmp "ult" %[[V304]], %[[V43]] : i64
-// CHECK-NEXT:    llvm.cond_br %[[V306]], ^bb5, ^bb6
+// CHECK-NEXT:    llvm.cond_br %[[V305]], ^bb5, ^bb10
 // CHECK-NEXT:    ^bb5:
-// CHECK-NEXT:    llvm.br ^bb7(%[[V42]] : i64)
+// CHECK-NEXT:    %[[V306:.*]] = llvm.icmp "ult" %[[V304]], %[[V43]] : i64
+// CHECK-NEXT:    llvm.cond_br %[[V306]], ^bb6, ^bb7
 // CHECK-NEXT:    ^bb6:
+// CHECK-NEXT:    llvm.br ^bb8(%[[V42]] : i64)
+// CHECK-NEXT:    ^bb7:
 // CHECK-NEXT:    %[[V307:.*]] = llvm.extractvalue %[[V245]][1] : !llvm.struct<(ptr, ptr, i64, array<1 x i64>, array<1 x i64>)>
 // CHECK-NEXT:    %[[V308:.*]] = llvm.getelementptr inbounds|nuw %[[V307]][%[[V304]]] : (!llvm.ptr, i64) -> !llvm.ptr, i64
 // CHECK-NEXT:    %[[V309:.*]] = llvm.load %[[V308]] : !llvm.ptr -> i64
@@ -412,16 +417,16 @@
 // CHECK-NEXT:    %[[V312:.*]] = llvm.load %[[V311]] : !llvm.ptr -> i64
 // CHECK-NEXT:    %[[V313:.*]] = llvm.icmp "eq" %[[V312]], %[[V42]] : i64
 // CHECK-NEXT:    %[[V314:.*]] = llvm.select %[[V313]], %[[V309]], %[[V312]] : i1, i64
-// CHECK-NEXT:    llvm.br ^bb7(%[[V314]] : i64)
-// CHECK-NEXT:    ^bb7(%[[V315:.*]]: i64):
-// CHECK-NEXT:    llvm.br ^bb8
-// CHECK-NEXT:    ^bb8:
+// CHECK-NEXT:    llvm.br ^bb8(%[[V314]] : i64)
+// CHECK-NEXT:    ^bb8(%[[V315:.*]]: i64):
+// CHECK-NEXT:    llvm.br ^bb9
+// CHECK-NEXT:    ^bb9:
 // CHECK-NEXT:    %[[V316:.*]] = llvm.extractvalue %[[V303]][1] : !llvm.struct<(ptr, ptr, i64, array<1 x i64>, array<1 x i64>)>
 // CHECK-NEXT:    %[[V317:.*]] = llvm.getelementptr inbounds|nuw %[[V316]][%[[V304]]] : (!llvm.ptr, i64) -> !llvm.ptr, i64
 // CHECK-NEXT:    llvm.store %[[V315]], %[[V317]] : i64, !llvm.ptr
 // CHECK-NEXT:    %[[V318:.*]] = llvm.add %[[V304]], %[[V42]] : i64
-// CHECK-NEXT:    llvm.br ^bb3(%[[V318]] : i64)
-// CHECK-NEXT:    ^bb9:
+// CHECK-NEXT:    llvm.br ^bb4(%[[V318]] : i64)
+// CHECK-NEXT:    ^bb10:
 // CHECK-NEXT:    %[[V319:.*]] = llvm.extractvalue %[[V277]][0] : !llvm.struct<(ptr, ptr, i64, array<1 x i64>, array<1 x i64>)>
 // CHECK-NEXT:    llvm.call @hipdnn_ep_graph_host_free(%[[V319]]) : (!llvm.ptr) -> ()
 // CHECK-NEXT:    %[[V320:.*]] = llvm.extractvalue %[[V245]][0] : !llvm.struct<(ptr, ptr, i64, array<1 x i64>, array<1 x i64>)>
@@ -497,6 +502,11 @@
 // CHECK-NEXT:    llvm.call @hipdnn_ep_graph_host_free(%[[V385]]) : (!llvm.ptr) -> ()
 // CHECK-NEXT:    %[[V386:.*]] = llvm.mlir.constant(1 : i32) : i32
 // CHECK-NEXT:    %[[V387:.*]] = llvm.call @hipdnn_ep_get_pool_base(%[[ARG0]], %[[V386]], %[[V9]]) : (!llvm.ptr, i32, i64) -> !llvm.ptr<1>
+// CHECK-NEXT:    %[[POOL_NULL_1:.*]] = llvm.mlir.zero : !llvm.ptr<1>
+// CHECK-NEXT:    %[[POOL_FAILED_1:.*]] = llvm.icmp "eq" %[[V387]], %[[POOL_NULL_1]] : !llvm.ptr<1>
+// CHECK-NEXT:    %[[POOL_STATUS_1:.*]] = llvm.mlir.constant(-100 : i32) : i32
+// CHECK-NEXT:    llvm.cond_br %[[POOL_FAILED_1]], ^bb14(%[[POOL_STATUS_1]] : i32), ^bb11
+// CHECK-NEXT:    ^bb11:
 // CHECK-NEXT:    %[[V388:.*]] = llvm.mlir.constant(1 : i64) : i64
 // CHECK-NEXT:    %[[V389:.*]] = llvm.mlir.poison : !llvm.struct<(ptr<1>, ptr<1>, i64, array<1 x i64>, array<1 x i64>)>
 // CHECK-NEXT:    %[[V390:.*]] = llvm.insertvalue %[[V387]], %[[V389]][0] : !llvm.struct<(ptr<1>, ptr<1>, i64, array<1 x i64>, array<1 x i64>)>
@@ -576,8 +586,8 @@
 // CHECK-NEXT:    %[[V458:.*]] = llvm.call @wrap_expand(%[[ARG0]], %[[V453]], %[[V438]], %[[V454]], %[[V439]], %[[V455]], %[[V446]], %[[V456]], %[[V457]]) : (!llvm.ptr, !llvm.ptr<1>, !llvm.ptr, !llvm.ptr<1>, !llvm.ptr, i64, !llvm.ptr, i64, i64) -> i32
 // CHECK-NEXT:    %[[ZERO_V458:.*]] = llvm.mlir.zero : i32
 // CHECK-NEXT:    %[[ERROR_V458:.*]] = llvm.icmp "ne" %[[V458]], %[[ZERO_V458]] : i32
-// CHECK-NEXT:    llvm.cond_br %[[ERROR_V458]], ^bb12(%[[V458]] : i32), ^bb10
-// CHECK-NEXT:    ^bb10:
+// CHECK-NEXT:    llvm.cond_br %[[ERROR_V458]], ^bb14(%[[V458]] : i32), ^bb12
+// CHECK-NEXT:    ^bb12:
 // CHECK-NEXT:    %[[V459:.*]] = llvm.extractvalue %[[V194]][0] : !llvm.struct<(ptr, ptr, i64, array<1 x i64>, array<1 x i64>)>
 // CHECK-NEXT:    llvm.call @hipdnn_ep_graph_host_free(%[[V459]]) : (!llvm.ptr) -> ()
 // CHECK-NEXT:    %[[V460:.*]] = llvm.extractvalue %[[V411]][3, 0] : !llvm.struct<(ptr<1>, ptr<1>, i64, array<2 x i64>, array<2 x i64>)>
@@ -595,15 +605,15 @@
 // CHECK-NEXT:    %[[V472:.*]] = llvm.call @wrap_hipblasLtMatmul(%[[ARG0]], %[[V465]], %[[V466]], %[[V467]], %[[V468]], %[[V460]], %[[V462]], %[[V461]], %[[V463]], %[[V469]], %[[V464]], %[[V470]], %[[V471]]) : (!llvm.ptr, i32, !llvm.ptr<1>, !llvm.ptr<1>, !llvm.ptr<1>, i64, i64, i64, i64, i64, i64, i64, i64) -> i32
 // CHECK-NEXT:    %[[ZERO_V472:.*]] = llvm.mlir.zero : i32
 // CHECK-NEXT:    %[[ERROR_V472:.*]] = llvm.icmp "ne" %[[V472]], %[[ZERO_V472]] : i32
-// CHECK-NEXT:    llvm.cond_br %[[ERROR_V472]], ^bb12(%[[V472]] : i32), ^bb11
-// CHECK-NEXT:    ^bb11:
+// CHECK-NEXT:    llvm.cond_br %[[ERROR_V472]], ^bb14(%[[V472]] : i32), ^bb13
+// CHECK-NEXT:    ^bb13:
 // CHECK-NEXT:    %[[V473:.*]] = llvm.extractvalue %[[V303]][0] : !llvm.struct<(ptr, ptr, i64, array<1 x i64>, array<1 x i64>)>
 // CHECK-NEXT:    llvm.call @hipdnn_ep_graph_host_free(%[[V473]]) : (!llvm.ptr) -> ()
 // CHECK-NEXT:    %[[V474:.*]] = llvm.extractvalue %[[V371]][0] : !llvm.struct<(ptr, ptr, i64, array<1 x i64>, array<1 x i64>)>
 // CHECK-NEXT:    llvm.call @hipdnn_ep_graph_host_free(%[[V474]]) : (!llvm.ptr) -> ()
 // CHECK-NEXT:    %[[SUCCESS_RC:.*]] = llvm.mlir.zero : i32
 // CHECK-NEXT:    llvm.return %[[SUCCESS_RC]] : i32
-// CHECK-NEXT:    ^bb12(%[[GRAPH_RC:.*]]: i32):
+// CHECK-NEXT:    ^bb14(%[[GRAPH_RC:.*]]: i32):
 // CHECK-NEXT:    llvm.call @hipdnn_ep_graph_host_cleanup(%[[ARG0]], %[[HOST_HEAD]])
 // CHECK-NEXT:    llvm.return %[[GRAPH_RC]] : i32
 // CHECK-NEXT:  }
