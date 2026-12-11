@@ -1,10 +1,10 @@
 // Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
 // Licensed under the MIT License.
 
-// hip-rocmlir-pre-fusion turns a hip.gather of one constant index on
-// float data into a size-1 tensor.extract_slice, plus a tensor.collapse_shape
-// for a scalar index, when its one reader will likely run in a rocMLIR
-// kernel. The FUSE run checks that the rocMLIR fusion then absorbs the slice.
+// hip-rocmlir-pre-fusion turns a hip.gather of one constant index, or of
+// constant consecutive indices, on float data into a tensor.extract_slice,
+// plus a tensor.collapse_shape for a scalar index, when its one reader will
+// likely run in a rocMLIR kernel. The FUSE run checks that the rocMLIR fusion then absorbs the slice.
 
 // RUN: hip-mlir-opt --split-input-file --hip-fuse-rocmlir-elementwise \
 // RUN:   --hip-rocmlir-pre-fusion %s | FileCheck %s
@@ -272,7 +272,89 @@ func.func @main_graph(%ctx: !hip.context, %x: tensor<3x16x32xf16>,
 
 // -----
 
-// Several indices stay a gather.
+// Consecutive indices read a slice of that many positions, which the matmul
+// kernel takes. A negative index counts from the end of the axis.
+
+// CHECK-LABEL: func.func @main_graph
+// CHECK-SAME: (%{{.*}}: !hip.context, %[[X:.*]]: tensor<5x16x32xf16>, %[[W:.*]]: tensor<32x8xf16>)
+// CHECK-NEXT: %[[S:.*]] = tensor.extract_slice %[[X]][2, 0, 0] [3, 16, 32] [1, 1, 1] : tensor<5x16x32xf16> to tensor<3x16x32xf16>
+// CHECK-NEXT: %[[E:.*]] = tensor.empty() : tensor<3x16x8xf16>
+// CHECK-NEXT: %[[Y:.*]] = hip.matmul(%{{.*}}) ins(%[[S]], %[[W]] : tensor<3x16x32xf16>, tensor<32x8xf16>) outs(%[[E]] : tensor<3x16x8xf16>) : tensor<3x16x8xf16>
+// CHECK-NEXT: return %[[Y]] : tensor<3x16x8xf16>
+
+// FUSE-LABEL: func.func @mlir_extract_slice_matmul_0
+// FUSE: tensor.extract_slice
+// FUSE-LABEL: func.func @main_graph
+// FUSE-NOT: hip.gather
+// FUSE-NOT: tensor.extract_slice
+// FUSE: hip.rocmlir({{.*}}) @mlir_extract_slice_matmul_0
+
+func.func @main_graph(%ctx: !hip.context, %x: tensor<5x16x32xf16>,
+                      %w: tensor<32x8xf16>) -> tensor<3x16x8xf16> {
+  %i = hip.constant {value = dense<[2, 3, -1]> : tensor<3xi64>} : tensor<3xi64>
+  %e = tensor.empty() : tensor<3x16x32xf16>
+  %g = hip.gather(%ctx) ins(%x, %i : tensor<5x16x32xf16>, tensor<3xi64>)
+      outs(%e : tensor<3x16x32xf16>) {axis = 0 : i64} : tensor<3x16x32xf16>
+  %me = tensor.empty() : tensor<3x16x8xf16>
+  %y = hip.matmul(%ctx) ins(%g, %w : tensor<3x16x32xf16>, tensor<32x8xf16>)
+      outs(%me : tensor<3x16x8xf16>) : tensor<3x16x8xf16>
+  return %y : tensor<3x16x8xf16>
+}
+
+// -----
+
+// Consecutive indices on the innermost axis, read by a standalone
+// elementwise kernel.
+
+// CHECK-LABEL: func.func @main_graph
+// CHECK-SAME: (%{{.*}}: !hip.context, %[[X:.*]]: tensor<64x32x6xf32>, %[[B:.*]]: tensor<64x32x2xf32>)
+// CHECK-NEXT: %[[S:.*]] = tensor.extract_slice %[[X]][0, 0, 4] [64, 32, 2] [1, 1, 1] : tensor<64x32x6xf32> to tensor<64x32x2xf32>
+// CHECK-NEXT: hip.rocmlir_elementwise(%{{.*}}) ins(%[[S]], %[[B]] :
+
+// FUSE-LABEL: func.func @mlir_extract_slice_add_neg_0
+// FUSE: tensor.extract_slice
+// FUSE-LABEL: func.func @main_graph
+// FUSE-NOT: hip.gather
+// FUSE: hip.rocmlir({{.*}}) @mlir_extract_slice_add_neg_0
+
+func.func @main_graph(%ctx: !hip.context, %x: tensor<64x32x6xf32>,
+                      %b: tensor<64x32x2xf32>) -> tensor<64x32x2xf32> {
+  %i = hip.constant {value = dense<[4, 5]> : tensor<2xi64>} : tensor<2xi64>
+  %e = tensor.empty() : tensor<64x32x2xf32>
+  %g = hip.gather(%ctx) ins(%x, %i : tensor<64x32x6xf32>, tensor<2xi64>)
+      outs(%e : tensor<64x32x2xf32>) {axis = 2 : i64} : tensor<64x32x2xf32>
+  %ae = tensor.empty() : tensor<64x32x2xf32>
+  %a = hip.add(%ctx) ins(%g, %b : tensor<64x32x2xf32>, tensor<64x32x2xf32>)
+      outs(%ae : tensor<64x32x2xf32>) -> tensor<64x32x2xf32>
+  %ne = tensor.empty() : tensor<64x32x2xf32>
+  %n = hip.neg(%ctx) ins(%a : tensor<64x32x2xf32>)
+      outs(%ne : tensor<64x32x2xf32>) : tensor<64x32x2xf32>
+  return %n : tensor<64x32x2xf32>
+}
+
+// -----
+
+// Descending indices stay a gather: the slice would have to be reversed.
+
+// CHECK-LABEL: func.func @main_graph
+// CHECK-NOT: tensor.extract_slice
+// CHECK: hip.gather
+
+func.func @main_graph(%ctx: !hip.context, %x: tensor<3x16x32xf16>,
+                      %w: tensor<32x8xf16>) -> tensor<2x16x8xf16> {
+  %i = hip.constant {value = dense<[1, 0]> : tensor<2xi64>} : tensor<2xi64>
+  %e = tensor.empty() : tensor<2x16x32xf16>
+  %g = hip.gather(%ctx) ins(%x, %i : tensor<3x16x32xf16>, tensor<2xi64>)
+      outs(%e : tensor<2x16x32xf16>) {axis = 0 : i64} : tensor<2x16x32xf16>
+  %me = tensor.empty() : tensor<2x16x8xf16>
+  %y = hip.matmul(%ctx) ins(%g, %w : tensor<2x16x32xf16>, tensor<32x8xf16>)
+      outs(%me : tensor<2x16x8xf16>) : tensor<2x16x8xf16>
+  return %y : tensor<2x16x8xf16>
+}
+
+// -----
+
+// Indices with a gap stay a gather: a kernel takes unstrided slices only.
 
 // CHECK-LABEL: func.func @main_graph
 // CHECK-NOT: tensor.extract_slice

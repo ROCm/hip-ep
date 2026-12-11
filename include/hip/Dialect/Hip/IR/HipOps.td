@@ -2384,6 +2384,10 @@ def Hip_MulOp : Hip_DpsOp_Broadcast<"mul", /*operandGetters=*/["Lhs", "Rhs"],
   // result_tensors inherited from Hip_DpsOp
   let hasCustomAssemblyFormat = 1;
   let hasVerifier = 1;
+
+  // Recognizes ReduceSum(x) * (1 / N) as hip.reduce_mean. See
+  // lib/Dialect/Hip/IR/HipMulCanonicalize.cpp.
+  let hasCanonicalizer = 1;
 }
 
 def Hip_AddOp : Hip_DpsOp_Broadcast<"add", /*operandGetters=*/["Lhs", "Rhs"],
@@ -2424,6 +2428,7 @@ def Hip_AddOp : Hip_DpsOp_Broadcast<"add", /*operandGetters=*/["Lhs", "Rhs"],
   // result_tensors inherited from Hip_DpsOp
   let hasCustomAssemblyFormat = 1;
   let hasVerifier = 1;
+  let hasCanonicalizer = 1;
 }
 
 def Hip_MinOp : Hip_DpsOp_Broadcast<"min", /*operandGetters=*/["Lhs", "Rhs"],
@@ -2666,6 +2671,10 @@ def Hip_GatherOp : Hip_DpsOp_WithInfer<"gather"> {
     `outs` `(` $output `:` type($output) `)`
     attr-dict (`:` type($result_tensors)^)?
   }];
+
+  // Gathers the rows of a hip.layer_norm before normalizing them. See
+  // lib/Dialect/Hip/IR/HipGatherCanonicalize.cpp.
+  let hasCanonicalizer = 1;
 }
 
 def Hip_OneHotOp : Hip_DpsOp_WithInfer<"one_hot"> {
@@ -2795,6 +2804,10 @@ def Hip_GatherElementsOp : Hip_DpsOp_WithInfer<"gather_elements"> {
     `outs` `(` $output `:` type($output) `)`
     attr-dict (`:` type($result_tensors)^)?
   }];
+
+  // Turns a GatherElements with one index vector broadcast over the other
+  // axes into a hip.gather. See lib/Dialect/Hip/IR/HipGatherElementsCanonicalize.cpp.
+  let hasCanonicalizer = 1;
 }
 
 def Hip_TopKOp : Hip_DpsOp<"top_k"> {
@@ -3169,6 +3182,10 @@ def Hip_PReluOp : Hip_DpsOp_Broadcast<"prelu",
     `outs` `(` $output `:` type($output) `)`
     attr-dict (`:` type($result_tensors)^)?
   }];
+
+  // Turns a PRelu whose constant slope is one value into a LeakyRelu. See
+  // lib/Dialect/Hip/IR/HipPReluCanonicalize.cpp.
+  let hasCanonicalizer = 1;
 }
 
 def Hip_LeakyReluOp : Hip_DpsOp_AutoReify<"leaky_relu"> {
@@ -3528,6 +3545,10 @@ def Hip_SqrtOp : Hip_DpsOp_AutoReifyInfer<"sqrt", "Y"> {
     `outs` `(` $y `:` type($y) `)`
     attr-dict (`:` type($result_tensors)^)?
   }];
+
+  // Recognizes Sqrt(ReduceSum(x * x)) as hip.reduce_l2. See
+  // lib/Dialect/Hip/IR/HipSqrtCanonicalize.cpp.
+  let hasCanonicalizer = 1;
 }
 
 def Hip_PowOp : Hip_DpsOp_AutoReify<"pow"> {
@@ -4205,8 +4226,9 @@ def Hip_CastOp : Hip_DpsOp_AutoReifyInfer<"cast"> {
     attr-dict (`:` type($result_tensors)^)?
   }];
 
-  // Folds a widening and narrowing cast pair around ops that only move
-  // elements. See lib/Dialect/Hip/IR/HipCastCanonicalize.cpp.
+  // Forwards the input of a cast to its own type, and folds a widening and
+  // narrowing cast pair around ops that only move elements. See
+  // lib/Dialect/Hip/IR/HipCastCanonicalize.cpp.
   let hasCanonicalizer = 1;
 }
 
@@ -4248,6 +4270,10 @@ def Hip_ReduceSumOp : Hip_DpsOp_Reduction<"reduce_sum"> {
     `outs` `(` $output `:` type($output) `)`
     attr-dict (`:` type($result_tensors)^)?
   }];
+
+  // Forwards the input when every reduced axis has extent 1. See
+  // lib/Dialect/Hip/IR/HipReduceCanonicalize.cpp.
+  let hasCanonicalizer = 1;
 }
 
 def Hip_ReduceMeanOp : Hip_DpsOp_Reduction<"reduce_mean"> {
@@ -4296,6 +4322,10 @@ def Hip_ReduceMeanOp : Hip_DpsOp_Reduction<"reduce_mean"> {
     `outs` `(` $output `:` type($output) `)`
     attr-dict (`:` type($result_tensors)^)?
   }];
+
+  // Forwards the input when every reduced axis has extent 1. See
+  // lib/Dialect/Hip/IR/HipReduceCanonicalize.cpp.
+  let hasCanonicalizer = 1;
 }
 
 def Hip_ReduceL2Op : Hip_DpsOp_Reduction<"reduce_l2"> {
@@ -4380,6 +4410,10 @@ def Hip_ReduceMaxOp : Hip_DpsOp_Reduction<"reduce_max"> {
     `outs` `(` $output `:` type($output) `)`
     attr-dict (`:` type($result_tensors)^)?
   }];
+
+  // Forwards the input when every reduced axis has extent 1. See
+  // lib/Dialect/Hip/IR/HipReduceCanonicalize.cpp.
+  let hasCanonicalizer = 1;
 }
 
 def Hip_ReduceMinOp : Hip_DpsOp_Reduction<"reduce_min"> {
@@ -4420,6 +4454,10 @@ def Hip_ReduceMinOp : Hip_DpsOp_Reduction<"reduce_min"> {
     `outs` `(` $output `:` type($output) `)`
     attr-dict (`:` type($result_tensors)^)?
   }];
+
+  // Forwards the input when every reduced axis has extent 1. See
+  // lib/Dialect/Hip/IR/HipReduceCanonicalize.cpp.
+  let hasCanonicalizer = 1;
 }
 
 // ===== Causal Conv with State ================================================
@@ -5731,6 +5769,10 @@ def Hip_PadOp : Hip_DpsOp_WithInfer<"pad", "Output", [AttrSizedOperandSegments]>
     `outs` `(` $output `:` type($output) `)`
     attr-dict (`:` type($result_tensors)^)?
   }];
+
+  // Forwards the input of a Pad that pads nothing. See
+  // lib/Dialect/Hip/IR/HipPadCanonicalize.cpp.
+  let hasCanonicalizer = 1;
 }
 
 def Hip_TileOp : Hip_DpsOp_WithInfer<"tile"> {
@@ -5763,6 +5805,10 @@ def Hip_TileOp : Hip_DpsOp_WithInfer<"tile"> {
     `outs` `(` $output `:` type($output) `)`
     attr-dict (`:` type($result_tensors)^)?
   }];
+
+  // Forwards the input of a Tile that repeats nothing. See
+  // lib/Dialect/Hip/IR/HipTileExpandCanonicalize.cpp.
+  let hasCanonicalizer = 1;
 }
 
 def Hip_ExpandOp : Hip_DpsOp_WithInfer<"expand"> {
@@ -5796,6 +5842,10 @@ def Hip_ExpandOp : Hip_DpsOp_WithInfer<"expand"> {
     `outs` `(` $output `:` type($output) `)`
     attr-dict (`:` type($result_tensors)^)?
   }];
+
+  // Forwards the input of an Expand that broadcasts nothing. See
+  // lib/Dialect/Hip/IR/HipTileExpandCanonicalize.cpp.
+  let hasCanonicalizer = 1;
 }
 
 def Hip_GlobalPoolOp : Hip_DpsOp_AutoReify<"global_pool"> {
@@ -5882,6 +5932,10 @@ def Hip_ReduceProdOp : Hip_DpsOp_Reduction<"reduce_prod"> {
     `outs` `(` $output `:` type($output) `)`
     attr-dict (`:` type($result_tensors)^)?
   }];
+
+  // Forwards the input when every reduced axis has extent 1. See
+  // lib/Dialect/Hip/IR/HipReduceCanonicalize.cpp.
+  let hasCanonicalizer = 1;
 }
 
 def Hip_LessOp : Hip_DpsOp_Broadcast<"less", /*operandGetters=*/["Lhs", "Rhs"]> {
@@ -6366,7 +6420,11 @@ def Hip_PoolOp : Hip_DpsOp_AutoReify<"pool"> {
     of the H * W input elements, as ONNX Runtime and PyTorch define such a
     pool. That includes a kernel larger than the input, which only
     `ceil_mode` allows: the window positions past the input are not pad
-    cells, so neither divisor counts them.
+    cells, so neither divisor counts them. It also merges a MAX pool of a
+    MAX pool whose result has no other reader into one MAX pool when the
+    windows compose on every spatial axis (no padding and an inner stride
+    no larger than its kernel, or stride 1 in both) and the merged window
+    reads no more input than the two pools.
 
     Only MAX may produce a second output `Indices` of element type i64
     holding the flattened input index of each selected element (per the ONNX
@@ -6500,6 +6558,10 @@ def Hip_ResizeOp : Hip_DpsOp_AutoReify<"resize",
     attr-dict (`:` type($result_tensors)^)?
   }];
   let hasVerifier = 1;
+
+  // Forwards the input of a Resize to the input's own extents. See
+  // lib/Dialect/Hip/IR/HipResizeCanonicalize.cpp.
+  let hasCanonicalizer = 1;
 }
 
 def Hip_GridSampleOp : Hip_DpsOp_AutoReifyInfer<"grid_sample"> {

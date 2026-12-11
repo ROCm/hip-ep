@@ -153,9 +153,10 @@ inside a module from one that stays a HIP op, and it applies its patterns to
 the top-level block only, without folding.
 
 A `hip.gather` of one constant in-range index on static floating-point data
-reads a size-1 slice of the gathered axis. The pattern replaces it with a
-`tensor.extract_slice`, plus a `tensor.collapse_shape` that drops the axis for
-a scalar index, which a kernel absorbs as a view. A slice that stays in the
+reads a size-1 slice of the gathered axis, and one of a 1-D constant of N
+consecutive in-range indices reads a slice of N positions. The pattern
+replaces it with a `tensor.extract_slice`, plus a `tensor.collapse_shape` that
+drops the axis for a scalar index, which a kernel absorbs as a view. A slice that stays in the
 graph becomes a copy for each HIP reader instead, which costs more than the
 gather once there are two, so the pattern rewrites a gather only when its one
 reader will likely run in a rocMLIR kernel:
@@ -176,8 +177,9 @@ Two readers inside a module that the anchor pass then inlines would each copy
 the slice. A gather with an identical sibling is skipped, because a later CSE would merge
 the two slices into one value with two readers. When the anchor pass still
 declines the reader, the slice costs one copy for its one reader, about what
-the gather cost. Integer data, a runtime index and an out-of-range index keep
-the gather.
+the gather cost. Integer data, a runtime index, an out-of-range index and
+indices that are not consecutive keep the gather: a kernel takes unstrided
+slices only.
 
 ## hip-fuse-rocmlir-anchor
 
@@ -272,13 +274,16 @@ take its argument slot, so the kernel signature keeps the operand order of the
 anchor. View absorption uses the legality of HIP-to-TOSA
 (`HipToTosaLegality.h`), so an absorbed view always lowers.
 
-A static integer nearest upsample whose only user is a `hip.conv` input is
+A static integer nearest upsample whose only user is a `hip.conv` input, or
+an op of the kernel's epilogue (the upsampled operand of the Add that joins a
+lateral convolution and the coarser level in a feature pyramid, say), is
 absorbed the same way when it is a repeated read: nearest mode, asymmetric
 coordinates, floor rounding (or `round_prefer_floor` with every ratio at most
 2), static rank 4 or 5, growth only on spatial axes, and an exact integer
 `scales` attribute when one is present. The kernel argument becomes the
 smaller input, and the outline rebuilds `tensor.expand_shape`, `hip.expand`,
-and `tensor.collapse_shape` so rocMLIR folds the repeat into the convolution.
+and `tensor.collapse_shape` so rocMLIR folds the repeat into the convolution's
+input or epilogue read.
 The `hip.resize` and a `tensor.empty` destination are then erased. Any other
 resize stays a HIP kernel.
 
