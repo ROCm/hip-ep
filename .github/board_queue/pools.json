@@ -1,0 +1,7 @@
+{
+  "pools": {
+    "StrixHalo": ["StrixHalo", "StrixHalo-MQ"],
+    "Strix": ["Strix"],
+    "GptHalo": ["GptHalo"]
+  }
+}

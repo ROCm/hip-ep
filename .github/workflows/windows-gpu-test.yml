@@ -18,11 +18,16 @@ name: Windows GPU Test
 # A skipped caller never reports these inner names, so a documentation diff
 # has to record success here.
 #
-# Merge-queue runs use the StrixHalo-MQ runner label instead of StrixHalo.
-# GitHub has no job priority for self-hosted runners, so without a reserved
-# runner a merge-queue job waits behind every queued pull-request job and can
-# hit the merge queue's check timeout before it starts. A StrixHalo-MQ runner
-# must have the same models staged as the StrixHalo runners.
+# With the repository variable BOARD_QUEUE_ENABLED set to true, every board
+# job runs on a request label hipboard-<pool>-<run_id>-<run_attempt>-<job>, and
+# the Board Queue workflow gives it a runner of the pool in queue order:
+# merge-queue runs first, by queue position. See docs/ci-board-queue.md.
+# Otherwise merge-queue runs use the StrixHalo-MQ runner label instead of
+# StrixHalo: GitHub has no job priority for self-hosted runners, so without a
+# reserved runner a merge-queue job waits behind every queued pull-request job
+# and can hit the merge queue's check timeout before it starts. A
+# StrixHalo-MQ runner must have the same models staged as the StrixHalo
+# runners.
 on:
   workflow_call:
     inputs:
@@ -39,7 +44,7 @@ permissions:
 
 jobs:
   test:
-    runs-on: ${{ inputs.docs_only && 'ubuntu-latest' || (github.event_name == 'merge_group' && 'StrixHalo-MQ' || 'StrixHalo') }}
+    runs-on: ${{ inputs.docs_only && 'ubuntu-latest' || (vars.BOARD_QUEUE_ENABLED == 'true' && format('hipboard-StrixHalo-{0}-{1}-gpu_test', github.run_id, github.run_attempt) || (github.event_name == 'merge_group' && 'StrixHalo-MQ' || 'StrixHalo')) }}
     # Queue newer runs of the same ref behind an in-progress GPU run instead
     # of cancelling it from here. A superseded pull-request run is cancelled
     # as a whole by the Windows Build workflow's concurrency group.
@@ -812,7 +817,7 @@ jobs:
   # each model in its VLM_MODELS without a directory as missing.
   vlm_benchmark:
     if: ${{ !inputs.docs_only }}
-    runs-on: ${{ github.event_name == 'merge_group' && 'StrixHalo-MQ' || 'StrixHalo' }}
+    runs-on: ${{ vars.BOARD_QUEUE_ENABLED == 'true' && format('hipboard-StrixHalo-{0}-{1}-vlm_benchmark', github.run_id, github.run_attempt) || (github.event_name == 'merge_group' && 'StrixHalo-MQ' || 'StrixHalo') }}
     concurrency:
       group: gpu-test-vlm-${{ github.ref }}
       cancel-in-progress: false
@@ -1324,7 +1329,7 @@ jobs:
             models: >-
               Qwen3.8-Flash-Next
               Qwen3.8-27B-fp16-ve-fp16-int4-k_quant-gs128-text-dml-onnx
-    runs-on: ${{ github.event_name == 'merge_group' && matrix.merge_queue_runner || matrix.runner }}
+    runs-on: ${{ vars.BOARD_QUEUE_ENABLED == 'true' && format('hipboard-{0}-{1}-{2}-genai_accuracy', matrix.runner, github.run_id, github.run_attempt) || (github.event_name == 'merge_group' && matrix.merge_queue_runner || matrix.runner) }}
     # Queue newer runs of the same ref on the same runner behind an
     # in-progress accuracy run. A superseded pull-request run is cancelled as
     # a whole by the Windows Build workflow's concurrency group; an
