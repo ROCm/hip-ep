@@ -3940,6 +3940,15 @@
     },
     {
       "perf_config": "gemm:mPerBlock=16,nPerBlock=32,kPerBlock=8,kpack=1,numCTAs=1,numWaves=2,matrixInstrNonkdim=0,splitKFactor=1,numStages=2,wavesPerEU=0,gridGroupSize=0,useAsyncCopy=-1,useBlockPingpong=-1,useInThreadTranspose=-1,useBufferOps=-1,useBufferAtomics=-1,useReductionLayout=-1,useOptimizeEpilogue=-1,useBf16x3ForF32=-1"
+    },
+    {
+      "perf_config": "gemm:mPerBlock=1,nPerBlock=8,kPerBlock=128,numWaves=2,numStages=3"
+    },
+    {
+      "perf_config": "gemm:mPerBlock=1,nPerBlock=16,kPerBlock=128,numWaves=2,numStages=3"
+    },
+    {
+      "perf_config": "gemm:mPerBlock=1,nPerBlock=8,kPerBlock=256,numWaves=2,numStages=2"
     }
   ],
   "points": [
@@ -3994,7 +4003,7 @@
     },
     {
       "problem": "gfx1151\t20\t1\t-t f32 -out_datatype f32 -transA false -transB false -transO false -g 1 -m 1 -n 10 -k 256 -outputFusions=addf -supportsSplitK true",
-      "config": 7,
+      "config": 1311,
       "m": 1,
       "n": 10,
       "k": 256
@@ -7039,21 +7048,21 @@
     },
     {
       "problem": "gfx1151\t20\t1\t-t f32 -out_datatype f32 -transA false -transB true -transO false -g 1 -m 1 -n 256 -k 256 -outputFusions=addf,maximumf -supportsSplitK false",
-      "config": 256,
+      "config": 1312,
       "m": 1,
       "n": 256,
       "k": 256
     },
     {
       "problem": "gfx1151\t20\t1\t-t f32 -out_datatype f32 -transA false -transB true -transO false -g 1 -m 1 -n 32 -k 256 -outputFusions=addf -supportsSplitK true",
-      "config": 257,
+      "config": 1311,
       "m": 1,
       "n": 32,
       "k": 256
     },
     {
       "problem": "gfx1151\t20\t1\t-t f32 -out_datatype f32 -transA false -transB true -transO false -g 1 -m 1 -n 4 -k 256 -outputFusions=addf -supportsSplitK true",
-      "config": 258,
+      "config": 1311,
       "m": 1,
       "n": 4,
       "k": 256
@@ -8138,7 +8147,7 @@
     },
     {
       "problem": "gfx1151\t20\t1\t-t f32 -out_datatype f32 -transA false -transB true -transO false -g 1 -m 1 -n 1000 -k 1024 -outputFusions=addf -supportsSplitK true",
-      "config": 298,
+      "config": 1312,
       "m": 1,
       "n": 1000,
       "k": 1024
@@ -32246,7 +32255,7 @@
     },
     {
       "problem": "gfx1151\t20\t1\t-t f32 -out_datatype f32 -transA false -transB false -transO false -g 1 -m 1 -n 128 -k 512 -outputFusions=addf,mulf,maxnumf -supportsSplitK false",
-      "config": 694,
+      "config": 1311,
       "m": 1,
       "n": 128,
       "k": 512
@@ -32260,7 +32269,7 @@
     },
     {
       "problem": "gfx1151\t20\t1\t-t f32 -out_datatype f32 -transA false -transB false -transO false -g 1 -m 1 -n 512 -k 8064 -outputFusions=addf,mulf,maxnumf -supportsSplitK false",
-      "config": 696,
+      "config": 1313,
       "m": 1,
       "n": 512,
       "k": 8064
@@ -39848,14 +39857,14 @@
     },
     {
       "problem": "gfx1151\t20\t1\t-t f32 -out_datatype f32 -transA false -transB true -transO false -g 1 -m 1 -n 4096 -k 4096 -outputFusions=addf,maximumf -supportsSplitK false",
-      "config": 830,
+      "config": 1312,
       "m": 1,
       "n": 4096,
       "k": 4096
     },
     {
       "problem": "gfx1151\t20\t1\t-t f32 -out_datatype f32 -transA false -transB true -transO false -g 1 -m 1 -n 4096 -k 9216 -outputFusions=addf,maximumf -supportsSplitK false",
-      "config": 830,
+      "config": 1313,
       "m": 1,
       "n": 4096,
       "k": 9216
@@ -41171,7 +41180,7 @@
     },
     {
       "problem": "gfx1151\t20\t1\t-t f32 -out_datatype f32 -transA false -transB true -transO false -g 1 -m 1 -n 1000 -k 4096 -outputFusions=addf -supportsSplitK true",
-      "config": 847,
+      "config": 1312,
       "m": 1,
       "n": 1000,
       "k": 4096
@@ -42935,7 +42944,7 @@
     },
     {
       "problem": "gfx1151\t20\t1\t-t f32 -out_datatype f32 -transA false -transB true -transO false -g 1 -m 1 -n 512 -k 25088 -outputFusions=addf -supportsSplitK true",
-      "config": 855,
+      "config": 1313,
       "m": 1,
       "n": 512,
       "k": 25088
@@ -44544,7 +44553,7 @@
       "problem": "gfx1151\t20\t1\t-t f32 -out_datatype f32 -transA false -transB true -transO false -g 1 -m 1 -n 1280 -k 1280 -outputFusions=addf,addf,subf,exp,addf,divf,mulf -supportsSplitK false"
     },
     {
-      "config": 696,
+      "config": 1312,
       "k": 2816,
       "m": 1,
       "n": 1280,
@@ -45874,7 +45883,7 @@
       "problem": "gfx1151\t20\t1\t-t f16 -transQ false -transK false -transV false -transO false -causal false -return_lse false -split_kv 1 -num_heads_q 1 -num_heads_kv 1 -g 12 -seq_len_q 128 -seq_len_k 128 -head_dim_qk 64 -head_dim_v 64 -with-attn-scale true -with-attn-bias true -transBias false -supportsSplitK false"
     },
     {
-      "config": 911,
+      "config": 1312,
       "k": 4096,
       "m": 1,
       "n": 1024,
@@ -45909,7 +45918,7 @@
       "problem": "gfx1151\t20\t1\t-t f32 -out_datatype f32 -transA false -transB true -transO false -g 1 -m 1 -n 64 -k 512 -outputFusions=addf -supportsSplitK true"
     },
     {
-      "config": 951,
+      "config": 1313,
       "k": 4096,
       "m": 1,
       "n": 8192,
@@ -46812,7 +46821,7 @@
       "problem": "gfx1151\t20\t1\t-t f32 -out_datatype f32 -transA false -transB false -transO false -g 12 -m 77 -n 77 -k 64 -outputFusions=mulf,addf -supportsSplitK true"
     },
     {
-      "config": 974,
+      "config": 1312,
       "k": 768,
       "m": 1,
       "n": 768,
@@ -53085,14 +53094,14 @@
     },
     {
       "problem": "gfx1151\t20\t1\t-t f32 -out_datatype f32 -transA false -transB true -transO false -g 1 -m 1 -n 1024 -k 4096 -outputFusions=addf,maximumf -supportsSplitK false",
-      "config": 1111,
+      "config": 1312,
       "m": 1,
       "n": 1024,
       "k": 4096
     },
     {
       "problem": "gfx1151\t20\t1\t-t f32 -out_datatype f32 -transA false -transB true -transO false -g 1 -m 1 -n 4096 -k 18432 -outputFusions=addf,maximumf -supportsSplitK false",
-      "config": 1112,
+      "config": 1313,
       "m": 1,
       "n": 4096,
       "k": 18432
@@ -58797,7 +58806,7 @@
     },
     {
       "problem": "gfx1151\t20\t1\t-t f32 -out_datatype f32 -transA false -transB true -transO false -g 1 -m 1 -n 4096 -k 25088 -outputFusions=addf,maximumf -supportsSplitK false",
-      "config": 1175,
+      "config": 1313,
       "m": 1,
       "n": 4096,
       "k": 25088
