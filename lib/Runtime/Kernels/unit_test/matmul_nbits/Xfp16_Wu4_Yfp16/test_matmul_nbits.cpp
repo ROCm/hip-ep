@@ -1816,6 +1816,102 @@ static void dp4aGroupRows() {
   }
 }
 
+// hip_matmul_nbits_dp4a_group_rows_silu: silu(gate) * up at 2..8 rows, every
+// tile_m, widths that end mid-tile, every block size, with and without zero
+// points, against the CPU reference and, in lookup mode, byte for byte against
+// what it replaces: the gate and up hip_matmul_nbits_dp4a calls and
+// hip_matmul_nbits_silu_mul. 9 rows must be refused.
+static void dp4aGroupRowsSilu() {
+  struct Shape { int K; int N; std::vector<int> M; };
+  const Shape shapes[] = {
+      {2560, 768, {2, 3, 4, 5, 8}},
+      {2048, 301, {2, 4, 7}},
+      {4096, 130, {2, 3, 6}},
+      {8192, 67, {2, 4, 8}},
+  };
+  const char* mode_env = std::getenv("HIPDNN_MATMUL_AUTOTUNE_MODE");
+  const bool lookup = !mode_env || std::strcmp(mode_env, "lookup") == 0;
+  {
+    const void* B[2] = {};
+    const int rc = hip_matmul_nbits_dp4a_group_rows_silu(nullptr, nullptr, 9, B, B, nullptr,
+                                                         reinterpret_cast<void*>(&B), 768, 2560,
+                                                         32, nullptr, nullptr);
+    char what[96];
+    std::snprintf(what, sizeof(what), "dp4a_group_rows_silu refuses 9 rows rc=%d", rc);
+    verdict(rc == hipErrorInvalidValue, what);
+  }
+  unsigned seed = 13000;
+  for (const auto& sh : shapes)
+    for (int gs : {32, 128})
+      for (bool zero : {false, true}) {
+        const int max_m = *std::max_element(sh.M.begin(), sh.M.end());
+        const size_t out_bytes = static_cast<size_t>(max_m) * sh.N * sizeof(__half);
+        const auto A = randHalf(static_cast<size_t>(max_m) * sh.K, ++seed, -0.5f, 0.5f);
+        const Segment gate = makeSegment(sh.N, sh.K, gs, zero, ++seed, A);
+        const Segment up = makeSegment(sh.N, sh.K, gs, zero, ++seed, A);
+        void* dA = upload(A);
+        const void* B[2] = {upload(gate.B), upload(up.B)};
+        const void* S[2] = {upload(gate.scales), upload(up.scales)};
+        const void* Z[2] = {zero ? upload(gate.zp) : nullptr, zero ? upload(up.zp) : nullptr};
+        void* out = alloc(out_bytes);
+        void* g = alloc(out_bytes);
+        void* u = alloc(out_bytes);
+        void* q = alloc(static_cast<size_t>(max_m) * sh.K);
+        void* sc = alloc(static_cast<size_t>(max_m) * sh.K / gs * sizeof(float));
+        for (int M : sh.M) {
+          HIP_CHECK(hipMemset(out, 0xFF, out_bytes));
+          const int rc = hip_matmul_nbits_dp4a_group_rows_silu(
+              nullptr, dA, M, B, S, zero ? Z : nullptr, out, sh.N, sh.K, gs, q, sc);
+          const Bytes got = download(out, static_cast<size_t>(M) * sh.N * sizeof(__half));
+          int rc_single = hip_matmul_nbits_dp4a(nullptr, dA, B[0], S[0], Z[0], nullptr, g, M,
+                                                sh.N, sh.K, gs, q, sc);
+          rc_single |= hip_matmul_nbits_dp4a(nullptr, dA, B[1], S[1], Z[1], nullptr, u, M, sh.N,
+                                             sh.K, gs, q, sc);
+          rc_single |= hip_matmul_nbits_silu_mul(nullptr, g, u, g,
+                                                 static_cast<int64_t>(M) * sh.N);
+          const bool same =
+              got == download(g, static_cast<size_t>(M) * sh.N * sizeof(__half));
+          int errors = 0;
+          double ssd = 0.0, ssr = 0.0;
+          for (int m = 0; m < M; ++m) {
+            const __half* a = A.data() + static_cast<size_t>(m) * sh.K;
+            const auto rg = segmentRef(gate, sh.K, gs, a);
+            const auto ru = segmentRef(up, sh.K, gs, a);
+            for (int n = 0; n < sh.N; ++n) {
+              __half h;
+              std::memcpy(&h, &got[2 * (static_cast<size_t>(m) * sh.N + n)], 2);
+              // Each factor carries the projections' tolerance; the bound is
+              // what those errors give through silu(gate) * up.
+              const float sig = 1.f / (1.f + std::exp(-rg[n]));
+              const float silu = rg[n] * sig, dsilu = sig * (1.f + rg[n] * (1.f - sig));
+              const float eg = std::fabs(rg[n]) * 0.05f + 0.1f;
+              const float eu = std::fabs(ru[n]) * 0.05f + 0.1f;
+              const float tol = std::fabs(dsilu) * eg * (std::fabs(ru[n]) + eu) +
+                                std::fabs(silu) * eu;
+              const float r = silu * ru[n];
+              const float v = __half2float(h), d = std::fabs(v - r);
+              if (!(d <= tol) && errors++ == 0)
+                std::printf("    first mismatch row %d [%d]: got %g ref %g\n", m, n, v, r);
+              ssd += double(d) * d;
+              ssr += double(r) * r;
+            }
+          }
+          const double rel_l2 = ssr > 0.0 ? std::sqrt(ssd / ssr) : std::sqrt(ssd);
+          char what[192];
+          std::snprintf(what, sizeof(what),
+                        "dp4a_group_rows_silu M=%d N=%d K=%d gs=%d zp=%d rc=%d/%d relL2=%.3e "
+                        "per-segment %s",
+                        M, sh.N, sh.K, gs, zero, rc, rc_single, rel_l2,
+                        same ? "equal" : lookup ? "DIFFERS" : "differs (tuned config)");
+          verdict(rc == 0 && rc_single == 0 && errors == 0 && rel_l2 < 2e-2 && (same || !lookup),
+                  what);
+        }
+        for (const void* p : {B[0], B[1], S[0], S[1], Z[0], Z[1]})
+          if (p) HIP_CHECK(hipFree(const_cast<void*>(p)));
+        for (void* p : {dA, out, g, u, q, sc}) HIP_CHECK(hipFree(p));
+      }
+}
+
 static int run() {
   cases_run = cases_failed = 0;
   skipRmsNorm();
@@ -1825,6 +1921,7 @@ static int run() {
   siluMul();
   dp4aGroup();
   dp4aGroupRows();
+  dp4aGroupRowsSilu();
   std::printf("\nGrouped dp4a and activation copies: %d cases, %d failed\n", cases_run,
               cases_failed);
   return cases_failed == 0 ? 0 : 1;

@@ -3120,6 +3120,18 @@ HIP_KERNEL_API int hip_matmul_nbits_dp4a_group_rows(
     const int64_t* N, int64_t K, int64_t block_size,
     void* a_qb_scratch, void* a_scale_scratch);
 
+/**
+ * The SiLU group (B[0] gate, B[1] up, both N columns) at 2..8 rows:
+ * out = silu(gate) * up, fp16 [M, N], in one quantization and one launch.
+ * Bit for bit what the gate and up hip_matmul_nbits_dp4a calls followed by
+ * hip_matmul_nbits_silu_mul give in lookup mode. Shapes, scratch and the
+ * return value as for hip_matmul_nbits_dp4a_group_rows.
+ */
+HIP_KERNEL_API int hip_matmul_nbits_dp4a_group_rows_silu(
+    void* stream, const void* A, int64_t M, const void* const* B,
+    const void* const* scales, const void* const* zp_u8, void* out, int64_t N,
+    int64_t K, int64_t block_size, void* a_qb_scratch, void* a_scale_scratch);
+
 /* 1 when hip_matmul_nbits_dp4a_group_rows takes this shape, else 0: 2..8
  * rows, K a multiple of 32 and of a power-of-two block_size >= 32, and K past
  * the range where hip_matmul_nbits_dp4a runs its column-per-thread kernel. */
