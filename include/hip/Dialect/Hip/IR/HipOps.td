@@ -6500,6 +6500,10 @@ def Hip_ResizeOp : Hip_DpsOp_AutoReify<"resize",
     attr-dict (`:` type($result_tensors)^)?
   }];
   let hasVerifier = 1;
+
+  // Forwards the input of a Resize to the input's own extents. See
+  // lib/Dialect/Hip/IR/HipResizeCanonicalize.cpp.
+  let hasCanonicalizer = 1;
 }
 
 def Hip_GridSampleOp : Hip_DpsOp_AutoReifyInfer<"grid_sample"> {
