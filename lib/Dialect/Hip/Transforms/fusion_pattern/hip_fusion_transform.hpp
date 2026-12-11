@@ -441,6 +441,78 @@ isHipQdqIdentityRoundTrip(mlir::PatternRewriter &, mlir::PDLResultList &,
   return mlir::success(dq.getInput().getType() == q.getOutput().getType());
 }
 
+/// relu is `hip.max(x, zero)` or `hip.max(zero, x)` on float tensors, where
+/// zero is a constant of zeros and the result has the type of x: a Relu of x
+inline mlir::LogicalResult isHipReluOf(mlir::PatternRewriter &,
+                                       mlir::PDLResultList &,
+                                       llvm::ArrayRef<mlir::PDLValue> args) {
+  if (args.size() != 3)
+    return mlir::failure();
+  auto relu = mlir::dyn_cast_or_null<mlir::hip::MaxOp>(
+      args[0].dyn_cast<mlir::Operation *>());
+  mlir::Value x = args[1].dyn_cast<mlir::Value>();
+  mlir::Value zero = args[2].dyn_cast<mlir::Value>();
+  if (!relu || relu->getNumResults() != 1 || !x || !zero)
+    return mlir::failure();
+  bool xIsLhs = relu.getLhs() == x && relu.getRhs() == zero;
+  bool xIsRhs = relu.getRhs() == x && relu.getLhs() == zero;
+  if (!xIsLhs && !xIsRhs)
+    return mlir::failure();
+  // A zero that broadcasts x to a larger tensor is more than a Relu of x.
+  if (x.getType() != relu->getResult(0).getType())
+    return mlir::failure();
+  mlir::DenseElementsAttr payload = tryHipConstantPayload(zero);
+  if (!payload || !payload.isSplat() ||
+      !mlir::isa<mlir::FloatType>(payload.getElementType()))
+    return mlir::failure();
+  return mlir::success(payload.getSplatValue<llvm::APFloat>().isZero());
+}
+
+/// q maps every input at or below zero, and a NaN, to its zero point: the
+/// zero point of every element is the lowest code of an 8- or 16-bit storage
+/// type and every scale is positive, so `rint(x / scale) + zero_point` is at
+/// most the lowest code there and saturates to it
+inline mlir::LogicalResult
+quantizeSaturatesNegativesToZeropoint(mlir::PatternRewriter &,
+                                      mlir::PDLResultList &,
+                                      llvm::ArrayRef<mlir::PDLValue> args) {
+  if (args.size() != 1)
+    return mlir::failure();
+  auto q = mlir::dyn_cast_or_null<mlir::hip::QuantizeLinearOp>(
+      args[0].dyn_cast<mlir::Operation *>());
+  // A packed 4-bit target keeps an 8-bit element type, whose lowest code is
+  // not the lowest 4-bit one.
+  if (!q || q.getPackedInt4())
+    return mlir::failure();
+  mlir::IntegerType storage = getQdqQuantizedElementType(q);
+  if (!storage || (storage.getWidth() != 8 && storage.getWidth() != 16))
+    return mlir::failure();
+  llvm::APInt lowest = storage.isUnsigned()
+                           ? llvm::APInt::getZero(storage.getWidth())
+                           : llvm::APInt::getSignedMinValue(storage.getWidth());
+
+  // An absent zero point is zero, the lowest code of unsigned storage only.
+  if (mlir::Value zeroPoint = q.getZeroPoint()) {
+    mlir::DenseElementsAttr payload = tryHipConstantPayload(zeroPoint);
+    if (!payload || !mlir::isa<mlir::IntegerType>(payload.getElementType()) ||
+        payload.getElementType().getIntOrFloatBitWidth() != storage.getWidth())
+      return mlir::failure();
+    if (!llvm::all_of(payload.getValues<llvm::APInt>(),
+                      [&](const llvm::APInt &zp) { return zp == lowest; }))
+      return mlir::failure();
+  } else if (!storage.isUnsigned()) {
+    return mlir::failure();
+  }
+
+  mlir::DenseElementsAttr scales = tryHipConstantPayload(q.getScale());
+  if (!scales || !mlir::isa<mlir::FloatType>(scales.getElementType()))
+    return mlir::failure();
+  return mlir::success(llvm::all_of(
+      scales.getValues<llvm::APFloat>(), [](const llvm::APFloat &scale) {
+        return scale.isFiniteNonZero() && !scale.isNegative();
+      }));
+}
+
 /// layout only moves or relabels elements, and a copy of it producing
 /// resultType can be built
 inline mlir::LogicalResult
@@ -686,6 +758,25 @@ createRequantizedLayoutOp(mlir::PatternRewriter &rewriter,
 }
 
 /// op's `name` attribute as a signless i64 attribute, defaultValue when absent
+/// a copy of q that quantizes x instead of q's input
+inline mlir::LogicalResult
+createHipQuantizeOf(mlir::PatternRewriter &rewriter,
+                    mlir::PDLResultList &results,
+                    llvm::ArrayRef<mlir::PDLValue> args) {
+  if (args.size() != 2)
+    return mlir::failure();
+  auto q = mlir::dyn_cast_or_null<mlir::hip::QuantizeLinearOp>(
+      args[0].dyn_cast<mlir::Operation *>());
+  mlir::Value x = args[1].dyn_cast<mlir::Value>();
+  if (!q || !x || x.getType() != q.getInput().getType())
+    return mlir::failure();
+  rewriter.setInsertionPoint(q);
+  auto copy = mlir::cast<mlir::hip::QuantizeLinearOp>(rewriter.clone(*q));
+  copy.getInputMutable().assign(x);
+  results.push_back(copy->getResult(0));
+  return mlir::success();
+}
+
 inline mlir::LogicalResult
 extractHipIntAttr(mlir::PatternRewriter &rewriter, mlir::PDLResultList &results,
                   llvm::ArrayRef<mlir::PDLValue> args) {
@@ -835,6 +926,12 @@ inline void registerNativeHelpers(mlir::PDLPatternModule &pdlPatterns) {
                                          canRequantizeLayoutOp);
   pdlPatterns.registerRewriteFunction("CreateRequantizedLayoutOp",
                                       createRequantizedLayoutOp);
+  pdlPatterns.registerConstraintFunction("IsHipReluOf", isHipReluOf);
+  pdlPatterns.registerConstraintFunction(
+      "QuantizeSaturatesNegativesToZeropoint",
+      quantizeSaturatesNegativesToZeropoint);
+  pdlPatterns.registerRewriteFunction("CreateHipQuantizeOf",
+                                      createHipQuantizeOf);
 
   registerTransposeRemovalHelpers(pdlPatterns);
 }
