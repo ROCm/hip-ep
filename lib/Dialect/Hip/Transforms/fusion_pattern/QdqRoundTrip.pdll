@@ -103,3 +103,45 @@ Pattern HipQdqRoundTripPair with benefit(10) {
     replace q with input;
   };
 }
+
+// ===== Relu in front of a quantize =====
+//
+// A quantize whose zero point is the lowest code of its storage type, with a
+// positive scale, already clamps like a Relu: an input at or below zero rounds
+// to at most the zero point and saturates to it, which is also the code of
+// zero. So
+//
+//   Q(Relu(x)) == Q(x)
+//
+// and the quantize can read x. The Relu goes away when nothing else reads it.
+// When x is a dequantize with the same parameters (DQ - Relu - Q after an
+// activation that is already non-negative), HipQdqRoundTripPair then removes
+// the pair as well. Relu arrives as `hip.max` against a constant zero, on
+// either side.
+Pattern HipQuantizeOfReluRhsZero with benefit(10) {
+  let relu = op<hip.max>(ctx: Value, x: Value, zero: Value, relu_init: Value);
+  let q = op<hip.quantize_linear>(ctx, relu.0, scale: Value,
+                                  tail: ValueRange);
+
+  IsHipReluOf(relu, x, zero);
+  QuantizeSaturatesNegativesToZeropoint(q);
+
+  rewrite q with {
+    let direct = CreateHipQuantizeOf(q, x);
+    replace q with direct;
+  };
+}
+
+Pattern HipQuantizeOfReluLhsZero with benefit(10) {
+  let relu = op<hip.max>(ctx: Value, zero: Value, x: Value, relu_init: Value);
+  let q = op<hip.quantize_linear>(ctx, relu.0, scale: Value,
+                                  tail: ValueRange);
+
+  IsHipReluOf(relu, x, zero);
+  QuantizeSaturatesNegativesToZeropoint(q);
+
+  rewrite q with {
+    let direct = CreateHipQuantizeOf(q, x);
+    replace q with direct;
+  };
+}
