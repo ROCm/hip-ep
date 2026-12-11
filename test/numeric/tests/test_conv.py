@@ -27,22 +27,25 @@ def _make_conv_model(
     k: int = 3,
     spatial: int = 8,
     seed: int = 7,
+    batch: int = 1,
+    width: int | None = None,
 ):
     """Build an fp16 2D Conv model with weight+bias initializers.
 
-    input:   [1, in_c, spatial, spatial] f16
+    input:   [batch, in_c, spatial, width] f16  (width defaults to spatial)
     weights: [out_c, in_c // group, k, k] f16  (initializer)
     bias:    [out_c] f16                        (initializer)
-    output:  [1, out_c, spatial, spatial] f16   (stride 1, pad k//2 keeps size)
+    output:  [batch, out_c, spatial, width] f16 (stride 1, pad k//2 keeps size)
     """
     assert in_c % group == 0 and out_c % group == 0
     pad = k // 2
+    width = spatial if width is None else width
 
     inp = helper.make_tensor_value_info(
-        "input", TensorProto.FLOAT16, [1, in_c, spatial, spatial]
+        "input", TensorProto.FLOAT16, [batch, in_c, spatial, width]
     )
     out = helper.make_tensor_value_info(
-        "output", TensorProto.FLOAT16, [1, out_c, spatial, spatial]
+        "output", TensorProto.FLOAT16, [batch, out_c, spatial, width]
     )
 
     rng = np.random.default_rng(seed)
@@ -85,6 +88,31 @@ class TestConv:
 
         rng = np.random.default_rng(123)
         x = rng.uniform(-1.0, 1.0, [1, in_c, 8, 8]).astype(np.float16)
+
+        actual, expected = model_runner.run_sample(model, [x])
+        compare_outputs(actual, expected, atol=1e-2, rtol=1e-2, cos_threshold=0.999)
+
+    @pytest.mark.parametrize(
+        "batch,in_c,out_c,height,width",
+        [
+            (2, 128, 128, 8, 8),  # two images per 8x8 tile
+            (1, 128, 128, 8, 8),  # one image in a two-image tile
+            (2, 128, 64, 4, 8),  # map shorter than the 8x8 tile
+            (3, 256, 200, 8, 8),  # odd batch, ragged output-channel block
+            (2, 256, 128, 16, 16),  # one 16x16 tile
+            (1, 128, 136, 24, 24),  # ragged 16x16 tiles
+            (2, 160, 96, 40, 40),  # ragged 8x32 strips
+            (2, 128, 64, 8, 48),  # short, wide map
+        ],
+    )
+    def test_conv3x3_window(self, model_runner, batch, in_c, out_c, height, width):
+        """3x3 same-size convs on the specialised window kernel's tile shapes."""
+        model = _make_conv_model(
+            in_c, out_c, 1, spatial=height, batch=batch, width=width
+        )
+
+        rng = np.random.default_rng(123)
+        x = rng.uniform(-1.0, 1.0, [batch, in_c, height, width]).astype(np.float16)
 
         actual, expected = model_runner.run_sample(model, [x])
         compare_outputs(actual, expected, atol=1e-2, rtol=1e-2, cos_threshold=0.999)
