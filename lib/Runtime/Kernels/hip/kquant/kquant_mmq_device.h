@@ -1348,7 +1348,7 @@ __global__ void __launch_bounds__(tileThreads(Format, J), 2)
               const int stepBlocks, const int channels,
               const int weightChannelStride, const int activationSampleStride,
               const int outputSampleStride, const char *__restrict__ up = nullptr,
-              const int activation = 0) {
+              const int activation = 0, const int weightSampleStride = 0) {
 #if defined(HIP_KQUANT_MMQ_DEVICE)
   constexpr int threads = tileThreads(Format, J);
   constexpr int warps = threads / kWarpSize;
@@ -1404,8 +1404,10 @@ __global__ void __launch_bounds__(tileThreads(Format, J), 2)
   const int lastColumn = colDiff - jt * J - 1;
   // The last weight row of the tile: rows past the matrix's are not written.
   const int iMax = min(tileWeightRows, rows - it * tileWeightRows) - 1;
-  const int offsetX =
-      channel * weightChannelStride + it * tileWeightRows * rowBlocks;
+  // (A sample of a product split over K: its part of the rows' blocks.)
+  const int offsetX = channel * weightChannelStride +
+                      it * tileWeightRows * rowBlocks +
+                      sample * weightSampleStride;
 
   const int *yTile = y + offsetY;
   constexpr int blocksPerStep = kReductionStep / qk;

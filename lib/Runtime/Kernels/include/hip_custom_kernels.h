@@ -4999,13 +4999,16 @@ HIP_KERNEL_API int hip_kquant_matmul(
  * a multiple of 32 (a last part of 256 values run as a step shifted back
  * into the rows). MMQ-layout activations hold a row in whole 128-value
  * blocks and need HIP_KQUANT_MMQ_PADDING_BYTES of addressable padding past
- * the last input tile (a tile of 128 rows of four Q8_1 blocks):
- * hip_kquant_mmq_scratch_bytes of them for `rows` rows of K (0 on overflow),
- * the size of an `mmq_scratch` below. hip_kquant_mmq_f32's F32 activations
- * need HIP_KQUANT_MMQ_F32_ALIGNMENT alignment. */
+ * the last input tile (a tile of 128 rows of four Q8_1 blocks). An
+ * `mmq_scratch` (or hip_kquant_mmq_f32's `q8_scratch`) below holds them and,
+ * past them, the partial sums of a product of few tiles split over a long K:
+ * hip_kquant_mmq_scratch_bytes for `rows` rows of K by N rows of the format
+ * (0 on overflow). hip_kquant_mmq_f32's F32 activations need
+ * HIP_KQUANT_MMQ_F32_ALIGNMENT alignment. */
 #define HIP_KQUANT_MMQ_PADDING_BYTES (128 * 4 * 36)
 #define HIP_KQUANT_MMQ_F32_ALIGNMENT 16
-HIP_KERNEL_API size_t hip_kquant_mmq_scratch_bytes(int64_t rows, int64_t K);
+HIP_KERNEL_API size_t hip_kquant_mmq_scratch_bytes(int64_t rows, int64_t N,
+                                                   int64_t K, int format_id);
 
 HIP_KERNEL_API int hip_kquant_mmq_is_supported(int64_t M, int64_t N, int64_t K,
                                                int64_t batch_count,

@@ -83,9 +83,24 @@ bool getMatmulBufferBytes(int64_t M, int64_t N, int64_t K, int64_t batchCount,
   return true;
 }
 
-bool getMmqWorkspaceBytes(int64_t rows, int64_t K, size_t &workspaceBytes) {
-  workspaceBytes = hip_kquant_mmq_scratch_bytes(rows, K);
+bool getMmqWorkspaceBytes(int64_t rows, int64_t N, int64_t K, int format,
+                          size_t &workspaceBytes) {
+  workspaceBytes = hip_kquant_mmq_scratch_bytes(rows, N, K, format);
   return workspaceBytes != 0;
+}
+
+/// The MMQ scratch parts of one activation share: the most any part takes,
+/// a narrower part being split over K into more sums than a wider one.
+bool getPartsMmqWorkspaceBytes(int64_t rows, const int64_t *Ns, int64_t parts,
+                               int64_t K, int format, size_t &workspaceBytes) {
+  workspaceBytes = 0;
+  for (int64_t p = 0; p < parts; ++p) {
+    size_t partBytes = 0;
+    if (!getMmqWorkspaceBytes(rows, Ns[p], K, format, partBytes))
+      return false;
+    workspaceBytes = std::max(workspaceBytes, partBytes);
+  }
+  return true;
 }
 
 void *getMmqWorkspace(RuntimeState *state, size_t bytes, const void *q8,
@@ -424,7 +439,8 @@ int wrap_kquant_matmul_q8_1(RuntimeState *state,
       size_t mmqWorkspaceBytes = 0;
       if (!getMatmulBufferBytes(M, N, K, batchCount, formatId, q8Bytes,
                                 packedWeightBytes, outputBytes) ||
-          !getMmqWorkspaceBytes(M * batchCount, K, mmqWorkspaceBytes)) {
+          !getMmqWorkspaceBytes(M * batchCount, N, K, mappedFormat,
+                                mmqWorkspaceBytes)) {
         std::fprintf(stderr, "error: wrap_kquant_matmul_q8_1: buffer size "
                              "overflow\n");
         return -1;
@@ -495,7 +511,8 @@ int wrap_kquant_matmul_q8_1_parts(
     if (mmq &&
         getMatmulBufferBytes(M, Ns[0], K, 1, format_id, q8Bytes, weightBytes,
                              outputBytes) &&
-        getMmqWorkspaceBytes(M, K, workspaceBytes))
+        getPartsMmqWorkspaceBytes(M, Ns, parts, K, mappedFormat,
+                                  workspaceBytes))
       workspace =
           getMmqWorkspace(state, workspaceBytes, quantized_activation, q8Bytes,
                           weights[0], weightBytes, outputs[0], outputBytes);
@@ -624,8 +641,8 @@ int wrap_kquant_swiglu_q8_1(RuntimeState *state,
         hip_kquant_mmq_is_supported(layout.M, N, K, layout.batchCount,
                                     mappedGateFormat)) {
       size_t mmqWorkspaceBytes = 0;
-      if (!getMmqWorkspaceBytes(layout.M * layout.batchCount, K,
-                                mmqWorkspaceBytes)) {
+      if (!getMmqWorkspaceBytes(layout.M * layout.batchCount, N, K,
+                                mappedGateFormat, mmqWorkspaceBytes)) {
         std::fprintf(stderr,
                      "error: wrap_kquant_swiglu_q8_1: MMQ workspace size "
                      "overflow\n");
@@ -794,7 +811,8 @@ int wrap_kquant_matmul(RuntimeState *state, const float *activation,
     }
     size_t q8ScratchBytes = q8DataBytes;
     if (useMmq && !mmqFromQ8) {
-      if (!getMmqWorkspaceBytes(M * batchCount, K, q8ScratchBytes)) {
+      if (!getMmqWorkspaceBytes(M * batchCount, N, K, mappedFormat,
+                                q8ScratchBytes)) {
         std::fprintf(stderr, "error: wrap_kquant_matmul: MMQ scratch size "
                              "overflow\n");
         return -1;
@@ -830,7 +848,8 @@ int wrap_kquant_matmul(RuntimeState *state, const float *activation,
     }
     if (useMmq && mmqFromQ8) {
       size_t mmqWorkspaceBytes = 0;
-      if (!getMmqWorkspaceBytes(M * batchCount, K, mmqWorkspaceBytes)) {
+      if (!getMmqWorkspaceBytes(M * batchCount, N, K, mappedFormat,
+                                mmqWorkspaceBytes)) {
         std::fprintf(stderr, "error: wrap_kquant_matmul: MMQ workspace size "
                              "overflow\n");
         return -1;
