@@ -25,16 +25,29 @@ runs it only on request:
 
 | Setting | Effect |
 |---|---|
-| `-DHIPDNN_EP_ENABLE_AMDMLSS=ON -DAMDMLSS_ROOT=<prefix>` | Link `libamdmlss.so` (`find_package(amdmlss CONFIG)`) into the compiler. Needs the real runtime. |
+| `-DHIPDNN_EP_ENABLE_AMDMLSS=ON -DAMDMLSS_ROOT=<prefix>` | Build the pass against AMDMLSS (`find_package(amdmlss CONFIG)`). Needs the real runtime. |
 | `HIPDNN_EP_WINOGRAD=1` | Run `hip-convert-conv-to-winograd` in the ONNX-to-HIP compile. In a build without AMDMLSS the compile fails. |
 
 Build AMDMLSS against the same ROCm SDK as hip-ep (the TheRock SDK that
 `cmake/deps.cmake` resolves), so that the compiler process loads one HIP
-runtime. A Linux AMDMLSS install does not carry its own dependencies, so the
-hip-ep build links HIP and comgr from its SDK into every consumer of
-`libamdmlss.so`, and expects DXC's `libdxcompiler.so` and `libdxil.so` beside
-`libamdmlss.so` (its `$ORIGIN` RUNPATH finds them there). `cmake --install`
-copies the three libraries into the install `lib/` directory.
+runtime.
+
+The pass loads `libamdmlss.so` on first use; nothing links it. `libamdmlss.so`
+needs HIP, and HIP's comgr needs the SDK's `libLLVM.so`. A program that links
+those while it links LLVM statically exports its own LLVM symbols, and
+`libLLVM.so` binds to them, so both run the same static destructors at exit
+(a double free in the rocMLIR unit tests). Loading AMDMLSS keeps `libLLVM.so`
+out of every link, and out of every process that never runs the pass.
+
+A Linux AMDMLSS install does not carry its own dependencies. The pass first
+loads the SDK's HIP, unless the process already has a HIP runtime, so that
+`libamdmlss.so`'s dependency on HIP resolves to that runtime. It then loads
+`libamdmlss.so` from beside the library that holds the pass (an install), or
+else from the AMDMLSS install the build was configured with (build-tree
+tools). DXC's `libdxcompiler.so` and `libdxil.so` must sit beside
+`libamdmlss.so`, whose `$ORIGIN` RUNPATH finds them. `cmake --install` copies
+the three libraries into the install `lib/` directory. When AMDMLSS cannot be
+loaded, the pass fails with the loader's reasons.
 
 With `HIPDNN_EP_WINOGRAD=1` the target string that the model cache records
 (`rocMlirArtifactTarget`) gains `+winograd=<gfx>+cu=<n>`: the embedded code

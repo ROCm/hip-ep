@@ -34,7 +34,7 @@ config.hip_static_plugins = @HIPDNN_STATIC_PLUGINS_LIT_FEATURE@
 # Whether llama.cpp's ggml path was built (HIPDNN_EP_BUILD_GGML); lit.cfg.py
 # turns this into the `hip_ggml` feature.
 config.hip_ggml = @HIPDNN_GGML_LIT_FEATURE@
-# Whether the compiler links AMDMLSS (HIPDNN_EP_ENABLE_AMDMLSS); lit.cfg.py
+# Whether the compiler is built with AMDMLSS (HIPDNN_EP_ENABLE_AMDMLSS); lit.cfg.py
 # turns this into the `amdmlss` feature.
 config.hip_amdmlss = @HIPDNN_AMDMLSS_LIT_FEATURE@
 

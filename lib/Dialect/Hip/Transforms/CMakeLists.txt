@@ -136,11 +136,18 @@ if(HIPDNN_EP_BUILD_GGML)
   target_link_libraries(HipDialectTransforms PUBLIC GgmlToHip)
 endif()
 
-# hip-convert-conv-to-winograd selects its kernels through AMDMLSS, and reads
-# each code object's ELF header to check its processor.
+# hip-convert-conv-to-winograd selects its kernels through AMDMLSS, which it
+# loads at run time: it compiles against the AMDMLSS headers and records where
+# libamdmlss.so and the SDK's HIP are, but links neither. It reads each code
+# object's ELF header to check its processor.
 if(HIPDNN_EP_ENABLE_AMDMLSS)
   target_compile_definitions(HipDialectTransforms PRIVATE
-    HIPDNN_EP_ENABLE_AMDMLSS)
-  target_link_libraries(HipDialectTransforms PRIVATE amdmlss::amdmlss
-    LLVMObject)
+    HIPDNN_EP_ENABLE_AMDMLSS
+    HIPDNN_EP_AMDMLSS_LIBRARY="$<TARGET_FILE:amdmlss::amdmlss>"
+    HIPDNN_EP_AMDMLSS_HIP_LIBRARY="$<TARGET_FILE:hip::amdhip64>"
+    HIPDNN_EP_AMDMLSS_HIP_SONAME="$<TARGET_SONAME_FILE_NAME:hip::amdhip64>")
+  target_include_directories(HipDialectTransforms PRIVATE
+    $<TARGET_PROPERTY:amdmlss::amdmlss,INTERFACE_INCLUDE_DIRECTORIES>)
+  target_link_libraries(HipDialectTransforms PRIVATE LLVMObject
+    ${CMAKE_DL_LIBS})
 endif()

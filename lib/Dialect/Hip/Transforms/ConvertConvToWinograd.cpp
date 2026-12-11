@@ -44,9 +44,15 @@
 #ifdef HIPDNN_EP_ENABLE_AMDMLSS
 #include <amdmlss/amdmlss_api.h>
 
+#include "llvm/ADT/Twine.h"
 #include "llvm/Object/ELFObjectFile.h"
 #include "llvm/Object/ObjectFile.h"
+#include "llvm/Support/FileSystem.h"
+#include "llvm/Support/Path.h"
 #include "llvm/TargetParser/Triple.h"
+
+#include <dlfcn.h>
+#include <type_traits>
 #endif
 
 #include <array>
@@ -197,6 +203,99 @@ std::mutex &amdmlssMutex() {
   return mutex;
 }
 
+/// The AMDMLSS entry points the pass calls, resolved from libamdmlss.so.
+struct AmdmlssApi {
+  decltype(&::mlssGetLastError) getLastError;
+  decltype(&::mlssGetOptimalDeviceFeatures) getOptimalDeviceFeatures;
+  decltype(&::mlssCreateContext) createContext;
+  decltype(&::mlssSetParameterByEnum) setParameterByEnum;
+  decltype(&::mlssMakeBinaryQuery) makeBinaryQuery;
+  decltype(&::mlssGetBinaries) getBinaries;
+  decltype(&::mlssVectorRetrieveData) vectorRetrieveData;
+};
+
+/// Opens `name` (a path, or a soname to look up only among the loaded
+/// objects with RTLD_NOLOAD), appending dlerror() to `error` on failure.
+void *openLibrary(const char *name, int flags, std::string &error) {
+  if (void *handle = dlopen(name, RTLD_NOW | RTLD_LOCAL | flags))
+    return handle;
+  if (!(flags & RTLD_NOLOAD)) {
+    const char *reason = dlerror();
+    error += std::string("\n  ") + (reason ? reason : name);
+  }
+  return nullptr;
+}
+
+/// Loads libamdmlss.so and its entry points on first use; null, with the
+/// reason in `error`, when it cannot. Call with amdmlssMutex() held.
+///
+/// AMDMLSS is loaded rather than linked. libamdmlss.so needs HIP, whose comgr
+/// needs the ROCm SDK's libLLVM.so. An executable that links them while it
+/// links LLVM statically exports its own LLVM symbols, libLLVM.so binds to
+/// those, and both run the same static destructors at exit. Loaded here, they
+/// stay out of every link and out of every process that never runs the pass.
+const AmdmlssApi *loadAmdmlss(std::string &error) {
+  static std::optional<AmdmlssApi> api;
+  static std::string loadError;
+  static bool attempted = false;
+  if (!attempted) {
+    attempted = true;
+    // libamdmlss.so finds DXC beside itself but not HIP: load the SDK's HIP
+    // first, unless the process already has one, so its dependency resolves to
+    // that single runtime.
+    bool haveHip =
+        openLibrary(HIPDNN_EP_AMDMLSS_HIP_SONAME, RTLD_NOLOAD, loadError) ||
+        openLibrary(HIPDNN_EP_AMDMLSS_HIP_LIBRARY, 0, loadError);
+    // An install keeps libamdmlss.so beside the library holding this pass;
+    // a build-tree tool uses the one it was configured with.
+    void *handle = nullptr;
+    static const char anchor = 0;
+    Dl_info self;
+    if (haveHip && dladdr(&anchor, &self) && self.dli_fname) {
+      std::string beside =
+          (llvm::Twine(llvm::sys::path::parent_path(self.dli_fname)) +
+           "/libamdmlss.so")
+              .str();
+      if (llvm::sys::fs::exists(beside))
+        handle = openLibrary(beside.c_str(), 0, loadError);
+    }
+    if (haveHip && !handle)
+      handle = openLibrary(HIPDNN_EP_AMDMLSS_LIBRARY, 0, loadError);
+    if (handle) {
+      AmdmlssApi resolved{};
+      bool complete = true;
+      auto resolve = [&](auto &entry, const char *symbol) {
+        entry = reinterpret_cast<std::remove_reference_t<decltype(entry)>>(
+            dlsym(handle, symbol));
+        if (!entry) {
+          loadError += std::string("\n  missing ") + symbol;
+          complete = false;
+        }
+      };
+      resolve(resolved.getLastError, "mlssGetLastError");
+      resolve(resolved.getOptimalDeviceFeatures,
+              "mlssGetOptimalDeviceFeatures");
+      resolve(resolved.createContext, "mlssCreateContext");
+      resolve(resolved.setParameterByEnum, "mlssSetParameterByEnum");
+      resolve(resolved.makeBinaryQuery, "mlssMakeBinaryQuery");
+      resolve(resolved.getBinaries, "mlssGetBinaries");
+      resolve(resolved.vectorRetrieveData, "mlssVectorRetrieveData");
+      if (complete)
+        api = resolved;
+    }
+  }
+  if (!api)
+    error = "cannot load AMDMLSS:" + loadError;
+  return api ? &*api : nullptr;
+}
+
+/// The loaded AMDMLSS entry points, for code that runs after loadAmdmlss()
+/// succeeded.
+const AmdmlssApi &mlss() {
+  std::string unused;
+  return *loadAmdmlss(unused);
+}
+
 /// "gfx1151" as the AMDMLSS asic name "MLSS_GFX1151".
 std::string mlssAsic(StringRef gfx) {
   gfx.consume_front("gfx");
@@ -212,8 +311,9 @@ struct WinogradDevice {
 };
 std::optional<WinogradDevice> queryDevice() {
   MLSSdevicefeatures device{};
-  if (mlssGetOptimalDeviceFeatures(&device) != MLSS_SUCCESS || !device.m_gfx) {
-    (void)mlssGetLastError();
+  if (mlss().getOptimalDeviceFeatures(&device) != MLSS_SUCCESS ||
+      !device.m_gfx) {
+    (void)mlss().getLastError();
     return std::nullopt;
   }
   StringRef asic(device.m_gfx);
@@ -292,7 +392,7 @@ std::optional<WinogradKernel> packKernel(const MLSSbinary &binary, bool hasBias,
   MLSSvoid *data = nullptr;
   MLSSsize count = 0;
   MLSSenum type = 0;
-  if (mlssVectorRetrieveData(binary.m_argList, &data, &count, &type) !=
+  if (mlss().vectorRetrieveData(binary.m_argList, &data, &count, &type) !=
           MLSS_SUCCESS ||
       !data || count == 0)
     return std::nullopt;
@@ -409,8 +509,8 @@ std::optional<WinogradKernel> queryBackend(StringRef gfx,
   const std::string asic = mlssAsic(gfx);
   MLSSstring opName = const_cast<MLSSstring>(MLSS_CONV);
   MLSScontext context = 0;
-  if (mlssCreateContext(&context, const_cast<MLSSstring>(asic.c_str()),
-                        opName) != MLSS_SUCCESS)
+  if (mlss().createContext(&context, const_cast<MLSSstring>(asic.c_str()),
+                           opName) != MLSS_SUCCESS)
     return std::nullopt;
 
   const MLSSuint32 one = 1, zero = 0, kernelSize = 3;
@@ -478,16 +578,17 @@ std::optional<WinogradKernel> queryBackend(StringRef gfx,
       {MLSS_ATTR_CONV_ACTIVATION, &activation},
   };
   for (auto [parameter, value] : parameters)
-    if (mlssSetParameterByEnum(&context, opName, parameter, value) !=
+    if (mlss().setParameterByEnum(&context, opName, parameter, value) !=
         MLSS_SUCCESS)
       return std::nullopt;
 
   MLSSbinary *binaries = nullptr;
   MLSSsize numBinaries = 0;
-  if (mlssGetBinaries(context,
-                      mlssMakeBinaryQuery(MLSS_BINARY_KIND_HSA_NON_RELOCATABLE,
-                                          backend, false),
-                      &binaries, &numBinaries) != MLSS_SUCCESS)
+  if (mlss().getBinaries(
+          context,
+          mlss().makeBinaryQuery(MLSS_BINARY_KIND_HSA_NON_RELOCATABLE, backend,
+                                 false),
+          &binaries, &numBinaries) != MLSS_SUCCESS)
     return std::nullopt;
   for (const MLSSbinary &binary : llvm::ArrayRef(binaries, numBinaries))
     if (std::optional<WinogradKernel> kernel =
@@ -516,7 +617,7 @@ std::optional<WinogradKernel> selectKernel(StringRef arch,
       return kernel;
   // A declined query leaves its status as the last error; clear it so a later
   // unrelated AMDMLSS caller does not read it.
-  (void)mlssGetLastError();
+  (void)mlss().getLastError();
   return std::nullopt;
 }
 
@@ -528,6 +629,14 @@ struct ConvertConvToWinogradPass
 
   void runOnOperation() override {
 #ifdef HIPDNN_EP_ENABLE_AMDMLSS
+    {
+      std::lock_guard<std::mutex> lock(amdmlssMutex());
+      std::string error;
+      if (!loadAmdmlss(error)) {
+        getOperation().emitError(error);
+        return signalPassFailure();
+      }
+    }
     SmallVector<ConvOp> convs;
     getOperation().walk([&](ConvOp conv) { convs.push_back(conv); });
 
@@ -581,6 +690,9 @@ struct ConvertConvToWinogradPass
 std::string resolveWinogradDeviceTarget() {
 #ifdef HIPDNN_EP_ENABLE_AMDMLSS
   std::lock_guard<std::mutex> lock(amdmlssMutex());
+  std::string error;
+  if (!loadAmdmlss(error))
+    return "";
   std::optional<WinogradDevice> device = queryDevice();
   if (!device)
     return "";

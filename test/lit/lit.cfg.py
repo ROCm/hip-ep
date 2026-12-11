@@ -102,7 +102,7 @@ if getattr(config, "hip_static_plugins", False):
     config.available_features.add("hip_static_plugins")
 
 # hip-convert-conv-to-winograd selects kernels through AMDMLSS, which only a
-# HIPDNN_EP_ENABLE_AMDMLSS build links.
+# HIPDNN_EP_ENABLE_AMDMLSS build supports.
 if getattr(config, "hip_amdmlss", False):
     config.available_features.add("amdmlss")
 
