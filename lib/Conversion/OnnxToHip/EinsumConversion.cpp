@@ -30,6 +30,12 @@ namespace {
 //     %e = tensor.expand_shape %m [[0], [1, 2], [3]] -> tensor<3x2x4x6xf16>
 //     %y = hip.transpose %e {perm = [1, 0, 2, 3]} -> tensor<2x3x4x6xf16>
 //
+// A contraction where one operand has no free letter is a matrix-vector
+// product. The missing M or N becomes a unit matrix axis, so `bhk,bhkv->bhv`
+// multiplies `[b,h,1,k]` by `[b,h,k,v]` and drops the unit axis of the
+// `[b,h,1,v]` result. With neither M nor N the einsum is a dot product and
+// stays unconverted.
+//
 // With no contracted letter the same classification is an outer product:
 // each operand is permuted into output-letter order and unit axes are
 // inserted for the letters it does not carry, then hip.mul broadcasts.
@@ -198,9 +204,9 @@ EinsumToMatmul::matchAndRewrite(mlir::Operation *op,
     if (!elem.isF16() && !elem.isF32())
       return rewriter.notifyMatchFailure(
           op, "outer-product einsum requires f16 or f32");
-  } else if (mDims.empty() || nDims.empty()) {
+  } else if (mDims.empty() && nDims.empty()) {
     return rewriter.notifyMatchFailure(
-        op, "einsum is not a batched matmul with M, N, and K");
+        op, "einsum without free letters is a dot product, not a matmul");
   }
 
   auto productOf = [&](llvm::ArrayRef<char> letters,
@@ -300,12 +306,66 @@ EinsumToMatmul::matchAndRewrite(mlir::Operation *op,
       mlir::failed(productOf(kDims, kProd)))
     return mlir::failure();
 
+  // Folds every axis after `leading` into a single axis of extent `size`.
+  auto collapseAfter = [&](mlir::Value input, llvm::ArrayRef<char> leading,
+                           int64_t size) -> mlir::Value {
+    int64_t numLeading = static_cast<int64_t>(leading.size());
+    int64_t rank =
+        mlir::cast<mlir::RankedTensorType>(input.getType()).getRank();
+    if (rank == numLeading + 1)
+      return input;
+    llvm::SmallVector<mlir::ReassociationIndices> reassoc;
+    for (int64_t axis : llvm::seq<int64_t>(0, numLeading))
+      reassoc.push_back({axis});
+    mlir::ReassociationIndices tail;
+    for (int64_t axis : llvm::seq<int64_t>(numLeading, rank))
+      tail.push_back(axis);
+    reassoc.push_back(std::move(tail));
+    llvm::SmallVector<int64_t> shape = shapeOf(leading);
+    shape.push_back(size);
+    auto resultType = mlir::RankedTensorType::get(shape, elem);
+    return mlir::tensor::CollapseShapeOp::create(rewriter, loc, resultType,
+                                                 input, reassoc)
+        .getResult();
+  };
+
+  // Splits the single axis after `leading` into `tail`.
+  auto expandAfter = [&](mlir::Value input, llvm::ArrayRef<char> leading,
+                         llvm::ArrayRef<int64_t> tail) -> mlir::Value {
+    if (tail.size() == 1)
+      return input;
+    int64_t numLeading = static_cast<int64_t>(leading.size());
+    llvm::SmallVector<mlir::ReassociationIndices> reassoc;
+    for (int64_t axis : llvm::seq<int64_t>(0, numLeading))
+      reassoc.push_back({axis});
+    mlir::ReassociationIndices group;
+    for (int64_t axis : llvm::seq<int64_t>(
+             numLeading, numLeading + static_cast<int64_t>(tail.size())))
+      group.push_back(axis);
+    reassoc.push_back(std::move(group));
+    llvm::SmallVector<int64_t> shape = shapeOf(leading);
+    shape.append(tail.begin(), tail.end());
+    llvm::SmallVector<mlir::OpFoldResult> foldShape;
+    for (int64_t dim : shape)
+      foldShape.push_back(rewriter.getIndexAttr(dim));
+    auto resultType = mlir::RankedTensorType::get(shape, elem);
+    return mlir::tensor::ExpandShapeOp::create(rewriter, loc, resultType, input,
+                                               reassoc, foldShape)
+        .getResult();
+  };
+
   // Collapse the two trailing groups. Leading batch letters stay separate so
-  // hip.matmul's batch count is their product on both operands.
+  // hip.matmul's batch count is their product on both operands. An empty
+  // group (no M or no N letter) becomes a unit matrix axis.
   auto collapseTail = [&](mlir::Value input, llvm::ArrayRef<char> leading,
                           llvm::ArrayRef<char> group1,
                           llvm::ArrayRef<char> group2, int64_t group1Size,
                           int64_t group2Size) -> mlir::Value {
+    if (group1.empty() || group2.empty()) {
+      mlir::Value flat = collapseAfter(
+          input, leading, group1.empty() ? group2Size : group1Size);
+      return expandAfter(flat, leading, {group1Size, group2Size});
+    }
     if (group1.size() == 1 && group2.size() == 1)
       return input;
     llvm::SmallVector<mlir::ReassociationIndices> reassoc;
@@ -361,7 +421,12 @@ EinsumToMatmul::matchAndRewrite(mlir::Operation *op,
       mlir::hip::MatmulOp::create(rewriter, loc, operands, attrs).getResult(0);
 
   mlir::Value expanded = matmul;
-  if (mDims.size() != 1 || nDims.size() != 1) {
+  if (mDims.empty() || nDims.empty()) {
+    llvm::ArrayRef<char> freeDims = mDims.empty() ? llvm::ArrayRef<char>(nDims)
+                                                  : llvm::ArrayRef<char>(mDims);
+    expanded = collapseAfter(matmul, batch, mDims.empty() ? nProd : mProd);
+    expanded = expandAfter(expanded, batch, shapeOf(freeDims));
+  } else if (mDims.size() != 1 || nDims.size() != 1) {
     llvm::SmallVector<mlir::ReassociationIndices> reassoc;
     int64_t axis = 0;
     for (size_t i = 0, e = batch.size(); i < e; ++i)
