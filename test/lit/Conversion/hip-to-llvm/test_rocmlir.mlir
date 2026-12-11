@@ -51,7 +51,8 @@ module {
     // CHECK-DAG: %[[COUNT:.*]] = llvm.mlir.constant(64 : i64) : i64
     // CHECK-DAG: %[[BYTES:.*]] = llvm.mlir.constant(4 : i64) : i64
     // CHECK-DAG: %[[ZERO:.*]] = llvm.mlir.constant(0 : i64) : i64
-    // CHECK: llvm.call @wrap_rocmlir_prefill(%[[CTX]], %[[OUT]], %[[COUNT]], %[[BYTES]], %[[ZERO]])
+    // CHECK: %[[FILL_STATUS:[^ ]+]] = llvm.call @wrap_rocmlir_prefill(%[[CTX]], %[[OUT]], %[[COUNT]], %[[BYTES]], %[[ZERO]])
+    // CHECK-NEXT: llvm.call @hipdnn_ep_state_record_execution_status(%[[CTX]], %[[FILL_STATUS]])
     // CHECK-NOT: llvm.call
     // CHECK: llvm.call @wrap_rocmlir(
     hip.rocmlir(%ctx) @rocMlir1 ins(%x, %w : memref<1x8x4x4xi8, 1>,

@@ -1,8 +1,12 @@
 // Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
 // Licensed under the MIT License.
 
-// RUN: hip-mlir-opt --split-input-file %s --hip-add-context-arg --convert-onnx-to-hip | FileCheck %s
-// RUN: hip-mlir-opt --split-input-file %s --hip-add-context-arg --convert-onnx-to-hip --one-shot-bufferize="bufferize-function-boundaries" --convert-hip-to-llvm | FileCheck %s --check-prefix=LLVM
+// RUN: hip-mlir-opt %s --hip-add-context-arg --convert-onnx-to-hip | FileCheck %s
+// RUN: hip-mlir-opt %s --hip-add-context-arg --convert-onnx-to-hip --one-shot-bufferize="bufferize-function-boundaries" --assign-op-state-slots --convert-hip-to-llvm | FileCheck %s --check-prefix=LLVM
+
+func.func @main_graph() {
+  return
+}
 
 // Head-256 separate routing remains on the optimized wrapper regardless of
 // static page size; runtime decides generic fallback for distinct outputs.
@@ -36,8 +40,6 @@ func.func @separate_head256_page32(
       tensor<2x512xf16>, tensor<32x32x1x256xf16>,
       tensor<32x32x1x256xf16>
 }
-
-// -----
 
 // CHECK-LABEL: func.func @separate_head256_page64
 // CHECK: hip.paged_attention_separate

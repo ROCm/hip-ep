@@ -131,10 +131,8 @@ struct QwenHybridToHip : RewritePattern {
         return reject("requires five inputs/two outputs, or capture_count and "
                       "a third output with positive compact capacity");
       auto x = dyn_cast<RankedTensorType>(op->getOperand(0).getType());
-      if (!x || x.getRank() != 2 || x.getDimSize(1) <= 0)
-        return reject("requires a statically known channel count");
-      const int64_t channels = x.getDimSize(1);
-      if (!tensorMatches(op->getOperand(0), activationType, {-1, channels}) ||
+      const int64_t channels = x && x.getRank() == 2 ? x.getDimSize(1) : 0;
+      if (channels <= 0 ||
           !tensorMatches(op->getOperand(1), activationType, {channels, 1, 4}) ||
           !tensorMatches(op->getOperand(2), i32, {-1}) ||
           !tensorMatches(op->getOperand(3), activationType, {channels}) ||
@@ -142,10 +140,17 @@ struct QwenHybridToHip : RewritePattern {
                          {-1, channels, 3}) ||
           !compatibleShape(op->getResult(0), op->getOperand(0)) ||
           !compatibleShape(op->getResult(1), op->getOperand(4)) ||
-          !stringIs("activation", "silu", ""))
-        return reject(
-            "requires matching FP16/FP32 packed kernel-4 convolution, SiLU, "
-            "int32 cumulative lengths and three-element carry");
+          !stringIs("activation", "silu", "") || integer("dilation", 1) != 1) {
+        constexpr StringLiteral reason =
+            "requires matching FP16/FP32 packed kernel-4 convolution, bias, "
+            "SiLU, unit dilation, int32 cumulative lengths and three-element "
+            "carry";
+        // Let the upstream pattern handle other non-capture convolutions.
+        // Capture without bias is left unconverted, as on the upstream path.
+        if (!capture || isa<NoneType>(op->getOperand(3).getType()))
+          return rewriter.notifyMatchFailure(op, reason);
+        return reject(reason);
+      }
       target = "hip.varlen_causal_conv";
       anchors = {0, 4};
       if (capture) {

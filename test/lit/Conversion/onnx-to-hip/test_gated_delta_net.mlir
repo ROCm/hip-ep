@@ -177,5 +177,7 @@ module {
   // CHECK-LABEL: func.func @gdn_varlen
   // CHECK: %[[T:.*]] = tensor.dim %{{.*}}, %{{.*}} : tensor<?x10240xf16>
   // CHECK: %[[OUT:.*]] = tensor.empty(%[[T]]) : tensor<?x48x128xf16>
-  // CHECK: %[[R:.*]]:2 = hip.gated_delta_net(%{{.*}}) ins(%{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}, %{{.*}} : tensor<?x10240xf16>, tensor<?x48xf32>, tensor<?x48xf32>, tensor<?x48x128x128xf32>, tensor<48xf32>, tensor<48xf32>) cu(%{{.*}} : tensor<?xi32>) outs(%[[OUT]], %{{.*}} : tensor<?x48x128xf16>, tensor<?x48x128x128xf32>)
+  // CHECK: %[[R:.*]]:2 = "hip.varlen_gated_delta_net"(%{{[^,]+}}, %[[QKV:[^,]+]], %[[QKV]], %[[QKV]], {{.*}}, %[[OUT]], %{{[^)]+}})
+  // CHECK-SAME: key_heads = 16 : i64, packed_qkv = 1 : i64, scale = {{.*}}, value_heads = 48 : i64
+  // CHECK: return %[[R]]#0, %[[R]]#1
 }

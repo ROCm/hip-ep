@@ -57,7 +57,7 @@ module {
                          %cu: tensor<?xi32>, %bias: tensor<10240xf16>,
                          %past: tensor<?x10240x3xf16>)
       -> (tensor<?x10240xf16>, tensor<?x10240x3xf16>) {
-    // expected-error @+1 {{requires matching FP16/FP32 packed kernel-4 convolution, SiLU, int32 cumulative lengths and three-element carry}}
+    // expected-error @+1 {{initial_state dim 2 must be (kernel_size - 1) * dilation = 2}}
     %y:2 = "onnx.Custom"(%x, %w, %cu, %bias, %past) {
       function_name = "VarlenCausalConvWithState",
       domain_name = "com.microsoft", activation = "silu"
@@ -65,6 +65,21 @@ module {
          tensor<10240xf16>, tensor<?x10240x3xf16>)
         -> (tensor<?x10240xf16>, tensor<?x10240x3xf16>)
     return %y#0, %y#1 : tensor<?x10240xf16>, tensor<?x10240x3xf16>
+  }
+
+  func.func @conv_dilated_short_carry(%x: tensor<?x4xf16>,
+                                      %w: tensor<4x1x4xf16>,
+                                      %cu: tensor<?xi32>,
+                                      %bias: tensor<4xf16>,
+                                      %past: tensor<?x4x3xf16>)
+      -> (tensor<?x4xf16>, tensor<?x4x3xf16>) {
+    // expected-error @+1 {{initial_state dim 2 must be (kernel_size - 1) * dilation = 6}}
+    %y:2 = "onnx.Custom"(%x, %w, %cu, %bias, %past) {
+      function_name = "VarlenCausalConvWithState",
+      domain_name = "com.microsoft", activation = "silu", dilation = 2 : si64
+    } : (tensor<?x4xf16>, tensor<4x1x4xf16>, tensor<?xi32>, tensor<4xf16>,
+         tensor<?x4x3xf16>) -> (tensor<?x4xf16>, tensor<?x4x3xf16>)
+    return %y#0, %y#1 : tensor<?x4xf16>, tensor<?x4x3xf16>
   }
 
   func.func @gdn_bf16(%q: tensor<?x16x128xbf16>, %k: tensor<?x16x128xbf16>,

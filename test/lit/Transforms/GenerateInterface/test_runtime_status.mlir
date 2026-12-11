@@ -21,6 +21,7 @@ module attributes {hipdnn.input_count = 0 : i64, hipdnn.input_shapes = [],
   // CHECK-NEXT: %[[FAILED:.*]] = llvm.icmp "ne" %[[FIRST]], %[[ZERO]] : i32
   // CHECK-NEXT: llvm.cond_br %[[FAILED]], ^[[BRANCH_ERR:bb[0-9]+]](%[[FIRST]] : i32), ^[[NEXT:bb[0-9]+]]
   // CHECK-NEXT: ^[[NEXT]]:
+  // CHECK-NEXT: llvm.call @hipdnn_ep_state_record_execution_status(%{{[^,]+}}, %[[FIRST]])
   // CHECK-NEXT: %[[SECOND:.*]] = llvm.call @wrap_second
   // CHECK: llvm.cond_br {{.*}}, ^[[BRANCH_ERR]](%[[SECOND]] : i32),
   // CHECK: ^[[BRANCH_ERR]](%[[ERR:.*]]: i32):

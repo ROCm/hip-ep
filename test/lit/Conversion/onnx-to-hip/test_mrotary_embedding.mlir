@@ -75,8 +75,9 @@ module {
 
   // CHECK-LABEL: func.func @mrope_packed_batching
   // CHECK-NOT: onnx.Custom
-  // CHECK: hip.mrotary_embedding
-  // CHECK-SAME: {mrope_layout = 1 : i64, mrope_section = [11, 11, 10], num_heads = 24 : i64, rotary_embedding_dim = 64 : i64}
+  // CHECK: %[[PACKED:.*]] = "hip.packed_mrotary_embedding"(
+  // CHECK-SAME: <{num_heads = 24 : i64}>
+  // CHECK: return %[[PACKED]] : tensor<1x?x6144xf32>
 
   func.func @mrope_interleaved_attr(
       %x: tensor<1x1x512xf16>,

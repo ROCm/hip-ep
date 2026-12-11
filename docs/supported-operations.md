@@ -154,7 +154,7 @@ continues to support sigmoid gating.
 
 | Operation (`com.microsoft`) | Contract |
 |---|---|
-| VarlenCausalConvWithState | Matching FP16 or FP32 `[tokens, channels]`, kernel-4 depthwise weights, bias, SiLU, int32 cumulative lengths, and same-type `[batch, channels, 3]` carry. |
+| VarlenCausalConvWithState | The Qwen path uses matching FP16 or FP32 `[tokens, channels]`, kernel-4 depthwise weights, bias, SiLU, unit dilation, int32 cumulative lengths, and same-type `[batch, channels, 3]` carry. Other non-capture forms use the upstream conversion when supported. |
 | GatedDeltaNet | Matching FP16 or FP32 separate Q/K/V `[tokens, heads, 128]`, or packed QKV `[tokens, (2 * key_heads + value_heads) * 128]` with key and value omitted; head size 128, value-head count divisible by key-head count, Qwen decay and sigmoid beta, FP32 V-major `[batch, value_heads, 128, 128]` recurrent state. Q/K L2 normalization uses the ORT operator's `1e-12` epsilon. |
 | GatedRMSNorm | Matching FP16 or FP32 input/gate with a statically known common width, 128-element groups, FP32 variance/SiLU gating arithmetic, and a positive finite epsilon. Sigmoid gating is unsupported. |
 | MRotaryEmbedding | Packed FP32 `[1, tokens, heads * 256]`, int64 `[3, 1, tokens]` positions, partial rotary width 64, unit scale, layout 1, sections `[11, 11, 10]`, and FP32 caches of statically known width 32. Remaining head dimensions pass through unchanged. |
