@@ -310,18 +310,45 @@ struct SsmScanOpLowering : public ConvertOpToLLVMPattern<SsmScanOp> {
     auto statesType = cast<MemRefType>(op.getStates().getType());
     auto xType = cast<MemRefType>(op.getX().getType());
     auto bType = cast<MemRefType>(op.getB().getType());
-    return callWrapper(
-        op, kWrapSsmScan, adaptor.getCtx(),
-        {adaptor.getStates(), adaptor.getX(), adaptor.getDt(), adaptor.getA(),
-         adaptor.getB(), adaptor.getC(), adaptor.getIds(), adaptor.getOutput()},
-        {getMemRefDimSize(statesType, 0, adaptor.getStates(), rewriter, loc),
-         getMemRefDimSize(xType, 0, adaptor.getX(), rewriter, loc),
-         getMemRefDimSize(xType, 1, adaptor.getX(), rewriter, loc),
-         createI64(rewriter, loc, xType.getDimSize(2)),
-         createI64(rewriter, loc, xType.getDimSize(3)),
-         createI64(rewriter, loc, bType.getDimSize(2)),
-         createI64(rewriter, loc, statesType.getDimSize(3))},
-        rewriter);
+    // x, B and C as their first elements and their sequence and token
+    // strides: they may be columns of one packed row.
+    SmallVector<Value> scalars{
+        getMemRefDimSize(statesType, 0, adaptor.getStates(), rewriter, loc),
+        getMemRefDimSize(xType, 0, adaptor.getX(), rewriter, loc),
+        getMemRefDimSize(xType, 1, adaptor.getX(), rewriter, loc),
+        createI64(rewriter, loc, xType.getDimSize(2)),
+        createI64(rewriter, loc, xType.getDimSize(3)),
+        createI64(rewriter, loc, bType.getDimSize(2)),
+        createI64(rewriter, loc, statesType.getDimSize(3))};
+    for (auto [value, descriptor] : {std::pair{op.getX(), adaptor.getX()},
+                                     {op.getB(), adaptor.getB()},
+                                     {op.getC(), adaptor.getC()}}) {
+      Value data =
+          extractMemRefDataPtr(descriptor, cast<MemRefType>(value.getType()),
+                               getTypeConverter(), rewriter, loc);
+      if (!data)
+        return rewriter.notifyMatchFailure(op, "unsupported element type");
+      MemRefDescriptor memref(descriptor);
+      scalars.push_back(data);
+      scalars.push_back(memref.stride(rewriter, loc, 0));
+      scalars.push_back(memref.stride(rewriter, loc, 1));
+    }
+    // An optional operand's pointer, or null.
+    auto optional = [&](Value operand, Value converted) -> Value {
+      return operand ? extractContiguousMemRefPtr(converted, rewriter, loc)
+                     : LLVM::ZeroOp::create(rewriter, loc, getPtrType())
+                           .getResult();
+    };
+    const bool finalStates = op.getOutputs().size() == 2;
+    scalars.push_back(optional(op.getSkip(), adaptor.getSkip()));
+    scalars.push_back(optional(op.getDtBias(), adaptor.getDtBias()));
+    scalars.push_back(
+        optional(finalStates ? op.getOutputs()[1] : Value(),
+                 finalStates ? adaptor.getOutputs()[1] : Value()));
+    return callWrapper(op, kWrapSsmScan, adaptor.getCtx(),
+                       {adaptor.getStates(), adaptor.getDt(), adaptor.getA(),
+                        adaptor.getIds(), adaptor.getOutputs()[0]},
+                       scalars, rewriter);
   }
 };
 

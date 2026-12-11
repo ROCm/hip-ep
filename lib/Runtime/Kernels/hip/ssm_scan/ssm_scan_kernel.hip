@@ -42,18 +42,28 @@ __device__ __forceinline__ float softplus(float x) {
   return x <= 20.0F ? log1pf(expf(x)) : x;
 }
 
+/// Where x, B and C are read: a sequence's and a token's strides (elements),
+/// the heads (groups) and their values dense within a token.
+struct Strides {
+  int64_t xSequence, xToken, bSequence, bToken, cSequence, cToken;
+};
+
 // One wave per (sequence, head, head-width row): the lanes split the state
 // channels, `Channels` a lane (0: any width up to kChannelsPerLane a lane, with
-// bounds checks), and the tokens are walked in order.
+// bounds checks), and the tokens are walked in order. `skip` (one value a
+// head, or null) adds skip[h] * x to each output; `dtBias` (one value a head,
+// or null) is added to dt. `finalStates` may be
+// `states`: each lane reads its channels before it writes them.
 template <int Channels>
 __global__ void __launch_bounds__(kThreads) ssmScanKernel(
-    const float *__restrict__ states, const float *__restrict__ x,
+    const float *states, const float *__restrict__ x,
     const float *__restrict__ dt, const float *__restrict__ a,
     const float *__restrict__ b, const float *__restrict__ c,
-    const int32_t *__restrict__ ids, float *__restrict__ output,
-    float *__restrict__ finalStates, int64_t stateRows, int64_t sequenceCount,
-    int64_t tokenCount, int64_t headCount, int64_t headWidth,
-    int64_t groupCount, int64_t stateWidth, int *deviceErrorFlag) {
+    const int32_t *__restrict__ ids, const float *__restrict__ skip,
+    const float *__restrict__ dtBias, float *__restrict__ output, float *finalStates, Strides strides,
+    int64_t stateRows, int64_t sequenceCount, int64_t tokenCount,
+    int64_t headCount, int64_t headWidth, int64_t groupCount,
+    int64_t stateWidth, int *deviceErrorFlag) {
   constexpr int kSlots = Channels > 0 ? Channels : kChannelsPerLane;
   const int lane = threadIdx.x % warpSize;
   const int64_t row =
@@ -85,20 +95,22 @@ __global__ void __launch_bounds__(kThreads) ssmScanKernel(
   }
 
   const float decay = a[head];
-  const int64_t bcRow = groupCount * stateWidth;
+  const float skipped = skip ? skip[head] : 0.0F;
+  const float bias = dtBias ? dtBias[head] : 0.0F;
   const float *xRow =
-      x + ((sequence * tokenCount) * headCount + head) * headWidth + column;
+      x + sequence * strides.xSequence + head * headWidth + column;
   const float *dtRow = dt + sequence * tokenCount * headCount + head;
-  const float *bRow = b + sequence * tokenCount * bcRow + group * stateWidth;
-  const float *cRow = c + sequence * tokenCount * bcRow + group * stateWidth;
+  const float *bRow = b + sequence * strides.bSequence + group * stateWidth;
+  const float *cRow = c + sequence * strides.cSequence + group * stateWidth;
   float *outputs = output + (sequence * tokenCount * headCount + head) * headWidth +
                    column;
   for (int64_t token = 0; token < tokenCount; ++token) {
-    const float step = softplus(dtRow[token * headCount]);
+    const float step = softplus(dtRow[token * headCount] + bias);
     const float decayed = expf(step * decay);
-    const float input = xRow[token * headCount * headWidth] * step;
-    const float *bToken = bRow + token * bcRow;
-    const float *cToken = cRow + token * bcRow;
+    const float value = xRow[token * strides.xToken];
+    const float input = value * step;
+    const float *bToken = bRow + token * strides.bToken;
+    const float *cToken = cRow + token * strides.cToken;
     float sum = 0.0F;
 #pragma unroll
     for (int k = 0; k < kSlots; ++k) {
@@ -110,7 +122,8 @@ __global__ void __launch_bounds__(kThreads) ssmScanKernel(
     }
     sum = waveSum(sum);
     if (lane == 0)
-      outputs[token * headCount * headWidth] = sum;
+      outputs[token * headCount * headWidth] =
+          skip ? sum + skipped * value : sum;
   }
 
 #pragma unroll
@@ -131,24 +144,23 @@ bool checkedMultiply(int64_t lhs, int64_t rhs, int64_t &result) {
 
 } // namespace
 
-extern "C" int hip_ssm_scan_f32(void *stream, const float *states,
-                                const float *x, const float *dt, const float *a,
-                                const float *b, const float *c,
-                                const int32_t *ids, float *output,
-                                int64_t state_rows, int64_t sequence_count,
-                                int64_t token_count, int64_t head_count,
-                                int64_t head_width, int64_t group_count,
-                                int64_t state_width, void *device_error_flag) {
+extern "C" int hip_ssm_scan_strided_f32(
+    void *stream, const float *states, const float *x, const float *dt,
+    const float *a, const float *b, const float *c, const int32_t *ids,
+    const float *skip, const float *dt_bias, float *output,
+    float *final_states, const int64_t *strides, int64_t state_rows, int64_t sequence_count,
+    int64_t token_count, int64_t head_count, int64_t head_width,
+    int64_t group_count, int64_t state_width, void *device_error_flag) {
   int64_t rows = 0;
   int64_t outputs = 0;
-  if (!states || !x || !dt || !a || !b || !c || !ids || !output ||
+  if (!states || !x || !dt || !a || !b || !c || !ids || !output || !strides ||
       !device_error_flag || state_rows <= 0 || sequence_count < 0 ||
       token_count < 0 || head_width <= 0 || group_count <= 0 ||
       state_width <= 0 || head_count <= 0 || head_count % group_count != 0 ||
       !checkedMultiply(sequence_count, head_count, rows) ||
       !checkedMultiply(rows, head_width, rows) ||
       !checkedMultiply(rows, token_count, outputs)) {
-    std::fprintf(stderr, "[custom_kernels] hip_ssm_scan_f32: invalid argument\n");
+    std::fprintf(stderr, "[custom_kernels] hip_ssm_scan_strided_f32: invalid argument\n");
     return -1;
   }
   if (rows == 0)
@@ -160,12 +172,12 @@ extern "C" int hip_ssm_scan_f32(void *stream, const float *states,
           hipSuccess ||
       warp <= 0) {
     std::fprintf(stderr,
-                 "[custom_kernels] hip_ssm_scan_f32: cannot query the device\n");
+                 "[custom_kernels] hip_ssm_scan_strided_f32: cannot query the device\n");
     return -1;
   }
   if (state_width > static_cast<int64_t>(kChannelsPerLane) * warp) {
     std::fprintf(stderr,
-                 "[custom_kernels] hip_ssm_scan_f32: state width %lld exceeds "
+                 "[custom_kernels] hip_ssm_scan_strided_f32: state width %lld exceeds "
                  "%d a wave\n",
                  static_cast<long long>(state_width), kChannelsPerLane * warp);
     return -1;
@@ -173,18 +185,22 @@ extern "C" int hip_ssm_scan_f32(void *stream, const float *states,
   const int64_t rowsPerBlock = kThreads / warp;
   const int64_t blocks = (rows + rowsPerBlock - 1) / rowsPerBlock;
   if (blocks > std::numeric_limits<unsigned int>::max()) {
-    std::fprintf(stderr, "[custom_kernels] hip_ssm_scan_f32: grid overflow\n");
+    std::fprintf(stderr, "[custom_kernels] hip_ssm_scan_strided_f32: grid overflow\n");
     return -1;
   }
-  // The final states follow the outputs.
-  float *finalStates = output + outputs;
+  // The final states follow the outputs, unless they have a place of their
+  // own.
+  float *finalStates = final_states ? final_states : output + outputs;
+  const Strides layout{strides[0], strides[1], strides[2],
+                       strides[3], strides[4], strides[5]};
   const auto launch = [&](auto kernel) {
     (void)hipGetLastError();
     hipLaunchKernelGGL(kernel, dim3(static_cast<unsigned int>(blocks)),
                        dim3(kThreads), 0, static_cast<hipStream_t>(stream),
-                       states, x, dt, a, b, c, ids, output, finalStates,
-                       state_rows, sequence_count, token_count, head_count,
-                       head_width, group_count, state_width,
+                       states, x, dt, a, b, c, ids, skip, dt_bias, output,
+                       finalStates,
+                       layout, state_rows, sequence_count, token_count,
+                       head_count, head_width, group_count, state_width,
                        static_cast<int *>(device_error_flag));
     return hipGetLastError();
   };
@@ -198,7 +214,7 @@ extern "C" int hip_ssm_scan_f32(void *stream, const float *states,
   else
     error = launch(ssmScanKernel<0>);
   if (error != hipSuccess) {
-    std::fprintf(stderr, "[custom_kernels] hip_ssm_scan_f32: launch failed (%s)\n",
+    std::fprintf(stderr, "[custom_kernels] hip_ssm_scan_strided_f32: launch failed (%s)\n",
                  hipGetErrorString(error));
     return static_cast<int>(error);
   }

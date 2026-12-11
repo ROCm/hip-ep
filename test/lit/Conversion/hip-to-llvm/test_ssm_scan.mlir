@@ -3,13 +3,15 @@
 
 // GGML's selective scan calls its wrapper with bare pointers, the state rows,
 // the sequences and tokens, the heads and their width, the groups and the
-// state width.
+// state width; then x, B and C each as its first element and its sequence and
+// token strides (they may be columns of one packed row), and the optional D
+// skip, dt bias and final states (null here).
 //
 // REQUIRES: hip_ggml
 // RUN: hip-mlir-opt --convert-hip-to-llvm %s | FileCheck %s
 
 // CHECK-LABEL: llvm.func @scan
-// CHECK: llvm.call @wrap_ssm_scan({{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64, i64, i64) -> i32
+// CHECK: llvm.call @wrap_ssm_scan({{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64, i64, i64, !llvm.ptr, i64, i64, !llvm.ptr, i64, i64, !llvm.ptr, i64, i64, !llvm.ptr, !llvm.ptr, !llvm.ptr) -> i32
 func.func @scan(%ctx: !hip.context, %s: memref<3x4x8x16xf32, 1>,
                 %x: memref<1x?x4x8xf32, 1>, %dt: memref<1x1x?x4xf32, 1>,
                 %a: memref<1x1x4x1xf32, 1>, %b: memref<1x?x2x16xf32, 1>,
