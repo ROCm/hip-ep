@@ -396,9 +396,9 @@ A transpose that reads its source through an `expand_shape` is judged on the
 input side by the stride at which it reads its output innermost dimension
 instead of by the input innermost extent. This is the form the canonicalizer
 gives two transposes separated by a reshape once it composes them into one
-(`lib/Dialect/IR/HipTransposeReshapeCanonicalize.cpp`): the input innermost
-dimension is often a short fragment left in place, while the output innermost
-dimension is gathered at a large stride.
+(`lib/Dialect/Hip/IR/HipTransposeReshapeCanonicalize.cpp`): the input
+innermost dimension is often a short fragment left in place, while the output
+innermost dimension is gathered at a large stride.
 The peeled transposes are:
 
 - a result transpose, with the static reshapes around it, that only module

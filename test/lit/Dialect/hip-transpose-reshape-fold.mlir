@@ -8,7 +8,7 @@
 // `FoldTransposeReshapeTranspose` -- two transposes separated by an
 // expand_shape or collapse_shape compose into one when the reshape can move to
 // the other side of one of them. See
-// lib/Dialect/IR/HipTransposeReshapeCanonicalize.cpp.
+// lib/Dialect/Hip/IR/HipTransposeReshapeCanonicalize.cpp.
 
 module {
   // Positive, split: the expand moves onto the input, which splits the dims it
