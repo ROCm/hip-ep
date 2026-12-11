@@ -11,6 +11,8 @@
 #include "hip/Dialect/IR/HipDialect.h"
 #include "hip/Dialect/IR/HipKQuant.h"
 
+#include "mlir/IR/TypeUtilities.h"
+
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/Support/MathExtras.h"
 
@@ -296,6 +298,22 @@ LogicalResult QuantizeQ8_1Op::verify() {
   if (failed(verifyQ8Activation(*this, outputType, k)) ||
       failed(verifyRowPrefix(*this, activationType, outputType)))
     return failure();
+  if (!kquant::getQuantizeActivationId(getInputActivation()))
+    return emitOpError(
+        "requires input_activation \"none\", \"silu\" or \"relu_sqr\"");
+  if (!kquant::getQuantizeGateId(getGateActivation()))
+    return emitOpError("requires gate_activation \"none\" or \"sigmoid\"");
+  if (!getInputScaleAttr().getValue().isFinite())
+    return emitOpError("requires a finite input_scale");
+  if (Value gate = getGate()) {
+    auto gateType = cast<ShapedType>(gate.getType());
+    if (!hasIdentityMemRefLayout(gate) || !gateType.getElementType().isF32() ||
+        gateType.getRank() != activationType.getRank() ||
+        failed(mlir::verifyCompatibleShape(gateType.getShape(),
+                                           activationType.getShape())))
+      return emitOpError(
+          "requires an identity-layout f32 gate of the activation's shape");
+  }
   return success();
 }
 

@@ -132,6 +132,28 @@ inline std::optional<int64_t> getGluActivationId(llvm::StringRef activation) {
   return std::nullopt;
 }
 
+/// The kernels' identifier (hip_kquant_quantize_input_t) of
+/// hip.quantize_q8_1's input_activation: "none", "silu" or "relu_sqr".
+inline std::optional<int64_t>
+getQuantizeActivationId(llvm::StringRef activation) {
+  if (activation == "none")
+    return HIP_KQUANT_QUANTIZE_INPUT_NONE;
+  if (activation == "silu")
+    return HIP_KQUANT_QUANTIZE_INPUT_SILU;
+  if (activation == "relu_sqr")
+    return HIP_KQUANT_QUANTIZE_INPUT_RELU_SQR;
+  return std::nullopt;
+}
+/// The kernels' identifier (hip_kquant_quantize_gate_t) of
+/// hip.quantize_q8_1's gate_activation: "none" or "sigmoid".
+inline std::optional<int64_t> getQuantizeGateId(llvm::StringRef activation) {
+  if (activation == "none")
+    return HIP_KQUANT_QUANTIZE_GATE_NONE;
+  if (activation == "sigmoid")
+    return HIP_KQUANT_QUANTIZE_GATE_SIGMOID;
+  return std::nullopt;
+}
+
 } // namespace kquant
 
 /// The head dimensions hip.token_major_gqa has a kernel for

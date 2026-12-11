@@ -29,9 +29,9 @@ struct FuseAddRmsNormQ8 final : OpRewritePattern<QuantizeQ8_1Op> {
 
   LogicalResult matchAndRewrite(QuantizeQ8_1Op quantize,
                                 PatternRewriter &rewriter) const override {
-    if (quantize.getResultTensors().size() != 1)
+    if (quantize.getResultTensors().size() != 1 || !isPlainQuantize(quantize))
       return rewriter.notifyMatchFailure(quantize,
-                                         "requires one Q8_1 tensor result");
+                                         "requires one plain Q8_1 result");
     Value normalized = quantize.getActivation();
     auto rmsNorm = normalized.getDefiningOp<RmsNormOp>();
     if (!rmsNorm || rmsNorm.getResultTensors().size() != 1 ||
@@ -262,7 +262,8 @@ struct QuantizeBeforeReshape final : OpRewritePattern<QuantizeQ8_1Op> {
   LogicalResult matchAndRewrite(QuantizeQ8_1Op quantize,
                                 PatternRewriter &rewriter) const override {
     Operation *reshape = quantize.getActivation().getDefiningOp();
-    if (quantize.getResultTensors().size() != 1 || !reshape ||
+    if (quantize.getResultTensors().size() != 1 || !isPlainQuantize(quantize) ||
+        !reshape ||
         !isa<tensor::ReshapeOp, tensor::ExpandShapeOp, tensor::CollapseShapeOp>(
             reshape))
       return failure();
@@ -316,7 +317,7 @@ struct ShareQuantizedRows final : OpRewritePattern<QuantizeQ8_1Op> {
 
   LogicalResult matchAndRewrite(QuantizeQ8_1Op quantize,
                                 PatternRewriter &rewriter) const override {
-    if (quantize.getResultTensors().size() != 1)
+    if (quantize.getResultTensors().size() != 1 || !isPlainQuantize(quantize))
       return failure();
     auto function = quantize->getParentOfType<func::FuncOp>();
     if (!function)
@@ -324,7 +325,8 @@ struct ShareQuantizedRows final : OpRewritePattern<QuantizeQ8_1Op> {
     DominanceInfo dominance(function);
     for (Operation *user : quantize.getActivation().getUsers()) {
       auto other = dyn_cast<QuantizeQ8_1Op>(user);
-      if (!other || other == quantize || other.getK() != quantize.getK() ||
+      if (!other || other == quantize || !isPlainQuantize(other) ||
+          other.getK() != quantize.getK() ||
           other.getCtx() != quantize.getCtx() ||
           other.getResultTensors().size() != 1 ||
           other.getResultTensors()[0].getType() !=
@@ -339,6 +341,56 @@ struct ShareQuantizedRows final : OpRewritePattern<QuantizeQ8_1Op> {
   }
 };
 
+/// A packed projection of F32 rows that are quantized anyway (for another
+/// projection, a routed one say): the product reads those Q8_1 blocks rather
+/// than quantizing the rows again inside.
+struct ReadSharedQuantizedRows final : OpRewritePattern<KQuantMatmulOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(KQuantMatmulOp matmul,
+                                PatternRewriter &rewriter) const override {
+    // hip_kquant_matmul's Q5_K product reads the activation's sums as a
+    // prepared Q8_1 activation of one row does not hold them.
+    if (matmul.getResultTensors().size() != 1 || matmul.getFormat() == "q5_k")
+      return failure();
+    Value activation = matmul.getActivation();
+    auto activationType = dyn_cast<RankedTensorType>(activation.getType());
+    const int64_t k = matmul.getK();
+    if (!activationType || activationType.getShape().back() != k)
+      return failure();
+    auto shared = llvm::find_if(activation.getUsers(), [&](Operation *user) {
+      auto quantize = dyn_cast<QuantizeQ8_1Op>(user);
+      return quantize && quantize.getActivation() == activation &&
+             isPlainQuantize(quantize) && quantize.getK() == k &&
+             quantize.getCtx() == matmul.getCtx() &&
+             quantize.getResultTensors().size() == 1;
+    });
+    if (shared == activation.getUsers().end())
+      return failure();
+    // A quantization of its own, at the product: ShareQuantizedRows keeps
+    // the earlier of the two.
+    auto q8Type = cast<RankedTensorType>(
+        cast<QuantizeQ8_1Op>(*shared).getResultTensors()[0].getType());
+    Value init =
+        createGgmlEmptyTensor(rewriter, matmul.getLoc(), q8Type, activation);
+    if (!init)
+      return failure();
+    Value quantized = QuantizeQ8_1Op::create(
+                          rewriter, matmul.getLoc(), TypeRange{q8Type},
+                          matmul.getCtx(), activation, init, matmul.getKAttr())
+                          .getResultTensors()[0];
+    auto prepared = KQuantMatmulQ8_1Op::create(
+        rewriter, matmul.getLoc(), matmul.getCtx(), quantized,
+        matmul.getPackedWeights(), matmul.getOutput(), matmul.getKAttr(),
+        matmul.getNAttr(), matmul.getFormatAttr());
+    for (NamedAttribute attribute : matmul->getAttrs())
+      if (attribute.getName().getValue().starts_with("ggml."))
+        prepared->setAttr(attribute.getName(), attribute.getValue());
+    rewriter.replaceOp(matmul, prepared.getResultTensors());
+    return success();
+  }
+};
+
 } // namespace
 
 void populateHipAddRmsNormQ8FusionPatterns(RewritePatternSet &patterns) {
@@ -346,8 +398,9 @@ void populateHipAddRmsNormQ8FusionPatterns(RewritePatternSet &patterns) {
 }
 
 void populateHipShareQuantizedRowsPatterns(RewritePatternSet &patterns) {
-  patterns.add<QuantizeBeforeReshape, ShareQuantizedRows>(
-      patterns.getContext());
+  patterns
+      .add<QuantizeBeforeReshape, ShareQuantizedRows, ReadSharedQuantizedRows>(
+          patterns.getContext());
 }
 
 } // namespace hip

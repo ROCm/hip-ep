@@ -102,6 +102,13 @@ inline FailureOr<Value> getHipContext(Operation *op, PatternRewriter &) {
   return context;
 }
 
+/// Whether `quantize` quantizes its activation as it is: no scale, activation
+/// or gate on the way.
+inline bool isPlainQuantize(QuantizeQ8_1Op quantize) {
+  return !quantize.getGate() && quantize.getInputActivation() == "none" &&
+         quantize.getInputScale().convertToFloat() == 1.0f;
+}
+
 /// Create a DPS tensor.empty whose dynamic extents are taken positionally
 /// from a same-rank shaped value.
 inline Value createGgmlEmptyTensor(OpBuilder &builder, Location loc,
@@ -425,6 +432,11 @@ void populateHipProjectionMergingPatterns(RewritePatternSet &patterns);
 void populateHipShareQuantizedRowsPatterns(RewritePatternSet &patterns);
 void populateHipKQuantSwiGluFusionPatterns(RewritePatternSet &patterns);
 void populateHipKQuantMoeFusionPatterns(RewritePatternSet &patterns);
+/// Elementwise work that makes a packed projection's activation, done by its
+/// quantization (hip.quantize_q8_1's prologue).
+void populateHipQuantizePrologueFusionPatterns(RewritePatternSet &patterns);
+/// quantization (hip.quantize_q8_1's prologue).
+void populateHipQuantizePrologueFusionPatterns(RewritePatternSet &patterns);
 void populateGgmlLayoutConversionPatterns(RewritePatternSet &patterns);
 void populateGgmlComputeConversionPatterns(RewritePatternSet &patterns);
 void populateGgmlMatmulConversionPatterns(RewritePatternSet &patterns);

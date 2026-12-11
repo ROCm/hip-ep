@@ -227,6 +227,59 @@ __global__ void quantizeQ8_1Kernel(const float *__restrict__ activation,
   }
 }
 
+// quantizeQ8_1Kernel of a value made on the way (hip_quantize_q8_1_prologue):
+// act(activation * inputScale) times gateAct(gate) when there is a gate.
+__global__ void quantizeQ8_1PrologueKernel(const float *__restrict__ activation,
+                                           const float *__restrict__ gate,
+                                           Q8_1Block *__restrict__ quantized,
+                                           int64_t blockCount, int sumMode,
+                                           float inputScale,
+                                           int inputActivation,
+                                           int gateSigmoid) {
+  const int lane = threadIdx.x % warpSize;
+  const int waveInBlock = threadIdx.x / warpSize;
+  const int wavesPerBlock = blockDim.x / warpSize;
+  const int64_t blockIndex =
+      static_cast<int64_t>(blockIdx.x) * wavesPerBlock + waveInBlock;
+  if (blockIndex >= blockCount)
+    return;
+
+  float value = 0.0f;
+  if (lane < 32) {
+    value = activation[blockIndex * 32 + lane] * inputScale;
+    if (inputActivation == HIP_KQUANT_QUANTIZE_INPUT_SILU)
+      value = value * (1.0f / (1.0f + expf(-value)));
+    else if (inputActivation == HIP_KQUANT_QUANTIZE_INPUT_RELU_SQR) {
+      value = fmaxf(value, 0.0f);
+      value = value * value;
+    }
+    if (gate) {
+      float g = gate[blockIndex * 32 + lane];
+      if (gateSigmoid)
+        g = 1.0f / (1.0f + expf(-g));
+      value = value * g;
+    }
+  }
+  float maximum = waveReduceMax(fabsf(value));
+  maximum = __shfl(maximum, 0);
+  const float scale = maximum / 127.0f;
+  int quant = scale == 0.0f ? 0 : static_cast<int>(roundf(value / scale));
+  quant = quant < -127 ? -127 : (quant > 127 ? 127 : quant);
+  const int quantizedSum = waveReduceSum(quant);
+  if (lane < 32)
+    quantized[blockIndex].qs[lane] = static_cast<int8_t>(quant);
+  if (lane == 0) {
+    quantized[blockIndex].d = floatToHalfBits(scale);
+    if (sumMode == kSumIntegerForOneRow) {
+      const int16_t signedSum = static_cast<int16_t>(quantizedSum);
+      __builtin_memcpy(&quantized[blockIndex].s, &signedSum, sizeof(signedSum));
+    } else {
+      quantized[blockIndex].s =
+          floatToHalfBits(scale * static_cast<float>(quantizedSum));
+    }
+  }
+}
+
 // A row per workgroup of Threads: as many waves as there are, each Q8 block
 // of the row one wave's, so each wave quantizes K / 32 / waves of them one
 // after another.
@@ -2324,6 +2377,68 @@ extern "C" int hip_quantize_q8_1(void *stream, const float *activation,
   return launchQuantizeQ8_1(stream, activation,
                             static_cast<Q8_1Block *>(quantizedActivation), M, K,
                             batchCount, waveSize, kSumIntegerForOneRow);
+}
+
+extern "C" int hip_quantize_q8_1_prologue(
+    void *stream, const float *activation, void *quantizedActivation,
+    int64_t M, int64_t K, int64_t batchCount, float inputScale,
+    int inputActivation, const float *gate, int gateActivation) {
+  if (!activation || !quantizedActivation) {
+    std::fprintf(stderr,
+                 "[custom_kernels] hip_quantize_q8_1_prologue: null tensor\n");
+    return -1;
+  }
+  int64_t totalRows = 0;
+  if (!validRowCount(M, batchCount, totalRows) || K <= 0 ||
+      K % kQ8BlockElements != 0 ||
+      inputActivation < HIP_KQUANT_QUANTIZE_INPUT_NONE ||
+      inputActivation > HIP_KQUANT_QUANTIZE_INPUT_RELU_SQR ||
+      gateActivation < HIP_KQUANT_QUANTIZE_GATE_NONE ||
+      gateActivation > HIP_KQUANT_QUANTIZE_GATE_SIGMOID ||
+      !std::isfinite(inputScale)) {
+    std::fprintf(stderr,
+                 "[custom_kernels] hip_quantize_q8_1_prologue: dimensions "
+                 "must be positive, K divisible by 32, and the activations "
+                 "known\n");
+    return -1;
+  }
+  if (reinterpret_cast<uintptr_t>(quantizedActivation) % alignof(Q8_1Block) !=
+      0) {
+    std::fprintf(stderr, "[custom_kernels] hip_quantize_q8_1_prologue: "
+                         "output is not Q8_1-aligned\n");
+    return -1;
+  }
+  size_t ignoredBytes = 0;
+  if (!q8ScratchSize(M, K, batchCount, ignoredBytes)) {
+    std::fprintf(stderr, "[custom_kernels] hip_quantize_q8_1_prologue: Q8_1 "
+                         "byte size overflow\n");
+    return -1;
+  }
+  const int waveSize = deviceWaveSize();
+  if ((waveSize != 32 && waveSize != 64) || kThreads % waveSize != 0) {
+    std::fprintf(stderr,
+                 "[custom_kernels] hip_quantize_q8_1_prologue: unsupported "
+                 "wave size %d\n",
+                 waveSize);
+    return -1;
+  }
+  const int wavesPerBlock = kThreads / waveSize;
+  const int64_t blockCount = totalRows * (K / kQ8BlockElements);
+  const int64_t grid =
+      blockCount / wavesPerBlock + (blockCount % wavesPerBlock != 0);
+  if (grid > static_cast<int64_t>(std::numeric_limits<unsigned>::max())) {
+    std::fprintf(stderr,
+                 "[custom_kernels] hip_quantize_q8_1_prologue: grid overflow\n");
+    return -1;
+  }
+  (void)hipGetLastError();
+  hipLaunchKernelGGL(quantizeQ8_1PrologueKernel,
+                     dim3(static_cast<unsigned>(grid)), dim3(kThreads), 0,
+                     static_cast<hipStream_t>(stream), activation, gate,
+                     static_cast<Q8_1Block *>(quantizedActivation), blockCount,
+                     resolveQ8SumMode(kSumIntegerForOneRow, totalRows),
+                     inputScale, inputActivation, gateActivation);
+  return static_cast<int>(hipGetLastError());
 }
 
 extern "C" int hip_skip_rms_norm_q8_1(
