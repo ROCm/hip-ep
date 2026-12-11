@@ -9,9 +9,9 @@ A MatMul followed by an Add of a [N] row bias is fused into one hip.matmul
 with a bias operand. Each test runs the fused graph on the EP and compares it
 to the ORT CPU reference.
 
-The Gemm tests cover the gemm -> matmul rewrite: a Gemm with a row bias (any
-supported float type) and a bias-less f64 Gemm, which has to stay a gemm
-because the runtime matmul has no f64.
+The Gemm tests cover the gemm -> matmul rewrite: an f16/f32 Gemm with a row
+bias, and an f64 Gemm, which has to stay a gemm because the runtime matmul
+reads any width other than 2 as f32.
 """
 
 import numpy as np

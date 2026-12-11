@@ -90,8 +90,8 @@ func.func @full_c_stays_gemm(%ctx: !hip.context, %a: tensor<64x128xf32>,
 
 // -----
 
-// f64 has no runtime matmul (width 8): the gemm stays hip.gemm, with or
-// without a bias.
+// The runtime matmul tells f16 from f32 by element width only: f64 (width 8)
+// and bf16 (width 2, read as f16) stay hip.gemm.
 
 // CHECK-LABEL: func.func @f64_stays_gemm
 // CHECK:         hip.gemm
@@ -102,4 +102,17 @@ func.func @f64_stays_gemm(%ctx: !hip.context, %a: tensor<64x128xf64>,
   %y = hip.gemm(%ctx) ins(%a, %b : tensor<64x128xf64>, tensor<128x32xf64>)
       outs(%e : tensor<64x32xf64>) : tensor<64x32xf64>
   return %y : tensor<64x32xf64>
+}
+
+// -----
+
+// CHECK-LABEL: func.func @bf16_stays_gemm
+// CHECK:         hip.gemm
+// CHECK-NOT:     hip.matmul
+func.func @bf16_stays_gemm(%ctx: !hip.context, %a: tensor<64x128xbf16>,
+                           %b: tensor<128x32xbf16>) -> tensor<64x32xbf16> {
+  %e = tensor.empty() : tensor<64x32xbf16>
+  %y = hip.gemm(%ctx) ins(%a, %b : tensor<64x128xbf16>, tensor<128x32xbf16>)
+      outs(%e : tensor<64x32xbf16>) : tensor<64x32xbf16>
+  return %y : tensor<64x32xbf16>
 }
