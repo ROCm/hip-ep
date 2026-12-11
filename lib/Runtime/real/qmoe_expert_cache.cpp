@@ -6,12 +6,15 @@
 
 #include "../hipdnn_ep_runtime.h"
 #include "../runtime_state_internal.h"
+#include "hip/env.h"
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <climits>
 #include <cstdio>
 #include <cstring>
+#include <string>
 #include <vector>
 
 #ifdef _WIN32
@@ -154,6 +157,50 @@ struct Pool {
   }
 };
 
+enum Phase { kDecode = 0, kPrefill = 1 };
+
+// HIPDNN_EP_QMOE_EXPERT_STATS=1 totals, printed at session teardown. Host
+// times are steady_clock; device times are hipEvent pairs read back after the
+// next prepare's synchronize, so collecting them adds no synchronization.
+struct PhaseStats {
+  int64_t calls = 0;
+  int64_t routes = 0;
+  int64_t hits = 0;
+  int64_t cold_misses = 0;     // first use of this expert in the session
+  int64_t capacity_misses = 0; // resident before, evicted since
+  int64_t miss_bytes = 0;
+  double readback_ms = 0; // host wait for the routed ids
+  double host_ms = 0;     // host work from the wait to the slot-id upload
+  double read_ms = 0;     // mmap -> pinned staging copy, part of host_ms
+  // Host time in the expert hipMemcpyAsync calls, part of host_ms. The
+  // transfer itself runs on a copy engine that stream events do not bracket,
+  // so it shows up as device idle inside the bubble instead.
+  double h2d_ms = 0;
+  double moe_ms = 0;    // device: slot ids uploaded -> op end
+  double bubble_ms = 0; // device: ids copied to host -> slot-id upload
+  int64_t bubble_calls = 0;
+  // The same over calls without misses: no upload in the bubble, so what is
+  // left after host work is the synchronize round trip alone.
+  double hit_bubble_ms = 0;
+  double hit_host_ms = 0;
+  int64_t hit_calls = 0;
+};
+
+// Events of one slot-cache call. Calls alternate between two sets: a call
+// records its d2h event before synchronizing and only then collects the
+// previous call's set.
+struct PendingEvents {
+  bool valid = false;
+  bool has_op_end = false;
+  bool missed = false;
+  Phase phase = kDecode;
+  double host_ms = 0;
+  hipEvent_t d2h = nullptr;    // routed ids copied to the host
+  hipEvent_t resume = nullptr; // first enqueue after the host work
+  hipEvent_t prep_end = nullptr;
+  hipEvent_t op_end = nullptr;
+};
+
 struct Cache {
   int64_t num_nodes = 0;
   int64_t num_experts = 0;
@@ -177,7 +224,115 @@ struct Cache {
   uint8_t *staging = nullptr;
   size_t staging_cap = 0;
   std::vector<std::pair<int32_t, int32_t>> misses; // (slot, expert)
+
+  bool stats_on = false;
+  PhaseStats stats[2];
+  std::vector<bool> seen; // node * num_experts + expert
+  PendingEvents events[2];
+  int cur = 0;
+  double read_ms = 0; // set by loadMmap for the current call
+  double h2d_ms = 0;
+  FILE *dump = nullptr;
+  int64_t dump_seq = 0;
+
+  PendingEvents &ev() { return events[cur]; }
 };
+
+double msSince(std::chrono::steady_clock::time_point t0) {
+  return std::chrono::duration<double, std::milli>(
+             std::chrono::steady_clock::now() - t0)
+      .count();
+}
+
+float eventMs(hipEvent_t a, hipEvent_t b) {
+  float ms = 0;
+  return hipEventElapsedTime(&ms, a, b) == hipSuccess ? ms : 0.0f;
+}
+
+void collectEvents(Cache *c, PendingEvents &ev) {
+  if (!ev.valid) {
+    return;
+  }
+  PhaseStats &s = c->stats[ev.phase];
+  const float bubble = eventMs(ev.d2h, ev.resume);
+  s.host_ms += ev.host_ms;
+  s.bubble_ms += bubble;
+  ++s.bubble_calls;
+  if (!ev.missed) {
+    s.hit_bubble_ms += bubble;
+    s.hit_host_ms += ev.host_ms;
+    ++s.hit_calls;
+  }
+  if (ev.has_op_end) {
+    s.moe_ms += eventMs(ev.prep_end, ev.op_end);
+  }
+  ev.valid = false;
+}
+
+void recordResume(Cache *c, hipStream_t stream,
+                  std::chrono::steady_clock::time_point woke) {
+  PendingEvents &ev = c->ev();
+  if (c->stats_on && !ev.valid) {
+    ev.host_ms = msSince(woke);
+    (void)hipEventRecord(ev.resume, stream);
+    ev.valid = true;
+  }
+}
+
+void printStats(const Cache *c) {
+  static const char *const kNames[2] = {"decode", "prefill"};
+  if (c->resident) {
+    fprintf(stderr,
+            "[QMoE offload] mode=resident nodes=%lld experts=%lld "
+            "decode_calls=%lld prefill_calls=%lld\n",
+            (long long)c->num_nodes, (long long)c->num_experts,
+            (long long)c->stats[kDecode].calls,
+            (long long)c->stats[kPrefill].calls);
+    return;
+  }
+  int64_t slots = 0;
+  for (const auto &p : c->pools) {
+    slots += p.slots;
+  }
+  fprintf(stderr,
+          "[QMoE offload] mode=slots nodes=%lld experts=%lld slots=%lld "
+          "pools=%zu expert_bytes=%lld\n",
+          (long long)c->num_nodes, (long long)c->num_experts, (long long)slots,
+          c->pools.size(), (long long)c->expert_bytes);
+  for (int p = 0; p < 2; ++p) {
+    const PhaseStats &s = c->stats[p];
+    if (s.calls == 0) {
+      continue;
+    }
+    const int64_t misses = s.cold_misses + s.capacity_misses;
+    const double miss_mb = static_cast<double>(s.miss_bytes) / (1 << 20);
+    const double host_other = s.host_ms - s.read_ms - s.h2d_ms;
+    // Device idle per call beyond host work: the expert transfer plus the
+    // synchronize round trip. Over hit-only calls it is the round trip alone.
+    const double idle_us =
+        s.bubble_calls > 0
+            ? 1e3 * std::max(0.0, s.bubble_ms - s.host_ms) / s.bubble_calls
+            : 0.0;
+    const double sync_us =
+        s.hit_calls > 0
+            ? 1e3 * std::max(0.0, s.hit_bubble_ms - s.hit_host_ms) / s.hit_calls
+            : 0.0;
+    fprintf(
+        stderr,
+        "[QMoE offload] phase=%s calls=%lld routes=%lld hit=%lld "
+        "cold=%lld cap=%lld hit_rate=%.4f miss_mb=%.1f readback_ms=%.1f "
+        "read_ms=%.1f read_mbps=%.0f host_other_ms=%.1f h2d_ms=%.1f "
+        "moe_ms=%.1f bubble_ms=%.1f idle_us=%.1f sync_us=%.1f "
+        "hit_calls=%lld\n",
+        kNames[p], (long long)s.calls, (long long)s.routes, (long long)s.hits,
+        (long long)s.cold_misses, (long long)s.capacity_misses,
+        s.hits + misses > 0 ? static_cast<double>(s.hits) / (s.hits + misses)
+                            : 0.0,
+        miss_mb, s.readback_ms, s.read_ms,
+        s.read_ms > 0 ? miss_mb / (s.read_ms / 1e3) : 0.0, host_other, s.h2d_ms,
+        s.moe_ms, s.bubble_ms, idle_us, sync_us, (long long)s.hit_calls);
+  }
+}
 
 struct PrepareCtx {
   RuntimeState *state;
@@ -189,6 +344,25 @@ void destroyCache(RuntimeState *state) {
   auto *c = static_cast<Cache *>(state->qmoe_expert_cache);
   if (!c) {
     return;
+  }
+  if (c->stats_on) {
+    if (c->ev().valid) {
+      (void)hipStreamSynchronize(state->stream);
+      collectEvents(c, c->ev());
+    }
+    if (c->stats[kDecode].calls + c->stats[kPrefill].calls > 0) {
+      printStats(c);
+    }
+  }
+  for (PendingEvents &ev : c->events) {
+    for (hipEvent_t e : {ev.d2h, ev.resume, ev.prep_end, ev.op_end}) {
+      if (e) {
+        (void)hipEventDestroy(e);
+      }
+    }
+  }
+  if (c->dump) {
+    std::fclose(c->dump);
   }
   for (Pool &p : c->pools) {
     if (p.base) {
@@ -295,6 +469,33 @@ Cache *createCache(RuntimeState *state, const int64_t constants[kSegments],
             (long long)std::max<int64_t>(budget, 0), (long long)num_experts);
     delete c;
     return nullptr;
+  }
+
+  c->stats_on = hipdnn_ep::env_enabled("HIPDNN_EP_QMOE_EXPERT_STATS");
+  if (c->stats_on && !c->resident) {
+    c->seen.assign(all, false);
+    for (PendingEvents &ev : c->events) {
+      for (hipEvent_t *e : {&ev.d2h, &ev.resume, &ev.prep_end, &ev.op_end}) {
+        if (hipEventCreate(e) != hipSuccess) {
+          *e = nullptr;
+          c->stats_on = false;
+        }
+      }
+    }
+    if (!c->stats_on) {
+      fprintf(stderr, "[QMoE offload] stats disabled: hipEventCreate failed\n");
+    }
+  }
+  const std::string dump_path =
+      hipdnn_ep::env_string("HIPDNN_EP_QMOE_ROUTING_DUMP");
+  if (!dump_path.empty()) {
+    if (c->resident) {
+      fprintf(stderr, "[QMoE offload] routing dump needs the slot cache; every "
+                      "expert is resident, nothing is dumped\n");
+    } else if (!(c->dump = std::fopen(dump_path.c_str(), "wb"))) {
+      fprintf(stderr, "[QMoE offload] routing dump fopen failed: %s\n",
+              dump_path.c_str());
+    }
   }
 
   c->node_constants.resize(num_nodes);
@@ -446,6 +647,7 @@ int loadMmap(RuntimeState *state, Cache *c, int64_t node, Pool &pool,
     fprintf(stderr, "[QMoE offload] staging alloc of %zu bytes failed\n", need);
     return -1;
   }
+  const auto read_start = std::chrono::steady_clock::now();
   prefetch(state, c, node);
   for (int j = 0; j < kSegments; ++j) {
     const size_t sb = static_cast<size_t>(c->seg_bytes[j]);
@@ -457,6 +659,12 @@ int loadMmap(RuntimeState *state, Cache *c, int64_t node, Pool &pool,
       memcpy(c->staging + seg_off[j] + m * sb,
              src + static_cast<size_t>(c->misses[m].second) * sb, sb);
     }
+  }
+  const auto h2d_start = std::chrono::steady_clock::now();
+  if (c->stats_on) {
+    c->read_ms =
+        std::chrono::duration<double, std::milli>(h2d_start - read_start)
+            .count();
   }
   for (size_t m = 0; m < nm;) {
     size_t run = 1;
@@ -479,8 +687,27 @@ int loadMmap(RuntimeState *state, Cache *c, int64_t node, Pool &pool,
     }
     m += run;
   }
+  if (c->stats_on) {
+    c->h2d_ms = msSince(h2d_start);
+  }
   return 0;
 }
+
+void dumpRoutes(Cache *c, int64_t node, int64_t num_tokens, int64_t k) {
+  const int64_t routes = num_tokens * k;
+  const int64_t header[5] = {c->dump_seq, node, num_tokens, k, c->num_experts};
+  if (std::fwrite(header, sizeof(header), 1, c->dump) != 1 ||
+      (routes > 0 &&
+       std::fwrite(c->host_idx, sizeof(int32_t), static_cast<size_t>(routes),
+                   c->dump) != static_cast<size_t>(routes))) {
+    fprintf(stderr, "[QMoE offload] routing dump fwrite failed\n");
+    std::fclose(c->dump);
+    c->dump = nullptr;
+    return;
+  }
+  ++c->dump_seq;
+}
+
 int prepare(void *ctx_ptr, void *d_expert_indices, void *d_order_ids,
             int64_t num_tokens, int64_t k, const void *pools_out[6]) {
   auto *ctx = static_cast<PrepareCtx *>(ctx_ptr);
@@ -495,10 +722,37 @@ int prepare(void *ctx_ptr, void *d_expert_indices, void *d_order_ids,
   if (growPinned(reinterpret_cast<void **>(&c->host_idx), &c->host_idx_cap,
                  idx_bytes) != 0 ||
       hipMemcpyAsync(c->host_idx, d_expert_indices, idx_bytes,
-                     hipMemcpyDeviceToHost, stream) != hipSuccess ||
-      hipStreamSynchronize(stream) != hipSuccess) {
+                     hipMemcpyDeviceToHost, stream) != hipSuccess) {
     fprintf(stderr, "[QMoE offload] expert index readback failed\n");
     return -1;
+  }
+  const bool stats = c->stats_on;
+  if (stats) {
+    c->cur ^= 1;
+    (void)hipEventRecord(c->ev().d2h, stream);
+  }
+  const auto wait_start = std::chrono::steady_clock::now();
+  if (hipStreamSynchronize(stream) != hipSuccess) {
+    fprintf(stderr, "[QMoE offload] expert index readback failed\n");
+    return -1;
+  }
+  const auto woke = std::chrono::steady_clock::now();
+  PhaseStats &st = c->stats[num_tokens == 1 ? kDecode : kPrefill];
+  if (stats) {
+    collectEvents(c, c->events[c->cur ^ 1]);
+    PendingEvents &ev = c->ev();
+    ev.valid = false;
+    ev.phase = num_tokens == 1 ? kDecode : kPrefill;
+    ev.has_op_end = false;
+    c->read_ms = 0;
+    c->h2d_ms = 0;
+    st.readback_ms +=
+        std::chrono::duration<double, std::milli>(woke - wait_start).count();
+    ++st.calls;
+    st.routes += routes;
+  }
+  if (c->dump) {
+    dumpRoutes(c, node, num_tokens, k);
   }
 
   const uint64_t call = ++c->call;
@@ -515,8 +769,19 @@ int prepare(void *ctx_ptr, void *d_expert_indices, void *d_order_ids,
     const int64_t key = node * E + e;
     int32_t s = c->key_slot[key];
     if (s >= 0) {
+      if (stats && pool.stamp[s] != call) {
+        ++st.hits;
+      }
       pool.stamp[s] = call;
     } else {
+      if (stats) {
+        if (c->seen[key]) {
+          ++st.capacity_misses;
+        } else {
+          ++st.cold_misses;
+          c->seen[key] = true;
+        }
+      }
       s = pool.tail;
       while (pool.stamp[s] == call) {
         s = pool.prev[s];
@@ -537,6 +802,13 @@ int prepare(void *ctx_ptr, void *d_expert_indices, void *d_order_ids,
   if (!c->misses.empty() && loadMmap(state, c, node, pool, stream) != 0) {
     return -1;
   }
+  if (stats) {
+    st.miss_bytes += static_cast<int64_t>(c->misses.size()) * c->expert_bytes;
+    st.read_ms += c->read_ms;
+    st.h2d_ms += c->h2d_ms;
+    c->ev().missed = !c->misses.empty();
+    recordResume(c, stream, woke);
+  }
 
   if ((d_order_ids &&
        hipMemcpyAsync(d_order_ids, d_expert_indices, idx_bytes,
@@ -545,6 +817,9 @@ int prepare(void *ctx_ptr, void *d_expert_indices, void *d_order_ids,
                      hipMemcpyHostToDevice, stream) != hipSuccess) {
     fprintf(stderr, "[QMoE offload] slot index upload failed\n");
     return -1;
+  }
+  if (stats) {
+    (void)hipEventRecord(c->ev().prep_end, stream);
   }
   for (int j = 0; j < kSegments; ++j) {
     pools_out[j] = pool.seg[j];
@@ -597,6 +872,9 @@ int wrap_qmoe_offload(RuntimeState *state, const void *input,
     return -1;
   }
   if (c->resident) {
+    if (c->stats_on) {
+      ++c->stats[num_tokens == 1 ? kDecode : kPrefill].calls;
+    }
     const auto &seg = c->node_seg[node];
     return hipdnn_ep_qmoe_run(
         state, input, router_probs, router_weights, seg[0], seg[1], seg[2],
@@ -609,7 +887,7 @@ int wrap_qmoe_offload(RuntimeState *state, const void *input,
   }
   PrepareCtx ctx{state, c, node};
   const QMoEExpertHook hook{c->pools[c->node_pool[node]].slots, prepare, &ctx};
-  return hipdnn_ep_qmoe_run(
+  const int rc = hipdnn_ep_qmoe_run(
       state, input, router_probs, router_weights, nullptr, nullptr, nullptr,
       nullptr, nullptr, nullptr, fc3_weights, fc3_scales, fc3_bias,
       fc1_zero_points, fc2_zero_points, fc3_zero_points, output, num_tokens,
@@ -617,4 +895,10 @@ int wrap_qmoe_offload(RuntimeState *state, const void *input,
       swiglu_fusion, activation_type, activation_alpha, activation_beta,
       swiglu_limit, normalize_routing_weights, elem_size, correction_bias,
       routing_type, routed_scaling_factor, routing_norm_eps, &hook);
+  PendingEvents &ev = c->ev();
+  if (rc == 0 && c->stats_on && ev.valid && !ev.has_op_end) {
+    (void)hipEventRecord(ev.op_end, state->stream);
+    ev.has_op_end = true;
+  }
+  return rc;
 }
