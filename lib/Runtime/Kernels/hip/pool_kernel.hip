@@ -54,12 +54,18 @@ template <> __device__ inline float to_float<double>(double v) {
   return static_cast<float>(v);
 }
 
-// 8-bit codes, for a max pool only: a float holds every code exactly and the
+// 8- and 16-bit codes, for a max pool only: a float holds every code exactly and the
 // maximum of the floats is the float of the largest code.
 template <> __device__ inline float to_float<uint8_t>(uint8_t v) {
   return static_cast<float>(v);
 }
 template <> __device__ inline float to_float<int8_t>(int8_t v) {
+  return static_cast<float>(v);
+}
+template <> __device__ inline float to_float<uint16_t>(uint16_t v) {
+  return static_cast<float>(v);
+}
+template <> __device__ inline float to_float<int16_t>(int16_t v) {
   return static_cast<float>(v);
 }
 
@@ -82,6 +88,12 @@ template <> __device__ inline uint8_t from_float<uint8_t>(float v) {
 }
 template <> __device__ inline int8_t from_float<int8_t>(float v) {
   return v == -FLT_MAX ? int8_t(0) : static_cast<int8_t>(v);
+}
+template <> __device__ inline uint16_t from_float<uint16_t>(float v) {
+  return v == -FLT_MAX ? uint16_t(0) : static_cast<uint16_t>(v);
+}
+template <> __device__ inline int16_t from_float<int16_t>(float v) {
+  return v == -FLT_MAX ? int16_t(0) : static_cast<int16_t>(v);
 }
 
 template <typename T>
@@ -773,14 +785,30 @@ extern "C" int hip_pool(void* stream,
                             k0, k1, k2, s0, s1, s2,
                             p0, p1, p2, dil0, dil1, dil2);
     case HIP_DTYPE_INT8:
-    case HIP_DTYPE_UINT8: {
+    case HIP_DTYPE_UINT8:
+    case HIP_DTYPE_INT16:
+    case HIP_DTYPE_UINT16: {
       if (mode != kPoolMax) {
         fprintf(stderr,
-                "[custom_kernels] hip_pool: i8/ui8 only supported for "
-                "MaxPool (mode=%d)\n",
+                "[custom_kernels] hip_pool: i8/ui8/i16/ui16 only supported "
+                "for MaxPool (mode=%d)\n",
                 mode);
         return -1;
       }
+      if (hip_dtype == HIP_DTYPE_UINT16)
+        return launch_max_int<uint16_t>(
+            hip_stream, input, output, indices, spatial_rank,
+            N, C, in_d0, in_d1, in_d2,
+            out_d0, out_d1, out_d2,
+            k0, k1, k2, s0, s1, s2,
+            p0, p1, p2, dil0, dil1, dil2);
+      if (hip_dtype == HIP_DTYPE_INT16)
+        return launch_max_int<int16_t>(
+            hip_stream, input, output, indices, spatial_rank,
+            N, C, in_d0, in_d1, in_d2,
+            out_d0, out_d1, out_d2,
+            k0, k1, k2, s0, s1, s2,
+            p0, p1, p2, dil0, dil1, dil2);
       if (hip_dtype == HIP_DTYPE_UINT8)
         return launch_max_int<uint8_t>(
             hip_stream, input, output, indices, spatial_rank,

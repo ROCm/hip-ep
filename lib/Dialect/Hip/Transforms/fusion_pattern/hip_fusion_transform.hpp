@@ -448,15 +448,15 @@ isHipQdqIdentityRoundTrip(mlir::PatternRewriter &, mlir::PDLResultList &,
 /// A dequantize and a quantize of one scale and zero point are the same
 /// non-decreasing map and its inverse on the codes, and the maximum of a
 /// window commutes with a non-decreasing map: the largest code of a window is
-/// the code of its largest value. The integer kernel has 8-bit storage only,
-/// reads no pad cell and writes 0 for a window that holds none but pad cells,
-/// where the float kernel writes the lowest float; so every window must hold
-/// an input element, which static shapes or an unpadded floor-mode pool
+/// the code of its largest value. The integer kernel has 8- and 16-bit
+/// storage, reads no pad cell and writes 0 for a window that holds none but pad
+/// cells, where the float kernel writes the lowest float; so every window must
+/// hold an input element, which static shapes or an unpadded floor-mode pool
 /// prove.
 inline bool isMaxPoolOnCodes(mlir::hip::PoolOp pool,
                              mlir::IntegerType storage) {
   if (pool.getPoolMode() != mlir::hip::kPoolMax || !storage ||
-      storage.getWidth() != 8)
+      (storage.getWidth() != 8 && storage.getWidth() != 16))
     return false;
   auto inputType =
       mlir::dyn_cast<mlir::RankedTensorType>(pool.getInput().getType());
