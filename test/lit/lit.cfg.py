@@ -106,5 +106,5 @@ if getattr(config, "hip_static_plugins", False):
 if getattr(config, "hip_ggml", False):
     config.available_features.add("hip_ggml")
     llvm_config.add_tool_substitutions(
-        ["llvm-dis", "ggml-analyses"], hip_tools_dirs + [config.llvm_tools_dir]
+        ["ggml-analyses"], hip_tools_dirs + [config.llvm_tools_dir]
     )

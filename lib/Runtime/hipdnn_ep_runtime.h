@@ -436,6 +436,8 @@ int hipdnn_ep_state_ensure_la_scratch(RuntimeState *state, size_t needed_size);
 // shrunk, freed in hipdnn_ep_state_cleanup, shared by all attention layers
 // because the stream is serialised.
 void *hipdnn_ep_state_get_paged_attention_scratch(RuntimeState *state);
+void *hipdnn_ep_state_get_paged_attention_info_host(RuntimeState *state);
+void *hipdnn_ep_state_get_paged_attention_info_device(RuntimeState *state);
 int hipdnn_ep_state_ensure_paged_attention_scratch(RuntimeState *state,
                                                    size_t needed_size);
 
@@ -517,6 +519,9 @@ void hipdnn_ep_runtime_flush_op_profile(RuntimeState *state);
 // is safe to call unconditionally.
 void hipdnn_ep_runtime_add_cpu_profile(RuntimeState *state, const char *name,
                                        double cpu_start_us, double cpu_ms);
+
+// No-op unless HIPDNN_EP_DEBUG=1; does not allocate.
+void hipdnn_ep_log_device_memory(RuntimeState *state);
 
 // Initialize memory pool in runtime state
 // Called by generated inference_init after creating RuntimeState
@@ -1003,6 +1008,20 @@ int wrap_group_query_attention_v5(
     void *key_bias, int64_t key_bias_batch, int64_t key_bias_len,
     int64_t past_key_width, int64_t past_value_width, int64_t present_key_width,
     int64_t present_value_width, int32_t fp16_tensors);
+
+// hip.gqa_cached: causal fp16 attention of query [B, seq_len_q,
+// num_heads * key_dim] over BNSH key [B, kv_num_heads, kv_rows, key_dim] and
+// value [B, kv_num_heads, kv_rows, value_dim] into output [B, seq_len_q,
+// num_heads * value_dim]. kv_seqlen (nullable, int64 [B]) is the number of
+// valid rows; without it all kv_rows rows are valid. The op-state slot holds
+// a GqaState, the descriptor cache of the decomposed path. shape_mismatch is
+// nonzero when a runtime dim of key, value, output or kv_seqlen disagrees
+// with the geometry above; the call then fails.
+int wrap_gqa_cached(RuntimeState *state, int op_state_slot, void *query,
+                    void *key, void *value, void *kv_seqlen, void *output,
+                    int64_t num_heads, int64_t kv_num_heads, float scale,
+                    int64_t batch, int64_t seq_len_q, int64_t kv_rows,
+                    int64_t key_dim, int64_t value_dim, int64_t shape_mismatch);
 
 int wrap_group_query_attention_ring_f16(
     RuntimeState *state, int op_state_slot,
@@ -2270,6 +2289,14 @@ int wrap_kquant_mul_mat_id_weighted_sum_q8_1(
     const float *route_weights, float *output, int64_t token_count,
     int64_t selected_experts, int64_t expert_count, int64_t N, int64_t K,
     int64_t format_id);
+
+// A strided read made dense (hip_custom_kernels.h, hip_strided_gather):
+// output [n0, n1, n2, n3], element i of it source element
+// offset + sum(i_d * s_d).
+int wrap_strided_gather(RuntimeState *state, const void *source, void *output,
+                        int64_t element_bytes, int64_t n0, int64_t n1,
+                        int64_t n2, int64_t n3, int64_t offset, int64_t s0,
+                        int64_t s1, int64_t s2, int64_t s3);
 
 // query and output [B, S, H, D] f32; caches [B, C, G, D] f16; mask
 // [1|B, 1, S, C] f16. written_rows (nullable) holds written_row_count i64

@@ -62,6 +62,7 @@ struct RuntimeState {
   // ConstantInfo, so only one allocation/copy is needed at init time.
   // Always hipMalloc (VRAM) for both dGPU and iGPU.
   void *gpu_constants_blob;
+  size_t gpu_constants_blob_size;
   void **gpu_constants;
   size_t num_constants;
 
@@ -230,6 +231,9 @@ struct RuntimeState {
   // buffer serves every attention layer because the HIP stream is serialised.
   void *paged_attention_scratch;
   size_t paged_attention_scratch_size;
+  // Small stream-completed metadata mirror; tensors remain in device memory.
+  void *paged_attention_info_host;
+  void *paged_attention_info_device;
 
   // NOTE: the GQA GEMM descriptor cache (GqaGemmCache) formerly lived here as
   // gqa_gemm_cache. It is now per-op-instance: each gqa instance owns one in
@@ -385,6 +389,12 @@ struct RuntimeState {
   // constants blob so the weights keep placement priority over it; null when
   // the session runs without an arena.
   void *transient_arena;
+
+  // int32 seqlens_k [kv_seqlens_cap] derived from the kv_seqlen operand of
+  // hip.gqa_cached. Its own allocation so its address is stable across
+  // layers: the per-Compute seqlens_k cache is keyed on it.
+  void *kv_seqlens;
+  int64_t kv_seqlens_cap;
 };
 
 // Every session-owned device transient (pools, workspace, op scratch) must be

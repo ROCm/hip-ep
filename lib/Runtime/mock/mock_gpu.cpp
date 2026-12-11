@@ -623,6 +623,26 @@ int wrap_group_query_attention_host_length(
   return 0;
 }
 
+int wrap_gqa_cached(RuntimeState *state, int op_state_slot, void *query,
+                    void *key, void *value, void *kv_seqlen, void *output,
+                    int64_t num_heads, int64_t kv_num_heads, float scale,
+                    int64_t batch, int64_t seq_len_q, int64_t kv_rows,
+                    int64_t key_dim, int64_t value_dim,
+                    int64_t shape_mismatch) {
+  if (!state || !query || !key || !value || !output) {
+    fprintf(stderr, "Invalid argument in wrap_gqa_cached\n");
+    return -1;
+  }
+  MOCK_PRINT("[MOCK] wrap_gqa_cached(num_heads=%lld, kv_num_heads=%lld, "
+             "scale=%f, batch=%lld, seq_q=%lld, kv_rows=%lld, key_dim=%lld, "
+             "value_dim=%lld, kv_seqlen=%p, shape_mismatch=%lld)\n",
+             (long long)num_heads, (long long)kv_num_heads, (double)scale,
+             (long long)batch, (long long)seq_len_q, (long long)kv_rows,
+             (long long)key_dim, (long long)value_dim, kv_seqlen,
+             (long long)shape_mismatch);
+  return 0;
+}
+
 int wrap_group_query_attention_ring_f16(
     RuntimeState *state, int op_state_slot,
     // Inputs 1-7 (core GQA)
@@ -1008,6 +1028,20 @@ int wrap_kquant_mul_mat_id_weighted_sum_q8_1(
              "S=%lld, N=%lld, K=%lld)\n",
              (long long)token_count, (long long)selected_experts, (long long)N,
              (long long)K);
+  return 0;
+}
+
+int wrap_strided_gather(RuntimeState *state, const void *source, void *output,
+                        int64_t element_bytes, int64_t n0, int64_t n1,
+                        int64_t n2, int64_t n3, int64_t offset, int64_t s0,
+                        int64_t s1, int64_t s2, int64_t s3) {
+  if (!state || !source || !output)
+    return -1;
+  MOCK_PRINT("[MOCK] wrap_strided_gather([%lld, %lld, %lld, %lld] of %lld "
+             "bytes, offset %lld, strides [%lld, %lld, %lld, %lld])\n",
+             (long long)n0, (long long)n1, (long long)n2, (long long)n3,
+             (long long)element_bytes, (long long)offset, (long long)s0,
+             (long long)s1, (long long)s2, (long long)s3);
   return 0;
 }
 
