@@ -26,7 +26,9 @@ struct DivToHip : public mlir::RewritePattern {
     mlir::Value a = op->getOperand(0);
     mlir::Value b = op->getOperand(1);
     auto resultType =
-        mlir::cast<mlir::RankedTensorType>(op->getResult(0).getType());
+        mlir::dyn_cast<mlir::RankedTensorType>(op->getResult(0).getType());
+    if (!resultType)
+      return rewriter.notifyMatchFailure(op, "Div requires ranked result");
 
     mlir::FailureOr<mlir::Value> initOrFailure =
         createBroadcastEmptyTensor(rewriter, loc, resultType, {a, b});
