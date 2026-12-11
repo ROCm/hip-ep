@@ -18,6 +18,7 @@ foreach(arch IN ITEMS gfx1151 gfx11-generic)
   foreach(source IN ITEMS
       gemv_f32_test.hip
       kquant_matmul_test.hip
+      kquant_mul_mat_id_test.hip
       kquant_swiglu_test.hip
       skip_rms_norm_q8_1_test.hip
       token_major_gqa_test.hip)

@@ -6,7 +6,7 @@
 // What this file tests
 // --------------------
 // `TransposeOp::getCanonicalizationPatterns` -- collapsing chained Transposes.
-// See lib/Dialect/IR/HipTransposeCanonicalize.cpp.
+// See lib/Dialect/Hip/IR/HipTransposeCanonicalize.cpp.
 //
 // A permutation composed with its inverse is a copy, but neither op in the pair
 // is individually an identity, so a pattern that reasons about one op at a time
