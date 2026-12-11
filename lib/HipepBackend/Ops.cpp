@@ -93,6 +93,19 @@ bool supports(const hipep_backend_split_desc &desc) {
     return false;
   if (!isDenseType(node.type))
     return false;
+  // F32 rows, or I32 ones by one vector of indices (GET_ROWS lowers no other
+  // dense type).
+  if (op == "GET_ROWS" && node.src[0] >= 0 && node.src[1] >= 0) {
+    const hipep_backend_tensor_desc &table =
+        tensorAt(desc, static_cast<size_t>(node.src[0]));
+    const hipep_backend_tensor_desc &indices =
+        tensorAt(desc, static_cast<size_t>(node.src[1]));
+    const std::string tableType = hip::ggml::typeName(table.type).value_or("");
+    if (tableType != "f32" &&
+        (tableType != "i32" || table.ne[2] != 1 || table.ne[3] != 1 ||
+         indices.ne[1] != 1 || indices.ne[2] != 1 || indices.ne[3] != 1))
+      return false;
+  }
   // Only GGML's zero padding: the circular one wraps around.
   if (op == "PAD" && node.op_params[8] != 0)
     return false;
