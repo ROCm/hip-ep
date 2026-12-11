@@ -276,6 +276,7 @@ DEFINE_DPS_METHODS(GatedDeltaNetGgmlOp, getOutputMutable)
 DEFINE_DPS_METHODS(GatedDeltaNetGgmlCacheOp, getOutputsMutable)
 DEFINE_DPS_METHODS(SsmScanOp, getOutputsMutable)
 DEFINE_DPS_METHODS(MoeRouteOp, getOutputsMutable)
+DEFINE_DPS_METHODS(GatedDeltaNetGgmlPackedOp, getOutputsMutable)
 DEFINE_DPS_METHODS(TokenMajorGqaOp, getOutputMutable)
 DEFINE_DPS_METHODS(KQuantGetRowsOp, getOutputMutable)
 DEFINE_DPS_METHODS(StridedGatherOp, getOutputMutable)
@@ -885,5 +886,41 @@ LogicalResult MoeRouteOp::verify() {
   if (getDelayedSoftmax() && (getGate() != "none" || !floor.isZero()))
     return emitOpError(
         "requires gate \"none\" and no floor for a softmax over the selection");
+  return success();
+}
+LogicalResult GatedDeltaNetGgmlPackedOp::verify() {
+  if (getOutputs().size() != 2)
+    return emitOpError("requires two outputs: the attention rows and the "
+                       "state");
+  if (failed(verifyDpsMode(*this)))
+    return failure();
+  for (Value output : getOutputs())
+    if (!hasIdentityMemRefLayout(output))
+      return emitOpError("requires identity-layout output memrefs");
+  const int64_t hk = getHeadsQk(), hv = getHeadsV(), d = getHeadSize();
+  if (hk <= 0 || hv <= 0 || hv % hk != 0 || (d != 64 && d != 128))
+    return emitOpError("requires Hv a multiple of Hk and D 64 or 128");
+  auto qkvType = cast<ShapedType>(getQkv().getType());
+  auto alphaType = cast<ShapedType>(getAlpha().getType());
+  auto betaType = cast<ShapedType>(getBeta().getType());
+  auto stateType = cast<ShapedType>(getState().getType());
+  auto outType = cast<ShapedType>(getOutputs()[0].getType());
+  for (Value value : {getQkv(), getAlpha(), getBeta(), getDtBias(), getA(),
+                      getState(), getOutputs()[0], getOutputs()[1]})
+    if (!cast<ShapedType>(value.getType()).getElementType().isF32())
+      return emitOpError("requires f32 operands");
+  if (qkvType.getRank() != 4 || qkvType.isDynamicDim(3) ||
+      qkvType.getDimSize(3) != (2 * hk + hv) * d || alphaType.getRank() != 4 ||
+      betaType.getRank() != 4 || alphaType.getDimSize(3) != hv ||
+      betaType.getDimSize(3) != hv)
+    return emitOpError("requires packed [1, 1, T, (2 Hk + Hv) D] rows and "
+                       "[1, 1, T, Hv] alpha and beta");
+  if (!stateType.hasStaticShape() || stateType.getNumElements() != hv * d * d ||
+      getOutputs()[1].getType() != getState().getType())
+    return emitOpError("requires a state of Hv * D * D values, written back as "
+                       "its type");
+  if (outType.getRank() != 4 || outType.isDynamicDim(3) ||
+      outType.getDimSize(3) != hv * d)
+    return emitOpError("requires [.., Hv * D] attention rows");
   return success();
 }

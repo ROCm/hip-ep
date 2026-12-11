@@ -60,8 +60,18 @@ struct GgmlForm {
 
 /// The packed form's: nothing.
 struct PackedForm {};
-template <bool kGgml>
-using FormOf = std::conditional_t<kGgml, GgmlForm, PackedForm>;
+/// llama.cpp's recurrence over a packed row (its convolution's output: q, k
+/// and v heads one after another): what it does unlike the packed form - q
+/// and k normalized with `normEpsilon` (GGML's RMS norm by sqrt(D), D times
+/// its epsilon), value head h reading q and k head h mod their count, the
+/// gate's coefficient a given (`aLog` holds it) - and the state written back
+/// once, as the packed form's.
+struct GgmlPackedForm {
+  float normEpsilon = 0.0f;
+};
+template <bool kGgml, bool kGgmlPacked = false>
+using FormOf = std::conditional_t<
+    kGgml, GgmlForm, std::conditional_t<kGgmlPacked, GgmlPackedForm, PackedForm>>;
 
 // TPR consecutive threads own one state row S[v, :] of one (batch, value
 // head), E = DK / TPR contiguous floats each, held in registers for the whole
@@ -84,14 +94,14 @@ using FormOf = std::conditional_t<kGgml, GgmlForm, PackedForm>;
 // empty last argument: its arguments and code are what they were.
 constexpr int kRecurrentBlockSize = 64;
 
-template <typename T, int DK, bool kGgml = false>
+template <typename T, int DK, bool kGgml = false, bool kGgmlPacked = false>
 __global__ void __launch_bounds__(kRecurrentBlockSize) gatedDeltaNetRecurrentKernel(
     const T *__restrict__ qkv, const float *__restrict__ decay,
     const float *__restrict__ beta, const float *initialState,
     const float *__restrict__ aLog, const float *__restrict__ dtBias,
     T *__restrict__ output, float *finalState, int seqLenArg, int numHeadsQk,
     int numHeadsV, int headSizeV, float scale, const int *cuSeqlens,
-    int totalTokens, FormOf<kGgml> ggml) {
+    int totalTokens, FormOf<kGgml, kGgmlPacked> ggml) {
   constexpr int kTpr = DK >= 64 ? DK / 64 : 1;
   constexpr int kE = DK / kTpr;
   constexpr int kRowsPerBlock = kRecurrentBlockSize / kTpr;
@@ -109,7 +119,8 @@ __global__ void __launch_bounds__(kRecurrentBlockSize) gatedDeltaNetRecurrentKer
     tokBase = valid ? start : 0;
     seqLen = valid ? end - start : 0;
   }
-  const int hq = kGgml ? hv % numHeadsQk : hv * numHeadsQk / numHeadsV;
+  const int hq = (kGgml || kGgmlPacked) ? hv % numHeadsQk
+                                        : hv * numHeadsQk / numHeadsV;
   const int tid = static_cast<int>(threadIdx.x);
   const int lane = tid % kLanes;
   const bool leadWave = tid < kLanes;
@@ -131,7 +142,10 @@ __global__ void __launch_bounds__(kRecurrentBlockSize) gatedDeltaNetRecurrentKer
       part * kE;
   float headDecay = 0.0f;
   float headBias = 0.0f;
-  if constexpr (!kGgml) {
+  if constexpr (kGgmlPacked) {
+    headDecay = aLog[hv];
+    headBias = dtBias[hv];
+  } else if constexpr (!kGgml) {
     headDecay = -expf(aLog[hv]);
     headBias = dtBias[hv];
   }
@@ -208,8 +222,11 @@ __global__ void __launch_bounds__(kRecurrentBlockSize) gatedDeltaNetRecurrentKer
           qq += qv[e] * qv[e];
           kk += kv[e] * kv[e];
         }
-        const float qn = rsqrtf(groupSum<kLanes>(qq) + 1e-12f);
-        const float kn = rsqrtf(groupSum<kLanes>(kk) + 1e-12f);
+        float epsilon = 1e-12f;
+        if constexpr (kGgmlPacked)
+          epsilon = ggml.normEpsilon;
+        const float qn = rsqrtf(groupSum<kLanes>(qq) + epsilon);
+        const float kn = rsqrtf(groupSum<kLanes>(kk) + epsilon);
 #pragma unroll
         for (int e = 0; e < kQkPerLane; ++e) {
           qs[lane + e * kLanes] = qv[e] * qn;
@@ -659,6 +676,441 @@ __global__ void __launch_bounds__(kBlockSize) gatedDeltaNetChunkedKernel(
   }
 }
 
+// The floats a chunk's preparation holds: T = (I + A)^-1 and P (kChunk x
+// kChunk each), then each token's in-chunk cumulative log decay, k and q norm
+// factors and beta.
+constexpr int kPrepFloats = 2 * kChunk * kChunk + 4 * kChunk;
+constexpr int kPrepThreads = 128;
+
+// The chunked recurrence's quantities that do not depend on the state, a
+// block per (batch, value head, chunk): A's inverse T, the decayed q.k
+// products P and the tokens' scalars, as gatedDeltaNetChunkedKernel computes
+// them, for gatedDeltaNetPreparedKernel.
+template <typename Form>
+__global__ void __launch_bounds__(kPrepThreads) gatedDeltaNetChunkPrepKernel(
+    const void *__restrict__ qkvData, const float *__restrict__ decay,
+    const float *__restrict__ beta, const float *__restrict__ aLog,
+    const float *__restrict__ dtBias, float *__restrict__ prep, int seqLen,
+    int numHeadsQk, int numHeadsV, int headSizeV, Form form) {
+  constexpr bool kGgmlPacked = std::is_same<Form, GgmlPackedForm>::value;
+  constexpr bool kGgml = std::is_same<Form, GgmlForm>::value;
+  static_assert(kGgmlPacked || kGgml, "GGML's forms");
+  constexpr int DK = kChunkDk;
+  constexpr int kWaves = kPrepThreads / kLanes;
+  const int chunks = (seqLen + kChunk - 1) / kChunk;
+  const int c = static_cast<int>(blockIdx.x) % chunks;
+  const int hv = (static_cast<int>(blockIdx.x) / chunks) % numHeadsV;
+  const int b = static_cast<int>(blockIdx.x) / (chunks * numHeadsV);
+  const int hq = hv % numHeadsQk;
+  const int tid = static_cast<int>(threadIdx.x);
+  const int lane = tid % kLanes;
+  const int wave = tid / kLanes;
+  const int ln = lane % kWt;
+  const int pr = lane / kWt;
+  const int t0 = c * kChunk;
+  const int n = min(kChunk, seqLen - t0);
+
+  __shared__ __align__(16) _Float16 kRaw[kChunk][kRawStride];
+  __shared__ __align__(16) _Float16 qRaw[kChunk][kRawStride];
+  __shared__ __align__(16) float aTri[kChunk][kTileStride];
+  __shared__ float kNorm[kChunk];
+  __shared__ float qNorm[kChunk];
+
+  const int64_t packed = static_cast<int64_t>(2) * numHeadsQk * DK +
+                         static_cast<int64_t>(numHeadsV) * headSizeV;
+  const auto toHalf4 = [](float4 x) {
+    return gdnHalf4{static_cast<_Float16>(x.x), static_cast<_Float16>(x.y),
+                    static_cast<_Float16>(x.z), static_cast<_Float16>(x.w)};
+  };
+  const auto lengthSquared = [](float4 x) {
+    return x.x * x.x + x.y * x.y + x.z * x.z + x.w * x.w;
+  };
+  for (int cc = wave; cc < kChunk; cc += kWaves) {
+    float4 qf = {}, kf = {};
+    if (cc < n) {
+      const int64_t tok = static_cast<int64_t>(b) * seqLen + t0 + cc;
+      const float *qRow;
+      const float *kRow;
+      if constexpr (kGgmlPacked) {
+        const float *rowPtr = static_cast<const float *>(qkvData) + tok * packed;
+        qRow = rowPtr + static_cast<int64_t>(hq) * DK;
+        kRow = rowPtr + static_cast<int64_t>(numHeadsQk + hq) * DK;
+      } else {
+        qRow = form.q + (tok * numHeadsQk + hq) * DK;
+        kRow = form.k + (tok * numHeadsQk + hq) * DK;
+      }
+      qf = *reinterpret_cast<const float4 *>(qRow + lane * 4);
+      kf = *reinterpret_cast<const float4 *>(kRow + lane * 4);
+    }
+    *reinterpret_cast<gdnHalf4 *>(&qRaw[cc][lane * 4]) = toHalf4(qf);
+    *reinterpret_cast<gdnHalf4 *>(&kRaw[cc][lane * 4]) = toHalf4(kf);
+    if constexpr (kGgml) {
+      if (lane == 0) {
+        qNorm[cc] = cc < n ? 1.0f : 0.0f;
+        kNorm[cc] = cc < n ? 1.0f : 0.0f;
+      }
+    } else {
+      const float qq = groupSum<kLanes>(lengthSquared(qf));
+      const float kk = groupSum<kLanes>(lengthSquared(kf));
+      if (lane == 0) {
+        qNorm[cc] = cc < n ? rsqrtf(qq + form.normEpsilon) : 0.0f;
+        kNorm[cc] = cc < n ? rsqrtf(kk + form.normEpsilon) : 0.0f;
+      }
+    }
+  }
+  float gTok = 0.0f;
+  float betaTok = 0.0f;
+  if (lane < n) {
+    const int64_t gateTok = static_cast<int64_t>(b) * seqLen + t0 + lane;
+    const float pDecay = decay[gateTok * numHeadsV + hv];
+    const float pBeta = beta[gateTok * numHeadsV + hv];
+    float headDecay = 0.0f;
+    float headBias = 0.0f;
+    if constexpr (!kGgml) {
+      headDecay = aLog[hv];
+      headBias = dtBias[hv];
+    }
+    gTok = kGgml ? pDecay : headDecay * softplus(pDecay + headBias);
+    betaTok = kGgml ? pBeta : 1.0f / (1.0f + expf(-pBeta));
+  }
+  float gCum = gTok;
+#pragma unroll
+  for (int off = 1; off < kLanes; off <<= 1) {
+    const float y = __shfl_up(gCum, off, kLanes);
+    if (lane >= off)
+      gCum += y;
+  }
+  __syncthreads();
+
+  float *T = prep + ((static_cast<int64_t>(b) * numHeadsV + hv) * chunks + c) *
+                        kPrepFloats;
+  float *P = T + kChunk * kChunk;
+  float *scalars = P + kChunk * kChunk;
+  // Waves 0-2 the lower tiles (0, 0), (1, 0), (1, 1) of A and P; wave 3 the
+  // upper tile's zeros.
+  const int ti = wave == 0 ? 0 : 1;
+  const int tc = wave == 2 ? 1 : 0;
+  if (wave < 3) {
+    gdnFloat8 accA = {};
+    gdnFloat8 accP = {};
+    for (int k0 = 0; k0 < DK; k0 += kWt) {
+      const auto bOp = [&](int kk, int nn) {
+        return static_cast<float>(kRaw[tc * kWt + nn][k0 + kk]);
+      };
+      gdnMma<false, false>(
+          accA, lane,
+          [&](int m, int kk) {
+            return static_cast<float>(kRaw[ti * kWt + m][k0 + kk]);
+          },
+          bOp);
+      gdnMma<false, false>(
+          accP, lane,
+          [&](int m, int kk) {
+            return static_cast<float>(qRaw[ti * kWt + m][k0 + kk]);
+          },
+          bOp);
+    }
+    const int j = tc * kWt + ln;
+    const float gj = __shfl(gCum, j, kLanes);
+#pragma unroll
+    for (int e = 0; e < 8; ++e) {
+      const int i = ti * kWt + gdnAccRow(pr, e);
+      const float gi = __shfl(gCum, i, kLanes);
+      const float bi = __shfl(betaTok, i, kLanes);
+      aTri[i][j] =
+          j < i ? bi * __expf(gi - gj) * kNorm[i] * kNorm[j] * accA[e] : 0.0f;
+      P[i * kChunk + j] =
+          j <= i ? __expf(gi - gj) * qNorm[i] * kNorm[j] * accP[e] : 0.0f;
+    }
+  } else {
+#pragma unroll
+    for (int e = 0; e < 8; ++e) {
+      const int i = gdnAccRow(pr, e);
+      const int j = kWt + ln;
+      aTri[i][j] = 0.0f;
+      P[i * kChunk + j] = 0.0f;
+    }
+  }
+  __syncthreads();
+  if (wave == 0) {
+    float tcol[kChunk];
+#pragma unroll
+    for (int i = 0; i < kChunk; ++i) {
+      float acc = i == lane ? 1.0f : 0.0f;
+#pragma unroll
+      for (int j = 0; j < i; ++j)
+        acc -= aTri[i][j] * tcol[j];
+      tcol[i] = acc;
+    }
+#pragma unroll
+    for (int i = 0; i < kChunk; ++i)
+      T[i * kChunk + lane] = tcol[i];
+    *reinterpret_cast<float4 *>(scalars + lane * 4) =
+        make_float4(gCum, kNorm[lane], qNorm[lane], betaTok);
+  }
+}
+
+// gatedDeltaNetChunkedKernel's recurrence over GGML's forms, the quantities
+// of each chunk that do not depend on the state prepared apart
+// (gatedDeltaNetChunkPrepKernel): per chunk the state products, U = T R,
+// the output and the state update. GGML's value head h reads q and k head h
+// mod their count; its fp32 q and k enter the products as fp16, their norms
+// taken in fp32.
+template <typename Form>
+__global__ void __launch_bounds__(kBlockSize) gatedDeltaNetPreparedKernel(
+    const void *__restrict__ qkvData, const float *initialState,
+    void *__restrict__ outputData, float *finalState, int seqLen,
+    int numHeadsQk, int numHeadsV, int headSizeV, float scale, Form form,
+    const float *__restrict__ prep) {
+  constexpr bool kGgmlPacked = std::is_same<Form, GgmlPackedForm>::value;
+  constexpr bool kGgml = std::is_same<Form, GgmlForm>::value;
+  static_assert(kGgmlPacked || kGgml, "GGML's forms");
+  constexpr int DK = kChunkDk;
+  constexpr int kWaves = kBlockSize / kLanes;
+  constexpr int kTokensPerWave = kChunk / kWaves;
+  constexpr int kStateTiles = (kSliceV / kWt) * (DK / kWt) / kWaves;
+  const int slices = headSizeV / kSliceV;
+  const int slice = static_cast<int>(blockIdx.x) % slices;
+  const int hv = (static_cast<int>(blockIdx.x) / slices) % numHeadsV;
+  const int b = static_cast<int>(blockIdx.x) / (slices * numHeadsV);
+  const int hq = hv % numHeadsQk;
+  const int tid = static_cast<int>(threadIdx.x);
+  const int lane = tid % kLanes;
+  const int wave = tid / kLanes;
+  const int ln = lane % kWt;
+  const int pr = lane / kWt;
+  const int side = wave / 4;
+  const int ti = (wave % 4) / 2;
+  const int tc = (wave % 4) % 2;
+  const int chunks = (seqLen + kChunk - 1) / kChunk;
+
+  __shared__ __align__(16) _Float16 kRaw[kChunk][kRawStride];
+  __shared__ __align__(16) _Float16 qRaw[kChunk][kRawStride];
+  __shared__ __align__(16) _Float16 sHi[kSliceV][kRawStride];
+  __shared__ __align__(16) _Float16 sLo[kSliceV][kRawStride];
+  __shared__ __align__(16) float rT[kSliceV][kTileStride];
+  __shared__ float wLast[kChunk];
+  // U, written once the state products have read q.
+  static_assert(sizeof(float) * kSliceV * kTileStride <= sizeof(qRaw));
+  auto uT = reinterpret_cast<float(*)[kTileStride]>(&qRaw[0][0]);
+
+  const int64_t packed = static_cast<int64_t>(2) * numHeadsQk * DK +
+                         static_cast<int64_t>(numHeadsV) * headSizeV;
+  const int64_t vOffset = static_cast<int64_t>(2) * numHeadsQk * DK +
+                          static_cast<int64_t>(hv) * headSizeV +
+                          slice * kSliceV;
+  const int64_t stateBase =
+      ((static_cast<int64_t>(b) * numHeadsV + hv) * headSizeV +
+       slice * kSliceV) *
+      DK;
+  const float *headPrep =
+      prep + (static_cast<int64_t>(b) * numHeadsV + hv) * chunks * kPrepFloats;
+
+  gdnFloat8 sAcc[kStateTiles];
+  auto storeStateCopy = [&](int q) {
+#pragma unroll
+    for (int e = 0; e < 8; ++e) {
+      const int v = (wave / 4) * kWt + gdnAccRow(pr, e);
+      const int k = ((wave % 4) * kStateTiles + q) * kWt + ln;
+      const _Float16 hi = static_cast<_Float16>(sAcc[q][e]);
+      sHi[v][k] = hi;
+      sLo[v][k] = static_cast<_Float16>(sAcc[q][e] - static_cast<float>(hi));
+    }
+  };
+#pragma unroll
+  for (int q = 0; q < kStateTiles; ++q) {
+#pragma unroll
+    for (int e = 0; e < 8; ++e) {
+      const int v = (wave / 4) * kWt + gdnAccRow(pr, e);
+      const int k = ((wave % 4) * kStateTiles + q) * kWt + ln;
+      sAcc[q][e] = initialState[stateBase + static_cast<int64_t>(v) * DK + k];
+    }
+    storeStateCopy(q);
+  }
+
+  gdnHalf4 pq[kTokensPerWave];
+  gdnHalf4 pk[kTokensPerWave];
+  float4 pScalars;
+  float pv[8];
+  const auto toHalf4 = [](float4 x) {
+    return gdnHalf4{static_cast<_Float16>(x.x), static_cast<_Float16>(x.y),
+                    static_cast<_Float16>(x.z), static_cast<_Float16>(x.w)};
+  };
+  auto prefetch = [&](int t0) {
+    const int n = min(kChunk, seqLen - t0);
+#pragma unroll
+    for (int j = 0; j < kTokensPerWave; ++j) {
+      const int c = wave + j * kWaves;
+      pq[j] = gdnHalf4{};
+      pk[j] = gdnHalf4{};
+      if (c < n) {
+        const int64_t tok = static_cast<int64_t>(b) * seqLen + t0 + c;
+        const float *qRow;
+        const float *kRow;
+        if constexpr (kGgmlPacked) {
+          const float *rowPtr =
+              static_cast<const float *>(qkvData) + tok * packed;
+          qRow = rowPtr + static_cast<int64_t>(hq) * DK;
+          kRow = rowPtr + static_cast<int64_t>(numHeadsQk + hq) * DK;
+        } else {
+          qRow = form.q + (tok * numHeadsQk + hq) * DK;
+          kRow = form.k + (tok * numHeadsQk + hq) * DK;
+        }
+        pq[j] = toHalf4(*reinterpret_cast<const float4 *>(qRow + lane * 4));
+        pk[j] = toHalf4(*reinterpret_cast<const float4 *>(kRow + lane * 4));
+      }
+    }
+    pScalars = *reinterpret_cast<const float4 *>(
+        headPrep + static_cast<int64_t>(t0 / kChunk) * kPrepFloats +
+        2 * kChunk * kChunk + lane * 4);
+    if (side == 0) {
+#pragma unroll
+      for (int e = 0; e < 8; ++e) {
+        const int i = ti * kWt + gdnAccRow(pr, e);
+        const int64_t tok =
+            static_cast<int64_t>(b) * seqLen + t0 + min(i, n - 1);
+        if constexpr (kGgmlPacked)
+          pv[e] = static_cast<const float *>(
+              qkvData)[tok * packed + vOffset + tc * kWt + ln];
+        else
+          pv[e] = form.v[(tok * numHeadsV + hv) * headSizeV +
+                         slice * kSliceV + tc * kWt + ln];
+      }
+    }
+  };
+  prefetch(0);
+
+  for (int t0 = 0; t0 < seqLen; t0 += kChunk) {
+    const int n = min(kChunk, seqLen - t0);
+    const float *T = headPrep + static_cast<int64_t>(t0 / kChunk) * kPrepFloats;
+    const float *P = T + kChunk * kChunk;
+#pragma unroll
+    for (int j = 0; j < kTokensPerWave; ++j) {
+      const int c = wave + j * kWaves;
+      *reinterpret_cast<gdnHalf4 *>(&qRaw[c][lane * 4]) = pq[j];
+      *reinterpret_cast<gdnHalf4 *>(&kRaw[c][lane * 4]) = pk[j];
+    }
+    // This lane's token's prepared scalars.
+    const float gCum = pScalars.x;
+    const float kNormTok = pScalars.y;
+    const float qNormTok = pScalars.z;
+    const float betaTok = pScalars.w;
+    float vReg[8];
+#pragma unroll
+    for (int e = 0; e < 8; ++e) {
+      const int i = ti * kWt + gdnAccRow(pr, e);
+      vReg[e] = side == 0 && i < n ? pv[e] : 0.0f;
+    }
+    const float gLast = __shfl(gCum, kChunk - 1, kLanes);
+    if (wave == 0)
+      wLast[lane] = __expf(gLast - gCum) * kNormTok;
+    __syncthreads();
+    if (t0 + kChunk < seqLen)
+      prefetch(t0 + kChunk);
+
+    _Float16(*lhs)[kRawStride] = side == 0 ? kRaw : qRaw;
+    gdnFloat8 oAcc = {};
+    {
+      gdnFloat8 acc = {};
+      for (int k0 = 0; k0 < DK; k0 += kWt) {
+        auto aOp = [&](int m, int kk) {
+          return static_cast<float>(lhs[ti * kWt + m][k0 + kk]);
+        };
+        gdnMma<false, false>(acc, lane, aOp, [&](int kk, int nn) {
+          return static_cast<float>(sHi[tc * kWt + nn][k0 + kk]);
+        });
+        gdnMma<false, false>(acc, lane, aOp, [&](int kk, int nn) {
+          return static_cast<float>(sLo[tc * kWt + nn][k0 + kk]);
+        });
+      }
+#pragma unroll
+      for (int e = 0; e < 8; ++e) {
+        const int i = ti * kWt + gdnAccRow(pr, e);
+        const float eg = __expf(__shfl(gCum, i, kLanes));
+        if (side == 0) {
+          const float bi = __shfl(betaTok, i, kLanes);
+          const float ki = __shfl(kNormTok, i, kLanes);
+          rT[tc * kWt + ln][i] = bi * (vReg[e] - eg * ki * acc[e]);
+        } else {
+          oAcc[e] = eg * __shfl(qNormTok, i, kLanes) * acc[e];
+        }
+      }
+    }
+    __syncthreads();
+
+    if (side == 0) {
+      gdnFloat8 acc = {};
+      for (int tj = 0; tj <= ti; ++tj) {
+        gdnMma<true, true>(
+            acc, lane,
+            [&](int m, int kk) {
+              return T[(ti * kWt + m) * kChunk + tj * kWt + kk];
+            },
+            [&](int kk, int nn) { return rT[tc * kWt + nn][tj * kWt + kk]; });
+      }
+#pragma unroll
+      for (int e = 0; e < 8; ++e) {
+        uT[tc * kWt + ln][ti * kWt + gdnAccRow(pr, e)] = acc[e];
+      }
+    }
+    __syncthreads();
+
+    if (side == 1) {
+      for (int tj = 0; tj <= ti; ++tj) {
+        gdnMma<true, true>(
+            oAcc, lane,
+            [&](int m, int kk) {
+              return P[(ti * kWt + m) * kChunk + tj * kWt + kk];
+            },
+            [&](int kk, int nn) { return uT[tc * kWt + nn][tj * kWt + kk]; });
+      }
+#pragma unroll
+      for (int e = 0; e < 8; ++e) {
+        const int i = ti * kWt + gdnAccRow(pr, e);
+        if (i < n) {
+          const int64_t tok = static_cast<int64_t>(b) * seqLen + t0 + i;
+          const int64_t at = (tok * numHeadsV + hv) * headSizeV +
+                             slice * kSliceV + tc * kWt + ln;
+          static_cast<float *>(outputData)[at] = scale * oAcc[e];
+        }
+      }
+    }
+
+    const float eLast = __expf(gLast);
+#pragma unroll
+    for (int q = 0; q < kStateTiles; ++q) {
+      sAcc[q] *= eLast;
+      const int kBase = ((wave % 4) * kStateTiles + q) * kWt;
+      for (int jt = 0; jt < kChunk / kWt; ++jt) {
+        gdnMma<true, false>(
+            sAcc[q], lane,
+            [&](int m, int kk) {
+              const int j = jt * kWt + kk;
+              return uT[(wave / 4) * kWt + m][j] * wLast[j];
+            },
+            [&](int kk, int nn) {
+              return static_cast<float>(kRaw[jt * kWt + kk][kBase + nn]);
+            });
+      }
+      storeStateCopy(q);
+    }
+    __syncthreads();
+  }
+
+  float *stateOut = finalState;
+  if constexpr (kGgml)
+    stateOut = form.states;
+#pragma unroll
+  for (int q = 0; q < kStateTiles; ++q) {
+#pragma unroll
+    for (int e = 0; e < 8; ++e) {
+      const int v = (wave / 4) * kWt + gdnAccRow(pr, e);
+      const int k = ((wave % 4) * kStateTiles + q) * kWt + ln;
+      stateOut[stateBase + static_cast<int64_t>(v) * DK + k] = sAcc[q][e];
+    }
+  }
+}
+
 // The chunked kernel is verified on the gfx11 WMMA encoding only; gfx117x
 // (gfx12-style WMMA) and devices without WMMA keep the recurrent kernel.
 // gcnArchName may carry feature suffixes ("gfx1151:xnack-").
@@ -701,6 +1153,13 @@ hipError_t launchChunked(hipStream_t stream, const void *qkv,
                      finalState, seqLen, numHeadsQk, numHeadsV, headSizeV,
                      scale);
   return hipGetLastError();
+}
+
+/// Whether GGML's call runs chunked: a prompt's tokens, 128-wide heads, on
+/// the chunked kernel's devices.
+bool ggmlChunked(int64_t seqLen, int64_t headSize) {
+  return seqLen >= kChunkedMinSeqLen && headSize == kChunkDk &&
+         headSize % kSliceV == 0 && chunkedDevice();
 }
 
 template <typename T, int DK>
@@ -852,12 +1311,107 @@ extern "C" int hip_gated_delta_net(
 /// newest first - or, `states` given, those slots `state_stride` floats
 /// apart from it (a cache's rows); slots past the step's tokens are left as
 /// they are.
+extern "C" size_t hip_gated_delta_net_ggml_workspace_bytes(
+    int64_t batch, int64_t seq_len, int64_t num_heads_v, int64_t head_size) {
+  if (batch <= 0 || num_heads_v <= 0 || !ggmlChunked(seq_len, head_size))
+    return 0;
+  const int64_t chunks = (seq_len + kChunk - 1) / kChunk;
+  return static_cast<size_t>(batch * num_heads_v * chunks) * kPrepFloats *
+         sizeof(float);
+}
+
+extern "C" int hip_gated_delta_net_ggml_packed(
+    void *stream, const float *qkv, const float *alpha, const float *beta,
+    const float *dt_bias, const float *a, const float *initial_state,
+    float *out, float *final_state, int64_t seq_len, int64_t num_heads_qk,
+    int64_t num_heads_v, int64_t head_size, float norm_epsilon,
+    void *workspace) {
+  if (!qkv || !alpha || !beta || !dt_bias || !a || !initial_state || !out ||
+      !final_state) {
+    fprintf(stderr,
+            "[custom_kernels] hip_gated_delta_net_ggml_packed: null pointer\n");
+    return -1;
+  }
+  if (seq_len <= 0 || num_heads_qk <= 0 || num_heads_v <= 0 ||
+      num_heads_v % num_heads_qk != 0 || seq_len * num_heads_v > INT32_MAX) {
+    fprintf(stderr, "[custom_kernels] hip_gated_delta_net_ggml_packed: "
+                    "invalid shape\n");
+    return -1;
+  }
+  GgmlPackedForm form;
+  form.normEpsilon = norm_epsilon;
+  const float scale = 1.0f / sqrtf(static_cast<float>(head_size));
+  const int L = static_cast<int>(seq_len);
+  const int Hk = static_cast<int>(num_heads_qk);
+  const int Hv = static_cast<int>(num_heads_v);
+  const int D = static_cast<int>(head_size);
+  hipStream_t s = static_cast<hipStream_t>(stream);
+  // A prompt on the chunked recurrence, its chunks prepared in `workspace`;
+  // without one, token by token.
+  if (workspace && ggmlChunked(seq_len, head_size)) {
+    (void)hipGetLastError();
+    auto *prep = static_cast<float *>(workspace);
+      const int chunks = (L + kChunk - 1) / kChunk;
+      hipLaunchKernelGGL(gatedDeltaNetChunkPrepKernel<GgmlPackedForm>,
+                         dim3(static_cast<unsigned>(Hv * chunks)),
+                         dim3(kPrepThreads), 0, s, qkv, alpha, beta, a,
+                         dt_bias, prep, L, Hk, Hv, D, form);
+      hipLaunchKernelGGL(gatedDeltaNetPreparedKernel<GgmlPackedForm>,
+                         dim3(static_cast<unsigned>(Hv * (D / kSliceV))),
+                         dim3(kBlockSize), 0, s, qkv, initial_state, out,
+                         final_state, L, Hk, Hv, D, scale, form, prep);
+    const hipError_t err = hipGetLastError();
+    if (err != hipSuccess)
+      fprintf(stderr,
+              "[custom_kernels] hip_gated_delta_net_ggml_packed: launch "
+              "failed (%s)\n",
+              hipGetErrorString(err));
+    return static_cast<int>(err);
+  }
+  const auto launch = [&](auto kernel, int dk) {
+    const int tpr = dk >= 64 ? dk / 64 : 1;
+    const int rowsPerBlock = kRecurrentBlockSize / tpr;
+    const int rowGroups = (D + rowsPerBlock - 1) / rowsPerBlock;
+    (void)hipGetLastError();
+    // The raw alpha and beta are the packed form's decay and beta, the
+    // gate's coefficients its aLog.
+    hipLaunchKernelGGL(kernel, dim3(static_cast<unsigned>(Hv * rowGroups)),
+                       dim3(kRecurrentBlockSize), 0, s, qkv, alpha, beta,
+                       initial_state, a, dt_bias, out, final_state, L, Hk, Hv,
+                       D, scale, nullptr, 0, form);
+    return hipGetLastError();
+  };
+  hipError_t err;
+  switch (head_size) {
+  case 64:
+    err = launch(gatedDeltaNetRecurrentKernel<float, 64, false, true>, 64);
+    break;
+  case 128:
+    err = launch(gatedDeltaNetRecurrentKernel<float, 128, false, true>, 128);
+    break;
+  default:
+    fprintf(stderr,
+            "[custom_kernels] hip_gated_delta_net_ggml_packed: head_size=%lld "
+            "is not 64 or 128\n",
+            (long long)head_size);
+    return -1;
+  }
+  if (err != hipSuccess) {
+    fprintf(stderr,
+            "[custom_kernels] hip_gated_delta_net_ggml_packed: launch failed "
+            "(%s)\n",
+            hipGetErrorString(err));
+    return static_cast<int>(err);
+  }
+  return 0;
+}
+
 extern "C" int hip_gated_delta_net_ggml(
     void *stream, const float *q, const float *k, const float *v,
     const float *gate, const float *beta, const float *initial_state,
     float *out, float *states, int64_t state_stride, int64_t batch,
     int64_t seq_len, int64_t num_heads_qk, int64_t num_heads_v,
-    int64_t head_size, int64_t snapshots) {
+    int64_t head_size, int64_t snapshots, void *workspace) {
   if (!q || !k || !v || !gate || !beta || !initial_state || !out) {
     fprintf(stderr,
             "[custom_kernels] hip_gated_delta_net_ggml: null pointer\n");
@@ -890,6 +1444,28 @@ extern "C" int hip_gated_delta_net_ggml(
   const int Hv = static_cast<int>(num_heads_v);
   const int D = static_cast<int>(head_size);
   hipStream_t s = static_cast<hipStream_t>(stream);
+  // A prompt whose only snapshot is its last token's state: chunked.
+  if (workspace && snapshots == 1 && ggmlChunked(seq_len, head_size) &&
+      reinterpret_cast<uintptr_t>(q) % 16 == 0 &&
+      reinterpret_cast<uintptr_t>(k) % 16 == 0) {
+    (void)hipGetLastError();
+    auto *prep = static_cast<float *>(workspace);
+      const int chunks = (L + kChunk - 1) / kChunk;
+      hipLaunchKernelGGL(gatedDeltaNetChunkPrepKernel<GgmlForm>,
+                         dim3(static_cast<unsigned>(B * Hv * chunks)),
+                         dim3(kPrepThreads), 0, s, nullptr, gate, beta,
+                         nullptr, nullptr, prep, L, Hk, Hv, D, ggml);
+      hipLaunchKernelGGL(gatedDeltaNetPreparedKernel<GgmlForm>,
+                         dim3(static_cast<unsigned>(B * Hv * (D / kSliceV))),
+                         dim3(kBlockSize), 0, s, nullptr, initial_state, out,
+                         nullptr, L, Hk, Hv, D, scale, ggml, prep);
+    const hipError_t err = hipGetLastError();
+    if (err != hipSuccess)
+      fprintf(stderr,
+              "[custom_kernels] hip_gated_delta_net_ggml: launch failed (%s)\n",
+              hipGetErrorString(err));
+    return static_cast<int>(err);
+  }
   const auto launch = [&](auto kernel, int dk) {
     const int tpr = dk >= 64 ? dk / 64 : 1;
     const int rowsPerBlock = kRecurrentBlockSize / tpr;

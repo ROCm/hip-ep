@@ -2277,6 +2277,17 @@ int wrap_gated_delta_net_ggml_cache(
     int64_t num_heads_v, int64_t head_size, int64_t snapshots,
     int64_t first_element, int64_t slot_stride, int64_t cache_elements);
 
+// GGML's gated delta rule of one sequence over packed convolution rows
+// (hip_custom_kernels.h, hip_gated_delta_net_ggml_packed); conv_state and
+// new_state may be one buffer.
+int wrap_gated_delta_net_ggml_packed(RuntimeState *state, const float *qkv,
+                                     const float *alpha, const float *beta,
+                                     const float *dt_bias, const float *a,
+                                     const float *rule_state, float *output,
+                                     float *new_state, int64_t tokens,
+                                     int64_t heads_qk, int64_t heads_v,
+                                     int64_t head_size, float norm_epsilon);
+
 // A strided read made dense (hip_custom_kernels.h, hip_strided_gather):
 // output [n0, n1, n2, n3], element i of it source element
 // offset + sum(i_d * s_d).
