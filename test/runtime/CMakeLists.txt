@@ -138,6 +138,47 @@ set_tests_properties(MatMulNBitsAutotuneUnitTest PROPERTIES
     ENVIRONMENT "HIPDNN_EP_MATMUL_NBITS_ARCH=gfx1151")
 set_target_properties(test-matmul-nbits-autotune PROPERTIES FOLDER "runtime-tests")
 
+# The ggml path's autotune resolvers (hip_token_major_gqa's kernel choice,
+# K-quant MMQ's tile width) on their real gfx1151 tables, GPU-free, as
+# GqaAutotuneUnitTest: the arch comes from the environment.
+if(HIPDNN_EP_BUILD_GGML)
+  function(_ggml_autotune_test name test_name dir stem sym arch_variable)
+    set(_fb ${CMAKE_SOURCE_DIR}/lib/Runtime/Kernels/hip/autotune/${dir}/lut/gfx1151.fb)
+    set(_cpp ${CMAKE_CURRENT_BINARY_DIR}/${stem}_lut_data_test.cpp)
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${_fb})
+    file(READ ${_fb} _hex HEX)
+    string(LENGTH "${_hex}" _len)
+    math(EXPR _n "${_len} / 2")
+    string(REGEX REPLACE "([0-9a-f][0-9a-f])" "0x\\1," _body "${_hex}")
+    file(WRITE ${_cpp}
+"// Auto-generated from gfx1151.fb by test/runtime/CMakeLists.txt; do not edit, do not commit.\n"
+"#include <cstddef>\n"
+"static const unsigned char _blob[] = {${_body}};\n"
+"extern \"C\" const unsigned char* const ${sym}Blobs[] = { _blob };\n"
+"extern \"C\" const size_t ${sym}BlobSizes[] = { ${_n} };\n"
+"extern \"C\" const size_t ${sym}BlobCount = 1;\n")
+    add_executable(test-${name}
+        test_${stem}.cpp
+        ${CMAKE_SOURCE_DIR}/lib/Runtime/Kernels/hip/autotune/${dir}/${stem}.cpp
+        ${_cpp})
+    target_compile_features(test-${name} PRIVATE cxx_std_17)
+    target_compile_definitions(test-${name} PRIVATE
+        HIPDNN_EP_AUTOTUNE_GPU_FREE=1)
+    target_include_directories(test-${name} PRIVATE
+        ${CMAKE_SOURCE_DIR}/lib/Runtime/Kernels/hip/autotune/${dir})
+    target_link_libraries(test-${name} PRIVATE HipSchemasLib)
+    add_test(NAME ${test_name} COMMAND test-${name})
+    set_tests_properties(${test_name} PROPERTIES
+        ENVIRONMENT "${arch_variable}=gfx1151")
+    set_target_properties(test-${name} PROPERTIES FOLDER "runtime-tests")
+  endfunction()
+  _ggml_autotune_test(token-major-gqa-autotune TokenMajorGqaAutotuneUnitTest
+      token_major_gqa token_major_gqa_autotune kTokenMajorGqaLut
+      HIPDNN_EP_TOKEN_MAJOR_GQA_ARCH)
+  _ggml_autotune_test(kquant-mmq-autotune KquantMmqAutotuneUnitTest kquant_mmq
+      kquant_mmq_autotune kKquantMmqLut HIPDNN_EP_KQUANT_MMQ_ARCH)
+endif()
+
 # The K-quant, Q8_1 and token-major GQA custom kernels, on a GPU.
 if(HIPDNN_EP_BUILD_GGML AND NOT BUILD_MOCK_RUNTIME)
   add_subdirectory(custom_kernels)

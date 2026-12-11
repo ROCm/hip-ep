@@ -6,10 +6,10 @@
 //===- kquant_mmq_launch.h - MMQ tile launch (private) -------------===//
 //
 // Launches the MMQ tile kernel (kquant_mmq_device.h) for one weight
-// format, picking the tile width over activation rows as llama.cpp does on
-// RDNA 3.5. One translation unit per format group instantiates
-// `launchMmqFormat` (kquant_mmq_<group>.hip) so the library builds in
-// parallel.
+// format, in the tile width over activation rows the autotune table names
+// (llama.cpp's choice on RDNA 3.5 where it has no entry). One translation
+// unit per format group instantiates `launchMmqFormat`
+// (kquant_mmq_<group>.hip) so the library builds in parallel.
 
 #ifndef HIP_KQUANT_MMQ_LAUNCH_H
 #define HIP_KQUANT_MMQ_LAUNCH_H
@@ -47,6 +47,8 @@ struct MmqProblem {
   int channels = 1;
   int64_t weightChannelStride = 0;
   int columnsForTile = 0;
+  // The tile width to run in; 0 leaves it to the autotune table.
+  int tileWidth = 0;
 };
 
 /// The candidate tile widths over activation columns: llama.cpp's on RDNA
@@ -59,7 +61,7 @@ template <int Format, int J, bool Checked>
 int launchMmqTile(hipStream_t stream, const MmqProblem &p) {
   constexpr int threads = tileThreads(Format, J);
   if constexpr (threads == 0)
-    return -1; // pickTileWidth never picks it
+    return -1; // tileWidthOf never picks it
   else {
     constexpr int I = tileRows(Format, J);
     constexpr int qk = blockValues(Format);
@@ -97,32 +99,21 @@ int launchMmqTile(hipStream_t stream, const MmqProblem &p) {
   }
 }
 
-/// The narrowest available tile width that covers `columns` in the fewest
-/// tiles and whose row tile divides `rows`; 0 if none does.
-template <int Format> int pickTileWidth(int columns, int rows) {
-  int best = 0;
-  int bestTiles = 0;
-  for (const int J : kTileWidths) {
-    const int I = tileRows(Format, J);
-    if (I == 0 || rows % I != 0)
-      continue;
-    const int tiles = (columns + J - 1) / J;
-    if (best == 0 || tiles < bestTiles) {
-      best = J;
-      bestTiles = tiles;
-    }
-  }
-  return best;
-}
-
 /// The tile for a matrix whose rows no row tile divides: llama.cpp's
 /// fallback, its last row tile bounded (Checked), at one width.
 constexpr int kBoundedTileWidth = 32;
 
+/// The tile width the product runs in (kquant_mmq_plan.hip): the problem's
+/// own when it sets one (-1 when that width does not run it), else the
+/// autotune resolver's (autotune/kquant_mmq); 0 is the bounded tile.
+int tileWidthOf(int format, const MmqProblem &p);
+
 template <int Format>
 int launchMmqFormat(hipStream_t stream, const MmqProblem &p) {
-  switch (pickTileWidth<Format>(p.idsDst ? p.columnsForTile : p.columns,
-                                p.rows)) {
+  const int width = tileWidthOf(Format, p);
+  if (width < 0)
+    return -1;
+  switch (width) {
   case 16:
     return launchMmqTile<Format, 16, false>(stream, p);
   case 32:

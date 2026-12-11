@@ -31,6 +31,13 @@ set(FBS_SCHEMAS
     ${CMAKE_SOURCE_DIR}/lib/Runtime/Kernels/hip/autotune/matmul_nbits/matmul_nbits_autotune.fbs
     ${CMAKE_SOURCE_DIR}/tools/problem-cache/problem_cache.fbs
 )
+# The ggml path's kernels' tables (HIPDNN_EP_BUILD_GGML).
+if(HIPDNN_EP_BUILD_GGML)
+    list(APPEND FBS_SCHEMAS
+        ${CMAKE_SOURCE_DIR}/lib/Runtime/Kernels/hip/autotune/token_major_gqa/token_major_gqa_autotune.fbs
+        ${CMAKE_SOURCE_DIR}/lib/Runtime/Kernels/hip/autotune/kquant_mmq/kquant_mmq_autotune.fbs
+    )
+endif()
 
 set(GENERATED_HEADERS "")
 foreach(schema ${FBS_SCHEMAS})
