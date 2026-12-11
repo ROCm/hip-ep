@@ -124,13 +124,13 @@
 # so changing them changes what the review checks. Owned by the same group as
 # this file.
 # ---------------------------------------------------------------------------
-/.github/workflows/pr-merge-facts.yml      @fhanuman @edelaye @qianglin-amd @amd-bqiao @mingyueliuh
-/.github/copilot-instructions.md           @fhanuman @edelaye @qianglin-amd @amd-bqiao @mingyueliuh
-/tools/pr-review/                           @fhanuman @edelaye @qianglin-amd @amd-bqiao @mingyueliuh
-/docs/pr_review_checklist.md                @fhanuman @edelaye @qianglin-amd @amd-bqiao @mingyueliuh
-/docs/pr_ai_review.md                       @fhanuman @edelaye @qianglin-amd @amd-bqiao @mingyueliuh
-/docs/pr_ai_review_calibration.md           @fhanuman @edelaye @qianglin-amd @amd-bqiao @mingyueliuh
-/docs/pr_ai_review_enablement.md            @fhanuman @edelaye @qianglin-amd @amd-bqiao @mingyueliuh
+/.github/workflows/pr-merge-facts.yml      @amd-mingw @fhanuman @edelaye @qianglin-amd @amd-bqiao @mingyueliuh
+/.github/copilot-instructions.md           @amd-mingw @fhanuman @edelaye @qianglin-amd @amd-bqiao @mingyueliuh
+/tools/pr-review/                           @amd-mingw @fhanuman @edelaye @qianglin-amd @amd-bqiao @mingyueliuh
+/docs/pr_review_checklist.md                @amd-mingw @fhanuman @edelaye @qianglin-amd @amd-bqiao @mingyueliuh
+/docs/pr_ai_review.md                       @amd-mingw @fhanuman @edelaye @qianglin-amd @amd-bqiao @mingyueliuh
+/docs/pr_ai_review_calibration.md           @amd-mingw @fhanuman @edelaye @qianglin-amd @amd-bqiao @mingyueliuh
+/docs/pr_ai_review_enablement.md            @amd-mingw @fhanuman @edelaye @qianglin-amd @amd-bqiao @mingyueliuh
 
 # ---------------------------------------------------------------------------
 # Ownership rules: this file.
