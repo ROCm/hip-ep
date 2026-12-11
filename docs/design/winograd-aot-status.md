@@ -82,15 +82,31 @@ e.g. 48->48 @ 512x512: Fury 195 us, ours 351 us; N=16 320->320 @ 90x160: 7.2 ms 
 Accuracy (MIOpenDriver verify): Fury's fp16 accumulation is ~1.9x the error of MIOpen's f2x3 kernel at small C and
 ~4.8x at C >= 640.
 
-So the AOT path is near hiprtc, but both are ~1.5x from what this GPU can do for these convs.
+So the AOT path is near hiprtc, but both are ~1.5x from what this GPU can do for these convs. Fury is used here
+only as a reference: hip-ep does not depend on MIOpen and will not ship MIOpen code; the goal is to bring our own
+HIP kernel closer.
+
+Where the gap is (time fit over 8 shapes, t = a * channel_units + b * output_blocks):
+
+| term | Fury | ours | ours slower by |
+|---|---|---|---|
+| a: steady channel loop, per 16-channel unit | 18.4 ns | 24.8 ns | 1.35x |
+| b: per output block (output transform, epilogue, store) | 16.8 ns | 38.1 ns | 2.3x |
+
+That is why small-C shapes (e.g. C = 48) show the largest gap (1.79x). From the disassembly, Fury issues about
+25 instructions per WMMA against our ~50: its input transform is packed fp16 add/sub done in registers directly in
+the WMMA operand layout, its global loads are interleaved with compute as a second stream, and it holds two
+fp16-accumulated result matrices per register set (which also halves its output transform). There is no
+fp32-accumulating Fury for gfx11 (gfx12 has one).
 
 ## Open problems and directions to explore
 
-1. **Close the Fury gap.** Decompose the 1.46x (persistent loop with the transformed filter in VGPRs, input reuse,
-   fp16 vs fp32 accumulation, memory pattern). Options: vendor Fury's open-source asm ahead of time (licence,
-   gfx11-generic coverage, persistent grid must match the resident workgroup count, kernarg ABI, no residual);
-   find or build an fp32-accumulating variant; or port specific techniques into the HIP template behind an
-   accuracy gate.
+1. **Close the gap in our own HIP kernel, keeping fp32 accumulation.** Candidates, in expected-gain order: cut the
+   per-output-block path (merge output transform and epilogue, wider stores, dual-issue/packed math where fp32
+   allows, hoisted address math); do the input transform in registers directly in WMMA operand layout (packed fp16
+   add/sub; the transform is add/sub only); software-pipeline the global loads (prefetch the next tile while
+   computing the current one); then a persistent K-slice loop with the transformed filter resident. An
+   instruction-level comparison of the two kernels is in progress to rank these.
 2. **Large-spatial K=32 shapes** (drw-like: C >= 64, K = 32, 1024x1024) stay ~10 % behind hiprtc, which picks
    KW=3 (43101) there. Needs a spill-free KW > 1 instance (KW > 1 currently requires fold_at_end off; buildable
    KW=2 variants spill 3-18 VGPRs).
@@ -112,4 +128,16 @@ So the AOT path is near hiprtc, but both are ~1.5x from what this GPU can do for
 - To avoid duplicate work, the directions above are open for whoever picks them up first.
 
 Not worth pursuing (measured or analysed): SK=2 instances, 43101 in the default set, F(4x4,3x3) in fp16,
-an analytic cost model instead of tuning, padding C/K in the filter store.
+an analytic cost model instead of tuning, padding C/K in the filter store, fp16 accumulation in our kernel,
+shipping MIOpen's Fury code.
+
+## Known issues
+
+- Table lookup: a placeholder row `(16, 320, 320, 90, 160, use = 0)` at exactly the neighbour-distance limit made
+  N=16 640->320 @ 90x160 inherit "no" and run direct, although Winograd is faster there. Fix in progress: drop
+  unmeasured placeholder rows, make a SPEC row imply use, and do not inherit a "no" verdict across a 2x change in
+  C or K.
+- Residual fusion is limited to shape-class convs (#99 also fuses general instances); the overlap of non-class
+  shapes and residual tails is ~1.6 % of eligible work, so this is deferred.
+- Large-spatial small-C convs (e.g. 64->64 @ 576x672) are memory-bound: fused Winograd (1.585 ms) still trails the
+  direct conv (1.453 ms); the per-output-block work above is the lever there.
