@@ -510,6 +510,11 @@ void mlir::hip::buildOnnxToHipPipelineHead(OpPassManager &pm,
   // hip.constant carriers.
   addPluginPassesForSlot(pm,
                          ::hip::compiler::PipelineSlot::AfterConvertOnnxToHip);
+
+  // Replace slices, reshapes, transposes and concatenations of one tensor
+  // that only permute its elements by one transpose, before either flow plans
+  // kernels around them.
+  pm.addNestedPass<func::FuncOp>(createRecognizePermutationPass());
 }
 
 void mlir::hip::buildOnnxToHipPipeline(OpPassManager &pm,
