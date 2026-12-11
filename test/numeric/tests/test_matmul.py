@@ -150,6 +150,22 @@ class TestMatMul:
         compare_outputs(actual, expected, atol=2e-1, rtol=1e-2)
 
     @pytest.mark.parametrize("rows", [2, 4, 5])  # 5: above the GEMV row cap
+    @pytest.mark.parametrize("k,n", [(2048, 512), (2880, 128)], ids=["n512", "router"])
+    def test_matmul_few_rows_bf16(self, model_runner, rows, k, n):
+        """bf16 with up to 4 rows inside the GEMV bounds must skip the fp16 GEMV."""
+        input_shape = [1, rows, k]
+        model, reference = _make_bf16_matmul_models(input_shape, [k, n])
+
+        rng = np.random.default_rng(42)
+        x = rng.uniform(-1, 1, input_shape).astype(np.float32)
+        w = rng.uniform(-0.5, 0.5, [k, n]).astype(np.float32)
+
+        actual, expected = model_runner.run_sample(
+            model, [x, w], reference="cpu", reference_model=reference
+        )
+        compare_outputs(actual, expected, atol=2e-1, rtol=1e-2)
+
+    @pytest.mark.parametrize("rows", [2, 4, 5])  # 5: above the GEMV row cap
     @pytest.mark.parametrize(
         "k,n", [(2048, 32), (2048, 512), (2880, 128)], ids=["n32", "n512", "router"]
     )
