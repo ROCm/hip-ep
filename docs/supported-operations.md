@@ -68,11 +68,11 @@ The conversion registrations in `lib/Conversion/OnnxToHip/OnnxToHip.cpp` and the
 | LessOrEqual | Decomposed to `Not(Less(B, A))` |
 | Min | Custom HIP kernel |
 | Max | Custom HIP kernel |
-| ReduceSum | Custom HIP kernel |
-| ReduceMax | Custom HIP kernel |
-| ReduceMin | Custom HIP kernel |
+| ReduceSum | Custom HIP kernel. Two of these in a row whose axes together are one run of consecutive axes (and with equal `keepdims`) are merged into one reduction |
+| ReduceMax | Custom HIP kernel. Two of these in a row whose axes together are one run of consecutive axes (and with equal `keepdims`) are merged into one reduction |
+| ReduceMin | Custom HIP kernel. Two of these in a row whose axes together are one run of consecutive axes (and with equal `keepdims`) are merged into one reduction |
 | ReduceProd | Custom HIP kernel |
-| ReduceMean | Custom HIP kernel |
+| ReduceMean | Custom HIP kernel. Two of these in a row whose axes together are one run of consecutive axes (and with equal `keepdims`) are merged into one reduction |
 | ReduceSumSquare | Decomposed to Mul + ReduceSum, its ONNX function body. Same axes, `keepdims` and `noop_with_empty_axes` handling as ReduceSum |
 | CumSum | Custom HIP kernel |
 | Pad | Custom HIP kernel. The opset<11 form, with `pads` and the fill `value` as attributes, is rewritten to the operand form first |
