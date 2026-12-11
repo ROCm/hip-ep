@@ -84,9 +84,8 @@ std::optional<APFloat> getUniformSlope(Value slope) {
 /// run with split-K: each filter reads at least 256 inputs and the result has
 /// at most 256 elements per input read. Split-K needs a linear epilogue, so
 /// such a convolution is faster with the activation left out of its kernel
-/// (f32 3x3 256 -> 256 at 14x14 on gfx1151: 0.090 ms with the activation as
-/// its own kernel, 0.117 ms with a LeakyRelu epilogue). A PRelu stays out of
-/// the kernel; a LeakyRelu would be taken into it. The limits are those of
+/// than with the activation fused and split-K lost. A PRelu stays out of the
+/// kernel; a LeakyRelu would be taken into it. The limits are those of
 /// keepsPReluOutOfEpilogue in the rocMLIR fusion (RocMlirFusionPredicates.h).
 bool isProducedBySplitKConv(Value value) {
   auto conv = value.getDefiningOp<ConvOp>();
