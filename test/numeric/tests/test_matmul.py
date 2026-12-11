@@ -29,15 +29,18 @@ LLAMA_HIDDEN = 4096
 LLAMA_INTERMEDIATE = 14336
 
 
-def _make_matmul_model(input_shape: list[int], weight_shape: list[int]):
-    """Build a MatMul ONNX model with fp16 input X and constant fp16 weight W."""
-    X = helper.make_tensor_value_info("X", TensorProto.FLOAT16, input_shape)
+def _make_matmul_model(
+    input_shape: list[int], weight_shape: list[int], dtype=np.float16
+):
+    """Build a MatMul ONNX model with input X and constant weight W (fp16 unless given)."""
+    tp = helper.np_dtype_to_tensor_dtype(np.dtype(dtype))
+    X = helper.make_tensor_value_info("X", tp, input_shape)
     output_shape = input_shape[:-1] + [weight_shape[-1]]
-    Y = helper.make_tensor_value_info("Y", TensorProto.FLOAT16, output_shape)
+    Y = helper.make_tensor_value_info("Y", tp, output_shape)
     node = helper.make_node("MatMul", ["X", "W"], ["Y"])
 
     rng = np.random.default_rng(123)
-    w_data = rng.uniform(-0.5, 0.5, weight_shape).astype(np.float16)
+    w_data = rng.uniform(-0.5, 0.5, weight_shape).astype(dtype)
     w_init = numpy_helper.from_array(w_data, name="W")
     return make_model_from_nodes([node], [X], [Y], initializers=[w_init])
 
@@ -118,6 +121,26 @@ class TestMatMul:
                     one_row, [x[:, r : r + 1]], reference="cpu"
                 )
                 np.testing.assert_array_equal(alone[0][0, 0], actual[0][0, r])
+
+    @pytest.mark.parametrize("dtype", [np.float16, np.float32], ids=["fp16", "fp32"])
+    @pytest.mark.parametrize("rows", [2, 3, 5, 8])
+    @pytest.mark.parametrize(
+        "k,n", [(2048, 32), (1024, 2048), (512, 20000)], ids=["n32", "n2048", "wide"]
+    )
+    def test_matmul_one_row_batches(self, model_runner, rows, k, n, dtype):
+        """One-row batches against a shared weight: [rows, 1, K] @ [K, N].
+
+        The runtime runs them as the dense [rows, K] @ [K, N] GEMM
+        (HIPDNN_EP_MATMUL_FOLD_BATCH_ROWS=0 keeps the batched call).
+        """
+        model = _make_matmul_model([rows, 1, k], [k, n], dtype)
+
+        rng = np.random.default_rng(42)
+        x = rng.uniform(-1, 1, [rows, 1, k]).astype(dtype)
+
+        actual, expected = model_runner.run_sample(model, [x], reference="cpu")
+        assert actual[0].shape == (rows, 1, n)
+        compare_outputs(actual, expected, atol=1e-3)
 
     @pytest.mark.parametrize("seq_len", SEQ_LENS)
     def test_matmul_qo_proj_llama_shape(self, model_runner, seq_len):

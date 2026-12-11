@@ -9,9 +9,13 @@
 #include "runtime_state_internal.h"
 
 #include <cassert>
+#include <cstddef>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <initializer_list>
+#include <limits>
+#include <new>
 #include <unordered_map>
 #include <vector>
 
@@ -680,6 +684,48 @@ int hipdnn_ep_stream_sync(RuntimeState *state) {
   }
 
   return HIPDNN_EP_SUCCESS;
+}
+
+namespace {
+// Store the tracking links alongside the allocation, with malloc's alignment
+// preserved for the actual payload.
+struct alignas(std::max_align_t) GraphHostAllocation {
+  void *next;
+  void **previousLink;
+};
+} // namespace
+
+void *hipdnn_ep_graph_host_alloc(void **head, size_t bytes) {
+  if (bytes > std::numeric_limits<size_t>::max() - sizeof(GraphHostAllocation))
+    return nullptr;
+  void *storage = std::malloc(sizeof(GraphHostAllocation) + bytes);
+  if (!storage)
+    return nullptr;
+  auto *node = new (storage) GraphHostAllocation{*head, head};
+  if (auto *next = static_cast<GraphHostAllocation *>(node->next))
+    next->previousLink = &node->next;
+  *head = node;
+  return node + 1;
+}
+
+void hipdnn_ep_graph_host_free(void *ptr) {
+  if (!ptr)
+    return;
+  auto *node = static_cast<GraphHostAllocation *>(ptr) - 1;
+  *node->previousLink = node->next;
+  if (auto *next = static_cast<GraphHostAllocation *>(node->next))
+    next->previousLink = node->previousLink;
+  std::free(node);
+}
+
+void hipdnn_ep_graph_host_cleanup(RuntimeState *state, void **head) {
+  if (!*head)
+    return;
+  (void)hipdnn_ep_stream_sync(state);
+  while (auto *node = static_cast<GraphHostAllocation *>(*head)) {
+    *head = node->next;
+    std::free(node);
+  }
 }
 
 // Release input tensor buffer (no D2H transfer needed)
