@@ -293,16 +293,14 @@ public:
       return rewriter.notifyMatchFailure(
           op, "scale is not exactly representable in the element type");
 
-    // A filter beyond the element type's range, such as -FLT_MAX in f16,
-    // clamps to the largest finite value so a fully padded row stays finite
-    // through the softmax instead of turning into NaN.
+    // The runtime adds the filter in fp32. Narrowing it can change which key
+    // wins the softmax, so leave masked ops with inexact filters on that path.
     APFloat filter(op.getMaskFilterValue().convertToFloat());
     filter.convert(cast<FloatType>(elementType).getFloatSemantics(),
                    APFloat::rmNearestTiesToEven, &losesInfo);
-    if (filter.isInfinity())
-      filter =
-          APFloat::getLargest(cast<FloatType>(elementType).getFloatSemantics(),
-                              filter.isNegative());
+    if (mask && (losesInfo || !filter.isFinite()))
+      return rewriter.notifyMatchFailure(
+          op, "mask filter is not exactly representable in the element type");
 
     Location loc = op.getLoc();
     Value ctx = op.getCtx();
