@@ -20,6 +20,7 @@
 
 #include "GgmlToHipUtils.h"
 #include "hip/Dialect/Ggml/IR/GgmlSymbols.h"
+#include "llvm/ADT/Sequence.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/MathExtras.h"
 
@@ -870,6 +871,348 @@ struct ReshapeConversion final : OpConversionPattern<mlir::ggml::ReshapeOp> {
   }
 };
 
+static bool checkedAdd(int64_t lhs, int64_t rhs, int64_t &result) {
+  return !llvm::AddOverflow(lhs, rhs, result);
+}
+
+static bool haveEquivalentByteStride(Attribute lhs, Attribute rhs) {
+  if (lhs == rhs) {
+    return true;
+  }
+  auto lhsSymbolic = getSingleSymbolicScale(lhs);
+  auto rhsSymbolic = getSingleSymbolicScale(rhs);
+  return lhsSymbolic && rhsSymbolic &&
+         lhsSymbolic->first == rhsSymbolic->first &&
+         lhsSymbolic->second == rhsSymbolic->second;
+}
+
+/// A view of a dense input that reads a rectangle of it (a mixture of
+/// experts' plane of one route, a slot of each token): a slice from the
+/// coordinate its offset names, the dimensions it walks matched to the input's
+/// by their strides, expanded back to rank four.
+///
+/// GGML collapses view-of-view chains: `byte_offset` and
+/// `ggml.storage_offset` are absolute offsets from the storage root, while the
+/// SSA operand is the immediate graph input. Therefore the slice origin must
+/// be computed from the difference between the result and input storage
+/// offsets. Using `byte_offset` directly would miscompile a nested view.
+static LogicalResult
+lowerStaticRectangularView(mlir::ggml::ViewOp op, Value input,
+                           ConversionPatternRewriter &rewriter) {
+  auto inputType = dyn_cast<RankedTensorType>(input.getType());
+  auto resultType = dyn_cast<RankedTensorType>(op.getResult().getType());
+  if (!inputType || !resultType || inputType.getRank() != kGgmlRank ||
+      resultType.getRank() != kGgmlRank) {
+    return op.emitOpError(
+        "rectangular HIP view lowering requires rank-4 tensors");
+  }
+  if (inputType.getElementType() != resultType.getElementType()) {
+    return op.emitOpError(
+        "rectangular HIP view lowering requires matching element types");
+  }
+  if (!haveEquivalentGgmlDynamicExtent(op, op.getInput(), inputType,
+                                       resultType)) {
+    return op.emitOpError("rectangular HIP view lowering requires equivalent "
+                          "input and result dynamic shape expressions");
+  }
+
+  Type elementType = inputType.getElementType();
+  const unsigned bitWidth =
+      elementType.isIntOrFloat() ? elementType.getIntOrFloatBitWidth() : 0;
+  if (bitWidth == 0 || bitWidth % 8 != 0) {
+    return op.emitOpError(
+        "rectangular HIP view lowering requires byte-addressable integer or "
+        "floating-point elements");
+  }
+  const int64_t elementBytes = bitWidth / 8;
+
+  Attribute resultOffset = getConvertedGgmlOffset(op.getResult());
+  if (!resultOffset)
+    resultOffset = op.getByteOffsetAttr();
+  auto byteOffset = dyn_cast_or_null<IntegerAttr>(resultOffset);
+  if (!byteOffset) {
+    return op.emitOpError(
+        "HIP lowering does not support symbolic GGML view byte offsets");
+  }
+  Attribute inputOffset = getConvertedGgmlOffset(op.getInput());
+  // Legacy modules omitted the redundant zero storage offset on allocation
+  // roots. Do not make the same assumption for a view whose own provenance
+  // was dropped: a nested view needs its explicit absolute offset.
+  if (!inputOffset && !op.getInput().getDefiningOp<mlir::ggml::ViewOp>())
+    inputOffset = rewriter.getI64IntegerAttr(0);
+  std::optional<int64_t> inputStorageOffset =
+      mlir::ggml::getShapeExprConstant(inputOffset);
+  std::optional<int64_t> resultStorageOffset =
+      mlir::ggml::getShapeExprConstant(resultOffset);
+  if (!inputStorageOffset || !resultStorageOffset) {
+    return op.emitOpError(
+        "rectangular HIP view lowering requires static input and result "
+        "storage provenance");
+  }
+  // Sharing a storage root is not asked: `ggml.view` is view-like, so its
+  // result views its input by definition.
+
+  const int64_t inputAbsoluteOffset = *inputStorageOffset;
+  const int64_t resultAbsoluteOffset = *resultStorageOffset;
+  if (inputAbsoluteOffset < 0 || resultAbsoluteOffset < 0) {
+    return op.emitOpError(
+        "rectangular HIP view lowering requires non-negative storage "
+        "offsets");
+  }
+  if (byteOffset.getInt() != resultAbsoluteOffset) {
+    return op.emitOpError(
+        "byte_offset must match the captured result storage offset");
+  }
+  if (resultAbsoluteOffset < inputAbsoluteOffset) {
+    return op.emitOpError(
+        "result storage offset precedes the immediate input storage offset");
+  }
+
+  const int64_t relativeByteOffset = resultAbsoluteOffset - inputAbsoluteOffset;
+  if (relativeByteOffset % elementBytes != 0) {
+    return op.emitOpError(
+        "relative storage offset is not aligned to the element byte width");
+  }
+
+  ArrayRef<Attribute> inputByteStrides = getConvertedGgmlStrides(op.getInput());
+  if (!hasDenseInputEvidence(op.getInput()) ||
+      !hasDenseByteStrides(inputByteStrides, inputType)) {
+    return op.emitOpError(
+        "rectangular HIP view lowering requires a proven dense input "
+        "layout");
+  }
+  if (resultType.hasStaticShape() && resultType.getNumElements() == 0) {
+    std::optional<int64_t> inputElements = getStaticDimensionProduct(inputType);
+    int64_t inputBytes = 0;
+    if (!inputElements ||
+        !checkedMultiply(*inputElements, elementBytes, inputBytes) ||
+        relativeByteOffset > inputBytes) {
+      return op.emitOpError(
+          "empty view starts outside the immediate input tensor bounds");
+    }
+    Value empty =
+        tensor::EmptyOp::create(rewriter, op.getLoc(), resultType.getShape(),
+                                elementType, ValueRange{});
+    rewriter.replaceOp(op, empty);
+    return success();
+  }
+
+  // Decode the relative byte delta into a source coordinate. Work from the
+  // innermost MLIR dimension outwards so offsets wholly contained in static
+  // inner dimensions remain provable even when an outer dimension is dynamic.
+  int64_t remainingElements = relativeByteOffset / elementBytes;
+  SmallVector<int64_t> sourceOffsets(kGgmlRank, 0);
+  for (int64_t dimension = kGgmlRank - 1; dimension >= 0; --dimension) {
+    if (remainingElements == 0) {
+      break;
+    }
+    const int64_t extent = inputType.getDimSize(dimension);
+    if (ShapedType::isDynamic(extent)) {
+      return op.emitOpError(
+          "relative storage offset crosses a dynamic input dimension");
+    }
+    if (extent <= 0) {
+      return op.emitOpError(
+          "relative storage offset is outside the input tensor bounds");
+    }
+    sourceOffsets[dimension] = remainingElements % extent;
+    remainingElements /= extent;
+  }
+  if (remainingElements != 0) {
+    return op.emitOpError(
+        "relative storage offset is outside the input tensor bounds");
+  }
+
+  // Prove that the decoded coordinate denotes the captured byte address. Any
+  // nonzero coordinate must have a static source stride; otherwise equality
+  // would depend on a runtime symbol and this bounded lowering must reject it.
+  int64_t reconstructedOffset = 0;
+  for (int64_t dimension : llvm::seq<int64_t>(kGgmlRank)) {
+    const int64_t coordinate = sourceOffsets[dimension];
+    if (coordinate == 0) {
+      continue;
+    }
+    auto stride =
+        dyn_cast<IntegerAttr>(inputByteStrides[kGgmlRank - 1 - dimension]);
+    int64_t contribution = 0;
+    if (!stride ||
+        !checkedMultiply(coordinate, stride.getInt(), contribution) ||
+        !checkedAdd(reconstructedOffset, contribution, reconstructedOffset)) {
+      return op.emitOpError(
+          "cannot statically prove the relative view byte address");
+    }
+  }
+  if (reconstructedOffset != relativeByteOffset) {
+    return op.emitOpError(
+        "relative storage offset does not match the dense input layout");
+  }
+
+  // Match every varying result dimension to a source dimension with the same
+  // captured byte stride, preserving dimension order. Unmatched source
+  // dimensions are fixed at one element; a smaller matched extent is a prefix
+  // slice. This covers both a mixture of experts' planes and a sort's prefix
+  // without encoding either model or operation names.
+  SmallVector<int64_t> sliceShape(kGgmlRank, 1);
+  SmallVector<int64_t> significantResultDimensions;
+  int64_t nextInputDimension = 0;
+  for (int64_t resultDimension = 0; resultDimension < kGgmlRank;
+       ++resultDimension) {
+    const int64_t resultExtent = resultType.getDimSize(resultDimension);
+    if (resultExtent == 0) {
+      return op.emitOpError(
+          "rectangular HIP view lowering does not support empty results");
+    }
+    if (resultExtent == 1) {
+      continue;
+    }
+
+    const Attribute resultStride = getConvertedGgmlStrides(
+        op.getResult())[kGgmlRank - 1 - resultDimension];
+    int64_t matchedInputDimension = -1;
+    for (int64_t inputDimension = nextInputDimension;
+         inputDimension < kGgmlRank; ++inputDimension) {
+      const int64_t inputExtent = inputType.getDimSize(inputDimension);
+      if (inputExtent == 1 ||
+          !haveEquivalentByteStride(
+              resultStride, inputByteStrides[kGgmlRank - 1 - inputDimension])) {
+        continue;
+      }
+
+      const bool resultDynamic = ShapedType::isDynamic(resultExtent);
+      const bool inputDynamic = ShapedType::isDynamic(inputExtent);
+      if (resultDynamic != inputDynamic) {
+        continue;
+      }
+      if (!resultDynamic && resultExtent > inputExtent) {
+        continue;
+      }
+      if (inputDynamic && sourceOffsets[inputDimension] != 0) {
+        continue;
+      }
+
+      int64_t end = 0;
+      if (!inputDynamic &&
+          (!checkedAdd(sourceOffsets[inputDimension], resultExtent, end) ||
+           end > inputExtent)) {
+        continue;
+      }
+      matchedInputDimension = inputDimension;
+      break;
+    }
+    if (matchedInputDimension < 0) {
+      return op.emitOpError(
+          "view strides do not describe an order-preserving rectangular "
+          "slice of the input");
+    }
+
+    sliceShape[matchedInputDimension] = resultExtent;
+    significantResultDimensions.push_back(resultDimension);
+    nextInputDimension = matchedInputDimension + 1;
+  }
+
+  // Check every fixed and varying source dimension. A dynamic source
+  // dimension must be carried through in full; selecting one element from an
+  // unconstrained dynamic extent would not have a static bounds proof.
+  for (int64_t dimension : llvm::seq<int64_t>(kGgmlRank)) {
+    const int64_t inputExtent = inputType.getDimSize(dimension);
+    const int64_t sliceExtent = sliceShape[dimension];
+    if (ShapedType::isDynamic(inputExtent)) {
+      if (!ShapedType::isDynamic(sliceExtent) ||
+          sourceOffsets[dimension] != 0) {
+        return op.emitOpError(
+            "cannot statically prove rectangular view bounds for a dynamic "
+            "input dimension");
+      }
+      continue;
+    }
+    int64_t end = 0;
+    if (inputExtent <= 0 ||
+        !checkedAdd(sourceOffsets[dimension], sliceExtent, end) ||
+        end > inputExtent) {
+      return op.emitOpError("rectangular view exceeds the input tensor bounds");
+    }
+  }
+
+  SmallVector<OpFoldResult> offsets;
+  SmallVector<OpFoldResult> sizes;
+  SmallVector<OpFoldResult> strides(kGgmlRank, rewriter.getIndexAttr(1));
+  offsets.reserve(kGgmlRank);
+  sizes.reserve(kGgmlRank);
+  for (int64_t dimension : llvm::seq<int64_t>(kGgmlRank)) {
+    offsets.push_back(rewriter.getIndexAttr(sourceOffsets[dimension]));
+    if (ShapedType::isDynamic(sliceShape[dimension])) {
+      sizes.push_back(
+          tensor::DimOp::create(rewriter, op.getLoc(), input, dimension)
+              .getResult());
+    } else {
+      sizes.push_back(rewriter.getIndexAttr(sliceShape[dimension]));
+    }
+  }
+
+  // Rank-reduce all fixed unit dimensions directly in extract_slice. This
+  // avoids collapsing a potentially strided plane after extraction. Expand
+  // the logical dimensions back to GGML's rank-4 result using groups that each
+  // contain exactly one non-unit (or dynamic) extent.
+  if (significantResultDimensions.empty()) {
+    rewriter.replaceOpWithNewOp<tensor::ExtractSliceOp>(
+        op, resultType, input, offsets, sizes, strides);
+    return success();
+  }
+
+  SmallVector<int64_t> reducedShape;
+  reducedShape.reserve(significantResultDimensions.size());
+  for (int64_t dimension : significantResultDimensions) {
+    reducedShape.push_back(resultType.getDimSize(dimension));
+  }
+  auto reducedType =
+      RankedTensorType::get(reducedShape, resultType.getElementType());
+  Value slice = tensor::ExtractSliceOp::create(
+      rewriter, op.getLoc(), reducedType, input, offsets, sizes, strides);
+  if (reducedType == resultType) {
+    rewriter.replaceOp(op, slice);
+    return success();
+  }
+
+  SmallVector<ReassociationIndices> reassociation;
+  reassociation.reserve(significantResultDimensions.size());
+  int64_t groupStart = 0;
+  for (size_t index : llvm::seq<size_t>(significantResultDimensions.size())) {
+    const int64_t groupEnd = index + 1 < significantResultDimensions.size()
+                                 ? significantResultDimensions[index + 1] - 1
+                                 : kGgmlRank - 1;
+    ReassociationIndices group;
+    for (int64_t dimension :
+         llvm::seq_inclusive<int64_t>(groupStart, groupEnd)) {
+      group.push_back(dimension);
+    }
+    reassociation.push_back(std::move(group));
+    groupStart = groupEnd + 1;
+  }
+
+  SmallVector<OpFoldResult> outputShape;
+  outputShape.reserve(kGgmlRank);
+  int64_t reducedDimension = 0;
+  for (int64_t dimension : llvm::seq<int64_t>(kGgmlRank)) {
+    if (resultType.isDynamicDim(dimension)) {
+      outputShape.push_back(
+          tensor::DimOp::create(rewriter, op.getLoc(), slice, reducedDimension)
+              .getResult());
+      ++reducedDimension;
+    } else {
+      outputShape.push_back(
+          rewriter.getIndexAttr(resultType.getDimSize(dimension)));
+      if (resultType.getDimSize(dimension) != 1) {
+        ++reducedDimension;
+      }
+    }
+  }
+
+  Value expanded = tensor::ExpandShapeOp::create(
+      rewriter, op.getLoc(), resultType, slice, reassociation, outputShape);
+  rewriter.replaceOp(op, expanded);
+  return success();
+}
+
 /// Whether a view of fewer elements than its input reads the input's leading
 /// rows whole: every dimension it shortens has only whole dimensions inside it.
 static bool readsContiguousLeadingBlock(RankedTensorType inputType,
@@ -972,8 +1315,7 @@ struct ViewConversion final : OpConversionPattern<mlir::ggml::ViewOp> {
         resultType.hasStaticShape() &&
         inputType.getNumElements() != resultType.getNumElements();
     if (byteOffset.getInt() != 0 || !hasDenseOutputEvidence(op) || window) {
-      return rewriter.notifyMatchFailure(
-          op, "supports only dense views that are reshapes of their input");
+      return lowerStaticRectangularView(op, adaptor.getInput(), rewriter);
     }
     return lowerDenseReshape(op, adaptor.getInput(),
                              getConvertedGgmlStrides(op.getResult()), rewriter);

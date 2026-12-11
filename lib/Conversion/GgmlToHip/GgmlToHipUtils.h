@@ -425,6 +425,7 @@ void populateGgmlArgsortPrefixFusionPatterns(RewritePatternSet &patterns);
 void populateGgmlRmsNormScaleFusionPatterns(RewritePatternSet &patterns);
 void populateHipAddRmsNormQ8FusionPatterns(RewritePatternSet &patterns);
 void populateHipKQuantSwiGluFusionPatterns(RewritePatternSet &patterns);
+void populateHipKQuantMoeFusionPatterns(RewritePatternSet &patterns);
 void populateGgmlLayoutConversionPatterns(RewritePatternSet &patterns);
 void populateGgmlComputeConversionPatterns(RewritePatternSet &patterns);
 void populateGgmlMatmulConversionPatterns(RewritePatternSet &patterns);
