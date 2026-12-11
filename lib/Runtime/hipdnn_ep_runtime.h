@@ -2294,14 +2294,21 @@ int wrap_moe_route(RuntimeState *state, const float *logits, float *weights,
                    float denominator_floor, int64_t delayed_softmax,
                    float scale, int64_t additive_floor);
 
-// GGML's selective state-space scan (hip_custom_kernels.h, hip_ssm_scan_f32):
-// output [B, T, H, D] of outputs and then the final states [B, H, D, S].
-int wrap_ssm_scan(RuntimeState *state, const float *states, const float *x,
-                  const float *dt, const float *a, const float *b,
-                  const float *c, const int32_t *ids, float *output,
+// GGML's selective state-space scan (hip_custom_kernels.h,
+// hip_ssm_scan_strided_f32): output [B, T, H, D] of outputs and then the final
+// states [B, H, D, S] (in final_states when it is not null); x, b and c at
+// their sequence and token strides (elements); skip[h] * x added when skip is
+// not null, dt_bias[h] to dt when dt_bias is not null.
+int wrap_ssm_scan(RuntimeState *state, const float *states, const float *dt,
+                  const float *a, const int32_t *ids, float *output,
                   int64_t state_rows, int64_t sequence_count,
                   int64_t token_count, int64_t head_count, int64_t head_width,
-                  int64_t group_count, int64_t state_width);
+                  int64_t group_count, int64_t state_width, const float *x,
+                  int64_t x_sequence_stride, int64_t x_token_stride,
+                  const float *b, int64_t b_sequence_stride,
+                  int64_t b_token_stride, const float *c,
+                  int64_t c_sequence_stride, int64_t c_token_stride,
+                  const float *skip, const float *dt_bias, float *final_states);
 
 // query [B, S, H, D] and output [B, S, H, Dv] f32; key cache [B, C, G, D]
 // and value cache [B, C, G, value_width] f16, the values its first Dv

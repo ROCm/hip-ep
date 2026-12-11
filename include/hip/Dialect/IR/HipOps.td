@@ -7840,7 +7840,7 @@ def Hip_GatedDeltaNetGgmlOp : Hip_DpsOp_AutoReify<"gated_delta_net_ggml"> {
   let hasVerifier = 1;
 }
 
-def Hip_SsmScanOp : Hip_DpsOp_AutoReify<"ssm_scan"> {
+def Hip_SsmScanOp : Hip_DpsOp_AutoReify<"ssm_scan", [AttrSizedOperandSegments]> {
   let summary = "GGML's selective state-space scan, one decay per head";
   let description = [{
     GGML's SSM_SCAN (Mamba-2) on F32 operands in GGML's layouts reversed:
@@ -7848,9 +7848,16 @@ def Hip_SsmScanOp : Hip_DpsOp_AutoReify<"ssm_scan"> {
     (`ids` i32 `[1, 1, 1, B]`); `x` `[B, T, H, D]`, `dt` `[1, B, T, H]`, `a`
     `[1, 1, H, 1]`, `b` and `c` `[B, T, G, S]`, H a multiple of G. Per token
     the state is `state * exp(dt' a) + B x dt'` (dt' = softplus(dt)) and the
-    output its dot with C. `output` `[1, 1, 1, B*T*H*D + B*H*D*S]` packs the
-    outputs `[B, T, H, D]` and then the final states `[B, H, D, S]`, as GGML's
-    result does with one snapshot.
+    output its dot with C. `outputs[0]` `[1, 1, 1, B*T*H*D + B*H*D*S]` packs
+    the outputs `[B, T, H, D]` and then the final states `[B, H, D, S]`, as
+    GGML's result does with one snapshot; with `outputs[1]` (F32, B*H*D*S
+    values: a cache of B rows) the final states go there instead, which may
+    be `states`' buffer (each lane reads its channels before it writes them).
+    `skip` (optional F32, one value a head; Mamba-2's D) adds skip[h] * x to
+    each output; `dt_bias` (optional F32, one value a head) is added to dt
+    before its softplus. `x`, `b` and `c` may be strided along their sequences and
+    tokens (Mamba-2's xBC columns of one packed row): their heads (groups) and
+    values dense within a token.
 
     ```mlir
     hip.ssm_scan(%ctx) ins(%s, %x, %dt, %a, %b, %c, %ids : ...)
@@ -7866,13 +7873,17 @@ def Hip_SsmScanOp : Hip_DpsOp_AutoReify<"ssm_scan"> {
     Hip_TensorOrMemRef:$b,
     Hip_TensorOrMemRef:$c,
     Hip_TensorOrMemRef:$ids,
-    Hip_TensorOrMemRef:$output
+    Optional<Hip_TensorOrMemRef>:$skip,
+    Optional<Hip_TensorOrMemRef>:$dt_bias,
+    Variadic<Hip_TensorOrMemRef>:$outputs
   );
   let assemblyFormat = [{
     `(` $ctx `)` `ins` `(` $states `,` $x `,` $dt `,` $a `,` $b `,` $c `,`
     $ids `:` type($states) `,` type($x) `,` type($dt) `,` type($a) `,`
     type($b) `,` type($c) `,` type($ids) `)`
-    `outs` `(` $output `:` type($output) `)`
+    (`skip` `(` $skip^ `:` type($skip) `)`)?
+    (`dt_bias` `(` $dt_bias^ `:` type($dt_bias) `)`)?
+    `outs` `(` $outputs `:` type($outputs) `)`
     attr-dict (`:` type($result_tensors)^)?
   }];
   let hasVerifier = 1;
