@@ -43,7 +43,7 @@
 extern "C" {
 #endif
 
-#define HIPEP_BACKEND_ABI_VERSION 6
+#define HIPEP_BACKEND_ABI_VERSION 7
 
 #if defined(_WIN32) && defined(HIPEP_BACKEND_BUILD)
 #define HIPEP_BACKEND_API __declspec(dllexport)
@@ -151,9 +151,11 @@ hipep_backend_compile(hipep_backend_ctx *ctx,
 
 /* Runs the code on the split's tensors: tensor_data[i] is tensor i's memory,
    numbered as described. The code reads its inputs and writes its outputs and
-   the caches it updates where they are. `stream`: reserved, NULL - the code
-   runs on the library's own stream; the caller orders it against other work on
-   the device by synchronizing the device. 0, or nonzero (last_error). */
+   the caches it updates where they are. With a `stream` (a hipStream_t) the
+   run is ordered after the stream's work, and the stream's later work after
+   the run, by events: the call returns without waiting, and an error a
+   kernel reports surfaces at a later run. With NULL it returns when the run
+   is done, its outputs and caches written. 0, or nonzero (last_error). */
 HIPEP_BACKEND_API int hipep_backend_run(hipep_backend_code *code,
                                         void *const *tensor_data, void *stream);
 
