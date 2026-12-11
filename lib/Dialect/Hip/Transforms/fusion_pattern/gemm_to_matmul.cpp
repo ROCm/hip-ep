@@ -48,7 +48,7 @@ struct GemmToMatmul : public OpRewritePattern<GemmOp> {
       return rewriter.notifyMatchFailure(gemm, "left to QGemmFusion.pdll");
 
     auto yType = cast<RankedTensorType>(gemm->getResult(0).getType());
-    // A matmul without a bias runs on the runtime matmul, which has no f64.
+    // A bias-less matmul runs on the runtime matmul: f16/f32 only.
     if (!isPlainMatmulElementType(yType.getElementType()))
       return rewriter.notifyMatchFailure(gemm, "element type not for matmul");
     Value bias = gemm.getInputC();

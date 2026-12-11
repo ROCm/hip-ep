@@ -23,10 +23,14 @@ inline bool isGemmLoweringElementType(mlir::Type type) {
   return type.isF16() || type.isBF16() || type.isF32() || type.isF64();
 }
 
-/// Element types MatmulLowering.cpp passes on as an element width of 2 or 4
-/// bytes; the runtime matmul has no other width.
+/// Element types the runtime matmul computes correctly. MatmulLowering.cpp
+/// passes only the element width and queryOrCreateMatmul (runtime/real/
+/// matmul.cpp) maps 2 bytes to f16 and everything else to f32, so bf16 and
+/// f64 would silently miscompute.
+// TODO(#1479): once the real dtype reaches wrap_hipblasLtMatmul, allow bf16
+// here.
 inline bool isPlainMatmulElementType(mlir::Type type) {
-  return type.isF16() || type.isBF16() || type.isF32();
+  return type.isF16() || type.isF32();
 }
 
 void populateGemmToMatmulPattern(mlir::RewritePatternSet &patterns,
