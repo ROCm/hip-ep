@@ -319,11 +319,12 @@ extern "C" int wrap_multi_head_attention(
     int op_state_slot, void *query, void *key, void *value, void *bias,
     void *key_padding_mask, void *attention_bias, void *past_key,
     void *past_value, void *past_sequence_length, void *cache_indirection,
-    void *output, void *present_key, void *present_value, void *qk,
-    int64_t num_heads, float mask_filter_value, float scale,
-    int64_t unidirectional, int64_t batch_size, int64_t seq_len_q,
+    void *row_ids, void *col_ids, void *output, void *present_key,
+    void *present_value, void *qk, int64_t num_heads, float mask_filter_value,
+    float scale, int64_t unidirectional, int64_t batch_size, int64_t seq_len_q,
     int64_t seq_len_kv, int64_t query_hidden, int64_t v_hidden,
-    int64_t head_size, int64_t query_rank, int64_t element_size_bytes) {
+    int64_t head_size, int64_t query_rank, int64_t element_size_bytes,
+    int64_t row_ids_len, int64_t col_ids_len) {
   (void)mask_filter_value; // currently unused (causal mask uses the -inf/-65504
                            // sentinel from hip_gqa_causal_mask_f32)
 
@@ -335,10 +336,10 @@ extern "C" int wrap_multi_head_attention(
                           : num_heads > 0 ? query_hidden / num_heads
                                           : 0;
         char b[80];
-        snprintf(b, sizeof(b), "b=%lld,sq=%lld,skv=%lld,n=%lld,h=%lld%s",
+        snprintf(b, sizeof(b), "b=%lld,sq=%lld,skv=%lld,n=%lld,h=%lld%s%s",
                  (long long)batch_size, (long long)seq_len_q,
                  (long long)seq_len_kv, (long long)num_heads, (long long)h,
-                 unidirectional ? ",causal" : "");
+                 unidirectional ? ",causal" : "", row_ids ? ",ids" : "");
         return std::string(b);
       },
       state);
@@ -397,6 +398,22 @@ extern "C" int wrap_multi_head_attention(
             "past_seq=%p cache_ind=%p)\n",
             bias, key_padding_mask, attention_bias, past_key, past_value,
             past_sequence_length, cache_indirection);
+    return -1;
+  }
+  // Query q keeps key k only when row_ids[q] == col_ids[k]; a length-1 id
+  // vector broadcasts.
+  const bool has_ids = row_ids != nullptr;
+  if (has_ids != (col_ids != nullptr) ||
+      (has_ids &&
+       ((row_ids_len != 1 && row_ids_len != seq_len_q) ||
+        (col_ids_len != 1 &&
+         col_ids_len != (seq_len_kv > 0 ? seq_len_kv : seq_len_q))))) {
+    fprintf(stderr,
+            "[multi_head_attention] ERROR: id mask needs both id vectors, of "
+            "length 1 or the axis they index (row_ids=%p len %lld, col_ids=%p "
+            "len %lld, sq=%lld, skv=%lld)\n",
+            row_ids, (long long)row_ids_len, col_ids, (long long)col_ids_len,
+            (long long)seq_len_q, (long long)seq_len_kv);
     return -1;
   }
   if (present_key || present_value || qk) {
@@ -490,7 +507,8 @@ extern "C" int wrap_multi_head_attention(
   // The kernel is built on the RDNA-only wave32 WMMA intrinsic, which compiles
   // to __builtin_trap() on CDNA (wave64, e.g. MI350) and aborts the HSA queue
   // on launch, so wave64 takes the decomposed path instead.
-  if (Sq > 1 && unidirectional != 1 && (((H + 15) / 16) * 16) <= 256 &&
+  if (Sq > 1 && unidirectional != 1 &&
+      hip_mha_flash_prefill_supports_head_dim(static_cast<int>(H)) &&
       !hipdnn_device_is_wave64()) {
     const size_t fa_align = 64;
     auto fa_align_up = [&](size_t v) {
@@ -533,7 +551,8 @@ extern "C" int wrap_multi_head_attention(
     int rc = hip_mha_flash_prefill(
         stream, query, d_Kbnsh, d_Vbnsh, output, static_cast<int>(B),
         static_cast<int>(N), static_cast<int>(Sq), static_cast<int>(Skv),
-        static_cast<int>(H), static_cast<int>(Skv), scale);
+        static_cast<int>(H), static_cast<int>(Skv), scale, row_ids, col_ids,
+        static_cast<int>(row_ids_len), static_cast<int>(col_ids_len));
     if (rc != 0) {
       fprintf(stderr,
               "error: [multi_head_attention] hip_mha_flash_prefill failed "
@@ -705,6 +724,13 @@ extern "C" int wrap_multi_head_attention(
         stream, d_S_f32, static_cast<int>(B * N), static_cast<int>(Skv),
         static_cast<int>(Sq), static_cast<int>(Sq * Skv),
         /*past_len=*/0, /*local_window_size=*/0));
+  }
+  if (has_ids) {
+    OP_ROCTX_MARK("hip_ep.op.multi_head_attention.attn.id_mask");
+    HIP_CHECK(hip_mha_id_mask_f32(
+        stream, d_S_f32, static_cast<int>(B * N), static_cast<int>(Sq),
+        static_cast<int>(Skv), row_ids, col_ids, static_cast<int>(row_ids_len),
+        static_cast<int>(col_ids_len)));
   }
 
   // ---- Step 6: Softmax (fp32 -> fp16) -----------------------------------

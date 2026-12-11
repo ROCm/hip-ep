@@ -497,6 +497,7 @@ mlir::LogicalResult MultiHeadAttentionToHip::matchAndRewrite(
   //   key_padding_mask(0|1), attention_bias(0|1),
   //   past_key(0|1), past_value(0|1),
   //   past_sequence_length(0|1), cache_indirection(0|1),
+  //   row_ids(0), col_ids(0),
   //   output(1), present_key(0|1), present_value(0|1), qk(0|1)
   llvm::SmallVector<int32_t> segmentSizes;
   segmentSizes.push_back(1); // ctx
@@ -510,6 +511,8 @@ mlir::LogicalResult MultiHeadAttentionToHip::matchAndRewrite(
   segmentSizes.push_back(pastValue ? 1 : 0);
   segmentSizes.push_back(pastSequenceLength ? 1 : 0);
   segmentSizes.push_back(cacheIndirection ? 1 : 0);
+  segmentSizes.push_back(0); // row_ids
+  segmentSizes.push_back(0); // col_ids
   segmentSizes.push_back(1); // output
   segmentSizes.push_back(presentKeyInit ? 1 : 0);
   segmentSizes.push_back(presentValueInit ? 1 : 0);
