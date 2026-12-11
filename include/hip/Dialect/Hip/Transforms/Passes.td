@@ -1187,4 +1187,24 @@ def SplitDuplicateDpsInitsPass
   ];
 }
 
+def FoldPointwiseConvPairPass
+    : Pass<"hip-fold-pointwise-conv-pair", "mlir::func::FuncOp"> {
+  let summary = "Merge a 1x1 hip.conv into the hip.conv it reads or feeds";
+  let description = [{
+    Two convolutions with nothing between them, one of them 1x1 with stride
+    1 and no padding, become one convolution with the geometry of the other:
+    the 1x1 filter is a matrix over the channels and is multiplied into the
+    other filter at compile time, and its bias is carried through. After a
+    1x1 convolution with a nonzero bias, the KxK convolution must not pad
+    (its padding would see zeros where the merged one sees the bias).
+
+    The first convolution's result must have no other reader, both must be
+    ungrouped, undilated 2-D convolutions with readable constant filters and
+    biases, and the merged convolution must do no more multiply-adds than
+    the two (a 1x1 that narrows the channels after a KxK convolution merges,
+    one that widens them does not).
+  }];
+  let dependentDialects = ["mlir::hip::HipDialect"];
+}
+
 #endif // HIP_PASSES
