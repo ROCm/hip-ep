@@ -147,6 +147,7 @@ add_library(OnnxToHip STATIC
   SwishConversion.cpp
   ClipConversion.cpp
   HardSigmoidConversion.cpp
+  LogSoftmaxConversion.cpp
 )
 
 add_dependencies(OnnxToHip

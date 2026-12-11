@@ -2594,10 +2594,13 @@ def Hip_MaxOp : Hip_DpsOp_Broadcast<"max",
 
 def Hip_MiopenSoftmaxOp : Hip_DpsOp_AutoReifyInfer<"miopen.softmax"> {
   let summary = "Softmax via miopenSoftmaxForward_V2 (row-wise, last dim)";
+  // `log_output` makes it a log softmax, x - max - log(sum(exp(x - max))),
+  // computed by the same kernels without forming the probabilities.
   let arguments = (ins
     Hip_ContextType:$ctx,
     Hip_TensorOrMemRef:$input,
-    Hip_TensorOrMemRef:$output
+    Hip_TensorOrMemRef:$output,
+    DefaultValuedAttr<BoolAttr, "false">:$log_output
   );
   // result_tensors inherited from Hip_DpsOp
   let hasCustomAssemblyFormat = 1;
