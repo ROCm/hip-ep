@@ -104,7 +104,8 @@ int wrap_skip_simplified_layer_norm_mixed(
     void *output, void *input_skip_bias_sum, int64_t input_num_elements,
     int64_t gamma_num_elements, int64_t input_element_size,
     int64_t skip_element_size, int64_t gamma_element_size,
-    int64_t output_element_size, int64_t sum_element_size, float epsilon) {
+    int64_t output_element_size, int64_t sum_element_size, float epsilon,
+    int32_t round_sum) {
   OP_PROFILE(
       "skip_layernorm",
       [&] {
@@ -163,5 +164,5 @@ int wrap_skip_simplified_layer_norm_mixed(
   return hip_skip_rms_norm_mixed(hipdnn_ep_state_get_stream(state), input, skip,
                                  gamma, bias, output, input_skip_bias_sum,
                                  num_rows, hidden_dim, epsilon, in_dt, skip_dt,
-                                 gamma_dt, out_dt, sum_dt);
+                                 gamma_dt, out_dt, sum_dt, round_sum);
 }

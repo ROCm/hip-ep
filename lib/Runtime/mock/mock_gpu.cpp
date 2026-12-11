@@ -76,7 +76,6 @@ extern "C" hipError_t hipStreamSynchronize(hipStream_t stream) {
   MOCK_PRINT("[MOCK] hipStreamSynchronize(%p)\n", stream);
   return hipSuccess;
 }
-
 extern "C" hipError_t hipDeviceSynchronize() {
   MOCK_PRINT("[MOCK] hipDeviceSynchronize()\n");
   return hipSuccess;
@@ -488,6 +487,34 @@ int wrap_hipblasLtMatmul(RuntimeState *state, int op_state_slot, const void *A,
   return 0;
 }
 
+int wrap_matmul_group(RuntimeState *state, int op_state_slot, const void *A,
+                      int64_t nseg, const void *B0, const void *B1,
+                      const void *B2, const void *B3, void *out0, void *out1,
+                      void *out2, void *out3, int64_t N0, int64_t N1,
+                      int64_t N2, int64_t N3, int64_t M, int64_t K,
+                      int64_t batch_count, int64_t epilogue) {
+  (void)op_state_slot;
+  (void)A;
+  (void)B0;
+  (void)B1;
+  (void)B2;
+  (void)B3;
+  (void)out0;
+  (void)out1;
+  (void)out2;
+  (void)out3;
+  if (!state) {
+    fprintf(stderr, "Invalid state in wrap_matmul_group\n");
+    return -1;
+  }
+  MOCK_PRINT("[MOCK] wrap_matmul_group(nseg=%lld, N=%lld+%lld+%lld+%lld, "
+             "M=%lld, K=%lld, batch=%lld, epilogue=%lld)\n",
+             (long long)nseg, (long long)N0, (long long)N1, (long long)N2,
+             (long long)N3, (long long)M, (long long)K, (long long)batch_count,
+             (long long)epilogue);
+  return 0;
+}
+
 int wrap_matmul_i32(RuntimeState *state, const void *A, const void *B,
                     void *output, int64_t M, int64_t N, int64_t K,
                     int64_t batch_count, int64_t b_batch_stride) {
@@ -849,6 +876,40 @@ int wrap_linear_attention(RuntimeState *state, const void *query,
              beta ? "yes" : "null");
 
   return 0;
+}
+
+int wrap_linear_attention_mixed(
+    RuntimeState *state, const void *query, const void *key, const void *value,
+    const void *past_state, const void *decay, const void *beta, void *output,
+    void *present_state, int64_t Hq, int64_t Hkv, int64_t Nk,
+    int64_t decay_per_key_dim, int64_t beta_per_head, float scale,
+    int64_t chunk_size, int64_t update_rule, int64_t B, int64_t seq_len,
+    int64_t dk, int64_t dv, int64_t io_type, int64_t state_type) {
+  MOCK_PRINT("[MOCK] wrap_linear_attention_mixed(io_type=%lld, "
+             "state_type=%lld)\n",
+             (long long)io_type, (long long)state_type);
+  return wrap_linear_attention(
+      state, query, key, value, past_state, decay, beta, output, present_state,
+      Hq, Hkv, Nk, decay_per_key_dim, beta_per_head, scale, chunk_size,
+      update_rule, B, seq_len, dk, dv, state_type);
+}
+
+int wrap_linear_attention_gated(
+    RuntimeState *state, const void *query, const void *key, const void *value,
+    const void *past_state, const void *decay, const void *beta, void *output,
+    void *present_state, int64_t Hq, int64_t Hkv, int64_t Nk,
+    int64_t decay_per_key_dim, int64_t beta_per_head, float scale,
+    int64_t chunk_size, int64_t update_rule, int64_t B, int64_t seq_len,
+    int64_t dk, int64_t dv, int64_t io_type, int64_t state_type,
+    const float *decay_bias, const float *decay_scale, int64_t beta_sigmoid) {
+  MOCK_PRINT("[MOCK] wrap_linear_attention_gated(io_type=%lld, gated=%d, "
+             "beta_sigmoid=%lld)\n",
+             (long long)io_type, decay_scale ? 1 : 0, (long long)beta_sigmoid);
+  (void)decay_bias;
+  return wrap_linear_attention(
+      state, query, key, value, past_state, decay, beta, output, present_state,
+      Hq, Hkv, Nk, decay_per_key_dim, beta_per_head, scale, chunk_size,
+      update_rule, B, seq_len, dk, dv, state_type);
 }
 
 int wrap_gated_delta_net(RuntimeState *state, const void *qkv,
@@ -2045,6 +2106,48 @@ int wrap_rms_norm(RuntimeState *state, void *input, void *scale, void *output,
   return 0;
 }
 
+int wrap_rms_norm_mixed(RuntimeState *state, void *input, void *scale,
+                        void *output, int64_t input_num_elements,
+                        int64_t scale_num_elements, int64_t norm_num_elements,
+                        int64_t input_element_size, int64_t scale_element_size,
+                        int64_t output_element_size, float epsilon) {
+  if (!state) {
+    fprintf(stderr, "Invalid state in wrap_rms_norm_mixed\n");
+    return -1;
+  }
+
+  MOCK_PRINT("[MOCK] wrap_rms_norm_mixed(input_num_elements=%lld, "
+             "scale_num_elements=%lld, norm_num_elements=%lld, "
+             "element_sizes in/scale/out=%lld/%lld/%lld, epsilon=%f)\n",
+             (long long)input_num_elements, (long long)scale_num_elements,
+             (long long)norm_num_elements, (long long)input_element_size,
+             (long long)scale_element_size, (long long)output_element_size,
+             (double)epsilon);
+
+  return 0;
+}
+
+int wrap_gated_rms_norm_mixed(
+    RuntimeState *state, void *input, void *scale, void *gate, void *output,
+    int64_t input_num_elements, int64_t norm_size, int64_t input_element_size,
+    int64_t scale_element_size, int64_t gate_element_size,
+    int64_t output_element_size, int64_t activation, float epsilon) {
+  if (!state) {
+    fprintf(stderr, "Invalid state in wrap_gated_rms_norm_mixed\n");
+    return -1;
+  }
+
+  MOCK_PRINT("[MOCK] wrap_gated_rms_norm_mixed(input_num_elements=%lld, "
+             "norm_size=%lld, element_sizes in/scale/gate/out="
+             "%lld/%lld/%lld/%lld, activation=%lld, epsilon=%f)\n",
+             (long long)input_num_elements, (long long)norm_size,
+             (long long)input_element_size, (long long)scale_element_size,
+             (long long)gate_element_size, (long long)output_element_size,
+             (long long)activation, (double)epsilon);
+
+  return 0;
+}
+
 int wrap_gated_rms_norm(RuntimeState *state, void *input, void *scale,
                         void *gate, void *output, int64_t input_num_elements,
                         int64_t norm_size, int64_t element_size_bytes,
@@ -2188,7 +2291,8 @@ int wrap_skip_simplified_layer_norm_mixed(
     void *output, void *input_skip_bias_sum, int64_t input_num_elements,
     int64_t gamma_num_elements, int64_t input_element_size,
     int64_t skip_element_size, int64_t gamma_element_size,
-    int64_t output_element_size, int64_t sum_element_size, float epsilon) {
+    int64_t output_element_size, int64_t sum_element_size, float epsilon,
+    int32_t round_sum) {
   if (!state) {
     fprintf(stderr, "Invalid state in wrap_skip_simplified_layer_norm_mixed\n");
     return -1;
@@ -2197,12 +2301,12 @@ int wrap_skip_simplified_layer_norm_mixed(
   MOCK_PRINT("[MOCK] wrap_skip_simplified_layer_norm_mixed("
              "input_num_elements=%lld, gamma_num_elements=%lld, "
              "element_sizes=%lld/%lld/%lld/%lld/%lld, epsilon=%f, bias=%s, "
-             "input_skip_bias_sum=%s)\n",
+             "input_skip_bias_sum=%s, round_sum=%d)\n",
              (long long)input_num_elements, (long long)gamma_num_elements,
              (long long)input_element_size, (long long)skip_element_size,
              (long long)gamma_element_size, (long long)output_element_size,
              (long long)sum_element_size, (double)epsilon, bias ? "yes" : "no",
-             input_skip_bias_sum ? "yes" : "no");
+             input_skip_bias_sum ? "yes" : "no", (int)round_sum);
 
   return 0;
 }

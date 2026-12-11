@@ -21,6 +21,8 @@
 #include <unordered_map>
 #include <vector>
 
+struct ihipStream_t;
+
 namespace morphizen {
 
 // Fixed size-class boundaries (bytes). A request of N bytes is served from the
@@ -234,6 +236,10 @@ private:
 // instance lives in the factory for the whole process lifetime.
 struct HipDataTransferImpl : OrtDataTransferImpl {
   explicit HipDataTransferImpl(const OrtApi &ort_api_in);
+  ~HipDataTransferImpl();
+
+  HipDataTransferImpl(const HipDataTransferImpl &) = delete;
+  HipDataTransferImpl &operator=(const HipDataTransferImpl &) = delete;
 
 private:
   static bool CanCopyImpl(const OrtDataTransferImpl *this_ptr,
@@ -248,8 +254,21 @@ private:
 
   static void ReleaseImpl(OrtDataTransferImpl *this_ptr) noexcept;
 
+  // Copies device memory into a pageable host buffer through the pinned
+  // staging buffer below and stores the hipError_t in *hip_error. Returns
+  // false without issuing a copy when the staging buffer cannot be grown, so
+  // the caller falls back to a direct copy.
+  bool CopyToPageableHost(void *dst, const void *src, size_t bytes,
+                          ihipStream_t *hip_stream, int *hip_error) noexcept;
+
   const OrtApi &ort_api;
   const OrtEpApi &ep_api;
+
+  // Pinned bounce buffer for GPU -> pageable CPU copies (e.g. the logits a
+  // generation loop reads back every step), grown on demand and reused.
+  std::mutex staging_mutex_;
+  void *staging_ = nullptr;
+  size_t staging_bytes_ = 0;
 };
 
 } // namespace morphizen

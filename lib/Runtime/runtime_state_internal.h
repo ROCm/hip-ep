@@ -280,7 +280,13 @@ struct RuntimeState {
 
   // Device-side error flag used by kernels to report runtime-invalid inputs.
   // 0 = no error, non-zero = error code (currently -1).
+  //
+  // Host-mapped coherent memory: device_error_flag is the device view of
+  // host_error_flag. The post-graph check reads the host view after the
+  // stream drains instead of queuing a D2H copy, which on an idle queue costs
+  // a full submit/complete round trip per Compute().
   int *device_error_flag;
+  int *host_error_flag;
 
   // Per-Compute() cache for seqlens_k_val (decode hot path).
   //
@@ -301,6 +307,15 @@ struct RuntimeState {
   bool seqlens_k_cached_valid;
   int32_t seqlens_k_cached_val;
   const void *seqlens_k_cached_ptr;
+
+  // Host estimate of seqlens_k for B == 1 in-place decode, where the value
+  // only selects a tuned kernel config (kernels read the device value). Set
+  // by every exact read and advanced once per Compute() otherwise, so steady
+  // decode never drains the stream for it. Drift (e.g. a rewind) affects
+  // config choice only.
+  bool seqlens_k_hint_valid;
+  bool seqlens_k_hint_advanced;
+  int32_t seqlens_k_hint;
 
   // SparseAttentionIndexer past_sequence_length, same lifetime as above.
   bool sai_past_len_cached_valid;
@@ -385,6 +400,23 @@ struct RuntimeState {
   // constants blob so the weights keep placement priority over it; null when
   // the session runs without an arena.
   void *transient_arena;
+
+  // Per-session scratch for wrap_linear_attention_mixed paths that widen the
+  // per-token tensors to the state type (prefill). Grow-on-demand, never
+  // shrinks, freed in cleanup; one stream serialises every user.
+  void *la_mixed_scratch;
+  size_t la_mixed_scratch_size;
+
+  // Per-session scratch holding the materialized gate prologue (decay, beta)
+  // for wrap_linear_attention_gated paths that cannot apply it on the fly.
+  // Same growth and lifetime policy as la_mixed_scratch.
+  void *la_gate_scratch;
+  size_t la_gate_scratch_size;
+
+  // Per-session scratch for hip.matmul_group's multi-row silu_mul path (the
+  // up projection before hip.swiglu). Same policy as la_mixed_scratch.
+  void *dense_group_scratch;
+  size_t dense_group_scratch_size;
 };
 
 // Every session-owned device transient (pools, workspace, op scratch) must be

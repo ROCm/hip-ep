@@ -118,15 +118,16 @@ func.func @swiglu_dynamic_bf16(%ctx: !hip.context,
 
 // Dynamic export: convert-onnx-to-hip sizes the outer mul's init with
 // tensor.dim of the inner product. Those queries are not value uses. The
-// fused op retargets them to the gate. The projections share one activation,
-// which is what makes the dynamic axes equal.
+// projections share one activation, which is what makes the dynamic axes
+// equal; the gate and up projections then fold with the SwiGLU into one
+// hip.matmul_group with the silu_mul epilogue.
 // CHECK-LABEL: func.func @swiglu_dim_of_intermediate
 // CHECK-SAME: (%[[CTX:arg[0-9]+]]: !hip.context, %[[HIDDEN:arg[0-9]+]]: tensor<?x?x4096xf16>,
 // CHECK-NOT: hip.sigmoid
 // CHECK-NOT: {{hip\.mul\(}}
-// CHECK: %[[GATE:.*]] = hip.matmul
-// CHECK: tensor.dim %[[GATE]]
-// CHECK: hip.swiglu(%[[CTX]]) ins(%[[GATE]], %{{.*}} : tensor<?x?x14336xf16>, tensor<?x?x14336xf16>)
+// CHECK-NOT: hip.swiglu
+// CHECK: hip.matmul_group(%[[CTX]]) ins(%[[HIDDEN]] : tensor<?x?x4096xf16>)
+// CHECK-SAME: {epilogue = 1 : i64} : tensor<?x?x14336xf16>
 func.func @swiglu_dim_of_intermediate(%ctx: !hip.context,
                                       %hidden: tensor<?x?x4096xf16>,
                                       %wGate: tensor<4096x14336xf16>,
@@ -393,5 +394,56 @@ func.func @swiglu_keeps_side_effecting_init(%ctx: !hip.context,
   %e2 = tensor.empty() : tensor<8x16xf16>
   %y = hip.mul(%ctx) ins(%a, %up : tensor<8x16xf16>, tensor<8x16xf16>)
        outs(%e2 : tensor<8x16xf16>) -> tensor<8x16xf16>
+  return %y : tensor<8x16xf16>
+}
+
+// -----
+
+// The SiLU may already be one hip.swish op. With alpha = 1 and no input scale
+// swish(gate) * up is the same SwiGLU; the projections of one activation
+// prove the dynamic axes equal and fold with it into one hip.matmul_group.
+// CHECK-LABEL: func.func @swish_swiglu_dynamic
+// CHECK-NOT: hip.swish
+// CHECK-NOT: {{hip\.mul\(}}
+// CHECK: hip.matmul_group
+// CHECK-SAME: {epilogue = 1 : i64}
+func.func @swish_swiglu_dynamic(%ctx: !hip.context,
+                                %hidden: tensor<?x?x1024xf16>,
+                                %wGate: tensor<1024x3584xf16>,
+                                %wUp: tensor<1024x3584xf16>)
+    -> tensor<?x?x3584xf16> {
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  %d0 = tensor.dim %hidden, %c0 : tensor<?x?x1024xf16>
+  %d1 = tensor.dim %hidden, %c1 : tensor<?x?x1024xf16>
+  %e = tensor.empty(%d0, %d1) : tensor<?x?x3584xf16>
+  %gate = hip.matmul(%ctx)
+      ins(%hidden, %wGate : tensor<?x?x1024xf16>, tensor<1024x3584xf16>)
+      outs(%e : tensor<?x?x3584xf16>) : tensor<?x?x3584xf16>
+  %act = hip.swish(%ctx) ins(%gate : tensor<?x?x3584xf16>)
+         outs(%e : tensor<?x?x3584xf16>) : tensor<?x?x3584xf16>
+  %up = hip.matmul(%ctx)
+      ins(%hidden, %wUp : tensor<?x?x1024xf16>, tensor<1024x3584xf16>)
+      outs(%e : tensor<?x?x3584xf16>) : tensor<?x?x3584xf16>
+  %y = hip.mul(%ctx) ins(%act, %up : tensor<?x?x3584xf16>, tensor<?x?x3584xf16>)
+       outs(%e : tensor<?x?x3584xf16>) -> tensor<?x?x3584xf16>
+  return %y : tensor<?x?x3584xf16>
+}
+
+// -----
+
+// A scaled swish (QuickGelu-style alpha) is not SiLU.
+// CHECK-LABEL: func.func @swish_alpha_not_swiglu
+// CHECK-NOT: hip.swiglu
+// CHECK: hip.swish
+// CHECK: hip.mul
+func.func @swish_alpha_not_swiglu(%ctx: !hip.context, %gate: tensor<8x16xf16>,
+                                  %up: tensor<8x16xf16>) -> tensor<8x16xf16> {
+  %e0 = tensor.empty() : tensor<8x16xf16>
+  %act = hip.swish(%ctx) ins(%gate : tensor<8x16xf16>)
+         outs(%e0 : tensor<8x16xf16>) {alpha = 1.702 : f64} : tensor<8x16xf16>
+  %e1 = tensor.empty() : tensor<8x16xf16>
+  %y = hip.mul(%ctx) ins(%up, %act : tensor<8x16xf16>, tensor<8x16xf16>)
+       outs(%e1 : tensor<8x16xf16>) -> tensor<8x16xf16>
   return %y : tensor<8x16xf16>
 }

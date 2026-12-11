@@ -93,6 +93,35 @@ struct RmsNormOpLowering : public ConvertOpToLLVMPattern<RmsNormOp> {
     Value elementSizeBytesVal = LLVM::ConstantOp::create(
         rewriter, loc, i64Type, rewriter.getI64IntegerAttr(elementSizeBytes));
 
+    // Casts folded into the norm leave per-tensor element types, which take
+    // the _mixed entry.
+    Type scaleElem = scaleType.getElementType();
+    Type outElem = cast<MemRefType>(op.getOutput().getType()).getElementType();
+    if (scaleElem != elementType || outElem != elementType) {
+      auto bytesOf = [&](Type t) -> Value {
+        return LLVM::ConstantOp::create(
+            rewriter, loc, i64Type,
+            rewriter.getI64IntegerAttr(t.getIntOrFloatBitWidth() / 8));
+      };
+      SmallVector<Type> mixedTypes = {ptrType, ptrType, ptrType, ptrType,
+                                      i64Type, i64Type, i64Type, i64Type,
+                                      i64Type, i64Type, f32Type};
+      FailureOr<LLVM::LLVMFuncOp> mixedFn =
+          LLVM::lookupOrCreateFn(rewriter, module, kWrapRmsNormMixed,
+                                 mixedTypes, rewriter.getI32Type());
+      if (failed(mixedFn))
+        return failure();
+      Value eps =
+          LLVM::ConstantOp::create(rewriter, loc, f32Type, op.getEpsilonAttr());
+      LLVM::CallOp::create(
+          rewriter, loc, *mixedFn,
+          ValueRange{statePtr, inputPtr, scalePtr, outputPtr, inputNumElements,
+                     scaleNumElements, normNumElements, elementSizeBytesVal,
+                     bytesOf(scaleElem), bytesOf(outElem), eps});
+      rewriter.eraseOp(op);
+      return success();
+    }
+
     // Extract attributes
     Value axisVal = LLVM::ConstantOp::create(
         rewriter, loc, i64Type, rewriter.getI64IntegerAttr(op.getAxis()));
@@ -199,35 +228,41 @@ struct SkipRmsNormOpLowering : public ConvertOpToLLVMPattern<SkipRmsNormOp> {
     if (mixed && !op.getQuantOutputs().empty())
       return op.emitOpError(
           "quant_outputs require uniform fp16 skip-rms-norm operands");
-    if (mixed) {
+    // Only the _mixed entry carries round_sum.
+    if (mixed || op.getRoundSum()) {
       auto i64Const = [&](unsigned v) -> Value {
         return LLVM::ConstantOp::create(rewriter, loc, i64Type,
                                         rewriter.getI64IntegerAttr(v));
       };
+      Type i32Type = rewriter.getI32Type();
       SmallVector<Type> mixedTypes = {ptrType, ptrType, ptrType, ptrType,
                                       ptrType, ptrType, ptrType, i64Type,
                                       i64Type, i64Type, i64Type, i64Type,
-                                      i64Type, i64Type, f32Type};
+                                      i64Type, i64Type, f32Type, i32Type};
       FailureOr<LLVM::LLVMFuncOp> mixedFn = LLVM::lookupOrCreateFn(
           rewriter, module, kWrapSkipSimplifiedLayerNormMixed, mixedTypes,
           rewriter.getI32Type());
       if (failed(mixedFn))
         return failure();
-      SmallVector<Value> mixedArgs = {statePtr,
-                                      inputPtr,
-                                      skipPtr,
-                                      gammaPtr,
-                                      biasPtr,
-                                      outputPtr,
-                                      skipOutputPtr,
-                                      inputNumElements,
-                                      gammaNumElements,
-                                      elementSizeBytesVal,
-                                      i64Const(skipBytes),
-                                      i64Const(gammaBytes),
-                                      i64Const(outBytes),
-                                      i64Const(sumBytes),
-                                      epsilonVal};
+      SmallVector<Value> mixedArgs = {
+          statePtr,
+          inputPtr,
+          skipPtr,
+          gammaPtr,
+          biasPtr,
+          outputPtr,
+          skipOutputPtr,
+          inputNumElements,
+          gammaNumElements,
+          elementSizeBytesVal,
+          i64Const(skipBytes),
+          i64Const(gammaBytes),
+          i64Const(outBytes),
+          i64Const(sumBytes),
+          epsilonVal,
+          LLVM::ConstantOp::create(
+              rewriter, loc, i32Type,
+              rewriter.getI32IntegerAttr(op.getRoundSum() ? 1 : 0))};
       LLVM::CallOp::create(rewriter, loc, *mixedFn, mixedArgs);
       rewriter.eraseOp(op);
       return success();
@@ -751,6 +786,35 @@ struct GatedRmsNormOpLowering : public ConvertOpToLLVMPattern<GatedRmsNormOp> {
     Value activation = i64Const(op.getActivation() == "silu" ? 1 : 0);
     Value epsilon =
         LLVM::ConstantOp::create(rewriter, loc, f32Type, op.getEpsilonAttr());
+
+    auto elemOf = [](Value v) {
+      return cast<MemRefType>(v.getType()).getElementType();
+    };
+    Type inElem = inputType.getElementType();
+    Type scaleElem = scaleType.getElementType();
+    Type gateElem = elemOf(op.getGate());
+    Type outElem = elemOf(op.getOutput());
+    if (scaleElem != inElem || gateElem != inElem || outElem != inElem) {
+      auto bytesOf = [&](Type t) {
+        return i64Const(t.getIntOrFloatBitWidth() / 8);
+      };
+      SmallVector<Type> mixedTypes = {
+          ptrType, ptrType, ptrType, ptrType, ptrType, i64Type, i64Type,
+          i64Type, i64Type, i64Type, i64Type, i64Type, f32Type};
+      FailureOr<LLVM::LLVMFuncOp> mixedFn =
+          LLVM::lookupOrCreateFn(rewriter, module, kWrapGatedRmsNormMixed,
+                                 mixedTypes, rewriter.getI32Type());
+      if (failed(mixedFn))
+        return failure();
+      LLVM::CallOp::create(rewriter, loc, *mixedFn,
+                           ValueRange{statePtr, inputPtr, scalePtr, gatePtr,
+                                      outputPtr, inputNumElements, normSize,
+                                      elementSize, bytesOf(scaleElem),
+                                      bytesOf(gateElem), bytesOf(outElem),
+                                      activation, epsilon});
+      rewriter.eraseOp(op);
+      return success();
+    }
 
     SmallVector<Type> paramTypes = {
         ptrType,                   // state
