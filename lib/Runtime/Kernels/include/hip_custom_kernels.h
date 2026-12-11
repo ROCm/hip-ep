@@ -929,6 +929,13 @@ HIP_KERNEL_API int hip_swiglu_clamped(void *stream, const void *gate,
                                       int64_t num_elements, int hip_dtype,
                                       float alpha, float beta, float limit);
 
+/* hip_geglu: output[r, j] = input[r, j] * gelu(input[r, half_cols + j]) with
+ * the exact (erf) GELU, over a contiguous [rows, 2 * half_cols] input and a
+ * [rows, half_cols] output. f16 / f32 storage, f32 math. Returns 0 on
+ * success, non-zero hipError_t (or -1 for an unsupported dtype) on failure. */
+HIP_KERNEL_API int hip_geglu(void *stream, const void *input, void *output,
+                             int64_t rows, int64_t half_cols, int hip_dtype);
+
 /* =========================================================================
  * Softplus activation
  * =========================================================================
@@ -4593,6 +4600,12 @@ HIP_KERNEL_API int hip_conv_transpose(
 HIP_KERNEL_API int hip_gemv_f16_kn(void* stream, const void* a, const void* B,
                                    void* out, int64_t K, int64_t N);
 
+// fp32 GEMV out[n] = a[K] . B[n, :] with B row-major [N, K] (K contiguous),
+// fp32 accumulation: a one-row MatMul against a transposed B. float4 loads
+// when K is a multiple of 4 and a and B are 16-byte aligned.
+HIP_KERNEL_API int hip_gemv_f32_nk(void* stream, const void* a, const void* B,
+                                   void* out, int64_t K, int64_t N);
+
 /* =========================================================================
  * WMMA GEMM (Small-M Matrix Multiply via Wave Matrix Multiply-Accumulate)
  * =========================================================================
@@ -4658,6 +4671,33 @@ HIP_KERNEL_API int hip_kquant_swiglu_q8_1(
     const void *up_weights, float *output, int64_t M, int64_t N, int64_t K,
     int64_t batch_count, int gate_format_id, int up_format_id,
     void *output_scratch, size_t output_scratch_size);
+
+/* A mixture of experts' products (GGML's MUL_MAT_ID). Packed weights are
+ * [E, N, K]: expert_count matrices one after another. expert_ids [T, S] chose
+ * an expert per route; route s of token t reads Q8_1 activation row
+ * (t, s % activation_routes) of [T, R, K]. Expert ids out of range set
+ * `device_error_flag` (an int on the device) and write NaN. */
+HIP_KERNEL_API int hip_kquant_mul_mat_id_q8_1(
+    void *stream, const void *quantized_activations, const void *packed_weights,
+    const int32_t *expert_ids, float *output, int64_t token_count,
+    int64_t activation_routes, int64_t selected_experts, int64_t expert_count,
+    int64_t N, int64_t K, int format_id, void *device_error_flag);
+
+/* SiLU(gate projection) * up projection of each route, output [T, S, N]. */
+HIP_KERNEL_API int hip_kquant_mul_mat_id_swiglu_q8_1(
+    void *stream, const void *quantized_activations, const void *gate_weights,
+    const void *up_weights, const int32_t *expert_ids, float *output,
+    int64_t token_count, int64_t activation_routes, int64_t selected_experts,
+    int64_t expert_count, int64_t N, int64_t K, int gate_format_id,
+    int up_format_id, void *device_error_flag);
+
+/* Each token's S routes (activations [T, S, K]) by their experts, each times
+ * route_weights [T, S], added in route order: output [T, N]. */
+HIP_KERNEL_API int hip_kquant_mul_mat_id_weighted_sum_q8_1(
+    void *stream, const void *quantized_activations, const void *packed_weights,
+    const int32_t *expert_ids, const float *route_weights, float *output,
+    int64_t token_count, int64_t selected_experts, int64_t expert_count,
+    int64_t N, int64_t K, int format_id, void *device_error_flag);
 
 /* The F32 activation is quantized into `q8_1_scratch` on the way. */
 HIP_KERNEL_API int hip_kquant_matmul(

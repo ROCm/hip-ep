@@ -2,8 +2,9 @@
 // Licensed under the MIT License.
 
 // hip.quantize_q8_1, hip.skip_rms_norm_q8_1, hip.kquant_matmul,
-// hip.kquant_matmul_q8_1, hip.kquant_swiglu_q8_1 and hip.token_major_gqa: their
-// printed forms parse back, and their verifiers.
+// hip.kquant_matmul_q8_1, hip.kquant_swiglu_q8_1, the routed
+// hip.kquant_mul_mat_id_* and hip.token_major_gqa: their printed forms parse
+// back, and their verifiers.
 //
 // RUN: hip-mlir-opt --split-input-file --verify-diagnostics %s | FileCheck %s
 
@@ -140,4 +141,71 @@ func.func @mask_shape(%ctx: !hip.context, %q: tensor<1x4x8x64xf32>,
     outs(%o : tensor<1x4x8x64xf32>) {scale = 0.125 : f32}
       : tensor<1x4x8x64xf32>
   return
+}
+
+// -----
+
+// The routed products: E matrices [N, K] in one buffer, chosen by expert ids.
+// CHECK-LABEL: func.func @routed
+// CHECK: hip.kquant_mul_mat_id_q8_1
+// CHECK-SAME: expert_count = 2 : i64
+// CHECK: hip.kquant_mul_mat_id_swiglu_q8_1
+// CHECK: hip.kquant_mul_mat_id_weighted_sum_q8_1
+func.func @routed(
+    %ctx: !hip.context, %q: tensor<1x4x1x576xui8>, %qr: tensor<1x4x2x576xui8>,
+    %q4: tensor<1728xui8>, %q6: tensor<2520xui8>, %ids: tensor<1x1x4x2xi32>,
+    %w: tensor<1x1x4x2xf32>, %y: tensor<1x4x2x3xf32>, %z: tensor<1x1x4x3xf32>)
+    -> (tensor<1x4x2x3xf32>, tensor<1x4x2x3xf32>, tensor<1x1x4x3xf32>) {
+  %a = hip.kquant_mul_mat_id_q8_1(%ctx)
+    ins(%q, %q4, %ids : tensor<1x4x1x576xui8>, tensor<1728xui8>,
+        tensor<1x1x4x2xi32>)
+    outs(%y : tensor<1x4x2x3xf32>)
+    {K = 512 : i64, N = 3 : i64, expert_count = 2 : i64, format = "q4_k"}
+      : tensor<1x4x2x3xf32>
+  %b = hip.kquant_mul_mat_id_swiglu_q8_1(%ctx)
+    ins(%q, %q4, %q6, %ids : tensor<1x4x1x576xui8>, tensor<1728xui8>,
+        tensor<2520xui8>, tensor<1x1x4x2xi32>)
+    outs(%y : tensor<1x4x2x3xf32>)
+    {K = 512 : i64, N = 3 : i64, expert_count = 2 : i64,
+     gate_format = "q4_k", up_format = "q6_k"} : tensor<1x4x2x3xf32>
+  %c = hip.kquant_mul_mat_id_weighted_sum_q8_1(%ctx)
+    ins(%qr, %q6, %ids, %w : tensor<1x4x2x576xui8>, tensor<2520xui8>,
+        tensor<1x1x4x2xi32>, tensor<1x1x4x2xf32>)
+    outs(%z : tensor<1x1x4x3xf32>)
+    {K = 512 : i64, N = 3 : i64, expert_count = 2 : i64, format = "q6_k"}
+      : tensor<1x1x4x3xf32>
+  return %a, %b, %c : tensor<1x4x2x3xf32>, tensor<1x4x2x3xf32>,
+      tensor<1x1x4x3xf32>
+}
+
+// -----
+
+// The weights hold every expert's matrix.
+func.func @routed_weight_bytes(
+    %ctx: !hip.context, %q: tensor<1x4x1x576xui8>, %q4: tensor<864xui8>,
+    %ids: tensor<1x1x4x2xi32>, %y: tensor<1x4x2x3xf32>) -> tensor<1x4x2x3xf32> {
+  // expected-error @below {{packed_weights has 864 bytes but q4_k [6, 512] has 1728}}
+  %a = hip.kquant_mul_mat_id_q8_1(%ctx)
+    ins(%q, %q4, %ids : tensor<1x4x1x576xui8>, tensor<864xui8>,
+        tensor<1x1x4x2xi32>)
+    outs(%y : tensor<1x4x2x3xf32>)
+    {K = 512 : i64, N = 3 : i64, expert_count = 2 : i64, format = "q4_k"}
+      : tensor<1x4x2x3xf32>
+  return %a : tensor<1x4x2x3xf32>
+}
+
+// -----
+
+// Three routes cannot share two activation rows.
+func.func @routed_routes(
+    %ctx: !hip.context, %q: tensor<1x4x2x576xui8>, %q4: tensor<1728xui8>,
+    %ids: tensor<1x1x4x3xi32>, %y: tensor<1x4x3x3xf32>) -> tensor<1x4x3x3xf32> {
+  // expected-error @below {{requires the selected routes to be a multiple of the activation's}}
+  %a = hip.kquant_mul_mat_id_q8_1(%ctx)
+    ins(%q, %q4, %ids : tensor<1x4x2x576xui8>, tensor<1728xui8>,
+        tensor<1x1x4x3xi32>)
+    outs(%y : tensor<1x4x3x3xf32>)
+    {K = 512 : i64, N = 3 : i64, expert_count = 2 : i64, format = "q4_k"}
+      : tensor<1x4x3x3xf32>
+  return %a : tensor<1x4x3x3xf32>
 }
