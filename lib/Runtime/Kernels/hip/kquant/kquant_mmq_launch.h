@@ -32,6 +32,16 @@ struct MmqProblem {
   int samples = 1;
   int64_t activationSampleStride = 0; // ints
   int64_t outputSampleStride = 0;     // floats
+  // A mixture of experts' products: the columns sorted by expert, expert z's
+  // [expertBounds[z], expertBounds[z + 1]), column c written to output row
+  // idsDst[c]; `channels` experts `weightChannelStride` weight blocks apart.
+  // The tile width is chosen for `columnsForTile` (the rows an expert sees on
+  // average).
+  const int32_t *idsDst = nullptr;
+  const int32_t *expertBounds = nullptr;
+  int channels = 1;
+  int64_t weightChannelStride = 0;
+  int columnsForTile = 0;
 };
 
 /// The candidate tile widths over activation columns: llama.cpp's on RDNA
@@ -58,14 +68,18 @@ int launchMmqTile(hipStream_t stream, const MmqProblem &p) {
       limitRaised = true;
     }
     const unsigned gridX = static_cast<unsigned>(p.rows / I);
-    const unsigned columnTiles = static_cast<unsigned>((p.columns + J - 1) / J);
+    // A routed product's experts have at most this many column tiles in all.
+    const unsigned columnTiles = static_cast<unsigned>(
+        (p.columns + J - 1) / J + (p.idsDst ? p.channels : 0));
     const unsigned gridZ = static_cast<unsigned>(p.samples);
     mmqKernel<Format, J>
         <<<dim3(gridX, columnTiles, gridZ),
            dim3(kWarpSize, threads / kWarpSize), bytes, stream>>>(
-            static_cast<const char *>(p.weights), p.activation, p.output,
-            p.columns, p.K / kBlockValues, p.columns, p.rows,
-            p.K / kBlockValues, static_cast<int>(p.activationSampleStride),
+            static_cast<const char *>(p.weights), p.activation, p.idsDst,
+            p.expertBounds, p.output, p.columns, p.K / kBlockValues, p.columns,
+            p.rows, p.K / kBlockValues, p.channels,
+            static_cast<int>(p.weightChannelStride),
+            static_cast<int>(p.activationSampleStride),
             static_cast<int>(p.outputSampleStride));
     return static_cast<int>(hipGetLastError());
   }
@@ -91,7 +105,8 @@ template <int Format> int pickTileWidth(int columns, int rows) {
 
 template <int Format>
 int launchMmqFormat(hipStream_t stream, const MmqProblem &p) {
-  switch (pickTileWidth<Format>(p.columns, p.rows)) {
+  switch (pickTileWidth<Format>(p.idsDst ? p.columnsForTile : p.columns,
+                                p.rows)) {
   case 16:
     return launchMmqTile<Format, 16>(stream, p);
   case 32:

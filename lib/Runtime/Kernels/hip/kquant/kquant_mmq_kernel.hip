@@ -10,6 +10,7 @@
 
 #include <atomic>
 #include <cstddef>
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -155,11 +156,13 @@ int launchDense(void *stream, int formatId, const void *mmqActivation,
 }
 
 /// Copies standard Q8_1 rows into the MMQ layout,
-/// `[sample][K / 128][row]`.
+/// `[sample][K / 128][row]`; row r from source row sourceRows[r] when given
+/// (a mixture of experts' rows sorted by expert).
 template <bool StoreSums>
 __global__ void
 packMmqQ8_1Kernel(const hip_q8_1_block_t *__restrict__ source,
-                  ActivationBlock *__restrict__ destination, int64_t M,
+                  ActivationBlock *__restrict__ destination,
+                  const int32_t *__restrict__ sourceRows, int64_t M,
                   int64_t K) {
   const int64_t valueBase =
       (static_cast<int64_t>(blockDim.x) * blockIdx.y + threadIdx.x) * 4;
@@ -168,7 +171,7 @@ packMmqQ8_1Kernel(const hip_q8_1_block_t *__restrict__ source,
 
   const int64_t batch = blockIdx.z;
   const int64_t row = blockIdx.x;
-  const int64_t sourceRow = batch * M + row;
+  const int64_t sourceRow = sourceRows ? sourceRows[row] : batch * M + row;
   const int64_t sourceBlock = valueBase / HIP_Q8_1_BLOCK_ELEMENTS;
   const int quantIndex = static_cast<int>(valueBase % kActivationBlockValues);
   const int blockInMmq = quantIndex / HIP_Q8_1_BLOCK_ELEMENTS;
@@ -194,8 +197,8 @@ packMmqQ8_1Kernel(const hip_q8_1_block_t *__restrict__ source,
 }
 
 int packMmqQ8_1(void *stream, bool storeSums, const void *quantizedActivation,
-                void *mmqActivation, int64_t M, int64_t K,
-                int64_t batchCount) {
+                void *mmqActivation, const int32_t *sourceRows, int64_t M,
+                int64_t K, int64_t batchCount) {
   constexpr int threads = 128;
   const int64_t gridY = (K + threads * 4 - 1) / (threads * 4);
   if (gridY <= 0 || gridY > std::numeric_limits<unsigned>::max() ||
@@ -210,11 +213,11 @@ int packMmqQ8_1(void *stream, bool storeSums, const void *quantizedActivation,
   if (storeSums)
     hipLaunchKernelGGL((packMmqQ8_1Kernel<true>), grid, dim3(threads), 0,
                        static_cast<hipStream_t>(stream), source, destination,
-                       M, K);
+                       sourceRows, M, K);
   else
     hipLaunchKernelGGL((packMmqQ8_1Kernel<false>), grid, dim3(threads), 0,
                        static_cast<hipStream_t>(stream), source, destination,
-                       M, K);
+                       sourceRows, M, K);
   return static_cast<int>(hipGetLastError());
 }
 
@@ -361,7 +364,8 @@ hip_kquant_mmq_from_q8_1(void *stream, const void *quantizedActivation,
   }
   const int status =
       packMmqQ8_1(stream, kquant_mmq::readsSums(formatId),
-                  quantizedActivation, mmqScratch, M, K, batchCount);
+                  quantizedActivation, mmqScratch, /*sourceRows=*/nullptr, M,
+                  K, batchCount);
   if (status != 0)
     return status;
   return launchDense(stream, formatId, mmqScratch, packedWeights, output, M,
@@ -387,4 +391,177 @@ extern "C" int hip_kquant_mmq_f32(void *stream, const float *activation,
   }
   return launchFromF32(stream, formatId, activation, q8Scratch,
                        packedWeights, output, M, N, K, batchCount);
+}
+
+// Routed (MUL_MAT_ID) products: MMQ over expert-sorted rows.
+
+namespace {
+
+constexpr int64_t kWorkspaceAlignment = 256;
+
+int64_t alignUp(int64_t value) {
+  return (value + kWorkspaceAlignment - 1) / kWorkspaceAlignment *
+         kWorkspaceAlignment;
+}
+
+/// Where the routing tables and the packed activations live in the routed
+/// workspace.
+struct MoeWorkspaceLayout {
+  int64_t expertBounds = 0;
+  int64_t idsDst = 0;
+  int64_t idsSrc = 0;
+  int64_t packed = 0;
+  int64_t bytes = 0;
+};
+
+MoeWorkspaceLayout moeWorkspaceLayout(int64_t rows, int64_t expertCount,
+                                      int64_t K) {
+  MoeWorkspaceLayout layout;
+  int64_t offset = 0;
+  layout.expertBounds = offset;
+  offset += alignUp((expertCount + 1) * int64_t{sizeof(int32_t)});
+  layout.idsDst = offset;
+  // MMQ reads a whole tile of destination ids past the last row.
+  offset += alignUp((rows + kquant_mmq::kMaxTileWidth) *
+                    int64_t{sizeof(int32_t)});
+  layout.idsSrc = offset;
+  offset += alignUp(rows * int64_t{sizeof(int32_t)});
+  layout.packed = offset;
+  offset += alignUp((rows * (K / kActivationBlockValues) +
+                     kquant_mmq::kMaxTileWidth) *
+                    int64_t{sizeof(ActivationBlock)});
+  layout.bytes = offset;
+  return layout;
+}
+
+/// One wave per expert lists, in row order, the routed rows
+/// (`token * selected + route`) that chose it: their output rows, the
+/// activation rows they read, and the expert's bounds in that order.
+__global__ void moeRoutesKernel(const int32_t *__restrict__ expertIds,
+                                int32_t *__restrict__ expertBounds,
+                                int32_t *__restrict__ idsDst,
+                                int32_t *__restrict__ idsSrc, int rows,
+                                int selectedExperts, int activationRoutes,
+                                int expertCount, int *deviceErrorFlag) {
+  const int expert = blockIdx.x;
+  const int lane = threadIdx.x;
+  int before = 0;
+  int own = 0;
+  for (int base = 0; base < rows; base += warpSize) {
+    const int row = base + lane;
+    const int id = row < rows ? expertIds[row] : -1;
+    if (expert == 0 && row < rows && (id < 0 || id >= expertCount))
+      atomicCAS(deviceErrorFlag, 0, -1);
+    before += id >= 0 && id < expert;
+    own += __popcll(__ballot(id == expert));
+  }
+  for (int offset = warpSize / 2; offset > 0; offset >>= 1)
+    before += __shfl_xor(before, offset);
+
+  int written = 0;
+  for (int base = 0; base < rows; base += warpSize) {
+    const int row = base + lane;
+    const bool match = row < rows && expertIds[row] == expert;
+    const unsigned long long mask = __ballot(match);
+    if (match) {
+      const int slot =
+          before + written + __popcll(mask & ((1ull << lane) - 1ull));
+      idsDst[slot] = row;
+      idsSrc[slot] = row / selectedExperts * activationRoutes +
+                     row % selectedExperts % activationRoutes;
+    }
+    written += __popcll(mask);
+  }
+  if (lane == 0) {
+    expertBounds[expert] = before;
+    if (expert == expertCount - 1)
+      expertBounds[expertCount] = before + own;
+  }
+}
+
+} // namespace
+
+extern "C" int hip_kquant_mmq_moe_is_supported(int64_t token_count,
+                                               int64_t selected_experts,
+                                               int64_t expert_count, int64_t N,
+                                               int64_t K, int format_id) {
+  const int64_t rows = token_count * selected_experts;
+  if (token_count < kMinInputRows || selected_experts <= 0 ||
+      expert_count <= 0 || rows > std::numeric_limits<int>::max() / 2 ||
+      (rows + 15) / 16 + expert_count > 65535)
+    return 0;
+  // The tile width is chosen for the rows an expert sees on average, as
+  // llama.cpp does on RDNA 3; any width runs any row count.
+  return hip_kquant_mmq_is_supported(
+      std::max<int64_t>((rows + expert_count - 1) / expert_count,
+                        kMinInputRows),
+      N, K, 1, format_id);
+}
+
+extern "C" size_t hip_kquant_mmq_moe_workspace_bytes(int64_t token_count,
+                                                     int64_t selected_experts,
+                                                     int64_t expert_count,
+                                                     int64_t K) {
+  return static_cast<size_t>(
+      moeWorkspaceLayout(token_count * selected_experts, expert_count, K)
+          .bytes);
+}
+
+extern "C" int hip_kquant_mmq_moe_prepare(
+    void *stream, const void *quantized_activations, const int32_t *expert_ids,
+    int64_t token_count, int64_t activation_routes, int64_t selected_experts,
+    int64_t expert_count, int64_t K, int format_id, void *workspace,
+    void *device_error_flag) {
+  if (!stream || !quantized_activations || !expert_ids || !workspace ||
+      !device_error_flag || !isMmqFormat(format_id) || !isWholeSteps(K) ||
+      activation_routes <= 0 || selected_experts % activation_routes != 0)
+    return -1;
+  const int64_t rows = token_count * selected_experts;
+  const MoeWorkspaceLayout layout = moeWorkspaceLayout(rows, expert_count, K);
+  char *base = static_cast<char *>(workspace);
+  auto *expertBounds = reinterpret_cast<int32_t *>(base + layout.expertBounds);
+  auto *idsDst = reinterpret_cast<int32_t *>(base + layout.idsDst);
+  auto *idsSrc = reinterpret_cast<int32_t *>(base + layout.idsSrc);
+  (void)hipGetLastError();
+  hipLaunchKernelGGL(moeRoutesKernel, dim3(static_cast<unsigned>(expert_count)),
+                     dim3(32), 0, static_cast<hipStream_t>(stream), expert_ids,
+                     expertBounds, idsDst, idsSrc, static_cast<int>(rows),
+                     static_cast<int>(selected_experts),
+                     static_cast<int>(activation_routes),
+                     static_cast<int>(expert_count),
+                     static_cast<int *>(device_error_flag));
+  if (const hipError_t error = hipGetLastError(); error != hipSuccess)
+    return static_cast<int>(error);
+  return packMmqQ8_1(stream, kquant_mmq::readsSums(format_id),
+                     quantized_activations, base + layout.packed, idsSrc, rows,
+                     K, /*batchCount=*/1);
+}
+
+extern "C" int hip_kquant_mmq_moe_matmul(
+    void *stream, const void *workspace, const void *packed_weights,
+    float *output, int64_t token_count, int64_t selected_experts,
+    int64_t expert_count, int64_t N, int64_t K, int format_id) {
+  if (!stream || !workspace || !packed_weights || !output ||
+      !hip_kquant_mmq_moe_is_supported(token_count, selected_experts,
+                                       expert_count, N, K, format_id))
+    return -1;
+  const int64_t rows = token_count * selected_experts;
+  const MoeWorkspaceLayout layout = moeWorkspaceLayout(rows, expert_count, K);
+  const char *base = static_cast<const char *>(workspace);
+
+  MmqProblem problem;
+  problem.weights = packed_weights;
+  problem.activation = reinterpret_cast<const int *>(base + layout.packed);
+  problem.idsDst = reinterpret_cast<const int32_t *>(base + layout.idsDst);
+  problem.expertBounds =
+      reinterpret_cast<const int32_t *>(base + layout.expertBounds);
+  problem.output = output;
+  problem.rows = static_cast<int>(N);
+  problem.K = static_cast<int>(K);
+  problem.columns = static_cast<int>(rows);
+  problem.channels = static_cast<int>(expert_count);
+  problem.weightChannelStride = N * (K / kquant_mmq::kBlockValues);
+  problem.columnsForTile = static_cast<int>(std::max<int64_t>(
+      (rows + expert_count - 1) / expert_count, kMinInputRows));
+  return launchMmq(static_cast<hipStream_t>(stream), format_id, problem);
 }
