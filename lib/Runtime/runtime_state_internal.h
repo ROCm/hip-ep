@@ -403,6 +403,10 @@ struct RuntimeState {
   void *qmoe_expert_cache;
   void (*qmoe_expert_cache_destroy)(RuntimeState *state);
   bool qmoe_expert_cache_failed;
+
+  // Forecasts are consumed when this state places its first expert cache.
+  size_t prefill_workspace_bytes;
+  size_t pending_prefill_pool_bytes;
 };
 
 // Every session-owned device transient (pools, workspace, op scratch) must be
@@ -440,6 +444,9 @@ inline hipError_t traced_host_free(RuntimeState *state, void *ptr) {
   return rc;
 }
 
+size_t hipdnn_ep_pending_device_bytes(RuntimeState *state, void *ptr,
+                                      size_t capacity, size_t requested,
+                                      bool amortize);
 hipError_t hipdnn_ep_state_device_alloc(RuntimeState *state, void **ptr,
                                         size_t size,
                                         const char *category = "runtime",

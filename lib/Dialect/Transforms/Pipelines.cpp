@@ -364,6 +364,7 @@ void mlir::hip::buildOnnxToHipPipelineTail(
   addPoolAllocsShapePreconditionPasses(pm);
 
   pm.addNestedPass<func::FuncOp>(mlir::hip::createPoolAllocsPass());
+  pm.addPass(mlir::hip::createPlanPrefillWorkspacePass());
 
   // Plugin slot: AfterPoolAllocs. Useful for vendor passes that
   // analyze or transform memref allocations after pooling

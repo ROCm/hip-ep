@@ -188,6 +188,26 @@ void destroy_transient_arena(RuntimeState *state) {
 }
 } // namespace
 
+static size_t grownWorkspaceSize(size_t capacity, size_t requested) {
+  if (capacity > SIZE_MAX - capacity / 2)
+    return requested;
+  return std::max(requested, capacity + capacity / 2);
+}
+
+size_t hipdnn_ep_pending_device_bytes(RuntimeState *state, void *ptr,
+                                      size_t capacity, size_t requested,
+                                      bool amortize) {
+  if (requested <= capacity)
+    return 0;
+  size_t target = amortize ? grownWorkspaceSize(capacity, requested) : requested;
+  // Returning an arena block does not release any driver memory. Charge the
+  // full replacement in that case. A future arena hit only improves headroom.
+  auto *arena = static_cast<TransientArena *>(state->transient_arena);
+  if (ptr && (!arena || arena->direct_live.count(ptr)))
+    return target - capacity;
+  return target;
+}
+
 hipError_t hipdnn_ep_state_device_alloc(RuntimeState *state, void **ptr,
                                         size_t size, const char *category,
                                         int64_t index) {
@@ -541,6 +561,8 @@ static int initialize_state_handles(RuntimeState **out_state) {
   state->qmoe_expert_cache = nullptr;
   state->qmoe_expert_cache_destroy = nullptr;
   state->qmoe_expert_cache_failed = false;
+  state->prefill_workspace_bytes = 0;
+  state->pending_prefill_pool_bytes = 0;
   state->qmoe_scratch = nullptr;
   state->qmoe_scratch_size = 0;
   state->qmoe_host_scratch = nullptr;
@@ -1890,12 +1912,7 @@ int hipdnn_ep_state_ensure_workspace(RuntimeState *state, size_t needed_size) {
   // that drops to O(log N) reallocations over the whole generation.
   // Cold-start (no existing workspace) keeps the exact requested size so
   // warmup doesn't silently double large initial allocations.
-  size_t alloc_size = needed_size;
-  if (state->workspace_size > 0) {
-    size_t grown = state->workspace_size + state->workspace_size / 2; // 1.5x
-    if (grown > alloc_size)
-      alloc_size = grown;
-  }
+  size_t alloc_size = grownWorkspaceSize(state->workspace_size, needed_size);
 
   // Grow: free old, allocate new.
   // Sync the stream first to ensure no in-flight kernel is still using the
@@ -1955,12 +1972,7 @@ int hipdnn_ep_state_ensure_qmoe_scratch(RuntimeState *state,
 
   // Same 1.5x growth amortization as the shared workspace -- prefill->decode
   // shape transitions and any future autotune retries grow monotonically.
-  size_t alloc_size = needed_size;
-  if (state->qmoe_scratch_size > 0) {
-    size_t grown = state->qmoe_scratch_size + state->qmoe_scratch_size / 2;
-    if (grown > alloc_size)
-      alloc_size = grown;
-  }
+  size_t alloc_size = grownWorkspaceSize(state->qmoe_scratch_size, needed_size);
 
   if (state->qmoe_scratch) {
     if (state->stream) {
