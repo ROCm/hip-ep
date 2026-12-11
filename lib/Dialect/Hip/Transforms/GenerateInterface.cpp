@@ -23,6 +23,7 @@
 #include "hip/artifact_abi.h"
 #include "hip/debug_log.h"
 #include "hip/flatbuffers_json.h"
+#include "hipdnn_ep_errors.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
@@ -467,7 +468,8 @@ static LogicalResult propagateGraphErrors(ModuleOp module) {
     SmallVector<LLVM::CallOp> checked, heapCalls;
     bool hasMalloc = false;
     graph.walk([&](LLVM::CallOp call) {
-      if (isGraphStatusCall(call))
+      if (isGraphStatusCall(call) ||
+          call.getCallee() == "hipdnn_ep_get_pool_base")
         checked.push_back(call);
       if (auto name = call.getCallee(); name == "malloc" || name == "free") {
         heapCalls.push_back(call);
@@ -516,10 +518,20 @@ static LogicalResult propagateGraphErrors(ModuleOp module) {
       Block *block = call->getBlock();
       Block *next = block->splitBlock(std::next(call->getIterator()));
       builder.setInsertionPointToEnd(block);
-      Value rc = call.getResult();
-      Value zero = LLVM::ZeroOp::create(builder, call.getLoc(), i32);
-      Value failed = LLVM::ICmpOp::create(builder, call.getLoc(),
-                                          LLVM::ICmpPredicate::ne, rc, zero);
+      Location loc = call.getLoc();
+      Value result = call.getResult();
+      bool isPool = call.getCallee() == "hipdnn_ep_get_pool_base";
+      // A successful pool lookup returns a non-null base, even for empty views.
+      Value zero = LLVM::ZeroOp::create(builder, loc, result.getType());
+      Value failed = LLVM::ICmpOp::create(builder, loc,
+                                          isPool ? LLVM::ICmpPredicate::eq
+                                                 : LLVM::ICmpPredicate::ne,
+                                          result, zero);
+      Value rc = result;
+      if (isPool)
+        rc = LLVM::ConstantOp::create(
+            builder, loc, i32,
+            builder.getI32IntegerAttr(HIPDNN_EP_ERR_GPU_ALLOC_FAILED));
       LLVM::CondBrOp::create(builder, call.getLoc(), failed, failBlock,
                              ValueRange{rc}, next, ValueRange{});
       call->removeAttr("hip.runtime_status");
