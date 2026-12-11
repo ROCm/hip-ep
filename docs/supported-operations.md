@@ -34,6 +34,7 @@ The conversion registrations in `lib/Conversion/OnnxToHip/OnnxToHip.cpp` and the
 | Elementwise BatchNormalization (`hip.sub`, `hip.mul`, `hip.mul`, `hip.add`) | Fused by `hip-fusion-transform` into `hip.batch_norm`; the scale and the bias are optional |
 | SwiGLU (`hip.sigmoid` followed by two `hip.mul`) | Fused by `hip-fusion-transform` into one custom HIP kernel when the tensors are identical f16/f32/bf16/f64, each dynamic axis traces to the same runtime extent, and the intermediates have no other value uses |
 | GEGLU (two last-axis halves + exact GELU + Mul) | Fused by `hip-fusion-transform` into one custom HIP kernel. f16/f32; static last axis |
+| Scaled-dot-product attention (two `hip.matmul` around a last-axis `hip.miopen.softmax`, over `hip.transpose` views of `[B, S, N, H]` tensors, with optional scalar `hip.mul`/`hip.div` factors on Q, K or the scores) | Fused by `hip-fusion-transform` into `hip.multi_head_attention`, whose flash kernel never materializes the scores. Static fp16, no mask, unscaled V, `Sq > 1`, head dim `<= 256`, positive scale. Not in the rocMLIR flow, which outlines the matmuls into kernels before this pass runs |
 | BiasGelu (`com.microsoft`) | Custom HIP kernel |
 | FastGelu (`com.microsoft`) | Custom HIP kernel |
 | Reciprocal | Custom HIP kernel |
