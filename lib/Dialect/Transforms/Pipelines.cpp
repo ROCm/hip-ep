@@ -395,6 +395,8 @@ void mlir::hip::buildGgmlToHipPipeline(OpPassManager &pm,
   pm.addPass(createHipAddContextArgPass());
   pm.addPass(createConvertGgmlToHipPass());
   buildOnnxToHipPipelineTail(pm, options, fs);
+  // On the pooled memref IR: weights read ahead of their projections.
+  pm.addNestedPass<func::FuncOp>(createHipGgmlWeightPrefetchPass());
 }
 #endif
 

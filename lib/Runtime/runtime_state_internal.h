@@ -198,6 +198,13 @@ struct RuntimeState {
   void *q8_block_counters;
   size_t q8_block_counters_size;
 
+  // The side stream weight prefetches run on (wrap_prefetch), each after an
+  // event of the state's stream from a small ring: created on first use,
+  // destroyed in hipdnn_ep_state_cleanup.
+  hipStream_t prefetch_stream;
+  hipEvent_t prefetch_events[4];
+  int prefetch_event_next;
+
   // Per-session scratch for the W4A8 dp4a matmul_nbits decode path
   // (hip_matmul_nbits_dp4a). One contiguous device buffer holding the
   // per-token quantized activation (int8, K bytes, nibble-deinterleaved) plus

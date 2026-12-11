@@ -947,6 +947,13 @@ int wrap_skip_rms_norm_q8_1(RuntimeState *state, const float *input,
   return 0;
 }
 
+int wrap_prefetch(RuntimeState *state, const void *data, int64_t bytes,
+                  int64_t limit, int64_t competing_bytes, int64_t rows) {
+  (void)state, (void)data, (void)bytes, (void)limit, (void)competing_bytes,
+      (void)rows;
+  return 0;
+}
+
 int wrap_kquant_matmul_q8_1_parts(
     RuntimeState *state, const void *quantized_activation, const void *weights0,
     const void *weights1, const void *weights2, const void *weights3,

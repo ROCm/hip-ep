@@ -4853,6 +4853,12 @@ HIP_KERNEL_API int hip_kquant_moe_glu_fused_f32(
     int64_t row_width, int64_t gate_offset, int64_t up_offset, int gelu,
     float alpha, float beta, float limit, void *device_error_flag);
 
+/* Reads `bytes` of `data` (its whole 16-byte words) on `workgroups`
+ * workgroups and drops them: they are then in the last-level cache for
+ * whatever reads them next. */
+HIP_KERNEL_API int hip_prefetch_bytes(void *stream, const void *data,
+                                      size_t bytes, int workgroups);
+
 /* The products above, with their values quantized as they are written:
  * `q8_output` receives the output's rows (N a multiple of 32) in Q8_1, as
  * hip_quantize_q8_1_prologue would make them from `output` with
