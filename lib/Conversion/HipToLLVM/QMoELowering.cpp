@@ -4,6 +4,7 @@
  */
 
 #include "HipToLLVMUtils.h"
+#include "hip/qmoe_abi.h"
 
 namespace mlir {
 namespace hip {
@@ -92,7 +93,14 @@ struct QMoEOpLowering : public ConvertOpToLLVMPattern<QMoEOp> {
                          adaptor.getRouterProbs(), rewriter, loc);
 
     int64_t swigluFusion = op.getSwigluFusion();
-    int64_t fusionSize = (swigluFusion > 0) ? 2 : 1;
+    const auto *activation =
+        hip_ep::findQMoEActivation(op.getActivationType(), swigluFusion);
+    if (!activation) {
+      return rewriter.notifyMatchFailure(
+          op, "QMoE: unsupported activation_type/swiglu_fusion combination");
+    }
+
+    int64_t fusionSize = (swigluFusion == 1) ? 2 : 1;
     Value interSizeVal = getMemRefDimSize(
         fc1Type, 1, adaptor.getFc1ExpertsWeights(), rewriter, loc);
     if (fusionSize > 1) {
@@ -100,27 +108,11 @@ struct QMoEOpLowering : public ConvertOpToLLVMPattern<QMoEOp> {
                                           createI64Const(fusionSize));
     }
 
-    StringRef activationType = op.getActivationType();
-    int64_t activationTypeEnum = 0;
-    if (activationType == "relu") {
-      activationTypeEnum = 0;
-    } else if (activationType == "gelu") {
-      activationTypeEnum = 1;
-    } else if (activationType == "silu") {
-      activationTypeEnum = 2;
-    } else if (activationType == "swiglu") {
-      activationTypeEnum = 3;
-    } else if (activationType == "identity") {
-      activationTypeEnum = 4;
-    } else if (activationType == "relu2") {
-      activationTypeEnum = kQMoEActivationRelu2;
-    }
-
     Value kVal = createI64Const(op.getK());
     Value expertWeightBitsVal = createI64Const(op.getExpertWeightBits());
     Value blockSizeVal = createI64Const(op.getBlockSize());
     Value swigluFusionVal = createI64Const(swigluFusion);
-    Value activationTypeVal = createI64Const(activationTypeEnum);
+    Value activationTypeVal = createI64Const(activation->id);
     Value activationAlphaVal =
         createF32Const(op.getActivationAlpha().convertToFloat());
     Value activationBetaVal =
@@ -132,9 +124,10 @@ struct QMoEOpLowering : public ConvertOpToLLVMPattern<QMoEOp> {
         createF32Const(op.getRoutedScalingFactor().convertToFloat());
     Value routingNormEpsVal =
         createF32Const(op.getRoutingNormEps().convertToFloat());
-    Value routingTypeVal = createI64Const(op.getRoutingType() == "sigmoid_bias"
-                                              ? kQMoERoutingSigmoidBias
-                                              : kQMoERoutingSoftmax);
+    Value routingTypeVal =
+        createI64Const(op.getRoutingType() == "sigmoid_bias"
+                           ? HIPDNN_EP_QMOE_ROUTING_SIGMOID_BIAS
+                           : HIPDNN_EP_QMOE_ROUTING_SOFTMAX);
 
     SmallVector<Type, 35> paramTypes = {
         ptrType, // state

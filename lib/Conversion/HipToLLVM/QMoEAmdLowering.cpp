@@ -4,6 +4,7 @@
  */
 
 #include "HipToLLVMUtils.h"
+#include "hip/qmoe_abi.h"
 
 namespace mlir {
 namespace hip {
@@ -116,14 +117,14 @@ struct QMoEAmdOpLowering : public ConvertOpToLLVMPattern<QMoEAmdOp> {
     // relu2 / sigmoid.
     int64_t activationTypeEnum;
     if (op.getActivationType() == "relu2")
-      activationTypeEnum = kQMoEAmdActivationRelu2;
+      activationTypeEnum = HIPDNN_EP_QMOE_AMD_ACTIVATION_RELU2;
     else
       return op.emitOpError("unsupported activation_type '")
              << op.getActivationType() << "'";
 
     int64_t routingTypeEnum;
     if (op.getRoutingType() == "sigmoid")
-      routingTypeEnum = kQMoEAmdRoutingSigmoid;
+      routingTypeEnum = HIPDNN_EP_QMOE_AMD_ROUTING_SIGMOID;
     else
       return op.emitOpError("unsupported routing_type '")
              << op.getRoutingType() << "'";

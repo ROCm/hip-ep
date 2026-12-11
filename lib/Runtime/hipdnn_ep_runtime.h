@@ -6,6 +6,7 @@
 #define HIP_EP_RUNTIME_H
 
 #include "hip/datatype_abi.h"
+#include "hip/qmoe_abi.h"
 #include "hipdnn_ep_errors.h"
 #include <stdbool.h>
 #include <stddef.h>
@@ -1960,17 +1961,14 @@ int wrap_dequantize_linear(
 
 // QMoE operation wrapper (quantized Mixture-of-Experts)
 // Routes tokens to top-k experts, performs quantized MLP per expert,
-// applies activation (SwiGLU, or relu2 with swiglu_fusion=0), and combines
-// results.
+// applies activation (SwiGLU/GeGLU, or relu2 with swiglu_fusion=0), and
+// combines results.
 // Optional pointer args: pass nullptr if the corresponding input is absent.
-#define HIPDNN_EP_QMOE_ACTIVATION_RELU2 5
 // routing_type: SOFTMAX routes by softmax(router_probs) (or router_weights);
 // SIGMOID_BIAS reads fp32 logits in router_probs, selects the top-k of
 // sigmoid + correction_bias, and weights by the selected sigmoid scores,
 // divided by their sum plus routing_norm_eps when normalize_routing_weights,
 // times routed_scaling_factor.
-#define HIPDNN_EP_QMOE_ROUTING_SOFTMAX 0
-#define HIPDNN_EP_QMOE_ROUTING_SIGMOID_BIAS 1
 
 int wrap_qmoe(
     RuntimeState *state,
@@ -1993,8 +1991,7 @@ int wrap_qmoe(
     int64_t num_tokens, int64_t hidden_size, int64_t inter_size,
     int64_t num_experts, int64_t k, int64_t expert_weight_bits,
     int64_t block_size, int64_t swiglu_fusion,
-    int64_t activation_type, // 0=relu,1=gelu,2=silu,3=swiglu,4=identity,
-                             // 5=relu2
+    int64_t activation_type, // HIPDNN_EP_QMOE_ACTIVATION_*
     float activation_alpha, float activation_beta, float swiglu_limit,
     int64_t normalize_routing_weights, int64_t elem_size,
     const void *correction_bias, // (nullable) [num_experts] fp32
@@ -2017,8 +2014,6 @@ int wrap_qmoe(
 // Weight packing matches MatMulNBits convention: uint8 packed int4,
 // dequantized = (quantized - 8) * scale, always symmetric (no zero_points
 // input for this op).
-#define HIPDNN_EP_QMOE_AMD_ACTIVATION_RELU2 0
-#define HIPDNN_EP_QMOE_AMD_ROUTING_SIGMOID 0
 
 int wrap_qmoe_amd(
     RuntimeState *state,

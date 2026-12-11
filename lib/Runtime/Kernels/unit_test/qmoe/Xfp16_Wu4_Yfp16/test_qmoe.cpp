@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <climits>
 #include <cmath>
 #include <cstdint>
@@ -677,6 +678,7 @@ struct Case {
   int64_t m = 1, h = 128, inter = 128, experts = 8, topk = 2, gs = 32;
   int64_t fc1_bias = 1, fc2_bias = 1, zp = 0, normalize = 1, router_weights = 0;
   std::string routing = "balanced";
+  bool geglu = false;
   float alpha = 1.0f, beta = 0.0f,
         limit = std::numeric_limits<float>::infinity();
 };
@@ -797,6 +799,13 @@ static double floatDot(const std::vector<float> &x, const float *w) {
   return std::accumulate(std::begin(s), std::end(s), 0.0);
 }
 static float activate(float gate, float up, const Case &c) {
+  if (c.geglu) {
+    const double g = gate;
+    const double gelu = 0.5 * g *
+                        (1 + std::tanh(std::sqrt(2.0 / std::acos(-1.0)) *
+                                       (g + 0.044715 * g * g * g)));
+    return static_cast<float>(gelu * up);
+  }
   const double g = std::min(gate, c.limit),
                l = std::max(-c.limit, std::min(up, c.limit));
   return static_cast<float>(g / (1.0 + std::exp(-c.alpha * g)) * (l + c.beta));
@@ -893,7 +902,7 @@ reference(const Case &c, const std::vector<uint16_t> &x,
         float max = 0;
         for (float v : mid)
           max = std::max(max, std::abs(v));
-        if (max > 1024.0f)
+        if (!c.geglu && max > 1024.0f)
           row_scale = std::exp2(std::ceil(std::log2(max / 1024.0f)));
         for (float &v : mid)
           v = real(number<uint16_t>(v / row_scale));
@@ -909,23 +918,59 @@ reference(const Case &c, const std::vector<uint16_t> &x,
           for (int64_t i = 0; i < c.inter; ++i)
             value += mid[i] * (w2.code(e, row, i) - w2.zero(e, row, i / c.gs)) *
                      static_cast<double>(w2.scale(e, row, i / c.gs));
-        if (!fused)
+        if (!fused && !c.geglu)
           value = row_scale * real(number<uint16_t>(value));
         value += w2.b(e, row);
+        if (c.geglu)
+          value = real(number<uint16_t>(value));
         per_slot[slot * c.h + row] =
             static_cast<float>(value * real(selected_weights[slot]));
       }
     }
   });
   std::vector<double> out(c.m * c.h);
-  for (int64_t token = 0; token < c.m; ++token)
+  for (int64_t token = 0; token < c.m; ++token) {
+    std::vector<int64_t> slots(c.topk);
+    std::iota(slots.begin(), slots.end(), token * c.topk);
+    if (c.geglu)
+      std::sort(slots.begin(), slots.end(),
+                [&](auto a, auto b) { return selected[a] < selected[b]; });
     for (int64_t row = 0; row < c.h; ++row) {
       double sum = 0;
-      for (int64_t r = 0; r < c.topk; ++r)
-        sum += per_slot[(token * c.topk + r) * c.h + row];
+      for (int64_t slot : slots) {
+        sum += per_slot[slot * c.h + row];
+        if (c.geglu)
+          sum = real(number<uint16_t>(sum));
+      }
       out[token * c.h + row] = real(number<uint16_t>(sum));
     }
+  }
   return out;
+}
+
+// The UT compiles the production wrapper into this translation unit. Substitute
+// only its device probe so both paths can be exercised on identical inputs.
+enum class GegluPath { Automatic, General, Candidate };
+static GegluPath gegluPath = GegluPath::Automatic;
+static int fusedCalls;
+static bool injectStaleError;
+extern "C" int qmoeUtSeedLaunchError(hipStream_t stream);
+
+static int utGegluSupported() {
+  if (gegluPath == GegluPath::Automatic)
+    return hip_qmoe_decode_geglu_supported();
+  return gegluPath == GegluPath::Candidate;
+}
+
+template <typename... Args>
+static int utGegluDecode(void *stream, Args... args) {
+  ++fusedCalls;
+  if (injectStaleError) {
+    injectStaleError = false;
+    if (!qmoeUtSeedLaunchError(static_cast<hipStream_t>(stream)))
+      throw std::runtime_error("failed to seed stale HIP launch error");
+  }
+  return hip_qmoe_decode_geglu(stream, args...);
 }
 
 static bool runCase(const Case &c, int iters, unsigned seed) {
@@ -960,12 +1005,13 @@ static bool runCase(const Case &c, int iters, unsigned seed) {
   }
   Weight w1(c.experts, 2 * c.inter, c.h, c.gs, c.zp, c.fc1_bias, seed + 3);
   Weight w2(c.experts, c.h, c.inter, c.gs, c.zp, c.fc2_bias, seed + 4);
-  const bool fused = c.m <= hipdnn_ep_qmoe_fused_max_tokens();
+  const bool fused = !c.geglu && c.m <= hipdnn_ep_qmoe_fused_max_tokens();
   const bool dp4a = fused && hipdnn_ep_matmul_dp4a_enabled();
-  if (!fused && (!hip_matmul_nbits_wmma_smallm_grouped_supported(
-                     -1, 16, 2 * c.inter, c.h, 4, c.gs, 2) ||
-                 !hip_matmul_nbits_wmma_smallm_grouped_supported(
-                     -1, 32, c.h, c.inter, 4, c.gs, 2)))
+  if (!fused && !c.geglu &&
+      (!hip_matmul_nbits_wmma_smallm_grouped_supported(-1, 16, 2 * c.inter, c.h,
+                                                       4, c.gs, 2) ||
+       !hip_matmul_nbits_wmma_smallm_grouped_supported(-1, 32, c.h, c.inter, 4,
+                                                       c.gs, 2)))
     throw std::invalid_argument(
         "QMoE UT prefill requires the production grouped WMMA surface");
   std::vector<int32_t> selected;
@@ -974,7 +1020,21 @@ static bool runCase(const Case &c, int iters, unsigned seed) {
                              selected_weights);
   hipdnn_ep_test::GpuExecutionScope execution([] { HIP_CHECK(hipDeviceSynchronize()); });
   auto *dx = to_device(x);
-  auto *dl = to_device(logits);
+  // Rotate the logits across expert IDs to exercise changing expert sets.
+  // Copy once before timing. Replay set zero for the independent CPU oracle.
+  constexpr int routeSets = 32;
+  auto routes = logits;
+  if (c.geglu) {
+    for (int i = 1; i < routeSets; ++i) {
+      const size_t offset = routes.size();
+      routes.insert(routes.end(), logits.begin(), logits.end());
+      for (int64_t t = 0; t < c.m; ++t) {
+        auto first = routes.begin() + offset + t * c.experts;
+        std::rotate(first, first + (i * 7) % c.experts, first + c.experts);
+      }
+    }
+  }
+  auto *dl = to_device(routes);
   auto *dr = to_device(rw);
   auto *dw1 = to_device(w1.packed);
   auto *ds1 = to_device(w1.scales);
@@ -1002,60 +1062,134 @@ static bool runCase(const Case &c, int iters, unsigned seed) {
       return copies ? copies->part(i, n) : original;
     };
     const int rc = wrap_qmoe(
-        &state, dx, dl, rw.empty() ? nullptr : dr, part(0, dw1), part(1, ds1),
+        &state, dx, dl + (c.geglu ? (i % routeSets) * logits.size() : 0),
+        rw.empty() ? nullptr : dr, part(0, dw1), part(1, ds1),
         w1.bias.empty() ? nullptr : part(3, db1), part(4, dw2), part(5, ds2),
         w2.bias.empty() ? nullptr : part(7, db2), nullptr, nullptr, nullptr,
         w1.zeros.empty() ? nullptr : part(2, dz1),
         w2.zeros.empty() ? nullptr : part(6, dz2), nullptr, dy, c.m, c.h,
-        c.inter, c.experts, c.topk, 4, c.gs, 1, 0, c.alpha, c.beta, c.limit,
-        c.normalize, 2, nullptr, HIPDNN_EP_QMOE_ROUTING_SOFTMAX, 1.0f, 0.0f);
+        c.inter, c.experts, c.topk, 4, c.gs, 1,
+        c.geglu ? HIPDNN_EP_QMOE_ACTIVATION_GEGLU
+                : HIPDNN_EP_QMOE_ACTIVATION_SWIGLU,
+        c.alpha, c.beta, c.limit, c.normalize, 2, nullptr,
+        HIPDNN_EP_QMOE_ROUTING_SOFTMAX, 1.0f, 0.0f);
     if (rc && !status)
       status = rc;
   };
-  const double ms = completeCalls(state.stream, iters,
-                                  {{dw1, w1.packed.size()},
-                                   {ds1, w1.scales.size() * 2},
-                                   {dz1, w1.zeros.size()},
-                                   {db1, w1.bias.size() * 2},
-                                   {dw2, w2.packed.size()},
-                                   {ds2, w2.scales.size() * 2},
-                                   {dz2, w2.zeros.size()},
-                                   {db2, w2.bias.size() * 2}},
-                                  launch, status);
-  const auto got = from_device(dy, ref.size());
-  double error = 0, square = 0;
-  bool correct = true;
-  for (size_t i = 0; i < ref.size(); ++i) {
-    const double value = real(got[i]), delta = value - ref[i];
-    error += delta * delta;
-    square += ref[i] * ref[i];
-    if (!std::isfinite(value) ||
-        std::abs(delta) > 0.0005 + 0.005 * std::abs(ref[i]))
-      correct = false;
+  double ms;
+  fusedCalls = 0;
+  injectStaleError = c.geglu;
+  if (c.geglu && !captureOnly()) {
+    for (int i = 0; i < routeSets; ++i)
+      launch(nullptr, i);
+    HIP_CHECK(hipStreamSynchronize(state.stream));
+    if (gegluPath == GegluPath::Candidate && !fusedCalls)
+      throw std::runtime_error("candidate shape did not enter fused decode");
+    const auto start = std::chrono::steady_clock::now();
+    for (int i = 0; i < iters; ++i)
+      launch(nullptr, i);
+    const auto stop = std::chrono::steady_clock::now();
+    HIP_CHECK(hipStreamSynchronize(state.stream));
+    struct RouterSets {
+      int sets;
+      size_t logitsBytes;
+      int count() const { return sets; }
+      size_t bytes() const { return logitsBytes; }
+    };
+    ms = hipdnn_ep_test::timing::adaptiveRotatedMeanMs(
+        state.stream, RouterSets{routeSets, logits.size() * sizeof(uint16_t)},
+        [&](int i) {
+          launch(nullptr, i);
+          return status;
+        },
+        hipdnn_ep_test::holdReleaseFlag(),
+        [&](const int *flag) {
+          hipdnn_ep_test::qmoeUtHoldStream(state.stream, flag);
+        },
+        false, hipdnn_ep_test::kColdSettleBytes, "qmoe_fp16_wu4", "wrap_qmoe");
+    const double hostUs =
+        std::chrono::duration<double, std::micro>(stop - start).count() / iters;
+    std::printf("GeGLU path=%s gpu_us=%.4f host_submit_us=%.4f\n",
+                fusedCalls ? "fused" : "general", 1000 * ms, hostUs);
+    launch(nullptr, 0);
+    HIP_CHECK(hipStreamSynchronize(state.stream));
+  } else {
+    ms = completeCalls(state.stream, iters,
+                       {{dw1, w1.packed.size()},
+                        {ds1, w1.scales.size() * 2},
+                        {dz1, w1.zeros.size()},
+                        {db1, w1.bias.size() * 2},
+                        {dw2, w2.packed.size()},
+                        {ds2, w2.scales.size() * 2},
+                        {dz2, w2.zeros.size()},
+                        {db2, w2.bias.size() * 2}},
+                       launch, status);
   }
-  // The production wrapper's first scratch views are its routing indices and
-  // weights. Check all of them independently, in addition to the full output.
-  const auto indices =
-      from_device(static_cast<const int32_t *>(state.scratch), selected.size());
-  const size_t weights_offset =
-      (selected.size() * sizeof(int32_t) + 63) & ~size_t(63);
-  const auto route_weights = from_device(
-      reinterpret_cast<const uint16_t *>(
-          static_cast<const char *>(state.scratch) + weights_offset),
-      selected_weights.size());
-  if (indices != selected)
-    correct = false;
-  for (size_t i = 0; i < selected_weights.size(); ++i)
-    if (std::abs(real(route_weights[i]) - real(selected_weights[i])) > 0.001)
+  bool correct = true;
+  double worstL2 = 0, worstAbs = 0, worstCosine = 1;
+  auto verify = [&](const std::vector<double> &ref) {
+    const auto got = from_device(dy, ref.size());
+    double error = 0, square = 0, dot = 0, gotSquare = 0, maxAbs = 0;
+
+    for (size_t i = 0; i < ref.size(); ++i) {
+      const double value = real(got[i]), delta = value - ref[i];
+      dot += value * ref[i];
+      gotSquare += value * value;
+      maxAbs = std::max(maxAbs, std::abs(delta));
+      error += delta * delta;
+      square += ref[i] * ref[i];
+      const double tol = c.geglu ? 0.01 + 0.02 * std::abs(ref[i])
+                                 : 0.0005 + 0.005 * std::abs(ref[i]);
+      if (!std::isfinite(value) || std::abs(delta) > tol)
+        correct = false;
+    }
+    // The production wrapper's first scratch views are its routing indices and
+    // weights. Check all of them independently, in addition to the full output.
+    const auto indices = from_device(
+        static_cast<const int32_t *>(state.scratch), selected.size());
+    const size_t weights_offset =
+        (selected.size() * sizeof(int32_t) + 63) & ~size_t(63);
+    const auto route_weights = from_device(
+        reinterpret_cast<const uint16_t *>(
+            static_cast<const char *>(state.scratch) + weights_offset),
+        selected_weights.size());
+    if (indices != selected)
       correct = false;
-  const double l2 = std::sqrt(error / std::max(square, 1e-30));
-  correct &= l2 <= 0.005;
+    for (size_t i = 0; i < selected_weights.size(); ++i)
+      if (std::abs(real(route_weights[i]) - real(selected_weights[i])) > 0.001)
+        correct = false;
+    const double l2 = std::sqrt(error / std::max(square, 1e-30));
+    worstL2 = std::max(worstL2, l2);
+    if (c.geglu) {
+      const double cosine = (gotSquare > 0 && square > 0)
+                                ? dot / std::sqrt(gotSquare * square)
+                                : static_cast<double>(gotSquare == square);
+      correct &= cosine >= 0.999;
+      worstAbs = std::max(worstAbs, maxAbs);
+      worstCosine = std::min(worstCosine, cosine);
+    } else {
+      correct &= l2 <= 0.005;
+    }
+  };
+  verify(ref);
+  if (c.geglu && !captureOnly()) {
+    const auto second = routes.begin() + logits.size();
+    const std::vector<uint16_t> nextLogits(second, second + logits.size());
+    const auto nextRef = reference(c, x, nextLogits, rw, w1, w2, false, false,
+                                   selected, selected_weights);
+    launch(nullptr, 1);
+    HIP_CHECK(hipStreamSynchronize(state.stream));
+    verify(nextRef);
+    std::printf("GeGLU max_abs=%.7g cosine=%.8f\n", worstAbs, worstCosine);
+  }
   const bool pass = passedTime(status, correct, ms);
   report("qmoe", shape,
-         dp4a    ? "fixed:wrap_qmoe:dp4a"
+         c.geglu ? (fusedCalls ? "fixed:wrap_qmoe:geglu_fused"
+                               : "fixed:wrap_qmoe:geglu_general")
+         : dp4a  ? "fixed:wrap_qmoe:dp4a"
          : fused ? "fixed:wrap_qmoe:fp_fused"
                  : "fixed:wrap_qmoe:grouped",
-         status, ms, l2, pass);
+         status, ms, worstL2, pass);
   HIP_CHECK(hipFree(dx));
   HIP_CHECK(hipFree(dl));
   HIP_CHECK(hipFree(dr));
@@ -1079,7 +1213,8 @@ int main(int argc, char **argv) {
                {"--tokens", "--hidden", "--inter", "--experts", "--topk",
                 "--block-size", "--fc1-bias", "--fc2-bias", "--zero-points",
                 "--normalize", "--router-weights", "--routing-pattern",
-                "--alpha", "--beta", "--limit", "--iters", "--coverage"}))
+                "--alpha", "--beta", "--limit", "--iters", "--coverage",
+                "--geglu-path"}))
     return 2;
   try {
     const int tier = coverage(argc, argv), iters = iterations(argc, argv);
@@ -1094,6 +1229,15 @@ int main(int argc, char **argv) {
         if (!arg_str(argc, argv, name))
           throw std::invalid_argument("incomplete explicit QMoE geometry");
       Case c;
+      if (const char *path = arg_str(argc, argv, "--geglu-path")) {
+        c.geglu = true;
+        if (!std::strcmp(path, "general"))
+          gegluPath = GegluPath::General;
+        else if (!std::strcmp(path, "candidate"))
+          gegluPath = GegluPath::Candidate;
+        else if (std::strcmp(path, "auto"))
+          throw std::invalid_argument("invalid --geglu-path");
+      }
       c.m = opt(argc, argv, "--tokens", 1);
       c.h = opt(argc, argv, "--hidden", 128);
       c.inter = opt(argc, argv, "--inter", 128);
@@ -1174,6 +1318,16 @@ int main(int argc, char **argv) {
             c.routing = pattern;
             cases.push_back(c);
           }
+      if (tier == 3) {
+        Case gemma;
+        gemma.geglu = true;
+        gemma.h = 2816;
+        gemma.inter = 704;
+        gemma.experts = 128;
+        gemma.topk = 8;
+        gemma.fc1_bias = gemma.fc2_bias = 0;
+        cases.push_back(gemma);
+      }
     }
     for (const Case &c : cases)
       validate(c);
@@ -1193,4 +1347,6 @@ int main(int argc, char **argv) {
   }
 }
 #undef HIP_CHECK
+#define hip_qmoe_decode_geglu_supported utGegluSupported
+#define hip_qmoe_decode_geglu utGegluDecode
 #include "../../../../real/qmoe.cpp"

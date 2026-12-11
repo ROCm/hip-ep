@@ -244,20 +244,6 @@ inline constexpr int64_t kOffsetIdx = 2;
 inline constexpr int64_t kSizesIdx = 3;
 inline constexpr int64_t kStridesIdx = 4;
 
-// com.amd QMoE (hip.qmoe_amd / wrap_qmoe_amd) activation and routing modes.
-// Values must match HIPDNN_EP_QMOE_AMD_* in lib/Runtime/hipdnn_ep_runtime.h.
-inline constexpr int64_t kQMoEAmdActivationRelu2 = 0;
-inline constexpr int64_t kQMoEAmdRoutingSigmoid = 0;
-
-// hip.qmoe / wrap_qmoe relu2 activation. Must match
-// HIPDNN_EP_QMOE_ACTIVATION_RELU2 in lib/Runtime/hipdnn_ep_runtime.h.
-inline constexpr int64_t kQMoEActivationRelu2 = 5;
-
-// hip.qmoe / wrap_qmoe routing_type. Must match HIPDNN_EP_QMOE_ROUTING_* in
-// lib/Runtime/hipdnn_ep_runtime.h.
-inline constexpr int64_t kQMoERoutingSoftmax = 0;
-inline constexpr int64_t kQMoERoutingSigmoidBias = 1;
-
 // The window-pool modes (hip.pool / wrap_pool), kPoolAverage, kPoolMax and
 // kPoolLp, are defined in hip/Dialect/Hip/IR/HipDialect.h.
 // Global-pool reduction mode constants.
