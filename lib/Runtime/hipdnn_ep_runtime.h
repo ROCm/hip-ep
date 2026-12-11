@@ -2246,12 +2246,13 @@ int wrap_kquant_mul_mat_id_weighted_sum_q8_1(
 
 // A mixture of experts' routing (hip/Kernels/include/hip_custom_kernels.h,
 // hip_moe_route): logits [rows, expert_count] into weights and expert_ids
-// [rows, selected_count].
+// [rows, selected_count]. `bias` [expert_count] is the sigmoid gate's
+// selection bias, null for the other gates.
 int wrap_moe_route(RuntimeState *state, const float *logits, float *weights,
                    int32_t *expert_ids, int64_t row_count, int64_t expert_count,
                    int64_t selected_count, int64_t gate,
                    float denominator_floor, int64_t delayed_softmax,
-                   float scale, int64_t additive_floor);
+                   float scale, int64_t additive_floor, const float *bias);
 
 // query and output [B, S, H, D] f32; caches [B, C, G, D] f16; mask
 // [1|B, 1, S, C] f16. written_rows (nullable) holds written_row_count i64

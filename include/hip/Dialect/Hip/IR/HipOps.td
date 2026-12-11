@@ -7695,17 +7695,20 @@ def Hip_KQuantMulMatIdWeightedSumQ8_1Op :
   let hasVerifier = 1;
 }
 
-def Hip_MoeRouteOp : Hip_DpsOp_AutoReify<"moe_route"> {
+def Hip_MoeRouteOp : Hip_DpsOp_AutoReify<"moe_route",
+                                         [AttrSizedOperandSegments]> {
   let summary = "A mixture of experts' routing: gate, top-k, weights";
   let description = [{
     For each row of F32 router `logits` `[..., E]`: gate them (`gate`
-    "softmax": a softmax over the experts; "none": the logits), select the `k`
+    "softmax": a softmax over the experts; "sigmoid": each logit's sigmoid,
+    selected by the sigmoid plus `bias` `[E]` (F32, required) and weighted by
+    the sigmoid alone; "none": the logits), select the `k`
     largest in descending order (ties to the lower expert) into i32
     `outputs[1]` `[..., k]`, and their weights into F32 `outputs[0]`
     `[..., k]`: divided by `max(sum, denominator_floor)` when the floor is
     positive (with `additive_floor`, by `sum + denominator_floor`), or a
     softmax over them (`delayed_softmax`, gate "none"), times `scale`. `E` is
-    at most 256 and `k` at most 32 (`include/hip/moe_route_abi.h`).
+    at most 512 and `k` at most 32 (`include/hip/moe_route_abi.h`).
 
     Example:
     ```mlir
@@ -7717,6 +7720,7 @@ def Hip_MoeRouteOp : Hip_DpsOp_AutoReify<"moe_route"> {
   let arguments = (ins
     Hip_ContextType:$ctx,
     Hip_TensorOrMemRef:$logits,
+    Optional<Hip_TensorOrMemRef>:$bias,
     Variadic<Hip_TensorOrMemRef>:$outputs,
     I64Attr:$k,
     StrAttr:$gate,
@@ -7727,6 +7731,7 @@ def Hip_MoeRouteOp : Hip_DpsOp_AutoReify<"moe_route"> {
   );
   let assemblyFormat = [{
     `(` $ctx `)` `ins` `(` $logits `:` type($logits) `)`
+    (`bias` `(` $bias^ `:` type($bias) `)`)?
     `outs` `(` $outputs `:` type($outputs) `)`
     attr-dict (`:` type($result_tensors)^)?
   }];

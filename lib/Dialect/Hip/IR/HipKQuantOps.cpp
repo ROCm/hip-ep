@@ -582,8 +582,16 @@ LogicalResult MoeRouteOp::verify() {
         !areCompatibleDimensions(rows, idsType.getDimSize(dimension)))
       return emitOpError("requires the outputs' rows to be the logits'");
   }
-  if (getGate() != "softmax" && getGate() != "none")
-    return emitOpError("requires gate \"softmax\" or \"none\"");
+  if (getGate() != "softmax" && getGate() != "sigmoid" && getGate() != "none")
+    return emitOpError("requires gate \"softmax\", \"sigmoid\" or \"none\"");
+  if ((getGate() == "sigmoid") != static_cast<bool>(getBias()))
+    return emitOpError("requires a bias exactly with gate \"sigmoid\"");
+  if (Value bias = getBias()) {
+    auto biasType = cast<ShapedType>(bias.getType());
+    if (!biasType.getElementType().isF32() || !biasType.hasStaticShape() ||
+        biasType.getNumElements() != experts)
+      return emitOpError("requires an F32 bias of one value an expert");
+  }
   const llvm::APFloat &floor = getDenominatorFloorAttr().getValue();
   if (!floor.isFinite() || floor.isNegative() ||
       !getScaleAttr().getValue().isFinite())

@@ -1010,9 +1010,9 @@ int wrap_moe_route(RuntimeState *state, const float *logits, float *weights,
                    int32_t *expert_ids, int64_t row_count, int64_t expert_count,
                    int64_t selected_count, int64_t gate,
                    float denominator_floor, int64_t delayed_softmax,
-                   float scale, int64_t additive_floor) {
+                   float scale, int64_t additive_floor, const float *bias) {
   (void)gate, (void)denominator_floor, (void)delayed_softmax, (void)scale;
-  (void)additive_floor;
+  (void)additive_floor, (void)bias;
   if (!state || !logits || !weights || !expert_ids)
     return -1;
   MOCK_PRINT("[MOCK] wrap_moe_route(rows=%lld, experts=%lld, k=%lld)\n",

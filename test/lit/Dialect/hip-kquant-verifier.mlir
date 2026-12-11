@@ -237,10 +237,53 @@ func.func @routing(%ctx: !hip.context, %logits: tensor<1x1x?x128xf32>,
 
 // -----
 
-func.func @too_many_experts(%ctx: !hip.context, %l: tensor<4x257xf32>,
+// CHECK-LABEL: func.func @sigmoid_routing
+// CHECK: hip.moe_route
+// CHECK-SAME: bias(
+// CHECK-SAME: gate = "sigmoid"
+func.func @sigmoid_routing(%ctx: !hip.context, %logits: tensor<1x1x?x256xf32>,
+                           %bias: tensor<1x1x1x256xf32>,
+                           %w: tensor<1x1x?x8xf32>, %ids: tensor<1x1x?x8xi32>)
+    -> (tensor<1x1x?x8xf32>, tensor<1x1x?x8xi32>) {
+  %r:2 = hip.moe_route(%ctx) ins(%logits : tensor<1x1x?x256xf32>)
+    bias(%bias : tensor<1x1x1x256xf32>)
+    outs(%w, %ids : tensor<1x1x?x8xf32>, tensor<1x1x?x8xi32>)
+    {k = 8 : i64, gate = "sigmoid", denominator_floor = 6.1e-05 : f32,
+     scale = 2.5 : f32} : tensor<1x1x?x8xf32>, tensor<1x1x?x8xi32>
+  return %r#0, %r#1 : tensor<1x1x?x8xf32>, tensor<1x1x?x8xi32>
+}
+
+// -----
+
+func.func @sigmoid_without_bias(%ctx: !hip.context, %l: tensor<4x32xf32>,
+                                %w: tensor<4x4xf32>, %ids: tensor<4x4xi32>) {
+  // expected-error @+1 {{requires a bias exactly with gate "sigmoid"}}
+  %r:2 = hip.moe_route(%ctx) ins(%l : tensor<4x32xf32>)
+    outs(%w, %ids : tensor<4x4xf32>, tensor<4x4xi32>)
+    {k = 4 : i64, gate = "sigmoid", denominator_floor = 0.0 : f32}
+      : tensor<4x4xf32>, tensor<4x4xi32>
+  return
+}
+
+// -----
+
+func.func @bias_extent(%ctx: !hip.context, %l: tensor<4x32xf32>,
+                       %b: tensor<16xf32>, %w: tensor<4x4xf32>,
+                       %ids: tensor<4x4xi32>) {
+  // expected-error @+1 {{requires an F32 bias of one value an expert}}
+  %r:2 = hip.moe_route(%ctx) ins(%l : tensor<4x32xf32>) bias(%b : tensor<16xf32>)
+    outs(%w, %ids : tensor<4x4xf32>, tensor<4x4xi32>)
+    {k = 4 : i64, gate = "sigmoid", denominator_floor = 0.0 : f32}
+      : tensor<4x4xf32>, tensor<4x4xi32>
+  return
+}
+
+// -----
+
+func.func @too_many_experts(%ctx: !hip.context, %l: tensor<4x513xf32>,
                             %w: tensor<4x8xf32>, %ids: tensor<4x8xi32>) {
-  // expected-error @+1 {{requires a static count of at most 256 experts}}
-  %r:2 = hip.moe_route(%ctx) ins(%l : tensor<4x257xf32>)
+  // expected-error @+1 {{requires a static count of at most 512 experts}}
+  %r:2 = hip.moe_route(%ctx) ins(%l : tensor<4x513xf32>)
     outs(%w, %ids : tensor<4x8xf32>, tensor<4x8xi32>)
     {k = 8 : i64, gate = "softmax", denominator_floor = 0.0 : f32}
       : tensor<4x8xf32>, tensor<4x8xi32>
@@ -299,10 +342,10 @@ func.func @id_type(%ctx: !hip.context, %l: tensor<4x32xf32>, %w: tensor<4x4xf32>
 
 func.func @gate(%ctx: !hip.context, %l: tensor<4x32xf32>, %w: tensor<4x4xf32>,
                 %ids: tensor<4x4xi32>) {
-  // expected-error @+1 {{requires gate "softmax" or "none"}}
+  // expected-error @+1 {{requires gate "softmax", "sigmoid" or "none"}}
   %r:2 = hip.moe_route(%ctx) ins(%l : tensor<4x32xf32>)
     outs(%w, %ids : tensor<4x4xf32>, tensor<4x4xi32>)
-    {k = 4 : i64, gate = "sigmoid", denominator_floor = 0.0 : f32}
+    {k = 4 : i64, gate = "relu", denominator_floor = 0.0 : f32}
       : tensor<4x4xf32>, tensor<4x4xi32>
   return
 }

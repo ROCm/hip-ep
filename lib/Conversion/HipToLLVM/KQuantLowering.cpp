@@ -326,12 +326,17 @@ struct MoeRouteOpLowering : public ConvertOpToLLVMPattern<MoeRouteOp> {
         {rows, createI64(rewriter, loc, logitsType.getDimSize(rank - 1)),
          createI64(rewriter, loc, op.getK()),
          createI64(rewriter, loc,
-                   op.getGate() == "softmax" ? HIP_MOE_ROUTE_GATE_SOFTMAX
-                                             : HIP_MOE_ROUTE_GATE_NONE),
+                   op.getGate() == "softmax"   ? HIP_MOE_ROUTE_GATE_SOFTMAX
+                   : op.getGate() == "sigmoid" ? HIP_MOE_ROUTE_GATE_SIGMOID
+                                               : HIP_MOE_ROUTE_GATE_NONE),
          f32(op.getDenominatorFloorAttr()),
          createI64(rewriter, loc, op.getDelayedSoftmax() ? 1 : 0),
          f32(op.getScaleAttr()),
-         createI64(rewriter, loc, op.getAdditiveFloor() ? 1 : 0)},
+         createI64(rewriter, loc, op.getAdditiveFloor() ? 1 : 0),
+         // (The bias is the sigmoid gate's only.)
+         op.getBias()
+             ? extractContiguousMemRefPtr(adaptor.getBias(), rewriter, loc)
+             : LLVM::ZeroOp::create(rewriter, loc, getPtrType()).getResult()},
         rewriter);
   }
 };
