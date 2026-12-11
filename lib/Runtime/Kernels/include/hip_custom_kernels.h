@@ -4808,9 +4808,11 @@ HIP_KERNEL_API int hip_kquant_moe_bias_f32(void *stream, float *output,
                                            void *device_error_flag);
 
 /* A mixture of experts' routing, one row of router logits [experts] a token:
- * gate them (HIP_MOE_ROUTE_GATE_SOFTMAX: a softmax over the experts; _NONE:
- * the logits), select the `selected_count` largest (ties to the lower
- * expert) into expert_ids [rows, selected], then their weights: divided by
+ * gate them (HIP_MOE_ROUTE_GATE_SOFTMAX: a softmax over the experts;
+ * _SIGMOID: each logit's sigmoid, selected by the sigmoid plus `bias`
+ * [experts] and weighted by the sigmoid alone; _NONE: the logits), select the
+ * `selected_count` largest (ties to the lower expert) into expert_ids
+ * [rows, selected], then their weights: divided by
  * max(their sum, denominator_floor) when the floor is positive (with
  * `additive_floor`, by sum + floor), or a softmax over them
  * (`delayed_softmax`, gate _NONE), times `scale`. The gates and bounds are
@@ -4820,7 +4822,8 @@ HIP_KERNEL_API int hip_moe_route(void *stream, const float *logits,
                                  int64_t row_count, int64_t expert_count,
                                  int64_t selected_count, int gate,
                                  float denominator_floor, int delayed_softmax,
-                                 float scale, int additive_floor);
+                                 float scale, int additive_floor,
+                                 const float *bias);
 
 /* The F32 activation is quantized into `q8_1_scratch` on the way. */
 HIP_KERNEL_API int hip_kquant_matmul(

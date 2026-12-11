@@ -318,7 +318,7 @@ scan packs after its rows, read as heads), a slice of the root's elements;
 otherwise (windows that overlap, a transposing read) `hip.strided_gather`
 copies its elements. A start or extent that varies with the request is read
 off the input that carries its symbol.
-| `hip.moe_route` | a mixture of experts' routing - gate, top-k and weights - in one kernel (QMoE's routing, in llama.cpp's forms) |
+| `hip.moe_route` | a mixture of experts' routing - a softmax or a biased sigmoid gate, top-k and weights - in one kernel (QMoE's routing, in llama.cpp's forms) |
 
 ## Checking it
 

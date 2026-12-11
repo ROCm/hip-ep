@@ -27,8 +27,8 @@ static constexpr int kMaxK = 32;
 static_assert(kMaxK <= 32, "topk_routing_wave_kernel keeps selected expert i "
                            "in lane i of a 32-lane group");
 static_assert(HIP_MOE_ROUTE_MAX_SELECTED <= kMaxK &&
-                  HIP_MOE_ROUTE_MAX_EXPERTS <= 32 * 8,
-              "hip_moe_route runs on topk_routing_wave, at most 8 experts a "
+                  HIP_MOE_ROUTE_MAX_EXPERTS <= 32 * 16,
+              "hip_moe_route runs on topk_routing_wave, at most 16 experts a "
               "lane");
 // topk_routing runs one block per token with this many threads; per-expert exp
 // values are staged in dynamic shared memory sized num_experts at launch, so
@@ -487,6 +487,83 @@ __global__ void qmoe_sigmoid_bias_route_wave_kernel(
     expert_indices[static_cast<int64_t>(token) * k + lane] = my_idx;
     expert_weights[static_cast<int64_t>(token) * k + lane] =
         static_cast<__half>(w * scale);
+  }
+}
+
+// hip_moe_route's sigmoid gate: qmoe_sigmoid_bias_route_wave_kernel's
+// selection, F32 weights scaled as MoeRouteWeights says. (A kernel of its own
+// so that QMoE's stays as it is.)
+template <int EPL>
+__global__ void moe_route_sigmoid_wave_kernel(
+    const float* __restrict__ logits, const float* __restrict__ correction_bias,
+    int32_t* __restrict__ expert_indices, float* __restrict__ expert_weights,
+    int num_experts, int k, MoeRouteWeights weighting) {
+  const int token = static_cast<int>(blockIdx.x);
+  const int lane = static_cast<int>(threadIdx.x);
+  const int ne = num_experts;
+  const float* row = logits + static_cast<int64_t>(token) * ne;
+
+  float prob[EPL], sel[EPL];
+  unsigned live = 0;
+#pragma unroll
+  for (int j = 0; j < EPL; j++) {
+    const int e = lane + 32 * j;
+    prob[j] = 0.0f;
+    sel[j] = -INFINITY;
+    if (e < ne) {
+      const float p = 1.0f / (1.0f + expf(-row[e]));
+      const float s = p + correction_bias[e];
+      prob[j] = p;
+      sel[j] = s == s ? s : -INFINITY;
+      live |= 1u << j;
+    }
+  }
+
+  // k rounds of argmax with ties to the lower expert index. Each lane scans
+  // its experts in ascending index order; bi == ne marks "nothing left".
+  float my_w = 0.0f, sum = 0.0f;
+  int my_idx = 0;
+  for (int i = 0; i < k; i++) {
+    float bv = -INFINITY, bp = 0.0f;
+    int bi = ne;
+#pragma unroll
+    for (int j = 0; j < EPL; j++) {
+      if ((live >> j & 1u) && (bi == ne || sel[j] > bv)) {
+        bv = sel[j];
+        bp = prob[j];
+        bi = lane + 32 * j;
+      }
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+      const float ov = __shfl_xor(bv, off);
+      const float op = __shfl_xor(bp, off);
+      const int oi = __shfl_xor(bi, off);
+      if (oi < ne &&
+          (bi >= ne || ov > bv || (ov == bv && oi < bi))) {
+        bv = ov;
+        bp = op;
+        bi = oi;
+      }
+    }
+#pragma unroll
+    for (int j = 0; j < EPL; j++)
+      if (bi == lane + 32 * j) live &= ~(1u << j);
+    sum += bp;
+    if (lane == i) {
+      my_w = bp;
+      my_idx = bi;
+    }
+  }
+
+  if (lane < k) {
+    const int64_t slot = static_cast<int64_t>(token) * k + lane;
+    float w = my_w;
+    if (weighting.floor > 0.0f)
+      w /= weighting.additive_floor ? sum + weighting.floor
+                                    : fmaxf(sum, weighting.floor);
+    expert_indices[slot] = my_idx;
+    expert_weights[slot] = w * weighting.scale;
   }
 }
 
@@ -960,16 +1037,19 @@ extern "C" int hip_moe_route(void* stream, const float* logits,
                              int64_t row_count, int64_t expert_count,
                              int64_t selected_count, int gate,
                              float denominator_floor, int delayed_softmax,
-                             float scale, int additive_floor) {
+                             float scale, int additive_floor,
+                             const float* bias) {
   const bool softmax = gate == HIP_MOE_ROUTE_GATE_SOFTMAX;
+  const bool sigmoid = gate == HIP_MOE_ROUTE_GATE_SIGMOID;
   if (row_count < 0 || row_count > INT32_MAX || expert_count <= 0 ||
       expert_count > HIP_MOE_ROUTE_MAX_EXPERTS || selected_count <= 0 ||
       selected_count > HIP_MOE_ROUTE_MAX_SELECTED ||
       selected_count > expert_count ||
-      (!softmax && gate != HIP_MOE_ROUTE_GATE_NONE) ||
+      (!softmax && !sigmoid && gate != HIP_MOE_ROUTE_GATE_NONE) ||
+      sigmoid != (bias != nullptr) ||
       !std::isfinite(denominator_floor) || denominator_floor < 0.0f ||
       !std::isfinite(scale) ||
-      (delayed_softmax && (softmax || denominator_floor > 0.0f))) {
+      (delayed_softmax && (softmax || sigmoid || denominator_floor > 0.0f))) {
     fprintf(stderr, "[custom_kernels] hip_moe_route: invalid dimensions, "
                     "gate, floor or scale\n");
     return static_cast<int>(hipErrorInvalidValue);
@@ -989,7 +1069,11 @@ extern "C" int hip_moe_route(void* stream, const float* logits,
   // The fewest experts a lane that hold every expert.
   const auto launch = [&](auto epl) {
     constexpr int kEpl = decltype(epl)::value;
-    if (softmax)
+    if (sigmoid)
+      hipLaunchKernelGGL(HIP_KERNEL_NAME(moe_route_sigmoid_wave_kernel<kEpl>),
+                         grid, block, 0, s, logits, bias, expert_ids, weights,
+                         ne, ik, weighting);
+    else if (softmax)
       hipLaunchKernelGGL(HIP_KERNEL_NAME(moe_route_wave_kernel<kEpl, true>),
                          grid, block, 0, s, logits, expert_ids, weights, ne,
                          ik, weighting);
@@ -1004,8 +1088,10 @@ extern "C" int hip_moe_route(void* stream, const float* logits,
     launch(std::integral_constant<int, 2>{});
   else if (expert_count <= 128)
     launch(std::integral_constant<int, 4>{});
-  else
+  else if (expert_count <= 256)
     launch(std::integral_constant<int, 8>{});
+  else
+    launch(std::integral_constant<int, 16>{});
   const hipError_t err = hipGetLastError();
   if (err != hipSuccess)
     fprintf(stderr, "[custom_kernels] hip_moe_route failed: %s\n",
