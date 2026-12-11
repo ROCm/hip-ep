@@ -531,6 +531,11 @@ def ForwardConcatSlotsPass : Pass<"hip-forward-concat-slots", "mlir::func::FuncO
     rows) is left on `memref.copy`: a dense store from the slot pointer would
     write the wrong addresses. So is a slot whose byte offset is not a
     multiple of 16: rocMLIR kernels declare their pointers 16-byte aligned.
+
+    A two-input dense FP16 BSHD `hip.concat` on S followed immediately by
+    allocation and transposition to BHSD can instead copy each input to
+    its disjoint strided S interval in the final allocation. This requires
+    a private concat temporary and 16-byte-aligned buffers and row widths.
   }];
   let dependentDialects = [
     "mlir::arith::ArithDialect",
