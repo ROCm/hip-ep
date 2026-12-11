@@ -29,12 +29,25 @@ func.func @main_graph(%ctx: !hip.context, %q: tensor<1x4x16xf16>,
 // Decode is not the flash prefill path, so f16 query sequence 1 still splits
 // and each matmul is outlined around the softmax. hip-fuse-rocmlir-anchor
 // only outlines func.func @main_graph, so this case uses that name.
+// The f16 scores are cast to f32 directly after the first matmul, with no f16
+// op in between, and the scale and the softmax run in f32. Inside a merged
+// rock.attention that cast meets rocMLIR's narrowing of the f32 accumulator
+// to the matmul's f16 result, and its fast-math pass folds the pair, so the
+// scores reach the softmax in f32. An f16 op before the cast would keep the
+// narrowing, and a large dot product would overflow to infinity.
 // CHECK-LABEL: func.func @main_graph({{.*}}tensor<1x1x16xf16>, {{.*}}tensor<1x4x16xf16>
 // DECOMPOSE-NOT: hip.multi_head_attention
-// DECOMPOSE: hip.matmul
-// DECOMPOSE: hip.mul
-// DECOMPOSE: hip.miopen.softmax
-// DECOMPOSE: hip.matmul
+// DECOMPOSE: %[[QK:.+]] = hip.matmul({{.*}}) ins({{.*}}) outs({{.*}}) : tensor<1x2x1x4xf16>
+// DECOMPOSE-NEXT: %[[WE:.+]] = tensor.empty() : tensor<1x2x1x4xf32>
+// DECOMPOSE-NEXT: %[[W:.+]] = hip.cast({{.*}}) ins(%[[QK]] : tensor<1x2x1x4xf16>) outs(%[[WE]] : tensor<1x2x1x4xf32>) {to = 1 : i64}
+// DECOMPOSE-NEXT: %[[SC:.+]] = hip.constant {value = dense<5.000000e-01> : tensor<f32>}
+// DECOMPOSE-NEXT: tensor.empty() : tensor<1x2x1x4xf32>
+// DECOMPOSE-NEXT: %[[M:.+]] = hip.mul({{.*}}) ins(%[[W]], %[[SC]] : tensor<1x2x1x4xf32>, tensor<f32>)
+// DECOMPOSE-NEXT: tensor.empty() : tensor<1x2x1x4xf32>
+// DECOMPOSE-NEXT: %[[P:.+]] = hip.miopen.softmax({{.*}}) ins(%[[M]] : tensor<1x2x1x4xf32>)
+// DECOMPOSE-NEXT: tensor.empty() : tensor<1x2x1x4xf16>
+// DECOMPOSE-NEXT: %[[PH:.+]] = hip.cast({{.*}}) ins(%[[P]] : tensor<1x2x1x4xf32>) {{.*}} {to = 10 : i64}
+// DECOMPOSE: hip.matmul({{.*}}) ins(%[[PH]], {{.*}}) outs({{.*}}) : tensor<1x2x1x8xf16>
 // FUSE: hip.rocmlir
 // FUSE: hip.miopen.softmax
 // FUSE: hip.rocmlir
@@ -58,7 +71,7 @@ func.func @main_graph(%ctx: !hip.context, %q: tensor<1x1x16xf16>,
 // CHECK-LABEL: func.func @main_graph({{.*}}tensor<1x6x16xf16>
 // DECOMPOSE-NOT: hip.multi_head_attention
 // DECOMPOSE: tensor<1x2x1x6xf16>
-// DECOMPOSE: hip.miopen.softmax
+// DECOMPOSE: hip.miopen.softmax{{.*}}tensor<1x2x1x6xf32>
 func.func @main_graph(%ctx: !hip.context, %q: tensor<1x1x16xf16>,
                       %k: tensor<1x6x16xf16>, %v: tensor<1x6x16xf16>)
     -> tensor<1x1x16xf16> {
@@ -72,10 +85,10 @@ func.func @main_graph(%ctx: !hip.context, %q: tensor<1x1x16xf16>,
 
 // -----
 
-// A scale of 0 means 1/sqrt(head_dim). Head dim 16 gives 0.25, exact in f16.
-// Query sequence 1 so the f16 prefill gate does not keep the op.
+// A scale of 0 means 1/sqrt(head_dim). Head dim 16 gives 0.25, an f32
+// constant. Query sequence 1 so the f16 prefill gate does not keep the op.
 // CHECK-LABEL: func.func @main_graph({{.*}}tensor<1x1x16xf16>, {{.*}}tensor<1x1x16xf16>, {{.*}}tensor<1x1x16xf16>)
-// DECOMPOSE: dense<2.500000e-01>
+// DECOMPOSE: dense<2.500000e-01> : tensor<f32>
 // DECOMPOSE: hip.miopen.softmax
 func.func @main_graph(%ctx: !hip.context, %q: tensor<1x1x16xf16>,
                       %k: tensor<1x1x16xf16>, %v: tensor<1x1x16xf16>)
@@ -141,6 +154,7 @@ func.func @main_graph(%ctx: !hip.context, %q: tensor<1x2x272xf16>,
 // CHECK-LABEL: func.func @outlined_decode
 // CHECK: hip.multi_head_attention
 // CHECK-NOT: hip.matmul
+// CHECK: return
 func.func @outlined_decode(%ctx: !hip.context, %q: tensor<1x1x16xf16>,
                            %k: tensor<1x4x16xf16>, %v: tensor<1x4x16xf16>)
     -> tensor<1x1x16xf16> {
@@ -159,6 +173,7 @@ func.func @outlined_decode(%ctx: !hip.context, %q: tensor<1x1x16xf16>,
 // CHECK-LABEL: func.func @main_graph({{.*}}tensor<1x7x16xf16>
 // CHECK: hip.multi_head_attention
 // CHECK-NOT: hip.matmul
+// CHECK: return
 func.func @main_graph(%ctx: !hip.context, %q: tensor<1x1x16xf16>,
                       %k: tensor<1x7x16xf16>, %v: tensor<1x7x16xf16>)
     -> tensor<1x1x16xf16> {
@@ -174,11 +189,12 @@ func.func @main_graph(%ctx: !hip.context, %q: tensor<1x1x16xf16>,
 
 // -----
 
-// A scale that rounds to zero in f16 would zero every score, where the runtime
-// kernel scales in fp32. Named main_graph so only the scale keeps the op.
+// f16 scores are scaled in f32, like the runtime kernel does, so no scale
+// is rounded to f16. A scale that would round to zero in f16 splits and keeps
+// its f32 value.
 // CHECK-LABEL: func.func @main_graph({{.*}}tensor<1x3x16xf16>
-// CHECK: hip.multi_head_attention
-// CHECK-NOT: hip.matmul
+// DECOMPOSE-NOT: hip.multi_head_attention
+// DECOMPOSE: dense<9.99999993E-9> : tensor<f32>
 func.func @main_graph(%ctx: !hip.context, %q: tensor<1x1x16xf16>,
                       %k: tensor<1x3x16xf16>, %v: tensor<1x3x16xf16>)
     -> tensor<1x1x16xf16> {
@@ -192,11 +208,11 @@ func.func @main_graph(%ctx: !hip.context, %q: tensor<1x1x16xf16>,
 
 // -----
 
-// The default scale for head dim 128, 1/sqrt(128), is not exact in f16, so
-// the op keeps the runtime kernel, which scales in fp32.
+// The default scale for head dim 128, 1/sqrt(128), is not exact in f16; it
+// splits with the f32 value.
 // CHECK-LABEL: func.func @main_graph({{.*}}tensor<1x1x128xf16>
-// CHECK: hip.multi_head_attention
-// CHECK-NOT: hip.matmul
+// DECOMPOSE-NOT: hip.multi_head_attention
+// DECOMPOSE: dense<0.0883883461> : tensor<f32>
 func.func @main_graph(%ctx: !hip.context, %q: tensor<1x1x128xf16>,
                       %k: tensor<1x8x128xf16>, %v: tensor<1x8x128xf16>)
     -> tensor<1x1x128xf16> {
@@ -210,11 +226,11 @@ func.func @main_graph(%ctx: !hip.context, %q: tensor<1x1x128xf16>,
 
 // -----
 
-// A normal scale that f16 rounds (0.12506103515625 = 2^-3 * (1 + 2^-11)
-// becomes 0.125) keeps the runtime kernel too.
+// A normal scale that f16 would round (0.12506103515625 = 2^-3 * (1 + 2^-11)
+// becomes 0.125 in f16) keeps its f32 value.
 // CHECK-LABEL: func.func @main_graph({{.*}}tensor<1x9x16xf16>
-// CHECK: hip.multi_head_attention
-// CHECK-NOT: hip.matmul
+// DECOMPOSE-NOT: hip.multi_head_attention
+// DECOMPOSE: dense<0.125061035> : tensor<f32>
 func.func @main_graph(%ctx: !hip.context, %q: tensor<1x1x16xf16>,
                       %k: tensor<1x9x16xf16>, %v: tensor<1x9x16xf16>)
     -> tensor<1x1x16xf16> {
@@ -246,10 +262,10 @@ func.func @f32_subnormal_scale(%ctx: !hip.context, %q: tensor<1x4x16xf32>,
 
 // -----
 
-// A scale above the f16 maximum (65504) rounds to infinity.
+// A scale above the f16 maximum (65504) stays finite in f32.
 // CHECK-LABEL: func.func @main_graph({{.*}}tensor<1x5x16xf16>
-// CHECK: hip.multi_head_attention
-// CHECK-NOT: hip.matmul
+// DECOMPOSE-NOT: hip.multi_head_attention
+// DECOMPOSE: dense<1.000000e+05> : tensor<f32>
 func.func @main_graph(%ctx: !hip.context, %q: tensor<1x1x16xf16>,
                       %k: tensor<1x5x16xf16>, %v: tensor<1x5x16xf16>)
     -> tensor<1x1x16xf16> {
@@ -267,6 +283,7 @@ func.func @main_graph(%ctx: !hip.context, %q: tensor<1x1x16xf16>,
 // CHECK-LABEL: func.func @f64
 // CHECK: hip.multi_head_attention
 // CHECK-NOT: hip.matmul
+// CHECK: return
 func.func @f64(%ctx: !hip.context, %q: tensor<1x4x16xf64>,
                %k: tensor<1x4x16xf64>, %v: tensor<1x4x16xf64>)
     -> tensor<1x4x16xf64> {

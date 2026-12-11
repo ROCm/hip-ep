@@ -109,12 +109,23 @@ func.func @main_graph(%ctx: !hip.context, %q: tensor<1x4x16xf16>,
 
 // -----
 
-// Head dim 72 (the Qwen vision encoder) with the default scale: 1/sqrt(72) is
-// not exact in f16, so the op stays on the runtime kernel whatever the score
-// count. A prefill threshold alone cannot split it.
+// Head dim 72 (the Qwen vision encoder) with the default scale. 1/sqrt(72) is
+// not exact in f16, but an f16 split scales the scores in f32, so the scale
+// does not gate the split: the threshold decides, as for any other scale.
+// 16 scores split it, 17 does not.
 // CHECK-LABEL: func.func @main_graph({{.*}}tensor<1x4x144xf16>
-// CHECK: hip.multi_head_attention
-// CHECK-NOT: hip.matmul
+// DEFAULT: hip.multi_head_attention
+// DEFAULT-NOT: hip.matmul
+// MIN16-NOT: hip.multi_head_attention
+// MIN16: hip.matmul
+// MIN16: hip.miopen.softmax
+// MIN16: hip.matmul
+// MIN17: hip.multi_head_attention
+// MIN17-NOT: hip.matmul
+// HUGE: hip.multi_head_attention
+// HUGE-NOT: hip.matmul
+// NOF16: hip.multi_head_attention
+// NOF16-NOT: hip.matmul
 func.func @main_graph(%ctx: !hip.context, %q: tensor<1x4x144xf16>,
                       %k: tensor<1x4x144xf16>, %v: tensor<1x4x144xf16>)
     -> tensor<1x4x144xf16> {
@@ -128,8 +139,8 @@ func.func @main_graph(%ctx: !hip.context, %q: tensor<1x4x144xf16>,
 
 // -----
 
-// The same head dim 72 with an explicit scale that f16 holds exactly (0.125)
-// is eligible, so the threshold decides: 16 scores split it, 17 does not.
+// The same head dim 72 with an explicit scale (0.125) behaves the same way:
+// 16 scores split it, 17 does not.
 // CHECK-LABEL: func.func @main_graph({{.*}}tensor<1x4x144xf16>
 // DEFAULT: hip.multi_head_attention
 // DEFAULT-NOT: hip.matmul

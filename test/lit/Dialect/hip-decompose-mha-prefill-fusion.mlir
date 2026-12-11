@@ -23,10 +23,17 @@
 // softmax become one kernel and one dispatch. With it off, the softmax stays
 // on the host between two kernels, which is why the EP then keeps f16 on the
 // runtime kernel.
-// The merged kernel holds the softmax between its two matmuls.
+// The merged kernel holds the softmax between its two matmuls. The first
+// matmul's only reader is the cast to f32, and the scale and the softmax run
+// in f32: rocMLIR then folds its own narrowing of the accumulator against that
+// cast, so the scores never pass through f16.
 // MERGED: func.func @mlir_{{.*}}softmax{{.*}}attributes {rock.kernel}
-// MERGED: hip.matmul
-// MERGED: hip.miopen.softmax
+// MERGED: %[[QK:.+]] = hip.matmul({{.*}}) ins({{.*}}) outs({{.*}}) : tensor<1x2x4x4xf16>
+// MERGED-NOT: hip.mul
+// MERGED: hip.cast({{.*}}) ins(%[[QK]] : tensor<1x2x4x4xf16>) {{.*}} {to = 1 : i64} : tensor<1x2x4x4xf32>
+// MERGED: hip.mul({{.*}}tensor<1x2x4x4xf32>, tensor<f32>)
+// MERGED: hip.miopen.softmax({{.*}}tensor<1x2x4x4xf32>
+// MERGED: hip.cast({{.*}}tensor<1x2x4x4xf32>) {{.*}} {to = 10 : i64} : tensor<1x2x4x4xf16>
 // MERGED: hip.matmul
 // CHECK-LABEL: func.func @main_graph
 // MERGED-NOT: hip.multi_head_attention
