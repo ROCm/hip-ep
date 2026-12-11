@@ -54,6 +54,21 @@ std::pair<Value, Value> getRowsAndBatch(MemRefType type, Value descriptor,
   return {rows, batch};
 }
 
+/// An optional operand's data pointer, or null.
+Value optionalPointer(Value operand, Value converted,
+                      ConversionPatternRewriter &rewriter, Location loc) {
+  if (operand)
+    return extractContiguousMemRefPtr(converted, rewriter, loc);
+  return LLVM::ZeroOp::create(rewriter, loc,
+                              LLVM::LLVMPointerType::get(rewriter.getContext()))
+      .getResult();
+}
+
+Value f32Constant(FloatAttr value, ConversionPatternRewriter &rewriter,
+                  Location loc) {
+  return LLVM::ConstantOp::create(rewriter, loc, rewriter.getF32Type(), value);
+}
+
 /// Calls `name`, which takes the runtime state, `pointers` operands' data and
 /// then `scalars`; a failure leaves the graph when the module asks for it.
 LogicalResult callWrapper(Operation *op, StringRef name, Value ctx,
@@ -124,6 +139,13 @@ struct SkipRmsNormQ8_1OpLowering
     scalars.push_back(createI64(rewriter, loc, op.getK()));
     scalars.push_back(LLVM::ConstantOp::create(
         rewriter, loc, rewriter.getF32Type(), op.getEpsilonAttr()));
+    const bool normalized = op.getOutputs().size() == 3;
+    scalars.push_back(optionalPointer(
+        normalized ? op.getOutputs()[2] : Value(),
+        normalized ? adaptor.getOutputs()[2] : Value(), rewriter, loc));
+    scalars.push_back(optionalPointer(op.getSkipGamma(), adaptor.getSkipGamma(),
+                                      rewriter, loc));
+    scalars.push_back(f32Constant(op.getSkipEpsilonAttr(), rewriter, loc));
     return callWrapper(op, kWrapSkipRmsNormQ8_1, adaptor.getCtx(),
                        {adaptor.getInput(), adaptor.getSkip(),
                         adaptor.getGamma(), adaptor.getOutputs()[0],
