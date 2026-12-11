@@ -1622,6 +1622,17 @@ static LogicalResult inferUnrankedOnnxResults(Operation *op,
     return pushSingle(inferMatMulResult(op));
   if (name == "onnx.Gather")
     return pushSingle(inferGatherResult(op));
+  if (name == "onnx.GatherElements") {
+    if (op->getNumOperands() != 2 || op->getNumResults() != 1)
+      return failure();
+    auto indices = dyn_cast<RankedTensorType>(op->getOperand(1).getType());
+    auto data = dyn_cast<RankedTensorType>(op->getOperand(0).getType());
+    if (!indices || (data && data.getRank() != indices.getRank()))
+      return failure();
+    // GatherElements takes its extent from indices, not from data.
+    return pushSingle(
+        copyInputShape(op->getOperand(1), op->getResult(0).getType()));
+  }
   if (isReduction(name))
     return pushSingle(inferReduceResult(op));
   if (broadcastsShape(name))
