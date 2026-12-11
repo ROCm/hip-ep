@@ -101,5 +101,15 @@ So the AOT path is near hiprtc, but both are ~1.5x from what this GPU can do for
 5. **Accuracy budget:** more convs on Winograd raise accumulated error in deep chains; gate each table version on
    per-model rel_l2.
 
+## Relation to AMD-SPE/hip-ep-2 and requests
+
+- Built on #91 (AOT kernels, odd-C gate), #93/#94 (table mechanism, warp-coordinate gate) and #45 (fp32 epilogue).
+- The fusion branch implements the same epilogue as #99, independently; it adopts #99's LeakyRelu slope > 1 fix
+  and its integer-data bit-exact test.
+- #93's table verdicts were measured on a base with NHWC/KYXC; on main (no channels-last pass) the losses came
+  from kernel quality and config choice instead, so verdicts need re-measuring per base.
+- Request: #91's step-A microbench data (110 shapes x configs) would let us cross-check our per-shape sweep.
+- To avoid duplicate work, the directions above are open for whoever picks them up first.
+
 Not worth pursuing (measured or analysed): SK=2 instances, 43101 in the default set, F(4x4,3x3) in fp16,
 an analytic cost model instead of tuning, padding C/K in the filter store.
