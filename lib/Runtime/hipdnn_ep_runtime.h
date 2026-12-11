@@ -2268,6 +2268,17 @@ int wrap_gated_delta_net_ggml_cache(
     int64_t num_heads_v, int64_t head_size, int64_t snapshots,
     int64_t first_element, int64_t slot_stride, int64_t cache_elements);
 
+// GGML's gated delta rule of one sequence over packed convolution rows
+// (hip_custom_kernels.h, hip_gated_delta_net_ggml_packed); conv_state and
+// new_state may be one buffer.
+int wrap_gated_delta_net_ggml_packed(RuntimeState *state, const float *qkv,
+                                     const float *alpha, const float *beta,
+                                     const float *dt_bias, const float *a,
+                                     const float *rule_state, float *output,
+                                     float *new_state, int64_t tokens,
+                                     int64_t heads_qk, int64_t heads_v,
+                                     int64_t head_size, float norm_epsilon);
+
 // query and output [B, S, H, D] f32; caches [B, C, G, D] f16; mask
 // [1|B, 1, S, C] f16. written_rows (nullable) holds written_row_count i64
 // cache rows.

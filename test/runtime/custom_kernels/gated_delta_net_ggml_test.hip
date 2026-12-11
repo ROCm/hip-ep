@@ -6,8 +6,9 @@
 //===- gated_delta_net_ggml_test.hip - GGML's gated delta rule on the GPU -===//
 //
 // hip_gated_delta_net_ggml against a double-precision host recurrence:
-// attention to a relative 1e-4, every snapshot slot the step writes to 1e-4
-// of the state's scale, and the slots it does not write left as they were -
+// attention to a relative 1e-4 (5e-3 for a prompt given the workspace, which
+// runs on the chunked kernels),
+// every snapshot slot the step writes to as much of the state's scale, and the slots it does not write left as they were -
 // the slots after the attention, or a cache's, apart and offset, whose other
 // elements are left as they were too.
 //
@@ -94,7 +95,15 @@ void reference(const Case &c, const std::vector<float> &q,
     }
 }
 
-bool runCase(const Case &c, std::mt19937 &random) {
+/// A prompt's chunk preparation workspace when `prepared` and it takes one.
+struct Workspace {
+  explicit Workspace(size_t bytes) : buffer(bytes ? bytes : 1), bytes(bytes) {}
+  void *get() const { return bytes ? buffer.get() : nullptr; }
+  DeviceBuffer buffer;
+  size_t bytes;
+};
+
+bool runCase(const Case &c, std::mt19937 &random, bool prepared) {
   const int64_t D = c.width, Hk = c.keyHeads, Hv = c.valueHeads;
   const int64_t T = c.tokens, B = c.batch;
   std::normal_distribution<float> normal(0.0f, 1.0f);
@@ -155,6 +164,8 @@ bool runCase(const Case &c, std::mt19937 &random) {
                  c.name);
     return false;
   }
+  const Workspace workspace(
+      prepared ? hip_gated_delta_net_ggml_workspace_bytes(B, T, Hv, D) : 0);
   const int status = hip_gated_delta_net_ggml(
       nullptr, static_cast<const float *>(dq.get()),
       static_cast<const float *>(dk.get()),
@@ -163,7 +174,8 @@ bool runCase(const Case &c, std::mt19937 &random) {
       static_cast<const float *>(db.get()),
       static_cast<const float *>(ds.get()), static_cast<float *>(dout.get()),
       c.cached ? static_cast<float *>(dcache.get()) + c.firstElement : nullptr,
-      c.cached ? slotStride : 0, B, T, Hk, Hv, D, c.snapshots);
+      c.cached ? slotStride : 0, B, T, Hk, Hv, D, c.snapshots,
+      workspace.get());
   if (status != 0 ||
       !checkHip(hipDeviceSynchronize(), "hipDeviceSynchronize", kTestName) ||
       !checkHip(hipMemcpy(out.data(), dout.get(), outElements * 4,
@@ -203,11 +215,134 @@ bool runCase(const Case &c, std::mt19937 &random) {
       untouched += !slotElement && cache[i] != kUnwritten;
     }
   }
-  const bool passed = outError < 1e-4 && stateError < 1e-4 && untouched == 0;
-  std::printf("  %s %s: attention %.2e, states %.2e, slots written past the "
-              "step %zu\n",
-              passed ? "ok  " : "FAIL", c.name, outError, stateError,
-              untouched);
+  // A prompt given the workspace whose only snapshot is its last state runs
+  // chunked, its q and k entering the matrix cores' products in fp16: about
+  // 2^-11 of each, a few of which the decaying state holds at a time.
+  const bool chunked = prepared && T >= 16 && D == 128 && c.snapshots == 1;
+  const double tolerance = chunked ? 5e-3 : 1e-4;
+  const bool passed =
+      outError < tolerance && stateError < tolerance && untouched == 0;
+  std::printf("  %s %s%s: attention %.2e, states %.2e, slots written past "
+              "the step %zu\n",
+              passed ? "ok  " : "FAIL", c.name, prepared ? ", prepared" : "",
+              outError, stateError, untouched);
+  return passed;
+}
+
+/// hip_gated_delta_net_ggml_packed (one sequence): q, k and v heads of each
+/// token's packed row, q and k L2-normalized with D times `epsilon`, the
+/// gate exp(a softplus(alpha + dt_bias)) and beta sigmoid(beta) - against the
+/// reference of the same values in GGML's form: the attention and the state
+/// after the last token.
+bool runPacked(const char *name, int64_t tokens, int64_t keyHeads,
+               int64_t valueHeads, int64_t width, std::mt19937 &random,
+               bool prepared) {
+  const int64_t D = width, Hk = keyHeads, Hv = valueHeads, T = tokens;
+  const int64_t rowWidth = (2 * Hk + Hv) * D;
+  const float epsilon = 1e-6f;
+  std::normal_distribution<float> normal(0.0f, 1.0f);
+  std::uniform_real_distribution<float> unit(0.0f, 1.0f);
+  std::vector<float> packed(static_cast<size_t>(T * rowWidth));
+  for (float &x : packed)
+    x = normal(random);
+  std::vector<float> alpha(static_cast<size_t>(T * Hv)), beta(alpha.size());
+  std::vector<float> dtBias(static_cast<size_t>(Hv)), a(dtBias.size());
+  for (float &x : alpha)
+    x = normal(random);
+  for (float &x : beta)
+    x = normal(random);
+  for (float &x : dtBias)
+    x = 0.5f * normal(random);
+  for (float &x : a)
+    x = -unit(random); // a negative coefficient: a decay
+  std::vector<float> state(static_cast<size_t>(Hv * D * D));
+  for (float &x : state)
+    x = 0.1f * normal(random);
+
+  // The same values in GGML's form.
+  std::vector<float> q(static_cast<size_t>(T * Hk * D)), k(q.size());
+  std::vector<float> v(static_cast<size_t>(T * Hv * D));
+  std::vector<float> g(alpha.size()), b(alpha.size());
+  for (int64_t t = 0; t < T; ++t) {
+    const float *row = &packed[t * rowWidth];
+    for (int64_t h = 0; h < Hk; ++h)
+      for (int part = 0; part < 2; ++part) {
+        const float *x = row + (part * Hk + h) * D;
+        double sum = 0.0;
+        for (int64_t i = 0; i < D; ++i)
+          sum += static_cast<double>(x[i]) * x[i];
+        const double inverse = 1.0 / std::sqrt(sum + D * epsilon);
+        float *to = &(part ? k : q)[(t * Hk + h) * D];
+        for (int64_t i = 0; i < D; ++i)
+          to[i] = static_cast<float>(x[i] * inverse);
+      }
+    for (int64_t i = 0; i < Hv * D; ++i)
+      v[t * Hv * D + i] = row[2 * Hk * D + i];
+    for (int64_t h = 0; h < Hv; ++h) {
+      const double x = alpha[t * Hv + h] + dtBias[h];
+      const double softplus = x > 20.0 ? x : std::log1p(std::exp(x));
+      g[t * Hv + h] = static_cast<float>(a[h] * softplus);
+      b[t * Hv + h] =
+          static_cast<float>(1.0 / (1.0 + std::exp(-beta[t * Hv + h])));
+    }
+  }
+  const Case c{name, 1, T, Hk, Hv, D, 1};
+  std::vector<double> expectedOut, expectedSlots;
+  std::vector<bool> written;
+  reference(c, q, k, v, g, b, state, expectedOut, expectedSlots, written);
+
+  DeviceBuffer dPacked(packed.size() * 4), dAlpha(alpha.size() * 4),
+      dBeta(beta.size() * 4), dBias(dtBias.size() * 4), dA(a.size() * 4),
+      dState(state.size() * 4), dOut(expectedOut.size() * 4),
+      dFinal(state.size() * 4);
+  const auto upload = [](DeviceBuffer &to, const std::vector<float> &from) {
+    return hipMemcpy(to.get(), from.data(), from.size() * 4,
+                     hipMemcpyHostToDevice) == hipSuccess;
+  };
+  if (!upload(dPacked, packed) || !upload(dAlpha, alpha) ||
+      !upload(dBeta, beta) || !upload(dBias, dtBias) || !upload(dA, a) ||
+      !upload(dState, state)) {
+    std::fprintf(stderr, "%s: %s: cannot set up the buffers\n", kTestName,
+                 name);
+    return false;
+  }
+  const Workspace workspace(
+      prepared ? hip_gated_delta_net_ggml_workspace_bytes(1, T, Hv, D) : 0);
+  const int status = hip_gated_delta_net_ggml_packed(
+      nullptr, static_cast<const float *>(dPacked.get()),
+      static_cast<const float *>(dAlpha.get()),
+      static_cast<const float *>(dBeta.get()),
+      static_cast<const float *>(dBias.get()),
+      static_cast<const float *>(dA.get()),
+      static_cast<const float *>(dState.get()),
+      static_cast<float *>(dOut.get()), static_cast<float *>(dFinal.get()), T,
+      Hk, Hv, D, epsilon, workspace.get());
+  std::vector<float> out(expectedOut.size()), final(state.size());
+  if (status != 0 ||
+      !checkHip(hipDeviceSynchronize(), "hipDeviceSynchronize", kTestName) ||
+      !checkHip(hipMemcpy(out.data(), dOut.get(), out.size() * 4,
+                          hipMemcpyDeviceToHost),
+                "hipMemcpy", kTestName) ||
+      !checkHip(hipMemcpy(final.data(), dFinal.get(), final.size() * 4,
+                          hipMemcpyDeviceToHost),
+                "hipMemcpy", kTestName)) {
+    std::fprintf(stderr, "%s: %s: the kernel failed (%d)\n", kTestName, name,
+                 status);
+    return false;
+  }
+  double outError = 0.0, stateError = 0.0;
+  for (size_t i = 0; i < out.size(); ++i)
+    outError = std::max(outError, std::abs(out[i] - expectedOut[i]) /
+                                      (std::abs(expectedOut[i]) + 1e-2));
+  for (size_t i = 0; i < final.size(); ++i)
+    stateError = std::max(stateError, std::abs(final[i] - expectedSlots[i]) /
+                                          (std::abs(expectedSlots[i]) + 1e-1));
+  // As runCase: a prompt given the workspace runs chunked.
+  const double tolerance = prepared && T >= 16 && D == 128 ? 5e-3 : 1e-4;
+  const bool passed = outError < tolerance && stateError < tolerance;
+  std::printf("  %s packed %s%s: attention %.2e, state %.2e\n",
+              passed ? "ok  " : "FAIL", name, prepared ? ", prepared" : "",
+              outError, stateError);
   return passed;
 }
 
@@ -216,7 +351,7 @@ bool refuses(const char *what, int64_t batch, int64_t tokens, int64_t keyHeads,
   float dummy = 0.0f;
   const int status = hip_gated_delta_net_ggml(
       nullptr, &dummy, &dummy, &dummy, &dummy, &dummy, &dummy, &dummy, nullptr,
-      0, batch, tokens, keyHeads, valueHeads, width, snapshots);
+      0, batch, tokens, keyHeads, valueHeads, width, snapshots, nullptr);
   std::printf("  %s refuses %s\n", status != 0 ? "ok  " : "FAIL", what);
   return status != 0;
 }
@@ -242,6 +377,10 @@ int main() {
       {"six tokens, four snapshots", 1, 6, 2, 4, 128, 4},
       {"two sequences", 2, 5, 2, 4, 128, 2},
       {"prompt of 40", 1, 40, 4, 4, 128, 1},
+      // Prompts run chunked: a last partial chunk, two sequences, value heads
+      // reading key heads h mod their count, a cache's slot.
+      {"prompt of 77, two sequences", 2, 77, 2, 6, 128, 1},
+      {"prompt of 64 into a cache", 1, 64, 2, 4, 128, 1, true, 1024, 256},
       {"width 32", 1, 4, 1, 2, 32, 2},
       {"width 64", 2, 3, 2, 2, 64, 3},
       {"width 256", 1, 3, 1, 1, 256, 2},
@@ -253,8 +392,26 @@ int main() {
   };
   bool passed = true;
   std::printf("%s:\n", kTestName);
-  for (const Case &c : cases)
-    passed = runCase(c, random) && passed;
+  // Each case without the workspace (token by token), then with it where it
+  // takes one (a prompt: the chunked kernels).
+  for (const bool prepared : {false, true})
+    for (const Case &c : cases)
+      if (!prepared || hip_gated_delta_net_ggml_workspace_bytes(
+                           c.batch, c.tokens, c.valueHeads, c.width) != 0)
+        passed = runCase(c, random, prepared) && passed;
+  // The packed form (Qwen3.8's): a decode step, a few tokens, prompts.
+  for (const bool prepared : {false, true}) {
+    passed = runPacked("decode", 1, 2, 4, 128, random, prepared) && passed;
+    passed = runPacked("five tokens, width 64", 5, 2, 4, 64, random,
+                       prepared) &&
+             passed;
+    passed = runPacked("prompt of 50", 50, 2, 6, 128, random, prepared) &&
+             passed;
+    passed = runPacked("prompt of 96", 96, 4, 4, 128, random, prepared) &&
+             passed;
+    passed = runPacked("prompt of 512", 512, 2, 4, 128, random, prepared) &&
+             passed;
+  }
   passed = refuses("a width of 48", 1, 1, 1, 1, 48, 1) && passed;
   passed = refuses("value heads no multiple of key heads", 1, 1, 2, 3, 64, 1) &&
            passed;

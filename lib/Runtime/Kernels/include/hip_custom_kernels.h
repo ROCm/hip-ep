@@ -4345,6 +4345,14 @@ HIP_KERNEL_API int hip_gated_delta_net(
 //                 state_stride floats past it (a cache's rows); no snapshot
 //                 is then needed
 // D must be 32, 64, 128 or 256 and Hv a multiple of Hqk.
+//   workspace     (nullable) hip_gated_delta_net_ggml_workspace_bytes of
+//                 device memory (0: none needed): a prompt then runs the
+//                 chunked recurrence on the matrix cores, its chunks' state-
+//                 independent parts prepared there; without it, token by
+//                 token
+// hip_gated_delta_net_ggml_packed takes the same workspace.
+HIP_KERNEL_API size_t hip_gated_delta_net_ggml_workspace_bytes(
+    int64_t batch, int64_t seq_len, int64_t num_heads_v, int64_t head_size);
 HIP_KERNEL_API int hip_gated_delta_net_ggml(
     void* stream,
     const float* q,
@@ -4361,7 +4369,8 @@ HIP_KERNEL_API int hip_gated_delta_net_ggml(
     int64_t num_heads_qk,
     int64_t num_heads_v,
     int64_t head_size,
-    int64_t snapshots);
+    int64_t snapshots,
+    void* workspace);
 
 /* Exact int32 matmul. A is [batch, M, K]. b_batch_stride is 0 when every
  * batch reuses one [K, N] matrix and K*N when B is batch-contiguous.
@@ -4729,6 +4738,21 @@ HIP_KERNEL_API int hip_kquant_mul_mat_id_weighted_sum_q8_1(
     const int32_t *expert_ids, const float *route_weights, float *output,
     int64_t token_count, int64_t selected_experts, int64_t expert_count,
     int64_t N, int64_t K, int format_id, void *device_error_flag);
+
+/* GGML's gated delta rule of one sequence over packed rows qkv [T,
+ * (2 Hk + Hv) D] (q heads, k heads, v heads): q and k normalized by
+ * 1 / sqrt(sum(x^2) + norm_epsilon), value head h reading q/k head h mod Hk,
+ * the gate exp(a[h] softplus(alpha[t, h] + dt_bias[h])), beta
+ * sigmoid(beta[t, h]); attention rows [T, Hv D] into `out`, scaled by
+ * 1 / sqrt(D), the state [Hv, D, D] from initial_state to final_state (which
+ * may be the same buffer); `workspace` as hip_gated_delta_net_ggml's (batch
+ * 1). */
+HIP_KERNEL_API int hip_gated_delta_net_ggml_packed(
+    void *stream, const float *qkv, const float *alpha, const float *beta,
+    const float *dt_bias, const float *a, const float *initial_state,
+    float *out, float *final_state, int64_t seq_len, int64_t num_heads_qk,
+    int64_t num_heads_v, int64_t head_size, float norm_epsilon,
+    void *workspace);
 
 /* The F32 activation is quantized into `q8_1_scratch` on the way. */
 HIP_KERNEL_API int hip_kquant_matmul(

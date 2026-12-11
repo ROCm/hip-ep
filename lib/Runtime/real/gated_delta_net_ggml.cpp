@@ -15,6 +15,21 @@
 #include <cstdint>
 #include <cstdio>
 
+namespace {
+
+/// The session workspace a prompt's chunked recurrence prepares its chunks
+/// in, or null (the kernel then prepares nothing apart).
+void *chunkWorkspace(RuntimeState *state, int64_t batch, int64_t seq_len,
+                     int64_t num_heads_v, int64_t head_size) {
+  const size_t bytes = hip_gated_delta_net_ggml_workspace_bytes(
+      batch, seq_len, num_heads_v, head_size);
+  if (bytes == 0 || hipdnn_ep_state_ensure_workspace(state, bytes) != 0)
+    return nullptr;
+  return hipdnn_ep_state_get_workspace(state);
+}
+
+} // namespace
+
 int wrap_gated_delta_net_ggml(RuntimeState *state, const float *query,
                               const float *key, const float *value,
                               const float *gate, const float *beta,
@@ -42,7 +57,8 @@ int wrap_gated_delta_net_ggml(RuntimeState *state, const float *query,
   }
   return finish(hip_gated_delta_net_ggml(
       stream, query, key, value, gate, beta, initial_state, output, nullptr, 0,
-      batch, seq_len, num_heads_qk, num_heads_v, head_size, snapshots));
+      batch, seq_len, num_heads_qk, num_heads_v, head_size, snapshots,
+      chunkWorkspace(state, batch, seq_len, num_heads_v, head_size)));
 }
 
 int wrap_gated_delta_net_ggml_cache(
@@ -82,5 +98,38 @@ int wrap_gated_delta_net_ggml_cache(
   return finish(hip_gated_delta_net_ggml(
       stream, query, key, value, gate, beta, initial_state, output,
       cache_out + first_element, slot_stride, batch, seq_len, num_heads_qk,
-      num_heads_v, head_size, snapshots));
+      num_heads_v, head_size, snapshots,
+      chunkWorkspace(state, batch, seq_len, num_heads_v, head_size)));
+}
+
+int wrap_gated_delta_net_ggml_packed(RuntimeState *state, const float *qkv,
+                                     const float *alpha, const float *beta,
+                                     const float *dt_bias, const float *a,
+                                     const float *rule_state, float *output,
+                                     float *new_state, int64_t tokens,
+                                     int64_t heads_qk, int64_t heads_v,
+                                     int64_t head_size, float norm_epsilon) {
+  const auto finish = [&](int status) {
+    if (status != 0 && state)
+      hipdnn_ep_state_set_error_flag(state, status);
+    return status;
+  };
+  if (!state || tokens < 0 || heads_qk <= 0 || heads_v <= 0 || head_size <= 0) {
+    std::fprintf(stderr, "wrap_gated_delta_net_ggml_packed: invalid "
+                         "dimensions\n");
+    return finish(-1);
+  }
+  if (tokens == 0)
+    return 0;
+  void *stream = hipdnn_ep_state_get_stream(state);
+  if (!qkv || !alpha || !beta || !dt_bias || !a || !rule_state || !output ||
+      !new_state || !stream) {
+    std::fprintf(stderr,
+                 "wrap_gated_delta_net_ggml_packed: null tensor or stream\n");
+    return finish(-1);
+  }
+  return finish(hip_gated_delta_net_ggml_packed(
+      stream, qkv, alpha, beta, dt_bias, a, rule_state, output, new_state,
+      tokens, heads_qk, heads_v, head_size, norm_epsilon,
+      chunkWorkspace(state, 1, tokens, heads_v, head_size)));
 }

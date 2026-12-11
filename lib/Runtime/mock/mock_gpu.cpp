@@ -1042,6 +1042,21 @@ int wrap_kquant_swiglu_q8_1(RuntimeState *state,
   return 0;
 }
 
+int wrap_gated_delta_net_ggml_packed(RuntimeState *state, const float *qkv,
+                                     const float *alpha, const float *beta,
+                                     const float *dt_bias, const float *a,
+                                     const float *rule_state, float *output,
+                                     float *new_state, int64_t tokens,
+                                     int64_t heads_qk, int64_t heads_v,
+                                     int64_t head_size, float norm_epsilon) {
+  (void)heads_qk, (void)head_size, (void)norm_epsilon;
+  if (!state || !qkv || !alpha || !beta || !dt_bias || !a || !rule_state ||
+      !output || !new_state)
+    return -1;
+  MOCK_PRINT("[MOCK] wrap_gated_delta_net_ggml_packed(tokens=%lld, Hv=%lld)\n",
+             (long long)tokens, (long long)heads_v);
+  return 0;
+}
 int wrap_token_major_gqa(RuntimeState *state, const float *query,
                          const void *key_cache, const void *value_cache,
                          const void *mask, float *output, int64_t batch_count,

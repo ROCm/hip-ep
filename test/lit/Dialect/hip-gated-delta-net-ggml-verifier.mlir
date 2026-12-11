@@ -64,3 +64,54 @@ func.func @cache_type(%ctx: !hip.context, %q: memref<1x2x1x32xf32>,
     {snapshots = 2 : i64, first_element = 0 : i64, slot_stride = 1024 : i64}
   return
 }
+
+// -----
+
+func.func @packed_width(%ctx: !hip.context, %qkv: memref<1x1x4x128xf32>,
+                        %alpha: memref<1x1x4x2xf32>, %bias: memref<2xf32>,
+                        %state: memref<1x1x1x2048xf32>,
+                        %out: memref<1x1x4x64xf32>) {
+  // expected-error @+1 {{requires Hv a multiple of Hk and D 64 or 128}}
+  hip.gated_delta_net_ggml_packed(%ctx)
+    ins(%qkv, %alpha, %alpha, %bias, %bias, %state : memref<1x1x4x128xf32>,
+        memref<1x1x4x2xf32>, memref<1x1x4x2xf32>, memref<2xf32>,
+        memref<2xf32>, memref<1x1x1x2048xf32>)
+    outs(%out, %state : memref<1x1x4x64xf32>, memref<1x1x1x2048xf32>)
+    {heads_qk = 1 : i64, heads_v = 2 : i64, head_size = 32 : i64,
+     norm_epsilon = 1.0e-06 : f32}
+  return
+}
+
+// -----
+
+func.func @packed_rows(%ctx: !hip.context, %qkv: memref<1x1x4x192xf32>,
+                       %alpha: memref<1x1x4x2xf32>, %bias: memref<2xf32>,
+                       %state: memref<1x1x1x8192xf32>,
+                       %out: memref<1x1x4x128xf32>) {
+  // expected-error @+1 {{requires packed [1, 1, T, (2 Hk + Hv) D] rows}}
+  hip.gated_delta_net_ggml_packed(%ctx)
+    ins(%qkv, %alpha, %alpha, %bias, %bias, %state : memref<1x1x4x192xf32>,
+        memref<1x1x4x2xf32>, memref<1x1x4x2xf32>, memref<2xf32>,
+        memref<2xf32>, memref<1x1x1x8192xf32>)
+    outs(%out, %state : memref<1x1x4x128xf32>, memref<1x1x1x8192xf32>)
+    {heads_qk = 1 : i64, heads_v = 2 : i64, head_size = 64 : i64,
+     norm_epsilon = 1.0e-06 : f32}
+  return
+}
+
+// -----
+
+func.func @packed_state(%ctx: !hip.context, %qkv: memref<1x1x4x256xf32>,
+                        %alpha: memref<1x1x4x2xf32>, %bias: memref<2xf32>,
+                        %state: memref<1x1x1x4096xf32>,
+                        %out: memref<1x1x4x128xf32>) {
+  // expected-error @+1 {{requires a state of Hv * D * D values}}
+  hip.gated_delta_net_ggml_packed(%ctx)
+    ins(%qkv, %alpha, %alpha, %bias, %bias, %state : memref<1x1x4x256xf32>,
+        memref<1x1x4x2xf32>, memref<1x1x4x2xf32>, memref<2xf32>,
+        memref<2xf32>, memref<1x1x1x4096xf32>)
+    outs(%out, %state : memref<1x1x4x128xf32>, memref<1x1x1x4096xf32>)
+    {heads_qk = 1 : i64, heads_v = 2 : i64, head_size = 64 : i64,
+     norm_epsilon = 1.0e-06 : f32}
+  return
+}
