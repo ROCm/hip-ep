@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <climits>
 #include <cstdio>
@@ -157,6 +158,109 @@ struct Pool {
   }
 };
 
+// Threads copying missed segments out of the mapped views. A cold expert
+// segment copy is a page-in read, so the count is a disk queue depth; on a
+// PCIe 4 NVMe, 16 beat 8 on prefill misses and tied on decode.
+constexpr int kCopyThreads = 16;
+// Below this many misses the upload is not split into two halves.
+constexpr size_t kPipelineMinMisses = 4;
+
+struct CopyTask {
+  const uint8_t *src;
+  uint8_t *dst;
+  size_t len;
+};
+
+// Runs one batch of CopyTasks on a private thread pool; the calling thread
+// takes tasks too. Win32 thread pool rather than std::thread: this file is
+// JIT-linked bitcode and only resolves plain system imports.
+struct CopyPool {
+  const CopyTask *tasks = nullptr;
+  int64_t count = 0;
+  std::atomic<int64_t> next{0};
+#ifdef _WIN32
+  PTP_POOL pool = nullptr;
+  PTP_WORK work = nullptr;
+  TP_CALLBACK_ENVIRON env;
+#endif
+};
+
+void drainCopies(CopyPool *p) {
+  for (;;) {
+    const int64_t i = p->next.fetch_add(1, std::memory_order_relaxed);
+    if (i >= p->count) {
+      return;
+    }
+    std::memcpy(p->tasks[i].dst, p->tasks[i].src, p->tasks[i].len);
+  }
+}
+
+#ifdef _WIN32
+void CALLBACK copyWorker(PTP_CALLBACK_INSTANCE, PVOID ctx, PTP_WORK) {
+  drainCopies(static_cast<CopyPool *>(ctx));
+}
+#endif
+
+void startCopyPool(CopyPool &p) {
+#ifdef _WIN32
+  p.pool = CreateThreadpool(nullptr);
+  if (!p.pool) {
+    return;
+  }
+  SetThreadpoolThreadMaximum(p.pool, kCopyThreads - 1);
+  if (!SetThreadpoolThreadMinimum(p.pool, kCopyThreads - 1)) {
+    CloseThreadpool(p.pool);
+    p.pool = nullptr;
+    return;
+  }
+  InitializeThreadpoolEnvironment(&p.env);
+  SetThreadpoolCallbackPool(&p.env, p.pool);
+  p.work = CreateThreadpoolWork(copyWorker, &p, &p.env);
+  if (!p.work) {
+    DestroyThreadpoolEnvironment(&p.env);
+    CloseThreadpool(p.pool);
+    p.pool = nullptr;
+  }
+#else
+  (void)p;
+#endif
+}
+
+void stopCopyPool(CopyPool &p) {
+#ifdef _WIN32
+  if (p.work) {
+    WaitForThreadpoolWorkCallbacks(p.work, FALSE);
+    CloseThreadpoolWork(p.work);
+    DestroyThreadpoolEnvironment(&p.env);
+    CloseThreadpool(p.pool);
+    p.work = nullptr;
+    p.pool = nullptr;
+  }
+#else
+  (void)p;
+#endif
+}
+
+// Without a pool (non-Windows, or pool creation failed) the copies run on the
+// calling thread.
+void runCopies(CopyPool &p, const CopyTask *tasks, size_t n) {
+  p.tasks = tasks;
+  p.count = static_cast<int64_t>(n);
+  p.next.store(0, std::memory_order_relaxed);
+#ifdef _WIN32
+  if (p.work && n > 1) {
+    const size_t helpers = std::min<size_t>(kCopyThreads, n) - 1;
+    for (size_t i = 0; i < helpers; ++i) {
+      SubmitThreadpoolWork(p.work);
+    }
+    drainCopies(&p);
+    WaitForThreadpoolWorkCallbacks(p.work, FALSE);
+    return;
+  }
+#endif
+  drainCopies(&p);
+}
+
 enum Phase { kDecode = 0, kPrefill = 1 };
 
 // HIPDNN_EP_QMOE_EXPERT_STATS=1 totals, printed at session teardown. Host
@@ -171,7 +275,7 @@ struct PhaseStats {
   int64_t miss_bytes = 0;
   double readback_ms = 0; // host wait for the routed ids
   double host_ms = 0;     // host work from the wait to the slot-id upload
-  double read_ms = 0;     // mmap -> pinned staging copy, part of host_ms
+  double read_ms = 0;     // disk -> pinned staging, part of host_ms
   // Host time in the expert hipMemcpyAsync calls, part of host_ms. The
   // transfer itself runs on a copy engine that stream events do not bracket,
   // so it shows up as device idle inside the bubble instead.
@@ -224,6 +328,8 @@ struct Cache {
   uint8_t *staging = nullptr;
   size_t staging_cap = 0;
   std::vector<std::pair<int32_t, int32_t>> misses; // (slot, expert)
+  CopyPool copier;
+  std::vector<CopyTask> copies;
 
   bool stats_on = false;
   PhaseStats stats[2];
@@ -364,6 +470,7 @@ void destroyCache(RuntimeState *state) {
   if (c->dump) {
     std::fclose(c->dump);
   }
+  stopCopyPool(c->copier);
   for (Pool &p : c->pools) {
     if (p.base) {
       (void)hipFree(p.base);
@@ -507,6 +614,7 @@ Cache *createCache(RuntimeState *state, const int64_t constants[kSegments],
   c->node_pool.resize(num_nodes);
   if (!c->resident) {
     c->key_slot.assign(all, -1);
+    startCopyPool(c->copier);
   }
   c->pools.resize(n_pools);
   int64_t node = 0;
@@ -633,42 +741,13 @@ void prefetch(RuntimeState *state, Cache *c, int64_t node) {
 #endif
 }
 
-int loadMmap(RuntimeState *state, Cache *c, int64_t node, Pool &pool,
-             hipStream_t stream) {
-  const size_t nm = c->misses.size();
-  size_t seg_off[kSegments] = {};
-  size_t need = 0;
-  for (int j = 0; j < kSegments; ++j) {
-    seg_off[j] = need;
-    need += alignUp(nm * static_cast<size_t>(c->seg_bytes[j]));
-  }
-  if (growPinned(reinterpret_cast<void **>(&c->staging), &c->staging_cap,
-                 need) != 0) {
-    fprintf(stderr, "[QMoE offload] staging alloc of %zu bytes failed\n", need);
-    return -1;
-  }
-  const auto read_start = std::chrono::steady_clock::now();
-  prefetch(state, c, node);
-  for (int j = 0; j < kSegments; ++j) {
-    const size_t sb = static_cast<size_t>(c->seg_bytes[j]);
-    if (sb == 0) {
-      continue;
-    }
-    const uint8_t *src = state->disk_constants[c->node_constants[node][j]].data;
-    for (size_t m = 0; m < nm; ++m) {
-      memcpy(c->staging + seg_off[j] + m * sb,
-             src + static_cast<size_t>(c->misses[m].second) * sb, sb);
-    }
-  }
-  const auto h2d_start = std::chrono::steady_clock::now();
-  if (c->stats_on) {
-    c->read_ms =
-        std::chrono::duration<double, std::milli>(h2d_start - read_start)
-            .count();
-  }
-  for (size_t m = 0; m < nm;) {
+// Uploads misses [m0, m1) from the staging buffer, one copy per run of
+// consecutive slots and segment.
+int uploadStaged(Cache *c, Pool &pool, hipStream_t stream,
+                 const size_t seg_off[kSegments], size_t m0, size_t m1) {
+  for (size_t m = m0; m < m1;) {
     size_t run = 1;
-    while (m + run < nm && c->misses[m + run].first ==
+    while (m + run < m1 && c->misses[m + run].first ==
                                c->misses[m].first + static_cast<int32_t>(run)) {
       ++run;
     }
@@ -687,8 +766,58 @@ int loadMmap(RuntimeState *state, Cache *c, int64_t node, Pool &pool,
     }
     m += run;
   }
-  if (c->stats_on) {
-    c->h2d_ms = msSince(h2d_start);
+  return 0;
+}
+
+// The misses are copied out of the mapped views in parallel, since each copy
+// mostly waits on page-in reads, and in two halves so the first half's upload
+// overlaps the second half's reads.
+int loadMmap(RuntimeState *state, Cache *c, int64_t node, Pool &pool,
+             hipStream_t stream) {
+  const size_t nm = c->misses.size();
+  size_t seg_off[kSegments] = {};
+  size_t need = 0;
+  for (int j = 0; j < kSegments; ++j) {
+    seg_off[j] = need;
+    need += alignUp(nm * static_cast<size_t>(c->seg_bytes[j]));
+  }
+  if (growPinned(reinterpret_cast<void **>(&c->staging), &c->staging_cap,
+                 need) != 0) {
+    fprintf(stderr, "[QMoE offload] staging alloc of %zu bytes failed\n", need);
+    return -1;
+  }
+  auto t0 = std::chrono::steady_clock::now();
+  prefetch(state, c, node);
+  const size_t half = nm >= kPipelineMinMisses ? nm / 2 : nm;
+  for (const auto [m0, m1] :
+       {std::pair{size_t{0}, half}, std::pair{half, nm}}) {
+    if (m0 == m1) {
+      continue;
+    }
+    c->copies.clear();
+    for (size_t m = m0; m < m1; ++m) {
+      for (int j = 0; j < kSegments; ++j) {
+        const size_t sb = static_cast<size_t>(c->seg_bytes[j]);
+        if (sb == 0) {
+          continue;
+        }
+        c->copies.push_back(
+            {state->disk_constants[c->node_constants[node][j]].data +
+                 static_cast<size_t>(c->misses[m].second) * sb,
+             c->staging + seg_off[j] + m * sb, sb});
+      }
+    }
+    runCopies(c->copier, c->copies.data(), c->copies.size());
+    const auto t1 = std::chrono::steady_clock::now();
+    if (uploadStaged(c, pool, stream, seg_off, m0, m1) != 0) {
+      return -1;
+    }
+    const auto t2 = std::chrono::steady_clock::now();
+    if (c->stats_on) {
+      c->read_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
+      c->h2d_ms += std::chrono::duration<double, std::milli>(t2 - t1).count();
+    }
+    t0 = t2;
   }
   return 0;
 }
