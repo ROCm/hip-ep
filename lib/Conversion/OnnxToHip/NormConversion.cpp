@@ -1571,7 +1571,7 @@ mlir::LogicalResult
 BatchNormToHip::matchAndRewrite(mlir::Operation *op,
                                 mlir::PatternRewriter &rewriter) const {
   if (auto trainingMode = op->getAttrOfType<mlir::IntegerAttr>("training_mode"))
-    if (trainingMode.getInt() != 0)
+    if (trainingMode.getValue().getSExtValue() != 0)
       return rewriter.notifyMatchFailure(
           op, "BatchNormalization training_mode is not supported");
 

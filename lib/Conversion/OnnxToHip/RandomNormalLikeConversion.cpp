@@ -42,7 +42,7 @@ inferRandomNormalResultType(mlir::Operation *op,
   mlir::Type elemType = inputType.getElementType();
   if (auto dtypeAttr = op->getAttrOfType<mlir::IntegerAttr>("dtype")) {
     mlir::Type fromDtype =
-        typeFromOnnxDtype(op->getContext(), dtypeAttr.getInt());
+        typeFromOnnxDtype(op->getContext(), dtypeAttr.getValue().getSExtValue());
     if (!fromDtype)
       return mlir::failure();
     elemType = fromDtype;
