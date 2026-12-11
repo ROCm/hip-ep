@@ -83,6 +83,11 @@ git fetch origin main
 python tools/pr-review/preflight.py --base-ref origin/main --head-ref HEAD
 ```
 
+## Enabling it
+
+See [pr_ai_review_enablement.md](pr_ai_review_enablement.md) for the maintainer
+runbook: prerequisites, the order of steps, and how to turn it off.
+
 ## Measuring the review
 
 See [pr_ai_review_calibration.md](pr_ai_review_calibration.md) for replaying the

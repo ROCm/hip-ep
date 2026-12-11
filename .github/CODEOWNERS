@@ -119,6 +119,20 @@
 /docs/design/                   @fhanuman @amd-mingw @edelaye @wcy123 @qianglin-amd @amd-bqiao @asparkhi @sambanerxilinxamd @CaymanYang @pschlan-amd @akj10 @ayanshul-amd @Vandana9628 @mingyueliuh
 
 # ---------------------------------------------------------------------------
+# Automated PR review: the merge-state facts workflow, its scripts, the Copilot
+# instructions, and the rubric. Copilot reads the instructions from the PR head,
+# so changing them changes what the review checks. Owned by the same group as
+# this file.
+# ---------------------------------------------------------------------------
+/.github/workflows/pr-merge-facts.yml      @amd-mingw @fhanuman @edelaye @qianglin-amd @amd-bqiao @mingyueliuh
+/.github/copilot-instructions.md           @amd-mingw @fhanuman @edelaye @qianglin-amd @amd-bqiao @mingyueliuh
+/tools/pr-review/                           @amd-mingw @fhanuman @edelaye @qianglin-amd @amd-bqiao @mingyueliuh
+/docs/pr_review_checklist.md                @amd-mingw @fhanuman @edelaye @qianglin-amd @amd-bqiao @mingyueliuh
+/docs/pr_ai_review.md                       @amd-mingw @fhanuman @edelaye @qianglin-amd @amd-bqiao @mingyueliuh
+/docs/pr_ai_review_calibration.md           @amd-mingw @fhanuman @edelaye @qianglin-amd @amd-bqiao @mingyueliuh
+/docs/pr_ai_review_enablement.md            @amd-mingw @fhanuman @edelaye @qianglin-amd @amd-bqiao @mingyueliuh
+
+# ---------------------------------------------------------------------------
 # Ownership rules: this file.
 # ---------------------------------------------------------------------------
 /.github/CODEOWNERS                     @fhanuman @edelaye @qianglin-amd @amd-bqiao @mingyueliuh
