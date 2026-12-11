@@ -59,7 +59,7 @@ struct LRNToHip : public RewritePattern {
     }
 
     auto sizeAttr = op->getAttrOfType<IntegerAttr>("size");
-    if (!sizeAttr || sizeAttr.getInt() < 1)
+    if (!sizeAttr || sizeAttr.getValue().getSExtValue() < 1)
       return rewriter.notifyMatchFailure(op, "onnx.LRN size must be positive");
 
     double alpha = 0.0001;
@@ -82,7 +82,7 @@ struct LRNToHip : public RewritePattern {
                                init, rewriter.getF64FloatAttr(alpha),
                                rewriter.getF64FloatAttr(beta),
                                rewriter.getF64FloatAttr(bias),
-                               rewriter.getI64IntegerAttr(sizeAttr.getInt()));
+                               rewriter.getI64IntegerAttr(sizeAttr.getValue().getSExtValue()));
     rewriter.replaceOp(op, hipOp->getResult(0));
     return success();
   }

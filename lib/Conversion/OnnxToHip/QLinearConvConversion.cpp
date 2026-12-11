@@ -145,7 +145,7 @@ struct QLinearConvToHip : public RewritePattern {
 
     int64_t group = 1;
     if (auto groupAttr = op->getAttrOfType<IntegerAttr>("group"))
-      group = groupAttr.getInt();
+      group = groupAttr.getValue().getSExtValue();
     if (group < 1)
       return rewriter.notifyMatchFailure(op, "group must be positive");
 
