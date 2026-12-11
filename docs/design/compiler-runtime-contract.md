@@ -336,8 +336,8 @@ checked by this mechanism.
 
 The failure path stops submitting graph operations; it does not cancel work
 already queued on the GPU. It drains that work before returning input buffers
-to the pool. HIPSR also tracks its graph-local host heap temporaries so the
-early exit can release any whose normal deallocations were skipped. Device
+to the pool. Graph-local host heap temporaries are also tracked, so the early
+exit can release any whose normal deallocations were skipped. Device
 errors that occur after a successful launch still use the final stream sync
 and device error flag checks.
 

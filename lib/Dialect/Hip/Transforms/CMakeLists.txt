@@ -61,6 +61,7 @@ add_library(HipDialectTransforms STATIC
   KernelOutline.cpp
   LoopBodyToOutParams.cpp
   LowerAllocs.cpp
+  MergeSiblingMatmuls.cpp
   HoistPointwiseOverViews.cpp
   MaterializeHostScalars.cpp
   OptimizeMemRefs.cpp
@@ -101,7 +102,6 @@ target_link_libraries(HipDialectTransforms PUBLIC
   HipToLLVM
   HipToTosa
   OnnxToHip
-  OnnxToHipDNN
   HipSchemasLib
   MLIRPass
   MLIRTransforms

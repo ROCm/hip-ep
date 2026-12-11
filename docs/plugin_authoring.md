@@ -473,10 +473,10 @@ is planned.
   pipeline string (a bare inner list, or a `builtin.module(...)` wrapper) that
   the driver parses with `parsePassPipeline`. This composes from in-tree passes
   and does **not** require shared MLIR. A few load-bearing passes are not
-  individually name-registerable (`generate-interface`, `compile-hipdnn-graphs`,
-  and some MLIR utility passes), so a hand-listed pipeline that needs the C-ABI
-  entry point should compose the registered *pipeline names* (which include
-  them) rather than enumerate every pass. The menu documents which is which.
+  individually name-registerable (`generate-interface` and some MLIR utility
+  passes), so a hand-listed pipeline that needs the C-ABI entry point should
+  compose the registered *pipeline names* (which include them) rather than
+  enumerate every pass. The menu documents which is which.
 
 > **`HIPDNN_EP_PIPELINE` bypasses `requestPipelineSlot`.** An override replaces
 > the built-in pipeline wholesale, and slot injection (section 4) runs only
