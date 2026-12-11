@@ -571,7 +571,8 @@ def WinogradConvPass : Pass<"hip-winograd-conv", "mlir::func::FuncOp"> {
     at 0 for the compiler to choose its configuration.
 
     The compiler later picks the compiled instance, so the op leaves this
-    pass without a configuration. It runs first in the rocMLIR fusion passes when Winograd is on.
+    pass without a configuration. It runs in the rocMLIR fusion passes when
+    Winograd is on, right after `hip-merge-sibling-matmuls`.
   }];
   let options = [
     Option<"fuseResidual", "fuse-residual", "bool", /*default=*/"true",

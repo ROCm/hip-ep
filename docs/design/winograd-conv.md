@@ -23,7 +23,8 @@ the constant 1. The bias, the activation and its slope are arguments too. No
 kernel is built or timed while a model compiles, and no runtime compiler is
 used:
 
-1. `hip-winograd-conv` (first in the rocMLIR fusion passes) rewrites an eligible
+1. `hip-winograd-conv` (in the rocMLIR fusion passes, after
+   `hip-merge-sibling-matmuls`) rewrites an eligible
    `hip.conv`, with the LeakyRelu or ReLU that alone consumes it, into
    `hip.winograd_conv`.
 2. After the fusion passes, `assignWinogradConfigs`
