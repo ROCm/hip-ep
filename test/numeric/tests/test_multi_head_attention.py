@@ -434,9 +434,7 @@ class TestMultiHeadAttentionBiasAndMask:
         np.testing.assert_allclose(actual[0], np.ones_like(q), atol=1e-2, rtol=1e-2)
 
     @pytest.mark.parametrize("layout", ["1d", "2d"])
-    def test_infinite_mask_filter_keeps_runtime_kernel(
-        self, rocmlir_session, layout
-    ):
+    def test_infinite_mask_filter_keeps_runtime_kernel(self, rocmlir_session, layout):
         """A -inf filter stays on the runtime kernel: the split would make NaN."""
         batch, seq, num_heads, head_dim = 1, 4, 2, 16
         mask = np.array([2] if layout == "1d" else [[1, 1, 0, 0]], dtype=np.int32)
