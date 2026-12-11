@@ -14,14 +14,12 @@ namespace hipdnn_ep.token_major_gqa_autotune.fbs;
 // Any = 0, so a memset field reads as unclassified and is rejected at load.
 enum TokenMajorGqaKernel : ubyte {
   Any = 0,
-  Tile = 1, // llama.cpp's tile kernel (no knobs)
-  Wmma = 2  // the matrix-core kernel, in key_tile x query_rows
+  Tile = 1, // llama.cpp's tile kernel
+  Wmma = 2  // the matrix-core kernel
 }
 
 struct TokenMajorGqaTuneConfig {
   kernel: TokenMajorGqaKernel;
-  key_tile: ubyte;   // Wmma: keys a step, 32 or 64; 0 on Tile
-  query_rows: ubyte; // Wmma: query rows a block, 32 or 64; 0 on Tile
 }
 
 // One measured winner. The numeric dims are literal values, not buckets.
@@ -36,12 +34,12 @@ struct TokenMajorGqaTunePoint {
 }
 
 table TokenMajorGqaAutotuneLut {
-  schema_version: uint32 = 1;
+  schema_version: uint32 = 2;
   gpu_arch: string;   // must equal the running device, e.g. "gfx1151"
   rocm_version: int32; // advisory
   // Bumped when a config's meaning or the kernels it names change in a way
   // that invalidates measured winners: a stale table is rejected, not misread.
-  kernel_abi: string; // "token-major-gqa-v1"
+  kernel_abi: string; // "token-major-gqa-v2"
   model_key: string;  // provenance label for logging
 
   //   d = sqrt( sum (w_dim * log2(query_dim / point_dim))^2 )
