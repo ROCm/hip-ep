@@ -9106,7 +9106,7 @@ bool isTosaExpressiblePointwiseOp(Operation *op) {
       .Case<CeilOp, FloorOp, ExpOp, LogOp, SinOp, CosOp, TanhOp, ErfOp,
             SigmoidOp, ReciprocalOp, SqrtOp, SoftplusOp, RoundOp, AtanOp>(
           [&](auto unary) { return isFloat && sameType(unary.getX()); })
-      .Case<SiluOp, LeakyReluOp>(
+      .Case<SiluOp, SwishOp, LeakyReluOp>(
           [&](auto unary) { return isFloat && sameType(unary.getInput()); })
       .Case([&](GeluOp gelu) {
         StringRef approximate = gelu.getApproximate();

@@ -28,7 +28,6 @@ target_link_libraries(HipConversionUtils PUBLIC
 set_target_properties(HipConversionUtils PROPERTIES FOLDER "mlir/Conversion")
 
 add_subdirectory(OnnxToHip)
-add_subdirectory(OnnxToHipsr)
 add_subdirectory(HipToLLVM)
 add_subdirectory(HipToTosa)
 
@@ -37,12 +36,8 @@ add_library(HipConversion STATIC
   Passes.cpp
 )
 
-# Passes.cpp includes hip/Conversion/Passes.h -> Passes.h.inc.
-add_dependencies(HipConversion HipsrConversionPassIncGen)
-
 target_link_libraries(HipConversion PUBLIC
   OnnxToHip
-  OnnxToHipsr
   HipToLLVM
   HipToTosa
   MLIRIR
