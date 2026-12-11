@@ -7,14 +7,11 @@
 #include "hip/Compiler/PluginRegistry.h"
 #include "hip/Dialect/Hip/IR/HipBufferize.h"
 #include "hip/Dialect/Hip/IR/HipDialect.h"
-#include "hip/Dialect/Hipsr/IR/HipsrDialect.h"
-#include "hip/Dialect/Hipsr/Transforms/BufferizableOpInterfaceImpl.h"
 #ifdef HIPDNN_EP_BUILD_GGML
 #include "hip/Dialect/Ggml/IR/GgmlDialect.h"
 #endif
 #include "hip/Dialect/Hip/Transforms/Passes.h"
 #include "hip/Dialect/Hip/Transforms/Pipelines.h"
-#include "hip/Dialect/Onnx/IR/OnnxDialect.h"
 
 #include "mlir/Conversion/ArithToLLVM/ArithToLLVM.h"
 #include "mlir/Conversion/ControlFlowToLLVM/ControlFlowToLLVM.h"
@@ -43,7 +40,6 @@
 #include "mlir/Dialect/PDLInterp/IR/PDLInterp.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/SCF/Transforms/BufferizableOpInterfaceImpl.h"
-#include "mlir/Dialect/Shape/IR/Shape.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/Dialect/Tensor/IR/TensorInferTypeOpInterfaceImpl.h"
 #include "mlir/Dialect/Tensor/Transforms/BufferizableOpInterfaceImpl.h"
@@ -53,28 +49,11 @@
 #include "mlir/Transforms/Passes.h"
 
 #include "hip/Conversion/OnnxToHip/Passes.h"
-#include "hip/Conversion/OnnxToHipDNN/Passes.h"
 #include "hip/InitAllPasses.h"
-
-#include "llvm/Support/CommandLine.h"
 
 #ifdef HIPDNN_EP_INCLUDE_TEST_PASSES
 #include "Dialect/Hip/TestHipPasses.h"
 #endif
-
-namespace {
-/// Which dialect claims the `onnx` namespace.
-enum class OnnxDialectKind { Stub, Modeled };
-
-llvm::cl::opt<OnnxDialectKind> onnxDialectKind(
-    "onnx-dialect", llvm::cl::desc("Dialect that claims the `onnx` namespace"),
-    llvm::cl::init(OnnxDialectKind::Stub),
-    llvm::cl::values(
-        clEnumValN(OnnxDialectKind::Stub, "stub",
-                   "Namespace only; every onnx.* op stays unregistered"),
-        clEnumValN(OnnxDialectKind::Modeled, "modeled",
-                   "ODS-modeled ops, verified as they are parsed")));
-} // namespace
 
 int main(int argc, char **argv) {
   hip::install_crash_handlers("hip-mlir-opt");
@@ -87,12 +66,10 @@ int main(int argc, char **argv) {
   registry.insert<mlir::func::FuncDialect>();
   registry.insert<mlir::memref::MemRefDialect>();
   registry.insert<mlir::scf::SCFDialect>();
-  registry.insert<mlir::shape::ShapeDialect>();
   registry.insert<mlir::linalg::LinalgDialect>();
   registry.insert<mlir::tensor::TensorDialect>();
   registry.insert<mlir::LLVM::LLVMDialect>();
   registry.insert<mlir::hip::HipDialect>();
-  registry.insert<mlir::hipsr::HipsrDialect>();
   registry.insert<mlir::pdl::PDLDialect>();
   registry.insert<mlir::pdl_interp::PDLInterpDialect>();
   registry.insert<mlir::ub::UBDialect>();
@@ -100,7 +77,7 @@ int main(int argc, char **argv) {
   registry.insert<mlir::ggml::GgmlDialect>();
 #endif
   hip::compiler::registerConvertToLLVMInterfaces(registry);
-  // `onnx` is claimed further down, once --onnx-dialect is parsed.
+  registry.insert<hip::compiler::detail::OnnxStubDialect>();
 
   mlir::arith::registerBufferizableOpInterfaceExternalModels(registry);
   mlir::arith::registerBufferDeallocationOpInterfaceExternalModels(registry);
@@ -116,7 +93,6 @@ int main(int argc, char **argv) {
   // in HipBufferize.h so the HIP op bufferization models never drift between
   // the tool and the EP.
   mlir::hip::registerHipBufferizableOpInterfaceModels(registry);
-  mlir::hipsr::registerBufferizableOpInterfaceExternalModels(registry);
   // Same as hip::compiler::registerAllDialects: the hip.cast canonicalizer
   // needs the tensor view ops' ElementMoveOpInterface models.
   mlir::hip::registerElementMoveExternalModels(registry);
@@ -163,20 +139,6 @@ int main(int argc, char **argv) {
   for (auto registerFn : hip::compiler::pluginDialectRegistrations())
     registerFn(registry);
 
-  // A registry holds one dialect per namespace, so --onnx-dialect has to be
-  // read before `onnx` is claimed. Splitting the parse from the run is what
-  // MlirOptMain.h documents for that.
-  auto [inputFilename, outputFilename] = mlir::registerAndParseCLIOptions(
-      argc, argv, "hip-mlir-opt: HIP dialect compiler driver\n", registry);
-
-  // Only convert-onnx-to-hipsr matches generated op classes. Everything else,
-  // including the EP, reads onnx operations by name.
-  if (onnxDialectKind == OnnxDialectKind::Modeled) {
-    registry.insert<mlir::onnx::OnnxDialect>();
-  } else {
-    registry.insert<hip::compiler::detail::OnnxStubDialect>();
-  }
-
-  return mlir::asMainReturnCode(
-      mlir::MlirOptMain(argc, argv, inputFilename, outputFilename, registry));
+  return mlir::asMainReturnCode(mlir::MlirOptMain(
+      argc, argv, "hip-mlir-opt: HIP dialect compiler driver\n", registry));
 }
