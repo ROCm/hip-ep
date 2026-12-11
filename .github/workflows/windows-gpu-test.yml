@@ -23,6 +23,13 @@ name: Windows GPU Test
 # runner a merge-queue job waits behind every queued pull-request job and can
 # hit the merge queue's check timeout before it starts. A StrixHalo-MQ runner
 # must have the same models staged as the StrixHalo runners.
+#
+# A pull request labelled ci-priority (input priority) uses the StrixHalo-PQ
+# runner label instead, so an urgent pull request does not wait behind the
+# whole StrixHalo queue. A StrixHalo-PQ runner must have the same models
+# staged as the StrixHalo runners. Register it with only the StrixHalo-PQ
+# label, as for StrixHalo-MQ, or ordinary jobs will fill it. Without a
+# StrixHalo-PQ runner online, a labelled pull request's GPU jobs never start.
 on:
   workflow_call:
     inputs:
@@ -32,6 +39,13 @@ on:
           change the build output.
         type: boolean
         default: false
+      priority:
+        description: >-
+          Run the StrixHalo jobs (test and vlm_benchmark) on the StrixHalo-PQ
+          runner label. Set for a pull request labelled ci-priority. The
+          GenAI accuracy legs keep their own runners.
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -39,7 +53,7 @@ permissions:
 
 jobs:
   test:
-    runs-on: ${{ inputs.docs_only && 'ubuntu-latest' || (github.event_name == 'merge_group' && 'StrixHalo-MQ' || 'StrixHalo') }}
+    runs-on: ${{ inputs.docs_only && 'ubuntu-latest' || (github.event_name == 'merge_group' && 'StrixHalo-MQ' || (inputs.priority && 'StrixHalo-PQ' || 'StrixHalo')) }}
     # Queue newer runs of the same ref behind an in-progress GPU run instead
     # of cancelling it from here. A superseded pull-request run is cancelled
     # as a whole by the Windows Build workflow's concurrency group.
@@ -812,7 +826,7 @@ jobs:
   # each model in its VLM_MODELS without a directory as missing.
   vlm_benchmark:
     if: ${{ !inputs.docs_only }}
-    runs-on: ${{ github.event_name == 'merge_group' && 'StrixHalo-MQ' || 'StrixHalo' }}
+    runs-on: ${{ github.event_name == 'merge_group' && 'StrixHalo-MQ' || (inputs.priority && 'StrixHalo-PQ' || 'StrixHalo') }}
     concurrency:
       group: gpu-test-vlm-${{ github.ref }}
       cancel-in-progress: false

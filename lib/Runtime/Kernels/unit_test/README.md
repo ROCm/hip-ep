@@ -172,7 +172,8 @@ executables are missing.
 `windows-kernel-ut.yml` (the `kernel_ut` job of `windows-build.yml`) runs
 `hipdnn-kernel-ut.exe --mode lookup --coverage 1` from the downloaded
 `gpu-test-package/bin` on the self-hosted `StrixHalo` runner (`StrixHalo-MQ`
-for a merge-queue run):
+for a merge-queue run, `StrixHalo-PQ` for a pull request labelled
+`ci-priority`):
 
 | Event | Runs when |
 |---|---|
