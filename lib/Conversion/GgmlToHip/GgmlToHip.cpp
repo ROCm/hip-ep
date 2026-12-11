@@ -510,6 +510,15 @@ struct ConvertGgmlToHipPass
       return;
     }
 
+    // Rows quantized more than once are quantized once before the fusions
+    // below take a quantization into what produces its rows.
+    RewritePatternSet sharingPatterns(&context);
+    populateHipShareQuantizedRowsPatterns(sharingPatterns);
+    if (failed(applyPatternsGreedily(module, std::move(sharingPatterns)))) {
+      signalPassFailure();
+      return;
+    }
+
     RewritePatternSet hipFusionPatterns(&context);
     populateHipAddRmsNormQ8FusionPatterns(hipFusionPatterns);
     populateHipKQuantSwiGluFusionPatterns(hipFusionPatterns);

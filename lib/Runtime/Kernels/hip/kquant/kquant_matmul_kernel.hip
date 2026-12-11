@@ -230,18 +230,43 @@ __global__ void quantizeQ8_1Kernel(const float *__restrict__ activation,
 // A row per workgroup of Threads: as many waves as there are, each Q8 block
 // of the row one wave's, so each wave quantizes K / 32 / waves of them one
 // after another.
+//
+// `normalized`, when not null, receives the normalized row too. With
+// `rhsScale` the addend `rhs` is first RMS-normalized (rhsEpsilon) and
+// multiplied by it (a sandwich norm's post-norm of a block's output).
 template <int Threads>
 __global__ void addRmsNormQuantizeQ8_1Kernel(const float *lhs, const float *rhs,
                                              const float *scale,
                                              float *residual,
                                              Q8_1Block *quantized, int64_t K,
-                                             float epsilon, int sumMode) {
+                                             float epsilon, int sumMode,
+                                             float *normalized,
+                                             const float *rhsScale,
+                                             float rhsEpsilon) {
   const int64_t row = blockIdx.x;
   const int64_t rowOffset = row * K;
 
   // A wave's partial sum each: at least 32 lanes a wave.
   __shared__ float reduction[Threads / 32];
   __shared__ float inverseRms;
+  __shared__ float rhsInverseRms;
+
+  if (rhsScale) {
+    float rhsSquares = 0.0f;
+    for (int64_t column = threadIdx.x; column < K; column += blockDim.x)
+      rhsSquares += rhs[rowOffset + column] * rhs[rowOffset + column];
+    rhsSquares = waveReduceSum(rhsSquares);
+    if (threadIdx.x % warpSize == 0)
+      reduction[threadIdx.x / warpSize] = rhsSquares;
+    __syncthreads();
+    if (threadIdx.x < warpSize) {
+      const float total = waveReduceSum(
+          threadIdx.x < blockDim.x / warpSize ? reduction[threadIdx.x] : 0.0f);
+      if (threadIdx.x == 0)
+        rhsInverseRms = rsqrtf(total / static_cast<float>(K) + rhsEpsilon);
+    }
+    __syncthreads();
+  }
 
   // Each thread keeps the sums it makes (columns threadIdx.x + i * blockDim.x)
   // for the quantization, which reads them back block by block: a wave's 32
@@ -257,7 +282,9 @@ __global__ void addRmsNormQuantizeQ8_1Kernel(const float *lhs, const float *rhs,
   for (int64_t column = threadIdx.x, step = 0; column < K;
        column += blockDim.x, ++step) {
     const int64_t index = rowOffset + column;
-    const float value = lhs[index] + rhs[index];
+    const float addend =
+        rhsScale ? rhs[index] * rhsInverseRms * rhsScale[column] : rhs[index];
+    const float value = lhs[index] + addend;
     residual[index] = value;
     localSumSquares += value * value;
     if (kept) {
@@ -306,6 +333,8 @@ __global__ void addRmsNormQuantizeQ8_1Kernel(const float *lhs, const float *rhs,
         weight = scale[column];
       }
       value = sum * inverseRms * weight;
+      if (normalized)
+        normalized[rowOffset + column] = value;
     }
 
     float maximum = waveReduceMax(fabsf(value));
@@ -2136,7 +2165,8 @@ extern "C" int hip_quantize_q8_1(void *stream, const float *activation,
 extern "C" int hip_skip_rms_norm_q8_1(
     void *stream, const float *lhs, const float *rhs, const float *scale,
     float *residual, void *quantizedActivation, int64_t rowCount, int64_t K,
-    float epsilon) {
+    float epsilon, float *normalized, const float *rhsScale,
+    float rhsEpsilon) {
   if (!lhs || !rhs || !scale || !residual || !quantizedActivation) {
     std::fprintf(stderr,
                  "[custom_kernels] hip_skip_rms_norm_q8_1: null tensor\n");
@@ -2185,19 +2215,22 @@ extern "C" int hip_skip_rms_norm_q8_1(
                        dim3(static_cast<unsigned>(rowCount)), dim3(4 * kThreads),
                        0, static_cast<hipStream_t>(stream), lhs, rhs, scale,
                        residual, static_cast<Q8_1Block *>(quantizedActivation),
-                       K, epsilon, effectiveSumMode);
+                       K, epsilon, effectiveSumMode, normalized, rhsScale,
+                       rhsEpsilon);
   else if (rowCount <= kFewRows && K % (2 * kThreads) == 0)
     hipLaunchKernelGGL(addRmsNormQuantizeQ8_1Kernel<2 * kThreads>,
                        dim3(static_cast<unsigned>(rowCount)), dim3(2 * kThreads),
                        0, static_cast<hipStream_t>(stream), lhs, rhs, scale,
                        residual, static_cast<Q8_1Block *>(quantizedActivation),
-                       K, epsilon, effectiveSumMode);
+                       K, epsilon, effectiveSumMode, normalized, rhsScale,
+                       rhsEpsilon);
   else
     hipLaunchKernelGGL(addRmsNormQuantizeQ8_1Kernel<kThreads>,
                        dim3(static_cast<unsigned>(rowCount)), dim3(kThreads), 0,
                        static_cast<hipStream_t>(stream), lhs, rhs, scale,
                        residual, static_cast<Q8_1Block *>(quantizedActivation),
-                       K, epsilon, effectiveSumMode);
+                       K, epsilon, effectiveSumMode, normalized, rhsScale,
+                       rhsEpsilon);
   const hipError_t error = hipGetLastError();
   if (error != hipSuccess) {
     std::fprintf(stderr,
