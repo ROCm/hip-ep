@@ -4919,6 +4919,15 @@ HIP_KERNEL_API int hip_kquant_mmq_moe_matmul_configured(
     const void *packed_weights, float *output, int64_t token_count,
     int64_t selected_experts, int64_t expert_count, int64_t N, int64_t K,
     int format_id, int tile_width);
+/* The gated routed product act(gate) * up (`activation` a hip_kquant_glu_t)
+ * in one MMQ pass over each expert's gate and up matrices (N rows each, one
+ * format) after _prepare, into output [T, S, N]: K whole 256-value steps and
+ * a tile dividing the rows, else -1 (nothing run). */
+HIP_KERNEL_API int hip_kquant_mmq_moe_glu(
+    void *stream, const void *workspace, const void *gate_weights,
+    const void *up_weights, float *output, int64_t token_count,
+    int64_t selected_experts, int64_t expert_count, int64_t N, int64_t K,
+    int format_id, int activation);
 
 /* projected [T, S, N], plus each route's expert's `bias` row [E, N] when not
  * null, times route_weights [T, S], added in route order; then `addend` and
