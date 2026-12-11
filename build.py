@@ -69,6 +69,11 @@ def run_subprocess(args, cwd=None, env=None, capture_stdout=False):
     my_env = os.environ.copy()
     if env:
         my_env.update(env)
+    if IS_WINDOWS:
+        # Use the same language preference for configure and compilation.
+        # CMake probes the actual prefix even if English resources are absent.
+        # This is process-local; do not alter the user's Windows language.
+        my_env["VSLANG"] = "1033"
     log.info(" ".join(shlex.quote(a) for a in args))
     return subprocess.run(
         args,
