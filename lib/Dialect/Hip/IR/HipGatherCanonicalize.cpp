@@ -29,11 +29,9 @@
 //
 // The gather becomes a kernel of its own, where in the rocMLIR flow a gather
 // of one constant index behind the norm was a slice inside the kernel that
-// reads it. The norm of the rows left out must cost more than that launch:
-// on gfx1151 (f16, rows of 768, one token of T read by a Gemm) the rewrite
-// costs 6-9% up to T = 400, is even at T = 800 and gains 5% at T = 1500 and
-// 19% at T = 3000 with rocMLIR; without rocMLIR it is even up to T = 400 and
-// gains 10% at T = 1500. So it is taken from 2^20 input elements on.
+// reads it. The norm of the rows left out must cost more than that launch,
+// which holds for large inputs only, so the rewrite is taken from 2^20 input
+// elements on (kMinNormElements).
 //
 // The pattern runs in the tensor domain, on the canonicalizer Pipelines.cpp
 // schedules before bufferization and CompilerDriver.cpp schedules before the
