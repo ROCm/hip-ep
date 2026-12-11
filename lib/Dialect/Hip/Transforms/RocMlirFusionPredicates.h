@@ -14,6 +14,7 @@
 #include <mlir/Dialect/Tensor/IR/Tensor.h>
 #include <mlir/IR/TypeUtilities.h>
 
+#include <algorithm>
 #include <optional>
 
 namespace mlir::hip {
@@ -23,10 +24,11 @@ namespace mlir::hip {
 inline bool isFusablePointwise(Operation *op) {
   return isa_and_present<MulOp, AddOp, MinOp, MaxOp, SiluOp, SigmoidOp, TanhOp,
                          SoftplusOp, GeluOp, BiasGeluOp, FastGeluOp,
-                         LeakyReluOp, ReciprocalOp, SqrtOp, DivOp, EqualOp,
-                         AndOp, OrOp, NotOp, CosOp, ErfOp, SinOp, CeilOp,
-                         RoundOp, AtanOp, FloorOp, ExpOp, LogOp, AbsOp, NegOp,
-                         SubOp, CastOp, LessOp, SignOp, ModOp, WhereOp>(op);
+                         LeakyReluOp, PReluOp, ReciprocalOp, SqrtOp, DivOp,
+                         EqualOp, AndOp, OrOp, NotOp, CosOp, ErfOp, SinOp,
+                         CeilOp, RoundOp, AtanOp, FloorOp, ExpOp, LogOp, AbsOp,
+                         NegOp, SubOp, CastOp, LessOp, SignOp, ModOp, WhereOp>(
+      op);
 }
 
 // View ops that rocMLIR folds into rock.transform maps instead of running as a
@@ -76,6 +78,35 @@ inline bool dependsOnChain(Value value, Operation *anchor,
     });
   }
   return false;
+}
+
+// A float convolution whose reduction (input channels of a group times the
+// kernel window) is deep and whose output is small next to it is the conv
+// counterpart of the gemm below: its kernel has few output tiles and usually
+// wins with split-K, which rocMLIR offers only for a linear epilogue. A PRelu
+// in its epilogue would cost it every split-K configuration, so the PRelu of
+// such a convolution stays outside the kernel. The other nonlinear epilogue
+// ops are not held to this: their kernels are tuned as they are fused today.
+inline constexpr int64_t kConvSplitKMinDepth = 256;
+inline constexpr int64_t kConvSplitKMaxOutputsPerDepth = 256;
+
+inline bool keepsPReluOutOfEpilogue(Operation *anchor) {
+  auto conv = dyn_cast_or_null<ConvOp>(anchor);
+  if (!conv)
+    return false;
+  auto weights = dyn_cast<ShapedType>(conv.getWeights().getType());
+  auto result = dyn_cast<ShapedType>(conv->getResult(0).getType());
+  if (!weights || !weights.hasStaticShape() || weights.getRank() < 3 ||
+      !result || !result.hasStaticShape() ||
+      !isa<FloatType>(result.getElementType()))
+    return false;
+  int64_t depth = 1;
+  for (int64_t extent : weights.getShape().drop_front())
+    depth *= extent;
+  int64_t group = std::max<int64_t>(static_cast<int64_t>(conv.getGroup()), 1);
+  int64_t outputs = result.getNumElements() / group;
+  return depth >= kConvSplitKMinDepth &&
+         outputs <= kConvSplitKMaxOutputsPerDepth * depth;
 }
 
 // A float gemm with a few output columns and a long reduction has too few
