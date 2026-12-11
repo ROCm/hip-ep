@@ -71,7 +71,8 @@ split by ggml-hip alone.
 It takes what a Llama-style dense decoder needs with `-fa on`: weights Q4_K,
 Q5_K or Q6_K, F16 KV caches, and the operations `lib/HipepBackend/Ops.cpp`
 lists - `ADD`, `MUL`, `RMS_NORM`, `MUL_MAT`, `ROPE`, `GLU` (SwiGLU), `GET_ROWS`
-(F32), `SET_ROWS` (F32 rows into an F16 cache), `FLASH_ATTN_EXT` (masked, head
+(F32), `SET_ROWS` (F32 rows into an F16 cache, or an F32 state),
+`FLASH_ATTN_EXT` (masked, head
 widths 40 to 128 and 256, on llama.cpp's tile kernel), the views (`VIEW`,
 `RESHAPE`, `PERMUTE`, `TRANSPOSE`), a router's `SOFT_MAX`, `ARGSORT`, `TOP_K`,
 `SUM_ROWS`, `SUB`, `DIV`, `SCALE`, `CLAMP` and `PAD` (zeros; llama.cpp's
@@ -150,7 +151,11 @@ what it views, depth first), then the node -, and the library checks it;
    allocator) on the split's tensors where ggml put them - inputs read in
    place, outputs written to their tensors' memory (first to a buffer of the
    library's when ggml put an output over one of the inputs). A cache updated
-   in place is handed its memory, and only its new rows are written. A packed
+   in place is handed its memory, and only its new rows are written. Rows
+   written by parts - each a column range of the same rows of one state, the
+   ranges side by side across it, nothing else reading the parts - are one
+   write of the parts joined (`ggml.concat`), as the state's whole; the
+   state's last write hands it on. A packed
    weight is a `u8` input of its blocks, which the K-quant kernels read
    where llama.cpp loaded them.
 
