@@ -21,10 +21,10 @@ amdclang++ / clang++ / hipcc from PATH is used.
 """
 
 import os
+import re
 import shutil
 import subprocess
 import sys
-import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO_ROOT = os.path.normpath(os.path.join(HERE, "..", "..", ".."))
@@ -79,27 +79,36 @@ def compile_for(clang, arch, source, extra=()):
     return out.returncode == 0, out.stderr
 
 
+def cannot_target(arch, stderr):
+    """Whether a failed compile is clang refusing ``arch`` itself.
+
+    That is a newer arch on an older compiler. Any other failure, a broken
+    toolchain included, fails the guard.
+    """
+    pattern = rf"unsupported (HIP|CUDA) gpu architecture: {re.escape(arch)}\b"
+    return re.search(pattern, stderr, re.IGNORECASE) is not None
+
+
 def main():
     clang = find_clang()
     print(f"clang : {clang}")
     print(f"kernel: {SOURCE}\n")
     failures = []
-    with tempfile.TemporaryDirectory() as td:
-        # A trivial translation unit tells an unsupported target from a failing kernel.
-        empty = os.path.join(td, "empty.hip")
-        open(empty, "w").close()
-        supported = {
-            arch: compile_for(clang, arch, empty)[0] for arch in WAVE64 + WAVE32
-        }
+    compiled = 0
     for arch in WAVE64 + WAVE32:
-        if not supported[arch]:
+        ok, err = compile_for(clang, arch, SOURCE)
+        if not ok and cannot_target(arch, err):
             print(f"    {arch:<8}  skipped: this compiler cannot target it")
             continue
-        ok, err = compile_for(clang, arch, SOURCE)
+        compiled += 1
         wave = 64 if arch in WAVE64 else 32
         print(f"    {arch:<8}  wave{wave}  {'ok' if ok else 'FAIL'}")
         if not ok:
             failures.append(f"{arch}:\n{err}")
+    if not compiled:
+        failures.append(
+            f"this compiler can target none of {', '.join(WAVE64 + WAVE32)}"
+        )
     if failures:
         print("\nFAILURES:")
         for f in failures:
