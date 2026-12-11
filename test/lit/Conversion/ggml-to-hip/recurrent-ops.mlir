@@ -21,14 +21,16 @@ func.func @unary(%x: tensor<1x1x2x8xf32, #x>) -> tensor<1x1x2x8xf32, #x> {
 
 // -----
 
-// A copy into dense storage, of the result's extents.
+// A copy into dense storage, of the result's extents: the permutation's
+// transpose made the value dense, so no copy of it is left.
 
 #rows = #ggml.layout<ne = [2, 4, 1, 1], nb = [4, 8, 32, 32], offset = 0>
 #columns = #ggml.layout<ne = [4, 2, 1, 1], nb = [8, 4, 32, 32], offset = 0>
 #dense = #ggml.layout<ne = [8, 1, 1, 1], nb = [4, 32, 32, 32], offset = 0>
 
 // CHECK-LABEL: func.func @cont(
-// CHECK: hip.transpose{{.*}}perm = [0, 1, 2, 3]
+// CHECK: hip.transpose{{.*}}perm = [0, 1, 3, 2]
+// CHECK-NOT: hip.transpose
 // CHECK: tensor.reshape
 // CHECK-SAME: -> tensor<1x1x1x8xf32>
 func.func @cont(%x: tensor<1x1x4x2xf32, #rows>) -> tensor<1x1x1x8xf32, #dense> {
