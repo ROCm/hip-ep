@@ -229,6 +229,22 @@ and a `hip.qlinear_matmul` that can become integer anchors, and a `hip.conv`
 of dequantizes. An anchor has static shapes and no i32 input. The pass makes
 a plan for every anchor first, and then outlines the plans.
 
+### Input views
+
+Before any epilogue, each anchor claims the views that only it reads, back from
+each of its operands: transposes, static reshapes, slices and expands, through
+the same chain that the outline later absorbs. The anchor reads such a view
+through its input transform maps at no cost, so the anchor that produces the
+value keeps its natural layout. No epilogue takes a claimed view. Without the
+claim, the epilogue of the producer would take a transpose that feeds another
+anchor and store through the inverted view, a strided write, for a read that
+the consumer does at no cost. A K projection that feeds an attention matmul
+through a reshape and a transpose is the typical case.
+
+Only views are claimed this early. A pointwise module between two anchors still
+goes to the epilogue of the first one, which computes it once, and not to the
+prologue of the second, which recomputes it on every reload.
+
 ### Epilogue
 
 The pass plans the epilogues of all anchors in block order. Thus a module
@@ -255,8 +271,9 @@ kernel when these conditions are true:
   configurations.
 
 A transpose or a static reshape outside any module that reads the kernel is
-also an epilogue op. So is a chain of single-use reshapes without an init
-that leads from a kernel value to such a view or to a module. The kernel
+also an epilogue op, unless another anchor claimed it as an input view. So is a
+chain of single-use reshapes without an init that leads from a kernel value to
+such a view or to a module. The kernel
 cannot store such a reshape, so it goes in only with the op at the end of the
 chain.
 
