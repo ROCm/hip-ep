@@ -54,8 +54,8 @@ namespace hip {
 // Breadth of the perfConfig search. Mirrors rock::TuningParamSetKind without
 // pulling a rocMLIR header into this interface; `Full` and `Exhaustive` are
 // supersets of `Quick` by rocMLIR's own contract. A tuning type skips the
-// shipped problem-cache LUT. An external --enable-problem-cache-rw file still
-// takes priority.
+// shipped problem-cache LUT and the external problem-cache JSON, so every
+// problem is searched and its winner replaces the file's row.
 enum class AutotuneSpace { Quick, Full, Exhaustive };
 
 // Parses "quick", "full", or "exhaustive". Returns false and leaves \p out
@@ -114,16 +114,16 @@ struct AutotuneOptions {
   // useful when tuning by hand, far too much for a normal compile.
   bool verbose = false;
   // External rocMLIR LUT JSON, the document updateProblemCacheFile writes.
-  // hip-rocmlir-compiler sets this from --enable-problem-cache-rw, and the
-  // provider from HIPDNN_EP_ROCMLIR_PROBLEM_CACHE_RW. It is always JSON: an
-  // RCAL FlatBuffer, the format of the shipped tables, is refused. When set,
-  // this file takes priority over the search and the shipped table is not
-  // consulted. When empty, the shipped LUT is consulted unless
-  // tuningTypeProvided.
+  // hip-rocmlir-compiler and the provider set it from the switch in
+  // RocMlirProblemCache.h. It is always JSON: an RCAL FlatBuffer, the format
+  // of the shipped tables, is refused. A problem is looked up in the shipped
+  // LUT, then this compile's winner cache, then this file, then searched. A
+  // tuningTypeProvided skips the shipped LUT and this file for hits, so every
+  // problem is searched and its winner replaces the file's row for it.
   std::string problemCachePath;
   // Write this compile's benchmarked winners back into `problemCachePath`
-  // itself. Set by --enable-problem-cache-rw and the provider variable; with
-  // it false the path is only read. The autotuner does not write the file
+  // itself. Set together with problemCachePath by both binaries; with it
+  // false the path is only read. The autotuner does not write the file
   // itself; the caller calls updateProblemCacheFile once the embed has
   // succeeded. A missing or empty file is a new table, not an error.
   bool problemCacheRewrite = false;
@@ -215,9 +215,9 @@ std::optional<double> benchmarkKernel(StringRef binary, StringRef func,
 // Reads HIPDNN_EP_ROCMLIR_AUTOTUNE for the search space only. Unset or empty
 // selects quick. "quick", "full", and "exhaustive" are the only accepted
 // values. Anything else warns and selects quick. A tuning type skips the
-// shipped problem-cache LUT. An external --enable-problem-cache-rw file still
-// takes priority. Skipping the search is rocMlirSkipBenchmarking(), not a
-// value of this variable.
+// shipped problem-cache LUT and the external problem-cache JSON, so every
+// problem is searched and its winner replaces the file's row. Skipping the
+// search is rocMlirSkipBenchmarking(), not a value of this variable.
 // Returns false, leaving \p out alone, only when that skip flag is set.
 //
 // Env-only on purpose for now. The custom-kernel autotuners also accept a

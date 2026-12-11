@@ -21,9 +21,11 @@
 //     compile, and its number is not reused.
 //
 // HIPDNN_EP_ROCMLIR_PROBLEM_CACHE_RW needs a device to read or update its
-// file, so that is covered by test-nearest-conv-tune (the merge) and the
-// numeric tests. Here it is covered only for the no-device case: it is
-// ignored, with a message, when autotune is skipped.
+// generated file, so that is covered by test-nearest-conv-tune (the merge)
+// and the numeric tests. Here it is covered only for the no-device case: an
+// explicit on is ignored, with a message, when autotune is skipped; a value
+// that is not an on or off word warns and leaves the cache on; and a value is
+// never used as a file name.
 
 #include "compilation_options_generated.h"
 #include "hip/Compiler/CompilerDriver.h"
@@ -324,24 +326,50 @@ int main() {
         "a dump after failed ones gets a number not used before");
 
   // HIPDNN_EP_ROCMLIR_PROBLEM_CACHE_RW without a device: autotune is skipped,
-  // so the file is neither read nor created, the driver says so, and the
-  // compile succeeds. Its read and update paths need a device and are covered
-  // by test-nearest-conv-tune (the merge) and the numeric tests.
+  // so the generated file is neither read nor created, the driver says so, and
+  // the compile succeeds. The switch only turns the cache on or off and never
+  // names the file: 0, false, off and no turn it off, and any other value, an
+  // empty one included, leaves it on with a warning. Its read and update paths
+  // need a device and are covered by test-nearest-conv-tune (the merge) and
+  // the numeric tests.
   unsetEnv(kDumpVar);
-  const fs::path rwFile = root / "rw" / "cache.json";
-  setEnv("HIPDNN_EP_ROCMLIR_PROBLEM_CACHE_RW", rwFile.string());
+  setEnv("HIPDNN_EP_ROCMLIR_PROBLEM_CACHE_RW", "1");
   CompileResult rw = compileOnce(scratch);
   check(rw.ok && rw.outputWritten,
         "problem cache rw, autotune skipped: the compile succeeds");
-  check(contains(rw.log, "HIPDNN_EP_ROCMLIR_PROBLEM_CACHE_RW ignored") &&
-            contains(rw.log, rwFile.string()),
-        "problem cache rw, autotune skipped: the driver says the file is "
-        "ignored");
-  check(!fs::exists(rwFile) && !fs::exists(rwFile.parent_path()),
-        "problem cache rw, autotune skipped: nothing is created");
+  check(contains(rw.log, "problem cache ignored: autotune is off") &&
+            contains(rw.log, "rocmlir_problem_cache_"),
+        "problem cache rw, autotune skipped: the driver says the generated "
+        "file is ignored");
+  check(!contains(rw.log, "not a recognized value"),
+        "problem cache rw, an on word: no warning");
+  setEnv("HIPDNN_EP_ROCMLIR_PROBLEM_CACHE_RW", "cache.json");
+  CompileResult rwOdd = compileOnce(scratch);
+  check(rwOdd.ok && rwOdd.outputWritten &&
+            contains(rwOdd.log, "not a recognized value") &&
+            contains(rwOdd.log, "cache.json"),
+        "problem cache rw, unrecognized value: warned, and the compile "
+        "succeeds");
+  check(contains(rwOdd.log, "rocmlir_problem_cache_") &&
+            !fs::exists("cache.json"),
+        "problem cache rw, unrecognized value: still the generated file, not "
+        "a file named by the value");
+#ifndef _WIN32
+  // _putenv_s with an empty string removes the variable on Windows.
+  setEnv("HIPDNN_EP_ROCMLIR_PROBLEM_CACHE_RW", "");
+  CompileResult rwEmpty = compileOnce(scratch);
+  check(rwEmpty.ok && contains(rwEmpty.log, "not a recognized value") &&
+            contains(rwEmpty.log, "rocmlir_problem_cache_"),
+        "problem cache rw, empty value: warned, and the cache stays on");
+#endif
+  setEnv("HIPDNN_EP_ROCMLIR_PROBLEM_CACHE_RW", "OFF");
+  CompileResult rwDisabled = compileOnce(scratch);
+  check(rwDisabled.ok && !contains(rwDisabled.log, "PROBLEM_CACHE_RW") &&
+            !contains(rwDisabled.log, "problem cache"),
+        "problem cache rw, off word: the driver says nothing about it");
   unsetEnv("HIPDNN_EP_ROCMLIR_PROBLEM_CACHE_RW");
   CompileResult rwOff = compileOnce(scratch);
-  check(rwOff.ok && !contains(rwOff.log, "PROBLEM_CACHE_RW"),
+  check(rwOff.ok && !contains(rwOff.log, "problem cache"),
         "problem cache rw unset: the driver says nothing about it");
 
   unsetEnv(kDumpVar);

@@ -24,6 +24,7 @@
 
 #include "hip/Compiler/RocMlirAutotune.h"
 #include "hip/Compiler/RocMlirKernelCompiler.h"
+#include "hip/Compiler/RocMlirProblemCache.h"
 #include "hip/Conversion/OnnxToHip/Passes.h"
 #include "hip/Dialect/Transforms/Passes.h"
 #include "hip/Dialect/Transforms/Pipelines.h"
@@ -160,11 +161,16 @@ static void printUsage(llvm::raw_ostream &os, const char *prog) {
      << "                       Override the default quick autotune space "
         "and\n"
      << "                       embed the fastest GPU candidate. A given\n"
-     << "                       tuning type skips the shipped "
-        "problem-cache\n"
-     << "                       LUT. --enable-problem-cache-rw is still "
-        "consulted\n"
-     << "                       first.\n"
+     << "                       tuning type skips the shipped problem-cache\n"
+     << "                       LUT and the problem-cache JSON for hits: "
+        "every\n"
+     << "                       problem is searched, and its winner "
+        "replaces\n"
+     << "                       the JSON's row for that problem.\n"
+     << "                       HIPDNN_EP_ROCMLIR_AUTOTUNE does the same, "
+        "as in\n"
+     << "                       the ONNX Runtime provider; this flag "
+        "overrides it.\n"
      << "  --autotune-bench=adaptive|simple\n"
      << "                       How candidates are timed (default: "
         "adaptive, or\n"
@@ -186,24 +192,42 @@ static void printUsage(llvm::raw_ostream &os, const char *prog) {
      << "                       measured 4.2e-02 to 7.5e-02 ms, wider than "
         "the\n"
      << "                       differences being searched for.\n"
-     << "  --enable-problem-cache-rw <file.json>\n"
-     << "                       Read and update this LUT JSON (configs,\n"
-     << "                       points, fallbacks). It takes priority over\n"
-     << "                       the search and replaces the shipped table. An\n"
-     << "                       identical problem string is compiled as\n"
-     << "                       stored; any other problem is searched unless\n"
-     << "                       --enable-nearest-config is on. After a\n"
+     << "  --enable-problem-cache-rw[=0|false|off|no|1|true|on|yes]\n"
+     << "                       The problem-cache JSON (configs, points,\n"
+     << "                       fallbacks) is ON by default. The file name is\n"
+     << "                       always generated, one file per GPU arch:\n"
+     << "                       <cache dir>/hipep/rocmlir_problem_cache_"
+        "<arch>.json\n"
+     << "                       (HIPDNN_EP_ROCMLIR_PROBLEM_CACHE_DIR picks "
+        "the\n"
+     << "                       directory). The flag does not take a file.\n"
+     << "                       0, false, off or no turns it off; 1, true, "
+        "on\n"
+     << "                       or yes leaves it on, and so does a bare "
+        "flag.\n"
+     << "                       Any other value, an empty one included,\n"
+     << "                       leaves it on and prints a warning. Give the\n"
+     << "                       value with '=': the next argument is never\n"
+     << "                       taken as the value.\n"
+     << "                       HIPDNN_EP_ROCMLIR_PROBLEM_CACHE_RW sets the\n"
+     << "                       same switch for the shell and the ONNX "
+        "Runtime\n"
+     << "                       provider. A problem is looked up in\n"
+     << "                       the shipped LUT, then this compile's "
+        "winners,\n"
+     << "                       then the JSON, then searched. After a\n"
      << "                       successful compile the winners that the\n"
      << "                       search picked are merged into the file\n"
      << "                       itself, so the next compile reads them back.\n"
-     << "                       Tiles taken from the file are not written as\n"
+     << "                       Tiles taken from a table are not written as\n"
      << "                       winners. A missing or empty file is created.\n"
      << "                       A file that is not a LUT, is malformed, is\n"
      << "                       for another GPU, is read-only, is not a\n"
      << "                       regular file, is in a directory that cannot\n"
-     << "                       be written, or is a .fb stops the compile\n"
-     << "                       before it starts, with the file untouched. A\n"
-     << "                       failed write is a warning. The file is\n"
+     << "                       be written, or is a .fb is skipped with a\n"
+     << "                       warning, and the compile continues with the\n"
+     << "                       file untouched.\n"
+     << "                       A failed write is a warning. The file is\n"
      << "                       replaced atomically; with several processes\n"
      << "                       at once the last writer wins. Needs autotune.\n"
      << "                       problem_cache_to_fb.py compiles the JSON to a\n"
@@ -279,6 +303,12 @@ int main(int argc, char **argv) {
   // On unless HIP_ROCMLIR_SKIP_BENCHMARKING says otherwise: benchmarking is
   // the reason this tool exists, unlike the EP, which opts in.
   bool autotuneEnabled = true;
+  // The problem-cache switch (see RocMlirProblemCache.h): the environment's
+  // value, which --enable-problem-cache-rw[=value] overrides. Not set is on,
+  // with a generated file.
+  std::optional<std::string> problemCacheSwitch =
+      mlir::hip::problemCacheRwEnv();
+  bool problemCacheFlagSeen = false;
   mlir::hip::AutotuneOptions autotune;
   autotune.log = &llvm::errs();
   autotune.logPrefix = "[hip-rocmlir-compiler]";
@@ -286,6 +316,16 @@ int main(int argc, char **argv) {
   // Off unless HIPDNN_EP_ROCMLIR_NEAREST_CONFIG is set; --enable-nearest-config
   // turns it on for this run.
   autotune.nearestConfig = mlir::hip::rocMlirNearestConfigFromEnv();
+  // HIPDNN_EP_ROCMLIR_AUTOTUNE, as the provider reads it: any value is a
+  // tuning type, which skips the shipped LUT and the problem-cache JSON for
+  // hits. An unknown value warns and searches the quick space. --autotune[=...]
+  // below overrides it. It does not count as the flag for the stub-build error.
+  if (!hip_get_env("HIPDNN_EP_ROCMLIR_AUTOTUNE").empty()) {
+    autotune.tuningTypeProvided = true;
+    mlir::hip::AutotuneSpace envSpace = mlir::hip::AutotuneSpace::Quick;
+    if (mlir::hip::rocMlirAutotuneFromEnv(envSpace))
+      autotune.space = envSpace;
+  }
   for (int i = 1; i < argc; ++i) {
     std::string arg = argv[i];
     if (arg == "-o" && i + 1 < argc) {
@@ -325,17 +365,19 @@ int main(int argc, char **argv) {
         llvm::errs() << "error: invalid --autotune-warmup value\n";
         return 1;
       }
-    } else if (arg == "--enable-problem-cache-rw" && i + 1 < argc &&
-               argv[i + 1][0] != '-') {
-      autotune.problemCachePath = argv[++i];
-      autotune.problemCacheRewrite = true;
     } else if (arg == "--enable-problem-cache-rw") {
-      // No value, or the next argument is an option:
-      // `--enable-problem-cache-rw -o out` must not take `-o` as the file. A
-      // path that starts with '-' can be given as ./-name.
-      llvm::errs() << "error: --enable-problem-cache-rw needs a JSON file "
-                      "path\n";
-      return 1;
+      // A bare flag is on, which is also the default. The next argument is
+      // never taken as its value: use --enable-problem-cache-rw=<value>.
+      problemCacheFlagSeen = true;
+      problemCacheSwitch = "1";
+    } else if (llvm::StringRef(arg).starts_with("--enable-problem-cache-rw=")) {
+      // The same words as HIPDNN_EP_ROCMLIR_PROBLEM_CACHE_RW: 0, false, off
+      // and no turn it off; any other value, an empty one included, leaves it
+      // on with a warning. The file name is generated and is not an argument.
+      problemCacheFlagSeen = true;
+      problemCacheSwitch = llvm::StringRef(arg)
+                               .drop_front(strlen("--enable-problem-cache-rw="))
+                               .str();
     } else if (arg == "--enable-nearest-config") {
       autotune.nearestConfig = true;
     } else if (arg == "--autotune-runs" && i + 1 < argc) {
@@ -367,21 +409,27 @@ int main(int argc, char **argv) {
   }
   if (mlir::hip::rocMlirSkipBenchmarking())
     autotuneEnabled = false;
+  // Off only for an off word. An unrecognized value, an empty one included,
+  // leaves the cache on and warns.
+  bool problemCacheOn = true;
+  if (problemCacheSwitch) {
+    const mlir::hip::ProblemCacheRwValue kind =
+        mlir::hip::classifyProblemCacheRw(*problemCacheSwitch);
+    problemCacheOn = kind != mlir::hip::ProblemCacheRwValue::Off;
+    if (kind == mlir::hip::ProblemCacheRwValue::Unrecognized)
+      llvm::errs() << "warning: "
+                   << mlir::hip::problemCacheRwUnrecognizedMessage(
+                          *problemCacheSwitch)
+                   << "\n";
+  }
 #if !HIP_ROCMLIR_AUTOTUNE
-  if ((autotuneFlagSeen && autotuneEnabled) || autotune.problemCacheRewrite) {
+  if ((autotuneFlagSeen && autotuneEnabled) ||
+      (problemCacheFlagSeen && problemCacheOn)) {
     llvm::errs() << "error: autotune requires a real HIP build\n";
     return 1;
   }
   autotuneEnabled = false;
 #endif
-  // After the stub override. A HIP_ROCMLIR_AUTOTUNE=0 build leaves
-  // autotuneEnabled true until that block, and a problem cache without
-  // --autotune would otherwise be ignored with no warning.
-  if (!autotune.problemCachePath.empty() && !autotuneEnabled)
-    llvm::errs() << "warning: problem cache ignored because autotune is off"
-                 << (autotune.problemCacheRewrite
-                         ? "; the file is not updated\n"
-                         : "\n");
   if (inputFilename.empty() || outputPath.empty()) {
     printUsage(llvm::errs(), argv[0]);
     return 1;
@@ -463,6 +511,17 @@ int main(int argc, char **argv) {
   // The same arch and gemm accelerated types as CompilerDriver, so an offline
   // compile forms the same kernels (gemm-elementwise-gemm needs the types).
   const std::string arch = mlir::hip::resolveRocMlirArch();
+  // The generated problem-cache file for this arch, or none when it is off.
+  const mlir::hip::ProblemCacheRwSetting problemCache =
+      mlir::hip::resolveProblemCacheRw(arch, problemCacheSwitch);
+  // After the stub override. A HIP_ROCMLIR_AUTOTUNE=0 build leaves
+  // autotuneEnabled true until that block. Only a request is reported: the
+  // default-on cache stays quiet when there is no autotune to feed it.
+  if (problemCache.requested && !problemCache.path.empty() && !autotuneEnabled)
+    llvm::errs() << "warning: "
+                 << mlir::hip::problemCacheRwAutotuneOffMessage(
+                        problemCache.path)
+                 << "\n";
   const int64_t numCU = mlir::hip::resolveRocMlirNumCU();
   mlir::hip::FuseRocMlirAnchorPassOptions fuseOpts;
   fuseOpts.arch = arch;
@@ -569,8 +628,16 @@ int main(int argc, char **argv) {
   //
   // Declared in this scope because embedOpts only holds function_refs into it.
   std::optional<mlir::hip::RocMlirAutotuner> autotuner;
+  bool updateProblemCache = false;
 #if HIP_ROCMLIR_AUTOTUNE
   if (autotuneEnabled) {
+    // On by default, with the generated per-arch file. Off with 0, false, off
+    // or no, from the flag or HIPDNN_EP_ROCMLIR_PROBLEM_CACHE_RW.
+    if (!problemCache.path.empty()) {
+      autotune.problemCachePath = problemCache.path;
+      autotune.problemCacheRewrite = true;
+      updateProblemCache = true;
+    }
     autotuner.emplace(arch, autotune);
     if (!autotuner->isUsable()) {
       llvm::errs() << "error: autotune could not reach a HIP device\n";
@@ -579,10 +646,13 @@ int main(int argc, char **argv) {
     // Before the compile, so a file the rewrite would refuse costs nothing
     // rather than a whole search.
     std::string cacheError;
-    if (!autotuner->checkProblemCacheFile(cacheError)) {
-      llvm::errs() << "error: --enable-problem-cache-rw: " << cacheError
+    if (updateProblemCache && !autotuner->checkProblemCacheFile(cacheError)) {
+      // A file the rewrite would refuse is skipped, as the provider does, and
+      // the compile continues.
+      llvm::errs() << "warning: "
+                   << mlir::hip::problemCacheRwBadFileMessage(cacheError)
                    << "\n";
-      return 1;
+      updateProblemCache = false;
     }
     autotuner->installInto(embedOpts);
   }
@@ -614,10 +684,11 @@ int main(int argc, char **argv) {
   // failure here is a write error. It is reported, and the compile still
   // produces its output: the kernels are good, and the file is replaced
   // atomically, so the previous table is still in place.
-  if (autotuner && autotune.problemCacheRewrite &&
-      !autotuner->updateProblemCacheFile())
-    llvm::errs() << "warning: the problem cache was not updated; the output "
-                    "is written anyway\n";
+  if (autotuner && updateProblemCache && !autotuner->updateProblemCacheFile())
+    llvm::errs() << "warning: "
+                 << mlir::hip::problemCacheRwUpdateFailedMessage(
+                        problemCache.path)
+                 << "\n";
 
   // Stage 4: run the standard ONNX-to-HIP tail (shape inference, constant
   // externalization, bufferization, output-allocator rewrite, pooling, extern-
