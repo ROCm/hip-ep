@@ -106,6 +106,13 @@ int SelectHipDevice(const uint64_t *luids = nullptr, size_t luid_count = 0,
                     const int *ordinals = nullptr,
                     size_t ordinal_count = 0) noexcept;
 
+// Asks the host's "hip_device" plugin (symbol "require_hip_device") to run on
+// HIP device `ordinal`. Returns 0 on success, 1 when HIP has no such device,
+// 2 when the process already runs on another device, -1 when the host
+// registers no such plugin. `locked` receives the device the process runs on,
+// or -1.
+int RequireHipDevice(int ordinal, int *locked) noexcept;
+
 // hipHostMalloc(Mapped|Coherent) backed OrtAllocator. The factory keeps one
 // instance per (device memory type, device id) (typically one DEFAULT GPU
 // info and one HOST_ACCESSIBLE info — both currently route to the same

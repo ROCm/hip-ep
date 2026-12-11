@@ -34,6 +34,13 @@ int pickHipDevice(const std::vector<HipDeviceCandidate> &candidates,
                   const std::vector<uint64_t> &luids,
                   const std::vector<int> &ordinals);
 
+enum class HipDeviceRequest { Ok, Invalid, Conflict };
+
+// `locked` is the device already fixed for the process, or -1.
+HipDeviceRequest
+checkRequestedHipDevice(const std::vector<HipDeviceCandidate> &candidates,
+                        int locked, int ordinal);
+
 } // namespace mlir_compilation::customop
 
 #endif // HIP_DEVICE_SELECTION_H

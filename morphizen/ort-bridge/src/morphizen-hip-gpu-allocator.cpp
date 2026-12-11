@@ -175,6 +175,22 @@ int SelectHipDevice(const uint64_t *luids, size_t luid_count,
   return select ? select(luids, luid_count, ordinals, ordinal_count) : -1;
 }
 
+int RequireHipDevice(int ordinal, int *locked) noexcept {
+  using require_fn = int (*)(int, int *);
+  static const require_fn require = []() -> require_fn {
+    Plugin *plugin = Plugin::get("hip_device");
+    return plugin ? plugin->get_method<int, int, int *>("require_hip_device")
+                  : nullptr;
+  }();
+  if (require == nullptr) {
+    if (locked != nullptr) {
+      *locked = -1;
+    }
+    return -1;
+  }
+  return require(ordinal, locked);
+}
+
 // =============== HipGpuAllocator ===============
 
 HipGpuAllocator::HipGpuAllocator(const OrtMemoryInfo *memory_info,

@@ -23,4 +23,8 @@ static ::morphizen::StaticPluginRegister
 static ::morphizen::StaticPluginRegister __register_hip_device(
     "hip_device", "select_hip_device",
     reinterpret_cast<void *>(&mlir_compilation::customop::selectHipDevice));
+
+static ::morphizen::StaticPluginRegister __register_require_hip_device(
+    "hip_device", "require_hip_device",
+    reinterpret_cast<void *>(&mlir_compilation::customop::requireHipDevice));
 } // namespace

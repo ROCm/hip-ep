@@ -82,4 +82,16 @@ int pickHipDevice(const std::vector<HipDeviceCandidate> &candidates,
   return first != nullptr ? first->ordinal : 0;
 }
 
+HipDeviceRequest
+checkRequestedHipDevice(const std::vector<HipDeviceCandidate> &candidates,
+                        int locked, int ordinal) {
+  if (findByOrdinal(candidates, ordinal) == nullptr) {
+    return HipDeviceRequest::Invalid;
+  }
+  if (locked >= 0 && locked != ordinal) {
+    return HipDeviceRequest::Conflict;
+  }
+  return HipDeviceRequest::Ok;
+}
+
 } // namespace mlir_compilation::customop

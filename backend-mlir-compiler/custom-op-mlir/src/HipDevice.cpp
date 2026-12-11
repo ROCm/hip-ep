@@ -3,11 +3,11 @@
  * Licensed under the MIT License.
  */
 #include "HipDevice.h"
+#include "HipDeviceSelection.h"
 
 #ifdef HIPDNN_EP_LINK_HIP_HOST
 #include <hip/hip_runtime_api.h>
 
-#include "HipDeviceSelection.h"
 #include "LlvmIrJit.h"
 #include "hip/env.h"
 
@@ -126,6 +126,26 @@ int selectHipDevice(const uint64_t *luids, size_t luid_count,
   return *g_locked;
 }
 
+int requireHipDevice(int ordinal, int *locked) {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  const HipDeviceRequest result =
+      checkRequestedHipDevice(candidates(), g_locked.value_or(-1), ordinal);
+  if (result == HipDeviceRequest::Ok && !g_locked) {
+    g_locked = ordinal;
+    if (g_auto_used && ordinal != autoDevice()) {
+      LOG(WARNING) << "HIP device " << ordinal << " requested, but HIP device "
+                   << autoDevice() << " was already used before the request";
+    }
+    if (hipdnn_ep::env_enabled("HIPDNN_EP_DEBUG")) {
+      LOG(INFO) << "HIP device " << ordinal << " requested by device_id";
+    }
+  }
+  if (locked != nullptr) {
+    *locked = g_locked.value_or(-1);
+  }
+  return static_cast<int>(result);
+}
+
 void useSelectedHipDevice() { (void)hipSetDevice(selectHipDevice()); }
 
 std::string selectedHipDeviceArch() {
@@ -145,6 +165,13 @@ std::string selectedHipDeviceArch() {
 }
 #else
 int selectHipDevice(const uint64_t *, size_t, const int *, size_t) { return 0; }
+
+int requireHipDevice(int, int *locked) {
+  if (locked != nullptr) {
+    *locked = -1;
+  }
+  return static_cast<int>(HipDeviceRequest::Ok);
+}
 
 void useSelectedHipDevice() {}
 

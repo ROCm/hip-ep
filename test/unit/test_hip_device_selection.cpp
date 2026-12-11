@@ -80,6 +80,19 @@ void testListedAbsent() {
         "listed devices all absent: picked from all devices");
 }
 
+void testRequested() {
+  check(checkRequestedHipDevice(kMixed, -1, 2) == HipDeviceRequest::Ok,
+        "requested, nothing fixed: ok even when unsupported");
+  check(checkRequestedHipDevice(kMixed, 1, 1) == HipDeviceRequest::Ok,
+        "requested the fixed device: ok");
+  check(checkRequestedHipDevice(kMixed, 1, 0) == HipDeviceRequest::Conflict,
+        "requested another device than the fixed one: conflict");
+  check(checkRequestedHipDevice(kMixed, -1, 3) == HipDeviceRequest::Invalid,
+        "requested ordinal out of range: invalid");
+  check(checkRequestedHipDevice(kMixed, 1, -1) == HipDeviceRequest::Invalid,
+        "requested negative ordinal: invalid");
+}
+
 } // namespace
 
 int main() {
@@ -89,6 +102,7 @@ int main() {
   testTie();
   testFallback();
   testListedAbsent();
+  testRequested();
   if (g_failures != 0) {
     std::printf("%d failure(s)\n", g_failures);
     return 1;

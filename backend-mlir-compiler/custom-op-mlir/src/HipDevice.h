@@ -19,6 +19,12 @@ namespace mlir_compilation::customop {
 int selectHipDevice(const uint64_t *luids = nullptr, size_t luid_count = 0,
                     const int *ordinals = nullptr, size_t ordinal_count = 0);
 
+// Fixes the explicitly requested `ordinal` for the process, regardless of its
+// architecture. Returns a HipDeviceRequest value: Ok, Invalid when HIP has no
+// such device, or Conflict when another device is already fixed. `locked`
+// receives the fixed device, or -1.
+int requireHipDevice(int ordinal, int *locked);
+
 // Makes selectHipDevice() the calling thread's current HIP device.
 void useSelectedHipDevice();
 
