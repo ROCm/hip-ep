@@ -34,6 +34,7 @@ add_library(HipDialectTransforms STATIC
   fusion_pattern/runtime_shape.cpp
   fusion_pattern/swiglu_fusion.cpp
   fusion_pattern/scaled_masked_softmax_fusion.cpp
+  fusion_pattern/decomposed_attention_fusion.cpp
   fusion_pattern/transpose_removal/transpose_removal.cpp
   AddHipContextArg.cpp
   AssignOpStateSlots.cpp

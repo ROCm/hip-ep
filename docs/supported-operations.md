@@ -34,6 +34,7 @@ The conversion registrations in `lib/Conversion/OnnxToHip/OnnxToHip.cpp` and the
 | Elementwise BatchNormalization (`hip.sub`, `hip.mul`, `hip.mul`, `hip.add`) | Fused by `hip-fusion-transform` into `hip.batch_norm`; the scale and the bias are optional |
 | SwiGLU (`hip.sigmoid` followed by two `hip.mul`) | Fused by `hip-fusion-transform` into one custom HIP kernel when the tensors are identical f16/f32/bf16/f64, each dynamic axis traces to the same runtime extent, and the intermediates have no other value uses |
 | GEGLU (two last-axis halves + exact GELU + Mul) | Fused by `hip-fusion-transform` into one custom HIP kernel. f16/f32; static last axis |
+| Scaled-dot-product attention (two `hip.matmul` around a last-axis `hip.miopen.softmax`, over `hip.transpose` views of `[B, S, N, H]` tensors, with optional scalar `hip.mul`/`hip.div` factors on Q, K or the scores) | Fused by `hip-fusion-transform` into `hip.multi_head_attention`, whose flash kernel never materializes the scores. Static fp16, no mask, unscaled V, `Sq > 1`, head dim `<= 256`, positive scale. Not in the rocMLIR flow, which outlines the matmuls into kernels before this pass runs |
 | BiasGelu (`com.microsoft`) | Custom HIP kernel |
 | FastGelu (`com.microsoft`) | Custom HIP kernel |
 | Reciprocal | Custom HIP kernel |
@@ -188,9 +189,3 @@ These operations are handled through standard MLIR transformations and generally
 ## Fusion and preprocessing
 
 The frontend also recognizes or simplifies selected patterns before operation conversion, including approximate/FastGelu chains, Erf-based Gelu chains, the exported GroupNorm decomposition (Reshape to `[0, G, -1]`, InstanceNormalization with unit scale and zero bias, Reshape back, per-channel Mul/Add and an optional SiLU, fused into one GroupNorm; the unit scale and zero bias must be inline constants, so an initializer above the ORT bridge copy threshold keeps the unfused form), supported Pow forms, LpNormalization decompositions, CastLike simplification, and model-exporter cleanup patterns.
-
-These exporter spellings of larger blocks are rewritten so the whole block runs as one operation:
-
-| Pattern | Rewritten to | Conditions |
-|---|---|---|
-| Scaled-dot-product attention as primitives: Q/K/V `Transpose`s of `[B, S, N, H]` projections, a scalar scale on Q, K or the scores (`Mul`, `Div` or `Mul(Reciprocal)`), `MatMul`, last-axis `Softmax`, `MatMul`, output `Transpose` | `MultiHeadAttention` (`com.microsoft`), whose flash kernel never materializes the scores | Static fp16 shapes, no mask, `Sq > 1`, head dim `<= 256` |

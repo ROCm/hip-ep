@@ -5,10 +5,11 @@
 
 """Primitive scaled-dot-product attention, as diffusers exports it, against CPU.
 
-The graph is Transpose / Mul / MatMul / Softmax / MatMul over the projections,
-which the frontend rewrites into com.microsoft.MultiHeadAttention and so runs
-on its flash kernel. The cases are the SD1.5 UNet's self- and cross-attention
-at its head sizes 40, 80 and 160.
+The graph is Transpose / scale / MatMul / Softmax / MatMul over the
+projections, which hip-fusion-transform folds into one MultiHeadAttention that
+runs on its flash kernel. The cases are the SD1.5 UNet's self- and
+cross-attention at its head sizes 40, 80 and 160, the scale in each place an
+export puts it, and the UNet's 64x64 level at full size.
 """
 
 import numpy as np
@@ -25,8 +26,13 @@ def _const(name, array):
     return numpy_helper.from_array(np.asarray(array), name=name)
 
 
-def _make_attention_model(batch, sq, skv, heads, head_dim):
-    """SD-style attention: d^-1/4 on Q and on K^T, BSNH in and out."""
+def _make_attention_model(batch, sq, skv, heads, head_dim, scale_at="split"):
+    """SD-style attention over [B, S, N*H] projections, BSNH in and out.
+
+    scale_at places the 1/sqrt(head_dim) factor: "split" multiplies Q and K^T
+    by head_dim^-1/4 each, as diffusers does; "div" divides the scores by
+    sqrt(head_dim); "reciprocal" multiplies them by Reciprocal(sqrt(head_dim)).
+    """
     hidden = heads * head_dim
     q = helper.make_tensor_value_info("q", F16, [batch, sq, hidden])
     k = helper.make_tensor_value_info("k", F16, [batch, skv, hidden])
@@ -35,24 +41,55 @@ def _make_attention_model(batch, sq, skv, heads, head_dim):
     inits = [
         _const("split", np.array([batch, -1, heads, head_dim], np.int64)),
         _const("merge", np.array([batch, sq, hidden], np.int64)),
-        _const("s", np.array([head_dim**-0.25], np.float16)),
     ]
     nodes = [
         helper.make_node("Reshape", ["q", "split"], ["qr"]),
         helper.make_node("Transpose", ["qr"], ["qt"], perm=[0, 2, 1, 3]),
-        helper.make_node("Mul", ["qt", "s"], ["qs"]),
         helper.make_node("Reshape", ["k", "split"], ["kr"]),
         helper.make_node("Transpose", ["kr"], ["kt"], perm=[0, 2, 3, 1]),
-        helper.make_node("Mul", ["kt", "s"], ["ks"]),
         helper.make_node("Reshape", ["v", "split"], ["vr"]),
         helper.make_node("Transpose", ["vr"], ["vt"], perm=[0, 2, 1, 3]),
-        helper.make_node("MatMul", ["qs", "ks"], ["scores"]),
-        helper.make_node("Softmax", ["scores"], ["probs"], axis=-1),
+    ]
+    query, key, scores = "qt", "kt", "scores"
+    if scale_at == "split":
+        inits.append(_const("s", np.array([head_dim**-0.25], np.float16)))
+        nodes += [
+            helper.make_node("Mul", ["qt", "s"], ["qs"]),
+            helper.make_node("Mul", ["kt", "s"], ["ks"]),
+        ]
+        query, key = "qs", "ks"
+    nodes.append(helper.make_node("MatMul", [query, key], ["scores"]))
+    if scale_at == "div":
+        inits.append(_const("d", np.array(np.sqrt(head_dim), np.float16)))
+        nodes.append(helper.make_node("Div", ["scores", "d"], ["scaled"]))
+        scores = "scaled"
+    elif scale_at == "reciprocal":
+        inits.append(_const("d", np.array([np.sqrt(head_dim)], np.float16)))
+        nodes += [
+            helper.make_node("Reciprocal", ["d"], ["r"]),
+            helper.make_node("Mul", ["scores", "r"], ["scaled"]),
+        ]
+        scores = "scaled"
+    nodes += [
+        helper.make_node("Softmax", [scores], ["probs"], axis=-1),
         helper.make_node("MatMul", ["probs", "vt"], ["o"]),
         helper.make_node("Transpose", ["o"], ["ot"], perm=[0, 2, 1, 3]),
         helper.make_node("Reshape", ["ot", "merge"], ["out"]),
     ]
     return make_model_from_nodes(nodes, [q, k, v], [out], initializers=inits)
+
+
+def _run(model_runner, batch, sq, skv, heads, head_dim, scale_at="split"):
+    model = _make_attention_model(batch, sq, skv, heads, head_dim, scale_at)
+    rng = np.random.default_rng(11)
+    hidden = heads * head_dim
+    q = rng.standard_normal((batch, sq, hidden)).astype(np.float16)
+    k = rng.standard_normal((batch, skv, hidden)).astype(np.float16)
+    v = rng.standard_normal((batch, skv, hidden)).astype(np.float16)
+    actual, expected = model_runner.run_sample(model, [q, k, v])
+    # The reference rounds the scaled operands and the scores to fp16 before
+    # the softmax; the flash kernel accumulates the scores in fp32.
+    compare_outputs(actual, expected, atol=1e-2, rtol=1e-2)
 
 
 class TestDecomposedAttention:
@@ -67,14 +104,13 @@ class TestDecomposedAttention:
         ],
     )
     def test_sd_attention(self, model_runner, sq, skv, head_dim):
-        batch, heads = 2, 8
-        model = _make_attention_model(batch, sq, skv, heads, head_dim)
-        rng = np.random.default_rng(11)
-        hidden = heads * head_dim
-        q = rng.standard_normal((batch, sq, hidden)).astype(np.float16)
-        k = rng.standard_normal((batch, skv, hidden)).astype(np.float16)
-        v = rng.standard_normal((batch, skv, hidden)).astype(np.float16)
-        actual, expected = model_runner.run_sample(model, [q, k, v])
-        # The reference rounds Q*s, K*s and the scores to fp16 before the
-        # softmax; the flash kernel accumulates the scores in fp32.
-        compare_outputs(actual, expected, atol=1e-2, rtol=1e-2)
+        _run(model_runner, 2, sq, skv, 8, head_dim)
+
+    @pytest.mark.parametrize("scale_at", ["split", "div", "reciprocal"])
+    def test_scale_placement(self, model_runner, scale_at):
+        _run(model_runner, 2, 128, 77, 8, 80, scale_at)
+
+    def test_full_resolution(self, model_runner):
+        """The 64x64 level of a 512x512 image, one batch item: 4096 queries
+        and keys, the size the fusion is for."""
+        _run(model_runner, 1, 4096, 4096, 8, 40)

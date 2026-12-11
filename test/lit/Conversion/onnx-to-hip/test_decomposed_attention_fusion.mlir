@@ -3,14 +3,18 @@
 
 // ============================================================================
 // TEST PURPOSE:
-// Verify that primitive scaled-dot-product attention (Transpose / scale /
-// MatMul / Softmax / MatMul / Transpose over BSNH projections) is rewritten to
-// com.microsoft.MultiHeadAttention and so lowered to hip.multi_head_attention,
-// with the scale folded from wherever the export put it, and that shapes the
-// flash path does not take keep their primitive form.
+// Verify that the exporter spellings of primitive scaled-dot-product attention
+// (Transpose / scale / MatMul / Softmax / MatMul / Transpose over BSNH
+// projections, as PyTorch exports a diffusers attention block) lower to the
+// HIP form that hip-fusion-transform folds into one hip.multi_head_attention,
+// with the scale folded from wherever the export put it, and that a softmax
+// the conversion cannot prove to be over the last axis, or a shape the flash
+// path does not take, keeps its primitive form. The pattern itself is tested
+// in test/lit/Transforms/HipFusionTransform/decomposed_attention.mlir.
 // ============================================================================
 
-// RUN: hip-mlir-opt %s --hip-add-context-arg --convert-onnx-to-hip | FileCheck %s
+// RUN: hip-mlir-opt %s --hip-add-context-arg --convert-onnx-to-hip \
+// RUN:   --hip-fusion-transform | FileCheck %s
 
 module {
   func.func @main_graph(%arg0: tensor<1x1xf16>) -> tensor<1x1xf16> {
@@ -18,15 +22,16 @@ module {
   }
 
   // diffusers-style self-attention: H^-1/4 on both Q and K^T, K^T as one
-  // [0, 2, 3, 1] Transpose. B=2, S=64, N=2, H=40.
+  // [0, 2, 3, 1] Transpose. B=2, S=64, N=2, H=40. The op reads the
+  // projections themselves.
   // CHECK-LABEL: func.func @self_attention_split_scale
+  // CHECK-SAME: (%[[CTX:.*]]: !hip.context, %[[Q:.*]]: tensor<2x64x80xf16>, %[[K:.*]]: tensor<2x64x80xf16>, %[[V:.*]]: tensor<2x64x80xf16>)
   // CHECK-NOT: hip.miopen.softmax
   // CHECK-NOT: hip.transpose
-  // CHECK: hip.multi_head_attention
-  // CHECK-SAME: tensor<2x64x80xf16>, tensor<2x64x80xf16>, tensor<2x64x80xf16>
+  // CHECK: hip.multi_head_attention(%[[CTX]]) ins(%[[Q]], %[[K]], %[[V]] : tensor<2x64x80xf16>, tensor<2x64x80xf16>, tensor<2x64x80xf16>)
   // CHECK-SAME: num_heads = 2
   // CHECK-SAME: scale = 0.158169
-  // CHECK-NOT: hip.miopen.softmax
+  // CHECK-NOT: hip.{{miopen.softmax|matmul|transpose}}
   // CHECK: return
   func.func @self_attention_split_scale(%q: tensor<2x64x80xf16>,
                                         %k: tensor<2x64x80xf16>,
@@ -49,9 +54,10 @@ module {
     return %ot : tensor<2x64x2x40xf16>
   }
 
-  // Cross-attention (Skv != Sq) with the scale as a Div on the scores and K^T
-  // spelled Transpose(BNSH, [0, 1, 3, 2]); the output stays BNSH, so a
-  // Transpose is emitted for it.
+  // Cross-attention (Skv != Sq) with the scale as a Div on the scores, which
+  // the conversion turns into a Mul by a Reciprocal, and K^T spelled
+  // Transpose(BNSH, [0, 1, 3, 2]), which it folds into the MatMul's transB.
+  // The output stays BNSH, so a Transpose is emitted for it.
   // CHECK-LABEL: func.func @cross_attention_score_div
   // CHECK-NOT: hip.miopen.softmax
   // CHECK: hip.multi_head_attention
@@ -59,7 +65,7 @@ module {
   // CHECK-SAME: num_heads = 4
   // CHECK-SAME: scale = 2.500000e-01
   // CHECK: hip.transpose
-  // CHECK-NOT: hip.miopen.softmax
+  // CHECK-NOT: hip.{{miopen.softmax|matmul|reciprocal}}
   // CHECK: return
   func.func @cross_attention_score_div(%q: tensor<1x32x64xf16>,
                                        %k: tensor<1x7x64xf16>,
@@ -87,6 +93,7 @@ module {
   // CHECK-LABEL: func.func @softmax_not_last_axis
   // CHECK-NOT: hip.multi_head_attention
   // CHECK: "onnx.Softmax"
+  // CHECK-NOT: hip.multi_head_attention
   func.func @softmax_not_last_axis(%q: tensor<1x8x2x16xf16>,
                                    %k: tensor<1x8x2x16xf16>,
                                    %v: tensor<1x8x2x16xf16>)
@@ -100,10 +107,32 @@ module {
     return %o : tensor<1x2x8x16xf16>
   }
 
+  // A Softmax without `axis` normalizes over axis 1 before opset 13 and over
+  // the last axis from it, and the op carries no opset, so the conversion
+  // leaves it as onnx.Softmax and the chain is not fused.
+  // CHECK-LABEL: func.func @softmax_default_axis
+  // CHECK-NOT: hip.multi_head_attention
+  // CHECK: "onnx.Softmax"(%{{.*}}) : (tensor<1x2x8x8xf16>) -> tensor<1x2x8x8xf16>
+  // CHECK-NOT: hip.multi_head_attention
+  func.func @softmax_default_axis(%q: tensor<1x8x2x16xf16>,
+                                  %k: tensor<1x8x2x16xf16>,
+                                  %v: tensor<1x8x2x16xf16>)
+      -> tensor<1x8x2x16xf16> {
+    %qt = "onnx.Transpose"(%q) {perm = [0, 2, 1, 3]} : (tensor<1x8x2x16xf16>) -> tensor<1x2x8x16xf16>
+    %kt = "onnx.Transpose"(%k) {perm = [0, 2, 3, 1]} : (tensor<1x8x2x16xf16>) -> tensor<1x2x16x8xf16>
+    %vt = "onnx.Transpose"(%v) {perm = [0, 2, 1, 3]} : (tensor<1x8x2x16xf16>) -> tensor<1x2x8x16xf16>
+    %s = "onnx.MatMul"(%qt, %kt) : (tensor<1x2x8x16xf16>, tensor<1x2x16x8xf16>) -> tensor<1x2x8x8xf16>
+    %p = "onnx.Softmax"(%s) : (tensor<1x2x8x8xf16>) -> tensor<1x2x8x8xf16>
+    %o = "onnx.MatMul"(%p, %vt) : (tensor<1x2x8x8xf16>, tensor<1x2x8x16xf16>) -> tensor<1x2x8x16xf16>
+    %ot = "onnx.Transpose"(%o) {perm = [0, 2, 1, 3]} : (tensor<1x2x8x16xf16>) -> tensor<1x8x2x16xf16>
+    return %ot : tensor<1x8x2x16xf16>
+  }
+
   // A head dimension past the flash kernel's 256 keeps the primitive path.
   // CHECK-LABEL: func.func @head_dim_too_wide
   // CHECK-NOT: hip.multi_head_attention
   // CHECK: hip.miopen.softmax
+  // CHECK-NOT: hip.multi_head_attention
   func.func @head_dim_too_wide(%q: tensor<1x16x1x512xf16>,
                                %k: tensor<1x16x1x512xf16>,
                                %v: tensor<1x16x1x512xf16>)

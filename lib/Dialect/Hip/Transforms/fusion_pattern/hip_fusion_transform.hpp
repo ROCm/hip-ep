@@ -31,6 +31,7 @@
 #include "hip/Dialect/Hip/IR/HipDialect.h"
 
 #include "batch_norm_fusion.hpp"
+#include "decomposed_attention_fusion.hpp"
 #include "fusion_utils.hpp"
 #include "geglu_fusion.hpp"
 #include "gelu_fusion.hpp"
@@ -866,8 +867,11 @@ constexpr unsigned kBatchNormFusionBenefit = 2;
 /// The only pattern rooted at `hip.linear_attention`.
 constexpr unsigned kLinearAttentionGroupFoldBenefit = 1;
 
-/// The only pattern rooted at `hip.miopen.softmax`.
+/// Both rooted at `hip.miopen.softmax`, but no softmax satisfies both: the
+/// scaled masked softmax fusion needs the `hip.where` frame mask in front of
+/// it, the decomposed attention fusion an unmasked `hip.matmul`.
 constexpr unsigned kScaledMaskedSoftmaxFusionBenefit = 1;
+constexpr unsigned kDecomposedAttentionFusionBenefit = 1;
 
 /// apply this directory's patterns to every function body in module, failure
 /// means the embedded PDLL patterns will not parse or the driver failed
@@ -896,6 +900,8 @@ inline mlir::LogicalResult run(mlir::ModuleOp module,
       patterns, mlir::PatternBenefit(kLinearAttentionGroupFoldBenefit));
   populateScaledMaskedSoftmaxFusionPattern(
       patterns, mlir::PatternBenefit(kScaledMaskedSoftmaxFusionBenefit));
+  populateDecomposedAttentionFusionPattern(
+      patterns, mlir::PatternBenefit(kDecomposedAttentionFusionBenefit));
 
   // pdl patterns here
   if (pdlBuffer.getBufferSize() != 0) {
