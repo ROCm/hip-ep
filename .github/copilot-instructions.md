@@ -98,7 +98,7 @@ mergeable or its CI is green on an older base.
   report a PR as safe to merge on this point without evidence.
 
 A workflow posts these facts as a comment, computed by a script rather than
-inferred by a model. The design is in `docs/pr_ai_review.md` (added by PR 3/5).
+inferred by a model. The design is in `docs/pr_ai_review.md`.
 
 ## Problem and root cause
 
