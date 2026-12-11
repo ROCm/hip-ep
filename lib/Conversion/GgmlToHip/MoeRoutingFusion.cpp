@@ -294,7 +294,7 @@ struct FuseMoeRouting final : OpRewritePattern<ggml::ReshapeOp> {
 
     auto route = MoeRouteOp::create(
         rewriter, selected.getLoc(), TypeRange{weightsType, idsType}, *context,
-        match.logits, ValueRange{weightsInit, idsInit},
+        match.logits, /*bias=*/Value(), ValueRange{weightsInit, idsInit},
         rewriter.getI64IntegerAttr(match.k),
         rewriter.getStringAttr(
             match.gate == HIP_MOE_ROUTE_GATE_SOFTMAX ? "softmax" : "none"),

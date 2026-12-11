@@ -158,12 +158,24 @@ func.func @strided_gather(%ctx: !hip.context, %rows: memref<1x1x2x8xf32, 1>,
 // CHECK-DAG: %[[K:.*]] = llvm.mlir.constant(8 : i64) : i64
 // CHECK-DAG: %[[FLOOR:.*]] = llvm.mlir.constant({{.*}}e-05 : f32) : f32
 // CHECK-DAG: %[[SCALE:.*]] = llvm.mlir.constant(2.500000e+00 : f32) : f32
-// CHECK: llvm.call @wrap_moe_route({{.*}}, %[[EXPERTS]], %[[K]], %{{.*}}, %[[FLOOR]], %{{.*}}, %[[SCALE]], %{{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, f32, i64, f32, i64) -> i32
+// CHECK: llvm.call @wrap_moe_route({{.*}}, %[[EXPERTS]], %[[K]], %{{.*}}, %[[FLOOR]], %{{.*}}, %[[SCALE]], %{{.*}}, %{{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, f32, i64, f32, i64, !llvm.ptr) -> i32
 func.func @routing(%ctx: !hip.context, %logits: memref<1x1x?x128xf32, 1>,
                    %w: memref<1x1x?x8xf32, 1>, %ids: memref<1x1x?x8xi32, 1>) {
   hip.moe_route(%ctx) ins(%logits : memref<1x1x?x128xf32, 1>)
     outs(%w, %ids : memref<1x1x?x8xf32, 1>, memref<1x1x?x8xi32, 1>)
     {k = 8 : i64, gate = "softmax", denominator_floor = 6.1e-05 : f32,
      scale = 2.5 : f32, additive_floor = true}
+  return
+}
+
+// CHECK-LABEL: llvm.func @sigmoid_routing
+func.func @sigmoid_routing(%ctx: !hip.context, %logits: memref<1x1x?x256xf32, 1>,
+                           %bias: memref<1x1x1x256xf32, 1>,
+                           %w: memref<1x1x?x8xf32, 1>, %ids: memref<1x1x?x8xi32, 1>) {
+  hip.moe_route(%ctx) ins(%logits : memref<1x1x?x256xf32, 1>)
+    bias(%bias : memref<1x1x1x256xf32, 1>)
+    outs(%w, %ids : memref<1x1x?x8xf32, 1>, memref<1x1x?x8xi32, 1>)
+    {k = 8 : i64, gate = "sigmoid", denominator_floor = 6.1e-05 : f32,
+     scale = 2.5 : f32}
   return
 }
