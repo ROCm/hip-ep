@@ -272,23 +272,30 @@ endfunction()
 
 # The ggml path's kernel tables + resolvers (HIPDNN_EP_BUILD_GGML), built as
 # GQA's: hip_token_major_gqa's kernel choice (autotune/token_major_gqa) and
-# K-quant MMQ's tile width (autotune/kquant_mmq), each lut/<arch>.fb embedded
+# K-quant MMQ's tile width (autotune/kquant_mmq) and MMVQ's launch
+# (autotune/kquant_mmvq), each lut/<arch>.fb embedded
 # by _emit_lut_registry; an arch without one gets an empty registry and the
 # resolvers' heuristics.
 set(_token_major_gqa_autotune_dir
     ${CMAKE_CURRENT_SOURCE_DIR}/hip/autotune/token_major_gqa)
 set(_kquant_mmq_autotune_dir ${CMAKE_CURRENT_SOURCE_DIR}/hip/autotune/kquant_mmq)
+set(_kquant_mmvq_autotune_dir
+    ${CMAKE_CURRENT_SOURCE_DIR}/hip/autotune/kquant_mmvq)
 
 function(_ggml_autotune_sources arch out_var)
     _emit_lut_registry(${arch} ${_token_major_gqa_autotune_dir}
         kTokenMajorGqaLut _gqa_gen)
     _emit_lut_registry(${arch} ${_kquant_mmq_autotune_dir} kKquantMmqLut
         _mmq_gen)
+    _emit_lut_registry(${arch} ${_kquant_mmvq_autotune_dir} kKquantMmvqLut
+        _mmvq_gen)
     set(${out_var}
         ${_token_major_gqa_autotune_dir}/token_major_gqa_autotune.cpp
         ${_gqa_gen}
         ${_kquant_mmq_autotune_dir}/kquant_mmq_autotune.cpp
         ${_mmq_gen}
+        ${_kquant_mmvq_autotune_dir}/kquant_mmvq_autotune.cpp
+        ${_mmvq_gen}
         PARENT_SCOPE)
 endfunction()
 

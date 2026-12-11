@@ -1,0 +1,45 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+// Licensed under the MIT License.
+
+// K-quant MMVQ (one or a few activation rows: a decode step's products)
+// offline autotune lookup table: the lanes an output column takes and the
+// threads a workgroup holds, per measured product.
+//
+// kquant_mmq_autotune.fbs's layout: a config is two small numbers, so there
+// is no pool. A lookup matches the product's kind and weight format exactly
+// (each its own kernel instantiation) and takes the nearest measured point
+// over the numeric dims; see README.md.
+
+namespace hipdnn_ep.kquant_mmvq_autotune.fbs;
+
+struct KquantMmvqTunePoint {
+  // Exact-match key: KquantMmvqKind (kquant_mmvq_autotune.h) and
+  // hip_kquant_format_t (hip/kquant_abi.h; a GLU's gate format).
+  kind: ubyte;
+  format: ubyte;
+  // The measured winner: lanes an output column (0: a wave, 8, 16) and
+  // threads a workgroup.
+  lanes: ubyte;
+  threads: uint16;
+  routes: uint16; // the routes of a token (selected experts); 1 unrouted
+  rows: uint32;   // N, output features
+  k: uint32;      // reduction length
+}
+
+table KquantMmvqAutotuneLut {
+  schema_version: uint32 = 1;
+  gpu_arch: string;    // must equal the running device, e.g. "gfx1151"
+  rocm_version: int32; // advisory
+  kernel_abi: string;  // "kquant-mmvq-v1"
+  model_key: string;   // provenance label for logging
+
+  //   d = sqrt( sum (w_dim * log2(query_dim / point_dim))^2 )
+  weight_rows: float = 1.0;
+  weight_k: float = 1.0;
+  weight_routes: float = 1.0;
+
+  points: [KquantMmvqTunePoint];
+}
+
+root_type KquantMmvqAutotuneLut;
+file_identifier "KMVL";
