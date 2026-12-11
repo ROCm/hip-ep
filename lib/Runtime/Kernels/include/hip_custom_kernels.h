@@ -67,7 +67,7 @@ extern "C" {
  * Only Q and NEW K rotate, with FP16 storage rounding; V and old K do not.
  * local_window_size <= 0 means full causal history, W>0 includes current token.
  * scale=0 selects 1/sqrt(D); finite positive scale is used unchanged.
- * softcap=0 only. Prefill D256 with positive window is unsupported.
+ * softcap=0 only.
  * D: 64/96/128/256. Decode Hq/Hkv: 1/2/3/4/5/6/8/16, plus 9 at D128.
  * Prefill accepts positive integer Hq/Hkv. The public entry uses a geometry
  * heuristic; decode adapts splits on device to the effective length/window (up to 64).
