@@ -600,6 +600,14 @@ static LogicalResult verifyGatedDeltaNetGgml(Operation *op, Value query,
   return success();
 }
 
+/// The output rows the attention fills, B * T, when both are static.
+static std::optional<int64_t> getGatedDeltaNetGgmlAttentionRows(Value value) {
+  auto valueType = cast<ShapedType>(value.getType());
+  if (valueType.isDynamicDim(0) || valueType.isDynamicDim(1))
+    return std::nullopt;
+  return valueType.getDimSize(0) * valueType.getDimSize(1);
+}
+
 LogicalResult GatedDeltaNetGgmlOp::verify() {
   if (failed(verifyDpsMode(*this)) ||
       failed(verifyGatedDeltaNetGgml(*this, getQuery(), getKey(), getValue(),
@@ -608,6 +616,20 @@ LogicalResult GatedDeltaNetGgmlOp::verify() {
     return failure();
   if (getSnapshots() <= 0)
     return emitOpError("requires at least one snapshot");
+  // The kernel writes the snapshots after the attention without knowing the
+  // buffer's size.
+  auto valueType = cast<ShapedType>(getValue().getType());
+  const int64_t rows = cast<ShapedType>(getOutput().getType()).getDimSize(2);
+  const std::optional<int64_t> attentionRows =
+      getGatedDeltaNetGgmlAttentionRows(getValue());
+  if (attentionRows && !ShapedType::isDynamic(rows)) {
+    const int64_t expected = *attentionRows + getSnapshots() *
+                                                  valueType.getDimSize(0) *
+                                                  valueType.getDimSize(3);
+    if (rows != expected)
+      return emitOpError() << "requires B * T + snapshots * B * D = "
+                           << expected << " output rows, got " << rows;
+  }
   return success();
 }
 
@@ -619,6 +641,13 @@ LogicalResult GatedDeltaNetGgmlCacheOp::verify() {
                                      getGate(), getBeta(), getState(),
                                      getOutputs()[0])))
     return failure();
+  const int64_t rows =
+      cast<ShapedType>(getOutputs()[0].getType()).getDimSize(2);
+  const std::optional<int64_t> attentionRows =
+      getGatedDeltaNetGgmlAttentionRows(getValue());
+  if (attentionRows && !ShapedType::isDynamic(rows) && rows < *attentionRows)
+    return emitOpError() << "requires at least B * T = " << *attentionRows
+                         << " rows in outputs[0], got " << rows;
   Value cache = getOutputs()[1];
   auto cacheType = cast<ShapedType>(cache.getType());
   if (!hasIdentityMemRefLayout(cache) || !cacheType.getElementType().isF32() ||
@@ -628,12 +657,17 @@ LogicalResult GatedDeltaNetGgmlCacheOp::verify() {
     return emitOpError("requires the cache it copies of the cache's type");
   if (getSnapshots() <= 0 || getFirstElement() < 0 || getSlotStride() < 0)
     return emitOpError("requires a slot and non-negative offsets");
-  // Every slot lies in the cache when the sequences are known.
+  // Every slot lies in the cache, and no two overlap, when the sequences are
+  // known.
   auto valueType = cast<ShapedType>(getValue().getType());
   const int64_t sequences = valueType.getDimSize(0);
   if (!ShapedType::isDynamic(sequences)) {
     const int64_t width = valueType.getDimSize(3);
     const int64_t state = sequences * valueType.getDimSize(2) * width * width;
+    if (getSnapshots() > 1 && getSlotStride() < state)
+      return emitOpError() << "requires slot_stride >= B * Hv * D * D = "
+                           << state << " with several snapshots, got "
+                           << getSlotStride();
     if (getFirstElement() + (getSnapshots() - 1) * getSlotStride() + state >
         cacheType.getNumElements())
       return emitOpError("requires every slot in the cache");
