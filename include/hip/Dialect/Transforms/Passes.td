@@ -227,6 +227,14 @@ def HoistPointwiseOverUpsamplePass
     upsampled operands, all shapes static; an integer divide or modulo is left
     in place.
 
+    The same holds for a chain of such ops in which each is the only reader of
+    the one before: the op moves in front of the part of the chain that all
+    its operands share. A chain that keeps the element count is taken when two
+    operands come through it, so that one chain is left: a DepthToSpace is a
+    reshape, a transpose and a reshape, and
+    `Add(DepthToSpace(a), DepthToSpace(b))` becomes `DepthToSpace(Add(a, b))`.
+    With one operand the chain must return more elements than it reads.
+
     Pipeline placement: in the shared ONNX-to-HIP head, after
     `--convert-onnx-to-hip`, so that on the rocMLIR path the fusion sees the
     op next to the producer of the upsample input.
