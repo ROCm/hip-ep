@@ -119,17 +119,17 @@ func.func @store_rows(%state: tensor<1x1x16x8xf32, #state>,
 
 // -----
 
-// I32 row indices (the slots a convolution's states are written to), cast
-// to the scatter's I64.
+// I32 row indices (the slots a convolution's states are written to), as
+// they are.
 
 #state = #ggml.layout<ne = [8, 4, 1, 1], nb = [4, 32, 128, 128], offset = 0>
 #rows = #ggml.layout<ne = [8, 2, 1, 1], nb = [4, 32, 64, 64], offset = 0>
 #ids = #ggml.layout<ne = [2, 1, 1, 1], nb = [4, 8, 8, 8], offset = 0>
 
 // CHECK-LABEL: func.func @set_rows_i32(
-// CHECK: hip.cast
-// CHECK: hip.scatter_nd
-// CHECK-SAME: tensor<2x1xi64>
+// CHECK-NOT: hip.cast
+// CHECK: hip.set_rows
+// CHECK-SAME: tensor<2xi32>
 func.func @set_rows_i32(%state: tensor<1x1x4x8xf32, #state>,
                         %rows: tensor<1x1x2x8xf32, #rows>,
                         %ids: tensor<1x1x1x2xi32, #ids>)
