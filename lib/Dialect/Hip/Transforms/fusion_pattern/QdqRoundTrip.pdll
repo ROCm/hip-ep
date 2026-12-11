@@ -38,6 +38,12 @@
 //
 // CanRequantizeLayoutOp holds the conditions (8-bit storage, which the
 // integer pool kernel has, and no window of pad cells only).
+//
+// A pad is taken the same way. It copies its input elements, and in constant
+// mode it fills the other elements with one value, whose code the rewrite
+// computes from the quantize's parameters and passes as the fill:
+//
+//   Q(PAD(DQ(x), fill)) == PAD(x, Q(fill))
 //===----------------------------------------------------------------------===//
 
 // ===== hip DPS layout op =====

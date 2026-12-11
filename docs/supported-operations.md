@@ -79,7 +79,7 @@ The conversion registrations in `lib/Conversion/OnnxToHip/OnnxToHip.cpp` and the
 | ReduceLogSum | Decomposed to ReduceSum + Log, its ONNX function body. Same axes, `keepdims` and `noop_with_empty_axes` handling as ReduceSum |
 | ReduceLogSumExp | Decomposed to ReduceMax / Sub / Exp / ReduceSum / Log / Add (`log(sum(exp(x - max))) + max`), which stays in range without the f64 of the ONNX function body. With `keepdims = 0` the axes must be constant |
 | CumSum | Custom HIP kernel |
-| Pad | Custom HIP kernel. The opset<11 form, with `pads` and the fill `value` as attributes, is rewritten to the operand form first |
+| Pad | Custom HIP kernel (f16/f32, i8/ui8/i16/ui16, i32/i64). The opset<11 form, with `pads` and the fill `value` as attributes, is rewritten to the operand form first. Between a DequantizeLinear and a QuantizeLinear of one per-tensor scale and zero point with 8- or 16-bit storage, the pad runs on the quantized tensor with the code of a constant fill value and the two go away (`hip-fusion-transform`) |
 | Tile | Static shapes with constant repeats become a broadcast: a unit dim is inserted before each repeated extent above one, `hip.expand` broadcasts the repeats, and a `tensor.collapse_shape` merges each repeat with its extent. The rocMLIR fusion folds these views into a neighbouring kernel; otherwise the expand kernel runs. A zero repeat, a dynamic shape, or a broadcast rank above 8 uses the custom HIP Tile kernel |
 | Expand | Custom HIP kernel |
 | GatherND | Custom HIP kernel |
