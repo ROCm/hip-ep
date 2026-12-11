@@ -231,10 +231,13 @@ func.func @mask_shape(%ctx: !hip.context, %q: tensor<1x4x8x64xf32>,
 // CHECK-SAME: expert_count = 2 : i64
 // CHECK: hip.kquant_mul_mat_id_swiglu_q8_1
 // CHECK: hip.kquant_mul_mat_id_weighted_sum_q8_1
+// CHECK: hip.kquant_mul_mat_id_weighted_sum_q8_1
+// CHECK-SAME: addend(%{{.*}} : tensor<1x1x4x3xf32>) addend_gate(%{{.*}} : tensor<1x1x4x1xf32>)
 func.func @routed(
     %ctx: !hip.context, %q: tensor<1x4x1x576xui8>, %qr: tensor<1x4x2x576xui8>,
     %q4: tensor<1728xui8>, %q6: tensor<2520xui8>, %ids: tensor<1x1x4x2xi32>,
-    %w: tensor<1x1x4x2xf32>, %y: tensor<1x4x2x3xf32>, %z: tensor<1x1x4x3xf32>)
+    %w: tensor<1x1x4x2xf32>, %y: tensor<1x4x2x3xf32>, %z: tensor<1x1x4x3xf32>,
+    %g: tensor<1x1x4x1xf32>)
     -> (tensor<1x4x2x3xf32>, tensor<1x4x2x3xf32>, tensor<1x1x4x3xf32>) {
   %a = hip.kquant_mul_mat_id_q8_1(%ctx)
     ins(%q, %q4, %ids : tensor<1x4x1x576xui8>, tensor<1728xui8>,
@@ -254,8 +257,50 @@ func.func @routed(
     outs(%z : tensor<1x1x4x3xf32>)
     {K = 512 : i64, N = 3 : i64, expert_count = 2 : i64, format = "q6_k"}
       : tensor<1x1x4x3xf32>
-  return %a, %b, %c : tensor<1x4x2x3xf32>, tensor<1x4x2x3xf32>,
+  %d = hip.kquant_mul_mat_id_weighted_sum_q8_1(%ctx)
+    ins(%qr, %q6, %ids, %w : tensor<1x4x2x576xui8>, tensor<2520xui8>,
+        tensor<1x1x4x2xi32>, tensor<1x1x4x2xf32>)
+    addend(%c : tensor<1x1x4x3xf32>) addend_gate(%g : tensor<1x1x4x1xf32>)
+    outs(%z : tensor<1x1x4x3xf32>)
+    {K = 512 : i64, N = 3 : i64, expert_count = 2 : i64, format = "q6_k"}
+      : tensor<1x1x4x3xf32>
+  return %a, %b, %d : tensor<1x4x2x3xf32>, tensor<1x4x2x3xf32>,
       tensor<1x1x4x3xf32>
+}
+
+// -----
+
+func.func @gate_without_addend(
+    %ctx: !hip.context, %qr: tensor<1x4x2x576xui8>, %q6: tensor<2520xui8>,
+    %ids: tensor<1x1x4x2xi32>, %w: tensor<1x1x4x2xf32>,
+    %g: tensor<1x1x4x1xf32>, %z: tensor<1x1x4x3xf32>) -> tensor<1x1x4x3xf32> {
+  // expected-error @+1 {{requires an addend for an addend_gate}}
+  %c = hip.kquant_mul_mat_id_weighted_sum_q8_1(%ctx)
+    ins(%qr, %q6, %ids, %w : tensor<1x4x2x576xui8>, tensor<2520xui8>,
+        tensor<1x1x4x2xi32>, tensor<1x1x4x2xf32>)
+    addend_gate(%g : tensor<1x1x4x1xf32>)
+    outs(%z : tensor<1x1x4x3xf32>)
+    {K = 512 : i64, N = 3 : i64, expert_count = 2 : i64, format = "q6_k"}
+      : tensor<1x1x4x3xf32>
+  return %c : tensor<1x1x4x3xf32>
+}
+
+// -----
+
+func.func @addend_gate_per_value(
+    %ctx: !hip.context, %qr: tensor<1x4x2x576xui8>, %q6: tensor<2520xui8>,
+    %ids: tensor<1x1x4x2xi32>, %w: tensor<1x1x4x2xf32>,
+    %s: tensor<1x1x4x3xf32>, %g: tensor<1x1x4x3xf32>,
+    %z: tensor<1x1x4x3xf32>) -> tensor<1x1x4x3xf32> {
+  // expected-error @+1 {{requires an f32 addend_gate of one value a token}}
+  %c = hip.kquant_mul_mat_id_weighted_sum_q8_1(%ctx)
+    ins(%qr, %q6, %ids, %w : tensor<1x4x2x576xui8>, tensor<2520xui8>,
+        tensor<1x1x4x2xi32>, tensor<1x1x4x2xf32>)
+    addend(%s : tensor<1x1x4x3xf32>) addend_gate(%g : tensor<1x1x4x3xf32>)
+    outs(%z : tensor<1x1x4x3xf32>)
+    {K = 512 : i64, N = 3 : i64, expert_count = 2 : i64, format = "q6_k"}
+      : tensor<1x1x4x3xf32>
+  return %c : tensor<1x1x4x3xf32>
 }
 
 // -----

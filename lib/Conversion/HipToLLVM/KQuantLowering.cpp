@@ -466,6 +466,11 @@ struct KQuantMulMatIdSwigluQ8_1OpLowering
     appendQuantizedOutput(scalars, op.getQuantizedOutput(),
                           adaptor.getQuantizedOutput(), "none",
                           op.getQuantizedRows(), rewriter, loc);
+    scalars.append(
+        {createI64(rewriter, loc, op.getActivation() == "gelu_tanh" ? 1 : 0),
+         createI64(rewriter, loc, op.getExpertRows()),
+         createI64(rewriter, loc, op.getGateRowOffset()),
+         createI64(rewriter, loc, op.getUpRowOffset())});
     return callWrapper(op, kWrapKQuantMulMatIdSwigluQ8_1, adaptor.getCtx(),
                        {adaptor.getQuantizedActivation(),
                         adaptor.getGateWeights(), adaptor.getUpWeights(),
@@ -498,7 +503,20 @@ struct KQuantMulMatIdWeightedSumQ8_1OpLowering
          createI64(rewriter, loc, op.getN()),
          createI64(rewriter, loc, op.getK()),
          createFormatId(rewriter, loc, op.getFormat()),
-         optionalPointer(op.getBias(), adaptor.getBias(), rewriter, loc)},
+         optionalPointer(op.getBias(), adaptor.getBias(), rewriter, loc),
+         optionalPointer(op.getAddend(), adaptor.getAddend(), rewriter, loc),
+         optionalPointer(op.getAddendGate(), adaptor.getAddendGate(), rewriter,
+                         loc),
+         optionalPointer(op.getSharedActivation(),
+                         adaptor.getSharedActivation(), rewriter, loc),
+         optionalPointer(op.getSharedWeights(), adaptor.getSharedWeights(),
+                         rewriter, loc),
+         createI64(rewriter, loc, op.getSharedK()),
+         op.getSharedActivation()
+             ? createFormatId(rewriter, loc, op.getSharedFormat())
+             : createI64(rewriter, loc, -1),
+         optionalPointer(op.getExpertScale(), adaptor.getExpertScale(),
+                         rewriter, loc)},
         rewriter);
   }
 };
@@ -921,7 +939,17 @@ struct TokenMajorGqaOpLowering
 
 void populateKQuantLoweringPatterns(const LLVMTypeConverter &converter,
                                     RewritePatternSet &patterns) {
-  patterns.add<QuantizeQ8_1OpLowering, SkipRmsNormQ8_1OpLowering, KQuantMatmulOpLowering, KQuantMatmulQ8_1OpLowering, KQuantSwigluQ8_1OpLowering, KQuantMulMatIdQ8_1OpLowering, KQuantMulMatIdSwigluQ8_1OpLowering, KQuantMulMatIdWeightedSumQ8_1OpLowering, KQuantGetRowsOpLowering, GatedDeltaNetGgmlOpLowering, GatedDeltaNetGgmlCacheOpLowering, SsmScanOpLowering, StridedGatherOpLowering, MoeRouteOpLowering, GatedDeltaNetGgmlPackedOpLowering, QuantizeQ8_1RowScaledOpLowering, GgmlDenseMatmulOpLowering, LightningIndexerOpLowering, SelectTopKOpLowering, TopKMaskOpLowering, KQuantMatmulQ8_1PartsOpLowering, RmsNormQ8_1OpLowering, TokenMajorGqaOpLowering>(converter);
+  patterns.add<
+      QuantizeQ8_1OpLowering, SkipRmsNormQ8_1OpLowering, KQuantMatmulOpLowering,
+      KQuantMatmulQ8_1OpLowering, KQuantSwigluQ8_1OpLowering,
+      KQuantMulMatIdQ8_1OpLowering, KQuantMulMatIdSwigluQ8_1OpLowering,
+      KQuantMulMatIdWeightedSumQ8_1OpLowering, KQuantGetRowsOpLowering,
+      GatedDeltaNetGgmlOpLowering, GatedDeltaNetGgmlCacheOpLowering,
+      SsmScanOpLowering, StridedGatherOpLowering, MoeRouteOpLowering,
+      GatedDeltaNetGgmlPackedOpLowering, QuantizeQ8_1RowScaledOpLowering,
+      GgmlDenseMatmulOpLowering, LightningIndexerOpLowering,
+      SelectTopKOpLowering, TopKMaskOpLowering, KQuantMatmulQ8_1PartsOpLowering,
+      RmsNormQ8_1OpLowering, TokenMajorGqaOpLowering>(converter);
 }
 
 } // namespace hip

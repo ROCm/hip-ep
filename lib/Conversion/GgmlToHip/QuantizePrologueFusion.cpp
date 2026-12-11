@@ -773,7 +773,9 @@ struct QuantizeProductOutput final : OpRewritePattern<QuantizeQ8_1Op> {
           routed.getKAttr(), routed.getNAttr(), routed.getExpertCountAttr(),
           routed.getGateFormatAttr(), routed.getUpFormatAttr(),
           routed.getActivationAlphaAttr(), routed.getActivationBetaAttr(),
-          routed.getSwigluLimitAttr(), rowsAttr);
+          routed.getSwigluLimitAttr(), rowsAttr, routed.getActivationAttr(),
+          routed.getExpertRowsAttr(), routed.getGateRowOffsetAttr(),
+          routed.getUpRowOffsetAttr());
     }
     for (NamedAttribute attribute : producer->getAttrs())
       if (attribute.getName().getValue().starts_with("ggml."))
@@ -784,10 +786,51 @@ struct QuantizeProductOutput final : OpRewritePattern<QuantizeQ8_1Op> {
   }
 };
 
+/// A weighted sum whose addend is a shared expert's down projection of a
+/// Q8_1 activation, read only there: the projection made by the weighted
+/// sum.
+struct FoldSharedExpertDown final
+    : OpRewritePattern<KQuantMulMatIdWeightedSumQ8_1Op> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(KQuantMulMatIdWeightedSumQ8_1Op sum,
+                                PatternRewriter &rewriter) const override {
+    Value addend = sum.getAddend();
+    auto down = addend ? addend.getDefiningOp<KQuantMatmulQ8_1Op>()
+                       : KQuantMatmulQ8_1Op{};
+    if (!down || down->getNumResults() != 1 || !hasSingleNonShapeUse(addend) ||
+        down.getRowOffset() != 0 || down.getN() != sum.getN() ||
+        down.getK() % kquant::kQ8_1BlockElements != 0 ||
+        addend.getType() != sum.getOutput().getType())
+      return failure();
+    auto activationType =
+        cast<RankedTensorType>(down.getQuantizedActivation().getType());
+    if (activationType.getRank() != 4)
+      return failure();
+    auto folded = KQuantMulMatIdWeightedSumQ8_1Op::create(
+        rewriter, sum.getLoc(), sum.getCtx(), sum.getQuantizedActivation(),
+        sum.getPackedWeights(), sum.getExpertIds(), sum.getRouteWeights(),
+        sum.getBias(), /*addend=*/Value(), sum.getAddendGate(),
+        down.getQuantizedActivation(), down.getPackedWeights(),
+        sum.getExpertScale(), sum.getOutput(), sum.getKAttr(), sum.getNAttr(),
+        sum.getExpertCountAttr(), sum.getFormatAttr(), down.getKAttr(),
+        down.getFormatAttr());
+    for (NamedAttribute attribute : sum->getAttrs())
+      if (attribute.getName().getValue().starts_with("ggml."))
+        folded->setAttr(attribute.getName(), attribute.getValue());
+    rewriter.replaceOp(sum, folded.getResultTensors());
+    return success();
+  }
+};
+
 } // namespace
 
 void populateHipQuantizedOutputPatterns(RewritePatternSet &patterns) {
   patterns.add<QuantizeProductOutput>(patterns.getContext());
+}
+
+void populateHipSharedExpertFoldPatterns(RewritePatternSet &patterns) {
+  patterns.add<FoldSharedExpertDown>(patterns.getContext());
 }
 
 void populateHipQuantizePrologueFusionPatterns(RewritePatternSet &patterns) {

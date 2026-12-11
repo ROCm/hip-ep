@@ -7934,7 +7934,11 @@ def Hip_KQuantMulMatIdSwigluQ8_1Op :
     `gate_bias` and `up_bias`, optional F32 with `E * N` elements, add each
     expert's rows to its projections first (GGML's ADD_ID), and
     `activation_alpha`, `activation_beta` and `swiglu_limit` select
-    `hip.swiglu`'s clamped form (GGML's SWIGLU_OAI) as they do there.
+    `hip.swiglu`'s clamped form (GGML's SWIGLU_OAI) as they do there;
+    `activation` "gelu_tanh" GEGLU instead (GELU's tanh form of the gate). With
+    `expert_rows` (0: N) the weights are one fused gate-up weight `[E,
+    expert_rows, K]`: the gate's N rows of an expert from `gate_row_offset`,
+    the up's from `up_row_offset` (no biases then).
     With `quantized_output` (`[..., (N / 32) * 36]` `ui8`, N a multiple of
     32) the output is also written in Q8_1, as `hip.quantize_q8_1` of it
     would make it; the F32 output is still written, as the decode kernels'
@@ -7959,7 +7963,11 @@ def Hip_KQuantMulMatIdSwigluQ8_1Op :
     DefaultValuedAttr<F32Attr, "1.0f">:$activation_alpha,
     DefaultValuedAttr<F32Attr, "0.0f">:$activation_beta,
     DefaultValuedAttr<F32Attr, "0.0f">:$swiglu_limit,
-    DefaultValuedAttr<I64Attr, "0">:$quantized_rows
+    DefaultValuedAttr<I64Attr, "0">:$quantized_rows,
+    DefaultValuedStrAttr<StrAttr, "silu">:$activation,
+    DefaultValuedAttr<I64Attr, "0">:$expert_rows,
+    DefaultValuedAttr<I64Attr, "0">:$gate_row_offset,
+    DefaultValuedAttr<I64Attr, "0">:$up_row_offset
   );
   let assemblyFormat = [{
     `(` $ctx `)` `ins` `(` $quantized_activation `,` $gate_weights `,`
@@ -7975,7 +7983,8 @@ def Hip_KQuantMulMatIdSwigluQ8_1Op :
 }
 
 def Hip_KQuantMulMatIdWeightedSumQ8_1Op :
-    Hip_DpsOp_AutoReifyInfer<"kquant_mul_mat_id_weighted_sum_q8_1"> {
+    Hip_DpsOp_AutoReifyInfer<"kquant_mul_mat_id_weighted_sum_q8_1", "Output",
+                             [AttrSizedOperandSegments]> {
   let summary = "Expert-indexed packed projections summed by route weights";
   let description = [{
     Each token's routes (`quantized_activation` `[1, T, S, (K / 32) * 36]`,
@@ -7985,7 +7994,16 @@ def Hip_KQuantMulMatIdWeightedSumQ8_1Op :
     the experts' combination in one call. The order of the additions is part
     of the operation: it is GGML's. `bias`, optional F32 with `E * N`
     elements, adds each expert's row to its projections before their weights
-    (GGML's ADD_ID).
+    (GGML's ADD_ID). `addend`, optional F32 shaped as `output`, is added to
+    the sum, times the sigmoid of its token's `addend_gate` (F32, one value a
+    token, `[1, 1, T, 1]`) when there is one: a shared expert's output and
+    its gate, rounded as GGML's MUL then ADD. With `shared_activation` (Q8_1
+    `[1, 1, T, (shared_k / 32) * 36]`) and `shared_weights` (`[N, shared_k]`
+    in `shared_format`) instead of `addend`, the addend is their product
+    (hip.kquant_matmul_q8_1's): a shared expert's down projection, made by
+    the weighted sum. `expert_scale`, optional F32 of E values, multiplies
+    each route's weight by its expert's (GGML's MUL of the scales gathered by
+    the expert ids and the weights) before it weights the route.
   }];
   let arguments = (ins
     Hip_ContextType:$ctx,
@@ -7994,17 +8012,29 @@ def Hip_KQuantMulMatIdWeightedSumQ8_1Op :
     Hip_TensorOrMemRef:$expert_ids,
     Hip_TensorOrMemRef:$route_weights,
     Optional<Hip_TensorOrMemRef>:$bias,
+    Optional<Hip_TensorOrMemRef>:$addend,
+    Optional<Hip_TensorOrMemRef>:$addend_gate,
+    Optional<Hip_TensorOrMemRef>:$shared_activation,
+    Optional<Hip_TensorOrMemRef>:$shared_weights,
+    Optional<Hip_TensorOrMemRef>:$expert_scale,
     Hip_TensorOrMemRef:$output,
     I64Attr:$K,
     I64Attr:$N,
     I64Attr:$expert_count,
-    StrAttr:$format
+    StrAttr:$format,
+    DefaultValuedAttr<I64Attr, "0">:$shared_k,
+    DefaultValuedStrAttr<StrAttr, "none">:$shared_format
   );
   let assemblyFormat = [{
     `(` $ctx `)` `ins` `(` $quantized_activation `,` $packed_weights `,`
     $expert_ids `,` $route_weights `:` type($quantized_activation) `,`
     type($packed_weights) `,` type($expert_ids) `,` type($route_weights) `)`
     (`bias` `(` $bias^ `:` type($bias) `)`)?
+    (`addend` `(` $addend^ `:` type($addend) `)`)?
+    (`addend_gate` `(` $addend_gate^ `:` type($addend_gate) `)`)?
+    (`shared` `(` $shared_activation^ `,` $shared_weights `:`
+     type($shared_activation) `,` type($shared_weights) `)`)?
+    (`expert_scale` `(` $expert_scale^ `:` type($expert_scale) `)`)?
     `outs` `(` $output `:` type($output) `)`
     attr-dict (`:` type($result_tensors)^)?
   }];

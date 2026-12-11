@@ -556,6 +556,7 @@ struct ConvertGgmlToHipPass
     // The products the fusions above left, of one input, in one launch.
     RewritePatternSet mergingPatterns(&context);
     populateHipProjectionMergingPatterns(mergingPatterns);
+    populateHipSharedExpertFoldPatterns(mergingPatterns);
     if (failed(applyPatternsGreedily(module, std::move(mergingPatterns)))) {
       signalPassFailure();
       return;

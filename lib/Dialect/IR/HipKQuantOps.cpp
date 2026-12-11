@@ -911,9 +911,22 @@ LogicalResult KQuantMulMatIdSwigluQ8_1Op::verify() {
     return emitOpError("requires an identity-layout output memref");
   if (failed(verifySwiGluFormatPair(*this, getGateFormat(), getUpFormat())))
     return failure();
+  if (getActivation() != "silu" && getActivation() != "gelu_tanh")
+    return emitOpError("requires activation \"silu\" or \"gelu_tanh\"");
+  const int64_t expertRows = getExpertRows() ? getExpertRows() : getN();
+  if (getExpertRows() &&
+      (getGateBias() || getUpBias() || getGateRowOffset() < 0 ||
+       getUpRowOffset() < 0 ||
+       getGateRowOffset() + static_cast<int64_t>(getN()) > expertRows ||
+       getUpRowOffset() + static_cast<int64_t>(getN()) > expertRows))
+    return emitOpError("requires a fused gate-up weight's rows within an "
+                       "expert's, and no biases");
   int64_t rows = 0;
-  if (llvm::MulOverflow(static_cast<int64_t>(getExpertCount()),
-                        static_cast<int64_t>(getN()), rows))
+  int64_t biasRows = 0;
+  if (llvm::MulOverflow(static_cast<int64_t>(getExpertCount()), expertRows,
+                        rows) ||
+      llvm::MulOverflow(static_cast<int64_t>(getExpertCount()),
+                        static_cast<int64_t>(getN()), biasRows))
     return emitOpError("expert matrix rows overflow int64");
   if (failed(verifyRoutedOperands(*this, getQuantizedActivation(),
                                   getExpertIds(), getOutput(), getK(), getN(),
@@ -924,8 +937,8 @@ LogicalResult KQuantMulMatIdSwigluQ8_1Op::verify() {
       failed(verifyPackedWeights(*this,
                                  cast<ShapedType>(getUpWeights().getType()),
                                  rows, getK(), getUpFormat(), "up_weights")) ||
-      failed(verifyExpertBias(*this, getGateBias(), rows, "gate_bias")) ||
-      failed(verifyExpertBias(*this, getUpBias(), rows, "up_bias")))
+      failed(verifyExpertBias(*this, getGateBias(), biasRows, "gate_bias")) ||
+      failed(verifyExpertBias(*this, getUpBias(), biasRows, "up_bias")))
     return failure();
   const float alpha = getActivationAlpha().convertToFloat();
   const float beta = getActivationBeta().convertToFloat();
@@ -959,6 +972,48 @@ LogicalResult KQuantMulMatIdWeightedSumQ8_1Op::verify() {
           getFormat(), "packed_weights")) ||
       failed(verifyExpertBias(*this, getBias(), rows, "bias")))
     return failure();
+  auto outputType = cast<ShapedType>(getOutput().getType());
+  if (Value shared = getSharedActivation()) {
+    auto sharedType = cast<ShapedType>(shared.getType());
+    if (!getSharedWeights() || getAddend() || sharedType.getRank() != 4 ||
+        outputType.getRank() != 4 ||
+        failed(
+            mlir::verifyCompatibleShape(sharedType.getShape().drop_back(),
+                                        outputType.getShape().drop_back())) ||
+        failed(verifyQ8Activation(*this, sharedType, getSharedK())) ||
+        failed(verifyPackedWeights(
+            *this, cast<ShapedType>(getSharedWeights().getType()), getN(),
+            getSharedK(), getSharedFormat(), "shared_weights")))
+      return emitOpError("requires a shared expert's Q8_1 activation of the "
+                         "output's rows and its weights [N, shared_k], and no "
+                         "addend");
+  } else if (getSharedWeights()) {
+    return emitOpError("requires a shared expert's activation for its "
+                       "weights");
+  }
+  if (getAddendGate() && !getAddend() && !getSharedActivation())
+    return emitOpError("requires an addend for an addend_gate");
+  if (Value scale = getExpertScale()) {
+    auto scaleType = cast<ShapedType>(scale.getType());
+    if (!scaleType.getElementType().isF32() || !scaleType.hasStaticShape() ||
+        scaleType.getNumElements() != static_cast<int64_t>(getExpertCount()))
+      return emitOpError("requires an F32 expert_scale of one value an "
+                         "expert");
+  }
+  if (Value addend = getAddend()) {
+    auto addendType = cast<ShapedType>(addend.getType());
+    if (!addendType.getElementType().isF32() ||
+        failed(mlir::verifyCompatibleShape(addendType, outputType)))
+      return emitOpError("requires an f32 addend shaped as the output");
+  }
+  if (Value gate = getAddendGate()) {
+    auto gateType = cast<ShapedType>(gate.getType());
+    if (!gateType.getElementType().isF32() || gateType.getRank() != 4 ||
+        outputType.getRank() != 4 || gateType.getDimSize(3) != 1 ||
+        failed(mlir::verifyCompatibleShape(gateType.getShape().drop_back(),
+                                           outputType.getShape().drop_back())))
+      return emitOpError("requires an f32 addend_gate of one value a token");
+  }
   return success();
 }
 
@@ -1171,7 +1226,6 @@ LogicalResult StridedGatherOp::verify() {
     return emitOpError("requires elements of 1, 2, 4 or 8 bytes");
   return success();
 }
-
 
 LogicalResult MoeRouteOp::verify() {
   if (getOutputs().size() != 2)
