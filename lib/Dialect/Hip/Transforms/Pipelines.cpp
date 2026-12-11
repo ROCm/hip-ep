@@ -462,6 +462,13 @@ void mlir::hip::buildOnnxToHipPipelineHead(OpPassManager &pm) {
   // Run a pointwise op on the input of a nearest upsample instead of on its
   // larger result, before either flow fuses around the upsample.
   pm.addNestedPass<func::FuncOp>(createHoistPointwiseOverUpsamplePass());
+  // A slice of a convolution result restricts the convolution itself, after
+  // the batch norms are in the filters. A spatial step stays a slice here:
+  // the default flow's library convolutions are not faster at every larger
+  // stride. The rocMLIR flow folds it after this head.
+  FoldSliceIntoConvPassOptions sliceOptions;
+  sliceOptions.foldSteps = false;
+  pm.addNestedPass<func::FuncOp>(createFoldSliceIntoConvPass(sliceOptions));
   // Fold primitive LayerNorm chains here too: in the tail, the rocMLIR flow
   // has already outlined their elementwise ops into kernels.
   pm.addNestedPass<func::FuncOp>(createFoldLayerNormPass());
