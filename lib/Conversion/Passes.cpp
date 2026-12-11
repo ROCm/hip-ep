@@ -16,8 +16,6 @@ void registerConversionPasses() {
   mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> {
     return mlir::hip::createConvertHipToLLVMPass();
   });
-
-  mlir::hipsr::registerHipsrConversionPasses();
 }
 
 } // namespace hip::compiler
