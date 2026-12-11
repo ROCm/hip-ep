@@ -70,8 +70,8 @@ The conversion registrations in `lib/Conversion/OnnxToHip/OnnxToHip.cpp` and the
 | Min | Custom HIP kernel |
 | Max | Custom HIP kernel |
 | ReduceSum | Custom HIP kernel. Two of these in a row whose axes together are one run of consecutive axes (and with equal `keepdims`) are merged into one reduction |
-| ReduceMax | Custom HIP kernel. Two of these in a row whose axes together are one run of consecutive axes (and with equal `keepdims`) are merged into one reduction |
-| ReduceMin | Custom HIP kernel. Two of these in a row whose axes together are one run of consecutive axes (and with equal `keepdims`) are merged into one reduction |
+| ReduceMax | Custom HIP kernel (f16/f32, i8/ui8/i16/ui16, i32/i64). Two of these in a row whose axes together are one run of consecutive axes (and with equal `keepdims`) are merged into one reduction. Between a DequantizeLinear and a QuantizeLinear of one per-tensor scale and zero point with 8- or 16-bit storage, the reduction runs on the quantized tensor and the two go away (`hip-fusion-transform`) |
+| ReduceMin | Custom HIP kernel (f16/f32, i8/ui8/i16/ui16, i32/i64). Two of these in a row whose axes together are one run of consecutive axes (and with equal `keepdims`) are merged into one reduction. Between a DequantizeLinear and a QuantizeLinear of one per-tensor scale and zero point with 8- or 16-bit storage, the reduction runs on the quantized tensor and the two go away (`hip-fusion-transform`) |
 | ReduceProd | Custom HIP kernel |
 | ReduceMean | Custom HIP kernel. Two of these in a row whose axes together are one run of consecutive axes (and with equal `keepdims`) are merged into one reduction |
 | ReduceSumSquare | Decomposed to Mul + ReduceSum, its ONNX function body. Same axes, `keepdims` and `noop_with_empty_axes` handling as ReduceSum |

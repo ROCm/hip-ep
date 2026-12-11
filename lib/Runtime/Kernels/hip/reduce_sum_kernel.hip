@@ -806,6 +806,19 @@ template <> __device__ inline int32_t reduce_init_max<int32_t>() {
 template <> __device__ inline float reduce_init_max<float>() {
   return -INFINITY;
 }
+// 8- and 16-bit storage of quantized tensors (max and min only).
+template <> __device__ inline int8_t reduce_init_max<int8_t>() {
+  return INT8_MIN;
+}
+template <> __device__ inline uint8_t reduce_init_max<uint8_t>() {
+  return 0;
+}
+template <> __device__ inline int16_t reduce_init_max<int16_t>() {
+  return INT16_MIN;
+}
+template <> __device__ inline uint16_t reduce_init_max<uint16_t>() {
+  return 0;
+}
 
 template <typename T> __device__ inline T reduce_init_min();
 template <> __device__ inline int64_t reduce_init_min<int64_t>() {
@@ -817,6 +830,18 @@ template <> __device__ inline int32_t reduce_init_min<int32_t>() {
 template <> __device__ inline float reduce_init_min<float>() {
   return INFINITY;
 }
+template <> __device__ inline int8_t reduce_init_min<int8_t>() {
+  return INT8_MAX;
+}
+template <> __device__ inline uint8_t reduce_init_min<uint8_t>() {
+  return UINT8_MAX;
+}
+template <> __device__ inline int16_t reduce_init_min<int16_t>() {
+  return INT16_MAX;
+}
+template <> __device__ inline uint16_t reduce_init_min<uint16_t>() {
+  return UINT16_MAX;
+}
 
 template <typename T>
 __device__ inline T reduce_op_prod(T a, T b) {
@@ -827,6 +852,12 @@ template <typename T> __device__ inline T reduce_init_prod();
 template <> __device__ inline int64_t reduce_init_prod<int64_t>() { return 1; }
 template <> __device__ inline int32_t reduce_init_prod<int32_t>() { return 1; }
 template <> __device__ inline float reduce_init_prod<float>() { return 1.0f; }
+// Never launched: the product wrapper has no narrow integer type. The
+// dispatch below is one template for the three reductions.
+template <> __device__ inline int8_t reduce_init_prod<int8_t>() { return 1; }
+template <> __device__ inline uint8_t reduce_init_prod<uint8_t>() { return 1; }
+template <> __device__ inline int16_t reduce_init_prod<int16_t>() { return 1; }
+template <> __device__ inline uint16_t reduce_init_prod<uint16_t>() { return 1; }
 
 // -----------------------------------------------------------------------------
 // Templated block-reduce kernel. Uses a function-pointer style template arg
@@ -1028,6 +1059,50 @@ static int hip_block_reduce_launch(void *stream, const void *data,
                        static_cast<const __half *>(data),
                        static_cast<__half *>(output), reduce_size,
                        inner_size, num_output_elements);
+    break;
+  }
+  case HIP_DTYPE_INT8: {
+    size_t shared_mem = block_size * sizeof(int8_t);
+    (void)hipGetLastError();
+    hipLaunchKernelGGL(HIP_KERNEL_NAME(reduce_int_kernel<int8_t, OP>),
+                       dim3(static_cast<unsigned>(num_output_elements)),
+                       dim3(block_size), shared_mem, hip_stream,
+                       static_cast<const int8_t *>(data),
+                       static_cast<int8_t *>(output), reduce_size, inner_size,
+                       num_output_elements);
+    break;
+  }
+  case HIP_DTYPE_UINT8: {
+    size_t shared_mem = block_size * sizeof(uint8_t);
+    (void)hipGetLastError();
+    hipLaunchKernelGGL(HIP_KERNEL_NAME(reduce_int_kernel<uint8_t, OP>),
+                       dim3(static_cast<unsigned>(num_output_elements)),
+                       dim3(block_size), shared_mem, hip_stream,
+                       static_cast<const uint8_t *>(data),
+                       static_cast<uint8_t *>(output), reduce_size, inner_size,
+                       num_output_elements);
+    break;
+  }
+  case HIP_DTYPE_INT16: {
+    size_t shared_mem = block_size * sizeof(int16_t);
+    (void)hipGetLastError();
+    hipLaunchKernelGGL(HIP_KERNEL_NAME(reduce_int_kernel<int16_t, OP>),
+                       dim3(static_cast<unsigned>(num_output_elements)),
+                       dim3(block_size), shared_mem, hip_stream,
+                       static_cast<const int16_t *>(data),
+                       static_cast<int16_t *>(output), reduce_size, inner_size,
+                       num_output_elements);
+    break;
+  }
+  case HIP_DTYPE_UINT16: {
+    size_t shared_mem = block_size * sizeof(uint16_t);
+    (void)hipGetLastError();
+    hipLaunchKernelGGL(HIP_KERNEL_NAME(reduce_int_kernel<uint16_t, OP>),
+                       dim3(static_cast<unsigned>(num_output_elements)),
+                       dim3(block_size), shared_mem, hip_stream,
+                       static_cast<const uint16_t *>(data),
+                       static_cast<uint16_t *>(output), reduce_size, inner_size,
+                       num_output_elements);
     break;
   }
   default:

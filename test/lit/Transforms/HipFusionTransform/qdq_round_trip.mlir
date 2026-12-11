@@ -729,3 +729,154 @@ func.func @pad_runtime_fill_stays(%ctx: !hip.context,
 
   return %q : tensor<1x2x6x6xui8>
 }
+
+// -----
+
+// The largest code of a slice is the code of its largest value, so a
+// hip.reduce_max runs on the quantized tensor.
+// CHECK-LABEL: func.func @qdq_reduce_max
+// CHECK-SAME:  (%[[CTX:.*]]: !hip.context, %[[X:.*]]: tensor<2x4x8x8xui8>) -> tensor<2x4x1x1xui8> {
+// CHECK-NEXT:    %[[AXES:.*]] = hip.constant {value = dense<[2, 3]> : tensor<2xi64>} : tensor<2xi64>
+// CHECK-NEXT:    %[[INIT:.*]] = tensor.empty() : tensor<2x4x1x1xui8>
+// CHECK-NEXT:    %[[R:.*]] = hip.reduce_max(%[[CTX]]) ins(%[[X]], %[[AXES]] : tensor<2x4x8x8xui8>, tensor<2xi64>) outs(%[[INIT]] : tensor<2x4x1x1xui8>) : tensor<2x4x1x1xui8>
+// CHECK-NEXT:    return %[[R]] : tensor<2x4x1x1xui8>
+// CHECK-NEXT:  }
+func.func @qdq_reduce_max(%ctx: !hip.context,
+    %x: tensor<2x4x8x8xui8>) -> tensor<2x4x1x1xui8> {
+  %scale = hip.constant {value = dense<1.250000e-01> : tensor<f32>} : tensor<f32>
+  %zp = hip.constant {value = dense<128> : tensor<ui8>} : tensor<ui8>
+  %axes = hip.constant {value = dense<[2, 3]> : tensor<2xi64>} : tensor<2xi64>
+
+  %e0 = tensor.empty() : tensor<2x4x8x8xf32>
+  %dq = hip.dequantize_linear(%ctx)
+      ins(%x, %scale : tensor<2x4x8x8xui8>, tensor<f32>)
+      zero_point(%zp : tensor<ui8>)
+      outs(%e0 : tensor<2x4x8x8xf32>)
+      {axis = 1 : i64, block_size = 0 : i64} : tensor<2x4x8x8xf32>
+
+  %e1 = tensor.empty() : tensor<2x4x1x1xf32>
+  %r = hip.reduce_max(%ctx) ins(%dq, %axes : tensor<2x4x8x8xf32>, tensor<2xi64>)
+      outs(%e1 : tensor<2x4x1x1xf32>) : tensor<2x4x1x1xf32>
+
+  %e2 = tensor.empty() : tensor<2x4x1x1xui8>
+  %q = hip.quantize_linear(%ctx)
+      ins(%r, %scale : tensor<2x4x1x1xf32>, tensor<f32>)
+      zero_point(%zp : tensor<ui8>)
+      outs(%e2 : tensor<2x4x1x1xui8>)
+      {axis = 1 : i64, block_size = 0 : i64, precision = 8 : i64,
+       saturate = 1 : i64} : tensor<2x4x1x1xui8>
+
+  return %q : tensor<2x4x1x1xui8>
+}
+
+// -----
+
+// The smallest code likewise, here over the last axis without keepdims and
+// with 16-bit storage.
+// CHECK-LABEL: func.func @qdq_reduce_min_i16
+// CHECK-SAME:  (%[[CTX:.*]]: !hip.context, %[[X:.*]]: tensor<2x8x16xi16>) -> tensor<2x8xi16> {
+// CHECK-NEXT:    %[[AXES:.*]] = hip.constant {value = dense<-1> : tensor<1xi64>} : tensor<1xi64>
+// CHECK-NEXT:    %[[INIT:.*]] = tensor.empty() : tensor<2x8xi16>
+// CHECK-NEXT:    %[[R:.*]] = hip.reduce_min(%[[CTX]]) ins(%[[X]], %[[AXES]] : tensor<2x8x16xi16>, tensor<1xi64>) outs(%[[INIT]] : tensor<2x8xi16>) {keepdims = 0 : i64} : tensor<2x8xi16>
+// CHECK-NEXT:    return %[[R]] : tensor<2x8xi16>
+// CHECK-NEXT:  }
+func.func @qdq_reduce_min_i16(%ctx: !hip.context,
+    %x: tensor<2x8x16xi16>) -> tensor<2x8xi16> {
+  %scale = hip.constant {value = dense<1.250000e-01> : tensor<f32>} : tensor<f32>
+  %zp = hip.constant {value = dense<-9> : tensor<i16>} : tensor<i16>
+  %axes = hip.constant {value = dense<[-1]> : tensor<1xi64>} : tensor<1xi64>
+
+  %e0 = tensor.empty() : tensor<2x8x16xf32>
+  %dq = hip.dequantize_linear(%ctx)
+      ins(%x, %scale : tensor<2x8x16xi16>, tensor<f32>)
+      zero_point(%zp : tensor<i16>)
+      outs(%e0 : tensor<2x8x16xf32>)
+      {axis = 1 : i64, block_size = 0 : i64} : tensor<2x8x16xf32>
+
+  %e1 = tensor.empty() : tensor<2x8xf32>
+  %r = hip.reduce_min(%ctx) ins(%dq, %axes : tensor<2x8x16xf32>, tensor<1xi64>)
+      outs(%e1 : tensor<2x8xf32>) {keepdims = 0 : i64} : tensor<2x8xf32>
+
+  %e2 = tensor.empty() : tensor<2x8xi16>
+  %q = hip.quantize_linear(%ctx)
+      ins(%r, %scale : tensor<2x8xf32>, tensor<f32>)
+      zero_point(%zp : tensor<i16>)
+      outs(%e2 : tensor<2x8xi16>)
+      {axis = 1 : i64, block_size = 0 : i64, precision = 16 : i64,
+       saturate = 1 : i64} : tensor<2x8xi16>
+
+  return %q : tensor<2x8xi16>
+}
+
+// -----
+
+// A sum of codes is not a code of the input.
+// CHECK-LABEL: func.func @reduce_sum_stays
+// CHECK:         %[[DQ:.*]] = hip.dequantize_linear
+// CHECK:         %[[R:.*]] = hip.reduce_sum(%{{.*}}) ins(%[[DQ]],
+// CHECK:         %[[Q:.*]] = hip.quantize_linear(%{{.*}}) ins(%[[R]],
+// CHECK:         return %[[Q]]
+func.func @reduce_sum_stays(%ctx: !hip.context,
+    %x: tensor<2x4x8x8xui8>) -> tensor<2x4x1x1xui8> {
+  %scale = hip.constant {value = dense<1.250000e-01> : tensor<f32>} : tensor<f32>
+  %zp = hip.constant {value = dense<128> : tensor<ui8>} : tensor<ui8>
+  %axes = hip.constant {value = dense<[2, 3]> : tensor<2xi64>} : tensor<2xi64>
+
+  %e0 = tensor.empty() : tensor<2x4x8x8xf32>
+  %dq = hip.dequantize_linear(%ctx)
+      ins(%x, %scale : tensor<2x4x8x8xui8>, tensor<f32>)
+      zero_point(%zp : tensor<ui8>)
+      outs(%e0 : tensor<2x4x8x8xf32>)
+      {axis = 1 : i64, block_size = 0 : i64} : tensor<2x4x8x8xf32>
+
+  %e1 = tensor.empty() : tensor<2x4x1x1xf32>
+  %r = hip.reduce_sum(%ctx) ins(%dq, %axes : tensor<2x4x8x8xf32>, tensor<2xi64>)
+      outs(%e1 : tensor<2x4x1x1xf32>) : tensor<2x4x1x1xf32>
+
+  %e2 = tensor.empty() : tensor<2x4x1x1xui8>
+  %q = hip.quantize_linear(%ctx)
+      ins(%r, %scale : tensor<2x4x1x1xf32>, tensor<f32>)
+      zero_point(%zp : tensor<ui8>)
+      outs(%e2 : tensor<2x4x1x1xui8>)
+      {axis = 1 : i64, block_size = 0 : i64, precision = 8 : i64,
+       saturate = 1 : i64} : tensor<2x4x1x1xui8>
+
+  return %q : tensor<2x4x1x1xui8>
+}
+
+// -----
+
+// A different zero point on the quantize leaves a requantization, which this
+// elimination does not create.
+// CHECK-LABEL: func.func @reduce_max_different_zp_stays
+// CHECK:         %[[DQ:.*]] = hip.dequantize_linear
+// CHECK:         %[[R:.*]] = hip.reduce_max(%{{.*}}) ins(%[[DQ]],
+// CHECK:         %[[Q:.*]] = hip.quantize_linear(%{{.*}}) ins(%[[R]],
+// CHECK:         return %[[Q]]
+func.func @reduce_max_different_zp_stays(%ctx: !hip.context,
+    %x: tensor<2x4x8x8xui8>) -> tensor<2x4x1x1xui8> {
+  %scale = hip.constant {value = dense<1.250000e-01> : tensor<f32>} : tensor<f32>
+  %zp = hip.constant {value = dense<128> : tensor<ui8>} : tensor<ui8>
+  %axes = hip.constant {value = dense<[2, 3]> : tensor<2xi64>} : tensor<2xi64>
+  %zp2 = hip.constant {value = dense<100> : tensor<ui8>} : tensor<ui8>
+  %e0 = tensor.empty() : tensor<2x4x8x8xf32>
+  %dq = hip.dequantize_linear(%ctx)
+      ins(%x, %scale : tensor<2x4x8x8xui8>, tensor<f32>)
+      zero_point(%zp : tensor<ui8>)
+      outs(%e0 : tensor<2x4x8x8xf32>)
+      {axis = 1 : i64, block_size = 0 : i64} : tensor<2x4x8x8xf32>
+
+  %e1 = tensor.empty() : tensor<2x4x1x1xf32>
+  %r = hip.reduce_max(%ctx) ins(%dq, %axes : tensor<2x4x8x8xf32>, tensor<2xi64>)
+      outs(%e1 : tensor<2x4x1x1xf32>) : tensor<2x4x1x1xf32>
+
+  %e2 = tensor.empty() : tensor<2x4x1x1xui8>
+  %q = hip.quantize_linear(%ctx)
+      ins(%r, %scale : tensor<2x4x1x1xf32>, tensor<f32>)
+      zero_point(%zp2 : tensor<ui8>)
+      outs(%e2 : tensor<2x4x1x1xui8>)
+      {axis = 1 : i64, block_size = 0 : i64, precision = 8 : i64,
+       saturate = 1 : i64} : tensor<2x4x1x1xui8>
+
+  return %q : tensor<2x4x1x1xui8>
+}
