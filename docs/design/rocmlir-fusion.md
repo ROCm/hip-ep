@@ -560,7 +560,9 @@ splits an f16 op only there. An f16 op in an outlined If or Loop body stays on
 the runtime kernel. The pass also keeps an f16 op whose scale f16 cannot hold
 exactly as a normal number, since the runtime kernel scales in fp32. That
 includes the default 1/sqrt(head_dim) unless the head dim is a power of four:
-head dim 64 (0.125) splits, head dim 128 does not. The standalone
+head dim 64 (0.125) splits, head dim 128 does not. Head dim 72, as in the Qwen
+vision encoder, does not either, so a prefill threshold cannot split it; only an
+op with an exact explicit `scale` (for example 0.125) is eligible. The standalone
 `rocmlir-pipeline` passes the fusion no accel types, so it runs the pass with
 `decompose-f16=false`.
 
