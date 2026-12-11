@@ -21,6 +21,13 @@
 #   * PR text and branch names reach shell steps only through files, never through
 #     `${{ }}` interpolation into a script.
 #   * The job token cannot approve, request changes, or push.
+#
+# Self-test: this file is also callable (workflow_call) from pr-review-tools-test.yml,
+# which passes `scripts_ref` so a same-repository pull request that edits this
+# workflow or tools/pr-review runs its own copy, posting under a separate marker.
+# That path runs the pull request's own scripts with a write-scoped token, so the
+# caller restricts it to same-repository pull requests. The default-branch triggers
+# below never set `scripts_ref` and always check out the default branch.
 
 name: PR merge-state facts
 
@@ -33,11 +40,23 @@ on:
         description: Pull request number
         required: true
         type: string
+  workflow_call:
+    inputs:
+      scripts_ref:
+        description: Ref whose scripts to run. Empty means the default branch.
+        required: false
+        type: string
+        default: ""
+      comment_marker:
+        description: Hidden marker that identifies the comment this run updates.
+        required: false
+        type: string
+        default: "<!-- hip-ep-merge-facts -->"
 
 permissions: {}
 
 concurrency:
-  group: pr-merge-facts-${{ github.event.pull_request.number || inputs.pr_number }}
+  group: pr-merge-facts-${{ github.event_name }}-${{ github.event.pull_request.number || inputs.pr_number }}
   cancel-in-progress: true
 
 jobs:
@@ -57,10 +76,10 @@ jobs:
     env:
       DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
     steps:
-      - name: Check out the default branch (trusted scripts only)
+      - name: Check out the trusted scripts (default branch unless a self-test passes its own ref)
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
-          ref: ${{ github.event.repository.default_branch }}
+          ref: ${{ inputs.scripts_ref || github.event.repository.default_branch }}
           fetch-depth: 0
           persist-credentials: false
 
@@ -110,6 +129,8 @@ jobs:
           PR_NUMBER: ${{ steps.pr.outputs.number }}
           HEAD_SHA: ${{ steps.pr.outputs.head_sha }}
           PR_BASE_REF: ${{ steps.pr.outputs.base_ref }}
+          MARKER: ${{ inputs.comment_marker || '<!-- hip-ep-merge-facts -->' }}
+          FACTS_NOTE: ${{ inputs.scripts_ref != '' && ' Self-test run of the pull request own copy of this workflow and its scripts.' || '' }}
         run: |
           set -euo pipefail
           auth="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
@@ -128,8 +149,8 @@ jobs:
             --main-checks-json "$RUNNER_TEMP/main-checks.json" \
             --md-out "$RUNNER_TEMP/facts.md"
           {
-            echo "<!-- hip-ep-merge-facts -->"
-            echo "Facts for head \`${HEAD_SHA:0:10}\`. Computed by a script, not a model. Code review comments come from GitHub Copilot code review. This comment refreshes on each new commit."
+            echo "${MARKER}"
+            echo "Facts for head \`${HEAD_SHA:0:10}\`. Computed by a script, not a model. Code review comments come from GitHub Copilot code review. This comment refreshes on each new commit.${FACTS_NOTE}"
             echo
             cat "$RUNNER_TEMP/facts.md"
           } > "$RUNNER_TEMP/comment.md"
@@ -140,6 +161,7 @@ jobs:
         uses: actions/github-script@v7
         env:
           PR_NUMBER: ${{ steps.pr.outputs.number }}
+          MARKER: ${{ inputs.comment_marker || '<!-- hip-ep-merge-facts -->' }}
         with:
           script: |
             const fs = require('fs');
@@ -147,7 +169,7 @@ jobs:
             const { owner, repo } = context.repo;
             const issue_number = Number(process.env.PR_NUMBER);
             const body = fs.readFileSync(path.join(process.env.RUNNER_TEMP, 'comment.md'), 'utf8');
-            const marker = '<!-- hip-ep-merge-facts -->';
+            const marker = process.env.MARKER;
             const comments = await github.paginate(github.rest.issues.listComments, {
               owner, repo, issue_number, per_page: 100,
             });

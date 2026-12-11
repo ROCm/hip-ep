@@ -11,9 +11,15 @@
 # pull_request event, which runs the pull request's own files, and it only runs when
 # those files change.
 #
-# It runs the unit tests and a dry run of preflight.py against this pull request. The
-# facts go to the job summary and nothing is posted. The token is read-only, so
-# running pull request code here is safe.
+# The `test` job runs the unit tests and a dry run of preflight.py against this pull
+# request. The facts go to the job summary and nothing is posted. Its token is
+# read-only, so running pull request code there is safe.
+#
+# The `facts-selftest` job calls pr-merge-facts.yml itself, as it exists in this pull
+# request, and posts a real comment under a separate marker. That is the only way to
+# exercise the posting step before the workflow reaches the default branch. It runs
+# the pull request's own scripts with a write-scoped token, so it is limited to pull
+# requests from this repository; a fork never gets it.
 
 name: PR review tools test
 
@@ -81,3 +87,15 @@ jobs:
             echo
             cat "$RUNNER_TEMP/facts.md"
           } >> "$GITHUB_STEP_SUMMARY"
+
+  facts-selftest:
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: write
+      checks: read
+    uses: ./.github/workflows/pr-merge-facts.yml
+    with:
+      scripts_ref: ${{ github.sha }}
+      comment_marker: "<!-- hip-ep-merge-facts-selftest -->"

@@ -119,3 +119,41 @@ def test_self_test_workflow_is_unprivileged_and_runs_the_pr_own_files():
     assert ".github/workflows/pr-merge-facts.yml" in paths
     # It must not post, comment, or review.
     assert "createComment" not in text and "gh pr " not in text
+
+
+def test_checkout_falls_back_to_the_default_branch(workflow):
+    # The privileged triggers never set scripts_ref, so they must resolve to the
+    # default branch. Only the self-test caller supplies a ref.
+    checkouts = [
+        s
+        for s in _steps(workflow)
+        if str(s.get("uses", "")).startswith("actions/checkout")
+    ]
+    assert len(checkouts) == 1
+    ref = str(checkouts[0]["with"]["ref"])
+    assert "github.event.repository.default_branch" in ref
+    assert set(workflow["on"]) >= {
+        "pull_request_target",
+        "workflow_dispatch",
+        "workflow_call",
+    }
+
+
+def test_scripts_ref_never_reaches_a_run_step(workflow):
+    for step in _steps(workflow):
+        assert "scripts_ref" not in (step.get("run") or ""), step.get("name")
+
+
+def test_self_test_facts_job_is_limited_to_this_repository():
+    data = yaml.safe_load(SELF_TEST_WORKFLOW.read_text(encoding="utf-8"))
+    job = data["jobs"]["facts-selftest"]
+    assert "head.repo.full_name == github.repository" in job["if"]
+    assert job["uses"] == "./.github/workflows/pr-merge-facts.yml"
+    assert job["with"]["scripts_ref"] == "${{ github.sha }}"
+    # The self-test posts under its own marker so it never edits the real comment.
+    assert job["with"]["comment_marker"] != "<!-- hip-ep-merge-facts -->"
+    perms = job["permissions"]
+    assert perms["pull-requests"] == "write" and perms["issues"] == "write"
+    assert set(perms) <= {"contents", "pull-requests", "issues", "checks"}
+    # Only that job may write; the job that runs the unit tests stays read-only.
+    assert "permissions" not in data["jobs"]["test"]

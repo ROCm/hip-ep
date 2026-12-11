@@ -33,9 +33,13 @@ to confirm what that means for this repository.
 ## Steps
 
 0. **Check the tooling on the enablement PR.** *PR review tools test* runs on any
-   pull request that changes `tools/pr-review/` or the facts workflow, including this
-   one. Its job summary shows the unit-test result and a dry run of the facts for the
-   PR. The facts workflow itself cannot run until it is on the default branch.
+   same-repository pull request that changes `tools/pr-review/` or the facts
+   workflow, including this one. Its `test` job shows the unit-test result and a dry
+   run of the facts in the job summary. Its `facts-selftest` job runs the PR's own
+   facts workflow end to end and posts a comment marked
+   `hip-ep-merge-facts-selftest`. Check that comment against `git` and the Checks
+   tab. Delete it before merge. The privileged `pull_request_target` run cannot start
+   until the workflow is on the default branch.
 1. **Optional: dry run first.** Before merging, set variable `PR_MERGE_FACTS_POST=false`.
    The facts then appear only in the job summary of the *PR merge-state facts*
    workflow run, not on the PR.
@@ -78,7 +82,7 @@ to confirm what that means for this repository.
 |---|---|
 | Stop posting, keep dry-run summaries | Set `PR_MERGE_FACTS_POST` to `false`. |
 | Stop the facts workflow | Set `PR_MERGE_FACTS_ENABLED` to `false`. |
-| Remove existing facts comments | Delete the comments that start with `Facts for head`. They contain the hidden marker `hip-ep-merge-facts`. |
+| Remove existing facts comments | Delete the comments that contain the hidden marker `hip-ep-merge-facts` (and `hip-ep-merge-facts-selftest` for self-test comments). |
 | Stop Copilot reviews | Remove the Copilot code review rule from the `main-branch protection` ruleset, or disable Copilot code review in the Copilot settings. |
 
 Turning off the facts workflow needs no code change and takes effect on the next

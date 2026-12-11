@@ -57,10 +57,22 @@ The facts workflow runs from the default branch, so a pull request that adds or
 edits it (or `tools/pr-review/`) never runs its own copy.
 [`pr-review-tools-test.yml`](../.github/workflows/pr-review-tools-test.yml) covers
 that. It uses the plain `pull_request` event, so it runs the pull request's own
-files, and only when those paths change. It runs the `tools/pr-review` unit tests
-and a dry run of `preflight.py` against the pull request. The facts appear in the
-job summary and nothing is posted. Its token is read-only (`contents: read`,
-`checks: read`) and it uses no secrets.
+files, and only when those paths change. It has two jobs:
+
+- `test` runs the `tools/pr-review` unit tests and a dry run of `preflight.py`
+  against the pull request. The facts appear in the job summary and nothing is
+  posted. Its token is read-only (`contents: read`, `checks: read`).
+- `facts-selftest` calls `pr-merge-facts.yml` itself, as it exists in the pull
+  request, through `workflow_call`. This runs every real step, including
+  posting. The comment carries its own marker, `<!-- hip-ep-merge-facts-selftest -->`,
+  and says it is a self-test run, so it never edits the real facts comment. It
+  honors `PR_MERGE_FACTS_ENABLED` and `PR_MERGE_FACTS_POST` like the real run.
+
+`facts-selftest` runs the pull request's own scripts with a write-scoped token
+(`pull-requests: write`, `issues: write`), so it only runs for pull requests from
+this repository. A fork pull request gets the `test` job only. The privileged
+triggers (`pull_request_target`, `workflow_dispatch`) never pass `scripts_ref`, so
+they still check out the default branch.
 
 ## Security model
 
