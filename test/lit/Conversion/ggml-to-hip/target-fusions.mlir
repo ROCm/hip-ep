@@ -5,6 +5,7 @@
 // RUN: hip-mlir-opt %t/add-rms-q8.mlir --convert-ggml-to-hip | FileCheck %s --check-prefix=ADD-RMS
 // RUN: hip-mlir-opt %t/packed-swiglu.mlir --convert-ggml-to-hip | FileCheck %s --check-prefix=PACKED-SWIGLU
 // RUN: hip-mlir-opt %t/flash.mlir --hip-add-context-arg --convert-ggml-to-hip | FileCheck %s --check-prefix=FLASH
+// RUN: hip-mlir-opt %t/flash-latent.mlir --hip-add-context-arg --convert-ggml-to-hip | FileCheck %s --check-prefix=FLASH-LATENT
 // RUN: hip-mlir-opt %t/flash-cache-update.mlir --hip-add-context-arg --convert-ggml-to-hip | FileCheck %s --check-prefix=FLASH-UPDATE
 
 // ADD-RMS-LABEL: func.func @add_rms_q8(
@@ -84,6 +85,41 @@ func.func @packed_swiglu(
 // FLASH-UPDATE-NOT: rows(
 // FLASH-UPDATE-SAME: outs(
 // FLASH-UPDATE-NOT: = ggml.
+
+// A latent attention (Mistral Small 4's): 320-wide keys, whose first 256
+// columns are the values - a view of the keys' cache the kernel reads in
+// place, the cache handed over as both.
+// FLASH-LATENT-LABEL: func.func @flash_latent(
+// FLASH-LATENT-SAME: %[[CTX:[^:]+]]: !hip.context
+// FLASH-LATENT-SAME: %[[QUERY:[^:]+]]: tensor<1x3x32x320xf32>
+// FLASH-LATENT-SAME: %[[CACHE:[^:]+]]: tensor<1x256x1x320xf16>
+// FLASH-LATENT: hip.token_major_gqa(%[[CTX]]) ins(%[[QUERY]], %[[CACHE]], %[[CACHE]],
+// FLASH-LATENT-SAME: outs({{.*}} : tensor<1x3x32x256xf32>)
+// FLASH-LATENT-NOT: = ggml.
+
+//--- flash-latent.mlir
+#latent_q = #ggml.layout<ne = [320, 32, 3, 1], nb = [4, 1280, 40960, 122880], offset = 0>
+#latent_qh = #ggml.layout<ne = [320, 3, 32, 1], nb = [4, 40960, 1280, 122880], offset = 0>
+#latent_k = #ggml.layout<ne = [320, 1, 256, 1], nb = [2, 640, 640, 163840], offset = 0>
+#latent_kh = #ggml.layout<ne = [320, 256, 1, 1], nb = [2, 640, 640, 163840], offset = 0>
+#latent_v = #ggml.layout<ne = [256, 1, 256, 1], nb = [2, 640, 640, 163840], offset = 0>
+#latent_vh = #ggml.layout<ne = [256, 256, 1, 1], nb = [2, 640, 640, 163840], offset = 0>
+#latent_o = #ggml.layout<ne = [256, 32, 3, 1], nb = [4, 1024, 32768, 98304], offset = 0>
+
+func.func @flash_latent(%query: tensor<1x3x32x320xf32, #latent_q>, %cache: tensor<1x256x1x320xf16, #latent_k>,
+    %mask: tensor<1x1x3x256xf16>) -> tensor<1x3x32x256xf32, #latent_o> {
+  %query_h = "ggml.permute"(%query) <{axes = [0, 2, 1, 3]}> : (tensor<1x3x32x320xf32, #latent_q>) -> tensor<1x32x3x320xf32, #latent_qh>
+  %key_h = "ggml.permute"(%cache) <{axes = [0, 2, 1, 3]}> : (tensor<1x256x1x320xf16, #latent_k>) -> tensor<1x1x256x320xf16, #latent_kh>
+  %values = "ggml.view"(%cache) : (tensor<1x256x1x320xf16, #latent_k>) -> tensor<1x256x1x256xf16, #latent_v>
+  %value_h = "ggml.permute"(%values) <{axes = [0, 2, 1, 3]}> : (tensor<1x256x1x256xf16, #latent_v>) -> tensor<1x1x256x256xf16, #latent_vh>
+  %result = "ggml.flash_attention_ext"(%query_h, %key_h, %value_h, %mask) <{
+    operandSegmentSizes = array<i32: 1, 1, 1, 1, 0>,
+    scale = 0.0559016994 : f32, max_bias = 0.0 : f32,
+    logit_softcap = 0.0 : f32,
+    precision = #ggml.compute_precision<f32>
+  }> : (tensor<1x32x3x320xf32, #latent_qh>, tensor<1x1x256x320xf16, #latent_kh>, tensor<1x1x256x256xf16, #latent_vh>, tensor<1x1x3x256xf16>) -> tensor<1x3x32x256xf32, #latent_o>
+  return %result : tensor<1x3x32x256xf32, #latent_o>
+}
 
 //--- flash.mlir
 // The heads are permuted rather than copied, so the operands the fusion sees

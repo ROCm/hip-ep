@@ -446,16 +446,24 @@ LogicalResult TokenMajorGqaOp::verify() {
   const int64_t batch = queryShape[0];
   const int64_t sequence = queryShape[1];
   const int64_t cacheCapacity = keyShape[1];
-  if (valueType.getShape() != keyShape)
-    return emitOpError("requires identical key_cache and value_cache shapes");
+  ArrayRef<int64_t> valueShape = valueType.getShape();
+  if (valueShape.drop_back() != keyShape.drop_back())
+    return emitOpError("requires the key_cache's B, C and G in value_cache");
   if (keyShape[0] != batch || keyShape[3] != queryShape[3])
     return emitOpError("requires the caches' B and D to be the query's");
-  if (!isTokenMajorGqaHeadDimension(queryShape[3]))
-    return emitOpError("requires D to be 40, 64, 72, 80, 96, 112, 128 or 256");
+  ArrayRef<int64_t> outputShape = outputType.getShape();
+  if (outputShape.drop_back() != queryShape.drop_back())
+    return emitOpError("requires the output's B, S and H to be the query's");
+  const int64_t valueDimension = outputShape[3];
+  if (ShapedType::isDynamic(valueShape[3]) ||
+      ShapedType::isDynamic(valueDimension) || valueShape[3] < valueDimension)
+    return emitOpError("requires the output's D to be at most value_cache's");
+  if (!isTokenMajorGqaDimensions(queryShape[3], valueDimension))
+    return emitOpError("requires D to be 40, 64, 72, 80, 96, 112, 128 or 256 "
+                       "and the output's alike, or D 320 and the output's "
+                       "256");
   if (queryShape[2] % keyShape[2] != 0)
     return emitOpError("requires query H to be a multiple of the caches' G");
-  if (outputType.getShape() != queryShape)
-    return emitOpError("requires the output shape to be the query's");
   if (ShapedType::isDynamic(maskShape[0]) ||
       (maskShape[0] != 1 && maskShape[0] != batch) || maskShape[1] != 1 ||
       maskShape[2] != sequence || maskShape[3] != cacheCapacity)

@@ -22,9 +22,11 @@ struct TileAttentionArgs {
   hipStream_t stream;
   const float *query;     // [B][T][H][D]
   const __half *keyCache; // [B][capacity][G][D]
+  // [B][capacity][G][valueWidth], of which the first valueDimension columns
+  // are the values.
   const __half *valueCache;
   const __half *mask; // [maskBatchCount][T][capacity] additive, or null
-  float *output;      // [B][T][H][D]
+  float *output;      // [B][T][H][valueDimension]
   int64_t batchCount;
   int64_t queryTokens;
   int64_t queryHeads;
@@ -34,6 +36,8 @@ struct TileAttentionArgs {
   const int64_t *writtenRows;
   int64_t writtenRowCount;
   int64_t headDimension;
+  int64_t valueDimension;
+  int64_t valueWidth;
   int64_t maskBatchCount;
   float scale;
   void *scratch;

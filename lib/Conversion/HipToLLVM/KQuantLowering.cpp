@@ -311,6 +311,7 @@ struct TokenMajorGqaOpLowering
     Location loc = op.getLoc();
     auto queryType = cast<MemRefType>(op.getQuery().getType());
     auto keyType = cast<MemRefType>(op.getKeyCache().getType());
+    auto valueType = cast<MemRefType>(op.getValueCache().getType());
     auto maskType = cast<MemRefType>(op.getMask().getType());
     auto outputType = cast<MemRefType>(op.getOutput().getType());
     Value writtenRows = op.getWrittenRows();
@@ -337,6 +338,8 @@ struct TokenMajorGqaOpLowering
          dim(keyType, 2, adaptor.getKeyCache()),
          dim(keyType, 1, adaptor.getKeyCache()),
          dim(queryType, 3, adaptor.getQuery()),
+         dim(outputType, 3, adaptor.getOutput()),
+         dim(valueType, 3, adaptor.getValueCache()),
          dim(maskType, 0, adaptor.getMask()),
          dim(maskType, 2, adaptor.getMask()),
          dim(outputType, 1, adaptor.getOutput()),
