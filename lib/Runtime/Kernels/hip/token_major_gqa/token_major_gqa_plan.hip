@@ -14,11 +14,8 @@ namespace token_major_gqa {
 
 AttentionPlan planOf(const hipdnn_ep::TokenMajorGqaConfig &config) {
   AttentionPlan plan;
-  if (config.kernel == hipdnn_ep::TokenMajorGqaKernel::Wmma) {
+  if (config.kernel == hipdnn_ep::TokenMajorGqaKernel::Wmma)
     plan.kernel = AttentionKernel::Wmma;
-    plan.wmma.keyTile = config.key_tile;
-    plan.wmma.rowWaves = config.query_rows / 16;
-  }
   return plan;
 }
 
@@ -30,7 +27,7 @@ hipdnn_ep::TokenMajorGqaRequest autotuneRequest(const TileAttentionArgs &a) {
   request.kv_num_heads = static_cast<int>(a.kvHeads);
   request.seq_q = static_cast<int>(a.queryTokens);
   request.seq_kv = static_cast<int>(a.cacheCapacity);
-  request.wmma_available = wmmaAttentionTakes(a, WmmaConfig{}) ? 1 : 0;
+  request.wmma_available = wmmaAttentionTakes(a) ? 1 : 0;
   return request;
 }
 

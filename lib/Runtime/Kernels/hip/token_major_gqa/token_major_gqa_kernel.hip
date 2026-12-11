@@ -118,7 +118,7 @@ int runAttention(void *stream, const float *query, const void *keyCache,
     plan = token_major_gqa::planAttention(args);
   }
   int status = plan.kernel == token_major_gqa::AttentionKernel::Wmma
-                   ? token_major_gqa::launchWmmaAttention(args, plan.wmma)
+                   ? token_major_gqa::launchWmmaAttention(args)
                    : token_major_gqa::kTileUnsupported;
   if (status == token_major_gqa::kTileUnsupported && config &&
       plan.kernel == token_major_gqa::AttentionKernel::Wmma)
@@ -158,16 +158,14 @@ extern "C" int hip_token_major_gqa_configured(
     int64_t kvHeads, int64_t cacheCapacity, const int64_t *writtenRows,
     int64_t writtenRowCount, int64_t headDimension, int64_t valueDimension,
     int64_t valueWidth, int64_t maskBatchCount, float scale,
-    const float *sinks, void *scratch, size_t scratchSize, int kernel,
-    int keyTile, int queryRows) {
+    const float *sinks, void *scratch, size_t scratchSize, int kernel) {
   if (kernel != HIP_TOKEN_MAJOR_GQA_KERNEL_TILE &&
       kernel != HIP_TOKEN_MAJOR_GQA_KERNEL_WMMA)
     return -1;
   const hipdnn_ep::TokenMajorGqaConfig config{
       kernel == HIP_TOKEN_MAJOR_GQA_KERNEL_WMMA
           ? hipdnn_ep::TokenMajorGqaKernel::Wmma
-          : hipdnn_ep::TokenMajorGqaKernel::Tile,
-      keyTile, queryRows};
+          : hipdnn_ep::TokenMajorGqaKernel::Tile};
   return runAttention(stream, query, keyCache, valueCache, mask, output,
                       batchCount, queryTokens, queryHeads, kvHeads,
                       cacheCapacity, writtenRows, writtenRowCount,

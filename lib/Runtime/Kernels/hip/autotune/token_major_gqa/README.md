@@ -1,8 +1,8 @@
 # hip_token_major_gqa autotune
 
 Which kernel runs a `hip_token_major_gqa` call (GGML's flash attention): the
-matrix-core kernel (`token_major_gqa_wmma.hip`) in one of its instantiations,
-or llama.cpp's tile kernel (`token_major_gqa_tile.hip`). It follows the design
+matrix-core kernel (`token_major_gqa_wmma.hip`) or llama.cpp's tile kernel
+(`token_major_gqa_tile.hip`). It follows the design
 of [the GQA autotune](../gqa/README.md): a measured table per arch embedded in
 `custom_kernels_<arch>`, a nearest-neighbour resolver with a validator, and a
 compiled-in heuristic as the last resort.
@@ -28,12 +28,10 @@ asks `hip_token_major_gqa_autotune_resolve()` (`token_major_gqa_autotune.cpp`):
    Distance 0 is an **Exact** hit, otherwise **Nearest**.
 
 A point whose config the call cannot run - the matrix-core kernel does not take
-the call (`wmma_available`: device, head width, mask, sizes), or has no
-instantiation of its knobs - is skipped for the next-nearest. No usable point,
-or no table for the device, leaves the call to the **Heuristic**: the
-matrix-core kernel for steps of 16 tokens or more, 64 keys a step and 32 query
-rows a block for heads of 64, 64 and 64 for 128, 32 and 64 for 256; the tile
-kernel otherwise. `TuneSource` reports which answered.
+the call (`wmma_available`: device, head width, mask, sizes) - is skipped for
+the next-nearest. No usable point, or no table for the device, leaves the
+call to the **Heuristic**: the matrix-core kernel for steps of 16 tokens or
+more, the tile kernel otherwise. `TuneSource` reports which answered.
 
 Unlike GQA's table there are no per-head-width fallback rows: the query length
 decides the kernel, so one config per head width would be wrong either for
@@ -43,9 +41,9 @@ decode or for prompts. The whole head width's points serve instead.
 
 FlatBuffers (`token_major_gqa_autotune.fbs`), one arch per file:
 
-- **`configs[]`** - each distinct config once: `kernel` (`Tile`/`Wmma`) and,
-  for `Wmma`, `key_tile` (keys a step, 32 or 64) and `query_rows` (query rows a
-  block, 32 or 64).
+- **`configs[]`** - each distinct config once: its `kernel` (`Tile`/`Wmma`).
+  Each kernel has one instantiation per head width, so the kernel is the
+  whole config.
 - **`points[]`** - one measured winner per shape: `head_dim`, a 1-byte `config`
   index, and the literal dims `num_heads / kv_num_heads / batch / seq_q /
   seq_kv`.
@@ -70,8 +68,8 @@ dim); `TokenMajorGqaAutotuneUnitTest` asserts that count is zero.
 
 ## Updating the table
 
-The sweep links the `custom_kernels_<arch>` library under test and times every
-config of each shape through `hip_token_major_gqa_configured`, so it measures
+The sweep links the `custom_kernels_<arch>` library under test and times both
+kernels on each shape through `hip_token_major_gqa_configured`, so it measures
 the kernels the product runs, built the way the product builds them. A config
 must reproduce the tile kernel's output to be ranked. Each shape is a step of
 `seq_q` tokens at the end of a `seq_kv`-row cache under a causal mask, as
@@ -98,7 +96,7 @@ new `lut/<arch>.fb`.
 
 The table is a claim about the kernels and the compiler that built them.
 Re-sweep after changing either kernel's tiles or loops, or after a compiler
-bump. Bump `kKernelAbi` (`token-major-gqa-v1`, and `KERNEL_ABI` in
+bump. Bump `kKernelAbi` (`token-major-gqa-v2`, and `KERNEL_ABI` in
 `update_lut.py`) when a config's meaning changes, so a stale `.fb` is rejected
 rather than misread.
 
