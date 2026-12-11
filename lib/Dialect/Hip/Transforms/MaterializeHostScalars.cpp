@@ -439,7 +439,11 @@ findRepeatedHostWrites(memref::AllocOp allocOp) {
     if (!store || store.getMemRef() != val || !repeatsWithout(store, allocOp))
       continue;
     Block *block = store->getBlock();
-    bool covered = llvm::any_of(stores, [&](memref::StoreOp prev) {
+    bool covered = llvm::any_of(uses, [&](const auto &use) {
+      auto prev = dyn_cast<memref::StoreOp>(use.first);
+      if (!prev || prev.getMemRef() != use.second ||
+          !repeatsWithout(prev, allocOp))
+        return false;
       if (prev->getBlock() != block || !prev->isBeforeInBlock(store))
         return false;
       return llvm::none_of(queued, [&](Operation *q) {
