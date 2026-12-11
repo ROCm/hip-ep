@@ -125,7 +125,10 @@ void dumpPreFusionIR(mlir::ModuleOp module,
      << llvm::join(fuseOpts.gemmGemmAccelTypes, ",")
      << " standalone-elementwise="
      << (fuseOpts.standaloneElementwise ? "true" : "false")
-     << " int4-weights=" << (fuseOpts.int4Weights ? "true" : "false") << "\n";
+     << " int4-weights=" << (fuseOpts.int4Weights ? "true" : "false")
+     << " attention=" << (fuseOpts.attention ? "true" : "false")
+     << " attention-f32-min-score-bytes=" << fuseOpts.attentionF32MinScoreBytes
+     << "\n";
   module->print(os);
 }
 
@@ -242,6 +245,20 @@ std::string rocMlirArtifactTargetFor(const RocMlirSettings &settings,
     if (!target.empty() &&
         hip_env_is_on("HIPDNN_EP_ROCMLIR_NO_STANDALONE_ELEMENTWISE"))
       target += "+no-standalone-ew";
+    // Whether attention was fused, and above which f32 score size, is baked
+    // into the kernels the same way. Artifacts from before the attention
+    // merge carry neither suffix, like a NO_ATTENTION session.
+    if (!target.empty() && !hip_env_is_on("HIPDNN_EP_ROCMLIR_NO_ATTENTION")) {
+      target += "+attention";
+      if (int64_t f32MinBytes =
+              mlir::hip::resolveRocMlirAttentionF32MinScoreBytes(
+                  mlir::hip::resolveRocMlirArch()))
+        target += "-f32=" + std::to_string(f32MinBytes);
+      // Which f16 prefills were split into this attention kernel instead of
+      // the runtime flash kernel.
+      if (int64_t mhaMinScores = mlir::hip::resolveRocMlirMhaPrefillMinScores())
+        target += "-mha=" + std::to_string(mhaMinScores);
+    }
     return target;
   }
 #else
@@ -547,12 +564,23 @@ bool CompilerDriver::runMLIRPasses(
       // outline a kernel around it.
       headPm.addNestedPass<mlir::func::FuncOp>(
           mlir::hip::createDecomposeConvTransposePass());
-      headPm.addPass(mlir::createCanonicalizerPass());
+      // rocMLIR never sees hip.multi_head_attention: HipToTosa's converter
+      // runs only inside an outlined kernel, and this op is not an anchor.
+      // Split the static separate-QKV form into matmuls first. A large f16
+      // prefill is split too, so it becomes one rocMLIR attention kernel. f16
+      // is split only where that fusion will run, so its scores stay in fp32
+      // as they do in the runtime kernel.
       mlir::hip::FuseRocMlirAnchorPassOptions fuseOpts;
       fuseOpts.arch = mlir::hip::resolveRocMlirArch();
       std::vector<std::string> accelTypes = mlir::hip::getRocMlirGemmAccelTypes(
           *module.getContext(), fuseOpts.arch);
       fuseOpts.gemmGemmAccelTypes.assign(accelTypes.begin(), accelTypes.end());
+      mlir::hip::DecomposeMultiHeadAttentionPassOptions mhaOpts;
+      mhaOpts.prefillMinScores = mlir::hip::resolveRocMlirMhaPrefillMinScores();
+      mhaOpts.decomposeF16 = mlir::hip::rocMlirMhaDecomposesF16(accelTypes);
+      headPm.addNestedPass<mlir::func::FuncOp>(
+          mlir::hip::createDecomposeMultiHeadAttentionPass(mhaOpts));
+      headPm.addPass(mlir::createCanonicalizerPass());
       // HIPDNN_EP_ROCMLIR_NO_STANDALONE_ELEMENTWISE=1 runs every elementwise
       // module that no anchor takes as HIP ops, to compare the two paths.
       fuseOpts.standaloneElementwise =
@@ -562,6 +590,7 @@ bool CompilerDriver::runMLIRPasses(
       mlir::hip::AutotuneSpace int4Space;
       fuseOpts.int4Weights =
           mlir::hip::rocMlirAutotuneSpace(rocMlir, int4Space);
+      mlir::hip::setRocMlirAttentionOptions(fuseOpts);
       if (mlir::failed(headPm.run(module))) {
         error_message = "ONNX->HIP passes before the rocMLIR fusion failed";
         return false;

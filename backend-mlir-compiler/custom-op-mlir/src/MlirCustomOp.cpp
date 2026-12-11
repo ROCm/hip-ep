@@ -299,7 +299,8 @@ customop::ArtifactKind determine_artifact_kind(const std::string &format_str) {
 // artifact is reused regardless of GPU or the rocMLIR switch. One that embeds
 // rocMLIR code objects for another chip would load and then fail at the first
 // dispatch, and one built with the opposite rocmlir / HIPDNN_EP_ROCMLIR or
-// rocmlir_autotune / HIPDNN_EP_ROCMLIR_AUTOTUNE setting silently ignores the
+// rocmlir_autotune / HIPDNN_EP_ROCMLIR_AUTOTUNE setting, another
+// HIPDNN_EP_ROCMLIR_NO_ATTENTION or f32 attention cutoff, silently ignores the
 // switch. Refuse all of them instead of running a stale artifact. The current
 // target is resolved from this session's provider options, as the level-1
 // pass did when it recorded the artifact's.
@@ -318,8 +319,10 @@ void check_rocmlir_arch(const morphizen::PassContext &context,
              << ", but this session requests " << describe(current)
              << " (provider options rocmlir / rocmlir_autotune, "
                 "HIPDNN_EP_ROCMLIR / HIPDNN_EP_ROCMLIR_AUTOTUNE / "
-                "HIPDNN_EP_ROCMLIR_SPLITK / ROCK_ARCH / active "
-                "GPU). Delete the model cache or EPContext model and "
+                "HIPDNN_EP_ROCMLIR_SPLITK / HIPDNN_EP_ROCMLIR_NO_ATTENTION / "
+                "HIPDNN_EP_ROCMLIR_ATTENTION_F32_MIN_SCORE_BYTES / "
+                "HIPDNN_EP_MHA_DECOMPOSE_PREFILL_MIN_SCORES / ROCK_ARCH / "
+                "active GPU). Delete the model cache or EPContext model and "
                 "recompile.";
 }
 } // anonymous namespace

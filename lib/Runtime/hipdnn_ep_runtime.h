@@ -1049,6 +1049,45 @@ int wrap_group_query_attention_ring_f16(
 //   seq_len_kv      = key.shape[1] when key is provided else 0
 //                     (self-attention: == seq_len_q at runtime)
 //   v_hidden        = value.shape[2] when value is provided else 0
+//   key_padding_mask_rank / _dim0..2 = mask rank and shape[0..2] (extents past
+//                     the rank are 0); all 0 when the mask is absent, rank -1
+//                     when it is not int32
+//   bias_len        = bias.shape[0] for a rank-1 bias of the query's element
+//                     type, -1 for any other bias, 0 when absent
+//   key_batch / key_hidden = key.shape[0] / key.shape[2] (0 without key)
+//   value_batch / value_seq_len = value.shape[0] / value.shape[1] (0 without
+//                     value)
+//   output_batch / _seq_len / _hidden = output.shape[0..2]
+// The runtime rejects a key, value, output, mask or bias whose extents do not
+// match the problem.
+int wrap_multi_head_attention_v2(
+    RuntimeState *state,
+    int op_state_slot, // per-instance op-state slot (GEMM descriptor cache)
+    // Inputs 1-10 (10 pointers - some may be nullptr)
+    void *query, void *key, void *value, void *bias, void *key_padding_mask,
+    void *attention_bias, void *past_key, void *past_value,
+    void *past_sequence_length, void *cache_indirection,
+    // Outputs 1-4 (last 3 may be nullptr)
+    void *output, void *present_key, void *present_value, void *qk,
+    // Attributes (4)
+    int64_t num_heads, float mask_filter_value, float scale,
+    int64_t unidirectional,
+    // Shape info (20: batch, seq_q, seq_kv, query_hidden, v_hidden, head_size,
+    //               query_rank, element_size_bytes, key_padding_mask rank and
+    //               dims 0-2, bias_len, key batch and hidden, value batch and
+    //               sequence, output dims 0-2)
+    int64_t batch_size, int64_t seq_len_q, int64_t seq_len_kv,
+    int64_t query_hidden, int64_t v_hidden, int64_t head_size,
+    int64_t query_rank, int64_t element_size_bytes,
+    int64_t key_padding_mask_rank, int64_t key_padding_mask_dim0,
+    int64_t key_padding_mask_dim1, int64_t key_padding_mask_dim2,
+    int64_t bias_len, int64_t key_batch, int64_t key_hidden,
+    int64_t value_batch, int64_t value_seq_len, int64_t output_batch,
+    int64_t output_seq_len, int64_t output_hidden);
+
+// The earlier entry point, kept so bitcode compiled before _v2 (a cached
+// artifact) still links: 8 shape values, and it refuses a bias or a
+// key_padding_mask. The compiler no longer emits calls to it.
 int wrap_multi_head_attention(
     RuntimeState *state,
     int op_state_slot, // per-instance op-state slot (GEMM descriptor cache)

@@ -5,6 +5,9 @@
 
 #include "HipToLLVMUtils.h"
 
+#include <algorithm>
+#include <array>
+
 namespace mlir {
 namespace hip {
 namespace {
@@ -20,6 +23,38 @@ struct MultiHeadAttentionOpLowering
   LogicalResult
   matchAndRewrite(MultiHeadAttentionOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
+    // wrap_multi_head_attention is told only the element size in bytes.
+    // bf16 is 2 bytes, and the runtime then dispatches the fp16 kernels.
+    auto isBf16 = [](Type type) {
+      if (auto shaped = dyn_cast<ShapedType>(type))
+        type = shaped.getElementType();
+      return type.isBF16();
+    };
+    bool bf16 = false;
+    for (Value v : op->getOperands())
+      bf16 = bf16 || isBf16(v.getType());
+    for (Value v : op->getResults())
+      bf16 = bf16 || isBf16(v.getType());
+    if (bf16)
+      return op.emitOpError("bf16 is not supported: the runtime would "
+                            "reinterpret it as f16");
+
+    // The runtime reads key and value as [B, seq_kv, hidden]. A rank-4 BNSH or
+    // rank-5 packed layout would take its dims from the wrong axes, so refuse
+    // it here rather than run on misread extents.
+    std::array<std::pair<Value, StringRef>, 3> rank3Operands = {
+        {{op.getKey(), "key"},
+         {op.getValue(), "value"},
+         {op.getOutput(), "output"}}};
+    for (auto [operand, name] : rank3Operands) {
+      if (!operand)
+        continue;
+      int64_t rank = cast<MemRefType>(operand.getType()).getRank();
+      if (rank != 3)
+        return op.emitOpError()
+               << name << " must be rank-3 [B, S, hidden], got rank " << rank;
+    }
+
     Location loc = op.getLoc();
     ModuleOp module = op->getParentOfType<ModuleOp>();
     Type ptrType = getPtrType();
@@ -133,26 +168,67 @@ struct MultiHeadAttentionOpLowering
       seqLenKV = createI64Const(0);
     }
 
-    // v_hidden derived from value (rank-3 [B, seq_kv, v_hidden]) when present.
-    Value vHidden;
-    if (op.getValue()) {
-      auto valueType = cast<MemRefType>(op.getValue().getType());
-      if (valueType.getRank() >= 3)
-        vHidden = getMemRefDimSize(valueType, /*dimIdx=*/2, adaptor.getValue(),
-                                   rewriter, loc);
-      else
-        vHidden = createI64Const(0);
-    } else {
-      vHidden = createI64Const(0);
-    }
+    // Key [B, seq_kv, hidden], value [B, seq_kv, v_hidden] and output
+    // [B, seq_q, v_hidden] extents (all rank 3, checked above), so the runtime
+    // can match them against the query's batch, sequence and hidden and the
+    // key's sequence. 0 when absent.
+    auto dimOrZero = [&](Value operand, Value adapted,
+                         int64_t dimIdx) -> Value {
+      if (!operand)
+        return createI64Const(0);
+      return getMemRefDimSize(cast<MemRefType>(operand.getType()), dimIdx,
+                              adapted, rewriter, loc);
+    };
+    Value keyBatch = dimOrZero(op.getKey(), adaptor.getKey(), 0);
+    Value keyHidden = dimOrZero(op.getKey(), adaptor.getKey(), 2);
+    Value valueBatch = dimOrZero(op.getValue(), adaptor.getValue(), 0);
+    Value valueSeqLen = dimOrZero(op.getValue(), adaptor.getValue(), 1);
+    Value vHidden = dimOrZero(op.getValue(), adaptor.getValue(), 2);
+    Value outputBatch = dimOrZero(op.getOutput(), adaptor.getOutput(), 0);
+    Value outputSeqLen = dimOrZero(op.getOutput(), adaptor.getOutput(), 1);
+    Value outputHidden = dimOrZero(op.getOutput(), adaptor.getOutput(), 2);
 
     unsigned elementSizeBytes =
         queryType.getElementType().getIntOrFloatBitWidth() / 8;
     Value elemSizeVal = createI64Const(elementSizeBytes);
     Value queryRankVal = createI64Const(queryRank);
 
+    // key_padding_mask rank and extents let the runtime tell [B] key lengths
+    // from [B, seq_kv] / [B, seq_q, seq_kv] masks and from the unsupported
+    // [2B] / [3B] forms, and check that each extent matches the problem.
+    // Extents past the rank are 0. Rank -1 marks a non-int32 mask for the
+    // runtime to reject.
+    Value maskRankVal = createI64Const(0);
+    std::array<Value, 3> maskDims = {createI64Const(0), createI64Const(0),
+                                     createI64Const(0)};
+    if (op.getKeyPaddingMask()) {
+      auto maskType = cast<MemRefType>(op.getKeyPaddingMask().getType());
+      if (!maskType.getElementType().isInteger(32)) {
+        maskRankVal = createI64Const(-1);
+      } else {
+        maskRankVal = createI64Const(maskType.getRank());
+        for (int64_t d = 0; d < std::min<int64_t>(maskType.getRank(), 3); ++d)
+          maskDims[d] = getMemRefDimSize(
+              maskType, d, adaptor.getKeyPaddingMask(), rewriter, loc);
+      }
+    }
+
+    // The runtime reads the bias as 3 * hidden elements of the query type.
+    // Pass its length when it is a rank-1 tensor of that type, and -1 for
+    // anything else so the runtime rejects it.
+    Value biasLen = createI64Const(0);
+    if (op.getBias()) {
+      auto biasType = cast<MemRefType>(op.getBias().getType());
+      if (biasType.getRank() == 1 &&
+          biasType.getElementType() == queryType.getElementType())
+        biasLen = getMemRefDimSize(biasType, /*dimIdx=*/0, adaptor.getBias(),
+                                   rewriter, loc);
+      else
+        biasLen = createI64Const(-1);
+    }
+
     // === Build call ===
-    // wrap_multi_head_attention signature (declared in hipdnn_ep_runtime.h).
+    // wrap_multi_head_attention_v2 signature (declared in hipdnn_ep_runtime.h).
     SmallVector<Type> paramTypes = {
         ptrType, // state
         i32Type, // op_state_slot
@@ -177,7 +253,7 @@ struct MultiHeadAttentionOpLowering
         f32Type, // mask_filter_value
         f32Type, // scale
         i64Type, // unidirectional
-        // Shape info (7 values)
+        // Shape info (20 values)
         i64Type, // batch_size
         i64Type, // seq_len_q
         i64Type, // seq_len_kv
@@ -185,7 +261,19 @@ struct MultiHeadAttentionOpLowering
         i64Type, // v_hidden
         i64Type, // head_size
         i64Type, // query_rank
-        i64Type  // element_size_bytes
+        i64Type, // element_size_bytes
+        i64Type, // key_padding_mask_rank
+        i64Type, // key_padding_mask_dim0
+        i64Type, // key_padding_mask_dim1
+        i64Type, // key_padding_mask_dim2
+        i64Type, // bias_len
+        i64Type, // key_batch
+        i64Type, // key_hidden
+        i64Type, // value_batch
+        i64Type, // value_seq_len
+        i64Type, // output_batch
+        i64Type, // output_seq_len
+        i64Type  // output_hidden
     };
 
     FailureOr<LLVM::LLVMFuncOp> funcOp = LLVM::lookupOrCreateFn(
@@ -193,22 +281,24 @@ struct MultiHeadAttentionOpLowering
     if (failed(funcOp))
       return failure();
 
-    SmallVector<Value> args = {statePtr,
-                               // Per-instance op-state slot (threaded by
-                               // --assign-op-state-slots)
-                               getOpStateSlotValue(op, rewriter, loc),
-                               // Inputs (10)
-                               queryPtr, keyPtr, valuePtr, biasPtr,
-                               keyPaddingMaskPtr, attentionBiasPtr, pastKeyPtr,
-                               pastValuePtr, pastSequenceLengthPtr,
-                               cacheIndirectionPtr,
-                               // Outputs (4)
-                               outputPtr, presentKeyPtr, presentValuePtr, qkPtr,
-                               // Attributes (4)
-                               numHeads, maskFilterValue, scale, unidirectional,
-                               // Shape info (7)
-                               batchSize, seqLenQ, seqLenKV, queryHidden,
-                               vHidden, headSize, queryRankVal, elemSizeVal};
+    SmallVector<Value> args = {
+        statePtr,
+        // Per-instance op-state slot (threaded by
+        // --assign-op-state-slots)
+        getOpStateSlotValue(op, rewriter, loc),
+        // Inputs (10)
+        queryPtr, keyPtr, valuePtr, biasPtr, keyPaddingMaskPtr,
+        attentionBiasPtr, pastKeyPtr, pastValuePtr, pastSequenceLengthPtr,
+        cacheIndirectionPtr,
+        // Outputs (4)
+        outputPtr, presentKeyPtr, presentValuePtr, qkPtr,
+        // Attributes (4)
+        numHeads, maskFilterValue, scale, unidirectional,
+        // Shape info (20)
+        batchSize, seqLenQ, seqLenKV, queryHidden, vHidden, headSize,
+        queryRankVal, elemSizeVal, maskRankVal, maskDims[0], maskDims[1],
+        maskDims[2], biasLen, keyBatch, keyHidden, valueBatch, valueSeqLen,
+        outputBatch, outputSeqLen, outputHidden};
 
     LLVM::CallOp::create(rewriter, loc, *funcOp, args);
 

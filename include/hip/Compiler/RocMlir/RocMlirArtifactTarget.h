@@ -56,13 +56,14 @@ resolveRocMlirSettings(const std::optional<std::string> &rocmlirOption,
 /// without ENABLE_ROCMLIRTRITON).
 ///
 /// The string is the GPU arch, plus `+autotune=<space>` when benchmarking is
-/// on. There is no `+lut=` suffix, whether or not the shipped problem-cache
-/// LUT was consulted. The model cache / EPContext identity is derived
-/// from the graph alone, so an artifact that carries an arch-specific HSACO
-/// could otherwise be reused on a different GPU, or after the rocMLIR switch
-/// or the autotune space changes. The level-1 pass records this value and the
-/// custom op refuses a mismatch; both resolve \p settings from their session's
-/// provider options.
+/// on, and `+attention` (`+attention-f32=<bytes>` with an f32 cutoff) when
+/// attention merges. There is no `+lut=` suffix, whether or not the shipped
+/// problem-cache LUT was consulted. The model cache / EPContext identity is
+/// derived from the graph alone, so an artifact that carries an arch-specific
+/// HSACO could otherwise be reused on a different GPU, or after the rocMLIR
+/// switch or the autotune space changes. The level-1 pass records this value
+/// and the custom op refuses a mismatch; both resolve \p settings from their
+/// session's provider options.
 std::string rocMlirArtifactTarget(const RocMlirSettings &settings);
 
 /// rocMlirArtifactTarget() with the compute-unit count taken from \p numCU

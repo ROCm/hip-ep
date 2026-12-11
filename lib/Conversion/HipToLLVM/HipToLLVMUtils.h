@@ -136,8 +136,10 @@ inline constexpr const char *kWrapGQAHostLength =
     "wrap_group_query_attention_host_length";
 inline constexpr const char *kWrapGQARingF16 =
     "wrap_group_query_attention_ring_f16";
+// The versioned name carries the mask extents and the bias length. The bare
+// wrap_multi_head_attention keeps the older signature for cached bitcode.
 inline constexpr const char *kWrapMultiHeadAttention =
-    "wrap_multi_head_attention";
+    "wrap_multi_head_attention_v2";
 inline constexpr const char *kWrapPagedAttention = "wrap_paged_attention";
 inline constexpr const char *kWrapMatMulNBits = "wrap_matmul_nbits";
 inline constexpr const char *kWrapDequantBnb4 = "wrap_dequant_bnb4";

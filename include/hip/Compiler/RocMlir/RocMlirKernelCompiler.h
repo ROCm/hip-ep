@@ -37,6 +37,8 @@
 namespace mlir {
 namespace hip {
 
+struct FuseRocMlirAnchorPassOptions;
+
 // One compiled kernel: the ELF blob plus the launch geometry rocMLIR picked.
 // A kernel argument that rocMLIR needs filled before every launch
 // (`rock.prefill`), such as the output of a split-K kernel, which the kernel
@@ -97,6 +99,7 @@ struct RocMlirEmbedOptions {
 struct RocMlirDevice {
   std::string arch;  // gcnArchName without target features ("gfx1151")
   int64_t numCU = 0; // multiProcessorCount (WGPs on RDNA)
+  int64_t l2CacheBytes = 0;
 };
 
 // Empty when no HIP runtime or device answers. Each device is queried once.
@@ -104,6 +107,41 @@ std::optional<RocMlirDevice> queryRocMlirDevice();
 
 // ROCK_ARCH wins, else the device's arch, else the build's default arch.
 std::string resolveRocMlirArch();
+
+// The L2 cache size of the current HIP device in bytes, or 0 when there is no
+// runtime or device to ask.
+int64_t resolveRocMlirL2CacheBytes();
+
+// The attention-f32-min-score-bytes option for `arch`:
+// HIPDNN_EP_ROCMLIR_ATTENTION_F32_MIN_SCORE_BYTES when set, else the L2 size
+// of the current device when that device is `arch`, else 0.
+// rocMlirArtifactTarget records the value.
+int64_t resolveRocMlirAttentionF32MinScoreBytes(StringRef arch);
+
+// The prefill-min-scores option of hip-decompose-multi-head-attention: an f16
+// prefill whose query sequence times key sequence reaches it is split so the
+// fusion forms one rocMLIR attention kernel instead of the runtime flash
+// kernel. HIPDNN_EP_MHA_DECOMPOSE_PREFILL_MIN_SCORES sets it; the default, 0,
+// keeps every f16 prefill on the runtime kernel, which is also the result
+// under HIPDNN_EP_ROCMLIR_NO_ATTENTION. rocMlirArtifactTarget records a
+// nonzero value.
+int64_t resolveRocMlirMhaPrefillMinScores();
+
+// The decompose-f16 option of hip-decompose-multi-head-attention. The runtime
+// kernel keeps f16 scores in fp32; the split keeps them in fp32 only inside
+// the merged rock.attention. True when the attention merge is on
+// (HIPDNN_EP_ROCMLIR_NO_ATTENTION unset) and `accelTypes`, from
+// getRocMlirGemmAccelTypes, lists f16. Otherwise f16 stays on the runtime
+// kernel, so a large dot product cannot overflow an f16 score matrix.
+bool rocMlirMhaDecomposesF16(ArrayRef<std::string> accelTypes);
+
+// The attention options of the rocMLIR fusion, shared by CompilerDriver and
+// hip-rocmlir-compiler so both form the same kernels for the same target:
+// HIPDNN_EP_ROCMLIR_NO_ATTENTION=1 keeps attention as two gemm kernels and a
+// softmax, and non-accelerated f32 attention merges only above
+// resolveRocMlirAttentionF32MinScoreBytes(options.arch). Set options.arch
+// first.
+void setRocMlirAttentionOptions(FuseRocMlirAnchorPassOptions &options);
 
 // The compute-unit count to stamp as rock.num_cu when compiling for
 // `targetArch`: the device's multiProcessorCount when the device is a

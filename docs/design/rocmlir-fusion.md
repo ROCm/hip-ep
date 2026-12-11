@@ -22,7 +22,7 @@ func.func(hip-hoist-pointwise-over-views)
 func.func(hip-rocmlir-prepare-quant)
 func.func(hip-fuse-rocmlir-elementwise)
 func.func(hip-rocmlir-pre-fusion)
-func.func(hip-fuse-rocmlir-anchor)
+hip-fuse-rocmlir-anchor
 duplicate-function-elimination
 hip-rocmlir-fusion-report        (only with a report file)
 ```
@@ -491,17 +491,98 @@ the A operand of the second gemm through pointwise ops and row-only reshapes
   g <= 64) or a skinny-k MLP bottom (m >= 98304, n >= 512, k <= 13,
   g <= 256).
 
+### Attention
+
+Before the gemm-elementwise-gemm merge, a gemm kernel, the
+`hip.miopen.softmax` that reads its only result, and the gemm kernel that
+reads the softmax as its A operand merge into one kernel, which rocMLIR
+lowers to `rock.attention`. The gates are:
+
+- Q, K and V share one float element type. Each gemm reads a type in
+  `gemm-gemm-accel-types`, or f32 with a score matrix strictly larger than
+  `attention-f32-min-score-bytes`.
+- Both head dims (k of Q·Kᵀ and g of P·V) are static and at most 256.
+  rocMLIR tiles larger head dims, but none are tested, so they keep the
+  three kernels.
+- Lowered to rank-3 `tosa.matmul` the way HipToTosa does (a B with only
+  unit batch dims folds A's batch dims into m), both gemms have the same
+  batch and m and the second reduces over the first's n. A K shared across
+  batches with a batched V, or a reshape before the softmax that regroups
+  the score rows, keeps the three kernels.
+- The scores and the probabilities have no other reader, and the second gemm
+  does not transpose the probabilities.
+- Between the softmax and the second gemm sit only reshapes that regroup the
+  batch dims (rows and columns unchanged) and at most one cast. A cast there
+  must be matched by a cast to the softmax type in the first kernel (f16
+  gemm, cast to f32, f32 softmax, cast to f16, f16 gemm), and the softmax
+  type must then be f32: HipToTosa computes an f16 or bf16 softmax in f32
+  between casts of its own, so a cast pair around it would put two casts in
+  a row. Those are the chains rocMLIR's attention matcher takes. It rejects
+  others, and a gemm kernel that fails to compile has no fallback.
+
+HipToTosa lowers an f16 or bf16 `hip.miopen.softmax` between casts to and
+from f32, so the merged attention's softmax (rocMLIR reads the casts as its
+softmax type) and every other rocMLIR softmax accumulate the exp and the row
+sum in f32; long score rows lose accuracy in f16.
+
+The f32 cutoff is the L2 size that the HIP runtime reports for device 0,
+used only when device 0 is the target chip (target features such as
+`:xnack-` are ignored). On a chip with a larger last-level cache behind L2,
+scores between the two sizes stay on chip unfused as well, so the L2 size is
+a lower bound and not a tuned threshold.
+A target that accelerates f32 lists it in `gemm-gemm-accel-types` and never
+reaches the cutoff. f16 and bf16 merge at every score size.
+
+An f16 `hip.multi_head_attention` with a query sequence above 1 normally stays
+on the runtime flash kernel, so it never reaches this merge.
+`hip-decompose-multi-head-attention` has a `prefill-min-scores` option: a static
+f16 prefill (value head dim equal to the query's, padded head dim at most 256)
+whose query sequence times key sequence is at least that many scores per head
+is split into the two matmuls and the softmax, and then merges here. The EP
+sets it to `HIPDNN_EP_MHA_DECOMPOSE_PREFILL_MIN_SCORES`, else `0`, until a
+large prefill is measured against the runtime kernel for accuracy and speed.
+`0` keeps every f16 prefill on the runtime kernel, and so does
+`HIPDNN_EP_ROCMLIR_NO_ATTENTION=1`, since a split without the merge would write
+the score matrix to memory. The artifact target records a nonzero value as
+`-mha=<n>` after `+attention`.
+
+The runtime kernel keeps f16 scores in fp32 through the scale and the softmax;
+a split writes them as f16 unless this merge keeps them on chip. The pass option
+`decompose-f16` is therefore false in the EP when the merge is off
+(`HIPDNN_EP_ROCMLIR_NO_ATTENTION=1`) or the target does not list f16 in
+`gemm-gemm-accel-types`, and every f16 op, decode included, stays on the runtime
+kernel. f32 always splits, because the runtime kernel cannot run it. A split
+that the merge still declines, a head dim above 256 for one, keeps f16 scores in
+memory.
+
+The fusion outlines and merges only the entry block of `main_graph`, so the pass
+splits an f16 op only there. An f16 op in an outlined If or Loop body stays on
+the runtime kernel. The pass also keeps an f16 op whose scale f16 cannot hold
+exactly as a normal number, since the runtime kernel scales in fp32. That
+includes the default 1/sqrt(head_dim) unless the head dim is a power of four:
+head dim 64 (0.125) splits, head dim 128 does not. The standalone
+`rocmlir-pipeline` passes the fusion no accel types, so it runs the pass with
+`decompose-f16=false`.
+
+The merge keeps the scores in fp32 on chip. It skips the f16 rounding of the
+score matrix that the same graph written as separate matmuls would apply, so
+its result is closer to the exact one, and it matches the runtime kernel. The
+fusion tests compare against an fp64 reference for that reason.
+
 ## Options
 
-`arch` and `gemm-gemm-accel-types` describe the target.
-`standalone-elementwise` and `int4-weights` are the fusion switches.
+`arch`, `gemm-gemm-accel-types` and `attention-f32-min-score-bytes` describe
+the target. `standalone-elementwise`, `int4-weights` and `attention` are the
+fusion switches.
 
 | Option | EP value | Effect |
 |---|---|---|
 | `arch=<gfx>` | detected | Stamps `rock.arch` on each kernel. |
-| `gemm-gemm-accel-types=<types>` | detected | The element types for the gemm-gemm gate. |
+| `gemm-gemm-accel-types=<types>` | detected | The element types for the gemm-gemm and attention gates. |
 | `standalone-elementwise=<bool>` | `true`; `false` with `HIPDNN_EP_ROCMLIR_NO_STANDALONE_ELEMENTWISE=1` | Outlines a module that no anchor takes as an elementwise kernel. |
 | `int4-weights=<bool>` | on when rocMLIR autotuning is on | Takes packed-int4 weight dequantizes into the kernel. |
+| `attention=<bool>` | on, off with `HIPDNN_EP_ROCMLIR_NO_ATTENTION=1` | Merges gemm -> softmax -> gemm into one attention kernel. |
+| `attention-f32-min-score-bytes=<n>` | `HIPDNN_EP_ROCMLIR_ATTENTION_F32_MIN_SCORE_BYTES`, else the L2 cache size of device 0 when it is the target arch, else 0 | When `gemm-gemm-accel-types` lacks f32, f32 attention merges only when its score matrix is strictly larger than `n` bytes, and `n = 0` keeps it apart. An f32 listed there merges at any size, like f16. |
 
 ## Tests and tools
 
