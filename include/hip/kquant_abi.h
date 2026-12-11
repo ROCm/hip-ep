@@ -87,6 +87,8 @@ typedef enum {
 #define HIP_Q8_1_BLOCK_ELEMENTS 32
 #define HIP_Q8_1_BLOCK_SIZE 36
 #define HIP_Q8_1_BLOCK_ALIGNMENT 4
+/* The most projections hip.kquant_matmul_q8_1_parts runs in one launch. */
+#define HIP_KQUANT_MAX_PARTS 4
 
 #if defined(__cplusplus)
 #define HIP_KQUANT_ALIGNAS(value) alignas(value)

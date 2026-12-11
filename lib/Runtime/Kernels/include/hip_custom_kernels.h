@@ -4749,6 +4749,15 @@ HIP_KERNEL_API int hip_strided_gather(void *stream, void *dst, const void *src,
                                       const int64_t *extents, int64_t offset,
                                       const int64_t *strides);
 
+/* hip_kquant_matmul_q8_1 of one activation row by up to four weights of one
+ * format and K (`parts` of them, part p's `Ns[p]` rows from
+ * packed_weights[p] into outputs[p]) in one launch: a layer's projections of
+ * the same input (Q, K and V; a Mamba-2 in_proj's parts). One row only. */
+HIP_KERNEL_API int hip_kquant_matmul_q8_1_parts(
+    void *stream, const void *quantized_activation,
+    const void *const *packed_weights, float *const *outputs,
+    const int64_t *Ns, int parts, int64_t K, int format_id);
+
 /* Two to eight rows run llama.cpp's MMVQ over several columns, whose
  * Q4_K/Q5_K minimums take the quants' integer sums as llama.cpp's do. */
 HIP_KERNEL_API int hip_kquant_matmul_q8_1(void *stream,

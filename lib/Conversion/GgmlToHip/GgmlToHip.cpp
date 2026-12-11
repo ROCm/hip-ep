@@ -553,6 +553,22 @@ struct ConvertGgmlToHipPass
       signalPassFailure();
       return;
     }
+    // The products the fusions above left, of one input, in one launch.
+    RewritePatternSet mergingPatterns(&context);
+    populateHipProjectionMergingPatterns(mergingPatterns);
+    if (failed(applyPatternsGreedily(module, std::move(mergingPatterns)))) {
+      signalPassFailure();
+      return;
+    }
+    // Extents read from what the fusions left dead, read from where they come
+    // from (a destination-style op's init, a reshape's shape) instead, so that
+    // nothing keeps those ops and they go.
+    RewritePatternSet shapePatterns(&context);
+    tensor::DimOp::getCanonicalizationPatterns(shapePatterns, &context);
+    if (failed(applyPatternsGreedily(module, std::move(shapePatterns)))) {
+      signalPassFailure();
+      return;
+    }
     shareConstants(module);
     dropGgmlAnnotations(module);
   }

@@ -14,6 +14,7 @@ add_library(GgmlToHip STATIC
   KQuantSwiGluFusion.cpp
   LayoutConversion.cpp
   MatmulConversion.cpp
+  ProjectionMerging.cpp
   QuantizePrologueFusion.cpp
   RecurrentConversion.cpp
   MoeRoutingFusion.cpp

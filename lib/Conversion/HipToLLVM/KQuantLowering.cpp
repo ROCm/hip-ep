@@ -261,6 +261,43 @@ struct KQuantMatmulQ8_1OpLowering
   }
 };
 
+/// HIP_KQUANT_MAX_PARTS parts' weights (their rows from the offset) and
+/// outputs, null past the op's, then the rows, K, the batch, the format, the
+/// parts and their Ns.
+struct KQuantMatmulQ8_1PartsOpLowering
+    : public ConvertOpToLLVMPattern<KQuantMatmulQ8_1PartsOp> {
+  using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
+
+  LogicalResult
+  matchAndRewrite(KQuantMatmulQ8_1PartsOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Location loc = op.getLoc();
+    auto [rows, batch] =
+        getRowsAndBatch(cast<MemRefType>(op.getQuantizedActivation().getType()),
+                        adaptor.getQuantizedActivation(), rewriter, loc);
+    const size_t parts = op.getOutputs().size();
+    Value null = LLVM::ZeroOp::create(
+        rewriter, loc, LLVM::LLVMPointerType::get(rewriter.getContext()));
+    SmallVector<Value> pointers{adaptor.getQuantizedActivation()};
+    for (size_t p : llvm::seq<size_t>(HIP_KQUANT_MAX_PARTS))
+      pointers.push_back(
+          p < parts ? packedWeightPointer(adaptor.getPackedWeights()[p],
+                                          op.getFormat(), op.getK(),
+                                          op.getRowOffsets()[p], rewriter, loc)
+                    : null);
+    for (size_t p : llvm::seq<size_t>(HIP_KQUANT_MAX_PARTS))
+      pointers.push_back(p < parts ? adaptor.getOutputs()[p] : null);
+    SmallVector<Value> scalars{rows, createI64(rewriter, loc, op.getK()), batch,
+                               createFormatId(rewriter, loc, op.getFormat()),
+                               createI64(rewriter, loc, parts)};
+    for (size_t p : llvm::seq<size_t>(HIP_KQUANT_MAX_PARTS))
+      scalars.push_back(
+          createI64(rewriter, loc, p < parts ? op.getNs()[p] : 0));
+    return callWrapper(op, kWrapKQuantMatmulQ8_1Parts, adaptor.getCtx(),
+                       pointers, scalars, rewriter);
+  }
+};
+
 struct KQuantSwigluQ8_1OpLowering
     : public ConvertOpToLLVMPattern<KQuantSwigluQ8_1Op> {
   using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
@@ -820,7 +857,7 @@ struct TokenMajorGqaOpLowering
 
 void populateKQuantLoweringPatterns(const LLVMTypeConverter &converter,
                                     RewritePatternSet &patterns) {
-  patterns.add<QuantizeQ8_1OpLowering, SkipRmsNormQ8_1OpLowering, KQuantMatmulOpLowering, KQuantMatmulQ8_1OpLowering, KQuantSwigluQ8_1OpLowering, KQuantMulMatIdQ8_1OpLowering, KQuantMulMatIdSwigluQ8_1OpLowering, KQuantMulMatIdWeightedSumQ8_1OpLowering, KQuantGetRowsOpLowering, GatedDeltaNetGgmlOpLowering, GatedDeltaNetGgmlCacheOpLowering, SsmScanOpLowering, StridedGatherOpLowering, MoeRouteOpLowering, GatedDeltaNetGgmlPackedOpLowering, QuantizeQ8_1RowScaledOpLowering, GgmlDenseMatmulOpLowering, LightningIndexerOpLowering, SelectTopKOpLowering, TopKMaskOpLowering, TokenMajorGqaOpLowering>(converter);
+  patterns.add<QuantizeQ8_1OpLowering, SkipRmsNormQ8_1OpLowering, KQuantMatmulOpLowering, KQuantMatmulQ8_1OpLowering, KQuantSwigluQ8_1OpLowering, KQuantMulMatIdQ8_1OpLowering, KQuantMulMatIdSwigluQ8_1OpLowering, KQuantMulMatIdWeightedSumQ8_1OpLowering, KQuantGetRowsOpLowering, GatedDeltaNetGgmlOpLowering, GatedDeltaNetGgmlCacheOpLowering, SsmScanOpLowering, StridedGatherOpLowering, MoeRouteOpLowering, GatedDeltaNetGgmlPackedOpLowering, QuantizeQ8_1RowScaledOpLowering, GgmlDenseMatmulOpLowering, LightningIndexerOpLowering, SelectTopKOpLowering, TopKMaskOpLowering, KQuantMatmulQ8_1PartsOpLowering, TokenMajorGqaOpLowering>(converter);
 }
 
 } // namespace hip

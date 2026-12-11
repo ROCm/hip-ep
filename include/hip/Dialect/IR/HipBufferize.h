@@ -196,6 +196,8 @@ registerHipBufferizableOpInterfaceModels(DialectRegistry &registry) {
         HipDstBufferizableModel<LightningIndexerOp>>(*ctx);
     SelectTopKOp::attachInterface<HipDstBufferizableModel<SelectTopKOp>>(*ctx);
     TopKMaskOp::attachInterface<HipDstBufferizableModel<TopKMaskOp>>(*ctx);
+    KQuantMatmulQ8_1PartsOp::attachInterface<
+        HipDstBufferizableModel<KQuantMatmulQ8_1PartsOp>>(*ctx);
     TokenMajorGqaOp::attachInterface<HipDstBufferizableModel<TokenMajorGqaOp>>(
         *ctx);
     ResizeOp::attachInterface<HipDstBufferizableModel<ResizeOp>>(*ctx);
