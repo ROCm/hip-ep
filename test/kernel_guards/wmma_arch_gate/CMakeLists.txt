@@ -25,6 +25,8 @@ foreach(_cand IN ITEMS
   endif()
 endforeach()
 if(NOT _wmma_gate_hip_cc)
+  # find_program keeps a defined variable, even an empty one: drop it first.
+  unset(_wmma_gate_hip_cc)
   find_program(_wmma_gate_hip_cc NAMES amdclang++ clang++ hipcc)
 endif()
 
