@@ -6,9 +6,9 @@ Licensed under the MIT License.
 
 This checklist defines what a thorough review of a hip-ep pull request answers.
 Human reviewers use it directly. GitHub Copilot code review cannot follow links,
-so it reads a condensed copy in `.github/copilot-instructions.md` (see
-[pr_ai_review.md](pr_ai_review.md) once enabled). When this file changes, update
-that copy in the same change.
+so it reads a condensed copy in `.github/copilot-instructions.md`. The design is
+in `docs/pr_ai_review.md`, added by PR 3/5 of this series. When this file changes,
+update that copy in the same change.
 
 A human review reports each section below, even when the answer is that nothing
 was found. A review that stays silent on a section is incomplete, because the
@@ -88,7 +88,7 @@ mergeable or its CI is green on an older base.
   report a PR as safe to merge on this point without evidence.
 
 A workflow posts these facts as a comment, computed by a script rather than
-inferred by a model. See [pr_ai_review.md](pr_ai_review.md).
+inferred by a model. The design is in `docs/pr_ai_review.md` (added by PR 3/5).
 
 ## Problem and root cause
 
