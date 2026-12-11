@@ -433,6 +433,123 @@ __global__ void addRmsNormQuantizeQ8_1Kernel(const float *lhs, const float *rhs,
   }
 }
 
+/// addRmsNormQuantizeQ8_1Kernel for many rows: a row per workgroup of
+/// Threads, each thread four columns at a time (float4) in up to MaxChunks
+/// chunks kept in registers, eight lanes a Q8_1 block. The quantization is
+/// the same arithmetic; only the order of the row's squared sum differs.
+/// Every float pointer is 16-byte aligned and K a multiple of 32.
+template <int Threads, int MaxChunks>
+__global__ void __launch_bounds__(Threads)
+    addRmsNormQuantizeRowsKernel(const float *lhs, const float *rhs,
+                                 const float *scale, float *residual,
+                                 Q8_1Block *quantized, int64_t K,
+                                 float epsilon, int sumMode, float *normalized,
+                                 const float *rhsScale, float rhsEpsilon) {
+  constexpr int kLanesPerBlock = kQ8BlockElements / 4;
+  __shared__ float reduction[Threads / 32];
+  __shared__ float inverseRms;
+  const int64_t row = blockIdx.x;
+  const int64_t chunks = K / 4;
+  const float4 *lhsRow = reinterpret_cast<const float4 *>(lhs + row * K);
+  const float4 *rhsRow = reinterpret_cast<const float4 *>(rhs + row * K);
+  float4 *residualRow = reinterpret_cast<float4 *>(residual + row * K);
+  const float4 *weights = reinterpret_cast<const float4 *>(scale);
+  const int lane = threadIdx.x % warpSize;
+  const int wave = threadIdx.x / warpSize;
+  const auto chunkOf = [&](int i) {
+    return static_cast<int64_t>(threadIdx.x) + i * Threads;
+  };
+  // The sum of `x` over the workgroup, to every thread.
+  const auto blockSum = [&](float x, float &out) {
+    x = waveReduceSum(x);
+    if (lane == 0)
+      reduction[wave] = x;
+    __syncthreads();
+    if (wave == 0) {
+      const float total = waveReduceSum(
+          lane < Threads / warpSize ? reduction[lane] : 0.0f);
+      if (lane == 0)
+        out = total;
+    }
+    __syncthreads();
+  };
+
+  float4 values[MaxChunks];
+  float rhsFactor = 1.0f;
+  if (rhsScale) {
+    float squares = 0.0f;
+#pragma unroll
+    for (int i = 0; i < MaxChunks; ++i)
+      if (chunkOf(i) < chunks) {
+        const float4 r = rhsRow[chunkOf(i)];
+        squares += r.x * r.x + r.y * r.y + r.z * r.z + r.w * r.w;
+      }
+    blockSum(squares, inverseRms);
+    rhsFactor = rsqrtf(inverseRms / static_cast<float>(K) + rhsEpsilon);
+  }
+  float squares = 0.0f;
+#pragma unroll
+  for (int i = 0; i < MaxChunks; ++i) {
+    if (chunkOf(i) >= chunks)
+      continue;
+    const float4 l = lhsRow[chunkOf(i)];
+    float4 r = rhsRow[chunkOf(i)];
+    if (rhsScale) {
+      const float4 w = reinterpret_cast<const float4 *>(rhsScale)[chunkOf(i)];
+      r = make_float4(r.x * rhsFactor * w.x, r.y * rhsFactor * w.y,
+                      r.z * rhsFactor * w.z, r.w * rhsFactor * w.w);
+    }
+    const float4 v = make_float4(l.x + r.x, l.y + r.y, l.z + r.z, l.w + r.w);
+    residualRow[chunkOf(i)] = v;
+    squares += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+    values[i] = v;
+  }
+  blockSum(squares, inverseRms);
+  const float factor = rsqrtf(inverseRms / static_cast<float>(K) + epsilon);
+
+#pragma unroll
+  for (int i = 0; i < MaxChunks; ++i) {
+    // K is whole Q8_1 blocks: a block's eight lanes are all in or all out.
+    if (chunkOf(i) >= chunks)
+      continue;
+    const float4 w = weights[chunkOf(i)];
+    const float4 v = make_float4(values[i].x * factor * w.x,
+                                 values[i].y * factor * w.y,
+                                 values[i].z * factor * w.z,
+                                 values[i].w * factor * w.w);
+    if (normalized)
+      reinterpret_cast<float4 *>(normalized + row * K)[chunkOf(i)] = v;
+    float maximum = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)),
+                          fmaxf(fabsf(v.z), fabsf(v.w)));
+    for (int offset = kLanesPerBlock / 2; offset > 0; offset /= 2)
+      maximum = fmaxf(maximum, __shfl_xor(maximum, offset, kLanesPerBlock));
+    const float q8Scale = maximum / 127.0f;
+    const auto quantize = [&](float x) {
+      int quant = q8Scale == 0.0f ? 0 : static_cast<int>(roundf(x / q8Scale));
+      return quant < -127 ? -127 : (quant > 127 ? 127 : quant);
+    };
+    const int q0 = quantize(v.x), q1 = quantize(v.y), q2 = quantize(v.z),
+              q3 = quantize(v.w);
+    int quantizedSum = q0 + q1 + q2 + q3;
+    for (int offset = kLanesPerBlock / 2; offset > 0; offset /= 2)
+      quantizedSum += __shfl_xor(quantizedSum, offset, kLanesPerBlock);
+    Q8_1Block &out = quantized[(row * K + chunkOf(i) * 4) / kQ8BlockElements];
+    const int inBlock = static_cast<int>(chunkOf(i) % kLanesPerBlock);
+    *reinterpret_cast<uint32_t *>(out.qs + inBlock * 4) =
+        (q0 & 0xff) | ((q1 & 0xff) << 8) | ((q2 & 0xff) << 16) |
+        (static_cast<uint32_t>(q3 & 0xff) << 24);
+    if (inBlock == 0) {
+      out.d = floatToHalfBits(q8Scale);
+      if (sumMode == kSumIntegerForOneRow) {
+        const int16_t signedSum = static_cast<int16_t>(quantizedSum);
+        __builtin_memcpy(&out.s, &signedSum, sizeof(signedSum));
+      } else {
+        out.s = floatToHalfBits(q8Scale * static_cast<float>(quantizedSum));
+      }
+    }
+  }
+}
+
 __device__ __forceinline__ void loadQ8_1(const Q8_1Block &activation,
                                          int (&words)[8], float &scale,
                                          float &sumPayload) {
@@ -2299,11 +2416,11 @@ extern "C" int hip_skip_rms_norm_q8_1(
                  "[custom_kernels] hip_skip_rms_norm_q8_1: null tensor\n");
     return -1;
   }
-  if (rowCount <= 0 || K <= 0 || K % kBlockElements != 0 ||
+  if (rowCount <= 0 || K <= 0 || K % kQ8BlockElements != 0 ||
       !std::isfinite(epsilon) || epsilon < 0.0f) {
     std::fprintf(stderr,
                  "[custom_kernels] hip_skip_rms_norm_q8_1: dimensions "
-                 "must be positive, K must be divisible by 256, and epsilon "
+                 "must be positive, K must be divisible by 32, and epsilon "
                  "must be finite and non-negative\n");
     return -1;
   }
@@ -2337,7 +2454,42 @@ extern "C" int hip_skip_rms_norm_q8_1(
   // workgroups: four (or two) times the waves quantize a row's blocks in a
   // quarter (a half) of the turns.
   constexpr int kFewRows = 64;
-  if (rowCount <= kFewRows && K % (4 * kThreads) == 0)
+  // Few rows of a K no power-of-two block divides (2688, 2880): the most
+  // waves, up to four blocks' worth, whose turns cover K exactly, so each
+  // thread keeps its values for the quantization instead of reading them
+  // back.
+  int exactThreads = 0;
+  if (rowCount <= kFewRows && K % (2 * kThreads) != 0)
+    for (int64_t turns = 2; turns <= 32 && exactThreads == 0; ++turns)
+      if (K % turns == 0 && (K / turns) % kQ8BlockElements == 0 &&
+          K / turns <= 4 * kThreads && K / turns > kThreads)
+        exactThreads = static_cast<int>(K / turns);
+  // Many rows of up to 8K values: the row kernel, where its float4 reads are
+  // aligned.
+  constexpr int kRowsKernelChunks = 8;
+  const auto aligned16 = [](const void *p) {
+    return reinterpret_cast<uintptr_t>(p) % 16 == 0;
+  };
+  const bool rowsKernel =
+      rowCount > kFewRows && K <= 4 * kThreads * kRowsKernelChunks &&
+      aligned16(lhs) && aligned16(rhs) && aligned16(scale) &&
+      aligned16(residual) && (!normalized || aligned16(normalized)) &&
+      (!rhsScale || aligned16(rhsScale));
+  if (rowsKernel)
+    hipLaunchKernelGGL((addRmsNormQuantizeRowsKernel<kThreads, kRowsKernelChunks>),
+                       dim3(static_cast<unsigned>(rowCount)), dim3(kThreads), 0,
+                       static_cast<hipStream_t>(stream), lhs, rhs, scale,
+                       residual, static_cast<Q8_1Block *>(quantizedActivation),
+                       K, epsilon, effectiveSumMode, normalized, rhsScale,
+                       rhsEpsilon);
+  else if (exactThreads != 0)
+    hipLaunchKernelGGL(addRmsNormQuantizeQ8_1Kernel<4 * kThreads>,
+                       dim3(static_cast<unsigned>(rowCount)), dim3(exactThreads),
+                       0, static_cast<hipStream_t>(stream), lhs, rhs, scale,
+                       residual, static_cast<Q8_1Block *>(quantizedActivation),
+                       K, epsilon, effectiveSumMode, normalized, rhsScale,
+                       rhsEpsilon);
+  else if (rowCount <= kFewRows && K % (4 * kThreads) == 0)
     hipLaunchKernelGGL(addRmsNormQuantizeQ8_1Kernel<4 * kThreads>,
                        dim3(static_cast<unsigned>(rowCount)), dim3(4 * kThreads),
                        0, static_cast<hipStream_t>(stream), lhs, rhs, scale,

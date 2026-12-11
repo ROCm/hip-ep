@@ -42,12 +42,22 @@ bool checkHip(hipError_t error, const char *operation) {
 // The block size hip_skip_rms_norm_q8_1 launches a row with. The order of the
 // sum of squares, and so the bits of inverseRms, depend on it.
 int fusedThreads(int64_t rows, int64_t K) {
+  if (rows <= 64 && K % 512 != 0)
+    for (int64_t turns = 2; turns <= 32; ++turns)
+      if (K % turns == 0 && (K / turns) % 32 == 0 && K / turns <= 1024 &&
+          K / turns > 256)
+        return static_cast<int>(K / turns);
   if (rows <= 64 && K % 1024 == 0)
     return 1024;
   if (rows <= 64 && K % 512 == 0)
     return 512;
   return 256;
 }
+
+// Whether hip_skip_rms_norm_q8_1 runs a prompt's rows with its row kernel,
+// whose float4 reads sum the squares in an order of their own: more than 64
+// rows of at most 8K values (the test's buffers are aligned).
+bool rowsKernel(int64_t rows, int64_t K) { return rows > 64 && K <= 8192; }
 
 // This staged reference deliberately uses the same block size (fusedThreads),
 // F32 per-thread accumulation and wave-then-block reduction as the fused
@@ -324,8 +334,34 @@ bool runCase(hipStream_t stream, int64_t rows, int64_t K, const char *name) {
                  "ggml_add_rms_norm_q8_test: %s residual bytes differ\n", name);
     return false;
   }
-  if (std::memcmp(actualNormalized.data(), expectedNormalized.data(),
-                  tensorBytes) != 0) {
+  // The row kernel's sum of squares rounds otherwise: its normalized values
+  // are the reference's within a few ulps, and its Q8_1 rows are exactly
+  // hip_quantize_q8_1's of its own normalized values.
+  const bool ownOrder = rowsKernel(rows, K);
+  if (ownOrder) {
+    double largest = 0.0, worst = 0.0;
+    for (size_t index = 0; index < elementCount; ++index) {
+      largest = std::fmax(largest, std::fabs(expectedNormalized[index]));
+      worst = std::fmax(worst, std::fabs(static_cast<double>(
+                                   actualNormalized[index] -
+                                   expectedNormalized[index])));
+    }
+    if (worst > 1.0e-6 * largest) {
+      std::fprintf(stderr,
+                   "ggml_add_rms_norm_q8_test: %s normalized values differ "
+                   "(worst %g of %g)\n",
+                   name, worst, largest);
+      return false;
+    }
+    if (hip_quantize_q8_1(stream,
+                          static_cast<const float *>(fusedNormalized.get()),
+                          referenceQ8.get(), rows, K, /*batch_count=*/1) != 0 ||
+        !checkHip(hipMemcpy(expectedQ8.data(), referenceQ8.get(), q8Bytes,
+                            hipMemcpyDeviceToHost),
+                  "requantized D2H"))
+      return false;
+  } else if (std::memcmp(actualNormalized.data(), expectedNormalized.data(),
+                         tensorBytes) != 0) {
     std::fprintf(stderr,
                  "ggml_add_rms_norm_q8_test: %s normalized values differ\n",
                  name);
@@ -467,6 +503,11 @@ int main() {
   // K=3072: a decode step's row at 1024 threads, a 512-token prefill at 256.
   const bool decode3072 = runCase(stream, 1, 3072, "3072-wide decode");
   const bool prefill3072 = runCase(stream, 512, 3072, "3072-wide prefill");
+  // K of 32-value steps but not of 256 (hidden sizes 2688, 2880).
+  const bool decode2688 = runCase(stream, 1, 2688, "2688-wide decode");
+  const bool prefill2880 = runCase(stream, 7, 2880, "2880-wide prefill");
+  const bool skipNorm2880 =
+      runSkipNormCase(stream, 2, 2880, "normalized-addend 2880-wide");
   const bool skipNormDecode =
       runSkipNormCase(stream, 1, 2560, "normalized-addend decode");
   const bool skipNormPrefill =
@@ -482,7 +523,7 @@ int main() {
                                  reinterpret_cast<const float *>(1),
                                  reinterpret_cast<const float *>(1),
                                  reinterpret_cast<float *>(1),
-                                 reinterpret_cast<void *>(4), 1, 128,
+                                 reinterpret_cast<void *>(4), 1, 100,
                                  kEpsilon, nullptr, nullptr, 0.0f) != 0;
   const bool rejectsEpsilon =
       hip_skip_rms_norm_q8_1(stream, reinterpret_cast<const float *>(1),
@@ -495,7 +536,8 @@ int main() {
   const bool destroyed = checkHip(hipStreamDestroy(stream), "stream destroy");
   return decode && batchedDecode && prefill && decode512 && prefill512 &&
                  readBack512 && decode256 && prefill256 && decode3072 &&
-                 prefill3072 && skipNormDecode && skipNormPrefill &&
+                 prefill3072 && decode2688 && prefill2880 && skipNorm2880 &&
+                 skipNormDecode && skipNormPrefill &&
                  skipNormWide && rejectsNull && rejectsK && rejectsEpsilon &&
                  destroyed
              ? 0
