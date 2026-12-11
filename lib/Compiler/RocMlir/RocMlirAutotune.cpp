@@ -1025,7 +1025,8 @@ bool RocMlirAutotuner::Impl::problemCacheActive() const {
   // its winners replace what it holds.
   if (options.tuningTypeProvided)
     return false;
-  return !options.problemCachePath.empty() || kRocmlirProblemCacheBlobCount != 0;
+  return !options.problemCachePath.empty() ||
+         kRocmlirProblemCacheBlobCount != 0;
 }
 
 std::optional<std::string>

@@ -765,8 +765,7 @@ bool CompilerDriver::runMLIRPasses(
       }
       autotuner->installInto(embedOpts);
     }
-    if (!autotuner && problemCacheSetting.requested &&
-        !problemCacheRw.empty())
+    if (!autotuner && problemCacheSetting.requested && !problemCacheRw.empty())
       llvm::errs() << "[CompilerDriver] "
                    << mlir::hip::problemCacheRwAutotuneOffMessage(
                           problemCacheRw)
