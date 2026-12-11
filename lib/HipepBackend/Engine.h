@@ -77,10 +77,18 @@ public:
                            hipep_backend_status &status, std::string &error);
   hipep_backend_code *compile(const hipep_backend_split_desc &desc, bool wait,
                               hipep_backend_status &status, std::string &error);
-  bool run(const hipep_backend_code &code, void *const *data,
+  /// Runs the code on the tensors `data`. With `stream`, ordered after the
+  /// stream's work and the stream's later work after the run, nothing waited
+  /// for on the host; without, returning when the run is done.
+  bool run(const hipep_backend_code &code, void *const *data, void *stream,
            std::string &error);
 
 private:
+  /// The inputs and output targets of a run of `code` over `data`, into its
+  /// Compiled::RunPlan.
+  bool planRun(const hipep_backend_code &code, void *const *data,
+               std::string &error);
+
   /// By signature: the code that runs splits of it (its static-shape code, or
   /// dynamic-shape code that fits), or why there is none.
   struct SignatureEntry;

@@ -290,6 +290,16 @@ struct RuntimeState {
   void *hipdnn_handle;
   void *hipdnn_graph_registry;
 
+  // Completion left to the caller (hipdnn_ep_state_defer_completion): a
+  // compute returns without waiting for its stream, which the caller orders
+  // its later work after. The error flag a run sets is then copied, in
+  // stream order, into pinned memory and read at a later run once
+  // `error_flag_copied` has completed - a failure surfaces a run late.
+  bool defer_completion;
+  int *pinned_error_flag;
+  hipEvent_t error_flag_copied;
+  bool error_flag_pending;
+
   // Per-Compute() cache for seqlens_k_val (decode hot path).
   //
   // Decode runs 32 GQA layers per token, all reading the same seqlens_k

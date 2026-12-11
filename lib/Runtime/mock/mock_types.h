@@ -62,6 +62,7 @@ extern "C" hipError_t hipEventCreateWithFlags(hipEvent_t *event,
 extern "C" hipError_t hipEventDestroy(hipEvent_t event);
 extern "C" hipError_t hipEventRecord(hipEvent_t event, hipStream_t stream);
 extern "C" hipError_t hipEventSynchronize(hipEvent_t event);
+extern "C" hipError_t hipEventQuery(hipEvent_t event);
 extern "C" hipError_t hipEventElapsedTime(float *ms, hipEvent_t start,
                                           hipEvent_t stop);
 extern "C" hipError_t hipHostGetDevicePointer(void **devPtr, void *hstPtr,

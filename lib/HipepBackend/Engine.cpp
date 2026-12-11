@@ -163,6 +163,17 @@ struct Compiled {
   int (*cleanup)(void *) = nullptr;
   void (*beginCompute)(void *) = nullptr;
   void (*setOutputAllocator)(void *, const output_allocator_t *) = nullptr;
+  /// Optional runtime hooks of asynchronous runs: completion left to the
+  /// caller, and the code's stream.
+  int (*deferCompletion)(void *) = nullptr;
+  void *(*getStream)(void *) = nullptr;
+  /// Asynchronous runs (on a caller's stream): the code's stream waits for
+  /// `before`, recorded on the caller's, and the caller's for `after`.
+  mutable hipEvent_t before = nullptr;
+  mutable hipEvent_t after = nullptr;
+  mutable bool deferred = false;
+  /// `after` recorded for a run not waited for yet.
+  mutable bool inFlight = false;
   /// The inputs' shapes (-1 where the code is symbolic) and element sizes,
   /// from the artifact's metadata.
   std::vector<std::vector<int64_t>> inputShapes;
@@ -190,11 +201,31 @@ struct Compiled {
   mutable std::vector<Staging> staging;
   /// Zeros: the rows of a padded input (Graph::padded).
   mutable Staging zeros;
+  /// What the last run handed the code (Engine::planRun), and the tensors'
+  /// memory it was worked out for.
+  struct RunPlan {
+    bool valid = false;
+    const hipep_backend_code *handle = nullptr;
+    std::vector<void *> data;
+    std::vector<std::vector<int64_t>> shapes;
+    std::vector<tensor_t> inputs;
+    std::vector<size_t> bytes;
+    std::vector<void *> targets;
+    std::vector<size_t> staged;
+  };
+  mutable RunPlan plan;
 
   Compiled() = default;
   Compiled(const Compiled &) = delete;
   Compiled &operator=(const Compiled &) = delete;
   ~Compiled() {
+    // Runs the caller did not wait for finish before their state goes.
+    if (deferred && state && getStream)
+      (void)hipStreamSynchronize(static_cast<hipStream_t>(getStream(state)));
+    if (before)
+      (void)hipEventDestroy(before);
+    if (after)
+      (void)hipEventDestroy(after);
     if (state && cleanup)
       cleanup(state);
     for (Staging &buffer : staging)
@@ -926,6 +957,9 @@ std::shared_ptr<Compiled> Engine::load(const std::string &directory,
   code->setOutputAllocator =
       code->jit->get_method<void, void *, const output_allocator_t *>(
           abi::kSetOutputAllocator);
+  code->deferCompletion =
+      code->jit->get_method<int, void *>(abi::kStateDeferCompletion);
+  code->getStream = code->jit->get_method<void *, void *>(abi::kStateGetStream);
   if (!init || !metadataJson || !code->compute || !code->cleanup ||
       !code->setOutputAllocator) {
     error = "the code lacks an artifact entry point";
@@ -1058,9 +1092,10 @@ bool overlaps(const void *a, size_t aBytes, const void *b, size_t bBytes) {
 
 } // namespace
 
-bool Engine::run(const hipep_backend_code &handle, void *const *data,
-                 std::string &error) {
+bool Engine::planRun(const hipep_backend_code &handle, void *const *data,
+                     std::string &error) {
   const Compiled &code = *handle.compiled;
+  Compiled::RunPlan &plan = code.plan;
   const SplitDescription &description = handle.description;
   const auto tensor = [&](int32_t index) -> const SplitDescription::Tensor & {
     return description.tensors.at(static_cast<size_t>(index));
@@ -1069,13 +1104,11 @@ bool Engine::run(const hipep_backend_code &handle, void *const *data,
     return std::binary_search(handle.padded.begin(), handle.padded.end(),
                               index);
   };
-  std::lock_guard<std::mutex> lock(code.runMutex);
-  if (hipSetDevice(device_) != hipSuccess) {
-    error = "cannot select HIP device " + std::to_string(device_);
-    return false;
-  }
-  std::vector<std::vector<int64_t>> shapes(code.inputs.size());
-  std::vector<tensor_t> inputs(code.inputs.size());
+  plan.valid = false;
+  std::vector<std::vector<int64_t>> &shapes = plan.shapes;
+  std::vector<tensor_t> &inputs = plan.inputs;
+  shapes.assign(code.inputs.size(), {});
+  inputs.assign(code.inputs.size(), tensor_t{});
   // Padded inputs read one buffer of zeros, as large as the largest of
   // them.
   size_t zeroBytes = 0;
@@ -1107,9 +1140,12 @@ bool Engine::run(const hipep_backend_code &handle, void *const *data,
     for (size_t i : zeroInputs)
       inputs[i].data = code.zeros.data;
   }
-  std::vector<size_t> bytes;
-  std::vector<void *> targets;
-  std::vector<size_t> staged;
+  std::vector<size_t> &bytes = plan.bytes;
+  std::vector<void *> &targets = plan.targets;
+  std::vector<size_t> &staged = plan.staged;
+  bytes.clear();
+  targets.clear();
+  staged.clear();
   code.staging.resize(code.outputs.size());
   for (size_t o = 0; o < code.outputs.size(); ++o) {
     void *target = data[code.outputs[o]];
@@ -1173,6 +1209,66 @@ bool Engine::run(const hipep_backend_code &handle, void *const *data,
     targets.push_back(buffer.data);
     staged.push_back(o);
   }
+  plan.handle = &handle;
+  plan.data.assign(data, data + description.tensors.size());
+  plan.valid = true;
+  return true;
+}
+
+bool Engine::run(const hipep_backend_code &handle, void *const *data,
+                 void *stream, std::string &error) {
+  const Compiled &code = *handle.compiled;
+  std::lock_guard<std::mutex> lock(code.runMutex);
+  if (hipSetDevice(device_) != hipSuccess) {
+    error = "cannot select HIP device " + std::to_string(device_);
+    return false;
+  }
+  // The host's side of a run (the shapes it hands the code, its staging) is
+  // the code's one: a run waits for the code's last before it. Done already
+  // whenever the caller has waited for its stream since.
+  if (code.deferred && code.inFlight) {
+    if (hipEventSynchronize(code.after) != hipSuccess) {
+      error = "the code's last run did not finish";
+      return false;
+    }
+    code.inFlight = false;
+  }
+  // A decode step runs the code over the tensors where the last one had
+  // them: what it hands the code is worked out again only when one moved.
+  Compiled::RunPlan &plan = code.plan;
+  const size_t tensorCount = handle.description.tensors.size();
+  if (!plan.valid || plan.handle != &handle ||
+      plan.data.size() != tensorCount ||
+      !std::equal(plan.data.begin(), plan.data.end(), data)) {
+    if (!planRun(handle, data, error))
+      return false;
+  }
+  // On a caller's stream the run is ordered after its work and its later
+  // work after the run, by events: nothing waits on the host.
+  const bool async = stream && code.deferCompletion && code.getStream;
+  if (async && !code.deferred) {
+    if (hipEventCreateWithFlags(&code.before, hipEventDisableTiming) !=
+            hipSuccess ||
+        hipEventCreateWithFlags(&code.after, hipEventDisableTiming) !=
+            hipSuccess ||
+        code.deferCompletion(code.state) != 0) {
+      error = "cannot run the code asynchronously";
+      return false;
+    }
+    code.deferred = true;
+  }
+  const auto codeStream = static_cast<hipStream_t>(
+      code.deferred ? code.getStream(code.state) : nullptr);
+  if (async && (hipEventRecord(code.before, static_cast<hipStream_t>(stream)) !=
+                    hipSuccess ||
+                hipStreamWaitEvent(codeStream, code.before, 0) != hipSuccess)) {
+    error = "cannot order the run after the caller's stream";
+    return false;
+  }
+  std::vector<tensor_t> &inputs = plan.inputs;
+  const std::vector<size_t> &bytes = plan.bytes;
+  const std::vector<void *> &targets = plan.targets;
+  const std::vector<size_t> &staged = plan.staged;
   TensorOutputs tensorOutputs{bytes, targets, {}};
   const output_allocator_t allocator{&tensorOutputs, &TensorOutputs::allocate};
   code.setOutputAllocator(code.state, &allocator);
@@ -1190,17 +1286,25 @@ bool Engine::run(const hipep_backend_code &handle, void *const *data,
                                         : " (" + tensorOutputs.mismatch + ")");
     return false;
   }
-  // inference_compute returns with its stream synchronized.
+  // inference_compute returns with its stream synchronized, unless the code
+  // leaves completion to its caller: then the copies follow on its stream.
   for (size_t o : staged)
-    if (hipMemcpy(data[code.outputs[o]], targets[o], bytes[o],
-                  hipMemcpyDeviceToDevice) != hipSuccess) {
+    if (hipMemcpyAsync(data[code.outputs[o]], targets[o], bytes[o],
+                       hipMemcpyDeviceToDevice, codeStream) != hipSuccess) {
       error = "cannot copy output " + std::to_string(o);
       return false;
     }
-  // A device-to-device hipMemcpy may return before it is done, and the
-  // caller's next work may be on a stream that does not wait for the null
-  // stream: the run is done when the null stream is.
-  if (hipStreamSynchronize(nullptr) != hipSuccess) {
+  if (async) {
+    if (hipEventRecord(code.after, codeStream) != hipSuccess ||
+        hipStreamWaitEvent(static_cast<hipStream_t>(stream), code.after, 0) !=
+            hipSuccess) {
+      error = "cannot order the caller's stream after the run";
+      return false;
+    }
+    code.inFlight = true;
+  } else if (hipStreamSynchronize(codeStream) != hipSuccess) {
+    // The caller's next work may be on a stream that does not wait for this
+    // one: the run is done when it is.
     error = "the run's copies did not finish";
     return false;
   }

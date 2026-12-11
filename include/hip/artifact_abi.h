@@ -31,6 +31,11 @@ inline constexpr const char *kSetOutputAllocator =
     "hipdnn_ep_set_output_allocator";
 inline constexpr const char *kRuntimeFlushOpProfile =
     "hipdnn_ep_runtime_flush_op_profile";
+// Completion left to the caller, and the stream to order against
+// (libhipep_backend's asynchronous runs).
+inline constexpr const char *kStateDeferCompletion =
+    "hipdnn_ep_state_defer_completion";
+inline constexpr const char *kStateGetStream = "hipdnn_ep_state_get_stream";
 
 // Per-op-state-slots C-ABI symbol names (see
 // docs/design/op-state-slots-design.md). kOpStatesInitFn is emitted by
