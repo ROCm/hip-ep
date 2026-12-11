@@ -35,6 +35,9 @@ struct MmqProblem {
   int samples = 1;
   int64_t activationSampleStride = 0; // ints
   int64_t outputSampleStride = 0;     // floats
+  // Weight blocks from one sample's to the next: 0 (shared), or a product
+  // split over K into samples, each its part of the rows.
+  int64_t weightSampleStride = 0;
   // A mixture of experts' products: the columns sorted by expert, expert z's
   // [expertBounds[z], expertBounds[z + 1]), column c written to output row
   // idsDst[c]; `channels` experts `weightChannelStride` weight blocks apart.
@@ -103,7 +106,8 @@ int launchMmqTile(hipStream_t stream, const MmqProblem &p) {
             static_cast<int>(p.weightChannelStride),
             static_cast<int>(p.activationSampleStride),
             static_cast<int>(p.outputSampleStride),
-            static_cast<const char *>(p.upWeights), p.gluActivation);
+            static_cast<const char *>(p.upWeights), p.gluActivation,
+            static_cast<int>(p.weightSampleStride));
     return static_cast<int>(hipGetLastError());
   }
 }

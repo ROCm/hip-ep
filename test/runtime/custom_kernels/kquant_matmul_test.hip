@@ -626,7 +626,8 @@ bool runMmqCase(int formatId, int64_t N, int64_t K, int64_t M,
   }
 
   const size_t q8Bytes = q8.size() * sizeof(Q8_1Block);
-  const size_t mmqBytes = q8Bytes + HIP_KQUANT_MMQ_PADDING_BYTES;
+  const size_t mmqBytes =
+      hip_kquant_mmq_scratch_bytes(batchCount * M, N, K, formatId);
   std::vector<float> actual(static_cast<size_t>(outputElements) + guardElements,
                             kGuard);
   DeviceBuffer activationDevice(activation.size() * sizeof(float));
@@ -804,7 +805,8 @@ bool runMmqGluCase(int formatId, int64_t N, int64_t K, int64_t M,
   }
 
   const size_t q8Bytes = q8.size() * sizeof(Q8_1Block);
-  const size_t mmqBytes = q8Bytes + HIP_KQUANT_MMQ_PADDING_BYTES;
+  const size_t mmqBytes =
+      hip_kquant_mmq_scratch_bytes(batchCount * M, N, K, formatId);
   const size_t outputBytes = (outputElements + guardElements) * sizeof(float);
   const size_t weightBytes = gate.size() * sizeof(Block);
   std::vector<float> fused(outputElements + guardElements, kGuard);
@@ -899,7 +901,8 @@ bool runMmqF32SumsCase(int formatId, int64_t N, int64_t K, int64_t M,
   const size_t outputElements = static_cast<size_t>(batchCount * M * N);
   const size_t q8Bytes = static_cast<size_t>(batchCount * M * K) /
                          hip::kquant::kQ8_1BlockElements * sizeof(Q8_1Block);
-  const size_t mmqBytes = q8Bytes + HIP_KQUANT_MMQ_PADDING_BYTES;
+  const size_t mmqBytes =
+      hip_kquant_mmq_scratch_bytes(batchCount * M, N, K, formatId);
   DeviceBuffer activationDevice(activation.size() * sizeof(float));
   DeviceBuffer q8Device(mmqBytes);
   DeviceBuffer packedFromRows(mmqBytes);
@@ -973,7 +976,12 @@ bool runMmqPartsCase(int formatId, std::vector<int64_t> Ns, int64_t K,
                      int64_t M, const char *name) {
   const std::vector<Q8_1Block> q8 = quantizeQ8_1Reference(makeActivation(M, K));
   const size_t q8Bytes = q8.size() * sizeof(Q8_1Block);
-  const size_t mmqBytes = q8Bytes + HIP_KQUANT_MMQ_PADDING_BYTES;
+  // The scratch's room for every part's split sums too: a narrower part may
+  // be split into more.
+  size_t mmqBytes = 0;
+  for (int64_t N : Ns)
+    mmqBytes =
+        std::max(mmqBytes, hip_kquant_mmq_scratch_bytes(M, N, K, formatId));
   DeviceBuffer q8Device(mmqBytes);
   DeviceBuffer mmqDevice(mmqBytes);
   if (!q8Device.get() || !mmqDevice.get() ||
@@ -1091,13 +1099,31 @@ int main() {
   const bool q6MmqParts = runMmqPartsCase<Q6KBlock>(
       HIP_KQUANT_FORMAT_Q6_K, {256, 256}, /*K=*/1024, /*M=*/130,
       "Q6_K MMQ two parts");
+  // Few tiles over a long K: split over K, the parts' sums added after.
+  // (Q6_K: its bound does not grow with K as Q4_K's F16 coefficients' does.)
+  const bool q6MmqSplit = runMmqCase<Q6KBlock>(
+      HIP_KQUANT_FORMAT_Q6_K, /*N=*/64, /*K=*/4096, /*M=*/40,
+      /*batchCount=*/1, /*quantizeFromF32=*/false, "Q6_K MMQ split over K");
+  const bool q6MmqSplitF32 = runMmqCase<Q6KBlock>(
+      HIP_KQUANT_FORMAT_Q6_K, /*N=*/64, /*K=*/8192, /*M=*/24,
+      /*batchCount=*/1, /*quantizeFromF32=*/true,
+      "Q6_K MMQ from F32 split over K");
+  const bool q4MmqSplitParts = runMmqPartsCase<Q4KBlock>(
+      HIP_KQUANT_FORMAT_Q4_K, {256, 4}, /*K=*/8192, /*M=*/130,
+      "Q4_K MMQ parts of 256 and 4 rows split over K");
+  // A wide part not split and narrow ones split eight ways (a layer's Q, K
+  // and V): the scratch holds the narrow parts' sums.
+  const bool q4MmqSplitNarrowParts = runMmqPartsCase<Q4KBlock>(
+      HIP_KQUANT_FORMAT_Q4_K, {8192, 1024, 1024}, /*K=*/8192, /*M=*/105,
+      "Q4_K MMQ parts, only the narrow ones split over K");
   // Parts no tile divides (a hyper-connection's down and inject rows).
   const bool q4MmqOddParts = runMmqPartsCase<Q4KBlock>(
       HIP_KQUANT_FORMAT_Q4_K, {256, 4, 70}, /*K=*/1024, /*M=*/45,
       "Q4_K MMQ parts of 256, 4 and 70 rows");
   return q4Gemv && q6Gemv && q4Parts && q6Parts && automatic && q4Mmq &&
                  q6Mmq && q4Glu && q6Glu && q4F32Sums && q4MmqParts &&
-                 q6MmqParts && q4MmqOddParts
+                 q6MmqParts && q4MmqOddParts && q6MmqSplit && q6MmqSplitF32 && q4MmqSplitParts &&
+                 q4MmqSplitNarrowParts
              ? 0
              : 1;
 }
