@@ -1638,6 +1638,71 @@ func.func @main_graph(%ctx: !hip.context, %a: tensor<2x16xf16>,
 
 // -----
 
+// A nearest 2x upsample that the epilogue Add reads (the top-down path of a
+// feature pyramid): the kernel reads the smaller tensor and rebuilds the
+// repeat as a view; hip.resize is not launched.
+// CHECK-LABEL: func.func @mlir_conv_add_{{[0-9]+}}
+// CHECK-SAME: (%{{.*}}: tensor<1x8x16x16xf16>, %{{.*}}: tensor<4x8x1x1xf16>, %[[P:.*]]: tensor<1x4x8x8xf16>)
+// CHECK: tensor.expand_shape %[[P]] {{\[}}[0], [1], [2, 3], [4, 5]] output_shape [1, 4, 8, 1, 8, 1]
+// CHECK: hip.expand
+// CHECK: %[[V:.*]] = tensor.collapse_shape %{{.*}} {{\[}}[0], [1], [2, 3], [4, 5]] : tensor<1x4x8x2x8x2xf16> into tensor<1x4x16x16xf16>
+// CHECK: %[[C:.*]] = hip.conv
+// CHECK: hip.add(%{{.*}}) ins(%[[C]], %[[V]] :
+// CHECK-NOT: hip.resize
+// CHECK-LABEL: func.func @main_graph
+// CHECK-NOT: hip.resize
+// CHECK: hip.rocmlir(%{{.*}}) @mlir_conv_add_{{[0-9]+}} ins(%{{.*}}, %{{.*}}, %{{.*}} : tensor<1x8x16x16xf16>, tensor<4x8x1x1xf16>, tensor<1x4x8x8xf16>)
+// CHECK-NOT: hip.resize
+func.func @main_graph(%ctx: !hip.context,
+    %x: tensor<1x8x16x16xf16>, %w: tensor<4x8x1x1xf16>,
+    %p: tensor<1x4x8x8xf16>) -> tensor<1x4x16x16xf16> {
+  %e = tensor.empty() : tensor<1x4x16x16xf16>
+  %c = hip.conv(%ctx) ins(%x, %w : tensor<1x8x16x16xf16>, tensor<4x8x1x1xf16>)
+      outs(%e : tensor<1x4x16x16xf16>)
+      {dilations = [1, 1], group = 1 : i64, kernel_shape = [1, 1],
+       pads = [0, 0, 0, 0], strides = [1, 1]} : tensor<1x4x16x16xf16>
+  %er = tensor.empty() : tensor<1x4x16x16xf16>
+  %r = hip.resize(%ctx) ins(%p : tensor<1x4x8x8xf16>)
+      outs(%er : tensor<1x4x16x16xf16>)
+      {mode = 0 : i64, coord_transform = 1 : i64, nearest_mode = 2 : i64}
+      : tensor<1x4x16x16xf16>
+  %ea = tensor.empty() : tensor<1x4x16x16xf16>
+  %y = hip.add(%ctx) ins(%c, %r : tensor<1x4x16x16xf16>, tensor<1x4x16x16xf16>)
+      outs(%ea : tensor<1x4x16x16xf16>) -> tensor<1x4x16x16xf16>
+  return %y : tensor<1x4x16x16xf16>
+}
+
+// -----
+
+// The upsample also feeds another reader, so it is written out either way and
+// the epilogue reads the full-size result.
+// CHECK-LABEL: func.func @mlir_conv_add_{{[0-9]+}}
+// CHECK-SAME: tensor<1x4x16x16xf16>)
+// CHECK-LABEL: func.func @main_graph
+// CHECK: %[[R:.*]] = hip.resize
+// CHECK: hip.rocmlir(%{{.*}}) @mlir_conv_add_{{[0-9]+}} ins(%{{.*}}, %{{.*}}, %[[R]] :
+// CHECK: return %{{.*}}, %[[R]]
+func.func @main_graph(%ctx: !hip.context,
+    %x: tensor<1x8x16x16xf16>, %w: tensor<4x8x1x1xf16>,
+    %p: tensor<1x4x8x8xf16>) -> (tensor<1x4x16x16xf16>, tensor<1x4x16x16xf16>) {
+  %e = tensor.empty() : tensor<1x4x16x16xf16>
+  %c = hip.conv(%ctx) ins(%x, %w : tensor<1x8x16x16xf16>, tensor<4x8x1x1xf16>)
+      outs(%e : tensor<1x4x16x16xf16>)
+      {dilations = [1, 1], group = 1 : i64, kernel_shape = [1, 1],
+       pads = [0, 0, 0, 0], strides = [1, 1]} : tensor<1x4x16x16xf16>
+  %er = tensor.empty() : tensor<1x4x16x16xf16>
+  %r = hip.resize(%ctx) ins(%p : tensor<1x4x8x8xf16>)
+      outs(%er : tensor<1x4x16x16xf16>)
+      {mode = 0 : i64, coord_transform = 1 : i64, nearest_mode = 2 : i64}
+      : tensor<1x4x16x16xf16>
+  %ea = tensor.empty() : tensor<1x4x16x16xf16>
+  %y = hip.add(%ctx) ins(%c, %r : tensor<1x4x16x16xf16>, tensor<1x4x16x16xf16>)
+      outs(%ea : tensor<1x4x16x16xf16>) -> tensor<1x4x16x16xf16>
+  return %y, %r : tensor<1x4x16x16xf16>, tensor<1x4x16x16xf16>
+}
+
+// -----
+
 // A static integer nearest upsample (asymmetric, floor) in front of a
 // convolution is a repeated read. The kernel receives the small tensor and
 // rebuilds the 2x view; hip.resize is not launched.
