@@ -162,6 +162,10 @@ endif()
 # ============================================================================
 
 # Macro to compile a single C++ file to bitcode
+include(${CMAKE_SOURCE_DIR}/cmake/VendorBlasHeaders.cmake)
+hip_ep_resolve_vendor_blas_headers(
+    RUNTIME_VENDOR_BLAS_INCLUDE_DIRS RUNTIME_VENDOR_BLAS_HEADER_DEPS)
+
 macro(compile_to_bitcode SOURCE_FILE OUTPUT_BC)
     # Build include flags
     # NOTE: -I and path are separate list items to handle paths with spaces
@@ -185,7 +189,10 @@ macro(compile_to_bitcode SOURCE_FILE OUTPUT_BC)
     # hipBLASLt-backed wrappers (real/{hipblas,gemm}.cpp) compile their stub
     # branch instead of the vendor-backed one.
     if(HIPDNN_EP_DISABLE_VENDOR_BLAS)
-        list(APPEND COMPILE_FLAGS "-DHIPDNN_EP_DISABLE_VENDOR_BLAS")
+        # HIPBLASLT_STATIC_DEFINE: the shim defines the vendor functions, so
+        # their declarations must not be dllimport on Windows.
+        list(APPEND COMPILE_FLAGS
+            "-DHIPDNN_EP_DISABLE_VENDOR_BLAS" "-DHIPBLASLT_STATIC_DEFINE")
     endif()
 
     # Always add root directory for public headers
@@ -227,6 +234,12 @@ macro(compile_to_bitcode SOURCE_FILE OUTPUT_BC)
         list(APPEND COMPILE_FLAGS "-I"
             "${CMAKE_SOURCE_DIR}/lib/Runtime/Kernels/hip/autotune/gqa")
 
+        # A vendor-off build with an SDK that lacks the hipBLASLt headers gets
+        # them from cmake/VendorBlasHeaders.cmake (empty otherwise).
+        foreach(_inc IN LISTS RUNTIME_VENDOR_BLAS_INCLUDE_DIRS)
+            list(APPEND COMPILE_FLAGS "-I" "${_inc}")
+        endforeach()
+
         # Add ROCm includes
         if(THEROCK_DIST)
             message(STATUS "Adding TheRock includes for ${OUTPUT_BC}: ${THEROCK_DIST}/include")
@@ -235,6 +248,7 @@ macro(compile_to_bitcode SOURCE_FILE OUTPUT_BC)
         endif()
 
         list(APPEND IMPL_DEPS
+            ${RUNTIME_VENDOR_BLAS_HEADER_DEPS}
             ${CMAKE_CURRENT_SOURCE_DIR}/real/runtime_types.h
             ${CMAKE_CURRENT_SOURCE_DIR}/real/cache_utils.h
             ${CMAKE_SOURCE_DIR}/lib/Runtime/Kernels/hip/autotune/gqa/gqa_autotune.h

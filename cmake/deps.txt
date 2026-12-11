@@ -34,6 +34,12 @@ flatbuffers;https://github.com/google/flatbuffers.git;v25.12.19
 ## Crash-backtrace helper (always FetchContent; no find_package path).
 cpptrace;https://github.com/jeremy-rifkin/cpptrace.git;v0.8.3
 ##
+## Header-only fallback for HIPDNN_EP_DISABLE_VENDOR_BLAS with a HIP-only SDK.
+## ROCm 7.1.0 public API declarations, not libraries or GPU code. Each downloaded
+## file is additionally SHA256-pinned in vendor_blas_headers.txt.
+hipblaslt_headers;https://raw.githubusercontent.com/ROCm/hipBLASLt;39a463bd8ae3c9745d955a2bb543e719396acb22
+hipblas_common_headers;https://raw.githubusercontent.com/ROCm/hipBLAS-common;ea8c935e59651ee37e11ca18d85a1222d30b5edd
+##
 therock_windows;https://github.com/ROCm/hip-ep/releases/download/v0.5.4;rocm-dist-windows-gfx1103-gfx115x-gfx117x-7.16.0-hipblaslt-gfx117x-trimmed-f32
 ## Linux 10.1 (HIP 7.16) carries the tuned gfx1151 hipBLASLt tables
 ## (https://github.com/ROCm/rocm-libraries/pull/7581), and keeps the 7.13 zstd symbol isolation
