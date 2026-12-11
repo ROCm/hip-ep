@@ -72,6 +72,7 @@ add_library(HipDialectTransforms STATIC
   QLinearPlan.cpp
   QuantizedEpilogue.cpp
   RebiasUnsignedQuantize.cpp
+  RecognizeNearestUpsample.cpp
   RelaxMultiDynExpandShape.cpp
   RocMlirPreFusion.cpp
   RocMlirPrepareQuant.cpp
