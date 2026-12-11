@@ -466,14 +466,15 @@ def DecomposeMultiHeadAttentionPass
     QKV, bias, masks, past key or value, causal masking, dynamic shapes, and
     any other float type stay on that runtime kernel too.
 
-    The runtime kernel keeps f16 scores in fp32 through the scale and the
-    softmax. The split writes them as f16 unless the attention fusion merges
-    it into one rock.attention, so decompose-f16=false keeps every f16 op on
-    the runtime kernel for a caller whose target or settings rule that fusion
-    out. f32 is not affected: the runtime kernel cannot run it. An f16 op
-    whose scale f16 does not hold exactly as a normal number stays on the
-    runtime kernel, which scales in fp32; the default 1/sqrt(head_dim) is
-    exact only for head dims that are powers of four.
+    An f16 split casts the scores to f32 directly after the first matmul,
+    scales them with an f32 constant and runs the softmax in f32, then casts
+    the probabilities to f16 for the second matmul. Merged into one
+    rock.attention, that first cast cancels rocMLIR's narrowing of the f32
+    accumulator, so the scores stay in fp32 as in the runtime kernel. Without
+    the merge the first matmul writes f16 scores, so decompose-f16=false keeps
+    every f16 op on the runtime kernel for a caller whose target or settings
+    rule that fusion out. f32 is not affected: the runtime kernel cannot run
+    it.
   }];
   let options = [
     Option<"prefillMinScores", "prefill-min-scores", "int64_t",
