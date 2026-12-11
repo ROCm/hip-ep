@@ -2,7 +2,7 @@
 
 // End-to-end test for a bf16 MatMul.
 //
-// Pipeline: onnx.MatMul -> hipsr.matmul -> llvm.call @wrap_hipblasLtMatmul.
+// Pipeline: onnx.MatMul -> hip.matmul -> llvm.call @wrap_hipblasLtMatmul.
 //
 // The runtime picks the hipBLASLt type from the data_type argument. bf16 and
 // f16 are both 2 bytes, so the call must carry HIPDNN_EP_DATATYPE_BFLOAT16 (2),
