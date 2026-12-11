@@ -178,4 +178,38 @@ module {
   // CHECK: %[[T:.*]] = tensor.dim %{{.*}}, %{{.*}} : tensor<?x10240xf16>
   // CHECK: %[[OUT:.*]] = tensor.empty(%[[T]]) : tensor<?x48x128xf16>
   // CHECK: %[[R:.*]]:2 = hip.gated_delta_net(%{{.*}}) ins(%{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}, %{{.*}} : tensor<?x10240xf16>, tensor<?x48xf32>, tensor<?x48xf32>, tensor<?x48x128x128xf32>, tensor<48xf32>, tensor<48xf32>) cu(%{{.*}} : tensor<?xi32>) outs(%[[OUT]], %{{.*}} : tensor<?x48x128xf16>, tensor<?x48x128x128xf32>)
+
+  // decay and beta are the f32 casts of one f16 projection's halves: the gate
+  // fold feeds the projection whole and drops the Split and both Casts.
+  func.func @gdn_packed_gates(
+      %qkv: tensor<1x1x10240xf16>,
+      %gates: tensor<1x1x96xf16>,
+      %state: tensor<1x48x128x128xf32>,
+      %a_log: tensor<48xf32>,
+      %dt_bias: tensor<48xf32>
+  ) -> (tensor<1x1x48x128xf16>, tensor<1x48x128x128xf32>) {
+    %none = "onnx.NoValue"() {value} : () -> none
+    %sizes = "onnx.Constant"() {value = dense<48> : tensor<2xi64>} : () -> tensor<2xi64>
+    %d16, %b16 = "onnx.Split"(%gates, %sizes) {axis = -1 : si64} : (tensor<1x1x96xf16>, tensor<2xi64>) -> (tensor<1x1x48xf16>, tensor<1x1x48xf16>)
+    %decay = "onnx.Cast"(%d16) {to = f32} : (tensor<1x1x48xf16>) -> tensor<1x1x48xf32>
+    %beta = "onnx.Cast"(%b16) {to = f32} : (tensor<1x1x48xf16>) -> tensor<1x1x48xf32>
+    %out, %final = "onnx.Custom"(%qkv, %none, %none, %none, %decay, %beta, %state, %a_log, %dt_bias) {
+      function_name = "GatedDeltaNet",
+      domain_name = "com.microsoft",
+      update_rule = "gated_delta",
+      gate_activation = "qwen",
+      beta_activation = "sigmoid",
+      qk_l2_norm = 1 : si64,
+      scale = 0.0 : f32,
+      chunk_size = 64 : si64
+    } : (tensor<1x1x10240xf16>, none, none, none, tensor<1x1x48xf32>, tensor<1x1x48xf32>, tensor<1x48x128x128xf32>, tensor<48xf32>, tensor<48xf32>)
+      -> (tensor<1x1x48x128xf16>, tensor<1x48x128x128xf32>)
+    return %out, %final : tensor<1x1x48x128xf16>, tensor<1x48x128x128xf32>
+  }
+
+  // CHECK-LABEL: func.func @gdn_packed_gates
+  // CHECK-SAME: %[[GATES:[^:]*]]: tensor<1x1x96xf16>
+  // CHECK-NOT: hip.cast
+  // CHECK-NOT: tensor.extract_slice
+  // CHECK: hip.gated_delta_net(%{{.*}}) ins(%{{.*}}, %[[GATES]], %[[GATES]], %{{.*}}, %{{.*}}, %{{.*}} : tensor<1x1x10240xf16>, tensor<1x1x96xf16>, tensor<1x1x96xf16>, tensor<1x48x128x128xf32>, tensor<48xf32>, tensor<48xf32>) outs(%{{.*}}, %{{.*}} : tensor<1x1x48x128xf16>, tensor<1x48x128x128xf32>) {packed_gates}
 }

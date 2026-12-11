@@ -24,7 +24,7 @@ module {
         {scale = 0.0 : f32}
     // CHECK-LABEL: llvm.func @gdn_packed
     // CHECK: %[[NULL:.*]] = llvm.mlir.zero : !llvm.ptr
-    // CHECK: llvm.call @wrap_gated_delta_net(%{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}, %[[NULL]], %{{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64, i64, f32, i64) -> i32
+    // CHECK: llvm.call @wrap_gated_delta_net(%{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}, %[[NULL]], %{{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64, i64, f32, i64, i64) -> i32
     return
   }
 
@@ -49,6 +49,6 @@ module {
         {scale = 0.0 : f32}
     // CHECK-LABEL: llvm.func @gdn_varlen
     // CHECK-NOT: llvm.mlir.zero
-    // CHECK: llvm.call @wrap_gated_delta_net(%{{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64, i64, f32, i64) -> i32
+    // CHECK: llvm.call @wrap_gated_delta_net(%{{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64, i64, f32, i64, i64) -> i32
     return
   }}

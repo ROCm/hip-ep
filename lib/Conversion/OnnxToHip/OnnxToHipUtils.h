@@ -790,6 +790,19 @@ inline constexpr llvm::StringLiteral kDsaMropeLayoutAttr =
 void populateDsaPrologueFoldPatterns(RewritePatternSet &patterns,
                                      MLIRContext *ctx);
 
+/// Marker GatedDeltaNetGateFold stamps on a com.microsoft `GatedDeltaNet`
+/// whose decay and beta operands it replaced by the f16 projection they were
+/// split from and cast.
+inline constexpr llvm::StringLiteral kGdnPackedGatesAttr =
+    "hipdnn.gdn_packed_gates";
+
+/// Pre-lowering pattern set: feed a com.microsoft `GatedDeltaNet` the f16
+/// [.., 2*Hv] projection whose halves, `Cast` to f32, are its decay and beta,
+/// so neither the `Split` copies nor the casts run. See
+/// GatedDeltaNetConversion.cpp.
+void populateGatedDeltaNetGateFoldPatterns(RewritePatternSet &patterns,
+                                           MLIRContext *ctx);
+
 /// Marker QsaPairFold stamps on a qsa `SparseAttentionIndexer` whose
 /// selection only paired `DynamicSparseAttention` ops read.
 inline constexpr llvm::StringLiteral kQsaPairAttr = "hipdnn.qsa_pair";

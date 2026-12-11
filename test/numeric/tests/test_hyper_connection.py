@@ -252,6 +252,9 @@ def _post_norm_model(streams, gate, mix, branches, dtype, activate):
         # call (more (row, branch) pairs than the wide kernel takes).
         ([1, 1, 10240], [1, 1, 4], None, 4, np.float16, True),
         ([1, 64, 10240], [1, 64, 4], None, 4, np.float16, True),
+        # Prefill at Qwen4-35B-A3B's hidden size 2048, the smaller LDS staging
+        # of the chunked prefill kernel.
+        ([1, 64, 8192], [1, 64, 4], None, 4, np.float16, True),
         # Gate already applied, plus stream mix.
         (
             ["batch", "seq", 32],

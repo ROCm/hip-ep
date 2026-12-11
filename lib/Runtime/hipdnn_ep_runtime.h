@@ -2147,16 +2147,18 @@ int wrap_linear_attention(
 // scale == 0 means 1 / sqrt(head_size_qk). qkv, decay, beta and output are
 // packed over total_tokens. With cumulative_sequence_length, request b owns
 // tokens [cu[b], cu[b+1]) and its own state slice; without it every request has
-// total_tokens / batch tokens.
+// total_tokens / batch tokens. With packed_gates, decay and beta both point at
+// an f16 [total_tokens, 2 * num_heads_v] projection: decay is its first
+// num_heads_v columns and beta the rest.
 int wrap_gated_delta_net(RuntimeState *state, const void *qkv,
-                         const float *decay, const float *beta,
+                         const void *decay, const void *beta,
                          const void *cumulative_sequence_length,
                          const float *initial_state, const float *a_log,
                          const float *dt_bias, void *output, float *final_state,
                          int64_t total_tokens, int64_t batch,
                          int64_t num_heads_qk, int64_t num_heads_v,
                          int64_t head_size_qk, int64_t head_size_v, float scale,
-                         int64_t element_size_bytes);
+                         int64_t element_size_bytes, int64_t packed_gates);
 
 //===----------------------------------------------------------------------===//
 // K-quant projections and token-major GQA (hip.quantize_q8_1,

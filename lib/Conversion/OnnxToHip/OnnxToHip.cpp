@@ -628,6 +628,7 @@ void ConvertOnnxToHipPass::runOnOperation() {
         populateIndexerRotaryFoldPatterns(preLoweringPatterns, ctx);
         populateIndexerCountsFoldPatterns(preLoweringPatterns, ctx);
         populateDsaPrologueFoldPatterns(preLoweringPatterns, ctx);
+        populateGatedDeltaNetGateFoldPatterns(preLoweringPatterns, ctx);
         populateQsaPairFoldPatterns(preLoweringPatterns, ctx);
         populateFastGeluFusionPatterns(preLoweringPatterns, ctx);
         populateErfGeluFusionPatterns(preLoweringPatterns, ctx);

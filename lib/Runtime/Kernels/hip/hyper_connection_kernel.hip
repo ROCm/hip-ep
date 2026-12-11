@@ -453,6 +453,124 @@ bool launch_post_norm_wide(hipStream_t stream, const void *streams,
   return false;
 }
 
+// hip_hc_post_mix_norm_kernel for calls with more (row, branch) pairs than the
+// wide kernel takes, as at prefill, and no stream mix. The scalar kernel moves
+// one element per load and reads residual back for the normalization; here the
+// inputs and outputs move as 16-byte chunks and residual stays in LDS. Every
+// element is computed by the scalar kernel's expressions, and the sum of
+// squares adds the same elements in the same order (thread t owns
+// h = t + 256 i, then the same tree), so residual and normed are bit-identical
+// to that kernel's.
+constexpr int kPostNormVecThreads = 256;
+
+template <typename T, int MAX_HIDDEN>
+__global__ void __launch_bounds__(kPostNormVecThreads)
+    hip_hc_post_mix_norm_vec_kernel(const T *__restrict__ streams,
+                                    const T *__restrict__ block_output,
+                                    const T *__restrict__ gate,
+                                    const T *__restrict__ scale,
+                                    T *__restrict__ residual,
+                                    T *__restrict__ normed, int64_t branches,
+                                    int64_t hidden, int feature_gate,
+                                    int gate_activation, float epsilon) {
+  constexpr int NT = kPostNormVecThreads;
+  constexpr int kN = HcVec<T>::kN;
+  const int64_t branch_row = static_cast<int64_t>(blockIdx.x);
+  const int64_t row = branch_row / branches;
+  const int64_t c = branch_row - row * branches;
+  float branch_gate = 0.f;
+  if (!feature_gate)
+    branch_gate = hc_gate<T>(hc_load(gate + row * branches + c), gate_activation);
+
+  const T *stream_row = streams + branch_row * hidden;
+  const T *block_row = block_output + row * hidden;
+  const T *gate_row = gate + branch_row * hidden;
+  const T *scale_row = scale + c * hidden;
+  T *residual_row = residual + branch_row * hidden;
+  T *normed_row = normed + branch_row * hidden;
+
+  __shared__ float s_y[MAX_HIDDEN];
+  __shared__ float s_reduce[NT];
+  __shared__ float s_inv_rms;
+  const int64_t chunks = hidden / kN;
+  for (int64_t q = threadIdx.x; q < chunks; q += NT) {
+    const int64_t h0 = q * kN;
+    const HcVec<T> x = *reinterpret_cast<const HcVec<T> *>(stream_row + h0);
+    const HcVec<T> b = *reinterpret_cast<const HcVec<T> *>(block_row + h0);
+    HcVec<T> gv;
+    if (feature_gate)
+      gv = *reinterpret_cast<const HcVec<T> *>(gate_row + h0);
+    HcVec<T> out;
+#pragma unroll
+    for (int k = 0; k < kN; ++k) {
+      float g = branch_gate;
+      if (feature_gate)
+        g = hc_gate<T>(hc_load(&gv.v[k]), gate_activation);
+      const float y = hc_round<T>(hc_load(&x.v[k]) + g * hc_load(&b.v[k]));
+      hc_store(&out.v[k], y);
+      s_y[h0 + k] = y;
+    }
+    *reinterpret_cast<HcVec<T> *>(residual_row + h0) = out;
+  }
+  __syncthreads();
+  float local_sumsq = 0.f;
+  for (int64_t h = threadIdx.x; h < hidden; h += NT)
+    local_sumsq += s_y[h] * s_y[h];
+  s_reduce[threadIdx.x] = local_sumsq;
+  __syncthreads();
+  for (int stride = NT / 2; stride > 0; stride >>= 1) {
+    if (threadIdx.x < stride)
+      s_reduce[threadIdx.x] += s_reduce[threadIdx.x + stride];
+    __syncthreads();
+  }
+  if (threadIdx.x == 0)
+    s_inv_rms = rsqrtf(s_reduce[0] / static_cast<float>(hidden) + epsilon);
+  __syncthreads();
+  const float inv_rms = s_inv_rms;
+  for (int64_t q = threadIdx.x; q < chunks; q += NT) {
+    const int64_t h0 = q * kN;
+    const HcVec<T> s = *reinterpret_cast<const HcVec<T> *>(scale_row + h0);
+    HcVec<T> out;
+#pragma unroll
+    for (int k = 0; k < kN; ++k)
+      hc_store(&out.v[k], s_y[h0 + k] * inv_rms * hc_load(&s.v[k]));
+    *reinterpret_cast<HcVec<T> *>(normed_row + h0) = out;
+  }
+}
+
+// Launches the chunked kernel when there is no stream mix, hidden is a whole
+// number of 16-byte chunks that fits its LDS staging, and every row it touches
+// starts 16-byte aligned; false leaves the call to the scalar kernel.
+template <typename T>
+bool launch_post_norm_vec(hipStream_t stream, const void *streams,
+                          const void *block_output, const void *gate,
+                          const void *stream_mix, const void *scale,
+                          void *residual, void *normed, int64_t rows,
+                          int64_t branches, int64_t hidden, int feature_gate,
+                          int gate_activation, float epsilon) {
+  constexpr int kMaxHidden = 4096;
+  if (stream_mix != nullptr || hidden % HcVec<T>::kN != 0 || hidden > kMaxHidden)
+    return false;
+  if (!hc_aligned16(streams) || !hc_aligned16(block_output) ||
+      !hc_aligned16(scale) || !hc_aligned16(residual) ||
+      !hc_aligned16(normed) || (feature_gate && !hc_aligned16(gate)))
+    return false;
+  auto go = [&](auto kernel) {
+    hipLaunchKernelGGL(kernel, dim3(static_cast<unsigned>(rows * branches)),
+                       dim3(kPostNormVecThreads), 0, stream,
+                       static_cast<const T *>(streams),
+                       static_cast<const T *>(block_output),
+                       static_cast<const T *>(gate),
+                       static_cast<const T *>(scale), static_cast<T *>(residual),
+                       static_cast<T *>(normed), branches, hidden, feature_gate,
+                       gate_activation, epsilon);
+    return true;
+  };
+  if (hidden <= 2048)
+    return go(hip_hc_post_mix_norm_vec_kernel<T, 2048>);
+  return go(hip_hc_post_mix_norm_vec_kernel<T, kMaxHidden>);
+}
+
 template <typename T>
 int launch_post_norm(hipStream_t stream, const void *streams,
                      const void *block_output, const void *gate,
@@ -469,6 +587,10 @@ int launch_post_norm(hipStream_t stream, const void *streams,
                                       stream_mix, scale, residual, normed, rows,
                                       branches, hidden, feature_gate,
                                       gate_activation, epsilon))
+    return 0;
+  if (launch_post_norm_vec<T>(stream, streams, block_output, gate, stream_mix,
+                              scale, residual, normed, rows, branches, hidden,
+                              feature_gate, gate_activation, epsilon))
     return 0;
   hipLaunchKernelGGL(HIP_KERNEL_NAME(hip_hc_post_mix_norm_kernel<T>),
                      dim3(static_cast<unsigned>(blocks)), dim3(256), 0, stream,

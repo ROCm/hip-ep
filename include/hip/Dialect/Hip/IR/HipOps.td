@@ -5288,6 +5288,11 @@ def Hip_GatedDeltaNetOp : Hip_DpsOp_AutoReify<"gated_delta_net"> {
       o     = scale * S^T q
     `scale` = 0 means 1 / sqrt(dk).
 
+    With `packed_gates` decay and beta are the same f16 tensor, [B, L, 2*Hv]
+    ([T, 2*Hv] when ragged): decay is columns [0, Hv) and beta columns
+    [Hv, 2*Hv), the halves of the projection the exporter Splits and Casts
+    to f32. The f16 to f32 conversion is exact, so the result is the same.
+
     With cumulative_sequence_length (i32 [B + 1], the exclusive prefix sums of
     the per-request token counts) the requests are packed along a single token
     axis instead of the [B, L] pair: qkv is [T, P], decay and beta are
@@ -5320,7 +5325,8 @@ def Hip_GatedDeltaNetOp : Hip_DpsOp_AutoReify<"gated_delta_net"> {
     Hip_TensorOrMemRef:$dt_bias,
     Hip_TensorOrMemRef:$output,
     Hip_TensorOrMemRef:$final_state,
-    DefaultValuedAttr<F32Attr, "0.0">:$scale
+    DefaultValuedAttr<F32Attr, "0.0">:$scale,
+    UnitAttr:$packed_gates
   );
 
   let assemblyFormat = [{

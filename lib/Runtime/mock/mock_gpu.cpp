@@ -852,26 +852,27 @@ int wrap_linear_attention(RuntimeState *state, const void *query,
 }
 
 int wrap_gated_delta_net(RuntimeState *state, const void *qkv,
-                         const float *decay, const float *beta,
+                         const void *decay, const void *beta,
                          const void *cumulative_sequence_length,
                          const float *initial_state, const float *a_log,
                          const float *dt_bias, void *output, float *final_state,
                          int64_t total_tokens, int64_t batch,
                          int64_t num_heads_qk, int64_t num_heads_v,
                          int64_t head_size_qk, int64_t head_size_v, float scale,
-                         int64_t element_size_bytes) {
+                         int64_t element_size_bytes, int64_t packed_gates) {
   if (!state || !qkv || !decay || !beta || !initial_state || !a_log ||
       !dt_bias || !output || !final_state) {
     fprintf(stderr, "Invalid required argument in wrap_gated_delta_net\n");
     return -1;
   }
   MOCK_PRINT("[MOCK] wrap_gated_delta_net(T=%lld, B=%lld, Hqk=%lld, Hv=%lld, "
-             "dk=%lld, dv=%lld, scale=%f, elem=%lld, ragged=%d)\n",
+             "dk=%lld, dv=%lld, scale=%f, elem=%lld, ragged=%d, "
+             "packed_gates=%lld)\n",
              (long long)total_tokens, (long long)batch, (long long)num_heads_qk,
              (long long)num_heads_v, (long long)head_size_qk,
              (long long)head_size_v, (double)scale,
              (long long)element_size_bytes,
-             cumulative_sequence_length != nullptr);
+             cumulative_sequence_length != nullptr, (long long)packed_gates);
   return 0;
 }
 

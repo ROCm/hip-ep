@@ -51,12 +51,11 @@ struct GatedDeltaNetOpLowering
                          adaptor.getCumulativeSequenceLength(), rewriter, loc)
                    : LLVM::ZeroOp::create(rewriter, loc, ptrType).getResult();
 
-    SmallVector<Value, 18> args = {
+    SmallVector<Value, 19> args = {
         adaptor.getCtx(),
         extractContiguousMemRefPtr(adaptor.getQkv(), rewriter, loc),
         extractContiguousMemRefPtr(adaptor.getDecay(), rewriter, loc),
-        extractContiguousMemRefPtr(adaptor.getBeta(), rewriter, loc),
-        cu,
+        extractContiguousMemRefPtr(adaptor.getBeta(), rewriter, loc), cu,
         extractContiguousMemRefPtr(adaptor.getInitialState(), rewriter, loc),
         extractContiguousMemRefPtr(adaptor.getALog(), rewriter, loc),
         extractContiguousMemRefPtr(adaptor.getDtBias(), rewriter, loc),
@@ -65,19 +64,20 @@ struct GatedDeltaNetOpLowering
         totalTokens,
         getMemRefDimSize(stateType, 0, adaptor.getInitialState(), rewriter,
                          loc),
-        createI64Const(numHeadsQk),
-        createI64Const(numHeadsV),
-        createI64Const(headSizeQk),
-        createI64Const(headSizeV),
+        createI64Const(numHeadsQk), createI64Const(numHeadsV),
+        createI64Const(headSizeQk), createI64Const(headSizeV),
         LLVM::ConstantOp::create(
             rewriter, loc, f32Type,
             rewriter.getF32FloatAttr(op.getScale().convertToFloat())),
-        createI64Const(qkvType.getElementType().getIntOrFloatBitWidth() / 8)};
+        createI64Const(qkvType.getElementType().getIntOrFloatBitWidth() / 8),
+        // packed_gates: decay and beta both point at the f16 [.., 2*Hv]
+        // projection; the runtime offsets beta by Hv.
+        createI64Const(op.getPackedGates() ? 1 : 0)};
 
-    SmallVector<Type, 18> paramTypes(10, ptrType);
+    SmallVector<Type, 19> paramTypes(10, ptrType);
     paramTypes.append(6, i64Type);
     paramTypes.push_back(f32Type);
-    paramTypes.push_back(i64Type);
+    paramTypes.append(2, i64Type);
 
     FailureOr<LLVM::LLVMFuncOp> funcOp = LLVM::lookupOrCreateFn(
         rewriter, module, kWrapGatedDeltaNet, paramTypes, i32Type);
