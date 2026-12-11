@@ -13,6 +13,7 @@ add_library(GgmlDialectIR STATIC
   ops/GetRows.cpp
   ops/Glu.cpp
   ops/MulMat.cpp
+  ops/Pad.cpp
   ops/Permute.cpp
   ops/Reshape.cpp
   ops/Rope.cpp

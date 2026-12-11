@@ -252,6 +252,35 @@ func.func @clamp_nan(%input: tensor<1x1x4x8xf32>) {
 
 // -----
 
+// A pad grows each dimension by the zeros before and after it.
+
+func.func @pad_growth(%input: tensor<1x1x3x6xf32>) {
+  // expected-error @below {{requires GGML dimension 1 to grow by its two paddings}}
+  %0 = ggml.pad %input {padding = [0, 0, 0, 1, 0, 0, 0, 0]}
+    : (tensor<1x1x3x6xf32>) -> tensor<1x1x5x6xf32>
+  return
+}
+
+// -----
+
+func.func @pad_negative(%input: tensor<1x1x3x6xf32>) {
+  // expected-error @below {{requires non-negative paddings}}
+  %0 = ggml.pad %input {padding = [0, 0, 2, -1, 0, 0, 0, 0]}
+    : (tensor<1x1x3x6xf32>) -> tensor<1x1x4x6xf32>
+  return
+}
+
+// -----
+
+func.func @pad_circular(%input: tensor<1x1x3x6xf32>) {
+  // expected-error @below {{requires zeroes: a circular pad is not supported}}
+  %0 = ggml.pad %input {padding = [0, 0, 0, 1, 0, 0, 0, 0], circular = true}
+    : (tensor<1x1x3x6xf32>) -> tensor<1x1x4x6xf32>
+  return
+}
+
+// -----
+
 // The mask is a key's for each token.
 
 func.func @indexer_mask(%q: tensor<1x3x2x4xf32>, %k: tensor<1x5x1x4xf32>,

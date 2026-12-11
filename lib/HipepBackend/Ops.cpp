@@ -62,6 +62,8 @@ const std::set<std::string> &supportedOps() {
         // Sparse attention's indexer and mask (Qwen3.8, DeepSeek-V4).
         "LIGHTNING_INDEXER",
         "TOP_K_MASK",
+        // Logits padded by a row (llama.cpp's backend sampling).
+        "PAD",
     };
     const char *filter = std::getenv("HIPEP_BACKEND_OPS");
     if (filter == nullptr || *filter == 0)
@@ -99,6 +101,9 @@ bool supports(const hipep_backend_split_desc &desc) {
       (node.ne[2] != 1 || node.ne[3] != 1 ||
        (tensorAt(desc, static_cast<size_t>(node.src[0])).ne[1] != 1 &&
         tensorAt(desc, static_cast<size_t>(node.src[0])).ne[1] != node.ne[1])))
+    return false;
+  // Only GGML's zero padding: the circular one wraps around.
+  if (op == "PAD" && node.op_params[8] != 0)
     return false;
   for (int i = 0; i < 10; ++i) {
     const int32_t s = node.src[i];
