@@ -209,3 +209,29 @@ func.func @routed_routes(
       : tensor<1x4x3x3xf32>
   return %a : tensor<1x4x3x3xf32>
 }
+
+// -----
+
+// CHECK-LABEL: func.func @dense_matmul
+// CHECK: hip.ggml_dense_matmul
+func.func @dense_matmul(%ctx: !hip.context, %x: tensor<1x1x?x64xf32>,
+                        %w: tensor<1x1x8x64xbf16>, %y: tensor<1x1x?x8xf32>,
+                        %s: tensor<1x1x8x64xf32>) -> tensor<1x1x?x8xf32> {
+  %r:2 = hip.ggml_dense_matmul(%ctx)
+    ins(%x, %w : tensor<1x1x?x64xf32>, tensor<1x1x8x64xbf16>)
+    outs(%y, %s : tensor<1x1x?x8xf32>, tensor<1x1x8x64xf32>)
+      : tensor<1x1x?x8xf32>, tensor<1x1x8x64xf32>
+  return %r#0 : tensor<1x1x?x8xf32>
+}
+
+// -----
+
+func.func @dense_matmul_bf16_without_scratch(
+    %ctx: !hip.context, %x: tensor<1x1x2x64xf32>, %w: tensor<1x1x8x64xbf16>,
+    %y: tensor<1x1x2x8xf32>) -> tensor<1x1x2x8xf32> {
+  // expected-error @+1 {{requires the output, and the widened weight exactly when the weight is not f32}}
+  %r = hip.ggml_dense_matmul(%ctx)
+    ins(%x, %w : tensor<1x1x2x64xf32>, tensor<1x1x8x64xbf16>)
+    outs(%y : tensor<1x1x2x8xf32>) : tensor<1x1x2x8xf32>
+  return %r : tensor<1x1x2x8xf32>
+}

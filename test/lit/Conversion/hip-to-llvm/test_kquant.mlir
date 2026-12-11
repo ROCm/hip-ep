@@ -101,3 +101,21 @@ func.func @routed(
     {K = 512 : i64, N = 3 : i64, expert_count = 2 : i64, format = "q6_k"}
   return
 }
+
+// hip.ggml_dense_matmul: the input's rows, N, K and the weight's ONNX data
+// type; an f32 weight passes no widened scratch.
+// CHECK-LABEL: llvm.func @dense_matmul(
+// CHECK: llvm.call @wrap_ggml_dense_matmul({{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i32) -> i32
+// CHECK: llvm.mlir.zero
+// CHECK: llvm.call @wrap_ggml_dense_matmul
+func.func @dense_matmul(%ctx: !hip.context, %x: memref<1x1x3x64xf32, 1>,
+                        %w: memref<1x1x8x64xbf16, 1>,
+                        %w32: memref<1x1x8x64xf32, 1>,
+                        %y: memref<1x1x3x8xf32, 1>,
+                        %widened: memref<1x1x8x64xf32, 1>) {
+  hip.ggml_dense_matmul(%ctx) ins(%x, %w : memref<1x1x3x64xf32, 1>, memref<1x1x8x64xbf16, 1>)
+      outs(%y, %widened : memref<1x1x3x8xf32, 1>, memref<1x1x8x64xf32, 1>)
+  hip.ggml_dense_matmul(%ctx) ins(%x, %w32 : memref<1x1x3x64xf32, 1>, memref<1x1x8x64xf32, 1>)
+      outs(%y : memref<1x1x3x8xf32, 1>)
+  return
+}

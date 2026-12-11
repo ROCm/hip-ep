@@ -125,6 +125,7 @@ set(_kernel_sources
 )
 # The kernels of llama.cpp's ggml path, built with it (HIPDNN_EP_BUILD_GGML).
 set(_ggml_kernel_sources
+    hip/ggml_gemv/ggml_gemv_kernel.hip
     hip/kquant/kquant_matmul_kernel.hip
     hip/kquant/kquant_mmq_kernel.hip
     hip/token_major_gqa/token_major_gqa_kernel.hip

@@ -10,6 +10,7 @@
 
 #include "hip/Dialect/Hip/IR/HipDialect.h"
 #include "hip/Dialect/Hip/IR/HipKQuant.h"
+#include "mlir/IR/TypeUtilities.h"
 
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/Support/MathExtras.h"
@@ -240,6 +241,7 @@ DEFINE_DPS_METHODS(KQuantMulMatIdQ8_1Op, getOutputMutable)
 DEFINE_DPS_METHODS(KQuantMulMatIdSwigluQ8_1Op, getOutputMutable)
 DEFINE_DPS_METHODS(KQuantMulMatIdWeightedSumQ8_1Op, getOutputMutable)
 DEFINE_DPS_METHODS(TokenMajorGqaOp, getOutputMutable)
+DEFINE_DPS_METHODS(GgmlDenseMatmulOp, getOutputsMutable)
 
 #undef DEFINE_DPS_METHODS
 
@@ -406,6 +408,43 @@ LogicalResult KQuantSwigluQ8_1Op::verify() {
       failed(verifyQ8Activation(*this, activationType, k)) ||
       failed(verifyRowPrefix(*this, activationType, outputType)))
     return failure();
+  return success();
+}
+
+LogicalResult GgmlDenseMatmulOp::verify() {
+  if (failed(verifyDpsMode(*this)))
+    return failure();
+  for (Value output : getOutputs())
+    if (!hasIdentityMemRefLayout(output))
+      return emitOpError("requires identity-layout output memrefs");
+  auto inputType = cast<ShapedType>(getInput().getType());
+  auto weightType = cast<ShapedType>(getWeight().getType());
+  Type weightElement = weightType.getElementType();
+  if (!weightElement.isF32() && !weightElement.isF16() &&
+      !weightElement.isBF16())
+    return emitOpError("requires an f32, f16 or bf16 weight");
+  if (weightType.getRank() != 4 || !weightType.hasStaticShape() ||
+      weightType.getDimSize(0) != 1 || weightType.getDimSize(1) != 1)
+    return emitOpError("requires one static weight matrix [1, 1, N, K]");
+  const int64_t n = weightType.getDimSize(2);
+  const int64_t k = weightType.getDimSize(3);
+  if (getOutputs().size() != (weightElement.isF32() ? 1u : 2u))
+    return emitOpError("requires the output, and the widened weight exactly "
+                       "when the weight is not f32");
+  auto outputType = cast<ShapedType>(getOutputs()[0].getType());
+  if (!inputType.getElementType().isF32() ||
+      !outputType.getElementType().isF32() || inputType.getRank() < 1 ||
+      inputType.getRank() != outputType.getRank() ||
+      inputType.getShape().back() != k || outputType.getShape().back() != n ||
+      failed(mlir::verifyCompatibleShape(inputType.getShape().drop_back(),
+                                         outputType.getShape().drop_back())))
+    return emitOpError("requires f32 input rows of K and output rows of N");
+  if (getOutputs().size() == 2) {
+    auto widenedType = cast<ShapedType>(getOutputs()[1].getType());
+    if (!widenedType.getElementType().isF32() ||
+        widenedType.getShape() != weightType.getShape())
+      return emitOpError("requires an f32 widened weight shaped as the weight");
+  }
   return success();
 }
 

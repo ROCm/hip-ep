@@ -7612,6 +7612,51 @@ def Hip_KQuantMulMatIdWeightedSumQ8_1Op :
   let hasVerifier = 1;
 }
 
+def Hip_GgmlDenseMatmulOp : Hip_DpsOp_AutoReify<"ggml_dense_matmul",
+                                                [OpStateOpInterface]> {
+  let summary = "GGML's MUL_MAT by one dense f32, f16 or bf16 matrix";
+  let description = [{
+    F32 `input` rows (`[..., K]`, every leading index a row) by `weight`
+    `[1, 1, N, K]` (f32, f16 or bf16, K contiguous): `outputs[0]` `[..., N]`
+    F32, row r's element n the sum over k of `input[r, k] * weight[n, k]`,
+    accumulated in F32. A call of a few rows (a decode step's) reads the
+    weight as it is; more rows widen it to F32 into `outputs[1]`, scratch the
+    shape of `weight` (present exactly when the weight is not F32), and take
+    hipBLASLt. GGML's product by a weight kept in f32, f16 or bf16 (a router,
+    a shared expert's gate, an indexer's projections).
+
+    ```mlir
+    hip.ggml_dense_matmul(%ctx)
+        ins(%x, %w : tensor<1x1x?x2560xf32>, tensor<1x1x512x2560xbf16>)
+        outs(%y, %widened : tensor<1x1x?x512xf32>, tensor<1x1x512x2560xf32>)
+    ```
+  }];
+  let arguments = (ins
+    Hip_ContextType:$ctx,
+    Hip_TensorOrMemRef:$input,
+    Hip_TensorOrMemRef:$weight,
+    Variadic<Hip_TensorOrMemRef>:$outputs
+  );
+  let assemblyFormat = [{
+    `(` $ctx `)` `ins` `(` $input `,` $weight `:` type($input) `,`
+    type($weight) `)`
+    `outs` `(` $outputs `:` type($outputs) `)`
+    attr-dict (`:` type($result_tensors)^)?
+  }];
+  // OpStateOpInterface: hip.matmul's per-session state, for the hipBLASLt
+  // calls of many rows.
+  let extraClassDeclaration = [{
+    ::mlir::Value generateOpStateInit(::mlir::OpBuilder &builder,
+                                      ::mlir::Location loc,
+                                      ::mlir::Value statePtr, int32_t slot) {
+      return ::mlir::hip::emitOpStateConstruct(
+          builder, loc, statePtr, slot, "hipdnn_ep_op_state_construct_matmul",
+          {});
+    }
+  }];
+  let hasVerifier = 1;
+}
+
 def Hip_TokenMajorGqaOp : Hip_DpsOp_AutoReifyInfer<"token_major_gqa"> {
   let summary = "Grouped-query attention over a cached token-major KV state";
   let description = [{

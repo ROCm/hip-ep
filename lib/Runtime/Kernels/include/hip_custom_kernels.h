@@ -4742,6 +4742,37 @@ HIP_KERNEL_API int hip_kquant_mmq_f32(void *stream, const float *activation,
                                       int64_t K, int64_t batch_count,
                                       int format_id);
 
+/* A few F32 rows [rows, K] by a dense matrix [N, K] (K contiguous) of f32,
+ * f16 or bf16 weights (format), into output [rows, N], accumulated in F32:
+ * llama.cpp's ggml path's decode step by a weight kept dense.
+ * hip_ggml_gemv_supported says whether the call fits (at most 4 rows, rows
+ * of whole 16-byte chunks, 16-byte aligned input and weight). */
+#define HIP_GGML_GEMV_F32 0
+#define HIP_GGML_GEMV_F16 1
+#define HIP_GGML_GEMV_BF16 2
+HIP_KERNEL_API int hip_ggml_gemv_supported(const void *input,
+                                           const void *weight, int64_t rows,
+                                           int64_t N, int64_t K, int format);
+HIP_KERNEL_API int hip_ggml_gemv(void *stream, const float *input,
+                                 const void *weight, float *output,
+                                 int64_t rows, int64_t N, int64_t K,
+                                 int format);
+
+/* Any number of F32 rows [rows, K] by a narrow dense matrix [N, K] (N at
+ * most 8; K contiguous, format as hip_ggml_gemv's) into output [rows, N],
+ * accumulated in F32: a prompt's product by a weight kept dense of a few
+ * outputs (a shared expert's gate, a hyper-connection's mixing weights).
+ * hip_ggml_narrow_matmul_supported says whether the call fits (rows of whole
+ * 16-byte chunks, 16-byte aligned input and weight). */
+HIP_KERNEL_API int hip_ggml_narrow_matmul_supported(const void *input,
+                                                    const void *weight,
+                                                    int64_t rows, int64_t N,
+                                                    int64_t K, int format);
+HIP_KERNEL_API int hip_ggml_narrow_matmul(void *stream, const float *input,
+                                          const void *weight, float *output,
+                                          int64_t rows, int64_t N, int64_t K,
+                                          int format);
+
 /* Attention of F32 `query` [B, T, H, D] over a token-major F16 cache
  * [B, capacity, G, D] under an additive F16 `mask` [1|B, T, capacity], into
  * F32 `output` [B, T, H, D], on llama.cpp's tile kernel. `written_rows`, when
