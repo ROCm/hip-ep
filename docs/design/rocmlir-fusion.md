@@ -12,11 +12,12 @@ document describes how the fusion chooses the ops of each kernel.
 
 ## Pipeline
 
-`addRocMlirFusionPasses` (`lib/Dialect/Transforms/Pipelines.cpp`) builds the
+`addRocMlirFusionPasses` (`lib/Dialect/Hip/Transforms/Pipelines.cpp`) builds the
 fusion for the EP, `hip-rocmlir-compiler`, `rocmlir-pipeline` and the
 `hip-rocmlir-fusion` pipeline of `hip-mlir-opt`:
 
 ```
+func.func(hip-merge-sibling-matmuls)
 func.func(hip-hoist-pointwise-over-views)
 func.func(hip-rocmlir-prepare-quant)
 func.func(hip-fuse-rocmlir-elementwise)
@@ -28,6 +29,48 @@ hip-rocmlir-fusion-report        (only with a report file)
 
 The passes change only `main_graph`. `hip-decompose-conv-transpose` runs
 before the fusion, because rocMLIR has no transposed-convolution anchor.
+
+## hip-merge-sibling-matmuls
+
+Matmuls, gemms (with or without `transB`), 4-bit matmul_nbits ops and ungrouped
+convolutions that apply constant weights to one activation become one op over
+the weights concatenated along N (a convolution's output channels), and each
+result becomes a `tensor.extract_slice` of the merged result (a channel slice
+for a convolution). Convolutions must have equal kernel shape, strides, pads and
+dilations. The slices are strided views, so the merge pays only when the
+readers take them in place. A sibling therefore joins only in the entry block of
+`main_graph`, and only when its one reader is an anchor, through fusable views
+and pointwise ops that each have one reader. Each pointwise op lowers inside a
+kernel (a floating-point mod does not) and takes the slice as an input; its other
+tensor inputs (a bias, say) must be static, since the prologue module takes them
+as kernel inputs. Their full-size loads, repeated on each reload of the anchor
+operand, must fit the same budget the anchor planner applies to a prologue
+((its prologue load budget), applied per prologue module: a broadcast or a slice
+ends one module and starts the next, and an expand to a run-time shape stays
+outside. A pointwise op with a second tensor input must start from a
+`tensor.empty`, and every tensor on the path must be a kernel I/O type (not
+f64). Otherwise the planner leaves the op outside the kernel and the slice is
+copied. The anchor reads the slice as data
+(a filter, bias or gemm C does not count) and has only static operands. The anchor pass then
+takes the slice as a view of the anchor operand or inside a prologue module. A
+graph output, a reader in a nested region, or a HIP-op reader would copy it.
+
+The pointwise ops that follow every member of a group in the same way, such as
+a Relu after each convolution, run once on the merged result, before the slices.
+The kernel of the wide op then takes them as its epilogue, and the readers take
+plain slices that carry no pointwise work of their own. Only the leading ops
+that all members share move, and each member's remaining ops stay on its slice.
+An epilogue op must map one tensor operand element by element, take only inline
+scalar constants besides it, keep the type, lower inside a kernel, and be the
+only reader of the op before it. An op is cloned before the first member, so any
+other operand it keeps (a context, say) must be defined before that member;
+otherwise the op and the ops after it stay on the slices. A float matmul or
+gemm that the merge widens to at most 64 columns over a reduction at least 16
+times as deep relies on split-K (see the anchor planning below), so only the
+leading ops it keeps under split-K move.
+
+The pass runs first so that `hip-rocmlir-prepare-quant` splits a merged
+matmul_nbits like any other.
 
 The fusion has two steps. The first step groups the pointwise ops into
 `hip.rocmlir_elementwise` modules without any anchor. The second step plans
@@ -450,8 +493,8 @@ the A operand of the second gemm through pointwise ops and row-only reshapes
 
 ## Options
 
-`arch` and `gemm-gemm-accel-types` describe the target. `standalone-elementwise`
-and `int4-weights` are the fusion switches.
+`arch` and `gemm-gemm-accel-types` describe the target.
+`standalone-elementwise` and `int4-weights` are the fusion switches.
 
 | Option | EP value | Effect |
 |---|---|---|
@@ -470,6 +513,37 @@ and `int4-weights` are the fusion switches.
 - `HIPDNN_EP_ROCMLIR_PRE_FUSION_DUMP=<dir>` writes the IR that the fusion
   reads, with the fusion options on its first line, so that
   `hip-mlir-opt --hip-rocmlir-fusion` replays the fusion without a GPU.
+- `HIPDNN_EP_ROCMLIR_DUMP_IR=hip|tosa` (case-insensitive) is the provider's
+  counterpart of `hip-rocmlir-compiler --dump-hip` and `--dump-tosa`. `hip`
+  writes the hip MLIR after the ONNX->HIP head and this fusion. `tosa` writes
+  the hip->tosa conversion of the whole module, a clone that only this dump
+  pays for. The file goes to the current working directory as `hip.<N>.mlir` or
+  `tosa.<N>.mlir`. `HIPDNN_EP_IR_DUMP_PATH` does not show these stages: it is
+  attached to the tail pass manager only. ORT can compile more than once per
+  session, so each compile that dumps takes the next sequence number `<N>`,
+  counted across both kinds. Any other value is reported and ignored. A dump
+  that cannot be written is reported and the compile goes on.
+- `HIPDNN_EP_ROCMLIR_PROBLEM_CACHE_RW=<file.json>` is the provider's
+  counterpart of `hip-rocmlir-compiler --enable-problem-cache-rw`. The file is
+  the external problem cache for the compile's autotune, and once the kernels
+  are embedded the winners the search benchmarked are merged into it (tiles
+  borrowed from the file are not written back). It is one table across
+  compiles, so unlike the dumps its path is not numbered. It needs autotune on;
+  with `HIP_ROCMLIR_SKIP_BENCHMARKING` it is ignored and says so. The file is
+  checked before the compile: one the rewrite would refuse (not a LUT, another
+  `gpu_arch`, malformed, read-only, not a regular file, in a directory it
+  cannot write to, or a `.fb`) is reported, then neither read nor updated, and
+  the compile goes on. A failed write is reported the same way.
+- `HIPDNN_EP_ROCMLIR_NEAREST_CONFIG=1` lets a problem-cache miss borrow the
+  tile of the nearest measured problem of the same kernel kind, instead of
+  searching. It is off by default, so the shipped LUT and an external problem
+  cache answer only for identical problem strings. `hip-rocmlir-compiler` reads
+  the same variable and also takes `--enable-nearest-config` for one run.
 - `HIPDNN_EP_ROCMLIR_FUSION_REPORT=<file>` (pipeline option `report`)
   appends one JSON line for each kernel and each host function. Two runs make
   the same kernels when their records are equal as multisets.
+- `HIPDNN_EP_ROCMLIR_VERBOSE=1` prints the autotune progress to stderr: one line
+  per candidate and kernel, the nearest-tune and compile summaries, and at the
+  end the perfConfig compile and benchmark wall times, as
+  `hip-rocmlir-compiler --verbose` does. The HIP-to-LLVM time is not printed,
+  since the provider lowers the module later in the tail.

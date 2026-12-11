@@ -23,19 +23,20 @@ int wrap_gated_delta_net(RuntimeState *state, const void *qkv,
                          int64_t element_size_bytes) {
   if (!state || !qkv || !decay || !beta || !initial_state || !a_log ||
       !dt_bias || !output || !final_state) {
-    fprintf(stderr, "wrap_gated_delta_net: null required argument\n");
+    fprintf(stderr, "error: wrap_gated_delta_net: null required argument\n");
     return -1;
   }
   if (element_size_bytes != 2 && element_size_bytes != 4) {
-    fprintf(stderr,
-            "wrap_gated_delta_net: unsupported element_size %lld (expect 2 "
-            "for fp16 or 4 for fp32)\n",
-            (long long)element_size_bytes);
+    fprintf(
+        stderr,
+        "error: wrap_gated_delta_net: unsupported element_size %lld (expect 2 "
+        "for fp16 or 4 for fp32)\n",
+        (long long)element_size_bytes);
     return -1;
   }
   if (batch < 1 || total_tokens < 1 || head_size_qk < 1) {
     fprintf(stderr,
-            "wrap_gated_delta_net: invalid shape tokens=%lld batch=%lld "
+            "error: wrap_gated_delta_net: invalid shape tokens=%lld batch=%lld "
             "dk=%lld\n",
             (long long)total_tokens, (long long)batch, (long long)head_size_qk);
     return -1;
@@ -43,7 +44,7 @@ int wrap_gated_delta_net(RuntimeState *state, const void *qkv,
 
   void *stream = hipdnn_ep_state_get_stream(state);
   if (!stream) {
-    fprintf(stderr, "wrap_gated_delta_net: null stream\n");
+    fprintf(stderr, "error: wrap_gated_delta_net: null stream\n");
     return -1;
   }
   if (scale == 0.0f) {
@@ -76,7 +77,8 @@ int wrap_gated_delta_net(RuntimeState *state, const void *qkv,
       num_heads_v, head_size_qk, head_size_v, scale,
       static_cast<int>(element_size_bytes));
   if (rc != 0) {
-    fprintf(stderr, "wrap_gated_delta_net: hip_gated_delta_net failed (%d)\n",
+    fprintf(stderr,
+            "error: wrap_gated_delta_net: hip_gated_delta_net failed (%d)\n",
             rc);
     return -1;
   }

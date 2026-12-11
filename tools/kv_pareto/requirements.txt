@@ -1,0 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+# Licensed under the MIT License.
+numpy
+ml-dtypes
+# ORT 1.31 accepts IR13; newer ONNX defaults can emit an unsupported IR.
+onnx==1.21.0

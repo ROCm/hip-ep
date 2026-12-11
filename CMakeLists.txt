@@ -23,7 +23,7 @@ set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 
 project(
   onnx-hipdnn-ep
-  VERSION 0.5.3
+  VERSION 0.5.6
   LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
@@ -46,6 +46,15 @@ if(HIP_EP_ENABLE_RING_ATTENTION)
   set(HIP_EP_RING_ENABLED 1)
 else()
   set(HIP_EP_RING_ENABLED 0)
+endif()
+
+# KV-Pareto compressed KV-cache codecs: compiled by default so CI builds and
+# tests the kernels; inference stays opt-in (HIPDNN_EP_USE_KV_PARETO=1).
+option(HIP_EP_ENABLE_KV_PARETO "Build KV-Pareto KV-cache codecs (runtime opt-in)" ON)
+if(HIP_EP_ENABLE_KV_PARETO)
+  set(HIP_EP_KV_PARETO_ENABLED 1)
+else()
+  set(HIP_EP_KV_PARETO_ENABLED 0)
 endif()
 
 if(WIN32)
@@ -357,11 +366,22 @@ foreach(_hip_target hip::host hip::device)
     PROPERTY INTERFACE_LINK_LIBRARIES "${_hip_kept_libs}")
 endforeach()
 
-# Public C API headers (compiler_api.h, compiler_types.h, ...).
+# Public C++ headers and canonical C API.
 install(DIRECTORY ${CMAKE_SOURCE_DIR}/include/hip
   DESTINATION include
   FILES_MATCHING PATTERN "*.h"
 )
+install(DIRECTORY ${CMAKE_SOURCE_DIR}/include/hip-c
+  DESTINATION include
+  FILES_MATCHING PATTERN "*.h"
+)
+
+# Preserve both <hip/compiler_api.h> and <compiler_api.h> with -Iinclude/hip.
+foreach(header IN ITEMS compiler_api.h compiler_types.h)
+  set(canonical "${CMAKE_CURRENT_SOURCE_DIR}/include/hip-c/${header}")
+  configure_file("${canonical}" "${CMAKE_CURRENT_BINARY_DIR}/include/hip/${header}" COPYONLY)
+  install(FILES "${canonical}" DESTINATION include/hip)
+endforeach()
 
 # Python wheel packaging (opt-in; defines the 'wheel' target). Added last so the
 # EP target (morphizen_CORE_DYNAMIC_UNIQUE_ID, from deps.cmake) exists. The JIT
