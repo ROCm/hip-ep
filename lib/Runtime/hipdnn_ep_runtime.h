@@ -401,6 +401,12 @@ int hipdnn_ep_state_ensure_qlpnormalization_scratch(RuntimeState *state,
 // scalars for the Q/DQ kernels. Same grow-on-demand, never-shrink policy
 // as conv_scratch; lazily allocated on first call, freed in cleanup.
 void *hipdnn_ep_state_get_qsigmoid_scratch(RuntimeState *state);
+
+// At least `count` zero counters for the K-quant products that quantize
+// their own outputs (hip_kquant_*_q8out), which leave them zero; null on
+// failure. Grows, never shrinks; freed in cleanup.
+unsigned *hipdnn_ep_state_get_q8_block_counters(RuntimeState *state,
+                                                size_t count);
 int hipdnn_ep_state_ensure_qsigmoid_scratch(RuntimeState *state,
                                             size_t needed_size);
 
@@ -2219,43 +2225,51 @@ int wrap_kquant_matmul_q8_1(RuntimeState *state,
                             const void *quantized_activation,
                             const void *packed_weights, float *output,
                             int64_t M, int64_t N, int64_t K,
-                            int64_t batch_count, int64_t format_id);
+                            int64_t batch_count, int64_t format_id,
+                            void *quantized_output, int64_t output_activation,
+                            int64_t quantized_rows, const float *values,
+                            int64_t values_rows);
 
 // activation(gate) * up of two packed projections; activation is a
 // hip_kquant_glu_t (SiLU or GELU's tanh approximation).
-int wrap_kquant_swiglu_q8_1(RuntimeState *state,
-                            const void *quantized_activation,
-                            const void *gate_weights, const void *up_weights,
-                            float *output, int64_t q8_dim0, int64_t q8_dim1,
-                            int64_t q8_dim2, int64_t gate_weight_bytes,
-                            int64_t up_weight_bytes, int64_t output_dim0,
-                            int64_t output_dim1, int64_t output_dim2, int64_t K,
-                            int64_t N, int64_t gate_format_id,
-                            int64_t up_format_id, int64_t activation);
+int wrap_kquant_swiglu_q8_1(
+    RuntimeState *state, const void *quantized_activation,
+    const void *gate_weights, const void *up_weights, float *output,
+    int64_t q8_dim0, int64_t q8_dim1, int64_t q8_dim2,
+    int64_t gate_weight_bytes, int64_t up_weight_bytes, int64_t output_dim0,
+    int64_t output_dim1, int64_t output_dim2, int64_t K, int64_t N,
+    int64_t gate_format_id, int64_t up_format_id, int64_t activation,
+    void *quantized_output, int64_t output_activation, int64_t quantized_rows);
+
+// Each product below with a non-null quantized_output also writes its output
+// there in Q8_1, as hip.quantize_q8_1 of it with input_activation
+// output_activation (hipdnn_ep::kquant's quantize activation id) would.
 
 // A mixture of experts' products. Packed weights are [expert_count, N, K];
 // expert_ids [T, S] i32 choose an expert per route; route s of token t reads
 // Q8_1 activation row (t, s % R) of [T, R, K]. bias (nullable) holds an f32
 // row [expert_count, N] per expert added to its products.
-int wrap_kquant_mul_mat_id_q8_1(RuntimeState *state,
-                                const void *quantized_activations,
-                                const void *packed_weights,
-                                const int32_t *expert_ids, float *output,
-                                int64_t token_count, int64_t activation_routes,
-                                int64_t selected_experts, int64_t expert_count,
-                                int64_t N, int64_t K, int64_t format_id,
-                                const void *bias);
+int wrap_kquant_mul_mat_id_q8_1(
+    RuntimeState *state, const void *quantized_activations,
+    const void *packed_weights, const int32_t *expert_ids, float *output,
+    int64_t token_count, int64_t activation_routes, int64_t selected_experts,
+    int64_t expert_count, int64_t N, int64_t K, int64_t format_id,
+    const void *bias, void *quantized_output, int64_t output_activation,
+    int64_t quantized_rows);
 
 // The GLU of each route's gate and up projections, [T, S, N], each with its
 // expert's bias row when not null: SiLU(gate) * up, or with a positive limit
-// hip.swiglu's clamped form (alpha, beta, limit).
+// hip.swiglu's clamped form (alpha, beta, limit), or with `gelu` GEGLU; with
+// expert_rows the weights are one fused gate-up weight (hip_custom_kernels.h,
+// hip_kquant_mul_mat_id_glu_q8_1).
 int wrap_kquant_mul_mat_id_swiglu_q8_1(
     RuntimeState *state, const void *quantized_activations,
     const void *gate_weights, const void *up_weights, const int32_t *expert_ids,
     float *output, int64_t token_count, int64_t activation_routes,
     int64_t selected_experts, int64_t expert_count, int64_t N, int64_t K,
     int64_t gate_format_id, int64_t up_format_id, const void *gate_bias,
-    const void *up_bias, float alpha, float beta, float limit);
+    const void *up_bias, float alpha, float beta, float limit,
+    void *quantized_output, int64_t output_activation, int64_t quantized_rows);
 
 // Activations [T, S, K] by their routes' experts, plus the expert's bias row
 // when not null, times route_weights [T, S], added in route order: [T, N].

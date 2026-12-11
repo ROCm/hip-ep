@@ -428,6 +428,9 @@ void populateHipAddRmsNormQ8FusionPatterns(RewritePatternSet &patterns);
 /// Up to four hip.kquant_matmul_q8_1 of one activation, format and K as one
 /// hip.kquant_matmul_q8_1_parts.
 void populateHipProjectionMergingPatterns(RewritePatternSet &patterns);
+/// A quantization of a K-quant product's output (and its squared ReLU) done
+/// by the product as it writes it (its quantized output).
+void populateHipQuantizedOutputPatterns(RewritePatternSet &patterns);
 /// One quantization of rows that several quantize, reshaped or not.
 void populateHipShareQuantizedRowsPatterns(RewritePatternSet &patterns);
 void populateHipKQuantSwiGluFusionPatterns(RewritePatternSet &patterns);

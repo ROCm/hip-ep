@@ -232,7 +232,12 @@ from there. A projection read only in column
 ranges - a fused QKV or gate-up weight's parts, as views or a one-operand GLU's
 halves - becomes a projection of each range's rows of the weight
 (`row_offset`), read in place, so no part is copied out of the product and the
-gate-up halves fuse with their GLU (`KQuantSwiGluFusion.cpp`).
+gate-up halves fuse with their GLU (`KQuantSwiGluFusion.cpp`). A
+quantization of a product's whole output (a GLU's, or a projection's squared
+ReLU) is done by the product itself: its optional `quantized_output`, which
+the decode kernels write as they write the output - the lane group that
+completes a Q8_1 block quantizes it, counting the block's values in a
+per-session counter buffer - and other paths quantize after.
 
 ## Checking it
 

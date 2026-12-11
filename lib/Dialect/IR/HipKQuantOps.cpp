@@ -255,6 +255,18 @@ LogicalResult verifyRoutedOperands(Operation *operation, Value activation,
 
 } // namespace
 
+// The output, then the quantized output when there is one: operands next to
+// each other.
+#define DEFINE_Q8_OUT_DPS_METHODS(OpType)                                      \
+  MutableOperandRange OpType::getDpsInitsMutable() {                           \
+    return MutableOperandRange(getOperation(),                                 \
+                               getOutputMutable().getOperandNumber(),          \
+                               getQuantizedOutput() ? 2 : 1);                  \
+  }                                                                            \
+  void OpType::getEffects(SmallVectorImpl<MemoryEffect> &effects) {            \
+    emitDpsMemoryEffects(getOperation(), effects);                             \
+  }
+
 #define DEFINE_DPS_METHODS(OpType, Inits)                                      \
   MutableOperandRange OpType::getDpsInitsMutable() { return Inits(); }         \
   void OpType::getEffects(SmallVectorImpl<MemoryEffect> &effects) {            \
@@ -265,11 +277,11 @@ DEFINE_DPS_METHODS(QuantizeQ8_1Op, getOutputMutable)
 DEFINE_DPS_METHODS(SkipRmsNormQ8_1Op, getOutputsMutable)
 DEFINE_DPS_METHODS(RmsNormQ8_1Op, getOutputMutable)
 DEFINE_DPS_METHODS(KQuantMatmulOp, getOutputMutable)
-DEFINE_DPS_METHODS(KQuantMatmulQ8_1Op, getOutputMutable)
+DEFINE_Q8_OUT_DPS_METHODS(KQuantMatmulQ8_1Op)
 DEFINE_DPS_METHODS(KQuantMatmulQ8_1PartsOp, getOutputsMutable)
-DEFINE_DPS_METHODS(KQuantSwigluQ8_1Op, getOutputMutable)
-DEFINE_DPS_METHODS(KQuantMulMatIdQ8_1Op, getOutputMutable)
-DEFINE_DPS_METHODS(KQuantMulMatIdSwigluQ8_1Op, getOutputMutable)
+DEFINE_Q8_OUT_DPS_METHODS(KQuantSwigluQ8_1Op)
+DEFINE_Q8_OUT_DPS_METHODS(KQuantMulMatIdQ8_1Op)
+DEFINE_Q8_OUT_DPS_METHODS(KQuantMulMatIdSwigluQ8_1Op)
 DEFINE_DPS_METHODS(KQuantMulMatIdWeightedSumQ8_1Op, getOutputMutable)
 DEFINE_DPS_METHODS(TokenMajorGqaOp, getOutputMutable)
 
@@ -443,8 +455,39 @@ LogicalResult KQuantMatmulOp::verify() {
   return success();
 }
 
+/// A product's optional Q8_1 copy of its output (`quantized_output`): the
+/// output's rows of N values, N a multiple of 32, in Q8_1; and the
+/// activation applied first, which only a quantized output takes.
+static LogicalResult verifyQuantizedOutput(Operation *op, Value output,
+                                           Value quantized, int64_t n,
+                                           StringRef activation) {
+  if (activation != "none" && (activation != "relu_sqr" || !quantized))
+    return op->emitOpError("requires output_activation \"none\", or "
+                           "\"relu_sqr\" with a quantized output");
+  if (!quantized)
+    return success();
+  auto outputType = cast<ShapedType>(output.getType());
+  auto quantizedType = cast<ShapedType>(quantized.getType());
+  if (!quantizedType.getElementType().isUnsignedInteger(8) ||
+      quantizedType.getRank() != outputType.getRank() ||
+      n % kquant::kQ8_1BlockElements != 0 ||
+      quantizedType.getShape().back() !=
+          n / kquant::kQ8_1BlockElements * kquant::kQ8_1BlockBytes ||
+      !hasIdentityMemRefLayout(quantized))
+    return op->emitOpError("requires a ui8 identity-layout quantized output of "
+                           "the output's rows in Q8_1, N a multiple of 32");
+  for (int64_t dimension : llvm::seq<int64_t>(outputType.getRank() - 1))
+    if (!areCompatibleDimensions(outputType.getDimSize(dimension),
+                                 quantizedType.getDimSize(dimension)))
+      return op->emitOpError("requires the quantized output's rows to be the "
+                             "output's");
+  return success();
+}
+
 LogicalResult KQuantMatmulQ8_1Op::verify() {
-  if (failed(verifyDpsMode(*this)))
+  if (failed(verifyDpsMode(*this)) ||
+      failed(verifyQuantizedOutput(*this, getOutput(), getQuantizedOutput(),
+                                   getN(), getOutputActivation())))
     return failure();
   if (!hasIdentityMemRefLayout(getOutput()))
     return emitOpError("requires an identity-layout output memref");
@@ -508,7 +551,9 @@ LogicalResult KQuantMatmulQ8_1PartsOp::verify() {
 }
 
 LogicalResult KQuantSwigluQ8_1Op::verify() {
-  if (failed(verifyDpsMode(*this)))
+  if (failed(verifyDpsMode(*this)) ||
+      failed(verifyQuantizedOutput(*this, getOutput(), getQuantizedOutput(),
+                                   getN(), "none")))
     return failure();
   if (!hasIdentityMemRefLayout(getOutput()))
     return emitOpError("requires an identity-layout output memref");
@@ -629,7 +674,9 @@ LogicalResult verifyExpertBias(Operation *operation, Value bias, int64_t rows,
 }
 
 LogicalResult KQuantMulMatIdQ8_1Op::verify() {
-  if (failed(verifyDpsMode(*this)))
+  if (failed(verifyDpsMode(*this)) ||
+      failed(verifyQuantizedOutput(*this, getOutput(), getQuantizedOutput(),
+                                   getN(), getOutputActivation())))
     return failure();
   if (!hasIdentityMemRefLayout(getOutput()))
     return emitOpError("requires an identity-layout output memref");
@@ -649,7 +696,9 @@ LogicalResult KQuantMulMatIdQ8_1Op::verify() {
 }
 
 LogicalResult KQuantMulMatIdSwigluQ8_1Op::verify() {
-  if (failed(verifyDpsMode(*this)))
+  if (failed(verifyDpsMode(*this)) ||
+      failed(verifyQuantizedOutput(*this, getOutput(), getQuantizedOutput(),
+                                   getN(), "none")))
     return failure();
   if (!hasIdentityMemRefLayout(getOutput()))
     return emitOpError("requires an identity-layout output memref");
