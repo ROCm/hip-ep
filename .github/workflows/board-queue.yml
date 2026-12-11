@@ -1,0 +1,45 @@
+##
+## Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+## Licensed under the MIT License.
+##
+name: Board Queue
+
+# Routes board jobs to the self-hosted board runners in queue order:
+# merge-queue runs first, by merge queue position, then every other run by the
+# time it reached board testing. See docs/ci-board-queue.md.
+#
+# One dispatcher runs for most of the six-hour job limit. The schedule starts
+# the next one, which waits in the concurrency group, so a single dispatcher
+# is active and a stopped one is replaced within one schedule period.
+on:
+  schedule:
+    - cron: "*/15 * * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Report the queue without changing runner labels
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: board-queue-dispatcher
+  cancel-in-progress: false
+
+jobs:
+  dispatch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          sparse-checkout: .github/board_queue
+
+      - name: Dispatch board jobs
+        env:
+          BOARD_QUEUE_TOKEN: ${{ secrets.BOARD_QUEUE_TOKEN }}
+          DRY_RUN_FLAG: ${{ inputs.dry_run && '--dry-run' || '' }}
+        run: python3 .github/board_queue/dispatcher.py --duration-minutes 340 $DRY_RUN_FLAG

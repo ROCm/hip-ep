@@ -65,9 +65,10 @@ jobs:
   run:
     needs: changes
     if: needs.changes.outputs.run == 'true'
-    # Merge-queue runs use the reserved StrixHalo-MQ runner; see
+    # Routed by the board queue when BOARD_QUEUE_ENABLED is true; otherwise
+    # merge-queue runs use the reserved StrixHalo-MQ runner. See
     # windows-gpu-test.yml.
-    runs-on: ${{ github.event_name == 'merge_group' && 'StrixHalo-MQ' || 'StrixHalo' }}
+    runs-on: ${{ vars.BOARD_QUEUE_ENABLED == 'true' && format('hipboard-StrixHalo-{0}-{1}-kernel_ut', github.run_id, github.run_attempt) || (github.event_name == 'merge_group' && 'StrixHalo-MQ' || 'StrixHalo') }}
     timeout-minutes: 30
     concurrency:
       group: kernel-ut-${{ github.ref }}
