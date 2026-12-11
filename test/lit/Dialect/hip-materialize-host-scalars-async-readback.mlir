@@ -313,3 +313,125 @@ module {
     return
   }
 }
+
+// -----
+
+// A loop formed by cf branches reuses its slot like an scf.for body. The slot
+// is reused while the previous iteration's copy may be pending, so it waits
+// first.
+// CHECK-LABEL: func.func @cf_loop_local_copy_source
+// CHECK: ^bb1
+// CHECK: hip.stream_wait(%{{.*}})
+// CHECK: %[[A:.*]] = memref.view {{.*}} to memref<1xi64>
+// CHECK: memref.store %{{.*}}, %[[A]]
+// CHECK: memref.copy %[[A]]
+// CHECK: cf.cond_br
+func.func @cf_loop_local_copy_source(%ctx: !hip.context,
+    %dst: memref<1xi64>) {
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  %c4 = arith.constant 4 : index
+  cf.br ^bb1(%c0 : index)
+^bb1(%i: index):
+  %n = arith.index_cast %i : index to i64
+  %a = memref.alloc() : memref<1xi64>
+  memref.store %n, %a[%c0] : memref<1xi64>
+  memref.copy %a, %dst : memref<1xi64> to memref<1xi64>
+  %next = arith.addi %i, %c1 : index
+  %more = arith.cmpi slt, %next, %c4 : index
+  cf.cond_br %more, ^bb1(%next : index), ^bb2
+^bb2:
+  return
+}
+
+// -----
+
+// A helper called inside a cf-branch loop runs once per iteration, so its slot
+// waits first.
+// CHECK-LABEL: func.func @cf_loop_calls_helper
+// CHECK-NOT: hip.stream_wait
+// CHECK: call @cf_loop_helper
+// CHECK-LABEL: func.func private @cf_loop_helper
+// CHECK: hip.stream_wait(%{{.*}})
+// CHECK: %[[A:.*]] = memref.view {{.*}} to memref<1xi64>
+// CHECK: memref.store %{{.*}}, %[[A]]
+// CHECK: memref.copy %[[A]]
+module {
+  func.func @cf_loop_calls_helper(%ctx: !hip.context, %dst: memref<1xi64>) {
+    %c0 = arith.constant 0 : index
+    %c1 = arith.constant 1 : index
+    %c4 = arith.constant 4 : index
+    cf.br ^bb1(%c0 : index)
+  ^bb1(%i: index):
+    %n = arith.index_cast %i : index to i64
+    func.call @cf_loop_helper(%ctx, %n, %dst)
+        : (!hip.context, i64, memref<1xi64>) -> ()
+    %next = arith.addi %i, %c1 : index
+    %more = arith.cmpi slt, %next, %c4 : index
+    cf.cond_br %more, ^bb1(%next : index), ^bb2
+  ^bb2:
+    return
+  }
+
+  func.func private @cf_loop_helper(%ctx: !hip.context, %n: i64,
+      %dst: memref<1xi64>) {
+    %c0 = arith.constant 0 : index
+    %a = memref.alloc() : memref<1xi64>
+    memref.store %n, %a[%c0] : memref<1xi64>
+    memref.copy %a, %dst : memref<1xi64> to memref<1xi64>
+    return
+  }
+}
+
+// -----
+
+// A slot allocated before the loop is not reallocated per iteration, so each
+// iteration's store waits for the previous iteration's copy instead. A second
+// store with no queued access since the wait needs none.
+// CHECK-LABEL: func.func @alloc_outside_loop
+// CHECK: %[[A:.*]] = memref.view {{.*}} to memref<2xi64>
+// CHECK-NOT: hip.stream_wait
+// CHECK: scf.for
+// CHECK-NEXT: arith.index_cast
+// CHECK-NEXT: hip.stream_wait(%{{.*}})
+// CHECK-NEXT: memref.store %{{.*}}, %[[A]][%{{.*}}]
+// CHECK-NEXT: memref.store %{{.*}}, %[[A]][%{{.*}}]
+// CHECK-NEXT: memref.copy %[[A]]
+func.func @alloc_outside_loop(%ctx: !hip.context, %dst: memref<2xi64>) {
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  %c4 = arith.constant 4 : index
+  %a = memref.alloc() : memref<2xi64>
+  scf.for %i = %c0 to %c4 step %c1 {
+    %n = arith.index_cast %i : index to i64
+    memref.store %n, %a[%c0] : memref<2xi64>
+    memref.store %n, %a[%c1] : memref<2xi64>
+    memref.copy %a, %dst : memref<2xi64> to memref<2xi64>
+  }
+  return
+}
+
+// -----
+
+// A load in a loop of a slot allocated before it may follow the kernel of the
+// previous iteration, so it becomes a readback even though it precedes the
+// kernel in the body.
+// CHECK-LABEL: func.func @alloc_outside_loop_load_before_kernel
+// CHECK: scf.for
+// CHECK: hip.readback_scalar
+// CHECK-NOT: memref.load
+// CHECK: hip.add
+func.func @alloc_outside_loop_load_before_kernel(%ctx: !hip.context,
+    %x: memref<1xi64>, %out: memref<4xi64>) {
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  %c4 = arith.constant 4 : index
+  %a = memref.alloc() : memref<1xi64>
+  scf.for %i = %c0 to %c4 step %c1 {
+    %v = memref.load %a[%c0] : memref<1xi64>
+    memref.store %v, %out[%i] : memref<4xi64>
+    hip.add(%ctx) ins(%x, %x : memref<1xi64>, memref<1xi64>)
+        outs(%a : memref<1xi64>)
+  }
+  return
+}

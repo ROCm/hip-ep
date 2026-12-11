@@ -26,11 +26,14 @@
 // so a plain load could read the slot before they land. A loop-local slot
 // with such writers, or used as a memref.copy source, is preceded by
 // hip.stream_wait: the next iteration's host accesses reuse the slot while the
-// previous iteration's work may be pending. Slots in outlined hip.loop and
-// hip.scan bodies, in functions referenced inside a loop, and in functions
-// they reach, count as loop-local. A dynamic memref.reshape whose shape
-// operand follows such a write is also preceded by hip.stream_wait: its
-// lowering loads the extents on the host.
+// previous iteration's work may be pending. Loops include cf.br/cf.cond_br
+// cycles. Slots in outlined hip.loop and hip.scan bodies, in functions
+// referenced inside a loop, and in functions they reach, count as loop-local.
+// For a slot allocated outside a loop, each host store in the loop waits
+// first, and each host load in it becomes a readback if the slot has an
+// async writer. A dynamic memref.reshape whose shape operand follows such a
+// write is also preceded by hip.stream_wait: its lowering loads the extents on
+// the host.
 //
 // Limits: at most 16 elements; context in argument zero, and every HIP user on
 // that context; no unknown consumers.
@@ -309,6 +312,45 @@ static bool isQueuedAccess(Operation *user, Value val) {
   return isAsyncWriter(user, val) || (copy && copy.getSource() == val);
 }
 
+/// Whether \p block lies on a control-flow cycle of its region that does not
+/// pass through \p avoid.
+static bool isOnCfgCycle(Block *block, Block *avoid) {
+  SmallVector<Block *> worklist(block->getSuccessors());
+  llvm::SmallPtrSet<Block *, 8> visited;
+  while (!worklist.empty()) {
+    Block *next = worklist.pop_back_val();
+    if (next == block)
+      return true;
+    if (next != avoid && visited.insert(next).second)
+      llvm::append_range(worklist, next->getSuccessors());
+  }
+  return false;
+}
+
+/// Whether \p op may run more than once per run of \p anchor, or per call of
+/// its function when \p anchor is null. Repetition comes from a repetitive
+/// region, such as an scf.for body, or from a cf.br/cf.cond_br cycle. \p anchor
+/// must dominate \p op.
+static bool repeatsWithout(Operation *op, Operation *anchor) {
+  for (Operation *cur = op; !isa<func::FuncOp>(cur);) {
+    Region *region = cur->getParentRegion();
+    if (!region)
+      return false;
+    Block *block = cur->getBlock();
+    // Repetition of the region holding the anchor reruns the anchor too.
+    if (anchor && region == anchor->getParentRegion())
+      return block != anchor->getBlock() &&
+             isOnCfgCycle(block, anchor->getBlock());
+    if (isOnCfgCycle(block, /*avoid=*/nullptr))
+      return true;
+    cur = region->getParentOp();
+    if (auto branch = dyn_cast<RegionBranchOpInterface>(cur))
+      if (branch.isRepetitiveRegion(region->getRegionNumber()))
+        return true;
+  }
+  return false;
+}
+
 namespace {
 /// Host reads of a slot that may run before queued GPU work writing it, so
 /// they read the scratch before that work lands.
@@ -324,7 +366,8 @@ struct HostReadsAfterAsyncWrites {
 
 /// Host reads of \p allocOp that may follow queued GPU work writing it.
 /// Ordering is only proven within the allocation's block; a writer or read
-/// outside it is assumed to be ordered write-first.
+/// outside it is assumed to be ordered write-first. A read that repeats
+/// without the allocation may follow a write of an earlier repetition.
 static HostReadsAfterAsyncWrites
 findHostReadsAfterAsyncWrites(memref::AllocOp allocOp) {
   SmallVector<std::pair<Operation *, Value>> uses;
@@ -336,6 +379,8 @@ findHostReadsAfterAsyncWrites(memref::AllocOp allocOp) {
     if (isAsyncWriter(user, val))
       writers.push_back(block->findAncestorOpInBlock(*user));
   auto followsAsyncWrite = [&](Operation *read) {
+    if (!writers.empty() && repeatsWithout(read, allocOp))
+      return true;
     Operation *at = block->findAncestorOpInBlock(*read);
     return llvm::any_of(writers, [&](Operation *w) {
       return !w || !at || w == at || w->isBeforeInBlock(at);
@@ -364,13 +409,48 @@ findHostReadsAfterAsyncWrites(memref::AllocOp allocOp) {
 /// work. \p inRepeatedFunc marks a function the runtime invokes once per
 /// iteration of an outlined loop or scan without waiting between them.
 static bool isReusedWhileQueued(memref::AllocOp allocOp, bool inRepeatedFunc) {
-  if (!inRepeatedFunc && !getEnclosingRepetitiveRegion(allocOp.getOperation()))
+  if (!inRepeatedFunc && !repeatsWithout(allocOp, /*anchor=*/nullptr))
     return false;
   SmallVector<std::pair<Operation *, Value>> uses;
   collectAliasUses(allocOp.getResult(), uses);
   return llvm::any_of(uses, [](const auto &use) {
     return isQueuedAccess(use.first, use.second);
   });
+}
+
+/// Host stores to \p allocOp that may run again, without the allocation running
+/// in between, while GPU work queued on the slot may still be pending, such as
+/// stores in an scf.for body to a slot allocated before the loop. Each needs a
+/// wait first. A store is skipped when an earlier returned store in its block
+/// has no queued access between them: that wait already covers it.
+static SmallVector<memref::StoreOp>
+findRepeatedHostWrites(memref::AllocOp allocOp) {
+  SmallVector<std::pair<Operation *, Value>> uses;
+  collectAliasUses(allocOp.getResult(), uses);
+  SmallVector<Operation *> queued;
+  for (auto [user, val] : uses)
+    if (isQueuedAccess(user, val))
+      queued.push_back(user);
+  SmallVector<memref::StoreOp> stores;
+  if (queued.empty())
+    return stores;
+  for (auto [user, val] : uses) {
+    auto store = dyn_cast<memref::StoreOp>(user);
+    if (!store || store.getMemRef() != val || !repeatsWithout(store, allocOp))
+      continue;
+    Block *block = store->getBlock();
+    bool covered = llvm::any_of(stores, [&](memref::StoreOp prev) {
+      if (prev->getBlock() != block || !prev->isBeforeInBlock(store))
+        return false;
+      return llvm::none_of(queued, [&](Operation *q) {
+        Operation *at = block->findAncestorOpInBlock(*q);
+        return at && prev->isBeforeInBlock(at) && at->isBeforeInBlock(store);
+      });
+    });
+    if (!covered)
+      stores.push_back(store);
+  }
+  return stores;
 }
 
 /// Replaces \p load with a stream-synchronized hip.readback_scalar of the same
@@ -416,10 +496,11 @@ struct FunctionScratch {
 };
 
 /// Outlined hip.loop and hip.scan bodies, functions referenced from inside a
-/// repetitive region such as an scf.for body, plus every function they reach
-/// through symbol references. These run as separate functions, so their
-/// allocations have no enclosing repetitive region, yet they are invoked once
-/// per iteration without waiting on the stream in between.
+/// repetitive region such as an scf.for body or a control-flow cycle, plus
+/// every function they reach through symbol references. These run as separate
+/// functions, so their allocations have no enclosing repetitive region, yet
+/// they are invoked once per iteration without waiting on the stream in
+/// between.
 static llvm::SmallPtrSet<Operation *, 8>
 collectRepeatedFunctions(ModuleOp module) {
   SymbolTable symbols(module);
@@ -435,9 +516,12 @@ collectRepeatedFunctions(ModuleOp module) {
       add(loop.getBodyFuncAttr().getAttr());
     else if (auto scan = dyn_cast<ScanOp>(op))
       add(scan.getBodyFuncAttr().getAttr());
-    if (getEnclosingRepetitiveRegion(op))
-      op->getAttrDictionary().walk(
-          [&](SymbolRefAttr ref) { add(ref.getRootReference()); });
+    SmallVector<StringAttr> refs;
+    op->getAttrDictionary().walk(
+        [&](SymbolRefAttr ref) { refs.push_back(ref.getRootReference()); });
+    if (!refs.empty() && repeatsWithout(op, /*anchor=*/nullptr))
+      for (StringAttr ref : refs)
+        add(ref);
   });
   while (!worklist.empty()) {
     func::FuncOp func = worklist.pop_back_val();
@@ -495,6 +579,10 @@ static void materialize(FunctionScratch &plan, int64_t total) {
   // The runtime owns scratch. Replace allocations and erase their deallocs.
   for (auto [allocOp, offset] : llvm::zip(candidates, offsets)) {
     bool waitForQueuedWork = isReusedWhileQueued(allocOp, plan.repeated);
+    for (memref::StoreOp store : findRepeatedHostWrites(allocOp)) {
+      builder.setInsertionPoint(store);
+      StreamWaitOp::create(builder, store.getLoc(), ctx);
+    }
     HostReadsAfterAsyncWrites reads = findHostReadsAfterAsyncWrites(allocOp);
     for (memref::LoadOp load : reads.loads)
       rewriteAsReadback(load, ctx);
