@@ -137,6 +137,7 @@ set(_ggml_kernel_sources
     hip/sparse_attention/sparse_attention_kernel.hip
     hip/token_major_gqa/token_major_gqa_kernel.hip
     hip/token_major_gqa/token_major_gqa_tile.hip
+    hip/token_major_gqa/token_major_gqa_wmma.hip
 )
 if(HIPDNN_EP_BUILD_GGML)
     list(APPEND _kernel_sources ${_ggml_kernel_sources})
