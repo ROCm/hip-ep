@@ -1072,12 +1072,20 @@ int wrap_kquant_swiglu_q8_1(RuntimeState *state,
   return 0;
 }
 
-int wrap_ssm_scan(RuntimeState *state, const float *states, const float *x,
-                  const float *dt, const float *a, const float *b,
-                  const float *c, const int32_t *ids, float *output,
+int wrap_ssm_scan(RuntimeState *state, const float *states, const float *dt,
+                  const float *a, const int32_t *ids, float *output,
                   int64_t state_rows, int64_t sequence_count,
                   int64_t token_count, int64_t head_count, int64_t head_width,
-                  int64_t group_count, int64_t state_width) {
+                  int64_t group_count, int64_t state_width, const float *x,
+                  int64_t x_sequence_stride, int64_t x_token_stride,
+                  const float *b, int64_t b_sequence_stride,
+                  int64_t b_token_stride, const float *c,
+                  int64_t c_sequence_stride, int64_t c_token_stride,
+                  const float *skip, const float *dt_bias,
+                  float *final_states) {
+  (void)x_sequence_stride, (void)x_token_stride, (void)b_sequence_stride,
+      (void)b_token_stride, (void)c_sequence_stride, (void)c_token_stride,
+      (void)skip, (void)dt_bias, (void)final_states;
   if (!state || !states || !x || !dt || !a || !b || !c || !ids || !output)
     return -1;
   MOCK_PRINT("[MOCK] wrap_ssm_scan(rows=%lld, B=%lld, T=%lld, H=%lld, D=%lld, "
