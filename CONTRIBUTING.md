@@ -114,7 +114,7 @@ Automated review output is advisory. Two kinds are in scope:
 
 ## Automated first-round review
 
-When enabled by the maintainers, GitHub Copilot code review reviews pull requests using the repository's [Copilot instructions](.github/copilot-instructions.md), which condense the [PR review checklist](docs/pr_review_checklist.md). A workflow also posts one comment of merge-state facts.
+When enabled by the maintainers, GitHub Copilot code review reviews pull requests using the repository's [Copilot instructions](.github/copilot-instructions.md), which are the only copy of the PR review checklist. A workflow also posts one comment of merge-state facts.
 
 - Copilot's comments are a first pass for the author and human reviewers. They are not an approval, a change request, or a required check, and they cannot merge or block a PR.
 - Copilot can be wrong. Verify each comment against the code before acting on it.

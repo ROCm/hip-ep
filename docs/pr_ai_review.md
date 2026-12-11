@@ -20,10 +20,10 @@ the head and on `main`.
 
 ## Code review with GitHub Copilot
 
-- The instructions are a condensed copy of the [PR review checklist](pr_review_checklist.md)
-  plus the repository invariants that a reviewer must check. Copilot cannot follow
-  links, so the rules are inline. When the checklist changes, change the instructions
-  in the same pull request.
+- [`.github/copilot-instructions.md`](../.github/copilot-instructions.md) is the
+  only copy of the review checklist, including the repository invariants a reviewer
+  must check. Copilot cannot follow links, so the rules are inline.
+  [`pr_review_checklist.md`](pr_review_checklist.md) only points there.
 - Copilot reads the instructions from the pull request's head branch, so a PR that
   edits them is reviewed under the edited version.
 - Copilot is a reviewer for the repository's Copilot settings, not a required
@@ -88,17 +88,12 @@ python tools/pr-review/preflight.py --base-ref origin/main --head-ref HEAD
 See [pr_ai_review_enablement.md](pr_ai_review_enablement.md) for the maintainer
 runbook: prerequisites, the order of steps, and how to turn it off.
 
-## Measuring the review
-
-See [pr_ai_review_calibration.md](pr_ai_review_calibration.md) for replaying the
-reviewer over labeled PRs and scoring recall, precision, and blocking false
-positives before enabling posting.
-
 ## Changing the review
 
-- Edit [pr_review_checklist.md](pr_review_checklist.md) and
-  [`.github/copilot-instructions.md`](../.github/copilot-instructions.md) together.
-  `test_copilot_instructions.py` checks that the required sections match.
+- Edit [`.github/copilot-instructions.md`](../.github/copilot-instructions.md).
+  It is the only copy of the checklist. `test_copilot_instructions.py` checks
+  that the required sections are there and that `pr_review_checklist.md` does
+  not repeat them.
 - To change which facts are reported, edit `tools/pr-review/preflight.py`.
 
 ## Measuring the review
