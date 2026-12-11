@@ -28,6 +28,16 @@
 // Within the first two the op is left unnamed, so extending the mechanism to
 // another layout op is one entry in CanRequantizeLayoutOp's name list rather
 // than another copy of a pattern.
+//
+// A max pool is taken the same way, though it is not a layout op: a dequantize
+// and a quantize of one scale and zero point are a non-decreasing map and its
+// inverse on the codes, so the largest code of a window is the code of its
+// largest value and
+//
+//   Q(MAXPOOL(DQ(x))) == MAXPOOL(x)
+//
+// CanRequantizeLayoutOp holds the conditions (8-bit storage, which the
+// integer pool kernel has, and no window of pad cells only).
 //===----------------------------------------------------------------------===//
 
 // ===== hip DPS layout op =====

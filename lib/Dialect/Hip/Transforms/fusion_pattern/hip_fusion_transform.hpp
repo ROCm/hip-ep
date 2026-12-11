@@ -517,6 +517,69 @@ quantizeSaturatesNegativesToZeropoint(mlir::PatternRewriter &,
 
 /// layout only moves or relabels elements, and a copy of it producing
 /// resultType can be built
+/// pool is a max pool that gives the same codes on the quantized tensor as
+/// between a dequantize and a quantize of one set of parameters, and whose
+/// lowering takes `storage`
+///
+/// A dequantize and a quantize of one scale and zero point are the same
+/// non-decreasing map and its inverse on the codes, and the maximum of a
+/// window commutes with a non-decreasing map: the largest code of a window is
+/// the code of its largest value. The integer kernel has 8-bit storage only,
+/// reads no pad cell and writes 0 for a window that holds none but pad cells,
+/// where the float kernel writes the lowest float; so every window must hold
+/// an input element, which static shapes or an unpadded floor-mode pool
+/// prove.
+inline bool isMaxPoolOnCodes(mlir::hip::PoolOp pool,
+                             mlir::IntegerType storage) {
+  if (pool.getPoolMode() != mlir::hip::kPoolMax || !storage ||
+      storage.getWidth() != 8)
+    return false;
+  auto inputType =
+      mlir::dyn_cast<mlir::RankedTensorType>(pool.getInput().getType());
+  auto resultType =
+      mlir::dyn_cast<mlir::RankedTensorType>(pool->getResult(0).getType());
+  if (!inputType || !resultType || inputType.getRank() < 3 ||
+      resultType.getRank() != inputType.getRank())
+    return false;
+  auto values = [](mlir::ArrayAttr attr) {
+    llvm::SmallVector<int64_t> result;
+    for (mlir::Attribute element : attr)
+      result.push_back(mlir::cast<mlir::IntegerAttr>(element).getInt());
+    return result;
+  };
+  llvm::SmallVector<int64_t> pads = values(pool.getPads());
+  llvm::SmallVector<int64_t> strides = values(pool.getStrides());
+  size_t spatialRank = static_cast<size_t>(inputType.getRank()) - 2;
+  if (pads.size() != 2 * spatialRank || strides.size() != spatialRank)
+    return false;
+  if (pool.getCeilMode() == 0 &&
+      llvm::all_of(pads, [](int64_t pad) { return pad == 0; }))
+    return true;
+  // Window i of an axis starts at i * stride - pad_begin. The first window
+  // reaches the input when pad_begin leaves one tap inside it, which every
+  // valid pool has (pad < kernel); the last one must start in front of the
+  // end of the input.
+  for (size_t axis = 0; axis < spatialRank; ++axis) {
+    int64_t extent = inputType.getDimSize(axis + 2);
+    int64_t outputs = resultType.getDimSize(axis + 2);
+    if (mlir::ShapedType::isDynamic(extent) ||
+        mlir::ShapedType::isDynamic(outputs) || outputs < 1 || pads[axis] < 0 ||
+        (outputs - 1) * strides[axis] - pads[axis] >= extent)
+      return false;
+  }
+  llvm::SmallVector<int64_t> kernel = values(pool.getKernelShape());
+  llvm::SmallVector<int64_t> dilations = values(pool.getDilations());
+  if (kernel.size() != spatialRank || dilations.size() != spatialRank)
+    return false;
+  for (size_t axis = 0; axis < spatialRank; ++axis)
+    if (pads[axis] > (kernel[axis] - 1) * dilations[axis])
+      return false;
+  return true;
+}
+
+/// layout moves or relabels elements, or picks one of them in a way that
+/// commutes with quantization, and a copy of it producing resultType can be
+/// built
 inline mlir::LogicalResult
 canRequantizeLayoutOp(mlir::PatternRewriter &, mlir::PDLResultList &,
                       llvm::ArrayRef<mlir::PDLValue> args) {
@@ -534,9 +597,16 @@ canRequantizeLayoutOp(mlir::PatternRewriter &, mlir::PDLResultList &,
   // narrow integer storage, since this rewrite creates no quantized-specific
   // op or kernel. Extending the mechanism is an entry here.
   llvm::StringRef name = layout->getName().getStringRef();
-  if (name != "hip.transpose" && name != "tensor.collapse_shape" &&
-      name != "tensor.expand_shape")
+  if (auto pool = mlir::dyn_cast<mlir::hip::PoolOp>(layout)) {
+    // Not a layout op: it picks the largest element of each window, which
+    // is the element with the largest code (see isMaxPoolOnCodes).
+    if (!isMaxPoolOnCodes(pool, mlir::dyn_cast<mlir::IntegerType>(
+                                    resultType.getElementType())))
+      return mlir::failure();
+  } else if (name != "hip.transpose" && name != "tensor.collapse_shape" &&
+             name != "tensor.expand_shape") {
     return mlir::failure();
+  }
 
   // A DPS op's init decides its result type, so a retyped result needs a
   // retyped init and the existing one supplies the extents. Ops outside DPS

@@ -54,6 +54,15 @@ template <> __device__ inline float to_float<double>(double v) {
   return static_cast<float>(v);
 }
 
+// 8-bit codes, for a max pool only: a float holds every code exactly and the
+// maximum of the floats is the float of the largest code.
+template <> __device__ inline float to_float<uint8_t>(uint8_t v) {
+  return static_cast<float>(v);
+}
+template <> __device__ inline float to_float<int8_t>(int8_t v) {
+  return static_cast<float>(v);
+}
+
 template <typename T> __device__ inline T from_float(float v);
 template <> __device__ inline float from_float<float>(float v) { return v; }
 template <> __device__ inline __half from_float<__half>(float v) {
@@ -64,6 +73,15 @@ template <> __device__ inline hip_bfloat16 from_float<hip_bfloat16>(float v) {
 }
 template <> __device__ inline double from_float<double>(float v) {
   return static_cast<double>(v);
+}
+
+// -FLT_MAX is the maximum of a window that holds pad cells only; such a window
+// gives 0, as in pool_max_int_kernel.
+template <> __device__ inline uint8_t from_float<uint8_t>(float v) {
+  return v == -FLT_MAX ? uint8_t(0) : static_cast<uint8_t>(v);
+}
+template <> __device__ inline int8_t from_float<int8_t>(float v) {
+  return v == -FLT_MAX ? int8_t(0) : static_cast<int8_t>(v);
 }
 
 template <typename T>
@@ -660,6 +678,19 @@ static int launch_max_int(hipStream_t stream, const void* input, void* output,
   if (total <= 0) return 0;
   int block = 256;
   int64_t grid = (total + block - 1) / block;
+
+  // 2x2 and 3x3 windows without indices take the small-window kernels of the
+  // float types, which give the same codes: the comparison is exact in float.
+  hipError_t small_err = hipSuccess;
+  if (trySmallPool<T>(stream, input, output, indices, kPoolMax,
+                      /*count_include_pad=*/0, N, C, in0, in1, in2, out0, out1,
+                      out2, k0, k1, k2, s0, s1, p0, p1, p2, d0, d1,
+                      &small_err)) {
+    if (small_err != hipSuccess)
+      fprintf(stderr, "[custom_kernels] hip_pool small launch failed: %s\n",
+              hipGetErrorString(small_err));
+    return static_cast<int>(small_err);
+  }
 
   hipLaunchKernelGGL(pool_max_int_kernel<T>,
                      dim3(static_cast<unsigned>(grid)), dim3(block),
