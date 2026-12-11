@@ -71,6 +71,14 @@ struct DimInfo {
 /// same path. A single residue (stride 1) has nothing to interleave and is
 /// copied onto the grid with one `tensor.insert_slice`.
 ///
+/// A grouped transposed convolution splits the same way into grouped
+/// residue convolutions: output channel m of group g reads only that group's
+/// input channels, so each residue filter is [M, C/group, ...] with the same
+/// `group`, and the stacked filter keeps a group's residues together so that
+/// the stacked convolution stays grouped. A depthwise transposed convolution
+/// (group = C, one output per group) becomes depthwise convolutions instead
+/// of the direct transposed-convolution kernel.
+///
 /// Otherwise the convolutions cannot share one weight, so reassembly stays a
 /// strided `tensor.insert_slice` per residue, which bufferizes to a
 /// `memref.subview` + `memref.copy`. When every residue is non-empty
@@ -625,9 +633,12 @@ DecomposeConvTranspose::matchAndRewrite(ConvTransposeOp op,
       resultType.getRank() != 4)
     return rewriter.notifyMatchFailure(op, "expected 2D transposed conv");
 
-  // hip.conv lowers to tosa.conv2d, which has no grouped form.
-  if (op.getGroup() != 1)
-    return rewriter.notifyMatchFailure(op, "grouped transposed conv");
+  // Each group's outputs draw on its own inputs only, so every residue is a
+  // convolution with the same groups (a depthwise transposed convolution
+  // becomes depthwise convolutions). rocMLIR takes grouped convolutions too.
+  const int64_t groups = static_cast<int64_t>(op.getGroup());
+  if (groups < 1)
+    return rewriter.notifyMatchFailure(op, "expected a positive group");
 
   // The residues become hip.conv, which lowers to tosa.conv2d only for these
   // three types. Anything else (f64 in particular) would decompose here and
@@ -664,7 +675,11 @@ DecomposeConvTranspose::matchAndRewrite(ConvTransposeOp op,
   ArrayRef<int64_t> weightShape = weightType.getShape();
   const int64_t numBatch = inputType.getDimSize(0);
   const int64_t inChannels = weightShape[0];
-  const int64_t outChannels = weightShape[1];
+  if (inChannels % groups != 0)
+    return rewriter.notifyMatchFailure(op, "channels not divisible by group");
+  const int64_t groupInChannels = inChannels / groups;
+  const int64_t groupOutChannels = weightShape[1];
+  const int64_t outChannels = groupOutChannels * groups;
   // The batch is taken from the input and used for the residue convolutions,
   // the reassembly grid and the crop sizes, while the crop's result type comes
   // from the op. Nothing verifies those agree, so a mismatch would build a
@@ -828,14 +843,21 @@ DecomposeConvTranspose::matchAndRewrite(ConvTransposeOp op,
     }
   }
 
-  // Writes residue `r`'s filter, [M, C, taps0, taps1] row-major, into
-  // `values`: taps {it, it + stride, ...} reversed, input/output channels
-  // swapped relative to the ConvTranspose weight. Positions of a padded
-  // residue that fall past the filter keep the zero `values` starts with.
-  auto fillSubWeight = [&](const Residue &r, MutableArrayRef<APFloat> values) {
-    SmallVector<int64_t, 4> subShape{outChannels, inChannels, r.taps0, r.taps1};
-    for (int64_t m : llvm::seq<int64_t>(outChannels))
-      for (int64_t c : llvm::seq<int64_t>(inChannels))
+  // Writes residue `r`'s filter into `values`, a [channels, C/group, taps0,
+  // taps1] row-major filter: taps {it, it + stride, ...} reversed, input and
+  // output channels swapped relative to the ConvTranspose weight. Output
+  // channel m (of group m / (M/group)) goes to filter row `rowOf(m)`.
+  // Positions of a padded residue that fall past the filter keep the zero
+  // `values` starts with.
+  auto fillSubWeight = [&](const Residue &r, MutableArrayRef<APFloat> values,
+                           int64_t channels,
+                           llvm::function_ref<int64_t(int64_t)> rowOf) {
+    SmallVector<int64_t, 4> subShape{channels, groupInChannels, r.taps0,
+                                     r.taps1};
+    for (int64_t m : llvm::seq<int64_t>(outChannels)) {
+      const int64_t group = m / groupOutChannels;
+      const int64_t groupOut = m % groupOutChannels;
+      for (int64_t ci : llvm::seq<int64_t>(groupInChannels))
         for (int64_t a : llvm::seq<int64_t>(r.taps0))
           for (int64_t b : llvm::seq<int64_t>(r.taps1)) {
             // Reversed tap order: position a holds tap (taps0 - 1 - a).
@@ -843,9 +865,12 @@ DecomposeConvTranspose::matchAndRewrite(ConvTransposeOp op,
             const int64_t y1 = r.it1 + (r.taps1 - 1 - b) * dims[1].stride;
             if (y0 >= dims[0].kernel || y1 >= dims[1].kernel)
               continue;
-            values[flatIndex(subShape, m, c, a, b)] =
-                weightValues[flatIndex(weightShape, c, m, y0, y1)];
+            values[flatIndex(subShape, rowOf(m), ci, a, b)] =
+                weightValues[flatIndex(weightShape,
+                                       group * groupInChannels + ci, groupOut,
+                                       y0, y1)];
           }
+    }
   };
 
   // A stride-1 convolution with `r`'s taps and pads producing `channels`
@@ -854,7 +879,7 @@ DecomposeConvTranspose::matchAndRewrite(ConvTransposeOp op,
                              ArrayRef<APFloat> values,
                              Value convBias) -> Value {
     auto weightTy = RankedTensorType::get(
-        {channels, inChannels, r.taps0, r.taps1}, elementType);
+        {channels, groupInChannels, r.taps0, r.taps1}, elementType);
     Value weight = ConstantOp::create(rewriter, loc, weightTy,
                                       DenseElementsAttr::get(weightTy, values))
                        .getResult();
@@ -881,7 +906,7 @@ DecomposeConvTranspose::matchAndRewrite(ConvTransposeOp op,
                    rewriter.getNamedAttr("dilations",
                                          rewriter.getI64ArrayAttr({1, 1})),
                    rewriter.getNamedAttr("group",
-                                         rewriter.getI64IntegerAttr(1))})
+                                         rewriter.getI64IntegerAttr(groups))})
         .getResult(0);
   };
 
@@ -907,18 +932,25 @@ DecomposeConvTranspose::matchAndRewrite(ConvTransposeOp op,
     // One convolution for all residues. Its output channel is
     // (it0 * strideW + it1) * M + m, so viewing it as [N, S0, S1, M, Ht0, Ht1]
     // and moving each stride next to its length is a DepthToSpace (DCR) --
-    // one transpose, no concat.
+    // one transpose, no concat. With groups, the residues of a group sit
+    // together, g * (S0 * S1 * M/G) + (it0 * strideW + it1) * M/G + m', and
+    // the view is [N, G, S0, S1, M/G, Ht0, Ht1].
     const int64_t ht0 = dims[0].htilda;
     const int64_t ht1 = dims[1].htilda;
     const int64_t stride0 = dims[0].stride;
     const int64_t stride1 = dims[1].stride;
     const int64_t numResidues = static_cast<int64_t>(residues.size());
-    const int64_t perResidue =
-        outChannels * inChannels * first.taps0 * first.taps1;
-    SmallVector<APFloat> wideValues(numResidues * perResidue, zero);
+    const int64_t wideChannels = numResidues * outChannels;
+    // The wide channel of output channel m of residue i.
+    auto wideChannel = [&](int64_t i, int64_t m) {
+      return m / groupOutChannels * numResidues * groupOutChannels +
+             i * groupOutChannels + m % groupOutChannels;
+    };
+    SmallVector<APFloat> wideValues(
+        wideChannels * groupInChannels * first.taps0 * first.taps1, zero);
     for (int64_t i : llvm::seq<int64_t>(numResidues))
-      fillSubWeight(residues[i], MutableArrayRef<APFloat>(wideValues)
-                                     .slice(i * perResidue, perResidue));
+      fillSubWeight(residues[i], wideValues, wideChannels,
+                    [&](int64_t m) { return wideChannel(i, m); });
     // The wide bias repeats the bias once per residue, so it must be readable
     // here; a bias computed at run time stays an add after the crop.
     Value wideBias;
@@ -928,13 +960,15 @@ DecomposeConvTranspose::matchAndRewrite(ConvTransposeOp op,
         FailureOr<DenseElementsAttr> biasData =
             readConstantData(biasConst, biasType);
         if (succeeded(biasData)) {
-          SmallVector<APFloat> tiled;
-          tiled.reserve(numResidues * outChannels);
-          for (int64_t i = 0; i < numResidues; ++i)
-            tiled.append(biasData->getValues<APFloat>().begin(),
-                         biasData->getValues<APFloat>().end());
+          SmallVector<APFloat> channelBias(
+              biasData->getValues<APFloat>().begin(),
+              biasData->getValues<APFloat>().end());
+          SmallVector<APFloat> tiled(wideChannels, zero);
+          for (int64_t i : llvm::seq<int64_t>(numResidues))
+            for (int64_t m : llvm::seq<int64_t>(outChannels))
+              tiled[wideChannel(i, m)] = channelBias[m];
           auto wideBiasType =
-              RankedTensorType::get({numResidues * outChannels}, elementType);
+              RankedTensorType::get({wideChannels}, elementType);
           wideBias =
               ConstantOp::create(rewriter, loc, wideBiasType,
                                  DenseElementsAttr::get(wideBiasType, tiled))
@@ -942,29 +976,45 @@ DecomposeConvTranspose::matchAndRewrite(ConvTransposeOp op,
           biasFolded = true;
         }
       }
-    Value wide =
-        emitResidueConv(first, numResidues * outChannels, wideValues, wideBias);
+    Value wide = emitResidueConv(first, wideChannels, wideValues, wideBias);
 
-    auto splitType = RankedTensorType::get(
-        {numBatch, stride0, stride1, outChannels, ht0, ht1}, elementType);
-    SmallVector<ReassociationIndices> splitReassoc{{0}, {1, 2, 3}, {4}, {5}};
+    // [N, S0, S1, M, Ht0, Ht1] -> [N, M, Ht0, S0, Ht1, S1], or with groups
+    // [N, G, S0, S1, M/G, Ht0, Ht1] -> [N, G, M/G, Ht0, S0, Ht1, S1].
+    const bool grouped = groups > 1;
+    SmallVector<int64_t> splitShape{numBatch};
+    SmallVector<int64_t> transposedShape{numBatch};
+    if (grouped) {
+      splitShape.push_back(groups);
+      transposedShape.push_back(groups);
+    }
+    llvm::append_range(
+        splitShape,
+        ArrayRef<int64_t>{stride0, stride1, groupOutChannels, ht0, ht1});
+    llvm::append_range(
+        transposedShape,
+        ArrayRef<int64_t>{groupOutChannels, ht0, stride0, ht1, stride1});
+    SmallVector<ReassociationIndices> splitReassoc =
+        grouped ? SmallVector<ReassociationIndices>{{0}, {1, 2, 3, 4}, {5}, {6}}
+                : SmallVector<ReassociationIndices>{{0}, {1, 2, 3}, {4}, {5}};
+    SmallVector<int64_t> perm = grouped
+                                    ? SmallVector<int64_t>{0, 1, 4, 5, 2, 6, 3}
+                                    : SmallVector<int64_t>{0, 3, 4, 1, 5, 2};
+    SmallVector<ReassociationIndices> collapseReassoc =
+        grouped ? SmallVector<ReassociationIndices>{{0}, {1, 2}, {3, 4}, {5, 6}}
+                : SmallVector<ReassociationIndices>{{0}, {1}, {2, 3}, {4, 5}};
+    auto splitType = RankedTensorType::get(splitShape, elementType);
     Value split = tensor::ExpandShapeOp::create(rewriter, loc, splitType, wide,
                                                 splitReassoc)
                       .getResult();
-    auto transposedType = RankedTensorType::get(
-        {numBatch, outChannels, ht0, stride0, ht1, stride1}, elementType);
     Value transposeInit =
-        tensor::EmptyOp::create(rewriter, loc, transposedType.getShape(),
-                                elementType)
+        tensor::EmptyOp::create(rewriter, loc, transposedShape, elementType)
             .getResult();
-    // [N, S0, S1, M, Ht0, Ht1] -> [N, M, Ht0, S0, Ht1, S1].
     Value transposed =
         TransposeOp::create(rewriter, loc, ctx, split, transposeInit,
-                            rewriter.getI64ArrayAttr({0, 3, 4, 1, 5, 2}))
+                            rewriter.getI64ArrayAttr(perm))
             .getResult(0);
     auto gridType =
         resultType.clone({numBatch, outChannels, dims[0].full, dims[1].full});
-    SmallVector<ReassociationIndices> collapseReassoc{{0}, {1}, {2, 3}, {4, 5}};
     scattered = tensor::CollapseShapeOp::create(rewriter, loc, gridType,
                                                 transposed, collapseReassoc)
                     .getResult();
@@ -976,8 +1026,9 @@ DecomposeConvTranspose::matchAndRewrite(ConvTransposeOp op,
             .getResult();
     for (Residue &residue : residues) {
       SmallVector<APFloat> subValues(
-          outChannels * inChannels * residue.taps0 * residue.taps1, zero);
-      fillSubWeight(residue, subValues);
+          outChannels * groupInChannels * residue.taps0 * residue.taps1, zero);
+      fillSubWeight(residue, subValues, outChannels,
+                    [](int64_t m) { return m; });
       residue.partial = emitResidueConv(residue, outChannels, subValues, bias);
       // Residue itilda lands on output positions {itilda + k * stride}.
       SmallVector<OpFoldResult> offsets{rewriter.getIndexAttr(0),
