@@ -133,3 +133,12 @@ Maintainers may request additional tests, documentation, a smaller scope, or a d
 The default branch is protected by a merge queue. Once a PR is approved and its required checks pass, select **Merge when ready** to add it to the queue instead of merging directly. The queue squash-merges the PR after the required checks pass again on a temporary `gh-readonly-queue/<base>/pr-<number>-<sha>` branch that combines the PR with the current default branch and any PRs ahead of it in the queue. If those checks fail, the PR is removed from the queue; update it and add it again.
 
 Workflows that report a required status check must trigger on the `merge_group` event as well as `pull_request`; otherwise the queue waits on a check that never runs.
+
+## Priority GPU runner
+
+GPU jobs on the shared `StrixHalo` runners queue in arrival order, and GitHub has no job priority for self-hosted runners. A maintainer can label an urgent PR `ci-priority` so that its `StrixHalo` jobs (`gpu_test / test`, `vlm_benchmark` and `kernel_ut / run`) run on the reserved `StrixHalo-PQ` runner instead. Merge-queue runs already use the reserved `StrixHalo-MQ` runner in the same way.
+
+- Adding the label starts a new `Windows Build` run and cancels the PR's older one, so a PR stuck in the shared queue moves to the reserved runner. Any other label shows a `Windows Build` run with every job skipped; it builds nothing and cancels nothing.
+- Removing the label does not cancel or move the current run. The next run, started by a new commit, goes back to `StrixHalo`.
+- Use the label only for work that cannot wait. The reserved runner serves one job at a time, so a PR with the label queues behind other labelled PRs.
+- A `StrixHalo-PQ` runner must be online and have the same models staged as the `StrixHalo` runners. With none online, a labelled PR's GPU jobs never start; remove the label and push a new commit to return it to the shared queue.

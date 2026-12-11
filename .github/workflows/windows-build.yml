@@ -7,7 +7,7 @@ name: Windows Build
 on:
   workflow_dispatch:
   pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
+    types: [opened, synchronize, reopened, ready_for_review, labeled]
   merge_group:
   push:
     branches: [main, "release/**", "gpuep/releases/**"]
@@ -21,15 +21,27 @@ permissions:
 # artifacts are the baselines later runs compare against. The callees run
 # their after-failure steps with !cancelled() rather than always() so that a
 # cancelled run stops instead of going on to the next GPU suite.
+#
+# A pull request labelled ci-priority runs its StrixHalo GPU jobs on the
+# StrixHalo-PQ runner; see windows-gpu-test.yml. Adding that label starts a new
+# run, which cancels the older one, so a pull request stuck in the StrixHalo
+# queue can jump to the reserved runner. Any other label also fires the
+# labeled event. Such a run gets a group of its own, so it cancels nothing, and
+# build_required below skips it, so it builds nothing.
 concurrency:
   group: >-
     ${{ github.event_name == 'pull_request'
+    && (github.event.action != 'labeled' || github.event.label.name == 'ci-priority')
     && format('{0}-pr-{1}', github.workflow, github.event.pull_request.number)
     || format('{0}-run-{1}', github.workflow, github.run_id) }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: >-
+    ${{ github.event_name == 'pull_request'
+    && (github.event.action != 'labeled' || github.event.label.name == 'ci-priority') }}
 
 jobs:
   build_required:
+    # A label other than ci-priority only fires the labeled event; see above.
+    if: github.event.action != 'labeled' || github.event.label.name == 'ci-priority'
     uses: ./.github/workflows/build-required.yml
 
   prebuild:
@@ -66,6 +78,7 @@ jobs:
     uses: ./.github/workflows/windows-gpu-test.yml
     with:
       docs_only: ${{ needs.build_required.outputs.run == 'false' }}
+      priority: ${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci-priority') }}
     # A callee's GITHUB_TOKEN is capped by the caller job, and the GPU job
     # posts perf / GenAI accuracy results as PR comments.
     permissions:
@@ -76,6 +89,8 @@ jobs:
   kernel_ut:
     needs: build_real
     uses: ./.github/workflows/windows-kernel-ut.yml
+    with:
+      priority: ${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci-priority') }}
     permissions:
       contents: read
       pull-requests: write
