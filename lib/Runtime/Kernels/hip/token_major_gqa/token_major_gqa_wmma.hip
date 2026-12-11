@@ -41,12 +41,7 @@ typedef _Float16 Half16 __attribute__((ext_vector_type(16)));
 typedef float Float8 __attribute__((ext_vector_type(8)));
 
 constexpr int kWarp = 32;
-constexpr int kRowWaves = 4;
-constexpr int kWaves = 2 * kRowWaves;
-constexpr int kThreads = kWaves * kWarp;
 constexpr int kTileRows = 16;
-constexpr int kBlockRows = kRowWaves * kTileRows;
-constexpr int kKeyTile = 32;
 // Shared rows padded by 16 bytes, so that the 16 lanes reading a fragment's
 // rows find different banks.
 constexpr int kPad = 8;
@@ -66,8 +61,10 @@ __device__ __forceinline__ float halfToFloat(uint16_t bits) {
   return __half2float(__half(raw));
 }
 
-template <int D>
-__global__ void __launch_bounds__(kThreads)
+// The instantiation: D the head width, KeyTile the keys a step (32 or 64),
+// RowWaves the pairs of waves a block (its query rows 16 RowWaves).
+template <int D, int KeyTile, int RowWaves>
+__global__ void __launch_bounds__(2 * RowWaves * kWarp)
     wmmaAttentionKernel(const float *__restrict__ query,
                         const __half *__restrict__ keys,
                         const __half *__restrict__ values,
@@ -79,6 +76,13 @@ __global__ void __launch_bounds__(kThreads)
                         int capacity, int liveKeys, int writtenRowCount,
                         int valueWidth, int maskBatches, float scale) {
 #if defined(HIP_TOKEN_MAJOR_GQA_WMMA)
+  constexpr int kRowWaves = RowWaves;
+  constexpr int kWaves = 2 * kRowWaves;
+  constexpr int kThreads = kWaves * kWarp;
+  constexpr int kBlockRows = kRowWaves * kTileRows;
+  constexpr int kKeyTile = KeyTile;
+  // The key step's 16-key column tiles.
+  constexpr int kSubTiles = KeyTile / 16;
   constexpr int kStride = D + kPad;
   constexpr int vStride = kKeyTile + kPad;
   constexpr int pStride = kKeyTile + kPad;
@@ -94,13 +98,13 @@ __global__ void __launch_bounds__(kThreads)
   constexpr int tileElements =
       kKeyTile * kStride > D * vStride ? kKeyTile * kStride : D * vStride;
   constexpr int partialElements =
-      kWaves * 2 * 8 * kWarp * sizeof(float) / sizeof(_Float16);
+      kWaves * kSubTiles * 8 * kWarp * sizeof(float) / sizeof(_Float16);
   constexpr int kvElements =
       tileElements > partialElements ? tileElements : partialElements;
   // The tile buffer also carries the pair's partial scores, between the
   // key products and the value tile.
   static_assert(kvElements * sizeof(_Float16) >=
-                    kWaves * 2 * 8 * kWarp * sizeof(float),
+                    kWaves * kSubTiles * 8 * kWarp * sizeof(float),
                 "the tile buffer holds the partial scores");
   __shared__ __align__(16) _Float16 kvTile[kvElements];
   __shared__ __align__(16) _Float16 pTile[kRowWaves][kTileRows * pStride];
@@ -277,12 +281,15 @@ __global__ void __launch_bounds__(kThreads)
 
     // This wave's half of the scores of its 16 rows against the 32 keys,
     // then the pair's halves added.
-    Float8 scores[2] = {Float8{}, Float8{}};
+    Float8 scores[kSubTiles];
+#pragma unroll
+    for (int s = 0; s < kSubTiles; ++s)
+      scores[s] = Float8{};
 #pragma unroll
     for (int step = 0; step < halfSteps; ++step) {
       const int k0 = columnHalf * (D / 2) + step * 16;
 #pragma unroll
-      for (int s = 0; s < 2; ++s) {
+      for (int s = 0; s < kSubTiles; ++s) {
         const Half16 b = load16(kvTile + (s * 16 + lane % 16) * kStride + k0);
         scores[s] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(
             queryFragments[step], b, scores[s]);
@@ -291,18 +298,20 @@ __global__ void __launch_bounds__(kThreads)
     __syncthreads();
     float *partials = reinterpret_cast<float *>(kvTile);
 #pragma unroll
-    for (int s = 0; s < 2; ++s)
+    for (int s = 0; s < kSubTiles; ++s)
 #pragma unroll
       for (int e = 0; e < 8; ++e)
-        partials[((wave * 2 + s) * 8 + e) * kWarp + lane] = scores[s][e];
+        partials[((wave * kSubTiles + s) * 8 + e) * kWarp + lane] =
+            scores[s][e];
     __syncthreads();
     const int partner = (wave + kRowWaves) % kWaves;
 #pragma unroll
-    for (int s = 0; s < 2; ++s)
+    for (int s = 0; s < kSubTiles; ++s)
 #pragma unroll
       for (int e = 0; e < 8; ++e) {
         // Both waves add in the same order: the pair's softmax agrees.
-        const float other = partials[((partner * 2 + s) * 8 + e) * kWarp + lane];
+        const float other =
+            partials[((partner * kSubTiles + s) * 8 + e) * kWarp + lane];
         scores[s][e] = columnHalf == 0 ? scores[s][e] + other
                                        : other + scores[s][e];
       }
@@ -311,28 +320,35 @@ __global__ void __launch_bounds__(kThreads)
     // probabilities in shared memory.
 #pragma unroll
     for (int e = 0; e < 8; ++e) {
-      float value[2];
+      float value[kSubTiles];
 #pragma unroll
-      for (int s = 0; s < 2; ++s) {
+      for (int s = 0; s < kSubTiles; ++s) {
         value[s] = -INFINITY;
         if (rowToken[e] >= 0)
           value[s] = scores[s][e] +
                      halfToFloat(maskTile[(rowToken[e] - firstToken) * kKeyTile +
                                           s * 16 + lane % 16]);
       }
-      float tileMax = fmaxf(value[0], value[1]);
+      float tileMax = value[0];
+#pragma unroll
+      for (int s = 1; s < kSubTiles; ++s)
+        tileMax = fmaxf(tileMax, value[s]);
 #pragma unroll
       for (int offset = 8; offset > 0; offset >>= 1)
         tileMax = fmaxf(tileMax, __shfl_xor(tileMax, offset, kWarp));
       const float newMax = fmaxf(rowMax[e], tileMax);
       float rescale = 1.f;
-      float p[2] = {0.f, 0.f};
+      float p[kSubTiles] = {};
       if (newMax != -INFINITY) {
         rescale = expf(rowMax[e] - newMax);
-        p[0] = expf(value[0] - newMax);
-        p[1] = expf(value[1] - newMax);
+#pragma unroll
+        for (int s = 0; s < kSubTiles; ++s)
+          p[s] = expf(value[s] - newMax);
       }
-      float tileSum = p[0] + p[1];
+      float tileSum = 0.f;
+#pragma unroll
+      for (int s = 0; s < kSubTiles; ++s)
+        tileSum += p[s];
 #pragma unroll
       for (int offset = 8; offset > 0; offset >>= 1)
         tileSum += __shfl_xor(tileSum, offset, kWarp);
@@ -344,7 +360,7 @@ __global__ void __launch_bounds__(kThreads)
       if (columnHalf == 0) {
         const int r = 2 * e + lane / 16;
 #pragma unroll
-        for (int s = 0; s < 2; ++s)
+        for (int s = 0; s < kSubTiles; ++s)
           pTile[rowWave][r * pStride + s * 16 + lane % 16] =
               static_cast<_Float16>(p[s]);
       }
@@ -424,7 +440,10 @@ bool wmmaDevice() {
   return cached == 1;
 }
 
-template <int D> int launch(const TileAttentionArgs &a) {
+template <int D, int KeyTile, int RowWaves>
+int launch(const TileAttentionArgs &a) {
+  constexpr int kBlockRows = RowWaves * kTileRows;
+  constexpr int kThreads = 2 * RowWaves * kWarp;
   const int64_t ratio = a.queryHeads / a.kvHeads;
   const int64_t rows = a.queryTokens * ratio;
   const dim3 grid(static_cast<unsigned>((rows + kBlockRows - 1) / kBlockRows),
@@ -432,7 +451,8 @@ template <int D> int launch(const TileAttentionArgs &a) {
                   static_cast<unsigned>(a.batchCount));
   (void)hipGetLastError();
   hipLaunchKernelGGL(
-      wmmaAttentionKernel<D>, grid, dim3(kThreads), 0, a.stream, a.query,
+      (wmmaAttentionKernel<D, KeyTile, RowWaves>), grid, dim3(kThreads), 0,
+      a.stream, a.query,
       a.keyCache, a.valueCache, a.mask, a.sinks, a.writtenRows, a.output,
       static_cast<int>(a.queryTokens), static_cast<int>(a.queryHeads),
       static_cast<int>(a.kvHeads), static_cast<int>(ratio),
@@ -443,29 +463,50 @@ template <int D> int launch(const TileAttentionArgs &a) {
   return static_cast<int>(hipGetLastError());
 }
 
+bool wmmaTakes(const TileAttentionArgs &a) {
+  return a.mask && a.headDimension == a.valueDimension &&
+         (a.headDimension == 64 || a.headDimension == 128 ||
+          a.headDimension == 256) &&
+         a.valueWidth % 8 == 0 &&
+         a.queryTokens * (a.queryHeads / a.kvHeads) <= INT32_MAX &&
+         a.cacheCapacity * a.kvHeads *
+                 std::max(a.headDimension, a.valueWidth) <=
+             INT32_MAX &&
+         a.cacheCapacity * a.queryTokens <= INT32_MAX &&
+         a.batchCount <= 65535 && a.kvHeads <= 65535 && wmmaDevice();
+}
+
+template <int D>
+int launchWidth(const TileAttentionArgs &a, const WmmaConfig &config) {
+  if (config.keyTile == 32 && config.rowWaves == 4)
+    return launch<D, 32, 4>(a);
+  if (config.keyTile == 32 && config.rowWaves == 2)
+    return launch<D, 32, 2>(a);
+  if (config.keyTile == 64 && config.rowWaves == 4)
+    return launch<D, 64, 4>(a);
+  if (config.keyTile == 64 && config.rowWaves == 2)
+    return launch<D, 64, 2>(a);
+  return kTileUnsupported;
+}
+
 } // namespace
 
-// Steps of at least this many query tokens take the matrix cores.
-constexpr int64_t kWmmaMinTokens = 16;
+bool wmmaAttentionTakes(const TileAttentionArgs &a, const WmmaConfig &config) {
+  return wmmaTakes(a) &&
+         (config.keyTile == 32 || config.keyTile == 64) &&
+         (config.rowWaves == 2 || config.rowWaves == 4);
+}
 
-int launchWmmaAttention(const TileAttentionArgs &a) {
-  if (a.queryTokens < kWmmaMinTokens || !a.mask ||
-      a.headDimension != a.valueDimension || a.valueWidth % 8 != 0 ||
-      a.queryTokens * (a.queryHeads / a.kvHeads) > INT32_MAX ||
-      a.cacheCapacity * a.kvHeads * std::max(a.headDimension, a.valueWidth) >
-          INT32_MAX ||
-      a.cacheCapacity * a.queryTokens > INT32_MAX || a.batchCount > 65535 ||
-      a.kvHeads > 65535 || !wmmaDevice())
+int launchWmmaAttention(const TileAttentionArgs &a, const WmmaConfig &config) {
+  if (!wmmaAttentionTakes(a, config))
     return kTileUnsupported;
   switch (a.headDimension) {
   case 64:
-    return launch<64>(a);
+    return launchWidth<64>(a, config);
   case 128:
-    return launch<128>(a);
-  case 256:
-    return launch<256>(a);
+    return launchWidth<128>(a, config);
   default:
-    return kTileUnsupported;
+    return launchWidth<256>(a, config);
   }
 }
 

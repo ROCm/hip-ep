@@ -10,6 +10,8 @@
 #ifndef HIP_TOKEN_MAJOR_GQA_TILE_H
 #define HIP_TOKEN_MAJOR_GQA_TILE_H
 
+#include "../autotune/token_major_gqa/token_major_gqa_autotune.h"
+
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 
@@ -51,10 +53,34 @@ struct TileAttentionArgs {
 constexpr int kTileUnsupported = -2;
 int launchTileAttention(const TileAttentionArgs &args);
 
-// Runs a step of many query tokens on RDNA3's matrix cores
-// (token_major_gqa_wmma.hip): kTileUnsupported when the call or the device
-// is not one it takes. It needs no scratch.
-int launchWmmaAttention(const TileAttentionArgs &args);
+// The matrix-core (WMMA, RDNA3) kernel's instantiations
+// (token_major_gqa_wmma.hip): keys a step, 32 or 64, and query rows a block,
+// 32 or 64 (16 a pair of waves).
+struct WmmaConfig {
+  int keyTile = 32;
+  int rowWaves = 4;
+};
+
+// Whether the WMMA kernel takes the call in `config`, and runs it there:
+// kTileUnsupported when it does not. It needs no scratch.
+bool wmmaAttentionTakes(const TileAttentionArgs &args,
+                        const WmmaConfig &config);
+int launchWmmaAttention(const TileAttentionArgs &args,
+                        const WmmaConfig &config);
+
+// Which kernel runs a call (token_major_gqa_plan.hip): the autotune
+// resolver's choice (autotune/token_major_gqa), from the measured table for
+// the device or its heuristic - the WMMA kernel for steps of 16 tokens or
+// more it takes, llama.cpp's tile kernel otherwise.
+enum class AttentionKernel { Tile, Wmma };
+struct AttentionPlan {
+  AttentionKernel kernel = AttentionKernel::Tile;
+  WmmaConfig wmma;
+};
+AttentionPlan planAttention(const TileAttentionArgs &args);
+// The call's autotune request, and the plan of an autotune config.
+hipdnn_ep::TokenMajorGqaRequest autotuneRequest(const TileAttentionArgs &args);
+AttentionPlan planOf(const hipdnn_ep::TokenMajorGqaConfig &config);
 
 // The scratch launchTileAttention wants for the call (it runs with less, down
 // to two parallel blocks), or 0 when it does not take the call.
