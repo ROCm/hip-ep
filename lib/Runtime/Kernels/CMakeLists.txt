@@ -126,6 +126,7 @@ set(_kernel_sources
 set(_ggml_kernel_sources
     hip/kquant/kquant_get_rows_kernel.hip
     hip/ggml_gemv/ggml_gemv_kernel.hip
+    hip/hyper_connection/hyper_connection_q8_1_kernel.hip
     hip/kquant/kquant_matmul_kernel.hip
     hip/kquant/kquant_mmq_iquant.hip
     hip/kquant/kquant_mmq_k_quant.hip

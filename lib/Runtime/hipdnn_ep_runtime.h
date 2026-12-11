@@ -1780,6 +1780,22 @@ int wrap_hyper_connection_post_mix_norm(
     int64_t feature_gate, int64_t gate_activation, int64_t element_size_bytes,
     float epsilon, void *a_quant, void *a_scale);
 
+// hip.hyper_connection_pre_mix and hip.hyper_connection_post_mix_norm (F32)
+// with a Q8_1 copy of `output` / `normed` in `quantized`, quantized per row
+// of `hidden` / `branches * hidden` values (hip_custom_kernels.h,
+// hip_hyper_connection_pre_mix_q8_1, hip_hyper_connection_post_mix_norm_q8_1).
+int wrap_hyper_connection_pre_mix_q8_1(
+    RuntimeState *state, const float *streams, const float *pre_mix,
+    float *output, void *quantized, int64_t stream_num_elements,
+    int64_t branches, int64_t hidden, int64_t feature_gate,
+    int64_t gate_sigmoid, float reduction_scale);
+int wrap_hyper_connection_post_mix_norm_q8_1(
+    RuntimeState *state, const float *streams, const float *block_output,
+    const float *gate, const float *stream_mix, const float *norm_scale,
+    float *residual, float *normed, void *quantized,
+    int64_t stream_num_elements, int64_t branches, int64_t hidden,
+    int64_t feature_gate, int64_t gate_activation, float epsilon);
+
 // SkipSimplifiedLayerNormalization operation wrapper (Full MS spec)
 // Computes: input_skip_bias_sum = input + skip [+ bias]
 //           output = RMSNorm(input_skip_bias_sum) * gamma

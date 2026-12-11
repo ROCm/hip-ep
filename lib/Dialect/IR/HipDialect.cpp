@@ -1585,12 +1585,31 @@ void SkipRmsNormOp::getEffects(
 template <typename OpT>
 static LogicalResult verifyQuantOutputs(OpT op, Value source) {
   size_t numQuant = op.getQuantOutputs().size();
-  if (numQuant != 0 && numQuant != 2)
-    return op.emitOpError(
-               "expected 0 or 2 quant_outputs (a_quant, a_scale), got ")
+  if (numQuant > 2)
+    return op.emitOpError("expected 0, 1 (Q8_1 blocks) or 2 quant_outputs "
+                          "(a_quant, a_scale), got ")
            << numQuant;
   if (numQuant == 0)
     return success();
+  if (numQuant == 1) {
+    // Q8_1 blocks of 32 values (hip/kquant_abi.h) of an F32 output.
+    auto src = dyn_cast<ShapedType>(source.getType());
+    auto blocks = dyn_cast<ShapedType>(op.getQuantOutputs()[0].getType());
+    if (op.getQuantBlockSize() != 32 || !src || !src.hasRank() ||
+        src.getRank() < 1 || !src.getElementType().isF32() || !blocks ||
+        !blocks.hasRank() || !blocks.getElementType().isUnsignedInteger(8))
+      return op.emitOpError("a Q8_1 quant_output must be ui8 blocks of an "
+                            "f32 output, quant_block_size 32");
+    const int64_t width = src.getShape().back();
+    if (!ShapedType::isDynamic(width) && width % 32 != 0)
+      return op.emitOpError("Q8_1 quantized width ")
+             << width << " is not a multiple of 32";
+    if (src.hasStaticShape() && blocks.hasStaticShape() &&
+        blocks.getNumElements() != src.getNumElements() / 32 * 36)
+      return op.emitOpError("a Q8_1 quant_output must hold 36 bytes per 32 "
+                            "values of the output it quantizes");
+    return success();
+  }
   int64_t block = op.getQuantBlockSize();
   if (block != 32)
     return op.emitOpError("quant_outputs require quant_block_size 32, got ")

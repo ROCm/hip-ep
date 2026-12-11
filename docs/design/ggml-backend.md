@@ -105,7 +105,9 @@ left-padded views) and a selector over the top candidates (rows of packed
 selector embeddings, a batched product). It takes Qwen3.8-Flash's
 hyper-connections and sparse attention too: `DSV4_HC_PRE` and `DSV4_HC_POST`
 (the streams mixed into a block's input and its output back into them, as
-`hip.hyper_connection_pre_mix` and `hip.hyper_connection_post_mix`),
+`hip.hyper_connection_pre_mix` and `hip.hyper_connection_post_mix`; a post mix
+and the next mix's normalization as one `hip.hyper_connection_post_mix_norm`,
+and a mixed value a packed projection reads written in Q8_1 as well),
 `LIGHTNING_INDEXER` (the indexer's scores: two products around a ReLU, plus the
 mask; one stream's as `hip.lightning_indexer`, one kernel) and `TOP_K_MASK` (a
 mask that keeps the picked blocks' cells, `hip.top_k_mask`), with `TOP_K` of

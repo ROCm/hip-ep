@@ -88,3 +88,42 @@ func.func @post_mix_stream(%ctx: !hip.context) {
       {branches = 4 : i64, flattened = 0 : i64, gate_layout = "feature", hidden = 8 : i64}
   return
 }
+
+// One quantized output: the F32 value's Q8_1 blocks, by the ggml path's
+// wrappers.
+// CHECK-LABEL: llvm.func @pre_mix_q8_1(
+// CHECK: llvm.call @wrap_hyper_connection_pre_mix_q8_1({{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64, f32) -> i32
+func.func @pre_mix_q8_1(%ctx: !hip.context, %x: memref<1x1x4x2560xf32, 1>,
+                        %g: memref<1x1x4x2560xf32, 1>,
+                        %y: memref<1x1x2560xf32, 1>,
+                        %q: memref<1x1x1x2880xui8, 1>) {
+  hip.hyper_connection_pre_mix(%ctx)
+      ins(%x, %g : memref<1x1x4x2560xf32, 1>, memref<1x1x4x2560xf32, 1>)
+      outs(%y : memref<1x1x2560xf32, 1>)
+      quant_outs(%q : memref<1x1x1x2880xui8, 1>)
+      {branches = 4 : i64, flattened = 0 : i64, gate_layout = "feature",
+       hidden = 2560 : i64, reduction_scale = 2.500000e-01 : f32,
+       gate_sigmoid = 1 : i64, quant_block_size = 32 : i64}
+  return
+}
+
+// CHECK-LABEL: llvm.func @post_mix_norm_q8_1(
+// CHECK: llvm.call @wrap_hyper_connection_post_mix_norm_q8_1({{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64, f32) -> i32
+func.func @post_mix_norm_q8_1(%ctx: !hip.context) {
+  %x = memref.alloc() : memref<1x1x4x2560xf32, 1>
+  %b = memref.alloc() : memref<1x1x2560xf32, 1>
+  %g = memref.alloc() : memref<1x1x4xf32, 1>
+  %w = memref.alloc() : memref<10240xf32, 1>
+  %r = memref.alloc() : memref<1x1x4x2560xf32, 1>
+  %n = memref.alloc() : memref<1x1x4x2560xf32, 1>
+  %q = memref.alloc() : memref<1x1x1x11520xui8, 1>
+  hip.hyper_connection_post_mix_norm(%ctx)
+      ins(%x, %b, %g, %w : memref<1x1x4x2560xf32, 1>, memref<1x1x2560xf32, 1>,
+          memref<1x1x4xf32, 1>, memref<10240xf32, 1>)
+      outs(%r, %n : memref<1x1x4x2560xf32, 1>, memref<1x1x4x2560xf32, 1>)
+      quant_outs(%q : memref<1x1x1x11520xui8, 1>)
+      {branches = 4 : i64, epsilon = 1.0e-06 : f32, flattened = 0 : i64,
+       gate_activation = 1 : i64, gate_layout = "branch", hidden = 2560 : i64,
+       quant_block_size = 32 : i64}
+  return
+}

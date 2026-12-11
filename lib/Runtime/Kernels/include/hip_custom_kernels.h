@@ -2605,6 +2605,22 @@ HIP_KERNEL_API int hip_hyper_connection_post_mix_norm_quant(
     void* a_quant,
     void* a_scale);
 
+/* The F32 pre-mix and post-mix-norm (llama.cpp's ggml path) that also write
+ * `output` / `normed` as Q8_1 blocks into `quantized`, as hip_quantize_q8_1
+ * writes them with K a multiple of 32 dividing the row (hidden % 32 == 0):
+ * `sum_integer` holds one row's integer sums (hip/kquant_abi.h). */
+HIP_KERNEL_API int hip_hyper_connection_pre_mix_q8_1(
+    void *stream, const float *streams, const float *pre_mix, float *output,
+    void *quantized, int64_t rows, int64_t branches, int64_t hidden,
+    int feature_gate, int gate_sigmoid, float reduction_scale,
+    int sum_integer);
+HIP_KERNEL_API int hip_hyper_connection_post_mix_norm_q8_1(
+    void *stream, const float *streams, const float *block_output,
+    const float *gate, const float *stream_mix, const float *scale,
+    float *residual, float *normed, void *quantized, int64_t rows,
+    int64_t branches, int64_t hidden, int feature_gate, int gate_activation,
+    float epsilon, int sum_integer);
+
 /* =========================================================================
  * Skip RMS Normalization (com.microsoft SkipSimplifiedLayerNormalization)
  * =========================================================================

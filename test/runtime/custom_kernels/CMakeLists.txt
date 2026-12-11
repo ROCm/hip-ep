@@ -19,6 +19,7 @@ foreach(arch IN ITEMS gfx1151 gfx11-generic)
       kquant_get_rows_test.hip
       gemv_f32_test.hip
       ggml_dense_test.hip
+      hyper_connection_q8_1_test.hip
       kquant_matmul_test.hip
       kquant_mul_mat_id_test.hip
       kquant_small_block_test.hip

@@ -872,6 +872,34 @@ struct HyperConnectionPreMixOpLowering
     Value scale = LLVM::ConstantOp::create(rewriter, loc, f32Type,
                                            op.getReductionScaleAttr());
 
+    ValueRange quant = adaptor.getQuantOutputs();
+    // One quantized output: its Q8_1 blocks (llama.cpp's ggml path).
+    if (quant.size() == 1) {
+      SmallVector<Type> q8ParamTypes = {ptrType, ptrType, ptrType, ptrType,
+                                        ptrType, i64Type, i64Type, i64Type,
+                                        i64Type, i64Type, f32Type};
+      FailureOr<LLVM::LLVMFuncOp> q8Func = LLVM::lookupOrCreateFn(
+          rewriter, module, kWrapHyperConnectionPreMixQ8_1, q8ParamTypes,
+          rewriter.getI32Type());
+      if (failed(q8Func))
+        return failure();
+      SmallVector<Value> q8Args = {
+          adaptor.getCtx(),
+          extractContiguousMemRefPtr(adaptor.getStreams(), rewriter, loc),
+          extractContiguousMemRefPtr(adaptor.getPreMix(), rewriter, loc),
+          extractContiguousMemRefPtr(adaptor.getOutput(), rewriter, loc),
+          extractContiguousMemRefPtr(quant[0], rewriter, loc),
+          computeNumElements(streamsType, adaptor.getStreams(), rewriter, loc),
+          i64Const(op.getBranches()),
+          i64Const(op.getHidden()),
+          featureGate,
+          gateSigmoid,
+          scale};
+      LLVM::CallOp::create(rewriter, loc, *q8Func, q8Args);
+      rewriter.eraseOp(op);
+      return success();
+    }
+
     SmallVector<Type> paramTypes = {ptrType, ptrType, ptrType, ptrType, i64Type,
                                     i64Type, i64Type, i64Type, i64Type, i64Type,
                                     f32Type, ptrType, ptrType};
@@ -880,7 +908,6 @@ struct HyperConnectionPreMixOpLowering
                                paramTypes, rewriter.getI32Type());
     if (failed(funcOp))
       return failure();
-    ValueRange quant = adaptor.getQuantOutputs();
     SmallVector<Value> args = {
         adaptor.getCtx(),
         extractContiguousMemRefPtr(adaptor.getStreams(), rewriter, loc),
@@ -966,6 +993,40 @@ struct HyperConnectionPostMixNormOpLowering
       return LLVM::ConstantOp::create(rewriter, loc, i64Type,
                                       rewriter.getI64IntegerAttr(v));
     };
+    ValueRange quant = adaptor.getQuantOutputs();
+    Value epsilon =
+        LLVM::ConstantOp::create(rewriter, loc, f32Type, op.getEpsilonAttr());
+    // One quantized output: its Q8_1 blocks (llama.cpp's ggml path).
+    if (quant.size() == 1) {
+      SmallVector<Type> q8ParamTypes = {ptrType, ptrType, ptrType, ptrType,
+                                        ptrType, ptrType, ptrType, ptrType,
+                                        ptrType, i64Type, i64Type, i64Type,
+                                        i64Type, i64Type, f32Type};
+      FailureOr<LLVM::LLVMFuncOp> q8Func = LLVM::lookupOrCreateFn(
+          rewriter, module, kWrapHyperConnectionPostMixNormQ8_1, q8ParamTypes,
+          rewriter.getI32Type());
+      if (failed(q8Func))
+        return failure();
+      SmallVector<Value> q8Args = {
+          adaptor.getCtx(),
+          extractContiguousMemRefPtr(adaptor.getStreams(), rewriter, loc),
+          extractContiguousMemRefPtr(adaptor.getBlockOutput(), rewriter, loc),
+          extractContiguousMemRefPtr(adaptor.getGate(), rewriter, loc),
+          getNullableMemRefPtr(adaptor.getStreamMix(), rewriter, loc),
+          extractContiguousMemRefPtr(adaptor.getNormScale(), rewriter, loc),
+          extractContiguousMemRefPtr(outputs[0], rewriter, loc),
+          extractContiguousMemRefPtr(outputs[1], rewriter, loc),
+          extractContiguousMemRefPtr(quant[0], rewriter, loc),
+          computeNumElements(streamsType, adaptor.getStreams(), rewriter, loc),
+          i64Const(op.getBranches()),
+          i64Const(op.getHidden()),
+          i64Const(op.getGateLayout() == "feature" ? 1 : 0),
+          i64Const(op.getGateActivation()),
+          epsilon};
+      LLVM::CallOp::create(rewriter, loc, *q8Func, q8Args);
+      rewriter.eraseOp(op);
+      return success();
+    }
     SmallVector<Type> paramTypes = {ptrType, ptrType, ptrType, ptrType, ptrType,
                                     ptrType, ptrType, ptrType, i64Type, i64Type,
                                     i64Type, i64Type, i64Type, i64Type, f32Type,
@@ -975,9 +1036,6 @@ struct HyperConnectionPostMixNormOpLowering
         rewriter.getI32Type());
     if (failed(funcOp))
       return failure();
-    ValueRange quant = adaptor.getQuantOutputs();
-    Value epsilon =
-        LLVM::ConstantOp::create(rewriter, loc, f32Type, op.getEpsilonAttr());
     SmallVector<Value> args = {
         adaptor.getCtx(),
         extractContiguousMemRefPtr(adaptor.getStreams(), rewriter, loc),
