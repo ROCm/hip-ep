@@ -93,6 +93,10 @@ if(TARGET HipFusionTransformPdll)
   add_dependencies(HipDialectTransforms HipFusionTransformPdll)
 endif()
 
+target_include_directories(HipDialectTransforms PRIVATE
+  ${CMAKE_SOURCE_DIR}/lib/Runtime
+)
+
 target_link_libraries(HipDialectTransforms PUBLIC
   HipDialectIR
   HipConstantsIO
