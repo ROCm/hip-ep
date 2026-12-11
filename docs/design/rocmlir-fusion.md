@@ -29,6 +29,20 @@ hip-rocmlir-fusion-report        (only with a report file)
 The passes change only `main_graph`. `hip-decompose-conv-transpose` runs
 before the fusion, because rocMLIR has no transposed-convolution anchor.
 
+A `hip.max` inside a kernel lowers to a maximum that returns a NaN operand,
+where the HIP elementwise kernel of `hip.max(x, +0)` gives +0 for a NaN `x`.
+A rewrite that stands for the HIP kernel's result must therefore run after
+the fusion, on the ops that are still HIP ops. `hip-fold-norm-epilogue` folds
+a Relu into `hip.group_norm` that way: it runs with `relu=false` before the
+fusion and with `relu` first in the tail.
+
+A `hip.leaky_relu` inside a kernel multiplies by the slope rounded to the
+element type, where its HIP kernel multiplies by the f32 slope and rounds the
+product once. In fp16 and bf16 the two can differ in the last place, and a
+slope below the type's range is 0 inside a kernel. `hip-fold-norm-epilogue`
+folds a LeakyRelu over a norm before the fusion, so that LeakyRelu has the
+HIP kernel's result on both paths.
+
 The fusion has two steps. The first step groups the pointwise ops into
 `hip.rocmlir_elementwise` modules without any anchor. The second step plans
 the kernel of every anchor on these modules, and then outlines the kernels.

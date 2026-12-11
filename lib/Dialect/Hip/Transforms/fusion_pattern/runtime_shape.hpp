@@ -15,6 +15,11 @@
 // MatMulNBitsOp::reifyResultShapes. A matmul batch axis broadcasts, so it
 // comes from an operand only when the other one lacks the axis or is
 // statically 1 there.
+//
+// A destination sized as an extent plus or minus constants (a pad, a
+// convolution window) is that extent with a constant offset, so a pad of 1
+// on each side followed by a 3-wide stride-1 window traces back to the
+// input's extent. Other arithmetic is opaque.
 //===----------------------------------------------------------------------===//
 #pragma once
 
