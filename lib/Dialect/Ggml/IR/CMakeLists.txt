@@ -19,6 +19,7 @@ add_library(GgmlDialectIR STATIC
   ops/Rope.cpp
   ops/SetRows.cpp
   ops/SoftMax.cpp
+  ops/SparseAttention.cpp
   ops/SumRows.cpp
   ops/TopK.cpp
   ops/View.cpp)
