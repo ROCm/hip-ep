@@ -292,6 +292,8 @@ DEFINE_DPS_METHODS(KQuantMulMatIdWeightedSumQ8_1Op, getOutputMutable)
 DEFINE_DPS_METHODS(GatedDeltaNetGgmlOp, getOutputMutable)
 DEFINE_DPS_METHODS(GatedDeltaNetGgmlCacheOp, getOutputsMutable)
 DEFINE_DPS_METHODS(SsmScanOp, getOutputsMutable)
+DEFINE_DPS_METHODS(SetRowsOp, getOutputMutable)
+DEFINE_DPS_METHODS(HeadNormRopeOp, getOutputMutable)
 DEFINE_DPS_METHODS(MoeRouteOp, getOutputsMutable)
 DEFINE_DPS_METHODS(GatedDeltaNetGgmlPackedOp, getOutputsMutable)
 DEFINE_DPS_METHODS(TokenMajorGqaOp, getOutputMutable)
@@ -1205,6 +1207,95 @@ LogicalResult SsmScanOp::verify() {
       return emitOpError("requires an F32 dt bias of one value a head");
   }
   return success();
+}
+
+/// The head knobs of hip.set_rows and hip.head_norm_rope against rows of
+/// `width`: both angles or neither, `rope_heads` heads of an even rotation
+/// within them, and a norm of an F32 head (the rotated one, when rotated).
+static LogicalResult verifyHeadTransform(Operation *op, int64_t width,
+                                         Value cos, Value sin, Value norm,
+                                         int64_t ropeHeads, int64_t rotary) {
+  if (static_cast<bool>(cos) != static_cast<bool>(sin))
+    return op->emitOpError("requires both of cos and sin, or neither");
+  int64_t headWidth = width;
+  if (cos) {
+    if (ropeHeads <= 0 || width % ropeHeads != 0 || rotary <= 0 ||
+        rotary % 2 != 0 || rotary > width / ropeHeads)
+      return op->emitOpError("requires rope_heads dividing the width and an "
+                             "even rotary_dim within a head");
+    headWidth = width / ropeHeads;
+    for (Value angles : {cos, sin}) {
+      auto type = cast<ShapedType>(angles.getType());
+      if (!type.getElementType().isF32() || type.getRank() < 2 ||
+          type.isDynamicDim(type.getRank() - 1) ||
+          type.getShape().back() != rotary / 2)
+        return op->emitOpError(
+            "requires F32 cos and sin [.., T, rotary_dim / 2]");
+    }
+  }
+  if (!norm)
+    return success();
+  auto normType = cast<ShapedType>(norm.getType());
+  if (!normType.getElementType().isF32() || !normType.hasStaticShape() ||
+      normType.getNumElements() <= 0 ||
+      width % normType.getNumElements() != 0 ||
+      (cos && normType.getNumElements() != headWidth))
+    return op->emitOpError("requires an F32 norm of a head's width, the "
+                           "rotated head's when rotated");
+  return success();
+}
+
+LogicalResult SetRowsOp::verify() {
+  if (failed(verifyDpsMode(*this)))
+    return failure();
+  if (!hasIdentityMemRefLayout(getOutput()))
+    return emitOpError("requires an identity-layout output memref");
+  auto rowsType = cast<ShapedType>(getRows().getType());
+  auto indicesType = cast<ShapedType>(getIndices().getType());
+  auto destinationType = cast<ShapedType>(getDestination().getType());
+  auto outputType = cast<ShapedType>(getOutput().getType());
+  const Type stateType = outputType.getElementType();
+  if (!rowsType.getElementType().isF32() || rowsType.getRank() != 2 ||
+      outputType.getRank() != 2 || destinationType.getRank() != 2 ||
+      !(stateType.isF16() || stateType.isF32()) ||
+      destinationType.getElementType() != stateType ||
+      failed(mlir::verifyCompatibleShape(destinationType.getShape(),
+                                         outputType.getShape())))
+    return emitOpError("requires F32 rows [T, W] written into an f16 or f32 "
+                       "state [C, W] of the destination's type");
+  if (rowsType.isDynamicDim(1) || outputType.isDynamicDim(1) ||
+      rowsType.getDimSize(1) != outputType.getDimSize(1))
+    return emitOpError("requires the rows' static width to be the state's");
+  if (!(indicesType.getElementType().isInteger(32) ||
+        indicesType.getElementType().isInteger(64)) ||
+      indicesType.getRank() < 1 || indicesType.getRank() > 2 ||
+      (indicesType.getRank() == 2 && indicesType.getDimSize(1) != 1) ||
+      failed(mlir::verifyCompatibleShape(
+          ArrayRef<int64_t>{indicesType.getDimSize(0)},
+          ArrayRef<int64_t>{rowsType.getDimSize(0)})))
+    return emitOpError("requires i32 or i64 indices [T] or [T, 1], one a row");
+  return verifyHeadTransform(*this, rowsType.getDimSize(1), getCos(), getSin(),
+                             getNorm(), getRopeHeads(), getRotaryDim());
+}
+
+LogicalResult HeadNormRopeOp::verify() {
+  if (failed(verifyDpsMode(*this)))
+    return failure();
+  if (!hasIdentityMemRefLayout(getOutput()))
+    return emitOpError("requires an identity-layout output memref");
+  auto rowsType = cast<ShapedType>(getRows().getType());
+  auto outputType = cast<ShapedType>(getOutput().getType());
+  if (!rowsType.getElementType().isF32() ||
+      !outputType.getElementType().isF32() || rowsType.getRank() != 2 ||
+      rowsType.isDynamicDim(1) ||
+      failed(mlir::verifyCompatibleShape(rowsType.getShape(),
+                                         outputType.getShape())))
+    return emitOpError("requires F32 rows [T, W] of a static width, and "
+                       "output rows alike");
+  if (!getCos() && !getNorm())
+    return emitOpError("requires a norm or a rotation");
+  return verifyHeadTransform(*this, rowsType.getDimSize(1), getCos(), getSin(),
+                             getNorm(), getRopeHeads(), getRotaryDim());
 }
 
 LogicalResult StridedGatherOp::verify() {

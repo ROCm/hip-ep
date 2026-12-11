@@ -3,7 +3,7 @@
 # ** Licensed under the MIT License.
 ##
 
-# The fp32 GEMV, packed-weight (products and rows), Q8_1, routing, token-major GQA, gated delta rule and selective scan kernels of custom_kernels_<arch>
+# The fp32 GEMV, packed-weight (products and rows), Q8_1, routing, state-row, token-major GQA, gated delta rule and selective scan kernels of custom_kernels_<arch>
 # against host references, on a gfx1151 GPU (exit 77: no such GPU, skipped).
 # Each slice a gfx1151 loads is tested: its own and the gfx11-generic one
 # release builds ship.
@@ -28,6 +28,7 @@ foreach(arch IN ITEMS gfx1151 gfx11-generic)
       moe_route_test.hip
       quantize_q8_1_row_scaled_test.hip
       quantize_q8_1_prologue_test.hip
+      set_rows_test.hip
       skip_rms_norm_q8_1_test.hip
       ssm_scan_test.hip
       strided_gather_test.hip

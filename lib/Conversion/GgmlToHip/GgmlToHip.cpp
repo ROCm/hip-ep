@@ -546,6 +546,7 @@ struct ConvertGgmlToHipPass
 
     RewritePatternSet hipFusionPatterns(&context);
     populateHipAddRmsNormQ8FusionPatterns(hipFusionPatterns);
+    populateHipHeadRowsFusionPatterns(hipFusionPatterns);
     populateHipKQuantSwiGluFusionPatterns(hipFusionPatterns);
     populateHipKQuantMoeFusionPatterns(hipFusionPatterns);
     populateHipQuantizePrologueFusionPatterns(hipFusionPatterns);

@@ -677,6 +677,11 @@ void populateGgmlMoeRoutingFusionPatterns(RewritePatternSet &patterns);
 void populateGgmlRmsNormScaleFusionPatterns(RewritePatternSet &patterns);
 void populateGgmlRmsNormConversionPatterns(RewritePatternSet &patterns);
 void populateHipAddRmsNormQ8FusionPatterns(RewritePatternSet &patterns);
+/// Attention heads made ready in one pass: a rotation and the RMS norm of
+/// its heads before it as hip.head_norm_rope, rows a hip.set_rows alone
+/// writes made ready by the write, a query's constant scale folded into the
+/// attention's.
+void populateHipHeadRowsFusionPatterns(RewritePatternSet &patterns);
 /// Up to four hip.kquant_matmul_q8_1 of one activation, format and K as one
 /// hip.kquant_matmul_q8_1_parts.
 void populateHipProjectionMergingPatterns(RewritePatternSet &patterns);

@@ -298,6 +298,8 @@ routing in `qmoe_kernel.hip`):
 | `hip.kquant_mul_mat_id_weighted_sum_q8_1` | the experts' down projections and biases summed by the routes' weights, plus a shared expert's output - or its down projection (Q8_0), made here |
 | `hip.ggml_dense_matmul` | F32 rows by one dense f32, f16 or bf16 matrix: a decode step's few rows read it as stored (`hip_ggml_gemv`), a prompt's by a matrix of at most 8 outputs in one kernel that reads the rows in order (`hip_ggml_narrow_matmul`), wider ones by hipBLASLt, the weight widened first |
 | `hip.token_major_gqa` | grouped-query attention over a token-major F16 KV cache under an additive mask, with attention sinks, its values the cache's or the keys' first columns (llama.cpp's tile kernel) |
+| `hip.set_rows` | rows written into a cache or state at row indices, rounded to its type as they are written, and rotated first when a RoPE's only reader is the write (a key cache's update) |
+| `hip.head_norm_rope` | each attention head of a row RMS-normalized, rotated as `hip.rope` rotates it and scaled, in one pass (a query's preparation for attention) |
 | `hip.ssm_scan` | a Mamba-2 layer's selective state-space scan (GGML's SSM_SCAN, one decay a head): the outputs, then each sequence's final state |
 
 The packed-weight kernels read the K-quants Q4_K, Q5_K and Q6_K with products
