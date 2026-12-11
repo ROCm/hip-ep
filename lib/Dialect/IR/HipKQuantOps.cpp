@@ -364,8 +364,9 @@ LogicalResult QuantizeQ8_1RowScaledOp::verify() {
 }
 
 LogicalResult SkipRmsNormQ8_1Op::verify() {
-  if (getOutputs().size() != 2)
-    return emitOpError("requires two outputs: the sum and its Q8_1 form");
+  if (getOutputs().size() != 2 && getOutputs().size() != 3)
+    return emitOpError("requires two or three outputs: the sum, its Q8_1 "
+                       "form and optionally its normalized value");
   if (failed(verifyDpsMode(*this)))
     return failure();
 
@@ -395,11 +396,25 @@ LogicalResult SkipRmsNormQ8_1Op::verify() {
     return emitOpError("requires the input's innermost dimension to be K");
   if (gammaType.getRank() != 1 || gammaType.getDimSize(0) != k)
     return emitOpError("requires a rank-1 gamma of K values");
+  if (Value skipGamma = getSkipGamma()) {
+    auto skipGammaType = cast<ShapedType>(skipGamma.getType());
+    if (skipGammaType != gammaType)
+      return emitOpError("requires a skip gamma shaped as gamma");
+  }
   const llvm::APFloat &epsilon = getEpsilonAttr().getValue();
   if (!epsilon.isFinite() || epsilon.isNegative())
     return emitOpError("requires epsilon to be finite and non-negative");
   if (!hasIdentityMemRefLayout(sum) || !hasIdentityMemRefLayout(quantized))
     return emitOpError("requires identity-layout output memrefs");
+  if (getOutputs().size() == 3) {
+    Value normalized = getOutputs()[2];
+    auto normalizedType = cast<ShapedType>(normalized.getType());
+    if (!normalizedType.getElementType().isF32() ||
+        normalizedType.getShape() != inputType.getShape() ||
+        !hasIdentityMemRefLayout(normalized))
+      return emitOpError("requires an f32 identity-layout normalized output "
+                         "of the input's shape");
+  }
   if (failed(verifyQ8Activation(*this, quantizedType, k)) ||
       failed(verifyRowPrefix(*this, inputType, quantizedType)))
     return failure();

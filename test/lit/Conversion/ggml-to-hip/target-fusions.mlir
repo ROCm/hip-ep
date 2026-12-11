@@ -3,6 +3,7 @@
 
 // RUN: split-file %s %t
 // RUN: hip-mlir-opt %t/add-rms-q8.mlir --convert-ggml-to-hip | FileCheck %s --check-prefix=ADD-RMS
+// RUN: hip-mlir-opt %t/post-norm-add-rms-q8.mlir --convert-ggml-to-hip | FileCheck %s --check-prefix=POST-NORM
 // RUN: hip-mlir-opt %t/packed-swiglu.mlir --convert-ggml-to-hip | FileCheck %s --check-prefix=PACKED-SWIGLU
 // RUN: hip-mlir-opt %t/packed-swiglu-q8.mlir --convert-ggml-to-hip | FileCheck %s --check-prefix=SWIGLU-Q8
 // RUN: hip-mlir-opt %t/packed-swiglu-mixed.mlir --convert-ggml-to-hip | FileCheck %s --check-prefix=SWIGLU-MIXED
@@ -34,6 +35,45 @@ func.func @add_rms_q8(
     -> (tensor<1x1x4x512xf32>, tensor<1x1x4x576xui8>) {
   %residual = hip.add(%ctx)
     ins(%lhs, %rhs : tensor<1x1x4x512xf32>, tensor<1x1x4x512xf32>)
+    outs(%residual_init : tensor<1x1x4x512xf32>)
+      -> tensor<1x1x4x512xf32>
+  %normalized = hip.rms_norm(%ctx)
+    ins(%residual, %scale : tensor<1x1x4x512xf32>, tensor<512xf32>)
+    outs(%normalized_init : tensor<1x1x4x512xf32>)
+    {axis = -1 : i64, epsilon = 0.00001 : f32, stash_type = 1 : i64}
+      : tensor<1x1x4x512xf32>
+  %q8 = hip.quantize_q8_1(%ctx)
+    ins(%normalized : tensor<1x1x4x512xf32>)
+    outs(%q8_init : tensor<1x1x4x576xui8>)
+    {K = 512 : i64} : tensor<1x1x4x576xui8>
+  return %residual, %q8 : tensor<1x1x4x512xf32>, tensor<1x1x4x576xui8>
+}
+
+// A block's output RMS-normalized by its own weight (a sandwich norm's
+// post-norm) before the residual add: the fused add-norm-quantize
+// normalizes it.
+// POST-NORM-LABEL: func.func @post_norm_add_rms_q8(
+// POST-NORM: hip.skip_rms_norm_q8_1(%{{.*}}) ins(%{{.*}}, %{{.*}}, %{{.*}} : tensor<1x1x4x512xf32>, tensor<1x1x4x512xf32>, tensor<512xf32>) skip_norm(%{{.*}} : tensor<512xf32>)
+// POST-NORM-SAME: skip_epsilon = 9.99999997E-7 : f32
+// POST-NORM-NOT: hip.rms_norm
+// POST-NORM-NOT: hip.add
+
+//--- post-norm-add-rms-q8.mlir
+func.func @post_norm_add_rms_q8(
+    %ctx: !hip.context, %block: tensor<1x1x4x512xf32>,
+    %stream: tensor<1x1x4x512xf32>, %post: tensor<512xf32>,
+    %scale: tensor<512xf32>, %post_init: tensor<1x1x4x512xf32>,
+    %residual_init: tensor<1x1x4x512xf32>,
+    %normalized_init: tensor<1x1x4x512xf32>,
+    %q8_init: tensor<1x1x4x576xui8>)
+    -> (tensor<1x1x4x512xf32>, tensor<1x1x4x576xui8>) {
+  %posted = hip.rms_norm(%ctx)
+    ins(%block, %post : tensor<1x1x4x512xf32>, tensor<512xf32>)
+    outs(%post_init : tensor<1x1x4x512xf32>)
+    {axis = -1 : i64, epsilon = 0.000001 : f32, stash_type = 1 : i64}
+      : tensor<1x1x4x512xf32>
+  %residual = hip.add(%ctx)
+    ins(%posted, %stream : tensor<1x1x4x512xf32>, tensor<1x1x4x512xf32>)
     outs(%residual_init : tensor<1x1x4x512xf32>)
       -> tensor<1x1x4x512xf32>
   %normalized = hip.rms_norm(%ctx)

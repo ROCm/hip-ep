@@ -195,6 +195,13 @@ struct SkipRmsNormQ8_1OpLowering
     scalars.push_back(createI64(rewriter, loc, op.getK()));
     scalars.push_back(LLVM::ConstantOp::create(
         rewriter, loc, rewriter.getF32Type(), op.getEpsilonAttr()));
+    const bool normalized = op.getOutputs().size() == 3;
+    scalars.push_back(optionalPointer(
+        normalized ? op.getOutputs()[2] : Value(),
+        normalized ? adaptor.getOutputs()[2] : Value(), rewriter, loc));
+    scalars.push_back(optionalPointer(op.getSkipGamma(), adaptor.getSkipGamma(),
+                                      rewriter, loc));
+    scalars.push_back(f32Constant(op.getSkipEpsilonAttr(), rewriter, loc));
     return callWrapper(op, kWrapSkipRmsNormQ8_1, adaptor.getCtx(),
                        {adaptor.getInput(), adaptor.getSkip(),
                         adaptor.getGamma(), adaptor.getOutputs()[0],
