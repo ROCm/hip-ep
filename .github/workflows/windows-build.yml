@@ -53,13 +53,40 @@ jobs:
       llvm_cache_key: ${{ needs.prebuild.outputs.llvm_cache_key }}
       ort_cache_key: ${{ needs.prebuild.outputs.ort_cache_key }}
 
+  # A push of a commit that the merge queue already tested skips the GPU
+  # suites: the queue fast-forwards main to the exact commit its merge_group
+  # run tested, and that run's artifacts serve as the main baselines (see
+  # main_baselines in windows-gpu-test.yml). Commits pushed to main without
+  # the queue still run them.
+  queue_tested:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+    outputs:
+      tested: ${{ steps.check.outputs.tested }}
+    steps:
+      - name: Check for a merge-queue run of this commit
+        id: check
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -uo pipefail
+          n=$(gh api "repos/${{ github.repository }}/actions/workflows/windows-build.yml/runs?event=merge_group&head_sha=${{ github.sha }}" \
+                --jq '[.workflow_runs[] | select(.conclusion != "cancelled")] | length') || n=0
+          if [ "${n:-0}" -gt 0 ]; then tested=true; else tested=false; fi
+          echo "Merge-queue runs of ${{ github.sha }}: ${n:-0} -> tested=$tested"
+          echo "tested=$tested" >> "$GITHUB_OUTPUT"
+
   # The required check is the inner name gpu_test / test. Skipping this
   # caller leaves that name unreported. A documentation-only diff still
   # runs the callee, which records success without the GPU suites.
   gpu_test:
-    needs: [build_required, build_real]
+    needs: [build_required, build_real, queue_tested]
     if: >-
       !cancelled() &&
+      needs.queue_tested.outputs.tested != 'true' &&
       (needs.build_real.result == 'success' ||
        (needs.build_required.result == 'success' &&
         needs.build_required.outputs.run == 'false'))
@@ -74,7 +101,11 @@ jobs:
       actions: read
 
   kernel_ut:
-    needs: build_real
+    needs: [build_real, queue_tested]
+    if: >-
+      !cancelled() &&
+      needs.build_real.result == 'success' &&
+      needs.queue_tested.outputs.tested != 'true'
     uses: ./.github/workflows/windows-kernel-ut.yml
     permissions:
       contents: read
