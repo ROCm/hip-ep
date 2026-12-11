@@ -82,7 +82,7 @@ func.func @main_graph(%ctx: !hip.context, %q: tensor<1x4x16xf16>,
       tensor<1x4x16xf16>, tensor<1x4x16xf16>, tensor<1x4x16xf16>,
       tensor<48xf16>, tensor<1xi32>)
       outs(%empty : tensor<1x4x16xf16>)
-      {num_heads = 2 : i64, mask_filter_value = -3.40282347e+38 : f32,
+      {num_heads = 2 : i64, mask_filter_value = -1.000000e+04 : f32,
        scale = 5.000000e-01 : f32} : tensor<1x4x16xf16>
   return %r : tensor<1x4x16xf16>
 }
