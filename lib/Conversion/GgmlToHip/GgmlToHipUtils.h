@@ -485,7 +485,21 @@ public:
       if (a && b)
         products.push_back(
             {declaration.name.getValue(), a.getValue(), b.getValue()});
+      auto of = declaration.attributes.getAs<StringAttr>("min_of");
+      auto cap = declaration.attributes.getAs<IntegerAttr>("min_cap");
+      if (of && cap)
+        mins.push_back(
+            {declaration.name.getValue(), of.getValue(), cap.getInt()});
     }
+  }
+
+  /// The number `name` is the least of its symbol and, when `of` is that
+  /// symbol (the states a step keeps: one per token up to as many slots).
+  std::optional<int64_t> leastOf(StringRef name, StringRef of) const {
+    for (const Min &m : mins)
+      if (m.name == name && m.of == of)
+        return m.cap;
+    return std::nullopt;
   }
 
   /// Arithmetic that may multiply the module's declared products.
@@ -497,6 +511,45 @@ public:
   /// ranges, or nullopt when a symbol it names has none.
   std::optional<std::pair<int64_t, int64_t>>
   range(const Expr &expression) const {
+    std::optional<std::pair<int64_t, int64_t>> bounds = interval(expression);
+    // The least of a symbol and a number is at most the symbol: where it is
+    // subtracted, the symbol in its place bounds the expression from below
+    // (a view that begins the states' count before its source's end), and
+    // where it is added, from above.
+    for (const bool below : {true, false}) {
+      mlir::ggml::shape_expr::Arithmetic local = arithmetic;
+      local.clearFailure();
+      Expr replaced = expression;
+      bool any = false;
+      for (const Min &m : mins)
+        for (auto [name, coefficient] : expression.terms)
+          if (name == m.name && (coefficient < 0) == below) {
+            replaced = local.add(
+                replaced,
+                local.add(local.scale(mlir::ggml::shape_expr::symbol(m.name),
+                                      -coefficient),
+                          local.scale(mlir::ggml::shape_expr::symbol(m.of),
+                                      coefficient)));
+            any = true;
+          }
+      std::optional<std::pair<int64_t, int64_t>> other =
+          any && !local.hasFailure() ? interval(replaced) : std::nullopt;
+      if (!other)
+        continue;
+      if (!bounds)
+        bounds = std::make_pair(std::numeric_limits<int64_t>::min(),
+                                std::numeric_limits<int64_t>::max());
+      if (below)
+        bounds->first = std::max(bounds->first, other->first);
+      else
+        bounds->second = std::min(bounds->second, other->second);
+    }
+    return bounds;
+  }
+
+  /// `range` by each symbol's own bounds alone.
+  std::optional<std::pair<int64_t, int64_t>>
+  interval(const Expr &expression) const {
     int64_t least = expression.offset, most = expression.offset;
     for (auto [name, coefficient] : expression.terms) {
       std::optional<std::pair<int64_t, int64_t>> bounds = symbolRange(name);
@@ -566,6 +619,11 @@ private:
   struct Product {
     StringRef product, a, b;
   };
+  /// `name` is the least of symbol `of` and `cap`.
+  struct Min {
+    StringRef name, of;
+    int64_t cap;
+  };
 
   std::optional<std::pair<int64_t, int64_t>>
   symbolRange(StringRef name, unsigned depth = 0) const {
@@ -591,6 +649,16 @@ private:
     if (auto known = values.find(name); known != values.end())
       return known->second;
     Value value = readArgument(name);
+    // The least of a symbol and a number: no argument carries it, and it is
+    // looked for among the products' factors only after.
+    for (const Min &m : mins) {
+      if (value || m.name != name || depth > mins.size())
+        continue;
+      if (Value of = get(m.of, depth + 1))
+        value = arith::MinSIOp::create(
+            builder, loc, of,
+            arith::ConstantIndexOp::create(builder, loc, m.cap));
+    }
     for (const Product &p : products) {
       if (value || depth > products.size())
         break;
@@ -660,6 +728,7 @@ private:
   mlir::ggml::shape_expr::Arithmetic arithmetic;
   SmallVector<mlir::ggml::SymbolDeclaration> declarations;
   SmallVector<Product> products;
+  SmallVector<Min> mins;
   llvm::StringMap<Value> values;
 };
 

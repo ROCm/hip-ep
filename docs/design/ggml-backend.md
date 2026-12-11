@@ -228,9 +228,13 @@ for rollback writes those after each of its last min(tokens, slots) tokens - a
 gated delta rule's states, a convolution's windows - and a view's count of them
 that the capture saw equal to the step's tokens, fewer than the slots, is the
 tokens (as many as the slots, the views reaching their ends make it the slots).
-Steps of two tokens to one fewer than the slots are then one dynamic-shape
-code, and steps of as many or more - a whole speculative step, a prompt -
-another. A product of two unknowns a rule makes (a head's width times the
+That holds up to the slots only, so the count is then made a symbol of its own,
+the least of the tokens and the slots (`min` in `symbols.json`, `min_of` and
+`min_cap` in `ggml.symbols`): the views that have it carry it - a split is
+checked against it there -, and the code computes it where it needs it. Code
+compiled from a step of fewer tokens than slots is then for steps of any number
+of tokens, a prompt too; code compiled from a step of as many or more is for
+those only, so the host reserves the smaller step first. A product of two unknowns a rule makes (a head's width times the
 heads) is an unknown of its own until its factors are numbers. Inputs whose
 product is a number (a head's width times the heads) are that number. Each
 class of guesses left is a symbol, read where it enters and bounded where the
