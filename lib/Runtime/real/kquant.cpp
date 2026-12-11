@@ -150,6 +150,42 @@ int wrap_quantize_q8_1(RuntimeState *state, const float *activation,
   }());
 }
 
+int wrap_quantize_q8_1_row_scaled(RuntimeState *state, const float *activation,
+                                  void *quantizedActivation, float *scales,
+                                  int64_t rows, int64_t K, float amaxScale,
+                                  float logScale, float exponentMin,
+                                  float exponentMax, float expScale,
+                                  const float *multipliers) {
+  return flagFailure(state, [&]() -> int {
+    if (!state || !activation || !quantizedActivation || !scales) {
+      std::fprintf(stderr, "error: wrap_quantize_q8_1_row_scaled: null "
+                           "required argument\n");
+      return -1;
+    }
+    if (!hasPositiveRows(rows, 1) || K <= 0 ||
+        K % HIP_Q8_1_BLOCK_ELEMENTS != 0) {
+      std::fprintf(stderr,
+                   "error: wrap_quantize_q8_1_row_scaled: dimensions must be "
+                   "positive and K must be divisible by 32\n");
+      return -1;
+    }
+    if (!hipdnn_ep::kquant::hasQ8Alignment(quantizedActivation)) {
+      std::fprintf(stderr, "error: wrap_quantize_q8_1_row_scaled: output has "
+                           "invalid alignment\n");
+      return -1;
+    }
+    void *stream = hipdnn_ep_state_get_stream(state);
+    if (!stream) {
+      std::fprintf(stderr,
+                   "error: wrap_quantize_q8_1_row_scaled: null HIP stream\n");
+      return -1;
+    }
+    return hip_quantize_q8_1_row_scaled(
+        stream, activation, quantizedActivation, scales, rows, K, amaxScale,
+        logScale, exponentMin, exponentMax, expScale, multipliers);
+  }());
+}
+
 int wrap_skip_rms_norm_q8_1(RuntimeState *state, const float *lhs,
                             const float *rhs, const float *scale,
                             float *residual, void *quantizedActivation,

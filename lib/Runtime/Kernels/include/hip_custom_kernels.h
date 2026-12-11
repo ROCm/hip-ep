@@ -4634,6 +4634,17 @@ HIP_KERNEL_API int hip_quantize_q8_1(void *stream, const float *activation,
                                      void *quantized_activation, int64_t M,
                                      int64_t K, int64_t batch_count);
 
+/* Each of `rows` rows [K] divided by its divisor
+ * exp(exp_scale * clamp(ceil(log_scale * log(amax_scale * max|row|)),
+ * exponent_min, exponent_max)), quantized into Q8_1 as hip_quantize_q8_1
+ * does, and the divisors into `scales` [rows], each times
+ * `multipliers[row]` when `multipliers` is not null. */
+HIP_KERNEL_API int hip_quantize_q8_1_row_scaled(
+    void *stream, const float *activation, void *quantized_activation,
+    float *scales, int64_t rows, int64_t K, float amax_scale, float log_scale,
+    float exponent_min, float exponent_max, float exp_scale,
+    const float *multipliers);
+
 /* residual = lhs + rhs, then RMSNorm(residual) * scale into Q8_1. */
 HIP_KERNEL_API int hip_skip_rms_norm_q8_1(void *stream, const float *lhs,
                                           const float *rhs, const float *scale,

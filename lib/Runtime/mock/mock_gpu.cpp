@@ -885,6 +885,21 @@ int wrap_quantize_q8_1(RuntimeState *state, const float *activation,
   return 0;
 }
 
+int wrap_quantize_q8_1_row_scaled(RuntimeState *state, const float *activation,
+                                  void *quantized_activation, float *scales,
+                                  int64_t rows, int64_t K, float amax_scale,
+                                  float log_scale, float exponent_min,
+                                  float exponent_max, float exp_scale,
+                                  const float *multipliers) {
+  (void)amax_scale, (void)log_scale, (void)exponent_min, (void)exponent_max;
+  (void)exp_scale, (void)multipliers;
+  if (!state || !activation || !quantized_activation || !scales)
+    return -1;
+  MOCK_PRINT("[MOCK] wrap_quantize_q8_1_row_scaled(rows=%lld, K=%lld)\n",
+             (long long)rows, (long long)K);
+  return 0;
+}
+
 int wrap_skip_rms_norm_q8_1(RuntimeState *state, const float *input,
                             const float *skip, const float *gamma, float *sum,
                             void *quantized_activation, int64_t input_dim0,
