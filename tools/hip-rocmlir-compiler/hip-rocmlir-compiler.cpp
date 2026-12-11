@@ -370,15 +370,14 @@ int main(int argc, char **argv) {
       // never taken as its value: use --enable-problem-cache-rw=<value>.
       problemCacheFlagSeen = true;
       problemCacheSwitch = "1";
-    } else if (llvm::StringRef(arg).starts_with(
-                   "--enable-problem-cache-rw=")) {
+    } else if (llvm::StringRef(arg).starts_with("--enable-problem-cache-rw=")) {
       // The same words as HIPDNN_EP_ROCMLIR_PROBLEM_CACHE_RW: 0, false, off
       // and no turn it off; any other value, an empty one included, leaves it
       // on with a warning. The file name is generated and is not an argument.
       problemCacheFlagSeen = true;
-      problemCacheSwitch =
-          llvm::StringRef(arg).drop_front(strlen("--enable-problem-cache-rw="))
-              .str();
+      problemCacheSwitch = llvm::StringRef(arg)
+                               .drop_front(strlen("--enable-problem-cache-rw="))
+                               .str();
     } else if (arg == "--enable-nearest-config") {
       autotune.nearestConfig = true;
     } else if (arg == "--autotune-runs" && i + 1 < argc) {
