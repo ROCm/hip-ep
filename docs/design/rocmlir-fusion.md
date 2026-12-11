@@ -574,10 +574,11 @@ to the query's, padded head dim at most 256) whose query sequence times key
 sequence is at least that many scores per head is split into the two matmuls
 and the softmax, and then merges here. A projection bias and a key padding mask
 of per-batch lengths or `[B, S_kv]` flags split too when the mask filter is
-finite and exactly representable in the element type: the bias adds ride into
-the merged kernel ahead of the first matmul, and the mask becomes an additive
-input of the scores epilogue, computed by one small elementwise kernel. Other
-mask filters stay on the runtime path, which adds them in fp32. The EP sets
+finite: the bias adds ride into the merged kernel ahead of the first matmul,
+and the mask becomes an f32 additive input of the scores epilogue, after the
+cast of the scores to f32 (below), so the filter is added in f32 as the
+runtime kernel does. It is computed by one small elementwise kernel. A
+non-finite filter stays on the runtime path. The EP sets
 the option to `HIPDNN_EP_MHA_DECOMPOSE_PREFILL_MIN_SCORES`, else `1`: the merged
 kernel beats the runtime kernel for 12 heads of dim 64 from 16 to 1500 queries,
 masked or not. `0` keeps every f16 prefill on the runtime kernel, and so does

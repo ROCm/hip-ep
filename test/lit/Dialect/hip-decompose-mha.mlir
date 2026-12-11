@@ -317,7 +317,8 @@ func.func @causal(%ctx: !hip.context, %q: tensor<1x4x16xf16>,
 
 // The projection bias adds to Q, K, and V before the head split, and 1-D key
 // lengths become an additive mask on the scaled scores: keys at or past the
-// length take the exactly representable filter.
+// length take the filter. f16 scores are cast to f32 after the first matmul,
+// so the mask is built and added in f32, as the runtime kernel adds it.
 // CHECK-LABEL: func.func @main_graph({{.*}}tensor<1x1x16xf16>, {{.*}}tensor<1x10x16xf16>
 // DECOMPOSE-NOT: hip.multi_head_attention
 // DECOMPOSE: tensor.extract_slice %{{.*}}[0] [16] [1]
@@ -327,16 +328,18 @@ func.func @causal(%ctx: !hip.context, %q: tensor<1x4x16xf16>,
 // DECOMPOSE: tensor.extract_slice %{{.*}}[32] [16] [1]
 // DECOMPOSE: hip.add
 // DECOMPOSE: hip.matmul
+// DECOMPOSE: hip.cast({{.*}}) {{.*}} {to = 1 : i64} : tensor<1x2x1x10xf32>
 // DECOMPOSE: hip.mul
-// DECOMPOSE: dense<-1.000000e+04> : tensor<f16>
+// DECOMPOSE: dense<-1.000000e+04> : tensor<f32>
 // DECOMPOSE: tensor.expand_shape {{.*}} : tensor<1xi32> into tensor<1x1x1x1xi32>
 // DECOMPOSE: dense<{{\[\[\[\[}}0, 1, 2, 3, 4, 5, 6, 7, 8, 9]]]]> : tensor<1x1x1x10xi32>
 // DECOMPOSE: hip.less
 // DECOMPOSE: hip.where
-// DECOMPOSE-SAME: tensor<1x1x1x10xf16>
+// DECOMPOSE-SAME: tensor<1x1x1x10xf32>
 // DECOMPOSE: hip.add
-// DECOMPOSE-SAME: tensor<1x2x1x10xf16>
-// DECOMPOSE: hip.miopen.softmax
+// DECOMPOSE-SAME: tensor<1x2x1x10xf32>
+// DECOMPOSE: hip.miopen.softmax{{.*}}tensor<1x2x1x10xf32>
+// DECOMPOSE: hip.cast({{.*}}) {{.*}} {to = 10 : i64} : tensor<1x2x1x10xf16>
 // FUSE-NOT: hip.multi_head_attention
 func.func @main_graph(%ctx: !hip.context, %q: tensor<1x1x16xf16>,
                       %k: tensor<1x10x16xf16>, %v: tensor<1x10x16xf16>,
@@ -354,10 +357,13 @@ func.func @main_graph(%ctx: !hip.context, %q: tensor<1x1x16xf16>,
 
 // -----
 
-// A filter outside the f16 range must keep the runtime's fp32 mask addition.
+// A filter outside the f16 range, -FLT_MAX, is finite in f32, where the mask
+// is added, so it splits with its f32 value like the runtime's fp32 addition.
 // CHECK-LABEL: func.func @main_graph({{.*}}tensor<1x1x16xf16>, {{.*}}tensor<1x2x16xf16>, {{.*}}tensor<1x2x16xf16>, {{.*}}tensor<1x2xi32>
-// CHECK: hip.multi_head_attention
-// CHECK-NOT: hip.matmul
+// DECOMPOSE-NOT: hip.multi_head_attention
+// DECOMPOSE: dense<-3.40282347E+38> : tensor<f32>
+// DECOMPOSE: hip.equal
+// CHECK: return
 func.func @main_graph(%ctx: !hip.context, %q: tensor<1x1x16xf16>,
                       %k: tensor<1x2x16xf16>, %v: tensor<1x2x16xf16>,
                       %flags: tensor<1x2xi32>) -> tensor<1x1x16xf16> {
@@ -374,10 +380,12 @@ func.func @main_graph(%ctx: !hip.context, %q: tensor<1x1x16xf16>,
 
 // -----
 
-// A finite filter that rounds in f16 also keeps the fp32 runtime path.
+// A finite filter that would round in f16 splits too and keeps its f32 value.
 // CHECK-LABEL: func.func @main_graph({{.*}}tensor<1x1x16xf16>, {{.*}}tensor<1x3x16xf16>, {{.*}}tensor<1x3x16xf16>, {{.*}}tensor<1xi32>
-// CHECK: hip.multi_head_attention
-// CHECK-NOT: hip.matmul
+// DECOMPOSE-NOT: hip.multi_head_attention
+// DECOMPOSE: dense<-1.000100e+04> : tensor<f32>
+// DECOMPOSE: hip.less
+// CHECK: return
 func.func @main_graph(%ctx: !hip.context, %q: tensor<1x1x16xf16>,
                       %k: tensor<1x3x16xf16>, %v: tensor<1x3x16xf16>,
                       %lengths: tensor<1xi32>) -> tensor<1x1x16xf16> {
@@ -398,7 +406,7 @@ func.func @main_graph(%ctx: !hip.context, %q: tensor<1x1x16xf16>,
 // CHECK-LABEL: func.func @main_graph({{.*}}tensor<1x1x16xf16>, {{.*}}tensor<1x11x16xf16>
 // DECOMPOSE-NOT: hip.multi_head_attention
 // DECOMPOSE: hip.mul
-// DECOMPOSE: dense<-1.000000e+04> : tensor<f16>
+// DECOMPOSE: dense<-1.000000e+04> : tensor<f32>
 // DECOMPOSE: tensor.expand_shape {{.*}} : tensor<1x11xi32> into tensor<1x1x1x11xi32>
 // DECOMPOSE: hip.equal
 // DECOMPOSE: hip.where
@@ -423,6 +431,7 @@ func.func @main_graph(%ctx: !hip.context, %q: tensor<1x1x16xf16>,
 // CHECK-LABEL: func.func @main_graph({{.*}}tensor<1x1x16xf16>, {{.*}}tensor<1x12x16xf16>
 // CHECK: hip.multi_head_attention
 // CHECK-NOT: hip.matmul
+// CHECK: return
 func.func @main_graph(%ctx: !hip.context, %q: tensor<1x1x16xf16>,
                       %k: tensor<1x12x16xf16>, %v: tensor<1x12x16xf16>,
                       %bounds: tensor<2xi32>) -> tensor<1x1x16xf16> {
@@ -442,6 +451,7 @@ func.func @main_graph(%ctx: !hip.context, %q: tensor<1x1x16xf16>,
 // CHECK-LABEL: func.func @main_graph({{.*}}tensor<1x1x16xf16>, {{.*}}tensor<1x13x16xf16>
 // CHECK: hip.multi_head_attention
 // CHECK-NOT: hip.matmul
+// CHECK: return
 func.func @main_graph(%ctx: !hip.context, %q: tensor<1x1x16xf16>,
                       %k: tensor<1x13x16xf16>, %v: tensor<1x13x16xf16>,
                       %mask: tensor<1x1x13xi32>) -> tensor<1x1x16xf16> {
@@ -451,6 +461,28 @@ func.func @main_graph(%ctx: !hip.context, %q: tensor<1x1x16xf16>,
       num_heads = 2 : i64, scale = 5.000000e-01 : f32
     } : (!hip.context, tensor<1x1x16xf16>, tensor<1x13x16xf16>,
          tensor<1x13x16xf16>, tensor<1x1x13xi32>, tensor<1x1x16xf16>)
+      -> tensor<1x1x16xf16>
+  return %r : tensor<1x1x16xf16>
+}
+
+// -----
+
+// A non-finite filter would turn a fully padded row into NaN in the split,
+// so a masked op with one stays on the runtime kernel.
+// CHECK-LABEL: func.func @main_graph({{.*}}tensor<1x1x16xf16>, {{.*}}tensor<1x14x16xf16>
+// CHECK: hip.multi_head_attention
+// CHECK-NOT: hip.matmul
+// CHECK: return
+func.func @main_graph(%ctx: !hip.context, %q: tensor<1x1x16xf16>,
+                      %k: tensor<1x14x16xf16>, %v: tensor<1x14x16xf16>,
+                      %lengths: tensor<1xi32>) -> tensor<1x1x16xf16> {
+  %empty = tensor.empty() : tensor<1x1x16xf16>
+  %r = "hip.multi_head_attention"(%ctx, %q, %k, %v, %lengths, %empty) {
+      operandSegmentSizes = array<i32: 1, 1, 1, 1, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0>,
+      num_heads = 2 : i64, scale = 5.000000e-01 : f32,
+      mask_filter_value = 0xFF800000 : f32
+    } : (!hip.context, tensor<1x1x16xf16>, tensor<1x14x16xf16>,
+         tensor<1x14x16xf16>, tensor<1xi32>, tensor<1x1x16xf16>)
       -> tensor<1x1x16xf16>
   return %r : tensor<1x1x16xf16>
 }
