@@ -89,8 +89,9 @@ pads the logits by a row) and `REPEAT`; and hybrid models' recurrent layers
 (SiLU, sigmoid, softplus, exp, neg, tanh, abs), `CONT`, `CPY`, `FILL`,
 `CONCAT` and `ARANGE`, their states updated in place; and hyper-connections'
 `DSV4_HC_PRE` and `DSV4_HC_POST` (the streams mixed into a block's input and
-its output back into them, as `hip.hyper_connection_pre_mix` and
-`hip.hyper_connection_post_mix`). Several sequences are
+its output back into them, as `hip.hyper_connection_pre_mix` and `hip.hyper_connection_post_mix`; a
+post mix and the next mix's normalization as one
+`hip.hyper_connection_post_mix_norm`). Several sequences are
 taken over one KV cache (`-kvu`); a cache of a stream per sequence is refused.
 With them it takes DFlash speculative decoding (`--spec-type draft-dflash`):
 the target's verifying step, which writes the layers' inputs the draft reads
