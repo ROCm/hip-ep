@@ -152,6 +152,12 @@ every init is a `tensor.empty`:
   becomes an integer anchor gets no role, because the anchor pass reads its
   integer operand directly.
 
+`hip.prelu` is such a compute op: its slope, one value per channel
+(`1xCx1x1` or `Cx1x1`) or one value in all, broadcasts onto its input and
+becomes a kernel argument, so a convolution takes a per-channel PRelu into
+its epilogue like a LeakyRelu, unless it keeps the PRelu outside for split-K
+(see the epilogue rules below).
+
 A broadcast, a slice, a dynamic reshape and a rank-0 value get no role and
 stay outside as module inputs. A rank-0 value, such as the dequantize of a
 scalar constant, is recomputed in each kernel that reads it. Inline scalar
@@ -241,6 +247,12 @@ kernel when these conditions are true:
   kernel value once. A quantize after a low-rank projection (N = 32,
   K = 2048) thus stays outside, and the matmul keeps its split-K
   configurations.
+- A float `hip.conv` whose reduction (input channels of a group times the
+  kernel window) has at least 256 products, and whose output has at most 256
+  elements per group for each of them, keeps a `hip.prelu` out of its
+  epilogue for the same reason: its bare kernel usually wins with split-K.
+  The PRelu stays a HIP op, or goes in front of the convolution that reads
+  it. Other nonlinear epilogue ops of a convolution are taken as before.
 
 A transpose or a static reshape outside any module that reads the kernel is
 also an epilogue op. So is a chain of single-use reshapes without an init
