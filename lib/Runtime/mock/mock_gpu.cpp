@@ -1915,6 +1915,25 @@ int wrap_swiglu(RuntimeState *state, void *gate, void *up, void *output,
   return 0;
 }
 
+int wrap_geglu(RuntimeState *state, void *input, void *output, int64_t rows,
+               int64_t half_cols, int64_t data_type) {
+  if (!state) {
+    fprintf(stderr, "Invalid argument in wrap_geglu\n");
+    return -1;
+  }
+  if (rows <= 0 || half_cols <= 0)
+    return 0;
+  if (!input || !output) {
+    fprintf(stderr, "Invalid argument in wrap_geglu\n");
+    return -1;
+  }
+  MOCK_PRINT(
+      "[MOCK] wrap_geglu(rows=%lld, half_cols=%lld, data_type=%s(%lld))\n",
+      (long long)rows, (long long)half_cols, hipdnn_ep_datatype_name(data_type),
+      (long long)data_type);
+  return 0;
+}
+
 // Mock impl of the runtime symbol referenced by the hip.miopen.softmax
 // lowering. Signature must match lib/Runtime/real/activation.cpp.
 extern "C" int hip_softmax_typed(RuntimeState *state, const void *input,
@@ -3078,19 +3097,6 @@ void hipdnn_ep_readback_scalar(RuntimeState *state, void *host_dst,
   if (!host_dst || !device_scalar || num_bytes <= 0)
     return;
   memcpy(host_dst, device_scalar, static_cast<size_t>(num_bytes));
-}
-
-int wrap_copy_d2h(RuntimeState *state, void *dst_ptr, const void *src_ptr,
-                  int64_t size_bytes) {
-  (void)state;
-  if (!dst_ptr || !src_ptr || size_bytes < 0) {
-    fprintf(stderr, "Invalid argument in wrap_copy_d2h\n");
-    return -1;
-  }
-  MOCK_PRINT("[MOCK] wrap_copy_d2h(size_bytes=%lld)\n", (long long)size_bytes);
-  // Mock "device" memory is host memory, so a plain memcpy is the transfer.
-  memcpy(dst_ptr, src_ptr, static_cast<size_t>(size_bytes));
-  return 0;
 }
 
 int wrap_cos(RuntimeState *state, void *input, void *output,

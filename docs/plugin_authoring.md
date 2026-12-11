@@ -223,7 +223,7 @@ HIP_EP_DEFINE_PLUGIN(myvendor) {
 
 `PipelineSlot` is an append-only enum declared in
 `include/hip/Compiler/PluginRegistry.h`. The current slot list is the
-seven public seams in `lib/Dialect/Transforms/Pipelines.cpp`.
+seven public seams in `lib/Dialect/Hip/Transforms/Pipelines.cpp`.
 `AfterConvertOnnxToHip` is the most common slot for vendor lowerings
 of `onnx.Custom` ops; pick the slot that matches when your transform
 needs to run.
@@ -473,10 +473,10 @@ is planned.
   pipeline string (a bare inner list, or a `builtin.module(...)` wrapper) that
   the driver parses with `parsePassPipeline`. This composes from in-tree passes
   and does **not** require shared MLIR. A few load-bearing passes are not
-  individually name-registerable (`generate-interface`, `compile-hipdnn-graphs`,
-  and some MLIR utility passes), so a hand-listed pipeline that needs the C-ABI
-  entry point should compose the registered *pipeline names* (which include
-  them) rather than enumerate every pass. The menu documents which is which.
+  individually name-registerable (`generate-interface` and some MLIR utility
+  passes), so a hand-listed pipeline that needs the C-ABI entry point should
+  compose the registered *pipeline names* (which include them) rather than
+  enumerate every pass. The menu documents which is which.
 
 > **`HIPDNN_EP_PIPELINE` bypasses `requestPipelineSlot`.** An override replaces
 > the built-in pipeline wholesale, and slot injection (section 4) runs only

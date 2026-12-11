@@ -5,18 +5,16 @@
 
 #include "hip/Compiler/CompilerDriver.h"
 #include "hip/Compiler/PluginRegistry.h"
-#include "hip/Compiler/RocMlirArtifactTarget.h"
-#include "hip/Dialect/Hipsr/IR/HipsrDialect.h"
-#include "hip/Dialect/Hipsr/Pipelines/Pipelines.h"
-#include "hip/Dialect/IR/HipDialect.h"
-#include "hip/Dialect/Transforms/Passes.h"
-#include "hip/Dialect/Transforms/Pipelines.h"
+#include "hip/Compiler/RocMlir/RocMlirArtifactTarget.h"
+#include "hip/Dialect/Hip/IR/HipDialect.h"
+#include "hip/Dialect/Hip/Transforms/Passes.h"
+#include "hip/Dialect/Hip/Transforms/Pipelines.h"
 #include "hip/InitAllPasses.h"
 #include "hip/Support/DiskFileSystem.h"
 
 #ifdef ENABLE_ROCMLIRTRITON
-#include "hip/Compiler/RocMlirAutotune.h"
-#include "hip/Compiler/RocMlirKernelCompiler.h"
+#include "hip/Compiler/RocMlir/RocMlirAutotune.h"
+#include "hip/Compiler/RocMlir/RocMlirKernelCompiler.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Func/Transforms/Passes.h"
 #include <optional>
@@ -68,23 +66,32 @@ bool fileExists(const std::string &path) {
   return !EC && llvm::sys::fs::exists(status);
 }
 
-bool hipsrPipelineRequested() {
-  return !hip_get_env("HIPDNN_EP_HIPSR").empty();
-}
-
 // Offload eligible subgraphs to rocMLIR instead of the hipBLASLt/hipDNN
 // library path. Opt-in because it compiles GPU kernels during session
 // creation: a graph with many outlined kernels pays that serially, once per
-// session. hip_env_is_on, not std::getenv -- this code is linked into the
-// static-CRT EP DLL, which cannot see host-process env vars otherwise. It also
-// honours HIPDNN_EP_ROCMLIR=0 as off, so a run can be forced back onto the
-// library path without unsetting the variable.
-bool rocMlirPipelineRequested() {
+// session. The switch is resolved once per session (provider option `rocmlir`,
+// else HIPDNN_EP_ROCMLIR) by resolveRocMlirSettings; "0" turns it off, so a
+// run can be forced back onto the library path without unsetting anything.
+bool rocMlirPipelineRequested(const RocMlirSettings &settings) {
 #ifdef ENABLE_ROCMLIRTRITON
-  return hip_env_is_on("HIPDNN_EP_ROCMLIR");
+  return settings.enabled;
 #else
+  (void)settings;
   return false;
 #endif
+}
+
+// The session's selection when the caller passed one in CompilationOptions,
+// else the env vars (hip-compiler and other callers without provider options).
+RocMlirSettings
+rocMlirSettingsFor(const mlir::hip::CompilationOptionsT &options) {
+  if (!options.rocmlir)
+    return resolveRocMlirSettings(std::nullopt, std::nullopt);
+  RocMlirSettings settings;
+  settings.enabled = options.rocmlir->enabled;
+  settings.autotune = options.rocmlir->autotune;
+  settings.autotuneFromOption = options.rocmlir->autotune_from_option;
+  return settings;
 }
 
 #ifdef ENABLE_ROCMLIRTRITON
@@ -187,20 +194,29 @@ void dumpModuleText(mlir::ModuleOp module, llvm::StringRef label,
                << "\n";
 }
 #endif
-
-OnnxDialectKind onnxDialectKind() {
-  return hipsrPipelineRequested() ? OnnxDialectKind::Modeled
-                                  : OnnxDialectKind::Stub;
-}
 } // namespace
 
-std::string rocMlirArtifactTargetFor(int64_t (*numCU)()) {
+RocMlirSettings
+resolveRocMlirSettings(const std::optional<std::string> &rocmlirOption,
+                       const std::optional<std::string> &autotuneOption) {
+  // hip_get_env, not std::getenv: this code is linked into the static-CRT EP
+  // DLL, which cannot see host-process env vars otherwise.
+  RocMlirSettings settings;
+  settings.enabled = hip_value_is_on(rocmlirOption ? *rocmlirOption
+                                                   : hip_get_env(kRocMlirEnv));
+  settings.autotuneFromOption = autotuneOption.has_value();
+  settings.autotune =
+      autotuneOption ? *autotuneOption : hip_get_env(kRocMlirAutotuneEnv);
+  return settings;
+}
+
+std::string rocMlirArtifactTargetFor(const RocMlirSettings &settings,
+                                     int64_t (*numCU)()) {
 #ifdef ENABLE_ROCMLIRTRITON
-  // Mirror the dispatch order in compileImpl: HIPDNN_EP_PIPELINE and
-  // HIPDNN_EP_HIPSR take precedence, so the rocMLIR arm (and its HSACO) is
-  // not reached under either.
-  if (hip_get_env("HIPDNN_EP_PIPELINE").empty() && !hipsrPipelineRequested() &&
-      rocMlirPipelineRequested()) {
+  // Mirror the dispatch order in compileImpl: HIPDNN_EP_PIPELINE takes
+  // precedence, so the rocMLIR arm (and its HSACO) is not reached under it.
+  if (hip_get_env("HIPDNN_EP_PIPELINE").empty() &&
+      rocMlirPipelineRequested(settings)) {
     std::string target = mlir::hip::resolveRocMlirArch();
     // Which perfConfig each kernel was tuned to is baked into the embedded
     // HSACO. Autotune runs unless HIP_ROCMLIR_SKIP_BENCHMARKING is set, so
@@ -210,7 +226,7 @@ std::string rocMlirArtifactTargetFor(int64_t (*numCU)()) {
     // graph alone.
     mlir::hip::AutotuneSpace space;
     const bool autotune =
-        !target.empty() && mlir::hip::rocMlirAutotuneFromEnv(space);
+        !target.empty() && mlir::hip::rocMlirAutotuneSpace(settings, space);
     if (autotune)
       target += std::string("+autotune=") + mlir::hip::autotuneSpaceName(space);
     // rock.num_cu changes tile grouping and which split-K variants exist, and
@@ -229,16 +245,17 @@ std::string rocMlirArtifactTargetFor(int64_t (*numCU)()) {
     return target;
   }
 #else
+  (void)settings;
   (void)numCU;
 #endif
   return "";
 }
 
-std::string rocMlirArtifactTarget() {
+std::string rocMlirArtifactTarget(const RocMlirSettings &settings) {
 #ifdef ENABLE_ROCMLIRTRITON
-  return rocMlirArtifactTargetFor(&mlir::hip::resolveRocMlirNumCU);
+  return rocMlirArtifactTargetFor(settings, &mlir::hip::resolveRocMlirNumCU);
 #else
-  return rocMlirArtifactTargetFor(nullptr);
+  return rocMlirArtifactTargetFor(settings, nullptr);
 #endif
 }
 
@@ -254,7 +271,7 @@ bool CompilerDriver::compile(llvm::StringRef input_mlir,
   hip::compiler::dispatchPluginRegistrationsOnce();
 
   mlir::MLIRContext context;
-  hip::compiler::loadAllDialects(context, onnxDialectKind());
+  hip::compiler::loadAllDialects(context);
   mlir::registerLLVMDialectTranslation(context);
 
   COMPILER_DEBUG_LOG("[CompilerDriver::compile] Input size: "
@@ -296,7 +313,7 @@ bool CompilerDriver::compileFromModule(
 bool CompilerDriver::validate(llvm::StringRef input_mlir,
                               std::string &error_message) {
   mlir::MLIRContext context;
-  hip::compiler::loadAllDialects(context, onnxDialectKind());
+  hip::compiler::loadAllDialects(context);
 
   auto memBuffer = llvm::MemoryBuffer::getMemBuffer(input_mlir, "", false);
   llvm::SourceMgr sourceMgr;
@@ -430,6 +447,9 @@ bool CompilerDriver::runMLIRPasses(
     mlir::ModuleOp module, const mlir::hip::CompilationOptionsT &options,
     std::string &error_message) {
   mlir::PassManager pm(module.getContext());
+  // Resolved once here and passed down, so the pipeline choice, the autotune
+  // space and the LUT decision all see the same session values.
+  const RocMlirSettings rocMlir = rocMlirSettingsFor(options);
 
   if (hipdnn_ep_timing_enabled())
     pm.enableTiming();
@@ -453,7 +473,6 @@ bool CompilerDriver::runMLIRPasses(
   // EP DLL where std::getenv cannot see host-process env vars.
   std::string customPipeline = hip_get_env("HIPDNN_EP_PIPELINE");
   const bool overridePipeline = !customPipeline.empty();
-  std::unique_ptr<mlir::hip::DiskFileSystem> fallbackFileSystem;
 
   if (overridePipeline) {
     std::string parseErr;
@@ -481,7 +500,7 @@ bool CompilerDriver::runMLIRPasses(
                        "pipeline overridden by a custom pipeline\n");
     // A custom pipeline replaces the built-in builders wholesale, and
     // requestPipelineSlot() injections only run inside those builders
-    // (lib/Dialect/Transforms/Pipelines.cpp::addPluginPassesForSlot). So a
+    // (lib/Dialect/Hip/Transforms/Pipelines.cpp::addPluginPassesForSlot). So a
     // plugin's slot requests are NOT applied under an override. Warn once if
     // any are pending, so the interaction is not silent -- a custom pipeline
     // that wants a plugin pass must name it directly in HIPDNN_EP_PIPELINE.
@@ -503,28 +522,7 @@ bool CompilerDriver::runMLIRPasses(
              "injections do NOT run. Name the plugin pass directly in the "
              "HIPDNN_EP_PIPELINE string to run it under the override.\n";
     }
-  } else if (hipsrPipelineRequested()) {
-    // hip-compiler does not call setFileSystem. Fall back to cwd so the
-    // constants file is still written.
-    morphizen::FileSystem *fs = fileSystem_;
-    if (!fs) {
-      fallbackFileSystem = std::make_unique<mlir::hip::DiskFileSystem>(".");
-      fs = fallbackFileSystem.get();
-    }
-    module.getContext()
-        ->getOrLoadDialect<mlir::hipsr::HipsrDialect>()
-        ->setFileSystem(fs);
-
-    mlir::hipsr::HipsrPipelineOptions hipsrOpts;
-    // Leave the builder's default in place when the caller named no file; an
-    // empty name would reach the FileSystem as one.
-    if (!options.constants_file.empty()) {
-      hipsrOpts.constantsFile = options.constants_file;
-    }
-    mlir::hipsr::buildHipsrPipeline(pm, hipsrOpts);
-
-    COMPILER_DEBUG_LOG("[CompilerDriver] HIPDNN_EP_HIPSR set\n");
-  } else if (rocMlirPipelineRequested()) {
+  } else if (rocMlirPipelineRequested(rocMlir)) {
 #ifdef ENABLE_ROCMLIRTRITON
     // rocMLIR sits between the ONNX->HIP head and its tail: the rocMLIR fusion
     // needs tensor-level HIP IR, and each kernel's compiled binary has to be
@@ -542,20 +540,7 @@ bool CompilerDriver::runMLIRPasses(
 
     {
       mlir::PassManager headPm(module.getContext());
-      // Same handle plumbing as the default arm below. rocMLIR only claims
-      // the subgraphs the rocMLIR fusion anchors on; everything else still
-      // wants the hipDNN graph passes, and CompilerAPI needs the compiled
-      // graphs to register. Dropping them here would silently move the rest of
-      // the model off hipDNN the moment HIPDNN_EP_ROCMLIR was set.
-      if (hipdnnHandle_) {
-        compiledGraphs_ =
-            std::make_shared<llvm::StringMap<mlir::hip::OwnedGraph>>();
-        mlir::hip::buildOnnxToHipPipelineHead(
-            headPm, static_cast<hipdnnHandle_t>(hipdnnHandle_),
-            compiledGraphs_);
-      } else {
-        mlir::hip::buildOnnxToHipPipelineHead(headPm);
-      }
+      mlir::hip::buildOnnxToHipPipelineHead(headPm);
       // rocMLIR has no transposed-convolution anchor, so split
       // conv_transpose into plain convolutions before anything tries to
       // outline a kernel around it.
@@ -574,7 +559,8 @@ bool CompilerDriver::runMLIRPasses(
       // Autotuning skips the perfConfigs under which rocMLIR cannot pack an
       // i4 filter; the default perfConfig is one of them for f32.
       mlir::hip::AutotuneSpace int4Space;
-      fuseOpts.int4Weights = mlir::hip::rocMlirAutotuneFromEnv(int4Space);
+      fuseOpts.int4Weights =
+          mlir::hip::rocMlirAutotuneSpace(rocMlir, int4Space);
       if (mlir::failed(headPm.run(module))) {
         error_message = "ONNX->HIP passes before the rocMLIR fusion failed";
         return false;
@@ -643,7 +629,7 @@ bool CompilerDriver::runMLIRPasses(
     const std::string problemCacheRw =
         hip_get_env("HIPDNN_EP_ROCMLIR_PROBLEM_CACHE_RW");
     bool updateProblemCache = !problemCacheRw.empty();
-    if (mlir::hip::rocMlirAutotuneFromEnv(autotuneSpace)) {
+    if (mlir::hip::rocMlirAutotuneSpace(rocMlir, autotuneSpace)) {
       mlir::hip::AutotuneOptions autotuneOpts;
       autotuneOpts.space = autotuneSpace;
       mlir::hip::rocMlirAutotuneBenchmarkFromEnv(autotuneOpts.benchmark);
@@ -661,20 +647,21 @@ bool CompilerDriver::runMLIRPasses(
       // file is read as the external problem cache, and this compile's
       // benchmarked winners are merged back into it once the kernels are
       // embedded. Without it problemCachePath stays empty, and the shipped
-      // LUT is skipped only when HIPDNN_EP_ROCMLIR_AUTOTUNE is set explicitly.
+      // LUT is skipped only when rocmlir_autotune / HIPDNN_EP_ROCMLIR_AUTOTUNE
+      // names a space.
       if (!problemCacheRw.empty()) {
         autotuneOpts.problemCachePath = problemCacheRw;
         autotuneOpts.problemCacheRewrite = true;
       }
       autotuneOpts.tuningTypeProvided =
-          !hip_get_env("HIPDNN_EP_ROCMLIR_AUTOTUNE").empty();
+          mlir::hip::rocMlirTuningTypeProvided(rocMlir);
       autotuner.emplace(embedOpts.arch, autotuneOpts);
       // Refuse rather than fall back to the default perfConfig. By this point
-      // rocMlirArtifactTarget() has already stamped +autotune=<space> into the
-      // metadata, so continuing would label an untuned artifact as tuned --
-      // and carrying it to a machine with a working runtime would then pass
-      // the cache check and reuse position 0 for good. Unusable means no HIP
-      // runtime or no visible device, which the autotuner has already
+      // rocMlirArtifactTarget(settings) has already stamped +autotune=<space>
+      // into the metadata, so continuing would label an untuned artifact as
+      // tuned -- and carrying it to a machine with a working runtime would then
+      // pass the cache check and reuse position 0 for good. Unusable means no
+      // HIP runtime or no visible device, which the autotuner has already
       // described on the log.
       if (!autotuner->isUsable()) {
         error_message = "rocMLIR autotune could not reach a HIP device; set "
@@ -768,15 +755,7 @@ bool CompilerDriver::runMLIRPasses(
         mlir::hip::kDefaultExternalizeMinNumElements;
     onnxToHipOpts.skipConstantData = options.skip_constant_data;
 
-    if (hipdnnHandle_) {
-      compiledGraphs_ =
-          std::make_shared<llvm::StringMap<mlir::hip::OwnedGraph>>();
-      mlir::hip::buildOnnxToHipPipeline(
-          pm, onnxToHipOpts, fileSystem_,
-          static_cast<hipdnnHandle_t>(hipdnnHandle_), compiledGraphs_);
-    } else {
-      mlir::hip::buildOnnxToHipPipeline(pm, onnxToHipOpts, fileSystem_);
-    }
+    mlir::hip::buildOnnxToHipPipeline(pm, onnxToHipOpts, fileSystem_);
 
     mlir::hip::HipToLLVMPipelineOptions hipToLlvmOpts;
     hipToLlvmOpts.constantsFile = options.constants_file;
@@ -1062,26 +1041,6 @@ void CompilerDriver::discoverInTreeLibraries(
     COMPILER_DEBUG_LOG("  Custom kernels (per-arch shared): custom_kernels_"
                        << ck_arch << " from "
                        << (ck_dir.empty() ? "<search path>" : ck_dir) << "\n");
-  }
-
-  // hipDNN graph runtime: only needed when hipDNN graphs are compiled
-  if (hipdnnHandle_) {
-#ifdef HIPDNN_GRAPH_RUNTIME_LIB_PATH
-    {
-      std::string runtime_lib = HIPDNN_GRAPH_RUNTIME_LIB_PATH;
-      if (llvm::sys::fs::exists(runtime_lib)) {
-        libraries.push_back(runtime_lib);
-        COMPILER_DEBUG_LOG("  hipDNN graph runtime: " << runtime_lib << "\n");
-      } else {
-        libraries.push_back("hipdnn_graph_runtime");
-        COMPILER_DEBUG_LOG("  hipDNN graph runtime (name fallback): "
-                           "hipdnn_graph_runtime\n");
-      }
-    }
-#else
-    libraries.push_back("hipdnn_graph_runtime");
-    COMPILER_DEBUG_LOG("  hipDNN graph runtime: hipdnn_graph_runtime\n");
-#endif
   }
 }
 
