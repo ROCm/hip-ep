@@ -495,6 +495,9 @@ void mlir::hip::buildOnnxToHipPipelineHead(OpPassManager &pm) {
   // that only permute its elements by one transpose, before either flow plans
   // kernels around them.
   pm.addNestedPass<func::FuncOp>(createRecognizePermutationPass());
+  // Fold a space-to-depth into the convolution that reads it, in the shared
+  // head so that the rocMLIR flow sees the convolution of the original tensor.
+  pm.addNestedPass<func::FuncOp>(createFoldSpaceToDepthIntoConvPass());
 }
 
 void mlir::hip::buildOnnxToHipPipeline(OpPassManager &pm,
