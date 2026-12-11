@@ -4249,6 +4249,10 @@ def Hip_ReduceSumOp : Hip_DpsOp_Reduction<"reduce_sum"> {
     `outs` `(` $output `:` type($output) `)`
     attr-dict (`:` type($result_tensors)^)?
   }];
+
+  // Forwards the input when every reduced axis has extent 1. See
+  // lib/Dialect/Hip/IR/HipReduceCanonicalize.cpp.
+  let hasCanonicalizer = 1;
 }
 
 def Hip_ReduceMeanOp : Hip_DpsOp_Reduction<"reduce_mean"> {
@@ -4297,6 +4301,10 @@ def Hip_ReduceMeanOp : Hip_DpsOp_Reduction<"reduce_mean"> {
     `outs` `(` $output `:` type($output) `)`
     attr-dict (`:` type($result_tensors)^)?
   }];
+
+  // Forwards the input when every reduced axis has extent 1. See
+  // lib/Dialect/Hip/IR/HipReduceCanonicalize.cpp.
+  let hasCanonicalizer = 1;
 }
 
 def Hip_ReduceL2Op : Hip_DpsOp_Reduction<"reduce_l2"> {
@@ -4381,6 +4389,10 @@ def Hip_ReduceMaxOp : Hip_DpsOp_Reduction<"reduce_max"> {
     `outs` `(` $output `:` type($output) `)`
     attr-dict (`:` type($result_tensors)^)?
   }];
+
+  // Forwards the input when every reduced axis has extent 1. See
+  // lib/Dialect/Hip/IR/HipReduceCanonicalize.cpp.
+  let hasCanonicalizer = 1;
 }
 
 def Hip_ReduceMinOp : Hip_DpsOp_Reduction<"reduce_min"> {
@@ -4421,6 +4433,10 @@ def Hip_ReduceMinOp : Hip_DpsOp_Reduction<"reduce_min"> {
     `outs` `(` $output `:` type($output) `)`
     attr-dict (`:` type($result_tensors)^)?
   }];
+
+  // Forwards the input when every reduced axis has extent 1. See
+  // lib/Dialect/Hip/IR/HipReduceCanonicalize.cpp.
+  let hasCanonicalizer = 1;
 }
 
 // ===== Causal Conv with State ================================================
@@ -5895,6 +5911,10 @@ def Hip_ReduceProdOp : Hip_DpsOp_Reduction<"reduce_prod"> {
     `outs` `(` $output `:` type($output) `)`
     attr-dict (`:` type($result_tensors)^)?
   }];
+
+  // Forwards the input when every reduced axis has extent 1. See
+  // lib/Dialect/Hip/IR/HipReduceCanonicalize.cpp.
+  let hasCanonicalizer = 1;
 }
 
 def Hip_LessOp : Hip_DpsOp_Broadcast<"less", /*operandGetters=*/["Lhs", "Rhs"]> {
