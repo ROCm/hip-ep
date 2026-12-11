@@ -4742,6 +4742,22 @@ HIP_KERNEL_API int hip_kquant_mmq_f32(void *stream, const float *activation,
                                       int64_t K, int64_t batch_count,
                                       int format_id);
 
+// GGML's SSM_SCAN with one decay per head (Mamba-2), one state snapshot:
+//   states [rows, H, D, S] fp32, sequence b continuing row ids[b]
+//   x [B, T, H, D], dt [B, T, H], a [H], b and c [B, T, G, S] fp32, dense
+//   output [B, T, H, D] of outputs, then the final states [B, H, D, S]
+// H a multiple of G, S at most 8 times the wave size. An id out of range
+// sets the device error flag.
+HIP_KERNEL_API int hip_ssm_scan_f32(void *stream, const float *states,
+                                    const float *x, const float *dt,
+                                    const float *a, const float *b,
+                                    const float *c, const int32_t *ids,
+                                    float *output, int64_t state_rows,
+                                    int64_t sequence_count, int64_t token_count,
+                                    int64_t head_count, int64_t head_width,
+                                    int64_t group_count, int64_t state_width,
+                                    void *device_error_flag);
+
 /* Attention of F32 `query` [B, T, H, D] over a token-major F16 cache
  * [B, capacity, G, D] under an additive F16 `mask` [1|B, T, capacity], into
  * F32 `output` [B, T, H, D], on llama.cpp's tile kernel. `written_rows`, when

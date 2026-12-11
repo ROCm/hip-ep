@@ -197,8 +197,8 @@ Built with `HIPDNN_EP_BUILD_GGML`, where hip-ep keeps the like of it:
 `scatter_nd` (a cache's new rows), the ggml splits use these, defined with the
 rest of the dialect (`include/hip/Dialect/Hip/IR/HipOps.td`, `HipKQuantOps.cpp`)
 and lowered to the runtime (`lib/Runtime/real/kquant.cpp`,
-`token_major_gqa.cpp`) and its kernels (`lib/Runtime/Kernels/hip/kquant`,
-`token_major_gqa`):
+`token_major_gqa.cpp`, `ssm_scan.cpp`) and its kernels
+(`lib/Runtime/Kernels/hip/kquant`, `token_major_gqa`, `ssm_scan`):
 
 | op | |
 |---|---|
@@ -208,6 +208,7 @@ and lowered to the runtime (`lib/Runtime/real/kquant.cpp`,
 | `hip.kquant_matmul_q8_1` | a projection of a Q8_1 activation (MMVQ, or llama.cpp's MMQ tiles) |
 | `hip.kquant_swiglu_q8_1` | the gate and up projections of a Q8_1 activation and their SwiGLU |
 | `hip.token_major_gqa` | grouped-query attention over a token-major F16 KV cache under an additive mask (llama.cpp's tile kernel) |
+| `hip.ssm_scan` | a Mamba-2 layer's selective state-space scan (GGML's SSM_SCAN, one decay a head): the outputs, then each sequence's final state |
 
 ## Checking it
 
@@ -215,7 +216,7 @@ and lowered to the runtime (`lib/Runtime/real/kquant.cpp`,
 |---|---|
 | `MorphizenMLIRLitTests` (lit feature `hip_ggml`) | the `ggml` dialect, `convert-ggml-to-hip` and the `ggml-to-hip-pipeline` |
 | `HipepBackendUnitTest` | `hipep-backend-test`: descriptions of CPU-built graphs, the sizes their operations make one, dynamic signatures and fits |
-| `ctest -L custom-kernels-gpu` (`test/runtime/custom_kernels`) | the K-quant, Q8_1 and token-major GQA kernels on a gfx1151 GPU (built with hip-ep, without `HIPDNN_EP_BUILD_GGML`) |
+| `ctest -L custom-kernels-gpu` (`test/runtime/custom_kernels`) | the K-quant, Q8_1, token-major GQA and selective scan kernels on a gfx1151 GPU (built with hip-ep, without `HIPDNN_EP_BUILD_GGML`) |
 
 End to end, against ggml-hip in the same llama.cpp build: the same greedy
 text, and `llama-perplexity --kl-divergence` (`-b` equal to `-c`: one stream)

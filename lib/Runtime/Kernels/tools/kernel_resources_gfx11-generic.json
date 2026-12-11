@@ -375,6 +375,12 @@
 "_ZN12_GLOBAL__N_116bias_gelu_kernelIdEEvPKT_S3_PS1_xx":[15,0,0,16,423,0,0],
 "_ZN12_GLOBAL__N_116bias_gelu_kernelIfEEvPKT_S3_PS1_xx":[12,0,0,16,254,0,0]
 },
+"ssm_scan_kernel":{
+"_ZN12_GLOBAL__N_113ssmScanKernelILi0EEEvPKfS2_S2_S2_S2_S2_PKiPfS5_lllllllPi":[43,0,0,16,1552,0,0],
+"_ZN12_GLOBAL__N_113ssmScanKernelILi2EEEvPKfS2_S2_S2_S2_S2_PKiPfS5_lllllllPi":[37,0,0,16,1308,0,0],
+"_ZN12_GLOBAL__N_113ssmScanKernelILi4EEEvPKfS2_S2_S2_S2_S2_PKiPfS5_lllllllPi":[40,0,0,16,1330,0,0],
+"_ZN12_GLOBAL__N_113ssmScanKernelILi8EEEvPKfS2_S2_S2_S2_S2_PKiPfS5_lllllllPi":[54,0,0,16,1361,0,0]
+},
 "token_major_gqa_tile":{
 "_ZN15token_major_gqa12_GLOBAL__N_117tileCombineKernelILi112EEEvPKfPK15HIP_vector_typeIfLj2EEPfNS0_9KeyExtentEiii":[35,0,0,16,542,8,76],
 "_ZN15token_major_gqa12_GLOBAL__N_117tileCombineKernelILi128EEEvPKfPK15HIP_vector_typeIfLj2EEPfNS0_9KeyExtentEiii":[35,0,0,16,535,8,76],
