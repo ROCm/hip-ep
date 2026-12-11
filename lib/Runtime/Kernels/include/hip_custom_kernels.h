@@ -1236,6 +1236,52 @@ HIP_KERNEL_API int hip_gqa_softmax_inplace(
  * equal `output`. Used by the standalone `hip_softmax_typed` runtime entry
  * point, which is destination-passing and would otherwise have to copy its
  * input over its output before running an in-place kernel. */
+/* Rewrite a [K, C, 3, 3] fp16 conv filter into the Winograd F(2x2, 3x3) store
+ * that the generated Winograd conv kernel reads, C innermost: T = G g as
+ * [4, 3, K, C] (full_transform = 0) or the raw g as [3, 3, K, C]
+ * (full_transform = 1). `store` holds (full_transform ? 9 : 12) * K * C
+ * halves and HIP_WINOGRAD_FILTER_SLACK_BYTES more, which this sets to 0: the
+ * conv kernel's last filter loads end up to that far past the halves when C
+ * is not a multiple of 8. Returns the launch status. */
+#define HIP_WINOGRAD_FILTER_SLACK_BYTES 16
+HIP_KERNEL_API int hip_winograd_f23_weight_transform_f16(void* stream, const void* weights, void* store,
+                                                         int64_t K, int64_t C, int full_transform);
+
+/* Winograd F(2x2, 3x3) fp16 conv, stride 1, pad 1, NCHW: x [N, C, H, W] ->
+ * y [N, K, H, W], from the filter store above. The configuration
+ * (waves, out_blocks, channel_split, fold_at_end, full_transform) picks one of
+ * the instances compiled into this library; full_transform must match the
+ * store. Optional bias [K] (null: none); act != 0 applies max(s, s * alpha)
+ * after the bias (alpha 0 is ReLU). The kernel reads up to 16 bytes before and
+ * after x, which must be readable. variants: bit 0 is reserved (ignored);
+ * bit 1 allows the shape-class instance of the configuration (bias, even H
+ * and W, K % (16 * out_blocks) == 0 or with one output block K % 8 == 0; the
+ * instance for C % 16 == 0 where the configuration has one).
+ * Returns 0, the launch status, -1 for a bad
+ * argument, -2 when this library has no such instance (or no Winograd code for
+ * its arch), -3 when the shape is out of range. */
+HIP_KERNEL_API int hip_winograd_f23_conv_f16(void* stream, const void* x, const void* store, const void* bias,
+                                             void* y, int64_t N, int64_t C, int64_t H, int64_t W, int64_t K,
+                                             int waves, int out_blocks, int channel_split, int fold_at_end,
+                                             int full_transform, int act, float alpha, int variants);
+
+/* hip_winograd_f23_conv_f16 with the residual epilogue. variants bits 0 and 1
+ * as above; bit 2 (RES): y = act2(act1(conv + bias) * scale + residual), in
+ * fp32 and rounded to half once, where act1 is max(t, t * alpha) when act and
+ * act2 is max(t, t * alpha2) (alpha2 1: none). RES needs a bias, even H and W,
+ * K % 8 == 0, an even C and a 4-byte aligned residual [N, K, H, W] that is
+ * not y (-1 otherwise); it runs the residual instance of the configuration
+ * (4,1,1,1,0, 8,1,1,0,1 or 8,1,1,1,0; only 4,1,1,1,0 when C % 16 != 0), else
+ * the one with the same filter store, never an instance without the
+ * residual. Bit 3 (an input transform, pre_alpha) is reserved:
+ * -2. Without bit 2 this is hip_winograd_f23_conv_f16. */
+HIP_KERNEL_API int hip_winograd_f23_conv_f16_fused(void* stream, const void* x, const void* store, const void* bias,
+                                                   const void* residual, void* y, int64_t N, int64_t C, int64_t H,
+                                                   int64_t W, int64_t K, int waves, int out_blocks,
+                                                   int channel_split, int fold_at_end, int full_transform, int act,
+                                                   float alpha, float scale, float alpha2, float pre_alpha,
+                                                   int variants);
+
 HIP_KERNEL_API int hip_softmax_row_2d(void* stream, const void* input, void* output, int rows, int cols);
 
 /* fp32 and bf16 variants of the above, with the same contract. All three
