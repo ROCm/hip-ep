@@ -829,7 +829,6 @@ jobs:
         shell: cmd
         run: |
           if exist gpu-test-package rd /s /q gpu-test-package
-          if exist wheelpkg rd /s /q wheelpkg
           if exist vlm-venv rd /s /q vlm-venv
           if exist vlm-results rd /s /q vlm-results
 
@@ -838,12 +837,6 @@ jobs:
         with:
           name: gpu-test-package
           path: gpu-test-package
-
-      - name: Download Python wheel package
-        uses: actions/download-artifact@v4
-        with:
-          name: hip-python-package
-          path: wheelpkg
 
       # The venv needs Python 3.14 (the package wheels are cp314).
       - name: Setup Python 3.14
@@ -864,7 +857,9 @@ jobs:
           if (-not (Test-Path $vlmImage)) { Write-Host "[SKIP] VLM image not found: $vlmImage"; exit 0 }
 
           $bin = "$PWD\gpu-test-package\bin"
-          $script = "$PWD\wheelpkg\vlm_benchmark.py"
+          # windows-build-real.yml stages vlm_benchmark.py (VLM_BENCHMARK_REF)
+          # into gpu-test-package/bin, so this job needs no hip-python-package.
+          $script = "$bin\vlm_benchmark.py"
           if (-not (Test-Path $script)) { Write-Host "[SKIP] vlm_benchmark.py not found: $script"; exit 0 }
 
           $venv = "$PWD\vlm-venv"
