@@ -385,12 +385,22 @@ struct RuntimeState {
   // constants blob so the weights keep placement priority over it; null when
   // the session runs without an arena.
   void *transient_arena;
+
+  // QMoE expert slot cache (real/qmoe_expert_cache.cpp), created by the first
+  // wrap_qmoe_offload. Cleanup calls the destroy hook it installs, before the
+  // disk-resident views go away. A failed create or node registration is
+  // latched so later calls do not retry it.
+  void *qmoe_expert_cache;
+  void (*qmoe_expert_cache_destroy)(RuntimeState *state);
+  bool qmoe_expert_cache_failed;
 };
 
 // Every session-owned device transient (pools, workspace, op scratch) must be
 // allocated and freed through these, never with raw hipMalloc/hipFree, so it
 // is served from the transient arena when one exists and has room. Both keep
 // hipMalloc/hipFree semantics, including the device synchronization on free.
+// The QMoE expert slot pools and resident tables live for the whole session
+// and are hipMalloc'd directly, not through these.
 hipError_t hipdnn_ep_state_device_alloc(RuntimeState *state, void **ptr,
                                         size_t size);
 hipError_t hipdnn_ep_state_device_free(RuntimeState *state, void *ptr);

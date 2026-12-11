@@ -3291,8 +3291,8 @@
 "_Z34qmoe_decode_fc2_reduce_dp4a_kernelILi64ELi2ELi32EEvPKaPKfPKiPK6__halfPKhS8_SA_S8_PS6_iiiii":[59,0,0,16,425,1,8]
 },
 "qmoe_ragged_mm_kernel":{
-"_ZN12_GLOBAL__N_131qmoe_reduce_sorted_pairs_kernelILi1EEEvPK6__halfPKiS5_S3_PKfS3_PS1_xxi":[28,0,0,16,852,49,388],
-"_ZN12_GLOBAL__N_131qmoe_reduce_sorted_pairs_kernelILi8EEEvPK6__halfPKiS5_S3_PKfS3_PS1_xxi":[151,0,0,9,1377,49,388],
+"_ZN12_GLOBAL__N_131qmoe_reduce_sorted_pairs_kernelILi1EEEvPK6__halfPKiS5_S5_S3_PKfS3_PS1_xxi":[28,0,0,16,857,49,388],
+"_ZN12_GLOBAL__N_131qmoe_reduce_sorted_pairs_kernelILi8EEEvPK6__halfPKiS5_S5_S3_PKfS3_PS1_xxi":[151,0,0,9,1382,49,388],
 "_ZN12_GLOBAL__N_140qmoe_ragged_matmul_nbits_adaptive_kernelILNS_17RaggedQueuePolicyE0ELi2EEEvPKDF16_PKiS5_S5_PjPKhS3_S8_S3_PDF16_xxxxxxii":[256,612,152,3,8907,74,1160],
 "_ZN12_GLOBAL__N_140qmoe_ragged_matmul_nbits_adaptive_kernelILNS_17RaggedQueuePolicyE0ELi4EEEvPKDF16_PKiS5_S5_PjPKhS3_S8_S3_PDF16_xxxxxxii":[256,1060,264,3,8499,74,1160],
 "_ZN12_GLOBAL__N_140qmoe_ragged_matmul_nbits_adaptive_kernelILNS_17RaggedQueuePolicyE1ELi2EEEvPKDF16_PKiS5_S5_PjPKhS3_S8_S3_PDF16_xxxxxxii":[256,612,152,3,8918,74,1160],
