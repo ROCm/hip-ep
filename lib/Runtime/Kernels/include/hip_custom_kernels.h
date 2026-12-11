@@ -2664,6 +2664,33 @@ HIP_KERNEL_API int hip_hyper_connection_post_mix_norm_quant(
     void* a_quant,
     void* a_scale);
 
+/* hip_hyper_connection_post_mix_norm_quant that also reads prefetch_w_bytes
+ * at prefetch_w and prefetch_s_bytes at prefetch_s (16-byte aligned, rounded
+ * down to 16 bytes) in extra blocks, so the next GEMV finds the head of its
+ * weights and scales cached. Outputs are the same; only the decode (wide)
+ * kernel prefetches. */
+HIP_KERNEL_API int hip_hyper_connection_post_mix_norm_quant_prefetch(
+    void* stream,
+    const void* streams,
+    const void* block_output,
+    const void* gate,
+    const void* stream_mix,
+    const void* scale,
+    void* residual,
+    void* normed,
+    int64_t rows,
+    int64_t branches,
+    int64_t hidden,
+    int feature_gate,
+    int gate_activation,
+    float epsilon,
+    void* a_quant,
+    void* a_scale,
+    const void* prefetch_w,
+    int64_t prefetch_w_bytes,
+    const void* prefetch_s,
+    int64_t prefetch_s_bytes);
+
 /* =========================================================================
  * Skip RMS Normalization (com.microsoft SkipSimplifiedLayerNormalization)
  * =========================================================================

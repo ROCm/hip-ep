@@ -22,6 +22,7 @@
 #include "../debug_log.h"
 #include "../hipdnn_ep_runtime.h"
 #include "../op_profile.h"
+#include "../runtime_state_internal.h"
 #include "hip_custom_kernels.h"
 #include "runtime_types.h"
 
@@ -412,13 +413,16 @@ int wrap_hyper_connection_post_mix_norm(
     return -1;
   }
   const int64_t rows = stream_num_elements / span;
+  // At decode the next op is the hyper-connection down projection; its
+  // weights are read ahead in the kernel's idle blocks.
+  const PrefetchHint pf = hipdnn_ep_prefetch_take(state);
   if (a_quant && a_scale && hip_dtype == HIP_DTYPE_FLOAT16 &&
       hip_norm_quant_supported(rows, span, 32))
-    return hip_hyper_connection_post_mix_norm_quant(
+    return hip_hyper_connection_post_mix_norm_quant_prefetch(
         hipdnn_ep_state_get_stream(state), streams, block_output, gate,
         stream_mix, norm_scale, residual, normed, rows, branches, hidden,
         static_cast<int>(feature_gate), static_cast<int>(gate_activation),
-        epsilon, a_quant, a_scale);
+        epsilon, a_quant, a_scale, pf.w, pf.w_bytes, pf.s, pf.s_bytes);
   return hip_hyper_connection_post_mix_norm(
       hipdnn_ep_state_get_stream(state), streams, block_output, gate,
       stream_mix, norm_scale, residual, normed, rows, branches, hidden,

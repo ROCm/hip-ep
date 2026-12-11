@@ -576,6 +576,16 @@ int run_matmul_nbits(RuntimeState *state, int op_state_slot, const void *A,
                      int64_t bits, int64_t block_size, int64_t elem_size,
                      int64_t zp_elem_size, int64_t scale_elem_size);
 
+// Offers the short kernel run just before this GEMV the head of its weights
+// to read ahead (hipdnn_ep_prefetch_note).
+void note_prefetch(RuntimeState *state, const void *B, const void *scales,
+                   int64_t N, int64_t K, int64_t bits, int64_t block_size,
+                   int64_t scale_elem_size) {
+  const int64_t k_blocks = (K + block_size - 1) / block_size;
+  hipdnn_ep_prefetch_note(state, B, N * k_blocks * block_size * bits / 8,
+                          scales, N * k_blocks * scale_elem_size);
+}
+
 } // namespace
 
 int wrap_matmul_nbits(RuntimeState *state, int op_state_slot, const void *A,
@@ -597,6 +607,7 @@ int wrap_matmul_nbits(RuntimeState *state, int op_state_slot, const void *A,
         return std::string(b);
       },
       state);
+  note_prefetch(state, B, scales, N, K, bits, block_size, scale_elem_size);
   return run_matmul_nbits(state, op_state_slot, A, B, scales, zero_points,
                           g_idx, bias, output, M, N, K, batch_count, bits,
                           block_size, elem_size, zp_elem_size, scale_elem_size);
@@ -935,6 +946,7 @@ int wrap_matmul_nbits_group(
     fprintf(stderr, "error: wrap_matmul_nbits_group: null stream\n");
     return -1;
   }
+  note_prefetch(state, B0, scales0, N0, K, bits, block_size, scale_elem_size);
 
   // The grouped kernel reads one activation scale per 32-wide K step, so
   // block_size must be a power of two no smaller than 32.

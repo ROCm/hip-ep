@@ -567,6 +567,10 @@ static int initialize_state_handles(RuntimeState **out_state) {
   state->sai_past_len_host = nullptr;
   state->sai_past_len_event = nullptr;
   state->sai_past_len_prefetched = false;
+  state->prefetch_hints = nullptr;
+  state->prefetch_hint_cap = 0;
+  state->prefetch_seq = 0;
+  state->prefetch_pending = -1;
   state->loop_iter_cpu_buf = nullptr;
   state->loop_iter_capacity = 0;
   state->loop_iter_dev = nullptr;
@@ -1222,6 +1226,7 @@ int hipdnn_ep_state_cleanup(RuntimeState *state) {
   if (state->sai_past_len_host) {
     HIP_CLEANUP(hipHostFree(state->sai_past_len_host));
   }
+  free(state->prefetch_hints);
 
   if (state->device_error_flag) {
     HIP_CLEANUP(hipFree(state->device_error_flag));
@@ -1474,6 +1479,8 @@ extern "C"
   state->seqlens_k_cached_ptr = nullptr;
   state->sai_past_len_cached_valid = false;
   state->sai_past_len_cached_ptr = nullptr;
+  state->prefetch_seq = 0;
+  state->prefetch_pending = -1;
   // The previous Compute's buffer may have been freed since; only a pointer
   // the runtime still knows is copied.
   hipPointerAttribute_t sai_attr;
@@ -1489,6 +1496,51 @@ extern "C"
   // Publish the session stream for ABI-fixed helpers (memrefCopy) that run
   // before/within main_graph and otherwise default to stream 0.
   hipdnn_ep_set_current_stream(static_cast<void *>(state->stream));
+}
+
+// HIPDNN_EP_PREFETCH_KB: weight bytes a short kernel reads ahead for the next
+// GEMV, default 1024; 0 turns the prefetch off. A ~6 us kernel reads 1 MB
+// without getting longer and each MB saves the GEMV 3-4 us; 2 MB lengthens it.
+static int64_t prefetch_budget_bytes() {
+  static const int64_t bytes = [] {
+    const char *v = getenv("HIPDNN_EP_PREFETCH_KB");
+    const long long kb = v ? atoll(v) : 1024;
+    return kb > 0 ? static_cast<int64_t>(kb) * 1024 : int64_t(0);
+  }();
+  return bytes;
+}
+
+PrefetchHint hipdnn_ep_prefetch_take(RuntimeState *state) {
+  PrefetchHint none = {nullptr, 0, nullptr, 0};
+  if (!state || prefetch_budget_bytes() == 0)
+    return none;
+  const uint32_t seq = state->prefetch_seq++;
+  state->prefetch_pending = static_cast<int32_t>(seq);
+  return seq < state->prefetch_hint_cap ? state->prefetch_hints[seq] : none;
+}
+
+void hipdnn_ep_prefetch_note(RuntimeState *state, const void *w,
+                             int64_t w_total, const void *s, int64_t s_total) {
+  if (!state || state->prefetch_pending < 0)
+    return;
+  const uint32_t seq = static_cast<uint32_t>(state->prefetch_pending);
+  state->prefetch_pending = -1;
+  if (seq >= state->prefetch_hint_cap) {
+    const uint32_t cap = std::max<uint32_t>(64, 2 * (seq + 1));
+    auto *grown = static_cast<PrefetchHint *>(
+        realloc(state->prefetch_hints, cap * sizeof(PrefetchHint)));
+    if (!grown)
+      return;
+    for (uint32_t i = state->prefetch_hint_cap; i < cap; ++i)
+      grown[i] = PrefetchHint{nullptr, 0, nullptr, 0};
+    state->prefetch_hints = grown;
+    state->prefetch_hint_cap = cap;
+  }
+  // Scales take the same share of their array as the weights do of theirs:
+  // the GEMV's first blocks read the first columns of both.
+  const int64_t wb = std::min(w_total, prefetch_budget_bytes());
+  const int64_t sb = w_total > 0 ? s_total * wb / w_total : 0;
+  state->prefetch_hints[seq] = PrefetchHint{w, wb, s, sb};
 }
 
 // Per-op profile flush hook. Moved out of hipdnn_ep_stream_sync (which is on

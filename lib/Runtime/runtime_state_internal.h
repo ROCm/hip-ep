@@ -52,6 +52,27 @@ int hipdnn_ep_disk_constant_gather_rows(RuntimeState *state,
 bool hipdnn_ep_read_past_sequence_length(RuntimeState *state, void *stream,
                                          const void *ptr, int64_t *out);
 
+// The head of a GEMV's weights and scales for a short kernel to read ahead.
+// Decode runs the same ops in the same order every step, so the GEMV that
+// followed a short kernel last Compute follows it again. The pointers are
+// model constants, valid for the session, so a stale hint costs one useless
+// read and never a wrong result.
+struct PrefetchHint {
+  const void *w;
+  int64_t w_bytes;
+  const void *s;
+  int64_t s_bytes;
+};
+
+// Called by a short kernel's wrapper on every call: returns the hint recorded
+// for its position (empty when there is none or HIPDNN_EP_PREFETCH_KB=0).
+PrefetchHint hipdnn_ep_prefetch_take(RuntimeState *state);
+
+// Called by a GEMV's wrapper: records its weights (w_total / s_total bytes in
+// all) for the short kernel taken just before it, capped at the budget.
+void hipdnn_ep_prefetch_note(RuntimeState *state, const void *w,
+                             int64_t w_total, const void *s, int64_t s_total);
+
 // Internal runtime state structure
 // This struct is opaque to generated code (passed as void*)
 struct RuntimeState {
@@ -316,6 +337,14 @@ struct RuntimeState {
   int32_t *sai_past_len_host;
   hipEvent_t sai_past_len_event;
   bool sai_past_len_prefetched;
+
+  // Weight prefetch hints (hipdnn_ep_prefetch_take / _note): entry i is the
+  // GEMV that followed the i-th short kernel of the previous Compute.
+  // malloc'd, grown on demand, freed in cleanup.
+  struct PrefetchHint *prefetch_hints;
+  uint32_t prefetch_hint_cap;
+  uint32_t prefetch_seq;    // short kernels so far in this Compute
+  int32_t prefetch_pending; // seq of the last one no GEMV has claimed, or -1
 
   // ONNX Loop driver state. Lazily allocated by hipdnn_ep_run_counted_loop /
   // hipdnn_ep_run_loop on first call; freed in hipdnn_ep_state_cleanup.

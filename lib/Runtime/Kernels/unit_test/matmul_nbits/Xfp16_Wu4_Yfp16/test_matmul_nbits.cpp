@@ -1319,9 +1319,12 @@ static PostMixInputs postMixInputs(int64_t rows, int64_t B, int64_t H, bool fp32
 
 // hidden 1000 starts every branch off a 32-group boundary (plain kernel plus
 // standalone quantizer); 1024..4096 take the 1024-thread kernel at 4 pairs,
-// 5120 the 256-thread one.
+// 5120 the 256-thread one. The _prefetch entry, reading 1 MB + 128 KB ahead
+// in extra blocks, must write the same bytes.
 static void postMixNormQuant() {
   constexpr int64_t B = 4;
+  constexpr int64_t kPfW = 1 << 20, kPfS = 128 << 10;
+  void* pf = alloc(kPfW + kPfS);
   unsigned seed = 9500;
   for (int64_t H : {1000, 1024, 2560, 4096, 5120})
     for (int mix : {0, 1})
@@ -1339,19 +1342,29 @@ static void postMixNormQuant() {
           const int rc1 = hip_hyper_connection_post_mix_norm_quant(
               nullptr, in.streams, in.block, in.gate, in.mix, in.scale, resQ, normQ, 1, B,
               H, fg, act, 1e-6f, q, s);
-          const bool pass = rc0 == 0 && rc1 == 0 &&
+          void *resP = alloc(bytes), *normP = alloc(bytes);
+          void *qP = alloc(K), *sP = alloc(K / 32 * sizeof(float));
+          const int rc2 = hip_hyper_connection_post_mix_norm_quant_prefetch(
+              nullptr, in.streams, in.block, in.gate, in.mix, in.scale, resP, normP, 1, B,
+              H, fg, act, 1e-6f, qP, sP, pf, kPfW, static_cast<char*>(pf) + kPfW, kPfS);
+          const bool pass = rc0 == 0 && rc1 == 0 && rc2 == 0 &&
                             download(resRef, bytes) == download(resQ, bytes) &&
                             download(normRef, bytes) == download(normQ, bytes) &&
-                            copyBytes(q, s, K) == quantRef(normQ, K, 32);
+                            copyBytes(q, s, K) == quantRef(normQ, K, 32) &&
+                            download(resP, bytes) == download(resQ, bytes) &&
+                            download(normP, bytes) == download(normQ, bytes) &&
+                            copyBytes(qP, sP, K) == copyBytes(q, s, K);
           char what[160];
           std::snprintf(what, sizeof(what),
                         "hc_post_mix_norm_quant H=%lld stream_mix=%d feature_gate=%d "
-                        "gate_act=%d rc=%d/%d",
-                        (long long)H, mix, fg, act, rc0, rc1);
+                        "gate_act=%d rc=%d/%d/%d",
+                        (long long)H, mix, fg, act, rc0, rc1, rc2);
           verdict(pass, what);
-          for (void* p : {resRef, resQ, normRef, normQ, q, s}) HIP_CHECK(hipFree(p));
+          for (void* p : {resRef, resQ, normRef, normQ, q, s, resP, normP, qP, sP})
+            HIP_CHECK(hipFree(p));
           in.free();
         }
+  HIP_CHECK(hipFree(pf));
 }
 
 // The two post-mix norm kernels reduce the sum of squares in different orders.
