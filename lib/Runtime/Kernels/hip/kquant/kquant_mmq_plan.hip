@@ -34,7 +34,7 @@ hipdnn_ep::KquantMmqRequest autotuneRequest(int format, const MmqProblem &p) {
   request.format = format;
   request.routed = p.idsDst ? 1 : 0;
   request.columns = p.idsDst ? p.columnsForTile : p.columns;
-  request.rows = p.rows;
+  request.rows = p.upWeights ? 2 * p.rows : p.rows;
   request.k = p.rowLength;
   request.experts = p.idsDst ? p.channels : 1;
   for (int i = 0; i < hipdnn_ep::kKquantMmqTileWidthCount; ++i)

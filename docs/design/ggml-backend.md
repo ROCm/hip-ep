@@ -323,6 +323,14 @@ weighted sum, and a per-expert output scale gathered by the routes' experts
 is applied by it too. The GLU of a fused gate-up weight's routed product's
 halves is one routed GLU of the weight's gate and up rows.
 
+For a prompt, a `hip.kquant_swiglu_q8_1`'s gate and up projections are one MMQ
+pass where a tile divides their rows (`hip_kquant_mmq_glu_from_q8_1`): a tile's
+first half of rows are the gate's, the second the same rows of up's, and the
+tile writes their GLU, so neither product is stored. A projection's F32
+activation is quantized straight into MMQ's layout - for a format that reads
+the Q8_1 blocks' sums, as `hip_quantize_q8_1` quantizes it - unless K has
+values past its 256-value steps, which are packed from standard Q8_1 rows.
+
 Three kernel choices follow the shape: the kernel of a `hip.token_major_gqa`
 call (the matrix-core kernel in one of its instantiations, or llama.cpp's tile
 kernel), the tile width of an MMQ product, and the launch of an MMVQ (decode)

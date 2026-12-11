@@ -5003,10 +5003,11 @@ HIP_KERNEL_API int hip_kquant_mmq_is_supported(int64_t M, int64_t N, int64_t K,
                                                int format_id);
 
 /* Whether the product must start from standard Q8_1 blocks
- * (hip_kquant_mmq_from_q8_1): the format reads their sums, or K has values
- * past its whole 256-value steps; otherwise F32 activations may be quantized
- * straight into the MMQ layout. hip_kquant_mmq_packed_q8_1 runs only where
- * K is whole steps. */
+ * (hip_kquant_mmq_from_q8_1): K has values past its whole 256-value steps;
+ * otherwise F32 activations may be quantized straight into the MMQ layout
+ * (hip_kquant_mmq_f32: as hip_quantize_q8_1 quantizes them for a format that
+ * reads the blocks' sums). hip_kquant_mmq_packed_q8_1 runs only where K is
+ * whole steps. */
 HIP_KERNEL_API int hip_kquant_mmq_reads_q8_1(int64_t K, int format_id);
 
 HIP_KERNEL_API int hip_kquant_mmq_packed_q8_1(void *stream,
@@ -5025,6 +5026,19 @@ HIP_KERNEL_API int hip_kquant_mmq_from_q8_1(
     void *stream, const void *quantized_activation, void *mmq_scratch,
     const void *packed_weights, float *output, int64_t M, int64_t N, int64_t K,
     int64_t batch_count, int format_id);
+
+/* A gated product act(gate) * up (`activation` a hip_kquant_glu_t) in one
+ * MMQ pass over both weight matrices (N rows each, one format), from
+ * standard Q8_1 rows packed into `mmq_scratch`. Supported where K is whole
+ * 256-value steps and a tile divides the rows. */
+HIP_KERNEL_API int hip_kquant_mmq_glu_is_supported(int64_t M, int64_t N,
+                                                   int64_t K,
+                                                   int64_t batch_count,
+                                                   int format_id);
+HIP_KERNEL_API int hip_kquant_mmq_glu_from_q8_1(
+    void *stream, const void *quantized_activation, void *mmq_scratch,
+    const void *gate_weights, const void *up_weights, float *output, int64_t M,
+    int64_t N, int64_t K, int64_t batch_count, int format_id, int activation);
 
 HIP_KERNEL_API int hip_kquant_mmq_f32(void *stream, const float *activation,
                                       void *q8_scratch,
