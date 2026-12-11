@@ -643,8 +643,8 @@ int hipdnn_ep_qmoe_run(RuntimeState *state, const void *input,
     const void *fc2_reduce_bias = d_row_scale ? fc2_bias : nullptr;
     RUNTIME_DEBUG_LOG(
         "[REAL] wrap_qmoe: device %s prefill rows=%lld experts=%lld\n",
-        layout.grouped ? "grouped" : "ragged",
-        (long long)layout.routed_rows, (long long)num_experts);
+        layout.grouped ? "grouped" : "ragged", (long long)layout.routed_rows,
+        (long long)num_experts);
     // Bucketing zeroes the sorted-id tail left by routing slots that name no
     // expert, so the fixed-size gather below stays in bounds.
     OP_ROCTX_MARK("hip_ep.op.qmoe.prefill.bucket");

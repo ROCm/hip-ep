@@ -199,7 +199,8 @@ size_t hipdnn_ep_pending_device_bytes(RuntimeState *state, void *ptr,
                                       bool amortize) {
   if (requested <= capacity)
     return 0;
-  size_t target = amortize ? grownWorkspaceSize(capacity, requested) : requested;
+  size_t target =
+      amortize ? grownWorkspaceSize(capacity, requested) : requested;
   // Returning an arena block does not release any driver memory. Charge the
   // full replacement in that case. A future arena hit only improves headroom.
   auto *arena = static_cast<TransientArena *>(state->transient_arena);
@@ -1501,7 +1502,8 @@ extern "C"
 #ifdef _WIN32
     __declspec(dllexport)
 #endif
-        void hipdnn_ep_runtime_begin_compute(RuntimeState *state) {
+    void
+    hipdnn_ep_runtime_begin_compute(RuntimeState *state) {
   if (!state) {
     return;
   }
@@ -1527,7 +1529,8 @@ extern "C"
 #ifdef _WIN32
     __declspec(dllexport)
 #endif
-        void hipdnn_ep_runtime_flush_op_profile(RuntimeState *state) {
+    void
+    hipdnn_ep_runtime_flush_op_profile(RuntimeState *state) {
   if (!state) {
     return;
   }
@@ -1544,10 +1547,9 @@ extern "C"
 #ifdef _WIN32
     __declspec(dllexport)
 #endif
-        void hipdnn_ep_runtime_add_cpu_profile(RuntimeState *state,
-                                               const char *name,
-                                               double cpu_start_us,
-                                               double cpu_ms) {
+    void
+    hipdnn_ep_runtime_add_cpu_profile(RuntimeState *state, const char *name,
+                                      double cpu_start_us, double cpu_ms) {
   if (!state || !name) {
     return;
   }
