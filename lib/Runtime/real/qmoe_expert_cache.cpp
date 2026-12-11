@@ -7,6 +7,7 @@
 #include "../hipdnn_ep_runtime.h"
 #include "../runtime_state_internal.h"
 #include "hip/env.h"
+#include "hip_custom_kernels.h"
 
 #include <algorithm>
 #include <array>
@@ -24,6 +25,53 @@
 #endif
 #include <windows.h>
 #endif
+
+// These functions receive host shape metadata from the compiled graph. They do
+// no device readback. The cache decision is made once per runtime state.
+extern "C" void hipdnn_ep_plan_graph_pool(RuntimeState *state, size_t domain,
+                                          size_t bytes) {
+  if (!state || state->qmoe_expert_cache)
+    return;
+  const bool exists = domain < static_cast<size_t>(state->num_pool_domains);
+  state->pending_prefill_pool_bytes = hipdnn_ep_pending_device_bytes(
+      state, exists ? state->pool_base[domain] : nullptr,
+      exists ? state->pool_size[domain] : 0, bytes, false);
+}
+
+extern "C" void hipdnn_ep_plan_attention_workspace(
+    RuntimeState *state, int64_t batch, int64_t chunk, int64_t heads,
+    int64_t kv_heads, int64_t head_size, int64_t selected, int64_t prologue) {
+  if (!state || state->qmoe_expert_cache || batch <= 0 || chunk <= 0)
+    return;
+  const size_t bytes = hip_dynamic_sparse_attention_workspace_size(
+      batch, chunk, heads, kv_heads, head_size, selected, prologue != 0);
+  state->prefill_workspace_bytes =
+      std::max(state->prefill_workspace_bytes, bytes);
+}
+
+extern "C" void
+hipdnn_ep_plan_indexer_workspace(RuntimeState *state, int64_t batch,
+                                 int64_t chunk, int64_t capacity, int64_t heads,
+                                 int64_t head_size, int64_t ratio) {
+  if (!state || state->qmoe_expert_cache || batch <= 0 || chunk <= 0 ||
+      capacity < 0 || heads <= 0 || ratio <= 0)
+    return;
+  // The indexer tiles its workspace to a byte budget. Rounding down the
+  // number of tile rows makes its size non-monotonic in past length.
+  // Visit full chunks that fit in this invocation's KV allocation. A later
+  // request with a larger chunk or cache still uses normal grow-on-demand.
+  const int64_t last = std::max<int64_t>(capacity - chunk, 0);
+  // With one query row the tile height is fixed and sizes grow monotonically.
+  for (int64_t past = chunk == 1 ? last : 0;;) {
+    size_t bytes = hip_sparse_attention_indexer_workspace_size(
+        batch, chunk, past, heads, head_size, ratio);
+    state->prefill_workspace_bytes =
+        std::max(state->prefill_workspace_bytes, bytes);
+    if (past == last)
+      break;
+    past += std::min(chunk, last - past);
+  }
+}
 
 namespace {
 
@@ -86,7 +134,8 @@ size_t probeContiguousDeviceBytes(RuntimeState *state, size_t upper) {
 // allocations fit in budget. n_pools is 0 when no such count exists.
 bool planSlotCache(int64_t budget, int64_t num_nodes, int64_t num_experts,
                    int64_t all, const int64_t seg_bytes[kSegments],
-                   int64_t expert_bytes, int64_t *total, int64_t *n_pools) {
+                   int64_t expert_bytes, const QMoEScratchShape &shape,
+                   RuntimeState *state, int64_t *total, int64_t *n_pools) {
   if (budget <= 0 || expert_bytes <= 0 || num_experts <= 0 || num_nodes <= 0) {
     return false;
   }
@@ -110,6 +159,18 @@ bool planSlotCache(int64_t budget, int64_t num_nodes, int64_t num_experts,
         fits = false;
         break;
       }
+    }
+    if (fits) {
+      // Pools differ by at most one slot. Their grouped kernel paths can
+      // differ, so evaluate both layouts using the execution sizing code.
+      const int64_t small = slots / pools;
+      const int64_t large = small + (slots % pools != 0);
+      size_t scratch = shape.bytes(small, true);
+      if (large != small)
+        scratch = std::max(scratch, shape.bytes(large, true));
+      size_t outstanding = hipdnn_ep_pending_device_bytes(
+          state, state->qmoe_scratch, state->qmoe_scratch_size, scratch, true);
+      fits = outstanding <= static_cast<size_t>(budget) - need;
     }
     if (fits) {
       *total = slots;
@@ -232,7 +293,13 @@ int growPinned(RuntimeState *state, void **buf, size_t *cap, size_t need) {
 }
 
 Cache *createCache(RuntimeState *state, const int64_t constants[kSegments],
-                   int64_t num_nodes, int64_t num_experts) {
+                   int64_t num_nodes, int64_t num_experts,
+                   const QMoEScratchShape &shape) {
+  // Back the shared operator workspace first. The allocator can use its arena
+  // or grow on device. hipMemGetInfo below observes the actual outcome.
+  if (hipdnn_ep_state_ensure_workspace(state, state->prefill_workspace_bytes) !=
+      0)
+    return nullptr;
   auto *c = new Cache();
   c->trace_transfers =
       hipdnn_ep::env_enabled("HIPDNN_EP_TRACE_EXPERT_TRANSFERS");
@@ -269,15 +336,29 @@ Cache *createCache(RuntimeState *state, const int64_t constants[kSegments],
   }
   const size_t resident_bytes =
       bytesForSlots(num_experts, c->seg_bytes) * static_cast<size_t>(num_nodes);
-  const int64_t reported = static_cast<int64_t>(free_bytes) - kReserveBytes;
+  const auto budgetAfterReserve = [&](size_t available) -> int64_t {
+    if (available <= kReserveBytes ||
+        available - kReserveBytes <= state->pending_prefill_pool_bytes)
+      return 0;
+    return static_cast<int64_t>(available - kReserveBytes -
+                                state->pending_prefill_pool_bytes);
+  };
+  const size_t resident_scratch = shape.bytes(num_experts, false);
+  const size_t extra_scratch = hipdnn_ep_pending_device_bytes(
+      state, state->qmoe_scratch, state->qmoe_scratch_size, resident_scratch,
+      true);
+  const auto fitsResident = [&](int64_t budget) {
+    return budget > 0 && resident_bytes <= static_cast<size_t>(budget) &&
+           extra_scratch <= static_cast<size_t>(budget) - resident_bytes;
+  };
+  const int64_t reported = budgetAfterReserve(free_bytes);
   int64_t ignored_total = 0;
   int64_t ignored_pools = 0;
   const bool reported_cache =
-      reported > 0 &&
-      planSlotCache(reported, num_nodes, num_experts, all, c->seg_bytes,
-                    c->expert_bytes, &ignored_total, &ignored_pools);
-  const bool reported_resident =
-      reported > 0 && static_cast<size_t>(reported) >= resident_bytes;
+      reported > 0 && planSlotCache(reported, num_nodes, num_experts, all,
+                                    c->seg_bytes, c->expert_bytes, shape, state,
+                                    &ignored_total, &ignored_pools);
+  const bool reported_resident = fitsResident(reported);
   // free==0 is a bad report on some iGPUs: hipMalloc can still succeed.
   // Probe instead of uploading every expert into a budget of zero.
   int64_t budget = reported;
@@ -286,14 +367,14 @@ Cache *createCache(RuntimeState *state, const int64_t constants[kSegments],
     const size_t upper =
         total_bytes > 0 ? total_bytes : static_cast<size_t>(16ull << 30);
     const size_t probed = probeContiguousDeviceBytes(state, upper);
-    budget = static_cast<int64_t>(probed) - kReserveBytes;
+    budget = budgetAfterReserve(probed);
   }
-  c->resident = budget > 0 && static_cast<size_t>(budget) >= resident_bytes;
+  c->resident = fitsResident(budget);
   int64_t total = all;
   int64_t n_pools = 0;
   if (!c->resident &&
       !planSlotCache(budget, num_nodes, num_experts, all, c->seg_bytes,
-                     c->expert_bytes, &total, &n_pools)) {
+                     c->expert_bytes, shape, state, &total, &n_pools)) {
     fprintf(stderr,
             "[QMoE offload] %lld bytes cannot hold a slot cache of %lld "
             "experts\n",
@@ -302,6 +383,16 @@ Cache *createCache(RuntimeState *state, const int64_t constants[kSegments],
     return nullptr;
   }
 
+  if (hipdnn_ep::memory_trace::enabled()) {
+    fprintf(stderr,
+            "[QMoE budget] free=%zu desktop=%lld late_pool=%zu "
+            "shared_workspace=%zu expert_budget_including_scratch=%lld "
+            "slots=%lld pools=%lld resident=%d\n",
+            free_bytes, (long long)kReserveBytes,
+            state->pending_prefill_pool_bytes, state->workspace_size,
+            (long long)budget, (long long)total, (long long)n_pools,
+            c->resident);
+  }
   c->node_constants.resize(num_nodes);
   c->node_registered.assign(num_nodes, false);
   if (c->resident) {
@@ -602,7 +693,15 @@ int wrap_qmoe_offload(RuntimeState *state, const void *input,
   }
   auto *c = static_cast<Cache *>(state->qmoe_expert_cache);
   if (!c) {
-    c = createCache(state, constants, num_nodes, num_experts);
+    if (num_tokens <= 0 || hidden_size <= 0 || inter_size <= 0 || k <= 0 ||
+        block_size <= 0 || elem_size <= 0 ||
+        (expert_weight_bits != 2 && expert_weight_bits != 4))
+      return -1;
+    const QMoEScratchShape shape{
+        num_tokens, hidden_size,        inter_size,
+        k,          expert_weight_bits, block_size,
+        elem_size,  swiglu_fusion == 1, !fc1_zero_points && !fc2_zero_points};
+    c = createCache(state, constants, num_nodes, num_experts, shape);
     if (!c) {
       state->qmoe_expert_cache_failed = true;
       return -1;

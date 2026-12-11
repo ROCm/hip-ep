@@ -17,6 +17,236 @@
 
 #define HIP_CHECK(cmd) HIP_CHECK_GOTO(cmd, cleanup)
 
+namespace {
+struct TileClass {
+  int64_t lo, hi, rows;
+  bool tiled;
+};
+
+struct QMoEScratchLayout {
+  int64_t fusion_inter{};
+  int64_t k_blocks_fc1{};
+  int64_t k_blocks_fc2{};
+  int64_t routed_rows{};
+  bool grouped{};
+  int num_tile_classes{};
+  size_t off_expert_indices{};
+  size_t off_expert_weights{};
+  size_t off_fc1_buf{};
+  size_t off_act_buf{};
+  size_t off_fc2_buf{};
+  size_t off_expert_counts{};
+  size_t off_expert_offsets{};
+  size_t off_sorted_token_ids{};
+  size_t off_sorted_weights{};
+  size_t off_pair_to_sorted{};
+  size_t off_row_groups{};
+  size_t off_row_group_count{};
+  size_t off_fc1_queue_head{};
+  size_t off_fc2_queue_head{};
+  size_t off_a_qb_in{};
+  size_t off_a_scale_in{};
+  size_t off_a_qb_mid{};
+  size_t off_a_scale_mid{};
+  size_t off_a_sum_in{};
+  size_t off_a_sum_mid{};
+  size_t off_tile_lists{};
+  size_t off_num_tiles{};
+  size_t off_row_scale{};
+  size_t sz_order_ids{};
+  size_t off_order_ids{};
+  size_t total_scratch{};
+  TileClass tile_classes[HIP_QMOE_MAX_ROW_TILE_CLASSES]{};
+  int64_t max_class_tiles[HIP_QMOE_MAX_ROW_TILE_CLASSES]{};
+  size_t tile_list_off[HIP_QMOE_MAX_ROW_TILE_CLASSES]{};
+  QMoEScratchLayout(const QMoEScratchShape &shape, int64_t num_experts,
+                    bool offload);
+};
+
+QMoEScratchLayout::QMoEScratchLayout(const QMoEScratchShape &shape,
+                                     int64_t num_experts, bool offload) {
+  const int64_t num_tokens = shape.tokens, hidden_size = shape.hidden;
+  const int64_t inter_size = shape.intermediate, k = shape.top_k;
+  const int64_t expert_weight_bits = shape.bits, block_size = shape.block;
+  const int64_t elem_size = shape.element_bytes;
+  const bool swiglu = shape.swiglu, symmetric = shape.symmetric;
+  fusion_inter = swiglu ? 2 * inter_size : inter_size;
+  k_blocks_fc1 = (hidden_size + block_size - 1) / block_size;
+  k_blocks_fc2 = (inter_size + block_size - 1) / block_size;
+  routed_rows = num_tokens * k;
+
+  // Grouped prefill: fc1/fc2 run over device-built row-tile lists, one launch
+  // per tile class, instead of the ragged persistent GEMM. Experts are tiled
+  // by row count: up to 16, 32 and 64 rows as one direct-B small-M tile of
+  // that height, and above kGroupedTallRows the LDS-staged WMMA tile, which
+  // reads the expert's weights once per 128 rows at full Matrix Core rate
+  // (symmetric weights only; zero-point experts keep 64-row direct-B tiles).
+  // gfx1151, gpt-oss-120b routing of a 2k prompt in 512-token chunks: 11.8 vs
+  // 24.4 ms per layer for the 16/32-row classes over the ragged GEMM. Shapes
+  // the small-M kernel cannot run use the ragged GEMM; a class its kernel
+  // cannot run folds into the class below.
+  constexpr int64_t kGroupedTallRows = 64;
+  // Each class is one launch even when empty, since the host does not see the
+  // expert counts, and a taller tile only pays off once it is mostly full or
+  // saves enough weight reads. So the 64- and 128-row classes run only above
+  // an average of kGroupedTallMinAvgRows routed rows per expert, and for
+  // experts whose fc1 weights are under kGroupedSmallExpertBytes only above
+  // kGroupedTallMinAvgRowsSmall; otherwise those experts stay in the 32-row
+  // class.
+  constexpr int64_t kGroupedTallMinAvgRows = 16;
+  constexpr int64_t kGroupedTallMinAvgRowsSmall = 64;
+  constexpr int64_t kGroupedSmallExpertBytes = int64_t{3} << 19;
+  const int64_t fc1_expert_bytes =
+      fusion_inter * hidden_size * expert_weight_bits / 8;
+  const int64_t min_avg_rows = fc1_expert_bytes < kGroupedSmallExpertBytes
+                                   ? kGroupedTallMinAvgRowsSmall
+                                   : kGroupedTallMinAvgRows;
+  const bool many_rows = routed_rows > min_avg_rows * num_experts;
+  auto grouped_fits = [&](int64_t tile_rows) {
+    return hip_matmul_nbits_wmma_smallm_grouped_supported(
+               -1, tile_rows, fusion_inter, hidden_size, expert_weight_bits,
+               block_size, elem_size) &&
+           hip_matmul_nbits_wmma_smallm_grouped_supported(
+               -1, tile_rows, hidden_size, inter_size, expert_weight_bits,
+               block_size, elem_size);
+  };
+  // The row-tile builder stages (classes + 1) ints per expert in 64 KB of LDS.
+  grouped = num_tokens > 1 && grouped_fits(16) && grouped_fits(32) &&
+            (HIP_QMOE_MAX_ROW_TILE_CLASSES + 1) * num_experts * 4 <= 65536;
+  const bool wide = grouped && many_rows && grouped_fits(64);
+  const bool tall =
+      grouped && many_rows && symmetric &&
+      hip_matmul_nbits_wmma_tiled_grouped_supported(fusion_inter, hidden_size,
+                                                    expert_weight_bits,
+                                                    block_size, elem_size) &&
+      hip_matmul_nbits_wmma_tiled_grouped_supported(
+          hidden_size, inter_size, expert_weight_bits, block_size, elem_size);
+  // Tile classes: (lo, hi] expert row counts (hi < 0: unbounded), tile height
+  // and whether the class runs the LDS-staged tile.
+  num_tile_classes = 0;
+  if (grouped) {
+    const int64_t tall_lo = tall ? kGroupedTallRows : -1;
+    tile_classes[num_tile_classes++] = {0, 16, 16, false};
+    tile_classes[num_tile_classes++] = {16, wide ? 32 : tall_lo, 32, false};
+    if (wide)
+      tile_classes[num_tile_classes++] = {32, tall_lo, 64, false};
+    if (tall)
+      tile_classes[num_tile_classes++] = {
+          kGroupedTallRows, -1, HIP_MATMUL_NBITS_TILED_GROUPED_ROWS, true};
+  }
+  // List capacities (see hip_qmoe_build_row_tile_classes).
+  for (int c = 0; c < num_tile_classes; c++) {
+    const TileClass &tc = tile_classes[c];
+    const int64_t experts = std::min(num_experts, routed_rows / (tc.lo + 1));
+    max_class_tiles[c] = tc.hi >= 0 && tc.hi <= tc.rows
+                             ? experts
+                             : routed_rows / tc.rows + experts;
+  }
+
+  // Per-state grow-on-demand scratch in place of 8 hipMalloc/8 hipFree per
+  // call. Sub-buffers are 64-byte aligned (matches GPU pool alignment, gives
+  // each sub-buffer its own cache line). The buffer grows when num_tokens /
+  // sizes exceed the cached capacity, never shrinks; freed in state cleanup.
+  auto align_up_64 = [](size_t s) -> size_t { return (s + 63) & ~size_t(63); };
+  size_t sz_expert_indices = align_up_64(num_tokens * k * sizeof(int32_t));
+  size_t sz_expert_weights = align_up_64(num_tokens * k * elem_size);
+  size_t sz_fc1_buf = align_up_64(routed_rows * fusion_inter * elem_size);
+  // Fused decode (num_tokens == 1) reuses act_buf and fc2_buf as the [k,
+  // inter] activation slots and [k, hidden] per-expert output slots needed
+  // by hip_qmoe_decode_fused (gather/scatter happen inline inside the
+  // kernel, indexed by expert_indices). For num_tokens > 1 the multi-pass
+  // path uses [num_tokens, ...] sizing. Take the max so the per-state
+  // scratch is never under-sized regardless of which path runs. The fused
+  // SwiGLU decode keeps its slots in fp32 (see hip_qmoe_decode_fused).
+  int64_t act_slots = std::max<int64_t>(routed_rows, k);
+  const int64_t fused_slots =
+      num_tokens <= hipdnn_ep_qmoe_fused_max_tokens() && swiglu ? num_tokens * k
+                                                                : 0;
+  size_t sz_act_buf = align_up_64(
+      std::max(static_cast<size_t>(act_slots * inter_size * elem_size),
+               static_cast<size_t>(fused_slots * inter_size) * sizeof(float)));
+  size_t sz_fc2_buf = align_up_64(
+      std::max(static_cast<size_t>(act_slots * hidden_size * elem_size),
+               static_cast<size_t>(fused_slots * hidden_size) * sizeof(float)));
+  // Per sorted row fc2-input scale written by hip_qmoe_swiglu (prefill).
+  size_t sz_row_scale = align_up_64(routed_rows * sizeof(float));
+  // Device bucket outputs: per-expert counts/offsets, sorted routed pairs,
+  // inverse pair mapping, adaptive <=64-row task descriptors, and two queues.
+  size_t sz_expert_counts = align_up_64(num_experts * sizeof(int32_t));
+  size_t sz_expert_offsets = align_up_64((num_experts + 1) * sizeof(int32_t));
+  size_t sz_sorted_token_ids = align_up_64(num_tokens * k * sizeof(int32_t));
+  size_t sz_sorted_weights = align_up_64(num_tokens * k * elem_size);
+  size_t sz_pair_to_sorted = align_up_64(routed_rows * sizeof(int32_t));
+  size_t sz_row_groups = align_up_64(routed_rows * 4 * sizeof(int32_t));
+  size_t sz_row_group_count = align_up_64(sizeof(int32_t));
+  size_t sz_fc1_queue_head = align_up_64(sizeof(uint32_t));
+  size_t sz_fc2_queue_head = align_up_64(sizeof(uint32_t));
+  // dp4a decode scratch (fused decode only, env-gated): int8-quantized
+  // activations + per-group fp32 scales for the fc1 input ([hidden]) and the
+  // fc2 slot activations ([k, inter]). Sized unconditionally (a few KB) so the
+  // offset layout is identical whether or not dp4a runs; the fp path ignores
+  // them. k_blocks_fc1 == n_blk_in, k_blocks_fc2 == n_blk_mid.
+  // A fused burst quantizes all of its tokens at once, so these scale with
+  // num_tokens.
+  size_t sz_a_qb_in = align_up_64(num_tokens * hidden_size * sizeof(int8_t));
+  size_t sz_a_scale_in = align_up_64(num_tokens * k_blocks_fc1 * sizeof(float));
+  size_t sz_a_qb_mid =
+      align_up_64(num_tokens * k * inter_size * sizeof(int8_t));
+  size_t sz_a_scale_mid =
+      align_up_64(num_tokens * k * k_blocks_fc2 * sizeof(float));
+  // W2A8 decode: int8 sums per 64-element chunk of the same activations.
+  size_t sz_a_sum_in =
+      align_up_64(num_tokens * (hidden_size / 64) * sizeof(int32_t));
+  size_t sz_a_sum_mid =
+      align_up_64(num_tokens * k * (inter_size / 64) * sizeof(int32_t));
+  // Grouped prefill only: the row-tile lists (3 int32 per tile) and their
+  // device-side lengths.
+  size_t sz_tile_lists = 0;
+  for (int c = 0; c < num_tile_classes; c++) {
+    tile_list_off[c] = sz_tile_lists;
+    sz_tile_lists += align_up_64(max_class_tiles[c] * 3 * sizeof(int32_t));
+  }
+  size_t sz_num_tiles =
+      grouped ? align_up_64(num_tile_classes * sizeof(int32_t)) : 0;
+
+  off_expert_indices = 0;
+  off_expert_weights = off_expert_indices + sz_expert_indices;
+  off_fc1_buf = off_expert_weights + sz_expert_weights;
+  off_act_buf = off_fc1_buf + sz_fc1_buf;
+  off_fc2_buf = off_act_buf + sz_act_buf;
+  off_expert_counts = off_fc2_buf + sz_fc2_buf;
+  off_expert_offsets = off_expert_counts + sz_expert_counts;
+  off_sorted_token_ids = off_expert_offsets + sz_expert_offsets;
+  off_sorted_weights = off_sorted_token_ids + sz_sorted_token_ids;
+  off_pair_to_sorted = off_sorted_weights + sz_sorted_weights;
+  off_row_groups = off_pair_to_sorted + sz_pair_to_sorted;
+  off_row_group_count = off_row_groups + sz_row_groups;
+  off_fc1_queue_head = off_row_group_count + sz_row_group_count;
+  off_fc2_queue_head = off_fc1_queue_head + sz_fc1_queue_head;
+  off_a_qb_in = off_fc2_queue_head + sz_fc2_queue_head;
+  off_a_scale_in = off_a_qb_in + sz_a_qb_in;
+  off_a_qb_mid = off_a_scale_in + sz_a_scale_in;
+  off_a_scale_mid = off_a_qb_mid + sz_a_qb_mid;
+  off_a_sum_in = off_a_scale_mid + sz_a_scale_mid;
+  off_a_sum_mid = off_a_sum_in + sz_a_sum_in;
+  off_tile_lists = off_a_sum_mid + sz_a_sum_mid;
+  off_num_tiles = off_tile_lists + sz_tile_lists;
+  off_row_scale = off_num_tiles + sz_num_tiles;
+  // Routed expert ids kept for the prefill reduce's order once the hook has
+  // rewritten d_expert_indices to slot rows.
+  const bool fused_decode =
+      num_tokens <= hipdnn_ep_qmoe_fused_max_tokens() && swiglu;
+  sz_order_ids =
+      offload && !fused_decode ? align_up_64(routed_rows * sizeof(int32_t)) : 0;
+  off_order_ids = off_row_scale + sz_row_scale;
+  total_scratch = off_order_ids + sz_order_ids;
+}
+} // namespace
+
+size_t QMoEScratchShape::bytes(int64_t experts, bool offload) const {
+  return QMoEScratchLayout(*this, experts, offload).total_scratch;
+}
+
 int wrap_qmoe(RuntimeState *state, const void *input, const void *router_probs,
               const void *router_weights, const void *fc1_weights,
               const void *fc1_scales, const void *fc1_bias,
@@ -152,228 +382,61 @@ int hipdnn_ep_qmoe_run(RuntimeState *state, const void *input,
 
   int result = 0;
 
-  int64_t fusion_inter = swiglu ? 2 * inter_size : inter_size;
-  int64_t k_blocks_fc1 = (hidden_size + block_size - 1) / block_size;
-  int64_t k_blocks_fc2 = (inter_size + block_size - 1) / block_size;
-  int64_t routed_rows = num_tokens * k;
-
-  // Grouped prefill: fc1/fc2 run over device-built row-tile lists, one launch
-  // per tile class, instead of the ragged persistent GEMM. Experts are tiled
-  // by row count: up to 16, 32 and 64 rows as one direct-B small-M tile of
-  // that height, and above kGroupedTallRows the LDS-staged WMMA tile, which
-  // reads the expert's weights once per 128 rows at full Matrix Core rate
-  // (symmetric weights only; zero-point experts keep 64-row direct-B tiles).
-  // gfx1151, gpt-oss-120b routing of a 2k prompt in 512-token chunks: 11.8 vs
-  // 24.4 ms per layer for the 16/32-row classes over the ragged GEMM. Shapes
-  // the small-M kernel cannot run use the ragged GEMM; a class its kernel
-  // cannot run folds into the class below.
-  constexpr int64_t kGroupedTallRows = 64;
-  // Each class is one launch even when empty, since the host does not see the
-  // expert counts, and a taller tile only pays off once it is mostly full or
-  // saves enough weight reads. So the 64- and 128-row classes run only above
-  // an average of kGroupedTallMinAvgRows routed rows per expert, and for
-  // experts whose fc1 weights are under kGroupedSmallExpertBytes only above
-  // kGroupedTallMinAvgRowsSmall; otherwise those experts stay in the 32-row
-  // class.
-  constexpr int64_t kGroupedTallMinAvgRows = 16;
-  constexpr int64_t kGroupedTallMinAvgRowsSmall = 64;
-  constexpr int64_t kGroupedSmallExpertBytes = int64_t{3} << 19;
-  const int64_t fc1_expert_bytes =
-      fusion_inter * hidden_size * expert_weight_bits / 8;
-  const int64_t min_avg_rows = fc1_expert_bytes < kGroupedSmallExpertBytes
-                                   ? kGroupedTallMinAvgRowsSmall
-                                   : kGroupedTallMinAvgRows;
-  const bool many_rows = routed_rows > min_avg_rows * num_experts;
-  auto grouped_fits = [&](int64_t tile_rows) {
-    return hip_matmul_nbits_wmma_smallm_grouped_supported(
-               -1, tile_rows, fusion_inter, hidden_size, expert_weight_bits,
-               block_size, elem_size) &&
-           hip_matmul_nbits_wmma_smallm_grouped_supported(
-               -1, tile_rows, hidden_size, inter_size, expert_weight_bits,
-               block_size, elem_size);
-  };
-  // The row-tile builder stages (classes + 1) ints per expert in 64 KB of LDS.
-  const bool grouped =
-      num_tokens > 1 && grouped_fits(16) && grouped_fits(32) &&
-      (HIP_QMOE_MAX_ROW_TILE_CLASSES + 1) * num_experts * 4 <= 65536;
-  const bool wide = grouped && many_rows && grouped_fits(64);
-  const bool tall =
-      grouped && many_rows && !fc1_zero_points && !fc2_zero_points &&
-      hip_matmul_nbits_wmma_tiled_grouped_supported(fusion_inter, hidden_size,
-                                                    expert_weight_bits,
-                                                    block_size, elem_size) &&
-      hip_matmul_nbits_wmma_tiled_grouped_supported(
-          hidden_size, inter_size, expert_weight_bits, block_size, elem_size);
-  // Tile classes: (lo, hi] expert row counts (hi < 0: unbounded), tile height
-  // and whether the class runs the LDS-staged tile.
-  struct TileClass {
-    int64_t lo, hi, rows;
-    bool tiled;
-  };
-  TileClass tile_classes[HIP_QMOE_MAX_ROW_TILE_CLASSES];
-  int num_tile_classes = 0;
-  if (grouped) {
-    const int64_t tall_lo = tall ? kGroupedTallRows : -1;
-    tile_classes[num_tile_classes++] = {0, 16, 16, false};
-    tile_classes[num_tile_classes++] = {16, wide ? 32 : tall_lo, 32, false};
-    if (wide)
-      tile_classes[num_tile_classes++] = {32, tall_lo, 64, false};
-    if (tall)
-      tile_classes[num_tile_classes++] = {
-          kGroupedTallRows, -1, HIP_MATMUL_NBITS_TILED_GROUPED_ROWS, true};
-  }
-  // List capacities (see hip_qmoe_build_row_tile_classes).
-  int64_t max_class_tiles[HIP_QMOE_MAX_ROW_TILE_CLASSES] = {};
-  for (int c = 0; c < num_tile_classes; c++) {
-    const TileClass &tc = tile_classes[c];
-    const int64_t experts = std::min(num_experts, routed_rows / (tc.lo + 1));
-    max_class_tiles[c] = tc.hi >= 0 && tc.hi <= tc.rows
-                             ? experts
-                             : routed_rows / tc.rows + experts;
-  }
-
-  // Per-state grow-on-demand scratch in place of 8 hipMalloc/8 hipFree per
-  // call. Sub-buffers are 64-byte aligned (matches GPU pool alignment, gives
-  // each sub-buffer its own cache line). The buffer grows when num_tokens /
-  // sizes exceed the cached capacity, never shrinks; freed in state cleanup.
-  auto align_up_64 = [](size_t s) -> size_t { return (s + 63) & ~size_t(63); };
-  size_t sz_expert_indices = align_up_64(num_tokens * k * sizeof(int32_t));
-  size_t sz_expert_weights = align_up_64(num_tokens * k * elem_size);
-  size_t sz_fc1_buf = align_up_64(routed_rows * fusion_inter * elem_size);
-  // Fused decode (num_tokens == 1) reuses act_buf and fc2_buf as the [k,
-  // inter] activation slots and [k, hidden] per-expert output slots needed
-  // by hip_qmoe_decode_fused (gather/scatter happen inline inside the
-  // kernel, indexed by expert_indices). For num_tokens > 1 the multi-pass
-  // path uses [num_tokens, ...] sizing. Take the max so the per-state
-  // scratch is never under-sized regardless of which path runs. The fused
-  // SwiGLU decode keeps its slots in fp32 (see hip_qmoe_decode_fused).
-  int64_t act_slots = std::max<int64_t>(routed_rows, k);
-  const int64_t fused_slots =
-      num_tokens <= hipdnn_ep_qmoe_fused_max_tokens() && swiglu ? num_tokens * k
-                                                                : 0;
-  size_t sz_act_buf = align_up_64(
-      std::max(static_cast<size_t>(act_slots * inter_size * elem_size),
-               static_cast<size_t>(fused_slots * inter_size) * sizeof(float)));
-  size_t sz_fc2_buf = align_up_64(
-      std::max(static_cast<size_t>(act_slots * hidden_size * elem_size),
-               static_cast<size_t>(fused_slots * hidden_size) * sizeof(float)));
-  // Per sorted row fc2-input scale written by hip_qmoe_swiglu (prefill).
-  size_t sz_row_scale = align_up_64(routed_rows * sizeof(float));
-  // Device bucket outputs: per-expert counts/offsets, sorted routed pairs,
-  // inverse pair mapping, adaptive <=64-row task descriptors, and two queues.
-  size_t sz_expert_counts = align_up_64(num_experts * sizeof(int32_t));
-  size_t sz_expert_offsets = align_up_64((num_experts + 1) * sizeof(int32_t));
-  size_t sz_sorted_token_ids = align_up_64(num_tokens * k * sizeof(int32_t));
-  size_t sz_sorted_weights = align_up_64(num_tokens * k * elem_size);
-  size_t sz_pair_to_sorted = align_up_64(routed_rows * sizeof(int32_t));
-  size_t sz_row_groups = align_up_64(routed_rows * 4 * sizeof(int32_t));
-  size_t sz_row_group_count = align_up_64(sizeof(int32_t));
-  size_t sz_fc1_queue_head = align_up_64(sizeof(uint32_t));
-  size_t sz_fc2_queue_head = align_up_64(sizeof(uint32_t));
-  // dp4a decode scratch (fused decode only, env-gated): int8-quantized
-  // activations + per-group fp32 scales for the fc1 input ([hidden]) and the
-  // fc2 slot activations ([k, inter]). Sized unconditionally (a few KB) so the
-  // offset layout is identical whether or not dp4a runs; the fp path ignores
-  // them. k_blocks_fc1 == n_blk_in, k_blocks_fc2 == n_blk_mid.
-  // A fused burst quantizes all of its tokens at once, so these scale with
-  // num_tokens.
-  size_t sz_a_qb_in = align_up_64(num_tokens * hidden_size * sizeof(int8_t));
-  size_t sz_a_scale_in = align_up_64(num_tokens * k_blocks_fc1 * sizeof(float));
-  size_t sz_a_qb_mid =
-      align_up_64(num_tokens * k * inter_size * sizeof(int8_t));
-  size_t sz_a_scale_mid =
-      align_up_64(num_tokens * k * k_blocks_fc2 * sizeof(float));
-  // W2A8 decode: int8 sums per 64-element chunk of the same activations.
-  size_t sz_a_sum_in =
-      align_up_64(num_tokens * (hidden_size / 64) * sizeof(int32_t));
-  size_t sz_a_sum_mid =
-      align_up_64(num_tokens * k * (inter_size / 64) * sizeof(int32_t));
-  // Grouped prefill only: the row-tile lists (3 int32 per tile) and their
-  // device-side lengths.
-  size_t tile_list_off[HIP_QMOE_MAX_ROW_TILE_CLASSES] = {};
-  size_t sz_tile_lists = 0;
-  for (int c = 0; c < num_tile_classes; c++) {
-    tile_list_off[c] = sz_tile_lists;
-    sz_tile_lists += align_up_64(max_class_tiles[c] * 3 * sizeof(int32_t));
-  }
-  size_t sz_num_tiles =
-      grouped ? align_up_64(num_tile_classes * sizeof(int32_t)) : 0;
-
-  size_t off_expert_indices = 0;
-  size_t off_expert_weights = off_expert_indices + sz_expert_indices;
-  size_t off_fc1_buf = off_expert_weights + sz_expert_weights;
-  size_t off_act_buf = off_fc1_buf + sz_fc1_buf;
-  size_t off_fc2_buf = off_act_buf + sz_act_buf;
-  size_t off_expert_counts = off_fc2_buf + sz_fc2_buf;
-  size_t off_expert_offsets = off_expert_counts + sz_expert_counts;
-  size_t off_sorted_token_ids = off_expert_offsets + sz_expert_offsets;
-  size_t off_sorted_weights = off_sorted_token_ids + sz_sorted_token_ids;
-  size_t off_pair_to_sorted = off_sorted_weights + sz_sorted_weights;
-  size_t off_row_groups = off_pair_to_sorted + sz_pair_to_sorted;
-  size_t off_row_group_count = off_row_groups + sz_row_groups;
-  size_t off_fc1_queue_head = off_row_group_count + sz_row_group_count;
-  size_t off_fc2_queue_head = off_fc1_queue_head + sz_fc1_queue_head;
-  size_t off_a_qb_in = off_fc2_queue_head + sz_fc2_queue_head;
-  size_t off_a_scale_in = off_a_qb_in + sz_a_qb_in;
-  size_t off_a_qb_mid = off_a_scale_in + sz_a_scale_in;
-  size_t off_a_scale_mid = off_a_qb_mid + sz_a_qb_mid;
-  size_t off_a_sum_in = off_a_scale_mid + sz_a_scale_mid;
-  size_t off_a_sum_mid = off_a_sum_in + sz_a_sum_in;
-  size_t off_tile_lists = off_a_sum_mid + sz_a_sum_mid;
-  size_t off_num_tiles = off_tile_lists + sz_tile_lists;
-  size_t off_row_scale = off_num_tiles + sz_num_tiles;
-  // Routed expert ids kept for the prefill reduce's order once the hook has
-  // rewritten d_expert_indices to slot rows.
-  const bool fused_decode =
-      num_tokens <= hipdnn_ep_qmoe_fused_max_tokens() && swiglu;
-  size_t sz_order_ids =
-      hook && !fused_decode ? align_up_64(routed_rows * sizeof(int32_t)) : 0;
-  size_t off_order_ids = off_row_scale + sz_row_scale;
-  size_t total_scratch = off_order_ids + sz_order_ids;
-
-  if (hipdnn_ep_state_ensure_qmoe_scratch(state, total_scratch) != 0) {
+  const QMoEScratchShape shape{num_tokens,
+                               hidden_size,
+                               inter_size,
+                               k,
+                               expert_weight_bits,
+                               block_size,
+                               elem_size,
+                               swiglu,
+                               !fc1_zero_points && !fc2_zero_points};
+  const QMoEScratchLayout layout(shape, num_experts, hook != nullptr);
+  if (hipdnn_ep_state_ensure_qmoe_scratch(state, layout.total_scratch) != 0) {
     fprintf(stderr, "error: wrap_qmoe: ensure_qmoe_scratch(%zu) failed\n",
-            total_scratch);
+            layout.total_scratch);
     return -1;
   }
   char *scratch_base =
       static_cast<char *>(hipdnn_ep_state_get_qmoe_scratch(state));
-  void *d_expert_indices = scratch_base + off_expert_indices;
-  void *d_expert_weights = scratch_base + off_expert_weights;
-  void *d_fc1_buf = scratch_base + off_fc1_buf;
-  void *d_act_buf = scratch_base + off_act_buf;
-  void *d_fc2_buf = scratch_base + off_fc2_buf;
+  void *d_expert_indices = scratch_base + layout.off_expert_indices;
+  void *d_expert_weights = scratch_base + layout.off_expert_weights;
+  void *d_fc1_buf = scratch_base + layout.off_fc1_buf;
+  void *d_act_buf = scratch_base + layout.off_act_buf;
+  void *d_fc2_buf = scratch_base + layout.off_fc2_buf;
   int32_t *d_expert_counts =
-      reinterpret_cast<int32_t *>(scratch_base + off_expert_counts);
+      reinterpret_cast<int32_t *>(scratch_base + layout.off_expert_counts);
   int32_t *d_expert_offsets =
-      reinterpret_cast<int32_t *>(scratch_base + off_expert_offsets);
+      reinterpret_cast<int32_t *>(scratch_base + layout.off_expert_offsets);
   int32_t *d_sorted_token_ids =
-      reinterpret_cast<int32_t *>(scratch_base + off_sorted_token_ids);
-  char *d_sorted_weights = scratch_base + off_sorted_weights;
+      reinterpret_cast<int32_t *>(scratch_base + layout.off_sorted_token_ids);
+  char *d_sorted_weights = scratch_base + layout.off_sorted_weights;
   int32_t *d_pair_to_sorted =
-      reinterpret_cast<int32_t *>(scratch_base + off_pair_to_sorted);
+      reinterpret_cast<int32_t *>(scratch_base + layout.off_pair_to_sorted);
   int32_t *d_row_groups =
-      reinterpret_cast<int32_t *>(scratch_base + off_row_groups);
+      reinterpret_cast<int32_t *>(scratch_base + layout.off_row_groups);
   int32_t *d_row_group_count =
-      reinterpret_cast<int32_t *>(scratch_base + off_row_group_count);
+      reinterpret_cast<int32_t *>(scratch_base + layout.off_row_group_count);
   uint32_t *d_fc1_queue_head =
-      reinterpret_cast<uint32_t *>(scratch_base + off_fc1_queue_head);
+      reinterpret_cast<uint32_t *>(scratch_base + layout.off_fc1_queue_head);
   uint32_t *d_fc2_queue_head =
-      reinterpret_cast<uint32_t *>(scratch_base + off_fc2_queue_head);
-  void *d_a_qb_in = scratch_base + off_a_qb_in;
-  void *d_a_scale_in = scratch_base + off_a_scale_in;
-  void *d_a_qb_mid = scratch_base + off_a_qb_mid;
-  void *d_a_scale_mid = scratch_base + off_a_scale_mid;
-  void *d_a_sum_in = scratch_base + off_a_sum_in;
-  void *d_a_sum_mid = scratch_base + off_a_sum_mid;
+      reinterpret_cast<uint32_t *>(scratch_base + layout.off_fc2_queue_head);
+  void *d_a_qb_in = scratch_base + layout.off_a_qb_in;
+  void *d_a_scale_in = scratch_base + layout.off_a_scale_in;
+  void *d_a_qb_mid = scratch_base + layout.off_a_qb_mid;
+  void *d_a_scale_mid = scratch_base + layout.off_a_scale_mid;
+  void *d_a_sum_in = scratch_base + layout.off_a_sum_in;
+  void *d_a_sum_mid = scratch_base + layout.off_a_sum_mid;
   void *d_tile_lists[HIP_QMOE_MAX_ROW_TILE_CLASSES] = {};
-  for (int c = 0; c < num_tile_classes; c++)
-    d_tile_lists[c] = scratch_base + off_tile_lists + tile_list_off[c];
+  for (int c = 0; c < layout.num_tile_classes; c++)
+    d_tile_lists[c] =
+        scratch_base + layout.off_tile_lists + layout.tile_list_off[c];
   int32_t *d_num_tiles =
-      reinterpret_cast<int32_t *>(scratch_base + off_num_tiles);
+      reinterpret_cast<int32_t *>(scratch_base + layout.off_num_tiles);
   // relu2 activations are stored unscaled, so only SwiGLU has row scales.
-  void *d_row_scale = swiglu ? scratch_base + off_row_scale : nullptr;
-  void *d_order_ids = sz_order_ids ? scratch_base + off_order_ids : nullptr;
+  void *d_row_scale = swiglu ? scratch_base + layout.off_row_scale : nullptr;
+  void *d_order_ids =
+      layout.sz_order_ids ? scratch_base + layout.off_order_ids : nullptr;
 
   RUNTIME_DEBUG_LOG("[REAL] wrap_qmoe: %s routing(tokens=%lld, experts=%lld, "
                     "k=%lld, normalize=%lld, router_weights=%s)\n",
@@ -418,7 +481,7 @@ int hipdnn_ep_qmoe_run(RuntimeState *state, const void *input,
   // output slots (gather/scatter happen inline via expert_indices).
   //
   // A burst up to hipdnn_ep_qmoe_fused_max_tokens() is served a token at a
-  // time (speculative verify widths); wider bursts take the grouped path
+  // time (speculative verify widths); wider bursts take the layout.grouped path
   // below. Each iteration is independent -- one token's k experts reduced
   // into that token's output row -- and iterations are serialized on the
   // stream, so the k-slot buffers are reused across iterations.
@@ -530,10 +593,10 @@ int hipdnn_ep_qmoe_run(RuntimeState *state, const void *input,
       OP_ROCTX_MARK("hip_ep.op.qmoe.prefill.act");
       if (swiglu)
         return hip_qmoe_swiglu(stream, d_fc1_buf, d_act_buf, d_row_scale,
-                               routed_rows, inter_size, activation_alpha,
+                               layout.routed_rows, inter_size, activation_alpha,
                                activation_beta, swiglu_limit, elem_size);
-      return hip_qmoe_amd_relu2(stream, d_fc1_buf, d_act_buf, routed_rows,
-                                inter_size, elem_size);
+      return hip_qmoe_amd_relu2(stream, d_fc1_buf, d_act_buf,
+                                layout.routed_rows, inter_size, elem_size);
     };
 
     // The small-M kernel and the 2-bit ragged GEMM read the packed zero points
@@ -542,7 +605,7 @@ int hipdnn_ep_qmoe_run(RuntimeState *state, const void *input,
         expert_weight_bits == 2 ? fc1_zero_points : nullptr;
     const void *fc2_pre_zp_u8 =
         expert_weight_bits == 2 ? fc2_zero_points : nullptr;
-    if (!grouped && expert_weight_bits == 4 &&
+    if (!layout.grouped && expert_weight_bits == 4 &&
         (fc1_zero_points || fc2_zero_points)) {
       hipdnn_ep_real::ZpUnpackCache *zpc =
           hipdnn_ep_real::get_or_create_zp_cache(state);
@@ -554,8 +617,8 @@ int hipdnn_ep_qmoe_run(RuntimeState *state, const void *input,
       if (fc1_zero_points) {
         fc1_pre_zp_u8 = hipdnn_ep_real::lookup_or_unpack_zp_u8(
             *zpc, stream, fc1_zero_points,
-            static_cast<int>(num_experts * fusion_inter),
-            static_cast<int>(k_blocks_fc1));
+            static_cast<int>(num_experts * layout.fusion_inter),
+            static_cast<int>(layout.k_blocks_fc1));
         if (!fc1_pre_zp_u8) {
           result = -1;
           goto cleanup;
@@ -565,7 +628,7 @@ int hipdnn_ep_qmoe_run(RuntimeState *state, const void *input,
         fc2_pre_zp_u8 = hipdnn_ep_real::lookup_or_unpack_zp_u8(
             *zpc, stream, fc2_zero_points,
             static_cast<int>(num_experts * hidden_size),
-            static_cast<int>(k_blocks_fc2));
+            static_cast<int>(layout.k_blocks_fc2));
         if (!fc2_pre_zp_u8) {
           result = -1;
           goto cleanup;
@@ -580,7 +643,7 @@ int hipdnn_ep_qmoe_run(RuntimeState *state, const void *input,
     const void *fc2_reduce_bias = d_row_scale ? fc2_bias : nullptr;
     RUNTIME_DEBUG_LOG(
         "[REAL] wrap_qmoe: device %s prefill rows=%lld experts=%lld\n",
-        grouped ? "grouped" : "ragged", (long long)routed_rows,
+        layout.grouped ? "grouped" : "ragged", (long long)layout.routed_rows,
         (long long)num_experts);
     // Bucketing zeroes the sorted-id tail left by routing slots that name no
     // expert, so the fixed-size gather below stays in bounds.
@@ -592,39 +655,39 @@ int hipdnn_ep_qmoe_run(RuntimeState *state, const void *input,
         d_fc2_queue_head, num_tokens, num_experts, k, row_group_size,
         elem_size));
 
-    if (grouped) {
+    if (layout.grouped) {
       OP_ROCTX_MARK("hip_ep.op.qmoe.prefill.row_tiles");
       {
         int64_t lo[HIP_QMOE_MAX_ROW_TILE_CLASSES];
         int64_t hi[HIP_QMOE_MAX_ROW_TILE_CLASSES];
         int64_t rows[HIP_QMOE_MAX_ROW_TILE_CLASSES];
-        for (int c = 0; c < num_tile_classes; c++) {
-          lo[c] = tile_classes[c].lo;
-          hi[c] = tile_classes[c].hi;
-          rows[c] = tile_classes[c].rows;
+        for (int c = 0; c < layout.num_tile_classes; c++) {
+          lo[c] = layout.tile_classes[c].lo;
+          hi[c] = layout.tile_classes[c].hi;
+          rows[c] = layout.tile_classes[c].rows;
         }
         HIP_CHECK(hip_qmoe_build_row_tile_classes(
-            stream, d_expert_counts, num_experts, num_tile_classes, lo, hi,
-            rows, d_tile_lists, d_num_tiles));
+            stream, d_expert_counts, num_experts, layout.num_tile_classes, lo,
+            hi, rows, d_tile_lists, d_num_tiles));
       }
       // fc1 reads its rows straight from the input through the sorted token
       // ids; fc2 reads the activation rows, already in expert order.
       auto grouped_fc = [&](const void *a, const void *a_row_ids, const void *w,
                             const void *s, const void *zp, const void *b,
                             void *out, int64_t n, int64_t kdim) -> int {
-        for (int c = 0; c < num_tile_classes; c++) {
-          const TileClass &tc = tile_classes[c];
+        for (int c = 0; c < layout.num_tile_classes; c++) {
+          const TileClass &tc = layout.tile_classes[c];
           const int rc =
               tc.tiled
                   ? hip_matmul_nbits_wmma_tiled_grouped(
                         stream, a, a_row_ids, w, s, b, d_expert_offsets,
                         d_tile_lists[c], d_num_tiles + c, out,
-                        max_class_tiles[c], n, kdim, expert_weight_bits,
+                        layout.max_class_tiles[c], n, kdim, expert_weight_bits,
                         block_size, elem_size)
                   : hip_matmul_nbits_wmma_smallm_grouped(
                         stream, -1, a, a_row_ids, w, s, zp, /*zp_packed_u4=*/1,
                         b, d_expert_offsets, d_tile_lists[c], d_num_tiles + c,
-                        out, max_class_tiles[c], tc.rows, n, kdim,
+                        out, layout.max_class_tiles[c], tc.rows, n, kdim,
                         expert_weight_bits, block_size, elem_size);
           if (rc != 0)
             return rc;
@@ -633,8 +696,8 @@ int hipdnn_ep_qmoe_run(RuntimeState *state, const void *input,
       };
       OP_ROCTX_MARK("hip_ep.op.qmoe.prefill.fc1");
       HIP_CHECK(grouped_fc(input, d_sorted_token_ids, fc1_weights, fc1_scales,
-                           fc1_zero_points, fc1_bias, d_fc1_buf, fusion_inter,
-                           hidden_size));
+                           fc1_zero_points, fc1_bias, d_fc1_buf,
+                           layout.fusion_inter, hidden_size));
       HIP_CHECK(activate());
       OP_ROCTX_MARK("hip_ep.op.qmoe.prefill.fc2");
       HIP_CHECK(grouped_fc(d_act_buf, nullptr, fc2_weights, fc2_scales,
@@ -652,8 +715,8 @@ int hipdnn_ep_qmoe_run(RuntimeState *state, const void *input,
     HIP_CHECK(hip_qmoe_ragged_matmul_nbits(
         stream, input, d_sorted_token_ids, d_row_groups, d_row_group_count,
         d_fc1_queue_head, fc1_weights, fc1_scales, fc1_pre_zp_u8, fc1_bias,
-        d_fc1_buf, routed_rows, num_experts, fusion_inter, hidden_size,
-        expert_weight_bits, block_size, elem_size));
+        d_fc1_buf, layout.routed_rows, num_experts, layout.fusion_inter,
+        hidden_size, expert_weight_bits, block_size, elem_size));
 
     HIP_CHECK(activate());
 
@@ -661,8 +724,9 @@ int hipdnn_ep_qmoe_run(RuntimeState *state, const void *input,
     HIP_CHECK(hip_qmoe_ragged_matmul_nbits(
         stream, d_act_buf, /*input_row_ids=*/nullptr, d_row_groups,
         d_row_group_count, d_fc2_queue_head, fc2_weights, fc2_scales,
-        fc2_pre_zp_u8, fc2_gemm_bias, d_fc2_buf, routed_rows, num_experts,
-        hidden_size, inter_size, expert_weight_bits, block_size, elem_size));
+        fc2_pre_zp_u8, fc2_gemm_bias, d_fc2_buf, layout.routed_rows,
+        num_experts, hidden_size, inter_size, expert_weight_bits, block_size,
+        elem_size));
 
     OP_ROCTX_MARK("hip_ep.op.qmoe.prefill.reduce");
     HIP_CHECK(hip_qmoe_reduce_sorted_pairs(
