@@ -485,6 +485,10 @@ static std::optional<SoftmaxLink> getSoftmaxLink(Value input, Block *block) {
   if (!softmax || softmax->getNumResults() != 1 || !value.hasOneUse() ||
       softmax->getBlock() != block)
     return std::nullopt;
+  // rock.attention weighs the values by probabilities, not by their
+  // logarithm.
+  if (softmax.getLogOutput())
+    return std::nullopt;
   SmallVector<Operation *> before;
   value = softmax.getInput();
   def = value.getDefiningOp();

@@ -812,3 +812,29 @@ func.func @main_graph(%ctx: !hip.context, %q: tensor<2x16x32xf16>,
       outs(%e4 : tensor<2x16x32xf16>) : tensor<2x16x32xf16>
   return %y : tensor<2x16x32xf16>
 }
+
+// -----
+
+// A log softmax gives the logarithm of the probabilities, which
+// rock.attention does not compute, so the kernels stay apart.
+
+// CHECK-LABEL: func.func @main_graph
+// CHECK: hip.rocmlir
+// CHECK: hip.miopen.softmax
+// CHECK-SAME: log_output = true
+// CHECK: hip.rocmlir
+func.func @main_graph(%ctx: !hip.context, %q: tensor<1x2x64x32xf16>,
+                      %k: tensor<1x2x32x64xf16>, %v: tensor<1x2x64x32xf16>)
+    -> tensor<1x2x64x32xf16> {
+  %e0 = tensor.empty() : tensor<1x2x64x64xf16>
+  %s = hip.matmul(%ctx) ins(%q, %k : tensor<1x2x64x32xf16>, tensor<1x2x32x64xf16>)
+      outs(%e0 : tensor<1x2x64x64xf16>) : tensor<1x2x64x64xf16>
+  %e1 = tensor.empty() : tensor<1x2x64x64xf16>
+  %p = hip.miopen.softmax(%ctx) ins(%s : tensor<1x2x64x64xf16>)
+      outs(%e1 : tensor<1x2x64x64xf16>) {log_output = true}
+      -> tensor<1x2x64x64xf16>
+  %e2 = tensor.empty() : tensor<1x2x64x32xf16>
+  %y = hip.matmul(%ctx) ins(%p, %v : tensor<1x2x64x64xf16>, tensor<1x2x64x32xf16>)
+      outs(%e2 : tensor<1x2x64x32xf16>) : tensor<1x2x64x32xf16>
+  return %y : tensor<1x2x64x32xf16>
+}
