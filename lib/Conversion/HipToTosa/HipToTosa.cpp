@@ -2330,15 +2330,17 @@ struct SoftmaxConverter final : public OpConversionPattern<MiopenSoftmaxOp> {
     auto exp = tosa::ExpOp::create(rewriter, loc, workType, sub);
     auto rsum =
         tosa::ReduceSumOp::create(rewriter, loc, reducedTy, exp, axisAttr);
+    Value result;
     if (op.getLogOutput()) {
-      // log softmax: (x - max) - log(sum(exp(x - max))).
+      // log softmax: (x - max) - log(sum(exp(x - max))), in the type the
+      // softmax is computed in.
       auto logSum = tosa::LogOp::create(rewriter, loc, reducedTy, rsum);
-      rewriter.replaceOpWithNewOp<tosa::SubOp>(op, resultType, sub, logSum);
-      return success();
+      result = tosa::SubOp::create(rewriter, loc, workType, sub, logSum);
+    } else {
+      auto rec = tosa::ReciprocalOp::create(rewriter, loc, reducedTy, rsum);
+      result = tosa::MulOp::create(rewriter, loc, workType, exp, rec,
+                                   createZeroMulShift(rewriter, loc));
     }
-    auto rec = tosa::ReciprocalOp::create(rewriter, loc, reducedTy, rsum);
-    Value result = tosa::MulOp::create(rewriter, loc, workType, exp, rec,
-                                       createZeroMulShift(rewriter, loc));
     if (widen)
       result = emitTosaCast(rewriter, loc, result, elemType);
     rewriter.replaceOp(op, result);
