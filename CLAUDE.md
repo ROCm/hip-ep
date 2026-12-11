@@ -207,7 +207,7 @@ design, rewrite examples, and testing.
 
 ### Review a pull request
 
-- Use [docs/pr_review_checklist.md](docs/pr_review_checklist.md) as the review rubric and report every section.
+- Use [.github/copilot-instructions.md](.github/copilot-instructions.md) as the review rubric and report every section.
 
 ### Validate correctness
 
