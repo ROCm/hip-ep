@@ -434,7 +434,9 @@ def DecomposeMultiHeadAttentionPass
     before the head split, and an i32 key padding mask of [B] lengths or
     [B, Sk] flags becomes an additive mask on the scaled scores. Packed QKV,
     an attention bias, other mask forms, past key or value, causal masking,
-    dynamic shapes, and any other float type stay on that runtime kernel too.
+    dynamic shapes, and any other float type stay on that runtime kernel too,
+    and so does an f16 op whose query or value head dim is above 256, the most
+    the attention merge takes.
 
     An f16 split casts the scores to f32 directly after the first matmul,
     scales them with an f32 constant and runs the softmax in f32, then casts

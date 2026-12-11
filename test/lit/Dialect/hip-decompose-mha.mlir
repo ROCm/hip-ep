@@ -129,14 +129,13 @@ func.func @main_graph(%ctx: !hip.context, %q: tensor<1x4x16xf32>,
 
 // -----
 
-// Padded head dim 272 is above the flash kernel's limit, so this f16 prefill
-// still splits. Named main_graph so hip-fuse-rocmlir-anchor outlines it.
+// An f16 head dim of 272 is above the attention merge limit (256). An unmerged
+// f16 split would write f16 scores to memory, so it stays on the runtime
+// kernel, which keeps f32 scores.
 // CHECK-LABEL: func.func @main_graph({{.*}}tensor<1x2x272xf16>
-// DECOMPOSE-NOT: hip.multi_head_attention
-// DECOMPOSE: hip.matmul
-// DECOMPOSE: hip.miopen.softmax
-// FUSE: hip.rocmlir
-// FUSE-NOT: hip.multi_head_attention
+// CHECK: hip.multi_head_attention
+// CHECK-NOT: hip.matmul
+// CHECK: return
 func.func @main_graph(%ctx: !hip.context, %q: tensor<1x2x272xf16>,
                      %k: tensor<1x2x272xf16>, %v: tensor<1x2x272xf16>)
     -> tensor<1x2x272xf16> {
@@ -146,6 +145,27 @@ func.func @main_graph(%ctx: !hip.context, %q: tensor<1x2x272xf16>,
       outs(%empty : tensor<1x2x272xf16>)
       {num_heads = 1 : i64, scale = 5.000000e-01 : f32} : tensor<1x2x272xf16>
   return %r : tensor<1x2x272xf16>
+}
+
+// -----
+
+// f32 always splits, since the runtime MHA kernel is f16-only, so a head dim
+// of 272 still splits.
+// CHECK-LABEL: func.func @main_graph({{.*}}tensor<1x2x272xf32>
+// DECOMPOSE-NOT: hip.multi_head_attention
+// DECOMPOSE: hip.matmul
+// DECOMPOSE: hip.miopen.softmax
+// FUSE: hip.rocmlir
+// FUSE-NOT: hip.multi_head_attention
+func.func @main_graph(%ctx: !hip.context, %q: tensor<1x2x272xf32>,
+                     %k: tensor<1x2x272xf32>, %v: tensor<1x2x272xf32>)
+    -> tensor<1x2x272xf32> {
+  %empty = tensor.empty() : tensor<1x2x272xf32>
+  %r = hip.multi_head_attention(%ctx) ins(%q, %k, %v : tensor<1x2x272xf32>,
+      tensor<1x2x272xf32>, tensor<1x2x272xf32>)
+      outs(%empty : tensor<1x2x272xf32>)
+      {num_heads = 1 : i64, scale = 5.000000e-01 : f32} : tensor<1x2x272xf32>
+  return %r : tensor<1x2x272xf32>
 }
 
 // -----
