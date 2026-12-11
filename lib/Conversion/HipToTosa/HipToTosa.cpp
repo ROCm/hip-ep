@@ -6120,6 +6120,8 @@ struct MatMulNBitsConverter final
       return rewriter.notifyMatchFailure(op, "expected tensor mode");
     if (adaptor.getGIdx())
       return rewriter.notifyMatchFailure(op, "g_idx is not supported");
+    if (op.getRowOffset() != 0)
+      return rewriter.notifyMatchFailure(op, "row_offset is not supported");
     if (op.getBits() != 4)
       return rewriter.notifyMatchFailure(op, "only bits=4 is supported");
 

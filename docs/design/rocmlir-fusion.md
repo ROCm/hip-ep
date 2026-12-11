@@ -37,7 +37,7 @@ A module is one unit: an anchor takes a whole module or none of it.
 ## hip-rocmlir-prepare-quant
 
 The pass first splits each static 4-bit `hip.matmul_nbits` (f16 or f32, no
-`g_idx`, no packed zero points) into `hip.unpack_int4`, a blocked
+`g_idx`, no packed zero points, `row_offset = 0`) into `hip.unpack_int4`, a blocked
 `hip.dequantize_linear` and `hip.matmul {transB = 1}`, plus a `hip.add` for
 the bias. The grouping then puts the bias add and the ops after it in a
 module, and the matmul becomes an anchor that can take that module as its

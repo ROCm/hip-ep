@@ -251,18 +251,7 @@ class TestMatMulNBitsGroup:
         "seq_len,ns",
         [
             pytest.param(1, (1, 512, 640, 640), id="four-1"),
-            pytest.param(
-                7,
-                (1, 512, 640, 640),
-                id="four-7",
-                # Strict, so it fails once the dp4a small-M fix (#1606) lands
-                # and this mark can go.
-                marks=pytest.mark.xfail(
-                    strict=True,
-                    reason="hip.matmul_nbits itself is wrong for N=1 at M=5..7, "
-                    "grouped or not; fixed by #1606",
-                ),
-            ),
+            pytest.param(7, (1, 512, 640, 640), id="four-7"),
             pytest.param(1, (640, 6144, 7168), id="three-1"),
             pytest.param(7, (640, 6144, 7168), id="three-7"),
             pytest.param(1, (96, 16384), id="two-1"),
