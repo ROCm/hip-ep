@@ -550,6 +550,8 @@ static int initialize_state_handles(RuntimeState **out_state) {
   state->la_scratch_size = 0;
   state->paged_attention_scratch = nullptr;
   state->paged_attention_scratch_size = 0;
+  state->paged_attention_info_host = nullptr;
+  state->paged_attention_info_device = nullptr;
   state->gqa_fp32_adapter_scratch = nullptr;
   state->gqa_fp32_adapter_scratch_size = 0;
   state->zp_unpack_cache = nullptr;
@@ -1175,6 +1177,9 @@ int hipdnn_ep_state_cleanup(RuntimeState *state) {
   if (state->paged_attention_scratch) {
     HIP_CLEANUP(
         hipdnn_ep_state_device_free(state, state->paged_attention_scratch));
+  }
+  if (state->paged_attention_info_host) {
+    HIP_CLEANUP(hipHostFree(state->paged_attention_info_host));
   }
 
   if (state->gqa_fp32_adapter_scratch) {
@@ -2270,12 +2275,34 @@ void *hipdnn_ep_state_get_paged_attention_scratch(RuntimeState *state) {
   return state ? state->paged_attention_scratch : nullptr;
 }
 
+void *hipdnn_ep_state_get_paged_attention_info_host(RuntimeState *state) {
+  return state ? state->paged_attention_info_host : nullptr;
+}
+
+void *hipdnn_ep_state_get_paged_attention_info_device(RuntimeState *state) {
+  return state ? state->paged_attention_info_device : nullptr;
+}
+
 int hipdnn_ep_state_ensure_paged_attention_scratch(RuntimeState *state,
                                                    size_t needed_size) {
   if (!state)
     return -1;
   if (needed_size == 0)
     return 0;
+  if (!state->paged_attention_info_host) {
+    void *host = nullptr;
+    void *device = nullptr;
+    // This opaque runtime file is also compiled without the real kernel
+    // headers in the mock build. Reserve one aligned cache line for the POD.
+    if (hipHostMalloc(&host, 64, hipHostMallocMapped) != hipSuccess)
+      return -1;
+    if (hipHostGetDevicePointer(&device, host, 0) != hipSuccess) {
+      HIP_CLEANUP(hipHostFree(host));
+      return -1;
+    }
+    state->paged_attention_info_host = host;
+    state->paged_attention_info_device = device;
+  }
   if (state->paged_attention_scratch_size >= needed_size)
     return 0;
 
