@@ -706,9 +706,8 @@ private:
       }
       if (n < 1 || n > kMaxSelectedGatherElements)
         return failure();
-      Value negative =
-          arith::CmpIOp::create(b, loc, arith::CmpIPredicate::slt, *k,
-                                constant(0));
+      Value negative = arith::CmpIOp::create(b, loc, arith::CmpIPredicate::slt,
+                                             *k, constant(0));
       Value at = arith::SelectOp::create(
                      b, loc, negative,
                      b.createOrFold<arith::AddIOp>(loc, *k, constant(n)), *k)
@@ -721,8 +720,8 @@ private:
         FailureOr<Value> e = element(ins[0], i, depth + 1);
         if (failed(e))
           return failure();
-        Value hit = arith::CmpIOp::create(b, loc, arith::CmpIPredicate::eq,
-                                          at, constant(i));
+        Value hit = arith::CmpIOp::create(b, loc, arith::CmpIPredicate::eq, at,
+                                          constant(i));
         result = arith::SelectOp::create(b, loc, hit, *e, result).getResult();
       }
       return result;
