@@ -12,8 +12,8 @@ namespace mlir_compilation::customop {
 
 // The ROCm libraries the JIT-linked runtime calls into (the EP only imports
 // amdhip64 directly), each with its aliases in the order to try them. On
-// Linux the unversioned name is an SDK symlink; ROCm in Python wheels
-// (TheRock's rocm-sdk, PyTorch's ROCm builds) ships only the soname.
+// Linux the unversioned name is an SDK symlink, which TheRock's rocm-sdk
+// Python wheels do not ship: they have only the soname.
 inline std::vector<std::vector<std::string>> rocmLibraryAliases() {
 #ifdef _WIN32
   return {{"hipblaslt.dll", "libhipblaslt.dll"}};

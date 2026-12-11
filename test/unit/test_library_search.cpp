@@ -58,7 +58,7 @@ void testHipBlasLtHasItsWheelAlias() {
 #else
   check(!libs.empty() &&
             libs[0] == Names{"libhipblaslt.so", "libhipblaslt.so.1"},
-        "hipBLASLt by the SDK symlink, then by the soname wheels ship");
+        "hipBLASLt by the SDK symlink, then by the soname rocm-sdk ships");
 #endif
 }
 
