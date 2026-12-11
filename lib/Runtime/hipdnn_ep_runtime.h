@@ -481,6 +481,13 @@ int hipdnn_ep_state_read_and_clear_error_flag(RuntimeState *state);
 // hipdnn_ep_runtime_begin_compute" -- greppable across logs and code.
 void hipdnn_ep_runtime_begin_compute(RuntimeState *state);
 
+// Leaves the completion of each inference_compute to the caller from now on:
+// hipdnn_ep_stream_sync returns without waiting for the state's stream, and
+// the device error flag a run sets is read at a later run (a failure surfaces
+// a run late). For a caller that orders its own work after the stream
+// (hipdnn_ep_state_get_stream) by events, as libhipep_backend does. 0, or -1.
+int hipdnn_ep_state_defer_completion(RuntimeState *state);
+
 // Resolve and print the per-op profile table (HIPDNN_EP_PERF).
 //
 // Contract: the EP must invoke this AFTER the Compute() wall-clock window
