@@ -18,6 +18,7 @@
 #include <cstring>
 #include <functional>
 #include <limits>
+#include <optional>
 #include <unordered_map>
 
 //===----------------------------------------------------------------------===//
@@ -43,22 +44,19 @@ static bool autotune_enabled() {
   return enabled;
 }
 
-// HIPDNN_EP_DATATYPE_* -> hipBLASLt data type. Returns false for types
+// HIPDNN_EP_DATATYPE_* -> hipBLASLt data type. Empty for types
 // wrap_hipblasLtMatmul does not support.
-static bool matmul_hipdnn_to_hip_data_type(int64_t hipdnn_type,
-                                           hipDataType &dt) {
+static std::optional<hipDataType>
+matmul_hipdnn_to_hip_data_type(int64_t hipdnn_type) {
   switch (hipdnn_type) {
   case HIPDNN_EP_DATATYPE_FLOAT:
-    dt = HIP_R_32F;
-    return true;
+    return HIP_R_32F;
   case HIPDNN_EP_DATATYPE_HALF:
-    dt = HIP_R_16F;
-    return true;
+    return HIP_R_16F;
   case HIPDNN_EP_DATATYPE_BFLOAT16:
-    dt = HIP_R_16BF;
-    return true;
+    return HIP_R_16BF;
   default:
-    return false;
+    return std::nullopt;
   }
 }
 
@@ -170,9 +168,11 @@ static MatmulCacheEntry *queryOrCreateMatmul(MatmulAlgoTable &table,
   if (it != table.map.end())
     return it->second.get();
 
-  hipDataType dt;
-  if (!matmul_hipdnn_to_hip_data_type(key.data_type, dt))
+  std::optional<hipDataType> dtOpt =
+      matmul_hipdnn_to_hip_data_type(key.data_type);
+  if (!dtOpt)
     return nullptr;
+  hipDataType dt = *dtOpt;
   int64_t M = key.M, N = key.N, K = key.K;
   int64_t transA = key.transA;
   int64_t transB = key.transB;
@@ -499,8 +499,7 @@ int wrap_hipblasLtMatmul(RuntimeState *state, int op_state_slot, const void *A,
     return -1;
   }
 
-  hipDataType dt;
-  if (!matmul_hipdnn_to_hip_data_type(data_type, dt)) {
+  if (!matmul_hipdnn_to_hip_data_type(data_type)) {
     fprintf(stderr,
             "error: wrap_hipblasLtMatmul: unsupported data_type %s (%lld)\n",
             hipdnn_ep_datatype_name(data_type), (long long)data_type);
