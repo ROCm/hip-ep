@@ -56,6 +56,7 @@ def _make_mha_model(
     mask_shape: list[int] | None = None,
     key_shape: list[int] | None = None,
     value_shape: list[int] | None = None,
+    mask_filter_value: float = -10000.0,
 ):
     """Build a self-/cross-attention MHA ONNX model (Q_K_V_BSNH).
 
@@ -106,7 +107,7 @@ def _make_mha_model(
         domain="com.microsoft",
         num_heads=num_heads,
         scale=eff_scale,
-        mask_filter_value=-10000.0,
+        mask_filter_value=mask_filter_value,
         unidirectional=unidirectional,
     )
     ms_opset = helper.make_opsetid("com.microsoft", 1)
@@ -402,6 +403,31 @@ class TestMultiHeadAttentionBiasAndMask:
     The model runner disables CPU fallback, so the runtime kernel computes the
     actual values.
     """
+
+    @pytest.mark.parametrize("layout", ["1d", "2d"])
+    def test_large_mask_filter_keeps_runtime_kernel(
+        self, rocmlir_session, monkeypatch, layout
+    ):
+        """A large penalty must not let a padded high-scoring key win."""
+        monkeypatch.setenv("HIPDNN_EP_STRICT", "1")
+        monkeypatch.setenv("HIPDNN_EP_MHA_DECOMPOSE_PREFILL_MIN_SCORES", "1")
+        mask = np.array([1] if layout == "1d" else [[1, 0]], dtype=np.int32)
+        model = _make_mha_model(
+            1,
+            2,
+            2,
+            1,
+            16,
+            scale=1.0,
+            mask_shape=list(mask.shape),
+            mask_filter_value=-float(np.finfo(np.float32).max),
+        )
+        q = np.ones((1, 2, 16), dtype=np.float16)
+        k = np.array([[[-4000] * 16, [4000] * 16]], dtype=np.float16)
+        v = np.array([[[1] * 16, [-1] * 16]], dtype=np.float16)
+        actual = rocmlir_session.run(model, [q, k, v, mask])
+        _expect_path(rocmlir_session, decomposed=False)
+        np.testing.assert_allclose(actual[0], np.ones_like(q), atol=1e-2, rtol=1e-2)
 
     @pytest.mark.parametrize(
         "seq_q,seq_kv",
