@@ -465,3 +465,27 @@ func.func @one_output(%ctx: !hip.context, %l: tensor<4x32xf32>,
       : tensor<4x4xf32>
   return
 }
+
+// -----
+
+func.func @quantize_unknown_activation(%ctx: !hip.context,
+                                       %x: tensor<1x4x64xf32>,
+                                       %q: tensor<1x4x72xui8>) {
+  // expected-error @+1 {{requires input_activation "none", "silu" or "relu_sqr"}}
+  %r = hip.quantize_q8_1(%ctx) ins(%x : tensor<1x4x64xf32>)
+      outs(%q : tensor<1x4x72xui8>) {K = 64 : i64, input_activation = "gelu"}
+      : tensor<1x4x72xui8>
+  return
+}
+
+// -----
+
+func.func @quantize_gate_shape(%ctx: !hip.context, %x: tensor<1x4x64xf32>,
+                               %g: tensor<1x2x64xf32>,
+                               %q: tensor<1x4x72xui8>) {
+  // expected-error @+1 {{requires an identity-layout f32 gate of the activation's shape}}
+  %r = hip.quantize_q8_1(%ctx) ins(%x : tensor<1x4x64xf32>)
+      gate(%g : tensor<1x2x64xf32>) outs(%q : tensor<1x4x72xui8>)
+      {K = 64 : i64} : tensor<1x4x72xui8>
+  return
+}

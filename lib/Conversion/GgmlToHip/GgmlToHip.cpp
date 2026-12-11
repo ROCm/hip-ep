@@ -547,6 +547,7 @@ struct ConvertGgmlToHipPass
     populateHipAddRmsNormQ8FusionPatterns(hipFusionPatterns);
     populateHipKQuantSwiGluFusionPatterns(hipFusionPatterns);
     populateHipKQuantMoeFusionPatterns(hipFusionPatterns);
+    populateHipQuantizePrologueFusionPatterns(hipFusionPatterns);
     if (failed(applyPatternsGreedily(module, std::move(hipFusionPatterns)))) {
       signalPassFailure();
       return;

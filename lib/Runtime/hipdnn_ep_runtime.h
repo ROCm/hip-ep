@@ -2180,9 +2180,14 @@ int wrap_gated_delta_net(RuntimeState *state, const void *qkv,
 // [batch_count, M, K]; packed weights [N, K].
 // Each returns non-zero, before any launch, when the extents disagree.
 
+// The value quantized is act(activation * input_scale) (input_activation a
+// hip_kquant_quantize_input_t) times gate_act(gate) when `gate` is not null
+// (gate_activation a hip_kquant_quantize_gate_t).
 int wrap_quantize_q8_1(RuntimeState *state, const float *activation,
                        void *quantized_activation, int64_t M, int64_t K,
-                       int64_t batch_count);
+                       int64_t batch_count, float input_scale,
+                       int64_t input_activation, const float *gate,
+                       int64_t gate_activation);
 
 // hip.quantize_q8_1_row_scaled: `rows` rows [K], each divided by its divisor
 // (hip_custom_kernels.h, hip_quantize_q8_1_row_scaled) into Q8_1, and the

@@ -283,7 +283,7 @@ routing in `qmoe_kernel.hip`):
 | op | |
 |---|---|
 | `hip.kquant_matmul` | an F32 activation times packed weights read in place |
-| `hip.quantize_q8_1` | an activation in Q8_1 blocks, for several projections to share |
+| `hip.quantize_q8_1` | an activation in Q8_1 blocks, for several projections to share; with the elementwise work that made it done on the way (a scaled SiLU, a squared ReLU, a sigmoid gate; `QuantizePrologueFusion.cpp`) |
 | `hip.quantize_q8_1_row_scaled` | each row divided by a power of two of its largest magnitude, in Q8_1 blocks, and the divisors (llama.cpp's rescaling before an expert's down projection) |
 | `hip.skip_rms_norm_q8_1` | `hip.skip_rms_norm` whose normalized value projections read, in Q8_1, and in F32 too for its other readers; its addend optionally RMS-normalized first (a sandwich norm's post-norm) |
 | `hip.kquant_matmul_q8_1` | a projection of a Q8_1 activation (MMVQ, or llama.cpp's MMQ tiles), of rows from `row_offset` of its weight |

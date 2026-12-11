@@ -24,6 +24,7 @@ foreach(arch IN ITEMS gfx1151 gfx11-generic)
       kquant_swiglu_test.hip
       moe_route_test.hip
       quantize_q8_1_row_scaled_test.hip
+      quantize_q8_1_prologue_test.hip
       skip_rms_norm_q8_1_test.hip
       ssm_scan_test.hip
       strided_gather_test.hip

@@ -11,7 +11,7 @@
 // RUN: hip-mlir-opt --convert-hip-to-llvm %s | FileCheck %s
 
 // CHECK-LABEL: llvm.func @projections
-// CHECK: llvm.call @wrap_quantize_q8_1({{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64) -> i32
+// CHECK: llvm.call @wrap_quantize_q8_1({{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, f32, i64, !llvm.ptr, i64) -> i32
 // CHECK: llvm.call @wrap_skip_rms_norm_q8_1({{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, f32, !llvm.ptr, !llvm.ptr, f32) -> i32
 // CHECK: llvm.call @wrap_kquant_matmul_q8_1({{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64) -> i32
 // CHECK: llvm.mlir.constant(512 : i64)
@@ -177,5 +177,23 @@ func.func @sigmoid_routing(%ctx: !hip.context, %logits: memref<1x1x?x256xf32, 1>
     outs(%w, %ids : memref<1x1x?x8xf32, 1>, memref<1x1x?x8xi32, 1>)
     {k = 8 : i64, gate = "sigmoid", denominator_floor = 6.1e-05 : f32,
      scale = 2.5 : f32}
+  return
+}
+
+// A quantization with a prologue: its input scale, its input activation's
+// id (2: max(v, 0) squared), the gate's pointer and the gate activation's id
+// (1: sigmoid).
+// CHECK-LABEL: llvm.func @quantize_prologue(
+// CHECK: %[[SCALE:.*]] = llvm.mlir.constant(2.500000e-01 : f32) : f32
+// CHECK-NEXT: %[[RELU_SQR:.*]] = llvm.mlir.constant(2 : i64) : i64
+// CHECK: %[[SIGMOID:.*]] = llvm.mlir.constant(1 : i64) : i64
+// CHECK: llvm.call @wrap_quantize_q8_1({{.*}}, %[[SCALE]], %[[RELU_SQR]], %{{.*}}, %[[SIGMOID]]) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, f32, i64, !llvm.ptr, i64) -> i32
+func.func @quantize_prologue(%ctx: !hip.context, %x: memref<1x1x4x64xf32, 1>,
+                             %g: memref<1x1x4x64xf32, 1>,
+                             %q: memref<1x1x4x72xui8, 1>) {
+  hip.quantize_q8_1(%ctx) ins(%x : memref<1x1x4x64xf32, 1>)
+      gate(%g : memref<1x1x4x64xf32, 1>)
+      outs(%q : memref<1x1x4x72xui8, 1>)
+      {K = 64 : i64, input_activation = "relu_sqr", input_scale = 0.25 : f32}
   return
 }

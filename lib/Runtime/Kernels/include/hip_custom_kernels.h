@@ -4691,6 +4691,16 @@ HIP_KERNEL_API int hip_quantize_q8_1_row_scaled(
     float exponent_min, float exponent_max, float exp_scale,
     const float *multipliers);
 
+/* hip_quantize_q8_1 of the value act(activation * input_scale)
+ * (input_activation a hip_kquant_quantize_input_t: SiLU x / (1 + exp(-x)), or
+ * max(x, 0) squared) times gate_act(gate[i]) when `gate` is not null
+ * (gate_activation a hip_kquant_quantize_gate_t: the sigmoid
+ * 1 / (1 + exp(-g))), each step an F32 operation. */
+HIP_KERNEL_API int hip_quantize_q8_1_prologue(
+    void *stream, const float *activation, void *quantized_activation,
+    int64_t M, int64_t K, int64_t batch_count, float input_scale,
+    int input_activation, const float *gate, int gate_activation);
+
 /* residual = lhs + rhs, then RMSNorm(residual) * scale into Q8_1, and into
  * `normalized` as F32 when it is not null. With `rhs_scale` the addend is
  * RMSNorm(rhs) * rhs_scale (epsilon `rhs_epsilon`) instead: a sandwich
