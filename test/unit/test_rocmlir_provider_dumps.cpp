@@ -219,7 +219,8 @@ int main() {
   const fs::path originalCwd = fs::current_path(ec);
   fs::current_path(dumps, ec);
   if (ec) {
-    llvm::errs() << "cannot enter " << dumps << ": " << ec.message() << "\n";
+    llvm::errs() << "cannot enter " << dumps.string() << ": " << ec.message()
+                 << "\n";
     return 1;
   }
 
