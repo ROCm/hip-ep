@@ -398,6 +398,18 @@ OrtStatus *ORT_API_CALL MorphiZenEpFactory::CreateEpImpl(
            std::to_string(locked) + "; the EP uses one HIP device per process")
               .c_str());
     }
+    if (result == -1) {
+      return factory->ort_api.CreateStatus(
+          ORT_NOT_IMPLEMENTED,
+          "device_id is not supported: the host registers no hip_device "
+          "plugin");
+    }
+    if (result != 0) {
+      return factory->ort_api.CreateStatus(
+          ORT_FAIL, ("device_id " + value + ": HIP device request failed (" +
+                     std::to_string(result) + ")")
+                        .c_str());
+    }
     MY_LOG(1) << "CreateEpImpl: device_id " << value << " -> HIP device "
               << locked;
   } else {

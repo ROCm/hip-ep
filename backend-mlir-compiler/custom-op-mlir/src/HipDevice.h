@@ -21,8 +21,9 @@ int selectHipDevice(const uint64_t *luids = nullptr, size_t luid_count = 0,
 
 // Fixes the explicitly requested `ordinal` for the process, regardless of its
 // architecture. Returns a HipDeviceRequest value: Ok, Invalid when HIP has no
-// such device, or Conflict when another device is already fixed. `locked`
-// receives the fixed device, or -1.
+// such device, or Conflict when the process already uses another device, fixed
+// or used before any device was fixed. `locked` receives the device in use, or
+// -1.
 int requireHipDevice(int ordinal, int *locked);
 
 // Makes selectHipDevice() the calling thread's current HIP device.

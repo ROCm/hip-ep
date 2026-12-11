@@ -84,11 +84,11 @@ int pickHipDevice(const std::vector<HipDeviceCandidate> &candidates,
 
 HipDeviceRequest
 checkRequestedHipDevice(const std::vector<HipDeviceCandidate> &candidates,
-                        int locked, int ordinal) {
+                        int in_use, int ordinal) {
   if (findByOrdinal(candidates, ordinal) == nullptr) {
     return HipDeviceRequest::Invalid;
   }
-  if (locked >= 0 && locked != ordinal) {
+  if (in_use >= 0 && in_use != ordinal) {
     return HipDeviceRequest::Conflict;
   }
   return HipDeviceRequest::Ok;

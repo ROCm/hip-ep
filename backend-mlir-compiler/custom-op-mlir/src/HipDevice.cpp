@@ -83,8 +83,9 @@ int autoDevice() {
 
 std::mutex g_mutex;
 std::optional<int> g_locked;
-// Buffers allocated before the device is fixed stay on autoDevice(); fixing a
-// different device afterwards only logs a warning.
+// Buffers allocated before the device is fixed stay on autoDevice(); a
+// different device picked from a list afterwards only logs a warning, and an
+// explicitly requested one is refused.
 bool g_auto_used = false;
 
 } // namespace
@@ -128,20 +129,17 @@ int selectHipDevice(const uint64_t *luids, size_t luid_count,
 
 int requireHipDevice(int ordinal, int *locked) {
   std::lock_guard<std::mutex> lock(g_mutex);
+  const int in_use = g_locked ? *g_locked : (g_auto_used ? autoDevice() : -1);
   const HipDeviceRequest result =
-      checkRequestedHipDevice(candidates(), g_locked.value_or(-1), ordinal);
+      checkRequestedHipDevice(candidates(), in_use, ordinal);
   if (result == HipDeviceRequest::Ok && !g_locked) {
     g_locked = ordinal;
-    if (g_auto_used && ordinal != autoDevice()) {
-      LOG(WARNING) << "HIP device " << ordinal << " requested, but HIP device "
-                   << autoDevice() << " was already used before the request";
-    }
     if (hipdnn_ep::env_enabled("HIPDNN_EP_DEBUG")) {
       LOG(INFO) << "HIP device " << ordinal << " requested by device_id";
     }
   }
   if (locked != nullptr) {
-    *locked = g_locked.value_or(-1);
+    *locked = g_locked ? *g_locked : in_use;
   }
   return static_cast<int>(result);
 }
@@ -170,7 +168,7 @@ int requireHipDevice(int, int *locked) {
   if (locked != nullptr) {
     *locked = -1;
   }
-  return static_cast<int>(HipDeviceRequest::Ok);
+  return static_cast<int>(HipDeviceRequest::Invalid);
 }
 
 void useSelectedHipDevice() {}

@@ -36,10 +36,11 @@ int pickHipDevice(const std::vector<HipDeviceCandidate> &candidates,
 
 enum class HipDeviceRequest { Ok, Invalid, Conflict };
 
-// `locked` is the device already fixed for the process, or -1.
+// `in_use` is the device the process already uses (fixed, or used before any
+// device was fixed), or -1.
 HipDeviceRequest
 checkRequestedHipDevice(const std::vector<HipDeviceCandidate> &candidates,
-                        int locked, int ordinal);
+                        int in_use, int ordinal);
 
 } // namespace mlir_compilation::customop
 
