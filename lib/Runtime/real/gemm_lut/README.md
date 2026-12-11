@@ -159,6 +159,12 @@ not here.
 Other resolutions and batches miss the exact key and fall back to family reuse
 or the benchmark.
 
+Both tables apply to the hipBLASLt of the v0.5.4 SDK (1.5.0, `d0b176ed2`).
+`lut/gfx1151.json` was measured by the `gemm_lut_sweep` CI job on a Strix Halo
+runner. `lut/gfx1150.json` was measured locally on a Strix Point iGPU with the
+v0.5.2 SDK (`d0b176ed`), whose gfx1150 Tensile library is byte for byte the
+one v0.5.4 ships, and restamped after every row was checked to hit on v0.5.4.
+
 ## Runtime controls
 
 - `HIPDNN_EP_GEMM_LUT=0` skips the LUT. wrap_gemm then selects as before, which
