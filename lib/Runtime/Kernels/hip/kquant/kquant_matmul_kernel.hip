@@ -227,6 +227,79 @@ __global__ void quantizeQ8_1Kernel(const float *__restrict__ activation,
   }
 }
 
+// hip_quantize_q8_1_row_scaled's divisor of a row from its largest
+// magnitude: exp(expScale * clamp(ceil(logScale * log(amaxScale * amax)),
+// exponentMin, exponentMax)), each step one F32 operation as llama.cpp's graph
+// takes them (a power of two for expScale = ln 2).
+struct RowScale {
+  float amaxScale;
+  float logScale;
+  float exponentMin;
+  float exponentMax;
+  float expScale;
+};
+
+// A row per workgroup: its largest magnitude, the row's divisor into
+// `scales` (times the row's multiplier, when there are any), then each Q8
+// block of the row divided by it, one wave a block at a time as in
+// quantizeQ8_1Kernel.
+__global__ void quantizeQ8_1RowScaledKernel(
+    const float *__restrict__ activation, Q8_1Block *__restrict__ quantized,
+    float *__restrict__ scales, const float *__restrict__ multipliers,
+    int64_t K, int sumMode, RowScale rowScale) {
+  __shared__ float waveMaxima[kThreads / 32];
+  __shared__ float rowDivisor;
+  const int64_t row = blockIdx.x;
+  const float *values = activation + row * K;
+  const int lane = threadIdx.x % warpSize;
+  const int wave = threadIdx.x / warpSize;
+  const int waves = blockDim.x / warpSize;
+
+  float maximum = 0.0f;
+  for (int64_t i = threadIdx.x; i < K; i += blockDim.x)
+    maximum = fmaxf(maximum, fabsf(values[i]));
+  maximum = waveReduceMax(maximum);
+  if (lane == 0)
+    waveMaxima[wave] = maximum;
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    for (int w = 1; w < waves; ++w)
+      maximum = fmaxf(maximum, waveMaxima[w]);
+    float exponent = logf(maximum * rowScale.amaxScale);
+    exponent = ceilf(exponent * rowScale.logScale);
+    exponent = fmaxf(fminf(exponent, rowScale.exponentMax),
+                     rowScale.exponentMin);
+    const float divisor = expf(exponent * rowScale.expScale);
+    rowDivisor = divisor;
+    scales[row] = multipliers ? divisor * multipliers[row] : divisor;
+  }
+  __syncthreads();
+  const float divisor = rowDivisor;
+
+  const int64_t blocksPerRow = K / 32;
+  for (int64_t block = wave; block < blocksPerRow; block += waves) {
+    const float value = lane < 32 ? values[block * 32 + lane] / divisor : 0.0f;
+    float blockMaximum = waveReduceMax(fabsf(value));
+    blockMaximum = __shfl(blockMaximum, 0);
+    const float scale = blockMaximum / 127.0f;
+    int quant = scale == 0.0f ? 0 : static_cast<int>(roundf(value / scale));
+    quant = quant < -127 ? -127 : (quant > 127 ? 127 : quant);
+    const int quantizedSum = waveReduceSum(quant);
+    Q8_1Block &out = quantized[row * blocksPerRow + block];
+    if (lane < 32)
+      out.qs[lane] = static_cast<int8_t>(quant);
+    if (lane == 0) {
+      out.d = floatToHalfBits(scale);
+      if (sumMode == kSumIntegerForOneRow) {
+        const int16_t signedSum = static_cast<int16_t>(quantizedSum);
+        __builtin_memcpy(&out.s, &signedSum, sizeof(signedSum));
+      } else {
+        out.s = floatToHalfBits(scale * static_cast<float>(quantizedSum));
+      }
+    }
+  }
+}
+
 // A row per workgroup of Threads: as many waves as there are, each Q8 block
 // of the row one wave's, so each wave quantizes K / 32 / waves of them one
 // after another.
@@ -2132,6 +2205,59 @@ extern "C" int hip_quantize_q8_1(void *stream, const float *activation,
   return launchQuantizeQ8_1(stream, activation,
                             static_cast<Q8_1Block *>(quantizedActivation), M, K,
                             batchCount, waveSize, kSumIntegerForOneRow);
+}
+
+extern "C" int hip_quantize_q8_1_row_scaled(
+    void *stream, const float *activation, void *quantizedActivation,
+    float *scales, int64_t rows, int64_t K, float amaxScale, float logScale,
+    float exponentMin, float exponentMax, float expScale,
+    const float *multipliers) {
+  if (!activation || !quantizedActivation || !scales) {
+    std::fprintf(stderr,
+                 "[custom_kernels] hip_quantize_q8_1_row_scaled: null tensor\n");
+    return -1;
+  }
+  int64_t totalRows = 0;
+  if (!validRowCount(rows, 1, totalRows) || K <= 0 ||
+      K % kQ8BlockElements != 0 ||
+      rows > static_cast<int64_t>(std::numeric_limits<unsigned>::max())) {
+    std::fprintf(stderr,
+                 "[custom_kernels] hip_quantize_q8_1_row_scaled: dimensions "
+                 "must be positive and K must be divisible by 32\n");
+    return -1;
+  }
+  if (reinterpret_cast<uintptr_t>(quantizedActivation) % alignof(Q8_1Block) !=
+      0) {
+    std::fprintf(stderr,
+                 "[custom_kernels] hip_quantize_q8_1_row_scaled: output is "
+                 "not Q8_1-aligned\n");
+    return -1;
+  }
+  size_t ignoredBytes = 0;
+  if (!q8ScratchSize(rows, K, 1, ignoredBytes)) {
+    std::fprintf(stderr,
+                 "[custom_kernels] hip_quantize_q8_1_row_scaled: Q8_1 byte "
+                 "size overflow\n");
+    return -1;
+  }
+  const int waveSize = deviceWaveSize();
+  if ((waveSize != 32 && waveSize != 64) || kThreads % waveSize != 0) {
+    std::fprintf(stderr,
+                 "[custom_kernels] hip_quantize_q8_1_row_scaled: unsupported "
+                 "wave size %d\n",
+                 waveSize);
+    return -1;
+  }
+  const RowScale rowScale{amaxScale, logScale, exponentMin, exponentMax,
+                          expScale};
+  (void)hipGetLastError();
+  hipLaunchKernelGGL(quantizeQ8_1RowScaledKernel,
+                     dim3(static_cast<unsigned>(rows)), dim3(kThreads), 0,
+                     static_cast<hipStream_t>(stream), activation,
+                     static_cast<Q8_1Block *>(quantizedActivation), scales,
+                     multipliers, K,
+                     resolveQ8SumMode(kSumIntegerForOneRow, rows), rowScale);
+  return static_cast<int>(hipGetLastError());
 }
 
 extern "C" int hip_skip_rms_norm_q8_1(

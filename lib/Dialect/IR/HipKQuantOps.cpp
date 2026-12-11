@@ -13,6 +13,7 @@
 #include "hip/Dialect/IR/HipDialect.h"
 #include "hip/Dialect/IR/HipKQuant.h"
 #include "hip/moe_route_abi.h"
+#include "mlir/IR/TypeUtilities.h"
 
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/Sequence.h"
@@ -265,6 +266,7 @@ LogicalResult verifyRoutedOperands(Operation *operation, Value activation,
   }
 
 DEFINE_DPS_METHODS(QuantizeQ8_1Op, getOutputMutable)
+DEFINE_DPS_METHODS(QuantizeQ8_1RowScaledOp, getOutputsMutable)
 DEFINE_DPS_METHODS(SkipRmsNormQ8_1Op, getOutputsMutable)
 DEFINE_DPS_METHODS(KQuantMatmulOp, getOutputMutable)
 DEFINE_DPS_METHODS(KQuantMatmulQ8_1Op, getOutputMutable)
@@ -307,6 +309,57 @@ LogicalResult QuantizeQ8_1Op::verify() {
   if (failed(verifyQ8Activation(*this, outputType, k)) ||
       failed(verifyRowPrefix(*this, activationType, outputType)))
     return failure();
+  return success();
+}
+
+LogicalResult QuantizeQ8_1RowScaledOp::verify() {
+  if (getOutputs().size() != 2)
+    return emitOpError(
+        "requires two outputs: the Q8_1 rows and their divisors");
+  if (failed(verifyDpsMode(*this)))
+    return failure();
+  for (Value output : getOutputs())
+    if (!hasIdentityMemRefLayout(output))
+      return emitOpError("requires identity-layout output memrefs");
+
+  auto activationType = cast<ShapedType>(getActivation().getType());
+  auto outputType = cast<ShapedType>(getOutputs()[0].getType());
+  auto scalesType = cast<ShapedType>(getOutputs()[1].getType());
+  if (!activationType.getElementType().isF32() ||
+      !outputType.getElementType().isUnsignedInteger(8) ||
+      !scalesType.getElementType().isF32())
+    return emitOpError(
+        "requires an f32 activation, a ui8 output and f32 divisors");
+  const int64_t rank = activationType.getRank();
+  if (rank < 2 || outputType.getRank() != rank || scalesType.getRank() != rank)
+    return emitOpError("requires a rank >= 2 activation and equal-rank "
+                       "outputs");
+  const int64_t k = getK();
+  if (k <= 0 || k % kquant::kQ8_1BlockElements != 0)
+    return emitOpError("requires K to be a positive multiple of 32");
+  if (activationType.getShape().back() != k)
+    return emitOpError("requires the activation's innermost dimension to be K");
+  if (failed(verifyQ8Activation(*this, outputType, k)) ||
+      failed(verifyRowPrefix(*this, activationType, outputType)) ||
+      failed(verifyRowPrefix(*this, activationType, scalesType)))
+    return failure();
+  if (scalesType.getShape().back() != 1)
+    return emitOpError("requires one divisor a row");
+  if (Value multipliers = getMultipliers()) {
+    auto multipliersType = cast<ShapedType>(multipliers.getType());
+    if (!multipliersType.getElementType().isF32() ||
+        multipliersType.getRank() != rank ||
+        failed(mlir::verifyCompatibleShape(multipliersType.getShape(),
+                                           scalesType.getShape())))
+      return emitOpError("requires f32 multipliers of the divisors' shape");
+  }
+  for (FloatAttr value :
+       {getAmaxScaleAttr(), getLogScaleAttr(), getExponentMinAttr(),
+        getExponentMaxAttr(), getExpScaleAttr()})
+    if (!value.getValue().isFinite())
+      return emitOpError("requires finite scales and exponent bounds");
+  if (getExponentMin().convertToFloat() > getExponentMax().convertToFloat())
+    return emitOpError("requires exponent_min <= exponent_max");
   return success();
 }
 
