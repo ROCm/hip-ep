@@ -27,7 +27,7 @@ int wrap_gather_elements(RuntimeState *state, void *data, void *indices,
       state);
 
   if (!state || !data || !indices || !output || !data_shape || !indices_shape) {
-    RUNTIME_DEBUG_LOG("[REAL] wrap_gather_elements: null argument\n");
+    fprintf(stderr, "error: [REAL] wrap_gather_elements: null argument\n");
     return -1;
   }
 

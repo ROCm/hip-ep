@@ -54,6 +54,7 @@ set(_kernel_sources
     hip/swish_kernel.hip
     hip/pow_kernel.hip
     hip/swiglu_kernel.hip
+    hip/geglu_kernel.hip
     hip/softplus_kernel.hip
     hip/elementwise_where_kernel.hip
     hip/qelementwise_kernel.hip
@@ -99,6 +100,7 @@ set(_kernel_sources
     hip/global_pool_kernel.hip
     hip/matmul_nbits_kernel.hip
     hip/gemv_f16_kernel.hip
+    hip/gemv_f32_kernel.hip
     hip/dequant_bnb4_kernel.hip
     hip/qmoe_kernel.hip
     hip/qmoe_ragged_mm_kernel.hip
@@ -119,6 +121,7 @@ set(_kernel_sources
     hip/nonzero_kernel.hip
     hip/strided_copy_kernel.hip
     hip/concat_kernel.hip
+    hip/tensor_scatter_kernel.hip
 )
 # The kernels of llama.cpp's ggml path, built with it (HIPDNN_EP_BUILD_GGML).
 set(_ggml_kernel_sources
@@ -266,6 +269,9 @@ endif()
 if(HIP_EP_RING_ENABLED)
     list(APPEND _kernel_sources hip/ring/ring_gqa.hip)
 endif()
+if(HIP_EP_KV_PARETO_ENABLED)
+    list(APPEND _kernel_sources hip/kv_pareto/kv_pareto_k8v8.hip)
+endif()
 
 foreach(_arch IN LISTS HIP_ARCHITECTURES)
     set(_ring_device_enabled 0)
@@ -279,6 +285,19 @@ foreach(_arch IN LISTS HIP_ARCHITECTURES)
         list(APPEND _ring_compile_options
             -DHIP_EP_RING_ENABLED=${HIP_EP_RING_ENABLED}
             -DHIP_EP_RING_DEVICE_ENABLED=${_ring_device_enabled})
+    endif()
+    # KV-Pareto is validated on Strix Halo. gfx11-generic also runs there, so
+    # the release slice carries the kernels too; the gfx1151 device guard in
+    # kv_pareto_k8v8.hip still rejects other GPUs. Other slices get stubs.
+    set(_kv_pareto_device_enabled 0)
+    if(_arch STREQUAL "gfx1151" OR _arch STREQUAL "gfx11-generic")
+        set(_kv_pareto_device_enabled 1)
+    endif()
+    set(_kv_pareto_compile_options "")
+    if(HIP_EP_KV_PARETO_ENABLED)
+        list(APPEND _kv_pareto_compile_options
+            -DHIP_EP_KV_PARETO_ENABLED=${HIP_EP_KV_PARETO_ENABLED}
+            -DHIP_EP_KV_PARETO_DEVICE_ENABLED=${_kv_pareto_device_enabled})
     endif()
     set(_compile_options ${_ring_compile_options})
     if(HIPDNN_EP_BUILD_GGML)
@@ -309,7 +328,7 @@ foreach(_arch IN LISTS HIP_ARCHITECTURES)
             # flatbuffers is header-only for reading, so no link library needed.
             ${CMAKE_BINARY_DIR}/schemas
             $<TARGET_PROPERTY:flatbuffers::flatbuffers,INTERFACE_INCLUDE_DIRECTORIES>
-        COMPILE_OPTIONS ${_compile_options}
+        COMPILE_OPTIONS ${_compile_options} ${_kv_pareto_compile_options}
         OFFLOAD_ARCHS
             ${_arch}
         DEPENDS
@@ -317,6 +336,9 @@ foreach(_arch IN LISTS HIP_ARCHITECTURES)
     )
     if(NOT WIN32)
         target_compile_options(${_target} PRIVATE ${_compile_options})
+    endif()
+    if(HIP_EP_KV_PARETO_ENABLED AND NOT WIN32)
+        target_compile_options(${_target} PRIVATE ${_kv_pareto_compile_options})
     endif()
     set_target_properties(${_target} PROPERTIES
         OUTPUT_NAME custom_kernels_${_arch}

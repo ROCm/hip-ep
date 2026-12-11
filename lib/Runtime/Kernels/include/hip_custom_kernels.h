@@ -929,6 +929,13 @@ HIP_KERNEL_API int hip_swiglu_clamped(void *stream, const void *gate,
                                       int64_t num_elements, int hip_dtype,
                                       float alpha, float beta, float limit);
 
+/* hip_geglu: output[r, j] = input[r, j] * gelu(input[r, half_cols + j]) with
+ * the exact (erf) GELU, over a contiguous [rows, 2 * half_cols] input and a
+ * [rows, half_cols] output. f16 / f32 storage, f32 math. Returns 0 on
+ * success, non-zero hipError_t (or -1 for an unsupported dtype) on failure. */
+HIP_KERNEL_API int hip_geglu(void *stream, const void *input, void *output,
+                             int64_t rows, int64_t half_cols, int hip_dtype);
+
 /* =========================================================================
  * Softplus activation
  * =========================================================================
@@ -3037,6 +3044,32 @@ HIP_KERNEL_API int hip_matmul_nbits_dp4a_group(
     const int64_t* N, int64_t K, int64_t block_size, int epilogue,
     int quantize_a, void* a_qb_scratch, void* a_scale_scratch);
 
+/**
+ * hip_matmul_nbits_dp4a_group (HIP_MATMUL_GROUP_EPI_CONCAT) for 2..8
+ * activation rows, the rows of a speculative verify call: one quantization of
+ * the M rows into the scratch and one launch for every segment. In lookup
+ * mode a segment's output is bit for bit what hip_matmul_nbits_dp4a gives for
+ * it alone (the same block size, so the same summation order).
+ *   A         : fp16 [M, K]
+ *   out[s]    : fp16 [M, N[s]]
+ *   a_qb_scratch    : >= M*K bytes
+ *   a_scale_scratch : >= M*K/block_size floats
+ * B, scales, zp_u8, N, K and block_size as for hip_matmul_nbits_dp4a_group.
+ * Returns a hipError_t; hipErrorInvalidValue for a group
+ * hip_matmul_nbits_dp4a_group_rows_supported refuses.
+ */
+HIP_KERNEL_API int hip_matmul_nbits_dp4a_group_rows(
+    void* stream, const void* A, int64_t M, int nseg, const void* const* B,
+    const void* const* scales, const void* const* zp_u8, void* const* out,
+    const int64_t* N, int64_t K, int64_t block_size,
+    void* a_qb_scratch, void* a_scale_scratch);
+
+/* 1 when hip_matmul_nbits_dp4a_group_rows takes this shape, else 0: 2..8
+ * rows, K a multiple of 32 and of a power-of-two block_size >= 32, and K past
+ * the range where hip_matmul_nbits_dp4a runs its column-per-thread kernel. */
+HIP_KERNEL_API int hip_matmul_nbits_dp4a_group_rows_supported(
+    int64_t M, int64_t K, int64_t block_size);
+
 /** out[i] = silu(gate[i]) * up[i], fp16, n elements. `out` may be `gate`. */
 HIP_KERNEL_API int hip_matmul_nbits_silu_mul(void* stream, const void* gate,
                                              const void* up, void* out,
@@ -4113,6 +4146,20 @@ HIP_KERNEL_API int hip_concat(void *stream, void *dst, int num_inputs,
                               const int64_t *src_widths, int64_t outer,
                               int64_t elem_size);
 
+// hip.tensor_scatter row writes into a [batch, outer, axis_size, row] buffer:
+// output[b, o, w, :] = updates[b, o, t, :] for t < update_len, where w is
+// offsets[b] + t (device int64 [batch], null = 0), taken modulo axis_size
+// when `circular`; update_len <= axis_size. A linear write outside
+// [0, axis_size) is dropped and sets *device_error_flag (if not null) to -1.
+// row_bytes is the byte size of one row. Does not copy the source data into
+// output.
+HIP_KERNEL_API int hip_tensor_scatter(void *stream, void *output,
+                                      const void *updates,
+                                      const int64_t *offsets, int64_t batch,
+                                      int64_t outer, int64_t axis_size,
+                                      int64_t update_len, int64_t row_bytes,
+                                      int circular, int *device_error_flag);
+
 /* =========================================================================
  * Causal Depthwise 1D Conv -- single-step "decode" path
  * =========================================================================
@@ -4553,6 +4600,12 @@ HIP_KERNEL_API int hip_conv_transpose(
 HIP_KERNEL_API int hip_gemv_f16_kn(void* stream, const void* a, const void* B,
                                    void* out, int64_t K, int64_t N);
 
+// fp32 GEMV out[n] = a[K] . B[n, :] with B row-major [N, K] (K contiguous),
+// fp32 accumulation: a one-row MatMul against a transposed B. float4 loads
+// when K is a multiple of 4 and a and B are 16-byte aligned.
+HIP_KERNEL_API int hip_gemv_f32_nk(void* stream, const void* a, const void* B,
+                                   void* out, int64_t K, int64_t N);
+
 /* =========================================================================
  * WMMA GEMM (Small-M Matrix Multiply via Wave Matrix Multiply-Accumulate)
  * =========================================================================
@@ -4579,6 +4632,55 @@ HIP_KERNEL_API int hip_gemv_f16_kn(void* stream, const void* a, const void* B,
  */
 HIP_KERNEL_API int hip_gemm_wmma_fp16(void* stream, const void* A, const void* B,
                        void* C, int M, int K, int N);
+
+/* ==================================================================
+ * KV-Pareto KV-cache codecs (hip/kv_pareto/). Experimental: compiled by
+ * default (HIP_EP_ENABLE_KV_PARETO=ON), inference opt-in through
+ * HIPDNN_EP_USE_KV_PARETO=1. Implemented: per-token k8v8_g32_planar_v1.
+ * =========================================================================
+ *
+ * The codec lives inside the GQA cache tensors: each [1, 4, C, 140] FP16
+ * carrier tensor holds 4*C*280 bytes as a planar block of INT8 payload
+ * [4][C][256], BF16 scales [4][C][8] and INT8 zero points [4][C][8] (asymmetric
+ * per token, KV head and 32-channel group). Geometry: batch 1, 4 KV heads,
+ * head dimension 256, 16 or 24 query heads, FP16 activations, causal,
+ * C <= 262272 (a 256K prompt plus 128 generated tokens), at most 262144 new
+ * tokens per call. Return 0 on success and -1 on invalid arguments, an
+ * unsupported device or a launch failure. */
+#define HIP_EP_KV_PARETO_K8V8_WIDTH 140 /* FP16 carriers per token and head */
+/* Validated bounds, the same as Ring attention's (hip-ep PR #1366). */
+#define HIP_EP_KV_PARETO_MAX_CAPACITY 262272
+#define HIP_EP_KV_PARETO_MAX_NEW_TOKENS 262144
+/* 1 when this kernel library carries KV-Pareto device code and the current
+ * device is a validated target (gfx1151). */
+HIP_KERNEL_API int hip_kv_pareto_device_supported(void);
+HIP_KERNEL_API int hip_kv_pareto_k8v8_supported(int num_heads, int kv_num_heads,
+                                                int head_dim);
+/* Workspace bytes hip_kv_pareto_k8v8_gqa needs for this call (0 = unsupported). */
+HIP_KERNEL_API size_t hip_kv_pareto_k8v8_workspace(int num_heads, int seq_q,
+                                                   int past);
+/* Quantize `count` BSHD FP16 K/V tokens into cache rows [start, start+count). */
+HIP_KERNEL_API int hip_kv_pareto_k8v8_encode(void* stream, const void* key,
+                                             const void* value, void* k_cache,
+                                             void* v_cache, int start,
+                                             int count, int capacity);
+/* One GQA call over a K8V8 KV-Pareto cache; picks the phase itself.
+ * Q/K/V/output are BSHD FP16 with seq_q rows; `past` packed rows are already
+ * in the cache.
+ *   seq_q == 1 && past > 0: decode over packed history + direct current K/V;
+ *                           writes packed row `past`.
+ *   otherwise:              prefill over [dequantized history | direct new
+ *                           K/V]; writes packed rows [past, past + seq_q).
+ * prefill_config: optional {hb, qw, mt, bkv, nd} for the v8x flash prefill
+ * (hip_gqa_flash_prefill_v3_configured); NULL self-tunes online. */
+HIP_KERNEL_API int hip_kv_pareto_k8v8_gqa(void* stream, const void* query,
+                                          const void* key, const void* value,
+                                          void* k_cache, void* v_cache,
+                                          void* output, int num_heads,
+                                          int seq_q, int past, int capacity,
+                                          float scale, void* workspace,
+                                          size_t bytes,
+                                          const int* prefill_config);
 
 /* ===================================================================
  * K-quant projections and token-major GQA (hip/kquant, hip/token_major_gqa)
@@ -4618,6 +4720,33 @@ HIP_KERNEL_API int hip_kquant_swiglu_q8_1(
     const void *up_weights, float *output, int64_t M, int64_t N, int64_t K,
     int64_t batch_count, int gate_format_id, int up_format_id,
     void *output_scratch, size_t output_scratch_size);
+
+/* A mixture of experts' products (GGML's MUL_MAT_ID). Packed weights are
+ * [E, N, K]: expert_count matrices one after another. expert_ids [T, S] chose
+ * an expert per route; route s of token t reads Q8_1 activation row
+ * (t, s % activation_routes) of [T, R, K]. Expert ids out of range set
+ * `device_error_flag` (an int on the device) and write NaN. */
+HIP_KERNEL_API int hip_kquant_mul_mat_id_q8_1(
+    void *stream, const void *quantized_activations, const void *packed_weights,
+    const int32_t *expert_ids, float *output, int64_t token_count,
+    int64_t activation_routes, int64_t selected_experts, int64_t expert_count,
+    int64_t N, int64_t K, int format_id, void *device_error_flag);
+
+/* SiLU(gate projection) * up projection of each route, output [T, S, N]. */
+HIP_KERNEL_API int hip_kquant_mul_mat_id_swiglu_q8_1(
+    void *stream, const void *quantized_activations, const void *gate_weights,
+    const void *up_weights, const int32_t *expert_ids, float *output,
+    int64_t token_count, int64_t activation_routes, int64_t selected_experts,
+    int64_t expert_count, int64_t N, int64_t K, int gate_format_id,
+    int up_format_id, void *device_error_flag);
+
+/* Each token's S routes (activations [T, S, K]) by their experts, each times
+ * route_weights [T, S], added in route order: output [T, N]. */
+HIP_KERNEL_API int hip_kquant_mul_mat_id_weighted_sum_q8_1(
+    void *stream, const void *quantized_activations, const void *packed_weights,
+    const int32_t *expert_ids, const float *route_weights, float *output,
+    int64_t token_count, int64_t selected_experts, int64_t expert_count,
+    int64_t N, int64_t K, int format_id, void *device_error_flag);
 
 /* The F32 activation is quantized into `q8_1_scratch` on the way. */
 HIP_KERNEL_API int hip_kquant_matmul(
@@ -4705,6 +4834,7 @@ HIP_KERNEL_API int hip_paged_attention(
     int64_t num_heads, int64_t kv_num_heads, int64_t num_tokens,
     int64_t head_size, int64_t batch, int64_t num_blocks, int64_t block_size,
     int64_t max_blocks, float scale, void *scratch, size_t scratch_bytes);
+
 
 #ifdef __cplusplus
 }

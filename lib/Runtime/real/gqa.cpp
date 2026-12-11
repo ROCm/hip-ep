@@ -188,6 +188,9 @@ static constexpr int kFlashDecodeMaxSplits = 64;
 static inline bool flash_decode_geometry_ok(int64_t H, int64_t G, int64_t d) {
   if (G <= 0)
     return false;
+  // Absorbed multi-head latent attention (gqa_flash_decode_wide_kernel).
+  if (d == 320 && H == 32 * G)
+    return true;
   if (d != 64 && d != 96 && d != 128 && d != 256)
     return false;
   int64_t hpg = H / G;
@@ -568,8 +571,8 @@ static int gqa_forward_fused(
     if (!flash_decode_geometry_ok(H, G, d)) {
       fprintf(stderr,
               "gqa_forward_fused (decode): unsupported geometry H=%lld G=%lld "
-              "d=%lld (HpG must be 1/2/3/4/5/6/8/16 and d 64/96/128/256, or "
-              "HpG 9 at d 128)\n",
+              "d=%lld (HpG must be 1/2/3/4/5/6/8/16 and d 64/96/128/256, "
+              "HpG 9 at d 128, or HpG 32 at d 320)\n",
               (long long)H, (long long)G, (long long)d);
       return -1;
     }
@@ -2885,7 +2888,8 @@ static bool classify_kv_cache(int64_t k_quant_type, int64_t v_quant_type,
   // K and V share one typed cache buffer, so they must use the same scheme.
   if (k_quant_type != v_quant_type) {
     fprintf(stderr,
-            "wrap_group_query_attention: mixed KV quantization not supported "
+            "error: wrap_group_query_attention: mixed KV quantization not "
+            "supported "
             "(k_quant_type=%lld v_quant_type=%lld)\n",
             (long long)k_quant_type, (long long)v_quant_type);
     return false;
@@ -2901,7 +2905,7 @@ static bool classify_kv_cache(int64_t k_quant_type, int64_t v_quant_type,
   // Future schemes (int4 per-channel, fp8, per-tensor, ...) would add branches
   // above. Anything not matched is rejected.
   fprintf(stderr,
-          "wrap_group_query_attention: unsupported KV quantization "
+          "error: wrap_group_query_attention: unsupported KV quantization "
           "(k_quant_type=%lld v_quant_type=%lld bit_width=%lld "
           "k_scale=%d v_scale=%d); only symmetric per-channel int8 "
           "(quant_type=PER_CHANNEL=2, bit_width=8) is supported\n",
@@ -3108,18 +3112,20 @@ int wrap_group_query_attention_host_length(
       state);
 
   if (!state) {
-    fprintf(stderr, "wrap_group_query_attention: null state\n");
+    fprintf(stderr, "error: wrap_group_query_attention: null state\n");
     return -1;
   }
   if (!query || !output) {
-    fprintf(stderr, "wrap_group_query_attention: null required argument\n");
+    fprintf(stderr,
+            "error: wrap_group_query_attention: null required argument\n");
     return -1;
   }
   if (kv_num_heads <= 0 || num_heads % kv_num_heads != 0) {
-    fprintf(stderr,
-            "wrap_group_query_attention: num_heads (%lld) must be divisible "
-            "by kv_num_heads (%lld)\n",
-            (long long)num_heads, (long long)kv_num_heads);
+    fprintf(
+        stderr,
+        "error: wrap_group_query_attention: num_heads (%lld) must be divisible "
+        "by kv_num_heads (%lld)\n",
+        (long long)num_heads, (long long)kv_num_heads);
     return -1;
   }
 
@@ -3131,7 +3137,8 @@ int wrap_group_query_attention_host_length(
   // legacy decomposed pipeline reads/writes them as the BNSD KV cache).
   //===------------------------------------------------------------------===//
   if (position_ids != nullptr) {
-    fprintf(stderr, "wrap_group_query_attention: position_ids not supported\n");
+    fprintf(stderr,
+            "error: wrap_group_query_attention: position_ids not supported\n");
     return -1;
   }
   // rotary_dim is twice the cos/sin cache width. Dims [rotary_dim, head_dim)
@@ -3163,7 +3170,8 @@ int wrap_group_query_attention_host_length(
     return -1;
   const bool kv_quantized = (kv_format != KvCacheFormat::Fp16);
   if (output_qk != nullptr || qk_output != 0) {
-    fprintf(stderr, "wrap_group_query_attention: qk_output not supported\n");
+    fprintf(stderr,
+            "error: wrap_group_query_attention: qk_output not supported\n");
     return -1;
   }
   // key_bias rows are read at every key below the present length, so a shorter
@@ -3173,7 +3181,7 @@ int wrap_group_query_attention_host_length(
        (key_bias_batch != 1 && key_bias_batch != batch_size) ||
        key_bias_len < seq_len_kv)) {
     fprintf(stderr,
-            "wrap_group_query_attention: invalid key_bias [%lld, %lld] "
+            "error: wrap_group_query_attention: invalid key_bias [%lld, %lld] "
             "(batch=%lld seq_len_kv=%lld attention_bias=%d no_causal=%d)\n",
             (long long)key_bias_batch, (long long)key_bias_len,
             (long long)batch_size, (long long)seq_len_kv,
@@ -3190,14 +3198,15 @@ int wrap_group_query_attention_host_length(
   // end of key/value.
   if (key != nullptr && past_key != nullptr && no_causal == 0 &&
       seq_len_new_kv != 0 && seq_len_new_kv != seq_len_q) {
-    fprintf(stderr,
-            "wrap_group_query_attention: key/value length %lld must be 0 or "
-            "match the query length %lld when a causal past cache is given\n",
-            (long long)seq_len_new_kv, (long long)seq_len_q);
+    fprintf(
+        stderr,
+        "error: wrap_group_query_attention: key/value length %lld must be 0 or "
+        "match the query length %lld when a causal past cache is given\n",
+        (long long)seq_len_new_kv, (long long)seq_len_q);
     return -1;
   }
   if (!reuse_past_kv && (!present_key || !present_value)) {
-    fprintf(stderr, "wrap_group_query_attention: GQA requires "
+    fprintf(stderr, "error: wrap_group_query_attention: GQA requires "
                     "present_key/present_value KV cache\n");
     return -1;
   }
@@ -3205,7 +3214,7 @@ int wrap_group_query_attention_host_length(
   hipStream_t stream =
       static_cast<hipStream_t>(hipdnn_ep_state_get_stream(state));
   if (!stream) {
-    fprintf(stderr, "wrap_group_query_attention: null stream\n");
+    fprintf(stderr, "error: wrap_group_query_attention: null stream\n");
     return -1;
   }
 
@@ -3256,9 +3265,10 @@ int wrap_group_query_attention_host_length(
   // supported geometry; prefill implements it at D64, D96 and D128.
   const bool window_ok = is_decode || local_window_size <= 0 ||
                          head_dim == 64 || head_dim == 96 || head_dim == 128;
-  // The per-key bias is applied by every decode kernel and by v6x prefill,
-  // which builds it at D128 only.
-  const bool key_bias_ok = key_bias == nullptr || is_decode || head_dim == 128;
+  // The per-key bias is applied by every decode kernel except the wide one
+  // (D320), and by v6x prefill, which builds it at D128 only.
+  const bool key_bias_ok =
+      key_bias == nullptr || (is_decode && head_dim != 320) || head_dim == 128;
   // The whole fused path (gqa_forward_fused, including the sink and windowed
   // prefill kernels above) is built on the RDNA-only WMMA intrinsics, which
   // trap on CDNA (wave64, e.g. MI350). Route wave64 to the decomposed hipBLASLt
@@ -3267,8 +3277,9 @@ int wrap_group_query_attention_host_length(
   // Only the decomposed pipeline implements reuse_past_kv, so it bypasses
   // fused below.
   if (reuse_past_kv && kv_quantized) {
-    fprintf(stderr, "wrap_group_query_attention: a zero-length key/value over "
-                    "a quantized KV cache is not supported\n");
+    fprintf(stderr,
+            "error: wrap_group_query_attention: a zero-length key/value over "
+            "a quantized KV cache is not supported\n");
     return -1;
   }
   const bool fused_geometry = !reuse_past_kv && no_causal == 0 && window_ok &&
@@ -3292,11 +3303,11 @@ int wrap_group_query_attention_host_length(
   // would only report fused_supported=0, pointing a reader at the feature gates
   // (causal / window / sink / bias) instead of the real reason.
   if (kv_quantized && hipdnn_device_is_wave64()) {
-    fprintf(
-        stderr,
-        "wrap_group_query_attention: quantized KV cache is not supported on "
-        "wave64 devices (CDNA, e.g. MI350) -- its kernels are on the WMMA "
-        "fused path, which is RDNA-only. Use an fp16 KV cache.\n");
+    fprintf(stderr,
+            "error: wrap_group_query_attention: quantized KV cache is not "
+            "supported on "
+            "wave64 devices (CDNA, e.g. MI350) -- its kernels are on the WMMA "
+            "fused path, which is RDNA-only. Use an fp16 KV cache.\n");
     return -1;
   }
 
@@ -3308,7 +3319,8 @@ int wrap_group_query_attention_host_length(
       (!fused_supported ||
        (head_dim != 64 && head_dim != 96 && head_dim != 128))) {
     fprintf(stderr,
-            "wrap_group_query_attention: quantized KV cache requires the fused "
+            "error: wrap_group_query_attention: quantized KV cache requires "
+            "the fused "
             "path (fp16 or fp32-cast-to-fp16, causal, no attention bias, any "
             "window/sink only where the fused kernels implement it, head_dim "
             "64, 96 or 128); got fused_supported=%d fp32_adapter=%d elem=%lld "
@@ -3344,7 +3356,8 @@ int wrap_group_query_attention_host_length(
     hipblasLtHandle_t ltHandle = static_cast<hipblasLtHandle_t>(
         hipdnn_ep_state_get_hipblas_handle(state));
     if (!ltHandle) {
-      fprintf(stderr, "wrap_group_query_attention: null hipblas handle\n");
+      fprintf(stderr,
+              "error: wrap_group_query_attention: null hipblas handle\n");
       return -1;
     }
     RUNTIME_DEBUG_LOG(
@@ -3556,6 +3569,217 @@ static bool tq4_load_constants(RuntimeState *state, GqaState *gs) {
   return true;
 }
 
+static const char kK8V8Codec[] = "k8v8_g32_planar_v1";
+// 280 B per token and KV head: 256 INT8 codes + 8 BF16 scales + 8 INT8 zeros.
+#if HIP_EP_KV_PARETO_ENABLED != 0
+static constexpr int64_t kK8V8Width = HIP_EP_KV_PARETO_K8V8_WIDTH;
+static constexpr int64_t kK8V8MaxCapacity = HIP_EP_KV_PARETO_MAX_CAPACITY;
+static constexpr int64_t kK8V8MaxPrefill = HIP_EP_KV_PARETO_MAX_NEW_TOKENS;
+
+// Set before starting inference. Only an explicit "1" opts in; the value is
+// cached on first use. Building KV-Pareto never changes the default path.
+static bool kv_pareto_requested() {
+  static const bool enabled = [] {
+    const char *value = std::getenv("HIPDNN_EP_USE_KV_PARETO");
+    return value && std::strcmp(value, "1") == 0;
+  }();
+  return enabled;
+}
+#endif
+
+static int gqa_codec_error(RuntimeState *state, const char *message) {
+  fprintf(stderr, "GQA KV cache codec: %s\n", message);
+  if (void *flag =
+          state ? hipdnn_ep_state_get_error_flag_device_ptr(state) : nullptr)
+    (void)hipMemsetAsync(
+        flag, 0xff, sizeof(int),
+        static_cast<hipStream_t>(hipdnn_ep_state_get_stream(state)));
+  return -1;
+}
+
+#if HIP_EP_KV_PARETO_ENABLED != 0
+//===----------------------------------------------------------------------===//
+// KV-Pareto per-token codec k8v8_g32_planar_v1: Qwen3.8-27B H24/G4/D256 and
+// Qwen3.5-4B H16/G4/D256. The runtime only validates the contract and hands the
+// call to hip_kv_pareto_k8v8_gqa (Kernels/hip/kv_pareto/kv_pareto_k8v8.hip),
+// which picks prefill or decode itself. Prefill semantics: [dequantized packed
+// history | direct FP16 new K/V]; decode: packed history + direct FP16 current
+// token. The new rows are encoded into the shared cache; old packed rows are
+// never rewritten.
+//===----------------------------------------------------------------------===//
+static int k8v8_forward(
+    RuntimeState *state, int op_state_slot, void *query, void *key, void *value,
+    void *past_key, void *past_value, void *seqlens_k, void *total_seq_len,
+    void *cos_cache, void *sin_cache, void *position_ids, void *attention_bias,
+    void *head_sink, void *k_scale, void *v_scale, void *output,
+    void *present_key, void *present_value, void *output_qk, int64_t num_heads,
+    int64_t kv_num_heads, float scale, int64_t do_rotary,
+    int64_t rotary_interleaved, float softcap, int64_t local_window_size,
+    int64_t smooth_softmax, int64_t qk_output, int64_t k_quant_type,
+    int64_t v_quant_type, int64_t kv_cache_bit_width, int32_t no_causal,
+    int64_t batch_size, int64_t seq_len_q, int64_t seq_len_kv,
+    int64_t past_buf_seq, int64_t head_dim, int64_t element_size_bytes,
+    int64_t kv_bnsd, int64_t seq_len_new_kv, int32_t has_host_length,
+    int32_t host_length_value, const int64_t widths[4]) {
+  if (batch_size != 1 ||
+      !hip_kv_pareto_k8v8_supported(int(num_heads), int(kv_num_heads),
+                                    int(head_dim)) ||
+      element_size_bytes != 2 || !key || !value || kv_bnsd || do_rotary ||
+      rotary_interleaved || cos_cache || sin_cache || position_ids ||
+      attention_bias || head_sink || k_scale || v_scale || output_qk ||
+      qk_output || k_quant_type || v_quant_type || softcap != 0.0f ||
+      local_window_size > 0 || smooth_softmax > 0 || no_causal ||
+      seq_len_q < 1 || seq_len_q > kK8V8MaxPrefill ||
+      seq_len_new_kv != seq_len_q) {
+    fprintf(stderr,
+            "KV-Pareto contract: B=%lld H=%lld G=%lld D=%lld bytes=%lld q=%lld "
+            "new_kv=%lld separate_kv=%d bnsd=%lld rotary=%lld "
+            "bias/sink/scales/qk=%d quant=%lld/%lld softcap=%g window=%lld "
+            "smooth=%lld causal=%d\n",
+            (long long)batch_size, (long long)num_heads,
+            (long long)kv_num_heads, (long long)head_dim,
+            (long long)element_size_bytes, (long long)seq_len_q,
+            (long long)seq_len_new_kv, int(key && value), (long long)kv_bnsd,
+            (long long)do_rotary,
+            int(bool(attention_bias) || bool(head_sink) || bool(k_scale) ||
+                bool(v_scale) || bool(output_qk) || qk_output),
+            (long long)k_quant_type, (long long)v_quant_type, double(softcap),
+            (long long)local_window_size, (long long)smooth_softmax,
+            int(!no_causal));
+    return gqa_codec_error(
+        state, "k8v8_g32_planar_v1 supports B1, H16 or H24 / G4 / D256 FP16, "
+               "separate Q/K/V, external RoPE, causal, no bias/sink/window/"
+               "softcap, 1..262144 new tokens per call");
+  }
+  if (!hip_kv_pareto_device_supported())
+    return gqa_codec_error(state, "KV-Pareto is validated on gfx1151 (Strix "
+                                  "Halo) only; this device or kernel library "
+                                  "does not support it");
+  if (scale == 0.0f)
+    scale = 1.0f / 16.0f; // 1/sqrt(256)
+  if (!std::isfinite(scale) || scale <= 0.0f)
+    return gqa_codec_error(state, "invalid attention scale");
+  if (!present_key || !present_value || past_key != present_key ||
+      past_value != present_value)
+    return gqa_codec_error(state, "requires shared past/present cache "
+                                  "buffers (past_present_share_buffer)");
+  for (int i = 0; i < 4; ++i)
+    if (widths[i] != kK8V8Width)
+      return gqa_codec_error(state,
+                             "cache physical width must be 140 FP16 carriers");
+  const int64_t capacity = seq_len_kv;
+  if (capacity < 1 || capacity > kK8V8MaxCapacity || past_buf_seq != capacity)
+    return gqa_codec_error(state, "cache capacity must be 1..262272 and equal "
+                                  "for past and present");
+  (void)op_state_slot;
+  (void)total_seq_len;
+  (void)kv_cache_bit_width;
+  hipStream_t stream =
+      static_cast<hipStream_t>(hipdnn_ep_state_get_stream(state));
+  const std::optional<int32_t> host_length =
+      has_host_length ? std::optional<int32_t>(host_length_value)
+                      : std::nullopt;
+  const int32_t last =
+      read_seqlens_k_for_dispatch(stream, seqlens_k, 1, state, host_length);
+  if (last < -1)
+    return gqa_codec_error(state, "failed or invalid sequence-length read");
+  const int64_t sq = seq_len_q;
+  const int64_t total = last == -1 ? sq : int64_t(last) + 1;
+  const int64_t past = total - sq;
+  if (past < 0 || total > capacity)
+    return gqa_codec_error(state, "invalid lengths or cache capacity overflow");
+
+  struct Range {
+    const void *p;
+    size_t bytes;
+  };
+  auto overlaps = [](Range a, Range b) {
+    if (!a.p || !b.p || !a.bytes || !b.bytes)
+      return false;
+    const uintptr_t x = reinterpret_cast<uintptr_t>(a.p);
+    const uintptr_t y = reinterpret_cast<uintptr_t>(b.p);
+    return a.bytes > UINTPTR_MAX - x || b.bytes > UINTPTR_MAX - y ||
+           (x < y + b.bytes && y < x + a.bytes);
+  };
+  const size_t qbytes = size_t(sq) * num_heads * 256 * 2;
+  const size_t kvbytes = size_t(sq) * 4 * 256 * 2;
+  const size_t cachebytes = size_t(capacity) * 4 * kK8V8Width * 2;
+  const Range q{query, qbytes}, k{key, kvbytes}, v{value, kvbytes},
+      o{output, qbytes}, kc{present_key, cachebytes},
+      vc{present_value, cachebytes};
+  if (overlaps(kc, vc))
+    return gqa_codec_error(state, "key and value caches overlap");
+  for (Range r : {q, k, v, o})
+    if (overlaps(kc, r) || overlaps(vc, r))
+      return gqa_codec_error(state, "packed cache overlaps an activation");
+  for (Range r : {q, k, v})
+    if (overlaps(o, r))
+      return gqa_codec_error(state, "output overlaps an input");
+
+  const bool decode = sq == 1 && past > 0;
+  const size_t bytes =
+      hip_kv_pareto_k8v8_workspace(int(num_heads), int(sq), int(past));
+  if (!bytes || hipdnn_ep_state_ensure_workspace(state, bytes) != 0)
+    return gqa_codec_error(state, "cannot reserve KV-Pareto workspace");
+  void *workspace = hipdnn_ep_state_get_workspace(state);
+  for (Range r : {q, k, v, o, kc, vc})
+    if (!workspace || overlaps({workspace, bytes}, r))
+      return gqa_codec_error(state, "invalid KV-Pareto workspace range");
+
+  // Prefill attention reuses the dense v8x kernel; resolve its launch config
+  // with exactly the dense path's policy (offline LUT / heuristic, or online).
+  int config[5] = {0, 0, 0, 0, 0};
+  const int *prefill_config = nullptr;
+  hipdnn_ep::GqaPrefillRequest request{hipdnn_ep::GqaPrefillVariant::V8x,
+                                       1,
+                                       int(num_heads),
+                                       int(kv_num_heads),
+                                       int(head_dim),
+                                       int(sq),
+                                       int(total),
+                                       -1};
+  if (!decode && hip_gqa_autotune_mode(state->gqa_autotune_policy) !=
+                     static_cast<int>(hipdnn_ep::GqaAutotuneMode::Online)) {
+    hipdnn_ep::GqaPrefillResult selected;
+    hip_gqa_autotune_resolve_prefill(state->gqa_autotune_policy, &request,
+                                     &selected);
+    config[0] = selected.config.hb;
+    config[1] = selected.config.qw;
+    config[2] = selected.config.mt;
+    config[3] = selected.config.bkv;
+    config[4] = selected.config.nd;
+    prefill_config = config;
+  }
+  int rc = hip_kv_pareto_k8v8_gqa(stream, query, key, value, present_key,
+                                  present_value, output, int(num_heads),
+                                  int(sq), int(past), int(capacity), scale,
+                                  workspace, bytes, prefill_config);
+  if (rc != 0 && prefill_config) {
+    // Same fallback as the dense path: retry with the compiled-in heuristic.
+    // The stage is idempotent (old rows untouched, new rows re-encoded).
+    hipdnn_ep::GqaPrefillConfig heuristic;
+    hip_gqa_autotune_fallback_prefill(&request, &heuristic);
+    config[0] = heuristic.hb;
+    config[1] = heuristic.qw;
+    config[2] = heuristic.mt;
+    config[3] = heuristic.bkv;
+    config[4] = heuristic.nd;
+    rc = hip_kv_pareto_k8v8_gqa(stream, query, key, value, present_key,
+                                present_value, output, int(num_heads), int(sq),
+                                int(past), int(capacity), scale, workspace,
+                                bytes, config);
+  }
+  if (rc != 0)
+    return gqa_codec_error(state, decode ? "KV-Pareto decode failed"
+                                         : "KV-Pareto prefill failed");
+  RUNTIME_DEBUG_LOG(
+      "[REAL] KV-Pareto %s q=%lld past=%lld capacity=%lld H=%lld\n",
+      decode ? "decode" : "prefill", (long long)sq, (long long)past,
+      (long long)capacity, (long long)num_heads);
+  return 0;
+}
+#endif // HIP_EP_KV_PARETO_ENABLED
+
 extern "C" int wrap_group_query_attention_v5(
     RuntimeState *state, int op_state_slot,
     // Inputs 1-7 (core GQA)
@@ -3587,6 +3811,37 @@ extern "C" int wrap_group_query_attention_v5(
   const char *codec =
       state ? hipdnn_ep_runtime_get_provider_option(state, "kv_cache_codec")
             : nullptr;
+  // Both packed codecs share main's physical-width and proven-FP16 ABI.
+  // Select KV-Pareto before TurboQuant's four-bit admission checks.
+  if (codec && strcmp(codec, kK8V8Codec) == 0) {
+#if HIP_EP_KV_PARETO_ENABLED != 0
+    if (!kv_pareto_requested())
+      return gqa_codec_error(state,
+                             "KV-Pareto is disabled; set "
+                             "HIPDNN_EP_USE_KV_PARETO=1 before inference");
+    if (!bits || strcmp(bits, "8") != 0)
+      return gqa_codec_error(state,
+                             "KV-Pareto requires kvCacheQuantizationBits=8");
+    if (!fp16_tensors || key_bias)
+      return gqa_codec_error(state,
+                             "KV-Pareto requires FP16 tensors and no key bias");
+    const int64_t widths[4] = {past_key_width, past_value_width,
+                               present_key_width, present_value_width};
+    return k8v8_forward(
+        state, op_state_slot, query, key, value, past_key, past_value,
+        seqlens_k, total_seq_len, cos_cache, sin_cache, position_ids,
+        attention_bias, head_sink, k_scale, v_scale, output, present_key,
+        present_value, output_qk, num_heads, kv_num_heads, scale, do_rotary,
+        rotary_interleaved, softcap, local_window_size, smooth_softmax,
+        qk_output, k_quant_type, v_quant_type, kv_cache_bit_width, no_causal,
+        batch_size, seq_len_q, seq_len_kv, past_buf_seq, head_dim,
+        element_size_bytes, kv_bnsd, seq_len_new_kv, has_host_length,
+        host_length_value, widths);
+#else
+    return gqa_codec_error(state, "this build excludes KV-Pareto "
+                                  "(HIP_EP_ENABLE_KV_PARETO=OFF)");
+#endif
+  }
   if (!bits || strcmp(bits, "0") == 0) {
     if (codec && *codec)
       return tq4_error(state, "codec requires kvCacheQuantizationBits=4");

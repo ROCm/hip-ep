@@ -16,6 +16,7 @@
 #include "Graph.h"
 #include "Ops.h"
 
+#include "hip/Frontend/Ggml/GgmlEmitter.h"
 #include "hip/Frontend/Ggml/GgmlTensor.h"
 #include "hip/Frontend/Ggml/SplitCompiler.h"
 #include "hip/kquant_abi.h"
@@ -221,6 +222,15 @@ struct Context {
     Tensor *r = like(a);
     r->op = "DIV";
     r->src[0] = a, r->src[1] = b;
+    return r;
+  }
+  /// ggml_pad: `rows` rows of zeros after the last.
+  Tensor *padRows(const Tensor *a, int32_t rows) {
+    Tensor *r =
+        tensor(a->type, {a->ne[0], a->ne[1] + rows, a->ne[2], a->ne[3]});
+    r->opParams[3] = rows;
+    r->op = "PAD";
+    r->src[0] = a;
     return r;
   }
 
@@ -537,6 +547,46 @@ void testRoutingSymbols() {
         "its width is the gate's");
 }
 
+/// Rows written by parts, each a column range of one state (llama.cpp's
+/// DFlash target writes each layer's input to its own range): one write of
+/// the joined rows, the state's whole.
+void testPartialRowWrites() {
+  constexpr int64_t tokens = 5, width = 4, cells = 16;
+  Context c;
+  Tensor *state = c.named(c.tensor(kF32, {2 * width, cells}), "layer_inp_dev");
+  Tensor *rows = c.named(c.tensor(kI64, {tokens}), "ROCm0#rows#0");
+  Tensor *first = c.named(c.tensor(kF32, {width, tokens}), "ROCm0#a#0");
+  Tensor *second = c.named(c.tensor(kF32, {width, tokens}), "ROCm0#b#0");
+  Tensor *written[2];
+  for (int part = 0; part < 2; ++part)
+    written[part] =
+        c.setRows(c.view2d(state, width, cells, state->nb[1],
+                           static_cast<size_t>(part) * width * typeSize(kF32)),
+                  part == 0 ? first : second, rows);
+  SplitDescBuilder split(Context::forward({written[0], written[1]}), {},
+                         {"layer_inp_dev"});
+  // ggml hands on the last write: what the state is after both.
+  split.tensors[static_cast<size_t>(split.indexOf(written[0]))].exported =
+      false;
+  hipep_backend::Graph graph(split.desc());
+  std::unique_ptr<capture::SplitCapture> captured =
+      capture::captureSplit(graph.split, graph.tensors, nullptr);
+  check(captured->symbolsError.empty() &&
+            symbolAt(captured->symbols, split.indexOf(rows), 0) != nullptr,
+        "the written rows are a symbol");
+  const std::string module =
+      hip::ggml::emit::serializeModule(captured->graph, {});
+  const auto count = [&](const char *what) {
+    size_t n = 0;
+    for (size_t at = module.find(what); at != std::string::npos;
+         at = module.find(what, at + 1))
+      ++n;
+    return n;
+  };
+  check(count("ggml.concat") == 1, "the parts' rows are joined");
+  check(count("ggml.set_rows") == 1, "and written once");
+}
+
 void testDescriptionOrder() {
   const AttentionLayer layer(6, 256);
   SplitDescBuilder split = layer.splitDesc();
@@ -681,6 +731,10 @@ void testSupportedOps() {
   check(!supported(c.add(h, h)), "no bf16 sum (the runtime has none)");
   Tensor *dst = c.tensor(kF32, {256, 4});
   check(!supported(c.cpy(b, dst)), "no copy into another tensor");
+  check(supported(c.padRows(b, 1)), "zeros after the rows");
+  Tensor *circular = c.padRows(b, 1);
+  circular->opParams[8] = 1;
+  check(!supported(circular), "no circular pad");
   check(supported(c.softMax(b)) && supported(c.argsortDescending(b)) &&
             supported(c.sumRows(b)) && supported(c.div(b, c.sumRows(b))),
         "a router's softmax, sort, sum and division");
@@ -724,6 +778,7 @@ int main() {
   testReshapeFixesWidth();
   testMergedViewFixesHeads();
   testRoutingSymbols();
+  testPartialRowWrites();
   testDescriptionOrder();
   testDynamicSignature();
   testCompiledShapesFit();
