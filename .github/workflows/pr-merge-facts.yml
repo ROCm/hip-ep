@@ -130,7 +130,7 @@ jobs:
           HEAD_SHA: ${{ steps.pr.outputs.head_sha }}
           PR_BASE_REF: ${{ steps.pr.outputs.base_ref }}
           MARKER: ${{ inputs.comment_marker || '<!-- hip-ep-merge-facts -->' }}
-          FACTS_NOTE: ${{ inputs.scripts_ref != '' && ' Self-test run of the pull request own copy of this workflow and its scripts.' || '' }}
+          FACTS_NOTE: ${{ inputs.scripts_ref != '' && ' Self-test run of this workflow and its scripts as they exist in the pull request.' || '' }}
         run: |
           set -euo pipefail
           auth="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
@@ -141,12 +141,17 @@ jobs:
             echo "PR head moved while the facts were being computed; the next run will report it." >&2
             exit 1
           fi
+          # The token is needed only for the fetches above. Drop it before running the
+          # script so that, in a self-test, the pull request's own script cannot read it.
+          unset GH_TOKEN auth
+          unset -f git_fetch
           python3 tools/pr-review/preflight.py \
             --base-ref "origin/${DEFAULT_BRANCH}" \
             --diff-base-ref refs/remotes/pr/base \
             --head-ref refs/remotes/pr/head \
             --checks-json "$RUNNER_TEMP/head-checks.json" \
             --main-checks-json "$RUNNER_TEMP/main-checks.json" \
+            --ignore-run-id "$GITHUB_RUN_ID" \
             --md-out "$RUNNER_TEMP/facts.md"
           {
             echo "${MARKER}"

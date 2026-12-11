@@ -39,3 +39,7 @@ python tools/pr-review/preflight.py --base-ref origin/main --head-ref HEAD
 Optional `--checks-json` and `--main-checks-json` take the `check_runs` array
 from `GET /repos/{repo}/commits/{sha}/check-runs`. When omitted, the output says
 that CI was not checked rather than implying it passed.
+
+`--ignore-run-id <id>` leaves the check runs of one Actions run out of the CI
+summary. The facts workflow passes its own run id so its still-running job is not
+listed as a pending check.

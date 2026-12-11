@@ -157,3 +157,13 @@ def test_self_test_facts_job_is_limited_to_this_repository():
     assert set(perms) <= {"contents", "pull-requests", "issues", "checks"}
     # Only that job may write; the job that runs the unit tests stays read-only.
     assert "permissions" not in data["jobs"]["test"]
+
+
+def test_token_is_dropped_before_the_script_runs(workflow):
+    # In a self-test the script is the pull request's own. The token is needed only
+    # for the git fetches, so it must be unset before preflight.py starts.
+    steps = [s for s in _steps(workflow) if "preflight.py" in (s.get("run") or "")]
+    assert len(steps) == 1
+    script = steps[0]["run"]
+    assert script.index("unset GH_TOKEN") < script.index("preflight.py")
+    assert "--ignore-run-id" in script

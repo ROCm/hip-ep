@@ -235,3 +235,36 @@ def test_render_markdown_sanitizes_names_chosen_by_the_pr_author(repo: Path):
     )
     assert "`x @someone y`" in text
     assert hostile not in text
+
+
+def test_summarize_checks_ignores_the_run_that_writes_the_facts():
+    base = "https://github.com/ROCm/hip-ep/actions/runs"
+    payload = {
+        "check_runs": [
+            {
+                "name": "facts",
+                "status": "in_progress",
+                "conclusion": None,
+                "details_url": f"{base}/111/job/1",
+            },
+            {
+                "name": "lit",
+                "status": "completed",
+                "conclusion": "success",
+                "details_url": f"{base}/222/job/2",
+            },
+            {"name": "external", "status": "completed", "conclusion": "success"},
+            # A run id that merely starts with the ignored one must stay.
+            {
+                "name": "other",
+                "status": "in_progress",
+                "conclusion": None,
+                "details_url": f"{base}/1119/job/3",
+            },
+        ]
+    }
+    summary = preflight.summarize_checks(payload, ignore_run_id="111")
+    assert summary.total == 3
+    assert summary.passing == 2
+    assert summary.pending == ["other"]
+    assert preflight.summarize_checks(payload).pending == ["facts", "other"]

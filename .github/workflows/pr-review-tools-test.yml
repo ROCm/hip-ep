@@ -81,6 +81,7 @@ jobs:
             --head-ref "$HEAD_SHA" \
             --checks-json "$RUNNER_TEMP/head-checks.json" \
             --main-checks-json "$RUNNER_TEMP/main-checks.json" \
+            --ignore-run-id "$GITHUB_RUN_ID" \
             --md-out "$RUNNER_TEMP/facts.md"
           {
             echo "### Merge-state facts (dry run, not posted)"

@@ -17,7 +17,7 @@ The script only reads. It never checks out, builds, or executes PR content.
 Usage:
     preflight.py --repo-dir . --base-ref origin/main --head-ref <sha> \
         [--checks-json head_checks.json] [--main-checks-json main_checks.json] \
-        [--json-out facts.json] [--md-out facts.md]
+        [--ignore-run-id <run id>] [--json-out facts.json] [--md-out facts.md]
 
 Check-run JSON is the ``check_runs`` array from
 ``GET /repos/{repo}/commits/{sha}/check-runs`` (or an object containing it).
@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import subprocess
 import sys
 from dataclasses import asdict, dataclass, field
@@ -193,11 +194,31 @@ def _check_runs(payload: Any) -> list[dict[str, Any]]:
     return [item for item in payload if isinstance(item, dict)]
 
 
-def summarize_checks(payload: Any | None) -> CheckSummary:
-    """Condense check-run JSON into pending/failing/passing counts."""
+def _run_id_of(run: dict[str, Any]) -> str | None:
+    """Return the Actions workflow run id a check run belongs to, if it has one."""
+    for key in ("details_url", "html_url"):
+        match = re.search(r"/actions/runs/(\d+)(?:/|$)", str(run.get(key) or ""))
+        if match:
+            return match.group(1)
+    return None
+
+
+def summarize_checks(
+    payload: Any | None, ignore_run_id: str | None = None
+) -> CheckSummary:
+    """Condense check-run JSON into pending/failing/passing counts.
+
+    ``ignore_run_id`` drops the check runs of one Actions run. The workflow that
+    writes the facts passes its own run id, so its still-running job is not listed
+    as a pending check in the comment it is about to post.
+    """
     if payload is None:
         return CheckSummary(provided=False)
-    runs = _check_runs(payload)
+    runs = [
+        run
+        for run in _check_runs(payload)
+        if ignore_run_id is None or _run_id_of(run) != str(ignore_run_id)
+    ]
     summary = CheckSummary(provided=True, total=len(runs))
     for run in runs:
         name = str(run.get("name", "<unnamed>"))
@@ -221,6 +242,7 @@ def compute_facts(
     head_checks: Any | None = None,
     main_checks: Any | None = None,
     diff_base_ref: str | None = None,
+    ignore_run_id: str | None = None,
 ) -> Facts:
     """Compute the facts.
 
@@ -251,8 +273,8 @@ def compute_facts(
     ).stdout.splitlines()
     changed = sorted(f for f in changed if f)
     areas = classify_files(changed)
-    head_summary = summarize_checks(head_checks)
-    main_summary = summarize_checks(main_checks)
+    head_summary = summarize_checks(head_checks, ignore_run_id)
+    main_summary = summarize_checks(main_checks, ignore_run_id)
     return Facts(
         base_ref=base_ref,
         head_sha=head_sha,
@@ -374,6 +396,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--main-checks-json", help="check_runs JSON for the base ref head commit"
     )
+    parser.add_argument(
+        "--ignore-run-id",
+        help="Actions run id whose check runs are left out of the CI summary "
+        "(the run that is writing the facts)",
+    )
     parser.add_argument("--json-out")
     parser.add_argument("--md-out")
     args = parser.parse_args(argv)
@@ -384,6 +411,7 @@ def main(argv: list[str] | None = None) -> int:
         args.head_ref,
         head_checks=_load_json(args.checks_json),
         main_checks=_load_json(args.main_checks_json),
+        ignore_run_id=args.ignore_run_id,
         diff_base_ref=args.diff_base_ref,
     )
     markdown = render_markdown(facts)

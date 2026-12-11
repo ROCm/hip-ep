@@ -84,6 +84,9 @@ must not run pull request code.
   are chosen by the PR author, so `preflight.py` strips backticks and control
   characters before putting them in the comment. Nothing from the PR is checked out, installed, built, or sourced.
 - The workflow holds no secrets beyond the job token and calls no model API.
+- The job token is used only for the `git fetch` calls. The step unsets it before it
+  runs `preflight.py`, so the script (the pull request's own in a self-test) cannot
+  read it.
 - PR text reaches shell steps only through files, never through `${{ }}`
   interpolation.
 - The job token has `contents: read`, `pull-requests: write`, `issues: write`, and
