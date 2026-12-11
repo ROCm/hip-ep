@@ -163,7 +163,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for PR, formatting, AI-disclosure, and co
 
 - Functions called from generated code require `extern "C"` declarations in `lib/Runtime/hipdnn_ep_runtime.h`.
 - Keep declaration and definition export attributes consistent for runtime sources that are also compiled natively.
-- Add every newly included runtime header to the bitcode build dependencies in `lib/Runtime/CMakeLists.txt`.
+- Runtime bitcode modules rebuild from the compiler's depfile when an included header changes; a header generated at build time must still be listed in the bitcode `DEPENDS` in `lib/Runtime/CMakeLists.txt`.
 - Runtime and custom-kernel changes may leave cached compiled models stale; invalidate the model cache when validating those changes.
 
 ### Kernel launch status

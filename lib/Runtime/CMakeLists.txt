@@ -266,8 +266,14 @@ macro(compile_to_bitcode SOURCE_FILE OUTPUT_BC)
                 $<$<NOT:$<CONFIG:Debug>>:-D_ITERATOR_DEBUG_LEVEL=0>
                 $<$<NOT:$<CONFIG:Debug>>:-O2>
                 ${COMPILE_FLAGS}
+                # The depfile lists every header the source includes, so an
+                # edit to any of them rebuilds this module. DEPENDS below
+                # stays for the generated header and first builds.
+                -MMD -MF ${CMAKE_CURRENT_BINARY_DIR}/${OUTPUT_BC}.d
+                -MT ${CMAKE_CURRENT_BINARY_DIR}/${OUTPUT_BC}
                 ${CMAKE_CURRENT_SOURCE_DIR}/${SOURCE_FILE}
                 -o ${CMAKE_CURRENT_BINARY_DIR}/${OUTPUT_BC}
+        DEPFILE ${CMAKE_CURRENT_BINARY_DIR}/${OUTPUT_BC}.d
         DEPENDS ${SOURCE_FILE}
                 ${CMAKE_CURRENT_SOURCE_DIR}/hipdnn_ep_runtime.h
                 ${CMAKE_SOURCE_DIR}/include/hip/datatype_abi.h
