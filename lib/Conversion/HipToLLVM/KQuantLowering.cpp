@@ -4,13 +4,14 @@
  */
 
 // hip.quantize_q8_1, hip.skip_rms_norm_q8_1, hip.kquant_matmul,
-// hip.kquant_matmul_q8_1 and hip.kquant_swiglu_q8_1 to their runtime wrappers
+// hip.kquant_matmul_q8_1, hip.kquant_swiglu_q8_1 and the routed
+// hip.kquant_mul_mat_id_* to their runtime wrappers
 // (lib/Runtime/real/kquant.cpp). Row-major operands go as bare pointers; the
 // leading dimensions are folded into a batch count.
 
 #include "HipToLLVMUtils.h"
 
-#include "hip/Dialect/IR/HipKQuant.h"
+#include "hip/Dialect/Hip/IR/HipKQuant.h"
 
 namespace mlir {
 namespace hip {
@@ -206,6 +207,97 @@ struct KQuantSwigluQ8_1OpLowering
   }
 };
 
+/// The routed products' extents: the tokens and activation routes from the
+/// Q8_1 activation [1, T, R, bytes], the selected routes from the expert ids
+/// [1, 1, T, S].
+SmallVector<Value> getRoutedExtents(Value activation,
+                                    Value activationDescriptor, Value expertIds,
+                                    Value expertIdsDescriptor,
+                                    ConversionPatternRewriter &rewriter,
+                                    Location loc) {
+  auto activationType = cast<MemRefType>(activation.getType());
+  auto idsType = cast<MemRefType>(expertIds.getType());
+  return {
+      getMemRefDimSize(activationType, 1, activationDescriptor, rewriter, loc),
+      getMemRefDimSize(activationType, 2, activationDescriptor, rewriter, loc),
+      getMemRefDimSize(idsType, 3, expertIdsDescriptor, rewriter, loc)};
+}
+
+struct KQuantMulMatIdQ8_1OpLowering
+    : public ConvertOpToLLVMPattern<KQuantMulMatIdQ8_1Op> {
+  using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
+
+  LogicalResult
+  matchAndRewrite(KQuantMulMatIdQ8_1Op op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Location loc = op.getLoc();
+    SmallVector<Value> scalars = getRoutedExtents(
+        op.getQuantizedActivation(), adaptor.getQuantizedActivation(),
+        op.getExpertIds(), adaptor.getExpertIds(), rewriter, loc);
+    scalars.append({createI64(rewriter, loc, op.getExpertCount()),
+                    createI64(rewriter, loc, op.getN()),
+                    createI64(rewriter, loc, op.getK()),
+                    createFormatId(rewriter, loc, op.getFormat())});
+    return callWrapper(op, kWrapKQuantMulMatIdQ8_1, adaptor.getCtx(),
+                       {adaptor.getQuantizedActivation(),
+                        adaptor.getPackedWeights(), adaptor.getExpertIds(),
+                        adaptor.getOutput()},
+                       scalars, rewriter);
+  }
+};
+
+struct KQuantMulMatIdSwigluQ8_1OpLowering
+    : public ConvertOpToLLVMPattern<KQuantMulMatIdSwigluQ8_1Op> {
+  using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
+
+  LogicalResult
+  matchAndRewrite(KQuantMulMatIdSwigluQ8_1Op op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Location loc = op.getLoc();
+    SmallVector<Value> scalars = getRoutedExtents(
+        op.getQuantizedActivation(), adaptor.getQuantizedActivation(),
+        op.getExpertIds(), adaptor.getExpertIds(), rewriter, loc);
+    scalars.append({createI64(rewriter, loc, op.getExpertCount()),
+                    createI64(rewriter, loc, op.getN()),
+                    createI64(rewriter, loc, op.getK()),
+                    createFormatId(rewriter, loc, op.getGateFormat()),
+                    createFormatId(rewriter, loc, op.getUpFormat())});
+    return callWrapper(op, kWrapKQuantMulMatIdSwigluQ8_1, adaptor.getCtx(),
+                       {adaptor.getQuantizedActivation(),
+                        adaptor.getGateWeights(), adaptor.getUpWeights(),
+                        adaptor.getExpertIds(), adaptor.getOutput()},
+                       scalars, rewriter);
+  }
+};
+
+struct KQuantMulMatIdWeightedSumQ8_1OpLowering
+    : public ConvertOpToLLVMPattern<KQuantMulMatIdWeightedSumQ8_1Op> {
+  using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
+
+  LogicalResult
+  matchAndRewrite(KQuantMulMatIdWeightedSumQ8_1Op op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Location loc = op.getLoc();
+    // A row per route: the activation's routes are the selected ones.
+    auto activationType =
+        cast<MemRefType>(op.getQuantizedActivation().getType());
+    return callWrapper(
+        op, kWrapKQuantMulMatIdWeightedSumQ8_1, adaptor.getCtx(),
+        {adaptor.getQuantizedActivation(), adaptor.getPackedWeights(),
+         adaptor.getExpertIds(), adaptor.getRouteWeights(),
+         adaptor.getOutput()},
+        {getMemRefDimSize(activationType, 1, adaptor.getQuantizedActivation(),
+                          rewriter, loc),
+         getMemRefDimSize(activationType, 2, adaptor.getQuantizedActivation(),
+                          rewriter, loc),
+         createI64(rewriter, loc, op.getExpertCount()),
+         createI64(rewriter, loc, op.getN()),
+         createI64(rewriter, loc, op.getK()),
+         createFormatId(rewriter, loc, op.getFormat())},
+        rewriter);
+  }
+};
+
 /// The rows of states, the sequences and tokens, the heads and their width,
 /// the groups and the state width.
 struct SsmScanOpLowering : public ConvertOpToLLVMPattern<SsmScanOp> {
@@ -286,10 +378,12 @@ struct TokenMajorGqaOpLowering
 
 void populateKQuantLoweringPatterns(const LLVMTypeConverter &converter,
                                     RewritePatternSet &patterns) {
-  patterns.add<QuantizeQ8_1OpLowering, SkipRmsNormQ8_1OpLowering,
-               KQuantMatmulOpLowering, KQuantMatmulQ8_1OpLowering,
-               KQuantSwigluQ8_1OpLowering, SsmScanOpLowering,
-               TokenMajorGqaOpLowering>(converter);
+  patterns.add<
+      QuantizeQ8_1OpLowering, SkipRmsNormQ8_1OpLowering, KQuantMatmulOpLowering,
+      KQuantMatmulQ8_1OpLowering, KQuantSwigluQ8_1OpLowering,
+      KQuantMulMatIdQ8_1OpLowering, KQuantMulMatIdSwigluQ8_1OpLowering,
+      KQuantMulMatIdWeightedSumQ8_1OpLowering, SsmScanOpLowering,
+      TokenMajorGqaOpLowering>(converter);
 }
 
 } // namespace hip
