@@ -7612,6 +7612,96 @@ def Hip_KQuantMulMatIdWeightedSumQ8_1Op :
   let hasVerifier = 1;
 }
 
+def Hip_GatedDeltaNetGgmlOp : Hip_DpsOp_AutoReify<"gated_delta_net_ggml"> {
+  let summary = "GGML's gated delta rule, with the states it keeps";
+  let description = [{
+    GGML's GATED_DELTA_NET on F32 `query` and `key` `[B, T, Hk, D]`,
+    `value` `[B, T, Hv, D]`, `gate` and `beta` `[B, T, Hv, 1]` and the
+    initial `state` `[B, Hv, D, D]` (row v of a head the state of value
+    channel v): per value head h (query and key head h mod Hk), for each
+    token, S = exp(gate) S; S[v] += k beta (v - S[v] . k); out[v] =
+    S[v] . q / sqrt(D). `output` `[1, 1, B * T + snapshots * B * D, Hv * D]`
+    holds the attention and then the state after each of the last
+    `snapshots` tokens, the newest first; slots past the step's tokens are
+    not written. `D` is 32, 64, 128 or 256.
+
+    ```mlir
+    hip.gated_delta_net_ggml(%ctx)
+        ins(%q, %k, %v, %g, %b, %s : memref<1x?x16x128xf32, 1>, ...)
+        outs(%out : memref<1x1x?x4096xf32, 1>) {snapshots = 4 : i64}
+    ```
+  }];
+  let arguments = (ins
+    Hip_ContextType:$ctx,
+    Hip_TensorOrMemRef:$query,
+    Hip_TensorOrMemRef:$key,
+    Hip_TensorOrMemRef:$value,
+    Hip_TensorOrMemRef:$gate,
+    Hip_TensorOrMemRef:$beta,
+    Hip_TensorOrMemRef:$state,
+    Hip_TensorOrMemRef:$output,
+    I64Attr:$snapshots
+  );
+  let assemblyFormat = [{
+    `(` $ctx `)` `ins` `(` $query `,` $key `,` $value `,` $gate `,` $beta `,`
+    $state `:` type($query) `,` type($key) `,` type($value) `,` type($gate)
+    `,` type($beta) `,` type($state) `)`
+    `outs` `(` $output `:` type($output) `)`
+    attr-dict (`:` type($result_tensors)^)?
+  }];
+  let hasVerifier = 1;
+}
+
+def Hip_GatedDeltaNetGgmlCacheOp
+    : Hip_DpsOp_AutoReify<"gated_delta_net_ggml_cache",
+                          [AttrSizedOperandSegments]> {
+  let summary = "GGML's gated delta rule, its states kept in a cache";
+  let description = [{
+    `hip.gated_delta_net_ggml`, the states written into `outputs[1]`, an F32
+    cache, instead of after the attention in `outputs[0]` (whose rows past
+    the attention are left as they are): the state after the step's last
+    token but n at element `first_element + n * slot_stride`, a sequence's
+    `Hv * D * D` after the one before, for n below `snapshots`; the rest of
+    the cache is what it was: `outputs[1]`'s, or, given, `cache`'s (copied
+    unless it is `outputs[1]`'s buffer, as a state updated in place is). It
+    is GGML's copy of the snapshots into the cache's slots, done as the
+    kernel goes: a state written in place is read by the threads that write
+    it before they do.
+
+    ```mlir
+    hip.gated_delta_net_ggml_cache(%ctx)
+        ins(%q, %k, %v, %g, %b, %s : memref<1x?x16x128xf32, 1>, ...)
+        outs(%out, %cache : memref<1x1x?x4096xf32, 1>,
+             memref<1x1x16x524288xf32, 1>)
+        {snapshots = 16 : i64, first_element = 0 : i64,
+         slot_stride = 524288 : i64}
+    ```
+  }];
+  let arguments = (ins
+    Hip_ContextType:$ctx,
+    Hip_TensorOrMemRef:$query,
+    Hip_TensorOrMemRef:$key,
+    Hip_TensorOrMemRef:$value,
+    Hip_TensorOrMemRef:$gate,
+    Hip_TensorOrMemRef:$beta,
+    Hip_TensorOrMemRef:$state,
+    Optional<Hip_TensorOrMemRef>:$cache,
+    Variadic<Hip_TensorOrMemRef>:$outputs,
+    I64Attr:$snapshots,
+    I64Attr:$first_element,
+    I64Attr:$slot_stride
+  );
+  let assemblyFormat = [{
+    `(` $ctx `)` `ins` `(` $query `,` $key `,` $value `,` $gate `,` $beta `,`
+    $state `:` type($query) `,` type($key) `,` type($value) `,` type($gate)
+    `,` type($beta) `,` type($state) `)`
+    (`cache` `(` $cache^ `:` type($cache) `)`)?
+    `outs` `(` $outputs `:` type($outputs) `)`
+    attr-dict (`:` type($result_tensors)^)?
+  }];
+  let hasVerifier = 1;
+}
+
 def Hip_TokenMajorGqaOp : Hip_DpsOp_AutoReifyInfer<"token_major_gqa"> {
   let summary = "Grouped-query attention over a cached token-major KV state";
   let description = [{

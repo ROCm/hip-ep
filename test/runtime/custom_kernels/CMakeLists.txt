@@ -3,7 +3,7 @@
 # ** Licensed under the MIT License.
 ##
 
-# The fp32 GEMV, K-quant, Q8_1 and token-major GQA kernels of
+# The fp32 GEMV, K-quant, Q8_1, token-major GQA and gated delta rule kernels of
 # custom_kernels_<arch> against host references, on a gfx1151 GPU (exit 77: no
 # such GPU, skipped).
 # Each slice a gfx1151 loads is tested: its own and the gfx11-generic one
@@ -16,6 +16,7 @@ foreach(arch IN ITEMS gfx1151 gfx11-generic)
     continue()
   endif()
   foreach(source IN ITEMS
+      gated_delta_net_ggml_test.hip
       gemv_f32_test.hip
       kquant_matmul_test.hip
       kquant_mul_mat_id_test.hip

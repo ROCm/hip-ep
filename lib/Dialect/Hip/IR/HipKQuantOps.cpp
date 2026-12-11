@@ -12,8 +12,10 @@
 #include "hip/Dialect/Hip/IR/HipKQuant.h"
 
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/Sequence.h"
 #include "llvm/Support/MathExtras.h"
 
+#include <array>
 #include <cstdint>
 #include <optional>
 
@@ -239,6 +241,8 @@ DEFINE_DPS_METHODS(KQuantSwigluQ8_1Op, getOutputMutable)
 DEFINE_DPS_METHODS(KQuantMulMatIdQ8_1Op, getOutputMutable)
 DEFINE_DPS_METHODS(KQuantMulMatIdSwigluQ8_1Op, getOutputMutable)
 DEFINE_DPS_METHODS(KQuantMulMatIdWeightedSumQ8_1Op, getOutputMutable)
+DEFINE_DPS_METHODS(GatedDeltaNetGgmlOp, getOutputMutable)
+DEFINE_DPS_METHODS(GatedDeltaNetGgmlCacheOp, getOutputsMutable)
 DEFINE_DPS_METHODS(TokenMajorGqaOp, getOutputMutable)
 
 #undef DEFINE_DPS_METHODS
@@ -541,5 +545,132 @@ LogicalResult KQuantMulMatIdWeightedSumQ8_1Op::verify() {
                                  cast<ShapedType>(getPackedWeights().getType()),
                                  rows, getK(), getFormat(), "packed_weights")))
     return failure();
+  return success();
+}
+/// The operands of GGML's gated delta rule, either form: the inputs as
+/// documented on hip.gated_delta_net_ggml, `output` [1, 1, rows, Hv * D].
+static LogicalResult verifyGatedDeltaNetGgml(Operation *op, Value query,
+                                             Value key, Value value, Value gate,
+                                             Value beta, Value state,
+                                             Value output) {
+  if (!hasIdentityMemRefLayout(output))
+    return op->emitOpError("requires an identity-layout output memref");
+  const std::array<ShapedType, 7> types = {
+      cast<ShapedType>(query.getType()), cast<ShapedType>(key.getType()),
+      cast<ShapedType>(value.getType()), cast<ShapedType>(gate.getType()),
+      cast<ShapedType>(beta.getType()),  cast<ShapedType>(state.getType()),
+      cast<ShapedType>(output.getType())};
+  for (ShapedType type : types)
+    if (type.getRank() != 4 || !type.getElementType().isF32())
+      return op->emitOpError("requires rank-4 f32 operands and output");
+  const auto &[queryType, keyType, valueType, gateType, betaType, stateType,
+               outputType] = types;
+  const int64_t width = valueType.getDimSize(3);
+  const int64_t valueHeads = valueType.getDimSize(2);
+  const int64_t keyHeads = queryType.getDimSize(2);
+  if (width != 32 && width != 64 && width != 128 && width != 256)
+    return op->emitOpError(
+        "requires a static head width of 32, 64, 128 or 256");
+  if (ShapedType::isDynamic(valueHeads) || ShapedType::isDynamic(keyHeads) ||
+      keyHeads <= 0 || valueHeads % keyHeads != 0)
+    return op->emitOpError(
+        "requires static value heads, a multiple of the query's");
+  for (int64_t dimension : llvm::seq<int64_t>(4))
+    if (!areCompatibleDimensions(queryType.getDimSize(dimension),
+                                 keyType.getDimSize(dimension)))
+      return op->emitOpError("requires the query's and key's shapes alike");
+  for (ShapedType type : {queryType, gateType, betaType})
+    if (!areCompatibleDimensions(type.getDimSize(0), valueType.getDimSize(0)) ||
+        !areCompatibleDimensions(type.getDimSize(1), valueType.getDimSize(1)))
+      return op->emitOpError(
+          "requires the sequences and tokens of every operand alike");
+  if (queryType.getDimSize(3) != width)
+    return op->emitOpError("requires the query's and value's widths alike");
+  for (ShapedType type : {gateType, betaType})
+    if (type.getDimSize(2) != valueHeads || type.getDimSize(3) != 1)
+      return op->emitOpError("requires one gate and beta per value head");
+  if (!areCompatibleDimensions(stateType.getDimSize(0),
+                               valueType.getDimSize(0)) ||
+      stateType.getDimSize(1) != valueHeads ||
+      stateType.getDimSize(2) != width || stateType.getDimSize(3) != width)
+    return op->emitOpError("requires a state [B, Hv, D, D]");
+  if (outputType.getDimSize(0) != 1 || outputType.getDimSize(1) != 1 ||
+      outputType.getDimSize(3) != valueHeads * width)
+    return op->emitOpError("requires an output [1, 1, rows, Hv * D]");
+  return success();
+}
+
+/// The output rows the attention fills, B * T, when both are static.
+static std::optional<int64_t> getGatedDeltaNetGgmlAttentionRows(Value value) {
+  auto valueType = cast<ShapedType>(value.getType());
+  if (valueType.isDynamicDim(0) || valueType.isDynamicDim(1))
+    return std::nullopt;
+  return valueType.getDimSize(0) * valueType.getDimSize(1);
+}
+
+LogicalResult GatedDeltaNetGgmlOp::verify() {
+  if (failed(verifyDpsMode(*this)) ||
+      failed(verifyGatedDeltaNetGgml(*this, getQuery(), getKey(), getValue(),
+                                     getGate(), getBeta(), getState(),
+                                     getOutput())))
+    return failure();
+  if (getSnapshots() <= 0)
+    return emitOpError("requires at least one snapshot");
+  // The kernel writes the snapshots after the attention without knowing the
+  // buffer's size.
+  auto valueType = cast<ShapedType>(getValue().getType());
+  const int64_t rows = cast<ShapedType>(getOutput().getType()).getDimSize(2);
+  const std::optional<int64_t> attentionRows =
+      getGatedDeltaNetGgmlAttentionRows(getValue());
+  if (attentionRows && !ShapedType::isDynamic(rows)) {
+    const int64_t expected = *attentionRows + getSnapshots() *
+                                                  valueType.getDimSize(0) *
+                                                  valueType.getDimSize(3);
+    if (rows != expected)
+      return emitOpError() << "requires B * T + snapshots * B * D = "
+                           << expected << " output rows, got " << rows;
+  }
+  return success();
+}
+
+LogicalResult GatedDeltaNetGgmlCacheOp::verify() {
+  if (getOutputs().size() != 2)
+    return emitOpError("requires two outputs: the attention and the cache");
+  if (failed(verifyDpsMode(*this)) ||
+      failed(verifyGatedDeltaNetGgml(*this, getQuery(), getKey(), getValue(),
+                                     getGate(), getBeta(), getState(),
+                                     getOutputs()[0])))
+    return failure();
+  const int64_t rows =
+      cast<ShapedType>(getOutputs()[0].getType()).getDimSize(2);
+  const std::optional<int64_t> attentionRows =
+      getGatedDeltaNetGgmlAttentionRows(getValue());
+  if (attentionRows && !ShapedType::isDynamic(rows) && rows < *attentionRows)
+    return emitOpError() << "requires at least B * T = " << *attentionRows
+                         << " rows in outputs[0], got " << rows;
+  Value cache = getOutputs()[1];
+  auto cacheType = cast<ShapedType>(cache.getType());
+  if (!hasIdentityMemRefLayout(cache) || !cacheType.getElementType().isF32() ||
+      !cacheType.hasStaticShape())
+    return emitOpError("requires a static identity-layout f32 cache");
+  if (getCache() && getCache().getType() != cache.getType())
+    return emitOpError("requires the cache it copies of the cache's type");
+  if (getSnapshots() <= 0 || getFirstElement() < 0 || getSlotStride() < 0)
+    return emitOpError("requires a slot and non-negative offsets");
+  // Every slot lies in the cache, and no two overlap, when the sequences are
+  // known.
+  auto valueType = cast<ShapedType>(getValue().getType());
+  const int64_t sequences = valueType.getDimSize(0);
+  if (!ShapedType::isDynamic(sequences)) {
+    const int64_t width = valueType.getDimSize(3);
+    const int64_t state = sequences * valueType.getDimSize(2) * width * width;
+    if (getSnapshots() > 1 && getSlotStride() < state)
+      return emitOpError() << "requires slot_stride >= B * Hv * D * D = "
+                           << state << " with several snapshots, got "
+                           << getSlotStride();
+    if (getFirstElement() + (getSnapshots() - 1) * getSlotStride() + state >
+        cacheType.getNumElements())
+      return emitOpError("requires every slot in the cache");
+  }
   return success();
 }

@@ -4332,6 +4332,37 @@ HIP_KERNEL_API int hip_gated_delta_net(
     float scale,
     int element_size_bytes);
 
+// GGML's GATED_DELTA_NET (llama.cpp's graphs), on the same recurrence: q and
+// k as given, the gate exp(gate), beta as given, scale 1/sqrt(head_size).
+//   q, k          [B, L, Hqk, D]   fp32 (value head h reads q/k head h % Hqk)
+//   v             [B, L, Hv, D]    fp32
+//   gate, beta    [B, L, Hv]       fp32
+//   initial_state [B, Hv, D, D]    fp32
+//   out           [B, L, Hv, D] of attention, then `snapshots` states
+//                 [B, Hv, D, D], the newest first (slot n the state n
+//                 tokens before the last); slots from L on are not written
+//   states        (nullable) where the snapshots go instead: slot n
+//                 state_stride floats past it (a cache's rows); no snapshot
+//                 is then needed
+// D must be 32, 64, 128 or 256 and Hv a multiple of Hqk.
+HIP_KERNEL_API int hip_gated_delta_net_ggml(
+    void* stream,
+    const float* q,
+    const float* k,
+    const float* v,
+    const float* gate,
+    const float* beta,
+    const float* initial_state,
+    float* out,
+    float* states,
+    int64_t state_stride,
+    int64_t batch,
+    int64_t seq_len,
+    int64_t num_heads_qk,
+    int64_t num_heads_v,
+    int64_t head_size,
+    int64_t snapshots);
+
 /* Exact int32 matmul. A is [batch, M, K]. b_batch_stride is 0 when every
  * batch reuses one [K, N] matrix and K*N when B is batch-contiguous.
  * Accumulates in int64 and stores a wrapping int32. transA/transB are not
