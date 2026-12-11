@@ -860,12 +860,12 @@ jobs:
 
           $vlmRoot = "${{ runner.workspace }}\amdgpu-vlm-models"
           $vlmImage = "${{ runner.workspace }}\amdgpu-vlm-images\dog.jpg"
-          if (-not (Test-Path $vlmRoot)) { Write-Host "[SKIP] VLM model dir not found: $vlmRoot"; exit 0 }
-          if (-not (Test-Path $vlmImage)) { Write-Host "[SKIP] VLM image not found: $vlmImage"; exit 0 }
+          if (-not (Test-Path $vlmRoot)) { throw "VLM model dir not found: $vlmRoot" }
+          if (-not (Test-Path $vlmImage)) { throw "VLM image not found: $vlmImage" }
 
           $bin = "$PWD\gpu-test-package\bin"
           $script = "$PWD\wheelpkg\vlm_benchmark.py"
-          if (-not (Test-Path $script)) { Write-Host "[SKIP] vlm_benchmark.py not found: $script"; exit 0 }
+          if (-not (Test-Path $script)) { throw "vlm_benchmark.py not found: $script" }
 
           $venv = "$PWD\vlm-venv"
           if (Test-Path $venv) { Remove-Item $venv -Recurse -Force }
@@ -898,6 +898,44 @@ jobs:
           [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 
           New-Item -ItemType Directory -Force -Path "vlm-results" | Out-Null
+          $npuModel = Join-Path $vlmRoot "Qwen3.8-27B-fp16-ve-fp16-int4-k_quant-gs128-text-dml-onnx"
+          if (-not (Test-Path (Join-Path $npuModel "genai_config.json"))) {
+            throw "Qwen3.8-27B is required for the NPU smoke"
+          }
+          Remove-Item Env:HIPDNN_EP_NPU_SLICES, Env:HIPDNN_EP_NPU_DIR -ErrorAction SilentlyContinue
+          $npuSmoke = "$PWD\npu-prefill-smoke.py"
+          @'
+          import sys
+          import onnxruntime_genai as og
+
+          config = og.Config(sys.argv[1])
+          config.overlay('{"search":{"chunk_size":8192}}')
+          model = og.Model(config)
+          processor = model.create_multimodal_processor()
+          image = og.Images.open(sys.argv[2])
+          prompt = (
+              "<|im_start|>user\n<|vision_start|><|image_pad|><|vision_end|>"
+              + " Describe the image and explain what you see." * 700
+              + "<|im_end|>\n<|im_start|>assistant\n"
+          )
+          inputs = processor(prompt, images=image)
+          params = og.GeneratorParams(model)
+          params.set_search_options(max_length=16384)
+          generator = og.Generator(model, params)
+          generator.set_inputs(inputs)
+          generator.generate_next_token()
+          print("NPU smoke generated first token", flush=True)
+          '@ | Set-Content -Path $npuSmoke -Encoding UTF8
+          $npuLog = "vlm-results\npu-prefill-smoke.txt"
+          & $py $launcher $bin $npuSmoke $npuModel $vlmImage 2>&1 | Tee-Object -FilePath $npuLog
+          $smokeExit = $LASTEXITCODE
+          $split = Select-String -Path $npuLog -Pattern '^npu: bounded BFP first split completed: M=(\d+) N=17408 K=5120 launches=[1-9][0-9]*$'
+          if ($smokeExit -ne 0 -or
+              -not (Select-String -Quiet -Path $npuLog -Pattern '^NPU smoke generated first token$') -or
+              -not $split -or [int]$split.Matches[0].Groups[1].Value -lt 4096) {
+            throw "NPU smoke did not complete the default bounded BFP gate/up split and generate a token"
+          }
+
           $failed = 0
           foreach ($modelDir in (Get-ChildItem $vlmRoot -Directory)) {
             if (-not (Test-Path (Join-Path $modelDir.FullName "genai_config.json"))) {

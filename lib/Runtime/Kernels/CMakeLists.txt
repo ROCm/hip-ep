@@ -35,6 +35,14 @@ if(NOT HIP_ARCHITECTURES)
 endif()
 message(STATUS "[custom_kernels] Using HIP_ARCHITECTURES: ${HIP_ARCHITECTURES}")
 
+# XDNA2 NPU prefill offload (see Kernels/include/npu_kernels.h). Default-on
+# demo posture: a plain build gets an enabled shim on XDNA hosts, resolving
+# XRT link/headers and the runtime_k artifacts from the vendored copies under
+# third_party/ unless overridden. Missing pieces degrade to stubs (warning).
+option(HIPDNN_EP_ENABLE_NPU "Build the XDNA2 NPU offload host shim" ON)
+set(HIPDNN_EP_XRT_SDK "" CACHE PATH
+    "XRT SDK root (contains include/xrt and lib/xrt_coreutil.lib)")
+
 set(_kernel_sources
     hip/rope_kernel.hip
     hip/gqa_kernel.hip
@@ -270,6 +278,63 @@ if(HIP_EP_RING_ENABLED)
     list(APPEND _kernel_sources hip/ring/ring_gqa.hip)
 endif()
 
+# XDNA2 NPU prefill offload: staging kernels + XRT host shim. The shim's
+# symbols are referenced by the runtime bitcode unconditionally, so the
+# sources are always compiled; HIPDNN_EP_ENABLE_NPU only decides whether the
+# real XRT-backed implementation or stubs are built.
+list(APPEND _kernel_sources hip/npu_staging.hip hip/npu_host.hip)
+# NOTE: empty docstring on purpose — build.py passes this via -D as an
+# UNINITIALIZED cache entry, and set(... CACHE) on an existing UNINITIALIZED
+# entry overwrites the VALUE with the docstring. A non-empty docstring here
+# would silently destroy the path passed on the command line.
+set(HIPDNN_EP_XRT_STAGE "" CACHE PATH "")
+# Directory holding the runtime_k xclbin + insts, baked into the shim so the
+# NPU offload self-enables (HIPDNN_EP_NPU_DIR env still overrides). Empty
+# falls back to the vendored third_party/runtime_k. Empty docstring on purpose.
+set(HIPDNN_EP_NPU_DIR_DEFAULT "" CACHE PATH "")
+set(_npu_enabled ${HIPDNN_EP_ENABLE_NPU})
+if(_npu_enabled)
+    # Default-on resolution order, no -D flags required: user SDK > vendored
+    # third_party/xrt (import lib + headers, Windows) / system libxrt_coreutil
+    # (Linux). Anything unresolvable warns and compiles stubs, so non-XDNA
+    # builders are unaffected by the ON default.
+    if(WIN32)
+        if(NOT HIPDNN_EP_XRT_SDK AND EXISTS ${CMAKE_SOURCE_DIR}/third_party/xrt/lib/xrt_coreutil.lib)
+            set(HIPDNN_EP_XRT_SDK ${CMAKE_SOURCE_DIR}/third_party/xrt)
+            message(STATUS "[custom_kernels] NPU: using vendored XRT import lib")
+        endif()
+        if(NOT HIPDNN_EP_XRT_SDK OR NOT EXISTS ${HIPDNN_EP_XRT_SDK}/lib/xrt_coreutil.lib)
+            message(WARNING
+                "[custom_kernels] NPU offload requested but no XRT import lib "
+                "found (set HIPDNN_EP_XRT_SDK or vendor third_party/xrt); "
+                "building stubs.")
+            set(_npu_enabled OFF)
+        endif()
+    else()
+        find_library(HIPDNN_EP_XRT_COREUTIL NAMES xrt_coreutil)
+        if(NOT HIPDNN_EP_XRT_COREUTIL)
+            message(WARNING
+                "[custom_kernels] NPU offload requested but libxrt_coreutil "
+                "not found; building stubs.")
+            set(_npu_enabled OFF)
+        endif()
+    endif()
+endif()
+if(_npu_enabled)
+    if(HIPDNN_EP_XRT_STAGE)
+        set(HIPDNN_EP_XRT_INCLUDE ${HIPDNN_EP_XRT_STAGE})
+    elseif(HIPDNN_EP_XRT_SDK AND EXISTS ${HIPDNN_EP_XRT_SDK}/include)
+        set(HIPDNN_EP_XRT_INCLUDE ${HIPDNN_EP_XRT_SDK}/include)
+    else()
+        set(HIPDNN_EP_XRT_INCLUDE ${CMAKE_SOURCE_DIR}/third_party/xrt/include)
+    endif()
+    if(NOT HIPDNN_EP_NPU_DIR_DEFAULT AND EXISTS ${CMAKE_SOURCE_DIR}/third_party/runtime_k)
+        file(TO_CMAKE_PATH "${CMAKE_SOURCE_DIR}/third_party/runtime_k"
+            HIPDNN_EP_NPU_DIR_DEFAULT)
+        message(STATUS "[custom_kernels] NPU: using vendored runtime_k")
+    endif()
+endif()
+
 foreach(_arch IN LISTS HIP_ARCHITECTURES)
     set(_ring_device_enabled 0)
     # gfx11-generic also runs on Strix Halo. Compile Ring into that release
@@ -296,6 +361,21 @@ foreach(_arch IN LISTS HIP_ARCHITECTURES)
         list(APPEND _compile_options
             -DHIP_KQUANT_MMQ_DEVICE_ENABLED=${_kquant_mmq_device_enabled})
     endif()
+    if(_npu_enabled)
+        # _hip_compile_sources (Windows) builds .hip files from these options;
+        # target_compile_definitions after hip_add_library would be ignored.
+        # XRT headers need C++17 (std::any/std::string_view); the hip_utils
+        # clang invocation defaults to an older standard.
+        list(APPEND _compile_options -DHIPDNN_EP_HAVE_XRT -std=c++17)
+        set(_npu_include_dirs ${HIPDNN_EP_XRT_INCLUDE})
+        if(HIPDNN_EP_NPU_DIR_DEFAULT)
+            file(TO_CMAKE_PATH "${HIPDNN_EP_NPU_DIR_DEFAULT}" _npu_dir_fwd)
+            list(APPEND _compile_options
+                -DHIPDNN_EP_NPU_DEFAULT_DIR=${_npu_dir_fwd})
+        endif()
+    else()
+        set(_npu_include_dirs "")
+    endif()
     set(_target custom_kernels_${_arch})
     _matmul_nbits_lut_data_source(${_arch} _matmul_lut_src)
     _gqa_lut_data_source(${_arch} _gqa_lut_src)
@@ -312,6 +392,7 @@ foreach(_arch IN LISTS HIP_ARCHITECTURES)
             # flatbuffers is header-only for reading, so no link library needed.
             ${CMAKE_BINARY_DIR}/schemas
             $<TARGET_PROPERTY:flatbuffers::flatbuffers,INTERFACE_INCLUDE_DIRECTORIES>
+            ${_npu_include_dirs}
         COMPILE_OPTIONS ${_compile_options}
         OFFLOAD_ARCHS
             ${_arch}
@@ -320,6 +401,24 @@ foreach(_arch IN LISTS HIP_ARCHITECTURES)
     )
     if(NOT WIN32)
         target_compile_options(${_target} PRIVATE ${_compile_options})
+    endif()
+    if(_npu_enabled)
+        target_include_directories(${_target} PRIVATE ${HIPDNN_EP_XRT_INCLUDE})
+        target_compile_definitions(${_target} PRIVATE HIPDNN_EP_HAVE_XRT)
+        if(WIN32)
+            target_link_libraries(${_target} PRIVATE
+                ${HIPDNN_EP_XRT_SDK}/lib/xrt_coreutil.lib)
+            # Delay-load XRT so custom_kernels_*.dll still loads on machines
+            # without the XDNA driver: a load-time import of a missing
+            # xrt_coreutil.dll would fail-load the whole custom-kernel library
+            # (GQA, matmul_nbits, ...) rather than just the NPU path. The shim
+            # preflights LoadLibrary("xrt_coreutil.dll") before its first XRT
+            # call and disables the offload when absent.
+            target_link_options(${_target} PRIVATE
+                /DELAYLOAD:xrt_coreutil.dll /DEFAULTLIB:delayimp)
+        else()
+            target_link_libraries(${_target} PRIVATE xrt_coreutil)
+        endif()
     endif()
     set_target_properties(${_target} PROPERTIES
         OUTPUT_NAME custom_kernels_${_arch}

@@ -7605,12 +7605,20 @@ extern "C" int hip_matmul_nbits_u4_wmma_stride(
         id = getOrTuneWmmaConfig(s, M, N, K, ap, lda, bp, sp, zp, group_size,
                                  ngk, cp, ldc, has_zp, b_row_bytes);
 
-    // Only fused configs read B directly; a separate-dequant config would need
-    // the dequant pass taught about the stride too.
-    if (!kWmmaConfigs[id].fused) return -1;
+    // A separate-dequant config needs the dequant pass, which has no stride
+    // argument: serve it only when B is contiguous, and hand it the shared
+    // dequant scratch the tuner also timed it with. The tuner may legitimately
+    // crown a dq+gemm tile at large N, so rejecting it outright would force a
+    // slower launch (or a fallback) on shapes where dq+gemm measured fastest.
+    _Float16* dq_buf = nullptr;
+    if (!kWmmaConfigs[id].fused) {
+        if (b_row_bytes != 0) return -1;
+        dq_buf = ensureDqBuffer(N, K);
+        if (!dq_buf) return -1;
+    }
 
     launchWmmaConfig(id, s, M, N, K, ap, lda, bp, sp, zp, group_size, ngk, cp,
-                     ldc, has_zp, nullptr, b_row_bytes);
+                     ldc, has_zp, dq_buf, b_row_bytes);
     return static_cast<int>(hipGetLastError());
 }
 

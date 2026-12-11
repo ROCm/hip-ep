@@ -176,6 +176,22 @@ jobs:
 
           cp "${{ runner.workspace }}/amdgpu-artifacts/bin/"* staging/bin/
 
+          # The demo package must include XRT support, even on a GPU-free builder.
+          MSYS2_ARG_CONV_EXCL='*' dumpbin /IMPORTS staging/bin/custom_kernels_gfx11-generic.dll > npu-imports.txt
+          if ! awk '/delay load imports/{delay=1} delay && /xrt_coreutil\.dll/{found=1} END{exit !found}' npu-imports.txt; then
+            echo "ERROR: staged gfx11-generic kernel DLL is missing the XRT delay-load import"
+            exit 1
+          fi
+
+          # XDNA2 NPU: stage the vendored runtime_k artifacts next to the
+          # kernel DLLs so the shim's module-relative lookup finds them on
+          # test machines (the CMake-baked default path only exists on this
+          # build runner).
+          if [ -d third_party/runtime_k ]; then
+            mkdir -p staging/bin/runtime_k
+            cp third_party/runtime_k/*.xclbin third_party/runtime_k/*.txt staging/bin/runtime_k/
+          fi
+
           # Smoke: every per-arch kernel DLL must be present in staging/bin/
           # (LlvmIrJit dlopens custom_kernels_<gcnArchName>.dll at runtime).
           # Failure here means the install rule in lib/Runtime/Kernels/CMakeLists.txt

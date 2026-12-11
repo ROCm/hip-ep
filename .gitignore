@@ -8,6 +8,7 @@ Makefile
 !lib/Runtime/Kernels/unit_test/**/Makefile
 *.dll
 *.lib
+!/third_party/xrt/lib/xrt_coreutil.lib
 *.exe
 *.pdb
 *.obj
