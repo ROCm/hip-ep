@@ -25,6 +25,8 @@ namespace {
 constexpr int kMaximumCachedDevices = 16;
 // Up to eight rows go to MMVQ (hip_kquant_matmul_q8_1), as in llama.cpp.
 constexpr int64_t kMinInputRows = 9;
+// hip_kquant_mmq_parts_from_q8_1's parts, as hip_kquant_matmul_q8_1_parts'.
+constexpr int kMaxMmqParts = 4;
 
 static_assert(HIP_KQUANT_MMQ_PADDING_BYTES ==
               kquant_mmq::kMaxTileWidth * sizeof(ActivationBlock));
@@ -523,6 +525,33 @@ extern "C" int hip_kquant_mmq_glu_from_q8_1(
   return launchDense(stream, format_id, mmq_scratch, gate_weights, output, M,
                      N, K, K, batch_count, /*tileWidth=*/0, up_weights,
                      activation);
+}
+
+extern "C" int hip_kquant_mmq_parts_from_q8_1(
+    void *stream, const void *quantized_activation, void *mmq_scratch,
+    const void *const *weights, float *const *outputs, const int64_t *Ns,
+    int parts, int64_t M, int64_t K, int format_id) {
+  if (!quantized_activation || !weights || !outputs || !Ns || parts < 1 ||
+      parts > kMaxMmqParts ||
+      reinterpret_cast<uintptr_t>(quantized_activation) %
+              HIP_Q8_1_BLOCK_ALIGNMENT !=
+          0 ||
+      !isMmqFormat(format_id) || mmqValues(K, format_id) != K)
+    return -1;
+  for (int p = 0; p < parts; ++p)
+    if (!hasValidPackedMmqArguments(mmq_scratch, weights[p], outputs[p], M,
+                                    Ns[p], K, 1, format_id))
+      return -1;
+  int status =
+      packMmqQ8_1(stream, kquant_mmq::readsSums(format_id),
+                  quantized_activation, mmq_scratch, /*sourceRows=*/nullptr, M,
+                  K, K, /*batchCount=*/1);
+  // One launch per part, each in its own tiles: a launch of every part's
+  // tiles must bound each part's last one, which costs every tile registers.
+  for (int p = 0; status == 0 && p < parts; ++p)
+    status = launchDense(stream, format_id, mmq_scratch, weights[p],
+                         outputs[p], M, Ns[p], K, K, /*batchCount=*/1);
+  return status;
 }
 
 extern "C" int hip_kquant_mmq_f32(void *stream, const float *activation,
