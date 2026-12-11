@@ -108,9 +108,9 @@ struct FuseAddRmsNormQ8 final : OpRewritePattern<QuantizeQ8_1Op> {
     }
 
     const int64_t k = quantize.getKAttr().getInt();
-    const int64_t kBlockElements = kquant::kBlockElements;
-    if (k <= 0 || k % kBlockElements != 0 || lhsType.getShape().back() != k ||
-        scaleType.getDimSize(0) != k) {
+    // Whole Q8_1 blocks: any K of 32-value steps (2688, 2880 as well).
+    if (k <= 0 || k % kquant::kQ8_1BlockElements != 0 ||
+        lhsType.getShape().back() != k || scaleType.getDimSize(0) != k) {
       return rewriter.notifyMatchFailure(
           quantize, "requires a static K-compatible scale and residual");
     }
