@@ -289,6 +289,7 @@ routing in `qmoe_kernel.hip`):
 | `hip.quantize_q8_1` | an activation in Q8_1 blocks, for several projections to share; with the elementwise work that made it done on the way (a scaled SiLU, a squared ReLU, a sigmoid gate; `QuantizePrologueFusion.cpp`) |
 | `hip.quantize_q8_1_row_scaled` | each row divided by a power of two of its largest magnitude, in Q8_1 blocks, and the divisors (llama.cpp's rescaling before an expert's down projection) |
 | `hip.skip_rms_norm_q8_1` | `hip.skip_rms_norm` whose normalized value projections read, in Q8_1, and in F32 too for its other readers; its addend optionally RMS-normalized first (a sandwich norm's post-norm) |
+| `hip.rms_norm_q8_1` | an RMS norm of a row's groups (a weight a group, or one for all), its input optionally a SwiGLU's (Mamba-2's gated norm), in Q8_1 |
 | `hip.kquant_matmul_q8_1` | a projection of a Q8_1 activation (MMVQ, or llama.cpp's MMQ tiles), of rows from `row_offset` of its weight |
 | `hip.kquant_matmul_q8_1_parts` | two to four projections of one Q8_1 activation and format (a layer's Q, K and V; the parts of a fused projection), one launch for a decode step's row (`ProjectionMerging.cpp`) |
 | `hip.kquant_swiglu_q8_1` | the gate and up projections of a Q8_1 activation and their SwiGLU or GEGLU |

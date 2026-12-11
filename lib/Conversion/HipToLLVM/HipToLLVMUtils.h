@@ -160,6 +160,7 @@ inline constexpr const char *kWrapQuantizeQ8_1 = "wrap_quantize_q8_1";
 inline constexpr const char *kWrapQuantizeQ8_1RowScaled =
     "wrap_quantize_q8_1_row_scaled";
 inline constexpr const char *kWrapSkipRmsNormQ8_1 = "wrap_skip_rms_norm_q8_1";
+inline constexpr const char *kWrapRmsNormQ8_1 = "wrap_rms_norm_q8_1";
 inline constexpr const char *kWrapKQuantMatmul = "wrap_kquant_matmul";
 inline constexpr const char *kWrapGgmlDenseMatmul = "wrap_ggml_dense_matmul";
 inline constexpr const char *kWrapTopKMask = "wrap_top_k_mask";

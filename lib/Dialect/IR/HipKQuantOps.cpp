@@ -269,6 +269,7 @@ LogicalResult verifyRoutedOperands(Operation *operation, Value activation,
 DEFINE_DPS_METHODS(QuantizeQ8_1Op, getOutputMutable)
 DEFINE_DPS_METHODS(QuantizeQ8_1RowScaledOp, getOutputsMutable)
 DEFINE_DPS_METHODS(SkipRmsNormQ8_1Op, getOutputsMutable)
+DEFINE_DPS_METHODS(RmsNormQ8_1Op, getOutputMutable)
 DEFINE_DPS_METHODS(KQuantMatmulOp, getOutputMutable)
 DEFINE_DPS_METHODS(KQuantMatmulQ8_1Op, getOutputMutable)
 DEFINE_DPS_METHODS(KQuantMatmulQ8_1PartsOp, getOutputsMutable)
@@ -383,6 +384,42 @@ LogicalResult QuantizeQ8_1RowScaledOp::verify() {
   if (getExponentMin().convertToFloat() > getExponentMax().convertToFloat())
     return emitOpError("requires exponent_min <= exponent_max");
   return success();
+}
+
+LogicalResult RmsNormQ8_1Op::verify() {
+  if (failed(verifyDpsMode(*this)))
+    return failure();
+  if (!hasIdentityMemRefLayout(getOutput()))
+    return emitOpError("requires an identity-layout output memref");
+  auto inputType = cast<ShapedType>(getInput().getType());
+  auto gammaType = cast<ShapedType>(getGamma().getType());
+  auto outputType = cast<ShapedType>(getOutput().getType());
+  if (!inputType.getElementType().isF32() ||
+      !gammaType.getElementType().isF32())
+    return emitOpError("requires f32 input and gamma");
+  if (!outputType.getElementType().isUnsignedInteger(8) ||
+      outputType.getRank() < 2)
+    return emitOpError("requires a ui8 Q8_1 output of rank >= 2");
+  if (Value gate = getGate())
+    if (gate.getType() != getInput().getType())
+      return emitOpError("requires a gate of the input's type");
+  const int64_t k = getK();
+  const int64_t width = getGroupWidth();
+  if (k <= 0 || width <= 0 || width % kquant::kQ8_1BlockElements != 0 ||
+      k % width != 0)
+    return emitOpError("requires a group width of whole Q8_1 blocks that "
+                       "divides K");
+  if (!gammaType.hasStaticShape() ||
+      (gammaType.getNumElements() != width && gammaType.getNumElements() != k))
+    return emitOpError("requires a gamma of the group width or of K values");
+  if (inputType.hasStaticShape() && outputType.hasStaticShape() &&
+      inputType.getNumElements() !=
+          outputType.getNumElements() / outputType.getShape().back() * k)
+    return emitOpError("requires K input values a row of the output");
+  const llvm::APFloat &epsilon = getEpsilonAttr().getValue();
+  if (!epsilon.isFinite() || epsilon.isNegative())
+    return emitOpError("requires epsilon to be finite and non-negative");
+  return verifyQ8Activation(*this, outputType, k);
 }
 
 LogicalResult SkipRmsNormQ8_1Op::verify() {
