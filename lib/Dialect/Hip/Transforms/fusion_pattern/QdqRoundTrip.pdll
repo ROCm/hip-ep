@@ -153,5 +153,46 @@ Pattern HipQuantizeOfReluLhsZero with benefit(10) {
   rewrite q with {
     let direct = CreateHipQuantizeOf(q, x);
     replace q with direct;
+// ===== scalar arithmetic behind a dequantize =====
+//
+// A dequantize computes `(x - zero_point) * scale`, so a mul or div of its
+// result by one positive constant is a dequantize with another scale, and an
+// add or sub of a whole number of quantization steps is one with another zero
+// point:
+//
+//   DQ(x; s, z) * k == DQ(x; s * k, z)
+//   DQ(x; s, z) + m * s == DQ(x; s, z - m)
+//
+// A Div by a constant arrives as a mul by the `hip.reciprocal` of the
+// constant, which counts as the div it is. The arithmetic op goes away. The
+// two patterns differ in the side the dequantize is on;
+// CanFoldScalarIntoDequantize names the ops and the constants this holds for.
+// The dequantize must have no other reader, or it would stay next to its
+// copy.
+Pattern HipScalarOpOfDequantizeLhs with benefit(10) {
+  let dq = op<hip.dequantize_linear>(ctx: Value, input: Value, scale: Value,
+                                     tail: ValueRange);
+  let binop = op<>(ctx, dq.0, k: Value, init: Value);
+
+  CanFoldScalarIntoDequantize(dq, binop, k);
+  HasSingleUseResult(dq);
+
+  rewrite binop with {
+    let folded = CreateDequantizeWithScalar(dq, binop, k);
+    replace binop with folded;
+  };
+}
+
+Pattern HipScalarOpOfDequantizeRhs with benefit(10) {
+  let dq = op<hip.dequantize_linear>(ctx: Value, input: Value, scale: Value,
+                                     tail: ValueRange);
+  let binop = op<>(ctx, k: Value, dq.0, init: Value);
+
+  CanFoldScalarIntoDequantize(dq, binop, k);
+  HasSingleUseResult(dq);
+
+  rewrite binop with {
+    let folded = CreateDequantizeWithScalar(dq, binop, k);
+    replace binop with folded;
   };
 }
