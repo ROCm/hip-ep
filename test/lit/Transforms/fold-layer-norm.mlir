@@ -8,8 +8,10 @@
 // normalization; with or without the affine tail; ranks above 4 through their
 // collapse/expand pack. A residual Add feeding the norm folds into
 // hip.skip_layer_norm when its operands' runtime extents are proven equal.
-// Chains over a non-last axis, with a non-constant epsilon, that regroup
-// rows, or in bf16 are left alone.
+// A chain over one axis in front of the last one, whose scale and bias hold
+// their values on that axis, becomes transpose -> hip.layer_norm -> transpose.
+// Chains over several axes, with a non-constant epsilon, that regroup rows,
+// or in bf16 are left alone.
 //
 // The second RUN line follows with the rocMLIR fusion: the pass runs in the
 // shared head before it, so the chain and its residual are folded before the
@@ -88,10 +90,17 @@ module {
     return %y : tensor<8x2xf32>
   }
 
+  // The first axis is normalized on the transposed tensor. The scale holds
+  // a value per column, not per normalized element, so it stays a Mul.
   // CHECK-LABEL: func.func @not_last_axis
-  // CHECK-NOT: hip.layer_norm
-  // CHECK: hip.reduce_mean
-  // CHECK: return
+  // CHECK-SAME: (%[[CTX:.*]]: !hip.context, %[[X:.*]]: tensor<8x2xf32>, %[[G:.*]]: tensor<2xf32>)
+  // CHECK-NOT: hip.reduce_mean
+  // CHECK: %[[T:.*]] = hip.transpose(%[[CTX]]) ins(%[[X]] : tensor<8x2xf32>) outs(%{{.*}} : tensor<2x8xf32>) {perm = [1, 0]}
+  // CHECK: %[[N:.*]] = hip.layer_norm(%[[CTX]])
+  // CHECK-SAME: ins(%[[T]], %{{.*}} : tensor<2x8xf32>, tensor<8xf32>)
+  // CHECK: %[[U:.*]] = hip.transpose(%[[CTX]]) ins(%[[N]] : tensor<2x8xf32>) outs(%{{.*}} : tensor<8x2xf32>) {perm = [1, 0]}
+  // CHECK: %[[Y:.*]] = hip.mul(%[[CTX]]) ins(%[[U]], %[[G]] :
+  // CHECK: return %[[Y]]
 
   // An f32 epsilon of 1e-8 cast to f16 is 0 there: the fused op takes the
   // value the cast produces, not the f32 source.
@@ -321,7 +330,8 @@ module {
   // CHECK: hip.reduce_mean
   // CHECK: return
 
-  // Mul(d, Reciprocal(Sqrt)) over a non-last axis is not folded.
+  // A chain over one axis in front of the last one is the norm of the
+  // transposed tensor. Here: the columns of a matrix, with no scale or bias.
   func.func @mul_form_not_last_axis(%x: tensor<8x2xf32>) -> tensor<8x2xf32> {
     %eps = "onnx.Constant"() {value = dense<1.0E-5> : tensor<f32>} : () -> tensor<f32>
     %mean = "onnx.ReduceMean"(%x) {axes = [0], keepdims = 1 : si64} : (tensor<8x2xf32>) -> tensor<1x2xf32>
@@ -336,6 +346,150 @@ module {
   }
 
   // CHECK-LABEL: func.func @mul_form_not_last_axis
+  // CHECK-SAME: (%[[CTX:.*]]: !hip.context, %[[X:.*]]: tensor<8x2xf32>)
+  // CHECK-NOT: hip.reduce_mean
+  // CHECK: %[[T:.*]] = hip.transpose(%[[CTX]]) ins(%[[X]] : tensor<8x2xf32>) outs(%{{.*}} : tensor<2x8xf32>) {perm = [1, 0]}
+  // CHECK: %[[ONES:.*]] = hip.constant {value = dense<1.000000e+00> : tensor<8xf32>}
+  // CHECK: %[[N:.*]] = hip.layer_norm(%[[CTX]])
+  // CHECK-SAME: ins(%[[T]], %[[ONES]] : tensor<2x8xf32>, tensor<8xf32>)
+  // CHECK: %[[Y:.*]] = hip.transpose(%[[CTX]]) ins(%[[N]] : tensor<2x8xf32>) outs(%{{.*}} : tensor<8x2xf32>) {perm = [1, 0]}
+  // CHECK: return %[[Y]]
+
+  // LayerNorm2d: the channels of an NCHW tensor, with a scale and a bias
+  // that hold one value per channel as [C, 1, 1].
+  func.func @ln2d_channels(%x: tensor<1x256x64x64xf16>, %g: tensor<256x1x1xf16>, %b: tensor<256x1x1xf16>) -> tensor<1x256x64x64xf16> {
+    %two = "onnx.Constant"() {value = dense<2.0> : tensor<f16>} : () -> tensor<f16>
+    %eps = "onnx.Constant"() {value = dense<9.99999997E-7> : tensor<f16>} : () -> tensor<f16>
+    %mean = "onnx.ReduceMean"(%x) {axes = [1], keepdims = 1 : si64} : (tensor<1x256x64x64xf16>) -> tensor<1x1x64x64xf16>
+    %d = "onnx.Sub"(%x, %mean) : (tensor<1x256x64x64xf16>, tensor<1x1x64x64xf16>) -> tensor<1x256x64x64xf16>
+    %sq = "onnx.Pow"(%d, %two) : (tensor<1x256x64x64xf16>, tensor<f16>) -> tensor<1x256x64x64xf16>
+    %var = "onnx.ReduceMean"(%sq) {axes = [1], keepdims = 1 : si64} : (tensor<1x256x64x64xf16>) -> tensor<1x1x64x64xf16>
+    %ve = "onnx.Add"(%var, %eps) : (tensor<1x1x64x64xf16>, tensor<f16>) -> tensor<1x1x64x64xf16>
+    %s = "onnx.Sqrt"(%ve) : (tensor<1x1x64x64xf16>) -> tensor<1x1x64x64xf16>
+    %n = "onnx.Div"(%d, %s) : (tensor<1x256x64x64xf16>, tensor<1x1x64x64xf16>) -> tensor<1x256x64x64xf16>
+    %m = "onnx.Mul"(%g, %n) : (tensor<256x1x1xf16>, tensor<1x256x64x64xf16>) -> tensor<1x256x64x64xf16>
+    %y = "onnx.Add"(%m, %b) : (tensor<1x256x64x64xf16>, tensor<256x1x1xf16>) -> tensor<1x256x64x64xf16>
+    return %y : tensor<1x256x64x64xf16>
+  }
+
+  // CHECK-LABEL: func.func @ln2d_channels
+  // CHECK-SAME: (%[[CTX:.*]]: !hip.context, %[[X:.*]]: tensor<1x256x64x64xf16>, %[[G:.*]]: tensor<256x1x1xf16>, %[[B:.*]]: tensor<256x1x1xf16>)
+  // CHECK-NOT: hip.reduce_mean
+  // CHECK: %[[T:.*]] = hip.transpose(%[[CTX]]) ins(%[[X]] : tensor<1x256x64x64xf16>) outs(%{{.*}} : tensor<1x64x64x256xf16>) {perm = [0, 2, 3, 1]}
+  // CHECK-DAG: %[[GV:.*]] = tensor.collapse_shape %{{.*}} {{\[}}[0, 1, 2{{.*}}]] : tensor<{{.*}}256x1x1xf16> into tensor<256xf16>
+  // CHECK-DAG: %[[BV:.*]] = tensor.collapse_shape %{{.*}} {{\[}}[0, 1, 2{{.*}}]] : tensor<{{.*}}256x1x1xf16> into tensor<256xf16>
+  // CHECK: %[[N:.*]] = hip.layer_norm(%[[CTX]])
+  // CHECK-SAME: ins(%[[T]], %[[GV]], %[[BV]] : tensor<1x64x64x256xf16>, tensor<256xf16>, tensor<256xf16>)
+  // CHECK-NOT: hip.sqrt
+  // CHECK-NOT: hip.mul
+  // CHECK: %[[Y:.*]] = hip.transpose(%[[CTX]]) ins(%[[N]] : tensor<1x64x64x256xf16>) outs(%{{.*}} : tensor<1x256x64x64xf16>) {perm = [0, 3, 1, 2]}
+  // CHECK: return %[[Y]]
+
+  // RMT-LABEL: func.func @ln2d_channels
+  // RMT-NOT: hip.reduce_mean
+  // RMT: hip.layer_norm
+  // RMT: return
+
+  // A middle axis with a dynamic batch in front; the scale is written as
+  // [1, C, 1] and there is no bias.
+  func.func @inner_axis_dynamic_batch(%x: tensor<?x8x4xf32>, %g: tensor<1x8x1xf32>) -> tensor<?x8x4xf32> {
+    %eps = "onnx.Constant"() {value = dense<1.0E-5> : tensor<f32>} : () -> tensor<f32>
+    %mean = "onnx.ReduceMean"(%x) {axes = [1], keepdims = 1 : si64} : (tensor<?x8x4xf32>) -> tensor<?x1x4xf32>
+    %d = "onnx.Sub"(%x, %mean) : (tensor<?x8x4xf32>, tensor<?x1x4xf32>) -> tensor<?x8x4xf32>
+    %sq = "onnx.Mul"(%d, %d) : (tensor<?x8x4xf32>, tensor<?x8x4xf32>) -> tensor<?x8x4xf32>
+    %var = "onnx.ReduceMean"(%sq) {axes = [-2], keepdims = 1 : si64} : (tensor<?x8x4xf32>) -> tensor<?x1x4xf32>
+    %ve = "onnx.Add"(%var, %eps) : (tensor<?x1x4xf32>, tensor<f32>) -> tensor<?x1x4xf32>
+    %s = "onnx.Sqrt"(%ve) : (tensor<?x1x4xf32>) -> tensor<?x1x4xf32>
+    %n = "onnx.Div"(%d, %s) : (tensor<?x8x4xf32>, tensor<?x1x4xf32>) -> tensor<?x8x4xf32>
+    %y = "onnx.Mul"(%n, %g) : (tensor<?x8x4xf32>, tensor<1x8x1xf32>) -> tensor<?x8x4xf32>
+    return %y : tensor<?x8x4xf32>
+  }
+
+  // CHECK-LABEL: func.func @inner_axis_dynamic_batch
+  // CHECK-SAME: (%[[CTX:.*]]: !hip.context, %[[X:.*]]: tensor<?x8x4xf32>, %[[G:.*]]: tensor<1x8x1xf32>)
+  // CHECK-NOT: hip.reduce_mean
+  // CHECK: %[[T:.*]] = hip.transpose(%[[CTX]]) ins(%[[X]] : tensor<?x8x4xf32>) outs(%{{.*}} : tensor<?x4x8xf32>) {perm = [0, 2, 1]}
+  // CHECK: %[[GV:.*]] = tensor.collapse_shape %[[G]] {{\[}}[0, 1, 2]] : tensor<1x8x1xf32> into tensor<8xf32>
+  // CHECK: %[[N:.*]] = hip.layer_norm(%[[CTX]])
+  // CHECK-SAME: ins(%[[T]], %[[GV]] : tensor<?x4x8xf32>, tensor<8xf32>)
+  // CHECK: %[[Y:.*]] = hip.transpose(%[[CTX]]) ins(%[[N]] : tensor<?x4x8xf32>) outs(%{{.*}} : tensor<?x8x4xf32>) {perm = [0, 2, 1]}
+  // CHECK: return %[[Y]]
+
+  // A scale with a value per column of the last axis does not scale the
+  // normalized channels: the norm folds without it and the Mul stays.
+  func.func @inner_axis_scale_on_other_axis(%x: tensor<2x8x4xf32>, %g: tensor<4xf32>) -> tensor<2x8x4xf32> {
+    %eps = "onnx.Constant"() {value = dense<1.0E-5> : tensor<f32>} : () -> tensor<f32>
+    %mean = "onnx.ReduceMean"(%x) {axes = [1], keepdims = 1 : si64} : (tensor<2x8x4xf32>) -> tensor<2x1x4xf32>
+    %d = "onnx.Sub"(%x, %mean) : (tensor<2x8x4xf32>, tensor<2x1x4xf32>) -> tensor<2x8x4xf32>
+    %sq = "onnx.Mul"(%d, %d) : (tensor<2x8x4xf32>, tensor<2x8x4xf32>) -> tensor<2x8x4xf32>
+    %var = "onnx.ReduceMean"(%sq) {axes = [1], keepdims = 1 : si64} : (tensor<2x8x4xf32>) -> tensor<2x1x4xf32>
+    %ve = "onnx.Add"(%var, %eps) : (tensor<2x1x4xf32>, tensor<f32>) -> tensor<2x1x4xf32>
+    %s = "onnx.Sqrt"(%ve) : (tensor<2x1x4xf32>) -> tensor<2x1x4xf32>
+    %n = "onnx.Div"(%d, %s) : (tensor<2x8x4xf32>, tensor<2x1x4xf32>) -> tensor<2x8x4xf32>
+    %y = "onnx.Mul"(%n, %g) : (tensor<2x8x4xf32>, tensor<4xf32>) -> tensor<2x8x4xf32>
+    return %y : tensor<2x8x4xf32>
+  }
+
+  // CHECK-LABEL: func.func @inner_axis_scale_on_other_axis
+  // CHECK-SAME: (%[[CTX:.*]]: !hip.context, %[[X:.*]]: tensor<2x8x4xf32>, %[[G:.*]]: tensor<4xf32>)
+  // CHECK-NOT: hip.reduce_mean
+  // CHECK: %[[ONES:.*]] = hip.constant {value = dense<1.000000e+00> : tensor<8xf32>}
+  // CHECK: %[[N:.*]] = hip.layer_norm(%[[CTX]])
+  // CHECK-SAME: ins(%{{.*}}, %[[ONES]] : tensor<2x4x8xf32>, tensor<8xf32>)
+  // CHECK: %[[U:.*]] = hip.transpose(%[[CTX]]) ins(%[[N]] : tensor<2x4x8xf32>) outs(%{{.*}} : tensor<2x8x4xf32>) {perm = [0, 2, 1]}
+  // CHECK: %[[Y:.*]] = hip.mul(%[[CTX]]) ins(%[[U]], %[[G]] :
+  // CHECK: return %[[Y]]
+
+  // The mean and the variance reduce different axes: not a norm.
+  func.func @inner_axis_mismatch_rejected(%x: tensor<2x8x4xf32>) -> tensor<2x8x4xf32> {
+    %eps = "onnx.Constant"() {value = dense<1.0E-5> : tensor<f32>} : () -> tensor<f32>
+    %mean = "onnx.ReduceMean"(%x) {axes = [1], keepdims = 1 : si64} : (tensor<2x8x4xf32>) -> tensor<2x1x4xf32>
+    %d = "onnx.Sub"(%x, %mean) : (tensor<2x8x4xf32>, tensor<2x1x4xf32>) -> tensor<2x8x4xf32>
+    %sq = "onnx.Mul"(%d, %d) : (tensor<2x8x4xf32>, tensor<2x8x4xf32>) -> tensor<2x8x4xf32>
+    %var = "onnx.ReduceMean"(%sq) {axes = [2], keepdims = 1 : si64} : (tensor<2x8x4xf32>) -> tensor<2x8x1xf32>
+    %ve = "onnx.Add"(%var, %eps) : (tensor<2x8x1xf32>, tensor<f32>) -> tensor<2x8x1xf32>
+    %s = "onnx.Sqrt"(%ve) : (tensor<2x8x1xf32>) -> tensor<2x8x1xf32>
+    %n = "onnx.Div"(%d, %s) : (tensor<2x8x4xf32>, tensor<2x8x1xf32>) -> tensor<2x8x4xf32>
+    return %n : tensor<2x8x4xf32>
+  }
+
+  // CHECK-LABEL: func.func @inner_axis_mismatch_rejected
+  // CHECK-NOT: hip.layer_norm
+  // CHECK: hip.reduce_mean
+  // CHECK: return
+
+  // The normalized axis has a dynamic extent: the scale could not be sized.
+  func.func @inner_axis_dynamic_rejected(%x: tensor<2x?x4xf32>) -> tensor<2x?x4xf32> {
+    %eps = "onnx.Constant"() {value = dense<1.0E-5> : tensor<f32>} : () -> tensor<f32>
+    %mean = "onnx.ReduceMean"(%x) {axes = [1], keepdims = 1 : si64} : (tensor<2x?x4xf32>) -> tensor<2x1x4xf32>
+    %d = "onnx.Sub"(%x, %mean) : (tensor<2x?x4xf32>, tensor<2x1x4xf32>) -> tensor<2x?x4xf32>
+    %sq = "onnx.Mul"(%d, %d) : (tensor<2x?x4xf32>, tensor<2x?x4xf32>) -> tensor<2x?x4xf32>
+    %var = "onnx.ReduceMean"(%sq) {axes = [1], keepdims = 1 : si64} : (tensor<2x?x4xf32>) -> tensor<2x1x4xf32>
+    %ve = "onnx.Add"(%var, %eps) : (tensor<2x1x4xf32>, tensor<f32>) -> tensor<2x1x4xf32>
+    %s = "onnx.Sqrt"(%ve) : (tensor<2x1x4xf32>) -> tensor<2x1x4xf32>
+    %n = "onnx.Div"(%d, %s) : (tensor<2x?x4xf32>, tensor<2x1x4xf32>) -> tensor<2x?x4xf32>
+    return %n : tensor<2x?x4xf32>
+  }
+
+  // CHECK-LABEL: func.func @inner_axis_dynamic_rejected
+  // CHECK-NOT: hip.layer_norm
+  // CHECK: hip.reduce_mean
+  // CHECK: return
+
+  // A mean over two axes is not a LayerNorm over one: left alone.
+  func.func @two_axes_rejected(%x: tensor<2x8x4x4xf32>) -> tensor<2x8x4x4xf32> {
+    %eps = "onnx.Constant"() {value = dense<1.0E-5> : tensor<f32>} : () -> tensor<f32>
+    %mean = "onnx.ReduceMean"(%x) {axes = [2, 3], keepdims = 1 : si64} : (tensor<2x8x4x4xf32>) -> tensor<2x8x1x1xf32>
+    %d = "onnx.Sub"(%x, %mean) : (tensor<2x8x4x4xf32>, tensor<2x8x1x1xf32>) -> tensor<2x8x4x4xf32>
+    %sq = "onnx.Mul"(%d, %d) : (tensor<2x8x4x4xf32>, tensor<2x8x4x4xf32>) -> tensor<2x8x4x4xf32>
+    %var = "onnx.ReduceMean"(%sq) {axes = [2, 3], keepdims = 1 : si64} : (tensor<2x8x4x4xf32>) -> tensor<2x8x1x1xf32>
+    %ve = "onnx.Add"(%var, %eps) : (tensor<2x8x1x1xf32>, tensor<f32>) -> tensor<2x8x1x1xf32>
+    %s = "onnx.Sqrt"(%ve) : (tensor<2x8x1x1xf32>) -> tensor<2x8x1x1xf32>
+    %n = "onnx.Div"(%d, %s) : (tensor<2x8x4x4xf32>, tensor<2x8x1x1xf32>) -> tensor<2x8x4x4xf32>
+    return %n : tensor<2x8x4x4xf32>
+  }
+
+  // CHECK-LABEL: func.func @two_axes_rejected
   // CHECK-NOT: hip.layer_norm
   // CHECK: hip.reduce_mean
   // CHECK: return
