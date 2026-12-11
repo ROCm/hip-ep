@@ -24,8 +24,9 @@ the head and on `main`.
   only copy of the review checklist, including the repository invariants a reviewer
   must check. Copilot cannot follow links, so the rules are inline.
   [`pr_review_checklist.md`](pr_review_checklist.md) only points there.
-- Copilot reads the instructions from the pull request's head branch, so a PR that
-  edits them is reviewed under the edited version.
+- Which branch Copilot reads the instructions from (the pull request's head or its
+  base) is not confirmed yet. Until the first review shows it, do not assume that a
+  PR editing the instructions is reviewed under the edited version.
 - Copilot is a reviewer for the repository's Copilot settings, not a required
   check. Copilot comments cannot block a merge.
 - AI review may comment but must not approve. Only a human reviewer approves a
@@ -66,8 +67,10 @@ job summary and nothing is posted. Its token is read-only (`contents: read`,
 The workflow runs from the default branch with a write-scoped job token, so it
 must not run pull request code.
 
-- The PR head is read as data through `git diff --no-ext-diff --no-textconv` and
-  `git merge-tree`. Nothing from the PR is checked out, installed, built, or sourced.
+- The PR head is read as data through `git diff --name-only`, which never runs an
+  external diff or textconv driver, and `git merge-tree`. File and check-run names
+  are chosen by the PR author, so `preflight.py` strips backticks and control
+  characters before putting them in the comment. Nothing from the PR is checked out, installed, built, or sourced.
 - The workflow holds no secrets beyond the job token and calls no model API.
 - PR text reaches shell steps only through files, never through `${{ }}`
   interpolation.

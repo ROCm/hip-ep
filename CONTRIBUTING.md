@@ -120,7 +120,7 @@ Every pull request that is ready for review gets a first-round review from GitHu
 - Copilot can be wrong. Verify each comment against the code before acting on it.
 - Merge-state facts (behind-main, merge conflicts, CI on the PR head) are computed by a script, not by a model.
 - The facts workflow reads the diff as data and never builds or runs PR code. It uses only the job token and no model API key.
-- Copilot reads the instructions from the PR head branch, so a PR that changes them is reviewed under the changed instructions.
+- Which branch Copilot reads its instructions from (the PR head or the base) is not confirmed yet, so do not assume that a PR changing them is reviewed under the changed version.
 - Disagree with a comment by replying in the thread. Human reviewers decide.
 
 ## Commit message trailers

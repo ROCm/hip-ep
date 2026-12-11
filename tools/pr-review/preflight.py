@@ -269,6 +269,18 @@ def compute_facts(
     )
 
 
+def _code(text: str) -> str:
+    """Render text from the pull request as an inline code span.
+
+    File and check-run names are chosen by the PR author. A backtick or newline in
+    one would end the span and let the author inject markdown (links, mentions)
+    into a comment posted by the workflow, so those characters are removed.
+    """
+    cleaned = "".join(" " if ch.isspace() else ch for ch in str(text))
+    cleaned = "".join(ch for ch in cleaned if ch != "`" and ch.isprintable())
+    return f"`{cleaned}`"
+
+
 def _short(sha: str) -> str:
     return sha[:10]
 
@@ -278,18 +290,18 @@ def render_markdown(facts: Facts) -> str:
     lines: list[str] = ["**Merge-state facts (computed by script)**", ""]
     lines.append(
         f"- PR head `{_short(facts.head_sha)}` is {facts.behind_by} commit(s) behind and "
-        f"{facts.ahead_by} ahead of `{facts.base_ref}` (`{_short(facts.base_sha)}`)."
+        f"{facts.ahead_by} ahead of {_code(facts.base_ref)} (`{_short(facts.base_sha)}`)."
     )
     sim = facts.merge_simulation
     if not sim.performed:
         lines.append(
-            f"- Merge simulation was not performed: {sim.note or 'unknown reason'}."
+            f"- Merge simulation was not performed: {_code(sim.note or 'unknown reason')}."
         )
     elif sim.clean:
         lines.append("- Merging the current base into the PR head is textually clean.")
     else:
         names = (
-            ", ".join(f"`{f}`" for f in sim.conflicted_files) or "(names unavailable)"
+            ", ".join(_code(f) for f in sim.conflicted_files) or "(names unavailable)"
         )
         lines.append(
             f"- Merging the current base into the PR head has **textual conflicts**: {names}."
@@ -301,9 +313,9 @@ def render_markdown(facts: Facts) -> str:
     else:
         parts = [f"{hc.total} check run(s) on head", f"{hc.passing} passing"]
         if hc.failing:
-            parts.append("failing: " + ", ".join(f"`{n}`" for n in hc.failing))
+            parts.append("failing: " + ", ".join(_code(n) for n in hc.failing))
         if hc.pending:
-            parts.append("pending: " + ", ".join(f"`{n}`" for n in hc.pending))
+            parts.append("pending: " + ", ".join(_code(n) for n in hc.pending))
         lines.append("- CI on the PR head: " + "; ".join(parts) + ".")
         if facts.behind_by:
             lines.append(
@@ -313,16 +325,16 @@ def render_markdown(facts: Facts) -> str:
     mc = facts.main_checks
     if not mc.provided:
         lines.append(
-            f"- CI on `{facts.base_ref}`: not provided to the script (not checked)."
+            f"- CI on {_code(facts.base_ref)}: not provided to the script (not checked)."
         )
     elif mc.failing:
-        names = ", ".join(f"`{n}`" for n in mc.failing)
-        lines.append(f"- CI on `{facts.base_ref}` has failing check(s): {names}.")
+        names = ", ".join(_code(n) for n in mc.failing)
+        lines.append(f"- CI on {_code(facts.base_ref)} has failing check(s): {names}.")
     else:
         lines.append(
-            f"- CI on `{facts.base_ref}` has no failing checks ({mc.total} run(s))."
+            f"- CI on {_code(facts.base_ref)} has no failing checks ({mc.total} run(s))."
             if mc.total
-            else f"- CI on `{facts.base_ref}`: no check runs found."
+            else f"- CI on {_code(facts.base_ref)}: no check runs found."
         )
 
     if facts.areas:
@@ -332,7 +344,7 @@ def render_markdown(facts: Facts) -> str:
     else:
         lines.append("- The diff changes no files.")
     if facts.artifact_sensitive_files:
-        shown = ", ".join(f"`{f}`" for f in facts.artifact_sensitive_files[:8])
+        shown = ", ".join(_code(f) for f in facts.artifact_sensitive_files[:8])
         more = len(facts.artifact_sensitive_files) - 8
         suffix = f" (+{more} more)" if more > 0 else ""
         lines.append(

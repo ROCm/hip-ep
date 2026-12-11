@@ -207,3 +207,31 @@ def test_diff_base_ref_excludes_parent_pr_changes(repo: Path):
 
     default = preflight.compute_facts(repo, "main", head)
     assert default.changed_files == ["docs/child.md", "docs/parent.md"]
+
+
+def test_code_span_cannot_be_closed_by_a_pr_controlled_name():
+    # File and check-run names come from the PR author. A backtick or newline must not
+    # end the span, or the author could inject links or mentions into the comment.
+    hostile = "a`) [click](http://x) @someone`\nb"
+    rendered = preflight._code(hostile)
+    assert rendered.startswith("`") and rendered.endswith("`")
+    assert "`" not in rendered[1:-1]
+    assert "\n" not in rendered
+
+
+def test_render_markdown_sanitizes_names_chosen_by_the_pr_author(repo: Path):
+    if not _merge_tree_supported(repo):
+        pytest.skip("git merge-tree --write-tree requires git >= 2.38")
+    _git(repo, "checkout", "-q", "-b", "feature")
+    head = _commit_file(repo, "docs/a.md", "a\n", "docs")
+    hostile = "x` @someone `y"
+    ci = {
+        "check_runs": [
+            {"name": hostile, "status": "completed", "conclusion": "failure"}
+        ]
+    }
+    text = preflight.render_markdown(
+        preflight.compute_facts(repo, "main", head, head_checks=ci, main_checks=ci)
+    )
+    assert "`x @someone y`" in text
+    assert hostile not in text

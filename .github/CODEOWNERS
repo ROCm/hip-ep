@@ -101,9 +101,8 @@
 
 # ---------------------------------------------------------------------------
 # Automated PR review: the merge-state facts workflow, its scripts, the Copilot
-# instructions, and the rubric. Copilot reads the instructions from the PR head,
-# so changing them changes what the review checks. Owned by the same group as
-# this file.
+# instructions, and the rubric. Changing the instructions changes what the review
+# checks. Owned by the same group as this file.
 # ---------------------------------------------------------------------------
 /.github/workflows/pr-merge-facts.yml      @amd-mingw @amd-huizhan1 @fhanuman @edelaye @qianglin-amd @amd-bqiao @mingyueliuh
 /.github/copilot-instructions.md           @amd-mingw @amd-huizhan1 @fhanuman @edelaye @qianglin-amd @amd-bqiao @mingyueliuh

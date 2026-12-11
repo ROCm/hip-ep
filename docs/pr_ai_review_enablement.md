@@ -64,8 +64,9 @@ to confirm what that means for this repository.
   comment must never block the merge queue. The facts workflow intentionally has no
   `merge_group` trigger.
 - **Changing what Copilot checks.** Edit `.github/copilot-instructions.md`, the
-  only copy of the checklist. Copilot reads it from the pull request's head
-  branch, so a PR that edits it is reviewed under the edit.
+  only copy of the checklist. Whether Copilot reads it from the pull request's head
+  or from its base is not confirmed; the first review on a PR that edits it shows
+  which.
 - **Disputed comments.** Add each one to the calibration label set as an
   `acceptable` location or a clean-PR case, so it cannot regress silently.
 - **Facts workflow cost.** No model is called. It runs `git` and the GitHub API
