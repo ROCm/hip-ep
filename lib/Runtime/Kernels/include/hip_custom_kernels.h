@@ -1409,9 +1409,10 @@ HIP_KERNEL_API int hip_mha_flash_prefill(
  * O all in the projections' [B, S, N, d] layout, so neither K nor V is
  * transposed first and no workspace is used. Transposed-score FA-2 (S^T = K
  * Q^T) with fp32 O accumulation; K and V^T staged in LDS per block. fp16,
- * d <= 160 and a multiple of 8, all four pointers 16-byte aligned. Returns 1
- * without launching when those do not hold, 0 on success, -1 on a launch
- * failure. */
+ * skv > 0, d <= 160 and a multiple of 8, scale > 0, all four pointers 16-byte
+ * aligned. Returns 0 on success or an empty output (B, N, sq or d <= 0), -1 on
+ * a null pointer or a launch failure, and 1 without launching when the limits
+ * above do not hold. */
 HIP_KERNEL_API int hip_mha_flash_prefill_bsnd(
     void* stream, const void* Q, const void* K, const void* V, void* O,
     int B, int N, int sq, int skv, int d, float scale);

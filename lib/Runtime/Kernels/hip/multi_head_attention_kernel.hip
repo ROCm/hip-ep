@@ -471,9 +471,9 @@ __device__ __forceinline__ half16_t mhaFragAt(const _Float16 *p) {
 
 // Feeds NF WMMA operands to use(f, frag) in order with at most RING LDS reads
 // in flight. Left alone, the scheduler issues every fragment read of a GEMM
-// step first -- 12 or more fragments of 8 VGPRs -- which put the d48 tile at
-// 256 VGPRs with a spill; the sched_barrier keeps the next reads below the
-// WMMA that frees their slot. As v6_frag_stream in gqa_kernel.hip.
+// step first, and holding them all at once can spill; the sched_barrier keeps
+// the next reads below the WMMA that frees their slot. As v6_frag_stream in
+// gqa_kernel.hip.
 template <int NF, int RING, typename Load, typename Use>
 __device__ __forceinline__ void mhaFragStream(Load &&load, Use &&use) {
   constexpr int R = RING < NF ? RING : NF;
@@ -580,8 +580,7 @@ mha_flash_bsnd_kernel(const _Float16 *__restrict__ Q,
   // writes land on one V^T row. Chunks past d or skv are zero. Up to
   // kPrefetchMaxD the next tile is loaded into registers while this one is
   // computed, so the global latency is behind the WMMAs rather than in front
-  // of a barrier; the wider heads have no registers to spare for it (d160
-  // with the prefetch spilled 81 VGPRs).
+  // of a barrier; the wider heads have no registers to spare for it.
   constexpr int kPrefetchMaxD = 96;
   constexpr bool kPrefetch = D_PAD <= kPrefetchMaxD;
   constexpr int kStage = BKV * kChunks;
@@ -665,7 +664,8 @@ mha_flash_bsnd_kernel(const _Float16 *__restrict__ Q,
     }
 
     // Online softmax. Scores stay unscaled and m is kept in scaled log2
-    // units: the scale is positive, so the max commutes with it.
+    // units: the entry point takes only a positive scale, so the max commutes
+    // with it.
     float rmax = -INFINITY;
 #pragma unroll
     for (int sj = 0; sj < S_TILES; ++sj)
@@ -755,7 +755,18 @@ int launchMhaBsnd(hipStream_t stream, const _Float16 *q, const _Float16 *k,
   (void)hipGetLastError();
   mha_flash_bsnd_kernel<D_PAD, NW, BKV><<<grid, NW * 32, 0, stream>>>(
       q, k, v, o, N, sq, skv, d, scale * kLog2eF, kvBnsd);
-  return hipGetLastError() == hipSuccess ? 0 : -1;
+  // -1, not the hipError_t: callers take every positive return as a decline
+  // (hipErrorInvalidValue is 1) and would fall back to the transposing path.
+  const hipError_t err = hipGetLastError();
+  if (err != hipSuccess) {
+    fprintf(stderr,
+            "error: [hip_mha_flash_prefill_bsnd%s] kernel launch failed (%s): "
+            "D_PAD=%d B=%d N=%d sq=%d skv=%d d=%d\n",
+            kvBnsd ? "_kv" : "", hipGetErrorString(err), D_PAD, B, N, sq, skv,
+            d);
+    return -1;
+  }
+  return 0;
 }
 
 // Both entry points: kvBnsd is 0 for K/V [B,skv,N,d], 1 for [B,N,skv,d].
@@ -765,11 +776,21 @@ int mhaFlashBsnd(void *stream, const void *Q, const void *K, const void *V,
   auto aligned16 = [](const void *p) {
     return (reinterpret_cast<uintptr_t>(p) & 15u) == 0;
   };
-  // Past d = 160 the tile does not fit a wave's 256 VGPRs (it spilled 160-340
-  // bytes per lane); those heads keep the transposing path.
-  if (B <= 0 || N <= 0 || sq <= 0 || skv <= 0 || d <= 0 || d % 8 != 0 ||
-      d > 160 || !aligned16(Q) || !aligned16(K) || !aligned16(V) ||
-      !aligned16(O))
+  // Zero-byte tensors can come with null pointers, so empty shapes go first.
+  if (B <= 0 || N <= 0 || sq <= 0 || d <= 0)
+    return 0;
+  if (!Q || !K || !V || !O) {
+    fprintf(stderr,
+            "error: [hip_mha_flash_prefill_bsnd%s] null argument: Q=%p K=%p "
+            "V=%p O=%p (B=%d N=%d sq=%d skv=%d d=%d)\n",
+            kvBnsd ? "_kv" : "", Q, K, V, O, B, N, sq, skv, d);
+    return -1;
+  }
+  // Past d = 160 the tile does not fit a wave's 256 VGPRs; those heads keep
+  // the transposing path. The online softmax needs scale > 0, and
+  // !(scale > 0) declines a NaN scale too.
+  if (skv <= 0 || d % 8 != 0 || d > 160 || !(scale > 0.f) || !aligned16(Q) ||
+      !aligned16(K) || !aligned16(V) || !aligned16(O))
     return 1;
   hipStream_t s = reinterpret_cast<hipStream_t>(stream);
   const _Float16 *q = reinterpret_cast<const _Float16 *>(Q);
@@ -777,10 +798,9 @@ int mhaFlashBsnd(void *stream, const void *Q, const void *K, const void *V,
   const _Float16 *v = reinterpret_cast<const _Float16 *>(V);
   _Float16 *o = reinterpret_cast<_Float16 *>(O);
   const int d_pad = ((d + 15) / 16) * 16;
-  // 64-key tiles amortise the per-tile barriers best (d48, 4096 keys: 5.5 ms
-  // against 6.6 ms with 32-key tiles on gfx1150). A short key range wastes
-  // most of its last 64-key tile, though (77 keys: 0.39 -> 0.32 ms with 32),
-  // and from d80 on the 64-key tile no longer fits in registers.
+  // 64-key tiles amortise the per-tile barriers best, but a short key range
+  // wastes most of its last 64-key tile, and from d80 on the 64-key tile no
+  // longer fits in registers.
   const bool shortKeys = skv <= 128;
   if (d_pad <= 16)
     return shortKeys ? launchMhaBsnd<16, 4, 32>(s, q, k, v, o, B, N, sq, skv, d, scale, kvBnsd)
@@ -802,10 +822,11 @@ int mhaFlashBsnd(void *stream, const void *Q, const void *K, const void *V,
 
 } // namespace
 
-// Q [B,sq,N,d], K/V [B,skv,N,d], O [B,sq,N,d]; fp16. Returns 1 without
-// launching when the shape or alignment is outside what the kernel takes (the
-// caller then transposes K/V for hip_mha_flash_prefill), 0 on success and -1
-// on a launch failure.
+// Q [B,sq,N,d], K/V [B,skv,N,d], O [B,sq,N,d]; fp16. Returns 0 on success or
+// when the output is empty (B, N, sq or d <= 0), -1 on a null pointer or a
+// launch failure, and 1 without launching when skv, d, the scale or the
+// alignment is outside what the kernel takes (the caller then transposes K/V
+// for hip_mha_flash_prefill).
 extern "C" int hip_mha_flash_prefill_bsnd(void *stream, const void *Q,
                                           const void *K, const void *V, void *O,
                                           int B, int N, int sq, int skv, int d,
@@ -816,8 +837,7 @@ extern "C" int hip_mha_flash_prefill_bsnd(void *stream, const void *Q,
 // The same kernel on K/V transposed to [B,N,skv,d], the layout
 // hip_mha_flash_prefill takes; Q and O stay [B,sq,N,d]. For key ranges long
 // enough that reading a head's keys from between the other heads' costs more
-// than the two transposes (16 heads x 64 over 9460 keys on gfx1150: 46-310 ms
-// in place, depending on where the buffers land, against 40-46 ms).
+// than the two transposes. Same return values.
 extern "C" int hip_mha_flash_prefill_bsnd_kv(void *stream, const void *Q,
                                              const void *K, const void *V,
                                              void *O, int B, int N, int sq,
