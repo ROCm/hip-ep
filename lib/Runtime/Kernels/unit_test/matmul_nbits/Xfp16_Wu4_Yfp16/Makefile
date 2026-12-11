@@ -95,7 +95,9 @@ FLATBUFFERS_INC ?=
 
 # ---- Build settings ----
 
-KERNEL_FLAGS := -O2 -std=c++17 -x hip -ffp-contract=fast
+# Match the MatMulNBits source options in the production CMake build.
+KERNEL_FLAGS := -O2 -std=c++17 -x hip -ffp-contract=fast \
+    -mllvm -structurizecfg-skip-uniform-regions=false
 CXXFLAGS     := -O3 -std=c++17 -Wno-c23-extensions
 GPU_PHASE_HEADER ?=
 ifneq ($(GPU_PHASE_HEADER),)

@@ -40,7 +40,7 @@
 template <int BM_T, int BN_T, int WT_M, int WT_N, bool USE_ZEROS,
           bool BOUNDS_CHECK, int BK_IN, int PGR_P = 1, int ADDR_P = 0,
           int PIPE_P = 0, int SCHED_P = 0, int EPI_P = 0, int XOR_P = 0,
-          bool GROUPED_P = false>
+          bool GROUPED_P = false, bool CU_P = false>
 __device__ __forceinline__
 void GemmFp16U4ImplX(
     int M, int N, int K,
@@ -371,6 +371,17 @@ void GemmFp16U4ImplX(
     // Depth 2: raw per-tile group constants, packed at dequant time.
     [[maybe_unused]] _Float16 s_raw[PGR][B_NCH]  = {};
     [[maybe_unused]] _Float16 zp_raw[PGR][B_NCH] = {};
+    /* Depth-2 dense full tiles hold the two register sets' raw scale / zero
+     * point as zero-extended 32-bit words. As _Float16, LLVM 121a4fbc packs
+     * set 0 and set 1 into the low and high halves of one VGPR (d16 / d16_hi
+     * loads); s_waitcnt tracks the whole VGPR, so reading the current set's
+     * scale also waits for the other set's scale load issued at the top of
+     * the same step, and the scale gets one compute phase to land instead of
+     * two. ROCm 7.16 kept the sets in separate registers. Same bits, same
+     * arithmetic. */
+    constexpr bool kXRaw32 = !HIPDNN_WMMA_GFX12 && !BOUNDS_CHECK && !GROUPED_P && PGR == 2;
+    [[maybe_unused]] uint32_t s_raw32[PGR][B_NCH]  = {};
+    [[maybe_unused]] uint32_t zp_raw32[PGR][B_NCH] = {};
     [[maybe_unused]] const int gs_shift = __builtin_ctz(group_size > 0 ? group_size : 1);
 
     // fp16 1024.0. OR-ing a 4-bit value into the mantissa of 1024.0 yields
@@ -470,11 +481,22 @@ void GemmFp16U4ImplX(
          * The other PGR 2 tiles are already scheduled oldest-first and
          * measured slower with the barrier, so they keep A then B.
          *   Before: A x4, scale, B   -> loop top: s_waitcnt vmcnt(0)
-         *   After:  B, A x4, scale   -> loop top: s_waitcnt vmcnt(5) */
+         *   After:  B, A x4, scale   -> loop top: s_waitcnt vmcnt(5)
+         * The 128x64 WT 2x4 BK 64 tile (A x8) needs the same order once the
+         * uniform regions are structurized (the PR build option
+         * -structurizecfg-skip-uniform-regions=false): one of the two unrolled
+         * steps then issues B last and the other step opens with vmcnt(0). */
         if constexpr (PGR == 2 && UADDR && BM_T == 128 && BN_T == 128 && WT_M == 2 && WT_N == 4 &&
                       BK_T == 64) {
             issueB();
             __builtin_amdgcn_sched_barrier(0);
+            issueA();
+        } else if constexpr (PGR == 2 && UADDR && BM_T == 128 && BN_T == 64 && WT_M == 2 && WT_N == 4 &&
+                             BK_T == 64) {
+            /* Only the global reads are ordered (B before A); everything else
+             * (WMMA, LDS, VALU, SALU, stores) may still cross the fence. */
+            issueB();
+            __builtin_amdgcn_sched_barrier(0x07CF);
             issueA();
         } else {
             issueA();
@@ -500,8 +522,14 @@ void GemmFp16U4ImplX(
 #pragma unroll
             for (int c = 0; c < B_NCH; c++)
                 if (b_valid[c]) {
-                    s_raw[S][c]  = s_src[c][grp];
-                    zp_raw[S][c] = zeroPoint(c, grp);
+                    if constexpr (kXRaw32) {
+                        s_raw32[S][c] = *reinterpret_cast<const uint16_t*>(&s_src[c][grp]);
+                        if constexpr (USE_ZEROS)
+                            zp_raw32[S][c] = *reinterpret_cast<const uint16_t*>(&z_src_f16[c][grp]);
+                    } else {
+                        s_raw[S][c]  = s_src[c][grp];
+                        zp_raw[S][c] = zeroPoint(c, grp);
+                    }
                 }
         }
         if constexpr (UADDR) {
@@ -533,7 +561,13 @@ void GemmFp16U4ImplX(
                     sp = s_pk[c];
                     bp = bias_pk[c];
                 } else {
-                    packConstants(s_raw[S][c], zp_raw[S][c], sp, bp);
+                    if constexpr (kXRaw32)
+                        packConstants(__builtin_bit_cast(_Float16, static_cast<uint16_t>(s_raw32[S][c])),
+                                      USE_ZEROS ? __builtin_bit_cast(_Float16, static_cast<uint16_t>(zp_raw32[S][c]))
+                                                : (_Float16)8,
+                                      sp, bp);
+                    else
+                        packConstants(s_raw[S][c], zp_raw[S][c], sp, bp);
                 }
                 const half2v bias2 = __builtin_bit_cast(half2v, bp);
                 const half2v scale2 = __builtin_bit_cast(half2v, sp);
@@ -632,6 +666,30 @@ void GemmFp16U4ImplX(
         computeWMMABody(buf, ks_begin, ks_end);
     };
 
+    /* Prefetch fence for dense full-tile instantiations. Each K-step issues
+     * the global loads of a later tile and then runs this tile's WMMA; the
+     * loads must be in flight while the WMMA execute. LLVM 121a4fbc (uniform
+     * regions left unstructurized, SkipUniformRegions on) schedules the
+     * store-first step with all five global loads sunk below the sixteen
+     * WMMA, next to the barrier, so the next step's store waits for the full
+     * global latency: the 128x128 WT4x4 BK32 store-first entries ran up to
+     * 20% slower than with ROCm 7.16, whose scheduler kept the loads first
+     * (as does the same compiler with the uniform regions structurized).
+     * Everything but global/buffer reads and WMMA may cross the fence, so it
+     * only pins the loads above the WMMA they are meant to overlap. Entries
+     * with an explicit sched_group_barrier pattern (SCHED_P), bounds-checked
+     * tiles and the grouped contract keep their schedule. Of the depth-2
+     * entries only the WT4x4 uniform-address ones without the LDS XOR
+     * swizzle take the fence: it recovered them, while the swizzled WT4x4 and
+     * the WT2x4 depth-2 entries measured up to 13% slower with it. */
+    constexpr bool kXPrefetchFence = !HIPDNN_WMMA_GFX12 && !BOUNDS_CHECK && !GROUPED_P && SCHED_P == 0 &&
+                                    (PGR == 1 || (UADDR && !XOR_P && WT_M == 4 && WT_N == 4));
+    auto prefetchFence = [&]() __attribute__((always_inline)) {
+#if defined(__HIP_DEVICE_COMPILE__) && __has_builtin(__builtin_amdgcn_sched_barrier)
+        if constexpr (kXPrefetchFence) __builtin_amdgcn_sched_barrier(0x07C6);
+#endif
+    };
+
     /* Interleave pattern for the store-first step: per WMMA, a share of the
      * step's LDS reads, LDS writes, global loads and dequant VALU. Counts are
      * the step's instruction mix estimated from the tile geometry. */
@@ -692,7 +750,10 @@ void GemmFp16U4ImplX(
         {
             constexpr int Bc = decltype(BUF)::value;
             storeToShared(1 - Bc, Set0{});
-            if constexpr (decltype(ISSUE)::value) issueLoads((i + 2) * BK_T + b_k8, Set0{});
+            if constexpr (decltype(ISSUE)::value) {
+                issueLoads((i + 2) * BK_T + b_k8, Set0{});
+                prefetchFence();
+            }
             computeWMMA(Bc, 0, K_STEPS);
             if constexpr (SCHED_P) schedPattern();
             HIPDNN_LDS_BARRIER();
@@ -718,6 +779,7 @@ void GemmFp16U4ImplX(
         {
             int nxt = 1 - buf;
             issueLoads(t + b_k8, Set0{});
+            prefetchFence();
             computeWMMA(buf, 0, K_STEPS);
             storeToShared(nxt, Set0{});
             HIPDNN_LDS_BARRIER();
@@ -727,7 +789,34 @@ void GemmFp16U4ImplX(
         /* Depth 2: each step issues the tile after next into the other
          * register set before running the WMMAs, so two tiles are in flight
          * across each compute phase. */
-        if (BK_T < K) issueLoads(BK_T + b_k8, Set1{});
+        if constexpr (!GROUPED_P && !(USE_ZEROS && CU_P)) {
+            /* Issue tile 1 without a branch (all but the zero-point CU-mode
+             * entries): when it does not exist (K == BK)
+             * the source streams step back one tile and tile 0 is loaded again
+             * into the unused set (the loop and the tails then do not run, so
+             * that set is never stored). With the PR build option
+             * -structurizecfg-skip-uniform-regions=false the "if (BK < K)"
+             * region is structurized, and merging its two paths made the loop
+             * header assume the worst load order: the first unrolled step waited
+             * for vmcnt(3) before its first LDS store (stock new: vmcnt(8)).
+             * Zero-point CU-mode entries keep the branch: there the branch-free
+             * form instead made the loop top wait for vmcnt(2) (128x64 ZP CU
+             * up to 1.11x stock new), while the WGP-mode zero-point 128x64
+             * entry needed it (1.06x without). CU_P is the entry's CU mode. */
+            const int back = (BK_T < K) ? 0 : 1;
+            if constexpr (UADDR) {
+                a_sbase -= back * (BK_T * 2);
+                b_sbase -= back * (BK_T >> 1);
+            } else {
+#pragma unroll
+                for (int c = 0; c < A_NCH; c++) a_src[c] -= back * BK_T;
+#pragma unroll
+                for (int c = 0; c < B_NCH; c++) b_src_u4[c] -= back * (BK_T >> 1);
+            }
+            issueLoads((1 - back) * BK_T + b_k8, Set1{});
+        } else {
+            if (BK_T < K) issueLoads(BK_T + b_k8, Set1{});
+        }
         HIPDNN_LDS_BARRIER();
         /* Tile i (k = i*BK) lives in register set i % 2. Every step but the
          * last issues tile i+1 unconditionally, so neither set ever has to
@@ -737,8 +826,10 @@ void GemmFp16U4ImplX(
         {
             constexpr int S = decltype(SETC)::value;
             const int nxt = 1 - buf;
-            if constexpr (decltype(ISSUE)::value)
+            if constexpr (decltype(ISSUE)::value) {
                 issueLoads(t + BK_T + b_k8, std::integral_constant<int, 1 - S>{});
+                if constexpr (S == 0) prefetchFence();
+            }
             computeWMMA(buf, 0, K_STEPS);
             storeToShared(nxt, SETC);
             HIPDNN_LDS_BARRIER();
@@ -748,17 +839,100 @@ void GemmFp16U4ImplX(
         using No = std::false_type;
         const int n_tiles = (K + BK_T - 1) / BK_T;
         int i = 1;
+        if constexpr (!GROUPED_P && !BOUNDS_CHECK && !UADDR && XOR_P && WT_M == 4 && WT_N == 4) {
+            /* Unchecked, LDS-swizzled WT4x4 without uniform addressing: the loop is versioned on the parity of the step
+             * count so that each path ends in exactly one compile-time
+             * (issue, no-issue) pair and no register set is live where the
+             * paths merge. An odd count peels the first step; the paired body
+             * then starts on set 0. Same steps, loads and order. With the PR
+             * build option the nested parity tail spilled 764-780 B and the
+             * two exclusive tails 412-476 B (stock new 148-164 B; M2048 K2048
+             * N512 1.07x stock new); a runtime issue test inside the loop split
+             * the loop body (1.14x). The uniform-address entries keep the
+             * exclusive tails: this versioning made them 1.06x stock new
+             * (M256 K4096 N2048), and so do the unswizzled ones (1.06x at M512
+             * K5120 N1280: the second step's loads were issued after a
+             * vmcnt(0) instead of ahead of its WMMAs). */
+            const int steps = n_tiles - 1;
+            if (steps & 1) {
+                if (steps == 1) {
+                    step(BK_T, Set1{}, No{});
+                } else {
+                    step(BK_T, Set1{}, Yes{});
+                    i = 2;
+                    for (; i + 1 < steps; i += 2) {
+                        step(i * BK_T, Set0{}, Yes{});
+                        step((i + 1) * BK_T, Set1{}, Yes{});
+                    }
+                    step(i * BK_T, Set0{}, Yes{});
+                    step((i + 1) * BK_T, Set1{}, No{});
+                }
+            } else if (steps > 0) {
+                for (; i + 1 < steps; i += 2) {
+                    step(i * BK_T, Set1{}, Yes{});
+                    step((i + 1) * BK_T, Set0{}, Yes{});
+                }
+                step(i * BK_T, Set1{}, Yes{});
+                step((i + 1) * BK_T, Set0{}, No{});
+            }
+        } else if constexpr (!GROUPED_P && BOUNDS_CHECK && WT_M == 4 && WT_N == 4) {
+            /* Bounds-checked WT4x4: no peeled pair tail at all. The second
+             * step of each pair issues its next tile under a uniform runtime
+             * test (false only in the last pair), and an odd leftover step is
+             * the single peeled step. Same steps, loads and order. With the PR
+             * build option both the original nested parity tail (1064 B
+             * scratch, M3000 K2048 N4096 1.07x stock new) and the two
+             * exclusive tails (every other loop step waiting vmcnt(0) after
+             * its loads, 1.14x) were slower than stock new. */
+            const int last = n_tiles - 1;
+            for (; i + 1 <= last; i += 2) {
+                step(i * BK_T, Set1{}, Yes{});
+                const int nxt = 1 - buf;
+                if (i + 2 <= last) {
+                    issueLoads((i + 2) * BK_T + b_k8, std::integral_constant<int, 1>{});
+                    prefetchFence();
+                }
+                computeWMMA(buf, 0, K_STEPS);
+                storeToShared(nxt, Set0{});
+                HIPDNN_LDS_BARRIER();
+                buf = nxt;
+            }
+            if (i == last) step(i * BK_T, Set1{}, No{});
+        } else {
         for (; i + 1 <= n_tiles - 2; i += 2) {
             step(i * BK_T, Set1{}, Yes{});
             step((i + 1) * BK_T, Set0{}, Yes{});
         }
-        if (i <= n_tiles - 2) {
-            step(i * BK_T, Set1{}, Yes{});
-            i++;
+        /* The loop leaves i odd and i >= n_tiles - 2. Written as two
+         * exclusive tails rather than "peel one Set1 step, then pick the last
+         * step's set by parity": with the PR build option
+         * -structurizecfg-skip-uniform-regions=false the nested parity branch
+         * was structurized around both register sets and the last step spilled
+         * ~120 scratch accesses (128x64 WT2x4 BK64 entries up to 1.08x the
+         * default new compiler). Same steps in the same order. The grouped
+         * contract keeps its original tail (not part of this qualification),
+         * and so do the bounds-checked WT4x4 entries: there the rewrite made
+         * every other step wait vmcnt(0) right after issuing its loads (an M3000
+         * row 1.14x stock new). The uniform-address WT4x4 entries keep it too:
+         * the rewrite left them 352 B of tail spills and M512 K2560 N16384
+         * 1.07x stock new, against 1.01x with the original tail. */
+        if constexpr (!GROUPED_P && !(WT_M == 4 && WT_N == 4 && (BOUNDS_CHECK || UADDR))) {
+            if (i == n_tiles - 2) {
+                step(i * BK_T, Set1{}, Yes{});
+                step((i + 1) * BK_T, Set0{}, No{});
+            } else if (i == n_tiles - 1) {
+                step(i * BK_T, Set1{}, No{});
+            }
+        } else {
+            if (i <= n_tiles - 2) {
+                step(i * BK_T, Set1{}, Yes{});
+                i++;
+            }
+            if (i == n_tiles - 1) {
+                if (i & 1) step(i * BK_T, Set1{}, No{});
+                else       step(i * BK_T, Set0{}, No{});
+            }
         }
-        if (i == n_tiles - 1) {
-            if (i & 1) step(i * BK_T, Set1{}, No{});
-            else       step(i * BK_T, Set0{}, No{});
         }
     }
     computeWMMA(buf, 0, K_STEPS);

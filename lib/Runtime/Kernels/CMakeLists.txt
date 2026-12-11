@@ -134,6 +134,12 @@ if(HIPDNN_EP_BUILD_GGML)
     list(APPEND _kernel_sources ${_ggml_kernel_sources})
 endif()
 
+# Keep uniform regions structurized for MatMulNBits. Skipping them changes the
+# high-register-pressure WMMA prefetch schedule with LLVM 121a4fbc.
+# Scope the workaround to this TU; native MatMulNBits UTs use the same option.
+set_property(SOURCE hip/matmul_nbits_kernel.hip APPEND PROPERTY COMPILE_OPTIONS
+    -mllvm -structurizecfg-skip-uniform-regions=false)
+
 # MatMulNBits offline autotune table.
 #
 # The tables are embedded here in custom_kernels_<arch>.dll (as is GQA below).
