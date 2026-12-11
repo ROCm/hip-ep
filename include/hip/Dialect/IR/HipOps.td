@@ -7426,7 +7426,7 @@ def Hip_SkipRmsNormQ8_1Op : Hip_DpsOp_AutoReify<"skip_rms_norm_q8_1",
     (`[D0, D1, D2, (K / 32) * 36]` `ui8`): `hip.skip_rms_norm` whose
     normalized value packed-weight projections read. An optional
     `outputs[2]` (F32, the input's shape) receives the normalized value too,
-    for its other readers. `K` is a multiple of 256. With `skip_gamma`
+    for its other readers. `K` is a multiple of 32. With `skip_gamma`
     (F32 `[K]`) the skip is RMS-normalized first (`skip_epsilon`) and
     multiplied by it: a sandwich norm's post-norm of a block's output, added
     to the residual stream.

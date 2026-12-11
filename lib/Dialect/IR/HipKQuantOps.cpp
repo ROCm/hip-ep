@@ -325,8 +325,8 @@ LogicalResult SkipRmsNormQ8_1Op::verify() {
     return emitOpError("requires identical input, skip and sum shapes");
 
   const int64_t k = getK();
-  if (k <= 0 || k % kquant::kBlockElements != 0)
-    return emitOpError("requires K to be a positive multiple of 256");
+  if (k <= 0 || k % kquant::kQ8_1BlockElements != 0)
+    return emitOpError("requires K to be a positive multiple of 32");
   if (inputType.getShape().back() != k)
     return emitOpError("requires the input's innermost dimension to be K");
   if (gammaType.getRank() != 1 || gammaType.getDimSize(0) != k)
