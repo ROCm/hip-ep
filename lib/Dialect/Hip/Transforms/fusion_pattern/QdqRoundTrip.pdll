@@ -36,7 +36,7 @@
 //
 //   Q(MAXPOOL(DQ(x))) == MAXPOOL(x)
 //
-// CanRequantizeLayoutOp holds the conditions (8-bit storage, which the
+// CanRequantizeLayoutOp holds the conditions (8- or 16-bit storage, which the
 // integer pool kernel has, and no window of pad cells only).
 //===----------------------------------------------------------------------===//
 

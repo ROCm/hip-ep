@@ -15,7 +15,7 @@
 //
 // A max pool is taken the same way (the cases at the end of the file): the
 // largest code of a window is the code of its largest value. There the
-// storage width does matter, because the integer pool kernel is 8-bit.
+// storage width does matter: the integer pool kernel has 8 and 16 bits.
 //
 // RUN: hip-mlir-opt --hip-fusion-transform --split-input-file %s | FileCheck %s
 
@@ -271,7 +271,7 @@ func.func @different_zp_stays_unfused(%ctx: !hip.context,
 
 // A max pool picks the element with the largest value of each window, which
 // is the element with the largest code, so it runs on the quantized tensor
-// (i8 / ui8, the storage the integer pool kernel has).
+// (8- or 16-bit storage, which the integer pool kernel has).
 // CHECK-LABEL: func.func @qdq_max_pool
 // CHECK-SAME:  (%[[CTX:.*]]: !hip.context, %[[X:.*]]: tensor<1x4x8x8xui8>) -> tensor<1x4x4x4xui8> {
 // CHECK-NEXT:    %[[INIT:.*]] = tensor.empty() : tensor<1x4x4x4xui8>
@@ -383,13 +383,15 @@ func.func @average_pool_stays(%ctx: !hip.context,
 
 // -----
 
-// The integer pool kernel has 8-bit storage only.
-// CHECK-LABEL: func.func @max_pool_ui16_stays
-// CHECK:         %[[DQ:.*]] = hip.dequantize_linear
-// CHECK:         %[[P:.*]] = hip.pool(%{{.*}}) ins(%[[DQ]] : tensor<1x4x8x8xf32>)
-// CHECK:         %[[Q:.*]] = hip.quantize_linear(%{{.*}}) ins(%[[P]],
-// CHECK:         return %[[Q]]
-func.func @max_pool_ui16_stays(%ctx: !hip.context,
+// 16-bit storage: the integer pool kernel compares in the storage type.
+// CHECK-LABEL: func.func @qdq_max_pool_ui16
+// CHECK-SAME:  (%[[CTX:.*]]: !hip.context, %[[X:.*]]: tensor<1x4x8x8xui16>) -> tensor<1x4x4x4xui16> {
+// CHECK-NEXT:    %[[INIT:.*]] = tensor.empty() : tensor<1x4x4x4xui16>
+// CHECK-NEXT:    %[[P:.*]] = hip.pool(%[[CTX]]) ins(%[[X]] : tensor<1x4x8x8xui16>) outs(%[[INIT]] : tensor<1x4x4x4xui16>)
+// CHECK-SAME:    pool_mode = 1 : i64
+// CHECK-NEXT:    return %[[P]] : tensor<1x4x4x4xui16>
+// CHECK-NEXT:  }
+func.func @qdq_max_pool_ui16(%ctx: !hip.context,
     %x: tensor<1x4x8x8xui16>) -> tensor<1x4x4x4xui16> {
   %scale = hip.constant {value = dense<1.250000e-01> : tensor<f32>} : tensor<f32>
   %zp = hip.constant {value = dense<32768> : tensor<ui16>} : tensor<ui16>

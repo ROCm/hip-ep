@@ -151,4 +151,24 @@ module {
     // CHECK: llvm.call @wrap_pool({{%[^,)]+}}, {{%[^,)]+}}, {{%[^,)]+}}, {{%[^,)]+}}, %[[DT]],
     return
   }
+
+  // Test 8: int16 MaxPool, the storage of a 16-bit quantized activation.
+  // data_type=8 (INT16); no extent of the shapes is 8, so the constant 8 is
+  // the data type.
+  func.func @maxpool_2d_static_i16(
+      %ctx: !hip.context,
+      %x: memref<1x64x6x6xi16, 1>,
+      %y: memref<1x64x3x3xi16, 1>) {
+    // CHECK-LABEL: llvm.func @maxpool_2d_static_i16
+    hip.pool(%ctx) ins(%x : memref<1x64x6x6xi16, 1>)
+                   outs(%y : memref<1x64x3x3xi16, 1>)
+                   {pool_mode = 1, kernel_shape = [2, 2], strides = [2, 2],
+                    pads = [0, 0, 0, 0], dilations = [1, 1],
+                    ceil_mode = 0, storage_order = 0,
+                    count_include_pad = 0, p = 2}
+
+    // CHECK: %[[DT:.*]] = llvm.mlir.constant(8 : i64)
+    // CHECK: llvm.call @wrap_pool({{%[^,)]+}}, {{%[^,)]+}}, {{%[^,)]+}}, {{%[^,)]+}}, %[[DT]],
+    return
+  }
 }
