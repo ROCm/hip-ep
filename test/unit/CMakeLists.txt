@@ -130,8 +130,9 @@ set_target_properties(test-adaptive-benchmark PROPERTIES
 )
 
 # GPU-free rocMLIR checks: elementwise pipeline selection, how the target
-# (arch, rock.num_cu, artifact suffixes) is resolved, and how the rocmlir /
-# rocmlir_autotune provider options combine with their env vars.
+# (arch, rock.num_cu, artifact suffixes) is resolved, how the rocmlir /
+# rocmlir_autotune provider options combine with their env vars, and the
+# Winograd shape rule's picks.
 if(ENABLE_ROCMLIRTRITON)
   if(CMAKE_LINK_GROUP_USING_RESCAN_SUPPORTED)
     set(_rocmlir_link_closure "$<LINK_GROUP:RESCAN,${HIPDNN_ROCMLIR_LINK_LIBS}>")
@@ -142,7 +143,8 @@ if(ENABLE_ROCMLIRTRITON)
   foreach(_rocmlir_test IN ITEMS
       "test-rocmlir-elementwise-pipeline;test_rocmlir_elementwise_pipeline.cpp;RocMlirElementwisePipelineUnit"
       "test-rocmlir-target;test_rocmlir_target.cpp;RocMlirTargetUnit"
-      "test-rocmlir-settings;test_rocmlir_settings.cpp;RocMlirSettingsUnit")
+      "test-rocmlir-settings;test_rocmlir_settings.cpp;RocMlirSettingsUnit"
+      "test-winograd-rule;test_winograd_rule.cpp;WinogradRuleUnit")
     list(GET _rocmlir_test 0 _target)
     list(GET _rocmlir_test 1 _source)
     list(GET _rocmlir_test 2 _ctest_name)
