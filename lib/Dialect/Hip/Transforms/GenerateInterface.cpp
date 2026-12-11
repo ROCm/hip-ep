@@ -452,8 +452,8 @@ static LogicalResult propagateGraphErrors(ModuleOp module) {
     graphs.push_back(body);
   }
 
-  // Only HIPSR has generated host malloc/free temporaries. Track them in the
-  // current graph invocation so an early return can reclaim outstanding ones.
+  // Track generated host malloc/free temporaries in the current graph
+  // invocation so an early return can reclaim outstanding ones.
   auto getHelper = [&](StringRef name, Type result, ArrayRef<Type> params) {
     if (auto func = module.lookupSymbol<LLVM::LLVMFuncOp>(name))
       return func;
