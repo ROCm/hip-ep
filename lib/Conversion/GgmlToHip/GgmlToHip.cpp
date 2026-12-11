@@ -471,6 +471,15 @@ struct ConvertGgmlToHipPass
     // tensor encodings' layouts become the operations' attributes.
     materializeGgmlLayouts(module);
 
+    // A router's whole subgraph first: the sort it reads a prefix of is part
+    // of it, which the argsort-prefix fusion below would otherwise take.
+    RewritePatternSet routingPatterns(&context);
+    populateGgmlMoeRoutingFusionPatterns(routingPatterns);
+    if (failed(applyPatternsGreedily(module, std::move(routingPatterns)))) {
+      signalPassFailure();
+      return;
+    }
+
     RewritePatternSet fusionPatterns(&context);
     populateGgmlFusionPatterns(fusionPatterns);
     populateGgmlArgsortPrefixFusionPatterns(fusionPatterns);

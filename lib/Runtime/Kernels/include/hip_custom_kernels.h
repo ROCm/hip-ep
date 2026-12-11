@@ -4748,6 +4748,21 @@ HIP_KERNEL_API int hip_kquant_mul_mat_id_weighted_sum_q8_1(
     int64_t token_count, int64_t selected_experts, int64_t expert_count,
     int64_t N, int64_t K, int format_id, void *device_error_flag);
 
+/* A mixture of experts' routing, one row of router logits [experts] a token:
+ * gate them (HIP_MOE_ROUTE_GATE_SOFTMAX: a softmax over the experts; _NONE:
+ * the logits), select the `selected_count` largest (ties to the lower
+ * expert) into expert_ids [rows, selected], then their weights: divided by
+ * max(their sum, denominator_floor) when the floor is positive (with
+ * `additive_floor`, by sum + floor), or a softmax over them
+ * (`delayed_softmax`, gate _NONE), times `scale`. The gates and bounds are
+ * hip/moe_route_abi.h's. */
+HIP_KERNEL_API int hip_moe_route(void *stream, const float *logits,
+                                 float *weights, int32_t *expert_ids,
+                                 int64_t row_count, int64_t expert_count,
+                                 int64_t selected_count, int gate,
+                                 float denominator_floor, int delayed_softmax,
+                                 float scale, int additive_floor);
+
 /* The F32 activation is quantized into `q8_1_scratch` on the way. */
 HIP_KERNEL_API int hip_kquant_matmul(
     void *stream, const float *activation, const void *packed_weights,

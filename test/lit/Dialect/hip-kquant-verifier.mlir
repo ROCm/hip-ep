@@ -3,8 +3,8 @@
 
 // hip.quantize_q8_1, hip.skip_rms_norm_q8_1, hip.kquant_matmul,
 // hip.kquant_matmul_q8_1, hip.kquant_swiglu_q8_1, the routed
-// hip.kquant_mul_mat_id_* and hip.token_major_gqa: their printed forms parse
-// back, and their verifiers.
+// hip.kquant_mul_mat_id_*, hip.moe_route and hip.token_major_gqa: their
+// printed forms parse back, and their verifiers.
 //
 // RUN: hip-mlir-opt --split-input-file --verify-diagnostics %s | FileCheck %s
 
@@ -208,4 +208,137 @@ func.func @routed_routes(
     {K = 512 : i64, N = 3 : i64, expert_count = 2 : i64, format = "q4_k"}
       : tensor<1x4x3x3xf32>
   return %a : tensor<1x4x3x3xf32>
+}
+
+// -----
+
+// CHECK-LABEL: func.func @routing
+// CHECK: hip.moe_route
+// CHECK-SAME: gate = "softmax"
+// CHECK: hip.moe_route
+// CHECK-SAME: delayed_softmax = true
+func.func @routing(%ctx: !hip.context, %logits: tensor<1x1x?x128xf32>,
+                   %w: tensor<1x1x?x8xf32>, %ids: tensor<1x1x?x8xi32>,
+                   %gpt: tensor<1x1x?x32xf32>, %w4: tensor<1x1x?x4xf32>,
+                   %ids4: tensor<1x1x?x4xi32>)
+    -> (tensor<1x1x?x8xf32>, tensor<1x1x?x8xi32>, tensor<1x1x?x4xf32>,
+        tensor<1x1x?x4xi32>) {
+  %r:2 = hip.moe_route(%ctx) ins(%logits : tensor<1x1x?x128xf32>)
+    outs(%w, %ids : tensor<1x1x?x8xf32>, tensor<1x1x?x8xi32>)
+    {k = 8 : i64, gate = "softmax", denominator_floor = 6.1e-05 : f32}
+      : tensor<1x1x?x8xf32>, tensor<1x1x?x8xi32>
+  %s:2 = hip.moe_route(%ctx) ins(%gpt : tensor<1x1x?x32xf32>)
+    outs(%w4, %ids4 : tensor<1x1x?x4xf32>, tensor<1x1x?x4xi32>)
+    {k = 4 : i64, gate = "none", denominator_floor = 0.0 : f32,
+     delayed_softmax = true} : tensor<1x1x?x4xf32>, tensor<1x1x?x4xi32>
+  return %r#0, %r#1, %s#0, %s#1 : tensor<1x1x?x8xf32>, tensor<1x1x?x8xi32>,
+                                  tensor<1x1x?x4xf32>, tensor<1x1x?x4xi32>
+}
+
+// -----
+
+func.func @too_many_experts(%ctx: !hip.context, %l: tensor<4x257xf32>,
+                            %w: tensor<4x8xf32>, %ids: tensor<4x8xi32>) {
+  // expected-error @+1 {{requires a static count of at most 256 experts}}
+  %r:2 = hip.moe_route(%ctx) ins(%l : tensor<4x257xf32>)
+    outs(%w, %ids : tensor<4x8xf32>, tensor<4x8xi32>)
+    {k = 8 : i64, gate = "softmax", denominator_floor = 0.0 : f32}
+      : tensor<4x8xf32>, tensor<4x8xi32>
+  return
+}
+
+// -----
+
+func.func @too_many_selected(%ctx: !hip.context, %l: tensor<4x8xf32>,
+                             %w: tensor<4x9xf32>, %ids: tensor<4x9xi32>) {
+  // expected-error @+1 {{requires k in [1, min(32, experts)]}}
+  %r:2 = hip.moe_route(%ctx) ins(%l : tensor<4x8xf32>)
+    outs(%w, %ids : tensor<4x9xf32>, tensor<4x9xi32>)
+    {k = 9 : i64, gate = "softmax", denominator_floor = 0.0 : f32}
+      : tensor<4x9xf32>, tensor<4x9xi32>
+  return
+}
+
+// -----
+
+func.func @selection_extent(%ctx: !hip.context, %l: tensor<4x32xf32>,
+                            %w: tensor<4x8xf32>, %ids: tensor<4x8xi32>) {
+  // expected-error @+1 {{requires k weights and expert ids per row}}
+  %r:2 = hip.moe_route(%ctx) ins(%l : tensor<4x32xf32>)
+    outs(%w, %ids : tensor<4x8xf32>, tensor<4x8xi32>)
+    {k = 4 : i64, gate = "softmax", denominator_floor = 0.0 : f32}
+      : tensor<4x8xf32>, tensor<4x8xi32>
+  return
+}
+
+// -----
+
+func.func @rows(%ctx: !hip.context, %l: tensor<4x32xf32>, %w: tensor<5x4xf32>,
+                %ids: tensor<4x4xi32>) {
+  // expected-error @+1 {{requires the outputs' rows to be the logits'}}
+  %r:2 = hip.moe_route(%ctx) ins(%l : tensor<4x32xf32>)
+    outs(%w, %ids : tensor<5x4xf32>, tensor<4x4xi32>)
+    {k = 4 : i64, gate = "softmax", denominator_floor = 0.0 : f32}
+      : tensor<5x4xf32>, tensor<4x4xi32>
+  return
+}
+
+// -----
+
+func.func @id_type(%ctx: !hip.context, %l: tensor<4x32xf32>, %w: tensor<4x4xf32>,
+                   %ids: tensor<4x4xi64>) {
+  // expected-error @+1 {{requires f32 logits and weights and i32 expert ids}}
+  %r:2 = hip.moe_route(%ctx) ins(%l : tensor<4x32xf32>)
+    outs(%w, %ids : tensor<4x4xf32>, tensor<4x4xi64>)
+    {k = 4 : i64, gate = "softmax", denominator_floor = 0.0 : f32}
+      : tensor<4x4xf32>, tensor<4x4xi64>
+  return
+}
+
+// -----
+
+func.func @gate(%ctx: !hip.context, %l: tensor<4x32xf32>, %w: tensor<4x4xf32>,
+                %ids: tensor<4x4xi32>) {
+  // expected-error @+1 {{requires gate "softmax" or "none"}}
+  %r:2 = hip.moe_route(%ctx) ins(%l : tensor<4x32xf32>)
+    outs(%w, %ids : tensor<4x4xf32>, tensor<4x4xi32>)
+    {k = 4 : i64, gate = "sigmoid", denominator_floor = 0.0 : f32}
+      : tensor<4x4xf32>, tensor<4x4xi32>
+  return
+}
+
+// -----
+
+func.func @negative_floor(%ctx: !hip.context, %l: tensor<4x32xf32>,
+                          %w: tensor<4x4xf32>, %ids: tensor<4x4xi32>) {
+  // expected-error @+1 {{requires a finite non-negative floor and a finite scale}}
+  %r:2 = hip.moe_route(%ctx) ins(%l : tensor<4x32xf32>)
+    outs(%w, %ids : tensor<4x4xf32>, tensor<4x4xi32>)
+    {k = 4 : i64, gate = "softmax", denominator_floor = -1.0 : f32}
+      : tensor<4x4xf32>, tensor<4x4xi32>
+  return
+}
+
+// -----
+
+func.func @delayed_softmax(%ctx: !hip.context, %l: tensor<4x32xf32>,
+                           %w: tensor<4x4xf32>, %ids: tensor<4x4xi32>) {
+  // expected-error @+1 {{requires gate "none" and no floor for a softmax over the selection}}
+  %r:2 = hip.moe_route(%ctx) ins(%l : tensor<4x32xf32>)
+    outs(%w, %ids : tensor<4x4xf32>, tensor<4x4xi32>)
+    {k = 4 : i64, gate = "softmax", denominator_floor = 0.0 : f32,
+     delayed_softmax = true} : tensor<4x4xf32>, tensor<4x4xi32>
+  return
+}
+
+// -----
+
+func.func @one_output(%ctx: !hip.context, %l: tensor<4x32xf32>,
+                      %w: tensor<4x4xf32>) {
+  // expected-error @+1 {{requires two outputs: the weights and the expert ids}}
+  %r = hip.moe_route(%ctx) ins(%l : tensor<4x32xf32>)
+    outs(%w : tensor<4x4xf32>)
+    {k = 4 : i64, gate = "softmax", denominator_floor = 0.0 : f32}
+      : tensor<4x4xf32>
+  return
 }

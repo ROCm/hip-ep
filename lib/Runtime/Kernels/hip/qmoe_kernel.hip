@@ -10,18 +10,26 @@
 #include "hip_custom_kernels.h"
 #include "hip_arch_compat.h"
 #include "debug_log.h"
+#include "hip/moe_route_abi.h"
 
 #include <hip/hip_runtime.h>
 #include <hip/hip_fp16.h>
+#include <cfloat>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <mutex>
+#include <type_traits>
 #include <unordered_map>
 
 static constexpr int kBlock = 256;
 static constexpr int kMaxK = 32;
 static_assert(kMaxK <= 32, "topk_routing_wave_kernel keeps selected expert i "
                            "in lane i of a 32-lane group");
+static_assert(HIP_MOE_ROUTE_MAX_SELECTED <= kMaxK &&
+                  HIP_MOE_ROUTE_MAX_EXPERTS <= 32 * 8,
+              "hip_moe_route runs on topk_routing_wave, at most 8 experts a "
+              "lane");
 // topk_routing runs one block per token with this many threads; per-expert exp
 // values are staged in dynamic shared memory sized num_experts at launch, so
 // there is no compile-time cap on the expert count.
@@ -149,22 +157,36 @@ __global__ void topk_routing_kernel(
   }
 }
 
+// The weights of hip_moe_route (llama.cpp's routing): divided by
+// max(sum, floor) when the floor is positive (by sum + floor with
+// additive_floor), or a softmax over the selected logits, then times scale.
+struct MoeRouteWeights {
+  float floor;
+  float scale;
+  bool additive_floor;
+  bool delayed_softmax;
+};
+
 // Same contract as topk_routing_kernel for num_experts <= 32 * EPL: one
 // 32-lane group per token holds EPL experts per lane in registers and reduces
 // with shuffles, so there is no LDS and no block barrier. A 32-thread block is
 // a full wave on wave32 and the low half of one on wave64; the xor offsets
 // stay below 32 either way.
-template <int EPL>
-__global__ void topk_routing_wave_kernel(
-    const __half* __restrict__ router_probs,
-    const __half* __restrict__ router_weights,
-    int32_t* __restrict__ expert_indices,
-    __half* __restrict__ expert_weights,
-    int num_experts, int k, int normalize) {
+//
+// kMoeRoute selects hip_moe_route's form: fp32 in and out, no router_weights,
+// a gate that is the softmax (kSoftmax) or the logits themselves, and
+// MoeRouteWeights in place of `normalize`. Without it (QMoE's), the code is
+// the fp16 softmax routing alone.
+template <int EPL, typename T, bool kSoftmax, bool kMoeRoute>
+__device__ __forceinline__ void topk_routing_wave(
+    const T* __restrict__ router_probs, const T* __restrict__ router_weights,
+    int32_t* __restrict__ expert_indices, T* __restrict__ expert_weights,
+    int num_experts, int k, int normalize, const MoeRouteWeights& weighting) {
+  static_assert(kSoftmax || kMoeRoute, "QMoE's routing gates by a softmax");
   const int token = static_cast<int>(blockIdx.x);
   const int lane = static_cast<int>(threadIdx.x);
   const int ne = num_experts;
-  const __half* logits = router_probs + static_cast<int64_t>(token) * ne;
+  const T* logits = router_probs + static_cast<int64_t>(token) * ne;
 
   float v[EPL];
   float max_logit = -INFINITY;
@@ -174,21 +196,34 @@ __global__ void topk_routing_wave_kernel(
     v[j] = e < ne ? static_cast<float>(logits[e]) : -INFINITY;
     max_logit = fmaxf(max_logit, v[j]);
   }
-#pragma unroll
-  for (int off = 16; off > 0; off >>= 1)
-    max_logit = fmaxf(max_logit, __shfl_xor(max_logit, off));
 
-  // exp(logit - max) >= 0 for real experts; -1 marks padding and, below,
-  // experts already selected.
+  // The values selected from, and the mark of padding and of experts already
+  // selected, below every value: with the softmax, exp(logit - max) >= 0 and
+  // -1. With the logits, -inf; a NaN or -inf logit takes -FLT_MAX, so k <=
+  // num_experts selections always find an expert.
+  constexpr float kTaken = kSoftmax ? -1.0f : -INFINITY;
   float exp_sum = 0.0f;
+  if constexpr (kSoftmax) {
 #pragma unroll
-  for (int j = 0; j < EPL; j++) {
-    v[j] = (lane + 32 * j) < ne ? expf(v[j] - max_logit) : -1.0f;
-    exp_sum += fmaxf(v[j], 0.0f);
+    for (int off = 16; off > 0; off >>= 1)
+      max_logit = fmaxf(max_logit, __shfl_xor(max_logit, off));
+#pragma unroll
+    for (int j = 0; j < EPL; j++) {
+      v[j] = (lane + 32 * j) < ne ? expf(v[j] - max_logit) : -1.0f;
+      // A NaN logit (hip_moe_route) is an expert of probability 0.
+      if constexpr (kMoeRoute)
+        v[j] = isnan(v[j]) ? 0.0f : v[j];
+      exp_sum += fmaxf(v[j], 0.0f);
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1)
+      exp_sum += __shfl_xor(exp_sum, off);
+  } else {
+#pragma unroll
+    for (int j = 0; j < EPL; j++)
+      if ((lane + 32 * j) < ne && (isnan(v[j]) || v[j] == -INFINITY))
+        v[j] = -FLT_MAX;
   }
-#pragma unroll
-  for (int off = 16; off > 0; off >>= 1)
-    exp_sum += __shfl_xor(exp_sum, off);
 
   // k rounds of argmax; ties resolve to the lower expert index, as in
   // topk_routing_kernel. Each lane scans its experts in ascending index order,
@@ -197,7 +232,7 @@ __global__ void topk_routing_wave_kernel(
   float my_w = 0.0f, w_total = 0.0f;
   int my_idx = 0;
   for (int i = 0; i < k; i++) {
-    float bv = -2.0f;
+    float bv = kSoftmax ? -2.0f : -INFINITY;
     int bi = ne;
 #pragma unroll
     for (int j = 0; j < EPL; j++) {
@@ -217,11 +252,15 @@ __global__ void topk_routing_wave_kernel(
     }
 #pragma unroll
     for (int j = 0; j < EPL; j++)
-      if (bi == lane + 32 * j) v[j] = -1.0f;
-    const float wi = router_weights
-                         ? static_cast<float>(
-                               router_weights[static_cast<int64_t>(token) * ne + bi])
-                         : bv / exp_sum;
+      if (bi == lane + 32 * j) v[j] = kTaken;
+    float wi;
+    if constexpr (kMoeRoute)
+      wi = kSoftmax ? bv / exp_sum : bv;
+    else
+      wi = router_weights
+               ? static_cast<float>(
+                     router_weights[static_cast<int64_t>(token) * ne + bi])
+               : bv / exp_sum;
     w_total += wi;
     if (lane == i) {
       my_w = wi;
@@ -229,14 +268,58 @@ __global__ void topk_routing_wave_kernel(
     }
   }
 
-  // Optional renormalization of the top-k weights to sum to 1. A zero sum
-  // yields zero weights (only reachable with router_weights).
-  if (lane < k) {
-    const float scale = normalize ? (w_total != 0.0f ? 1.0f / w_total : 0.0f)
-                                  : 1.0f;
-    expert_indices[token * k + lane] = my_idx;
-    expert_weights[token * k + lane] = static_cast<__half>(my_w * scale);
+  if constexpr (kMoeRoute) {
+    float w = my_w;
+    if (weighting.floor > 0.0f)
+      w /= weighting.additive_floor ? w_total + weighting.floor
+                                    : fmaxf(w_total, weighting.floor);
+    if (weighting.delayed_softmax) {
+      // Lane 0 holds the first, largest selection.
+      const float top = __shfl(my_w, 0);
+      float e = lane < k ? expf(my_w - top) : 0.0f;
+      float sum = e;
+#pragma unroll
+      for (int off = 16; off > 0; off >>= 1)
+        sum += __shfl_xor(sum, off);
+      w = e / sum;
+    }
+    if (lane < k) {
+      const int64_t slot = static_cast<int64_t>(token) * k + lane;
+      expert_indices[slot] = my_idx;
+      expert_weights[slot] = w * weighting.scale;
+    }
+  } else {
+    // Optional renormalization of the top-k weights to sum to 1. A zero sum
+    // yields zero weights (only reachable with router_weights).
+    if (lane < k) {
+      const float scale =
+          normalize ? (w_total != 0.0f ? 1.0f / w_total : 0.0f) : 1.0f;
+      expert_indices[token * k + lane] = my_idx;
+      expert_weights[token * k + lane] = static_cast<__half>(my_w * scale);
+    }
   }
+}
+
+template <int EPL>
+__global__ void topk_routing_wave_kernel(
+    const __half* __restrict__ router_probs,
+    const __half* __restrict__ router_weights,
+    int32_t* __restrict__ expert_indices,
+    __half* __restrict__ expert_weights,
+    int num_experts, int k, int normalize) {
+  topk_routing_wave<EPL, __half, /*kSoftmax=*/true, /*kMoeRoute=*/false>(
+      router_probs, router_weights, expert_indices, expert_weights,
+      num_experts, k, normalize, MoeRouteWeights{});
+}
+
+template <int EPL, bool kSoftmax>
+__global__ void moe_route_wave_kernel(const float* __restrict__ logits,
+                                      int32_t* __restrict__ expert_ids,
+                                      float* __restrict__ weights,
+                                      int num_experts, int k,
+                                      MoeRouteWeights weighting) {
+  topk_routing_wave<EPL, float, kSoftmax, /*kMoeRoute=*/true>(
+      logits, nullptr, expert_ids, weights, num_experts, k, 0, weighting);
 }
 
 // ---------------------------------------------------------------------------
@@ -868,6 +951,64 @@ extern "C" int hip_qmoe_sigmoid_bias_routing(
   if (err != hipSuccess)
     fprintf(stderr,
             "[custom_kernels] hip_qmoe_sigmoid_bias_routing failed: %s\n",
+            hipGetErrorString(err));
+  return static_cast<int>(err);
+}
+
+extern "C" int hip_moe_route(void* stream, const float* logits,
+                             float* weights, int32_t* expert_ids,
+                             int64_t row_count, int64_t expert_count,
+                             int64_t selected_count, int gate,
+                             float denominator_floor, int delayed_softmax,
+                             float scale, int additive_floor) {
+  const bool softmax = gate == HIP_MOE_ROUTE_GATE_SOFTMAX;
+  if (row_count < 0 || row_count > INT32_MAX || expert_count <= 0 ||
+      expert_count > HIP_MOE_ROUTE_MAX_EXPERTS || selected_count <= 0 ||
+      selected_count > HIP_MOE_ROUTE_MAX_SELECTED ||
+      selected_count > expert_count ||
+      (!softmax && gate != HIP_MOE_ROUTE_GATE_NONE) ||
+      !std::isfinite(denominator_floor) || denominator_floor < 0.0f ||
+      !std::isfinite(scale) ||
+      (delayed_softmax && (softmax || denominator_floor > 0.0f))) {
+    fprintf(stderr, "[custom_kernels] hip_moe_route: invalid dimensions, "
+                    "gate, floor or scale\n");
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  if (row_count == 0) return static_cast<int>(hipSuccess);
+  if (!logits || !weights || !expert_ids) {
+    fprintf(stderr, "[custom_kernels] hip_moe_route: null tensor\n");
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  const MoeRouteWeights weighting{denominator_floor, scale,
+                                  additive_floor != 0, delayed_softmax != 0};
+  const dim3 grid(static_cast<unsigned>(row_count)), block(32);
+  const int ne = static_cast<int>(expert_count);
+  const int ik = static_cast<int>(selected_count);
+  hipStream_t s = static_cast<hipStream_t>(stream);
+  (void)hipGetLastError();
+  // The fewest experts a lane that hold every expert.
+  const auto launch = [&](auto epl) {
+    constexpr int kEpl = decltype(epl)::value;
+    if (softmax)
+      hipLaunchKernelGGL(HIP_KERNEL_NAME(moe_route_wave_kernel<kEpl, true>),
+                         grid, block, 0, s, logits, expert_ids, weights, ne,
+                         ik, weighting);
+    else
+      hipLaunchKernelGGL(HIP_KERNEL_NAME(moe_route_wave_kernel<kEpl, false>),
+                         grid, block, 0, s, logits, expert_ids, weights, ne,
+                         ik, weighting);
+  };
+  if (expert_count <= 32)
+    launch(std::integral_constant<int, 1>{});
+  else if (expert_count <= 64)
+    launch(std::integral_constant<int, 2>{});
+  else if (expert_count <= 128)
+    launch(std::integral_constant<int, 4>{});
+  else
+    launch(std::integral_constant<int, 8>{});
+  const hipError_t err = hipGetLastError();
+  if (err != hipSuccess)
+    fprintf(stderr, "[custom_kernels] hip_moe_route failed: %s\n",
             hipGetErrorString(err));
   return static_cast<int>(err);
 }
