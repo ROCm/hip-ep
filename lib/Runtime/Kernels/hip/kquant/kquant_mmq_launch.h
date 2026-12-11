@@ -30,7 +30,7 @@ struct MmqProblem {
   float *output = nullptr;
   int rows = 0;      // N, output features
   int K = 0;         // reduction length, a multiple of 256
-  int rowLength = 0; // weight values per row: K, or K and a reduction tail
+  int rowLength = 0; // weight values per row
   int columns = 0;   // activation columns per sample (M)
   int samples = 1;
   int64_t activationSampleStride = 0; // ints
@@ -42,6 +42,8 @@ struct MmqProblem {
   // average).
   const int32_t *idsDst = nullptr;
   const int32_t *expertBounds = nullptr;
+  // Room for the routed tiles' table: an entry per column tile of the grid.
+  int32_t *tileTable = nullptr;
   int channels = 1;
   int64_t weightChannelStride = 0;
   int columnsForTile = 0;
@@ -77,11 +79,15 @@ int launchMmqTile(hipStream_t stream, const MmqProblem &p) {
     const unsigned columnTiles = static_cast<unsigned>(
         (p.columns + J - 1) / J + (p.idsDst ? p.channels : 0));
     const unsigned gridZ = static_cast<unsigned>(p.samples);
+    if (p.idsDst)
+      moeTileTableKernel<><<<1, kTileTableThreads, 0, stream>>>(
+          p.expertBounds, p.channels, J, p.tileTable,
+          static_cast<int>(columnTiles));
     mmqKernel<Format, J, Checked>
         <<<dim3(gridX, columnTiles, gridZ),
            dim3(kWarpSize, threads / kWarpSize), bytes, stream>>>(
             static_cast<const char *>(p.weights), p.activation, p.idsDst,
-            p.expertBounds, p.output, p.rows, p.columns, p.rowLength / qk,
+            p.expertBounds, p.tileTable, p.output, p.rows, p.columns, p.rowLength / qk,
             p.columns,
             p.rows, p.K / qk, p.channels,
             static_cast<int>(p.weightChannelStride),

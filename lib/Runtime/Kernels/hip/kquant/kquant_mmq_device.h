@@ -1228,39 +1228,46 @@ multiplyTiles(const int *__restrict__ x, const int *__restrict__ y,
   }
 }
 
-/// The expert and column tile of the `index`th (expert, tile) pair of a
-/// routed product, in expert order, where expert e has
-/// ceil((expertBounds[e + 1] - expertBounds[e]) / J) tiles; false past the
-/// last. One wave scans the experts 32 at a time (llama.cpp lists the pairs
-/// in a table instead, mm_ids_helper's tile_spec).
-__device__ __forceinline__ bool expertTile(const int32_t *expertBounds,
-                                           int experts, int J, int index,
-                                           int &expert, int &tile) {
-  const int lane = threadIdx.x;
-  int before = 0;
-  for (int base = 0; base < experts; base += kWarpSize) {
-    const int e = base + lane;
-    const int count = e < experts ? expertBounds[e + 1] - expertBounds[e] : 0;
-    const int tiles = (count + J - 1) / J;
-    int inclusive = tiles;
-#pragma unroll
-    for (int offset = 1; offset < kWarpSize; offset <<= 1) {
-      const int value = __shfl_up(inclusive, offset, kWarpSize);
-      if (lane >= offset)
-        inclusive += value;
+/// A routed product's (expert, column tile) pairs in expert order, as
+/// llama.cpp's mm_ids_helper lists them (tile_spec): entry i the i-th pair,
+/// expert << 16 | tile, where expert e has
+/// ceil((expertBounds[e + 1] - expertBounds[e]) / J) tiles; -1 past the last
+/// of the `entries` (the grid's column tiles). One block.
+constexpr int kTileTableThreads = 1024;
+// (A template: the header's translation units each instantiate it.)
+template <int = 0>
+__global__ void __launch_bounds__(kTileTableThreads)
+    moeTileTableKernel(const int32_t *__restrict__ expertBounds, int experts,
+                       int J, int32_t *__restrict__ table, int entries) {
+  __shared__ int offsets[kTileTableThreads];
+  __shared__ int carry;
+  if (threadIdx.x == 0)
+    carry = 0;
+  __syncthreads();
+  for (int base = 0; base < experts; base += kTileTableThreads) {
+    const int e = base + threadIdx.x;
+    const int tiles =
+        e < experts ? (expertBounds[e + 1] - expertBounds[e] + J - 1) / J : 0;
+    offsets[threadIdx.x] = tiles;
+    __syncthreads();
+    // Inclusive sum over the block (Hillis-Steele).
+    for (int offset = 1; offset < kTileTableThreads; offset <<= 1) {
+      const int value =
+          threadIdx.x >= offset ? offsets[threadIdx.x - offset] : 0;
+      __syncthreads();
+      offsets[threadIdx.x] += value;
+      __syncthreads();
     }
-    const int exclusive = inclusive - tiles;
-    const unsigned long long mine =
-        __ballot(index >= before + exclusive && index < before + inclusive);
-    if (mine) {
-      const int owner = __ffsll(static_cast<long long>(mine)) - 1;
-      expert = base + owner;
-      tile = index - before - __shfl(exclusive, owner, kWarpSize);
-      return true;
-    }
-    before += __shfl(inclusive, kWarpSize - 1, kWarpSize);
+    const int first = carry + offsets[threadIdx.x] - tiles;
+    for (int t = 0; t < tiles && first + t < entries; ++t)
+      table[first + t] = (e << 16) | t;
+    __syncthreads();
+    if (threadIdx.x == kTileTableThreads - 1)
+      carry += offsets[threadIdx.x];
+    __syncthreads();
   }
-  return false;
+  for (int i = carry + threadIdx.x; i < entries; i += kTileTableThreads)
+    table[i] = -1;
 }
 
 /// The weight tile multiplied by J activation rows (blockIdx.x's I weight
@@ -1268,13 +1275,15 @@ __device__ __forceinline__ bool expertTile(const int32_t *expertBounds,
 /// `[sample][K / 128][column]` MMQ blocks. A routed product (`idsDst`) has
 /// its columns sorted by expert, expert e's [expertBounds[e],
 /// expertBounds[e + 1]); blockIdx.y is the blockIdx.y-th of its (expert,
-/// column tile) pairs (expertTile), and column c goes to output row
+/// column tile) pairs (tileTable, moeTileTableKernel's), and column c goes to
+/// output row
 /// idsDst[c].
 template <int Format, int J, bool Checked>
 __global__ void __launch_bounds__(tileThreads(Format, J), 2)
     mmqKernel(const char *__restrict__ x, const int *__restrict__ y,
               const int32_t *__restrict__ idsDst,
               const int32_t *__restrict__ expertBounds,
+              const int32_t *__restrict__ tileTable,
               float *__restrict__ dst, const int rows, const int outputColumns,
               const int rowBlocks, const int columns, const int outputStride,
               const int stepBlocks, const int channels,
@@ -1300,15 +1309,10 @@ __global__ void __launch_bounds__(tileThreads(Format, J), 2)
   __shared__ int routedTile[2];
   if (thread < J)
     ids[thread] = thread;
-  if (idsDst && threadIdx.y == 0) {
-    int expert = -1;
-    int tile = 0;
-    const bool found =
-        expertTile(expertBounds, channels, J, blockIdx.y, expert, tile);
-    if (threadIdx.x == 0) {
-      routedTile[0] = found ? expert : -1;
-      routedTile[1] = tile;
-    }
+  if (idsDst && thread == 0) {
+    const int32_t pair = tileTable[blockIdx.y];
+    routedTile[0] = pair < 0 ? -1 : pair >> 16;
+    routedTile[1] = pair & 0xffff;
   }
   __syncthreads();
   if (idsDst && routedTile[0] < 0)
@@ -1344,14 +1348,27 @@ __global__ void __launch_bounds__(tileThreads(Format, J), 2)
   constexpr int activationWords = sizeof(ActivationBlock) / sizeof(int);
   float sum[J * I / threads] = {0.0f};
 
-  for (int kb0 = 0; kb0 < stepBlocks; kb0 += blocksPerStep) {
+  // A 32-value format's rows may end in part of a step (stepBlocks, at
+  // least one step): the last step is loaded shifted back to end with the
+  // rows, its activations packed shifted alike with the values the earlier
+  // steps hold zero (packMmqQ8_1Kernel). Ending in a half or less, it skips
+  // its first half, which the packing leaves out.
+  constexpr int halfStepBlocks = blocksPerStep / 2;
+  const int partBlocks = stepBlocks % blocksPerStep;
+  const int steps = (stepBlocks + blocksPerStep - 1) / blocksPerStep;
+  for (int step = 0; step < steps; ++step) {
+    const bool shifted = partBlocks != 0 && step == steps - 1;
+    const bool halfOnly = shifted && partBlocks <= halfStepBlocks;
+    const int kb0 = shifted ? stepBlocks - blocksPerStep : step * blocksPerStep;
+    // The step's first packed half.
+    const int half0 = 2 * step - (halfOnly ? 1 : 0);
     loadWeights<Format, I, warps, Checked>(x, tileX, offsetX + kb0, rowBlocks,
                                            iMax);
 #pragma unroll
     for (int half = 0; half < 2; ++half) {
-      const int *by0 = yTile + columns * ((kb0 * qk / kActivationBlockValues) *
-                                              activationWords +
-                                          half * activationWords);
+      if (halfOnly && half == 0)
+        continue;
+      const int *by0 = yTile + columns * (half0 + half) * activationWords;
 #pragma unroll
       for (int l0 = 0; l0 < J * kActivationRowWords; l0 += threads)
         tileY[l0 + thread] = by0[l0 + thread];
