@@ -800,6 +800,53 @@ __global__ void kquantMmvqKernel(const Q8_1Block *__restrict__ activation,
   }
 }
 
+/// The projections of one activation row a single MMVQ launch runs: part p's
+/// output columns are tasks [first[p], first[p + 1]).
+constexpr int kMaxMmvqParts = HIP_KQUANT_MAX_PARTS;
+struct MmvqParts {
+  const void *weights[kMaxMmvqParts];
+  float *outputs[kMaxMmvqParts];
+  int64_t first[kMaxMmvqParts + 1];
+  int count;
+};
+
+// kquantMmvqKernel over several projections of the same row: one wave per
+// output column of whichever part the task falls in.
+template <typename Block,
+          float (*Dot)(const Block &, int, const int *, float, float)>
+__global__ void kquantMmvqPartsKernel(const Q8_1Block *__restrict__ activation,
+                                      MmvqParts parts, int64_t K) {
+  const int lane = threadIdx.x % warpSize;
+  const int64_t task = static_cast<int64_t>(blockIdx.x) *
+                           (blockDim.x / warpSize) +
+                       threadIdx.x / warpSize;
+  if (task >= parts.first[parts.count])
+    return;
+  int part = 0;
+  while (task >= parts.first[part + 1])
+    ++part;
+  const int64_t outputColumn = task - parts.first[part];
+  const int64_t activationBlocksPerRow = K / kQ8BlockElements;
+  constexpr int64_t groupsPerWeightBlock = kQ8GroupsPerWeightBlock<Block>;
+  const Block *weightData = static_cast<const Block *>(parts.weights[part]) +
+                            outputColumn * (K / kWeightBlockElements<Block>);
+  float sum = 0.0f;
+  for (int64_t group = lane; group < activationBlocksPerRow;
+       group += warpSize) {
+    int activationWords[8];
+    float activationScale;
+    float activationSum;
+    loadQ8_1(activation[group], activationWords, activationScale,
+             activationSum);
+    sum += Dot(weightData[group / groupsPerWeightBlock],
+               group % groupsPerWeightBlock, activationWords, activationScale,
+               activationSum);
+  }
+  sum = waveReduceSum(sum);
+  if (lane == 0)
+    parts.outputs[part][outputColumn] = sum;
+}
+
 //===----------------------------------------------------------------------===//
 // A few rows: llama.cpp's MMVQ (mmvq.cu mul_mat_vec_q with ncols_dst > 1, and
 // the vec_dot_*_q8_1 of vecdotq.cuh) for the K-quants, as it runs on RDNA 3.5
@@ -2391,6 +2438,63 @@ extern "C" int hip_skip_rms_norm_q8_1(
                  hipGetErrorString(error));
   }
   return static_cast<int>(error);
+}
+
+extern "C" int hip_kquant_matmul_q8_1_parts(
+    void *stream, const void *quantizedActivation,
+    const void *const *packedWeights, float *const *outputs,
+    const int64_t *Ns, int parts, int64_t K, int formatId) {
+  const int64_t blockElements = formatBlockElements(formatId);
+  if (!quantizedActivation || !packedWeights || !outputs || !Ns ||
+      parts < 1 || parts > kMaxMmvqParts || K <= 0 || blockElements <= 0 ||
+      K % blockElements != 0 ||
+      reinterpret_cast<uintptr_t>(quantizedActivation) % alignof(Q8_1Block) !=
+          0) {
+    std::fprintf(stderr, "[custom_kernels] hip_kquant_matmul_q8_1_parts: "
+                         "invalid arguments\n");
+    return -1;
+  }
+  MmvqParts table{};
+  table.count = parts;
+  for (int p = 0; p < parts; ++p) {
+    if (!packedWeights[p] || !outputs[p] || Ns[p] <= 0)
+      return -1;
+    table.weights[p] = packedWeights[p];
+    table.outputs[p] = outputs[p];
+    table.first[p + 1] = table.first[p] + Ns[p];
+  }
+  DeviceLaunchInfo deviceInfo{};
+  if (!getDeviceLaunchInfo(deviceInfo))
+    return -1;
+  const int threads =
+      validatedMmvqThreads(deviceInfo.waveSize, deviceInfo.defaultMmvqThreads);
+  if (threads <= 0)
+    return -1;
+  const int64_t wavesPerBlock = threads / deviceInfo.waveSize;
+  const int64_t grid =
+      (table.first[parts] + wavesPerBlock - 1) / wavesPerBlock;
+  // One row: its Q8_1 sums are integers (hip/kquant_abi.h).
+  const int status = visitWeightFormat(formatId, true, [&](auto format) {
+    using Format = decltype(format);
+    using Block = typename Format::Block;
+    for (int p = 0; p < parts; ++p)
+      if (reinterpret_cast<uintptr_t>(packedWeights[p]) % alignof(Block) != 0)
+        return -1;
+    (void)hipGetLastError();
+    hipLaunchKernelGGL((kquantMmvqPartsKernel<Block, Format::Dot>),
+                       dim3(static_cast<unsigned>(grid)), dim3(threads), 0,
+                       static_cast<hipStream_t>(stream),
+                       static_cast<const Q8_1Block *>(quantizedActivation),
+                       table, K);
+    return static_cast<int>(hipGetLastError());
+  });
+  if (status == kUnsupportedFormat) {
+    std::fprintf(stderr, "[custom_kernels] hip_kquant_matmul_q8_1_parts: "
+                         "unsupported format_id=%d\n",
+                 formatId);
+    return -1;
+  }
+  return status;
 }
 
 extern "C" int hip_kquant_matmul_q8_1(

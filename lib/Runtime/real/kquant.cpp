@@ -261,6 +261,40 @@ int wrap_kquant_matmul_q8_1(RuntimeState *state,
   }());
 }
 
+int wrap_kquant_matmul_q8_1_parts(
+    RuntimeState *state, const void *quantized_activation, const void *weights0,
+    const void *weights1, const void *weights2, const void *weights3,
+    float *output0, float *output1, float *output2, float *output3, int64_t M,
+    int64_t K, int64_t batch_count, int64_t format_id, int64_t parts,
+    int64_t N0, int64_t N1, int64_t N2, int64_t N3) {
+  const void *weights[HIP_KQUANT_MAX_PARTS] = {weights0, weights1, weights2,
+                                               weights3};
+  float *outputs[HIP_KQUANT_MAX_PARTS] = {output0, output1, output2, output3};
+  const int64_t Ns[HIP_KQUANT_MAX_PARTS] = {N0, N1, N2, N3};
+  if (parts < 1 || parts > HIP_KQUANT_MAX_PARTS) {
+    std::fprintf(stderr, "error: wrap_kquant_matmul_q8_1_parts: %lld parts\n",
+                 static_cast<long long>(parts));
+    return flagFailure(state, -1);
+  }
+  // A single row: one launch. More: each part as its own product.
+  if (M == 1 && batch_count == 1) {
+    const int mappedFormat = kernelFormat(format_id);
+    void *stream = state ? hipdnn_ep_state_get_stream(state) : nullptr;
+    return flagFailure(state,
+                       mappedFormat < 0 || !stream
+                           ? -1
+                           : hip_kquant_matmul_q8_1_parts(
+                                 stream, quantized_activation, weights, outputs,
+                                 Ns, static_cast<int>(parts), K, mappedFormat));
+  }
+  for (int64_t p = 0; p < parts; ++p)
+    if (int status = wrap_kquant_matmul_q8_1(state, quantized_activation,
+                                             weights[p], outputs[p], M, Ns[p],
+                                             K, batch_count, format_id))
+      return status;
+  return 0;
+}
+
 int wrap_kquant_swiglu_q8_1(RuntimeState *state,
                             const void *quantizedActivation,
                             const void *gateWeights, const void *upWeights,
