@@ -288,6 +288,35 @@ static std::optional<int64_t> constantShapeExpr(Attribute attribute) {
 /// step's tokens T, or min(T, n) when n is a constant, the cache gets every
 /// state it got from the copy. The result's other readers must read only the
 /// attention, the states no longer behind it.
+/// The number `count` is the least of `tokens` and, when the module declares
+/// it so (`min_of`, `min_cap`: the states a step keeps, one per token up to
+/// its slots).
+static std::optional<int64_t> leastOfTokens(Operation *op, Attribute count,
+                                            Attribute tokens) {
+  std::optional<ggml::ShapeExprView> counted = ggml::getShapeExprView(count);
+  std::optional<ggml::ShapeExprView> stepped = ggml::getShapeExprView(tokens);
+  auto least = counted ? counted->getSingleTerm() : std::nullopt;
+  auto of = stepped ? stepped->getSingleTerm() : std::nullopt;
+  if (!least || !of || least->second != 1 || of->second != 1 ||
+      counted->offset != 0 || stepped->offset != 0)
+    return std::nullopt;
+  auto module = op->getParentOfType<ModuleOp>();
+  std::string reason;
+  auto symbols = ggml::readSymbolDeclarations(
+      module ? module->getAttr("ggml.symbols") : Attribute{}, reason);
+  if (failed(symbols))
+    return std::nullopt;
+  const ggml::SymbolDeclaration *declared =
+      ggml::findSymbolDeclaration(*symbols, least->first);
+  auto declaredOf = declared ? declared->attributes.getAs<StringAttr>("min_of")
+                             : StringAttr();
+  auto cap = declared ? declared->attributes.getAs<IntegerAttr>("min_cap")
+                      : IntegerAttr();
+  if (!declaredOf || !cap || declaredOf.getValue() != of->first)
+    return std::nullopt;
+  return cap.getInt();
+}
+
 struct GatedDeltaNetIntoCache final : OpRewritePattern<ggml::GatedDeltaNetOp> {
   GatedDeltaNetIntoCache(MLIRContext *context)
       : OpRewritePattern(context, /*benefit=*/2) {}
@@ -388,6 +417,10 @@ struct GatedDeltaNetIntoCache final : OpRewritePattern<ggml::GatedDeltaNetOp> {
       snapshots = *constantCount;
     else if (!constantCount && ggml::haveEquivalentShapeExprs(count, tokens))
       snapshots = kept;
+    else if (std::optional<int64_t> cap = leastOfTokens(op, count, tokens);
+             !constantCount && cap && *cap >= 1 && *cap <= kept)
+      // The least of the step's tokens and a number: the rule writes as many.
+      snapshots = *cap;
     else
       return failure();
 

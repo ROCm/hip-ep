@@ -195,6 +195,10 @@ llvm::json::Value shapes(mlir::ModuleOp module,
               llvm::cast<mlir::StringAttr>(factor).getValue().str());
         symbol["product"] = std::move(factors);
       }
+      if (auto of = d.getAs<mlir::StringAttr>("min_of"))
+        if (auto cap = d.getAs<mlir::IntegerAttr>("min_cap"))
+          symbol["min"] = llvm::json::Object{{"of", of.getValue().str()},
+                                             {"cap", cap.getInt()}};
       symbols.push_back(std::move(symbol));
     }
   return llvm::json::Object{{"symbols", std::move(symbols)},
@@ -276,14 +280,22 @@ struct Seed {
 /// The largest value a symbol is compiled for when nothing bounds it.
 constexpr int64_t kUnbounded = std::numeric_limits<int32_t>::max();
 
+/// Symbols that are the least of another and a number: the other, the number.
+using Mins = std::map<std::string, std::pair<std::string, int64_t>>;
+
 std::vector<hip::ggml::emit::CallerSymbol>
 callerSymbols(const std::vector<Seed> &seeds,
-              const std::map<std::string, int64_t> &bounds, bool products) {
+              const std::map<std::string, int64_t> &bounds, const Mins &mins,
+              bool products) {
   std::vector<hip::ggml::emit::CallerSymbol> symbols;
   for (const auto &[name, maximum] : bounds) {
     hip::ggml::emit::CallerSymbol symbol;
     symbol.name = name;
     symbol.maximum = maximum;
+    if (auto least = mins.find(name); least != mins.end()) {
+      symbol.minOf = least->second.first;
+      symbol.minCap = least->second.second;
+    }
     for (const Seed &seed : seeds)
       if (seed.symbol == name)
         symbol.places.push_back({"t" + std::to_string(seed.tensor),
@@ -308,6 +320,16 @@ callerSymbols(const std::vector<Seed> &seeds,
 struct Inferred {
   std::map<std::string, std::optional<std::string>> classes;
   std::map<std::string, std::pair<int64_t, int64_t>> bounds;
+  /// The views whose count of the states a step keeps was taken for the
+  /// step's tokens (fewer than its slots in the capture): the view, the
+  /// dimension, the slots, and the tokens' class.
+  struct Kept {
+    int32_t tensor;
+    int dimension;
+    int64_t slots;
+    std::string tokens;
+  };
+  std::vector<Kept> kept;
 };
 
 /// ggml-symbolize-shapes on the split with `seeds`: whether every extent
@@ -315,9 +337,11 @@ struct Inferred {
 /// are one size.
 Inferred symbolize(const capture::CapturedGraph &graph,
                    const std::vector<Seed> &seeds,
-                   const std::map<std::string, int64_t> &bounds, bool infer) {
+                   const std::map<std::string, int64_t> &bounds,
+                   const Mins &mins, bool infer) {
   hip::ggml::emit::Options options;
-  options.callerSymbols = callerSymbols(seeds, bounds, /*products=*/!infer);
+  options.callerSymbols =
+      callerSymbols(seeds, bounds, mins, /*products=*/!infer);
   mlir::DialectRegistry registry;
   registry.insert<mlir::func::FuncDialect, mlir::ggml::GgmlDialect>();
   mlir::MLIRContext context(registry);
@@ -355,6 +379,22 @@ Inferred symbolize(const capture::CapturedGraph &graph,
               llvm::dyn_cast<mlir::DenseI64ArrayAttr>(entry.getValue());
           range && range.size() == 2)
         inferred.bounds[entry.getName().str()] = {range[0], range[1]};
+  if (auto kept = (*module)->getAttrOfType<mlir::ArrayAttr>(
+          "ggml.inferred_step_states"))
+    for (mlir::Attribute attribute : kept) {
+      auto d = llvm::dyn_cast<mlir::DictionaryAttr>(attribute);
+      auto value = d ? d.getAs<mlir::StringAttr>("value") : nullptr;
+      auto dimension = d ? d.getAs<mlir::IntegerAttr>("dimension") : nullptr;
+      auto slots = d ? d.getAs<mlir::IntegerAttr>("slots") : nullptr;
+      auto tokens = d ? d.getAs<mlir::StringAttr>("tokens") : nullptr;
+      if (!value || !dimension || !slots || !tokens ||
+          value.getValue().size() < 2 || value.getValue()[0] != 't')
+        continue;
+      inferred.kept.push_back(
+          {static_cast<int32_t>(std::stol(value.getValue().substr(1).str())),
+           static_cast<int>(dimension.getInt()), slots.getInt(),
+           tokens.getValue().str()});
+    }
   return inferred;
 }
 
@@ -399,8 +439,39 @@ capture::SymbolSpec deriveSymbols(const capture::SplitDescription &description,
   }
   if (guesses.empty())
     return {};
-  const Inferred inferred =
-      symbolize(graph, guesses, guessBounds, /*infer=*/true);
+  Inferred inferred =
+      symbolize(graph, guesses, guessBounds, {}, /*infer=*/true);
+  // The states a step keeps, one per token up to its slots: where the capture
+  // saw fewer tokens than slots their count was taken for the tokens, which
+  // holds up to the slots only. It is the least of the two: a guess of its
+  // own at each view that has it, declared so, and the split derived again -
+  // its code is then for steps of any number of tokens.
+  Mins guessMins;
+  if (!inferred.kept.empty()) {
+    std::vector<Seed> withKept = guesses;
+    std::map<std::string, int64_t> withKeptBounds = guessBounds;
+    std::map<std::pair<std::string, int64_t>, std::string> leasts;
+    for (const Inferred::Kept &kept : inferred.kept) {
+      auto [least, inserted] =
+          leasts.emplace(std::make_pair(kept.tokens, kept.slots), "");
+      if (inserted) {
+        least->second = "g" + std::to_string(withKept.size());
+        withKeptBounds[least->second] = kept.slots;
+        guessMins[least->second] = {kept.tokens, kept.slots};
+      }
+      withKept.push_back({kept.tensor, kept.dimension, least->second});
+    }
+    try {
+      Inferred again =
+          symbolize(graph, withKept, withKeptBounds, guessMins, /*infer=*/true);
+      inferred = std::move(again);
+      guesses = std::move(withKept);
+    } catch (const std::exception &) {
+      // Not derivable so: as it was, for steps of up to as many tokens as
+      // the slots.
+      guessMins.clear();
+    }
+  }
 
   // Each class a symbol, s0, s1, ... in the order they are read.
   std::map<std::string, std::string> names;
@@ -428,9 +499,24 @@ capture::SymbolSpec deriveSymbols(const capture::SplitDescription &description,
   }
   if (seeds.empty())
     return {};
+  // The least-ofs by the symbols' names. One whose tokens came out a number,
+  // or one with them, is a symbol like the others.
+  Mins mins;
+  for (const auto &[guess, least] : guessMins) {
+    auto name = inferred.classes.find(guess);
+    auto of = inferred.classes.find(least.first);
+    if (name == inferred.classes.end() || !name->second ||
+        of == inferred.classes.end() || !of->second ||
+        *name->second == *of->second || !names.count(*name->second) ||
+        !names.count(*of->second))
+      continue;
+    const std::string &symbol = names.at(*name->second);
+    mins[symbol] = {names.at(*of->second), least.second};
+    maxima[symbol] = std::min(maxima[symbol], least.second);
+  }
   // As the code is compiled: what does not follow from them is compiled for
   // its sizes.
-  symbolize(graph, seeds, maxima, /*infer=*/false);
+  symbolize(graph, seeds, maxima, mins, /*infer=*/false);
 
   std::map<std::string, capture::SymbolSpec::Symbol> symbols;
   for (const Seed &seed : seeds) {
@@ -439,6 +525,10 @@ capture::SymbolSpec deriveSymbols(const capture::SplitDescription &description,
     symbol.minimum = minima.at(seed.symbol);
     symbol.maximum = maxima.at(seed.symbol);
     symbol.places.push_back({seed.tensor, seed.dimension, 1});
+    if (auto least = mins.find(seed.symbol); least != mins.end()) {
+      symbol.minOf = least->second.first;
+      symbol.minCap = least->second.second;
+    }
   }
   capture::SymbolSpec spec;
   for (auto &[name, symbol] : symbols)
@@ -526,6 +616,8 @@ void compileSplit(const SplitCapture &captured,
     symbol.minimum = s.minimum;
     symbol.maximum = s.maximum;
     symbol.product = s.product;
+    symbol.minOf = s.minOf;
+    symbol.minCap = s.minCap;
     for (const SymbolSpec::Place &p : s.places)
       symbol.places.push_back({"t" + std::to_string(p.tensor),
                                static_cast<unsigned>(p.dimension), p.scale});

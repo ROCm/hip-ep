@@ -136,6 +136,11 @@ struct SymbolSpec {
     std::vector<Place> places;
     /// A product: the two symbols' names.
     std::vector<std::string> product;
+    /// The least of symbol `minOf` and `minCap` (the states a step keeps, one
+    /// per token up to its slots): read where a view has it, computed where
+    /// the code needs it. Empty: no such symbol.
+    std::string minOf;
+    int64_t minCap = 0;
   };
   std::vector<Symbol> symbols;
   bool empty() const { return symbols.empty(); }
@@ -174,6 +179,8 @@ private:
   std::vector<std::pair<int64_t, int64_t>> bounds_;
   /// Per symbol: the two factors it is the product of, or -1.
   std::vector<std::pair<int, int>> products_;
+  /// Per symbol: the symbol it is the least of, and of what number, or -1.
+  std::vector<std::pair<int, int64_t>> mins_;
   std::vector<Shape> tensors_;
 };
 

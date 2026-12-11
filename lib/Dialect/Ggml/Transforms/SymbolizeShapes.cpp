@@ -317,6 +317,20 @@ private:
   SmallVector<DeclaredSeed> declaredSeeds;
   /// Declared products: name, factor, factor.
   SmallVector<std::array<StringRef, 3>> declaredProducts;
+  /// Declared least-ofs (`min_of`, `min_cap`): the symbol each is the least
+  /// of, and of what number - the states a step keeps, one per token up to
+  /// its slots. A view carries it; what it is of only says where the states
+  /// begin.
+  llvm::StringMap<std::pair<StringRef, int64_t>> declaredMins;
+  /// Inferring: the counts taken to be the step's tokens (adoptStepTokens),
+  /// for the caller to declare the least of them and the slots instead.
+  struct AdoptedStates {
+    std::string value;
+    unsigned dimension;
+    int64_t slots;
+    std::string tokens;
+  };
+  std::vector<AdoptedStates> adoptedStates;
   /// The declared symbols in the order the module declares them, and what
   /// each was worth.
   SmallVector<StringRef> declaredOrder;
@@ -348,6 +362,8 @@ private:
     std::optional<std::pair<Expr, Expr>> start;
     /// A window's width: a number its builder chose (a convolution's).
     std::optional<Expr> width;
+    /// The dimension of `op`'s result that counts them.
+    unsigned dimension = 0;
   };
   std::vector<StepStates> stepStates;
   /// The first operation a round could not derive, and why.
@@ -483,6 +499,13 @@ LogicalResult Symbolizer::readDeclarations() {
       arithmetic.declareProduct(name.getValue(), a.getValue(), b.getValue());
       declaredProducts.push_back({name.getValue(), a.getValue(), b.getValue()});
     }
+    if (auto of = described.getAs<StringAttr>("min_of")) {
+      auto cap = described.getAs<IntegerAttr>("min_cap");
+      if (!cap || cap.getInt() < 1)
+        return function.emitOpError("symbol '")
+               << name.getValue() << "' is the least of a symbol and a number";
+      declaredMins.try_emplace(name.getValue(), of.getValue(), cap.getInt());
+    }
     // Where it enters: `input` (at `dimension`, `scale` times it), and any
     // more such places in `inputs`.
     SmallVector<DictionaryAttr> places{described};
@@ -610,6 +633,17 @@ LogicalResult Symbolizer::learnSymbolValues() {
       return function.emitOpError() << "'" << product << "' was " << *whole
                                     << ", its factors make " << *left * *right;
     captured[product] = *left * *right;
+  }
+
+  // The least of a symbol and a number was that where a view carried it.
+  for (const auto &entry : declaredMins) {
+    std::optional<int64_t> least = lookup(entry.getKey());
+    std::optional<int64_t> of = lookup(entry.getValue().first);
+    if (least && of && *least != std::min(*of, entry.getValue().second))
+      return function.emitOpError()
+             << "'" << entry.getKey() << "' was " << *least
+             << ", not the least of '" << entry.getValue().first << "' (" << *of
+             << ") and " << entry.getValue().second;
   }
 
   // A graph the request does not reach has nothing to symbolize, and says so
@@ -940,6 +974,26 @@ void Symbolizer::adoptStepTokens() {
     if (states.captured >= states.slots)
       continue;
     const Expr count = solver->resolve(states.count);
+    // Where they begin and how wide they are, the count decided.
+    const auto place = [&] {
+      if (states.start)
+        (void)equate(states.op, {Product{states.start->first}},
+                     {Product{states.start->second}});
+      if (states.width)
+        for (const auto &[name, coefficient] :
+             solver->resolve(*states.width).terms)
+          if (!llvm::is_contained(inputs, name))
+            (void)solver->fix(name);
+    };
+    // A count the module declares the least of the step's tokens and the
+    // slots is that at every size: nothing to take it for.
+    if (std::optional<std::pair<StringRef, int64_t>> term =
+            count.getSingleTerm();
+        term && term->second == 1 && count.offset == 0 &&
+        declaredMins.count(term->first)) {
+      place();
+      continue;
+    }
     if (isConstant(count) || llvm::any_of(count.terms, [&](const auto &term) {
           return llvm::is_contained(inputs, term.first);
         }))
@@ -955,14 +1009,16 @@ void Symbolizer::adoptStepTokens() {
     if (tokens.size() != 1 || failed(equate(states.op, {Product{count}},
                                             {Product{symbol(tokens.front())}})))
       continue;
-    if (states.start)
-      (void)equate(states.op, {Product{states.start->first}},
-                   {Product{states.start->second}});
-    if (states.width)
-      for (const auto &[name, coefficient] :
-           solver->resolve(*states.width).terms)
-        if (!llvm::is_contained(inputs, name))
-          (void)solver->fix(name);
+    if (inferring)
+      if (auto source =
+              states.op->getAttrOfType<StringAttr>("ggml.source_name");
+          source && llvm::none_of(adoptedStates, [&](const AdoptedStates &a) {
+            return a.value == source.getValue() &&
+                   a.dimension == states.dimension;
+          }))
+        adoptedStates.push_back({source.getValue().str(), states.dimension,
+                                 states.slots, tokens.front().str()});
+    place();
   }
 }
 
@@ -1317,6 +1373,7 @@ Symbolizer::walkAlong(Operation *op, const Derived &source,
       continue;
     StepStates states{op, length[a.dimension], extents[a.dimension], *slots,
                       source.shape[a.target]};
+    states.dimension = a.dimension;
     if (a.dimension == 1 && alongOf(0) != along.end())
       states.width = length[0];
     // A gated delta rule's begin after its attention's rows, so many states
@@ -2000,7 +2057,23 @@ void Symbolizer::writeInferred() {
     rangeAttributes.push_back(builder.getNamedAttr(
         entry.getKey(), builder.getDenseI64ArrayAttr(
                             {entry.second.first, entry.second.second})));
+  // The counts taken for the step's tokens: each view's, its slots, and the
+  // class of the tokens.
+  SmallVector<Attribute> kept;
+  for (const AdoptedStates &states : adoptedStates) {
+    const Expr tokens = solver->resolve(symbol(states.tokens));
+    std::optional<std::pair<StringRef, int64_t>> term = tokens.getSingleTerm();
+    if (!term || term->second != 1 || tokens.offset != 0)
+      continue;
+    kept.push_back(builder.getDictionaryAttr(
+        {builder.getNamedAttr("value", builder.getStringAttr(states.value)),
+         builder.getNamedAttr("dimension",
+                              builder.getI64IntegerAttr(states.dimension)),
+         builder.getNamedAttr("slots", builder.getI64IntegerAttr(states.slots)),
+         builder.getNamedAttr("tokens", builder.getStringAttr(term->first))}));
+  }
   if (auto module = function->getParentOfType<ModuleOp>()) {
+    module->setAttr("ggml.inferred_step_states", builder.getArrayAttr(kept));
     module->setAttr("ggml.inferred", builder.getDictionaryAttr(classes));
     module->setAttr("ggml.inferred_bounds",
                     builder.getDictionaryAttr(rangeAttributes));

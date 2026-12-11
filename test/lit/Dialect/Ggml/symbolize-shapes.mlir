@@ -11,6 +11,7 @@
 // RUN: hip-mlir-opt %t/ends.mlir --ggml-symbolize-shapes | FileCheck %s --check-prefix=ENDS
 // RUN: hip-mlir-opt %t/infer.mlir --ggml-symbolize-shapes | FileCheck %s --check-prefix=INFER
 // RUN: hip-mlir-opt %t/kept.mlir --ggml-symbolize-shapes | FileCheck %s --check-prefix=KEPT
+// RUN: hip-mlir-opt %t/kept-least.mlir --ggml-symbolize-shapes | FileCheck %s --check-prefix=LEAST
 // RUN: hip-mlir-opt %t/kept-all.mlir --ggml-symbolize-shapes | FileCheck %s --check-prefix=FULL
 // RUN: hip-mlir-opt %t/window.mlir --ggml-symbolize-shapes | FileCheck %s --check-prefix=WINDOW
 // RUN: hip-mlir-opt %t/repeat-one.mlir --ggml-symbolize-shapes | FileCheck %s --check-prefix=REPEAT-ONE
@@ -409,6 +410,54 @@ func.func @main_graph(
       -> tensor<1x1x18x4xf32, #rule>
   %kept = "ggml.view"(%rule) {
     ggml.value_id = 7 : i64
+  } : (tensor<1x1x18x4xf32, #rule>) -> tensor<1x2x1x16xf32, #kept>
+  return %kept : tensor<1x2x1x16xf32, #kept>
+}
+}
+
+//--- kept-least.mlir
+// The same step, its count of the states declared for what it is: the least
+// of the step's tokens and the slots, a symbol the view carries. The states
+// are as many at any size - of a step of more tokens than slots too -, and
+// begin after the tokens' rows as before.
+
+// LEAST: #[[STATES:layout[0-9]*]] = #ggml.layout<ne = [16, 1, 1*kept_count, 1], nb = [4, 64, 64, 64*kept_count], offset = 16*token_count>
+// LEAST-LABEL: func.func @main_graph(
+// LEAST: ggml.view
+// LEAST-SAME: -> tensor<1x?x1x16xf32, #[[STATES]]>
+
+#qk = #ggml.layout<ne = [4, 1, 2, 1], nb = [4, 16, 16, 32], offset = 0>
+#gate = #ggml.layout<ne = [1, 1, 2, 1], nb = [4, 4, 4, 8], offset = 0>
+#state = #ggml.layout<ne = [4, 4, 1, 1], nb = [4, 16, 64, 64], offset = 0>
+#rule = #ggml.layout<ne = [4, 18, 1, 1], nb = [4, 16, 288, 288], offset = 0>
+#kept = #ggml.layout<ne = [16, 1, 2, 1], nb = [4, 64, 64, 128], offset = 32>
+
+module attributes {ggml.symbols = [{name = "token_count", type = "index",
+    minimum = 1 : i64, maximum = 512 : i64,
+    inputs = [{input = "q", dimension = 2 : i64, scale = 1 : i64},
+              {input = "k", dimension = 2 : i64, scale = 1 : i64},
+              {input = "v", dimension = 2 : i64, scale = 1 : i64},
+              {input = "g", dimension = 2 : i64, scale = 1 : i64},
+              {input = "b", dimension = 2 : i64, scale = 1 : i64}]},
+    {name = "kept_count", type = "index", minimum = 1 : i64, maximum = 4 : i64,
+     min_of = "token_count", min_cap = 4 : i64,
+     inputs = [{input = "kept", dimension = 2 : i64, scale = 1 : i64}]}]} {
+func.func @main_graph(
+    %q: tensor<1x2x1x4xf32, #qk> {ggml.source_name = "q", ggml.value_id = 0 : i64},
+    %k: tensor<1x2x1x4xf32, #qk> {ggml.source_name = "k", ggml.value_id = 1 : i64},
+    %v: tensor<1x2x1x4xf32, #qk> {ggml.source_name = "v", ggml.value_id = 2 : i64},
+    %g: tensor<1x2x1x1xf32, #gate> {ggml.source_name = "g", ggml.value_id = 3 : i64},
+    %b: tensor<1x2x1x1xf32, #gate> {ggml.source_name = "b", ggml.value_id = 4 : i64},
+    %s: tensor<1x1x4x4xf32, #state> {ggml.source_name = "s", ggml.value_id = 5 : i64})
+    -> tensor<1x2x1x16xf32, #kept> {
+  %rule = ggml.gated_delta_net %q, %k, %v, %g, %b, %s
+    {state_snapshot_count = 4 : i64, ggml.value_id = 6 : i64}
+    : (tensor<1x2x1x4xf32, #qk>, tensor<1x2x1x4xf32, #qk>,
+       tensor<1x2x1x4xf32, #qk>, tensor<1x2x1x1xf32, #gate>,
+       tensor<1x2x1x1xf32, #gate>, tensor<1x1x4x4xf32, #state>)
+      -> tensor<1x1x18x4xf32, #rule>
+  %kept = "ggml.view"(%rule) {
+    ggml.source_name = "kept", ggml.value_id = 7 : i64
   } : (tensor<1x1x18x4xf32, #rule>) -> tensor<1x2x1x16xf32, #kept>
   return %kept : tensor<1x2x1x16xf32, #kept>
 }

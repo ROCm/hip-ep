@@ -1348,6 +1348,12 @@ mlir::ModuleOp emitModule(mlir::MLIRContext &context,
       described.push_back(moduleBuilder.getNamedAttr(
           "product", moduleBuilder.getStrArrayAttr(factors)));
     }
+    if (!symbol.minOf.empty()) {
+      described.push_back(moduleBuilder.getNamedAttr(
+          "min_of", moduleBuilder.getStringAttr(symbol.minOf)));
+      described.push_back(moduleBuilder.getNamedAttr(
+          "min_cap", moduleBuilder.getI64IntegerAttr(symbol.minCap)));
+    }
     std::vector<mlir::Attribute> places;
     for (const hip::ggml::emit::CallerSymbol::Place &place : symbol.places) {
       std::vector<mlir::NamedAttribute> where{
