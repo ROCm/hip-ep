@@ -28,6 +28,11 @@
 // Within the first two the op is left unnamed, so extending the mechanism to
 // another layout op is one entry in CanRequantizeLayoutOp's name list rather
 // than another copy of a pattern.
+//
+// hip.reduce_max and hip.reduce_min are taken the same way, though they are
+// not layout ops: a dequantize and a quantize of one scale and zero point are
+// a non-decreasing map and its inverse on the codes, so the largest and the
+// smallest code of a slice are the codes of its largest and smallest value.
 //===----------------------------------------------------------------------===//
 
 // ===== hip DPS layout op =====
