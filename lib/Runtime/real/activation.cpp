@@ -385,8 +385,8 @@ int wrap_lrn(RuntimeState *state, const void *input, void *output, int64_t n,
 int wrap_swish(RuntimeState *state, void *input, void *output,
                int64_t num_elements, int64_t data_type, double alpha,
                double input_scale, int64_t decode_fused_k) {
-  if (decode_fused_k > 0 && num_elements == decode_fused_k &&
-      hipdnn_ep_hc_gate_fused(decode_fused_k))
+  if (decode_fused_k > 0 && num_elements % decode_fused_k == 0 &&
+      hipdnn_ep_hc_gate_fused(decode_fused_k, num_elements / decode_fused_k))
     return 0;
   OP_PROFILE(
       "swish",

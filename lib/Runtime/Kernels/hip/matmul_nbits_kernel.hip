@@ -3400,6 +3400,11 @@ static void launchDp4aQuantAct(hipStream_t stream, const __half* A,
 //   a_qb_scratch/a_scale_scratch : per-session scratch, caller-sized to
 //       >= M*K bytes and >= M*k_blocks floats respectively.
 // Returns hip status (hipSuccess on success). K must be a multiple of 32.
+extern "C" int hip_matmul_nbits_dp4a_uses_smallk(int64_t M, int64_t K)
+{
+    return dp4aUseSmallK(M, K) ? 1 : 0;
+}
+
 extern "C" int hip_matmul_nbits_dp4a(
     void* stream_v,
     const void* A, const void* B, const void* scales, const void* zp_u8,

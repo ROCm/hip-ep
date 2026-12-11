@@ -1524,9 +1524,8 @@ int wrap_trilu(RuntimeState *state, void *input, void *output,
 // alpha: sigmoid input scale (default 1.0 per ONNX spec)
 // input_scale: x is first replaced by input_scale * x rounded to the element
 // type (com.microsoft ScaledSiLU); 1.0 leaves it unchanged
-// decode_fused_k: nonzero when a hyper-connection pre-mix computes a one-row
-// result of this width itself (see hipdnn_ep_hc_gate_fused); such a call
-// returns without work.
+// decode_fused_k: nonzero when a hyper-connection pre-mix computes rows of this
+// width itself (see hipdnn_ep_hc_gate_fused); such a call returns without work.
 int wrap_swish(RuntimeState *state, void *input, void *output,
                int64_t num_elements, int64_t data_type, double alpha,
                double input_scale, int64_t decode_fused_k);
@@ -1744,10 +1743,10 @@ int wrap_engram_gate(RuntimeState *state, void *key, void *query, void *value,
 // elements. feature_gate 0 is a per-branch gate, 1 is per (branch, hidden).
 // a_quant/a_scale (nullable): int8 copy of `output` for
 // hip.matmul_nbits_group, written when hip_norm_quant_supported() accepts it.
-// gate_x/gate_b/gate_scales (nullable, the op's gate_inputs): when set and the
-// call is one row and hipdnn_ep_hc_gate_fused(gate_k), the gate is computed
-// from them (swish, then a 4-bit GEMV with block gate_block_size) instead of
-// read from pre_mix, whose swish and matmul_nbits skipped that row.
+// gate_x/gate_b/gate_scales (nullable, the op's gate_inputs): when set and
+// hipdnn_ep_hc_gate_fused(gate_k, rows), the gate is computed from them
+// (swish, then a 4-bit GEMV with block gate_block_size) instead of read from
+// pre_mix, whose swish and matmul_nbits skipped those rows.
 int wrap_hyper_connection_pre_mix(
     RuntimeState *state, void *streams, void *pre_mix, void *output,
     int64_t stream_num_elements, int64_t branches, int64_t hidden,
@@ -1756,10 +1755,11 @@ int wrap_hyper_connection_pre_mix(
     void *gate_b, void *gate_scales, int64_t gate_k, int64_t gate_block_size,
     double gate_swish_alpha, double gate_swish_input_scale);
 
-// Whether a one-row hyper-connection gate of width k runs fused in the
-// pre-mix: the decision wrap_swish (decode_fused_k), wrap_matmul_nbits
-// (decode_fused) and wrap_hyper_connection_pre_mix (gate_inputs) share.
-bool hipdnn_ep_hc_gate_fused(int64_t k);
+// Whether a hyper-connection gate of width k over `rows` rows (1 at decode,
+// 2..8 in a speculative verify call) runs fused in the pre-mix: the decision
+// wrap_swish (decode_fused_k), wrap_matmul_nbits (decode_fused) and
+// wrap_hyper_connection_pre_mix (gate_inputs) share.
+bool hipdnn_ep_hc_gate_fused(int64_t k, int64_t rows);
 
 // com.microsoft HyperConnectionPostMix. stream_mix may be null (identity).
 int wrap_hyper_connection_post_mix(RuntimeState *state, void *streams,
@@ -1828,8 +1828,8 @@ int wrap_matmul_nbits(
     int64_t elem_size,       // element size in bytes
     int64_t zp_elem_size,    // zero_points element size: 1=uint8 packed, 2=fp16
     int64_t scale_elem_size, // scales element size in bytes: 2=fp16, 4=fp32
-    int64_t decode_fused);   // 1: a hyper-connection pre-mix computes a one-row
-                             // result itself (hipdnn_ep_hc_gate_fused); skip it
+    int64_t decode_fused);   // 1: a hyper-connection pre-mix computes these
+                             // rows itself (hipdnn_ep_hc_gate_fused); skip them
 
 // Bitsandbytes FP4/NF4 weight dequant. Writes row-major [N, K] f32.
 // quant_type 0 is FP4 and 1 is NF4. Even indices read the high nibble.

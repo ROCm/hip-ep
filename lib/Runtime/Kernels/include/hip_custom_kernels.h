@@ -2623,6 +2623,29 @@ HIP_KERNEL_API int hip_hyper_connection_gate_pre_mix(
     void* a_quant,
     void* a_scale);
 
+/*
+ * hip_hyper_connection_gate_pre_mix for 2..8 rows (a speculative verify call):
+ * x [rows, K], streams [rows, branches, hidden], output [rows, hidden],
+ * bit-identical to hip_swish, hip_matmul_nbits_dp4a at `rows` rows (its
+ * column-per-thread kernel, hip_matmul_nbits_dp4a_uses_smallk) and
+ * hip_hyper_connection_pre_mix. No quantized copy: the pre-mix makes one only
+ * for a single row. Same shape requirements as the one-row form.
+ */
+HIP_KERNEL_API int hip_hyper_connection_gate_pre_mix_rows(
+    void* stream,
+    const void* x,
+    const void* B,
+    const void* scales,
+    const void* streams,
+    void* output,
+    int64_t rows,
+    int64_t branches,
+    int64_t hidden,
+    int64_t K,
+    double swish_alpha,
+    double swish_input_scale,
+    float reduction_scale);
+
 HIP_KERNEL_API int hip_hyper_connection_post_mix_norm_quant(
     void* stream,
     const void* streams,
@@ -3034,6 +3057,10 @@ HIP_KERNEL_API int hip_matmul_nbits_dp4a(
     const void* bias, void* out,
     int64_t M, int64_t N, int64_t K, int64_t block_size,
     void* a_qb_scratch, void* a_scale_scratch);
+
+/* 1 when hip_matmul_nbits_dp4a runs M rows of depth K on its column-per-thread
+ * kernel (2..8 rows, small K; HIPDNN_EP_MATMUL_DP4A_SMALLK* settings), else 0. */
+HIP_KERNEL_API int hip_matmul_nbits_dp4a_uses_smallk(int64_t M, int64_t K);
 
 /**
  * Per-group int8 quantization of fp16 activations into the deinterleaved

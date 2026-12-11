@@ -586,7 +586,7 @@ int wrap_matmul_nbits(RuntimeState *state, int op_state_slot, const void *A,
                       int64_t block_size, int64_t elem_size,
                       int64_t zp_elem_size, int64_t scale_elem_size,
                       int64_t decode_fused) {
-  if (decode_fused && M == 1 && batch_count == 1 && hipdnn_ep_hc_gate_fused(K))
+  if (decode_fused && batch_count == 1 && hipdnn_ep_hc_gate_fused(K, M))
     return 0;
   OP_PROFILE(
       "matmul_nbits",

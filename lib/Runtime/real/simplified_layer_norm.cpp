@@ -230,12 +230,16 @@ int wrap_engram_gate(RuntimeState *state, void *key, void *query, void *value,
                          rows, hc, hidden, epsilon, hip_dtype);
 }
 
-bool hipdnn_ep_hc_gate_fused(int64_t k) {
+bool hipdnn_ep_hc_gate_fused(int64_t k, int64_t rows) {
   // The fusion pattern guarantees 4 branches and hidden % 32 == 0, so only K,
-  // the device and the dp4a settings decide; every caller passes the same K.
-  return hipdnn_ep_matmul_dp4a_enabled() &&
-         hipdnn_ep_matmul_dp4a_max_m() >= 1 &&
-         hip_hyper_connection_gate_pre_mix_supported(4, 32, k);
+  // the row count, the device and the dp4a settings decide; every caller
+  // passes the same K and rows. Above one row the fused kernel reproduces the
+  // column-per-thread dp4a GEMV, so it runs only where matmul_nbits would.
+  if (rows < 1 || rows > hipdnn_ep_matmul_dp4a_max_m() ||
+      !hipdnn_ep_matmul_dp4a_enabled() ||
+      !hip_hyper_connection_gate_pre_mix_supported(4, 32, k))
+    return false;
+  return rows == 1 || (rows <= 8 && hip_matmul_nbits_dp4a_uses_smallk(rows, k));
 }
 
 int wrap_hyper_connection_pre_mix(
@@ -285,10 +289,15 @@ int wrap_hyper_connection_pre_mix(
   const int64_t rows = stream_num_elements / span;
   const bool quant = a_quant && a_scale && hip_dtype == HIP_DTYPE_FLOAT16 &&
                      hip_norm_quant_supported(rows, hidden, 32);
-  if (gate_x && rows == 1 && hipdnn_ep_hc_gate_fused(gate_k)) {
-    // The swish and matmul_nbits that produce pre_mix skipped this row.
+  if (gate_x && hipdnn_ep_hc_gate_fused(gate_k, rows)) {
+    // The swish and matmul_nbits that produce pre_mix skipped these rows.
     if (gate_block_size != 32 || !gate_b || !gate_scales)
       return -1;
+    if (rows > 1)
+      return hip_hyper_connection_gate_pre_mix_rows(
+          hipdnn_ep_state_get_stream(state), gate_x, gate_b, gate_scales,
+          streams, output, rows, branches, hidden, gate_k, gate_swish_alpha,
+          gate_swish_input_scale, reduction_scale);
     return hip_hyper_connection_gate_pre_mix(
         hipdnn_ep_state_get_stream(state), gate_x, gate_b, gate_scales, streams,
         output, branches, hidden, gate_k, gate_swish_alpha,
