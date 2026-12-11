@@ -164,6 +164,9 @@ Pattern HipQuantizeOfReluLhsZero with benefit(10) {
   rewrite q with {
     let direct = CreateHipQuantizeOf(q, x);
     replace q with direct;
+  };
+}
+
 // ===== scalar arithmetic behind a dequantize =====
 //
 // A dequantize computes `(x - zero_point) * scale`, so a mul or div of its
