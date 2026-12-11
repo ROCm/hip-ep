@@ -92,6 +92,12 @@ public:
     if (queryType.getRank() != 3 || keyType.getRank() != 3 ||
         valueType.getRank() != 3 || outputType.getRank() != 3)
       return rewriter.notifyMatchFailure(op, "expected rank-3 Q, K, and V");
+    // An empty batch, sequence, or hidden size leaves nothing to score. The
+    // split would build a matmul and a softmax over a zero extent, which no
+    // test covers, so the runtime op keeps it.
+    if (queryType.getNumElements() == 0 || keyType.getNumElements() == 0 ||
+        valueType.getNumElements() == 0 || outputType.getNumElements() == 0)
+      return rewriter.notifyMatchFailure(op, "zero-size tensor");
 
     // HipToTosa lowers a float matmul only for f16, bf16, and f32, and an
     // outlined kernel that fails that conversion aborts the module. f64 and

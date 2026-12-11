@@ -294,3 +294,39 @@ func.func @causal(%ctx: !hip.context, %q: tensor<1x4x16xf16>,
       : tensor<1x4x16xf16>
   return %r : tensor<1x4x16xf16>
 }
+
+// -----
+
+// A zero-size dimension has nothing to score: the split would build a softmax
+// over no keys, which the runtime kernel does not do. f32 would otherwise
+// split, so only the empty shape keeps the op.
+// CHECK-LABEL: func.func @empty_keys
+// CHECK: hip.multi_head_attention
+// CHECK-NOT: hip.matmul
+func.func @empty_keys(%ctx: !hip.context, %q: tensor<1x4x16xf32>,
+                      %k: tensor<1x0x16xf32>, %v: tensor<1x0x16xf32>)
+    -> tensor<1x4x16xf32> {
+  %empty = tensor.empty() : tensor<1x4x16xf32>
+  %r = hip.multi_head_attention(%ctx) ins(%q, %k, %v : tensor<1x4x16xf32>,
+      tensor<1x0x16xf32>, tensor<1x0x16xf32>)
+      outs(%empty : tensor<1x4x16xf32>)
+      {num_heads = 2 : i64, scale = 5.000000e-01 : f32} : tensor<1x4x16xf32>
+  return %r : tensor<1x4x16xf32>
+}
+
+// -----
+
+// The same for an empty batch.
+// CHECK-LABEL: func.func @empty_batch
+// CHECK: hip.multi_head_attention
+// CHECK-NOT: hip.matmul
+func.func @empty_batch(%ctx: !hip.context, %q: tensor<0x4x16xf32>,
+                       %k: tensor<0x4x16xf32>, %v: tensor<0x4x16xf32>)
+    -> tensor<0x4x16xf32> {
+  %empty = tensor.empty() : tensor<0x4x16xf32>
+  %r = hip.multi_head_attention(%ctx) ins(%q, %k, %v : tensor<0x4x16xf32>,
+      tensor<0x4x16xf32>, tensor<0x4x16xf32>)
+      outs(%empty : tensor<0x4x16xf32>)
+      {num_heads = 2 : i64, scale = 5.000000e-01 : f32} : tensor<0x4x16xf32>
+  return %r : tensor<0x4x16xf32>
+}
