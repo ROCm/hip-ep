@@ -270,7 +270,7 @@ DEFINE_DPS_METHODS(KQuantMulMatIdSwigluQ8_1Op, getOutputMutable)
 DEFINE_DPS_METHODS(KQuantMulMatIdWeightedSumQ8_1Op, getOutputMutable)
 DEFINE_DPS_METHODS(GatedDeltaNetGgmlOp, getOutputMutable)
 DEFINE_DPS_METHODS(GatedDeltaNetGgmlCacheOp, getOutputsMutable)
-DEFINE_DPS_METHODS(SsmScanOp, getOutputMutable)
+DEFINE_DPS_METHODS(SsmScanOp, getOutputsMutable)
 DEFINE_DPS_METHODS(TokenMajorGqaOp, getOutputMutable)
 DEFINE_DPS_METHODS(KQuantGetRowsOp, getOutputMutable)
 DEFINE_DPS_METHODS(StridedGatherOp, getOutputMutable)
@@ -719,10 +719,14 @@ LogicalResult GatedDeltaNetGgmlCacheOp::verify() {
   return success();
 }
 LogicalResult SsmScanOp::verify() {
+  if (getOutputs().empty() || getOutputs().size() > 2)
+    return emitOpError("requires the packed output, and optionally the final "
+                       "states");
   if (failed(verifyDpsMode(*this)))
     return failure();
-  if (!hasIdentityMemRefLayout(getOutput()))
-    return emitOpError("requires an identity-layout output memref");
+  for (Value output : getOutputs())
+    if (!hasIdentityMemRefLayout(output))
+      return emitOpError("requires identity-layout output memrefs");
   const std::array<ShapedType, 7> types = {
       cast<ShapedType>(getStates().getType()),
       cast<ShapedType>(getX().getType()),
@@ -730,7 +734,7 @@ LogicalResult SsmScanOp::verify() {
       cast<ShapedType>(getA().getType()),
       cast<ShapedType>(getB().getType()),
       cast<ShapedType>(getC().getType()),
-      cast<ShapedType>(getOutput().getType())};
+      cast<ShapedType>(getOutputs()[0].getType())};
   for (ShapedType type : types)
     if (type.getRank() != 4 || !type.getElementType().isF32())
       return emitOpError("requires rank-4 f32 data and output");
@@ -770,6 +774,26 @@ LogicalResult SsmScanOp::verify() {
   if (outputType.getDimSize(0) != 1 || outputType.getDimSize(1) != 1 ||
       outputType.getDimSize(2) != 1)
     return emitOpError("requires a packed output [1, 1, 1, N]");
+  if (getOutputs().size() == 2) {
+    auto finalType = cast<ShapedType>(getOutputs()[1].getType());
+    if (!finalType.getElementType().isF32() || !finalType.hasStaticShape() ||
+        ShapedType::isDynamic(xType.getDimSize(0)) ||
+        finalType.getNumElements() !=
+            xType.getDimSize(0) * heads * width * stateWidth)
+      return emitOpError("requires F32 final states of B * H * D * S values");
+  }
+  if (Value skip = getSkip()) {
+    auto skipType = cast<ShapedType>(skip.getType());
+    if (!skipType.getElementType().isF32() || !skipType.hasStaticShape() ||
+        skipType.getNumElements() != heads)
+      return emitOpError("requires an F32 skip of one value a head");
+  }
+  if (Value bias = getDtBias()) {
+    auto biasType = cast<ShapedType>(bias.getType());
+    if (!biasType.getElementType().isF32() || !biasType.hasStaticShape() ||
+        biasType.getNumElements() != heads)
+      return emitOpError("requires an F32 dt bias of one value a head");
+  }
   return success();
 }
 

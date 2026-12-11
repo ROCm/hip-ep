@@ -13,12 +13,17 @@
 #include <cstdint>
 #include <cstdio>
 
-int wrap_ssm_scan(RuntimeState *state, const float *states, const float *x,
-                  const float *dt, const float *a, const float *b,
-                  const float *c, const int32_t *ids, float *output,
+int wrap_ssm_scan(RuntimeState *state, const float *states, const float *dt,
+                  const float *a, const int32_t *ids, float *output,
                   int64_t state_rows, int64_t sequence_count,
                   int64_t token_count, int64_t head_count, int64_t head_width,
-                  int64_t group_count, int64_t state_width) {
+                  int64_t group_count, int64_t state_width, const float *x,
+                  int64_t x_sequence_stride, int64_t x_token_stride,
+                  const float *b, int64_t b_sequence_stride,
+                  int64_t b_token_stride, const float *c,
+                  int64_t c_sequence_stride, int64_t c_token_stride,
+                  const float *skip, const float *dt_bias,
+                  float *final_states) {
   // main_graph drops this return value, so a nonzero status must also land in
   // the device error flag that inference_compute reads after the stream sync.
   const auto finish = [&](int status) {
@@ -38,7 +43,11 @@ int wrap_ssm_scan(RuntimeState *state, const float *states, const float *x,
     std::fprintf(stderr, "wrap_ssm_scan: no stream\n");
     return finish(-1);
   }
-  return finish(hip_ssm_scan_f32(
-      stream, states, x, dt, a, b, c, ids, output, state_rows, sequence_count,
-      token_count, head_count, head_width, group_count, state_width, flag));
+  const int64_t strides[6] = {x_sequence_stride, x_token_stride,
+                              b_sequence_stride, b_token_stride,
+                              c_sequence_stride, c_token_stride};
+  return finish(hip_ssm_scan_strided_f32(
+      stream, states, x, dt, a, b, c, ids, skip, dt_bias, output, final_states,
+      strides, state_rows, sequence_count, token_count, head_count, head_width,
+      group_count, state_width, flag));
 }

@@ -4864,19 +4864,25 @@ HIP_KERNEL_API int hip_kquant_mmq_f32(void *stream, const float *activation,
 
 // GGML's SSM_SCAN with one decay per head (Mamba-2), one state snapshot:
 //   states [rows, H, D, S] fp32, sequence b continuing row ids[b]
-//   x [B, T, H, D], dt [B, T, H], a [H], b and c [B, T, G, S] fp32, dense
+//   x [B, T, H, D], dt [B, T, H], a [H], b and c [B, T, G, S] fp32, x, B and
+//     C read at `strides` (elements: x's sequence and token strides, then
+//     B's, then C's - dense, or Mamba-2's xBC columns of one packed row), the
+//     heads (groups) and their values dense within a token
 //   output [B, T, H, D] of outputs, then the final states [B, H, D, S]
-// H a multiple of G, S at most 8 times the wave size. An id out of range
-// sets the device error flag.
-HIP_KERNEL_API int hip_ssm_scan_f32(void *stream, const float *states,
-                                    const float *x, const float *dt,
-                                    const float *a, const float *b,
-                                    const float *c, const int32_t *ids,
-                                    float *output, int64_t state_rows,
-                                    int64_t sequence_count, int64_t token_count,
-                                    int64_t head_count, int64_t head_width,
-                                    int64_t group_count, int64_t state_width,
-                                    void *device_error_flag);
+//     (in `final_states` when it is not null - which may be `states`, a cache
+//     of one row read and written in place)
+// `skip` (one value a head, or null) adds skip[h] * x to each output
+// (Mamba-2's D); `dt_bias` (one value a head, or null) is added to dt before
+// its softplus. H a multiple of G, S at most 8 times the wave size. An id out
+// of range sets the device error flag.
+HIP_KERNEL_API int hip_ssm_scan_strided_f32(
+    void *stream, const float *states, const float *x, const float *dt,
+    const float *a, const float *b, const float *c, const int32_t *ids,
+    const float *skip, const float *dt_bias, float *output,
+    float *final_states, const int64_t *strides, int64_t state_rows,
+    int64_t sequence_count, int64_t token_count, int64_t head_count,
+    int64_t head_width, int64_t group_count, int64_t state_width,
+    void *device_error_flag);
 
 /* Attention of F32 `query` [B, T, H, D] over a token-major F16 cache
  * [B, capacity, G, D] under an additive F16 `mask` [1|B, T, capacity], into

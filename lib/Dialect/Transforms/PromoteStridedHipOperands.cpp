@@ -27,6 +27,9 @@
 // descriptor, so its input keeps its layout. Promoting it would add the very
 // copy the op exists to avoid.
 //
+// hip.ssm_scan reads x, B and C through their sequence and token strides, so
+// those columns of one packed row are read in place.
+//
 // hip.concat reads each input from one offset-aware pointer, so a contiguous
 // view (one flat run with a descriptor offset) is read in place. Each strided
 // input still needs a copy before the kernel. The concat kernel launches once
@@ -95,6 +98,22 @@ namespace {
 /// canonical) are reported as false.
 static bool isNonIdentityMemRef(MemRefType type) {
   return !type.getLayout().isIdentity();
+}
+
+/// hip.ssm_scan reads x, B and C through their sequence and token strides
+/// (Mamba-2's xBC columns of one packed row), its heads and their values dense
+/// within a token: such an operand needs no copy.
+static bool isTokenStridedScanOperand(SsmScanOp scan, OpOperand &input,
+                                      MemRefType type) {
+  if (input.get() != scan.getX() && input.get() != scan.getB() &&
+      input.get() != scan.getC())
+    return false;
+  SmallVector<int64_t> strides;
+  int64_t offset = 0;
+  if (type.getRank() != 4 || type.isDynamicDim(3) ||
+      failed(type.getStridesAndOffset(strides, offset)))
+    return false;
+  return strides[3] == 1 && strides[2] == type.getDimSize(3);
 }
 
 /// Builds a memref type with the same shape, element type, and memory space
@@ -239,11 +258,14 @@ void PromoteStridedHipOperandsPass::runOnOperation() {
     if (concat && splitStridedConcat(concat))
       continue;
     SmallVector<Value> temporaries;
+    auto scan = dyn_cast<SsmScanOp>(consumer);
     for (OpOperand *input : dpsOp.getDpsInputOperands()) {
       auto type = dyn_cast<MemRefType>(input->get().getType());
       if (!type || !isNonIdentityMemRef(type))
         continue;
       if (concat && isContiguousView(type))
+        continue;
+      if (scan && isTokenStridedScanOperand(scan, *input, type))
         continue;
       temporaries.push_back(materializeIdentityLayoutCopy(*input, consumer));
     }
