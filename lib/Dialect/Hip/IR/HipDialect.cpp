@@ -852,6 +852,11 @@ LogicalResult WinogradConvOp::verify() {
   StringRef postAct = getPostActivation();
   if (postAct != "none" && postAct != "relu" && postAct != "leaky_relu")
     return emitOpError("post_activation must be none, relu or leaky_relu");
+  // The kernel computes both activations as max(s, s * alpha), a LeakyRelu
+  // only for alpha <= 1.
+  if ((act == "leaky_relu" && !(getAlpha().convertToDouble() <= 1.0)) ||
+      (postAct == "leaky_relu" && !(getPostAlpha().convertToDouble() <= 1.0)))
+    return emitOpError("requires a LeakyRelu slope of at most 1");
   Value residual = getResidual();
   if (!residual) {
     if (postAct != "none" || getPostScale().convertToDouble() != 1.0)

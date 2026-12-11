@@ -869,6 +869,8 @@ def Hip_WinogradConvOp : Hip_DpsOp_AutoReify<
     - alpha: the LeakyRelu slope (unused otherwise)
     - post_scale: the factor of act(conv + bias) before the residual add
     - post_activation, post_alpha: the activation after the residual add
+    Both activations run as max(s, s * alpha), so a LeakyRelu slope must be at
+    most 1.
 
     Example:
     ```mlir

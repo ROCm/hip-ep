@@ -265,13 +265,18 @@ Operation *soleReader(Value value) {
 }
 
 // `user` as an activation of `value`: a LeakyRelu or a ReLU (max with 0).
+// The kernel computes it as max(s, s * alpha), which is a LeakyRelu only for
+// alpha <= 1: a steeper one stays its own op.
 bool matchActivation(Operation *user, Value value, StringRef &activation,
                      double &alpha) {
   if (!user)
     return false;
   if (auto leaky = dyn_cast<LeakyReluOp>(user)) {
+    const double slope = leaky.getAlpha().convertToDouble();
+    if (!(slope <= 1.0))
+      return false;
     activation = "leaky_relu";
-    alpha = leaky.getAlpha().convertToDouble();
+    alpha = slope;
     return true;
   }
   if (auto max = dyn_cast<MaxOp>(user)) {

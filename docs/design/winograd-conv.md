@@ -87,6 +87,10 @@ The fused epilogue gets the fp32 accumulator (the template's `PostInput` =
 float): it adds the bias converted to fp32, applies ReLU or LeakyRelu with the
 fp32 alpha (`max(s, s * alpha)`) and rounds to half once, as ONNX and the CPU
 EP do. A conv without bias or activation stores the rounded accumulator.
+`max(s, s * alpha)` is LeakyRelu only for alpha <= 1, so the pass leaves a
+steeper LeakyRelu (before or after a residual add) as its own op and the op
+verifier rejects it. With integer data every Winograd step is exact, so a test
+checks the output bit for bit against the exact result rounded once.
 
 ## Residual epilogue
 

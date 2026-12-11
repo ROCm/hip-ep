@@ -23,6 +23,8 @@
 // 11. scale_not_splat - a per-channel scale stops the chain
 // 12. sliced_group   - a conv read only through slices stays a hip.conv
 // 13. sliced_group_relu - also through a shared pointwise op
+// 14. steep_leaky    - a LeakyRelu slope above 1 is not max(s, s * alpha): it
+//                      stays its own op, before or after the add
 // The second RUN line turns the residual fusion off.
 // ============================================================================
 
@@ -319,4 +321,47 @@ func.func @sliced_group_relu(%ctx: !hip.context, %x: tensor<1x64x32x32xf16>)
   %a = hip.max(%ctx) ins(%c, %z : tensor<1x64x32x32xf16>, tensor<1xf16>) outs(%e : tensor<1x64x32x32xf16>) : tensor<1x64x32x32xf16>
   %y = tensor.extract_slice %a[0, 0, 0, 0] [1, 32, 32, 32] [1, 1, 1, 1] : tensor<1x64x32x32xf16> to tensor<1x32x32x32xf16>
   return %y : tensor<1x32x32x32xf16>
+}
+
+// -----
+
+// CHECK-LABEL: func.func @steep_leaky
+// CHECK: %[[C:.*]] = hip.winograd_conv
+// CHECK-NOT: activation
+// CHECK-SAME: : tensor<1x64x32x32xf16>
+// CHECK: hip.leaky_relu(%{{.*}}) ins(%[[C]] :
+// CHECK-SAME: alpha = 2.
+func.func @steep_leaky(%ctx: !hip.context, %x: tensor<1x64x32x32xf16>)
+    -> tensor<1x64x32x32xf16> {
+  %wc = hip.constant {value = dense<0.5> : tensor<64x64x3x3xf16>} : tensor<64x64x3x3xf16>
+  %bc = hip.constant {value = dense<1.0> : tensor<64xf16>} : tensor<64xf16>
+  %i0 = tensor.empty() : tensor<1x64x32x32xf16>
+  %c = hip.conv(%ctx) ins(%x, %wc, %bc : tensor<1x64x32x32xf16>, tensor<64x64x3x3xf16>, tensor<64xf16>) outs(%i0 : tensor<1x64x32x32xf16>)
+      {kernel_shape = [3, 3], strides = [1, 1], pads = [1, 1, 1, 1],
+       dilations = [1, 1], group = 1 : i64} : tensor<1x64x32x32xf16>
+  %ey = tensor.empty() : tensor<1x64x32x32xf16>
+  %y = hip.leaky_relu(%ctx) ins(%c : tensor<1x64x32x32xf16>) outs(%ey : tensor<1x64x32x32xf16>) {alpha = 2.0 : f64} : tensor<1x64x32x32xf16>
+  return %y : tensor<1x64x32x32xf16>
+}
+
+// -----
+
+// CHECK-LABEL: func.func @steep_post_leaky
+// CHECK-NOT: hip.add
+// CHECK: %[[C:.*]] = hip.winograd_conv({{.*}}) residual({{.*}}) outs({{.*}}) : tensor<1x64x32x32xf16>
+// CHECK: hip.leaky_relu(%{{.*}}) ins(%[[C]] :
+// CHECK-SAME: alpha = 2.
+func.func @steep_post_leaky(%ctx: !hip.context, %x: tensor<1x64x32x32xf16>, %r: tensor<1x64x32x32xf16>)
+    -> tensor<1x64x32x32xf16> {
+  %wc = hip.constant {value = dense<0.5> : tensor<64x64x3x3xf16>} : tensor<64x64x3x3xf16>
+  %bc = hip.constant {value = dense<1.0> : tensor<64xf16>} : tensor<64xf16>
+  %i0 = tensor.empty() : tensor<1x64x32x32xf16>
+  %c = hip.conv(%ctx) ins(%x, %wc, %bc : tensor<1x64x32x32xf16>, tensor<64x64x3x3xf16>, tensor<64xf16>) outs(%i0 : tensor<1x64x32x32xf16>)
+      {kernel_shape = [3, 3], strides = [1, 1], pads = [1, 1, 1, 1],
+       dilations = [1, 1], group = 1 : i64} : tensor<1x64x32x32xf16>
+  %ea = tensor.empty() : tensor<1x64x32x32xf16>
+  %a = hip.add(%ctx) ins(%c, %r : tensor<1x64x32x32xf16>, tensor<1x64x32x32xf16>) outs(%ea : tensor<1x64x32x32xf16>) -> tensor<1x64x32x32xf16>
+  %ey = tensor.empty() : tensor<1x64x32x32xf16>
+  %y = hip.leaky_relu(%ctx) ins(%a : tensor<1x64x32x32xf16>) outs(%ey : tensor<1x64x32x32xf16>) {alpha = 2.0 : f64} : tensor<1x64x32x32xf16>
+  return %y : tensor<1x64x32x32xf16>
 }

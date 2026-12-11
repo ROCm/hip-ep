@@ -826,3 +826,169 @@ class TestConvWinogradResidual:
         )
         assert attrs["_residual"] == 0
         compare_outputs(actual, expected, atol=2e-2, rtol=2e-2, cos_threshold=0.999)
+
+
+def _conv_exact(x, wts):
+    """3x3 stride-1 pad-1 conv in float64 (exact for small integers)."""
+    n, _, h, w = x.shape
+    xp = np.pad(x.astype(np.float64), ((0, 0), (0, 0), (1, 1), (1, 1)))
+    out = np.zeros((n, wts.shape[0], h, w))
+    for i in range(3):
+        for j in range(3):
+            out += np.einsum(
+                "nchw,kc->nkhw",
+                xp[:, :, i : i + h, j : j + w],
+                wts[:, :, i, j].astype(np.float64),
+            )
+    return out
+
+
+def _apply_tail(conv, bias, tail, r, round_each):
+    """conv + bias, then the tail's steps on float64; round_each rounds to
+    fp16 after the conv and every op (the unfused graph), else nothing is
+    rounded (the fused epilogue rounds this once)."""
+    f16 = (
+        (lambda v: v.astype(np.float16).astype(np.float64))
+        if round_each
+        else (lambda v: v)
+    )
+    s = f16(f16(conv) + bias[None, :, None, None])
+    for step in tail:
+        if step[0] == "leaky":
+            s = f16(np.where(s >= 0, s, s * step[1]))
+        elif step[0] == "relu":
+            s = f16(np.maximum(s, 0.0))
+        elif step[0] == "mul":
+            s = f16(s * step[1])
+        else:
+            s = f16(s + r)
+    return s
+
+
+def _make_tail_model(n, c, k, h, w, wts, bias, tail):
+    """Conv 3x3 + bias, then the tail (leaky / relu / mul / add of the input
+    r [n, k, h, w], r as the add's left operand for add_lhs)."""
+    inits = [numpy_helper.from_array(wts, "w"), numpy_helper.from_array(bias, "b")]
+    nodes = [
+        helper.make_node(
+            "Conv", ["x", "w", "b"], ["t0"], kernel_shape=[3, 3], pads=[1, 1, 1, 1]
+        )
+    ]
+    inputs = [helper.make_tensor_value_info("x", TensorProto.FLOAT16, [n, c, h, w])]
+    for i, step in enumerate(tail):
+        src, dst = f"t{i}", f"t{i + 1}"
+        if step[0] == "leaky":
+            nodes.append(helper.make_node("LeakyRelu", [src], [dst], alpha=step[1]))
+        elif step[0] == "relu":
+            nodes.append(helper.make_node("Relu", [src], [dst]))
+        elif step[0] == "mul":
+            inits.append(
+                numpy_helper.from_array(np.array([step[1]], np.float16), f"s{i}")
+            )
+            nodes.append(helper.make_node("Mul", [src, f"s{i}"], [dst]))
+        else:
+            ops = [src, "r"] if step[0] == "add" else ["r", src]
+            nodes.append(helper.make_node("Add", ops, [dst]))
+    if any(step[0].startswith("add") for step in tail):
+        inputs.append(
+            helper.make_tensor_value_info("r", TensorProto.FLOAT16, [n, k, h, w])
+        )
+    nodes.append(helper.make_node("Identity", [f"t{len(tail)}"], ["y"]))
+    return make_model_from_nodes(
+        nodes,
+        inputs,
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT16, [n, k, h, w])],
+        initializers=inits,
+    )
+
+
+class TestConvWinogradExactEpilogue:
+    """With integer data the conv is exact up to the fp32 accumulation (the
+    kernel's error stays below 1e-3 here), and the fp32 epilogue with dyadic
+    slopes and scales adds nothing, so each output must be the exact result
+    rounded to fp16 once: within [f16(v - eps), f16(v + eps)] of the exact v.
+    Rounding after each op (the unfused graph) is off by a whole fp16 step on
+    large values, and the case must tell the two apart."""
+
+    @pytest.mark.parametrize("config", _CLASS_INSTANCES)
+    @pytest.mark.parametrize(
+        "tail",
+        [
+            [("leaky", 0.25)],
+            [("add",), ("leaky", 0.5)],
+            [("relu",), ("add_lhs",)],
+            [("leaky", 0.5), ("mul", 0.5), ("add",), ("relu",)],
+        ],
+        ids=["leaky", "add_leaky", "relu_add_lhs", "all"],
+    )
+    @pytest.mark.parametrize("c", [32, 24])
+    def test_rounds_once(self, model_runner, monkeypatch, tmp_path, config, tail, c):
+        n, k, h, w = 1, 32, 20, 22
+        rng = np.random.default_rng(79)
+        x = rng.integers(0, 17, [n, c, h, w]).astype(np.float16)
+        wts = rng.integers(-16, 17, [k, c, 3, 3]).astype(np.float16)
+        bias = rng.integers(-50, 51, [k]).astype(np.float16)
+        r = rng.integers(-4096, 4097, [n, k, h, w]).astype(np.float16)
+        residual = any(step[0].startswith("add") for step in tail)
+        monkeypatch.setenv("HIPDNN_EP_WINOGRAD_CONFIG", config)
+        attrs = {}
+        actual, _, _ = _run_expecting_one_winograd(
+            model_runner,
+            monkeypatch,
+            tmp_path,
+            _make_tail_model(n, c, k, h, w, wts, bias, tail),
+            [x, r] if residual else [x],
+            attrs,
+        )
+        assert attrs["_residual"] == int(residual)
+        conv = _conv_exact(x, wts)
+        b = bias.astype(np.float64)
+        exact = _apply_tail(conv, b, tail, r.astype(np.float64), round_each=False)
+        each = _apply_tail(conv, b, tail, r.astype(np.float64), round_each=True)
+        eps = 1e-3 + 1e-6 * np.abs(conv)
+        lo = (exact - eps).astype(np.float16).astype(np.float64)
+        hi = (exact + eps).astype(np.float16).astype(np.float64)
+
+        def outside(v):
+            return np.argwhere((v < lo) | (v > hi))
+
+        assert len(outside(each)), "the case does not tell one rounding from many"
+        got = np.asarray(actual[0]).astype(np.float64)
+        idx = outside(got)
+        detail = [
+            (tuple(int(j) for j in i), got[tuple(i)], exact[tuple(i)]) for i in idx[:6]
+        ]
+        assert len(idx) == 0, (
+            f"{len(idx)} of {got.size} outputs are not the exact result rounded "
+            f"once: (index, got, exact) {detail}"
+        )
+
+    @pytest.mark.parametrize(
+        "tail,fused_residual",
+        [([("leaky", 2.0)], 0), ([("add",), ("leaky", 2.0)], 1)],
+        ids=["conv_act", "post_act"],
+    )
+    def test_steep_leaky_stays_separate(
+        self, model_runner, monkeypatch, tmp_path, tail, fused_residual
+    ):
+        """max(s, s * alpha) is LeakyRelu only for alpha <= 1: a steeper one
+        stays its own op (the residual add still fuses)."""
+        n, c, k, h, w = 1, 32, 32, 16, 18
+        rng = np.random.default_rng(83)
+        x = rng.uniform(-1.0, 1.0, [n, c, h, w]).astype(np.float16)
+        wts = rng.uniform(-0.06, 0.06, [k, c, 3, 3]).astype(np.float16)
+        bias = rng.uniform(-0.5, 0.5, [k]).astype(np.float16)
+        r = rng.uniform(-1.0, 1.0, [n, k, h, w]).astype(np.float16)
+        attrs = {}
+        actual, expected, _ = _run_expecting_one_winograd(
+            model_runner,
+            monkeypatch,
+            tmp_path,
+            _make_tail_model(n, c, k, h, w, wts, bias, tail),
+            [x, r] if fused_residual else [x],
+            attrs,
+        )
+        assert attrs["_residual"] == fused_residual
+        assert "leaky_relu" not in attrs.get("activation", "")
+        assert "leaky_relu" not in attrs.get("post_activation", "")
+        compare_outputs(actual, expected, atol=2e-2, rtol=2e-2, cos_threshold=0.999)

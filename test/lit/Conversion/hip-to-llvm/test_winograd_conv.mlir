@@ -212,3 +212,20 @@ module {
     return
   }
 }
+
+// -----
+
+// max(s, s * alpha) is a LeakyRelu only for alpha <= 1.
+module {
+  func.func @winograd_steep_leaky(%ctx: !hip.context,
+                                  %x: memref<1x32x8x8xf16, 1>,
+                                  %w: memref<16x32x3x3xf16, 1>,
+                                  %y: memref<1x16x8x8xf16, 1>) {
+    // expected-error @+1 {{requires a LeakyRelu slope of at most 1}}
+    hip.winograd_conv(%ctx) ins(%x, %w : memref<1x32x8x8xf16, 1>,
+                                memref<16x32x3x3xf16, 1>)
+        outs(%y : memref<1x16x8x8xf16, 1>)
+        {activation = "leaky_relu", alpha = 2.0 : f64}
+    return
+  }
+}
