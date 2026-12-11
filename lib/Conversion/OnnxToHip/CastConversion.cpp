@@ -57,6 +57,11 @@ CastToHip::matchAndRewrite(mlir::Operation *op,
   else if (targetType.isInteger(1))
     onnxDataType = 9;
 
+  // The importer stores BOOL as ui8 and marks a cast to it with `to = i1`.
+  if (auto to = op->getAttrOfType<mlir::TypeAttr>("to");
+      to && to.getValue().isInteger(1))
+    onnxDataType = 9;
+
   // Validate that we have a supported type
   if (onnxDataType == 0)
     return rewriter.notifyMatchFailure(op, "unsupported cast target type");

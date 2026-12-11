@@ -31,6 +31,12 @@ static int hipdnn_to_hip_dtype(int64_t hipdnn_type) {
     return HIP_DTYPE_INT8;
   case HIPDNN_EP_DATATYPE_INT16:
     return HIP_DTYPE_INT16;
+  case HIPDNN_EP_DATATYPE_UINT16:
+    return HIP_DTYPE_UINT16;
+  case HIPDNN_EP_DATATYPE_DOUBLE:
+    return HIP_DTYPE_FLOAT64;
+  case HIPDNN_EP_DATATYPE_BOOL:
+    return HIP_DTYPE_BOOL;
   default:
     return -1;
   }
@@ -105,6 +111,9 @@ int wrap_cast(RuntimeState *state, void *input, void *output,
 
   int src_hip_dtype = hipdnn_to_hip_dtype(src_data_type);
   int dst_hip_dtype = hipdnn_to_hip_dtype(dst_data_type);
+  if (src_data_type == HIPDNN_EP_DATATYPE_BOOL &&
+      dst_data_type != HIPDNN_EP_DATATYPE_BOOL)
+    src_hip_dtype = HIP_DTYPE_UINT8;
 
   if (src_hip_dtype < 0 || dst_hip_dtype < 0) {
     fprintf(

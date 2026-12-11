@@ -35,6 +35,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <limits>
 #include <string>
 #include <utility>
 #include <vector>
@@ -721,6 +722,59 @@ bool run_unsupported_case(int src, int dst, hipStream_t stream) {
   return pass;
 }
 
+bool run_f64_to_bool_case(hipStream_t stream) {
+  const std::string name = "f64_to_bool_nonzero_precision";
+  ResultRow result(name);
+  const double input[] = {0.0,
+                          -0.0,
+                          std::numeric_limits<double>::denorm_min(),
+                          -std::numeric_limits<double>::denorm_min(),
+                          std::numeric_limits<double>::infinity(),
+                          std::numeric_limits<double>::quiet_NaN()};
+  constexpr uint8_t expected[] = {0, 0, 1, 1, 1, 1};
+  DeviceBytes d_in(sizeof(input));
+  DeviceBytes d_out(sizeof(expected));
+  HIP_CHECK(hipMemcpy(d_in.get(), input, sizeof(input), hipMemcpyHostToDevice));
+  const int status = hip_cast(reinterpret_cast<void *>(stream), d_in.get(),
+                              d_out.get(), 6, kF64, HIP_DTYPE_BOOL);
+  if (status != 0) {
+    std::cout << "FAIL " << name << " hip_cast returned " << status << '\n';
+    result.finish(false);
+    return false;
+  }
+  HIP_CHECK(hipStreamSynchronize(stream));
+  const std::vector<uint8_t> output = download(d_out.get(), sizeof(expected));
+  const bool pass = std::equal(output.begin(), output.end(), expected);
+  std::cout << (pass ? "PASS " : "FAIL ") << name << '\n';
+  result.finish(pass);
+  return pass;
+}
+
+// uint16 reaches cast-to-bool through its own branch, not the shared dtype
+// dispatch, so it needs its own case.
+bool run_u16_to_bool_case(hipStream_t stream) {
+  const std::string name = "u16_to_bool_nonzero";
+  ResultRow result(name);
+  const uint16_t input[] = {0, 1, 255, 256, 32768, 65535};
+  constexpr uint8_t expected[] = {0, 1, 1, 1, 1, 1};
+  DeviceBytes d_in(sizeof(input));
+  DeviceBytes d_out(sizeof(expected));
+  HIP_CHECK(hipMemcpy(d_in.get(), input, sizeof(input), hipMemcpyHostToDevice));
+  const int status = hip_cast(reinterpret_cast<void *>(stream), d_in.get(),
+                              d_out.get(), 6, kU16, HIP_DTYPE_BOOL);
+  if (status != 0) {
+    std::cout << "FAIL " << name << " hip_cast returned " << status << '\n';
+    result.finish(false);
+    return false;
+  }
+  HIP_CHECK(hipStreamSynchronize(stream));
+  const std::vector<uint8_t> output = download(d_out.get(), sizeof(expected));
+  const bool pass = std::equal(output.begin(), output.end(), expected);
+  std::cout << (pass ? "PASS " : "FAIL ") << name << '\n';
+  result.finish(pass);
+  return pass;
+}
+
 struct Size {
   int64_t n;
   int min_coverage;
@@ -789,7 +843,8 @@ int main(int argc, char** argv) {
 
   hipStream_t stream = nullptr;
   HIP_CHECK(hipStreamCreate(&stream));
-  bool all_pass = true;
+  bool all_pass = run_f64_to_bool_case(stream);
+  all_pass = run_u16_to_bool_case(stream) && all_pass;
   for (size_t p = 0; p < pairs.size(); ++p) {
     for (const Size& size : kSizes) {
       if (size.min_coverage > coverage) {
