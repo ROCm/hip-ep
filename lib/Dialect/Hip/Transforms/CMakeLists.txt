@@ -75,6 +75,7 @@ add_library(HipDialectTransforms STATIC
   ResolveExternConstants.cpp
   ResolveMemRefDims.cpp
   ResolveTensorDims.cpp
+  RecognizePermutation.cpp
   SinkQuantize.cpp
   SplitDuplicateDpsInits.cpp
   UseOutputAllocator.cpp
