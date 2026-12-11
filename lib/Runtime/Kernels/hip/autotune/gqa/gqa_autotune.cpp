@@ -224,7 +224,7 @@ bool validDecodeConfig(const GqaDecodeRequest &request,
 }
 
 // ---------------------------------------------------------------------------
-// Heuristic last resort (used only when no table loaded at all)
+// Heuristic last resort (no table loaded, or a head_dim the table lacks)
 // ---------------------------------------------------------------------------
 
 // Blocks the part can have in flight per CU, fitted over 4722 measured decode
@@ -284,10 +284,18 @@ int d96DecodeSplits(const GqaDecodeRequest &request, int cus) {
   return std::max(1, std::min(splits, usefulSplits(request)));
 }
 
+// head_dim 320 has its own kernel, whose block covers all heads of a KV group,
+// so occupancySplits (one block per head) picks too few splits for it.
 GqaDecodeConfig decodeHeuristic(const GqaDecodeRequest &request, int cus) {
   const int cap = std::max(1, std::min(request.max_splits, 64));
-  const int splits = request.head_dim == 96 ? d96DecodeSplits(request, cus)
-                                            : occupancySplits(request, cus);
+  int splits;
+  if (request.head_dim == 320)
+    splits = gqa_wide_decode_default_splits(request.batch, request.kv_num_heads,
+                                            decodeEffectiveLen(request), cap);
+  else if (request.head_dim == 96)
+    splits = d96DecodeSplits(request, cus);
+  else
+    splits = occupancySplits(request, cus);
   return {/*use_wmma=*/false,
           /*splits=*/std::max(1, std::min(cap, splits)),
           /*bkv=*/16};

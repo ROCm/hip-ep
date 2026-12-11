@@ -28,9 +28,9 @@ if(ENABLE_ROCMLIRTRITON)
   # ever compile position 0 of the tuning space. It resolves HIP at call time
   # (see the file header), so it adds no import-table dependency.
   target_sources(LibHipCompiler PRIVATE
-    AdaptiveBenchmark.cpp
-    RocMlirKernelCompiler.cpp
-    RocMlirAutotune.cpp
+    RocMlir/AdaptiveBenchmark.cpp
+    RocMlir/RocMlirKernelCompiler.cpp
+    RocMlir/RocMlirAutotune.cpp
     ${CMAKE_SOURCE_DIR}/tools/problem-cache/nearest_conv_tune.cpp
   )
   target_include_directories(LibHipCompiler PRIVATE
@@ -150,9 +150,9 @@ if(ENABLE_ROCMLIRTRITON)
       set(HIPDNN_EP_ROCMLIR_AUTOTUNE_AVAILABLE ON CACHE INTERNAL
           "RocMlirAutotune.cpp compiled its real implementation, not its stub")
       # Embed every checked-in tools/problem-cache/lut/<arch>.fb. A tuning type
-      # skips these. An external --problem-cache is loaded separately and still
-      # takes priority over the search. An empty lut directory still builds:
-      # the registry count is 0.
+      # skips these. An external problem cache (--enable-problem-cache-rw) is
+      # loaded separately and still takes priority over the search. An empty
+      # lut directory still builds: the registry count is 0.
       file(GLOB _rocmlir_problem_cache_fbs CONFIGURE_DEPENDS
         "${CMAKE_SOURCE_DIR}/tools/problem-cache/lut/*.fb")
       list(SORT _rocmlir_problem_cache_fbs)
@@ -221,9 +221,6 @@ endif()
 target_link_libraries(LibHipCompiler PUBLIC
   HipConversion
   HipDialectIR
-  HipsrDialectIR
-  HipsrDialectTransforms
-  HipsrDialectPipelines
   HipDialectTransforms
   HipTargetLLVM
   MLIRIR
@@ -304,18 +301,6 @@ if(TARGET hipdnn-ep-tls)
         "HIPDNN_EP_TLS_LIB_DIR=\"$<TARGET_LINKER_FILE_DIR:hipdnn-ep-tls>\""
         "HIPDNN_EP_TLS_LIB_NAME=\"$<TARGET_LINKER_FILE_BASE_NAME:hipdnn-ep-tls>\""
     )
-endif()
-
-# OnnxToHipDNN provides the OutlineOnnxToHipDNN / CompileHipDNNGraphs passes,
-# which CompilerDriver uses when a hipDNN handle is set. Gated on the runtime
-# target so a hipDNN-less build (no TheRock SDK) still configures.
-# The native path also links hipdnn_graph_runtime into the model DLL; pass its
-# import-library path via a generator expression.
-if(TARGET hipdnn_graph_runtime)
-    target_compile_definitions(LibHipCompiler PRIVATE
-        "HIPDNN_GRAPH_RUNTIME_LIB_PATH=\"$<TARGET_LINKER_FILE:hipdnn_graph_runtime>\""
-    )
-    target_link_libraries(LibHipCompiler PUBLIC OnnxToHipDNN)
 endif()
 
 # Final binaries take the Triton objects and the non-object closure. Static

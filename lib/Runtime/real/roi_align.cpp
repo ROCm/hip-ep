@@ -57,12 +57,13 @@ wrap_roi_align(RuntimeState *state, void *input, void *rois,
   if (num_rois <= 0 || c <= 0 || out_h <= 0 || out_w <= 0)
     return 0;
   if (!state || !input || !rois || !batch_indices || !output) {
-    fprintf(stderr, "[REAL] wrap_roi_align: null argument\n");
+    fprintf(stderr, "error: [REAL] wrap_roi_align: null argument\n");
     return -1;
   }
   int hip_dtype = hipdnn_ep_to_hip_dtype_roi_align(data_type);
   if (hip_dtype < 0) {
-    fprintf(stderr, "[REAL] wrap_roi_align: unsupported data_type %lld\n",
+    fprintf(stderr,
+            "error: [REAL] wrap_roi_align: unsupported data_type %lld\n",
             (long long)data_type);
     return -1;
   }
@@ -81,7 +82,8 @@ wrap_roi_align(RuntimeState *state, void *input, void *rois,
       out_h, out_w, static_cast<int>(sampling_ratio), spatial_scale,
       static_cast<int>(half_pixel), static_cast<int>(mode), hip_dtype);
   if (rc != 0) {
-    fprintf(stderr, "[REAL] wrap_roi_align: kernel launch failed (%d)\n", rc);
+    fprintf(stderr, "error: [REAL] wrap_roi_align: kernel launch failed (%d)\n",
+            rc);
     return -1;
   }
   return 0;

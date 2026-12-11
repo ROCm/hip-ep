@@ -68,25 +68,27 @@ int wrap_qgemm(RuntimeState *state, const void *A, const void *B, const void *C,
       state);
 
   if (!state || !A || !B || !Y) {
-    fprintf(stderr, "[REAL] wrap_qgemm: null tensor argument\n");
+    fprintf(stderr, "error: [REAL] wrap_qgemm: null tensor argument\n");
     return -1;
   }
   if (M <= 0 || N <= 0 || K <= 0) {
-    fprintf(stderr, "[REAL] wrap_qgemm: invalid dims M=%lld N=%lld K=%lld\n",
+    fprintf(stderr,
+            "error: [REAL] wrap_qgemm: invalid dims M=%lld N=%lld K=%lld\n",
             (long long)M, (long long)N, (long long)K);
     return -1;
   }
   // The kernel indexes a scale and a zero point by the same n, so neither has
   // a meaningful stand-in; the IR verifier rejects the half-given form too.
   if (static_cast<bool>(B_scales) != static_cast<bool>(B_zero_points)) {
-    fprintf(stderr, "[REAL] wrap_qgemm: B_scales and B_zero_points must be "
-                    "given together\n");
+    fprintf(stderr,
+            "error: [REAL] wrap_qgemm: B_scales and B_zero_points must be "
+            "given together\n");
     return -1;
   }
   // 4 means two values per byte; 8 means full width. Anything else would hand
   // the kernel a stride nothing agreed on.
   if (b_bits != 4 && b_bits != 8) {
-    fprintf(stderr, "[REAL] wrap_qgemm: unsupported b_bits %lld\n",
+    fprintf(stderr, "error: [REAL] wrap_qgemm: unsupported b_bits %lld\n",
             (long long)b_bits);
     return -1;
   }
@@ -100,7 +102,8 @@ int wrap_qgemm(RuntimeState *state, const void *A, const void *B, const void *C,
       b_dtype == HIP_DTYPE_INT8 || b_dtype == HIP_DTYPE_UINT8;
   if (!is_8_or_16_bit(a_dtype) || !is_8_or_16_bit(y_dtype) || !b_is_8bit) {
     fprintf(stderr,
-            "[REAL] wrap_qgemm: unsupported data types A=%s(%lld) B=%s(%lld) "
+            "error: [REAL] wrap_qgemm: unsupported data types A=%s(%lld) "
+            "B=%s(%lld) "
             "Y=%s(%lld); A and Y must be 8- or 16-bit quantized and B must "
             "have 8-bit storage\n",
             hipdnn_ep_datatype_name(a_data_type), (long long)a_data_type,
@@ -118,14 +121,15 @@ int wrap_qgemm(RuntimeState *state, const void *A, const void *B, const void *C,
     // int32 is accepted only here: an ONNX quantizer emits a Gemm bias at
     // C_scale = A_scale * B_scale, which needs the wider type.
     if (!is_8_or_16_bit(c_dtype) && c_dtype != HIP_DTYPE_INT32) {
-      fprintf(stderr,
-              "[REAL] wrap_qgemm: unsupported C type %s(%lld); expected 8-, "
-              "16- or 32-bit quantized\n",
-              hipdnn_ep_datatype_name(c_data_type), (long long)c_data_type);
+      fprintf(
+          stderr,
+          "error: [REAL] wrap_qgemm: unsupported C type %s(%lld); expected 8-, "
+          "16- or 32-bit quantized\n",
+          hipdnn_ep_datatype_name(c_data_type), (long long)c_data_type);
       return -1;
     }
     if (c_dim0 <= 0 || c_dim1 <= 0) {
-      fprintf(stderr, "[REAL] wrap_qgemm: invalid C extents %lldx%lld\n",
+      fprintf(stderr, "error: [REAL] wrap_qgemm: invalid C extents %lldx%lld\n",
               (long long)c_dim0, (long long)c_dim1);
       return -1;
     }
@@ -163,7 +167,8 @@ int wrap_qgemm(RuntimeState *state, const void *A, const void *B, const void *C,
                      M_c, A_zero_point, B_zero_point, C_zero_point,
                      Y_zero_point, workspace, workspace_bytes);
   if (rc != 0) {
-    fprintf(stderr, "[REAL] wrap_qgemm: kernel launch failed (%d)\n", rc);
+    fprintf(stderr, "error: [REAL] wrap_qgemm: kernel launch failed (%d)\n",
+            rc);
     return -1;
   }
 
