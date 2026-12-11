@@ -28,6 +28,12 @@
 // Within the first two the op is left unnamed, so extending the mechanism to
 // another layout op is one entry in CanRequantizeLayoutOp's name list rather
 // than another copy of a pattern.
+//
+// A pad is taken the same way. It copies its input elements, and in constant
+// mode it fills the other elements with one value, whose code the rewrite
+// computes from the quantize's parameters and passes as the fill:
+//
+//   Q(PAD(DQ(x), fill)) == PAD(x, Q(fill))
 //===----------------------------------------------------------------------===//
 
 // ===== hip DPS layout op =====
