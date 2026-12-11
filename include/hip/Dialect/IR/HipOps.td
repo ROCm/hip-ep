@@ -2334,6 +2334,8 @@ def Hip_RopeOp : Hip_DpsOp_WithInfer<"rope"> {
     `outs` `(` $output `:` type($output) `)`
     attr-dict (`:` type($result_tensors)^)?
   }];
+
+  let hasCanonicalizer = 1;
 }
 
 def Hip_MRotaryEmbeddingOp : Hip_DpsOp_AutoReifyInfer<"mrotary_embedding"> {
@@ -2496,6 +2498,7 @@ def Hip_AddOp : Hip_DpsOp_Broadcast<"add", /*operandGetters=*/["Lhs", "Rhs"],
   // result_tensors inherited from Hip_DpsOp
   let hasCustomAssemblyFormat = 1;
   let hasVerifier = 1;
+  let hasCanonicalizer = 1;
 }
 
 def Hip_MinOp : Hip_DpsOp_Broadcast<"min", /*operandGetters=*/["Lhs", "Rhs"],
@@ -2591,10 +2594,13 @@ def Hip_MaxOp : Hip_DpsOp_Broadcast<"max",
 
 def Hip_MiopenSoftmaxOp : Hip_DpsOp_AutoReifyInfer<"miopen.softmax"> {
   let summary = "Softmax via miopenSoftmaxForward_V2 (row-wise, last dim)";
+  // `log_output` makes it a log softmax, x - max - log(sum(exp(x - max))),
+  // computed by the same kernels without forming the probabilities.
   let arguments = (ins
     Hip_ContextType:$ctx,
     Hip_TensorOrMemRef:$input,
-    Hip_TensorOrMemRef:$output
+    Hip_TensorOrMemRef:$output,
+    DefaultValuedAttr<BoolAttr, "false">:$log_output
   );
   // result_tensors inherited from Hip_DpsOp
   let hasCustomAssemblyFormat = 1;

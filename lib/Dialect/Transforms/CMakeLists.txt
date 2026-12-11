@@ -61,6 +61,7 @@ add_library(HipDialectTransforms STATIC
   LoopBodyToOutParams.cpp
   LowerAllocs.cpp
   MergeSiblingMatmuls.cpp
+  HoistPointwiseOverUpsample.cpp
   HoistPointwiseOverViews.cpp
   WinogradConv.cpp
   WinogradGuardInputs.cpp
@@ -72,12 +73,14 @@ add_library(HipDialectTransforms STATIC
   QLinearPlan.cpp
   QuantizedEpilogue.cpp
   RebiasUnsignedQuantize.cpp
+  RecognizeNearestUpsample.cpp
   RelaxMultiDynExpandShape.cpp
   RocMlirPreFusion.cpp
   RocMlirPrepareQuant.cpp
   ResolveExternConstants.cpp
   ResolveMemRefDims.cpp
   ResolveTensorDims.cpp
+  RecognizePermutation.cpp
   SinkQuantize.cpp
   SplitDuplicateDpsInits.cpp
   UseOutputAllocator.cpp

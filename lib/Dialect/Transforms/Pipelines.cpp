@@ -478,12 +478,23 @@ void mlir::hip::buildOnnxToHipPipelineHead(OpPassManager &pm,
   } else {
     pm.addPass(createConvertOnnxToHipPass());
   }
+  // Turn a nearest upsample written as reshapes, broadcasts and transposes
+  // into one hip.resize, before either flow fuses around its parts.
+  pm.addNestedPass<func::FuncOp>(createRecognizeNearestUpsamplePass());
 
   // Fold constant-parameter BatchNorm into the producing convolutions while
   // the conv -> add -> batch_norm chain is still as converted: this head is
   // shared with the rocMLIR flow, so it runs before any conv rewrite or kernel
   // outlining there.
   pm.addNestedPass<func::FuncOp>(createFoldBatchNormPass());
+  // Run a pointwise op on the input of a nearest upsample instead of on its
+  // larger result, before either flow fuses around the upsample. Broadcasts
+  // stay in front of their readers here: a rocMLIR kernel reads one as a
+  // view. The default flow takes them behind this head.
+  HoistPointwiseOverUpsamplePassOptions hoistOptions;
+  hoistOptions.hoistOverBroadcasts = false;
+  pm.addNestedPass<func::FuncOp>(
+      createHoistPointwiseOverUpsamplePass(hoistOptions));
   // Fold primitive LayerNorm chains here too: in the tail, the rocMLIR flow
   // has already outlined their elementwise ops into kernels.
   pm.addNestedPass<func::FuncOp>(createFoldLayerNormPass());
@@ -499,12 +510,20 @@ void mlir::hip::buildOnnxToHipPipelineHead(OpPassManager &pm,
   // hip.constant carriers.
   addPluginPassesForSlot(pm,
                          ::hip::compiler::PipelineSlot::AfterConvertOnnxToHip);
+
+  // Replace slices, reshapes, transposes and concatenations of one tensor
+  // that only permute its elements by one transpose, before either flow plans
+  // kernels around them.
+  pm.addNestedPass<func::FuncOp>(createRecognizePermutationPass());
 }
 
 void mlir::hip::buildOnnxToHipPipeline(OpPassManager &pm,
                                        const OnnxToHipPipelineOptions &options,
                                        morphizen::FileSystem *fs) {
   buildOnnxToHipPipelineHead(pm);
+  // Without rocMLIR kernels a broadcast is a copy, so a pointwise op runs in
+  // front of it.
+  pm.addNestedPass<func::FuncOp>(createHoistPointwiseOverUpsamplePass());
   buildOnnxToHipPipelineTail(pm, options, fs);
 }
 
@@ -514,6 +533,7 @@ void mlir::hip::buildOnnxToHipPipeline(OpPassManager &pm,
                                        hipdnnHandle_t handle,
                                        CompiledGraphMap output_graphs) {
   buildOnnxToHipPipelineHead(pm, handle, std::move(output_graphs));
+  pm.addNestedPass<func::FuncOp>(createHoistPointwiseOverUpsamplePass());
   buildOnnxToHipPipelineTail(pm, options, fs);
 }
 
