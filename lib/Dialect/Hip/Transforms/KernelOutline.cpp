@@ -77,7 +77,8 @@ bool isFusablePrologue(Operation *op) {
 // Past the anchor, rocMLIR has to invert the view to map each output element
 // back to the GEMM tile that computes it. A transpose or reshape inverts; a
 // broadcast does not ("cannot regularize"). A slice would compute output that
-// the kernel then drops, so it stays outside too.
+// the kernel then drops, so it stays outside too, unless the kernel computes
+// that output anyway and the slice is its only reader (planEpilogue's crop).
 //
 // A value on the chain that something outside also reads is written out as
 // one more kernel result instead of ending the chain: it is stored either way,
