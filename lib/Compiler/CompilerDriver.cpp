@@ -9,8 +9,6 @@
 #include "hip/Dialect/Hip/IR/HipDialect.h"
 #include "hip/Dialect/Hip/Transforms/Passes.h"
 #include "hip/Dialect/Hip/Transforms/Pipelines.h"
-#include "hip/Dialect/Hipsr/IR/HipsrDialect.h"
-#include "hip/Dialect/Hipsr/Pipelines/Pipelines.h"
 #include "hip/InitAllPasses.h"
 #include "hip/Support/DiskFileSystem.h"
 
@@ -66,10 +64,6 @@ bool fileExists(const std::string &path) {
   llvm::sys::fs::file_status status;
   std::error_code EC = llvm::sys::fs::status(path, status);
   return !EC && llvm::sys::fs::exists(status);
-}
-
-bool hipsrPipelineRequested() {
-  return !hip_get_env("HIPDNN_EP_HIPSR").empty();
 }
 
 // Offload eligible subgraphs to rocMLIR instead of the hipBLASLt/hipDNN
@@ -200,11 +194,6 @@ void dumpModuleText(mlir::ModuleOp module, llvm::StringRef label,
                << "\n";
 }
 #endif
-
-OnnxDialectKind onnxDialectKind() {
-  return hipsrPipelineRequested() ? OnnxDialectKind::Modeled
-                                  : OnnxDialectKind::Stub;
-}
 } // namespace
 
 RocMlirSettings
@@ -224,10 +213,9 @@ resolveRocMlirSettings(const std::optional<std::string> &rocmlirOption,
 std::string rocMlirArtifactTargetFor(const RocMlirSettings &settings,
                                      int64_t (*numCU)()) {
 #ifdef ENABLE_ROCMLIRTRITON
-  // Mirror the dispatch order in compileImpl: HIPDNN_EP_PIPELINE and
-  // HIPDNN_EP_HIPSR take precedence, so the rocMLIR arm (and its HSACO) is
-  // not reached under either.
-  if (hip_get_env("HIPDNN_EP_PIPELINE").empty() && !hipsrPipelineRequested() &&
+  // Mirror the dispatch order in compileImpl: HIPDNN_EP_PIPELINE takes
+  // precedence, so the rocMLIR arm (and its HSACO) is not reached under it.
+  if (hip_get_env("HIPDNN_EP_PIPELINE").empty() &&
       rocMlirPipelineRequested(settings)) {
     std::string target = mlir::hip::resolveRocMlirArch();
     // Which perfConfig each kernel was tuned to is baked into the embedded
@@ -283,7 +271,7 @@ bool CompilerDriver::compile(llvm::StringRef input_mlir,
   hip::compiler::dispatchPluginRegistrationsOnce();
 
   mlir::MLIRContext context;
-  hip::compiler::loadAllDialects(context, onnxDialectKind());
+  hip::compiler::loadAllDialects(context);
   mlir::registerLLVMDialectTranslation(context);
 
   COMPILER_DEBUG_LOG("[CompilerDriver::compile] Input size: "
@@ -325,7 +313,7 @@ bool CompilerDriver::compileFromModule(
 bool CompilerDriver::validate(llvm::StringRef input_mlir,
                               std::string &error_message) {
   mlir::MLIRContext context;
-  hip::compiler::loadAllDialects(context, onnxDialectKind());
+  hip::compiler::loadAllDialects(context);
 
   auto memBuffer = llvm::MemoryBuffer::getMemBuffer(input_mlir, "", false);
   llvm::SourceMgr sourceMgr;
@@ -485,7 +473,6 @@ bool CompilerDriver::runMLIRPasses(
   // EP DLL where std::getenv cannot see host-process env vars.
   std::string customPipeline = hip_get_env("HIPDNN_EP_PIPELINE");
   const bool overridePipeline = !customPipeline.empty();
-  std::unique_ptr<mlir::hip::DiskFileSystem> fallbackFileSystem;
 
   if (overridePipeline) {
     std::string parseErr;
@@ -535,27 +522,6 @@ bool CompilerDriver::runMLIRPasses(
              "injections do NOT run. Name the plugin pass directly in the "
              "HIPDNN_EP_PIPELINE string to run it under the override.\n";
     }
-  } else if (hipsrPipelineRequested()) {
-    // hip-compiler does not call setFileSystem. Fall back to cwd so the
-    // constants file is still written.
-    morphizen::FileSystem *fs = fileSystem_;
-    if (!fs) {
-      fallbackFileSystem = std::make_unique<mlir::hip::DiskFileSystem>(".");
-      fs = fallbackFileSystem.get();
-    }
-    module.getContext()
-        ->getOrLoadDialect<mlir::hipsr::HipsrDialect>()
-        ->setFileSystem(fs);
-
-    mlir::hipsr::HipsrPipelineOptions hipsrOpts;
-    // Leave the builder's default in place when the caller named no file; an
-    // empty name would reach the FileSystem as one.
-    if (!options.constants_file.empty()) {
-      hipsrOpts.constantsFile = options.constants_file;
-    }
-    mlir::hipsr::buildHipsrPipeline(pm, hipsrOpts);
-
-    COMPILER_DEBUG_LOG("[CompilerDriver] HIPDNN_EP_HIPSR set\n");
   } else if (rocMlirPipelineRequested(rocMlir)) {
 #ifdef ENABLE_ROCMLIRTRITON
     // rocMLIR sits between the ONNX->HIP head and its tail: the rocMLIR fusion
@@ -574,21 +540,8 @@ bool CompilerDriver::runMLIRPasses(
 
     {
       mlir::PassManager headPm(module.getContext());
-      // Same handle plumbing as the default arm below. rocMLIR only claims
-      // the subgraphs the rocMLIR fusion anchors on; everything else still
-      // wants the hipDNN graph passes, and CompilerAPI needs the compiled
-      // graphs to register. Dropping them here would silently move the rest of
-      // the model off hipDNN the moment HIPDNN_EP_ROCMLIR was set.
-      if (hipdnnHandle_) {
-        compiledGraphs_ =
-            std::make_shared<llvm::StringMap<mlir::hip::OwnedGraph>>();
-        mlir::hip::buildOnnxToHipPipelineHead(
-            headPm, static_cast<hipdnnHandle_t>(hipdnnHandle_), compiledGraphs_,
-            /*convIntegerQuantConv=*/true);
-      } else {
-        mlir::hip::buildOnnxToHipPipelineHead(headPm, /*handle=*/nullptr, {},
-                                              /*convIntegerQuantConv=*/true);
-      }
+      mlir::hip::buildOnnxToHipPipelineHead(headPm,
+                                            /*convIntegerQuantConv=*/true);
       // rocMLIR has no transposed-convolution anchor, so split
       // conv_transpose into plain convolutions before anything tries to
       // outline a kernel around it.
@@ -803,15 +756,7 @@ bool CompilerDriver::runMLIRPasses(
         mlir::hip::kDefaultExternalizeMinNumElements;
     onnxToHipOpts.skipConstantData = options.skip_constant_data;
 
-    if (hipdnnHandle_) {
-      compiledGraphs_ =
-          std::make_shared<llvm::StringMap<mlir::hip::OwnedGraph>>();
-      mlir::hip::buildOnnxToHipPipeline(
-          pm, onnxToHipOpts, fileSystem_,
-          static_cast<hipdnnHandle_t>(hipdnnHandle_), compiledGraphs_);
-    } else {
-      mlir::hip::buildOnnxToHipPipeline(pm, onnxToHipOpts, fileSystem_);
-    }
+    mlir::hip::buildOnnxToHipPipeline(pm, onnxToHipOpts, fileSystem_);
 
     mlir::hip::HipToLLVMPipelineOptions hipToLlvmOpts;
     hipToLlvmOpts.constantsFile = options.constants_file;
@@ -1097,26 +1042,6 @@ void CompilerDriver::discoverInTreeLibraries(
     COMPILER_DEBUG_LOG("  Custom kernels (per-arch shared): custom_kernels_"
                        << ck_arch << " from "
                        << (ck_dir.empty() ? "<search path>" : ck_dir) << "\n");
-  }
-
-  // hipDNN graph runtime: only needed when hipDNN graphs are compiled
-  if (hipdnnHandle_) {
-#ifdef HIPDNN_GRAPH_RUNTIME_LIB_PATH
-    {
-      std::string runtime_lib = HIPDNN_GRAPH_RUNTIME_LIB_PATH;
-      if (llvm::sys::fs::exists(runtime_lib)) {
-        libraries.push_back(runtime_lib);
-        COMPILER_DEBUG_LOG("  hipDNN graph runtime: " << runtime_lib << "\n");
-      } else {
-        libraries.push_back("hipdnn_graph_runtime");
-        COMPILER_DEBUG_LOG("  hipDNN graph runtime (name fallback): "
-                           "hipdnn_graph_runtime\n");
-      }
-    }
-#else
-    libraries.push_back("hipdnn_graph_runtime");
-    COMPILER_DEBUG_LOG("  hipDNN graph runtime: hipdnn_graph_runtime\n");
-#endif
   }
 }
 

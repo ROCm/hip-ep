@@ -72,7 +72,7 @@ cmake -DBUILD_HIP_UNIT_TESTS=OFF ...
 ## Test Coverage
 
 ### LIT Tests (`test/lit/`)
-- **Conversion passes**: ONNX → HIP, HIP → LLVM / TOSA lowering (default path), plus the opt-in hipDNN (when a hipDNN handle is available) and HIPSR (`HIPDNN_EP_HIPSR=1`) paths
+- **Conversion passes**: ONNX → HIP, HIP → LLVM / TOSA lowering
 - **Transform passes**: C-ABI wrapper generation, op-state slots, HIP fusion
 - **Pipelines and plugins**: Multi-pass pipelines and compiler plugin hooks
 

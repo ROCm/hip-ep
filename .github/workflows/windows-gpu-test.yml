@@ -17,6 +17,12 @@ name: Windows GPU Test
 # The required checks are gpu_test / test and gpu_test / genai_accuracy_gate.
 # A skipped caller never reports these inner names, so a documentation diff
 # has to record success here.
+#
+# Merge-queue runs use the StrixHalo-MQ runner label instead of StrixHalo.
+# GitHub has no job priority for self-hosted runners, so without a reserved
+# runner a merge-queue job waits behind every queued pull-request job and can
+# hit the merge queue's check timeout before it starts. A StrixHalo-MQ runner
+# must have the same models staged as the StrixHalo runners.
 on:
   workflow_call:
     inputs:
@@ -33,9 +39,10 @@ permissions:
 
 jobs:
   test:
-    runs-on: ${{ inputs.docs_only && 'ubuntu-latest' || 'StrixHalo' }}
-    # Never cancel an in-progress GPU run: queue newer runs of the same ref
-    # behind it instead of killing the long-running perf / OGA suites.
+    runs-on: ${{ inputs.docs_only && 'ubuntu-latest' || (github.event_name == 'merge_group' && 'StrixHalo-MQ' || 'StrixHalo') }}
+    # Queue newer runs of the same ref behind an in-progress GPU run instead
+    # of cancelling it from here. A superseded pull-request run is cancelled
+    # as a whole by the Windows Build workflow's concurrency group.
     # The self-hosted StrixHalo runner already serializes physically, so
     # this group only adds explicit logical queueing for clarity. A
     # documentation run uses its own group so it does not wait on that queue.
@@ -131,7 +138,7 @@ jobs:
       # windows-build-real.yml). Otherwise the step skips.
       # ----------------------------------------------------------------------
       - name: Run native-artifact smoke test (GPU)
-        if: ${{ !inputs.docs_only && always() }}
+        if: ${{ !inputs.docs_only && !cancelled() }}
         shell: cmd
         run: |
           set THEROCK_DIST=%CD%\gpu-test-package
@@ -181,7 +188,7 @@ jobs:
       # without native artifacts, and nothing else drives profile=hip.
       # ----------------------------------------------------------------------
       - name: Run AMD GPU umbrella bitcode smoke test (GPU)
-        if: ${{ !inputs.docs_only && always() }}
+        if: ${{ !inputs.docs_only && !cancelled() }}
         shell: cmd
         run: |
           set PATH=%CD%\gpu-test-package\bin;%PATH%
@@ -220,7 +227,7 @@ jobs:
       # package contains native-artifacts.enabled; otherwise the step skips.
       # ----------------------------------------------------------------------
       - name: Run AMD GPU umbrella native smoke test (GPU)
-        if: ${{ !inputs.docs_only && always() }}
+        if: ${{ !inputs.docs_only && !cancelled() }}
         shell: cmd
         run: |
           set THEROCK_DIST=%CD%\gpu-test-package
@@ -264,7 +271,7 @@ jobs:
       # import to keep runner disk usage bounded.
       # ----------------------------------------------------------------------
       - name: Run EPContext export/import perf test (GPU)
-        if: ${{ !inputs.docs_only && always() }}
+        if: ${{ !inputs.docs_only && !cancelled() }}
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Continue'
@@ -336,7 +343,7 @@ jobs:
       # reports each model listed in its OGA_MODELS that has no directory here
       # as missing, so staging a listed model on the runner is all it takes.
       - name: Run OGA benchmark
-        if: ${{ !inputs.docs_only && always() }}
+        if: ${{ !inputs.docs_only && !cancelled() }}
         timeout-minutes: 240
         shell: pwsh
         run: |
@@ -423,13 +430,13 @@ jobs:
           exit $failed
 
       - name: Setup Python 3.14 (wheel smoke)
-        if: ${{ !inputs.docs_only && always() }}
+        if: ${{ !inputs.docs_only && !cancelled() }}
         uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # v6.0.0
         with:
           python-version: "3.14"
 
       - name: Run OGA wheel smoke (Python)
-        if: ${{ !inputs.docs_only && always() }}
+        if: ${{ !inputs.docs_only && !cancelled() }}
         timeout-minutes: 40
         shell: pwsh
         run: |
@@ -465,7 +472,7 @@ jobs:
 
       # perf_summary parses these into the OGA table and TTFT / TPS vs main.
       - name: Upload OGA results
-        if: ${{ !inputs.docs_only && always() }}
+        if: ${{ !inputs.docs_only && !cancelled() }}
         uses: actions/upload-artifact@v4
         with:
           name: oga-results
@@ -476,7 +483,7 @@ jobs:
       #   - PR trigger  → post/update a PR comment via gh CLI (github-actions[bot])
       #   - other trigger → write to GITHUB_STEP_SUMMARY only
       - name: Publish perf results
-        if: ${{ !inputs.docs_only && always() }}
+        if: ${{ !inputs.docs_only && !cancelled() }}
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
@@ -621,7 +628,7 @@ jobs:
           }
 
       - name: Check DLL sizes vs main
-        if: ${{ !inputs.docs_only && always() }}
+        if: ${{ !inputs.docs_only && !cancelled() }}
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
@@ -805,7 +812,7 @@ jobs:
   # each model in its VLM_MODELS without a directory as missing.
   vlm_benchmark:
     if: ${{ !inputs.docs_only }}
-    runs-on: StrixHalo
+    runs-on: ${{ github.event_name == 'merge_group' && 'StrixHalo-MQ' || 'StrixHalo' }}
     concurrency:
       group: gpu-test-vlm-${{ github.ref }}
       cancel-in-progress: false
@@ -908,7 +915,7 @@ jobs:
           exit $failed
 
       - name: Upload VLM results
-        if: ${{ always() }}
+        if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
         with:
           name: vlm-results
@@ -928,7 +935,7 @@ jobs:
   # name are still reported.
   perf_summary:
     needs: [test, vlm_benchmark]
-    if: ${{ !inputs.docs_only && always() }}
+    if: ${{ !inputs.docs_only && !cancelled() }}
     runs-on: ubuntu-latest
 
     permissions:
@@ -1267,7 +1274,7 @@ jobs:
           }
 
       - name: Upload perf results
-        if: ${{ always() }}
+        if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
         with:
           name: gpu-perf-results
@@ -1275,7 +1282,7 @@ jobs:
           if-no-files-found: ignore
 
       - name: Check TTFT / TPS vs main
-        if: ${{ always() }}
+        if: ${{ !cancelled() }}
         shell: pwsh
         run: |
           $eventName = "${{ github.event_name }}"
@@ -1293,7 +1300,8 @@ jobs:
   # GenAI accuracy on each self-hosted GPU runner in parallel, gated per runner
   # against that runner's latest main results. To add a runner, add a matrix
   # entry with its label, a unique artifact name, and the models (space
-  # separated) that fit in its GPU memory.
+  # separated) that fit in its GPU memory. merge_queue_runner, when set, is the
+  # label used instead of runner for merge-queue runs.
   # See test/genai_accuracy/README.md.
   genai_accuracy:
     if: ${{ !inputs.docs_only }}
@@ -1316,9 +1324,11 @@ jobs:
             models: >-
               Qwen3.8-Flash-Next
               Qwen3.8-27B-fp16-ve-fp16-int4-k_quant-gs128-text-dml-onnx
-    runs-on: ${{ matrix.runner }}
-    # Never cancel an in-progress accuracy run: queue newer runs of the same
-    # ref on the same runner behind it.
+    runs-on: ${{ github.event_name == 'merge_group' && matrix.merge_queue_runner || matrix.runner }}
+    # Queue newer runs of the same ref on the same runner behind an
+    # in-progress accuracy run. A superseded pull-request run is cancelled as
+    # a whole by the Windows Build workflow's concurrency group; an
+    # interrupted model download is redone by the next run.
     concurrency:
       group: genai-accuracy-${{ matrix.runner }}-${{ github.ref }}
       cancel-in-progress: false
@@ -1367,14 +1377,14 @@ jobs:
       # See test/genai_accuracy/README.md.
       # -----------------------------------------------------------------------
       - name: Checkout GenAI accuracy script
-        if: ${{ always() }}
+        if: ${{ !cancelled() }}
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           path: hip-ep-src
           sparse-checkout: test/genai_accuracy
 
       - name: Prepare GenAI accuracy (framework, venv, models)
-        if: ${{ always() }}
+        if: ${{ !cancelled() }}
         timeout-minutes: 300
         shell: pwsh
         run: |
@@ -1394,7 +1404,7 @@ jobs:
           exit $LASTEXITCODE
 
       - name: Run GenAI accuracy
-        if: ${{ always() }}
+        if: ${{ !cancelled() }}
         timeout-minutes: 240
         shell: pwsh
         run: |
@@ -1415,7 +1425,7 @@ jobs:
 
       # One artifact; each model's results are in its own subdirectory.
       - name: Upload GenAI accuracy results
-        if: ${{ always() }}
+        if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact_name }}
@@ -1427,7 +1437,7 @@ jobs:
       # <model>/result.json there. PRs and merge groups fail when perplexity
       # rises more than the tolerance; pushes only report.
       - name: Publish and gate GenAI accuracy results
-        if: ${{ always() }}
+        if: ${{ !cancelled() }}
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
@@ -1534,7 +1544,7 @@ jobs:
   # matrix is skipped and the gate records success.
   genai_accuracy_gate:
     needs: genai_accuracy
-    if: ${{ always() }}
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions: {}

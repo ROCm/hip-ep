@@ -6,7 +6,6 @@
 #include "hip/Dialect/Hip/Transforms/Pipelines.h"
 #include "hip/Compiler/PluginRegistry.h"
 #include "hip/Conversion/OnnxToHip/Passes.h"
-#include "hip/Conversion/OnnxToHipDNN/Passes.h"
 #ifdef HIPDNN_EP_BUILD_GGML
 #include "hip/Conversion/GgmlToHip/Passes.h"
 #endif
@@ -399,8 +398,6 @@ void mlir::hip::buildGgmlToHipPipeline(OpPassManager &pm,
 #endif
 
 void mlir::hip::buildOnnxToHipPipelineHead(OpPassManager &pm,
-                                           hipdnnHandle_t handle,
-                                           CompiledGraphMap output_graphs,
                                            bool convIntegerQuantConv) {
   // Pre-lowering ONNX-dialect simplifications (currently: CastLike -> Cast
   // + drop dead type-donor function arguments). Pure ONNX dialect; runs
@@ -456,14 +453,6 @@ void mlir::hip::buildOnnxToHipPipelineHead(OpPassManager &pm,
   addPluginPassesForSlot(pm,
                          ::hip::compiler::PipelineSlot::AfterOnnxLoopOutline);
 
-  // hipDNN graph compilation, when a handle was supplied: supported ONNX ops
-  // become hipDNN graphs at pass time and the rest fall through to
-  // ConvertOnnxToHip below.
-  if (handle) {
-    pm.addPass(createOutlineOnnxToHipDNNPass());
-    pm.addPass(createCompileHipDNNGraphsPass(handle, std::move(output_graphs)));
-  }
-
   if (convIntegerQuantConv) {
     ConvertOnnxToHipPassOptions options;
     options.convIntegerQuantConv = true;
@@ -498,15 +487,6 @@ void mlir::hip::buildOnnxToHipPipeline(OpPassManager &pm,
                                        const OnnxToHipPipelineOptions &options,
                                        morphizen::FileSystem *fs) {
   buildOnnxToHipPipelineHead(pm);
-  buildOnnxToHipPipelineTail(pm, options, fs);
-}
-
-void mlir::hip::buildOnnxToHipPipeline(OpPassManager &pm,
-                                       const OnnxToHipPipelineOptions &options,
-                                       morphizen::FileSystem *fs,
-                                       hipdnnHandle_t handle,
-                                       CompiledGraphMap output_graphs) {
-  buildOnnxToHipPipelineHead(pm, handle, std::move(output_graphs));
   buildOnnxToHipPipelineTail(pm, options, fs);
 }
 
