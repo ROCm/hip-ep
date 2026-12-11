@@ -10,6 +10,7 @@
 
 #include "hip/Dialect/Hip/IR/HipDialect.h"
 #include "hip/Dialect/Hip/IR/HipKQuant.h"
+#include "mlir/IR/TypeUtilities.h"
 
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/Support/MathExtras.h"
@@ -240,6 +241,9 @@ DEFINE_DPS_METHODS(KQuantMulMatIdQ8_1Op, getOutputMutable)
 DEFINE_DPS_METHODS(KQuantMulMatIdSwigluQ8_1Op, getOutputMutable)
 DEFINE_DPS_METHODS(KQuantMulMatIdWeightedSumQ8_1Op, getOutputMutable)
 DEFINE_DPS_METHODS(TokenMajorGqaOp, getOutputMutable)
+DEFINE_DPS_METHODS(LightningIndexerOp, getOutputMutable)
+DEFINE_DPS_METHODS(SelectTopKOp, getOutputMutable)
+DEFINE_DPS_METHODS(TopKMaskOp, getOutputMutable)
 
 #undef DEFINE_DPS_METHODS
 
@@ -406,6 +410,100 @@ LogicalResult KQuantSwigluQ8_1Op::verify() {
       failed(verifyQ8Activation(*this, activationType, k)) ||
       failed(verifyRowPrefix(*this, activationType, outputType)))
     return failure();
+  return success();
+}
+
+LogicalResult LightningIndexerOp::verify() {
+  if (failed(verifyDpsMode(*this)))
+    return failure();
+  if (!hasIdentityMemRefLayout(getOutput()))
+    return emitOpError("requires an identity-layout output memref");
+  auto qType = cast<ShapedType>(getQ().getType());
+  auto kType = cast<ShapedType>(getK().getType());
+  auto weightsType = cast<ShapedType>(getWeights().getType());
+  auto maskType = cast<ShapedType>(getMask().getType());
+  auto outputType = cast<ShapedType>(getOutput().getType());
+  for (ShapedType type : {qType, kType, weightsType, maskType, outputType})
+    if (type.getRank() != 4 || type.getDimSize(0) != 1)
+      return emitOpError("requires rank-4 operands of one stream");
+  const auto f16OrF32 = [](Type type) { return type.isF16() || type.isF32(); };
+  if (!qType.getElementType().isF32() ||
+      !weightsType.getElementType().isF32() ||
+      !outputType.getElementType().isF32() ||
+      !f16OrF32(kType.getElementType()) || !f16OrF32(maskType.getElementType()))
+    return emitOpError("requires f32 q, weights and output, and f16 or f32 k "
+                       "and mask");
+  const int64_t heads = qType.getDimSize(2);
+  const int64_t width = qType.getDimSize(3);
+  if (ShapedType::isDynamic(heads) || ShapedType::isDynamic(width) ||
+      kType.getDimSize(2) != 1 || kType.getDimSize(3) != width ||
+      weightsType.getDimSize(1) != 1 || weightsType.getDimSize(3) != heads ||
+      outputType.getDimSize(1) != 1 || maskType.getDimSize(1) != 1)
+    return emitOpError("requires q [1, T, H, D], k [1, N, 1, D], weights "
+                       "[1, 1, T, H] of static H and D, a mask and an output "
+                       "[1, 1, rows, N]");
+  if (failed(mlir::verifyCompatibleShape(
+          ArrayRef<int64_t>{qType.getDimSize(1), kType.getDimSize(1)},
+          ArrayRef<int64_t>{outputType.getDimSize(2),
+                            outputType.getDimSize(3)})) ||
+      failed(mlir::verifyCompatibleShape(weightsType.getDimSize(2),
+                                         qType.getDimSize(1))) ||
+      failed(mlir::verifyCompatibleShape(maskType.getDimSize(3),
+                                         kType.getDimSize(1))))
+    return emitOpError("requires the output [1, 1, T, N] of q's tokens and "
+                       "k's keys, and a mask of the keys");
+  return success();
+}
+
+LogicalResult SelectTopKOp::verify() {
+  if (failed(verifyDpsMode(*this)))
+    return failure();
+  if (!hasIdentityMemRefLayout(getOutput()))
+    return emitOpError("requires an identity-layout output memref");
+  auto inputType = cast<ShapedType>(getInput().getType());
+  auto outputType = cast<ShapedType>(getOutput().getType());
+  if (!inputType.getElementType().isF32() ||
+      !outputType.getElementType().isInteger(32) || inputType.getRank() < 1 ||
+      inputType.getRank() != outputType.getRank() ||
+      failed(mlir::verifyCompatibleShape(inputType.getShape().drop_back(),
+                                         outputType.getShape().drop_back())))
+    return emitOpError("requires f32 rows and i32 index rows alike but for "
+                       "their last extent");
+  const int64_t n = inputType.getShape().back();
+  const int64_t k = outputType.getShape().back();
+  if (!ShapedType::isDynamic(n) && !ShapedType::isDynamic(k) && k > n)
+    return emitOpError("requires k at most the row's length");
+  return success();
+}
+
+LogicalResult TopKMaskOp::verify() {
+  if (failed(verifyDpsMode(*this)))
+    return failure();
+  if (!hasIdentityMemRefLayout(getOutput()))
+    return emitOpError("requires an identity-layout output memref");
+  auto maskType = cast<ShapedType>(getMask().getType());
+  auto outputType = cast<ShapedType>(getOutput().getType());
+  auto topKType = cast<ShapedType>(getTopK().getType());
+  if (maskType.getRank() != 2 || outputType.getRank() != 2 ||
+      topKType.getRank() != 2 ||
+      maskType.getElementType() != outputType.getElementType() ||
+      (!outputType.getElementType().isF16() &&
+       !outputType.getElementType().isF32()) ||
+      !topKType.getElementType().isInteger(32))
+    return emitOpError("requires an f16 or f32 [1|R, N] mask and output and "
+                       "i32 [R, P] picks");
+  const auto rank2 = [](Value value, bool isFloat) {
+    if (!value)
+      return true;
+    auto type = cast<ShapedType>(value.getType());
+    return type.getRank() == 2 &&
+           (isFloat ? type.getElementType().isF32()
+                    : type.getElementType().isInteger(32));
+  };
+  if (!rank2(getScore(), true) || !rank2(getBlocks(), false) ||
+      !rank2(getExtra(), false))
+    return emitOpError("requires f32 [R, Q] scores and i32 [Q, L] blocks and "
+                       "[R, E] extra cells");
   return success();
 }
 

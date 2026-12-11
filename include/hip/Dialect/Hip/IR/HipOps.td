@@ -7612,6 +7612,87 @@ def Hip_KQuantMulMatIdWeightedSumQ8_1Op :
   let hasVerifier = 1;
 }
 
+def Hip_LightningIndexerOp : Hip_DpsOp_AutoReify<"lightning_indexer"> {
+  let summary = "Sparse attention's indexer scores, one stream";
+  let description = [{
+    GGML's LIGHTNING_INDEXER of one stream: `output` `[1, 1, T, N]` F32,
+    token t's score of key n the sum over the heads h of `weights[t, h]`
+    times the rectified dot product of `q[t, h, :]` and `k[n, :]`, plus
+    `mask[t, n]` (`mask` `[1, 1, T or 1, N]`, f16 or f32; one row serves all
+    tokens). `q` `[1, T, H, D]` and `weights` `[1, 1, T, H]` are F32, `k`
+    `[1, N, 1, D]` f16 or f32.
+  }];
+  let arguments = (ins
+    Hip_ContextType:$ctx,
+    Hip_TensorOrMemRef:$q,
+    Hip_TensorOrMemRef:$k,
+    Hip_TensorOrMemRef:$weights,
+    Hip_TensorOrMemRef:$mask,
+    Hip_TensorOrMemRef:$output
+  );
+  let assemblyFormat = [{
+    `(` $ctx `)` `ins` `(` $q `,` $k `,` $weights `,` $mask `:` type($q) `,`
+    type($k) `,` type($weights) `,` type($mask) `)`
+    `outs` `(` $output `:` type($output) `)`
+    attr-dict (`:` type($result_tensors)^)?
+  }];
+  let hasVerifier = 1;
+}
+
+def Hip_SelectTopKOp : Hip_DpsOp_AutoReify<"select_top_k"> {
+  let summary = "Each row's k largest elements' indices, in no order";
+  let description = [{
+    GGML's TOP_K: per row of F32 `input` `[..., N]`, the I32 indices of its
+    k largest elements into `output` `[..., k]` (k <= N), in no particular
+    order; of elements equal to the k-th largest, which are taken is
+    unspecified.
+  }];
+  let arguments = (ins
+    Hip_ContextType:$ctx,
+    Hip_TensorOrMemRef:$input,
+    Hip_TensorOrMemRef:$output
+  );
+  let assemblyFormat = [{
+    `(` $ctx `)` `ins` `(` $input `:` type($input) `)`
+    `outs` `(` $output `:` type($output) `)`
+    attr-dict (`:` type($result_tensors)^)?
+  }];
+  let hasVerifier = 1;
+}
+
+def Hip_TopKMaskOp : Hip_DpsOp_AutoReify<"top_k_mask",
+                                         [AttrSizedOperandSegments]> {
+  let summary = "An attention mask that keeps only the picked cells";
+  let description = [{
+    GGML's TOP_K_MASK over R rows of N cells: row r of `output` `[R, N]` is
+    minus infinity but at the cells it keeps, which hold `mask`'s (`[1, N]`
+    or `[R, N]`, the output's element type). Row r keeps the cells of its
+    picks `top_k` `[R, P]` (i32) - a pick p in [0, Q) whose `score[r, p]`
+    (`[R, Q]` F32, optional) is above minus infinity; its cell p, or with
+    `blocks` `[Q, L]` (i32) the cells `blocks[p, 0..L)` - and its `extra`
+    `[R, E]` (i32, optional) cells. Q is the blocks' count, else the
+    scores', else N. A cell outside [0, N) is kept nowhere.
+  }];
+  let arguments = (ins
+    Hip_ContextType:$ctx,
+    Hip_TensorOrMemRef:$mask,
+    Hip_TensorOrMemRef:$top_k,
+    Optional<Hip_TensorOrMemRef>:$score,
+    Optional<Hip_TensorOrMemRef>:$blocks,
+    Optional<Hip_TensorOrMemRef>:$extra,
+    Hip_TensorOrMemRef:$output
+  );
+  let assemblyFormat = [{
+    `(` $ctx `)` `ins` `(` $mask `,` $top_k `:` type($mask) `,` type($top_k) `)`
+    (`score` `(` $score^ `:` type($score) `)`)?
+    (`blocks` `(` $blocks^ `:` type($blocks) `)`)?
+    (`extra` `(` $extra^ `:` type($extra) `)`)?
+    `outs` `(` $output `:` type($output) `)`
+    attr-dict (`:` type($result_tensors)^)?
+  }];
+  let hasVerifier = 1;
+}
+
 def Hip_TokenMajorGqaOp : Hip_DpsOp_AutoReifyInfer<"token_major_gqa"> {
   let summary = "Grouped-query attention over a cached token-major KV state";
   let description = [{

@@ -74,12 +74,12 @@ lists - `ADD`, `MUL`, `RMS_NORM`, `MUL_MAT`, `ROPE`, `GLU` (SwiGLU), `GET_ROWS`
 (F32), `SET_ROWS` (F32 rows into an F16 cache), `FLASH_ATTN_EXT` (masked, head
 widths 40 to 128 and 256, on llama.cpp's tile kernel), the views (`VIEW`,
 `RESHAPE`, `PERMUTE`, `TRANSPOSE`), a router's `SOFT_MAX`, `ARGSORT`, `TOP_K`
-(more than 32 a row by sorting each row whole; as many as the row, each row's
-indices), `SUM_ROWS`, `SUB`, `DIV`, `SCALE`, `CLAMP` and `PAD` (zeros;
+(more than 32 a row of F32 by a radix selection, others by sorting each row
+whole; as many as the row, each row's indices), `SUM_ROWS`, `SUB`, `DIV`, `SCALE`, `CLAMP` and `PAD` (zeros;
 llama.cpp's backend sampling pads the logits by a row), and sparse attention's
 `LIGHTNING_INDEXER` (the indexer's scores: two products around a ReLU, plus
-the mask) and `TOP_K_MASK` (a mask that keeps the picked blocks' cells, a
-scatter of the picks into each row). Several sequences are taken over one KV
+the mask; one stream's as `hip.lightning_indexer`, one kernel) and
+`TOP_K_MASK` (a mask that keeps the picked blocks' cells, `hip.top_k_mask`). Several sequences are taken over one KV
 cache (`-kvu`); a cache of a stream per sequence is refused. Whatever it does
 not compile, ggml-hip runs (`HIPEP_BACKEND_OPS` narrows what it compiles, as a
 model it takes in part).
@@ -213,6 +213,9 @@ and lowered to the runtime (`lib/Runtime/real/kquant.cpp`,
 | `hip.skip_rms_norm_q8_1` | `hip.skip_rms_norm` whose normalized value only projections read, in Q8_1 |
 | `hip.kquant_matmul_q8_1` | a projection of a Q8_1 activation (MMVQ, or llama.cpp's MMQ tiles) |
 | `hip.kquant_swiglu_q8_1` | the gate and up projections of a Q8_1 activation and their SwiGLU |
+| `hip.lightning_indexer` | a sparse attention's indexer scores of one stream: each key's weighted ReLU'd dot products with a token's query heads, plus the mask (WMMA for a prompt's f16 keys) |
+| `hip.select_top_k` | each row's k largest, in no order (GGML's TOP_K of more picks than one pass of `hip.top_k` takes), by a radix selection |
+| `hip.top_k_mask` | the mask of the cells a sparse attention's picks keep - picks or picks of blocks, those of a score of minus infinity dropped, extra cells - minus infinity elsewhere |
 | `hip.token_major_gqa` | grouped-query attention over a token-major F16 KV cache under an additive mask (llama.cpp's tile kernel) |
 
 ## Checking it

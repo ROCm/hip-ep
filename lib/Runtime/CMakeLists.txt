@@ -525,7 +525,10 @@ if(NOT BUILD_MOCK_RUNTIME)
     if(HIPDNN_EP_BUILD_GGML)
         compile_to_bitcode(real/kquant.cpp runtime_kquant.bc)
         compile_to_bitcode(real/token_major_gqa.cpp runtime_token_major_gqa.bc)
+        compile_to_bitcode(real/sparse_attention.cpp
+                           runtime_sparse_attention.bc)
         list(APPEND RUNTIME_BC_MODULES
+            ${CMAKE_CURRENT_BINARY_DIR}/runtime_sparse_attention.bc
             ${CMAKE_CURRENT_BINARY_DIR}/runtime_kquant.bc
             ${CMAKE_CURRENT_BINARY_DIR}/runtime_token_major_gqa.bc)
     endif()

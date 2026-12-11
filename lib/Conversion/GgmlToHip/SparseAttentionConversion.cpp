@@ -131,6 +131,35 @@ struct LightningIndexerToHip final
     const OpFoldResult keys = tensor::getMixedSize(rewriter, loc, op.getK(), 1);
     const OpFoldResult rows = affineOf(rewriter, loc, tokens, heads);
 
+    // One stream: hip.lightning_indexer, which reads an f16 key or mask as
+    // it is.
+    auto kType = cast<RankedTensorType>(op.getK().getType());
+    auto maskType = cast<RankedTensorType>(op.getMask().getType());
+    const auto f16OrF32 = [](Type type) {
+      return type.isF16() || type.isF32();
+    };
+    if (streams == 1 && maskType.getDimSize(0) == 1 &&
+        f16OrF32(kType.getElementType()) &&
+        f16OrF32(maskType.getElementType())) {
+      const OpFoldResult maskRows =
+          tensor::getMixedSize(rewriter, loc, op.getMask(), 2);
+      Value q = reshapeTo(rewriter, loc, op.getQ(), {one, tokens, h, d});
+      Value k = reshapeTo(rewriter, loc, op.getK(), {one, keys, one, d});
+      Value weights =
+          reshapeTo(rewriter, loc, op.getWeights(), {one, one, tokens, h});
+      Value mask =
+          reshapeTo(rewriter, loc, op.getMask(), {one, one, maskRows, keys});
+      Value init = emptyOf(rewriter, loc, {one, one, tokens, keys}, f32);
+      Value scores =
+          LightningIndexerOp::create(rewriter, loc, TypeRange{init.getType()},
+                                     *context, q, k, weights, mask, init)
+              .getResultTensors()
+              .front();
+      rewriter.replaceOp(
+          op, reshapeTo(rewriter, loc, scores, {s, one, tokens, keys}));
+      return success();
+    }
+
     Value q = reshapeTo(rewriter, loc, op.getQ(), {s, rows, d});
     Value k = castTensor(rewriter, loc, *context, op.getK(), f32);
     k = reshapeTo(rewriter, loc, k, {s, keys, d});
@@ -168,9 +197,7 @@ struct LightningIndexerToHip final
 };
 
 /// A mask that keeps only the picked cells, in a row of each of the picks'
-/// rows: which cells to keep is a scatter of ones (the cells of dead picks
-/// and those outside the row zeros); the kept cells take the mask's values
-/// and the rest minus infinity.
+/// rows: hip.top_k_mask over the rows, its operands as [rows, extent].
 struct TopKMaskToHip final : OpRewritePattern<ggml::TopKMaskOp> {
   using OpRewritePattern::OpRewritePattern;
 
@@ -200,171 +227,25 @@ struct TopKMaskToHip final : OpRewritePattern<ggml::TopKMaskOp> {
     if (failed(context))
       return failure();
     const Location loc = op.getLoc();
-    Type i32 = rewriter.getI32Type();
-    Type i1 = rewriter.getI1Type();
-    Type f32 = rewriter.getF32Type();
     const OpFoldResult one = rewriter.getIndexAttr(1);
     const OpFoldResult rows =
         tensor::getMixedSize(rewriter, loc, op.getTopK(), 2);
     const OpFoldResult cells =
         tensor::getMixedSize(rewriter, loc, op.getMask(), 3);
-
-    // The column past the last, where what is not kept goes, and the count
-    // of picks, as device tensors.
-    const auto scalar = [&](Value index) -> Value {
-      Value value = arith::IndexCastOp::create(rewriter, loc,
-                                               rewriter.getI64Type(), index);
-      return tensor::FromElementsOp::create(
-          rewriter, loc, RankedTensorType::get({}, rewriter.getI64Type()),
-          ValueRange{value});
+    const auto rowsOf = [&](Value value) -> Value {
+      if (!value)
+        return {};
+      return reshapeTo(rewriter, loc, value,
+                       {tensor::getMixedSize(rewriter, loc, value, 2),
+                        tensor::getMixedSize(rewriter, loc, value, 3)});
     };
-    const auto deviceIndex = [&](OpFoldResult size) -> Value {
-      Value index = getValueOrCreateConstantIndexOp(rewriter, loc, size);
-      Value next = arith::AddIOp::create(
-          rewriter, loc, index,
-          arith::ConstantIndexOp::create(rewriter, loc, 1));
-      Value value =
-          RangeOp::create(
-              rewriter, loc,
-              TypeRange{RankedTensorType::get({1}, rewriter.getI64Type())},
-              *context, scalar(index), scalar(next),
-              scalar(arith::ConstantIndexOp::create(rewriter, loc, 1)),
-              emptyOf(rewriter, loc, {one}, rewriter.getI64Type()))
-              ->getResult(0);
-      value = castTensor(rewriter, loc, *context, value, i32);
-      return reshapeTo(rewriter, loc, value, {one, one});
-    };
-    Value dump = deviceIndex(cells);
-    const auto select = [&](Value condition, Value indices, Value otherwise,
-                            ArrayRef<OpFoldResult> sizes) {
-      return WhereOp::create(rewriter, loc, *context, condition, indices,
-                             otherwise, emptyOf(rewriter, loc, sizes, i32))
-          ->getResult(0);
-    };
-    const auto keepWhere = [&](Value condition, Value indices,
-                               ArrayRef<OpFoldResult> sizes) {
-      return select(condition, indices, dump, sizes);
-    };
-    const auto less = [&](Value lhs, Value rhs, ArrayRef<OpFoldResult> sizes) {
-      return LessOp::create(rewriter, loc, *context, lhs, rhs,
-                            emptyOf(rewriter, loc, sizes, i1))
-          ->getResult(0);
-    };
-
-    // A pick outside the picks keeps nothing (and is read as pick zero); nor
-    // does one whose score is minus infinity.
-    const OpFoldResult pickRow =
-        tensor::getMixedSize(rewriter, loc, op.getTopK(), 3);
-    const OpFoldResult members =
-        blocks ? tensor::getMixedSize(rewriter, loc, blocks, 3) : one;
-    const OpFoldResult pickCells = productOf(rewriter, loc, pickRow, members);
-    Value chosen = reshapeTo(rewriter, loc, op.getTopK(), {rows, pickRow});
-    SmallVector<Value> pickConditions;
-    if (blocks || op.getScore()) {
-      const OpFoldResult pickCount =
-          blocks ? tensor::getMixedSize(rewriter, loc, blocks, 2)
-                 : tensor::getMixedSize(rewriter, loc, op.getScore(), 3);
-      pickConditions.push_back(
-          less(chosen, deviceIndex(pickCount), {rows, pickRow}));
-      pickConditions.push_back(
-          less(splat(rewriter, loc, {1, 1}, i32, -1), chosen, {rows, pickRow}));
-      Value zero = splat(rewriter, loc, {1, 1}, i32, 0);
-      for (Value condition : pickConditions)
-        chosen = select(condition, chosen, zero, {rows, pickRow});
-    }
-    if (Value score = op.getScore()) {
-      Value scores =
-          reshapeTo(rewriter, loc, score,
-                    {rows, tensor::getMixedSize(rewriter, loc, score, 3)});
-      Value picked =
-          GatherElementsOp::create(rewriter, loc, *context, scores, chosen,
-                                   emptyOf(rewriter, loc, {rows, pickRow}, f32),
-                                   rewriter.getI64IntegerAttr(1))
-              ->getResult(0);
-      pickConditions.push_back(
-          less(splat(rewriter, loc, {1, 1}, f32,
-                     -std::numeric_limits<double>::infinity()),
-               picked, {rows, pickRow}));
-    }
-
-    // The cells of each pick: the pick, or the members of its block.
-    Value cellsOfPicks = chosen;
-    if (blocks) {
-      const OpFoldResult flatPicks = productOf(rewriter, loc, rows, pickRow);
-      Value table =
-          reshapeTo(rewriter, loc, blocks,
-                    {tensor::getMixedSize(rewriter, loc, blocks, 2), members});
-      Value flat = reshapeTo(rewriter, loc, chosen, {flatPicks});
-      Value members2 =
-          GatherOp::create(rewriter, loc, *context, table, flat,
-                           emptyOf(rewriter, loc, {flatPicks, members}, i32),
-                           rewriter.getI64IntegerAttr(0))
-              ->getResult(0);
-      cellsOfPicks = reshapeTo(rewriter, loc, members2, {rows, pickCells});
-    }
-    for (Value condition : pickConditions) {
-      if (blocks) {
-        // A pick's condition for each of its members.
-        condition = reshapeTo(rewriter, loc, condition, {rows, pickRow, one});
-        const SmallVector<OpFoldResult> sizes = {rows, pickRow, members};
-        condition = ExpandOp::create(rewriter, loc, *context, condition,
-                                     shapeTensor(rewriter, loc, sizes),
-                                     emptyOf(rewriter, loc, sizes, i1))
-                        ->getResult(0);
-        condition = reshapeTo(rewriter, loc, condition, {rows, pickCells});
-      }
-      cellsOfPicks = keepWhere(condition, cellsOfPicks, {rows, pickCells});
-    }
-
-    // Ones at the kept cells, zeros elsewhere: scatters of the larger of what
-    // lands on a cell - a one at each kept cell, a zero at cell zero for a
-    // cell outside the row (a column past the row would leave a strided slice
-    // of the marks) - the picks' cells, then the extra cells.
-    const auto filled = [&](ArrayRef<OpFoldResult> sizes, double value) {
-      Value shape = shapeTensor(rewriter, loc, sizes);
-      return ExpandOp::create(rewriter, loc, *context,
-                              splat(rewriter, loc, {1, 1}, f32, value), shape,
-                              emptyOf(rewriter, loc, sizes, f32))
-          ->getResult(0);
-    };
-    const auto mark = [&](Value marks, Value kept, OpFoldResult count) {
-      const SmallVector<OpFoldResult> sizes = {rows, count};
-      // A cell before the row is past it too.
-      kept = keepWhere(less(splat(rewriter, loc, {1, 1}, i32, -1), kept, sizes),
-                       kept, sizes);
-      Value alive = less(kept, dump, sizes);
-      Value cellsOfKept =
-          select(alive, kept, splat(rewriter, loc, {1, 1}, i32, 0), sizes);
-      Value ones = WhereOp::create(rewriter, loc, *context, alive,
-                                   splat(rewriter, loc, {1, 1}, f32, 1.0),
-                                   splat(rewriter, loc, {1, 1}, f32, 0.0),
-                                   emptyOf(rewriter, loc, sizes, f32))
-                       ->getResult(0);
-      return ScatterElementsOp::create(
-                 rewriter, loc, *context, marks, cellsOfKept, ones,
-                 emptyOf(rewriter, loc, {rows, cells}, f32),
-                 rewriter.getI64IntegerAttr(1), rewriter.getStringAttr("max"))
-          ->getResult(0);
-    };
-    Value marks = mark(filled({rows, cells}, 0.0), cellsOfPicks, pickCells);
-    if (extra) {
-      const OpFoldResult extraCells =
-          tensor::getMixedSize(rewriter, loc, extra, 3);
-      marks = mark(marks, reshapeTo(rewriter, loc, extra, {rows, extraCells}),
-                   extraCells);
-    }
-    Value keep =
-        less(splat(rewriter, loc, {1, 1}, f32, 0.5), marks, {rows, cells});
-
-    Type element = resultType.getElementType();
-    Value mask = reshapeTo(
-        rewriter, loc, op.getMask(),
-        {tensor::getMixedSize(rewriter, loc, op.getMask(), 2), cells});
+    Value init =
+        emptyOf(rewriter, loc, {rows, cells}, resultType.getElementType());
     Value masked =
-        WhereOp::create(rewriter, loc, *context, keep, mask,
-                        splat(rewriter, loc, {1, 1}, element,
-                              -std::numeric_limits<double>::infinity()),
-                        emptyOf(rewriter, loc, {rows, cells}, element))
+        TopKMaskOp::create(rewriter, loc, TypeRange{init.getType()}, *context,
+                           rowsOf(op.getMask()), rowsOf(op.getTopK()),
+                           rowsOf(op.getScore()), rowsOf(blocks), rowsOf(extra),
+                           init)
             ->getResult(0);
     rewriter.replaceOp(
         op, reshapeTo(rewriter, loc, masked, {one, one, rows, cells}));
