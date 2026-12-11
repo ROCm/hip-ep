@@ -75,7 +75,10 @@ lists - `ADD`, `MUL`, `RMS_NORM`, `MUL_MAT`, `ROPE`, `GLU` (SwiGLU), `GET_ROWS`
 widths 40 to 128 and 256, on llama.cpp's tile kernel), the views (`VIEW`,
 `RESHAPE`, `PERMUTE`, `TRANSPOSE`), a router's `SOFT_MAX`, `ARGSORT`, `TOP_K`,
 `SUM_ROWS`, `SUB`, `DIV`, `SCALE`, `CLAMP` and `PAD` (zeros; llama.cpp's
-backend sampling pads the logits by a row). Several sequences are taken over
+backend sampling pads the logits by a row), and hyper-connections'
+`DSV4_HC_PRE` and `DSV4_HC_POST` (the streams mixed into a block's input and
+its output back into them, as `hip.hyper_connection_pre_mix` and
+`hip.hyper_connection_post_mix`). Several sequences are taken over
 one KV cache (`-kvu`); a cache of a stream per sequence is refused. Whatever it
 does not compile, ggml-hip runs (`HIPEP_BACKEND_OPS` narrows what it compiles,
 as a model it takes in part).
