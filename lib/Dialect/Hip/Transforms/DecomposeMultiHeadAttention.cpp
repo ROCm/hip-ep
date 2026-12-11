@@ -3,6 +3,7 @@
  * Licensed under the MIT License.
  */
 
+#include "GemmGemm.h"
 #include "hip/Dialect/Hip/IR/HipDialect.h"
 #include "hip/Dialect/Hip/Transforms/Passes.h"
 
@@ -144,6 +145,15 @@ public:
     if (valueHidden % numHeads != 0)
       return rewriter.notifyMatchFailure(op, "value hidden is not heads * dim");
     int64_t headDimV = valueHidden / numHeads;
+    // The attention merge refuses heads wider than kMaxAttentionHeadDim, and
+    // an unmerged f16 split writes f16 scores to memory, which can overflow.
+    // The runtime kernel keeps f32 scores, so a wide f16 head stays on it. f32
+    // always splits: the runtime MHA kernel is f16-only.
+    if (elementType.isF16() &&
+        (headDim > kMaxAttentionHeadDim || headDimV > kMaxAttentionHeadDim))
+      return rewriter.notifyMatchFailure(
+          op, "f16 head dim above the attention merge limit stays on the "
+              "runtime kernel");
     if (outputType.getDimSize(0) != batch || outputType.getDimSize(1) != seqQ ||
         outputType.getDimSize(2) != valueHidden)
       return rewriter.notifyMatchFailure(op, "output shape mismatch");
@@ -152,9 +162,10 @@ public:
     // longer than one, and a head dim that still fits after rounding up to a
     // multiple of 16 (the kernel rejects a padded dim above 256). Wave32 takes
     // that kernel and never writes the score matrix; wave64 keeps the runtime
-    // score GEMM. This pass cannot see the device, so decomposing those shapes
-    // would drop the flash path. Decode and a wider head stay eligible, and
-    // so does a prefill whose score matrix is large enough (prefillMinScores):
+    // score GEMM. The pass gets target facts only as options, not the device,
+    // so decomposing those shapes would drop the flash path. Decode stays
+    // eligible (a head wider than the merge limit was left above), and so does
+    // a prefill whose score matrix is large enough (prefillMinScores):
     // there the fusion keeps the scores on chip in one rocMLIR attention
     // kernel, which beats the runtime flash kernel.
     int64_t paddedHeadDim = ((headDim + 15) / 16) * 16;

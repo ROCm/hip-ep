@@ -432,7 +432,9 @@ def DecomposeMultiHeadAttentionPass
     split too, so the fusion can merge it into one rocMLIR attention kernel
     instead of the runtime flash kernel. Packed
     QKV, bias, masks, past key or value, causal masking, dynamic shapes, and
-    any other float type stay on that runtime kernel too.
+    any other float type stay on that runtime kernel too, and so does an f16
+    op whose query or value head dim is above 256, the most the attention
+    merge takes.
 
     An f16 split casts the scores to f32 directly after the first matmul,
     scales them with an f32 constant and runs the softmax in f32, then casts

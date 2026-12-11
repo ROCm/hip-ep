@@ -8,9 +8,14 @@
 
 #include <mlir/Dialect/Func/IR/FuncOps.h>
 
+#include <cstdint>
 #include <string>
 
 namespace mlir::hip {
+
+// The head dims the attention merge takes. rocMLIR tiles larger ones, but no
+// test compiles or measures them.
+inline constexpr int64_t kMaxAttentionHeadDim = 256;
 
 /// Merges each matmul or gemm rocMLIR kernel into the kernel that reads its
 /// only result as the A operand of its own matmul or gemm, while the

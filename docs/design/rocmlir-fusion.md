@@ -551,8 +551,9 @@ a split writes them as f16 unless this merge keeps them on chip. The pass option
 `decompose-f16` is therefore false in the EP when the merge is off
 (`HIPDNN_EP_ROCMLIR_NO_ATTENTION=1`) or the target does not list f16 in
 `gemm-gemm-accel-types`, and every f16 op, decode included, stays on the runtime
-kernel. f32 always splits, because the runtime kernel cannot run it. A split
-that the merge still declines, a head dim above 256 for one, keeps f16 scores in
+kernel. f32 always splits, because the runtime kernel cannot run it. The merge
+takes head dims of at most 256, so an f16 op whose query or value head dim is
+wider stays on the runtime kernel too: its split would keep f16 scores in
 memory.
 
 The fusion outlines and merges only the entry block of `main_graph`, so the pass
