@@ -8,9 +8,9 @@
 # diff touches, and CI state on the head and on main. Code review comments come
 # from GitHub Copilot code review, not from this workflow. See docs/pr_ai_review.md.
 #
-# Inert until the repository variable PR_MERGE_FACTS_ENABLED is 'true'. Even when
-# enabled, it only posts when PR_MERGE_FACTS_POST is 'true'; otherwise it writes
-# the comment to the job summary (dry run).
+# On by default for every pull request that is ready for review. Set the repository
+# variable PR_MERGE_FACTS_ENABLED to 'false' to stop it. Set PR_MERGE_FACTS_POST to
+# 'false' to write the comment to the job summary instead of the PR (dry run).
 #
 # Security model:
 #   * This workflow runs from the default branch with a write-scoped job token. It
@@ -43,7 +43,7 @@ concurrency:
 jobs:
   facts:
     if: >-
-      vars.PR_MERGE_FACTS_ENABLED == 'true' && (
+      vars.PR_MERGE_FACTS_ENABLED != 'false' && (
         github.event_name == 'workflow_dispatch' ||
         !github.event.pull_request.draft
       )
@@ -136,7 +136,7 @@ jobs:
           cat "$RUNNER_TEMP/comment.md" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Post or update the facts comment
-        if: steps.pr.outputs.skip == 'false' && vars.PR_MERGE_FACTS_POST == 'true'
+        if: steps.pr.outputs.skip == 'false' && vars.PR_MERGE_FACTS_POST != 'false'
         uses: actions/github-script@v7
         env:
           PR_NUMBER: ${{ steps.pr.outputs.number }}

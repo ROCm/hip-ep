@@ -47,8 +47,8 @@ It posts or updates one comment marked `<!-- hip-ep-merge-facts -->`.
    The PR head is never checked out, built, or executed.
 4. [`preflight.py`](../tools/pr-review/preflight.py) computes the facts and writes
    markdown.
-5. The comment is posted or updated when `PR_MERGE_FACTS_POST` is `true`. Otherwise
-   it is written to the job summary (dry run).
+5. The comment is posted or updated unless `PR_MERGE_FACTS_POST` is `false`, in
+   which case it is written to the job summary (dry run).
 
 ## Security model
 
@@ -71,11 +71,11 @@ must not run pull request code.
 
 | Name | Kind | Purpose |
 |---|---|---|
-| `PR_MERGE_FACTS_ENABLED` | variable | `true` turns the facts workflow on. Anything else leaves it inert. |
-| `PR_MERGE_FACTS_POST` | variable | `true` posts the comment. Otherwise the comment goes to the job summary only. |
+| `PR_MERGE_FACTS_ENABLED` | variable | Unset means on. `false` turns the facts workflow off. |
+| `PR_MERGE_FACTS_POST` | variable | Unset means post. `false` writes the comment to the job summary only (dry run). |
 
-Enabling Copilot code review is a repository setting, not a file. See
-[pr_ai_review_enablement.md](pr_ai_review_enablement.md).
+Copilot code review is requested by the repository ruleset, not by a file in the
+repository. See [pr_ai_review_enablement.md](pr_ai_review_enablement.md).
 
 ## Running the facts locally
 

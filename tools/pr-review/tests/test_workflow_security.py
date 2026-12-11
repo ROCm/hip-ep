@@ -56,9 +56,9 @@ def test_job_permissions_cannot_push_or_approve(workflow):
     assert set(perms) <= {"contents", "pull-requests", "issues", "checks"}
 
 
-def test_job_is_gated_by_its_enable_variable(workflow):
+def test_job_runs_by_default_and_can_be_switched_off(workflow):
     condition = " ".join(str(workflow["jobs"]["facts"]["if"]).split())
-    assert "vars.PR_MERGE_FACTS_ENABLED == 'true'" in condition
+    assert "vars.PR_MERGE_FACTS_ENABLED != 'false'" in condition
 
 
 def test_no_step_checks_out_the_pull_request_head(workflow):
@@ -83,10 +83,10 @@ def test_run_steps_never_materialize_or_build_pr_content(workflow):
         assert not FORBIDDEN_COMMANDS.search(script), step.get("name")
 
 
-def test_posting_is_gated_by_its_own_variable(workflow):
+def test_posting_is_default_and_can_be_switched_to_dry_run(workflow):
     post = [s for s in _steps(workflow) if "Post or update" in s.get("name", "")]
     assert len(post) == 1
-    assert "vars.PR_MERGE_FACTS_POST == 'true'" in post[0]["if"]
+    assert "vars.PR_MERGE_FACTS_POST != 'false'" in post[0]["if"]
 
 
 def test_no_model_api_or_secret_is_used(workflow):

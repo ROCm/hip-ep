@@ -4,8 +4,9 @@ Licensed under the MIT License.
 -->
 # Enabling the automated PR review
 
-Runbook for maintainers. The merge-state facts workflow ships inert: merging the
-code does not turn it on. Design is in [pr_ai_review.md](pr_ai_review.md); how to
+Runbook for maintainers. The merge-state facts workflow is on by default: once
+merged, it runs on every pull request that is ready for review and posts one
+comment. Design is in [pr_ai_review.md](pr_ai_review.md); how to
 measure Copilot's comments is in [pr_ai_review_calibration.md](pr_ai_review_calibration.md).
 
 Copilot code review needs no secret and no endpoint from this repository. Its
@@ -23,22 +24,22 @@ comments come from GitHub, and its instructions are already in the repository.
       should approve changes to what the review checks.
 
 Copilot has already reviewed pull requests in this repository, for example
-[ROCm/hip-ep#1934](https://github.com/ROCm/hip-ep/pull/1934), so the reviewer is
-available here. This runbook did not verify the settings path for enabling it; check
-the current GitHub Copilot settings for the repository.
+[ROCm/hip-ep#1934](https://github.com/ROCm/hip-ep/pull/1934). The `main-branch
+protection` ruleset has a Copilot code review rule on the default branch that
+reviews non-draft pull requests and each new push. The Copilot settings page also
+shows that Copilot is not enabled for the organization; ask an organization owner
+to confirm what that means for this repository.
 
 ## Steps
 
-1. **Merge the code.** Land the series in order. The facts workflow stays inert
-   until `PR_MERGE_FACTS_ENABLED` is `true`.
-2. **Enable Copilot code review** for the repository, and decide whether it runs
-   automatically on new pull requests. Confirm in the current GitHub Copilot
-   settings. Copilot comments are advisory and are not a required check. Keep
-   "Allow Copilot to approve pull requests" off: Copilot may comment, but approval
-   comes only from a human reviewer.
-3. **Turn on dry run for the facts.** Set variable `PR_MERGE_FACTS_ENABLED=true` and
-   leave `PR_MERGE_FACTS_POST` unset. The facts appear only in the job summary of
-   the *PR merge-state facts* workflow run.
+1. **Optional: dry run first.** Before merging, set variable `PR_MERGE_FACTS_POST=false`.
+   The facts then appear only in the job summary of the *PR merge-state facts*
+   workflow run, not on the PR.
+2. **Merge the code.** The facts workflow then runs on every pull request that is
+   ready for review, and updates its one comment on each new commit.
+3. **Check the Copilot settings.** Copilot comments are advisory and are not a
+   required check. Keep "Allow Copilot to approve pull requests" off: Copilot may
+   comment, but approval comes only from a human reviewer.
 4. **Try it on one PR.** Actions > *PR merge-state facts* > Run workflow, and enter a
    PR number. Check that the facts match `git` and the Checks tab.
 5. **Check Copilot on the same PR.** Confirm that Copilot's comments cite real lines
@@ -46,8 +47,9 @@ the current GitHub Copilot settings for the repository.
    never addresses.
 6. **Calibrate Copilot.** Follow [pr_ai_review_calibration.md](pr_ai_review_calibration.md)
    and record the agreed thresholds there.
-7. **Turn on posting.** Set `PR_MERGE_FACTS_POST=true`. Each non-draft PR then gets
-   one facts comment, updated on each new commit.
+7. **If you started with a dry run, turn on posting.** Delete `PR_MERGE_FACTS_POST`
+   or set it to anything but `false`. Each non-draft PR then gets one facts comment,
+   updated on each new commit.
 8. **Announce it.** Tell contributors that Copilot comments are advisory and that the
    facts comment is computed by a script. Disagreeing is done in the thread; humans
    decide.
@@ -69,10 +71,10 @@ the current GitHub Copilot settings for the repository.
 
 | Goal | Action |
 |---|---|
-| Stop posting, keep dry-run summaries | Unset or set `PR_MERGE_FACTS_POST` to anything but `true`. |
-| Stop the facts workflow | Unset or set `PR_MERGE_FACTS_ENABLED` to anything but `true`. |
+| Stop posting, keep dry-run summaries | Set `PR_MERGE_FACTS_POST` to `false`. |
+| Stop the facts workflow | Set `PR_MERGE_FACTS_ENABLED` to `false`. |
 | Remove existing facts comments | Delete the comments that start with `Facts for head`. They contain the hidden marker `hip-ep-merge-facts`. |
-| Stop Copilot reviews | Disable Copilot code review for the repository in the Copilot settings, or stop requesting it on PRs. |
+| Stop Copilot reviews | Remove the Copilot code review rule from the `main-branch protection` ruleset, or disable Copilot code review in the Copilot settings. |
 
 Turning off the facts workflow needs no code change and takes effect on the next
 event.
