@@ -96,3 +96,26 @@ def test_no_model_api_or_secret_is_used(workflow):
     assert "secrets." not in text
     assert "PR_REVIEW_" not in text
     assert "run_review" not in text
+
+
+SELF_TEST_WORKFLOW = WORKFLOW.with_name("pr-review-tools-test.yml")
+
+
+def test_self_test_workflow_is_unprivileged_and_runs_the_pr_own_files():
+    # pr-merge-facts.yml runs from the default branch, so it cannot test a change to
+    # itself. This workflow does, and it runs pull request code, so it must use the
+    # plain pull_request event with a read-only token and no secrets.
+    text = SELF_TEST_WORKFLOW.read_text(encoding="utf-8")
+    data = yaml.safe_load(text)
+    triggers = data.get(True, data.get("on"))
+    assert set(triggers) == {"pull_request"}
+    assert "pull_request_target" not in text
+    assert "secrets." not in text
+    perms = data["permissions"]
+    assert set(perms) <= {"contents", "checks"}
+    assert all(value == "read" for value in perms.values())
+    paths = triggers["pull_request"]["paths"]
+    assert "tools/pr-review/**" in paths
+    assert ".github/workflows/pr-merge-facts.yml" in paths
+    # It must not post, comment, or review.
+    assert "createComment" not in text and "gh pr " not in text

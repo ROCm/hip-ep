@@ -50,6 +50,17 @@ It posts or updates one comment marked `<!-- hip-ep-merge-facts -->`.
 5. The comment is posted or updated unless `PR_MERGE_FACTS_POST` is `false`, in
    which case it is written to the job summary (dry run).
 
+### Testing a change to the tooling
+
+The facts workflow runs from the default branch, so a pull request that adds or
+edits it (or `tools/pr-review/`) never runs its own copy.
+[`pr-review-tools-test.yml`](../.github/workflows/pr-review-tools-test.yml) covers
+that. It uses the plain `pull_request` event, so it runs the pull request's own
+files, and only when those paths change. It runs the `tools/pr-review` unit tests
+and a dry run of `preflight.py` against the pull request. The facts appear in the
+job summary and nothing is posted. Its token is read-only (`contents: read`,
+`checks: read`) and it uses no secrets.
+
 ## Security model
 
 The workflow runs from the default branch with a write-scoped job token, so it

@@ -32,6 +32,10 @@ to confirm what that means for this repository.
 
 ## Steps
 
+0. **Check the tooling on the enablement PR.** *PR review tools test* runs on any
+   pull request that changes `tools/pr-review/` or the facts workflow, including this
+   one. Its job summary shows the unit-test result and a dry run of the facts for the
+   PR. The facts workflow itself cannot run until it is on the default branch.
 1. **Optional: dry run first.** Before merging, set variable `PR_MERGE_FACTS_POST=false`.
    The facts then appear only in the job summary of the *PR merge-state facts*
    workflow run, not on the PR.
