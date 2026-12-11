@@ -18,6 +18,7 @@ fusion for the EP, `hip-rocmlir-compiler`, `rocmlir-pipeline` and the
 
 ```
 func.func(hip-merge-sibling-matmuls)
+func.func(hip-rocmlir-max-pool-as-views)
 func.func(hip-hoist-pointwise-over-views)
 func.func(hip-rocmlir-prepare-quant)
 func.func(hip-fuse-rocmlir-elementwise)
