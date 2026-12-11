@@ -5060,7 +5060,7 @@ gqa_paged_flash_prefill_v6x_kernel(
 // softmax itself and keeps P^T in registers for O^T = V^T P^T over its own D
 // rows. K and V tiles are staged once per block for all HB heads.
 // ---------------------------------------------------------------------
-template <int BKV, int ND, int HB, int D = 256, bool PAGED = false>
+template <int BKV, int ND, int HB, int D = 256, bool PAGED = false, bool HAS_WINDOW = false>
 __device__ __forceinline__ void gqa_flash_prefill_v8x_body(
     const _Float16* __restrict__ Q,       // [B, sq, Hq, D]
     const _Float16* __restrict__ Kcache,  // [B, G, max_seq, D]
@@ -5069,7 +5069,7 @@ __device__ __forceinline__ void gqa_flash_prefill_v8x_body(
     int B_count, int Hq, int G, int sq, int skv, int max_seq, int past_len,
     float scale,
     const _Float16* __restrict__ head_sink,  // [num_heads] or null
-    int num_heads, int smooth_softmax, GqaPagedArgs pg = {})
+    int num_heads, int smooth_softmax, int local_window_size, GqaPagedArgs pg = {})
 {
     constexpr int NW        = ND * HB;
     constexpr int kWmmaTile = 16;
@@ -5171,6 +5171,13 @@ __device__ __forceinline__ void gqa_flash_prefill_v8x_body(
             t_end = num_tiles - t_begin < split_tiles ? num_tiles : t_begin + split_tiles;
         }
     }
+    if constexpr (HAS_WINDOW) {
+        // Tiles wholly below the window of this Q tile's first row hold no visible key;
+        // a slice that lies entirely below it runs no tile and publishes an empty partial.
+        const Position kv_lo_tile = Position(past_len) + q_start - local_window_size + 1;
+        const int t_window = kv_lo_tile > 0 ? int(kv_lo_tile / BKV) : 0;
+        if (t_window > t_begin) t_begin = t_window;
+    }
 
     // K/V staging (KvStage) as in v6x (kGqaSplitKv: the next tile's K in
     // flight through the scores, its V through the softmax and the value
@@ -5246,10 +5253,12 @@ __device__ __forceinline__ void gqa_flash_prefill_v8x_body(
     const _Float16* K_frag_base = &K_lds[wmma_lane * K_STR + dt0 * 16];
     const _Float16* V_frag_base = &V_lds[(dt0 * 16 + wmma_lane) * VT_STR];
     Chunks pf, pv;
-    load_k(pf, t_begin * BKV);
-    load_v(pv, t_begin * BKV);
-    commit_k(pf, t_begin * BKV);
-    commit_v(pv, t_begin * BKV);
+    if (t_begin < t_end) {
+        load_k(pf, t_begin * BKV);
+        load_v(pv, t_begin * BKV);
+        commit_k(pf, t_begin * BKV);
+        commit_v(pv, t_begin * BKV);
+    }
     __syncthreads();
     if (t_begin + 1 < t_end) {
         load_k(pf, (t_begin + 1) * BKV);
@@ -5303,14 +5312,19 @@ __device__ __forceinline__ void gqa_flash_prefill_v8x_body(
             }
         }
 
-        const bool need_mask = (Position(kv0) + BKV > skv) || (Position(kv0) + BKV - 1 > Position(past_len) + q_start);
+        bool need_mask = (Position(kv0) + BKV > skv) || (Position(kv0) + BKV - 1 > Position(past_len) + q_start);
+        if constexpr (HAS_WINDOW)
+            need_mask = need_mask ||
+                        (kv0 < Position(past_len) + q_start + ROWS - local_window_size);
         if (need_mask) {
             #pragma unroll
             for (int sj = 0; sj < S_TILES_J; ++sj)
                 #pragma unroll
                 for (int e = 0; e < kAcc; ++e) {
                     const int kv_pos = kv0 + sj * 16 + hipdnn_wmma_acc_row(pair, e);
-                    if (kv_pos >= skv || kv_pos > abs_q) S_reg[sj][e] = -INFINITY;
+                    bool masked = (kv_pos >= skv || kv_pos > abs_q);
+                    if constexpr (HAS_WINDOW) masked = masked || (kv_pos < abs_q - local_window_size + 1);
+                    if (masked) S_reg[sj][e] = -INFINITY;
                 }
         }
 
@@ -5443,12 +5457,12 @@ gqa_flash_prefill_v8x_kernel(
     const _Float16* __restrict__ head_sink,  // [num_heads] or null
     int num_heads, int smooth_softmax)
 {
-  gqa_flash_prefill_v8x_body<BKV, ND, HB, D, false>(Q,Kcache,Vcache,O,B_count,Hq,G,
-      sq,skv,max_seq,past_len,scale,head_sink,num_heads,smooth_softmax);
+  gqa_flash_prefill_v8x_body<BKV, ND, HB, D, false, false>(Q,Kcache,Vcache,O,B_count,Hq,G,
+      sq,skv,max_seq,past_len,scale,head_sink,num_heads,smooth_softmax,0);
 }
 
 // Page carries its own launch payload; the device math remains shared.
-template <int BKV, int ND, int HB, int D = 256>
+template <int BKV, int ND, int HB, int D = 256, bool HAS_WINDOW = false>
 __global__ void __launch_bounds__(32 * ND * HB)
 gqa_paged_flash_prefill_v8x_kernel(
     const _Float16* __restrict__ Q,       // [B, sq, Hq, D]
@@ -5458,10 +5472,10 @@ gqa_paged_flash_prefill_v8x_kernel(
     int B_count, int Hq, int G, int sq, int skv, int max_seq, int past_len,
     float scale,
     const _Float16* __restrict__ head_sink,  // [num_heads] or null
-    int num_heads, int smooth_softmax, GqaPagedArgs pg)
+    int num_heads, int smooth_softmax, int local_window_size, GqaPagedArgs pg)
 {
-  gqa_flash_prefill_v8x_body<BKV, ND, HB, D, true>(Q,Kcache,Vcache,O,B_count,Hq,G,
-      sq,skv,max_seq,past_len,scale,head_sink,num_heads,smooth_softmax,pg);
+  gqa_flash_prefill_v8x_body<BKV, ND, HB, D, true, HAS_WINDOW>(Q,Kcache,Vcache,O,B_count,Hq,G,
+      sq,skv,max_seq,past_len,scale,head_sink,num_heads,smooth_softmax,local_window_size,pg);
 }
 
 // ---------------------------------------------------------------------
@@ -5692,7 +5706,7 @@ static inline void dispatchPrefillV8x(
     _Float16* O, int B, int Hq, int G, int sq, int skv, int max_seq,
     int past_len, float scale,
     const _Float16* head_sink, int num_heads, int smooth_softmax,
-    bool log_config = true, GqaPagedArgs pg = {})
+    int local_window_size = 0, bool log_config = true, GqaPagedArgs pg = {})
 {
     static const bool s_log_cfg = gqa_autotune_log_enabled() || custom_kernels_debug_enabled();
     if (s_log_cfg && (!PAGED || log_config))
@@ -5707,10 +5721,17 @@ static inline void dispatchPrefillV8x(
     #define LAUNCH_V8X(BKV_, ND_, HB_)                                          \
             do { \
                 if constexpr (PAGED) { \
-                    gqa_paged_flash_prefill_v8x_kernel<BKV_, ND_, HB_, D> \
-                    <<<grid, 32 * ND_ * HB_, smem, stream>>>( \
-                    Q, Kcache, Vcache, O, B, Hq, G, sq, skv, max_seq, past_len, \
-                    scale, head_sink, num_heads, smooth_softmax, pg); \
+                    if (D == 256 && local_window_size > 0) { \
+                        gqa_paged_flash_prefill_v8x_kernel<BKV_, ND_, HB_, D, (D == 256)> \
+                        <<<grid, 32 * ND_ * HB_, smem, stream>>>( \
+                        Q, Kcache, Vcache, O, B, Hq, G, sq, skv, max_seq, past_len, \
+                        scale, head_sink, num_heads, smooth_softmax, local_window_size, pg); \
+                    } else { \
+                        gqa_paged_flash_prefill_v8x_kernel<BKV_, ND_, HB_, D, false> \
+                        <<<grid, 32 * ND_ * HB_, smem, stream>>>( \
+                        Q, Kcache, Vcache, O, B, Hq, G, sq, skv, max_seq, past_len, \
+                        scale, head_sink, num_heads, smooth_softmax, 0, pg); \
+                    } \
                 } else { \
                     gqa_flash_prefill_v8x_kernel<BKV_, ND_, HB_, D> \
                     <<<grid, 32 * ND_ * HB_, smem, stream>>>( \
@@ -6558,7 +6579,6 @@ GqaPagedConfig gqa_paged_default(const hip_paged_attention_f16_desc& d) {
   return {0,d.head_dim==96?64:32,hb,4/hb,d.head_dim==64&&long_query?2:1,0};
 }
 bool gqa_paged_config_valid(const hip_paged_attention_f16_desc& d,GqaPagedConfig c) {
-  if(d.phase==HIP_PAGED_ATTENTION_PREFILL&&d.head_dim==256&&d.local_window_size>0) return false;
   GqaPagedConfig configs[kPagedMaxConfigs];const int n=pagedConfigs(d,configs);
   for(int i=0;i<n;++i) if(pagedEqual(c,configs[i])) return true;
   return false;
@@ -6620,9 +6640,9 @@ int gqa_paged_attention_f16_launch(void* stream_ptr, const hip_paged_attention_f
       const int slices=config.splits==1?gqa_paged_prefill_slices(d,&slice_keys):1;
       if(slices>1){sliced.prefill_partial=partial;sliced.prefill_splits=slices;sliced.prefill_split_keys=slice_keys;}
       if(d.head_dim==256)
-        dispatchPrefillV8x<true>({config.nd,config.hb,config.bkv},stream,Q,K,V,O,d.batch,d.num_heads,d.kv_num_heads,d.tokens,1,1,0,scale,nullptr,0,0,false,sliced);
+        dispatchPrefillV8x<true>({config.nd,config.hb,config.bkv},stream,Q,K,V,O,d.batch,d.num_heads,d.kv_num_heads,d.tokens,1,1,0,scale,nullptr,0,0,d.local_window_size,false,sliced);
       else
-        dispatchPrefillV8x<true,128>({config.nd,config.hb,config.bkv},stream,Q,K,V,O,d.batch,d.num_heads,d.kv_num_heads,d.tokens,1,1,0,scale,nullptr,0,0,false,sliced);
+        dispatchPrefillV8x<true,128>({config.nd,config.hb,config.bkv},stream,Q,K,V,O,d.batch,d.num_heads,d.kv_num_heads,d.tokens,1,1,0,scale,nullptr,0,0,0,false,sliced);
       if(slices>1){
         if(hipGetLastError()!=hipSuccess)return HIP_PAGED_ATTENTION_HIP_ERROR;
         const dim3 grid(unsigned(d.tokens),unsigned(d.num_heads));

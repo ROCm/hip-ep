@@ -2819,7 +2819,7 @@
           "write_conflict requires at least two q>0 requests; picks stable pair, lowers larger past and aliases append-start page. B2 with two active requests is supported.",
           "cum_start/cum_end/cum_order/negative_past/decode_length/post_overflow/table_small/bad_page/position/write_conflict/workspace/workspace_alignment/alias/pool_alias/tensor_alignment/null_rotary require T>0.",
           "decode_length requires T>=2 and supported decode head geometry. table_small requires M*S<2147483647. position requires at least one active post>1. position/null_rotary normalize full-D split-half RoPE.",
-          "d256_window is prefill-only. Host descriptor rejection cases may use T=0; ordinary all-empty cases remain valid."
+          "Host descriptor rejection cases may use T=0; ordinary all-empty cases remain valid."
         ],
         "checks": [
           "batch > 0 and num_heads > 0 and kv_num_heads > 0 and num_heads % kv_num_heads == 0",
@@ -3180,7 +3180,6 @@
               "nan_softcap",
               "interleaved",
               "partial_rotary",
-              "d256_window",
               "geometry",
               "write_conflict",
               "null_rotary",
@@ -3221,7 +3220,7 @@
           "write_conflict requires at least two q>0 requests; picks stable pair, lowers larger past and aliases append-start page. B2 with two active requests is supported.",
           "cum_start/cum_end/cum_order/negative_past/decode_length/post_overflow/table_small/bad_page/position/write_conflict/workspace/workspace_alignment/alias/pool_alias/tensor_alignment/null_rotary require T>0.",
           "decode_length requires T>=2 and supported decode head geometry. table_small requires M*S<2147483647. position requires at least one active post>1. position/null_rotary normalize full-D split-half RoPE.",
-          "d256_window is prefill-only. Host descriptor rejection cases may use T=0; ordinary all-empty cases remain valid."
+          "Host descriptor rejection cases may use T=0; ordinary all-empty cases remain valid."
         ],
         "checks": [
           "batch > 0 and num_heads > 0 and kv_num_heads > 0 and num_heads % kv_num_heads == 0",
@@ -3586,7 +3585,6 @@
               "mrope_dim",
               "mrope_scale",
               "mrope_null",
-              "d256_window",
               "output_alignment",
               "pool_alignment"
             ]
