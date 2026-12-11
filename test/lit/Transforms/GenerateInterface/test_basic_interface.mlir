@@ -30,8 +30,16 @@
 // --- inference_init calls state init, forwarding the C config pointer ---
 // CHECK-LABEL: llvm.func @inference_init(
 // CHECK-SAME:  %[[OUT:[^:]+]]: !llvm.ptr, %[[FS:[^:]+]]: !llvm.ptr, %[[CFG:[^:]+]]: !llvm.ptr) -> i32
-// CHECK:   llvm.call @hipdnn_ep_state_init_with_fs(%[[OUT]], %[[FS]], %{{.*}}, %{{.*}}, %[[CFG]])
-// CHECK:   llvm.call @hipdnn_ep_log_device_memory
+// CHECK:   %[[RC:[0-9]+]] = llvm.call @hipdnn_ep_state_init_with_fs(%[[OUT]], %[[FS]], %{{.*}}, %{{.*}}, %[[CFG]])
+// CHECK-NEXT:   %[[ZERO:[0-9]+]] = llvm.mlir.constant(0 : i32) : i32
+// CHECK-NEXT:   %[[FAILED:[0-9]+]] = llvm.icmp "ne" %[[RC]], %[[ZERO]] : i32
+// CHECK-NEXT:   llvm.cond_br %[[FAILED]], ^[[ERR:bb[0-9]+]], ^[[OK:bb[0-9]+]]
+// CHECK-NEXT: ^[[OK]]:
+// CHECK-NEXT:   %[[STATE:[0-9]+]] = llvm.load %[[OUT]] : !llvm.ptr -> !llvm.ptr
+// CHECK-NEXT:   llvm.call @hipdnn_ep_log_device_memory(%[[STATE]]) : (!llvm.ptr) -> ()
+// CHECK-NEXT:   llvm.return %[[RC]] : i32
+// CHECK-NEXT: ^[[ERR]]:
+// CHECK-NEXT:   llvm.return %[[RC]] : i32
 
 // --- inference_compute stages inputs and calls main_graph (2-arg ABI) ---
 // CHECK-LABEL: llvm.func @inference_compute
