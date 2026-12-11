@@ -668,6 +668,98 @@ struct GgmlDenseMatmulOpLowering
   }
 };
 
+/// Rows, cells, picks, and the scores', blocks' and extra cells' extents (0
+/// for an absent one).
+/// The tokens are q's second extent, the keys k's; the heads and width q's
+/// last two, static.
+struct LightningIndexerOpLowering
+    : public ConvertOpToLLVMPattern<LightningIndexerOp> {
+  using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
+
+  LogicalResult
+  matchAndRewrite(LightningIndexerOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Location loc = op.getLoc();
+    auto qType = cast<MemRefType>(op.getQ().getType());
+    auto kType = cast<MemRefType>(op.getK().getType());
+    auto maskType = cast<MemRefType>(op.getMask().getType());
+    return callWrapper(
+        op, kWrapLightningIndexer, adaptor.getCtx(),
+        {adaptor.getQ(), adaptor.getK(), adaptor.getWeights(),
+         adaptor.getMask(), adaptor.getOutput()},
+        {getMemRefDimSize(qType, 1, adaptor.getQ(), rewriter, loc),
+         createI64(rewriter, loc, qType.getDimSize(2)),
+         createI64(rewriter, loc, qType.getDimSize(3)),
+         getMemRefDimSize(kType, 1, adaptor.getK(), rewriter, loc),
+         getMemRefDimSize(maskType, 2, adaptor.getMask(), rewriter, loc),
+         createI64(rewriter, loc, kType.getElementType().isF16() ? 2 : 4),
+         createI64(rewriter, loc, maskType.getElementType().isF16() ? 2 : 4)},
+        rewriter);
+  }
+};
+
+/// The rows are the input's leading extents folded; N and k the last of the
+/// input's and the output's.
+struct SelectTopKOpLowering : public ConvertOpToLLVMPattern<SelectTopKOp> {
+  using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
+
+  LogicalResult
+  matchAndRewrite(SelectTopKOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Location loc = op.getLoc();
+    auto inputType = cast<MemRefType>(op.getInput().getType());
+    auto outputType = cast<MemRefType>(op.getOutput().getType());
+    const int64_t rank = inputType.getRank();
+    Value rows = createI64(rewriter, loc, 1);
+    for (int64_t dimension : llvm::seq<int64_t>(rank - 1))
+      rows = LLVM::MulOp::create(rewriter, loc, rows,
+                                 getMemRefDimSize(inputType, dimension,
+                                                  adaptor.getInput(), rewriter,
+                                                  loc));
+    return callWrapper(op, kWrapSelectTopK, adaptor.getCtx(),
+                       {adaptor.getInput(), adaptor.getOutput()},
+                       {rows,
+                        getMemRefDimSize(inputType, rank - 1,
+                                         adaptor.getInput(), rewriter, loc),
+                        getMemRefDimSize(outputType, rank - 1,
+                                         adaptor.getOutput(), rewriter, loc)},
+                       rewriter);
+  }
+};
+
+struct TopKMaskOpLowering : public ConvertOpToLLVMPattern<TopKMaskOp> {
+  using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
+
+  LogicalResult
+  matchAndRewrite(TopKMaskOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Location loc = op.getLoc();
+    auto dimension = [&](Value value, Value descriptor, int64_t index) {
+      if (!value)
+        return createI64(rewriter, loc, 0);
+      return getMemRefDimSize(cast<MemRefType>(value.getType()), index,
+                              descriptor, rewriter, loc);
+    };
+    auto outputType = cast<MemRefType>(op.getOutput().getType());
+    return callWrapper(
+        op, kWrapTopKMask, adaptor.getCtx(),
+        {adaptor.getMask(), adaptor.getTopK(), adaptor.getOutput()},
+        {dimension(op.getOutput(), adaptor.getOutput(), 0),
+         dimension(op.getOutput(), adaptor.getOutput(), 1),
+         dimension(op.getMask(), adaptor.getMask(), 0),
+         dimension(op.getTopK(), adaptor.getTopK(), 1),
+         optionalPointer(op.getScore(), adaptor.getScore(), rewriter, loc),
+         dimension(op.getScore(), adaptor.getScore(), 1),
+         optionalPointer(op.getBlocks(), adaptor.getBlocks(), rewriter, loc),
+         dimension(op.getBlocks(), adaptor.getBlocks(), 0),
+         dimension(op.getBlocks(), adaptor.getBlocks(), 1),
+         optionalPointer(op.getExtra(), adaptor.getExtra(), rewriter, loc),
+         dimension(op.getExtra(), adaptor.getExtra(), 1),
+         createI64(rewriter, loc, outputType.getElementType().isF16() ? 2 : 4)},
+        rewriter);
+  }
+};
+
 // The cache shape gives C, G and D; the query B, S and H; the mask's batch is
 // 1 or B. The mask's and the output's S go along for the wrapper to check
 // against the query's.
@@ -728,7 +820,7 @@ struct TokenMajorGqaOpLowering
 
 void populateKQuantLoweringPatterns(const LLVMTypeConverter &converter,
                                     RewritePatternSet &patterns) {
-  patterns.add<QuantizeQ8_1OpLowering, SkipRmsNormQ8_1OpLowering, KQuantMatmulOpLowering, KQuantMatmulQ8_1OpLowering, KQuantSwigluQ8_1OpLowering, KQuantMulMatIdQ8_1OpLowering, KQuantMulMatIdSwigluQ8_1OpLowering, KQuantMulMatIdWeightedSumQ8_1OpLowering, KQuantGetRowsOpLowering, GatedDeltaNetGgmlOpLowering, GatedDeltaNetGgmlCacheOpLowering, SsmScanOpLowering, StridedGatherOpLowering, MoeRouteOpLowering, GatedDeltaNetGgmlPackedOpLowering, QuantizeQ8_1RowScaledOpLowering, GgmlDenseMatmulOpLowering, TokenMajorGqaOpLowering>(converter);
+  patterns.add<QuantizeQ8_1OpLowering, SkipRmsNormQ8_1OpLowering, KQuantMatmulOpLowering, KQuantMatmulQ8_1OpLowering, KQuantSwigluQ8_1OpLowering, KQuantMulMatIdQ8_1OpLowering, KQuantMulMatIdSwigluQ8_1OpLowering, KQuantMulMatIdWeightedSumQ8_1OpLowering, KQuantGetRowsOpLowering, GatedDeltaNetGgmlOpLowering, GatedDeltaNetGgmlCacheOpLowering, SsmScanOpLowering, StridedGatherOpLowering, MoeRouteOpLowering, GatedDeltaNetGgmlPackedOpLowering, QuantizeQ8_1RowScaledOpLowering, GgmlDenseMatmulOpLowering, LightningIndexerOpLowering, SelectTopKOpLowering, TopKMaskOpLowering, TokenMajorGqaOpLowering>(converter);
 }
 
 } // namespace hip

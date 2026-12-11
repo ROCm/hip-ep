@@ -107,9 +107,10 @@ hyper-connections and sparse attention too: `DSV4_HC_PRE` and `DSV4_HC_POST`
 (the streams mixed into a block's input and its output back into them, as
 `hip.hyper_connection_pre_mix` and `hip.hyper_connection_post_mix`),
 `LIGHTNING_INDEXER` (the indexer's scores: two products around a ReLU, plus the
-mask) and `TOP_K_MASK` (a mask that keeps the picked blocks' cells, a scatter
-of the picks into each row), with `TOP_K` of more than 32 a row (each row
-sorted whole) or as many as the row (each row's indices). Whatever it does not
+mask; one stream's as `hip.lightning_indexer`, one kernel) and `TOP_K_MASK` (a
+mask that keeps the picked blocks' cells, `hip.top_k_mask`), with `TOP_K` of
+more than 32 a row (of F32 by a radix selection, others by sorting each row
+whole) or as many as the row (each row's indices). Whatever it does not
 compile, ggml-hip runs (`HIPEP_BACKEND_OPS` narrows what it compiles, as a
 model it takes in part).
 

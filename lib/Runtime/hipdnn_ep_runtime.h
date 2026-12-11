@@ -2269,6 +2269,31 @@ int wrap_kquant_mul_mat_id_weighted_sum_q8_1(
     int64_t selected_experts, int64_t expert_count, int64_t N, int64_t K,
     int64_t format_id, const void *bias);
 
+// hip.lightning_indexer: scores [tokens, keys] of q [tokens, heads, width]
+// against k [keys, width] (k_bytes 2: f16, 4: f32), weighted by weights
+// [tokens, heads], plus mask [mask_rows (1 or tokens), keys] (mask_bytes).
+int wrap_lightning_indexer(RuntimeState *state, const float *q, const void *k,
+                           const float *weights, const void *mask,
+                           float *output, int64_t tokens, int64_t heads,
+                           int64_t width, int64_t keys, int64_t mask_rows,
+                           int64_t k_bytes, int64_t mask_bytes);
+
+// hip.select_top_k: per row of `rows` F32 rows of n, the I32 indices of its
+// k largest, in no order.
+int wrap_select_top_k(RuntimeState *state, const float *input, int32_t *output,
+                      int64_t rows, int64_t n, int64_t k);
+
+// GGML's TOP_K_MASK (hip_custom_kernels.h, hip_top_k_mask): output [rows,
+// cells] of element_bytes 2 (f16) or 4 (f32), mask [mask_rows, cells], picks
+// [rows, picks]; score [rows, score_width], blocks [block_count, members] and
+// extra [rows, extra_width] optional (null).
+int wrap_top_k_mask(RuntimeState *state, const void *mask, const int32_t *top_k,
+                    void *output, int64_t rows, int64_t cells,
+                    int64_t mask_rows, int64_t picks, const float *score,
+                    int64_t score_width, const int32_t *blocks,
+                    int64_t block_count, int64_t members, const int32_t *extra,
+                    int64_t extra_width, int64_t element_bytes);
+
 // hip.ggml_dense_matmul: `rows` F32 rows of K by `weight` [N, K] (data type
 // `weight_type`: HIPDNN_EP_DATATYPE_FLOAT, _HALF or _BFLOAT16) into output
 // [rows, N]; a few

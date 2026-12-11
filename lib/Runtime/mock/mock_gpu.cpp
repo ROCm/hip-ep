@@ -1167,6 +1167,46 @@ int wrap_ggml_dense_matmul(RuntimeState *state, const float *input,
   return 0;
 }
 
+int wrap_lightning_indexer(RuntimeState *state, const float *q, const void *k,
+                           const float *weights, const void *mask,
+                           float *output, int64_t tokens, int64_t heads,
+                           int64_t width, int64_t keys, int64_t mask_rows,
+                           int64_t k_bytes, int64_t mask_bytes) {
+  (void)mask_rows, (void)k_bytes, (void)mask_bytes;
+  if (!state || !q || !k || !weights || !mask || !output)
+    return -1;
+  MOCK_PRINT("[MOCK] wrap_lightning_indexer(tokens=%lld, heads=%lld, "
+             "width=%lld, keys=%lld)\n",
+             (long long)tokens, (long long)heads, (long long)width,
+             (long long)keys);
+  return 0;
+}
+
+int wrap_select_top_k(RuntimeState *state, const float *input, int32_t *output,
+                      int64_t rows, int64_t n, int64_t k) {
+  if (!state || !input || !output)
+    return -1;
+  MOCK_PRINT("[MOCK] wrap_select_top_k(rows=%lld, n=%lld, k=%lld)\n",
+             (long long)rows, (long long)n, (long long)k);
+  return 0;
+}
+
+int wrap_top_k_mask(RuntimeState *state, const void *mask, const int32_t *top_k,
+                    void *output, int64_t rows, int64_t cells,
+                    int64_t mask_rows, int64_t picks, const float *score,
+                    int64_t score_width, const int32_t *blocks,
+                    int64_t block_count, int64_t members, const int32_t *extra,
+                    int64_t extra_width, int64_t element_bytes) {
+  (void)mask_rows, (void)picks, (void)score, (void)score_width, (void)blocks;
+  (void)block_count, (void)members, (void)extra, (void)extra_width;
+  (void)element_bytes;
+  if (!state || !mask || !top_k || !output)
+    return -1;
+  MOCK_PRINT("[MOCK] wrap_top_k_mask(rows=%lld, cells=%lld)\n", (long long)rows,
+             (long long)cells);
+  return 0;
+}
+
 int wrap_token_major_gqa(RuntimeState *state, const float *query,
                          const void *key_cache, const void *value_cache,
                          const void *mask, float *output, int64_t batch_count,

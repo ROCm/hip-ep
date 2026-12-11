@@ -192,6 +192,10 @@ registerHipBufferizableOpInterfaceModels(DialectRegistry &registry) {
     MoeRouteOp::attachInterface<HipDstBufferizableModel<MoeRouteOp>>(*ctx);
     GatedDeltaNetGgmlPackedOp::attachInterface<
         HipDstBufferizableModel<GatedDeltaNetGgmlPackedOp>>(*ctx);
+    LightningIndexerOp::attachInterface<
+        HipDstBufferizableModel<LightningIndexerOp>>(*ctx);
+    SelectTopKOp::attachInterface<HipDstBufferizableModel<SelectTopKOp>>(*ctx);
+    TopKMaskOp::attachInterface<HipDstBufferizableModel<TopKMaskOp>>(*ctx);
     TokenMajorGqaOp::attachInterface<HipDstBufferizableModel<TokenMajorGqaOp>>(
         *ctx);
     ResizeOp::attachInterface<HipDstBufferizableModel<ResizeOp>>(*ctx);

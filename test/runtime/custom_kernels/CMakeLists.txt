@@ -29,6 +29,7 @@ foreach(arch IN ITEMS gfx1151 gfx11-generic)
       skip_rms_norm_q8_1_test.hip
       ssm_scan_test.hip
       strided_gather_test.hip
+      sparse_attention_test.hip
       token_major_gqa_test.hip)
     get_filename_component(name "${source}" NAME_WE)
     set(target "${name}-${arch}")
