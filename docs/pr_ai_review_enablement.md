@@ -33,7 +33,9 @@ the current GitHub Copilot settings for the repository.
    until `PR_MERGE_FACTS_ENABLED` is `true`.
 2. **Enable Copilot code review** for the repository, and decide whether it runs
    automatically on new pull requests. Confirm in the current GitHub Copilot
-   settings. Copilot comments are advisory and are not a required check.
+   settings. Copilot comments are advisory and are not a required check. Keep
+   "Allow Copilot to approve pull requests" off: Copilot may comment, but approval
+   comes only from a human reviewer.
 3. **Turn on dry run for the facts.** Set variable `PR_MERGE_FACTS_ENABLED=true` and
    leave `PR_MERGE_FACTS_POST` unset. The facts appear only in the job summary of
    the *PR merge-state facts* workflow run.

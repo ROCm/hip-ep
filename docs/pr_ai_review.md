@@ -28,6 +28,9 @@ the head and on `main`.
   edits them is reviewed under the edited version.
 - Copilot is a reviewer for the repository's Copilot settings, not a required
   check. Copilot comments cannot block a merge.
+- AI review may comment but must not approve. Only a human reviewer approves a
+  pull request, so Copilot's approval must stay off ("Allow Copilot to approve pull
+  requests" in the Copilot settings).
 - GitHub Copilot is the only model service that reads this repository's code for
   the first-round review. Sending code to any other service needs separate
   maintainer approval (see [CONTRIBUTING.md](../CONTRIBUTING.md#automated-first-round-review)).

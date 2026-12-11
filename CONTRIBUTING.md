@@ -116,7 +116,7 @@ Automated review output is advisory. Two kinds are in scope:
 
 When enabled by the maintainers, GitHub Copilot code review reviews pull requests using the repository's [Copilot instructions](.github/copilot-instructions.md), which are the only copy of the PR review checklist. A workflow also posts one comment of merge-state facts.
 
-- Copilot's comments are a first pass for the author and human reviewers. They are not an approval, a change request, or a required check, and they cannot merge or block a PR.
+- Copilot's comments are a first pass for the author and human reviewers. Copilot may comment, but it must not approve. Only a human reviewer approves a pull request. Copilot's comments are not a change request or a required check, and they cannot merge or block a PR.
 - Copilot can be wrong. Verify each comment against the code before acting on it.
 - Merge-state facts (behind-main, merge conflicts, CI on the PR head) are computed by a script, not by a model.
 - The facts workflow reads the diff as data and never builds or runs PR code. It uses only the job token and no model API key.
