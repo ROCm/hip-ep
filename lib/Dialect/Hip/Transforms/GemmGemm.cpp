@@ -437,10 +437,6 @@ static bool fuseGemmGemmPair(RocMlirOp second, int &counter,
   return false;
 }
 
-// The head dims the attention merge takes. rocMLIR tiles larger ones, but no
-// test compiles or measures them.
-static constexpr int64_t kMaxAttentionHeadDim = 256;
-
 // Both gemms read a floating-point type. With matrix acceleration fusing
 // always pays. Without it (f32) the fused kernel is slower per flop, so it
 // pays only when the score matrix is larger than `f32MinScoreBytes`, the
