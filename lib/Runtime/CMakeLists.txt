@@ -158,10 +158,124 @@ else()
 endif()
 
 # ============================================================================
+# STEP 2b: wrap_gemm offline LUT (real/gemm_lut/README.md)
+# ============================================================================
+# real/gemm_lut/lut/<arch>.json -> gemm_lut_tables.inc, the rows gemm_lut.h
+# looks up, with pure CMake (string(JSON)) so the build needs no Python and no
+# generated source is committed. configure_file(COPYONLY) leaves the file alone
+# when the tables did not change. test/runtime's test-gemm-lut includes the
+# same file through GEMM_LUT_INC_DIR.
+set(GEMM_LUT_INC_DIR ${CMAKE_CURRENT_BINARY_DIR}/gemm_lut CACHE INTERNAL
+    "Directory of the generated wrap_gemm LUT tables")
+file(GLOB _gemm_lut_jsons CONFIGURE_DEPENDS
+    ${CMAKE_CURRENT_SOURCE_DIR}/real/gemm_lut/lut/*.json)
+list(SORT _gemm_lut_jsons)
+set(_gemm_lut_type_f16 0)
+set(_gemm_lut_type_f32 1)
+set(_gemm_lut_type_f64 2)
+set(_gemm_lut_type_bf16 3)
+set(_gemm_lut_rows "")
+set(_gemm_lut_tables "")
+set(_gemm_lut_count 0)
+foreach(_json IN LISTS _gemm_lut_jsons)
+    file(READ ${_json} _doc)
+    string(JSON _schema GET "${_doc}" schema_version)
+    if(NOT _schema EQUAL 1)
+        message(FATAL_ERROR "${_json}: schema_version ${_schema}; this build reads 1")
+    endif()
+    string(JSON _arch GET "${_doc}" gpu_arch)
+    string(JSON _ver GET "${_doc}" hipblaslt_version)
+    string(JSON _rev GET "${_doc}" hipblaslt_revision)
+    string(JSON _n_entries LENGTH "${_doc}" entries)
+    if(_n_entries EQUAL 0)
+        continue()
+    endif()
+    set(_sym "kGemmLutRows${_gemm_lut_count}")
+    string(APPEND _gemm_lut_rows
+        "// ${_arch}, hipBLASLt ${_ver} ${_rev}\n"
+        "static const GemmLutRow ${_sym}[] = {\n")
+    math(EXPR _last "${_n_entries} - 1")
+    foreach(_i RANGE ${_last})
+        string(JSON _e GET "${_doc}" entries ${_i})
+        foreach(_f m n k trans_a trans_b type bias solution kernel_hash)
+            string(JSON _v_${_f} GET "${_e}" ${_f})
+        endforeach()
+        foreach(_f m n k solution)
+            if(NOT _v_${_f} MATCHES "^[0-9]+$")
+                message(FATAL_ERROR "${_json}: entry ${_i} has ${_f} '${_v_${_f}}'")
+            endif()
+        endforeach()
+        foreach(_f trans_a trans_b)
+            if(NOT _v_${_f} MATCHES "^[01]$")
+                message(FATAL_ERROR "${_json}: entry ${_i} has ${_f} '${_v_${_f}}'")
+            endif()
+        endforeach()
+        set(_type_code "${_gemm_lut_type_${_v_type}}")
+        if(_type_code STREQUAL "")
+            message(FATAL_ERROR "${_json}: entry ${_i} has type '${_v_type}'")
+        endif()
+        if(NOT _v_kernel_hash MATCHES "^0x[0-9a-f]+$")
+            message(FATAL_ERROR
+                "${_json}: entry ${_i} has kernel_hash '${_v_kernel_hash}'")
+        endif()
+        if(_v_bias)
+            set(_bias 1)
+        else()
+            set(_bias 0)
+        endif()
+        string(APPEND _gemm_lut_rows
+            "    {${_v_m}, ${_v_n}, ${_v_k}, ${_v_trans_a}, ${_v_trans_b}, "
+            "${_type_code}, ${_bias}, ${_v_solution}, ${_v_kernel_hash}ULL},\n")
+    endforeach()
+    string(APPEND _gemm_lut_rows "};\n")
+    string(APPEND _gemm_lut_tables
+        "    {\"${_arch}\", ${_ver}, \"${_rev}\", ${_sym},\n"
+        "     sizeof(${_sym}) / sizeof(${_sym}[0])},\n")
+    math(EXPR _gemm_lut_count "${_gemm_lut_count} + 1")
+endforeach()
+if(_gemm_lut_count EQUAL 0)
+    set(_gemm_lut_tables "    {\"\", 0, \"\", nullptr, 0},\n")
+endif()
+file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/gemm_lut_tables.inc.tmp
+    "// Generated from lib/Runtime/real/gemm_lut/lut/*.json by "
+    "lib/Runtime/CMakeLists.txt; do not edit, do not commit.\n"
+    "${_gemm_lut_rows}"
+    "static const GemmLutTable kGemmLutTables[] = {\n${_gemm_lut_tables}};\n"
+    "static const size_t kGemmLutTableCount = ${_gemm_lut_count};\n")
+configure_file(${CMAKE_CURRENT_BINARY_DIR}/gemm_lut_tables.inc.tmp
+    ${GEMM_LUT_INC_DIR}/gemm_lut_tables.inc COPYONLY)
+message(STATUS "wrap_gemm LUT: ${_gemm_lut_count} table(s) from real/gemm_lut/lut")
+
+# The sweep that measures those tables, built against the runtime's SDK so it
+# times the hipBLASLt that ships; installed with the other developer tools.
+# The hipBLASLt headers need clang (MSVC rejects hipblaslt-ext.hpp), so it is
+# compiled like the runtime bitcode, by CLANG_EXECUTABLE. The binary goes to
+# gemm_lut/: without an executable suffix it would otherwise share its path
+# with the gemm-lut-sweep target.
+if(NOT BUILD_MOCK_RUNTIME AND NOT HIPDNN_EP_DISABLE_VENDOR_BLAS AND THEROCK_DIST)
+    set(GEMM_LUT_SWEEP
+        ${GEMM_LUT_INC_DIR}/gemm-lut-sweep${CMAKE_EXECUTABLE_SUFFIX})
+    add_custom_command(
+        OUTPUT ${GEMM_LUT_SWEEP}
+        COMMAND ${CLANG_EXECUTABLE} --driver-mode=g++ -O2 -std=c++17
+                -D__HIP_PLATFORM_AMD__ -D_CRT_SECURE_NO_WARNINGS
+                -I ${THEROCK_DIST}/include
+                ${CMAKE_CURRENT_SOURCE_DIR}/real/gemm_lut/tools/gemm_lut_sweep.cpp
+                -L ${THEROCK_DIST}/lib -lhipblaslt -lamdhip64
+                -o ${GEMM_LUT_SWEEP}
+        DEPENDS real/gemm_lut/tools/gemm_lut_sweep.cpp
+        COMMENT "Building gemm-lut-sweep"
+        VERBATIM)
+    add_custom_target(gemm-lut-sweep ALL DEPENDS ${GEMM_LUT_SWEEP})
+    install(PROGRAMS ${GEMM_LUT_SWEEP} DESTINATION bin)
+endif()
+
+# ============================================================================
 # STEP 3: Generate LLVM Bitcode from Runtime Modules
 # ============================================================================
 
-# Macro to compile a single C++ file to bitcode
+# Macro to compile a single C++ file to bitcode. Further arguments are headers
+# only this source includes, added to its dependencies.
 macro(compile_to_bitcode SOURCE_FILE OUTPUT_BC)
     # Build include flags
     # NOTE: -I and path are separate list items to handle paths with spaces
@@ -217,6 +331,7 @@ macro(compile_to_bitcode SOURCE_FILE OUTPUT_BC)
     if(NOT BUILD_MOCK_RUNTIME)
         list(APPEND COMPILE_FLAGS "-DHIPDNN_EP_REAL_RUNTIME=1")
         list(APPEND COMPILE_FLAGS "-I" "${CMAKE_CURRENT_SOURCE_DIR}/real")
+        list(APPEND COMPILE_FLAGS "-I" "${GEMM_LUT_INC_DIR}")
 
         # Add custom_kernels include directory
         list(APPEND COMPILE_FLAGS "-I" "${CMAKE_SOURCE_DIR}/lib/Runtime/Kernels/include")
@@ -279,6 +394,7 @@ macro(compile_to_bitcode SOURCE_FILE OUTPUT_BC)
                 ${CMAKE_CURRENT_SOURCE_DIR}/chrome_trace.h
                 ${CMAKE_CURRENT_SOURCE_DIR}/debug_log.h
                 ${IMPL_DEPS}
+                ${ARGN}
                 ${CMAKE_BINARY_DIR}/schemas/model_metadata_generated.h
         COMMENT "Compiling ${SOURCE_FILE} to bitcode"
         VERBATIM
@@ -350,7 +466,9 @@ if(NOT BUILD_MOCK_RUNTIME)
     compile_to_bitcode(real/qdq.cpp runtime_qdq.bc)
     compile_to_bitcode(real/causal_conv_with_state.cpp runtime_causal_conv_with_state.bc)
     compile_to_bitcode(real/test_hip_from_dll.cpp test_hip_from_dll.bc)
-    compile_to_bitcode(real/gemm.cpp runtime_gemm.bc)
+    compile_to_bitcode(real/gemm.cpp runtime_gemm.bc
+        ${CMAKE_CURRENT_SOURCE_DIR}/real/gemm_lut.h
+        ${GEMM_LUT_INC_DIR}/gemm_lut_tables.inc)
     compile_to_bitcode(real/where.cpp runtime_where.bc)
     compile_to_bitcode(real/equal.cpp runtime_equal.bc)
     compile_to_bitcode(real/or.cpp runtime_or.bc)
