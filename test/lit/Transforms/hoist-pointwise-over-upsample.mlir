@@ -315,3 +315,79 @@ func.func @chain_has_another_reader(%ctx: !hip.context, %a: tensor<1x8x4x4xf16>,
   %y = hip.add(%ctx) ins(%da, %db : tensor<1x2x8x8xf16>, tensor<1x2x8x8xf16>) outs(%e : tensor<1x2x8x8xf16>) -> tensor<1x2x8x8xf16>
   return %y, %da : tensor<1x2x8x8xf16>, tensor<1x2x8x8xf16>
 }
+
+// A broadcast (hip.expand) and a scalar: the multiply and the add run on the
+// per-channel input, and the result is broadcast once.
+// CHECK-LABEL: func.func @scalar_ops_over_expand
+// CHECK-SAME: (%[[CTX:[^:, ]+]]: !hip.context, %[[A:[^:, ]+]]: tensor<1x8x1x1xf16>, %[[C:[^:, ]+]]: tensor<f16>)
+// CHECK: %[[M:.*]] = hip.mul(%[[CTX]]) ins(%[[A]], %[[C]] : tensor<1x8x1x1xf16>, tensor<f16>) outs(%{{.*}} : tensor<1x8x1x1xf16>)
+// CHECK: %[[S:.*]] = hip.add(%[[CTX]]) ins(%[[M]], %[[C]] : tensor<1x8x1x1xf16>, tensor<f16>) outs(%{{.*}} : tensor<1x8x1x1xf16>)
+// CHECK: %[[Y:.*]] = hip.expand(%[[CTX]]) ins(%[[S]], %{{.*}} : tensor<1x8x1x1xf16>, tensor<4xi64>) outs(%{{.*}} : tensor<1x8x16x16xf16>)
+// CHECK-NOT: hip.expand
+// CHECK: return %[[Y]]
+func.func @scalar_ops_over_expand(%ctx: !hip.context, %a: tensor<1x8x1x1xf16>,
+                                  %c: tensor<f16>) -> tensor<1x8x16x16xf16> {
+  %shape = hip.constant {value = dense<[1, 8, 16, 16]> : tensor<4xi64>} : tensor<4xi64>
+  %e0 = tensor.empty() : tensor<1x8x16x16xf16>
+  %x = hip.expand(%ctx) ins(%a, %shape : tensor<1x8x1x1xf16>, tensor<4xi64>) outs(%e0 : tensor<1x8x16x16xf16>) : tensor<1x8x16x16xf16>
+  %e1 = tensor.empty() : tensor<1x8x16x16xf16>
+  %m = hip.mul(%ctx) ins(%x, %c : tensor<1x8x16x16xf16>, tensor<f16>) outs(%e1 : tensor<1x8x16x16xf16>) -> tensor<1x8x16x16xf16>
+  %e2 = tensor.empty() : tensor<1x8x16x16xf16>
+  %y = hip.add(%ctx) ins(%m, %c : tensor<1x8x16x16xf16>, tensor<f16>) outs(%e2 : tensor<1x8x16x16xf16>) -> tensor<1x8x16x16xf16>
+  return %y : tensor<1x8x16x16xf16>
+}
+
+// Two broadcasts of two tensors to one shape, written with two shape
+// constants of equal value: the add runs once on the inputs.
+// CHECK-LABEL: func.func @add_of_two_expands
+// CHECK-SAME: (%[[CTX:[^:, ]+]]: !hip.context, %[[A:[^:, ]+]]: tensor<4x1xf32>, %[[B:[^:, ]+]]: tensor<4x1xf32>)
+// CHECK: %[[S:.*]] = hip.add(%[[CTX]]) ins(%[[A]], %[[B]] : tensor<4x1xf32>, tensor<4x1xf32>) outs(%{{.*}} : tensor<4x1xf32>)
+// CHECK: %[[Y:.*]] = hip.expand(%[[CTX]]) ins(%[[S]], %{{.*}} : tensor<4x1xf32>, tensor<2xi64>) outs(%{{.*}} : tensor<4x6xf32>)
+// CHECK-NOT: hip.expand
+// CHECK: return %[[Y]]
+func.func @add_of_two_expands(%ctx: !hip.context, %a: tensor<4x1xf32>,
+                              %b: tensor<4x1xf32>) -> tensor<4x6xf32> {
+  %sa = hip.constant {value = dense<[4, 6]> : tensor<2xi64>} : tensor<2xi64>
+  %ea = tensor.empty() : tensor<4x6xf32>
+  %xa = hip.expand(%ctx) ins(%a, %sa : tensor<4x1xf32>, tensor<2xi64>) outs(%ea : tensor<4x6xf32>) : tensor<4x6xf32>
+  %sb = hip.constant {value = dense<[4, 6]> : tensor<2xi64>} : tensor<2xi64>
+  %eb = tensor.empty() : tensor<4x6xf32>
+  %xb = hip.expand(%ctx) ins(%b, %sb : tensor<4x1xf32>, tensor<2xi64>) outs(%eb : tensor<4x6xf32>) : tensor<4x6xf32>
+  %e = tensor.empty() : tensor<4x6xf32>
+  %y = hip.add(%ctx) ins(%xa, %xb : tensor<4x6xf32>, tensor<4x6xf32>) outs(%e : tensor<4x6xf32>) -> tensor<4x6xf32>
+  return %y : tensor<4x6xf32>
+}
+
+// KEEP: the shape constants differ ([4, 6] and [1, 6]). Both give a 4x6
+// result here, but the pass compares operands, not what they broadcast to,
+// so the add stays.
+// CHECK-LABEL: func.func @expands_with_other_shapes
+// CHECK: hip.expand
+// CHECK: hip.expand
+// CHECK: hip.add
+func.func @expands_with_other_shapes(%ctx: !hip.context, %a: tensor<4x1xf32>,
+                                     %b: tensor<4x1xf32>) -> tensor<4x6xf32> {
+  %sa = hip.constant {value = dense<[4, 6]> : tensor<2xi64>} : tensor<2xi64>
+  %ea = tensor.empty() : tensor<4x6xf32>
+  %xa = hip.expand(%ctx) ins(%a, %sa : tensor<4x1xf32>, tensor<2xi64>) outs(%ea : tensor<4x6xf32>) : tensor<4x6xf32>
+  %sb = hip.constant {value = dense<[1, 6]> : tensor<2xi64>} : tensor<2xi64>
+  %eb = tensor.empty() : tensor<4x6xf32>
+  %xb = hip.expand(%ctx) ins(%b, %sb : tensor<4x1xf32>, tensor<2xi64>) outs(%eb : tensor<4x6xf32>) : tensor<4x6xf32>
+  %e = tensor.empty() : tensor<4x6xf32>
+  %y = hip.add(%ctx) ins(%xa, %xb : tensor<4x6xf32>, tensor<4x6xf32>) outs(%e : tensor<4x6xf32>) -> tensor<4x6xf32>
+  return %y : tensor<4x6xf32>
+}
+
+// KEEP: the other operand is a full tensor, not a broadcast.
+// CHECK-LABEL: func.func @expand_and_full_tensor
+// CHECK: %[[X:.*]] = hip.expand
+// CHECK: hip.add(%{{.*}}) ins(%[[X]], %{{.*}} : tensor<4x6xf32>, tensor<4x6xf32>)
+func.func @expand_and_full_tensor(%ctx: !hip.context, %a: tensor<4x1xf32>,
+                                  %b: tensor<4x6xf32>) -> tensor<4x6xf32> {
+  %sa = hip.constant {value = dense<[4, 6]> : tensor<2xi64>} : tensor<2xi64>
+  %ea = tensor.empty() : tensor<4x6xf32>
+  %xa = hip.expand(%ctx) ins(%a, %sa : tensor<4x1xf32>, tensor<2xi64>) outs(%ea : tensor<4x6xf32>) : tensor<4x6xf32>
+  %e = tensor.empty() : tensor<4x6xf32>
+  %y = hip.add(%ctx) ins(%xa, %b : tensor<4x6xf32>, tensor<4x6xf32>) outs(%e : tensor<4x6xf32>) -> tensor<4x6xf32>
+  return %y : tensor<4x6xf32>
+}

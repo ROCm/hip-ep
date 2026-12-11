@@ -227,6 +227,13 @@ def HoistPointwiseOverUpsamplePass
     upsampled operands, all shapes static; an integer divide or modulo is left
     in place.
 
+    A hip.expand counts as such an op: a broadcast copies each input element
+    along the axes it grows, so `OP(Expand(x), scalar)` becomes
+    `Expand(OP(x, scalar))`, and a static Tile, which lowers to a broadcast
+    between reshapes, is covered as a chain. Two broadcasts are the same move
+    when their shape operands are the same value or inline constants of the
+    same value.
+
     The same holds for a chain of such ops in which each is the only reader of
     the one before: the op moves in front of the part of the chain that all
     its operands share. A chain that keeps the element count is taken when two
@@ -237,8 +244,17 @@ def HoistPointwiseOverUpsamplePass
 
     Pipeline placement: in the shared ONNX-to-HIP head, after
     `--convert-onnx-to-hip`, so that on the rocMLIR path the fusion sees the
-    op next to the producer of the upsample input.
+    op next to the producer of the upsample input. The head runs it with
+    `over-broadcasts=false`: a rocMLIR kernel reads a broadcast as a view, so
+    an op on the broadcast tensor costs no launch there, while the hoisted op
+    leaves the epilogue of the kernel it was in and becomes a kernel of its
+    own (mask arithmetic behind an Expand next to a matmul, say). The default
+    flow runs the pass once more behind the head with broadcasts taken.
   }];
+  let options = [
+    Option<"hoistOverBroadcasts", "over-broadcasts", "bool", /*default=*/"true",
+           "Also move a pointwise op in front of a hip.expand">,
+  ];
   let dependentDialects = ["mlir::tensor::TensorDialect"];
 }
 

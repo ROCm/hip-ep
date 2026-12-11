@@ -28,11 +28,13 @@
 // shrinks the same way and the kernel count is unchanged.
 //
 // The pass does not name hip.resize: it takes any op that implements
-// ElementMoveOpInterface and moves elements, and a chain of such ops in which
-// each is the only reader of the one before. An elementwise op commutes with
-// such a chain when every one of its tensor operands is either a single
-// element or the result of the same chain (same ops, attributes and other
-// operands) of an input of one type.
+// ElementMoveOpInterface and moves elements, a hip.expand (a broadcast copies
+// each input element along the axes it grows), and a chain of such ops in
+// which each is the only reader of the one before. A pointwise op on a
+// broadcast tensor and a scalar, Mul(Expand(x), 2), runs on x. An elementwise
+// op commutes with such a chain when every one of its tensor operands is either
+// a single element or the result of the same chain (same ops, attributes and
+// other operands) of an input of one type.
 //
 // The chain need not grow the tensor when two operands come through it. A
 // DepthToSpace is a reshape, a transpose and a reshape, and
@@ -72,20 +74,59 @@ namespace mlir::hip {
 
 namespace {
 
-/// The one operand `move` copies its result elements from, or null when
-/// `move` does more than copy the elements of one operand.
-static OpOperand *getMovedOperand(ElementMoveOpInterface move) {
-  if (!move.movesElements() || move->getNumResults() != 1)
+/// The one operand that `move` copies its result elements from, or null when
+/// `move` does more than copy the elements of one operand. A move is an op
+/// of ElementMoveOpInterface that moves elements, or a hip.expand: a
+/// broadcast copies each input element along the axes it grows. hip.expand
+/// does not implement the interface, whose other users would also rebuild
+/// it on 8-bit types; this pass keeps the element type.
+/// With `overBroadcasts` false a hip.expand is not a move.
+static OpOperand *getMovedOperand(Operation *move, bool overBroadcasts = true) {
+  if (!move || move->getNumResults() != 1)
     return nullptr;
-  SmallVector<OpOperand *> moved = move.getMovedOperands();
+  if (auto expand = dyn_cast<ExpandOp>(move))
+    return overBroadcasts ? &expand.getInputMutable() : nullptr;
+  auto interface = dyn_cast<ElementMoveOpInterface>(move);
+  if (!interface || !interface.movesElements())
+    return nullptr;
+  SmallVector<OpOperand *> moved = interface.getMovedOperands();
   return moved.size() == 1 ? moved.front() : nullptr;
+}
+
+/// `move` again, on `input` of the type it read.
+static Value cloneMove(RewriterBase &rewriter, Operation *move, Value input) {
+  Type elementType =
+      cast<RankedTensorType>(move->getResult(0).getType()).getElementType();
+  if (auto interface = dyn_cast<ElementMoveOpInterface>(move))
+    return interface.cloneWithElementType(rewriter, input, elementType);
+  auto expand = cast<ExpandOp>(move);
+  Value init = tensor::EmptyOp::create(
+      rewriter, expand.getLoc(),
+      cast<RankedTensorType>(expand.getOutput().getType()).getShape(),
+      elementType);
+  Operation *clone = rewriter.clone(*expand);
+  clone->setOperand(expand.getInputMutable().getOperandNumber(), input);
+  clone->setOperand(expand.getOutputMutable().getOperandNumber(), init);
+  return clone->getResult(0);
+}
+
+/// Whether `lhs` and `rhs` are the same value, or inline constants of the
+/// same value: the shapes of two broadcasts are separate constants until CSE.
+static bool isSameValue(Value lhs, Value rhs) {
+  if (lhs == rhs)
+    return true;
+  auto lhsConst = lhs.getDefiningOp<ConstantOp>();
+  auto rhsConst = rhs.getDefiningOp<ConstantOp>();
+  return lhsConst && rhsConst && lhs.getType() == rhs.getType() &&
+         lhsConst.getValueAttr() &&
+         lhsConst.getValueAttr() == rhsConst.getValueAttr();
 }
 
 /// Whether `lhs` and `rhs` place the same input position at each output
 /// position: the same op with the same attributes and result type, reading
 /// inputs of one type. Their destinations hold no data yet, and any other
 /// operand must be the same value.
-static bool isSameMove(ElementMoveOpInterface lhs, ElementMoveOpInterface rhs) {
+static bool isSameMove(Operation *lhs, Operation *rhs) {
   if (lhs->getName() != rhs->getName() ||
       lhs->getAttrDictionary() != rhs->getAttrDictionary() ||
       lhs->getNumOperands() != rhs->getNumOperands() ||
@@ -103,7 +144,7 @@ static bool isSameMove(ElementMoveOpInterface lhs, ElementMoveOpInterface rhs) {
         (lhsDps && lhsDps.isDpsInit(&lhs->getOpOperand(index)))) {
       if (!sameType)
         return false;
-    } else if (lhsOperand != rhsOperand) {
+    } else if (!isSameValue(lhsOperand, rhsOperand)) {
       return false;
     }
   }
@@ -113,12 +154,12 @@ static bool isSameMove(ElementMoveOpInterface lhs, ElementMoveOpInterface rhs) {
 /// The moves that produce `value`, from the last one back, while each moves
 /// the elements of one static operand and has `reader` (for the last one) or
 /// the move after it as its only reader.
-static SmallVector<ElementMoveOpInterface> getMoveChain(Value value,
-                                                        Operation *reader) {
-  SmallVector<ElementMoveOpInterface> chain;
-  while (auto move = value.getDefiningOp<ElementMoveOpInterface>()) {
+static SmallVector<Operation *> getMoveChain(Value value, Operation *reader,
+                                             bool overBroadcasts) {
+  SmallVector<Operation *> chain;
+  while (Operation *move = value.getDefiningOp()) {
     auto type = dyn_cast<RankedTensorType>(value.getType());
-    OpOperand *moved = getMovedOperand(move);
+    OpOperand *moved = getMovedOperand(move, overBroadcasts);
     if (!moved || !type || !type.hasStaticShape() ||
         !llvm::all_of(value.getUsers(),
                       [&](Operation *user) { return user == reader; }))
@@ -133,7 +174,7 @@ static SmallVector<ElementMoveOpInterface> getMoveChain(Value value,
 /// Rebuilds `op` on the inputs of the move chains that feed it and replays
 /// one chain on its result. Returns false, leaving the IR unchanged, when
 /// `op` does not commute with its producers or would not gain.
-static bool hoist(Operation *op, RewriterBase &rewriter) {
+static bool hoist(Operation *op, RewriterBase &rewriter, bool overBroadcasts) {
   auto dps = dyn_cast<DestinationStyleOpInterface>(op);
   if (!dps || dps.getNumDpsInits() != 1 || op->getNumResults() != 1)
     return false;
@@ -149,7 +190,7 @@ static bool hoist(Operation *op, RewriterBase &rewriter) {
   // the result of a chain of moves that this op is the only reader of. The
   // chains are compared from the op back, and the part they all share moves
   // behind the op.
-  SmallVector<SmallVector<ElementMoveOpInterface>, 2> chains;
+  SmallVector<SmallVector<Operation *>, 2> chains;
   SmallVector<OpOperand *, 2> movedInputs;
   for (OpOperand *input : dps.getDpsInputOperands()) {
     auto type = dyn_cast<RankedTensorType>(input->get().getType());
@@ -159,7 +200,7 @@ static bool hoist(Operation *op, RewriterBase &rewriter) {
       continue;
     if (type != resultType)
       return false;
-    chains.push_back(getMoveChain(input->get(), op));
+    chains.push_back(getMoveChain(input->get(), op, overBroadcasts));
     if (chains.back().empty())
       return false;
     movedInputs.push_back(input);
@@ -167,7 +208,7 @@ static bool hoist(Operation *op, RewriterBase &rewriter) {
   if (chains.empty())
     return false;
   size_t depth = chains.front().size();
-  for (ArrayRef<ElementMoveOpInterface> chain : ArrayRef(chains).drop_front()) {
+  for (ArrayRef<Operation *> chain : ArrayRef(chains).drop_front()) {
     depth = std::min(depth, chain.size());
     for (size_t i = 0; i < depth; ++i)
       if (chain[i] != chains.front()[i] &&
@@ -178,12 +219,12 @@ static bool hoist(Operation *op, RewriterBase &rewriter) {
   }
   if (depth == 0)
     return false;
-  for (SmallVector<ElementMoveOpInterface> &chain : chains)
+  for (SmallVector<Operation *> &chain : chains)
     chain.resize(depth);
-  ArrayRef<ElementMoveOpInterface> first = chains.front();
+  ArrayRef<Operation *> first = chains.front();
   llvm::SmallSetVector<Operation *, 4> moves;
-  for (ArrayRef<ElementMoveOpInterface> chain : chains)
-    for (ElementMoveOpInterface move : chain)
+  for (ArrayRef<Operation *> chain : chains)
+    for (Operation *move : chain)
       moves.insert(move);
 
   auto rootType = dyn_cast<RankedTensorType>(
@@ -222,8 +263,8 @@ static bool hoist(Operation *op, RewriterBase &rewriter) {
   hoisted->getResult(0).setType(rootType);
   // The chain again, from the root to the op.
   Value moved = hoisted->getResult(0);
-  for (ElementMoveOpInterface move : llvm::reverse(first))
-    moved = move.cloneWithElementType(rewriter, moved, elementType);
+  for (Operation *move : llvm::reverse(first))
+    moved = cloneMove(rewriter, move, moved);
 
   rewriter.replaceOp(op, moved);
   // Each chain was collected from its end, where the op was the only reader,
@@ -255,7 +296,7 @@ void HoistPointwiseOverUpsamplePass::runOnOperation() {
   });
   IRRewriter rewriter(&getContext());
   for (Operation *op : candidates)
-    if (hoist(op, rewriter))
+    if (hoist(op, rewriter, hoistOverBroadcasts))
       ++NumOpsHoisted;
 }
 
