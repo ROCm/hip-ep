@@ -129,9 +129,9 @@ fused result differs from them by at most the rounding of the conv output
 (times the scale and the post-activation slope), and is closer to fp32. Even
 W and a 4-byte aligned residual (checked by the runtime) let each output
 pair's residual load as one 32-bit word. Register use equals that of the
-instances without the residual (4,1,1,1,0 class: 255 VGPRs, no spill;
-8,1,1,0,1: 193; 8,1,1,1,0: 32 VGPRs spilled against 30; 4,1,1,1,0 without
-C16: 8, as the general instance).
+instances without the residual, with no spill (gfx1151: 4,1,1,1,0 256 VGPRs
+with and without C16; 8,1,1,0,1 215; 8,1,1,1,0 250). The residual instances
+take the same 2-D grid and z continuation.
 
 The op lowers to `wrap_winograd_conv_fused` and
 `hip_winograd_f23_conv_f16_fused` (variants bit 2). A fused op never runs an
