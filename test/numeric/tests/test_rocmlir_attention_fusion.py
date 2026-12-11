@@ -393,3 +393,74 @@ class TestAttentionFusionRepeatedBlocks:
         ) / np.sqrt(d)
         compare_outputs(actual, [y, s2], **_TOL[dtype])
         _expect_merged_f16(rocmlir)
+
+
+def _check_rel_pos(rocmlir, dtype, bh, s, d, *, seed):
+    """SAM-style decomposed relative-position attention:
+    ``softmax(view(view(q * scale @ kᵀ, [bh, s, w, w]) + rel_h + rel_w,
+    [bh, s, s])) @ v`` with ``rel_h`` of shape [bh, s, w, 1] and ``rel_w`` of
+    shape [bh, s, 1, w] (s = w * w)."""
+    w = int(round(s**0.5))
+    assert w * w == s
+    tp = np_to_onnx_type(dtype)
+    inputs = [
+        helper.make_tensor_value_info("q", tp, [bh, s, d]),
+        helper.make_tensor_value_info("k", tp, [bh, s, d]),
+        helper.make_tensor_value_info("v", tp, [bh, s, d]),
+        helper.make_tensor_value_info("rel_h", tp, [bh, s, w, 1]),
+        helper.make_tensor_value_info("rel_w", tp, [bh, s, 1, w]),
+    ]
+    outputs = [helper.make_tensor_value_info("y", tp, [bh, s, d])]
+    nodes = [
+        helper.make_node("Mul", ["q", "scale"], ["qs"]),
+        helper.make_node("Transpose", ["k"], ["kt"], perm=[0, 2, 1]),
+        helper.make_node("MatMul", ["qs", "kt"], ["s"]),
+        helper.make_node("Reshape", ["s", "grid"], ["g"]),
+        helper.make_node("Add", ["g", "rel_h"], ["gh"]),
+        helper.make_node("Add", ["gh", "rel_w"], ["ghw"]),
+        helper.make_node("Reshape", ["ghw", "flat"], ["l"]),
+        helper.make_node("Softmax", ["l"], ["p"], axis=-1),
+        helper.make_node("MatMul", ["p", "v"], ["y"]),
+    ]
+    inits = [
+        _scale_init(dtype, d),
+        helper.make_tensor("grid", TensorProto.INT64, [4], [bh, s, w, w]),
+        helper.make_tensor("flat", TensorProto.INT64, [3], [bh, s, s]),
+    ]
+    model = make_model_from_nodes(nodes, inputs, outputs, initializers=inits)
+
+    rng = np.random.default_rng(seed)
+    q, k, v = (rng.standard_normal((bh, s, d)).astype(dtype) for _ in range(3))
+    rel_h = (rng.standard_normal((bh, s, w, 1)) * 0.5).astype(dtype)
+    rel_w = (rng.standard_normal((bh, s, 1, w)) * 0.5).astype(dtype)
+    actual = rocmlir.run(model, [q, k, v, rel_h, rel_w])
+
+    q64, k64, v64 = (t.astype(np.float64) for t in (q, k, v))
+    scale = np.float64(dtype(1.0 / np.sqrt(d)))
+    logits = (q64 * scale) @ k64.transpose(0, 2, 1)
+    logits = logits.reshape(bh, s, w, w) + rel_h + rel_w
+    logits = logits.reshape(bh, s, s)
+    logits -= logits.max(axis=-1, keepdims=True)
+    p = np.exp(logits)
+    p /= p.sum(axis=-1, keepdims=True)
+    compare_outputs(actual, [p @ v64], **_TOL[dtype])
+
+
+class TestAttentionFusionRelPos:
+    """Scores reshaped around a relative-position bias before the softmax
+    (matcher relaxation adapted from AMD-SPE/hip-ep-2#7). The reshapes keep the
+    score rows, so the merge takes them, and the f32 cutoff still applies."""
+
+    @pytest.mark.parametrize("bh,s", [(6, 196), (2, 1024)])
+    def test_f16(self, rocmlir, bh, s):
+        _check_rel_pos(rocmlir, np.float16, bh, s, 64, seed=0x5A3 + s)
+        _expect_merged_f16(rocmlir)
+
+    @pytest.mark.parametrize("bh,s", [(2, 196), (8, 1024)])
+    def test_f32(self, rocmlir, bh, s):
+        _check_rel_pos(rocmlir, np.float32, bh, s, 64, seed=0x5A4 + s)
+        score_bytes = bh * s * s * 4
+        if "f32" in rocmlir.accel_types or score_bytes > _F32_MIN_SCORE_BYTES:
+            _expect_merged(rocmlir)
+        else:
+            _expect_apart(rocmlir)

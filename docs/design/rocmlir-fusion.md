@@ -511,8 +511,17 @@ lowers to `rock.attention`. The gates are:
   the score rows, keeps the three kernels.
 - The scores and the probabilities have no other reader, and the second gemm
   does not transpose the probabilities.
+- Between the first gemm and the softmax sit only pointwise ops and
+  reshapes, in the first kernel or (reshapes) on the host, and the softmax's
+  last dim is the first gemm's n with as many elements as the gemm result.
+  A reshape keeps the row-major order, so each softmax row is still one score
+  row; this admits a relative-position bias added to the scores viewed as
+  [batch, rows, h, w] (rocMLIR folds the views and adds into the attention's
+  pre-softmax region). A transpose, slice or broadcast of the scores keeps
+  the three kernels.
 - Between the softmax and the second gemm sit only reshapes that regroup the
-  batch dims (rows and columns unchanged) and at most one cast. A cast there
+  batch dims (rows and columns unchanged, in the second kernel or on the
+  host) and at most one cast. A cast there
   must be matched by a cast to the softmax type in the first kernel (f16
   gemm, cast to f32, f32 softmax, cast to f16, f16 gemm), and the softmax
   type must then be f32: HipToTosa computes an f16 or bf16 softmax in f32
@@ -551,25 +560,33 @@ a split writes them as f16 unless this merge keeps them on chip. The pass option
 `decompose-f16` is therefore false in the EP when the merge is off
 (`HIPDNN_EP_ROCMLIR_NO_ATTENTION=1`) or the target does not list f16 in
 `gemm-gemm-accel-types`, and every f16 op, decode included, stays on the runtime
-kernel. f32 always splits, because the runtime kernel cannot run it. A split
-that the merge still declines, a head dim above 256 for one, keeps f16 scores in
+kernel. f32 always splits, because the runtime kernel cannot run it. The merge
+takes head dims of at most 256, so an f16 op whose query or value head dim is
+wider stays on the runtime kernel too: its split would keep f16 scores in
 memory.
 
 The fusion outlines and merges only the entry block of `main_graph`, so the pass
 splits an f16 op only there. An f16 op in an outlined If or Loop body stays on
-the runtime kernel. The pass also keeps an f16 op whose scale f16 cannot hold
-exactly as a normal number, since the runtime kernel scales in fp32. That
-includes the default 1/sqrt(head_dim) unless the head dim is a power of four:
-head dim 64 (0.125) splits, head dim 128 does not. Head dim 72, as in the Qwen
-vision encoder, does not either, so a prefill threshold cannot split it; only an
-op with an exact explicit `scale` (for example 0.125) is eligible. The standalone
+the runtime kernel. The scale is an f32 constant for f16 too (see below), so
+any scale splits, including the default 1/sqrt(head_dim). The standalone
 `rocmlir-pipeline` passes the fusion no accel types, so it runs the pass with
 `decompose-f16=false`.
 
-The merge keeps the scores in fp32 on chip. It skips the f16 rounding of the
-score matrix that the same graph written as separate matmuls would apply, so
-its result is closer to the exact one, and it matches the runtime kernel. The
-fusion tests compare against an fp64 reference for that reason.
+An f16 split casts the scores to f32 directly after the first matmul (f16
+matmul, cast to f32, f32 scale, f32 softmax, cast to f16, f16 matmul). The
+merge accepts that cast pair (see the gates above), and HipToTosa adds no
+casts of its own around an f32 softmax. rocMLIR's attention lowering narrows
+the f32 accumulator of the first gemm to the matmul's f16 result type before
+the pre-softmax region, which then starts with the cast back to f32. The
+fast-math pass of rocMLIR's kernel pipeline folds that narrow-and-widen pair,
+so the accumulator reaches the scale and the softmax in f32 and a dot product
+above the f16 maximum stays finite. Any f16 op between the first matmul and
+the cast, such as an f16 scale, would sit between the two casts and keep the
+narrowing: such a score overflows to infinity and the softmax returns NaN.
+The merged result therefore skips the f16 rounding of the score matrix that
+the same graph written as separate matmuls would apply, so it is closer to the
+exact one and matches the runtime kernel. The fusion tests compare against an
+fp64 reference for that reason.
 
 ## Options
 

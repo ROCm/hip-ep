@@ -275,8 +275,6 @@ class TestMultiHeadAttention:
         the runtime flash path and is covered by the other tests. f16 splits
         only where the attention merge keeps its scores in fp32, so on a
         target that does not accelerate f16 that case stays on the runtime op.
-        Head dim 16 makes the default scale (0.25) exact in f16, which the f16
-        split requires.
         """
         batch, num_heads, head_dim = 1, 2, 16
         model = _make_mha_model(
@@ -301,11 +299,13 @@ class TestMultiHeadAttention:
         """An f16 score that overflows f16 must not turn the output into NaN.
 
         head_dim=16, q = 128 everywhere, keys 128 and 0: the first dot product
-        is 262144 (65536 after the exact f16 scale 0.25), which f16 cannot
-        hold, but the runtime kernel (and the merged rock.attention) keep
-        scores in fp32 and the softmax then picks the first key. A split that
-        wrote f16 scores would return NaN. With the attention merge off the
-        op must stay on the runtime kernel.
+        is 262144 (65536 after the scale 0.25), which f16 cannot hold, but
+        the runtime kernel keeps scores in fp32, and so does the merged
+        rock.attention: the split casts the f16 scores to f32 directly after
+        the first matmul, which cancels rocMLIR's narrowing of the f32
+        accumulator. The softmax then picks the first key. A split that
+        narrowed the scores to f16 would return NaN. With the attention merge
+        off the op must stay on the runtime kernel.
         """
         if no_attention:
             monkeypatch.setenv("HIPDNN_EP_ROCMLIR_NO_ATTENTION", "1")
@@ -317,8 +317,11 @@ class TestMultiHeadAttention:
         _, _, v = _qkv_inputs(batch, 1, seq_kv, num_heads, head_dim)
         actual = rocmlir_session.run(model, [q, k, v])
         assert np.isfinite(actual[0]).all()
-        if no_attention:
-            _expect_path(rocmlir_session, decomposed=False)
+        decomposed = not no_attention and _f16_merges(rocmlir_session)
+        _expect_path(rocmlir_session, decomposed=decomposed)
+        if decomposed:
+            # One attention kernel: the scores never leave the chip.
+            rocmlir_session.expect(merged=1, host=0)
         # The softmax picks the first key exactly, so the output is its value.
         expected = v[:, :1, :]
         compare_outputs(actual, [expected], atol=1e-2, rtol=1e-2, cos_threshold=0.999)
@@ -380,19 +383,18 @@ class TestMultiHeadAttention:
         compare_outputs(actual, expected, atol=1e-2, rtol=1e-2, cos_threshold=0.999)
 
     @pytest.mark.parametrize("head_dim,scale", [(128, 0.0), (16, 0.12506103515625)])
-    def test_f16_inexact_scale_keeps_runtime_kernel(
-        self, rocmlir_session, head_dim, scale
-    ):
-        """An f16 decode whose scale f16 would round stays on the runtime op.
+    def test_f16_inexact_scale_splits(self, rocmlir_session, head_dim, scale):
+        """An f16 decode whose scale f16 would round still splits.
 
-        1/sqrt(128) and 0.12506103515625 (0.125 in f16) are not exact in f16;
-        the runtime kernel scales in fp32.
+        1/sqrt(128) and 0.12506103515625 (0.125 in f16) are not exact in f16,
+        but the split scales the f32 scores with an f32 constant, as the
+        runtime kernel does.
         """
         batch, seq_kv, num_heads = 1, 8, 2
         model = _make_mha_model(batch, 1, seq_kv, num_heads, head_dim, scale=scale)
         q, k, v = _qkv_inputs(batch, 1, seq_kv, num_heads, head_dim)
         actual, expected = rocmlir_session.run_sample(model, [q, k, v])
-        _expect_path(rocmlir_session, decomposed=False)
+        _expect_path(rocmlir_session, decomposed=_f16_merges(rocmlir_session))
         compare_outputs(actual, expected, atol=1e-2, rtol=1e-2, cos_threshold=0.999)
 
 
