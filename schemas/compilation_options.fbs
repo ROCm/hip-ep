@@ -31,6 +31,10 @@ table CompilationOptions {
   // HIPDNN_EP_ROCMLIR and HIPDNN_EP_ROCMLIR_AUTOTUNE (hip-compiler and other
   // callers without provider options).
   rocmlir: RocMlirSelection;
+  // Leave CalledValuePropagation out of the LLVM pipeline: it only annotates
+  // indirect calls, and is slow on one huge function of direct calls (a
+  // ggml split's).
+  skip_called_value_propagation: bool = false;
 }
 
 root_type CompilationOptions;
