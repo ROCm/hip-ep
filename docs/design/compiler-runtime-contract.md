@@ -140,9 +140,11 @@ not happen.
 Reusable prebuilt/EPContext compilations additionally require a versioned
 compatibility manifest in `backend-mlir-compiler/proto/metadata.proto`. The
 manifest binds the compiled code and externalized constants with SHA-256 and
-records compiler build identity, LLVM version, runtime-bitcode identity, runtime
-ABI, selected GPU ISA/HIP runtime, compiler/provider options, and precision and
-pipeline environment switches. Changing any recorded execution contract
+records compiler build identity, LLVM version, runtime ABI, selected GPU ISA,
+compiler/provider options, and precision and pipeline environment switches.
+LLVM IR manifest version 2 uses the platform-neutral runtime ABI and does not
+bind the producer's embedded runtime bitcode or HIP runtime version. Native
+artifacts retain both host-specific checks. Changing any recorded execution contract
 requires recompilation; unknown or missing manifest fields fail closed.
 Increment `runtime_abi` when changing an incompatible generated-code contract.
 The merged dtype/optional-output and generic-attention contracts use ABI

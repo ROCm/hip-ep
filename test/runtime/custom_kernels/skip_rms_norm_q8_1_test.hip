@@ -7,6 +7,7 @@
 #include "hip_custom_kernels.h"
 #include "hip/kquant_abi.h"
 
+#include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 
 #include <cmath>
@@ -36,6 +37,38 @@ float halfBitsToFloat(uint16_t bits) {
 
 bool checkHip(hipError_t error, const char *operation) {
   return hipdnn_ep::test::checkHip(error, operation, kTestName);
+}
+
+template <typename Element>
+bool runAliasedSum(hipStream_t stream, int width, int dtype) {
+  const size_t bytes = width * sizeof(Element);
+  std::vector<Element> ones(width, static_cast<Element>(1.0f));
+  std::vector<Element> result(width), residual(width);
+  DeviceBuffer input(bytes), skip(bytes), gamma(bytes), output(bytes);
+  if (!input.get() || !skip.get() || !gamma.get() || !output.get())
+    return false;
+  for (void *alias : {input.get(), skip.get()}) {
+    for (void *operand : {input.get(), skip.get(), gamma.get()})
+      if (!checkHip(hipMemcpyAsync(operand, ones.data(), bytes,
+                                   hipMemcpyHostToDevice, stream), "alias H2D"))
+        return false;
+    if (hip_skip_rms_norm(stream, input.get(), skip.get(), gamma.get(), nullptr,
+                          output.get(), alias, 1, width, kEpsilon, dtype) ||
+        !checkHip(hipMemcpyAsync(result.data(), output.get(), bytes,
+                                 hipMemcpyDeviceToHost, stream), "output D2H") ||
+        !checkHip(hipMemcpyAsync(residual.data(), alias, bytes,
+                                 hipMemcpyDeviceToHost, stream), "sum D2H") ||
+        !checkHip(hipStreamSynchronize(stream), "alias sync"))
+      return false;
+    for (int index = 0; index < width; ++index) {
+      if (!(std::fabs(static_cast<float>(result[index]) - 1.0f) < 1e-4f) ||
+          static_cast<float>(residual[index]) != 2.0f) {
+        std::fprintf(stderr, "SkipRMSNorm sum alias failed at width %d\n", width);
+        return false;
+      }
+    }
+  }
+  return true;
 }
 
 // The block size hip_skip_rms_norm_q8_1 launches a row with. The order of the
@@ -353,6 +386,9 @@ int main() {
   if (!checkHip(hipStreamCreate(&stream), "hipStreamCreate"))
     return 1;
 
+  const bool aliasFloat = runAliasedSum<float>(stream, 33, HIP_DTYPE_FLOAT32);
+  const bool aliasHalf = runAliasedSum<__half>(stream, 34, HIP_DTYPE_FLOAT16);
+
   // 1024 threads: up to 64 rows and K a multiple of 1024.
   const bool decode = runCase(stream, 1, kHiddenSize, "integer-sum decode");
   const bool batchedDecode =
@@ -389,7 +425,7 @@ int main() {
                                  -1.0f) != 0;
 
   const bool destroyed = checkHip(hipStreamDestroy(stream), "stream destroy");
-  return decode && batchedDecode && prefill && decode512 && prefill512 &&
+  return aliasFloat && aliasHalf && decode && batchedDecode && prefill && decode512 && prefill512 &&
                  readBack512 && decode256 && prefill256 && decode3072 &&
                  prefill3072 && rejectsNull && rejectsK && rejectsEpsilon &&
                  destroyed

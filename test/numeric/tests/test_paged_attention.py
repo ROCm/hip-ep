@@ -510,6 +510,31 @@ def test_paged_attention_aliases(paged_session, prefixes, lengths):
     np.testing.assert_array_equal(tensors["past_value"].numpy(), value)
 
 
+@pytest.mark.parametrize("paged_session", [("packed64", np.float16)], indirect=True)
+def test_packed_rope_distinct_cache_outputs(paged_session):
+    session, device = paged_session["session"], paged_session["device"]
+    inputs = make_inputs([255, 510], [3, 5])
+    expected, key, value = reference(inputs)
+    binding, tensors, output = bind(session, device, inputs)
+    memory = device.memory_info(ort.OrtDeviceMemoryType.DEFAULT)
+    present = []
+    for name in ("key", "value"):
+        source = inputs[f"past_{name}"]
+        target = ort.OrtValue.ortvalue_from_shape_and_type(
+            source.shape, source.dtype, memory_info=memory
+        )
+        target.update_inplace(np.zeros_like(source))
+        binding.bind_ortvalue_output(f"present_{name}", target)
+        present.append(target)
+
+    session.run_with_iobinding(binding)
+    np.testing.assert_allclose(output.numpy(), expected, atol=0.0005, rtol=0.005)
+    np.testing.assert_allclose(present[0].numpy(), key, atol=0.0005, rtol=0.005)
+    np.testing.assert_array_equal(present[1].numpy(), value)
+    for name in ("past_key", "past_value"):
+        np.testing.assert_array_equal(tensors[name].numpy(), inputs[name])
+
+
 @pytest.mark.parametrize("prefix,length", [(0, 16), (15, 17), (250, 33), (4094, 17)])
 @pytest.mark.parametrize("enabled", ["0", "1"])
 def test_fp16_cache_attention_prefill_tiles(

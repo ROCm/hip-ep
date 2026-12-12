@@ -68,19 +68,22 @@ artifactCompatibility(const morphizen::PassContext &context) {
   const auto rocMlir = hip::compiler::resolveRocMlirSettings(
       context.get_provider_option(hip::compiler::kRocMlirOption),
       context.get_provider_option(hip::compiler::kRocMlirAutotuneOption));
+  const auto format = context.get_provider_option("artifact_format", "LLVM_IR");
+  const bool portable = format == "LLVM_IR";
   ArtifactCompatibility result{
-      {"manifest_version", "1"},
+      {"manifest_version", portable ? "2" : "1"},
       {"runtime_abi", "7"},
       {"compiler_build",
        artifactSha256(morphizen_get_build_info(),
                       std::strlen(morphizen_get_build_info()))},
       {"llvm_version", LLVM_VERSION_STRING},
-      {"runtime_sha256", artifactSha256(runtime_bc_data, runtime_bc_data_size)},
       {"rocmlir_target", hip::compiler::rocMlirArtifactTarget(rocMlir)},
       {"optimization_level",
        context.get_provider_option("optimization_level", "2")},
-      {"artifact_format",
-       context.get_provider_option("artifact_format", "LLVM_IR")}};
+      {"artifact_format", format}};
+  if (!portable)
+    result["runtime_sha256"] =
+        artifactSha256(runtime_bc_data, runtime_bc_data_size);
   for (const auto &[key, value] : context.get_all_provider_options()) {
     if (!artifactOnlyOption(key) && key != "optimization_level" &&
         key != "artifact_format") {
@@ -126,12 +129,13 @@ artifactCompatibility(const morphizen::PassContext &context) {
   hipDeviceProp_t properties{};
   if (hipGetDevice(&device) != hipSuccess ||
       hipGetDeviceProperties(&properties, device) != hipSuccess ||
-      hipRuntimeGetVersion(&runtime) != hipSuccess) {
+      (!portable && hipRuntimeGetVersion(&runtime) != hipSuccess)) {
     throw morphizen::ArtifactCompatibilityError(
         "Cannot establish the selected HIP device/runtime identity.");
   }
   result["gpu_isa"] = properties.gcnArchName;
-  result["hip_runtime_version"] = std::to_string(runtime);
+  if (!portable)
+    result["hip_runtime_version"] = std::to_string(runtime);
 #else
   result["gpu_isa"] = "no-hip-host";
 #endif

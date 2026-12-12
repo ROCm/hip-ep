@@ -4,12 +4,9 @@
  */
 
 #include "../debug_log.h"
-#include "../execution_status.h"
 #include "../hipdnn_ep_runtime.h"
 #include "../op_profile.h"
 #include "hip_custom_kernels.h"
-#include "runtime_state_internal.h"
-#include "runtime_types.h"
 
 #include <algorithm>
 #include <atomic>
@@ -24,6 +21,34 @@
 #include <vector>
 
 namespace {
+
+size_t cacheBytes(size_t elementBytes,
+                  std::initializer_list<int64_t> dimensions) {
+  for (const auto dimension : dimensions) {
+    if (dimension <= 0 || uint64_t(dimension) > SIZE_MAX / elementBytes)
+      return 0;
+    elementBytes *= size_t(dimension);
+  }
+  return elementBytes;
+}
+
+bool disjointCaches(const void *key, const void *value, size_t bytes) {
+  const auto first = reinterpret_cast<uintptr_t>(key);
+  const auto second = reinterpret_cast<uintptr_t>(value);
+  return first && second && bytes && bytes <= UINTPTR_MAX - first &&
+         bytes <= UINTPTR_MAX - second &&
+         (first < second ? second - first : first - second) >= bytes;
+}
+
+bool validCacheBindings(const void *key, const void *value, const void *keyOut,
+                        const void *valueOut, size_t bytes) {
+  return disjointCaches(key, value, bytes) &&
+         (keyOut == key || disjointCaches(key, keyOut, bytes)) &&
+         (valueOut == value || disjointCaches(value, valueOut, bytes)) &&
+         disjointCaches(key, valueOut, bytes) &&
+         disjointCaches(keyOut, value, bytes) &&
+         disjointCaches(keyOut, valueOut, bytes);
+}
 
 int RecordFailure(void *stream, void *error_flag) {
   const auto status = hipMemsetAsync(error_flag, 0xff, sizeof(int),
@@ -140,6 +165,10 @@ int wrap_paged_attention_int8(
   if (key_blocks >
       INT64_MAX / (key_page_size * kv_heads * 256 * cache_components))
     return fail("cache byte extent overflows int64");
+  if (!disjointCaches(past_key, past_value,
+                      cacheBytes(cache_components,
+                                 {key_blocks, key_page_size, kv_heads, 256})))
+    return fail("invalid or overlapping key/value cache ranges");
 
   const bool decode = tokens == batch;
   // Long KV tiles amortize short-query launches; prefill tiles stay within
@@ -374,6 +403,10 @@ static int RunPagedAttentionBf16(
       static_cast<uint64_t>(tokens) >
           std::numeric_limits<size_t>::max() / sizeof(uint16_t) / heads / 128)
     return fail("invalid geometry, metadata extents or caller-bound aliases");
+  if (!disjointCaches(past_key, past_value,
+                      cacheBytes(sizeof(uint16_t),
+                                 {key_blocks, key_page_size, kv_heads, 128})))
+    return fail("invalid or overlapping key/value cache ranges");
   auto *query_scratch = hipdnn_ep_state_reserve_paged_attention_scratch(
       state, static_cast<size_t>(tokens) * heads * 128 * sizeof(uint16_t));
   if (!query_scratch)
@@ -482,9 +515,11 @@ int wrap_paged_attention_separate(
       value_page_size != key_page_size || present_key_blocks != key_blocks ||
       present_value_blocks != key_blocks ||
       present_key_page_size != key_page_size ||
-      present_value_page_size != key_page_size || past_key == past_value ||
-      !present_key || !present_value || present_key == present_value ||
-      present_key == past_value || present_value == past_key) {
+      present_value_page_size != key_page_size ||
+      !validCacheBindings(
+          past_key, past_value, present_key, present_value,
+          cacheBytes(sizeof(uint16_t),
+                     {key_blocks, key_page_size, kv_heads, 256}))) {
     std::fprintf(stderr,
                  "HIP separate PagedAttention requires matching metadata, "
                  "Q/K/V and separate key/value caches\n");
@@ -564,21 +599,21 @@ int wrap_paged_attention(RuntimeState *state, void *query, void *past_key,
   if (batch <= 0 || batch >= INT64_MAX || cumulative_count != batch + 1 ||
       table_rows != batch || value_blocks != num_blocks ||
       value_block_size != block_size || sin_length != rotary_length ||
-      past_key == past_value || past_key != present_key ||
-      past_value != present_value) {
+      !validCacheBindings(past_key, past_value, present_key, present_value,
+                          cacheBytes(sizeof(uint16_t), {num_blocks, block_size,
+                                                        kv_num_heads, 64}))) {
     std::fprintf(stderr,
                  "HIP PagedAttention requires matching metadata/cache extents, "
-                 "separate key/value buffers, "
-                 "and caller-bound past/present cache aliases\n");
+                 "and non-overlapping key/value cache bindings\n");
     return RecordFailure(stream, error_flag);
   }
   const int status = hip_paged_attention_fp16(
-      stream, query, past_key, past_value,
+      stream, query, present_key, present_value,
       static_cast<const int32_t *>(cumulative_lengths),
       static_cast<const int32_t *>(past_lengths),
       static_cast<const int32_t *>(block_table), cos_cache, sin_cache, output,
       tokens, batch, table_columns, num_blocks, block_size, num_heads,
-      kv_num_heads, rotary_length, scale, error_flag);
+      kv_num_heads, rotary_length, scale, error_flag, past_key, past_value);
   hipdnn_ep_state_record_execution_status(state, status);
   if (status != 0) {
     std::fprintf(stderr, "HIP FP16 PagedAttention failed: %d\n", status);
@@ -597,7 +632,6 @@ int wrap_paged_attention_generic(
     int64_t query_dim1, int64_t element_size_bytes, int64_t batch,
     int64_t num_blocks, int64_t block_size, int64_t head_size,
     int64_t max_blocks) {
-  ExecutionStatusGuard execution_status(state);
   (void)cos_cache;
   (void)sin_cache;
   const auto stream =
@@ -608,9 +642,12 @@ int wrap_paged_attention_generic(
                        : nullptr;
   auto fail = [&](int code) {
     fprintf(stderr, "error: [REAL] wrap_paged_attention: status=%d\n", code);
-    if (stream && status)
-      (void)hip_paged_attention_latch_status(stream, status, code);
-    return execution_status.Finish(code);
+    if (stream && status &&
+        hip_paged_attention_latch_status(stream, status, code) != 0)
+      code = HIPDNN_EP_ERR_DEVICE_EXECUTION_FAILED;
+    if (state)
+      hipdnn_ep_state_record_execution_status(state, code);
+    return code;
   };
   if (!state || !stream || !status || batch < 1 || batch > INT32_MAX ||
       num_tokens < 0 || num_tokens > INT32_MAX || num_heads < 1 ||
@@ -642,13 +679,11 @@ int wrap_paged_attention_generic(
         return std::string(shape);
       },
       state);
-  size_t cache_bytes = 2;
-  for (const int64_t dimension :
-       {num_blocks, block_size, kv_num_heads, head_size}) {
-    if (size_t(dimension) > SIZE_MAX / cache_bytes)
-      return fail(HIP_PAGED_ATTENTION_INVALID_ARGUMENT);
-    cache_bytes *= size_t(dimension);
-  }
+  const size_t cache_bytes = cacheBytes(
+      sizeof(uint16_t), {num_blocks, block_size, kv_num_heads, head_size});
+  if (!validCacheBindings(key_cache, value_cache, key_cache_out,
+                          value_cache_out, cache_bytes))
+    return fail(HIP_PAGED_ATTENTION_INVALID_ARGUMENT);
   void *key_target = nullptr;
   void *value_target = nullptr;
   if (resolve_cache_target(stream, key_cache, key_cache_out, cache_bytes, "key",
@@ -660,7 +695,7 @@ int wrap_paged_attention_generic(
     const int rc = hip_paged_attention_copy_cache_checked(
         stream, key_cache, value_cache, key_target, value_target, cache_bytes,
         status);
-    return rc ? fail(rc) : execution_status.Finish(0);
+    return rc ? fail(rc) : 0;
   }
   const size_t bytes = hip_paged_attention_scratch_bytes(
       num_heads, kv_num_heads, num_tokens, head_size, batch, block_size,
@@ -699,5 +734,5 @@ int wrap_paged_attention_generic(
   if (!rc && _opProf)
     if (const char *key = hip_paged_attention_runtime_last_key())
       _opProf->shape = key;
-  return rc ? fail(rc) : execution_status.Finish(0);
+  return rc ? fail(rc) : 0;
 }

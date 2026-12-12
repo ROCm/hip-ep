@@ -100,11 +100,10 @@ __device__ inline float skip_block_sum(float partial, float *s_reduce) {
 template <typename TIn, typename TSkip, typename TG, typename TOut,
           typename TSum, bool VEC2, bool QUANT = false>
 __global__ void
-hip_skip_rms_norm_kernel(const TIn *__restrict__ input,
-                         const TSkip *__restrict__ skip,
+hip_skip_rms_norm_kernel(const TIn *input, const TSkip *skip,
                          const TG *__restrict__ gamma,
                          const TSkip *__restrict__ bias,
-                         TOut *__restrict__ output, TSum *__restrict__ sum_out,
+                         TOut *__restrict__ output, TSum *sum_out,
                          int64_t outer, int64_t norm_size, float epsilon,
                          int8_t *__restrict__ a_quant = nullptr,
                          float *__restrict__ a_scale = nullptr) {
@@ -134,7 +133,6 @@ hip_skip_rms_norm_kernel(const TIn *__restrict__ input,
     const __half2 *x2 = reinterpret_cast<const __half2 *>(x_row);
     const __half2 *s2 = reinterpret_cast<const __half2 *>(s_row);
     const __half2 *b2 = reinterpret_cast<const __half2 *>(bias);
-    __half2 *sum2 = reinterpret_cast<__half2 *>(sum_row);
     for (int64_t i = threadIdx.x; i < norm_size2; i += blockDim.x) {
       float2 x = __half22float2(x2[i]);
       float2 s = __half22float2(s2[i]);
@@ -147,8 +145,6 @@ hip_skip_rms_norm_kernel(const TIn *__restrict__ input,
         t.y += b.y;
       }
       local_sumsq += t.x * t.x + t.y * t.y;
-      if (sum2)
-        sum2[i] = __float22half2_rn(t);
     }
   } else {
     for (int64_t i = threadIdx.x; i < norm_size; i += blockDim.x) {
@@ -156,8 +152,6 @@ hip_skip_rms_norm_kernel(const TIn *__restrict__ input,
       if (bias)
         t += skip_load(bias + i);
       local_sumsq += t * t;
-      if (sum_row)
-        skip_store(sum_row + i, t);
     }
   }
 
@@ -175,6 +169,7 @@ hip_skip_rms_norm_kernel(const TIn *__restrict__ input,
     const __half2 *b2 = reinterpret_cast<const __half2 *>(bias);
     const __half2 *g2 = reinterpret_cast<const __half2 *>(gamma);
     __half2 *y2 = reinterpret_cast<__half2 *>(y_row);
+    __half2 *sum2 = reinterpret_cast<__half2 *>(sum_row);
     for (int64_t i = threadIdx.x; i < norm_size2; i += blockDim.x) {
       float2 x = __half22float2(x2[i]);
       float2 s = __half22float2(s2[i]);
@@ -191,6 +186,8 @@ hip_skip_rms_norm_kernel(const TIn *__restrict__ input,
       r.x = t.x * inv_rms * g.x;
       r.y = t.y * inv_rms * g.y;
       const __half2 y = __float22half2_rn(r);
+      if (sum2)
+        sum2[i] = __float22half2_rn(t);
       y2[i] = y;
       if constexpr (QUANT) {
         const float2 yv = __half22float2(y);
@@ -217,6 +214,8 @@ hip_skip_rms_norm_kernel(const TIn *__restrict__ input,
       float t = skip_load(x_row + i) + skip_load(s_row + i);
       if (bias)
         t += skip_load(bias + i);
+      if (sum_row)
+        skip_store(sum_row + i, t);
       skip_store(y_row + i, t * inv_rms * skip_load(gamma + i));
     }
   }
@@ -306,12 +305,11 @@ __device__ inline float4 row_round(const __hip_bfloat16 *, float4 v) {
 template <typename TIn, typename TSkip, typename TG, typename TOut,
           typename TSum, int MAXV, int BS, bool QUANT = false>
 __global__ __launch_bounds__(BS) void
-hip_skip_rms_norm_row_kernel(const TIn *__restrict__ input,
-                             const TSkip *__restrict__ skip,
+hip_skip_rms_norm_row_kernel(const TIn *input, const TSkip *skip,
                              const TG *__restrict__ gamma,
                              const TSkip *__restrict__ bias,
                              TOut *__restrict__ output,
-                             TSum *__restrict__ sum_out, int64_t norm_size,
+                             TSum *sum_out, int64_t norm_size,
                              float epsilon, int8_t *__restrict__ a_quant,
                              float *__restrict__ a_scale) {
   static_assert(!QUANT || std::is_same<TOut, __half>::value,

@@ -1312,7 +1312,8 @@ HIP_KERNEL_API int hip_paged_attention_fp16(
     const int32_t *block_table, const void *cos_cache, const void *sin_cache,
     void *output, int64_t tokens, int64_t batch, int64_t table_columns,
     int64_t num_blocks, int64_t block_size, int64_t num_heads,
-    int64_t kv_num_heads, int64_t rotary_length, float scale, void *error_flag);
+    int64_t kv_num_heads, int64_t rotary_length, float scale, void *error_flag,
+    const void *key_source, const void *value_source);
 
 HIP_KERNEL_API int hip_rope_forward(
     void* stream,

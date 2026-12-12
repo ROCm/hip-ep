@@ -303,7 +303,6 @@ def test_external_tensor_attribute_artifact_fails_closed(
         "runtime_abi",
         "compiler_build",
         "llvm_version",
-        "runtime_sha256",
         "compiler_config_sha256",
         "gpu_isa",
         "optimization_level",
@@ -315,6 +314,9 @@ def test_incompatible_manifest_rejected(artifact_fixture, field):
     changed = root / f"changed-{field}.onnx"
 
     def mutate(_context, metadata, _files):
+        assert metadata["compatibility"]["artifact_format"] == "LLVM_IR"
+        assert "runtime_sha256" not in metadata["compatibility"]
+        assert "hip_runtime_version" not in metadata["compatibility"]
         metadata["compatibility"][field] += "-incompatible"
 
     rewrite_context(exported, changed, mutate)

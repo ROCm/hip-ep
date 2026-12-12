@@ -6,134 +6,9 @@
 #include "HipToLLVMUtils.h"
 
 #include <cmath>
-#include <limits>
-#include <utility>
 
 namespace mlir::hip {
 namespace {
-
-template <typename Adaptor>
-SmallVector<Value>
-packedGenericAttentionArguments(PagedAttentionOp op, Adaptor adaptor,
-                                ConversionPatternRewriter &rewriter) {
-  const auto loc = op.getLoc();
-  auto operands = adaptor.getOperands();
-  const auto pointer = [&](unsigned index) {
-    return extractContiguousMemRefPtr(operands[index], rewriter, loc);
-  };
-  const auto integer = [&](int64_t value) -> Value {
-    return LLVM::ConstantOp::create(rewriter, loc, rewriter.getI64Type(),
-                                    rewriter.getI64IntegerAttr(value));
-  };
-  const auto dimension = [&](unsigned operand, unsigned index) {
-    return getMemRefDimSize(cast<MemRefType>(op->getOperand(operand).getType()),
-                            index, operands[operand], rewriter, loc);
-  };
-  Value null = LLVM::ZeroOp::create(
-      rewriter, loc, LLVM::LLVMPointerType::get(rewriter.getContext()));
-  SmallVector<Value> args{operands[0],
-                          pointer(1),
-                          null,
-                          null,
-                          pointer(2),
-                          pointer(3),
-                          pointer(4),
-                          pointer(5),
-                          pointer(6),
-                          pointer(7),
-                          pointer(8),
-                          pointer(9),
-                          pointer(10),
-                          pointer(11),
-                          integer(op.getNumHeads()),
-                          integer(op.getKvNumHeads()),
-                          integer(1),
-                          integer(0),
-                          integer(-1),
-                          LLVM::ConstantOp::create(rewriter, loc,
-                                                   rewriter.getF32Type(),
-                                                   op.getScaleAttr()),
-                          dimension(1, 0),
-                          dimension(1, 1),
-                          integer(2),
-                          dimension(5, 0),
-                          dimension(2, 0),
-                          dimension(2, 1),
-                          integer(64),
-                          dimension(6, 1)};
-  return args;
-}
-
-// Output allocation can alias graph inputs only at execution time. Guard the
-// packed kernel's in-place contract rather than assuming a binding policy.
-LogicalResult
-emitAliasGuardedAttentionCall(Operation *op, LLVM::LLVMFuncOp optimizedFunction,
-                              ValueRange optimizedArgs, ValueRange genericArgs,
-                              ConversionPatternRewriter &rewriter) {
-  const auto loc = op->getLoc();
-  SmallVector<Type> types;
-  for (Value argument : genericArgs)
-    types.push_back(argument.getType());
-  auto genericFunction = LLVM::lookupOrCreateFn(
-      rewriter, op->getParentOfType<ModuleOp>(), kWrapPagedAttentionGeneric,
-      types, rewriter.getI32Type());
-  if (failed(genericFunction))
-    return failure();
-
-  Value keyAliases = LLVM::ICmpOp::create(
-      rewriter, loc, LLVM::ICmpPredicate::eq, genericArgs[4], genericArgs[12]);
-  Value valueAliases = LLVM::ICmpOp::create(
-      rewriter, loc, LLVM::ICmpPredicate::eq, genericArgs[5], genericArgs[13]);
-  Value cachesAlias =
-      LLVM::AndOp::create(rewriter, loc, keyAliases, valueAliases);
-  Block *entry = rewriter.getInsertionBlock();
-  Block *continuation =
-      rewriter.splitBlock(entry, rewriter.getInsertionPoint());
-  Block *optimized = rewriter.createBlock(continuation->getParent(),
-                                          Region::iterator(continuation));
-  Block *validateGeneric = rewriter.createBlock(continuation->getParent(),
-                                                Region::iterator(continuation));
-  Block *generic = rewriter.createBlock(continuation->getParent(),
-                                        Region::iterator(continuation));
-  rewriter.setInsertionPointToEnd(entry);
-  LLVM::CondBrOp::create(rewriter, loc, cachesAlias, optimized,
-                         validateGeneric);
-  rewriter.setInsertionPointToEnd(optimized);
-  LLVM::CallOp::create(rewriter, loc, optimizedFunction, optimizedArgs);
-  LLVM::BrOp::create(rewriter, loc, ValueRange{}, continuation);
-  rewriter.setInsertionPointToEnd(validateGeneric);
-  const auto integer = [&](int64_t value) -> Value {
-    return LLVM::ConstantOp::create(rewriter, loc, rewriter.getI64Type(),
-                                    rewriter.getI64IntegerAttr(value));
-  };
-  Value batch = optimizedArgs[13];
-  Value valid = LLVM::ICmpOp::create(rewriter, loc, LLVM::ICmpPredicate::sgt,
-                                     batch, integer(0));
-  const auto require = [&](LLVM::ICmpPredicate predicate, Value lhs,
-                           Value rhs) {
-    Value check = LLVM::ICmpOp::create(rewriter, loc, predicate, lhs, rhs);
-    valid = LLVM::AndOp::create(rewriter, loc, valid, check);
-  };
-  require(LLVM::ICmpPredicate::slt, batch,
-          integer(std::numeric_limits<int64_t>::max()));
-  Value cumulativeCount = LLVM::AddOp::create(rewriter, loc, batch, integer(1));
-  require(LLVM::ICmpPredicate::eq, optimizedArgs[20], cumulativeCount);
-  require(LLVM::ICmpPredicate::ne, genericArgs[4], genericArgs[5]);
-  // The generic ABI omits these lengths. Preserve the bounded wrapper's
-  // admission checks before it can read metadata or copy distinct caches.
-  SmallVector<std::pair<unsigned, unsigned>> sameDimensions{
-      {21, 13}, {22, 15}, {23, 16}, {24, 19}};
-  for (auto [lhs, rhs] : sameDimensions)
-    require(LLVM::ICmpPredicate::eq, optimizedArgs[lhs], optimizedArgs[rhs]);
-  // Invalid distinct-output bindings take the existing validator, which
-  // rejects them without launching the bounded kernel and preserves status.
-  LLVM::CondBrOp::create(rewriter, loc, valid, generic, optimized);
-  rewriter.setInsertionPointToEnd(generic);
-  LLVM::CallOp::create(rewriter, loc, *genericFunction, genericArgs);
-  LLVM::BrOp::create(rewriter, loc, ValueRange{}, continuation);
-  rewriter.setInsertionPoint(op);
-  return success();
-}
 
 template <typename OpTy, bool Separate>
 struct PagedAttentionBf16Lowering : ConvertOpToLLVMPattern<OpTy> {
@@ -342,15 +217,7 @@ struct PagedAttentionLowering : ConvertOpToLLVMPattern<PagedAttentionOp> {
                                "wrap_paged_attention", signature, i32);
     if (failed(function))
       return failure();
-    if (op.getPastKey() != op.getPresentKey() ||
-        op.getPastValue() != op.getPresentValue()) {
-      auto genericArgs = packedGenericAttentionArguments(op, adaptor, rewriter);
-      if (failed(emitAliasGuardedAttentionCall(op, *function, arguments,
-                                               genericArgs, rewriter)))
-        return failure();
-    } else {
-      LLVM::CallOp::create(rewriter, loc, *function, arguments);
-    }
+    LLVM::CallOp::create(rewriter, loc, *function, arguments);
     rewriter.eraseOp(op);
     return success();
   }

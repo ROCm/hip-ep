@@ -47,13 +47,11 @@ module {
 }
 
 // LLVM-LABEL: llvm.func private @main_graph
-// LLVM: llvm.icmp "eq"
-// LLVM: llvm.icmp "eq"
-// LLVM: llvm.cond_br
+// LLVM-NOT: llvm.cond_br
+// LLVM-NOT: llvm.call @wrap_paged_attention_generic(
 // LLVM: llvm.call @wrap_paged_attention({{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, f32) -> i32
-// LLVM: llvm.add
-// LLVM: llvm.cond_br
-// LLVM: llvm.call @wrap_paged_attention_generic(
+// LLVM-NOT: llvm.call @wrap_paged_attention_generic(
+// LLVM: llvm.return
 //--- generic.mlir
 
 module {

@@ -36,6 +36,7 @@ struct Capture {
   int allocations = 0, launches = 0, prepares = 0;
   int compiledCalls = 0;
   int hostErrors = 0, nativeReturn = 0, nativeStatus = 0;
+  bool latchFails = false;
   bool copyFails = false, lookupHit = true;
   std::string lookupKey;
   hip_paged_attention_f16_desc desc{};
@@ -48,7 +49,8 @@ alignas(256) std::array<unsigned char, 512> scratch{};
 struct Fixture {
   // Small sentinels suffice for host-only validation: the native boundary
   // records the descriptor without reading or computing tensor elements.
-  std::array<uint16_t, 8> q{}, k{}, v{}, kp{}, vp{}, output{};
+  std::array<uint16_t, 8> q{}, k{}, v{}, output{};
+  std::array<uint16_t, 2 * 4 * 256> kp{}, vp{};
   std::array<int32_t, 3> cum{{0, 1, 2}}, metadata{{1, 1, 0}};
   std::array<int32_t, 2> past{{0, 0}}, table{{0, 1}};
   int64_t tokens = 2, outputTokens = 2, valuePageSize = 256;
@@ -67,11 +69,11 @@ struct Fixture {
   }
 
   int compiledCall() {
-    return wrap_paged_attention(
+    return wrap_paged_attention_generic(
         state(), q.data(), k.data(), v.data(), kp.data(), vp.data(), cum.data(),
         past.data(), table.data(), nullptr, nullptr, output.data(), kp.data(),
         vp.data(), 24, 4, doRotary, 0, window, 0.0625f, tokens, 24 * dimension,
-        2, 2, 2, 256, dimension, 1);
+        2, 2, 2, 1, dimension, 1);
   }
 
   bool unchanged() const {
@@ -103,6 +105,7 @@ extern "C" int hipdnn_ep_state_set_error_flag(RuntimeState *, int code) {
   sessionError = code;
   return 0;
 }
+extern "C" void hipdnn_ep_state_record_execution_status(RuntimeState *, int) {}
 extern "C" int hipdnn_ep_state_ensure_paged_attention_scratch(RuntimeState *,
                                                               size_t) {
   ++cap.allocations;
@@ -110,6 +113,11 @@ extern "C" int hipdnn_ep_state_ensure_paged_attention_scratch(RuntimeState *,
 }
 extern "C" void *hipdnn_ep_state_get_paged_attention_scratch(RuntimeState *) {
   return scratch.data();
+}
+extern "C" void *hipdnn_ep_state_reserve_paged_attention_scratch(RuntimeState *,
+                                                                 size_t) {
+  ++cap.allocations;
+  return nullptr;
 }
 
 extern "C" void *hipdnn_ep_state_get_op_profile(RuntimeState *) {
@@ -133,6 +141,84 @@ extern "C" hipError_t hipStreamSynchronize(hipStream_t) {
   ++cap.syncs;
   return hipSuccess;
 }
+extern "C" hipError_t hipMemsetAsync(void *dst, int value, size_t bytes,
+                                     hipStream_t) {
+  std::memset(dst, value, bytes);
+  return hipSuccess;
+}
+extern "C" const char *hipGetErrorString(hipError_t) {
+  return "stub HIP error";
+}
+
+extern "C" int wrap_hipblasLtMatmul(RuntimeState *, int, const void *,
+                                    const void *, void *, int64_t, int64_t,
+                                    int64_t, int64_t, int64_t, int64_t, int64_t,
+                                    int64_t) {
+  std::abort();
+}
+extern "C" int hip_paged_attention_separate(void *, const void *, const void *,
+                                            const void *, void *, void *,
+                                            const int32_t *, const int32_t *,
+                                            const int32_t *, void *, int64_t,
+                                            int64_t, int64_t, int64_t, int64_t,
+                                            int64_t, int64_t, float, void *,
+                                            int64_t, void *) {
+  std::abort();
+}
+extern "C" int
+hip_paged_attention_fp16(void *stream, const void *, void *key, void *value,
+                         const int32_t *, const int32_t *, const int32_t *,
+                         const void *, const void *, void *, int64_t, int64_t,
+                         int64_t, int64_t blocks, int64_t pageSize, int64_t,
+                         int64_t kvHeads, int64_t, float, void *status,
+                         const void *keySource, const void *valueSource) {
+  ++cap.launches;
+  return hip_paged_attention_copy_cache_checked(
+      stream, keySource, valueSource, key, value,
+      size_t(blocks) * pageSize * kvHeads * 64 * sizeof(uint16_t),
+      static_cast<int32_t *>(status));
+}
+extern "C" int hip_paged_attention_bf16_strided(
+    void *, const void *, const void *, const void *, void *, void *,
+    const int32_t *, const int32_t *, const int32_t *, const void *,
+    const void *, const void *, const void *, void *, void *, int, int, int,
+    int, int, int, int, int, int, int, int, float, float, void *) {
+  std::abort();
+}
+extern "C" int hip_paged_int8_append(void *, const float *, const float *,
+                                     int8_t *, int8_t *, const int32_t *,
+                                     const int32_t *, const int32_t *,
+                                     const float *, const float *, int, int,
+                                     int, int, int, int, int *, int) {
+  std::abort();
+}
+extern "C" int hip_paged_int8_decode(void *, const float *, const int8_t *,
+                                     const int8_t *, const int32_t *,
+                                     const int32_t *, const int32_t *,
+                                     const float *, const float *, float *,
+                                     float *, int, int, int, float, const int *,
+                                     int, int *) {
+  std::abort();
+}
+extern "C" int hip_paged_int8_pack_query(void *, const float *, float *, int,
+                                         int, int, int *) {
+  std::abort();
+}
+extern "C" int hip_paged_int8_pack_cache(void *, const int8_t *, const int8_t *,
+                                         const int32_t *, const float *,
+                                         const float *, float *, float *, int,
+                                         int, int, int, int *, int) {
+  std::abort();
+}
+extern "C" int hip_paged_int8_softmax(void *, float *, float *, int, int, int,
+                                      int, int, int, float, int *) {
+  std::abort();
+}
+extern "C" int hip_paged_int8_merge(void *, const float *, float *,
+                                    const float *, float *, int, int, int, int,
+                                    int, int *) {
+  std::abort();
+}
 void op_profile_ensure_epoch(OpProfileState *, hipStream_t) {}
 int op_profile_acquire_marker(OpProfileState *) { return 0; }
 hipEvent_t op_profile_get_marker_event(OpProfileState *, int) {
@@ -140,8 +226,8 @@ hipEvent_t op_profile_get_marker_event(OpProfileState *, int) {
 }
 bool op_profile_is_active(OpProfileState *) { return false; }
 void op_profile_add_pending(OpProfileState *, const std::string &,
-                            const std::string &, int, double, int64_t, double) {
-}
+                            const std::string &, int, double, int64_t, double,
+                            int) {}
 extern "C" void *hipdnn_ep_state_get_paged_attention_info_host(RuntimeState *) {
   static hip_paged_attention_runtime_info info{};
   return &info;
@@ -157,6 +243,8 @@ extern "C" size_t hip_paged_attention_scratch_bytes(int64_t, int64_t, int64_t,
 }
 extern "C" int hip_paged_attention_latch_status(void *, int32_t *status,
                                                 int code) {
+  if (cap.latchFails)
+    return HIP_PAGED_ATTENTION_HIP_ERROR;
   if (!*status)
     *status = code;
   ++cap.hostErrors;
@@ -208,6 +296,10 @@ static void testCompiledPageBoundary() {
         sessionError == HIP_PAGED_ATTENTION_UNSUPPORTED);
   CHECK(f.unchanged());
   reset();
+  cap.latchFails = true;
+  CHECK(f.compiledCall() == HIPDNN_EP_ERR_DEVICE_EXECUTION_FAILED);
+  CHECK(cap.compiledCalls == 0 && sessionError == 0 && f.unchanged());
+  reset();
   f.doRotary = 0;
   f.dimension = 128;
   f.window = 8;
@@ -231,11 +323,11 @@ static void testCompiledCacheOutputBinding() {
   std::array<int32_t, 2> cum{{0, 1}};
   std::array<int32_t, 1> past{{0}}, table{{0}};
   RuntimeState *state = reinterpret_cast<RuntimeState *>(&stateToken);
-  CHECK(wrap_paged_attention(state, q.data(), k.data(), v.data(), kp.data(),
-                             vp.data(), cum.data(), past.data(), table.data(),
-                             nullptr, nullptr, output.data(), ko.data(),
-                             vo.data(), 1, 1, 0, 0, -1, 0, 1, 64, 2, 1, 1, 1,
-                             64, 1) == 0);
+  CHECK(wrap_paged_attention_generic(
+            state, q.data(), k.data(), v.data(), kp.data(), vp.data(),
+            cum.data(), past.data(), table.data(), nullptr, nullptr,
+            output.data(), ko.data(), vo.data(), 1, 1, 0, 0, -1, 0, 1, 64, 2, 1,
+            1, 1, 64, 1) == 0);
   CHECK(ko == kp && vo == vp && cap.desc.k_pool == ko.data() &&
         cap.desc.v_pool == vo.data());
   for (int prior : {0, 71}) {
@@ -245,22 +337,54 @@ static void testCompiledCacheOutputBinding() {
     ko.fill(17);
     vo.fill(19);
     const auto old_ko = ko, old_vo = vo;
-    CHECK(wrap_paged_attention(state, q.data(), k.data(), v.data(), kp.data(),
-                               vp.data(), cum.data(), past.data(), table.data(),
-                               nullptr, nullptr, output.data(), ko.data(),
-                               vo.data(), 1, 1, 0, 0, -1, 0, 1, 64, 2, 1, 1, 1,
-                               64, 1) == (prior ? prior : 0));
+    CHECK(wrap_paged_attention_generic(
+              state, q.data(), k.data(), v.data(), kp.data(), vp.data(),
+              cum.data(), past.data(), table.data(), nullptr, nullptr,
+              output.data(), ko.data(), vo.data(), 1, 1, 0, 0, -1, 0, 1, 64, 2,
+              1, 1, 1, 64, 1) == (prior ? prior : 0));
     CHECK(ko == old_ko && vo == old_vo && cap.copies == 0);
     CHECK(sessionError == (prior ? prior : HIP_PAGED_ATTENTION_BAD_PAGE));
   }
   reset();
-  CHECK(wrap_paged_attention(state, q.data(), k.data(), v.data(), kp.data(),
-                             vp.data(), cum.data(), past.data(), table.data(),
-                             nullptr, nullptr, output.data(), kp.data() + 1,
-                             vo.data(), 1, 1, 0, 0, -1, 0, 1, 64, 2, 1, 1, 1,
-                             64, 1) != 0);
+  CHECK(wrap_paged_attention_generic(
+            state, q.data(), k.data(), v.data(), kp.data(), vp.data(),
+            cum.data(), past.data(), table.data(), nullptr, nullptr,
+            output.data(), kp.data() + 1, vo.data(), 1, 1, 0, 0, -1, 0, 1, 64,
+            2, 1, 1, 1, 64, 1) != 0);
   CHECK(cap.compiledCalls == 0 && kp[0] == 7 && vp[0] == 9 &&
         sessionError != 0);
+  for (bool overlapOutput : {false, true}) {
+    reset();
+    std::array<uint16_t, 128> cache{};
+    auto *value = overlapOutput ? vp.data() : cache.data() + 1;
+    auto *keyOut = overlapOutput ? vp.data() + 1 : ko.data();
+    CHECK(wrap_paged_attention_generic(
+              state, q.data(), k.data(), v.data(), cache.data(), value,
+              cum.data(), past.data(), table.data(), nullptr, nullptr,
+              output.data(), keyOut, vo.data(), 1, 1, 0, 0, -1, 0, 1, 64, 2, 1,
+              1, 1, 64, 1) == HIP_PAGED_ATTENTION_INVALID_ARGUMENT);
+    CHECK(cap.allocations == 0 && cap.compiledCalls == 0 && cap.copies == 0);
+  }
+}
+static void testPackedCacheOutputBinding() {
+  reset();
+  Fixture fixture;
+  std::array<uint16_t, 16 * 64> key{}, value{}, keyOut{}, valueOut{};
+  key.fill(7);
+  value.fill(9);
+  auto call = [&](void *destination) {
+    return wrap_paged_attention(
+        fixture.state(), fixture.q.data(), key.data(), value.data(),
+        fixture.cum.data(), fixture.past.data(), fixture.table.data(),
+        fixture.k.data(), fixture.v.data(), fixture.output.data(), destination,
+        valueOut.data(), 2, 2, 1, 1, 16, 1, 1, 16, 3, 2, 1, 16, 16, 0);
+  };
+  CHECK(call(keyOut.data()) == 0);
+  CHECK(cap.launches == 1 && cap.copies == 2 && keyOut == key &&
+        valueOut == value);
+  reset();
+  CHECK(call(value.data() + 1) != 0);
+  CHECK(cap.launches == 0 && cap.copies == 0 && value[0] == 9);
 }
 static void testRuntimeLutKey() {
   hip_paged_attention_f16_desc d{};
@@ -478,6 +602,7 @@ int main() {
   testRuntimeTuningClassKey();
   testCompiledPageBoundary();
   testCompiledCacheOutputBinding();
+  testPackedCacheOutputBinding();
   if (failures)
     return 1;
   std::puts(

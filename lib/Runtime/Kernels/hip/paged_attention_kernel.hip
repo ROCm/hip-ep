@@ -1000,7 +1000,8 @@ extern "C" HIP_KERNEL_API int hip_paged_attention_fp16(
     const int32_t *block_table, const void *cos_cache, const void *sin_cache,
     void *output, int64_t tokens, int64_t batch, int64_t table_columns,
     int64_t num_blocks, int64_t block_size, int64_t num_heads,
-    int64_t kv_num_heads, int64_t rotary_length, float scale, void *error_flag) {
+    int64_t kv_num_heads, int64_t rotary_length, float scale, void *error_flag,
+    const void *key_source, const void *value_source) {
   if (!stream || !query || !key_cache || !value_cache || !cumulative_lengths ||
       !past_lengths || !block_table || !cos_cache || !sin_cache || !output ||
       !error_flag || tokens <= 0 || tokens > INT_MAX || batch <= 0 ||
@@ -1024,6 +1025,16 @@ extern "C" HIP_KERNEL_API int hip_paged_attention_fp16(
   auto status = hipGetLastError();
   if (status != hipSuccess)
     return hipdnn_device_execution_status(status);
+  if (key_source != key_cache || value_source != value_cache) {
+    const size_t bytes = size_t(num_blocks) * block_size * kv_num_heads *
+                         kHeadSize * sizeof(__half);
+    const int result = hip_paged_attention_copy_cache_checked(
+        stream, key_source, value_source, key_cache, value_cache, bytes, error);
+    if (result)
+      return result == HIP_PAGED_ATTENTION_HIP_ERROR
+                 ? HIPDNN_EP_ERR_DEVICE_EXECUTION_FAILED
+                 : result;
+  }
   hipLaunchKernelGGL((Append<64, false, __half>), dim3(tokens, kv_num_heads), dim3(kHeadSize), 0, hip_stream,
                      static_cast<const __half *>(query), nullptr, nullptr,
                      static_cast<__half *>(key_cache), static_cast<__half *>(value_cache),
