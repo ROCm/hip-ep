@@ -175,8 +175,10 @@ struct PrepareSlicedKQuantProjection final : OpRewritePattern<KQuantMatmulOp> {
                           .front();
     auto prepared = KQuantMatmulQ8_1Op::create(
         rewriter, matmul.getLoc(), matmul.getCtx(), quantized,
-        matmul.getPackedWeights(), matmul.getOutput(), matmul.getKAttr(),
-        matmul.getNAttr(), matmul.getFormatAttr());
+        matmul.getPackedWeights(), /*activation_values=*/Value(),
+        matmul.getOutput(),
+        /*quantized_output=*/Value(), matmul.getKAttr(), matmul.getNAttr(),
+        matmul.getFormatAttr());
     rewriter.replaceOp(matmul, prepared.getResultTensors());
     return success();
   }
@@ -288,7 +290,8 @@ struct SliceKQuantProjection final : OpRewritePattern<KQuantMatmulQ8_1Op> {
       Value part =
           KQuantMatmulQ8_1Op::create(
               rewriter, slice.getLoc(), matmul.getCtx(), activation,
-              matmul.getPackedWeights(), init, matmul.getKAttr(),
+              matmul.getPackedWeights(), /*activation_values=*/Value(), init,
+              /*quantized_output=*/Value(), matmul.getKAttr(),
               rewriter.getI64IntegerAttr(size), matmul.getFormatAttr(),
               rewriter.getI64IntegerAttr(matmul.getRowOffset() + offset))
               .getResultTensors()
@@ -397,8 +400,9 @@ static LogicalResult fuseGatedProjections(
 
   auto fused = KQuantSwigluQ8_1Op::create(
       rewriter, root->getLoc(), ctx, gate.getQuantizedActivation(),
-      gate.getPackedWeights(), up.getPackedWeights(), output, gate.getKAttr(),
-      gate.getNAttr(), gate.getFormatAttr(), up.getFormatAttr(),
+      gate.getPackedWeights(), up.getPackedWeights(), output,
+      /*quantized_output=*/Value(), gate.getKAttr(), gate.getNAttr(),
+      gate.getFormatAttr(), up.getFormatAttr(),
       rewriter.getStringAttr(activation), gate.getRowOffsetAttr(),
       up.getRowOffsetAttr());
   for (NamedAttribute attribute : root->getAttrs()) {
@@ -537,8 +541,9 @@ struct FuseKQuantMulMatIdSwiGlu final : OpRewritePattern<SwigluOp> {
         rewriter, swiglu.getLoc(), swiglu.getCtx(),
         gate.getQuantizedActivation(), gate.getPackedWeights(),
         up.getPackedWeights(), gate.getExpertIds(), gate.getBias(),
-        up.getBias(), swiglu.getOutput(), gate.getKAttr(), gate.getNAttr(),
-        gate.getExpertCountAttr(), gate.getFormatAttr(), up.getFormatAttr(),
+        up.getBias(), swiglu.getOutput(), /*quantized_output=*/Value(),
+        gate.getKAttr(), gate.getNAttr(), gate.getExpertCountAttr(),
+        gate.getFormatAttr(), up.getFormatAttr(),
         swiglu.getActivationAlphaAttr(), swiglu.getActivationBetaAttr(),
         swiglu.getSwigluLimitAttr());
     for (NamedAttribute attribute : swiglu->getAttrs()) {
