@@ -64,3 +64,53 @@ func.func @cache_type(%ctx: !hip.context, %q: memref<1x2x1x32xf32>,
     {snapshots = 2 : i64, first_element = 0 : i64, slot_stride = 1024 : i64}
   return
 }
+
+// -----
+
+func.func @output_rows(%ctx: !hip.context, %q: memref<1x2x1x32xf32>,
+                       %v: memref<1x2x1x32xf32>, %g: memref<1x2x1x1xf32>,
+                       %s: memref<1x1x32x32xf32>,
+                       %out: memref<1x1x65x32xf32>) {
+  // expected-error @+1 {{requires B * T + snapshots * B * D = 66 output rows, got 65}}
+  hip.gated_delta_net_ggml(%ctx)
+    ins(%q, %q, %v, %g, %g, %s : memref<1x2x1x32xf32>, memref<1x2x1x32xf32>,
+        memref<1x2x1x32xf32>, memref<1x2x1x1xf32>, memref<1x2x1x1xf32>,
+        memref<1x1x32x32xf32>)
+    outs(%out : memref<1x1x65x32xf32>) {snapshots = 2 : i64}
+  return
+}
+
+// -----
+
+func.func @attention_rows(%ctx: !hip.context, %q: memref<1x2x1x32xf32>,
+                          %v: memref<1x2x1x32xf32>, %g: memref<1x2x1x1xf32>,
+                          %s: memref<1x1x32x32xf32>,
+                          %out: memref<1x1x1x32xf32>,
+                          %cache: memref<1x1x2x1024xf32>) {
+  // expected-error @+1 {{requires at least B * T = 2 rows in outputs[0], got 1}}
+  hip.gated_delta_net_ggml_cache(%ctx)
+    ins(%q, %q, %v, %g, %g, %s : memref<1x2x1x32xf32>, memref<1x2x1x32xf32>,
+        memref<1x2x1x32xf32>, memref<1x2x1x1xf32>, memref<1x2x1x1xf32>,
+        memref<1x1x32x32xf32>)
+    outs(%out, %cache : memref<1x1x1x32xf32>, memref<1x1x2x1024xf32>)
+    {snapshots = 2 : i64, first_element = 0 : i64, slot_stride = 1024 : i64}
+  return
+}
+
+// -----
+
+func.func @overlapping_slots(%ctx: !hip.context, %q: memref<1x2x1x32xf32>,
+                             %v: memref<1x2x1x32xf32>,
+                             %g: memref<1x2x1x1xf32>,
+                             %s: memref<1x1x32x32xf32>,
+                             %out: memref<1x1x66x32xf32>,
+                             %cache: memref<1x1x2x1024xf32>) {
+  // expected-error @+1 {{requires slot_stride >= B * Hv * D * D = 1024 with several snapshots, got 512}}
+  hip.gated_delta_net_ggml_cache(%ctx)
+    ins(%q, %q, %v, %g, %g, %s : memref<1x2x1x32xf32>, memref<1x2x1x32xf32>,
+        memref<1x2x1x32xf32>, memref<1x2x1x1xf32>, memref<1x2x1x1xf32>,
+        memref<1x1x32x32xf32>)
+    outs(%out, %cache : memref<1x1x66x32xf32>, memref<1x1x2x1024xf32>)
+    {snapshots = 2 : i64, first_element = 0 : i64, slot_stride = 512 : i64}
+  return
+}

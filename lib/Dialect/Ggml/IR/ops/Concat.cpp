@@ -11,12 +11,14 @@
 
 #include "OpsShared.h"
 
+#include "llvm/ADT/Sequence.h"
+
 using namespace mlir;
 using namespace mlir::ggml;
 using namespace mlir::ggml::shared;
 
 void ConcatOp::constrainOperands(ShapeConstraints &constraints) {
-  for (unsigned dimension = 0; dimension < kGgmlRank; ++dimension) {
+  for (unsigned dimension : llvm::seq(kGgmlRank)) {
     if (static_cast<int64_t>(dimension) != getDimension())
       equateCaptured(getLhs(), /*slot=*/0, dimension, getRhs(),
                      /*otherSlot=*/1, dimension, constraints);
@@ -52,7 +54,7 @@ LogicalResult ConcatOp::verify() {
     return emitOpError("requires a GGML dimension in [0, 4)");
   // The tensor type spells GGML's dimensions outermost first.
   const int64_t joined = kGgmlRank - 1 - dim;
-  for (int64_t axis = 0; axis < static_cast<int64_t>(kGgmlRank); ++axis) {
+  for (int64_t axis : llvm::seq<int64_t>(kGgmlRank)) {
     const int64_t lhs = lhsType.getDimSize(axis);
     const int64_t rhs = rhsType.getDimSize(axis);
     const int64_t result = resultType.getDimSize(axis);

@@ -252,6 +252,57 @@ func.func @clamp_nan(%input: tensor<1x1x4x8xf32>) {
 
 // -----
 
+// A pad grows each dimension by the zeros before and after it.
+
+func.func @pad_growth(%input: tensor<1x1x3x6xf32>) {
+  // expected-error @below {{requires GGML dimension 1 to grow by its two paddings}}
+  %0 = ggml.pad %input {padding = [0, 0, 0, 1, 0, 0, 0, 0]}
+    : (tensor<1x1x3x6xf32>) -> tensor<1x1x5x6xf32>
+  return
+}
+
+// -----
+
+func.func @pad_negative(%input: tensor<1x1x3x6xf32>) {
+  // expected-error @below {{requires non-negative paddings}}
+  %0 = ggml.pad %input {padding = [0, 0, 2, -1, 0, 0, 0, 0]}
+    : (tensor<1x1x3x6xf32>) -> tensor<1x1x4x6xf32>
+  return
+}
+
+// -----
+
+func.func @pad_circular(%input: tensor<1x1x3x6xf32>) {
+  // expected-error @below {{requires zeroes: a circular pad is not supported}}
+  %0 = ggml.pad %input {padding = [0, 0, 0, 1, 0, 0, 0, 0], circular = true}
+    : (tensor<1x1x3x6xf32>) -> tensor<1x1x4x6xf32>
+  return
+}
+
+// -----
+
+// Ungated, a weight a stream and token.
+
+func.func @hc_pre_weights(%x: tensor<1x2x4x8xf32>, %w: tensor<1x1x2x3xf32>) {
+  // expected-error @below {{requires streams [E, C, T] and weights [C, T], or [E, C, T] gated}}
+  %0 = ggml.dsv4_hc_pre %x, %w {gated = false, scale = 1.0 : f32}
+    : (tensor<1x2x4x8xf32>, tensor<1x1x2x3xf32>) -> tensor<1x1x2x8xf32>
+  return
+}
+
+// -----
+
+func.func @hc_post_streams(%x: tensor<1x1x2x8xf32>, %res: tensor<1x2x4x8xf32>,
+                           %post: tensor<1x1x2x3xf32>) {
+  // expected-error @below {{requires x [E, T], residual [E, C, T], post [C, T] and the residual's shape as the result's}}
+  %0 = ggml.dsv4_hc_post %x, %res, %post
+    : (tensor<1x1x2x8xf32>, tensor<1x2x4x8xf32>, tensor<1x1x2x3xf32>)
+      -> tensor<1x2x4x8xf32>
+  return
+}
+
+// -----
+
 // A concatenation keeps every dimension but the one it joins along, and that
 // one is as long as the two operands together.
 
@@ -286,35 +337,6 @@ func.func @concat_element_type(%lhs: tensor<1x1x2x3xf32>, %rhs: tensor<1x1x2x3xf
   // expected-error @below {{requires one element type}}
   %0 = ggml.concat %lhs, %rhs {dimension = 0 : i64}
     : (tensor<1x1x2x3xf32>, tensor<1x1x2x3xf16>) -> tensor<1x1x2x6xf32>
-  return
-}
-
-// -----
-
-// A pad grows each dimension by the zeros before and after it.
-
-func.func @pad_growth(%input: tensor<1x1x3x6xf32>) {
-  // expected-error @below {{requires GGML dimension 1 to grow by its two paddings}}
-  %0 = ggml.pad %input {padding = [0, 0, 0, 1, 0, 0, 0, 0]}
-    : (tensor<1x1x3x6xf32>) -> tensor<1x1x5x6xf32>
-  return
-}
-
-// -----
-
-func.func @pad_negative(%input: tensor<1x1x3x6xf32>) {
-  // expected-error @below {{requires non-negative paddings}}
-  %0 = ggml.pad %input {padding = [0, 0, 2, -1, 0, 0, 0, 0]}
-    : (tensor<1x1x3x6xf32>) -> tensor<1x1x4x6xf32>
-  return
-}
-
-// -----
-
-func.func @pad_circular(%input: tensor<1x1x3x6xf32>) {
-  // expected-error @below {{requires zeroes: a circular pad is not supported}}
-  %0 = ggml.pad %input {padding = [0, 0, 0, 1, 0, 0, 0, 0], circular = true}
-    : (tensor<1x1x3x6xf32>) -> tensor<1x1x4x6xf32>
   return
 }
 
@@ -407,27 +429,5 @@ func.func @store_type(%storage: tensor<1x1x4x8xf32>,
   // expected-error @below {{requires the value of the storage's element type}}
   %0 = ggml.store %storage, %value
     : (tensor<1x1x4x8xf32>, tensor<1x1x1x8xf16>) -> tensor<1x1x4x8xf32>
-  return
-}
-
-// -----
-
-// Ungated, a weight a stream and token.
-
-func.func @hc_pre_weights(%x: tensor<1x2x4x8xf32>, %w: tensor<1x1x2x3xf32>) {
-  // expected-error @below {{requires streams [E, C, T] and weights [C, T], or [E, C, T] gated}}
-  %0 = ggml.dsv4_hc_pre %x, %w {gated = false, scale = 1.0 : f32}
-    : (tensor<1x2x4x8xf32>, tensor<1x1x2x3xf32>) -> tensor<1x1x2x8xf32>
-  return
-}
-
-// -----
-
-func.func @hc_post_streams(%x: tensor<1x1x2x8xf32>, %res: tensor<1x2x4x8xf32>,
-                           %post: tensor<1x1x2x3xf32>) {
-  // expected-error @below {{requires x [E, T], residual [E, C, T], post [C, T] and the residual's shape as the result's}}
-  %0 = ggml.dsv4_hc_post %x, %res, %post
-    : (tensor<1x1x2x8xf32>, tensor<1x2x4x8xf32>, tensor<1x1x2x3xf32>)
-      -> tensor<1x2x4x8xf32>
   return
 }
