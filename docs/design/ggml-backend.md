@@ -86,7 +86,8 @@ head widths 40 to 128 and 256, on llama.cpp's tile kernel), the views (`VIEW`,
 and their biases' `ADD_ID`, `PAD` (zeros; llama.cpp's backend sampling
 pads the logits by a row), `REPEAT`, and hyper-connections' `DSV4_HC_PRE` and
 `DSV4_HC_POST` (the streams mixed into a block's input and its output back into
-them, as `hip.hyper_connection_pre_mix` and `hip.hyper_connection_post_mix`); and hybrid models' recurrent layers
+them, as `hip.hyper_connection_pre_mix` and `hip.hyper_connection_post_mix`; a post mix and the next mix's normalization
+as one `hip.hyper_connection_post_mix_norm`); and hybrid models' recurrent layers
 (Qwen3.5/3.6): `SSM_CONV`, `GATED_DELTA_NET` (a gate per value head), `UNARY`
 (SiLU, sigmoid, softplus, exp, neg, tanh, abs), `CONT`, `CPY`, `FILL`,
 `CONCAT` and `ARANGE`, their states updated in place. Several sequences are
