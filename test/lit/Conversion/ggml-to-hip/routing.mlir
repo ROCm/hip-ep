@@ -4,6 +4,7 @@
 // RUN: split-file %s %t
 // RUN: hip-mlir-opt %t/route.mlir --hip-add-context-arg --convert-ggml-to-hip | FileCheck %s --check-prefix=ROUTE
 // RUN: hip-mlir-opt %t/fused.mlir --hip-add-context-arg --convert-ggml-to-hip | FileCheck %s --check-prefix=FUSED
+// RUN: hip-mlir-opt %t/sigmoid.mlir --hip-add-context-arg --convert-ggml-to-hip | FileCheck %s --check-prefix=SIGMOID
 // RUN: hip-mlir-opt %t/delayed.mlir --hip-add-context-arg --convert-ggml-to-hip | FileCheck %s --check-prefix=DELAYED
 // RUN: hip-mlir-opt %t/scale-clamp.mlir --hip-add-context-arg --convert-ggml-to-hip | FileCheck %s --check-prefix=SCALE-CLAMP
 // RUN: hip-mlir-opt %t/top-k.mlir --hip-add-context-arg --convert-ggml-to-hip | FileCheck %s --check-prefix=TOP-K
@@ -103,6 +104,71 @@ func.func @fused(%logits: tensor<1x1x4x8xf32>)
   %planes = "ggml.reshape"(%probs) {
     ggml.contiguous = true, ggml.nb = [4, 4, 32, 128], ggml.ne = [1, 8, 4, 1]
   } : (tensor<1x1x4x8xf32>) -> tensor<1x4x8x1xf32>
+  %weights = "ggml.get_rows"(%planes, %selected) {
+    ggml.contiguous = true, ggml.nb = [4, 4, 8, 32], ggml.ne = [1, 2, 4, 1]
+  } : (tensor<1x4x8x1xf32>, tensor<1x1x4x2xi32>) -> tensor<1x4x2x1xf32>
+  %rows = "ggml.reshape"(%weights) {
+    ggml.contiguous = true, ggml.nb = [4, 8, 32, 32], ggml.ne = [2, 4, 1, 1]
+  } : (tensor<1x4x2x1xf32>) -> tensor<1x1x4x2xf32>
+  %sum = "ggml.sum_rows"(%rows) {
+    ggml.contiguous = true, ggml.nb = [4, 4, 16, 16], ggml.ne = [1, 4, 1, 1]
+  } : (tensor<1x1x4x2xf32>) -> tensor<1x1x4x1xf32>
+  %floored = "ggml.clamp"(%sum) <{
+    minimum = 6.103515625e-05 : f32, maximum = 0x7F800000 : f32
+  }> {
+    ggml.contiguous = true, ggml.nb = [4, 4, 16, 16], ggml.ne = [1, 4, 1, 1]
+  } : (tensor<1x1x4x1xf32>) -> tensor<1x1x4x1xf32>
+  %normalized = "ggml.div"(%rows, %floored) {
+    ggml.contiguous = true, ggml.nb = [4, 8, 32, 32], ggml.ne = [2, 4, 1, 1]
+  } : (tensor<1x1x4x2xf32>, tensor<1x1x4x1xf32>) -> tensor<1x1x4x2xf32>
+  %routes = "ggml.reshape"(%normalized) {
+    ggml.contiguous = true, ggml.nb = [4, 4, 8, 32], ggml.ne = [1, 2, 4, 1]
+  } : (tensor<1x1x4x2xf32>) -> tensor<1x4x2x1xf32>
+  %scaled = "ggml.scale"(%routes) <{scale = 2.5 : f32, bias = 0.0 : f32}> {
+    ggml.contiguous = true, ggml.nb = [4, 4, 8, 32], ggml.ne = [1, 2, 4, 1]
+  } : (tensor<1x4x2x1xf32>) -> tensor<1x4x2x1xf32>
+  return %scaled, %selected : tensor<1x4x2x1xf32>, tensor<1x1x4x2xi32>
+}
+
+// A sigmoid gate whose experts are selected by the sigmoid plus a bias, an
+// expert's weight its sigmoid alone, then normalized and scaled (llama.cpp's
+// LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID with exp_probs_b): one hip.moe_route
+// with the bias.
+
+// SIGMOID-LABEL: func.func @sigmoid(
+// SIGMOID-SAME: %[[LOGITS:[^:]*]]: tensor<1x1x4x8xf32>, %[[BIAS:[^:]*]]: tensor<1x1x1x8xf32>
+// SIGMOID: %[[FUSION:.*]]:2 = hip.moe_route
+// SIGMOID-SAME: ins(%[[LOGITS]] : tensor<1x1x4x8xf32>) bias(%[[BIAS]] : tensor<1x1x1x8xf32>)
+// SIGMOID-SAME: denominator_floor = 6.10351563E-5 : f32
+// SIGMOID-SAME: gate = "sigmoid"
+// SIGMOID-SAME: k = 2 : i64
+// SIGMOID-SAME: scale = 2.500000e+00 : f32
+// SIGMOID-NOT: hip.sigmoid
+// SIGMOID-NOT: hip.top_k
+// SIGMOID-NOT: hip.add
+// SIGMOID: return %{{.*}}, %[[FUSION]]#1
+// SIGMOID-NOT: ggml.
+
+//--- sigmoid.mlir
+func.func @sigmoid(%logits: tensor<1x1x4x8xf32>, %bias: tensor<1x1x1x8xf32>)
+    -> (tensor<1x4x2x1xf32>, tensor<1x1x4x2xi32>) {
+  %probs = "ggml.unary"(%logits) <{unary_kind = #ggml.unary_kind<sigmoid>}> {
+    ggml.contiguous = true, ggml.nb = [4, 32, 128, 128], ggml.ne = [8, 4, 1, 1]
+  } : (tensor<1x1x4x8xf32>) -> tensor<1x1x4x8xf32>
+  %planes = "ggml.reshape"(%probs) {
+    ggml.contiguous = true, ggml.nb = [4, 4, 32, 128], ggml.ne = [1, 8, 4, 1]
+  } : (tensor<1x1x4x8xf32>) -> tensor<1x4x8x1xf32>
+  %biased = "ggml.add"(%probs, %bias) {
+    ggml.contiguous = true, ggml.nb = [4, 32, 128, 128], ggml.ne = [8, 4, 1, 1]
+  } : (tensor<1x1x4x8xf32>, tensor<1x1x1x8xf32>) -> tensor<1x1x4x8xf32>
+  %sorted = "ggml.argsort"(%biased) <{order = #ggml.sort_order<descending>}> {
+    ggml.contiguous = true, ggml.nb = [4, 32, 128, 128], ggml.ne = [8, 4, 1, 1]
+  } : (tensor<1x1x4x8xf32>) -> tensor<1x1x4x8xi32>
+  %selected = "ggml.view"(%sorted) <{
+    byte_offset = 0 : i64, byte_strides = [4, 32, 128, 128]
+  }> {
+    ggml.contiguous = false, ggml.nb = [4, 32, 128, 128], ggml.ne = [2, 4, 1, 1]
+  } : (tensor<1x1x4x8xi32>) -> tensor<1x1x4x2xi32>
   %weights = "ggml.get_rows"(%planes, %selected) {
     ggml.contiguous = true, ggml.nb = [4, 4, 8, 32], ggml.ne = [1, 2, 4, 1]
   } : (tensor<1x4x8x1xf32>, tensor<1x1x4x2xi32>) -> tensor<1x4x2x1xf32>
