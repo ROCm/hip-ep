@@ -248,14 +248,6 @@ int wrap_hyper_connection_post_mix_norm_q8_1(
   }());
 }
 
-int wrap_skip_rms_norm_q8_1(
-    RuntimeState *state, const float *lhs, const float *rhs, const float *scale,
-    float *residual, void *quantizedActivation, int64_t lhsDim0,
-    int64_t lhsDim1, int64_t lhsDim2, int64_t rhsDim0, int64_t rhsDim1,
-    int64_t rhsDim2, int64_t scaleElements, int64_t residualDim0,
-    int64_t residualDim1, int64_t residualDim2, int64_t quantizedDim0,
-    int64_t quantizedDim1, int64_t quantizedDim2, int64_t K, float epsilon,
-    float *normalized, const float *skipGamma, float skipEpsilon) {
 int wrap_quantize_q8_1_row_scaled(RuntimeState *state, const float *activation,
                                   void *quantizedActivation, float *scales,
                                   int64_t rows, int64_t K, float amaxScale,
@@ -292,6 +284,14 @@ int wrap_quantize_q8_1_row_scaled(RuntimeState *state, const float *activation,
   }());
 }
 
+int wrap_skip_rms_norm_q8_1(
+    RuntimeState *state, const float *lhs, const float *rhs, const float *scale,
+    float *residual, void *quantizedActivation, int64_t lhsDim0,
+    int64_t lhsDim1, int64_t lhsDim2, int64_t rhsDim0, int64_t rhsDim1,
+    int64_t rhsDim2, int64_t scaleElements, int64_t residualDim0,
+    int64_t residualDim1, int64_t residualDim2, int64_t quantizedDim0,
+    int64_t quantizedDim1, int64_t quantizedDim2, int64_t K, float epsilon,
+    float *normalized, const float *skipGamma, float skipEpsilon) {
   return flagFailure(state, [&]() -> int {
     if (!state || !lhs || !rhs || !scale || !residual || !quantizedActivation) {
       std::fprintf(stderr,
