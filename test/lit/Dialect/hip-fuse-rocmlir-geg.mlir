@@ -191,3 +191,29 @@ func.func @main_graph(%ctx: !hip.context, %x: tensor<256x64xf16>,
       outs(%e1 : tensor<1x32xf16>) : tensor<1x32xf16>
   return %m1 : tensor<1x32xf16>
 }
+
+// -----
+
+// A hip.swish between the gemms links them the same as a hip.sigmoid.
+
+// CHECK-LABEL: func.func @mlir_{{[a-z0-9_]+}}
+// CHECK: hip.matmul
+// CHECK: hip.swish
+// CHECK: hip.matmul
+// CHECK-LABEL: func.func @main_graph
+// CHECK: hip.rocmlir
+// CHECK-NOT: hip.rocmlir
+func.func @main_graph(%ctx: !hip.context, %x: tensor<512x64xf16>,
+                      %w0: tensor<64x1xf16>, %w1: tensor<1x32xf16>)
+    -> tensor<512x32xf16> {
+  %e0 = tensor.empty() : tensor<512x1xf16>
+  %m0 = hip.matmul(%ctx) ins(%x, %w0 : tensor<512x64xf16>, tensor<64x1xf16>)
+      outs(%e0 : tensor<512x1xf16>) : tensor<512x1xf16>
+  %se = tensor.empty() : tensor<512x1xf16>
+  %s = hip.swish(%ctx) ins(%m0 : tensor<512x1xf16>)
+      outs(%se : tensor<512x1xf16>) {alpha = 1.702 : f64} : tensor<512x1xf16>
+  %e1 = tensor.empty() : tensor<512x32xf16>
+  %m1 = hip.matmul(%ctx) ins(%s, %w1 : tensor<512x1xf16>, tensor<1x32xf16>)
+      outs(%e1 : tensor<512x32xf16>) : tensor<512x32xf16>
+  return %m1 : tensor<512x32xf16>
+}
