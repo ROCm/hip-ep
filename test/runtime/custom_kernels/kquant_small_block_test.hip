@@ -199,7 +199,7 @@ bool dense(hipStream_t stream, int format, int64_t M, const char *name) {
   Activations activations(stream, M);
   DeviceBuffer weightDevice(weights.bytes.size());
   DeviceBuffer outputDevice(static_cast<size_t>(M * kN) * sizeof(float));
-  const size_t mmqBytes = hip_kquant_mmq_scratch_bytes(M, kK);
+  const size_t mmqBytes = hip_kquant_mmq_scratch_bytes(M, kN, kK, format);
   DeviceBuffer mmqScratch(mmqBytes);
   if (activations.values.empty() || !upload(weightDevice, weights.bytes) ||
       !outputDevice.get() || !mmqScratch.get())

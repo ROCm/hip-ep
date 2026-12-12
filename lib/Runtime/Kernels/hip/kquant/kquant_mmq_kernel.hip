@@ -151,13 +151,78 @@ __device__ float halfBitsToFloat(uint16_t bits) {
   return __half2float(__half(raw));
 }
 
+/// A dense product of one sample (whole 256-value steps, at least
+/// kSplitMinK of them) split over K into as many parts as keep its tiles at
+/// most kSplitTiles in all, each part at least kSplitMinSteps steps: a
+/// product of few row and column tiles leaves most of the GPU idle over a
+/// long reduction otherwise. 1: not split.
+constexpr int kMaxSplits = 8;
+constexpr int64_t kSplitTiles = 128;
+constexpr int64_t kSplitMinK = 4096;
+constexpr int64_t kSplitMinSteps = 4;
+
+int splitsOf(int formatId, int64_t M, int64_t N, int64_t K) {
+  if (K < kSplitMinK || !isWholeSteps(K) || !isMmqFormat(formatId) ||
+      M > std::numeric_limits<int>::max() ||
+      N > std::numeric_limits<int>::max() ||
+      K > std::numeric_limits<int>::max())
+    return 1;
+  MmqProblem problem;
+  problem.rows = static_cast<int>(N);
+  problem.K = static_cast<int>(K);
+  problem.rowLength = static_cast<int>(K);
+  problem.columns = static_cast<int>(M);
+  const int width = kquant_mmq::tileWidthOf(formatId, problem);
+  if (width < 0)
+    return 1;
+  // (0 is the bounded tile's width.)
+  const int J = width == 0 ? kquant_mmq::kBoundedTileWidth : width;
+  const int I = kquant_mmq::tileRows(formatId, J);
+  if (I <= 0)
+    return 1;
+  const int64_t tiles = ((N + I - 1) / I) * ((M + J - 1) / J);
+  const int64_t steps = K / kquant_mmq::kReductionStep;
+  int splits = 1;
+  while (splits < kMaxSplits && tiles * splits * 2 <= kSplitTiles &&
+         steps % (splits * 2) == 0 && steps / (splits * 2) >= kSplitMinSteps)
+    splits *= 2;
+  return splits;
+}
+
+/// Where a split product's parts' sums go in an MMQ scratch of `rows` rows
+/// of K: past the packed activations and their padding.
+int64_t splitSumsOffset(int64_t rows, int64_t K) {
+  const int64_t bytes = rows * (packedValues(K) / kActivationBlockValues) *
+                            int64_t{sizeof(ActivationBlock)} +
+                        HIP_KQUANT_MMQ_PADDING_BYTES;
+  return (bytes + 255) / 256 * 256;
+}
+
+/// Each output value: its split parts' sums [splits][count], in part order.
+template <int V>
+__global__ void sumSplitsKernel(const float *__restrict__ parts,
+                                float *__restrict__ output, int64_t count,
+                                int splits) {
+  using Vector = float __attribute__((ext_vector_type(V)));
+  const int64_t i =
+      (static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x) * V;
+  if (i >= count)
+    return;
+  Vector sum = *reinterpret_cast<const Vector *>(parts + i);
+  for (int part = 1; part < splits; ++part)
+    sum += *reinterpret_cast<const Vector *>(parts + part * count + i);
+  *reinterpret_cast<Vector *>(output + i) = sum;
+}
+
 /// A dense product over K's packed values of rows `rowLength` long:
-/// one channel, weights shared across samples.
+/// one channel, weights shared across samples. With `inScratch` the packed
+/// activations start an MMQ scratch (hip_kquant_mmq_scratch_bytes) whose
+/// rest may hold the parts of a product split over K.
 int launchDense(void *stream, int formatId, const void *mmqActivation,
                 const void *packedWeights, float *output, int64_t M, int64_t N,
                 int64_t K, int64_t rowLength, int64_t batchCount,
                 int tileWidth = 0, const void *upWeights = nullptr,
-                int gluActivation = 0) {
+                int gluActivation = 0, bool inScratch = false) {
   MmqProblem problem;
   problem.tileWidth = tileWidth;
   problem.weights = packedWeights;
@@ -173,13 +238,46 @@ int launchDense(void *stream, int formatId, const void *mmqActivation,
   problem.activationSampleStride =
       M * (K / kActivationBlockValues) * (sizeof(ActivationBlock) / sizeof(int));
   problem.outputSampleStride = M * N;
+  const int splits = inScratch && batchCount == 1 && !upWeights &&
+                             tileWidth == 0 && rowLength == K
+                         ? splitsOf(formatId, M, N, K)
+                         : 1;
+  float *parts = nullptr;
+  if (splits > 1) {
+    // Each part a sample: its share of K's steps of the activations and of
+    // the weights' rows, its sums into the scratch.
+    parts = reinterpret_cast<float *>(
+        static_cast<char *>(const_cast<void *>(mmqActivation)) +
+        splitSumsOffset(M, K));
+    const int64_t partK = K / splits;
+    problem.samples = splits;
+    problem.K = static_cast<int>(partK);
+    problem.activationSampleStride = M * (partK / kActivationBlockValues) *
+                                     (sizeof(ActivationBlock) / sizeof(int));
+    problem.weightSampleStride = partK / kquant_mmq::blockValues(formatId);
+    problem.output = parts;
+  }
   const int status =
       launchMmq(static_cast<hipStream_t>(stream), formatId, problem);
   if (status < 0)
     std::fprintf(stderr, "[custom_kernels] hip_kquant_mmq: no MMQ "
                          "kernel for format %d\n",
                  formatId);
-  return status;
+  if (status != 0 || splits == 1)
+    return status;
+  constexpr int threads = 256;
+  const int64_t count = M * N;
+  const auto sum = [&](auto kernel, int64_t perThread) {
+    const int64_t blocks = (count / perThread + threads - 1) / threads;
+    hipLaunchKernelGGL(kernel, dim3(static_cast<unsigned>(blocks)),
+                       dim3(threads), 0, static_cast<hipStream_t>(stream),
+                       parts, output, count, splits);
+  };
+  if (count % 4 == 0 && reinterpret_cast<uintptr_t>(output) % 16 == 0)
+    sum(sumSplitsKernel<4>, 4);
+  else
+    sum(sumSplitsKernel<1>, 1);
+  return static_cast<int>(hipGetLastError());
 }
 
 /// Copies the first `packedK` values (whole Q8_1 blocks) of standard Q8_1
@@ -373,7 +471,8 @@ int launchFromF32(void *stream, int formatId, const float *activation,
   if (quantizeError != hipSuccess)
     return static_cast<int>(quantizeError);
   return launchDense(stream, formatId, q8Scratch, packedWeights, output, M, N,
-                     K, K, batchCount);
+                     K, K, batchCount, /*tileWidth=*/0, /*upWeights=*/nullptr,
+                     /*gluActivation=*/0, /*inScratch=*/true);
 }
 
 bool hasValidPackedMmqArguments(const void *mmqActivation,
@@ -418,18 +517,22 @@ extern "C" int hip_kquant_mmq_is_supported(int64_t M, int64_t N,
          currentDeviceSupportsMmq();
 }
 
-extern "C" size_t hip_kquant_mmq_scratch_bytes(int64_t rows, int64_t K) {
-  if (rows <= 0 || K <= 0)
+extern "C" size_t hip_kquant_mmq_scratch_bytes(int64_t rows, int64_t N,
+                                               int64_t K, int format_id) {
+  if (rows <= 0 || N <= 0 || K <= 0 ||
+      rows > std::numeric_limits<int>::max() ||
+      N > std::numeric_limits<int>::max() ||
+      K > std::numeric_limits<int>::max())
     return 0;
-  const uint64_t blocks = static_cast<uint64_t>(packedValues(K)) /
-                          kActivationBlockValues;
-  const uint64_t limit = (std::numeric_limits<size_t>::max() -
-                          HIP_KQUANT_MMQ_PADDING_BYTES) /
-                         sizeof(ActivationBlock);
-  if (blocks > limit / static_cast<uint64_t>(rows))
-    return 0;
-  return static_cast<size_t>(rows) * blocks * sizeof(ActivationBlock) +
-         HIP_KQUANT_MMQ_PADDING_BYTES;
+  // (At most 2^31 rows of at most 2^31 / 128 blocks: no overflow below.)
+  const int64_t splits = splitsOf(format_id, rows, N, K);
+  const int64_t bytes =
+      splits == 1 ? rows * (packedValues(K) / kActivationBlockValues) *
+                            int64_t{sizeof(ActivationBlock)} +
+                        HIP_KQUANT_MMQ_PADDING_BYTES
+                  : splitSumsOffset(rows, K) +
+                        splits * rows * N * int64_t{sizeof(float)};
+  return static_cast<size_t>(bytes);
 }
 
 extern "C" int hip_kquant_mmq_reads_q8_1(int64_t K, int formatId) {
@@ -479,7 +582,8 @@ hip_kquant_mmq_from_q8_1(void *stream, const void *quantizedActivation,
   if (status != 0)
     return status;
   return launchDense(stream, formatId, mmqScratch, packedWeights, output, M,
-                     N, K, K, batchCount);
+                     N, K, K, batchCount, /*tileWidth=*/0, /*upWeights=*/nullptr,
+                     /*gluActivation=*/0, /*inScratch=*/true);
 }
 
 extern "C" int hip_kquant_mmq_glu_is_supported(int64_t M, int64_t N,
@@ -550,7 +654,9 @@ extern "C" int hip_kquant_mmq_parts_from_q8_1(
   // tiles must bound each part's last one, which costs every tile registers.
   for (int p = 0; status == 0 && p < parts; ++p)
     status = launchDense(stream, format_id, mmq_scratch, weights[p],
-                         outputs[p], M, Ns[p], K, K, /*batchCount=*/1);
+                         outputs[p], M, Ns[p], K, K, /*batchCount=*/1,
+                         /*tileWidth=*/0, /*upWeights=*/nullptr,
+                         /*gluActivation=*/0, /*inScratch=*/true);
   return status;
 }
 

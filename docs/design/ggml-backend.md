@@ -300,7 +300,10 @@ The packed-weight kernels read the K-quants Q4_K, Q5_K and Q6_K with products
 of their own and every other format through one decoder of 32 values
 (`kquant_group_view.h`); MMQ takes every format but IQ1_M, and a K of 32-value
 blocks that is no whole number of its 256-value steps with its last step
-shifted back to end with the rows. An ADD_ID of an expert product's bias is
+shifted back to end with the rows. A dense product of few tiles over a long K is
+split over K: each part a sample of the launch, its sums in the MMQ scratch,
+added after in part order (the scratch sized for them too). An ADD_ID of an
+expert product's bias is
 converted to a gather and an add, which `KQuantMoeFusion.cpp` folds into the
 product; the fusions carry it from there. A projection read only in column
 ranges - a fused QKV or gate-up weight's parts, as views or a one-operand GLU's
