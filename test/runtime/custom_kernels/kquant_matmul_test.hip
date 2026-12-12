@@ -17,6 +17,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <type_traits>
 #include <vector>
@@ -965,6 +966,77 @@ bool runMmqF32SumsCase(int formatId, int64_t N, int64_t K, int64_t M,
   return true;
 }
 
+/// Several products of one activation packed once for MMQ
+/// (hip_kquant_mmq_parts_from_q8_1) against each run alone: bit for bit.
+template <typename Block>
+bool runMmqPartsCase(int formatId, std::vector<int64_t> Ns, int64_t K,
+                     int64_t M, const char *name) {
+  const std::vector<Q8_1Block> q8 = quantizeQ8_1Reference(makeActivation(M, K));
+  const size_t q8Bytes = q8.size() * sizeof(Q8_1Block);
+  const size_t mmqBytes = q8Bytes + HIP_KQUANT_MMQ_PADDING_BYTES;
+  DeviceBuffer q8Device(mmqBytes);
+  DeviceBuffer mmqDevice(mmqBytes);
+  if (!q8Device.get() || !mmqDevice.get() ||
+      !checkHip(
+          hipMemcpy(q8Device.get(), q8.data(), q8Bytes, hipMemcpyHostToDevice),
+          "MMQ parts Q8_1 H2D"))
+    return false;
+  std::vector<std::unique_ptr<DeviceBuffer>> weights, separate, together;
+  const void *weightPointers[4] = {};
+  float *outputPointers[4] = {};
+  for (size_t p = 0; p < Ns.size(); ++p) {
+    const std::vector<Block> packed = makeKQuantWeights<Block>(
+        Ns[p] * (K / kQkK), /*seedOffset=*/static_cast<int>(p) + 1);
+    weights.push_back(
+        std::make_unique<DeviceBuffer>(packed.size() * sizeof(Block)));
+    separate.push_back(std::make_unique<DeviceBuffer>(
+        static_cast<size_t>(M * Ns[p]) * sizeof(float)));
+    together.push_back(std::make_unique<DeviceBuffer>(
+        static_cast<size_t>(M * Ns[p]) * sizeof(float)));
+    if (!weights.back()->get() || !separate.back()->get() ||
+        !together.back()->get() ||
+        !checkHip(hipMemcpy(weights.back()->get(), packed.data(),
+                            packed.size() * sizeof(Block),
+                            hipMemcpyHostToDevice),
+                  "MMQ parts weights H2D"))
+      return false;
+  }
+  for (size_t p = 0; p < Ns.size(); ++p) {
+    weightPointers[p] = weights[p]->get();
+    outputPointers[p] = static_cast<float *>(together[p]->get());
+    if (hip_kquant_mmq_from_q8_1(nullptr, q8Device.get(), mmqDevice.get(),
+                                 weights[p]->get(),
+                                 static_cast<float *>(separate[p]->get()), M,
+                                 Ns[p], K, 1, formatId) != 0)
+      return false;
+  }
+  if (hip_kquant_mmq_parts_from_q8_1(nullptr, q8Device.get(), mmqDevice.get(),
+                                     weightPointers, outputPointers, Ns.data(),
+                                     static_cast<int>(Ns.size()), M, K,
+                                     formatId) != 0) {
+    std::fprintf(stderr, "ggml_k_quant_matvec_test: %s launch failed\n", name);
+    return false;
+  }
+  for (size_t p = 0; p < Ns.size(); ++p) {
+    std::vector<float> a(static_cast<size_t>(M * Ns[p])), b(a.size());
+    if (!checkHip(hipMemcpy(a.data(), separate[p]->get(), a.size() * 4,
+                            hipMemcpyDeviceToHost),
+                  "MMQ parts D2H") ||
+        !checkHip(hipMemcpy(b.data(), together[p]->get(), b.size() * 4,
+                            hipMemcpyDeviceToHost),
+                  "MMQ parts D2H"))
+      return false;
+    if (std::memcmp(a.data(), b.data(), a.size() * 4) != 0) {
+      std::fprintf(stderr, "ggml_k_quant_matvec_test: %s part %zu differs\n",
+                   name, p);
+      return false;
+    }
+  }
+  std::printf("%s M=%lld K=%lld passed (bitwise)\n", name,
+              static_cast<long long>(M), static_cast<long long>(K));
+  return true;
+}
+
 } // namespace
 
 int main() {
@@ -1013,8 +1085,19 @@ int main() {
   const bool q4F32Sums = runMmqF32SumsCase<Q4KBlock>(
       HIP_KQUANT_FORMAT_Q4_K, /*N=*/64, /*K=*/2048, /*M=*/37,
       /*batchCount=*/2, "Q4_K MMQ from F32");
+  const bool q4MmqParts = runMmqPartsCase<Q4KBlock>(
+      HIP_KQUANT_FORMAT_Q4_K, {512, 128, 128}, /*K=*/2048, /*M=*/77,
+      "Q4_K MMQ Q, K and V parts");
+  const bool q6MmqParts = runMmqPartsCase<Q6KBlock>(
+      HIP_KQUANT_FORMAT_Q6_K, {256, 256}, /*K=*/1024, /*M=*/130,
+      "Q6_K MMQ two parts");
+  // Parts no tile divides (a hyper-connection's down and inject rows).
+  const bool q4MmqOddParts = runMmqPartsCase<Q4KBlock>(
+      HIP_KQUANT_FORMAT_Q4_K, {256, 4, 70}, /*K=*/1024, /*M=*/45,
+      "Q4_K MMQ parts of 256, 4 and 70 rows");
   return q4Gemv && q6Gemv && q4Parts && q6Parts && automatic && q4Mmq &&
-                 q6Mmq && q4Glu && q6Glu && q4F32Sums
+                 q6Mmq && q4Glu && q6Glu && q4F32Sums && q4MmqParts &&
+                 q6MmqParts && q4MmqOddParts
              ? 0
              : 1;
 }

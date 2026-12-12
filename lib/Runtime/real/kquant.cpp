@@ -481,6 +481,40 @@ int wrap_kquant_matmul_q8_1_parts(
                                  stream, quantized_activation, weights, outputs,
                                  Ns, static_cast<int>(parts), K, mappedFormat));
   }
+  // A prompt's parts in MMQ over the activation packed once, where MMQ takes
+  // them all.
+  if (batch_count == 1 && state && quantized_activation) {
+    const int mappedFormat = kernelFormat(format_id);
+    void *stream = hipdnn_ep_state_get_stream(state);
+    bool mmq = mappedFormat >= 0 && stream;
+    for (int64_t p = 0; p < parts && mmq; ++p)
+      mmq = weights[p] && outputs[p] &&
+            hip_kquant_mmq_is_supported(M, Ns[p], K, 1, mappedFormat);
+    size_t q8Bytes = 0, weightBytes = 0, outputBytes = 0, workspaceBytes = 0;
+    void *workspace = nullptr;
+    if (mmq &&
+        getMatmulBufferBytes(M, Ns[0], K, 1, format_id, q8Bytes, weightBytes,
+                             outputBytes) &&
+        getMmqWorkspaceBytes(M, K, workspaceBytes))
+      workspace =
+          getMmqWorkspace(state, workspaceBytes, quantized_activation, q8Bytes,
+                          weights[0], weightBytes, outputs[0], outputBytes);
+    for (int64_t p = 1; p < parts && workspace; ++p) {
+      size_t partWeightBytes = 0, partOutputBytes = 0, ignored = 0;
+      if (!getMatmulBufferBytes(M, Ns[p], K, 1, format_id, ignored,
+                                partWeightBytes, partOutputBytes) ||
+          hipdnn_ep::kquant::rangesOverlap(workspace, workspaceBytes,
+                                           weights[p], partWeightBytes) ||
+          hipdnn_ep::kquant::rangesOverlap(workspace, workspaceBytes,
+                                           outputs[p], partOutputBytes))
+        workspace = nullptr;
+    }
+    if (workspace &&
+        hip_kquant_mmq_parts_from_q8_1(
+            stream, quantized_activation, workspace, weights, outputs, Ns,
+            static_cast<int>(parts), M, K, mappedFormat) == 0)
+      return 0;
+  }
   for (int64_t p = 0; p < parts; ++p)
     if (int status = wrap_kquant_matmul_q8_1(
             state, quantized_activation, weights[p], outputs[p], M, Ns[p], K,
