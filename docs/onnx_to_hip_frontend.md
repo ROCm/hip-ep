@@ -83,6 +83,7 @@ existing `--convert-hip-to-llvm` pipeline.
 | `HyperConnectionPreMix` (`com.microsoft`) | `hip.hyper_connection_pre_mix` | `hyper_connection_kernel.hip` |
 | `HyperConnectionPostMix` (`com.microsoft`) | `hip.hyper_connection_post_mix` | `hyper_connection_kernel.hip` |
 | `HyperConnectionPostMix` + `BranchwiseRMSNorm` | `hip.hyper_connection_post_mix_norm` | `hyper_connection_kernel.hip` |
+| `ScaledSiLU` → `MatMulNBits` → `Sigmoid` → `HyperConnectionPreMix` | `hip.hyper_connection_up_pre_mix` (formed by `hip-fusion-transform`) | `hyper_connection_kernel.hip` |
 | LpNorm+Mul pattern (fused) | `hip.rms_norm` | `rms_norm_kernel.hip` |
 
 `SkipSimplifiedLayerNormalization` fuses Add + RMSNorm into one kernel:

@@ -286,3 +286,99 @@ def test_hyper_connection_post_mix_norm(
         feeds.append(rng.uniform(-0.5, 0.5, _run_shape(mix)).astype(dtype))
     actual, expected = model_runner.run_sample(model, feeds)
     _compare(actual, expected, dtype)
+
+
+def _up_pre_mix_model(seq, branches, hidden, k, readers):
+    """ScaledSiLU -> int4 MatMulNBits -> Sigmoid -> HyperConnectionPreMix, the
+    pre-mix gate of a hyper-connection block, fused into
+    hip.hyper_connection_up_pre_mix. `readers` MatMulNBits of the mixed output
+    make it write the quantized activation they read."""
+    rng = np.random.default_rng(43)
+    n = branches * hidden
+    blocks = k // 32
+    inits = [
+        numpy_helper.from_array(
+            rng.integers(0, 256, [n, blocks, 16], dtype=np.uint8), name="up_q4"
+        ),
+        numpy_helper.from_array(
+            rng.uniform(0.005, 0.03, [n, blocks]).astype(np.float16), name="up_s"
+        ),
+    ]
+    nbits = dict(domain="com.microsoft", bits=4, block_size=32, accuracy_level=4)
+    nodes = [
+        helper.make_node(
+            "ScaledSiLU", ["x"], ["act"], domain="com.microsoft", alpha=0.25
+        ),
+        helper.make_node(
+            "MatMulNBits", ["act", "up_q4", "up_s"], ["up"], K=k, N=n, **nbits
+        ),
+        helper.make_node("Sigmoid", ["up"], ["gate"]),
+        helper.make_node(
+            "HyperConnectionPreMix",
+            ["streams", "gate"],
+            ["mixed"],
+            domain="com.microsoft",
+            num_branches=branches,
+            reduction_scale=1.0 / branches,
+        ),
+    ]
+    outs = [_vi("mixed", np.float16, [1, seq, hidden])]
+    for i in range(readers):
+        inits += [
+            numpy_helper.from_array(
+                rng.integers(0, 256, [128, hidden // 32, 16], dtype=np.uint8),
+                name=f"r{i}_q4",
+            ),
+            numpy_helper.from_array(
+                rng.uniform(-0.02, 0.02, [128, hidden // 32]).astype(np.float16),
+                name=f"r{i}_s",
+            ),
+        ]
+        nodes.append(
+            helper.make_node(
+                "MatMulNBits",
+                ["mixed", f"r{i}_q4", f"r{i}_s"],
+                [f"r{i}"],
+                K=hidden,
+                N=128,
+                **nbits,
+            )
+        )
+        outs.append(_vi(f"r{i}", np.float16, [1, seq, 128]))
+    model = _model(
+        nodes,
+        [
+            _vi("streams", np.float16, [1, seq, n]),
+            _vi("x", np.float16, [1, seq, k]),
+        ],
+        outs,
+        initializers=inits,
+    )
+    return model
+
+
+@pytest.mark.parametrize(
+    "seq, hidden, readers",
+    [
+        # Decode and verify rows take the fused kernel; 9 and 64 rows run the
+        # swish, MatMulNBits and pre-mix kernels it replaces.
+        (1, 2048, 0),
+        (1, 2048, 2),
+        (4, 2048, 0),
+        (8, 1024, 2),
+        (9, 1024, 0),
+        (64, 512, 2),
+    ],
+)
+def test_hyper_connection_up_pre_mix(model_runner, seq, hidden, readers):
+    branches, k = 4, 256
+    model = _up_pre_mix_model(seq, branches, hidden, k, readers)
+    rng = np.random.default_rng(44)
+    feeds = [
+        rng.uniform(-1, 1, [1, seq, branches * hidden]).astype(np.float16),
+        rng.uniform(-6, 6, [1, seq, k]).astype(np.float16),
+    ]
+    actual, expected = model_runner.run_sample(model, feeds)
+    # The reference MatMulNBits at accuracy_level 4 quantizes its activation
+    # to int8; the readers inherit that difference.
+    compare_outputs(actual, expected, atol=2e-2, rtol=1e-2, cos_threshold=0.9995)

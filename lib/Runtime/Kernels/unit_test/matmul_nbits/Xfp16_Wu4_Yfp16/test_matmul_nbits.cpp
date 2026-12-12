@@ -1402,6 +1402,114 @@ static void postMixNormRowCounts() {
       }
 }
 
+// hip_hyper_connection_up_pre_mix against a CPU reference that rounds every
+// intermediate to fp16 as the swish, MatMulNBits and pre-mix kernels store
+// them, and accumulates the projection in double. The kernel accumulates it
+// in fp32, so a projection near an fp16 rounding boundary may land one value
+// away and move the gate by one value; the bound covers that. The quantized
+// copy must match hip_matmul_nbits_quant_act_i8 of the fp16 output exactly.
+static float roundHalf(float v) { return __half2float(__float2half(v)); }
+
+static void upPreMix() {
+  constexpr int64_t B = 4, K = 256, gs = 32, kb = K / gs;
+  constexpr float alpha = 1.f, inScale = 0.25f, redScale = 0.25f;
+  unsigned seed = 9950;
+  for (int64_t H : {1024, 2048})
+    for (int64_t rows : {1, 3, 8}) {
+      const int64_t N = B * H;
+      const auto x = randHalf(rows * K, ++seed, -6.f, 6.f);
+      const auto streams = randHalf(rows * N, ++seed, -2.f, 2.f);
+      const auto scales = randHalf(N * kb, ++seed, 0.005f, 0.03f);
+      std::vector<uint8_t> w(N * kb * gs / 2);
+      std::mt19937 rng(++seed);
+      for (auto& b : w) b = static_cast<uint8_t>(rng() & 0xff);
+
+      std::vector<float> ref(rows * H);
+      for (int64_t m = 0; m < rows; ++m) {
+        std::vector<float> act(K);
+        for (int64_t k = 0; k < K; ++k) {
+          const float z = roundHalf(roundHalf(inScale) * __half2float(x[m * K + k]));
+          const float sc = roundHalf(roundHalf(alpha) * z);
+          const float sg = roundHalf(1.f / (1.f + std::exp(-sc)));
+          act[k] = roundHalf(z * sg);
+        }
+        std::vector<float> gate(N);
+        for (int64_t n = 0; n < N; ++n) {
+          double acc = 0;
+          for (int64_t k = 0; k < K; ++k) {
+            const uint8_t byte = w[n * K / 2 + k / 2];
+            const int q = (k & 1) ? (byte >> 4) : (byte & 15);
+            acc += (q - 8) * double(__half2float(scales[n * kb + k / gs])) * act[k];
+          }
+          const float up = roundHalf(static_cast<float>(acc));
+          gate[n] = roundHalf(1.f / (1.f + std::exp(-up)));
+        }
+        for (int64_t h = 0; h < H; ++h) {
+          float sum = 0.f;
+          for (int64_t c = 0; c < B; ++c)
+            sum += __half2float(streams[m * N + c * H + h]) * gate[c * H + h];
+          ref[m * H + h] = roundHalf(sum * redScale);
+        }
+      }
+
+      void* dX = upload(x);
+      void* dS = upload(streams);
+      void* dW = upload(w);
+      void* dSc = upload(scales);
+      const size_t bytes = rows * H * sizeof(__half);
+      void *out = alloc(bytes), *outQ = alloc(bytes);
+      void *q = alloc(H), *s = alloc(H / 32 * sizeof(float));
+      const int rc0 = hip_hyper_connection_up_pre_mix(nullptr, dS, dX, dW, dSc, out, rows,
+                                                      B, H, K, gs, alpha, inScale, redScale,
+                                                      nullptr, nullptr);
+      const bool quant = rows == 1;
+      const int rc1 = quant ? hip_hyper_connection_up_pre_mix(
+                                  nullptr, dS, dX, dW, dSc, outQ, rows, B, H, K, gs, alpha,
+                                  inScale, redScale, q, s)
+                            : 0;
+      const Bytes got = download(out, bytes);
+      float worst = 0.f;
+      int bad = 0;
+      for (int64_t i = 0; i < rows * H; ++i) {
+        __half hv;
+        std::memcpy(&hv, &got[i * 2], 2);
+        const float d = std::fabs(__half2float(hv) - ref[i]);
+        worst = std::max(worst, d);
+        if (d > 2e-3f + 4e-3f * std::fabs(ref[i])) ++bad;
+      }
+      const bool quantOk = !quant || (download(outQ, bytes) == got &&
+                                      copyBytes(q, s, H) == quantRef(outQ, H, 32));
+      char what[160];
+      std::snprintf(what, sizeof(what),
+                    "hc_up_pre_mix H=%lld rows=%lld: max |diff| %.2e, %d out of bound, "
+                    "quant %s rc=%d/%d",
+                    (long long)H, (long long)rows, worst, bad,
+                    quant ? (quantOk ? "equal" : "DIFFERS") : "n/a", rc0, rc1);
+      verdict(rc0 == 0 && rc1 == 0 && bad == 0 && quantOk, what);
+      for (void* p : {dX, dS, dW, dSc, out, outQ, q, s}) HIP_CHECK(hipFree(p));
+    }
+
+  // Shapes the kernel does not serve are refused, not computed wrongly.
+  struct Bad {
+    const char* why;
+    int64_t rows, branches, hidden, k;
+  };
+  const Bad bad[] = {{"9 rows", 9, 4, 2048, 256},
+                     {"3 branches", 1, 3, 2048, 256},
+                     {"K 512", 1, 4, 2048, 512},
+                     {"hidden 1000", 1, 4, 1000, 256}};
+  for (const auto& c : bad) {
+    const int rc = hip_hyper_connection_up_pre_mix(
+        nullptr, reinterpret_cast<void*>(64), reinterpret_cast<void*>(64),
+        reinterpret_cast<void*>(64), reinterpret_cast<void*>(64),
+        reinterpret_cast<void*>(64), c.rows, c.branches, c.hidden, c.k, 32, 1.f, 1.f, 1.f,
+        nullptr, nullptr);
+    char what[96];
+    std::snprintf(what, sizeof(what), "hc_up_pre_mix refuses %s rc=%d", c.why, rc);
+    verdict(rc == hipErrorInvalidValue, what);
+  }
+}
+
 static float siluMulRef(float gate, float up) {
   const float s = __half2float(__float2half(1.0f / (1.0f + std::exp(-gate))));
   const float gs = __half2float(__float2half(gate * s));
@@ -1822,6 +1930,7 @@ static int run() {
   preMix();
   postMixNormQuant();
   postMixNormRowCounts();
+  upPreMix();
   siluMul();
   dp4aGroup();
   dp4aGroupRows();

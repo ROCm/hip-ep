@@ -482,7 +482,185 @@ int launch_post_norm(hipStream_t stream, const void *streams,
   return 0;
 }
 
+// hip_hyper_connection_up_pre_mix: ScaledSiLU -> int4 up projection ->
+// sigmoid -> pre-mix, for the few rows of a decode or verify call. A
+// workgroup owns kUpPreTileH consecutive output features h and computes the
+// projection rows c * hidden + h of every branch c, so the gate never leaves
+// the workgroup. Eight lanes split one weight row (one 32-wide int4 block
+// each), so a wave reads four adjacent 128-byte rows per load. The weights
+// are loaded once into registers and reused for every row of the call.
+constexpr int kUpPreThreads = 256;
+constexpr int kUpPreK = 256;
+constexpr int kUpPreBlocks = kUpPreK / 32;
+constexpr int kUpPreBranches = 4;
+constexpr int kUpPreSlots = kUpPreThreads / kUpPreBlocks;
+constexpr int kUpPreHPerStep = kUpPreSlots / kUpPreBranches;
+// 32 so that one wave stores one quantization group of the output.
+constexpr int kUpPreTileH = 32;
+constexpr int kUpPreSteps = kUpPreTileH / kUpPreHPerStep;
+constexpr int kUpPreMaxRows = 8;
+// One float of padding per 32-wide block keeps the eight lanes that read the
+// same offset of different blocks on different LDS banks.
+constexpr int kUpPreActStride = 33;
+
+// hip.swish with input_scale (ScaledSiLU): z, sigmoid(alpha * z) and the
+// product each round to fp16, as swish_kernel.hip does.
+__device__ inline float hc_scaled_silu(float x, float input_scale,
+                                       float alpha) {
+  const float z = hc_round<__half>(input_scale * x);
+  const float sig = hc_sigmoid<__half>(hc_round<__half>(alpha * z));
+  return hc_round<__half>(z * sig);
+}
+
+template <bool QUANT>
+__global__ void __launch_bounds__(kUpPreThreads) hip_hc_up_pre_mix_kernel(
+    const __half *__restrict__ streams, const __half *__restrict__ x,
+    const uint8_t *__restrict__ weight, const __half *__restrict__ scales,
+    __half *__restrict__ output, int rows, int64_t hidden, float input_scale,
+    float alpha, float reduction_scale, int8_t *__restrict__ a_quant,
+    float *__restrict__ a_scale) {
+  __shared__ float s_act[kUpPreMaxRows][kUpPreBlocks * kUpPreActStride];
+  __shared__ float s_gate[kUpPreMaxRows][kUpPreBranches][kUpPreTileH];
+
+  const int tid = threadIdx.x;
+  const int blk = tid % kUpPreBlocks;
+  const int slot = tid / kUpPreBlocks;
+  const int c = slot / kUpPreHPerStep;
+  const int hl = slot % kUpPreHPerStep;
+  const int64_t h0 = static_cast<int64_t>(blockIdx.x) * kUpPreTileH;
+  const bool mixes = tid < rows * kUpPreTileH;
+  const int mix_row = tid / kUpPreTileH;
+  const int mix_l = tid % kUpPreTileH;
+
+  // Every global load is issued before the first barrier, in the order the
+  // values are consumed: loads complete in issue order, so the swish waits
+  // only for x, and the weights and streams arrive while it runs.
+  float xv[kUpPreMaxRows];
+#pragma unroll
+  for (int m = 0; m < kUpPreMaxRows; ++m)
+    if (m < rows)
+      xv[m] = __half2float(x[m * kUpPreK + tid]);
+  uint4 wq[kUpPreSteps];
+  float ws[kUpPreSteps];
+#pragma unroll
+  for (int u = 0; u < kUpPreSteps; ++u) {
+    const int64_t n = c * hidden + h0 + u * kUpPreHPerStep + hl;
+    wq[u] = reinterpret_cast<const uint4 *>(weight)[n * kUpPreBlocks + blk];
+    ws[u] = __half2float(scales[n * kUpPreBlocks + blk]);
+  }
+  float sv[kUpPreBranches] = {};
+  if (mixes) {
+    const __half *srow = streams + mix_row * kUpPreBranches * hidden + h0 + mix_l;
+#pragma unroll
+    for (int b = 0; b < kUpPreBranches; ++b)
+      sv[b] = __half2float(srow[b * hidden]);
+  }
+
+  // swish_kernel.hip rounds both factors to fp16 before using them.
+  const float input_scale_h = hc_round<__half>(input_scale);
+  const float alpha_h = hc_round<__half>(alpha);
+#pragma unroll
+  for (int m = 0; m < kUpPreMaxRows; ++m)
+    if (m < rows)
+      s_act[m][(tid / 32) * kUpPreActStride + tid % 32] =
+          hc_scaled_silu(xv[m], input_scale_h, alpha_h);
+  __syncthreads();
+
+  for (int m = 0; m < rows; ++m) {
+    float a[32];
+#pragma unroll
+    for (int i = 0; i < 32; ++i)
+      a[i] = s_act[m][blk * kUpPreActStride + i];
+#pragma unroll
+    for (int u = 0; u < kUpPreSteps; ++u) {
+      const uint32_t words[4] = {wq[u].x, wq[u].y, wq[u].z, wq[u].w};
+      float acc = 0.f;
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+#pragma unroll
+        for (int b = 0; b < 4; ++b) {
+          const uint32_t byte = (words[j] >> (8 * b)) & 0xffu;
+          const int idx = j * 8 + b * 2;
+          acc += static_cast<float>(static_cast<int>(byte & 15u) - 8) * a[idx];
+          acc += static_cast<float>(static_cast<int>(byte >> 4) - 8) *
+                 a[idx + 1];
+        }
+      }
+      acc *= ws[u];
+#pragma unroll
+      for (int off = kUpPreBlocks / 2; off > 0; off >>= 1)
+        acc += __shfl_xor(acc, off);
+      // The projection output and the sigmoid are fp16 tensors in the
+      // unfused graph.
+      if (blk == 0)
+        s_gate[m][c][u * kUpPreHPerStep + hl] =
+            hc_sigmoid<__half>(hc_round<__half>(acc));
+    }
+  }
+  __syncthreads();
+
+  if (mixes) {
+    float sum = 0.f;
+#pragma unroll
+    for (int b = 0; b < kUpPreBranches; ++b)
+      sum += sv[b] * s_gate[mix_row][b][mix_l];
+    const float v = sum * reduction_scale;
+    const int64_t k = mix_row * hidden + h0 + mix_l;
+    output[k] = __float2half(v);
+    if constexpr (QUANT)
+      hc_quant32(hc_round<__half>(v), k, a_quant, a_scale);
+  }
+}
+
 } // namespace
+
+extern "C" int hip_hyper_connection_up_pre_mix_supported(
+    int64_t rows, int64_t branches, int64_t hidden, int64_t k,
+    int64_t block_size, const void *weight) {
+  return rows >= 1 && rows <= kUpPreMaxRows && branches == kUpPreBranches &&
+         k == kUpPreK && block_size == 32 && hidden > 0 &&
+         hidden % kUpPreTileH == 0 && hc_aligned16(weight);
+}
+
+extern "C" int hip_hyper_connection_up_pre_mix(
+    void *stream, const void *streams, const void *x, const void *weight,
+    const void *scales, void *output, int64_t rows, int64_t branches,
+    int64_t hidden, int64_t k, int64_t block_size, float alpha,
+    float input_scale, float reduction_scale, void *a_quant, void *a_scale) {
+  if (!streams || !x || !weight || !scales || !output ||
+      !hip_hyper_connection_up_pre_mix_supported(rows, branches, hidden, k,
+                                                 block_size, weight))
+    return static_cast<int>(hipErrorInvalidValue);
+  const bool quant = a_quant && a_scale;
+  if (quant && !hip_norm_quant_supported(rows, hidden, 32))
+    return static_cast<int>(hipErrorInvalidValue);
+  hipStream_t hip_stream = static_cast<hipStream_t>(stream);
+  const dim3 grid(static_cast<unsigned>(hidden / kUpPreTileH));
+  (void)hipGetLastError();
+  auto go = [&](auto kernel) {
+    hipLaunchKernelGGL(kernel, grid, dim3(kUpPreThreads), 0, hip_stream,
+                       static_cast<const __half *>(streams),
+                       static_cast<const __half *>(x),
+                       static_cast<const uint8_t *>(weight),
+                       static_cast<const __half *>(scales),
+                       static_cast<__half *>(output), static_cast<int>(rows),
+                       hidden, input_scale, alpha, reduction_scale,
+                       static_cast<int8_t *>(a_quant),
+                       static_cast<float *>(a_scale));
+  };
+  if (quant)
+    go(hip_hc_up_pre_mix_kernel<true>);
+  else
+    go(hip_hc_up_pre_mix_kernel<false>);
+  hipError_t err = hipGetLastError();
+  if (err != hipSuccess) {
+    fprintf(stderr,
+            "[custom_kernels] hip_hyper_connection_up_pre_mix launch failed: "
+            "%s\n",
+            hipGetErrorString(err));
+  }
+  return static_cast<int>(err);
+}
 
 extern "C" int hip_hyper_connection_pre_mix(
     void *stream, const void *streams, const void *pre_mix, void *output,

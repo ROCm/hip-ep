@@ -17,7 +17,7 @@
 // the original ops are untouched and keep their own kernels.
 //
 // When the shared activation is the output of an all-fp16 hip.skip_rms_norm,
-// hip.hyper_connection_pre_mix or flattened
+// hip.hyper_connection_pre_mix, hip.hyper_connection_up_pre_mix or flattened
 // hip.hyper_connection_post_mix_norm, that kernel also emits the quantized
 // row and the group reads it, removing the group's own quantization launch.
 //

@@ -25,6 +25,7 @@
 #include "hip_custom_kernels.h"
 #include "runtime_types.h"
 
+#include <algorithm>
 #include <cstdio>
 
 int wrap_rms_norm(RuntimeState *state, void *input, void *scale, void *output,
@@ -394,4 +395,109 @@ int wrap_hyper_connection_post_mix_norm(
       stream_mix, norm_scale, residual, normed, rows, branches, hidden,
       static_cast<int>(feature_gate), static_cast<int>(gate_activation),
       epsilon, hip_dtype);
+}
+
+namespace {
+
+// Bounds the fallback's activation + gate scratch; rows are processed in
+// chunks that fit.
+constexpr size_t kUpPreMixFallbackScratchBytes = size_t(16) << 20;
+
+int run_up_pre_mix_fused(RuntimeState *state, void *streams, void *x,
+                         void *weight, void *scales, void *output, int64_t rows,
+                         int64_t branches, int64_t hidden, int64_t k,
+                         int64_t block_size, float alpha, float input_scale,
+                         float reduction_scale, void *a_quant, void *a_scale) {
+  OP_PROFILE(
+      "hyper_connection",
+      [&] {
+        char b[64];
+        snprintf(b, sizeof(b), "up_pre %lldx%lld,k=%lld", (long long)branches,
+                 (long long)hidden, (long long)k);
+        return std::string(b);
+      },
+      state);
+  const bool quant =
+      a_quant && a_scale && hip_norm_quant_supported(rows, hidden, 32);
+  return hip_hyper_connection_up_pre_mix(
+      hipdnn_ep_state_get_stream(state), streams, x, weight, scales, output,
+      rows, branches, hidden, k, block_size, alpha, input_scale,
+      reduction_scale, quant ? a_quant : nullptr, quant ? a_scale : nullptr);
+}
+
+} // namespace
+
+int wrap_hyper_connection_up_pre_mix(RuntimeState *state, int op_state_slot,
+                                     void *streams, void *x, void *weight,
+                                     void *scales, void *output,
+                                     int64_t stream_num_elements,
+                                     int64_t branches, int64_t hidden,
+                                     int64_t k, int64_t block_size, float alpha,
+                                     float input_scale, float reduction_scale,
+                                     void *a_quant, void *a_scale) {
+  if (!state || !streams || !x || !weight || !scales || !output) {
+    fprintf(stderr,
+            "error: Invalid arguments to wrap_hyper_connection_up_pre_mix\n");
+    return -1;
+  }
+  const int64_t span = branches * hidden;
+  if (branches <= 0 || hidden <= 0 || k <= 0 ||
+      stream_num_elements % span != 0) {
+    fprintf(stderr,
+            "error: wrap_hyper_connection_up_pre_mix: elements=%lld "
+            "branches=%lld hidden=%lld k=%lld\n",
+            (long long)stream_num_elements, (long long)branches,
+            (long long)hidden, (long long)k);
+    return -1;
+  }
+  const int64_t rows = stream_num_elements / span;
+  if (rows == 0)
+    return 0;
+  if (hip_hyper_connection_up_pre_mix_supported(rows, branches, hidden, k,
+                                                block_size, weight))
+    return run_up_pre_mix_fused(state, streams, x, weight, scales, output, rows,
+                                branches, hidden, k, block_size, alpha,
+                                input_scale, reduction_scale, a_quant, a_scale);
+
+  // Prefill and unsupported shapes run the ops the fusion replaced, through
+  // their own wrappers so they keep their kernels.
+  const int64_t row_bytes = (k + span) * 2;
+  const int64_t chunk = std::max<int64_t>(
+      1, std::min<int64_t>(rows,
+                           static_cast<int64_t>(kUpPreMixFallbackScratchBytes) /
+                               row_bytes));
+  if (hipdnn_ep_state_ensure_matmul_group_scratch(
+          state, static_cast<size_t>(chunk * row_bytes)) != 0)
+    return -1;
+  char *scratch =
+      static_cast<char *>(hipdnn_ep_state_get_matmul_group_scratch(state));
+  if (!scratch)
+    return -1;
+  char *act = scratch;
+  char *gate = scratch + chunk * k * 2;
+  const bool quant =
+      a_quant && a_scale && hip_norm_quant_supported(rows, hidden, 32);
+  for (int64_t r0 = 0; r0 < rows; r0 += chunk) {
+    const int64_t n = std::min(chunk, rows - r0);
+    int rc = wrap_swish(state, static_cast<char *>(x) + r0 * k * 2, act, n * k,
+                        HIPDNN_EP_DATATYPE_HALF, alpha, input_scale);
+    if (rc != 0)
+      return rc;
+    rc = wrap_matmul_nbits(state, op_state_slot, act, weight, scales, nullptr,
+                           nullptr, nullptr, gate, n, span, k,
+                           /*batch_count=*/1, /*bits=*/4, block_size,
+                           /*elem_size=*/2, /*zp_elem_size=*/1,
+                           /*scale_elem_size=*/2);
+    if (rc != 0)
+      return rc;
+    rc = wrap_hyper_connection_pre_mix(
+        state, static_cast<char *>(streams) + r0 * span * 2, gate,
+        static_cast<char *>(output) + r0 * hidden * 2, n * span, branches,
+        hidden, /*feature_gate=*/1, /*gate_sigmoid=*/1,
+        /*element_size_bytes=*/2, reduction_scale, quant ? a_quant : nullptr,
+        quant ? a_scale : nullptr);
+    if (rc != 0)
+      return rc;
+  }
+  return 0;
 }

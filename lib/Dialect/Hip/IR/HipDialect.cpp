@@ -2104,6 +2104,86 @@ LogicalResult HyperConnectionPreMixOp::verify() {
 }
 
 //===----------------------------------------------------------------------===//
+// HyperConnectionUpPreMixOp: ins(streams, x, weight, scales) outs(output)
+//===----------------------------------------------------------------------===//
+
+MutableOperandRange HyperConnectionUpPreMixOp::getDpsInitsMutable() {
+  return MutableOperandRange(getOperation(),
+                             getOutputMutable().getOperandNumber(),
+                             1 + getQuantOutputs().size());
+}
+
+void HyperConnectionUpPreMixOp::getEffects(
+    SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>>
+        &effects) {
+  emitDpsMemoryEffects(getDpsInputOperands(), getDpsInitsMutable(), effects);
+}
+
+LogicalResult HyperConnectionUpPreMixOp::verify() {
+  if (failed(verifyQuantOutputs(*this, getOutput())))
+    return failure();
+  SmallVector<Value> dataOperands{getStreams(), getX(), getWeight(),
+                                  getScales(), getOutput()};
+  llvm::append_range(dataOperands, getQuantOutputs());
+  if (failed(verifyDpsComputeOp(*this, dataOperands,
+                                /*numInits=*/1 + getQuantOutputs().size())))
+    return failure();
+
+  int64_t branches = getBranches();
+  int64_t hidden = getHidden();
+  int64_t k = getK();
+  int64_t blockSize = getBlockSize();
+  if (branches <= 0 || hidden <= 0 || k <= 0)
+    return emitOpError("branches, hidden and K must be positive");
+  if (blockSize < 16 || (blockSize & (blockSize - 1)) != 0 || k % blockSize)
+    return emitOpError("block_size must be a power of two >= 16 dividing K");
+
+  auto compatible = [](int64_t a, int64_t b) {
+    return ShapedType::isDynamic(a) || ShapedType::isDynamic(b) || a == b;
+  };
+  auto streams = dyn_cast<ShapedType>(getStreams().getType());
+  auto x = dyn_cast<ShapedType>(getX().getType());
+  auto output = dyn_cast<ShapedType>(getOutput().getType());
+  if (!streams || !streams.hasRank() || !x || !x.hasRank() || !output ||
+      !output.hasRank() || streams.getRank() < 1 ||
+      x.getRank() != streams.getRank() || output.getRank() != streams.getRank())
+    return emitOpError("streams, x and output must be ranked alike");
+  if (!streams.getElementType().isF16() ||
+      x.getElementType() != streams.getElementType() ||
+      output.getElementType() != streams.getElementType())
+    return emitOpError("streams, x and output must be f16");
+  int64_t last = streams.getRank() - 1;
+  for (int64_t i : llvm::seq<int64_t>(0, last)) {
+    if (!compatible(x.getDimSize(i), streams.getDimSize(i)) ||
+        !compatible(output.getDimSize(i), streams.getDimSize(i)))
+      return emitOpError("leading dimensions must match streams");
+  }
+  if (!compatible(streams.getDimSize(last), branches * hidden))
+    return emitOpError("stream width must be branches * hidden");
+  if (!compatible(x.getDimSize(last), k))
+    return emitOpError("x must end in K");
+  if (!compatible(output.getDimSize(last), hidden))
+    return emitOpError("output must end in hidden");
+
+  int64_t n = branches * hidden;
+  int64_t kBlocks = k / blockSize;
+  auto weight = dyn_cast<ShapedType>(getWeight().getType());
+  if (!weight || !weight.hasRank() || weight.getRank() != 3 ||
+      !weight.getElementType().isUnsignedInteger(8) ||
+      !compatible(weight.getDimSize(0), n) ||
+      !compatible(weight.getDimSize(1), kBlocks) ||
+      !compatible(weight.getDimSize(2), blockSize / 2))
+    return emitOpError("weight must be ui8 [branches * hidden, K / "
+                       "block_size, block_size / 2]");
+  auto scales = dyn_cast<ShapedType>(getScales().getType());
+  if (!scales || !scales.hasRank() || !scales.getElementType().isF16() ||
+      (scales.hasStaticShape() && scales.getNumElements() != n * kBlocks))
+    return emitOpError("scales must be f16 with branches * hidden * K / "
+                       "block_size elements");
+  return success();
+}
+
+//===----------------------------------------------------------------------===//
 // HyperConnectionPostMixOp: ins(streams, block_output, post_mix, [stream_mix])
 //                           outs(output)
 //===----------------------------------------------------------------------===//
