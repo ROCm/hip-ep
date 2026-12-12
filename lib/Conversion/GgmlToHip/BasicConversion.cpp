@@ -281,11 +281,11 @@ struct GetRowsToHip final : OpRewritePattern<ggml::GetRowsOp> {
          resultType.getElementType() != dataType.getElementType())) {
       return rewriter.notifyMatchFailure(op,
                                          "supports only f32, f16 or i32 rows");
-    // A packed table's rows (lowerPackedRuntimeWeights), decoded.
-    if (auto cast = op.getData().getDefiningOp<UnrealizedConversionCastOp>())
-      if (auto encoding =
-              cast->getAttrOfType<StringAttr>("ggml.source_encoding"))
-        return lowerPackedRows(op, rewriter, *context, cast, encoding);
+      // A packed table's rows (lowerPackedRuntimeWeights), decoded.
+      if (auto cast = op.getData().getDefiningOp<UnrealizedConversionCastOp>())
+        if (auto encoding =
+                cast->getAttrOfType<StringAttr>("ggml.source_encoding"))
+          return lowerPackedRows(op, rewriter, *context, cast, encoding);
     }
 
     FailureOr<SmallVector<Value>> dynamicSizes =
