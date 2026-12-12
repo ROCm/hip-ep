@@ -558,6 +558,40 @@ class TestQMoE:
         actual, expected = model_runner.run_sample(model, [x, router])
         _compare_gpt_oss_shape(actual, expected, seq_len)
 
+    @pytest.mark.parametrize("with_zero_points", [False, True])
+    @pytest.mark.parametrize("seq_len", [2, 3, 5, 6, 8])
+    def test_qmoe_burst_shared_experts(self, model_runner, seq_len, with_zero_points):
+        """Decode bursts (2..8 tokens, the speculative verify widths) at 256
+        experts top-8 with four experts in every token's top-8. The burst runs
+        expert-major dp4a kernels that walk each distinct expert's weights once
+        for all of its tokens in tiles of up to 4 tokens, so the shared experts
+        take a second pass from 5 tokens on; the other slots are single-token
+        experts.
+        """
+        hidden, intermediate, num_experts, top_k = 1024, 1024, 256, 8
+        model = _make_qmoe_model(
+            1,
+            seq_len,
+            hidden,
+            intermediate,
+            num_experts,
+            top_k,
+            BLOCK_SIZE,
+            with_zero_points=with_zero_points,
+        )
+
+        rng = np.random.default_rng(17)
+        x = rng.uniform(-1, 1, [1, seq_len, hidden]).astype(np.float16)
+        noisy = rng.standard_normal([seq_len, num_experts])
+        noisy[:, [3, 70, 141, 200]] += 100.0
+        # Distinct fp16 levels ranked by the noise: no tie at the k-th logit.
+        levels = np.linspace(-4.0, 4.0, num_experts).astype(np.float16)
+        assert len(np.unique(levels)) == num_experts
+        router = levels[noisy.argsort(axis=1).argsort(axis=1)]
+
+        actual, expected = model_runner.run_sample(model, [x, router])
+        _compare_gpt_oss_shape(actual, expected, seq_len)
+
     @pytest.mark.parametrize("normalize", [0, 1])
     @pytest.mark.parametrize(
         "seq_len",
