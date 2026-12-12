@@ -223,13 +223,15 @@ bool swiglu(hipStream_t stream, int gateFormat, int upFormat, int64_t tokens,
       !upload(upDevice, up) || !upload(idDevice, ids) || !outputDevice.get() ||
       !gateBiasDevice.ok || !upBiasDevice.ok || !flag.clear())
     return false;
-  if (hip_kquant_mul_mat_id_swiglu_q8_1(
+  if (hip_kquant_mul_mat_id_glu_q8_1(
           stream, activations.device.get(), gateDevice.get(), upDevice.get(),
           static_cast<const int32_t *>(idDevice.get()),
           static_cast<float *>(outputDevice.get()), tokens, 1, kSelected,
           kExperts, kN, kK, gateFormat, upFormat,
           gateBiasDevice.pointer(gateBias), upBiasDevice.pointer(upBias),
-          alpha, beta, limit, flag.device.get()) != 0 ||
+          alpha, beta, limit, /*gelu=*/0, /*expert_rows=*/0,
+          /*gate_row_offset=*/0, /*up_row_offset=*/0, flag.device.get(),
+          /*q8_output=*/nullptr, /*block_counters=*/nullptr) != 0 ||
       !checkHip(hipStreamSynchronize(stream), "mul_mat_id_swiglu") ||
       !download(actual, outputDevice) || flag.read() != 0) {
     std::fprintf(stderr, "%s: %s did not run\n", kTestName, name);
@@ -263,7 +265,9 @@ bool swiglu(hipStream_t stream, int gateFormat, int upFormat, int64_t tokens,
 
 template <typename Block>
 bool weightedSum(hipStream_t stream, int format, int64_t tokens,
-                 int64_t selected, const char *name, bool withBias = false) {
+                 int64_t selected, const char *name,
+                 bool withBias = false,
+                 bool withAddend = false) {
   const std::vector<Block> weights =
       makeKQuantWeights<Block>(kExperts * kN * kBlocksPerRow, 23);
   Activations activations(stream, tokens * selected);
@@ -278,18 +282,31 @@ bool weightedSum(hipStream_t stream, int format, int64_t tokens,
   DeviceBuffer outputDevice(actual.size() * sizeof(float));
   const std::vector<float> bias = makeBias(withBias, 2.1f);
   OptionalDevice biasDevice(bias);
+  // A shared expert's output [T, N] and its gate's logit a token.
+  std::vector<float> addend, addendGate;
+  if (withAddend) {
+    for (int64_t i = 0; i < tokens * kN; ++i)
+      addend.push_back(0.4f * std::cos(static_cast<float>(i) * 0.29f));
+    for (int64_t t = 0; t < tokens; ++t)
+      addendGate.push_back(-1.5f + 0.7f * static_cast<float>(t));
+  }
+  OptionalDevice addendDevice(addend), addendGateDevice(addendGate);
   ErrorFlag flag;
   if (activations.host.empty() || !upload(weightDevice, weights) ||
       !upload(idDevice, ids) || !upload(routeWeightDevice, routeWeights) ||
-      !outputDevice.get() || !biasDevice.ok || !flag.clear())
+      !outputDevice.get() || !biasDevice.ok || !addendDevice.ok ||
+      !addendGateDevice.ok || !flag.clear())
     return false;
   if (hip_kquant_mul_mat_id_weighted_sum_q8_1(
           stream, activations.device.get(), weightDevice.get(),
           static_cast<const int32_t *>(idDevice.get()),
           static_cast<const float *>(routeWeightDevice.get()),
           biasDevice.pointer(bias), static_cast<float *>(outputDevice.get()),
-          tokens, selected, kExperts, kN, kK, format,
-          flag.device.get()) != 0 ||
+          tokens, selected, kExperts, kN, kK, format, flag.device.get(),
+          addendDevice.pointer(addend),
+          addendGateDevice.pointer(addendGate), /*shared_activation=*/nullptr,
+          /*shared_weights=*/nullptr, /*shared_K=*/0, /*shared_format_id=*/0,
+          /*expert_scale=*/nullptr) != 0 ||
       !checkHip(hipStreamSynchronize(stream), "mul_mat_id_weighted_sum") ||
       !download(actual, outputDevice) || flag.read() != 0) {
     std::fprintf(stderr, "%s: %s did not run\n", kTestName, name);
@@ -307,6 +324,9 @@ bool weightedSum(hipStream_t stream, int format, int64_t tokens,
                     (routeDot(weights, expert, n, row, integerSum) +
                      biasOf(bias, expert, n));
       }
+      if (withAddend)
+        expected += addend[t * kN + n] /
+                    (1.0f + std::exp(-addendGate[static_cast<size_t>(t)]));
       const float got = actual[t * kN + n];
       if (!close(got, expected)) {
         std::fprintf(stderr, "%s: %s [%lld,%lld] = %g, expected %g\n",
@@ -442,13 +462,15 @@ bool invalidFormat(hipStream_t stream) {
   ErrorFlag flag;
   if (!buffer.get() || !flag.clear())
     return false;
-  if (hip_kquant_mul_mat_id_swiglu_q8_1(
+  if (hip_kquant_mul_mat_id_glu_q8_1(
           stream, buffer.get(), buffer.get(), buffer.get(),
           static_cast<const int32_t *>(buffer.get()),
           static_cast<float *>(buffer.get()), 1, 1, kSelected, kExperts, kN, kK,
           HIP_KQUANT_FORMAT_Q4_K, -1, /*gate_bias=*/nullptr,
           /*up_bias=*/nullptr, /*alpha=*/0.0f, /*beta=*/0.0f, /*limit=*/0.0f,
-          flag.device.get()) != -1) {
+          /*gelu=*/0, /*expert_rows=*/0, /*gate_row_offset=*/0,
+          /*up_row_offset=*/0, flag.device.get(), /*q8_output=*/nullptr,
+          /*block_counters=*/nullptr) != -1) {
     std::fprintf(stderr, "%s: an unknown up format was accepted\n", kTestName);
     return false;
   }
@@ -504,6 +526,11 @@ int main() {
     passed &= weightedSum<Q4KBlock>(stream, HIP_KQUANT_FORMAT_Q4_K, tokens,
                                     kSelected, "weighted sum with a bias",
                                     /*withBias=*/true);
+    // Qwen3-Next's: a shared expert's output, by its sigmoid gate.
+    passed &= weightedSum<Q4KBlock>(stream, HIP_KQUANT_FORMAT_Q4_K, tokens,
+                                    kSelected,
+                                    "weighted sum with a gated addend",
+                                    /*withBias=*/false, /*withAddend=*/true);
   }
   // One token on one route: the weighted sum's integer Q8_1 sums.
   passed &= weightedSum<Q4KBlock>(stream, HIP_KQUANT_FORMAT_Q4_K, 1, 1,
