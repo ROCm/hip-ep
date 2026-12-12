@@ -2,7 +2,8 @@
 
 The launch a K-quant MMVQ product runs in - the products of a decode step,
 one or a few activation rows - in `kquant_matmul_kernel.hip`: the lanes an
-output column takes (a wave, or groups of 8 or 16 lanes) and the threads a
+output column takes (a wave, or groups of 8 or 16 lanes, and for a mixture of
+experts' routed products also 2 or 4) and the threads a
 workgroup holds. It follows [the MMQ autotune](../kquant_mmq/README.md): a
 measured table per arch embedded in `custom_kernels_<arch>`, a
 nearest-neighbour resolver with a validator, and a compiled-in heuristic as the
@@ -24,7 +25,9 @@ caches each product's answer per thread:
    otherwise **Nearest**.
 
 A point whose launch the device cannot run (lanes not narrower than its wave,
-threads no whole number of waves) is skipped for the next-nearest. No usable
+threads no whole number of waves), or that would idle over half its lanes on
+every row (a routed row of a group of more than twice its Q8_1 groups, which a
+point measured for longer rows may hold), is skipped for the next-nearest. No usable
 point, or no table for the device, leaves the product to the **Heuristic**:
 a wave a column and the default threads (a wave on gfx1151), and for a routed
 row of fewer than two waves' Q8_1 groups the lanes that leave the fewest of

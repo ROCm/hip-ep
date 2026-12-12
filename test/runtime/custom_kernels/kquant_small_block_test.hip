@@ -9,7 +9,8 @@
 // (MMVQ), a few rows (row tiles), a prompt's rows (MMQ, its last step
 // shifted back into the rows), and a mixture of experts' routes by MMQ with
 // experts chosen twice by a token, which gives an expert more rows than
-// tokens. Each against the host's sum of the dequantized weights times the
+// tokens; and rows of a few Q8_1 groups routed each to a matrix of its own
+// (MMVQ's narrow lane groups). Each against the host's sum of the dequantized weights times the
 // device's Q8_1 activations.
 
 #include "HipTestSupport.h"
@@ -284,6 +285,50 @@ bool routed(hipStream_t stream, int format, const char *name) {
       [](int64_t r) { return r / kSelected; }, name);
 }
 
+/// Routes each by a matrix of its own (a latent attention's per-head
+/// products: every token routed to each of kMatrices in turn, a row a route)
+/// on the routed MMVQ kernel, whose lane groups a row of few Q8_1 groups
+/// narrows.
+bool routedRows(hipStream_t stream, int format, int64_t tokens,
+                const char *name) {
+  constexpr int64_t kMatrices = 8;
+  const int64_t rows = tokens * kMatrices;
+  const Weights weights = makeWeights(format, kMatrices * kN);
+  Activations activations(stream, rows);
+  std::vector<int32_t> ids(static_cast<size_t>(rows));
+  for (int64_t r = 0; r < rows; ++r)
+    ids[static_cast<size_t>(r)] = static_cast<int32_t>(r % kMatrices);
+  DeviceBuffer weightDevice(weights.bytes.size());
+  DeviceBuffer idDevice(ids.size() * sizeof(int32_t));
+  DeviceBuffer outputDevice(static_cast<size_t>(rows * kN) * sizeof(float));
+  DeviceBuffer flag(sizeof(int));
+  if (activations.values.empty() || !upload(weightDevice, weights.bytes) ||
+      !upload(idDevice, ids) || !outputDevice.get() || !flag.get() ||
+      !checkHip(hipMemset(flag.get(), 0, sizeof(int)), "flag"))
+    return false;
+  if (hip_kquant_mul_mat_id_q8_1(
+          stream, activations.device.get(), weightDevice.get(),
+          static_cast<const int32_t *>(idDevice.get()), /*bias=*/nullptr,
+          static_cast<float *>(outputDevice.get()), tokens, kMatrices,
+          kMatrices, kMatrices, kN, kK, format, flag.get()) != 0 ||
+      !checkHip(hipStreamSynchronize(stream), name)) {
+    std::fprintf(stderr, "%s: %s did not run\n", kTestName, name);
+    return false;
+  }
+  std::vector<float> actual(static_cast<size_t>(rows * kN));
+  int flagValue = -1;
+  if (!download(actual, outputDevice) ||
+      !checkHip(hipMemcpy(&flagValue, flag.get(), sizeof(int),
+                          hipMemcpyDeviceToHost),
+                "flag read") ||
+      flagValue != 0)
+    return false;
+  return matches(
+      actual, weights, activations, rows,
+      [](int64_t r) { return r % kMatrices; }, [](int64_t r) { return r; },
+      name);
+}
+
 } // namespace
 
 int main() {
@@ -320,6 +365,20 @@ int main() {
                     static_cast<long long>(K));
       ok &= routed(stream, format.format, name);
     }
+  }
+  // Rows of two and four Q8_1 groups.
+  for (const int64_t K : {int64_t{64}, int64_t{128}}) {
+    kK = K;
+    kGroups = kK / HIP_Q8_1_BLOCK_ELEMENTS;
+    for (const auto &format : formats)
+      for (const int64_t tokens : {int64_t{1}, int64_t{40}}) {
+        char name[64];
+        std::snprintf(name, sizeof(name), "%s, K=%lld, %lld tokens a matrix "
+                                          "a route",
+                      format.name, static_cast<long long>(K),
+                      static_cast<long long>(tokens));
+        ok &= routedRows(stream, format.format, tokens, name);
+      }
   }
   ok &= checkHip(hipStreamDestroy(stream), "stream destroy");
   return ok ? 0 : 1;
