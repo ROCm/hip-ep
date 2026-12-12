@@ -270,6 +270,11 @@ struct GetRowsToHip final : OpRewritePattern<ggml::GetRowsOp> {
       return op.emitOpError(
           "requires i32 row indices, matching GGML semantics");
     }
+    // A packed table's rows (lowerPackedRuntimeWeights), decoded.
+    if (auto cast = op.getData().getDefiningOp<UnrealizedConversionCastOp>())
+      if (auto encoding =
+              cast->getAttrOfType<StringAttr>("ggml.source_encoding"))
+        return lowerPackedRows(op, rewriter, *context, cast, encoding);
     // F32 rows, or I32 ones (positions kept with the rows a step keeps):
     // hip.gather moves elements of any width. F16 rows (a cache's) GGML
     // hands back as F32: gathered, then cast.
@@ -281,11 +286,6 @@ struct GetRowsToHip final : OpRewritePattern<ggml::GetRowsOp> {
          resultType.getElementType() != dataType.getElementType())) {
       return rewriter.notifyMatchFailure(op,
                                          "supports only f32, f16 or i32 rows");
-      // A packed table's rows (lowerPackedRuntimeWeights), decoded.
-      if (auto cast = op.getData().getDefiningOp<UnrealizedConversionCastOp>())
-        if (auto encoding =
-                cast->getAttrOfType<StringAttr>("ggml.source_encoding"))
-          return lowerPackedRows(op, rewriter, *context, cast, encoding);
     }
 
     FailureOr<SmallVector<Value>> dynamicSizes =

@@ -289,15 +289,18 @@ DEFINE_DPS_METHODS(KQuantMulMatIdWeightedSumQ8_1Op, getOutputMutable)
 DEFINE_DPS_METHODS(GatedDeltaNetGgmlOp, getOutputMutable)
 DEFINE_DPS_METHODS(GatedDeltaNetGgmlCacheOp, getOutputsMutable)
 DEFINE_DPS_METHODS(GatedDeltaNetGgmlPackedOp, getOutputsMutable)
+DEFINE_DPS_METHODS(MoeRouteOp, getOutputsMutable)
 DEFINE_DPS_METHODS(TokenMajorGqaOp, getOutputMutable)
+DEFINE_DPS_METHODS(KQuantGetRowsOp, getOutputMutable)
+DEFINE_DPS_METHODS(GgmlDenseMatmulOp, getOutputsMutable)
+DEFINE_DPS_METHODS(StridedGatherOp, getOutputMutable)
 DEFINE_DPS_METHODS(LightningIndexerOp, getOutputMutable)
 DEFINE_DPS_METHODS(SelectTopKOp, getOutputMutable)
 DEFINE_DPS_METHODS(TopKMaskOp, getOutputMutable)
-DEFINE_DPS_METHODS(KQuantGetRowsOp, getOutputMutable)
 
 DEFINE_DPS_METHODS(SsmScanOp, getOutputsMutable)
 
-DEFINE_DPS_METHODS(MoeRouteOp, getOutputsMutable)
+DEFINE_DPS_METHODS(SsmScanOp, getOutputsMutable)
 
 #undef DEFINE_DPS_METHODS
 
@@ -1023,6 +1026,7 @@ LogicalResult KQuantMulMatIdWeightedSumQ8_1Op::verify() {
   }
   return success();
 }
+
 /// The operands of GGML's gated delta rule, either form: the inputs as
 /// documented on hip.gated_delta_net_ggml, `output` [1, 1, rows, Hv * D].
 static LogicalResult verifyGatedDeltaNetGgml(Operation *op, Value query,
