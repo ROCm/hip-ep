@@ -3,21 +3,22 @@
 
 // The K-quant projections and token-major GQA call their runtime wrappers with
 // bare pointers, the rows (dimension -2) and the folded leading dimensions,
-// and formats as the kernels' ids.
+// and formats as the kernels' ids, the projections then their quantized
+// output (null here) and its activation.
 //
 // REQUIRES: hip_ggml
 // RUN: hip-mlir-opt --convert-hip-to-llvm %s | FileCheck %s
 
 // CHECK-LABEL: llvm.func @projections
-// CHECK: llvm.call @wrap_quantize_q8_1({{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64) -> i32
-// CHECK: llvm.call @wrap_skip_rms_norm_q8_1({{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, f32) -> i32
-// CHECK: llvm.call @wrap_kquant_matmul_q8_1({{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64) -> i32
+// CHECK: llvm.call @wrap_quantize_q8_1({{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, f32, i64, !llvm.ptr, i64) -> i32
+// CHECK: llvm.call @wrap_skip_rms_norm_q8_1({{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, f32, !llvm.ptr, !llvm.ptr, f32) -> i32
+// CHECK: llvm.call @wrap_kquant_matmul_q8_1({{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64, !llvm.ptr, i64, i64, !llvm.ptr, i64) -> i32
 // CHECK: llvm.mlir.constant(512 : i64)
 // CHECK-NEXT: llvm.mlir.constant(3 : i64)
 // CHECK-NEXT: llvm.mlir.constant(0 : i64)
 // CHECK-NEXT: llvm.mlir.constant(2 : i64)
 // CHECK-NEXT: %[[GELU:.*]] = llvm.mlir.constant(1 : i64) : i64
-// CHECK: llvm.call @wrap_kquant_swiglu_q8_1({{.*}}, %[[GELU]]) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) -> i32
+// CHECK: llvm.call @wrap_kquant_swiglu_q8_1({{.*}}, %[[GELU]], {{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, !llvm.ptr, i64, i64) -> i32
 // CHECK: llvm.call @wrap_kquant_matmul({{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64) -> i32
 func.func @projections(
     %ctx: !hip.context, %x: memref<1x1x?x512xf32, 1>,
@@ -92,9 +93,9 @@ func.func @format_id_mxfp4(%ctx: !hip.context, %x: memref<4x96xf32, 1>,
 // activation, the selected routes from the expert ids, and the experts, N, K
 // and the formats from the operation.
 // CHECK-LABEL: llvm.func @routed
-// CHECK: llvm.call @wrap_kquant_mul_mat_id_q8_1({{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64, i64, i64, !llvm.ptr) -> i32
-// CHECK: llvm.call @wrap_kquant_mul_mat_id_swiglu_q8_1({{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64, i64, i64, i64, !llvm.ptr, !llvm.ptr, f32, f32, f32) -> i32
-// CHECK: llvm.call @wrap_kquant_mul_mat_id_weighted_sum_q8_1({{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64, i64, !llvm.ptr) -> i32
+// CHECK: llvm.call @wrap_kquant_mul_mat_id_q8_1({{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64, i64, i64, !llvm.ptr, !llvm.ptr, i64, i64) -> i32
+// CHECK: llvm.call @wrap_kquant_mul_mat_id_swiglu_q8_1({{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64, i64, i64, i64, !llvm.ptr, !llvm.ptr, f32, f32, f32, !llvm.ptr, i64, i64, i64, i64, i64, i64) -> i32
+// CHECK: llvm.call @wrap_kquant_mul_mat_id_weighted_sum_q8_1({{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64, i64, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, !llvm.ptr) -> i32
 func.func @routed(
     %ctx: !hip.context, %q: memref<1x?x1x576xui8, 1>,
     %qr: memref<1x?x2x576xui8, 1>, %q4: memref<1728xui8, 1>,
@@ -134,6 +135,39 @@ func.func @packed_rows(%ctx: !hip.context, %table: memref<2720xui8, 1>,
                                 memref<1x1x1x?xi32, 1>)
     outs(%rows : memref<1x1x?x256xf32, 1>)
     {K = 256 : i64, N = 10 : i64, format = "q8_0"}
+  return
+}
+
+// A quantization with a prologue: its input scale, its input activation's
+// id (2: max(v, 0) squared), the gate's pointer and the gate activation's id
+// (1: sigmoid).
+// CHECK-LABEL: llvm.func @quantize_prologue(
+// CHECK: %[[SCALE:.*]] = llvm.mlir.constant(2.500000e-01 : f32) : f32
+// CHECK-NEXT: %[[RELU_SQR:.*]] = llvm.mlir.constant(2 : i64) : i64
+// CHECK: %[[SIGMOID:.*]] = llvm.mlir.constant(1 : i64) : i64
+// CHECK: llvm.call @wrap_quantize_q8_1({{.*}}, %[[SCALE]], %[[RELU_SQR]], %{{.*}}, %[[SIGMOID]]) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, f32, i64, !llvm.ptr, i64) -> i32
+func.func @quantize_prologue(%ctx: !hip.context, %x: memref<1x1x4x64xf32, 1>,
+                             %g: memref<1x1x4x64xf32, 1>,
+                             %q: memref<1x1x4x72xui8, 1>) {
+  hip.quantize_q8_1(%ctx) ins(%x : memref<1x1x4x64xf32, 1>)
+      gate(%g : memref<1x1x4x64xf32, 1>)
+      outs(%q : memref<1x1x4x72xui8, 1>)
+      {K = 64 : i64, input_activation = "relu_sqr", input_scale = 0.25 : f32}
+  return
+}
+
+// A gated norm of groups into Q8_1: the output's rows and batch, K, the group
+// width, gamma's and the input's values, epsilon and the gate.
+// CHECK-LABEL: llvm.func @rms_norm_q8_1(
+// CHECK: llvm.call @wrap_rms_norm_q8_1({{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64, i64, f32, !llvm.ptr) -> i32
+func.func @rms_norm_q8_1(%ctx: !hip.context, %y: memref<1x?x4x64xf32, 1>,
+                         %z: memref<1x?x4x64xf32, 1>,
+                         %w: memref<2x128xf32, 1>,
+                         %q: memref<1x1x?x288xui8, 1>) {
+  hip.rms_norm_q8_1(%ctx) ins(%y, %w : memref<1x?x4x64xf32, 1>, memref<2x128xf32, 1>)
+      gate(%z : memref<1x?x4x64xf32, 1>)
+      outs(%q : memref<1x1x?x288xui8, 1>)
+      {K = 256 : i64, group_width = 128 : i64, epsilon = 1.0e-05 : f32}
   return
 }
 

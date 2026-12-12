@@ -168,6 +168,8 @@ registerHipBufferizableOpInterfaceModels(DialectRegistry &registry) {
         HipDstBufferizableModel<QuantizeQ8_1RowScaledOp>>(*ctx);
     SkipRmsNormQ8_1Op::attachInterface<
         HipDstBufferizableModel<SkipRmsNormQ8_1Op>>(*ctx);
+    RmsNormQ8_1Op::attachInterface<HipDstBufferizableModel<RmsNormQ8_1Op>>(
+        *ctx);
     KQuantMatmulOp::attachInterface<HipDstBufferizableModel<KQuantMatmulOp>>(
         *ctx);
     KQuantMatmulQ8_1Op::attachInterface<
@@ -189,6 +191,8 @@ registerHipBufferizableOpInterfaceModels(DialectRegistry &registry) {
     SsmScanOp::attachInterface<HipDstBufferizableModel<SsmScanOp>>(*ctx);
     GatedDeltaNetGgmlPackedOp::attachInterface<
         HipDstBufferizableModel<GatedDeltaNetGgmlPackedOp>>(*ctx);
+    KQuantMatmulQ8_1PartsOp::attachInterface<
+        HipDstBufferizableModel<KQuantMatmulQ8_1PartsOp>>(*ctx);
     StridedGatherOp::attachInterface<HipDstBufferizableModel<StridedGatherOp>>(
         *ctx);
     TokenMajorGqaOp::attachInterface<HipDstBufferizableModel<TokenMajorGqaOp>>(

@@ -256,6 +256,18 @@ LogicalResult verifyRoutedOperands(Operation *operation, Value activation,
 
 } // namespace
 
+// The output, then the quantized output when there is one: operands next to
+// each other.
+#define DEFINE_Q8_OUT_DPS_METHODS(OpType)                                      \
+  MutableOperandRange OpType::getDpsInitsMutable() {                           \
+    return MutableOperandRange(getOperation(),                                 \
+                               getOutputMutable().getOperandNumber(),          \
+                               getQuantizedOutput() ? 2 : 1);                  \
+  }                                                                            \
+  void OpType::getEffects(SmallVectorImpl<MemoryEffect> &effects) {            \
+    emitDpsMemoryEffects(getOperation(), effects);                             \
+  }
+
 #define DEFINE_DPS_METHODS(OpType, Inits)                                      \
   MutableOperandRange OpType::getDpsInitsMutable() { return Inits(); }         \
   void OpType::getEffects(SmallVectorImpl<MemoryEffect> &effects) {            \
@@ -265,11 +277,13 @@ LogicalResult verifyRoutedOperands(Operation *operation, Value activation,
 DEFINE_DPS_METHODS(QuantizeQ8_1Op, getOutputMutable)
 DEFINE_DPS_METHODS(QuantizeQ8_1RowScaledOp, getOutputsMutable)
 DEFINE_DPS_METHODS(SkipRmsNormQ8_1Op, getOutputsMutable)
+DEFINE_DPS_METHODS(RmsNormQ8_1Op, getOutputMutable)
 DEFINE_DPS_METHODS(KQuantMatmulOp, getOutputMutable)
-DEFINE_DPS_METHODS(KQuantMatmulQ8_1Op, getOutputMutable)
-DEFINE_DPS_METHODS(KQuantSwigluQ8_1Op, getOutputMutable)
-DEFINE_DPS_METHODS(KQuantMulMatIdQ8_1Op, getOutputMutable)
-DEFINE_DPS_METHODS(KQuantMulMatIdSwigluQ8_1Op, getOutputMutable)
+DEFINE_Q8_OUT_DPS_METHODS(KQuantMatmulQ8_1Op)
+DEFINE_DPS_METHODS(KQuantMatmulQ8_1PartsOp, getOutputsMutable)
+DEFINE_Q8_OUT_DPS_METHODS(KQuantSwigluQ8_1Op)
+DEFINE_Q8_OUT_DPS_METHODS(KQuantMulMatIdQ8_1Op)
+DEFINE_Q8_OUT_DPS_METHODS(KQuantMulMatIdSwigluQ8_1Op)
 DEFINE_DPS_METHODS(KQuantMulMatIdWeightedSumQ8_1Op, getOutputMutable)
 DEFINE_DPS_METHODS(GatedDeltaNetGgmlOp, getOutputMutable)
 DEFINE_DPS_METHODS(GatedDeltaNetGgmlCacheOp, getOutputsMutable)
@@ -304,6 +318,22 @@ LogicalResult QuantizeQ8_1Op::verify() {
   if (failed(verifyQ8Activation(*this, outputType, k)) ||
       failed(verifyRowPrefix(*this, activationType, outputType)))
     return failure();
+  if (!kquant::getQuantizeActivationId(getInputActivation()))
+    return emitOpError(
+        "requires input_activation \"none\", \"silu\" or \"relu_sqr\"");
+  if (!kquant::getQuantizeGateId(getGateActivation()))
+    return emitOpError("requires gate_activation \"none\" or \"sigmoid\"");
+  if (!getInputScaleAttr().getValue().isFinite())
+    return emitOpError("requires a finite input_scale");
+  if (Value gate = getGate()) {
+    auto gateType = cast<ShapedType>(gate.getType());
+    if (!hasIdentityMemRefLayout(gate) || !gateType.getElementType().isF32() ||
+        gateType.getRank() != activationType.getRank() ||
+        failed(mlir::verifyCompatibleShape(gateType.getShape(),
+                                           activationType.getShape())))
+      return emitOpError(
+          "requires an identity-layout f32 gate of the activation's shape");
+  }
   return success();
 }
 
@@ -358,9 +388,46 @@ LogicalResult QuantizeQ8_1RowScaledOp::verify() {
   return success();
 }
 
+LogicalResult RmsNormQ8_1Op::verify() {
+  if (failed(verifyDpsMode(*this)))
+    return failure();
+  if (!hasIdentityMemRefLayout(getOutput()))
+    return emitOpError("requires an identity-layout output memref");
+  auto inputType = cast<ShapedType>(getInput().getType());
+  auto gammaType = cast<ShapedType>(getGamma().getType());
+  auto outputType = cast<ShapedType>(getOutput().getType());
+  if (!inputType.getElementType().isF32() ||
+      !gammaType.getElementType().isF32())
+    return emitOpError("requires f32 input and gamma");
+  if (!outputType.getElementType().isUnsignedInteger(8) ||
+      outputType.getRank() < 2)
+    return emitOpError("requires a ui8 Q8_1 output of rank >= 2");
+  if (Value gate = getGate())
+    if (gate.getType() != getInput().getType())
+      return emitOpError("requires a gate of the input's type");
+  const int64_t k = getK();
+  const int64_t width = getGroupWidth();
+  if (k <= 0 || width <= 0 || width % kquant::kQ8_1BlockElements != 0 ||
+      k % width != 0)
+    return emitOpError("requires a group width of whole Q8_1 blocks that "
+                       "divides K");
+  if (!gammaType.hasStaticShape() ||
+      (gammaType.getNumElements() != width && gammaType.getNumElements() != k))
+    return emitOpError("requires a gamma of the group width or of K values");
+  if (inputType.hasStaticShape() && outputType.hasStaticShape() &&
+      inputType.getNumElements() !=
+          outputType.getNumElements() / outputType.getShape().back() * k)
+    return emitOpError("requires K input values a row of the output");
+  const llvm::APFloat &epsilon = getEpsilonAttr().getValue();
+  if (!epsilon.isFinite() || epsilon.isNegative())
+    return emitOpError("requires epsilon to be finite and non-negative");
+  return verifyQ8Activation(*this, outputType, k);
+}
+
 LogicalResult SkipRmsNormQ8_1Op::verify() {
-  if (getOutputs().size() != 2)
-    return emitOpError("requires two outputs: the sum and its Q8_1 form");
+  if (getOutputs().size() != 2 && getOutputs().size() != 3)
+    return emitOpError("requires two or three outputs: the sum, its Q8_1 "
+                       "form and optionally its normalized value");
   if (failed(verifyDpsMode(*this)))
     return failure();
 
@@ -384,17 +451,31 @@ LogicalResult SkipRmsNormQ8_1Op::verify() {
     return emitOpError("requires identical input, skip and sum shapes");
 
   const int64_t k = getK();
-  if (k <= 0 || k % kquant::kBlockElements != 0)
-    return emitOpError("requires K to be a positive multiple of 256");
+  if (k <= 0 || k % kquant::kQ8_1BlockElements != 0)
+    return emitOpError("requires K to be a positive multiple of 32");
   if (inputType.getShape().back() != k)
     return emitOpError("requires the input's innermost dimension to be K");
   if (gammaType.getRank() != 1 || gammaType.getDimSize(0) != k)
     return emitOpError("requires a rank-1 gamma of K values");
+  if (Value skipGamma = getSkipGamma()) {
+    auto skipGammaType = cast<ShapedType>(skipGamma.getType());
+    if (skipGammaType != gammaType)
+      return emitOpError("requires a skip gamma shaped as gamma");
+  }
   const llvm::APFloat &epsilon = getEpsilonAttr().getValue();
   if (!epsilon.isFinite() || epsilon.isNegative())
     return emitOpError("requires epsilon to be finite and non-negative");
   if (!hasIdentityMemRefLayout(sum) || !hasIdentityMemRefLayout(quantized))
     return emitOpError("requires identity-layout output memrefs");
+  if (getOutputs().size() == 3) {
+    Value normalized = getOutputs()[2];
+    auto normalizedType = cast<ShapedType>(normalized.getType());
+    if (!normalizedType.getElementType().isF32() ||
+        normalizedType.getShape() != inputType.getShape() ||
+        !hasIdentityMemRefLayout(normalized))
+      return emitOpError("requires an f32 identity-layout normalized output "
+                         "of the input's shape");
+  }
   if (failed(verifyQ8Activation(*this, quantizedType, k)) ||
       failed(verifyRowPrefix(*this, inputType, quantizedType)))
     return failure();
@@ -432,8 +513,39 @@ LogicalResult KQuantMatmulOp::verify() {
   return success();
 }
 
+/// A product's optional Q8_1 copy of its output (`quantized_output`): the
+/// output's rows of N values, N a multiple of 32, in Q8_1; and the
+/// activation applied first, which only a quantized output takes.
+static LogicalResult verifyQuantizedOutput(Operation *op, Value output,
+                                           Value quantized, int64_t n,
+                                           StringRef activation) {
+  if (activation != "none" && (activation != "relu_sqr" || !quantized))
+    return op->emitOpError("requires output_activation \"none\", or "
+                           "\"relu_sqr\" with a quantized output");
+  if (!quantized)
+    return success();
+  auto outputType = cast<ShapedType>(output.getType());
+  auto quantizedType = cast<ShapedType>(quantized.getType());
+  if (!quantizedType.getElementType().isUnsignedInteger(8) ||
+      quantizedType.getRank() != outputType.getRank() ||
+      n % kquant::kQ8_1BlockElements != 0 ||
+      quantizedType.getShape().back() !=
+          n / kquant::kQ8_1BlockElements * kquant::kQ8_1BlockBytes ||
+      !hasIdentityMemRefLayout(quantized))
+    return op->emitOpError("requires a ui8 identity-layout quantized output of "
+                           "the output's rows in Q8_1, N a multiple of 32");
+  for (int64_t dimension : llvm::seq<int64_t>(outputType.getRank() - 1))
+    if (!areCompatibleDimensions(outputType.getDimSize(dimension),
+                                 quantizedType.getDimSize(dimension)))
+      return op->emitOpError("requires the quantized output's rows to be the "
+                             "output's");
+  return success();
+}
+
 LogicalResult KQuantMatmulQ8_1Op::verify() {
-  if (failed(verifyDpsMode(*this)))
+  if (failed(verifyDpsMode(*this)) ||
+      failed(verifyQuantizedOutput(*this, getOutput(), getQuantizedOutput(),
+                                   getN(), getOutputActivation())))
     return failure();
   if (!hasIdentityMemRefLayout(getOutput()))
     return emitOpError("requires an identity-layout output memref");
@@ -462,8 +574,44 @@ LogicalResult KQuantMatmulQ8_1Op::verify() {
   return success();
 }
 
-LogicalResult KQuantSwigluQ8_1Op::verify() {
+LogicalResult KQuantMatmulQ8_1PartsOp::verify() {
+  const size_t parts = getOutputs().size();
+  if (parts < 2 || parts > HIP_KQUANT_MAX_PARTS ||
+      getPackedWeights().size() != parts || getNs().size() != parts ||
+      getRowOffsets().size() != parts)
+    return emitOpError("requires two to four parts, each a weight, an "
+                       "output, N and a row offset");
   if (failed(verifyDpsMode(*this)))
+    return failure();
+  auto activationType = cast<ShapedType>(getQuantizedActivation().getType());
+  if (!activationType.getElementType().isUnsignedInteger(8) ||
+      activationType.getRank() < 2)
+    return emitOpError("requires a ui8 Q8_1 activation of rank >= 2");
+  if (failed(verifyQ8Activation(*this, activationType, getK())))
+    return failure();
+  for (size_t p : llvm::seq(parts)) {
+    Value output = getOutputs()[p];
+    auto outputType = cast<ShapedType>(output.getType());
+    const int64_t n = getNs()[p];
+    if (!hasIdentityMemRefLayout(output) ||
+        !outputType.getElementType().isF32() ||
+        outputType.getRank() != activationType.getRank() || n <= 0 ||
+        outputType.getShape().back() != n)
+      return emitOpError("requires identity-layout f32 outputs of the "
+                         "activation's rank, N values a row");
+    if (failed(verifyPackedWeights(
+            *this, cast<ShapedType>(getPackedWeights()[p].getType()), n, getK(),
+            getFormat(), "packed_weights", getRowOffsets()[p])) ||
+        failed(verifyRowPrefix(*this, activationType, outputType)))
+      return failure();
+  }
+  return success();
+}
+
+LogicalResult KQuantSwigluQ8_1Op::verify() {
+  if (failed(verifyDpsMode(*this)) ||
+      failed(verifyQuantizedOutput(*this, getOutput(), getQuantizedOutput(),
+                                   getN(), "none")))
     return failure();
   if (!hasIdentityMemRefLayout(getOutput()))
     return emitOpError("requires an identity-layout output memref");
@@ -584,7 +732,9 @@ LogicalResult verifyExpertBias(Operation *operation, Value bias, int64_t rows,
 }
 
 LogicalResult KQuantMulMatIdQ8_1Op::verify() {
-  if (failed(verifyDpsMode(*this)))
+  if (failed(verifyDpsMode(*this)) ||
+      failed(verifyQuantizedOutput(*this, getOutput(), getQuantizedOutput(),
+                                   getN(), getOutputActivation())))
     return failure();
   if (!hasIdentityMemRefLayout(getOutput()))
     return emitOpError("requires an identity-layout output memref");
@@ -604,15 +754,30 @@ LogicalResult KQuantMulMatIdQ8_1Op::verify() {
 }
 
 LogicalResult KQuantMulMatIdSwigluQ8_1Op::verify() {
-  if (failed(verifyDpsMode(*this)))
+  if (failed(verifyDpsMode(*this)) ||
+      failed(verifyQuantizedOutput(*this, getOutput(), getQuantizedOutput(),
+                                   getN(), "none")))
     return failure();
   if (!hasIdentityMemRefLayout(getOutput()))
     return emitOpError("requires an identity-layout output memref");
   if (failed(verifySwiGluFormatPair(*this, getGateFormat(), getUpFormat())))
     return failure();
+  if (getActivation() != "silu" && getActivation() != "gelu_tanh")
+    return emitOpError("requires activation \"silu\" or \"gelu_tanh\"");
+  const int64_t expertRows = getExpertRows() ? getExpertRows() : getN();
+  if (getExpertRows() &&
+      (getGateBias() || getUpBias() || getGateRowOffset() < 0 ||
+       getUpRowOffset() < 0 ||
+       getGateRowOffset() + static_cast<int64_t>(getN()) > expertRows ||
+       getUpRowOffset() + static_cast<int64_t>(getN()) > expertRows))
+    return emitOpError("requires a fused gate-up weight's rows within an "
+                       "expert's, and no biases");
   int64_t rows = 0;
-  if (llvm::MulOverflow(static_cast<int64_t>(getExpertCount()),
-                        static_cast<int64_t>(getN()), rows))
+  int64_t biasRows = 0;
+  if (llvm::MulOverflow(static_cast<int64_t>(getExpertCount()), expertRows,
+                        rows) ||
+      llvm::MulOverflow(static_cast<int64_t>(getExpertCount()),
+                        static_cast<int64_t>(getN()), biasRows))
     return emitOpError("expert matrix rows overflow int64");
   if (failed(verifyRoutedOperands(*this, getQuantizedActivation(),
                                   getExpertIds(), getOutput(), getK(), getN(),
@@ -623,8 +788,8 @@ LogicalResult KQuantMulMatIdSwigluQ8_1Op::verify() {
       failed(verifyPackedWeights(*this,
                                  cast<ShapedType>(getUpWeights().getType()),
                                  rows, getK(), getUpFormat(), "up_weights")) ||
-      failed(verifyExpertBias(*this, getGateBias(), rows, "gate_bias")) ||
-      failed(verifyExpertBias(*this, getUpBias(), rows, "up_bias")))
+      failed(verifyExpertBias(*this, getGateBias(), biasRows, "gate_bias")) ||
+      failed(verifyExpertBias(*this, getUpBias(), biasRows, "up_bias")))
     return failure();
   const float alpha = getActivationAlpha().convertToFloat();
   const float beta = getActivationBeta().convertToFloat();
@@ -658,6 +823,48 @@ LogicalResult KQuantMulMatIdWeightedSumQ8_1Op::verify() {
           getFormat(), "packed_weights")) ||
       failed(verifyExpertBias(*this, getBias(), rows, "bias")))
     return failure();
+  auto outputType = cast<ShapedType>(getOutput().getType());
+  if (Value shared = getSharedActivation()) {
+    auto sharedType = cast<ShapedType>(shared.getType());
+    if (!getSharedWeights() || getAddend() || sharedType.getRank() != 4 ||
+        outputType.getRank() != 4 ||
+        failed(
+            mlir::verifyCompatibleShape(sharedType.getShape().drop_back(),
+                                        outputType.getShape().drop_back())) ||
+        failed(verifyQ8Activation(*this, sharedType, getSharedK())) ||
+        failed(verifyPackedWeights(
+            *this, cast<ShapedType>(getSharedWeights().getType()), getN(),
+            getSharedK(), getSharedFormat(), "shared_weights")))
+      return emitOpError("requires a shared expert's Q8_1 activation of the "
+                         "output's rows and its weights [N, shared_k], and no "
+                         "addend");
+  } else if (getSharedWeights()) {
+    return emitOpError("requires a shared expert's activation for its "
+                       "weights");
+  }
+  if (getAddendGate() && !getAddend() && !getSharedActivation())
+    return emitOpError("requires an addend for an addend_gate");
+  if (Value scale = getExpertScale()) {
+    auto scaleType = cast<ShapedType>(scale.getType());
+    if (!scaleType.getElementType().isF32() || !scaleType.hasStaticShape() ||
+        scaleType.getNumElements() != static_cast<int64_t>(getExpertCount()))
+      return emitOpError("requires an F32 expert_scale of one value an "
+                         "expert");
+  }
+  if (Value addend = getAddend()) {
+    auto addendType = cast<ShapedType>(addend.getType());
+    if (!addendType.getElementType().isF32() ||
+        failed(mlir::verifyCompatibleShape(addendType, outputType)))
+      return emitOpError("requires an f32 addend shaped as the output");
+  }
+  if (Value gate = getAddendGate()) {
+    auto gateType = cast<ShapedType>(gate.getType());
+    if (!gateType.getElementType().isF32() || gateType.getRank() != 4 ||
+        outputType.getRank() != 4 || gateType.getDimSize(3) != 1 ||
+        failed(mlir::verifyCompatibleShape(gateType.getShape().drop_back(),
+                                           outputType.getShape().drop_back())))
+      return emitOpError("requires an f32 addend_gate of one value a token");
+  }
   return success();
 }
 /// The operands of GGML's gated delta rule, either form: the inputs as

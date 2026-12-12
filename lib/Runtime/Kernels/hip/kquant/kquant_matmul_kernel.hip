@@ -300,21 +300,198 @@ __global__ void quantizeQ8_1RowScaledKernel(
   }
 }
 
+// quantizeQ8_1Kernel of a value made on the way (hip_quantize_q8_1_prologue):
+// act(activation * inputScale) times gateAct(gate) when there is a gate.
+__global__ void quantizeQ8_1PrologueKernel(const float *__restrict__ activation,
+                                           const float *__restrict__ gate,
+                                           Q8_1Block *__restrict__ quantized,
+                                           int64_t blockCount, int sumMode,
+                                           float inputScale,
+                                           int inputActivation,
+                                           int gateSigmoid) {
+  const int lane = threadIdx.x % warpSize;
+  const int waveInBlock = threadIdx.x / warpSize;
+  const int wavesPerBlock = blockDim.x / warpSize;
+  const int64_t blockIndex =
+      static_cast<int64_t>(blockIdx.x) * wavesPerBlock + waveInBlock;
+  if (blockIndex >= blockCount)
+    return;
+
+  float value = 0.0f;
+  if (lane < 32) {
+    value = activation[blockIndex * 32 + lane] * inputScale;
+    if (inputActivation == HIP_KQUANT_QUANTIZE_INPUT_SILU)
+      value = value * (1.0f / (1.0f + expf(-value)));
+    else if (inputActivation == HIP_KQUANT_QUANTIZE_INPUT_RELU_SQR) {
+      value = fmaxf(value, 0.0f);
+      value = value * value;
+    }
+    if (gate) {
+      float g = gate[blockIndex * 32 + lane];
+      if (gateSigmoid)
+        g = 1.0f / (1.0f + expf(-g));
+      value = value * g;
+    }
+  }
+  float maximum = waveReduceMax(fabsf(value));
+  maximum = __shfl(maximum, 0);
+  const float scale = maximum / 127.0f;
+  int quant = scale == 0.0f ? 0 : static_cast<int>(roundf(value / scale));
+  quant = quant < -127 ? -127 : (quant > 127 ? 127 : quant);
+  const int quantizedSum = waveReduceSum(quant);
+  if (lane < 32)
+    quantized[blockIndex].qs[lane] = static_cast<int8_t>(quant);
+  if (lane == 0) {
+    quantized[blockIndex].d = floatToHalfBits(scale);
+    if (sumMode == kSumIntegerForOneRow) {
+      const int16_t signedSum = static_cast<int16_t>(quantizedSum);
+      __builtin_memcpy(&quantized[blockIndex].s, &signedSum, sizeof(signedSum));
+    } else {
+      quantized[blockIndex].s =
+          floatToHalfBits(scale * static_cast<float>(quantizedSum));
+    }
+  }
+}
+
+// The values a thread of hip_rms_norm_q8_1's kernel keeps in registers
+// between the norm's sum and the quantization; a group wider than that many
+// steps of the workgroup reads its values again.
+constexpr int kNormKeptSteps = 16;
+constexpr int kMaxNormThreads = 1024;
+
+// A group of `groupWidth` values per workgroup (the groups of a row, and the
+// rows, one after another in memory), each thread's values its columns
+// threadIdx.x + i * blockDim.x: their sum of squares, then each value
+// normalized, times gamma and quantized - 32 lanes' values a Q8 block,
+// blockDim.x a multiple of 32. With `gate` each value is input times the
+// gate's SiLU.
+__global__ void __launch_bounds__(kMaxNormThreads)
+    rmsNormQuantizeQ8_1Kernel(const float *__restrict__ input,
+                              const float *__restrict__ gate,
+                              const float *__restrict__ gamma,
+                              int64_t gammaPeriod,
+                              Q8_1Block *__restrict__ quantized,
+                              int64_t groupWidth, float epsilon, int sumMode) {
+  __shared__ float reduction[kMaxNormThreads / 32];
+  __shared__ float inverseRms;
+  const int64_t start = static_cast<int64_t>(blockIdx.x) * groupWidth;
+  const float *weights = gamma + start % gammaPeriod;
+  const int64_t steps = groupWidth / blockDim.x;
+  const bool kept = steps <= kNormKeptSteps;
+  const auto load = [&](int64_t index) {
+    float value = input[index];
+    if (gate) {
+      const float g = gate[index];
+      value *= g / (1.0f + expf(-g));
+    }
+    return value;
+  };
+
+  float values[kNormKeptSteps];
+  float squares = 0.0f;
+  for (int64_t step = 0; step < steps; ++step) {
+    const float value = load(start + step * blockDim.x + threadIdx.x);
+    squares += value * value;
+    if (kept) {
+#pragma unroll
+      for (int i = 0; i < kNormKeptSteps; ++i)
+        if (i == step)
+          values[i] = value;
+    }
+  }
+  const int lane = threadIdx.x % warpSize;
+  const int wave = threadIdx.x / warpSize;
+  squares = waveReduceSum(squares);
+  if (lane == 0)
+    reduction[wave] = squares;
+  __syncthreads();
+  if (wave == 0) {
+    const float total = waveReduceSum(
+        lane < static_cast<int>(blockDim.x / warpSize) ? reduction[lane] : 0.0f);
+    if (lane == 0)
+      inverseRms = rsqrtf(total / static_cast<float>(groupWidth) + epsilon);
+  }
+  __syncthreads();
+
+  const int blockLane = threadIdx.x % kQ8BlockElements;
+  for (int64_t step = 0; step < steps; ++step) {
+    const int64_t column = step * blockDim.x + threadIdx.x;
+    float value = 0.0f;
+    if (kept) {
+#pragma unroll
+      for (int i = 0; i < kNormKeptSteps; ++i)
+        if (i == step)
+          value = values[i];
+    } else {
+      value = load(start + column);
+    }
+    value *= inverseRms * weights[column];
+    // The block's 32 lanes: shuffles of width 32 keep a wave of 64 to its
+    // halves.
+    float maximum = fabsf(value);
+    for (int offset = kQ8BlockElements / 2; offset > 0; offset /= 2)
+      maximum = fmaxf(maximum,
+                      __shfl_xor(maximum, offset, kQ8BlockElements));
+    const float scale = maximum / 127.0f;
+    int quant = scale == 0.0f ? 0 : static_cast<int>(roundf(value / scale));
+    quant = quant < -127 ? -127 : (quant > 127 ? 127 : quant);
+    int quantizedSum = quant;
+    for (int offset = kQ8BlockElements / 2; offset > 0; offset /= 2)
+      quantizedSum += __shfl_xor(quantizedSum, offset, kQ8BlockElements);
+    Q8_1Block &out = quantized[(start + column) / kQ8BlockElements];
+    out.qs[blockLane] = static_cast<int8_t>(quant);
+    if (blockLane == 0) {
+      out.d = floatToHalfBits(scale);
+      if (sumMode == kSumIntegerForOneRow) {
+        const int16_t signedSum = static_cast<int16_t>(quantizedSum);
+        __builtin_memcpy(&out.s, &signedSum, sizeof(signedSum));
+      } else {
+        out.s = floatToHalfBits(scale * static_cast<float>(quantizedSum));
+      }
+    }
+  }
+}
+
 // A row per workgroup of Threads: as many waves as there are, each Q8 block
 // of the row one wave's, so each wave quantizes K / 32 / waves of them one
 // after another.
+//
+// `normalized`, when not null, receives the normalized row too. With
+// `rhsScale` the addend `rhs` is first RMS-normalized (rhsEpsilon) and
+// multiplied by it (a sandwich norm's post-norm of a block's output).
 template <int Threads>
 __global__ void addRmsNormQuantizeQ8_1Kernel(const float *lhs, const float *rhs,
                                              const float *scale,
                                              float *residual,
                                              Q8_1Block *quantized, int64_t K,
-                                             float epsilon, int sumMode) {
+                                             float epsilon, int sumMode,
+                                             float *normalized,
+                                             const float *rhsScale,
+                                             float rhsEpsilon) {
   const int64_t row = blockIdx.x;
   const int64_t rowOffset = row * K;
 
   // A wave's partial sum each: at least 32 lanes a wave.
   __shared__ float reduction[Threads / 32];
   __shared__ float inverseRms;
+  __shared__ float rhsInverseRms;
+
+  if (rhsScale) {
+    float rhsSquares = 0.0f;
+    for (int64_t column = threadIdx.x; column < K; column += blockDim.x)
+      rhsSquares += rhs[rowOffset + column] * rhs[rowOffset + column];
+    rhsSquares = waveReduceSum(rhsSquares);
+    if (threadIdx.x % warpSize == 0)
+      reduction[threadIdx.x / warpSize] = rhsSquares;
+    __syncthreads();
+    if (threadIdx.x < warpSize) {
+      const float total = waveReduceSum(
+          threadIdx.x < blockDim.x / warpSize ? reduction[threadIdx.x] : 0.0f);
+      if (threadIdx.x == 0)
+        rhsInverseRms = rsqrtf(total / static_cast<float>(K) + rhsEpsilon);
+    }
+    __syncthreads();
+  }
 
   // Each thread keeps the sums it makes (columns threadIdx.x + i * blockDim.x)
   // for the quantization, which reads them back block by block: a wave's 32
@@ -330,7 +507,9 @@ __global__ void addRmsNormQuantizeQ8_1Kernel(const float *lhs, const float *rhs,
   for (int64_t column = threadIdx.x, step = 0; column < K;
        column += blockDim.x, ++step) {
     const int64_t index = rowOffset + column;
-    const float value = lhs[index] + rhs[index];
+    const float addend =
+        rhsScale ? rhs[index] * rhsInverseRms * rhsScale[column] : rhs[index];
+    const float value = lhs[index] + addend;
     residual[index] = value;
     localSumSquares += value * value;
     if (kept) {
@@ -379,6 +558,8 @@ __global__ void addRmsNormQuantizeQ8_1Kernel(const float *lhs, const float *rhs,
         weight = scale[column];
       }
       value = sum * inverseRms * weight;
+      if (normalized)
+        normalized[rowOffset + column] = value;
     }
 
     float maximum = waveReduceMax(fabsf(value));
@@ -404,6 +585,123 @@ __global__ void addRmsNormQuantizeQ8_1Kernel(const float *lhs, const float *rhs,
   }
 }
 
+/// addRmsNormQuantizeQ8_1Kernel for many rows: a row per workgroup of
+/// Threads, each thread four columns at a time (float4) in up to MaxChunks
+/// chunks kept in registers, eight lanes a Q8_1 block. The quantization is
+/// the same arithmetic; only the order of the row's squared sum differs.
+/// Every float pointer is 16-byte aligned and K a multiple of 32.
+template <int Threads, int MaxChunks>
+__global__ void __launch_bounds__(Threads)
+    addRmsNormQuantizeRowsKernel(const float *lhs, const float *rhs,
+                                 const float *scale, float *residual,
+                                 Q8_1Block *quantized, int64_t K,
+                                 float epsilon, int sumMode, float *normalized,
+                                 const float *rhsScale, float rhsEpsilon) {
+  constexpr int kLanesPerBlock = kQ8BlockElements / 4;
+  __shared__ float reduction[Threads / 32];
+  __shared__ float inverseRms;
+  const int64_t row = blockIdx.x;
+  const int64_t chunks = K / 4;
+  const float4 *lhsRow = reinterpret_cast<const float4 *>(lhs + row * K);
+  const float4 *rhsRow = reinterpret_cast<const float4 *>(rhs + row * K);
+  float4 *residualRow = reinterpret_cast<float4 *>(residual + row * K);
+  const float4 *weights = reinterpret_cast<const float4 *>(scale);
+  const int lane = threadIdx.x % warpSize;
+  const int wave = threadIdx.x / warpSize;
+  const auto chunkOf = [&](int i) {
+    return static_cast<int64_t>(threadIdx.x) + i * Threads;
+  };
+  // The sum of `x` over the workgroup, to every thread.
+  const auto blockSum = [&](float x, float &out) {
+    x = waveReduceSum(x);
+    if (lane == 0)
+      reduction[wave] = x;
+    __syncthreads();
+    if (wave == 0) {
+      const float total = waveReduceSum(
+          lane < Threads / warpSize ? reduction[lane] : 0.0f);
+      if (lane == 0)
+        out = total;
+    }
+    __syncthreads();
+  };
+
+  float4 values[MaxChunks];
+  float rhsFactor = 1.0f;
+  if (rhsScale) {
+    float squares = 0.0f;
+#pragma unroll
+    for (int i = 0; i < MaxChunks; ++i)
+      if (chunkOf(i) < chunks) {
+        const float4 r = rhsRow[chunkOf(i)];
+        squares += r.x * r.x + r.y * r.y + r.z * r.z + r.w * r.w;
+      }
+    blockSum(squares, inverseRms);
+    rhsFactor = rsqrtf(inverseRms / static_cast<float>(K) + rhsEpsilon);
+  }
+  float squares = 0.0f;
+#pragma unroll
+  for (int i = 0; i < MaxChunks; ++i) {
+    if (chunkOf(i) >= chunks)
+      continue;
+    const float4 l = lhsRow[chunkOf(i)];
+    float4 r = rhsRow[chunkOf(i)];
+    if (rhsScale) {
+      const float4 w = reinterpret_cast<const float4 *>(rhsScale)[chunkOf(i)];
+      r = make_float4(r.x * rhsFactor * w.x, r.y * rhsFactor * w.y,
+                      r.z * rhsFactor * w.z, r.w * rhsFactor * w.w);
+    }
+    const float4 v = make_float4(l.x + r.x, l.y + r.y, l.z + r.z, l.w + r.w);
+    residualRow[chunkOf(i)] = v;
+    squares += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+    values[i] = v;
+  }
+  blockSum(squares, inverseRms);
+  const float factor = rsqrtf(inverseRms / static_cast<float>(K) + epsilon);
+
+#pragma unroll
+  for (int i = 0; i < MaxChunks; ++i) {
+    // K is whole Q8_1 blocks: a block's eight lanes are all in or all out.
+    if (chunkOf(i) >= chunks)
+      continue;
+    const float4 w = weights[chunkOf(i)];
+    const float4 v = make_float4(values[i].x * factor * w.x,
+                                 values[i].y * factor * w.y,
+                                 values[i].z * factor * w.z,
+                                 values[i].w * factor * w.w);
+    if (normalized)
+      reinterpret_cast<float4 *>(normalized + row * K)[chunkOf(i)] = v;
+    float maximum = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)),
+                          fmaxf(fabsf(v.z), fabsf(v.w)));
+    for (int offset = kLanesPerBlock / 2; offset > 0; offset /= 2)
+      maximum = fmaxf(maximum, __shfl_xor(maximum, offset, kLanesPerBlock));
+    const float q8Scale = maximum / 127.0f;
+    const auto quantize = [&](float x) {
+      int quant = q8Scale == 0.0f ? 0 : static_cast<int>(roundf(x / q8Scale));
+      return quant < -127 ? -127 : (quant > 127 ? 127 : quant);
+    };
+    const int q0 = quantize(v.x), q1 = quantize(v.y), q2 = quantize(v.z),
+              q3 = quantize(v.w);
+    int quantizedSum = q0 + q1 + q2 + q3;
+    for (int offset = kLanesPerBlock / 2; offset > 0; offset /= 2)
+      quantizedSum += __shfl_xor(quantizedSum, offset, kLanesPerBlock);
+    Q8_1Block &out = quantized[(row * K + chunkOf(i) * 4) / kQ8BlockElements];
+    const int inBlock = static_cast<int>(chunkOf(i) % kLanesPerBlock);
+    *reinterpret_cast<uint32_t *>(out.qs + inBlock * 4) =
+        (q0 & 0xff) | ((q1 & 0xff) << 8) | ((q2 & 0xff) << 16) |
+        (static_cast<uint32_t>(q3 & 0xff) << 24);
+    if (inBlock == 0) {
+      out.d = floatToHalfBits(q8Scale);
+      if (sumMode == kSumIntegerForOneRow) {
+        const int16_t signedSum = static_cast<int16_t>(quantizedSum);
+        __builtin_memcpy(&out.s, &signedSum, sizeof(signedSum));
+      } else {
+        out.s = floatToHalfBits(q8Scale * static_cast<float>(quantizedSum));
+      }
+    }
+  }
+}
+
 __device__ __forceinline__ void loadQ8_1(const Q8_1Block &activation,
                                          int (&words)[8], float &scale,
                                          float &sumPayload) {
@@ -417,6 +715,89 @@ __device__ __forceinline__ void loadQ8_1(const Q8_1Block &activation,
 
 __device__ __forceinline__ uint16_t decodeQ8SumBits(float payload) {
   return static_cast<uint16_t>(__float_as_uint(payload));
+}
+
+/// A product's values quantized as they are written (the `_q8out` entry
+/// points): the F32 values are written as ever, and the lane group that
+/// writes the last of a Q8 block's 32 values - counted in `counters`, which
+/// are zero between launches - reads the block back and writes it in Q8_1,
+/// `activation` (as hip_quantize_q8_1_prologue's: 0 none, 2 max(v, 0)
+/// squared) applied first, bit for bit as hip_quantize_q8_1_prologue would.
+/// Off when `blocks` is null.
+struct Q8Out {
+  Q8_1Block *blocks = nullptr;
+  unsigned *counters = nullptr;
+  int activation = 0;
+  int sumMode = kSumIntegerForOneRow;
+};
+
+/// After a lane group's lane 0 wrote `count` values of one Q8 block from
+/// `values[first]`: the block, by the group whose values complete it. Every
+/// lane of the group calls it.
+template <int Lanes>
+__device__ void finishQ8(const Q8Out &q8, const float *values, int64_t first,
+                         int count, int lane) {
+  const int lanes = Lanes ? Lanes : warpSize;
+  const int64_t block = first / kQ8BlockElements;
+  int last = 0;
+  if (lane == 0) {
+    __threadfence();
+    last = atomicAdd(&q8.counters[block], static_cast<unsigned>(count)) +
+               count ==
+           kQ8BlockElements;
+  }
+  if (!__shfl(last, 0, lanes))
+    return;
+  __threadfence();
+  // Each lane `perLane` adjacent values of the block.
+  constexpr int kMaxPerLane = kQ8BlockElements / 8;
+  const int perLane =
+      lanes >= kQ8BlockElements ? 1 : kQ8BlockElements / lanes;
+  float v[kMaxPerLane];
+  float maximum = 0.0f;
+#pragma unroll
+  for (int i = 0; i < kMaxPerLane; ++i) {
+    const int column = lane * perLane + i;
+    v[i] = 0.0f;
+    if (i < perLane && column < kQ8BlockElements) {
+      float value = __hip_atomic_load(values + block * kQ8BlockElements + column,
+                                      __ATOMIC_RELAXED,
+                                      __HIP_MEMORY_SCOPE_AGENT);
+      if (q8.activation == 2) {
+        value = fmaxf(value, 0.0f);
+        value = value * value;
+      }
+      v[i] = value;
+      maximum = fmaxf(maximum, fabsf(value));
+    }
+  }
+  for (int offset = lanes / 2; offset > 0; offset /= 2)
+    maximum = fmaxf(maximum, __shfl_xor(maximum, offset, lanes));
+  const float scale = maximum / 127.0f;
+  int quantizedSum = 0;
+  Q8_1Block &out = q8.blocks[block];
+#pragma unroll
+  for (int i = 0; i < kMaxPerLane; ++i) {
+    const int column = lane * perLane + i;
+    if (i < perLane && column < kQ8BlockElements) {
+      int quant = scale == 0.0f ? 0 : static_cast<int>(roundf(v[i] / scale));
+      quant = quant < -127 ? -127 : (quant > 127 ? 127 : quant);
+      out.qs[column] = static_cast<int8_t>(quant);
+      quantizedSum += quant;
+    }
+  }
+  for (int offset = lanes / 2; offset > 0; offset /= 2)
+    quantizedSum += __shfl_xor(quantizedSum, offset, lanes);
+  if (lane == 0) {
+    out.d = floatToHalfBits(scale);
+    if (q8.sumMode == kSumIntegerForOneRow) {
+      const int16_t signedSum = static_cast<int16_t>(quantizedSum);
+      __builtin_memcpy(&out.s, &signedSum, sizeof(signedSum));
+    } else {
+      out.s = floatToHalfBits(scale * static_cast<float>(quantizedSum));
+    }
+    q8.counters[block] = 0;
+  }
 }
 
 __device__ __forceinline__ float decodeQ8StoredSum(float payload) {
@@ -690,7 +1071,7 @@ template <typename Block,
 __global__ void kquantMmvqKernel(const Q8_1Block *__restrict__ activation,
                                      const Block *__restrict__ packedWeights,
                                      float *__restrict__ output, int64_t N,
-                                     int64_t K, int64_t taskCount) {
+                                     int64_t K, int64_t taskCount, Q8Out q8) {
   const int lane = threadIdx.x % warpSize;
   const int waveInBlock = threadIdx.x / warpSize;
   const int wavesPerBlock = blockDim.x / warpSize;
@@ -725,6 +1106,55 @@ __global__ void kquantMmvqKernel(const Q8_1Block *__restrict__ activation,
   if (lane == 0) {
     output[activationRow * N + outputColumn] = sum;
   }
+  if (q8.blocks)
+    finishQ8<0>(q8, output, activationRow * N + outputColumn, 1, lane);
+}
+
+/// The projections of one activation row a single MMVQ launch runs: part p's
+/// output columns are tasks [first[p], first[p + 1]).
+constexpr int kMaxMmvqParts = HIP_KQUANT_MAX_PARTS;
+struct MmvqParts {
+  const void *weights[kMaxMmvqParts];
+  float *outputs[kMaxMmvqParts];
+  int64_t first[kMaxMmvqParts + 1];
+  int count;
+};
+
+// kquantMmvqKernel over several projections of the same row: one wave per
+// output column of whichever part the task falls in.
+template <typename Block,
+          float (*Dot)(const Block &, int, const int *, float, float)>
+__global__ void kquantMmvqPartsKernel(const Q8_1Block *__restrict__ activation,
+                                      MmvqParts parts, int64_t K) {
+  const int lane = threadIdx.x % warpSize;
+  const int64_t task = static_cast<int64_t>(blockIdx.x) *
+                           (blockDim.x / warpSize) +
+                       threadIdx.x / warpSize;
+  if (task >= parts.first[parts.count])
+    return;
+  int part = 0;
+  while (task >= parts.first[part + 1])
+    ++part;
+  const int64_t outputColumn = task - parts.first[part];
+  const int64_t activationBlocksPerRow = K / kQ8BlockElements;
+  constexpr int64_t groupsPerWeightBlock = kQ8GroupsPerWeightBlock<Block>;
+  const Block *weightData = static_cast<const Block *>(parts.weights[part]) +
+                            outputColumn * (K / kWeightBlockElements<Block>);
+  float sum = 0.0f;
+  for (int64_t group = lane; group < activationBlocksPerRow;
+       group += warpSize) {
+    int activationWords[8];
+    float activationScale;
+    float activationSum;
+    loadQ8_1(activation[group], activationWords, activationScale,
+             activationSum);
+    sum += Dot(weightData[group / groupsPerWeightBlock],
+               group % groupsPerWeightBlock, activationWords, activationScale,
+               activationSum);
+  }
+  sum = waveReduceSum(sum);
+  if (lane == 0)
+    parts.outputs[part][outputColumn] = sum;
 }
 
 //===----------------------------------------------------------------------===//
@@ -951,7 +1381,7 @@ __global__ void kquantMmvqSwiGluKernel(const Q8_1Block *activation,
                                            const UpBlock *upWeights,
                                            float *output, int64_t N, int64_t K,
                                            int64_t taskCount,
-                                           int gluActivation) {
+                                           int gluActivation, Q8Out q8) {
   const int lane = threadIdx.x % warpSize;
   const int waveInBlock = threadIdx.x / warpSize;
   const int wavesPerBlock = blockDim.x / warpSize;
@@ -994,6 +1424,8 @@ __global__ void kquantMmvqSwiGluKernel(const Q8_1Block *activation,
   if (lane == 0)
     output[activationRow * N + outputColumn] =
         kquant_gated_value(gateSum, upSum, gluActivation);
+  if (q8.blocks)
+    finishQ8<0>(q8, output, activationRow * N + outputColumn, 1, lane);
 }
 
 template <typename Block, int TileM>
@@ -1308,7 +1740,7 @@ template <typename Block,
 int launchMmvq(void *stream, const void *packedWeights, float *output,
                int64_t N, int64_t K, int64_t batchCount,
                const Q8_1Block *quantizedActivation, int waveSize,
-               int threads) {
+               int threads, Q8Out q8 = {}) {
   constexpr int64_t blockElements = kWeightBlockElements<Block>;
   if (!positiveProductFits(batchCount, N) ||
       !positiveProductFits(N, K / blockElements)) {
@@ -1330,7 +1762,7 @@ int launchMmvq(void *stream, const void *packedWeights, float *output,
                      dim3(static_cast<unsigned>(matmulGrid)), dim3(threads), 0,
                      static_cast<hipStream_t>(stream), quantizedActivation,
                      static_cast<const Block *>(packedWeights), output, N, K,
-                     taskCount);
+                     taskCount, q8);
   return static_cast<int>(hipGetLastError());
 }
 
@@ -1340,7 +1772,8 @@ template <typename GateBlock, typename UpBlock,
 int launchMmvqSwiGlu(void *stream, const void *quantizedActivation,
                      const void *gateWeights, const void *upWeights,
                      float *output, int64_t N, int64_t K, int64_t batchCount,
-                     int activation, int waveSize, int defaultThreads) {
+                     int activation, int waveSize, int defaultThreads,
+                     Q8Out q8 = {}) {
   constexpr int64_t gateBlockElements = kWeightBlockElements<GateBlock>;
   constexpr int64_t upBlockElements = kWeightBlockElements<UpBlock>;
   const int threads = validatedMmvqThreads(waveSize, defaultThreads);
@@ -1369,7 +1802,7 @@ int launchMmvqSwiGlu(void *stream, const void *quantizedActivation,
       static_cast<const Q8_1Block *>(quantizedActivation),
       static_cast<const GateBlock *>(gateWeights),
       static_cast<const UpBlock *>(upWeights), output, N, K, taskCount,
-      activation);
+      activation, q8);
   return static_cast<int>(hipGetLastError());
 }
 
@@ -1435,7 +1868,7 @@ template <typename Block,
 int launchPreparedQ8(void *stream, const Q8_1Block *quantizedActivation,
                      const void *packedWeights, float *output, int64_t M,
                      int64_t N, int64_t K, int64_t batchCount, int waveSize,
-                     int defaultMmvqThreads) {
+                     int defaultMmvqThreads, Q8Out q8 = {}) {
   if (M == 1) {
     // One wave per output column.
     const int threads = validatedMmvqThreads(waveSize, defaultMmvqThreads);
@@ -1443,7 +1876,7 @@ int launchPreparedQ8(void *stream, const Q8_1Block *quantizedActivation,
       return -1;
     return launchMmvq<Block, Dot>(stream, packedWeights, output, N, K,
                                   batchCount, quantizedActivation, waveSize,
-                                  threads);
+                                  threads, q8);
   }
 
   // Up to eight rows as llama.cpp's MMVQ reads them.
@@ -1529,7 +1962,7 @@ template <typename Block,
           float (*Dot)(const Block &, int, const int *, float, float)>
 int launchPrepared(void *stream, const void *quantizedActivation,
                    const void *packedWeights, float *output, int64_t M,
-                   int64_t N, int64_t K, int64_t batchCount) {
+                   int64_t N, int64_t K, int64_t batchCount, Q8Out q8 = {}) {
   if (reinterpret_cast<uintptr_t>(quantizedActivation) % alignof(Q8_1Block) !=
       0) {
     std::fprintf(stderr,
@@ -1575,7 +2008,7 @@ int launchPrepared(void *stream, const void *quantizedActivation,
   return launchPreparedQ8<Block, Dot>(
       stream, static_cast<const Q8_1Block *>(quantizedActivation),
       packedWeights, output, M, N, K, batchCount, waveSize,
-      deviceInfo.defaultMmvqThreads);
+      deviceInfo.defaultMmvqThreads, q8);
 }
 
 //===----------------------------------------------------------------------===//
@@ -1600,6 +2033,19 @@ struct RoutedGlu {
   float alpha;
   float beta;
   float limit;
+  // GEGLU (GELU's tanh form) rather than SwiGLU.
+  int gelu = 0;
+  // A fused gate-up weight: each expert's matrix of `expertRows` rows (0: N),
+  // the gate's from row `gateOffset`, the up's from `upOffset` - and alike
+  // the columns of a product of that weight that moeGluKernel reads.
+  int64_t expertRows = 0;
+  int64_t gateOffset = 0;
+  int64_t upOffset = 0;
+
+  __device__ float value(float gate, float up) const {
+    return gelu ? kquant_geglu_value(gate, up)
+                : kquant_glu_value(gate, up, alpha, beta, limit);
+  }
 };
 
 /// output [T, S, N]: route s of token t by expert ids[t, s]'s matrix, of
@@ -1613,7 +2059,7 @@ __global__ void kquantMulMatIdQ8Kernel(
     const int32_t *__restrict__ expertIds, const float *__restrict__ bias,
     float *__restrict__ output, int64_t activationRoutes,
     int64_t selectedExperts, int64_t expertCount, int64_t N, int64_t K,
-    int64_t taskCount, int *deviceErrorFlag) {
+    int64_t taskCount, int *deviceErrorFlag, Q8Out q8) {
   const int lanes = Lanes ? Lanes : warpSize;
   const int lane = threadIdx.x % lanes;
   const int64_t task =
@@ -1632,6 +2078,8 @@ __global__ void kquantMulMatIdQ8Kernel(
       atomicCAS(deviceErrorFlag, 0, -1);
       output[task] = __int_as_float(0x7fc00000);
     }
+    if (q8.blocks)
+      finishQ8<Lanes>(q8, output, task, 1, lane);
     return;
   }
 
@@ -1662,6 +2110,8 @@ __global__ void kquantMulMatIdQ8Kernel(
     output[task] =
         bias ? sum + bias[static_cast<int64_t>(expert) * N + outputColumn]
              : sum;
+  if (q8.blocks)
+    finishQ8<Lanes>(q8, output, task, 1, lane);
 }
 
 /// The gate and up products of each route, by its expert's two matrices,
@@ -1678,7 +2128,7 @@ __global__ void kquantMulMatIdSwiGluQ8Kernel(
     const int32_t *__restrict__ expertIds, float *__restrict__ output,
     RoutedGlu glu, int64_t activationRoutes, int64_t selectedExperts,
     int64_t expertCount, int64_t N, int64_t K, int64_t taskCount,
-    int *deviceErrorFlag) {
+    int *deviceErrorFlag, Q8Out q8) {
   const int lanes = Lanes ? Lanes : warpSize;
   const int lane = threadIdx.x % lanes;
   const int64_t task =
@@ -1694,6 +2144,12 @@ __global__ void kquantMulMatIdSwiGluQ8Kernel(
   const int64_t token = routeAndToken / selectedExperts;
   const int64_t outputColumnBase = outputTile * TileN;
   float *routeOutput = output + (token * selectedExperts + selectedRoute) * N;
+  // The tile's columns, for the Q8_1 blocks (N a multiple of 32 and of TileN:
+  // a tile is within one block).
+  const int64_t tileFirst =
+      (token * selectedExperts + selectedRoute) * N + outputColumnBase;
+  const int tileColumns =
+      static_cast<int>(std::min<int64_t>(TileN, N - outputColumnBase));
   const int expert = expertIds[token * selectedExperts + selectedRoute];
   if (expert < 0 || expert >= expertCount) {
     if (lane == 0) {
@@ -1703,6 +2159,8 @@ __global__ void kquantMulMatIdSwiGluQ8Kernel(
         if (outputColumnBase + column < N)
           routeOutput[outputColumnBase + column] = __int_as_float(0x7fc00000);
     }
+    if (q8.blocks)
+      finishQ8<Lanes>(q8, output, tileFirst, tileColumns, lane);
     return;
   }
 
@@ -1729,9 +2187,11 @@ __global__ void kquantMulMatIdSwiGluQ8Kernel(
       const int64_t outputColumn = outputColumnBase + column;
       if (outputColumn < N) {
         const int64_t expertRow =
-            static_cast<int64_t>(expert) * N + outputColumn;
-        const GateBlock *gate = gateWeights + expertRow * gateBlocksPerRow;
-        const UpBlock *up = upWeights + expertRow * upBlocksPerRow;
+            static_cast<int64_t>(expert) * (glu.expertRows ? glu.expertRows : N) +
+            outputColumn;
+        const GateBlock *gate =
+            gateWeights + (expertRow + glu.gateOffset) * gateBlocksPerRow;
+        const UpBlock *up = upWeights + (expertRow + glu.upOffset) * upBlocksPerRow;
         gateSums[column] += GateDot(gate[group / gateGroupsPerBlock],
                                     group % gateGroupsPerBlock, activationWords,
                                     activationScale, activationSum);
@@ -1757,16 +2217,50 @@ __global__ void kquantMulMatIdSwiGluQ8Kernel(
                          : gateSums[column];
         const float upValue = glu.upBias ? upSums[column] + glu.upBias[biasIndex]
                                          : upSums[column];
-        routeOutput[outputColumn] =
-            kquant_glu_value(gateValue, upValue, glu.alpha, glu.beta, glu.limit);
+        routeOutput[outputColumn] = glu.value(gateValue, upValue);
       }
     }
   }
+  if (q8.blocks)
+    finishQ8<Lanes>(q8, output, tileFirst, tileColumns, lane);
 }
+
+/// What the routes' weighted sum gets added (hip.kquant_mul_mat_id_weighted_sum_q8_1's
+/// addend): `values` [T, N] times the sigmoid of its token's `gate` when
+/// there is one, rounded as GGML's MUL then ADD; nothing when null.
+struct RoutedAddend {
+  const float *values;
+  const float *gate;
+  // Or a shared expert's down projection, made by the weighted sum itself
+  // (`values` null): Q8_1 `sharedActivation` [T, sharedK] by Q8_0
+  // `sharedWeights` [N, sharedK], its value passed to addTo.
+  const Q8_1Block *sharedActivation = nullptr;
+  const kquant_view::Q8ZeroBlock *sharedWeights = nullptr;
+  int64_t sharedK = 0;
+  // Each route's weight times its expert's scale, when not null (an expert
+  // output scale, GGML's MUL of the gathered scales and the weights).
+  const float *expertScale = nullptr;
+
+  __device__ float weight(const float *routeWeights, int64_t route,
+                          int expert) const {
+    return expertScale ? __fmul_rn(expertScale[expert], routeWeights[route])
+                       : routeWeights[route];
+  }
+
+  __device__ float addTo(float sum, int64_t token, int64_t N, int64_t column,
+                         float shared = 0.0f) const {
+    if (!values && !sharedWeights)
+      return sum;
+    float value = sharedWeights ? shared : values[token * N + column];
+    if (gate)
+      value = __fmul_rn(value, 1.0f / (1.0f + expf(-gate[token])));
+    return __fadd_rn(sum, value);
+  }
+};
 
 /// Each token's routes by their experts' matrices, plus the expert's `bias`
 /// row when there is one, each times its routing weight, added in route
-/// order: output [T, N].
+/// order, then `addend`: output [T, N].
 template <typename Block,
           float (*Dot)(const Block &, int, const int *, float, float),
           int TileN, int Lanes>
@@ -1775,7 +2269,7 @@ __global__ void kquantMulMatIdWeightedSumQ8Kernel(
     const Block *__restrict__ packedWeights,
     const int32_t *__restrict__ expertIds,
     const float *__restrict__ routeWeights, const float *__restrict__ bias,
-    float *__restrict__ output,
+    RoutedAddend addend, float *__restrict__ output,
     int64_t selectedExperts, int64_t expertCount, int64_t N, int64_t K,
     int64_t taskCount, int *deviceErrorFlag) {
   const int lanes = Lanes ? Lanes : warpSize;
@@ -1848,17 +2342,45 @@ __global__ void kquantMulMatIdWeightedSumQ8Kernel(
                                  outputColumn])
                 : sums[column];
         const float weighted = __fmul_rn(
-            projected, routeWeights[token * selectedExperts + route]);
+            projected,
+            addend.weight(routeWeights, token * selectedExperts + route,
+                          expert));
         weightedSums[column] =
             route == 0 ? weighted : __fadd_rn(weightedSums[column], weighted);
       }
     }
   }
+  // The shared expert's down projection of the tile's columns.
+  float sharedSums[TileN] = {};
+  if (addend.sharedWeights) {
+    const int64_t sharedGroups = addend.sharedK / kQ8BlockElements;
+    const Q8_1Block *sharedActivation =
+        addend.sharedActivation + token * sharedGroups;
+    for (int64_t group = lane; group < sharedGroups; group += lanes) {
+      int activationWords[8];
+      float activationScale;
+      float activationSum;
+      loadQ8_1(sharedActivation[group], activationWords, activationScale,
+               activationSum);
+#pragma unroll
+      for (int column = 0; column < TileN; ++column)
+        if (outputColumnBase + column < N)
+          sharedSums[column] += dotViewQ8_1(
+              addend.sharedWeights[(outputColumnBase + column) * sharedGroups +
+                                   group],
+              0, activationWords, activationScale, activationSum);
+    }
+#pragma unroll
+    for (int column = 0; column < TileN; ++column)
+      sharedSums[column] = laneGroupSum<Lanes>(sharedSums[column]);
+  }
   if (lane == 0) {
 #pragma unroll
     for (int column = 0; column < TileN; ++column)
       if (outputColumnBase + column < N)
-        output[token * N + outputColumnBase + column] = weightedSums[column];
+        output[token * N + outputColumnBase + column] =
+            addend.addTo(weightedSums[column], token, N,
+                         outputColumnBase + column, sharedSums[column]);
   }
 }
 
@@ -1914,7 +2436,8 @@ int launchMulMatIdQ8(void *stream, const void *quantizedActivations,
                      const float *bias, float *output, int64_t tokenCount,
                      int64_t activationRoutes, int64_t selectedExperts,
                      int64_t expertCount, int64_t N, int64_t K,
-                     int *deviceErrorFlag, const DeviceLaunchInfo &device) {
+                     int *deviceErrorFlag, const DeviceLaunchInfo &device,
+                     Q8Out q8 = {}) {
   const int threads =
       validatedMmvqThreads(device.waveSize, device.defaultMmvqThreads);
   if (threads <= 0)
@@ -1934,7 +2457,7 @@ int launchMulMatIdQ8(void *stream, const void *quantizedActivations,
         static_cast<const Q8_1Block *>(quantizedActivations),
         static_cast<const Block *>(packedWeights), expertIds, bias, output,
         activationRoutes, selectedExperts, expertCount, N, K, taskCount,
-        deviceErrorFlag);
+        deviceErrorFlag, q8);
     return static_cast<int>(hipGetLastError());
   });
 }
@@ -1958,7 +2481,7 @@ int launchMulMatIdSwiGluQ8(void *stream, const void *quantizedActivations,
                            int64_t activationRoutes,
                            int64_t selectedExperts, int64_t expertCount,
                            int64_t N, int64_t K, int *deviceErrorFlag,
-                           const DeviceLaunchInfo &device) {
+                           const DeviceLaunchInfo &device, Q8Out q8 = {}) {
   const int threads =
       validatedMmvqThreads(device.waveSize, device.defaultMmvqThreads);
   if (threads <= 0)
@@ -1983,7 +2506,7 @@ int launchMulMatIdSwiGluQ8(void *stream, const void *quantizedActivations,
         static_cast<const GateBlock *>(gateWeights),
         static_cast<const UpBlock *>(upWeights), expertIds, output, glu,
         activationRoutes, selectedExperts, expertCount, N, K, taskCount,
-        deviceErrorFlag);
+        deviceErrorFlag, q8);
     return static_cast<int>(hipGetLastError());
   };
   if constexpr (TileN == 1)
@@ -1999,7 +2522,8 @@ int launchMulMatIdWeightedSumQ8(void *stream, const void *quantizedActivations,
                                 const void *packedWeights,
                                 const int32_t *expertIds,
                                 const float *routeWeights, const float *bias,
-                                float *output, int64_t tokenCount,
+                                RoutedAddend addend, float *output,
+                                int64_t tokenCount,
                                 int64_t selectedExperts,
                                 int64_t expertCount, int64_t N, int64_t K,
                                 int *deviceErrorFlag,
@@ -2025,7 +2549,7 @@ int launchMulMatIdWeightedSumQ8(void *stream, const void *quantizedActivations,
         static_cast<hipStream_t>(stream),
         static_cast<const Q8_1Block *>(quantizedActivations),
         static_cast<const Block *>(packedWeights), expertIds, routeWeights,
-        bias, output, selectedExperts, expertCount, N, K, taskCount,
+        bias, addend, output, selectedExperts, expertCount, N, K, taskCount,
         deviceErrorFlag);
     return static_cast<int>(hipGetLastError());
   };
@@ -2082,6 +2606,7 @@ __global__ void moeWeightedSumKernel(const float *__restrict__ projected,
                                      const int32_t *__restrict__ expertIds,
                                      const float *__restrict__ routeWeights,
                                      const float *__restrict__ bias,
+                                     RoutedAddend addend,
                                      float *__restrict__ output, int64_t tokens,
                                      int64_t selectedExperts, int64_t N,
                                      int64_t expertCount,
@@ -2105,10 +2630,11 @@ __global__ void moeWeightedSumKernel(const float *__restrict__ projected,
         bias ? __fadd_rn(projected[row * N + column],
                          bias[static_cast<int64_t>(expert) * N + column])
              : projected[row * N + column];
-    const float weighted = __fmul_rn(value, routeWeights[row]);
+    const float weighted =
+        __fmul_rn(value, addend.weight(routeWeights, row, expert));
     weightedSum = route == 0 ? weighted : __fadd_rn(weightedSum, weighted);
   }
-  output[index] = weightedSum;
+  output[index] = addend.addTo(weightedSum, token, N, column);
 }
 
 /// The routed GLU of separately computed gate and up rows [rows, N], with
@@ -2131,12 +2657,15 @@ __global__ void moeGluKernel(const float *__restrict__ gate, const float *up,
     return;
   }
   const int64_t biasIndex = static_cast<int64_t>(expert) * N + index % N;
+  // A fused product's row of expertRows columns, or the gate's and up's own.
+  const int64_t stride = glu.expertRows ? glu.expertRows : N;
+  const int64_t at = (index / N) * stride + index % N;
+  const float gateRead = gate[at + glu.gateOffset];
+  const float upRead = up[at + glu.upOffset];
   const float gateValue =
-      glu.gateBias ? gate[index] + glu.gateBias[biasIndex] : gate[index];
-  const float upValue =
-      glu.upBias ? up[index] + glu.upBias[biasIndex] : up[index];
-  output[index] =
-      kquant_glu_value(gateValue, upValue, glu.alpha, glu.beta, glu.limit);
+      glu.gateBias ? gateRead + glu.gateBias[biasIndex] : gateRead;
+  const float upValue = glu.upBias ? upRead + glu.upBias[biasIndex] : upRead;
+  output[index] = glu.value(gateValue, upValue);
 }
 
 /// GEGLU over `count` floats: a gated product's epilogue (SwiGLU's is
@@ -2267,20 +2796,83 @@ extern "C" int hip_quantize_q8_1_row_scaled(
   return static_cast<int>(hipGetLastError());
 }
 
+extern "C" int hip_quantize_q8_1_prologue(
+    void *stream, const float *activation, void *quantizedActivation,
+    int64_t M, int64_t K, int64_t batchCount, float inputScale,
+    int inputActivation, const float *gate, int gateActivation) {
+  if (!activation || !quantizedActivation) {
+    std::fprintf(stderr,
+                 "[custom_kernels] hip_quantize_q8_1_prologue: null tensor\n");
+    return -1;
+  }
+  int64_t totalRows = 0;
+  if (!validRowCount(M, batchCount, totalRows) || K <= 0 ||
+      K % kQ8BlockElements != 0 ||
+      inputActivation < HIP_KQUANT_QUANTIZE_INPUT_NONE ||
+      inputActivation > HIP_KQUANT_QUANTIZE_INPUT_RELU_SQR ||
+      gateActivation < HIP_KQUANT_QUANTIZE_GATE_NONE ||
+      gateActivation > HIP_KQUANT_QUANTIZE_GATE_SIGMOID ||
+      !std::isfinite(inputScale)) {
+    std::fprintf(stderr,
+                 "[custom_kernels] hip_quantize_q8_1_prologue: dimensions "
+                 "must be positive, K divisible by 32, and the activations "
+                 "known\n");
+    return -1;
+  }
+  if (reinterpret_cast<uintptr_t>(quantizedActivation) % alignof(Q8_1Block) !=
+      0) {
+    std::fprintf(stderr, "[custom_kernels] hip_quantize_q8_1_prologue: "
+                         "output is not Q8_1-aligned\n");
+    return -1;
+  }
+  size_t ignoredBytes = 0;
+  if (!q8ScratchSize(M, K, batchCount, ignoredBytes)) {
+    std::fprintf(stderr, "[custom_kernels] hip_quantize_q8_1_prologue: Q8_1 "
+                         "byte size overflow\n");
+    return -1;
+  }
+  const int waveSize = deviceWaveSize();
+  if ((waveSize != 32 && waveSize != 64) || kThreads % waveSize != 0) {
+    std::fprintf(stderr,
+                 "[custom_kernels] hip_quantize_q8_1_prologue: unsupported "
+                 "wave size %d\n",
+                 waveSize);
+    return -1;
+  }
+  const int wavesPerBlock = kThreads / waveSize;
+  const int64_t blockCount = totalRows * (K / kQ8BlockElements);
+  const int64_t grid =
+      blockCount / wavesPerBlock + (blockCount % wavesPerBlock != 0);
+  if (grid > static_cast<int64_t>(std::numeric_limits<unsigned>::max())) {
+    std::fprintf(stderr,
+                 "[custom_kernels] hip_quantize_q8_1_prologue: grid overflow\n");
+    return -1;
+  }
+  (void)hipGetLastError();
+  hipLaunchKernelGGL(quantizeQ8_1PrologueKernel,
+                     dim3(static_cast<unsigned>(grid)), dim3(kThreads), 0,
+                     static_cast<hipStream_t>(stream), activation, gate,
+                     static_cast<Q8_1Block *>(quantizedActivation), blockCount,
+                     resolveQ8SumMode(kSumIntegerForOneRow, totalRows),
+                     inputScale, inputActivation, gateActivation);
+  return static_cast<int>(hipGetLastError());
+}
+
 extern "C" int hip_skip_rms_norm_q8_1(
     void *stream, const float *lhs, const float *rhs, const float *scale,
     float *residual, void *quantizedActivation, int64_t rowCount, int64_t K,
-    float epsilon) {
+    float epsilon, float *normalized, const float *rhsScale,
+    float rhsEpsilon) {
   if (!lhs || !rhs || !scale || !residual || !quantizedActivation) {
     std::fprintf(stderr,
                  "[custom_kernels] hip_skip_rms_norm_q8_1: null tensor\n");
     return -1;
   }
-  if (rowCount <= 0 || K <= 0 || K % kBlockElements != 0 ||
+  if (rowCount <= 0 || K <= 0 || K % kQ8BlockElements != 0 ||
       !std::isfinite(epsilon) || epsilon < 0.0f) {
     std::fprintf(stderr,
                  "[custom_kernels] hip_skip_rms_norm_q8_1: dimensions "
-                 "must be positive, K must be divisible by 256, and epsilon "
+                 "must be positive, K must be divisible by 32, and epsilon "
                  "must be finite and non-negative\n");
     return -1;
   }
@@ -2314,24 +2906,62 @@ extern "C" int hip_skip_rms_norm_q8_1(
   // workgroups: four (or two) times the waves quantize a row's blocks in a
   // quarter (a half) of the turns.
   constexpr int kFewRows = 64;
-  if (rowCount <= kFewRows && K % (4 * kThreads) == 0)
+  // Few rows of a K no power-of-two block divides (2688, 2880): the most
+  // waves, up to four blocks' worth, whose turns cover K exactly, so each
+  // thread keeps its values for the quantization instead of reading them
+  // back.
+  int exactThreads = 0;
+  if (rowCount <= kFewRows && K % (2 * kThreads) != 0)
+    for (int64_t turns = 2; turns <= 32 && exactThreads == 0; ++turns)
+      if (K % turns == 0 && (K / turns) % kQ8BlockElements == 0 &&
+          K / turns <= 4 * kThreads && K / turns > kThreads)
+        exactThreads = static_cast<int>(K / turns);
+  // Many rows of up to 8K values: the row kernel, where its float4 reads are
+  // aligned.
+  constexpr int kRowsKernelChunks = 8;
+  const auto aligned16 = [](const void *p) {
+    return reinterpret_cast<uintptr_t>(p) % 16 == 0;
+  };
+  const bool rowsKernel =
+      rowCount > kFewRows && K <= 4 * kThreads * kRowsKernelChunks &&
+      aligned16(lhs) && aligned16(rhs) && aligned16(scale) &&
+      aligned16(residual) && (!normalized || aligned16(normalized)) &&
+      (!rhsScale || aligned16(rhsScale));
+  if (rowsKernel)
+    hipLaunchKernelGGL((addRmsNormQuantizeRowsKernel<kThreads, kRowsKernelChunks>),
+                       dim3(static_cast<unsigned>(rowCount)), dim3(kThreads), 0,
+                       static_cast<hipStream_t>(stream), lhs, rhs, scale,
+                       residual, static_cast<Q8_1Block *>(quantizedActivation),
+                       K, epsilon, effectiveSumMode, normalized, rhsScale,
+                       rhsEpsilon);
+  else if (exactThreads != 0)
+    hipLaunchKernelGGL(addRmsNormQuantizeQ8_1Kernel<4 * kThreads>,
+                       dim3(static_cast<unsigned>(rowCount)), dim3(exactThreads),
+                       0, static_cast<hipStream_t>(stream), lhs, rhs, scale,
+                       residual, static_cast<Q8_1Block *>(quantizedActivation),
+                       K, epsilon, effectiveSumMode, normalized, rhsScale,
+                       rhsEpsilon);
+  else if (rowCount <= kFewRows && K % (4 * kThreads) == 0)
     hipLaunchKernelGGL(addRmsNormQuantizeQ8_1Kernel<4 * kThreads>,
                        dim3(static_cast<unsigned>(rowCount)), dim3(4 * kThreads),
                        0, static_cast<hipStream_t>(stream), lhs, rhs, scale,
                        residual, static_cast<Q8_1Block *>(quantizedActivation),
-                       K, epsilon, effectiveSumMode);
+                       K, epsilon, effectiveSumMode, normalized, rhsScale,
+                       rhsEpsilon);
   else if (rowCount <= kFewRows && K % (2 * kThreads) == 0)
     hipLaunchKernelGGL(addRmsNormQuantizeQ8_1Kernel<2 * kThreads>,
                        dim3(static_cast<unsigned>(rowCount)), dim3(2 * kThreads),
                        0, static_cast<hipStream_t>(stream), lhs, rhs, scale,
                        residual, static_cast<Q8_1Block *>(quantizedActivation),
-                       K, epsilon, effectiveSumMode);
+                       K, epsilon, effectiveSumMode, normalized, rhsScale,
+                       rhsEpsilon);
   else
     hipLaunchKernelGGL(addRmsNormQuantizeQ8_1Kernel<kThreads>,
                        dim3(static_cast<unsigned>(rowCount)), dim3(kThreads), 0,
                        static_cast<hipStream_t>(stream), lhs, rhs, scale,
                        residual, static_cast<Q8_1Block *>(quantizedActivation),
-                       K, epsilon, effectiveSumMode);
+                       K, epsilon, effectiveSumMode, normalized, rhsScale,
+                       rhsEpsilon);
   const hipError_t error = hipGetLastError();
   if (error != hipSuccess) {
     std::fprintf(stderr,
@@ -2342,10 +2972,108 @@ extern "C" int hip_skip_rms_norm_q8_1(
   return static_cast<int>(error);
 }
 
-extern "C" int hip_kquant_matmul_q8_1(
-    void *stream, const void *quantizedActivation, const void *packedWeights,
-    float *output, int64_t M, int64_t N, int64_t K, int64_t batchCount,
-    int formatId) {
+extern "C" int hip_kquant_matmul_q8_1_parts(
+    void *stream, const void *quantizedActivation,
+    const void *const *packedWeights, float *const *outputs,
+    const int64_t *Ns, int parts, int64_t K, int formatId) {
+  const int64_t blockElements = formatBlockElements(formatId);
+  if (!quantizedActivation || !packedWeights || !outputs || !Ns ||
+      parts < 1 || parts > kMaxMmvqParts || K <= 0 || blockElements <= 0 ||
+      K % blockElements != 0 ||
+      reinterpret_cast<uintptr_t>(quantizedActivation) % alignof(Q8_1Block) !=
+          0) {
+    std::fprintf(stderr, "[custom_kernels] hip_kquant_matmul_q8_1_parts: "
+                         "invalid arguments\n");
+    return -1;
+  }
+  MmvqParts table{};
+  table.count = parts;
+  for (int p = 0; p < parts; ++p) {
+    if (!packedWeights[p] || !outputs[p] || Ns[p] <= 0)
+      return -1;
+    table.weights[p] = packedWeights[p];
+    table.outputs[p] = outputs[p];
+    table.first[p + 1] = table.first[p] + Ns[p];
+  }
+  DeviceLaunchInfo deviceInfo{};
+  if (!getDeviceLaunchInfo(deviceInfo))
+    return -1;
+  const int threads =
+      validatedMmvqThreads(deviceInfo.waveSize, deviceInfo.defaultMmvqThreads);
+  if (threads <= 0)
+    return -1;
+  const int64_t wavesPerBlock = threads / deviceInfo.waveSize;
+  const int64_t grid =
+      (table.first[parts] + wavesPerBlock - 1) / wavesPerBlock;
+  // One row: its Q8_1 sums are integers (hip/kquant_abi.h).
+  const int status = visitWeightFormat(formatId, true, [&](auto format) {
+    using Format = decltype(format);
+    using Block = typename Format::Block;
+    for (int p = 0; p < parts; ++p)
+      if (reinterpret_cast<uintptr_t>(packedWeights[p]) % alignof(Block) != 0)
+        return -1;
+    (void)hipGetLastError();
+    hipLaunchKernelGGL((kquantMmvqPartsKernel<Block, Format::Dot>),
+                       dim3(static_cast<unsigned>(grid)), dim3(threads), 0,
+                       static_cast<hipStream_t>(stream),
+                       static_cast<const Q8_1Block *>(quantizedActivation),
+                       table, K);
+    return static_cast<int>(hipGetLastError());
+  });
+  if (status == kUnsupportedFormat) {
+    std::fprintf(stderr, "[custom_kernels] hip_kquant_matmul_q8_1_parts: "
+                         "unsupported format_id=%d\n",
+                 formatId);
+    return -1;
+  }
+  return status;
+}
+
+extern "C" int hip_rms_norm_q8_1(void *stream, const float *input,
+                                 const float *gate, const float *gamma,
+                                 int64_t gamma_period,
+                                 void *quantized_activation, int64_t rows,
+                                 int64_t K, int64_t group_width,
+                                 float epsilon) {
+  int64_t groups = 0;
+  if (!input || !gamma || !quantized_activation || rows <= 0 ||
+      group_width <= 0 || group_width % kQ8BlockElements != 0 || K <= 0 ||
+      K % group_width != 0 ||
+      (gamma_period != group_width && gamma_period != K) ||
+      !std::isfinite(epsilon) || epsilon < 0.0f ||
+      __builtin_mul_overflow(rows, K / group_width, &groups) ||
+      groups > static_cast<int64_t>(std::numeric_limits<unsigned>::max()) ||
+      reinterpret_cast<uintptr_t>(quantized_activation) % alignof(Q8_1Block) !=
+          0) {
+    std::fprintf(stderr,
+                 "[custom_kernels] hip_rms_norm_q8_1: invalid arguments\n");
+    return -1;
+  }
+  // The most threads, whole Q8 blocks of them, that divide a group: each
+  // step of the workgroup covers it exactly.
+  int threads = kQ8BlockElements;
+  for (int64_t candidate = kMaxNormThreads; candidate > kQ8BlockElements;
+       candidate -= kQ8BlockElements)
+    if (group_width % candidate == 0) {
+      threads = static_cast<int>(candidate);
+      break;
+    }
+  (void)hipGetLastError();
+  hipLaunchKernelGGL(rmsNormQuantizeQ8_1Kernel,
+                     dim3(static_cast<unsigned>(groups)), dim3(threads), 0,
+                     static_cast<hipStream_t>(stream), input, gate, gamma,
+                     gamma_period, static_cast<Q8_1Block *>(quantized_activation),
+                     group_width, epsilon,
+                     resolveQ8SumMode(kSumIntegerForOneRow, rows));
+  return static_cast<int>(hipGetLastError());
+}
+
+namespace {
+
+int kquantMatmulQ8_1(void *stream, const void *quantizedActivation,
+                     const void *packedWeights, float *output, int64_t M,
+                     int64_t N, int64_t K, int64_t batchCount, int formatId,
+                     Q8Out q8) {
   if (!quantizedActivation || !packedWeights || !output) {
     std::fprintf(
         stderr, "[custom_kernels] hip_kquant_matmul_q8_1: null tensor\n");
@@ -2368,7 +3096,7 @@ extern "C" int hip_kquant_matmul_q8_1(
         using Format = decltype(format);
         return launchPrepared<typename Format::Block, Format::Dot>(
             stream, quantizedActivation, packedWeights, output, M, N, K,
-            batchCount);
+            batchCount, q8);
       });
   if (status != kUnsupportedFormat)
     return status;
@@ -2379,11 +3107,24 @@ extern "C" int hip_kquant_matmul_q8_1(
   return -1;
 }
 
-extern "C" int hip_kquant_swiglu_q8_1(
-    void *stream, const void *quantizedActivation, const void *gateWeights,
-    const void *upWeights, float *output, int64_t M, int64_t N, int64_t K,
-    int64_t batchCount, int gateFormatId, int upFormatId, int activation,
-    void *outputScratch, size_t outputScratchSize) {
+} // namespace
+
+extern "C" int hip_kquant_matmul_q8_1(
+    void *stream, const void *quantizedActivation, const void *packedWeights,
+    float *output, int64_t M, int64_t N, int64_t K, int64_t batchCount,
+    int formatId) {
+  return kquantMatmulQ8_1(stream, quantizedActivation, packedWeights, output,
+                          M, N, K, batchCount, formatId, Q8Out{});
+}
+
+namespace {
+
+int kquantSwigluQ8_1(void *stream, const void *quantizedActivation,
+                     const void *gateWeights, const void *upWeights,
+                     float *output, int64_t M, int64_t N, int64_t K,
+                     int64_t batchCount, int gateFormatId, int upFormatId,
+                     int activation, void *outputScratch,
+                     size_t outputScratchSize, Q8Out q8) {
   if (!quantizedActivation || !gateWeights || !upWeights || !output) {
     std::fprintf(stderr, "[custom_kernels] hip_kquant_swiglu_q8_1: null "
                          "required tensor\n");
@@ -2454,7 +3195,7 @@ extern "C" int hip_kquant_swiglu_q8_1(
                                   Gate::Dot, Up::Dot>(
               stream, quantizedActivation, gateWeights, upWeights, output, N,
               K, batchCount, activation, deviceInfo.waveSize,
-              deviceInfo.defaultMmvqThreads);
+              deviceInfo.defaultMmvqThreads, q8);
         });
     if (status != kUnsupportedFormat)
       return status;
@@ -2494,6 +3235,19 @@ extern "C" int hip_kquant_swiglu_q8_1(
     return status;
   return hip_kquant_glu_f32(stream, gateOutput, output, output,
                             static_cast<int64_t>(outputElements), activation);
+}
+
+} // namespace
+
+extern "C" int hip_kquant_swiglu_q8_1(
+    void *stream, const void *quantizedActivation, const void *gateWeights,
+    const void *upWeights, float *output, int64_t M, int64_t N, int64_t K,
+    int64_t batchCount, int gateFormatId, int upFormatId, int activation,
+    void *outputScratch, size_t outputScratchSize) {
+  return kquantSwigluQ8_1(stream, quantizedActivation, gateWeights, upWeights,
+                          output, M, N, K, batchCount, gateFormatId,
+                          upFormatId, activation, outputScratch,
+                          outputScratchSize, Q8Out{});
 }
 
 extern "C" int hip_kquant_matmul(void *stream, const float *activation,
@@ -2540,12 +3294,14 @@ extern "C" int hip_kquant_matmul(void *stream, const float *activation,
 // The routed products' Q8_1 activations follow the dense ones': a single row
 // of them all holds its integer sums (hip/kquant_abi.h).
 
-extern "C" int hip_kquant_mul_mat_id_q8_1(
-    void *stream, const void *quantized_activations, const void *packed_weights,
-    const int32_t *expert_ids, const float *bias, float *output,
-    int64_t token_count,
-    int64_t activation_routes, int64_t selected_experts, int64_t expert_count,
-    int64_t N, int64_t K, int formatId, void *device_error_flag) {
+namespace {
+
+int kquantMulMatIdQ8_1(void *stream, const void *quantized_activations,
+                       const void *packed_weights, const int32_t *expert_ids,
+                       const float *bias, float *output, int64_t token_count,
+                       int64_t activation_routes, int64_t selected_experts,
+                       int64_t expert_count, int64_t N, int64_t K, int formatId,
+                       void *device_error_flag, Q8Out q8) {
   if (!quantized_activations || !packed_weights || !expert_ids || !output ||
       !device_error_flag ||
       !validRoutedShape(token_count, activation_routes, selected_experts,
@@ -2570,7 +3326,7 @@ extern "C" int hip_kquant_mul_mat_id_q8_1(
     return launchMulMatIdQ8<typename Format::Block, Format::Dot>(
         stream, quantized_activations, packed_weights, expert_ids, bias,
         output, token_count, activation_routes, selected_experts, expert_count,
-        N, K, flag, device);
+        N, K, flag, device, q8);
   });
   if (status != kUnsupportedFormat)
     return status;
@@ -2581,13 +3337,31 @@ extern "C" int hip_kquant_mul_mat_id_q8_1(
   return -1;
 }
 
-extern "C" int hip_kquant_mul_mat_id_swiglu_q8_1(
+} // namespace
+
+extern "C" int hip_kquant_mul_mat_id_q8_1(
+    void *stream, const void *quantized_activations, const void *packed_weights,
+    const int32_t *expert_ids, const float *bias, float *output,
+    int64_t token_count,
+    int64_t activation_routes, int64_t selected_experts, int64_t expert_count,
+    int64_t N, int64_t K, int formatId, void *device_error_flag) {
+  return kquantMulMatIdQ8_1(stream, quantized_activations, packed_weights,
+                            expert_ids, bias, output, token_count,
+                            activation_routes, selected_experts, expert_count,
+                            N, K, formatId, device_error_flag, Q8Out{});
+}
+
+namespace {
+
+int kquantMulMatIdSwigluQ8_1(
     void *stream, const void *quantized_activations, const void *gate_weights,
     const void *up_weights, const int32_t *expert_ids, float *output,
     int64_t token_count, int64_t activation_routes, int64_t selected_experts,
     int64_t expert_count, int64_t N, int64_t K, int gate_format_id,
     int up_format_id, const float *gate_bias, const float *up_bias,
-    float alpha, float beta, float limit, void *device_error_flag) {
+    float alpha, float beta, float limit, void *device_error_flag, Q8Out q8,
+    int gelu = 0, int64_t expert_rows = 0, int64_t gate_row_offset = 0,
+    int64_t up_row_offset = 0) {
   const int64_t upBlockElements = formatBlockElements(up_format_id);
   if (!quantized_activations || !gate_weights || !up_weights || !expert_ids ||
       !output || !device_error_flag ||
@@ -2600,7 +3374,7 @@ extern "C" int hip_kquant_mul_mat_id_swiglu_q8_1(
       !alignedForFormat(gate_weights, gate_format_id) ||
       !alignedForFormat(up_weights, up_format_id) || !std::isfinite(alpha) ||
       !std::isfinite(beta) || !std::isfinite(limit)) {
-    std::fprintf(stderr, "[custom_kernels] hip_kquant_mul_mat_id_swiglu_q8_1: "
+    std::fprintf(stderr, "[custom_kernels] hip_kquant_mul_mat_id_glu_q8_1: "
                          "invalid arguments\n");
     return -1;
   }
@@ -2609,11 +3383,24 @@ extern "C" int hip_kquant_mul_mat_id_swiglu_q8_1(
     std::fprintf(stderr, "[custom_kernels] hip_kquant_mul_mat_id_swiglu_q8_1: "
                          "cannot determine device properties\n");
     return -1;
+  // A tile of two columns writes them within one Q8_1 block.
+  const bool wide = useWideExpertOutputTile(token_count, N, device) &&
+                    (!q8.blocks || N % 2 == 0);
   }
-  const bool wide = useWideExpertOutputTile(token_count, N, device);
   const bool integerSum = token_count * activation_routes == 1;
   int *flag = static_cast<int *>(device_error_flag);
-  const RoutedGlu glu{gate_bias, up_bias, alpha, beta, limit};
+  RoutedGlu glu{gate_bias, up_bias, alpha, beta, limit};
+  glu.gelu = gelu;
+  glu.expertRows = expert_rows;
+  glu.gateOffset = gate_row_offset;
+  glu.upOffset = up_row_offset;
+  if (expert_rows != 0 &&
+      (gate_bias || up_bias || gate_row_offset < 0 || up_row_offset < 0 ||
+       gate_row_offset + N > expert_rows || up_row_offset + N > expert_rows)) {
+    std::fprintf(stderr, "[custom_kernels] hip_kquant_mul_mat_id_glu_q8_1: "
+                         "invalid fused gate-up rows\n");
+    return -1;
+  }
   const int status = visitSwiGluFormats(
       gate_format_id, up_format_id, integerSum, [&](auto gate, auto up) {
         using Gate = decltype(gate);
@@ -2624,30 +3411,147 @@ extern "C" int hip_kquant_mul_mat_id_swiglu_q8_1(
                                         2>(
               stream, quantized_activations, gate_weights, up_weights,
               expert_ids, output, glu, token_count, activation_routes,
-              selected_experts, expert_count, N, K, flag, device);
+              selected_experts, expert_count, N, K, flag, device, q8);
         return launchMulMatIdSwiGluQ8<typename Gate::Block, typename Up::Block,
                                       Gate::Dot, Up::Dot, 1>(
             stream, quantized_activations, gate_weights, up_weights,
             expert_ids, output, glu, token_count, activation_routes,
-            selected_experts, expert_count, N, K, flag, device);
+            selected_experts, expert_count, N, K, flag, device, q8);
       });
   if (status != kUnsupportedFormat)
     return status;
   std::fprintf(stderr,
-               "[custom_kernels] hip_kquant_mul_mat_id_swiglu_q8_1: "
+               "[custom_kernels] hip_kquant_mul_mat_id_glu_q8_1: "
                "unsupported format pair %d/%d\n",
                gate_format_id, up_format_id);
   return -1;
 }
 
-extern "C" int hip_kquant_mul_mat_id_weighted_sum_q8_1(
+/// The Q8_1 output of a `_q8out` entry point: `rows` rows of N values (N a
+/// multiple of 32), or false.
+bool q8OutOf(void *q8Output, int activation, unsigned *counters, int64_t rows,
+             int64_t N, Q8Out &q8) {
+  if (!q8Output || !counters || N % kQ8BlockElements != 0 ||
+      (activation != 0 && activation != 2) ||
+      reinterpret_cast<uintptr_t>(q8Output) % alignof(Q8_1Block) != 0)
+    return false;
+  q8.blocks = static_cast<Q8_1Block *>(q8Output);
+  q8.counters = counters;
+  q8.activation = activation;
+  q8.sumMode = resolveQ8SumMode(kSumIntegerForOneRow, rows);
+  return true;
+}
+
+} // namespace
+
+extern "C" int hip_kquant_matmul_q8_1_q8out(
+    void *stream, const void *quantized_activation, const void *packed_weights,
+    float *output, int64_t M, int64_t N, int64_t K, int64_t batch_count,
+    int format_id, void *q8_output, int output_activation,
+    unsigned *block_counters) {
+  Q8Out q8;
+  if (!q8OutOf(q8_output, output_activation, block_counters,
+               M * batch_count, N, q8)) {
+    std::fprintf(stderr, "[custom_kernels] hip_kquant_matmul_q8_1_q8out: "
+                         "invalid Q8_1 output\n");
+    return -1;
+  }
+  // One row a batch runs MMVQ, which quantizes as it writes; more rows are
+  // quantized after.
+  if (M == 1)
+    return kquantMatmulQ8_1(stream, quantized_activation, packed_weights,
+                            output, M, N, K, batch_count, format_id, q8);
+  const int status =
+      kquantMatmulQ8_1(stream, quantized_activation, packed_weights, output,
+                       M, N, K, batch_count, format_id, Q8Out{});
+  return status != 0 ? status
+                     : hip_quantize_q8_1_prologue(stream, output, q8_output, M,
+                                                  N, batch_count, 1.0f,
+                                                  output_activation, nullptr,
+                                                  0);
+}
+
+extern "C" int hip_kquant_swiglu_q8_1_q8out(
+    void *stream, const void *quantized_activation, const void *gate_weights,
+    const void *up_weights, float *output, int64_t M, int64_t N, int64_t K,
+    int64_t batch_count, int gate_format_id, int up_format_id, int activation,
+    void *output_scratch, size_t output_scratch_size, void *q8_output,
+    unsigned *block_counters) {
+  Q8Out q8;
+  if (!q8OutOf(q8_output, 0, block_counters, M * batch_count, N, q8)) {
+    std::fprintf(stderr, "[custom_kernels] hip_kquant_swiglu_q8_1_q8out: "
+                         "invalid Q8_1 output\n");
+    return -1;
+  }
+  if (M == 1)
+    return kquantSwigluQ8_1(stream, quantized_activation, gate_weights,
+                            up_weights, output, M, N, K, batch_count,
+                            gate_format_id, up_format_id, activation,
+                            output_scratch, output_scratch_size, q8);
+  const int status = kquantSwigluQ8_1(
+      stream, quantized_activation, gate_weights, up_weights, output, M, N, K,
+      batch_count, gate_format_id, up_format_id, activation, output_scratch,
+      output_scratch_size, Q8Out{});
+  return status != 0 ? status
+                     : hip_quantize_q8_1(stream, output, q8_output, M, N,
+                                         batch_count);
+}
+
+extern "C" int hip_kquant_mul_mat_id_q8_1_q8out(
+    void *stream, const void *quantized_activations, const void *packed_weights,
+    const int32_t *expert_ids, const float *bias, float *output,
+    int64_t token_count, int64_t activation_routes, int64_t selected_experts,
+    int64_t expert_count, int64_t N, int64_t K, int format_id,
+    void *device_error_flag, void *q8_output, int output_activation,
+    unsigned *block_counters) {
+  Q8Out q8;
+  if (!q8OutOf(q8_output, output_activation, block_counters,
+               token_count * selected_experts, N, q8)) {
+    std::fprintf(stderr, "[custom_kernels] hip_kquant_mul_mat_id_q8_1_q8out: "
+                         "invalid Q8_1 output\n");
+    return -1;
+  }
+  return kquantMulMatIdQ8_1(stream, quantized_activations, packed_weights,
+                            expert_ids, bias, output, token_count,
+                            activation_routes, selected_experts, expert_count,
+                            N, K, format_id, device_error_flag, q8);
+}
+
+extern "C" int hip_kquant_mul_mat_id_glu_q8_1(
+    void *stream, const void *quantized_activations, const void *gate_weights,
+    const void *up_weights, const int32_t *expert_ids, float *output,
+    int64_t token_count, int64_t activation_routes, int64_t selected_experts,
+    int64_t expert_count, int64_t N, int64_t K, int gate_format_id,
+    int up_format_id, const float *gate_bias, const float *up_bias,
+    float alpha, float beta, float limit, int gelu, int64_t expert_rows,
+    int64_t gate_row_offset, int64_t up_row_offset, void *device_error_flag,
+    void *q8_output, unsigned *block_counters) {
+  Q8Out q8;
+  if (q8_output && !q8OutOf(q8_output, 0, block_counters,
+                            token_count * selected_experts, N, q8)) {
+    std::fprintf(stderr, "[custom_kernels] hip_kquant_mul_mat_id_glu_q8_1: "
+                         "invalid Q8_1 output\n");
+    return -1;
+  }
+  return kquantMulMatIdSwigluQ8_1(
+      stream, quantized_activations, gate_weights, up_weights, expert_ids,
+      output, token_count, activation_routes, selected_experts, expert_count,
+      N, K, gate_format_id, up_format_id, gate_bias, up_bias, alpha, beta,
+      limit, device_error_flag, q8, gelu, expert_rows, gate_row_offset,
+      up_row_offset);
+}
+
+namespace {
+
+int kquantMulMatIdWeightedSumQ8_1(
     void *stream, const void *quantized_activations, const void *packed_weights,
     const int32_t *expert_ids, const float *route_weights, const float *bias,
     float *output, int64_t token_count, int64_t selected_experts,
     int64_t expert_count, int64_t N, int64_t K, int formatId,
-    void *device_error_flag) {
+    void *device_error_flag, const RoutedAddend &addend) {
   if (!quantized_activations || !packed_weights || !expert_ids ||
       !route_weights || !output || !device_error_flag ||
+      (addend.gate && !addend.values && !addend.sharedWeights) ||
       !validRoutedShape(token_count, selected_experts, selected_experts,
                         expert_count, N, K, formatBlockElements(formatId)) ||
       !alignedRoutedTensors(quantized_activations, expert_ids, output,
@@ -2675,8 +3579,8 @@ extern "C" int hip_kquant_mul_mat_id_weighted_sum_q8_1(
       return launchMulMatIdWeightedSumQ8<typename Format::Block, Format::Dot,
                                          TileN>(
           stream, quantized_activations, packed_weights, expert_ids,
-          route_weights, bias, output, token_count, selected_experts,
-          expert_count, N, K, flag, device);
+          route_weights, bias, addend, output, token_count,
+          selected_experts, expert_count, N, K, flag, device);
     });
   };
   const int status = useWideExpertOutputTile(token_count, N, device)
@@ -2691,14 +3595,51 @@ extern "C" int hip_kquant_mul_mat_id_weighted_sum_q8_1(
   return -1;
 }
 
+} // namespace
+
+extern "C" int hip_kquant_mul_mat_id_weighted_sum_q8_1(
+    void *stream, const void *quantized_activations, const void *packed_weights,
+    const int32_t *expert_ids, const float *route_weights, const float *bias,
+    float *output, int64_t token_count, int64_t selected_experts,
+    int64_t expert_count, int64_t N, int64_t K, int formatId,
+    void *device_error_flag, const float *addend, const float *addend_gate,
+    const void *shared_activation, const void *shared_weights,
+    int64_t shared_K, int shared_format_id, const float *expert_scale) {
+  if (shared_activation &&
+      (addend || !shared_weights || shared_K <= 0 ||
+       shared_K % kQ8BlockElements != 0 ||
+       shared_format_id != HIP_KQUANT_FORMAT_Q8_0 ||
+       !alignedForFormat(shared_weights, shared_format_id) ||
+       reinterpret_cast<uintptr_t>(shared_activation) % alignof(Q8_1Block) !=
+           0)) {
+    std::fprintf(stderr, "[custom_kernels] "
+                         "hip_kquant_mul_mat_id_weighted_sum_q8_1: "
+                         "invalid shared expert\n");
+    return -1;
+  }
+  RoutedAddend routed{addend, addend_gate};
+  if (shared_activation) {
+    routed.sharedActivation = static_cast<const Q8_1Block *>(shared_activation);
+    routed.sharedWeights =
+        static_cast<const kquant_view::Q8ZeroBlock *>(shared_weights);
+    routed.sharedK = shared_K;
+  }
+  routed.expertScale = expert_scale;
+  return kquantMulMatIdWeightedSumQ8_1(
+      stream, quantized_activations, packed_weights, expert_ids, route_weights,
+      bias, output, token_count, selected_experts, expert_count, N, K,
+      formatId, device_error_flag, routed);
+}
+
 extern "C" int hip_kquant_moe_weighted_sum_f32(
     void *stream, const float *projected, const int32_t *expert_ids,
     const float *route_weights, const float *bias, float *output,
     int64_t tokens, int64_t selected_experts, int64_t N, int64_t expert_count,
-    void *device_error_flag) {
+    void *device_error_flag, const float *addend, const float *addend_gate,
+    const float *expert_scale) {
   if (!stream || !projected || !expert_ids || !route_weights || !output ||
       !device_error_flag || tokens <= 0 || selected_experts <= 0 || N <= 0 ||
-      !positiveProductFits(tokens, N))
+      !positiveProductFits(tokens, N) || (addend_gate && !addend))
     return -1;
   constexpr int threads = 256;
   (void)hipGetLastError();
@@ -2706,8 +3647,13 @@ extern "C" int hip_kquant_moe_weighted_sum_f32(
       moeWeightedSumKernel,
       dim3(static_cast<unsigned>((tokens * N + threads - 1) / threads)),
       dim3(threads), 0, static_cast<hipStream_t>(stream), projected,
-      expert_ids, route_weights, bias, output, tokens, selected_experts, N,
-      expert_count, static_cast<int *>(device_error_flag));
+      expert_ids, route_weights, bias, [&] {
+        RoutedAddend routed{addend, addend_gate};
+        routed.expertScale = expert_scale;
+        return routed;
+      }(),
+      output, tokens, selected_experts, N, expert_count,
+      static_cast<int *>(device_error_flag));
   return static_cast<int>(hipGetLastError());
 }
 
@@ -2732,6 +3678,32 @@ extern "C" int hip_kquant_moe_glu_f32(void *stream, const float *gate,
       dim3(threads), 0, static_cast<hipStream_t>(stream), gate, up, output,
       expert_ids, RoutedGlu{gate_bias, up_bias, alpha, beta, limit}, rows, N,
       expert_count, static_cast<int *>(device_error_flag));
+  return static_cast<int>(hipGetLastError());
+}
+
+extern "C" int hip_kquant_moe_glu_fused_f32(
+    void *stream, const float *product, float *output,
+    const int32_t *expert_ids, int64_t rows, int64_t N, int64_t expert_count,
+    int64_t row_width, int64_t gate_offset, int64_t up_offset, int gelu,
+    float alpha, float beta, float limit, void *device_error_flag) {
+  if (!stream || !product || !output || !expert_ids || !device_error_flag ||
+      rows <= 0 || N <= 0 || expert_count <= 0 || gate_offset < 0 ||
+      up_offset < 0 || gate_offset + N > row_width ||
+      up_offset + N > row_width || !positiveProductFits(rows, row_width))
+    return -1;
+  RoutedGlu glu{nullptr, nullptr, alpha, beta, limit};
+  glu.gelu = gelu;
+  glu.expertRows = row_width;
+  glu.gateOffset = gate_offset;
+  glu.upOffset = up_offset;
+  constexpr int threads = 256;
+  (void)hipGetLastError();
+  hipLaunchKernelGGL(
+      moeGluKernel,
+      dim3(static_cast<unsigned>((rows * N + threads - 1) / threads)),
+      dim3(threads), 0, static_cast<hipStream_t>(stream), product, product,
+      output, expert_ids, glu, rows, N, expert_count,
+      static_cast<int *>(device_error_flag));
   return static_cast<int>(hipGetLastError());
 }
 

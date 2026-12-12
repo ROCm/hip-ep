@@ -432,6 +432,36 @@ bool copyAndRun(const std::vector<Block> &packed,
       }
     }
   }
+  // One row by the weight's row ranges as parts of one launch: the parts
+  // together give the single product's outputs.
+  if (!expectedQ8.empty() && M == 1 && batchCount == 1 && rows >= 3) {
+    // Q4_K and Q6_K blocks hold 256 values.
+    const int64_t blocksPerRow = columns / 256;
+    const int64_t first = rows / 3, second = rows / 3, third =
+                                                         rows - 2 * (rows / 3);
+    const Block *base = static_cast<const Block *>(weightsDevice.get());
+    const void *weights[3] = {base, base + first * blocksPerRow,
+                              base + (first + second) * blocksPerRow};
+    DeviceBuffer partsDevice(static_cast<size_t>(rows) * sizeof(float));
+    float *partsBase = static_cast<float *>(partsDevice.get());
+    float *outputs[3] = {partsBase, partsBase + first,
+                         partsBase + first + second};
+    const int64_t Ns[3] = {first, second, third};
+    std::vector<float> parted(static_cast<size_t>(rows));
+    if (!partsDevice.get() ||
+        hip_kquant_matmul_q8_1_parts(nullptr, scratchDevice.get(), weights,
+                                     outputs, Ns, 3, columns, formatId) != 0 ||
+        !checkHip(hipMemcpy(parted.data(), partsDevice.get(),
+                            parted.size() * sizeof(float),
+                            hipMemcpyDeviceToHost),
+                  "parts D2H") ||
+        !std::equal(parted.begin(), parted.end(), actual.begin(),
+                    closeEnough)) {
+      std::fprintf(stderr, "ggml_k_quant_matvec_test: %s parts differ\n",
+                   name);
+      return false;
+    }
+  }
   std::printf("%s batch=%lld M=%lld N=%lld K=%lld passed (max_abs_diff=%g)\n",
               name, static_cast<long long>(batchCount),
               static_cast<long long>(M), static_cast<long long>(rows),
@@ -767,6 +797,13 @@ int main() {
                                  /*batchCount=*/3, "Q4_K Q8_1 MMVQ", true);
   const bool q6Gemv = runQ6KCase(/*N=*/53, /*K=*/1280, /*M=*/1,
                                  /*batchCount=*/2, "Q6_K Q8_1 MMVQ", true);
+  // One row, also run as three parts of one launch.
+  const bool q4Parts = runQ4KCase(/*N=*/77, /*K=*/1024, /*M=*/1,
+                                  /*batchCount=*/1, "Q4_K Q8_1 MMVQ parts",
+                                  true);
+  const bool q6Parts = runQ6KCase(/*N=*/53, /*K=*/1280, /*M=*/1,
+                                  /*batchCount=*/1, "Q6_K Q8_1 MMVQ parts",
+                                  true);
   constexpr std::array<int64_t, 9> rowsToTest = {2, 3, 4, 5, 8, 9, 16, 17, 40};
   bool automatic = true;
   for (int64_t M : rowsToTest) {
@@ -783,5 +820,8 @@ int main() {
   const bool q6Mmq = runMmqCase<Q6KBlock>(
       HIP_KQUANT_FORMAT_Q6_K, /*N=*/128, /*K=*/14336, /*M=*/40,
       /*batchCount=*/1, /*quantizeFromF32=*/true, "Q6_K MMQ prefill");
-  return q4Gemv && q6Gemv && automatic && q4Mmq && q6Mmq ? 0 : 1;
+  return q4Gemv && q6Gemv && q4Parts && q6Parts && automatic && q4Mmq &&
+                 q6Mmq
+             ? 0
+             : 1;
 }

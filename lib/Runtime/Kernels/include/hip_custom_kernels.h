@@ -4945,6 +4945,20 @@ HIP_KERNEL_API int hip_quantize_q8_1(void *stream, const float *activation,
                                      void *quantized_activation, int64_t M,
                                      int64_t K, int64_t batch_count);
 
+/* hip_quantize_q8_1 of the value act(activation * input_scale)
+ * (input_activation a hip_kquant_quantize_input_t: SiLU x / (1 + exp(-x)), or
+ * max(x, 0) squared) times gate_act(gate[i]) when `gate` is not null
+ * (gate_activation a hip_kquant_quantize_gate_t: the sigmoid
+ * 1 / (1 + exp(-g))), each step an F32 operation. */
+HIP_KERNEL_API int hip_quantize_q8_1_prologue(
+    void *stream, const float *activation, void *quantized_activation,
+    int64_t M, int64_t K, int64_t batch_count, float input_scale,
+    int input_activation, const float *gate, int gate_activation);
+
+/* residual = lhs + rhs, then RMSNorm(residual) * scale into Q8_1, and into
+ * `normalized` as F32 when it is not null. With `rhs_scale` the addend is
+ * RMSNorm(rhs) * rhs_scale (epsilon `rhs_epsilon`) instead: a sandwich
+ * norm's post-norm of the block's output, added to the residual stream. */
 /* Each of `rows` rows [K] divided by its divisor
  * exp(exp_scale * clamp(ceil(log_scale * log(amax_scale * max|row|)),
  * exponent_min, exponent_max)), quantized into Q8_1 as hip_quantize_q8_1
@@ -4956,13 +4970,36 @@ HIP_KERNEL_API int hip_quantize_q8_1_row_scaled(
     float exponent_min, float exponent_max, float exp_scale,
     const float *multipliers);
 
-/* residual = lhs + rhs, then RMSNorm(residual) * scale into Q8_1. */
 HIP_KERNEL_API int hip_skip_rms_norm_q8_1(void *stream, const float *lhs,
                                           const float *rhs, const float *scale,
                                           float *residual,
                                           void *quantized_activation,
                                           int64_t row_count, int64_t K,
-                                          float epsilon);
+                                          float epsilon, float *normalized,
+                                          const float *rhs_scale,
+                                          float rhs_epsilon);
+
+/* hip_kquant_matmul_q8_1 of one activation row by up to four weights of one
+ * format and K (`parts` of them, part p's `Ns[p]` rows from
+ * packed_weights[p] into outputs[p]) in one launch: a layer's projections of
+ * the same input (Q, K and V; a Mamba-2 in_proj's parts). One row only. */
+HIP_KERNEL_API int hip_kquant_matmul_q8_1_parts(
+    void *stream, const void *quantized_activation,
+    const void *const *packed_weights, float *const *outputs,
+    const int64_t *Ns, int parts, int64_t K, int format_id);
+
+/* Each `group_width` values of `rows` rows [K] (input * gate / (1 +
+ * exp(-gate)) when `gate` is not null) RMS-normalized (epsilon) and
+ * multiplied by `gamma` (its value at each row offset modulo
+ * `gamma_period`: group_width, or K for a weight a group), quantized into
+ * Q8_1 as hip_quantize_q8_1 quantizes `rows` rows. group_width is a multiple
+ * of 32 dividing K. */
+HIP_KERNEL_API int hip_rms_norm_q8_1(void *stream, const float *input,
+                                     const float *gate, const float *gamma,
+                                     int64_t gamma_period,
+                                     void *quantized_activation, int64_t rows,
+                                     int64_t K, int64_t group_width,
+                                     float epsilon);
 
 /* GGML's GET_ROWS of a packed table: rows `indices` (index_count of them,
  * each below row_count) of `table`, width values each in format_id's blocks,
@@ -5020,27 +5057,77 @@ HIP_KERNEL_API int hip_kquant_mul_mat_id_q8_1(
     int64_t expert_count, int64_t N, int64_t K, int format_id,
     void *device_error_flag);
 
-/* The GLU of each route's gate and up projections, each with its expert's
- * bias row [E, N] when not null: SiLU(gate) * up, or with a positive `limit`
- * GGML's SWIGLU_OAI as hip_swiglu_clamped computes it (alpha, beta, limit).
- * Output [T, S, N]. */
-HIP_KERNEL_API int hip_kquant_mul_mat_id_swiglu_q8_1(
-    void *stream, const void *quantized_activations, const void *gate_weights,
-    const void *up_weights, const int32_t *expert_ids, float *output,
-    int64_t token_count, int64_t activation_routes, int64_t selected_experts,
-    int64_t expert_count, int64_t N, int64_t K, int gate_format_id,
-    int up_format_id, const float *gate_bias, const float *up_bias,
-    float alpha, float beta, float limit, void *device_error_flag);
 
 /* Each token's S routes (activations [T, S, K]) by their experts, plus the
- * expert's `bias` row [E, N] when not null, each times route_weights [T, S],
- * added in route order: output [T, N]. */
+ * expert's `bias` row [E, N] when not null, each times route_weights [T, S]
+ * (and its expert's `expert_scale` [E] when that is not null), added in
+ * route order: output [T, N]. Then `addend` [T, N] when not null, times
+ * sigmoid(addend_gate [T]) when that is not null (a shared expert and its
+ * gate), is added; or, with `shared_activation` (`addend` null), the addend
+ * a shared expert's down projection makes here: Q8_1 `shared_activation`
+ * [T, shared_K] by `shared_weights` [N, shared_K] in `shared_format_id`
+ * (Q8_0), times sigmoid(addend_gate) alike. */
 HIP_KERNEL_API int hip_kquant_mul_mat_id_weighted_sum_q8_1(
     void *stream, const void *quantized_activations, const void *packed_weights,
     const int32_t *expert_ids, const float *route_weights, const float *bias,
     float *output, int64_t token_count, int64_t selected_experts,
     int64_t expert_count, int64_t N, int64_t K, int format_id,
-    void *device_error_flag);
+    void *device_error_flag, const float *addend, const float *addend_gate,
+    const void *shared_activation, const void *shared_weights, int64_t shared_K,
+    int shared_format_id, const float *expert_scale);
+
+/* The GLU of each route's gate and up projections, each with its expert's
+ * bias row [E, N] when not null: SiLU(gate) * up, or with a positive `limit`
+ * GGML's SWIGLU_OAI as hip_swiglu_clamped computes it (alpha, beta, limit),
+ * or GEGLU (GELU's tanh form) when `gelu`. Output [T, S, N]. A fused gate-up
+ * weight when `expert_rows` is not 0: each expert's matrix of expert_rows
+ * rows, the gate's N from row `gate_row_offset`, the up's from
+ * `up_row_offset` (no biases then). `q8_output` (nullable) as the _q8out
+ * entries'. */
+HIP_KERNEL_API int hip_kquant_mul_mat_id_glu_q8_1(
+    void *stream, const void *quantized_activations, const void *gate_weights,
+    const void *up_weights, const int32_t *expert_ids, float *output,
+    int64_t token_count, int64_t activation_routes, int64_t selected_experts,
+    int64_t expert_count, int64_t N, int64_t K, int gate_format_id,
+    int up_format_id, const float *gate_bias, const float *up_bias, float alpha,
+    float beta, float limit, int gelu, int64_t expert_rows,
+    int64_t gate_row_offset, int64_t up_row_offset, void *device_error_flag,
+    void *q8_output, unsigned *block_counters);
+
+/* The routed GLU of a fused gate-up product [rows, row_width]: columns
+ * gate_offset and up_offset on, N each, into `output` [rows, N]. */
+HIP_KERNEL_API int hip_kquant_moe_glu_fused_f32(
+    void *stream, const float *product, float *output,
+    const int32_t *expert_ids, int64_t rows, int64_t N, int64_t expert_count,
+    int64_t row_width, int64_t gate_offset, int64_t up_offset, int gelu,
+    float alpha, float beta, float limit, void *device_error_flag);
+
+/* The products above, with their values quantized as they are written:
+ * `q8_output` receives the output's rows (N a multiple of 32) in Q8_1, as
+ * hip_quantize_q8_1_prologue would make them from `output` with
+ * `output_activation` (0 none, 2 max(v, 0) squared; the GLUs' none), which
+ * is still written. `block_counters` holds one zero counter a Q8_1 block of
+ * the output, left zero: the decode kernels count each block's values in it
+ * and the lane group that completes a block writes it; other paths quantize
+ * the output after. */
+HIP_KERNEL_API int hip_kquant_matmul_q8_1_q8out(
+    void *stream, const void *quantized_activation, const void *packed_weights,
+    float *output, int64_t M, int64_t N, int64_t K, int64_t batch_count,
+    int format_id, void *q8_output, int output_activation,
+    unsigned *block_counters);
+HIP_KERNEL_API int hip_kquant_swiglu_q8_1_q8out(
+    void *stream, const void *quantized_activation, const void *gate_weights,
+    const void *up_weights, float *output, int64_t M, int64_t N, int64_t K,
+    int64_t batch_count, int gate_format_id, int up_format_id, int activation,
+    void *output_scratch, size_t output_scratch_size, void *q8_output,
+    unsigned *block_counters);
+HIP_KERNEL_API int hip_kquant_mul_mat_id_q8_1_q8out(
+    void *stream, const void *quantized_activations, const void *packed_weights,
+    const int32_t *expert_ids, const float *bias, float *output,
+    int64_t token_count, int64_t activation_routes, int64_t selected_experts,
+    int64_t expert_count, int64_t N, int64_t K, int format_id,
+    void *device_error_flag, void *q8_output, int output_activation,
+    unsigned *block_counters);
 
 /* A mixture of experts' products by MMQ (gfx1151, many tokens): the routed
  * rows sorted by expert into `workspace` (hip_kquant_mmq_moe_workspace_bytes
@@ -5067,17 +5154,18 @@ HIP_KERNEL_API int hip_kquant_mmq_moe_matmul(
     int64_t selected_experts, int64_t expert_count, int64_t N, int64_t K,
     int format_id);
 
-
 /* projected [T, S, N], plus each route's expert's `bias` row [E, N] when not
- * null, times route_weights [T, S], added in route order. */
+ * null, times route_weights [T, S], added in route order; then `addend` and
+ * `addend_gate` as hip_kquant_mul_mat_id_weighted_sum_q8_1 adds them. */
 HIP_KERNEL_API int hip_kquant_moe_weighted_sum_f32(
     void *stream, const float *projected, const int32_t *expert_ids,
     const float *route_weights, const float *bias, float *output,
     int64_t tokens, int64_t selected_experts, int64_t N, int64_t expert_count,
-    void *device_error_flag);
+    void *device_error_flag, const float *addend, const float *addend_gate,
+    const float *expert_scale);
 
 /* The routed GLU of `gate` and `up` rows [rows, N] (`output` may be `up`),
- * as hip_kquant_mul_mat_id_swiglu_q8_1 ends: each with its row's expert's
+ * as hip_kquant_mul_mat_id_glu_q8_1 ends: each with its row's expert's
  * bias when not null. */
 HIP_KERNEL_API int hip_kquant_moe_glu_f32(
     void *stream, const float *gate, const float *up, float *output,

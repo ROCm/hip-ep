@@ -129,10 +129,45 @@ struct QuantizeQ8_1OpLowering : public ConvertOpToLLVMPattern<QuantizeQ8_1Op> {
     auto [rows, batch] =
         getRowsAndBatch(cast<MemRefType>(op.getActivation().getType()),
                         adaptor.getActivation(), rewriter, loc);
-    return callWrapper(op, kWrapQuantizeQ8_1, adaptor.getCtx(),
-                       {adaptor.getActivation(), adaptor.getOutput()},
-                       {rows, createI64(rewriter, loc, op.getK()), batch},
-                       rewriter);
+    return callWrapper(
+        op, kWrapQuantizeQ8_1, adaptor.getCtx(),
+        {adaptor.getActivation(), adaptor.getOutput()},
+        {rows, createI64(rewriter, loc, op.getK()), batch,
+         f32Constant(op.getInputScaleAttr(), rewriter, loc),
+         createI64(rewriter, loc,
+                   *kquant::getQuantizeActivationId(op.getInputActivation())),
+         optionalPointer(op.getGate(), adaptor.getGate(), rewriter, loc),
+         createI64(rewriter, loc,
+                   *kquant::getQuantizeGateId(op.getGateActivation()))},
+        rewriter);
+  }
+};
+
+/// The output's rows and batch, K, the group width, gamma's and the input's
+/// values (the wrapper checks them against each other), epsilon and the
+/// optional gate.
+struct RmsNormQ8_1OpLowering : public ConvertOpToLLVMPattern<RmsNormQ8_1Op> {
+  using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
+
+  LogicalResult
+  matchAndRewrite(RmsNormQ8_1Op op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Location loc = op.getLoc();
+    auto [rows, batch] =
+        getRowsAndBatch(cast<MemRefType>(op.getOutput().getType()),
+                        adaptor.getOutput(), rewriter, loc);
+    return callWrapper(
+        op, kWrapRmsNormQ8_1, adaptor.getCtx(),
+        {adaptor.getInput(), adaptor.getGamma(), adaptor.getOutput()},
+        {rows, batch, createI64(rewriter, loc, op.getK()),
+         createI64(rewriter, loc, op.getGroupWidth()),
+         createI64(rewriter, loc,
+                   cast<MemRefType>(op.getGamma().getType()).getNumElements()),
+         computeNumElements(cast<MemRefType>(op.getInput().getType()),
+                            adaptor.getInput(), rewriter, loc),
+         f32Constant(op.getEpsilonAttr(), rewriter, loc),
+         optionalPointer(op.getGate(), adaptor.getGate(), rewriter, loc)},
+        rewriter);
   }
 };
 
@@ -191,6 +226,13 @@ struct SkipRmsNormQ8_1OpLowering
     scalars.push_back(createI64(rewriter, loc, op.getK()));
     scalars.push_back(LLVM::ConstantOp::create(
         rewriter, loc, rewriter.getF32Type(), op.getEpsilonAttr()));
+    const bool normalized = op.getOutputs().size() == 3;
+    scalars.push_back(optionalPointer(
+        normalized ? op.getOutputs()[2] : Value(),
+        normalized ? adaptor.getOutputs()[2] : Value(), rewriter, loc));
+    scalars.push_back(optionalPointer(op.getSkipGamma(), adaptor.getSkipGamma(),
+                                      rewriter, loc));
+    scalars.push_back(f32Constant(op.getSkipEpsilonAttr(), rewriter, loc));
     return callWrapper(op, kWrapSkipRmsNormQ8_1, adaptor.getCtx(),
                        {adaptor.getInput(), adaptor.getSkip(),
                         adaptor.getGamma(), adaptor.getOutputs()[0],
@@ -219,6 +261,19 @@ struct KQuantMatmulOpLowering : public ConvertOpToLLVMPattern<KQuantMatmulOp> {
   }
 };
 
+/// A product's trailing wrapper arguments for its optional Q8_1 copy of the
+/// output: its pointer (null without one) and its activation's id.
+static void appendQuantizedOutput(SmallVectorImpl<Value> &scalars, Value value,
+                                  Value descriptor, StringRef activation,
+                                  int64_t quantizedRows,
+                                  ConversionPatternRewriter &rewriter,
+                                  Location loc) {
+  scalars.push_back(optionalPointer(value, descriptor, rewriter, loc));
+  scalars.push_back(
+      createI64(rewriter, loc, *kquant::getQuantizeActivationId(activation)));
+  scalars.push_back(createI64(rewriter, loc, quantizedRows));
+}
+
 struct KQuantMatmulQ8_1OpLowering
     : public ConvertOpToLLVMPattern<KQuantMatmulQ8_1Op> {
   using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
@@ -236,10 +291,61 @@ struct KQuantMatmulQ8_1OpLowering
          packedWeightPointer(adaptor.getPackedWeights(), op.getFormat(),
                              op.getK(), op.getRowOffset(), rewriter, loc),
          adaptor.getOutput()},
-        {rows, createI64(rewriter, loc, op.getN()),
-         createI64(rewriter, loc, op.getK()), batch,
-         createFormatId(rewriter, loc, op.getFormat())},
+        [&] {
+          SmallVector<Value> scalars{
+              rows, createI64(rewriter, loc, op.getN()),
+              createI64(rewriter, loc, op.getK()), batch,
+              createFormatId(rewriter, loc, op.getFormat())};
+          appendQuantizedOutput(
+              scalars, op.getQuantizedOutput(), adaptor.getQuantizedOutput(),
+              op.getOutputActivation(), op.getQuantizedRows(), rewriter, loc);
+          // A prompt's rows from the F32 values, when there are.
+          scalars.push_back(optionalPointer(op.getActivationValues(),
+                                            adaptor.getActivationValues(),
+                                            rewriter, loc));
+          scalars.push_back(createI64(
+              rewriter, loc,
+              op.getActivationValues() ? kquant::kQuantizedOutputRows : 0));
+          return scalars;
+        }(),
         rewriter);
+  }
+};
+
+/// HIP_KQUANT_MAX_PARTS parts' weights (their rows from the offset) and
+/// outputs, null past the op's, then the rows, K, the batch, the format, the
+/// parts and their Ns.
+struct KQuantMatmulQ8_1PartsOpLowering
+    : public ConvertOpToLLVMPattern<KQuantMatmulQ8_1PartsOp> {
+  using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
+
+  LogicalResult
+  matchAndRewrite(KQuantMatmulQ8_1PartsOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Location loc = op.getLoc();
+    auto [rows, batch] =
+        getRowsAndBatch(cast<MemRefType>(op.getQuantizedActivation().getType()),
+                        adaptor.getQuantizedActivation(), rewriter, loc);
+    const size_t parts = op.getOutputs().size();
+    Value null = LLVM::ZeroOp::create(
+        rewriter, loc, LLVM::LLVMPointerType::get(rewriter.getContext()));
+    SmallVector<Value> pointers{adaptor.getQuantizedActivation()};
+    for (size_t p : llvm::seq<size_t>(HIP_KQUANT_MAX_PARTS))
+      pointers.push_back(
+          p < parts ? packedWeightPointer(adaptor.getPackedWeights()[p],
+                                          op.getFormat(), op.getK(),
+                                          op.getRowOffsets()[p], rewriter, loc)
+                    : null);
+    for (size_t p : llvm::seq<size_t>(HIP_KQUANT_MAX_PARTS))
+      pointers.push_back(p < parts ? adaptor.getOutputs()[p] : null);
+    SmallVector<Value> scalars{rows, createI64(rewriter, loc, op.getK()), batch,
+                               createFormatId(rewriter, loc, op.getFormat()),
+                               createI64(rewriter, loc, parts)};
+    for (size_t p : llvm::seq<size_t>(HIP_KQUANT_MAX_PARTS))
+      scalars.push_back(
+          createI64(rewriter, loc, p < parts ? op.getNs()[p] : 0));
+    return callWrapper(op, kWrapKQuantMatmulQ8_1Parts, adaptor.getCtx(),
+                       pointers, scalars, rewriter);
   }
 };
 
@@ -271,6 +377,9 @@ struct KQuantSwigluQ8_1OpLowering
     scalars.push_back(createFormatId(rewriter, loc, op.getUpFormat()));
     scalars.push_back(createI64(
         rewriter, loc, *kquant::getGluActivationId(op.getActivation())));
+    appendQuantizedOutput(scalars, op.getQuantizedOutput(),
+                          adaptor.getQuantizedOutput(), "none",
+                          op.getQuantizedRows(), rewriter, loc);
     return callWrapper(
         op, kWrapKQuantSwigluQ8_1, adaptor.getCtx(),
         {adaptor.getQuantizedActivation(),
@@ -316,6 +425,9 @@ struct KQuantMulMatIdQ8_1OpLowering
          createI64(rewriter, loc, op.getK()),
          createFormatId(rewriter, loc, op.getFormat()),
          optionalPointer(op.getBias(), adaptor.getBias(), rewriter, loc)});
+    appendQuantizedOutput(
+        scalars, op.getQuantizedOutput(), adaptor.getQuantizedOutput(),
+        op.getOutputActivation(), op.getQuantizedRows(), rewriter, loc);
     return callWrapper(op, kWrapKQuantMulMatIdQ8_1, adaptor.getCtx(),
                        {adaptor.getQuantizedActivation(),
                         adaptor.getPackedWeights(), adaptor.getExpertIds(),
@@ -347,6 +459,14 @@ struct KQuantMulMatIdSwigluQ8_1OpLowering
          f32Constant(op.getActivationAlphaAttr(), rewriter, loc),
          f32Constant(op.getActivationBetaAttr(), rewriter, loc),
          f32Constant(op.getSwigluLimitAttr(), rewriter, loc)});
+    appendQuantizedOutput(scalars, op.getQuantizedOutput(),
+                          adaptor.getQuantizedOutput(), "none",
+                          op.getQuantizedRows(), rewriter, loc);
+    scalars.append(
+        {createI64(rewriter, loc, op.getActivation() == "gelu_tanh" ? 1 : 0),
+         createI64(rewriter, loc, op.getExpertRows()),
+         createI64(rewriter, loc, op.getGateRowOffset()),
+         createI64(rewriter, loc, op.getUpRowOffset())});
     return callWrapper(op, kWrapKQuantMulMatIdSwigluQ8_1, adaptor.getCtx(),
                        {adaptor.getQuantizedActivation(),
                         adaptor.getGateWeights(), adaptor.getUpWeights(),
@@ -379,7 +499,20 @@ struct KQuantMulMatIdWeightedSumQ8_1OpLowering
          createI64(rewriter, loc, op.getN()),
          createI64(rewriter, loc, op.getK()),
          createFormatId(rewriter, loc, op.getFormat()),
-         optionalPointer(op.getBias(), adaptor.getBias(), rewriter, loc)},
+         optionalPointer(op.getBias(), adaptor.getBias(), rewriter, loc),
+         optionalPointer(op.getAddend(), adaptor.getAddend(), rewriter, loc),
+         optionalPointer(op.getAddendGate(), adaptor.getAddendGate(), rewriter,
+                         loc),
+         optionalPointer(op.getSharedActivation(),
+                         adaptor.getSharedActivation(), rewriter, loc),
+         optionalPointer(op.getSharedWeights(), adaptor.getSharedWeights(),
+                         rewriter, loc),
+         createI64(rewriter, loc, op.getSharedK()),
+         op.getSharedActivation()
+             ? createFormatId(rewriter, loc, op.getSharedFormat())
+             : createI64(rewriter, loc, -1),
+         optionalPointer(op.getExpertScale(), adaptor.getExpertScale(),
+                         rewriter, loc)},
         rewriter);
   }
 };
@@ -629,7 +762,7 @@ struct TokenMajorGqaOpLowering
 
 void populateKQuantLoweringPatterns(const LLVMTypeConverter &converter,
                                     RewritePatternSet &patterns) {
-  patterns.add<QuantizeQ8_1OpLowering, SkipRmsNormQ8_1OpLowering, KQuantMatmulOpLowering, KQuantMatmulQ8_1OpLowering, KQuantSwigluQ8_1OpLowering, KQuantMulMatIdQ8_1OpLowering, KQuantMulMatIdSwigluQ8_1OpLowering, KQuantMulMatIdWeightedSumQ8_1OpLowering, GatedDeltaNetGgmlOpLowering, GatedDeltaNetGgmlCacheOpLowering, StridedGatherOpLowering, KQuantGetRowsOpLowering, SsmScanOpLowering, GatedDeltaNetGgmlPackedOpLowering, QuantizeQ8_1RowScaledOpLowering, TokenMajorGqaOpLowering>(converter);
+  patterns.add<QuantizeQ8_1OpLowering, SkipRmsNormQ8_1OpLowering, KQuantMatmulOpLowering, KQuantMatmulQ8_1OpLowering, KQuantSwigluQ8_1OpLowering, KQuantMulMatIdQ8_1OpLowering, KQuantMulMatIdSwigluQ8_1OpLowering, KQuantMulMatIdWeightedSumQ8_1OpLowering, GatedDeltaNetGgmlOpLowering, GatedDeltaNetGgmlCacheOpLowering, StridedGatherOpLowering, KQuantGetRowsOpLowering, SsmScanOpLowering, GatedDeltaNetGgmlPackedOpLowering, QuantizeQ8_1RowScaledOpLowering, KQuantMatmulQ8_1PartsOpLowering, RmsNormQ8_1OpLowering, TokenMajorGqaOpLowering>(converter);
 }
 
 } // namespace hip

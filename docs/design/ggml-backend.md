@@ -270,16 +270,18 @@ and lowered to the runtime (`lib/Runtime/real/kquant.cpp`,
 | op | |
 |---|---|
 | `hip.kquant_matmul` | an F32 activation times packed weights read in place |
-| `hip.quantize_q8_1` | an activation in Q8_1 blocks, for several projections to share |
+| `hip.quantize_q8_1` | an activation in Q8_1 blocks, for several projections to share; with the elementwise work that made it done on the way (a scaled SiLU, a squared ReLU, a sigmoid gate; `QuantizePrologueFusion.cpp`) |
+| `hip.skip_rms_norm_q8_1` | `hip.skip_rms_norm` whose normalized value projections read, in Q8_1, and in F32 too for its other readers; its addend optionally RMS-normalized first (a sandwich norm's post-norm) |
 | `hip.quantize_q8_1_row_scaled` | each row divided by a power of two of its largest magnitude, in Q8_1 blocks, and the divisors (llama.cpp's rescaling before an expert's down projection) |
-| `hip.skip_rms_norm_q8_1` | `hip.skip_rms_norm` whose normalized value only projections read, in Q8_1 |
 | `hip.kquant_matmul_q8_1` | a projection of a Q8_1 activation (MMVQ, or llama.cpp's MMQ tiles), of rows from `row_offset` of its weight |
+| `hip.kquant_matmul_q8_1_parts` | two to four projections of one Q8_1 activation and format (a layer's Q, K and V; the parts of a fused projection), one launch for a decode step's row (`ProjectionMerging.cpp`) |
 | `hip.kquant_swiglu_q8_1` | the gate and up projections of a Q8_1 activation and their SwiGLU or GEGLU |
 | `hip.kquant_mul_mat_id_q8_1` | each route by its expert's matrix (MUL_MAT_ID; MMQ over expert-sorted rows for a prompt), with the expert's bias (ADD_ID) |
-| `hip.kquant_mul_mat_id_swiglu_q8_1` | the experts' gate and up projections, their biases and their SwiGLU or SWIGLU_OAI |
-| `hip.kquant_mul_mat_id_weighted_sum_q8_1` | the experts' down projections and biases summed by the routes' weights |
+| `hip.kquant_mul_mat_id_swiglu_q8_1` | the experts' gate and up projections, their biases and their SwiGLU, SWIGLU_OAI or GEGLU; the gate and up rows of one fused gate-up weight too |
+| `hip.kquant_mul_mat_id_weighted_sum_q8_1` | the experts' down projections and biases summed by the routes' weights, plus a shared expert's output - or its down projection (Q8_0), made here |
 | `hip.token_major_gqa` | grouped-query attention over a token-major F16 KV cache under an additive mask, with attention sinks (llama.cpp's tile kernel) |
 | `hip.ssm_scan` | a Mamba-2 layer's selective state-space scan (GGML's SSM_SCAN, one decay a head): the outputs, then each sequence's final state |
+| `hip.rms_norm_q8_1` | an RMS norm of a row's groups (a weight a group, or one for all), its input optionally a SwiGLU's (Mamba-2's gated norm), in Q8_1 |
 
 The packed-weight kernels read the K-quants Q4_K, Q5_K and Q6_K with products
 of their own and every other format through one decoder of 32 values
@@ -291,7 +293,16 @@ product; the fusions carry it from there. A projection read only in column
 ranges - a fused QKV or gate-up weight's parts, as views or a one-operand GLU's
 halves - becomes a projection of each range's rows of the weight
 (`row_offset`), read in place, so no part is copied out of the product and the
-gate-up halves fuse with their GLU (`KQuantSwiGluFusion.cpp`).
+gate-up halves fuse with their GLU (`KQuantSwiGluFusion.cpp`). A
+quantization of a product's whole output (a GLU's, or a projection's squared
+ReLU) is done by the product itself: its optional `quantized_output`, which
+the decode kernels write as they write the output - the lane group that
+completes a Q8_1 block quantizes it, counting the block's values in a
+per-session counter buffer - and other paths quantize after. A shared
+expert's down projection added to the routes' weighted sum is made by the
+weighted sum, and a per-expert output scale gathered by the routes' experts
+is applied by it too. The GLU of a fused gate-up weight's routed product's
+halves is one routed GLU of the weight's gate and up rows.
 | `hip.strided_gather` | a strided read of a buffer made dense, offset and strides at run time: a view no slice of its storage is |
 
 A view is a strided read of the nearest dense value of its chain, which GGML
