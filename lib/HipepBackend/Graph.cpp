@@ -26,7 +26,9 @@ const hipep_backend_tensor_desc &tensorAt(const hipep_backend_split_desc &desc,
 }
 
 std::string compatibilityError(const hipep_backend_split_desc &desc) {
-  if (desc.abi != HIPEP_BACKEND_ABI_VERSION)
+  // ABI 7 changed only what a run may be handed (a stream): a description
+  // of ABI 6 is one of 7.
+  if (desc.abi != HIPEP_BACKEND_ABI_VERSION && desc.abi != 6)
     return "a description of ABI " + std::to_string(desc.abi) + ", not " +
            std::to_string(HIPEP_BACKEND_ABI_VERSION);
   if (desc.tensor_size < sizeof(hipep_backend_tensor_desc))

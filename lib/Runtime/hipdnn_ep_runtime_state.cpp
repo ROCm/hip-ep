@@ -562,6 +562,10 @@ static int initialize_state_handles(RuntimeState **out_state) {
   state->gqa_autotune_policy = nullptr;
   state->provider_options = nullptr;
   state->device_error_flag = nullptr;
+  state->defer_completion = false;
+  state->pinned_error_flag = nullptr;
+  state->error_flag_copied = nullptr;
+  state->error_flag_pending = false;
   state->seqlens_k_cached_valid = false;
   state->seqlens_k_cached_val = 0;
   state->seqlens_k_cached_ptr = nullptr;
@@ -1225,6 +1229,12 @@ int hipdnn_ep_state_cleanup(RuntimeState *state) {
   if (state->device_error_flag) {
     HIP_CLEANUP(hipFree(state->device_error_flag));
   }
+  if (state->pinned_error_flag) {
+    HIP_CLEANUP(hipHostFree(state->pinned_error_flag));
+  }
+  if (state->error_flag_copied) {
+    HIP_CLEANUP(hipEventDestroy(state->error_flag_copied));
+  }
 
   // Free host-mapped scratch buffer (if allocated)
   if (state->host_scratch_base) {
@@ -1476,6 +1486,35 @@ extern "C"
   // Publish the session stream for ABI-fixed helpers (memrefCopy) that run
   // before/within main_graph and otherwise default to stream 0.
   hipdnn_ep_set_current_stream(static_cast<void *>(state->stream));
+}
+
+// Leaves the completion of each compute to the caller from now on (see
+// RuntimeState::defer_completion): hipdnn_ep_stream_sync returns without
+// waiting, and the error flag is checked a run late. For a caller that orders
+// its own work after the state's stream (hipdnn_ep_state_get_stream) by
+// events. 0, or -1 when the pinned flag or its event cannot be made.
+extern "C"
+#ifdef _WIN32
+    __declspec(dllexport)
+#endif
+        int hipdnn_ep_state_defer_completion(RuntimeState *state) {
+  if (!state)
+    return -1;
+  if (state->defer_completion)
+    return 0;
+  if (hipHostMalloc(reinterpret_cast<void **>(&state->pinned_error_flag),
+                    sizeof(int), hipHostMallocDefault) != hipSuccess) {
+    state->pinned_error_flag = nullptr;
+    return -1;
+  }
+  *state->pinned_error_flag = 0;
+  if (hipEventCreateWithFlags(&state->error_flag_copied,
+                              hipEventDisableTiming) != hipSuccess) {
+    state->error_flag_copied = nullptr;
+    return -1;
+  }
+  state->defer_completion = true;
+  return 0;
 }
 
 // Per-op profile flush hook. Moved out of hipdnn_ep_stream_sync (which is on
@@ -2471,6 +2510,30 @@ int hipdnn_ep_state_read_and_clear_error_flag(RuntimeState *state) {
     fprintf(stderr,
             "hipdnn_ep_state_read_and_clear_error_flag: invalid state\n");
     return -1;
+  }
+  if (state->defer_completion) {
+    // An earlier run's flag, once its copy has landed; then this run's
+    // copied and cleared in stream order, nothing waited for.
+    int earlier = 0;
+    if (state->error_flag_pending &&
+        hipEventQuery(state->error_flag_copied) == hipSuccess) {
+      earlier = *state->pinned_error_flag;
+      state->error_flag_pending = false;
+    }
+    if (earlier != 0)
+      return earlier;
+    if (!state->error_flag_pending) {
+      if (hipMemcpyAsync(state->pinned_error_flag, state->device_error_flag,
+                         sizeof(int), hipMemcpyDeviceToHost,
+                         state->stream) != hipSuccess ||
+          hipEventRecord(state->error_flag_copied, state->stream) != hipSuccess)
+        return -1;
+      state->error_flag_pending = true;
+    }
+    return hipMemsetAsync(state->device_error_flag, 0, sizeof(int),
+                          state->stream) == hipSuccess
+               ? 0
+               : -1;
   }
 
   int host_error = 0;

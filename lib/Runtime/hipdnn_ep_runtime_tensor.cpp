@@ -628,6 +628,9 @@ int hipdnn_ep_stream_sync(RuntimeState *state) {
     fprintf(stderr, "hipdnn_ep_stream_sync: null state\n");
     return HIPDNN_EP_ERR_NULL_POINTER;
   }
+  // The caller waits for the stream itself (hipdnn_ep_state_defer_completion).
+  if (state->defer_completion)
+    return HIPDNN_EP_SUCCESS;
 
   // PERF: close any window the callbacks above left open, then record D2H end
   // (after all D2H copies queued). Under the output-allocator ABI the

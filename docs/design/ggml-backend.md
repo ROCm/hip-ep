@@ -90,7 +90,7 @@ as a model it takes in part).
 | `hipep_backend_supports(ctx, node)` | whether it compiles an operation, its sources and what it views |
 | `hipep_backend_find(ctx, split, status)` | code compiled already, here or in the cache, for the split's sizes or with dynamic shapes that fit it; null otherwise, `status` saying why: being compiled (`HIPEP_BACKEND_STATUS_COMPILING`), not compiled (`_NOT_COMPILED`), never from this context (`_REFUSED`), or a description it does not read (`_INVALID`) |
 | `hipep_backend_compile(ctx, split, wait, status)` | the split compiled on this thread (`wait`) or in the background; a split the compiler refused is not tried again, here or in a later process; one whose code could not be made or loaded (the disk, the device's memory) not in this process; find and compile say so (`status`) |
-| `hipep_backend_run(code, data, NULL)` | the code on the split's tensors' memory, `data[i]` tensor `i`'s |
+| `hipep_backend_run(code, data, stream)` | the code on the split's tensors' memory, `data[i]` tensor `i`'s: with a stream, ordered after its work and before its later work by events, the call returning without waiting (a kernel's error surfacing at a later run); with NULL, returning when done |
 | `hipep_backend_close(ctx)` | waits for a compile under way |
 | `hipep_backend_last_error(ctx)` | why the last call on this thread returned nothing |
 
@@ -99,7 +99,7 @@ A split is described in plain C (`hipep_backend_split_desc`, an array of
 name, type, extents, strides, sources, view and `op_params`, and what ggml's
 tensor does not say of itself - its role (a weight, a cache, an input),
 whether the split computes it, whether it is read after the split
-(`HIPEP_BACKEND_ABI_VERSION` 6). The library rebuilds the description as ggml tensors of its own
+(`HIPEP_BACKEND_ABI_VERSION` 7; a description of ABI 6 is one of 7, which changed only what a run may be handed). The library rebuilds the description as ggml tensors of its own
 (`lib/HipepBackend/Graph.cpp`, metadata only). A description is the
 caller's, valid during the call: a compile in the background works on a copy.
 
