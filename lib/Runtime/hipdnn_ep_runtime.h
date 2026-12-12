@@ -2282,6 +2282,14 @@ int wrap_gated_delta_net_ggml_cache(
     int64_t num_heads_v, int64_t head_size, int64_t snapshots,
     int64_t first_element, int64_t slot_stride, int64_t cache_elements);
 
+// GGML's GET_ROWS of a packed table (hip_custom_kernels.h,
+// hip_kquant_get_rows): index_count rows of `width` values decoded into
+// `output`.
+int wrap_kquant_get_rows(RuntimeState *state, const void *table,
+                         const int32_t *indices, float *output,
+                         int64_t index_count, int64_t row_count, int64_t width,
+                         int64_t format_id);
+
 // A strided read made dense (hip_custom_kernels.h, hip_strided_gather):
 // output [n0, n1, n2, n3], element i of it source element
 // offset + sum(i_d * s_d).

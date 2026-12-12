@@ -4944,6 +4944,16 @@ HIP_KERNEL_API int hip_skip_rms_norm_q8_1(void *stream, const float *lhs,
                                           int64_t row_count, int64_t K,
                                           float epsilon);
 
+/* GGML's GET_ROWS of a packed table: rows `indices` (index_count of them,
+ * each below row_count) of `table`, width values each in format_id's blocks,
+ * decoded to F32 [index_count, width]. An index out of range writes NaNs and
+ * sets *error_flag (device memory) to -1. */
+HIP_KERNEL_API int hip_kquant_get_rows(void *stream, const void *table,
+                                       const int32_t *indices, float *output,
+                                       int64_t index_count, int64_t row_count,
+                                       int64_t width, int format_id,
+                                       int *error_flag);
+
 /* A strided read of `src` made dense: element (i0, i1, i2, i3) of `dst`
  * (extents[0..3], outermost first) is source element
  * offset + sum(i_d * strides[d]); elements are moved as words of
