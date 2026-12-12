@@ -20,6 +20,7 @@
 
 #include "GgmlToHipUtils.h"
 #include "hip/Dialect/Ggml/IR/GgmlSymbols.h"
+#include "llvm/ADT/Sequence.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/MathExtras.h"
 
@@ -1054,7 +1055,7 @@ lowerStaticRectangularView(mlir::ggml::ViewOp op, Value source, Value input,
   // nonzero coordinate must have a static source stride; otherwise equality
   // would depend on a runtime symbol and this bounded lowering must reject it.
   int64_t reconstructedOffset = 0;
-  for (int64_t dimension = 0; dimension < kGgmlRank; ++dimension) {
+  for (int64_t dimension : llvm::seq<int64_t>(kGgmlRank)) {
     const int64_t coordinate = sourceOffsets[dimension];
     if (coordinate == 0) {
       continue;
@@ -1183,7 +1184,7 @@ lowerStaticRectangularView(mlir::ggml::ViewOp op, Value source, Value input,
   // Check every fixed and varying source dimension. A dynamic source
   // dimension must be carried through in full; selecting one element from an
   // unconstrained dynamic extent would not have a static bounds proof.
-  for (int64_t dimension = 0; dimension < kGgmlRank; ++dimension) {
+  for (int64_t dimension : llvm::seq<int64_t>(kGgmlRank)) {
     const int64_t inputExtent = inputType.getDimSize(dimension);
     const int64_t sliceExtent = sliceShape[dimension];
     if (ShapedType::isDynamic(inputExtent)) {
@@ -1208,7 +1209,7 @@ lowerStaticRectangularView(mlir::ggml::ViewOp op, Value source, Value input,
   SmallVector<OpFoldResult> strides(kGgmlRank, rewriter.getIndexAttr(1));
   offsets.reserve(kGgmlRank);
   sizes.reserve(kGgmlRank);
-  for (int64_t dimension = 0; dimension < kGgmlRank; ++dimension) {
+  for (int64_t dimension : llvm::seq<int64_t>(kGgmlRank)) {
     offsets.push_back(rewriter.getIndexAttr(sourceOffsets[dimension]));
     if (ShapedType::isDynamic(sliceShape[dimension])) {
       sizes.push_back(
@@ -1247,12 +1248,13 @@ lowerStaticRectangularView(mlir::ggml::ViewOp op, Value source, Value input,
   reassociation.reserve(matchedGroups.size());
   SmallVector<OpFoldResult> outputShape(kGgmlRank);
   int64_t groupStart = 0;
-  for (size_t index = 0; index < matchedGroups.size(); ++index) {
+  for (size_t index : llvm::seq<size_t>(matchedGroups.size())) {
     const int64_t groupEnd = index + 1 < matchedGroups.size()
                                  ? matchedGroups[index + 1].first - 1
                                  : kGgmlRank - 1;
     ReassociationIndices group;
-    for (int64_t dimension = groupStart; dimension <= groupEnd; ++dimension) {
+    for (int64_t dimension :
+         llvm::seq_inclusive<int64_t>(groupStart, groupEnd)) {
       group.push_back(dimension);
       // A dynamic dimension is a group of its own: its extent is the slice's.
       outputShape[dimension] =
@@ -1348,14 +1350,14 @@ static bool stepsAsInputDimensions(mlir::ggml::ViewOp op,
   if (inputStrides.size() != kGgmlRank || resultStrides.size() != kGgmlRank)
     return true;
   SmallVector<int64_t> varying;
-  for (int64_t dimension = 0; dimension < kGgmlRank; ++dimension)
+  for (int64_t dimension : llvm::seq<int64_t>(kGgmlRank))
     if (resultType.getDimSize(dimension) != 1)
       varying.push_back(dimension);
   const auto strideOf = [&](int64_t dimension) {
     return resultStrides[kGgmlRank - 1 - dimension];
   };
   const auto matches = [&](int64_t extent, Attribute stride) {
-    for (int64_t input = 0; input < kGgmlRank; ++input) {
+    for (int64_t input : llvm::seq<int64_t>(kGgmlRank)) {
       const int64_t inputExtent = inputType.getDimSize(input);
       if (inputExtent == 1 || !haveEquivalentByteStride(
                                   stride, inputStrides[kGgmlRank - 1 - input]))
@@ -1477,7 +1479,7 @@ static Value tryLowerNestedStrideView(mlir::ggml::ViewOp op, Value input,
   if (resultStrides.size() != kGgmlRank)
     return {};
   SmallVector<int64_t> dimensions, strides;
-  for (int64_t dimension = 0; dimension < kGgmlRank; ++dimension) {
+  for (int64_t dimension : llvm::seq<int64_t>(kGgmlRank)) {
     if (resultType.getDimSize(dimension) == 1)
       continue;
     auto stride =
@@ -1489,18 +1491,18 @@ static Value tryLowerNestedStrideView(mlir::ggml::ViewOp op, Value input,
   }
   if (dimensions.empty())
     return {};
-  for (size_t i = 1; i < strides.size(); ++i)
+  for (size_t i : llvm::seq<size_t>(1, strides.size()))
     if (strides[i] >= strides[i - 1] || strides[i - 1] % strides[i] != 0)
       return {};
   // Only the outermost varying dimension may vary with the request.
-  for (size_t i = 1; i < dimensions.size(); ++i)
+  for (size_t i : llvm::seq<size_t>(1, dimensions.size()))
     if (resultType.isDynamicDim(dimensions[i]))
       return {};
 
   // The input's elements: a static part, times the one dynamic extent.
   int64_t staticElements = 1;
   int64_t dynamicDimension = -1;
-  for (int64_t dimension = 0; dimension < kGgmlRank; ++dimension) {
+  for (int64_t dimension : llvm::seq<int64_t>(kGgmlRank)) {
     if (inputType.isDynamicDim(dimension)) {
       if (dynamicDimension >= 0)
         return {};
@@ -1515,7 +1517,7 @@ static Value tryLowerNestedStrideView(mlir::ggml::ViewOp op, Value input,
   // elements, then each stride into the one above it, then the elements
   // below the smallest stride.
   SmallVector<int64_t> radices{ShapedType::kDynamic};
-  for (size_t i = 1; i < strides.size(); ++i)
+  for (size_t i : llvm::seq<size_t>(1, strides.size()))
     radices.push_back(strides[i - 1] / strides[i]);
   const bool below = strides.back() > 1;
   if (below)
@@ -1558,7 +1560,7 @@ static Value tryLowerNestedStrideView(mlir::ggml::ViewOp op, Value input,
 
   // input -> [elements] -> the splits -> the slice -> the view's extents.
   ReassociationIndices all;
-  for (int64_t dimension = 0; dimension < kGgmlRank; ++dimension)
+  for (int64_t dimension : llvm::seq<int64_t>(kGgmlRank))
     all.push_back(dimension);
   Value flat = tensor::CollapseShapeOp::create(
       rewriter, loc,
@@ -1568,7 +1570,7 @@ static Value tryLowerNestedStrideView(mlir::ggml::ViewOp op, Value input,
       input, SmallVector<ReassociationIndices>{all});
   ReassociationIndices splitAll;
   SmallVector<OpFoldResult> splitShape;
-  for (size_t i = 0; i < radices.size(); ++i) {
+  for (size_t i : llvm::seq<size_t>(radices.size())) {
     splitAll.push_back(static_cast<int64_t>(i));
     splitShape.push_back(ShapedType::isDynamic(radices[i])
                              ? OpFoldResult(outer)
@@ -1579,7 +1581,7 @@ static Value tryLowerNestedStrideView(mlir::ggml::ViewOp op, Value input,
       SmallVector<ReassociationIndices>{splitAll}, splitShape);
   SmallVector<int64_t> sliceShape;
   SmallVector<OpFoldResult> offsets, sizes;
-  for (size_t i = 0; i < radices.size(); ++i) {
+  for (size_t i : llvm::seq<size_t>(radices.size())) {
     offsets.push_back(rewriter.getIndexAttr(coordinates[i]));
     sizes.push_back(ShapedType::isDynamic(extents[i])
                         ? OpFoldResult(outer)
@@ -1596,7 +1598,7 @@ static Value tryLowerNestedStrideView(mlir::ggml::ViewOp op, Value input,
   SmallVector<ReassociationIndices> groups;
   SmallVector<OpFoldResult> resultShape;
   int64_t next = 0;
-  for (size_t i = 0; i < dimensions.size(); ++i) {
+  for (size_t i : llvm::seq<size_t>(dimensions.size())) {
     const int64_t end =
         i + 1 < dimensions.size() ? dimensions[i] : kGgmlRank - 1;
     ReassociationIndices group;
@@ -1604,7 +1606,7 @@ static Value tryLowerNestedStrideView(mlir::ggml::ViewOp op, Value input,
       group.push_back(next);
     groups.push_back(std::move(group));
   }
-  for (int64_t dimension = 0; dimension < kGgmlRank; ++dimension)
+  for (int64_t dimension : llvm::seq<int64_t>(kGgmlRank))
     resultShape.push_back(resultType.isDynamicDim(dimension)
                               ? OpFoldResult(outer)
                               : OpFoldResult(rewriter.getIndexAttr(
@@ -1716,7 +1718,7 @@ static Value tryLowerWindowView(mlir::ggml::ViewOp op, Value input,
   auto sliceType = RankedTensorType::get({channels, windows}, element);
   auto columnType = RankedTensorType::get({1, channels, windows, 1}, element);
   SmallVector<Value> parts;
-  for (int64_t column = 0; column < columns; ++column) {
+  for (int64_t column : llvm::seq<int64_t>(columns)) {
     Value at = arith::AddIOp::create(
         rewriter, loc, first,
         arith::ConstantIndexOp::create(rewriter, loc, column));
@@ -1783,7 +1785,7 @@ static Value tryLowerSymbolicTail(mlir::ggml::ViewOp op, Value input,
       inputType.getElementType() != resultType.getElementType() ||
       !hasDenseInputEvidence(op.getInput()))
     return {};
-  for (int64_t dimension = 0; dimension < kGgmlRank - 1; ++dimension)
+  for (int64_t dimension : llvm::seq<int64_t>(kGgmlRank - 1))
     if (inputType.getDimSize(dimension) != 1 ||
         resultType.getDimSize(dimension) != 1)
       return {};
@@ -1862,7 +1864,7 @@ static Value tryLowerTrailingSlice(mlir::ggml::ViewOp op, Value input,
       getDimensionExpressions(op.getResult(), resultType);
   if (!inputDimensions || !resultDimensions)
     return {};
-  for (int64_t dimension = 0; dimension < kGgmlRank - 1; ++dimension)
+  for (int64_t dimension : llvm::seq<int64_t>(kGgmlRank - 1))
     if (!sameExpression((*inputDimensions)[dimension],
                         (*resultDimensions)[dimension]))
       return {};
@@ -1873,7 +1875,7 @@ static Value tryLowerTrailingSlice(mlir::ggml::ViewOp op, Value input,
   ArrayRef<Attribute> resultStrides = getConvertedGgmlStrides(op.getResult());
   if (inputStrides.size() != kGgmlRank || resultStrides.size() != kGgmlRank)
     return {};
-  for (int64_t dimension = 0; dimension < kGgmlRank; ++dimension)
+  for (int64_t dimension : llvm::seq<int64_t>(kGgmlRank))
     if (!haveEquivalentByteStride(inputStrides[dimension],
                                   resultStrides[dimension]))
       return {};
@@ -1900,7 +1902,7 @@ static Value tryLowerTrailingSlice(mlir::ggml::ViewOp op, Value input,
                                               rewriter, loc, columns.offset))
                         .getResult());
   SmallVector<OpFoldResult> sizes;
-  for (int64_t dimension = 0; dimension < kGgmlRank - 1; ++dimension)
+  for (int64_t dimension : llvm::seq<int64_t>(kGgmlRank - 1))
     sizes.push_back(resultType.isDynamicDim(dimension)
                         ? OpFoldResult(tensor::DimOp::create(rewriter, loc,
                                                              input, dimension)
@@ -2024,7 +2026,7 @@ struct ConcatConversion final : OpConversionPattern<mlir::ggml::ConcatOp> {
     if (!lhsType || !rhsType || lhsType.getRank() != kGgmlRank ||
         rhsType.getRank() != kGgmlRank)
       return op.emitOpError("HIP lowering requires rank-4 tensor operands");
-    for (int64_t current = 0; current < kGgmlRank; ++current) {
+    for (int64_t current : llvm::seq<int64_t>(kGgmlRank)) {
       if (current != axis) {
         if (!haveEquivalentGgmlDimensionExtent(op.getLhs(), current,
                                                op.getRhs(), current) ||
@@ -2097,7 +2099,7 @@ static bool hasProvenCpyCardinality(mlir::ggml::CpyOp op, Value source,
 
   if (sourceType.getRank() == resultType.getRank() &&
       sourceType.getShape() == resultType.getShape()) {
-    for (int64_t dimension = 0; dimension < sourceType.getRank(); ++dimension) {
+    for (int64_t dimension : llvm::seq<int64_t>(sourceType.getRank())) {
       if (!haveEquivalentGgmlDimensionExtent(source, dimension, op.getResult(),
                                              dimension)) {
         return false;
@@ -2358,16 +2360,16 @@ struct PermuteConversion final : OpConversionPattern<mlir::ggml::PermuteOp> {
     // GGML's dimension order. If inverseAxes[dst] = src, then:
     //   mlirPerm[m] = 3 - inverseAxes[3-m].
     SmallVector<int64_t> inverseAxes(kGgmlRank);
-    for (int64_t ggmlInputDim = 0; ggmlInputDim < kGgmlRank; ++ggmlInputDim) {
+    for (int64_t ggmlInputDim : llvm::seq<int64_t>(kGgmlRank)) {
       inverseAxes[ggmlAxes[ggmlInputDim]] = ggmlInputDim;
     }
     SmallVector<int64_t> mlirPermutation(kGgmlRank);
-    for (int64_t mlirDim = 0; mlirDim < kGgmlRank; ++mlirDim) {
+    for (int64_t mlirDim : llvm::seq<int64_t>(kGgmlRank)) {
       mlirPermutation[mlirDim] =
           kGgmlRank - 1 - inverseAxes[kGgmlRank - 1 - mlirDim];
     }
 
-    for (int64_t outputDim = 0; outputDim < kGgmlRank; ++outputDim) {
+    for (int64_t outputDim : llvm::seq<int64_t>(kGgmlRank)) {
       int64_t inputDim = mlirPermutation[outputDim];
       int64_t inputExtent = inputType.getDimSize(inputDim);
       int64_t resultExtent = resultType.getDimSize(outputDim);
@@ -2381,7 +2383,7 @@ struct PermuteConversion final : OpConversionPattern<mlir::ggml::PermuteOp> {
     }
 
     bool isIdentity = true;
-    for (int64_t i = 0; i < kGgmlRank; ++i) {
+    for (int64_t i : llvm::seq<int64_t>(kGgmlRank)) {
       isIdentity &= mlirPermutation[i] == i;
     }
     if (isIdentity) {
@@ -2395,7 +2397,7 @@ struct PermuteConversion final : OpConversionPattern<mlir::ggml::PermuteOp> {
     }
 
     SmallVector<Value> dynamicSizes;
-    for (int64_t outputDim = 0; outputDim < kGgmlRank; ++outputDim) {
+    for (int64_t outputDim : llvm::seq<int64_t>(kGgmlRank)) {
       if (!resultType.isDynamicDim(outputDim)) {
         continue;
       }

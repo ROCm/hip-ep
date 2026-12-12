@@ -19,6 +19,16 @@
 // CHECK-SAME: hipdnn.input_count = 1
 // CHECK-SAME: hipdnn.output_count = 1
 // CHECK: llvm.func @hipdnn_ep_run_if
+// CHECK-LABEL: llvm.func private @main_graph_internal(
+// CHECK: %[[IF_STATUS:.*]] = llvm.call @hipdnn_ep_run_if
+// CHECK: llvm.icmp "ne" %[[IF_STATUS]],
+// CHECK-NEXT: llvm.cond_br {{.*}}, ^{{bb[0-9]+}}(%[[IF_STATUS]] : i32),
+// CHECK-LABEL: llvm.func internal @main_graph_if_then_n0_trampoline(
+// CHECK: %[[THEN_STATUS:.*]] = llvm.call @main_graph_if_then_n0{{.*}} -> i32
+// CHECK-NEXT: llvm.return %[[THEN_STATUS]] : i32
+// CHECK-LABEL: llvm.func internal @main_graph_if_else_n1_trampoline(
+// CHECK: %[[ELSE_STATUS:.*]] = llvm.call @main_graph_if_else_n1{{.*}} -> i32
+// CHECK-NEXT: llvm.return %[[ELSE_STATUS]] : i32
 // CHECK: llvm.func @inference_init
 // CHECK: llvm.func @inference_compute
 // CHECK: llvm.func @inference_cleanup

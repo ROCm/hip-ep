@@ -56,7 +56,7 @@ int wrap_mod(RuntimeState *state, void *lhs, void *rhs, void *output,
       state);
 
   if (!state || !lhs || !rhs || !output) {
-    RUNTIME_DEBUG_LOG("[REAL] wrap_mod: null argument\n");
+    fprintf(stderr, "error: [REAL] wrap_mod: null argument\n");
     return -1;
   }
   const int64_t out_vol = out_n * out_c * out_h * out_w;
@@ -66,7 +66,7 @@ int wrap_mod(RuntimeState *state, void *lhs, void *rhs, void *output,
 
   int hip_dtype = mod_hipdnn_to_hip_dtype(data_type);
   if (hip_dtype < 0) {
-    fprintf(stderr, "[REAL] wrap_mod: unsupported data_type=%s(%lld)\n",
+    fprintf(stderr, "error: [REAL] wrap_mod: unsupported data_type=%s(%lld)\n",
             hipdnn_ep_datatype_name(data_type), (long long)data_type);
     return -1;
   }
@@ -77,14 +77,15 @@ int wrap_mod(RuntimeState *state, void *lhs, void *rhs, void *output,
   bool is_fp = (data_type == HIPDNN_EP_DATATYPE_HALF ||
                 data_type == HIPDNN_EP_DATATYPE_FLOAT);
   if (fmod == 0 && !is_int) {
-    fprintf(stderr,
-            "[REAL] wrap_mod: fmod=0 requires integer data_type, got %s\n",
-            hipdnn_ep_datatype_name(data_type));
+    fprintf(
+        stderr,
+        "error: [REAL] wrap_mod: fmod=0 requires integer data_type, got %s\n",
+        hipdnn_ep_datatype_name(data_type));
     return -1;
   }
   if (fmod != 0 && !is_fp) {
     fprintf(stderr,
-            "[REAL] wrap_mod: fmod=1 requires float data_type, got %s\n",
+            "error: [REAL] wrap_mod: fmod=1 requires float data_type, got %s\n",
             hipdnn_ep_datatype_name(data_type));
     return -1;
   }
@@ -105,7 +106,8 @@ int wrap_mod(RuntimeState *state, void *lhs, void *rhs, void *output,
     const size_t needed = per_side * static_cast<size_t>((!lhs_eq_out ? 1 : 0) +
                                                          (!rhs_eq_out ? 1 : 0));
     if (hipdnn_ep_state_ensure_workspace(state, needed) != 0) {
-      fprintf(stderr, "[REAL] wrap_mod: workspace ensure failed (%zu bytes)\n",
+      fprintf(stderr,
+              "error: [REAL] wrap_mod: workspace ensure failed (%zu bytes)\n",
               needed);
       return -1;
     }
@@ -118,7 +120,8 @@ int wrap_mod(RuntimeState *state, void *lhs, void *rhs, void *output,
       int rc =
           hip_expand(stream, lhs, ws_byte, in_a, 4, out_shape, 4, hip_dtype);
       if (rc != 0) {
-        fprintf(stderr, "[REAL] wrap_mod: hip_expand(lhs) failed (%d)\n", rc);
+        fprintf(stderr, "error: [REAL] wrap_mod: hip_expand(lhs) failed (%d)\n",
+                rc);
         return -1;
       }
       lhs_use = ws_byte;
@@ -129,7 +132,8 @@ int wrap_mod(RuntimeState *state, void *lhs, void *rhs, void *output,
       int rc =
           hip_expand(stream, rhs, ws_byte, in_b, 4, out_shape, 4, hip_dtype);
       if (rc != 0) {
-        fprintf(stderr, "[REAL] wrap_mod: hip_expand(rhs) failed (%d)\n", rc);
+        fprintf(stderr, "error: [REAL] wrap_mod: hip_expand(rhs) failed (%d)\n",
+                rc);
         return -1;
       }
       rhs_use = ws_byte;
