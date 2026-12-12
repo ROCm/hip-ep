@@ -28,12 +28,6 @@ int wrap_transpose(RuntimeState *state, const void *input, void *output,
     return 0;
 
   if (!state || !input || !output || !input_shape || !perm) {
-    RUNTIME_DEBUG_LOG(
-        "[REAL] wrap_transpose: null argument (state=%p input=%p output=%p "
-        "input_shape=%p perm=%p rank=%lld num=%lld elem=%lld)\n",
-        (void *)state, input, output, (const void *)input_shape,
-        (const void *)perm, (long long)rank, (long long)num_elements,
-        (long long)element_size_bytes);
     if (input_shape && rank > 0 && rank <= 8) {
       fprintf(stderr, "  input_shape=[");
       for (int64_t i = 0; i < rank; ++i)
@@ -49,11 +43,17 @@ int wrap_transpose(RuntimeState *state, const void *input, void *output,
       }
       fprintf(stderr, "\n");
     }
+    fprintf(stderr,
+            "error: [REAL] wrap_transpose: null argument (state=%p input=%p "
+            "output=%p input_shape=%p perm=%p rank=%lld num=%lld elem=%lld)\n",
+            (void *)state, input, output, (const void *)input_shape,
+            (const void *)perm, (long long)rank, (long long)num_elements,
+            (long long)element_size_bytes);
     return -1;
   }
   if (rank <= 0) {
-    RUNTIME_DEBUG_LOG("[REAL] wrap_transpose: invalid rank=%lld\n",
-                      (long long)rank);
+    fprintf(stderr, "error: [REAL] wrap_transpose: invalid rank=%lld\n",
+            (long long)rank);
     return -1;
   }
 

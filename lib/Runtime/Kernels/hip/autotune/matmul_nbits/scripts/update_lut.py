@@ -43,7 +43,10 @@ LUT_DIR = ROOT / "lut"
 DATA_DIR = ROOT / "scripts" / "data"
 SHAPES = ROOT / "shapes" / "oga_models_bits4.csv"
 
-SCHEMA_VERSION = 5
+sys.path.insert(0, str(HERE.parents[3] / "unit_test/common"))
+import matmul_nbits_lut_format as lut_format
+
+SCHEMA_VERSION = lut_format.VERSION
 KERNEL_ABI = "matmul_nbits-v1"
 
 GROUP_SIZES = {16: "G16", 32: "G32", 64: "G64", 128: "G128", 256: "G256",
@@ -587,6 +590,10 @@ def check_table(t: dict) -> None:
     form) means one thing to the C++ loader, which drops what it cannot read
     rather than failing; build, merge and compile all run it, so a table cannot
     be written or shipped with entries the loader would silently skip."""
+    try:
+        t = lut_format.normalize(t, strict_metadata=True)
+    except ValueError as error:
+        raise LutError(str(error)) from error
     errors = []
     configs = t.get("configs", [])
     if len(configs) > 256:
@@ -600,10 +607,10 @@ def check_table(t: dict) -> None:
     if not isinstance(t.get("gpu_arch"), str) or not re.fullmatch(r"gfx[0-9a-f]+", t["gpu_arch"]):
         errors.append("invalid gpu_arch")
     version = t.get("schema_version", 4)
-    if version not in (4, SCHEMA_VERSION):
+    if version not in (4, 5, SCHEMA_VERSION):
         errors.append(f"unsupported schema_version {version}")
-    if t.get("m_intervals") and version != SCHEMA_VERSION:
-        errors.append("m_intervals require explicit schema_version 5")
+    if t.get("m_intervals") and version not in (5, SCHEMA_VERSION):
+        errors.append("m_intervals require explicit schema_version 5 or 6")
     for weight in ("weight_m", "weight_n", "weight_k"):
         value = t.get(weight, 1.0)
         if not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
@@ -718,25 +725,11 @@ def write_lut_json(out: Path, doc: dict, configs, fallbacks, points) -> None:
             extended.append({"config": i, "variant": c.pop("variant")})
         c.pop("variant", None)
         plain.append(c)
-    check_table({**doc, "configs": plain, "fallbacks": fallbacks,
-                 "points": points, "extended_configs": extended})
-    with open(out, "w", encoding="utf-8") as f:
-        f.write("{\n")
-        for k in doc:
-            f.write(f' "{k}": {json.dumps(doc[k])},\n')
-        f.write(' "configs": [\n')
-        f.write(",\n".join("  " + json.dumps(c, sort_keys=True) for c in plain))
-        f.write("\n ],\n \"fallbacks\": [\n")
-        f.write(",\n".join("  " + json.dumps(r, sort_keys=True)
-                           for r in fallbacks))
-        f.write("\n ],\n \"points\": [\n")
-        f.write(",\n".join("  " + json.dumps(r, sort_keys=True)
-                           for r in points))
-        if extended:
-            f.write("\n ],\n \"extended_configs\": [\n")
-            f.write(",\n".join("  " + json.dumps(e, sort_keys=True)
-                               for e in extended))
-        f.write("\n ]\n}\n")
+    logical = {**doc, "configs": plain, "fallbacks": fallbacks,
+               "points": points, "extended_configs": extended}
+    logical["schema_version"] = 5 if logical.get("schema_version") == SCHEMA_VERSION else logical.get("schema_version", 4)
+    check_table(logical)
+    lut_format.write(out, logical)
 
 
 def cmd_merge(args) -> int:
@@ -770,7 +763,7 @@ def cmd_merge(args) -> int:
     measured = {k: v for k, v in collate(readings).items() if k[0][0] == phase}
     print(f"[merge] {len(measured)} measured {phase} points")
     src = LUT_DIR / f"{args.arch}.json"
-    old = json.loads(src.read_text(encoding="utf-8"))
+    old = lut_format.read(src)
     check_table(old)
     pool = with_extended(old["configs"], old.get("extended_configs"))
     gain = 1.0 + args.min_gain
@@ -951,7 +944,7 @@ def cmd_build(args) -> int:
     # all old points, configs, weights, fallbacks and other phases verbatim.
     out = args.json_out
     if out.exists():
-        old = json.loads(out.read_text(encoding="utf-8"))
+        old = lut_format.read(out)
         check_table(old)
         old_pool = with_extended(old["configs"], old.get("extended_configs"))
         doc["m_intervals"] = []
@@ -1005,7 +998,7 @@ def cmd_compile(args) -> int:
 
 
 def cmd_rank_build(args):
-    doc = json.loads(Path(args.base or args.from_lut).read_text(encoding="utf-8"))
+    doc = lut_format.read(args.base or args.from_lut)
     check_table(doc)
     records = ut_rank_tools.evidence(args.rank_log)
     if any(not r["leaf"].startswith("matmul_nbits/X" + args.activation + "_") for r in records):
@@ -1013,7 +1006,7 @@ def cmd_rank_build(args):
     summary = ut_lut_from_table.update_points(args.op, doc, records)
     check_table(doc)
     output = ut_rank_tools.private_path(args.out, LUT_DIR)
-    output.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+    lut_format.write(output, doc)
     output.with_suffix(".rank-report.json").write_text(json.dumps(summary, indent=2) + "\n")
     print("rank table:", output, "updated:", summary["updated"], "skipped:", len(summary["skipped"]))
 
@@ -1026,7 +1019,7 @@ import ut_lut_from_table
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("command",
-                    choices=["measure", "fit", "build", "compile", "all", "rank-catalog", "rank-candidates", "rank-measure", "rank-build", "rank-reference-candidates", "rank-seed", "rank-report"])
+                    choices=["measure", "fit", "build", "compile", "compact", "validate", "all", "rank-catalog", "rank-candidates", "rank-measure", "rank-build", "rank-reference-candidates", "rank-seed", "rank-report"])
     ap.add_argument("--arch", default="gfx1151")
     ap.add_argument("--sweep", default="matmul_nbits_sweep.exe",
                     help="path to the built matmul_nbits_autotune_sweep binary")
@@ -1093,12 +1086,20 @@ def main() -> int:
                    else args.json_out.with_suffix(".fb"))
     try:
         return run(args)
-    except LutError as e:
+    except (LutError, ValueError) as e:
         print(f"[{args.command}] table rejected:\n{e}", file=sys.stderr)
         return 1
 
 
 def run(args) -> int:
+    if args.command in ("compact", "validate"):
+        source = Path(args.base or args.from_lut or args.json_out)
+        doc = lut_format.read(source)
+        check_table(doc)
+        if args.command == "compact":
+            lut_format.write(args.json_out, doc)
+        print(f"[{args.command}] {len(doc['points'])} logical points: {source}")
+        return 0
     if args.command.startswith("rank-"):
         ut_rank_tools.dispatch(args, LUT_DIR, cmd_rank_build)
         return 0

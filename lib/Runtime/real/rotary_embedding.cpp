@@ -47,20 +47,20 @@ int wrap_rotary_embedding(RuntimeState *state, void *input, void *position_ids,
       },
       state);
   if (!state) {
-    fprintf(stderr, "wrap_rotary_embedding: null state\n");
+    fprintf(stderr, "error: wrap_rotary_embedding: null state\n");
     return -1;
   }
 
   void *stream = hipdnn_ep_state_get_stream(state);
   if (!stream) {
-    fprintf(stderr, "wrap_rotary_embedding: null stream\n");
+    fprintf(stderr, "error: wrap_rotary_embedding: null stream\n");
     return -1;
   }
 
   if (batch_size <= 0 || seq_len <= 0 || num_heads <= 0 || head_dim <= 0 ||
       rotary_dim <= 0) {
     fprintf(stderr,
-            "wrap_rotary_embedding: invalid dims "
+            "error: wrap_rotary_embedding: invalid dims "
             "(batch=%lld, seq=%lld, num_heads=%lld, head_dim=%lld, "
             "rotary_dim=%lld)\n",
             (long long)batch_size, (long long)seq_len, (long long)num_heads,
@@ -68,10 +68,11 @@ int wrap_rotary_embedding(RuntimeState *state, void *input, void *position_ids,
     return -1;
   }
   if (rotary_dim > head_dim) {
-    fprintf(stderr,
-            "wrap_rotary_embedding: rotary_dim (%lld) must be <= head_dim "
-            "(%lld)\n",
-            (long long)rotary_dim, (long long)head_dim);
+    fprintf(
+        stderr,
+        "error: wrap_rotary_embedding: rotary_dim (%lld) must be <= head_dim "
+        "(%lld)\n",
+        (long long)rotary_dim, (long long)head_dim);
     return -1;
   }
 
@@ -123,27 +124,29 @@ int wrap_mrotary_embedding(RuntimeState *state, void *input, void *position_ids,
       state);
   if (!state || !input || !position_ids || !cos_cache || !sin_cache ||
       !output) {
-    fprintf(stderr, "wrap_mrotary_embedding: null required argument\n");
+    fprintf(stderr, "error: wrap_mrotary_embedding: null required argument\n");
     return -1;
   }
   if (position_batch != batch_size || position_seq_len != seq_len) {
-    fprintf(stderr,
-            "wrap_mrotary_embedding: position_ids [3, %lld, %lld] must be "
-            "[3, B=%lld, S=%lld]\n",
-            (long long)position_batch, (long long)position_seq_len,
-            (long long)batch_size, (long long)seq_len);
+    fprintf(
+        stderr,
+        "error: wrap_mrotary_embedding: position_ids [3, %lld, %lld] must be "
+        "[3, B=%lld, S=%lld]\n",
+        (long long)position_batch, (long long)position_seq_len,
+        (long long)batch_size, (long long)seq_len);
     return -1;
   }
   if (sin_rows != max_position) {
     fprintf(stderr,
-            "wrap_mrotary_embedding: sin_cache rows %lld must equal cos_cache "
+            "error: wrap_mrotary_embedding: sin_cache rows %lld must equal "
+            "cos_cache "
             "rows %lld\n",
             (long long)sin_rows, (long long)max_position);
     return -1;
   }
   void *stream = hipdnn_ep_state_get_stream(state);
   if (!stream) {
-    fprintf(stderr, "wrap_mrotary_embedding: null stream\n");
+    fprintf(stderr, "error: wrap_mrotary_embedding: null stream\n");
     return -1;
   }
 
