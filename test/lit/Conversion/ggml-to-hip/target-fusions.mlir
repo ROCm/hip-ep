@@ -15,7 +15,9 @@
 // RUN: hip-mlir-opt %t/flash-sinks.mlir --hip-add-context-arg --convert-ggml-to-hip | FileCheck %s --check-prefix=FLASH-SINKS
 // RUN: hip-mlir-opt %t/flash-wide.mlir --hip-add-context-arg --convert-ggml-to-hip | FileCheck %s --check-prefix=FLASH-WIDE
 // RUN: hip-mlir-opt %t/flash-latent.mlir --hip-add-context-arg --convert-ggml-to-hip | FileCheck %s --check-prefix=FLASH-LATENT
-// RUN: not hip-mlir-opt %t/flash-wide-ungrouped.mlir --hip-add-context-arg --convert-ggml-to-hip 2>&1 | FileCheck %s --check-prefix=FLASH-WIDE-UNGROUPED
+// RUN: hip-mlir-opt %t/flash-wide-ungrouped.mlir --hip-add-context-arg --convert-ggml-to-hip | FileCheck %s --check-prefix=FLASH-WIDE-UNGROUPED
+// RUN: not hip-mlir-opt %t/flash-wide-partial.mlir --hip-add-context-arg --convert-ggml-to-hip 2>&1 | FileCheck %s --check-prefix=FLASH-WIDE-PARTIAL
+// RUN: hip-mlir-opt %t/flash-latent-groups.mlir --hip-add-context-arg --convert-ggml-to-hip | FileCheck %s --check-prefix=FLASH-LATENT-GROUPS
 // RUN: hip-mlir-opt %t/flash-cache-update.mlir --hip-add-context-arg --convert-ggml-to-hip | FileCheck %s --check-prefix=FLASH-UPDATE
 
 // ADD-RMS-LABEL: func.func @add_rms_q8(
@@ -348,13 +350,27 @@ func.func @qkv(
 // FLASH-UPDATE-SAME: outs(
 // FLASH-UPDATE-NOT: = ggml.
 
-// 512-wide heads (Gemma 4's global attention) are taken grouped over their
-// key head - two query heads a key head here; one each is refused, as the
-// tile kernel has no one-column 512 instance.
+// Keys wider than 256 (512 here) are read grouped over their key head - two
+// query heads a key head, or one padded to a group - which reads the keys in
+// whole tiles: a cache that is not is refused.
 // FLASH-WIDE-LABEL: func.func @flash_wide(
 // FLASH-WIDE: hip.token_major_gqa
 // FLASH-WIDE-NOT: = ggml.
-// FLASH-WIDE-UNGROUPED: error: failed to legalize operation 'ggml.
+// FLASH-WIDE-UNGROUPED-LABEL: func.func @flash_wide_ungrouped(
+// FLASH-WIDE-UNGROUPED: hip.token_major_gqa
+// FLASH-WIDE-UNGROUPED-NOT: = ggml.
+// FLASH-WIDE-PARTIAL: error: failed to legalize operation 'ggml.
+
+// Latent attention of any width pair the kernel has, with any number of
+// query heads a key head: 576-wide keys whose first 512 columns are the
+// values, twenty query heads a key head.
+// FLASH-LATENT-GROUPS-LABEL: func.func @flash_latent_groups(
+// FLASH-LATENT-GROUPS-SAME: %[[CTX:[^:]+]]: !hip.context
+// FLASH-LATENT-GROUPS-SAME: %[[QUERY:[^:]+]]: tensor<1x3x20x576xf32>
+// FLASH-LATENT-GROUPS-SAME: %[[CACHE:[^:]+]]: tensor<1x256x1x576xf16>
+// FLASH-LATENT-GROUPS: hip.token_major_gqa(%[[CTX]]) ins(%[[QUERY]], %[[CACHE]], %[[CACHE]],
+// FLASH-LATENT-GROUPS-SAME: outs({{.*}} : tensor<1x3x20x512xf32>)
+// FLASH-LATENT-GROUPS-NOT: = ggml.
 
 // A latent attention (Mistral Small 4's): 320-wide keys, whose first 256
 // columns are the values - a view of the keys' cache the kernel reads in
@@ -391,43 +407,87 @@ func.func @flash_latent(%query: tensor<1x3x32x320xf32, #latent_q>, %cache: tenso
   return %result : tensor<1x3x32x256xf32, #latent_o>
 }
 
+//--- flash-latent-groups.mlir
+#latent_groups_q = #ggml.layout<ne = [576, 20, 3, 1], nb = [4, 2304, 46080, 138240], offset = 0>
+#latent_groups_qh = #ggml.layout<ne = [576, 3, 20, 1], nb = [4, 46080, 2304, 138240], offset = 0>
+#latent_groups_k = #ggml.layout<ne = [576, 1, 256, 1], nb = [2, 1152, 1152, 294912], offset = 0>
+#latent_groups_kh = #ggml.layout<ne = [576, 256, 1, 1], nb = [2, 1152, 1152, 294912], offset = 0>
+#latent_groups_v = #ggml.layout<ne = [512, 1, 256, 1], nb = [2, 1152, 1152, 294912], offset = 0>
+#latent_groups_vh = #ggml.layout<ne = [512, 256, 1, 1], nb = [2, 1152, 1152, 294912], offset = 0>
+#latent_groups_o = #ggml.layout<ne = [512, 20, 3, 1], nb = [4, 2048, 40960, 122880], offset = 0>
+
+func.func @flash_latent_groups(%query: tensor<1x3x20x576xf32, #latent_groups_q>, %cache: tensor<1x256x1x576xf16, #latent_groups_k>,
+    %mask: tensor<1x1x3x256xf16>) -> tensor<1x3x20x512xf32, #latent_groups_o> {
+  %query_h = "ggml.permute"(%query) <{axes = [0, 2, 1, 3]}> : (tensor<1x3x20x576xf32, #latent_groups_q>) -> tensor<1x20x3x576xf32, #latent_groups_qh>
+  %key_h = "ggml.permute"(%cache) <{axes = [0, 2, 1, 3]}> : (tensor<1x256x1x576xf16, #latent_groups_k>) -> tensor<1x1x256x576xf16, #latent_groups_kh>
+  %values = "ggml.view"(%cache) : (tensor<1x256x1x576xf16, #latent_groups_k>) -> tensor<1x256x1x512xf16, #latent_groups_v>
+  %value_h = "ggml.permute"(%values) <{axes = [0, 2, 1, 3]}> : (tensor<1x256x1x512xf16, #latent_groups_v>) -> tensor<1x1x256x512xf16, #latent_groups_vh>
+  %result = "ggml.flash_attention_ext"(%query_h, %key_h, %value_h, %mask) <{
+    operandSegmentSizes = array<i32: 1, 1, 1, 1, 0>,
+    scale = 0.0416666679 : f32, max_bias = 0.0 : f32,
+    logit_softcap = 0.0 : f32,
+    precision = #ggml.compute_precision<f32>
+  }> : (tensor<1x20x3x576xf32, #latent_groups_qh>, tensor<1x1x256x576xf16, #latent_groups_kh>, tensor<1x1x256x512xf16, #latent_groups_vh>, tensor<1x1x3x256xf16>) -> tensor<1x3x20x512xf32, #latent_groups_o>
+  return %result : tensor<1x3x20x512xf32, #latent_groups_o>
+}
+
 //--- flash-wide.mlir
 #flash-wide_q = #ggml.layout<ne = [512, 4, 3, 1], nb = [4, 2048, 8192, 24576], offset = 0>
-#flash-wide_k = #ggml.layout<ne = [512, 2, 16, 1], nb = [2, 1024, 2048, 32768], offset = 0>
+#flash-wide_k = #ggml.layout<ne = [512, 2, 256, 1], nb = [2, 1024, 2048, 524288], offset = 0>
 #flash-wide_qh = #ggml.layout<ne = [512, 3, 4, 1], nb = [4, 8192, 2048, 24576], offset = 0>
-#flash-wide_kh = #ggml.layout<ne = [512, 16, 2, 1], nb = [2, 2048, 1024, 32768], offset = 0>
+#flash-wide_kh = #ggml.layout<ne = [512, 256, 2, 1], nb = [2, 2048, 1024, 524288], offset = 0>
 
-func.func @flash_wide(%query: tensor<1x3x4x512xf32, #flash-wide_q>, %key: tensor<1x16x2x512xf16, #flash-wide_k>, %value: tensor<1x16x2x512xf16, #flash-wide_k>,
-    %mask: tensor<1x1x3x16xf16>) -> tensor<1x3x4x512xf32, #flash-wide_q> {
+func.func @flash_wide(%query: tensor<1x3x4x512xf32, #flash-wide_q>, %key: tensor<1x256x2x512xf16, #flash-wide_k>, %value: tensor<1x256x2x512xf16, #flash-wide_k>,
+    %mask: tensor<1x1x3x256xf16>) -> tensor<1x3x4x512xf32, #flash-wide_q> {
   %query_h = "ggml.permute"(%query) <{axes = [0, 2, 1, 3]}> : (tensor<1x3x4x512xf32, #flash-wide_q>) -> tensor<1x4x3x512xf32, #flash-wide_qh>
-  %key_h = "ggml.permute"(%key) <{axes = [0, 2, 1, 3]}> : (tensor<1x16x2x512xf16, #flash-wide_k>) -> tensor<1x2x16x512xf16, #flash-wide_kh>
-  %value_h = "ggml.permute"(%value) <{axes = [0, 2, 1, 3]}> : (tensor<1x16x2x512xf16, #flash-wide_k>) -> tensor<1x2x16x512xf16, #flash-wide_kh>
+  %key_h = "ggml.permute"(%key) <{axes = [0, 2, 1, 3]}> : (tensor<1x256x2x512xf16, #flash-wide_k>) -> tensor<1x2x256x512xf16, #flash-wide_kh>
+  %value_h = "ggml.permute"(%value) <{axes = [0, 2, 1, 3]}> : (tensor<1x256x2x512xf16, #flash-wide_k>) -> tensor<1x2x256x512xf16, #flash-wide_kh>
   %result = "ggml.flash_attention_ext"(%query_h, %key_h, %value_h, %mask) <{
     operandSegmentSizes = array<i32: 1, 1, 1, 1, 0>,
     scale = 0.0441941738 : f32, max_bias = 0.0 : f32,
     logit_softcap = 0.0 : f32,
     precision = #ggml.compute_precision<f32>
-  }> : (tensor<1x4x3x512xf32, #flash-wide_qh>, tensor<1x2x16x512xf16, #flash-wide_kh>, tensor<1x2x16x512xf16, #flash-wide_kh>, tensor<1x1x3x16xf16>) -> tensor<1x3x4x512xf32, #flash-wide_q>
+  }> : (tensor<1x4x3x512xf32, #flash-wide_qh>, tensor<1x2x256x512xf16, #flash-wide_kh>, tensor<1x2x256x512xf16, #flash-wide_kh>, tensor<1x1x3x256xf16>) -> tensor<1x3x4x512xf32, #flash-wide_q>
   return %result : tensor<1x3x4x512xf32, #flash-wide_q>
+}
+
+//--- flash-wide-partial.mlir
+#flash-wide-partial_q = #ggml.layout<ne = [512, 4, 3, 1], nb = [4, 2048, 8192, 24576], offset = 0>
+#flash-wide-partial_k = #ggml.layout<ne = [512, 2, 16, 1], nb = [2, 1024, 2048, 32768], offset = 0>
+#flash-wide-partial_qh = #ggml.layout<ne = [512, 3, 4, 1], nb = [4, 8192, 2048, 24576], offset = 0>
+#flash-wide-partial_kh = #ggml.layout<ne = [512, 16, 2, 1], nb = [2, 2048, 1024, 32768], offset = 0>
+
+func.func @flash_wide_partial(%query: tensor<1x3x4x512xf32, #flash-wide-partial_q>, %key: tensor<1x16x2x512xf16, #flash-wide-partial_k>, %value: tensor<1x16x2x512xf16, #flash-wide-partial_k>,
+    %mask: tensor<1x1x3x16xf16>) -> tensor<1x3x4x512xf32, #flash-wide-partial_q> {
+  %query_h = "ggml.permute"(%query) <{axes = [0, 2, 1, 3]}> : (tensor<1x3x4x512xf32, #flash-wide-partial_q>) -> tensor<1x4x3x512xf32, #flash-wide-partial_qh>
+  %key_h = "ggml.permute"(%key) <{axes = [0, 2, 1, 3]}> : (tensor<1x16x2x512xf16, #flash-wide-partial_k>) -> tensor<1x2x16x512xf16, #flash-wide-partial_kh>
+  %value_h = "ggml.permute"(%value) <{axes = [0, 2, 1, 3]}> : (tensor<1x16x2x512xf16, #flash-wide-partial_k>) -> tensor<1x2x16x512xf16, #flash-wide-partial_kh>
+  %result = "ggml.flash_attention_ext"(%query_h, %key_h, %value_h, %mask) <{
+    operandSegmentSizes = array<i32: 1, 1, 1, 1, 0>,
+    scale = 0.0441941738 : f32, max_bias = 0.0 : f32,
+    logit_softcap = 0.0 : f32,
+    precision = #ggml.compute_precision<f32>
+  }> : (tensor<1x4x3x512xf32, #flash-wide-partial_qh>, tensor<1x2x16x512xf16, #flash-wide-partial_kh>, tensor<1x2x16x512xf16, #flash-wide-partial_kh>, tensor<1x1x3x16xf16>) -> tensor<1x3x4x512xf32, #flash-wide-partial_q>
+  return %result : tensor<1x3x4x512xf32, #flash-wide-partial_q>
 }
 
 //--- flash-wide-ungrouped.mlir
 #flash-wide-ungrouped_q = #ggml.layout<ne = [512, 2, 3, 1], nb = [4, 2048, 4096, 12288], offset = 0>
-#flash-wide-ungrouped_k = #ggml.layout<ne = [512, 2, 16, 1], nb = [2, 1024, 2048, 32768], offset = 0>
+#flash-wide-ungrouped_k = #ggml.layout<ne = [512, 2, 256, 1], nb = [2, 1024, 2048, 524288], offset = 0>
 #flash-wide-ungrouped_qh = #ggml.layout<ne = [512, 3, 2, 1], nb = [4, 4096, 2048, 12288], offset = 0>
-#flash-wide-ungrouped_kh = #ggml.layout<ne = [512, 16, 2, 1], nb = [2, 2048, 1024, 32768], offset = 0>
+#flash-wide-ungrouped_kh = #ggml.layout<ne = [512, 256, 2, 1], nb = [2, 2048, 1024, 524288], offset = 0>
 
-func.func @flash_wide_ungrouped(%query: tensor<1x3x2x512xf32, #flash-wide-ungrouped_q>, %key: tensor<1x16x2x512xf16, #flash-wide-ungrouped_k>, %value: tensor<1x16x2x512xf16, #flash-wide-ungrouped_k>,
-    %mask: tensor<1x1x3x16xf16>) -> tensor<1x3x2x512xf32, #flash-wide-ungrouped_q> {
+func.func @flash_wide_ungrouped(%query: tensor<1x3x2x512xf32, #flash-wide-ungrouped_q>, %key: tensor<1x256x2x512xf16, #flash-wide-ungrouped_k>, %value: tensor<1x256x2x512xf16, #flash-wide-ungrouped_k>,
+    %mask: tensor<1x1x3x256xf16>) -> tensor<1x3x2x512xf32, #flash-wide-ungrouped_q> {
   %query_h = "ggml.permute"(%query) <{axes = [0, 2, 1, 3]}> : (tensor<1x3x2x512xf32, #flash-wide-ungrouped_q>) -> tensor<1x2x3x512xf32, #flash-wide-ungrouped_qh>
-  %key_h = "ggml.permute"(%key) <{axes = [0, 2, 1, 3]}> : (tensor<1x16x2x512xf16, #flash-wide-ungrouped_k>) -> tensor<1x2x16x512xf16, #flash-wide-ungrouped_kh>
-  %value_h = "ggml.permute"(%value) <{axes = [0, 2, 1, 3]}> : (tensor<1x16x2x512xf16, #flash-wide-ungrouped_k>) -> tensor<1x2x16x512xf16, #flash-wide-ungrouped_kh>
+  %key_h = "ggml.permute"(%key) <{axes = [0, 2, 1, 3]}> : (tensor<1x256x2x512xf16, #flash-wide-ungrouped_k>) -> tensor<1x2x256x512xf16, #flash-wide-ungrouped_kh>
+  %value_h = "ggml.permute"(%value) <{axes = [0, 2, 1, 3]}> : (tensor<1x256x2x512xf16, #flash-wide-ungrouped_k>) -> tensor<1x2x256x512xf16, #flash-wide-ungrouped_kh>
   %result = "ggml.flash_attention_ext"(%query_h, %key_h, %value_h, %mask) <{
     operandSegmentSizes = array<i32: 1, 1, 1, 1, 0>,
     scale = 0.0441941738 : f32, max_bias = 0.0 : f32,
     logit_softcap = 0.0 : f32,
     precision = #ggml.compute_precision<f32>
-  }> : (tensor<1x2x3x512xf32, #flash-wide-ungrouped_qh>, tensor<1x2x16x512xf16, #flash-wide-ungrouped_kh>, tensor<1x2x16x512xf16, #flash-wide-ungrouped_kh>, tensor<1x1x3x16xf16>) -> tensor<1x3x2x512xf32, #flash-wide-ungrouped_q>
+  }> : (tensor<1x2x3x512xf32, #flash-wide-ungrouped_qh>, tensor<1x2x256x512xf16, #flash-wide-ungrouped_kh>, tensor<1x2x256x512xf16, #flash-wide-ungrouped_kh>, tensor<1x1x3x256xf16>) -> tensor<1x3x2x512xf32, #flash-wide-ungrouped_q>
   return %result : tensor<1x3x2x512xf32, #flash-wide-ungrouped_q>
 }
 
