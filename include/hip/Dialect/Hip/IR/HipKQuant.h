@@ -10,6 +10,7 @@
 #define HIP_DIALECT_IR_HIPKQUANT_H
 
 #include "hip/kquant_abi.h"
+#include "hip/token_major_gqa_abi.h"
 
 #include "llvm/ADT/StringRef.h"
 #include "llvm/Support/MathExtras.h"
@@ -164,22 +165,16 @@ inline std::optional<int64_t> getQuantizeGateId(llvm::StringRef activation) {
 
 } // namespace kquant
 
-/// The head dimensions hip.token_major_gqa has a kernel for
-/// (hip_token_major_gqa_head_dimension_valid in hip_custom_kernels.h).
-inline constexpr bool isTokenMajorGqaHeadDimension(int64_t headDimension) {
-  return headDimension == 40 || headDimension == 64 || headDimension == 72 ||
-         headDimension == 80 || headDimension == 96 || headDimension == 112 ||
-         headDimension == 128 || headDimension == 256 || headDimension == 512;
+/// The key and value widths hip.token_major_gqa has a kernel for
+/// (hip/token_major_gqa_abi.h).
+inline bool isTokenMajorGqaDimensions(int64_t headDimension,
+                                      int64_t valueDimension) {
+  return hip_token_major_gqa_widths_valid(headDimension, valueDimension);
 }
 
-/// The key and value widths it has one for
-/// (hip_token_major_gqa_dimensions_valid): alike, or a latent attention's
-/// 320-wide keys and 256-wide values.
-inline constexpr bool isTokenMajorGqaDimensions(int64_t headDimension,
-                                                int64_t valueDimension) {
-  return valueDimension == headDimension
-             ? isTokenMajorGqaHeadDimension(headDimension)
-             : headDimension == 320 && valueDimension == 256;
+/// And keys `headDimension` wide over a cache of `capacity` rows.
+inline bool isTokenMajorGqaCapacity(int64_t headDimension, int64_t capacity) {
+  return hip_token_major_gqa_capacity_valid(headDimension, capacity);
 }
 
 } // namespace mlir::hip

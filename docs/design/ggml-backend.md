@@ -75,26 +75,27 @@ weights in any of GGML's block formats but the ternary ones
 the I-quants IQ1_S to IQ4_XS, and Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, IQ4_NL and
 MXFP4) or dense F32/F16, F16 KV caches, and the operations
 `lib/HipepBackend/Ops.cpp` lists - `ADD`, `MUL`, `RMS_NORM`, `MUL_MAT` (by
-packed, F32, F16 or BF16 weights; a packed weight of a matrix per head, a
-latent attention's, as an expert-indexed product whose experts are the heads' matrices), `ROPE` (normal, NEOX and multi-section,
-with YaRN), `GLU` (SwiGLU, SWIGLU_OAI, GEGLU and GEGLU_ERF,
-of two operands or the halves of one), `GET_ROWS` (F32 or I32, F16 by one
-vector of indices, or the rows of one packed table, decoded), `SET_ROWS` (F32 rows
-into an F16 cache, or an F32 state), `FLASH_ATTN_EXT` (masked, with or without attention sinks,
-head widths 40 to 128, 256 and, grouped, 512, and a latent attention's
-320-wide keys whose first 256 columns are its values, 32 query heads a key
-head, on llama.cpp's tile kernel), the views (`VIEW`, `RESHAPE`, `PERMUTE`, `TRANSPOSE`), a router's
-`SOFT_MAX`, `ARGSORT`, `TOP_K` (more than 32 a row of F32 by a radix selection,
-others by sorting each row whole; as many as the row, each row's indices),
-`SUM_ROWS`, `SUB`, `DIV`, `SCALE` and `CLAMP`, the experts' `MUL_MAT_ID` and
-their biases' `ADD_ID`, `PAD` (zeros; llama.cpp's backend sampling pads the
-logits by a row) and `REPEAT` (also of one to the step's rows); and hybrid
-models' recurrent layers (Qwen3.5/3.6, Mamba-2): `SSM_CONV`, `GATED_DELTA_NET`
-(a gate per value head), `SSM_SCAN` (one decay a head, states of up to 256),
-`UNARY` (SiLU, sigmoid, softplus, exp, neg, tanh, abs, sign, ReLU, GELU, floor,
-ceil), `CONT`, `CPY`, `FILL` (F32 or F16), `CONCAT` and `ARANGE`, their states
-updated in place; and `SQR`, `SQRT`, `LOG` and `POOL_1D` (windows that tile a
-row: attention temperature tuning, a squared ReLU); and hyper-connections'
+packed, F32, F16 or BF16 weights; a packed weight of a matrix per head, a latent
+attention's, decoded each run for a dense batched product), `ROPE` (normal, NEOX
+and multi-section, with YaRN), `GLU` (SwiGLU, SWIGLU_OAI, GEGLU and GEGLU_ERF,
+of two operands or the halves of one), `GET_ROWS` (F32 or I32, F16 by one vector
+of indices, or the rows of one packed table, decoded), `SET_ROWS` (F32 rows into
+an F16 cache, or an F32 state), `FLASH_ATTN_EXT` (masked, with or without
+attention sinks, the key and value widths of llama.cpp's tile kernel,
+`hip/token_major_gqa_abi.h`: alike from 40 to 512, or a latent attention's keys
+whose first columns are its values, with any number of query heads a key head),
+the views (`VIEW`, `RESHAPE`, `PERMUTE`, `TRANSPOSE`), a router's `SOFT_MAX`,
+`ARGSORT`, `TOP_K` (more than 32 a row of F32 by a radix selection, others by
+sorting each row whole; as many as the row, each row's indices), `SUM_ROWS`,
+`SUB`, `DIV`, `SCALE` and `CLAMP`, the experts' `MUL_MAT_ID` and their biases'
+`ADD_ID`, `PAD` (zeros; llama.cpp's backend sampling pads the logits by a row)
+and `REPEAT` (also of one to the step's rows); and hybrid models' recurrent
+layers (Qwen3.5/3.6, Mamba-2): `SSM_CONV`, `GATED_DELTA_NET` (a gate per value
+head), `SSM_SCAN` (one decay a head, states of up to 256), `UNARY` (SiLU,
+sigmoid, softplus, exp, neg, tanh, abs, sign, ReLU, GELU, floor, ceil), `CONT`,
+`CPY`, `FILL` (F32 or F16), `CONCAT` and `ARANGE`, their states updated in
+place; and `SQR`, `SQRT`, `LOG` and `POOL_1D` (windows that tile a row:
+attention temperature tuning, a squared ReLU); and hyper-connections'
 `DSV4_HC_PRE` and `DSV4_HC_POST` (the streams mixed into a block's input and its
 output back into them, as `hip.hyper_connection_pre_mix` and
 `hip.hyper_connection_post_mix`; a mixed value a packed projection reads written
@@ -340,6 +341,16 @@ each streaming op, as many as the latency-bound kernels before the projection
 should take to run (`hip.prefetch`; `HIPDNN_EP_PREFETCH_SCALE` scales the
 budgets, 0 turns them off); an attention in between passes the bytes its cache
 streams, and over 16 MB the prefetch is dropped.
+
+Two kernel choices follow the shape: the kernel of a `hip.token_major_gqa`
+call (the matrix-core kernel in one of its instantiations, or llama.cpp's
+tile kernel) and the tile width of an MMQ product. Each comes from a measured
+per-arch table embedded in `custom_kernels_<arch>`, resolved as GQA's and
+MatMulNBits' tables are - nearest measured point in weighted log2 space, a
+validator that skips configs the call cannot run, a compiled-in heuristic
+where the table has no usable point (`lib/Runtime/Kernels/hip/autotune/
+token_major_gqa` and `kquant_mmq`, whose READMEs describe the sweeps that
+measure a new shape or arch into the table).
 | `hip.lightning_indexer` | a sparse attention's indexer scores of one stream: each key's weighted ReLU'd dot products with a token's query heads, plus the mask (WMMA for a prompt's f16 keys) |
 | `hip.select_top_k` | each row's k largest, in no order (GGML's TOP_K of more picks than one pass of `hip.top_k` takes), by a radix selection |
 | `hip.top_k_mask` | the mask of the cells a sparse attention's picks keep - picks or picks of blocks, those of a score of minus infinity dropped, extra cells - minus infinity elsewhere |
