@@ -372,14 +372,13 @@ int wrap_row_program(RuntimeState *state, const float *const *rows,
                      int64_t rows_count, int64_t K) {
   void *stream = state ? hipdnn_ep_state_get_stream(state) : nullptr;
   return flagFailure(
-      state, !stream ? -1
-                     : hip_row_program(stream, rows,
-                                       static_cast<int>(row_inputs), vectors,
-                                       static_cast<int>(vector_count), outputs,
-                                       static_cast<int>(output_count), code,
-                                       static_cast<int>(instructions),
-                                       static_cast<int>(registers), rows_count,
-                                       K));
+      state, !stream
+                 ? -1
+                 : hip_row_program(stream, rows, static_cast<int>(row_inputs),
+                                   vectors, static_cast<int>(vector_count),
+                                   outputs, static_cast<int>(output_count),
+                                   code, static_cast<int>(instructions),
+                                   static_cast<int>(registers), rows_count, K));
 }
 
 namespace {
