@@ -9,6 +9,8 @@
 
 #include "hip/Conversion/HipToTosa/HipToTosaLegality.h"
 
+#include <llvm/ADT/STLExtras.h>
+#include <llvm/Support/MathExtras.h>
 #include <mlir/Dialect/Arith/IR/Arith.h>
 #include <mlir/Dialect/Func/IR/FuncOps.h>
 #include <mlir/Dialect/Tensor/IR/Tensor.h>
@@ -122,6 +124,43 @@ SmallVector<std::pair<Value, bool>> getInputRoots(Operation *anchor) {
     roots.push_back({matmul.getB(), false});
   }
   return roots;
+}
+
+int64_t estimateActivationReloads(Operation *anchor) {
+  constexpr int64_t kColumnTile = 128;
+  auto getI64s = [](ArrayAttr attr) {
+    return llvm::map_to_vector(
+        attr, [](Attribute a) { return cast<IntegerAttr>(a).getInt(); });
+  };
+  SmallVector<int64_t> kernel, strides;
+  Value weights;
+  if (auto conv = dyn_cast<ConvOp>(anchor)) {
+    weights = conv.getWeights();
+    strides = getI64s(conv.getStrides());
+  } else if (auto conv = dyn_cast<QLinearConvOp>(anchor)) {
+    weights = conv.getWeights();
+    strides = getI64s(conv.getStrides());
+  }
+  if (weights)
+    kernel = llvm::to_vector(
+        cast<ShapedType>(weights.getType()).getShape().drop_front(2));
+  auto result = cast<ShapedType>(anchor->getResult(0).getType());
+  int64_t columns = weights ? result.getDimSize(1) : result.getShape().back();
+  int64_t reloads = llvm::divideCeil(columns, kColumnTile);
+  for (auto [i, size] : llvm::enumerate(kernel))
+    reloads *= llvm::divideCeil(size, i < strides.size() ? strides[i] : 1);
+  return std::max<int64_t>(reloads, 1);
+}
+
+int64_t countFullSizeLoads(ArrayRef<Value> inputs, int64_t resultSize) {
+  return llvm::count_if(inputs, [&](Value v) {
+    return cast<ShapedType>(v.getType()).getNumElements() >= resultSize;
+  });
+}
+
+bool fitsPrologueLoadBudget(int64_t fullLoads, int64_t moduleLoads,
+                            int64_t reloads) {
+  return (fullLoads + moduleLoads - 1) * reloads <= kMaxPrologueLoads;
 }
 
 bool isAnchorOp(Operation *op) {

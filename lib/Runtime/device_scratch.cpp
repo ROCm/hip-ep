@@ -163,6 +163,21 @@ int hipdnn_ep_state_ensure_paged_attention_scratch(RuntimeState *state,
     fprintf(stderr, "paged_attention scratch: null state\n");
     return -1;
   }
+  if (!state->paged_attention_info_host) {
+    void *host = nullptr;
+    void *device = nullptr;
+    if (hipHostMalloc(&host, 64, hipHostMallocMapped) != hipSuccess) {
+      state->host_error_flag = -1;
+      return -1;
+    }
+    if (hipHostGetDevicePointer(&device, host, 0) != hipSuccess) {
+      (void)hipHostFree(host);
+      state->host_error_flag = -1;
+      return -1;
+    }
+    state->paged_attention_info_host = host;
+    state->paged_attention_info_device = device;
+  }
   if (grow_device_buffer(state, state->stream, state->paged_attention_scratch,
                          state->paged_attention_scratch_size, bytes,
                          "paged_attention scratch") != 0) {

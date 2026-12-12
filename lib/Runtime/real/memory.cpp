@@ -362,7 +362,6 @@ void hipdnn_ep_readback_scalar(RuntimeState *state, void *host_dst,
         state, hipdnn_device_execution_status(err));
   }
 }
-
 int wrap_copy_d2h(RuntimeState *state, void *dst_ptr, const void *src_ptr,
                   int64_t size_bytes) {
   OP_PROFILE_CPU_SHAPE(

@@ -237,6 +237,9 @@ struct RuntimeState {
   // buffer serves every attention layer because the HIP stream is serialised.
   void *paged_attention_scratch;
   size_t paged_attention_scratch_size;
+  // Small stream-completed metadata mirror; tensors remain in device memory.
+  void *paged_attention_info_host;
+  void *paged_attention_info_device;
 
   // NOTE: the GQA GEMM descriptor cache (GqaGemmCache) formerly lived here as
   // gqa_gemm_cache. It is now per-op-instance: each gqa instance owns one in

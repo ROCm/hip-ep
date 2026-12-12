@@ -2,7 +2,6 @@
  * Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
  * Licensed under the MIT License.
  */
-
 #include "hip_custom_kernels.h"
 
 #include <hip/hip_fp16.h>
@@ -1259,1442 +1258,1045 @@ extern "C" HIP_KERNEL_API int hip_paged_int8_merge(
 
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
-
+#include <hip/hip_fp16.h>
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
-#include <mutex>
-#include <unordered_map>
+#include <map>
+#include <memory>
+#include <string>
+#include "gqa_paged_attention.h"
+#include "paged_attention_generic.h"
+#include "autotune/paged_attention/paged_attention_autotune.h"
+#include "autotune/paged_attention/paged_attention_runtime_key.h"
 
 namespace {
-
-struct DeviceMeta {
-  const int32_t *cumulative;
-  const int32_t *past;
-  const int32_t *block_table;
+constexpr size_t kAlignment = 256;
+thread_local GqaPagedConfig last_config{};
+thread_local bool last_config_valid=false;
+struct Layout {
+  size_t bytes = 0, post = 0, query = 0, partial = 0;
+  size_t query_bytes = 0, new_bytes = 0, pool_bytes = 0, table_bytes = 0, append_pairs = 0;
 };
-
-__device__ int find_batch(const int32_t *cumulative, int batch, int token) {
-  for (int b = 0; b < batch; ++b) {
-    if (token >= cumulative[b] && token < cumulative[b + 1])
-      return b;
+bool mul(size_t a, size_t b, size_t &v) {
+  if (b && a > SIZE_MAX / b) return false;
+  v = a * b; return true;
+}
+bool region(size_t bytes, size_t &cursor, size_t &offset) {
+  if (cursor > SIZE_MAX - (kAlignment - 1)) return false;
+  cursor = (cursor + kAlignment - 1) & ~(kAlignment - 1);
+  offset = cursor;
+  if (bytes > SIZE_MAX - cursor) return false;
+  cursor += bytes; return true;
+}
+int layout(const hip_paged_attention_f16_desc &d, Layout &l, bool prepare_query = false) {
+  if (d.batch <= 0 || d.tokens < 0 || d.num_heads <= 0 || d.kv_num_heads <= 0 ||
+      d.num_heads % d.kv_num_heads || d.num_pages <= 0 || d.page_size <= 0 ||
+      d.table_columns <= 0 || (d.do_rotary != 0 && d.do_rotary != 1) ||
+      (d.phase != HIP_PAGED_ATTENTION_PREFILL && d.phase != HIP_PAGED_ATTENTION_DECODE))
+    return HIP_PAGED_ATTENTION_INVALID_ARGUMENT;
+  if (!std::isfinite(d.scale) || !std::isfinite(d.softcap))
+    return HIP_PAGED_ATTENTION_INVALID_ARGUMENT;
+  if (d.head_dim < 1 || d.head_dim > 512)
+    return HIP_PAGED_ATTENTION_UNSUPPORTED;
+  const bool fast=gqa_paged_fast_geometry(d);
+  // The compatibility route retains the upstream ordinary Page contract.
+  if (!fast && (d.num_heads>65535 || int64_t(d.num_pages)*d.page_size>INT32_MAX ||
+      int64_t(d.batch)*d.table_columns>INT32_MAX))
+    return HIP_PAGED_ATTENTION_INVALID_ARGUMENT;
+  if (!fast && (d.do_rotary || d.local_window_size>0 || d.page_size<16 ||
+      (d.page_size&(d.page_size-1))))
+    return HIP_PAGED_ATTENTION_UNSUPPORTED;
+  if (d.scale < 0 || d.softcap != 0 ||
+      (d.phase == HIP_PAGED_ATTENTION_PREFILL && d.head_dim == 256 && d.local_window_size > 0))
+    return HIP_PAGED_ATTENTION_UNSUPPORTED;
+  if (d.do_rotary) {
+    if (d.rotary_interleaved || d.rotary_dim != d.head_dim)
+      return HIP_PAGED_ATTENTION_UNSUPPORTED;
+    if (d.max_position <= 0) return HIP_PAGED_ATTENTION_INVALID_ARGUMENT;
   }
-  return -1;
+  size_t n;
+  if (!mul(size_t(d.tokens), size_t(d.num_heads)+size_t(d.kv_num_heads), n) ||
+      !mul(n, size_t(d.head_dim/2), l.append_pairs) || l.append_pairs > SIZE_MAX-255)
+    return HIP_PAGED_ATTENTION_INVALID_ARGUMENT;
+  if (!mul(size_t(d.tokens), size_t(d.num_heads), n) || !mul(n, size_t(d.head_dim)*2, l.query_bytes) ||
+      !mul(size_t(d.tokens), size_t(d.kv_num_heads), n) || !mul(n, size_t(d.head_dim)*2, l.new_bytes) ||
+      !mul(size_t(d.num_pages), size_t(d.page_size), n) || !mul(n, size_t(d.kv_num_heads), n) ||
+      !mul(n, size_t(d.head_dim)*2, l.pool_bytes) ||
+      !mul(size_t(d.batch), size_t(d.table_columns)*sizeof(int32_t), l.table_bytes))
+    return HIP_PAGED_ATTENTION_INVALID_ARGUMENT;
+  if (!d.tokens) return HIP_PAGED_ATTENTION_SUCCESS;
+  size_t cursor = sizeof(int32_t), ignored;
+  if (!region(size_t(d.batch)*sizeof(int32_t), cursor, l.post) ||
+      !region(d.do_rotary || prepare_query ? l.query_bytes : 0, cursor, l.query))
+    return HIP_PAGED_ATTENTION_INVALID_ARGUMENT;
+  size_t partial_bytes = 0;
+  if (fast && d.phase == HIP_PAGED_ATTENTION_DECODE &&
+      !mul(size_t(d.batch)*d.num_heads*kPagedDecodeSplits, size_t(d.head_dim+2)*sizeof(float), partial_bytes))
+    return HIP_PAGED_ATTENTION_INVALID_ARGUMENT;
+  // Long-table prefill may select key-range slicing; reserve its partials.
+  const int prefill_slices = fast ? gqa_paged_prefill_slices(d, nullptr) : 1;
+  if (prefill_slices > 1 &&
+      !mul(size_t(d.tokens)*d.num_heads*size_t(prefill_slices), size_t(d.head_dim+2)*sizeof(float), partial_bytes))
+    return HIP_PAGED_ATTENTION_INVALID_ARGUMENT;
+  if (!region(partial_bytes, cursor, l.partial) || !region(0, cursor, ignored))
+    return HIP_PAGED_ATTENTION_INVALID_ARGUMENT;
+  l.bytes = cursor;
+  return HIP_PAGED_ATTENTION_SUCCESS;
 }
 
-__device__ int physical_slot(const int32_t *block_table, int max_blocks,
-                             int block_size, int batch_index, int position) {
-  if (position < 0)
-    return -1;
-  const int column = position / block_size;
-  if (column >= max_blocks)
-    return -1;
-  const int block_id = block_table[batch_index * max_blocks + column];
-  if (block_id < 0)
-    return -1;
-  return block_id * block_size + (position % block_size);
+struct Range { uintptr_t begin, end; };
+bool range(const void *p, size_t bytes, Range &r) {
+  r.begin = reinterpret_cast<uintptr_t>(p);
+  if (!p || bytes > UINTPTR_MAX-r.begin) return false;
+  r.end = r.begin+bytes; return true;
+}
+bool overlaps(const Range &a, const Range &b) {
+  return a.begin < b.end && b.begin < a.end;
+}
+int storage(const hip_paged_attention_f16_desc &d, const Layout &l, void *workspace, size_t bytes) {
+  if (!workspace || bytes < l.bytes) return HIP_PAGED_ATTENTION_WORKSPACE_TOO_SMALL;
+  if (reinterpret_cast<uintptr_t>(workspace) % kAlignment) return HIP_PAGED_ATTENTION_INVALID_ARGUMENT;
+  Range writes[4], reads[8];
+  if (!range(d.k_pool,l.pool_bytes,writes[0]) || !range(d.v_pool,l.pool_bytes,writes[1]) ||
+      !range(d.o,l.query_bytes,writes[2]) || !range(workspace,l.bytes,writes[3]))
+    return HIP_PAGED_ATTENTION_INVALID_ARGUMENT;
+  const void *ptrs[] = {d.q,d.k_new,d.v_new,d.block_table,d.cum,d.past_seqlens,d.cos_cache,d.sin_cache};
+  size_t rope_bytes=0;
+  if (d.do_rotary && !mul(size_t(d.max_position),size_t(d.head_dim),rope_bytes))
+    return HIP_PAGED_ATTENTION_INVALID_ARGUMENT;
+  const size_t sizes[] = {l.query_bytes,l.new_bytes,l.new_bytes,l.table_bytes,
+      (size_t(d.batch)+1)*sizeof(int32_t),size_t(d.batch)*sizeof(int32_t),rope_bytes,rope_bytes};
+  const int count = d.do_rotary ? 8 : 6;
+  for (int i=0;i<count;++i) {
+    if (!range(ptrs[i],sizes[i],reads[i])) return HIP_PAGED_ATTENTION_INVALID_ARGUMENT;
+    const size_t alignment = i<3 ? 16 : i<6 ? 4 : 2;
+    if (reads[i].begin%alignment) return HIP_PAGED_ATTENTION_INVALID_ARGUMENT;
+  }
+  for (int i=0;i<4;++i) {
+    if (i<3 && writes[i].begin%16) return HIP_PAGED_ATTENTION_INVALID_ARGUMENT;
+    for (int j=0;j<i;++j) if (overlaps(writes[i],writes[j])) return HIP_PAGED_ATTENTION_INVALID_ARGUMENT;
+    for (int j=0;j<count;++j) if (overlaps(writes[i],reads[j])) return HIP_PAGED_ATTENTION_INVALID_ARGUMENT;
+  }
+  return HIP_PAGED_ATTENTION_SUCCESS;
 }
 
-__global__ void write_paged_kv(const __half *key, const __half *value,
-                               __half *key_cache, __half *value_cache,
-                               DeviceMeta meta, int num_tokens, int batch,
-                               int kv_heads, int head_size, int block_size,
-                               int max_blocks, int cache_slots) {
-  const int token = blockIdx.x;
-  if (token >= num_tokens)
-    return;
-  const int batch_index = find_batch(meta.cumulative, batch, token);
-  if (batch_index < 0)
-    return;
-  const int position =
-      meta.past[batch_index] + (token - meta.cumulative[batch_index]);
-  const int slot =
-      physical_slot(meta.block_table, max_blocks, block_size, batch_index, position);
-  if (slot < 0 || slot >= cache_slots)
-    return;
-
-  const int width = kv_heads * head_size;
-  const __half *key_row = key + static_cast<int64_t>(token) * width;
-  const __half *value_row = value + static_cast<int64_t>(token) * width;
-  __half *key_dst = key_cache + static_cast<int64_t>(slot) * width;
-  __half *value_dst = value_cache + static_cast<int64_t>(slot) * width;
-  for (int i = threadIdx.x; i < width; i += blockDim.x) {
-    key_dst[i] = key_row[i];
-    value_dst[i] = value_row[i];
-  }
-}
-
-constexpr int kAttentionThreads = 256;
-constexpr int kMaxHeadSize = 512;
-// Elements of a head a single lane owns when a wave is at least 32 lanes wide.
-constexpr int kMaxDimsPerLane = kMaxHeadSize / 32;
-
-__device__ float wave_sum(float value) {
-  for (int offset = warpSize / 2; offset > 0; offset /= 2)
-    value += __shfl_xor(value, offset, warpSize);
-  return value;
-}
-
-// Floats of one split partial: running max, denominator, then head_size
-// unnormalized accumulators.
-__host__ __device__ inline int64_t partial_stride(int head_size) {
-  return head_size + 2;
-}
-
-// One block per (query token, head). Each wave walks a strided subset of the
-// causal context with an online softmax; the per-wave partials are merged
-// through shared memory. A lane owns dims lane, lane + warpSize, ...
-// With `partials` set, blockIdx.z selects a `chunk`-position slice of the
-// context and the block writes its unnormalized result for
-// paged_attention_reduce instead of the output row.
-__global__ void __launch_bounds__(kAttentionThreads)
-    paged_attention_fp16(const __half *query, const __half *key_cache,
-                         const __half *value_cache, __half *output,
-                         float *partials, DeviceMeta meta, int num_tokens,
-                         int batch, int num_heads, int kv_heads, int head_size,
-                         int block_size, int max_blocks, int cache_slots,
-                         float scale, int chunk, int splits) {
-  extern __shared__ float shared[];
-  const int num_waves = blockDim.x / warpSize;
-  float *wave_max = shared;
-  float *wave_denom = shared + num_waves;
-  float *wave_acc = shared + 2 * num_waves;
-
-  const int token = blockIdx.x;
-  const int head = blockIdx.y;
-  const int tid = threadIdx.x;
-  const int lane = tid % warpSize;
-  const int wave = tid / warpSize;
-  __half *out =
-      output + (static_cast<int64_t>(token) * num_heads + head) * head_size;
-
-  const int batch_index = find_batch(meta.cumulative, batch, token);
-  if (batch_index < 0) {
-    for (int d = tid; d < head_size; d += blockDim.x)
-      out[d] = __float2half(0.f);
-    return;
-  }
-  const int position =
-      meta.past[batch_index] + (token - meta.cumulative[batch_index]);
-  int first = 0;
-  int last = position;
-  if (partials) {
-    first = static_cast<int>(blockIdx.z) * chunk;
-    if (first > position)
-      return;
-    last = min(position, first + chunk - 1);
-  }
-  const int kv_head = head / (num_heads / kv_heads);
-  const int kv_width = kv_heads * head_size;
-  const __half *q =
-      query + (static_cast<int64_t>(token) * num_heads + head) * head_size;
-
-  float q_reg[kMaxDimsPerLane];
-  float acc[kMaxDimsPerLane];
-  for (int i = 0; i < kMaxDimsPerLane; ++i) {
-    const int d = lane + i * warpSize;
-    q_reg[i] = d < head_size ? __half2float(q[d]) : 0.f;
-    acc[i] = 0.f;
-  }
-
-  float running_max = -INFINITY;
-  float running_denom = 0.f;
-  for (int past_pos = first + wave; past_pos <= last; past_pos += num_waves) {
-    const int slot = physical_slot(meta.block_table, max_blocks, block_size,
-                                   batch_index, past_pos);
-    if (slot < 0 || slot >= cache_slots)
-      continue;
-    const int64_t row = static_cast<int64_t>(slot) * kv_width + kv_head * head_size;
-    const __half *k = key_cache + row;
-    const __half *v = value_cache + row;
-
-    float partial = 0.f;
-    for (int i = 0; i < kMaxDimsPerLane; ++i) {
-      const int d = lane + i * warpSize;
-      if (d < head_size)
-        partial += q_reg[i] * __half2float(k[d]);
-    }
-    const float score = wave_sum(partial) * scale;
-
-    const float new_max = fmaxf(running_max, score);
-    const float correction =
-        running_max == -INFINITY ? 0.f : expf(running_max - new_max);
-    const float weight = expf(score - new_max);
-    running_denom = running_denom * correction + weight;
-    for (int i = 0; i < kMaxDimsPerLane; ++i) {
-      const int d = lane + i * warpSize;
-      if (d < head_size)
-        acc[i] = acc[i] * correction + weight * __half2float(v[d]);
-    }
-    running_max = new_max;
-  }
-
-  if (lane == 0) {
-    wave_max[wave] = running_max;
-    wave_denom[wave] = running_denom;
-  }
-  for (int i = 0; i < kMaxDimsPerLane; ++i) {
-    const int d = lane + i * warpSize;
-    if (d < head_size)
-      wave_acc[wave * head_size + d] = acc[i];
-  }
-  __syncthreads();
-
-  float global_max = -INFINITY;
-  for (int w = 0; w < num_waves; ++w)
-    global_max = fmaxf(global_max, wave_max[w]);
-  float denom = 0.f;
-  if (global_max != -INFINITY) {
-    for (int w = 0; w < num_waves; ++w) {
-      if (wave_max[w] != -INFINITY)
-        denom += wave_denom[w] * expf(wave_max[w] - global_max);
+__device__ __forceinline__ void validate_metadata_body(hip_paged_attention_f16_desc d, int32_t *post, int32_t *status) {
+  if (threadIdx.x || blockIdx.x) return;
+  *status=0;
+  if (d.cum[0]!=0 || d.cum[d.batch]!=d.tokens) { *status=HIP_PAGED_ATTENTION_BAD_CUM; return; }
+  for (int b=0;b<d.batch;++b) {
+    const int begin=d.cum[b], end=d.cum[b+1], past=d.past_seqlens[b];
+    if (begin<0 || end<begin || end>d.tokens) { *status=HIP_PAGED_ATTENTION_BAD_CUM; return; }
+    if (past<0) { *status=HIP_PAGED_ATTENTION_BAD_PAST; return; }
+    const int q=end-begin;
+    if (d.phase==HIP_PAGED_ATTENTION_DECODE && q>1) { *status=HIP_PAGED_ATTENTION_BAD_DECODE_LENGTH; return; }
+    if (past>INT32_MAX-q) { *status=HIP_PAGED_ATTENTION_POST_OVERFLOW; return; }
+    const int len=past+q; post[b]=len;
+    const int pages=len ? (len-1)/d.page_size+1 : 0;
+    if (pages>d.table_columns) { *status=HIP_PAGED_ATTENTION_TABLE_TOO_SMALL; return; }
+    if (!q) continue;
+    if (d.do_rotary && len>d.max_position) { *status=HIP_PAGED_ATTENTION_BAD_POSITION; return; }
+    for (int j=0;j<pages;++j) {
+      const int p=d.block_table[size_t(b)*d.table_columns+j];
+      if (p<0 || p>=d.num_pages) { *status=HIP_PAGED_ATTENTION_BAD_PAGE; return; }
     }
   }
-  float *partial = nullptr;
-  if (partials) {
-    partial = partials +
-              ((static_cast<int64_t>(token) * num_heads + head) * splits +
-               blockIdx.z) * partial_stride(head_size);
-    if (tid == 0) {
-      partial[0] = global_max;
-      partial[1] = denom;
-    }
-  }
-  for (int d = tid; d < head_size; d += blockDim.x) {
-    float sum = 0.f;
-    if (denom > 0.f) {
-      for (int w = 0; w < num_waves; ++w) {
-        if (wave_max[w] != -INFINITY)
-          sum += wave_acc[w * head_size + d] * expf(wave_max[w] - global_max);
+  // Detect overlapping new-write slots without scanning the physical pool.
+  // Read sharing is legal; ownership/COW of historical readers is caller-owned.
+  for (int b=0;b<d.batch;++b) {
+    if (d.cum[b]==d.cum[b+1]) continue;
+    for (int j=d.past_seqlens[b]/d.page_size;j<=(post[b]-1)/d.page_size;++j) {
+      const int lo=max(0,d.past_seqlens[b]-j*d.page_size);
+      const int hi=min(d.page_size,post[b]-j*d.page_size);
+      const int page=d.block_table[size_t(b)*d.table_columns+j];
+      for (int c=0;c<=b;++c) {
+        if (d.cum[c]==d.cum[c+1]) continue;
+        for (int k=d.past_seqlens[c]/d.page_size;k<=(post[c]-1)/d.page_size;++k) {
+          if (c==b && k>=j) break;
+          if (page==d.block_table[size_t(c)*d.table_columns+k] &&
+              max(lo,max(0,d.past_seqlens[c]-k*d.page_size)) < min(hi,min(d.page_size,post[c]-k*d.page_size))) {
+            *status=HIP_PAGED_ATTENTION_WRITE_CONFLICT; return;
+          }
+        }
       }
-      if (!partials)
-        sum /= denom;
     }
-    if (partials)
-      partial[2 + d] = sum;
+  }
+}
+
+// Keep the public native status contract; the runtime variant preserves an
+// earlier graph error before any append or attention kernel may write.
+__global__ void validate_metadata(hip_paged_attention_f16_desc d, int32_t *post, int32_t *status) {
+  validate_metadata_body(d, post, status);
+}
+__global__ void validate_metadata_checked(hip_paged_attention_f16_desc d, int32_t *post, int32_t *status) {
+  if (threadIdx.x || blockIdx.x || *status) return;
+  validate_metadata_body(d, post, status);
+}
+
+__device__ __forceinline__ hip_paged_attention_runtime_info runtime_summary(hip_paged_attention_f16_desc d, const int32_t *session_status) {
+  hip_paged_attention_runtime_info info{};
+  info.status = session_status ? *session_status : 0;
+  info.min_kv = INT32_MAX;
+  if (info.status) { return info; }
+  if (d.cum[0] != 0 || d.cum[d.batch] != d.tokens) {
+    info.status = HIP_PAGED_ATTENTION_BAD_CUM; return info;
+  }
+  for (int b = 0; b < d.batch; ++b) {
+    const int begin = d.cum[b], end = d.cum[b + 1], past = d.past_seqlens[b];
+    if (begin < 0 || end < begin || end > d.tokens) {
+      info.status = HIP_PAGED_ATTENTION_BAD_CUM; break;
+    }
+    if (past < 0) { info.status = HIP_PAGED_ATTENTION_BAD_PAST; break; }
+    const int queries = end - begin;
+    if (past > INT32_MAX - queries) {
+      info.status = HIP_PAGED_ATTENTION_POST_OVERFLOW; break;
+    }
+    info.max_queries = max(info.max_queries, queries);
+    if (queries) {
+      info.max_kv = max(info.max_kv, past + queries);
+      info.min_kv = min(info.min_kv, past + queries);
+    }
+  }
+  return info;
+}
+
+__global__ void validate_runtime_metadata(hip_paged_attention_f16_desc d,
+    int32_t *post, int32_t *status, hip_paged_attention_runtime_info *info,
+    bool sticky, hip_paged_attention_runtime_info *snapshot) {
+  if (threadIdx.x || blockIdx.x) return;
+  *info=runtime_summary(d,sticky?status:nullptr);
+  if(info->status) *status=info->status;
+  else {
+    d.phase=info->max_queries<=1 ? HIP_PAGED_ATTENTION_DECODE : HIP_PAGED_ATTENTION_PREFILL;
+    if(d.phase==HIP_PAGED_ATTENTION_PREFILL && d.head_dim==256 && d.local_window_size>0)
+      *status=HIP_PAGED_ATTENTION_UNSUPPORTED;
+    else validate_metadata_body(d,post,status);
+  }
+  info->status=*status;
+  if(snapshot)*snapshot=*info;
+}
+
+__global__ void rotate_append(hip_paged_attention_f16_desc d, GqaPagedArgs pg, __half *q_rotated) {
+  if (*pg.status) return;
+  const int half=d.head_dim/2;
+  const size_t heads=(d.do_rotary?size_t(d.num_heads):0)+d.kv_num_heads;
+  const size_t n=size_t(d.tokens)*heads*half;
+  for (size_t i=size_t(blockIdx.x)*blockDim.x+threadIdx.x;i<n;i+=size_t(gridDim.x)*blockDim.x) {
+    const int c=int(i%half), h=int((i/half)%heads), t=int(i/(heads*half));
+    const bool is_q=d.do_rotary && h<d.num_heads;
+    int b=0; while (d.cum[b+1]<=t) ++b;
+    const int p=d.past_seqlens[b]+(t-d.cum[b]);
+    const int head=is_q ? h : h-(d.do_rotary?d.num_heads:0);
+    const size_t source=(size_t(t)*(is_q ? d.num_heads : d.kv_num_heads)+head)*d.head_dim;
+    const __half *input=static_cast<const __half*>(is_q ? d.q : d.k_new);
+    __half a=input[source+c], z=input[source+c+half];
+    if (d.do_rotary) {
+      const size_t angle=size_t(p)*half+c;
+      const float co=__half2float(static_cast<const __half*>(d.cos_cache)[angle]);
+      const float si=__half2float(static_cast<const __half*>(d.sin_cache)[angle]);
+      const float x=__half2float(a), y=__half2float(z);
+      float a32=__fmaf_rn(-y,si,__fmul_rn(x,co));
+      float z32=__fmaf_rn(x,si,__fmul_rn(y,co));
+      // Materialize the FP32 rounding boundary before FP16 storage. Without
+      // this barrier the backend can fold fma + trunc into a mixed FP16 FMA.
+      asm("" : "+v"(a32), "+v"(z32));
+      a=__float2half(a32);
+      z=__float2half(z32);
+    }
+    __half *output=is_q ? q_rotated : static_cast<__half*>(d.k_pool);
+    const size_t dest=is_q ? source : pg.offset(b,p,head,d.head_dim);
+    output[dest+c]=a; output[dest+c+half]=z;
+    if (!is_q) {
+      const __half *v=static_cast<const __half*>(d.v_new);
+      static_cast<__half*>(d.v_pool)[dest+c]=v[source+c];
+      static_cast<__half*>(d.v_pool)[dest+c+half]=v[source+c+half];
+    }
+  }
+}
+
+int mrope_layout(const hip_paged_attention_mrope_f16_desc &d, Layout &l) {
+  if (d.page.do_rotary || d.page.rotary_interleaved)
+    return HIP_PAGED_ATTENTION_UNSUPPORTED;
+  if (d.rotary_dim <= 0 || (d.rotary_dim & 1) || d.rotary_dim > d.page.head_dim ||
+      d.max_position <= 0 || d.section_t < 0 || d.section_h < 0 || d.section_w < 0 ||
+      int64_t(d.section_t) + d.section_h + d.section_w != d.rotary_dim / 2 ||
+      (d.mrope_layout != 0 && d.mrope_layout != 1) || !std::isfinite(d.rotary_scale))
+    return HIP_PAGED_ATTENTION_INVALID_ARGUMENT;
+  const int rc=layout(d.page,l,true);
+  return rc ? rc : gqa_paged_fast_geometry(d.page) ? 0 : HIP_PAGED_ATTENTION_UNSUPPORTED;
+}
+
+int mrope_storage(const hip_paged_attention_mrope_f16_desc &d, const Layout &l,
+                  void *workspace, size_t bytes) {
+  if (!workspace || bytes < l.bytes) return HIP_PAGED_ATTENTION_WORKSPACE_TOO_SMALL;
+  if (reinterpret_cast<uintptr_t>(workspace) % kAlignment)
+    return HIP_PAGED_ATTENTION_INVALID_ARGUMENT;
+  size_t q_bytes, k_bytes, table_bytes, position_bytes, count;
+  if (!mul(l.query_bytes, 2, q_bytes) || !mul(l.new_bytes, 2, k_bytes) ||
+      !mul(size_t(d.max_position), size_t(d.rotary_dim / 2), count) ||
+      !mul(count, sizeof(float), table_bytes) ||
+      !mul(size_t(d.page.tokens), 3 * sizeof(int64_t), position_bytes))
+    return HIP_PAGED_ATTENTION_INVALID_ARGUMENT;
+  Range writes[4];
+  if (!range(d.page.k_pool, l.pool_bytes, writes[0]) ||
+      !range(d.page.v_pool, l.pool_bytes, writes[1]) ||
+      !range(d.page.o, l.query_bytes, writes[2]) || !range(workspace, l.bytes, writes[3]))
+    return HIP_PAGED_ATTENTION_INVALID_ARGUMENT;
+  for (int i = 0; i < 4; ++i)
+    if (writes[i].begin % (i == 3 ? kAlignment : 16))
+      return HIP_PAGED_ATTENTION_INVALID_ARGUMENT;
     else
-      out[d] = __float2half(sum);
+      for (int j = 0; j < i; ++j)
+        if (overlaps(writes[i], writes[j])) return HIP_PAGED_ATTENTION_INVALID_ARGUMENT;
+  const void *pointers[] = {d.q, d.k_new, d.page.v_new, d.page.block_table,
+      d.page.cum, d.page.past_seqlens, d.position_ids, d.cos_cache, d.sin_cache};
+  const size_t sizes[] = {q_bytes, k_bytes, l.new_bytes, l.table_bytes,
+      (size_t(d.page.batch) + 1) * sizeof(int32_t), size_t(d.page.batch) * sizeof(int32_t),
+      position_bytes, table_bytes, table_bytes};
+  for (int i = 0; i < 9; ++i) {
+    Range read;
+    const size_t alignment = i < 3 ? 16 : i == 6 ? 8 : 4;
+    if (!range(pointers[i], sizes[i], read) || read.begin % alignment)
+      return HIP_PAGED_ATTENTION_INVALID_ARGUMENT;
+    for (const auto &write : writes)
+      if (overlaps(read, write)) return HIP_PAGED_ATTENTION_INVALID_ARGUMENT;
   }
+  return HIP_PAGED_ATTENTION_SUCCESS;
 }
 
-// Merges the split partials of one (token, head) into the output row. Splits
-// past the end of the context were never written, so only the first
-// ceil((position + 1) / chunk) are read.
-__global__ void __launch_bounds__(kAttentionThreads)
-    paged_attention_reduce(const float *partials, __half *output,
-                           DeviceMeta meta, int batch, int num_heads,
-                           int head_size, int chunk, int splits) {
-  const int token = blockIdx.x;
-  const int head = blockIdx.y;
-  __half *out =
-      output + (static_cast<int64_t>(token) * num_heads + head) * head_size;
-  const int batch_index = find_batch(meta.cumulative, batch, token);
-  if (batch_index < 0) {
-    for (int d = threadIdx.x; d < head_size; d += blockDim.x)
-      out[d] = __float2half(0.f);
-    return;
-  }
-  const int position =
-      meta.past[batch_index] + (token - meta.cumulative[batch_index]);
-  const int used = min(splits, position / chunk + 1);
-  const int64_t stride = partial_stride(head_size);
-  const float *base =
-      partials + (static_cast<int64_t>(token) * num_heads + head) * splits *
-                     stride;
-  float global_max = -INFINITY;
-  for (int s = 0; s < used; ++s)
-    global_max = fmaxf(global_max, base[s * stride]);
-  float denom = 0.f;
-  if (global_max != -INFINITY) {
-    for (int s = 0; s < used; ++s) {
-      const float *p = base + s * stride;
-      if (p[0] != -INFINITY)
-        denom += p[1] * expf(p[0] - global_max);
+__device__ __forceinline__ int mrope_stream_index(int column,
+    const hip_paged_attention_mrope_f16_desc &d) {
+  if (d.mrope_layout == 0)
+    return column < d.section_t ? 0 : column < d.section_t + d.section_h ? 1 : 2;
+  if (column % 3 == 1 && column < 3LL * d.section_h) return 1;
+  if (column % 3 == 2 && column < 3LL * d.section_w) return 2;
+  return 0;
+}
+
+// D determines pair indexing, not attention tiling. Keep the shared GQA
+// arguments and dense kernel instantiations untouched. Query work requires
+// no request search: explicit MRoPE ids already name every packed token.
+template <int D>
+__global__ void mrope_cast_append(hip_paged_attention_mrope_f16_desc d,
+                                 GqaPagedArgs pg, __half *query) {
+  if (*pg.status) return;
+  constexpr int pairs = D / 2;
+  const size_t query_pairs = size_t(d.page.tokens) * d.page.num_heads * pairs;
+  const size_t work = query_pairs + size_t(d.page.tokens) * d.page.kv_num_heads * pairs;
+  const int rotary_pairs = d.rotary_dim / 2;
+  for (size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+       i < work; i += size_t(gridDim.x) * blockDim.x) {
+    const bool is_query = i < query_pairs;
+    const size_t pair = is_query ? i : i - query_pairs;
+    const int column = int(pair % pairs);
+    const size_t token_head = pair / pairs;
+    const int heads = is_query ? d.page.num_heads : d.page.kv_num_heads;
+    const int token = int(token_head / heads);
+    const size_t source = token_head * D;
+    const float *input = (is_query ? d.q : d.k_new) + source;
+    size_t destination = source;
+    if (!is_query) {
+      int b = 0;
+      while (d.page.cum[b + 1] <= token) ++b;
+      const int position = d.page.past_seqlens[b] + token - d.page.cum[b];
+      destination = pg.offset(b, position, int(token_head % heads), D);
     }
-  }
-  for (int d = threadIdx.x; d < head_size; d += blockDim.x) {
-    float sum = 0.f;
-    if (denom > 0.f) {
-      for (int s = 0; s < used; ++s) {
-        const float *p = base + s * stride;
-        if (p[0] != -INFINITY)
-          sum += p[2 + d] * expf(p[0] - global_max);
+    __half *output = (is_query ? query : static_cast<__half *>(d.page.k_pool)) + destination;
+    if (column < rotary_pairs) {
+      const float x = input[column], y = input[column + rotary_pairs];
+      float first = x, second = y;
+      const int stream = mrope_stream_index(column, d);
+      const int64_t position = d.position_ids[size_t(stream) * d.page.tokens + token];
+      if (position >= 0 && position < d.max_position) {
+        const size_t angle = size_t(position) * rotary_pairs + column;
+        const float co = d.cos_cache[angle] * d.rotary_scale;
+        const float si = d.sin_cache[angle] * d.rotary_scale;
+        // Match the standalone FP32 MRoPE contraction order. Merely writing
+        // equivalent expressions lets instruction selection contract the other
+        // product, which can cross an FP16 rounding midpoint after fusion.
+        float y_sin = y * si, y_cos = y * co;
+        asm("" : "+v"(y_sin), "+v"(y_cos));
+        first = fmaf(x, co, -y_sin);
+        second = fmaf(x, si, y_cos);
       }
-      sum /= denom;
-    }
-    out[d] = __float2half(sum);
-  }
-}
-
-// ---------------------------------------------------------------------------
-// Tiled WMMA prefill for head_size 256 (FlashAttention-2 style).
-//
-// A block owns 16 consecutive query rows of one sequence and HB query heads of
-// one KV group. ND waves per head split the head dimension, sum their partial
-// scores through shared memory and each keep the online softmax state of the
-// same 16 queries. Every K/V tile is staged once in shared memory for the
-// whole block, so history is read once per 16 * HB query rows instead of once
-// per (query, head). Scores are computed transposed (S^T = K Q^T) so that a
-// lane owns one query and P^T feeds the value GEMM straight from registers.
-// A K/V tile never crosses a cache block (block_size is a multiple of BKV), so
-// each tile is a run of rows at a fixed stride of kv_heads * head_size.
-// ---------------------------------------------------------------------------
-typedef _Float16 half16_t __attribute__((ext_vector_type(HIPDNN_WMMA_FRAG_ELEMS)));
-typedef _Float16 half16_raw_t __attribute__((ext_vector_type(16)));
-typedef float float8_t __attribute__((ext_vector_type(8)));
-
-constexpr int kFlashHeadSize = 256;
-constexpr int kFlashQueryRows = 16;
-
-#define PA_HALF16_LOAD(ptr, pair)                                              \
-  (*reinterpret_cast<const half16_t *>((ptr) + hipdnn_wmma_k_off(pair)))
-#define PA_HALF16_RAW_LOAD(ptr) (*reinterpret_cast<const half16_raw_t *>(ptr))
-
-// Exchanges a value with lane ^ 16 on the VALU. The inline-asm copy keeps the
-// compiler from dual-issuing the move with an unrelated one, which can read a
-// stale source on gfx11.
-__device__ __forceinline__ int swap_halves(int x) {
-#if HIPDNN_HAS_WMMA && HIPDNN_WMMA_FRAG_ELEMS != 8
-  int old;
-  asm("v_mov_b32 %0, %1" : "=v"(old) : "v"(x));
-  return __builtin_amdgcn_permlanex16(old, x, 0x76543210u, 0xfedcba98u, false,
-                                      false);
-#elif HIPDNN_HAS_WMMA
-  return __builtin_amdgcn_permlanex16(x, x, 0x76543210u, 0xfedcba98u, false,
-                                      false);
-#else
-  return __shfl_xor(x, 16);
-#endif
-}
-__device__ __forceinline__ float swap_halves(float x) {
-  return __builtin_bit_cast(float, swap_halves(__builtin_bit_cast(int, x)));
-}
-__device__ __forceinline__ bool wave_any(bool p) {
-#if HIPDNN_HAS_WMMA
-  return __builtin_amdgcn_ballot_w32(p) != 0;
-#else
-  return __any(p);
-#endif
-}
-
-// With 16-half fragments the K and V tiles are prefetched one after the other
-// to stay inside the register budget; with 8-half fragments both fit.
-#if HIPDNN_WMMA_FRAG_ELEMS == 8
-constexpr bool kSplitKv = false;
-constexpr int kFragRing = 3;
-#else
-constexpr bool kSplitKv = true;
-constexpr int kFragRing = 2;
-#endif
-
-// Feeds NF operand fragments to use(f, frag) in order with at most RING reads
-// issued ahead of the WMMA that consumes them.
-template <int NF, typename Frag, int RING, typename Load, typename Use>
-__device__ __forceinline__ void frag_stream(Load &&load, Use &&use) {
-  constexpr int R = RING < NF ? RING : NF;
-  typedef int dw_t __attribute__((ext_vector_type(sizeof(Frag) / 4)));
-  dw_t ring[R];
-#pragma unroll
-  for (int f = 0; f < R; ++f)
-    ring[f] = __builtin_bit_cast(dw_t, load(f));
-#pragma unroll
-  for (int f = 0; f < NF; ++f) {
-    dw_t x = ring[f % R];
-    if (f + R < NF)
-      ring[f % R] = __builtin_bit_cast(dw_t, load(f + R));
-    asm("" : "+v"(x));
-    use(f, __builtin_bit_cast(Frag, x));
-#if HIPDNN_HAS_WMMA
-    __builtin_amdgcn_sched_barrier(0);
-#endif
-  }
-}
-
-// Stages a BKV-key K tile (row-major in LDS) and V tile (transposed in LDS)
-// with a row stride in global memory. Each tile is BKV * D / 16 chunks of 16
-// halves spread over the NT threads of the block; K chunk i is column i % 16
-// of row i / 16, V chunk j is key j % BKV of head-dim chunk j / BKV.
-template <int BKV, int D, int NT, int VT_STR, int K_STR>
-struct PagedKvStage {
-  static constexpr int D_TILES = D / 16;
-  static constexpr int kChunks = BKV * D_TILES;
-  static constexpr int kPerThr = (kChunks + NT - 1) / NT;
-  static constexpr int kKRowsPerStep = NT / D_TILES;
-  static_assert(kChunks % 32 == 0 && NT % 32 == 0 && NT % BKV == 0 &&
-                    NT % D_TILES == 0,
-                "chunk ownership must be wave-uniform");
-  static_assert(NT < 2 * kChunks, "every thread stages both K and V");
-
-  int tid;
-  int wave_lo;
-  int k_row0;
-  int k_col;
-  int v_key;
-  int v_col;
-  int vt0, vt1;
-
-  __device__ PagedKvStage(int tid_, int wave_id)
-      : tid(tid_), wave_lo(32 * wave_id) {
-    k_row0 = tid / D_TILES;
-    k_col = (tid % D_TILES) * 16;
-    v_key = tid % BKV;
-    v_col = (tid / BKV) * 16;
-    const int row0 = (tid / BKV) * 16 * VT_STR;
-#if HIPDNN_WMMA_FRAG_ELEMS != 8
-    // On the 16-half encoding a 16-key block of a V^T row stores the 8 keys of
-    // parity (row & 1) first, which is the K order the P^T operand uses.
-    const int kb = (v_key & ~15) | ((v_key & 15) >> 1);
-    vt0 = row0 + kb + ((v_key & 1) << 3);
-    vt1 = row0 + kb + (((v_key & 1) ^ 1) << 3);
-#else
-    vt0 = vt1 = row0 + v_key;
-#endif
-  }
-
-  __device__ bool has(int r) const {
-    if ((r + 1) * NT <= kChunks)
-      return true;
-    return r * NT + wave_lo < kChunks;
-  }
-
-  // A tail tile (one reaching past the sequence end) reads its rows past the
-  // end from the last valid key: K is masked afterwards, V is zeroed.
-  template <bool TAIL>
-  __device__ half16_raw_t loadK(const _Float16 *tile, int stride, int r,
-                                int last_row) const {
-    if (!has(r))
-      return half16_raw_t{};
-    int row = k_row0 + r * kKRowsPerStep;
-    if constexpr (TAIL)
-      row = min(row, last_row);
-    return PA_HALF16_RAW_LOAD(tile + row * stride + k_col);
-  }
-  template <bool TAIL>
-  __device__ half16_raw_t loadV(const _Float16 *tile, int stride, int r,
-                                int last_row) const {
-    if (!has(r))
-      return half16_raw_t{};
-    const int key = TAIL ? min(v_key, last_row) : v_key;
-    const half16_raw_t v = PA_HALF16_RAW_LOAD(
-        tile + key * stride + r * (NT / BKV) * 16 + v_col);
-    if constexpr (TAIL)
-      return v_key <= last_row ? v : half16_raw_t{};
-    return v;
-  }
-
-  __device__ void storeK(_Float16 *K_lds, int r, const half16_raw_t &v) const {
-    if (!has(r))
-      return;
-    const int off = tid * 16 + (tid / D_TILES) * 8 + r * NT * 16 +
-                    r * (NT / D_TILES) * 8;
-    *reinterpret_cast<half16_raw_t *>(&K_lds[off]) = v;
-  }
-  __device__ void storeV(_Float16 *V_lds, int r, const half16_raw_t &v) const {
-    if (!has(r))
-      return;
-    const int o = r * (NT / BKV) * 16 * VT_STR;
-#pragma unroll
-    for (int c = 0; c < 16; ++c)
-      V_lds[((c & 1) ? vt1 : vt0) + o + c * VT_STR] = v[c];
-  }
-};
-
-constexpr size_t flash_smem_bytes(int bkv, int nd, int hb) {
-  return static_cast<size_t>(kFlashHeadSize) * (bkv + 8) * sizeof(_Float16) +
-         static_cast<size_t>(bkv) * (kFlashHeadSize + 8) * sizeof(_Float16) +
-         (nd > 1 ? static_cast<size_t>(hb) * nd * bkv * 16 * sizeof(float) : 0);
-}
-
-template <int BKV, int ND, int HB>
-__global__ void __launch_bounds__(32 * ND * HB)
-    paged_flash_prefill(const _Float16 *__restrict__ Q,
-                        const _Float16 *__restrict__ key_cache,
-                        const _Float16 *__restrict__ value_cache,
-                        _Float16 *__restrict__ O, DeviceMeta meta, int batch,
-                        int Hq, int G, int max_blocks, int block_size,
-                        int cache_slots, int nqb, float scale,
-                        float *__restrict__ partials, int split_tiles) {
-#if HIPDNN_HAS_WMMA
-  constexpr int D = kFlashHeadSize;
-  constexpr int NW = ND * HB;
-  constexpr int kWmmaTile = 16;
-  constexpr int S_TILES_J = BKV / kWmmaTile;
-  constexpr int D_TILES = D / kWmmaTile;
-  constexpr int DT = D_TILES / ND;
-  static_assert(DT * ND == D_TILES, "ND must divide the head dim tiles");
-  constexpr int VT_STR = BKV + 8;
-  constexpr int K_STR = D + 8;
-  constexpr int kAcc = 8;
-  constexpr float kLog2e = 1.4426950408889634f;
-
-  // Query heads of one KV group are adjacent so they stream the same K/V
-  // through L2 together; query tiles run last-first because under the causal
-  // mask they walk the most keys.
-  const int cpg = (Hq / G) / HB;
-  // With `partials` set the grid is replicated once per slice of the key
-  // range; the slice index is the slowest-varying part of the block id.
-  const int base_grid = (Hq / HB) * nqb;
-  const int split = static_cast<int>(blockIdx.x) / base_grid;
-  const int bid = static_cast<int>(blockIdx.x) - split * base_grid;
-  const int qb = (bid / cpg) % nqb;
-  const int chunk = (bid / (cpg * nqb)) * cpg + bid % cpg;
-
-  int total_tiles = 0;
-  for (int b = 0; b < batch; ++b)
-    total_tiles +=
-        (meta.cumulative[b + 1] - meta.cumulative[b] + kFlashQueryRows - 1) /
-        kFlashQueryRows;
-  if (qb >= total_tiles)
-    return;
-  int tile = total_tiles - 1 - qb;
-  int batch_index = 0;
-  for (int b = 0; b < batch; ++b) {
-    const int n = (meta.cumulative[b + 1] - meta.cumulative[b] +
-                   kFlashQueryRows - 1) / kFlashQueryRows;
-    if (tile < n) {
-      batch_index = b;
-      break;
-    }
-    tile -= n;
-  }
-  const int seq_begin = meta.cumulative[batch_index];
-  const int sq = meta.cumulative[batch_index + 1] - seq_begin;
-  const int past_len = meta.past[batch_index];
-  const int skv = past_len + sq;
-
-  const int wave_id = __builtin_amdgcn_readfirstlane(threadIdx.x / 32);
-  const int g = wave_id % ND;
-  const int hb = wave_id / ND;
-  const int head_q = __builtin_amdgcn_readfirstlane(chunk * HB + hb);
-  const int head_kv = __builtin_amdgcn_readfirstlane(chunk / cpg);
-  const int q_start = tile * kFlashQueryRows;
-  const int dt0 = g * DT;
-  const int kv_width = G * D;
-
-  const int tid = threadIdx.x;
-  const int lane_id = tid % 32;
-  const int wmma_lane = lane_id % kWmmaTile;
-  const int pair = lane_id / kWmmaTile;
-
-  extern __shared__ char smem_flash[];
-  _Float16 *V_lds = reinterpret_cast<_Float16 *>(smem_flash);
-  _Float16 *K_lds = V_lds + D * VT_STR;
-  float *Sp = reinterpret_cast<float *>(K_lds + BKV * K_STR);
-
-  half16_t Q_reg[DT];
-  {
-    const int q_pos = q_start + wmma_lane;
-    const bool valid = q_pos < sq;
-    const size_t q_row = (static_cast<size_t>(seq_begin + (valid ? q_pos : 0)) *
-                              Hq + head_q) * D;
-#pragma unroll
-    for (int tk = 0; tk < DT; ++tk)
-      Q_reg[tk] = valid ? PA_HALF16_LOAD(&Q[q_row + (dt0 + tk) * 16], pair)
-                        : half16_t{};
-  }
-
-  float8_t O_frag[DT] = {};
-  float m_reg = -INFINITY, l_reg = 0.0f;
-  const int abs_q = past_len + q_start + wmma_lane;
-
-  const int kv_max = (skv - 1 < past_len + q_start + kFlashQueryRows - 1)
-                         ? (skv - 1)
-                         : (past_len + q_start + kFlashQueryRows - 1);
-  const int num_tiles = kv_max / BKV + 1;
-  const int t_begin = split * split_tiles;
-  if (t_begin >= num_tiles)
-    return;
-  const int t_end = min(num_tiles, t_begin + split_tiles);
-
-  using Stage = PagedKvStage<BKV, D, 32 * NW, VT_STR, K_STR>;
-  constexpr int kPerThr = Stage::kPerThr;
-  constexpr int kPf = kPerThr > 4 ? 4 : kPerThr;
-  const Stage st(tid, wave_id);
-  typedef half16_raw_t Chunks[kPf];
-  auto tile_ptr = [&](const _Float16 *cache, int kv0) {
-    int slot = physical_slot(meta.block_table, max_blocks, block_size,
-                             batch_index, kv0);
-    if (slot < 0 || slot + BKV > cache_slots)
-      slot = 0;
-    return cache + static_cast<size_t>(slot) * kv_width + head_kv * D;
-  };
-  auto load_k = [&](Chunks &dst, int kv0) {
-    const _Float16 *t = tile_ptr(key_cache, kv0);
-    if (kv0 + BKV <= skv) {
-#pragma unroll
-      for (int r = 0; r < kPf; ++r)
-        dst[r] = st.template loadK<false>(t, kv_width, r, 0);
+      // The removed FP32 MRoPE tensor was a rounding boundary. Preserve it
+      // before truncating to FP16, rather than contracting into a half FMA.
+      asm("" : "+v"(first), "+v"(second));
+      output[column] = __float2half_rn(first);
+      output[column + rotary_pairs] = __float2half_rn(second);
     } else {
-#pragma unroll
-      for (int r = 0; r < kPf; ++r)
-        dst[r] = st.template loadK<true>(t, kv_width, r, skv - kv0 - 1);
+      const int channel = d.rotary_dim + 2 * (column - rotary_pairs);
+      const float2 value = *reinterpret_cast<const float2 *>(input + channel);
+      *reinterpret_cast<__half2 *>(output + channel) = __floats2half2_rn(value.x, value.y);
     }
-  };
-  auto load_v = [&](Chunks &dst, int kv0) {
-    const _Float16 *t = tile_ptr(value_cache, kv0);
-    if (kv0 + BKV <= skv) {
-#pragma unroll
-      for (int r = 0; r < kPf; ++r)
-        dst[r] = st.template loadV<false>(t, kv_width, r, 0);
-    } else {
-#pragma unroll
-      for (int r = 0; r < kPf; ++r)
-        dst[r] = st.template loadV<true>(t, kv_width, r, skv - kv0 - 1);
-    }
-  };
-  // At most kPf chunks per thread are prefetched; the rest load at commit.
-  auto commit_k = [&](const Chunks &src, int kv0) {
-#pragma unroll
-    for (int r = 0; r < kPf; ++r)
-      st.storeK(K_lds, r, src[r]);
-    if constexpr (kPerThr > kPf) {
-      const bool tail = kv0 + BKV > skv;
-      const _Float16 *t = tile_ptr(key_cache, kv0);
-#pragma unroll
-      for (int r = kPf; r < kPerThr; ++r)
-        st.storeK(K_lds, r,
-                  tail ? st.template loadK<true>(t, kv_width, r, skv - kv0 - 1)
-                       : st.template loadK<false>(t, kv_width, r, 0));
-    }
-  };
-  auto commit_v = [&](const Chunks &src, int kv0) {
-#pragma unroll
-    for (int r = 0; r < kPf; ++r)
-      st.storeV(V_lds, r, src[r]);
-    if constexpr (kPerThr > kPf) {
-      const bool tail = kv0 + BKV > skv;
-      const _Float16 *t = tile_ptr(value_cache, kv0);
-#pragma unroll
-      for (int r = kPf; r < kPerThr; ++r)
-        st.storeV(V_lds, r,
-                  tail ? st.template loadV<true>(t, kv_width, r, skv - kv0 - 1)
-                       : st.template loadV<false>(t, kv_width, r, 0));
-    }
-  };
-  const _Float16 *K_frag_base = &K_lds[wmma_lane * K_STR + dt0 * 16];
-  const _Float16 *V_frag_base = &V_lds[(dt0 * 16 + wmma_lane) * VT_STR];
-  Chunks pf, pv;
-  const int kv_begin = t_begin * BKV;
-  load_k(pf, kv_begin);
-  load_v(pv, kv_begin);
-  commit_k(pf, kv_begin);
-  commit_v(pv, kv_begin);
-  __syncthreads();
-  if (t_end - t_begin > 1) {
-    load_k(pf, kv_begin + BKV);
-    if constexpr (!kSplitKv)
-      load_v(pv, kv_begin + BKV);
-  }
-
-  for (int t = t_begin; t < t_end; ++t) {
-    const int kv0 = t * BKV;
-
-    float8_t S_reg[S_TILES_J];
-#pragma unroll
-    for (int sj = 0; sj < S_TILES_J; ++sj)
-      S_reg[sj] = float8_t{};
-    frag_stream<S_TILES_J * DT, half16_t, kFragRing>(
-        [&](int f) {
-          return PA_HALF16_LOAD(
-              &K_frag_base[(f % S_TILES_J) * 16 * K_STR + (f / S_TILES_J) * 16],
-              pair);
-        },
-        [&](int f, const half16_t &k_frag) {
-          S_reg[f % S_TILES_J] = HIPDNN_WMMA_F32_16X16X16_F16(
-              k_frag, Q_reg[f / S_TILES_J], S_reg[f % S_TILES_J]);
-        });
-
-    // The barrier that publishes the partial scores also means every wave is
-    // past this tile's K, so the next K goes in and the next V is fetched
-    // while this tile finishes.
-    if constexpr (ND > 1) {
-#pragma unroll
-      for (int sj = 0; sj < S_TILES_J; ++sj)
-        *reinterpret_cast<float8_t *>(
-            &Sp[(((hb * ND + g) * S_TILES_J + sj) * 32 + lane_id) * kAcc]) =
-            S_reg[sj];
-    }
-    __syncthreads();
-    if constexpr (kSplitKv) {
-      if (t + 1 < t_end) {
-        commit_k(pf, kv0 + BKV);
-        load_v(pf, kv0 + BKV);
-      }
-    }
-    if constexpr (ND > 1) {
-#pragma unroll
-      for (int g2 = 0; g2 < ND; ++g2) {
-        if (g2 == g)
-          continue;
-#pragma unroll
-        for (int sj = 0; sj < S_TILES_J; ++sj) {
-          const float8_t o = *reinterpret_cast<const float8_t *>(
-              &Sp[(((hb * ND + g2) * S_TILES_J + sj) * 32 + lane_id) * kAcc]);
-          S_reg[sj] += o;
-        }
-      }
-    }
-
-    // Only tiles crossing the causal diagonal or the sequence end need a mask.
-    const bool need_mask =
-        (kv0 + BKV > skv) || (kv0 + BKV - 1 > past_len + q_start);
-    if (need_mask) {
-#pragma unroll
-      for (int sj = 0; sj < S_TILES_J; ++sj)
-#pragma unroll
-        for (int e = 0; e < kAcc; ++e) {
-          const int kv_pos = kv0 + sj * 16 + hipdnn_wmma_acc_row(pair, e);
-          if (kv_pos >= skv || kv_pos > abs_q)
-            S_reg[sj][e] = -INFINITY;
-        }
-    }
-
-    // Scores are unscaled; m_reg is kept in scaled log2 units.
-    const float c = scale * kLog2e;
-    half16_t Pb[S_TILES_J];
-    float rmax = -INFINITY;
-#pragma unroll
-    for (int sj = 0; sj < S_TILES_J; ++sj)
-#pragma unroll
-      for (int e = 0; e < kAcc; ++e)
-        rmax = fmaxf(rmax, S_reg[sj][e]);
-    rmax = fmaxf(rmax, swap_halves(rmax));
-    const float m_new = fmaxf(m_reg, rmax * c);
-    // A slice that starts past a row's last visible key sees only masked
-    // scores for that row; keep the subtraction finite so it contributes zero.
-    const float m_sub = (m_new == -INFINITY) ? 0.0f : m_new;
-    const float corr = __builtin_amdgcn_exp2f(m_reg - m_sub);
-    float rsum = 0.0f;
-#pragma unroll
-    for (int sj = 0; sj < S_TILES_J; ++sj) {
-      _Float16 own[kAcc];
-#pragma unroll
-      for (int e = 0; e < kAcc; ++e) {
-        const float p = __builtin_amdgcn_exp2f(fmaf(S_reg[sj][e], c, -m_sub));
-        rsum += p;
-        own[e] = static_cast<_Float16>(p);
-      }
-#if HIPDNN_WMMA_GFX12
-#pragma unroll
-      for (int e = 0; e < kAcc; ++e)
-        Pb[sj][e] = own[e];
-#else
-      // A lane holds keys 2e + pair; the B operand needs all 16 keys of the
-      // block, so the other parity comes from lane ^ 16.
-      typedef _Float16 half2v_t __attribute__((ext_vector_type(2)));
-      typedef int int8v_t __attribute__((ext_vector_type(8)));
-      int8v_t pk;
-#pragma unroll
-      for (int j = 0; j < kAcc / 2; ++j)
-        pk[j] = __builtin_bit_cast(int, half2v_t{own[2 * j], own[2 * j + 1]});
-#pragma unroll
-      for (int j = 0; j < kAcc / 2; ++j)
-        pk[kAcc / 2 + j] = swap_halves(pk[j]);
-      Pb[sj] = __builtin_bit_cast(half16_t, pk);
-#endif
-    }
-    rsum += swap_halves(rsum);
-    m_reg = m_new;
-    l_reg = corr * l_reg + rsum;
-
-    if (wave_any(corr != 1.0f)) {
-#pragma unroll
-      for (int tj = 0; tj < DT; ++tj)
-#pragma unroll
-        for (int e = 0; e < kAcc; ++e)
-          O_frag[tj][e] *= corr;
-    }
-
-    frag_stream<DT * S_TILES_J, half16_t, kFragRing>(
-        [&](int f) {
-          return PA_HALF16_LOAD(
-              &V_frag_base[(f % DT) * 16 * VT_STR + (f / DT) * 16], pair);
-        },
-        [&](int f, const half16_t &v_frag) {
-          O_frag[f % DT] = HIPDNN_WMMA_F32_16X16X16_F16(v_frag, Pb[f / DT],
-                                                        O_frag[f % DT]);
-        });
-    __syncthreads();  // V_lds and Sp are reused by the next tile
-    if constexpr (kSplitKv) {
-      if (t + 1 < t_end) {
-        commit_v(pf, kv0 + BKV);
-        if (t + 2 < t_end)
-          load_k(pf, kv0 + 2 * BKV);
-      }
-    } else {
-      if (t + 1 < t_end) {
-        commit_k(pf, kv0 + BKV);
-        commit_v(pv, kv0 + BKV);
-        __syncthreads();
-        if (t + 2 < t_end) {
-          load_k(pf, kv0 + 2 * BKV);
-          load_v(pv, kv0 + 2 * BKV);
-        }
-      }
-    }
-  }
-
-  const int q_pos = q_start + wmma_lane;
-  if (partials) {
-    if (q_pos < sq) {
-      const size_t splits = gridDim.x / base_grid;
-      float *part =
-          partials +
-          ((static_cast<size_t>(seq_begin + q_pos) * Hq + head_q) * splits +
-           split) *
-              partial_stride(D);
-#pragma unroll
-      for (int tj = 0; tj < DT; ++tj)
-#pragma unroll
-        for (int e = 0; e < kAcc; ++e)
-          part[2 + (dt0 + tj) * 16 + hipdnn_wmma_acc_row(pair, e)] =
-              O_frag[tj][e];
-      if (g == 0 && pair == 0) {
-        part[0] = m_reg;
-        part[1] = l_reg;
-      }
-    }
-    return;
-  }
-  const float inv_l = 1.0f / fmaxf(l_reg, 1e-6f);
-  if (q_pos < sq) {
-    _Float16 *o_row =
-        &O[(static_cast<size_t>(seq_begin + q_pos) * Hq + head_q) * D];
-#pragma unroll
-    for (int tj = 0; tj < DT; ++tj)
-#pragma unroll
-      for (int e = 0; e < kAcc; ++e)
-        o_row[(dt0 + tj) * 16 + hipdnn_wmma_acc_row(pair, e)] =
-            static_cast<_Float16>(O_frag[tj][e] * inv_l);
-  }
-#else
-  __builtin_trap();
-#endif
-}
-
-// Merges the key-range slices written by paged_flash_prefill. Partial maxima
-// are in scaled log2 units. A slice is only read when it can hold a visible
-// key of the row.
-__global__ void __launch_bounds__(kAttentionThreads)
-    paged_flash_reduce(const float *partials, __half *output, DeviceMeta meta,
-                       int batch, int num_heads, int splits, int split_keys) {
-  const int token = blockIdx.x;
-  const int head = blockIdx.y;
-  __half *out = output + (static_cast<int64_t>(token) * num_heads + head) *
-                             kFlashHeadSize;
-  const int batch_index = find_batch(meta.cumulative, batch, token);
-  if (batch_index < 0) {
-    for (int d = threadIdx.x; d < kFlashHeadSize; d += blockDim.x)
-      out[d] = __float2half(0.f);
-    return;
-  }
-  const int position =
-      meta.past[batch_index] + (token - meta.cumulative[batch_index]);
-  const int used = min(splits, position / split_keys + 1);
-  const int64_t stride = partial_stride(kFlashHeadSize);
-  const float *base =
-      partials + (static_cast<int64_t>(token) * num_heads + head) * splits *
-                     stride;
-  float global_max = -INFINITY;
-  for (int s = 0; s < used; ++s)
-    global_max = fmaxf(global_max, base[s * stride]);
-  float denom = 0.f;
-  if (global_max != -INFINITY) {
-    for (int s = 0; s < used; ++s) {
-      const float *p = base + s * stride;
-      if (p[0] != -INFINITY)
-        denom += p[1] * __builtin_amdgcn_exp2f(p[0] - global_max);
-    }
-  }
-  for (int d = threadIdx.x; d < kFlashHeadSize; d += blockDim.x) {
-    float sum = 0.f;
-    if (denom > 0.f) {
-      for (int s = 0; s < used; ++s) {
-        const float *p = base + s * stride;
-        if (p[0] != -INFINITY)
-          sum += p[2 + d] * __builtin_amdgcn_exp2f(p[0] - global_max);
-      }
-      sum /= denom;
-    }
-    out[d] = __float2half(sum);
-  }
-}
-
-struct FlashConfig {
-  int nd;
-  int hb;
-  int bkv;
-};
-
-// The history a block walks is cut into slices of at most this many keys so
-// that the K/V working set live at once stays within the last-level cache; the
-// slices are merged by paged_flash_reduce. The slice count follows the cache
-// capacity, so a history that fits one slice takes the unsplit path.
-constexpr int kFlashSplitKeys = 8192;
-constexpr size_t kMaxFlashPartialBytes = 512u << 20;
-constexpr int kNoSplitTiles = 1 << 28;
-
-struct FlashSplitPlan {
-  int splits;
-  int split_tiles;
-  size_t partial_bytes;
-};
-
-FlashSplitPlan plan_flash_splits(int64_t num_tokens, int num_heads, int bkv,
-                                 int block_size, int max_blocks) {
-  int keys = kFlashSplitKeys;
-  const int64_t capacity = static_cast<int64_t>(max_blocks) * block_size;
-  const size_t per_split = static_cast<size_t>(num_tokens) * num_heads *
-                           partial_stride(kFlashHeadSize) * sizeof(float);
-  int64_t splits = (capacity + keys - 1) / keys;
-  const int64_t budget =
-      static_cast<int64_t>(kMaxFlashPartialBytes / per_split);
-  if (splits > budget && budget >= 1) {
-    splits = budget;
-    keys = static_cast<int>((capacity + splits - 1) / splits);
-  }
-  keys = (keys + bkv - 1) / bkv * bkv;
-  splits = (capacity + keys - 1) / keys;
-  if (splits <= 1 || splits > budget || keys <= 0)
-    return {1, kNoSplitTiles, 0};
-  return {static_cast<int>(splits), keys / bkv, per_split * splits};
-}
-
-// Picks the head grouping and the number of waves per head. Three heads with
-// four waves per head keeps the accumulators and query fragments of each wave
-// small enough to stay in registers; wider groupings spill. Returns false when
-// the shape has no tiled path (the caller falls back to the per-token kernel).
-bool pick_flash_config(int num_heads, int kv_heads, int head_size,
-                       int block_size, FlashConfig *cfg) {
-  if (head_size != kFlashHeadSize)
-    return false;
-  const int group = num_heads / kv_heads;
-  const int bkv = 32;
-  if (block_size % bkv != 0)
-    return false;
-  FlashConfig c{2, 1, bkv};
-  if (group % 3 == 0)
-    c = FlashConfig{4, 3, bkv};
-  else if (group % 2 == 0)
-    c = FlashConfig{2, 2, bkv};
-  *cfg = c;
-  return true;
-}
-
-// The tiled kernels use WMMA, which gfx11 and gfx12 provide.
-bool device_has_wmma() {
-  int device = 0;
-  if (hipGetDevice(&device) != hipSuccess)
-    return false;
-  static std::mutex mutex;
-  static std::unordered_map<int, bool> cache;
-  std::lock_guard<std::mutex> lock(mutex);
-  const auto it = cache.find(device);
-  if (it != cache.end())
-    return it->second;
-  hipDeviceProp_t prop;
-  bool ok = false;
-  if (hipGetDeviceProperties(&prop, device) == hipSuccess)
-    ok = std::strncmp(prop.gcnArchName, "gfx11", 5) == 0 ||
-         std::strncmp(prop.gcnArchName, "gfx12", 5) == 0;
-  cache[device] = ok;
-  return ok;
-}
-
-template <int BKV, int ND, int HB>
-hipError_t launch_flash(hipStream_t stream, const FlashConfig &cfg,
-                        const void *query, const void *key_cache,
-                        const void *value_cache, void *output,
-                        const DeviceMeta &meta, int64_t num_tokens, int batch,
-                        int num_heads, int kv_heads, int block_size,
-                        int max_blocks, int cache_slots, float scale,
-                        float *partials_scratch,
-                        size_t partials_scratch_bytes) {
-  const int nqb = static_cast<int>(
-      (num_tokens + kFlashQueryRows - 1) / kFlashQueryRows + batch);
-  FlashSplitPlan plan =
-      plan_flash_splits(num_tokens, num_heads, BKV, block_size, max_blocks);
-  float *partials = nullptr;
-  if (plan.splits > 1 && plan.partial_bytes <= partials_scratch_bytes)
-    partials = partials_scratch;
-  else
-    plan = {1, kNoSplitTiles, 0};
-  const int64_t grid =
-      static_cast<int64_t>(num_heads / HB) * nqb * plan.splits;
-  if (grid > 2147483647)
-    return hipErrorInvalidValue;
-  paged_flash_prefill<BKV, ND, HB>
-      <<<dim3(static_cast<unsigned>(grid)), dim3(32 * ND * HB),
-         flash_smem_bytes(BKV, ND, HB), stream>>>(
-          static_cast<const _Float16 *>(query),
-          static_cast<const _Float16 *>(key_cache),
-          static_cast<const _Float16 *>(value_cache),
-          static_cast<_Float16 *>(output), meta, batch, num_heads, kv_heads,
-          max_blocks, block_size, cache_slots, nqb, scale, partials,
-          plan.split_tiles);
-  hipError_t err = hipGetLastError();
-  if (partials && err == hipSuccess) {
-    paged_flash_reduce<<<dim3(static_cast<unsigned>(num_tokens),
-                              static_cast<unsigned>(num_heads)),
-                         dim3(kAttentionThreads), 0, stream>>>(
-        partials, static_cast<__half *>(output), meta, batch, num_heads,
-        plan.splits, plan.split_tiles * BKV);
-    err = hipGetLastError();
-  }
-  return err;
-}
-
-hipError_t dispatch_flash(hipStream_t stream, const FlashConfig &cfg,
-                          const void *query, const void *key_cache,
-                          const void *value_cache, void *output,
-                          const DeviceMeta &meta, int64_t num_tokens,
-                          int batch, int num_heads, int kv_heads,
-                          int block_size, int max_blocks, int cache_slots,
-                          float scale, float *partials_scratch,
-                          size_t partials_scratch_bytes) {
-#define PA_LAUNCH(ND_, HB_)                                                    \
-  launch_flash<32, ND_, HB_>(stream, cfg, query, key_cache, value_cache,      \
-                             output, meta, num_tokens, batch, num_heads,       \
-                             kv_heads, block_size, max_blocks, cache_slots,    \
-                             scale, partials_scratch, partials_scratch_bytes)
-  if (cfg.nd == 4 && cfg.hb == 3)
-    return PA_LAUNCH(4, 3);
-  if (cfg.hb == 2)
-    return PA_LAUNCH(2, 2);
-  return PA_LAUNCH(2, 1);
-#undef PA_LAUNCH
-}
-
-// Decode-sized attention for head_size 256 on wave32 devices. A block owns HB
-// query heads of one KV group, so each K/V row is read once for all of them.
-// 16 lanes cover one position (16 contiguous dims each, two 16-byte loads per
-// row), which makes a wave work on two positions at once and keeps the score
-// reduction to four shuffle steps. Every 16-lane group runs its own online
-// softmax over the positions it visits and the groups are merged through
-// shared memory. As in paged_attention_fp16, `partials` selects a slice of
-// the context by blockIdx.z and defers the normalization to the reduce kernel.
-constexpr int kGroupedLanes = 16;
-constexpr int kGroupedDims = kFlashHeadSize / kGroupedLanes;
-constexpr int kGroupedThreads = 256;
-constexpr int kGroupedGroups = kGroupedThreads / kGroupedLanes;
-constexpr int kMaxGroupedHeads = 3;
-
-constexpr size_t grouped_smem_bytes(int hb) {
-  return (static_cast<size_t>(hb) * kGroupedGroups * kFlashHeadSize +
-          2 * static_cast<size_t>(hb) * kGroupedGroups) *
-         sizeof(float);
-}
-
-__device__ __forceinline__ void load_dims(const __half *src,
-                                          float (&out)[kGroupedDims]) {
-  const uint4 lo = reinterpret_cast<const uint4 *>(src)[0];
-  const uint4 hi = reinterpret_cast<const uint4 *>(src)[1];
-  const uint32_t words[8] = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
-#pragma unroll
-  for (int i = 0; i < 8; ++i) {
-    const float2 f = __half22float2(__builtin_bit_cast(__half2, words[i]));
-    out[2 * i] = f.x;
-    out[2 * i + 1] = f.y;
-  }
-}
-
-template <int HB>
-__global__ void __launch_bounds__(kGroupedThreads)
-    paged_decode_grouped(const __half *query, const __half *key_cache,
-                         const __half *value_cache, __half *output,
-                         float *partials, DeviceMeta meta, int batch,
-                         int num_heads, int kv_heads, int block_size,
-                         int max_blocks, int cache_slots, float scale,
-                         int chunk, int splits) {
-  constexpr int D = kFlashHeadSize;
-  extern __shared__ float grouped_smem[];
-  float *s_acc = grouped_smem;
-  float *s_max = s_acc + HB * kGroupedGroups * D;
-  float *s_denom = s_max + HB * kGroupedGroups;
-
-  const int token = blockIdx.x;
-  const int heads_per_kv = num_heads / kv_heads;
-  const int blocks_per_kv = heads_per_kv / HB;
-  const int kv_head = blockIdx.y / blocks_per_kv;
-  const int head0 = kv_head * heads_per_kv + (blockIdx.y % blocks_per_kv) * HB;
-  const int tid = threadIdx.x;
-  const int lane = tid % 32;
-  const int sub = lane / kGroupedLanes;
-  const int dim0 = (lane % kGroupedLanes) * kGroupedDims;
-  const int group = (tid / 32) * 2 + sub;
-
-  const int batch_index = find_batch(meta.cumulative, batch, token);
-  if (batch_index < 0) {
-    if (!partials) {
-#pragma unroll
-      for (int j = 0; j < HB; ++j)
-        output[(static_cast<int64_t>(token) * num_heads + head0 + j) * D + tid] =
-            __float2half(0.f);
-    }
-    return;
-  }
-  const int position =
-      meta.past[batch_index] + (token - meta.cumulative[batch_index]);
-  int first = 0;
-  int last = position;
-  if (partials) {
-    first = static_cast<int>(blockIdx.z) * chunk;
-    if (first > position)
-      return;
-    last = min(position, first + chunk - 1);
-  }
-
-  const int kv_width = kv_heads * D;
-  float q[HB][kGroupedDims];
-  float acc[HB][kGroupedDims];
-  float running_max[HB];
-  float running_denom[HB];
-#pragma unroll
-  for (int j = 0; j < HB; ++j) {
-    load_dims(query + (static_cast<int64_t>(token) * num_heads + head0 + j) * D +
-                  dim0,
-              q[j]);
-#pragma unroll
-    for (int i = 0; i < kGroupedDims; ++i) {
-      q[j][i] *= scale;
-      acc[j][i] = 0.f;
-    }
-    running_max[j] = -INFINITY;
-    running_denom[j] = 0.f;
-  }
-
-  for (int pos = first + group; pos <= last; pos += kGroupedGroups) {
-    const int slot = physical_slot(meta.block_table, max_blocks, block_size,
-                                   batch_index, pos);
-    if (slot < 0 || slot >= cache_slots)
-      continue;
-    const int64_t row = static_cast<int64_t>(slot) * kv_width + kv_head * D + dim0;
-    float k[kGroupedDims];
-    float v[kGroupedDims];
-    load_dims(key_cache + row, k);
-    load_dims(value_cache + row, v);
-#pragma unroll
-    for (int j = 0; j < HB; ++j) {
-      float score = 0.f;
-#pragma unroll
-      for (int i = 0; i < kGroupedDims; ++i)
-        score += q[j][i] * k[i];
-#pragma unroll
-      for (int offset = kGroupedLanes / 2; offset > 0; offset /= 2)
-        score += __shfl_xor(score, offset, kGroupedLanes);
-      const float new_max = fmaxf(running_max[j], score);
-      const float correction =
-          running_max[j] == -INFINITY ? 0.f : expf(running_max[j] - new_max);
-      const float weight = expf(score - new_max);
-      running_denom[j] = running_denom[j] * correction + weight;
-#pragma unroll
-      for (int i = 0; i < kGroupedDims; ++i)
-        acc[j][i] = acc[j][i] * correction + weight * v[i];
-      running_max[j] = new_max;
-    }
-  }
-
-#pragma unroll
-  for (int j = 0; j < HB; ++j) {
-    float *dst = s_acc + (j * kGroupedGroups + group) * D + dim0;
-#pragma unroll
-    for (int i = 0; i < kGroupedDims; ++i)
-      dst[i] = acc[j][i];
-    if (lane % kGroupedLanes == 0) {
-      s_max[j * kGroupedGroups + group] = running_max[j];
-      s_denom[j * kGroupedGroups + group] = running_denom[j];
-    }
-  }
-  __syncthreads();
-
-#pragma unroll
-  for (int j = 0; j < HB; ++j) {
-    float global_max = -INFINITY;
-    for (int g = 0; g < kGroupedGroups; ++g)
-      global_max = fmaxf(global_max, s_max[j * kGroupedGroups + g]);
-    float denom = 0.f;
-    float sum = 0.f;
-    if (global_max != -INFINITY) {
-      for (int g = 0; g < kGroupedGroups; ++g) {
-        const float m = s_max[j * kGroupedGroups + g];
-        if (m == -INFINITY)
-          continue;
-        const float f = expf(m - global_max);
-        denom += s_denom[j * kGroupedGroups + g] * f;
-        sum += s_acc[(j * kGroupedGroups + g) * D + tid] * f;
-      }
-    }
-    const int head = head0 + j;
-    if (partials) {
-      float *partial = partials +
-                       ((static_cast<int64_t>(token) * num_heads + head) * splits +
-                        blockIdx.z) * partial_stride(D);
-      if (tid == 0) {
-        partial[0] = global_max;
-        partial[1] = denom;
-      }
-      partial[2 + tid] = sum;
-    } else {
-      output[(static_cast<int64_t>(token) * num_heads + head) * D + tid] =
-          __float2half(denom > 0.f ? sum / denom : 0.f);
+    if (!is_query) {
+      const size_t channel = size_t(column) * 2;
+      *reinterpret_cast<__half2 *>(static_cast<__half *>(d.page.v_pool) + destination + channel) =
+          *reinterpret_cast<const __half2 *>(static_cast<const __half *>(d.page.v_new) + source + channel);
     }
   }
 }
+} // namespace
 
-// A context is split across blocks in slices of at least this many positions.
-constexpr int kMinSplitChunk = 512;
-constexpr int kMaxSplits = 256;
-constexpr size_t kMaxPartialBytes = 256u << 20;
-constexpr size_t kScratchAlign = 256;
-
-struct SplitPlan {
-  int chunk;
-  int splits;
-  size_t partial_bytes;
-};
-
-SplitPlan plan_splits(int num_tokens, int num_heads, int head_size,
-                      int block_size, int max_blocks) {
-  const int capacity = max_blocks * block_size;
-  int chunk = kMinSplitChunk;
-  while ((capacity + chunk - 1) / chunk > kMaxSplits)
-    chunk *= 2;
-  const int splits = (capacity + chunk - 1) / chunk;
-  const size_t partial_bytes = static_cast<size_t>(num_tokens) * num_heads *
-                               splits * partial_stride(head_size) *
-                               sizeof(float);
-  return {chunk, splits, partial_bytes};
+extern "C" HIP_KERNEL_API int hip_paged_attention_f16_workspace_size(
+    const hip_paged_attention_f16_desc *desc, size_t *bytes) {
+  if (!desc || !bytes) return HIP_PAGED_ATTENTION_INVALID_ARGUMENT;
+  *bytes=0; Layout l; const int rc=layout(*desc,l);
+  if (!rc) *bytes=l.bytes;
+  return rc;
 }
 
-// Bytes of the int32 metadata staging area at the start of the caller scratch.
-size_t meta_stage_bytes(int64_t batch, int64_t max_blocks) {
-  const size_t count = static_cast<size_t>(batch + 1) +
-                       static_cast<size_t>(batch) +
-                       static_cast<size_t>(batch) *
-                           static_cast<size_t>(max_blocks);
-  const size_t bytes = count * sizeof(int32_t);
-  return (bytes + kScratchAlign - 1) / kScratchAlign * kScratchAlign;
-}
-
-// Per-token attention. A decode-sized batch has only tokens * heads blocks,
-// each walking the whole context serially, so a long context is cut into
-// slices that run in parallel and are merged by paged_attention_reduce. The
-// slice partials live in caller scratch; when it is too small the context is
-// not split.
-hipError_t launch_per_token(hipStream_t stream, const void *query,
-                            void *key_cache, void *value_cache, void *output,
-                            const DeviceMeta &meta, int num_tokens, int batch,
-                            int num_heads, int kv_heads, int head_size,
-                            int block_size, int max_blocks, int cache_slots,
-                            float scale, float *partials_scratch,
-                            size_t partials_scratch_bytes) {
-  int wave_size = 32;
-  (void)hipDeviceGetAttribute(&wave_size, hipDeviceAttributeWarpSize, 0);
-  const int num_waves = kAttentionThreads / wave_size;
-  const size_t shared_bytes =
-      (2 * static_cast<size_t>(num_waves) +
-       static_cast<size_t>(num_waves) * static_cast<size_t>(head_size)) *
-      sizeof(float);
-  const SplitPlan plan =
-      plan_splits(num_tokens, num_heads, head_size, block_size, max_blocks);
-  const int chunk = plan.chunk;
-  const int splits = plan.splits;
-  float *partials = nullptr;
-  if (splits > 1 && plan.partial_bytes <= kMaxPartialBytes &&
-      plan.partial_bytes <= partials_scratch_bytes)
-    partials = partials_scratch;
-  const unsigned z = partials ? static_cast<unsigned>(splits) : 1u;
-  const int heads_per_kv = num_heads / kv_heads;
-  int grouped_heads = 0;
-  if (head_size == kFlashHeadSize && device_has_wmma()) {
-    for (int hb = kMaxGroupedHeads; hb >= 1 && grouped_heads == 0; --hb)
-      if (heads_per_kv % hb == 0)
-        grouped_heads = hb;
+namespace {
+__global__ void copy_cache_guarded(const uint4 *key, const uint4 *value,
+    uint4 *key_out, uint4 *value_out, size_t count, const int32_t *status) {
+  if (*status) return;
+  for (size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+       i < count; i += size_t(gridDim.x) * blockDim.x) {
+    if (key != key_out) key_out[i] = key[i];
+    if (value != value_out) value_out[i] = value[i];
   }
-  if (grouped_heads > 0) {
-    const dim3 grid(static_cast<unsigned>(num_tokens),
-                    static_cast<unsigned>(kv_heads * (heads_per_kv / grouped_heads)),
-                    z);
-#define PA_LAUNCH_GROUPED(HB_)                                                 \
-  hipLaunchKernelGGL(                                                          \
-      paged_decode_grouped<HB_>, grid, dim3(kGroupedThreads),                  \
-      grouped_smem_bytes(HB_), stream, static_cast<const __half *>(query),     \
-      static_cast<const __half *>(key_cache),                                  \
-      static_cast<const __half *>(value_cache), static_cast<__half *>(output), \
-      partials, meta, batch, num_heads, kv_heads, block_size, max_blocks,      \
-      cache_slots, scale, chunk, splits)
-    if (grouped_heads == 3)
-      PA_LAUNCH_GROUPED(3);
-    else if (grouped_heads == 2)
-      PA_LAUNCH_GROUPED(2);
-    else
-      PA_LAUNCH_GROUPED(1);
-#undef PA_LAUNCH_GROUPED
-  } else {
-    const dim3 grid(static_cast<unsigned>(num_tokens),
-                    static_cast<unsigned>(num_heads), z);
-    hipLaunchKernelGGL(
-        paged_attention_fp16, grid, dim3(kAttentionThreads), shared_bytes,
-        stream, static_cast<const __half *>(query),
-        static_cast<const __half *>(key_cache),
-        static_cast<const __half *>(value_cache), static_cast<__half *>(output),
-        partials, meta, num_tokens, batch, num_heads, kv_heads, head_size,
-        block_size, max_blocks, cache_slots, scale, chunk, splits);
-  }
-  hipError_t err = hipGetLastError();
-  if (partials) {
-    if (err == hipSuccess) {
-      hipLaunchKernelGGL(
-          paged_attention_reduce,
-          dim3(static_cast<unsigned>(num_tokens),
-               static_cast<unsigned>(num_heads)),
-          dim3(kAttentionThreads), 0, stream, partials,
-          static_cast<__half *>(output), meta, batch, num_heads, head_size,
-          chunk, splits);
-      err = hipGetLastError();
-    }
-  }
-  return err;
+}
+} // namespace
+
+extern "C" HIP_KERNEL_API int hip_paged_attention_copy_cache_checked(
+    void *stream, const void *key, const void *value, void *key_out,
+    void *value_out, size_t bytes, int32_t *status) {
+  if (key == key_out && value == value_out) return 0;
+  if (!status || !bytes || bytes % sizeof(uint4))
+    return HIP_PAGED_ATTENTION_INVALID_ARGUMENT;
+  Range sources[2], targets[2];
+  const void *src[] = {key, value};
+  const void *dst[] = {key_out, value_out};
+  for (int i = 0; i < 2; ++i)
+    if (!range(src[i], bytes, sources[i]) || !range(dst[i], bytes, targets[i]) ||
+        sources[i].begin % 16 || targets[i].begin % 16)
+      return HIP_PAGED_ATTENTION_INVALID_ARGUMENT;
+  if (overlaps(targets[0], targets[1])) return HIP_PAGED_ATTENTION_INVALID_ARGUMENT;
+  for (int i = 0; i < 2; ++i)
+    for (int j = 0; j < 2; ++j)
+      if (!(i == j && src[i] == dst[j]) && overlaps(sources[i], targets[j]))
+        return HIP_PAGED_ATTENTION_INVALID_ARGUMENT;
+  const size_t count = bytes / sizeof(uint4);
+  const unsigned blocks = unsigned(std::min<size_t>(65535, (count + 255) / 256));
+  copy_cache_guarded<<<blocks, 256, 0, static_cast<hipStream_t>(stream)>>>(
+      static_cast<const uint4 *>(key), static_cast<const uint4 *>(value),
+      static_cast<uint4 *>(key_out), static_cast<uint4 *>(value_out), count, status);
+  return hipGetLastError() == hipSuccess ? 0 : HIP_PAGED_ATTENTION_HIP_ERROR;
 }
 
-int copy_i32(hipStream_t stream, const void *src, int count, int32_t *dst) {
-  const size_t bytes = static_cast<size_t>(count) * sizeof(int32_t);
-  return static_cast<int>(
-      hipMemcpyAsync(dst, src, bytes, hipMemcpyDefault, stream));
-}
-
-// Fewer than two query tiles of tokens is decode-sized work, where the
-// per-token kernel is the better fit.
-bool select_flash(int64_t num_tokens, int64_t num_heads, int64_t kv_num_heads,
-                  int64_t head_size, int64_t block_size, FlashConfig *cfg) {
-  return num_tokens >= kFlashQueryRows * 2 &&
-         pick_flash_config(static_cast<int>(num_heads),
-                           static_cast<int>(kv_num_heads),
-                           static_cast<int>(head_size),
-                           static_cast<int>(block_size), cfg) &&
-         device_has_wmma();
-}
-
-}  // namespace
-
-// Scratch layout: int32 metadata staging first, then the key-range slice
-// partials of whichever path (tiled or per-token) the shape selects.
-extern "C" size_t hip_paged_attention_scratch_bytes(
-    int64_t num_heads, int64_t kv_num_heads, int64_t num_tokens,
-    int64_t head_size, int64_t batch, int64_t block_size, int64_t max_blocks) {
-  const int64_t kIntMax = 2147483647;
-  if (num_tokens <= 0 || num_heads <= 0 || kv_num_heads <= 0 ||
-      head_size <= 0 || batch <= 0 || block_size < 16 || max_blocks <= 0 ||
-      num_tokens > kIntMax || num_heads > kIntMax || head_size > kIntMax ||
-      block_size > kIntMax || max_blocks > kIntMax ||
-      batch > kIntMax / max_blocks || max_blocks > kIntMax / block_size)
-    return 0;
-  size_t bytes = meta_stage_bytes(batch, max_blocks);
-  FlashConfig flash_cfg{};
-  if (select_flash(num_tokens, num_heads, kv_num_heads, head_size, block_size,
-                   &flash_cfg)) {
-    bytes += plan_flash_splits(num_tokens, static_cast<int>(num_heads),
-                               flash_cfg.bkv, static_cast<int>(block_size),
-                               static_cast<int>(max_blocks))
-                 .partial_bytes;
-  } else {
-    const SplitPlan plan =
-        plan_splits(static_cast<int>(num_tokens), static_cast<int>(num_heads),
-                    static_cast<int>(head_size), static_cast<int>(block_size),
-                    static_cast<int>(max_blocks));
-    if (plan.splits > 1 && plan.partial_bytes <= kMaxPartialBytes)
-      bytes += plan.partial_bytes;
-  }
-  return bytes;
-}
-
-extern "C" int hip_paged_attention(
-    void *stream_ptr, const void *query, const void *key, const void *value,
-    void *key_cache, void *value_cache, const void *cumulative_sequence_length,
-    const void *past_seqlens, const void *block_table, void *output,
-    int64_t num_heads, int64_t kv_num_heads, int64_t num_tokens,
-    int64_t head_size, int64_t batch, int64_t num_blocks, int64_t block_size,
-    int64_t max_blocks, float scale, void *scratch, size_t scratch_bytes) {
-  if (num_tokens == 0)
-    return 0;
-  if (!query || !key || !value || !key_cache || !value_cache || !output ||
-      !cumulative_sequence_length || !past_seqlens || !block_table)
-    return -1;
-  if (num_heads <= 0 || kv_num_heads <= 0 || head_size <= 0 || batch <= 0 ||
-      num_blocks <= 0 || max_blocks <= 0 || block_size < 16 ||
-      (block_size & (block_size - 1)) != 0 || num_heads % kv_num_heads != 0)
-    return -1;
-  const int64_t kIntMax = 2147483647;
-  if (num_tokens > kIntMax || num_heads > kIntMax || kv_num_heads > kIntMax ||
-      head_size > kIntMax || batch > kIntMax || num_blocks > kIntMax ||
-      block_size > kIntMax || max_blocks > kIntMax ||
-      num_blocks > kIntMax / block_size || batch > kIntMax / max_blocks)
-    return -1;
-  if (head_size > kMaxHeadSize || num_heads > 65535)
-    return -1;
-
-  const size_t meta_bytes = meta_stage_bytes(batch, max_blocks);
-  if (!scratch || scratch_bytes < meta_bytes)
-    return -1;
-
-  auto stream = static_cast<hipStream_t>(stream_ptr);
-  int32_t *cumulative = static_cast<int32_t *>(scratch);
-  int32_t *past = cumulative + (batch + 1);
-  int32_t *table = past + batch;
-  int status = copy_i32(stream, cumulative_sequence_length,
-                        static_cast<int>(batch + 1), cumulative);
-  if (status == 0)
-    status = copy_i32(stream, past_seqlens, static_cast<int>(batch), past);
-  if (status == 0)
-    status = copy_i32(stream, block_table,
-                      static_cast<int>(batch * max_blocks), table);
-  if (status != 0)
-    return status;
-
-  DeviceMeta meta{cumulative, past, table};
-  const int cache_slots = static_cast<int>(num_blocks * block_size);
+static int configured_impl(void *stream_ptr,
+    const hip_paged_attention_f16_desc *desc, void *workspace, size_t workspace_bytes, const GqaPagedConfig *config, size_t config_size, int32_t *session_status,
+    const void *key_cache_source = nullptr, const void *value_cache_source = nullptr,
+    hip_paged_attention_runtime_info *runtime_info = nullptr,
+    const GqaPagedConfig *other_config = nullptr,
+    hip_paged_attention_runtime_info *snapshot = nullptr,
+    bool adaptive_decode = false, bool other_adaptive_decode = false) {
+  if (!desc) return HIP_PAGED_ATTENTION_INVALID_ARGUMENT;
+  auto sizing=*desc;
+  if(runtime_info && sizing.head_dim==256 && sizing.local_window_size>0) sizing.local_window_size=-1;
+  Layout l; int rc=layout(sizing,l); if(rc) return rc;
+  if(config && config_size!=sizeof(GqaPagedConfig)) return HIP_PAGED_ATTENTION_INVALID_ARGUMENT;
+  const bool fast=gqa_paged_fast_geometry(*desc);
+  const GqaPagedConfig selected=config ? *config : fast ? gqa_paged_default(*desc) : GqaPagedConfig{};
+  if(fast ? !gqa_paged_config_valid(sizing,selected) :
+     (selected.splits||selected.bkv||selected.hb||selected.qw||selected.mt||selected.nd))
+    return HIP_PAGED_ATTENTION_UNSUPPORTED;
+  last_config=selected;last_config_valid=true;
+  if(!desc->tokens) return HIP_PAGED_ATTENTION_SUCCESS;
+  rc=storage(*desc,l,workspace,workspace_bytes); if (rc) return rc;
+  const auto stream=static_cast<hipStream_t>(stream_ptr);
+  auto *base=static_cast<unsigned char*>(workspace);
+  auto *post=reinterpret_cast<int32_t*>(base+l.post);
+  auto *status=session_status ? session_status : reinterpret_cast<int32_t*>(base);
+  auto *q_rotated=reinterpret_cast<__half*>(base+l.query);
+  GqaPagedArgs pg={desc->block_table,desc->cum,desc->past_seqlens,post,status,
+                        desc->page_size,desc->table_columns,desc->kv_num_heads,gqa_paged_page_shift(desc->page_size)};
   (void)hipGetLastError();
-  hipLaunchKernelGGL(write_paged_kv, dim3(static_cast<unsigned>(num_tokens)),
-                     dim3(128), 0, stream, static_cast<const __half *>(key),
-                     static_cast<const __half *>(value),
-                     static_cast<__half *>(key_cache),
-                     static_cast<__half *>(value_cache), meta,
-                     static_cast<int>(num_tokens), static_cast<int>(batch),
-                     static_cast<int>(kv_num_heads), static_cast<int>(head_size),
-                     static_cast<int>(block_size), static_cast<int>(max_blocks),
-                     cache_slots);
-  hipError_t err = hipGetLastError();
-  FlashConfig flash_cfg{};
-  const bool use_flash =
-      err == hipSuccess &&
-      select_flash(num_tokens, num_heads, kv_num_heads, head_size, block_size,
-                   &flash_cfg);
-  if (use_flash) {
-    err = dispatch_flash(stream, flash_cfg, query, key_cache, value_cache,
-                         output, meta, num_tokens, static_cast<int>(batch),
-                         static_cast<int>(num_heads),
-                         static_cast<int>(kv_num_heads),
-                         static_cast<int>(block_size),
-                         static_cast<int>(max_blocks), cache_slots, scale,
-                         reinterpret_cast<float *>(
-                             static_cast<char *>(scratch) + meta_bytes),
-                         scratch_bytes - meta_bytes);
-  } else if (err == hipSuccess) {
-    err = launch_per_token(stream, query, key_cache, value_cache, output, meta,
-                           static_cast<int>(num_tokens),
-                           static_cast<int>(batch), static_cast<int>(num_heads),
-                           static_cast<int>(kv_num_heads),
-                           static_cast<int>(head_size),
-                           static_cast<int>(block_size),
-                           static_cast<int>(max_blocks), cache_slots, scale,
-                           reinterpret_cast<float *>(
-                               static_cast<char *>(scratch) + meta_bytes),
-                           scratch_bytes - meta_bytes);
+  pg.runtime_info=runtime_info; pg.runtime_adaptive_decode=adaptive_decode;
+  if (runtime_info) validate_runtime_metadata<<<1,1,0,stream>>>(*desc,post,status,runtime_info,session_status!=nullptr,snapshot);
+  else if (session_status) validate_metadata_checked<<<1,1,0,stream>>>(*desc,post,status);
+  else validate_metadata<<<1,1,0,stream>>>(*desc,post,status);
+  if (hipGetLastError()!=hipSuccess) return HIP_PAGED_ATTENTION_HIP_ERROR;
+  if (key_cache_source) {
+    rc = hip_paged_attention_copy_cache_checked(stream_ptr, key_cache_source, value_cache_source,
+        desc->k_pool, desc->v_pool, l.pool_bytes, status);
+    if (rc) return rc;
   }
-  if (err != hipSuccess) {
-    fprintf(stderr, "[custom_kernels] hip_paged_attention launch failed: %s\n",
-            hipGetErrorString(err));
+  if (!fast) return paged_attention_generic::launch(stream_ptr,*desc,status);
+  const size_t pairs=desc->do_rotary?l.append_pairs:size_t(desc->tokens)*desc->kv_num_heads*(desc->head_dim/2);
+  const unsigned blocks=unsigned(std::min<size_t>(65535,(pairs+255)/256));
+  rotate_append<<<blocks,256,0,stream>>>(*desc,pg,q_rotated);
+  if (hipGetLastError()!=hipSuccess) return HIP_PAGED_ATTENTION_HIP_ERROR;
+  rc=gqa_paged_attention_f16_launch(stream_ptr,*desc,desc->do_rotary ? q_rotated : desc->q,
+                                  reinterpret_cast<float*>(base+l.partial),pg,selected);
+  if(!rc && other_config) {
+    auto other=*desc; other.phase=desc->phase==HIP_PAGED_ATTENTION_DECODE?HIP_PAGED_ATTENTION_PREFILL:HIP_PAGED_ATTENTION_DECODE;
+    auto other_pg=pg;other_pg.runtime_adaptive_decode=other_adaptive_decode;
+    rc=gqa_paged_attention_f16_launch(stream_ptr,other,desc->do_rotary?q_rotated:desc->q,
+        reinterpret_cast<float*>(base+l.partial),other_pg,*other_config);
   }
-  return err == hipSuccess ? 0 : static_cast<int>(err);
+  return rc ? HIP_PAGED_ATTENTION_HIP_ERROR : HIP_PAGED_ATTENTION_SUCCESS;
+}
+
+extern "C" HIP_KERNEL_API int hip_paged_attention_f16_configured_v2(void *stream_ptr,
+    const hip_paged_attention_f16_desc *desc, void *workspace, size_t workspace_bytes,
+    const GqaPagedConfig *config, size_t config_size) {
+  return configured_impl(stream_ptr, desc, workspace, workspace_bytes, config, config_size, nullptr);
+}
+
+extern "C" HIP_KERNEL_API int hip_paged_attention_f16_configured(void *stream_ptr,
+    const hip_paged_attention_f16_desc *desc, void *workspace, size_t workspace_bytes,
+    const hip_paged_attention_f16_config *config) {
+  if(!desc) return HIP_PAGED_ATTENTION_INVALID_ARGUMENT;
+  if(!config) return hip_paged_attention_f16_configured_v2(stream_ptr,desc,workspace,workspace_bytes,nullptr,0);
+  if(desc->phase==HIP_PAGED_ATTENTION_DECODE&&config->splits==0)return HIP_PAGED_ATTENTION_UNSUPPORTED;
+  const auto converted=gqa_paged_legacy(*desc,*config);
+  return hip_paged_attention_f16_configured_v2(stream_ptr,desc,workspace,workspace_bytes,&converted,sizeof(converted));
+}
+extern "C" HIP_KERNEL_API int hip_paged_attention_f16(void *stream_ptr,
+    const hip_paged_attention_f16_desc *desc, void *workspace, size_t workspace_bytes) {
+  return hip_paged_attention_f16_configured_v2(stream_ptr,desc,workspace,workspace_bytes,nullptr,0);
+}
+
+extern "C" HIP_KERNEL_API int hip_paged_attention_f16_last_config_v2(GqaPagedConfig* config,size_t config_size) {
+  if(!config||config_size!=sizeof(GqaPagedConfig)||!last_config_valid) return HIP_PAGED_ATTENTION_INVALID_ARGUMENT;
+  *config=last_config;return HIP_PAGED_ATTENTION_SUCCESS;
+}
+
+extern "C" HIP_KERNEL_API int hip_paged_attention_f16_prepare_v2(void* stream_ptr,
+    const hip_paged_attention_f16_desc* desc,void* workspace,size_t workspace_bytes,
+    GqaPagedConfig* config,size_t config_size) {
+  if(!desc||!config||config_size!=sizeof(GqaPagedConfig))return HIP_PAGED_ATTENTION_INVALID_ARGUMENT;
+  Layout l;int rc=layout(*desc,l);if(rc)return rc;
+  GqaPagedConfig selected=gqa_paged_fast_geometry(*desc)?gqa_paged_default(*desc):GqaPagedConfig{};
+  rc=hip_paged_attention_f16_configured_v2(stream_ptr,desc,workspace,workspace_bytes,&selected,sizeof(selected));
+  if(rc)return rc;
+  if(!desc->tokens||!gqa_paged_fast_geometry(*desc)){*config=selected;return HIP_PAGED_ATTENTION_SUCCESS;}
+  const auto stream=static_cast<hipStream_t>(stream_ptr);
+  int32_t status=0;
+  if(hipMemcpyAsync(&status,workspace,sizeof(status),hipMemcpyDeviceToHost,stream)!=hipSuccess||
+     hipStreamSynchronize(stream)!=hipSuccess)return HIP_PAGED_ATTENTION_HIP_ERROR;
+  if(!status){
+    auto* base=static_cast<unsigned char*>(workspace);
+    const GqaPagedArgs pg={desc->block_table,desc->cum,desc->past_seqlens,
+      reinterpret_cast<int32_t*>(base+l.post),reinterpret_cast<int32_t*>(base),
+      desc->page_size,desc->table_columns,desc->kv_num_heads,gqa_paged_page_shift(desc->page_size)};
+    rc=gqa_paged_attention_f16_tune(stream_ptr,*desc,desc->do_rotary?base+l.query:desc->q,
+      reinterpret_cast<float*>(base+l.partial),pg,&selected);
+    if(rc)return rc;
+  }
+  *config=selected;return HIP_PAGED_ATTENTION_SUCCESS;
+}
+
+extern "C" HIP_KERNEL_API int hip_paged_attention_mrope_f16_workspace_size(
+    const hip_paged_attention_mrope_f16_desc *desc, size_t *bytes) {
+  if (!desc || !bytes) return HIP_PAGED_ATTENTION_INVALID_ARGUMENT;
+  *bytes = 0;
+  Layout l;
+  const int rc = mrope_layout(*desc, l);
+  if (!rc) *bytes = l.bytes;
+  return rc;
+}
+
+static int mrope_configured_impl(
+    void *stream_ptr, const hip_paged_attention_mrope_f16_desc *desc,
+    void *workspace, size_t workspace_bytes, const GqaPagedConfig *config,
+    size_t config_size, int32_t *session_status,
+    const void *key_cache_source = nullptr, const void *value_cache_source = nullptr,
+    hip_paged_attention_runtime_info *runtime_info = nullptr,
+    const GqaPagedConfig *other_config = nullptr,
+    hip_paged_attention_runtime_info *snapshot = nullptr,
+    bool adaptive_decode = false, bool other_adaptive_decode = false) {
+  if (!desc) return HIP_PAGED_ATTENTION_INVALID_ARGUMENT;
+  Layout l;
+  auto sizing=*desc;
+  if(runtime_info && sizing.page.head_dim==256 && sizing.page.local_window_size>0) sizing.page.local_window_size=-1;
+  int rc = mrope_layout(sizing, l);
+  if (rc) return rc;
+  if (config && config_size != sizeof(GqaPagedConfig)) return HIP_PAGED_ATTENTION_INVALID_ARGUMENT;
+  const auto selected = config ? *config : gqa_paged_default(desc->page);
+  if (!gqa_paged_config_valid(sizing.page, selected)) return HIP_PAGED_ATTENTION_UNSUPPORTED;
+  last_config = selected; last_config_valid = true;
+  if (!desc->page.tokens) return HIP_PAGED_ATTENTION_SUCCESS;
+  rc = mrope_storage(*desc, l, workspace, workspace_bytes);
+  if (rc) return rc;
+  const auto stream = static_cast<hipStream_t>(stream_ptr);
+  auto *base = static_cast<unsigned char *>(workspace);
+  const auto &p = desc->page;
+  auto *status = session_status ? session_status : reinterpret_cast<int32_t *>(base);
+  auto *post = reinterpret_cast<int32_t *>(base + l.post);
+  GqaPagedArgs pg = {p.block_table, p.cum, p.past_seqlens, post, status,
+      p.page_size, p.table_columns, p.kv_num_heads, gqa_paged_page_shift(p.page_size)};
+  (void)hipGetLastError();
+  pg.runtime_info=runtime_info; pg.runtime_adaptive_decode=adaptive_decode;
+  if (runtime_info) validate_runtime_metadata<<<1,1,0,stream>>>(p,post,status,runtime_info,session_status!=nullptr,snapshot);
+  else if (session_status) validate_metadata_checked<<<1, 1, 0, stream>>>(p, post, status);
+  else validate_metadata<<<1, 1, 0, stream>>>(p, post, status);
+  if (hipGetLastError() != hipSuccess) return HIP_PAGED_ATTENTION_HIP_ERROR;
+  if (key_cache_source) {
+    rc = hip_paged_attention_copy_cache_checked(stream_ptr, key_cache_source, value_cache_source,
+        p.k_pool, p.v_pool, l.pool_bytes, status);
+    if (rc) return rc;
+  }
+  const unsigned blocks = unsigned(std::min<size_t>(65535, (l.append_pairs + 255) / 256));
+  auto *query = reinterpret_cast<__half *>(base + l.query);
+  switch (p.head_dim) {
+#define MROPE_D(D_) case D_: mrope_cast_append<D_><<<blocks, 256, 0, stream>>>(*desc, pg, query); break
+    MROPE_D(64); MROPE_D(96); MROPE_D(128); MROPE_D(256);
+#undef MROPE_D
+  }
+  if (hipGetLastError() != hipSuccess) return HIP_PAGED_ATTENTION_HIP_ERROR;
+  rc = gqa_paged_attention_f16_launch(stream_ptr, p, query,
+      reinterpret_cast<float *>(base + l.partial), pg, selected);
+  if(!rc && other_config) {
+    auto other=p; other.phase=p.phase==HIP_PAGED_ATTENTION_DECODE?HIP_PAGED_ATTENTION_PREFILL:HIP_PAGED_ATTENTION_DECODE;
+    auto other_pg=pg;other_pg.runtime_adaptive_decode=other_adaptive_decode;
+    rc=gqa_paged_attention_f16_launch(stream_ptr,other,query,reinterpret_cast<float*>(base+l.partial),other_pg,*other_config);
+  }
+  return rc ? HIP_PAGED_ATTENTION_HIP_ERROR : HIP_PAGED_ATTENTION_SUCCESS;
+}
+
+extern "C" HIP_KERNEL_API int hip_paged_attention_mrope_f16_configured_v1(
+    void *stream_ptr, const hip_paged_attention_mrope_f16_desc *desc,
+    void *workspace, size_t workspace_bytes, const GqaPagedConfig *config, size_t config_size) {
+  return mrope_configured_impl(stream_ptr, desc, workspace, workspace_bytes,
+                                config, config_size, nullptr);
+}
+
+extern "C" HIP_KERNEL_API int hip_paged_attention_mrope_f16_prepare_v1(
+    void *stream_ptr, const hip_paged_attention_mrope_f16_desc *desc,
+    void *workspace, size_t workspace_bytes, GqaPagedConfig *config, size_t config_size) {
+  if (!desc || !config || config_size != sizeof(GqaPagedConfig))
+    return HIP_PAGED_ATTENTION_INVALID_ARGUMENT;
+  Layout l;
+  int rc = mrope_layout(*desc, l);
+  if (rc) return rc;
+  auto selected = gqa_paged_default(desc->page);
+  rc = hip_paged_attention_mrope_f16_configured_v1(stream_ptr, desc, workspace,
+                                                 workspace_bytes, &selected, sizeof(selected));
+  if (rc) return rc;
+  if (desc->page.tokens) {
+    const auto stream = static_cast<hipStream_t>(stream_ptr);
+    int32_t status = 0;
+    if (hipMemcpyAsync(&status, workspace, sizeof(status), hipMemcpyDeviceToHost, stream) != hipSuccess ||
+        hipStreamSynchronize(stream) != hipSuccess) return HIP_PAGED_ATTENTION_HIP_ERROR;
+    if (!status) {
+      auto *base = static_cast<unsigned char *>(workspace);
+      const auto &p = desc->page;
+      const GqaPagedArgs pg = {p.block_table, p.cum, p.past_seqlens,
+          reinterpret_cast<int32_t *>(base + l.post), reinterpret_cast<int32_t *>(base),
+          p.page_size, p.table_columns, p.kv_num_heads, gqa_paged_page_shift(p.page_size)};
+      rc = gqa_paged_attention_f16_tune(stream_ptr, p, base + l.query,
+          reinterpret_cast<float *>(base + l.partial), pg, &selected);
+      if (rc) return rc;
+    }
+  }
+  *config = selected;
+  return HIP_PAGED_ATTENTION_SUCCESS;
+}
+
+namespace {
+// The native workspace remains unchanged. Compatibility metadata occupies a
+// separate tail, so device-resident inputs need neither copies nor a gather.
+struct RuntimeLayout {
+  size_t native_bytes = 0, bytes = 0, info = 0, cum = 0, past = 0, table = 0;
+};
+static_assert(sizeof(hip_paged_attention_runtime_info) <= 64,
+              "RuntimeState reserves one cache line for mapped Page information");
+int runtime_layout(hip_paged_attention_f16_desc d, RuntimeLayout &r,
+    const hip_paged_attention_mrope_f16_desc *mrope = nullptr) {
+  if (d.tokens <= 0 || d.do_rotary || d.rotary_interleaved || d.softcap != 0)
+    return HIP_PAGED_ATTENTION_UNSUPPORTED;
+  d.phase = HIP_PAGED_ATTENTION_PREFILL;
+  d.local_window_size = -1; // Size upper bound, not the requested mask.
+  auto size_layout = [&](Layout &result) {
+    if (!mrope) return layout(d, result);
+    auto fused = *mrope;
+    fused.page = d;
+    return mrope_layout(fused, result);
+  };
+  Layout prefill, decode;
+  int rc = size_layout(prefill);
+  if (rc) return rc;
+  d.phase = HIP_PAGED_ATTENTION_DECODE;
+  const int decode_rc = size_layout(decode);
+  r.native_bytes = std::max(prefill.bytes, decode_rc ? size_t(0) : decode.bytes);
+  size_t cursor = r.native_bytes, ignored, table_bytes;
+  if (!mul(size_t(d.batch), size_t(d.table_columns) * sizeof(int32_t), table_bytes) ||
+      !region(sizeof(hip_paged_attention_runtime_info), cursor, r.info) ||
+      !region((size_t(d.batch) + 1) * sizeof(int32_t), cursor, r.cum) ||
+      !region(size_t(d.batch) * sizeof(int32_t), cursor, r.past) ||
+      !region(table_bytes, cursor, r.table) || !region(0, cursor, ignored))
+    return HIP_PAGED_ATTENTION_INVALID_ARGUMENT;
+  r.bytes = cursor;
+  return 0;
+}
+
+__global__ void collect_runtime_info(hip_paged_attention_f16_desc d,
+    const int32_t *session_status, hip_paged_attention_runtime_info *out,
+    hip_paged_attention_runtime_info *snapshot=nullptr) {
+  if (threadIdx.x || blockIdx.x) return;
+  const auto info=runtime_summary(d,session_status);
+  *out=info;if(snapshot)*snapshot=info;
+}
+
+__global__ void latch_status(int32_t *status, int code) {
+  if (!threadIdx.x && !blockIdx.x && !*status) *status = code;
+}
+
+int stage_runtime_metadata(hipStream_t stream, const int32_t *input, size_t bytes,
+    int32_t *staging, const int32_t **effective) {
+  if (!input || reinterpret_cast<uintptr_t>(input) % alignof(int32_t))
+    return HIP_PAGED_ATTENTION_INVALID_ARGUMENT;
+  // Preserve the upstream host/device metadata contract without three pointer
+  // classification calls. Copies are asynchronous and ordered on this stream.
+  if (hipMemcpyAsync(staging, input, bytes, hipMemcpyDefault, stream) != hipSuccess)
+    return HIP_PAGED_ATTENTION_HIP_ERROR;
+  *effective = staging;
+  return 0;
+}
+
+// Stream-scoped scalar configuration families, with an independently owned
+// completion snapshot. No request/workspace/cache pointers are retained.
+struct RuntimeConfig : hipdnn_ep::PagedAttentionResult {
+  bool adaptive_decode=false;
+  RuntimeConfig()=default;
+  RuntimeConfig(const hipdnn_ep::PagedAttentionResult &value) : hipdnn_ep::PagedAttentionResult(value) {}
+};
+struct RuntimeSelection {
+  hip_paged_attention_runtime_info *host=nullptr,*device=nullptr;
+  hipEvent_t event=nullptr;
+  bool pending=false, observed=false;
+  hip_paged_attention_runtime_info completed{};
+  std::map<std::string,RuntimeConfig> classes;
+  std::string key,source;
+  ~RuntimeSelection() {
+    if(pending && event) (void)hipEventSynchronize(event);
+    if(event) (void)hipEventDestroy(event);
+    if(host) (void)hipHostFree(host);
+  }
+  int init() {
+    if(hipHostMalloc(&host,sizeof(*host),hipHostMallocMapped)!=hipSuccess ||
+       hipHostGetDevicePointer(reinterpret_cast<void**>(&device),host,0)!=hipSuccess ||
+       hipEventCreateWithFlags(&event,hipEventDisableTiming)!=hipSuccess)
+      return HIP_PAGED_ATTENTION_HIP_ERROR;
+    return 0;
+  }
+  int poll() {
+    if(!pending)return 0;
+    const auto rc=hipEventQuery(event);
+    if(rc==hipErrorNotReady)return 0;
+    if(rc!=hipSuccess)return HIP_PAGED_ATTENTION_HIP_ERROR;
+    completed=*host; observed=true; pending=false;
+    return 0;
+  }
+};
+thread_local std::map<std::string,std::unique_ptr<RuntimeSelection>> runtime_selections;
+constexpr size_t kRuntimeConfigCapacity=256;
+thread_local const char *runtime_last_key = nullptr;
+thread_local const char *runtime_last_source = nullptr;
+}
+
+extern "C" HIP_KERNEL_API const char *hip_paged_attention_runtime_last_key() {
+  return runtime_last_key;
+}
+
+extern "C" HIP_KERNEL_API const char *hip_paged_attention_runtime_last_source() {
+  return runtime_last_source;
+}
+
+extern "C" HIP_KERNEL_API int hip_paged_attention_latch_status(
+    void *stream_ptr, int32_t *session_status, int code) {
+  if (!code) return 0;
+  if (!session_status) return HIP_PAGED_ATTENTION_INVALID_ARGUMENT;
+  latch_status<<<1, 1, 0, static_cast<hipStream_t>(stream_ptr)>>>(session_status, code);
+  return hipGetLastError() == hipSuccess ? 0 : HIP_PAGED_ATTENTION_HIP_ERROR;
+}
+
+static int runtime_impl(
+    void *stream_ptr, const hip_paged_attention_f16_desc *input,
+    void *workspace, size_t workspace_bytes,
+    hip_paged_attention_runtime_info *host_info,
+    hip_paged_attention_runtime_info *device_info, int32_t *session_status,
+    bool stage_metadata_inputs,
+    const hip_paged_attention_mrope_f16_desc *mrope_input = nullptr,
+    const void *key_cache_source = nullptr, const void *value_cache_source = nullptr) {
+  runtime_last_key = nullptr;
+  runtime_last_source = nullptr;
+  if (!input || (bool(host_info) != bool(device_info)))
+    return HIP_PAGED_ATTENTION_INVALID_ARGUMENT;
+  if (!input->tokens) return 0;
+  hip_paged_attention_f16_desc d = *input;
+  RuntimeLayout runtime;
+  int rc = runtime_layout(d, runtime, mrope_input);
+  if (rc) return rc;
+  if (!workspace || workspace_bytes < runtime.bytes)
+    return HIP_PAGED_ATTENTION_WORKSPACE_TOO_SMALL;
+  if (reinterpret_cast<uintptr_t>(workspace) % kAlignment)
+    return HIP_PAGED_ATTENTION_INVALID_ARGUMENT;
+  // Reject scratch aliasing before staging metadata or writing the summary.
+  // The ordinary native storage check below covers the active compute region;
+  // this additional check also protects the compatibility staging tail.
+  hip_paged_attention_f16_desc sizing = d;
+  sizing.phase = HIP_PAGED_ATTENTION_PREFILL;
+  sizing.local_window_size = -1;
+  Layout sizes;
+  hip_paged_attention_mrope_f16_desc fused{};
+  if (mrope_input) {
+    fused = *mrope_input;
+    fused.page = sizing;
+    rc = mrope_layout(fused, sizes);
+  } else {
+    rc = layout(sizing, sizes);
+  }
+  if (rc) return rc;
+  // Include the entire staging tail in the existing read/write alias checks.
+  sizes.bytes = runtime.bytes;
+  rc = mrope_input ? mrope_storage(fused, sizes, workspace, workspace_bytes)
+                   : storage(sizing, sizes, workspace, workspace_bytes);
+  if (rc) return rc;
+  if (key_cache_source) {
+    Range scratch, source, output_range;
+    if (!range(workspace, runtime.bytes, scratch) ||
+        !range(d.o, sizes.query_bytes, output_range))
+      return HIP_PAGED_ATTENTION_INVALID_ARGUMENT;
+    for (const void *p : {key_cache_source, value_cache_source})
+      if (!range(p, sizes.pool_bytes, source) || overlaps(scratch, source) ||
+          overlaps(output_range, source))
+        return HIP_PAGED_ATTENTION_INVALID_ARGUMENT;
+  }
+  auto *base = static_cast<unsigned char *>(workspace);
+  const auto stream = static_cast<hipStream_t>(stream_ptr);
+  // Compiled HIP compute operands already satisfy the device-accessible
+  // metadata contract. Only the legacy native entry accepts host metadata.
+  if (stage_metadata_inputs) {
+    rc = stage_runtime_metadata(stream, d.cum, (size_t(d.batch) + 1) * sizeof(int32_t),
+        reinterpret_cast<int32_t *>(base + runtime.cum), &d.cum);
+    if (!rc) rc = stage_runtime_metadata(stream, d.past_seqlens, size_t(d.batch) * sizeof(int32_t),
+        reinterpret_cast<int32_t *>(base + runtime.past), &d.past_seqlens);
+    if (!rc) rc = stage_runtime_metadata(stream, d.block_table,
+        size_t(d.batch) * d.table_columns * sizeof(int32_t),
+        reinterpret_cast<int32_t *>(base + runtime.table), &d.block_table);
+    if (rc) return rc;
+  }
+  // The supplied mapped RuntimeState slots are retained by the ABI but are
+  // never read as live GPU hints. Device phase control uses workspace storage;
+  // host tuning snapshots use an event-owned allocation with no later writer.
+  auto *current=reinterpret_cast<hip_paged_attention_runtime_info*>(base+runtime.info);
+  const char *mode=std::getenv("HIPDNN_PAGED_ATTENTION_AUTOTUNE_MODE");
+  const bool online=mode && std::strcmp(mode,"online")==0;
+  if(mode && *mode && !online && std::strcmp(mode,"lookup") && std::strcmp(mode,"auto"))
+    return HIP_PAGED_ATTENTION_INVALID_ARGUMENT;
+  int device=0;
+  if(hipGetDevice(&device)!=hipSuccess)return HIP_PAGED_ATTENTION_HIP_ERROR;
+  const bool ambiguous=d.tokens>1 && d.tokens<=d.batch;
+  d.phase=d.tokens==1 ? HIP_PAGED_ATTENTION_DECODE : HIP_PAGED_ATTENTION_PREFILL;
+  fused.page=d;
+  char capacity_key[768];
+  if(!hipdnn_ep::pagedRuntimeCapacityKey(capacity_key,sizeof(capacity_key),d,
+      mrope_input?&fused:nullptr,online))return HIP_PAGED_ATTENTION_INVALID_ARGUMENT;
+  // The dispatch identity contains bounds, never current request maxima.
+  const std::string private_key=std::to_string(device)+":"+std::to_string(reinterpret_cast<uintptr_t>(stream))+":"+capacity_key;
+  auto entry=runtime_selections.find(private_key);
+  if(entry==runtime_selections.end()) {
+    if(runtime_selections.size()>=kRuntimeConfigCapacity)runtime_selections.erase(runtime_selections.begin());
+    auto value=std::make_unique<RuntimeSelection>();
+    rc=value->init();if(rc)return rc;
+    value->key=capacity_key;
+    entry=runtime_selections.emplace(private_key,std::move(value)).first;
+  }
+  auto &state=*entry->second;
+  rc=state.poll();if(rc)return rc;
+  auto class_key=[&](const hip_paged_attention_runtime_info &info) {
+    return std::string(info.max_queries<=1?"decode:":"prefill:")+std::to_string(hipdnn_ep::pagedRuntimeKvClass(info.max_kv))+":q"+std::to_string(info.max_queries);
+  };
+  const std::string observed=state.observed?class_key(state.completed):"";
+  auto cached=state.classes.find(observed);
+  const bool warm=state.observed && cached!=state.classes.end();
+  // Do not overwrite an in-flight snapshot. Query->copy->enqueue->record is
+  // single-thread/stream ordered; event completion grants the sole host read.
+  const bool snapshot=!state.pending;
+  auto launch=[&](const GqaPagedConfig &config,const GqaPagedConfig *other=nullptr,bool adaptive=false,bool other_adaptive=false) {
+    fused.page=d;
+    return mrope_input
+      ? mrope_configured_impl(stream_ptr,&fused,workspace,runtime.native_bytes,&config,sizeof(config),session_status,
+          key_cache_source,value_cache_source,current,other,warm&&snapshot?state.device:nullptr,adaptive,other_adaptive)
+      : configured_impl(stream_ptr,&d,workspace,runtime.native_bytes,&config,sizeof(config),session_status,
+          key_cache_source,value_cache_source,current,other,warm&&snapshot?state.device:nullptr,adaptive,other_adaptive);
+  };
+  if(warm) {
+    // Completed snapshots select a performance family only. The current GPU
+    // summary selects writes, even after abrupt lengths or ragged phase changes.
+    d.phase=ambiguous?(state.completed.max_queries<=1?HIP_PAGED_ATTENTION_DECODE:HIP_PAGED_ATTENTION_PREFILL):d.phase;
+    auto sizing=d;
+    if(sizing.head_dim==256 && sizing.local_window_size>0)sizing.local_window_size=-1;
+    const bool fast=gqa_paged_fast_geometry(sizing);
+    GqaPagedConfig config=cached->second.config;
+    if(!fast)config={};
+    else if(!gqa_paged_config_valid(sizing,config))config=gqa_paged_default(sizing);
+    GqaPagedConfig other{};bool other_adaptive=false;
+    if(ambiguous && fast) {
+      auto other_desc=sizing;other_desc.phase=d.phase==HIP_PAGED_ATTENTION_DECODE?HIP_PAGED_ATTENTION_PREFILL:HIP_PAGED_ATTENTION_DECODE;
+      other=gqa_paged_default(other_desc);
+      const std::string prefix=other_desc.phase==HIP_PAGED_ATTENTION_DECODE?"decode:":"prefill:";
+      const auto found=state.classes.find(prefix+std::to_string(hipdnn_ep::pagedRuntimeKvClass(state.completed.max_kv))+":q"+std::to_string(other_desc.phase==HIP_PAGED_ATTENTION_DECODE?1:d.tokens));
+      if(found!=state.classes.end() && gqa_paged_config_valid(other_desc,found->second.config)){other=found->second.config;other_adaptive=found->second.adaptive_decode;}
+    }
+    runtime_last_key=state.key.c_str();runtime_last_source=cached->second.source.c_str();
+    rc=launch(config,ambiguous&&fast?&other:nullptr,cached->second.adaptive_decode,other_adaptive);
+    if(rc) { (void)hipStreamSynchronize(stream);return rc; }
+    // The validator publishes the current summary; completion grants its
+    // sole host reader before the next GPU writer can reuse this slot.
+    if(snapshot) {
+      if(hipEventRecord(state.event,stream)!=hipSuccess) {
+        (void)hipStreamSynchronize(stream);return HIP_PAGED_ATTENTION_HIP_ERROR;
+      }
+      state.pending=true;
+    }
+    return 0;
+  }
+  collect_runtime_info<<<1,1,0,stream>>>(d,session_status,current,snapshot?state.device:nullptr);
+  if(hipGetLastError()!=hipSuccess)return HIP_PAGED_ATTENTION_HIP_ERROR;
+  if(snapshot) {
+    if(hipEventRecord(state.event,stream)!=hipSuccess) {
+      (void)hipStreamSynchronize(stream);return HIP_PAGED_ATTENTION_HIP_ERROR;
+    }
+    state.pending=true;
+  }
+  // First preparation or a newly observed length class may synchronize. This
+  // is distinct from steady calls; previously measured classes are reused.
+  hip_paged_attention_runtime_info info{};
+  if(hipMemcpyAsync(&info,current,sizeof(info),hipMemcpyDeviceToHost,stream)!=hipSuccess ||
+      hipStreamSynchronize(stream)!=hipSuccess)return HIP_PAGED_ATTENTION_HIP_ERROR;
+  rc=state.poll();if(rc)return rc;
+  if(info.status)return info.status;
+  d.phase=info.max_queries<=1?HIP_PAGED_ATTENTION_DECODE:HIP_PAGED_ATTENTION_PREFILL;
+  fused.page=d;
+  Layout native;
+  rc=mrope_input?mrope_layout(fused,native):layout(d,native);if(rc)return rc;
+  char exact_key[768];
+  if(!hipdnn_ep::pagedRuntimeKey(exact_key,sizeof(exact_key),d,info,mrope_input?&fused:nullptr,online))
+    return HIP_PAGED_ATTENTION_INVALID_ARGUMENT;
+  const auto identity=class_key(info);
+  auto previous=state.classes.find(identity);
+  if(previous!=state.classes.end()) {
+    // Reuse the immutable class record without growing diagnostic strings
+    // after errors or a completed-snapshot class change.
+    state.source=previous->second.source;
+    runtime_last_key=state.key.c_str();runtime_last_source=state.source.c_str();
+    return launch(previous->second.config,nullptr,previous->second.adaptive_decode);
+  }
+  hipdnn_ep::PagedAttentionResult selected;
+  if(!mrope_input && !gqa_paged_fast_geometry(d)) selected={{},"fallback:main-generic"};
+  else {
+    // Capacity aliases are explicitly different from legacy actual-length keys.
+    char family_key[768];
+    if(!hipdnn_ep::pagedRuntimeCapacityKey(family_key,sizeof(family_key),d,
+        mrope_input?&fused:nullptr,online))return HIP_PAGED_ATTENTION_INVALID_ARGUMENT;
+    selected=online?hipdnn_ep::PagedAttentionResult{gqa_paged_default(d),"online"}:hipdnn_ep::resolvePagedAttention(d,family_key);
+    if(!online && selected.source.rfind("lookup:",0)!=0)selected=hipdnn_ep::resolvePagedAttention(d,exact_key);
+    if(selected.source.rfind("lookup:",0)!=0) {
+      selected.config=gqa_paged_default(d);
+      rc=launch(selected.config);if(rc)return rc;
+      auto *status=session_status?session_status:reinterpret_cast<int32_t*>(base);
+      int32_t code=0;
+      if(hipMemcpyAsync(&code,status,sizeof(code),hipMemcpyDeviceToHost,stream)!=hipSuccess ||
+          hipStreamSynchronize(stream)!=hipSuccess)return HIP_PAGED_ATTENTION_HIP_ERROR;
+      if(code)return code;
+      GqaPagedArgs pg={d.block_table,d.cum,d.past_seqlens,reinterpret_cast<int32_t*>(base+native.post),status,
+          d.page_size,d.table_columns,d.kv_num_heads,gqa_paged_page_shift(d.page_size)};
+      pg.runtime_adaptive_decode=true;
+      rc=gqa_paged_attention_f16_tune(stream_ptr,d,mrope_input?base+native.query:d.q,
+          reinterpret_cast<float*>(base+native.partial),pg,&selected.config);
+      if(rc)return rc;
+      selected.source+="->autotune:runtime-prepare";
+      if(state.classes.size()>=kRuntimeConfigCapacity && !state.classes.count(identity))state.classes.erase(state.classes.begin());
+      state.classes[identity]=selected;
+      state.classes[identity].adaptive_decode=d.phase==HIP_PAGED_ATTENTION_DECODE;
+      if(state.classes[identity].adaptive_decode)state.classes[identity].source+="->gpu-adaptive-cap";
+      state.classes[identity].source+="->runtime-capacity-steady";
+      state.source=selected.source;runtime_last_key=state.key.c_str();runtime_last_source=state.source.c_str();
+      last_config=selected.config;last_config_valid=true;
+      rc=gqa_paged_attention_f16_launch(stream_ptr,d,mrope_input?base+native.query:d.q,
+          reinterpret_cast<float*>(base+native.partial),pg,selected.config);
+      return rc?HIP_PAGED_ATTENTION_HIP_ERROR:0;
+    }
+  }
+  if(state.classes.size()>=kRuntimeConfigCapacity && !state.classes.count(identity))state.classes.erase(state.classes.begin());
+  state.classes[identity]=selected;
+  state.classes[identity].adaptive_decode=false;
+  state.classes[identity].source+="->runtime-capacity-steady";
+  state.source=selected.source;runtime_last_key=state.key.c_str();runtime_last_source=state.source.c_str();
+  return launch(selected.config);
+
+}
+
+extern "C" HIP_KERNEL_API int hip_paged_attention_f16_runtime(
+    void *stream_ptr, const hip_paged_attention_f16_desc *input,
+    void *workspace, size_t workspace_bytes,
+    hip_paged_attention_runtime_info *host_info,
+    hip_paged_attention_runtime_info *device_info, int32_t *session_status,
+    const void *key_cache_source, const void *value_cache_source) {
+  return runtime_impl(stream_ptr, input, workspace, workspace_bytes,
+                      host_info, device_info, session_status, false, nullptr, key_cache_source, value_cache_source);
+}
+
+extern "C" HIP_KERNEL_API int hip_paged_attention_mrope_f16_runtime_workspace_size(
+    const hip_paged_attention_mrope_f16_desc *desc, size_t *bytes) {
+  if (!desc || !bytes) return HIP_PAGED_ATTENTION_INVALID_ARGUMENT;
+  *bytes = 0;
+  if (!desc->page.tokens) return 0;
+  RuntimeLayout runtime;
+  const int rc = runtime_layout(desc->page, runtime, desc);
+  if (!rc) *bytes = runtime.bytes;
+  return rc;
+}
+
+extern "C" HIP_KERNEL_API int hip_paged_attention_mrope_f16_runtime(
+    void *stream, const hip_paged_attention_mrope_f16_desc *desc,
+    void *workspace, size_t workspace_bytes,
+    hip_paged_attention_runtime_info *host_info,
+    hip_paged_attention_runtime_info *device_info, int32_t *session_status,
+    const void *key_cache_source, const void *value_cache_source) {
+  if (!desc) return HIP_PAGED_ATTENTION_INVALID_ARGUMENT;
+  return runtime_impl(stream, &desc->page, workspace, workspace_bytes,
+                      host_info, device_info, session_status, false, desc, key_cache_source, value_cache_source);
+}
+
+extern "C" HIP_KERNEL_API size_t hip_paged_attention_scratch_bytes(
+    int64_t h, int64_t g, int64_t tokens, int64_t dim, int64_t batch,
+    int64_t page_size, int64_t columns) {
+  if (h < 1 || h > INT32_MAX || g < 1 || g > INT32_MAX || tokens < 1 || tokens > INT32_MAX ||
+      dim < 1 || dim > INT32_MAX || batch < 1 || batch > INT32_MAX ||
+      page_size < 1 || page_size > INT32_MAX || columns < 1 || columns > INT32_MAX) return 0;
+  hip_paged_attention_f16_desc d{};
+  d.batch = int(batch); d.tokens = int(tokens); d.num_heads = int(h); d.kv_num_heads = int(g);
+  d.head_dim = int(dim); d.num_pages = 1; d.page_size = int(page_size); d.table_columns = int(columns);
+  d.local_window_size = -1;
+  RuntimeLayout runtime;
+  return runtime_layout(d, runtime) ? 0 : runtime.bytes;
+}
+
+extern "C" HIP_KERNEL_API int hip_paged_attention(
+    void *stream, const void *q, const void *k, const void *v, void *kp, void *vp,
+    const void *cum, const void *past, const void *table, void *out,
+    int64_t h, int64_t g, int64_t tokens, int64_t dim, int64_t batch,
+    int64_t pages, int64_t page_size, int64_t columns, float scale,
+    void *scratch, size_t scratch_bytes) {
+  if (!tokens) return 0;
+  if (!hip_paged_attention_scratch_bytes(h, g, tokens, dim, batch, page_size, columns) ||
+      pages < 1 || pages > INT32_MAX) return HIP_PAGED_ATTENTION_INVALID_ARGUMENT;
+  hip_paged_attention_f16_desc d{};
+  d.q = q; d.k_new = k; d.v_new = v; d.k_pool = kp; d.v_pool = vp; d.o = out;
+  d.cum = static_cast<const int32_t *>(cum); d.past_seqlens = static_cast<const int32_t *>(past);
+  d.block_table = static_cast<const int32_t *>(table);
+  d.batch = int(batch); d.tokens = int(tokens); d.num_heads = int(h); d.kv_num_heads = int(g);
+  d.head_dim = int(dim); d.num_pages = int(pages); d.page_size = int(page_size);
+  d.table_columns = int(columns); d.local_window_size = -1; d.scale = scale;
+  return runtime_impl(stream, &d, scratch, scratch_bytes, nullptr, nullptr, nullptr, true);
 }

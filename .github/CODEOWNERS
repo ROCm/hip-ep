@@ -54,18 +54,6 @@
 /lib/Conversion/OnnxToHip/              @fhanuman @amd-mingw @edelaye @wcy123 @qianglin-amd @amd-bqiao @asparkhi @sambanerxilinxamd @CaymanYang @pschlan-amd @akj10 @ayanshul-amd @Vandana9628 @mingyueliuh
 /include/hip/Conversion/OnnxToHip/      @fhanuman @amd-mingw @edelaye @wcy123 @qianglin-amd @amd-bqiao @asparkhi @sambanerxilinxamd @CaymanYang @pschlan-amd @akj10 @ayanshul-amd @Vandana9628 @mingyueliuh
 /test/lit/Conversion/onnx-to-hip/       @fhanuman @amd-mingw @edelaye @wcy123 @qianglin-amd @amd-bqiao @asparkhi @sambanerxilinxamd @CaymanYang @pschlan-amd @akj10 @ayanshul-amd @Vandana9628 @mingyueliuh
-# ---------------------------------------------------------------------------
-# hipsr dialect, its conversions, and their lit tests.
-# ---------------------------------------------------------------------------
-/lib/Dialect/Hipsr/                     @fhanuman @amd-mingw @edelaye @qianglin-amd @amd-bqiao @asparkhi @pschlan-amd @wcy123 @mingyueliuh
-/include/hip/Dialect/Hipsr/             @fhanuman @amd-mingw @edelaye @qianglin-amd @amd-bqiao @asparkhi @pschlan-amd @wcy123 @mingyueliuh
-/lib/Conversion/OnnxToHipsr/            @fhanuman @amd-mingw @edelaye @qianglin-amd @amd-bqiao @asparkhi @pschlan-amd @wcy123 @mingyueliuh
-/include/hip/Conversion/OnnxToHipsr/    @fhanuman @amd-mingw @edelaye @qianglin-amd @amd-bqiao @asparkhi @pschlan-amd @wcy123 @mingyueliuh
-/include/hip/Conversion/HipsrToLLVM/    @fhanuman @amd-mingw @edelaye @qianglin-amd @amd-bqiao @asparkhi @pschlan-amd @wcy123 @mingyueliuh
-/test/lit/Dialect/Hipsr/                @fhanuman @amd-mingw @edelaye @qianglin-amd @amd-bqiao @asparkhi @pschlan-amd @wcy123 @mingyueliuh
-/test/lit/Conversion/onnx-to-hipsr/     @fhanuman @amd-mingw @edelaye @qianglin-amd @amd-bqiao @asparkhi @pschlan-amd @wcy123 @mingyueliuh
-/test/lit/Conversion/hipsr-to-llvm/     @fhanuman @amd-mingw @edelaye @qianglin-amd @amd-bqiao @asparkhi @pschlan-amd @wcy123 @mingyueliuh
-/test/lit/e2e/*hipsr*                   @fhanuman @amd-mingw @edelaye @qianglin-amd @amd-bqiao @asparkhi @pschlan-amd @wcy123 @mingyueliuh
 
 # ---------------------------------------------------------------------------
 # HIP-to-TOSA conversion, its lit tests, and the rocMLIR kernel compiler

@@ -492,6 +492,8 @@ static int initialize_state_handles(RuntimeState **out_state) {
   state->la_scratch_size = 0;
   state->paged_attention_scratch = nullptr;
   state->paged_attention_scratch_size = 0;
+  state->paged_attention_info_host = nullptr;
+  state->paged_attention_info_device = nullptr;
   state->gqa_fp32_adapter_scratch = nullptr;
   state->gqa_fp32_adapter_scratch_size = 0;
   state->zp_unpack_cache = nullptr;
@@ -1122,6 +1124,9 @@ int hipdnn_ep_state_cleanup(RuntimeState *state) {
   if (state->paged_attention_scratch) {
     HIP_CLEANUP(
         hipdnn_ep_state_device_free(state, state->paged_attention_scratch));
+  }
+  if (state->paged_attention_info_host) {
+    HIP_CLEANUP(hipHostFree(state->paged_attention_info_host));
   }
 
   if (state->gqa_fp32_adapter_scratch) {
@@ -2153,6 +2158,13 @@ void *hipdnn_ep_state_get_paged_attention_scratch(RuntimeState *state) {
   return state ? state->paged_attention_scratch : nullptr;
 }
 
+void *hipdnn_ep_state_get_paged_attention_info_host(RuntimeState *state) {
+  return state ? state->paged_attention_info_host : nullptr;
+}
+
+void *hipdnn_ep_state_get_paged_attention_info_device(RuntimeState *state) {
+  return state ? state->paged_attention_info_device : nullptr;
+}
 void *hipdnn_ep_state_get_error_flag_device_ptr(RuntimeState *state) {
   return state ? static_cast<void *>(state->device_error_flag) : nullptr;
 }

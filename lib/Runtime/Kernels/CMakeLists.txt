@@ -271,7 +271,11 @@ endif()
 if(HIP_EP_RING_ENABLED)
     list(APPEND _kernel_sources hip/ring/ring_gqa.hip)
 endif()
+if(HIP_EP_KV_PARETO_ENABLED)
+    list(APPEND _kernel_sources hip/kv_pareto/kv_pareto_k8v8.hip)
+endif()
 
+set(_paged_attention_autotune_dir ${CMAKE_CURRENT_SOURCE_DIR}/hip/autotune/paged_attention)
 foreach(_arch IN LISTS HIP_ARCHITECTURES)
     set(_paged_decode_gfx942 0)
     if(_arch STREQUAL "gfx942")
@@ -291,6 +295,19 @@ foreach(_arch IN LISTS HIP_ARCHITECTURES)
             -DHIP_EP_RING_ENABLED=${HIP_EP_RING_ENABLED}
             -DHIP_EP_RING_DEVICE_ENABLED=${_ring_device_enabled})
     endif()
+    # KV-Pareto is validated on Strix Halo. gfx11-generic also runs there, so
+    # the release slice carries the kernels too; the gfx1151 device guard in
+    # kv_pareto_k8v8.hip still rejects other GPUs. Other slices get stubs.
+    set(_kv_pareto_device_enabled 0)
+    if(_arch STREQUAL "gfx1151" OR _arch STREQUAL "gfx11-generic")
+        set(_kv_pareto_device_enabled 1)
+    endif()
+    set(_kv_pareto_compile_options "")
+    if(HIP_EP_KV_PARETO_ENABLED)
+        list(APPEND _kv_pareto_compile_options
+            -DHIP_EP_KV_PARETO_ENABLED=${HIP_EP_KV_PARETO_ENABLED}
+            -DHIP_EP_KV_PARETO_DEVICE_ENABLED=${_kv_pareto_device_enabled})
+    endif()
     set(_compile_options ${_ring_compile_options} ${_paged_decode_compile_option})
     if(HIPDNN_EP_BUILD_GGML)
         # MMQ runs on gfx1151 only, from either slice a gfx1151 loads: its own
@@ -307,11 +324,14 @@ foreach(_arch IN LISTS HIP_ARCHITECTURES)
     set(_target custom_kernels_${_arch})
     _matmul_nbits_lut_data_source(${_arch} _matmul_lut_src)
     _gqa_lut_data_source(${_arch} _gqa_lut_src)
+    _emit_lut_registry(${_arch} ${_paged_attention_autotune_dir} kPagedAttentionLut _paged_lut_src)
     hip_add_library(${_target} SHARED ${_kernel_sources}
             ${_matmul_nbits_autotune_dir}/matmul_nbits_autotune.cpp
             ${_matmul_lut_src}
             ${_gqa_autotune_dir}/gqa_autotune.cpp
             ${_gqa_lut_src}
+            ${_paged_attention_autotune_dir}/paged_attention_autotune.cpp
+            ${_paged_lut_src}
         INCLUDE_DIRECTORIES
             ${CMAKE_CURRENT_SOURCE_DIR}/include
             # hip/kquant_abi.h, shared with the compiler.
@@ -320,7 +340,7 @@ foreach(_arch IN LISTS HIP_ARCHITECTURES)
             # flatbuffers is header-only for reading, so no link library needed.
             ${CMAKE_BINARY_DIR}/schemas
             $<TARGET_PROPERTY:flatbuffers::flatbuffers,INTERFACE_INCLUDE_DIRECTORIES>
-        COMPILE_OPTIONS ${_compile_options}
+        COMPILE_OPTIONS ${_compile_options} ${_kv_pareto_compile_options}
         OFFLOAD_ARCHS
             ${_arch}
         DEPENDS
@@ -328,6 +348,9 @@ foreach(_arch IN LISTS HIP_ARCHITECTURES)
     )
     if(NOT WIN32)
         target_compile_options(${_target} PRIVATE ${_compile_options})
+    endif()
+    if(HIP_EP_KV_PARETO_ENABLED AND NOT WIN32)
+        target_compile_options(${_target} PRIVATE ${_kv_pareto_compile_options})
     endif()
     set_target_properties(${_target} PROPERTIES
         OUTPUT_NAME custom_kernels_${_arch}
