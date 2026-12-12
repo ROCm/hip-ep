@@ -167,16 +167,16 @@ func.func @rms_norm_by_constant(%x: tensor<1x1x2x8xf32, #x>)
 // -----
 
 // A product by a dense bf16 weight (a multi-token prediction layer's
-// gates): the weight widened first.
+// gates): read as stored, with scratch to widen it into for many rows.
 
 #w = #ggml.layout<ne = [8, 4, 1, 1], nb = [2, 16, 64, 64], offset = 0>
 #x = #ggml.layout<ne = [8, 2, 1, 1], nb = [4, 32, 64, 64], offset = 0>
 #y = #ggml.layout<ne = [4, 2, 1, 1], nb = [4, 16, 32, 32], offset = 0>
 
 // CHECK-LABEL: func.func @bf16_weight(
-// CHECK: hip.cast
+// CHECK: hip.ggml_dense_matmul
 // CHECK-SAME: tensor<1x1x4x8xbf16>
-// CHECK: hip.matmul
+// CHECK-SAME: outs(%{{.*}}, %{{.*}} : tensor<1x1x2x4xf32>, tensor<1x1x4x8xf32>)
 func.func @bf16_weight(%w: tensor<1x1x4x8xbf16, #w>, %x: tensor<1x1x2x8xf32, #x>)
     -> tensor<1x1x2x4xf32, #y> {
   %y = ggml.mul_mat %w, %x {precision = #ggml.compute_precision<default>, hint = 0 : i64}
