@@ -108,13 +108,11 @@ int main() {
   const KquantMmvqConfig eightLanes{8, 32};
   const KquantMmvqConfig twoLanes{2, 32};
   CHECK(hip_kquant_mmvq_autotune_config_valid(&twoGroups, &waveWide) == 0 &&
-            hip_kquant_mmvq_autotune_config_valid(&twoGroups, &eightLanes) ==
-                0,
+            hip_kquant_mmvq_autotune_config_valid(&twoGroups, &eightLanes) == 0,
         "a lane group over twice a routed row's groups was accepted");
   KquantMmvqRequest denseTwoGroups =
       request(hipdnn_ep::kKquantMmvqDense, kQ8_0, 256, 64, 1);
-  CHECK(hip_kquant_mmvq_autotune_config_valid(&denseTwoGroups, &twoLanes) ==
-            0,
+  CHECK(hip_kquant_mmvq_autotune_config_valid(&denseTwoGroups, &twoLanes) == 0,
         "a dense product accepted a group of 2 lanes");
 
   // A forced launch wins while it runs the product, and only then.
