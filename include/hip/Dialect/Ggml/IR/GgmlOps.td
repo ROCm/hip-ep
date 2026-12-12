@@ -410,28 +410,6 @@ def Ggml_SetRowsOp : Ggml_Op<"set_rows", [Pure, DestinationStyleOpInterface]> {
   let ggmlAliasedOperand = 2;
 }
 
-def Ggml_ConcatOp : Ggml_Op<"concat", [Pure]> {
-  let summary = "Join two tensors along one GGML dimension";
-  let description = [{
-    GGML's CONCAT (`ggml_concat`): `rhs` after `lhs` along GGML dimension
-    `dimension`, every other extent the two share.
-  }];
-  let arguments = (ins AnyRankedTensor:$lhs, AnyRankedTensor:$rhs,
-                       I64Attr:$dimension);
-  let results = (outs AnyRankedTensor:$result);
-  // GGML asserts the extents the two do not join along are equal, which
-  // says so where they were captured equal.
-  let extraClassDeclaration = [{
-    void constrainOperands(::mlir::ggml::ShapeConstraints &constraints);
-  }];
-
-  let ggmlOperation = "CONCAT";
-  let ggmlParameters = "ConcatParameters";
-  let ggmlSources = [
-    FromI32<"dimension", 0>
-  ];
-}
-
 def Ggml_PadOp : Ggml_Op<"pad", [Pure]> {
   let summary = "Widen a tensor with zeroes on either side of each axis";
   let description = [{
@@ -645,6 +623,160 @@ def Ggml_SsmScanOp : Ggml_Op<"ssm_scan", [Pure]> {
   ];
 }
 
+def Ggml_GatedDeltaNetOp : Ggml_Op<"gated_delta_net", [Pure]> {
+  let summary = "Gated delta rule recurrent attention";
+  let description = [{
+    GGML's GATED_DELTA_NET (`ggml_gated_delta_net`). Per value head h of a
+    state S (S[v][k], each row a value channel), for each token:
+    S = exp(g) S; S += k (x) beta (v - S k); out = S q / sqrt(Sv). Query
+    and key heads repeat over the value heads (head h reads h mod their
+    count).
+    The result is packed: [Sv * H, tokens * sequences] of attention rows,
+    then `state_snapshot_count` states of every sequence, the newest first
+    (slot i the state i tokens back; slots past the step's tokens are not
+    written).
+  }];
+  let arguments = (ins
+    AnyRankedTensor:$query,
+    AnyRankedTensor:$key,
+    AnyRankedTensor:$value,
+    AnyRankedTensor:$decay,
+    AnyRankedTensor:$beta,
+    AnyRankedTensor:$state,
+    I64Attr:$state_snapshot_count
+  );
+  let results = (outs AnyRankedTensor:$result);
+  let extraClassDeclaration = [{
+    void constrainOperands(::mlir::ggml::ShapeConstraints &constraints);
+  }];
+
+  let ggmlOperation = "GATED_DELTA_NET";
+  let ggmlParameters = "GatedDeltaNetParameters";
+  let ggmlSources = [
+    FromI32<"state_snapshot_count", 0, "stateSnapshotCount">
+  ];
+}
+
+def Ggml_ArangeOp : Ggml_Op<"arange", [Pure]> {
+  let summary = "Evenly spaced values";
+  let description = [{
+    GGML's ARANGE (`ggml_arange`): `start`, `start + step`, ... below
+    `stop`, ceil((stop - start) / step) F32 values.
+  }];
+  let arguments = (ins F32Attr:$start, F32Attr:$stop, F32Attr:$step);
+  let results = (outs AnyRankedTensor:$result);
+
+  let ggmlOperation = "ARANGE";
+  let ggmlParameters = "ArangeParameters";
+  let ggmlSources = [
+    FromF32<"start", 0>,
+    FromF32<"stop", 1>,
+    FromF32<"step", 2>
+  ];
+}
+
+def Ggml_StoreOp : Ggml_Op<"store", [Pure, DestinationStyleOpInterface]> {
+  let summary = "A state with some of its rows replaced";
+  let description = [{
+    No GGML operation: what a GGML write through a view of whole rows of a
+    state (a FILL or CPY into a view of it, as llama.cpp zeroes a recurrent
+    state's cell or keeps a step's last states) leaves the state holding.
+    `value` is the write's result, its layout the rows it covers in the
+    state's bytes; `storage` the state before.
+  }];
+  let arguments = (ins AnyRankedTensor:$storage, AnyRankedTensor:$value);
+  let results = (outs AnyRankedTensor:$result);
+  let extraClassDeclaration = [{
+    ::mlir::MutableOperandRange getDpsInitsMutable() {
+      return getStorageMutable();
+    }
+  }];
+}
+
+def Ggml_ConcatOp : Ggml_Op<"concat", [Pure]> {
+  let summary = "Join two tensors along one GGML dimension";
+  let description = [{
+    GGML's CONCAT (`ggml_concat`): `rhs` after `lhs` along GGML dimension
+    `dimension`, every other extent the two share.
+  }];
+  let arguments = (ins AnyRankedTensor:$lhs, AnyRankedTensor:$rhs,
+                       I64Attr:$dimension);
+  let results = (outs AnyRankedTensor:$result);
+  // GGML asserts the extents the two do not join along are equal, which
+  // says so where they were captured equal.
+  let extraClassDeclaration = [{
+    void constrainOperands(::mlir::ggml::ShapeConstraints &constraints);
+  }];
+
+  let ggmlOperation = "CONCAT";
+  let ggmlParameters = "ConcatParameters";
+  let ggmlSources = [
+    FromI32<"dimension", 0>
+  ];
+}
+
+def Ggml_FlashAttentionExtOp : Ggml_Op<"flash_attention_ext", [Pure, AttrSizedOperandSegments]> {
+  let arguments = (ins
+    AnyRankedTensor:$query,
+    AnyRankedTensor:$key,
+    AnyRankedTensor:$value,
+    Optional<AnyRankedTensor>:$mask,
+    Optional<AnyRankedTensor>:$sinks,
+    F32Attr:$scale,
+    F32Attr:$max_bias,
+    F32Attr:$logit_softcap,
+    Ggml_ComputePrecisionAttr:$precision
+  );
+  let results = (outs AnyRankedTensor:$result);
+  let assemblyFormat = [{
+    $query `,` $key `,` $value (`mask` $mask^)? (`sinks` $sinks^)? attr-dict
+    `:` functional-type(operands, results)
+  }];
+  // What GGML asserts of its operands, said where the two were captured
+  // equal.
+  let extraClassDeclaration = [{
+    void constrainOperands(::mlir::ggml::ShapeConstraints &constraints);
+  }];
+
+  let ggmlOperation = "FLASH_ATTN_EXT";
+  let ggmlParameters = "FlashAttentionParameters";
+  let ggmlSources = [
+    FromF32<"scale", 0>,
+    FromF32<"max_bias", 1, "maxBias">,
+    FromF32<"logit_softcap", 2, "logitSoftcap">,
+    FromI32Enum<"precision", 3, "compute_precision_name">
+  ];
+}
+
+def Ggml_GluOp : Ggml_Op<"glu", [Pure]> {
+  let arguments = (ins
+    AnyRankedTensor:$gate,
+    Optional<AnyRankedTensor>:$up,
+    Ggml_GluKindAttr:$glu_kind,
+    DefaultValuedAttr<BoolAttr, "true">:$split,
+    DefaultValuedAttr<BoolAttr, "false">:$swapped,
+    DefaultValuedAttr<F32Attr, "0.0">:$alpha,
+    DefaultValuedAttr<F32Attr, "0.0">:$limit
+  );
+  let results = (outs AnyRankedTensor:$result);
+  // What GGML asserts of its operands, said where the two were captured
+  // equal.
+  let extraClassDeclaration = [{
+    void constrainOperands(::mlir::ggml::ShapeConstraints &constraints);
+  }];
+
+  let ggmlOperation = "GLU";
+  let ggmlParameters = "GluParameters";
+  // A GLU splits one operand in half unless it was given two.
+  let ggmlOperandArguments = [FromOperandPresence<"split", 1>];
+  let ggmlSources = [
+    FromI32Enum<"glu_kind", 0, "glu_kind_name", "kind">,
+    FromI32Flag<"swapped", 1>,
+    FromF32<"alpha", 2>,
+    FromF32<"limit", 3>
+  ];
+}
+
 def Ggml_Dsv4HcPreOp : Ggml_Op<"dsv4_hc_pre", [Pure]> {
   let summary = "Hyper-connections' streams reduced to one";
   let description = [{
@@ -760,138 +892,6 @@ def Ggml_TopKMaskOp : Ggml_Op<"top_k_mask", [Pure, AttrSizedOperandSegments]> {
   }];
 
   let ggmlOperation = "TOP_K_MASK";
-}
-
-def Ggml_GatedDeltaNetOp : Ggml_Op<"gated_delta_net", [Pure]> {
-  let summary = "Gated delta rule recurrent attention";
-  let description = [{
-    GGML's GATED_DELTA_NET (`ggml_gated_delta_net`). Per value head h of a
-    state S (S[v][k], each row a value channel), for each token:
-    S = exp(g) S; S += k (x) beta (v - S k); out = S q / sqrt(Sv). Query
-    and key heads repeat over the value heads (head h reads h mod their
-    count).
-    The result is packed: [Sv * H, tokens * sequences] of attention rows,
-    then `state_snapshot_count` states of every sequence, the newest first
-    (slot i the state i tokens back; slots past the step's tokens are not
-    written).
-  }];
-  let arguments = (ins
-    AnyRankedTensor:$query,
-    AnyRankedTensor:$key,
-    AnyRankedTensor:$value,
-    AnyRankedTensor:$decay,
-    AnyRankedTensor:$beta,
-    AnyRankedTensor:$state,
-    I64Attr:$state_snapshot_count
-  );
-  let results = (outs AnyRankedTensor:$result);
-  let extraClassDeclaration = [{
-    void constrainOperands(::mlir::ggml::ShapeConstraints &constraints);
-  }];
-
-  let ggmlOperation = "GATED_DELTA_NET";
-  let ggmlParameters = "GatedDeltaNetParameters";
-  let ggmlSources = [
-    FromI32<"state_snapshot_count", 0, "stateSnapshotCount">
-  ];
-}
-
-def Ggml_ArangeOp : Ggml_Op<"arange", [Pure]> {
-  let summary = "Evenly spaced values";
-  let description = [{
-    GGML's ARANGE (`ggml_arange`): `start`, `start + step`, ... below
-    `stop`, ceil((stop - start) / step) F32 values.
-  }];
-  let arguments = (ins F32Attr:$start, F32Attr:$stop, F32Attr:$step);
-  let results = (outs AnyRankedTensor:$result);
-
-  let ggmlOperation = "ARANGE";
-  let ggmlParameters = "ArangeParameters";
-  let ggmlSources = [
-    FromF32<"start", 0>,
-    FromF32<"stop", 1>,
-    FromF32<"step", 2>
-  ];
-}
-
-def Ggml_StoreOp : Ggml_Op<"store", [Pure, DestinationStyleOpInterface]> {
-  let summary = "A state with some of its rows replaced";
-  let description = [{
-    No GGML operation: what a GGML write through a view of whole rows of a
-    state (a FILL or CPY into a view of it, as llama.cpp zeroes a recurrent
-    state's cell or keeps a step's last states) leaves the state holding.
-    `value` is the write's result, its layout the rows it covers in the
-    state's bytes; `storage` the state before.
-  }];
-  let arguments = (ins AnyRankedTensor:$storage, AnyRankedTensor:$value);
-  let results = (outs AnyRankedTensor:$result);
-  let extraClassDeclaration = [{
-    ::mlir::MutableOperandRange getDpsInitsMutable() {
-      return getStorageMutable();
-    }
-  }];
-}
-
-def Ggml_FlashAttentionExtOp : Ggml_Op<"flash_attention_ext", [Pure, AttrSizedOperandSegments]> {
-  let arguments = (ins
-    AnyRankedTensor:$query,
-    AnyRankedTensor:$key,
-    AnyRankedTensor:$value,
-    Optional<AnyRankedTensor>:$mask,
-    Optional<AnyRankedTensor>:$sinks,
-    F32Attr:$scale,
-    F32Attr:$max_bias,
-    F32Attr:$logit_softcap,
-    Ggml_ComputePrecisionAttr:$precision
-  );
-  let results = (outs AnyRankedTensor:$result);
-  let assemblyFormat = [{
-    $query `,` $key `,` $value (`mask` $mask^)? (`sinks` $sinks^)? attr-dict
-    `:` functional-type(operands, results)
-  }];
-  // What GGML asserts of its operands, said where the two were captured
-  // equal.
-  let extraClassDeclaration = [{
-    void constrainOperands(::mlir::ggml::ShapeConstraints &constraints);
-  }];
-
-  let ggmlOperation = "FLASH_ATTN_EXT";
-  let ggmlParameters = "FlashAttentionParameters";
-  let ggmlSources = [
-    FromF32<"scale", 0>,
-    FromF32<"max_bias", 1, "maxBias">,
-    FromF32<"logit_softcap", 2, "logitSoftcap">,
-    FromI32Enum<"precision", 3, "compute_precision_name">
-  ];
-}
-
-def Ggml_GluOp : Ggml_Op<"glu", [Pure]> {
-  let arguments = (ins
-    AnyRankedTensor:$gate,
-    Optional<AnyRankedTensor>:$up,
-    Ggml_GluKindAttr:$glu_kind,
-    DefaultValuedAttr<BoolAttr, "true">:$split,
-    DefaultValuedAttr<BoolAttr, "false">:$swapped,
-    DefaultValuedAttr<F32Attr, "0.0">:$alpha,
-    DefaultValuedAttr<F32Attr, "0.0">:$limit
-  );
-  let results = (outs AnyRankedTensor:$result);
-  // What GGML asserts of its operands, said where the two were captured
-  // equal.
-  let extraClassDeclaration = [{
-    void constrainOperands(::mlir::ggml::ShapeConstraints &constraints);
-  }];
-
-  let ggmlOperation = "GLU";
-  let ggmlParameters = "GluParameters";
-  // A GLU splits one operand in half unless it was given two.
-  let ggmlOperandArguments = [FromOperandPresence<"split", 1>];
-  let ggmlSources = [
-    FromI32Enum<"glu_kind", 0, "glu_kind_name", "kind">,
-    FromI32Flag<"swapped", 1>,
-    FromF32<"alpha", 2>,
-    FromF32<"limit", 3>
-  ];
 }
 
 #endif // HIP_DIALECT_GGML_IR_GGMLOPS_TD
