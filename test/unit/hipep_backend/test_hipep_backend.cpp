@@ -208,8 +208,10 @@ struct Context {
     r->src[0] = a;
     return r;
   }
+  /// ggml_get_rows: F32 rows, or I32 ones of an I32 table.
   Tensor *getRows(const Tensor *a, const Tensor *b) {
-    Tensor *r = tensor(kF32, {a->ne[0], b->ne[0], b->ne[1], b->ne[2]});
+    Tensor *r = tensor(a->type == kI32 ? kI32 : kF32,
+                       {a->ne[0], b->ne[0], b->ne[1], b->ne[2]});
     r->op = "GET_ROWS";
     r->src[0] = a, r->src[1] = b;
     return r;
@@ -1009,6 +1011,15 @@ void testSupportedOps() {
         "an f16 fill (an attention mask)");
   check(!supported(c.fillInPlace(c.viewOf(c.tensor(kI32, {256, 4})), 0.0f)),
         "no i32 fill (the lowering has none)");
+  Tensor *ids = c.tensor(kI32, {3});
+  check(supported(c.getRows(b, ids)), "f32 rows");
+  check(supported(c.getRows(c.tensor(kF16, {256, 8}), ids)),
+        "f16 rows (a cache's), as f32");
+  check(supported(c.getRows(c.tensor(kI32, {1, 8}), ids)),
+        "i32 rows (positions of the rows a step keeps)");
+  check(
+      !supported(c.getRows(c.tensor(kI32, {1, 8, 2}), c.tensor(kI32, {3, 2}))),
+      "no i32 rows per batch row");
 }
 
 /// ggml's type numbers (GgmlTensor.h) name types the dialect has a block

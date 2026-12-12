@@ -270,14 +270,22 @@ struct GetRowsToHip final : OpRewritePattern<ggml::GetRowsOp> {
       return op.emitOpError(
           "requires i32 row indices, matching GGML semantics");
     }
+    // F32 rows, or I32 ones (positions kept with the rows a step keeps):
+    // hip.gather moves elements of any width. F16 rows (a cache's) GGML
+    // hands back as F32: gathered, then cast.
+    const bool integerRows = dataType.getElementType().isInteger(32);
+    const bool halfRows = dataType.getElementType().isF16() &&
+                          resultType.getElementType().isF32();
+    if (!halfRows &&
+        ((!dataType.getElementType().isF32() && !integerRows) ||
+         resultType.getElementType() != dataType.getElementType())) {
+      return rewriter.notifyMatchFailure(op,
+                                         "supports only f32, f16 or i32 rows");
     // A packed table's rows (lowerPackedRuntimeWeights), decoded.
     if (auto cast = op.getData().getDefiningOp<UnrealizedConversionCastOp>())
       if (auto encoding =
               cast->getAttrOfType<StringAttr>("ggml.source_encoding"))
         return lowerPackedRows(op, rewriter, *context, cast, encoding);
-    if (!dataType.getElementType().isF32() ||
-        !resultType.getElementType().isF32()) {
-      return rewriter.notifyMatchFailure(op, "supports only f32 rows");
     }
 
     FailureOr<SmallVector<Value>> dynamicSizes =
@@ -286,6 +294,9 @@ struct GetRowsToHip final : OpRewritePattern<ggml::GetRowsOp> {
       return failure();
     }
     if (!hasSharedGetRowsIndexVector(dataType, indicesType, resultType)) {
+      if (integerRows || halfRows)
+        return rewriter.notifyMatchFailure(
+            op, "takes i32 and f16 rows only by one vector of indices");
       // GGML indexes a different row table for each [B1, B0] coordinate (a
       // token's routing weights among its experts'). Convert its
       // [1, B1, B0, selected_rows] carrier to [B1, B0, selected_rows, width],
@@ -335,11 +346,17 @@ struct GetRowsToHip final : OpRewritePattern<ggml::GetRowsOp> {
         SmallVector<ReassociationIndices>{{0, 1, 2, 3}});
     Value gatherInit =
         tensor::EmptyOp::create(rewriter, op.getLoc(), resultType.getShape(),
-                                resultType.getElementType(), *dynamicSizes);
-    auto gathered = hip::GatherOp::create(
-        rewriter, op.getLoc(), *context, op.getData(), flattenedIndices,
-        gatherInit, rewriter.getI64IntegerAttr(/*axis=*/2));
-    rewriter.replaceOp(op, gathered.getResultTensors());
+                                dataType.getElementType(), *dynamicSizes);
+    Value gathered =
+        hip::GatherOp::create(rewriter, op.getLoc(), *context, op.getData(),
+                              flattenedIndices, gatherInit,
+                              rewriter.getI64IntegerAttr(/*axis=*/2))
+            .getResultTensors()
+            .front();
+    if (halfRows)
+      gathered = castTensor(rewriter, op.getLoc(), *context, gathered,
+                            resultType.getElementType());
+    rewriter.replaceOp(op, gathered);
     return success();
   }
 };
