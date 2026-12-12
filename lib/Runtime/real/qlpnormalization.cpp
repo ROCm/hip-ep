@@ -39,31 +39,35 @@ int wrap_qlpnormalization(RuntimeState *state, const void *input, void *output,
 
   (void)axis;
   if (!state || !input || !output) {
-    fprintf(stderr, "[REAL] wrap_qlpnormalization: null argument\n");
+    fprintf(stderr, "error: [REAL] wrap_qlpnormalization: null argument\n");
     return -1;
   }
   if (p != 2) {
-    fprintf(stderr, "[REAL] wrap_qlpnormalization: only p=2 is supported\n");
+    fprintf(stderr,
+            "error: [REAL] wrap_qlpnormalization: only p=2 is supported\n");
     return -1;
   }
   if (data_type != HIPDNN_EP_DATATYPE_UINT16) {
-    fprintf(stderr, "[REAL] wrap_qlpnormalization: expected UINT16, got %s\n",
+    fprintf(stderr,
+            "error: [REAL] wrap_qlpnormalization: expected UINT16, got %s\n",
             hipdnn_ep_datatype_name(data_type));
     return -1;
   }
   if (num_elements <= 0 || norm_num_elements <= 0 ||
       num_elements % norm_num_elements != 0) {
-    fprintf(stderr,
-            "[REAL] wrap_qlpnormalization: bad extents numel=%lld N=%lld\n",
-            (long long)num_elements, (long long)norm_num_elements);
+    fprintf(
+        stderr,
+        "error: [REAL] wrap_qlpnormalization: bad extents numel=%lld N=%lld\n",
+        (long long)num_elements, (long long)norm_num_elements);
     return -1;
   }
   if (output_scale == 0.0f) {
-    fprintf(stderr, "[REAL] wrap_qlpnormalization: output_scale is 0\n");
+    fprintf(stderr, "error: [REAL] wrap_qlpnormalization: output_scale is 0\n");
     return -1;
   }
   if (input_zp < 0 || input_zp > 65535 || output_zp < 0 || output_zp > 65535) {
-    fprintf(stderr, "[REAL] wrap_qlpnormalization: zp out of UINT16 range\n");
+    fprintf(stderr,
+            "error: [REAL] wrap_qlpnormalization: zp out of UINT16 range\n");
     return -1;
   }
 
@@ -78,7 +82,7 @@ int wrap_qlpnormalization(RuntimeState *state, const void *input, void *output,
   if (hipdnn_ep_state_ensure_qlpnormalization_scratch(state, scratch_bytes) !=
       0) {
     fprintf(stderr,
-            "[REAL] wrap_qlpnormalization: scratch allocation failed\n");
+            "error: [REAL] wrap_qlpnormalization: scratch allocation failed\n");
     return -1;
   }
 

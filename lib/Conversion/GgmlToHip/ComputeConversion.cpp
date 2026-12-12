@@ -545,7 +545,7 @@ splitHalves(ggml::GluOp op, PatternRewriter &rewriter, bool swapped) {
     return rewriter.notifyMatchFailure(
         op, "requires a one-operand GLU of a static width twice the result's");
   }
-  for (int64_t dimension = 0; dimension < 3; ++dimension) {
+  for (int64_t dimension : llvm::seq<int64_t>(3)) {
     if (!haveEquivalentGgmlDimensionExtent(input, dimension, op.getResult(),
                                            dimension)) {
       return op.emitOpError()
@@ -555,7 +555,7 @@ splitHalves(ggml::GluOp op, PatternRewriter &rewriter, bool swapped) {
   }
   const int64_t width = resultType.getDimSize(3);
   SmallVector<OpFoldResult> sizes;
-  for (int64_t dimension = 0; dimension < 3; ++dimension) {
+  for (int64_t dimension : llvm::seq<int64_t>(3)) {
     sizes.push_back(
         inputType.isDynamicDim(dimension)
             ? OpFoldResult(
@@ -590,9 +590,14 @@ struct PadToHip final : OpRewritePattern<ggml::PadOp> {
   LogicalResult matchAndRewrite(ggml::PadOp op,
                                 PatternRewriter &rewriter) const override {
     auto resultType = dyn_cast<RankedTensorType>(op.getResult().getType());
-    if (!resultType || resultType.getRank() != 4 ||
-        !resultType.getElementType().isF32())
-      return op.emitOpError("HIP lowering requires a rank-4 f32 tensor");
+    if (!resultType || resultType.getRank() != 4)
+      return op.emitOpError("HIP lowering requires a rank-4 tensor");
+    // hip.expand copies elements whatever their type, so the zeros are of
+    // the input's element type.
+    Type elementType = getElementTypeOrSelf(op.getInput().getType());
+    TypedAttr zeroElement = rewriter.getZeroAttr(elementType);
+    if (!zeroElement)
+      return op.emitOpError("HIP lowering requires a zero of the element type");
     FailureOr<Value> context = getHipContext(op, rewriter);
     if (failed(context))
       return failure();
@@ -600,7 +605,7 @@ struct PadToHip final : OpRewritePattern<ggml::PadOp> {
     const Location loc = op.getLoc();
     SmallVector<OpFoldResult> sizes, offsets, inputSizes;
     SmallVector<Value> dynamicSizes, shape;
-    for (int64_t dimension = 0; dimension < 4; ++dimension) {
+    for (int64_t dimension : llvm::seq<int64_t>(4)) {
       // The tensor type spells GGML's dimensions outermost first.
       const int64_t axis = 3 - dimension;
       const int64_t before = cast<IntegerAttr>(padding[2 * axis]).getInt();
@@ -628,10 +633,11 @@ struct PadToHip final : OpRewritePattern<ggml::PadOp> {
     Value shapeTensor = tensor::FromElementsOp::create(
         rewriter, loc, RankedTensorType::get({4}, rewriter.getI64Type()),
         shape);
-    Value zero = denseF32Splat(rewriter, loc, {1, 1, 1, 1}, 0.0f);
-    Value init =
-        tensor::EmptyOp::create(rewriter, loc, resultType.getShape(),
-                                resultType.getElementType(), dynamicSizes);
+    auto zeroType = RankedTensorType::get({1, 1, 1, 1}, elementType);
+    Value zero = hip::ConstantOp::create(
+        rewriter, loc, zeroType, DenseElementsAttr::get(zeroType, zeroElement));
+    Value init = tensor::EmptyOp::create(rewriter, loc, resultType.getShape(),
+                                         elementType, dynamicSizes);
     Value zeros =
         hip::ExpandOp::create(rewriter, loc, *context, zero, shapeTensor, init)
             ->getResult(0);
@@ -1333,7 +1339,7 @@ static FailureOr<RotationConstants> rotationConstants(ggml::RopeOp rotation) {
     const float high = std::min(static_cast<float>(dimensions - 1),
                                 std::ceil(correctionDimension(
                                     rotation.getBetaSlow().convertToFloat())));
-    for (int64_t pair = 0; pair < pairs; ++pair) {
+    for (int64_t pair : llvm::seq<int64_t>(pairs)) {
       const float y =
           (static_cast<float>(pair) - low) / std::max(0.001f, high - low);
       const float ramp = 1.0f - std::min(1.0f, std::max(0.0f, y));

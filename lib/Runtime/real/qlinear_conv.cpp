@@ -31,9 +31,11 @@ static int check_count(const char *name, int64_t count, int64_t channels,
     return 0;
   if (allow_per_channel && count == channels)
     return 0;
-  fprintf(stderr,
-          "[REAL] wrap_qlinear_conv: %s count %lld is not per-tensor%s\n", name,
-          (long long)count, allow_per_channel ? " or per output channel" : "");
+  fprintf(
+      stderr,
+      "error: [REAL] wrap_qlinear_conv: %s count %lld is not per-tensor%s\n",
+      name, (long long)count,
+      allow_per_channel ? " or per output channel" : "");
   return -1;
 }
 
@@ -67,25 +69,27 @@ int wrap_qlinear_conv(
   if (!state || !input || !input_scale || !input_zero_point || !weights ||
       !weight_scale || !weight_zero_point || !output_scale ||
       !output_zero_point || !output) {
-    fprintf(stderr, "[REAL] wrap_qlinear_conv: null argument\n");
+    fprintf(stderr, "error: [REAL] wrap_qlinear_conv: null argument\n");
     return -1;
   }
   if (batch < 1 || in_channels < 1 || out_channels < 1 || height_in < 1 ||
       width_in < 1 || height_out < 1 || width_out < 1 || kernel_h < 1 ||
       kernel_w < 1 || stride_h < 1 || stride_w < 1 || dilation_h < 1 ||
       dilation_w < 1 || group < 1) {
-    fprintf(stderr, "[REAL] wrap_qlinear_conv: non-positive geometry\n");
+    fprintf(stderr, "error: [REAL] wrap_qlinear_conv: non-positive geometry\n");
     return -1;
   }
   if (in_channels % group != 0 || out_channels % group != 0) {
-    fprintf(stderr,
-            "[REAL] wrap_qlinear_conv: group %lld does not divide channels "
-            "(cin=%lld, cout=%lld)\n",
-            (long long)group, (long long)in_channels, (long long)out_channels);
+    fprintf(
+        stderr,
+        "error: [REAL] wrap_qlinear_conv: group %lld does not divide channels "
+        "(cin=%lld, cout=%lld)\n",
+        (long long)group, (long long)in_channels, (long long)out_channels);
     return -1;
   }
   if (bias && bias_dtype != HIPDNN_EP_DATATYPE_INT32) {
-    fprintf(stderr, "[REAL] wrap_qlinear_conv: bias must be i32, got %lld\n",
+    fprintf(stderr,
+            "error: [REAL] wrap_qlinear_conv: bias must be i32, got %lld\n",
             (long long)bias_dtype);
     return -1;
   }
@@ -95,7 +99,7 @@ int wrap_qlinear_conv(
   int hip_output = hipdnn_to_hip_dtype_qlinear(output_dtype);
   if (hip_input < 0 || hip_weight < 0 || hip_output < 0) {
     fprintf(stderr,
-            "[REAL] wrap_qlinear_conv: unsupported dtypes x=%lld w=%lld "
+            "error: [REAL] wrap_qlinear_conv: unsupported dtypes x=%lld w=%lld "
             "y=%lld\n",
             (long long)input_dtype, (long long)weight_dtype,
             (long long)output_dtype);
@@ -127,8 +131,8 @@ int wrap_qlinear_conv(
       dilation_w, group, hip_input, hip_weight, hip_output, weight_scale_count,
       weight_zp_count);
   if (rc != 0) {
-    fprintf(stderr, "[REAL] wrap_qlinear_conv: kernel launch failed (%d)\n",
-            rc);
+    fprintf(stderr,
+            "error: [REAL] wrap_qlinear_conv: kernel launch failed (%d)\n", rc);
     return -1;
   }
   return 0;

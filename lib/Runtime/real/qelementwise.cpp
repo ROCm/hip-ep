@@ -67,21 +67,23 @@ int wrap_qelementwise(RuntimeState *state, void *lhs, void *rhs, void *output,
       state);
 
   if (!state || !lhs || !rhs || !output) {
-    fprintf(stderr, "wrap_qelementwise: null tensor argument\n");
+    fprintf(stderr, "error: wrap_qelementwise: null tensor argument\n");
     return -1;
   }
   if ((lhs_rank > 0 && !lhs_shape) || (rhs_rank > 0 && !rhs_shape) ||
       (out_rank > 0 && !out_shape)) {
-    fprintf(stderr,
-            "wrap_qelementwise: null shape argument with non-zero rank\n");
+    fprintf(
+        stderr,
+        "error: wrap_qelementwise: null shape argument with non-zero rank\n");
     return -1;
   }
 
   int hip_dtype = hipdnn_to_hip_dtype_qelem(data_type);
   if (hip_dtype < 0) {
-    fprintf(stderr,
-            "[REAL] wrap_qelementwise: unsupported data_type %lld (%s)\n",
-            (long long)data_type, hipdnn_ep_datatype_name(data_type));
+    fprintf(
+        stderr,
+        "error: [REAL] wrap_qelementwise: unsupported data_type %lld (%s)\n",
+        (long long)data_type, hipdnn_ep_datatype_name(data_type));
     return -1;
   }
 
