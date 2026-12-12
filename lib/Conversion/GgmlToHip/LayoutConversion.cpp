@@ -20,6 +20,7 @@
 
 #include "GgmlToHipUtils.h"
 #include "hip/Dialect/Ggml/IR/GgmlSymbols.h"
+#include "llvm/ADT/Sequence.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/MathExtras.h"
 
@@ -64,7 +65,7 @@ static std::optional<int64_t> getStaticDimensionProduct(RankedTensorType type) {
 
 static SmallVector<int64_t> getDynamicDimensions(RankedTensorType type) {
   SmallVector<int64_t> dimensions;
-  for (int64_t i = 0; i < type.getRank(); ++i) {
+  for (int64_t i : llvm::seq<int64_t>(type.getRank())) {
     if (type.isDynamicDim(i)) {
       dimensions.push_back(i);
     }
@@ -118,7 +119,7 @@ static bool hasDenseByteStrides(ArrayRef<Attribute> strides,
   bool absorbFactor = false;
   StringAttr dynamicSymbol;
 
-  for (int64_t ggmlDim = 0; ggmlDim < kGgmlRank; ++ggmlDim) {
+  for (int64_t ggmlDim : llvm::seq<int64_t>(kGgmlRank)) {
     Attribute stride = strides[ggmlDim];
     if (!containsDynamicExtent) {
       auto integer = dyn_cast<IntegerAttr>(stride);
@@ -205,7 +206,7 @@ buildSafeReshapeShape(Operation *op, Value input, RankedTensorType inputType,
 
   SmallVector<Value> dimensions;
   dimensions.reserve(kGgmlRank);
-  for (int64_t i = 0; i < kGgmlRank; ++i) {
+  for (int64_t i : llvm::seq<int64_t>(kGgmlRank)) {
     Value extent;
     if (resultType.isDynamicDim(i)) {
       extent = resultDynamicExtent;
@@ -936,7 +937,7 @@ struct ConcatConversion final : OpConversionPattern<mlir::ggml::ConcatOp> {
     if (!lhsType || !rhsType || lhsType.getRank() != kGgmlRank ||
         rhsType.getRank() != kGgmlRank)
       return op.emitOpError("HIP lowering requires rank-4 tensor operands");
-    for (int64_t current = 0; current < kGgmlRank; ++current) {
+    for (int64_t current : llvm::seq<int64_t>(kGgmlRank)) {
       if (current != axis) {
         if (!haveEquivalentGgmlDimensionExtent(op.getLhs(), current,
                                                op.getRhs(), current) ||
@@ -1007,7 +1008,7 @@ static bool hasProvenCpyCardinality(mlir::ggml::CpyOp op, Value source,
 
   if (sourceType.getRank() == resultType.getRank() &&
       sourceType.getShape() == resultType.getShape()) {
-    for (int64_t dimension = 0; dimension < sourceType.getRank(); ++dimension) {
+    for (int64_t dimension : llvm::seq<int64_t>(sourceType.getRank())) {
       if (!haveEquivalentGgmlDimensionExtent(source, dimension, op.getResult(),
                                              dimension)) {
         return false;
@@ -1289,16 +1290,16 @@ struct PermuteConversion final : OpConversionPattern<mlir::ggml::PermuteOp> {
     // GGML's dimension order. If inverseAxes[dst] = src, then:
     //   mlirPerm[m] = 3 - inverseAxes[3-m].
     SmallVector<int64_t> inverseAxes(kGgmlRank);
-    for (int64_t ggmlInputDim = 0; ggmlInputDim < kGgmlRank; ++ggmlInputDim) {
+    for (int64_t ggmlInputDim : llvm::seq<int64_t>(kGgmlRank)) {
       inverseAxes[ggmlAxes[ggmlInputDim]] = ggmlInputDim;
     }
     SmallVector<int64_t> mlirPermutation(kGgmlRank);
-    for (int64_t mlirDim = 0; mlirDim < kGgmlRank; ++mlirDim) {
+    for (int64_t mlirDim : llvm::seq<int64_t>(kGgmlRank)) {
       mlirPermutation[mlirDim] =
           kGgmlRank - 1 - inverseAxes[kGgmlRank - 1 - mlirDim];
     }
 
-    for (int64_t outputDim = 0; outputDim < kGgmlRank; ++outputDim) {
+    for (int64_t outputDim : llvm::seq<int64_t>(kGgmlRank)) {
       int64_t inputDim = mlirPermutation[outputDim];
       int64_t inputExtent = inputType.getDimSize(inputDim);
       int64_t resultExtent = resultType.getDimSize(outputDim);
@@ -1312,7 +1313,7 @@ struct PermuteConversion final : OpConversionPattern<mlir::ggml::PermuteOp> {
     }
 
     bool isIdentity = true;
-    for (int64_t i = 0; i < kGgmlRank; ++i) {
+    for (int64_t i : llvm::seq<int64_t>(kGgmlRank)) {
       isIdentity &= mlirPermutation[i] == i;
     }
     if (isIdentity) {
@@ -1326,7 +1327,7 @@ struct PermuteConversion final : OpConversionPattern<mlir::ggml::PermuteOp> {
     }
 
     SmallVector<Value> dynamicSizes;
-    for (int64_t outputDim = 0; outputDim < kGgmlRank; ++outputDim) {
+    for (int64_t outputDim : llvm::seq<int64_t>(kGgmlRank)) {
       if (!resultType.isDynamicDim(outputDim)) {
         continue;
       }
