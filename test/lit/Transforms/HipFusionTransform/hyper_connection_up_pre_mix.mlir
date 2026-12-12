@@ -160,3 +160,33 @@ func.func @k_not_multiple_of_32(%ctx: !hip.context, %x: tensor<1x1x48xf16>,
        reduction_scale = 5.000000e-01 : f32} : tensor<1x1x32xf16>
   return %y : tensor<1x1x32xf16>
 }
+
+// -----
+
+// K = 96 with block_size 64: the last block is padded, so a column's packed
+// row is longer than K / 2 bytes: no fusion.
+// CHECK-LABEL: func.func @block_size_not_dividing_k
+// CHECK-NOT:     hip.hyper_connection_up_pre_mix
+// CHECK:         hip.hyper_connection_pre_mix
+func.func @block_size_not_dividing_k(%ctx: !hip.context, %x: tensor<1x1x96xf16>,
+                                     %b: tensor<64x2x32xui8>, %s: tensor<64x2xf16>,
+                                     %streams: tensor<1x1x64xf16>)
+    -> tensor<1x1x32xf16> {
+  %es = tensor.empty() : tensor<1x1x96xf16>
+  %sw = hip.swish(%ctx) ins(%x : tensor<1x1x96xf16>)
+      outs(%es : tensor<1x1x96xf16>) : tensor<1x1x96xf16>
+  %eg = tensor.empty() : tensor<1x1x64xf16>
+  %g = hip.matmul_nbits(%ctx) ins(%sw, %b, %s :
+      tensor<1x1x96xf16>, tensor<64x2x32xui8>, tensor<64x2xf16>)
+      outs(%eg : tensor<1x1x64xf16>)
+      {K = 96 : i64, N = 64 : i64, bits = 4 : i64, block_size = 64 : i64,
+       accuracy_level = 4 : i64, zp_elem_size = 0 : i64} : tensor<1x1x64xf16>
+  %ey = tensor.empty() : tensor<1x1x32xf16>
+  %y = hip.hyper_connection_pre_mix(%ctx)
+      ins(%streams, %g : tensor<1x1x64xf16>, tensor<1x1x64xf16>)
+      outs(%ey : tensor<1x1x32xf16>)
+      {branches = 2 : i64, flattened = 1 : i64, gate_layout = "feature",
+       gate_sigmoid = 1 : i64, hidden = 32 : i64,
+       reduction_scale = 5.000000e-01 : f32} : tensor<1x1x32xf16>
+  return %y : tensor<1x1x32xf16>
+}

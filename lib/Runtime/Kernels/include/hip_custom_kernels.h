@@ -2827,7 +2827,7 @@ HIP_KERNEL_API int hip_hyper_connection_post_mix_norm_quant(
  * hip_hyper_connection_pre_mix(_quant) run in turn on that row. Returns
  * hipErrorInvalidValue unless 1 <= rows <= 4, K % 32 == 0, K <= 512,
  * hidden % 32 == 0, branches <= 16, branches * K <= 2048 and block_size is a
- * power of two >= 32.
+ * power of two >= 32 that divides K.
  */
 HIP_KERNEL_API int hip_hyper_connection_up_pre_mix(
     void* stream,
@@ -3260,7 +3260,7 @@ HIP_KERNEL_API int hip_matmul_nbits_dp4a(
  *   bias   : fp16 [N] or nullptr
  *   out    : fp16 [N]
  * Returns hipSuccess, hipErrorInvalidValue when the shape is not served
- * (K % 32 != 0, K > 512, block_size not a power of two >= 32), or
+ * (K % 32 != 0, K > 512, block_size not a power of two >= 32 dividing K), or
  * hipErrorNotSupported when disabled with HIPDNN_EP_MATMUL_M1_SMALLK=0.
  */
 HIP_KERNEL_API int hip_matmul_nbits_m1_smallk(

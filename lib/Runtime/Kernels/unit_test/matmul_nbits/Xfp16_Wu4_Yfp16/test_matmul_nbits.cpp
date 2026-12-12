@@ -1368,11 +1368,12 @@ static void upPreMix() {
                               qF, sF})
                 HIP_CHECK(hipFree(p));
             }
-  // Shapes the kernel declines.
+  // Shapes the kernel declines. K 96 with block_size 64 pads each column's
+  // packed row past K / 2 bytes.
   struct Bad { int64_t rows, K, B, H, bs; };
   const Bad bad[] = {{1, 48, 4, 64, 32},  {1, 544, 1, 64, 32}, {1, 512, 5, 64, 32},
                      {1, 320, 4, 48, 32}, {1, 320, 4, 64, 16}, {0, 320, 4, 64, 32},
-                     {5, 320, 4, 64, 32}};
+                     {5, 320, 4, 64, 32}, {1, 96, 4, 64, 64}};
   void* dummy = reinterpret_cast<void*>(16);
   for (const Bad& sh : bad) {
     const int rc = hip_hyper_connection_up_pre_mix(nullptr, dummy, dummy, dummy, nullptr,
@@ -1385,6 +1386,10 @@ static void upPreMix() {
                   (long long)sh.bs);
     verdict(rc == hipErrorInvalidValue, what);
   }
+  const int rc_smallk =
+      hip_matmul_nbits_m1_smallk(nullptr, dummy, dummy, dummy, nullptr, nullptr, dummy, 64, 96, 64);
+  verdict(rc_smallk == hipErrorInvalidValue || rc_smallk == hipErrorNotSupported,
+          "m1_smallk refuses K=96 bs=64");
 }
 
 struct PostMixInputs {

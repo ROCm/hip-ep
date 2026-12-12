@@ -846,7 +846,7 @@ extern "C" int hip_hyper_connection_up_pre_mix(
       K > kUpPreMixMaxK || branches < 1 || branches > kUpPreMixMaxBranches ||
       hidden < 32 || hidden % 32 != 0 ||
       branches * (K / 32) * 32 > kUpPreMixMaxItems || block_size < 32 ||
-      (block_size & (block_size - 1)))
+      (block_size & (block_size - 1)) || K % block_size != 0)
     return static_cast<int>(hipErrorInvalidValue);
   const int items = static_cast<int>(branches * K);
   const int cols = static_cast<int>(branches * 32);

@@ -3467,8 +3467,11 @@ extern "C" int hip_matmul_nbits_m1_smallk(
     int64_t N, int64_t K, int64_t block_size)
 {
     if (!m1SmallKEnabled()) return hipErrorNotSupported;
+    // A column's weights are read as K / 2 contiguous bytes, which is the
+    // packed row only when block_size divides K.
     if (K < 32 || K % 32 != 0 || K > kM1SmallKMaxK || N < 1 ||
-        block_size < 32 || (block_size & (block_size - 1)))
+        block_size < 32 || (block_size & (block_size - 1)) ||
+        K % block_size != 0)
         return hipErrorInvalidValue;
     const int ch = static_cast<int>(K / 32);
     (void)hipGetLastError();
