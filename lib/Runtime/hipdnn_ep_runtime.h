@@ -2227,6 +2227,16 @@ int wrap_quantize_q8_1_row_scaled(RuntimeState *state, const float *activation,
                                   float exponent_max, float exp_scale,
                                   const float *multipliers);
 
+// hip.row_program (hip_custom_kernels.h, hip_row_program): the rows', the
+// vectors' and the outputs' pointers as arrays, `instructions` instructions
+// of 4 int32 at `code`, on `rows_count` rows of K values.
+int wrap_row_program(RuntimeState *state, const float *const *rows,
+                     const float *const *vectors, void *const *outputs,
+                     const int32_t *code, int64_t row_inputs,
+                     int64_t vector_count, int64_t output_count,
+                     int64_t instructions, int64_t registers,
+                     int64_t rows_count, int64_t K);
+
 // hip.prefetch: `bytes` of `data` (at most `limit`) read on a side stream
 // into the last-level cache (hipdnn_ep_state_prefetch), unless the work it
 // overlaps streams `competing_bytes` more than the cache holds or the

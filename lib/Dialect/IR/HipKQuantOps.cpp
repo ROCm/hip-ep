@@ -13,6 +13,7 @@
 #include "hip/Dialect/IR/HipDialect.h"
 #include "hip/Dialect/IR/HipKQuant.h"
 #include "hip/moe_route_abi.h"
+#include "hip/row_program_abi.h"
 
 #include "mlir/IR/TypeUtilities.h"
 
@@ -282,6 +283,7 @@ DEFINE_DPS_METHODS(QuantizeQ8_1Op, getOutputMutable)
 DEFINE_DPS_METHODS(QuantizeQ8_1RowScaledOp, getOutputsMutable)
 DEFINE_DPS_METHODS(SkipRmsNormQ8_1Op, getOutputsMutable)
 DEFINE_DPS_METHODS(RmsNormQ8_1Op, getOutputMutable)
+DEFINE_DPS_METHODS(RowProgramOp, getOutputsMutable)
 DEFINE_DPS_METHODS(KQuantMatmulOp, getOutputMutable)
 DEFINE_Q8_OUT_DPS_METHODS(KQuantMatmulQ8_1Op)
 DEFINE_DPS_METHODS(KQuantMatmulQ8_1PartsOp, getOutputsMutable)
@@ -406,6 +408,89 @@ void PrefetchOp::getEffects(
   // The side stream's work: not to be dropped or moved as a pure read.
   effects.emplace_back(MemoryEffects::Write::get(),
                        SideEffects::DefaultResource::get());
+}
+
+LogicalResult RowProgramOp::verify() {
+  if (failed(verifyDpsMode(*this)))
+    return failure();
+  const int64_t k = getK();
+  if (k <= 0 || k % kquant::kQ8_1BlockElements != 0)
+    return emitOpError("requires K a positive multiple of 32");
+  if (getRows().size() > HIP_ROW_PROGRAM_MAX_ROWS ||
+      getVectors().size() > HIP_ROW_PROGRAM_MAX_VECTORS ||
+      getOutputs().empty() || getOutputs().size() > HIP_ROW_PROGRAM_MAX_OUTPUTS)
+    return emitOpError("requires at most 4 rows, 8 vectors and 1 to 8 "
+                       "outputs");
+  if (getRegisters() < 1 || getRegisters() > 8)
+    return emitOpError("requires 1 to 8 registers");
+  ArrayRef<int32_t> code = getCode();
+  if (code.empty() || code.size() % 4 != 0 ||
+      code.size() / 4 > HIP_ROW_PROGRAM_MAX_INSTRUCTIONS)
+    return emitOpError("requires 1 to 64 instructions of 4 values");
+  for (Value row : getRows()) {
+    auto type = cast<ShapedType>(row.getType());
+    if (!type.getElementType().isF32() || type.getRank() < 1 ||
+        type.getShape().back() != k)
+      return emitOpError("requires F32 rows of K values");
+  }
+  for (Value vector : getVectors()) {
+    auto type = cast<ShapedType>(vector.getType());
+    if (!type.getElementType().isF32() || !type.hasStaticShape() ||
+        (type.getNumElements() != k && type.getNumElements() != 1))
+      return emitOpError("requires F32 vectors of K values or one");
+  }
+  SmallVector<bool> quantized;
+  for (Value output : getOutputs()) {
+    auto type = cast<ShapedType>(output.getType());
+    if (!hasIdentityMemRefLayout(output) || type.getRank() < 1)
+      return emitOpError("requires identity-layout outputs");
+    if (type.getElementType().isF32() && type.getShape().back() == k)
+      quantized.push_back(false);
+    else if (type.getElementType().isUnsignedInteger(8) &&
+             type.getShape().back() ==
+                 k / kquant::kQ8_1BlockElements * kquant::kQ8_1BlockBytes)
+      quantized.push_back(true);
+    else
+      return emitOpError("requires F32 rows or their Q8_1 blocks as outputs");
+  }
+  const int64_t registers = getRegisters();
+  for (size_t at = 0; at < code.size(); at += 4) {
+    const int op = code[at], dst = code[at + 1], a = code[at + 2],
+              b = code[at + 3];
+    auto reg = [&](int r) { return r >= 0 && r < registers; };
+    bool ok = false;
+    switch (op) {
+    case HIP_ROW_LOAD:
+      ok = reg(dst) && a >= 0 && a < static_cast<int>(getRows().size());
+      break;
+    case HIP_ROW_RMS:
+      ok = dst >= 0 && dst < HIP_ROW_PROGRAM_MAX_SCALARS && reg(a);
+      break;
+    case HIP_ROW_SCALE:
+      ok = reg(dst) && reg(a) && b >= 0 && b < HIP_ROW_PROGRAM_MAX_SCALARS;
+      break;
+    case HIP_ROW_MUL_VECTOR:
+    case HIP_ROW_MUL_SCALAR:
+    case HIP_ROW_ADD_VECTOR:
+      ok = reg(dst) && reg(a) && b >= 0 &&
+           b < static_cast<int>(getVectors().size());
+      break;
+    case HIP_ROW_ADD:
+    case HIP_ROW_MUL:
+      ok = reg(dst) && reg(a) && reg(b);
+      break;
+    case HIP_ROW_STORE:
+    case HIP_ROW_STORE_Q8:
+      ok = dst >= 0 && dst < static_cast<int>(quantized.size()) && reg(a) &&
+           quantized[dst] == (op == HIP_ROW_STORE_Q8);
+      break;
+    default:
+      break;
+    }
+    if (!ok)
+      return emitOpError("has an invalid instruction at ") << at / 4;
+  }
+  return success();
 }
 
 LogicalResult RmsNormQ8_1Op::verify() {

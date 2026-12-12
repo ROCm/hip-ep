@@ -245,6 +245,79 @@ struct SkipRmsNormQ8_1OpLowering
   }
 };
 
+/// A stack array of `pointers`.
+static Value pointerArray(ConversionPatternRewriter &rewriter, Location loc,
+                          ArrayRef<Value> pointers) {
+  auto ptrType = LLVM::LLVMPointerType::get(rewriter.getContext());
+  auto arrayType =
+      LLVM::LLVMArrayType::get(ptrType, std::max<size_t>(pointers.size(), 1));
+  Value array = LLVM::AllocaOp::create(rewriter, loc, ptrType, arrayType,
+                                       createI64(rewriter, loc, 1),
+                                       /*alignment=*/8);
+  for (auto [i, pointer] : llvm::enumerate(pointers)) {
+    Value slot = LLVM::GEPOp::create(rewriter, loc, ptrType, ptrType, array,
+                                     ArrayRef<LLVM::GEPArg>{(int32_t)i});
+    LLVM::StoreOp::create(rewriter, loc, pointer, slot);
+  }
+  return array;
+}
+
+/// The row pointers, vector pointers and output pointers as stack arrays,
+/// the code as a constant global, the rows (the first output's leading
+/// extents) and K.
+struct RowProgramOpLowering : public ConvertOpToLLVMPattern<RowProgramOp> {
+  using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
+
+  LogicalResult
+  matchAndRewrite(RowProgramOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Location loc = op.getLoc();
+    auto pointers = [&](ValueRange descriptors) {
+      SmallVector<Value> result;
+      for (Value descriptor : descriptors)
+        result.push_back(extractContiguousMemRefPtr(descriptor, rewriter, loc));
+      return result;
+    };
+    SmallVector<Value> rows = pointers(adaptor.getRows());
+    SmallVector<Value> vectors = pointers(adaptor.getVectors());
+    SmallVector<Value> outputs = pointers(adaptor.getOutputs());
+    std::string bytes;
+    for (int32_t word : op.getCode())
+      for (int shift = 0; shift < 32; shift += 8)
+        bytes.push_back(static_cast<char>((word >> shift) & 0xff));
+    auto module = op->getParentOfType<ModuleOp>();
+    const std::string name =
+        "__hip_row_program_" +
+        llvm::utohexstr(llvm::hash_value(llvm::StringRef(bytes)));
+    Value code;
+    if (auto global = module.lookupSymbol<LLVM::GlobalOp>(name))
+      code = LLVM::AddressOfOp::create(
+          rewriter, loc, LLVM::LLVMPointerType::get(rewriter.getContext()),
+          global.getSymNameAttr());
+    else
+      code = LLVM::createGlobalString(loc, rewriter, name, bytes,
+                                      LLVM::Linkage::Internal);
+    auto outputType = cast<MemRefType>(op.getOutputs().front().getType());
+    Value rowCount = createI64(rewriter, loc, 1);
+    for (int64_t dimension : llvm::seq<int64_t>(outputType.getRank() - 1))
+      rowCount = LLVM::MulOp::create(
+          rewriter, loc, rowCount,
+          getMemRefDimSize(outputType, dimension, adaptor.getOutputs().front(),
+                           rewriter, loc));
+    return callWrapper(op, kWrapRowProgram, adaptor.getCtx(),
+                       {pointerArray(rewriter, loc, rows),
+                        pointerArray(rewriter, loc, vectors),
+                        pointerArray(rewriter, loc, outputs), code},
+                       {createI64(rewriter, loc, rows.size()),
+                        createI64(rewriter, loc, vectors.size()),
+                        createI64(rewriter, loc, outputs.size()),
+                        createI64(rewriter, loc, op.getCode().size() / 4),
+                        createI64(rewriter, loc, op.getRegisters()), rowCount,
+                        createI64(rewriter, loc, op.getK())},
+                       rewriter);
+  }
+};
+
 /// The first byte (`offset` on), the budget, the bytes to the source's end
 /// and the competing bytes (0 without them).
 struct PrefetchOpLowering : public ConvertOpToLLVMPattern<PrefetchOp> {
@@ -982,8 +1055,8 @@ void populateKQuantLoweringPatterns(const LLVMTypeConverter &converter,
       GatedDeltaNetGgmlPackedOpLowering, QuantizeQ8_1RowScaledOpLowering,
       GgmlDenseMatmulOpLowering, LightningIndexerOpLowering,
       SelectTopKOpLowering, TopKMaskOpLowering, KQuantMatmulQ8_1PartsOpLowering,
-      RmsNormQ8_1OpLowering, PrefetchOpLowering, TokenMajorGqaOpLowering>(
-      converter);
+      RmsNormQ8_1OpLowering, PrefetchOpLowering, RowProgramOpLowering,
+      TokenMajorGqaOpLowering>(converter);
 }
 
 } // namespace hip

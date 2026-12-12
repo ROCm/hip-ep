@@ -296,6 +296,7 @@ routing in `qmoe_kernel.hip`):
 | `hip.kquant_mul_mat_id_q8_1` | each route by its expert's matrix (MUL_MAT_ID; MMQ over expert-sorted rows for a prompt), with the expert's bias (ADD_ID) |
 | `hip.kquant_mul_mat_id_swiglu_q8_1` | the experts' gate and up projections, their biases and their SwiGLU, SWIGLU_OAI or GEGLU; the gate and up rows of one fused gate-up weight too |
 | `hip.kquant_mul_mat_id_weighted_sum_q8_1` | the experts' down projections and biases summed by the routes' weights, plus a shared expert's output - or its down projection (Q8_0), made here |
+| `hip.row_program` | a chain of row-wise ops - RMS norms, products by weight vectors and scalars, sums of rows, F32 and Q8_1 stores - in one launch, the rows in registers throughout |
 | `hip.prefetch` | a projection's leading weights read into the last-level cache on a side stream while latency-bound work runs (memref form, `hip-ggml-weight-prefetch`) |
 | `hip.ggml_dense_matmul` | F32 rows by one dense f32, f16 or bf16 matrix: a decode step's few rows read it as stored (`hip_ggml_gemv`), a prompt's by a matrix of at most 8 outputs in one kernel that reads the rows in order (`hip_ggml_narrow_matmul`), wider ones by hipBLASLt, the weight widened first |
 | `hip.token_major_gqa` | grouped-query attention over a token-major F16 KV cache under an additive mask, with attention sinks, its values the cache's or the keys' first columns (llama.cpp's tile kernel) |
@@ -323,6 +324,12 @@ expert's down projection added to the routes' weighted sum is made by the
 weighted sum, and a per-expert output scale gathered by the routes' experts
 is applied by it too. The GLU of a fused gate-up weight's routed product's
 halves is one routed GLU of the weight's gate and up rows.
+
+The row-wise ops between projections are gathered into `hip.row_program`s
+(`RowProgramFusion.cpp`): values related through elementwise ops share their
+rows, and an op joins the earliest program of its rows at which all it reads
+is there, so work only moves earlier; a sandwich-norm block's post-norms,
+residual adds, layer scale and the next norm's quantization become one launch.
 
 On the pooled memref IR, `hip-ggml-weight-prefetch` reads the next dense
 projection's leading weights into the last-level cache on a side stream after

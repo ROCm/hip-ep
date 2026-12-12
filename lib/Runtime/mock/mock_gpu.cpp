@@ -947,6 +947,23 @@ int wrap_skip_rms_norm_q8_1(RuntimeState *state, const float *input,
   return 0;
 }
 
+int wrap_row_program(RuntimeState *state, const float *const *rows,
+                     const float *const *vectors, void *const *outputs,
+                     const int32_t *code, int64_t row_inputs,
+                     int64_t vector_count, int64_t output_count,
+                     int64_t instructions, int64_t registers,
+                     int64_t rows_count, int64_t K) {
+  (void)rows, (void)vectors, (void)code, (void)row_inputs, (void)vector_count,
+      (void)registers;
+  if (!state || !outputs)
+    return -1;
+  MOCK_PRINT("[MOCK] wrap_row_program(rows=%lld, K=%lld, outputs=%lld, "
+             "instructions=%lld)\n",
+             (long long)rows_count, (long long)K, (long long)output_count,
+             (long long)instructions);
+  return 0;
+}
+
 int wrap_prefetch(RuntimeState *state, const void *data, int64_t bytes,
                   int64_t limit, int64_t competing_bytes, int64_t rows) {
   (void)state, (void)data, (void)bytes, (void)limit, (void)competing_bytes,
