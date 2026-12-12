@@ -1,0 +1,148 @@
+<!--
+Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+Licensed under the MIT License.
+-->
+# Mistral-Small-4 latent-cache (MLA) conversion
+
+Offline rewrite of the Mistral-Small-4-119B-2603 OGA export (the
+`Mistral-Small-4-119B-2603` model used in CI) into a model whose KV cache holds
+the 320-wide MLA latent row instead of 32 heads of expanded K/V. hip-ep fuses
+the resulting attention into `hip.mla_attention`, which decodes over the
+latent cache directly.
+
+On gfx1151 (Strix Halo), against the unconverted export, this gives:
+
+- decode at a 16k text context: 28.0 instead of 70.2 ms per token (2.5x),
+- decode at 2k: 25.9 instead of 30.2 ms per token,
+- the same prefill time within about 1% (11.6 vs 11.5 s at 16k),
+- a KV cache of 1.25 KB instead of 16 KB per token and layer (half of it the
+  unused value cache, see [Limitations](#limitations)).
+
+At a 128-token context, decode is 2.5% slower (25.4 vs 24.7 ms).
+
+## What it does
+
+`convert_mistral_mla.py` rewrites `decoder/model.onnx` only. Each of the 36
+`GroupQueryAttention` layers becomes:
+
+```
+nonpad      = ReduceSum(attention_mask)
+present.key = TensorScatter(past.key, [c_norm (256) | k_pe (64)], nonpad - S)
+K, V        = up-project present.key with kv_b_proj's k_nope / v rows
+out         = Attention(q, K, V, nonpad_kv_seqlen = nonpad, is_causal = 1)
+```
+
+The cache is a fixed `[1, 1, max_length, 320]` buffer shared between past and
+present. The converter sets `num_key_value_heads = 1`, `head_size = 320` and
+`past_present_share_buffer = true` in `genai_config.json`. The model is still
+plain ONNX (opset 24) and runs unfused on any EP that implements
+`TensorScatter` and `Attention` with `nonpad_kv_seqlen`. hip-ep's
+`hip-fusion-transform` replaces the expansion and the `Attention` with one
+`hip.mla_attention` per layer.
+
+The export already carries the residual stream scaled by 1/16 (without it,
+the BOS token overflows fp16 and every chat prompt returns NaN logits) and
+has an int4 `MatMulNBits` lm_head. The converter leaves both as they are and
+refuses an older export without the residual scaling.
+
+## Requirements
+
+- Python 3.10 or newer with `pip install -r requirements.txt` (`onnx`,
+  `numpy`).
+- The destination must be on the same filesystem as the source. The
+  decoder's external data (~62 GB) is hard-linked, because ORT rejects
+  external data that resolves outside the model directory. `--copy-data`
+  copies it instead.
+- Running the result on hip-ep needs ONNX `TensorScatter` and
+  `nonpad_kv_seqlen` `Attention` support to compile it, and the
+  `hip.mla_attention` op with its fusion for the speedup above.
+
+## Usage
+
+```bash
+pip install -r requirements.txt
+python convert_mistral_mla.py <export dir> <mla model dir>
+```
+
+A conversion takes about a second and writes 28 MiB of new data. Expected
+output:
+
+```
+latent cache: rewrote 36 attention layers, mla_latent.data 28 MiB
+wrote <mla model dir> (1603 decoder nodes)
+```
+
+The destination contains:
+- symlinks to every top-level entry of the source except `decoder/` and the
+  `genai_config*.json` files;
+- rewritten `genai_config*.json` files;
+- `decoder/model.onnx`;
+- hard links to the decoder's original data files;
+- the new data file `decoder/mla_latent.data`.
+
+The tool never writes into the source. It checks its input before creating
+anything, and refuses an already converted model, a source below opset 24,
+a destination that exists and is not empty, and a destination inside the
+source.
+
+## Checking that hip-ep fuses all layers
+
+Dump the IR after each pass and count the fused ops in the decoder's
+`hip-fusion-transform` output. All 36 layers should be `hip.mla_attention`,
+with no `hip.gqa_cached` left:
+
+```bash
+HIPDNN_EP_IR_DUMP_PATH=/tmp/irdump HIPDNN_EP_IR_DUMP_TREE=1 HIPDNN_EP_IR_DUMP_AFTER_ONLY=1 \
+  python bench_decode.py -m <mla model dir> -p 128 -g 8 -w 0
+f=$(grep -l 'hip.mla_attention(' $(find /tmp/irdump* -name '*hip-fusion-transform*') | head -1)
+grep -c 'hip.mla_attention(' "$f"   # 36
+grep -c 'hip.gqa_cached(' "$f"    # 0
+```
+
+## Measuring
+
+`bench_decode.py` is a text-only prefill and decode benchmark at fixed past
+lengths. Rep 0 of each length includes one-time compilation; use rep 1 or
+later:
+
+```bash
+python bench_decode.py -m <model dir> -p 128 2048 16384 --max-length 16512 -g 64 -r 2
+```
+
+Rep 1, decode in ms per token (median of 64 steps), prefill in seconds:
+
+| Model | 128: prefill | 128: decode | 2048: prefill | 2048: decode | 16384: prefill | 16384: decode |
+|---|---:|---:|---:|---:|---:|---:|
+| export | 0.30 | 24.74 | 1.47 | 30.20 | 11.47 | 70.18 |
+| MLA | 0.23 | 25.37 | 1.43 | 25.95 | 11.62 | 27.96 |
+
+`eval_logits.py` records teacher-forced logits, so two models (or two builds)
+can be compared by NLL, top-1 agreement and KL:
+
+```bash
+python eval_logits.py <export dir> base.npz --text <long text file> --bos
+python eval_logits.py <mla model dir> mla.npz --text <long text file> --bos
+python eval_logits.py --compare base.npz mla.npz
+```
+
+Both tools set `HIPDNN_EP_STRICT=1` unless it is already set, so a graph
+hip-ep fails to compile stops the run instead of falling back to the CPU and
+reporting CPU numbers. Set `HIPDNN_EP_STRICT=` (empty) to allow the fallback.
+
+## Limitations
+
+- **Prefill re-expansion.** For every prefill chunk (`search.chunk_size`,
+  8192 in the export), `hip.mla_attention` expands all valid cache rows into
+  per-head K/V again, so its extra work grows with the square of the number
+  of chunks. With 8192-token chunks a 16k prompt costs about 1% more prefill
+  time; smaller chunks cost more (about 2.2 s at 16k with 512-token chunks).
+- **Duplicate value cache.** genai allocates a value cache next to every key
+  cache. The graph never reads it, but `TensorScatter` keeps it in sync,
+  which costs 640 B per token and layer.
+- **Numerics.** The fused decode reorders the math (absorbed `W_k` / `W_v`),
+  so logits are not bit-identical to the export. With BOS, over 1024
+  teacher-forced tokens of the CI's `prompt_16k.txt`, the MLA model's mean
+  KL against the export is 0.017, top-1 agreement 96.1% and perplexity
+  7.11 vs 7.12. The top-4 MoE routing turns small rounding differences into
+  a few high-KL tokens (max KL 3.9). Repeated runs of one model are
+  bit-identical.
