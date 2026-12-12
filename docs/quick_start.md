@@ -502,7 +502,9 @@ auto-discovered next to `onnxruntime-genai.dll` -- do NOT pass `--ep_library`
 (upstream `model_benchmark` rejects it). With the upstream OGA (v0.19.0) the
 EP is the AMD GPU umbrella (`provider_options [{ "AMDGPU":
 {"profile": "hip"} }]`), so `amdgpu-ep.dll` must sit next to the OGA DLLs (see
-`.github/workflows/windows-build-real.yml`).
+`.github/workflows/windows-build-real.yml`). On a machine with several GPUs,
+see [Device Selection](design/morphizen-ep-integration.md#device-selection) to
+pick one.
 
 ```bash
 # Auto-generated prompt (512 tokens)

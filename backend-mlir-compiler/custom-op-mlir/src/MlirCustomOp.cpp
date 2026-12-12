@@ -21,6 +21,7 @@
 
 // Component headers
 #include "../../common/artifact_manifest.hpp"
+#include "HipDevice.h"
 #include "InferenceState.h"
 #include "hip/Compiler/RocMlir/RocMlirArtifactTarget.h"
 #include "hip/env.h" // shared cross-platform env reader (single Win32 call)
@@ -749,6 +750,7 @@ MlirCustomOp::MlirCustomOp(
     }
   }
   auto kind = determine_artifact_kind(metadata_.artifact_format());
+  customop::useSelectedHipDevice();
   inference_state_ =
       customop::InferenceState::create(artifact_bytes, fs.get(), &config, kind);
 }
@@ -924,6 +926,7 @@ void MlirCustomOp::compute_with_output_allocator(
 
 void MlirCustomOp::Compute(const OrtApi *api, OrtKernelContext *context) const {
   MY_LOG(2) << "MlirCustomOp::Compute() called";
+  customop::useSelectedHipDevice();
 
   // Tell the runtime that a new forward pass is starting so per-Compute()
   // caches (currently the GQA seqlens_k cache) are invalidated. No-op if

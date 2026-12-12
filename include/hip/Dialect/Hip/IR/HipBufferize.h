@@ -142,6 +142,7 @@ registerHipBufferizableOpInterfaceModels(DialectRegistry &registry) {
     RangeOp::attachInterface<HipDstBufferizableModel<RangeOp>>(*ctx);
     SiluOp::attachInterface<HipDstBufferizableModel<SiluOp>>(*ctx);
     GqaOp::attachInterface<HipDstBufferizableModel<GqaOp>>(*ctx);
+    GqaCachedOp::attachInterface<HipDstBufferizableModel<GqaCachedOp>>(*ctx);
     PagedAttentionOp::attachInterface<
         HipDstBufferizableModel<PagedAttentionOp>>(*ctx);
     PagedAttentionGenericOp::attachInterface<
@@ -201,6 +202,8 @@ registerHipBufferizableOpInterfaceModels(DialectRegistry &registry) {
         HipDstBufferizableModel<KQuantMulMatIdSwigluQ8_1Op>>(*ctx);
     KQuantMulMatIdWeightedSumQ8_1Op::attachInterface<
         HipDstBufferizableModel<KQuantMulMatIdWeightedSumQ8_1Op>>(*ctx);
+    StridedGatherOp::attachInterface<HipDstBufferizableModel<StridedGatherOp>>(
+        *ctx);
     TokenMajorGqaOp::attachInterface<HipDstBufferizableModel<TokenMajorGqaOp>>(
         *ctx);
     ResizeOp::attachInterface<HipDstBufferizableModel<ResizeOp>>(*ctx);

@@ -4486,6 +4486,17 @@ HIP_KERNEL_API int hip_tensor_scatter(void *stream, void *output,
                                       int64_t update_len, int64_t row_bytes,
                                       int circular, int *device_error_flag);
 
+// seqlens_k[i] = lengths[i] - 1 on the device: int64 valid-row counts to the
+// int32 "total length - 1" form the GQA decode kernels read. A count outside
+// [min_len, min(max_len, INT32_MAX)] is clamped into it and sets
+// *device_error_flag (if not null) to -1. Returns -1 without launching when
+// min_len < 1 or the range is empty.
+HIP_KERNEL_API int hip_lengths_to_seqlens_k(void *stream,
+                                            const int64_t *lengths,
+                                            int32_t *seqlens_k, int64_t n,
+                                            int64_t min_len, int64_t max_len,
+                                            int *device_error_flag);
+
 /* =========================================================================
  * Causal Depthwise 1D Conv -- single-step "decode" path
  * =========================================================================
@@ -5029,6 +5040,15 @@ HIP_KERNEL_API int hip_skip_rms_norm_q8_1(void *stream, const float *lhs,
                                           void *quantized_activation,
                                           int64_t row_count, int64_t K,
                                           float epsilon);
+
+/* A strided read of `src` made dense: element (i0, i1, i2, i3) of `dst`
+ * (extents[0..3], outermost first) is source element
+ * offset + sum(i_d * strides[d]); elements are moved as words of
+ * element_bytes (1, 2, 4 or 8). extents and strides are host arrays. */
+HIP_KERNEL_API int hip_strided_gather(void *stream, void *dst, const void *src,
+                                      int64_t element_bytes,
+                                      const int64_t *extents, int64_t offset,
+                                      const int64_t *strides);
 
 /* Two to eight rows run llama.cpp's MMVQ over several columns, whose
  * Q4_K/Q5_K minimums take the quants' integer sums as llama.cpp's do. */

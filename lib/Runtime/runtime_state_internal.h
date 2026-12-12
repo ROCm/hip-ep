@@ -62,6 +62,7 @@ struct RuntimeState {
   // ConstantInfo, so only one allocation/copy is needed at init time.
   // Always hipMalloc (VRAM) for both dGPU and iGPU.
   void *gpu_constants_blob;
+  size_t gpu_constants_blob_size;
   void **gpu_constants;
   size_t num_constants;
 
@@ -288,13 +289,21 @@ struct RuntimeState {
   // hipdnn_ep_runtime_get_provider_option.
   void *provider_options;
 
-  // Device-side error flag used by kernels to report runtime-invalid inputs.
+  // Error flag used by kernels to report runtime-invalid inputs.
   // 0 = no error, non-zero = error code (currently -1).
+  // When mapped_error_flag is non-null, device_error_flag is its device alias.
+  // The host can reset and read it without a device memset or copy.
   int *device_error_flag;
+  int *mapped_error_flag;
   // Sticky host-side failures from runtime calls whose status the graph
   // ignores.
   int host_error_flag;
   int execution_status;
+  // Set when hipdnn_ep_state_reset_error_flag clears the host-mapped flag and
+  // cleared by the hipdnn_ep_stream_sync that completes. Still set at the next
+  // reset means the previous inference returned without a completed sync, so
+  // its kernels may still write the flag; that reset drains the stream first.
+  bool pending_sync;
 
   // Per-Compute() cache for seqlens_k_val (decode hot path).
   //
@@ -399,6 +408,12 @@ struct RuntimeState {
   // constants blob so the weights keep placement priority over it; null when
   // the session runs without an arena.
   void *transient_arena;
+
+  // int32 seqlens_k [kv_seqlens_cap] derived from the kv_seqlen operand of
+  // hip.gqa_cached. Its own allocation so its address is stable across
+  // layers: the per-Compute seqlens_k cache is keyed on it.
+  void *kv_seqlens;
+  int64_t kv_seqlens_cap;
 };
 
 // Every session-owned device transient (pools, workspace, op scratch) must be
