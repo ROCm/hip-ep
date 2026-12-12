@@ -906,9 +906,10 @@ std::shared_ptr<Compiled> Engine::load(const std::string &directory,
     return nullptr;
   }
   auto code = std::make_shared<Compiled>();
-  // In-process, as the execution provider loads its models: the runtime's
-  // bitcode is linked in, the kernel libraries found beside this library.
-  code->jit = LlvmIrJit::create(bitcode, "split");
+  // In-process, as the execution provider loads its models, the kernel
+  // libraries found beside this library - but the runtime's bitcode compiled
+  // once for every split's code, not once each.
+  code->jit = LlvmIrJit::createSharingRuntime(bitcode, "split");
   if (!code->jit) {
     error = "the code cannot be JIT-loaded";
     return nullptr;
