@@ -229,7 +229,8 @@ createScanTrampoline(OpBuilder &builder, ModuleOp module, Location loc,
                        memrefRankFromStructType(desc.getType()), callArgs);
 
   LLVM::CallOp::create(builder, loc, TypeRange{},
-                       FlatSymbolRefAttr::get(ctx, bodyName), callArgs);
+                       FlatSymbolRefAttr::get(ctx, bodyName), callArgs)
+      ->setAttr("hip.forward_graph_status", builder.getUnitAttr());
   Value zero = LLVM::ConstantOp::create(builder, loc, i32Type,
                                         builder.getI32IntegerAttr(0));
   LLVM::ReturnOp::create(builder, loc, zero);
