@@ -28,7 +28,7 @@ int wrap_compress(RuntimeState *state, void *input, void *condition,
 
   if (!state || !input || !condition || !output || !input_shape ||
       !output_shape) {
-    RUNTIME_DEBUG_LOG("[REAL] wrap_compress: null argument\n");
+    fprintf(stderr, "error: [REAL] wrap_compress: null argument\n");
     return -1;
   }
 
@@ -40,7 +40,7 @@ int wrap_compress(RuntimeState *state, void *input, void *condition,
   size_t workspace_bytes =
       static_cast<size_t>(condition_len) * sizeof(int64_t) + sizeof(int64_t);
   if (hipdnn_ep_state_ensure_workspace(state, workspace_bytes) != 0) {
-    RUNTIME_DEBUG_LOG("[REAL] wrap_compress: ensure_workspace failed\n");
+    fprintf(stderr, "error: [REAL] wrap_compress: ensure_workspace failed\n");
     return -1;
   }
   void *workspace = hipdnn_ep_state_get_workspace(state);
