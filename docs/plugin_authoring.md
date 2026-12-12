@@ -223,7 +223,7 @@ HIP_EP_DEFINE_PLUGIN(myvendor) {
 
 `PipelineSlot` is an append-only enum declared in
 `include/hip/Compiler/PluginRegistry.h`. The current slot list is the
-seven public seams in `lib/Dialect/Transforms/Pipelines.cpp`.
+seven public seams in `lib/Dialect/Hip/Transforms/Pipelines.cpp`.
 `AfterConvertOnnxToHip` is the most common slot for vendor lowerings
 of `onnx.Custom` ops; pick the slot that matches when your transform
 needs to run.
@@ -305,6 +305,11 @@ Practical implications:
 - **Prefix your symbols.** Use `vendor_wrap_alloc` rather than
   `wrap_alloc`, `amd_internal_kernel_x` rather than `kernel_x`. This
   keeps deliberate overrides explicit and accidents impossible.
+- For a vendor-prefixed runtime call emitted directly in an inference graph
+  body, attach the `hip.runtime_status` unit attribute to the `llvm.call`
+  before `GenerateInterface`. Use it only on calls returning `i32` with
+  zero meaning success; a nonzero result stops the graph and is returned
+  to the caller.
 - **Audit your bitcode's symbol table** before shipping. `nm`,
   `llvm-nm`, or `dumpbin /symbols` will list everything your
   bitcode defines; cross-check against the in-tree runtime's
@@ -468,10 +473,10 @@ is planned.
   pipeline string (a bare inner list, or a `builtin.module(...)` wrapper) that
   the driver parses with `parsePassPipeline`. This composes from in-tree passes
   and does **not** require shared MLIR. A few load-bearing passes are not
-  individually name-registerable (`generate-interface`, `compile-hipdnn-graphs`,
-  and some MLIR utility passes), so a hand-listed pipeline that needs the C-ABI
-  entry point should compose the registered *pipeline names* (which include
-  them) rather than enumerate every pass. The menu documents which is which.
+  individually name-registerable (`generate-interface` and some MLIR utility
+  passes), so a hand-listed pipeline that needs the C-ABI entry point should
+  compose the registered *pipeline names* (which include them) rather than
+  enumerate every pass. The menu documents which is which.
 
 > **`HIPDNN_EP_PIPELINE` bypasses `requestPipelineSlot`.** An override replaces
 > the built-in pipeline wholesale, and slot injection (section 4) runs only

@@ -6,11 +6,11 @@
 // Products by weights in 32-value blocks (Q8_0, Q4_0, MXFP4) whose K is not a
 // whole number of MMQ's 256-value steps (2880, as gpt-oss's) and N no whole
 // number of its row tiles: one row
-// (MMVQ), a few rows (row tiles), a prompt's rows (MMQ over the whole steps
-// and the tail on top), and a mixture of experts' routes by MMQ with experts
-// chosen twice by a token, which gives an expert more rows than tokens. Each
-// against the host's sum of the dequantized weights times the device's Q8_1
-// activations.
+// (MMVQ), a few rows (row tiles), a prompt's rows (MMQ, its last step
+// shifted back into the rows), and a mixture of experts' routes by MMQ with
+// experts chosen twice by a token, which gives an expert more rows than
+// tokens. Each against the host's sum of the dequantized weights times the
+// device's Q8_1 activations.
 
 #include "HipTestSupport.h"
 #include "hip/kquant_abi.h"
@@ -29,10 +29,14 @@ namespace {
 using hipdnn_ep::test::DeviceBuffer;
 
 constexpr char kTestName[] = "kquant_small_block_test";
-constexpr int64_t kK = 2880;
+// The case's K: gpt-oss's 2880 (MMQ's 256-value steps and 64 values more),
+// 640 (two steps and a half: Qwen3.8's expert down projections), 320 (one
+// step and 64 values: a hyper-connection's), and 448 (one step and 192: a
+// last step shifted into its first half too).
+int64_t kK = 2880;
 // Not a whole number of MMQ's 64- or 128-row tiles: the last is bounded.
 constexpr int64_t kN = 200;
-constexpr int64_t kGroups = kK / HIP_Q8_1_BLOCK_ELEMENTS;
+int64_t kGroups = kK / HIP_Q8_1_BLOCK_ELEMENTS;
 
 bool checkHip(hipError_t error, const char *operation) {
   return hipdnn_ep::test::checkHip(error, operation, kTestName);
@@ -195,10 +199,7 @@ bool dense(hipStream_t stream, int format, int64_t M, const char *name) {
   Activations activations(stream, M);
   DeviceBuffer weightDevice(weights.bytes.size());
   DeviceBuffer outputDevice(static_cast<size_t>(M * kN) * sizeof(float));
-  // MMQ's layout of the whole steps, and the padding past its last tile.
-  const size_t mmqBytes =
-      static_cast<size_t>(M * (kK - kK % 256) / 128) * 4 * HIP_Q8_1_BLOCK_SIZE +
-      HIP_KQUANT_MMQ_PADDING_BYTES;
+  const size_t mmqBytes = hip_kquant_mmq_scratch_bytes(M, kK);
   DeviceBuffer mmqScratch(mmqBytes);
   if (activations.values.empty() || !upload(weightDevice, weights.bytes) ||
       !outputDevice.get() || !mmqScratch.get())
@@ -304,15 +305,21 @@ int main() {
   } formats[] = {{HIP_KQUANT_FORMAT_Q8_0, "q8_0"},
                  {HIP_KQUANT_FORMAT_Q4_0, "q4_0"},
                  {HIP_KQUANT_FORMAT_MXFP4, "mxfp4"}};
-  for (const auto &format : formats) {
-    char name[64];
-    for (const int64_t M : {int64_t{1}, int64_t{4}, int64_t{24}}) {
-      std::snprintf(name, sizeof(name), "%s, %lld rows", format.name,
-                    static_cast<long long>(M));
-      ok &= dense(stream, format.format, M, name);
+  for (const int64_t K :
+       {int64_t{2880}, int64_t{640}, int64_t{320}, int64_t{448}}) {
+    kK = K;
+    kGroups = kK / HIP_Q8_1_BLOCK_ELEMENTS;
+    for (const auto &format : formats) {
+      char name[64];
+      for (const int64_t M : {int64_t{1}, int64_t{4}, int64_t{24}}) {
+        std::snprintf(name, sizeof(name), "%s, K=%lld, %lld rows", format.name,
+                      static_cast<long long>(K), static_cast<long long>(M));
+        ok &= dense(stream, format.format, M, name);
+      }
+      std::snprintf(name, sizeof(name), "%s, K=%lld, routed", format.name,
+                    static_cast<long long>(K));
+      ok &= routed(stream, format.format, name);
     }
-    std::snprintf(name, sizeof(name), "%s, routed", format.name);
-    ok &= routed(stream, format.format, name);
   }
   ok &= checkHip(hipStreamDestroy(stream), "stream destroy");
   return ok ? 0 : 1;

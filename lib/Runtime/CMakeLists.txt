@@ -170,6 +170,9 @@ macro(compile_to_bitcode SOURCE_FILE OUTPUT_BC)
     if(HIP_EP_RING_ENABLED)
         list(APPEND COMPILE_FLAGS "-DHIP_EP_RING_ENABLED=${HIP_EP_RING_ENABLED}")
     endif()
+    if(HIP_EP_KV_PARETO_ENABLED)
+        list(APPEND COMPILE_FLAGS "-DHIP_EP_KV_PARETO_ENABLED=${HIP_EP_KV_PARETO_ENABLED}")
+    endif()
 
     # PIC is required when this bitcode is later linked into the per-model
     # shared library on Linux (ELF .so). Without -fPIC the IR omits dso_local
@@ -237,6 +240,7 @@ macro(compile_to_bitcode SOURCE_FILE OUTPUT_BC)
         list(APPEND IMPL_DEPS
             ${CMAKE_CURRENT_SOURCE_DIR}/real/runtime_types.h
             ${CMAKE_CURRENT_SOURCE_DIR}/real/cache_utils.h
+            ${CMAKE_CURRENT_SOURCE_DIR}/real/gqa_fused.h
             ${CMAKE_SOURCE_DIR}/lib/Runtime/Kernels/hip/autotune/gqa/gqa_autotune.h
             ${CMAKE_CURRENT_SOURCE_DIR}/real/zp_unpack_cache.h
             ${CMAKE_CURRENT_SOURCE_DIR}/real/kquant_contract.h
