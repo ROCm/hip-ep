@@ -3730,6 +3730,14 @@ HIP_KERNEL_API int hip_qmoe_decode_fused(
 // num_tokens > 1 serves a short burst (speculative verify) in the same
 // launches: input/output are [num_tokens, hidden], expert_indices/weights
 // [num_tokens, k], and every scratch buffer is num_tokens times larger.
+// mid_counters (nullable) is HIP_QMOE_MID_COUNTERS uint32 that are zero
+// before the first call; every call leaves them zero again. With them, a
+// single-token call whose FC1 takes the row kernel quantizes the fc2 slot
+// activations inside FC1 instead of in a launch of its own.
+// With input_quantized != 0, a_qb_in/a_scale_in already hold
+// hip_matmul_nbits_quant_act_i8's output for input (block_size must be 32)
+// and are only read.
+#define HIP_QMOE_MID_COUNTERS 1024
 HIP_KERNEL_API int hip_qmoe_decode_fused_dp4a(
     void* stream,
     const void* input,
@@ -3744,6 +3752,7 @@ HIP_KERNEL_API int hip_qmoe_decode_fused_dp4a(
     void* output,
     void* a_qb_in, void* a_scale_in,
     void* a_qb_mid, void* a_scale_mid,
+    void* mid_counters, int input_quantized,
     int64_t hidden_size, int64_t inter_size,
     int64_t k, int64_t block_size,
     float swiglu_alpha, float swiglu_beta, float swiglu_limit,

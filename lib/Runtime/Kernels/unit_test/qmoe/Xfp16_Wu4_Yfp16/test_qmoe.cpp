@@ -671,11 +671,14 @@ int wrap_qmoe(RuntimeState *, const void *, const void *, const void *,
               const void *, const void *, const void *, const void *, void *,
               int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t,
               int64_t, int64_t, float, float, float, int64_t, int64_t,
-              const void *, int64_t, float, float);
+              const void *, int64_t, float, float, const void *,
+              const void *);
 
 struct Case {
   int64_t m = 1, h = 128, inter = 128, experts = 8, topk = 2, gs = 32;
   int64_t fc1_bias = 1, fc2_bias = 1, zp = 0, normalize = 1, router_weights = 0;
+  // Hand wrap_qmoe a producer-style int8 copy of the input.
+  int64_t prequant = 0;
   std::string routing = "balanced";
   float alpha = 1.0f, beta = 0.0f,
         limit = std::numeric_limits<float>::infinity();
@@ -692,6 +695,7 @@ static void validate(const Case &c) {
       c.zp > 1 || c.normalize < 0 || c.normalize > 1 || c.router_weights < 0 ||
       c.router_weights > 1 || !std::isfinite(c.alpha) ||
       !std::isfinite(c.beta) || std::isnan(c.limit) || c.limit <= 0 ||
+      (c.prequant && !hip_norm_quant_supported(c.m, c.h, c.gs)) ||
       (c.routing != "balanced" && c.routing != "skewed" && c.routing != "ties"))
     throw std::invalid_argument(
         "unsupported QMoE shape/quantization/routing/activation");
@@ -937,7 +941,7 @@ static bool runCase(const Case &c, int iters, unsigned seed) {
       std::to_string(c.zp) + "_norm" + std::to_string(c.normalize) + "_rw" +
       std::to_string(c.router_weights) + "_" + c.routing + "_alpha" +
       std::to_string(c.alpha) + "_beta" + std::to_string(c.beta) + "_limit" +
-      std::to_string(c.limit);
+      std::to_string(c.limit) + (c.prequant ? "_prequant" : "");
   hipdnn_ep_test::timing::CaseScope timing_case("qmoe/Xfp16_Wu4_Yfp16", shape, "wrap_qmoe");
   auto x = values<uint16_t>(c.m * c.h, seed, -0.5f, 0.5f);
   auto logits = values<uint16_t>(c.m * c.experts, seed + 1, -2.0f, 2.0f);
@@ -989,15 +993,27 @@ static bool runCase(const Case &c, int iters, unsigned seed) {
   RuntimeState state;
   HIP_CHECK(hipStreamCreate(&state.stream));
   const uint64_t rows = static_cast<uint64_t>(c.m) * c.topk;
+  // The wrapper keeps the dp4a decode's group counters at the front.
+  const size_t counter_bytes =
+      (HIP_QMOE_MID_COUNTERS * sizeof(uint32_t) + 63) & ~size_t(63);
   const uint64_t arena =
       rows * (16 * static_cast<uint64_t>(c.h + c.inter) + 512) +
-      static_cast<uint64_t>(c.experts + 1) * 256;
+      static_cast<uint64_t>(c.experts + 1) * 256 + counter_bytes;
   if (arena > std::numeric_limits<size_t>::max())
     throw std::invalid_argument("QMoE scratch overflow");
   state.bytes = static_cast<size_t>(arena);
   HIP_CHECK(hipMalloc(&state.scratch, state.bytes));
+  HIP_CHECK(hipMemset(state.scratch, 0, state.bytes));
+  void *dq = nullptr, *dqs = nullptr;
+  if (c.prequant) {
+    HIP_CHECK(hipMalloc(&dq, c.m * c.h));
+    HIP_CHECK(hipMalloc(&dqs, c.m * (c.h / 32) * sizeof(float)));
+    HIP_CHECK(static_cast<hipError_t>(hip_matmul_nbits_quant_act_i8(
+        state.stream, dx, c.m, c.h, 32, dq, dqs)));
+  }
   int status = 0;
-  auto launch = [&](const hipdnn_ep_test::ColdCopies *copies, int i) {
+  auto call = [&](const hipdnn_ep_test::ColdCopies *copies, int i,
+                  uint16_t *out, const void *quant, const void *scale) {
     auto part = [&](size_t n, const void *original) {
       return copies ? copies->part(i, n) : original;
     };
@@ -1006,11 +1022,15 @@ static bool runCase(const Case &c, int iters, unsigned seed) {
         w1.bias.empty() ? nullptr : part(3, db1), part(4, dw2), part(5, ds2),
         w2.bias.empty() ? nullptr : part(7, db2), nullptr, nullptr, nullptr,
         w1.zeros.empty() ? nullptr : part(2, dz1),
-        w2.zeros.empty() ? nullptr : part(6, dz2), nullptr, dy, c.m, c.h,
+        w2.zeros.empty() ? nullptr : part(6, dz2), nullptr, out, c.m, c.h,
         c.inter, c.experts, c.topk, 4, c.gs, 1, 0, c.alpha, c.beta, c.limit,
-        c.normalize, 2, nullptr, HIPDNN_EP_QMOE_ROUTING_SOFTMAX, 1.0f, 0.0f);
+        c.normalize, 2, nullptr, HIPDNN_EP_QMOE_ROUTING_SOFTMAX, 1.0f, 0.0f,
+        quant, scale);
     if (rc && !status)
       status = rc;
+  };
+  auto launch = [&](const hipdnn_ep_test::ColdCopies *copies, int i) {
+    call(copies, i, dy, dq, dqs);
   };
   const double ms = completeCalls(state.stream, iters,
                                   {{dw1, w1.packed.size()},
@@ -1033,18 +1053,37 @@ static bool runCase(const Case &c, int iters, unsigned seed) {
         std::abs(delta) > 0.0005 + 0.005 * std::abs(ref[i]))
       correct = false;
   }
-  // The production wrapper's first scratch views are its routing indices and
-  // weights. Check all of them independently, in addition to the full output.
+  // After the counters, the production wrapper's first scratch views are its
+  // routing indices and weights. Check all of them independently, in
+  // addition to the full output.
+  const char *views = static_cast<const char *>(state.scratch) + counter_bytes;
   const auto indices =
-      from_device(static_cast<const int32_t *>(state.scratch), selected.size());
+      from_device(reinterpret_cast<const int32_t *>(views), selected.size());
   const size_t weights_offset =
       (selected.size() * sizeof(int32_t) + 63) & ~size_t(63);
   const auto route_weights = from_device(
-      reinterpret_cast<const uint16_t *>(
-          static_cast<const char *>(state.scratch) + weights_offset),
+      reinterpret_cast<const uint16_t *>(views + weights_offset),
       selected_weights.size());
   if (indices != selected)
     correct = false;
+  // Every call, timed ones included, has to hand the counters back at zero.
+  const auto counters =
+      from_device(static_cast<const uint32_t *>(state.scratch),
+                  HIP_QMOE_MID_COUNTERS);
+  if (std::any_of(counters.begin(), counters.end(),
+                  [](uint32_t v) { return v != 0; }))
+    correct = false;
+  // The copy holds the bytes the wrapper would quantize itself, so reading
+  // it must not change a single output bit.
+  if (c.prequant) {
+    uint16_t *self = nullptr;
+    HIP_CHECK(hipMalloc(&self, ref.size() * 2));
+    call(nullptr, 0, self, nullptr, nullptr);
+    HIP_CHECK(hipStreamSynchronize(state.stream));
+    if (from_device(self, ref.size()) != got)
+      correct = false;
+    HIP_CHECK(hipFree(self));
+  }
   for (size_t i = 0; i < selected_weights.size(); ++i)
     if (std::abs(real(route_weights[i]) - real(selected_weights[i])) > 0.001)
       correct = false;
@@ -1068,6 +1107,8 @@ static bool runCase(const Case &c, int iters, unsigned seed) {
   HIP_CHECK(hipFree(dz2));
   HIP_CHECK(hipFree(db2));
   HIP_CHECK(hipFree(dy));
+  HIP_CHECK(hipFree(dq));
+  HIP_CHECK(hipFree(dqs));
   HIP_CHECK(hipFree(state.scratch));
   HIP_CHECK(hipStreamDestroy(state.stream));
   return pass;
@@ -1202,6 +1243,19 @@ int main(int argc, char **argv) {
           c.zp = zp;
           c.fc1_bias = zp;
           c.fc2_bias = 1 - zp;
+          cases.push_back(c);
+        }
+      // The same decode with the input's int8 copy written by its producer
+      // (hip.qmoe's quantized operands).
+      for (int i = 0; i < 2; ++i)
+        for (int zp : {0, 1}) {
+          Case c;
+          c.h = slot_major[i][0];
+          c.inter = slot_major[i][1];
+          c.experts = slot_major[i][2];
+          c.topk = slot_major[i][3];
+          c.zp = zp;
+          c.prequant = 1;
           cases.push_back(c);
         }
     }

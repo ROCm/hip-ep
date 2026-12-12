@@ -3729,6 +3729,19 @@ LogicalResult MatMulNBitsGroupOp::verify() {
 MutableOperandRange QMoEOp::getDpsInitsMutable() { return getOutputMutable(); }
 
 LogicalResult QMoEOp::verify() {
+  if (static_cast<bool>(getInputQuant()) != static_cast<bool>(getInputScale()))
+    return emitOpError("input_quant and input_scale must be given together");
+  if (getInputQuant()) {
+    if (getBlockSize() != 32)
+      return emitOpError("a quantized input copy needs block_size 32, got ")
+             << getBlockSize();
+    auto elementOf = [](Value v) {
+      return cast<ShapedType>(v.getType()).getElementType();
+    };
+    if (!elementOf(getInputQuant()).isInteger(8) ||
+        !elementOf(getInputScale()).isF32())
+      return emitOpError("input_quant must be int8 and input_scale fp32");
+  }
   StringRef routing = getRoutingType();
   const float normEps = getRoutingNormEps().convertToFloat();
   if (routing == "softmax") {

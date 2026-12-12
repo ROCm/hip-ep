@@ -1190,6 +1190,13 @@ def Hip_QMoEOp : Hip_DpsOp_WithInfer<"qmoe", "Output", [AttrSizedOperandSegments
         s / (sum_k(s) + routing_norm_eps) * routed_scaling_factor (no sum
         when normalize_routing_weights=0). router_weights must be absent.
 
+    Optional `quantized(%input_quant, %input_scale)` names an int8 copy of
+    `input` with one fp32 scale per 32 elements, written by its producer in
+    the layout of hip_matmul_nbits_quant_act_i8 (as for
+    hip.matmul_nbits_group). The runtime's int8 decode reads it instead of
+    quantizing the input whenever hip_norm_quant_supported() holds for the
+    input's shape, the same test the producer used to write it.
+
     Uses destination-passing style: output buffer is provided as argument.
 
     Example:
@@ -1224,6 +1231,8 @@ def Hip_QMoEOp : Hip_DpsOp_WithInfer<"qmoe", "Output", [AttrSizedOperandSegments
     Optional<Hip_TensorOrMemRef>:$fc3_zero_points,        // fc3 dequant zero points
     Optional<Hip_TensorOrMemRef>:$router_weights,         // [num_tokens, num_experts] alternative routing weights (ONNX v1.25+)
     Optional<Hip_TensorOrMemRef>:$correction_bias,        // [num_experts] fp32, sigmoid_bias routing only
+    Optional<Hip_TensorOrMemRef>:$input_quant,            // int8 copy of input (optional)
+    Optional<Hip_TensorOrMemRef>:$input_scale,            // its fp32 scales per 32 (optional)
     Hip_TensorOrMemRef:$output,                 // DPS init [batch, seq, hidden]
     I64Attr:$expert_weight_bits,
     I64Attr:$k,
@@ -1260,6 +1269,8 @@ def Hip_QMoEOp : Hip_DpsOp_WithInfer<"qmoe", "Output", [AttrSizedOperandSegments
     (`fc3_zero_points` `(` $fc3_zero_points^ `:` type($fc3_zero_points) `)`)?
     (`router_weights` `(` $router_weights^ `:` type($router_weights) `)`)?
     (`correction_bias` `(` $correction_bias^ `:` type($correction_bias) `)`)?
+    (`quantized` `(` $input_quant^ `,` $input_scale `:` type($input_quant) `,`
+        type($input_scale) `)`)?
     `outs` `(` $output `:` type($output) `)`
     attr-dict (`:` type($result_tensors)^)?
   }];

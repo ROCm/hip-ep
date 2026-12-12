@@ -368,7 +368,8 @@ struct MatMulNBitsGroup final
 /// it quantized (hip.skip_rms_norm's output, hip.hyper_connection_pre_mix's
 /// output, flattened hip.hyper_connection_post_mix_norm's normed) reads that
 /// quantized copy instead of quantizing the row itself. The group's
-/// block_size has to be the 32 the producer kernels quantize with.
+/// block_size has to be the 32 the producer kernels quantize with. An int4
+/// hip.qmoe at block_size 32 on the same activation reads the copy too.
 struct MatMulNBitsGroupReadsNormQuant final
     : public mlir::OpRewritePattern<mlir::hip::MatMulNBitsGroupOp> {
   using mlir::OpRewritePattern<mlir::hip::MatMulNBitsGroupOp>::OpRewritePattern;
@@ -378,6 +379,11 @@ struct MatMulNBitsGroupReadsNormQuant final
   static bool canRead(mlir::hip::MatMulNBitsGroupOp group) {
     return !group.getAQuant() && group.getBlockSize() == kQuantBlockSize &&
            group.getK() % kQuantBlockSize == 0;
+  }
+
+  static bool canRead(mlir::hip::QMoEOp moe) {
+    return !moe.getInputQuant() && moe.getBlockSize() == kQuantBlockSize &&
+           moe.getExpertWeightBits() == 4;
   }
 
   /// The norm kernel quantizes only on its uniform-fp16 entry; an fp32
@@ -473,10 +479,16 @@ struct MatMulNBitsGroupReadsNormQuant final
       return rewriter.notifyMatchFailure(group, "unsupported activation type");
 
     llvm::SmallVector<mlir::hip::MatMulNBitsGroupOp> readers;
-    for (mlir::Operation *user : a.getUsers())
+    llvm::SmallVector<mlir::hip::QMoEOp> moeReaders;
+    for (mlir::Operation *user : a.getUsers()) {
       if (auto g = mlir::dyn_cast<mlir::hip::MatMulNBitsGroupOp>(user))
         if (g.getA() == a && canRead(g) && !llvm::is_contained(readers, g))
           readers.push_back(g);
+      if (auto moe = mlir::dyn_cast<mlir::hip::QMoEOp>(user))
+        if (moe.getInput() == a && canRead(moe) &&
+            !llvm::is_contained(moeReaders, moe))
+          moeReaders.push_back(moe);
+    }
 
     mlir::Location loc = producer->getLoc();
     rewriter.setInsertionPoint(producer);
@@ -511,6 +523,11 @@ struct MatMulNBitsGroupReadsNormQuant final
       rewriter.modifyOpInPlace(g, [&] {
         g.getAQuantMutable().assign(aQuant);
         g.getAScaleMutable().assign(aScale);
+      });
+    for (mlir::hip::QMoEOp moe : moeReaders)
+      rewriter.modifyOpInPlace(moe, [&] {
+        moe.getInputQuantMutable().assign(aQuant);
+        moe.getInputScaleMutable().assign(aScale);
       });
     return mlir::success();
   }

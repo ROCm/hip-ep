@@ -1854,6 +1854,13 @@ int hipdnn_ep_state_ensure_qmoe_scratch(RuntimeState *state,
             alloc_size);
     return -1;
   }
+  // wrap_qmoe keeps counters at the front that must start at zero.
+  if (hipMemsetAsync(state->qmoe_scratch, 0, alloc_size, state->stream) !=
+      hipSuccess) {
+    fprintf(stderr, "hipdnn_ep_state_ensure_qmoe_scratch: hipMemsetAsync "
+                    "failed\n");
+    return -1;
+  }
   state->qmoe_scratch_size = alloc_size;
   return 0;
 }

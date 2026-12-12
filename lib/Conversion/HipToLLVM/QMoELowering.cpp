@@ -68,6 +68,10 @@ struct QMoEOpLowering : public ConvertOpToLLVMPattern<QMoEOp> {
         extractOptionalMemRefPtr(adaptor.getRouterWeights(), rewriter, loc);
     Value correctionBiasPtr =
         extractOptionalMemRefPtr(adaptor.getCorrectionBias(), rewriter, loc);
+    Value inputQuantPtr =
+        extractOptionalMemRefPtr(adaptor.getInputQuant(), rewriter, loc);
+    Value inputScalePtr =
+        extractOptionalMemRefPtr(adaptor.getInputScale(), rewriter, loc);
     Value outputPtr =
         extractContiguousMemRefPtr(adaptor.getOutput(), rewriter, loc);
 
@@ -136,7 +140,7 @@ struct QMoEOpLowering : public ConvertOpToLLVMPattern<QMoEOp> {
                                               ? kQMoERoutingSigmoidBias
                                               : kQMoERoutingSoftmax);
 
-    SmallVector<Type, 35> paramTypes = {
+    SmallVector<Type, 37> paramTypes = {
         ptrType, // state
         ptrType, // input
         ptrType, // router_probs
@@ -171,7 +175,9 @@ struct QMoEOpLowering : public ConvertOpToLLVMPattern<QMoEOp> {
         ptrType, // correction_bias (nullable)
         i64Type, // routing_type
         f32Type, // routed_scaling_factor
-        f32Type  // routing_norm_eps
+        f32Type, // routing_norm_eps
+        ptrType, // input_quant (nullable)
+        ptrType  // input_scale (nullable)
     };
 
     FailureOr<LLVM::LLVMFuncOp> funcOp = LLVM::lookupOrCreateFn(
@@ -180,7 +186,7 @@ struct QMoEOpLowering : public ConvertOpToLLVMPattern<QMoEOp> {
       return failure();
     }
 
-    SmallVector<Value, 35> args = {statePtr,
+    SmallVector<Value, 37> args = {statePtr,
                                    inputPtr,
                                    routerPtr,
                                    routerWeightsPtr,
@@ -214,7 +220,9 @@ struct QMoEOpLowering : public ConvertOpToLLVMPattern<QMoEOp> {
                                    correctionBiasPtr,
                                    routingTypeVal,
                                    routedScaleVal,
-                                   routingNormEpsVal};
+                                   routingNormEpsVal,
+                                   inputQuantPtr,
+                                   inputScalePtr};
 
     LLVM::CallOp::create(rewriter, loc, *funcOp, args);
     rewriter.eraseOp(op);
