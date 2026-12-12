@@ -33,6 +33,7 @@
 #include "llvm/Support/Allocator.h"
 #include "llvm/Support/StringSaver.h"
 
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <vector>
@@ -141,12 +142,16 @@ private:
   llvm::StringSaver saver;
   llvm::StringMap<Unknown> unknowns;
   SmallVector<StringRef> order;
-  /// Declared products: product, factor, factor.
-  SmallVector<std::array<StringRef, 3>> products;
+  /// Declared products: by product, its factors.
+  DenseMap<StringRef, std::pair<StringRef, StringRef>> products;
   /// Each eliminated unknown in the free ones.
   llvm::StringMap<Expr> solved;
   std::vector<Pending> pending;
   bool changed = false;
+  /// Substitutions made, and how many there were when the pending equations
+  /// were last retried: until one more, none of them can have become linear.
+  uint64_t substitutions = 0;
+  uint64_t retriedAt = ~uint64_t(0);
 };
 
 } // namespace mlir::ggml
