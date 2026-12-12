@@ -2290,6 +2290,22 @@ int wrap_kquant_get_rows(RuntimeState *state, const void *table,
                          int64_t index_count, int64_t row_count, int64_t width,
                          int64_t format_id);
 
+// GGML's selective state-space scan (hip_custom_kernels.h,
+// hip_ssm_scan_strided_f32): output [B, T, H, D] of outputs and then the final
+// states [B, H, D, S] (in final_states when it is not null); x, b and c at
+// their sequence and token strides (elements); skip[h] * x added when skip is
+// not null, dt_bias[h] to dt when dt_bias is not null.
+int wrap_ssm_scan(RuntimeState *state, const float *states, const float *dt,
+                  const float *a, const int32_t *ids, float *output,
+                  int64_t state_rows, int64_t sequence_count,
+                  int64_t token_count, int64_t head_count, int64_t head_width,
+                  int64_t group_count, int64_t state_width, const float *x,
+                  int64_t x_sequence_stride, int64_t x_token_stride,
+                  const float *b, int64_t b_sequence_stride,
+                  int64_t b_token_stride, const float *c,
+                  int64_t c_sequence_stride, int64_t c_token_stride,
+                  const float *skip, const float *dt_bias, float *final_states);
+
 // A strided read made dense (hip_custom_kernels.h, hip_strided_gather):
 // output [n0, n1, n2, n3], element i of it source element
 // offset + sum(i_d * s_d).

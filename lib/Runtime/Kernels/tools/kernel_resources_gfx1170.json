@@ -554,6 +554,12 @@
 },
 "token_major_gqa_kernel":{
 },
+"ssm_scan_kernel":{
+"_ZN12_GLOBAL__N_113ssmScanKernelILi0EEEvPKfS2_S2_S2_S2_S2_PKiPfS5_lllllllPi":[43,0,0,16,1543,0,0],
+"_ZN12_GLOBAL__N_113ssmScanKernelILi2EEEvPKfS2_S2_S2_S2_S2_PKiPfS5_lllllllPi":[37,0,0,16,1298,0,0],
+"_ZN12_GLOBAL__N_113ssmScanKernelILi4EEEvPKfS2_S2_S2_S2_S2_PKiPfS5_lllllllPi":[40,0,0,16,1322,0,0],
+"_ZN12_GLOBAL__N_113ssmScanKernelILi8EEEvPKfS2_S2_S2_S2_S2_PKiPfS5_lllllllPi":[54,0,0,16,1353,0,0]
+},
 "strided_gather_kernel":{
 "_ZN12_GLOBAL__N_119stridedGatherKernelIhEEvPT_PKS1_lllllllll":[18,0,0,16,563,0,0],
 "_ZN12_GLOBAL__N_119stridedGatherKernelIjEEvPT_PKS1_lllllllll":[19,0,0,16,575,0,0],
