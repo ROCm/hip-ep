@@ -2442,6 +2442,16 @@ int wrap_moe_route(RuntimeState *state, const float *logits, float *weights,
 // and value cache [B, C, G, value_width] f16, the values its first Dv
 // (value_dimension) columns; mask [1|B, 1, S, C] f16. written_rows (nullable)
 // holds written_row_count i64 cache rows.
+// hip.ggml_dense_matmul: `rows` F32 rows of K by `weight` [N, K] (data type
+// `weight_type`: HIPDNN_EP_DATATYPE_FLOAT, _HALF or _BFLOAT16) into output
+// [rows, N]; a few
+// rows, or a weight of few outputs, read the weight as it is, more widen it
+// into `widened` (null for an f32 weight) for hipBLASLt.
+int wrap_ggml_dense_matmul(RuntimeState *state, const float *input,
+                           const void *weight, float *output, float *widened,
+                           int64_t rows, int64_t N, int64_t K,
+                           int64_t weight_type, int32_t op_state_slot);
+
 // A strided read made dense (hip_custom_kernels.h, hip_strided_gather):
 // output [n0, n1, n2, n3], element i of it source element
 // offset + sum(i_d * s_d).

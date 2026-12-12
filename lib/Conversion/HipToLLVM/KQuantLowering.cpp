@@ -111,6 +111,7 @@ LogicalResult callWrapper(Operation *op, StringRef name, Value ctx,
   auto ptrType = LLVM::LLVMPointerType::get(rewriter.getContext());
   SmallVector<Value> arguments = {ctx};
   SmallVector<Type> parameterTypes = {ptrType};
+  // (A pointer already made, an optional operand's, goes as it is.)
   for (Value pointer : pointers) {
     arguments.push_back(
         isa<LLVM::LLVMPointerType>(pointer.getType())
@@ -825,6 +826,43 @@ struct MoeRouteOpLowering : public ConvertOpToLLVMPattern<MoeRouteOp> {
   }
 };
 
+/// The rows are the input's leading extents folded; the weight's element
+/// type by its runtime data type (hip.cast's).
+struct GgmlDenseMatmulOpLowering
+    : public ConvertOpToLLVMPattern<GgmlDenseMatmulOp> {
+  using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
+
+  LogicalResult
+  matchAndRewrite(GgmlDenseMatmulOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Location loc = op.getLoc();
+    auto inputType = cast<MemRefType>(op.getInput().getType());
+    auto weightType = cast<MemRefType>(op.getWeight().getType());
+    Value rows = createI64(rewriter, loc, 1);
+    for (int64_t dimension : llvm::seq<int64_t>(inputType.getRank() - 1))
+      rows = LLVM::MulOp::create(rewriter, loc, rows,
+                                 getMemRefDimSize(inputType, dimension,
+                                                  adaptor.getInput(), rewriter,
+                                                  loc));
+    const int64_t dataType = getHipdnnDataType(weightType.getElementType());
+    ValueRange outputs = adaptor.getOutputs();
+    return callWrapper(
+        op, kWrapGgmlDenseMatmul, adaptor.getCtx(),
+        {adaptor.getInput(), adaptor.getWeight(), outputs[0],
+         outputs.size() > 1
+             ? extractContiguousMemRefPtr(outputs[1], rewriter, loc)
+             : LLVM::ZeroOp::create(
+                   rewriter, loc,
+                   LLVM::LLVMPointerType::get(rewriter.getContext()))
+                   .getResult()},
+        {rows, createI64(rewriter, loc, weightType.getDimSize(2)),
+         createI64(rewriter, loc, weightType.getDimSize(3)),
+         createI64(rewriter, loc, dataType),
+         getOpStateSlotValue(op, rewriter, loc)},
+        rewriter);
+  }
+};
+
 /// The output's extents, the offset and strides, and the elements' bytes.
 struct StridedGatherOpLowering
     : public ConvertOpToLLVMPattern<StridedGatherOp> {
@@ -910,7 +948,7 @@ struct TokenMajorGqaOpLowering
 
 void populateKQuantLoweringPatterns(const LLVMTypeConverter &converter,
                                     RewritePatternSet &patterns) {
-  patterns.add<QuantizeQ8_1OpLowering, SkipRmsNormQ8_1OpLowering, KQuantMatmulOpLowering, KQuantMatmulQ8_1OpLowering, KQuantSwigluQ8_1OpLowering, KQuantMulMatIdQ8_1OpLowering, KQuantMulMatIdSwigluQ8_1OpLowering, KQuantMulMatIdWeightedSumQ8_1OpLowering, GatedDeltaNetGgmlOpLowering, GatedDeltaNetGgmlCacheOpLowering, StridedGatherOpLowering, KQuantGetRowsOpLowering, SsmScanOpLowering, GatedDeltaNetGgmlPackedOpLowering, QuantizeQ8_1RowScaledOpLowering, KQuantMatmulQ8_1PartsOpLowering, RmsNormQ8_1OpLowering, LightningIndexerOpLowering, SelectTopKOpLowering, TopKMaskOpLowering, MoeRouteOpLowering, TokenMajorGqaOpLowering>(converter);
+  patterns.add<QuantizeQ8_1OpLowering, SkipRmsNormQ8_1OpLowering, KQuantMatmulOpLowering, KQuantMatmulQ8_1OpLowering, KQuantSwigluQ8_1OpLowering, KQuantMulMatIdQ8_1OpLowering, KQuantMulMatIdSwigluQ8_1OpLowering, KQuantMulMatIdWeightedSumQ8_1OpLowering, GatedDeltaNetGgmlOpLowering, GatedDeltaNetGgmlCacheOpLowering, StridedGatherOpLowering, KQuantGetRowsOpLowering, SsmScanOpLowering, GatedDeltaNetGgmlPackedOpLowering, QuantizeQ8_1RowScaledOpLowering, KQuantMatmulQ8_1PartsOpLowering, RmsNormQ8_1OpLowering, LightningIndexerOpLowering, SelectTopKOpLowering, TopKMaskOpLowering, MoeRouteOpLowering, GgmlDenseMatmulOpLowering, TokenMajorGqaOpLowering>(converter);
 }
 
 } // namespace hip
