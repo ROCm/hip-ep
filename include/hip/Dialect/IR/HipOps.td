@@ -7531,6 +7531,36 @@ def Hip_KQuantMatmulQ8_1Op : Hip_DpsOp_AutoReifyInfer<"kquant_matmul_q8_1"> {
   let hasVerifier = 1;
 }
 
+def Hip_KQuantMatmulQ8_1PartsOp
+    : Hip_DpsOp_AutoReify<"kquant_matmul_q8_1_parts",
+                          [AttrSizedOperandSegments]> {
+  let summary = "Several packed projections of one Q8_1 activation";
+  let description = [{
+    `hip.kquant_matmul_q8_1` of one activation by up to four weights of one
+    format and K, each part `p` its weight's rows `row_offsets[p]` to
+    `row_offsets[p] + Ns[p]` into `outputs[p]`: a layer's projections of the
+    same input (query, key and value; the parts of a fused projection), one
+    launch for a single row.
+  }];
+  let arguments = (ins
+    Hip_ContextType:$ctx,
+    Hip_TensorOrMemRef:$quantized_activation,
+    Variadic<Hip_TensorOrMemRef>:$packed_weights,
+    Variadic<Hip_TensorOrMemRef>:$outputs,
+    I64Attr:$K,
+    StrAttr:$format,
+    DenseI64ArrayAttr:$Ns,
+    DenseI64ArrayAttr:$row_offsets
+  );
+  let assemblyFormat = [{
+    `(` $ctx `)` `ins` `(` $quantized_activation `,` $packed_weights `:`
+    type($quantized_activation) `,` type($packed_weights) `)`
+    `outs` `(` $outputs `:` type($outputs) `)`
+    attr-dict (`:` type($result_tensors)^)?
+  }];
+  let hasVerifier = 1;
+}
+
 def Hip_KQuantSwigluQ8_1Op : Hip_DpsOp_AutoReifyInfer<"kquant_swiglu_q8_1"> {
   let summary = "Gate and up packed projections of a Q8_1 activation, gated";
   let description = [{

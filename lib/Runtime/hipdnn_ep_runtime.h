@@ -2188,6 +2188,16 @@ int wrap_kquant_matmul(RuntimeState *state, const float *activation,
                        int64_t N, int64_t K, int64_t batch_count,
                        int64_t format_id);
 
+// hip.kquant_matmul_q8_1_parts: wrap_kquant_matmul_q8_1 of one activation by
+// `parts` weights (rows from their offsets) into their outputs, N0.. rows
+// each; one launch for a single row.
+int wrap_kquant_matmul_q8_1_parts(
+    RuntimeState *state, const void *quantized_activation, const void *weights0,
+    const void *weights1, const void *weights2, const void *weights3,
+    float *output0, float *output1, float *output2, float *output3, int64_t M,
+    int64_t K, int64_t batch_count, int64_t format_id, int64_t parts,
+    int64_t N0, int64_t N1, int64_t N2, int64_t N3);
+
 int wrap_kquant_matmul_q8_1(RuntimeState *state,
                             const void *quantized_activation,
                             const void *packed_weights, float *output,

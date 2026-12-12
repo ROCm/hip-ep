@@ -263,6 +263,7 @@ DEFINE_DPS_METHODS(QuantizeQ8_1Op, getOutputMutable)
 DEFINE_DPS_METHODS(SkipRmsNormQ8_1Op, getOutputsMutable)
 DEFINE_DPS_METHODS(KQuantMatmulOp, getOutputMutable)
 DEFINE_DPS_METHODS(KQuantMatmulQ8_1Op, getOutputMutable)
+DEFINE_DPS_METHODS(KQuantMatmulQ8_1PartsOp, getOutputsMutable)
 DEFINE_DPS_METHODS(KQuantSwigluQ8_1Op, getOutputMutable)
 DEFINE_DPS_METHODS(KQuantMulMatIdQ8_1Op, getOutputMutable)
 DEFINE_DPS_METHODS(KQuantMulMatIdSwigluQ8_1Op, getOutputMutable)
@@ -414,6 +415,40 @@ LogicalResult KQuantMatmulQ8_1Op::verify() {
       failed(verifyQ8Activation(*this, activationType, k)) ||
       failed(verifyRowPrefix(*this, activationType, outputType)))
     return failure();
+  return success();
+}
+
+LogicalResult KQuantMatmulQ8_1PartsOp::verify() {
+  const size_t parts = getOutputs().size();
+  if (parts < 2 || parts > HIP_KQUANT_MAX_PARTS ||
+      getPackedWeights().size() != parts || getNs().size() != parts ||
+      getRowOffsets().size() != parts)
+    return emitOpError("requires two to four parts, each a weight, an "
+                       "output, N and a row offset");
+  if (failed(verifyDpsMode(*this)))
+    return failure();
+  auto activationType = cast<ShapedType>(getQuantizedActivation().getType());
+  if (!activationType.getElementType().isUnsignedInteger(8) ||
+      activationType.getRank() < 2)
+    return emitOpError("requires a ui8 Q8_1 activation of rank >= 2");
+  if (failed(verifyQ8Activation(*this, activationType, getK())))
+    return failure();
+  for (size_t p : llvm::seq(parts)) {
+    Value output = getOutputs()[p];
+    auto outputType = cast<ShapedType>(output.getType());
+    const int64_t n = getNs()[p];
+    if (!hasIdentityMemRefLayout(output) ||
+        !outputType.getElementType().isF32() ||
+        outputType.getRank() != activationType.getRank() || n <= 0 ||
+        outputType.getShape().back() != n)
+      return emitOpError("requires identity-layout f32 outputs of the "
+                         "activation's rank, N values a row");
+    if (failed(verifyPackedWeights(
+            *this, cast<ShapedType>(getPackedWeights()[p].getType()), n, getK(),
+            getFormat(), "packed_weights", getRowOffsets()[p])) ||
+        failed(verifyRowPrefix(*this, activationType, outputType)))
+      return failure();
+  }
   return success();
 }
 
