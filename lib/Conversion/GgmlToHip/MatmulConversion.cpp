@@ -260,8 +260,7 @@ static Value getOrCreateEntryConstant(PatternRewriter &rewriter, Operation *op,
   OpBuilder::InsertionGuard guard(rewriter);
   rewriter.setInsertionPointToStart(&entry);
   return hip::ConstantOp::create(rewriter, op->getLoc(),
-                                 cast<RankedTensorType>(value.getType()),
-                                 value)
+                                 cast<RankedTensorType>(value.getType()), value)
       .getResult();
 }
 
@@ -281,9 +280,9 @@ static Value transposeBatches(PatternRewriter &rewriter, Location loc,
   }
   Value init = tensor::EmptyOp::create(rewriter, loc, shape,
                                        type.getElementType(), dynamicSizes);
-  auto transpose = hip::TransposeOp::create(
-      rewriter, loc, context, value, init,
-      rewriter.getI64ArrayAttr(kPermutation));
+  auto transpose =
+      hip::TransposeOp::create(rewriter, loc, context, value, init,
+                               rewriter.getI64ArrayAttr(kPermutation));
   transpose->setAttr("ggml.contiguous", rewriter.getBoolAttr(true));
   return transpose->getResult(0);
 }
@@ -365,13 +364,13 @@ static LogicalResult routedPackedMatmul(ggml::MulMatOp op,
         staticSequences && staticSequenceTokens
             ? OpFoldResult(rewriter.getIndexAttr(*staticSequences *
                                                  *staticSequenceTokens))
-            : OpFoldResult(arith::MulIOp::create(
-                               rewriter, loc,
-                               getValueOrCreateConstantIndexOp(rewriter, loc,
-                                                               sequences),
-                               getValueOrCreateConstantIndexOp(
-                                   rewriter, loc, sequenceTokens))
-                               .getResult());
+            : OpFoldResult(
+                  arith::MulIOp::create(
+                      rewriter, loc,
+                      getValueOrCreateConstantIndexOp(rewriter, loc, sequences),
+                      getValueOrCreateConstantIndexOp(rewriter, loc,
+                                                      sequenceTokens))
+                      .getResult());
     tokenMajor = regroupLeading(rewriter, loc, tokenMajor,
                                 {rewriter.getIndexAttr(1), tokens,
                                  rewriter.getIndexAttr(routes),
@@ -399,8 +398,8 @@ static LogicalResult routedPackedMatmul(ggml::MulMatOp op,
       getConstantIntValue(tokens).value_or(ShapedType::kDynamic);
   SmallVector<Value> tokenSizes;
   if (ShapedType::isDynamic(staticTokens))
-    tokenSizes.push_back(getValueOrCreateConstantIndexOp(rewriter, loc,
-                                                         tokens));
+    tokenSizes.push_back(
+        getValueOrCreateConstantIndexOp(rewriter, loc, tokens));
   Value idsInit =
       tensor::EmptyOp::create(rewriter, loc, {1, 1, staticTokens, routes},
                               rewriter.getI32Type(), tokenSizes);
@@ -416,16 +415,15 @@ static LogicalResult routedPackedMatmul(ggml::MulMatOp op,
   Value init =
       tensor::EmptyOp::create(rewriter, loc, {1, staticTokens, routes, n},
                               rewriter.getF32Type(), tokenSizes);
-  Value routed = KQuantMulMatIdQ8_1Op::create(
-                     rewriter, loc, context, *quantized, table, expertIds,
-                     /*bias=*/Value(), init, /*quantized_output=*/Value(),
-                     rewriter.getI64IntegerAttr(k),
-                     rewriter.getI64IntegerAttr(n),
-                     rewriter.getI64IntegerAttr(matrices),
-                     rewriter.getStringAttr(
-                         kquant::getFormatName(format.format)))
-                     .getResultTensors()
-                     .front();
+  Value routed =
+      KQuantMulMatIdQ8_1Op::create(
+          rewriter, loc, context, *quantized, table, expertIds,
+          /*bias=*/Value(), init, /*quantized_output=*/Value(),
+          rewriter.getI64IntegerAttr(k), rewriter.getI64IntegerAttr(n),
+          rewriter.getI64IntegerAttr(matrices),
+          rewriter.getStringAttr(kquant::getFormatName(format.format)))
+          .getResultTensors()
+          .front();
   // [1, S * T, H, N] -> [S, T, H, N] -> [S, H, T, N].
   if (!oneSequence)
     routed = regroupLeading(rewriter, loc, routed,
