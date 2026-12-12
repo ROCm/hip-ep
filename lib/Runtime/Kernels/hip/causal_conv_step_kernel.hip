@@ -411,8 +411,8 @@ __global__ void causal_conv_prefill_nlc_kernel(
         win[j] = virt(t0 + j);
 
     const int tend = (t0 + TTILE < seq_len) ? t0 + TTILE : seq_len;
-    for (int t = t0; t < tend; ++t) {
-        win[K - 1] = to_f32<T>(in_b[static_cast<int64_t>(t) * channels + c]);
+    auto step = [&](int t, float x) {
+        win[K - 1] = x;
         float y = 0.0f;
         #pragma unroll
         for (int j = 0; j < K; ++j)
@@ -427,7 +427,22 @@ __global__ void causal_conv_prefill_nlc_kernel(
         #pragma unroll
         for (int j = 0; j < K - 1; ++j)
             win[j] = win[j + 1];
+    };
+    // kAhead timesteps' inputs are loaded before the first of them is used: one
+    // load per step left each step waiting out a full memory latency.
+    constexpr int kAhead = 8;
+    int t = t0;
+    for (; t + kAhead <= tend; t += kAhead) {
+        float x[kAhead];
+        #pragma unroll
+        for (int u = 0; u < kAhead; ++u)
+            x[u] = to_f32<T>(in_b[static_cast<int64_t>(t + u) * channels + c]);
+        #pragma unroll
+        for (int u = 0; u < kAhead; ++u)
+            step(t + u, x[u]);
     }
+    for (; t < tend; ++t)
+        step(t, to_f32<T>(in_b[static_cast<int64_t>(t) * channels + c]));
 
     // present_state[j] = virtual[L + j], written by the tile holding the tail.
     if (STATE_LEN > 0 && tend == seq_len) {

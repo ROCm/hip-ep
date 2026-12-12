@@ -1923,7 +1923,8 @@ int wrap_pow(RuntimeState *state, void *input, void *output,
 
 int wrap_swish(RuntimeState *state, void *input, void *output,
                int64_t num_elements, int64_t data_type, double alpha,
-               double input_scale) {
+               double input_scale, int64_t decode_fused_k) {
+  (void)decode_fused_k;
   if (!state) {
     fprintf(stderr, "Invalid state in wrap_swish\n");
     return -1;
@@ -2121,7 +2122,16 @@ int wrap_hyper_connection_pre_mix(
     RuntimeState *state, void *streams, void *pre_mix, void *output,
     int64_t stream_num_elements, int64_t branches, int64_t hidden,
     int64_t feature_gate, int64_t gate_sigmoid, int64_t element_size_bytes,
-    float reduction_scale, void *a_quant, void *a_scale) {
+    float reduction_scale, void *a_quant, void *a_scale, void *gate_x,
+    void *gate_b, void *gate_scales, int64_t gate_k, int64_t gate_block_size,
+    double gate_swish_alpha, double gate_swish_input_scale) {
+  (void)gate_x;
+  (void)gate_b;
+  (void)gate_scales;
+  (void)gate_k;
+  (void)gate_block_size;
+  (void)gate_swish_alpha;
+  (void)gate_swish_input_scale;
   (void)gate_sigmoid;
   (void)streams;
   (void)pre_mix;
@@ -2247,9 +2257,11 @@ int wrap_matmul_nbits(RuntimeState *state, int op_state_slot, const void *A,
                       const void *bias, void *output, int64_t M, int64_t N,
                       int64_t K, int64_t batch_count, int64_t bits,
                       int64_t block_size, int64_t elem_size,
-                      int64_t zp_elem_size, int64_t scale_elem_size) {
+                      int64_t zp_elem_size, int64_t scale_elem_size,
+                      int64_t decode_fused) {
   (void)op_state_slot;
   (void)scale_elem_size;
+  (void)decode_fused;
   if (!state) {
     fprintf(stderr, "Invalid state in wrap_matmul_nbits\n");
     return -1;

@@ -2792,6 +2792,58 @@ HIP_KERNEL_API int hip_hyper_connection_pre_mix_quant(
     void* a_quant,
     void* a_scale);
 
+/*
+ * One-row fp16 pre-mix (feature gate, gate_sigmoid = 1) whose gate is
+ * computed in the same kernel: gate = W4A8 GEMV of swish(x) with the
+ * symmetric 4-bit weight B [branches * hidden, K / 2] and fp16 scales
+ * [branches * hidden, K / 32], bit-identical to hip_swish (alpha,
+ * input_scale), hip_matmul_nbits_dp4a (M = 1, block 32) and
+ * hip_hyper_connection_pre_mix[_quant] run in turn. a_quant / a_scale are
+ * both null or both set (the output quantized as in _quant). Requires
+ * hip_hyper_connection_gate_pre_mix_supported(branches, hidden, K).
+ */
+HIP_KERNEL_API int hip_hyper_connection_gate_pre_mix_supported(int64_t branches,
+                                                               int64_t hidden,
+                                                               int64_t K);
+HIP_KERNEL_API int hip_hyper_connection_gate_pre_mix(
+    void* stream,
+    const void* x,
+    const void* B,
+    const void* scales,
+    const void* streams,
+    void* output,
+    int64_t branches,
+    int64_t hidden,
+    int64_t K,
+    double swish_alpha,
+    double swish_input_scale,
+    float reduction_scale,
+    void* a_quant,
+    void* a_scale);
+
+/*
+ * hip_hyper_connection_gate_pre_mix for 2..8 rows (a speculative verify call):
+ * x [rows, K], streams [rows, branches, hidden], output [rows, hidden],
+ * bit-identical to hip_swish, hip_matmul_nbits_dp4a at `rows` rows (its
+ * column-per-thread kernel, hip_matmul_nbits_dp4a_uses_smallk) and
+ * hip_hyper_connection_pre_mix. No quantized copy: the pre-mix makes one only
+ * for a single row. Same shape requirements as the one-row form.
+ */
+HIP_KERNEL_API int hip_hyper_connection_gate_pre_mix_rows(
+    void* stream,
+    const void* x,
+    const void* B,
+    const void* scales,
+    const void* streams,
+    void* output,
+    int64_t rows,
+    int64_t branches,
+    int64_t hidden,
+    int64_t K,
+    double swish_alpha,
+    double swish_input_scale,
+    float reduction_scale);
+
 HIP_KERNEL_API int hip_hyper_connection_post_mix_norm_quant(
     void* stream,
     const void* streams,
@@ -2809,6 +2861,33 @@ HIP_KERNEL_API int hip_hyper_connection_post_mix_norm_quant(
     float epsilon,
     void* a_quant,
     void* a_scale);
+
+/* hip_hyper_connection_post_mix_norm_quant that also reads prefetch_w_bytes
+ * at prefetch_w and prefetch_s_bytes at prefetch_s (16-byte aligned, rounded
+ * down to 16 bytes) in extra blocks, so the next GEMV finds the head of its
+ * weights and scales cached. Outputs are the same; only the decode (wide)
+ * kernel prefetches. */
+HIP_KERNEL_API int hip_hyper_connection_post_mix_norm_quant_prefetch(
+    void* stream,
+    const void* streams,
+    const void* block_output,
+    const void* gate,
+    const void* stream_mix,
+    const void* scale,
+    void* residual,
+    void* normed,
+    int64_t rows,
+    int64_t branches,
+    int64_t hidden,
+    int feature_gate,
+    int gate_activation,
+    float epsilon,
+    void* a_quant,
+    void* a_scale,
+    const void* prefetch_w,
+    int64_t prefetch_w_bytes,
+    const void* prefetch_s,
+    int64_t prefetch_s_bytes);
 
 /* =========================================================================
  * Skip RMS Normalization (com.microsoft SkipSimplifiedLayerNormalization)
@@ -3204,6 +3283,10 @@ HIP_KERNEL_API int hip_matmul_nbits_dp4a(
     int64_t M, int64_t N, int64_t K, int64_t block_size,
     void* a_qb_scratch, void* a_scale_scratch);
 
+/* 1 when hip_matmul_nbits_dp4a runs M rows of depth K on its column-per-thread
+ * kernel (2..8 rows, small K; HIPDNN_EP_MATMUL_DP4A_SMALLK* settings), else 0. */
+HIP_KERNEL_API int hip_matmul_nbits_dp4a_uses_smallk(int64_t M, int64_t K);
+
 /**
  * Per-group int8 quantization of fp16 activations into the deinterleaved
  * layout hip_matmul_nbits_dp4a and hip_matmul_nbits_dp4a_group consume.
@@ -3261,6 +3344,18 @@ HIP_KERNEL_API int hip_matmul_nbits_dp4a_group_rows(
     const void* const* scales, const void* const* zp_u8, void* const* out,
     const int64_t* N, int64_t K, int64_t block_size,
     void* a_qb_scratch, void* a_scale_scratch);
+
+/**
+ * The SiLU group (B[0] gate, B[1] up, both N columns) at 2..8 rows:
+ * out = silu(gate) * up, fp16 [M, N], in one quantization and one launch.
+ * Bit for bit what the gate and up hip_matmul_nbits_dp4a calls followed by
+ * hip_matmul_nbits_silu_mul give in lookup mode. Shapes, scratch and the
+ * return value as for hip_matmul_nbits_dp4a_group_rows.
+ */
+HIP_KERNEL_API int hip_matmul_nbits_dp4a_group_rows_silu(
+    void* stream, const void* A, int64_t M, const void* const* B,
+    const void* const* scales, const void* const* zp_u8, void* out, int64_t N,
+    int64_t K, int64_t block_size, void* a_qb_scratch, void* a_scale_scratch);
 
 /* 1 when hip_matmul_nbits_dp4a_group_rows takes this shape, else 0: 2..8
  * rows, K a multiple of 32 and of a power-of-two block_size >= 32, and K past

@@ -197,7 +197,8 @@ struct HyperConnectionPreMixToHip : public mlir::RewritePattern {
     mlir::Value init =
         createEmptyTensor(rewriter, loc, resultType, op->getOperand(0));
     auto hipOp = mlir::hip::HyperConnectionPreMixOp::create(
-        rewriter, loc, *ctxOrFailure, op->getOperand(0), gate, init,
+        rewriter, loc, *ctxOrFailure, op->getOperand(0), gate,
+        /*gate_inputs=*/mlir::ValueRange{}, init,
         /*quant_outputs=*/mlir::ValueRange{},
         rewriter.getI64IntegerAttr(params.branches),
         rewriter.getI64IntegerAttr(params.hidden),
@@ -205,7 +206,10 @@ struct HyperConnectionPreMixToHip : public mlir::RewritePattern {
         layoutAttr(rewriter, gateLayout),
         rewriter.getF32FloatAttr(reductionScale),
         rewriter.getI64IntegerAttr(gateSigmoid),
-        /*quant_block_size=*/rewriter.getI64IntegerAttr(0));
+        /*quant_block_size=*/rewriter.getI64IntegerAttr(0),
+        /*gate_block_size=*/rewriter.getI64IntegerAttr(0),
+        /*gate_swish_alpha=*/rewriter.getF64FloatAttr(1.0),
+        /*gate_swish_input_scale=*/rewriter.getF64FloatAttr(1.0));
     rewriter.replaceOp(op, hipOp->getResult(0));
     if (sigmoidOp)
       rewriter.eraseOp(sigmoidOp);

@@ -364,6 +364,103 @@ struct MatMulNBitsGroup final
   }
 };
 
+/// Rebuilds `pre` with `gateInputs` and `quant` (quant_block_size
+/// `quantBlock`); every other operand and attribute is kept.
+mlir::hip::HyperConnectionPreMixOp
+rebuildPreMix(mlir::PatternRewriter &rewriter,
+              mlir::hip::HyperConnectionPreMixOp pre,
+              mlir::TypeRange resultTypes, mlir::ValueRange gateInputs,
+              mlir::ValueRange quant, mlir::IntegerAttr quantBlock) {
+  return mlir::hip::HyperConnectionPreMixOp::create(
+      rewriter, pre.getLoc(), resultTypes, pre.getCtx(), pre.getStreams(),
+      pre.getPreMix(), gateInputs, pre.getOutput(), quant,
+      pre.getBranchesAttr(), pre.getHiddenAttr(), pre.getFlattenedAttr(),
+      pre.getGateLayoutAttr(), pre.getReductionScaleAttr(),
+      pre.getGateSigmoidAttr(), quantBlock, pre.getGateBlockSizeAttr(),
+      pre.getGateSwishAlphaAttr(), pre.getGateSwishInputScaleAttr());
+}
+
+/// A pre-mix whose gate is matmul_nbits(swish(x)) takes x, the weight and the
+/// scales as gate_inputs, and the swish and matmul_nbits are marked
+/// decode_fused: a one-row call computes all three in the pre-mix kernel and
+/// the runtime skips the other two (more rows still run each op).
+///
+///   Before:
+///     %s = hip.swish(%ctx) ins(%x) outs(%es) {input_scale = 0.25}
+///     %g = hip.matmul_nbits(%ctx) ins(%s, %B, %S) outs(%eg)
+///     %y = hip.hyper_connection_pre_mix(%ctx) ins(%streams, %g) outs(%ey)
+///          {gate_sigmoid = 1, gate_layout = "feature"}
+///   After:
+///     %s = hip.swish(...) {decode_fused_k = K, input_scale = 0.25}
+///     %g = hip.matmul_nbits(...) {decode_fused = 1}
+///     %y = hip.hyper_connection_pre_mix(%ctx) ins(%streams, %g)
+///          gate_ins(%x, %B, %S) outs(%ey) {gate_block_size = 32,
+///          gate_swish_input_scale = 0.25, ...}
+///
+/// The kernel replays the decode path's swish, per-32 quantization and dp4a
+/// GEMV bit for bit, so it takes only what that path does with a symmetric
+/// 4-bit weight of block 32, K a multiple of 32 up to 512, f16 data, and
+/// the 4 branches with hidden a multiple of 32 its tile assumes.
+struct HyperConnectionPreMixFusesDecodeGate final
+    : public mlir::OpRewritePattern<mlir::hip::HyperConnectionPreMixOp> {
+  using mlir::OpRewritePattern<
+      mlir::hip::HyperConnectionPreMixOp>::OpRewritePattern;
+
+  static constexpr int64_t kBlock = 32;
+  static constexpr int64_t kMaxK = 512;
+  static constexpr int64_t kBranches = 4;
+
+  static bool isF16(mlir::Value v) {
+    auto type = mlir::dyn_cast<mlir::RankedTensorType>(v.getType());
+    return type && type.getElementType().isF16();
+  }
+
+  /// `v`'s data is read only by `user`; tensor.dim users read just its shape.
+  static bool onlyReader(mlir::Value v, mlir::Operation *user) {
+    return llvm::all_of(v.getUsers(), [&](mlir::Operation *u) {
+      return u == user || mlir::isa<mlir::tensor::DimOp>(u);
+    });
+  }
+
+  mlir::LogicalResult
+  matchAndRewrite(mlir::hip::HyperConnectionPreMixOp pre,
+                  mlir::PatternRewriter &rewriter) const override {
+    if (!pre.getGateInputs().empty() || pre.getGateSigmoid() != 1 ||
+        pre.getGateLayout() != "feature" || pre.getBranches() != kBranches ||
+        pre.getHidden() % kBlock != 0 || !isF16(pre.getStreams()))
+      return rewriter.notifyMatchFailure(pre, "not a fusable pre-mix");
+    auto mm = pre.getPreMix().getDefiningOp<mlir::hip::MatMulNBitsOp>();
+    if (!mm || !onlyReader(mm->getResult(0), pre) || mm.getBits() != 4 ||
+        mm.getBlockSize() != kBlock || mm.getZeroPoints() || mm.getGIdx() ||
+        mm.getBias() || mm.getScaleElemSize() != 2 || mm.getK() % kBlock != 0 ||
+        mm.getK() > kMaxK || mm.getN() != kBranches * pre.getHidden())
+      return rewriter.notifyMatchFailure(pre, "gate is not a fusable GEMV");
+    auto sw = mm.getA().getDefiningOp<mlir::hip::SwishOp>();
+    if (!sw || !onlyReader(sw->getResult(0), mm) || !isF16(sw.getInput()))
+      return rewriter.notifyMatchFailure(pre, "GEMV input is not a swish");
+    auto xType = mlir::cast<mlir::RankedTensorType>(sw.getInput().getType());
+    if (xType.getRank() < 1 || xType.getShape().back() != mm.getK())
+      return rewriter.notifyMatchFailure(pre, "unexpected swish input shape");
+
+    rewriter.modifyOpInPlace(sw, [&] {
+      sw.setDecodeFusedKAttr(rewriter.getI64IntegerAttr(mm.getK()));
+    });
+    rewriter.modifyOpInPlace(
+        mm, [&] { mm.setDecodeFusedAttr(rewriter.getI64IntegerAttr(1)); });
+    rewriter.setInsertionPoint(pre);
+    llvm::SmallVector<mlir::Value, 3> gate{sw.getInput(), mm.getB(),
+                                           mm.getScales()};
+    mlir::hip::HyperConnectionPreMixOp fused =
+        rebuildPreMix(rewriter, pre, pre->getResultTypes(), gate,
+                      pre.getQuantOutputs(), pre.getQuantBlockSizeAttr());
+    fused.setGateBlockSizeAttr(rewriter.getI64IntegerAttr(kBlock));
+    fused.setGateSwishAlphaAttr(sw.getAlphaAttr());
+    fused.setGateSwishInputScaleAttr(sw.getInputScaleAttr());
+    rewriter.replaceOp(pre, fused->getResults());
+    return mlir::success();
+  }
+};
+
 /// A group whose activation is the output of a producer that can also write
 /// it quantized (hip.skip_rms_norm's output, hip.hyper_connection_pre_mix's
 /// output, flattened hip.hyper_connection_post_mix_norm's normed) reads that
@@ -433,11 +530,8 @@ struct MatMulNBitsGroupReadsNormQuant final
           norm.getSkip(), norm.getGamma(), norm.getBias(), norm.getOutputs(),
           quant, norm.getEpsilonAttr(), block);
     if (auto pre = mlir::dyn_cast<mlir::hip::HyperConnectionPreMixOp>(producer))
-      return mlir::hip::HyperConnectionPreMixOp::create(
-          rewriter, loc, resultTypes, pre.getCtx(), pre.getStreams(),
-          pre.getPreMix(), pre.getOutput(), quant, pre.getBranchesAttr(),
-          pre.getHiddenAttr(), pre.getFlattenedAttr(), pre.getGateLayoutAttr(),
-          pre.getReductionScaleAttr(), pre.getGateSigmoidAttr(), block);
+      return rebuildPreMix(rewriter, pre, resultTypes, pre.getGateInputs(),
+                           quant, block);
     auto post = mlir::cast<mlir::hip::HyperConnectionPostMixNormOp>(producer);
     return mlir::hip::HyperConnectionPostMixNormOp::create(
         rewriter, loc, resultTypes, post.getCtx(), post.getStreams(),
@@ -755,10 +849,10 @@ struct MatMulNBitsGroupSplitSlicedOutputs final
 
 void populateMatMulNBitsGroupPattern(mlir::RewritePatternSet &patterns,
                                      mlir::PatternBenefit benefit) {
-  patterns
-      .add<MatMulNBitsGroup, MatMulNBitsGroupReadsNormQuant,
-           MatMulNBitsSplitSlicedOutput, MatMulNBitsGroupSplitSlicedOutputs>(
-          patterns.getContext(), benefit);
+  patterns.add<MatMulNBitsGroup, MatMulNBitsGroupReadsNormQuant,
+               MatMulNBitsSplitSlicedOutput, MatMulNBitsGroupSplitSlicedOutputs,
+               HyperConnectionPreMixFusesDecodeGate>(patterns.getContext(),
+                                                     benefit);
 }
 
 } // namespace fusion_transform

@@ -104,6 +104,12 @@ the kernels that hand it an int8 copy of its activation row.
   cases), against the CPU reference. In lookup mode each segment must also
   equal `hip_matmul_nbits_dp4a` on that segment alone, byte for byte. Row
   counts and shapes it leaves to the other paths must be refused.
+- `hip_matmul_nbits_dp4a_group_rows_silu` (SiLU gate/up pairs at 2..8 rows):
+  four widths, three of them ending mid-tile, over every row tile and block
+  size, at group sizes 32 and 128 with and without zero points (56 cases),
+  against the CPU reference. In lookup mode the output must equal, byte for
+  byte, the gate and up `hip_matmul_nbits_dp4a` calls followed by
+  `hip_matmul_nbits_silu_mul`. 9 rows must be refused.
 - `hip_hyper_connection_post_mix_norm` at 1, 7 and 16 rows (1024-thread
   kernel) against 17 rows (256-thread kernel, 68 pairs): residual identical,
   normed within 1 fp16 ulp or 8 fp32 ulps.

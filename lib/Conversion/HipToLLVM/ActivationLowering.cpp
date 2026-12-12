@@ -382,16 +382,18 @@ struct SwishOpLowering : public ConvertOpToLLVMPattern<SwishOp> {
         rewriter, loc, f64Type,
         rewriter.getF64FloatAttr(op.getInputScale().convertToDouble()));
 
-    SmallVector<Type, 7> paramTypes = {ptrType, ptrType, ptrType, i64Type,
-                                       i64Type, f64Type, f64Type};
+    SmallVector<Type, 8> paramTypes = {ptrType, ptrType, ptrType, i64Type,
+                                       i64Type, f64Type, f64Type, i64Type};
     FailureOr<LLVM::LLVMFuncOp> funcOp = LLVM::lookupOrCreateFn(
         rewriter, module, kWrapSwish, paramTypes, i32Type);
     if (failed(funcOp))
       return failure();
 
-    SmallVector<Value, 7> args = {statePtr,       inputPtr,    outputPtr,
-                                  numElements,    dataTypeVal, alphaConst,
-                                  inputScaleConst};
+    SmallVector<Value, 8> args = {
+        statePtr,        inputPtr,
+        outputPtr,       numElements,
+        dataTypeVal,     alphaConst,
+        inputScaleConst, createI64Const(op.getDecodeFusedK())};
     LLVM::CallOp::create(rewriter, loc, *funcOp, args);
     rewriter.eraseOp(op);
     return success();

@@ -16,6 +16,7 @@
 #include <hip/hip_runtime.h>
 #include <hipblaslt/hipblaslt-ext.hpp>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <mutex>
@@ -575,6 +576,16 @@ int run_matmul_nbits(RuntimeState *state, int op_state_slot, const void *A,
                      int64_t bits, int64_t block_size, int64_t elem_size,
                      int64_t zp_elem_size, int64_t scale_elem_size);
 
+// Offers the short kernel run just before this GEMV the head of its weights
+// to read ahead (hipdnn_ep_prefetch_note).
+void note_prefetch(RuntimeState *state, const void *B, const void *scales,
+                   int64_t N, int64_t K, int64_t bits, int64_t block_size,
+                   int64_t scale_elem_size) {
+  const int64_t k_blocks = (K + block_size - 1) / block_size;
+  hipdnn_ep_prefetch_note(state, B, N * k_blocks * block_size * bits / 8,
+                          scales, N * k_blocks * scale_elem_size);
+}
+
 } // namespace
 
 int wrap_matmul_nbits(RuntimeState *state, int op_state_slot, const void *A,
@@ -583,7 +594,10 @@ int wrap_matmul_nbits(RuntimeState *state, int op_state_slot, const void *A,
                       const void *bias, void *output, int64_t M, int64_t N,
                       int64_t K, int64_t batch_count, int64_t bits,
                       int64_t block_size, int64_t elem_size,
-                      int64_t zp_elem_size, int64_t scale_elem_size) {
+                      int64_t zp_elem_size, int64_t scale_elem_size,
+                      int64_t decode_fused) {
+  if (decode_fused && batch_count == 1 && hipdnn_ep_hc_gate_fused(K, M))
+    return 0;
   OP_PROFILE(
       "matmul_nbits",
       [&] {
@@ -593,6 +607,7 @@ int wrap_matmul_nbits(RuntimeState *state, int op_state_slot, const void *A,
         return std::string(b);
       },
       state);
+  note_prefetch(state, B, scales, N, K, bits, block_size, scale_elem_size);
   return run_matmul_nbits(state, op_state_slot, A, B, scales, zero_points,
                           g_idx, bias, output, M, N, K, batch_count, bits,
                           block_size, elem_size, zp_elem_size, scale_elem_size);
@@ -873,10 +888,10 @@ cleanup:
 // activation, either all symmetric or all with packed uint8 zero points. A
 // single decode row takes the grouped dp4a kernel, which quantizes the row
 // once and runs every segment in one launch. The 2..8 rows of a speculative
-// verify call do the same for a concat group (hip_matmul_nbits_dp4a_group_rows,
-// up to hipdnn_ep_matmul_group_max_m rows). Anything else runs each segment
-// through the ordinary MatMulNBits path, so prefill keeps the kernels it had
-// before the grouping.
+// verify call do the same (hip_matmul_nbits_dp4a_group_rows and its SiLU
+// variant, up to hipdnn_ep_matmul_group_max_m rows). Anything else runs each
+// segment through the ordinary MatMulNBits path, so prefill keeps the kernels
+// it had before the grouping.
 int wrap_matmul_nbits_group(
     RuntimeState *state, int op_state_slot, const void *A, int64_t nseg,
     const void *B0, const void *B1, const void *B2, const void *B3,
@@ -931,6 +946,7 @@ int wrap_matmul_nbits_group(
     fprintf(stderr, "error: wrap_matmul_nbits_group: null stream\n");
     return -1;
   }
+  note_prefetch(state, B0, scales0, N0, K, bits, block_size, scale_elem_size);
 
   // The grouped kernel reads one activation scale per 32-wide K step, so
   // block_size must be a power of two no smaller than 32.
@@ -944,7 +960,7 @@ int wrap_matmul_nbits_group(
   // The rows of a verify call. The producer's int8 copy (a_quant) holds one
   // row only, so the rows are quantized here.
   const bool rows_kernel =
-      dp4a_shape && !silu && M >= 2 && M <= hipdnn_ep_matmul_group_max_m() &&
+      dp4a_shape && M >= 2 && M <= hipdnn_ep_matmul_group_max_m() &&
       M <= hipdnn_ep_matmul_dp4a_max_m() &&
       hip_matmul_nbits_dp4a_group_rows_supported(M, K, block_size);
   if ((grouped_kernel || rows_kernel) && has_zp) {
@@ -1002,10 +1018,13 @@ int wrap_matmul_nbits_group(
       char *base =
           static_cast<char *>(hipdnn_ep_state_get_matmul_dp4a_scratch(state));
       if (base) {
-        int rc = hip_matmul_nbits_dp4a_group_rows(
-            stream, A, M, static_cast<int>(nseg), Bs, Ss,
-            has_zp ? zp_u8 : nullptr, Os, Ns, K, block_size, base,
-            base + scale_off);
+        const void *const *zps = has_zp ? zp_u8 : nullptr;
+        int rc = silu ? hip_matmul_nbits_dp4a_group_rows_silu(
+                            stream, A, M, Bs, Ss, zps, out0, N0, K, block_size,
+                            base, base + scale_off)
+                      : hip_matmul_nbits_dp4a_group_rows(
+                            stream, A, M, static_cast<int>(nseg), Bs, Ss, zps,
+                            Os, Ns, K, block_size, base, base + scale_off);
         if (rc == 0)
           return 0;
         RUNTIME_DEBUG_LOG("[REAL] matmul_nbits_group dp4a rows rc=%d, running "
@@ -1016,7 +1035,45 @@ int wrap_matmul_nbits_group(
   }
 
   if (!silu) {
+    // A group split from one projection's column slices can hold a member a
+    // few columns wide, e.g. the 4-column branch gate next to the mix weights
+    // of a hyper-connection. On its own it re-reads all of A for those columns,
+    // so a prefill runs it together with the member whose weight rows it
+    // continues, into scratch, and copies the two column ranges out.
+    constexpr int64_t kGroupMergeMinRows = 16;
+    constexpr int64_t kGroupMergeMaxNarrowN = 16;
+    const int64_t k_blocks = (K + block_size - 1) / block_size;
+    const int64_t b_row = k_blocks * block_size * bits / 8;
+    const int64_t s_row = k_blocks * scale_elem_size;
+    auto continues = [&](int64_t s) {
+      return static_cast<const char *>(Bs[s + 1]) ==
+                 static_cast<const char *>(Bs[s]) + Ns[s] * b_row &&
+             static_cast<const char *>(Ss[s + 1]) ==
+                 static_cast<const char *>(Ss[s]) + Ns[s] * s_row;
+    };
     for (int64_t s = 0; s < nseg; ++s) {
+      if (M >= kGroupMergeMinRows && batch_count == 1 && !has_zp &&
+          s + 1 < nseg && std::min(Ns[s], Ns[s + 1]) < kGroupMergeMaxNarrowN &&
+          continues(s)) {
+        const int64_t n = Ns[s] + Ns[s + 1];
+        void *both = nullptr;
+        if (hipdnn_ep_state_ensure_matmul_group_scratch(
+                state, static_cast<size_t>(M * n * elem_size)) == 0)
+          both = hipdnn_ep_state_get_matmul_group_scratch(state);
+        if (both &&
+            run_matmul_nbits(state, op_state_slot, A, Bs[s], Ss[s], nullptr,
+                             nullptr, nullptr, both, M, n, K, batch_count, bits,
+                             block_size, elem_size, /*zp_elem_size=*/1,
+                             scale_elem_size) == 0 &&
+            wrap_strided_copy(state, Os[s], both, elem_size, M, n, Ns[s],
+                              Ns[s]) == 0 &&
+            wrap_strided_copy(state, Os[s + 1],
+                              static_cast<char *>(both) + Ns[s] * elem_size,
+                              elem_size, M, n, Ns[s + 1], Ns[s + 1]) == 0) {
+          ++s;
+          continue;
+        }
+      }
       int rc = run_matmul_nbits(state, op_state_slot, A, Bs[s], Ss[s], Zs[s],
                                 nullptr, nullptr, Os[s], M, Ns[s], K,
                                 batch_count, bits, block_size, elem_size,

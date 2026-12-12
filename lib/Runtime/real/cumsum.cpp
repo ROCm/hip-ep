@@ -77,8 +77,13 @@ int wrap_cumsum(RuntimeState *state, void *x, void *axis, void *y,
   // int64. The MLIR pipeline doesn't fold this constant for us, so we
   // synchronously D2H-read it. This adds one stall per CumSum call --
   // acceptable because the op typically occurs once or twice per graph.
+  // A rank-1 input admits only axis 0 or -1, both 0 after normalization, so
+  // the read (and its stream stall) is skipped.
   int64_t axis_value = 0;
-  if (axis_dtype == HIPDNN_EP_DATATYPE_INT32) {
+  if (data_rank == 1 && (axis_dtype == HIPDNN_EP_DATATYPE_INT32 ||
+                         axis_dtype == HIPDNN_EP_DATATYPE_INT64)) {
+    axis_value = 0;
+  } else if (axis_dtype == HIPDNN_EP_DATATYPE_INT32) {
     int32_t a32 = 0;
     hipError_t err = hipMemcpyAsync(&a32, axis, sizeof(int32_t),
                                     hipMemcpyDeviceToHost, hip_stream);

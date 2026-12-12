@@ -45,11 +45,39 @@ int hipdnn_ep_disk_constant_gather_rows(RuntimeState *state,
                                         int64_t row_bytes, void *dst);
 
 // Host value of a qsa SparseAttentionIndexer's device int32
-// past_sequence_length. The first read of `ptr` in a Compute copies it to the
-// host and synchronizes `stream`; later reads, including the paired
-// DynamicSparseAttention's, hit sai_past_len_cached_*.
+// past_sequence_length. The first read of `ptr` in a Compute waits on the copy
+// begin_compute issued when `ptr` is the previous Compute's pointer, and
+// otherwise copies it to the host and synchronizes `stream`; later reads,
+// including the paired DynamicSparseAttention's, hit sai_past_len_cached_*.
 bool hipdnn_ep_read_past_sequence_length(RuntimeState *state, void *stream,
                                          const void *ptr, int64_t *out);
+
+// Copies the 4-byte device input at `ptr` to pinned memory on the session
+// stream while it is still empty (called for each such input at the start of
+// a Compute); hipdnn_ep_read_past_sequence_length then waits on that copy
+// instead of draining the layers queued before its read.
+void hipdnn_ep_prefetch_scalar_input(RuntimeState *state, const void *ptr);
+
+// The head of a GEMV's weights and scales for a short kernel to read ahead.
+// Decode runs the same ops in the same order every step, so the GEMV that
+// followed a short kernel last Compute follows it again. The pointers are
+// model constants, valid for the session, so a stale hint costs one useless
+// read and never a wrong result.
+struct PrefetchHint {
+  const void *w;
+  int64_t w_bytes;
+  const void *s;
+  int64_t s_bytes;
+};
+
+// Called by a short kernel's wrapper on every call: returns the hint recorded
+// for its position (empty when there is none or HIPDNN_EP_PREFETCH_KB=0).
+PrefetchHint hipdnn_ep_prefetch_take(RuntimeState *state);
+
+// Called by a GEMV's wrapper: records its weights (w_total / s_total bytes in
+// all) for the short kernel taken just before it, capped at the budget.
+void hipdnn_ep_prefetch_note(RuntimeState *state, const void *w,
+                             int64_t w_total, const void *s, int64_t s_total);
 
 // Internal runtime state structure
 // This struct is opaque to generated code (passed as void*)
@@ -310,6 +338,32 @@ struct RuntimeState {
   bool sai_past_len_cached_valid;
   int32_t sai_past_len_cached_val;
   const void *sai_past_len_cached_ptr;
+  // The past_sequence_length pointer of the previous Compute. Graph inputs are
+  // final when Compute starts, so begin_compute copies that pointer's value
+  // to pinned sai_past_len_host while the stream is still empty; the first
+  // read waits on sai_past_len_event instead of draining the layers queued
+  // before it. A read of any other pointer takes the synchronous path.
+  const void *sai_past_len_prefetch_ptr;
+  int32_t *sai_past_len_host;
+  hipEvent_t sai_past_len_event;
+  bool sai_past_len_prefetched;
+  // 4-byte graph inputs read ahead by prepare_input on this Compute's
+  // pointers (hipdnn_ep_prefetch_scalar_input), for frontends that hand over
+  // a new device buffer every call so the pointer above never matches.
+  // scalar_input_host is pinned, kScalarInputSlots int32s.
+  static constexpr int kScalarInputSlots = 4;
+  const void *scalar_input_ptr[kScalarInputSlots];
+  hipEvent_t scalar_input_event[kScalarInputSlots];
+  int32_t *scalar_input_host;
+  int scalar_input_count; // slots filled in this Compute
+
+  // Weight prefetch hints (hipdnn_ep_prefetch_take / _note): entry i is the
+  // GEMV that followed the i-th short kernel of the previous Compute.
+  // malloc'd, grown on demand, freed in cleanup.
+  struct PrefetchHint *prefetch_hints;
+  uint32_t prefetch_hint_cap;
+  uint32_t prefetch_seq;    // short kernels so far in this Compute
+  int32_t prefetch_pending; // seq of the last one no GEMV has claimed, or -1
 
   // ONNX Loop driver state. Lazily allocated by hipdnn_ep_run_counted_loop /
   // hipdnn_ep_run_loop on first call; freed in hipdnn_ep_state_cleanup.
