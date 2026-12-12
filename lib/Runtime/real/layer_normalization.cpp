@@ -53,20 +53,22 @@ int wrap_layer_normalization(RuntimeState *state, void *input, void *scale,
   (void)axis;
 
   if (!state || !input || !scale || !output) {
-    RUNTIME_DEBUG_LOG("[REAL] wrap_layer_normalization: null required arg\n");
+    fprintf(stderr,
+            "error: [REAL] wrap_layer_normalization: null required arg\n");
     return -1;
   }
   if (scale_num_elements <= 0) {
     fprintf(stderr,
-            "[REAL] wrap_layer_normalization: scale_num_elements=%lld\n",
+            "error: [REAL] wrap_layer_normalization: scale_num_elements=%lld\n",
             (long long)scale_num_elements);
     return -1;
   }
   if (input_num_elements % scale_num_elements != 0) {
-    fprintf(stderr,
-            "[REAL] wrap_layer_normalization: input_num(%lld) not divisible "
-            "by scale_num(%lld)\n",
-            (long long)input_num_elements, (long long)scale_num_elements);
+    fprintf(
+        stderr,
+        "error: [REAL] wrap_layer_normalization: input_num(%lld) not divisible "
+        "by scale_num(%lld)\n",
+        (long long)input_num_elements, (long long)scale_num_elements);
     return -1;
   }
 
@@ -76,10 +78,11 @@ int wrap_layer_normalization(RuntimeState *state, void *input, void *scale,
   } else if (element_size_bytes == 4) {
     hip_dtype = HIP_DTYPE_FLOAT32;
   } else {
-    fprintf(stderr,
-            "[REAL] wrap_layer_normalization: unsupported element_size=%lld "
-            "(supported: 2=fp16, 4=fp32)\n",
-            (long long)element_size_bytes);
+    fprintf(
+        stderr,
+        "error: [REAL] wrap_layer_normalization: unsupported element_size=%lld "
+        "(supported: 2=fp16, 4=fp32)\n",
+        (long long)element_size_bytes);
     return -1;
   }
 
@@ -91,10 +94,11 @@ int wrap_layer_normalization(RuntimeState *state, void *input, void *scale,
   } else if (stash_type == kOnnxStashFloat16) {
     mean_dtype = HIP_DTYPE_FLOAT16;
   } else {
-    fprintf(stderr,
-            "[REAL] wrap_layer_normalization: unsupported stash_type=%lld "
-            "(supported: 1=fp32, 10=fp16)\n",
-            (long long)stash_type);
+    fprintf(
+        stderr,
+        "error: [REAL] wrap_layer_normalization: unsupported stash_type=%lld "
+        "(supported: 1=fp32, 10=fp16)\n",
+        (long long)stash_type);
     return -1;
   }
 
@@ -138,10 +142,8 @@ int wrap_skip_layer_norm(RuntimeState *state, void *input, void *skip,
       },
       state);
 
-  // The generated graph drops this return value, so a nonzero status also
-  // goes to the device error flag, which inference_compute reads after the
-  // stream sync. Otherwise a rejected call leaves the output unwritten and
-  // the inference reports success.
+  // A nonzero status also goes to the device error flag for compatibility
+  // with older artifacts.
   auto finish = [&](int status) {
     if (status != 0)
       hipdnn_ep_state_set_error_flag(state, status);

@@ -32,22 +32,22 @@ int wrap_qsigmoid(RuntimeState *state, const void *input, void *output,
       state);
 
   if (!state || !input || !output) {
-    fprintf(stderr, "[REAL] wrap_qsigmoid: null argument\n");
+    fprintf(stderr, "error: [REAL] wrap_qsigmoid: null argument\n");
     return -1;
   }
   if (num_elements <= 0)
     return 0;
   if (data_type != HIPDNN_EP_DATATYPE_UINT16) {
-    fprintf(stderr, "[REAL] wrap_qsigmoid: expected UINT16, got %s\n",
+    fprintf(stderr, "error: [REAL] wrap_qsigmoid: expected UINT16, got %s\n",
             hipdnn_ep_datatype_name(data_type));
     return -1;
   }
   if (output_scale == 0.0f) {
-    fprintf(stderr, "[REAL] wrap_qsigmoid: output_scale is 0\n");
+    fprintf(stderr, "error: [REAL] wrap_qsigmoid: output_scale is 0\n");
     return -1;
   }
   if (input_zp < 0 || input_zp > 65535 || output_zp < 0 || output_zp > 65535) {
-    fprintf(stderr, "[REAL] wrap_qsigmoid: zp out of UINT16 range\n");
+    fprintf(stderr, "error: [REAL] wrap_qsigmoid: zp out of UINT16 range\n");
     return -1;
   }
 
@@ -56,7 +56,7 @@ int wrap_qsigmoid(RuntimeState *state, const void *input, void *output,
   const size_t scratch_bytes =
       f32_bytes + 2 * sizeof(float) + 2 * sizeof(uint16_t);
   if (hipdnn_ep_state_ensure_qsigmoid_scratch(state, scratch_bytes) != 0) {
-    fprintf(stderr, "[REAL] wrap_qsigmoid: scratch allocation failed\n");
+    fprintf(stderr, "error: [REAL] wrap_qsigmoid: scratch allocation failed\n");
     return -1;
   }
 
