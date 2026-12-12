@@ -15,8 +15,8 @@
 #include "llvm/ADT/Sequence.h"
 #include "llvm/Support/MathExtras.h"
 
-#include <cmath>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <optional>
 
