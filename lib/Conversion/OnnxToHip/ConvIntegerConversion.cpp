@@ -325,15 +325,15 @@ static mlir::LogicalResult tryLowerQuantConv(
     };
     input = expand(input);
     weight = expand(weight);
-    // A constant weight zero point at its rebase offset adds nothing. Drop
-    // it now: the expand_shape below would hide the constant from
-    // rebasedZeroPointIsZero and cost a full correction convolution.
-    if (wZp && rebasedZeroPointIsZero(wZp))
-      wZp = {};
     // A full-rank weight zero point, such as [M, 1, 1] over [M, C, K], has
     // to gain the same inserted 1. Left at rank 3, alignZeroPoint sees a
     // rank mismatch with the rank-4 weight and reshapes it to a scalar.
-    if (wZp) {
+    // A constant at its rebase offset is left as it is: the expand_shape
+    // would hide the constant from the zero check below, which drops it and
+    // saves a full correction convolution. It must not be cleared here, or an
+    // unsigned weight would see an omitted zero point and get a 0 where the
+    // model gave 128.
+    if (wZp && !rebasedZeroPointIsZero(wZp)) {
       auto zpType = mlir::dyn_cast<mlir::RankedTensorType>(wZp.getType());
       if (zpType && zpType.getRank() == 3)
         wZp = expand(wZp);
