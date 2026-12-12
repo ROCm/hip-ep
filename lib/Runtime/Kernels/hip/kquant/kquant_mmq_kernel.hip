@@ -725,16 +725,13 @@ extern "C" int hip_kquant_mmq_moe_prepare(
                      K, mmqValues(K, format_id), /*batchCount=*/1);
 }
 
-extern "C" int hip_kquant_mmq_moe_matmul_configured(
-    void *stream, const void *workspace, const void *quantized_activations,
-    const void *packed_weights, float *output, int64_t token_count,
-    int64_t selected_experts, int64_t expert_count, int64_t N, int64_t K,
-    int format_id, int tile_width) {
-  if (!stream || !workspace || !quantized_activations || !packed_weights ||
-      !output || tile_width < 0 ||
-      !hip_kquant_mmq_moe_is_supported(token_count, selected_experts,
-                                       expert_count, N, K, format_id))
-    return -1;
+namespace {
+
+/// A routed product's problem over the workspace _prepare filled.
+MmqProblem routedProblem(const void *workspace, const void *packed_weights,
+                         float *output, int64_t token_count,
+                         int64_t selected_experts, int64_t expert_count,
+                         int64_t N, int64_t K, int format_id) {
   const int64_t rows = token_count * selected_experts;
   const MoeWorkspaceLayout layout = moeWorkspaceLayout(rows, expert_count, K);
   const char *base = static_cast<const char *>(workspace);
@@ -750,14 +747,57 @@ extern "C" int hip_kquant_mmq_moe_matmul_configured(
       reinterpret_cast<int32_t *>(const_cast<char *>(base) + layout.tiles);
   problem.output = output;
   problem.rows = static_cast<int>(N);
-  const int64_t packedK = mmqValues(K, format_id);
-  problem.K = static_cast<int>(packedK);
+  problem.K = static_cast<int>(mmqValues(K, format_id));
   problem.rowLength = static_cast<int>(K);
   problem.columns = static_cast<int>(rows);
   problem.channels = static_cast<int>(expert_count);
   problem.weightChannelStride = N * (K / kquant_mmq::blockValues(format_id));
   problem.columnsForTile = static_cast<int>(std::max<int64_t>(
       (rows + expert_count - 1) / expert_count, kMinInputRows));
+  return problem;
+}
+
+} // namespace
+
+extern "C" int hip_kquant_mmq_moe_glu(
+    void *stream, const void *workspace, const void *gate_weights,
+    const void *up_weights, float *output, int64_t token_count,
+    int64_t selected_experts, int64_t expert_count, int64_t N, int64_t K,
+    int format_id, int activation) {
+  if (!stream || !workspace || !gate_weights || !up_weights || !output ||
+      (activation != HIP_KQUANT_GLU_SILU &&
+       activation != HIP_KQUANT_GLU_GELU_TANH) ||
+      reinterpret_cast<uintptr_t>(up_weights) % blockAlignment(format_id) !=
+          0 ||
+      !hip_kquant_mmq_moe_is_supported(token_count, selected_experts,
+                                       expert_count, N, K, format_id) ||
+      mmqValues(K, format_id) != K)
+    return -1;
+  MmqProblem problem =
+      routedProblem(workspace, gate_weights, output, token_count,
+                    selected_experts, expert_count, N, K, format_id);
+  problem.upWeights = up_weights;
+  problem.gluActivation = activation;
+  // A gated product has no bounded tile: none runs it where no tile divides
+  // the rows.
+  if (kquant_mmq::tileWidthOf(format_id, problem) <= 0)
+    return -1;
+  return launchMmq(static_cast<hipStream_t>(stream), format_id, problem);
+}
+
+extern "C" int hip_kquant_mmq_moe_matmul_configured(
+    void *stream, const void *workspace, const void *quantized_activations,
+    const void *packed_weights, float *output, int64_t token_count,
+    int64_t selected_experts, int64_t expert_count, int64_t N, int64_t K,
+    int format_id, int tile_width) {
+  if (!stream || !workspace || !quantized_activations || !packed_weights ||
+      !output || tile_width < 0 ||
+      !hip_kquant_mmq_moe_is_supported(token_count, selected_experts,
+                                       expert_count, N, K, format_id))
+    return -1;
+  MmqProblem problem =
+      routedProblem(workspace, packed_weights, output, token_count,
+                    selected_experts, expert_count, N, K, format_id);
   problem.tileWidth = tile_width;
   return launchMmq(static_cast<hipStream_t>(stream), format_id, problem);
 }
