@@ -317,15 +317,16 @@ weighted sum, and a per-expert output scale gathered by the routes' experts
 is applied by it too. The GLU of a fused gate-up weight's routed product's
 halves is one routed GLU of the weight's gate and up rows.
 
-Two kernel choices follow the shape: the kernel of a `hip.token_major_gqa`
-call (the matrix-core kernel in one of its instantiations, or llama.cpp's
-tile kernel) and the tile width of an MMQ product. Each comes from a measured
-per-arch table embedded in `custom_kernels_<arch>`, resolved as GQA's and
-MatMulNBits' tables are - nearest measured point in weighted log2 space, a
-validator that skips configs the call cannot run, a compiled-in heuristic
-where the table has no usable point (`lib/Runtime/Kernels/hip/autotune/
-token_major_gqa` and `kquant_mmq`, whose READMEs describe the sweeps that
-measure a new shape or arch into the table).
+Three kernel choices follow the shape: the kernel of a `hip.token_major_gqa`
+call (the matrix-core kernel in one of its instantiations, or llama.cpp's tile
+kernel), the tile width of an MMQ product, and the launch of an MMVQ (decode)
+product - the lanes an output column takes and the threads a workgroup holds.
+Each comes from a measured per-arch table embedded in `custom_kernels_<arch>`,
+resolved as GQA's and MatMulNBits' tables are - nearest measured point in
+weighted log2 space, a validator that skips configs the call cannot run, a
+compiled-in heuristic where the table has no usable point (`token_major_gqa`,
+`kquant_mmq` and `kquant_mmvq` under `lib/Runtime/Kernels/hip/autotune`, whose
+READMEs describe the sweeps that measure a new shape or arch into the table).
 | `hip.lightning_indexer` | a sparse attention's indexer scores of one stream: each key's weighted ReLU'd dot products with a token's query heads, plus the mask (WMMA for a prompt's f16 keys) |
 | `hip.select_top_k` | each row's k largest, in no order (GGML's TOP_K of more picks than one pass of `hip.top_k` takes), by a radix selection |
 | `hip.top_k_mask` | the mask of the cells a sparse attention's picks keep - picks or picks of blocks, those of a score of minus infinity dropped, extra cells - minus infinity elsewhere |
