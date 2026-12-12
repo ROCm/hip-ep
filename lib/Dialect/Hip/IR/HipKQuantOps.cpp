@@ -12,8 +12,10 @@
 #include "hip/Dialect/Hip/IR/HipKQuant.h"
 
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/Sequence.h"
 #include "llvm/Support/MathExtras.h"
 
+#include <array>
 #include <cstdint>
 #include <optional>
 
@@ -240,6 +242,7 @@ DEFINE_DPS_METHODS(KQuantMulMatIdQ8_1Op, getOutputMutable)
 DEFINE_DPS_METHODS(KQuantMulMatIdSwigluQ8_1Op, getOutputMutable)
 DEFINE_DPS_METHODS(KQuantMulMatIdWeightedSumQ8_1Op, getOutputMutable)
 DEFINE_DPS_METHODS(TokenMajorGqaOp, getOutputMutable)
+DEFINE_DPS_METHODS(SsmScanOp, getOutputsMutable)
 DEFINE_DPS_METHODS(StridedGatherOp, getOutputMutable)
 
 #undef DEFINE_DPS_METHODS
@@ -542,6 +545,85 @@ LogicalResult KQuantMulMatIdWeightedSumQ8_1Op::verify() {
                                  cast<ShapedType>(getPackedWeights().getType()),
                                  rows, getK(), getFormat(), "packed_weights")))
     return failure();
+  return success();
+}
+
+LogicalResult SsmScanOp::verify() {
+  if (getOutputs().empty() || getOutputs().size() > 2)
+    return emitOpError("requires the packed output, and optionally the final "
+                       "states");
+  if (failed(verifyDpsMode(*this)))
+    return failure();
+  for (Value output : getOutputs())
+    if (!hasIdentityMemRefLayout(output))
+      return emitOpError("requires identity-layout output memrefs");
+  const std::array<ShapedType, 7> types = {
+      cast<ShapedType>(getStates().getType()),
+      cast<ShapedType>(getX().getType()),
+      cast<ShapedType>(getDt().getType()),
+      cast<ShapedType>(getA().getType()),
+      cast<ShapedType>(getB().getType()),
+      cast<ShapedType>(getC().getType()),
+      cast<ShapedType>(getOutputs()[0].getType())};
+  for (ShapedType type : types)
+    if (type.getRank() != 4 || !type.getElementType().isF32())
+      return emitOpError("requires rank-4 f32 data and output");
+  auto idsType = cast<ShapedType>(getIds().getType());
+  if (idsType.getRank() != 4 || !idsType.getElementType().isInteger(32))
+    return emitOpError("requires rank-4 i32 ids");
+  const auto &[statesType, xType, dtType, aType, bType, cType, outputType] =
+      types;
+  const int64_t heads = xType.getDimSize(2);
+  const int64_t width = xType.getDimSize(3);
+  const int64_t stateWidth = statesType.getDimSize(3);
+  const int64_t groups = bType.getDimSize(2);
+  if (ShapedType::isDynamic(heads) || ShapedType::isDynamic(width) ||
+      ShapedType::isDynamic(stateWidth) || ShapedType::isDynamic(groups) ||
+      groups <= 0 || heads % groups != 0)
+    return emitOpError(
+        "requires static heads, widths and groups, heads a multiple of groups");
+  if (statesType.getDimSize(1) != heads || statesType.getDimSize(2) != width)
+    return emitOpError("requires states [rows, H, D, S]");
+  for (int64_t dimension = 0; dimension < 2; ++dimension)
+    if (!areCompatibleDimensions(bType.getDimSize(dimension),
+                                 xType.getDimSize(dimension)) ||
+        !areCompatibleDimensions(dtType.getDimSize(dimension + 1),
+                                 xType.getDimSize(dimension)))
+      return emitOpError("requires the sequences and tokens of every operand "
+                         "alike");
+  if (bType.getShape() != cType.getShape() || bType.getDimSize(3) != stateWidth)
+    return emitOpError("requires B and C [B, T, G, S]");
+  if (dtType.getDimSize(0) != 1 || dtType.getDimSize(3) != heads ||
+      aType.getDimSize(0) != 1 || aType.getDimSize(1) != 1 ||
+      aType.getDimSize(2) != heads || aType.getDimSize(3) != 1)
+    return emitOpError("requires dt [1, B, T, H] and one decay a head");
+  if (idsType.getDimSize(0) != 1 || idsType.getDimSize(1) != 1 ||
+      idsType.getDimSize(2) != 1 ||
+      !areCompatibleDimensions(idsType.getDimSize(3), xType.getDimSize(0)))
+    return emitOpError("requires one id a sequence");
+  if (outputType.getDimSize(0) != 1 || outputType.getDimSize(1) != 1 ||
+      outputType.getDimSize(2) != 1)
+    return emitOpError("requires a packed output [1, 1, 1, N]");
+  if (getOutputs().size() == 2) {
+    auto finalType = cast<ShapedType>(getOutputs()[1].getType());
+    if (!finalType.getElementType().isF32() || !finalType.hasStaticShape() ||
+        ShapedType::isDynamic(xType.getDimSize(0)) ||
+        finalType.getNumElements() !=
+            xType.getDimSize(0) * heads * width * stateWidth)
+      return emitOpError("requires F32 final states of B * H * D * S values");
+  }
+  if (Value skip = getSkip()) {
+    auto skipType = cast<ShapedType>(skip.getType());
+    if (!skipType.getElementType().isF32() || !skipType.hasStaticShape() ||
+        skipType.getNumElements() != heads)
+      return emitOpError("requires an F32 skip of one value a head");
+  }
+  if (Value bias = getDtBias()) {
+    auto biasType = cast<ShapedType>(bias.getType());
+    if (!biasType.getElementType().isF32() || !biasType.hasStaticShape() ||
+        biasType.getNumElements() != heads)
+      return emitOpError("requires an F32 dt bias of one value a head");
+  }
   return success();
 }
 
