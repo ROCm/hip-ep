@@ -7,8 +7,8 @@
 // RUN: hip-mlir-opt %t/shared.mlir --hip-add-context-arg --convert-ggml-to-hip | FileCheck %s --check-prefix=SHARED
 // RUN: hip-mlir-opt %t/unshared.mlir --hip-add-context-arg --convert-ggml-to-hip | FileCheck %s --check-prefix=UNSHARED
 // RUN: hip-mlir-opt %t/yarn.mlir --hip-add-context-arg --convert-ggml-to-hip | FileCheck %s --check-prefix=YARN
-// RUN: hip-mlir-opt %t/partial.mlir --hip-add-context-arg --convert-ggml-to-hip | FileCheck %s --check-prefix=PARTIAL
 // RUN: hip-mlir-opt %t/imrope.mlir --hip-add-context-arg --convert-ggml-to-hip | FileCheck %s --check-prefix=IMROPE
+// RUN: hip-mlir-opt %t/partial.mlir --hip-add-context-arg --convert-ggml-to-hip | FileCheck %s --check-prefix=PARTIAL
 
 // A rotation's angles are computed in the step from its positions, as
 // llama.cpp's GPU RoPE computes them: the position times powf(theta_scale,
