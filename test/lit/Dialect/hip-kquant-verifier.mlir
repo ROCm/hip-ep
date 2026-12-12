@@ -167,12 +167,27 @@ func.func @swiglu_activation(%ctx: !hip.context, %q: tensor<1x1x4x576xui8>,
 func.func @head_dimension(%ctx: !hip.context, %q: tensor<1x4x8x48xf32>,
                           %k: tensor<1x16x2x48xf16>, %mask: tensor<1x1x4x16xf16>,
                           %o: tensor<1x4x8x48xf32>) {
-  // expected-error @+1 {{requires D to be 40, 64, 72, 80, 96, 112, 128, 256 or 512 and the output's alike, or D 320 and the output's 256}}
+  // expected-error @+1 {{requires D and the output's D to be a pair the kernel has, one of 40/40 64/64 72/72 80/80 96/96 112/112 128/128 192/128 256/256 320/256 512/512 576/512}}
   %r = hip.token_major_gqa(%ctx)
     ins(%q, %k, %k, %mask : tensor<1x4x8x48xf32>, tensor<1x16x2x48xf16>,
         tensor<1x16x2x48xf16>, tensor<1x1x4x16xf16>)
     outs(%o : tensor<1x4x8x48xf32>) {scale = 0.125 : f32}
       : tensor<1x4x8x48xf32>
+  return
+}
+
+// -----
+
+func.func @wide_heads_capacity(%ctx: !hip.context, %q: tensor<1x4x8x512xf32>,
+                               %k: tensor<1x16x2x512xf16>,
+                               %mask: tensor<1x1x4x16xf16>,
+                               %o: tensor<1x4x8x512xf32>) {
+  // expected-error @+1 {{requires a cache of whole 256-row tiles for 512-wide keys}}
+  %r = hip.token_major_gqa(%ctx)
+    ins(%q, %k, %k, %mask : tensor<1x4x8x512xf32>, tensor<1x16x2x512xf16>,
+        tensor<1x16x2x512xf16>, tensor<1x1x4x16xf16>)
+    outs(%o : tensor<1x4x8x512xf32>) {scale = 0.125 : f32}
+      : tensor<1x4x8x512xf32>
   return
 }
 

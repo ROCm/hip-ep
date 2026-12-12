@@ -164,11 +164,10 @@ struct FuseFlashAttentionLayout final
         ShapedType::isDynamic(headDimension) ||
         ShapedType::isDynamic(valueDimension) ||
         !isTokenMajorGqaDimensions(headDimension, valueDimension) ||
+        // A session's capacity is checked when it runs.
+        (!sessionCapacity &&
+         !isTokenMajorGqaCapacity(headDimension, cacheCapacity)) ||
         queryHeads % kvHeads != 0 ||
-        // 512-wide heads run only grouped: two or more query heads a key
-        // head; a latent attention's, 32 a key head.
-        (headDimension == 512 && queryHeads == kvHeads) ||
-        (latentValues && (queryHeads / kvHeads) % 32 != 0) ||
         keyType.getDimSize(0) != batch ||
         keyType.getDimSize(3) != headDimension ||
         (maskType.getDimSize(0) != 1 && maskType.getDimSize(0) != batch) ||

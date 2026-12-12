@@ -81,9 +81,9 @@ with YaRN), `GLU` (SwiGLU, SWIGLU_OAI, GEGLU and GEGLU_ERF,
 of two operands or the halves of one), `GET_ROWS` (F32 or I32, F16 by one
 vector of indices, or the rows of one packed table, decoded), `SET_ROWS` (F32 rows
 into an F16 cache, or an F32 state), `FLASH_ATTN_EXT` (masked, with or without attention sinks,
-head widths 40 to 128, 256 and, grouped, 512, and a latent attention's
-320-wide keys whose first 256 columns are its values, 32 query heads a key
-head, on llama.cpp's tile kernel), the views (`VIEW`,
+the key and value widths of llama.cpp's tile kernel, `hip/token_major_gqa_abi.h`:
+alike from 40 to 512, or a latent attention's keys whose first columns are
+its values, with any number of query heads a key head), the views (`VIEW`,
 `RESHAPE`, `PERMUTE`, `TRANSPOSE`), a router's `SOFT_MAX`, `ARGSORT`, `TOP_K`,
 `SUM_ROWS`, `SUB`, `DIV`, `SCALE` and `CLAMP`, the experts' `MUL_MAT_ID`
 and their biases' `ADD_ID`, `PAD` (zeros; llama.cpp's backend sampling

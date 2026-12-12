@@ -243,6 +243,7 @@ macro(compile_to_bitcode SOURCE_FILE OUTPUT_BC)
             ${CMAKE_SOURCE_DIR}/include/hip/kquant_abi.h
             ${CMAKE_SOURCE_DIR}/include/hip/moe_route_abi.h
             ${CMAKE_SOURCE_DIR}/include/hip/row_program_abi.h
+            ${CMAKE_SOURCE_DIR}/include/hip/token_major_gqa_abi.h
             ${CMAKE_SOURCE_DIR}/lib/Runtime/Kernels/include/hip_custom_kernels.h)
     else()
         list(APPEND COMPILE_FLAGS "-I" "${CMAKE_CURRENT_SOURCE_DIR}/mock")

@@ -5261,22 +5261,6 @@ HIP_KERNEL_API int hip_token_major_gqa_configured(
     int64_t value_width, int64_t mask_batch_count, float scale,
     const float *sinks, void *scratch, size_t scratch_size, int kernel);
 
-/* Head dimensions hip_token_major_gqa has a tile kernel for. */
-static inline int hip_token_major_gqa_head_dimension_valid(int64_t head_dim) {
-  return head_dim == 40 || head_dim == 64 || head_dim == 72 || head_dim == 80 ||
-         head_dim == 96 || head_dim == 112 || head_dim == 128 ||
-         head_dim == 256 || head_dim == 512;
-}
-
-/* Key and value widths it has one for: alike, or 320 and 256 (32 query heads
- * a key head). */
-static inline int hip_token_major_gqa_dimensions_valid(int64_t head_dim,
-                                                       int64_t value_dim) {
-  return value_dim == head_dim
-             ? hip_token_major_gqa_head_dimension_valid(head_dim)
-             : head_dim == 320 && value_dim == 256;
-}
-
 /* 0 when hip_token_major_gqa takes no call of this shape. */
 HIP_KERNEL_API size_t hip_token_major_gqa_scratch_size(
     int64_t batch_count, int64_t query_tokens, int64_t query_heads,
