@@ -65,6 +65,8 @@ Maintainers may ask for a PR to be reduced or split when its review cost is disp
 
 ## Pull requests
 
+Push your work to a branch whose name starts with one of the prefixes `feat/`, `fix/`, `perf/`, `docs/`, `ci/`, `test/`, `release/`, `pr/`, `users/`, or `gpuep/` (for example `fix/conv-padding`). A repository rule rejects other branch names.
+
 Target the repository's default branch and use a draft PR while the change is still under development. Mark it ready and request review when:
 
 - the implementation is complete for the stated scope;
@@ -125,3 +127,9 @@ If a pushed commit is missing attribution, do not rewrite reviewed history solel
 Work with reviewers to resolve correctness, design, testing, documentation, and maintainability concerns. Address each review thread or explain why no change is needed.
 
 Maintainers may request additional tests, documentation, a smaller scope, or a design discussion before approving a change. Keep the conversation focused on the code, its behavior, and the evidence needed to merge it safely.
+
+## Merging
+
+The default branch is protected by a merge queue. Once a PR is approved and its required checks pass, select **Merge when ready** to add it to the queue instead of merging directly. The queue squash-merges the PR after the required checks pass again on a temporary `gh-readonly-queue/<base>/pr-<number>-<sha>` branch that combines the PR with the current default branch and any PRs ahead of it in the queue. If those checks fail, the PR is removed from the queue; update it and add it again.
+
+Workflows that report a required status check must trigger on the `merge_group` event as well as `pull_request`; otherwise the queue waits on a check that never runs.

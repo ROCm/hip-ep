@@ -114,6 +114,7 @@ endif
 
 SIZE     ?= 128x2880x5120
 GS       ?= 128
+ZP_FORMAT ?= raw
 NO_ZEROS ?=
 
 ifeq ($(NO_ZEROS),1)
@@ -178,7 +179,7 @@ $(LUT_GENERATED_H): $(AUTOTUNE_DIR)/matmul_nbits_autotune.fbs | $(GEN_DIR)
 $(LUT_FB_HEADER): | $(GEN_DIR)
 	@echo #define HIPDNN_LUT_FB "$(LUT_FB)" > $(subst /,\,$(LUT_FB_HEADER))
 
-$(AUTOTUNE_OBJ): $(AUTOTUNE_DIR)/matmul_nbits_autotune.cpp $(LUT_GENERATED_H) | $(BUILD_DIR)
+$(AUTOTUNE_OBJ): $(AUTOTUNE_DIR)/matmul_nbits_autotune.cpp $(AUTOTUNE_DIR)/matmul_nbits_lut_format.h $(LUT_GENERATED_H) | $(BUILD_DIR)
 	$(HIPCC) -c $(CXXFLAGS) $(OFFLOAD) -x hip -I$(AUTOTUNE_DIR) -I$(GEN_DIR) -I$(FLATBUFFERS_INC) $(AUTOTUNE_DIR)/matmul_nbits_autotune.cpp -o $(AUTOTUNE_OBJ)
 
 ifeq ($(MODE_RESOLVED),lookup)
@@ -253,7 +254,7 @@ test_custom: direct
 ifeq ($(CSV_FRESH),1)
 	@$(RESET_RESULTS_CSV)
 endif
-	$(call RUN_CMD,$(TARGET_DIRECT)) $(SIZE) --group-size $(GS) $(CXX_NZ_FLAG)
+	$(call RUN_CMD,$(TARGET_DIRECT)) $(SIZE) --group-size $(GS) $(CXX_NZ_FLAG) --zp-format $(ZP_FORMAT)
 
 # Build only. The unit_test/ aggregator passes PKG_DIR and PKG_NAME to collect the
 # exe into its hipdnn-kernel-ut package layout.

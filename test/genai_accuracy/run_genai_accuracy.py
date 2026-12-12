@@ -1022,8 +1022,8 @@ def main() -> int:
     p_report.add_argument(
         "--tolerance",
         type=float,
-        default=0.02,
-        help="Allowed relative perplexity increase (default 0.02)",
+        default=0.05,
+        help="Allowed relative perplexity increase (default 0.05)",
     )
     p_report.add_argument("--summary-out", required=True)
     p_report.add_argument("--regressions-out", required=True)

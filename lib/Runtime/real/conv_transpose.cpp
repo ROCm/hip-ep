@@ -94,12 +94,13 @@ int wrap_conv_transpose(RuntimeState *state, int32_t op_state_slot,
   (void)op_state_slot;
 
   if (!state || !input || !weights || !output) {
-    fprintf(stderr, "[REAL] wrap_conv_transpose: null argument\n");
+    fprintf(stderr, "error: [REAL] wrap_conv_transpose: null argument\n");
     return -1;
   }
   if (group < 1 || input_c % group != 0 || output_c % group != 0) {
     fprintf(stderr,
-            "[REAL] wrap_conv_transpose: group %lld does not divide Cin %lld / "
+            "error: [REAL] wrap_conv_transpose: group %lld does not divide Cin "
+            "%lld / "
             "Cout %lld\n",
             (long long)group, (long long)input_c, (long long)output_c);
     return -1;
@@ -107,7 +108,8 @@ int wrap_conv_transpose(RuntimeState *state, int32_t op_state_slot,
 
   int hip_dtype = hipdnn_ep_to_hip_dtype(data_type);
   if (hip_dtype < 0) {
-    fprintf(stderr, "[REAL] wrap_conv_transpose: unsupported data_type %lld\n",
+    fprintf(stderr,
+            "error: [REAL] wrap_conv_transpose: unsupported data_type %lld\n",
             (long long)data_type);
     return -1;
   }
@@ -131,7 +133,8 @@ int wrap_conv_transpose(RuntimeState *state, int32_t op_state_slot,
       output_c, input_h, input_w, output_h, output_w, kernel_h, kernel_w,
       stride_h, stride_w, pad_top, pad_left, dilation_h, dilation_w, group);
   if (rc != 0) {
-    fprintf(stderr, "[REAL] wrap_conv_transpose: kernel launch failed (%d)\n",
+    fprintf(stderr,
+            "error: [REAL] wrap_conv_transpose: kernel launch failed (%d)\n",
             rc);
     return -1;
   }

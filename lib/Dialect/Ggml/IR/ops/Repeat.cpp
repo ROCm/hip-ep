@@ -10,6 +10,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "OpsShared.h"
+#include "llvm/ADT/Sequence.h"
 
 using namespace mlir;
 using namespace mlir::ggml;
@@ -25,7 +26,7 @@ LogicalResult RepeatOp::deriveResultShape(ShapeDerivation &derivation) {
   const Shape &input = derivation.operandShape(0);
   ArrayRef<int64_t> observed = derivation.observedResultExtents();
   Shape result;
-  for (unsigned axis = 0; axis < kShapeRank; ++axis)
+  for (unsigned axis : llvm::seq<unsigned>(kShapeRank))
     result.push_back(shape_expr::isConstant(input[axis])
                          ? derivation.constant(observed[axis])
                          : input[axis]);
@@ -43,7 +44,7 @@ LogicalResult RepeatOp::verify() {
   std::optional<BlockLayout> storage = getStorageLayout(getInput());
   if (storage && storage->blockElements != 1)
     return emitOpError("does not support a packed source encoding");
-  for (int64_t axis = 0; axis < static_cast<int64_t>(kGgmlRank); ++axis) {
+  for (int64_t axis : llvm::seq<int64_t>(static_cast<int64_t>(kGgmlRank))) {
     const int64_t from = input.getDimSize(axis);
     const int64_t to = result.getDimSize(axis);
     if (ShapedType::isDynamic(from) != ShapedType::isDynamic(to))

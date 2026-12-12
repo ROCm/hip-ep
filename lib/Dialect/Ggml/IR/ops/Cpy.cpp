@@ -10,6 +10,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "OpsShared.h"
+#include "llvm/ADT/Sequence.h"
 
 using namespace mlir;
 using namespace mlir::ggml;
@@ -30,7 +31,7 @@ void CpyOp::constrainOperands(ShapeConstraints &constraints) {
       cast<RankedTensorType>(getSource().getType()).getShape() !=
           cast<RankedTensorType>(getDestination().getType()).getShape())
     return;
-  for (unsigned dimension = 0; dimension < kGgmlRank; ++dimension)
+  for (unsigned dimension : llvm::seq<unsigned>(kGgmlRank))
     equateCaptured(getSource(), /*slot=*/0, dimension, getDestination(),
                    /*otherSlot=*/1, dimension, constraints);
 }

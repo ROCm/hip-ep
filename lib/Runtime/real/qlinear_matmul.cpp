@@ -31,8 +31,8 @@ static int check_count(const char *name, int64_t count, int64_t per_tensor,
   if (count == per_tensor || count == per_column)
     return 0;
   fprintf(stderr,
-          "[REAL] wrap_qlinear_matmul: %s count %lld is not 1 or %lld\n", name,
-          (long long)count, (long long)per_column);
+          "error: [REAL] wrap_qlinear_matmul: %s count %lld is not 1 or %lld\n",
+          name, (long long)count, (long long)per_column);
   return -1;
 }
 
@@ -57,11 +57,12 @@ int wrap_qlinear_matmul(RuntimeState *state, const void *a, const void *a_scale,
 
   if (!state || !a || !a_scale || !a_zero_point || !b || !b_scale ||
       !b_zero_point || !y_scale || !y_zero_point || !y) {
-    fprintf(stderr, "[REAL] wrap_qlinear_matmul: null argument\n");
+    fprintf(stderr, "error: [REAL] wrap_qlinear_matmul: null argument\n");
     return -1;
   }
   if (m < 1 || k < 1 || n < 1) {
-    fprintf(stderr, "[REAL] wrap_qlinear_matmul: non-positive geometry\n");
+    fprintf(stderr,
+            "error: [REAL] wrap_qlinear_matmul: non-positive geometry\n");
     return -1;
   }
 
@@ -69,10 +70,11 @@ int wrap_qlinear_matmul(RuntimeState *state, const void *a, const void *a_scale,
   int hip_b = hipdnn_to_hip_dtype_qlinear_mm(b_dtype);
   int hip_y = hipdnn_to_hip_dtype_qlinear_mm(y_dtype);
   if (hip_a < 0 || hip_b < 0 || hip_y < 0) {
-    fprintf(stderr,
-            "[REAL] wrap_qlinear_matmul: unsupported dtypes a=%lld b=%lld "
-            "y=%lld\n",
-            (long long)a_dtype, (long long)b_dtype, (long long)y_dtype);
+    fprintf(
+        stderr,
+        "error: [REAL] wrap_qlinear_matmul: unsupported dtypes a=%lld b=%lld "
+        "y=%lld\n",
+        (long long)a_dtype, (long long)b_dtype, (long long)y_dtype);
     return -1;
   }
   if (check_count("a scale", a_scale_count, 1, 1) ||
@@ -91,7 +93,8 @@ int wrap_qlinear_matmul(RuntimeState *state, const void *a, const void *a_scale,
                               b_zero_point, y_scale, y_zero_point, y, m, k, n,
                               hip_a, hip_b, hip_y, b_scale_count, b_zp_count);
   if (rc != 0) {
-    fprintf(stderr, "[REAL] wrap_qlinear_matmul: kernel launch failed (%d)\n",
+    fprintf(stderr,
+            "error: [REAL] wrap_qlinear_matmul: kernel launch failed (%d)\n",
             rc);
     return -1;
   }
