@@ -298,6 +298,12 @@ function(_hip_compile_sources TARGET_NAME HIP_SOURCES INCLUDE_DIRS COMPILE_OPTS 
             if(NOT source_extra_dependencies)
                 set(source_extra_dependencies "")
             endif()
+            # Per-source options (set_source_files_properties(... COMPILE_OPTIONS)),
+            # after the target's, so e.g. a per-source -O3 wins.
+            get_source_file_property(source_compile_options ${source_abs} COMPILE_OPTIONS)
+            if(NOT source_compile_options)
+                set(source_compile_options "")
+            endif()
             set(output_obj "${obj_dir}/${source_name}.obj")
 
             # Use generator expressions for config-specific flags
@@ -321,6 +327,7 @@ function(_hip_compile_sources TARGET_NAME HIP_SOURCES INCLUDE_DIRS COMPILE_OPTS 
                     $<$<CONFIG:RelWithDebInfo>:-g>
                     ${HIP_COMPILE_OPTIONS}
                     ${COMPILE_OPTS}
+                    ${source_compile_options}
                 DEPENDS ${source_abs} ${source_extra_dependencies}
                 COMMENT "Compiling HIP source: ${source_name}.hip ($<CONFIG>)"
                 VERBATIM
@@ -343,6 +350,12 @@ function(_hip_compile_sources TARGET_NAME HIP_SOURCES INCLUDE_DIRS COMPILE_OPTS 
             if(NOT source_extra_dependencies)
                 set(source_extra_dependencies "")
             endif()
+            # Per-source options (set_source_files_properties(... COMPILE_OPTIONS)),
+            # after the target's, so e.g. a per-source -O3 wins.
+            get_source_file_property(source_compile_options ${source_abs} COMPILE_OPTIONS)
+            if(NOT source_compile_options)
+                set(source_compile_options "")
+            endif()
             set(output_obj "${obj_dir}/${source_name}.obj")
 
             add_custom_command(
@@ -358,6 +371,7 @@ function(_hip_compile_sources TARGET_NAME HIP_SOURCES INCLUDE_DIRS COMPILE_OPTS 
                     ${build_flags}
                     ${HIP_COMPILE_OPTIONS}
                     ${COMPILE_OPTS}
+                    ${source_compile_options}
                 DEPENDS ${source_abs} ${source_extra_dependencies}
                 COMMENT "Compiling HIP source: ${source_name}.hip"
                 VERBATIM

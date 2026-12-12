@@ -918,6 +918,30 @@ int wrap_rocmlir(RuntimeState *state, const char *kernel_binary,
                  char *func_name, int64_t block_size, int64_t grid_size,
                  void *kernargs, size_t size);
 
+// Winograd F(2x2, 3x3) conv dispatch (hip.winograd_conv). The conv kernels
+// are compiled ahead of time into custom_kernels_<arch> with the shape as
+// arguments; the compiler picks the instance (configuration). This entry
+// builds the filter store from `weights` once per op state, then launches
+// that instance (hip_winograd_f23_conv_f16). `input` must point into a
+// runtime memory pool: the kernel reads up to 16 bytes before and after it.
+//   N, C, H, W, K : input [N, C, H, W], output [N, K, H, W]
+//   waves, fold_at_end, full_transform: the configuration; full_transform
+//                   1 = the kernel reads the raw filter g, 0 = T = G g
+//   act, alpha    : act != 0 applies max(s, s * alpha) after the bias
+//                   (alpha 0 = ReLU)
+//   residual      : null, or [N, K, H, W] like the output, read only:
+//                   output = post_act(act(conv + bias) * post_scale +
+//                   residual), post_act max(t, t * post_alpha) when
+//                   post_act != 0 (ignored without a residual)
+//   shape_class   : 1 = allow the instance built for the shape's class
+int wrap_winograd_conv(RuntimeState *state, int32_t op_state_slot,
+                       const void *input, const void *weights, const void *bias,
+                       const void *residual, void *output, int64_t N, int64_t C,
+                       int64_t H, int64_t W, int64_t K, int64_t waves,
+                       int64_t fold_at_end, int64_t full_transform, int64_t act,
+                       double alpha, double post_scale, int64_t post_act,
+                       double post_alpha, int64_t shape_class);
+
 // Fills `count` elements of `element_bytes` (1, 2 or 4) at `buffer` with the
 // low bits of `pattern`, on the state's stream. The generated IR calls it
 // before wrap_rocmlir for each kernel argument that rocMLIR marks
