@@ -15,11 +15,11 @@ add_library(GgmlToHip STATIC
   LayoutConversion.cpp
   MatmulConversion.cpp
   RmsNormScaleFusion.cpp
-  SparseAttentionConversion.cpp)
+  SparseAttentionConversion.cpp
   RecurrentConversion.cpp
   ProjectionMerging.cpp
   QuantizePrologueFusion.cpp
-  MoeRoutingFusion.cpp
+  MoeRoutingFusion.cpp)
 add_dependencies(GgmlToHip
   GgmlToHipPassIncGen
   HipDialectIncGen
