@@ -3,7 +3,7 @@
  * Licensed under the MIT License.
  */
 
-// hip_token_major_gqa autotune sweep: every kernel config of each shape,
+// hip_token_major_gqa autotune sweep: both kernels on each shape,
 // timed through hip_token_major_gqa_configured of the custom_kernels_<arch>
 // library it links, and each shape's winner. A config must reproduce the
 // tile kernel's output to be ranked.
@@ -50,7 +50,8 @@ struct Candidate {
 std::vector<Shape> builtInGrid() {
   const int geometries[][3] = {{64, 64, 8},   {64, 32, 8},  {128, 32, 8},
                                {128, 40, 10}, {128, 32, 4}, {128, 16, 2},
-                               {256, 24, 2},  {256, 8, 4},  {256, 16, 2}};
+                               {256, 24, 2},  {256, 8, 4},  {256, 16, 2},
+                               {256, 16, 8},  {512, 16, 1}, {512, 16, 2}};
   const int steps[] = {1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048};
   std::vector<Shape> shapes;
   for (const auto &g : geometries)
@@ -92,13 +93,6 @@ bool check(hipError_t error, const char *what) {
 
 const char *kernelName(hipdnn_ep::TokenMajorGqaKernel kernel) {
   return kernel == hipdnn_ep::TokenMajorGqaKernel::Wmma ? "wmma" : "tile";
-}
-
-bool sameConfig(const hipdnn_ep::TokenMajorGqaConfig &a,
-                const hipdnn_ep::TokenMajorGqaConfig &b) {
-  return a.kernel == b.kernel &&
-         (a.kernel == hipdnn_ep::TokenMajorGqaKernel::Tile ||
-          (a.key_tile == b.key_tile && a.query_rows == b.query_rows));
 }
 
 /// Runs `call` until `ms` have passed on the device.
@@ -181,15 +175,12 @@ void sweep(const Shape &s, float targetMs, FILE *all, FILE *best) {
         s.headDim, 1, scale, nullptr, b.scratch, b.scratchBytes,
         c.kernel == hipdnn_ep::TokenMajorGqaKernel::Wmma
             ? HIP_TOKEN_MAJOR_GQA_KERNEL_WMMA
-            : HIP_TOKEN_MAJOR_GQA_KERNEL_TILE,
-        c.key_tile, c.query_rows);
+            : HIP_TOKEN_MAJOR_GQA_KERNEL_TILE);
   };
 
   std::vector<Candidate> candidates = {
-      {{hipdnn_ep::TokenMajorGqaKernel::Tile, 0, 0}}};
-  for (const int keys : {32, 64})
-    for (const int rows : {32, 64})
-      candidates.push_back({{hipdnn_ep::TokenMajorGqaKernel::Wmma, keys, rows}});
+      {{hipdnn_ep::TokenMajorGqaKernel::Tile}},
+      {{hipdnn_ep::TokenMajorGqaKernel::Wmma}}};
 
   hipEvent_t start, stop;
   (void)hipEventCreate(&start);
@@ -256,34 +247,29 @@ void sweep(const Shape &s, float targetMs, FILE *all, FILE *best) {
       continue;
     if (!winner || c.ms < winner->ms)
       winner = &c;
-    if (sameConfig(c.config, heuristic))
+    if (c.config.kernel == heuristic.kernel)
       fallback = &c;
   }
   for (const Candidate &c : candidates)
     if (all)
-      std::fprintf(all, "%d,%d,%d,%d,%d,%d,%s,%d,%d,%.4f,%s\n", s.batch,
+      std::fprintf(all, "%d,%d,%d,%d,%d,%d,%s,%.4f,%s\n", s.batch,
                    s.numHeads, s.kvHeads, s.headDim, s.seqQ, s.seqKv,
-                   kernelName(c.config.kernel), c.config.key_tile,
-                   c.config.query_rows, c.ms, c.status);
+                   kernelName(c.config.kernel), c.ms, c.status);
   if (!winner) {
     std::fprintf(stderr, "no config ran B=%d H=%d G=%d d=%d sq=%d skv=%d\n",
                  s.batch, s.numHeads, s.kvHeads, s.headDim, s.seqQ, s.seqKv);
     return;
   }
-  std::fprintf(best, "%d,%d,%d,%d,%d,%d,%s,%d,%d,%.4f,%s,%d,%d,%.4f\n",
-               s.batch, s.numHeads, s.kvHeads, s.headDim, s.seqQ, s.seqKv,
-               kernelName(winner->config.kernel), winner->config.key_tile,
-               winner->config.query_rows, winner->ms,
-               kernelName(heuristic.kernel), heuristic.key_tile,
-               heuristic.query_rows, fallback ? fallback->ms : -1.0f);
+  std::fprintf(best, "%d,%d,%d,%d,%d,%d,%s,%.4f,%s,%.4f\n", s.batch,
+               s.numHeads, s.kvHeads, s.headDim, s.seqQ, s.seqKv,
+               kernelName(winner->config.kernel), winner->ms,
+               kernelName(heuristic.kernel), fallback ? fallback->ms : -1.0f);
   std::fflush(best);
-  std::printf("B=%d H=%d G=%d d=%d sq=%d skv=%d: %s(%d,%d) %.3f ms, "
-              "heuristic %s(%d,%d) %.3f ms\n",
+  std::printf("B=%d H=%d G=%d d=%d sq=%d skv=%d: %s %.3f ms, heuristic %s "
+              "%.3f ms\n",
               s.batch, s.numHeads, s.kvHeads, s.headDim, s.seqQ, s.seqKv,
-              kernelName(winner->config.kernel), winner->config.key_tile,
-              winner->config.query_rows, winner->ms,
-              kernelName(heuristic.kernel), heuristic.key_tile,
-              heuristic.query_rows, fallback ? fallback->ms : -1.0f);
+              kernelName(winner->config.kernel), winner->ms,
+              kernelName(heuristic.kernel), fallback ? fallback->ms : -1.0f);
 }
 
 } // namespace
@@ -316,11 +302,10 @@ int main(int argc, char **argv) {
     return 1;
   }
   std::fprintf(best, "batch,num_heads,kv_num_heads,head_dim,seq_q,seq_kv,"
-                     "kernel,key_tile,query_rows,ms,heuristic_kernel,"
-                     "heuristic_key_tile,heuristic_query_rows,heuristic_ms\n");
+                     "kernel,ms,heuristic_kernel,heuristic_ms\n");
   if (all)
     std::fprintf(all, "batch,num_heads,kv_num_heads,head_dim,seq_q,seq_kv,"
-                      "kernel,key_tile,query_rows,ms,status\n");
+                      "kernel,ms,status\n");
   for (const Shape &s : shapes)
     sweep(s, targetMs, all, best);
   std::fclose(best);

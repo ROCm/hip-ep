@@ -5248,9 +5248,8 @@ HIP_KERNEL_API int hip_token_major_gqa(
 
 /* hip_token_major_gqa on the kernel a caller names rather than the one its
  * autotune table resolves (autotune/token_major_gqa): llama.cpp's tile
- * kernel, or the matrix-core one with `key_tile` keys a step (32 or 64) and
- * `query_rows` query rows a block (32 or 64). For the table's sweep and for
- * tests; -1 when the call cannot run there. */
+ * kernel, or the matrix-core one. For the table's sweep and for tests; -1 when
+ * the call cannot run there. */
 #define HIP_TOKEN_MAJOR_GQA_KERNEL_TILE 0
 #define HIP_TOKEN_MAJOR_GQA_KERNEL_WMMA 1
 HIP_KERNEL_API int hip_token_major_gqa_configured(
@@ -5260,8 +5259,7 @@ HIP_KERNEL_API int hip_token_major_gqa_configured(
     int64_t kv_heads, int64_t cache_capacity, const int64_t *written_rows,
     int64_t written_row_count, int64_t head_dim, int64_t value_dim,
     int64_t value_width, int64_t mask_batch_count, float scale,
-    const float *sinks, void *scratch, size_t scratch_size, int kernel,
-    int key_tile, int query_rows);
+    const float *sinks, void *scratch, size_t scratch_size, int kernel);
 
 /* Head dimensions hip_token_major_gqa has a tile kernel for. */
 static inline int hip_token_major_gqa_head_dimension_valid(int64_t head_dim) {
